@@ -29,7 +29,10 @@ class XcodePipelineTests(unittest.TestCase):
                 with self.subTest(graphics=graphics, derived=derived):
                     self.prepare_fixture(graphics, derived)
 
-    def prepare_fixture(self, graphics, derived):
+    def test_prepare_for_ipad(self):   # --device ipad (X2.0 C9): the iPad build's own project folder, derived data and GPUs; the iPhone build's folders untouched
+        self.prepare_fixture('nvn', False, device='ipad')
+
+    def prepare_fixture(self, graphics, derived, device=None):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary).resolve()
             (root / 'prod.keys').touch()
@@ -80,7 +83,7 @@ class XcodePipelineTests(unittest.TestCase):
             try:
                 with redirect_stdout(output):
                     code = build.cli([str(root), '-k', str(root / 'prod.keys'), '--prepare-xcode',
-                                      '--language', 'ja', '--no-show-fps', '--no-motion', '--progress', 'json'])
+                                      '--language', 'ja', '--no-show-fps', '--no-motion', '--progress', 'json'] + (['--device', device] if device else []))
             finally:
                 progress.close()
             events = [json.loads(line) for line in output.getvalue().splitlines()]
@@ -103,7 +106,12 @@ class XcodePipelineTests(unittest.TestCase):
             self.assertEqual(environment['GFXAPI'], graphics)
             self.assertEqual(environment['DM_BUNDLE_ID'], 'com.example.saved')
             self.assertEqual(environment['DM_TEAM_ID'], 'ABCDEFGHIJ')
-            self.assertEqual(Path(environment['DM_XCODE_PROJECT_DIR']), root / f'{registered.id}_build/xcode')
+            sfx = '-ipad' if device == 'ipad' else ''
+            self.assertEqual(Path(environment['DM_XCODE_PROJECT_DIR']), root / f'{registered.id}_build/xcode{sfx}')
+            self.assertEqual(Path(environment['DM_XCODE_DERIVED_DATA']), root / f'{registered.id}_build/xcode-derived-data{sfx}')
+            self.assertEqual(environment['DM_DEVICE'], device or 'iphone')
+            if device == 'ipad': self.assertEqual(environment['DM_PSO_GPUS'], 'g15g,g16g,g17g,g19p', 'the iPad GPUs, not the profile\'s iPhone ones')
+            self.assertEqual(Path(register.call_args.args[1]), root / f'{registered.id}_build/xcode{sfx}/DmIOS.xcodeproj')
             register.assert_called_once()
             self.assertEqual(mocks['derive_profile'].call_count, int(derived))
             self.assertEqual(mocks['split_shaders'].call_args.args[8], derived)

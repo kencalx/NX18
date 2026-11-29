@@ -11,7 +11,7 @@ A graphical app that packs games, keeps a library of them or starts them is a pr
 
 ## Building: the NSP script
 
-`scripts/build_ipa_from_nsp.py <NSP folder>` builds one game: an IPA by default, a Mac app with `--platform mac-app`, at the path `-o` names. Its options are in [The packing script in detail](development.md#the-packing-script-in-detail) and `--help`.
+`scripts/build_ipa_from_nsp.py <NSP folder>` builds one game: an IPA by default, a Mac app with `--platform mac-app`, at the path `-o` names. The IPA is the iPhone build; `--device ipad` makes the iPad build instead, for iPads with an M3 chip or later, which the iPhone build cannot run on ([iPhone and iPad builds](building.md#iphone-and-ipad-builds)). A front end that passes no `--device` gets the iPhone build, as before. Its options are in [The packing script in detail](development.md#the-packing-script-in-detail) and `--help`.
 
 With `--progress json` it asks nothing and writes one JSON object per line on stdout. Every object has `ev` (the event) and `t` (Unix time, seconds):
 

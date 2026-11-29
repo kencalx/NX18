@@ -10,17 +10,22 @@ host, gen = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 # Generate the game profile header and the host's shaders compiled for iOS (MSL_SDK=iphoneos: gen/msl-iphoneos, dm/gfx/tools/host_msl.py) for real first (make -n below only prints;
 # GAME comes from the environment). The compile command is then the iOS one: its -I names the iOS shader header
 subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', 'MSL_SDK=iphoneos'], check=True)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos'], capture_output=True, text=True, check=True).stdout
-# The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the libraries it depends on (libvpx, dav1d: their objects go to
-# gen/vpx and gen/dav1d): header paths keep this order, so the host's headers are found first
+# NO_DAV1D=1: no dav1d in the iOS app (every supported iPhone and iPad decodes AV1 in hardware; the Makefile then passes -DDM_NO_DAV1D, which hle_movie_av1.c reads)
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'NO_DAV1D=1'], capture_output=True, text=True, check=True).stdout
+# The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the library it depends on (libvpx: its objects go to gen/vpx):
+# header paths keep this order, so the host's headers are found first
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
-lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/')) for a in t))
+lines.sort(key=lambda t: any(a.startswith('gen/vpx/') for a in t))
+if any('third_party/dav1d' in a for t in lines for a in t): sys.exit('gen_build: dav1d in the iOS compile commands (dm/host/Makefile NO_DAV1D=1 should leave it out)')
 srcs, incs, defs, fws = [], [], [], []
+pgo_gen, pgo_use = False, None   # the Makefile's PGO choice (NX18_PGO): the training build's instrumentation, or the profile its host objects use
 for toks in lines:
     i = 0
     while i < len(toks):
         t = toks[i]
         if t == '-framework': fws.append(toks[i + 1]); i += 2; continue
+        if t == '-fprofile-instr-generate': pgo_gen = True
+        elif t.startswith('-fprofile-instr-use='): pgo_use = os.path.normpath(os.path.join(host, t.split('=', 1)[1]))
         if t.startswith('-I'):
             d = os.path.normpath(os.path.join(host, t[2:]))
             if d not in incs: incs.append(d)
@@ -41,10 +46,26 @@ for s in srcs:
     if s == os.path.join(host, 'main.c'): os.symlink(s, f'{gen}/main/main.c'); continue
     flat = os.path.relpath(s, os.path.dirname(host)).replace('/', '__')   # Same-named files in different directories do not collide
     os.symlink(s, f'{gen}/src/{flat}')
+# PGO (docs/development.md, PGO). The training build instruments every C / ObjC file of the app (the iOS sources too) and links the profile runtime (DM_PGO_LDFLAGS, which
+# DM_FRAMEWORKS carries into the link). The profile build takes a copy of dm/pgo/host.profdata whose file names are this project's link names (clang names a static function after
+# the file compiled: nvn_mtl.m:f on the Mac, gfx__nvn__nvn_mtl.m:f here; dm/tools/pgo.py ios_copy), kept in dm/host/gen/pgo and rewritten only when it changes, so Xcode rebuilds
+# nothing for an unchanged profile. Functions the iOS build compiles otherwise (TARGET_OS_IPHONE) only run unprofiled: -Wprofile-instr-out-of-date says how many, never an error
+pgo_flags, pgo_ld = [], ''
+if pgo_gen: pgo_flags, pgo_ld = ['-fprofile-instr-generate'], '-fprofile-instr-generate'
+elif pgo_use:
+    sys.path.insert(0, os.path.join(os.path.dirname(host), 'tools')); import pgo
+    ios_src = os.path.normpath(os.path.join(host, '../ios/Sources'))   # compiled by the iOS project under their own names, as main.c (Gen/main/main.c)
+    hs = [s for s in srcs if not os.path.relpath(s, os.path.dirname(host)).startswith('third_party') and s != os.path.join(host, 'main.c') and os.path.dirname(s) != ios_src]
+    names = [os.path.basename(s) for s in hs]
+    links = {os.path.basename(s): os.path.relpath(s, os.path.dirname(host)).replace('/', '__') for s in hs if names.count(os.path.basename(s)) == 1}
+    prof = os.path.join(host, 'gen/pgo/ios-host.profdata')
+    if pgo.ios_copy(pgo_use, prof, links): pgo_flags = [f'-fprofile-instr-use="{prof}"', '-Wprofile-instr-out-of-date']
+    else: print(f'gen_build: PGO: this toolchain cannot read {pgo_use}: the app is built without it', file=sys.stderr)
 print('HEADER_SEARCH_PATHS = $(inherited) ' + ' '.join(f'"{d}"' for d in incs + dirs))
-print('OTHER_CFLAGS = $(inherited) ' + ' '.join(defs))
+print('OTHER_CFLAGS = $(inherited) ' + ' '.join(list(dict.fromkeys(defs)) + pgo_flags))   # each -D once (every host compile carries the same ones, such as -DDM_NO_DAV1D), then the PGO flags
+print('DM_PGO_LDFLAGS = ' + pgo_ld)
 sdk = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
 fws = list(dict.fromkeys(fws))
 mac_only = [f for f in fws if not os.path.isdir(f'{sdk}/System/Library/Frameworks/{f}.framework')]
 if mac_only: print('gen_build: not in the iOS SDK, left out of the link: ' + ' '.join(mac_only), file=sys.stderr)
-print('DM_FRAMEWORKS = ' + ' '.join(f'-framework {f}' for f in fws if f not in mac_only))
+print('DM_FRAMEWORKS = ' + ' '.join(f'-framework {f}' for f in fws if f not in mac_only) + ' $(DM_PGO_LDFLAGS)')

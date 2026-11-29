@@ -10,6 +10,7 @@ static OSStatus synthetic_decode(VTDecompressionSessionRef, CMSampleBufferRef, V
 #include "../hle_movie.c"
 #include "../hle_movie_avc.c"
 #undef VTDecompressionSessionDecodeFrame
+#include "../hle_movie_vp9.c"   // VP8 / VP9, which hle_movie.c links: no VP9 is decoded here
 #include <assert.h>
 
 uint64_t now_ns(void) { return 1; }

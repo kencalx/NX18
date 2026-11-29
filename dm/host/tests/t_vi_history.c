@@ -9,6 +9,9 @@ static double g_pt[64];   // presented time per ticket (seconds on the now_ns cl
 uint64_t dm_nvn_frame_count(void) { return g_count; }
 void mtl_present_progress(uint64_t *q, uint64_t *d) { *q = g_in; *d = g_done; }
 double mtl_presented_time(uint64_t n) { return n < 64 ? g_pt[n] : 0; }
+static uint64_t g_note_tk, g_notes;   // the history's notes for a vsync sleep (hle_thread.c dm_vihist_note, DM_VI_HISTORY_WAKE): the last ticket and how many
+const volatile uint64_t *mtl_pq_done_word(void) { return &g_done; }
+void dm_vihist_note(const volatile uint64_t *d, uint64_t ticket) { assert(d == &g_done); g_note_tk = ticket; g_notes++; }
 void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
 uint64_t guest_ns(void) { return g_gns; }
 uint64_t now_ns(void) { return g_hns; }
@@ -49,6 +52,7 @@ int main(void) {
     assert(fi[5][0] == 2 && fi[5][3] == ticks(g_gns));   // 5: handed on, no presented time (headless): the time it was first seen
     assert(fi[0][2] == ticks(5000000000ull + 9 * 16666667ull));   // queue tick of frame 10
     assert(fi[8][0] == 0xa5a5a5a5a5a5a5a5ull);    // nothing written past the entries returned
+    assert(g_notes == 1 && g_note_tk == 10);      // DM_VI_HISTORY_WAKE: the newest frame queued with its ticket: the thread's vsync sleep waits for ticket 10 to be handed on
     g_gns += 1000000000ull;
     n = h_vi_FrameHist(fi, 10, NULL);
     assert(fi[5][3] == ticks(g_gns - 1000000000ull));   // the first-seen time stays
@@ -147,7 +151,17 @@ int main(void) {
 #undef CAPPED
         unsetenv("DM_VI_BUFMAX"); g_opmode = 0;
     }
+    // DM_VI_HISTORY_WAKE's note (hle_thread.c dm_vihist_note): only a newest frame listed queued with a ticket
+    restart(NULL);
+    for (int i = 0; i < 3; i++) present();
+    g_done = 3; uint64_t notes = g_notes; h_vi_FrameHist(fi, 1, NULL);
+    assert(g_notes == notes);                     // the newest shown: no note
+    present_call(); h_vi_FrameHist(fi, 1, NULL);  // frame 4 recorded by the game's call, its present not in the queue yet (no ticket)
+    assert(fi[0][1] == 4 && fi[0][0] == 1 && g_notes == notes);   // queued with no ticket to wait for: no note, its sleep is as before
+    present_worker(4); h_vi_FrameHist(fi, 1, NULL);
+    assert(fi[0][0] == 1 && g_notes == notes + 1 && g_note_tk == 4);   // the worker gave it ticket 4: noted
+    g_done = 4; h_vi_FrameHist(fi, 1, NULL); assert(fi[0][0] == 2 && g_notes == notes + 1);   // handed on: shown, no note
     puts("vi frame history: count query 8, newest first, shown once handed on, presented or first-seen tick, dropped frames shown, queued ones not; a frame is queued until the "
-         "queue worker gives it its own ticket, in either order, with a worker that lags, slot reuse, an old ticket leaving a newer frame alone; DM_VI_FRAME_TICKET=0 takes the ticket at the game's call as before; display buffer tier capped by DM_VI_BUFMAX, read again each second");
+         "queue worker gives it its own ticket, in either order, with a worker that lags, slot reuse, an old ticket leaving a newer frame alone; DM_VI_FRAME_TICKET=0 takes the ticket at the game's call as before; a queued newest frame with a ticket noted for the vsync sleep (DM_VI_HISTORY_WAKE); display buffer tier capped by DM_VI_BUFMAX, read again each second");
     return 0;
 }

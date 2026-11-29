@@ -35,9 +35,11 @@ GAME="/Users/YOUR-NAME/Games/YOUR-GAME"
 KEYS="$HOME/keys/prod.keys"
 
 # What to build: iphone, ipad or mac-app                                       (env NX18_TARGET)
-#   iphone and ipad make the same IPA, made for the iPhone 18 Pro Max's chip (iOS / iPadOS 27.2 or later).
-#   Its ready-made shader pipelines are for that iPhone; another device builds its own at first start,
-#   and its log names its GPU, which EXTRA_ARGS=(--gpu <name>) adds to the next build.
+#   iphone: the iPhone build, for the iPhone 18 and later, the iPhone Duo and the iPad mini 8 (the A20 chip).
+#   ipad: the iPad build, for iPads with an M3 chip or later (an iPhone build does not run on an M3 or M4 iPad).
+#   Both need iOS / iPadOS 27.2 or later. Their ready-made shader pipelines are for the iPhone 18's GPU and the
+#   M3, M4 and M5 iPads' and iPad mini 8's (A20 Pro) GPUs; another device builds its own at first start, and its log names its GPU, which
+#   EXTRA_ARGS=(--gpu <name>) adds to the next build.
 TARGET="iphone"
 
 # Optional: where the result goes; empty = in the game's folder.               (env NX18_OUTPUT)
@@ -158,9 +160,10 @@ NO_MODS="$(yes_no NO_MODS "$NO_MODS")"
 ROMFS_SEPARATE="$(yes_no ROMFS_SEPARATE "$ROMFS_SEPARATE")"
 SHADER_FILES="$(yes_no SHADER_FILES "$SHADER_FILES")"
 
+DEVICE_ARGS=()
 case "$TARGET" in
     iphone|iPhone|IPHONE) TARGET=iphone; PLATFORM=ios ;;
-    ipad|iPad|IPAD)       TARGET=ipad;   PLATFORM=ios ;;
+    ipad|iPad|IPAD)       TARGET=ipad;   PLATFORM=ios; DEVICE_ARGS=(--device ipad) ;;   # the iPad build (M3 on)
     mac-app|mac|Mac|macapp|mac_app) TARGET=mac-app; PLATFORM=mac-app ;;
     *) die "TARGET must be iphone, ipad or mac-app, not '$TARGET'." ;;
 esac
@@ -331,6 +334,7 @@ bad="$("$PY" -c "$MODCHECK" 2>/dev/null || echo '?')"
 
 # ---- the build -------------------------------------------------------------------------------
 ARGS=("$BUILD_PY" "$GAME" --platform "$PLATFORM")
+[ "${#DEVICE_ARGS[@]}" -gt 0 ] && ARGS+=("${DEVICE_ARGS[@]}")
 [ -n "$KEYS" ] && ARGS+=(-k "$KEYS")
 [ -n "$OUTPUT" ] && ARGS+=(-o "$OUTPUT")
 [ -n "$WORK_DIR" ] && ARGS+=(--work-dir "$WORK_DIR")

@@ -103,7 +103,9 @@ extension Library {
         let checkout = settings.checkout
         guard let py = checkout.python() else { lastError = "No Python with NX 18's build modules. Run NX 18's setup (scripts/release/nx18-setup.sh)."; return }
         if ident.needsKeys && settings.keys == nil { lastError = "This game's NSP files need your console's keys. Choose prod.keys in Settings."; return }
-        let job = BuildJob(gameID: id, target: .iPhone)
+        let target = BuildRequest.Target.forDevice(device)   // an iPad gets the iPad build: the iPhone build's A20 code stops an M3 or M4 iPad
+        if target == .iPad && !checkout.knows("--device") { lastError = "This copy of NX 18 cannot build for iPad yet. Update NX 18, then install again."; return }
+        let job = BuildJob(gameID: id, target: target)
         job.device = device.name
         jobs[id] = job
         job.task = Task {
@@ -139,9 +141,16 @@ extension Library {
             // 1. the build: the game's Xcode project (Xcode signing) or its IPA (a certificate)
             let work = BuildRequest.defaultWorkDir(source: g.source, titleId: ident.titleId, buildSpace: settings.buildSpace)
             job.workDir = work
-            var req = BuildRequest(source: g.source, target: .iPhone, keys: ident.needsKeys ? settings.keys : nil, package: nil, titleId: nil, workDir: work)
+            var req = BuildRequest(source: g.source, target: target, keys: ident.needsKeys ? settings.keys : nil, package: nil, titleId: nil, workDir: work)
             dress(&req, g, ident)
             if case .xcode = signer { req.xcode = .init(bundleID: bundleID, teamID: team.id, workspace: work.appending(path: "Beam.xcworkspace")) }
+            if target == .iPad, let gpu = IPadGPU.gpu(for: device) {   // this iPad's GPU alone (an unknown iPad: the full list). The script's pso_offline.py then keeps only its archive
+                req.gpu = gpu
+                if req.xcode == nil {   // the certificate route's IPA: its own name in the build folder, so the full <name>-iPad.ipa for other tools stays as it was
+                    req.output = IPadGPU.installIPA(work: work, gpu: gpu)
+                    for f in IPadGPU.otherInstallIPAs(work: work, gpu: gpu) { try? FileManager.default.removeItem(at: f) }
+                }
+            }
             await runScript(job, req, py: py, checkout: checkout)
             guard job.state == .done else { return }
             job.state = .running
@@ -157,7 +166,7 @@ extension Library {
                 switch signer {
                 case .xcode(let t):
                     job.stageName = "Signing with your Apple account"; job.step = t.label; job.fraction = nil
-                    app = try await XcodeSigning.sign(work: work, titleID: ident.titleId, device: device, team: t, profileSeed: seed)   // the project's resource phase copies it
+                    app = try await XcodeSigning.sign(work: work, titleID: ident.titleId, device: device, team: t, target: target, profileSeed: seed)   // the project's resource phase copies it
                     prov = await ProvisioningInfo.of(app: app)
                 case .certificate(let identity, let profile):
                     guard let ipa = job.game?.out.map(URL.init(fileURLWithPath:)), FileManager.default.fileExists(atPath: ipa.path) else { throw DeviceError.noApp }
@@ -194,7 +203,7 @@ extension Library {
                 if let e = earlier { installs[e] = rec } else { installs.append(rec) }
                 deviceApps[device.id] = try? await DeviceCtl.apps(on: device.id)
                 job.state = .done
-                notify(g.title, ok: true, target: .iPhone)
+                notify(g.title, ok: true, target: target)
             } catch {
                 job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)   // a stopped tool fails with its own message: the Cancel is why
             }
@@ -248,7 +257,7 @@ extension Library {
 
     // Route B: the IPA for another sideloading tool
     func ipa(_ id: UUID) -> URL? {
-        guard let b = games.first(where: { $0.id == id })?.lastBuild, b.ok, b.target == .iPhone, let out = b.output, out.hasSuffix(".ipa"),
+        guard let b = games.first(where: { $0.id == id })?.lastBuild, b.ok, b.target.isIOS, let out = b.output, out.hasSuffix(".ipa"),
               FileManager.default.fileExists(atPath: out) else { return nil }
         return URL(fileURLWithPath: out)
     }

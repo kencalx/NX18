@@ -523,6 +523,8 @@ static int64_t alias_unmapped(uint64_t off, uint64_t n) {
     return c;
 }
 static _Atomic int64_t g_alias_mapped;   // bytes mapped in the alias region (page bitmap)
+// What the game holds now, for the allocator retries' red line (hle_thread.c alloc_retry_note): the heap it opened, the pages mapped in its alias region, and the application pool
+void svc_mem_held(uint64_t *heap, uint64_t *alias, uint64_t *pool) { *heap = atomic_load(&g_heap_cur); int64_t a = atomic_load(&g_alias_mapped); *alias = a > 0 ? (uint64_t)a : 0; *pool = APP_POOL; }
 
 // Word-at-a-time boundaries of the bitmap run containing p (guest page index).
 static uint64_t alias_mask(unsigned n) { return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1; }

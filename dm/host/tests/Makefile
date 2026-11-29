@@ -15,7 +15,7 @@ GAME_H = ../gen/$(GAME)/game_profile.h
 # What a test that compiles the profile depends on: game_profile.h, and $(B)/.last_game, the GAME the tests were last built for (rewritten only when GAME changes):
 # the header is per GAME and rewritten only when it changes, so with it alone a switch of GAME rebuilt nothing and a test ran the other game's profile
 GAME_DEP = $(GAME_H) $(B)/.last_game
-run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_clockwait $(B)/t_sleep_step $(B)/t_yieldstorm $(B)/t_yieldpark $(B)/t_pause $(B)/t_pause_stress $(B)/t_pctl $(B)/t_sf $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid $(B)/t_switch2
+run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_clockwait $(B)/t_helper_qos $(B)/t_sleep_step $(B)/t_yieldstorm $(B)/t_yieldpark $(B)/t_pause $(B)/t_pause_stress $(B)/t_pctl $(B)/t_sf $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid $(B)/t_switch2
 	$(B)/t_language
 	$(B)/t_heap_size
 	$(B)/t_touch
@@ -54,6 +54,7 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_condvar_old
 	$(B)/t_pollwait
 	$(B)/t_clockwait
+	$(B)/t_helper_qos
 	$(B)/t_sleep_step
 	$(B)/t_yieldstorm
 	$(B)/t_yieldpark
@@ -71,8 +72,10 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_vorbis
 	$(B)/t_vorbis_divides
 	$(B)/t_movie_vpx
+	$(B)/t_movie_vp9
 	$(B)/t_codec_opus
 	$(B)/t_codec_video
+	$(B)/t_codec_video_nodav1d
 	$(B)/t_movie_avc
 	$(B)/t_nv
 	$(B)/t_vi_history $(QUIET)
@@ -118,15 +121,18 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_wait_trim_bad --expect-mismatch
 	$(B)/t_evpoll_wake
 	$(B)/t_syncpoll_wake
+	$(B)/t_vihist_wake
 	$(B)/t_yieldsites
+	$(B)/t_alloc_retry
+	$(B)/t_timedwait
 run: $(B)/t_nro
 run: $(B)/t_aspect
 run: $(B)/t_now_mul $(B)/t_wait_trim $(B)/t_wait_trim_bad
-run: $(B)/t_evpoll_wake $(B)/t_syncpoll_wake $(B)/t_yieldsites
+run: $(B)/t_evpoll_wake $(B)/t_syncpoll_wake $(B)/t_vihist_wake $(B)/t_yieldsites $(B)/t_timedwait
 # the wait-list trims against the rescans (../hle_thread.c pick_more, DM_WAIT_TRIM); _bad: the negative control, a waiter count off by one; wait-trim-bench: ns per call under G
-$(B)/t_wait_trim: t_wait_trim.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_wait_trim: t_wait_trim.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_WAKE_ORDER -I.. $(GINC) -o $@ t_wait_trim.c t_condvar_stub.c
-$(B)/t_wait_trim_bad: t_wait_trim.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_wait_trim_bad: t_wait_trim.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_WAKE_ORDER -DDM_TEST_WAIT_TRIM_BAD -I.. $(GINC) -o $@ t_wait_trim.c t_condvar_stub.c
 .PHONY: wait-trim-bench
 wait-trim-bench: $(B)/t_wait_trim
@@ -155,7 +161,7 @@ run: $(B)/t_game_cvar
 $(B)/t_game_cvar: t_game_cvar.c ../game_cvar.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -o $@ t_game_cvar.c
 run: $(B)/t_sync_wait
-$(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../hle_os.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../hle_os.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_GUEST_CLOCK -I.. $(GINC) -o $@ t_sync_wait.c t_condvar_stub.c ../hle_os.c
 sync-wait: $(B)/t_sync_wait
 	$(B)/t_sync_wait
@@ -201,7 +207,7 @@ $(B)/t_audren_layout: t_audren_layout.c ../hle_audren.c ../hle.h ../dm.h $(GAME_
 .PHONY: audren-layout
 audren-layout: $(B)/t_audren_layout
 	$(B)/t_audren_layout
-$(B)/t_system_event: t_system_event.c ../hle_thread.c ../dm_spin.h ../hle_sdk16.c ../hle_misc.c ../hle_bigstack.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_system_event: t_system_event.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../hle_sdk16.c ../hle_misc.c ../hle_bigstack.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_system_event.c ../hle_misc.c ../hle_bigstack.c
 .PHONY: system-event
 system-event: $(B)/t_system_event
@@ -308,16 +314,16 @@ $(B)/t_framewg: t_framewg.c ../frame_wg.c ../frame_wg.h ../dm.h $(GAME_DEP) | $(
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_framewg.c -framework AudioToolbox
 run: $(B)/t_ue_heap_span $(B)/t_ue_heap_late $(B)/t_ue_heap_fast $(B)/t_ue_heap_fast_noflush
 # per-thread bookkeeping of Unreal's heap (DM_UE_HEAP_FAST); _noflush: the negative control without the thread-exit hook; ue-heap-bench: ns per Malloc + Free pair
-$(B)/t_ue_heap_fast: t_ue_heap_fast.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_ue_heap_fast: t_ue_heap_fast.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_fast.c
-$(B)/t_ue_heap_fast_noflush: t_ue_heap_fast.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_ue_heap_fast_noflush: t_ue_heap_fast.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -DDM_TEST_UE_NO_EXIT_FLUSH $(GINC) -o $@ t_ue_heap_fast.c
 .PHONY: ue-heap-bench
 ue-heap-bench: $(B)/t_ue_heap_fast
 	$(B)/t_ue_heap_fast --bench
-$(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_span.c
-$(B)/t_ue_heap_late: t_ue_heap_late.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_ue_heap_late: t_ue_heap_late.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_late.c
 run: $(B)/t_uecvar
 $(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
@@ -487,17 +493,20 @@ $(B)/t_time: t_time.c ../hle_time.c ../hle_table.c ../hle.h ../dm.h $(GAME_DEP) 
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_time.c ../hle_table.c
 $(B)/t_oe: t_oe.c ../hle_oe.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_oe.c
-$(B)/t_condvar: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_condvar: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -DDM_TEST_HOOKS -I.. $(GINC) -o $@ t_condvar.c t_condvar_stub.c ../hle_thread.c
-$(B)/t_condvar_old: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_condvar_old: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -DDM_TEST_HOOKS -DDM_TEST_CV_OLD_ORDER -I.. $(GINC) -o $@ t_condvar.c t_condvar_stub.c ../hle_thread.c
-$(B)/t_pollwait: t_pollwait.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_pollwait: t_pollwait.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pollwait.c t_condvar_stub.c
-$(B)/t_clockwait: t_clockwait.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_clockwait: t_clockwait.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_clockwait.c t_condvar_stub.c
+# Host helper threads set their own class (dm_host_helper_qos; DM_HELPER_QOS=0 restores the default class)
+$(B)/t_helper_qos: t_helper_qos.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_helper_qos.c t_condvar_stub.c
 # The yield, clock-wait and spin-wait settings read once in svc_thread_main_init (yield_spin_init), then used by 8 threads at once: default, custom, off and empty environments, each in
 # a fresh process; scheduler-config-tsan runs them under TSan (ported from upstream NXNative 557f19547)
-$(B)/t_scheduler_config: t_scheduler_config.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_scheduler_config: t_scheduler_config.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_scheduler_config.c t_condvar_stub.c
 .PHONY: scheduler-config scheduler-config-tsan
 scheduler-config: $(B)/t_scheduler_config
@@ -512,9 +521,9 @@ scheduler-config-tsan:
 	$(MAKE) B=$(B)/scheduler-tsan SAN="$(TSAN_FLAGS)" scheduler-config
 run: scheduler-config
 tsan-threads-run: scheduler-config
-$(B)/t_sleep_step: t_sleep_step.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_sleep_step: t_sleep_step.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sleep_step.c t_condvar_stub.c
-$(B)/t_yieldstorm: t_yieldstorm.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_yieldstorm: t_yieldstorm.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_yieldstorm.c t_condvar_stub.c
 # dm_spin.h: the short host waits' WFET (DM_HOST_SPIN); --bench runs the longer wake-latency table
 $(B)/t_host_spin: t_host_spin.c ../dm_spin.h | $(B)
@@ -522,32 +531,58 @@ $(B)/t_host_spin: t_host_spin.c ../dm_spin.h | $(B)
 host-spin: $(B)/t_host_spin
 	$(B)/t_host_spin
 run: host-spin
-$(B)/t_yieldpark: t_yieldpark.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_yieldpark: t_yieldpark.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_yieldpark.c t_condvar_stub.c
 yieldpark: $(B)/t_yieldpark
 	$(B)/t_yieldpark
+# The hot shared words alone on their 128-byte lines (../dm_line.h DM_LINE; line128.py, nm -n): the checker's own test, then the test binaries that compile
+# hle_thread.c and hle_uemalloc.c as the host does. line128-host checks the host binary itself, every DM_LINE word of the host and NVN sources (it builds it for GAME);
+# an iOS build's: python3 dm/host/tests/line128.py <the .app>/<executable>. Not in sanitizer builds: their redzones move the globals
+line128: $(B)/t_yieldpark $(B)/t_ue_heap_fast
+	$(PYTHON) line128.py --self-test
+	$(PYTHON) line128.py $(B)/t_yieldpark --src ../hle_thread.c
+	$(PYTHON) line128.py $(B)/t_ue_heap_fast --src ../hle_uemalloc.c
+run: $(if $(SAN),,line128)
+line128-host:
+	$(MAKE) -C .. GAME=$(GAME)
+	$(PYTHON) line128.py ../gen/$(GAME)/dmhost
+.PHONY: line128 line128-host
 # The yield and short-sleep call sites (../hle_thread.c ysite_note, ysite_text, DM_YIELD_SITES): real SleepThread SVCs whose registers name a fake main and sdk
-$(B)/t_yieldsites: t_yieldsites.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_yieldsites: t_yieldsites.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -I.. $(GINC) -o $@ t_yieldsites.c t_condvar_stub.c
 yield-sites: $(B)/t_yieldsites
 	$(B)/t_yieldsites
+$(B)/t_alloc_retry: t_alloc_retry.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -I.. $(GINC) -o $@ t_alloc_retry.c t_condvar_stub.c
+run: $(B)/t_alloc_retry
+alloc-retry: $(B)/t_alloc_retry
+	$(B)/t_alloc_retry
+# Timed waits by how they ended (../hle_thread.c tw_count, DM_TIMED_WAIT_STATS): 1 ms address waits that time out, signalled event waits, polls and waits without a timeout not counted
+$(B)/t_timedwait: t_timedwait.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_timedwait.c t_condvar_stub.c
+timed-wait: $(B)/t_timedwait
+	$(B)/t_timedwait
 # GPU sync polls woken by their fence (../hle_thread.c syncpoll_sleep, syncpoll_yield, DM_NVN_SYNCPOLL_WAKE): a KTGL-like poll loop against =0, the back-off's longer sleeps, a fence short of the goal,
 # 10,000 racing rounds for lost wakeups, yields that back off, and what is no poll
-$(B)/t_syncpoll_wake: t_syncpoll_wake.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_syncpoll_wake: t_syncpoll_wake.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_syncpoll_wake.c t_condvar_stub.c
 syncpoll-wake: $(B)/t_syncpoll_wake
 	$(B)/t_syncpoll_wake
+$(B)/t_vihist_wake: t_vihist_wake.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_vihist_wake.c t_condvar_stub.c
+vihist-wake: $(B)/t_vihist_wake
+	$(B)/t_vihist_wake
 # Event polls woken by their event (../hle_thread.c evpoll_sleep, DM_NVN_EVPOLL_WAKE): a guest-like poll loop against =0, 20,000 racing rounds for lost wakeups, and what is no poll
-$(B)/t_evpoll_wake: t_evpoll_wake.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_evpoll_wake: t_evpoll_wake.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_evpoll_wake.c t_condvar_stub.c
 evpoll-wake: $(B)/t_evpoll_wake
 	$(B)/t_evpoll_wake
-$(B)/t_preempt: t_preempt.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_preempt: t_preempt.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_preempt.c t_condvar_stub.c
 # the pause tests supply module_of (the stub's reports no guest code) through DM_TEST_MODULE_OF
-$(B)/t_pause: t_pause.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_pause: t_pause.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -I.. $(GINC) -o $@ t_pause.c t_condvar_stub.c
-$(B)/t_pause_stress: t_pause_stress.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_pause_stress: t_pause_stress.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -I.. $(GINC) -o $@ t_pause_stress.c t_condvar_stub.c
 .PHONY: preempt
 preempt: $(B)/t_preempt
@@ -565,19 +600,31 @@ $(B)/t_vorbis: t_vorbis.c ../../third_party/stb_vorbis/stb_vorbis.c | $(B)
 $(B)/t_vorbis_divides: t_vorbis.c ../../third_party/stb_vorbis/stb_vorbis.c | $(B)
 	$(CLANG) -O1 -g -DSTB_VORBIS_DIVIDES_IN_RESIDUE -Wno-unused-function -Wno-tautological-compare -o $@ t_vorbis.c
 run: $(B)/t_movie_vpx
+run: $(B)/t_movie_vp9
 run: $(B)/t_codec_opus
 run: $(B)/t_codec_video
 run: $(B)/t_movie_avc
-$(B)/t_movie_avc: t_movie_avc.c ../hle_movie.c ../hle_movie_aac_order.h ../hle_movie_avc.c ../hle_movie_avc.h ../hle_movie_vt.h $(GAME_DEP) ../gen/vpx/libvpx.a | $(B)
+$(B)/t_movie_avc: t_movie_avc.c ../hle_movie.c ../hle_movie_aac_order.h ../hle_movie_avc.c ../hle_movie_avc.h ../hle_movie_vt.h ../hle_movie_vp9.c ../hle_movie_vp9.h $(GAME_DEP) ../gen/vpx/libvpx.a | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function -Wno-tautological-compare $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -Wl,-dead_strip -o $@ t_movie_avc.c ../gen/vpx/libvpx.a \
 		-framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
-$(B)/t_movie_vpx: t_movie_vpx.c ../hle_movie.c ../hle_movie_aac_order.h $(GAME_DEP) ../gen/vpx/libvpx.a | $(B)
-	$(CLANG) -O1 -g -Wno-unused-function -Wno-tautological-compare $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -Wl,-dead_strip -o $@ t_movie_vpx.c ../gen/vpx/libvpx.a -framework AudioToolbox -framework CoreAudio
+$(B)/t_movie_vpx: t_movie_vpx.c ../hle_movie.c ../hle_movie_aac_order.h ../hle_movie_vp9.c ../hle_movie_vp9.h ../hle_movie_vt.h $(GAME_DEP) ../gen/vpx/libvpx.a | $(B)
+	$(CLANG) -O1 -g -Wno-unused-function -Wno-tautological-compare $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -Wl,-dead_strip -o $@ t_movie_vpx.c ../gen/vpx/libvpx.a -framework AudioToolbox -framework CoreAudio \
+		-framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
+# VP9 on VideoToolbox against libvpx (hle_movie_vp9.c) through movie::Decoder: synthetic libvpx streams (movie_vp9_data.h) with superframes, size changes, a Flush and the end of stream
+$(B)/t_movie_vp9: t_movie_vp9.c movie_vp9_data.h ../hle_movie.c ../hle_movie_aac_order.h ../hle_movie_vp9.c ../hle_movie_vp9.h ../hle_movie_vt.h ../hle_movie_yuv.h $(GAME_DEP) ../gen/vpx/libvpx.a | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-tautological-compare -fsanitize=address,undefined $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -o $@ t_movie_vp9.c ../gen/vpx/libvpx.a \
+		-framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 $(B)/t_codec_opus: t_codec_opus.c ../hle_codec.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_codec_opus.c
-$(B)/t_codec_video: t_codec_video.c movie_vt_data.h ../hle_codec_video.c ../hle_movie.c ../hle_movie_avc.c ../hle_movie_avc.h ../hle_movie_av1.c ../hle_movie_av1.h ../hle_movie_vt.h ../hle_movie_yuv.h ../hle_movie_aac_order.h $(GAME_DEP) ../gen/vpx/libvpx.a ../gen/dav1d/libdav1d.a | $(B)
+$(B)/t_codec_video: t_codec_video.c movie_vt_data.h movie_vp9_data.h ../hle_codec_video.c ../hle_movie.c ../hle_movie_avc.c ../hle_movie_avc.h ../hle_movie_av1.c ../hle_movie_av1.h ../hle_movie_vp9.c ../hle_movie_vp9.h ../hle_movie_vt.h ../hle_movie_yuv.h ../hle_movie_aac_order.h $(GAME_DEP) ../gen/vpx/libvpx.a ../gen/dav1d/libdav1d.a | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-tautological-compare -fsanitize=address,undefined $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/dav1d/include -I../../third_party/stb_vorbis -o $@ t_codec_video.c ../gen/vpx/libvpx.a ../gen/dav1d/libdav1d.a \
 		-framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
+# The same tests built as the iOS app builds the AV1 decoder: DM_NO_DAV1D and no libdav1d.a (no dav1d in the iPhone and iPad app), so it also checks that nothing there needs dav1d
+run: $(B)/t_codec_video_nodav1d
+$(B)/t_codec_video_nodav1d: t_codec_video.c movie_vt_data.h movie_vp9_data.h ../hle_codec_video.c ../hle_movie.c ../hle_movie_avc.c ../hle_movie_avc.h ../hle_movie_av1.c ../hle_movie_av1.h ../hle_movie_vp9.c ../hle_movie_vp9.h ../hle_movie_vt.h ../hle_movie_yuv.h ../hle_movie_aac_order.h $(GAME_DEP) ../gen/vpx/libvpx.a | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-tautological-compare -fsanitize=address,undefined -DDM_NO_DAV1D $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -o $@ t_codec_video.c ../gen/vpx/libvpx.a \
+		-framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
+	@! nm $@ | grep -i dav1d_ || { rm -f $@; echo 'dav1d symbols in the build without dav1d'; exit 1; }   # removed, so the next run checks again
 ../gen/vpx/libvpx.a: FORCE
 	$(MAKE) -C .. GAME=$(GAME) gen/vpx/libvpx.a
 ../gen/dav1d/libdav1d.a: FORCE
@@ -634,7 +681,7 @@ memory-file: $(B)/t_svc_memory $(B)/t_svc_memory_16k
 run: memory memory-dirty memory-profile memory-file
 
 # A native blocking notification wait must release the thread's guest core.
-$(B)/t_notify_sched: t_notify_sched.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../hle_oe.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_notify_sched: t_notify_sched.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../hle_oe.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -I.. $(GINC) -o $@ t_notify_sched.c t_condvar_stub.c
 .PHONY: notify-scheduler
 notify-scheduler: $(B)/t_notify_sched
@@ -643,7 +690,7 @@ notify-scheduler: $(B)/t_notify_sched
 run: notify-scheduler
 
 # A same-core handoff waits without a timer wakeup per handoff (Catherine: Full Body's lock storm), and the menu's focus pair leaves nothing raised
-$(B)/t_handoff_wait: t_handoff_wait.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../hle_oe.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_handoff_wait: t_handoff_wait.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../hle_oe.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -I.. $(GINC) -o $@ t_handoff_wait.c t_condvar_stub.c
 .PHONY: handoff-wait
 handoff-wait: $(B)/t_handoff_wait

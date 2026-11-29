@@ -4,7 +4,9 @@
 // caller one guest frame up; the same caller gives the same id, another caller another; the text the pass dump and the GPU profile print; off by default, on with DM_NVN_PASSDUMP
 // or DM_NVN_GPUPROF, DM_NVN_PASS_LR=1 alone, =0 off even with them; a call from outside any module records none. Then a profile's pass_alternate_sites (DM_NVN_PASS_ALT_LR's
 // entries, nvn_pass_site_alt): matched by a pass's own call or its caller, as an offset from main's base, on the entries' main build only; they turn the tagging on by themselves.
-// Then a profile's pass_lr_skip (site_pick): a pass bound through two wrapper layers is named by the owner's call past them and the owner's caller, on the ranges' main build only
+// Then a profile's pass_lr_skip (site_pick): a pass bound through two wrapper layers is named by the owner's call past them and the owner's caller, on the ranges' main build only.
+// Last, nvnSyncWait's call sites (DM_NVN_SYNCWAIT_SITES, DM_NVN_SYNCSPIN_TRACE; nvn_sws_mode, sws_note, nvn_sws_text), through its real thunk from a "game" wait function with two
+// callers: off by default; each table by site and caller, a blocked wait with its time, zero-timeout polls of an unreached fence counted and of a reached one not; each line its own window
 #include "../nvn/hle_nvn.c"
 #include <mach-o/getsect.h>
 #include <time.h>
@@ -44,6 +46,11 @@ __attribute__((noinline)) static void wrap2(NVNcommandBuffer *c) { wrap2_ra = (u
 __attribute__((noinline)) static void owner_x(NVNcommandBuffer *c) { wrap2(c); __asm__ volatile("" ::: "memory"); }
 __attribute__((noinline)) static void owner_y(NVNcommandBuffer *c) { wrap2(c); __asm__ volatile("" ::: "memory"); }
 __attribute__((noinline)) static void game_caller_b(NVNcommandBuffer *c) { game_bind(c); __asm__ volatile("" ::: "memory"); }
+// The "game"'s sync wait: one wait function (its call of the thunk is the site) and two callers (the site's caller one frame up); wait_from: the wait function's own return address
+static NVNT_nvnSyncWait sync_wait; static uint64_t wait_from;
+__attribute__((noinline)) static int game_wait(const NVNsync *s, uint64_t timeout) { wait_from = (uint64_t)__builtin_return_address(0); int r = sync_wait(s, timeout); __asm__ volatile("" ::: "memory"); return r; }
+__attribute__((noinline)) static int game_wait_a(const NVNsync *s, uint64_t timeout) { int r = game_wait(s, timeout); __asm__ volatile("" ::: "memory"); return r; }
+__attribute__((noinline)) static int game_wait_b(const NVNsync *s, uint64_t timeout) { int r = game_wait(s, timeout); __asm__ volatile("" ::: "memory"); return r; }
 
 // The sites of a recording's SetRenderTargets records, in order
 static int sites_of(NVNcommandHandle h, uint32_t *out, int max) {
@@ -155,6 +162,32 @@ int main(void) {
     ok = n == 1 && nvn_pass_site(s[0], &al, &au);
     CHECK("pass_lr_skip on another main build: the SetRenderTargets call as before", ok && al == pl[0]);
     strcpy(g_main_mod.build_id, B); g_lr_nskip = 0; atomic_store(&g_lr_skip_ok, -1);
+
+    // nvnSyncWait's call sites: a sync never fenced is reached (ALREADY_SIGNALED), one fenced far ahead of the GPU is not (a 2 ms wait times out, a poll answers TIMEOUT_EXPIRED)
+    sync_wait = P(nvnSyncWait);
+    sync_t never = {MAGIC('S', 'Y', 'N', 'C'), 0, 0}, far = {MAGIC('S', 'Y', 'N', 'C'), 1, 1ull << 40};
+    char sw[1024]; uint64_t fa, fb;
+    unsetenv("DM_NVN_SYNCWAIT_SITES"); unsetenv("DM_NVN_SYNCSPIN_TRACE"); atomic_store(&g_sws_mode, -1);
+    for (int i = 0; i < 3; i++) game_wait_a((const NVNsync *)&far, 0);
+    CHECK("sync sites: off by default, nothing recorded", nvn_sws_text(sw, sizeof sw) == 0 && !g_sws_mode);
+    setenv("DM_NVN_SYNCWAIT_SITES", "1", 1); setenv("DM_NVN_SYNCSPIN_TRACE", "1", 1); atomic_store(&g_sws_mode, -1);
+    for (int i = 0; i < 5; i++) game_wait_a((const NVNsync *)&far, 0);
+    fa = wait_from;
+    for (int i = 0; i < 2; i++) game_wait_b((const NVNsync *)&far, 0);
+    fb = wait_from;
+    for (int i = 0; i < 10; i++) game_wait_a((const NVNsync *)&never, 0);   // a reached fence: no poll counted
+    uint64_t w0 = now_ns(); int wr = game_wait_a((const NVNsync *)&far, 2000000); uint64_t wn = now_ns() - w0;   // blocked about 2 ms, timed out
+    game_wait_b((const NVNsync *)&never, 1000000);   // a wait with a timeout that did not block
+    size_t swn = nvn_sws_text(sw, sizeof sw); printf("  text: \"%s\"\n", sw);
+    char ea[64], eb[64], wa[64]; uint64_t tb2 = (uint64_t)(uintptr_t)text;
+    snprintf(ea, sizeof ea, " from main+%#llx 5", (unsigned long long)(fa - tb2)); snprintf(eb, sizeof eb, " from main+%#llx 2", (unsigned long long)(fb - tb2));
+    snprintf(wa, sizeof wa, " from main+%#llx 1 waits ", (unsigned long long)(fa - tb2));
+    const char *bw = strstr(sw, "blocked waits "), *zp = strstr(sw, "zero-timeout polls of an unreached fence "), *pa = zp ? strstr(zp, ea) : NULL, *pb = zp ? strstr(zp, eb) : NULL, *wa_ = bw ? strstr(bw, wa) : NULL;
+    double ms = wa_ ? atof(wa_ + strlen(wa)) : 0;
+    CHECK("sync sites: zero-timeout polls of an unreached fence by site and caller, most first; reached ones not counted", swn && zp && pa && pb && pa < pb && !strstr(zp, " 10"));
+    CHECK("  a blocked wait named by site and caller with its time, the longest first", wr == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED && bw && wa_ && wa_ < zp && ms >= 1.5 && ms <= wn / 1e6 + 0.5);
+    CHECK("  each line its own window", nvn_sws_text(sw, sizeof sw) == 0);
+    unsetenv("DM_NVN_SYNCWAIT_SITES"); unsetenv("DM_NVN_SYNCSPIN_TRACE"); atomic_store(&g_sws_mode, -1);
     printf("%d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

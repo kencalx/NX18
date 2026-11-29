@@ -30,6 +30,7 @@
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include "dm_line.h"   // DM_LINE (g_fast)
 
 // Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions
 enum { UE5, UE4_27, UE5_6, UE3, UE4_27_ASYNC_TRIM };
@@ -63,7 +64,8 @@ static void used(int64_t d) {
 // threads' frees no longer push out
 enum { LATE_T = 64, USED_BATCH = 1 << 20 };
 typedef struct { int64_t d; unsigned i; struct { void *p; size_t n; } late[LATE_T]; } ue_tls_t;
-static _Alignas(128) int g_fast;   // set by zone_ready before guest code runs
+DM_LINE(int, g_fast);   // set by zone_ready before guest code runs
+#define g_fast (g_fast_line_.g_fast)
 static pthread_key_t g_ue_key;
 static size_t sz(const void *p) { return g_fast ? g_zone->size(g_zone, p) : malloc_size(p); }
 static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and the pending count to the shared one

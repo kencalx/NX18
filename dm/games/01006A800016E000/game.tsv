@@ -43,3 +43,9 @@ depth_mode	zero
 # ---- Shader split (shader_split.py; data.arc's current files, smash_arc.py) ----
 shader_groups	/data.arc/SHDR=shdr /data.arc/EFFN=effect /data.arc/SARC=ui
 shader_note	Super Smash Bros. Ultimate shaders
+
+# ---- Diagnostics ----
+# The bind layer a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s1-ghidra-2026-11-29.md E12): the
+# OutputMergerStage_NX methods main+0x37f1f40..+0x3801cf0, among them SetRenderTargets' two readers main+0x3800ff0 (bind slot 4) and main+0x3801b20, and the clears main+0x38009b0.
+# The ends are function starts from main's eh_frame (the study's draft, 0x37f1f00-0x3801d00, cut functions at both ends). Checked on 21450c64 by disassembly (2026-11-29)
+pass_lr_skip	21450c647b8c5940ed5b68218ea128fd:0x37f1f40-0x3801cf0

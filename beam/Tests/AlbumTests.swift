@@ -30,6 +30,20 @@ import Testing
         #expect(items[1].downloading && !items[2].downloading, "the placeholder is listed as downloading, under the name it will have")
     }
 
+    @Test func heicAndPngCaptures() throws {   // screenshots are HEIC now (nvn_mtl.m capture_encode); the PNGs taken before stay in the Album beside them
+        let home = FileManager.default.temporaryDirectory.appending(path: "beam-album-\(UUID().uuidString)"); defer { try? FileManager.default.removeItem(at: home) }
+        let mac = home.appending(path: "Library/Application Support/nxnative/0100ABC0000A0000/Captures"), nx = home.appending(path: "NX 18/0100ABC0000A0000/Captures")
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        try file(mac.appending(path: "2026-11-25 21.04.17.png"), t)
+        try file(mac.appending(path: "2026-11-29 10.00.00.heic"), t + 60)
+        try file(mac.appending(path: "2026-11-29 10.00.05.HEIC"), t + 65)
+        try file(mac.appending(path: "2026-11-29 10.00.10.heic.part"), t + 70)   // still being written
+        try file(nx.appending(path: ".2026-11-29 10.01.00.heic.icloud"), t + 120)   // from the iPhone, not downloaded yet
+        let items = Album.items(titleID: "0100ABC0000A0000", nx18: home.appending(path: "NX 18"), myFiles: nil, home: home, download: false)
+        #expect(items.map(\.url.lastPathComponent) == ["2026-11-29 10.01.00.heic", "2026-11-29 10.00.05.HEIC", "2026-11-29 10.00.00.heic", "2026-11-25 21.04.17.png"])
+        #expect(items.allSatisfy { $0.kind == .screenshot })
+    }
+
     @Test func folderFoundByItsProfile() throws {   // a folder of any name, found by the Profile the game apps keep in it
         let home = FileManager.default.temporaryDirectory.appending(path: "beam-album-\(UUID().uuidString)"); defer { try? FileManager.default.removeItem(at: home) }
         let drive = home.appending(path: "Library/Mobile Documents/com~apple~CloudDocs")

@@ -24,6 +24,10 @@
 #   DMUIFontName (dm/host/ui_font.h registers it at launch; every NX 18 text takes it). Without it the app has no dm/uifont (one an earlier build left in DerivedData is removed) and draws with the system font
 #   both are also the launcher's defaults (dm/launcher.json from dm/games/settings.py; the player's choice there wins over them, Documents/env.txt over the choice);
 #   the IPA name, code modules, RomFS marker and shader tables come from the game profile
+#   DM_DEVICE=iphone | ipad is the device the app is built for (tools/devices.py; the NSP script's --device): iphone (the default) is the A20 build, as always; ipad the build for iPads with an
+#   M3 or later: -mcpu=apple-m3 and the iPad family only (DM_CPU / DM_DEVICE_FAMILY in Gen/dm.xcconfig), the M3 / M4 / M5 and A20 Pro GPUs' pipeline archive unless DM_PSO_GPUS names others, DMDevice ipad
+#   in Info.plist, the IPA <name>-iPad.ipa, and its own pkg-ipad, xcode-dd-ipad, pso/bundle-ipad and Xcode project folder (xcode-ipad), so either build leaves the other's as it is. The project's
+#   "Check the CPU target" phase stops an iPad build that holds an instruction the M3 lacks (tools/cpu_scan.py)
 #   PROGRAMS_TSV=<file> (the NSP script, a multi-program application: Super Mario 3D All-Stars): one app holding several programs, one row each, "<index>\t<profile>\t<patched>\t<RomFS>\t<iOS shaders>\t<graphics API>",
 #   program 0's being GAME / PATCHED / ROMFS / MSL_IOS / GFXAPI (the app's name, version, icon and identity are its). Each program's modules go in sections tagged p<N> (gen_embed.py --tag),
 #   its tables and launcher settings in dm/p<N>/, its RomFS and offline HTML pages in p<N>/, its shader libraries in msl/p<N>/, and the host is built over a table of their profiles
@@ -37,12 +41,16 @@ export GAME; GD=$(python3 "$DM/games/game.py" dir "$GAME") || die "no game profi
 gp() { python3 "$DM/games/game.py" "$GAME" "$1" || die "game profile $GD: $1"; }   # read a key of the game profile
 [ -f "$GD/game.tsv" ] || die "no game profile $GD/game.tsv"
 [ -n "${W:-}" ] || die "W is not set: W=<NSP folder>/$GAME-work (the game's work folder) $0"
+DM_DEVICE=${DM_DEVICE:-iphone}; export DM_DEVICE
+dev() { python3 "$IOS_SOURCE/tools/devices.py" get "$DM_DEVICE" "$1"; }   # one of the device's settings (devices.py)
+dev cpu > /dev/null 2>&1 || die "DM_DEVICE=$DM_DEVICE: it must be $(python3 "$IOS_SOURCE/tools/devices.py" list | sed 's/ / or /g')"
+DSFX=$(dev suffix)   # the device's own folders and names: empty for the iPhone, -ipad for the iPad
 PKG=$(gp package)
 if [ -z "${ROMFS:-}" ] && [ -f "$W/data/$PKG/RomFS.img" ]; then ROMFS=$W/data/$PKG/RomFS.img; fi
 PATCHED=${PATCHED:-$W/build/patched_$PKG}; ROMFS=${ROMFS:-$W/data/$PKG/RomFS}; MSL_IOS=${MSL_IOS:-$W/build/ios/dmsh_b}; AOC=${AOC-$W/data/aoc}
 PREPARE_XCODE=NO; [ "${1:-}" != --prepare-xcode ] || PREPARE_XCODE=YES
-OUT_IPA=${1:-$(dirname "$W")/$(gp ipa)}; O=$W/build/ios/pkg; DD=$O/dd
-XCODE_DD=${DM_XCODE_DERIVED_DATA:-$W/build/ios/xcode-dd}
+OUT_IPA=${1:-$(dirname "$W")/$(python3 "$IOS_SOURCE/tools/devices.py" ipa "$DM_DEVICE" "$(gp ipa)")}; O=$W/build/ios/pkg$DSFX; DD=$O/dd
+XCODE_DD=${DM_XCODE_DERIVED_DATA:-$W/build/ios/xcode-dd$DSFX}
 MARKER=$(gp romfs_marker)
 NACP=$W/data/v0/control.nacp; [ -f "$NACP" ] || NACP=$(dirname "$ROMFS")/control.nacp
 [ -n "${DM_DISPLAY_NAME:-}" ] || DM_DISPLAY_NAME=$(python3 "$DM/tools/nacp.py" "$NACP") || die "no game name in $NACP (re-extract with nx_extract, or set DM_DISPLAY_NAME)"
@@ -53,7 +61,7 @@ export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-org.nxnative.$(echo "$GAME" | tr 'A
 if [ "${DM_SHOW_FPS:-0}" = 1 ]; then export DM_SHOW_FPS=YES; else export DM_SHOW_FPS=NO; fi
 export DM_LANG=${DM_LANG:-en-US}
 if [ "$PREPARE_XCODE" = YES ]; then
-  IOS=${DM_XCODE_PROJECT_DIR:-$W/xcode}
+  IOS=${DM_XCODE_PROJECT_DIR:-$W/xcode$DSFX}
   mkdir -p "$IOS" || die "mkdir $IOS"
   IOS=$(cd "$IOS" && pwd)
   [ "$IOS" != "$IOS_SOURCE" ] || die "the per-game Xcode project must be outside dm/ios"
@@ -62,6 +70,8 @@ if [ "$PREPARE_XCODE" = YES ]; then
   cp "$IOS_SOURCE/project.yml" "$IOS/project.yml" || die "copy project template"
   cd "$IOS" || die "cd $IOS"
   DM_SCHEME_NAME="$(echo "$DM_DISPLAY_NAME" | tr '/:' '__') ($GAME)"   # the scheme file is named after it
+  # the iPad build's project sits beside the iPhone build's in the same workspace: its scheme says so, so the one picked in Xcode for an iPad is never the A20 build
+  [ -z "$DSFX" ] || DM_SCHEME_NAME="$DM_SCHEME_NAME for $(dev name)"
 
 else DM_SCHEME_NAME=DmIOS; fi
 export DM_SCHEME_NAME
@@ -104,9 +114,11 @@ if [ -n "${PROGRAMS_TSV:-}" ]; then
 fi
 
 t "app: $DM_DISPLAY_NAME $DM_APP_VERSION ($DM_BUNDLE_ID), language $DM_LANG$([ $DM_SHOW_FPS = YES ] && echo ', frame-rate counter on')"
+t "device: $(dev name) ($(dev cpu), device family $(dev family))"
 t "generate Gen/ (host sources, embedded modules, tables)"
 rm -rf Gen && mkdir -p Gen/dm || die "mkdir Gen"
 python3 tools/gen_build.py "$DM/host" Gen > Gen/dm.xcconfig || die "gen_build"
+python3 tools/devices.py xcconfig "$DM_DEVICE" >> Gen/dm.xcconfig || die "devices.py xcconfig"   # DM_CPU and DM_DEVICE_FAMILY, which project.yml's -mcpu and TARGETED_DEVICE_FAMILY read
 # NX18_DEV, the owner's developer switch (dm/tools/nx18_dev.py, docs/development.md): the app is compiled with DM_DEV_BUILD=1, so a player build (DM_PLAYER_BUILD=1) takes
 # env.txt's DM_NVN_* and DM_SLOWFRAME lines too (player_env.h) and the app's log names a developer build. Off: Gen/dm.xcconfig as before
 if NX18_DEV_SOURCE=$(python3 "$DM/tools/nx18_dev.py"); then
@@ -153,9 +165,10 @@ else TD=Gen/dm; program_tables; LJ=Gen/dm/launcher.json; fi
 PSO=; PG=$(python3 "$DM/games/game.py" "$GAME" pso_gpu '') || die "game profile $GD: pso_gpu"
 PGK=g19p; N=0; for w in $PG; do case $w in none) N=9; break ;; esac; case ${w#applegpu_} in '' | *[!A-Za-z0-9]*) N=9; break ;; esac; N=$((N+1)); done
 if [ "$PG" ]; then case $N in 1 | 2 | 3 | 4) PGK=$(echo "$PG" | tr -s ' \t' ',') ;; *) t "profile $GD: pso_gpu '$PG' is not 1-4 whitespace-separated GPU architectures (each one such as g18p or applegpu_g19p, with or without the applegpu_ prefix; there is no none: DM_PSO_GPUS=none builds no archive) - taking g19p" ;; esac; fi
+[ -z "$DSFX" ] || PGK=$(dev gpus)   # the iPad build: the iPad GPUs (devices.py), not the profile's, which are the iPhone's
 if [ -n "${DM_PSO_GPUS+set}" ]; then GPUS=$DM_PSO_GPUS; else GPUS=$PGK; fi
 if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ] && [ "$GPUS" != none ] && [ -f "$GD/shader_pairs.tsv" ]; then
-  PSO=$W/build/ios/pso/bundle
+  PSO=$W/build/ios/pso/bundle$DSFX   # one per device: pso_offline.py removes the architectures a run does not ask for from its folder (the groups in pso/work are per architecture, shared)
   t "pipeline archive for $GPUS (metal-tt; minutes when its inputs changed)"
   python3 "$DM/gfx/tools/pso_offline.py" --game "$GAME" --msl "$MSL_IOS/b-$V" --out "$PSO" --work "$W/build/ios/pso/work" --gpu "$GPUS" ${DM_PSO_IOS_MIN:+--os-min "$DM_PSO_IOS_MIN"} \
     | while IFS= read -r ln; do t "$ln"; done
@@ -248,6 +261,8 @@ COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -
 # DMRelease: NX 18's release name (dm/RELEASE), shown under the game's version on the Gate with the commit
 REL=$(head -n 1 "$DM/RELEASE" 2> /dev/null | tr -d '\r') && [ -n "$REL" ] && { /usr/libexec/PlistBuddy -c "Add :DMRelease string $REL" Gen/Info.plist > /dev/null || die "DMRelease"; }
 case "$MSLDIR" in b-*) /usr/libexec/PlistBuddy -c "Add :DMChain string ${MSLDIR#b-}" Gen/Info.plist > /dev/null || die "DMChain";; esac
+# DMDevice: the device the app is built for (iphone, ipad; tools/devices.py), for Beam and other tools to read from the app or the IPA (the app's code does not read it: the iPhone build stays the same)
+plutil -insert DMDevice -string "$DM_DEVICE" Gen/Info.plist || die "DMDevice"
 # DMBuiltBy / DMBuildID (G17, gate-ui §20.5a): the builder's Profile name at build time (only when the NSP script found one) and a build ID, new for every build (one is made
 # here when the script gave none). plutil takes each value as one argument, so a space or an apostrophe in a name needs no quoting
 [ -n "${DM_BUILT_BY:-}" ] && { plutil -insert DMBuiltBy -string "$DM_BUILT_BY" Gen/Info.plist || die "DMBuiltBy"; }
@@ -293,12 +308,12 @@ if [ "$PREPARE_XCODE" = YES ]; then
   exit 0
 fi
 
-t "xcodebuild (Release, unsigned, iPhone + iPad)"
+t "xcodebuild (Release, unsigned, $([ -z "$DSFX" ] && echo 'iPhone + iPad, A20' || echo 'iPad, M3'))"
 mkdir -p "$O"
 xcodebuild -project DmIOS.xcodeproj -scheme DmIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DM_COPY_GAME_RESOURCES=NO \
   DM_XCODE_OUTPUT_ROOT="$DD" SYMROOT="$DD/Build/Products" OBJROOT="$DD/Build/Intermediates.noindex" build > "$O/build.log" 2>&1 \
-  || { grep -E 'error:' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
+  || { grep -E 'error:|\[RED\]' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
 # SYMROOT and OBJROOT above keep the unsigned build separate from the interactive Xcode app.
 APP=$DD/Build/Products/Release-iphoneos/DmIOS.app
 [ -n "$APP" ] && [ -d "$APP" ] || die "no built app"; t "app: $APP"

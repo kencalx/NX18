@@ -672,12 +672,12 @@ static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) 
     pthread_mutex_unlock(&g_pq_mu);
     int submitted; @autoreleasepool { submitted = present_now(&it.t, it.period, it.frame, ticket, it.crop, dr, target_ts); mtl_tex_unpin(it.t.serial); }
     if (rep_on()) rep_note(&it, ticket, submitted);   // the present repeat shows this real frame again on the ticks after it that take no frame (a hitch, a clock kick's hold)
-    if (!submitted) { pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); }
+    if (!submitted) { pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); pthread_mutex_unlock(&g_pq_mu); }
     return 1;
 }
 // Under g_pq_mu: a pending real frame that will not be shown (a suspend, a discard, a stall): counted as dropped, its texture unpinned. Returns its ticket (0: none)
 static uint64_t fg_drop_pending_locked(void) {
     uint64_t t = fg_flush(&g_fg_seq);
-    if (t) { g_pres[t % PRING] = (pres_ent){t, -1}; mtl_tex_unpin(g_fg_pend_it.t.serial); g_link_dropped++; if (g_pq_done < t) g_pq_done = t; atomic_store(&g_fg_prev_ticket, 0); pthread_cond_broadcast(&g_pq_cv); }
+    if (t) { g_pres[t % PRING] = (pres_ent){t, -1}; mtl_tex_unpin(g_fg_pend_it.t.serial); g_link_dropped++; if (g_pq_done < t) g_pq_done = t; atomic_store(&g_fg_prev_ticket, 0); pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); }
     return t;
 }

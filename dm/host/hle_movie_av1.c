@@ -1,12 +1,16 @@
 // AV1 for the nn::codec decoders (hle_codec_video.c): Fire Emblem Fortune's Weave's 82 movies are AV1 in WebM (2560x1440). Two backends behind one interface: Apple's VideoToolbox, whose AV1
 // decoder is hardware only (Apple M3 and A17 Pro on), and dav1d (dm/third_party/dav1d) on older chips, for a stream VideoToolbox refuses, or with DM_AV1_DAV1D=1 on any chip. The movie module
 // aborts on a decoder that does not initialize (movie::detail::InitializeDecoderByTransferMemory, subsdk2+0xf9b4), so without one a game with AV1 movies could not run there.
+// The iOS build has no dav1d (DM_NO_DAV1D, dm/host/Makefile NO_DAV1D=1): every supported iPhone and iPad (iPhone 18 on, iPad with M3 on) decodes AV1 in hardware. There a stream
+// VideoToolbox refuses, or a device without the decoder, gives one red line naming the stream, and its units no picture: the movie runs to its end without pictures, the game goes on
 // VideoToolbox wants a format description holding the stream's av1C record (ISO-BMFF AV1 binding, 2.3.3): four bytes read from the sequence header, then that header's OBU. The decoder API takes no
 // configuration for AV1, so the sequence header comes from the stream, where every key frame carries one (AV1 5.5); a changed one makes a new session. A temporal unit goes in whole, its OBUs in
 // the low-overhead format WebM and the SDK's demuxer keep them in (each with its size). Decoding is synchronous and a temporal unit shows at most one frame, in presentation order, so no queue
 #include "hle.h"
 #include <VideoToolbox/VideoToolbox.h>
+#ifndef DM_NO_DAV1D
 #include "dav1d/dav1d.h"
+#endif
 #include "hle_movie_av1.h"
 #include "hle_movie_vt.h"
 
@@ -14,28 +18,52 @@ struct mav1 {
     uint8_t seq[512]; size_t nseq;
     CMVideoFormatDescriptionRef fd; VTDecompressionSessionRef vs;
     CVPixelBufferRef got, locked;
-    int soft;                     // dav1d decodes: no hardware decoder, DM_AV1_DAV1D=1, or a stream VideoToolbox refused (until mav1_reset)
+    int soft;                     // dav1d decodes: no hardware decoder, DM_AV1_DAV1D=1, or a stream VideoToolbox refused (until mav1_reset). DM_NO_DAV1D: no decoder for the stream
+#ifndef DM_NO_DAV1D
     Dav1dContext *dav1d; Dav1dPicture pic; int has_pic;
     uint8_t *y8, *uv; size_t ny8, nuv;   // dav1d's picture as NV12: the chroma interleaved, and the luma of a 10- or 12-bit stream shifted to 8 bits
+#else
+    int told;                     // the stream's red line is out (until mav1_reset)
+    char why[128];                // what VideoToolbox refused (av1_open), for that line
+#endif
     int red;
     int restart, restarts;         // movie_vt_restart: replaying into a new session was not possible (hle_movie_vt.h), so a new one starts at the next key frame
     CVPixelBufferRef last;         // movie_vt_restart: the last picture VideoToolbox gave (retained), shown again for each unit while waiting for a key frame
     movie_vt_history history;      // the compressed units since the last shown key frame, replayed into a new session after iOS invalidated the old one (hle_movie_vt.h)
 };
+#ifndef DM_NO_DAV1D
 static int hw_av1(void) { const char *e = getenv("DM_AV1_DAV1D"); return !(e && *e && *e != '0') && VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1); }
+#else
+static int hw_av1(void) {   // DM_AV1_DAV1D=1 has nothing to pick here: VideoToolbox decodes
+    const char *e = getenv("DM_AV1_DAV1D");
+    if (e && *e && *e != '0') { static int once; if (!once++) LOG("[movie] AV1: DM_AV1_DAV1D=1 is ignored: dav1d is not in this build (iPhone and iPad decode AV1 in hardware), VideoToolbox decodes"); }
+    return VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+}
+#endif
 mav1 *mav1_new(movie_vt_control *control) { mav1 *a = calloc(1, sizeof *a); if (!a) die("movie: AV1 decoder allocation failed"); a->soft = !hw_av1(); a->history.control = control; return a; }
+#ifndef DM_NO_DAV1D
 const char *mav1_backend(const mav1 *a) { return a->soft ? "dav1d" : "VideoToolbox"; }
+#else
+const char *mav1_backend(const mav1 *a) { return a->soft ? "no decoder: no AV1 hardware, and no dav1d in this build" : "VideoToolbox"; }
+#endif
 static void unlock_picture(mav1 *a) {
     if (a->locked) { CVPixelBufferUnlockBaseAddress(a->locked, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(a->locked); a->locked = NULL; }
+#ifndef DM_NO_DAV1D
     if (a->has_pic) { dav1d_picture_unref(&a->pic); a->has_pic = 0; }
+#endif
 }
 static void av1_close(mav1 *a) {
     if (a->vs) { VTDecompressionSessionWaitForAsynchronousFrames(a->vs); VTDecompressionSessionInvalidate(a->vs); CFRelease(a->vs); a->vs = NULL; }
     if (a->fd) { CFRelease(a->fd); a->fd = NULL; }
     if (a->got) { CVPixelBufferRelease(a->got); a->got = NULL; }
 }
+#ifndef DM_NO_DAV1D
 void mav1_reset(mav1 *a) { unlock_picture(a); av1_close(a); movie_vt_clear(&a->history); if (a->last) { CVPixelBufferRelease(a->last); a->last = NULL; } a->nseq = 0; a->restart = 0; if (a->dav1d) dav1d_flush(a->dav1d); a->soft = !hw_av1(); }
 void mav1_free(mav1 *a) { if (a) { mav1_reset(a); if (a->dav1d) dav1d_close(&a->dav1d); free(a->y8); free(a->uv); free(a); } }
+#else
+void mav1_reset(mav1 *a) { unlock_picture(a); av1_close(a); movie_vt_clear(&a->history); if (a->last) { CVPixelBufferRelease(a->last); a->last = NULL; } a->nseq = 0; a->restart = 0; a->told = 0; a->why[0] = 0; a->soft = !hw_av1(); }
+void mav1_free(mav1 *a) { if (a) { mav1_reset(a); free(a); } }
+#endif
 
 // ---- The sequence header (AV1 5.5), read as far as the colour config ----
 typedef struct { const uint8_t *p; size_t n, bit; int bad; } av1_bits;
@@ -155,12 +183,18 @@ static void av1_on_frame(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl
     if (a->got) CVPixelBufferRelease(a->got);
     a->got = CVPixelBufferRetain(img);
 }
+// Why av1_open has no session: the decoder's first red line; without dav1d, the reason the stream's own red line gives (no_decoder)
+#ifndef DM_NO_DAV1D
+#define OPEN_FAIL(...) do { if (!a->red++) LOG("[RED] movie: " __VA_ARGS__); } while (0)
+#else
+#define OPEN_FAIL(...) snprintf(a->why, sizeof a->why, __VA_ARGS__)
+#endif
 // 1 = a session; 0 = none (a red line); -1 = none yet: restarting after iOS invalidated the session, and iOS refused a new hardware session for now; -2 = Stop / Flush / Finalize
 // cancelled a wait for the app to become active (hle_movie_vt.h)
 static int av1_open(mav1 *a, const uint8_t *seq, size_t n, int restarting) {
     av1_close(a);
     uint8_t rec[4 + sizeof a->seq]; int w = 0, h = 0;
-    if (n > sizeof a->seq || !mav1_av1c(seq, n, rec, &w, &h)) { if (!a->red++) LOG("[RED] movie: an AV1 sequence header the host cannot read (%zu bytes)", n); return 0; }
+    if (n > sizeof a->seq || !mav1_av1c(seq, n, rec, &w, &h)) { OPEN_FAIL("an AV1 sequence header the host cannot read (%zu bytes)", n); return 0; }
     memcpy(rec + 4, seq, n);
     CFDataRef data = CFDataCreate(NULL, rec, (CFIndex)(4 + n));
     const void *ak[] = {CFSTR("av1C")}, *av[] = {data};
@@ -168,7 +202,7 @@ static int av1_open(mav1 *a, const uint8_t *seq, size_t n, int restarting) {
     const void *ek[] = {kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms}, *ev[] = {atoms};
     CFDictionaryRef ext = CFDictionaryCreate(NULL, ek, ev, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(atoms);
     OSStatus st = CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_AV1, w, h, ext, &a->fd); CFRelease(ext);
-    if (st) { if (!a->red++) LOG("[RED] movie: no format description for AV1 (%d)", (int)st); return 0; }
+    if (st) { OPEN_FAIL("no format description for AV1 (%d)", (int)st); return 0; }
     int32_t pf = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
     const void *k[] = {kCVPixelBufferPixelFormatTypeKey}, *v[] = {num};
@@ -177,11 +211,12 @@ static int av1_open(mav1 *a, const uint8_t *seq, size_t n, int restarting) {
     st = movie_vt_create(&a->history, a->fd, attrs, &cb, &a->vs); CFRelease(attrs);   // waits while the app is inactive (hle_movie_vt.h)
     if (st == MOVIE_VT_CANCELLED) { a->vs = NULL; return -2; }
     if (st && restarting && st == kVTVideoDecoderNotAvailableNowErr) { a->vs = NULL; return -1; }
-    if (st) { if (!a->red++) LOG("[RED] movie: VideoToolbox cannot create an AV1 session (%d)", (int)st); a->vs = NULL; return 0; }
+    if (st) { OPEN_FAIL("VideoToolbox cannot create an AV1 session (%d)", (int)st); a->vs = NULL; return 0; }
     if (a->seq != seq) memcpy(a->seq, seq, n); a->nseq = n;
     static int once; if (!once++) LOG("[movie] AV1: VideoToolbox decoding %dx%d, profile %d level %d", w, h, rec[1] >> 5, rec[1] & 31);
     return 1;
 }
+#ifndef DM_NO_DAV1D
 // ---- dav1d ----
 static void d_log(void *cookie, const char *fmt, va_list ap) {
     (void)cookie; char b[256]; vsnprintf(b, sizeof b, fmt, ap);
@@ -239,6 +274,22 @@ static int decode_dav1d(mav1 *a, const uint8_t *data, size_t n, mav1_picture *ou
     if (!dav1d_nv12(a, &a->pic, out)) { if (!a->red++) LOG("[RED] movie: no memory for a %dx%d AV1 picture", a->pic.p.w, a->pic.p.h); return -1; }
     return 1;
 }
+#else
+// ---- No decoder (the iOS build, no dav1d) ----
+// One red line for the stream, naming it from its sequence header (this unit's, else the last one VideoToolbox took), then no picture for any unit until mav1_reset: as when a
+// decoder refuses every unit, the player gets no pictures, the end of the stream still comes (hle_codec_video.c eos_pending), and the movie ends there
+static int no_decoder(mav1 *a, const uint8_t *data, size_t n) {
+    if (a->told) return -1;
+    a->told = 1;
+    size_t seqn = 0; const uint8_t *seq = find_seq(data, n, &seqn);
+    if (!seq && a->nseq) { seq = a->seq; seqn = a->nseq; }
+    uint8_t c[4]; int w = 0, h = 0; char stream[64] = "an AV1 stream";
+    if (seq && mav1_av1c(seq, seqn, c, &w, &h)) snprintf(stream, sizeof stream, "the %dx%d AV1 stream (profile %d, level %d)", w, h, c[1] >> 5, c[1] & 31);
+    LOG("[RED] movie: no decoder for %s: %s, and this build has no dav1d; the movie plays to its end without pictures", stream,
+        a->why[0] ? a->why : "this device has no hardware AV1 decoder");
+    return -1;
+}
+#endif
 
 // A VideoToolbox picture, locked until the next decode, as the interface gives it
 static int vt_picture(mav1 *a, CVPixelBufferRef pb, mav1_picture *out) {
@@ -256,7 +307,11 @@ static int vt_picture(mav1 *a, CVPixelBufferRef pb, mav1_picture *out) {
 static int av1_still(mav1 *a, mav1_picture *out) { return a->last ? vt_picture(a, CVPixelBufferRetain(a->last), out) : 0; }
 int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
     unlock_picture(a);
+#ifndef DM_NO_DAV1D
     if (a->soft) return decode_dav1d(a, data, n, out);
+#else
+    if (a->soft) return no_decoder(a, data, n);
+#endif
     size_t seqn = 0; const uint8_t *seq = find_seq(data, n, &seqn);
     int restarting = a->restart;
     if (a->restart) {   // iOS invalidated the session and no replay could rebuild it: the temporal units before the next key frame refer to pictures that went with it, so none is decoded (no garbage: the last picture again)
@@ -271,9 +326,14 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
             static int log; if (log++ < 8) LOG("[movie] AV1: VideoToolbox's decoder is not available yet (the app still inactive), restarting at the next key frame");
             av1_close(a); a->restart = 1; return av1_still(a, out);
         }
-        if (!o) {   // a stream VideoToolbox does not take: dav1d from this temporal unit on (it holds the sequence header)
+        if (!o) {   // a stream VideoToolbox does not take: dav1d from this temporal unit on (it holds the sequence header); without dav1d, no decoder for it
+#ifndef DM_NO_DAV1D
             LOG("[movie] AV1: dav1d decodes the stream instead"); av1_close(a); a->soft = 1;
             return decode_dav1d(a, data, n, out);
+#else
+            av1_close(a); a->soft = 1;
+            return no_decoder(a, data, n);
+#endif
         }
         if (!a->vs) return 0;   // the stream's first sequence header has not come
         CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL; size_t ssz = n;
@@ -291,7 +351,12 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
                 else if (opened == 1) {
                     st = movie_vt_replay(&a->history, a->vs);
                     if (!st) st = movie_vt_submit(&a->history, a->vs, sb, NULL);
-                } else break;   // no new session: movie_vt_restart below, or the red line
+                } else {   // no new session: movie_vt_restart below, or the red line
+#ifdef DM_NO_DAV1D
+                    if (!opened && !a->red++) LOG("[RED] movie: %s", a->why);   // av1_open's reason, as the Mac logs it there (no_decoder, which gives it otherwise, is not reached from here)
+#endif
+                    break;
+                }
             }
             if (!st) movie_vt_remember(&a->history, sb);
         }

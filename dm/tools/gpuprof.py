@@ -9,6 +9,8 @@ line per phase. This tool reads both:
   gpuprof.py log.txt --by class            the same by size class relative to the frame's largest colour pass (full, half, quarter ... per axis: the same for every game)
   gpuprof.py log.txt --by site             the same by the game's call site of each pass's SetRenderTargets and its caller (DM_NVN_PASS_LR, on with DM_NVN_GPUPROF; past a profile's
                                            pass_lr_skip wrappers), and with DM_NVN_PASS_ALT_RT=1 by its targets too, as a pass_alternate shape (rt WxH:colour/depth or cube:colour)
+  gpuprof.py log.txt --by key              the same by the pass's key: its first draw's vertex and fragment shaders, its size and formats (DM_NVN_PASS_KEY's; for engines that bind
+                                           every pass from one function, Unreal and RE Engine, where a call site names no pass)
   gpuprof.py log.txt --frames 600 1200     only those frames
   gpuprof.py log.txt --timeline 600        every encoder of frame 600 in GPU order, with the idle gaps between them
   gpuprof.py log.txt --ab                  the [ab] phases: medians per configuration and the difference from the base
@@ -21,6 +23,7 @@ import argparse, collections, re, statistics, sys
 ENC = re.compile(r'\[gpuprof\] F(\d+)\s+(\d+)\s+([\d.]+) us (render pass|compute / copy)(.*)')
 RP = re.compile(r'^ (\d+) (\d+)x(\d+) colors (\d+) depth (\d+) loads (\d+) draws (\d+) start ([+-][\d.]+) seg (\d+)(?: load (\d+) KB store (\d+) KB)?(?: fmt (\d+)/(\d+))?')
 SITE = re.compile(r' site (\S+)(?: from (\S+))?')   # the pass's guest call site and its caller (DM_NVN_PASS_LR), at the line's end
+KEY = re.compile(r' vs (\S+) fs (\S+)')   # the pass's first draw's vertex and fragment shader keys ('-' none)
 RT = re.compile(r' rt (\S+)$')   # its targets as a pass_alternate shape, after the site (DM_NVN_PASS_ALT_RT): part of the site group
 CP = re.compile(r'^ after pass (\d+) start ([+-][\d.]+) seg (\d+) copies (\d+) \(uniform updates (\d+)\) dispatches (\d+)')
 FRAME = re.compile(r'\[gpuprof\] frame (\d+): render ([\d.]+) ms, compute / copy ([\d.]+) ms over (\d+) encoders.*?first start to last end ([\d.]+) ms')
@@ -43,7 +46,7 @@ def fmt_name(v):
     return MTL_FORMATS.get(v, str(v)) if v else '-'
 
 
-Enc = collections.namedtuple('Enc', 'frame idx us kind pass_ w h colors depth loads draws start seg load_kb store_kb cfmt dfmt copies ubd dispatches site', defaults=('',))
+Enc = collections.namedtuple('Enc', 'frame idx us kind pass_ w h colors depth loads draws start seg load_kb store_kb cfmt dfmt copies ubd dispatches site key', defaults=('', ''))
 
 
 def parse(lines):
@@ -58,10 +61,11 @@ def parse(lines):
                 r = RP.match(rest)
                 if not r: continue
                 g = [int(x) if x is not None else 0 for x in (r.group(1), r.group(2), r.group(3), r.group(4), r.group(5), r.group(6), r.group(7))]
-                st, rt = SITE.search(rest), RT.search(rest)
+                st, rt, ky = SITE.search(rest), RT.search(rest), KEY.search(rest)
                 e = Enc(f, idx, us, 'R', g[0], g[1], g[2], g[3], g[4], g[5], g[6], float(r.group(8)), int(r.group(9)),
                         int(r.group(10) or 0), int(r.group(11) or 0), int(r.group(12) or 0), int(r.group(13) or 0), 0, 0, 0,
-                        ' '.join(x for x in ((st.group(1) + (f' from {st.group(2)}' if st.group(2) else '')) if st else '', f'rt {rt.group(1)}' if rt else '') if x))
+                        ' '.join(x for x in ((st.group(1) + (f' from {st.group(2)}' if st.group(2) else '')) if st else '', f'rt {rt.group(1)}' if rt else '') if x),
+                        f'vs {ky.group(1)} fs {ky.group(2)}' if ky else '')
             else:
                 c = CP.match(rest)
                 if not c: continue
@@ -118,7 +122,8 @@ def aggregate(frames, by='shape', only=None):
         nf += 1
         ref = max((e.w * e.h for e in es if e.kind == 'R' and e.colors), default=0)
         for e in es:
-            k = shape_key(e) if by == 'shape' else class_key(e, ref) if by == 'class' else (e.site or 'no site') if e.kind == 'R' else 'compute / copy'
+            k = (shape_key(e) if by == 'shape' else class_key(e, ref) if by == 'class' else (e.site or 'no site') if by == 'site'
+                 else f'{e.key or "no key"} {shape_key(e)}') if e.kind == 'R' else 'compute / copy'
             a = agg[k]; a[0] += 1; a[1] += e.us; a[2] += e.draws; a[3] += e.load_kb; a[4] += e.store_kb
     rows = [(k, v[0] / nf, v[1] / nf, v[2] / nf, v[3] / nf, v[4] / nf) for k, v in agg.items()] if nf else []
     rows.sort(key=lambda r: -r[2])
@@ -157,7 +162,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('log', help='the run log or Documents/log.txt')
     ap.add_argument('--frames', type=int, nargs='+', help='only these profiled frames')
-    ap.add_argument('--by', choices=('shape', 'class', 'site'), default='shape', help='group passes by exact shape (default), by size class relative to the largest colour pass, or by the game call site that set their targets')
+    ap.add_argument('--by', choices=('shape', 'class', 'site', 'key'), default='shape', help='group passes by exact shape (default), by size class relative to the largest colour pass, by the game call site that set their targets, or by their key (first shaders, size and formats)')
     ap.add_argument('--top', type=int, default=25, help='groups listed (default 25); the rest are summed as "other"')
     ap.add_argument('--timeline', type=int, metavar='FRAME', help='every encoder of that frame in GPU order')
     ap.add_argument('--ab', action='store_true', help='summarise the DM_AB [ab] lines instead')

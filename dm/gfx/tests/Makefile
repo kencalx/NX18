@@ -32,7 +32,7 @@ FW=-framework Metal -framework MetalFX -framework Foundation -framework IOKit -f
 # Host crash.c is linked in as well: the write-protect unit tests go through the same page-fault hook as production
 # t_mtl4.h: the fixtures' Metal 4 command buffers and pipelines (the host's one-off command buffers when nvn_mtl.m is included, a queue of their own otherwise)
 # Tests that #include nvn_mtl.m link the rest of the NVN layer beside it (hle_nvn.c: memory pools, sparse pools, serials) and the host's large stack, with weak stubs of what they need of the host (t_host_stubs.c)
-MTL_T_DEP=../nvn/hle_nvn.c ../../host/dm_spin.h ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H) t_mtl4.h
+MTL_T_DEP=../nvn/hle_nvn.c ../../host/dm_spin.h ../../host/dm_line.h ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H) t_mtl4.h
 MTL_T_SRC=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX))
 # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
 # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
@@ -116,27 +116,27 @@ check_t_nvn_framewg: t_nvn_framewg
 # The acquire's pacing sleep with its display wait, t_acq_pace_hold.c's stand-ins in place of the weak ones: the host's display wait (which takes the thread lock) and the deterministic clock's switch
 t_acq_pace: t_acq_pace.c t_acq_pace_hold.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_acq_pace.c t_acq_pace_hold.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
-t_dirty_slots: t_dirty_slots.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_slots: t_dirty_slots.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -o $@ t_dirty_slots.c ../../host/crash.c ../nvn/nvn_dirty.c
-t_dirty_race: t_dirty_race.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_race: t_dirty_race.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -o $@ t_dirty_race.c ../../host/crash.c
-t_dirty_init: t_dirty_init.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_init: t_dirty_init.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -o $@ t_dirty_init.c ../../host/crash.c ../nvn/nvn_dirty.c
-t_dirty_init_tsan: t_dirty_init.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_init_tsan: t_dirty_init.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -fsanitize=thread -o $@ t_dirty_init.c ../../host/crash.c ../nvn/nvn_dirty.c
 .PHONY: tsan-dirty-init
 tsan-dirty-init: t_dirty_init_tsan
 	TSAN_OPTIONS=halt_on_error=1:abort_on_error=0 ./t_dirty_init_tsan   # exit, not abort: the crash handler this test installs would report the abort
-t_dirty_reuse: t_dirty_reuse.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_reuse: t_dirty_reuse.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -o $@ t_dirty_reuse.c ../../host/crash.c ../nvn/nvn_dirty.c
-t_dirty_reuse_tsan: t_dirty_reuse.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_reuse_tsan: t_dirty_reuse.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -fsanitize=thread -o $@ t_dirty_reuse.c ../../host/crash.c ../nvn/nvn_dirty.c
 .PHONY: tsan-dirty-reuse
 tsan-dirty-reuse: t_dirty_reuse_tsan
 	TSAN_OPTIONS=halt_on_error=1:abort_on_error=0 ./t_dirty_reuse_tsan 2000   # exit, not abort: the crash handler this test installs would report the abort
 # The address index (DM_NVN_DIRTY_INDEX): against the scan, under faults and rewrites on other threads, and its benchmark; run with the index and with the scan. The other dirty
 # tests run through the scan too, so both paths keep their checks
-t_dirty_index: t_dirty_index.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_index: t_dirty_index.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -o $@ t_dirty_index.c ../../host/crash.c
 .PHONY: check_t_dirty_index check_t_dirty_reuse check_t_dirty_race
 check_t_dirty_index: t_dirty_index
@@ -145,12 +145,12 @@ check_t_dirty_reuse: t_dirty_reuse
 	./t_dirty_reuse && DM_NVN_DIRTY_INDEX=0 ./t_dirty_reuse
 check_t_dirty_race: t_dirty_race
 	./t_dirty_race && DM_NVN_DIRTY_INDEX=0 ./t_dirty_race
-t_dirty_index_tsan: t_dirty_index.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_index_tsan: t_dirty_index.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -fsanitize=thread -o $@ t_dirty_index.c ../../host/crash.c
 .PHONY: tsan-dirty-index
 tsan-dirty-index: t_dirty_index_tsan
 	TSAN_OPTIONS=halt_on_error=1:abort_on_error=0 ./t_dirty_index_tsan 2000
-t_dirty_retire_race: t_dirty_retire_race.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_DEP)
+t_dirty_retire_race: t_dirty_retire_race.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h ../../host/dm_line.h $(GAME_DEP)
 	clang $(CFLAGS) -o $@ t_dirty_retire_race.c ../../host/crash.c
 t_host_msl: t_host_msl.m ../nvn/host_msl.m ../nvn/host_msl.h $(MSL_H)
 	clang -O1 -g -Wall -I$(dir $(MSL_H)) -fobjc-arc -o $@ t_host_msl.m ../nvn/host_msl.m -framework Metal -framework Foundation
@@ -623,6 +623,9 @@ check_t_link_hold_cb: t_link_hold_cb
 # deterministic clock's switch): both encode-thread modes, and the feedback wait in place of the GPU's signal
 t_gpu_wait: t_gpu_wait.m t_gpu_wait_hold.c $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_gpu_wait.m t_gpu_wait_hold.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+t_syncspin_wake: t_syncspin_wake.m t_gpu_wait_hold.c $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_syncspin_wake.m t_gpu_wait_hold.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+check_t_syncspin_wake: RUN_ENV = DM_NVN_ENC_THREAD=1
 .PHONY: check_t_gpu_wait
 check_t_gpu_wait: t_gpu_wait
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_gpu_wait
@@ -956,8 +959,8 @@ check_t_vs_unit: RUN_ENV = MTL_DEBUG_LAYER=1
 t_wline: t_wline.m ../tools/dmsh_pull.py ../tools/dmsh_pull.metal
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_wline.m -framework Metal -framework Foundation
 check_t_wline: RUN_ENV = MTL_DEBUG_LAYER=1
-t_pso_archive: t_pso_archive.m $(MTL_T_DEP) ../../host/hle_lifecycle.c
-	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_archive.m $(MTL_T_SRC) ../../host/hle_lifecycle.c $(FW)
+t_pso_archive: t_pso_archive.m $(MTL_T_DEP) ../../host/hle_lifecycle.c ../../host/pgo.c
+	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_archive.m $(MTL_T_SRC) ../../host/hle_lifecycle.c ../../host/pgo.c $(FW)
 .PHONY: check_t_pso_archive
 check_t_pso_archive: t_pso_archive
 	MTL_DEBUG_LAYER=1 ./t_pso_archive
@@ -1069,6 +1072,10 @@ t_depth_lazy: t_depth_lazy.m $(MTL_T_DEP)
 check_t_depth_lazy: t_depth_lazy
 	MTL_DEBUG_LAYER=1 ./t_depth_lazy
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_depth_lazy
+# DM_NVN_LOSSY: lossy GPU compression for selected colour render targets (nvn_mtl.m lossy_why, lossy_pick): the rule over descriptors, the switch, the host's path; under the validation layer
+t_lossy: t_lossy.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_lossy.m $(MTL_T_SRC) $(FW)
+check_t_lossy: RUN_ENV = MTL_DEBUG_LAYER=1
 t_upload_budget: t_upload_budget.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_upload_budget.m $(MTL_T_SRC) $(FW)
 check_t_upload_budget: t_upload_budget
@@ -1477,6 +1484,14 @@ check_t_i2f_fetch: t_i2f_fetch
 	MTL_DEBUG_LAYER=1 ./t_i2f_fetch
 	DM_NVN_I2F_NATIVE=0 MTL_DEBUG_LAYER=1 ./t_i2f_fetch
 	DM_NVN_VCONV_CPU=1 MTL_DEBUG_LAYER=1 ./t_i2f_fetch
+# The draw's vertex conversion check asked again only when its vertex shader's input formats change (DM_NVN_VCONV_MEMO): vconv_any against pso_desc's conversion slots, the replay's words bit for bit against the
+# old path's conversion with the switch on and off (with a negative control), and the check's cost per draw
+t_vconv_memo: t_vconv_memo.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_vconv_memo.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_vconv_memo
+check_t_vconv_memo: t_vconv_memo
+	MTL_DEBUG_LAYER=1 ./t_vconv_memo
+	DM_NVN_VCONV_MEMO=0 MTL_DEBUG_LAYER=1 ./t_vconv_memo
 # The alpha test through the replay (t_alpha.m), with its shaders from test_dmsh_alpha.py
 t_alpha: t_alpha.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_alpha.m $(MTL_T_SRC) $(FW)

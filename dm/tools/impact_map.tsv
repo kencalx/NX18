@@ -17,6 +17,9 @@ dm/sanitizers/*	-	test sanitizer configuration
 dm/host/hle_movie_av1.*	hle:*Av1Decoder*	AV1 decoding inside the nn::codec submission, beyond the static caller graph
 dm/host/hle_movie_avc.*	hle:*H264Decoder*	H.264 decoding inside the nn::codec submission, beyond the static caller graph
 dm/host/hle_movie_avc.*	hle:_ZN*5movie7Decoder*	H.264 decoding on the movie worker, beyond the static caller graph
+dm/host/hle_movie_vp9.*	hle:*Vp9Decoder*	VP9 decoding (VideoToolbox or libvpx) inside the nn::codec submission, beyond the static caller graph
+dm/host/hle_movie_vp9.*	hle:*Vp8Decoder*	VP8 decoding (libvpx) inside the nn::codec submission, beyond the static caller graph
+dm/host/hle_movie_vp9.*	hle:_ZN*5movie7Decoder*	VP8 / VP9 decoding on the movie worker, beyond the static caller graph
 dm/host/hle_movie_vt.h	hle:*Av1Decoder*	VideoToolbox reference history and lifecycle recovery
 dm/host/hle_movie_vt.h	hle:*H264Decoder*	VideoToolbox reference history and lifecycle recovery
 dm/host/hle_movie_vt.h	hle:_ZN*5movie7Decoder*	VideoToolbox reference history and lifecycle recovery

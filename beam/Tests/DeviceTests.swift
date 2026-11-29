@@ -96,6 +96,45 @@ import Testing
                                                  profileSeed: URL(fileURLWithPath: "/t/s/NX18ProfileSeed"))
         #expect(seeded.contains("DM_PROFILE_SEED=/t/s/NX18ProfileSeed") && seeded.last == "build", "the Profile seed, a build setting the resource phase reads (stage_resources.sh)")
     }
+    @Test func eachDeviceGetsItsBuild() {   // X2.0 C9: an iPad gets the iPad build (--device ipad), apart from the iPhone build's folders
+        func dev(_ model: String) -> DeviceInfo { DeviceInfo(id: "D", name: "Mine", model: model, platform: "iOS", paired: true, connected: true, physical: true) }
+        #expect(BuildRequest.Target.forDevice(dev("iPad Pro 13-inch (M4)")) == .iPad)
+        #expect(BuildRequest.Target.forDevice(dev("iPad Air 11-inch (M3)")) == .iPad)
+        #expect(BuildRequest.Target.forDevice(dev("iPhone 18 Pro Max")) == .iPhone)
+        #expect(BuildRequest.Target.forDevice(dev("iPhone Duo")) == .iPhone)
+        let parsed = DeviceCtl.parseDevices(["devices": [["identifier": "E", "deviceProperties": ["name": "Tab"], "connectionProperties": [:],
+                                                          "hardwareProperties": ["platform": "iOS", "reality": "physical", "deviceType": "iPad"]]]])
+        #expect(parsed.first?.isIPad == true, "no marketing name: the device type says iPad")
+        let work = URL(fileURLWithPath: "/space/X")
+        var r = BuildRequest(source: URL(fileURLWithPath: "/g/Z/z.nup"), target: .iPad, keys: nil, package: nil, titleId: nil, workDir: work)
+        let a = r.arguments(script: URL(fileURLWithPath: "/nx18/s.py"))
+        #expect(a.firstIndex(of: "--device").map { a[$0 + 1] } == "ipad")
+        #expect(!a.contains("--platform"), "an iOS build: the script's default platform")
+        r.target = .iPhone
+        #expect(!r.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--device"), "the iPhone build passes nothing, as NX Play's builds")
+        r.target = .mac
+        #expect(!r.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--device"))
+        let phone = XcodeSigning.paths(work: work, target: .iPhone), pad = XcodeSigning.paths(work: work, target: .iPad)
+        #expect(phone.project.path == "/space/X/xcode/DmIOS.xcodeproj" && phone.derived.path == "/space/X/xcode-derived-data")
+        #expect(pad.project.path == "/space/X/xcode-ipad/DmIOS.xcodeproj" && pad.derived.path == "/space/X/xcode-derived-data-ipad", "the script's folders for --device ipad")
+        #expect(BuildRequest.Target.iPad.isIOS && BuildRequest.Target.iPhone.isIOS && !BuildRequest.Target.mac.isIOS)
+        #expect(BuildRequest.Target.allCases.map(\.shown) == ["iPhone", "Mac", "iPad"])
+        let record = LibraryGame.BuildRecord(target: .iPad, date: .now, ok: true, output: "/g/Z-iPad.ipa")
+        let back = try? JSONDecoder().decode(LibraryGame.BuildRecord.self, from: JSONEncoder().encode(record))
+        #expect(back?.target == .iPad, "the library keeps which device a build is for")
+        let old = try? JSONDecoder().decode(LibraryGame.BuildRecord.self, from: Data(#"{"target":"iPhone","date":0,"ok":true}"#.utf8))
+        #expect(old?.target == .iPhone, "a library from before C9 reads as it did")
+    }
+    @Test func scriptOptionsAreReadFromTheCheckout() throws {   // an NX 18 from before --device: Beam says so instead of the script stopping at the option
+        let dir = FileManager.default.temporaryDirectory.appending(path: "beam-knows-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appending(path: "scripts"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = NX18Checkout(folder: dir)
+        try "ap.add_argument('--platform')\n".write(to: c.script, atomically: true, encoding: .utf8)
+        #expect(!c.knows("--device"))
+        try "ap.add_argument('--device', choices=('iphone', 'ipad'))\n".write(to: c.script, atomically: true, encoding: .utf8)
+        #expect(c.knows("--device"))
+    }
     @Test func ipaRequestCarriesTheSeed() {   // Route B: the IPA for other install tools carries the Profile too (build_ipa.sh DM_PROFILE_SEED through --profile-seed)
         let seed = URL(fileURLWithPath: "/t/beam-seed-1/NX18ProfileSeed")
         var r = BuildRequest(source: URL(fileURLWithPath: "/g/Z/z.nup"), target: .iPhone, keys: nil, package: nil, titleId: nil, workDir: URL(fileURLWithPath: "/space/X"))
@@ -105,8 +144,56 @@ import Testing
         #expect(a.firstIndex(of: "--profile-seed").map { a[$0 + 1] } == seed.path)
         var x = r; x.xcode = .init(bundleID: "org.nxnative.t1.x", teamID: "ABCDE12345", workspace: URL(fileURLWithPath: "/space/X/Beam.xcworkspace"))
         #expect(!x.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--profile-seed"), "the Xcode route takes it at xcodebuild (DM_PROFILE_SEED)")
+        var p = r; p.target = .iPad
+        #expect(p.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--profile-seed"), "the iPad IPA carries it as the iPhone's")
         var m = r; m.target = .mac
         #expect(!m.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--profile-seed"), "a Mac app reads the Mac's Profile itself")
+    }
+}
+
+/// The iPad build narrowed to the connected iPad's GPU (owner decision 2026-11-29): the model identifier decides, an unknown one keeps the full list
+@Suite struct IPadGPUTests {
+    func pad(_ productType: String?, model: String = "iPad Pro 11-inch (M4)") -> DeviceInfo {
+        DeviceInfo(id: "P", name: "Tab", model: model, platform: "iOS", paired: true, connected: true, physical: true, productType: productType)
+    }
+    @Test func eachChip() {   // Xcode's device_traits.db: ProductType → GPUArchName
+        for p in ["iPad15,3", "iPad15,4", "iPad15,5", "iPad15,6"] { #expect(IPadGPU.gpu(productType: p) == "g15g", "M3 \(p)") }
+        for p in ["iPad16,3", "iPad16,4", "iPad16,5", "iPad16,6", "iPad16,8", "iPad16,9", "iPad16,10", "iPad16,11"] { #expect(IPadGPU.gpu(productType: p) == "g16g", "M4 \(p)") }
+        for p in ["iPad17,1", "iPad17,2", "iPad17,3", "iPad17,4"] { #expect(IPadGPU.gpu(productType: p) == "g17g", "M5 \(p)") }
+        for p in ["iPad19,1", "iPad19,2"] { #expect(IPadGPU.gpu(productType: p) == "g19p", "A20 Pro (iPad mini 8) \(p)") }
+        #expect(IPadGPU.gpu(productType: "iPad16,3-A") == "g16g", "a thinning variant reads as its identifier")
+        #expect(Set(IPadGPU.byProductType.values) == Set(IPadGPU.fullList), "every GPU of the table is in the full list, and the reverse")
+        #expect(IPadGPU.fullList == ["g15g", "g16g", "g17g", "g19p"], "devices.py's ipad gpus")
+    }
+    @Test func unknownGetsTheFullList() {
+        for p in [nil, "", "iPad18,1", "iPad20,1", "iPad16,1", "iPad14,8", "iPad16,7", "iPhone19,2", "iPad16,3-AB"] {   // a newer iPad, the A17 Pro mini, an M2, a gap, an iPhone, garbage
+            #expect(IPadGPU.gpu(productType: p) == nil, "\(p ?? "nil"): no guess")
+        }
+        #expect(IPadGPU.gpu(for: pad(nil)) == nil, "no identifier from devicectl: the full list")
+        #expect(IPadGPU.gpu(for: pad("iPad17,2")) == "g17g")
+        #expect(IPadGPU.gpu(for: pad("iPad19,1", model: "iPhone 18 Pro")) == nil, "an iPhone never narrows the iPad build")
+    }
+    @Test func parsedAndPassed() {
+        let parsed = DeviceCtl.parseDevices(["devices": [["identifier": "E", "deviceProperties": ["name": "Tab"], "connectionProperties": [:],
+                                                          "hardwareProperties": ["platform": "iOS", "reality": "physical", "marketingName": "iPad Air 13-inch (M3)", "productType": "iPad15,6"]]]])
+        #expect(parsed.first?.productType == "iPad15,6" && parsed.first.flatMap(IPadGPU.gpu(for:)) == "g15g")
+        let old = try? JSONDecoder().decode(DeviceInfo.self, from: Data(#"{"id":"D","name":"n","model":"iPad","platform":"iOS","paired":true,"connected":true,"physical":true}"#.utf8))
+        #expect(old != nil && old?.productType == nil, "a device saved before the identifier reads as before")
+        var r = BuildRequest(source: URL(fileURLWithPath: "/g/Z/z.nup"), target: .iPad, keys: nil, package: nil, titleId: nil, workDir: URL(fileURLWithPath: "/space/X"))
+        #expect(!r.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--gpu"), "For iPad with no device: the full list, no --gpu")
+        r.gpu = "g16g"
+        let a = r.arguments(script: URL(fileURLWithPath: "/nx18/s.py"))
+        #expect(a.firstIndex(of: "--gpu").map { a[$0 + 1] } == "g16g")
+        r.target = .iPhone
+        #expect(!r.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--gpu"), "only the iPad build is narrowed")
+    }
+    @Test func installIPAsApart() {   // another iPad later: its own IPA, the others' removed by exact name, never <name>-iPad.ipa
+        let work = URL(fileURLWithPath: "/space/X")
+        #expect(IPadGPU.installIPA(work: work, gpu: "g16g").path == "/space/X/ipad-g16g.ipa")
+        let others = IPadGPU.otherInstallIPAs(work: work, gpu: "g16g").map(\.path)
+        #expect(others == ["/space/X/ipad-g15g.ipa", "/space/X/ipad-g15g.ipa.idx", "/space/X/ipad-g17g.ipa", "/space/X/ipad-g17g.ipa.idx",
+                           "/space/X/ipad-g19p.ipa", "/space/X/ipad-g19p.ipa.idx"])
+        #expect(!others.contains { $0.hasSuffix("-iPad.ipa") || $0.contains("g16g") })
     }
 }
 

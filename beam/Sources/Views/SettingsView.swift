@@ -65,7 +65,7 @@ struct SettingsView: View {
                     }
                 }
             } header: { Text("Signing for iPhone and iPad") } footer: {
-                Text("Use the Apple account in Xcode, or your own Apple Developer certificate (.p12) with a provisioning profile made for it. macOS asks for the certificate's password in its own window; Beam never sees it and keeps the certificate in its own keychain. The profile must grant the Increased Memory Limit and Extended Virtual Addressing.")
+                Text("Use the Apple account in Xcode, or your own Apple Developer certificate (.p12) with a provisioning profile made for it. macOS asks for the certificate's password in its own window; Beam never sees it and keeps the certificate in its own keychain. The profile must grant the Increased Memory Limit and Extended Virtual Addressing. Each device gets its own build: an iPhone the iPhone version, an iPad the iPad version, made for iPads with an M3 chip or later.")
             }
         }
         .formStyle(.grouped)

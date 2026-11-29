@@ -559,7 +559,7 @@ class LauncherSettingsTests(unittest.TestCase):
                 return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
         bz = listed('040074A01BF12000')
         self.assertIn('battery', bz['presets'])
-        self.assertEqual(bz['preset_env'], {'battery': {'DM_FPS_CTL': 'hold30', 'DM_DRS_LOWEST': '1', 'DM_BNZ_NDSR_RATE': '1', 'DM_BNZ_CUBE_INTERVAL': '16'}, 'quality': {'DM_NVN_PASS_ALT': '0', 'DM_NVN_CUBE_ALT': '0', 'DM_NVN_UP_BILINEAR': '0', 'DM_DRS_GPU_SCALE': '0'}})   # Battery Saver holds 30; Quality draws the visibility view and the environment cube every frame (no stale-depth keep) and its upscaler by MetalFX (no bilinear stretch)
+        self.assertEqual(bz['preset_env'], {'battery': {'DM_FPS_CTL': 'hold30', 'DM_DRS_LOWEST': '1', 'DM_BNZ_NDSR_RATE': '1', 'DM_BNZ_CUBE_INTERVAL': '16'}, 'quality': {'DM_NVN_PASS_ALT': '0', 'DM_NVN_CUBE_ALT': '0', 'DM_NVN_UP_BILINEAR': '0', 'DM_DRS_GPU_SCALE': '0', 'DM_NVN_LOSSY': '0'}})   # Battery Saver holds 30; Quality draws the visibility view and the environment cube every frame (no stale-depth keep), its upscaler by MetalFX (no bilinear stretch), and every render target lossless (every game's Quality)
         for sw in ('DM_NVN_UP_BILINEAR', 'DM_NVN_CUBE_ALT'): self.assertNotIn(sw, {r['env'] for r in bz['settings']})   # no new row: the profile key turns it on, the Quality preset off
         self.assertEqual(sorted(e for e in bz['moves']['battery'] if not any(r['env'] == e for r in bz['settings'])), ['DM_BNZ_CUBE_INTERVAL', 'DM_BNZ_NDSR_RATE', 'DM_DRS_LOWEST', 'DM_FPS_CTL'])   # it moves only those switches beside the rows
         for sw in ('DM_FPS_CTL', 'DM_DRS_LOWEST', 'DM_BNZ_NDSR_RATE', 'DM_BNZ_CUBE_INTERVAL'):
@@ -567,8 +567,8 @@ class LauncherSettingsTests(unittest.TestCase):
             self.assertNotIn(sw, bz['moves'].get('quality', []))
         self.assertEqual(conforms(bz, schema, schema), [])
         self.assertNotIn('balanced', bz['preset_env'])   # Balanced is the tested defaults: the headroom rules, no hold
-        self.assertNotIn('preset_env', listed(WONDER))   # a game without it: the list as before
-        self.assertEqual(listed(BOTW)['preset_env'], {'battery': {'DM_BOTW_SHADOW': '720', 'DM_BOTW_TEX_LODBIAS': '1'}})   # Breath of the Wild: Battery Saver's picture trades alone (its patches.py); GPU headroom off (2026-11-23), so no Quality line
+        self.assertEqual(listed(WONDER).get('preset_env'), {'quality': {'DM_NVN_LOSSY': '0'}})   # a game without one of its own: only every game's Quality switch (HOST_PRESET_ENV)
+        self.assertEqual(listed(BOTW)['preset_env'], {'battery': {'DM_BOTW_SHADOW': '720', 'DM_BOTW_TEX_LODBIAS': '1'}, 'quality': {'DM_NVN_LOSSY': '0'}})   # Breath of the Wild: Battery Saver's picture trades (its patches.py); GPU headroom off (2026-11-23), so Quality has only every game's switch (HOST_PRESET_ENV)
 
     def test_battery_saver_holds_the_lowest_resolution(self):   # open list item 7: Battery Saver = 30 fps + the lowest resolution (nvn_drs_gpu.h hold, DM_DRS_LOWEST=1)
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
@@ -578,7 +578,7 @@ class LauncherSettingsTests(unittest.TestCase):
                 (Path(tmp) / 'main.fixups.tsv').write_text(''.join(f'# {k}\t1\n' for k in fixups))
                 return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
         oot = listed('0400486024DEC000', ('DYNAMIC_RESOLUTION',))
-        self.assertEqual(oot['preset_env'], {'battery': {'DM_DRS_LOWEST': '1'}, 'quality': {'DM_NVN_CUBE_ALT': '0'}})   # Battery Saver holds the lowest level; Quality as before
+        self.assertEqual(oot['preset_env'], {'battery': {'DM_DRS_LOWEST': '1'}, 'quality': {'DM_NVN_CUBE_ALT': '0', 'DM_NVN_LOSSY': '0'}})   # Battery Saver holds the lowest level; Quality as before, every render target lossless
         self.assertIn('battery', oot['presets'])
         self.assertIn('DM_DRS_LOWEST', oot['moves']['battery'])
         for p in ('quality', 'performance', 'balanced'): self.assertNotIn('DM_DRS_LOWEST', oot['moves'].get(p, []))
@@ -610,6 +610,30 @@ class LauncherSettingsTests(unittest.TestCase):
         for p in ('quality', 'balanced'): self.assertNotIn('DM_NVN_PASS_ALT_LR', on['preset_env'].get(p, {}))
         self.assertNotIn('DM_NVN_PASS_ALT_LR', {r['env'] for r in on['settings']})   # no new row (few settings)
         with self.assertRaises(SystemExit): listed('preset\tbattery\tDM_NVN_PASS_ALT_LR=0\n')   # only 1: off is the host's default
+
+    def test_quality_never_gets_lossy_compression(self):   # DM_NVN_LOSSY (nvn_mtl.m lossy_why): on by default (Battery Saver, Balanced, Custom), 0 in every game's Quality (HOST_PRESET_ENV)
+        self.assertEqual(settings.HOST_PRESET_ENV, {'quality': {'DM_NVN_LOSSY': '0'}})
+        self.assertEqual(settings.PRESET_ENV['DM_NVN_LOSSY'], {'0'})   # a profile may only take it off, never on: on is the host's default
+        def listed(gid, host_env=None):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}), \
+                    patch.dict(settings.HOST_PRESET_ENV, host_env if host_env is not None else settings.HOST_PRESET_ENV, clear=host_env is not None):
+                os.environ.pop('SETTINGS_PLATFORM', None)
+                (Path(tmp) / 'main.fixups.tsv').write_text('# DYNAMIC_RESOLUTION\t1\n')
+                return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+        seen_quality = 0
+        for g in settings.game.all_games():
+            gid = g.id
+            try: out = listed(gid)
+            except SystemExit: continue   # a profile this list cannot be written for here (its own tests cover it)
+            penv = out.get('preset_env', {})
+            if 'quality' in out['presets']:
+                seen_quality += 1
+                self.assertEqual(penv['quality'].get('DM_NVN_LOSSY'), '0', f'{gid}: Quality keeps every render target lossless')
+                self.assertIn('DM_NVN_LOSSY', out['moves']['quality'])
+            for p in ('battery', 'balanced', 'performance'): self.assertNotIn('DM_NVN_LOSSY', penv.get(p, {}), f'{gid}: {p} keeps the host default, lossy where the rule allows')
+            self.assertNotIn('DM_NVN_LOSSY', {r['env'] for r in out['settings']}, 'no new row (few settings)')
+            self.assertEqual(out['presets'], listed(gid, {})['presets'], f'{gid}: the switch draws no chip of its own')
+        self.assertGreater(seen_quality, 0)
 
     def test_battery_saver_takes_the_720p_display_class(self):   # Fire Emblem Fortune's Weave: DM_VI_BUFMAX=720 (hle_vi.c buf_max_cap), a preset's switch alone, no row (s2-ghidra P1)
         def listed(gid):

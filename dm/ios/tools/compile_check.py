@@ -5,17 +5,19 @@ The source list, header paths and -D flags come from the expanded compile comman
 the _mac sources stay out, main.c is compiled with -Dmain=dm_main, and dm/ios/Sources (Objective-C; Launcher.swift is not compiled) is added.
 Each file is compiled to nothing (-c -o /dev/null), so the assembler sees entry.S and the embedded-segment files (Gen/embed.S) are not needed.
 The warnings are the Xcode build's, WARNING_CFLAGS of dm/ios/project.yml (deprecations and APIs newer than the deployment target, every other warning off, clang's default errors kept as errors): they are printed, and only errors fail.
-Usage: DM_GAME=<base game title ID> compile_check.py   (or GAME=)   Exit status 1 when any file fails."""
+The CPU target is the device's (dm/ios/tools/devices.py): DM_DEVICE=ipad checks the iPad build's (apple-m3), else the iPhone build's (apple-a20).
+Usage: DM_GAME=<base game title ID> [DM_DEVICE=iphone | ipad] compile_check.py   (or GAME=)   Exit status 1 when any file fails."""
 import concurrent.futures, os, re, shlex, subprocess, sys
+import devices
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 host, ios = f'{repo}/dm/host', f'{repo}/dm/ios'
 game = os.environ.get('GAME') or os.environ.get('DM_GAME')
 if not game: sys.exit('set GAME (or DM_GAME) to a base game title ID')
 env = dict(os.environ, GAME=game)
 subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', 'MSL_SDK=iphoneos'], check=True, env=env)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos'], capture_output=True, text=True, check=True, env=env).stdout
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'NO_DAV1D=1'], capture_output=True, text=True, check=True, env=env).stdout   # no dav1d on iOS, as gen_build.py
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
-lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/')) for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
+lines.sort(key=lambda t: any(a.startswith('gen/vpx/') for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
 srcs, incs, defs = [], [], []
 for toks in lines:
     for t in toks:
@@ -33,7 +35,7 @@ warn = re.search(r'^\s*WARNING_CFLAGS:\s*([^#\n]+)', open(f'{ios}/project.yml', 
 assert warn, 'no WARNING_CFLAGS in dm/ios/project.yml'
 target = re.search(r'^\s*deploymentTarget:[^\n]*\n\s*iOS:\s*["\']?(\d+(?:\.\d+)*)', open(f'{ios}/project.yml', encoding='utf-8').read(), re.M)   # the app's deployment target, as the Xcode build takes it
 assert target, 'no deploymentTarget iOS in dm/ios/project.yml'
-flags = ['-arch', 'arm64', f'-miphoneos-version-min={target.group(1)}', '-mcpu=apple-a20', '-fobjc-arc', '-O1'] + shlex.split(warn.group(1)) + defs + [f'-I{d}' for d in incs + dirs]
+flags = ['-arch', 'arm64', f'-miphoneos-version-min={target.group(1)}', f'-mcpu={devices.device(os.environ.get("DM_DEVICE"))["cpu"]}', '-fobjc-arc', '-O1'] + shlex.split(warn.group(1)) + list(dict.fromkeys(defs)) + [f'-I{d}' for d in incs + dirs]
 def one(s):
     c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
     if s.endswith('.c'): c[4:4] = ['-std=gnu11']

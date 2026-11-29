@@ -105,6 +105,21 @@ class GpuProf(unittest.TestCase):
         d = {r[0]: r for r in gpuprof.aggregate(frames, 'site')[0]}
         self.assertAlmostEqual(d['main+0xb50eae4 rt 64x64:115/252'][1], 2.0); self.assertAlmostEqual(d['main+0xb50eae4 rt 64x64:115/252'][2], 30.0)   # one call site, apart by its targets
 
+    def test_keys(self):   # DM_NVN_PASS_KEY: --by key groups by the first draw's shaders (vs / fs on the row) and the shape; a row without them is "no key"
+        log = [rp(2400, 0, 30.0, 40, 1920, 1080, 1, 0, 1, 0.0, 0, 8100, 115, 0) + ' tex 77 vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00',
+               rp(2400, 1, 20.0, 41, 1920, 1080, 1, 0, 1, 40.0, 0, 8100, 115, 0) + ' tex 78 vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00',
+               rp(2400, 2, 25.0, 42, 1920, 1080, 1, 0, 1, 70.0, 0, 8100, 115, 0) + ' tex 79 vs 1a2b3c4d5e6f7081 fs 0011223344556677 site main+0x1426eb0',
+               rp(2400, 3, 5.0, 43, 960, 540, 1, 0, 1, 100.0, 0, 2025, 115, 0) + ' tex 80 vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00',
+               rp(2400, 4, 5.0, 44, 16, 16, 1, 0, 1, 110.0, 1, 1, 70, 0)]
+        frames, _ = gpuprof.parse(log)
+        self.assertEqual(frames[2400][0].key, 'vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00'); self.assertEqual(frames[2400][4].key, '')
+        self.assertEqual(frames[2400][2].site, 'main+0x1426eb0')   # the site still parses after the key
+        d = {r[0]: r for r in gpuprof.aggregate(frames, 'key')[0]}
+        self.assertEqual(len(d), 4)   # one shape and shaders (two passes), its other fragment shader, its half size, and the row with no key
+        full = [k for k in d if k.startswith('vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00 1920x1080')]
+        self.assertEqual(len(full), 1); self.assertAlmostEqual(d[full[0]][1], 2.0); self.assertAlmostEqual(d[full[0]][2], 50.0)
+        self.assertTrue(any(k.startswith('no key ') for k in d))
+
     def test_ab(self):
         phases = gpuprof.parse_ab(LOG)
         self.assertEqual([p['config'] for p in phases], ['base', 'BARRIER', 'base', 'BARRIER', 'base'])

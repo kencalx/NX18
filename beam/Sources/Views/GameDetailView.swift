@@ -61,7 +61,11 @@ struct GameDetailView: View {
                                 .buttonStyle(.glass)
                         }
                         Group {
-                            Button("Build for iPhone and iPad", systemImage: "iphone") { library.build(gameID, target: .iPhone, package: chosen(i)) }
+                            Menu("Build for iPhone or iPad", systemImage: "iphone") {   // two builds: the iPhone's A20 code does not run on an M3 or M4 iPad
+                                Button("For iPhone", systemImage: "iphone") { library.build(gameID, target: .iPhone, package: chosen(i)) }
+                                Button("For iPad (M3 or later)", systemImage: "ipad") { library.build(gameID, target: .iPad, package: chosen(i)) }
+                            }
+                            .menuStyle(.button)
                             Button("Build for Mac", systemImage: "macbook") { library.build(gameID, target: .mac, package: chosen(i)) }
                         }
                         .buttonStyle(.glass)
@@ -126,7 +130,7 @@ struct GameDetailView: View {
     private func lastBuild(_ b: LibraryGame.BuildRecord) -> some View {
         GroupBox("Last build") {
             VStack(alignment: .leading, spacing: 6) {
-                Label(b.ok ? "Built for \(b.target == .mac ? "Mac" : "iPhone and iPad")" : "Stopped", systemImage: b.ok ? "checkmark.circle" : "xmark.octagon")
+                Label(b.ok ? "Built for \(b.target.shown)" : "Stopped", systemImage: b.ok ? "checkmark.circle" : "xmark.octagon")
                     .foregroundStyle(b.ok ? NX18Palette.cyan : NX18Palette.coral)
                 Text(b.date.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
                 if let m = b.message { Text(m).textSelection(.enabled) }
@@ -195,7 +199,7 @@ struct BuildProgressView: View {
     }
     private var title: String {
         switch job.state {
-        case .running, .checking: "Building for \(job.target == .mac ? "Mac" : "iPhone and iPad")"
+        case .running, .checking: "Building for \(job.target.shown)"
         case .waitingForPower: "Build when charging"
         case .done: "Built"
         case .failed: "The build stopped"

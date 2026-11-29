@@ -4,6 +4,7 @@
 // Signal handler constraint: the page-fault path uses only atomic operations and mprotect, no allocation, no locks.
 #include "nvn_dirty.h"
 #include "../../host/dm.h"
+#include "../../host/dm_line.h"   // DM_LINE: the hot shared words, each alone on its 128-byte line
 #include <stdatomic.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -46,21 +47,36 @@ static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, m
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
 static _Atomic(range_t *) g_blk[NBLK];
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
-static _Alignas(128) _Atomic int g_nr;
+DM_LINE(_Atomic int, g_nr);
+#define g_nr (g_nr_line_.g_nr)
 static uintptr_t g_pg, g_shift;
-static _Alignas(128) _Atomic uint64_t g_now = 1;
-static _Alignas(128) _Atomic uint64_t g_faults, g_preps;
+DM_LINE(_Atomic uint64_t, g_now, 1);
+#define g_now (g_now_line_.g_now)
+DM_LINE(_Atomic uint64_t, g_faults);
+#define g_faults (g_faults_line_.g_faults)
+DM_LINE(_Atomic uint64_t, g_preps);
+#define g_preps (g_preps_line_.g_preps)
 static _Atomic uint64_t g_adds_total;
 static _Atomic int g_live, g_live_peak;   // number of registered pools and peak (for the memory readout line)
 void nvn_dirty_stat(int *live, int *peak, int *cap) { *live = atomic_load(&g_live); *peak = atomic_load(&g_live_peak); *cap = MAX_RANGE; }
 static _Atomic int g_overflow_logged;
-static _Alignas(128) pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;   // Pool creation, retirement and protection serialize descriptor lifetime; the page-fault path does not touch this mutex
+DM_LINE(pthread_mutex_t, g_slot_mu, PTHREAD_MUTEX_INITIALIZER);   // Pool creation, retirement and protection serialize descriptor lifetime; the page-fault path does not touch this mutex
+#define g_slot_mu (g_slot_mu_line_.g_slot_mu)
 // Even epochs describe a stable registry. Registration and retirement make the
 // epoch odd while changing descriptors, invalidating every thread's lookup cache.
 // This only validates selections: lock-free users still pin the selected range.
-static _Alignas(128) _Atomic uint64_t g_range_epoch;
-static _Alignas(128) _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks;   // This module's mprotect: call count, pages covered, time spent (mach timebase, safe in the page-fault path too)
-static _Alignas(128) _Atomic uint64_t g_mp_begun, g_mp_done;   // this module's protection changes begun and finished: on_fault tells from them whether its scan saw the protection as it is
+DM_LINE(_Atomic uint64_t, g_range_epoch);
+#define g_range_epoch (g_range_epoch_line_.g_range_epoch)
+DM_LINE(_Atomic uint64_t, g_mp_calls);   // This module's mprotect: call count, pages covered, time spent (mach timebase, safe in the page-fault path too)
+#define g_mp_calls (g_mp_calls_line_.g_mp_calls)
+DM_LINE(_Atomic uint64_t, g_mp_pages);
+#define g_mp_pages (g_mp_pages_line_.g_mp_pages)
+DM_LINE(_Atomic uint64_t, g_mp_ticks);
+#define g_mp_ticks (g_mp_ticks_line_.g_mp_ticks)
+DM_LINE(_Atomic uint64_t, g_mp_begun);   // this module's protection changes begun and finished: on_fault tells from them whether its scan saw the protection as it is
+#define g_mp_begun (g_mp_begun_line_.g_mp_begun)
+DM_LINE(_Atomic uint64_t, g_mp_done);
+#define g_mp_done (g_mp_done_line_.g_mp_done)
 static void mp(uintptr_t a, size_t len, int prot) {
     atomic_fetch_add(&g_mp_begun, 1);
     uint64_t t = mach_absolute_time(); mprotect((void *)a, len, prot); atomic_fetch_add(&g_mp_done, 1);
@@ -263,7 +279,8 @@ static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
 typedef struct { _Atomic uintptr_t base, end, maxend; _Atomic uint32_t slot; } ient_t;
 typedef struct { _Atomic uint64_t seq; _Atomic uint32_t n; ient_t *e; } idx_t;
 static idx_t g_idx[2];
-static _Alignas(128) _Atomic int g_idx_cur;     // the buffer readers use
+DM_LINE(_Atomic int, g_idx_cur);     // the buffer readers use
+#define g_idx_cur (g_idx_cur_line_.g_idx_cur)
 static _Atomic int g_idx_on;      // set (release) once both buffers exist and the index lists every live range; read by the hooks (acquire)
 static int g_idx_mode = -1;       // DM_NVN_DIRTY_INDEX, read at the first registration (after env.txt is applied); g_slot_mu held
 static _Atomic uint64_t g_idx_edits, g_idx_ticks;   // index rewrites and their time (mach ticks), for the benchmark
@@ -346,7 +363,10 @@ static int fault_slot(int i, uintptr_t a) {
     if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours = release_page(r, (a - rb(r)) >> g_shift, &g_faults); unpin(r); }
     return ours;
 }
-static _Alignas(128) _Atomic uint64_t g_fault_calls, g_fault_ticks;   // write faults the hook was called for (claimed or not) and the time spent in it (mach ticks): nvn_dirty_fault_stats
+DM_LINE(_Atomic uint64_t, g_fault_calls);   // write faults the hook was called for (claimed or not) and the time spent in it (mach ticks): nvn_dirty_fault_stats
+#define g_fault_calls (g_fault_calls_line_.g_fault_calls)
+DM_LINE(_Atomic uint64_t, g_fault_ticks);
+#define g_fault_ticks (g_fault_ticks_line_.g_fault_ticks)
 static int on_fault_(uintptr_t a) {
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t done = atomic_load(&g_mp_done); int ours = 0;

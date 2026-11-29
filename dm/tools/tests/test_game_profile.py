@@ -681,7 +681,13 @@ class PassLrSkip(unittest.TestCase):   # the bind wrappers a pass's call site is
         self.assertEqual(on, {'0400A3A01EE4C000': '76a489f3bd3642fa5e18bd83d32c98ba:0x1144000-0x1146000,0x1790000-0x17c6000',
                               '04007EF01F8AE000': 'db93b0125f4850601d61c3edde012f8e:0x55c00-0x56000',
                               '040041E0212AE000': 'e76e60ef4fe21decb40223b5de5e6396:0xf5500-0xf5548,0xf58c4-0xf58fc,0x106000-0x123000',
-                              '0400486024DEC000': 'e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x23dae0-0x23e280,0x245760-0x247200,0x26f500-0x26f770,0x9cbaf0-0x9cbc00'})
+                              '0400486024DEC000': 'e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x23dae0-0x23e280,0x245760-0x247200,0x26f500-0x26f770,0x9cbaf0-0x9cbc00',
+                              # the S1 Ghidra study (2026-11-29, E12): Xenoblade Chronicles 3, Luigi's Mansion 3, Smash, Mario Kart 8 Deluxe 4.0.1 and Bayonetta 3, ends from main's eh_frame
+                              '010074F013262000': '82d187fe9ef9be921b8e1b1cddf7bd28:0xe99cf0-0xe9f5f0,0xea8e60-0xeaa360',
+                              '0100DCA0064A6000': '79e5950ffa85acf63e28c9aec051eac2:0x7cd880-0x7ce864',
+                              '01006A800016E000': '21450c647b8c5940ed5b68218ea128fd:0x37f1f40-0x3801cf0',
+                              '0100152000022000': '158c0c7399aabd7bf83795c2ef3484c7:0x626900-0x626a70,0x62e820-0x62e980,0x6340a0-0x634a44,0x64a59c-0x64b028,0xa69bb8-0xa69c60',
+                              '01004A4010FEA000': 'b47cc79b88b7091ea514b2b725c50ae0:0xcf0f20-0xcf12cc,0xcf1740-0xcf21ec,0xcf24b0-0xcf2710,0xcf67b0-0xcf7008,0xd08f2c-0xd093a8'})
 
 
 class HeatGpuStretch(unittest.TestCase):   # the stretch family (nvn_mtl.m post_run; hle_nvn.c scale_set) and the GPU headroom through it (drs_gpu_scale; hle_nvn.c drs_gpu_tick)

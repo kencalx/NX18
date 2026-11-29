@@ -24,6 +24,7 @@
 // Time on one build: the replay thread spent half its busy time there, the copy thread waited for the mutex 9 times as long as it copied, and translation took 170-330k
 // instructions a draw against 32-48k
 #include "../../host/dm_spin.h"   // the short waits' WFET (DM_HOST_SPIN)
+#include "../../host/dm_line.h"   // DM_LINE (the queue words, g_cur_frame)
 typedef struct { void *d; const void *s; size_t n; } ubc_op;
 // The short waits on either side spin on WFET (DM_HOST_SPIN, dm_spin.h): the core stops until the watched word's line is written, at the yield spin's wake latency and about a
 // half of its energy (M4 Max, t_host_spin: wake p50 42-83 ns; 32 against 57 µJ per 5 µs wait). They are bounded in time now, not in passes: UBC_SPIN yields took 1.7 µs on an
@@ -34,10 +35,16 @@ typedef struct { void *d; const void *s; size_t n; } ubc_op;
 enum { UBC_N = 8192, UBC_SPIN = 4096, UBC_SPIN_NS = 4000,   // UBC_SPIN_NS: "4 µs" in ubc_stats' text
        UBC_POLL = 2000, UBC_POLL_NS = 2000 };   // a waiter's spin before it sleeps (the copies it waits for are usually a few KB); the copy thread's poll after a burst
 static ubc_op g_ubc[UBC_N];
-static _Alignas(128) _Atomic uint64_t g_ubc_head;   // ops queued (monotonic; the copy thread sleeps on it)
-static _Alignas(128) _Atomic uint64_t g_ubc_done;   // ops made (a waiter sleeps on it)
-static _Alignas(128) _Atomic uint32_t g_ubc_sleeping, g_ubc_waiting;   // the copy thread is asleep or about to be (it clears this itself) / waiters asleep or about to be
-static _Alignas(128) _Atomic uint64_t g_ubc_wakes;   // wake calls made, both ways (t_ubc_wait)
+DM_LINE(_Atomic uint64_t, g_ubc_head);   // ops queued (monotonic; the copy thread sleeps on it)
+#define g_ubc_head (g_ubc_head_line_.g_ubc_head)
+DM_LINE(_Atomic uint64_t, g_ubc_done);   // ops made (a waiter sleeps on it)
+#define g_ubc_done (g_ubc_done_line_.g_ubc_done)
+DM_LINE(_Atomic uint32_t, g_ubc_sleeping);   // the copy thread is asleep or about to be (it clears this itself)
+#define g_ubc_sleeping (g_ubc_sleeping_line_.g_ubc_sleeping)
+DM_LINE(_Atomic uint32_t, g_ubc_waiting);   // waiters asleep or about to be
+#define g_ubc_waiting (g_ubc_waiting_line_.g_ubc_waiting)
+DM_LINE(_Atomic uint64_t, g_ubc_wakes);   // wake calls made, both ways (t_ubc_wait)
+#define g_ubc_wakes (g_ubc_wakes_line_.g_ubc_wakes)
 // DM_NVN_WAITS=1: ubc_wait's waits that did not return at once, by length (<1, <2, <5, <10, <50, <500, more µs) and those that slept; the copy thread's polls after a burst that found
 // the next push (and of them within 1 µs) or went to sleep (counted always: the copy thread's own words)
 static _Atomic uint64_t g_ubc_hist[7], g_ubc_slept, g_ubc_poll_hit, g_ubc_poll_fast, g_ubc_poll_miss;
@@ -310,7 +317,8 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
 static void rx_flush(void) { if (g_rx_npend) rx_commit(0, nil, 0); }   // the held command buffers go to the queue now
 static int rx_cut_hold_flush(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_CUT_HOLD"); v = !(e && !strcmp(e, "0")); } return v; }   // the block-start look (rec_thread) goes with DM_NVN_CUT_HOLD
 // ---------- Repeated passes (DM_NVN_PASS_REPEAT=1; measurement only) ----------
-static _Alignas(128) _Atomic uint64_t g_cur_frame;   // the replay's frame (mtl_set_frame): the encode thread's policy tick and the repeated passes' frames
+DM_LINE(_Atomic uint64_t, g_cur_frame);   // the replay's frame (mtl_set_frame): the encode thread's policy tick and the repeated passes' frames
+#define g_cur_frame (g_cur_frame_line_.g_cur_frame)
 // Whether indirect command buffers could save encode time: per frame, the share of render passes whose recorded stream (every record between the pass's begin and its end: the
 // op and the arguments it uses, object pointers included; the begin with its descriptor, a new object each frame, labels and timestamps left out) is byte-identical to a pass of the previous frame, with their draws and the encode
 // thread's time in them. Hashed on the encode thread as it makes the records (each record's words folded with a rotation apiece, then one multiply into the pass's hash). Logged every 300 frames: "[pass repeat] up to frame N, per frame: ...".

@@ -88,6 +88,11 @@ enum XcodeSigning {
         return s
     }
 
+    /// The prepared Xcode project and its derived data in the game's build folder, for the build it is for (build_ipa_from_nsp.py --prepare-xcode with --device)
+    static func paths(work: URL, target: BuildRequest.Target) -> (project: URL, derived: URL) {
+        (work.appending(path: "xcode\(target.folderSuffix)/DmIOS.xcodeproj"), work.appending(path: "xcode-derived-data\(target.folderSuffix)"))
+    }
+
     /// `profileSeed`: the player's Profile for the app (ProfileSetup.seed), which the project's Copy game resources phase puts in <App>/NX18ProfileSeed before Xcode signs it
     static func buildArguments(project: URL, scheme: String, device: String, team: XcodeTeam, derived: URL, profileSeed: URL? = nil) -> [String] {
         ["xcodebuild", "-project", project.path, "-scheme", scheme, "-configuration", "Release", "-destination", "id=\(device)", "-derivedDataPath", derived.path,
@@ -97,8 +102,9 @@ enum XcodeSigning {
 
     /// Builds and signs the prepared project for one device; returns the signed app. The log goes to `<build folder>/logs/xcodebuild.log`, without the team's ID
     /// and name, the certificate's name or an account's address (redacted): Show Details opens it and players share it in bug reports
-    static func sign(work: URL, titleID: String, device: DeviceInfo, team: XcodeTeam, profileSeed: URL? = nil) async throws -> URL {
-        let project = work.appending(path: "xcode/DmIOS.xcodeproj"), derived = work.appending(path: "xcode-derived-data")
+    /// `target`: the build the project was prepared for, whose folders it reads (the iPad build's are xcode-ipad and xcode-derived-data-ipad: Paths)
+    static func sign(work: URL, titleID: String, device: DeviceInfo, team: XcodeTeam, target: BuildRequest.Target = .iPhone, profileSeed: URL? = nil) async throws -> URL {
+        let (project, derived) = paths(work: work, target: target)
         let logs = work.appending(path: "logs"); try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         let scheme = try await scheme(project: project, titleID: titleID)
         let r = try await Tool.run("/usr/bin/xcrun", buildArguments(project: project, scheme: scheme, device: device.udid ?? device.id, team: team, derived: derived, profileSeed: profileSeed),

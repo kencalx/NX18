@@ -61,6 +61,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `engine` | Frostbite's frame regulator at a fixed pointer | frame rate | blocked: one Frostbite game here | judgement | 1 | [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) | engine code other Frostbite games ship (the simulation's own rate is already set by name) |
 | `build` → `engine` | Next Level Games' frame limiter target at a fixed address | frame rate | blocked: one game on that engine here | judgement | 1 | [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) | the studio's engine, which its other games ship |
 | `build` → `engine` | RE Engine's frame limit at a fixed pointer | frame rate | blocked: one RE Engine game here | judgement | 1 | [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) | engine code other RE Engine games ship |
+| `build` → `engine` | the render thread's task poll registered as -1, tasks waking the render thread (DM_UE_RT_POLL=0; 1, as shipped, by default) | power | blocked: a Mac check of the title screen, Shinagawa, a battle and a movie with DM_UE_RT_POLL=0 (the pop's stall-allow path was not traced) | checked: v196608 main: the registration's seven words main+0x2ad80e4..+0x2ad80fc, the name at main+0x53ba854 and no branch onto the site by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten | 1 | [SHIN MEGAMI TENSEI V: Vengeance](../../dm/games/010069C01AB82000/README.md) | the default immediate of one Unreal 4.27 registration at a fixed site of one build; an engine-wide rule (found by the name) once the Mac check passes |
 | `build` → `engine` | Unity's constant-buffer table locked on the shared device | race | blocked: the stubs have no function-matched form yet, and no other Unity 2018.4 main on the drive shares these functions (Ori and the Blind Forest 1.0.2: no fingerprint match) | checked: probes of both threads inserting the same key and of the table API's callers by thread; Blind Forest main compared with nso_fnmap | 1 | [Ori and the Will of the Wisps](../../dm/games/01008DD013200000/README.md) | Unity 2018.4's threaded GfxDevice: the main thread registers layouts on the real device while the render thread uses the same table; any Unity 2018.4 build with this code has the race |
 | `build` → `game` | 60 fps frame step on 1.3.0 (the same stub at its known addresses) | frame rate | blocked: 1.3.0's main is on neither drive to fingerprint (v458752 is the update on them) | judgement | 1 | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | the stub above, placed at 1.3.0's addresses: the matched rule would serve it once its functions are fingerprinted |
 | `build` → `game` | Balanced's and Battery Saver's dynamic-resolution target: the GPU time the game's own controller aims at, lowered (DM_SF_DRS_MARGIN) | power | blocked: the controller has no reviewed function fingerprint yet | checked: the eight words from the controller's entry to the site, its free x16 / x17 and its callers' fields with radare2 / capstone and Ghidra (main.elf, 2026-11-28); not run | 1 | [Star Fox](../../dm/games/0400E88025B1A000/README.md) | the game's own dynamic-resolution controller (mode 1, handheld) at a fixed site in the v131072 main; the switch through the switch page is host behaviour |
@@ -85,17 +86,22 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | moving platforms' turn angle without float rounding (hkQuaternion::getAngle's caller) | frame rate | kept: one call site in a build that may not be updated (1.9.0); convert with the frame step when a new build appears | judgement | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | the game's keyframed-body step at a fixed call site; Havok's getAngle is shared, but the fix belongs to this caller, which only matters above the game's own 30 fps |
 | `build` → `game` | PlacementMgr's and RadarMgr's per-item yields on one call in N (DM_BOTW_YIELD_EVERY) | power | kept: two sites in a build that may not be updated (1.9.0); convert with the frame step when a new build appears | checked: the sites' words and the wrapper's in main cd57b23f… (radare2, 2026-11-28); Mac run (2026-11-29): PlacementMgr 4.6k yields a second at 32, about 51k at 1 | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | two call sites of the YieldThread wrapper in the game's own managers |
 | `build` → `game` | present without waiting for the GPU: the Presentation Thread's GPU-completion gate read as 0 (an A/B experiment, DM_OOT_PRESENT_NOWAIT, off by default) | frame rate | kept: an experiment on a build that may not be updated (v131072), six words asserted around the site; convert if it is ever turned on by default | checked: v131072 main: the gate load, the poll loop, the SleepThread call and the free x16 / x17 read by disassembly of main.elf (radare2, 2026-11-28); the rewrite of the real main writes the site | 1 | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | the game's present function at a fixed site in the v131072 main (Zelda Ghidra study 2026-11-28, E9); a fingerprint of the present function would carry it to another build |
-| `build` → `game` | the allocator front-ends' 1 ms retries after a null allocation, logged (DM_POKOPIA_ALLOC_RETRY_LOG) | memory | kept: a diagnostic on one build (v655360) | checked: v655360 main: the six front-ends main+0x13c240..+0x13c600, each sleep's words and its counter by disassembly of main.elf (radare2 / llvm-objdump, 2026-11-28); the real main rewritten | 1 | [Pokemon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) | observation gates on six retry sleeps of the game's allocator front-ends, at fixed sites of one build |
+| `build` → `game` | the allocator front-ends' 1 ms retries after a null allocation, a red line (alloc_retry_lr, DM_ALLOC_RETRY_LOG) | memory | kept: a diagnostic on one build (v655360) | checked: v655360 main: the six front-ends main+0x13c240..+0x13c600, each sleep's words and its counter by disassembly of main.elf (radare2 / llvm-objdump, 2026-11-28); the real main rewritten (2026-11-29) | 1 | [Pokemon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) | the return addresses of six retry sleeps of the game's allocator front-ends in one build, which the profile key names; their words are checked when the main is rewritten |
 | `build` → `game` | the cloth step on 30 Hz frames only at a 60 or 120 target (DM_FE_CLOTH_30HZ, off by default) | frame rate | kept: off: the Mac capture (2026-11-29) shows the cape hem jagged and noisy on consecutive frames with it at 60, worst at 640x360 into 1080p; one build (v131072) | checked: v131072 main: the job main+0xa6d430, its tail call and ret, the counter's increment at main+0x181419c by disassembly of main.elf (radare2, 2026-11-28); run on the Mac (2026-11-29): a cape on the first map, 8 consecutive frames at 60 with it off and on | 1 | [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md) | the cloth job's tail call and the main loop's frame counter at fixed addresses of one build |
 | `build` → `game` | the cube-map unit update at the Switch's rate (DM_BOTW_CUBE_RATE) | power | kept: one function in a build that may not be updated (1.9.0) | checked: its entry word and its cycle restart in main cd57b23f… (radare2, 2026-11-28); Mac run (2026-11-29): the update on half the frames, the filter at 0.71 of its rate, not half; off | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | gsys's cube-map unit update at its entry, gated on the host's step |
 | `build` → `game` | the dynamic resolution's scale pair logged every 300 updates (DM_SF_DRS_LOG) | frame rate | kept: a diagnostic on one build (v131072) | checked: v131072 main: the update main+0xb45ae40, its mov x19,x0 at +0x34 and the render state's +0x451000 fields by disassembly of main.elf (radare2, 2026-11-28); the real main rewritten | 1 | [Star Fox](../../dm/games/0400E88025B1A000/README.md) | an observation gate at the game's DRS update and the field offset of its render state in one build |
+| `build` → `game` | the frame limiter's last 2 ms of clock spin and 1 ms sleeps as one sleep of the time left less 0.3 ms (DM_MHR_LIMIT_SLEEP) | power | kept: one build (16.0.2); convert to a function-matched site when an update appears | checked: 16.0.2 main: the frame loop main+0x6b1041c, its wait main+0x6b10774..+0x6b107d4, the sleep wrapper main+0x6c77610 and its PLT tail branch, and the function's register use by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten | 1 | [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) | RE Engine's frame loop wait at fixed sites of one build (its threshold constant and its sleep call) |
+| `build` → `game` | the gsys dynamic resolution controller's view 0 scale logged every 60 updates (DM_MK8D_DRS_LOG) | frame rate | kept: a diagnostic on one build (v1507328) | checked: v1507328 main: the controller main+0x71583c (eh_frame 0x98c B), its mov x20,x0 at +0x28, the views at [x0+0x10] by 0x580 and the scale at +0x28 by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten | 1 | [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) | an observation gate in the game's DRS controller and the field offsets of its views in one build |
 | `build` → `game` | the job runners' per-item yields on one claim in 32 (DM_MKW_YIELD_MASK) | power | kept: one build (v0); the generic rule waits for the OoT and Bananza sites to be checked as progress loops | checked: v0 main: the 19 sites, their bl words and the ldadd before each by disassembly of main.elf (radare2, 2026-11-28); the real v0 main rewritten | 1 | [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) | 19 bl YieldThread right after an ldadd claim in four copies of the engine's job runner, at fixed sites of one build; a generic claim_yield rule of the rewriter (OoT's 11, Bananza's 8 sites) would carry it |
+| `build` → `game` | the nopus music decode thread's 1 ms polls as 4 ms (DM_SMASH_OPUS_POLL_US) | power | kept: one build (13.0.5); convert to a function-matched site when an update appears | checked: 13.0.5 main: the loop main+0x3994f00, its three sleeps' mov / movk / bl, the branches into them and its x16 / x17 use by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten | 1 | [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) | the mov / movk of three sleeps in the game's own nus3 decode loop, at fixed sites of one build; the ring it fills is 80 ms deep |
 | `build` → `game` | the render-and-output pair 960x540 → 1920x1080 renders 640x360 (ratio 3 into the game's DLSS), and a change of the switch counts as a display tier change (DM_FE_DLSS_3X) | power | kept: one build (v131072) of a game that may not be updated; convert to function-matched sites when an update appears | checked: v131072 main: the three copies main+0x1818530, +0x1818820, +0x1818954 (the README named two), the pending-size stores after them, the two tier compares main+0x18141fc and +0x18185d0 and their flag stores by disassembly of main.elf (llvm-objdump, 2026-11-29); run on the Mac (M4 Max, handheld, the first map, 2026-11-29): `DLSS: MetalFX temporal scaler 640x360 → 1920x1080`, method 1, the interface whole, the switch alone and with the tier changes resizing each way | 1 | [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md) | the three copies of a pair's input size (ldp w9,w10,[x8,#8]) and the main loop's tier compare at fixed addresses of one build, each with the instructions around it asserted |
 | `build` → `game` | the samplers' LOD bias +0.5 (DM_BOTW_TEX_LODBIAS) | power | kept: two sites in a build that may not be updated (1.9.0) | checked: both loads and the slot loads after them in main cd57b23f… (radare2, 2026-11-28); not run | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | the two sampler builders' bias loads before nvnSamplerBuilderSetLodBias |
 | `build` → `game` | the socket monitor's 16.67 ms poll as 100 ms (DM_SF_SOCKMON_MS) | power | kept: one build (v131072); convert to a function-matched site when an update appears | checked: v131072 main: the monitor main+0xb835280, its sleep's mov / movk and the calls around them by disassembly of main.elf (radare2, 2026-11-28); the real main rewritten | 1 | [Star Fox](../../dm/games/0400E88025B1A000/README.md) | the mov / movk of the sleep in the game's own monitor thread, at a fixed site of one build; nothing to watch without online play |
 | `build` → `game` | the sun shadow's fourth cascade level from DM_BOTW_SHADOW | power | kept: one site in a build that may not be updated (1.9.0) | checked: the four movs and the store in main cd57b23f… (radare2, 2026-11-28); not run | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | the cascade init's table of level sizes |
 | `build` → `game` | the Z pre-pass config byte read as 0 (DM_BOTW_ZPREPASS, an A/B) | rendering | kept: two sites in a build that may not be updated (1.9.0) | checked: both words in main cd57b23f… (radare2, 2026-11-28); not run | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | the two loads of gsys's z_pre_pass config byte |
+| `build` → `game` | Ultrawide's wider camera and HUD scale without the mod's code cave, which overwrote a live gsys function (DM_MK8D_UW_NATIVE, under DM_MOD_ULTRAWIDE) | rendering | kept: one build (4.0.1), as the mod is; convert to function-matched sites if an update gets a mod | checked: 4.0.1 main: main+0x3cd194 (the aspect), main+0x8baae4..+0x8baafc (the HUD copy, its identity matrix at main+0xf572a0), main+0xafee4c..+0xaff0b0 and its caller main+0x6b59fc, the registers each stub writes, and the owner's adapted mod bytes (main.variants) by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten | 1 | [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) | the camera's aspect division, the HUD matrix copy and the entry of the function the mod's cave overwrote, at fixed sites of one build (the mod's own sites) |
 | `build` → `game` | water surface substeps rounded from base × frame ratio instead of truncated (the water simulation dispatcher) | frame rate | kept: one site in a build that may not be updated (v131072), eight words asserted around it; convert with the frame step when a new build appears | judgement | 1 | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | the game's water dispatcher at a fixed site in the v131072 main, ported from MacNativeGames c13d32f2; it only matters at a fractional frame ratio or above 60 fps |
+| `build` → `game` | worker core 1 waits on its light event when idle instead of polling with SleepThread(0) (DM_LM3_WORKER_WAIT) | power | kept: one build (1.4.0); convert to a function-matched site when an update appears | checked: 1.4.0 main: nnMain main+0xb5eef4..+0xb5ef84, the setter main+0x7a8e90, the worker loop main+0x7a9130 and the register use after the site by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten | 1 | [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) | nnMain's job-context setup, at a fixed site of one build, calls the game's own event-wait setter for context 1 as it does for context 2 inline |
 
 ## Summary
 
@@ -113,20 +119,22 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 7 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 10 | 0 | 0 | `game`, `build` → `game` |
-| [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `build` → `game`, `build` → `engine` |
+| [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 4 | 0 | 1 | `build` → `game` ×2, `build` → `engine` |
 | [Mario + Rabbids® Sparks of Hope](#mario--rabbids-sparks-of-hope) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
+| [Mario Kart 8 Deluxe](#mario-kart-8-deluxe) | 0 | 1 | 3 | 0 | 0 | `build` → `game` ×2 |
 | [Mario Kart World](#mario-kart-world) | 0 | 0 | 20 | 0 | 0 | `game`, `build` → `game` |
-| [Monster Hunter Rise](#monster-hunter-rise) | 0 | 0 | 0 | 0 | 1 | `build` → `engine` |
+| [Monster Hunter Rise](#monster-hunter-rise) | 0 | 0 | 2 | 0 | 1 | `build` → `game`, `build` → `engine` |
 | [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 1 | 0 | 0 | 0 | 5 | `build` → `game`, `build` → `engine` |
 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](#nierautomata-the-end-of-yorha-edition-0100b8e016f76000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Ori and the Will of the Wisps](#ori-and-the-will-of-the-wisps) | 0 | 0 | 10 | 0 | 0 | `build` → `engine` |
 | [Paper Mario: The Thousand-Year Door](#paper-mario-the-thousand-year-door) | 1 | 0 | 1 | 0 | 0 | `build` → `game` |
-| [Pokemon Pokopia](#pokemon-pokopia) | 0 | 6 | 2 | 0 | 0 | `build` → `game` ×2 |
+| [Pokemon Pokopia](#pokemon-pokopia) | 0 | 0 | 2 | 0 | 0 | `build` → `game` ×2 |
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [SHIN MEGAMI TENSEI V: Vengeance](#shin-megami-tensei-v-vengeance) | 0 | 0 | 1 | 0 | 0 | `build` → `engine` |
 | [Star Fox](#star-fox) | 0 | 1 | 0 | 0 | 0 | `build` → `game` ×3 |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
-| [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
+| [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 3 | 1 | 0 | `game`, `build` → `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 1 | 0 | 0 | 2 | 0 | `game` |
 | [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 7 | 0 | 54 | 0 | 1 | `build` → `game` ×10, `build` → `host` |
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -305,7 +313,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0xc5ab8c`: queue pop: ldr x8, [x19] → dmb ishld (after the tail load; w8 = head)
   - cut `+0xc5ab94`: queue pop: ldr w9, [x19, #0x1c] (the head again) → and x9, x8, #0xffff
   - cut `+0xc5ab98`: queue pop: and x9, x9, #0xffff → ldr x8, [x19] (the ring; then ldr x8, [x8, x9, lsl #3]: the item)
-  - host [hle_uemalloc.c:46](../../dm/host/hle_uemalloc.c#L46): Unreal's allocator on a host malloc zone
+  - host [hle_uemalloc.c:47](../../dm/host/hle_uemalloc.c#L47): Unreal's allocator on a host malloc zone
 
 ### Catherine: Full Body
 
@@ -346,7 +354,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `engine`**, frame rate, blocked: one Frostbite game here, judgement: Frostbite's frame regulator at a fixed pointer. Engine code other Frostbite games ship (the simulation's own rate is already set by name)
 
 - **1.8d.310c `main`** `a48c0de3…`
-  - host [hle_fpslock.c:54](../../dm/host/hle_fpslock.c#L54): engine frame limit set to fps_target: FIFA frame regulator
+  - host [hle_fpslock.c:64](../../dm/host/hle_fpslock.c#L64): engine frame limit set to fps_target: FIFA frame regulator
 
 ### FINAL FANTASY TACTICS - The Ivalice Chronicles
 
@@ -422,13 +430,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md), `0100DCA0064A6000`, [patches.py](../../dm/games/0100DCA0064A6000/patches.py).
 
 - **`build` → `game`**, runtime, blocked: NX 18 has no function-matched STUBS (upstream's MATCH_STUBS): a STUBS entry of the 1.4.0 main at upstream's offsets, its three sites' words and the handle table's address asserted, checked: upstream's: 1.0.0 and 1.4.0 mains by disassembly, full rewrites and instruction replay of every path (2026-11-28); not on the game's files here: RenderManager::RenderFrame's billboard skeleton lookup checks the handle and skips missing bones (the Ghost Gallery crash). The game's own billboard pass reads a skeleton handle without the generation check of the game's other lookups and goes on with index -1 for a missing bone hash; upstream NXNative 089c1e5b1 places it by the function's fingerprint on 1.0.0 and 1.4.0
+- **`build` → `game`**, power, kept: one build (1.4.0); convert to a function-matched site when an update appears, checked: 1.4.0 main: nnMain main+0xb5eef4..+0xb5ef84, the setter main+0x7a8e90, the worker loop main+0x7a9130 and the register use after the site by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten: worker core 1 waits on its light event when idle instead of polling with SleepThread(0) (DM_LM3_WORKER_WAIT). NnMain's job-context setup, at a fixed site of one build, calls the game's own event-wait setter for context 1 as it does for context 2 inline
 - **`build` → `engine`**, frame rate, blocked: one game on that engine here, judgement: Next Level Games' frame limiter target at a fixed address. The studio's engine, which its other games ship
 
-- **1.4.0 `main`** `79e5950f…` ([patches.py:91](../../dm/games/0100DCA0064A6000/patches.py#L91))
+- **1.4.0 `main`** `79e5950f…` ([patches.py:102](../../dm/games/0100DCA0064A6000/patches.py#L102))
   - stub `+0x472354`: billboard skeleton lookup (Ghost Gallery crash): check the handle's generation, the slot pointer and the bone count first
   - stub `+0x4723ec`: billboard skeleton lookup (Ghost Gallery crash): a missing bone hash goes to the skip, not on with index -1
   - stub `+0x4723fc`: billboard skeleton lookup (Ghost Gallery crash): skip the component when the bone hash is not found
-  - host [hle_fpslock.c:39](../../dm/host/hle_fpslock.c#L39): engine frame limit set to fps_target: NLG frame limiter target
+  - stub `+0xb5ef44`: nnMain: job context 1 waits on its light event when idle with DM_LM3_WORKER_WAIT (state +0x300; 0 = it polls with SleepThread(0) as shipped)
+  - host [hle_fpslock.c:49](../../dm/host/hle_fpslock.c#L49): engine frame limit set to fps_target: NLG frame limiter target
 
 ### Mario + Rabbids® Sparks of Hope
 
@@ -438,6 +448,19 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **1.6.2225577 `main`** `5b76a43b…` ([patches.py:13](../../dm/games/0100317013770000/patches.py#L13))
   - cut `+0x94354`: Unused 272-byte slot pool: 4,194,304 -> 65,536 slots, 1.06 GB -> 17 MB of address space (mov w1,#0x10000)
+
+### Mario Kart 8 Deluxe
+
+[Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md), `0100152000022000`, [patches.py](../../dm/games/0100152000022000/patches.py).
+
+- **`build` → `game`**, rendering, kept: one build (4.0.1), as the mod is; convert to function-matched sites if an update gets a mod, checked: 4.0.1 main: main+0x3cd194 (the aspect), main+0x8baae4..+0x8baafc (the HUD copy, its identity matrix at main+0xf572a0), main+0xafee4c..+0xaff0b0 and its caller main+0x6b59fc, the registers each stub writes, and the owner's adapted mod bytes (main.variants) by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten: Ultrawide's wider camera and HUD scale without the mod's code cave, which overwrote a live gsys function (DM_MK8D_UW_NATIVE, under DM_MOD_ULTRAWIDE). The camera's aspect division, the HUD matrix copy and the entry of the function the mod's cave overwrote, at fixed sites of one build (the mod's own sites)
+- **`build` → `game`**, frame rate, kept: a diagnostic on one build (v1507328), checked: v1507328 main: the controller main+0x71583c (eh_frame 0x98c B), its mov x20,x0 at +0x28, the views at [x0+0x10] by 0x580 and the scale at +0x28 by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten: the gsys dynamic resolution controller's view 0 scale logged every 60 updates (DM_MK8D_DRS_LOG). An observation gate in the game's DRS controller and the field offsets of its views in one build
+
+- **4.0.1 `main`** `158c0c73…` ([patches.py:22](../../dm/games/0100152000022000/patches.py#L22))
+  - gate 655902 at `+0x715864`: gsys dynamic resolution controller (main+0x71583c): its state (x0), whose view 0 scale at [+0x10]+0x28 the host logs with DM_MK8D_DRS_LOG=1; mov x20,x0 runs after the callback
+  - stub `+0x3cd314`: Ultrawide camera: the aspect x 1.2222 while DM_MOD_ULTRAWIDE is on (state +0x300), in place of the mod's cave
+  - stub `+0x8baaf8`: Ultrawide HUD: its x scale 0.8182 after the matrix copy while DM_MOD_ULTRAWIDE is on (state +0x300), in place of the mod's store
+  - stub `+0xafee4c`: gsys draw main+0xafee4c: returns at once only with Ultrawide on and DM_MK8D_UW_NATIVE=0 (state +0x300 / +0x304), as under the mod's cave; else it runs
 
 ### Mario Kart World
 
@@ -470,12 +493,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ### Monster Hunter Rise
 
-[Monster Hunter Rise](../../dm/games/0100B04011742000/README.md), `0100B04011742000`.
+[Monster Hunter Rise](../../dm/games/0100B04011742000/README.md), `0100B04011742000`, [patches.py](../../dm/games/0100B04011742000/patches.py).
 
+- **`build` → `game`**, power, kept: one build (16.0.2); convert to a function-matched site when an update appears, checked: 16.0.2 main: the frame loop main+0x6b1041c, its wait main+0x6b10774..+0x6b107d4, the sleep wrapper main+0x6c77610 and its PLT tail branch, and the function's register use by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten: the frame limiter's last 2 ms of clock spin and 1 ms sleeps as one sleep of the time left less 0.3 ms (DM_MHR_LIMIT_SLEEP). RE Engine's frame loop wait at fixed sites of one build (its threshold constant and its sleep call)
 - **`build` → `engine`**, frame rate, blocked: one RE Engine game here, judgement: RE Engine's frame limit at a fixed pointer. Engine code other RE Engine games ship
 
-- **16.0.2 `main`** `c9a3dd77…`
-  - host [hle_fpslock.c:35](../../dm/host/hle_fpslock.c#L35): engine frame limit set to fps_target: RE Engine frame limit
+- **16.0.2 `main`** `c9a3dd77…` ([patches.py:17](../../dm/games/0100B04011742000/patches.py#L17))
+  - stub `+0x6b106d4`: frame limiter: it spins under 0.5 ms left, not 2 ms, with DM_MHR_LIMIT_SLEEP (state +0x300; 0 = as shipped)
+  - stub `+0x6b107cc`: frame limiter: one sleep of the time left less 0.3 ms with DM_MHR_LIMIT_SLEEP (state +0x300; 0 = 1 ms steps as shipped)
+  - host [hle_fpslock.c:45](../../dm/host/hle_fpslock.c#L45): engine frame limit set to fps_target: RE Engine frame limit
 
 ### Need For Speed™ Hot Pursuit Remastered
 
@@ -486,11 +512,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **1.0.3 `main`** `799d1061…` ([patches.py:7](../../dm/games/010029B0118E8000/patches.py#L7))
   - cut `+0x4835a4`: frame limiter spin: b.gt main+0x483588 → nop (the host paces the frames)
-  - host [hle_fpslock.c:44](../../dm/host/hle_fpslock.c#L44): engine frame limit set to fps_target: Criterion 60 fps mode
-  - host [hle_fpslock.c:45](../../dm/host/hle_fpslock.c#L45): engine frame limit set to fps_target: Criterion frame ticks
-  - host [hle_fpslock.c:46](../../dm/host/hle_fpslock.c#L46): engine frame limit set to fps_target: Criterion frame ticks / 10
-  - host [hle_fpslock.c:47](../../dm/host/hle_fpslock.c#L47): engine frame limit set to fps_target: Criterion 2D game step
-  - host [hle_fpslock.c:48](../../dm/host/hle_fpslock.c#L48): engine frame limit set to fps_target: Criterion 3D game step
+  - host [hle_fpslock.c:54](../../dm/host/hle_fpslock.c#L54): engine frame limit set to fps_target: Criterion 60 fps mode
+  - host [hle_fpslock.c:55](../../dm/host/hle_fpslock.c#L55): engine frame limit set to fps_target: Criterion frame ticks
+  - host [hle_fpslock.c:56](../../dm/host/hle_fpslock.c#L56): engine frame limit set to fps_target: Criterion frame ticks / 10
+  - host [hle_fpslock.c:57](../../dm/host/hle_fpslock.c#L57): engine frame limit set to fps_target: Criterion 2D game step
+  - host [hle_fpslock.c:58](../../dm/host/hle_fpslock.c#L58): engine frame limit set to fps_target: Criterion 3D game step
 
 ### NieR:Automata The End of YoRHa Edition (010056B015FE8000)
 
@@ -509,7 +535,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x9bf4d4`: dynamic resolution: optimal frame cost 32.01 -> 16.005 ms at 60 fps (second load)
   - cut `+0x9bf4f8`: dynamic resolution: good frame cost 30 -> 15 ms at 60 fps
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:70](../../dm/host/hle_fpslock.c#L70): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:80](../../dm/host/hle_fpslock.c#L80): frame interval and dynamic-resolution floor
 
 ### NieR:Automata The End of YoRHa Edition (0100B8E016F76000)
 
@@ -528,7 +554,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x9c08e8`: dynamic resolution lower bound follows the selected preset
   - cut `+0x9c08f4`: dynamic resolution lower bound follows the selected preset
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:71](../../dm/host/hle_fpslock.c#L71): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:81](../../dm/host/hle_fpslock.c#L81): frame interval and dynamic-resolution floor
 
 ### Ori and the Will of the Wisps
 
@@ -562,16 +588,10 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 [Pokemon Pokopia](../../dm/games/0400A3A01EE4C000/README.md), `0400A3A01EE4C000`, [patches.py](../../dm/games/0400A3A01EE4C000/patches.py).
 
-- **`build` → `game`**, memory, kept: a diagnostic on one build (v655360), checked: v655360 main: the six front-ends main+0x13c240..+0x13c600, each sleep's words and its counter by disassembly of main.elf (radare2 / llvm-objdump, 2026-11-28); the real main rewritten: the allocator front-ends' 1 ms retries after a null allocation, logged (DM_POKOPIA_ALLOC_RETRY_LOG). Observation gates on six retry sleeps of the game's allocator front-ends, at fixed sites of one build
+- **`build` → `game`**, memory, kept: a diagnostic on one build (v655360), checked: v655360 main: the six front-ends main+0x13c240..+0x13c600, each sleep's words and its counter by disassembly of main.elf (radare2 / llvm-objdump, 2026-11-28); the real main rewritten (2026-11-29): the allocator front-ends' 1 ms retries after a null allocation, a red line (alloc_retry_lr, DM_ALLOC_RETRY_LOG). The return addresses of six retry sleeps of the game's allocator front-ends in one build, which the profile key names; their words are checked when the main is rewritten
 - **`build` → `game`**, frame rate, kept: off until a Mac A/B (DM_NVN_BARRIER=ab with draw_barriers game) and a picture check; one build (v655360), checked: v655360 main: both sites, the words around them and the GOT slot's name (nvn_slots_ok.txt) by disassembly of main.elf (radare2, 2026-11-28); the real main rewritten: KTGL's two draw-time entry barriers ordering fragments only (DM_POKOPIA_BARRIER_CUT, off by default). Two mov w1,#3 before nvnCommandBufferBarrier in the engine's draw-state flush, at fixed sites of one build; other KTGL games may share the flush (Age of Calamity, Three Houses)
 
 - **v655360 `main`** `76a489f3…` ([patches.py:14](../../dm/games/0400A3A01EE4C000/patches.py#L14))
-  - gate 663000860 at `+0x13c2bc`: allocator main+0x13c240: its 1 ms retry sleep after a null allocation (retry count w23); logged with DM_POKOPIA_ALLOC_RETRY_LOG, mov w0,#0x4240 runs after the callback
-  - gate 663099164 at `+0x13c37c`: allocator main+0x13c300: its 1 ms retry sleep after a null allocation (retry count w23); logged with DM_POKOPIA_ALLOC_RETRY_LOG, mov w0,#0x4240 runs after the callback
-  - gate 663197724 at `+0x13c440`: allocator main+0x13c3c0: its 1 ms retry sleep after a null allocation (retry count w24); logged with DM_POKOPIA_ALLOC_RETRY_LOG, mov w0,#0x4240 runs after the callback
-  - gate 663296028 at `+0x13c500`: allocator main+0x13c480: its 1 ms retry sleep after a null allocation (retry count w24); logged with DM_POKOPIA_ALLOC_RETRY_LOG, mov w0,#0x4240 runs after the callback
-  - gate 663394332 at `+0x13c5c0`: allocator main+0x13c540: its 1 ms retry sleep after a null allocation (retry count w24); logged with DM_POKOPIA_ALLOC_RETRY_LOG, mov w0,#0x4240 runs after the callback
-  - gate 663492892 at `+0x13c684`: allocator main+0x13c600: its 1 ms retry sleep after a null allocation (retry count w25); logged with DM_POKOPIA_ALLOC_RETRY_LOG, mov w0,#0x4240 runs after the callback
   - stub `+0x17b6b54`: KTGL entry barrier: ORDER_FRAGMENTS only with DM_POKOPIA_BARRIER_CUT (state +0x300; 0 = ORDER_PRIMITIVES | ORDER_FRAGMENTS as shipped)
   - stub `+0x17b6ba0`: KTGL entry barrier: ORDER_FRAGMENTS only with DM_POKOPIA_BARRIER_CUT (state +0x300; 0 = ORDER_PRIMITIVES | ORDER_FRAGMENTS as shipped)
 
@@ -582,6 +602,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, runtime, at goal, checked: function-matched on 1.1.1, the only build on hand: exactly one match, a boot to the field setup, and the patched function run on the module's own bytes in a small interpreter for both null paths. Issue #712's reporters ran the earlier cuts for about 7 hours with no crash; the path itself has not been reached with these cuts: capture demo: the empty result when the weak reference at +0x88 is unset or dead. The game's own function dereferences its own weak reference; no host service is on the path, so no host or engine rule can hold it. Whether another Game Freak game shares the function is unchecked
 
 - **function-matched** (`main` of builds without CUTS): capture demo: the empty result when the weak reference at +0x88 is unset or dead: 1 function, 5 cuts
+
+### SHIN MEGAMI TENSEI V: Vengeance
+
+[SHIN MEGAMI TENSEI V: Vengeance](../../dm/games/010069C01AB82000/README.md), `010069C01AB82000`, [patches.py](../../dm/games/010069C01AB82000/patches.py).
+
+- **`build` → `engine`**, power, blocked: a Mac check of the title screen, Shinagawa, a battle and a movie with DM_UE_RT_POLL=0 (the pop's stall-allow path was not traced), checked: v196608 main: the registration's seven words main+0x2ad80e4..+0x2ad80fc, the name at main+0x53ba854 and no branch onto the site by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten: the render thread's task poll registered as -1, tasks waking the render thread (DM_UE_RT_POLL=0; 1, as shipped, by default). The default immediate of one Unreal 4.27 registration at a fixed site of one build; an engine-wide rule (found by the name) once the Mac check passes
+
+- **1.0.3 `main`** `0a4f14a5…` ([patches.py:6](../../dm/games/010069C01AB82000/patches.py#L6))
+  - stub `+0x2ad80f4`: TaskGraph.RenderThreadPollPeriodMs registered as -1 with DM_UE_RT_POLL=0 (state +0x300; 1 = the game's 1 ms)
 
 ### Star Fox
 
@@ -609,8 +638,9 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md), `01006A800016E000`, [patches.py](../../dm/games/01006A800016E000/patches.py).
 
 - **`game`**, address space, at goal, checked: MATCH_CUTS enrolled on its builds: engine region 62 GB → 4 GB (11 cuts in four functions). Function-matched for builds of the same code (MATCH_CUTS); the region and its node pool are the nu:: engine's own
+- **`build` → `game`**, power, kept: one build (13.0.5); convert to a function-matched site when an update appears, checked: 13.0.5 main: the loop main+0x3994f00, its three sleeps' mov / movk / bl, the branches into them and its x16 / x17 use by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten: the nopus music decode thread's 1 ms polls as 4 ms (DM_SMASH_OPUS_POLL_US). The mov / movk of three sleeps in the game's own nus3 decode loop, at fixed sites of one build; the ring it fills is 80 ms deep
 
-- **13.0.5 `main`** `21450c64…` ([patches.py:10](../../dm/games/01006A800016E000/patches.py#L10))
+- **13.0.5 `main`** `21450c64…` ([patches.py:12](../../dm/games/01006A800016E000/patches.py#L12))
   - cut `+0x37c9a5c`: AllocateAddressRegion size mov x1,#0xf80000000 → mov x1,#0x100000000 (62 GB → 4 GB)
   - cut `+0x37c9a6c`: node pool top check, low part mov x9,#0xffffffff0 → mov x9,#0xfff0
   - cut `+0x37c9a70`: node pool start mov x11,#0x7f200000 → mov x11,#0xff200000
@@ -622,6 +652,9 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x37c9c50`: node pool bound: region end mov x9,#0xf80000000 → mov x9,#0x100000000
   - cut `+0x37ca3cc`: node pool bound: region end mov x8,#0xf80000000 → mov x8,#0x100000000
   - cut `+0x37caf68`: node pool bound: region end mov x9,#0xf80000000 → mov x9,#0x100000000
+  - stub `+0x39950f4`: nopus decode poll: its 1 ms sleep is DM_SMASH_OPUS_POLL_US us (state +0x300; 0 or 1000 = as shipped)
+  - stub `+0x399524c`: nopus decode poll: its 1 ms sleep is DM_SMASH_OPUS_POLL_US us (state +0x300; 0 or 1000 = as shipped)
+  - stub `+0x39955cc`: nopus decode poll: its 1 ms sleep is DM_SMASH_OPUS_POLL_US us (state +0x300; 0 or 1000 = as shipped)
 - **function-matched** (`main` of builds without CUTS): engine region 62 GB → 4 GB (11 instructions in four functions): 4 functions, 11 cuts
 
 ### Taiko Risshiden V DX
@@ -826,6 +859,10 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 
 | Key and value | Games | Binding | Why |
 |---|---|---|---|
+| `alloc_retry_lr 76a489f3bd3642fa5e18bd83d32c98ba:0x13c2c8,0x13c388,0x13c44c,0x13c50c,0x13c5cc,0x13c690` | [Pokemon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) | `game`, at goal | which sleeps are an allocator's retries is the engine's own, and a return address is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic (DM_ALLOC_RETRY_LOG), it changes no timing (S1 Ghidra study 2026-11-29, C4) |
+| `alloc_retry_lr 82d187fe9ef9be921b8e1b1cddf7bd28:0x1243798,0x1243820,0x12438a8,0x12439dc,0x1243a54,0x1243acc` | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | `game`, at goal | which sleeps are an allocator's retries is the engine's own, and a return address is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic (DM_ALLOC_RETRY_LOG), it changes no timing (S1 Ghidra study 2026-11-29, C4) |
+| `alloc_retry_lr c9a3dd7702075ecd90101f4555389582:0x6c20ef4,0x6c210e4,0x6c21134` | [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) | `game`, at goal | which sleeps are an allocator's retries is the engine's own, and a return address is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic (DM_ALLOC_RETRY_LOG), it changes no timing (S1 Ghidra study 2026-11-29, C4) |
+| `alloc_wait_lr 82d187fe9ef9be921b8e1b1cddf7bd28:0x12883fc,0x12884a4,0x1289328,0x12895b4,0x1289a80,0x128a108,0x128af44,0x128b04c,0x128b468,0x128bc24,0x128bcc8,0x128bd88,0x128be48,0x128bf0c,0x128bfd8,0x128c084,0x128c128,0x128c200,0x128c2b0,0x128c358,0x128c408,0x128c4a8,0x128c630,0x128cf38,0x128d2a4` | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | `game`, at goal | the same as alloc_retry_lr: one build's return addresses; counted only, never a red line (S1 Ghidra study 2026-11-29, C4) |
 | `aspect_ui_prefixes 7f2113e2 e9fd7b43 a662e313 16684efc 3e11cee5 48c18ae6 35cbc686 4872bec9 9f47ed90 1a40e5f5 2117f58b 8d4e36d0 1469983f` | [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) | `game`, at goal | the game's own HUD shaders, named by their keys; a packed final picture (Breath of the Wild's) needs no list |
 | `cvar_file /veclipse_build.cvar` | [Star Fox](../../dm/games/0400E88025B1A000/README.md) | `game`, at goal | which variables a game reads, and which of them its presets trade, are the game's own; the serving (hle_fs.c game_cvar_mount) is host code any profile can name |
 | `depth_zero_copy on` | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | `game` → `host`, blocked: X1.0 is frozen: the default for every game is X2.0 work, after an iPhone A/B on Ocarina of Time and regress.py on games with depth targets | upstream's default for every game (NXNative 4cdd5577): a clear pass on a large depth attachment fails with a GPU out-of-memory error on an M3 Pro; per game (Ocarina of Time) only for the frozen release |
@@ -842,7 +879,12 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `movie_restart on` | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | `game` → `host`, blocked: X1.0 is frozen: the default for every game is X2.0 work, after a device run of a game with H.264 movies | what every game with VideoToolbox movies should get: it acts only on kVTInvalidSessionErr, where the decoder failed every later picture before; per game (Ocarina of Time) in X1.0 only for the frozen release |
 | `pass_alternate 128x128:92/252,cube:92` | [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) | `game`, at goal | a picture trade the owner chose for Balanced and Battery Saver (Quality turns it off with DM_NVN_PASS_ALT=0 and DM_NVN_CUBE_ALT=0); which pass can wait a frame is the game's own (NX18-X2.0 gpu-clock-collapse.md, bananza-alldata-analysis.md) |
 | `pass_alternate_sites e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x24c1cc,0x24cae8,0x24e65c,0x24e7c8,0x24e9d4,0x24eb7c,0x24ed74,0x24f448,0x24f5f8,0x260c9c,0x2628bc,0x262c30,0x262f0c,0x263710,0x263938,0x263c90,0x26f158,0x927d90,0x928c04,0x929208,0x929950,0x929bb8` | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | `game`, at goal | a return address is one build's code, so the key names the main build and the host takes it for that main only; which passes can wait a frame is the game's own; off until a preset sets DM_NVN_PASS_ALT_LR=1, none does until the pass tags (DM_NVN_PASS_LR) price each group (Zelda Ghidra study 2026-11-28, P5) |
+| `pass_lr_skip 158c0c7399aabd7bf83795c2ef3484c7:0x626900-0x626a70,0x62e820-0x62e980,0x6340a0-0x634a44,0x64a59c-0x64b028,0xa69bb8-0xa69c60` | [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
+| `pass_lr_skip 21450c647b8c5940ed5b68218ea128fd:0x37f1f40-0x3801cf0` | [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
 | `pass_lr_skip 76a489f3bd3642fa5e18bd83d32c98ba:0x1144000-0x1146000,0x1790000-0x17c6000` | [Pokemon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
+| `pass_lr_skip 79e5950ffa85acf63e28c9aec051eac2:0x7cd880-0x7ce864` | [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
+| `pass_lr_skip 82d187fe9ef9be921b8e1b1cddf7bd28:0xe99cf0-0xe9f5f0,0xea8e60-0xeaa360` | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
+| `pass_lr_skip b47cc79b88b7091ea514b2b725c50ae0:0xcf0f20-0xcf12cc,0xcf1740-0xcf21ec,0xcf24b0-0xcf2710,0xcf67b0-0xcf7008,0xd08f2c-0xd093a8` | [Bayonetta 3](../../dm/games/01004A4010FEA000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
 | `pass_lr_skip db93b0125f4850601d61c3edde012f8e:0x55c00-0x56000` | [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
 | `pass_lr_skip e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x23dae0-0x23e280,0x245760-0x247200,0x26f500-0x26f770,0x9cbaf0-0x9cbc00` | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
 | `pass_lr_skip e76e60ef4fe21decb40223b5de5e6396:0xf5500-0xf5548,0xf58c4-0xf58fc,0x106000-0x123000` | [Fast Fusion](../../dm/games/040041E0212AE000/README.md) | `game`, at goal | which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7) |
@@ -856,6 +898,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `shader_key_skip 0x770+0x78` | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | `game`, at goal | the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key |
 | `shader_key_skip 0x7d0+0x18` | [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) | `game`, at goal | the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key |
 | `tex_copy_staging 93a79c77da81f7f15db021c5c7431eb4:0x32bd78` | [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) | `game`, at goal | names one game build's upload routine by its return address; NVN also copies from buffers the GPU writes, which must be read in command order |
+| `ue_fence_block_ms 4` | [FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md) | `game`, at goal | the engine's own wait slice, found by its registered name, longer so fewer passes time out |
 | `ue_fps_cvar Project.FrameRateLimit` | [SHIN MEGAMI TENSEI V: Vengeance](../../dm/games/010069C01AB82000/README.md) | `game`, at goal | the game's own variable, which its settings apply to t.MaxFPS; the rewriter finds it by name (ue_cvar.py) |
 | `ue_texture_pool 1000` | [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) | `game`, at goal | the game's own budget, raised to its Windows value |
 | `ultrawide_cost fps` | [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) | `game`, at goal | a measurement of the game with its mod on a device: the same route with and without it |

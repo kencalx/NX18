@@ -8,7 +8,30 @@
 #undef g_ft
 #include "t_mtl4.h"
 static dispatch_semaphore_t g_t_cap_sem;
-static void t_cap_done(void *ctx, const char *path, int ok) { (void)path; *(int *)ctx = ok; dispatch_semaphore_signal(g_t_cap_sem); }
+static size_t g_t_cap_thumb[2];   // the last capture's notice picture: width, height (0 when none)
+static void t_cap_done(void *ctx, const char *path, int ok, void *thumb) {
+    (void)path; *(int *)ctx = ok; g_t_cap_thumb[0] = thumb ? CGImageGetWidth((CGImageRef)thumb) : 0; g_t_cap_thumb[1] = thumb ? CGImageGetHeight((CGImageRef)thumb) : 0;
+    dispatch_semaphore_signal(g_t_cap_sem);
+}
+static uint8_t *t_rgba(CGImageRef img, size_t w, size_t h) {   // the picture as 8-bit sRGB bytes, as a viewer shows it
+    uint8_t *p = calloc(w * h, 4); CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(p, w, h, 8, w * 4, cs, kCGImageAlphaNoneSkipLast);
+    if (c) CGContextDrawImage(c, CGRectMake(0, 0, w, h), img);
+    CGContextRelease(c); CGColorSpaceRelease(cs); return p;
+}
+// dB over R, G and B; 99 for the same bytes, -1 for pictures of different sizes. edge > 0 leaves out the pixels within edge of the picture's middle lines (the test frame's
+// quadrant edges, pure red against green and blue, where HEIC's half-resolution colour, 4:2:0, blurs the hue: about 28 dB there whatever the quality below 1)
+static double t_psnr(CGImageRef a, CGImageRef b, int edge) {
+    size_t w = CGImageGetWidth(a), h = CGImageGetHeight(a);
+    if (CGImageGetWidth(b) != w || CGImageGetHeight(b) != h) return -1;
+    uint8_t *x = t_rgba(a, w, h), *y = t_rgba(b, w, h); double se = 0, n = 0;
+    for (size_t py = 0; py < h; py++) for (size_t px = 0; px < w; px++) {
+        if (edge > 0 && (labs((long)px - (long)w / 2) <= edge || labs((long)py - (long)h / 2) <= edge)) continue;
+        for (int c = 0; c < 3; c++) { size_t i = 4 * (py * w + px) + c; double d = (double)x[i] - y[i]; se += d * d; n++; }
+    }
+    free(x); free(y);
+    return se == 0 ? 99 : n == 0 ? -1 : 10 * log10(255.0 * 255.0 / (se / n));
+}
 uint64_t g_t0_ns;   // process start time from host main.c (used by hle_nvn's per-frame @t_s); unit test stub
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -375,7 +398,7 @@ int main(void) { @autoreleasepool {
         });
         grab_present(big,whole,CGSizeMake(W,H));
         EXPECT("whole-window capture callback completes",0,(int)dispatch_semaphore_wait(grabbed,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
-        {   // The player's screenshot (dm_gfx_capture, capture_present): one at a time, the picture's shape fitted in the screen, a whole PNG only under its name
+        {   // The player's screenshot (dm_gfx_capture, capture_present): one at a time, the picture's shape fitted in the screen, a whole PNG or HEIC (by the name) only under its name
             NSString *dir=[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
             NSString *png=[dir stringByAppendingPathComponent:@"2026-11-25 21.04.17.png"];
             static dispatch_semaphore_t capDone;capDone=dispatch_semaphore_create(0);static int capOk;
@@ -390,8 +413,30 @@ int main(void) { @autoreleasepool {
             CGImageSourceRef is=CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:png],NULL);CGImageRef im=is?CGImageSourceCreateImageAtIndex(is,0,NULL):NULL;
             EXPECT("capture: a PNG",1,im!=NULL);
             double k=fmin(2.0*W/big.width,(double)H/big.height);   // the source's shape fitted in the screen
-            if (im) { EXPECT("capture: width keeps the shape",(int)floor(big.width*k),(int)CGImageGetWidth(im));EXPECT("capture: height",(int)floor(big.height*k),(int)CGImageGetHeight(im));CGImageRelease(im); }
-            if (is) CFRelease(is);
+            if (im) { EXPECT("capture: width keeps the shape",(int)floor(big.width*k),(int)CGImageGetWidth(im));EXPECT("capture: height",(int)floor(big.height*k),(int)CGImageGetHeight(im)); }
+            if (is) { EXPECT("capture: a .png name is a PNG file",1,[(__bridge NSString *)CGImageSourceGetType(is) isEqualToString:UTTypePNG.identifier]);CFRelease(is); }
+            // the notice's small picture, drawn from the frame (capture_thumb): the picture's shape fitted in 208 x 120
+            EXPECT("capture: a thumbnail with the file",1,g_t_cap_thumb[0]>0&&g_t_cap_thumb[0]<=208&&g_t_cap_thumb[1]<=120);
+            if (im) EXPECT("capture: the thumbnail keeps the shape",1,fabs((double)g_t_cap_thumb[0]/g_t_cap_thumb[1]-(double)CGImageGetWidth(im)/CGImageGetHeight(im))<0.05);
+            {   // a .heic name (front_capture.h's default): a HEIC of the same frame, near-lossless against the PNG (capture_encode, quality 0.9)
+                NSString *heic=[dir stringByAppendingPathComponent:@"2026-11-25 21.04.18.heic"];
+                EXPECT("capture: HEIC asked",1,dm_gfx_capture(heic.fileSystemRepresentation,t_cap_done,&capOk));
+                capture_present(big,whole,CGSizeMake(W*2,H));
+                EXPECT("capture: HEIC done",0,(int)dispatch_semaphore_wait(capDone,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+                EXPECT("capture: HEIC written",1,capOk);
+                EXPECT("capture: no HEIC part file left",0,(int)[NSFileManager.defaultManager fileExistsAtPath:[heic stringByAppendingString:@".part"]]);
+                CGImageSourceRef hs=CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:heic],NULL);CGImageRef hm=hs?CGImageSourceCreateImageAtIndex(hs,0,NULL):NULL;
+                EXPECT("capture: a .heic name is a HEIC file",1,hs&&[(__bridge NSString *)CGImageSourceGetType(hs) isEqualToString:UTTypeHEIC.identifier]);
+                EXPECT("capture: the HEIC decodes",1,hm!=NULL);
+                if (hm&&im) {
+                    double all=t_psnr(im,hm,0),flat=t_psnr(im,hm,6);printf("capture: HEIC against the PNG of the same frame: %.1f dB PSNR, %.1f dB away from the quadrant edges\n",all,flat);
+                    EXPECT("capture: the HEIC is the frame (PSNR at least 40 dB against the PNG away from the hard colour edges)",1,flat>=40);
+                    EXPECT("capture: and at least 25 dB with them",1,all>=25);
+                }
+                EXPECT("capture: a thumbnail with the HEIC too",1,g_t_cap_thumb[0]>0);
+                CGImageRelease(hm);if (hs) CFRelease(hs);
+            }
+            CGImageRelease(im);
             EXPECT("capture: the next is taken again",1,dm_gfx_capture([dir stringByAppendingPathComponent:@"b.png"].fileSystemRepresentation,NULL,NULL));
             pthread_mutex_lock(&g_shotq_mu);g_pshot.pending=0;pthread_mutex_unlock(&g_shotq_mu);
             [NSFileManager.defaultManager removeItemAtPath:dir error:nil];

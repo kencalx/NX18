@@ -76,8 +76,14 @@
 // Also kept: DM_NVN_IND_CLAMP (=0: plain indirect draws read their records where the game wrote them, unclamped, as before S2Arm ef78c5a0c; the off side of its phone check; rendering.md; 2026-11-28)
 // Also kept: DM_NVN_GMEM_PGEN (=0: the raw pool table follows every pool's generation and takes a new buffer at each build, as before S2Arm 210e92bba; Ocarina of Time's phone check; frame-rate.md; 2026-11-28)
 // Also kept: DM_NVN_VC_WAYS (=0: texture view cache sets of 8 ways in turn, as before upstream 7ba14f791 and S2Arm 1c61e3e2e; the off side of its phone check; rendering.md; 2026-11-28)
+// Also kept: DM_NVN_VCONV_MEMO (=0: every draw runs the vertex conversion check again, the off side of its phone check; rendering.md; 2026-11-29)
 // Also kept: DM_NVN_FB_TILED (=0 or =ab: samples after a tiled-ordering barrier read a snapshot again, the off side of Xenoblade Chronicles DE's decal check; rendering.md; 2026-11-28)
 // Also kept: DM_NVN_GMEM_SPLIT (=0: the raw pool table's ranges whole and hints only for chunks inside one, the off side of Ocarina of Time's raw lookup check; shaders.md; 2026-11-28)
+// Also kept: DM_NVN_PASS_KEY (=0, measurement only: the pass dump's E rows without the pass key; rendering.md; 2026-11-29)
+// Also kept: DM_NVN_DRAW_SKIP_LR (=1, measurement only: a skipped draw's pass site and the pools around its buffer; rendering.md; 2026-11-29)
+// Also kept: DM_NVN_SYNCWAIT_SITES and DM_NVN_SYNCSPIN_TRACE (=1, measurement only: nvnSyncWait's blocked waits and unreached zero-timeout polls by guest call site; threads.md; 2026-11-29)
+// Also kept: DM_NVN_SYNCSPIN_WAKE (=0: a zero-timeout nvnSyncWait polled again and again with nothing between answers at once again, the off side of the bare poll hold; threads.md; 2026-11-29)
+// Also kept: DM_NVN_LOSSY (=0 / =1 / =2: lossy GPU compression of large colour render targets off, on (the default outside Quality) or wider, for the picture and battery A/B; rendering.md; 2026-11-29)
 static const char *const dm_player_kept_keys[]={"DM_NVN_WAITS","DM_NVN_ACQ_DEFER","DM_SLOWFRAME","DM_REPLAY_RT","DM_REPLAY_SPARES","DM_FPS_HOLD_BACKOFF","DM_FPS_RESUME","DM_MOVIE_RESTART","DM_FIELD_LOG","DM_POWER_DETAIL","DM_YIELD_STORM","DM_YIELD_PARK","DM_NVN_GHOST",
     "DM_NVN_MDX_PRESCAN","DM_SW2_MODE","DM_NVN_BCRT_CACHE","DM_NVN_FAMILY_PFV","DM_NVN_FAMILY_NOCOMPRESS","DM_NVN_FB_SNAP_KEEP","DM_NVN_FB_SNAP_IDLE",
     "DM_NVN_FB_TILE_EARLY","DM_NVN_PASS_SPLIT","DM_NVN_PASS_SPLIT_MAX","DM_NVN_MFX_DIRECT","DM_NVN_MFX_SAME","DM_NVN_CLEAR_BATCH","DM_NVN_POOL_LAZY_RUN","DM_NVN_POOL_EARLY","DM_NVN_STENCIL_SPLAT","DM_NVN_FB_DEPTH_ALIAS","DM_NVN_SUB_MERGE","DM_NVN_SUB_IDLE_FB","DM_NVN_SUB_DRAIN","DM_NVN_CUT_HOLD","DM_NVN_CUT_EVENT","DM_NVN_PREDICT_NEXT","DM_NVN_DISPATCH_RANGE","DM_NVN_BG_PURGE","DM_NVN_CACHE_VOLATILE",
@@ -86,7 +92,9 @@ static const char *const dm_player_kept_keys[]={"DM_NVN_WAITS","DM_NVN_ACQ_DEFER
     "DM_NVN_TBUF_GPU_COPY","DM_NVN_BG_LOOK","DM_NVN_GPUPROF","DM_NVN_WIN_AREA","DM_NVN_PASS_ALT","DM_NVN_BARRIER","DM_NVN_PCM","DM_NVN_GEOMETRY_JOIN","DM_NVN_FACE_SPLIT","DM_NVN_FACE_MERGE","DM_NVN_TRIM_FRAMES","DM_NVN_ARGS_STATS","DM_NVN_ARGS_PARTIAL","DM_NVN_CUBE_ALT","DM_NVN_UP_BILINEAR","DM_FPS_CTL_PROBE","DM_NVN_DIRTY_INDEX","DM_NVN_REUPLOAD_COALESCE","DM_NVN_RES_ASYNC","DM_NVN_RES_PREWIRE","DM_NVN_PREWIRE_JOBS","DM_NVN_TEX_READAHEAD","DM_NVN_PF_PARTS","DM_NVN_POOL_READAHEAD","DM_NVN_PREREAD","DM_NVN_RES_TRICKLE_MB","DM_NVN_EDGE_COLD","DM_NVN_IDLE_TEX_FOOT_MB","DM_NVN_IDLE_TEX_PKG","DM_NVN_IDLE_TEX_FOOT_TRIM","DM_NVN_MFX_CONTENT","DM_NVN_POOL_MEMO","DM_NVN_ARGS_DRV","DM_NVN_ARGS_REGCHK","DM_NVN_TEX_SEQ","DM_NVN_TEX_ALT2","DM_NVN_QUERY_POOL","DM_NVN_SUB_YIELD","DM_NVN_SAME_CLEAR","DM_NVN_FB_DSNAP","DM_NVN_UNWRITTEN_LOAD","DM_NVN_SAME_CLEAR_TRI","DM_NVN_SPARSE_LOG","DM_NVN_STAGE_POOL_MB","DM_NVN_IDLE_TEX_MB","DM_NVN_I2F_NATIVE","DM_NVN_SHADER_SHARE","DM_NVN_UP_SLOTS","DM_NVN_GMEM_KEEP","DM_GPU_LOST_S","DM_NVN_POOL_ENTRY","DM_NVN_SPARSE_EPOCH","DM_NVN_FB_STOR","DM_NVN_PSO_MEMO","DM_NVN_MTK_KEEP","DM_NVN_CBSIZE_REUSE","DM_NVN_FB_SCAN_CACHE","DM_NVN_PC_LAST","DM_NVN_REPLAY_TRIM","DM_NVN_NQ_BULK","DM_NVN_REC_BLK","DM_NVN_REC_FAST","DM_NVN_HTAB_ARENA","DM_NVN_BINDLESS","DM_NVN_UNWIRE_UP","DM_NVN_PASS_REPEAT","DM_NVN_LS_STATS","DM_NVN_CLEARED_LOAD","DM_NVN_COVERED_LOAD","DM_NVN_DS_DEAD_STORE","DM_NVN_MSAA_RESOLVE_ONLY","DM_NVN_HOST_BARRIER","DM_NVN_ACQ_NEXT","DM_NVN_EVPOLL_WAKE","DM_NVN_PASS_LR","DM_NVN_PASS_ALT_LR","DM_NVN_EVWAIT_TRACE","DM_NVN_PCM_ASPECT","DM_NVN_PASS_ALT_RT","DM_NVN_SYNCPOLL_WAKE","DM_NVN_WIN_ACTIVE_LOG",
     "DM_NVN_IND_CLAMP",
     "DM_NVN_GMEM_PGEN",
-    "DM_NVN_VC_WAYS","DM_NVN_FB_TILED","DM_NVN_GMEM_SPLIT"};
+    "DM_NVN_VC_WAYS","DM_NVN_FB_TILED","DM_NVN_GMEM_SPLIT",
+    "DM_NVN_SYNCWAIT_SITES","DM_NVN_SYNCSPIN_TRACE","DM_NVN_PASS_KEY","DM_NVN_DRAW_SKIP_LR","DM_NVN_SYNCSPIN_WAKE",
+    "DM_NVN_LOSSY","DM_NVN_VCONV_MEMO"};
 static inline int dm_player_diagnostic_key(const char *key) {
     // Encoding placement changes scheduling, not diagnostics or launcher state.
     if(!strcmp(key,"DM_NVN_ENC_THREAD"))return 0;

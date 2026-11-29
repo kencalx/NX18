@@ -194,6 +194,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         let checkout = settings.checkout
         guard let py = checkout.python() else { lastError = "No Python with NX 18's build modules. Run NX 18's setup (scripts/release/nx18-setup.sh)."; return }
         if ident.needsKeys && settings.keys == nil { lastError = "This game's NSP files need your console's keys. Choose prod.keys in Settings."; return }
+        if target == .iPad && !checkout.knows("--device") { lastError = "This copy of NX 18 cannot build for iPad yet. Update NX 18, then build again."; return }
         if !now && !whenCharging && g.lastBuild == nil && Preflight.onBattery { batteryQuestion = PendingBuild(id: id, target: target, package: package); return }
         var req = BuildRequest(source: g.source, target: target, keys: ident.needsKeys ? settings.keys : nil, package: package,
                                titleId: nil, workDir: BuildRequest.defaultWorkDir(source: g.source, titleId: ident.titleId, buildSpace: settings.buildSpace))
@@ -218,7 +219,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             }
             // an iPhone build's IPA, which goes to other install tools (Route B): the player's Profile as it is now goes in, as in every install Beam makes (ProfileSetup.swift)
             var req = req
-            if target == .iPhone { req.profileSeed = await ProfileSetup.seed() }
+            if target.isIOS { req.profileSeed = await ProfileSetup.seed() }
             let folder = checkout.folder
             let stamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value   // the NX 18 this build is made from, read as it starts
             await runScript(job, req, py: py, checkout: checkout)
@@ -317,7 +318,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         guard !NSApp.isActive else { return }   // the window says it already
         let c = UNMutableNotificationContent()
         c.title = ok ? "\(title) is built" : "\(title): the build stopped"
-        c.body = ok ? (target == .mac ? "Ready to play on this Mac." : "Ready to install on your iPhone or iPad.") : "Open Beam to see why."
+        c.body = ok ? (target == .mac ? "Ready to play on this Mac." : "Ready to install on your \(target.shown).") : "Open Beam to see why."
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 }

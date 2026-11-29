@@ -21,7 +21,7 @@ struct DevicesSection: View {
                 installRow
                 ForEach(library.installs(of: gameID)) { r in installed(r) }
                 if let d = chosen, library.certificateSigner() == nil, let team = settings.team, team.free { SlotsStrip(device: d) }
-                if let ipa = library.ipa(gameID) { routeB(ipa) }
+                if let ipa = library.ipa(gameID) { routeB(ipa, for: library.games.first { $0.id == gameID }?.lastBuild?.target ?? .iPhone) }
             }
             .padding(6)
         }
@@ -62,6 +62,10 @@ struct DevicesSection: View {
             if cert == nil && settings.team?.free == true {
                 Label(MemoryEntitlements.freeTeamText, systemImage: "memorychip").font(.callout).foregroundStyle(NX18Palette.coral)
             }
+            if let d = chosen, d.isIPad {   // which build an install takes (BuildRequest.Target.forDevice)
+                Text(IPadGPU.gpu(for: d) == nil ? "Beam builds the iPad version for \(d.name), made for iPads with an M3 chip or later."
+                     : "Beam builds the iPad version for \(d.name), with its shaders made ready for this iPad's chip.").font(.callout).foregroundStyle(.secondary)   // IPadGPU: one GPU's archive
+            }
             if chosen?.developerMode == false {
                 Text("Developer Mode is off on this device: Settings > Privacy & Security > Developer Mode.").font(.callout).foregroundStyle(NX18Palette.coral)
             }
@@ -86,10 +90,12 @@ struct DevicesSection: View {
         return d >= 60 ? "Good until \(r.expires!.formatted(date: .abbreviated, time: .omitted))" : d == 0 ? "Expires today" : "\(d) day\(d == 1 ? "" : "s") left"
     }
 
-    private func routeB(_ ipa: URL) -> some View {
+    /// `target`: the build the IPA is (the last build's): an iPhone IPA says an iPad needs its own, since its A20 code stops an M3 or M4 iPad
+    private func routeB(_ ipa: URL, for target: BuildRequest.Target) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
-                Text("Using another sideloading tool?").foregroundStyle(.secondary)
+                Text(target == .iPad ? "Using another sideloading tool? This IPA is for iPad." : "Using another sideloading tool? This IPA is for iPhone. For an iPad, build the iPad version.")
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Show IPA", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([ipa]) }
                 Button("AirDrop", systemImage: "airplayaudio") { library.airDrop(ipa) }

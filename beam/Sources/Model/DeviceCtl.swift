@@ -68,6 +68,7 @@ struct DeviceInfo: Identifiable, Sendable, Equatable, Hashable, Codable {
     var connected: Bool            // a tunnel is up: cable or network
     var developerMode: Bool?
     var physical: Bool
+    var productType: String? = nil // the model identifier, "iPad16,3" (hardwareProperties.productType): which GPU an iPad has (IPadGPU)
     var isIPad: Bool { model.hasPrefix("iPad") }
 }
 
@@ -106,7 +107,8 @@ enum DeviceCtl {
             return DeviceInfo(id: id, name: dp["name"] as? String ?? hw["marketingName"] as? String ?? "Device", model: hw["marketingName"] as? String ?? hw["deviceType"] as? String ?? "",
                               platform: "iOS", osVersion: dp["osVersionNumber"] as? String, udid: hw["udid"] as? String,
                               paired: (cp["pairingState"] as? String) == "paired", connected: (cp["tunnelState"] as? String) == "connected",
-                              developerMode: (dp["developerModeStatus"] as? String).map { $0 == "enabled" }, physical: (hw["reality"] as? String) == "physical")
+                              developerMode: (dp["developerModeStatus"] as? String).map { $0 == "enabled" }, physical: (hw["reality"] as? String) == "physical",
+                              productType: hw["productType"] as? String)
         }
     }
     static func parseApps(_ result: [String: Any]) -> [DeviceApp] {

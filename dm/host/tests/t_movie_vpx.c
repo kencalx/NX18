@@ -4,6 +4,7 @@
 #undef HLE_FORCE
 #define HLE_FORCE(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
 #include "../hle_movie.c"
+#include "../hle_movie_vp9.c"
 #include <assert.h>
 #include <math.h>
 
@@ -30,7 +31,7 @@ static void decode(int type, int format, const uint8_t *packet, int size) {
         assert(d.out[0].cap == 16 * 16 * 4);
         for (int i = 0; i < 1024; i += 4) assert(p[i] >= 250 && p[i+1] <= 5 && p[i+2] <= 5 && p[i+3] == 255);
     }
-    vpx_codec_destroy(&d.vpx);
+    mvpx_free(d.vpx);
     free(d.out[0].frm);
 }
 // The frame step's movie signal (dm_movie_playing): a video picture handed out raises it for MD_PLAYING_NS; an audio output does not

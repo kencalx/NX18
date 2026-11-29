@@ -49,6 +49,11 @@ PRESET_ENV.update({'DM_SF_DRS_MARGIN': {'4', '0'}})   # Star Fox's dynamic-resol
 PRESET_ENV.update({'DM_GAME_CVAR_SET': {'battery', 'off'}})   # the game's own cvar overlay from the profile (game.tsv cvar rows, hle_fs.c game_cvar_mount: Star Fox): Battery Saver's set, Quality none; Balanced keeps the default, balanced; read at start
 PRESET_ENV.update({'DM_VI_BUFMAX': {'720', '0'}})   # Fire Emblem Fortune's Weave's Battery Saver (720: the display buffer tier capped at 1280x720) and Quality (0: no cap) (hle_vi.c buf_max_cap; read again about once a second, so a change in game applies within a second)
 PRESET_ENV.update({'DM_FE_DLSS_3X': {'0'}})   # Fire Emblem Fortune's Weave's Quality (0: 960x540 into 1920x1080, over Balanced's 640x360 into 1920x1080; its patches.py dlss_3x, a game switch read again about once a second, which the game takes as a display tier change)
+# Switches a preset gives the host in every game, beside its profile's: launcher.json's preset_env for that preset, where its chip is drawn anyway (it draws no chip of its own: a game
+# without a Quality chip keeps the host's default in every preset it has). A profile's own value for the same switch wins. DM_NVN_LOSSY=0: Quality keeps every render target
+# lossless; Battery Saver, Balanced and Custom leave it unset, the host's default, lossy compression for large RGBA16F and sRGB 8-bit colour render targets (nvn_mtl.m lossy_why)
+HOST_PRESET_ENV = {'quality': {'DM_NVN_LOSSY': '0'}}
+PRESET_ENV.update({'DM_NVN_LOSSY': {'0'}})   # a profile may also give another preset the lossless answer (preset battery DM_NVN_LOSSY=0); never on: on is the host's default
 # A rule is [<option>:]<when>~<why>, and <when> is terms joined by &, all of which must hold. A front end evaluates two kinds of term on the device:
 # - <VAR>=<v>/<v> or <VAR>!=<v>/<v>: another row's current value (a range compares as a number), or the environment for a switch no row sets (ENV_ONLY); false when neither has it
 # - DEVICE_TERMS: what the device, its screen or the app has
@@ -406,6 +411,9 @@ def build(gid, patched, control):
     # The presets a front end draws (DRAWN, Balanced with them) and, per preset, the rows it moves in this game: a front end builds its notes from them (presets-first W12)
     moves = {p: [s['env'] for s in out if 'preset' in s and s['preset'][p] != s['default']] + sorted(penv.get(p, {})) for p in PRESETS}
     drawn = [p for p in ('battery', 'balanced', 'quality', 'performance') if p == 'balanced' or (p in DRAWN and moves[p])]
+    for p in drawn:   # every game's preset switches (HOST_PRESET_ENV), only for a preset drawn already, under the profile's own
+        for var, v in HOST_PRESET_ENV.get(p, {}).items(): penv.setdefault(p, {}).setdefault(var, v)
+    moves = {p: [s['env'] for s in out if 'preset' in s and s['preset'][p] != s['default']] + sorted(penv.get(p, {})) for p in PRESETS}
     return {'schema': SCHEMA, 'game': g.id, 'console': con, 'presets': drawn, 'moves': {p: moves[p] for p in drawn if p != 'balanced'},
             **({'preset_env': {p: penv[p] for p in drawn if p in penv}} if any(p in penv for p in drawn) else {}), 'settings': out}
 

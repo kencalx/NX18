@@ -2,7 +2,8 @@
 // one guest thread whose registers name a fake game: module_of answers "main" and "sdk" over two address ranges, and x29 points at frame records on this test's own stack, as a
 // guest's would. Checked: off by default (no sites on the top yielders line); on, a yield whose x30 is in main (the SDK's tail branches) is named by x30 and its caller one frame
 // up; a sleep whose x30 is in the SDK is named past it, by the first return address in main up the frame chain; one call in 64 sampled (the estimate is samples x 64); a wrapper's
-// two callers stay apart by their caller; the 4 most sampled shown, most first; the kinds; a chain with no game address names nothing; the next line starts again
+// two callers stay apart by their caller; the 4 most sampled shown, most first; the kinds; a chain with no game address names nothing; the next line starts again; SleepThread of
+// 1-5 ms sampled one in 8 into their own table, on the threads line's top sleepers (dm_wake_stats), and not under 1 ms or over 5 ms
 // DM_TEST_MODULE_OF (the Makefile defines it for t_condvar_stub.c too): this test supplies module_of
 #include "../dm.h"
 #include <assert.h>
@@ -75,8 +76,25 @@ int main(void) {
     assert(shown == 4 && strstr(st, "main+0x1050") && !strstr(st, "main+0x1000 ") && !strstr(st, "main+0x1010 "));
     puts("PASS: the 4 most sampled sites");
 
+    // SleepThread of 1-5 ms (NX18-X2.0 s1-ghidra-2026-11-29.md E12): one in 8 sampled into a table of their own, named on the threads line's top sleepers. 80 sleeps of 1 ms from a
+    // sead-like wrapper's caller a, 16 of 2 ms from caller b; 16 of 600 µs (under 1 ms) and 8 of 6 ms (over 5 ms) are not sampled
+    char wk[8192]; dm_wake_stats(wk, sizeof wk, 1);   // a first window
+    uint64_t sead_a[] = {MAIN(0x6a0010), MAIN(0x500000)}, sead_b[] = {MAIN(0x6b0020), MAIN(0x500000)};
+    calls(80, 1000000, chain(sead_a, 2), MAIN(0x6188d0));
+    calls(16, 2000000, chain(sead_b, 2), MAIN(0x6188d0));
+    calls(16, 600000, chain(up_a, 2), MAIN(0x7a91b0));
+    calls(8, 6000000, chain(up_a, 2), MAIN(0x7a91c0));
+    dm_wake_stats(wk, sizeof wk, 1);
+    st = strstr(wk, " [1-5 ms sleep sites "); assert(st); printf("  %.300s\n", st);
+    const char *sa = strstr(st, "main+0x6188d0 from main+0x6a0010 ~80 sleeps of 1-5 ms"), *sb = strstr(st, "main+0x6188d0 from main+0x6b0020 ~16 sleeps of 1-5 ms"), *e = strchr(st, ']');
+    assert(sa && sb && e && sa < sb && sb < e);   // the wrapper's two callers apart, most first
+    assert(!strstr(wk, "main+0x7a91b0") && !strstr(wk, "main+0x7a91c0"));   // under 1 ms and over 5 ms: not sampled
+    dm_wake_stats(wk, sizeof wk, 1); assert(!strstr(wk, "1-5 ms sleep sites"));   // the next line starts again
+    puts("PASS: SleepThread of 1-5 ms sampled one in 8 for its site and caller, on the threads line's top sleepers; under 1 ms and over 5 ms not; each line its own window");
+
     // =0 off
     ys_set("0"); calls(640, -1, chain(up_a, 2), MAIN(0x24a9e4)); dm_yield_top(line, sizeof line); assert(!strstr(line, "; sites "));
+    calls(16, 1000000, chain(sead_a, 2), MAIN(0x6188d0)); dm_wake_stats(wk, sizeof wk, 1); assert(!strstr(wk, "1-5 ms sleep sites"));
     puts("PASS: =0 off");
     puts("t_yieldsites: all passed");
     return 0;

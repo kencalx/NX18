@@ -34,8 +34,10 @@ def workspace_projects(workspace):
 
 
 def check_bundle_id(workspace, project, bundle_id):
+    """The same game's project for the other device (<build folder>/xcode and xcode-ipad, dm/ios/tools/devices.py) shares its bundle ID: one app, built for an iPhone or an iPad"""
+    here = Path(project).resolve()
     for other in workspace_projects(workspace):
-        if other == Path(project).resolve() or not other.exists(): continue
+        if other == here or not other.exists() or other.parent.parent == here.parent.parent: continue
         used = signing_settings(other).get('PRODUCT_BUNDLE_IDENTIFIER', '')
         if used.lower() == bundle_id.lower():
             raise ValueError(f'bundle ID {bundle_id} is already used by {other}; choose a different --bundle-id for this game')

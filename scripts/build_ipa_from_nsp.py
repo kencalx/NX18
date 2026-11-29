@@ -67,6 +67,8 @@ import pack_dump   # a folder of a game's files instead of NSPs
 import pack_nup   # a game in a NUP container instead of NSPs
 import pack_nx   # a game in an NX archive instead of NSPs
 import game_art   # the launcher's key art and "About this game" text (titledb, SteamGridDB)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/ios/tools"))
+import devices   # the device an iOS build is for (--device): its CPU target, device family, pipeline archive GPUs and output names (dm/ios/tools/devices.py)
 
 # ---- Settings ----
 NSP_DIR = ''                            # folder holding the NSPs, or the game's .nup or .nx file (empty = ask at run time)
@@ -96,6 +98,8 @@ SHADER_FILES = False                    # True = an NVN game's shader library go
 PREPARE_XCODE = False                   # prepare a per-game Xcode project and add it to the workspace instead of packing an IPA; requires KEEP_EXTRACTED
 PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
                                         #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon)
+DEVICE = 'iphone'                       # PLATFORM 'ios': the device the app is built for. 'iphone' = the A20 build (iPhone 18 on, the iPhone Duo, the iPad mini 8), as always; 'ipad' = the build for iPads with an M3 or later
+                                        #   (-mcpu=apple-m3, iPad family only, the M3 / M4 / M5 and A20 Pro GPUs' pipeline archive; PSO_GPUS is the iPhone's, --gpu names others), whose IPA is <name>-iPad.ipa and whose Xcode project is <build folder>/xcode-ipad. An iPhone build does not run on an M3 or M4 iPad
 MAC_SIGN = ''                            # PLATFORM 'mac-app': the codesign identity for the app, e.g. 'Developer ID Application: <name> (<team>)' (empty = ad-hoc); never with the hardened runtime
 TEAM_ID = ''                            # optional Apple team ID; empty = DM_TEAM_ID environment, saved Xcode selection, or select in Xcode
 XCODE_WORKSPACE = ''                    # shared .xcworkspace (empty = NxNative.xcworkspace beside the game's NSP folder)
@@ -1788,7 +1792,7 @@ def apply_mods(root, ext, work, ver, app, fps_ok=True, first=True, info=None):
     def unoffered(variants):   # a switchable mod with nothing left to write for this version
         info['left_out'] += [{'mod': name, 'role': role, 'why': 'nothing of it applies to this version (see the report)'} for role, (name, _) in chosen.items() if role not in variants]
     files = sorted(p for _, fs in chosen.values() for p in fs)
-    tools = [Path(gm.__file__).resolve().parent / f for f in ('game_mods.py', 'a64_words.py', 'nso.py')]
+    tools = [Path(gm.__file__).resolve().parent / f for f in ('game_mods.py', 'a64_words.py', 'nso.py')] + gm.native_files(ext / 'ExeFS')   # the profiles' MOD_NATIVE too
     key = fingerprint(('files', tools + files), ('stat', ext / 'ExeFS'), [str(p.relative_to(root)) for p in files], sorted(chosen), app, fps_ok)
     if reused(kf, key) is not None and vtxt.is_file() and vjson.is_file():
         report = role_report + left + vtxt.read_text().splitlines() + cheat_report   # the last run's switchable mods' lines, with this run's others
@@ -1801,10 +1805,14 @@ def apply_mods(root, ext, work, ver, app, fps_ok=True, first=True, info=None):
     report, variants = [], {}
     for role, (name, rfiles) in chosen.items():   # each switchable mod over the game's modules, an ExeFS folder of its own
         vdir = out / f'{ver}_{role}' / 'ExeFS'; rmtree(vdir)   # <ver>_<role>/rewrite/ stays: build_variants reuses it by its own key, which hashes these modules
-        vrep, vmods, vleft = gm.patch_exefs(ext / 'ExeFS', vdir, found, rfiles, gm.adapt_aspect if role == 'ultrawide' else None)
+        carried = []   # the modules where the profile's own stubs carry some of the mod (game_mods.py native_sites, a patches.py's MOD_NATIVE)
+        vrep, vmods, vleft = gm.patch_exefs(ext / 'ExeFS', vdir, found, rfiles, gm.adapt_aspect if role == 'ultrawide' else None, gm.native_sites(role, ext / 'ExeFS'), carried)
         report += vrep
         label = 'High frame rate' if role == 'fps' else 'Ultrawide'
-        if vmods:
+        if not vmods and carried and not vleft:   # all of it carried by the profile's stubs, which read the role's switch: offered, with no bytes of its own (build_variants: 0 runs)
+            variants[role] = {'mod': name, 'exefs': str(vdir), 'modules': [], 'native': carried}
+            report.append(f'{role}: {name}: carried by the game profile\'s own stubs in {", ".join(carried)}: {label} is offered with no bytes of the mod')
+        elif vmods:
             variants[role] = {'mod': name, 'exefs': str(vdir), 'modules': vmods}
             if vleft:
                 variants[role]['left_out'] = [lo.what for lo in vleft]   # build_variants names them where it offers the role
@@ -2157,7 +2165,7 @@ def decoder_host_key(host):
 def build_mac_host(repo, out, env, logs, g):
     """The Mac host for the profile, built into out: dm/host's per-game host (make gen/<id>/dmhost: one object per source on every core, kept for the next build) copied with its dSYM,
     since make takes no target path with spaces and dm/host/dmhost may be another build's.
-    Reused when the compile lines and their inputs (the source files of HOST_DIRS, the chain header dm/gfx/nvn/dmsh_chain.h among them, the profile header make generates, libvpx, dav1d and the third-party headers, the compiler
+    Reused when the compile lines and their inputs (the source files of HOST_DIRS, the chain header dm/gfx/nvn/dmsh_chain.h among them, the profile header make generates, libvpx, dav1d and the third-party headers, the PGO profile, the compiler
     and the macOS SDK) are as at the last build into out. The host runs the game's own arm64 code natively, so an Intel Mac stops here (GitHub issue #54)"""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
@@ -2169,7 +2177,7 @@ def build_mac_host(repo, out, env, logs, g):
     kf, tp = out.with_name(out.name + '.key'), repo / 'dm/third_party'
     srcs = [p for d in HOST_DIRS for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.h', '.S', '.inc')]
     srcs += [p for d in HOST_SWIFT_DIRS if (repo / d).is_dir() for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.swift', '.h')]
-    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', tp / 'stb_vorbis/stb_vorbis.c']),
+    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', tp / 'stb_vorbis/stb_vorbis.c', repo / 'dm/pgo/host.profdata']),
                          ('tree', tp / 'libvpx/vpx'), ('tree', tp / 'dav1d/include'), ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
     key = fingerprint(common, ('files', srcs))
     chain = repo / CHAIN_H
@@ -2987,10 +2995,18 @@ def pack_libraries(sh, chain, pull=None):
     shader_lib.pack(sh / 'ios' / f'b-{chain}', say, leave_out=pull is False)
 
 
-def ios_gpus(gpu_option, g):
+def ios_gpus(gpu_option, g, device='iphone'):
     """The GPU architectures of the iPhone's pipeline archive, as build_ipa.sh gets them (DM_PSO_GPUS): --gpu / PSO_GPUS, else by the profile's pso_gpu (for --gpu: the tokens joined with commas), else g19p,
-    as build_ipa.sh decides without DM_PSO_GPUS: every NVN game reads the archive (every pipeline is built through MTL4Compiler; a profile's pso_mtl4 is retired and ignored)"""
+    as build_ipa.sh decides without DM_PSO_GPUS: every NVN game reads the archive (every pipeline is built through MTL4Compiler; a profile's pso_mtl4 is retired and ignored).
+    The iPad build (--device ipad) takes the iPad GPUs (devices.py: the M3's, M4's, M5's and the iPad mini 8's A20 Pro) unless --gpu names others (Beam: the connected iPad's alone):
+    a profile's pso_gpu names iPhone GPUs, which an iPad other than the iPad mini 8 never opens"""
+    if device != 'iphone': return gpu_option or devices.device(device)['gpus']
     return gpu_option or ','.join(g.get('pso_gpu', '').split()) or 'g19p'
+
+
+def ipa_gpus(args, device='iphone'):
+    """--gpu, else the PSO_GPUS setting: the iPhone's GPUs (g19p by default), so the iPad build (--device ipad) takes only --gpu, and else its own (ios_gpus)"""
+    return (args.gpu or (PSO_GPUS if device == devices.DEFAULT else '') or '').strip()
 
 
 def ios_wants_pulling(g, gpus, prepare_xcode, env):
@@ -3129,8 +3145,8 @@ class IpaWatch:
     writing (<IPA>.partial, renamed at the end). Its two halves are the stages "app build" and "IPA pack" """
     XCODE = {'CompileC': 'compiling', 'Ld': 'linking', 'CpResource': 'copying resources', 'CompileAssetCatalogVariant': 'asset catalog', 'ProcessInfoPlistFile': 'Info.plist'}
 
-    def __init__(self, repo, w, out_ipa):
-        self.ios, self.o, self.part = repo / 'dm/ios', w / 'build/ios/pkg', out_ipa.with_name(out_ipa.name + '.partial')
+    def __init__(self, repo, w, out_ipa, device='iphone'):
+        self.ios, self.o, self.part = repo / 'dm/ios', w / f'build/ios/pkg{devices.device(device)["suffix"]}', out_ipa.with_name(out_ipa.name + '.partial')
         self.last = out_ipa.stat().st_size if out_ipa.is_file() else None   # the last IPA's size: the expected size of the new archive
         self.kept = 0
         self.state, self.t, self.off, self.compiled, self.what, self.total, self.most, self.lock = None, 0, 0, 0, '', None, 0, threading.Lock()
@@ -3426,6 +3442,9 @@ def parse_args(argv):
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
+    ap.add_argument('--device', choices=tuple(devices.DEVICES), help='--platform ios: the device the app is built for. iphone = the A20 build for the iPhone 18 and later, the iPhone Duo and the iPad mini 8; '
+                    'ipad = the build for iPads with an M3 chip or later (compiled for the M3, with the pipeline archive for the M3, M4 and M5 GPUs and the A20 Pro of the iPad mini 8), whose IPA is <name>-iPad.ipa and whose Xcode project '
+                    'is <build folder>/xcode-ipad, apart from the iPhone build\'s. The iPhone build does not run on an iPad with an M3 or M4 (default: the DEVICE setting, iphone)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump has none, a NUP or an NX may have none: then --fallback-icon / FALLBACK_ICON, else the icon NX Play saved for the game (NXPLAY_ICONS) when there is one, else the NX 18 icon)')
     ap.add_argument('--fallback-icon', help='the app icon only when --icon / ICON is not given and the game has none of its own (a dump, a NUP or an NX without one), a JPEG or PNG of any size: a game with its own icon '
                     'keeps it, so a front end can pass a stand-in without knowing what the game carries (default: the FALLBACK_ICON setting, else the icon NX Play saved for the game (the NXPLAY_ICONS setting), else such an app gets the NX 18 icon)')
@@ -3455,7 +3474,7 @@ def parse_args(argv):
                     '(default: the MODS setting, else the folder named mods beside the game\'s files when there is one)')
     ap.add_argument('--no-mods', dest='mods', action='store_const', const='none', help='pack the game without its mods folder')
     ap.add_argument('--gpu', help='NVN games: GPU architectures the app gets its pipeline archive for, made on this Mac with metal-tt, comma-separated: g18p (A19 / A19 Pro), or the name a device\'s log gives when the app has no archive for its GPU; '
-                    'none = no archive, the device builds the bases on its first start (default: the PSO_GPUS setting; when that is empty, a profile uses its pso_gpu key or g19p). '
+                    'none = no archive, the device builds the bases on its first start (default: the PSO_GPUS setting; when that is empty, a profile uses its pso_gpu key or g19p; --device ipad: g15g,g16g,g17g,g19p, the M3, M4, M5 and A20 Pro). '
                     'With --platform mac-app: the Mac app\'s archive, by default for this Mac\'s GPU (none: the app builds the bases on its first start)')
     ap.add_argument('--seen-shaders', action=argparse.BooleanOptionalAction, help='--platform mac or mac-app: build only the shaders the profile\'s playtests used (its shader_seen.tsv) and those the last runs\' logs reported missing, not the whole map: '
                     'minutes instead of hours, but areas the list does not cover draw without the rest until this runs again (default: the SEEN_SHADERS setting, off)')
@@ -3760,6 +3779,10 @@ def main(args=None):
     if platform not in ('ios', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, mac or mac-app: {platform}')
     mac = platform in ('mac', 'mac-app')   # the Mac's shaders and host only: no iOS shaders, Xcode project or IPA (mac_run prints the command; mac-app packs a Mac app, mac_app)
     mac_pack = platform == 'mac-app'
+    device = args.device or DEVICE   # the iOS build's device (devices.py): iphone, as before, or ipad
+    try: dsfx = devices.device(device)['suffix']
+    except ValueError as e: raise BuildError(f'DEVICE / --device: {e}') from e
+    if mac and device != devices.DEFAULT: raise BuildError(f'--device {device} picks the iPhone or iPad app: it cannot be combined with --platform {platform}')
     seen_shaders = SEEN_SHADERS if args.seen_shaders is None else args.seen_shaders
     if seen_shaders and not mac: raise BuildError('--seen-shaders / SEEN_SHADERS builds a partial library of Mac shaders: it needs --platform mac or mac-app')
     if args.mac_sign and not mac_pack: raise BuildError('--mac-sign signs the Mac app: it needs --platform mac-app')
@@ -3900,11 +3923,11 @@ def main(args=None):
         if derived: say(f'{derived}: packing {pkg_ver} from a profile derived from it')
     versions = [pkg_ver] if derived else need + ([pkg_ver] if pkg_ver not in need else [])
     work = build_folder(args, nsp_dir, g.id)
-    out_ipa = Path(os.path.expanduser(args.out or OUT_IPA)).resolve() if (args.out or OUT_IPA) else work.parent / g.get('ipa')   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir moved it)
+    out_ipa = Path(os.path.expanduser(args.out or OUT_IPA)).resolve() if (args.out or OUT_IPA) else work.parent / devices.ipa_name(g.get('ipa'), device)   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir moved it)
     if shadowed and not (args.out or OUT_IPA): out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
     if plat_tag and not (args.out or OUT_IPA): out_ipa = out_ipa.with_name(f'{out_ipa.stem}-{plat_tag}{out_ipa.suffix}')   # never over the other platform's
     if mac_pack and (args.out or OUT_IPA) and out_ipa.suffix != '.app': raise BuildError(f'the Mac app (-o / OUT_IPA) must end in .app: {out_ipa}')
-    project = work / 'xcode/DmIOS.xcodeproj'
+    project = work / f'xcode{dsfx}/DmIOS.xcodeproj'   # the iPad build's own project (xcode-ipad), beside the iPhone build's
     workspace = Path(os.path.expanduser(args.xcode_workspace or XCODE_WORKSPACE)).resolve() if (args.xcode_workspace or XCODE_WORKSPACE) else nsp_dir.parent / 'NxNative.xcworkspace'
     if prepare_xcode and workspace.suffix != '.xcworkspace': raise BuildError('--xcode-workspace must end in .xcworkspace')
     saved_signing = {}
@@ -3912,6 +3935,7 @@ def main(args=None):
         sys.path.insert(0, str(repo / 'dm/ios/tools')); import xcode_projects
         try:
             saved_signing = xcode_projects.signing_settings(project)
+            if not saved_signing and dsfx: saved_signing = xcode_projects.signing_settings(work / 'xcode/DmIOS.xcodeproj')   # a first iPad project takes the iPhone project's choices
             # Preserve the user's selections when migrating the earlier single generated project.
             legacy_config = repo / 'dm/ios/Gen/dm.xcconfig'
             if not saved_signing and legacy_config.exists() and f'/gen/{g.id}/' in legacy_config.read_text():
@@ -4056,7 +4080,7 @@ def main(args=None):
     if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
     if from_split: seed_check(g)
     seen = seen_keys(g, sh, seen_logs(work, app)) if seen_shaders else None
-    ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus((args.gpu or PSO_GPUS).strip(), g), prepare_xcode, env))
+    ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(ipa_gpus(args, device), g, device), prepare_xcode, env))
     motion = MOTION if args.motion is None else args.motion
     jit = uses_jit(game / 'ExeFS')
     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
@@ -4104,7 +4128,7 @@ def main(args=None):
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')
     if not prepare_xcode and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')
     say('preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
-    ipa_env = dict(env, GAME=g.id, W=str(work / 'ipa'), PATCHED=str(patched), ROMFS=str(rfs.source(game)), MSL_IOS=str(ios), GFXAPI=gfx, FONT_PY=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / 'xcode-derived-data'), DM_TEAM_ID=team_id, DM_LANG=lang, CONTROL=str(control))
+    ipa_env = dict(env, GAME=g.id, W=str(work / 'ipa'), PATCHED=str(patched), ROMFS=str(rfs.source(game)), MSL_IOS=str(ios), GFXAPI=gfx, FONT_PY=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / f'xcode-derived-data{dsfx}'), DM_TEAM_ID=team_id, DM_DEVICE=device, DM_LANG=lang, CONTROL=str(control))
     if prepare_xcode: ipa_env['DM_XCODE_PROJECT_DIR'] = str(project.parent)
     separate = romfs_mode == 'separate'
     if separate: ipa_env['DM_COPY_ROMFS'] = 'NO'; say('game files: separate (DM_COPY_ROMFS=NO), left out of the app; the image stays at ' + str(rfs.source(game)))
@@ -4123,10 +4147,11 @@ def main(args=None):
     if packed_cheats: ipa_env['DM_PACKED_CHEATS'] = str(packed_cheats); say(f'cheats packed into the app from the mods folder: {", ".join(p.name for p in sorted(packed_cheats.iterdir()))} (the app copies them into its cheats folder; the in-game menu turns them on)')
     show_fps = SHOW_FPS if args.show_fps is None else args.show_fps
     ipa_env['DM_SHOW_FPS'] = '1' if show_fps else '0'
-    gpus = (args.gpu or PSO_GPUS).strip()
+    gpus = ipa_gpus(args, device)
     if gpus and not re.fullmatch(r'none|(applegpu_)?g\w+(,(applegpu_)?g\w+)*', gpus): raise BuildError(f'--gpu / PSO_GPUS takes GPU architectures such as g18p,g17p, or none: {gpus}')
-    gpus = ios_gpus(gpus, g)
+    gpus = ios_gpus(gpus, g, device)
     ipa_env['DM_PSO_GPUS'] = gpus
+    if device != devices.DEFAULT: say(f'device: {devices.device(device)["name"]} (an iPad with an M3 chip or later; compiled for the {devices.device(device)["cpu"]})')
     if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start if it takes the Metal 4 path (--gpu g19p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; --gpu none leaves it out)"}')
     if show_fps: say('frame-rate counter: on (DM_SHOW_FPS=0 in the app\'s Documents/env.txt turns it off)')
     if programs:   # one app holding every program of the game (build_ipa.sh PROGRAMS_TSV)
@@ -4143,14 +4168,14 @@ def main(args=None):
         rmtree(work / 'tmp')
         say(f'ready: {workspace}')
         say(f'game project: {project}')
-        say(f'Xcode derived data: {work / "xcode-derived-data"}')
+        say(f'Xcode derived data: {work / f"xcode-derived-data{dsfx}"}')
         if separate: say_push_romfs(rfs.source(game), bundle_id)
-        say('choose the game scheme in Xcode, select your Team and iPhone or iPad, then Run (Release)')
+        say(f'choose the game scheme in Xcode, select your Team and {"iPad" if dsfx else "iPhone"}, then Run (Release)')
         report_profile_status(g, reg, pkg_ver, derived, provisional, 'Xcode project', patched)
         return
-    watch = IpaWatch(repo, work / 'ipa', out_ipa)
+    watch = IpaWatch(repo, work / 'ipa', out_ipa, device)
     PROG.stage('app build', poll=watch.poll, step='starting')   # build_ipa.sh's "pack IPA" line starts the stage "IPA pack"
-    xcode_data = work / 'ipa/build/ios/pkg/dd'   # one file between builds (tree_tar.py); the app in it goes into the IPA, so it is packed after
+    xcode_data = work / f'ipa/build/ios/pkg{dsfx}/dd'   # one file between builds (tree_tar.py); the app in it goes into the IPA, so it is packed after
     tree_tar.unpack(xcode_data, say)
     run(['bash', repo / 'dm/ios/tools/build_ipa.sh', out_ipa], logs / 'build_ipa.log', env=ipa_env, on_line=watch.line)
     if not out_ipa.is_file(): raise BuildError(f'no IPA at {out_ipa}')

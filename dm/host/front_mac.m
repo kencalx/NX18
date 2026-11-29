@@ -292,7 +292,7 @@ static void mac_capture_notice(NSString *text) {
     });
 }
 static void mac_capture(void) {   // main thread
-    if (!front_capture_screenshot(^(NSString *path, BOOL ok) { (void)path; mac_capture_notice(ok ? @"Screenshot saved" : @"Couldn't save the screenshot"); }))
+    if (!front_capture_screenshot(^(NSString *path, BOOL ok, CGImageRef thumb) { (void)path; (void)thumb; mac_capture_notice(ok ? @"Screenshot saved" : @"Couldn't save the screenshot"); }))
         LOG("capture: a screenshot is still being saved, or the Captures folder cannot be made");
 }
 void dm_mac_capture(void) { mac_capture(); }   // the in-game menu's Take Screenshot (GameMenu.swift macMoreRows), once the panel has gone
@@ -815,7 +815,7 @@ bool dm_mac_pads_any(void) { return g_hidpads || g_jc1_pads || dm_switch2_pads()
 
 // The in-game menu's picks go into the environment under one lock (dm_setting_env, from GameMenu.swift), and a host thread that reads one of those variables while the game runs
 // copies it under the same lock (front_env_copy, front.h), as on the iPhone (front_ios.m): DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN and DM_POST_AA on the present thread, DM_PRESET,
-// DM_FRAMEGEN and DM_FPS_CTL once a second (nvn_framegen.inc, hle_fctl.c). The others the Mac's menu sets are read on the main thread
+// DM_FRAMEGEN and DM_FPS_CTL once a second (nvn_framegen.inc, hle_fctl.c), DM_NVN_LOSSY at most once a second as render targets are made (nvn_mtl.m lossy_mode). The others the Mac's menu sets are read on the main thread
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
 void dm_setting_env(const char *env, const char *value) { pthread_mutex_lock(&g_env_lock); setenv(env, value, 1); pthread_mutex_unlock(&g_env_lock); }
 int front_env_copy(const char *name, char *out, size_t cap) {

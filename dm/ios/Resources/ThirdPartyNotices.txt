@@ -114,7 +114,7 @@ SOFTWARE.
 By VideoLAN and dav1d authors. License: BSD-2-Clause.
 https://code.videolan.org/videolan/dav1d
 
-Decodes the games' AV1 movies.
+In the Mac app: decodes the games' AV1 movies on a Mac without a hardware AV1 decoder (M1, M2). The iPhone and iPad app does not include it: their chips decode AV1 in hardware.
 ------------------------------------------------------------------------------
 
 Copyright © 2018-2025, VideoLAN and dav1d authors

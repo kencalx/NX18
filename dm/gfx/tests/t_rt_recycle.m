@@ -203,7 +203,8 @@ int main(void) { @autoreleasepool {
     }
     {   // a large target (upstream NXNative 943a61115): an eighth more would be 6 MB nothing uses
         tex_t big = target(&pool, 95020, 0, 3072, 2048); mtl_tex_init(&big);
-        id<MTLTexture> tbig = tex_mtl(&big); MTLSizeAndAlign nb = [g_dev heapTextureSizeAndAlignWithDescriptor:tex_desc(&big, 0)];
+        id<MTLTexture> tbig = tex_mtl(&big); MTLTextureDescriptor *bd = tex_desc(&big, 0); bd.compressionType = tbig.compressionType;   // as made: lossy where DM_NVN_LOSSY made it so (half the size)
+        MTLSizeAndAlign nb = [g_dev heapTextureSizeAndAlignWithDescriptor:bd];
         CHECK(tbig && tbig.heap && tbig.heap.size >= nb.size && tbig.heap.size <= nb.size + RH_SLACK + 65536, "a large target's new heap is at most RH_SLACK larger than it");
         tbig = nil; mtl_tex_release(&big); mtl_alias_drop_pool(&pool); settle();
     }

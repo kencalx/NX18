@@ -988,14 +988,127 @@ static int gpu_wait_begin(void); static void gpu_wait_end(int began);   // the g
 static NVNsyncWaitResult acq_sync_wait(const sync_t *o, uint64_t timeout);   // a deferred acquire's sync (fenced 4: nvnWindowAcquireTexture, DM_NVN_ACQ_DEFER)
 static void acq_sync_waited(const sync_t *o, uint64_t timeout);   // arms the deferred acquire once the game waits on an acquire's sync on the CPU
 static NVNsyncWaitResult sync_wait_plain(const sync_t *o, uint64_t timeout);
-NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
-    const sync_t *o = (const sync_t *)s;
+// nvnSyncWait's call sites (diagnostics, off by default; NX18-X2.0 s1-ghidra-2026-11-29.md E12, E7): DM_NVN_SYNCWAIT_SITES=1 records each wait with a timeout, by its guest call site (the
+// thunk is a tail jump, so this function's return address is the game's call) and the caller one guest frame up, with the time it took, and DM_NVN_SYNCSPIN_TRACE=1 each zero-timeout
+// poll that found its fence unreached, by site. Every 300 frames a "[nvn] sync waits" line names the 4 sites that blocked longest and the 4 that polled most (sws_text), then each
+// table starts again. Monster Hunter Rise's begin-frame waits (main+0x770eee0 / +0x770ef6c) and update helper (main+0x7717970), Bayonetta 3's bare poll loop (main+0xd02e80, its
+// readback job at main+0xb986d4) are what they price. A table keeps SWS_N sites by weight (blocked time, or polls): the least gives way, its weight kept as the newcomer's floor
+enum { SWS_N = 32 };
+typedef struct { uint64_t lr, up, w, n; } sws_ent;   // w: the weight (ns blocked, or polls), n: the calls
+static sws_ent g_sws[2][SWS_N]; static os_unfair_lock g_sws_mu = OS_UNFAIR_LOCK_INIT;
+static _Atomic int g_sws_mode = -1;   // bit 0 DM_NVN_SYNCWAIT_SITES, bit 1 DM_NVN_SYNCSPIN_TRACE; -1 until the first wait reads them
+static uint64_t guest_up_ra(const uint64_t *fp0);
+int nvn_sws_mode(void) {
+    int m = atomic_load_explicit(&g_sws_mode, memory_order_relaxed);
+    if (m >= 0) return m;
+    const char *a = getenv("DM_NVN_SYNCWAIT_SITES"), *b = getenv("DM_NVN_SYNCSPIN_TRACE");
+    m = (a && *a && strcmp(a, "0") ? 1 : 0) | (b && *b && strcmp(b, "0") ? 2 : 0);
+    int was = -1;
+    if (atomic_compare_exchange_strong(&g_sws_mode, &was, m)) {
+        if (m & 1) LOG("[nvn] DM_NVN_SYNCWAIT_SITES: nvnSyncWait calls with a timeout recorded by guest call site and caller with their blocked time; the 4 longest every 300 frames");
+        if (m & 2) LOG("[nvn] DM_NVN_SYNCSPIN_TRACE: zero-timeout nvnSyncWait polls that find their fence unreached counted by guest call site and caller; the 4 most every 300 frames"); }
+    return atomic_load_explicit(&g_sws_mode, memory_order_relaxed);
+}
+static void sws_note(int k, uint64_t lr, uint64_t up, uint64_t w) {
+    os_unfair_lock_lock(&g_sws_mu);
+    sws_ent *e = g_sws[k], *low = &e[0];
+    for (int i = 0; i < SWS_N; i++) {
+        if (e[i].n && e[i].lr == lr && e[i].up == up) { e[i].w += w; e[i].n++; os_unfair_lock_unlock(&g_sws_mu); return; }
+        if (e[i].w < low->w || !e[i].n) { low = &e[i]; if (!e[i].n) break; }
+    }
+    *low = (sws_ent){lr, up, (low->n ? low->w : 0) + w, 1};
+    os_unfair_lock_unlock(&g_sws_mu);
+}
+// The 4 heaviest sites of each table, as main+offset, and the tables emptied: "" when neither switch is on or nothing was recorded
+size_t nvn_sws_text(char *out, size_t n) {
+    if (!n) return 0;
+    out[0] = 0; if (atomic_load_explicit(&g_sws_mode, memory_order_relaxed) <= 0) return 0;
+    size_t o = 0;
+    os_unfair_lock_lock(&g_sws_mu);
+    for (int k = 0; k < 2; k++) {
+        sws_ent *e = g_sws[k];
+        for (int r = 0; r < 4 && o < n; r++) {
+            int b = -1; for (int i = 0; i < SWS_N; i++) if (e[i].n && (b < 0 || e[i].w > e[b].w)) b = i;
+            if (b < 0) break;
+            const module_t *m = module_of((void *)(uintptr_t)e[b].lr), *mu = e[b].up ? module_of((void *)(uintptr_t)e[b].up) : NULL;
+            char up[64] = ""; if (mu) snprintf(up, sizeof up, " from %s+%#llx", mu->name, (unsigned long long)(e[b].up - (uint64_t)(uintptr_t)mu->base));
+            const char *lead = r ? ", " : k ? (o ? "; zero-timeout polls of an unreached fence " : "zero-timeout polls of an unreached fence ") : "blocked waits ";
+            if (k) o += (size_t)snprintf(out + o, n - o, "%s%s+%#llx%s %llu", lead, m ? m->name : "?", m ? (unsigned long long)(e[b].lr - (uint64_t)(uintptr_t)m->base) : (unsigned long long)e[b].lr, up, (unsigned long long)e[b].n);
+            else o += (size_t)snprintf(out + o, n - o, "%s%s+%#llx%s %llu waits %.1f ms", lead, m ? m->name : "?", m ? (unsigned long long)(e[b].lr - (uint64_t)(uintptr_t)m->base) : (unsigned long long)e[b].lr, up, (unsigned long long)e[b].n, e[b].w / 1e6);
+            e[b].n = 0;
+        }
+        memset(e, 0, sizeof g_sws[k]);
+    }
+    os_unfair_lock_unlock(&g_sws_mu);
+    return o < n ? o : n;
+}
+static NVNsyncWaitResult sync_wait_any(const sync_t *o, uint64_t timeout) {
     if (o->fenced == 4) return acq_sync_wait(o, timeout);
     acq_sync_waited(o, timeout);
     return sync_wait_plain(o, timeout);
 }
+NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
+    const sync_t *o = (const sync_t *)s;
+    int sm = atomic_load_explicit(&g_sws_mode, memory_order_relaxed);
+    if (__builtin_expect(!sm, 1)) return sync_wait_any(o, timeout);
+    if (sm < 0 && !(sm = nvn_sws_mode())) return sync_wait_any(o, timeout);
+    uint64_t lr = (uint64_t)__builtin_return_address(0), t0 = now_ns();
+    NVNsyncWaitResult r = sync_wait_any(o, timeout);
+    if (!module_of((void *)(uintptr_t)lr)) return r;   // not a guest call
+    if (timeout && (sm & 1)) sws_note(0, lr, guest_up_ra(__builtin_frame_address(0)), now_ns() - t0);
+    else if (!timeout && (sm & 2) && r == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED) sws_note(1, lr, guest_up_ra(__builtin_frame_address(0)), 1);
+    return r;
+}
 // hle_thread.c: a zero-timeout poll of a GPU fence noted for the thread's next SleepThread or yield, which then ends when the fence completes (DM_NVN_SYNCPOLL_WAKE); none in graphics unit tests
 __attribute__((weak)) void dm_syncpoll_note(const volatile uint64_t *done, uint64_t fence) { (void)done; (void)fence; }
+// Bare poll loops held on their fence (DM_NVN_SYNCSPIN_WAKE; NX18-X2.0 s1-ghidra-2026-11-29.md E7). Bayonetta 3's per-frame GPU readback job polls nvnSyncWait(sync, 0) in a loop
+// of three instructions with no sleep or yield (main+0xb986d4..+0xb986dc around its wrapper main+0xd02e80, the engine fence at object+0x310), so DM_NVN_SYNCPOLL_WAKE, which wakes the
+// sleep or yield after a poll, has nothing to act on and the thread keeps its core polling until the GPU gets there. A zero-timeout poll that finds its fence unreached for the
+// (SSW_K + 1)th time running on one thread, the same sync and fence each time, no SVC between (dm_thread_svc_seq) and each within SSW_GAP_NS of the last one's end, waits for the fence
+// instead, at most SSW_BOUND_NS, giving its core away while it blocks as a timed wait does: reached, the poll answers ALREADY_SIGNALED (a poll that takes up to its bound is legal NVN
+// behaviour; the game's own loop then goes on as it would have once its fence was reached); not reached, TIMEOUT_EXPIRED, and the loop polls again, each further poll held the same way.
+// The wait is the fence's own (mtl_wait, nvn_sync_wait for a queue receipt): the completion's store and broadcast under the GPU lock, which the waiter checks under the same lock
+// before it sleeps, so no completion is lost. A poll after a sleep, a yield or any other SVC, a different sync or fence, or a gap starts a new run: polls between sleeps keep
+// DM_NVN_SYNCPOLL_WAKE's path. Counted on a "[nvn] sync poll holds" line every 300 frames when any ran. On by default; =0 polls as before
+enum { SSW_K = 4 };
+#define SSW_GAP_NS 50000ull
+#define SSW_BOUND_NS 1000000ull
+static _Atomic int g_ssw_mode = -1;
+static _Atomic uint64_t g_ssw_n[2];   // held polls: [0] the fence reached in the hold, [1] still unreached at its bound
+static __thread const sync_t *t_ssw_o; static __thread uint64_t t_ssw_f, t_ssw_t, t_ssw_svc; static __thread int t_ssw_n;
+// hle_thread.c: the calling guest thread's count of SVCs (thr_t nsvc_any), "no other SVC between" two polls; graphics unit tests have none and count 0
+__attribute__((weak)) uint64_t dm_thread_svc_seq(void) { return 0; }
+static int ssw_mode(void) {
+    int m = atomic_load_explicit(&g_ssw_mode, memory_order_relaxed);
+    if (m >= 0) return m;
+    const char *e = getenv("DM_NVN_SYNCSPIN_WAKE"); m = !(e && !strcmp(e, "0"));
+    int was = -1;
+    if (atomic_compare_exchange_strong(&g_ssw_mode, &was, m)) {
+        if (m) LOG("[nvn] DM_NVN_SYNCSPIN_WAKE: a zero-timeout nvnSyncWait polled again and again on one unreached fence with nothing between waits for the fence, %llu ms at most, from its %dth poll (=0: polls as before)", SSW_BOUND_NS / 1000000ull, SSW_K + 1);
+        else LOG("[nvn] DM_NVN_SYNCSPIN_WAKE=0: zero-timeout nvnSyncWait polls answer at once, as before"); }
+    return atomic_load_explicit(&g_ssw_mode, memory_order_relaxed);
+}
+// This unreached poll continues the thread's run on (o, fence): 1 when the run has passed SSW_K polls, so this one is held
+static int ssw_hold(const sync_t *o, uint64_t fence) {
+    int m = atomic_load_explicit(&g_ssw_mode, memory_order_relaxed);
+    if (!m || (m < 0 && !ssw_mode())) return 0;
+    uint64_t now = now_ns(), svc = dm_thread_svc_seq();
+    if (t_ssw_n && t_ssw_o == o && t_ssw_f == fence && t_ssw_svc == svc && now - t_ssw_t <= SSW_GAP_NS) t_ssw_n += t_ssw_n <= SSW_K;
+    else { t_ssw_o = o; t_ssw_f = fence; t_ssw_svc = svc; t_ssw_n = 1; }
+    t_ssw_t = now;
+    return t_ssw_n > SSW_K;
+}
+// After a hold: counted, and the next poll's gap measured from its end
+static void ssw_held(int reached) { atomic_fetch_add_explicit(&g_ssw_n[!reached], 1, memory_order_relaxed); t_ssw_t = now_ns(); }
+// The holds since the last call, "" when none ran
+size_t nvn_ssw_text(char *out, size_t n) {
+    if (!n) return 0;
+    out[0] = 0;
+    uint64_t r = atomic_exchange_explicit(&g_ssw_n[0], 0, memory_order_relaxed), u = atomic_exchange_explicit(&g_ssw_n[1], 0, memory_order_relaxed);
+    if (!r && !u) return 0;
+    int k = snprintf(out, n, "%llu polls held: the fence reached in %llu, still unreached after %llu ms in %llu", (unsigned long long)(r + u), (unsigned long long)r, SSW_BOUND_NS / 1000000ull, (unsigned long long)u);
+    return k < 0 ? 0 : (size_t)k < n ? (size_t)k : n - 1;
+}
 static NVNsyncWaitResult sync_wait_plain(const sync_t *o, uint64_t timeout) {
     // Never fenced since its Initialize: no GPU work stands behind it, so it is signalled. PRAGMATA initializes its two frame syncs again at a screen change (the Initial Settings
     // menu's Next) and then waits 15 s on the one it has not fenced yet, aborting on TIMEOUT_EXPIRED or FAILED (main+0x4a8cf0) once two frames are in flight: a shipped path,
@@ -1004,9 +1117,15 @@ static NVNsyncWaitResult sync_wait_plain(const sync_t *o, uint64_t timeout) {
     // The polls (timeout 0) keep the core, as a satisfied wait does on Horizon; the waits after them give it away while they block
     // A poll that finds its GPU fence unreached (a fence, or a queue receipt the replay has published; the acquire syncs, fenced 2 and 4, keep their own paths): the thread's next
     // SleepThread or yield waits for that fence's completion, as long as it would have slept (hle_thread.c dm_syncpoll_note; KTGL's fence polls, Pokémon Pokopia main+0x17aad60)
-    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; if(!timeout) { uint64_t f=nvn_sync_published_fence(o); if(f) dm_syncpoll_note(mtl_done_word(),f); } int gw=gpu_wait_begin(); uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); gpu_wait_end(gw); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
+    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        if(!timeout && ssw_hold(o,o->fence)) { int gw=gpu_wait_begin(); uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,SSW_BOUND_NS); gpu_wait_end(gw); atomic_fetch_add(&g_sync_ns,now_ns()-t0); ssw_held(ok); if(ok) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }   // a bare poll loop (DM_NVN_SYNCSPIN_WAKE)
+        if(!timeout) { uint64_t f=nvn_sync_published_fence(o); if(f) dm_syncpoll_note(mtl_done_word(),f); } int gw=gpu_wait_begin(); uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); gpu_wait_end(gw); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
     if (w(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    if (!timeout && o->fenced == 1 && ssw_hold(o, o->fence)) {   // a bare poll loop (DM_NVN_SYNCSPIN_WAKE): held on the fence, its bound the most
+        int gw = gpu_wait_begin(); uint64_t t0 = now_ns(); int ok = mtl_wait(o->fence, SSW_BOUND_NS); gpu_wait_end(gw); atomic_fetch_add(&g_sync_ns, now_ns() - t0);
+        ssw_held(ok); if (ok) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    }
     if (!timeout && o->fenced == 1) dm_syncpoll_note(mtl_done_word(), o->fence);
     int gw = gpu_wait_begin();
     uint64_t t0 = now_ns(); int ok = w(o->fence, timeout); atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
@@ -1616,10 +1735,11 @@ int nvn_pass_site_alt_ok(void);
 static int pass_lr_on(void) {
     int v = atomic_load_explicit(&g_pass_lr, memory_order_relaxed);
     if (v >= 0) return v;
-    const char *e = getenv("DM_NVN_PASS_LR"); int alt = nvn_pass_site_alt_ok(); v = e && *e ? strcmp(e, "0") != 0 : getenv("DM_NVN_PASSDUMP") || getenv("DM_NVN_GPUPROF") || alt;
+    const char *e = getenv("DM_NVN_PASS_LR"), *ds = getenv("DM_NVN_DRAW_SKIP_LR"); int alt = nvn_pass_site_alt_ok(), dsk = ds && *ds && strcmp(ds, "0");   // DM_NVN_DRAW_SKIP_LR: a skipped draw's line names its pass's site (nvn_mtl.m ds_note)
+    v = e && *e ? strcmp(e, "0") != 0 : getenv("DM_NVN_PASSDUMP") || getenv("DM_NVN_GPUPROF") || alt || dsk;
     int was = -1;
     if (atomic_compare_exchange_strong(&g_pass_lr, &was, v)) {
-        if (v) LOG("[nvn] render passes tagged with their guest call site (%s): pass dump P / E rows and GPU profile pass rows name it", e && *e ? "DM_NVN_PASS_LR" : alt ? "for the profile's pass_alternate_sites" : "with DM_NVN_PASSDUMP or DM_NVN_GPUPROF");
+        if (v) LOG("[nvn] render passes tagged with their guest call site (%s): pass dump P / E rows and GPU profile pass rows name it", e && *e ? "DM_NVN_PASS_LR" : alt ? "for the profile's pass_alternate_sites" : getenv("DM_NVN_PASSDUMP") || getenv("DM_NVN_GPUPROF") ? "with DM_NVN_PASSDUMP or DM_NVN_GPUPROF" : "for DM_NVN_DRAW_SKIP_LR's skipped draws");
         else if (alt) LOG("[nvn] DM_NVN_PASS_LR=0: no render pass is tagged with its call site, so the profile's pass_alternate_sites name none"); }
     return atomic_load_explicit(&g_pass_lr, memory_order_relaxed);
 }
@@ -3412,6 +3532,8 @@ static void power_line(uint64_t frame) {
         LOG("[nvn] power up to frame %llu: CPU energy %.2f W, %.1f mJ per frame (%.1f fps); CPU %.0f%% (100 = one core), %.0f%% of it on performance cores; wakeups %.0f/s (out of platform idle %.0f); GPU %.1f ms/s busy (the host's command buffers, overlaps merged)%s; thermal %d; top yielders: %s", frame,
             (e - pe) / 1e9 / s, (e - pe) / 1e6 / nf, nf / s, (cpu - pcpu) / 1e7 / s, cpu > pcpu ? 100.0 * (double)(p - pp) / (double)(cpu - pcpu) : 0, (iw - piw) / s, (idw - ppw) / s, gbusy > pgbusy ? (gbusy - pgbusy) / 1e6 / s : 0.0, gt, dm_thermal_now(), yt);
         power_detail(frame, s, 1);
+        { char sw[1024]; if (nvn_sws_text(sw, sizeof sw)) LOG("[nvn] sync waits up to frame %llu: %s", frame, sw); }
+        { char sh[160]; if (nvn_ssw_text(sh, sizeof sh)) LOG("[nvn] sync poll holds up to frame %llu: %s", frame, sh); }   // DM_NVN_SYNCSPIN_WAKE: bare poll loops held on their fence (nvn_ssw_text)   // DM_NVN_SYNCWAIT_SITES, DM_NVN_SYNCSPIN_TRACE: nvnSyncWait's sites (nvn_sws_text)
         { char gp[240]; if (mtl_gpu_probe_line(gp, sizeof gp)) LOG("[nvn] GPU probe up to frame %llu: %s", frame, gp); }   // a GPU-clock signal (nvn_mtl.m mtl_gpu_probe_tick, DM_GPU_PROBE)
         { char fw[512]; if (mtl_fwire_stats(fw, sizeof fw)) LOG("[nvn] residency page-ins up to frame %llu: %s", frame, fw); }   // its own line: the residency line is cut at 512 bytes
         char rs[512]; mtl_res_stats(rs, sizeof rs); static uint64_t pbs, pbf; uint64_t bs, bf; mtl_barrier_stats(&bs, &bf);
@@ -3486,7 +3608,7 @@ static void power_line(uint64_t frame) {
         char tc[400]; dm_thread_cpu(tc, sizeof tc, s);
         // Then the wake sources per second, to tell what drives the power line's wakeups: the host's sleeps and handoff polls (dm_wake_stats), the queue replay's 1 ms event polls
         // (nvn_queue.inc nq_worker) and the encode thread's wakes (nvn_rec.h rec_thread)
-        char wk[3072]; dm_wake_stats(wk, sizeof wk, s); uint64_t nqp = atomic_load_explicit(&nq_event_polls, memory_order_relaxed), rw = mtl_rec_wakes();   // wk 3072: the event polls' and the GPU sync polls' parts after the rest
+        char wk[4096]; dm_wake_stats(wk, sizeof wk, s); uint64_t nqp = atomic_load_explicit(&nq_event_polls, memory_order_relaxed), rw = mtl_rec_wakes();   // wk 4096: the event polls' and the GPU sync polls' parts after the rest, and with DM_YIELD_SITES the top sleepers' 1-5 ms sleep sites
         static uint64_t pab, pgwb; uint64_t ab = atomic_load_explicit(&g_acq_blocks, memory_order_relaxed), gwb = atomic_load_explicit(&g_gpu_wait_blocks, memory_order_relaxed);   // acquires that blocked for the display, the game's queue finishes and sync waits that blocked for the GPU (nvn_acquire_block)
         char tcr[400] = ""; if (dm_power_detail_on()) dm_tcore_text(tcr, sizeof tcr, s);   // the frame chain's threads by core type (dm_tcore_sample)
         LOG("[nvn] threads up to frame %llu: CPU %s; wake sources per second: %s; NVN queue event polls of 1 ms %.0f; encode thread wakes %.0f; acquires blocked for the display %.0f; queue finishes and sync waits blocked for the GPU %.0f%s",

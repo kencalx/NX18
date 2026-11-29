@@ -26,7 +26,17 @@
 enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
-typedef struct { const char *build, *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none)
+typedef struct { const char *build, *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; uint8_t exact; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none); exact: the game steps by the value itself (no margin)
+// A frame rate as a float (FPS_F32) gets the same margin at 60 (DM_FPSLOCK_MARGIN, on unless 0; NX18-X2.0 s1-ghidra-2026-11-29.md E5): 1000 / (16.667 - MS_MARGIN) = 61.86 fps,
+// so a limiter that waits out 1 / limit from its frame's start ends a little before the vsync and the host's present pacing sets the cadence, as for the frame times above;
+// without it the limiter's 16.667 ms and the display's 60 Hz beat (Monster Hunter Rise's RE Engine limit, Unreal's t.MaxFPS). Not at 30 (the reason above), and not for a row
+// whose game steps by the value itself (exact: Unreal's fixed frame rate, where 61.86 would run the game 3 % fast)
+static int fps_margin_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_FPSLOCK_MARGIN"); on = !(e && *e && !strcmp(e, "0")); }
+    return on;
+}
+static float fps_want(int fps, const lock_t *L) { return fps == 60 && !L->exact && fps_margin_on() ? 1000.0f / ms_want(60) : (float)fps; }
 static const lock_t k_locks[] = {
     // Monster Hunter Rise 16.0.2: RE Engine's frame limit, a float at [main+0x1295b3f0]+0x434 (the pointer is a global in main's bss). The frame loop (main+0x6b106c8) sleeps until
     // [+0x430] / [+0x434] sixtieths of a second have passed ([+0x430] = 60) and steps the game by the time that really passed (+0x41c), so a higher limit runs the game faster in frames
@@ -198,7 +208,7 @@ static int target_row(const module_t *m, lock_t *out) {
 // 40 fps. It is written at the target's frame time (MS_F32, with the 60 fps margin); a game without dynamic resolution does not read it (upstream NXNative 62a38b800). *missing: an Unreal main (the rewriter found some of its variables) without the profile's frame-limit variable
 static int ue_rows(const module_t *m, lock_t *out, int *missing) {
     static char what[5][48]; int n = 0, have = 0;
-    if (m->ue_fixed_ptr && m->ue_fixed_flag) out[n++] = (lock_t){ "", "Unreal fixed frame rate (GEngine->FixedFrameRate)", m->ue_fixed_ptr, m->ue_fixed_field, FPS_F32, 1, 0, m->ue_fixed_flag };
+    if (m->ue_fixed_ptr && m->ue_fixed_flag) out[n++] = (lock_t){ "", "Unreal fixed frame rate (GEngine->FixedFrameRate)", m->ue_fixed_ptr, m->ue_fixed_field, FPS_F32, 1, 0, m->ue_fixed_flag, 1 };
     for (int k = 0; k < m->n_ue_cvar && n < 5; k++) {
         const char *name = m->ue_cvar[k].name; int fps = !strcmp(name, DM_GAME_UE_FPS_CVAR), budget = !strcmp(name, "r.DynamicRes.FrameTimeBudget");
         if (!fps && !budget && strcmp(name, "rhi.SyncInterval") && strcmp(name, "nvn.SyncInterval")) continue;
@@ -318,7 +328,7 @@ void dm_fps_lock_tick(void) {
             uint64_t a = obj + L->field + 4 * (uint64_t)c; uint32_t cur, want; char was[16];
             if (!rd(a, &cur, sizeof cur)) break;
             if (L->kind == FPS_F32 || L->kind == MS_F32) {
-                int ms = L->kind == MS_F32; float f, w = ms ? ms_want(target) : (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+                int ms = L->kind == MS_F32; float f, w = ms ? ms_want(target) : fps_want(target, L); memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
                 if (cur == want || !(ms ? f >= 8 && f <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)
                 snprintf(was, sizeof was, ms ? "%.3f ms" : "%g", f);
             } else if (L->kind == SECS_F32) {
@@ -341,12 +351,13 @@ void dm_fps_lock_tick(void) {
             }
             uint32_t *p = (uint32_t *)(uintptr_t)a;
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
-            if (nlog[r] < 8) { nlog[r]++; char now[24];
+            if (nlog[r] < 8) { nlog[r]++; char now[48];
                 if (L->kind == MS_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
                 else if (L->kind == SECS_F32) snprintf(now, sizeof now, "%.5f s (%d fps)", 1.0 / target, target);
                 else if (L->kind == TICKS_U32) snprintf(now, sizeof now, "%u (%d fps)", want, target);
                 else if (L->kind == MODE_U32) snprintf(now, sizeof now, "1 (%d fps)", target);
-                else snprintf(now, sizeof now, "%u%s", L->kind == FPS_F32 ? (unsigned)target : want, L->kind == FPS_F32 || L->kind == FPS_I32 ? " fps" : " vsyncs");
+                else if (L->kind == FPS_F32) { float w = fps_want(target, L); if (w == (float)target) snprintf(now, sizeof now, "%d fps", target); else snprintf(now, sizeof now, "%.2f fps (%d; DM_FPSLOCK_MARGIN)", w, target); }
+                else snprintf(now, sizeof now, "%u%s", want, L->kind == FPS_I32 ? " fps" : " vsyncs");
                 LOG("main: %s%s %s → %s (%s)", L->what, L->copies > 1 ? (c ? " (render thread)" : " (game thread)") : "", was, now, src); }
         }
     }

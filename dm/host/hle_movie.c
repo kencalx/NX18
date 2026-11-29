@@ -1,6 +1,6 @@
 // The SDK's movie library (subsdk0 = NintendoSDK_movie, Engage): Extractor demuxes, Decoder uses NVIDIA's hardware decoder (NVOMX → NvRmChannelOpen opens the nvdrv device).
 // The host has no nvdrv: the SDK aborts when the decoder thread opens the device. Extractor::SetDataSource returns 0x1000 (the same code the SDK returns when it has no implementation object); Engage's Unity demuxes WebM itself and does not use it.
-// The host takes over Decoder (below; VP8 / VP9 are decoded with libvpx, H.264 with VideoToolbox in hle_movie_avc.c, Vorbis audio with stb_vorbis): Engage's movies are 103 VP9 WebM files under RomFS/Data/StreamingAssets/Movie (2.7 GB, no audio track), and the game does not go on until the opening movie S01F has played.
+// The host takes over Decoder (below; VP9 is decoded with VideoToolbox where the device has a hardware VP9 decoder and with libvpx elsewhere, VP8 with libvpx (hle_movie_vp9.c), H.264 with VideoToolbox in hle_movie_avc.c, Vorbis audio with stb_vorbis): Engage's movies are 103 VP9 WebM files under RomFS/Data/StreamingAssets/Movie (2.7 GB, no audio track), and the game does not go on until the opening movie S01F has played.
 #include "hle.h"
 #include <arm_neon.h>
 #include <mach/mach.h>
@@ -12,6 +12,7 @@
 #include "hle_movie_avc.h"   // H.264 on VideoToolbox
 #include "hle_movie_vt.h"
 #include "hle_movie_yuv.h"   // md_nv12 / md_rgba, shared with hle_codec_video.c
+#include "hle_movie_vp9.h"   // VP9 on VideoToolbox or libvpx, VP8 on libvpx
 #include "hle_movie_aac_order.h"      // the console's channel order for AAC (md_aac_layout)
 #include <AudioToolbox/AudioToolbox.h>   // AAC
 // Vorbis (movie audio tracks, Link's Awakening): stb_vorbis, built into this file (dm/third_party/stb_vorbis); only its push-data API, floats out
@@ -89,7 +90,8 @@ typedef struct {
     mavc *avc; int avc_drain; int64_t drain_pts; // H.264 (hle_movie_avc.c); avc_drain: the end-of-stream packet's output had a picture; the pictures still queued leave one per free slot, then an empty output with the
                                                  // end-of-stream flag and the packet's time (drain_pts)
     movie_vt_control vt;                         // a VideoToolbox wait for activation, cancelled by Stop / Flush / destruction (hle_movie_vt.h)
-    vpx_codec_ctx_t vpx; int vpx_on, red_dec, red_img;
+    mvpx *vpx; int red_dec, red_img;            // VP8 / VP9 (hle_movie_vp9.c), made at the first packet
+    unsigned vp9_vt, vp9_falls;                  // a VP9 decoder's streams decoded on VideoToolbox and given over to libvpx, for the destroyed line (each stream's decoder goes at Stop / Reset)
     int vpx_cs, vpx_full;   // the colour matrix (vpx_color_space_t) and range of the last VP8 / VP9 picture, for md_format
     uint8_t *bgra; size_t bgra_cap;              // native-texture mode: the picture with red and blue swapped, for a BGRA8 / BGRX8 client texture (md_out_tex)
     // Vorbis: the identification and setup headers from Configure's MediaData ("csd-0", "csd-1", as with Android's MediaCodec), the decoder (opened at the first packet), channels / rate, Ogg page sequence
@@ -296,12 +298,17 @@ vpx_codec_err_t md_vpx_open(vpx_codec_ctx_t *ctx, int vp9, unsigned w, unsigned 
     if (!e && vp9) vpx_codec_control(ctx, VP9D_SET_ROW_MT, 1);
     return e;
 }
-// I420 → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
+// I420 (libvpx) or NV12 (VideoToolbox, hle_movie_vp9.c) → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
 void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
     int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
     if (cw < w || ch < h) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }
     for (int y = 0; y < ch; y++) memcpy(dst + (size_t)y * w, im->planes[0] + (size_t)y * im->stride[0], cw);
     int cw2 = (cw + 1) / 2, ch2 = (ch + 1) / 2;
+    if (im->fmt == VPX_IMG_FMT_NV12) {   // the chroma already interleaved: one byte per luma column
+        size_t uvb = (size_t)cw2 * 2; if (uvb > (size_t)w) uvb = (size_t)w;
+        for (int y = 0; y < ch2 && y < h / 2; y++) memcpy(dst + (size_t)w * h + (size_t)y * w, im->planes[1] + (size_t)y * im->stride[1], uvb);
+        return;
+    }
     for (int y = 0; y < ch2 && y < h / 2; y++) {
         const uint8_t *u = im->planes[1] + (size_t)y * im->stride[1], *v = im->planes[2] + (size_t)y * im->stride[2];
         uint8_t *o = dst + (size_t)w * h + (size_t)y * w;
@@ -310,7 +317,7 @@ void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
         for (; x < cw2 && 2 * x + 1 < w; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
     }
 }
-// I420 → RGBA (native texture mode): by the colour space and range the picture declares (VP9 colour config; when undeclared BT.709 from 720 lines up, else BT.601), 16-bit fixed point; a smaller picture is padded with black, a larger one cropped
+// I420 or NV12 → RGBA (native texture mode): by the colour space and range the picture declares (VP9 colour config; when undeclared BT.709 from 720 lines up, else BT.601), 16-bit fixed point; a smaller picture is padded with black, a larger one cropped
 void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
     int full = im->range == VPX_CR_FULL_RANGE, b709 = im->cs == VPX_CS_BT_709 || (im->cs == VPX_CS_UNKNOWN && h >= 720);
     double ky = full ? 1.0 : 255.0 / 219.0, kc = full ? 1.0 : 255.0 / 224.0;
@@ -319,11 +326,12 @@ void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
     int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
     if (cw < w || ch < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
     #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
+    int cs = im->fmt == VPX_IMG_FMT_NV12 ? 2 : 1;   // bytes from one chroma sample to the next: NV12's U and V interleave (planes[2] = planes[1] + 1)
     for (int y = 0; y < ch; y++) {
         const uint8_t *py = im->planes[0] + (size_t)y * im->stride[0], *pu = im->planes[1] + (size_t)(y >> 1) * im->stride[1], *pv = im->planes[2] + (size_t)(y >> 1) * im->stride[2];
         uint8_t *o = dst + (size_t)y * w * 4;
         for (int x = 0; x < cw; x++) {
-            int l = (py[x] - y0) * Y, u = pu[x >> 1] - 128, v = pv[x >> 1] - 128;
+            int l = (py[x] - y0) * Y, u = pu[(x >> 1) * cs] - 128, v = pv[(x >> 1) * cs] - 128;
             int r = (l + RV * v + 32768) >> 16, g = (l - GU * u - GV * v + 32768) >> 16, b = (l + BU * u + 32768) >> 16;
             o[4 * x] = (uint8_t)CL(r); o[4 * x + 1] = (uint8_t)CL(g); o[4 * x + 2] = (uint8_t)CL(b); o[4 * x + 3] = 255;
         }
@@ -331,22 +339,15 @@ void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
     #undef CL
 }
 // decode one packet into output slot slot: 1 = a picture came out, 0 = none (hidden frame or error)
+// VP9 goes to VideoToolbox where the device has a hardware VP9 decoder, else (and for a stream VideoToolbox gives over) to libvpx, VP8 to libvpx (hle_movie_vp9.c)
 static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
     const char *codec = d->type == MD_TYPE_VP8 ? "VP8" : "VP9";
-    if (!d->vpx_on) {
-        vpx_codec_err_t e = md_vpx_open(&d->vpx, d->type == MD_TYPE_VP9, (unsigned)d->w, (unsigned)d->h);
-        if (e) { LOG("[RED] movie: libvpx failed to create the %s decoder: %s", codec, vpx_codec_err_to_string(e)); return 0; }
-        d->vpx_on = 1;
-        LOG("[movie] libvpx %s: %s decoder, %d threads", vpx_codec_version_str(), codec, md_threads());
-    }
-    if (vpx_codec_decode(&d->vpx, p, (unsigned)n, NULL, 0)) {
-        if (!d->red_dec++) LOG("[RED] movie: %s decode error (first case, %d bytes): %s %s", codec, n, vpx_codec_error(&d->vpx), vpx_codec_error_detail(&d->vpx) ? vpx_codec_error_detail(&d->vpx) : "");
-        return 0;
-    }
-    vpx_codec_iter_t it = NULL; vpx_image_t *im, *last = NULL;
-    while ((im = vpx_codec_get_frame(&d->vpx, &it))) last = im;
-    if (!last) return 0;
-    if (last->fmt != VPX_IMG_FMT_I420) { if (!d->red_img++) LOG("[RED] movie: %s picture format %#x is not I420 (4:2:0 8-bit), outputting a black frame", codec, last->fmt); return 0; }
+    if (!d->vpx) d->vpx = mvpx_new(d->type == MD_TYPE_VP9, (unsigned)d->w, (unsigned)d->h, &d->vt);
+    const vpx_image_t *last = NULL;
+    int r = mvpx_decode(d->vpx, p, (size_t)n, &last);
+    if (r < 0) { if (!d->red_dec++) LOG("[RED] movie: %s decode error (first case, %d bytes): %s", codec, n, mvpx_error(d->vpx)); return 0; }
+    if (!r) return 0;
+    if (last->fmt != VPX_IMG_FMT_I420 && last->fmt != VPX_IMG_FMT_NV12) { if (!d->red_img++) LOG("[RED] movie: %s picture format %#x is not I420 (4:2:0 8-bit), outputting a black frame", codec, last->fmt); return 0; }
     d->vpx_cs = last->cs; d->vpx_full = last->range == VPX_CR_FULL_RANGE;
     if ((int)last->d_w != d->w || (int)last->d_h != d->h) { if (!d->red_img++) LOG("[RED] movie: %s picture %u×%u does not match the output %d×%d (first case), cropping / padding with black", codec, last->d_w, last->d_h, d->w, d->h); }
     int rgba = d->fmt == MD_FMT_ABGR;
@@ -570,12 +571,12 @@ static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
 }
-static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
+static void md_close(mdec_t *d) { if (d->vpx) { d->vp9_vt += mvpx_vt_streams(d->vpx); d->vp9_falls += mvpx_fallbacks(d->vpx); mvpx_free(d->vpx); d->vpx = NULL; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
 static void *md_worker(void *arg) {
     mdec_t *d = arg;
     pthread_setname_np("dm movie decoder");
-    dm_host_helper_qos(QOS_CLASS_USER_INITIATED);   // under DM_QOS_MAP: decodes ahead of playback, not on the frame's critical path
+    dm_host_helper_qos(QOS_CLASS_USER_INITIATED);   // decodes ahead of playback, not on the frame's critical path (DM_HELPER_QOS; a plain pthread runs at the default class)
     dm_host_mutex_lock(&d->wmu);
     for (;;) {
         while (d->job == MDJ_NONE) pthread_cond_wait(&d->wcv, &d->wmu);
@@ -745,8 +746,12 @@ static void md_free(void **self) {
     md_defer_drop(d);
     if (!MD_AUDIO(d)) dm_movie_stopped();
     self[1] = NULL;
-    LOG("[movie] decoder %p destroyed: %lu packets in, %lu frames out; decoded %llu packets, average %.2f ms per packet, longest %.2f ms", (void *)self, d->ncall[7], d->ncall[8],
-        (unsigned long long)d->dec_n, d->dec_n ? d->dec_ns / 1e6 / d->dec_n : 0.0, d->dec_max / 1e6);
+    // a VP9 decoder also says how many of its streams VideoToolbox decoded and how many it gave over to libvpx in the middle (hle_movie_vp9.c; the current stream's decoder is still open)
+    char vp9[96] = "";
+    if (d->type == MD_TYPE_VP9) snprintf(vp9, sizeof vp9, "; VP9: %u stream(s) on VideoToolbox, %u fallback(s) to libvpx", d->vp9_vt + (d->vpx ? mvpx_vt_streams(d->vpx) : 0),
+                                         d->vp9_falls + (d->vpx ? mvpx_fallbacks(d->vpx) : 0));
+    LOG("[movie] decoder %p destroyed: %lu packets in, %lu frames out; decoded %llu packets, average %.2f ms per packet, longest %.2f ms%s", (void *)self, d->ncall[7], d->ncall[8],
+        (unsigned long long)d->dec_n, d->dec_n ? d->dec_ns / 1e6 / d->dec_n : 0.0, d->dec_max / 1e6, vp9);
     dm_host_lock(&d->dmu); md_job(d, MDJ_QUIT); pthread_mutex_unlock(&d->dmu);
     pthread_join(d->wk, NULL);
     for (int i = 0; i < MD_NIN; i++) free(d->in[i]);
@@ -819,6 +824,7 @@ static void md_reset(mdec_t *d, int close) {
     if (close) { md_job(d, MDJ_CLOSE); d->aac_reopen = 0; }   // the next stream's converter prints its line, though a Flush closed the last one
     else {
         if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; }
+        if (d->vpx) mvpx_flush(d->vpx);   // VP8 / VP9 keep their decoders (the next packet after a seek is a key frame); VideoToolbox's replay history belongs to the old position
         if (d->type == MD_TYPE_AAC && d->aac && md_aac_flush_on()) { md_job(d, MDJ_CLOSE); d->aac_reopen = 1; }
     }
     if (d->avc) mavc_drop(d->avc);   // H.264 pictures waiting for their turn belong to the old position
@@ -846,7 +852,7 @@ HLE_FORCE("_ZN5movie7Decoder5ResetEv", "movie decoder reset", int, h_movie_Reset
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     MD_TRACE(d, 4, "Reset"); md_reset(d, 1); d->fmt_sent = 0; return 0;
 }
-// flush: inputs and outputs all go back; libvpx is kept (the next packet after a seek is a key frame). No "input available": as with MediaCodec, nothing is announced after a flush until the next Start.
+// flush: inputs and outputs all go back; the VP8 / VP9 decoder is kept, libvpx or VideoToolbox (the next packet after a seek is a key frame). No "input available": as with MediaCodec, nothing is announced after a flush until the next Start.
 // Metroid Dread ends a movie with Flush, Flush, Stop, destroy; a signal raised at the flush let its "input available" handler post the wrapper object to the message queue, the object was destroyed right after, and the worker thread read the freed object; when looping it calls Start after the Flush
 HLE_FORCE("_ZN5movie7Decoder5FlushEv", "movie decoder flush: all inputs and outputs returned", int, h_movie_Flush, void **self) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;

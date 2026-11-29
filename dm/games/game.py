@@ -219,6 +219,8 @@ def header_one(g):
     if not (upsl.isdigit() and 3 <= int(upsl) <= 8): sys.exit(f'{g.id}: upload_slots must be a number of slots from 3 to 8 (3 without the key): {upsl}')
     utp = g.get('ue_texture_pool', '0')   # Unreal's r.Streaming.PoolSize in MB, raised to this on the Mac (hle_uecvar.c; DM_UE_TEXTURE_POOL overrides, and turns it on for iOS): 0 = the game's own pool
     if not utp.isdigit(): sys.exit(f"{g.id}: ue_texture_pool must be megabytes (0 = the game's own pool): {utp}")
+    ufb = g.get('ue_fence_block_ms', '0')   # Unreal's g.TimeToBlockOnRenderFence in ms, written to this (hle_uecvar.c; DM_UE_FENCE_BLOCK_MS overrides): 0 = the game's own (1)
+    if not ufb.isdigit() or int(ufb) > 33: sys.exit(f"{g.id}: ue_fence_block_ms must be 0 (the game's own) to 33 ms: {ufb}")
     ufc = g.get('ue_fps_cvar', 't.MaxFPS')   # the Unreal console variable the host writes fps_target into (hle_fpslock.c; found by name by the rewriter, ue_cvar.py NAMES): a game's own frame limit its settings apply to t.MaxFPS
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,30}', ufc): sys.exit(f'{g.id}: ue_fps_cvar must be a console variable name: {ufc}')
     ps = g.get('present_snap', 'off')   # present snapshots by default (nvn_mtl.m mtl_snap_on; DM_PRESENT_SNAP and the iOS launcher's Frame buffering override it): on / off
@@ -302,6 +304,22 @@ def header_one(g):
         sys.exit(f'{g.id}: pass_lr_skip must be off or <main build ID>:<start>-<end>,... (at most 8 aligned main offset ranges, start below end, none overlapping): {lks}')
     if lkm and lkm[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
         sys.exit(f'{g.id}: pass_lr_skip names main build {lkm[1]}, which no build row of the profile has')
+    # A game's allocator retrying a full heap (hle_thread.c alloc_retry_note; NX18-X2.0 s1-ghidra-2026-11-29.md C4): off, or <main build ID>:<offset>,... (at most 32 aligned return
+    # address offsets, none twice; the main of a build row), each the return address of a retry's SleepThread call in main as the first one up the guest's frame chain outside the SDK
+    # (a call through a wrapper that tail-branches to SleepThread returns to the wrapper's caller). alloc_retry_lr: such a sleep is a red line at most once a second (DM_ALLOC_RETRY_LOG);
+    # alloc_wait_lr: an allocator's sleeps on its own lock word, counted on the threads line
+    alr = {}
+    for key, v in (('alloc_retry_lr', g.get('alloc_retry_lr', 'off')), ('alloc_wait_lr', g.get('alloc_wait_lr', 'off'))):
+        m = re.fullmatch(r'([0-9a-f]{32}):((?:0x[0-9a-f]+,)*0x[0-9a-f]+)', v) if v != 'off' else None
+        offs = [int(x, 16) for x in m[2].split(',')] if m else []
+        if v != 'off' and (not m or len(offs) > 32 or len(set(offs)) != len(offs) or any(not 0 < o <= 0x7ffffffc or o % 4 for o in offs)):
+            sys.exit(f'{g.id}: {key} must be off or <main build ID>:<offset>,<offset>... (at most 32 aligned return address offsets of main, none twice): {v}')
+        if m and m[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+            sys.exit(f'{g.id}: {key} names main build {m[1]}, which no build row of the profile has')
+        alr[key] = (m[1] if m else '', offs)
+    if alr['alloc_retry_lr'][1] and alr['alloc_wait_lr'][1] and alr['alloc_retry_lr'][0] != alr['alloc_wait_lr'][0]:
+        sys.exit(f'{g.id}: alloc_retry_lr and alloc_wait_lr name different main builds')
+    if set(alr['alloc_retry_lr'][1]) & set(alr['alloc_wait_lr'][1]): sys.exit(f'{g.id}: alloc_retry_lr and alloc_wait_lr share a return address')
     # The game's own interval controller's minimum raised to the host's floor (patch_nso.py "Interval floor", hle_nvn.c interval_floor_tick): <main build ID>:0x<offset>:<original word>, the
     # ldp w, w, [xN] that loads its [min, max] in that main (one build row's), so Battery Saver's 30 fps and the heat / Low Power Mode hold reach a game that picks its own interval
     ifl = g.get('interval_floor', 'off'); ifm = re.fullmatch(r'([0-9a-f]{32}):0x([0-9a-f]+):([0-9a-f]{8})', ifl) if ifl != 'off' else None
@@ -400,6 +418,7 @@ def header_one(g):
          f'#define DM_GAME_GHOST_TABLE {int(gtb)}',
          f'#define DM_GAME_UPLOAD_SLOTS {int(upsl)}',
          f'#define DM_GAME_UE_TEXTURE_POOL {int(utp)}',
+         f'#define DM_GAME_UE_FENCE_BLOCK_MS {int(ufb)}',
          f'#define DM_GAME_UE_FPS_CVAR {q(ufc)}',
          f'#define DM_GAME_PRESENT_SNAP {int(ps == "on")}',
          f'#define DM_GAME_PRESENT_TRIM {int(ptr)}',   # display-link ticks in a row with two or more frames waiting before one is dropped (0 off, -1 no key: the host's default)
@@ -427,6 +446,11 @@ def header_one(g):
          f'#define DM_GAME_LR_SKIP_N {len(lkr)}',   # 0: a pass's site is its SetRenderTargets call and the caller one frame up
          f'#define DM_GAME_LR_SKIP_BUILD "{lkm[1] if lkm else ""}"',
          f'#define DM_GAME_LR_SKIP {{{", ".join("%#x, %#x" % r for r in lkr) or "0"}}}',   # main offset ranges [start, end), as pairs
+         f'#define DM_GAME_ALLOC_RETRY_N {len(alr["alloc_retry_lr"][1])}',   # 0: no allocator retry sleeps named
+         f'#define DM_GAME_ALLOC_RETRY {{{", ".join("%#x" % o for o in alr["alloc_retry_lr"][1]) or "0"}}}',   # main offsets of the retries' return addresses
+         f'#define DM_GAME_ALLOC_WAIT_N {len(alr["alloc_wait_lr"][1])}',   # 0: no allocator lock-word sleeps named
+         f'#define DM_GAME_ALLOC_WAIT {{{", ".join("%#x" % o for o in alr["alloc_wait_lr"][1]) or "0"}}}',
+         f'#define DM_GAME_ALLOC_LR_BUILD "{alr["alloc_retry_lr"][0] or alr["alloc_wait_lr"][0]}"',   # the main build they were found in
          f'#define DM_GAME_UP_BILINEAR {int(ubl == "on")}',
          f'#define DM_GAME_CLOCK_KICK {ckm}',   # 0: no GPU clock kick
          f'#define DM_GAME_FPS_FIXED_START {int(ffs == "on")}',

@@ -56,3 +56,9 @@ shader_groups	/init.dict=init
 shader_note	Luigi's Mansion 3 shaders
 # the NVN depth mode the game sets (nvnDeviceSetDepthMode near = 0): the pipeline archive made offline holds the main0_z vertex entries (dm/gfx/tools/pso_offline.py)
 depth_mode	zero
+
+# ---- Diagnostics ----
+# The bind wrapper a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s1-ghidra-2026-11-29.md E12): one function,
+# main+0x7cd880 to its eh_frame end main+0x7ce864, sets targets, clears, viewports, scissors, barriers and SaveZCullData for every pass, and is the only reader of the SetRenderTargets
+# slot main+0x1cd5270 (its load at main+0x7cd910..). Checked on 79e5950f by disassembly (2026-11-29)
+pass_lr_skip	79e5950ffa85acf63e28c9aec051eac2:0x7cd880-0x7ce864

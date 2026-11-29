@@ -1,6 +1,7 @@
-"""Star Fox's socket monitor poll (dm/games/0400E88025B1A000/patches.py sockmon, DM_SF_SOCKMON_MS) and the two games' diagnostic gates (DM_SF_DRS_LOG: OBS_DRS_SCALE at the DRS
-update; DM_POKOPIA_ALLOC_RETRY_LOG: OBS_ALLOC_RETRY on the six allocator retry sleeps; dm/host/hle_gamelog.c). Ghidra study 2026-11-28, E10 and section 2. The layout and the
-gate numbers (decoded as the host decodes them) are checked without game files; on an arm64 Mac the socket stub runs natively."""
+"""Star Fox's socket monitor poll (dm/games/0400E88025B1A000/patches.py sockmon, DM_SF_SOCKMON_MS), its diagnostic gate (DM_SF_DRS_LOG: OBS_DRS_SCALE at the DRS update;
+dm/host/hle_gamelog.c) and Pokopia's allocator retries (the profile's alloc_retry_lr, dm/host/hle_thread.c alloc_retry_note, DM_ALLOC_RETRY_LOG; the sleeps' words checked by its
+patches.py). Ghidra study 2026-11-28, E10 and section 2. The layout and the gate number (decoded as the host decodes it) are checked without game files; on an arm64 Mac the
+socket stub runs natively."""
 import importlib.util
 from pathlib import Path
 import platform
@@ -68,15 +69,13 @@ class StarFox(unittest.TestCase):
 
 
 class Pokopia(unittest.TestCase):
-    def test_alloc_retry_gates(self):
-        rows = pk.OBS[pk.pk_main]
-        self.assertEqual(len(rows), 6)
-        for (at, num, word, why), (fn, site, reg) in zip(rows, pk.alloc_retries):
-            self.assertEqual((at, word), (site, '52884800'))
-            self.assertEqual(num & 0xff, obs_number('OBS_ALLOC_RETRY'))
-            param = num >> 8
-            self.assertEqual(((param >> 5) << 4, param & 31), (fn, reg), 'the host decodes the function and the count register')
-            self.assertLess(num, 1 << 31)
+    def test_alloc_retry_lr(self):   # the profile names each retry sleep by its return address, the bl after the mov / movk (+ 12); no gate is left
+        row = next(l.split('\t')[1] for l in (TOOLS.parent / 'games/0400A3A01EE4C000/game.tsv').read_text().splitlines() if l.startswith('alloc_retry_lr\t'))
+        build, offs = row.split(':')
+        self.assertEqual(build, pk.pk_main)
+        self.assertEqual([int(x, 16) for x in offs.split(',')], [at + 12 for _, at, _ in pk.alloc_retries])
+        self.assertNotIn(pk.pk_main, getattr(pk, 'OBS', {}), 'the retired OBS_ALLOC_RETRY gates are gone')
+        self.assertIsNone(re.search(r'\bOBS_ALLOC_RETRY\b', DM_H), 'gate number 28 is retired')
 
     def test_retry_words_checked(self):
         def text(off, n):

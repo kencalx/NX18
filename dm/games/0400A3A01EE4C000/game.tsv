@@ -33,6 +33,9 @@ app_pool	0x240000000
 sys_resource	0x0
 # nninitStartup asks for pool - used memory and does not check the answer; the rewritten modules take 82 MB, more than the default 64 MB SetHeapSize checks the request against
 mem_used	0x5600000
+# A full heap, named (hle_thread.c alloc_retry_note, DM_ALLOC_RETRY_LOG): the six allocator front-ends main+0x13c240..+0x13c600 sleep 1 ms after a null allocation and retry, up to
+# 5,000 times (their sleeps' return addresses; patches.py checks their words): a red line at most once a second
+alloc_retry_lr	76a489f3bd3642fa5e18bd83d32c98ba:0x13c2c8,0x13c388,0x13c44c,0x13c50c,0x13c5cc,0x13c690
 
 # ---- Pipelines ----
 # the game sets near = 0 (the log's depth mode line): the pipeline bases made before it runs are made for that mode

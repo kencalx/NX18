@@ -15,6 +15,7 @@
 #include "romfs_image.h"
 #include "romfs_identity.h"
 #include "player_env.h"
+#include "pgo.h"       // dm_pgo_write (dm/host/pgo.c)
 #include "ui_font.h"   // NX 18's UI font (DM_UI_FONT, Info.plist DMUIFontFile), registered below before any view
 #ifndef DM_PLAYER_BUILD
 #define DM_PLAYER_BUILD 0
@@ -379,7 +380,7 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 // A home screen shortcut chosen while the app runs (in the background or on screen): the settings screen takes it, or the running game (LauncherShortcuts.swift)
 - (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done { done(dm_shortcut_perform(item.type.UTF8String)); }
 - (void)sceneWillResignActive:(UIScene *)s { front_ios_focus_event(0); }
-- (void)sceneDidEnterBackground:(UIScene *)s { front_ios_focus_event(1); }
+- (void)sceneDidEnterBackground:(UIScene *)s { front_ios_focus_event(1); dm_pgo_write("background"); }   // the PGO training build's counts (dm/host/pgo.c): the system may end the app from here without a word; a no-op in every other build
 - (void)sceneWillEnterForeground:(UIScene *)s { front_ios_focus_event(2); }
 - (void)sceneDidBecomeActive:(UIScene *)s { front_ios_focus_event(3); }
 @end

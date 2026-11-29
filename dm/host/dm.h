@@ -41,7 +41,12 @@ __attribute__((weak)) void dm_log(const char *fmt, ...) {
 }
 #endif
 #define LOG(...) dm_log("[dm] " __VA_ARGS__)
+#ifdef DM_PGO_GEN   // the PGO training build (pgo.c): a run that ends in a FATAL keeps its counts too
+void dm_pgo_write(const char *why);
+#define die(...) do { LOG("FATAL " __VA_ARGS__); dm_pgo_write("fatal"); abort(); } while (0)
+#else
 #define die(...) do { LOG("FATAL " __VA_ARGS__); abort(); } while (0)
+#endif
 
 typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } Elf64_Sym;
 typedef struct { int64_t d_tag; union { uint64_t d_val, d_ptr; } d_un; } Elf64_Dyn;
@@ -135,14 +140,15 @@ module_t *module_of(const void *p);
 uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs);
 // Observation gates (rewriter OBS tables in the profiles' patches.py, applied by patch_nso.py; numbering matches): read-only callbacks, called on a gate hit once attached
 // IDs 19 / 20 belonged to the removed movie request-ring workaround. Old rewritten modules may still contain them; without callbacks those gates are harmless passes through.
+// ID 28 was a game's allocator retries (Pokémon Pokopia), now the profile key alloc_retry_lr (hle_thread.c alloc_retry_note): an old rewrite's gates pass through the same way.
 enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMallocBinned3 constructor call, cut: the object in the register its upper bits name (patch_nso.py, hle_uemalloc.c)
        OBS_REGION_ASK = 22, OBS_REGION_GOT = 23, OBS_REGION_FREE = 24,   // the SDK's address regions, gates the rewriter places by symbol in every sdk (patch_nso.py "Address regions", hle_svc.c)
        OBS_STDALLOC_INIT = 25,                                         // StandardAllocator::Initialize's entry, the same way: its callback writes the size (hle_svc.c)
        OBS_UE_REGION = 26,                                             // the store of Unreal's engine region size before nninitStartup reserves it: the register its upper bits name (dm/tools/ue_region.py, hle_svc.c)
        OBS_FPS_CTL = 27,                                               // a game's frame-rate controller, at the test of its off switch: its measure of the frame, which the callback may change (a game's patches.py, hle_fctl.c)
-       OBS_ALLOC_RETRY = 28,                                           // a game's allocator about to sleep and retry a null allocation: its function / 16 and the retry count's register in the number's upper bits (hle_gamelog.c)
        OBS_DRS_SCALE = 29,                                             // a game's dynamic resolution update: its state in x0, the scale pair's offset / 16 in the number's upper bits (hle_gamelog.c)
-       OBS_MAX = 30 };
+       OBS_DRS_VIEW = 30,                                              // a game's dynamic resolution controller: its state in x0, the views' pointer offset / 8 and view 0's scale offset / 4 in the number's upper bits (hle_gamelog.c)
+       OBS_MAX = 31 };
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns (entry.S restores them from the frame), which OBS_STDALLOC_INIT and OBS_UE_REGION do
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param));
@@ -257,8 +263,9 @@ void dm_gfx_quit_begin(void);   // hle_nvn.c: the process is about to end (the g
 enum { DM_QUIT_ARCH_MS = 10000 };   // what any end of the process the host controls gives the pipeline archive's write (atexit, the graceful exit): a file of 900 bases took 1.8-4 s on Macs
 void dm_gfx_enter(void); void dm_gfx_leave(void);   // hle_nvn.c: the gate dm_gfx_suspend closes, entered from outside the NVN calls (the tests)
 void dm_gfx_shot_at(long k, const char *path);
-// The player's screenshot of the next present's game picture, as a PNG at path (nvn_mtl.m capture_present). 0: one is still pending, nothing queued. done(ctx, path, ok) on a background queue
-int dm_gfx_capture(const char *path, void (*done)(void *ctx, const char *path, int ok), void *ctx);
+// The player's screenshot of the next present's game picture, as a HEIC at path, or a PNG for a .png name (nvn_mtl.m capture_present, capture_encode). 0: one is still pending,
+// nothing queued. done(ctx, path, ok, thumb) on a background queue; thumb: a CGImageRef of the picture fitted in 208 x 120 pixels for the notice, only for the call (retain to keep), or NULL
+int dm_gfx_capture(const char *path, void (*done)(void *ctx, const char *path, int ok, void *thumb), void *ctx);
 void dm_shot_written(const char *path, int ok);   // The graphics side finished writing a screenshot to disk (diag.c: DM_TICK_HOLD=E:SHOT unfreezes on this)
 void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg);   // The same, then(arg) in place of the last _exit(0) (oe::ExecuteProgram: execve of the next program)
 // The start's timeline (hle_lifecycle.c, start_line.h): the "start: Play at" and "start: first frame N s after Play" lines

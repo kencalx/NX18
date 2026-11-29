@@ -8,6 +8,7 @@ struct StorageRow: Identifiable, Sendable {
     let title: String
     var game: Int64, build: Int64?, output: Int64?
     let buildFolder: URL?, outputPath: URL?
+    var target: BuildRequest.Target? = nil   // what the app is for (the last build's): iPhone, iPad or Mac
 }
 
 enum Storage {
@@ -33,7 +34,7 @@ enum Storage {
             let work = g.identity.map { BuildRequest.defaultWorkDir(source: g.source, titleId: $0.titleId, buildSpace: buildSpace) }
             let out = g.lastBuild?.output.map { URL(fileURLWithPath: $0) }
             return StorageRow(id: g.id, title: g.title, game: Preflight.gameBytes(g.source), build: work.flatMap(bytes), output: out.flatMap(bytes),
-                              buildFolder: work, outputPath: out)
+                              buildFolder: work, outputPath: out, target: g.lastBuild?.target)
         }
     }
 }
@@ -51,7 +52,7 @@ struct StorageView: View {
                 TableColumn("Game", value: \.title)
                 TableColumn("Game files") { r in Text(size(r.game)).monospacedDigit() }.width(100)
                 TableColumn("Build folder") { r in Text(r.build.map(size) ?? "None").monospacedDigit() }.width(100)
-                TableColumn("App") { r in Text(r.output.map(size) ?? "None").monospacedDigit() }.width(100)
+                TableColumn("App") { r in Text(r.output.map { size($0) + (r.target.map { " · \($0.shown)" } ?? "") } ?? "None").monospacedDigit() }.width(130)
                 TableColumn("") { r in
                     HStack {
                         if let b = r.buildFolder, r.build != nil {

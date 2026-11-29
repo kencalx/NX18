@@ -30,6 +30,11 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 # the NPDM declares 32 MB of system resource
 sys_resource	0x2000000
+# A full heap, named (hle_thread.c alloc_retry_note, DM_ALLOC_RETRY_LOG; NX18-X2.0 s1-ghidra-2026-11-29.md C4): the physical page commit main+0x12435a0, on an AllocateMemoryPages failure,
+# frees a 4 MB reserve, calls the out-of-memory callback and retries after SleepThread(1 ms) at six calls (their return addresses): a red line at most once a second. The new / delete
+# entry points (main+0x1288xxx..0x128dxxx) sleep 1 ms while the word at main+0x234d7c0 (20 of them) or +0x234d7c4 (5) is set: counted on the threads line (alloc_wait_lr)
+alloc_retry_lr	82d187fe9ef9be921b8e1b1cddf7bd28:0x1243798,0x1243820,0x12438a8,0x12439dc,0x1243a54,0x1243acc
+alloc_wait_lr	82d187fe9ef9be921b8e1b1cddf7bd28:0x12883fc,0x12884a4,0x1289328,0x12895b4,0x1289a80,0x128a108,0x128af44,0x128b04c,0x128b468,0x128bc24,0x128bcc8,0x128bd88,0x128be48,0x128bf0c,0x128bfd8,0x128c084,0x128c128,0x128c200,0x128c2b0,0x128c358,0x128c408,0x128c4a8,0x128c630,0x128cf38,0x128d2a4
 
 # ---- Shader split ----
 shader_groups	/movie/=movie /sound/=sound
@@ -37,3 +42,9 @@ shader_note	Xenoblade Chronicles 3 shaders
 
 # The allocator probes the physical-memory budget by mapping until failure.
 mem_map_limit	on
+
+# ---- Diagnostics ----
+# The bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s1-ghidra-2026-11-29.md E12): the bind
+# helpers main+0xe99cf0..+0xe9f5d8 (their functions run to main+0xe9f5f0), and the SetRenderTargets wrappers main+0xea8e60 (38 sites in 33 functions) and main+0xea8f38 with the clear
+# helpers main+0xea9d78, +0xea9f74 and +0xeaa170 (to main+0xeaa360). Range ends are the functions' own ends from main's eh_frame; checked on 82d187fe by disassembly (2026-11-29)
+pass_lr_skip	82d187fe9ef9be921b8e1b1cddf7bd28:0xe99cf0-0xe9f5f0,0xea8e60-0xeaa360

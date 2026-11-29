@@ -38,6 +38,22 @@ integrated into the base/update shader census, so DLC rendering is unvalidated.
   of capacity in the compact first arena; later-game peaks remain unvalidated.
 - Compact runs stayed at the title for over ten minutes without an allocator
   failure. This validates the title allocation pattern, not later gameplay peaks.
+- **A full heap, named** (`alloc_retry_lr` / `alloc_wait_lr` in [game.tsv](game.tsv),
+  `hle_thread.c` `alloc_retry_note`, `DM_ALLOC_RETRY_LOG`, on unless `0`): the physical
+  page commit `main+0x12435a0` (0x63c bytes), on an `AllocateMemoryPages` failure, frees
+  a 4 MB reserve, calls the out-of-memory callback and retries after `SleepThread(1 ms)`
+  at six calls (`main+0x1243794`, `+0x124381c`, `+0x12438a4`, `+0x12439d8`, `+0x1243a50`,
+  `+0x1243ac8`): with the compact first arena's 286 MB of headroom unvalidated later in
+  the game, the profile names their return addresses, and the host's SleepThread makes
+  them a red line at most once a second (`[RED] heap full: … it holds a … MB heap and …
+  MB in its alias region of the 3285 MB application pool …`). The new / delete entry
+  points (`main+0x1288xxx`..`0x128dxxx`, 25 sleeps) sleep 1 ms while the word at
+  `main+0x234d7c0` (or `+0x234d7c4`) is set: counted only, on the threads line
+  (`lock-word sleeps N`). Checked: all 31 calls are `bl SleepThread` by disassembly of
+  main.elf (radare2, 2026-11-29). NX18-X2.0 s1-ghidra-2026-11-29.md C4. Phone check: no
+  `heap full` line in a long session; the threads line's `lock-word sleeps` says how
+  often the allocator holds its callers
+  ([A full heap retried in silence](../../../docs/reference/memory.md#a-full-heap-retried-in-silence)).
 - `pad_layout full` supplies both sticks and the D-pad.
 
 ### Update 2.2.0 and address-space evidence
@@ -210,6 +226,7 @@ During a movie, Plus then a held X skips it. The diagnostic watchdog is off when
 - [Block-compressed storage the CPU wrote before first use](../../../docs/reference/nvn-objects.md#block-compressed-storage-the-cpu-wrote-before-first-use): uncompressed 3D particle steering fields, taken from their storage too (GitHub issue #1011).
 
 Shader tables split again on 2026-11-19 from the owner's new dump (base v0, update v720896 2.2.1, DLC waves 1-4 with wave 4 at v131072, Future Redeemed): 35,014 shader map rows (7,958 new keys, all from `/aoc/4/bf3_dlc04.ard`, the base and update's 27,056 keys unchanged but renumbered, with upstream's first-copy selection) and 23,000 shader pairs (5,352 new). The DLC's shaders are now in the tables; its rendering has not been played yet.
+- [Which game function sets each pass's targets](../../../docs/reference/rendering.md#which-game-function-sets-each-passs-targets): the bind helpers (`main+0xe99cf0..+0xe9f5f0`) and the SetRenderTargets wrappers with their clear helpers (`main+0xea8e60..+0xeaa360`); `pass_lr_skip` names each pass past them (NX18-X2.0 s1-ghidra-2026-11-29.md E12). Mac check: one `DM_NVN_GPUPROF=every:600` run in Colony 9, `gpuprof.py --by site` shows owner sites, not `main+0xea8e…`. Not run yet.
 
 ## Prewarm list
 

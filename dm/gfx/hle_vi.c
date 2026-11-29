@@ -84,6 +84,8 @@ typedef struct { uint64_t frame, ticket, queued_ns, seen_ns; } vfh_ent;
 static vfh_ent g_vfh[VFH]; static pthread_mutex_t g_vfh_mu = PTHREAD_MUTEX_INITIALIZER;
 void mtl_present_progress(uint64_t *queued, uint64_t *done);   // nvn_mtl.m
 double mtl_presented_time(uint64_t n);                         // nvn_mtl.m: CACurrentMediaTime seconds (the now_ns clock), 0 not yet, -1 dropped by the system
+const volatile uint64_t *mtl_pq_done_word(void);                 // nvn_mtl.m: the present queue's handed-on count (g_pq_done)
+void dm_vihist_note(const volatile uint64_t *done, uint64_t ticket);   // hle_thread.c: the thread's next vsync sleep waits for that ticket to be handed on (DM_VI_HISTORY_WAKE)
 #define VFH_UNSENT UINT64_MAX   // an entry's ticket until its present is in the present queue: above every handed-on count, so it reads as queued
 static _Atomic int g_vfh_worker = -1;   // 1: the queue worker gives each frame its ticket (the default); 0: DM_VI_FRAME_TICKET=0, the ticket is read at the game's call; -1 not read yet
 static int vfh_worker_ticket(void) {
@@ -120,7 +122,7 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
     if (!out || n <= 0) return VFH;
     uint64_t q, d; mtl_present_progress(&q, &d); (void)q;
     uint64_t gnow = guest_ns(), hnow = now_ns(), latest = dm_nvn_frame_count();
-    int k = 0;
+    int k = 0; uint64_t queued_tk = 0;   // the newest entry's ticket when it is listed queued with one (DM_VI_HISTORY_WAKE)
     pthread_mutex_lock(&g_vfh_mu);
     for (uint64_t f = latest; f > 0 && latest - f < VFH && k < n; f--) {
         vfh_ent *e = &g_vfh[f % VFH]; if (e->frame != f) continue;
@@ -129,8 +131,12 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
         if (pt > 0) { uint64_t ago = hnow > (uint64_t)(pt * 1e9) ? hnow - (uint64_t)(pt * 1e9) : 0; shown = gnow > ago ? gnow - ago : 1; }
         else if (e->ticket <= d) { if (!e->seen_ns) e->seen_ns = gnow; shown = e->seen_ns; }
         o[0] = shown ? 2 : 1; o[1] = f; o[2] = vfh_ticks(e->queued_ns); o[3] = o[4] = shown ? vfh_ticks(shown) : 0;
+        if (k == 1 && !shown && e->ticket != VFH_UNSENT) queued_tk = e->ticket;
     }
     pthread_mutex_unlock(&g_vfh_mu);
+    // The newest frame queued: a SleepThread right after this read ends once the present queue hands it on (hle_thread.c dm_vihist_note, DM_VI_HISTORY_WAKE; Luigi's Mansion 3's render
+    // thread sleeps a vsync for it before its present, main+0xb7a534). A frame whose present the worker has not put in the queue yet has no ticket to wait for: its sleep is as before
+    if (queued_tk) dm_vihist_note(mtl_pq_done_word(), queued_tk);
     static int once; if (k && !once++) LOG("vi::ListFrameHistory: %d of the last %d presents returned (up to frame %llu, the present queue at %llu)", k, VFH, (unsigned long long)latest, (unsigned long long)d);
     return k;
 }

@@ -4,7 +4,7 @@ This page takes you from nothing to playing one of your legally owned and acquir
 
 ## 1. What you need
 
-- **A device with an Apple A20 chip** (iPhone 18 Pro, iPhone 18 Pro Max, iPhone Duo or iPad mini 8) on iOS or iPadOS 27.2 or later. NX 18 is tested on an iPhone 18 Pro Max; the others should work, but haven't been tested yet. Older devices and older iOS versions are not supported.
+- **An iPhone 18 or later, or an iPad with an M3 chip or later**, on iOS or iPadOS 27.2 or later. An iPhone (and the iPhone Duo) takes the iPhone build; an iPad takes the iPad build (`TARGET` `ipad` below). NX 18 is tested on an iPhone 18 Pro Max; the others should work, but haven't been tested yet. Older devices and older iOS versions are not supported.
 - **An M-series Mac** (Apple silicon, M1 or later) on macOS 27.2 or later. A virtual Mac isn't supported: its GPU has no Metal 4.
 - **Xcode 27.2 or 27.3**, which you download from Apple yourself (step 2 says where). Xcode 27.3 needs macOS 27.3; on macOS 27.2, take Xcode 27.2.
 - **Your legally owned and acquired games**, dumped from your own Switch or Switch 2, and the `prod.keys` dumped from your own Switch for games in `.nsp`, `.xci`, `.nsz` or `.xcz` files. A `.nup` or `.nx` file or a dump folder needs no keys.
@@ -69,7 +69,7 @@ By default NX Play builds upstream nxnative, not NX 18. To build with NX 18:
 4. NX Play uses the Xcode your Mac has selected. If you have more than one Xcode, select 27.2 or 27.3: for example `sudo xcode-select -s /Applications/Xcode-27.3.app`. Leave **Allow a Metal compiler nxnative didn't test** off (it's the build's `--allow-other-metal`). If a build stops because the Metal compiler is not one the shaders were tested with, install the Xcode 27.2 or 27.3 build named in the README's [Requirements](../README.md#requirements). Turning the setting on builds anyway, but untested shaders can render wrong pictures.
 5. Add your legally owned and acquired games and your `prod.keys` from your own Switch, as NX Play's own guide describes.
 
-Before it builds, NX Play brings that folder up to date with NX 18 on GitHub. A release checked out with `nx18-setup.sh --ref <tag>` has nothing to follow, so it stays as it is. Keep your own changes to NX 18 in another folder. NX Play doesn't use `nx18-build.sh`, so the settings above don't apply to it. Questions and bugs about NX Play go to [its own page](https://github.com/varyform/nx-native-wrapper/issues).
+Before it builds, NX Play brings that folder up to date with NX 18 on GitHub. A release checked out with `nx18-setup.sh --ref <tag>` has nothing to follow, so it stays as it is. Keep your own changes to NX 18 in another folder. NX Play doesn't use `nx18-build.sh`, so the settings above don't apply to it. NX Play makes the iPhone build, which doesn't run on an iPad with an M3 or M4: for an iPad, build with `nx18-build.sh` and `TARGET="ipad"`, or add `--device ipad` to the build script's options if your front end lets you ([iPhone and iPad builds](building.md#iphone-and-ipad-builds)). Questions and bugs about NX Play go to [its own page](https://github.com/varyform/nx-native-wrapper/issues).
 
 ## 4. Choose how to install
 
@@ -92,7 +92,7 @@ A few things to know:
 - **Use AltStore Classic, not AltStore PAL.** Classic installs any `.ipa`. PAL installs only notarized apps ([the difference](https://faq.altstore.io/altstore-pal-v.-altstore-classic)).
 - **LiveContainer runs your games inside itself,** so LiveContainer is the app that needs the Increased Memory Limit (step 5).
 - **NX Play**, a community Mac app, can also install the game through Xcode, once its settings point at your NX 18 folder ([Build with NX Play instead](#build-with-nx-play-instead)).
-- **With Xcode,** keep `TARGET="iphone"` and build with `bash ~/nx18-build.sh --prepare-xcode`. You get an Xcode workspace, `NxNative.xcworkspace` beside the game's folder, instead of an IPA, and Xcode signs and installs the game for you. [NX 18's Xcode steps](development.md#build-and-run-on-a-device-with-xcode) walk you through it.
+- **With Xcode,** set `TARGET="iphone"` (or `"ipad"` for an iPad) and build with `bash ~/nx18-build.sh --prepare-xcode`. You get an Xcode workspace, `NxNative.xcworkspace` beside the game's folder, instead of an IPA, and Xcode signs and installs the game for you. [NX 18's Xcode steps](development.md#build-and-run-on-a-device-with-xcode) walk you through it.
 - **On your iPhone,** turn on **Developer Mode** in Settings › Privacy & Security, then restart and tap **Enable** ([Apple's steps](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)). The switch shows up only after your iPhone has been connected to a computer, so connect it first. With a sideloading tool, also trust the developer profile under Settings › General › VPN & Device Management the first time.
 - **A free Apple ID has limits:** 3 apps per device, apps that stop opening after 7 days until you refresh them, and at most 10 App IDs at a time ([Apple's comparison](https://developer.apple.com/support/compare-memberships/)).
 

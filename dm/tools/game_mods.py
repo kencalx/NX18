@@ -501,16 +501,76 @@ def judge_patches(module, m, items):
     return verdicts
 
 
-def patch_exefs(exefs, dst, found, files=None, adapt=None):
+# ---------- a switchable mod a profile's own stubs carry ----------
+# A profile's patches.py may name, by build, the parts of main a switchable mod of a role writes that its own stubs do instead (MOD_NATIVE = {build ID: {role: (((start, end), ...),
+# why)}}: image offsets): Mario Kart 8 Deluxe's ultrawide mod puts its code cave over a live gsys function, so the profile's stubs widen the camera and the HUD under the launcher's
+# Ultrawide themselves (DM_MK8D_UW_NATIVE). The mod's records that touch those ranges are left out (a plain line, not red: what they did is there), the rest are written as before,
+# and a mod with nothing else left is still offered for its role, with no bytes of its own (the stubs read the role's DM_MOD_* switch)
+
+def _module_ids(exefs):
+    """The build IDs (the first 0x10 bytes, as hex) of the ExeFS's NSO modules, from their headers alone (+0x40; nothing is decompressed: this runs on every mods pass)"""
+    ids = set()
+    for p in sorted(Path(exefs).iterdir()):
+        if not p.is_file() or p.suffix: continue
+        with open(p, 'rb') as fh: head = fh.read(0x60)
+        if head[:4] == b'NSO0' and len(head) == 0x60: ids.add(head[0x40:0x50].hex())
+    return ids
+
+
+def native_files(exefs, games_dirs=None):
+    """The profiles' patches.py files that name one of the ExeFS's code modules' builds (dm/games, and DM_GAMES_DIR's profiles): what native_sites reads"""
+    ids = _module_ids(exefs)
+    roots = [Path(__file__).resolve().parents[1] / 'games'] + [Path(d) for d in (games_dirs if games_dirs is not None else os.environ.get('DM_GAMES_DIR', '').split(os.pathsep)) if d]
+    out = []
+    for r in roots:
+        for p in sorted(r.glob('*/patches.py')):
+            if any(i in p.read_text(errors='replace') for i in ids): out.append(p)
+    return out
+
+
+def native_sites(role, exefs, games_dirs=None):
+    """{build ID (32 hex digits): (((start, end), ...), why)} of a switchable mod's role that a profile's stubs carry, for the ExeFS's code modules (MOD_NATIVE above)"""
+    import importlib.util
+    ids = _module_ids(exefs)
+    out = {}
+    for n, p in enumerate(native_files(exefs, games_dirs)):
+        spec = importlib.util.spec_from_file_location(f'native_{n}', p)
+        if spec is None or spec.loader is None: continue
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        for bid, roles in getattr(mod, 'MOD_NATIVE', {}).items():
+            if bid in ids and role in roles: out[bid] = roles[role]
+    return out
+
+
+def _native_split(plan, modules, native, report, carried):
+    """plan's items without the records a profile's stubs carry (native: native_sites'), each such patch with a line; the modules some were taken from in carried"""
+    for mod in list(plan):
+        bid = modules[mod][1].build_id[:16].hex()
+        if bid not in native: continue
+        ranges, why = native[bid]
+        items = []
+        for it in plan[mod]:
+            keep = [r for r in it.records if not any(lo < r[0] - NSO_HEADER + len(r[1]) and r[0] - NSO_HEADER < hi for lo, hi in ranges)]
+            if len(keep) != len(it.records):
+                report.append(f'{mod}: {it.what}: {len(it.records) - len(keep)} of its {len(it.records)} records left out, carried by {why}')
+                if mod not in carried: carried.append(mod)
+            if keep: items.append(Item(it.what, keep, it.mod))
+        if items: plan[mod] = items
+        else: del plan[mod]
+
+
+def patch_exefs(exefs, dst, found, files=None, adapt=None, native=None, carried=None):
     """dst: a copy of the ExeFS folder with the code patches written into its modules (other files hard-linked, never written through). Returns the report lines,
     the names of the modules changed (none: dst is a plain copy) and the patches left out ([LeftOut], judge_patches; each has its [RED] line in the report, in its
-    place). A module whose patches kept write nothing once some are left out is not changed. files / adapt: as code_patches"""
+    place). A module whose patches kept write nothing once some are left out is not changed. files / adapt: as code_patches. native: native_sites' ranges, whose records
+    are left out before anything is judged; carried: a list given the modules some were taken from"""
     modules = nso_modules(exefs)
     notes: dict[int, tuple] = {}   # by the records adapt returned (a patch's, as its Item holds them): (the records adapt was given, its report lines)
     def noting(recs, what, rep, adapt=adapt):   # adapt's lines by patch: a patch left out whole loses its line, which would read as if its change were in
         assert adapt is not None
         n = len(rep); out = adapt(recs, what, rep); notes[id(out)] = (list(recs), rep[n:]); return out
     plan, report = code_patches(found, modules, files, noting if adapt else None)
+    if native: _native_split(plan, modules, native, report, carried if carried is not None else [])
     verdict = {mod: judge_patches(mod, modules[mod][1], items) for mod, items in plan.items()}
     for mod, items in plan.items():
         for it, v in zip(items, verdict[mod]):

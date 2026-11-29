@@ -13,12 +13,15 @@ enum AlbumFixtures {
     static func item(_ name: String, _ date: Date, _ kind: AlbumItem.Kind = .screenshot) -> AlbumItem {
         AlbumItem(url: URL(fileURLWithPath: "/tmp/album/\(name)"), kind: kind, place: .mac, date: date)
     }
-    static func png(_ u: URL, side: Int = 64) throws {
-        let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-        ctx.setFillColor(red: 1, green: 0.4, blue: 0.3, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+    static func png(_ u: URL, side: Int = 64) throws { try picture(u, side: side, type: .png) }
+    /// A picture as the game apps now save a screenshot (nvn_mtl.m capture_encode): HEIC at quality 0.9
+    static func heic(_ u: URL, width: Int = 192, height: Int = 108) throws { try picture(u, side: width, height: height, type: .heic) }
+    static func picture(_ u: URL, side: Int, height: Int? = nil, type: UTType) throws {
+        let ctx = CGContext(data: nil, width: side, height: height ?? side, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.setFillColor(red: 1, green: 0.4, blue: 0.3, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: side, height: height ?? side))
         try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let d = CGImageDestinationCreateWithURL(u as CFURL, UTType.png.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(d, ctx.makeImage()!, nil); _ = CGImageDestinationFinalize(d)
+        let d = CGImageDestinationCreateWithURL(u as CFURL, type.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(d, ctx.makeImage()!, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary); _ = CGImageDestinationFinalize(d)
     }
     /// A tiny H.264 movie: `seconds` long at 30 frames a second, 64 × 64
     static func movie(_ u: URL, seconds: Int = 2) async throws {
@@ -99,6 +102,15 @@ enum AlbumFixtures {
         #expect(AlbumThumbnails.key(for: shot) != k1, "another size on disk, same date: a new key")
         _ = await AlbumThumbnails.thumbnail(for: shot, kind: .screenshot, pixels: 32, folder: cache)
         #expect(try FileManager.default.contentsOfDirectory(atPath: cache.path).count == 2, "the replaced file got its own thumbnail")
+    }
+
+    @Test func heicThumbnail() async throws {   // a HEIC screenshot (the game apps' format now) gets its thumbnail as a PNG one does
+        let dir = AlbumFixtures.folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let shot = dir.appending(path: "Captures/2026-11-29 10.00.00.heic"), cache = dir.appending(path: "cache")
+        try AlbumFixtures.heic(shot)
+        let img = await AlbumThumbnails.thumbnail(for: shot, kind: .screenshot, pixels: 48, folder: cache)
+        #expect(img?.width == 48, "the long side fitted")
+        #expect(img.map { (27...28).contains($0.height) } == true, "the shape kept (ImageIO rounds HEIC's 27 to 28)")
     }
 
     @Test func memoryCacheCountsBytes() throws {   // the thumbnails in memory are bounded by their decoded size (about 64 MB), not only by their number

@@ -1,6 +1,7 @@
 // Real Metal readback: cached stream bindings survive helper overwrites, encoder/submit changes and pool replacement. The fragment table skips unchanged addresses the same way (g_ft_addr).
 // Byte-aligned streams preserve their bytes and GPU write ordering (Arkham Knight's Scaleform streams sit at addresses 2 mod 4).
 // A draw that reads past a stream's bound size reads zeros there, not the pool's next bytes (Super Mario Odyssey's 9-vertex draw from a 3-vertex stream).
+// A stream in no memory pool skips the draw, and with DM_NVN_DRAW_SKIP_LR its line names the pools around it (ds_note, pool_near_text).
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
 uint64_t g_t0_ns;
@@ -267,6 +268,15 @@ int main(void) { @autoreleasepool {
         S.attr[0].stream = 0;
         EXPECT("an unread stream in no pool is not", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, NULL));
         EXPECT("without the shader's inputs nothing is reported", (uint64_t)-1, (uint64_t)bind_vbufs(en, NULL, NULL, NULL));
+        // DM_NVN_DRAW_SKIP_LR (ds_note): off by default no line; on, one line with the pools around the address, at most DS_LINES
+        unsetenv("DM_NVN_DRAW_SKIP_LR"); g_ds_on = -1; g_ds_lines = 0; ds_note("a vertex stream's buffer", (uint64_t)outside);
+        EXPECT("a skipped draw's line: off by default", 0, g_ds_lines);
+        setenv("DM_NVN_DRAW_SKIP_LR", "1", 1); g_ds_on = -1;
+        for (int i = 0; i < DS_LINES + 4; i++) ds_note("a vertex stream's buffer", (uint64_t)outside);
+        EXPECT("a skipped draw's line: on, at most DS_LINES", DS_LINES, g_ds_lines);
+        { char pn[192]; pool_near_text((uint64_t)outside, pn, sizeof pn); printf("  pools near a skipped draw's buffer: %s\n", pn);
+          EXPECT("the pools around it named", 1, strstr(pn, " pools") && (strstr(pn, "nearest below") || strstr(pn, ", above "))); }
+        unsetenv("DM_NVN_DRAW_SKIP_LR"); g_ds_on = -1;
         enc_r_end(en); finish();
         S.vbuf[5] = (NVNbufferRange){0, 0}; S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0;
     }

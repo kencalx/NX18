@@ -1,6 +1,7 @@
 # Luigi's Mansion 3 (0100DCA0064A6000): the rewriter's patches of this game's own code. dm/tools/patch_nso.py loads every profile's patches.py; STUBS as described there
 # ("Registered patches", "Stubs"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
-from nso_asm import ADDI, ADRP, B, LDRX
+import struct
+from nso_asm import ADDI, ADRP, B, BL, LDRX
 
 # The Ghost Gallery crash (upstream NXNative 089c1e5b1, seedds with Eduard Rotaru; upstream issue #672): SIGSEGV / SIGBUS at main+0x4723a0 / +0x4723c8 (once +0x47241c in
 # normal play) on 1.4.0. Inside RenderManager::RenderFrame (main+0x464920 on 1.4.0) the pass over ECS component list 0x3cd (vtable 0x16babf0: screen-space glow / halo
@@ -88,7 +89,59 @@ def skeleton_guard(ctx, at):
     ctx.put(not_found, [B(not_found, skip)], 'billboard skeleton lookup (Ghost Gallery crash): skip the component when the bone hash is not found')
 
 
-STUBS = {'79e5950ffa85acf63e28c9aec051eac2': lambda ctx: skeleton_guard(ctx, at_140)}   # 1.4.0 (v327680) main
+# Worker core 1 waits on its light event (DM_LM3_WORKER_WAIT; NX18-X2.0 s1-ghidra-2026-11-29.md E3), 1.4.0 main only. The job system has three contexts ([main+0x1cea930] + 8:
+# their array); a worker whose context has byte +0x61 set waits on its light event when it finds no job (WaitLightEvent at main+0x7a91a0 in the worker loop main+0x7a9130), and
+# with +0x61 clear it polls with SleepThread(0) (main+0x7a91ac). nnMain sets +0x61 and registers the context in both signal lists for context 2 only (main+0xb5eef4..+0xb5ef40,
+# inline), so worker core 1 polls whenever it is idle: 220k-525k yields per 300 frames on the iPhone (lm3-r2, before the 11-21 yield parks), 'moved on' 0. The game's own setter
+# main+0x7a8e90 (w0 the context, w1 the flag) does the same for any context and is what it uses around its applets (it sets every context and restores each after: the web
+# page's restore loop at main+0xb5cd00). With the switch (a game switch at state +0x300 of the switch page) nnMain calls it for context 1 just after its context-2 block, before
+# the workers are created (from main+0xb5ef4c): mov w0,#1; mov w1,#1; bl main+0x7a8e90, then the add the site held. At that point x0 / x1 are written before they are read
+# (main+0xb5ef70, +0xb5ef78), the setter writes only x8-x11 and the flags (x8 is written by the site's own add, x9-x11 and the flags are not read before the blr at main+0xb5ef84),
+# and nnMain keeps x30 on its stack (it has called memset). x16 / x17 are the stub's scratch; the stack is not touched. Both paths into the site (the context-2 block and its
+# b.eq at main+0xb5ef04) go through the stub
+worker_build = '79e5950ffa85acf63e28c9aec051eac2'   # 1.4.0 (v327680) main
+sw_worker = 0x300   # switch page word: DM_LM3_WORKER_WAIT
+worker_site, worker_setter = 0xb5ef44, 0x7a8e90
+worker_context = ((0xb5eef4, 0xf9400668),   # ldr x8,[x19,#8]          the job system's context array
+                  (0xb5eef8, 0xf9400908),   # ldr x8,[x8,#0x10]         context 2
+                  (0xb5eefc, 0x39418509),   # ldrb w9,[x8,#0x61]        its event-wait flag
+                  (0xb5ef04, 0x54000200),   # b.eq main+0xb5ef44        already set: on at the site
+                  (0xb5ef48, 0x91004113),   # add x19,x8,#0x10          after the site
+                  (worker_setter + 0x8, 0xf9400509),    # ldr x9,[x8,#8]   the setter: the context array
+                  (worker_setter + 0xc, 0xf860d92a),    # ldr x10,[x9,w0,sxtw #3]
+                  (worker_setter + 0x10, 0x39418549),   # ldrb w9,[x10,#0x61]
+                  (worker_setter + 0x14, 0x1200002b),   # and w11,w1,#1
+                  (worker_setter + 0x20, 0x3901854b))   # strb w11,[x10,#0x61]
+add_x8_sp_110 = 0x910443e8
+
+
+def worker_wait(ctx):
+    ctx.site(worker_site, struct.pack('<I', add_x8_sp_110).hex())
+    if hasattr(ctx, 'orig_words'):
+        for at, w in worker_context:
+            got = ctx.orig_words(at, 1)[0]
+            assert got == w, f'main+{at:#x}: {got:08x}, not {w:08x} beside nnMain\'s job contexts / the event-wait setter'
+    start = ctx.here(); ctx.emit(ADRP(16, start, ctx.state))
+    ctx.emit(0xb9400211 | (sw_worker // 4) << 10)    # ldr w17,[x16,#0x300]   DM_LM3_WORKER_WAIT
+    ctx.emit(0x34000091)                             # cbz w17,+16            0: as shipped
+    ctx.emit(0x52800020)                             # mov w0,#1              context 1 (worker core 1)
+    ctx.emit(0x52800021)                             # mov w1,#1              event wait on
+    ctx.emit(BL(ctx.here(), worker_setter))          # bl main+0x7a8e90       the game's setter
+    ctx.emit(add_x8_sp_110)                          # add x8,sp,#0x110       the site's instruction
+    ctx.emit(B(ctx.here(), worker_site + 4))
+    ctx.put(worker_site, [B(worker_site, start)], f'nnMain: job context 1 waits on its light event when idle with DM_LM3_WORKER_WAIT (state +{sw_worker:#x}; 0 = it polls with SleepThread(0) as shipped)')
+
+
+def lm3_stubs(ctx):
+    skeleton_guard(ctx, at_140)
+    if not getattr(ctx, 'state', 0):   # no switch page: the worker wait is left out, a red line
+        print('[RED] worker core 1\'s event wait (DM_LM3_WORKER_WAIT): no switch page in this module; left out'); return
+    getattr(ctx, 'env', lambda *a: None)('DM_LM3_WORKER_WAIT', sw_worker, 1, 1, 1)   # on by default (the test policy: efficiency on); 0 = as shipped
+    worker_wait(ctx)
+
+
+lm3_stubs.switches = True   # its game switch needs a switch page (patch_nso.py SW_WANT): this main has no frame step
+STUBS = {worker_build: lm3_stubs}   # 1.4.0 (v327680) main
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md)
 BINDING = [
@@ -97,4 +150,8 @@ BINDING = [
             "upstream NXNative 089c1e5b1 places it by the function's fingerprint on 1.0.0 and 1.4.0",
      'blocked': 'NX 18 has no function-matched STUBS (upstream\'s MATCH_STUBS): a STUBS entry of the 1.4.0 main at upstream\'s offsets, its three sites\' words and the handle table\'s address asserted',
      'checked': "upstream's: 1.0.0 and 1.4.0 mains by disassembly, full rewrites and instruction replay of every path (2026-11-28); not on the game's files here"},
+    {'what': "worker core 1 waits on its light event when idle instead of polling with SleepThread(0) (DM_LM3_WORKER_WAIT)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "nnMain's job-context setup, at a fixed site of one build, calls the game's own event-wait setter for context 1 as it does for context 2 inline",
+     'kept': 'one build (1.4.0); convert to a function-matched site when an update appears',
+     'checked': "1.4.0 main: nnMain main+0xb5eef4..+0xb5ef84, the setter main+0x7a8e90, the worker loop main+0x7a9130 and the register use after the site by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten"},
 ]

@@ -20,6 +20,7 @@ static module_t test_modules[1];
 module_t *g_mod = test_modules;
 int g_nmod;
 static int writes;
+static const float M60 = 1000.0f / (1000.0f / 60 - 0.5f);   // a frame rate float at 60 with the margin (DM_FPSLOCK_MARGIN): 61.86 fps, the frame time less MS_MARGIN
 void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 4 || n == 8); writes++; }
 
 // adrp / add of a module offset into register r, at word i of the text (module offsets: the text at 0)
@@ -57,12 +58,13 @@ static void check(int which) {
     strcpy(g_mod[0].build_id, "94ceae325c205c4b9d6f7235552f28fd");
     setenv("DM_FPS_TARGET", which == 27 ? "0" : which == 26 ? "120" : which >= 25 ? "60" : which == 22 || which == 24 ? "60" : which >= 19 ? "120" : which == 1 || which == 10 || which == 18 ? "30" : which == 2 || which == 11 ? "0" : "60", 1);
     if (which == 20) test_fps_max = 60;
+    if (which == 31) setenv("DM_FPSLOCK_MARGIN", "0", 1); else unsetenv("DM_FPSLOCK_MARGIN");
     int32_t *unity = (int32_t *)(base + 0x4afc868);
     *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
-    if (which == 6) {
+    if (which == 6 || which == 31) {   // 31: DM_FPSLOCK_MARGIN=0
         strcpy(g_mod[0].build_id, "c9a3dd7702075ecd90101f4555389582");
         *(uintptr_t *)(base + 0x1295b3f0) = (uintptr_t)object;
         f = (float *)(object + 0x434); *f = 30;
@@ -182,8 +184,8 @@ static void check(int which) {
         munmap(base, len); return;
     }
     if (which == 21) {
-        assert(f[0] == 120 && f[1] == 120 && sync[0] == 1 && sync[1] == 1);
-        test_high = 60; dm_fps_lock_tick(); assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1);
+        assert(f[0] == 120 && f[1] == 120 && sync[0] == 1 && sync[1] == 1);   // no margin at 120
+        test_high = 60; dm_fps_lock_tick(); assert(f[0] == M60 && f[1] == M60 && sync[0] == 1 && sync[1] == 1);
         munmap(base, len); return;
     }
     if (which == 0) {
@@ -196,10 +198,13 @@ static void check(int which) {
     else if (which >= 2 && which <= 5) {
         assert(writes == 0);
         assert(*unity == (which == 4 ? -1 : which == 5 ? 0 : 30));
-    } else if (which == 6) {
-        assert(*f == 60 && writes == 1);
+    } else if (which == 6) {   // the 60 fps margin (61.86), none at 30
+        assert(*f == M60 && fabsf(*f - 61.86f) < 0.01f && writes == 1);
+        dm_fps_lock_tick(); assert(writes == 1);
         test_hold = "thermal state serious"; dm_fps_lock_tick(); assert(*f == 30 && writes == 2);   // RE Engine steps by the time that passed: 30 is the limit alone
-        test_hold = NULL; dm_fps_lock_tick(); assert(*f == 60 && writes == 3);
+        test_hold = NULL; dm_fps_lock_tick(); assert(*f == M60 && writes == 3);
+    } else if (which == 31) {   // DM_FPSLOCK_MARGIN=0: exactly 60, as before
+        assert(*f == 60 && writes == 1);
     } else if (which == 7) {   // Luigi's Mansion 3: the game's own 33.333 ms at the hold, as at a 30 target (no margin), and the 60 fps time with its margin after it
         assert(fabsf(*f - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 1);
         test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(fabsf(*f - 1000.0f / 30) < 0.001f && writes == 2);
@@ -207,9 +212,9 @@ static void check(int which) {
         test_hold = NULL; dm_fps_lock_tick(); assert(fabsf(*f - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 3);
     } else if (which == 8) {   // Unreal: the frame limit, the present interval and the dynamic resolution's budget (the target's frame time, less the 60 fps margin: ms_want)
         float *budget = (float *)(object + 32);
-        assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1 && fabsf(budget[0] - (1000.0f / 60 - 0.5f)) < 0.001f && budget[1] == budget[0] && writes == 6);
+        assert(f[0] == M60 && f[1] == M60 && sync[0] == 1 && sync[1] == 1 && fabsf(budget[0] - (1000.0f / 60 - 0.5f)) < 0.001f && budget[1] == budget[0] && writes == 6);
         test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(f[0] == 30 && f[1] == 30 && sync[0] == 2 && sync[1] == 2 && fabsf(budget[0] - 1000.0f / 30) < 0.001f && writes == 12);
-        test_hold = NULL; dm_fps_lock_tick(); assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1 && fabsf(budget[1] - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 18);
+        test_hold = NULL; dm_fps_lock_tick(); assert(f[0] == M60 && f[1] == M60 && sync[0] == 1 && sync[1] == 1 && fabsf(budget[1] - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 18);
     }
     else if (which == 9) {
         assert(sync[0] == 1 && sync[1] == 1 && writes == 2);
@@ -254,7 +259,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 31; i++) {
+    for (int i = 0; i < 32; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

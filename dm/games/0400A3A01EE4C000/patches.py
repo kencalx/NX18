@@ -47,11 +47,12 @@ def barrier_cut(ctx):
         ctx.put(site, [B(site, start)], f'KTGL entry barrier: ORDER_FRAGMENTS only with DM_POKOPIA_BARRIER_CUT (state +{sw_barrier:#x}; 0 = ORDER_PRIMITIVES | ORDER_FRAGMENTS as shipped)')
 
 
-# The allocator's retries, logged (Ghidra study 2026-11-28, 2; DM_POKOPIA_ALLOC_RETRY_LOG, on unless 0): six allocator front-ends (main+0x13c240 .. +0x13c600) take a lock, call
-# the allocator and, when it gives null, sleep 1 ms (SleepThread(1,000,000 ns): mov / movk w0, bl main+0x2746010) and retry, up to 5,000 times, so a full heap shows as a freeze of
-# up to 5 s with nothing in the log. An observation gate on each sleep's mov w0,#0x4240 (number 28 = OBS_ALLOC_RETRY in dm/host/dm.h, hle_gamelog.c; the function / 16 and the
-# retry count's register in its upper bits) logs the first 8 retries. It runs only after a null allocation, so it costs nothing otherwise. The rest of each sleep and the
-# counter's add are checked against the file's text with the barrier stubs (pk_stubs)
+# The allocator's retries, a red line (Ghidra study 2026-11-28, 2; now the profile's alloc_retry_lr, hle_thread.c alloc_retry_note, DM_ALLOC_RETRY_LOG, on unless 0): six allocator
+# front-ends (main+0x13c240 .. +0x13c600) take a lock, call the allocator and, when it gives null, sleep 1 ms (SleepThread(1,000,000 ns): mov / movk w0, bl main+0x2746010) and
+# retry, up to 5,000 times, so a full heap shows as a freeze of up to 5 s with nothing in the log. game.tsv's alloc_retry_lr names each sleep by its return address (the bl's + 4),
+# and the host's SleepThread makes such a sleep a red line at most once a second. Observation gates on each sleep's mov (OBS_ALLOC_RETRY, 2026-11-28) did this first; the profile
+# key is the same for every game and costs no code. Each sleep's words and its counter's add are still checked against the file's text with the barrier stubs (pk_stubs), so the
+# return addresses the profile names are the retries' (test_sf_pokopia_switches.py checks the two lists agree)
 alloc_retries = (   # (the function, the sleep's mov w0,#0x4240, the retry count's register)
     (0x13c240, 0x13c2bc, 23), (0x13c300, 0x13c37c, 23), (0x13c3c0, 0x13c440, 24), (0x13c480, 0x13c500, 24), (0x13c540, 0x13c5c0, 24), (0x13c600, 0x13c684, 25))
 sleep_plt = 0x2746010   # nn::os::SleepThread's PLT stub
@@ -63,10 +64,6 @@ def alloc_retry_words(ctx):
         mov, movk, bl, add = ctx.orig_words(at, 4)
         want = (0x52884800, 0x72a001e0, 0x94000000 | ((sleep_plt - (at + 8)) >> 2 & 0x3ffffff), 0x11000400 | reg << 5 | reg)   # mov w0,#0x4240; movk w0,#0xf,lsl#16; bl SleepThread; add wN,wN,#1
         assert (mov, movk, bl, add) == want, f'main+{at:#x}: {mov:08x} {movk:08x} {bl:08x} {add:08x}, not the 1 ms retry sleep of main+{fn:#x} counting in w{reg}'
-
-
-OBS = {pk_main: [(at, 28 | ((fn >> 4) << 5 | reg) << 8, '52884800', f"allocator main+{fn:#x}: its 1 ms retry sleep after a null allocation (retry count w{reg}); logged with DM_POKOPIA_ALLOC_RETRY_LOG, mov w0,#0x4240 runs after the callback")
-                 for fn, at, reg in alloc_retries]}
 
 
 def pk_stubs(ctx):
@@ -81,10 +78,10 @@ pk_stubs.switches = True   # its game switch needs a switch page (patch_nso.py S
 STUBS = {pk_main: pk_stubs}   # v655360 main
 
 BINDING = [
-    {'what': "the allocator front-ends' 1 ms retries after a null allocation, logged (DM_POKOPIA_ALLOC_RETRY_LOG)", 'now': 'build', 'goal': 'game', 'purpose': 'memory',
-     'why': "observation gates on six retry sleeps of the game's allocator front-ends, at fixed sites of one build",
+    {'what': "the allocator front-ends' 1 ms retries after a null allocation, a red line (alloc_retry_lr, DM_ALLOC_RETRY_LOG)", 'now': 'build', 'goal': 'game', 'purpose': 'memory',
+     'why': "the return addresses of six retry sleeps of the game's allocator front-ends in one build, which the profile key names; their words are checked when the main is rewritten",
      'kept': 'a diagnostic on one build (v655360)',
-     'checked': "v655360 main: the six front-ends main+0x13c240..+0x13c600, each sleep's words and its counter by disassembly of main.elf (radare2 / llvm-objdump, 2026-11-28); the real main rewritten"},
+     'checked': "v655360 main: the six front-ends main+0x13c240..+0x13c600, each sleep's words and its counter by disassembly of main.elf (radare2 / llvm-objdump, 2026-11-28); the real main rewritten (2026-11-29)"},
     {'what': "KTGL's two draw-time entry barriers ordering fragments only (DM_POKOPIA_BARRIER_CUT, off by default)", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'why': "two mov w1,#3 before nvnCommandBufferBarrier in the engine's draw-state flush, at fixed sites of one build; other KTGL games may share the flush (Age of Calamity, Three Houses)",
      'kept': 'off until a Mac A/B (DM_NVN_BARRIER=ab with draw_barriers game) and a picture check; one build (v655360)',

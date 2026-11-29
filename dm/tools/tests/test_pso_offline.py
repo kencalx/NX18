@@ -1490,42 +1490,50 @@ class Build(unittest.TestCase):
 class IpaFallback(unittest.TestCase):
     """build_ipa.sh's own archive step with a pso_offline.py that fails: a [RED] line, no archive folder, and the build goes on (an optimization: the device builds the bases)"""
 
-    def step(self, python):
+    def step(self, python, dsfx=''):   # dsfx: the device's folder suffix (devices.py), empty for the iPhone build
         lines = (REPO / 'dm/ios/tools/build_ipa.sh').read_text().splitlines()
         i = next(n for n, ln in enumerate(lines) if ln.startswith('if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ]'))
         j = next(n for n, ln in enumerate(lines) if n > i and ln.startswith('else [ "$GFXAPI" != nvn ]'))
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / 'bin').mkdir(); stub = Path(d) / 'bin/python3'; stub.write_text('#!/bin/sh\n' + python); stub.chmod(0o755)
             (Path(d) / 'shader_pairs.tsv').write_text('v\tf\n')
-            env = dict(os.environ, PATH=f'{d}/bin:{os.environ["PATH"]}', W=d, GD=d, GAME='G', DM='dm', MSL_IOS='m', V='0', GPUS='g18p', GFXAPI='nvn')
-            script = 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*"; }\nDM_PSO_IOS_MIN=\n' + '\n'.join(lines[i:j]) + '\nfi\necho "PSO=[$PSO]"\n[ -d "$W/build/ios/pso/bundle" ] && echo folder\necho went on\n'
+            env = dict(os.environ, PATH=f'{d}/bin:{os.environ["PATH"]}', W=d, GD=d, GAME='G', DM='dm', MSL_IOS='m', V='0', GPUS='g18p', GFXAPI='nvn', DSFX=dsfx)
+            script = 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*"; }\nDM_PSO_IOS_MIN=\n' + '\n'.join(lines[i:j]) + f'\nfi\necho "PSO=[$PSO]"\n[ -d "$W/build/ios/pso/bundle{dsfx}" ] && echo folder\necho went on\n'
             return subprocess.run(['bash', '-c', 'set -u\n' + script], env=env, capture_output=True, text=True).stdout
 
     def test_failed_archive_is_a_warning(self):
         out = self.step('mkdir -p "$W/build/ios/pso/bundle"; echo half; exit 1\n')
         self.assertIn('[RED] pipeline archive: pso_offline.py failed', out); self.assertIn('PSO=[]', out); self.assertNotIn('folder', out); self.assertIn('went on', out)
         self.assertNotIn('FAIL', out)
+        out = self.step('mkdir -p "$W/build/ios/pso/bundle-ipad"; echo half; exit 1\n', dsfx='-ipad')
+        self.assertIn('[RED] pipeline archive: pso_offline.py failed', out); self.assertIn('PSO=[]', out); self.assertNotIn('folder', out); self.assertIn('went on', out)
 
     def test_made_archive_goes_into_the_app(self):
         out = self.step('mkdir -p "$W/build/ios/pso/bundle"; exit 0\n')
         self.assertNotIn('[RED]', out); self.assertIn('/build/ios/pso/bundle]', out); self.assertIn('folder', out)
+        out = self.step('mkdir -p "$W/build/ios/pso/bundle-ipad"; exit 0\n', dsfx='-ipad')   # the iPad build: its own folder, the iPhone's left as it is
+        self.assertNotIn('[RED]', out); self.assertIn('/build/ios/pso/bundle-ipad]', out); self.assertIn('folder', out)
 
 
 class Default(unittest.TestCase):
     """Which games get an archive without DM_PSO_GPUS: build_ipa.sh's own lines, run with game.py's default form, so every profile gets one (every NVN game reads it: every
     pipeline is built through MTL4Compiler, and a profile's retired pso_mtl4 changes nothing) — g19p by default, the profile key pso_gpu's architectures when it names them (joined
-    with commas) and g19p on a key the shell guard does not take — and an explicit DM_PSO_GPUS wins, also when empty"""
+    with commas) and g19p on a key the shell guard does not take — and an explicit DM_PSO_GPUS wins, also when empty. That is the iPhone build (DM_DEVICE=iphone, the default);
+    the iPad build (DM_DEVICE=ipad) takes the iPad GPUs (devices.py) unless DM_PSO_GPUS names others"""
 
     def lines(self):
         lines = (REPO / 'dm/ios/tools/build_ipa.sh').read_text().splitlines()
         i = next(n for n, ln in enumerate(lines) if ln.startswith('PSO=; PG='))
-        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(lines[i:i + 4])   # the pso_gpu read, the key's shell guard and the GPUS chain
+        j = next(n for n, ln in enumerate(lines) if n > i and ln.startswith('if [ -n "${DM_PSO_GPUS+set}" ]; then GPUS='))
+        dev = [ln for ln in lines if ln.startswith(('DM_DEVICE=', 'dev() {', 'DSFX=$(dev suffix)'))]   # the device (DM_DEVICE, devices.py) the GPU choice reads
+        self.assertEqual(len(dev), 3)
+        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(dev + lines[i:j + 1])   # the pso_gpu read, the key's shell guard, the iPad's GPUs and the GPUS chain
 
     def gpus(self, profile, **env):
         with tempfile.TemporaryDirectory() as d:
             for k, v in profile.items(): Path(d, k).mkdir(); Path(d, k, 'game.tsv').write_text(v)
-            e = {k: v for k, v in os.environ.items() if k != 'DM_PSO_GPUS'}
-            e.update(env, DM=str(REPO / 'dm'), DM_GAMES_DIR=d, GD=d)
+            e = {k: v for k, v in os.environ.items() if k not in ('DM_PSO_GPUS', 'DM_DEVICE')}
+            e.update(env, DM=str(REPO / 'dm'), IOS_SOURCE=str(REPO / 'dm/ios'), DM_GAMES_DIR=d, GD=d)
             return {gid: (r.stdout, r.stderr) for gid, r in
                     ((gid, subprocess.run(['bash', '-c', self.lines() + '\necho "$GPUS"'], env=dict(e, GAME=gid),
                                           capture_output=True, text=True)) for gid in profile)}
@@ -1548,23 +1556,34 @@ class Default(unittest.TestCase):
         self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_PSO_GPUS='g17p').items()}, {k: 'g17p' for k in games})
         self.assertEqual(self.gpus(games, DM_PSO_GPUS='none')['0100000000F0F002'][0].strip(), 'none')
         self.assertEqual(self.gpus(games, DM_PSO_GPUS='')['0100000000F0F000'][0].strip(), '')
+        self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_DEVICE='iphone').items()},
+                         {k: p[0].strip() for k, p in r.items()})   # DM_DEVICE=iphone is the default
+        ipad = 'g15g,g16g,g17g,g19p'   # the iPad build: the iPad GPUs (devices.py) whatever the profile's pso_gpu, which names the iPhone's
+        self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_DEVICE='ipad').items()}, {k: ipad for k in games})
+        self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_DEVICE='ipad', DM_PSO_GPUS='g16g').items()}, {k: 'g16g' for k in games})   # --gpu narrows it (Beam)
+        self.assertEqual(self.gpus(games, DM_DEVICE='ipad', DM_PSO_GPUS='none')['0100000000F0F003'][0].strip(), 'none')
 
     def test_nsp_defaults_follow_the_same_profile_gate(self):
         # Run the NSP script's actual choice block without extracting or building a game.
         script = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
-        start = script.index("    gpus = (args.gpu or PSO_GPUS).strip()")
+        start = script.index("    gpus = ipa_gpus(args, device)")
         end = script.index("    ipa_env['DM_PSO_GPUS'] = gpus", start)
         block = '\n'.join(line[4:] for line in script[start:end].splitlines())
-        block = script[script.index('def ios_gpus('):script.index('def ios_wants_pulling(')] + block   # the choice itself, which the shader step shares
+        block = script[script.index('def ios_gpus('):script.index('def ios_wants_pulling(')] + block   # the choice itself (ios_gpus, which the shader step shares, and ipa_gpus)
+        spec = importlib.util.spec_from_file_location('devices', REPO / 'dm/ios/tools/devices.py')
+        assert spec is not None and spec.loader is not None
+        devices = importlib.util.module_from_spec(spec); spec.loader.exec_module(devices)
         for p4, pg, expected in [('on', '', 'g19p'), (None, '', 'g19p'), ('on', 'g18p   applegpu_g19p', 'g18p,applegpu_g19p'),
                                  ('off', '', 'g19p'), ('off', 'g18p', 'g18p')]:   # None: the profile has no pso_mtl4 row; off: retired, ignored
             for explicit, setting in [('', ''), ('g17p', ''), ('none', ''), ('', 'g16p')]:
-                with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting):
-                    scope = {'args': types.SimpleNamespace(gpu=explicit), 'PSO_GPUS': setting,
-                             'g': types.SimpleNamespace(get={k: v for k, v in {'pso_mtl4': p4, 'pso_gpu': pg}.items() if v is not None}.get),
-                             're': re, 'BuildError': RuntimeError}
-                    exec(block, scope)
-                    self.assertEqual(scope['gpus'], explicit or setting or expected)
+                for device in ('iphone', 'ipad'):
+                    with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting, device=device):
+                        scope = {'args': types.SimpleNamespace(gpu=explicit), 'PSO_GPUS': setting, 'device': device, 'devices': devices,
+                                 'g': types.SimpleNamespace(get={k: v for k, v in {'pso_mtl4': p4, 'pso_gpu': pg}.items() if v is not None}.get),
+                                 're': re, 'BuildError': RuntimeError}
+                        exec(block, scope)
+                        # the iPhone: --gpu, else PSO_GPUS, else the profile's; the iPad: --gpu, else its own GPUs (PSO_GPUS and pso_gpu are the iPhone's)
+                        self.assertEqual(scope['gpus'], explicit or setting or expected if device == 'iphone' else explicit or 'g15g,g16g,g17g,g19p')
 
 
 class LibraryDigestMemo(unittest.TestCase):   # library_digest reads each library once per run; a rewritten library is read again

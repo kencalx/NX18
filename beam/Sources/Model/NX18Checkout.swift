@@ -71,7 +71,18 @@ final class ModuleProbe: @unchecked Sendable {
 
 /// What to build and how: the options Beam passes (beam-design §4.2). Never --allow-other-metal, --env-file or the SteamGridDB key.
 struct BuildRequest: Sendable, Equatable {
-    enum Target: String, Sendable, CaseIterable, Codable { case iPhone, mac }
+    /// iPhone: the A20 build (the iPhone 18 on, the iPhone Duo, the iPad mini 8); iPad: the build for iPads with an M3 or later (--device ipad, dm/ios/tools/devices.py), which the
+    /// iPhone build cannot run on; mac: the Mac app
+    enum Target: String, Sendable, CaseIterable, Codable {
+        case iPhone, mac, iPad
+        var isIOS: Bool { self != .mac }
+        /// The player's words for what the build is for
+        var shown: String { switch self { case .iPhone: "iPhone"; case .iPad: "iPad"; case .mac: "Mac" } }
+        /// The folders the iPad build keeps apart from the iPhone build's in the game's build folder (devices.py suffix: xcode-ipad, xcode-derived-data-ipad)
+        var folderSuffix: String { self == .iPad ? "-ipad" : "" }
+        /// The build an install on this device takes: an iPad gets the iPad build, an iPhone the iPhone build (the A20 iPad mini 8 runs both; it takes the iPad one)
+        static func forDevice(_ d: DeviceInfo) -> Target { d.isIPad ? .iPad : .iPhone }
+    }
     var source: URL              // the game: a folder of NSPs or a dump, a .nup or a .nx
     var target: Target
     var keys: URL?               // prod.keys, for NSPs (IdentifyEvent.needsKeys)
@@ -86,6 +97,7 @@ struct BuildRequest: Sendable, Equatable {
     var artFocus: ArtFocus?      // --art-focus: the player's framing of the key art (the app starts with it; a framing made in the app comes first)
     var appName: String?         // --app-name: the player's name for the game (Rename)
     var profileSeed: URL?        // --profile-seed: the player's Profile (ProfileSetup.seed) in the IPA for other tools (Route B); the Xcode route takes it at xcodebuild, a Mac app reads the Mac's own
+    var gpu: String?             // --gpu, the iPad build only: the pipeline archive for one iPad's GPU (an install on a known iPad, IPadGPU); nil: the build's full list
     var xcode: XcodePrep?        // --prepare-xcode: an Xcode project to sign with the player's account (iPhone install, beam-design §3.4 Route A)
     struct XcodePrep: Sendable, Equatable { var bundleID: String; var teamID: String; var workspace: URL }
 
@@ -104,6 +116,8 @@ struct BuildRequest: Sendable, Equatable {
         var a = [script.path, source.path, "--progress", "json", "--work-dir", workDir.path]
         if let keys { a += ["-k", keys.path] }
         if target == .mac { a += ["--platform", "mac-app"] }
+        if target == .iPad { a += ["--device", "ipad"] }   // the iPhone build passes nothing: the script's default, as NX Play's builds
+        if target == .iPad, let gpu { a += ["--gpu", gpu] }   // one iPad's archive; without it the iPad build's full list (devices.py)
         if let package { a += ["--package", package] }
         if let titleId { a += ["--title-id", titleId] }
         if noMods { a.append("--no-mods") } else if let mods { a += ["--mods", mods.path] }
@@ -114,7 +128,7 @@ struct BuildRequest: Sendable, Equatable {
         if let artFocus { a += ["--art-focus", artFocus.text] }
         if let appName { a += ["--app-name", appName] }
         if let output { a += ["-o", output.path] }
-        if let profileSeed, target == .iPhone, xcode == nil { a += ["--profile-seed", profileSeed.path] }
+        if let profileSeed, target.isIOS, xcode == nil { a += ["--profile-seed", profileSeed.path] }
         if let x = xcode {   // the workspace in the build folder, never NxNative.xcworkspace beside the player's game folder
             a += ["--prepare-xcode", "--keep-extracted", "--bundle-id", x.bundleID, "--team-id", x.teamID, "--xcode-workspace", x.workspace.path]
         }
