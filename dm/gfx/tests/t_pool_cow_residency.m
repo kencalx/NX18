@@ -113,10 +113,15 @@ int main(void) { @autoreleasepool {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "initial pool table submission completed");
     CHECK(entry(b0, 10) != dummy(b0) && entry(b0, 11) == dummy(b0), "b0 holds t10 and dummy for unread t11");
 
-    read_mark(11);
     uint64_t pgen0 = g_psnap_gen;
     mtl_sub_begin();
+    // DM_NVN_POOL_MARK_SKIP (pm_warm): a first read of a texture not made yet keeps the marks in the next PM_WARM_FRAMES frames; a scan with no such read (t10 is made) keeps none
+    g_pm_on_until = 0;
     os_unfair_lock_lock(&g_rmu); pool_seen_scan(); os_unfair_lock_unlock(&g_rmu);
+    CHECK(g_pm_on_until == 0, "a scan without a read of a texture not made yet keeps no frames' marks (negative control)");
+    read_mark(11); g_seen_sub = ~0ull;   // the same submission scans again
+    os_unfair_lock_lock(&g_rmu); pool_seen_scan(); os_unfair_lock_unlock(&g_rmu);
+    CHECK(g_pm_on_until == atomic_load(&g_cur_frame) + PM_WARM_FRAMES, "the scan that makes t11, read before it was made, keeps the marks PM_WARM_FRAMES frames");
     id<MTLBuffer> b1 = snap2d()->buf;
     CHECK(b1 != b0 && g_psnap_gen > pgen0, "pool_seen_scan forks the live table buffer and bumps g_psnap_gen");
     CHECK(entry(b0, 11) == dummy(b0), "in-flight buffer b0 is not mutated in place");

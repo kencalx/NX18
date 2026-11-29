@@ -453,9 +453,9 @@ bool dm_touch_in_frame(void) { return g_root.touchDrawn; }   // the present draw
 
 // The in-game menu's picks go into the environment under one lock (dm_setting_env, from GameMenu.swift), and a host thread that reads one of those variables while the game runs
 // copies it under the same lock (front_env_copy, front.h): Darwin's setenv rewrites a value string it allocated in place, or reallocates it, under a pointer getenv handed another
-// thread before. Of the variables the menu sets, only DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN, DM_POST_AA, DM_LOW_POWER_CAP and DM_PRESET are read so (nvn_mtl.m fx_mode, sharp_mode and aa_mode, on the
+// thread before. Of the variables the menu sets, only DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN, DM_POST_AA, DM_LOW_POWER_CAP, DM_FRAMEGEN and DM_PRESET are read so (nvn_mtl.m fx_mode, sharp_mode and aa_mode, on the
 // present thread, at its first present; startGame also reads DM_PRESENT_UPSCALE on the main thread, for the drawable; hle_nvn.c thermal_capped, at its first sample; nvn_framegen.inc
-// fg_power_why, once a second on the display link's and the present thread while frame generation is on: the preset, which GameMenu.swift gameMenuPresetEnv sets, not a row). The others are read on the main thread, which picks run on: DM_PICTURE_FIT,
+// fg_power_why, once a second on the display link's and the present thread while frame generation is on: the preset, which GameMenu.swift gameMenuPresetEnv sets, not a row, and the Frame generation row). The others are read on the main thread, which picks run on: DM_PICTURE_FIT,
 // DM_SHOW_FPS and DM_RUMBLE in startGame, DM_TOUCH_* in the gamepad's init, both before the menu exists; DM_OPMODE once, by hle_oe.c dm_opmode, which caches it, and the menu's own opening calls it (dm_pad_layout_offered) before a pick can be made. A host thread that comes to read one of them while
 // the game runs takes it through front_env_copy, or is handed the pick by dm_setting_live below, as the present thread is (mtl_present_upscale_set, mtl_present_sharpen_set,
 // mtl_present_aa_set)
@@ -504,6 +504,9 @@ bool dm_setting_live(const char *env, const char *value) {
     }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     if (!strcmp(env, "DM_LOW_POWER_CAP")) { if (value) dm_low_power_cap_set(atoi(value) != 0); return true; }   // the 30 fps hold in Low Power Mode (hle_nvn.c thermal_capped), at its next sample
+    // Frame generation: off steps aside within a second (nvn_framegen.inc fg_power_why reads DM_FRAMEGEN with the preset, under this lock); on comes back as fast if it started on,
+    // else waits for the next start, as its status line says (dm_setting_why)
+    if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }
     return false;
 }
 // A live setting whose value the front end holds while the game runs, so the in-game menu shows its row disabled, with dm_setting_why's reason as its subtitle (GameMenu.swift),
@@ -527,6 +530,10 @@ const char *dm_setting_why(const char *env) {
     if (!strcmp(env, "DM_TOUCH_SIZE") || !strcmp(env, "DM_TOUCH_OPACITY") || !strcmp(env, "DM_TOUCH_HAPTICS")) {
         if (!dm_gamepad_touch_hidden()) return NULL;
         return !strcmp(env, "DM_TOUCH_SIZE") ? "Only sizes the menu button now" : "Touch controls are hidden";   // the menu button and the counter still follow the size
+    }
+    if (!strcmp(env, "DM_FRAMEGEN")) {   // its status from the host's last second of frames (nvn_framegen.inc mtl_framegen_why), or that the pick waits for the next start
+        char v[4]; int want = front_env_copy("DM_FRAMEGEN", v, sizeof v) && !strcmp(v, "1");
+        return front_setting_framegen_why(mtl_framegen_why(), want, UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? "iPad" : "phone");
     }
     return front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 1);   // Upscaling, Sharpening, Anti-aliasing (front_setting.h, shared with the Mac)
 }

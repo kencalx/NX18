@@ -100,10 +100,10 @@ def clone(src, dst):   # APFS copy-on-write, else a plain copy; the clonefile ca
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     dmsh_mtlcache.clone(src, dst)
 
-def atomic_json(path, value):
+def atomic_json(path, value):   # compact: the reflections ship in the app, and every reader parses them (indent=1 was a fifth of their size: 97 MB -> 78 MB in Super Mario Odyssey's library)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + '.tmp-' + str(os.getpid()) + '-' + str(threading.get_ident())
-    with open(tmp, 'w') as f: json.dump(value, f, ensure_ascii=False, indent=1)
+    with open(tmp, 'w') as f: json.dump(value, f, ensure_ascii=False, separators=(',', ':'))
     os.replace(tmp, path)
 
 def source_without_rule_bodies():   # this file's code form (dmsh_chain.code_form): no comments, docstrings or formatting, and the rule functions' bodies blanked
@@ -259,7 +259,7 @@ def publish_cache(key, digest, rule_fp, code_fp):
                     value = json.load(open(src))
                     for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'chain_metal_cut'):
                         value.pop(field, None)   # fin regenerates the side libraries and records how the base was built for each target
-                    STORE.put(f'{root}/{label}/{name}', json.dumps(value, ensure_ascii=False, indent=1).encode())
+                    STORE.put(f'{root}/{label}/{name}', json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode())   # as atomic_json writes it: a hit restores the bytes a build writes
                 else: STORE.put_file(f'{root}/{label}/{name}', src)
         STORE.put(cache_meta_path(key), json.dumps({'digest': digest, 'rule_fp': rule_fp, 'code_fp': code_fp}).encode())
 
@@ -909,9 +909,14 @@ def finish(key, w, j, c1):
         open(msl, 'w').write(full)
     fu = dmsh_entry.fs_uint(src) if j['stage'] == 'ps' else None   # the typed-output entry point (see fs_uint); the analysis below uses the source with only main0
     fd = dmsh_entry.fs_dual(src) if j['stage'] == 'ps' and key in DUAL_WANT else None   # the dual-source entry point (see fs_dual), from the source with only main0
-    shared = dmsh_side.shared_body(src) if fu or fd else None   # they call main0's body; fs_uint and fs_dual give none for a main0 whose shape it does not know
-    if shared: plain = src; open(msl, 'w').write(shared + (fu or '') + (fd or ''))
-    else: fu = fd = None
+    early = j['stage'] == 'ps' and dmsh_reflect.pool_early_variant(src)   # main0_early: main0 with early fragment tests, for the draws whose state allows them (pool_early_variant)
+    shared = dmsh_side.shared_body(src) if fu or fd or early else None   # they call main0's body; fs_uint and fs_dual give none for a main0 whose shape it does not know
+    fe = ''
+    if shared and early:
+        e = dmsh_side.entry(src, 'main0')
+        if e and not e['attr'].strip(): fe = dmsh_side.calling({**e, 'attr': '[[early_fragment_tests]] '}, 'main0_early', e['ret'], 'return out;')
+    if shared and (fu or fd or fe): plain = src; open(msl, 'w').write(shared + (fu or '') + (fd or '') + fe)
+    else: fu = fd = None; fe = ''
     try: binds = dmsh_reflect.reflect(key, mesh['kind'] if mesh else j['stage'], src, res)   # before the compile: a pixel shader's readable-tile version needs its texture slots (ps_libraries)
     except ValueError as e: return 'reflection failed', str(e)[:160], None
     lost = []
@@ -923,9 +928,9 @@ def finish(key, w, j, c1):
         return {}, set()
     try: side, cut_targets = compile_targets()
     except subprocess.CalledProcessError as e:
-        if not lay and not fu and not fd: return 'metal failed', str(e)[:160], None
-        lost = [name for name, extra in (('layer', lay), ('integer output', fu), ('dual source', fd)) if extra]   # kept in the reflection, as a cache hit compiles nothing: every build reports it (shader_regressions.report_losses)
-        open(msl, 'w').write(plain); lay = fu = fd = None   # the layer, typed-output and dual-source entry points are extras: a library that does not build with them is built without
+        if not lay and not fu and not fd and not fe: return 'metal failed', str(e)[:160], None
+        lost = [name for name, extra in (('layer', lay), ('integer output', fu), ('dual source', fd), ('pool early depth', fe)) if extra]   # kept in the reflection, as a cache hit compiles nothing: every build reports it (shader_regressions.report_losses)
+        open(msl, 'w').write(plain); lay = fu = fd = None; fe = ''   # the layer, typed-output, dual-source and early-test entry points are extras: a library that does not build with them is built without
         try: side, cut_targets = compile_targets()
         except subprocess.CalledProcessError as e: return 'metal failed', str(e)[:160], None
     clone(msl, os.path.join(out, key + '_b.metal'))
@@ -940,7 +945,7 @@ def finish(key, w, j, c1):
             **({'layer_out': True} if j['stage'] == 'vs' and dmsh_entry.layer_out(src) else {}),   # main0 writes the layer (see layer_out)
             **({'entry_discard': 'main0_discard'} if discard else {}),
             **({'entry_tf': 'main0_tf', 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if j.get('tf') else {}),
-            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'blend_zero': True} if blend0 else {}), **({'entries_lost': lost} if lost else {}),
+            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'entry_early': 'main0_early'} if fe else {}), **({'blend_zero': True} if blend0 else {}), **({'entries_lost': lost} if lost else {}),
             **({'first_store': [{'reg': next(b['reg'] for b in binds if b['msl_name'] == n), 'word': w, 'value': v} for n, w, v in first]} if first else {}),
             **({'tg_spill': spill} if spill else {}),
             **({'loop_sites': loop_sites} if j['stage'] == 'cs' and loop_sites else {}),

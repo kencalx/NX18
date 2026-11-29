@@ -460,8 +460,8 @@ private let cheatLabel: Int32 = 1, cheatPairOff: Int32 = 16, cheatOnce: Int32 = 
 //   LauncherModel.shown), not the saved choice, which stays as it is;
 // - a launcher rule that greys the choice made (LauncherModel.optionInactive: MetalFX under a Stretch that changes the picture's shape, or on a device without the scaler), as
 //   the settings screen's note says it, at once after the pick that brought it (Picture set to Stretch here), before the next present can tell;
-// - the running game's own state (front_ios.m dm_setting_why: MetalFX not upscaling a stretched picture, the touch controls hidden by a controller), read each time the menu
-//   opens, as it is built then;
+// - the running game's own state (front_ios.m dm_setting_why: MetalFX not upscaling a stretched picture, the touch controls hidden by a controller, Frame generation's status
+//   from the host's last second of frames, "Paused: the phone is warm"), read each time the menu opens, as it is built then;
 // - a launcher rule about the choice made or the device (LauncherModel.reason: Rumble needs a controller on this device), unless the running game says the choice works right
 //   now (front_ios.m dm_setting_working: MetalFX upscaled at the last present, where the launcher's hint can only say it may not under Ultrawide).
 // An option a rule greys (MetalFX on a device without the scaler, or under Stretch) cannot be picked, with its reason under it; the others stay selectable. The option chosen
@@ -474,9 +474,12 @@ private let cheatLabel: Int32 = 1, cheatPairOff: Int32 = 16, cheatOnce: Int32 = 
     let greyed: String? = held ? (live ?? "") : m.inactiveWhy(s)
     let ruled = m.optionInactive(s, now)   // the choice made does nothing while the rule holds (MetalFX with Stretch)
     let why = greyed ?? ruled ?? live ?? (dm_setting_working(s.env) ? nil : m.reason(s)?.why)
-    let note = why.flatMap { $0.isEmpty ? nil : $0 }
+    // A toggle that is off shows its caution (settings.tsv caution: Frame generation not tested on this game yet) where nothing else is said, so it is read before turning it on
+    let note = why.flatMap { $0.isEmpty ? nil : $0 } ?? (s.kind == "toggle" && now != s.onValue ? s.caution : nil)
     let locked = fixed || greyed != nil
-    func pick(_ v: String) { if m.choose(s, v) { dm_setting_env(s.env, v); if s.preset != nil { gameMenuPresetEnv(m) } }; _ = dm_setting_live(s.env, v) }   // saved, into the environment (under front_ios.m's lock), then applied; a preset row's change can change the preset
+    // Saved, into the environment (under front_ios.m's lock), then applied; a preset row's change can change the preset. Frame generation's too: DM_PRESET is for it alone
+    // (LauncherModel.framegenOn), so turned on again in game it gets the preset the values are now
+    func pick(_ v: String) { if m.choose(s, v) { dm_setting_env(s.env, v); if s.preset != nil || s.env == "DM_FRAMEGEN" { gameMenuPresetEnv(m) } }; _ = dm_setting_live(s.env, v) }
     if s.kind == "toggle" {
         let next = now == s.onValue ? s.offValue : s.onValue
         return GameMenuItem(id: "row:\(s.env)", title: s.label, subtitle: fixed ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : note,

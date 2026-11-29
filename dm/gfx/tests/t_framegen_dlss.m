@@ -9,7 +9,10 @@
 // NSProcessInfo; a rung of the heat ladder, hle_nvn.c's, through its restore wait), the 30 Hz link before any capture and in variable-refresh fullscreen (no captures there),
 // edge smoothing kept for a generated frame still on the GPU, and what frame generation made let go after a long step-aside, at a memory trim and going to the background, and
 // made again; a long menu with captures coming lets it go once and makes no interpolator meanwhile; a trim's request for the link's side taken back once generation runs again;
-// going to the background with a generated frame still on the GPU. "repeat": DM_PRESENT_REPEAT=1 turns frame generation off altogether (the snapshots stay, for the present repeat, t_present_repeat); "repeat off": any other value leaves it on
+// going to the background with a generated frame still on the GPU. "repeat": DM_PRESENT_REPEAT=1 (an env file's or the launch's) turns frame generation off altogether (the snapshots
+// stay, for the present repeat, t_present_repeat); "repeat off": any other value leaves it on. "with": the profile's present repeat (Star Fox, Mario Kart World, Bananza) and
+// frame generation both run, the same checks plus: generated pairs take every tick (nothing repeated), an empty tick after one repeats the real frame, and the frames shown real
+// (the menu, Battery Saver) have their held ticks repeated, so no tick is empty either way
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
 #include <objc/runtime.h>
@@ -118,6 +121,7 @@ static void centre(id<MTLTexture> t, double *cx, double *cy, double *n) {
     for (NSUInteger j = 0; j < t.height; j++) for (NSUInteger i = 0; i < t.width; i++) { const uint8_t *q = p + 4 * (j * t.width + i); if (q[2] > 128 && q[1] < 80) { sx += i; sy += j; c++; } }
     *n = c; *cx = c ? sx / c + 0.5 : -1; *cy = c ? sy / c + 0.5 : -1;
 }
+static int g_with_rep;   // "with": the present repeat runs too (the profile's present_repeat)
 static int g_crop;   // "crop": the window texture is larger and the present crops the picture out of it (Ocarina of Time's 2048x1152 of 2560x1440)
 static int ring_empty(void) { int e = 1; os_unfair_lock_lock(&g_fg_lk); for (int i = 0; i < FG_RING; i++) e &= !g_fg_cap[i].dep && !g_fg_cap[i].v; os_unfair_lock_unlock(&g_fg_lk); return e; }
 static int interp_state(void) { os_unfair_lock_lock(&g_fg_lk); int st = g_fg_fi.state; os_unfair_lock_unlock(&g_fg_lk); return st; }
@@ -145,7 +149,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         int off = argc > 2 && !strcmp(argv[2], "off");
         setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_REPEAT", off ? "off" : "1", 1); setenv("DM_PRESENT_SNAP", "0", 1); mtl_init();
         if (off) CHECK(fg_on() && mtl_snap_on(), "DM_PRESENT_REPEAT=off: only 1 counts; frame generation is on, with its present snapshots");
-        else CHECK(!fg_on() && mtl_snap_on() && rep_on(), "DM_PRESENT_REPEAT=1: frame generation is off; present snapshots are on for the present repeat, not for it");
+        else CHECK(!fg_on() && mtl_snap_on() && rep_on() && mtl_framegen_why() == DM_FG_REPEAT, "DM_PRESENT_REPEAT=1 (an env file's): frame generation is off; present snapshots are on for the present repeat, not for it; the row says why");
         if (!off) {   // frame generation off: hle_nvn.c's screen intervals are a - b exactly, even for a ticket with a shift recorded
             fg_shift_note(5); double a = 4321.0 + 1 / 7.0 + 3 / 60.0, b = 4321.0 + 1 / 7.0, raw = (a - b) * 1e3, x = pres_shifted_ms(5, a, b), y = pres_shifted_ms(6, a, b);
             CHECK(!memcmp(&x, &raw, sizeof x) && !memcmp(&y, &raw, sizeof y), "frame generation off: the screen's intervals are (a - b) * 1e3 exactly (pres_shifted_ms)");
@@ -153,7 +157,10 @@ int main(int argc, char **argv) { @autoreleasepool {
         printf("t_framegen_dlss repeat%s: %d checks, %d failed\n", off ? " off" : "", checks, failed); return failed != 0;
     }
     alarm(180); setbuf(stdout, NULL);
-    setenv("DM_PRESENT_REPEAT", "0", 1);   // a profile with present_repeat on (Bananza) would turn frame generation off
+    // "with": the profile's present repeat on (Star Fox, Mario Kart World, Bananza) and DM_PRESENT_REPEAT unset, so both run: frame generation takes the ticks it generates
+    // for, the present repeat the ticks it leaves. Otherwise DM_PRESENT_REPEAT=0, whatever the game's profile says
+    g_with_rep = argc > 1 && !strcmp(argv[1], "with");
+    if (g_with_rep) { unsetenv("DM_PRESENT_REPEAT"); g_rep_profile = 1; } else setenv("DM_PRESENT_REPEAT", "0", 1);
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_FPS", "30", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_TRIM", "0", 1); setenv("DM_PRESENT_SNAP", "0", 1);
     setenv("DM_PRESENT_SHARPEN", "0", 1); setenv("DM_PRESENT_UPSCALE", "off", 1); setenv("DM_POST_AA", "off", 1); setenv("DM_PSO_PREPARE", "0", 1);   // no pipeline prewarm (it reads a shader map): the test layer would turn it on
     unsetenv("DM_PRESET");
@@ -196,6 +203,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK(g_fg_gate.real == 1 && g_fg_gate.why[FG_MAKING] == 1, "the first frame is real: the interpolator is being made");
     for (int i = 0; i < 500; i++) { if (interp_state() >= 2) break; usleep(10000); }
     CHECK(g_fg_fi.state == 2, "MetalFX made the interpolator");
+    if (g_with_rep) CHECK(fg_on() && rep_on() && g_rep_shown == 1 && mtl_framegen_why() != DM_FG_REPEAT, "with the profile's present repeat both run: the first frame (real) has its held tick repeated");
+    uint64_t rep0 = g_rep_shown;
     double cx, cy, n;
     for (k = 1; k < 8; k++) {
         d0 = frame(k, &d1);
@@ -225,12 +234,19 @@ int main(int argc, char **argv) { @autoreleasepool {
     printf("frame %d: real frame's square at %.1f, %.1f (%.1f, %.1f)\n", k, cx, cy, sq_x(k) + SQ / 2.0, sq_y(k) + SQ / 2.0);
     CHECK(fabs(cx - (sq_x(k) + SQ / 2.0)) <= 1 && fabs(cy - (sq_y(k) + SQ / 2.0)) <= 1, "the real frame shows its own picture on the tick after");
     CHECK(g_fg_gate.gen == 7 && g_fg_gate.real == 1, "every frame after the first was generated");
+    if (g_with_rep) {
+        CHECK(g_rep_shown == rep0, "with the present repeat: generated and real frames take every tick, nothing is repeated");
+        // the next frame late (a hitch, a clock kick's hold): the tick after the real frame takes no frame, and the present repeat shows that real frame again
+        id<CAMetalDrawable> dr = tick(); settle(); centre(dr.texture, &cx, &cy, &n);
+        CHECK(g_rep_shown == rep0 + 1 && fabs(cx - (sq_x(k) + SQ / 2.0)) <= 1 && fabs(cy - (sq_y(k) + SQ / 2.0)) <= 1, "an empty tick after a generated pair: the present repeat shows the real frame again");
+    }
     printf("generated frame command buffers: %d timed\n", g_fg_gpu_n);
     // The in-game menu: that frame real, its hold kept (the second tick shows nothing new)
     mtl_framegen_hold(1); uint64_t real0 = g_fg_gate.real, empty0 = g_link_empty, held0 = g_link_held;
     frame(++k, &d1);
     CHECK(g_fg_gate.real == real0 + 1 && g_fg_gate.why[FG_MENU] == 1 && g_link_held + g_link_empty > held0 + empty0, "the in-game menu: the frame is real and held its two ticks");
     CHECK(mtl_presented_shift(last_ticket) == 0, "a real frame shown on its own tick has no shift");
+    if (g_with_rep) CHECK(g_rep_shown == rep0 + 2, "with the present repeat: the menu's real frame has its held tick repeated, as without frame generation");
     // Edge smoothing a generated frame's present pass ran stays while that frame is on the GPU: a memory trim's request waits for it, as for a real present (present_fx_idle)
     {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO]; td.storageMode = MTLStorageModePrivate;
@@ -365,9 +381,36 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK(g_fg_gate.why[FG_BATTERY] == bat0 + 1 && atomic_load(&g_fg_cap_v) == cap0, "Battery Saver: the frame is real, and no depth or motion is copied for it");
     g_fg_idle_frames = 3; frame(++k, &d1); frame(++k, &d1); frame(++k, &d1);
     CHECK(ring_empty() && !g_fg_zero && !g_fg_out && !g_fg_alloc[0] && interp_state() == 0, "a long step-aside: the capture ring, the output, the command allocators and the interpolator go");
+    if (g_with_rep) { uint64_t r0 = g_rep_shown; frame(++k, &d1); CHECK(g_rep_shown == r0 + 1, "with the present repeat: Battery Saver's real frames have their second tick repeated"); }
     g_fg_idle_frames = FG_IDLE_FRAMES;
     setenv("DM_PRESET", "balanced", 1); atomic_store(&g_fg_preset_at, 0);
     CHECK(generating(1) && fg_keeps_60hz(), "another preset: captured again, the interpolator made again, generated again");
+    // The player's Frame generation row turned off in the in-game menu (DM_FRAMEGEN=0, set under the menu's lock): it steps aside as for Battery Saver at the next read (once a
+    // second), real frames, no captures, the 30 Hz link; on again it is back. The menu's status (mtl_framegen_why) follows the last second's frames
+    setenv("DM_FRAMEGEN", "0", 1); atomic_store(&g_fg_preset_at, 0);
+    CHECK(fg_power_why() == FG_OFF && !fg_keeps_60hz() && !fg_cap_wanted(), "turned off in game: it steps aside at the next read, the 30 Hz link, no captures");
+    uint64_t off0 = g_fg_gate.why[FG_OFF]; cap0 = atomic_load(&g_fg_cap_v); frame(++k, &d1);
+    CHECK(g_fg_gate.why[FG_OFF] == off0 + 1 && atomic_load(&g_fg_cap_v) == cap0, "  its frames are real, and no depth or motion is copied for them");
+    setenv("DM_FRAMEGEN", "1", 1); atomic_store(&g_fg_preset_at, 0);
+    CHECK(!fg_power_why() && generating(1) && fg_keeps_60hz(), "on again in game: captured and generated again");
+    {   // the status: the reason most of a second's frames had, generated for half of them or more, the menu's own frames not counted
+        memset(g_fg_now_n, 0, sizeof g_fg_now_n); g_fg_now_t = now_ns() - 1000000001ull; g_fg_now_n[FG_GEN] = 15; g_fg_now_n[FG_PERIOD] = 15;
+        fg_now_note(FG_MENU);
+        CHECK(atomic_load(&g_fg_now) == FG_GEN && mtl_framegen_why() == DM_FG_WORKING, "status: generated for half the frames: on");
+        g_fg_now_t = now_ns() - 1000000001ull; g_fg_now_n[FG_BATTERY] = 20; g_fg_now_n[FG_GEN] = 2; fg_now_note(FG_BATTERY);
+        CHECK(mtl_framegen_why() == DM_FG_BATTERY, "status: mostly Battery Saver");
+        g_fg_now_t = now_ns() - 1000000001ull; fg_now_note(FG_MENU);
+        CHECK(mtl_framegen_why() == DM_FG_BATTERY, "status: a second under the in-game menu alone keeps the second before it");
+        g_fg_now_t = now_ns() - 1000000001ull; g_fg_now_n[FG_NO_UPSCALE] = 30; fg_now_note(FG_NO_UPSCALE);
+        CHECK(atomic_load(&g_fg_captured) && mtl_framegen_why() == DM_FG_MENUS, "status: no upscale after captures came: the game's menus and movies");
+        g_fg_now_t = now_ns() - 1000000001ull; g_fg_now_n[FG_THERMAL] = 30; fg_now_note(FG_THERMAL); atomic_store(&g_fg_hot_lpm, 1);
+        CHECK(mtl_framegen_why() == DM_FG_LOW_POWER, "status: stepped aside for Low Power Mode alone");
+        atomic_store(&g_fg_hot_lpm, 0);
+        CHECK(mtl_framegen_why() == DM_FG_HEAT, "status: or for heat");
+        g_fg_now_t = now_ns() - 1000000001ull; g_fg_now_n[FG_OFF] = 30; fg_now_note(FG_OFF);
+        CHECK(mtl_framegen_why() == DM_FG_STARTING, "status: turned off in game, then on: getting ready until the next second, never 'next start'");
+        atomic_store(&g_fg_now, -1); g_fg_now_t = 0; memset(g_fg_now_n, 0, sizeof g_fg_now_n);
+    }
     // MetalFX refused another key (a size since changed): the 30 Hz link came with the refusal, and this key is still tried, so the 60 Hz link and generation come back
     os_unfair_lock_lock(&g_fg_lk); g_fg_fi.fi = nil; for (int i = 0; i < 8; i++) g_fg_fi.key[i] = 7 + i; g_fg_fi.state = 3; os_unfair_lock_unlock(&g_fg_lk);
     link_sync();
@@ -458,6 +501,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     settle(); fg_trim(3, g_fence);
     CHECK(ring_empty() && !g_fg_out && !g_fg_alloc[0] && interp_state() == 0 && !atomic_load(&g_fg_trim_req), "going to the background: the ring, the output, the allocators and the interpolator go at once");
     CHECK(generating(2), "back from the background: generated again");
-    printf("t_framegen_dlss%s (encoding thread %s): %d checks, %d failed\n", g_crop ? " crop" : "", rec_on() ? "on" : "off", checks, failed);
+    printf("t_framegen_dlss%s (encoding thread %s): %d checks, %d failed\n", g_crop ? " crop" : g_with_rep ? " with" : "", rec_on() ? "on" : "off", checks, failed);
     return failed != 0;
 }}

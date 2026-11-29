@@ -66,6 +66,16 @@ preset	battery	DM_FPS_CTL=hold30
 # c2bfbce88 with no red line), so this is the game's own lowest step, not a measured one. Balanced keeps the headroom rules; Quality has the controller off.
 # DM_DRS_LOWEST=0 in env.txt is the A/B's other arm (Battery Saver as before: the rules at 30)
 preset	battery	DM_DRS_LOWEST=1
+# Battery Saver holds the game's own NDSR upscaler rate at 2.0, its lowest resolution (1152x648 under 2304x1296), from the next frame whatever GPU time it reads: the stub where its
+# controller's paths meet (patches.py ndsr_rate, main+0x38de2c; NX18-X2.0 s2-ghidra-2026-11-28.md P4), read from the main's stub state page about once a second, so a preset change
+# applies in game. The game's fixed-rate path (dynamic resolution off) keeps its own rate. Balanced and Quality keep the game's controller. DM_BNZ_NDSR_RATE=0 in env.txt is the A/B's
+# other arm (DM_DRS_LOWEST alone, as before)
+preset	battery	DM_BNZ_NDSR_RATE=1
+# Battery Saver shoots the game's environment cube at least every 16 frames instead of its RomFS 8 (CubeMapShotInterval; patches.py cube_interval, its getter main+0x6ab028;
+# NX18-X2.0 s2-ghidra-2026-11-28.md P6, 0.03-0.08 ms a frame estimated): the cube's reflections and ambient light follow the scene more slowly. Read when the game sets up an area's
+# cube director, so a preset change applies at the next area load. Beside the cube's every-other-frame passes (pass_alternate cube above). DM_BNZ_CUBE_INTERVAL=0 in env.txt is the
+# A/B's other arm
+preset	battery	DM_BNZ_CUBE_INTERVAL=16
 # Its 128x128 view (RG11B10Float colour + Depth32Float, up to 1,700 draws; 1.35 ms a frame at the lower GPU clock) is drawn every other frame, keeping the previous frame's picture in between (nvn_pass_alt.h; the owner's Balanced and Battery Saver trade, the Quality preset turns it off: NX18-X2.0 gpu-clock-collapse.md)
 # On as a picture trade (owner, 2026-11-18: a little pop-in is fine on the phone's screen). The view is the game's visibility test (every draw counts an occlusion query, none is
 # dropped): in a kept frame its depth is loaded, not cleared, so its queries test this frame's objects against last frame's depth too and the game judges more of them hidden.

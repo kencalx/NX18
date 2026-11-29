@@ -23,6 +23,8 @@ static int stub(const char *t, const char *s, const char *g, const char *i, int 
 
 static uint8_t arg[0x500], work[0x1000], sbuf[0x7d4];
 static struct { uint8_t *p; uint64_t n; } str = {sbuf, sizeof sbuf};
+static int sdk_major = 16;   // loader.c's, from the sdk module's version string
+int dm_sdk_major(void) { return sdk_major; }
 static void mkarg(int utf8, int maxlen, const uint16_t *init, int ilen) {
     memset(arg, 0, sizeof arg); memset(work, 0, sizeof work); memset(sbuf, 0xAA, sizeof sbuf);
     str.n = sizeof sbuf;   // a fresh String per call, its capacity at +8 (the SDK only reads it)
@@ -113,6 +115,23 @@ int main(void) {
     swkbd_show(&str, arg, stub);
     CHECK(strstr(g_log, "initial 'Pat\xC3\xA9'") && strstr(g_log, "→ OK 'Rosalind'"), "log line: %s", g_log);
     unsetenv("DM_SWKBD_LOG_TEXT");
+
+    printf("10 SDK 4 keyboard: the work buffer pointer is at +0x400; +0x4d0 is past its argument\n");
+    sdk_major = 4;
+    mkarg(0, 16, hero, 4);
+    memcpy(arg + 0x400, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0xEE, sizeof(uint8_t *));   // what lies past SDK 4's argument: an unrelated word, which the host used to follow
+    g_ret = 1; g_reply = "World";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w10[] = {'W', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, 0, 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 4 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w10, sizeof w10), "SDK 4 UTF-16 write-back bytes differ");
+    printf("11 SDK 6 keyboard keeps +0x4d0\n");
+    sdk_major = 6;
+    mkarg(0, 16, hero, 4); memset(arg + 0x400, 0xEE, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "World"; r = swkbd_show(&str, arg, stub);
+    CHECK(!strcmp(g_init, "Hero") && r == 0, "SDK 6 initial text decoded as '%s', expected Hero", g_init);
+    sdk_major = 16;
 
     printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
     return fails != 0;

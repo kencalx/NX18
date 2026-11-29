@@ -30,6 +30,21 @@ fps_max	120
 # near=-w, the host refused it ("the game's depth mode is not the one built for") and every Mac built its own 872 MB of bases on first start
 depth_mode	zero
 
+# ---- Presets ----
+# Battery Saver tells the game its display is 1280x720 (hle_vi.c buf_max_cap, DM_VI_BUFMAX=720, docked too): it renders 640x360 and its DLSS (MetalFX's temporal scaler,
+# nvn_mtl.m dlss_eval) outputs 1280x720, 2.25 times fewer pixels in every pass after its own sizing than 960x540 into 1920x1080. The game asks every frame (main+0x18141a8) and
+# sizes again when the answer changes (main+0x1818600, main+0x64a660), as at a Switch 2's dock or undock, so an in-game preset change applies within a second. The owner's
+# picture trade (s2-ghidra-2026-11-28.md P1); DM_VI_BUFMAX=0 in env.txt is the A/B's other arm
+preset	battery	DM_VI_BUFMAX=720
+# Balanced (the profile's defaults) answers 1280x720 handheld too, with MetalFX's spatial scaler for the present's stretch to the screen instead of bilinear (nvn_mtl.m
+# fx_encode; under Picture Stretch the present stays bilinear, MetalFX's scaler being uniform). The study's first choice, 640x360 into 1920x1080 by DLSS (MetalFX temporal at
+# 3x, which an M4 Max takes: its largest input content scale is 3.0; the game's DLSS setup main+0x1913b40 picks method 1 for a ratio of 3), needs a game patch to the size it
+# picks (the pair's input size, read at main+0x1818530 at the start and main+0x1818820 at each change) and a Mac run nobody could make on 2026-11-28, so it waits. Docked keeps the display's tier. Quality takes the host's answer
+# (DM_VI_BUFMAX=0: 960x540 into 1920x1080 handheld) and its own preset MetalFX
+vi_bufmax	handheld:720
+present_upscale	metalfx
+preset	quality	DM_VI_BUFMAX=0
+
 # ---- Files ----
 modules	main subsdk2 sdk
 romfs_marker	Fs.bin.zst
@@ -43,6 +58,11 @@ mem_alias	0x400000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x4000000
+
+# The four virtual gxc bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s2-ghidra-2026-11-28.md
+# E7): main+0x55d50, +0x55da0, +0x55e20, +0x55ec0 (each pacibsp, checked on db93b012 by disassembly). The render-graph executor (main+0xba0000-0xbd7000's PassNode lambdas) is
+# not in the range yet: one GPU profile with DM_NVN_PASS_LR says whether the walk stops there
+pass_lr_skip	db93b0125f4850601d61c3edde012f8e:0x55c00-0x56000
 
 # ---- Shader split (shader_split.py) ----
 shader_groups	/Shaders/=shader /Effect/=effect /Layout/=layout

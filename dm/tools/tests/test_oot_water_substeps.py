@@ -28,7 +28,7 @@ def build():
     words, puts, sites = [], {}, {}
     ctx = types.SimpleNamespace(here=lambda: AREA + 4 * len(words), emit=words.append, site=sites.__setitem__, put=lambda off, ws, why: puts.__setitem__(off, (ws, why)),
                                 address=lambda off: 0)
-    patch.STUBS['e0f3ccfaf50065ae4ea01eb5aeb13b1a'](ctx)
+    patch.water_substeps(ctx)
     return words, puts, sites
 
 
@@ -50,6 +50,7 @@ class Layout(unittest.TestCase):
         self.assertEqual(sites[patch.water_site], struct.pack('<I', 0x1b097d08).hex(), 'the original multiply is asserted')
         for at in (0x475f4, 0x475f8, 0x47614, 0x47618): self.assertIn(at, sites, f'main+{at:#x} is asserted before the stub is written')
         self.assertEqual(list(patch.STUBS), ['e0f3ccfaf50065ae4ea01eb5aeb13b1a'], 'only the v131072 main')
+        self.assertIs(patch.STUBS['e0f3ccfaf50065ae4ea01eb5aeb13b1a'], patch.v131072_stubs, 'the build\'s STUBS entry runs the water stub with the others')
         self.assertNotIn(0xbd000000, [w & 0xff000000 for w in patch.water_stub], 'no store: the stub writes only w8, w9 and s16')
 
 

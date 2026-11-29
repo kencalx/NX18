@@ -309,6 +309,15 @@ int main(void) { @autoreleasepool {
         mtl_present_upscale_set("sharp");check_present_resize(big,192,96);
         EXPECT("menu: a value that is no mode is ignored",1,(int)g_fx_mode);
         atomic_store(&g_fx_req,-1);
+        {   // DM_PRESENT_UPSCALE unset or empty: the profile's present_upscale (DM_GAME_PRESENT_UPSCALE: off without the key, Fire Emblem Fortune's Weave's metalfx); a value set wins
+            const char *e0=getenv("DM_PRESENT_UPSCALE");char *was=e0?strdup(e0):NULL;int keep=g_fx_mode,prof=up_parse(DM_GAME_PRESENT_UPSCALE);
+            unsetenv("DM_PRESENT_UPSCALE");g_fx_mode=-1;EXPECT("upscale unset: the profile's present_upscale",prof,fx_mode(0));
+            setenv("DM_PRESENT_UPSCALE","",1);g_fx_mode=-1;EXPECT("upscale empty: the profile's present_upscale",prof,fx_mode(0));
+            setenv("DM_PRESENT_UPSCALE","off",1);g_fx_mode=-1;EXPECT("upscale off: Standard over the profile",UP_OFF,fx_mode(0));
+            setenv("DM_PRESENT_UPSCALE","metalfx",1);g_fx_mode=-1;EXPECT("upscale metalfx over the profile",UP_METALFX,fx_mode(0));
+            if(was){setenv("DM_PRESENT_UPSCALE",was,1);free(was);}else unsetenv("DM_PRESENT_UPSCALE");
+            g_fx_mode=keep;
+        }
         {   // Sharpening is not drawn over MetalFX's picture (its perceptual mode sharpens already): the same bytes as with Sharpening off
             uint8_t *x=malloc(192*96*4),*y=malloc(192*96*4);
             atomic_store(&g_sharp_mode,2);EXPECT("sharpening skipped under MetalFX",PRESENT_METALFX,check_present_live(big,NULL,192,96,x));

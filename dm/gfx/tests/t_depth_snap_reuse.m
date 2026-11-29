@@ -5,6 +5,8 @@
 // the next pass's load action) makes one too, and a read with no write before it in its pass reads the live snapshot, so the depth write after it keeps the pass. Off (=0): every
 // read of a plane written earlier in its pass ends the pass and reads what is stored, as before. The columns read back hold the values each rule defines, and the pass ends and
 // snapshot counts match.
+// Through another texture object over the depth attachment's storage (the same pool, offset and Metal texture; S2Arm 5e8c07f26, DM_NVN_FB_DEPTH_ALIAS): the reads take the same
+// snapshots and give the same columns as through the attachment's own object. With the switch off the rule does not see them (no pass end, no snapshot: they read in place).
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
 void *front_metal_layer(void) { return NULL; }
@@ -15,8 +17,9 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 
-enum { W = 8, TID = 661 };
-static tex_t C, Z;
+enum { W = 8, TID = 661, TID_ALIAS = 662 };
+static tex_t C, Z, ZA;   // ZA: another object over Z's storage
+static NvShader *g_rd_fs;
 static prog_t wr[4] = {{.serial = 99681}, {.serial = 99682}, {.serial = 99683}, {.serial = 99684}}, rd = {.serial = 99685};   // writers at 0.25, 0.5, 0.6, 0.75; the reader
 static uint8_t ops[8192]; static size_t nops;
 static void *op(uint32_t code, size_t size) { op_hdr h = {code, (uint32_t)(sizeof h + size)}; memcpy(ops + nops, &h, sizeof h); void *a = ops + nops + sizeof h; memset(a, 0, size); nops += h.size; return a; }
@@ -31,10 +34,10 @@ static void draw_op(const prog_t *p, int column) {   // column < 0: the whole ta
     *(p_draw *)op(OP_DRAW, sizeof(p_draw)) = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3};
 }
 typedef struct { float col[W]; uint64_t splits, copies, saved, kept, passes; } result;
-static result run(int on) {
-    g_fb_dsnap_m = on;
+static result run(int on, int via_alias) {
+    g_fb_dsnap_m = on; g_rd_fs->fbd_dser = 0;   // no kept negative finding of the depth rule from the run before (DM_NVN_FB_SCAN_CACHE)
     uint64_t s0[5], s1[5]; mtl_fb_dsnap_stats(s0); uint64_t sp0 = g_fb_dsplit, p0 = g_stat_pass;
-    state_reset(); memset(&R, 0, sizeof R); S.tex[1][0] = TID; S.chmask.mask = 0xffffffffu;
+    state_reset(); memset(&R, 0, sizeof R); S.tex[1][0] = via_alias ? TID_ALIAS : TID; S.chmask.mask = 0xffffffffu;
     nops = 0;
     p_set_rt rt = {.n = 1, .depth = &Z}; rt.color[0] = &C;
     *(p_set_rt *)op(OP_SET_RT, sizeof rt) = rt;
@@ -62,7 +65,7 @@ static result run(int on) {
     CHECK(!mtl_last_commit_error(), "no GPU error");
     result r; memcpy(r.col, b.contents, sizeof r.col); mtl_fb_dsnap_stats(s1);
     r.splits = g_fb_dsplit - sp0; r.copies = s1[3] - s0[3]; r.saved = s1[0] - s0[0]; r.kept = s1[2] - s0[2]; r.passes = g_stat_pass - p0;
-    printf("%s: columns %g %g %g %g %g %g; read-after-write pass ends %llu, snapshots for reads %llu, pass ends saved %llu, reads kept off the attachment %llu, passes %llu\n", on ? "on" : "off",
+    printf("%s%s: columns %g %g %g %g %g %g; read-after-write pass ends %llu, snapshots for reads %llu, pass ends saved %llu, reads kept off the attachment %llu, passes %llu\n", on ? "on" : "off", via_alias ? (g_fb_depth_alias ? ", through another object" : ", through another object, DM_NVN_FB_DEPTH_ALIAS=0") : "",
            r.col[0], r.col[1], r.col[2], r.col[3], r.col[4], r.col[5], (unsigned long long)r.splits, (unsigned long long)r.copies, (unsigned long long)r.saved, (unsigned long long)r.kept, (unsigned long long)r.passes);
     return r;
 }
@@ -73,7 +76,9 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 2; i++) { tex_t *t = i ? &Z : &C; MTLTextureDescriptor *d = tex_desc(t, 0); d.usage |= MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; CHECK(mt != nil, "target allocates"); if (!mt) return 1;
         res_add(mt); mtl_tex_init(t); serial_put(t->serial, mt); }   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): g_by_serial owns them
-    mtl_reg_tex(TID, &Z, NULL);
+    static pool_t pool; Z.pool = &pool; Z.off = 0x40000;
+    ZA = Z; ZA.serial = 99688; mtl_tex_init(&ZA); serial_put(ZA.serial, tex_mtl(&Z));   // the same storage and Metal texture under a second serial
+    mtl_reg_tex(TID, &Z, NULL); mtl_reg_tex(TID_ALIAS, &ZA, NULL);
     NSError *error = nil;
     id<MTLLibrary> lib = t4_lib(@"#include <metal_stdlib>\nusing namespace metal;\n"
         "static float4 at(uint i, float z) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, z, 1); }\n"
@@ -90,8 +95,8 @@ int main(void) { @autoreleasepool {
     NvShader *fs = [NvShader new]; rp->sh[1] = fs; fs->fn = t4_fn(lib, @"rd"); fs->stage = 1; strcpy(fs->key, "dsnapread0000000");
     fs->arg_len = [fs->fn newArgumentEncoderWithBufferIndex:0].encodedLength;
     fs->rf.color_known = 1; fs->rf.color_mask = 1; fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .aid = 0, .reg = 0, .dtt = MTLTextureType2D};
-    serial_put(rd.serial, rp);
-    result off = run(0), on = run(1);
+    serial_put(rd.serial, rp); g_rd_fs = fs;
+    result off = run(0, 0), on = run(1, 0);
     const float want_on[6] = {.25f, .25f, .5f, .875f, .875f, .875f}, want_off[6] = {.25f, .5f, .5f, .875f, .875f, .6f};
     int good_on = 1, good_off = 1; for (int i = 0; i < 6; i++) { good_on &= on.col[i] == want_on[i]; good_off &= off.col[i] == want_off[i]; }
     CHECK(good_off, "off: each read sees what is stored when it runs");
@@ -100,6 +105,15 @@ int main(void) { @autoreleasepool {
     CHECK(off.splits == 4 && off.copies == 0 && off.saved == 0 && off.kept == 0, "off: the four reads after a write or a waiting clear end their pass (columns 0, 1, 3, 5)");
     CHECK(on.splits == 0 && on.copies == 3 && on.saved == 2 && on.kept == 1, "on: three snapshots (columns 0, 2, 3), two pass ends saved (columns 1, 5), one read kept off the attachment (column 4)");
     CHECK(on.passes < off.passes, "on opens fewer passes");
+    // The same reads through another object over the depth storage
+    g_fb_depth_alias = 1; uint64_t ah = g_fb_dalias_hits; result aon = run(1, 1), aoff = run(0, 1);
+    int same_on = 1, same_off = 1; for (int i = 0; i < 6; i++) { same_on &= aon.col[i] == want_on[i]; same_off &= aoff.col[i] == want_off[i]; }
+    CHECK(g_fb_dalias_hits > ah, "the depth rule takes the other object as the attachment");
+    CHECK(same_on && aon.copies == on.copies && aon.saved == on.saved && aon.kept == on.kept && aon.splits == 0, "through it, snapshots on: the same columns, snapshots and saved pass ends");
+    CHECK(same_off && aoff.splits == off.splits, "through it, snapshots off: the same columns and pass ends");
+    g_fb_depth_alias = 0; result anone = run(0, 1);
+    CHECK(anone.splits == 0 && anone.copies == 0 && anone.kept == 0, "DM_NVN_FB_DEPTH_ALIAS=0: the rule does not see the other object (no pass end, no snapshot)");
+    g_fb_depth_alias = -1;
     printf("depth snapshot reuse: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

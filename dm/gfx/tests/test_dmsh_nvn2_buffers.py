@@ -10,7 +10,7 @@ ULDC64_C0_20 = (0x000fe20000000a00, 0x0000080000047ab9)   # ULDC.64 UR4, c[0][0x
 ULDC64_C0_10 = (0x000fe20000000a00, 0x0000040000047ab9)   # ULDC.64 UR4, c[0][0x10]
 LDG_UR4 = (0x000ea200081e8900, 0x00000004ff057981)       # LDG.E R5, [UR4] (Ra = RZ)
 ULDCX = (0x000fe40008000800, 0x0000040004057ab9)         # ULDC UR5, cx[UR4][0x10], a word (bit 91: the bank's handle in the uniform register at 24)
-MOV_R5_UR5 = (0x000fe20008000000, 0x0000000500057c02)    # MOV R5, UR5
+MOV_R5_UR5 = (0x000fe20008000f00, 0x0000000500057c02)    # MOV R5, UR5 (the whole lane mask at 72..75, as compilers write it)
 SUATOM_R5 = (0x004ea200001ee000, 0x00000c05030c7593)     # SUATOM.ADD on image slot 0 (c0 word 12), adding R5: keeps R5 alive
 ULDC64_C29_10 = (0x000fe20000000a00, 0x0000040000047ab9 | 29 << 54)   # ULDC.64 UR4, c[29][0x10]: the pixel stage's buffer bank, entry 1
 LDG_R0_UR4 = (0x000ea200081e8900, 0x00000004ff007981)    # LDG.E R0, [UR4] (Ra = RZ): colour 0's x, so it stays

@@ -65,6 +65,8 @@ typedef struct {
     unsigned ue_malloc_slot;   // the slot of its name getter, which names the slot layout
     struct { char name[32]; uint64_t off; } ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
     int n_ue_cvar;
+    struct { char name[40]; uint32_t off, def, lo, hi; } state_env[16];   // a game's own switches its frame step stubs read (patches.py ctx.env; ENV:<name>:<default>:<lo>:<hi>): a u32 at state +off (loader.c)
+    int n_state_env;
     uint64_t fps_target_ptr;   // a target frame rate the game steps by, an int32 at [main + fps_target_ptr] + fps_target_field (patch_nso.py, fps_target.py; hle_fpslock.c); 0 = none
     uint32_t fps_target_field;
     uint64_t ue_fixed_ptr;     // Unreal's GEngine (main's offset of the global) and UEngine::FixedFrameRate in it, a float (patch_nso.py, ue_fixed_rate.py; hle_fpslock.c); 0 = none
@@ -74,6 +76,8 @@ typedef struct {
     uint64_t unity_qs_ptr;     // Unity's QualitySettings (main's offset of the global pointer); the current level's vSyncCount, an int32, is at
     uint32_t unity_qs_idx, unity_qs_arr, unity_qs_size, unity_qs_vsync;   // [obj + arr] + (int32)[obj + idx] * size + vsync; 0 = none
     uint64_t fps_state_off;    // frame step state page (patch_nso.py FRAME_STEP: Tears of the Kingdom 1.4.3 and Breath of the Wild 1.9.0 main); 0 = none
+    uint64_t switch_state_off; // a switch page in its place for a main without a frame step (SWITCH_STATE_OFF: game switches and the interval floor only); 0 = none
+    uint32_t interval_floor;   // the interval floor's word in that page (INTERVAL_FLOOR, patch_nso.py "Interval floor"; hle_nvn.c interval_floor_tick); 0 = none
     uint32_t step_max;         // the largest step the frame step stubs give the game (the fixups table's STEP_MAX, patch_nso.py ctx.step_max); 0 = FSTEP_MAX (upstream 1e3fd031)
     uint32_t render_scale_max; // a render-scale stub's largest scale (the fixups table's RENDER_SCALE, patch_nso.py): DM_RENDER_SCALE is held to it; 0 = no such stub
     uint32_t live_scale;       // 1: the render-scale stubs also read the host's live factor at state +0x14 (the fixups table's LIVE_SCALE, patch_nso.py ctx.live_scale; heat ladder step 4)
@@ -136,7 +140,9 @@ enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMa
        OBS_STDALLOC_INIT = 25,                                         // StandardAllocator::Initialize's entry, the same way: its callback writes the size (hle_svc.c)
        OBS_UE_REGION = 26,                                             // the store of Unreal's engine region size before nninitStartup reserves it: the register its upper bits name (dm/tools/ue_region.py, hle_svc.c)
        OBS_FPS_CTL = 27,                                               // a game's frame-rate controller, at the test of its off switch: its measure of the frame, which the callback may change (a game's patches.py, hle_fctl.c)
-       OBS_MAX = 28 };
+       OBS_ALLOC_RETRY = 28,                                           // a game's allocator about to sleep and retry a null allocation: its function / 16 and the retry count's register in the number's upper bits (hle_gamelog.c)
+       OBS_DRS_SCALE = 29,                                             // a game's dynamic resolution update: its state in x0, the scale pair's offset / 16 in the number's upper bits (hle_gamelog.c)
+       OBS_MAX = 30 };
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns (entry.S restores them from the frame), which OBS_STDALLOC_INIT and OBS_UE_REGION do
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param));

@@ -88,7 +88,7 @@ class Layout(unittest.TestCase):
         for build, on in ((None, False), ('0' * 32, False), (TOTK_BUILD, True)):   # a dry run or another build the frame step's fingerprints match: no camera sites
             ctx = Ctx(TOTK_WORDS, build=build); ctx.others = {}; ctx.base = 0
             totk.matched_frame_step(ctx)   # (its other functions are not found here: no frame step)
-            self.assertEqual(set(ctx.puts) == set(TOTK_WORDS), on); self.assertEqual('CAMERA_ASPECT' in ctx.capabilities, on)
+            self.assertEqual(set(TOTK_WORDS) <= set(ctx.puts) if on else not ctx.puts, True); self.assertEqual('CAMERA_ASPECT' in ctx.capabilities, on)   # on its build the presets' trims (patches.py quality_trims) are written too
         ctx = Ctx(TOTK_WORDS, build=TOTK_BUILD); totk.camera_aspect(ctx)
         first_put = next(i for i, (k, _) in enumerate(ctx.order) if k == 'put')
         self.assertEqual({off for k, off in ctx.order[:first_put] if k == 'site'}, set(TOTK_WORDS), 'every site checked before any is written')

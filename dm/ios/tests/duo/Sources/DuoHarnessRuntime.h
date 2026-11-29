@@ -42,6 +42,7 @@ int duo_harness_vitals_menu(void);   // the publisher's menu flag (dm_vitals_men
 void duo_harness_set_vitals(int fps, int cpu_mw, int capped);   // one published window, fresh
 void duo_harness_set_saved_ns(uint64_t ns);   // dm_fs_last_commit_ns: the last save commit (CLOCK_MONOTONIC), 0 none yet
 void duo_harness_set_present_why(int fx, int sharp, int aa);   // as if the live present had last done this with Upscaling, Sharpening and Anti-aliasing (front.h DM_FX_* and the others)
+void duo_harness_set_framegen_why(int why);   // as if frame generation had last reported this status (front.h DM_FG_*, nvn_framegen.inc mtl_framegen_why)
 void dm_set_opmode(int mode);
 int dm_opmode(void);
 DuoHarnessState duo_harness_state(void);

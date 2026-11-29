@@ -29,3 +29,30 @@ static inline const char *front_setting_present_why(const char *env, int fx, int
     }
     return NULL;
 }
+
+// The Frame generation row's status line (DM_FRAMEGEN): what it does right now, from the host's DM_FG_* (mtl_framegen_why) while it runs this start, else whether the player's
+// choice made in game waits for the next start (on: the host decides at the start; off in game steps aside within a second, so that needs no line). want: the row's value now
+// (DM_FRAMEGEN is 1); device: "phone", "iPad" or "Mac", for the heat line. Plain words, no switches (the owner's rule)
+static inline const char *front_setting_framegen_why(int fg, int want, const char *device) {
+    switch (fg) {
+    case DM_FG_NONE: return want ? "Turns on at the next start" : NULL;
+    case DM_FG_REPEAT: return want ? "Off: an env file runs the present repeat" : NULL;   // a test build whose env.txt forces the present repeat; a profile's present repeat runs with frame generation
+    default: break;
+    }
+    if (!want) return NULL;   // turned off in game: real frames within a second
+    switch (fg) {
+    case DM_FG_WORKING: return "On: 60 pictures a second";
+    case DM_FG_AT_60: return "Waiting: the game is at 60 fps";
+    case DM_FG_NOT_30: return "Waiting: works when the game runs at 30 fps";
+    case DM_FG_HEAT: return device && !strcmp(device, "Mac") ? "Paused: the Mac is warm" : device && !strcmp(device, "iPad") ? "Paused: the iPad is warm" : "Paused: the phone is warm";
+    case DM_FG_LOW_POWER: return "Paused: Low Power Mode";
+    case DM_FG_BATTERY: return "Paused: Battery Saver";
+    case DM_FG_MENUS: return "Off in menus and movies";
+    case DM_FG_NO_MOTION: return "This game gives no motion data yet";
+    case DM_FG_SCREEN: return "Waiting: needs a 60 Hz screen";
+    case DM_FG_UNEVEN: return "Waiting: the game isn't steady at 30 fps";
+    case DM_FG_UNSUPPORTED: return "Not supported on this device";
+    case DM_FG_STARTING: return "Getting ready";
+    default: return NULL;
+    }
+}

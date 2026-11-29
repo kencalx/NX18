@@ -39,10 +39,24 @@ if [ "$via" = afc ]; then
     # afcclient finds a device only by its UDID, over USB (devicectl also takes its own identifier or the device's name, and Wi-Fi): check that it opens the app's
     # Documents before copying, so a wrong ID or a Wi-Fi-only device is named as such instead of ending as an incomplete copy.
     [ "$(remote_type /Documents)" = S_IFDIR ] || { echo "[RED] afcclient cannot open Documents of $id on device $dev: it needs the device's UDID (idevice_id -l lists the connected ones; devicectl's identifier and the device's name do not work), a USB connection, and the app installed. ROMFS_PUSH_VIA=devicectl copies through devicectl instead" >&2; exit 1; }
+    # The new image goes beside the old one until the rename, so the phone needs room for both. When it has not, and the old image has another size (another game or version, which
+    # this build does not take anyway), the old one goes first: otherwise the copy would fail only after the whole upload. Room is the free space (afcclient devinfo, FSFreeBytes) plus
+    # a leftover romfs.img.part, which the put overwrites, with 512 MB kept for the system. With no free-space figure, or the same size, the old image stays until the rename
+    free_bytes() { afc devinfo 2> /dev/null | sed -En 's/^[[:space:]]*"?FSFreeBytes"?[[:space:]]*:[[:space:]]*"?([0-9]+).*/\1/p' | head -1; }
+    state=unchanged old=$(remote_size /Documents/romfs.img) free=$(free_bytes)
+    if [ -n "$old" ] && [ "$old" != "$size" ] && [ -n "$free" ]; then
+        part=$(remote_size /Documents/romfs.img.part)
+        room=$((free + ${part:-0})) need=$((size + (512 << 20)))
+        if [ "$room" -lt "$need" ] && [ $((room + old)) -ge "$need" ]; then
+            echo "the phone has $((free >> 20)) MB free, too little for the new image beside the old one: removing the old Documents/romfs.img ($((old >> 20)) MB) first"
+            afc rm /Documents/romfs.img > /dev/null 2>&1 || true
+            state="removed (it was another image)"
+        fi
+    fi
     echo "copying $((size >> 20)) MB over AFC (about 30 MB/s over USB)"
     afc put -f "$img" /Documents/romfs.img.part
     got=$(remote_size /Documents/romfs.img.part)
-    [ "$got" = "$size" ] || { echo "[RED] the copy is incomplete: Documents/romfs.img.part holds ${got:-nothing} of $size bytes (a full device, or the cable); Documents/romfs.img is unchanged. Run this again" >&2; exit 1; }
+    [ "$got" = "$size" ] || { echo "[RED] the copy is incomplete: Documents/romfs.img.part holds ${got:-nothing} of $size bytes (a full device, or the cable); Documents/romfs.img is $state. Run this again" >&2; exit 1; }
     afc rm /Documents/romfs.img > /dev/null 2>&1 || true
     afc mv /Documents/romfs.img.part /Documents/romfs.img
     got=$(remote_size /Documents/romfs.img)

@@ -74,6 +74,12 @@ check_t_ds_planes: t_ds_planes
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ds_planes
 t_nvn: t_nvn.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+# Render passes tagged with their guest call site (../nvn/hle_nvn.c site_id, DM_NVN_PASS_LR): SetRenderTargets through its real thunk from a bind function two callers use
+t_pass_site: t_pass_site.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_pass_site.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+# The replay's timed-out event polls traced (../nvn/nvn_queue.inc nq_evt_*, DM_NVN_EVWAIT_TRACE): three events, two parked queues, the trace line's text
+t_evwait_trace: t_evwait_trace.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_evwait_trace.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
 t_power_detail: t_power_detail.c ../nvn/nvn_power.h
 	clang $(CFLAGS) -o $@ t_power_detail.c
 # GPU headroom under the game's dynamic resolution (../nvn/nvn_drs_gpu.h), with Ocarina of Time's level stub run natively (its words from patches.py, into the host's gen folder)
@@ -205,6 +211,10 @@ check_t_thermal: t_thermal
 	T_THERMAL_NO_ENGINE=1 DM_PRESENT_INTERVAL=display ./t_thermal
 	T_THERMAL_NO_ENGINE=1 DM_PRESENT_INTERVAL=game DM_LOW_POWER_CAP=1 ./t_thermal
 	DM_HEAT_STEPS=0 ./t_thermal
+	T_THERMAL_FLOOR=1 ./t_thermal
+	T_THERMAL_FLOOR=1 DM_LOW_POWER_CAP=1 ./t_thermal
+	T_THERMAL_FLOOR=1 T_THERMAL_FLOOR_TARGET=30 ./t_thermal
+	T_THERMAL_FLOOR=1 DM_INTERVAL_FLOOR=0 ./t_thermal
 	DM_HEAT_STEPS=0 DM_LOW_POWER_CAP=1 ./t_thermal
 	T_THERMAL_LADDER=1 ./t_thermal
 	T_THERMAL_LADDER=1 T_THERMAL_PLAYER=0.5 ./t_thermal
@@ -326,6 +336,12 @@ check_t_gpu_probe: t_gpu_probe
 	DM_GPU_PROBE=0 ./t_gpu_probe
 t_mdx_prescan: t_mdx_prescan.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_mdx_prescan.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+# Indirect draw arguments clamped on the GPU (DM_NVN_IND_CLAMP): the kernel alone, then plain indirect draws replayed (adapted from S2Arm ef78c5a0c's t_nvn_icl)
+t_ind_clamp: t_ind_clamp.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_ind_clamp.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_ind_clamp
+check_t_ind_clamp: t_ind_clamp
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_ind_clamp && DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_ind_clamp
 t_capture_live: t_capture_live.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_capture_live.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 .PHONY: check_t_capture_live
@@ -376,11 +392,22 @@ t_pool_chunks: t_pool_chunks.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_chunks.m $(MTL_T_SRC) $(FW)
 # A memory pool's Finalize ends every texture made on its storage, live objects' and finalized serials' entries, packaged textures and render targets alike (upstream 13c35e90a)
 # A finalized pool stays findable until the replay is past the first submission after its Finalize (mtl_pool_retire / mtl_pool_reap; ported from S2Arm d9af7859)
+# A sparse run's buffer made at its first lookup (pool_materialize, DM_NVN_POOL_LAZY_RUN), and =0
+t_pool_lazy_run: t_pool_lazy_run.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_lazy_run.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_pool_lazy_run
+check_t_pool_lazy_run: t_pool_lazy_run
+	MTL_DEBUG_LAYER=1 ./t_pool_lazy_run
+	MTL_DEBUG_LAYER=1 DM_NVN_POOL_LAZY_RUN=0 ./t_pool_lazy_run
 t_pool_dying: t_pool_dying.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_dying.m $(MTL_T_SRC) $(FW)
 check_t_pool_dying: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pool_finalize: t_pool_finalize.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_finalize.m $(MTL_T_SRC) $(FW)
+# The texture view cache's ways (DM_NVN_VC_WAYS; adapted from upstream NXNative 7ba14f791 and S2Arm 1c61e3e2e)
+t_vc_ways: t_vc_ways.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_vc_ways.m $(MTL_T_SRC) $(FW)
+check_t_vc_ways: RUN_ENV = MTL_DEBUG_LAYER=1
 .PHONY: check_t_pool_finalize
 check_t_pool_finalize: t_pool_finalize
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_pool_finalize
@@ -416,6 +443,12 @@ t_gmem_keep: t_gmem_keep.m $(MTL_T_DEP)
 .PHONY: check_t_gmem_keep
 check_t_gmem_keep: t_gmem_keep
 	MTL_DEBUG_LAYER=1 ./t_gmem_keep && MTL_DEBUG_LAYER=1 ./t_gmem_keep --off
+# The raw pool table's own generation and buffer ring (DM_NVN_GMEM_PGEN; adapted from S2Arm 210e92bba)
+t_gmem_pgen: t_gmem_pgen.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_gmem_pgen.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_gmem_pgen
+check_t_gmem_pgen: t_gmem_pgen
+	MTL_DEBUG_LAYER=1 ./t_gmem_pgen && MTL_DEBUG_LAYER=1 ./t_gmem_pgen --off
 t_pso_user_queue: t_pso_user_queue.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_user_queue.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_pso_user_queue
@@ -567,7 +600,7 @@ check_t_present_snap: t_present_snap
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_present_snap ticket
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap ticket
 # The present repeat (DM_PRESENT_REPEAT=1, nvn_present_repeat.inc): a tick without a new frame shows the last frame's snapshot again; off, nothing changes. Both encode-thread modes,
-# a ring of 3 (a held tick with the next frame waiting), and off unset and with a value other than 1
+# a ring of 3 (a held tick with the next frame waiting), the profile's present_repeat with the Frame generation row off, and off unset and with a value other than 1
 t_present_repeat: t_present_repeat.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_repeat.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_present_repeat
@@ -575,6 +608,7 @@ check_t_present_repeat: t_present_repeat
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_present_repeat
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_repeat
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_repeat ring3
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_repeat profile
 	MTL_DEBUG_LAYER=1 ./t_present_repeat off
 	MTL_DEBUG_LAYER=1 ./t_present_repeat off yes
 # The display-link callback's hold (g_link_hold_until) counted in link ticks: two queued frames at 60 fps on the 120 Hz link (and a 144 Hz screen's virtual 120 Hz ticks),
@@ -788,6 +822,14 @@ check_t_arena_trim: t_arena_trim
 	DM_NVN_ARENA_TRIM=0 MTL_DEBUG_LAYER=1 ./t_arena_trim
 	DM_NVN_ARENA_SHARE=0 MTL_DEBUG_LAYER=1 ./t_arena_trim
 	DM_MEMORY_TRIM=0 MTL_DEBUG_LAYER=1 ./t_arena_trim
+t_mem_oom: t_mem_oom.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_mem_oom.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_mem_oom
+check_t_mem_oom: t_mem_oom
+	MTL_DEBUG_LAYER=1 ./t_mem_oom
+	DM_MEMORY_OOM_TRIM=0 MTL_DEBUG_LAYER=1 ./t_mem_oom
+	DM_MEMORY_TRIM=0 MTL_DEBUG_LAYER=1 ./t_mem_oom
+	DM_MEMORY_RELIEF=0 MTL_DEBUG_LAYER=1 ./t_mem_oom
 t_mem_trim: t_mem_trim.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_mem_trim.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_mem_trim
@@ -872,6 +914,9 @@ t_rec_align: t_rec_align.m $(MTL_T_DEP)
 	clang $(CFLAGS) -O2 -fobjc-arc -o $@ t_rec_align.m $(MTL_T_SRC) $(FW)
 t_pso_pending: t_pso_pending.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_pending.m $(MTL_T_SRC) $(FW)
+t_pool_mark_skip: t_pool_mark_skip.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_mark_skip.m $(MTL_T_SRC) $(FW)
+check_t_pool_mark_skip: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pso_readahead: t_pso_readahead.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_readahead.m $(MTL_T_SRC) $(FW)
 t_pso_look_wait: t_pso_look_wait.m $(MTL_T_DEP)
@@ -965,8 +1010,8 @@ t_pso_depth_only: t_pso_depth_only.m $(MTL_T_DEP)
 check_t_pso_depth_only: t_pso_depth_only
 	env $(CAPTURE_VARS) MTL_DEBUG_LAYER=1 ./t_pso_depth_only
 	env $(CAPTURE_VARS) -u MTL_DEBUG_LAYER MTL_CAPTURE_ENABLED=1 ./t_pso_depth_only capture
-t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_obj.h
-	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m -framework Foundation
+t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_pso_ds.h ../nvn/nvn_obj.h ../tex/nvn_fmt_mtl.c ../tex/nvn_fmt_mtl.h
+	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m ../tex/nvn_fmt_mtl.c -framework Foundation
 t_view_swizzle: t_view_swizzle.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_view_swizzle.m $(MTL_T_SRC) $(FW)
 check_t_view_swizzle: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -1139,6 +1184,21 @@ t_clear_tex: t_clear_tex.m $(MTL_T_DEP)
 .PHONY: check_t_clear_tex
 check_t_clear_tex: t_clear_tex
 	MTL_DEBUG_LAYER=1 ./t_clear_tex
+# Consecutive full colour clears in one render pass (clear_tex_batch, DM_NVN_CLEAR_BATCH), on and off, with and without the encoding thread, under Metal validation
+# A texture-pool shader's early-test entry point in pso_desc (DM_NVN_POOL_EARLY), on and off
+t_pool_early: t_pool_early.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_early.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_pool_early
+check_t_pool_early: t_pool_early
+	MTL_DEBUG_LAYER=1 ./t_pool_early
+	MTL_DEBUG_LAYER=1 DM_NVN_POOL_EARLY=0 ./t_pool_early
+t_clear_batch: t_clear_batch.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_clear_batch.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_clear_batch
+check_t_clear_batch: t_clear_batch
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_clear_batch
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_clear_batch
+	MTL_DEBUG_LAYER=1 DM_NVN_CLEAR_BATCH=0 ./t_clear_batch
 t_attachment_capacity: t_attachment_capacity.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_attachment_capacity.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_attachment_capacity
@@ -1241,6 +1301,9 @@ check_t_upscaler_mfx: t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_BARRIER=game ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_DIRECT=0 ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_CONTENT=0 ./t_upscaler_mfx
+	DM_NVN_ENC_THREAD=1 DM_UPSCALER=ab DM_AB=60 ./t_upscaler_mfx
+	DM_NVN_ENC_THREAD=1 DM_UPSCALER=ab ./t_upscaler_mfx
+	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_SAME=0 ./t_upscaler_mfx
 	MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
 # nn::ndve's movie network skipped and its picture scaled by MetalFX (DM_NDVE_ENGINE=mfx, the iPhone's default; nvn_ndve.inc), with and without the encoding thread; the
 # host's network unset (the Mac's default) and with DM_NDVE_ENGINE=1 under Metal validation (which stops MetalFX's Metal 4 scalers, as above); ab alternating the two by DM_AB phase
@@ -1254,7 +1317,8 @@ check_t_ndve_mfx: t_ndve_mfx
 	DM_NVN_ENC_THREAD=0 ./t_ndve_mfx
 	DM_NVN_ENC_THREAD=1 DM_NDVE_ENGINE=1 MTL_DEBUG_LAYER=1 ./t_ndve_mfx
 	DM_NVN_ENC_THREAD=1 DM_AB=1 DM_NDVE_ENGINE=ab ./t_ndve_mfx
-# Frame generation on the DLSS path, end to end with synthetic inputs (nvn_framegen.inc), with and without the encoding thread, and with a crop of a larger window texture
+# Frame generation on the DLSS path, end to end with synthetic inputs (nvn_framegen.inc), with and without the encoding thread, with a crop of a larger window texture, and with
+# the profile's present repeat running too ("with": the repeat takes the ticks frame generation leaves); "repeat": DM_PRESENT_REPEAT=1 turns it off
 t_framegen_dlss: t_framegen_dlss.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_framegen_dlss.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
 .PHONY: check_t_framegen_dlss
@@ -1262,6 +1326,7 @@ check_t_framegen_dlss: t_framegen_dlss
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_framegen_dlss
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_framegen_dlss
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_framegen_dlss crop
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_framegen_dlss with
 	./t_framegen_dlss repeat
 	./t_framegen_dlss repeat off
 # NVN2's DLSS on MetalFX's temporal scaler, with and without the encoding thread (MetalFX encodes into the real command buffer; validation stops its Metal 4 scalers, as above)
@@ -1387,6 +1452,7 @@ check_t_stencil_view: t_stencil_view
 	MTL_DEBUG_LAYER=1 ./t_stencil_view
 	DM_NVN_ENC_THREAD=0 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 ./t_stencil_view
 	DM_NVN_ENC_THREAD=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 ./t_stencil_view
+	DM_NVN_STENCIL_SPLAT=0 MTL_DEBUG_LAYER=1 ./t_stencil_view
 # Float32 missing components retain float padding through integer shader inputs.
 t_float_pad: t_float_pad.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_float_pad.m $(MTL_T_SRC) $(FW)

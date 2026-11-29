@@ -112,4 +112,24 @@ import Testing
         #expect(throws: KeychainFile.Failure.self) { try KeychainFile.create(p, password: "x", calls: Fake.self) }
         #expect(Fake.n == 1, "failed part way: the list as it was all the same")
     }
+
+    @Test func unpackedAppDiscardedAfterInstall() async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appending(path: "beam-resign-\(UUID().uuidString)"); defer { try? fm.removeItem(at: work) }
+        let dir = work.appending(path: "resign"), keep = work.appending(path: "shader/kept")
+        try fm.createDirectory(at: dir.appending(path: "Payload/Game.app"), withIntermediateDirectories: true)
+        try Data("code".utf8).write(to: dir.appending(path: "Payload/Game.app/Game"))
+        try fm.createDirectory(at: keep, withIntermediateDirectories: true)
+        Resigner.discard(dir)
+        #expect(!fm.fileExists(atPath: dir.path), "gone at once: the next unpack never meets it")
+        for _ in 0..<100 where !Resigner.discarded(beside: dir).isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(Resigner.discarded(beside: dir).isEmpty, "deleted in the background")
+        #expect(fm.fileExists(atPath: keep.path), "the rest of the build folder stays")
+        Resigner.discard(dir)   // nothing there: nothing happens
+
+        let left = work.appending(path: ".resign-discarded-\(UUID().uuidString)")   // a discard Beam quit in the middle of
+        try fm.createDirectory(at: left, withIntermediateDirectories: true)
+        await #expect(throws: DeviceError.self) { _ = try await Resigner.unpack(ipa: work.appending(path: "missing.ipa"), into: dir) }
+        #expect(!fm.fileExists(atPath: left.path), "the next unpack sweeps it")
+    }
 }

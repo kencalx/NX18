@@ -134,6 +134,9 @@ int mtl_present_fx_why(void) { return g_present_why[0]; }
 int mtl_present_sharp_why(void) { return g_present_why[1]; }
 int mtl_present_aa_why(void) { return g_present_why[2]; }
 void duo_harness_set_present_why(int fx, int sharp, int aa) { g_present_why[0] = fx; g_present_why[1] = sharp; g_present_why[2] = aa; }
+static int g_framegen_why;   // frame generation's status (nvn_framegen.inc, front.h DM_FG_*): a test sets it (duo_harness_set_framegen_why)
+int mtl_framegen_why(void) { return g_framegen_why; }
+void duo_harness_set_framegen_why(int why) { g_framegen_why = why; }
 static int g_web_touch;   // whether an offline HTML page is shown over the picture (web_apple.m is not in the harness)
 int front_web_touch(void) { return g_web_touch; }
 void front_web_shown(void);   // front_ios.m: the root lays out again (web_apple.m calls it at each change)

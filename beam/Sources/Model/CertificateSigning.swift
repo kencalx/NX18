@@ -156,9 +156,10 @@ enum PlistValue: Sendable, Equatable {
 }
 
 enum Resigner {
-    /// The built IPA's app, unpacked into `into` (the build folder's resign/): ditto keeps the IPA's file modes
+    /// The built IPA's app, unpacked into `into` (the build folder's resign/): ditto keeps the IPA's file modes. The install discards it after (discard)
     static func unpack(ipa: URL, into dir: URL) async throws -> URL {
         try? FileManager.default.removeItem(at: dir)
+        for old in discarded(beside: dir) { try? FileManager.default.removeItem(at: old) }   // a discard Beam quit in the middle of
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let r = try await Tool.run("/usr/bin/ditto", ["-x", "-k", ipa.path, dir.path])
         guard r.code == 0, let app = try? FileManager.default.contentsOfDirectory(at: dir.appending(path: "Payload"), includingPropertiesForKeys: nil).first(where: { $0.pathExtension == "app" })
@@ -188,6 +189,21 @@ enum Resigner {
         let r = try await Tool.run("/usr/bin/codesign", base + ["--entitlements", ent.path, app.path])
         guard r.code == 0 else { throw DeviceError.signing("Signing the game failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))") }
         guard await MemoryEntitlements.signed(app) else { throw DeviceError.signing(MemoryEntitlements.missingText) }
+    }
+
+    /// The unpacked app goes once it is installed, or the install failed: a whole copy of the game's app (about 16 GB for a Breath of the Wild-size game), and the next
+    /// install or renewal unpacks the IPA again anyway. It is renamed aside at once, so the next unpack never meets it, and deleted in the background
+    static func discard(_ dir: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return }
+        let aside = dir.deletingLastPathComponent().appending(path: ".\(dir.lastPathComponent)-discarded-\(UUID().uuidString)")
+        guard (try? fm.moveItem(at: dir, to: aside)) != nil else { try? fm.removeItem(at: dir); return }
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: aside) }
+    }
+
+    static func discarded(beside dir: URL) -> [URL] {
+        let prefix = ".\(dir.lastPathComponent)-discarded-"
+        return ((try? FileManager.default.contentsOfDirectory(at: dir.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(prefix) }
     }
 
     static func nestedCode(in app: URL) -> [URL] {

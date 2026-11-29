@@ -18,7 +18,10 @@
 #     finds that base by its specialized descriptor (checked on Ocarina of Time's libraries, macOS 27.2, metal-tt 32023); one that is not its library's first function, as a near = 0
 #     game's <key>_bp main0_z, from a library of its own (needs_cut). It cannot lower a function unspecialized ("cannot lower module
 #     with unresolved function constants"), and failed with "cannot find private metadata" on a side library (<key>_bx), which no base uses. A pair whose functions declare any other
-#     constant is left to the device (rest_pairs.tsv), as before (HOST_CONSTANTS)
+#     constant is left to the device (rest_pairs.tsv), as before (HOST_CONSTANTS). The pool read marks' dm_pool_mark_off (MARK_CONSTANT) is left undefined in that specialization, as the
+#     host's draws that keep the marks take it; a base whose functions declare it is in the archive twice, once more with it set (true: the marks compiled out), the base the frames
+#     without marks take (nvn_mtl.m pm_tick, pm_pso, FN_OFF_POOL_MARK), so their variants, built on the device in the background after the twin, come from the archive too. Not a
+#     pulling base (<key>_bp): only hybrid stand-ins draw with one, and they keep the marks
 # And a compute pipeline per compute shader, which depends on its function alone (the host makes it from the function, cps_new in nvn_mtl.m; the threadgroup size is the dispatch's):
 # the C rows of the profile's prewarm list (pso_manifest.tsv, recorded, in order), then every compute shader of its shader map (shader_map.tsv, stage compute), so a game whose list
 # names none (a provisional profile) still has them; per shader <key>_b, entry `entry`. Left out as the host would not find them: a reflection of another chain version or none, a
@@ -89,6 +92,11 @@ import vol_space   # the space metal-tt may write, with what APFS frees on deman
 # The function constants the host's prebuild sets in a base's functions (nvn_mtl.m pre_fn), by name: (index, bool value). A pair whose functions declare another constant is left to the
 # device: the host leaves it at its default, which metal-tt can do too, but no other constant was tried there, and one function metal-tt fails fails its whole group
 HOST_CONSTANTS = {'dm_border_off': (abi.BORDER_FC, True)}
+# The pool read marks' constant (dmsh_reflect.py POOL_MARK): undefined in the pipelines that keep the marks, true in their twin without them (script: every base, layout base and task /
+# mesh pipeline whose functions declare it; not the pulling bases, the compute pipelines and the stand-ins, which the host builds with the marks only). KNOWN: the constants the script specializes
+MARK_CONSTANT = 'dm_pool_mark_off'
+MARK_VALUE = (abi.POOL_MARK_FC, True)
+KNOWN_CONSTANTS = frozenset(HOST_CONSTANTS) | {MARK_CONSTANT}
 
 BATCH = 1000   # bases per metal-tt run: Odyssey's largest compiler lifetime footprint at this size was 2.065 GiB on an 8 GB M2
 COMPUTE_BATCH = 16   # compute pipelines per metal-tt run, JOBS runs at a time: one metal-tt keeps about 2-3 cores busy: Star Fox's 233 took 268 s in 16 groups against 453 s in one run (M5 Pro, background priority, a loaded Mac)
@@ -135,7 +143,7 @@ ADV_BLEND = {5: (B_ZERO, B_ZERO, B_ZERO, B_ZERO), 6: (B_ONE, B_ZERO, B_ONE, B_ZE
              14: (B_DA, B_ISA, B_ZERO, B_ONE), 15: (B_IDA, B_SA, B_ONE, B_ZERO), 16: (B_IDA, B_ISA, B_IDA, B_ISA), 17: (B_ONE,) * 4, 18: (B_ONE,) * 4, 19: (B_ONE,) * 4}
 # pso_skey (dm/gfx/nvn/nvn_pso_skey.h) as the host writes it, little-endian: vs[24], fs[24], vs_stage, fs_stage, merged, fz, the fz description (34 bytes), padding to 88, then pso_key:
 # two pointers, cfmt[8], dfmt, sfmt, samples, blend_en, chmask, a2c, blend_st[8] (8 bytes each), attr[16], stream[16] (8 bytes each), lmap[8], a pointer, atest, logic, attr_hi[16],
-# border, border_spare. Rows from before border, before attr_hi, and also before atest / logic, are shorter and read with those fields zero, as pso_skey_parse reads them (LENGTHS)
+# border, key_spare, pool_mark_off, pso_pad[2] (what was border_spare; offline both variants are built whatever a row's pool_mark_off: script). Rows from before border, before attr_hi, and also before atest / logic, are shorter and read with those fields zero, as pso_skey_parse reads them (LENGTHS)
 from pso_skey_layout import SKEY, KEY, LENGTHS   # noqa: E402 (beside this file, as dmsh_abi)
 D16, D32, S8, D32S8, X32S8 = 250, 252, 253, 260, 261   # nvn_pso_ds.h
 
@@ -327,9 +335,13 @@ def plan(lib_dir, chain, pairs, zero):
         vf, ff = fn(vl), fn(fl)
         if vf is None or ff is None: left['library'] += 1; continue
         if ventry not in vf or fentry not in ff: left['entry'] += 1; continue
-        if any(c not in HOST_CONSTANTS for c in vf[ventry] + ff[fentry]): rest.append((vk, fk)); continue   # script specializes HOST_CONSTANTS as the host does
-        b = (vl, ventry, fl, fentry)
-        if b not in seen: seen.add(b); bases.append(b)
+        if any(c not in KNOWN_CONSTANTS for c in vf[ventry] + ff[fentry]): rest.append((vk, fk)); continue   # script specializes HOST_CONSTANTS as the host does
+        entries = [fentry]   # and the early-test entry point a draw with a depth target takes (fragment_entry, pso_desc): a base of its own (upstream NXNative 1a54371cf)
+        early = fj.get('entry_early')
+        if isinstance(early, str) and early in ff and all(c in KNOWN_CONSTANTS for c in ff[early]): entries.append(early)
+        for e in entries:
+            b = (vl, ventry, fl, e)
+            if b not in seen: seen.add(b); bases.append(b)
     return bases, rest, left
 
 
@@ -345,7 +357,7 @@ def plan_compute(lib_dir, chain, shaders):
         try: fs = constants(lib_dir / f'{pc}.metallib')
         except (OSError, ValueError): left['library'] += 1; continue
         if entry not in fs: left['entry'] += 1; continue
-        if any(c not in HOST_CONSTANTS for c in fs[entry]): left['constants'] += 1; continue   # script specializes HOST_CONSTANTS, as cps_new looks the pipeline up
+        if any(c not in KNOWN_CONSTANTS for c in fs[entry]): left['constants'] += 1; continue   # script specializes HOST_CONSTANTS, as cps_new looks the pipeline up
         if (pc, entry) not in seen: seen.add((pc, entry)); pipes.append((pc, entry))
     return pipes, left
 
@@ -388,7 +400,7 @@ def parse_mesh_key(text):
                       'adv': v >> 37 & 0x3f, 'adv_npm': v >> 43 & 1, 'adv_ovl': v >> 44 & 3} if on else dict.fromkeys(('src_rgb', 'dst_rgb', 'src_a', 'dst_a', 'eq_rgb', 'eq_a', 'adv', 'adv_npm', 'adv_ovl'), 0))
     for i in range(8):
         if not cfmt[i]: blend_en &= ~(1 << i); chmask &= ~(0xf << 4 * i)
-    return {'vs': vs, 'fs': fs, 'cfmt': cfmt, 'samples': samples, 'blend_en': blend_en, 'chmask': chmask, 'a2c': a2c, 'blend': blend, 'atest': atest, 'logic': logic, 'border': border}
+    return {'vs': vs, 'fs': fs, 'cfmt': cfmt, 'dfmt': dfmt, 'sfmt': sfmt, 'samples': samples, 'blend_en': blend_en, 'chmask': chmask, 'a2c': a2c, 'blend': blend, 'atest': atest, 'logic': logic, 'border': border}
 
 
 def adv_blend(b):
@@ -436,6 +448,10 @@ def fragment_entry(k, fj, funcs):
     dual = bool(known and mask & 2 and fn == entry and src1 and not k.get('logic'))   # a logic operation takes the place of blending
     dual_fn = bool(dual and has(fj.get('entry_d')))
     if dual_fn: fn = fj['entry_d']
+    # pso_desc's early-test entry point of a texture-pool shader (entry_early, dmsh_reflect.pool_early_variant; DM_NVN_POOL_EARLY): in place of main0 itself, with no alpha test, alpha to
+    # coverage or logic operation, and a depth or stencil target
+    early = fj.get('entry_early')
+    if fn == entry and has(early) and not k.get('a2c') and not k.get('atest') and not k.get('logic') and (k.get('dfmt') or k.get('sfmt')): fn = early
     if not has(fn): return 'entry'
     if funcs[fn]: return 'constants'
     return fn, dual, dual_fn
@@ -488,7 +504,7 @@ def plan_mesh(lib_dir, chain, rows, zero):
         return fns[lib]
     # A function's constants the script cannot specialize as the host does: any but HOST_CONSTANTS, or any at all where the host takes the function unspecialized (no border
     # variant: the mesh shader's own object entry, which mtk_desc4 takes by fn4_of; every function of a row that keeps the border corrections)
-    def other(cs, plain=False): return any(plain or c not in HOST_CONSTANTS for c in cs)
+    def other(cs, plain=False): return any(plain or c not in KNOWN_CONSTANTS for c in cs)
     pipes, seen = [], set()
     left: dict[str, int] = dict.fromkeys(('key', 'reflection', 'stages', 'library', 'entry', 'constants', 'no pixel shader', 'side library', 'format'), 0)
     for task, text in rows:
@@ -609,7 +625,7 @@ def parse_render_key(text):
     vs, fs, (vs_stage, fs_stage, merged, fz) = cstr(b[0:24]), cstr(b[24:48]), b[48:52]
     cfmt = list(struct.unpack_from('<8I', b, KEY + 16))
     border, = struct.unpack_from('<I', b, KEY + 416)   # 1: the draw binds a sampler with a twin, so pso_build keeps the border corrections (off = !border)
-    _, _, samples, blend_en, chmask, a2c = struct.unpack_from('<6I', b, KEY + 48)
+    dfmt, sfmt, samples, blend_en, chmask, a2c = struct.unpack_from('<6I', b, KEY + 48)   # dfmt / sfmt: only whether there is one (fragment_entry's early-test entry point)
     raw = struct.unpack_from('<8Q', b, KEY + 72)
     attr = [struct.unpack_from('<I', b, KEY + 136 + 4 * i)[0] for i in range(16)] + [struct.unpack_from('<I', b, KEY + 352 + 4 * i)[0] for i in range(16)]
     stream = [struct.unpack_from('<2I', b, KEY + 200 + 8 * i) for i in range(16)]
@@ -622,7 +638,7 @@ def parse_render_key(text):
         on = blend_en >> i & 1
         blend.append({'src_rgb': v >> 3 & 0x7f, 'dst_rgb': v >> 10 & 0x7f, 'src_a': v >> 17 & 0x7f, 'dst_a': v >> 24 & 0x7f, 'eq_rgb': v >> 31 & 7, 'eq_a': v >> 34 & 7,
                       'adv': v >> 37 & 0x3f, 'adv_npm': v >> 43 & 1, 'adv_ovl': v >> 44 & 3} if on else dict.fromkeys(('src_rgb', 'dst_rgb', 'src_a', 'dst_a', 'eq_rgb', 'eq_a', 'adv', 'adv_npm', 'adv_ovl'), 0))
-    return {'vs': vs, 'fs': fs, 'vs_stage': vs_stage, 'fs_stage': fs_stage, 'merged': merged, 'fz': fz, 'cfmt': cfmt, 'samples': samples, 'blend_en': blend_en, 'chmask': chmask,
+    return {'vs': vs, 'fs': fs, 'vs_stage': vs_stage, 'fs_stage': fs_stage, 'merged': merged, 'fz': fz, 'cfmt': cfmt, 'dfmt': dfmt, 'sfmt': sfmt, 'samples': samples, 'blend_en': blend_en, 'chmask': chmask,
             'a2c': a2c, 'blend': blend, 'attr': [(a & 0xff, a >> 8 & 0x7ffff, a >> 27 & 0x1f) for a in attr], 'stream': stream, 'atest': atest, 'logic': logic,
             'border': border}
 
@@ -737,7 +753,7 @@ def plan_layout(lib_dir, chain, rows, zero, pair_bases=()):
             try: fns[lib] = constants(lib_dir / f'{lib}.metallib')
             except (OSError, ValueError): fns[lib] = None
         return fns[lib]
-    def other(cs, plain): return any(plain or c not in HOST_CONSTANTS for c in cs)   # as plan_mesh: script specializes HOST_CONSTANTS where pso_build takes fn_off's function
+    def other(cs, plain): return any(plain or c not in KNOWN_CONSTANTS for c in cs)   # as plan_mesh: script specializes HOST_CONSTANTS where pso_build takes fn_off's function
     pairs = set(pair_bases); out, seen = [], set()
     left: dict[str, int] = dict.fromkeys(('key', 'merged', 'specialized', 'side library', 'reflection', 'mesh', 'layer', 'primitive ID', 'library', 'entry', 'constants', 'format',
                                           'stride'), 0)
@@ -831,7 +847,7 @@ def plan_standins(lib_dir, chain, rows, zero, pair_bases=()):
         if lib == NOP_LIB: return set()   # the host's empty fragment reads nothing
         if lib not in locs: locs[lib] = user_locations(lib_dir / f'{lib}.metallib')
         return locs[lib]
-    def other(cs, plain): return any(plain or c not in HOST_CONSTANTS for c in cs)   # as plan_layout
+    def other(cs, plain): return any(plain or c not in KNOWN_CONSTANTS for c in cs)   # as plan_layout
     held = set(pair_bases); out, seen = [], set()
     left: dict[str, int] = dict.fromkeys(('key', 'merged', 'specialized', 'side library', 'reflection', 'mesh', 'no pulling library', 'layer', 'primitive ID', 'library', 'entry',
                                           'constants', 'pair base', 'interface'), 0)
@@ -957,31 +973,46 @@ def script(lib_dir, bases, computes=()):
     meshes = [p for p in computes if isinstance(p, MeshPipe)]; layouts = [p for p in computes if isinstance(p, LayoutBase)]
     computes = [p for p in computes if not isinstance(p, (MeshPipe, LayoutBase))]
     libs, fns, specs, declared, pipes = {}, {}, {}, {}, []
-    def fd(lib, entry):
+    def decl(lib, entry):
         if lib not in declared:
             try: declared[lib] = constants(lib_path(lib_dir, lib))
             except (OSError, ValueError): declared[lib] = {}   # plan read every base's libraries; one it could not read is not among them
-        cs = declared[lib].get(entry, ())
+        return declared[lib].get(entry, ())
+    def fd(lib, entry, pm=False):   # pm: the twin without the pool read marks (MARK_CONSTANT true where the function declares it)
+        cs = decl(lib, entry)
         source = cut_name(lib, entry) if needs_cut(declared[lib], entry) else lib   # see needs_cut: real_libraries writes it
         if source not in libs: libs[source] = {'label': source, 'path': str(Path(lib_path(lib_dir, source)).resolve())}
         label = f'{lib}.{entry}'
         if label not in fns: fns[label] = {'label': label, 'library': f'lib:{source}', 'name': entry}
         if not cs: return f'fnd:{label}'
-        if label not in specs:
-            specs[label] = {'label': f'{label}.host', 'function_descriptor': f'fnd:{label}',
-                            'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool', 'value': {'data': v}}
-                                                for i, v in sorted(HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS)]}
-        return f'fnd:{label}.host'
-    for vl, ve, fl, fe in bases:
-        pipes.append({'vertex_function_descriptor': fd(vl, ve), 'fragment_function_descriptor': fd(fl, fe),
-                      'color_attachments': [dict.fromkeys(COLOUR, 'Unspecialized') for _ in range(8)]})
-    for p in layouts: pipes.append(layout_descriptor(p, fd))
+        pm = pm and MARK_CONSTANT in cs
+        spec = f'{label}.host_pm' if pm else f'{label}.host'
+        if spec not in specs:
+            values = sorted([HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS] + ([MARK_VALUE] if pm else []))
+            specs[spec] = {'label': spec, 'function_descriptor': f'fnd:{label}',
+                           'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool', 'value': {'data': v}} for i, v in values]}
+        return f'fnd:{spec}'
+    def fd_pm(lib, entry): return fd(lib, entry, True)
+    def marked(*functions): return any(MARK_CONSTANT in decl(*f) for f in functions)
+    for vl, ve, fl, fe in bases:   # a pulling base (<key>_bp) once: only a hybrid stand-in draws with it, and stand-ins keep the marks; a vertex shader without stage inputs draws with its own
+        for f in (fd, fd_pm) if not vl.endswith('_bp') and marked((vl, ve), (fl, fe)) else (fd,):
+            pipes.append({'vertex_function_descriptor': f(vl, ve), 'fragment_function_descriptor': f(fl, fe),
+                          'color_attachments': [dict.fromkeys(COLOUR, 'Unspecialized') for _ in range(8)]})
+    for p in layouts:
+        for f in (fd, fd_pm) if not isinstance(p, StandIn) and marked(p.vert, p.frag) else (fd,): pipes.append(layout_descriptor(p, f))
     descriptors = {'render_pipeline_descriptors': pipes}
     if computes: descriptors['compute_pipeline_descriptors'] = [{'compute_function_descriptor': fd(lib, entry)} for lib, entry in computes]   # none: the script of bases alone, as before
-    if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, fd) for p in meshes]
+    if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, f) for p in meshes for f in ((fd, fd_pm) if marked(p.obj, p.mesh, p.frag) else (fd,))]
     functions_ = {'library_function_descriptors': list(fns.values())}
     if specs: functions_['specialized_function_descriptors'] = list(specs.values())   # none: the script as before, so other games' archive keys hold
     return {'libraries': list(libs.values()), 'function_descriptors': functions_, 'pipeline_descriptors': descriptors}
+
+
+def mark_twins(configuration, bases, pipes):
+    """How many of the pipelines script described twice, with and without the pool read marks (MARK_CONSTANT)"""
+    d = configuration['pipeline_descriptors']
+    one = len(bases) + sum(1 for p in pipes if isinstance(p, (MeshPipe, LayoutBase)))
+    return len(d.get('render_pipeline_descriptors', ())) + len(d.get('mesh_render_pipeline_descriptors', ())) - one
 
 
 def write_script(path, configuration):
@@ -993,17 +1024,29 @@ def write_script(path, configuration):
     finally: part.unlink(missing_ok=True)
 
 
+_LIB_DIGESTS = {}   # per run: each library's digest by its path and stat, so groups that share libraries read each once; a rewritten file or library image has another stat
+
+def _one_library_digest(path, host, image):
+    """image: the stat of the library image the path is in (shader_lib.py), which stands for every library in it; else the file's own"""
+    st = image or romfs.stat(path); k = (path, host, st.st_ino, st.st_size, st.st_mtime_ns)
+    if (d := _LIB_DIGESTS.get(k)) is not None: return d
+    lib = hashlib.sha256()
+    if host:   # compiled with this build, each time with another identifier: its functions by their hashes
+        lib.update(json.dumps(sorted(functions(path, hashes=True).items())).encode())
+    else:
+        with romfs.open(path, 'rb') as f:
+            while chunk := f.read(1 << 20): lib.update(chunk)
+    d = _LIB_DIGESTS[k] = lib.digest()
+    return d
+
 def library_digest(lib_dir, bases, computes=()):
     """The bytes metal-tt consumes: a profile/chain stamp does not change when the same shaders are rebuilt by another Metal compiler."""
     h = hashlib.sha256()
+    image = os.stat(lib_dir) if os.path.isfile(lib_dir) else None
     for name in sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {lib for p in computes for lib in pipe_libs(p)}):
         h.update(name.encode() + b'\0')
-        lib = hashlib.sha256()
-        if name in HOST_LIBS:   # compiled with this build, each time with another identifier: its functions by their hashes
-            lib.update(json.dumps(sorted(functions(HOST_LIBS[name], hashes=True).items())).encode()); h.update(lib.digest()); continue
-        with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
-            while chunk := f.read(1 << 20): lib.update(chunk)
-        h.update(lib.digest())
+        host = name in HOST_LIBS
+        h.update(_one_library_digest(HOST_LIBS[name], True, None) if host else _one_library_digest(os.path.join(lib_dir, f'{name}.metallib'), False, image))
     return h.hexdigest()
 
 
@@ -1292,6 +1335,8 @@ def main(argv=None):
     if layout_rows: print(f'pso_offline: {len(layout_rows)} render rows: {len(layouts)} layout bases, left out: ' + ', '.join(f'{k} {v}' for k, v in lleft.items()))
     if layout_rows and not a.no_standins: print(f'pso_offline: {len(layout_rows)} render rows: {len(standins)} stand-ins for {len({(s.vert[0], s.frag[0]) for s in standins})} '
                                                  'shader pairs, left out: ' + ', '.join(f'{k} {v}' for k, v in sleft.items()))
+    twins = mark_twins(configuration, bases, pipes)
+    if twins: print(f'pso_offline: {twins} of these pipelines are in the archive twice, with the pool read marks and without them (the frames without marks: {MARK_CONSTANT})')
     if a.script_only: (out / 'prebuilt.tsv').write_text(st); return 0
     if pairs and not bases and not rest and not layouts and not standins: sys.exit('[RED] pso_offline: no base to build')   # pairs, but the host would leave out every one: wrong or missing libraries
     if not pairs: print('pso_offline: no pairs (only a header)' + (': nothing to build, no archive' if not pipes else ''))   # a profile whose split found no pair (GitHub issue #338)

@@ -114,16 +114,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitAst(context, op.SrcA, op.SrcB, op.Imm11, (int)op.AlSize, op.P, op.Phys);
         }
 
-        internal static void EmitAst(EmitterContext context, int srcA, int data, int imm11, int alSize, bool p, bool phys)
+        // nxnative: rzVector (Ampere's AST): a vector store from RZ stores 0 in every component, as nvdisasm reads AST.64 / .96 / .128 a[x], RZ; without it the
+        // components past RZ are not stored (Maxwell's, unchanged)
+        internal static void EmitAst(EmitterContext context, int srcA, int data, int imm11, int alSize, bool p, bool phys, bool rzVector = false)
         {
+            bool zero = rzVector && data == RegisterConsts.RegisterZeroIndex;
+
             for (int index = 0; index < alSize + 1; index++)
             {
-                if (data + index > RegisterConsts.RegisterZeroIndex)
+                if (!zero && data + index > RegisterConsts.RegisterZeroIndex)
                 {
                     break;
                 }
 
-                Register rd = new(data + index, RegisterType.Gpr);
+                Register rd = new(zero ? data : data + index, RegisterType.Gpr);
 
                 if (phys)
                 {
@@ -162,7 +166,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // idxAddress: the whole attribute address of IPA.IDX (null otherwise)
         // nxnative: at (null: none) is the word of an Ampere IPA at an offset from the pixel centre (AIpa)
-        internal static void EmitIpa(EmitterContext context, Operand idxAddress, int imm10, IpaOp ipaOp, int srcB, bool sat, int dest, Operand at = null)
+        // nxnative: idxBySph (Ampere's IPA): the indexed form divides by w only the locations the SPH makes perspective, chosen by the index at run time when they
+        // differ (an attribute the SPH makes screen-linear or flat is read as it is, as at a fixed address); without it every location is (Maxwell's, unchanged)
+        internal static void EmitIpa(EmitterContext context, Operand idxAddress, int imm10, IpaOp ipaOp, int srcB, bool sat, int dest, Operand at = null, bool idxBySph = false)
         {
             Operand res;
 
@@ -173,9 +179,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 Operand offset = context.ISubtract(idxAddress, Const(AttributeConsts.UserAttributeBase));
                 Operand vecIndex = context.ShiftRightU32(offset, Const(4));
                 Operand elemIndex = context.BitwiseAnd(context.ShiftRightU32(offset, Const(2)), Const(3));
+                int used = 0;
+                int perspective = 0;
+
+                for (int i = 0; idxBySph && i < context.TranslatorContext.Definitions.ImapTypes.Length; i++)
+                {
+                    PixelImap type = context.TranslatorContext.Definitions.ImapTypes[i].GetFirstUsedType();
+                    used |= type != PixelImap.Unused ? 1 << i : 0;
+                    perspective |= type == PixelImap.Perspective ? 1 << i : 0;
+                }
 
                 res = context.Load(StorageKind.Input, IoVariable.UserDefined, null, vecIndex, elemIndex);
-                res = context.FPMultiply(res, context.Load(StorageKind.Input, IoVariable.FragmentCoord, null, Const(3)));
+                Operand overW = context.FPMultiply(res, context.Load(StorageKind.Input, IoVariable.FragmentCoord, null, Const(3)));
+
+                res = perspective == used ? overW
+                    : perspective == 0 ? res
+                    : context.ConditionalSelect(context.ICompareNotEqual(context.BitwiseAnd(context.ShiftRightU32(Const(perspective), vecIndex), Const(1)), Const(0)), overW, res);
             }
             else
             {

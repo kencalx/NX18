@@ -70,8 +70,50 @@ import Testing
         try p.run(); defer { p.terminate() }
         try await Task.sleep(for: .milliseconds(300))
         #expect(BuildPriority.descendants(of: p.processIdentifier).count == 2)
-        BuildPriority.set(pid: p.processIdentifier, background: true)   // runs taskpolicy on each; must not throw or hang
+        BuildPriority.set(pid: p.processIdentifier, background: true)   // setpriority on each, in this process; must not throw or hang
         BuildPriority.set(pid: p.processIdentifier, background: false)
+        #expect(BuildPriority.children(of: p.processIdentifier).count == 2)
+        #expect(BuildPriority.descendants(of: 999_999).isEmpty, "a process that is gone has none")
+    }
+    @Test func runningListForgetsEndedProcesses() {   // BuildPriority.running: a tool that ends before Beam records it leaves nothing behind for another process to take
+        let s = PidSet()
+        s.remove(42); s.insert(42)
+        #expect(s.all.isEmpty)
+        s.insert(43); #expect(s.all == [43]); s.remove(43)
+        #expect(s.all.isEmpty)
+    }
+}
+
+/// The Python module check's answers, kept per interpreter (NX18Checkout.probe): a stand-in check counts its runs
+@Suite struct ModuleProbeTests {
+    final class Count: @unchecked Sendable { private var n = 0, yes = true; private let l = NSLock()
+        func run() -> Bool { l.withLock { n += 1; return yes } }; func answer(_ b: Bool) { l.withLock { yes = b } }; var runs: Int { l.withLock { n } } }
+    @Test func answersAreKept() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "beam-probe-\(UUID().uuidString)"); defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let py = dir.appending(path: "python3"), link = dir.appending(path: "venv-python3")
+        try Data("#!/bin/sh\n".utf8).write(to: py); try FileManager.default.createSymbolicLink(at: link, withDestinationURL: py)
+        let c = Count(), probe = ModuleProbe(retry: .seconds(3600)) { _ in c.run() }
+        #expect(probe.hasModules(link.path)); #expect(probe.hasModules(link.path)); #expect(c.runs == 1, "a yes is kept")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_800_000_000)], ofItemAtPath: py.path)
+        c.answer(false)
+        #expect(!probe.hasModules(link.path)); #expect(c.runs == 2, "a changed interpreter, through the symlink, is checked again")
+        #expect(!probe.hasModules(link.path)); #expect(c.runs == 2, "a no is kept until retry")
+        #expect(!probe.hasModules(dir.appending(path: "gone").path)); #expect(c.runs == 2, "no interpreter: no, without a run")
+        c.answer(true); let fresh = ModuleProbe(retry: .seconds(3600)) { _ in c.run() }
+        #expect(fresh.hasModules(link.path)); #expect(c.runs == 3)
+        try FileManager.default.removeItem(at: link); try FileManager.default.createSymbolicLink(at: link, withDestinationURL: py)   // the .venv made again
+        c.answer(false)
+        #expect(!fresh.hasModules(link.path)); #expect(c.runs == 4, "a new link to the same Python is checked again")
+    }
+    @Test func aNoIsAskedAgain() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "beam-probe-\(UUID().uuidString)"); defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let py = dir.appending(path: "python3"); try Data("#!/bin/sh\n".utf8).write(to: py)
+        let c = Count(); c.answer(false)
+        let probe = ModuleProbe(retry: .zero) { _ in c.run() }
+        _ = probe.hasModules(py.path); c.answer(true)
+        #expect(probe.hasModules(py.path)); #expect(c.runs == 2, "modules installed after a no are seen at the next ask")
     }
 }
 

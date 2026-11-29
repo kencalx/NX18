@@ -68,6 +68,7 @@ uint64_t mtl_last_fence(void);                       // Fence value of the most 
 enum { POOL_STATS = 14 };
 void mtl_pool_stats(uint64_t s[POOL_STATS]);              // the pool tables' counts for the power line (nvn_mtl.m mtl_pool_stats)
 int mtl_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout
+const volatile uint64_t *mtl_done_word(void);   // the completed-fence word mtl_wait compares (g_done): a sync poll's sleep waits on it (DM_NVN_SYNCPOLL_WAKE)
 int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns);   // the same for a sync WindowAcquireTexture handed out (its own line in the wait ledger, DM_NVN_WAITS)
 void mtl_finish(void);                               // Wait for all submitted commands to complete
 void mtl_drain(void);                                // Wait for all commands on the queue (including presents) to complete: submit an empty command buffer and wait for it

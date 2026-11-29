@@ -32,6 +32,14 @@ sys_resource	0x1000000
 # MapPhysicalMemory refused past the 9 GB pool, as on Horizon: upstream's host turns it on for every Switch 2 game (NXNative a694f1799, not ported) and played this game so; NX 18's default is off
 mem_map_limit	on
 
+# ---- Frame rate ----
+# The game picks its own present interval from each frame's CPU time (sead::GameFrameworkNx's controller main+0x1bbee0, its [min, max] loaded by the ldp at main+0x1bbf54) and steps
+# 60 / interval a frame, so the host caps nothing; the interval floor raises that minimum to 2 at the 30 fps target (Battery Saver) and while the heat or Low Power Mode hold lasts,
+# and the game runs its own 30 fps path at its own speed (patch_nso.py "Interval floor", hle_nvn.c interval_floor_tick; Ghidra study 2026-11-28, E1). fps_target 60 is the
+# Frame rate row's default; its present interval stays the game's. DM_INTERVAL_FLOOR=0 leaves the game's own range
+fps_target	60
+interval_floor	ec47e6f8846d2a7b6892e2682845c725:0x1bbf54:29402e88
+
 # ---- Graphics ----
 # The game sets conditional rendering (SetRenderEnableConditional): upstream's host evaluates it for every game and played this one so; NX 18 evaluates it only with this key (without it, a red line and everything drawn)
 render_cond	on

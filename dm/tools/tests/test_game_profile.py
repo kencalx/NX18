@@ -73,6 +73,38 @@ class PresentSharpen(unittest.TestCase):   # the present's Sharpening by default
             self.assertNotEqual(rc, 0, v); self.assertIn('present_sharpen must be off, low, medium or high', out, v)
 
 
+class ViBufmax(unittest.TestCase):   # the display buffer tier's cap (hle_vi.c buf_max_cap): tiers 0 (720) to 3 (2160) per mode, -1 none; no lines without the key
+    def macros(self, rows):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ID).mkdir()
+            (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+            subprocess.run([sys.executable, str(GAME), 'header', ID, str(Path(d, ID) / 'game.h')], env={**os.environ, 'DM_GAMES_DIR': d}, check=True, capture_output=True)
+            return [l for l in (Path(d, ID) / 'game.h').read_text().splitlines() if 'VI_BUFMAX' in l]
+
+    def test_modes_and_the_default(self):
+        self.assertEqual(self.macros(''), [])   # without the key the header is unchanged: hle_vi.c's own -1
+        self.assertEqual(self.macros('vi_bufmax\toff\n'), ['#define DM_GAME_VI_BUFMAX_HANDHELD -1', '#define DM_GAME_VI_BUFMAX_DOCKED -1'])
+        self.assertEqual(self.macros('vi_bufmax\thandheld:720\n'), ['#define DM_GAME_VI_BUFMAX_HANDHELD 0', '#define DM_GAME_VI_BUFMAX_DOCKED -1'])
+        self.assertEqual(self.macros('vi_bufmax\tdocked:1440 handheld:1080\n'), ['#define DM_GAME_VI_BUFMAX_HANDHELD 1', '#define DM_GAME_VI_BUFMAX_DOCKED 2'])
+
+    def test_rejected_values(self):
+        for v in ('720', 'handheld:1280', 'handheld:720 handheld:1080', 'tv:720', 'off handheld:720'):
+            rc, out = header(f'vi_bufmax\t{v}\n')
+            self.assertNotEqual(rc, 0, v); self.assertIn('vi_bufmax must be off', out, v)
+
+
+class PresentUpscale(unittest.TestCase):   # the present's Upscaling by default (settings.tsv DM_PRESENT_UPSCALE's values; nvn_mtl.m fx_mode when the variable is unset)
+    def test_values_and_the_default(self):
+        for rows, want in (('', '"off"'), ('present_upscale\toff\n', '"off"'), ('present_upscale\tmetalfx\n', '"metalfx"')):
+            rc, _ = header(rows); self.assertEqual(rc, 0, rows)
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, ID).mkdir(); (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+                subprocess.run([sys.executable, str(GAME), 'header', ID, str(Path(d, ID) / 'game.h')], env={**os.environ, 'DM_GAMES_DIR': d}, check=True, capture_output=True)
+                self.assertIn(f'#define DM_GAME_PRESENT_UPSCALE {want}', (Path(d, ID) / 'game.h').read_text(), rows)
+        for v in ('1', 'MetalFX', 'on'):
+            rc, out = header(f'present_upscale\t{v}\n'); self.assertNotEqual(rc, 0, v); self.assertIn('present_upscale must be off or metalfx', out, v)
+
+
 class PresentTrim(unittest.TestCase):   # DM_PRESENT_TRIM's K by default (nvn_mtl.m present_trim_k): display-link ticks in a row with two or more frames waiting before one is dropped
     def macro(self, rows, gid=None):
         with tempfile.TemporaryDirectory() as d:
@@ -582,9 +614,90 @@ class PassAlternate(unittest.TestCase):   # passes drawn every other frame by sh
 
     def test_profiles_that_set_it(self):   # Donkey Kong Bananza alone: its 128x128 view and its RG11B10Float cubes, both off in its Quality preset
         on = {t.parent.name: l.split('\t')[1] for t in sorted((REPO / 'dm/games').glob('*/game.tsv')) for l in t.read_text(encoding='utf-8').splitlines() if l.startswith('pass_alternate\t')}
-        self.assertEqual(on, {'040074A01BF12000': '128x128:92/252,cube:92', '0400486024DEC000': 'cube:92'})
+        self.assertEqual(on, {'040074A01BF12000': '128x128:92/252,cube:92', '0400486024DEC000': 'cube:92', '0100F2C0115B6000': 'cube:92'})
         rows = (REPO / 'dm/games/040074A01BF12000/game.tsv').read_text(encoding='utf-8').splitlines()
         for sw in ('DM_NVN_PASS_ALT', 'DM_NVN_CUBE_ALT'): self.assertIn(f'preset\tquality\t{sw}=0', rows)
+
+
+
+class PassAlternateSites(unittest.TestCase):   # passes drawn every other frame by the game's call site (hle_nvn.c nvn_pass_site_alt; off unless DM_NVN_PASS_ALT_LR=1): <main build ID>:<offsets>
+    B = '0123456789abcdef0123456789abcdef'
+    BUILD = f'build\tv0\t1.0.0\tmain={B}\n'   # the build the offsets are of: a build row's main
+
+    def test_values_and_the_default(self):
+        none = ['#define DM_GAME_ALT_SITE_N 0', '#define DM_GAME_ALT_SITE_BUILD ""', '#define DM_GAME_ALT_SITES {0}']
+        self.assertEqual(profile_macros('', 'ALT_SITE'), none)   # without the key: none
+        self.assertEqual(profile_macros('pass_alternate_sites\toff\n', 'ALT_SITE'), none)
+        self.assertEqual(profile_macros(self.BUILD + f'pass_alternate_sites\t{self.B}:0x24a9e4\n', 'ALT_SITE'),
+                         ['#define DM_GAME_ALT_SITE_N 1', f'#define DM_GAME_ALT_SITE_BUILD "{self.B}"', '#define DM_GAME_ALT_SITES {0x24a9e4}'])
+        self.assertEqual(profile_macros(self.BUILD + f'pass_alternate_sites\t{self.B}:0x24a9e4,0x2611f0\n', 'ALT_SITE')[2], '#define DM_GAME_ALT_SITES {0x24a9e4, 0x2611f0}')
+        most = ','.join(hex(4 * (i + 1)) for i in range(32))   # 32 sites, the most (Ocarina of Time names 25)
+        self.assertEqual(profile_macros(self.BUILD + f'pass_alternate_sites\t{self.B}:{most}\n', 'ALT_SITE')[0], '#define DM_GAME_ALT_SITE_N 32')
+        self.assertEqual(profile_macros('pass_alternate\tcube:92\n', 'PASS_ALT_N'), ['#define DM_GAME_PASS_ALT_N 1'])   # the shapes as before beside it
+
+    def test_rejected_values(self):
+        B = self.B
+        for v in ('on', '0x24a9e4', f'{B}', f'{B}:', f'{B}:24a9e4', f'{B}:0x24a9e5', f'{B}:0x0', f'{B}:0x24a9e4,', f'{B}:0x24a9e4,0x24a9e4', f'{B[:-1]}:0x24a9e4', f'{B.upper()}:0x24a9e4',
+                  f'{B}:0x24a9e4 0x2611f0', f'{B}:' + ','.join(hex(4 * (i + 1)) for i in range(33)), f'{"f" * 32}:0x24a9e4', ''):   # the next to last: no build row has that main
+            rc, out = header(self.BUILD + f'pass_alternate_sites\t{v}\n')
+            self.assertNotEqual(rc, 0, v); self.assertIn('pass_alternate_sites', out, v)
+
+    def test_profiles_that_set_it(self):   # Ocarina of Time alone, on its v131072 main; no preset turns DM_NVN_PASS_ALT_LR on yet in any profile
+        on = {t.parent.name: l.split('\t')[1] for t in sorted((REPO / 'dm/games').glob('*/game.tsv')) for l in t.read_text(encoding='utf-8').splitlines() if l.startswith('pass_alternate_sites\t')}
+        self.assertEqual(list(on), ['0400486024DEC000'])
+        main, sites = on['0400486024DEC000'].split(':')
+        self.assertEqual(main, 'e0f3ccfaf50065ae4ea01eb5aeb13b1a')
+        self.assertEqual(len(sites.split(',')), 25)   # bloom 9, depth of field 8, skin blur 2, blur pyramid 1, SSAO 5 (the callers' return addresses, game.tsv)
+        for t in (REPO / 'dm/games').glob('*/game.tsv'):
+            rows = t.read_text(encoding='utf-8').splitlines()
+            self.assertFalse([r for r in rows if r.startswith('preset\t') and 'DM_NVN_PASS_ALT_LR' in r], f'{t.parent.name}: off in every preset until the owner chooses')
+
+class PassLrSkip(unittest.TestCase):   # the bind wrappers a pass's call site is named past (hle_nvn.c site_pick, DM_NVN_PASS_LR): <main build ID>:<start>-<end>,...
+    B = '0123456789abcdef0123456789abcdef'
+    BUILD = f'build\tv0\t1.0.0\tmain={B}\n'
+
+    def test_values_and_the_default(self):
+        none = ['#define DM_GAME_LR_SKIP_N 0', '#define DM_GAME_LR_SKIP_BUILD ""', '#define DM_GAME_LR_SKIP {0}']
+        self.assertEqual(profile_macros('', 'LR_SKIP'), none)
+        self.assertEqual(profile_macros('pass_lr_skip\toff\n', 'LR_SKIP'), none)
+        self.assertEqual(profile_macros(self.BUILD + f'pass_lr_skip\t{self.B}:0x1144000-0x1146000\n', 'LR_SKIP'),
+                         ['#define DM_GAME_LR_SKIP_N 1', f'#define DM_GAME_LR_SKIP_BUILD "{self.B}"', '#define DM_GAME_LR_SKIP {0x1144000, 0x1146000}'])
+        self.assertEqual(profile_macros(self.BUILD + f'pass_lr_skip\t{self.B}:0x1790000-0x17c6000,0x1144000-0x1146000\n', 'LR_SKIP')[2],
+                         '#define DM_GAME_LR_SKIP {0x1144000, 0x1146000, 0x1790000, 0x17c6000}')   # sorted by start
+        most = ','.join(f'{hex(0x100 * i)}-{hex(0x100 * i + 0x80)}' for i in range(8))
+        self.assertEqual(profile_macros(self.BUILD + f'pass_lr_skip\t{self.B}:{most}\n', 'LR_SKIP')[0], '#define DM_GAME_LR_SKIP_N 8')
+
+    def test_rejected_values(self):
+        B = self.B
+        for v in ('on', '0x100-0x200', f'{B}', f'{B}:', f'{B}:0x100', f'{B}:0x200-0x100', f'{B}:0x100-0x100', f'{B}:0x101-0x200', f'{B}:0x100-0x202', f'{B}:0x100-0x300,0x200-0x400',
+                  f'{B}:0x100-0x200,', f'{B}:100-200', f'{B.upper()}:0x100-0x200', f'{B}:' + ','.join(f'{hex(0x100 * i)}-{hex(0x100 * i + 0x80)}' for i in range(9)), f'{"f" * 32}:0x100-0x200', ''):
+            rc, out = header(self.BUILD + f'pass_lr_skip\t{v}\n')
+            self.assertNotEqual(rc, 0, v); self.assertIn('pass_lr_skip', out, v)
+
+    def test_profiles_that_set_it(self):   # Pokopia, Fortune's Weave and Fast Fusion, on the mains of the S2 Ghidra study (2026-11-28, E7), each a build row of its profile
+        on = {t.parent.name: l.split('\t')[1] for t in sorted((REPO / 'dm/games').glob('*/game.tsv')) for l in t.read_text(encoding='utf-8').splitlines() if l.startswith('pass_lr_skip\t')}
+        self.assertEqual(on, {'0400A3A01EE4C000': '76a489f3bd3642fa5e18bd83d32c98ba:0x1144000-0x1146000,0x1790000-0x17c6000',
+                              '04007EF01F8AE000': 'db93b0125f4850601d61c3edde012f8e:0x55c00-0x56000',
+                              '040041E0212AE000': 'e76e60ef4fe21decb40223b5de5e6396:0xf5500-0xf5548,0xf58c4-0xf58fc,0x106000-0x123000'})
+
+
+class HeatGpuStretch(unittest.TestCase):   # the stretch family (nvn_mtl.m post_run; hle_nvn.c scale_set) and the GPU headroom through it (drs_gpu_scale; hle_nvn.c drs_gpu_tick)
+    FAMILY = ['0400380020056000', '040041E0212AE000', '040074A01BF12000', '0400C3F00006E000']   # Splatoon Raiders, Fast Fusion, Donkey Kong Bananza, Mario Kart World
+
+    def test_values_and_the_default(self):
+        self.assertEqual(profile_macros('', 'HEAT_GPU_STRETCH'), ['#define DM_GAME_HEAT_GPU_STRETCH 0'])
+        self.assertEqual(profile_macros('heat_gpu_stretch\ton\n', 'HEAT_GPU_STRETCH'), ['#define DM_GAME_HEAT_GPU_STRETCH 1'])
+        self.assertEqual(profile_macros('', 'DRS_GPU_SCALE'), ['#define DM_GAME_DRS_GPU_SCALE 0'])
+        self.assertEqual(profile_macros('heat_gpu_stretch\ton\ndrs_gpu_scale\ton\n', 'DRS_GPU_SCALE'), ['#define DM_GAME_DRS_GPU_SCALE 1'])
+        rc, out = header('drs_gpu_scale\ton\n')   # the controller needs a live lever: the stretch, or a patches.py with ctx.live_scale
+        self.assertNotEqual(rc, 0); self.assertIn('drs_gpu_scale', out)
+
+    def test_profiles_that_set_it(self):   # every game whose dynamic resolution reads its report span; the headroom controller off in each one's Quality preset (Quality takes no trade)
+        def rows(t): return t.read_text(encoding='utf-8').splitlines()
+        games = sorted((REPO / 'dm/games').glob('*/game.tsv'))
+        self.assertEqual([t.parent.name for t in games if 'heat_gpu_stretch\ton' in rows(t)], self.FAMILY)
+        self.assertEqual([t.parent.name for t in games if 'drs_gpu_scale\ton' in rows(t)], self.FAMILY)
+        for g in self.FAMILY: self.assertIn('preset\tquality\tDM_DRS_GPU_SCALE=0', rows(REPO / 'dm/games' / g / 'game.tsv'), g)
 
 
 if __name__ == '__main__':

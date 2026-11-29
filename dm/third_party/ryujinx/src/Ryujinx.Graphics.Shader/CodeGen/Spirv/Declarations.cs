@@ -658,6 +658,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                         context.Decorate(spvVar, Decoration.NoPerspective);
                         break;
                 }
+
+                // nxnative: an attribute an Ampere IPA reads at the centroid (ShaderDefinitions.CentroidInputs): MSL centroid_perspective / centroid_no_perspective
+                if (iq != PixelImap.Constant &&
+                    !isPerPatch &&
+                    ioVariable == IoVariable.UserDefined &&
+                    context.Definitions.Stage == ShaderStage.Fragment &&
+                    (context.Definitions.CentroidInputs & (1 << ioDefinition.Location)) != 0)
+                {
+                    context.Decorate(spvVar, Decoration.Centroid);
+                }
             }
             else if (context.Definitions.TryGetTransformFeedbackOutput(
                 ioVariable,

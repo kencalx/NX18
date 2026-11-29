@@ -55,6 +55,21 @@ fps_target	60
 # and its old clock rescue fired 8 times without lifting it, so the kick turns that rescue off (NX18-X2.0 gpu-clock-collapse.md). DM_CLOCK_KICK=0 / DM_PRESENT_REPEAT=0 turn them off
 clock_kick	120
 present_repeat	on
+# Battery Saver's picture trades (owner's preset plan: 30 fps, the lowest resolution, the cuts; NX18-X2.0 zelda-ghidra-2026-11-28.md P2 / P4), patches.py quality_trims on 1.4.3, read
+# from the state page while the game runs, so the in-game menu's preset change applies at once. The screen-space shadow blur at one repetition (two passes; the field's env set
+# asks for three, six passes): shadow edges get harder. DM_TOTK_SHADOW_BLUR=0 in env.txt is the A/B's other arm. Gain unmeasured (estimate 0.1-0.4 ms GPU, power only)
+preset	battery	DM_TOTK_SHADOW_BLUR=1
+# SSAO off (bit 0) and depth of field off (bit 1), as the game's own env parameters turn them off: no ambient occlusion in creases and under objects, the far field sharp.
+# DM_TOTK_POSTFX=0 is the A/B's other arm. Gain unmeasured. Balanced and Quality keep both (Balanced's only trade is the cube probes below)
+preset	battery	DM_TOTK_POSTFX=3
+# The environment cube probes' filter and mip chain at half rate, as Ocarina of Time's and Donkey Kong Bananza's (pass_alternate cube:<colour>, nvn_pass_alt.h; NX18-X2.0
+# zelda-ghidra-2026-11-28.md P1). Mac pass dump (2026-11-28, the opening under Hyrule Castle): each frame draws one face of a 64x64 RG11B10Float cube (Metal format 92) with a
+# depth target, which stays every frame (a pass with depth is not taken), then filters two faces of another 64x64 RG11B10Float cube through five levels (10 passes, no depth),
+# so the six faces cycle over three frames. Those filter passes keep the previous frame's picture on every other frame they run: reflections and the cube's ambient light follow
+# the scene a frame later. A picture trade for Balanced and Battery Saver (Balanced's only trade); Quality draws it every frame (DM_NVN_CUBE_ALT=0). Gain unmeasured (estimate
+# 0.3-0.6 ms phone GPU, power only)
+pass_alternate	cube:92
+preset	quality	DM_NVN_CUBE_ALT=0
 
 # ---- Shader split (shader_split.py) ----
 shader_groups	/Shader/ApplicationPackage=layout /Shader/=shader /Effect/=effect /UI/=layout

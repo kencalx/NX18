@@ -182,7 +182,23 @@ if BUILD_ID not in PATCHES['OBS'] and PATCHES['MATCH_OBS'].get(os.path.basename(
 # The frame step state page is the page after the key page. An appended patch area starts on the first 64 KB boundary after the key page, which is that page itself when the key
 # page ends on such a boundary (Hades II's v0 main): a main that gets the state page then starts its patch area 64 KB later. Nothing has been written to the patch area yet, and
 # every other module keeps its layout
-if (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and NAME == 'main' and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x4000 + 0x1000:
+# The profile's interval floor (game.tsv interval_floor <main build ID>:<offset>:<original word>, "Interval floor" below): (offset, word) of its site in this main, or None
+def profile_rows(key):   # the values of a key in the repository profile DM_GAME names (read as the build rows above are)
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games', os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), 'game.tsv'), encoding='utf-8') as f:
+            return [c[1].strip() for c in (r.split('\t') for r in f.read().splitlines()) if c[0].strip() == key and len(c) > 1]
+    except OSError: return []
+INTERVAL_FLOOR = None
+if NAME == 'main' and os.environ.get('DM_GAME'):
+    for v_ in profile_rows('interval_floor'):
+        m_ = re.fullmatch(r'([0-9a-f]{32}):0x([0-9a-f]+):([0-9a-f]{8})', v_)
+        assert m_, f'interval_floor must be <main build ID>:0x<offset>:<original word>: {v_!r}'
+        if m_[1] == BUILD_ID: INTERVAL_FLOOR = (int(m_[2], 16), int(m_[3], 16))
+# A switch page: the frame step state page's place and layout for a main without a frame step. It holds the game switches of the build's STUBS when the stub function asks
+# for one (switches = True on it: Fire Emblem Fortune's Weave, Pokémon Pokopia, Star Fox) and the interval floor's host word (state +0xf8). The fixups table names it SWITCH_STATE_OFF,
+# not FPS_STATE_OFF, so the host never takes the main for one with a frame step (hle_nvn.c reads dm_fps_state for that); the loader writes its ENV rows as for a state page
+SW_WANT = NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False))
+if (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT) and NAME == 'main' and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x4000 + 0x1000:
     PATCH_OFF += 0x10000
 for off, ob, nb, why in cuts:
     ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
@@ -1771,19 +1787,33 @@ obs += region_obs
 # its first stub (0 = off), +0x30 u64 vsyncs stepped (the stubs; logged by the host to check the game's speed), +0x40 u32 1 = the game's own dynamic resolution runs, 0 = its
 # stub holds full resolution (DM_DYNAMIC_RESOLUTION, written by the loader; the stub declares the DYNAMIC_RESOLUTION capability), +0x64 float the camera aspect the host asks for
 # (Ultrawide on a wider screen: its width / height; 0 = the game's own), +0x68 float the aspect the camera stub last wrote, stored after it (the CAMERA_ASPECT capability: Breath of the
-# Wild 1.9.0 and Tears of the Kingdom 1.4.3; loader.c dm_game_aspect). Stub bodies assembled with clang
+# Wild 1.9.0 and Tears of the Kingdom 1.4.3; loader.c dm_game_aspect), +0x100..+0x3ffc a build's own fields, among them its game switches (ctx.env below: Breath of the Wild 1.9.0's
+# DM_BOTW_* at +0x300.., Tears of the Kingdom 1.4.3's DM_TOTK_* at +0x300 / +0x304, Ocarina of Time v131072's DM_OOT_PRESENT_NOWAIT at +0x2a0, from its STUBS). Stub bodies assembled with clang
 # A build's stubs are FRAME_STEP[build ID](ctx) in its patches.py: ctx.here() / ctx.emit(word) assemble into the patch area, ctx.site(offset, original bytes) asserts a site and that it is
 # no rewrite site, ctx.put(offset, words, reason) writes it (listed with the cuts), ctx.state is the state page's offset, ctx.render_scale = n marks a render-scale stub that takes scales up to n (1: it only lowers the game's size),
 # ctx.live_scale = 1 one that also reads the host's live factor at +0x14 (LIVE_SCALE in the fixups table: the host sets the heat ladder's resolution rungs there),
 # ctx.words(offset, n) the n words at a site ctx.site checked (a stub that replays them), ctx.build the module's build ID (a matched stub's part bound to one build), ctx.others the other functions a MATCH_FRAME_STEP rule names, ctx.found what an anchored rule's find returned, ctx.address(offset) the data address an adrp there and the add / load / store after it make (in the original
 # text: the fingerprints mask those pages, so a matched stub reads the globals it needs from its functions), and ctx.capabilities.add(name) declares a launcher capability the
-# stubs provide (written as CAPABILITIES are)
+# stubs provide (written as CAPABILITIES are). ctx.env(name, off, default, lo, hi) declares a profile switch the stubs read: a u32 at state +off that the loader writes from
+# the environment variable name when the game starts and again about once a second while it runs, so a preset picked in game applies (0 or lo..hi; unset or empty: default),
+# and a game's own switch needs no host code (ENV:<name>:<default>:<lo>:<hi> rows in the fixups table; loader.c state_env_apply, dm_state_env_tick)
 FRAME_STEP = PATCHES['FRAME_STEP']
 FS_STATE_OFF = 0
 STEP_MAX = 0   # n = the stubs give the game steps of at most n vsyncs (ctx.step_max): the fixups table says so (STEP_MAX n), and the host holds frames at most n vsyncs (nvn_fstep.h smax; upstream 1e3fd031)
 RENDER_SCALE = 0   # n = the build has a render-scale stub (state +0x10) that takes scales up to n: the fixups table says so (RENDER_SCALE n), the loader holds DM_RENDER_SCALE to it and the launcher offers the setting up to it (dm/games/settings.tsv)
 LIVE_SCALE = 0   # 1 = its render-scale stubs also read the host's live factor at state +0x14 (ctx.live_scale): the fixups table says so (LIVE_SCALE 1), and the host sets the heat ladder's resolution rungs and the GPU clock rescue there (hle_nvn.c scale_set)
 FS_CAPABILITIES = set()   # capabilities the frame step stubs declare (ctx.capabilities)
+FS_ENV = {}   # name -> (state offset, default, lo, hi): the profile switches the frame step stubs read (ctx.env; loader.c state_env)
+SW_STATE_OFF = 0   # the switch page (SW_WANT above), when the main has no frame step state page
+INTERVAL_FLOOR_WORD = 0xf8   # the interval floor's u32 in the state page, written by the host (hle_nvn.c interval_floor_tick)
+def fs_env(name, off, default, lo, hi):
+    assert re.fullmatch(r'DM_[A-Z0-9_]+', name) and len(name) <= 38 and name not in FS_ENV, f'frame step switch: a new DM_ name of at most 38 characters: {name!r}'
+    assert off % 4 == 0 and 0x100 <= off <= 0x3ffc and off not in {o for o, *_ in FS_ENV.values()}, f'frame step switch {name}: a free word of the state page past +0x100: {off:#x}'
+    assert 0 <= lo <= hi < 1 << 31 and (default == 0 or lo <= default <= hi), f'frame step switch {name}: 0 or lo <= default <= hi: {default}, {lo}, {hi}'
+    assert FS_STATE_OFF or SW_STATE_OFF, f'game switch {name}: the main has no state page (a frame step, or a switch page: switches = True on its STUBS function), so ctx.state is 0: its stub would read the image\'s first page and no ENV row would be written'
+    assert FAR or (FS_STATE_OFF or SW_STATE_OFF) + off + 4 <= PATCH_OFF, f'frame step switch {name}: state +{off:#x} is past the state page'
+    assert off != INTERVAL_FLOOR_WORD or not INTERVAL_FLOOR, f'frame step switch {name}: state +{off:#x} is the interval floor\'s word'
+    FS_ENV[name] = (off, default, lo, hi)
 if (BUILD_ID in FRAME_STEP or FS_MATCH) and NAME == 'main':
     FS_STATE_OFF = KEY_PAGE_OFF + 0x4000
     if FAR:
@@ -1791,6 +1821,10 @@ if (BUILD_ID in FRAME_STEP or FS_MATCH) and NAME == 'main':
         # Reserve the frame state after the key page there too; stubs reach it by ADRP.
         IMAGE_SIZE = FS_STATE_OFF + 0x4000
     assert FS_STATE_OFF % 0x1000 == 0 and (FAR or FS_STATE_OFF + 0x40 <= PATCH_OFF) and not any(IMG[FS_STATE_OFF:]), 'frame step state page'
+elif SW_WANT:   # the switch page, where the state page would be (the patch area moved past it above when it started there)
+    SW_STATE_OFF = KEY_PAGE_OFF + 0x4000
+    if FAR: IMAGE_SIZE = SW_STATE_OFF + 0x4000
+    assert SW_STATE_OFF % 0x1000 == 0 and (FAR or SW_STATE_OFF + 0x100 <= PATCH_OFF) and not any(IMG[SW_STATE_OFF:]), 'switch page'
 # What frame step and stub code (STUBS below) may write: a site whose original bytes match and that holds no rewrite site, the cuts list (<name>.cuts.tsv) that names it, and
 # data addresses read from the original text
 def stub_site(off, orig, what):
@@ -1821,7 +1855,7 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
     use_area(0); fs = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'frame step'),
                                             put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if FS_MATCH else ''), 'frame_step'),
                                             state=FS_STATE_OFF, render_scale=0, live_scale=0, step_max=0, base=FS_MATCH[1] if FS_MATCH else 0, others=FS_MATCH[2] if FS_MATCH else {},
-                                            found=FS_MATCH[3] if FS_MATCH else None, capabilities=set(), address=lambda off: stub_address(off, 'frame step'), build=BUILD_ID,
+                                            found=FS_MATCH[3] if FS_MATCH else None, capabilities=set(), address=lambda off: stub_address(off, 'frame step'), build=BUILD_ID, env=fs_env,
                                             words=lambda off, n: list(struct.unpack_from(f'<{n}I', IMG, off)))   # a checked site's words, to replay them
     _fs_puts = stats.get('frame_step', 0)
     (FS_MATCH[0]['stub'] if FS_MATCH else FRAME_STEP[BUILD_ID])(fs); RENDER_SCALE = fs.render_scale; LIVE_SCALE = fs.live_scale; STEP_MAX = fs.step_max; FS_CAPABILITIES = fs.capabilities
@@ -1834,13 +1868,49 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 
 # ---- Stubs (the modules whose patch file has STUBS of their build) ----
 # A fix of the game's own code that needs more instructions than its sites hold: STUBS[build ID](ctx) in its patches.py assembles them into the patch area and branches there from
-# its sites, with the frame step's ctx (here / emit / site / put / address, above) and no state page, so the host's pacing does not change (FRAME_STEP would also make the host take
-# the main for one with a frame step). A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
+# its sites, with the frame step's ctx (here / emit / site / put / address, above) and no state page of its own, so the host's pacing does not change (FRAME_STEP would also make the host take
+# the main for one with a frame step). ctx.state is the frame step's state page, or the switch page below, when the main has one (0 otherwise), and ctx.env declares a game switch there as the frame step's
+# ctx.env does (Ocarina of Time's present without the GPU wait, DM_OOT_PRESENT_NOWAIT at state +0x2a0); ctx.orig_words(offset, n) reads the text as the file has it, to check an instruction
+# a site depends on that may be a rewrite site itself (Mario Kart World's ldadd claims); ctx.area(offset) puts what follows in the patch area that reaches that site (a text longer than
+# a branch reaches has two, TWO: Star Fox's sites past SPLIT need the back one). A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
+# A main with no frame step whose stubs read game switches (Donkey Kong Bananza v458752's preset trades, Fortune's Weave, Pokopia, Star Fox) sets switches = True on its STUBS
+# function: it gets the switch page after the key page (SW_WANT above), ctx.state is its offset, and the fixups table names it SWITCH_STATE_OFF, not FPS_STATE_OFF, so the host
+# installs its switches (loader.c install_switch_page) and reads them again about once a second, while it keeps the game's own pacing (hle_nvn.c dm_fps_state stays NULL).
+# A ctx.env in a main with neither page stops the rewrite (fs_env)
 STUBS = PATCHES['STUBS']
 if BUILD_ID in STUBS:
     use_area(0); STUBS[BUILD_ID](types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
-                                                       put=lambda off, words, why: stub_put(off, words, why, 'stub'), address=lambda off: stub_address(off, 'stub')))
+                                                       put=lambda off, words, why: stub_put(off, words, why, 'stub'), address=lambda off: stub_address(off, 'stub'),
+                                                       state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
+                                                       orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off))))   # the text's words as the file has them, before any rewrite
+
+# ---- Interval floor (the profile's interval_floor: Super Mario Bros. Wonder – Nintendo Switch 2 Edition 1.2.1) ----
+# A game that picks its own present interval from its frame's CPU time, clamped to a [min, max] pair it loads with one ldp (EPD's sead::GameFrameworkNx interval controller), and steps
+# by 60 / the interval it chose, has nothing for the host to cap: a present cap alone would run it in slow motion. The profile names that ldp; the stub after it raises the minimum
+# (its first register) to the host's word at state +0xf8 (INTERVAL_FLOOR_WORD; 0 = none yet, 1 = the game's own choice, 2 = at least 2 vsyncs, 30 fps), so the game's own 30 fps path
+# runs, speed and all. The host writes 2 while the 30 fps target or the heat / Low Power Mode hold is in force (hle_nvn.c interval_floor_tick, engine_hold_applies), 1 otherwise.
+# The stub keeps the flags (no compare: max(min, floor) as min + ((floor - min) & ~((floor - min) >> 31))) and writes only x16, x17 and the ldp's own first register; the profile row
+# says the function never reads x16 / x17 (checked by disassembly). The fixups table's INTERVAL_FLOOR row tells the host where the word is
+if INTERVAL_FLOOR:
+    off_, w_ = INTERVAL_FLOOR; page_ = FS_STATE_OFF or SW_STATE_OFF
+    assert page_ and not FS_STATE_OFF, 'interval floor: a main with a frame step has the host\'s step already'
+    ins_ = dis(w_, off_)
+    assert w_ & 0xffc00000 == 0x29400000, f'interval floor: main+{off_:#x} is not ldp w, w, [xN, #imm] (signed offset): {ins_.mnemonic} {ins_.op_str}'
+    rt_, rn_, rt2_ = w_ & 31, (w_ >> 5) & 31, (w_ >> 10) & 31
+    assert not {rt_, rt2_, rn_} & {16, 17, 18, 31} and rt_ != rt2_, f'interval floor: main+{off_:#x} uses x16, x17, x18 or sp: {ins_.op_str}'
+    stub_site(off_, struct.pack('<I', w_).hex(), 'interval floor')
+    use_area(off_); start_ = here()
+    for w in (w_,                                                    # the game's ldp: min, max
+              ADRP(16, here() + 4, page_),                           # x16: the state page
+              0xb9400211 | (INTERVAL_FLOOR_WORD // 4) << 10,         # ldr w17,[x16,#0xf8]     the host's floor (0: none yet)
+              0x4b000231 | rt_ << 16,                                # sub w17,w17,wMIN        floor - min
+              0x131f7e30,                                            # asr w16,w17,#31         all ones when it is negative
+              0x0a300231,                                            # bic w17,w17,w16         max(floor - min, 0)
+              0x0b110000 | rt_ << 5 | rt_):                          # add wMIN,wMIN,w17       min = max(min, floor)
+        emit(w)
+    emit(B(here(), off_ + 4))
+    stub_put(off_, [B(off_, start_)], f'interval floor: the minimum interval its ldp loads (w{rt_}) raised to the host\'s floor at state +{INTERVAL_FLOOR_WORD:#x} (2 while the 30 fps target or a heat / Low Power Mode hold is in force)', 'stub')
 
 # ---- Spin waits (every module) ----
 # A guest loop that polls memory until another thread changes it fills only its own core on the Switch, where any higher-priority thread pinned there preempts it, so the
@@ -2188,6 +2258,8 @@ with open(P('fixups.tsv'), 'w') as f:
     if TWO: f.write(f'# BACK_OFF\t{BACK_OFF:#x}\n# BACK_LEN\t{BACK_LEN:#x}\n')   # the back patch area (TWO): its offset in the image, and its length, the last bytes of the file
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
+    elif SW_STATE_OFF and (FS_ENV or INTERVAL_FLOOR): f.write(f'# SWITCH_STATE_OFF\t{SW_STATE_OFF:#x}\n')   # the switch page of a main without a frame step: game switches and the interval floor only
+    if INTERVAL_FLOOR: f.write(f'# INTERVAL_FLOOR\t{INTERVAL_FLOOR_WORD:#x}\n')   # the host writes the floor there (hle_nvn.c interval_floor_tick)
     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if UE_FIXED_PTR is not None: f.write(f'# UE_FIXED_RATE_PTR\t{UE_FIXED_PTR:#x}\n# UE_FIXED_RATE_FIELD\t{UE_FIXED_FIELD:#x}\n# UE_FIXED_RATE_FLAG\t{UE_FIXED_FLAG:#x}\n')   # Unreal's GEngine, UEngine::FixedFrameRate and bUseFixedFrameRate (ue_fixed_rate.py)
@@ -2203,6 +2275,8 @@ with open(P('fixups.tsv'), 'w') as f:
     if STEP_MAX:   # the largest step the frame step stubs give the game (the host holds frames and pays back within it)
         assert isinstance(STEP_MAX, int) and 1 <= STEP_MAX <= 3, f'frame step stub: ctx.step_max is a whole step, 1 to 3: {STEP_MAX!r}'
         f.write(f'# STEP_MAX\t{STEP_MAX}\n')
+    if FS_STATE_OFF or SW_STATE_OFF:   # the profile switches its stubs read (ctx.env): the loader writes each one's value at state +off when the game starts
+        for n, (o, d, lo, hi) in sorted(FS_ENV.items()): f.write(f'# ENV:{n}:{d}:{lo}:{hi}\t{o:#x}\n')   # one key and one value, as every header row (gen_embed.py)
     if NAME == 'main':
         for capability in sorted(set(PATCHES['CAPABILITIES'].get(BUILD_ID, ())) | FS_CAPABILITIES):
             assert re.fullmatch(r'[A-Z][A-Z0-9_]*', capability), f'invalid capability {capability}'

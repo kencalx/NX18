@@ -13,7 +13,9 @@ void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
 uint64_t guest_ns(void) { return g_gns; }
 uint64_t now_ns(void) { return g_hns; }
 int dm_sdk_ounce(void) { return 0; }
-int dm_opmode(void) { return 0; }
+static int g_opmode;   // 0 handheld, 1 docked (no front end: a docked display of unknown size, 1080p)
+int dm_opmode(void) { return g_opmode; }
+int front_env_copy(const char *name, char *out, size_t cap) { const char *e = getenv(name); if (cap) snprintf(out, cap, "%s", e ? e : ""); return e != NULL; }
 
 // A present, as the host makes it since NXNative's queue worker (ea0c98df): the game's call records the frame (hle_nvn.c), then the worker puts its present in the present queue
 // and tells the history its ticket (nvn_queue.inc); present_call and present_worker are the two halves, present both at once
@@ -25,6 +27,7 @@ static void restart(const char *ticket_env) {   // a new start: an empty history
     if (ticket_env) setenv("DM_VI_FRAME_TICKET", ticket_env, 1); else unsetenv("DM_VI_FRAME_TICKET");
     atomic_store(&g_vfh_worker, -1);
 }
+static void vi_rate_on_reset(const char *v) { if (v) setenv("DM_VI_REFRESH_RATE", v, 1); else unsetenv("DM_VI_REFRESH_RATE"); atomic_store(&g_vi_rate, -1); }
 static uint64_t ticks(uint64_t ns) { return ns * 12 / 625; }
 
 int main(void) {
@@ -114,7 +117,37 @@ int main(void) {
         restart("1"); present_call(); assert(g_vfh[1].ticket == VFH_UNSENT);                                   // any other value: the worker's ticket
         restart(NULL);
     }
+    // QueryDisplayCurrentRefreshRate, both overloads: 60 Hz and the flag false, Result 0; DM_VI_REFRESH_RATE=0 fails as the unserved call did and leaves the game's values (read once)
+    {
+        uint32_t hz = 120; uint8_t fl = 1;
+        assert(h_vi_RefreshRate(&hz, NULL) == 0 && hz == 60);
+        hz = 120; assert(h_vi_RefreshRateB(&hz, &fl, NULL) == 0 && hz == 60 && fl == 0);
+        assert(h_vi_RefreshRate(NULL, NULL) == 0 && h_vi_RefreshRateB(NULL, NULL, NULL) == 0);   // no output: nothing written
+        vi_rate_on_reset("0");
+        hz = 120; fl = 1; assert(h_vi_RefreshRate(&hz, NULL) == 0x272 && hz == 120);
+        assert(h_vi_RefreshRateB(&hz, &fl, NULL) == 0x272 && hz == 120 && fl == 1);
+        vi_rate_on_reset(NULL);
+    }
+    puts("vi refresh rate: 60 Hz and the flag false; DM_VI_REFRESH_RATE=0 fails and leaves the game's values");
+    // The display buffer tier (QueryDisplayBufferMaxResolution) under DM_VI_BUFMAX, read again about once a second: 1080p handheld and on a docked display of unknown size
+    // (no front end here), each capped. Unset or empty: the profile's vi_bufmax for the mode (DM_GAME_VI_BUFMAX_HANDHELD / _DOCKED, -1 none); 0 or off: no cap
+    {
+        uint32_t r; Result (*q)(uint32_t *, const void *) = h_vi_BufMaxRes;
+#define TIER(env, mode) (g_hns += 1000000001ull, (env) ? setenv("DM_VI_BUFMAX", (env), 1) : unsetenv("DM_VI_BUFMAX"), g_opmode = (mode), r = 9, assert(q(&r, NULL) == RES_OK), r)
+#define CAPPED(c) ((c) >= 0 && (c) < 1 ? (uint32_t)(c) : 1u)
+        assert(TIER(NULL, 0) == CAPPED(DM_GAME_VI_BUFMAX_HANDHELD) && TIER("", 0) == CAPPED(DM_GAME_VI_BUFMAX_HANDHELD) && TIER(NULL, 1) == CAPPED(DM_GAME_VI_BUFMAX_DOCKED));
+        assert(TIER("0", 0) == 1 && TIER("off", 0) == 1 && TIER("off", 1) == 1);                                // no cap, whatever the profile says
+        assert(TIER("720", 0) == 0 && TIER("720", 1) == 0 && TIER("1440", 0) == 1 && TIER("2160", 1) == 1);     // a cap, never a raise
+        assert(TIER("bogus", 0) == CAPPED(DM_GAME_VI_BUFMAX_HANDHELD));                                         // a bad value: the profile's, with a red line
+        assert(TIER("720", 0) == 0);
+        setenv("DM_VI_BUFMAX", "0", 1); g_hns += 500000000ull; assert(q(&r, NULL) == RES_OK && r == 0);         // within the second: the value read before
+        g_hns += 600000000ull; assert(q(&r, NULL) == RES_OK && r == 1);                                         // a second on: read again
+        assert(vi_bufmax_parse(NULL) == -2 && vi_bufmax_parse("") == -2 && vi_bufmax_parse("off") == -1 && vi_bufmax_parse("720") == 0 && vi_bufmax_parse("2160") == 3 && vi_bufmax_parse("1280") == -3);
+#undef TIER
+#undef CAPPED
+        unsetenv("DM_VI_BUFMAX"); g_opmode = 0;
+    }
     puts("vi frame history: count query 8, newest first, shown once handed on, presented or first-seen tick, dropped frames shown, queued ones not; a frame is queued until the "
-         "queue worker gives it its own ticket, in either order, with a worker that lags, slot reuse, an old ticket leaving a newer frame alone; DM_VI_FRAME_TICKET=0 takes the ticket at the game's call as before");
+         "queue worker gives it its own ticket, in either order, with a worker that lags, slot reuse, an old ticket leaving a newer frame alone; DM_VI_FRAME_TICKET=0 takes the ticket at the game's call as before; display buffer tier capped by DM_VI_BUFMAX, read again each second");
     return 0;
 }

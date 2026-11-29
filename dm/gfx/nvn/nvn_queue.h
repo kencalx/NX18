@@ -19,6 +19,7 @@ void nvn_sync_release(sync_t *s);
 void nvn_sync_set_acq(sync_t *s, uint64_t handle);
 uint64_t nvn_sync_ref_acq(const sync_t *s);
 int nvn_sync_wait(const sync_t *s, uint64_t timeout);
+uint64_t nvn_sync_published_fence(const sync_t *s);   // a queue receipt's GPU fence once the replay published it, else 0 (DM_NVN_SYNCPOLL_WAKE)
 void nvn_event_publish(volatile uint32_t *word, unsigned mode, uint32_t value);
 void nvn_event_publish_gpu(volatile uint32_t *word, unsigned mode, uint32_t value, uint64_t fence);
 void nvn_queue_gpu_progress(void);

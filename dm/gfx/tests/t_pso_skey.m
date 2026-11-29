@@ -1,11 +1,13 @@
 // Serializable pipeline key unit tests: the pso_skey hex round trip is byte-identical; tampering / wrong length / illegal characters are detected (expectations given directly by construction).
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include "../nvn/nvn_obj.h"
 @interface NvShader : NSObject { @public int stage; char key[24]; } @end
 @implementation NvShader @end
 #include "../nvn/nvn_pso_skey.h"
+#include "../tex/nvn_fmt_mtl.h"   // nvn_fmt_to_mtl: the colour formats a colour slot must take (pso_color_valid)
 
 static void fill(pso_key *k, unsigned seed) {
     memset(k, 0, sizeof *k);
@@ -33,9 +35,9 @@ int main(void) {
         NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-a");
         pso_skey a, b; char hex[sizeof a * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
-        size_t old = strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.atest + sizeof k.logic + sizeof k.border + sizeof k.border_spare); hex[old] = 0;
+        size_t old = strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.atest + sizeof k.logic + sizeof k.border + sizeof k.key_spare + sizeof k.pool_mark_off + sizeof k.pso_pad); hex[old] = 0;
         assert(pso_skey_parse(hex, &b) == 0); assert(b.k.atest == 0 && b.k.logic == 0);
-        a.k.atest = a.k.logic = a.k.border = a.k.border_spare = 0; memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);
+        a.k.atest = a.k.logic = a.k.border = 0; a.k.key_spare = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);
     }
     // A row written before pso_key.attr_hi (NVN2's vertex attributes 16 to 31): they read as 0, the fields before them stay
     {
@@ -43,9 +45,9 @@ int main(void) {
         NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-h");
         pso_skey a, b; char hex[sizeof a * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
-        hex[strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.border + sizeof k.border_spare)] = 0;
+        hex[strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.border + sizeof k.key_spare + sizeof k.pool_mark_off + sizeof k.pso_pad)] = 0;
         assert(pso_skey_parse(hex, &b) == 0); assert(b.k.atest == 1 && b.k.logic == 1);
-        a.k.border = a.k.border_spare = 0; memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);   // NOLINT(bugprone-suspicious-memory-comparison): the key is defined byte by byte, padding included: pso_skey_from clears it and its hex form is every byte
+        a.k.border = 0; a.k.key_spare = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);   // NOLINT(bugprone-suspicious-memory-comparison): the key is defined byte by byte, padding included: pso_skey_from clears it and its hex form is every byte
     }
     // A row written before the border specialization keeps its high attributes and prewarms the no-correction pipeline. Live draws needing corrections have a different key.
     {
@@ -53,10 +55,21 @@ int main(void) {
         NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-b");
         pso_skey a, b; char hex[sizeof a * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
-        hex[strlen(hex) - 2 * (sizeof k.border + sizeof k.border_spare)] = 0;
-        assert(pso_skey_parse(hex, &b) == 0 && b.k.border == 0 && b.k.border_spare == 0);
-        a.k.border = a.k.border_spare = 0; assert(memcmp(&a, &b, sizeof a) == 0);
+        hex[strlen(hex) - 2 * (sizeof k.border + sizeof k.key_spare + sizeof k.pool_mark_off + sizeof k.pso_pad)] = 0;
+        assert(pso_skey_parse(hex, &b) == 0 && b.k.border == 0 && b.k.pool_mark_off == 0 && b.k.key_spare == 0);
+        a.k.border = 0; a.k.key_spare = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); assert(memcmp(&a, &b, sizeof a) == 0);
         a.k.border = 1; assert(memcmp(&a, &b, sizeof a) != 0);
+    }
+    // pool_mark_off (a frame without pool read marks, upstream c0fdbda57) is in what was border_spare, at the byte upstream's key has it: the key keeps its size, the flag round-trips,
+    // and it makes a key of its own (the two pipelines are cached apart)
+    {
+        assert(sizeof(pso_key) % 8 == 0 && offsetof(pso_key, key_spare) == offsetof(pso_key, border) + 4 && offsetof(pso_key, pool_mark_off) == offsetof(pso_key, border) + 5);
+        pso_key k; fill(&k, 17); pso_key_norm(&k, 0); k.pool_mark_off = 1;
+        NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-p");
+        pso_skey a, b; char hex[sizeof a * 2 + 1];
+        pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
+        assert(pso_skey_parse(hex, &b) == 0 && b.k.pool_mark_off == 1 && memcmp(&a, &b, sizeof a) == 0);   // NOLINT(bugprone-suspicious-memory-comparison): defined byte by byte, as above
+        b.k.pool_mark_off = 0; assert(memcmp(&a, &b, sizeof a) != 0);   // NOLINT(bugprone-suspicious-memory-comparison): as above
     }
     // pso_key_attr: attribute 16 is the first of the high table
     {
@@ -104,9 +117,26 @@ int main(void) {
         stable.k.vs = (void *)1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
         stable.k.vs = NULL;
         stable.k.dfmt = 80; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.dfmt = 252;   // a colour format Metal cannot render to (upstream 92dea66c4): a depth format, a compressed one
+        stable.k.cfmt[0] = PSO_D32; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.cfmt[0] = 130; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.cfmt[0] = 80;
         pso_skey_from(&k, ms, nil, 0, NULL, &stable); pso_skey_hex(&stable, hex);
         assert(pso_mesh_skey_parse(hex, &parsed) == 0 && !parsed.fs[0]);
         assert(pso_mesh_skey_parse(hex + 1, &parsed) < 0);
+    }
+    // pso_color_valid / pso_formats_valid: every colour format nvn_fmt_to_mtl gives, and no depth, stencil, compressed or unknown one (upstream 92dea66c4)
+    {
+        const uint32_t ok[] = {0, 10, 11, 13, 25, 31, 40, 43, 55, 65, 70, 71, 80, 81, 90, 92, 93, 94, 105, 113, 115, 125};
+        const uint32_t bad[] = {1, 130, 140, 152, 186, 204, PSO_D16, PSO_D32, PSO_S8, PSO_D32S8, PSO_X32S8, 552, 0xffffffffu};
+        for (unsigned i = 0; i < sizeof ok / sizeof *ok; i++) assert(pso_color_valid(ok[i]));
+        for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) assert(!pso_color_valid(bad[i]));
+        for (int f = 1; f < 0x9D; f++) { uint32_t m = 0; uint8_t swz[4];   // every colour format the NVN table gives is one a colour slot takes
+            if (nvn_fmt_to_mtl(f, &m, swz) && m && !(m >= 130 && m < 250) && !(m >= 250 && m <= 261)) assert(pso_color_valid(m)); }
+        uint32_t cf[8] = {55, 0, 70};
+        assert(pso_formats_valid(cf, PSO_D32, 0));
+        cf[3] = PSO_D32; assert(!pso_formats_valid(cf, 0, 0));
+        cf[3] = 0; assert(!pso_formats_valid(cf, 260, 0));
     }
     puts("PSO_SKEY OK render and native mesh keys round-trip; malformed and incompatible rows rejected");
     return 0;

@@ -15,6 +15,8 @@ struct Setting: Decodable, Identifiable {
     let inactive, hint, hide: [Rule]?   // when the row (or one option) is greyed, carries a reason, or is not drawn: LauncherModel's rules below
     let shows: [Rule]?   // the value (option) the row shows while greyed by a whole-row inactive rule with the same terms, the host's value then (Picture at Stretch under Ultrawide): LauncherModel.shown
     let preset: [String: String]?   // the row's value in each preset besides Balanced ("battery", "quality"; settings.tsv's preset meta); absent: no preset touches the row
+    let caution: String?   // a caution drawn under the row's name for this game (settings.tsv caution: Frame generation not tested on this game yet); absent: none
+    let also: [String: String]?   // a toggle that is on also gives the host these switches no row sets (settings.tsv also: Frame generation's DM_FRAMEGEN_MOTION=zero on NDSR)
     var id: String { env }
     var sectionTitle: String { section ?? "Game" }
     var basic: Bool { level == "basic" }
@@ -39,7 +41,7 @@ struct Setting: Decodable, Identifiable {
         default: return true
         }
     }
-    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, min, max, step, on, off, inactive, hint, hide, shows, preset }
+    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, min, max, step, on, off, inactive, hint, hide, shows, preset, caution, also }
 }
 // The settings screen's presets (the chips above the settings, presets-first W1's order): Balanced is the tested defaults; Battery Saver, Quality and Performance are each row's
 // preset values from the list. The stored names stay (battery is Battery Saver: only the title changed, W2)
@@ -325,7 +327,20 @@ struct SettingsFile: Decodable {
             store(s, v)
             setenv(s.env, v, 1); fputs("launcher: \(s.env)=\(v)\(s.isDefault(v) ? "" : " (changed)")\n", stderr)
         }
+        exportAlso()
         exportPreset()
+    }
+    // The switches a toggle that is on also gives the host (settings.tsv also: Frame generation's DM_FRAMEGEN_MOTION=zero where the game's upscaler is an NDSR network, which gives no
+    // motion), each unless an env file or the launch set it. Only for the player's own choice: a row an env file or the launch fixed gives none, so an env.txt test runs as written
+    var alsoSwitches: [(env: String, value: String)] {
+        settings.flatMap { s -> [(env: String, value: String)] in
+            guard let a = s.also, !fixed.contains(s.env), (values[s.env] ?? s.def) == s.onValue else { return [] }
+            return a.keys.sorted().filter { environment[$0] == nil }.map { (env: $0, value: a[$0]!) }
+        }
+    }
+    // Before the game starts, after the rows: Play (apply), a start without the screen (applySaved) and the Mac's start without its window (dm/mac/Launcher.swift dm_mac_preset_env)
+    func exportAlso() {
+        for (e, v) in alsoSwitches { setenv(e, v, 1); fputs("launcher: \(e)=\(v) (with a setting that is on)\n", stderr) }
     }
     // The preset the settings are (battery, balanced, quality, performance; custom when none), for the host, not a row: frame generation steps aside in Battery Saver (DM_FRAMEGEN,
     // nvn_framegen.inc fg_power_why, which reads it again once a second). nil without presets, or when an env file or the launch set DM_PRESET (it stays). With frame generation on
@@ -566,6 +581,7 @@ struct SettingsFile: Decodable {
             let saved = !s.isDefault(v)
             if saved || s.env == "DM_OPMODE" { setenv(s.env, v, 1); fputs("launcher: \(s.env)=\(v)\(saved ? " (saved choice)" : "")\n", stderr) }
         }
+        exportAlso()     // a saved toggle's own switches, as Play gives them
         exportPreset()   // the saved choices' preset, as Play sets it
     }
 }

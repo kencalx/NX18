@@ -22,8 +22,11 @@ META = {
     'hide': r'[^;|~]+(\|[^;|~]+)*',                       # <when>|<when>: the row is not drawn on a device where one holds (device terms only)
     'shows': r'[^;|~:]+:[^;|~]+(\|[^;|~:]+:[^;|~]+)*',     # <value>:<when>|...: while the row is greyed by a whole-row inactive rule with that <when>, it shows <value> (what the host uses then) in place of its saved choice
     'preset': r'[a-z]+:[^,;:=|~]+(,[a-z]+:[^,;:=|~]+)*',   # <preset>:<value>,...: the value the row takes in a preset (PRESETS), def for its default; a preset it does not name keeps the default
+    'caution': r'[^;|~]+~[^;|~]+(\|[^;|~]+~[^;|~]+)*',    # <cond>~<line>|...: a caution drawn under the row's name for this game, the first whose shown-column condition holds (Frame generation's untested game)
+    'also': r'([^;|~]+~)?DM_[A-Z0-9_]+=[^;|~=]+',          # [<cond>~]<VAR>=<value>: a toggle that is on also gives the host this switch no row sets, where the shown-column condition holds (Frame generation's zero motion on NDSR)
 }
 RULE_KEYS = ('inactive', 'hint', 'hide', 'shows')
+PACKED_KEYS = ('caution', 'also')   # meta keys whose clauses settings.py decides for the game (shown-column conditions) and writes out resolved
 # The launcher's presets besides Balanced, which is the tested defaults (Reset): a front end shows them as one choice over the rows that have a preset (frame rate, resolution,
 # upscaling, anti-aliasing). Applying one sets each such row to its preset value, except a row an env file or the launch sets and a row a rule greys; where the value is an
 # option a rule greys, the highest option not greyed (presets-first P9). battery is the player's Battery Saver (only the title changed; the stored name stays)
@@ -35,7 +38,16 @@ DRAWN = ('battery', 'quality')
 # preset_env, which a front end puts into the environment for that preset and clears ("", the host's default) for any other, unless an env file or the launch set it; the preset
 # counts as moving the game then (its chip is drawn). DM_FPS_CTL=hold30: the Battery Saver hold of a game's own 60/30 frame-rate controller at 30 (hle_fctl.c; Donkey Kong Bananza)
 # DM_DRS_LOWEST=1: Battery Saver's lowest resolution, the GPU headroom floor held at the game's lowest dynamic-resolution level (nvn_drs_gpu.h hold; Bananza, Ocarina of Time)
-PRESET_ENV = {'DM_FPS_CTL': {'hold30'}, 'DM_NVN_PASS_ALT': {'0'}, 'DM_NVN_CUBE_ALT': {'0'}, 'DM_NVN_UP_BILINEAR': {'0'}, 'DM_DRS_GPU_SCALE': {'0'}, 'DM_DRS_LOWEST': {'1'}}   # =0: Quality draws a profile's pass_alternate passes (sized, cube) every frame, and lets MetalFX draw the game's upscaler a profile's upscaler_bilinear stretches (the owner's preset plan)
+# DM_NVN_PASS_ALT_LR=1: a profile's pass_alternate_sites (passes named by the game's call site) drawn every other frame, off unless a preset sets it (Battery Saver's trade; nvn_mtl.m pa_on)
+# DM_TOTK_SHADOW_BLUR=1, DM_TOTK_POSTFX=3: Battery Saver's shadow blur cap and its SSAO and depth of field off (Tears of the Kingdom's patches.py quality_trims, read from the state page while the game runs)
+PRESET_ENV = {'DM_FPS_CTL': {'hold30'}, 'DM_NVN_PASS_ALT': {'0'}, 'DM_NVN_CUBE_ALT': {'0'}, 'DM_NVN_UP_BILINEAR': {'0'}, 'DM_DRS_GPU_SCALE': {'0'}, 'DM_DRS_LOWEST': {'1'}, 'DM_NVN_PASS_ALT_LR': {'1'}}   # =0: Quality draws a profile's pass_alternate passes (sized, cube) every frame, and lets MetalFX draw the game's upscaler a profile's upscaler_bilinear stretches (the owner's preset plan)
+PRESET_ENV.update({'DM_BOTW_SHADOW': {'720'}, 'DM_BOTW_TEX_LODBIAS': {'1'}})   # Breath of the Wild's Battery Saver picture trades (its patches.py; read when the game starts, so a change in game applies at the next start)
+PRESET_ENV.update({'DM_BNZ_NDSR_RATE': {'1'}})   # Donkey Kong Bananza's Battery Saver: its NDSR upscaler rate held at 2.0, the lowest resolution (its patches.py ndsr_rate; a game switch read again about once a second)
+PRESET_ENV.update({'DM_BNZ_CUBE_INTERVAL': {'16'}})   # Donkey Kong Bananza's Battery Saver: its environment cube shot at least every 16 frames (its patches.py cube_interval; read at an area's setup)
+PRESET_ENV.update({'DM_TOTK_SHADOW_BLUR': {'1'}, 'DM_TOTK_POSTFX': {'3'}})   # Tears of the Kingdom's Battery Saver trims (its patches.py quality_trims; game switches read again about once a second, so a change in game applies at once)
+PRESET_ENV.update({'DM_SF_DRS_MARGIN': {'4', '0'}})   # Star Fox's dynamic-resolution target (its patches.py drs_margin, a game switch): Battery Saver 4 sixteenths below the budget, Quality 0 (the game's own); Balanced keeps the default, 3
+PRESET_ENV.update({'DM_GAME_CVAR_SET': {'battery', 'off'}})   # the game's own cvar overlay from the profile (game.tsv cvar rows, hle_fs.c game_cvar_mount: Star Fox): Battery Saver's set, Quality none; Balanced keeps the default, balanced; read at start
+PRESET_ENV.update({'DM_VI_BUFMAX': {'720', '0'}})   # Fire Emblem Fortune's Weave's Battery Saver (720: the display buffer tier capped at 1280x720) and Quality (0: no cap, over the profile's Balanced vi_bufmax) (hle_vi.c buf_max_cap; read again about once a second, so a change in game applies within a second)
 # A rule is [<option>:]<when>~<why>, and <when> is terms joined by &, all of which must hold. A front end evaluates two kinds of term on the device:
 # - <VAR>=<v>/<v> or <VAR>!=<v>/<v>: another row's current value (a range compares as a number), or the environment for a switch no row sets (ENV_ONLY); false when neither has it
 # - DEVICE_TERMS: what the device, its screen or the app has
@@ -130,6 +142,24 @@ def presets(text, n, var, table):
                 if can is None: sys.exit(f'settings.tsv:{n}: preset {name} on {var}, whose values are the game\'s: only def')
                 if v not in can: sys.exit(f'settings.tsv:{n}: preset {name} sets {var} to {v}, which it never takes (it takes {", ".join(sorted(can))})')
         out[name] = v
+    return out
+
+
+def packed(key, text, n, var, table):
+    """caution or also's value as [(condition, payload)]: a caution's clauses <cond>~<line> (the line at most WHY_MAX), also's one [<cond>~]<VAR>=<value> (always without a
+    condition), checked against the whole table: also is a toggle's, and its switch is one no row sets (a row's value is the player's)"""
+    if key == 'also':
+        cond, _, sw = text.rpartition('~')
+        name, _, v = sw.partition('=')
+        if table[var][0] != 'toggle': sys.exit(f'settings.tsv:{n}: also is for a toggle, which gives the switch while it is on: {var} is a {table[var][0]}')
+        if name in table: sys.exit(f'settings.tsv:{n}: also names {name}, which a row sets (its value is the player\'s)')
+        return [(cond or 'always', (name, v))]
+    out = []
+    for part in text.split('|'):
+        cond, _, line = part.partition('~')
+        line = line.strip()
+        if len(line) > WHY_MAX: sys.exit(f'settings.tsv:{n}: caution longer than {WHY_MAX} characters: {line}')
+        out.append((cond.strip(), line))
     return out
 
 
@@ -323,6 +353,7 @@ def build(gid, patched, control):
             can = takes(*table[need])
             if can is not None and want not in can: sys.exit(f'settings.tsv:{n}: needs a value {need} never takes: {want} (it takes {", ".join(sorted(can))})')
         parsed = {k: rules(k, m.pop(k), n, var, table) for k in RULE_KEYS if k in m}
+        pk = {k: packed(k, m.pop(k), n, var, table) for k in PACKED_KEYS if k in m}
         for _, terms, _ in parsed.get('shows', []):   # the row shows another value only while it is greyed, so the player never sees a value that a pick could not change
             if not any(o is None and t == terms for o, t, _ in parsed.get('inactive', [])):
                 sys.exit(f'settings.tsv:{n}: a shows rule needs a whole-row inactive rule with the same terms, so the row is greyed while it shows the value: {"&".join(terms)}')
@@ -357,6 +388,9 @@ def build(gid, patched, control):
         for k, rs in parsed.items():
             r = resolve(rs, listed, opts, n)
             if r: s[k] = r
+        for k, clauses in pk.items():   # the first clause whose condition holds for this game; none: the field is left out
+            hit = next((payload for cond, payload in clauses if shown(cond, n)), None)
+            if hit is not None: s[k] = hit if k == 'caution' else {hit[0]: hit[1]}
         out.append(s)
     cycle = greying_cycle(inactive)
     if cycle: sys.exit(f'settings.tsv: inactive rules grey each other in a cycle, which could leave the player unable to change any of them: {" → ".join(cycle)}')

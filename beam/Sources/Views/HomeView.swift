@@ -296,9 +296,26 @@ struct HomeBackdrop: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @State private var loaded: Shown?
+    struct Shown { var key: String; var image: CGImage?; var isArt: Bool }
 
-    static func art(for g: LibraryGame) -> NSImage? {
-        packedArt(for: g) ?? g.identity.flatMap { NXPlayPicture.image(.banner, titleID: $0.titleId) }
+    /// The pixels the key art is read at: plenty under a 60-80 point blur on any display
+    static let pixels = 1280
+    /// The key art (the next build's, else the banner NX Play cached), read off the main thread (PictureCache); none: the icon, blurred the same way
+    static func artSources(for g: LibraryGame) -> [PictureCache.Source] {
+        [g.art?.path, g.builtArt].compactMap { $0.map { PictureCache.Source(path: $0) } } + (g.identity.map { NXPlayPicture.sources(.banner, titleID: $0.titleId) } ?? [])
+    }
+    static func key(for g: LibraryGame) -> String {
+        PictureCache.key(artSources(for: g), pixels: pixels) + "\n" + PictureCache.key(GameIcon.sources(for: g), pixels: GameIcon.pixels)
+    }
+    /// The picture to show for a game: the one read for its files, else what memory holds for them (no file read here: this is the view's body); nil until known
+    private func shown(_ g: LibraryGame) -> (image: CGImage, isArt: Bool)? {
+        if let l = loaded, l.key == Self.key(for: g) { return l.image.map { ($0, l.isArt) } }
+        switch PictureCache.known(Self.artSources(for: g), pixels: Self.pixels) {
+        case .some(.some(let img)): return (img, true)
+        case .some(.none): return PictureCache.cached(GameIcon.sources(for: g), pixels: GameIcon.pixels).map { ($0, false) }
+        case .none: return nil
+        }
     }
     /// The key art the next build packs: the player's pick, else the one the last build used. Not NX Play's cached banner, which the build may not use: Adjust Framing
     /// frames only this, so the framing is made on the picture the game will show
@@ -309,11 +326,11 @@ struct HomeBackdrop: View {
 
     var body: some View {
         let bg = NX18Palette.background
-        let art = game.flatMap(Self.art(for:))
         ZStack {
-            if !reduceTransparency, let g = game, let img = art ?? GameIcon.image(for: g) {
+            if !reduceTransparency, let g = game, let (img, isArt) = shown(g) {
                 Color.clear.overlay {   // the art fills the space it is given, never sizes it: a large picture made Home wider and taller than the window (no scrolling, columns off screen)
-                    FramedArt(image: Image(nsImage: img), natural: img.size, focus: art != nil ? g.artFocus ?? .centre : .centre)   // the key art framed as the player chose (Adjust Framing)
+                    FramedArt(image: Image(decorative: img, scale: 1), natural: CGSize(width: img.width, height: img.height),
+                              focus: isArt ? g.artFocus ?? .centre : .centre)   // the key art framed as the player chose (Adjust Framing)
                         .blur(radius: subtle ? 80 : 60, opaque: true).opacity(subtle ? 0.22 : 0.55).scaleEffect(1.15)
                 }
                 .clipped()
@@ -334,6 +351,14 @@ struct HomeBackdrop: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: game?.id)
+        .task(id: game) {   // the selected game's art, read off the main thread; a held D-pad's moves cancel the reads they pass
+            guard let g = game, !reduceTransparency else { return }
+            let key = Self.key(for: g)
+            var shown = Shown(key: key, image: await PictureCache.load(Self.artSources(for: g), pixels: Self.pixels), isArt: true)
+            if shown.image == nil { shown = Shown(key: key, image: await PictureCache.load(GameIcon.sources(for: g), pixels: GameIcon.pixels), isArt: false) }
+            if Task.isCancelled { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) { loaded = shown }   // a picture read for the first time fades in, as a move's cross-fade does
+        }
     }
 }
 

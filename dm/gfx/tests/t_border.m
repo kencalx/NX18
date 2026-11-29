@@ -102,7 +102,7 @@ static void specialization_cases(void) {
         [cv setConstantValue:&prior type:MTLDataTypeUInt atIndex:0];
         id<MTLFunction> f = mesh ? geo_mesh_entry(lib, @"probe") : fn_spec(lib, @"probe", cv, &error);   // a shader's function (prior set), a generated mesh entry (defaults)
         CHECK(f != nil, "original specialization exists (%d)", mesh); if (!f) continue;
-        CHECK(fn_off(f) && fn4_of_b(f, 1) != fn4_of(f) && fn4_of_b(f, 1) == fn4_of_b(f, 1) && fn4_of_b(f, 0) == fn4_of(f), "border specialization has a descriptor of its own, cached (%d)", mesh);
+        CHECK(fn_off(f, FN_OFF_BORDER) && fn4_of_b(f, 1) != fn4_of(f) && fn4_of_b(f, 1) == fn4_of_b(f, 1) && fn4_of_b(f, 0) == fn4_of(f), "border specialization has a descriptor of its own, cached (%d)", mesh);
         // Prewarm must choose border-off with other constants at their defaults. The original must survive copying its constants into off unchanged.
         for (int variant = 2; variant >= 0; variant--) {
             MTL4FunctionDescriptor *fd = variant == 2 ? pre_fn(lib, @"probe") : fn4_of_b(f, variant == 1);

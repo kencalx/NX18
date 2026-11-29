@@ -180,7 +180,9 @@ typedef struct {
     int64_t stride;
     int32_t max, prim, itype;  // itype is -1 for DrawArrays
 } p_multi_draw;
-typedef struct { int32_t n; const tex_t *color[8]; view_t cview[8]; uint8_t has_cview[8]; const tex_t *depth; view_t dview; uint8_t has_dview; } p_set_rt;
+// site: the guest call site of the nvnCommandBufferSetRenderTargets that recorded it, an id of hle_nvn.c's site table (nvn_pass_site; 0: none, DM_NVN_PASS_LR off); in the
+// struct's padding, so the record and a capture keep their size and offsets (nvn_capture.c), and it travels with every copy of the targets (the replay's R.rt, lazy clears)
+typedef struct { int32_t n; const tex_t *color[8]; view_t cview[8]; uint8_t has_cview[8]; const tex_t *depth; view_t dview; uint8_t has_dview; uint32_t site; } p_set_rt;
 typedef struct { int32_t index, mask; float rgba[4]; } p_clear_color;
 typedef struct { uint64_t h; NVNdrawTextureRegion d, s; } p_draw_tex;   // nvnCommandBufferDrawTexture: texture handle, destination (pixels) and source (texels) regions
 typedef struct { int32_t mode, pad; uint64_t addr; } p_render_cond;   // mode 0 / 1: SetRenderEnableConditional (render if the 64-bit counters at addr and addr + 16 are equal / not equal), 2 / 3: SetRenderEnable(true / false)

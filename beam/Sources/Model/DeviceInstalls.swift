@@ -148,7 +148,9 @@ extension Library {
             // the player's Profile as it is now (a renewal takes the then-current one): in the app before it is signed, as <App>.app/NX18ProfileSeed (ProfileSetup.swift)
             let seed = await ProfileSetup.seed()
             defer { if let seed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) } }
+            var unpacked: URL?   // the certificate route's copy of the app (resign/), gone after the install, on success or failure
             do {
+                defer { if let unpacked { Resigner.discard(unpacked) } }
                 try Task.checkCancellation()   // a Cancel between the build and signing, or between the stages below, stops at the next one (each tool also stops on it)
                 // 2. signed: by Xcode with the player's account, or by Beam with the player's certificate and profile; both memory entitlements or no install
                 let app: URL, prov: ProvisioningInfo?
@@ -160,7 +162,8 @@ extension Library {
                 case .certificate(let identity, let profile):
                     guard let ipa = job.game?.out.map(URL.init(fileURLWithPath:)), FileManager.default.fileExists(atPath: ipa.path) else { throw DeviceError.noApp }
                     job.stageName = "Signing with your certificate"; job.step = identity.shownName; job.fraction = nil
-                    app = try await Resigner.unpack(ipa: ipa, into: work.appending(path: "resign"))
+                    unpacked = work.appending(path: "resign")
+                    app = try await Resigner.unpack(ipa: ipa, into: unpacked!)
                     if let seed { ProfileSetup.writeSeed(from: seed, to: app.appending(path: NX18Profile.seedFolder)) }   // into the unpacked app, sealed by the signature below
                     try await Resigner.sign(app: app, identity: identity, profile: profile, bundleID: bundleID)
                     prov = ProvisioningInfo(expires: profile.expires, increasedMemoryLimit: profile.memory, extendedVirtualAddressing: profile.memory)

@@ -151,7 +151,7 @@ def stub(ctx, step, read1, read2, fade, swap, view):
 def matched_frame_step(ctx):
     """Any build whose six functions match: all or nothing, as the readers without the step (or the step without them) run the game at the wrong speed (the locator prints a
     red line for the one not found)"""
-    if getattr(ctx, 'build', None) == camera_build: camera_aspect(ctx)   # Ultrawide's camera (below): fixed addresses, only on the build they were found in
+    if getattr(ctx, 'build', None) == camera_build: camera_aspect(ctx); quality_trims(ctx)   # Ultrawide's camera and the presets' picture trades (below): fixed addresses, only on the build they were found in
     o = ctx.others
     parts = [o.get(k) for k in ('game step reader 1', 'game step reader 2', 'menu fade', 'swapchain argument', 'view render size')]
     if None in parts: return
@@ -200,6 +200,60 @@ def camera_aspect(ctx):
                 "viewport projection aspect: the host's ratio (state +0x64; 0 = the game's own), not acknowledged (Ultrawide)")
     ctx.capabilities.add('CAMERA_ASPECT')
 
+# The presets' picture trades (Battery Saver; NX18-X2.0 zelda-ghidra-2026-11-28.md P2 / P4), 1.4.3 main only, read from the state page while the game runs (ctx.env, game switches: the
+# loader writes each one's value there at start and about once a second, so the in-game menu's preset change applies at once; 0 or unset = the game's own code, word for word).
+# Every site's original word is asserted before any is written, and each stub runs it first, so a build whose words differ stops instead of patching other code. x16 is free at
+# each site (right after a call or at a function's entry, and not read before it is written again), except main+0xf6e48, whose stub saves x16 / x17 around it; no stub
+# changes the flags (tbz / cbz only), except the shadow cap, whose sites are each followed by a cmp before any flag is read.
+# - DM_TOTK_SHADOW_BLUR=<n> (state +0x300): the screen-space shadow blur of the ShadowPrePass (agl shpp, registered at main+0x286b3ac; its mScreenSpaceBlurRepNum at object
+#   +0x2a0) runs at most n repetitions. The draw (main+0x286d20c..) reads the count three times: main+0x286d85c (any blur at all: >= 1), +0x286da8c (a second: >= 2) and +0x286dbf0
+#   (the loop's bound); each `ldr w8,[x19,#0x2a0]` takes min(count, n). The field-area env set d_frequentuse asks for 3 (six passes), common for 1. Battery Saver: 1
+# - DM_TOTK_POSTFX=<bits> (state +0x304): bit 0 SSAO off, bit 1 depth of field off, as the game's own is_enable / enable parameters turn them off (both are switched by the
+#   game's env sets between areas, so every reader handles either value). SSAO (agl ssao, registered at main+0x2866e40; is_enable at object +0x500, the object at the view
+#   pipeline's +0x1e0) has three readers: its draw's entry (main+0x2867e48, returns at once when off), the binding of its result for the view after the draw (main+0xf3840),
+#   and the shadow pre-pass's pre-combined SSAO flag (main+0xf6e48, +0x1d0 bit 0). Depth of field (registered at main+0x8ecb30; enable at object +0x1110) has one gate,
+#   main+0xd7eec, the entry of the per-view draw main+0xd7ed4, which every DOF draw goes through (main+0xd8128 and main+0x2808368 are reached only from it).
+#   Bits 2 and 3 (bloom levels, clouds) are kept for those trims; their consumers are not located yet. Battery Saver: 3
+trim_shadow_blur, trim_postfx = 0x300, 0x304   # state page offsets (ctx.env)
+shadow_blur_reads = (0x286d85c, 0x286da8c, 0x286dbf0)   # ldr w8,[x19,#0x2a0] after a call each
+postfx_gates = (   # (offset, original word, register the load fills, bit, save x16 / x17, what)
+    (0x2867e48, 0x39540008, 8, 0, False, 'SSAO draw: is_enable at its entry'),
+    (0xf3840, 0x3954012a, 10, 0, False, "SSAO result bound for the view: is_enable after the draw"),
+    (0xf6e48, 0x39540108, 8, 0, True, 'shadow pre-pass pre-combined SSAO: is_enable'),
+    (0xd7eec, 0x38686808, 8, 1, False, 'depth of field per-view draw: enable at its entry'),
+)
+
+
+def quality_trims(ctx):
+    for site in shadow_blur_reads: ctx.site(site, struct.pack('<I', 0xb942a268).hex())
+    for site, word, *_ in postfx_gates: ctx.site(site, struct.pack('<I', word).hex())
+    env = getattr(ctx, 'env', lambda *a: None)   # game switches (patch_nso.py ctx.env, ENV rows): 0 = the game's own code by default
+    env('DM_TOTK_SHADOW_BLUR', trim_shadow_blur, 0, 1, 16)   # at most n repetitions; the env sets ask for 1 or 3
+    env('DM_TOTK_POSTFX', trim_postfx, 0, 1, 15)             # bits: 1 SSAO, 2 depth of field (4, 8 kept for bloom levels and clouds)
+    for site in shadow_blur_reads:
+        start = ctx.here()
+        ctx.emit(0xb942a268)                  # ldr w8,[x19,#0x2a0]   the repetitions (original)
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (0xb9430210,                 # ldr w16,[x16,#0x300]  the cap
+                  0x34000070,                 # cbz w16,back (+12)   0: as shipped
+                  0x6b10011f,                 # cmp w8,w16
+                  0x1a90d108):                # csel w8,w8,w16,le    min(count, cap)
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], 'screen-space shadow blur repetitions at most DM_TOTK_SHADOW_BLUR (state +0x300; 0 = as shipped)')
+    for site, word, r, bit, save, what in postfx_gates:
+        start = ctx.here()
+        if save: ctx.emit(STP_PRE(16, 17, 31, -16))
+        ctx.emit(word)                        # the load (original)
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        ctx.emit(0xb9430610)                  # ldr w16,[x16,#0x304]  the trims
+        ctx.emit(0x36000050 | bit << 19)      # tbz w16,#bit,+8       not asked: the game's value
+        ctx.emit(0x52800000 | r)              # mov wR,#0             off
+        if save: ctx.emit(LDP_POST(16, 17, 31, 16))
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], f'{what} reads 0 under DM_TOTK_POSTFX bit {bit} (state +0x304; 0 = as shipped)')
+
+
 # Placed by the functions they patch, on any build that keeps all six (checked on 1.4.3, 2026-11-09: rewritten byte-identical to the build entry it had until then,
 # FRAME_STEP of build 277178b7…, at main+0x2db174, +0x2daa20, +0x3e55e0, +0x1fbb50, +0xbe1304 and +0xd5c24)
 MATCH_FRAME_STEP = {'main': [
@@ -223,4 +277,9 @@ BINDING = [
      'why': "the game's four projection updates and their objects' layout; the host's ratio, the HUD squeeze and the Stretch are general host behaviour",
      'blocked': 'the projection updates have no reviewed function fingerprints yet',
      'checked': "the four sites' words by SHA-256 in main 277178b7…; ComicBit/nxnative's Mac play at 16:9 and wider (the opening cave); not run in NX 18"},
+    {'what': "Battery Saver's picture trades: the screen-space shadow blur repetitions capped (DM_TOTK_SHADOW_BLUR), SSAO and depth of field off (DM_TOTK_POSTFX)", 'now': 'build',
+     'goal': 'game', 'purpose': 'power',
+     'why': "the game's own agl parameter objects (the ShadowPrePass, SSAO and depth-of-field fields and their readers); the switches through the state page are host behaviour",
+     'blocked': 'the readers have no reviewed function fingerprints yet',
+     'checked': "the seven sites' words in main 277178b7… with radare2 / capstone, their readers and callers with Ghidra (2026-11-28)"},
 ]

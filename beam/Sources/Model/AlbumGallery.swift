@@ -69,11 +69,17 @@ enum AlbumGridMove {
 
 /// Thumbnails for the gallery: ImageIO for a picture, AVAssetImageGenerator for a recording's first frame, never on the main thread. Each is kept as a small JPEG in
 /// ~/Library/Caches/<Beam's bundle ID>/Album Thumbnails, named by the file's path, size and modification date (and the thumbnail's size), so an edited or replaced
-/// capture gets a new one and the old one ages out (prune). A few hundred in memory too, for scrolling back
+/// capture gets a new one and the old one ages out (prune). Some in memory too, for scrolling back: up to about 64 MB of decoded thumbnails (a 480-pixel one is about
+/// 0.5-0.9 MB, so about 70-130 of them), never more than 400; the count alone let it reach 150-200 MB (code check 2026-11-28 #37)
 enum AlbumThumbnails {
     static let pixels = 480
     static var folder: URL { URL.cachesDirectory.appending(path: "\(Bundle.main.bundleIdentifier ?? "org.nx18.beam")/Album Thumbnails", directoryHint: .isDirectory) }
-    nonisolated(unsafe) private static let memory: NSCache<NSString, CGImage> = { let c = NSCache<NSString, CGImage>(); c.countLimit = 400; return c }()
+    static let memoryBytes = 64 << 20
+    nonisolated(unsafe) private static let memory: NSCache<NSString, CGImage> = {
+        let c = NSCache<NSString, CGImage>(); c.countLimit = 400; c.totalCostLimit = memoryBytes; return c
+    }()
+    /// A thumbnail's place in the memory cache: its decoded bytes
+    static func cost(_ img: CGImage) -> Int { img.bytesPerRow * img.height }
 
     static func key(path: String, size: Int64, modified: Date, pixels: Int) -> String {
         let s = "\(path)\n\(size)\n\(Int64((modified.timeIntervalSince1970 * 1000).rounded()))\n\(pixels)"
@@ -93,8 +99,9 @@ enum AlbumThumbnails {
         guard let key = key(for: url, pixels: pixels) else { return nil }
         if let hit = memory.object(forKey: key as NSString) { return hit }
         let file = cacheFile(key, in: folder)
-        if let src = CGImageSourceCreateWithURL(file as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-            memory.setObject(img, forKey: key as NSString); return img
+        // decoded here, off the main thread (as a made one is), not on its first draw, which is on the main thread
+        if let src = CGImageSourceCreateWithURL(file as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+            memory.setObject(img, forKey: key as NSString, cost: cost(img)); return img
         }
         if Task.isCancelled { return nil }   // scrolled past before it was made
         guard let img = await make(url, kind: kind, pixels: pixels) else { return nil }
@@ -103,7 +110,7 @@ enum AlbumThumbnails {
             CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
             _ = CGImageDestinationFinalize(dest)
         }
-        memory.setObject(img, forKey: key as NSString)
+        memory.setObject(img, forKey: key as NSString, cost: cost(img))
         return img
     }
 

@@ -75,10 +75,35 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // IPA Rd, a[addr] (0x326) or a[URa + addr] (0x526, the index a uniform register at 24..30): addr 64..72 in words, sample location 76..78 (default,
         // centroid, offset), frequency 78..80 (pass, constant, state). Like Maxwell's IPA.PASS, a perspective attribute is read divided by w: the shader
         // multiplies by 1 / a[0x7c] itself.
+        // At the centroid (location 1), a user attribute is declared Centroid (DecoderAmpere.SetIpaLocation) and read as at the centre: Metal interpolates it there.
+        // Other attributes read at the centroid are the centre's: Mario Kart World and Ocarina of Time read only 1 / w (a[0x7c]) so, to multiply a centroid
+        // attribute read over w by its inverse, and the two gl_FragCoord.w cancel. An attribute read both at the centroid and elsewhere is refused (one declaration
+        // carries one sample location), as are location 3 and a predicate output (81..83), which no game has
         public static void AIpa(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             int addr = x.Bits(64, 72) << 2;
+            int location = x.Bits(76, 78);
+
+            if (location == 3 || x.Bits(81, 84) != RegisterConsts.PredicateTrueIndex)
+            {
+                throw AFail(context, $"IPA at sample location {location} with predicate output {x.Bits(81, 84)}");
+            }
+
+            if (location == 1 && x.Bits(78, 80) != 1)
+            {
+                int both = context.TranslatorContext.Definitions.CentroidInputs & context.TranslatorContext.Definitions.CenterInputs;
+
+                if (x.Opcode == AmpereOpcodes.IpaIdx)
+                {
+                    throw AFail(context, "indexed IPA at the centroid");
+                }
+
+                if (addr >= AttributeConsts.UserAttributeBase && addr < AttributeConsts.UserAttributeEnd && (both & (1 << ((addr - AttributeConsts.UserAttributeBase) >> 4))) != 0)
+                {
+                    throw AFail(context, $"attribute {(addr - AttributeConsts.UserAttributeBase) >> 4} read both at the centroid and at the centre");
+                }
+            }
 
             // At an offset (location 2): the offset word is in the second source register (Mesa NAK's OpIpa, 32..40)
             Operand at = x.Bits(76, 78) == 2 ? Register(x.Bits(32, 40), RegisterType.Gpr) : null;
@@ -92,7 +117,21 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             IpaOp ipaOp = x.Bits(78, 80) == 1 ? IpaOp.Constant : IpaOp.Pass;
 
-            EmitIpa(context, idxAddress, addr, ipaOp, RegisterConsts.RegisterZeroIndex, false, x.Rd, at);
+            // The interpolation is the SPH's (its input map); the instruction's frequency (78..79: 0 .PASS, 1 .CONSTANT, 2 .STATE) only has to agree with it. In every
+            // game a user attribute's .PASS read is of a perspective or screen-linear one and .CONSTANT of a flat one (the eight built Switch 2 games' pixel shaders)
+            if (idxAddress == null && addr >= AttributeConsts.UserAttributeBase && addr < AttributeConsts.UserAttributeEnd)
+            {
+                int index = (addr - AttributeConsts.UserAttributeBase) >> 4;
+                ImapPixelType imap = context.TranslatorContext.Definitions.ImapTypes[index];
+                PixelImap type = ((addr >> 2) & 3) switch { 0 => imap.X, 1 => imap.Y, 2 => imap.Z, _ => imap.W };
+
+                if (x.Bits(78, 80) >= 2 || (x.Bits(78, 80) == 1) != (type == PixelImap.Constant))
+                {
+                    throw AFail(context, $"IPA frequency {x.Bits(78, 80)} (.PASS 0, .CONSTANT 1) of attribute {index}, whose SPH type is {type}");
+                }
+            }
+
+            EmitIpa(context, idxAddress, addr, ipaOp, RegisterConsts.RegisterZeroIndex, false, x.Rd, at, idxBySph: true);
         }
 
         // Geometry and tessellation stages. OUT (opcode 0x124 in the ALU forms): Rd = the new output handle, Ra the old, the stream in the second source; 78..80 emit (1),
@@ -264,7 +303,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitAld(context, x.Rd, x.Ra, x.Rb, x.Bits(40, 50), x.Bits(74, 76), x.Bit(76), x.Bit(79), x.Bit(77));
         }
 
-        // AST a[Ra + addr], data (32..40), vtx (64..72)
+        // AST a[Ra + addr], data (32..40), vtx (64..72). AST.64 / .96 / .128 from RZ clears every component: Donkey Kong Bananza, Fast Fusion, Mario Kart World, Star Fox and
+        // Ocarina of Time's vertex shaders clear outputs so (1,141 instructions, 43 words), among them AST.128 a[0x70], RZ, the whole position, 29 under a guard after
+        // an earlier write. Only x was stored: w kept its initial 1, and a guarded clear left the earlier y, z and w
         public static void AAst(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
@@ -288,7 +329,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 throw AFail(context, "AST with an offset register and an address");
             }
 
-            EmitAst(context, x.Ra, x.Rb, x.Bits(40, 50), x.Bits(74, 76), x.Bit(76), x.Bit(77));
+            EmitAst(context, x.Ra, x.Rb, x.Bits(40, 50), x.Bits(74, 76), x.Bit(76), x.Bit(77), rzVector: true);
         }
 
         private static void AStorePatchIndexed(EmitterContext context, Operand address, Operand value)
@@ -486,7 +527,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return;
             }
 
-            EmitAtomicOp(context, StorageKind.GlobalMemory, op, (AtomSize)x.Bits(73, 76), lo, hi, Register(x.Rb, RegisterType.Gpr));
+            AGlobalAtomic(context, op, (AtomSize)x.Bits(73, 76), lo, hi, Register(x.Rb, RegisterType.Gpr));
         }
 
         // ATOMG Rd, [Ra + UR + offset], Rb: operation 87..91; the uniform form keeps Ra's pair bit at 70
@@ -499,9 +540,39 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand res = op is AtomOp.Inc or AtomOp.Dec && x.Bits(73, 75) is 0 or 1
                 ? AGlobalIncDec(context, op, lo, hi, value)
-                : EmitAtomicOp(context, StorageKind.GlobalMemory, op, (AtomSize)x.Bits(73, 76), lo, hi, value);
+                : AGlobalAtomic(context, op, (AtomSize)x.Bits(73, 76), lo, hi, value);
 
             ASet(context, x, res);
+        }
+
+        // A RED / ATOMG on global memory: EmitAtomicOp, but .ADD.F16x2 (size 4) as a compare-and-swap loop. EmitAtomicOp has no case for it: it logged "Invalid reduction type: F16x2FtzRn" and emitted
+        // nothing, so the add was lost and an ATOMG's result was 0 (Donkey Kong Bananza: 48 RED.E.ADD.F16x2 in 2 compute shaders). Only here, not in EmitAtomicOp: Maxwell's form is .FTZ, and the
+        // size field of ATOMS (shared memory) is not known to mean the same
+        private static Operand AGlobalAtomic(EmitterContext context, AtomOp op, AtomSize size, Operand lo, Operand hi, Operand value)
+        {
+            return op == AtomOp.Add && size == AtomSize.F16x2FtzRn
+                ? AAtomicAddF16x2(context, StorageKind.GlobalMemory, lo, hi, value)
+                : EmitAtomicOp(context, StorageKind.GlobalMemory, op, size, lo, hi, value);
+        }
+
+        // Two half floats added lane by lane into a word, as HADD2 adds them (each lane unpacked to f32, added there and packed back): Metal has no atomic on a half pair, so the word is read,
+        // the sum swapped in if the word still holds what was read, and the loop retried until it did; the old word is the result, as ATOMG's. The Ampere form is PTX's red / atom .add.noftz.f16x2,
+        // the only f16x2 add PTX has (sm_60 on): round to nearest even, subnormal halves kept, as Metal's half conversion keeps them. The f32 sum of two halves is exact or rounded once at
+        // 24 bits, which is at least 2 * 11 + 2, so rounding it again to half gives the half sum rounded once (no double-rounding error); NaN stays NaN (its bits may differ: compare.py's nan-bits)
+        private static Operand AAtomicAddF16x2(EmitterContext context, StorageKind storageKind, Operand e0, Operand e1, Operand value)
+        {
+            Operand addLo = context.UnpackHalf2x16Low(value);
+            Operand addHi = context.UnpackHalf2x16High(value);
+            Operand lblRetry = Label();
+            context.MarkLabel(lblRetry);
+
+            Operand expected = context.Load(storageKind, e0, e1);
+            Operand sum = context.PackHalf2x16(context.FPAdd(context.UnpackHalf2x16Low(expected), addLo), context.FPAdd(context.UnpackHalf2x16High(expected), addHi));
+            Operand found = context.AtomicCompareAndSwap(storageKind, e0, e1, expected, sum);
+
+            context.BranchIfTrue(lblRetry, context.ICompareNotEqual(found, expected));
+
+            return found;
         }
 
         // INC (3) / DEC (4) on global memory, CUDA's atomicInc / atomicDec: EmitAtomicOp has no case for them (the operation vanished, its result 0). A compare-and-swap loop, as ATOMS's:

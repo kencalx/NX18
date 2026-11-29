@@ -1,7 +1,9 @@
 // nn::vi (display layer): on a real device, the vi service is used to open the display, create a layer and get the native window handle; the handle is passed to NVN's window builder.
 // Host: returns host static objects; when hooking up Metal, the native window corresponds to the front end's CAMetalLayer (front_metal_layer()).
 #include "../host/hle.h"
+#include "../host/front.h"
 #include <stdatomic.h>
+#include <stdio.h>
 
 static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414c};
 static struct { uint32_t magic; void *layer; } g_native = {0x4e49574e, 0};
@@ -140,13 +142,47 @@ HLE_FORCE("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE",
 // Switch 2 BufferMaxResolution tiers. Handheld and an unknown docked display report 1080p; a known docked display gets the largest tier it holds.
 __attribute__((weak)) int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }   // front_mac.m, front_ios.m; graphics unit tests have none
 static const int k_buf_max_res[4][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+static uint32_t buf_max_cap(uint32_t r);
 static uint32_t buf_max_res(int *w, int *h) {
     *w = *h = 0;
-    if (dm_opmode() != 1 || !front_display_pixels(w, h)) return 1;
+    if (dm_opmode() != 1 || !front_display_pixels(w, h)) return buf_max_cap(1);
     if (*w < *h) { int t = *w; *w = *h; *h = t; }
     uint32_t r = 0;
     for (uint32_t i = 1; i < 4; i++) if (*w >= k_buf_max_res[i][0] && *h >= k_buf_max_res[i][1]) r = i;
-    return r;
+    return buf_max_cap(r);
+}
+// A cap on that tier, a picture trade of the launcher's presets: Fire Emblem Fortune's Weave told 1280x720 renders 640x360 and its DLSS (MetalFX's temporal scaler here) outputs
+// 1280x720, 2.25 times fewer pixels than at 1080p (960x540 into 1920x1080). DM_VI_BUFMAX=720, 1080, 1440 or 2160 caps the answer in either mode (Battery Saver's preset line);
+// 0 or off answers as above; unset or empty takes the profile's vi_bufmax for the mode (DM_GAME_VI_BUFMAX_HANDHELD / _DOCKED, -1 none). The game asks every frame
+// (main+0x18141a8) and picks its render and DLSS sizes again when the tier changes (main+0x1818600, main+0x64a660), as a Switch 2 does at a dock or undock, so the switch
+// is read again about once a second (front_env_copy, under the in-game menu's lock) and a preset change in game applies within a second
+#ifndef DM_GAME_VI_BUFMAX_HANDHELD
+#define DM_GAME_VI_BUFMAX_HANDHELD -1
+#define DM_GAME_VI_BUFMAX_DOCKED -1
+#endif
+static int vi_bufmax_parse(const char *e) {   // the tier 0-3, -1 no cap (0, off), -2 the profile's (unset, empty), -3 anything else
+    if (!e || !*e) return -2;
+    if (!strcmp(e, "0") || !strcmp(e, "off")) return -1;
+    for (int i = 0; i < 4; i++) { char b[8]; snprintf(b, sizeof b, "%d", k_buf_max_res[i][1]); if (!strcmp(e, b)) return i; }
+    return -3;
+}
+static uint32_t buf_max_cap(uint32_t r) {
+    static _Atomic uint64_t next_ns; static _Atomic int env = -2, logged = -9;
+    uint64_t t = now_ns();
+    if (t >= atomic_load_explicit(&next_ns, memory_order_relaxed)) {
+        atomic_store_explicit(&next_ns, t + 1000000000ull, memory_order_relaxed);
+        char e[16]; int v = vi_bufmax_parse(front_env_copy("DM_VI_BUFMAX", e, sizeof e) ? e : NULL);
+        if (v == -3) { static atomic_int red; if (!atomic_exchange(&red, 1)) LOG("[RED] DM_VI_BUFMAX=%s: 720, 1080, 1440, 2160, 0 or off; the profile's", e); v = -2; }
+        atomic_store_explicit(&env, v, memory_order_relaxed);
+    }
+    int v = atomic_load_explicit(&env, memory_order_relaxed), docked = dm_opmode() == 1;
+    int cap = v != -2 ? v : docked ? DM_GAME_VI_BUFMAX_DOCKED : DM_GAME_VI_BUFMAX_HANDHELD;
+    int key = cap * 2 + docked;   // a line when the cap or the mode changes
+    int was = atomic_exchange(&logged, key);   // -9 at first; a key of 0 or more had a cap
+    if (was != key && (cap >= 0 || v == -1 || was >= 0))
+        LOG("vi: display buffer tier %s (%s, %s)", cap >= 0 ? (const char *[]){"at most 1280x720", "at most 1920x1080", "at most 2560x1440", "at most 3840x2160"}[cap] : "not capped",
+            docked ? "docked" : "handheld", v != -2 ? "DM_VI_BUFMAX" : "the profile's vi_bufmax");
+    return cap >= 0 && (uint32_t)cap < r ? (uint32_t)cap : r;
 }
 // The Great Ace Attorney Chronicles (SDK 10) lists up to 10 displays before opening the default one (main+0x808f08) and does not read the list. DisplayInfo is 0x60 bytes:
 //   name[0x40], bool has a layer limit at +0x40, then u64 layer count limit, largest layer width and height. One display, "Default", as Horizon lists for an application.
@@ -186,6 +222,30 @@ HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolution
     static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
     if (out) *out = r; return RES_OK;
 }
+// The display's current refresh rate (vi2 through the SDK, which the host does not serve: every call was a failing round trip, the output left as the game set it). RefreshRate's
+// first u32 is the rate in Hz: Fast Fusion asks at every frame's begin (main+0x120d0c in main+0x120ce0, build e76e60ef) and keeps 120 when it reads 120, else 60; Star Fox
+// (main+0xba66474, +0xba69758) and Ocarina of Time (the overload with a flag, main+0x4dc164, +0x4dc210, +0x346c624, +0x3b4eab4) set 60 before they ask, and Ocarina's failure
+// path stores 60 and false itself. Answered 60 Hz, not 120: the host paces the presents itself, and 120 could steer a game's script to a 120 fps path; the flag (what Ocarina's
+// failure path clears) false. DM_VI_REFRESH_RATE=0 answers a failure as the unserved call did, for an A/B
+static atomic_int g_vi_rate = -1;   // 1 answered, 0 failed (DM_VI_REFRESH_RATE=0); -1 until the first call reads the switch (t_vi_history sets it back)
+static int vi_rate_on(void) {
+    int r = atomic_load(&g_vi_rate);
+    if (r < 0) { const char *e = getenv("DM_VI_REFRESH_RATE"); r = !(e && !strcmp(e, "0")); atomic_store(&g_vi_rate, r); }
+    return r;
+}
+static Result vi_rate(uint32_t *hz, uint8_t *flag, const char *who) {
+    int on = vi_rate_on();
+    static atomic_int once;
+    if (!atomic_exchange(&once, 1)) { if (on) LOG("vi::%s: 60 Hz (DM_VI_REFRESH_RATE=0: the call fails as unserved)", who); else LOG("vi::%s: DM_VI_REFRESH_RATE=0, the call fails as unserved and the game's own value stays", who); }
+    if (!on) return 0x272;
+    if (hz) *hz = 60;
+    if (flag) *flag = 0;
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7DisplayE", "display refresh rate: 60 Hz (the host paces its presents; vi2 is not served)", Result, h_vi_RefreshRate,
+          uint32_t *out, const void *disp) { (void)disp; return vi_rate(out, NULL, "QueryDisplayCurrentRefreshRate"); }
+HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPbPKNS0_7DisplayE", "display refresh rate: 60 Hz and the flag false (the host paces its presents; vi2 is not served)", Result, h_vi_RefreshRateB,
+          uint32_t *out, uint8_t *flag, const void *disp) { (void)disp; return vi_rate(out, flag, "QueryDisplayCurrentRefreshRate (with its flag)"); }
 // The extended swap interval asks for a presentation rate between whole vsync intervals (VRR); without VRR the swap interval NVN sets stays in effect
 HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: needs VRR, which the host has not; NVN's swap interval stays", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {

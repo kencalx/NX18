@@ -167,6 +167,10 @@
 // The corrections' function constant (bool, every stage): true turns them off, for a pipeline whose draw or dispatch binds no sampler with a
 // twin (nvn_mtl.m border_need, fn_off). The twin samples go, and the registers they kept: Ocarina of Time's 1080p material passes spilled 300-400 bytes a thread with them. Undefined, every sample corrects as its bit says
 #define DMSH_BORDER_FC 216
+// The texture-pool read marks' function constant (bool, every stage of a shader with dm_pool_mark: dm/gfx/tools/dmsh_reflect.py POOL_MARK): true compiles the mark out (the bitmap load
+// and its atomic OR), for a pipeline of a frame whose reads the host does not need (nvn_mtl.m pm_frame, FN_OFF_POOL_MARK, pso_key.pool_mark_off). A fragment shader that stores
+// nothing then keeps hidden surface removal, and one that discards its early depth test. Undefined (every pipeline built before the switch, and the frames that keep marks) marks as before
+#define DMSH_POOL_MARK_FC 218
 // The logic operation's state (dm/gfx/tools/dmsh_logic.py, the _l entry points of the <key>_bx libraries): uint operation (NVN_LOGIC_OP_*), 12 bytes of padding, a uint4 channel mask per colour target, at this fragment buffer index (nvn_mtl.m lo_bind)
 #define DMSH_LOGIC_BUFFER 29
 // Its function constants: bool, colour target n is attached (the variant reads it only then), at this index + n (nvn_mtl.m lo_fn specializes the entry point per pass's targets)

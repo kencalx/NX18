@@ -105,6 +105,9 @@ typedef struct {
     uint32_t fc_ndc, scr_pos;
     // Pixel-position samples (dmsh_fetch.py 'frag_pos'): bit i: the i-th redirectable sample reads at the pixel position times fc->fc_scale[i]
     uint32_t fc_fpos;
+    // Tiled-barrier samples (dmsh_fetch.py 'tiled', upstream NXNative c52ab2d0f): bit i: the i-th redirectable sample reads the tile only after the game's ORDER_FRAGMENTS_TILED
+    // barrier (nvn_mtl.m fb_tile_plan); its fc_locn is 0xfe
+    uint32_t fc_tiled;
     // gmem_map's fixed pointer sources (dmsh_reflect.py gptr_sites; upstream f15d65850), read before argument-block reuse as well as a fresh encode (nvn_mtl.m gmem_discover): ngptr of
     // them (DMSH_GPTR_MAX at most) in a block malloc'd by nvn_refl_from_json, NULL without any. Upstream embeds a 64-entry array; here it would add 196 bytes to every shader loaded
     // (the tail block's reason, above), and most shaders have none

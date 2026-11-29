@@ -17,10 +17,18 @@
 // takes drawables then) or before the link has shown a frame with a snapshot, and not after the present thread or a drop took a newer ticket (g_rep_ticket != g_pq_read).
 // Off (unset or anything but "1") nothing here runs: the display link asks rep_on(), one cached load, only on an empty or held tick, after a real present, and present_fx_idle
 // only while an effect's textures exist; present_enqueue's wait reads g_rep_busy, always 0. A status line every 600 repeats counts them and the ticks passed over.
+// With frame generation (DM_FRAMEGEN=1, the player's row) on a game whose profile has present_repeat (Star Fox, Mario Kart World, Bananza), both run: a generated frame takes
+// the tick the 30 fps hold kept, and its real frame the next (the display link shows a pending real frame first, and a repeat is never made while one is pending); every tick
+// it leaves (stepping aside for heat, Low Power Mode, Battery Saver, the menu, a movie, a 60 fps frame, a hitch, a clock kick's hold) is repeated as before, so no tick is
+// empty either way. Only DM_PRESENT_REPEAT=1 set in an env file or the launch turns frame generation off (rep_forced: the old behaviour, for tests)
+static int rep_forced(void) { const char *e = getenv("DM_PRESENT_REPEAT"); return e && !strcmp(e, "1"); }
+static int g_rep_profile = DM_GAME_PRESENT_REPEAT;   // the profile's present_repeat (t_framegen_dlss sets it before the first rep_on, for a profile that has it)
 static int rep_on(void) {
     static int v = -1; if (v >= 0) return v;
-    const char *e = getenv("DM_PRESENT_REPEAT"); v = e && *e ? !strcmp(e, "1") : DM_GAME_PRESENT_REPEAT;   // the profile's present_repeat is the default (Bananza: the clock kick needs it)
-    if (v) MLOG("present repeat (%s): the display link presents on every tick; a tick without a new frame shows the last frame's present snapshot again (not counted as a present); frame generation is off", e && *e ? "DM_PRESENT_REPEAT=1" : "profile present_repeat; DM_PRESENT_REPEAT=0 turns it off");
+    const char *e = getenv("DM_PRESENT_REPEAT"); v = e && *e ? !strcmp(e, "1") : g_rep_profile;   // the profile's present_repeat is the default (Bananza: the clock kick needs it)
+    const char *fg = getenv("DM_FRAMEGEN"); int with_fg = fg && !strcmp(fg, "1") && !rep_forced();
+    if (v) MLOG("present repeat (%s): the display link presents on every tick; a tick without a new frame shows the last frame's present snapshot again (not counted as a present)%s", e && *e ? "DM_PRESENT_REPEAT=1" : "profile present_repeat; DM_PRESENT_REPEAT=0 turns it off",
+                with_fg ? "; frame generation takes the ticks it generates for, the present repeat the rest" : rep_forced() ? "; frame generation is off (DM_PRESENT_REPEAT=1)" : "");
     return v;
 }
 static int g_rep_busy;   // under g_pq_mu: a repeat is being encoded from a snapshot slot (present_enqueue waits; rep_tick_locked)

@@ -370,21 +370,28 @@ import SwiftUI
     expect(env("DM_PRESET") == nil && env("DM_FPS_TARGET") == "30", "frame generation off: a start without the screen applies the saved choices and sets no DM_PRESET")
     setenv("DM_FRAMEGEN", "0", 1); skippedOff.applySaved()
     expect(env("DM_PRESET") == nil, "DM_FRAMEGEN=0: no DM_PRESET either (only 1 turns frame generation on)")
-    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_REPEAT", "1", 1)
-    m.apply(); skippedOff.applySaved()
-    expect(env("DM_PRESET") == nil && !LauncherModel.framegenOn, "DM_FRAMEGEN=1 with DM_PRESENT_REPEAT=1: frame generation is off (fg_on), so no DM_PRESET at Play or a start without the screen")
+    // The Frame generation row (settings.tsv DM_FRAMEGEN) is where DM_FRAMEGEN comes from now: Play puts the row's value in before the preset, so the preset follows it
+    m.values["DM_FRAMEGEN"] = "1"; setenv("DM_PRESENT_REPEAT", "1", 1)
+    m.apply()
+    let skippedRepeat = LauncherModel(ios, defaults: d); skippedRepeat.facts = iphone; skippedRepeat.takeList(SettingsFile(settings: ios, console: nil, presets: nil, moves: nil))
+    skippedRepeat.applySaved()
+    expect(env("DM_FRAMEGEN") == "1" && d.string(forKey: "launcher.DM_FRAMEGEN") == "1" && env("DM_PRESET") == nil && !LauncherModel.framegenOn,
+           "the Frame generation row on with DM_PRESENT_REPEAT=1: saved and set, but off (fg_on), so no DM_PRESET at Play or a start without the screen")
     unsetenv("DM_PRESENT_REPEAT")
     m.apply()
-    expect(env("DM_PRESET") == "battery", "Play sets DM_PRESET to the preset the values are: battery")
+    expect(env("DM_PRESET") == "battery", "Play with the Frame generation row on sets DM_PRESET to the preset the values are: battery")
+    m.values["DM_FRAMEGEN"] = "0"; unsetenv("DM_PRESET"); m.apply()
+    expect(env("DM_FRAMEGEN") == "0" && env("DM_PRESET") == nil && d.object(forKey: "launcher.DM_FRAMEGEN") == nil, "the row off again: DM_FRAMEGEN=0, no DM_PRESET, nothing saved (its default)")
+    m.values["DM_FRAMEGEN"] = "1"; m.apply(); unsetenv("DM_FRAMEGEN")   // saved on for the starts without the screen below
     unsetenv("DM_PRESET")
     let skipped = LauncherModel(ios, defaults: d); skipped.facts = iphone; skipped.takeList(SettingsFile(settings: ios, console: nil, presets: nil, moves: nil))
     skipped.applySaved()
-    expect(env("DM_PRESET") == "battery" && env("DM_FPS_TARGET") == "30", "a start without the screen sets DM_PRESET from the saved choices (Battery Saver), as Play does")
+    expect(env("DM_FRAMEGEN") == "1" && env("DM_PRESET") == "battery" && env("DM_FPS_TARGET") == "30", "a start without the screen sets the saved Frame generation and DM_PRESET from the saved choices (Battery Saver), as Play does")
     setenv("DM_PRESET", "balanced", 1)   // from an env file, read at launch
     let pinned = LauncherModel(ios, defaults: d); pinned.facts = iphone; pinned.takeList(SettingsFile(settings: ios, console: nil, presets: nil, moves: nil))
     pinned.applySaved(); pinned.apply()
     expect(env("DM_PRESET") == "balanced" && pinned.presetEnvValue == nil, "a DM_PRESET set at launch or by an env file stays")
-    unsetenv("DM_PRESET"); unsetenv("DM_FRAMEGEN")
+    unsetenv("DM_PRESET"); unsetenv("DM_FRAMEGEN"); d.removeObject(forKey: "launcher.DM_FRAMEGEN"); m.values["DM_FRAMEGEN"] = "0"
     let hand = LauncherModel(ios, defaults: d); hand.facts = iphone; hand.takeList(SettingsFile(settings: ios, console: nil, presets: nil, moves: nil))
     expect(hand.presetEnvValue == "battery", "the saved Battery Saver is the preset the values are")
     hand.values["DM_RENDER_SCALE"] = "0.90"
@@ -560,5 +567,34 @@ import SwiftUI
     docked.values["DM_OPMODE"] = "0"; docked.apply()
     expect(d.object(forKey: "launcher.DM_OPMODE") == nil, "picking Handheld again forgets the choice: it is the default")
     unsetenv("DM_OPMODE")
+    // Frame generation on an NDSR game (Ocarina of Time: its upscaler gives no motion): on, the row also gives DM_FRAMEGEN_MOTION=zero (settings.tsv also), at Play and at a start
+    // without the screen; off, nothing; never over an env file's or the launch's value, and not when an env file sets the row itself (an env.txt test runs as written)
+    func env(_ k: String) -> String? { getenv(k).map { String(cString: $0) } }
+    let fg = sw2.first { $0.env == "DM_FRAMEGEN" }!
+    expect(fg.also == ["DM_FRAMEGEN_MOTION": "zero"] && fg.caution == "Not tested on this game yet: moving scenes may ghost.", "Ocarina of Time's row: zero motion and the untested caution")
+    unsetenv("DM_FRAMEGEN"); unsetenv("DM_FRAMEGEN_MOTION"); d.removeObject(forKey: "launcher.DM_FRAMEGEN")
+    let off = LauncherModel(sw2, defaults: d); off.apply()
+    expect(env("DM_FRAMEGEN") == "0" && env("DM_FRAMEGEN_MOTION") == nil && off.alsoSwitches.isEmpty, "off (the default): no zero motion")
+    let on = LauncherModel(sw2, defaults: d); on.values["DM_FRAMEGEN"] = "1"; on.apply()
+    expect(env("DM_FRAMEGEN") == "1" && env("DM_FRAMEGEN_MOTION") == "zero" && d.object(forKey: "launcher.DM_FRAMEGEN_MOTION") == nil, "on at Play: DM_FRAMEGEN_MOTION=zero too, never saved as a choice")
+    unsetenv("DM_FRAMEGEN"); unsetenv("DM_FRAMEGEN_MOTION")
+    LauncherModel(sw2, defaults: d).applySaved()
+    expect(env("DM_FRAMEGEN") == "1" && env("DM_FRAMEGEN_MOTION") == "zero", "on, a start without the screen: the saved row and its zero motion")
+    unsetenv("DM_FRAMEGEN"); setenv("DM_FRAMEGEN_MOTION", "none", 1); setenv("DM_ENV_FILE_KEYS", "DM_FRAMEGEN_MOTION", 1)
+    let kept = LauncherModel(sw2, defaults: d); kept.apply()
+    expect(env("DM_FRAMEGEN") == "1" && env("DM_FRAMEGEN_MOTION") == "none", "an env file's DM_FRAMEGEN_MOTION stays")
+    unsetenv("DM_FRAMEGEN_MOTION"); setenv("DM_FRAMEGEN", "1", 1); setenv("DM_ENV_FILE_KEYS", "DM_FRAMEGEN", 1)
+    let test = LauncherModel(sw2, defaults: d); test.apply()
+    expect(env("DM_FRAMEGEN") == "1" && env("DM_FRAMEGEN_MOTION") == nil && test.fixed.contains("DM_FRAMEGEN"), "an env file's DM_FRAMEGEN=1 fixes the row and gives no zero motion: the test runs as written")
+    unsetenv("DM_FRAMEGEN"); unsetenv("DM_FRAMEGEN_MOTION"); setenv("DM_ENV_FILE_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_FRAMEGEN")
+    // VoiceOver reads what the Gate draws: the note under the name whole, the hint the strip shows in its place at 60 fps, then the caution, each a sentence
+    let spoken = LauncherModel(sw2, defaults: d)
+    spoken.values["DM_FPS_TARGET"] = "60"
+    expect(spoken.gateToggleHint(fg) == "\(fg.note) Works at 30 fps: set Frame rate to 30. Not tested on this game yet: moving scenes may ghost.", "VoiceOver at 60 fps: the note, the hint, the caution (\(spoken.gateToggleHint(fg)))")
+    spoken.values["DM_FPS_TARGET"] = "30"
+    expect(spoken.gateToggleHint(fg) == "\(fg.note) Not tested on this game yet: moving scenes may ghost.", "VoiceOver at 30 fps: the note and the caution")
+    if let rumble = sw2.first(where: { $0.kind == "toggle" && $0.caution == nil && $0.env != "DM_FRAMEGEN" }) {
+        expect(spoken.gateToggleHint(rumble) == spoken.gateBrief(rumble), "another toggle reads the strip's line, as before")
+    }
     return failed
 }

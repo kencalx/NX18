@@ -865,7 +865,7 @@ done:
 // ---------- the host: the first mount, the sender, flushes ----------
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_mount_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic int g_on;
+static _Atomic int g_on, g_offline;   // the sender runs; the player chose to play without the cloud this start (DM_SAVE_SYNC_CHOICE=offline): nothing is sent
 static int g_mounted, g_want, g_busy, g_failed;   // the mount ran; a send asked for without a Commit (the mount found this save newer, a flush); a send running; the last one failed
 static int g_force;                               // the mount found the save its base names is to go (send_save's seen: g_seen) and it has not gone yet
 static uint64_t g_commits, g_sent, g_upto;        // Commits seen; the Commits the last send covered; those the send under way covers (g_busy)
@@ -959,13 +959,21 @@ static int mount_once(const char *save, const char *title) {
         SLOG("held for this start: iCloud had not caught up with this game's save before it; playing on with this device's save and sending nothing; the next start checks again");
         return 0;
     }
+    // The player chose to play without the cloud (the cloud could not be read before the start, or Play Without It): no fetch, no compare and no sender, as for a held
+    // start, so nothing goes up in play, at a flush or after the host (save_sync_flush, save_sync_after_exit), also when the cloud's file becomes readable in play or
+    // the folder has no file of the game yet. The next start that asks compares the two (upstream 24f217717)
+    if (read_choice(held) == CH_OFFLINE) {
+        SLOG("the player chose to play with this device's save without the cloud's: nothing is sent this start; it is sent once it has been compared with the cloud's at a start that asks");
+        atomic_store(&g_offline, 1);
+        return 0;
+    }
     SLOG("on: %s (in play, sends at least %d s apart; at once when the in-game menu opens, the app goes to the background or the game ends)", cloud, g_gap_ms / 1000);
     snprintf(tmp, sizeof tmp, "%s.sync-tmp", save); snprintf(theirs, sizeof theirs, "%s/in.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d): off", tmp, errno); return 0; }   // rm_tree: what an earlier session left
     if (ss_scan(save, &mine)) { SRED("this device's save %s cannot be read (errno=%d): off", save, errno); return 0; }
     read_base(save, &st);
     choice_kind choice = read_choice(chosen);
-    int got = choice == CH_OFFLINE ? -1 : fetch_timed(cloud, theirs, FETCH_MS), both = 0, failed = 0, pr, damaged = 0;
+    int got = fetch_timed(cloud, theirs, FETCH_MS), both = 0, failed = 0, pr, damaged = 0;
     if (got > 0 && ss_read(theirs, NULL, &other)) { SRED("the cloud's save %s is damaged: playing on with this device's, which replaces it (the damaged file is kept)", cloud); got = 0; damaged = 1; }
     else if (got > 0 && strcasecmp(other.title, title)) { SRED("the cloud's save %s is %s's, not %s's: not used", cloud, other.title, title); got = -1; }
     // Another folder's base says nothing about this one (base_for): two saves that differ are compared, the newer winning or, with a front end that asks, the player's
@@ -981,7 +989,7 @@ static int mount_once(const char *save, const char *title) {
         if (strcmp(choice == CH_CLOUD ? chosen : (*chosen ? chosen : "none"), now))   // the way stays ss_decide's: a save that changed on both sides is replaced on neither
             SRED("the cloud's save changed after the player chose (now %s): the choice is not used", now);
         else way = choice == CH_CLOUD ? SS_PULL : SS_PUSH;
-    } else if (choice == CH_OFFLINE) SLOG("the player chose to play with this device's save without the cloud's");
+    }
     switch (way) {
     case SS_PULL:
         when(other.saved, t, sizeof t);
@@ -1164,6 +1172,7 @@ void save_sync_soon(const char *why) {
 // graceful exit and the quit do, has started it); only when it fails does the flush ask for one of its own, as it does with none under way. Commits made while it waits are
 // the sender's, at its own pace
 int save_sync_flush(int timeout_ms) {
+    if (atomic_load(&g_offline)) return 0;   // the player's offline choice: not in step, and nothing is sent this start
     if (!atomic_load(&g_on)) return 1;
     struct timespec ts; deadline(timeout_ms, &ts);
     pthread_mutex_lock(&g_mu);
@@ -1198,7 +1207,9 @@ int save_sync_after_exit(const char *save, const char *title) {   // save: DM_SA
     if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); return 0; }   // what is in place may be half the cloud's
     if (!cloud_file(title, cloud, sizeof cloud)) return 1;
     char held[SS_HASH + 1];
-    if (read_choice(held) == CH_HOLD) { SLOG("held for this start: nothing is sent; the next start checks again"); return 1; }
+    choice_kind hc = read_choice(held);
+    if (hc == CH_HOLD) { SLOG("held for this start: nothing is sent; the next start checks again"); return 1; }
+    if (hc == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save this start: nothing is sent after the game; it is sent once it has been compared at a start that asks"); return 0; }
     // The host may have ended before its sender sent what its mount found to send. When that is the save its base names (another folder picked, the cloud's file
     // removed), it goes only on the mount's own mark (push_mark: this start's mount found no file there) and only where it replaces nothing: a cloud with no file now
     // either. Any other is the next start's to compare

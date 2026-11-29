@@ -111,6 +111,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private static bool IsPooled(TextureOperation texOp) => !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
 
+        // nxnative (upstream NXNative 670ac2ebb): NVN embeds c[1] in the shader package, so a dynamically indexed read of it (a BRX jump offset, Demon Slayer's aura vertex shaders)
+        // is a literal, never a runtime texture handle: a sampled buffer texture's phi with such a leaf still takes its c2 candidates
+        private static bool IsShaderLiteralLoad(Operation load, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
+        {
+            return load.StorageKind == StorageKind.ConstantBuffer &&
+                   gpuAccessor.QueryConstantBuffer1Size() > 0 &&
+                   load.GetSource(0) is { Type: OperandType.Constant } binding &&
+                   resourceManager.TryGetConstantBufferSlot(binding.Value, out int slot) && slot == 1;
+        }
+
+        private static bool IsSampledBuffer(TextureOperation texOp) => !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) == SamplerType.TextureBuffer;
+
         private static TableHandle TryTableHandle(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp, LinkedListNode<INode> node, bool deferSeveral)
         {
             Operand handle = texOp.GetSource(0);
@@ -150,7 +162,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         }
                     }
                 }
-                else if (leaf.AsgOp is Operation { Inst: Instruction.Load } || (IsPooled(texOp) && IsLoaded(leaf)))
+                else if (IsPooled(texOp) ? IsLoaded(leaf)
+                    : leaf.AsgOp is Operation { Inst: Instruction.Load } load && !(IsSampledBuffer(texOp) && IsShaderLiteralLoad(load, resourceManager, gpuAccessor)))
                 {
                     return TableHandle.None;   // a handle loaded from memory or an input is a real bindless access (GenerateBindlessAccess)
                 }

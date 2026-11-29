@@ -9,7 +9,9 @@
 # or _N = float2(fma(in.m_X.x / in.m_X.w, 0.5, 0.5), fma(in.m_X.y / in.m_X.w, -0.5, 0.5)) (the clip position's NDC turned into a screen UV by the pixel shader itself: 'proj' and 'ndc',
 # Xenoblade Chronicles 3's G-buffer decals and lights; screen_positions gives the vertex side, an output that is gl_Position itself; S2Arm 4804ac50),
 # or _N = float2(gl_FragCoord.x [/ render scale] * U, gl_FragCoord.y [/ render scale] * V) with U, V uniform components ('frag_pos': their [slot, vector, component]; Splatoon Raiders'
-# ink stamps read their map at gl_FragCoord / 6400);
+# ink stamps read their map at gl_FragCoord / 6400),
+# or any other _N derived from the screen position (_screen_uv_vars) or, for a shader bf_want.tsv lists, any _N ('tiled', upstream NXNative c52ab2d0f): read from the tile only after the
+# game's ORDER_FRAGMENTS_TILED barrier, by whose contract a fragment reads earlier results only at its own pixel (nvn_mtl.m fb_tile_plan);
 # whether the texel is really fetched at this pixel is proven at runtime (correspondence between vertex uv and position, a screen varying with the viewport over the whole target,
 # or U and V = 1 / the target's size; texture size = target size); if it cannot be proven, the original version is used
 import collections
@@ -71,6 +73,62 @@ def _frag_pos(msl, var, comp):
         k = _UNI.fullmatch(u)
         if k and int(k.group(1)) >= 3 and re.fullmatch(r'_\d+', a) and pixel(a): return [int(k.group(1)) - 3, int(k.group(2)), 'xyzw'.index(k.group(3))]
     return None
+
+# ---- Screen-derived coordinates ('tiled' samples, upstream NXNative c52ab2d0f) ----
+
+_DECL_OR_ASSIGN = re.compile(r'^(?:(?:float[234]?|half[234]?|int[234]?|uint[234]?)\s+)?(_\d+)\s*=\s*(.+);$')
+_FLOAT2 = re.compile(r'^float2\(\s*(_\d+)\s*,\s*(_\d+)\s*\)$')
+_DIV_DEN = re.compile(r'/\s*(_\d+|in\.m_\d+\.w)\b')
+_FCOORD = re.compile(r'\bgl_FragCoord\.([xyzw]+)\b')
+_VAR_REF = re.compile(r'\b_\d+\b')
+_TEX_READ = re.compile(r'\.(?:sample|sample_compare|read|gather|gather_compare)\(')
+
+def _screen_uv_vars(text):
+    """The variables of main0's body (text, from its own '{') whose 2D value comes from the screen position: from both gl_FragCoord.x and gl_FragCoord.y, or both components
+    divided by an interpolated output's .w (through emulated round-toward-zero products, FTZ flushes, fma, clamps, uniform scales or offsets). One forward pass over the statements;
+    bool declarations are skipped, so a screen-space dither or branch test does not mark a mesh UV, and a coordinate a texture read's value moves is not one (NX 18).
+    Xenoblade Chronicles: Definitive Edition's decals project their screen position through emulated round-toward-zero products, which _proj cannot follow. Upstream NXNative
+    c52ab2d0f"""
+    if 'gl_FragCoord.' not in text and '/' not in text: return set()
+    # depth: text starts with the body's own '{'; taint bits: 1 gl_FragCoord.x, 2 gl_FragCoord.y, 4 over a varying's .w, 8 a 2D screen coordinate, 16 moved by a texture read's value
+    var_w, taint, depth = set(), {}, -1
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s: continue
+        if s == '{': depth += 1; continue
+        if s == '}': depth -= 1; continue
+        if s.startswith('bool '): continue
+        m = _DECL_OR_ASSIGN.match(s)
+        if not m: continue
+        lhs, rhs = m.group(1), m.group(2)
+        refs = _VAR_REF.findall(rhs)
+        if re.fullmatch(r'in\.m_\d+\.w', rhs): var_w.add(lhs)
+        elif var_w and any(v in var_w for v in refs) and not any(op in rhs for op in ('*', '+', '-', '/', 'sqrt', 'rsqrt')): var_w.add(lhs)
+        elif depth == 0: var_w.discard(lhs)
+        t = 0
+        f2 = _FLOAT2.match(rhs)
+        if f2:
+            ta, tb = taint.get(f2.group(1), 0), taint.get(f2.group(2), 0)
+            if (ta & 3) and (tb & 3) and ((ta | tb) & 3) == 3: t |= 8
+            if (ta & 4) and (tb & 4): t |= 8
+            t |= (ta | tb) & 16
+        else:
+            for fm in _FCOORD.finditer(rhs):
+                sw = fm.group(1)
+                if 'x' in sw and 'y' in sw: t |= 8
+                elif 'x' in sw: t |= 1
+                elif 'y' in sw: t |= 2
+            for dm in _DIV_DEN.finditer(rhs):
+                den = dm.group(1)
+                if den in var_w or den.endswith('.w'): t |= 4
+            # A texture read's value is data, not a coordinate (16): a coordinate it moves is no longer known to be the pixel's (NX 18: a refraction offset read from a normal map at
+            # the pixel moves the target's read off it, OffsetSample; upstream's pass takes it as screen-derived)
+            if _TEX_READ.search(rhs): t |= 16
+            else:
+                for v in refs: t |= taint.get(v, 0)
+        if t: taint[lhs] = (taint.get(lhs, 0) | t) if depth else t
+        elif depth == 0: taint.pop(lhs, None)
+    return {k for k, v in taint.items() if v & 8 and not v & 16}
 
 # ---- Screen varyings (vertex side of a projective sample) ----
 # Interpolated output locn K is the clip → screen varying when, in every vertex entry point (main0, main0_z, ...), its .x = (P.x + P.w) / 2, .y = (P.w − P.y) / 2 and .w = P.w,
@@ -220,39 +278,52 @@ def fold(msl, bindings, om_only_ok=False):
     # A sample the border colour correction wrapped (dmsh_rewrite.py border_emu) is taken whole: a tile read replaces the corrected sample, never feeds the correction
     pat = re.compile(r'(dm_bs\()?spvDescriptorSet0\.(\w+)\.sample\(spvDescriptorSet0\.(\w+)Smplr, select\((_\d+), float2\(0\.0\), isnan\(\4\)\)\)'
                      r'(?(1), spvDescriptorSet0\.%s, \d+u, spvDescriptorSet0\.\2, spvDescriptorSet0\.\3Smplr%s, select\(\4, float2\(0\.0\), isnan\(\4\)\)\))' % (abi.BORDER_MEMBER, abi.BORDER_TWIN))
-    calls, out_parts, pos = [], [], 0
+    screen_uv = _screen_uv_vars(text)
+    # (match, texture slot, call, priority, what samples of the slot share one call): priority 0 (projective, NDC, pixel-position, tiled) takes the 32 calls before 1 (a plain
+    # interpolated output), so a G-buffer read is not left out behind 32 mesh textures (upstream NXNative c52ab2d0f)
+    raw = []
     for m in pat.finditer(text):
         member, var = m.group(2), m.group(4)
         if member not in tex or member != m.group(3) or member not in reg: continue
         d = re.search(r'float2 %s = float2\((_\d+), (_\d+)\);' % var, text)
         a = d and re.search(r'float %s = in\.(m_\d+)\.x;' % d.group(1), text); b = d and re.search(r'float %s = in\.(m_\d+)\.y;' % d.group(2), text)
-        if a and b and a.group(1) == b.group(1) and a.group(1) in locn: how = {'varying_locn': locn[a.group(1)]}
+        if a and b and a.group(1) == b.group(1) and a.group(1) in locn: how, prio, sk = {'varying_locn': locn[a.group(1)]}, 1, ('uv', locn[a.group(1)])
         else:
             pa, pb = (_proj(text, d.group(1), 'x', locn), _proj(text, d.group(2), 'y', locn)) if d else (None, None)
             fx, fy = (_frag_pos(text, d.group(1), 'x'), _frag_pos(text, d.group(2), 'y')) if d else (None, None)
             na, nb = (_ndc(text, d.group(1), 'x', locn), _ndc(text, d.group(2), 'y', locn)) if d and not (pa and pa == pb) else (None, None)
-            if pa and pa == pb: how = {'varying_locn': locn[pa], 'proj': 1}
-            elif na and na == nb: how = {'varying_locn': locn[na], 'proj': 1, 'ndc': 1}
-            elif fx and fy: how = {'frag_pos': [fx, fy]}
+            if pa and pa == pb: how, prio, sk = {'varying_locn': locn[pa], 'proj': 1}, 0, ('proj', locn[pa])
+            elif na and na == nb: how, prio, sk = {'varying_locn': locn[na], 'proj': 1, 'ndc': 1}, 0, ('ndc', locn[na])
+            elif fx and fy: how, prio, sk = {'frag_pos': [fx, fy]}, 0, ('fpos', tuple(map(tuple, (fx, fy))))
+            # A screen-derived coordinate no proof above follows, or any sample of a shader bf_want.tsv lists: read from the tile only after ORDER_FRAGMENTS_TILED (fb_tile_plan)
+            elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 0, ('tiled',)
             else: continue
-        i = len(calls)
-        if i >= 32: break
+        raw.append((m, reg[member], how, prio, sk))
+    calls, slot_fc = [], {}   # every sample of one slot and kind shares its call (one function constant)
+    for p in (0, 1):
+        for _, r, how, prio, sk in raw:
+            if prio != p or (r, sk) in slot_fc or len(calls) >= 32: continue
+            slot_fc[(r, sk)] = len(calls); calls.append({'fc': len(calls), 'tex_reg': r, **how})
+    out_parts, pos, sites = [], 0, collections.Counter()
+    for m, r, _, _, sk in raw:
+        i = slot_fc.get((r, sk))
+        if i is None: continue
         sel = ''.join(f'fx{i} == {k} ? fb{k} : ' for k in range(NFB))
-        out_parts.append(text[pos:m.start()]); out_parts.append(f'({sel}{m.group(0)})'); pos = m.end()
-        calls.append({'fc': i, 'tex_reg': reg[member], **how})
+        out_parts.append(text[pos:m.start()]); out_parts.append(f'({sel}{m.group(0)})'); pos = m.end(); sites[r] += 1
     if not calls and not om_only_ok:
         return None, 'no rewritable sample'
     # Mixed-use slots: the same texture also has other (non-rewritable) uses - at runtime this texture must not be switched to tile reads (the rewritten reads and the unrewritten ones would not see the same data)
-    conv = collections.Counter(c['tex_reg'] for c in calls)
+    conv = sites
     mixed = sorted({reg[mb] for mb in reg if mb in tex and text.count(f'spvDescriptorSet0.{mb}.') > conv[reg[mb]]})
     om = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
     if not om: return None, 'no output struct'
     outs = [(t, n, int(c)) for t, n, c in re.findall(r'(\w+) (m_\d+) \[\[color\((\d+)\)\]\];', om.group(1))]
     # up to 8 outputs (S2Arm 69f75818: Xenoblade Chronicles 3's G-buffer decals and lights write 5 and 6), OM_j_k 64-127
     if not outs or len(outs) > 8 or re.sub(r'\w+ m_\d+ \[\[color\(\d+\)\]\];', '', om.group(1)).strip(): return None, 'the output struct is not plain color outputs (or has more than 8)'
-    # Past 4 outputs only with a sample the host can prove reads this pixel (projective, NDC or pixel-position: nvn_mtl.m fb_tile_plan takes no other), or a profile's bf_want row: a
-    # version with only samples at a plain interpolated output is never drawn, and Xenoblade Chronicles 3 would have built 14,707 of them (about 22 KB each, Mac and iPhone)
-    if len(outs) > 4 and not om_only_ok and not any(c.get('proj') or c.get('frag_pos') for c in calls): return None, 'more than 4 outputs and no sample a tile read can prove'
+    # Past 4 outputs only with a sample the host can prove reads this pixel (projective, NDC or pixel-position), a screen-derived one ('tiled', read after a tiled barrier), or a
+    # profile's bf_want row: a version with only samples at a plain interpolated output is seldom drawn, and Xenoblade Chronicles 3 would have built 14,707 of them (about 22 KB each,
+    # Mac and iPhone)
+    if len(outs) > 4 and not om_only_ok and not any(c.get('proj') or c.get('frag_pos') or c.get('tiled') for c in calls): return None, 'more than 4 outputs and no sample a tile read can prove'
     rest = src[end:]
     if calls:   # the body's new parameters, and every call of it (the definition comes first) passing what turns the tile read off
         params = [f'int fx{i}' for i in range(len(calls))] + [f'float4 fb{k}' for k in range(NFB)]

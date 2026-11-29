@@ -3,7 +3,10 @@
 // background, its depth and motion known, a static HUD box over its path) the motion convention it wants and how it treats the HUD. Standalone (no NVN host): t_mtl4.h's
 // own queue. Exit 0 with a skip line on a device without Metal 4 MetalFX. The checks are what nvn_mtl.m relies on: motion in input pixels pointing to the previous frame
 // at scale 1, the content rectangle and its offsets inside larger depth and motion textures (dynamic resolution), and an interpolator for the formats the host hands it.
-// Everything else is printed for the record (docs/reference/rendering.md, Frame generation)
+// Everything else is printed for the record (docs/reference/rendering.md, Frame generation). The pairing section: an interpolator made with the temporal scaler that runs
+// DLSS (MTLFXFrameInterpolatorDescriptor.scaler, which MTL4FXTemporalScaler conforms to as MTLFXFrameInterpolatableScaler) against the unpaired one NX 18 uses, in Apple's
+// order (the scaler of frame k, then the interpolator of frame k) and in NX 18's (the game's scaler of frame k+1 already run when the display link interpolates frame k),
+// with the game's speed steady and changing every frame, and with the depth and motion given or left nil; GPU time of each (why nvn_framegen.inc stays unpaired)
 #define T4_STANDALONE 1
 #import <MetalFX/MetalFX.h>
 #include <math.h>
@@ -117,6 +120,127 @@ static double gpu_ms(id<MTL4FXFrameInterpolator> fi, int n, double *p95) {
     for (int i = 1; i < n; i++) { double x = v[i]; int j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
     double p50 = v[n / 2]; *p95 = v[n * 95 / 100]; free(v); return p50;
 }
+// ---- Pairing with the temporal scaler (MTLFXFrameInterpolatorDescriptor.scaler) ----
+// The game's frame k at the input size: the square at half its output place, reversed depth (far 0), motion in input pixels to frame k-1. pr_var: the speed changes every
+// frame (40 / 120 output px across), so an interpolator that takes frame k+1's motion or state for frame k shows it
+static int pr_var;
+static int pr_dx(int k) { return pr_var ? (k % 2 ? 120 : 40) : 80; } static int pr_dy(int k) { return pr_var ? (k % 2 ? 60 : 20) : 40; }
+static int pr_x(int k) { int x = 400; for (int i = 1; i <= k; i++) x += pr_dx(i); return x; } static int pr_y(int k) { int y = 200; for (int i = 1; i <= k; i++) y += pr_dy(i); return y; }
+static void pr_inputs(int k, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot) {
+    static __fp16 *c, *m; static float *d;
+    if (!c) { c = malloc((size_t)IW * IH * 8); d = malloc((size_t)IW * IH * 4); m = malloc((size_t)IW * IH * 4); }
+    int x = pr_x(k) / 2, y = pr_y(k) / 2, sq = SQ / 2;
+    for (int j = 0; j < IH; j++) for (int i = 0; i < IW; i++) {
+        int in = i >= x && i < x + sq && j >= y && j < y + sq; __fp16 *q = c + 4 * (j * IW + i);
+        q[0] = in ? 1 : 0.1f; q[1] = q[2] = in ? 0 : 0.1f; q[3] = 1; d[j * IW + i] = in ? 0.5f : 0;
+        m[2 * (j * IW + i)] = in && k ? -pr_dx(k) / 2.0f : 0; m[2 * (j * IW + i) + 1] = in && k ? -pr_dy(k) / 2.0f : 0;
+    }
+    upload(col, c, 8); upload(dep, d, 4); upload(mot, m, 4);
+}
+static id<MTL4FXTemporalScaler> pr_scaler(void) {   // as dlss_eval makes DLSS's (nvn_mtl.m dlss_scaler_for)
+    MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
+    d.colorTextureFormat = MTLPixelFormatRGBA16Float; d.depthTextureFormat = MTLPixelFormatDepth32Float; d.motionTextureFormat = MTLPixelFormatRG16Float; d.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    d.inputWidth = IW; d.inputHeight = IH; d.outputWidth = OW; d.outputHeight = OH; d.requiresSynchronousInitialization = YES;
+    d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = d.inputContentMaxScale = (float)OW / IW;
+    return [d newTemporalScalerWithDevice:t4_dev() compiler:t4_comp()];
+}
+static id<MTL4FXFrameInterpolator> pr_interp(id<MTL4FXTemporalScaler> sc) {
+    MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
+    d.colorTextureFormat = d.outputTextureFormat = MTLPixelFormatRGBA16Float; d.depthTextureFormat = MTLPixelFormatDepth32Float; d.motionTextureFormat = MTLPixelFormatRG16Float;
+    d.inputWidth = IW; d.inputHeight = IH; d.outputWidth = OW; d.outputHeight = OH; d.requiresPrevColorTexture = NO;
+    if (sc) d.scaler = sc;
+    return [d newFrameInterpolatorWithDevice:t4_dev() compiler:t4_comp()];
+}
+static void pr_scale(T4 *cb, id<MTL4FXTemporalScaler> sc, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, int reset) {
+    sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.inputContentWidth = IW; sc.inputContentHeight = IH;
+    sc.motionVectorScaleX = sc.motionVectorScaleY = 1; sc.jitterOffsetX = sc.jitterOffsetY = 0; sc.preExposure = 1; sc.depthReversed = YES; sc.reset = reset;
+    [sc encodeToCommandBuffer:cb->cb];
+}
+static void pr_set(id<MTL4FXFrameInterpolator> fi, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, int reset) {
+    fi.colorTexture = col; fi.prevColorTexture = nil; fi.depthTexture = dep; fi.motionTexture = mot; fi.outputTexture = out; fi.uiTexture = nil;
+    fi.contentWidth = IW; fi.contentHeight = IH; fi.depthContentOffsetX = fi.depthContentOffsetY = fi.motionContentOffsetX = fi.motionContentOffsetY = 0;
+    fi.motionVectorScaleX = fi.motionVectorScaleY = 1; fi.jitterOffsetX = fi.jitterOffsetY = 0; fi.deltaTime = 1.0f / 30; fi.depthReversed = YES;
+    fi.nearPlane = 0.1f; fi.farPlane = 1000; fi.fieldOfView = 60; fi.aspectRatio = (float)OW / OH; fi.shouldResetHistory = reset;
+}
+// NF2 frames through the scaler (each into an output of its own, with its depth and motion copied as fg_capture does) and the interpolator. nx_order: the scaler of frame k+1
+// runs before the interpolator of frame k (the game a frame ahead of the display link, NX 18's capture ring); nil_dm: the interpolator gets no depth or motion of its own.
+// Returns how far G's square is from the midpoint of the last two frames (px, -1 when none) and its pixel count against SQ * SQ
+enum { NF2 = 6 };
+static double pr_run(id<MTL4FXTemporalScaler> sc, id<MTL4FXFrameInterpolator> fi, int nx_order, int nil_dm, double *px) {
+    id<MTLTexture> col = tex(MTLPixelFormatRGBA16Float, IW, IH, sc.colorTextureUsage), dep = tex(MTLPixelFormatDepth32Float, IW, IH, sc.depthTextureUsage),
+                   mot = tex(MTLPixelFormatRG16Float, IW, IH, sc.motionTextureUsage), go = tex(MTLPixelFormatRGBA16Float, OW, OH, fi.outputTextureUsage);
+    NSMutableArray<id<MTLTexture>> *outs = [NSMutableArray array], *deps = [NSMutableArray array], *mots = [NSMutableArray array];
+    for (int k = 0; k <= NF2; k++) {
+        [outs addObject:tex(MTLPixelFormatRGBA16Float, OW, OH, sc.outputTextureUsage | fi.colorTextureUsage)];
+        [deps addObject:tex(MTLPixelFormatDepth32Float, IW, IH, fi.depthTextureUsage)]; [mots addObject:tex(MTLPixelFormatRG16Float, IW, IH, fi.motionTextureUsage)];
+    }
+    void (^scale)(int) = ^(int k) {
+        pr_inputs(k, col, dep, mot);
+        T4 *cb = t4_begin(); for (id r in @[col, dep, mot, outs[k], deps[k], mots[k]]) t4_use(cb, r);
+        pr_scale(cb, sc, col, dep, mot, outs[k], k == 0);
+        id<MTL4ComputeCommandEncoder> e = t4_copy(cb); t4_barrier(e); [e copyFromTexture:dep toTexture:deps[k]]; [e copyFromTexture:mot toTexture:mots[k]]; t4_end(cb, e); t4_wait(cb);
+    };
+    void (^interp)(int) = ^(int k) {
+        pr_set(fi, outs[k], nil_dm ? nil : deps[k], nil_dm ? nil : mots[k], go, k == 0);
+        T4 *cb = t4_begin(); for (id r in @[outs[k], deps[k], mots[k], go]) t4_use(cb, r);
+        [fi encodeToCommandBuffer:cb->cb]; t4_wait(cb);
+    };
+    if (nx_order) { scale(0); for (int k = 0; k < NF2; k++) { scale(k + 1); interp(k); } }
+    else for (int k = 0; k < NF2; k++) { scale(k); interp(k); }
+    measure m = measure_out(go, 0); int k = NF2 - 1;
+    double ex = pr_x(k) - pr_dx(k) / 2.0 + SQ / 2.0, ey = pr_y(k) - pr_dy(k) / 2.0 + SQ / 2.0;
+    *px = m.n; return m.n ? hypot(m.cx - ex, m.cy - ey) : -1;
+}
+// GPU time per generated frame: the game's scaler in a command buffer of its own, then the interpolator's, timed alone (the generated frame's command buffer)
+static double pr_gpu_ms(id<MTL4FXTemporalScaler> sc, id<MTL4FXFrameInterpolator> fi, int n, double *p95) {
+    id<MTLTexture> col = tex(MTLPixelFormatRGBA16Float, IW, IH, sc.colorTextureUsage), dep = tex(MTLPixelFormatDepth32Float, IW, IH, sc.depthTextureUsage | fi.depthTextureUsage),
+                   mot = tex(MTLPixelFormatRG16Float, IW, IH, sc.motionTextureUsage | fi.motionTextureUsage), out = tex(MTLPixelFormatRGBA16Float, OW, OH, sc.outputTextureUsage | fi.colorTextureUsage),
+                   go = tex(MTLPixelFormatRGBA16Float, OW, OH, fi.outputTextureUsage);
+    double *v = calloc(n, sizeof *v); __block int got = 0; dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    for (int i = 0; i < n; i++) {
+        T4 *s = t4_begin(); for (id r in @[col, dep, mot, out]) t4_use(s, r); pr_scale(s, sc, col, dep, mot, out, i == 0); [s->cb endCommandBuffer];
+        pr_set(fi, out, dep, mot, go, i == 0);
+        T4 *cb = t4_begin(); for (id r in @[out, dep, mot, go]) t4_use(cb, r); [fi encodeToCommandBuffer:cb->cb]; [cb->cb endCommandBuffer];
+        MTL4CommitOptions *so = [MTL4CommitOptions new]; [so addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; t4_release(s); }];
+        MTL4CommitOptions *op = [MTL4CommitOptions new]; double *slot = &v[i];
+        [op addFeedbackHandler:^(id<MTL4CommitFeedback> f) { *slot = (f.GPUEndTime - f.GPUStartTime) * 1e3; t4_release(cb); if (++got == n) dispatch_semaphore_signal(sem); }];
+        [g_t4_res commit]; id<MTL4CommandBuffer> a[] = {s->cb}, b[] = {cb->cb};
+        [g_t4_q commit:a count:1 options:so]; [g_t4_q commit:b count:1 options:op];
+        if (i % 8 == 7) t4_drain();
+    }
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    for (int i = 1; i < n; i++) { double x = v[i]; int j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
+    double p50 = v[n / 2]; *p95 = v[n * 95 / 100]; free(v); return p50;
+}
+static void pairing(int quick) {
+    id<MTL4FXTemporalScaler> sc = pr_scaler();
+    if (!sc) { printf("pairing: no Metal 4 temporal scaler; skipped\n"); return; }
+    id<MTL4FXFrameInterpolator> un = pr_interp(nil), pa = pr_interp(sc);
+    CHECK([(id)sc conformsToProtocol:@protocol(MTLFXFrameInterpolatableScaler)] && un && pa, "pairing: the Metal 4 temporal scaler is an interpolatable scaler, and an interpolator is made with it");
+    if (!un || !pa) return;
+    printf("pairing: texture usage paired colour %#lx depth %#lx motion %#lx output %#lx, unpaired %#lx %#lx %#lx %#lx\n", (unsigned long)pa.colorTextureUsage, (unsigned long)pa.depthTextureUsage,
+           (unsigned long)pa.motionTextureUsage, (unsigned long)pa.outputTextureUsage, (unsigned long)un.colorTextureUsage, (unsigned long)un.depthTextureUsage, (unsigned long)un.motionTextureUsage, (unsigned long)un.outputTextureUsage);
+    struct { const char *name; int paired, nx, nil_dm; } c[] = {
+        {"unpaired, Apple's order (scaler k, interpolator k)", 0, 0, 0}, {"unpaired, NX 18's order (scaler k+1 before interpolator k)", 0, 1, 0},
+        {"paired, Apple's order", 1, 0, 0}, {"paired, NX 18's order", 1, 1, 0},
+        {"paired, Apple's order, no depth or motion given", 1, 0, 1}, {"paired, NX 18's order, no depth or motion given", 1, 1, 1},
+    };
+    double err[2][6], n[2][6];
+    for (pr_var = 0; pr_var < 2; pr_var++) for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+        err[pr_var][i] = pr_run(sc, c[i].paired ? pa : un, c[i].nx, c[i].nil_dm, &n[pr_var][i]);
+        printf("pairing, speed %-8s %-62s: G %.1f px off the midpoint, %.0f red pixels (%d)\n", pr_var ? "changing" : "steady", c[i].name, err[pr_var][i], n[pr_var][i], SQ * SQ);
+    }
+    CHECK(err[1][1] >= 0 && err[1][1] <= 2, "pairing: unpaired (NX 18's path), the scaler a frame ahead: G at the midpoint");
+    CHECK(err[1][2] >= 0 && err[1][2] <= 2, "pairing: paired in Apple's order (scaler k, then interpolator k): G at the midpoint");
+    printf("pairing: paired in NX 18's order G is %.1f px off (speeds changing), with no depth or motion %.1f px off in Apple's order: the paired interpolator follows the scaler's last evaluation, "
+           "which in NX 18 is the next frame's\n", err[1][3], err[1][4]);
+    if (quick) return;
+    double p95, p50;
+    for (int r = 0; r < 2; r++) {
+        p50 = pr_gpu_ms(sc, un, 300, &p95); printf("pairing: GPU time per generated frame %dx%d -> %dx%d unpaired: p50 %.3f ms, p95 %.3f ms over 300\n", IW, IH, OW, OH, p50, p95);
+        p50 = pr_gpu_ms(sc, pa, 300, &p95); printf("pairing: GPU time per generated frame %dx%d -> %dx%d paired:   p50 %.3f ms, p95 %.3f ms over 300\n", IW, IH, OW, OH, p50, p95);
+    }
+}
 static const char *pfname(MTLPixelFormat f) {
     switch (f) {
         case MTLPixelFormatRGBA16Float: return "RGBA16F"; case MTLPixelFormatRGBA8Unorm: return "RGBA8"; case MTLPixelFormatRGBA8Unorm_sRGB: return "RGBA8_sRGB";
@@ -187,6 +311,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         id<MTL4FXFrameInterpolator> f2 = make(MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, MTLPixelFormatRG16Float, MTLPixelFormatInvalid, 1536, 864, YES);
         if (f2) { p50 = gpu_ms(f2, 300, &p95); printf("GPU time 1536x864 -> %dx%d (RGBA16F, no UI): p50 %.3f ms, p95 %.3f ms over 300 encodes\n", OW, OH, p50, p95); }
     }
+    pairing(quick);
     printf("t_framegen_probe: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }}

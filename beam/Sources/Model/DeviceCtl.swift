@@ -5,7 +5,9 @@ import Foundation
 /// A command-line tool's run: its exit code and output (a small helper for xcrun, xcodebuild, security)
 enum Tool {
     struct Result: Sendable { var code: Int32; var out: String; var err: String }
-    /// `log`: the output is written there, through `logFilter` when one is given (the player's signing details out of xcodebuild.log, XcodeSigning.redacted)
+    /// `log`: the output is written there, through `logFilter` when one is given (the player's signing details out of xcodebuild.log, XcodeSigning.redacted).
+    /// While a game plays from Beam the tool runs at background priority, and one already running moves there when a game starts (BuildPriority): an Install's
+    /// xcodebuild signing, codesign and devicectl leave the game the performance cores, as a build does (code check 2026-11-28 #31)
     static func run(_ exe: String, _ args: [String], log: URL? = nil, logFilter: (@Sendable (String) -> String)? = nil) async throws -> Result {
         let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
         let o = Pipe(), e = Pipe(); p.standardOutput = o; p.standardError = e; p.standardInput = FileHandle.nullDevice
@@ -14,8 +16,8 @@ enum Tool {
         let box = ProcessBox(p)
         let code: Int32 = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in
-                p.terminationHandler = { c.resume(returning: $0.terminationStatus) }
-                do { if try box.start() { return }; throw CancellationError() }   // cancelled before it started: it never runs
+                p.terminationHandler = { BuildPriority.running.remove($0.processIdentifier); c.resume(returning: $0.terminationStatus) }
+                do { if try box.start() { BuildPriority.started(p.processIdentifier); return }; throw CancellationError() }   // cancelled before it started: it never runs
                 catch { p.terminationHandler = nil; try? o.fileHandleForWriting.close(); try? e.fileHandleForWriting.close(); c.resume(throwing: error) }
             }
         } onCancel: { box.terminate() }

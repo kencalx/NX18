@@ -35,6 +35,8 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_audio_stats
 	$(B)/t_fpslock
 	$(B)/t_fctl
+	$(B)/t_gamelog
+	$(B)/t_gamelog_on
 	$(B)/t_uecvar
 	$(B)/t_ue_heap_span
 	$(B)/t_ue_heap_late
@@ -108,12 +110,18 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_mod_rows
 	$(B)/t_aac_layout
 	$(B)/t_aspect
+	$(B)/t_state_env
+	$(B)/t_game_cvar
 	$(B)/t_now_mul
 	$(B)/t_wait_trim
 	$(B)/t_wait_trim_bad --expect-mismatch
+	$(B)/t_evpoll_wake
+	$(B)/t_syncpoll_wake
+	$(B)/t_yieldsites
 run: $(B)/t_nro
 run: $(B)/t_aspect
 run: $(B)/t_now_mul $(B)/t_wait_trim $(B)/t_wait_trim_bad
+run: $(B)/t_evpoll_wake $(B)/t_syncpoll_wake $(B)/t_yieldsites
 # the wait-list trims against the rescans (../hle_thread.c pick_more, DM_WAIT_TRIM); _bad: the negative control, a waiter count off by one; wait-trim-bench: ns per call under G
 $(B)/t_wait_trim: t_wait_trim.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_WAKE_ORDER -I.. $(GINC) -o $@ t_wait_trim.c t_condvar_stub.c
@@ -134,6 +142,17 @@ $(B)/t_aspect: t_aspect.c ../loader.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 .PHONY: aspect
 aspect: $(B)/t_aspect
 	$(B)/t_aspect
+# a game's own switches in the state page (../loader.c ENV:<name> rows, state_env_apply; patch_nso.py ctx.env): rows, defaults, environment values and bounds (synthetic pages)
+run: $(B)/t_state_env
+$(B)/t_state_env: t_state_env.c ../loader.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_state_env.c
+.PHONY: state-env
+state-env: $(B)/t_state_env
+	$(B)/t_state_env
+# the game's own cvar overlay from the profile (../game_cvar.h, hle_fs.c game_cvar_mount): a set's rows, DM_GAME_CVARS on top, the merge with the game's file (synthetic text)
+run: $(B)/t_game_cvar
+$(B)/t_game_cvar: t_game_cvar.c ../game_cvar.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -o $@ t_game_cvar.c
 run: $(B)/t_sync_wait
 $(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../hle_os.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_GUEST_CLOCK -I.. $(GINC) -o $@ t_sync_wait.c t_condvar_stub.c ../hle_os.c
@@ -269,6 +288,14 @@ run: $(B)/t_fpslock
 $(B)/t_fpslock: t_fpslock.c ../hle_fpslock.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_fpslock.c
 run: $(B)/t_fctl
+$(B)/t_gamelog: t_gamelog.c ../hle_gamelog.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function $(GINC) -o $@ t_gamelog.c
+$(B)/t_gamelog_on: t_gamelog_on.c ../hle_gamelog.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function $(GINC) -o $@ t_gamelog_on.c
+run: $(B)/t_gamelog $(B)/t_gamelog_on
+gamelog: $(B)/t_gamelog $(B)/t_gamelog_on
+	$(B)/t_gamelog
+	$(B)/t_gamelog_on
 $(B)/t_fctl: t_fctl.c ../hle_fctl.c ../../gfx/nvn/nvn_fctl.h ../../gfx/nvn/nvn_fstep.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function $(GINC) -o $@ t_fctl.c
 # The frame workgroup (frame_wg.c, DM_FRAME_WG) on this Mac: the interval made, joined by a real-time thread, frames started and finished without errors, skips on a thread that is not a member
@@ -495,6 +522,22 @@ $(B)/t_yieldpark: t_yieldpark.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ..
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_yieldpark.c t_condvar_stub.c
 yieldpark: $(B)/t_yieldpark
 	$(B)/t_yieldpark
+# The yield and short-sleep call sites (../hle_thread.c ysite_note, ysite_text, DM_YIELD_SITES): real SleepThread SVCs whose registers name a fake main and sdk
+$(B)/t_yieldsites: t_yieldsites.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -I.. $(GINC) -o $@ t_yieldsites.c t_condvar_stub.c
+yield-sites: $(B)/t_yieldsites
+	$(B)/t_yieldsites
+# GPU sync polls woken by their fence (../hle_thread.c syncpoll_sleep, syncpoll_yield, DM_NVN_SYNCPOLL_WAKE): a KTGL-like poll loop against =0, the back-off's longer sleeps, a fence short of the goal,
+# 10,000 racing rounds for lost wakeups, yields that back off, and what is no poll
+$(B)/t_syncpoll_wake: t_syncpoll_wake.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_syncpoll_wake.c t_condvar_stub.c
+syncpoll-wake: $(B)/t_syncpoll_wake
+	$(B)/t_syncpoll_wake
+# Event polls woken by their event (../hle_thread.c evpoll_sleep, DM_NVN_EVPOLL_WAKE): a guest-like poll loop against =0, 20,000 racing rounds for lost wakeups, and what is no poll
+$(B)/t_evpoll_wake: t_evpoll_wake.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_evpoll_wake.c t_condvar_stub.c
+evpoll-wake: $(B)/t_evpoll_wake
+	$(B)/t_evpoll_wake
 $(B)/t_preempt: t_preempt.c t_condvar_stub.c ../hle_thread.c ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_preempt.c t_condvar_stub.c
 # the pause tests supply module_of (the stub's reports no guest code) through DM_TEST_MODULE_OF

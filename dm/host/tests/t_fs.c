@@ -76,6 +76,7 @@ int main(void) {
     snprintf(rom, sizeof rom, "%s/rom", root); snprintf(overlay, sizeof overlay, "%s/overlay", root); snprintf(rdata, sizeof rdata, "%s/data", rom); snprintf(odata, sizeof odata, "%s/data", overlay);
     mkdir(rom, 0755); mkdir(overlay, 0755); mkdir(rdata, 0755); mkdir(odata, 0755);
     snprintf(fn, sizeof fn, "%s/same", rdata); put(fn, "base"); snprintf(fn, sizeof fn, "%s/same", odata); put(fn, "overlay"); snprintf(fn, sizeof fn, "%s/base", rdata); put(fn, "only-base"); snprintf(fn, sizeof fn, "%s/over", odata); put(fn, "only-overlay");
+    setenv("TMPDIR", root, 1);   // a profile's cvar overlay (game_cvar_mount) is written under the app's temporary folder: this test's own, removed at its end
     setenv("DM_ROMFS", rom, 1); setenv("DM_ROMFS_OVERLAY", overlay, 1); CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "mount RomFS with two layers (base + overlay)");
     size_t rom_cache = 0; CHECK(h_fs_QueryRomCacheIdx(&rom_cache, 0) == RES_OK && rom_cache == 0x1000, "SDK 19: the cache size overload with a program index");
     CHECK(h_fs_MountRomIdx("rom2", 0, NULL, 0) == RES_OK && read_fs("rom2:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "SDK 19: MountRom with a program index mounts the RomFS");
@@ -88,6 +89,17 @@ int main(void) {
     uint64_t rh; CHECK(h_fs_OpenFile(&rh, "rom:/data/same", MODE_WRITE) == RES_FAIL, "the two-layer mount refuses writes");
     CHECK(read_fs("rom:\\data\\over", got, sizeof got) && !strcmp(got, "only-overlay") && read_fs("rom:\\data\\base", got, sizeof got) && !strcmp(got, "only-base"), "backslashes separate as slashes do, in both layers");
     CHECK(h_fs_OpenFile(&rh, "rom:/data/base", MODE_READ) == RES_OK && rh && !(rh & 15), "a folder file's handle is 16-byte aligned, as a Horizon FileAccessor pointer is (%#llx)", (unsigned long long)rh); h_fs_CloseFile(rh);
+    static const char cvar_file[] = DM_GAME_CVAR_FILE, cvar_rows_[] = DM_GAME_CVAR_ROWS;
+    if (cvar_file[0] && !strncmp(cvar_rows_, "balanced ", 9)) {   // a profile with a cvar overlay (game_cvar_mount): this folder has no such file, so the
+        char cv[4096], cn[128]; const char *r = cvar_rows_ + 9; snprintf(fn, sizeof fn, "rom:%s", cvar_file);   // file served holds the balanced set alone,
+        snprintf(cn, sizeof cn, "\"%.*s\": ", (int)strcspn(r, " "), r);                                                       // the first row among it
+        CHECK(read_fs(fn, cv, sizeof cv) && cv[0] == '{' && strstr(cv, cn), "the profile's cvar file is served with its balanced set (%s)", cn);
+        CHECK(read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "overlay"), "the overlay folder still answers behind it");
+        // the game's file there but not readable (here a folder of its name): nothing served, so the game never gets the set without the file's own entries
+        char nofile[1200], cvdir[1400]; snprintf(nofile, sizeof nofile, "%s/rom-cvar-folder", root); mkdir(nofile, 0755); snprintf(cvdir, sizeof cvdir, "%s%s", nofile, cvar_file); mkdir(cvdir, 0755);
+        g_nmnt = 0; unsetenv("DM_ROMFS_OVERLAY"); setenv("DM_ROMFS", nofile, 1); atomic_store(&g_cvar_once, 0); g_cvar_root[0] = 0;
+        CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK && g_nmnt == 1 && !g_mnt[0].overlay[0] && !g_cvar_root[0], "a cvar file the host cannot read is not served (the game reads its own)");
+    }
     g_nmnt = 0;
     unsetenv("DM_ROMFS_OVERLAY");
     {   // game files that are neither a folder nor a file (a stale path, a fifo) stop the rom mount with a FATAL line, in a child so the abort does not end this test

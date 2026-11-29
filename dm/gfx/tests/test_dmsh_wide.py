@@ -176,5 +176,22 @@ class ConstantReads(unittest.TestCase):
         src += '    uint _11 = ref((*spvDescriptorSet0.fp_s0)._m0[0]);\n'
         self.assertEqual(constant_reads(src, {0}), src)
 
+    def test_non_element_device_refs_do_not_block_unrelated_buffers(self):
+        src = ('struct dm_loop_state { uint c; };\n'
+               'template<typename T, size_t N> struct spvUnsafeArray { device T& operator [] (size_t pos) device { return elements[pos]; } T elements[N]; };\n'
+               'static inline void raw(const device _40& fp_s2) {}\n'
+               'kernel void main0(device dm_loop_state& dm_loop [[buffer(28)]]) {}\n' + self.SRC)
+        out = constant_reads(src, {0, 2})
+        self.assertIn('constant _40* fp_s0 [[id(3)]];', out)
+        self.assertIn('const device _40* fp_s2 [[id(6)]];', out)
+
+    def test_element_references_still_block(self):   # the negative controls: a reference that can bind one word, or a T& that is not spvUnsafeArray's operator[]
+        for helper in ('static inline uint get(const device uint& w) { return w; }\n',
+                       'template<typename T> static inline T get(const device T& w) { return w; }\n',
+                       'static inline float get(const device float& w) { return w; }\n'):
+            with self.subTest(helper=helper):
+                src = helper + self.SRC
+                self.assertEqual(constant_reads(src, {0, 2}), src)
+
 if __name__ == '__main__':
     unittest.main()

@@ -15,7 +15,8 @@
 //   (9) a new backup removes the oldest of its side beyond 10, and leaves the other side's and the player's own folders
 //   (10) the launcher's DM_SAVE with a trailing slash: the same <save>.sync as the host's
 //   (11) the cloud cannot be read at the start (a download that does not come in time), and can when the game saves: the cloud's changed save is not replaced,
-//        neither by the sender nor by the Mac launcher after the host; the player's "offline" choice with the cloud unreadable all along sends nothing
+//        neither by the sender nor by the Mac launcher after the host; the player's "offline" choice with the cloud unreadable all along sends nothing, nor with no
+//        cloud file yet or with the cloud's file readable in play (no send in play, at the flush or after the host); the next start that asks sends (upstream 24f217717)
 //   (12) the first play on a new Mac, the cloud's save not read at the start: the new save does not replace the cloud's progress; the next start, with a front end
 //        that asks, asks; the player's choice of the cloud's brings it in and keeps the new one
 //   (13) a damaged file in the cloud: no save to lose, this device's replaces it and the file is kept in the backups ("cloud")
@@ -533,6 +534,29 @@ int main(void) {
     CHECK(run(M, cloud2, NULL, NULL, choice_of("cloud", cf2), NULL, READABLE) == 0 && same(p, "p1"), "with the cloud back, the player chooses the iPhone's: it comes in");
     backup_of(M, "local", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
     CHECK(*back && same(q, "m3"), "and the Mac's m3 is kept (%s)", back);
+    // The player's offline choice (Play This Mac's Save, Play Without It) holds for the whole start, also with no file of the game in the cloud's folder yet, and with the
+    // cloud's file readable in play: no send in play, at a flush or after the host. The next start that asks compares and sends
+    {   char OF[1200], ocloud[1200], ocf[1400], op[1400];
+        snprintf(OF, sizeof OF, "%s/offline_fresh/save", root); snprintf(ocloud, sizeof ocloud, "%s/iCloud Drive/Offline Fresh", root);
+        mkd(OF); mkd(ocloud); snprintf(ocf, sizeof ocf, "%s/%s/save.dmsync", ocloud, id);
+        snprintf(op, sizeof op, "%s/game.dat", OF); put(op, "seed");
+        CHECK(run(OF, ocloud, "game.dat", "off1", "offline", NULL, READABLE) == NOT_SENT && same(op, "off1") && !exists(ocf),
+              "offline with no cloud file yet: the save is played and committed, the flush says not in step, no cloud file is made");
+        setenv("DM_SAVE_SYNC", ocloud, 1); setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
+        CHECK(save_sync_after_exit(OF, DM_GAME_ID) == 0 && !exists(ocf), "nor does the Mac launcher's send after the host make one");
+        unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC");
+        CHECK(run(OF, ocloud, NULL, NULL, "ask", NULL, READABLE) == 0 && same(op, "off1") && cloud_has(ocf, root, "game.dat", "off1"),
+              "the next start that asks compares and sends the offline save");
+        CHECK(run(M, cloud2, "game.dat", "m4", "offline", cf2, LATE) == NOT_SENT && same(p, "m4") && cloud_has(cf2, root, "game.dat", "p1"),
+              "offline over a synced save whose cloud file becomes readable in play: m4 is played, the cloud keeps p1");
+        setenv("DM_SAVE_SYNC", cloud2, 1); setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
+        CHECK(save_sync_after_exit(M, DM_GAME_ID) == 0 && cloud_has(cf2, root, "game.dat", "p1"), "and the Mac launcher's send after the host leaves p1 there");
+        unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC");
+        CHECK(run(M, cloud2, NULL, NULL, "ask", NULL, READABLE) == 0 && same(p, "m4") && cloud_has(cf2, root, "game.dat", "m4"),
+              "the next start that asks sends m4 over the unchanged p1");
+        CHECK(session(P2, cloud2, "game.dat", "p1") == 0 && session(M, cloud2, NULL, NULL) == 0 && cloud_has(cf2, root, "game.dat", "p1") && same(p, "p1"),
+              "the iPhone sends p1 again and the Mac brings it in (as before, for the parts below)");
+    }
 
     printf("(12) the first play on a new Mac\n");
     snprintf(p, sizeof p, "%s/game.dat", N);

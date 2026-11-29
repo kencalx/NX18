@@ -46,6 +46,16 @@ class LogPathWiring(unittest.TestCase):
             with self.subTest(call=call[:90]):
                 self.assertIsNone(re.search(r'(?:,|(?<!logged_path)\()\s*(path|out|log|host|sup|home|save|logs)\s*[,)]', call), 'a launcher line prints a path that may be under the home folder')
 
+    def test_ios_start_lines_show_relative_paths(self):
+        """main.m's boot lines show Documents/..., <App>/... or ~/... (log_path), never the container's or the bundle's folder (the device's UUIDs)"""
+        text = (SOURCES / 'main.m').read_text()
+        for call in log_calls(text):
+            if 'cannot be written (%s): no log for this run' in call: continue   # printed where the launch put stderr, as log.txt could not be opened
+            with self.subTest(call=call[:90]):
+                self.assertNotIn('fileSystemRepresentation', call, 'a start line prints a full path')
+        for line in ('"boot: game files %s\\n", log_path(romfs).UTF8String', '"boot: DLC from %s\\n", log_path(d).UTF8String', '"boot: cheats folder %s%s\\n", log_path(dir).UTF8String'):
+            self.assertIn(line, text)
+
     def test_mac_and_ios_swift_lines(self):
         mac = (REPO / 'dm/mac/Launcher.swift').read_text()
         self.assertNotIn('no report on \\(String(cString: save))', mac); self.assertNotIn('game guide \\(page.index.path)\\n', mac); self.assertNotIn('acknowledgements \\(url.path)', mac)

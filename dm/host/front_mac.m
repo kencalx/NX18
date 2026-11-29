@@ -814,8 +814,8 @@ static DmGameMenuTarget *g_game_menu_target;
 bool dm_mac_pads_any(void) { return g_hidpads || g_jc1_pads || dm_switch2_pads(); }
 
 // The in-game menu's picks go into the environment under one lock (dm_setting_env, from GameMenu.swift), and a host thread that reads one of those variables while the game runs
-// copies it under the same lock (front_env_copy, front.h), as on the iPhone (front_ios.m): DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN and DM_POST_AA on the present thread, DM_PRESET
-// and DM_FPS_CTL once a second (nvn_framegen.inc, hle_fctl.c). The others the Mac's menu sets are read on the main thread
+// copies it under the same lock (front_env_copy, front.h), as on the iPhone (front_ios.m): DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN and DM_POST_AA on the present thread, DM_PRESET,
+// DM_FRAMEGEN and DM_FPS_CTL once a second (nvn_framegen.inc, hle_fctl.c). The others the Mac's menu sets are read on the main thread
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
 void dm_setting_env(const char *env, const char *value) { pthread_mutex_lock(&g_env_lock); setenv(env, value, 1); pthread_mutex_unlock(&g_env_lock); }
 int front_env_copy(const char *name, char *out, size_t cap) {
@@ -842,6 +842,7 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_PRESENT_SHARPEN")) { if (value) { mtl_present_sharpen_set(value); LOG("front end: sharpening %s (in-game menu)", value); } return true; }
     if (!strcmp(env, "DM_POST_AA")) { if (value) { mtl_present_aa_set(value); LOG("front end: anti-aliasing %s (in-game menu)", value); } return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
+    if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }   // as on the iPhone (front_ios.m): nvn_framegen.inc reads it once a second
     if (!strcmp(env, "DM_FULLSCREEN")) {
         if (value) {
             int want = strcmp(value, "0") != 0, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
@@ -855,8 +856,13 @@ bool dm_setting_live(const char *env, const char *value) {
 // Nothing the Mac's front end holds while the game runs (the iPhone's Picture under Ultrawide)
 bool dm_setting_held(const char *env) { (void)env; return false; }
 const char *dm_setting_held_value(const char *env) { (void)env; return NULL; }
-// Why a live setting does nothing at the moment, as only the running game knows it: the present's last outcome for Upscaling, Sharpening and Anti-aliasing (front_setting.h)
-const char *dm_setting_why(const char *env) { return g_win ? front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 0) : NULL; }
+// Why a live setting does nothing at the moment, as only the running game knows it: the present's last outcome for Upscaling, Sharpening and Anti-aliasing, and Frame generation's
+// status (front_setting.h)
+const char *dm_setting_why(const char *env) {
+    if (!g_win) return NULL;
+    if (env && !strcmp(env, "DM_FRAMEGEN")) { char v[4]; int want = front_env_copy("DM_FRAMEGEN", v, sizeof v) && !strcmp(v, "1"); return front_setting_framegen_why(mtl_framegen_why(), want, "Mac"); }   // the row's status (front_setting.h)
+    return front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 0);
+}
 // MetalFX upscaled at the last present: the menu leaves out the launcher's hint for the row
 bool dm_setting_working(const char *env) { return env && g_win && !strcmp(env, "DM_PRESENT_UPSCALE") && mtl_present_fx_why() == DM_FX_UPSCALED; }
 

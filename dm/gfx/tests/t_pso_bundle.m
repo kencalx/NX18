@@ -421,6 +421,53 @@ int main(void) { @autoreleasepool {
         EXPECT("border constant in main0_z: the host's specialized base found", 1, [zeroArchive newRenderPipelineStateWithDescriptor:pre_desc(@"vb", @"f1", 1) error:nil] != nil);
         EXPECT("border constant in main0_z: no main0 base", 0, [zeroArchive newRenderPipelineStateWithDescriptor:pre_desc(@"vb", @"f1", 0) error:nil] != nil);
     }
+    // The pool read marks' constant (dmsh_reflect.py POOL_MARK, upstream c0fdbda57): pso_offline.py puts a base whose pixel shader declares it into the archive twice, with the marks
+    // (the constant undefined, as fn_off without FN_OFF_POOL_MARK leaves it) and without them (true), and the host finds both by the descriptors its draws make (pso_desc4, fn_off's mask):
+    // a pixel shader with the border corrections too, and one with the marks' constant alone; a base that keeps the border corrections stays on the device (negative control)
+    NSString *pm = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_border_off [[function_constant(%d)]];\nconstant bool dm_pool_mark_off [[function_constant(%d)]];\n"
+        "constant bool dm_border_live = !is_function_constant_defined(dm_border_off) || !dm_border_off;\nconstant bool dm_pool_mark_live = !is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off;\n"
+        "fragment float4 main0(device uint *seen [[buffer(1)]]) { if (dm_pool_mark_live) seen[0] = 1; return float4(dm_border_live ? 1 : 0, 0, 0, 1); }\n", DMSH_BORDER_FC, DMSH_POOL_MARK_FC];
+    NSString *po = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_pool_mark_off [[function_constant(%d)]];\n"
+        "constant bool dm_pool_mark_live = !is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off;\n"
+        "fragment float4 main0(device uint *seen [[buffer(1)]]) { if (dm_pool_mark_live) seen[0] = 1; return float4(0, 1, 0, 1); }\n", DMSH_POOL_MARK_FC];
+    if (!lib(msl, @"fpm_b", pm) && !lib(msl, @"fpo_b", po) && !lib(msl, @"vn_b", [v stringByReplacingOccurrencesOfString:@"uv * 2 - 1, 0, 1" withString:@"uv * 2 - 1, 0.25, 1"])) @autoreleasepool {   // vn: not v1_bp's code, so a base of one is not the other's
+        for (NSString *k in @[@"fpm", @"fpo"]) put([msl stringByAppendingFormat:@"/%@_b.json", k], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        // vn: a vertex shader without stage inputs, whose own library is its draws' base; v1 has a pulling library, whose base only hybrid stand-ins take (with the marks)
+        put([msl stringByAppendingPathComponent:@"vn_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\", \"entry_z\": \"main0_z\", \"vertex_inputs\": []}", DMSH_CHAIN]);
+        put([tables stringByAppendingPathComponent:@"marks.tsv"], @"vn\tfpm\nvn\tfpo\nv1\tfpm\n");
+        NSString *mo = [root stringByAppendingPathComponent:@"marks"];
+        int rc = sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/marks.tsv --out %@ --work %@/marks-work --no-compute > %@/pso_marks.log 2>&1",
+                     tool, gpu, msl, tables, mo, root, root]);
+        NSString *log = [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_marks.log"] encoding:NSUTF8StringEncoding error:nil];
+        EXPECT("pool marks: pso_offline.py made the archive", 0, rc);
+        if (rc) fprintf(stderr, "%s\n", log.UTF8String);
+        EXPECT("pool marks: both bases twice", 1, [log containsString:@"pso_offline: 2 of these pipelines are in the archive twice"]);
+        NSString *mp = [mo stringByAppendingFormat:@"/%@.mtl4a", gpu];
+        id<MTL4Archive> ma = arch_file_ok(mp) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:mp] error:nil] : nil;
+        EXPECT("pool marks: archive opened", 1, ma != nil);
+        id<MTLLibrary> vl = lib_from_file([msl stringByAppendingPathComponent:@"vn_b.metallib"], NULL), pl = lib_from_file([msl stringByAppendingPathComponent:@"v1_bp.metallib"], NULL);
+        @autoreleasepool {   // the pulling base: with the marks only (negative control)
+            id<MTLLibrary> fl = lib_from_file([msl stringByAppendingPathComponent:@"fpm_b.metallib"], NULL);
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = t4_fn(pl, @"main0"); d.fragmentFunction = fn_spec(fl, @"main0", [MTLFunctionConstantValues new], NULL);
+            d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            EXPECT("pool marks, pulling base: with the marks found", 1, [ma newRenderPipelineStateWithDescriptor:pso_desc4(d, 1, FN_OFF_BORDER) error:nil] != nil);
+            EXPECT("pool marks, pulling base: none without them (only stand-ins draw with it)", 0, [ma newRenderPipelineStateWithDescriptor:pso_desc4(d, 1, FN_OFF_BORDER | FN_OFF_POOL_MARK) error:nil] != nil);
+        }
+        for (NSString *k in @[@"fpm", @"fpo"]) {
+            id<MTLLibrary> fl = lib_from_file([msl stringByAppendingFormat:@"/%@_b.metallib", k], NULL);
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = t4_fn(vl, @"main0"); d.fragmentFunction = fn_spec(fl, @"main0", [MTLFunctionConstantValues new], NULL);   // as shader_load notes it
+            d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            const char *n = k.UTF8String; char what[128];
+            snprintf(what, sizeof what, "pool marks %s: the base with the marks found", n);
+            EXPECT(what, 1, [ma newRenderPipelineStateWithDescriptor:pso_desc4(d, 1, FN_OFF_BORDER) error:nil] != nil);
+            snprintf(what, sizeof what, "pool marks %s: the base without them found", n);
+            EXPECT(what, 1, [ma newRenderPipelineStateWithDescriptor:pso_desc4(d, 1, FN_OFF_BORDER | FN_OFF_POOL_MARK) error:nil] != nil);
+            snprintf(what, sizeof what, "pool marks %s: no base that keeps the border corrections (built on the device)", n);
+            EXPECT(what, [k isEqualToString:@"fpo"] ? 1 : 0, [ma newRenderPipelineStateWithDescriptor:pso_desc4(d, 1, FN_OFF_POOL_MARK) error:nil] != nil);   // fpo declares no border constant: the same descriptor
+        }
+    }
     EXPECT("batched archive: full coverage stamp preserved", 1, [[NSString stringWithContentsOfFile:[batched stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]
             isEqualToString:[NSString stringWithContentsOfFile:[bundle stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]]);
     // its stamp matches: only the pair with function constants is built here

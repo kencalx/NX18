@@ -189,6 +189,24 @@ class NestedZstd(unittest.TestCase):
 
 
 class MemberNames(unittest.TestCase):
+    def test_big_endian_archive_scans_named_shaders(self):   # the byte-order mark decides how the header, count and entries are read (upstream NXNative fab073b14, Splatoon 2)
+        shader = fz.bnsh()
+        name = b'program.bnsh\0'
+        start = 0x38 + len(name)
+        def archive(order, bom):
+            a = struct.pack(order + '4sHHII4x', b'SARC', 0x14, bom, start + len(shader), start)
+            a += struct.pack(order + '4sHHI', b'SFAT', 0xc, 1, 0x65)
+            a += struct.pack(order + 'IIII', 0, 1 << 24, 0, len(shader))
+            return a + struct.pack(order + '4sHH', b'SFNT', 8, 0) + name + shader
+        for order in '><':
+            out = []
+            ss.scan_blob(archive(order, 0xfeff), '/program.sarc', out)
+            self.assertEqual({where.split('#')[0] for where, *_ in out}, {'/program.sarc/program.bnsh'}, order)
+            self.assertEqual({stage for _, stage, *_ in out}, {'vs', 'ps'}, order)
+        bad = bytearray(archive('<', 0xfeff)); bad[6:8] = b'\x00\x00'   # negative control: no byte-order mark
+        with self.assertRaisesRegex(SystemExit, 'invalid SARC byte-order mark'):
+            list(ss.sarc_members(bytes(bad), 'program.sarc'))
+
     def test_names_and_time(self):   # each name ends at its own NUL; splitting the rest of the archive per member made Fire Emblem Fortune's Weave's 9.8 MB layout SARC take 6 minutes
         members = [(b'tex%04d.bntx' % i, bytes(0x4000)) for i in range(800)]
         archive = fz.sarc(members)   # built outside the timing: only the member reading is measured (about 1 ms here, 47 s with the per-member split)

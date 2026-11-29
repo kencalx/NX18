@@ -63,6 +63,8 @@ class Registry(unittest.TestCase):
             for kind in ('FRAME_STEP', 'STUBS'):
                 for bid, fn in getattr(m, kind, {}).items():
                     self.assertTrue(callable(fn), f'{p} {kind} {bid}')
+            for bid, fn in getattr(m, 'STUBS', {}).items():   # a switch page for a main's STUBS without a frame step (switches = True, patch_nso.py SW_WANT): never with a FRAME_STEP of the build
+                if hasattr(fn, 'switches'): self.assertTrue(fn.switches is True and bid not in getattr(m, 'FRAME_STEP', {}), f'{p} STUBS {bid} switches')
             for bid, names in getattr(m, 'CAPABILITIES', {}).items():
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 self.assertEqual(len(names), len(set(names)))
@@ -126,16 +128,21 @@ class Registry(unittest.TestCase):
                 self.assertTrue(getattr(m, 'MATCH_CUTS', {}).get(module), f'{p}: a survey of {module!r} runs only after a MATCH_CUTS rule of it misses')
                 for entry in entries: validate_survey(entry)
 
-    def test_xenoblade_x_switch_2_takes_the_switch_1_allocator_rule(self):
-        # Xenoblade Chronicles X Switch 2 Edition: upstream's rule for the Switch 1 program (NXNative b32d0bf3b, dm/games/0100453019AA8000/patches.py), its fingerprints and arena
-        # cuts unchanged; only the outer region is 12 GB (movz x0,#0x3,lsl#32), which the profile's alias region holds beside the SDK's node area and the game's 64 MB region
+    def test_xenoblade_x_switch_2_allocator_cuts(self):
+        # Xenoblade Chronicles X Switch 2 Edition 2.0.0: its own cuts of the allocator's outer region (main+0xadbb84, 16 bytes) and first arena (main+0xae37a0, 604 bytes), registered
+        # for its main and the same by function for a later build; upstream's Switch 1 rule (696- and 16-byte fingerprints, NXNative b32d0bf3b) is retired. The outer region is 12 GB
+        # (movz x0,#0x3,lsl#32), which the profile's alias region holds beside the SDK's node area and the game's 64 MB region (test_xcx_s2_arena.py checks the words' values)
         m = MODS[REPO / 'dm/games/0400453019AA8001/patches.py']
+        self.assertEqual(list(m.CUTS), ['cecd404955035a51747c746cfa652e10'])
+        self.assertIn('main=cecd404955035a51747c746cfa652e10', (REPO / 'dm/games/0400453019AA8001/game.tsv').read_text(encoding='utf-8'), "the profile's 2.0.0 main")
         (rule,) = m.MATCH_CUTS['main']
-        arena, outer = rule['functions']
-        self.assertEqual((arena['size'], arena['fingerprints']), (696, ['b00403a9284d46d15659fc765ce9c0d0474170eb6b9fe2369a4fb69f5458bba2']))
-        self.assertEqual([c[:3] for c in arena['cuts']], [(0x10, 'e98340b2', 'e9ff9fd2'), (0x20, '4900a0f2', '4900a4f2'), (0xa4, 'ea7b5fb2', 'ea8361b2'),
-                                                          (0xac, 'caffbff2', 'caffbbf2'), (0xbc, '2800c0f2', '4800a4f2')])
-        self.assertEqual((outer['size'], outer['fingerprints']), (16, ['df6920c64d84efc7c01f51f9b17e9bd252f9058ed5903bfe6fd5a7ff1a7f4ca3']))
+        outer, arena = rule['functions']
+        self.assertEqual((arena['size'], arena['fingerprints']), (604, ['aa8756fd14c0b5bf53405cfcf03047baad5afb53c780c9845f1e2cacb4ecf1ab']))
+        self.assertEqual((outer['size'], outer['fingerprints']), (16, ['05434e5717139c8b8a8da0123b9ab4f78e7af757ee67cb86c446b4a027f0741d']))
+        self.assertNotIn('b00403a9284d46d15659fc765ce9c0d0474170eb6b9fe2369a4fb69f5458bba2', str(m.MATCH_CUTS), 'the Switch 1 rule is retired')
+        # the rule gives back 2.0.0's registered rows exactly, at the two functions' starts there
+        by_rule = [(0xadbb84 + o, a, b) for o, a, b, _ in outer['cuts']] + [(0xae37a0 + o, a, b) for o, a, b, _ in arena['cuts']]
+        self.assertEqual(by_rule, [c[:3] for c in m.CUTS['cecd404955035a51747c746cfa652e10']])
         (off, old, new, _), = outer['cuts']
         word = struct.unpack('<I', bytes.fromhex(new))[0]
         self.assertEqual((off, old), (0, 'e001c0d2'))
@@ -147,6 +154,9 @@ class Registry(unittest.TestCase):
         self.assertLessEqual(0x3e00000 + region + (64 << 20) + (256 << 20), alias, 'node area, the 12 GB region, the 64 MB region and room for later ones')
         self.assertEqual(reserve - alias - stack - 0x10000000, 128 << 20, 'the heap region as before the larger alias region')
         self.assertLessEqual(reserve, 0x550000000, "no larger than Fire Emblem Fortune's Weave's block, which plays on the iPhone 18 Pro Max")
+        # the startup probe maps up to the region's size and keeps what it reached only when a map fails: the region must be larger than the pool, with the pool limit on
+        self.assertGreater(region, g.int('app_pool'))
+        self.assertEqual(g.get('mem_map_limit'), 'on')
 
     def test_unity_stream_buffer_writer_sleep_fingerprints(self):
         # the writer-sleep function's fingerprints: FFCC 1.0.3, Raging Loop / FFCC 1.0.0's log helper, a third body, and Thronebreaker 1.0.2's (upstream ffe0d357b); one cut, the same

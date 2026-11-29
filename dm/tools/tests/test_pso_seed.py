@@ -1,5 +1,5 @@
 """The prewarm seed list checked and grown from recorded lists (dm/tools/pso_seed.py), on a small shader map: the rows the host takes, each refusal (a key of no map or of
-another stage, a key the prewarm drops, a pointer, bytes after a key, a path, a short or non-hex key, a mesh shader in an R row), repeated rows (a line, and an R row written
+another stage, a key the prewarm drops, a pointer, bytes after a key, a path, a short or non-hex key, a mesh shader in an R row, a colour slot with a depth or other non-colour format), repeated rows (a line, and an R row written
 before attr_hi against the same key whole), add's order, notes and counts, the provisional line it removes, rows the list names already, and nothing written on a refused row.
 And Persona 5 Royal's committed list, which must check clean."""
 import io
@@ -21,15 +21,15 @@ MAP = ('# kind: evidence\npackage\tindex\tstage\tdm_ctl_sha16\tsource\n'
 REPO = Path(__file__).resolve().parents[3]
 
 
-def skey(vs=V + '_b', fs=P + '_b', vs_stage=0, fs_stage=1, merged=0, fz=0, ptr=0, fsfn=0, tail=b'', border=0, spare=0, size=512):
+def skey(vs=V + '_b', fs=P + '_b', vs_stage=0, fs_stage=1, merged=0, fz=0, ptr=0, fsfn=0, tail=b'', border=0, spare=0, pmark=0, pad=0, size=512, cfmt=(70,)):
     """An R / M row's pso_skey hex as dm/gfx/nvn/nvn_pso_skey.h lays it out on arm64, field by field: vs[24], fs[24], four flags, pso_fz_desc (34) and padding to 88,
-    then pso_key (two pointers, ... the specialized fragment pointer at 336, border and border_spare at 416); tail: bytes written after the vertex key's end. size 504: a row
-    from before border (0.5's lists)"""
+    then pso_key (two pointers, ... the specialized fragment pointer at 336, border at 416, then key_spare, pool_mark_off and pso_pad[2]: what was border_spare); tail: bytes written after the vertex key's end. size 504: a row
+    from before border (0.5's lists); cfmt: the colour slots' pixel formats from slot 0 (default RGBA8Unorm on slot 0)"""
     k = bytearray(424)
     struct.pack_into('<Q', k, 0, ptr)
-    struct.pack_into('<I', k, 16, 70)   # cfmt[0]: RGBA8Unorm
+    for i, f in enumerate(cfmt): struct.pack_into('<I', k, 16 + 4 * i, f)   # cfmt[i]; 70: RGBA8Unorm
     struct.pack_into('<Q', k, 336, fsfn)
-    struct.pack_into('<2I', k, 416, border, spare)
+    struct.pack_into('<I4B', k, 416, border, spare, pmark, pad, 0)
     v = (vs.encode() + b'\0' + tail).ljust(24, b'\0')[:24]
     head = v + fs.encode().ljust(24, b'\0') + bytes((vs_stage, fs_stage, merged, fz)) + bytes(36)
     return (head + bytes(k)).hex()[:2 * size]
@@ -46,7 +46,7 @@ class Rows(unittest.TestCase):
         self.assertEqual(self.map, {V: 'vertex', P: 'pixel', C: 'compute', T: 'task', M: 'mesh', G: 'geometry'})
 
     def test_rows_the_host_takes(self):
-        for line in (f'S\t{V}_b\t0', f'S\t{P}_b\t1', f'C\t{C}_b', f'R\t{skey()}', f'R\t{skey(fs="", fs_stage=0)}', f'R\t{skey(size=504)}', f'R\t{skey(border=1)}', f'R\t{skey(size=440)}', f'R\t{skey(size=432)}',
+        for line in (f'S\t{V}_b\t0', f'S\t{P}_b\t1', f'C\t{C}_b', f'R\t{skey()}', f'R\t{skey(fs="", fs_stage=0)}', f'R\t{skey(size=504)}', f'R\t{skey(border=1)}', f'R\t{skey(pmark=1)}', f'R\t{skey(size=440)}', f'R\t{skey(size=432)}',
                      f'M\t{T}_b\t{skey(vs=M + "_b", vs_stage=4)}', f'M\t-\t{skey(vs=M + "_b", vs_stage=4)}', f'G\t{V}\t{G}'):
             self.assertIsNone(self.why(line), line[:40])
 
@@ -55,12 +55,23 @@ class Rows(unittest.TestCase):
             f'S\t{"f" * 16}_b\t0': 'not in the shader map', f'S\t{V}_b\t1': 'vertex shader', f'S\t{V}_bgv\t0': 'prewarm drops', f'S\t{V}\t0': 'prewarm drops',
             f'S\t{V}_b': 'S row', f'C\t{P}_b': 'pixel shader', f'R\t{skey(ptr=0x10f000000)}': 'pointer', f'R\t{skey(fsfn=0x1000)}': 'pointer',
             f'R\t{skey(tail=b"xy")}': 'after a shader key', f'R\t{skey(size=500)}': 'hex digits', f'R\t{skey()[:-2]}zz': 'not hex',
-            f'R\t{skey(vs=M + "_b", vs_stage=4)}': 'mesh shader in an R row', f'R\t{skey(fs=V + "_b")}': 'vertex shader', f'R\t{skey(merged=2)}': 'flags', f'R\t{skey(border=2)}': 'flags', f'R\t{skey(spare=1)}': 'border_spare',
+            f'R\t{skey(vs=M + "_b", vs_stage=4)}': 'mesh shader in an R row', f'R\t{skey(fs=V + "_b")}': 'vertex shader', f'R\t{skey(merged=2)}': 'flags', f'R\t{skey(border=2)}': 'flags', f'R\t{skey(spare=1)}': 'key_spare', f'R\t{skey(pad=1)}': 'pso_pad', f'R\t{skey(pmark=2)}': 'pool_mark_off 2',
             f'M\t{V}_b\t{skey(vs=M + "_b", vs_stage=4)}': 'vertex shader', f'M\t-\t{skey()}': 'not a task / mesh', f'X\t{V}_b': 'unknown row kind',
             f'G\t{V}_b\t{G}': 'G row', f'G\t{V}': 'G row', f'G\t{G}\t{V}': 'geometry shader', f'G\t{V}\t{"f" * 16}': 'not in the shader map',
             f'S\t/var/mobile/{V}_b\t0': 'a path', f'C\t{C}_b\r': 'carriage return'}
         for line, want in cases.items():
             self.assertIn(want, self.why(line) or '', line[:60])
+
+    def test_colour_slots_only_take_colour_formats(self):
+        # upstream 92dea66c4: Ocarina of Time's row with Depth32Float (252) on colour slot 0 aborted the MTLDevice prewarm; a format of each other kind, on any slot, M rows too
+        for f in (0, 10, 55, 70, 81, 94, 115, 125):
+            self.assertIsNone(self.why(f'R\t{skey(cfmt=(f,) * 8)}'), f)
+        for cfmt, slot, f in (((252,), 0, 252), ((70, 250), 1, 250), ((70,) * 7 + (260,), 7, 260), ((130,), 0, 130), ((1,), 0, 1), ((70, 0, 999), 2, 999)):
+            self.assertIn(f'pixel format {f} on colour slot {slot}', self.why(f'R\t{skey(cfmt=cfmt)}') or '', cfmt)
+            self.assertIn(f'pixel format {f} on colour slot {slot}', self.why(f'M\t{T}_b\t{skey(vs=M + "_b", vs_stage=4, cfmt=cfmt)}') or '', cfmt)
+        bad = f'R\t{skey(cfmt=(252,))}'
+        keep, refused = pso_seed.collect([f'R\t{skey()}', bad], self.map)
+        self.assertEqual((keep, [r for r, _ in refused]), ([f'R\t{skey()}'], [bad]))
 
     def test_repeats_are_left_out_as_the_host_leaves_them(self):
         short = f'R\t{skey(size=432)}'
@@ -195,7 +206,7 @@ class Committed(unittest.TestCase):
         rows = pso_seed.rows_of((g / 'pso_manifest.tsv').read_bytes().decode('utf-8'), strip_cr=False)
         keep, bad = pso_seed.collect(rows, shmap)
         self.assertEqual((bad, len(keep), len(rows)), ([], len(rows), len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 30357, 'R': 1956, 'C': 3, 'M': 0, 'rows': 32316})
+        self.assertEqual(pso_seed.counts(keep), {'S': 30357, 'R': 3107, 'C': 3, 'M': 0, 'rows': 33467})
 
     def grown(self, gid, counts, notes):
         """A list grown from iPhone sessions: every row checks clean against the map in the counts given, none repeated, and each
@@ -222,9 +233,11 @@ class Committed(unittest.TestCase):
         return rows
 
     def test_mario_kart_8_deluxe_grown_from_the_phone(self):   # its README, Files and shaders
-        self.grown('0100152000022000', {'S': 3577, 'R': 1463, 'C': 4, 'M': 0, 'rows': 5044},
+        rows = self.grown('0100152000022000', {'S': 3577, 'R': 19222, 'C': 28, 'M': 0, 'rows': 22827},
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 5 min, build 431d5d18', (3133, 2566, 564, 3)),
-                    ('# Added on 2026-11-15 from an earlier iPhone 18 Pro Max Documents/pso_user.tsv (0.5, build 5b302cd0', (395, 272, 123, 0))])
+                    ('# Added on 2026-11-15 from an earlier iPhone 18 Pro Max Documents/pso_user.tsv (0.5, build 5b302cd0', (395, 272, 123, 0)),
+                    ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (17783, 0, 17759, 24))])   # every row of upstream's list it lacked, last
+        self.assertEqual(pso_seed.counts(rows[-17783:]), {'S': 0, 'R': 17759, 'C': 24, 'M': 0, 'rows': 17783})
 
 
     def test_catherine_grown_from_the_phone(self):   # its README, Shaders
@@ -237,17 +250,23 @@ class Committed(unittest.TestCase):
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 4 min, build 431d5d18', (444, 246, 198, 0))])
 
     def test_donkey_kong_bananza_grown_from_the_phone(self):   # its README, Files
-        rows = self.grown('040074A01BF12000', {'S': 8159, 'R': 8718, 'C': 50, 'M': 0, 'G': 1, 'rows': 16928},
+        rows = self.grown('040074A01BF12000', {'S': 8159, 'R': 14105, 'C': 51, 'M': 0, 'G': 9, 'rows': 22324},
                           [('# Grown on 2026-11-15 from an iPhone 18 Pro Max\'s Documents/pso_user.tsv after three play sessions', (4657, 4412, 245, 0)),
                            ('# Added on 2026-11-15 from an earlier iPhone 18 Pro Max Documents/pso_user.tsv (X1.0, build 6448f757', (8, 0, 8, 0)),
                            ('# Grown on 2026-11-17 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv after runs on chain ae1dd68dc11c', (283, 1, 282, 0)),
                            ('# Grown on 2026-11-19 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv after the X2.0 runs of 2026-11-17 to 19 on chain ae1dd68dc11c', (5566, 1677, 3880, 9)),
                            ('# Added on 2026-11-27 from upstream NXNative c48caaea6, ce02afbf2, b1ef1be1c', (234, 16, 218, 0)),   # 3.2.0 inbox rows
                            ('# Added on 2026-11-27 from upstream NXNative\'s list at 1a54371cf', (30, 0, 30, 0)),   # upstream's rows since the last check; 8bd55038c (1.0) still left out
-                           ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3', (1673, 0, 1669, 4))])   # only rows new upstream since 1a54371cf, no S rows (28d41fc9d); its G rows wait for a shader rebuild
-        self.assertEqual(pso_seed.counts(rows[-1673 - 30 - 234:-1673 - 30]), {'S': 16, 'R': 218, 'C': 0, 'M': 0, 'rows': 234})
-        self.assertEqual(pso_seed.counts(rows[-1673 - 30:-1673]), {'S': 0, 'R': 30, 'C': 0, 'M': 0, 'rows': 30})
-        self.assertEqual(pso_seed.counts(rows[-1673:]), {'S': 0, 'R': 1669, 'C': 4, 'M': 0, 'rows': 1673})
+                           ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3 (MIT; its seed commits', (1673, 0, 1669, 4)),   # only rows new upstream since 1a54371cf, no S rows (28d41fc9d)
+                           ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3 (MIT; seed commits 4a7a373f2', (5, 0, 0, 0)),   # its 5 G rows, with the shader-chain batch
+                           ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (5388, 0, 5387, 1))])   # only rows new upstream since 7bc66e5a3; then its 3 G rows
+        rows, late = rows[:-5388 - 3], rows[-5388 - 3:]   # the second check's two blocks: R / C rows, then G rows (a shader-build input) under their own note
+        self.assertEqual(pso_seed.counts(late[:-3]), {'S': 0, 'R': 5387, 'C': 1, 'M': 0, 'rows': 5388})
+        self.assertEqual(pso_seed.counts(late[-3:]), {'S': 0, 'R': 0, 'C': 0, 'M': 0, 'G': 3, 'rows': 3})
+        self.assertEqual(pso_seed.counts(rows[-5 - 1673 - 30 - 234:-5 - 1673 - 30]), {'S': 16, 'R': 218, 'C': 0, 'M': 0, 'rows': 234})
+        self.assertEqual(pso_seed.counts(rows[-5 - 1673 - 30:-5 - 1673]), {'S': 0, 'R': 30, 'C': 0, 'M': 0, 'rows': 30})
+        self.assertEqual(pso_seed.counts(rows[-5 - 1673:-5]), {'S': 0, 'R': 1669, 'C': 4, 'M': 0, 'rows': 1673})
+        self.assertEqual(pso_seed.counts(rows[-5:]), {'S': 0, 'R': 0, 'C': 0, 'M': 0, 'G': 5, 'rows': 5})
         self.assertFalse([r for r in rows if '_bg' in r or '_bl' in r or '5f626776' in r], 'the geometry path\'s rows are left out')
 
     def test_super_mario_bros_wonder_recorded_on_the_phone(self):   # its README, Pipelines on a first start
@@ -258,11 +277,12 @@ class Committed(unittest.TestCase):
                     ('# Added on 2026-11-27 from upstream NXNative\'s list at 1a54371cf', (604, 285, 316, 3))])
 
     def test_star_fox_grown_from_the_phone(self):   # its README, Pipelines on a first start
-        self.grown('0400E88025B1A000', {'S': 700, 'R': 738, 'C': 15, 'M': 0, 'rows': 1453},
+        self.grown('0400E88025B1A000', {'S': 700, 'R': 1056, 'C': 16, 'M': 0, 'rows': 1772},
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 6 min, build 431d5d18', (83, 39, 44, 0)),
                     ('# Grown on 2026-11-16 from a second iPhone 18 Pro Max session (about 6 min, build 29dcbb4d', (6, 4, 2, 0)),
                     ('# Grown on 2026-11-19 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv after the X2.0 runs of 2026-11-17 to 19 on chain ae1dd68dc11c', (133, 61, 72, 0)),
-                    ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3', (130, 0, 130, 0))])   # only rows new upstream since 1a54371cf
+                    ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3', (130, 0, 130, 0)),   # only rows new upstream since 1a54371cf
+                    ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (319, 0, 318, 1))])   # only rows new upstream since 7bc66e5a3
 
     def test_13_sentinels_grown_from_the_phone(self):   # its README, Rendering (Prewarm list)
         self.grown('01003FC01670C000', {'S': 751, 'R': 147, 'C': 0, 'M': 0, 'rows': 898},

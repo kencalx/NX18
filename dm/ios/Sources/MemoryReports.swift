@@ -37,9 +37,22 @@ private func diagnosticSave(_ report: DiagnosticReport, kind: String, file prefi
         let url = dir.appendingPathComponent("\(prefix)-\(stamp).json")
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
         if let data = try? enc.encode(report), (try? data.write(to: url, options: .atomic)) != nil { file = ", full report Documents/logs/\(url.lastPathComponent)" }
+        diagnosticPrune(dir, prefix: prefix)
+        // a report iOS delivers late, older than the newest kept, goes at once: the line then names no file
+        if !file.isEmpty, !FileManager.default.fileExists(atPath: url.path) { file = ", no full report kept (older than the newest \(diagnosticKeep))" }
     }
     let line = "[dm] [\(kind)] \(what) between \(iso.string(from: report.timeRange.start)) and \(iso.string(from: report.timeRange.end))"
         + " (app \(env.applicationVersion) build \(env.applicationBuildVersion), Low Power Mode \(env.lowPowerModeEnabled ? "on" : "off"))"
         + "; states: \(states.isEmpty ? "none reported" : states.joined(separator: ", "))\(file)\n"
     FileHandle.standardError.write(Data(line.utf8))   // log.txt (main.m's redirect)
+}
+
+/// The newest `keep` reports of a kind stay in Documents/logs, the older ones go: the folder is in the device backup, and a report is tens to hundreds of KB, so months of
+/// them added up with nothing taking any away (code check 2026-11-28 #23). Newest by the time in the name: diagnosticSave names them <kind>-<ISO 8601 time in UTC>.json, which sort by time
+private let diagnosticKeep = 10
+private func diagnosticPrune(_ dir: URL, prefix: String, keep: Int = diagnosticKeep) {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+    let mine = names.filter { $0.hasPrefix(prefix + "-") && $0.hasSuffix(".json") }.sorted(by: >)
+    for n in mine.dropFirst(keep) { try? fm.removeItem(at: dir.appendingPathComponent(n)) }
 }

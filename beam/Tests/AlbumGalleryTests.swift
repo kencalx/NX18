@@ -101,6 +101,14 @@ enum AlbumFixtures {
         #expect(try FileManager.default.contentsOfDirectory(atPath: cache.path).count == 2, "the replaced file got its own thumbnail")
     }
 
+    @Test func memoryCacheCountsBytes() throws {   // the thumbnails in memory are bounded by their decoded size (about 64 MB), not only by their number
+        let ctx = try #require(CGContext(data: nil, width: 480, height: 270, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let img = try #require(ctx.makeImage())
+        #expect(AlbumThumbnails.cost(img) >= 480 * 270 * 4)
+        #expect(AlbumThumbnails.memoryBytes == 64 << 20)
+    }
+
     @Test func pruneKeepsTheNewest() throws {
         let dir = AlbumFixtures.folder(); defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

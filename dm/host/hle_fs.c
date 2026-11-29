@@ -17,6 +17,7 @@
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #include "romfs_image.h"
+#include "game_cvar.h"
 #include "save_sync.h"
 
 // Every take-over in this file runs on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury)
@@ -418,6 +419,8 @@ static int root_path(const char *root, const char *rest, char *out, size_t n) {
     }
     return 1;
 }
+static char g_cvar_root[1024];   // the folder of the game's cvar overlay (game_cvar_mount), the first overlay root of the rom mount; "" = none
+static atomic_int g_cvar_seen, g_cvar_once;   // the "reads" line logged; the overlay made (once, at the first rom mount: h_fs_MountRom)
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n) {
     char *roots = strdup(m->overlay);
     if (!roots) die("rom overlay path allocation failed");
@@ -425,6 +428,7 @@ static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_
     for (char *root = strtok_r(roots, ":", &save); root; root = strtok_r(NULL, ":", &save)) {
         char candidate[1024];
         if (root_path(root, rest, candidate, sizeof candidate) && !access(candidate, F_OK)) {
+            if (g_cvar_root[0] && !strcmp(root, g_cvar_root) && !atomic_exchange(&g_cvar_seen, 1)) LOG("fs %s:%s: the game reads its cvar file, served with the profile's cvars (DM_GAME_CVAR_SET)", m->name, rest);
             strlcpy(out, candidate, n); free(roots); return 1;
         }
     }
@@ -457,6 +461,7 @@ static int norm_rest(const char *rest, char *out, size_t n) {
 }
 // create only allows the last component to not exist yet; intermediate directories still need an exact match.
 static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create) {
+    if (!p) { errno = EINVAL; return 0; }   // a null path names no mount: every caller's failure, never strchr(NULL)
     char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = strchr(p, ':');
     if (!c) { errno = ENOENT; return 0; }
     size_t ln = c - p;
@@ -574,6 +579,56 @@ static Result save_path_error(const char *op, const char *path) {
 
 // ---------- Mount ----------
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
+// The game's own cvar overlay served from the profile (game.py cvar_file / cvar rows, game_cvar.h; Star Fox's rom:/veclipse_build.cvar, which it reads at start, the first file to
+// set a variable winning over its data cvars): when the game mounts its RomFS, the file is read as the game would (an overlay folder first, then the image or folder), the set's
+// variables are put in it (DM_GAME_CVAR_SET: unset or empty balanced, battery, off none; DM_GAME_CVARS=<name>=<value>,... on top, for tests), and the result is written to a
+// folder of the app's temporary directory that becomes the mount's first overlay root, so every open, stat and listing of the path takes it. Read once, when the game mounts it:
+// a preset changed in game applies at the next start. iOS cannot ship an overlay folder (DM_ROMFS_OVERLAY); this needs none. A file the merge cannot read stays the game's own
+static void game_cvar_mount(const char *name) {
+    const char *file = DM_GAME_CVAR_FILE, *e = getenv("DM_GAME_CVARS"), *sw = getenv("DM_GAME_CVAR_SET");
+    if (!*file) { if (e && *e) LOG("[RED] DM_GAME_CVARS: this game's profile names no cvar file (cvar_file); ignored"); return; }
+    const char *set = !sw || !*sw ? "balanced" : !strcmp(sw, "off") || !strcmp(sw, "0") ? NULL : sw;
+    if (set && strcmp(set, "balanced") && strcmp(set, "battery")) { LOG("[RED] DM_GAME_CVAR_SET=%s: must be balanced, battery or off; using balanced", sw); set = "balanced"; }
+    static cvar_list l; memset(&l, 0, sizeof l);
+    cvar_rows(&l, DM_GAME_CVAR_ROWS, set);
+    char bad[128]; int nbad = cvar_env(&l, e, bad, sizeof bad);
+    if (nbad) LOG("[RED] DM_GAME_CVARS: %d item%s not taken (the first: %s): <name>=<true|false|number|\"string\">, separated by commas", nbad, nbad == 1 ? "" : "s", bad);
+    if (!l.n) { LOG("fs rom:%s: the game's own cvars (%s)", file, set ? "no variable in the profile's set" : "DM_GAME_CVAR_SET=off"); return; }
+    PATH_LOCK();
+    int i = 0; while (i < g_nmnt && !mnt_named(&g_mnt[i], name)) i++;
+    if (i == g_nmnt) return;
+    static char orig[0x10000], out[0x14000]; ssize_t on = -1; char hp[1100];
+    int host = g_mnt[i].overlay[0] && rom_overlay_path(&g_mnt[i], file, hp, sizeof hp);   // an overlay folder's copy first (or the folder mount's file)
+    if (!host && !g_mnt[i].img) host = snprintf(hp, sizeof hp, "%s%s", g_mnt[i].dir, file) < (int)sizeof hp;
+    int absent = 0, err = 0;   // no such file: the list alone; a file that is there but cannot be read whole (a folder of that name, a read error): the game's own, never the list without its entries
+    if (host) { int fd = open(hp, O_RDONLY); if (fd >= 0) { on = read(fd, orig, sizeof orig); err = errno; close(fd); } else absent = errno == ENOENT || errno == ENOTDIR, err = errno; }
+    else if (g_mnt[i].img) { int64_t k = img_find(g_mnt[i].img, file); const img_ent *x = k >= 0 ? &g_mnt[i].img->e[k] : NULL;
+        if (!x) absent = 1;
+        else if (x->type && x->b >= sizeof orig) on = (ssize_t)sizeof orig;
+        else if (x->type && romfs_image_read(g_mnt[i].img->fd, orig, (size_t)x->b, (off_t)x->a)) on = (ssize_t)x->b;
+        else err = x->type ? errno : EISDIR; }
+    if (on == (ssize_t)sizeof orig) { LOG("[RED] fs rom:%s: larger than %zu bytes; the game reads its own cvars", file, sizeof orig); return; }
+    if (on < 0 && !absent) { LOG("[RED] fs rom:%s: cannot read the game's own file (errno %d); the game reads its own cvars", file, err); return; }
+    long n = cvar_merge(on >= 0 ? orig : NULL, on >= 0 ? (size_t)on : 0, &l, out, sizeof out);
+    if (n < 0) { LOG("[RED] fs rom:%s: not a JSON object the host can add to; the game reads its own cvars", file); return; }
+    char root[1024], tmp[1024], path[1200];
+    const char *td = getenv("TMPDIR");   // the app's temporary folder (iOS sets it to the sandbox's tmp; a test points it at its own folder), else the user's
+    if (td && *td) snprintf(tmp, sizeof tmp, "%s%s", td, td[strlen(td) - 1] == '/' ? "" : "/");
+    else if (!confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp)) snprintf(tmp, sizeof tmp, "/tmp/");
+    snprintf(root, sizeof root, "%snx18-cvars-%s", tmp, DM_GAME_ID);
+    snprintf(path, sizeof path, "%s%s", root, file);
+    mkdir(root, 0755);
+    for (char *c = path + strlen(root) + 1; (c = strchr(c, '/')); c++) { *c = 0; mkdir(path, 0755); *c = '/'; }   // the file's folders
+    char part[1210]; snprintf(part, sizeof part, "%s.part", path);
+    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, out, (size_t)n) != (ssize_t)n || close(fd) || rename(part, path)) { LOG("[RED] fs rom:%s: cannot write the cvar overlay (errno %d); the game reads its own cvars", file, errno); if (fd >= 0) unlink(part); return; }
+    char ov[sizeof g_mnt[0].overlay];
+    if (snprintf(ov, sizeof ov, "%s%s%s", root, g_mnt[i].overlay[0] ? ":" : "", g_mnt[i].overlay) >= (int)sizeof ov) { LOG("[RED] fs rom:%s: overlay roots too long; the game reads its own cvars", file); return; }
+    strlcpy(g_mnt[i].overlay, ov, sizeof g_mnt[i].overlay); strlcpy(g_cvar_root, root, sizeof g_cvar_root);
+    char note[1024]; size_t o = 0; note[0] = 0;
+    for (int k = 0; k < l.n && o < sizeof note - 2; k++) o += (size_t)snprintf(note + o, sizeof note - o, " %s=%s%s", l.v[k].name, l.v[k].value, l.v[k].from == 'e' ? " (DM_GAME_CVARS)" : "");
+    LOG("fs rom:%s: served with %d cvar%s (set %s%s):%s", file, l.n, l.n == 1 ? "" : "s", set ? set : "off", on >= 0 ? "" : "; the game has no such file", note);
+}
 HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
     (void)cache; (void)sz; char b[1024];
     Result r = mount(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1);
@@ -584,6 +639,7 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", 
             strlcpy(g_mnt[i].overlay, overlay, sizeof g_mnt[i].overlay); break;
         }
     }
+    if (r == RES_OK && !strcmp(name, "rom") && !atomic_exchange(&g_cvar_once, 1)) game_cvar_mount(name);
     return r;
 }
 // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
@@ -1365,6 +1421,7 @@ done:
     errno = err; return err ? -1 : 0;
 }
 HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
+    if (!path) { errno = EINVAL; return RES_FAIL; }   // no path: a failure, and no handle published (ported from NXNative 6f8acd18c)
     int mi; int64_t k;
     if (img_path(path, &mi, &k)) {   // an image directory: its children are one immutable run in the image index, streamed by cursor without allocating a snapshot
         if (k >= 0 && g_mnt[mi].img->e[k].type) errno = ENOTDIR, k = -1;

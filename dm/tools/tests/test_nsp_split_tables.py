@@ -122,5 +122,14 @@ class WonderProfile(unittest.TestCase):
         self.assertIn(b'shader_groups', rows)
 
 
+class EveryProfile(unittest.TestCase):
+    def test_a_profile_without_tables_takes_them_from_the_split(self):   # with none and the default (registered), the strict comparison would read a table the profile does not have
+        for g in game.all_games():
+            if g.table('shader_map.tsv').is_file(): continue
+            with self.subTest(profile=g.id):
+                self.assertTrue(nsp.split_tables(g), f'{g.id} has no shader_map.tsv: it needs tables_from split (dm/games/README.md)')
+                for n in ('shader_map.tsv.conflicts.tsv', 'bf_want.tsv'): self.assertTrue(g.table(n).is_file(), f'{g.id}: the empty {n} stays')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -98,6 +98,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
 '''
 BINDINGS = [{'kind': dmsh_abi.KIND_TEX, 'msl_name': 'fp_t_tcb_8', 'reg': 0}]
 FS_KEY = 'fedcba9876543210'
+TILED = [{'fc': 0, 'tex_reg': 0, 'tiled': 1}]
 # Splatoon Raiders' ink stamp (6a5b76a60670e513), cut down: its ink map sampled at gl_FragCoord over the render scale times c[6].xy (1 / the map's size), through the border colour
 # correction; the read's channels rotated into its output (red from green, green from blue plus one minus alpha): red where it read green, black where it read red, and green
 # wherever a missing channel of an R or RG map read other than 0, 0, 1
@@ -180,6 +181,85 @@ def compile_lib(src, root, name, sdk='macosx'):   # → the library path; Called
     return lib
 
 
+# A sample at a screen-derived coordinate that no proof follows (Xenoblade Chronicles: Definitive Edition's decals project through emulated round-toward-zero products): a 'tiled'
+# call without bf_want.tsv, read from the tile only after the game's ORDER_FRAGMENTS_TILED barrier (nvn_mtl.m fb_tile_plan); a coordinate not from the screen only with a bf_want
+# row (om_only_ok); every tiled sample of one slot shares its call (upstream NXNative c52ab2d0f)
+FS_TILED = FS.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;')
+TILED_KEY = 'fedcba9876543214'
+FS_NON_SCREEN = FS.replace(
+    '    float _57 = in.m_35.w;\n    float _59 = in.m_35.x;\n    float _61 = in.m_35.y;\n    float _67 = 1.0 / _57;\n    float _69 = _59 * _67;\n    float _71 = _61 * _67;\n',
+    '    float _59 = in.m_35.x;\n    float _61 = in.m_35.y;\n    float _69 = _59 * 2.0 + 0.5;\n    float _71 = _61 * 2.0 + 0.5;\n')
+FS_RTZ_PROJ = FS.replace(
+    '    float _69 = _59 * _67;\n    float _71 = _61 * _67;\n',
+    '    uint _100 = as_type<uint>(_67) & 2147483647u;\n'
+    '    bool _101 = _100 < 8388608u;\n'
+    '    uint _102 = as_type<uint>(_67) & 2147483648u;\n'
+    '    float _103 = as_type<float>(_101 ? _102 : as_type<uint>(_67));\n'
+    '    float _104 = _59 * _103;\n'
+    '    uint _105 = as_type<uint>(_104) - 1u;\n'
+    '    bool _106 = _100 != 0u;\n'
+    '    float _69 = as_type<float>(_106 ? _105 : as_type<uint>(_104));\n'
+    '    float _107 = _61 * _103;\n'
+    '    uint _108 = as_type<uint>(_107) - 1u;\n'
+    '    float _71 = as_type<float>(_106 ? _108 : as_type<uint>(_107));\n')
+
+class TiledSample(unittest.TestCase):
+    def test_found_without_bf_want(self):
+        for why, src in (('emulated round-toward-zero projective decal', FS_RTZ_PROJ),
+                         ('scaled reciprocal of w', FS_TILED),
+                         ('pixel position with an offset', FS_POS.replace('float2 _286 = float2(_55, _57);', 'float _58 = _55 + 0.5;\n    float2 _286 = float2(_58, _57);'))):
+            with self.subTest(why=why):
+                v, meta = dmsh_fetch.fold(src, BINDINGS)
+                self.assertIsNotNone(v, meta)
+                self.assertEqual(meta['calls'], TILED)
+                self.assertIn('(fx0 == 0 ? fb0 : ', v)
+
+    def test_not_from_the_screen_only_with_bf_want(self):
+        self.assertEqual(dmsh_fetch.fold(FS_NON_SCREEN, BINDINGS), (None, 'no rewritable sample'))
+        v, meta = dmsh_fetch.fold(FS_NON_SCREEN, BINDINGS, om_only_ok=True)
+        self.assertEqual(meta['calls'], TILED)
+        self.assertIn('(fx0 == 0 ? fb0 : ', v)
+
+    def test_dither_test_leaves_a_mesh_uv_alone(self):
+        dither = FS_NON_SCREEN.replace('    float _59 = in.m_35.x;\n',
+                                       '    float _43 = gl_FragCoord.x;\n    float _49 = gl_FragCoord.y;\n    bool _44 = (_43 + _49) > 1.0;\n    float _59 = _44 ? in.m_35.x : 0.25;\n')
+        self.assertEqual(dmsh_fetch.fold(dither, BINDINGS), (None, 'no rewritable sample'))
+
+    def test_samples_of_one_slot_share_a_call(self):
+        sample = 'float4 _84 = spvDescriptorSet0.fp_t_tcb_8.sample(spvDescriptorSet0.fp_t_tcb_8Smplr, select(_309, float2(0.0), isnan(_309))).xyzw;'
+        self.assertIn(sample, FS_TILED)
+        src = FS_TILED.replace(sample, sample + '\n    ' + sample.replace('_84', '_85')).replace('_84.x, 1.0', '_85.x, 1.0')
+        v, meta = dmsh_fetch.fold(src, BINDINGS)
+        self.assertEqual(meta['calls'], TILED)
+        self.assertEqual(v.count('(fx0 == 0 ? fb0 : '), 2)
+        self.assertEqual(meta['mixed_regs'], [])
+
+    def test_ahead_of_32_plain_samples(self):
+        decls = ''.join(f'    texture2d<float> t_{k} [[id({2 + 2 * k})]];\n    sampler t_{k}Smplr [[id({3 + 2 * k})]];\n' for k in range(33))
+        plain = '    float _900 = in.m_35.x;\n    float _901 = in.m_35.y;\n    float2 _902 = float2(_900, _901);\n' + ''.join(
+            f'    float4 _{910 + k} = spvDescriptorSet0.t_{k}.sample(spvDescriptorSet0.t_{k}Smplr, select(_902, float2(0.0), isnan(_902))).xyzw;\n' for k in range(33))
+        src = FS_RTZ_PROJ.replace('    sampler fp_t_tcb_8Smplr [[id(1)]];\n', '    sampler fp_t_tcb_8Smplr [[id(1)]];\n' + decls).replace(
+            '    float _57 = in.m_35.w;\n', plain + '    float _57 = in.m_35.w;\n')
+        bindings = BINDINGS + [{'kind': dmsh_abi.KIND_TEX, 'msl_name': f't_{k}', 'reg': k + 1} for k in range(33)]
+        v, meta = dmsh_fetch.fold(src, bindings)
+        self.assertIsNotNone(v, meta)
+        self.assertEqual(len(meta['calls']), 32)
+        self.assertEqual(meta['calls'][0], TILED[0])
+        self.assertEqual(meta['mixed_regs'], [32, 33])
+
+    def test_five_outputs(self):
+        outs = ''.join(f'    float4 m_{50 + j} [[color({j})]];\n' for j in range(1, 5))
+        src = FS_RTZ_PROJ.replace('    float4 m_46 [[color(0)]];\n', '    float4 m_46 [[color(0)]];\n' + outs)
+        v, meta = dmsh_fetch.fold(src, BINDINGS)
+        self.assertEqual([o['color'] for o in meta['outputs']], [0, 1, 2, 3, 4])
+        self.assertEqual(meta['calls'], TILED)
+        with tempfile.TemporaryDirectory() as d:
+            for sdk in ('macosx', 'iphoneos'):
+                with self.subTest(sdk=sdk):
+                    try: compile_lib(v, pathlib.Path(d), 'fs_tiled_' + sdk, sdk)
+                    except subprocess.CalledProcessError as e: self.fail(e.stderr)
+
+
 class ProjectiveSample(unittest.TestCase):
     def calls(self, src):
         v, meta = dmsh_fetch.fold(src, BINDINGS)
@@ -199,12 +279,15 @@ class ProjectiveSample(unittest.TestCase):
         self.assertIn('fragment main0_out_f main0_f(', v)
         self.assertIn('static __attribute__((always_inline)) main0_out dm_body_main0(', v)
 
-    def test_not_rewritten(self):
-        for why, src in (('a name assigned twice', FS.replace('    float2 _309', '    _69 = 0.5;\n    float2 _309')),
-                         ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;')),
-                         ('x from another output', FS.replace('float4 m_35 [[user(locn4)]];', 'float4 m_35 [[user(locn4)]];\n    float4 m_36 [[user(locn5)]];').replace('float _59 = in.m_35.x;', 'float _59 = in.m_36.x;')),
-                         ('not divided by w', FS.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;'))):
-            with self.subTest(why=why): self.assertEqual(self.calls(src), 'no rewritable sample')
+    def test_not_rewritten(self):   # not proven projective; a coordinate still over a varying's .w is a 'tiled' call (TiledSample)
+        for why, src, want in (('a name assigned twice', FS.replace('    float2 _309', '    _69 = 0.5;\n    float2 _309'), 'no rewritable sample'),
+                               ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), 'no rewritable sample'),
+                               ('x from another output', FS.replace('float4 m_35 [[user(locn4)]];', 'float4 m_35 [[user(locn4)]];\n    float4 m_36 [[user(locn5)]];').replace('float _59 = in.m_35.x;', 'float _59 = in.m_36.x;'), TILED),
+                               ('not divided by w', FS.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;'), TILED)):
+            with self.subTest(why=why):
+                got = self.calls(src)
+                self.assertEqual(got, want)
+                if isinstance(got, list): self.assertFalse(any(c.get('proj') for c in got))
 
     def test_compiles_on_both_platforms(self):
         v, _ = dmsh_fetch.fold(FS, BINDINGS)
@@ -262,15 +345,18 @@ class NdcSample(unittest.TestCase):
         self.assertEqual(self.calls(FS_NDC), [{'fc': 0, 'tex_reg': 0, 'varying_locn': 4, 'proj': 1, 'ndc': 1}])
         self.assertEqual(self.calls(FS_NDC.replace('fma(_71, -0.5, 0.5)', 'fma(_71, (-0.5), 0.5)'))[0].get('ndc'), 1)
 
-    def test_not_rewritten(self):
-        for why, src in (('y not flipped', FS_NDC.replace('fma(_71, -0.5, 0.5)', 'fma(_71, 0.5, 0.5)')),
-                         ('x flipped', FS_NDC.replace('fma(_69, 0.5, 0.5)', 'fma(_69, -0.5, 0.5)')),
-                         ('another offset', FS_NDC.replace('fma(_69, 0.5, 0.5)', 'fma(_69, 0.5, 0.25)')),
-                         ('another scale', FS_NDC.replace('fma(_71, -0.5, 0.5)', 'fma(_71, -0.25, 0.5)')),
-                         ('not divided by w', FS_NDC.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;')),
-                         ('components swapped', FS_NDC.replace('float2(_73, _75)', 'float2(_75, _73)')),
-                         ('a name assigned twice', FS_NDC.replace('    float2 _309', '    _73 = 0.5;\n    float2 _309'))):
-            with self.subTest(why=why): self.assertEqual(self.calls(src), 'no rewritable sample')
+    def test_not_rewritten(self):   # not proven NDC: still over a varying's .w, so a 'tiled' call (TiledSample), unless a name is assigned again
+        for why, src, want in (('y not flipped', FS_NDC.replace('fma(_71, -0.5, 0.5)', 'fma(_71, 0.5, 0.5)'), TILED),
+                               ('x flipped', FS_NDC.replace('fma(_69, 0.5, 0.5)', 'fma(_69, -0.5, 0.5)'), TILED),
+                               ('another offset', FS_NDC.replace('fma(_69, 0.5, 0.5)', 'fma(_69, 0.5, 0.25)'), TILED),
+                               ('another scale', FS_NDC.replace('fma(_71, -0.5, 0.5)', 'fma(_71, -0.25, 0.5)'), TILED),
+                               ('not divided by w', FS_NDC.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;'), TILED),
+                               ('components swapped', FS_NDC.replace('float2(_73, _75)', 'float2(_75, _73)'), TILED),
+                               ('a name assigned twice', FS_NDC.replace('    float2 _309', '    _73 = 0.5;\n    float2 _309'), 'no rewritable sample')):
+            with self.subTest(why=why):
+                got = self.calls(src)
+                self.assertEqual(got, want)
+                if isinstance(got, list): self.assertFalse(any(c.get('proj') or c.get('ndc') for c in got))
 
     def test_compiles_on_both_platforms(self):
         v, _ = dmsh_fetch.fold(FS_NDC, BINDINGS)
@@ -331,14 +417,17 @@ class PixelPositionSample(unittest.TestCase):
         src = FS_POS.replace('    float _47 = _43 / _45;\n', '').replace('_47 * (*spvDescriptorSet0.fp_c3)._m0[6].x', '(*spvDescriptorSet0.fp_c3)._m0[6].x * _43')
         self.assertEqual(self.calls(src)[0]['frag_pos'], [[0, 6, 0], [0, 6, 1]])
 
-    def test_not_rewritten(self):
-        for why, src in (('y from x', FS_POS.replace('float _49 = gl_FragCoord.y;', 'float _49 = gl_FragCoord.x;')),
-                         ('divided by a uniform', FS_POS.replace('float _45 = (*spvDescriptorSet0.support_buffer)._m5[0].x;', 'float _45 = (*spvDescriptorSet0.fp_c3)._m0[1].x;')),
-                         ('a constant scale', FS_POS.replace('_47 * (*spvDescriptorSet0.fp_c3)._m0[6].x', '_47 * 0.25')),
-                         ('a driver constant bank', FS_POS.replace('(*spvDescriptorSet0.fp_c3)._m0[6].x', '(*spvDescriptorSet0.fp_c2)._m0[6].x')),
-                         ('an offset', FS_POS.replace('float2 _286 = float2(_55, _57);', 'float _58 = _55 + 0.5;\n    float2 _286 = float2(_58, _57);')),
-                         ('a name assigned twice', FS_POS.replace('    float2 _286', '    _55 = 0.5;\n    float2 _286'))):
-            with self.subTest(why=why): self.assertEqual(self.calls(src), 'no rewritable sample')
+    def test_not_rewritten(self):   # not proven pixel-position: from both pixel coordinates still, so a 'tiled' call (TiledSample), unless x and y are not both there
+        for why, src, want in (('y from x', FS_POS.replace('float _49 = gl_FragCoord.y;', 'float _49 = gl_FragCoord.x;'), 'no rewritable sample'),
+                               ('divided by a uniform', FS_POS.replace('float _45 = (*spvDescriptorSet0.support_buffer)._m5[0].x;', 'float _45 = (*spvDescriptorSet0.fp_c3)._m0[1].x;'), TILED),
+                               ('a constant scale', FS_POS.replace('_47 * (*spvDescriptorSet0.fp_c3)._m0[6].x', '_47 * 0.25'), TILED),
+                               ('a driver constant bank', FS_POS.replace('(*spvDescriptorSet0.fp_c3)._m0[6].x', '(*spvDescriptorSet0.fp_c2)._m0[6].x'), TILED),
+                               ('an offset', FS_POS.replace('float2 _286 = float2(_55, _57);', 'float _58 = _55 + 0.5;\n    float2 _286 = float2(_58, _57);'), TILED),
+                               ('a name assigned twice', FS_POS.replace('    float2 _286', '    _55 = 0.5;\n    float2 _286'), 'no rewritable sample')):
+            with self.subTest(why=why):
+                got = self.calls(src)
+                self.assertEqual(got, want)
+                if isinstance(got, list): self.assertFalse(any('frag_pos' in c for c in got))
 
     def test_compiles_on_both_platforms(self):
         v, _ = dmsh_fetch.fold(FS_POS, BINDINGS)
@@ -506,9 +595,9 @@ class OtherEntryPoints(unittest.TestCase):
 def fixture(out):
     out = pathlib.Path(out); out.mkdir(parents=True, exist_ok=True)
     (out / 'fb_vs.metal').write_text(VS); (out / 'fb_fs.metal').write_text(FS); (out / 'fb_pos.metal').write_text(FS_POS)
-    (out / 'fb_vs_pos.metal').write_text(VS_POS); (out / 'fb_ndc.metal').write_text(FS_NDC)
+    (out / 'fb_vs_pos.metal').write_text(VS_POS); (out / 'fb_ndc.metal').write_text(FS_NDC); (out / 'fb_tiled.metal').write_text(FS_TILED)
     for src, key, name, facts, om in ((FS, FS_KEY, 'v', 'facts.json', False), (FS_POS, POS_KEY, 'vp', 'pos.json', False), (FS_OM, OM_KEY, 'vom', 'om.json', True),
-                                      (FS_NDC, NDC_KEY, 'vn', 'ndc.json', False)):
+                                      (FS_NDC, NDC_KEY, 'vn', 'ndc.json', False), (FS_TILED, TILED_KEY, 'vt', 'tiled.json', False)):
         v, meta = dmsh_fetch.fold(src, BINDINGS if not om else [], om_only_ok=om)
         tile_library(v, out, name)[-1].rename(out / f'{key}_bf.metallib')
         (out / facts).write_text(json.dumps({**({'screen': dmsh_fetch.screen_varyings(VS)} if src is FS else {}),

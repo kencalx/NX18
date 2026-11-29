@@ -78,6 +78,7 @@ static inline void dm_applet_leave_(const char *const *name) { (void)name; dm_ap
 #define DM_APPLET(name) const char *const dm_applet_ __attribute__((cleanup(dm_applet_leave_))) = (name); dm_applet_enter(dm_applet_)
 // Audio pause / resume following the lifecycle (called by the front end on going to background / returning to foreground)
 extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_state): +0 float target fps, +4 movie flag (dm_movie_playing, written by the host at each present: Tears of the Kingdom's step stub caps its first, undecided steps by it), +0x10 float render scale, +0x18 double game seconds stepped; NULL when the build has none
+extern _Atomic(uint32_t *) dm_interval_floor;   // the interval floor's word in the state or switch page (loader.c; patch_nso.py "Interval floor"), which hle_nvn.c interval_floor_tick writes: 1, or 2 while the 30 fps target or a hold is in force; NULL when the main has none
 extern int dm_fps_step_max;   // loader.c: the largest step the frame step stubs give the game (patch_nso.py ctx.step_max; 0 = FSTEP_MAX)
 int dm_movie_playing(void);   // hle_movie.c: a video decoder of the SDK's movie library handed out a picture in the last half second (the frame step then holds 30 fps, or its fastest hold for a movie above 30: dm_movie_fps)
 int dm_movie_fps(void);       // hle_movie.c: the playing movie's pictures a second (0 = none playing, or not known: the movie::Decoder path's, the Switch's 30)

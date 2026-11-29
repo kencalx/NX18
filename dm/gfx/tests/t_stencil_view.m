@@ -1,7 +1,9 @@
 // Stencil-only views of depth-stencil textures (PR #106): Metal allows an X32_Stencil8 view only of a texture with the format-view usage, and its API validation layer aborts the
 // process at the first view of one made without it. Run under MTL_DEBUG_LAYER=1: for both NVN depth-stencil formats (Depth32Float_Stencil8 in Metal), a texture is filled with a
 // per-pixel depth and stencil, read through a stencil-mode view, a texture built in stencil mode and the depth-stencil copy draw, and the copy's destination is read back.
-// Then the copy draw's other format pairs and regions (copy_kinds, ported from S2Arm c5eb1fd7 and 52452def)
+// Then the copy draw's other format pairs and regions (copy_kinds, ported from S2Arm c5eb1fd7 and 52452def).
+// Each stencil-only view with no swizzle of the game's reads the stencil in all four channels on the GPU (Unreal's CustomStencil reads .g; S2Arm 5e8c07f26, DM_NVN_STENCIL_SPLAT),
+// one whose view sets a swizzle reads what that swizzle names, and with DM_NVN_STENCIL_SPLAT=0 every one reads (stencil, 0, 0, 1) as before
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
 void *front_metal_layer(void) { return NULL; }
@@ -117,8 +119,32 @@ static void copy_kinds(void) {
       uint32_t o[D * D]; tex_io(b, 0, 4, MTLBlitOptionNone, 0, o);
       CHECK(!memcmp(o, old, sizeof o), "the destination keeps its content"); }
 }
+// What a shader reads from each texel of an 8x8 stencil-only view (texture2d<uint>::read), all four channels
+static int read_uint4(id<MTLTexture> v, uint32_t out[W * H * 4]) {
+    static id<MTLComputePipelineState> ps;
+    if (!ps) { NSError *e = nil;
+        id<MTLLibrary> lib = t4_lib(@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void k(texture2d<uint, access::read> t [[texture(0)]], device uint4 *o [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { if (g.x < 8 && g.y < 8) o[g.y * 8 + g.x] = t.read(g); }\n", nil, &e);
+        ps = lib ? t4_cps(t4_fn(lib, @"k"), &e) : nil;
+        if (!ps) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 0; } }
+    id<MTLBuffer> b = [g_dev newBufferWithLength:W * H * 16 options:MTLResourceStorageModeShared]; memset(b.contents, 0xee, W * H * 16);
+    T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> e = t4_compute(cb);
+    [e setComputePipelineState:ps]; t4_tex(cb, e, T4_CS, v, 0); t4_buf(cb, e, T4_CS, b, 0, 0);
+    [e dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    t4_end(cb, e); t4_wait(cb);
+    memcpy(out, b.contents, W * H * 16); return 1;
+}
+// Every texel reads (s, a, b, c), each of a, b, c either the stencil (-1) or the value given
+static int reads(id<MTLTexture> v, int g, int b, int a) {
+    uint32_t o[W * H * 4]; if (!v || !read_uint4(v, o)) return 0;
+    int ok = 1;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const uint32_t *p = o + 4 * (x + y * W), s = stencil_at(x, y);
+        ok &= p[0] == s && p[1] == (g < 0 ? s : (uint32_t)g) && p[2] == (b < 0 ? s : (uint32_t)b) && p[3] == (a < 0 ? s : (uint32_t)a); }
+    return ok;
+}
 int main(void) { @autoreleasepool {
     mtl_init();
+    int splat = stencil_splat_on();
     const int formats[] = {NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH32F_STENCIL8};
     for (int i = 0; i < 2; i++) {
         tex_t s = {.magic=MAGIC('T','E','X',0), .serial=99501u + 4 * i};
@@ -150,6 +176,14 @@ int main(void) { @autoreleasepool {
         CHECK(sv.pixelFormat == MTLPixelFormatX32_Stencil8 && sv.parentTexture == base, "a stencil-mode view reads the stencil of the texture's own storage");
         CHECK(bv.pixelFormat == MTLPixelFormatX32_Stencil8 && bv.parentTexture == base, "a texture built in stencil mode reads the stencil of the same storage");
         CHECK(tex_get(s.serial) == base, "the depth-stencil texture is not replaced");
+        // What a shader reads through them: the stencil in every channel (.g included, as Unreal's CustomStencil reads it); (stencil, 0, 0, 1) with DM_NVN_STENCIL_SPLAT=0
+        CHECK(reads(sv, splat ? -1 : 0, splat ? -1 : 0, splat ? -1 : 1), splat ? "a stencil-mode view reads the stencil in all four channels" : "DM_NVN_STENCIL_SPLAT=0: a stencil-mode view reads (stencil, 0, 0, 1)");
+        CHECK(reads(bv, splat ? -1 : 0, splat ? -1 : 0, splat ? -1 : 1), splat ? "so does a texture built in stencil mode" : "DM_NVN_STENCIL_SPLAT=0: so does a texture built in stencil mode");
+        // A view that sets its own swizzle (R, 0, 0, 1 here) reads what it names, the splat or not
+        view_t vs = v; vs.set_swizzle = 1; vs.swz[0] = MTLTextureSwizzleRed; vs.swz[1] = MTLTextureSwizzleZero; vs.swz[2] = MTLTextureSwizzleZero; vs.swz[3] = MTLTextureSwizzleOne;
+        mtl_reg_tex(810 + i, &s, &vs);
+        os_unfair_lock_lock(&g_rmu); id<MTLTexture> swv = tex_by_id(810 + i); os_unfair_lock_unlock(&g_rmu);
+        CHECK(swv.pixelFormat == MTLPixelFormatX32_Stencil8 && reads(swv, 0, 0, 1), "a stencil-mode view with a swizzle of the game's reads what it names");
 
         // The depth-stencil copy draw reads the source's stencil through its own X32_Stencil8 view and writes it with the depth
         // A registered source can already be a view, with nonzero mip and layer offsets: the copy's own views must name the resident root (upstream 81e22cca1, PR #1696)

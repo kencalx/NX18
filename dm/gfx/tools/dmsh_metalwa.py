@@ -90,8 +90,10 @@ def functions(msl):
 def _helper(name): return name.startswith(('spv', 'dm_mwa'))   # SPIRV-Cross's helpers and ours are left as they are
 
 
+# always_inline: with plain inline, metal -O1 left dm_mwa_ballot out of line in 16 large FoliageShader compute shaders of Ocarina of Time (upstream f7f128a42, issue #3405), a call where the
+# rewrite means a ballot in the caller's own control flow
 HELPER3 = """// KK_WORKAROUND_3 (KosmicKrisp lower_ballot): a ballot as simd_or of the lane bit, shifted from the predicate (no select feeding the reduction)
-inline uint4 dm_mwa_ballot(bool value, uint lane)
+static inline __attribute__((always_inline)) uint4 dm_mwa_ballot(bool value, uint lane)
 {
     if (dm_mwa3) return uint4(simd_or(uint(value) << lane), 0u, 0u, 0u);
     simd_vote vote = simd_ballot(value);

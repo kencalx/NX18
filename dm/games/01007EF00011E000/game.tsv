@@ -64,3 +64,15 @@ shader_note	Breath of the Wild shaders
 # held 0.5-0.6 for about 5 min with the GPU time per frame unchanged (10-11 ms, as at 1.0) and no softer picture seen, so +0x14 does not reach the views' size on the
 # device; Breath of the Wild's lever is unmeasured. On again once a run shows the factor cutting the GPU time
 drs_gpu_scale	off
+# Battery Saver's picture trades (patches.py shadow_level3, tex_lodbias; README.md, Game switches): the sun shadow's fourth cascade level at 720 instead of 896 and a texture
+# LOD bias of +0.5. Both are read when the game starts, so a preset changed in game applies at the next start. Balanced and Quality keep the game's own picture
+preset	battery	DM_BOTW_SHADOW=720
+preset	battery	DM_BOTW_TEX_LODBIAS=1
+# Groups of slow-changing small passes to draw every other frame by their call site (Zelda Ghidra study 2026-11-28, P5; pass_alternate_sites, DM_NVN_PASS_ALT_LR): none named yet.
+# The candidates, main offsets of 1.9.0 as their strings place the owners' code: the sky's atmosphere lookup tables main+0x1255848..+0x1259794 (transmittance, irradiance and
+# inscatter bakes; parameters +0x1255848, programs +0x12567bc / +0x125719c, the bake +0x1258890) and its occlusion +0x125b5b0..+0x125babc (skyocl_copy / depthfill / normalize);
+# agl's light maps with the hemisphere to environment passes +0xfa049c..+0xfa32d4 (agllmap +0xfa049c, lightmap_lut +0xfa0904, sphere / cube normals +0xfa10d4, lights into them
+# +0xfa2948). The game binds every render target through six agl / sead wrappers (the slot of nvnCommandBufferSetRenderTargets, GOT main+0x1d6db18, is read only at main+0x11f9c,
+# +0xe9aa60, +0xec2834, +0xec4c28, +0xec4e8c, +0xeca3e0; +0xe9aa48 is a vtable's +0x38 entry that tail-jumps into it), and none of that code calls a wrapper or that vtable entry
+# directly, so the bind's site is a wrapper's and its caller frame may be a helper's: entries need one pass dump with DM_NVN_PASS_LR (a pass's " site ... from ...") showing a
+# frame in the owners' code, then the GPU profile's price. Risk: the sky lookup tables feed exposure and the occlusion the sky's shadowing, so a stale frame may pump or flicker

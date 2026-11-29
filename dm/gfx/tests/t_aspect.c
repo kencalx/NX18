@@ -1,5 +1,5 @@
 // Ultrawide's camera on the graphics side (../nvn/nvn_aspect.h, nvn_mtl.m rp_begin_ex_ and draw_): which target is the final picture, which draws on it are the HUD, and how
-// far they are squeezed. Cases adapted from ComicBit/nxnative eb9a42ba4 / c508572fa (MIT)
+// far they are squeezed; and which passes may run as compute under the camera (nvn_aspect_pcm_ok, pcm_run). Cases adapted from ComicBit/nxnative eb9a42ba4 / c508572fa (MIT)
 #include "../nvn/nvn_aspect.h"
 #include <stdio.h>
 
@@ -61,6 +61,22 @@ int main(void) {
     CHECK("one of another size waits for the next window pass", c.canvas == 13);
     nvn_aspect_canvas_pass(&c, 900, 1, 1280, 1920, 0, 1920, 1080);
     CHECK("which makes it the final picture; narrower than the window: its own middle", c.canvas == 14 && c.w == 1280 && c.h == 720 && NEAR(c.cx, 640));
+
+    // Pass-as-compute under the camera (nvn_aspect_pcm_ok, DM_NVN_PCM_ASPECT): what rp_begin_ex_ learns from and draw_ squeezes on keeps its render pass
+    int big = nvn_aspect_canvas_candidate(1920, 1080, 0, 0, 1), blur = nvn_aspect_canvas_candidate(480, 270, 0, 0, 1), mip = nvn_aspect_canvas_candidate(1920, 1080, 2, 0, 1),
+        rgba8 = nvn_aspect_canvas_candidate(1920, 1080, 0, 0, 0);
+    CHECK("the final picture keeps its render pass: its HUD quads are squeezed in draw_, unchanged", !nvn_aspect_pcm_ok(1, 1, 0, big));
+    CHECK("  so does the final picture whatever its shape (a float picture already learnt)", !nvn_aspect_pcm_ok(1, 1, 0, 0));
+    CHECK("a window texture keeps its render pass: its pass makes the last candidate the final picture", !nvn_aspect_pcm_ok(1, 0, 1, 0));
+    CHECK("a 16:9 picture-sized target keeps its render pass: a later window pass could make it the final picture", big && !nvn_aspect_pcm_ok(1, 0, 0, big));
+    CHECK("the game's own other targets may run as compute: a small blur, a mip level, an RGBA8 target", !blur && !mip && !rgba8 && nvn_aspect_pcm_ok(1, 0, 0, blur) && nvn_aspect_pcm_ok(1, 0, 0, mip) && nvn_aspect_pcm_ok(1, 0, 0, rgba8));
+    CHECK("DM_NVN_PCM_ASPECT=0: none under the camera, as before", !nvn_aspect_pcm_ok(0, 0, 0, 0) && !nvn_aspect_pcm_ok(0, 0, 0, blur));
+    {   // the learning is the same with the allowed passes left out of it: they are no candidates and no window passes, which nvn_aspect_canvas_pass ignores
+        static nvn_aspect_canvas c1, c2;
+        nvn_aspect_canvas_pass(&c1, 20, 0, 0, 0, 1, 1920, 1080); nvn_aspect_canvas_pass(&c1, 21, 0, 0, 0, 0, 480, 270); nvn_aspect_canvas_pass(&c1, 22, 0, 0, 0, 0, 240, 135); nvn_aspect_canvas_pass(&c1, 900, 1, 0, 1920, 0, 1920, 1080);
+        nvn_aspect_canvas_pass(&c2, 20, 0, 0, 0, 1, 1920, 1080); nvn_aspect_canvas_pass(&c2, 900, 1, 0, 1920, 0, 1920, 1080);   // 21 and 22 ran as compute: no pass seen
+        CHECK("the final picture learnt with or without the passes run as compute", c1.canvas == 20 && c2.canvas == 20 && c1.w == c2.w && c1.h == c2.h && NEAR(c1.cx, c2.cx));
+    }
 
     printf("%d checks, %d failed\n", checks, failed);
     return failed != 0;

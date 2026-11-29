@@ -748,6 +748,12 @@ class SplitShaders(Base):
         k2 = self.go(g)
         self.assertEqual((self.splits, k2), (1, k1))   # the key stored after the tables were written: the second run sees the same inputs
 
+    def test_the_package_is_hashed_once_per_split(self):   # package_key reads the whole package (4.25 GB in Pokopia's largest file): once for the check and the returned key
+        g = self.own()
+        for splits in (1, 1):   # a split, then a reuse
+            with mock.patch.object(nsp, 'package_key', wraps=nsp.package_key) as hashed: k = self.go(g)
+            self.assertEqual((self.splits, k, hashed.call_count), (splits, nsp.package_key(self.pkg), 1))
+
     def test_translation_and_profile_metadata_changes_keep_extraction(self):
         g = self.own(); before = self.go(g)
         for name in ('dmsh_build.py', 'dmsh_chain.py', 'pso_offline.py', 'unrelated_reader.py'):

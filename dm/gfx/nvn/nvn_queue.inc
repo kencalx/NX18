@@ -49,6 +49,40 @@ static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
 static _Atomic uint64_t nq_event_polls;   // the replay's 1 ms polls for a mapped event word that ended by their timeout (the threads line, power_line): one host wakeup each
+// DM_NVN_EVWAIT_TRACE (diagnostic, off by default): what the replay's 1 ms polls wait for (docs/reference/frame-rate.md "The replay's 1 ms event polls"). A queue parked on an
+// event word with no GPU write of it queued polls every 1 ms until the word holds the value (mapped_event_wait in nq_worker): Ocarina of Time's time out 224-327 times a second.
+// The game's nvnEventSignal and the GPU's signals publish the word (nq_event_publish) and wake the replay, so a word that times out is written some other way. With the switch on, each
+// timed-out poll counts the words waited on then (by word and queue: nq_evt_timeout), nvnEventInitialize names each word's pool and offset (nq_evt_register), each publish its kind
+// (CPU: nvnEventSignal; GPU: a command buffer's signal), and the queue line's frame writes a line of the words that timed out most since the last (nq_evt_text). All under nq_mu
+static _Atomic int nq_evt=-1;   // 1 on (DM_NVN_EVWAIT_TRACE set, not 0), read at the first event made; a unit test may set it
+static int nq_evt_on(void) {
+    if(atomic_load_explicit(&nq_evt,memory_order_relaxed)<0) { const char *e=getenv("DM_NVN_EVWAIT_TRACE"); int v=e && *e && strcmp(e,"0"); atomic_store_explicit(&nq_evt,v,memory_order_relaxed); if(v) LOG("[nvn] DM_NVN_EVWAIT_TRACE: the replay's timed-out 1 ms event polls are counted by word, its pool and offset, the queue and who last wrote it (a line every 300 frames)"); }
+    return atomic_load_explicit(&nq_evt,memory_order_relaxed);
+}
+static inline int nq_evt_set(void) { return atomic_load_explicit(&nq_evt,memory_order_relaxed)>0; }   // the hooks: on, and no getenv
+enum { NQ_EVT_WORDS=4096, NQ_EVT_WAITS=64 };
+typedef struct { volatile uint32_t *word; const void *pool; uint64_t pool_size; int64_t off; uint64_t cpu, gpu; int last; } nq_evt_word;   // last: 0 no publish seen, 1 CPU, 2 GPU
+typedef struct { volatile uint32_t *word; uint64_t queue, n, seen; uint32_t want; unsigned mode; } nq_evt_wait;   // n: timed-out polls while this queue waited on this word; seen: n at the last line
+static nq_evt_word nq_evt_words[NQ_EVT_WORDS]; static unsigned nq_evt_nwords;
+static nq_evt_wait nq_evt_waits[NQ_EVT_WAITS]; static unsigned nq_evt_nwaits; static uint64_t nq_evt_lost;   // lost: timeouts of waits past the table
+static nq_evt_word *nq_evt_word_of(volatile uint32_t *w,int add) {   // under nq_mu; NULL when absent (add 0) or the table is full
+    unsigned k=(unsigned)(((uintptr_t)w>>2)*0x9e3779b1u)&(NQ_EVT_WORDS-1);
+    for(unsigned i=0;i<NQ_EVT_WORDS;i++,k=(k+1)&(NQ_EVT_WORDS-1)) {
+        if(nq_evt_words[k].word==w) return &nq_evt_words[k];
+        if(!nq_evt_words[k].word) { if(!add || nq_evt_nwords>=NQ_EVT_WORDS*3/4) return NULL; nq_evt_nwords++; nq_evt_words[k].word=w; return &nq_evt_words[k]; }
+    }
+    return NULL;
+}
+// nvnEventInitialize (hle_nvn.c): word is the event's, at off in the pool whose storage is pool (size bytes)
+static void nq_evt_register(volatile uint32_t *word,const void *pool,uint64_t size,int64_t off) {
+    if(nq_evt_on()<=0) return;
+    pthread_mutex_lock(&nq_mu); nq_evt_word *e=nq_evt_word_of(word,1); if(e) { e->pool=pool; e->pool_size=size; e->off=off; } pthread_mutex_unlock(&nq_mu);
+}
+static void nq_evt_publish(volatile uint32_t *word,uint64_t gpu_fence) {   // under nq_mu
+    nq_evt_word *e=nq_evt_word_of(word,1); if(!e) return;
+    if(gpu_fence) { e->gpu++; e->last=2; } else { e->cpu++; e->last=1; }
+}
+static void nq_evt_timeout(void);   // after the queues (nq_queue): every queue parked on a word, counted
 // The last GPU write of each event word not yet landed: its submission's fence, and for a WRITE signal the value it leaves (exact). A wait the queued value satisfies needs no
 // completion: its continuation is encoded after the writer's on the one ordered Metal queue, as the next submission of one NVN queue is, and memory the writer's completion lands
 // on the CPU (reports, render-target readbacks) is that same in-flight case. An ADD's result depends on the writes landing before it, so such a wait still waits for them
@@ -193,6 +227,7 @@ void nvn_queue_gpu_progress(void) {
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
+    if(nq_evt_set()) nq_evt_publish(word,gpu_fence);   // DM_NVN_EVWAIT_TRACE: who wrote it (the switch is read when the first event is made, nq_evt_register)
     if(mode==1) atomic_fetch_add_explicit((_Atomic uint32_t *)word,value,memory_order_release);
     else atomic_store_explicit((_Atomic uint32_t *)word,value,memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
@@ -202,6 +237,7 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
         if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? gpu_fence>=n->event_predecessor : nq_event_pending(word)<=mtl_completed_fence()) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) { n->event=NULL; n->wait_fence=gpu_fence; }
     }
     pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    dm_evpoll_publish(word);   // a guest thread's poll of this word sleeping (hle_thread.c, DM_NVN_EVPOLL_WAKE): woken now, not at its timer
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
@@ -338,6 +374,40 @@ static void nq_spare_give(nq_node *n) {
     if(n->bytes && n->capacity<=NQ_SPARE_MAX && nq_nspare<cap && (cap<=NQ_SPARES || nq_spare_bytes+n->capacity<=NQ_SPARE_BYTES)) {
         nq_spare[nq_nspare].bytes=n->bytes; nq_spare[nq_nspare].capacity=n->capacity; nq_nspare++; nq_spare_bytes+=n->capacity; n->bytes=NULL; n->capacity=0; nq_spare_stat(); }
 }
+static void nq_evt_timeout(void) {   // under nq_mu: a 1 ms poll timed out; each queue parked on an event word counts it
+    for(nq_queue *q=nq_queues;q;q=q->next) {
+        nq_node *n=q->first ? q->first->first : NULL;
+        if(!n || n->kind!=NQ_EVENT || !n->waiting || !n->event) continue;
+        nq_evt_wait *w=NULL;
+        for(unsigned i=0;i<nq_evt_nwaits && !w;i++) if(nq_evt_waits[i].word==n->event && nq_evt_waits[i].queue==q->serial) w=&nq_evt_waits[i];
+        if(!w && nq_evt_nwaits<NQ_EVT_WAITS) { w=&nq_evt_waits[nq_evt_nwaits++]; w->word=n->event; w->queue=q->serial; }
+        if(!w) { nq_evt_lost++; continue; }
+        w->n++; w->want=n->value; w->mode=n->mode;
+    }
+}
+// The trace line's text (no lock held): the words that timed out most since the last line, at most 4, each with its pool and offset, its queue, the value waited for and the word's
+// value now, a GPU write of it queued or not, and its publishes since the start by kind; frames: the frames since the last line. 0 when none timed out since
+static size_t nq_evt_text(char *out,size_t cap,uint64_t frames) {
+    nq_evt_wait top[4]; unsigned nt=0; uint64_t tot=0, lost;
+    pthread_mutex_lock(&nq_mu);
+    for(unsigned i=0;i<nq_evt_nwaits;i++) { nq_evt_wait *w=&nq_evt_waits[i]; uint64_t d=w->n-w->seen; if(!d) continue; tot+=d;
+        unsigned k=nt<4 ? nt++ : 4; while(k>0 && top[k-1].n-top[k-1].seen<d) { if(k<4) top[k]=top[k-1]; k--; } if(k<4) top[k]=*w;
+        w->seen=w->n; }
+    lost=nq_evt_lost; nq_evt_lost=0;
+    char by[4][320]; double nf=frames?(double)frames:1;
+    for(unsigned i=0;i<nt;i++) { const nq_evt_word *e=nq_evt_word_of(top[i].word,0); uint32_t now=atomic_load_explicit((_Atomic uint32_t *)top[i].word,memory_order_acquire);
+        int queued=nq_event_pending(top[i].word)>mtl_completed_fence();
+        char where[64]; if(e && e->pool) snprintf(where,sizeof where,"pool %p+%#llx (of %#llx bytes)",e->pool,(unsigned long long)e->off,(unsigned long long)e->pool_size); else snprintf(where,sizeof where,"word %p (no event made it)",(void *)top[i].word);
+        snprintf(by[i],sizeof by[i],"%s on queue %llu waits for %s %#x, now %#x, %.1f a frame, %s; published by the CPU %llu, the GPU %llu%s",where,(unsigned long long)top[i].queue,top[i].mode==0?"==":">=",top[i].want,now,
+                 (top[i].n-top[i].seen)/nf,queued?"a GPU write queued":"no GPU write queued",(unsigned long long)(e?e->cpu:0),(unsigned long long)(e?e->gpu:0),
+                 !e || !e->last ? " (never: a plain store into the pool, or a GPU memory write such as a report or a copy)" : e->last==1 ? " (last: nvnEventSignal)" : " (last: a GPU signal)"); }
+    pthread_mutex_unlock(&nq_mu);
+    if(!tot && !lost) return 0;
+    size_t o=(size_t)snprintf(out,cap,"%.1f timed-out 1 ms polls a frame on %u word%s",tot/nf,nt,nt==1?"":"s");
+    for(unsigned i=0;i<nt && o<cap;i++) o+=(size_t)snprintf(out+o,cap-o,"%s%s",i?"; ":": ",by[i]);
+    if(lost && o<cap) o+=(size_t)snprintf(out+o,cap-o,"; %llu more past the table",(unsigned long long)lost);
+    return o<cap?o:cap-1;
+}
 // When the queue line is due: the first time the replay's frame passes a multiple of 300 after the last line, given the frames since it (0 when not due); the first frame seen only sets the
 // baseline. frame is the frame of the last replayed job, and it goes back whenever jobs of two queues interleave (a job of frame 599 on one queue waiting on a frame-600 job of another), so a
 // frame at or below the last line's is ignored: compared by its multiple of 300 alone, such a frame wrote a line of zeros over a wrapped frame count and moved the baseline back, and the next
@@ -362,6 +432,7 @@ static void nq_report(uint64_t frame,uint64_t frames) {
     LOG("[nvn] queue up to frame %llu, per frame: nodes %.1f (%.1f from the free list), receipts %.1f (%.1f from the free list), command nodes without a spare copy %.1f%s; GPU event writes %.1f, their bookkeeping %.3f ms; event words in flight %u, at most %u%s%s",
         frame,(v[0]-p[0])/nf,(v[1]-p[1])/nf,(v[2]-p[2])/nf,(v[3]-p[3])/nf,(v[4]-p[4])/nf,sp,(v[5]-p[5])/nf,(v[6]-p[6])/1e6/nf,inflight,peak,ly,bk);
     memcpy(p,v,sizeof p);
+    if(nq_evt_set()) { char t[1400]; if(nq_evt_text(t,sizeof t,frames)) LOG("[nvn] event wait timeouts up to frame %llu (DM_NVN_EVWAIT_TRACE): %s",frame,t); }
 }
 // The replay's time-constraint policy (nvn_rt.h; profile key replay_rt, DM_REPLAY_RT): ticked once a frame before the node's work, outside its cost scope
 static uint64_t nq_oldest(void) { uint64_t o=UINT64_MAX; for(nq_queue *q=nq_queues;q;q=q->next) if(q->first && q->first->seq<o) o=q->first->seq; return o; }   // under nq_mu
@@ -414,7 +485,7 @@ static void *nq_worker(void *unused) {
             if(q) break;
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
-            if(mapped_event_wait) { struct timespec tick={0,1000000}; if(pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick)==ETIMEDOUT) atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed); }
+            if(mapped_event_wait) { struct timespec tick={0,1000000}; if(pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick)==ETIMEDOUT) { atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed); if(nq_evt_set()) nq_evt_timeout(); } }
             else pthread_cond_wait(&nq_cv,&nq_mu);
         }
         j->first=n->next; if(!j->first) j->last=NULL;
@@ -675,6 +746,12 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
     pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q);
     if(p->tail) nq_set_sync(s,p->tail); else { nq_sync_drop(s); s->fenced=1; s->fence=p->physical; }
     pthread_mutex_unlock(&nq_mu);
+}
+// The GPU fence a queue receipt's sync (fenced 3) stands for once the replay has published it, else 0 (hle_nvn.c sync_wait_plain: a zero-timeout poll's fence, DM_NVN_SYNCPOLL_WAKE)
+uint64_t nvn_sync_published_fence(const sync_t *s) {
+    uint64_t fence=0; pthread_mutex_lock(&nq_mu);
+    if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(r->published) fence=r->fence; }
+    pthread_mutex_unlock(&nq_mu); return fence;
 }
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
     uint64_t start=now_ns(),fence=0; int blk=0; pthread_mutex_lock(&nq_mu);

@@ -11,19 +11,18 @@ struct ScriptResult: Sendable, Equatable {
 
 enum ScriptRunner {
     /// Runs `executable arguments…`, calling `onEvent` for every event line of stdout (on a background thread, in order). Lines that are not events are ignored.
-    /// `background`: the build runs at background priority (taskpolicy -b), for builds while a game plays on the Mac (beam-design §4.2, Build QoS)
+    /// `background`: the build runs at background priority (PRIO_DARWIN_BG, set by Beam as it starts: BuildPriority.started), for builds while a game plays on the Mac
+    /// (beam-design §4.2, Build QoS); so does any script started while a game plays (BuildPriority.gamePlaying: an identify, say)
     /// `onStart`: the script's process ID once it runs (Beam lowers a running build's priority while a game plays: BuildPriority)
     static func run(_ executable: URL, _ arguments: [String], environment: [String: String]? = nil, directory: URL? = nil, background: Bool = false,
                     onStart: (@Sendable (Int32) -> Void)? = nil, onEvent: @escaping @Sendable (BuildEvent) -> Void) async throws -> ScriptResult {
         let p = Process()
-        if background {
-            p.executableURL = URL(fileURLWithPath: "/usr/sbin/taskpolicy"); p.arguments = ["-b", executable.path] + arguments
-        } else {
-            p.executableURL = executable; p.arguments = arguments
-        }
+        p.executableURL = executable; p.arguments = arguments
         p.environment = Self.scriptEnvironment(environment ?? ProcessInfo.processInfo.environment)
         if let directory { p.currentDirectoryURL = directory }
-        p.qualityOfService = background ? .background : .utility
+        // Not taskpolicy -b nor a background QoS for a build started while a game plays: the script would set either on itself, and Beam could not lift it when the game
+        // ends (a process's own darwin background is not the one setpriority from another process clears), so such a build stayed throttled to its end
+        p.qualityOfService = .utility
         let out = Pipe(), err = Pipe()
         p.standardOutput = out; p.standardError = err; p.standardInput = FileHandle.nullDevice
         let box = ProcessBox(p)
@@ -43,9 +42,10 @@ enum ScriptRunner {
         do {
             exitCode = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (c: CheckedContinuation<Int32, any Error>) in
-                    p.terminationHandler = { c.resume(returning: $0.terminationStatus) }
+                    p.terminationHandler = { BuildPriority.running.remove($0.processIdentifier); c.resume(returning: $0.terminationStatus) }
                     do {   // a Cancel that came before this point is kept by the box: the script then never starts
-                        if try box.start() { onStart?(p.processIdentifier) } else { p.terminationHandler = nil; c.resume(throwing: CancellationError()) }
+                        if try box.start() { BuildPriority.started(p.processIdentifier, background: background); onStart?(p.processIdentifier) }
+                        else { p.terminationHandler = nil; c.resume(throwing: CancellationError()) }
                     } catch { p.terminationHandler = nil; c.resume(throwing: error) }
                 }
             } onCancel: { box.terminate() }
@@ -114,27 +114,62 @@ final class LockedValue<T: Sendable>: @unchecked Sendable {
     func set(_ n: T) { lock.withLock { v = n } }
 }
 
-/// A build's place on the Mac's cores: background priority (PRIO_DARWIN_BG) while a game plays from Beam, so the game keeps the performance cores and clocks (beam-design §3.5)
+/// A build's place on the Mac's cores: background priority (PRIO_DARWIN_BG) while a game plays from Beam, so the game keeps the performance cores and clocks (beam-design §3.5).
+/// The build scripts and the install tools alike (Tool.run: xcodebuild's signing, codesign, ditto, devicectl; code check 2026-11-28 #31): each process Beam starts for them is
+/// in `running` while it runs, and one started while a game plays starts at background priority
 enum BuildPriority {
-    /// The script and every process under it (its tools: the shader compilers do the work); tools it starts later inherit the setting from the script
-    static func set(pid: Int32, background: Bool) {
-        for t in [pid] + descendants(of: pid) {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/taskpolicy")
-            p.arguments = [background ? "-b" : "-B", "-p", String(t)]
-            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-            if (try? p.run()) != nil { p.waitUntilExit() }
+    /// A game plays from Beam (Library.play): a script or tool started now starts at background priority
+    static let gamePlaying = LockedValue(false)
+    /// The scripts' and tools' processes while they run
+    static let running = PidSet()
+
+    private static let order = NSLock()   // started and follow one at a time: whichever runs last reads gamePlaying last, so a game that ends as a tool starts leaves it normal
+    /// A process Beam just started (before it can start tools of its own: they inherit the setting): kept in `running`, at background priority when asked or while a game plays
+    static func started(_ pid: Int32, background: Bool = false) {
+        order.withLock {
+            running.insert(pid)
+            if background || gamePlaying.get() { set(pid: pid, background: true) }
         }
+    }
+    /// Every running script and tool (and `also`) to the priority gamePlaying asks for now
+    static func follow(also: [Int32] = []) {
+        order.withLock {
+            let background = gamePlaying.get()
+            for pid in Set(running.all + also) { set(pid: pid, background: background) }
+        }
+    }
+    /// The process and every process under it (a script's tools: the shader compilers do the work); tools it starts later inherit the setting. In this process
+    /// (setpriority, as taskpolicy -b / -B -p does, and proc_listchildpids): no pgrep or taskpolicy run per process, about 20 ms each, before a game could start (#32)
+    static func set(pid: Int32, background: Bool) {
+        for t in [pid] + descendants(of: pid) { _ = setpriority(PRIO_DARWIN_PROCESS, id_t(t), background ? PRIO_DARWIN_BG : 0) }
     }
     static func descendants(of pid: Int32) -> [Int32] {
         var out: [Int32] = [], todo = [pid]
         while let next = todo.popLast(), out.count < 4096 {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); p.arguments = ["-P", String(next)]
-            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { continue }
-            let kids = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").compactMap { Int32($0) }
-            p.waitUntilExit()
+            let kids = children(of: next)
             out += kids; todo += kids
         }
         return out
     }
+    /// A process's children now (none for one that is gone)
+    static func children(of pid: Int32) -> [Int32] {
+        var room = 64
+        while true {
+            var buf = [pid_t](repeating: 0, count: room)
+            let n = Int(proc_listchildpids(pid, &buf, Int32(room * MemoryLayout<pid_t>.size)))
+            if n <= 0 { return [] }
+            if n < room || room >= 4096 { return Array(buf.prefix(min(n, room))) }
+            room *= 2   // filled: there may be more
+        }
+    }
+}
+
+/// Process IDs, for BuildPriority.running. A process can end before Beam records it (its termination handler runs first): that removal is kept, and the late insert
+/// then adds nothing, so no ended process's ID stays behind for another process to take
+final class PidSet: @unchecked Sendable {
+    private var pids: Set<Int32> = [], ended: Set<Int32> = []
+    private let lock = NSLock()
+    func insert(_ p: Int32) { lock.withLock { if ended.remove(p) == nil { pids.insert(p) } } }
+    func remove(_ p: Int32) { lock.withLock { if pids.remove(p) == nil { ended.insert(p) } } }
+    var all: [Int32] { lock.withLock { Array(pids) } }
 }

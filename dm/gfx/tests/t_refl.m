@@ -181,6 +181,13 @@ int main(void) { @autoreleasepool {
         check("fetch calls: eighth output's colour", 7, r.fo_color[7]);
         NSDictionary *nine = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[], @"outputs": [outs arrayByAddingObject:@{@"color": @0, @"type": @"float4"}]}};
         check("fetch calls: a ninth output is refused", 1, nvn_refl_from_json(nine, &r, err, sizeof err) != 0);
+        // a tiled-barrier call (upstream NXNative c52ab2d0f): its bit, no interpolated output (0xfe), beside a plain one
+        NSDictionary *tiled = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @1, @"varying_locn": @3}, @{@"fc": @1, @"tex_reg": @5, @"tiled": @1}], @"outputs": outs}};
+        check("fetch calls: a tiled call converts", 0, nvn_refl_from_json(tiled, &r, err, sizeof err));
+        check("fetch calls: tiled bit", 2, r.fc_tiled);
+        check("fetch calls: tiled call has no interpolated output", 0xfe, r.fc->fc_locn[1]);
+        check("fetch calls: tiled call's slot", 5, r.fc->fc_reg[1]);
+        check("fetch calls: tiled call is not projective", 0, r.fc_proj | r.fc_fpos);
         NSDictionary *vpos = @{@"route": @"B", @"stage": @"vs", @"bindings": @[], @"raster": @{@"pos_attr": @-1, @"screen": @[@1], @"screen_pos": @[@0, @5]}};
         check("vertex: screen_pos converts", 0, nvn_refl_from_json(vpos, &r, err, sizeof err));
         check("vertex: screen_pos bits", 0x21, r.scr_pos);

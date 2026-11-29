@@ -44,6 +44,7 @@ iPhone: no IPA was built, and the touch layout is untested.
   `pso_pairs.tsv` and `shader_facts.tsv` hold only their headers.
 - `pso_manifest.tsv` covers boot, the opening movie, the title screen and a new
   game into the first Velvet Room scene.
+- **Upstream's seed rows (2026-11-28, second check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 2 rows (0 `S`, 2 `R`, 0 `C`) of upstream NXNative's list at `53b6e312f` that it lacked (every row of upstream's list it lacked, not only the new ones: the owner confirmed owning the game on 2026-11-28; upstream's seed commits for it since `1a54371cf`: `53b6e312f`; inbox captures and recordings from upstream's players, not recorded on NX 18's devices), below its rows; the list is now 46 rows. Every row checks clean against this shader map; 5 of upstream's rows are refused by that check and left out (`--drop-invalid`), nearly all naming keys this map lacks (other game versions). 23 more have the key of a row the list already holds and are not repeated. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
 - With no shader pair the app had no pipeline archive made offline. Since X1.0
   it gets one of [layout bases](../../../docs/reference/shaders.md#pipelines-with-a-vertex-layout-compiled-at-a-fresh-installs-prepare-step) alone: the list's 23 `R` rows give 9
   bases (`applegpu_g19p`, 2.4 s on an M4 Max); 5 rows share a base and 9 are left to

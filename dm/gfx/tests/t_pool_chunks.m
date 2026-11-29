@@ -103,6 +103,45 @@ int main(void) { @autoreleasepool {
         uint64_t r[2]; memcpy(r, map + (size_t)entry * DMSH_GMEM_MAP_ENTRY, sizeof r);
         CHECK("the entry holds the whole chunk", r[0] <= chunk << DMSH_GMEM_HINT_SHIFT && r[1] >= (chunk + 1) << DMSH_GMEM_HINT_SHIFT);
     }
+    // DM_NVN_GMEM_SPLIT (upstream 8d2f6b576): a pool under 2 MiB alone in its chunk gets the chunk's hint, a chunk two pools meet gets none, and a pool across a 4 GiB boundary is two
+    // entries with a span each (the register cache's). A pool entry made up for the last, over the lone pool's buffer: the table is only read here, never by a GPU
+    {
+        uint8_t *reg = mmap(NULL, 8 * MB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (reg == MAP_FAILED) abort();
+        uintptr_t a2 = ((uintptr_t)reg + (2 * MB - 1)) & ~(uintptr_t)(2 * MB - 1);
+        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024), *sh0 = (uint8_t *)(a2 + 2 * MB), *sh1 = (uint8_t *)(a2 + 2 * MB + 256 * 1024);
+        mtl_pool_add(lone, 64 * 1024); mtl_pool_add(sh0, 64 * 1024); mtl_pool_add(sh1, 64 * 1024);
+        mtl_pool_addressed(lone, 64 * 1024); mtl_pool_addressed(sh0, 64 * 1024); mtl_pool_addressed(sh1, 64 * 1024);
+        uint64_t s_lo = 0x3fffff0000ull, s_hi = 0x4000010000ull;   // 64 KiB below a 4 GiB boundary, 64 KiB above
+        mtl_pool_addressed((void *)(uintptr_t)s_lo, s_hi - s_lo);
+        pthread_mutex_lock(&g_mu);
+        if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "test"); }
+        int li = pool_peek((uint64_t)(uintptr_t)lone);
+        g_pools[g_npool] = g_pools[li]; g_pools[g_npool].lo = (uintptr_t)s_lo; g_pools[g_npool].hi = (uintptr_t)s_hi; g_pools[g_npool].base = (uintptr_t)s_lo; g_pools[g_npool].key = (void *)(uintptr_t)s_lo;
+        int s_idx = g_npool++; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
+        pthread_mutex_unlock(&g_mu);
+        mtl_sub_begin();
+        const uint8_t *map = (const uint8_t *)gmem_map().contents;
+        uint64_t c_lone = (uint64_t)(uintptr_t)lone >> DMSH_GMEM_HINT_SHIFT;
+        uint32_t h_lone; memcpy(&h_lone, map + (c_lone % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_lone);
+        unsigned e_lone = h_lone % DMSH_GMEM_MAP_ENTRIES;
+        uint64_t r_lone[2]; memcpy(r_lone, map + (size_t)e_lone * DMSH_GMEM_MAP_ENTRY, sizeof r_lone);
+        CHECK("a pool under 2 MiB alone in its chunk has the chunk's hint", e_lone && h_lone / DMSH_GMEM_MAP_ENTRIES == c_lone && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
+        uint64_t c_sh = (uint64_t)(uintptr_t)sh0 >> DMSH_GMEM_HINT_SHIFT;
+        uint32_t h_sh; memcpy(&h_sh, map + (c_sh % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_sh);
+        CHECK("a chunk two pools meet has no hint", !(h_sh && h_sh / DMSH_GMEM_MAP_ENTRIES == c_sh));
+        int split_lo = 0, split_hi = 0;
+        for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
+            uint64_t r[2]; uint32_t sp; memcpy(r, map + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof r); memcpy(&sp, map + (size_t)k * DMSH_GMEM_MAP_ENTRY + 28, sizeof sp);
+            if (r[0] == s_lo && r[1] == 0x4000000000ull && sp == 0x10000u) split_lo = 1;
+            if (r[0] == 0x4000000000ull && r[1] == s_hi && sp == 0x10000u) split_hi = 1;
+        }
+        CHECK("a pool across a 4 GiB boundary is two entries, each with its span", split_lo && split_hi);
+        finish();
+        pthread_mutex_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); pthread_mutex_unlock(&g_mu);
+        mtl_pool_del(lone); mtl_pool_del(sh0); mtl_pool_del(sh1); mtl_drain();
+        munmap(reg, 8 * MB);
+    }
     // A texture a shader read is made, and goes into the table via copy-on-write (a new buffer; the one draws already encoded read keeps its entry, 1b507ef2c), and the budget does not apply. One nobody read is not made: its entry is its stand-in (pool_stand; the
     // dummy with DM_NVN_POOL_STANDIN=0). A render target no pass has written stays the dummy
     {

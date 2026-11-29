@@ -13,7 +13,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             InstMovR op = context.GetOp<InstMovR>();
 
-            context.Copy(GetDest(op.Dest), GetSrcReg(context, op.SrcA));
+            Operand src = GetSrcReg(context, op.SrcA);
+
+            // nxnative: bits 39..42 are the quad lanes MOV writes (nvdisasm: MOV Rd, Ra, 0x1 / 0x2 / 0x4 / 0x8): a lane whose bit is clear keeps Rd. Bayonetta 3's and
+            // Final Fantasy Resonance's quad code (102 shaders, with SAM / RAM) moves one lane at a time; upstream wrote every lane. Game code sets other masks only as 0xf
+            if (op.QuadMask != 0xf && op.Dest != RegisterConsts.RegisterZeroIndex)
+            {
+                Operand lane = context.BitwiseAnd(EmitLoadSubgroupLaneId(context), Const(3));
+                Operand write = context.ICompareNotEqual(context.BitwiseAnd(context.ShiftRightU32(Const(op.QuadMask), lane), Const(1)), Const(0));
+
+                src = context.ConditionalSelect(write, src, GetSrcReg(context, op.Dest));
+            }
+
+            context.Copy(GetDest(op.Dest), src);
         }
 
         public static void MovI(EmitterContext context)

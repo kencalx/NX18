@@ -68,9 +68,9 @@ static int state_reports, state_holds;
 void dm_state_report(int domain, const char *label) { if (domain != 1 || !label) return; state_reports++; state_holds += strstr(label, "hold") != NULL; }
 // The log lines (stderr, hle_bigstack.c dm_log) between log_start and log_end, echoed when it ends; count: the lines that contain s
 static char log_buf[1 << 16]; static FILE *log_f; static int log_fd = -1;
-static void log_start(void) { fflush(stderr); log_f = tmpfile(); log_fd = dup(2); dup2(fileno(log_f), 2); }
+static void log_start(void) { fflush(stderr); log_f = tmpfile(); log_fd = dup(2); if (!log_f || log_fd < 0) abort(); dup2(fileno(log_f), 2); }
 static const char *log_end(void) {
-    fflush(stderr); dup2(log_fd, 2); close(log_fd); rewind(log_f);
+    fflush(stderr); if (log_fd < 0) abort(); dup2(log_fd, 2); close(log_fd); log_fd = -1; if (fseek(log_f, 0, SEEK_SET)) abort();
     size_t n = fread(log_buf, 1, sizeof log_buf - 1, log_f); log_buf[n] = 0; fclose(log_f); fputs(log_buf, stderr);
     return log_buf;
 }
@@ -205,7 +205,45 @@ static int first_present_case(void) {
     return failed != 0;
 }
 
+// An interval floor (T_THERMAL_FLOOR=1; patch_nso.py "Interval floor", hle_nvn.c interval_floor_tick): a main without a frame step or a limiter the host writes, whose game picks its
+// own interval and whose controller's minimum the host raises through the floor's word. At a 60 fps target (or 0: the game's own, up to 60) the main is paced for the hold
+// (engine_hold_applies): heat, and Low Power Mode where the setting is on, write 2 and 30 calm seconds 1 again; the present cap stays the game's own interval (nvn_game_fps 60: no host
+// cap). At a 30 fps target (T_THERMAL_FLOOR_TARGET=30) the word is 2 from the first present and nothing holds; DM_INTERVAL_FLOOR=0 leaves it 0 (the game's own minimum)
+static uint32_t floor_word;
+_Atomic(uint32_t *) dm_interval_floor;
+static int floor_cases(void) {
+    setenv("T_THERMAL_NO_ENGINE", "1", 1); dm_fps_state = NULL; atomic_store(&dm_interval_floor, &floor_word);
+    const char *te = getenv("T_THERMAL_FLOOR_TARGET"), *off = getenv("DM_INTERVAL_FLOOR"), *lp_env = getenv("DM_LOW_POWER_CAP");
+    if (te) setenv("DM_FPS_TARGET", te, 1);
+    int t30 = te && !strcmp(te, "30"), lp_enabled = lp_env && !strcmp(lp_env, "1"), on = !(off && !strcmp(off, "0"));
+    dm_low_power_cap_set(lp_enabled); low_power(0);
+    uint64_t pr = 0;
+    log_start(); at(1000, 0); nvn_engine_hold_tick(++pr); const char *lg = log_end();
+    if (!on) {
+        CHECK("DM_INTERVAL_FLOOR=0: the word stays 0", floor_word == 0 && count(lg, "interval floor off (DM_INTERVAL_FLOOR=0)") == 1);
+        at(1001, 3); nvn_engine_hold_tick(++pr); at(1002, 3); nvn_engine_hold_tick(++pr);
+        CHECK("  heat holds nothing", floor_word == 0 && !nvn_fps_hold_why());
+        printf("== %d checks, %d failed ==\n", checks, failed); return failed != 0;
+    }
+    CHECK(t30 ? "floor at a 30 fps target: 2 from the first present" : "floor while calm: 1, the game's own choice", floor_word == (t30 ? 2u : 1u) && count(lg, "[nvn] interval floor") == 1);
+    CHECK("  no host present cap: the game's own interval", nvn_game_fps() == 60);
+    at(1031, 2); nvn_engine_hold_tick(++pr);
+    CHECK(t30 ? "  heat changes nothing at 30" : "heat: the floor goes to 2", floor_word == 2);
+    if (!t30) CHECK("  and the hold says why", nvn_fps_hold_why() && !strcmp(nvn_fps_hold_why(), "thermal state serious"));
+    at(1032, 1); nvn_engine_hold_tick(++pr); at(1061, 1); nvn_engine_hold_tick(++pr);
+    CHECK("  29 calm seconds keep it", floor_word == 2);
+    at(1062, 1); nvn_engine_hold_tick(++pr);
+    CHECK(t30 ? "  30 calm seconds: still 2 at the 30 fps target" : "  30 calm seconds: 1 again", floor_word == (t30 ? 2u : 1u));
+    low_power(1); at(1063, 0); nvn_engine_hold_tick(++pr);
+    CHECK(lp_enabled || t30 ? "Low Power Mode (setting on, or the 30 fps target): 2" : "Low Power Mode, setting off: 1", floor_word == (lp_enabled || t30 ? 2u : 1u));
+    low_power(0); at(1065, 0); nvn_engine_hold_tick(++pr); at(1095, 0); nvn_engine_hold_tick(++pr);
+    CHECK("  and back after 30 s of calm", floor_word == (t30 ? 2u : 1u));
+    printf("== %d checks, %d failed ==\n", checks, failed);
+    return failed != 0;
+}
+
 int main(void) {
+    { const char *e = getenv("T_THERMAL_FLOOR"); if (e && !strcmp(e, "1")) { setenv("DM_FPS_TARGET", "60", 1); return floor_cases(); } }
     setenv("DM_FPS_TARGET", "60", 1);   // whatever the profile's fps_target: the engine limiter's cases below need a 60 fps target
     target(60);
     if (ladder_on()) {

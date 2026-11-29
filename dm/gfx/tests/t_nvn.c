@@ -15,6 +15,16 @@ void nvn_present_config(int hz, int display_mode);
 #include <unistd.h>
 #include <sys/wait.h>
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   // the host's clock (hle_os.c: Mach absolute time), which Metal's timestamps are on
+// A fake guest stack (6g): while set, the big-stack entry (hle_bigstack.c) takes a call made on it as a game thread's and switches to the host stack, as on the device
+static uintptr_t g_guest_lo, g_guest_hi;
+int dm_guest_as_contains(uintptr_t a) { return a >= g_guest_lo && a < g_guest_hi; }   // over t_host_stubs.c's weak one (no guest address space)
+// call_on(x0, x1, top, fn): fn(x0, x1) with sp = top; call_on_site is the return address the call leaves, the "game's call site"
+void call_on(uint64_t a, uint64_t b, uintptr_t top, const void *fn);
+extern const char call_on_site[];
+__asm__(".text\n.p2align 2\n.globl _call_on\n_call_on:\n"
+        "    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n    mov sp, x2\n    blr x3\n"
+        ".globl _call_on_site\n_call_on_site:\n"
+        "    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret\n");
 
 static int g_fail, g_n;
 #define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); g_n++;                 \
@@ -2281,6 +2291,14 @@ int main(void) {
         EXPECT("2,000 interval changes counted", 2000, (int)(atomic_load(&g_itv_changes) - n0));
         EXPECT("... written for the first 8 and each power of two", want, lines);
         EXPECT("... which is 20 lines at most", 1, lines <= 20);
+        {   // a game thread's call on its own stack goes through the big-stack entry (nvn_big_entry): the change names the game's call site, not the entry's return
+            static uint8_t gst[65536] __attribute__((aligned(16)));
+            g_guest_lo = (uintptr_t)gst; g_guest_hi = (uintptr_t)gst + sizeof gst; g_itv_ra = 0;
+            call_on((uint64_t)(uintptr_t)&w2, 2, g_guest_hi, proc("nvnWindowSetPresentInterval"));
+            g_guest_lo = g_guest_hi = 0;
+            EXPECT("present interval: caller through the big-stack entry", 1, g_itv_ra == (uint64_t)(uintptr_t)call_on_site);
+            P(nvnWindowSetPresentInterval)(&w2, 1);
+        }
     }
 
     // 6f. Present thread: when the drawable stays unavailable for a long time (the present thread stalls 200 ms each time), the present call still returns immediately;
@@ -2313,17 +2331,31 @@ int main(void) {
         EXPECT("builder: active defaults to the swap chain", 3, ((get_b)proc("nvnWindowBuilderGetNumActiveTextures"))(&wb4));
         ((set_b)proc("nvnWindowBuilderSetNumActiveTextures"))(&wb4, 2);
         EXPECT("builder: 2 active", 2, ((get_b)proc("nvnWindowBuilderGetNumActiveTextures"))(&wb4));
+        atomic_store(&g_wa_log, 1);   // DM_NVN_WIN_ACTIVE_LOG on for this block: changes and the presents at each count
+        uint64_t wa_c0 = atomic_load(&g_wa_changes), wa2 = atomic_load(&g_wa_at[2]), wa3 = atomic_load(&g_wa_at[3]);
         P(nvnWindowInitialize)(&w4, &wb4);
         EXPECT("window: 2 active", 2, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
         int ix, seq = 0;
         for (int k = 0; k < 4; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); seq = seq * 10 + ix; P(nvnQueuePresentTexture)(&q, &w4, ix); }
         EXPECT("2 of 3 active: textures 0 1 0 1", 101, seq);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);   // the same count: no change
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
         int seen = 0;
         for (int k = 0; k < 3; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix); }
         EXPECT("3 active again: every texture handed out", 7, seen);
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 4);
         EXPECT("4 of 3 (out of range): all stay active", 3, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
+        EXPECT("DM_NVN_WIN_ACTIVE_LOG: one change (2 -> 3; 2 again and 4 of 3 are none)", 1, atomic_load(&g_wa_changes) - wa_c0);
+        EXPECT("DM_NVN_WIN_ACTIVE_LOG: 4 presents at 2, 3 at 3", 43, (atomic_load(&g_wa_at[2]) - wa2) * 10 + atomic_load(&g_wa_at[3]) - wa3);
+        {   // a game thread's call on its own stack goes through the big-stack entry (nvn_big_entry): the change line names the game's call site, not the entry's return
+            static uint8_t gst[65536] __attribute__((aligned(16)));
+            g_guest_lo = (uintptr_t)gst; g_guest_hi = (uintptr_t)gst + sizeof gst; g_wa_ra = 0;
+            call_on((uint64_t)(uintptr_t)&w4, 2, g_guest_hi, proc("nvnWindowSetNumActiveTextures"));
+            g_guest_lo = g_guest_hi = 0;
+            EXPECT("DM_NVN_WIN_ACTIVE_LOG: caller through the big-stack entry", 1, g_wa_ra == (uint64_t)(uintptr_t)call_on_site);
+            EXPECT("  that call made 3 -> 2 active", 2, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
+        }
+        atomic_store(&g_wa_log, 0);
         mtl_present_flush();
     }
 

@@ -50,6 +50,14 @@ enum { DM_AA_OFF, DM_AA_RAN, DM_AA_FORMAT, DM_AA_FAILED };
 int mtl_present_fx_why(void);
 int mtl_present_sharp_why(void);
 int mtl_present_aa_why(void);
+// Frame generation's status for the in-game menu's Frame generation row (nvn_framegen.inc mtl_framegen_why, any thread; front_setting.h front_setting_framegen_why has the words):
+// DM_FG_NONE while it did not start this run; DM_FG_REPEAT off with DM_PRESENT_REPEAT=1 from an env file (a profile's present repeat runs with it); DM_FG_WORKING when it generated for most frames of the last
+// second; else why not, from the reason that held for most of them: the game not at its 30 fps cap (at 60, or another rate), heat, Low Power Mode, the Battery Saver preset,
+// menus and movies (the game's own, which draw no upscale), no depth or motion from the game, a screen mode other than 60 Hz, a frame rate uneven at 30, no MetalFX frame
+// interpolator, or getting ready (its first second, the interpolator being made, a history reset)
+enum { DM_FG_NONE, DM_FG_REPEAT, DM_FG_WORKING, DM_FG_AT_60, DM_FG_NOT_30, DM_FG_HEAT, DM_FG_LOW_POWER, DM_FG_BATTERY, DM_FG_MENUS, DM_FG_NO_MOTION, DM_FG_SCREEN, DM_FG_UNEVEN,
+       DM_FG_UNSUPPORTED, DM_FG_STARTING };
+int mtl_framegen_why(void);
 // DM_POWER_DETAIL (hle_nvn.c): whether the power detail line is on (unless =0); front_ios.m turns battery monitoring on only then
 int dm_power_detail_on(void);
 // Progress screen of the first-start prepare step (nvn_mtl.m warm_prepare: "Preparing shaders" while the pipelines of the prewarm lists are built before the game's first frame):

@@ -245,9 +245,8 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         let pump = Task { @MainActor in for await e in stream.stream { job.apply(e); self.updateDock() } }
         let result: ScriptResult?
         var cancelled = false
-        let playingNow = playing != nil
-        do {
-            result = try await ScriptRunner.run(py, req.arguments(script: checkout.script), directory: checkout.folder, background: playingNow,
+        do {   // at background priority while a game plays from Beam (BuildPriority.gamePlaying)
+            result = try await ScriptRunner.run(py, req.arguments(script: checkout.script), directory: checkout.folder,
                                                 onStart: { pid in Task { @MainActor in job.pid = pid } }) { stream.continuation.yield($0) }
         } catch is CancellationError { result = nil; cancelled = true   // cancelled before the script started: it never ran
         } catch { result = nil; job.messages.append(SayEvent(msg: "[RED] \(error.localizedDescription)")) }
@@ -281,14 +280,22 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         if games[gi].modsChanged == true, let tid = games[gi].identity?.titleId {   // the first start with a changed mod: the Mac save copied first
             backUpMacSave(titleID: tid); games[gi].modsChanged = nil; save()
         }
+        BuildPriority.gamePlaying.set(true)   // a build or install tool started from now on starts at background priority
         let builds = jobs.values.compactMap(\.pid)
         Task {
-            for pid in builds { await Task.detached { BuildPriority.set(pid: pid, background: true) }.value }   // the game keeps the performance cores
             let end: GameEnd
-            // The Beam dashes' sweep once the game's process runs, so it never holds the start back (LaunchSweep.swift); gone when the game ends or fails to start
-            do { end = try await GamePlayer.play(app, onStart: { _ in Task { @MainActor in LaunchSweep.begin() } }) } catch { end = .other(-1); lastError = "The game could not be started: \(error.localizedDescription)" }
+            // The game first. Once its process runs: the Beam dashes' sweep (LaunchSweep.swift; gone when the game ends or fails to start), and the builds and install tools
+            // already running move to background priority, so the game keeps the performance cores and its start never waits for them (code check 2026-11-28 #32)
+            do {
+                end = try await GamePlayer.play(app, onStart: { _ in
+                    Task { @MainActor in LaunchSweep.begin() }
+                    Task.detached(priority: .utility) { BuildPriority.follow(also: builds) }
+                })
+            } catch { end = .other(-1); lastError = "The game could not be started: \(error.localizedDescription)" }
             playing = nil; LaunchSweep.end()
-            for pid in jobs.values.compactMap(\.pid) { await Task.detached { BuildPriority.set(pid: pid, background: false) }.value }
+            BuildPriority.gamePlaying.set(false)
+            let now = jobs.values.compactMap(\.pid)
+            await Task.detached(priority: .utility) { BuildPriority.follow(also: now) }.value
             if let m = end.message { lastEnd = (id, m) }
         }
     }

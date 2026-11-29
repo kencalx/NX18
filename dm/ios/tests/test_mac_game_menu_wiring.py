@@ -60,7 +60,7 @@ class MacGameMenu(unittest.TestCase):
     def test_live_rows_are_mac_rows(self):
         live = body(self.front, 'bool dm_setting_live(const char *env, const char *value) {')
         envs = re.findall(r'!strcmp\(env, "(DM_\w+)"\)', live)
-        self.assertEqual(sorted(envs), sorted(['DM_OPMODE', 'DM_PRESENT_UPSCALE', 'DM_PRESENT_SHARPEN', 'DM_POST_AA', 'DM_RUMBLE', 'DM_FULLSCREEN']))
+        self.assertEqual(sorted(envs), sorted(['DM_OPMODE', 'DM_PRESENT_UPSCALE', 'DM_PRESENT_SHARPEN', 'DM_POST_AA', 'DM_RUMBLE', 'DM_FULLSCREEN', 'DM_FRAMEGEN']))   # Frame generation: nvn_framegen.inc reads it once a second
         rows = mac_rows()
         for e in envs:
             self.assertIn(e, rows, f'{e}: the Mac has a settings row for it')

@@ -76,10 +76,46 @@ PR #2957, by seedds with Josh Haines, made from a legally owned and acquired cop
 | `modules main subsdk0 sdk` | `game.tsv` | the Switch 1 program has no `subsdk0` |
 | `romfs_marker System/RegionLangMask.txt` | `game.tsv` | a file in Program 1's stub and merged RomFS layouts. The packer checks the marker in that program's image |
 
+| `fps_target 60`, `interval_floor ec47e6f8…:0x1bbf54:29402e88` | `game.tsv` | Battery Saver's 30 fps and the heat / Low Power Mode hold reach the game through its own interval controller ([Frame rate: the interval floor](#frame-rate-the-interval-floor)) |
+
 No game-specific executable cuts and no `patches.py`: the rewriter rewrites `main`, `subsdk0` and
 `sdk` (`ec47e6f8846d2a7b6892e2682845c725`, `3fddebac0ad5c3f9e018dcadca9e55ed`,
-`31945f745022d0232d2562252641b3d3`), and the heap check found no address regions to handle. No
-`pad_layout`, so the virtual gamepad starts in the 2D layout.
+`31945f745022d0232d2562252641b3d3`), and the heap check found no address regions to handle. Its one
+change of the game's code is the profile's interval floor (below). No `pad_layout`, so the virtual
+gamepad starts in the 2D layout.
+
+### Frame rate: the interval floor
+
+- **What the game does:** `sead::GameFrameworkNx`'s interval controller (`main+0x1bbee0`, 0x2ac
+  bytes, called only from `main+0x1bb9cc`) picks the present interval each frame from its CPU time
+  (`floor(offset + cpu_s × 60) + 1`), clamped to the `[min, max]` pair the `ldp w8, w11, [x20]` at
+  `main+0x1bbf54` loads (word `29402e88`), with hysteresis, and the game steps 60 / fps a frame (its
+  step float `main+0x3aac460`, written at `main+0x1bb9f0`). The host has nothing to cap: no frame
+  step, no engine limit it can write, and a present cap alone would play the game in slow motion.
+  So before this change Battery Saver's 30 fps, the heat hold and Low Power Mode at 30 fps held
+  nothing here (`engine_hold_applies` was false; Ghidra study 2026-11-28, E1).
+- **The change:** the profile's `interval_floor` row has the rewriter keep that `ldp` and raise the
+  minimum to a word the host writes in the main's switch page (state +0xf8; x16 / x17 only, the
+  flags kept; the function never reads x16 or x17): 2 at the 30 fps target (Battery Saver's Frame
+  rate) and while the heat or Low Power Mode hold is in force, 1 otherwise. The game then runs its
+  own 30 fps path, speed and all; its present interval stays its own. `fps_target 60` is the Frame
+  rate row's default, so the row and the Low Power Mode row are offered. The VRR controller
+  (`main+0x22718b0`) is not covered; the host answers VRR unsupported, so it never runs.
+- **Switch:** `DM_INTERVAL_FLOOR=0` (also from `Documents/env.txt`) leaves the word at 0 and the
+  game's own range, the off side of an A/B. Efficiency only, no picture change: halves the CPU and
+  GPU frames while held (an estimate of 35-45% less SoC power then, not measured).
+- **Checked:** `main+0x1bbf54`'s word and the function's registers by disassembly of main.elf
+  (radare2, 2026-11-28); the real 1.2.1 main rewritten with the row: `main.fixups.tsv` has
+  `SWITCH_STATE_OFF` and `INTERVAL_FLOOR 0xf8` and no `FPS_STATE_OFF`, `main.cuts.tsv` lists
+  `0x1bbf54 882e4029 … interval floor: …`, and the stub after the `ldp` is the seven words
+  [`test_switch_page.py`](../../tools/tests/test_switch_page.py) runs natively. Not run on a device.
+- **Phone check** (Battery Saver, then Balanced with Low Power Mode on): the log has
+  `[nvn] interval floor 2 vsyncs at present 1 (… 30 fps target): the hold is not needed` in Battery
+  Saver, and in Balanced `[nvn] interval floor 1 vsync at present 1 (… target 60): the hold raises
+  it to 2 while heat or Low Power Mode lasts`, then `[nvn] interval floor's hold 60 → 30 fps at
+  present … (Low Power Mode)` once Low Power Mode is on (with the setting on). Vitals shows 30 fps
+  while held and 60 after; Mario runs and jumps at normal speed at 30 (no slow motion), and menus
+  and the opening movie play at the right speed.
 
 ## Files
 
@@ -108,8 +144,45 @@ No game-specific executable cuts and no `patches.py`: the rewriter rewrites `mai
   provisional profile) booted into the game at about 57 fps, with the silhouette faults above.
 - Open on NX 18: a build from this registered profile (`render_cond on`) with the silhouettes right,
   60 fps in play, Bellabel Park, save and reload, power and heat on the iPhone.
+- **Graphics scale and operation mode (2026-11-28, read from 1.2.1's `main`; not measured).** The
+  host already answers both calls, each with its switch: `oe::GetCurrentGraphicsScale` from
+  `DM_GFX_SCALE` (0, 1 or 2; unset, 0 on the Mac and on the iPhone and iPad 1 docked, 0 handheld:
+  [The graphics scale does not follow the operation mode](../../../docs/reference/services.md#the-graphics-scale-does-not-follow-the-operation-mode))
+  and `oe::GetOperationMode` from `DM_OPMODE` (the Console mode setting). The game's system-state
+  object (constructor `main+0xb4adb0`, kept at `main+0x3b9c488`) holds the operation mode,
+  performance mode, focus and graphics scale at +0x20, +0x24, +0x28 and +0x2c (the scale's call at
+  `main+0xb4adec`, word `947efdc9`), and `main+0xb4b290` turns on the operation mode and graphics
+  scale notifications (`main+0xb4b2a8`, `main+0xb4b2c0`). Its notification poll
+  (`main+0x1bb790`, 0x1b4 bytes) asks again only on notification 30 (operation mode, `main+0x1bb91c`,
+  `94a53975`) or 300 (graphics scale, `main+0x1bb934`, `94a53af7`). On its first pass it writes two
+  bytes of gsys's system (`[[main+0x3b74d80]+0xd8]`): +0x546 = handheld (the operation mode is not 1;
+  `main+0x1bb860`, `39151909`) and +0x549 = the tier, 0, 1 or 2 (`main+0x1bb894`, `39152548`; any
+  other answer gives 0). Later passes write each byte again only after its own notification (flag
+  bits 0x1 and 0x100 of +0x30): notification 30 rewrites +0x546 alone, 300 rewrites +0x549 alone.
+  The host never posts notification 300, so the game keeps the tier it took at start: a Console mode
+  change in play changes the handheld byte, but not the tier, even on the iPhone and iPad with no
+  switch, where the host's own answer follows the operation mode.
+  - Who reads the two bytes is not found. The byte reads at those offsets that the 2026-11-28 Ghidra
+    study took for the model calculation (`main+0x219794` and `main+0x21b254`, and the +0x546 reads
+    in the same two functions) read a stack record that `main+0x2170c0` fills for a pair of objects,
+    not gsys's system, and no read of the system through +0xd8 reaches +0x540 to +0x54f. So what
+    tiers 1 and 2 change (target sizes, LOD, draw counts), and what they save, is unknown.
+  - No preset sets the tier. The owner's rule: a tier goes into Balanced (1) or Battery Saver (2) only
+    if a measurement shows it holds 60 with a real saving. No Mac run was made for this note: the
+    owner's build folder has only iOS shaders (a Mac run needs a Mac shader build of the 37,306 keys),
+    the smoke route stops before a course, and the Mac was loaded far past its 16 cores.
+  - Phone check (the current install already has both switches): in one course, play a minute with
+    no switch, a minute with `DM_GFX_SCALE=2`, then a minute with `DM_GFX_SCALE=1`, restarting the
+    game after each change. Compare Vitals' fps and GPU time, and look for a smaller or softer
+    picture or fewer details; the log's first `graphics scale: tier N (DM_GFX_SCALE=N)` line confirms
+    each run. If a tier holds 60 with a clearly lower GPU time, it can go into that preset
+    (`DM_GFX_SCALE` is not yet a switch presets may set, `PRESET_ENV` in `dm/games/settings.py`).
 
 ## Found on this game
+
+- [A game that picks its own present interval: an interval floor](../../../docs/reference/frame-rate.md#a-game-that-picks-its-own-present-interval-an-interval-floor):
+  Battery Saver's 30 fps and the heat / Low Power Mode hold reached nothing here until the profile's
+  `interval_floor` raised the controller's minimum (2026-11-28).
 
 - Blocking inside `nvnWindowAcquireTexture` inflates a game's measured CPU frame time (upstream
   `c17a54984`): `sead::GameFrameworkNx` (`main+0x1bba10`, interval controller `main+0x1bbee0`,
@@ -117,3 +190,5 @@ No game-specific executable cuts and no `patches.py`: the rewriter rewrites `mai
   measures its CPU frame time before calling `nvnSyncWait(acquire_sync, -1)`, while a presentation
   thread (`main+0xc5900`) submits and presents in parallel. A vsync wait inside the acquire counts
   as CPU time, so the game never steps back from interval 2 (30 fps) to 1 (60 fps).
+- [How many window textures a game keeps active as it runs](../../../docs/reference/frame-rate.md#how-many-window-textures-a-game-keeps-active-as-it-runs): it sets 2 of its 3; `DM_NVN_WIN_ACTIVE_LOG=1` shows whether that ever changes. Not run yet.
+- [Which game code makes a thread's yields and short sleeps](../../../docs/reference/threads.md#which-game-code-makes-a-threads-yields-and-short-sleeps): `DM_YIELD_SITES=1` says whether the calc barriers' yields and 20 µs sleeps (driver `main+0xc3c30`) carry the main or calc thread's counts. Not run yet.

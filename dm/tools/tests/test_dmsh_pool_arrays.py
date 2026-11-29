@@ -54,10 +54,30 @@ class PoolArrays(unittest.TestCase):
         use = 'fragment main0_out main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]])\n{\n    float4 c = d.fp_t_cb0_40000000[i].sample(s, u);%s\n}\n'
         out = NS['pool_arrays'](pool + use % '')
         self.assertIn('[[early_fragment_tests]] fragment main0_out main0(', out)   # the mark is its only store
-        for keeps_late in (' discard_fragment();', ' out.gl_FragDepth [[depth(any)]];', ' d.img.write(c, p);', ' atomic_fetch_add_explicit(q, 1u, memory_order_relaxed);', '\n    device uint* q [[id(9)]];'):
+        for keeps_late in (' discard_fragment();', ' out.gl_FragDepth [[depth(any)]];', ' d.img.write(c, p);', ' atomic_fetch_add_explicit(q, 1u, memory_order_relaxed);', '\n    device uint* q [[id(9)]];',
+                           ' d.img.atomic_fetch_add(p, 1u);', ' uint4 o = d.img.atomic_exchange(p, 2u);'):   # texture atomics (MSL 3.1) are stores too (upstream NXNative 1a54371cf)
             self.assertNotIn('early_fragment_tests', NS['pool_arrays'](pool + use % keeps_late))
+        self.assertIn('early_fragment_tests', NS['pool_arrays'](pool + use % ' float4 r = d.img.read(p);'), 'an image read is no store')   # negative control of the atomic rule
         twice = NS['pool_arrays'](pool + '[[early_fragment_tests]] ' + use % '')
         self.assertEqual(twice.count('early_fragment_tests'), 1)
+
+    def test_early_variant_past_the_generic_accessor(self):   # dmsh_reflect.pool_early_variant (upstream NXNative 1a54371cf): the accessor alone keeps main0 late
+        pool = 'struct spvDescriptorSetBuffer0\n{\n    array<texture2d<float>, 1048576> fp_t_cb0_40000000 [[id(0)]];\n};\n'
+        unsafe = ('template<typename T, size_t Num>\nstruct spvUnsafeArray\n{\n    T elements[Num ? Num : 1];\n\n    thread T& operator [] (size_t pos) thread\n    {\n        return elements[pos];\n    }\n'
+                  '    constexpr const thread T& operator [] (size_t pos) const thread\n    {\n        return elements[pos];\n    }\n\n    device T& operator [] (size_t pos) device\n    {\n        return elements[pos];\n    }\n'
+                  '    constexpr const device T& operator [] (size_t pos) const device\n    {\n        return elements[pos];\n    }\n};\n\n')
+        use = 'fragment main0_out main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]]%s)\n{\n    spvUnsafeArray<float, 4> t;\n    float4 c = d.fp_t_cb0_40000000[i].sample(s, u);%s\n}\n'
+        out = NS['pool_arrays'](unsafe + pool + use % ('', ''))
+        self.assertNotIn('early_fragment_tests', out)   # pool_arrays' own rule still reads the accessor as a device declaration: main0 is unchanged
+        self.assertTrue(NS['pool_early_variant'](out))
+        self.assertTrue(NS['pool_early_variant'](NS['pool_arrays'](unsafe + pool + use % (', const device float4* r [[buffer(2)]]', ''))), 'a const device argument is no store')
+        for param, body, why in (('', ' discard_fragment();', 'a discard'), ('', ' out.gl_FragDepth [[depth(any)]];', 'a depth output'), ('', ' d.img.write(c, p);', 'an image store'),
+                                 ('', ' atomic_fetch_add_explicit(q, 1u, memory_order_relaxed);', 'an atomic'), ('', ' d.img.atomic_fetch_add(p, 1u);', 'a texture atomic'),
+                                 (', device float4* r [[buffer(2)]]', '', 'a writable device argument'), ('', ' out.m [[sample_mask]];', 'a coverage output')):
+            self.assertFalse(NS['pool_early_variant'](NS['pool_arrays'](unsafe + pool + use % (param, body))), why)
+        self.assertFalse(NS['pool_early_variant'](NS['pool_arrays'](pool + use % ('', ''))), 'no accessor: pool_arrays gave main0 its early tests already')
+        self.assertFalse(NS['pool_early_variant'](unsafe + use % ('', '')), 'nothing marked: no pool read to track')
+        self.assertFalse(NS['pool_early_variant'](unsafe.replace('device T& operator [] (size_t pos) device', 'device T& operator [] (size_t pos) device ') + use % ('', '')))
 
     def test_slot_arrays_stay(self):
         src = MSL.replace('1048576', '32').replace('4096', '32')

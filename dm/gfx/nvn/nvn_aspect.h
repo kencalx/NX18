@@ -96,3 +96,9 @@ static inline void nvn_aspect_canvas_pass(nvn_aspect_canvas *c, uint64_t ser, in
     c->last = ser; c->last_w = w; c->last_h = h;
     if (c->canvas && w == c->w && h == c->h) c->canvas = ser;
 }
+
+// Pass-as-compute under the camera (nvn_mtl.m pcm_run, DM_NVN_PCM_ASPECT): a one-draw pass that runs as a compute dispatch opens no render pass, so neither the learning of the
+// final picture (nvn_aspect_canvas_pass, in rp_begin_ex_) nor the HUD squeeze (draw_, on the final picture) sees it. It may run as compute only on a target that plays no part in
+// either: not the final picture, not a window texture, not a candidate for the final picture (nvn_aspect_canvas_candidate: what a later window pass could make the final picture).
+// The game's own other targets (blur, luminance and mip ladders, small or not 16:9, mip levels, with depth) can. mode 0: none under the camera, as before (every pass declined)
+static inline int nvn_aspect_pcm_ok(int mode, int is_canvas, int is_win, int candidate) { return mode && !is_canvas && !is_win && !candidate; }

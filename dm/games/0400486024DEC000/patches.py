@@ -9,6 +9,8 @@ from nso_asm import ADRP, B
 # steps by; the frame's own time never enters it, so a frame that takes two vsyncs at rate 60 plays at half speed. The stub gives the ratio the host's step instead: step × base / 60
 # (the division's value when the host keeps frames 60 / rate vsyncs), and counts the vsyncs stepped. Until the host has decided a step, and at fps_target 0, the division runs.
 # s0 and x16 / x17 are free there (s0 is written again on every path before it is read; the function uses neither x16 nor x17); s1 keeps the base rate.
+# x21 is right for both fields (main.elf, 2026-11-28): x21 = [[x0+0xa8]+0x20], loaded at +0x24, and the loads ldr s0,[x21,#0x2c8] (+0xb8) and ldrb w8,[x21,#0x24f] (+0xc0) set up
+# the division; x19 holds x0 itself, whose flag word +0xd38 the ldclr just before the site (+0xdc) clears. The Zelda Ghidra study's note that the site uses x19 took that ldclr for them
 # Lichii (a GPL emulator; only the fact was taken) found the division (its notes: main+0x6E6CC4, 60 / [x21+0x2C8])
 def frame_step(ctx):
     here, emit, fs_site, fs_put, FS_STATE_OFF, base = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state, ctx.base
@@ -115,7 +117,44 @@ def water_substeps(ctx):
     ctx.put(water_site, [B(water_site, start)], 'water surface: substeps = round(base x frame ratio), at least 1 when positive, instead of base x the ratio truncated (frozen ripples under a ratio of 1)')
 
 
-STUBS = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': water_substeps}   # v131072 main
+# Present without waiting for the GPU (DM_OOT_PRESENT_NOWAIT, an A/B experiment, off by default; Zelda Ghidra study 2026-11-28, E9). The Presentation Thread's present (main+0x5702c0,
+# 0x29c bytes, v131072) reads a gate byte of the framework object (ldrb w8,[x19,#0x228] at main+0x570478). At 1 it polls the frame's GPU event: nvnEventGetValue at main+0x57049c,
+# then SleepThread(1 ms) at main+0x57051c and the value again until the GPU is done (the loop main+0x570500..+0x570538); only then does it present (the virtual call at main+0x5704b4)
+# and signal the main thread's next frame (SignalEvent, main+0x5704dc). With the switch the stub reads the byte as 0, so the present goes ahead at once and the next frame's draw
+# overlaps the GPU's work on this one: one more frame in flight (a frame more input latency), and a picture fault if the game reuses per-frame data the GPU still reads (the code
+# that guards that reuse was not found). State +0x2a0 (u32, a game switch the stub declares with ctx.env: the loader writes DM_OOT_PRESENT_NOWAIT there, 0 or 1, 0 by default): 0 runs the original load. x16 / x17 are free
+# there: the function never reads them (bl / blr calls are all that follow). The site is a branch target (main+0x570450, +0x570460): both land on the stub's branch
+nowait_site, nowait_back, nowait_state = 0x570478, 0x57047c, 0x2a0
+nowait_context = ((0x570474, 0x39032109),    # strb w9,[x8,#0xc8]
+                  (nowait_site, 0x3948a268),  # ldrb w8,[x19,#0x228]   the site: the gate byte
+                  (nowait_back, 0x7100051f),  # cmp w8,#1
+                  (0x570480, 0x54000141),     # b.ne main+0x5704a8     no poll: to the present
+                  (0x57049c, 0xd63f0100),     # blr x8                 nvnEventGetValue (GOT main+0x4c8e9f8)
+                  (0x57051c, 0x94db4a31))     # bl SleepThread         the 1 ms poll
+nowait_stub = (0xb942a211,   # ldr w17,[x16,#0x2a0]   DM_OOT_PRESENT_NOWAIT (0 = the game's gate)
+               0x34000071,   # cbz w17,orig (+3)
+               0x52800008)   # mov w8,#0              the gate read as 0: present at once
+
+
+def present_nowait(ctx):
+    # No state page (the frame step was not placed: a rewrite without DM_GAME, or its frame-ratio function not matched): the experiment is left out with a red line, and the rest of
+    # the rewrite (the water stub, the spin gates) goes on as before it existed; with no switch declared the loader writes nothing at +0x2a0
+    if not getattr(ctx, 'state', 0):
+        print('[RED] present without the GPU wait (DM_OOT_PRESENT_NOWAIT): no frame step state page in this main (its frame-ratio function was not placed); left out'); return
+    for at, w in nowait_context: ctx.site(at, struct.pack('<I', w).hex())
+    getattr(ctx, 'env', lambda *a: None)('DM_OOT_PRESENT_NOWAIT', nowait_state, 0, 1, 1)   # the loader's ENV row (patch_nso.py ctx.env): 0 or 1, 0 by default
+    start = ctx.here(); ctx.emit(ADRP(16, start, ctx.state))
+    for w in nowait_stub: ctx.emit(w)
+    ctx.emit(B(ctx.here(), nowait_back))
+    ctx.emit(0x3948a268); ctx.emit(B(ctx.here(), nowait_back))   # orig: ldrb w8,[x19,#0x228]; back
+    ctx.put(nowait_site, [B(nowait_site, start)], 'Presentation Thread: its GPU-completion gate read as 0 with state +0x2a0 (DM_OOT_PRESENT_NOWAIT), so it presents without polling the frame\'s GPU event; 0 = the game\'s gate')
+
+
+def v131072_stubs(ctx):
+    water_substeps(ctx); present_nowait(ctx)
+
+
+STUBS = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': v131072_stubs}   # v131072 main
 
 
 BINDING = [
@@ -125,6 +164,10 @@ BINDING = [
     {'what': 'water surface substeps rounded from base × frame ratio instead of truncated (the water simulation dispatcher)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's water dispatcher at a fixed site in the v131072 main, ported from MacNativeGames c13d32f2; it only matters at a fractional frame ratio or above 60 fps",
      'kept': 'one site in a build that may not be updated (v131072), eight words asserted around it; convert with the frame step when a new build appears'},
+    {'what': 'present without waiting for the GPU: the Presentation Thread\'s GPU-completion gate read as 0 (an A/B experiment, DM_OOT_PRESENT_NOWAIT, off by default)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the game's present function at a fixed site in the v131072 main (Zelda Ghidra study 2026-11-28, E9); a fingerprint of the present function would carry it to another build",
+     'kept': 'an experiment on a build that may not be updated (v131072), six words asserted around the site; convert if it is ever turned on by default',
+     'checked': 'v131072 main: the gate load, the poll loop, the SleepThread call and the free x16 / x17 read by disassembly of main.elf (radare2, 2026-11-28); the rewrite of the real main writes the site'},
     {'what': 'dynamic resolution: full size, or a climb on the load measured at each level under the host\'s GPU headroom floor', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the game's own dynamic-resolution level function and update, found by their functions' fingerprints on any build that keeps both; switchable (DM_DYNAMIC_RESOLUTION)",
      'checked': 'v131072 main: one function with each fingerprint (the level function a leaf, x2..x11 / x16 / x17 / s0..s2 free), its callers, the update and the controller fields read by disassembly, the fields read in play (2026-11-08); the climb run natively against a model of the update and in play to full size (2026-11-09); the floor clamp run natively on a Mac (dm/gfx/tests t_drs_gpu, 2026-11-21)'},

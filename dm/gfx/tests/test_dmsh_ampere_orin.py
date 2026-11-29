@@ -39,7 +39,6 @@ import dmsh_chain  # noqa: E402
 # Ops that still differ from the GPU beyond PLATFORM: name -> why. A fix takes its ops out of here.
 KNOWN = {
     # results that differ
-    'i2f_s32_rz': 'I2FP.F32.S32.RZ rounds to nearest (PR #1800 has the fix)',
     'fmax_nan': 'FMNMX.NAN: a NaN operand gives the other operand, not NaN (PR #1800 has the fix)', 'fmin_nan': '(as fmax_nan)',
     # NX 18: upstream 50bdfe879's signed-zero min/max not taken (four or five more ALU operations on every f32/f16 min or max, for a zero sign rarely seen)
     'fmax': 'FMNMX: Ampere orders -0 below +0 (max(+0, -0) is +0); Metal returns either (upstream 50bdfe879, not taken)', 'hmax2': '(as fmax, HMNMX2)',
@@ -95,6 +94,7 @@ def load_fixture():
     doc['ops'].extend(hfma_rounding_cases(doc['ops']))
     doc['ops'].extend(directed_rounding_boundaries(doc['ops']))
     doc['ops'].extend(i2f64_boundaries(doc['ops']))
+    doc['ops'].extend(i2fp_boundaries(doc['ops']))
     doc['ops'].extend(f2fp_boundaries(doc['ops']))
     doc['ops'].extend(idp_constant_buffer_cases(doc['ops']))
     doc['ops'].extend(vabsdiff_cases(doc['ops']))
@@ -334,6 +334,40 @@ def i2f64_boundaries(ops):
             struct.pack_into('<QQ', program, offset, lo, modifiers)
             yield dict(template, name=f'i2f_{kind}_boundary_{suffix}', program=bytes(program), cases=len(rows),
                        rows_in=inputs, rows_gpu=[[row[mode + 1]] for row in rows], exact_bits=True,
+                       oracle='synthetic integer-to-binary32 contract', derived_from=template['name'])
+
+
+def int_to_f32(n, mode):
+    """n (a Python int) as binary32 bits, rounded by mode: 0 RN (ties to even), 1 RM, 2 RP, 3 RZ. Exact: the rounding is done on the integer itself"""
+    if n == 0:
+        return 0
+    m = abs(n)
+    shift = max(0, m.bit_length() - 24)
+    q, r = divmod(m, 1 << shift)
+    half = 1 << shift >> 1
+    if mode == 0:
+        q += r > half or (r == half and shift and q & 1)
+    elif r and mode == (1 if n < 0 else 2):
+        q += 1
+    return struct.unpack('<I', struct.pack('<f', float(q << shift) * (-1 if n < 0 else 1)))[0]
+
+
+def i2fp_boundaries(ops):
+    """I2FP.F32.S32 / .U32 (0x245) in each rounding mode (78..79) on the values where they differ, from the Orin's I2FP programs with the mode and sign bits set: exact binary32
+    results computed from the integer (int_to_f32), not a recording. i2f_s32_rz is the Orin's own RZ recording; RM and RP of a 32-bit integer the CUDA compiler writes as I2F (0x306)"""
+    templates = {o['name']: o for o in ops if o['name'] in ('i2f_s32_rn', 'i2f_u32_rn')}
+    edges = [0, 1, 2, 3, 0x7f, (1 << 24) - 1, 1 << 24, (1 << 24) + 1, (1 << 24) + 2, (1 << 24) + 3, (1 << 25) - 1, (1 << 25) + 1, (1 << 25) + 2, (1 << 25) + 3, (1 << 25) + 6,
+             0x01234567, 0x12345678, 0x7fffff80, 0x7fffff7f, 0x7fffffc0, 0x7fffffbf, 0x7fffffff]
+    signed = [n for e in edges for n in (e, -e)] + [-(1 << 31), -(1 << 31) + 1, -(1 << 31) + 0x80, -(1 << 31) + 0x7f]
+    unsigned = edges + [0x80000000, 0x80000001, 0x800000ff, 0x80000100, 0x80000180, 0xffffff00, 0xffffff7f, 0xffffff80, 0xffffff81, 0xfffffffe, 0xffffffff, 0xdeadbeef]
+    for kind, values in (('s32', signed), ('u32', unsigned)):
+        template = templates[f'i2f_{kind}_rn']
+        ((offset, lo, hi),) = [(i * 16, lo, hi) for i, (lo, hi) in enumerate(struct.iter_unpack('<QQ', template['program'])) if lo & 0xfff == 0x245]
+        for mode, suffix in enumerate(('rn', 'rm', 'rp', 'rz')):
+            program = bytearray(template['program'])
+            struct.pack_into('<QQ', program, offset, lo, hi & ~(3 << 14) | mode << 14)
+            yield dict(template, name=f'i2fp_{kind}_boundary_{suffix}', program=bytes(program), cases=len(values),
+                       rows_in=[[n & 0xffffffff] for n in values], rows_gpu=[[int_to_f32(n, mode)] for n in values], exact_bits=True,
                        oracle='synthetic integer-to-binary32 contract', derived_from=template['name'])
 
 

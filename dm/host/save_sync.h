@@ -57,7 +57,8 @@ uint64_t ss_passes(void);                       // the sender's passes (each clo
 // pull = a pull of the cloud's save did not finish (<save>.pull): what is in place may be half the cloud's, so conflict is 0; the start's mount puts this device's save back first
 // conflict = both changed since the last sync (or this device has never synced with this cloud file and both have a save; a base kept for another folder's file counts for
 // nothing, as at the mount): the case the front end shows both saves for and answers with
-// DM_SAVE_SYNC_CHOICE=local:<chash> (local:none with no cloud save) or cloud:<chash>, both naming the cloud's save the player chose against; with no conflict it passes `ask`, and with cloud=-1 `offline` (the mount does not wait again).
+// DM_SAVE_SYNC_CHOICE=local:<chash> (local:none with no cloud save) or cloud:<chash>, both naming the cloud's save the player chose against; with no conflict it passes `ask`, and with cloud=-1 (or the player's Play Without It) `offline`: the mount does not wait for the cloud, and nothing is sent this start
+// (no sender; save_sync_flush and save_sync_after_exit return 0, not in step); the next start that asks compares the two.
 // `save` is the committed save folder (DM_SAVE), `title` the title ID, `folder` the cloud folder as DM_SAVE_SYNC would name it (NULL: DM_SAVE_SYNC itself), and
 // `wait_ms` how long the cloud's file may take to come (<= 0: as long as the mount waits). Blocks that long at most: call it off the main thread.
 // 0 on success, -1 when the arguments do not fit or this device's save cannot be read

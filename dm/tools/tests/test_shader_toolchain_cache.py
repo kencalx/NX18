@@ -132,7 +132,8 @@ class ShaderCache(unittest.TestCase):
             for d, extensions in ((mac, ('.metal', '.json')), (ios, ('.metallib', '.json'))):
                 for ext in extensions:
                     p = d / ('key' + suffix + ext)
-                    p.write_text(json.dumps({'chain': 'test-chain', 'stage': 'gs'}, indent=1) if ext == '.json' else suffix + ext)
+                    if ext == '.json': self.ns['atomic_json'](str(p), {'chain': 'test-chain', 'stage': 'gs'})   # as the build writes it: a hit gives the same bytes as a build
+                    else: p.write_text(suffix + ext)
                     expected[p] = p.read_bytes()
         self.ns['publish_cache']('key', 'digest', 'rule', 'source')
         for p in expected: p.unlink()
@@ -142,6 +143,11 @@ class ShaderCache(unittest.TestCase):
         # A later dual-target run needs the missing Mac libraries, rather than accepting analysis files as a Mac hit.
         self.ns['TARGETS'] = {'mac', 'ios'}
         self.assertFalse(self.ns['restore_cache']('key', 'digest'))
+
+    def test_reflection_json_is_written_compact(self):   # it ships in the app: no indentation or spaces (a fifth of its size)
+        p = Path(self.ns['out']) / 'key_b.json'
+        self.ns['atomic_json'](str(p), {'chain': 'test-chain', 'stage': 'cs', 'bindings': [{'kind': 'tex', 'name': 'é'}]})
+        self.assertEqual(p.read_bytes(), '{"chain":"test-chain","stage":"cs","bindings":[{"kind":"tex","name":"é"}]}'.encode())
 
     def test_an_entry_pruned_during_a_restore_is_a_miss(self):   # another build sharing the cache removed it after the look at its names
         root = self.ns['cache_path']('digest')

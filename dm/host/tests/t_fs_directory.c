@@ -84,6 +84,12 @@ int main(void) {
     fputs("hello", f); fclose(f);
     CHECK(mount("test", root, 0) == RES_OK, "mount the synthetic folder");
 
+    uint64_t invalid = 0x1234;
+    CHECK(h_fs_OpenDirectory(&invalid, NULL, DIRMODE_FILE) == RES_FAIL && invalid == 0x1234,
+          "a null path fails without publishing a directory handle");
+    { char hp[1024]; int ro = 0; errno = 0;
+      CHECK(!host_path(NULL, hp, sizeof hp, &ro) && errno == EINVAL, "a null path resolves to no host path (EINVAL), not a crash"); }
+
     const uint64_t initial[] = {0, 0x1234};
     for (size_t i = 0; i < sizeof initial / sizeof initial[0]; i++) {
         uint64_t h = initial[i];

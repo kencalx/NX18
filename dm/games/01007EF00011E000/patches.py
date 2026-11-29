@@ -526,6 +526,11 @@ def frame_step(ctx):
     fs_put(0x12d57fc, [BL(0x12d57fc, start)], 'moving platforms: the turn angle is 2 atan2(|xyz|, |w|), small turns kept above 30 fps (state page target fps; 0 = hkQuaternion::getAngle)')
     arrow_gravity(ctx)
     camera_aspect(ctx)
+    yield_every(ctx)
+    cube_rate(ctx)
+    zprepass(ctx)
+    shadow_level3(ctx)
+    tex_lodbias(ctx)
 
 
 # Arrows above 30 fps (MacNativeGames c9fb354b, Luís Zimmermann; cause and cure found by Savage Wind Recomp, its #144). Once an arrow falls, its update (main+0x5ee668, x20 = the
@@ -590,6 +595,131 @@ def camera_aspect(ctx):
     ctx.put(site, [B(site, start)] + [NOP] * (n - 1), "camera aspect: the host's ratio (state +0x64; 0 = the game's own), acknowledged at +0x68 after the store (Ultrawide)")
     ctx.capabilities.add('CAMERA_ASPECT')
 
+
+# The game's own switches below (NX18-X2.0 zelda-ghidra-2026-11-28.md): each stub reads a u32 at state +0x300.. that the loader writes from its DM_BOTW_*
+# variable when the game starts (ctx.env; patch_nso.py, loader.c state_env_apply), with its default written when the page is installed. A dry run without ctx.env declares none
+sw_yield, sw_yield_left, sw_cube, sw_zpre, sw_shadow, sw_lodbias = 0x300, (0x304, 0x308), 0x30c, 0x310, 0x314, 0x318
+yield_wrap = 0xeb0380   # sead's YieldThread wrapper: a plain b to nn::os::YieldThread's PLT stub (word 141bc1a8)
+
+
+def _env(ctx, name, off, default, lo, hi):
+    getattr(ctx, 'env', lambda *a: None)(name, off, default, lo, hi)
+
+
+def _ldr_w(rt, rn, off): return 0xb9400000 | (off // 4) << 10 | rn << 5 | rt   # ldr wT,[xN,#off]
+def _str_w(rt, rn, off): return 0xb9000000 | (off // 4) << 10 | rn << 5 | rt   # str wT,[xN,#off]
+
+
+# E2: PlacementMgr's scan (main+0x1540be0) calls the YieldThread wrapper for each scanned item whose flags have bit 1, 2 or 5 (main+0x1540e54, then back to the item step at
+# main+0x1540da4), and RadarMgr's loop (main+0xb39f9c, the head of its per-item loop: b.ne back to it at main+0xb39fe8) once per item: about 148k yields a second from
+# PlacementMgr on the phone (botw-r3), 99.95 % of them returning at once ("moved on"). Each bl goes to a stub that yields on one call in DM_BOTW_YIELD_EVERY (state +0x300,
+# 32 by default; 0 or 1: every call, as shipped), never on none: a countdown per site (+0x304 PlacementMgr, +0x308 RadarMgr) of the calls left before the next yield. The
+# other yields of the scan (main+0x154133c, +0x1541414, +0x154146c, +0x1541480) and RadarMgr's second (main+0xb3a764) stay. The sites are calls, so x16 / x17 and the flags are
+# the callee's; the skipped call returns with every other register as it was. The countdowns are plain loads and stores: two threads at one site could lose a decrement, which
+# only moves the next yield by a call
+def yield_every(ctx):
+    _env(ctx, 'DM_BOTW_YIELD_EVERY', sw_yield, 32, 1, 4096)
+    ctx.site(yield_wrap, 'a8c11b14')   # b nn::os::YieldThread (PLT)
+    for site, orig, left in ((0x1540e54, '4bbde597', sw_yield_left[0]), (0xb39f9c, 'f9d80d94', sw_yield_left[1])):
+        assert struct.pack('<I', BL(site, yield_wrap)).hex() == orig
+        ctx.site(site, orig)
+        start = ctx.here(); ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (_ldr_w(17, 16, left),       # calls left before the next yield
+                  0x34000091,                 # cbz w17,reload (+4)
+                  0x51000631,                 # sub w17,w17,#1
+                  _str_w(17, 16, left),
+                  0xd65f03c0,                 # ret                    this call does not yield
+                  _ldr_w(17, 16, sw_yield),   # reload: DM_BOTW_YIELD_EVERY
+                  0x34000071,                 # cbz w17,yield (+3)     0: every call
+                  0x51000631,                 # sub w17,w17,#1
+                  _str_w(17, 16, left)):
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), yield_wrap))   # yield: the wrapper returns to the site's next instruction
+        ctx.put(site, [BL(site, start)], f'YieldThread on one call in DM_BOTW_YIELD_EVERY (state +{sw_yield:#x}, countdown +{left:#x}; 0 or 1 = every call)')
+
+
+# E7: the gsys cube-map unit's update (main+0xfbe5a0, 0xf8 B; only caller main+0x1015d84, a tail call from the per-view draw) renders the next faces of the cycle (its step +0xa,
+# faces per call +0xc) and filters at step 7 (main+0xfbf1a0); the follow-up (main+0xfbeb20) clears the cycle's target (+0xfa0), and only then does the calc (main+0xfbdd30)
+# start the next cycle (step 0). Nothing scales with the frame interval, so at 60 fps a cycle takes half the time it takes on the Switch. With DM_BOTW_CUBE_RATE=1 (state
+# +0x30c; 0 = every frame, the default until a Mac run shows the filter at half its rate, not stopped) the update returns at once on odd frames while the host steps the game
+# by one vsync (target fps set, state +0 not 0; host step +0x20 = 1; no step of the game's own, +0x24 = 0): the frame is the parity of the vsyncs stepped (+0x30), which the
+# setWaitVsyncInterval stub adds once a frame, so every unit skips the same frames and a cycle still runs to its filter, two frames per step. x16 / x17 and the flags are free
+# at a function's entry
+def cube_rate(ctx):
+    _env(ctx, 'DM_BOTW_CUBE_RATE', sw_cube, 0, 1, 1)
+    site = 0xfbe5a0
+    ctx.site(site, 'fd7bbca9')
+    start = ctx.here(); ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    for w in (_ldr_w(17, 16, sw_cube),   # DM_BOTW_CUBE_RATE
+              0x34000171,                # cbz w17,orig (+11)
+              _ldr_w(17, 16, 0),         # target fps (float bits; 0 = the game's own interval)
+              0x34000131,                # cbz w17,orig (+9)
+              _ldr_w(17, 16, 0x24),      # a step the game fixes itself
+              0x350000f1,                # cbnz w17,orig (+7)
+              _ldr_w(17, 16, 0x20),      # the host's step in vsyncs
+              0x7100063f,                # cmp w17,#1
+              0x54000081,                # b.ne orig (+4)
+              _ldr_w(17, 16, 0x30),      # vsyncs stepped (low word): the frame's parity
+              0x36000051,                # tbz w17,#0,orig (+2)  even: the update runs
+              0xd65f03c0,                # ret                   odd: skipped
+              0xa9bc7bfd):               # orig: stp x29,x30,[sp,#-0x40]!
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), site + 4))
+    ctx.put(site, [B(site, start)], f'cube-map unit update skipped on odd frames at a one-vsync host step (DM_BOTW_CUBE_RATE, state +{sw_cube:#x}; 0 = every frame)')
+
+
+# E8 (an A/B, off by default): gsys.bgmsconf has z_pre_pass on, and two loads of the config's byte +0x5c8 gate it: the stage that draws the pre-pass (main+0xfe6750, its draw
+# at main+0xfe6798) and the query of whether a shape takes it (main+0xfe67ac). With DM_BOTW_ZPREPASS=0 (state +0x310; 1, the default, is the game's own) both read 0, so the
+# pre-pass is not drawn and no shape is drawn as if it had been. Both sites are at a leaf's entry, x16 free; the flags are set after them (cmp w8,#0)
+def zprepass(ctx):
+    _env(ctx, 'DM_BOTW_ZPREPASS', sw_zpre, 1, 1, 1)
+    for site in (0xfe675c, 0xfe67b0):
+        ctx.site(site, '08215739')   # ldrb w8,[x8,#0x5c8]
+        start = ctx.here()
+        for w in (0x39572108,): ctx.emit(w)
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (_ldr_w(16, 16, sw_zpre),   # DM_BOTW_ZPREPASS
+                  0x35000050,                # cbnz w16,back (+2)   the game's own
+                  0x52800008):               # mov w8,#0            pre-pass off
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], f'Z pre-pass config byte read as 0 with DM_BOTW_ZPREPASS=0 (state +{sw_zpre:#x}; 1 = the game\'s own)')
+
+
+# P3 (Battery Saver): the sun shadow's cascade sizes are four halfwords built at cascade init (main+0x124ee70) and stored at +0x44: 480, 720, 720, 896. With DM_BOTW_SHADOW=<n>
+# (state +0x314; 0, the default, keeps 896) level 3 is n (480 to 896; the preset gives 720). Read once at init: a change needs a restart. x16 is free after the call at
+# main+0x124eeec (nothing reads it before the ret)
+def shadow_level3(ctx):
+    _env(ctx, 'DM_BOTW_SHADOW', sw_shadow, 0, 480, 896)
+    site = 0x124ef04
+    for at, orig in ((0x124eef8, '083c80d2'), (0x124eefc, '085aa0f2'), (0x124ef00, '085ac0f2'), (site, '0870e0f2'), (0x124ef08, '684204f8')):
+        ctx.site(at, orig)   # mov x8,#0x1e0; movk #0x2d0,lsl 16; movk #0x2d0,lsl 32; movk #0x380,lsl 48; stur x8,[x19,#0x44]
+    start = ctx.here(); ctx.emit(0xf2e07008)   # movk x8,#0x380,lsl #48 (896), as shipped
+    ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    for w in (_ldr_w(16, 16, sw_shadow),   # DM_BOTW_SHADOW
+              0x34000050,                  # cbz w16,back (+2)
+              0xb3503e08):                 # bfi x8,x16,#48,#16    level 3 = n
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), site + 4))
+    ctx.put(site, [B(site, start)], f'sun shadow cascade level 3 size from DM_BOTW_SHADOW (state +{sw_shadow:#x}; 0 = 896), read at start-up')
+
+
+# P6 (Battery Saver): the two sampler builders' LOD bias loads (main+0x12fa0 ldr s0,[x20,#0x10] and main+0xecc2f4 ldr s0,[x19,#0x110], each right before the call through
+# nvnSamplerBuilderSetLodBias's slot, GOT main+0x1d6d410) take +0.5 with DM_BOTW_TEX_LODBIAS=1 (state +0x318; 0, the default, is the game's): the sites the community
+# "Improved LOD" mod patches. Samplers built after the game starts take it. x16 is free between the calls; the flags are untouched
+def tex_lodbias(ctx):
+    _env(ctx, 'DM_BOTW_TEX_LODBIAS', sw_lodbias, 0, 1, 1)
+    for site, orig, nxt in ((0x12fa0, '801240bd', 0x12fa8), (0xecc2f4, '601241bd', 0xecc2fc)):
+        ctx.site(site, orig); ctx.site(nxt, {0x12fa8: '080942f9', 0xecc2fc: '080942f9'}[nxt])   # ldr x8,[x8,#0x410]: the SetLodBias slot
+        start = ctx.here(); ctx.emit(struct.unpack('<I', bytes.fromhex(orig))[0])
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (_ldr_w(16, 16, sw_lodbias),   # DM_BOTW_TEX_LODBIAS
+                  0x34000050,                   # cbz w16,back (+2)
+                  0x1e2c1000):                  # fmov s0,#0.5
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], f'sampler LOD bias +0.5 with DM_BOTW_TEX_LODBIAS=1 (state +{sw_lodbias:#x}; 0 = the game\'s)')
+
 FRAME_STEP = {'cd57b23fa4bbad65803d9788c01821ee': frame_step}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
@@ -613,4 +743,19 @@ BINDING = [
      'why': "the game's camera update and its projection's layout; the host's ratio, the HUD squeeze and the Stretch are general host behaviour",
      'blocked': 'the camera update has no reviewed function fingerprint yet',
      'checked': "the site's 13 words by SHA-256 in main cd57b23f…; ComicBit/nxnative's Mac play at 16:9 and wider (outdoors, the inventory, the map); not run in NX 18"},
+    {'what': "PlacementMgr's and RadarMgr's per-item yields on one call in N (DM_BOTW_YIELD_EVERY)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': 'two call sites of the YieldThread wrapper in the game\'s own managers', 'checked': 'the sites\' words and the wrapper\'s in main cd57b23f… (radare2, 2026-11-28)',
+     'kept': 'two sites in a build that may not be updated (1.9.0); convert with the frame step when a new build appears'},
+    {'what': "the cube-map unit update at the Switch's rate (DM_BOTW_CUBE_RATE)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "gsys's cube-map unit update at its entry, gated on the host's step", 'checked': 'its entry word and its cycle restart in main cd57b23f… (radare2, 2026-11-28); not run',
+     'kept': 'one function in a build that may not be updated (1.9.0)'},
+    {'what': 'the Z pre-pass config byte read as 0 (DM_BOTW_ZPREPASS, an A/B)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the two loads of gsys's z_pre_pass config byte", 'checked': 'both words in main cd57b23f… (radare2, 2026-11-28); not run',
+     'kept': 'two sites in a build that may not be updated (1.9.0)'},
+    {'what': "the sun shadow's fourth cascade level from DM_BOTW_SHADOW", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "the cascade init's table of level sizes", 'checked': 'the four movs and the store in main cd57b23f… (radare2, 2026-11-28); not run',
+     'kept': 'one site in a build that may not be updated (1.9.0)'},
+    {'what': "the samplers' LOD bias +0.5 (DM_BOTW_TEX_LODBIAS)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': 'the two sampler builders\' bias loads before nvnSamplerBuilderSetLodBias', 'checked': 'both loads and the slot loads after them in main cd57b23f… (radare2, 2026-11-28); not run',
+     'kept': 'two sites in a build that may not be updated (1.9.0)'},
 ]

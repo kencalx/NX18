@@ -1311,8 +1311,9 @@ public func dmMacMetal4Missing(_ assumeMissing: Int32) -> UnsafeMutablePointer<C
 @_cdecl("dm_mac_forget_retired")
 public func dmMacForgetRetired() { LauncherModel.forgetRetired(.standard) }
 
-// A start without the window (DM_LAUNCHER=0, --no-launcher, "Show this window at launch" off) with frame generation on (DM_FRAMEGEN=1), or for a game whose list has a preset's
-// switches no row sets (preset_env: Bananza's Battery Saver DM_FPS_CTL=hold30); without either nothing is built or probed here: the preset the saved choices make goes into the environment as DM_PRESET, as Play's apply() puts it there
+// A start without the window (DM_LAUNCHER=0, --no-launcher, "Show this window at launch" off) with frame generation on (DM_FRAMEGEN=1), for a game whose list has a preset's
+// switches no row sets (preset_env: Bananza's Battery Saver DM_FPS_CTL=hold30), or with a saved toggle on that gives switches of its own (also: Frame generation's
+// DM_FRAMEGEN_MOTION=zero, LauncherModel.exportAlso, as Play gives them); without any nothing is built or probed here: the preset the saved choices make goes into the environment as DM_PRESET, as Play's apply() puts it there
 // (LauncherModel.exportPreset; the host's frame generation steps aside in Battery Saver). launcher.c calls it after it applies the saved choices, on the main thread, before the host
 // starts. An env file's or the launch's DM_PRESET stays; nothing without a launcher list or presets, and then this Mac's screens and controllers are not asked
 @_cdecl("dm_mac_preset_env")
@@ -1321,8 +1322,11 @@ public func dmMacPresetEnv() {
         guard let url = Bundle.main.resourceURL?.appendingPathComponent("dm/launcher.json"), let data = try? Data(contentsOf: url),
               let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { return }
         let switches = !(file.presetEnv ?? [:]).isEmpty   // a preset's switches no row sets (Bananza's Battery Saver hold): exported whatever frame generation does
-        guard LauncherModel.framegenOn || switches else { return }
+        // a toggle that is on with switches of its own (settings.tsv also: Frame generation's zero motion on NDSR), as launcher.c's saved_choices left it in the environment
+        let also = file.settings.contains { s in s.also != nil && getenv(s.env).map { String(cString: $0) } == s.onValue }
+        guard LauncherModel.framegenOn || switches || also else { return }
         let model = LauncherModel(file.settings)
+        model.exportAlso()   // Play's apply() gives them after the rows; needs no device facts
         guard model.hasPresets, getenv("DM_PRESET") == nil || switches else { return }   // neither needs the device facts: no preset rows, or an env file's or the launch's value stays
         model.takeList(file)   // the drawn presets and the stored base preset
         model.follow(macDeviceFacts, on: [])   // the rules that decide which preset the values are (a greyed option), on this Mac

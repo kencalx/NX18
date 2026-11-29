@@ -95,7 +95,7 @@ static id<MTLRenderPipelineState> geo_capture_pso(NvShader *vs) {
     id<MTLRenderPipelineState> ps = hm_get_id(&g_pso, &k);
     if (ps || hm_get_id(&g_pso_fail, &k)) return ps;
     NSError *e = nil;
-    ps = pso_build(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);   // its capture entry (geo_fn), no rasterization: the base is the pipeline, kept in the archive as the game's are; a vertex shader that samples declares the border corrections' constant: specialized as the draw's key says
+    ps = pso_build(pso_desc(&k, vs, nil, nil, 0), pso_off(&k), &e);   // its capture entry (geo_fn), no rasterization: the base is the pipeline, kept in the archive as the game's are; a vertex shader that samples declares the border corrections' constant: specialized as the draw's key says
     if (ps) hm_put_id(&g_pso, &k, ps);
     else { hm_put_id(&g_pso_fail, &k, NSNull.null); MLOG("[RED] geometry vertex capture %s: %s", vs->key, e.localizedDescription.UTF8String); }
     return ps;
@@ -460,7 +460,7 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
         // Whole through the one Metal 4 compiler, from the functions' notes (fn4_note: the mesh entry and its run twin in geo_mesh_fn, the pixel shader in shader_load); a pixel
         // shader with constants is specialized by the pipeline. No depth / stencil formats: a Metal 4 pipeline serves any. No object function: the mesh grid is the dispatch's
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
-        MTL4FunctionDescriptor *mf = fn4_of_b(fn, !k.border), *ff = fn4_of_b(d.fragmentFunction ?: mtk_nop_fragment(), !k.border);   // without the border corrections unless a sampler the draw binds has a twin
+        MTL4FunctionDescriptor *mf = fn4_of_b(fn, pso_off(&k)), *ff = fn4_of_b(d.fragmentFunction ?: mtk_nop_fragment(), pso_off(&k));   // without the border corrections unless a sampler the draw binds has a twin
         MTL4MeshRenderPipelineDescriptor *m = nil; id<MTL4Compiler> comp = mtl_comp4();
         if (mf && ff && comp) {
             m = [MTL4MeshRenderPipelineDescriptor new]; m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = ff;
@@ -627,8 +627,8 @@ static id<MTLFunction> mtk_nop_fragment(void) {
 }
 // The Metal 4 descriptor of a native mesh pipeline, whole: no base with open colour state, as a game has some hundred of them, each with functions of its own. Its depth / stencil
 // formats are not named (Metal 4 pipelines serve any). nil when a function has no Metal 4 descriptor (fn4_of: the diagnostic fragment overrides)
-static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, int border) {
-    MTL4FunctionDescriptor *mf = fn4_of_b(ms->fn, !border), *of = ts ? fn4_of_b(ts->fn, !border) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, !border);
+static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, int off) {   // off: the key's FN_OFF_* mask (pso_off)
+    MTL4FunctionDescriptor *mf = fn4_of_b(ms->fn, off), *of = ts ? fn4_of_b(ts->fn, off) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, off);
     if (!mf || !of || !f4) return nil;
     MTL4MeshRenderPipelineDescriptor *m = [MTL4MeshRenderPipelineDescriptor new];
     m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = f4; m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
@@ -648,10 +648,10 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     if (archived) *archived = 0;
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
-    if (!pso_ds_valid((uint32_t)d.depthAttachmentPixelFormat, (uint32_t)d.stencilAttachmentPixelFormat)) return nil;
+    if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;   // a colour format Metal cannot render to, or an illegal depth / stencil pair: never to the compiler
     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
     pso4_init();
-    MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, ms, ff, k->border); id<MTL4Compiler> comp = mtl_comp4();
+    MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, ms, ff, pso_off(k)); id<MTL4Compiler> comp = mtl_comp4();
     if (!m4 || !comp) { if (error) *error = pso_err_nodesc(!fn4_of(ms->fn) ? ms->fn : !fn4_of(ff) ? ff : ts ? ts->fn : ms->mesh_obj); return nil; }
     int from_run = 0;
     id<MTLRenderPipelineState> ps = arch_lookup(m4, 0, &from_run);   // a period of mesh pipelines alone is a p file (no vertex layout)
@@ -674,6 +674,36 @@ static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<M
     id current = hm_get_id(&g_pso_mtk, k);
     if (!current || current == NSNull.null) hm_put_id(&g_pso_mtk, k, ps);
 }
+// mtk_pso's pipeline in a frame without pool read marks, as pm_pso for the other draws: the variant (k->pool_mark_off) when made; else the twin with the marks when made, while the
+// variant is built in the background (mtk_build on pp_bg_queue, into g_pm_mtk until a draw takes it into g_pso_mtk); nil, k left with the marks, when the twin is not made either
+static nvn_hmap g_pm_mtk = {.klen = sizeof(pso_key)}; static os_unfair_lock g_pm_mtk_lock = OS_UNFAIR_LOCK_INIT; static NSObject *g_pm_mtk_building;
+static id<MTLRenderPipelineState> mtk_pm_pso(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, uint32_t *hint) {
+    pso_key k1 = *k; k1.pool_mark_off = 1;
+    id v = pso_tab_get(&g_pso_mtk, &k1, hint);
+    if (v == NSNull.null) return nil;   // the variant failed: the twin stays (k keeps the marks)
+    if (v) { *k = k1; return v; }
+    id twin = hm_get_id(&g_pso_mtk, k);
+    if (!twin || twin == NSNull.null) return nil;
+    g_pm_twin_n++;
+    os_unfair_lock_lock(&g_pm_mtk_lock);
+    if (!g_pm_mtk_building) g_pm_mtk_building = [NSObject new];
+    id got = hm_get_id(&g_pm_mtk, &k1), kick = nil;
+    if (got && got != g_pm_mtk_building) hm_rel(nvn_hm_del(&g_pm_mtk, &k1));
+    else if (!got && pm_kick_ok()) { hm_put_id(&g_pm_mtk, &k1, g_pm_mtk_building); kick = g_pm_mtk_building; }
+    os_unfair_lock_unlock(&g_pm_mtk_lock);
+    if (got && got != g_pm_mtk_building) {
+        hm_put_id(&g_pso_mtk, &k1, got);
+        if (got == NSNull.null) { MLOG("[RED] pool read marks: the task / mesh variant without them of mesh %s fragment %s did not build; its draws keep the marks", ms->key, fs ? fs->key : "-"); return twin; }
+        g_pm_made_n++; g_pm_twin_n--; *k = k1;
+        pso_key rk = k1; rk.fsfn = NULL; pso_skey sk; char hex[sizeof sk * 2 + 1]; const char *task = ts ? ts->key : "-";
+        pso_skey_from(&rk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex); pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);   // prewarmed next time
+        return got;
+    }
+    if (kick) { atomic_fetch_add(&g_pm_inflight, 1);   // pm_kick_ok
+        dispatch_async(pp_bg_queue(), ^{ pso_key kk = k1; NSError *e = nil; id<MTLRenderPipelineState> p = mtk_build(&kk, ts, ms, fs, &e, NULL);
+            os_unfair_lock_lock(&g_pm_mtk_lock); hm_put_id(&g_pm_mtk, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pm_mtk_lock); atomic_fetch_sub(&g_pm_inflight, 1); }); }
+    return twin;
+}
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
@@ -681,6 +711,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     k.border |= border_need(ts, 3);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
+    if (g_pm_off && (ms->pmark || (ts && ts->pmark) || (fs && fs->pmark))) { id v = mtk_pm_pso(&k, ts, ms, fs, &raster->mk_hint); if (v) return v; }   // a frame without pool read marks (pm_pso)
     id ps = pso_tab_get(&g_pso_mtk, &k, &raster->mk_hint);   // DM_NVN_PSO_MEMO: the pixel program's last slot first (one per game program: geo_lean_raster)
     if (ps) return ps == NSNull.null ? nil : ps;
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;

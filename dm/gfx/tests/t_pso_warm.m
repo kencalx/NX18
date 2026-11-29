@@ -240,6 +240,53 @@ static void scenario(NSString *dir, int merged) {
     printf("%s manifests: six rows -> %llu builds, %u cache keys\n", merged ? "merged" : "normal", (unsigned long long)g_warm_rps, g_pso.n);
 }
 
+// The pool read marks (DM_NVN_POOL_MARK_SKIP, on by default): an R row of a pixel shader that declares dm_pool_mark_off warms both pipelines, with the marks and without
+// (pso_key.pool_mark_off), whichever the row names, as the frames take both (pm_pso); a row of shaders without the constant warms one, its flag taken as 0 (negative control)
+static NSString *row_of(const pso_key *key, const char *fkey) {
+    NvShader *vs = [NvShader new], *fs = [NvShader new];
+    strcpy(vs->key, "warm-vs"); snprintf(fs->key, sizeof fs->key, "%s", fkey); fs->stage = 1;
+    pso_skey sk; char hex[sizeof sk * 2 + 1];
+    pso_skey_from(key, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+    return [NSString stringWithFormat:@"R\t%s\n", hex];
+}
+static void pool_marks(NSString *dir) {
+    NSString *source = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_pool_mark_off [[function_constant(%d)]];\n"
+        "constant bool dm_pool_mark_live = !is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off;\n"
+        "fragment float4 fpm(device uint *seen [[buffer(1)]]) { if (dm_pool_mark_live) seen[0] = 1; return float4(0, 1, 0, 1); }\n", DMSH_POOL_MARK_FC];
+    NSString *metal = [dir stringByAppendingPathComponent:@"marks.metal"], *library = [dir stringByAppendingPathComponent:@"warm-fpm.metallib"];
+    EXPECT("pool marks: fixture written", 1, [source writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NSTask *compiler = [NSTask new]; compiler.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; compiler.arguments = @[@"-sdk", @"macosx", @"metal", metal, @"-o", library];
+    if (![compiler launchAndReturnError:nil]) { EXPECT("pool marks: fixture compiler", 1, 0); return; }
+    [compiler waitUntilExit]; EXPECT("pool marks: fixture compiled", 0, compiler.terminationStatus);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": @"fpm", @"entry_z": @"fpm", @"bindings": @[], @"vertex_inputs": @[]} options:0 error:nil];
+    EXPECT("pool marks: reflection written", 1, [json writeToFile:[dir stringByAppendingPathComponent:@"warm-fpm.json"] atomically:YES]);
+    g_shmap[@"warm-fpm"] = @"pixel";
+    nvn_hm_clear(&g_pso, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
+    warm_load_begin();
+    g_warm_rps = g_warm_claim_rps = 0; atomic_store(&g_warm_ready, 0);
+    pso_key k = {0}; k.cfmt[0] = MTLPixelFormatRGBA8Unorm; k.samples = 1; k.chmask = 0xf;
+    pso_key kp = k; kp.pool_mark_off = 1;   // a row of plain shaders that names the flag (normalized away)
+    NSString *manifest = [dir stringByAppendingPathComponent:@"marks.tsv"];
+    EXPECT("pool marks: manifest written", 1, [[row_of(&k, "warm-fpm") stringByAppendingString:row_of(&kp, "warm-fs")] writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+    long lines = 0; for (WarmTask *t in warm_parse(@[manifest], &lines)) warm_task(t);
+    warm_finish();
+    EXPECT("pool marks: three render pipelines warmed (two for the marked row, one for the plain row)", 3, g_warm_rps);
+    warm_claim();
+    NvShader *vs = g_shcache[@"warm-vs"], *fpm = g_shcache[@"warm-fpm"], *fs = g_shcache[@"warm-fs"];
+    if (!vs || !fpm || !fs) { EXPECT("pool marks: warmed shaders claimed", 1, 0); return; }
+    EXPECT("pool marks: the marked pixel shader has the variant", 1, fpm->pmark);
+    EXPECT("pool marks: the plain one has none", 0, fs->pmark);
+    state_reset(); S.chmask.mask = k.chmask; memcpy(g_pass.cfmt, k.cfmt, sizeof g_pass.cfmt); g_pass.dfmt = 0; g_pass.sfmt = 0; g_pass.samples = 1; g_pso_lmap = NULL;
+    pso_key live; pso_key_fill(&live, vs, fpm, k.cfmt, 0, 0, 1, 0);
+    EXPECT("pool marks: the pipeline with the marks warmed", 1, hm_get_id(&g_pso, &live) != nil);
+    live.pool_mark_off = 1; EXPECT("pool marks: and the one without them", 1, hm_get_id(&g_pso, &live) != nil);
+    pso_key_fill(&live, vs, fs, k.cfmt, 0, 0, 1, 0);
+    EXPECT("pool marks: the plain row's pipeline warmed", 1, hm_get_id(&g_pso, &live) != nil);
+    live.pool_mark_off = 1; EXPECT("pool marks: no variant of shaders without the constant (negative control)", 0, hm_get_id(&g_pso, &live) != nil);
+    nvn_hm_clear(&g_pso, hm_rel); g_shcache = nil;
+}
+
 static void native_mesh(NSString *dir) {
     state_reset();
     int old_depth = atomic_exchange(&g_depth_zero, 0);
@@ -592,6 +639,7 @@ int main(void) { @autoreleasepool {
     g_drop_s = 0;   // DM_PSO_DROP_S=0 for the tests of S lines: the paths they check still run there (drop_s checks the default)
     singleflight(@(dir));
     scenario(@(dir), 0); scenario(@(dir), 1);
+    pool_marks(@(dir));
     native_mesh(@(dir));
     late_lines(@(dir));
     drop_s(@(dir));

@@ -115,6 +115,14 @@ class Plan(unittest.TestCase):
             funcs, layer = f if isinstance(f, tuple) else (f, False)
             (self.d / f'{key}{suf}.metallib').write_bytes(metallib(funcs, layer))
 
+    def test_fragment_early_tests_keep_both_pair_bases(self):   # upstream NXNative 1a54371cf: a draw with a depth target takes main0_early, one without main0
+        self.shader('vs', {}, {'_b': [('main0', False)]})
+        self.shader('fs', {'entry_early': 'main0_early'}, {'_b': [('main0', False), ('main0_early', False)]})
+        self.shader('fsc', {'entry_early': 'main0_early'}, {'_b': [('main0', False), ('main0_early', True)]})   # constants on the early entry: no base of it
+        bases, rest, _ = po.plan(self.d, CHAIN, [('vs', 'fs'), ('vs', 'fsc')], False)
+        self.assertEqual(bases, [('vs_b', 'main0', 'fs_b', 'main0'), ('vs_b', 'main0', 'fs_b', 'main0_early'), ('vs_b', 'main0', 'fsc_b', 'main0')])
+        self.assertEqual(rest, [])
+
     def test_bases_rest_and_left_out(self):
         vz = [('main0', False), ('main0_z', False)]
         self.shader('pull', {'entry_z': 'main0_z', 'pull': {'entry': 'main0'}, 'vertex_inputs': [{'location': 0}]}, {'_b': vz, '_bp': vz})
@@ -186,6 +194,42 @@ class Plan(unittest.TestCase):
                          [('fnd:pull_bp.main0.host', 'fnd:fb_b.main0.host'), ('fnd:pull_bp.main0.host', 'fnd:fs_b.main0')])
         self.shader('plain', {}, {'_b': vz})
         self.assertNotIn('specialized_function_descriptors', po.script(self.d, [('plain_b', 'main0', 'fs_b', 'main0')])['function_descriptors'])   # none: the script as before
+
+    def test_pool_mark_twins(self):   # upstream c0fdbda57 part 1: a base whose functions declare dm_pool_mark_off is in the archive with the marks (undefined, as the host's draws that
+        # keep them take it: fn_off without FN_OFF_POOL_MARK) and without them (true, FN_OFF_POOL_MARK); a base without the constant once; the constant alone is no reason to leave a pair
+        # to the device; a compute pipeline keeps the marks only (dispatch_pso takes no variant)
+        self.assertEqual(po.MARK_VALUE, (218, True))   # dmsh_abi.h DMSH_POOL_MARK_FC
+        self.assertNotIn('dm_pool_mark_off', po.HOST_CONSTANTS)   # left undefined in the base with the marks
+        vz = [('main0', False), ('main0_z', False)]
+        self.shader('vn', {'entry_z': 'main0_z', 'vertex_inputs': []}, {'_b': [('main0', ('dm_border_off',)), ('main0_z', False)]})   # no stage inputs: its own library is the draws' base
+        self.shader('vp', {'entry_z': 'main0_z', 'pull': {'entry': 'main0'}, 'vertex_inputs': [{'location': 0}]}, {'_b': vz, '_bp': [('main0', ('dm_border_off',))]})
+        self.shader('fm', {}, {'_b': [('main0', ('dm_border_off', 'dm_pool_mark_off'))]})   # a pool pixel shader that also has border corrections
+        self.shader('fo', {}, {'_b': [('main0', ('dm_pool_mark_off',))]})   # the marks' constant alone
+        self.shader('fb', {}, {'_b': [('main0', ('dm_border_off',))]})   # negative control: no marks
+        self.shader('fx', {}, {'_b': [('main0', ('dm_pool_mark_off', 'spvLinearTextureAlignmentOverride'))]})   # another constant still goes to the device
+        bases, rest, _ = po.plan(self.d, CHAIN, [('vn', 'fm'), ('vn', 'fo'), ('vn', 'fb'), ('vn', 'fx')], False)
+        self.assertEqual(bases, [('vn_b', 'main0', 'fm_b', 'main0'), ('vn_b', 'main0', 'fo_b', 'main0'), ('vn_b', 'main0', 'fb_b', 'main0')])
+        self.assertEqual(rest, [('vn', 'fx')])
+        j = po.script(self.d, bases)
+        spec = {x['label']: [(c['id']['data'], c['value']['data']) for c in x['constant_values']] for x in j['function_descriptors']['specialized_function_descriptors']}
+        self.assertEqual(spec, {'vn_b.main0.host': [(216, True)], 'fm_b.main0.host': [(216, True)], 'fm_b.main0.host_pm': [(216, True), (218, True)],
+                                'fo_b.main0.host': [], 'fo_b.main0.host_pm': [(218, True)], 'fb_b.main0.host': [(216, True)]})   # no host_pm of a function without the constant
+        p = j['pipeline_descriptors']['render_pipeline_descriptors']
+        self.assertEqual([(x['vertex_function_descriptor'], x['fragment_function_descriptor']) for x in p],
+                         [('fnd:vn_b.main0.host', 'fnd:fm_b.main0.host'), ('fnd:vn_b.main0.host', 'fnd:fm_b.main0.host_pm'),
+                          ('fnd:vn_b.main0.host', 'fnd:fo_b.main0.host'), ('fnd:vn_b.main0.host', 'fnd:fo_b.main0.host_pm'),
+                          ('fnd:vn_b.main0.host', 'fnd:fb_b.main0.host')])   # the base without marks once
+        self.assertEqual(po.mark_twins(j, bases, []), 2)
+        pb, _, _ = po.plan(self.d, CHAIN, [('vp', 'fm')], False)   # a pulling base: only hybrid stand-ins draw with it, and they keep the marks (negative control)
+        self.assertEqual(pb, [('vp_bp', 'main0', 'fm_b', 'main0')])
+        p1 = po.script(self.d, pb)['pipeline_descriptors']['render_pipeline_descriptors']
+        self.assertEqual([x['fragment_function_descriptor'] for x in p1], ['fnd:fm_b.main0.host'])
+        self.shader('km', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off', 'dm_pool_mark_off'))]})
+        computes, cleft = po.plan_compute(self.d, CHAIN, ['km_b'])
+        self.assertEqual((computes, cleft['constants']), ([('km_b', 'main0')], 0))
+        c = po.script(self.d, [], computes)
+        self.assertEqual([x['compute_function_descriptor'] for x in c['pipeline_descriptors']['compute_pipeline_descriptors']], ['fnd:km_b.main0.host'])   # once, with the marks
+        self.assertEqual(po.mark_twins(c, [], computes), 0)
 
     def test_a_specialized_function_after_the_first_has_a_library_of_its_own(self):   # metal-tt fails on it ("cannot find private metadata at offset '8'"): needs_cut
         both = [('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))]
@@ -456,6 +500,20 @@ class Mesh(unittest.TestCase):
         self.assertEqual(self.colours(u, {**uf, 'main0_u': True}, cfmt=(73,)), 'constants')
         self.assertEqual(self.colours({}, {}, cfmt=(7,)), 'format')
 
+    def test_fragment_entry_early_tests_as_pso_desc(self):   # entry_early (dmsh_reflect.pool_early_variant): main0's place with a depth or stencil target, no alpha to coverage
+        e = {'entry_early': 'main0_early'}; ef = {'main0_early': False}
+        self.assertEqual(self.colours(e, ef, dfmt=po.D32)[0], 'main0_early')
+        self.assertEqual(self.colours(e, ef, dfmt=po.D32S8, sfmt=po.D32S8)[0], 'main0_early')
+        self.assertEqual(self.colours(e, ef)[0], 'main0')   # no depth or stencil target: nothing to reject early
+        self.assertEqual(self.colours(e, ef, dfmt=po.D32, a2c=1)[0], 'main0')   # alpha to coverage decides which samples update: late
+        self.assertEqual(self.colours(e, {}, dfmt=po.D32)[0], 'main0')   # no such entry in the base library: main0
+        self.assertEqual(self.colours({}, {}, dfmt=po.D32)[0], 'main0')   # a shader without one
+        u = dict(e, entry_u='main0_u'); uf = dict(ef, main0_u=False)
+        self.assertEqual(self.colours(u, uf, cfmt=(73,), dfmt=po.D32)[0], 'main0_u')   # the typed-output entry is not main0: it keeps its own
+        k = po.parse_render_key(skey(dfmt=po.D32, atest=1)); self.assertEqual(po.fragment_entry(k, {'entry': 'main0', **e}, {'main0': False, **ef})[0], 'main0')   # the alpha test: late
+        k = po.parse_render_key(skey(dfmt=po.D32, logic=1)); self.assertEqual(po.fragment_entry(k, {'entry': 'main0', **e}, {'main0': False, **ef})[0], 'main0')   # a logic operation: late
+        k = po.parse_render_key(skey(dfmt=po.D32)); self.assertEqual(po.fragment_entry(k, {'entry': 'main0', **e}, {'main0': False, **ef})[0], 'main0_early')   # an R row as a mesh one
+
     def test_script(self):
         self.shaders()
         pipes, _ = po.plan_mesh(self.d, CHAIN, [('t_b', skey(samples=4, a2c=1))], False)
@@ -603,6 +661,17 @@ class Layout(unittest.TestCase):
         self.assertEqual(([b.frag for b in bases], left['constants']), ([('pb_b', 'main0')], 2))   # the row from before border reads as 0: the same base
         d, = po.script(self.d, [], bases)['pipeline_descriptors']['render_pipeline_descriptors']
         self.assertEqual((d['vertex_function_descriptor'], d['fragment_function_descriptor']), ('fnd:v_b.main0', 'fnd:pb_b.main0.host'))
+
+    def test_pool_mark_twins_in_rows(self):   # a layout base whose pixel shader declares dm_pool_mark_off: with the marks and without (pm_pso's variant); the row's own pool_mark_off
+        # does not matter (both are built), and a row that keeps the border corrections still stays on the device
+        self.shaders()
+        self.shader('pm', {'raster': {'colors': [0]}}, {'_b': [('main0', ('dm_border_off', 'dm_pool_mark_off'))]})
+        row: dict[str, Any] = dict(attrs={**self.POS, 1: (self.F2, 16, 0)}, streams={0: (24, 0)})
+        bases, left = self.plan(rkey(fs='pm_b', **row), rkey(fs='pm_b', border=1, **row))
+        self.assertEqual(([b.frag for b in bases], left['constants']), ([('pm_b', 'main0')], 1))
+        ds = po.script(self.d, [], bases)['pipeline_descriptors']['render_pipeline_descriptors']
+        self.assertEqual([(d['vertex_function_descriptor'], d['fragment_function_descriptor']) for d in ds], [('fnd:v_b.main0', 'fnd:pm_b.main0.host'), ('fnd:v_b.main0', 'fnd:pm_b.main0.host_pm')])
+        self.assertEqual({k: v for k, v in ds[0].items() if k != 'fragment_function_descriptor'}, {k: v for k, v in ds[1].items() if k != 'fragment_function_descriptor'})   # the same base otherwise
 
     def test_a_specialized_vertex_function_after_the_first_has_a_library_of_its_own(self):   # needs_cut: a near = 0 layout base's main0_z, from <key>_b or <key>_bv
         self.shaders()
@@ -1496,6 +1565,27 @@ class Default(unittest.TestCase):
                              're': re, 'BuildError': RuntimeError}
                     exec(block, scope)
                     self.assertEqual(scope['gpus'], explicit or setting or expected)
+
+
+class LibraryDigestMemo(unittest.TestCase):   # library_digest reads each library once per run; a rewritten library is read again
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.d)
+        for name in ('v_b', 'p_b', 'q_b'): (self.d / f'{name}.metallib').write_bytes(name.encode() * 64)
+        po._LIB_DIGESTS.clear(); self.addCleanup(po._LIB_DIGESTS.clear)
+
+    def digest(self, bases):
+        with mock.patch.object(po.romfs, 'open', wraps=po.romfs.open) as opened: d = po.library_digest(str(self.d), bases)
+        return d, opened.call_count
+
+    def test_a_shared_library_is_read_once_and_a_rewritten_one_again(self):
+        first, reads = self.digest([('v_b', 'main0', 'p_b', 'main0')]); self.assertEqual(reads, 2)
+        self.assertEqual(self.digest([('v_b', 'main0', 'p_b', 'main0')]), (first, 0))
+        self.assertEqual(self.digest([('v_b', 'main0', 'q_b', 'main0')])[1], 1)   # another group: only its new library is read
+        p = self.d / 'p_b.metallib'; before = p.stat().st_mtime_ns
+        p.write_bytes(b'x' * p.stat().st_size); os.utime(p, ns=(before + 1000, before + 1000))   # the same size, rewritten
+        again, reads = self.digest([('v_b', 'main0', 'p_b', 'main0')])
+        self.assertEqual(reads, 1); self.assertNotEqual(again, first)
+        po._LIB_DIGESTS.clear(); self.assertEqual(self.digest([('v_b', 'main0', 'p_b', 'main0')]), (again, 2))   # the memo gives what a fresh read gives
 
 
 if __name__ == '__main__':

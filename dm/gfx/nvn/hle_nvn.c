@@ -28,6 +28,7 @@
 #include "../../host/frame_wg.h"
 #include "nvn_dirty.h"
 #include "nvn_shkey.h"
+#include <os/lock.h>   // the render pass call site table (site_id)
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -347,9 +348,9 @@ static void pool_mark_addressed(const pool_t *o, int kind) { ((pool_t *)o)->aske
 // A null pool (ported from S2Arm 05b91f86c, D-B3PR: a Switch 2 game made a 0x170-byte buffer in a null pool, BufferInitialize refused it, then the game asked that null pool for its
 // flags, and the host read pool->flags at 0x4 and crashed inside the host). The console's driver would dereference it too; why the game passes one is not known. The host does not
 // crash first: a red line (the first 8) with the game's call site, and 0 / NULL
-static int pool_null(const void *p, const char *who, uint64_t ra) {
+static int pool_null(const void *p, const char *who, uint64_t ra) {   // ra: the function's return address, the game's call site once dm_bigstack_caller has looked (these run through nvn_big_entry)
     if (p) return 0;
-    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) { module_t *m = module_of((void *)ra);
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) { ra = (uint64_t)(uintptr_t)dm_bigstack_caller((void *)(uintptr_t)ra); module_t *m = module_of((void *)ra);
         LOG("[RED] %s: the pool is a null pointer (called from %s+%#llx): returning 0, not read", who, m ? m->name : "?", m ? (unsigned long long)(ra - (uint64_t)m->base) : (unsigned long long)ra); }
     return 1;
 }
@@ -993,15 +994,20 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     acq_sync_waited(o, timeout);
     return sync_wait_plain(o, timeout);
 }
+// hle_thread.c: a zero-timeout poll of a GPU fence noted for the thread's next SleepThread or yield, which then ends when the fence completes (DM_NVN_SYNCPOLL_WAKE); none in graphics unit tests
+__attribute__((weak)) void dm_syncpoll_note(const volatile uint64_t *done, uint64_t fence) { (void)done; (void)fence; }
 static NVNsyncWaitResult sync_wait_plain(const sync_t *o, uint64_t timeout) {
     // Never fenced since its Initialize: no GPU work stands behind it, so it is signalled. PRAGMATA initializes its two frame syncs again at a screen change (the Initial Settings
     // menu's Next) and then waits 15 s on the one it has not fenced yet, aborting on TIMEOUT_EXPIRED or FAILED (main+0x4a8cf0) once two frames are in flight: a shipped path,
     // so on the console that wait does not expire. Answered as a timeout (the host's rule from its first version, with no game behind it), the game aborted at once
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     // The polls (timeout 0) keep the core, as a satisfied wait does on Horizon; the waits after them give it away while they block
-    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; int gw=gpu_wait_begin(); uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); gpu_wait_end(gw); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
+    // A poll that finds its GPU fence unreached (a fence, or a queue receipt the replay has published; the acquire syncs, fenced 2 and 4, keep their own paths): the thread's next
+    // SleepThread or yield waits for that fence's completion, as long as it would have slept (hle_thread.c dm_syncpoll_note; KTGL's fence polls, Pokémon Pokopia main+0x17aad60)
+    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; if(!timeout) { uint64_t f=nvn_sync_published_fence(o); if(f) dm_syncpoll_note(mtl_done_word(),f); } int gw=gpu_wait_begin(); uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); gpu_wait_end(gw); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
     if (w(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    if (!timeout && o->fenced == 1) dm_syncpoll_note(mtl_done_word(), o->fence);
     int gw = gpu_wait_begin();
     uint64_t t0 = now_ns(); int ok = w(o->fence, timeout); atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
     gpu_wait_end(gw);
@@ -1009,16 +1015,23 @@ static NVNsyncWaitResult sync_wait_plain(const sync_t *o, uint64_t timeout) {
 }
 NVN(nvnEventBuilderSetDefaults, void, NVNeventBuilder *b) { memset(b, 0, sizeof(ev_builder_t)); }
 NVN(nvnEventBuilderSetStorage, void, NVNeventBuilder *b, const NVNmemoryPool *p, int64_t off) { *(ev_builder_t *)b = (ev_builder_t){(const pool_t *)p, off}; }
+static void nq_evt_register(volatile uint32_t *word, const void *pool, uint64_t size, int64_t off);   // nvn_queue.inc: DM_NVN_EVWAIT_TRACE names each word's pool and offset
 NVN(nvnEventInitialize, NVNboolean, NVNevent *e, const NVNeventBuilder *b) {
     const ev_builder_t *s = (const ev_builder_t *)b;
     if (!s->pool || !s->pool->mem) { LOG("[RED] EventInitialize has no storage"); return 0; }
-    *(ev_t *)e = (ev_t){MAGIC('E', 'V', 'N', 'T'), (volatile uint32_t *)(s->pool->mem + s->off), s->pool, s->off}; return 1;
+    *(ev_t *)e = (ev_t){MAGIC('E', 'V', 'N', 'T'), (volatile uint32_t *)(s->pool->mem + s->off), s->pool, s->off};
+    nq_evt_register(((ev_t *)e)->val, s->pool->mem, s->pool->size, s->off);
+    return 1;
 }
 // Assassin's Creed Revelations asks an event for its storage and maps that pool at start-up; a null pool crashed it in MemoryPoolMap
 NVN_NOPROTO(nvnEventGetMemoryPool, NVNmemoryPool *, const NVNevent *e) { return (NVNmemoryPool *)((const ev_t *)e)->pool; }
 NVN_NOPROTO(nvnEventGetMemoryOffset, int64_t, const NVNevent *e) { return ((const ev_t *)e)->off; }
 NVN(nvnEventFinalize, void, NVNevent *e) { ((ev_t *)e)->magic = 0; }
-NVN(nvnEventGetValue, uint32_t, const NVNevent *e) { return atomic_load_explicit((_Atomic uint32_t *)((const ev_t *)e)->val,memory_order_acquire); }
+// hle_thread.c: an event poll's SleepThread woken when the word it read is written (DM_NVN_EVPOLL_WAKE); none in graphics unit tests
+__attribute__((weak)) void dm_evpoll_note(volatile uint32_t *word, uint32_t v) { (void)word; (void)v; }
+__attribute__((weak)) void dm_evpoll_publish(volatile uint32_t *word) { (void)word; }
+// The read is noted for the calling thread's next SleepThread, which then ends when the word is written (hle_thread.c dm_evpoll_note, DM_NVN_EVPOLL_WAKE)
+NVN(nvnEventGetValue, uint32_t, const NVNevent *e) { volatile uint32_t *w = ((const ev_t *)e)->val; uint32_t v = atomic_load_explicit((_Atomic uint32_t *)w,memory_order_acquire); dm_evpoll_note(w, v); return v; }
 static void ev_signal(const ev_t *e, int mode, uint32_t v) { nvn_event_publish(e->val,mode,v); }
 NVN(nvnEventSignal, void, NVNevent *e, NVNeventSignalMode m, uint32_t v) { ev_signal((const ev_t *)e, m, v); }
 
@@ -1587,10 +1600,151 @@ static const tex_t *tex_snap(void *rec_, size_t off, int k, const NVNtexture *t,
     }
     return s;
 }
+// The guest call site of each render pass (DM_NVN_PASS_LR; docs/reference/rendering.md "Which game function sets each pass's targets"): SetRenderTargets records, in its record's
+// padding (p_set_rt.site), the id of its call site: its return address in the game, as DispatchCompute records its own (the thunk is a tail jump, so the host function's return
+// address is the call site), and the return address one guest frame up, the caller of the function that called it, for engines that bind every pass through one function
+// (Ocarina of Time's main bind main+0x23dae0 has about 60 callers). The replay prints them on DM_NVN_PASSDUMP's P and E rows and DM_NVN_GPUPROF's render pass rows (nvn_mtl.m
+// pass_site_text), as main+offset. The pairs are kept in a table (an id each, at most SITE_MAX; past it 0, logged once), so the record keeps its size and a capture its layout.
+// On with DM_NVN_PASSDUMP or DM_NVN_GPUPROF set; DM_NVN_PASS_LR=1 turns it on alone, =0 off. Off, the record's site is 0 as before (rec() zeroes it)
+_Static_assert(offsetof(p_set_rt, site) == 236 && sizeof(p_set_rt) == 240, "p_set_rt.site lies in the struct's padding");
+enum { SITE_MAX = 8192, SITE_HASH = 16384 };
+static struct { uint64_t lr, up; } g_site[SITE_MAX + 1];   // [id]: written once under g_site_mu before g_nsite counts it
+static uint32_t g_site_hash[SITE_HASH];   // (lr, up) -> id, open addressing, under g_site_mu
+static _Atomic uint32_t g_nsite; static os_unfair_lock g_site_mu = OS_UNFAIR_LOCK_INIT;
+static _Atomic int g_pass_lr = -1;
+int nvn_pass_site_alt_ok(void);
+static int pass_lr_on(void) {
+    int v = atomic_load_explicit(&g_pass_lr, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_NVN_PASS_LR"); int alt = nvn_pass_site_alt_ok(); v = e && *e ? strcmp(e, "0") != 0 : getenv("DM_NVN_PASSDUMP") || getenv("DM_NVN_GPUPROF") || alt;
+    int was = -1;
+    if (atomic_compare_exchange_strong(&g_pass_lr, &was, v)) {
+        if (v) LOG("[nvn] render passes tagged with their guest call site (%s): pass dump P / E rows and GPU profile pass rows name it", e && *e ? "DM_NVN_PASS_LR" : alt ? "for the profile's pass_alternate_sites" : "with DM_NVN_PASSDUMP or DM_NVN_GPUPROF");
+        else if (alt) LOG("[nvn] DM_NVN_PASS_LR=0: no render pass is tagged with its call site, so the profile's pass_alternate_sites name none"); }
+    return atomic_load_explicit(&g_pass_lr, memory_order_relaxed);
+}
+// The id of call site (lr, up), made on first sight; 0 when the table is full
+static uint32_t site_id(uint64_t lr, uint64_t up) {
+    static __thread uint64_t t_lr, t_up; static __thread uint32_t t_id;   // a thread's last site: a pass's targets set again from the same place takes no lock
+    if (t_id && lr == t_lr && up == t_up) return t_id;
+    uint64_t h = (lr ^ (up * 0x9e3779b97f4a7c15ull)) * 0xff51afd7ed558ccdull; unsigned k = (unsigned)(h >> 50) & (SITE_HASH - 1);
+    uint32_t id = 0;
+    os_unfair_lock_lock(&g_site_mu);
+    for (;; k = (k + 1) & (SITE_HASH - 1)) {
+        uint32_t e = g_site_hash[k];
+        if (!e) { uint32_t n = atomic_load_explicit(&g_nsite, memory_order_relaxed);
+            if (n < SITE_MAX) { id = n + 1; g_site[id].lr = lr; g_site[id].up = up; g_site_hash[k] = id; atomic_store_explicit(&g_nsite, id, memory_order_release); }
+            else { static int full; if (!full++) LOG("[nvn] the render pass call site table is full (%d sites): later sites are not named", SITE_MAX); }
+            break; }
+        if (g_site[e].lr == lr && g_site[e].up == up) { id = e; break; }
+    }
+    os_unfair_lock_unlock(&g_site_mu);
+    if (id) { t_lr = lr; t_up = up; t_id = id; }
+    return id;
+}
+// A site's return addresses (host addresses: module_of names them), 0 when id is none (a capture's records from another process name none)
+int nvn_pass_site(uint32_t id, uint64_t *lr, uint64_t *up) {
+    if (!id || id > atomic_load_explicit(&g_nsite, memory_order_acquire)) return 0;
+    *lr = g_site[id].lr; *up = g_site[id].up; return 1;
+}
+// The profile's pass_alternate_sites (DM_NVN_PASS_ALT_LR; nvn_mtl.m pa_site_drop, rp_begin_ex_): passes whose site or caller is one of the profile's return addresses in main are drawn every
+// other frame, on the main build the addresses were found in (another build names none: its code is elsewhere). nvn_pass_site_alt_ok: the profile has such entries for this build
+static const uint32_t g_pa_sites_profile[] = DM_GAME_ALT_SITES;
+static const uint32_t *g_pa_sites = g_pa_sites_profile; static int g_pa_nsites = DM_GAME_ALT_SITE_N; static const char *g_pa_sites_build = DM_GAME_ALT_SITE_BUILD;   // t_pass_site sets its own
+static _Atomic int g_pa_sites_ok = -1;
+int nvn_pass_site_alt_ok(void) {
+    int r = atomic_load_explicit(&g_pa_sites_ok, memory_order_relaxed);
+    if (r >= 0) return r;
+    r = g_pa_nsites && !strcmp(dm_main_build(), g_pa_sites_build);
+    if (g_pa_nsites && !r) LOG("[nvn] pass_alternate_sites: main's build %s is not the build its %d sites were found in (%s): no pass is drawn every other frame by its call site", dm_main_build(), g_pa_nsites, g_pa_sites_build);
+    atomic_store_explicit(&g_pa_sites_ok, r, memory_order_relaxed); return r;
+}
+// Whether site id's return address or its caller's is one of them: asked by the replay thread alone, kept per id (0 not asked yet, 1 no, 2 yes)
+static uint8_t g_site_alt[SITE_MAX + 1];
+int nvn_pass_site_alt(uint32_t id) {
+    if (!id || id > SITE_MAX || !nvn_pass_site_alt_ok()) return 0;
+    if (g_site_alt[id]) return g_site_alt[id] == 2;
+    uint64_t ra[2]; int hit = 0;
+    if (nvn_pass_site(id, &ra[0], &ra[1]))
+        for (int k = 0; k < 2 && !hit; k++) { module_t *m = ra[k] ? module_of((void *)(uintptr_t)ra[k]) : NULL;
+            if (m && !strcmp(m->name, "main")) for (int i = 0; i < g_pa_nsites && !hit; i++) hit = ra[k] - (uint64_t)(uintptr_t)m->base == g_pa_sites[i]; }
+    g_site_alt[id] = hit ? 2 : 1; return hit;
+}
+// As the pass dump's P and E rows and the GPU profile's pass rows print it (nvn_mtl.m): " site main+0x… from main+0x…", the caller only when known; "" for none
+const char *nvn_pass_site_text(uint32_t id, char *b, size_t n) {
+    uint64_t lr, up; if (!n) return b; b[0] = 0; if (!nvn_pass_site(id, &lr, &up)) return b;
+    module_t *m = module_of((void *)(uintptr_t)lr), *mu = up ? module_of((void *)(uintptr_t)up) : NULL;
+    int o = snprintf(b, n, " site %s+%#llx", m ? m->name : "?", m ? (unsigned long long)(lr - (uint64_t)(uintptr_t)m->base) : (unsigned long long)lr);
+    if (mu && o > 0 && (size_t)o < n) snprintf(b + o, n - (size_t)o, " from %s+%#llx", mu->name, (unsigned long long)(up - (uint64_t)(uintptr_t)mu->base));
+    return b;
+}
+// The return address one guest frame up from an NVN function entered through its tail-jumping thunk, given that function's own frame (__builtin_frame_address(0)): its saved frame
+// pointer is the guest's x29, whose frame record holds the guest function's own return address. 0 when that does not look like a frame record of the guest stack just above
+// (16-byte aligned, above this frame, within 64 KB) or the address is in no module. The low 47 bits: a return address the guest signed (pacibsp) carries its signature above them
+static uint64_t guest_up_ra(const uint64_t *fp0) {
+    uint64_t f1 = fp0[0];
+    if ((f1 & 15) || f1 <= (uint64_t)(uintptr_t)fp0 || f1 - (uint64_t)(uintptr_t)fp0 > 65536) return 0;
+    uint64_t ra = ((const uint64_t *)(uintptr_t)f1)[1] & 0x00007fffffffffffull;
+    return module_of((void *)(uintptr_t)ra) ? ra : 0;
+}
+// The engine's bind wrappers a pass's site is named past (profile key pass_lr_skip; NX18-X2.0 s2-ghidra-2026-11-28.md, E7): main offset ranges of one main build. Some engines bind
+// every pass through two or more layers, so the call site and the caller one frame up are the same few wrapper addresses for every pass (Pokémon Pokopia: every draw-time bind
+// returns to main+0x1144c44 from main+0x17b6b74, two KTGL layers; Fortune's Weave binds through four virtual gxc wrappers, main+0x55d50..+0x55ec0; Fast Fusion through FrameBuffer
+// wrappers main+0xf5500 / +0xf58c4 and gfx::SetRenderTargets main+0x109f80). With the key, a site whose return address lies in a range is named by the first return address up the
+// guest's frame chain outside them (at most LR_WALK frames; saved x30 stripped of its pointer signature), and that one's caller: the same table and text as before, so the pass dump,
+// the GPU profile, gpuprof.py --by site and pass_alternate_sites name the owner. Only on the main build the ranges were found in
+enum { LR_WALK = 8 };
+static const uint32_t g_lr_skip_profile[] = DM_GAME_LR_SKIP;
+static const uint32_t *g_lr_skip = g_lr_skip_profile; static int g_lr_nskip = DM_GAME_LR_SKIP_N; static const char *g_lr_skip_build = DM_GAME_LR_SKIP_BUILD;   // t_pass_site sets its own
+static _Atomic int g_lr_skip_ok = -1;
+static int lr_skip_ok(void) {
+    int r = atomic_load_explicit(&g_lr_skip_ok, memory_order_relaxed);
+    if (r >= 0) return r;
+    r = g_lr_nskip && !strcmp(dm_main_build(), g_lr_skip_build);
+    if (g_lr_nskip) { if (r) LOG("[nvn] pass_lr_skip: render pass sites named past %d bind wrapper ranges of main, up to %d frames up the guest's frame chain", g_lr_nskip, LR_WALK);
+                      else LOG("[nvn] pass_lr_skip: main's build %s is not the build its %d ranges were found in (%s): sites are the SetRenderTargets call and its caller", dm_main_build(), g_lr_nskip, g_lr_skip_build); }
+    atomic_store_explicit(&g_lr_skip_ok, r, memory_order_relaxed); return r;
+}
+static int lr_skipped(uint64_t ra) {   // a return address inside one of the ranges, in main
+    module_t *m = module_of((void *)(uintptr_t)ra); if (!m || strcmp(m->name, "main")) return 0;
+    uint64_t o = ra - (uint64_t)(uintptr_t)m->base;
+    for (int i = 0; i < g_lr_nskip; i++) if (o >= g_lr_skip[2 * i] && o < g_lr_skip[2 * i + 1]) return 1;
+    return 0;
+}
+// A frame record of the guest stack can be read: inside a readable region of this thread's stack (one region query a thread, then a range check)
+static __thread uint64_t t_stk_lo, t_stk_hi;
+static int stk_readable(uint64_t f) {
+    if (f >= t_stk_lo && f + 16 <= t_stk_hi) return 1;
+    vm_address_t a = (vm_address_t)f; vm_size_t sz = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return 0;   // vm_region_64: iOS has no mach_vm.h
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    if (a > f || !(info.protection & VM_PROT_READ)) return 0;
+    t_stk_lo = a; t_stk_hi = a + sz; return f + 16 <= t_stk_hi;
+}
+// The return addresses up the guest's frame chain from an NVN function's own frame (as guest_up_ra's first): ra[0] its guest caller's caller, ra[1] the next ... at most max; each
+// frame record above the last, 16-byte aligned, within 1 MB and readable, its address in a module. → how many
+static int guest_ras(const uint64_t *fp0, uint64_t *ra, int max) {
+    uint64_t f = fp0[0], below = (uint64_t)(uintptr_t)fp0; int n = 0;
+    while (n < max) {
+        if ((f & 15) || f <= below || f - below > (n ? 1048576u : 65536u) || !stk_readable(f)) break;
+        const uint64_t *rec = (const uint64_t *)(uintptr_t)f; uint64_t r = rec[1] & 0x00007fffffffffffull;
+        if (!module_of((void *)(uintptr_t)r)) break;
+        ra[n++] = r; below = f; f = rec[0];
+    }
+    return n;
+}
+// The site a pass is named by: its SetRenderTargets call (ra) and the caller one guest frame up, or with pass_lr_skip past the wrapper ranges
+static uint32_t site_pick(uint64_t ra, const uint64_t *fp0) {
+    if (!g_lr_nskip || !lr_skip_ok() || !lr_skipped(ra)) return site_id(ra, guest_up_ra(fp0));
+    uint64_t c[LR_WALK + 1]; c[0] = ra; int n = 1 + guest_ras(fp0, c + 1, LR_WALK), k = 0;
+    while (k < n - 1 && lr_skipped(c[k])) k++;   // the first outside the ranges; the chain's last when every one is inside
+    return site_id(c[k], k + 1 < n ? c[k + 1] : 0);
+}
 NVN(nvnCommandBufferSetRenderTargets, void, NVNcommandBuffer *c, int n, const NVNtexture *const *ct, const NVNtextureView *const *cv,
     const NVNtexture *dt, const NVNtextureView *dv) {
     if (n < 0 || n > 8) { LOG("[RED] SetRenderTargets count %d", n); n = n < 0 ? 0 : 8; }
     p_set_rt *r = REC_SNAP(c, OP_SET_RT, p_set_rt, n + 1); r->n = n;
+    if (pass_lr_on()) { uint64_t ra = (uint64_t)__builtin_return_address(0); r->site = module_of((void *)(uintptr_t)ra) ? site_pick(ra, __builtin_frame_address(0)) : 0; }
     for (int i = 0; i < n; i++) { r->color[i] = ct ? tex_snap(r, SNAP_OFF(p_set_rt), i, ct[i], (uint64_t)__builtin_return_address(0)) : NULL; copy_view(&r->cview[i], &r->has_cview[i], cv ? cv[i] : NULL); }
     r->depth = tex_snap(r, SNAP_OFF(p_set_rt), n, dt, (uint64_t)__builtin_return_address(0)); copy_view(&r->dview, &r->has_dview, dv);
     for (int i = 0; i < n; i++) if (r->color[i]) mtl_tex_gpu_written(r->color[i]);
@@ -2339,8 +2493,9 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 // The swap chain's textures AcquireTexture hands out: the first nactive (SetNumActiveTextures; the rest stay the game's, unused), or all of them. Super Mario Bros. Wonder sets 2 of its 3
 // (reported by the S2Arm project), which keeps one frame fewer queued than rotating through all three
 static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
+static int wa_log(void);   // DM_NVN_WIN_ACTIVE_LOG, read when the first window is made (below)
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
-    const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
+    const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w; wa_log();
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->native = s->native; o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
     memcpy(o->tex, s->tex, sizeof o->tex);
     LOG("[nvn] WindowInitialize swap chain %d textures (%d active), interval %d, first %dx%d format %#x", o->ntex, window_active(o), o->interval,
@@ -2354,11 +2509,38 @@ NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { return window_interv
 // there were in its 300 frames
 static _Atomic uint64_t g_itv_changes;
 static int itv_log(uint64_t n) { return n <= 8 || !(n & (n - 1)); }
+static uint64_t g_itv_ra;   // the last change's caller (t_nvn)
+// How many window textures a game keeps active while it runs (DM_NVN_WIN_ACTIVE_LOG=1, a diagnostic, off by default): Ocarina of Time (main+0x11e7c80, called from main+0x11e7a50)
+// and Donkey Kong Bananza (main+0x157d438) switch between 2 and 3 of their 3 by their own measure, and a third texture in the rotation can add a frame of latency where 2 would
+// hold the rate (NX18-X2.0 zelda-ghidra-2026-11-28.md, s2-ghidra-2026-11-28.md). On, each change of the active count is a line with its caller and the present it came at (the
+// first 8, then each whose count is a power of two, as the interval's changes), and the timing summary every 300 frames gives the presents made at each count and the changes.
+// Read once
+static _Atomic int g_wa_log = -1;
+static _Atomic uint64_t g_wa_changes, g_wa_at[5];   // changes of the active count; presents by the count active then (1, 2, 3, 4 or more; [0] unused)
+static int wa_log(void) {
+    int v = atomic_load_explicit(&g_wa_log, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_NVN_WIN_ACTIVE_LOG"); v = e && *e && strcmp(e, "0") != 0;
+    int was = -1; if (atomic_compare_exchange_strong(&g_wa_log, &was, v) && v) LOG("[nvn] DM_NVN_WIN_ACTIVE_LOG: each change of the window's active textures logged, and the presents at each count every 300 frames");
+    return atomic_load_explicit(&g_wa_log, memory_order_relaxed);
+}
+// ra: the game's call site. nvnWindowSetNumActiveTextures runs on the big host stack (nvn_big_entry) when a game thread calls it on its own stack, and its return address is then
+// the entry's (dm_bigstack_ret), so the caller comes from dm_bigstack_caller. g_wa_ra: the last change's caller (t_nvn)
+static uint64_t g_wa_ra;
+static void wa_change(const win_t *o, int from, int to, uint64_t ra) {
+    uint64_t n = atomic_fetch_add(&g_wa_changes, 1) + 1; g_wa_ra = ra;
+    if (!itv_log(n)) return;
+    module_t *m = module_of((void *)(uintptr_t)ra); char nth[48] = ""; if (n > 8) snprintf(nth, sizeof nth, ", change %llu", (unsigned long long)n);
+    LOG("[nvn] the game sets its window's active textures %d → %d of %d at present %llu (from %s+%#llx%s)", from, to, o->ntex, (unsigned long long)o->presents, m ? m->name : "?",
+        m ? (unsigned long long)(ra - (uint64_t)(uintptr_t)m->base) : (unsigned long long)ra, nth);
+}
 NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
     v = itv_in(v);
     if (((win_t *)w)->interval != v) { uint64_t n = atomic_fetch_add(&g_itv_changes, 1) + 1;
-        if (itv_log(n)) { module_t *m = module_of(__builtin_return_address(0)); char nth[48] = ""; if (n > 8) snprintf(nth, sizeof nth, ", change %llu", (unsigned long long)n);
-            LOG("[nvn] the game sets present interval %d → %d (from %s+%#llx%s)", ((win_t *)w)->interval, v, m ? m->name : "?", m ? (unsigned long long)((uint64_t)__builtin_return_address(0) - (uint64_t)m->base) : 0ULL, nth); } }
+        // the game's call site: on a game thread's own stack this runs on the big host stack (nvn_big_entry), and its return address is the entry's (dm_bigstack_caller)
+        uint64_t ra = (uint64_t)(uintptr_t)dm_bigstack_caller(__builtin_return_address(0)); g_itv_ra = ra;
+        if (itv_log(n)) { module_t *m = module_of((void *)(uintptr_t)ra); char nth[48] = ""; if (n > 8) snprintf(nth, sizeof nth, ", change %llu", (unsigned long long)n);
+            LOG("[nvn] the game sets present interval %d → %d (from %s+%#llx%s)", ((win_t *)w)->interval, v, m ? m->name : "?", m ? (unsigned long long)(ra - (uint64_t)m->base) : 0ULL, nth); } }
     ((win_t *)w)->interval = v;
 }
 NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
@@ -3224,7 +3406,7 @@ static void power_line(uint64_t frame) {
 #endif
     uint64_t iw = pw.cpu_energy.task_interrupt_wakeups, idw = pw.cpu_energy.task_platform_idle_wakeups, g = pw.gpu_energy.task_gpu_utilisation;
     static uint64_t pgbusy; uint64_t gbusy = mtl_gpu_busy_ns();   // the host's own GPU busy time (nvn_mtl.m)
-    if (pt && t > pt) { double s = (t - pt) / 1e9; char yt[1536]; dm_yield_top(yt, sizeof yt);
+    if (pt && t > pt) { double s = (t - pt) / 1e9; char yt[3072]; dm_yield_top(yt, sizeof yt);   // 3072: with DM_YIELD_SITES each row adds its 4 sites
         double nf = frame > pf ? (double)(frame - pf) : 1;   // per frame: the fair comparison when one build holds the frame rate better than another
         char gt[96] = ""; if (g > pg) snprintf(gt, sizeof gt, ", %.1f ms/s by the system's count (task_gpu_utilisation)", (g - pg) / 1e6 / s);
         LOG("[nvn] power up to frame %llu: CPU energy %.2f W, %.1f mJ per frame (%.1f fps); CPU %.0f%% (100 = one core), %.0f%% of it on performance cores; wakeups %.0f/s (out of platform idle %.0f); GPU %.1f ms/s busy (the host's command buffers, overlaps merged)%s; thermal %d; top yielders: %s", frame,
@@ -3304,7 +3486,7 @@ static void power_line(uint64_t frame) {
         char tc[400]; dm_thread_cpu(tc, sizeof tc, s);
         // Then the wake sources per second, to tell what drives the power line's wakeups: the host's sleeps and handoff polls (dm_wake_stats), the queue replay's 1 ms event polls
         // (nvn_queue.inc nq_worker) and the encode thread's wakes (nvn_rec.h rec_thread)
-        char wk[2048]; dm_wake_stats(wk, sizeof wk, s); uint64_t nqp = atomic_load_explicit(&nq_event_polls, memory_order_relaxed), rw = mtl_rec_wakes();
+        char wk[3072]; dm_wake_stats(wk, sizeof wk, s); uint64_t nqp = atomic_load_explicit(&nq_event_polls, memory_order_relaxed), rw = mtl_rec_wakes();   // wk 3072: the event polls' and the GPU sync polls' parts after the rest
         static uint64_t pab, pgwb; uint64_t ab = atomic_load_explicit(&g_acq_blocks, memory_order_relaxed), gwb = atomic_load_explicit(&g_gpu_wait_blocks, memory_order_relaxed);   // acquires that blocked for the display, the game's queue finishes and sync waits that blocked for the GPU (nvn_acquire_block)
         char tcr[400] = ""; if (dm_power_detail_on()) dm_tcore_text(tcr, sizeof tcr, s);   // the frame chain's threads by core type (dm_tcore_sample)
         LOG("[nvn] threads up to frame %llu: CPU %s; wake sources per second: %s; NVN queue event polls of 1 ms %.0f; encode thread wakes %.0f; acquires blocked for the display %.0f; queue finishes and sync waits blocked for the GPU %.0f%s",
@@ -3382,6 +3564,10 @@ static void tsummary(uint64_t frame) {
     LOG("[nvn] timing up to frame %llu:%s%s", frame, line, uin + (*uin ? 1 : 0));   // the timing items end with ";": the note follows after one space
     { static uint64_t pic; uint64_t ic = atomic_load(&g_itv_changes);   // the game's own pacing at work: a game that drops to its half rate and back does it here
       if (ic != pic) LOG("[nvn] present interval up to frame %llu: the game changed it %llu times (%llu since the start)", frame, (unsigned long long)(ic - pic), (unsigned long long)ic); pic = ic; }
+    if (wa_log()) { static uint64_t pa[5], pc; uint64_t a[5], c = atomic_load(&g_wa_changes); for (int i = 1; i < 5; i++) a[i] = atomic_load_explicit(&g_wa_at[i], memory_order_relaxed);   // DM_NVN_WIN_ACTIVE_LOG
+      LOG("[nvn] window active textures up to frame %llu: presents at 1 %llu / at 2 %llu / at 3 %llu / at 4 or more %llu; changes %llu (%llu since the start)", frame, (unsigned long long)(a[1] - pa[1]),
+          (unsigned long long)(a[2] - pa[2]), (unsigned long long)(a[3] - pa[3]), (unsigned long long)(a[4] - pa[4]), (unsigned long long)(c - pc), (unsigned long long)c);
+      memcpy(pa, a, sizeof pa); pc = c; }
     { void mtl_pso_line(char *, size_t); char pl[1536]; mtl_pso_line(pl, sizeof pl); LOG("[nvn] pipelines up to frame %llu: %s", frame, pl); }   // 1536: with every wait reason, the compute part and the pulling-base kick counts the line is about 900 characters at five-digit counts and times, and about 980 at seven-digit ones, too near the old 1024
     double tgt = 1000.0 / mtl_fps_target();   // milliseconds one frame should take: 16.7 at 60 fps, 33.3 when the game itself asks for 30 (the over-time / dropped-frame counts below use it)
     { unsigned n = g_tn[0] < TWIN ? g_tn[0] : TWIN, over = 0; double v[TWIN];   // frame interval gets its own line (M1 baseline): number of frames longer than one frame period in this window and p99
@@ -3622,6 +3808,8 @@ static _Atomic uint64_t g_itv2_since;   // start of the game's current run of ev
 // Frame step (patch_nso.py FRAME_STEP: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0): the game no longer picks an interval. The host hands it each frame's step in whole vsyncs
 // (fstep_tick, nvn_fstep.h) and presents follow the hold k it decides with it
 __attribute__((weak)) uint8_t *dm_fps_state;   // loader.c; graphics unit tests have no loader
+__attribute__((weak)) void dm_state_env_tick(uint64_t presents) { (void)presents; }   // loader.c: the build's game switches in the state page again (ENV rows, state_env_apply), about once a second
+__attribute__((weak)) _Atomic(uint32_t *) dm_interval_floor;   // loader.c: the interval floor's word (patch_nso.py "Interval floor"); graphics unit tests have no loader
 __attribute__((weak)) int dm_fps_step_max;   // loader.c: the largest step the stubs give the game (0 = FSTEP_MAX; upstream 1e3fd031)
 __attribute__((weak)) void dm_fps_lock_tick(void) {}   // hle_fpslock.c: engine frame limits in game memory (Monster Hunter Rise); graphics unit tests have no host
 static int g_engine_stub = 1;   // the weak dm_fps_lock_engine's answer, for graphics unit tests (t_nvn sets it)
@@ -3923,6 +4111,7 @@ static int display_mode(void) {   // present_cfg's choice, also before its first
     if (g_hz >= 0) return g_display_mode;
     const char *m = getenv("DM_PRESENT_INTERVAL"); return m ? !strcmp(m, "display") : DM_GAME_PRESENT_DISPLAY;
 }
+static int floor_on(void);   // below: a main with an interval floor the host writes
 static int present_cap_base(void) {   // the cap the target asks for (fps_present_cap without the engine hold)
     if (dm_fps_state || fps_high()) return fps_step_cap();
     if (g_present_cap < 0) {
@@ -3930,6 +4119,8 @@ static int present_cap_base(void) {   // the cap the target asks for (fps_presen
         g_present_cap=t==30||t==60?t:t==120?60:0;   // 120 here: not this game's (fps_high), so it runs at 60
         if (g_present_cap && !dm_fps_lock_engine() && display_mode())
             LOG("[nvn] present cap %d fps (%s) applied by the present interval alone: display mode, and this main has no engine frame limit the host writes", g_present_cap, e ? "DM_FPS_TARGET" : "game profile fps_target");
+        else if (g_present_cap && !dm_fps_lock_engine() && floor_on())
+            LOG("[nvn] present cap %d fps (%s) left to the game: it picks its own present interval, held to at least 2 at 30 fps and during a hold by its interval floor", g_present_cap, e ? "DM_FPS_TARGET" : "game profile fps_target"), g_present_cap = 0;
         else if (g_present_cap && !dm_fps_lock_engine()) {
             LOG("[nvn] present cap %d fps (%s) not applied: this main has neither a frame step nor an engine frame limit the host writes, so the game's own present interval stays", g_present_cap, e ? "DM_FPS_TARGET" : "game profile fps_target");
             g_present_cap=0;
@@ -3944,16 +4135,43 @@ static int present_cap_base(void) {   // the cap the target asks for (fps_presen
 // (display mode without a limiter, present_cap_base: Red Dead Redemption): such a game steps by the time that passed, so the hold is the present cap alone, as its 30 fps choice is.
 // Not for a frame step (fps_step_cap holds it), a 120 fps target (high_cap_tick's 60) or no cap at all (game mode without a limiter: the game's own present interval, never the host's)
 static _Atomic int g_engine_hold;   // 0, or the causes (CAP_HEAT, CAP_LOW_POWER) while the hold is on
-static int engine_hold_applies(void) {
+// An interval floor (patch_nso.py "Interval floor": the profile's interval_floor, Super Mario Bros. Wonder – Nintendo Switch 2 Edition): the game picks its own present interval and
+// steps by it, so the host caps nothing; its controller's minimum is raised to the word the host writes here, 2 (30 fps, the game's own 30 fps path) while the target is 30 or the
+// hold is on, 1 otherwise. Such a main is paced by the host for the hold at a target of 60 or 0 (the game's own up to 60): the present cap stays the game's own interval
+static int floor_target(void) {   // the target the floor follows: 30, or 60 for any other (0, the game's own choice, also runs up to 60)
+    static int t = -1;
+    if (t < 0) { const char *e = getenv("DM_FPS_TARGET"); t = (e ? atoi(e) : DM_GAME_FPS_TARGET) == 30 ? 30 : 60; }
+    return t;
+}
+static int floor_on(void) {   // a main with the floor's word, and DM_INTERVAL_FLOOR is not 0 (=0: the word stays 0 and the game's own minimum stands, the off side of its A/B)
     static int v = -1;
-    if (v < 0) v = !dm_fps_state && !fps_high() && present_cap_base() == 60;   // 60 here: a limiter the host writes, or display mode (present_cap_base keeps no cap otherwise)
+    if (v < 0) {
+        const char *e = getenv("DM_INTERVAL_FLOOR");
+        v = atomic_load_explicit(&dm_interval_floor, memory_order_acquire) && !(e && !strcmp(e, "0"));
+        if (!v && e && !strcmp(e, "0") && atomic_load_explicit(&dm_interval_floor, memory_order_acquire)) LOG("[nvn] interval floor off (DM_INTERVAL_FLOOR=0): the game's own interval range, no hold reaches it");
+    }
     return v;
 }
+static int engine_hold_applies(void) {
+    static int v = -1;
+    if (v < 0) v = !dm_fps_state && !fps_high() && (present_cap_base() == 60 || (floor_on() && floor_target() == 60));   // 60 here: a limiter the host writes, or display mode (present_cap_base keeps no cap otherwise), or an interval floor
+    return v;
+}
+static void interval_floor_tick(uint64_t presents, int hold) {   // before the hold's own work: at a target of 30 the hold does not apply, and the floor is 2 all the same
+    uint32_t *at = atomic_load_explicit(&dm_interval_floor, memory_order_acquire);
+    if (!at || !floor_on()) return;
+    uint32_t want = floor_target() == 30 || hold ? 2 : 1, was = __atomic_load_n(at, __ATOMIC_RELAXED);   // the target is read once: after the first write only the hold changes it, and the hold's line says so
+    if (want == was) return;
+    __atomic_store_n(at, want, __ATOMIC_RELAXED);
+    if (!was) LOG("[nvn] interval floor %u vsync%s at present %llu (the game picks its own interval, at least this; %s): the hold %s", want, want == 1 ? "" : "s", (unsigned long long)presents,
+                  floor_target() == 30 ? "30 fps target" : "target 60", floor_target() == 30 ? "is not needed" : "raises it to 2 while heat or Low Power Mode lasts");
+}
 void nvn_engine_hold_tick(uint64_t presents) {   // once per present (nvnQueuePresentTexture); t_thermal drives it with its own clock
-    if (!engine_hold_applies()) return;
+    if (!engine_hold_applies()) { interval_floor_tick(presents, 0); return; }
     int th = thermal_capped(), was = atomic_load(&g_engine_hold);
-    if (!th != !was) LOG("[nvn] %s %d → %d fps at present %llu (%s)", dm_fps_lock_engine() ? "engine frame limit" : "present cap", was ? 30 : 60, th ? 30 : 60, (unsigned long long)presents, th ? thermal_why(th) : "the cause has ended");
+    if (!th != !was) LOG("[nvn] %s %d → %d fps at present %llu (%s)", dm_fps_lock_engine() ? "engine frame limit" : atomic_load_explicit(&dm_interval_floor, memory_order_relaxed) ? "interval floor's hold" : "present cap", was ? 30 : 60, th ? 30 : 60, (unsigned long long)presents, th ? thermal_why(th) : "the cause has ended");
     atomic_store(&g_engine_hold, th);
+    interval_floor_tick(presents, th);
 }
 // hle_fpslock.c: why the engine limiter holds 30 now (thermal_why), or NULL: the target the profile or the launcher chose
 const char *nvn_fps_hold_why(void) { int h = atomic_load(&g_engine_hold); return h ? thermal_why(h) : NULL; }
@@ -4388,10 +4606,12 @@ static const int *present_crop(const int win[4], int tw, int th, int lc[4]) {
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++;
+    if (atomic_load_explicit(&g_wa_log, memory_order_relaxed) > 0) { int a = window_active(o); atomic_fetch_add_explicit(&g_wa_at[a < 1 ? 1 : a > 4 ? 4 : a], 1, memory_order_relaxed); }   // DM_NVN_WIN_ACTIVE_LOG
     dm_ue_cvar_tick();
     nvn_heat_tick(o->presents);   // the heat ladder's own call site, for every game (nvn_heat.h)
     if (fps_high()) high_cap_tick();
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 4), (uint32_t)movie_30(), __ATOMIC_RELAXED);   // the stubs' copy of the 30 fps movie state (hle.h)
+    dm_state_env_tick(o->presents);   // a preset's switch the stubs read (a game switch: loader.c ENV rows of a state or switch page, state_env_apply) applies while the game runs
     int c = fps_step_cap();
     dr_tick();
     drs_gpu_tick(o->presents);   // GPU headroom under the game's dynamic resolution (DM_DRS_GPU_TARGET)
@@ -4615,7 +4835,7 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
     memset(buf, 0, sizeof(buf_t));
     // Physical pools supply pages to virtual pools; buffers must refer to ordinary or virtual pools.
     if (bb->pool && (bb->pool->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) return 0;
-    if (!bb->pool || !bb->pool->mem) { uint64_t ra = (uint64_t)__builtin_return_address(0); module_t *m = module_of((void *)ra);   // the call site: where a null pool comes from (S2Arm 05b91f86c)
+    if (!bb->pool || !bb->pool->mem) { uint64_t ra = (uint64_t)(uintptr_t)dm_bigstack_caller(__builtin_return_address(0)); module_t *m = module_of((void *)ra);   // the call site: where a null pool comes from (S2Arm 05b91f86c); through nvn_big_entry, dm_bigstack_caller
         LOG("[RED] BufferInitialize: pool has no storage (pool %p flags %#x offset %#llx size %#llx; called from %s+%#llx)", (const void *)bb->pool, bb->pool ? bb->pool->flags : 0, (unsigned long long)bb->off, (unsigned long long)bb->size,
             m ? m->name : "?", m ? (unsigned long long)(ra - (uint64_t)m->base) : (unsigned long long)ra); return 0; }
     // The NVN driver does not check a buffer's range against its pool, and the host's own GPU access never goes by the buffer: it takes an address and a length from the command (mtl_addr resolves it
@@ -5058,7 +5278,11 @@ static int active_count(int n, int ntex, const char *who) {
 }
 NVN_NOPROTO(nvnWindowBuilderSetNumActiveTextures, void, NVNwindowBuilder *b, int n) { WB(b)->nactive = active_count(n, WB(b)->ntex, "WindowBuilderSetNumActiveTextures"); }   // SetTextures may come after (ntex 0): window_active checks again
 NVN_NOPROTO(nvnWindowBuilderGetNumActiveTextures, int, const NVNwindowBuilder *b) { return WB(b)->nactive > 0 ? WB(b)->nactive : WB(b)->ntex; }
-NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) { win_t *o = (win_t *)w; o->nactive = active_count(n, o->ntex, "WindowSetNumActiveTextures"); }
+NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) {
+    win_t *o = (win_t *)w; int was = window_active(o);
+    o->nactive = active_count(n, o->ntex, "WindowSetNumActiveTextures");
+    if (wa_log() && window_active(o) != was) wa_change(o, was, window_active(o), (uint64_t)(uintptr_t)dm_bigstack_caller(__builtin_return_address(0)));
+}
 NVN_NOPROTO(nvnWindowGetNumActiveTextures, int, const NVNwindow *w) { return window_active((const win_t *)w); }
 
 // Command buffer memory usage: record bytes written in this recording (accumulated across segments; control entries are counted by GetControlMemoryUsed); the memory callback switch is ignored.

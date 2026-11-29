@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """dmsh_metalwa.py: automatic Metal GPU compiler workarounds after KosmicKrisp.
-KK3 rewrites spvSubgroupBallot as simd_or(uint(value) << lane) behind dm_mwa3, false in the Mac library (macOS 27.2+, fixed in macOS 27) and true in the iPhone's (by the compile's deployment target),
+KK3 rewrites spvSubgroupBallot as an always-inline helper, simd_or(uint(value) << lane) behind dm_mwa3, false in the Mac library (macOS 27.2+, fixed in macOS 27) and true in the iPhone's (by the compile's deployment target),
 threading the lane ID by value (uint, never thread uint&, avoiding Apple's #2825 out-of-line scalarization bug). KK9 guards loop breaks in subgroup functions unconditionally.
 With DMSH_TEST_METAL=1, compiles and runs t_metalwa.metal's bounded kernels on the GPU."""
 from pathlib import Path
@@ -191,6 +191,28 @@ class MetalWa(unittest.TestCase):
             if 'unable to find utility' in r.stderr or 'cannot be located' in r.stderr: self.skipTest('no Metal toolchain for ' + sdk)
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout
+
+    def llvm(self, src, opt='-O0'):   # the iPhone library's AIR as text (ios_metal.py's target and language), where dm_mwa3 is true
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'w.metal'; p.write_text(src)
+            r = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metal', '-S', '-emit-llvm', opt, '-mios-version-min=27.2', '-std=metal4.1', str(p), '-o', str(p.with_suffix('.ll'))],
+                               capture_output=True, text=True)
+            if 'unable to find utility' in r.stderr or 'cannot be located' in r.stderr: self.skipTest('no Metal toolchain for iphoneos')
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            return p.with_suffix('.ll').read_text()
+
+    @unittest.skipUnless(shutil.which('xcrun'), 'no xcrun')
+    def test_ballot_helper_always_inline(self):   # upstream f7f128a42 (issue #3405): metal -O1 left a plain-inline dm_mwa_ballot out of line in large shaders
+        out = W.apply(QUEUE, {3, 9})[0]
+        self.assertIn('static inline __attribute__((always_inline)) uint4 dm_mwa_ballot(bool value, uint lane)', out)
+        outlined = re.compile(r'(?m)^define .*dm_mwa_ballot')
+        # -O0 inlines only always_inline functions: the rewritten shader has no dm_mwa_ballot left as a function of its own, at -O0 or the build's -O1
+        for opt in ('-O0', '-O1'):
+            self.assertNotRegex(self.llvm(out, opt), outlined, opt)
+        # the negative control: the helper as it was (plain inline) stays out of line at -O0, so the check above can fail
+        plain = out.replace('static inline __attribute__((always_inline)) uint4 dm_mwa_ballot(', 'inline uint4 dm_mwa_ballot(')
+        self.assertNotEqual(plain, out)
+        self.assertRegex(self.llvm(plain), outlined)
 
     @unittest.skipUnless(shutil.which('xcrun'), 'no xcrun')
     def test_the_deployment_target_chooses(self):   # the Mac library's compile (dmsh_build.py MAC_METAL) and the iPhone's (ios_metal.py METAL)

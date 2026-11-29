@@ -196,7 +196,8 @@ class Images(unittest.TestCase):
 # libimobiledevice's afcclient as push_romfs.sh drives it: one command after the options and "--", files in the app's data container (here a folder),
 # and, as the real one does, exit status 0 even when the command fails (the error goes to stderr); a put does not make missing parent folders, rm needs -r for a
 # folder that is not empty, and rm -r asks on stdin unless -f. AFC_PUT_SHORT cuts a put off halfway; DLC_PUSH_FAIL fails every put into Documents/aoc;
-# AFC_NO_DEVICE finds no device with that UDID (a devicectl identifier, a device name, or one on Wi-Fi only).
+# AFC_NO_DEVICE finds no device with that UDID (a devicectl identifier, a device name, or one on Wi-Fi only). AFC_CAPACITY (bytes) gives the device that much room in all: devinfo then
+# reports FSFreeBytes (the capacity less the files' sizes) and a put stops when the device is full; without it devinfo is not answered, as an afcclient without the command
 FAKE_AFC = '''#!/usr/bin/env python3
 import json, os, shutil, sys
 from pathlib import Path
@@ -208,7 +209,12 @@ cmd = args[5]; flags = ''.join(a[1:] for a in args[6:] if a.startswith('-')); re
 root = Path(os.environ['AFC_DEVICE'])
 def at(p): return root / p.lstrip('/')
 def fail(msg): print('Error: ' + msg, file=sys.stderr); sys.exit(0)
-if cmd == 'put':
+cap = int(os.environ.get('AFC_CAPACITY') or 0)
+def used(): return sum(f.stat().st_size for f in root.rglob('*') if f.is_file())
+if cmd == 'devinfo':
+    if not cap: sys.exit(f'fake afcclient: no command {cmd}')
+    print(json.dumps({'Model': 'iPhone', 'FSTotalBytes': cap, 'FSFreeBytes': cap - used(), 'FSBlockSize': 4096}, indent=2))
+elif cmd == 'put':
     src, dst = Path(rest[0]), at(rest[1])
     if os.environ.get('DLC_PUSH_FAIL') and rest[1].startswith('/Documents/aoc'): fail('Failed to open remote file')
     if not dst.parent.is_dir(): fail('Not found (8)')
@@ -217,7 +223,9 @@ if cmd == 'put':
         shutil.copytree(src, dst, dirs_exist_ok=True)
     else:
         if dst.exists() and 'f' not in flags: fail('Failed to write into existing file without -f option')
-        data = src.read_bytes(); dst.write_bytes(data[:len(data) // 2] if os.environ.get('AFC_PUT_SHORT') else data)
+        data = src.read_bytes(); data = data[:len(data) // 2] if os.environ.get('AFC_PUT_SHORT') else data
+        if cap: data = data[:max(0, cap - used() + (dst.stat().st_size if dst.is_file() else 0))]   # a full device: the write stops there
+        dst.write_bytes(data)
 elif cmd == 'info':
     p = at(rest[0])
     if not p.exists(): fail('Failed to get file info: Not found (8)')
@@ -379,6 +387,33 @@ class AfcTransfers(unittest.TestCase):
         self.assertIn('incomplete', result.stderr)
         self.assertEqual((self.device / 'Documents/romfs.img').read_bytes(), old)
         self.assertNotIn('game files on the phone', result.stdout)
+
+    def old_image(self, size):   # a sparse file: the device counts its size, the Mac's disk barely any
+        with open(self.device / 'Documents/romfs.img', 'wb') as f: f.truncate(size)
+
+    def test_full_phone_removes_another_old_image_before_the_copy(self):
+        self.afc(); self.old_image(600 << 20)   # another game's image, larger than the 512 MB the script keeps free
+        self.env['AFC_CAPACITY'] = str((600 << 20) + self.img.stat().st_size - 1)   # no room for the new image beside it
+        result = self.push(); self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.device / 'Documents/romfs.img').read_bytes(), self.img.read_bytes())
+        calls = self.calls.read_text()
+        self.assertLess(calls.index('rm /Documents/romfs.img'), calls.index(' put '))
+        self.assertIn('removing the old Documents/romfs.img', result.stdout)
+
+    def test_full_phone_keeps_an_old_image_of_the_same_size(self):   # likely the same image again: it stays usable when the copy fails
+        self.afc(); size = self.img.stat().st_size; old = b'x' * size; (self.device / 'Documents/romfs.img').write_bytes(old)
+        self.env['AFC_CAPACITY'] = str(2 * size - 1)
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0); self.assertIn('romfs.img is unchanged', result.stderr)
+        self.assertEqual((self.device / 'Documents/romfs.img').read_bytes(), old)
+        self.assertNotIn('rm /Documents/romfs.img\n', self.calls.read_text().split(' put ')[0])
+
+    def test_room_for_both_keeps_the_old_image_until_the_rename(self):
+        self.afc(); self.old_image(600 << 20); self.env['AFC_CAPACITY'] = str(8 << 30)
+        result = self.push(); self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text()
+        self.assertGreater(calls.index('rm /Documents/romfs.img'), calls.index(' put '))
+        self.assertNotIn('removing the old', result.stdout)
 
     def test_unknown_device_is_named_before_any_copy(self):
         self.afc(); self.env['AFC_NO_DEVICE'] = '1'

@@ -7,6 +7,7 @@ void dm_thread_service_connect(void) {}   // threads started so far have nothing
 #include <sys/wait.h>
 #include <unistd.h>
 void mtl_present_screen(uint32_t w, uint32_t h) { (void)w; (void)h; }   // loader.c: a screen taller than 16:9; no renderer here
+int front_env_copy(const char *name, char *out, size_t cap) { const char *e = getenv(name); if (cap) snprintf(out, cap, "%s", e ? e : ""); return e != NULL; }   // loader.c state_env_apply: front.h's copy under the in-game menu's lock; getenv here, as hle_fctl.c's weak one
 
 struct dm_flags g_flag;
 uint64_t now_ns(void) { return 0; }

@@ -32,11 +32,26 @@ bool dm_shortcut_perform(const char *type);   // and one chosen while the app ru
 
 static char *g_argv[4]; static int g_argc;
 
+// A path as the start lines show it: Documents/..., <App>/... or ~/... (the app's data container), else the path itself. A log the player shares then carries no container
+// or bundle folder (the device's UUIDs), as the MetricKit lines already do (MemoryReports.swift)
+static NSString *log_path(NSString *p) {
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSArray<NSArray<NSString *> *> *roots = @[@[doc ?: @"", @"Documents"], @[NSBundle.mainBundle.resourcePath ?: @"", @"<App>"], @[NSHomeDirectory() ?: @"", @"~"]];
+    for (NSString *q in @[p, p.stringByStandardizingPath])
+        for (NSArray<NSString *> *r in roots)
+            for (NSString *root in @[r[0], r[0].stringByStandardizingPath]) {
+                if (!root.length || [root isEqualToString:@"/"]) continue;
+                if ([q isEqualToString:root]) return r[1];
+                if ([q hasPrefix:[root stringByAppendingString:@"/"]]) return [r[1] stringByAppendingString:[q substringFromIndex:root.length]];
+            }
+    return p;
+}
+
 // Documents/romfs.img, one RomFS image file (dm/tools/romfs_image.py, scripts/push_romfs.sh): only a complete one counts. Its index is written last and ends the file, so a copy cut off partway is skipped
 static int romfs_image_complete(NSString *path) {
     romfs_img *m = romfs_image_open(path.fileSystemRepresentation);
     if (!m) {
-        if (errno != ENOENT) fprintf(stderr, "[RED] boot: invalid RomFS image %s (errno=%d); trying the folders\n", path.fileSystemRepresentation, errno);
+        if (errno != ENOENT) fprintf(stderr, "[RED] boot: invalid RomFS image %s (errno=%d); trying the folders\n", log_path(path).UTF8String, errno);
         return 0;
     }
     romfs_image_close(m); return 1;
@@ -100,7 +115,7 @@ static void aoc_locate(void) {
         BOOL dir = NO;
         if (![fm fileExistsAtPath:d isDirectory:&dir] || !dir) continue;
         setenv("DM_AOC_DIR", d.fileSystemRepresentation, 0);
-        fprintf(stderr, "boot: DLC from %s\n", d.fileSystemRepresentation);
+        fprintf(stderr, "boot: DLC from %s\n", log_path(d).UTF8String);
         return;
     }
 }
@@ -165,7 +180,7 @@ static void cheats_locate(NSString *doc, NSString *res) {
         if ([name hasPrefix:@"."] || [fm fileExistsAtPath:to]) continue;
         if ([fm copyItemAtPath:[packed stringByAppendingPathComponent:name] toPath:to error:nil]) copied++;
     }
-    fprintf(stderr, "boot: cheats folder %s%s\n", dir.fileSystemRepresentation, copied ? [NSString stringWithFormat:@" (%d packed file(s) copied in)", copied].UTF8String : "");
+    fprintf(stderr, "boot: cheats folder %s%s\n", log_path(dir).UTF8String, copied ? [NSString stringWithFormat:@" (%d packed file(s) copied in)", copied].UTF8String : "");
 }
 
 // The device's pipeline archive (nvn_mtl.m pso4_init): DM_PSO_ARCHIVE's folder (off: none), else pso_archive/ beside pso_user.tsv (DM_PSO_USER, else in DM_SAVE's parent:
@@ -179,8 +194,8 @@ static void pso_archive_exclude(void) {
                   : s && *s ? [@(s).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_archive"] : nil;
     if (!dir) return;
     NSError *e = nil;
-    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e]) { fprintf(stderr, "boot: the pipeline archive folder %s could not be made: %s\n", dir.fileSystemRepresentation, e.localizedDescription.UTF8String); return; }
-    if (![[NSURL fileURLWithPath:dir isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", dir.fileSystemRepresentation, e.localizedDescription.UTF8String);
+    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e]) { fprintf(stderr, "boot: the pipeline archive folder %s could not be made: %s\n", log_path(dir).UTF8String, e.localizedDescription.UTF8String); return; }
+    if (![[NSURL fileURLWithPath:dir isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", log_path(dir).UTF8String, e.localizedDescription.UTF8String);
 }
 
 // Documents/log.txt onto descriptor 2, which the stream stderr, Swift's launcher log and crash.c's write(2, ...) all use (dm_log_redirect in log_redirect.h says why and how). It
@@ -307,7 +322,7 @@ static NSString *program_env(void) {
     }
     NSString *romfs = romfs_locate(prog);
     if (!romfs) return nil;
-    fprintf(stderr, "boot: game files %s\n", romfs.fileSystemRepresentation);
+    fprintf(stderr, "boot: game files %s\n", log_path(romfs).UTF8String);
     setenv("DM_ROMFS", romfs.fileSystemRepresentation, 0);
     // The offline pages (hle_web.c's web applet, the settings screen's game guide in LauncherArt.swift): build_ipa.sh always packs them into the app as html (p<N>/html for a program), beside the app's own game files.
     // A slim build's game files are Documents/romfs.img (push_romfs.sh), with no html beside them, so DM_HTML then names the app's copy. An env file's or the launch's DM_HTML still wins
@@ -317,7 +332,7 @@ static NSString *program_env(void) {
         BOOL bd = NO, ad = NO;
         if (!([fm fileExistsAtPath:beside isDirectory:&bd] && bd) && [fm fileExistsAtPath:app isDirectory:&ad] && ad) {
             setenv("DM_HTML", app.fileSystemRepresentation, 1);
-            fprintf(stderr, "boot: offline pages %s (none beside the game files)\n", app.fileSystemRepresentation);
+            fprintf(stderr, "boot: offline pages %s (none beside the game files)\n", log_path(app).UTF8String);
         }
     }
     setenv("DM_NVN_SHMAP", [dmdir stringByAppendingPathComponent:@"shader_map.tsv"].fileSystemRepresentation, 0);

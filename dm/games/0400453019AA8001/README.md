@@ -5,10 +5,12 @@ Program `0400453019AA8001`, version 2.0.0 (`v0` in the supplied NUP), SDK
 audio. The loaded modules are `main` and `sdk`. The host supplies the imports
 from the shipped NintendoSDK_movie module (`subsdk0`).
 
-**Crashes at boot on the iPhone** (NX 18 `904d2c01a`, two runs on an iPhone 18 Pro Max, 2026-11-27);
-not yet run on NX 18's Mac. The profile and everything below except this paragraph,
-[On NX 18](#on-nx-18) and [On the iPhone](#on-the-iphone) are upstream's (NXNative `0834cb6ae`, by
-seedds, made from a legally owned and acquired copy).
+**Crashed at boot on the iPhone** (NX 18 `904d2c01a`, two runs on an iPhone 18 Pro Max, 2026-11-27);
+the profile now cuts the allocator sizes that caused it, for this build (2026-11-28,
+[On the iPhone](#on-the-iphone)); not yet run with them on a device or on NX 18's Mac.
+The profile and everything below except this paragraph, [On NX 18](#on-nx-18) and
+[On the iPhone](#on-the-iphone) are upstream's (NXNative `0834cb6ae`, by seedds, made from a
+legally owned and acquired copy).
 
 ## On NX 18
 
@@ -17,8 +19,9 @@ seedds, made from a legally owned and acquired copy).
   alone (program 1 of the application), which NX 18 builds only with the development
   switch on (`NX18_DEV`, [docs/development.md](../../../docs/development.md)); without
   it the build stops with `This program isn't supported yet`.
-- Monolith's 60 GiB reservation fits the Mac's 64 GB alias region, not an iPhone's: see
-  [On the iPhone](#on-the-iphone) for what the profile tries there.
+- Monolith's 60 GiB reservation fits the Mac's 64 GB alias region, not an iPhone's. The
+  rewrite cuts it to 12 GB and its first arena to 512 MB + 128 KB on every platform, the
+  Mac included: see [On the iPhone](#on-the-iphone).
 - `mem_map_limit on` is in [`game.tsv`](game.tsv): upstream's host turns the pool
   limit on for every Switch 2 game (NXNative `a694f1799`), and it ran this game so.
 - Upstream's `geo_pairs.tsv` (four vertex/geometry pairs, for its mesh libraries of
@@ -35,8 +38,8 @@ seedds, made from a legally owned and acquired copy).
   upstream reads them (NXNative `b32d0bf3b`; [Monolith's shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers)).
   The other Monolith games' splits are unchanged. Not yet checked against the game's files:
   the next build's split should find upstream's 24,815 keys (this profile's `shader_map.tsv`).
-  The `skipped` lines in `rewrite_main.log` and `rewrite_sdk.log` are function patches that do not
-  apply to this build and are expected.
+  The `skipped` lines in `rewrite_sdk.log` are function patches that do not apply to this
+  build and are expected. `rewrite_main.log` has none: this build's `main` cuts are registered.
 
 ## On the iPhone
 
@@ -51,26 +54,71 @@ upstream fixed it there in Monolith's own code (`0100453019AA8000`, NXNative `b3
 the SDK's StandardAllocator gate cannot size a region the game asks for with
 `nn::os::AllocateAddressRegion` itself.
 
-What the profile does now (2026-11-27), without this program's `main` at hand to check:
+The upstream Switch 1 rule this profile tried first (2026-11-27) never matched this program:
+its two functions here are other code (PAC, the first-arena function 92 bytes shorter, the
+same five arena words at other offsets), so the rewrite skipped it and the game still stopped.
+What the profile does now (2026-11-28, read on this build's decompressed `main`; static, not
+yet run):
 
-- [`patches.py`](patches.py) carries upstream's Switch 1 rule, matched by its two complete
-  function fingerprints: it applies only if this build's functions and their callees are the
-  same code, word for word. The first arena becomes 512 MB + 128 KB, as upstream's, and the
-  outer region 12 GB rather than upstream's 4 GB, since this program opened pages up to
-  8.01 GiB into its region within 15 seconds on the Mac, beside the 4 GB first arena.
+- [`patches.py`](patches.py) registers six cuts for this `main` (`cecd4049…`), each original
+  word asserted when the build is rewritten (a mismatch stops it):
+
+  | Offset | Original → new | What |
+  |---|---|---|
+  | `main+0xadbb84` | `e001c0d2` → `6000c0d2` | outer region 60 GB → 12 GB (`mov x0`, passed to `AllocateAddressRegion` through `main+0xae29e0` and `main+0xae54a0`) |
+  | `main+0xae37b0` | `e98340b2` → `e9ff9fd2` | first arena bump size, low part |
+  | `main+0xae37bc` | `4900a0f2` → `4900a4f2` | first arena bump size: 512 MB + 128 KB + 64 KB - 1 |
+  | `main+0xae37f8` | `ea7b5fb2` → `ea8361b2` | first arena subtraction, sign extension |
+  | `main+0xae3804` | `caffbff2` → `caffbbf2` | first arena subtraction: -(512 MB + 128 KB) |
+  | `main+0xae3814` | `2800c0f2` → `4800a4f2` | first arena stored capacity: 512 MB + 128 KB |
+
+  The replacement words are upstream's for the Switch 1 program (NXNative `b32d0bf3b`); the
+  arena still starts at the region's base, and its small-object allocator checks the stored
+  capacity before each commit. The same cuts by function (16 and 604 bytes, `MATCH_CUTS`)
+  carry over to a later build whose two functions are the same code; upstream's Switch 1 rule
+  is retired. A build where neither applies gets the red `function patch 'Monolith malloc
+  region and first arena' skipped: …` line in `rewrite_main.log` and the survey lines after it
+  (`function survey 'Monolith malloc region size (60 GB)': …`), which name its candidates. On
+  this build the 60 GB pattern finds three functions; only `main+0xadbb84` is the region size.
+- Why 12 GB and not upstream's 4 GB: at startup, before carving the first arena, `main+0xae54a0`
+  maps pages in 1 MB steps from the region's base up to its size and keeps the size it reached
+  only when a map fails; if every map up to the region's size succeeds, the whole region stays
+  mapped and the probed size reads 0. With `mem_map_limit on` and the 9 GiB `app_pool`, a 12 GB
+  region is larger than the pool's room (about 8.8 GiB at boot), so the probe stops at the pool
+  and frees everything, as on a Switch 2; a region of 9 GiB or less would not. Keep the outer
+  region above the pool's room if `app_pool` or `mem_map_limit` change.
 - [`game.tsv`](game.tsv) gives the iPhone a 16 GB alias region (`mem_alias 0x400000000`,
-  `mem_reserve 0x428000000`), Fire Emblem Fortune's Weave's, which plays on this phone; the heap
-  and stack regions are as before, and the Mac's block is unchanged.
-- If the rule does not match, `rewrite_main.log` says so in a red line
-  (`function patch 'Monolith malloc region and first arena' skipped: …`) and the survey after
-  it lists this build's candidate functions with offsets, sizes and fingerprints
-  (`function survey 'Monolith malloc region size (60 GB)': …`, `function survey 'Monolith first
-  arena (4 GB + 128 KB)': …`), which is what enrolling the rule for this build needs. The game
-  then still stops at boot.
-- The run's log names a refused reservation in every game now:
+  `mem_reserve 0x428000000`), Fire Emblem Fortune's Weave's, which plays on this phone: it holds
+  the SDK's node area, the 12 GB region and the game's separate 64 MB region (`main+0xae5d40`,
+  main's only other `AllocateAddressRegion` caller). The heap and stack regions are as before,
+  and the Mac's block is unchanged.
+- The first arena's 512 MB is upstream's tested Switch 1 choice (95 MB committed at the Switch 1
+  opening field); this game's later-game peak is not measured. If it fills, the small-object
+  allocator returns null and a later crash follows. Larger variants keep the first, fourth and
+  fifth replacements: 1 GB + 128 KB with `main+0xae37bc` → `4900a8f2`, `main+0xae3804` →
+  `caffb7f2`, `main+0xae3814` → `4800a8f2`; 2 GB + 128 KB with `4900b0f2`, `caffaff2`,
+  `4800b0f2`. Either fits the 12 GB region. Or only the outer cut, keeping the 4 GB arena and
+  leaving about 8 GB for the large-block heap.
+- What a boot with the cuts should log: `rewrite_main.log` ends `main {…} cuts 6 …` with no
+  `function patch` or `function survey` line, and `main.cuts.tsv` lists the six rows. On the
+  device, no `[RED] [mem] address region of 60.000 GB asked` line; instead `[mem] address region
+  12.00 GB at alias +… GB, returning to main+0xae54c4`, then up to eight `[mem]
+  MapPhysicalMemory +0x… refused: … GB mapped, the application pool is full` lines from the
+  probe, and the game goes on past `>>> nninitStartup` to `nnMain` instead of
+  `CRASH … lr=main+0xae38d0`.
+- To measure how far the game really reaches (as upstream did for the Switch 1 program), read the
+  outer bump at `main+0x486aa60` and the first arena's committed bytes at `main+0x486aaa8` after
+  field loads.
+- The run's log names a refused reservation in every game:
   `[RED] [mem] address region of 60.000 GB asked, returning to main+0x…: the alias region (…) has
   … GB free in all, so it cannot hold it`, and, at a crash before any address was given,
   `[RED] [mem] the last address region asked, … got no address before the crash`.
+- Leads, not changed: the probe's result (about 8.8 GiB) is above the iPhone's memory room
+  (7.96 GB in an earlier NX 18 log of another game); if the game sizes caches from it, an
+  iOS-only smaller `app_pool` near 7 GiB may help long sessions (the reader of the probed size
+  is not traced). When the pool is full, the page-commit helper (`main+0xae55a0`) frees its
+  caches, then retries with 1 ms sleeps: a hang with that frame on the stack is a full pool,
+  not a deadlock.
 
 ## Current status
 
@@ -98,12 +146,15 @@ then `A` skips a scene after the confirmation appears.
 
 Monolith reserves 60 GiB from `main+0xae54c4` before `nnMain`. In the first 15
 seconds of `nnMain`, the reservation had 3.11 GiB mapped and had opened pages
-up to 8.01 GiB within it. A separate 64 MiB region brings total reservation
+up to 8.01 GiB within it. (NX 18, 2026-11-28: the 8.01 GiB is very likely the
+startup probe in `main+0xae54a0`, which maps the region up to the 9 GiB pool's
+room and frees it, not the game's use; [On the iPhone](#on-the-iphone).) A separate 64 MiB region brings total reservation
 reach to alias +60.13 GiB. Upstream's Mac gives a Switch 2 game a 128 GiB alias
 region; NX 18's Mac gives every game 64 GiB, which also holds both.
 The NPDM declares 96 MiB of system resource and the SDK identifies the 9 GiB
 Switch 2 application pool. The existing SDK rewriter matches the address
-region node-area implementation. There are no game executable cuts.
+region node-area implementation. There are no game executable cuts (upstream;
+NX 18 cuts the region and first arena for every platform: [On the iPhone](#on-the-iphone)).
 
 The version's 60 GiB request exceeds the current 4.375 GiB iPhone and iPad
 layout. A Mac run forced to that layout stopped in `nninitStartup` before
@@ -129,6 +180,7 @@ null destination. Device bring-up is open.
   effect on a first start's prepare step on the iPhone is not measured yet: the 552 `R` rows
   give the next build's archive its layout bases, and most `S` rows load after the first frame.
 - **Upstream's seed rows (2026-11-28 check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 246 rows (0 `S`, 245 `R`, 1 `C`) upstream NXNative added to its list since the last check (`1a54371cf` to `7bc66e5a3`: `eaa89abcf`, `69721307a`; inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 5,599 rows. Upstream no longer records `S` rows (`28d41fc9d`, not taken here), so every new row is a pipeline. Every row checks clean against this shader map. The base program `0100453019AA8000`'s rows upstream added in the same commits (about 28,600, no key shared with this Switch 2 Edition) are not taken. Only rows new since the last check: rows NX 18 left out on purpose stay out. A first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-28, second check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 385 rows (0 `S`, 385 `R`, 0 `C`) upstream NXNative's list gained from `7bc66e5a3` to `53b6e312f` (`ab2712dfc`, `53b6e312f`; inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 5,984 rows. Every row checks clean against this shader map, none refused. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
 
 ## Found on this game
 

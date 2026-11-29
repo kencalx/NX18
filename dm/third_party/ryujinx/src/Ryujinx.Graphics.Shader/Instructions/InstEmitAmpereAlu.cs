@@ -208,19 +208,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // .FTZ (bit 80 of FSET and FSETP, after the comparison's 76..80, Mesa NAK's layout). Without it a sum of weights that NVIDIA flushes to zero passes a "!= 0" guard and its reciprocal
         // overflows: Mario Kart World's deferred lighting (635061c90d75a8d1) normalises its four depth-weighted half-resolution samples by 1 / sum only where sum != 0, and the NaN came out
-        // of a min(x, 1.0) as a fully lit dot. The arithmetic's own .FTZ stays dropped: Metal has no denormal mode, and a flush on every FADD, FMUL and FFMA would cost far more than it can show
-        private static Operand AFtz(EmitterContext context, AmpereOp x, Operand v)
-        {
-            return x.Bit(80) ? FlushDenormal(context, v) : v;
-        }
+        // of a min(x, 1.0) as a fully lit dot. The arithmetic's own .FTZ stays dropped: Metal has no denormal mode, and a flush on every FADD, FMUL and FFMA would cost far more than it can show.
+        // An operand compared with a normal non-zero constant is not flushed (FlushDenormalForCompare, upstream NXNative 5cf95ddee)
 
         // FSET Rd, a, b: 1.0 where (a cmp b) bop P (87..90) holds, else 0.0
         public static void AFset(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             (ASrc a, ASrc b) = ASecond(context, x);
+            (Operand fa, Operand fb) = FlushDenormalForCompare(context, AFloat(context, a), AFloat(context, b), x.Bit(80));
 
-            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
+            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), fa, fb);
             res = GetPredLogicalOp(context, (BoolOp)x.Bits(74, 76), res, APred(context, x, 87, 90));
 
             ASet(context, x, context.ConditionalSelect(res, ConstF(1), Const(0)));
@@ -231,8 +229,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             AmpereOp x = new(context.CurrOp);
             (ASrc a, ASrc b) = ASecond(context, x);
+            (Operand fa, Operand fb) = FlushDenormalForCompare(context, AFloat(context, a), AFloat(context, b), x.Bit(80));
 
-            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
+            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), fa, fb);
             Operand p = APred(context, x, 87, 90);
             BoolOp bop = (BoolOp)x.Bits(74, 76);
 
@@ -509,13 +508,74 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, context.ConditionalSelect(context.ICompareEqual(top, Const(0)), Const(0), bits));
         }
 
-        // I2FP.F32.S32 / .U32: signed at 74
+        // I2FP.F32.S32 / .U32: signed at 74, rounding at 78..79 (RN, RM, RP, RZ), the sizes as I2F's (destination 75..76, source 84..85), both 32 bits: other sizes stop the shader.
+        // The conversion rounds to nearest; a directed mode then moves the result one step when it went past the integer. Below 2^24 every value converts exactly and nothing moves.
+        // I2FP.RZ is in all six built Switch 2 games (49,018 in 5,335 shaders; no other mode): rounded to nearest, a value of 2^24 or more could come out one ulp larger, and a u32 hash
+        // scaled by 2^-32 then reached 1.0. The step is a compare and a select on the bits: + 1 away from zero, - 1 toward it (one step of a float's bits is one ulp, also across a power of two).
+        // RZ adds 6 operations to the conversion: signed, |f| back to u32 (exact: |f| <= 2^31), |v|, a compare, the step and a select; unsigned, f / 2 back to u32 (exact, as a value
+        // of 2^24 or more converts to an even integer), v >> 1, a compare, the step and a select (f / 2 > v >> 1 exactly when f > v, and f = 2^32 needs no u32 of its own)
         public static void AI2fp(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            Operand src = AGet(context, AOne(context, x, neg: false, abs: false));
 
-            ASet(context, x, x.Bit(74) ? context.IConvertS32ToFP32(src) : context.IConvertU32ToFP32(src));
+            if (x.Bits(75, 77) != 2 || x.Bits(84, 86) != 2)
+            {
+                throw AFail(context, "I2FP sizes other than a 32-bit integer to an F32");
+            }
+
+            bool signed = x.Bit(74);
+            int rnd = x.Bits(78, 80);
+            Operand src = AGet(context, AOne(context, x, neg: false, abs: false));
+            Operand f = signed ? context.IConvertS32ToFP32(src) : context.IConvertU32ToFP32(src);
+
+            if (rnd == 0)
+            {
+                ASet(context, x, f);
+                return;
+            }
+
+            Operand away, toward;
+
+            if (signed)
+            {
+                // The magnitudes, both read unsigned: |-2^31| is 2^31
+                Operand mag = context.IAbsolute(src);
+                Operand back = context.FP32ConvertToU32(context.FPAbsolute(f));
+                Operand above = context.ICompareGreaterUnsigned(back, mag);
+                Operand neg = rnd == 3 ? null : context.ICompareLess(src, Const(0));
+                Operand below = rnd == 3 ? null : context.ICompareLessUnsigned(back, mag);
+
+                (away, toward) = rnd switch
+                {
+                    1 => (context.BitwiseAnd(below, neg), context.BitwiseAnd(above, context.BitwiseNot(neg))),   // RM: a negative value's magnitude up, a positive one's down
+                    2 => (context.BitwiseAnd(below, context.BitwiseNot(neg)), context.BitwiseAnd(above, neg)),   // RP: the other way
+                    _ => (null, above),                                                                          // RZ: the magnitude down
+                };
+            }
+            else if (rnd == 2)
+            {
+                // RP: f below v; f = 2^32 is above every u32, and its own u32 would be out of range
+                Operand below = context.BitwiseAnd(context.FPCompareLess(f, ConstF(4294967296f)), context.ICompareLessUnsigned(context.FP32ConvertToU32(f), src));
+                (away, toward) = (below, null);
+            }
+            else
+            {
+                // RM and RZ: f above v
+                Operand above = context.ICompareGreaterUnsigned(context.FP32ConvertToU32(context.FPMultiply(f, ConstF(0.5f))), context.ShiftRightU32(src, Const(1)));
+                (away, toward) = (null, above);
+            }
+
+            if (away != null)
+            {
+                f = context.ConditionalSelect(away, context.IAdd(f, Const(1)), f);
+            }
+
+            if (toward != null)
+            {
+                f = context.ConditionalSelect(toward, context.IAdd(f, Const(-1)), f);
+            }
+
+            ASet(context, x, f);
         }
 
         // FRND: a float rounded to an integer value (78..80: nearest even, floor, ceiling, truncation).
@@ -1047,14 +1107,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             int mode = x.Bits(78, 80);
 
-            if (x.Bit(91) || mode == 1)
+            // Modes as nvdisasm 13.5 (-b SM86) reads bits 78..79: 1 .IL, 2 .IS, 3 .ISL. Only .IS is in a game (3 in Fast Fusion's compute shaders); .ISL, which Maxwell's
+            // emitter reads as .IS, is refused until a game shows what it does
+            if (x.Bit(91) || mode == 1 || mode == 3)
             {
-                throw AFail(context, "LDC with a bindless bank or the .IL address mode");
+                throw AFail(context, "LDC with a bindless bank or the .IL / .ISL address mode");
             }
 
             if (mode != 0)
             {
-                // .IS / .ISL, as Maxwell's (InstEmitMemory.Ldc): the bank is the instruction's plus Ra's upper half, the offset Ra's lower half plus the instruction's.
+                // .IS, as Maxwell's (InstEmitMemory.Ldc): the bank is the instruction's plus Ra's upper half, the offset Ra's lower half plus the instruction's.
                 // Hyrule Warriors: Age of Imprisonment's vertex shader cc679c7b4d3e703c reads c[1][(vertex index % 5) * stride] this way, and its pixel shader
                 // 059a0a910ff87a26 c[1][0x60 + R12 * scale]: the compiler adds 0x10000 to the offset. The bank is chosen at run time among the banks the shader
                 // can reach (ARuntimeBanks); a run-time bank 0 in a compute shader is not remapped (AMapC0).

@@ -58,6 +58,16 @@ extension LauncherModel {
         default: return v == s.onValue ? "On" : "Off"
         }
     }
+    // Rows whose note is drawn under their name as well as in the strip, with the row's caution after it (settings.tsv caution): a choice to read before turning it on, its cost
+    // and whether it was tested on this game (Frame generation). Every other row keeps its note for the strip, as gate-ui GW2 has it
+    static let gateNoteRows: Set<String> = ["DM_FRAMEGEN"]
+    func gateSubline(_ s: Setting) -> String? { Self.gateNoteRows.contains(s.env) && !s.note.isEmpty ? s.note : nil }
+    // A toggle's VoiceOver hint where nothing greys it: the strip's line, then its caution. A row with its note under its name (gateNoteRows) reads the note whole, then the
+    // reason a rule gives, which the strip shows in the note's place (Frame generation at 60 fps: Works at 30 fps), then its caution, each a sentence of its own
+    func gateToggleHint(_ s: Setting) -> String {
+        guard let sub = gateSubline(s) else { return ([gateBrief(s)] + [s.caution].compactMap { $0 }).joined(separator: " ") }
+        return [sub, reason(s)?.why, s.caution].compactMap { $0.flatMap { $0.isEmpty ? nil : $0.hasSuffix(".") ? $0 : $0 + "." } }.joined(separator: " ")
+    }
     // The strip's line: the row's reason while a rule greys it or the env file or launch fixed it, else its note, else a line from its name; at most 60 characters (gate-ui GW2)
     func gateBrief(_ s: Setting) -> String {
         if fixed.contains(s.env) { return fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file" }
@@ -688,12 +698,12 @@ struct GatePanel: View {
                 .accessibilityAdjustableAction { d in step(s, f, d == .increment ? 1 : -1) }
             default:
                 Button { touch(f); press(s, f) } label: {
-                    rowLabel(name: s.label, sub: greyed, greyed: greyed != nil, differs: differs) {
+                    rowLabel(name: s.label, sub: greyed, greyed: greyed != nil, differs: differs, detail: greyed == nil ? m.gateSubline(s) : nil, caution: s.caution) {
                         OnOffCapsule(on: m.shown(s) == s.onValue, enabled: greyed == nil)
                     }
                 }
                 .buttonStyle(GateTileStyle(focused: padShown && focus == f))
-                .accessibilityLabel(s.label).accessibilityValue(a11yValue(s, differs)).accessibilityHint(greyed.map { "Dimmed. \($0)" } ?? m.gateBrief(s)).accessibilityAddTraits(.isToggle)
+                .accessibilityLabel(s.label).accessibilityValue(a11yValue(s, differs)).accessibilityHint(greyed.map { "Dimmed. \($0)" } ?? m.gateToggleHint(s)).accessibilityAddTraits(.isToggle)
             }
         }
         .modifier(GateShake(amount: shake[f] ?? 0))
@@ -708,12 +718,15 @@ struct GatePanel: View {
             }
         }
     }
-    private func rowLabel<V: View>(name: String, sub: String?, greyed: Bool, differs: Bool = false, @ViewBuilder value: () -> V) -> some View {
+    // detail: the note drawn under the name (gateNoteRows); caution: the row's caution line, in the second accent (settings.tsv caution: not tested on this game yet)
+    private func rowLabel<V: View>(name: String, sub: String?, greyed: Bool, differs: Bool = false, detail: String? = nil, caution: String? = nil, @ViewBuilder value: () -> V) -> some View {
         HStack(spacing: 8) {
             if differs { Circle().fill(GateColor.line).frame(width: 6, height: 6) }
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).nxFont(.subheadline).foregroundStyle(greyed ? GateColor.disabled : GateColor.text)
                 if let sub { Text(sub).nxFont(.caption2).foregroundStyle(GateColor.disabled).lineLimit(2) }
+                if let detail { Text(detail).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(3).fixedSize(horizontal: false, vertical: true) }
+                if let caution { Text(caution).nxFont(.caption2).foregroundStyle(GateColor.peach).lineLimit(2).fixedSize(horizontal: false, vertical: true) }
             }
             Spacer(minLength: 8)
             value()

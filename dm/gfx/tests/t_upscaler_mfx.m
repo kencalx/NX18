@@ -3,7 +3,8 @@
 // (the last run) leave the dispatch to the shader. Runs under any profile: the named shader is the profile's first upscaler (DM_GAME_UPSCALER_KEYS), and a profile with
 // none swaps no shader; the MetalFX draw itself (up_mfx_encode) does not look at the key. The colour (up_mfx_color) comes from synthetic code holding the curves' constants: a variant with sRGB input
 // comes out decoded to linear, one whose code squares its result keeping the sign (square-rooted input) comes out squared, through the scaler's own input even where the game's texture could
-// go straight, and one whose output stays encoded, or whose code says nothing of its colour, is left to its shader. The scaler comes after the work before it and the next draw pass after the scaler
+// go straight, an HMMA network with no curve keeps its display encoding when the input or the output is UNORM (UP_COLOR_SAME, upstream NXNative def4aca69: Star Fox RGBA16F → RGBA8_SRGB,
+// Xenoblade DE RGBA8Unorm → RGBA8Unorm), and float → float, non-HMMA helpers, multi-texture shaders and one whose output stays encoded or whose code says nothing of its colour are left to their shader. The scaler comes after the work before it and the next draw pass after the scaler
 // (mfx_order, upstream NXNative b25b651b): a slow pass that ends with no barrier writes the input just before each dispatch, and a draw pass copies the image just after it
 // (the Makefile's DM_NVN_BARRIER=game run makes that pass skip its consumer barrier unless the scaler cleared the relaxed end)
 #include "../nvn/nvn_mtl.m"
@@ -62,6 +63,25 @@ static int matches_r11(id<MTLTexture> t, const float rgb[3]) {
         }
     }
     for (int k = 0; k < 3; k++) if (!(fabs(sum[k] / n - rgb[k]) <= fmax(0.005, 0.015 * fabs(rgb[k])))) { fprintf(stderr, "channel %d: mean %g, expected %g\n", k, sum[k] / n, rgb[k]); return 0; }
+    return 1;
+}
+// The stored bytes of an RGBA8Unorm or RGBA8Unorm_sRGB texture (a copy reads them raw, with no sRGB conversion), against 0-1 values
+static int matches_u8(id<MTLTexture> t, const float inside[4], MTLRegion region, const float outside[4]) {
+    NSUInteger n = t.width * t.height; id<MTLBuffer> b = [g_dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+    if (!b) { fprintf(stderr, "readback buffer did not allocate\n"); return 0; }
+    T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> e = t4_copy(cb);
+    t4_use(cb, t), t4_use(cb, b), [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:t.width * 4 destinationBytesPerImage:n * 4];
+    t4_end(cb, e); t4_wait(cb);
+    const uint8_t *p = b.contents;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSUInteger x = i % t.width, y = i / t.width;
+        const float *want = x >= region.origin.x && x < region.origin.x + region.size.width &&
+                            y >= region.origin.y && y < region.origin.y + region.size.height ? inside : outside;
+        for (int c = 0; c < 4; c++) if (!(fabsf(p[4 * i + c] / 255.0f - want[c]) <= 0.02f)) {
+            fprintf(stderr, "u8 texel %lu,%lu channel %d: %g (byte %u), expected %g\n", (unsigned long)x, (unsigned long)y, c, p[4 * i + c] / 255.0f, p[4 * i + c], want[c]);
+            return 0;
+        }
+    }
     return 1;
 }
 // Code holding each constant 12 times, among others: the shape of a real variant's curves
@@ -136,7 +156,9 @@ int main(void) { @autoreleasepool {
     CHECK(color_of(NULL, 0, (const float[4]){0.040435791015625f, 2.3984375f, 0.07745361328125f, enc16[0]}, 4) == UP_COLOR_KEEP, "a half float encode must not read as encoded input: the shader runs");
     CHECK(up_mfx_color(rare, sizeof rare) == UP_COLOR_KEEP, "a constant used once is chance, not a curve");
     // Square-rooted input, linear output (Ocarina of Time's agl_ndsr_vr.pck FMUL, agl_ndsr_vr_light.pck HMUL2): x * |x| from 8 times, no power, no constant of a curve
-    const uint64_t ex2[1][2] = {{0x308, 2ull << 10}}, lg2[1][2] = {{0x308, 3ull << 10}}, sqrt_[1][2] = {{0x308, 8ull << 10}}, rcp[1][2] = {{0x308, 4ull << 10}};
+    const uint64_t ex2[1][2] = {{0x308, 2ull << 10}}, lg2[1][2] = {{0x308, 3ull << 10}}, rsq[1][2] = {{0x308, 5ull << 10}}, sqrt_[1][2] = {{0x308, 8ull << 10}}, rcp[1][2] = {{0x308, 4ull << 10}};
+    const uint64_t hmma[1][2] = {{0x23c, 0}}, hmma_rcp[2][2] = {{0x23c, 0}, {0x308, 4ull << 10}}, hmma_sqrt[2][2] = {{0x23c, 0}, {0x308, 8ull << 10}};
+    const uint64_t hmma_rsq[2][2] = {{0x23c, 0}, {0x308, 5ull << 10}}, hmma_ex2[2][2] = {{0x23c, 0}, {0x308, 2ull << 10}}, hmma_lg2[2][2] = {{0x23c, 0}, {0x308, 3ull << 10}};
     const float k1292[1] = {12.92f};
     CHECK(color_of_squares(0x220, 0, 1, 8, 10, 0, NULL, 0, NULL, 0) == UP_COLOR_ROOT, "FMUL x, |x| 8 times: square-rooted input, linear output");
     CHECK(color_of_squares(0x232, 1, 0, 32, 10, 0, NULL, 0, NULL, 0) == UP_COLOR_ROOT, "HMUL2 |x|, x on the same lanes: square-rooted input, linear output");
@@ -151,7 +173,29 @@ int main(void) { @autoreleasepool {
     CHECK(color_of_squares(0x220, 0, 1, 8, 10, 0, NULL, 0, k1292, 1) == UP_COLOR_KEEP, "squares beside a curve's constant alone (12.92 in floats): the shader runs");
     CHECK(color_of_squares(0x220, 0, 1, 8, 10, 0, ex2, 1, enc, 2) == UP_COLOR_KEEP, "squares, then an encode (Ocarina of Time's 12 encoding variants): the output stays encoded, the shader runs");
     CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, sqrt_, 1, NULL, 0) == UP_COLOR_KEEP, "no curve and no square (a pre-pass that square-roots): nothing says its colour, the shader runs");
-    const char *up = getenv("DM_UPSCALER"); int on = up && !strcmp(up, "metalfx");
+    // The same display encoding in and out (Star Fox's ddc729bcdb4c8df9, Xenoblade DE's f809de4b7aab2c96): an HMMA network with no curve, no power, square root or reciprocal square root, no self-multiply
+    CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, hmma, 1, NULL, 0) == UP_COLOR_SAME, "an HMMA network with no curve, power, square root or square: the same encoding in and out");
+    CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, hmma_rcp, 2, NULL, 0) == UP_COLOR_SAME, "an HMMA network with MUFU.RCP only: still the same encoding in and out");
+    CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, rcp, 1, NULL, 0) == UP_COLOR_KEEP, "no HMMA, MUFU.RCP only (an Ocarina of Time VR pre-pass, d17eefaff4f0bc23): kept");
+    CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, NULL, 0, NULL, 0) == UP_COLOR_KEEP, "no HMMA and no curve (NDVE's movie helper c2fc2ddd604c25e7): kept");
+    CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, hmma_sqrt, 2, NULL, 0) == UP_COLOR_KEEP && color_of_squares(0x220, 0, 0, 0, 10, 0, hmma_rsq, 2, NULL, 0) == UP_COLOR_KEEP &&
+          color_of_squares(0x220, 0, 0, 0, 10, 0, hmma_ex2, 2, NULL, 0) == UP_COLOR_KEEP && color_of_squares(0x220, 0, 0, 0, 10, 0, hmma_lg2, 2, NULL, 0) == UP_COLOR_KEEP &&
+          color_of_squares(0x220, 0, 0, 0, 10, 0, rsq, 1, NULL, 0) == UP_COLOR_KEEP, "an HMMA network with MUFU SQRT, RSQ, EX2 or LG2: not plain, kept");
+    CHECK(color_of_squares(0x220, 0, 0, 1, 10, 0, hmma, 1, NULL, 0) == UP_COLOR_KEEP && color_of_squares(0x232, 0, 0, 1, 10, 0, hmma, 1, NULL, 0) == UP_COLOR_KEEP,
+          "an HMMA network with a single FMUL or HMUL2 of a register by itself: not plain, kept");
+    CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, hmma, 1, k1292, 1) == UP_COLOR_KEEP, "an HMMA network with a curve constant in floats: not plain, kept");
+    { uint8_t h1[256] = {0}; uint64_t hl = 0x23c; memcpy(h1, &hl, 8); float c1 = 2.4f; memcpy(h1 + 32, &c1, 4);
+      CHECK(up_mfx_color(h1, sizeof h1) == UP_COLOR_KEEP, "an HMMA network with a curve constant in floats once: kept");
+      uint8_t h2[256] = {0}; memcpy(h2, &hl, 8); __fp16 ch = 0.040435791015625f; memcpy(h2 + 32, &ch, 2);
+      CHECK(up_mfx_color(h2, sizeof h2) == UP_COLOR_SAME, "an HMMA network with one chance two-byte match of a half float (Fast Fusion, Xenoblade DE): still the same encoding");
+      uint8_t h3[512] = {0}; memcpy(h3, &hl, 8); __fp16 ch2 = 2.3984375f; for (int i = 0; i < 8; i++) memcpy(h3 + 32 + 16 * i, &ch2, 2);
+      CHECK(up_mfx_color(h3, sizeof h3) == UP_COLOR_KEEP, "an HMMA network with 8 uses of one half-float curve constant: part of a curve, kept"); }
+    { NvShader *two = upscaler("4f41ccf24f163e0d_b"), *one = upscaler("4f41ccf24f163e0d_b"); int ti = -1, oi = -1;
+      CHECK(up_mfx_1tex_1img(one, &ti, &oi) && ti == 0 && oi == 1, "one texture and one image pass the check, with their binding indices");
+      two->rf.nb = 3; two->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 3};
+      CHECK(!up_mfx_1tex_1img(two, NULL, NULL), "a shader with two textures (NDVE's resampler 4f41ccf24f163e0d) fails the one-texture, one-image check");
+      two->rf.nb = 1; CHECK(!up_mfx_1tex_1img(two, NULL, NULL), "a texture and no image fails it too"); }
+    const char *up = getenv("DM_UPSCALER"); int ab = up && !strncmp(up, "ab", 2), on = up && (!strcmp(up, "metalfx") || (ab && getenv("DM_AB") && atol(getenv("DM_AB")) > 0));
     setenv("DM_NVN_UP_BILINEAR", "0", 1); atomic_fetch_add(&g_cur_frame, 1);   // MetalFX itself first, whatever the profile's upscaler_bilinear (the stretch is checked at the end)
     tex_t in = texture(77, 960, 540, NVN_FORMAT_RGBA16F), out = texture(78, 1920, 1080, NVN_FORMAT_RGBA16F), same = texture(79, 960, 540, NVN_FORMAT_RGBA16F);
     out.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; same.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
@@ -163,6 +207,14 @@ int main(void) { @autoreleasepool {
     NvShader *named = upscaler(key), *other = upscaler("0123456789abcdef_b");
     CHECK(up_mfx_wanted(named) == (on && DM_GAME_UPSCALER_N), "a shader the profile names is swapped exactly when DM_UPSCALER=metalfx (none in a profile without upscalers)");
     CHECK(!up_mfx_wanted(other), "a shader the profile does not name is never swapped");
+    // DM_UPSCALER=ab with DM_AB (upstream def4aca69): MetalFX may stand in, and does in every second phase (phase 0 the game's network); without DM_AB the switch is off
+    if (ab) {
+        CHECK(on ? g_up_mfx_mode >= 2 : g_up_mfx_mode == 0, on ? "DM_UPSCALER=ab with DM_AB: an A/B mode" : "DM_UPSCALER=ab without DM_AB: off");
+        long ph0 = atomic_load(&g_ab_phase); int ph[4];
+        for (int k = 0; k < 4; k++) { atomic_store(&g_ab_phase, k); ph[k] = sw_on(g_up_mfx_mode); }
+        atomic_store(&g_ab_phase, ph0);
+        CHECK(on ? !ph[0] && ph[1] && !ph[2] && ph[3] : !ph[0] && !ph[1] && !ph[2] && !ph[3], on ? "ab: the game's network in even phases, MetalFX in odd ones" : "ab off: the game's network in every phase");
+    } else CHECK(g_up_mfx_mode == on, "metalfx: always on; game or unset: off");
     memset(&S, 0, sizeof S); S.tex[5][0] = 701; S.img[5][1] = 702;
     { const uint32_t rects[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], rects, sizeof rects); }   // c[24]: input and output rectangles (origin, inclusive last texel)
     mtl_sub_begin(); int drawn = on && up_mfx_encode(named);
@@ -294,6 +346,56 @@ int main(void) { @autoreleasepool {
           uint64_t made = g_up_mfx_made - made0;
           printf("dynamic resolution: %llu scalers made for 5 input sizes over 10 dispatches (DM_NVN_MFX_CONTENT %s)\n", (unsigned long long)made, content ? "on" : "off");
           CHECK(content ? made <= 1 : made >= 5, content ? "one scaler for the output serves every input size" : "DM_NVN_MFX_CONTENT=0: a scaler per input size, as before"); }
+        // The same display encoding in and out (UP_COLOR_SAME): Star Fox's RGBA16F → RGBA8_SRGB image (viewed as RGBA8Unorm by img_binding), Xenoblade DE's RGBA8Unorm → RGBA8Unorm,
+        // a cropped subrectangle, RGBA8Unorm → RGBA16F (mode 2 is not mode 1: no decode); negative controls: float → float and sRGB-sampled input stay on the game's shader
+        { named->up_color = UP_COLOR_SAME;
+          tex_t u8_in = texture(120, 960, 540, NVN_FORMAT_RGBA8), u8_out = texture(121, 1920, 1080, NVN_FORMAT_RGBA8);
+          tex_t srgb_in = texture(122, 960, 540, NVN_FORMAT_RGBA8_SRGB), srgb_out = texture(123, 1920, 1080, NVN_FORMAT_RGBA8_SRGB);
+          u8_out.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; srgb_out.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+          mtl_tex_init(&u8_in); mtl_tex_init(&u8_out); mtl_tex_init(&srgb_in); mtl_tex_init(&srgb_out);
+          mtl_reg_tex(720, &u8_in, NULL); mtl_reg_image(721, &u8_out, NULL); mtl_reg_tex(722, &srgb_in, NULL); mtl_reg_image(723, &srgb_out, NULL);
+          fill(tex_mtl(&in), MTLClearColorMake(colour[0], colour[1], colour[2], colour[3]));
+          fill(tex_mtl(&u8_in), MTLClearColorMake(colour[0], colour[1], colour[2], colour[3]));
+          fill(tex_mtl(&srgb_in), MTLClearColorMake(colour[0], colour[1], colour[2], colour[3]));
+          os_unfair_lock_lock(&g_rmu); id<MTLTexture> srgb_img = tex_by_id(723), u8_img = tex_by_id(721); os_unfair_lock_unlock(&g_rmu);
+          int same_off = getenv("DM_NVN_MFX_SAME") && !strcmp(getenv("DM_NVN_MFX_SAME"), "0");
+          if (!same_off) {
+          // Star Fox: RGBA16F holding sRGB-encoded 0-1 → an RGBA8_SRGB image: its bytes are the encoded values, neither decoded nor encoded twice
+          fill(srgb_img, MTLClearColorMake(0, 0, 0, 1));
+          { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); } S.tex[5][0] = 701; S.img[5][1] = 723; mtl_sub_begin();
+          CHECK(up_mfx_encode(named), "UP_COLOR_SAME takes RGBA16F into an RGBA8_SRGB image (Star Fox)");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the Star Fox submission completes");
+          CHECK(matches_u8(srgb_img, colour, MTLRegionMake2D(0, 0, 1920, 1080), black), "Star Fox's RGBA8_SRGB image keeps the encoded bytes, neither decoded nor encoded twice");
+          // a cropped subrectangle through the scaler's own textures (mode 2 takes no sRGB view of its output)
+          fill(srgb_img, MTLClearColorMake(0, 0, 0, 1)); fill(tex_mtl(&packed), MTLClearColorMake(colour[0], colour[1], colour[2], colour[3]));
+          { const uint32_t r[8] = {7, 3, 959, 539, 13, 9, 1899, 1059}; memcpy(S.push[1], r, sizeof r); } S.tex[5][0] = 704; mtl_sub_begin();
+          CHECK(up_mfx_encode(named), "UP_COLOR_SAME takes a cropped subrectangle into an RGBA8_SRGB image");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the cropped UP_COLOR_SAME submission completes");
+          CHECK(matches_u8(srgb_img, colour, MTLRegionMake2D(13, 9, 1900, 1060), black), "the cropped UP_COLOR_SAME output keeps the encoded bytes, in its destination rectangle only");
+          // Xenoblade DE: RGBA8Unorm → RGBA8Unorm
+          fill(u8_img, MTLClearColorMake(0, 0, 0, 1));
+          { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); } S.tex[5][0] = 720; S.img[5][1] = 721; mtl_sub_begin();
+          CHECK(up_mfx_encode(named), "UP_COLOR_SAME takes RGBA8Unorm into RGBA8Unorm (Xenoblade DE)");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the Xenoblade DE submission completes");
+          CHECK(matches_u8(u8_img, colour, MTLRegionMake2D(0, 0, 1920, 1080), black), "RGBA8Unorm into RGBA8Unorm keeps its encoding");
+          // RGBA8Unorm → RGBA16F at the sizes UP_COLOR_SRGB used above: mode 2 keeps the encoding where mode 1 decoded it
+          fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 720; S.img[5][1] = 702; mtl_sub_begin();
+          CHECK(up_mfx_encode(named), "UP_COLOR_SAME takes RGBA8Unorm into RGBA16F");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the RGBA8Unorm into RGBA16F submission completes");
+          CHECK(matches(written, colour, MTLRegionMake2D(0, 0, 1920, 1080), black), "RGBA8Unorm into RGBA16F keeps its encoding (mode 2 does not share mode 1's sRGB view)");
+          }
+          // Negative controls: float → float, and input the hardware decodes from sRGB
+          uint64_t kept_same = g_up_mfx_kept;
+          { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); }   // whole rectangles, so each call reaches the shape's own checks (=0's run skips the block above)
+          S.tex[5][0] = 701; S.img[5][1] = 702; mtl_sub_begin();
+          CHECK(!up_mfx_encode(named) && g_up_mfx_kept == kept_same + 1, "UP_COLOR_SAME leaves float into float (RGBA16F into RGBA16F) to the game's shader");
+          S.tex[5][0] = 722; S.img[5][1] = 721;
+          CHECK(!up_mfx_encode(named) && g_up_mfx_kept == kept_same + 2, "UP_COLOR_SAME leaves sRGB-sampled input (RGBA8_SRGB into RGBA8Unorm) to the game's shader");
+          S.tex[5][0] = 720; S.img[5][1] = 721;
+          CHECK(up_mfx_encode(named) == !same_off && g_up_mfx_kept == kept_same + 2 + same_off, same_off ? "DM_NVN_MFX_SAME=0: the same-encoding shape stays on the game's shader" : "the switch on (the default): drawn");
+          CHECK(atomic_load(&g_up_mfx_drawn) == !same_off, same_off ? "DM_NVN_MFX_SAME=0 (or ab's off phases): MetalFX did not draw the last dispatch, so the present may sharpen" : "drawn: the present does not sharpen over MetalFX");
+          mtl_wait(mtl_sub_commit(), 5000000000ull);
+          S.tex[5][0] = 701; S.img[5][1] = 702; }
         named->up_color = UP_COLOR_LINEAR;
         NvShader *encoded_out = upscaler(key); encoded_out->up_color = UP_COLOR_KEEP;
         CHECK(!up_mfx_wanted(encoded_out), "a named shader whose output stays encoded is left to its shader");
@@ -338,6 +440,6 @@ int main(void) { @autoreleasepool {
         setenv("DM_NVN_UP_BILINEAR", "", 1); atomic_fetch_add(&g_cur_frame, 1);
         CHECK(up_bil_on() == DM_GAME_UP_BILINEAR, "empty (a front end clearing a preset's switch): the profile's upscaler_bilinear decides");
     }
-    printf("t_upscaler_mfx (%s): %d checks, %d failed\n", on ? "metalfx" : "game", checks, failed);
+    printf("t_upscaler_mfx (%s): %d checks, %d failed\n", ab ? (on ? "ab" : "ab without DM_AB") : on ? "metalfx" : "game", checks, failed);
     return failed != 0;
 }}

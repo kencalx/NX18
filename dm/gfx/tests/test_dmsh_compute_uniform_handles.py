@@ -4,7 +4,7 @@ import ast, json, os, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_maxwell_ftz import EXIT, PT, RZ, TOOLS, code, s2r_tid   # noqa: E402
+from test_dmsh_maxwell_ftz import EXIT, PT, RZ, TOOLS, code, s2r_tid, sts   # noqa: E402
 sys.path.insert(0, str(TOOLS))
 import dmsh_abi as abi, dmsh_geometry, dmsh_reflect   # noqa: E402
 MAC_METAL = next(ast.literal_eval(n.value) for n in ast.parse((TOOLS / 'dmsh_build.py').read_text()).body   # read without running the build script, as test_dmsh_blend_zero.py
@@ -17,6 +17,8 @@ def iadd_c(rd, a, slot, offset, cc=False, x=False): return 0x4c10 << 48 | cc << 
 def ldg(rd, a): return 0xeed0 << 48 | 4 << 48 | 1 << 45 | PT << 16 | a << 8 | rd                                                            # LDG.E.32 rd, [a]
 def mov32i(rd, imm): return 0x010 << 52 | imm << 20 | 0xf << 12 | PT << 16 | rd
 def stg(ra, rd): return 0xeedc6 << 44 | PT << 16 | ra << 8 | rd                                           # STG.E.32 [ra], rd (the high word in ra + 1)
+def shl_i(rd, a, n): return 0x3848 << 48 | n << 20 | PT << 16 | a << 8 | rd                                                                 # SHL rd, a, n
+def isetp_ne(a, b): return 0x5b6 << 52 | 5 << 49 | 1 << 48 | PT << 39 | b << 20 | PT << 16 | a << 8 | 0 << 3 | PT   # ISETP.NE.AND P0, PT, a, b, PT
 
 
 def lop_or(rd, a, b): return 0x5c40 << 48 | PT << 48 | 1 << 41 | b << 20 | PT << 16 | a << 8 | rd
@@ -138,6 +140,32 @@ class ComputeUniformHandles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             _, _, binds = self.translate(Path(d), stage='vs', single=True)
             self.assertFalse(any(b['kind'] == abi.KIND_TBUF_UBO for b in binds), binds)
+
+    def test_literal_load_does_not_hide_a_guarded_c2_handle(self):   # upstream 670ac2ebb: Demon Slayer's aura vertex shaders, a c1 jump offset in the handle's register
+        def if_p1(instruction): return instruction & ~(0xf << 16) | 1 << 16
+        for bank, has_literals in ((1, True), (1, False), (3, True)):
+            with self.subTest(bank=bank, has_literals=has_literals), tempfile.TemporaryDirectory() as d:
+                work = Path(d)
+                # P0 = tid != 0 guards the handle's setup; the stricter P1 = tid > 1 guards the fetch, so the LDC before reaches the handle's phi but gives the fetch no handle
+                ldc = 0xef94000000070208 | bank << 36   # LDC R8, c[bank][R2]
+                skip_setup = 0xe24000000208000f        # @!P0 BRA +0x20
+                isetp_gt = 0x5b6903800037010f          # ISETP.GT.AND P1, PT, R1, R3, PT
+                blob = code(s2r_tid(1), shl_i(2, 1, 2), ldc, isetp_ne(1, RZ), skip_setup, mov_c(4, 2, 0x178), mov_c(5, 2, 0x568), lop_or(8, 4, 5),
+                            mov32i(3, 1), isetp_gt, if_p1(tld_b(10, 8)), if_p1(sts(10, 0)), EXIT)
+                (work / 'k.bin').write_bytes(blob)
+                job = dict(key='k', stage='cs', code=str(work / 'k.bin'), local=[32, 1, 1], shared=32, c1='00100000' * 32 if has_literals else '')
+                (work / 'jobs.json').write_text(json.dumps([job]))
+                r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                res = json.loads((work / 'k.res.json').read_text())
+                lost = any('Failed to find handle source' in note for note in res['notes'])
+                if bank == 1 and has_literals:   # the embedded c1 read is a literal: the c2 handle is found
+                    self.assertFalse(lost, res['notes'])
+                    texture, = res['textures']
+                    self.assertEqual((texture['cbuf_slot'], texture['handle'], texture['array']), (0x30002, 0x1056805e, 1))
+                else:   # no embedded c1, or a game uniform buffer: a real load, as before
+                    self.assertTrue(lost, res['notes'])
+                    self.assertEqual(res['textures'], [])
 
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1 on a Mac with Xcode')
     def test_translated_fetch_on_gpu(self):

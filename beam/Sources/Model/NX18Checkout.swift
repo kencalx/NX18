@@ -22,17 +22,50 @@ struct NX18Checkout: Sendable, Equatable {
         candidates += ["/opt/homebrew/bin/python3"] + (12...16).reversed().map { "/opt/homebrew/bin/python3.\($0)" }
         candidates += ["/Library/Frameworks/Python.framework/Versions/Current/bin/python3", "/usr/local/bin/python3"]
         let existing = candidates.filter { fm.isExecutableFile(atPath: $0) }
-        if checkModules, let good = existing.first(where: Self.hasModules) { return URL(fileURLWithPath: good) }
+        if checkModules, let good = existing.first(where: { Self.probe.hasModules($0) }) { return URL(fileURLWithPath: good) }
         return existing.first.map { URL(fileURLWithPath: $0) }
     }
 
-    private static func hasModules(_ python: String) -> Bool {
+    /// The module check runs a Python, about 0.1-0.3 s, and Build and Install ask it on the main actor at every click (and for each game of a group): its answers are kept
+    /// (code check 2026-11-28 #34). A yes stays while the interpreter (its file, through a symlink) keeps its size and modification date; a no is asked again after
+    /// `retry`, so modules installed by NX 18's setup meanwhile are seen at the next click
+    static let probe = ModuleProbe(check: hasModules)
+
+    static func hasModules(_ python: String) -> Bool {
         let p = Process(); p.executableURL = URL(fileURLWithPath: python)
         p.arguments = ["-c", "import sys; assert sys.version_info >= (3, 12); import lz4.block, capstone, fontTools"]
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return false }
         p.waitUntilExit()
         return p.terminationStatus == 0
+    }
+}
+
+/// NX18Checkout.python's module check, kept per interpreter
+final class ModuleProbe: @unchecked Sendable {
+    private struct Answer { var stamp: [Double]; var ok: Bool; var at: ContinuousClock.Instant }
+    private var answers: [String: Answer] = [:]
+    private let lock = NSLock()
+    private let check: @Sendable (String) -> Bool
+    let retry: Duration
+    init(retry: Duration = .seconds(30), check: @escaping @Sendable (String) -> Bool) { self.check = check; self.retry = retry }
+
+    /// The interpreter file's size and modification date, through symlinks (a .venv's python3 links to the one it was made from), and the path's own entry (its file
+    /// number and date: a .venv made again, by setup or by hand, has a new link to the same Python, and its modules may not be in yet); nil when it is gone
+    static func stamp(_ path: String) -> [Double]? {
+        let real = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard let v = try? real.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]), let size = v.fileSize, let m = v.contentModificationDate,
+              let own = try? FileManager.default.attributesOfItem(atPath: path),   // not through a symlink
+              let inode = (own[.systemFileNumber] as? NSNumber)?.doubleValue, let ownDate = own[.modificationDate] as? Date else { return nil }
+        return [Double(size), m.timeIntervalSince1970, inode, ownDate.timeIntervalSince1970]
+    }
+    func hasModules(_ python: String) -> Bool {
+        guard let stamp = Self.stamp(python) else { return false }
+        let now = ContinuousClock.now
+        if let a = lock.withLock({ answers[python] }), a.stamp == stamp, a.ok || now - a.at < retry { return a.ok }
+        let ok = check(python)
+        lock.withLock { answers[python] = Answer(stamp: stamp, ok: ok, at: now) }
+        return ok
     }
 }
 

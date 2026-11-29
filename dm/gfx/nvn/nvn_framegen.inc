@@ -17,11 +17,14 @@
 // reset by fg_decide after any frame shown without generation. t_framegen_probe found what this relies on: every colour, depth and motion format NVN games present or
 // render with makes an interpolator; motion in input pixels pointing to the previous frame at scale 1 (DLSS's convention, as the MetalFX temporal scaler takes it); the
 // content rectangle and offsets inside larger depth and motion textures; and the reset encode and the two after it give the current picture, not a midpoint.
+// Not paired with DLSS's temporal scaler (MTLFXFrameInterpolatorDescriptor.scaler): t_framegen_probe found a paired interpolator follows the scaler's last evaluation, which
+// here is the next frame's (the game runs a frame ahead of the display link), so its G lands far off the midpoint, at the same GPU time (docs/reference/rendering.md).
 // It steps aside (real frames only, no captures, and the 30 Hz link where the 30 fps cap has it) whenever power comes first: thermal state serious or worse, Low Power Mode
 // (both until they have been gone 30 s, as the thermal cap's hold; on the Mac, whose host reports neither, the system's own), any rung of the heat ladder (nvn_heat_rung,
 // hle_nvn.c: the rungs on, the 30 fps heat hold's included, through their restore waits; Low Power Mode's own 30 fps cause is not one), and the Battery Saver preset
 // (DM_PRESET=battery: the launcher sets it before the game starts, and the in-game menu after a preset change).
-// It is off altogether with DM_PRESENT_REPEAT=1 (the present repeat, a change of its own, fills the same empty ticks).
+// With the profile's present repeat (present_repeat: Star Fox, Mario Kart World, Bananza) both run: generated frames take the ticks they are made for, the present repeat every
+// tick generation leaves empty (nvn_present_repeat.inc). Only DM_PRESENT_REPEAT=1 in an env file or the launch turns it off altogether (rep_forced, the old behaviour for tests).
 // Off (the default) it costs nothing: every hook in nvn_mtl.m asks fg_on(), one cached load, before doing anything; nothing is allocated (the ring, the interpolator, its
 // output and command buffers are made on the first capture or generated frame) and no per-frame work runs. On, what it made goes again after FG_IDLE_FRAMES frames without a
 // generated frame or a capture, at a memory trim while it is not generating, and going to the background (fg_trim), and is made again when it generates again (the interpolator
@@ -36,7 +39,8 @@ static int fg_on(void) {
     static int v = -1; if (v >= 0) return v;
     const char *e = getenv("DM_FRAMEGEN"); v = e && !strcmp(e, "1");
     if (e && *e && strcmp(e, "1") && strcmp(e, "0")) MLOG("[RED] DM_FRAMEGEN=%s: 1 or 0; off", e);
-    if (v && rep_on()) { v = 0; MLOG("frame generation: off, the present repeat is on (DM_PRESENT_REPEAT=1 or the profile's present_repeat)"); }
+    if (v && rep_forced()) { v = 0; MLOG("frame generation: off, DM_PRESENT_REPEAT=1 (an env file or the launch) runs the present repeat alone"); }
+    else if (v && rep_on()) MLOG("frame generation: with the profile's present repeat, which fills the ticks frame generation leaves");
     if (v) MLOG("frame generation (DM_FRAMEGEN=1): at the 30 fps cap on the 60 Hz display link a MetalFX midpoint frame is shown before each game frame; it steps aside for heat, Low Power Mode%s and Battery Saver",
                 TARGET_OS_IPHONE ? "" : " (the Mac's own, from NSProcessInfo)");
     return v;
@@ -50,7 +54,7 @@ int dm_movie_playing(void);   // hle_movie.c: the SDK's movie library or an nn::
 int dm_low_power_now(void);     // hle_nvn.c's weak 0 (the Mac), front_ios.m: Low Power Mode on
 int nvn_heat_rung(void);   // hle_nvn.c: the heat ladder's rungs on (0: none), from the ladder (nvn_heat.h); no weak stand-in, as 31 graphics tests compile both files as one
 static int g_link_mode;   // defined with the display link below
-// Power first: FG_THERMAL (heat, Low Power Mode, a rung of the heat ladder), FG_BATTERY (the Battery Saver preset), 0 when generation may run. Asked on the display link's thread
+// Power first: FG_THERMAL (heat, Low Power Mode, a rung of the heat ladder), FG_BATTERY (the Battery Saver preset), FG_OFF (the player turned it off in game), 0 when generation may run. Asked on the display link's thread
 // at each frame it takes and on the present thread at each link_sync, only while frame generation is on. A reader of its own, with no side effects: the thermal state and Low
 // Power Mode (front_ios.m; the Mac's host reports neither, hle_nvn.c's weak -1 and 0, so there the system's own from NSProcessInfo) and the launcher's preset (DM_PRESET, copied
 // under the in-game menu's lock, front_env_copy: the menu writes it after a preset change in game) are read once a second. Heat (serious or worse) or Low Power Mode keeps it
@@ -61,15 +65,21 @@ static _Atomic uint64_t g_fg_preset_at;   // when they were last read (t_framege
 static uint64_t g_fg_calm_ns = 30000000000ull;   // t_framegen_dlss shortens it
 static _Atomic uint64_t g_fg_hot_ns;   // the last read that found heat or Low Power Mode (0: none)
 static _Atomic int g_fg_battery, g_fg_heat_said, g_fg_power;   // the preset's answer; the heat line said; fg_power_why's last answer (no captures while it steps aside: fg_cap_wanted)
+static _Atomic int g_fg_hot_lpm;   // the last read that found heat or Low Power Mode found Low Power Mode alone (the in-game menu's words, mtl_framegen_why)
+// The player's Frame generation row turned off in the in-game menu (GameMenu.swift sets DM_FRAMEGEN=0 under its lock, dm_setting_env): it steps aside as for Battery Saver (FG_OFF),
+// read with the preset once a second; on again, it is back within a second. A start with it off has fg_on() 0 and nothing here runs: turning it on in game waits for the next start
+static _Atomic int g_fg_player_off;
 static int fg_power_why(void) {
     uint64_t t = now_ns(), at = atomic_load_explicit(&g_fg_preset_at, memory_order_relaxed);
     if (!at || t - at >= 1000000000ull) {
         atomic_store_explicit(&g_fg_preset_at, t, memory_order_relaxed);
         int th = dm_thermal_now(), lp = dm_low_power_now();
         if (th < 0) { NSProcessInfo *pi = NSProcessInfo.processInfo; th = (int)pi.thermalState; lp = lp || pi.lowPowerModeEnabled; }   // the Mac
-        if (th >= 2 || lp) atomic_store_explicit(&g_fg_hot_ns, t, memory_order_relaxed);
+        if (th >= 2 || lp) { atomic_store_explicit(&g_fg_hot_ns, t, memory_order_relaxed); atomic_store_explicit(&g_fg_hot_lpm, th < 2, memory_order_relaxed); }
         char e[16]; int b = front_env_copy("DM_PRESET", e, sizeof e) && !strcmp(e, "battery");
         if (atomic_exchange_explicit(&g_fg_battery, b, memory_order_relaxed) != b) MLOG("frame generation: %s (DM_PRESET)", b ? "steps aside for the Battery Saver preset" : "back, the preset is no longer Battery Saver");
+        int off = front_env_copy("DM_FRAMEGEN", e, sizeof e) && strcmp(e, "1");   // unset (a test's stand-in) is not off: fg_on() said on
+        if (atomic_exchange_explicit(&g_fg_player_off, off, memory_order_relaxed) != off) MLOG("frame generation: %s (the in-game menu, DM_FRAMEGEN)", off ? "turned off: real frames only" : "back on");
     }
     uint64_t hot = atomic_load_explicit(&g_fg_hot_ns, memory_order_relaxed);
     int rung = nvn_heat_rung(), heat = rung > 0 || (hot && (t <= hot || t - hot < g_fg_calm_ns));
@@ -77,7 +87,7 @@ static int fg_power_why(void) {
         if (heat) MLOG("frame generation: steps aside for %s", rung > 0 ? "a rung of the heat ladder" : "heat or Low Power Mode");
         else MLOG("frame generation: back, no rung of the heat ladder and no heat or Low Power Mode for %g s", g_fg_calm_ns / 1e9);
     }
-    int why = heat ? FG_THERMAL : atomic_load_explicit(&g_fg_battery, memory_order_relaxed) ? FG_BATTERY : 0;
+    int why = atomic_load_explicit(&g_fg_player_off, memory_order_relaxed) ? FG_OFF : heat ? FG_THERMAL : atomic_load_explicit(&g_fg_battery, memory_order_relaxed) ? FG_BATTERY : 0;
     atomic_store_explicit(&g_fg_power, why, memory_order_relaxed);
     return why;
 }
@@ -223,7 +233,7 @@ static void fg_cap_idle(void) {
     if (++g_fg_cap_idle_n != g_fg_idle_frames) return;
     int n = 0; uint64_t b = fg_ring_release(g_fence + 1, &n);
     if (n) MLOG("frame generation: no capture for %llu frames (%s): the capture ring's %d textures released (%.1f MB)", (unsigned long long)g_fg_idle_frames,
-                atomic_load(&g_fg_power) == FG_THERMAL ? "heat or Low Power Mode" : atomic_load(&g_fg_power) == FG_BATTERY ? "Battery Saver" : !fg_supported() ? "no MetalFX frame interpolator" : "no 30 fps cap on the 60 Hz link", n, b / 1048576.0);
+                atomic_load(&g_fg_power) == FG_THERMAL ? "heat or Low Power Mode" : atomic_load(&g_fg_power) == FG_BATTERY ? "Battery Saver" : atomic_load(&g_fg_power) == FG_OFF ? "turned off in game" : !fg_supported() ? "no MetalFX frame interpolator" : "no 30 fps cap on the 60 Hz link", n, b / 1048576.0);
 }
 
 // ---- the display link's side ----
@@ -419,6 +429,42 @@ static void fg_paced_line(char *out, size_t cap) {
              m, FG_Q(d, nd, 50), FG_Q(d, nd, 95), FG_Q(d, nd, 99), nd ? d[nd - 1] : 0, longer, FG_Q(mg, m, 50), FG_Q(mg, m, 5), m ? mg[0] : 0, late);
     #undef FG_Q
 }
+// The in-game menu's status of the Frame generation row (mtl_framegen_why, front.h DM_FG_*; front_setting.h has the words): the reason that held for most frames the link took
+// over the last second, published once a second on the display link's thread, so the menu, which reads it when it builds its rows, says why it is not generating right now.
+// Frames under the front end's own menu are not counted (every frame is FG_MENU while it is open): what it says is the second before the menu opened. One add per frame
+static uint32_t g_fg_now_n[FG_WHY_N]; static uint64_t g_fg_now_t;   // display-link thread
+static _Atomic int g_fg_now = -1;   // the reason published (-1: none yet)
+static void fg_now_note(int why) {
+    if (why != FG_MENU && why >= 0 && why < FG_WHY_N) g_fg_now_n[why]++;
+    uint64_t t = now_ns();
+    if (!g_fg_now_t) g_fg_now_t = t;
+    if (t - g_fg_now_t < 1000000000ull) return;
+    g_fg_now_t = t;
+    uint32_t total = 0, most = 0; int best = -1;
+    for (int i = 0; i < FG_WHY_N; i++) { total += g_fg_now_n[i]; if (g_fg_now_n[i] > most) { most = g_fg_now_n[i]; best = i; } }
+    if (total) atomic_store_explicit(&g_fg_now, g_fg_now_n[FG_GEN] * 2 >= total ? FG_GEN : best, memory_order_relaxed);   // generating for half the frames or more: on (each G pairs with an F)
+    memset(g_fg_now_n, 0, sizeof g_fg_now_n);
+}
+// front.h: the row's status in the player's terms (DM_FG_*), from the reason published above, the power reason's kind and whether the game's upscaler ever gave a capture.
+// DM_FG_NONE while frame generation did not start this run (fg_on() 0: off at the start; DM_FG_REPEAT off with DM_PRESENT_REPEAT=1 from an env file or the launch). Any thread
+int mtl_framegen_why(void) {
+    if (!fg_on()) { const char *e = getenv("DM_FRAMEGEN"); return e && !strcmp(e, "1") && rep_forced() ? DM_FG_REPEAT : DM_FG_NONE; }
+    int why = atomic_load_explicit(&g_fg_now, memory_order_relaxed), captured = atomic_load_explicit(&g_fg_captured, memory_order_relaxed);
+    switch (why) {
+    case -1: case FG_OFF: return DM_FG_STARTING;   // nothing published yet; turned off in game (the row says Off, and on again it is back within a second)
+    case FG_GEN: return DM_FG_WORKING;
+    case FG_UNSUPPORTED: return DM_FG_UNSUPPORTED;
+    case FG_THERMAL: return !nvn_heat_rung() && atomic_load_explicit(&g_fg_hot_lpm, memory_order_relaxed) ? DM_FG_LOW_POWER : DM_FG_HEAT;
+    case FG_BATTERY: return DM_FG_BATTERY;
+    case FG_FPS: return mtl_fps_target() == 60 ? DM_FG_AT_60 : DM_FG_NOT_30;
+    case FG_MOVIE: return DM_FG_MENUS;
+    case FG_NO_DEPTH: case FG_NO_MOTION: return DM_FG_NO_MOTION;
+    case FG_NO_UPSCALE: return captured ? DM_FG_MENUS : DM_FG_NO_MOTION;   // the game's own menus and loading draw no upscale; a game whose upscaler never gave one has no motion data
+    case FG_LINK: return captured ? DM_FG_SCREEN : DM_FG_NO_MOTION;   // before a capture the 30 fps cap keeps its 30 Hz link (fg_keeps_60hz)
+    case FG_PERIOD: return captured ? DM_FG_UNEVEN : DM_FG_NO_MOTION;
+    default: return DM_FG_STARTING;   // the interpolator being made, a history reset, a change of sizes: a frame or two
+    }
+}
 static void fg_status(void) {   // every 600 frames the link took while frame generation is on (display-link thread)
     static uint64_t n; if (++n % 600) return;
     char shown[400], paced[400]; fg_shown_line(shown, sizeof shown); fg_paced_line(paced, sizeof paced);
@@ -483,7 +529,7 @@ static int fg_present_gen(const pq_item *it, uint64_t ticket, id<CAMetalDrawable
 static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawable> dr, double target_ts) {
     id<MTLTexture> src = tex_mtl(&it->t);
     int power = fg_power_why();
-    fg_in in = {.enabled = 1, .supported = fg_supported(), .movie = dm_movie_playing(), .menu = atomic_load(&g_fg_hold) || dm_front_menu_now(), .period = (int)lround(it->period * 60.0),
+    fg_in in = {.enabled = power != FG_OFF, .supported = fg_supported(), .movie = dm_movie_playing(), .menu = atomic_load(&g_fg_hold) || dm_front_menu_now(), .period = (int)lround(it->period * 60.0),
                 .link_mode = g_dm_present_link == 1 ? g_link_mode : 0, .rescue = atomic_load(&g_rescue_mode) != 0, .thermal = power == FG_THERMAL, .battery = power == FG_BATTERY,
                 .fps30 = mtl_fps_target() == 30,
                 .snap = it->snap_v != 0, .upscale = it->fg_v != 0};
@@ -510,6 +556,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTL4FXFrameInterpolator> fi = src && c.v && fg_why(&can) == FG_GEN ? fg_interp_for(key, &in.failed) : nil;
     in.ready = fi != nil;
     fg_out o = fg_decide(&g_fg_gate, &in);
+    fg_now_note(o.why);
     fg_status();
     if (!o.gen) { if (s) { os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); } return 0; }
     // G's own command allocators (three, used in turn), so the real frames keep theirs by ticket (present_now)
@@ -624,6 +671,7 @@ static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) 
     fg_shift_note(ticket);
     pthread_mutex_unlock(&g_pq_mu);
     int submitted; @autoreleasepool { submitted = present_now(&it.t, it.period, it.frame, ticket, it.crop, dr, target_ts); mtl_tex_unpin(it.t.serial); }
+    if (rep_on()) rep_note(&it, ticket, submitted);   // the present repeat shows this real frame again on the ticks after it that take no frame (a hitch, a clock kick's hold)
     if (!submitted) { pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); }
     return 1;
 }

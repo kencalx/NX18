@@ -278,6 +278,10 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             HelperFunctionManager hfm = new(funcs, Definitions.Stage);
 
+            // nxnative: the raw lookups' register cache is the whole shader's (ResourceManager.GetRawCacheMemory): with several functions, a global write in any of them makes every
+            // function's raw helpers keep the entry's index (GlobalToStorage.RunPass). One function alone decides it in that pass, as before
+            resourceManager.RawCacheIndex = functions.Length > 1 && Array.Exists(cfgs, cfg => GlobalToStorage.HasGlobalWrite(cfg.Blocks));
+
             for (int i = 0; i < functions.Length; i++)
             {
                 ControlFlowGraph cfg = cfgs[i];

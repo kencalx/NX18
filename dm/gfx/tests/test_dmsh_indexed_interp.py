@@ -117,24 +117,31 @@ def ampere_fragment(imap_bytes, *, indexed=True):
     for loc, val in imap_bytes.items():
         header[0x18 + loc] = val
     struct.pack_into('<I', header, 18 * 4, 0xf)
+    # IPA as the compiler encodes it: no predicate output (PT at 81..83), .CONSTANT (78..79 = 1) for a flat component, .PASS otherwise; the translator refuses a frequency
+    # the SPH disagrees with
+    def ipa(rd, addr):
+        loc = (addr - 0x80) >> 4
+        flat = 0x80 <= addr and (imap_bytes.get(loc, 0) >> (((addr >> 2) & 3) * 2)) & 3 == 1
+        return ampere_inst(0x326, rd=rd, fields=((64, 8, addr >> 2), (78, 2, int(flat)), (81, 3, PT)))
+
     # R10 = IPA a[0x7c] (1/w), R10 = MUFU.RCP R10 (op 0x308, func 4 at 74..78), R0 = FMUL R0, R10 (op 0x220)
     code = [
-        ampere_inst(0x326, rd=10, fields=((64, 8, 0x7c >> 2),)),
+        ipa(10, 0x7c),
         ampere_inst(0x308, rd=10, fields=((32, 8, 10), (74, 4, 4))),
-        ampere_inst(0x326, rd=0, fields=((64, 8, 0x80 >> 2),)),
+        ipa(0, 0x80),
         ampere_inst(0x220, rd=0, ra=0, fields=((32, 8, 10), (84, 3, 4))),
-        ampere_inst(0x326, rd=1, fields=((64, 8, 0x90 >> 2),)),
-        ampere_inst(0x326, rd=2, fields=((64, 8, 0xa0 >> 2),)),
+        ipa(1, 0x90),
+        ipa(2, 0xa0),
     ]
     if indexed:
         code += [
             # ULDC UR4, c[3][0] (op 0xab9, rd=4, bank=3 at 54..58, offset=0 at 38..53, size=4 at 73..75)
             ampere_inst(0xab9, rd=4, fields=((38, 16, 0), (54, 5, 3), (73, 3, 4))),
             # IPA.IDX R3, a[UR4 + 0] (op 0x526, URa=4 at 24..29)
-            ampere_inst(0x526, rd=3, ra=4, fields=((64, 8, 0),)),
+            ampere_inst(0x526, rd=3, ra=4, fields=((64, 8, 0), (81, 3, PT))),
         ]
     else:
-        code += [ampere_inst(0x326, rd=3, fields=((64, 8, 0x80 >> 2),))]
+        code += [ipa(3, 0x80)]
     code += [ampere_inst(0x94d, fields=((87, 3, PT),))]
     return bytes(header) + b''.join(code)
 
@@ -305,13 +312,15 @@ int main(int argc, const char **argv) { @autoreleasepool {
         fprintf(stderr, "perspective and noperspective did not diverge: %g vs %g\n", p0[0], p0[2]);
         return 1;
     }
-    // Dynamic indexed IPA.IDX reads attr * FragCoord.w = attr * inv_w.
+    // Dynamic indexed IPA.IDX reads attr * FragCoord.w = attr * inv_w. On Ampere (argv[3] = 1) only a perspective location is read so, as the fixed-address IPA.PASS
+    // reads it: a screen-linear location is the attribute itself (InstEmitAttribute.EmitIpa idxBySph). Maxwell multiplies every location
+    int by_sph = argc > 3 && argv[3][0] == '1';
     if (fabsf(p0[3] - expect_persp * inv_w) > 0.01f) {
         fprintf(stderr, "indexed loc0 mismatch: got %g, want %g\n", p0[3], expect_persp * inv_w);
         return 1;
     }
-    if (fabsf(p1[3] - expect_linear * inv_w) > 0.01f) {
-        fprintf(stderr, "indexed loc2 mismatch: got %g, want %g\n", p1[3], expect_linear * inv_w);
+    if (fabsf(p1[3] - (by_sph ? expect_linear : expect_linear * inv_w)) > 0.01f) {
+        fprintf(stderr, "indexed loc2 mismatch: got %g, want %g\n", p1[3], by_sph ? expect_linear : expect_linear * inv_w);
         return 1;
     }
     return 0;
@@ -430,7 +439,7 @@ class IndexedFragmentInterpolation(unittest.TestCase):
                     fs_src.write_text(msl)
                     subprocess.run([*MAC_METAL, str(fs_src), '-o', str(fs_air)], check=True)
                     subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(fs_air), '-o', str(fs_lib)], check=True)
-                    r = subprocess.run([str(runner_bin), str(vs_lib), str(fs_lib)], capture_output=True, text=True)
+                    r = subprocess.run([str(runner_bin), str(vs_lib), str(fs_lib), '1' if arch else '0'], capture_output=True, text=True)
                     if r.returncode == 77:
                         self.skipTest('no Metal GPU available')
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

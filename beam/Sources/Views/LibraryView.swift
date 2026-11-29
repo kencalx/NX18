@@ -201,18 +201,25 @@ private struct RebuildBar: View {
 struct GameIcon: View {
     let game: LibraryGame
     let size: CGFloat
+    @State private var loaded: Loaded?
+    struct Loaded { var key: String; var image: CGImage? }
 
-    /// The game's picture: the player's own pick, else the icon of Beam's latest build, else the icon NX Play cached for the game (read only, as the build
-    /// script reads it: NXPLAY_ICONS) or Beam's copy of it, else none (the tile shows the name's first letter)
-    static func image(for g: LibraryGame) -> NSImage? {
-        for case let p? in [g.icon?.path, g.builtIcon, g.lastBuild?.icon] { if let i = NSImage(contentsOfFile: p) { return i } }
-        return g.identity.flatMap { NXPlayPicture.image(.icon, titleID: $0.titleId) }
+    /// The pixels an icon is read at, whatever its tile's size: Home's 200-point tile on a Retina display (the library's 36 and the game page's 88 share it)
+    static let pixels = 512
+    /// Where the game's picture comes from, in order: the player's own pick, else the icon of Beam's latest build, else the icon NX Play cached for the game (read only,
+    /// as the build script reads it: NXPLAY_ICONS) or Beam's copy of it; none of them: the tile shows the name's first letter. Read off the main thread (PictureCache)
+    static func sources(for g: LibraryGame) -> [PictureCache.Source] {
+        [g.icon?.path, g.builtIcon, g.lastBuild?.icon].compactMap { $0.map { PictureCache.Source(path: $0) } }
+            + (g.identity.map { NXPlayPicture.sources(.icon, titleID: $0.titleId) } ?? [])
     }
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+        let sources = GameIcon.sources(for: game), key = PictureCache.key(sources, pixels: GameIcon.pixels)
+        // the picture read for these files, else what memory holds for them (a tile seen before shows at once), while the task below reads them again
+        let img = loaded?.key == key ? loaded?.image : PictureCache.cached(sources, pixels: GameIcon.pixels)
         Group {
-            if let img = GameIcon.image(for: game) {
-                Image(nsImage: img).resizable().scaledToFill()
+            if let img {
+                Image(decorative: img, scale: 1).resizable().scaledToFill()
             } else {
                 ZStack {
                     NX18Palette.charcoal
@@ -224,6 +231,11 @@ struct GameIcon: View {
         .clipShape(shape)
         .overlay(shape.strokeBorder(.white.opacity(0.08)))
         .accessibilityHidden(true)   // the game's name is read beside it
+        .task(id: game) {   // again when the game changes (a new build's icon, the player's pick); the files' dates tell whether a read is needed
+            let s = GameIcon.sources(for: game)
+            let img = await PictureCache.load(s, pixels: GameIcon.pixels)
+            if !Task.isCancelled { loaded = Loaded(key: PictureCache.key(s, pixels: GameIcon.pixels), image: img) }
+        }
     }
 }
 
@@ -232,11 +244,20 @@ struct GameIcon: View {
 /// folder (Art/<title ID>/nxplay-icon.jpg, nxplay-banner.jpg: names the player's picks never take) and falls back to that copy while the cache has none
 enum NXPlayPicture: String {
     case icon, banner
-    static func image(_ kind: NXPlayPicture, titleID: String, cache: URL = URL.libraryDirectory.appending(path: "Caches/com.varyform.nxplay/Banners"),
-                      art: URL = Library.defaultFolder.appending(path: "Art")) -> NSImage? {
-        let tid = titleID.uppercased(), fm = FileManager.default
-        let src = (kind == .icon ? cache.appending(path: "icons") : cache).appending(path: "\(tid).jpg")
-        let kept = art.appending(path: tid, directoryHint: .isDirectory).appending(path: "nxplay-\(kind.rawValue).jpg")
+    static let cacheFolder = URL.libraryDirectory.appending(path: "Caches/com.varyform.nxplay/Banners")
+    /// For PictureCache: NX Play's file (copied to Beam's when Beam has none), then Beam's copy
+    static func sources(_ kind: NXPlayPicture, titleID: String, cache: URL = cacheFolder, art: URL = Library.defaultFolder.appending(path: "Art")) -> [PictureCache.Source] {
+        let (src, kept) = files(kind, titleID: titleID, cache: cache, art: art)
+        return [PictureCache.Source(path: src.path, keepCopy: kept.path), PictureCache.Source(path: kept.path)]
+    }
+    static func files(_ kind: NXPlayPicture, titleID: String, cache: URL, art: URL) -> (source: URL, kept: URL) {
+        let tid = titleID.uppercased()
+        return ((kind == .icon ? cache.appending(path: "icons") : cache).appending(path: "\(tid).jpg"),
+                art.appending(path: tid, directoryHint: .isDirectory).appending(path: "nxplay-\(kind.rawValue).jpg"))
+    }
+    static func image(_ kind: NXPlayPicture, titleID: String, cache: URL = cacheFolder, art: URL = Library.defaultFolder.appending(path: "Art")) -> NSImage? {
+        let fm = FileManager.default
+        let (src, kept) = files(kind, titleID: titleID, cache: cache, art: art)
         if let img = NSImage(contentsOfFile: src.path) {
             if !fm.fileExists(atPath: kept.path) {
                 try? fm.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)

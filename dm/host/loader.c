@@ -300,9 +300,9 @@ static void read_layout(module_t *m, const char *dir) {
     FILE *f = fopen(path, "r");
     if (!f) die("open %s", path);
     static const char *kn[KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
-    char line[256], key[48]; unsigned long v; unsigned seen = 0;
+    char line[256], key[96]; unsigned long v; unsigned seen = 0;
     while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "# %47s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
+        if (sscanf(line, "# %95s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
         if (!strcmp(key, "PATCH_OFF")) m->patch_off = strtoll(line + 2 + strlen(key), NULL, 16);   // may be negative (patch area before the base)
         else if (!strcmp(key, "IMAGE_SIZE")) m->image_size = v;
         else if (!strcmp(key, "FILE_IMAGE_LEN")) m->file_image_len = v;
@@ -314,6 +314,8 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "RO_OFF")) m->ro_off = v;
         else if (!strcmp(key, "DATA_OFF")) m->data_off = v;
         else if (!strcmp(key, "FPS_STATE_OFF")) m->fps_state_off = v;
+        else if (!strcmp(key, "SWITCH_STATE_OFF")) m->switch_state_off = v;   // a switch page: game switches and the interval floor of a main without a frame step (patch_nso.py SW_WANT)
+        else if (!strcmp(key, "INTERVAL_FLOOR")) m->interval_floor = (uint32_t)v;   // the interval floor's word in the state or switch page (patch_nso.py "Interval floor"; hle_nvn.c)
         else if (!strcmp(key, "RENDER_SCALE")) m->render_scale_max = (uint32_t)v;
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "LIVE_SCALE")) m->live_scale = (uint32_t)v;
@@ -334,6 +336,14 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strncmp(key, "UE_CVAR:", 8)) {
             if (m->n_ue_cvar == (int)(sizeof m->ue_cvar / sizeof *m->ue_cvar) || strlen(key + 8) >= sizeof m->ue_cvar[0].name) die("%s: too many Unreal console variables, or too long a name: %s", path, key);
             strcpy(m->ue_cvar[m->n_ue_cvar].name, key + 8); m->ue_cvar[m->n_ue_cvar++].off = v;
+        }
+        else if (!strncmp(key, "ENV:", 4)) {   // ENV:<name>:<default>:<lo>:<hi> <state offset>: a game's own switch its frame step stubs read (patch_nso.py ctx.env)
+            if (m->n_state_env == (int)(sizeof m->state_env / sizeof *m->state_env)) die("%s: too many game switches: %s", path, key);
+            char *c = strchr(key + 4, ':'); unsigned d, lo, hi; int n = 0;
+            if (!c || c - (key + 4) >= (long)sizeof m->state_env[0].name || sscanf(c, ":%u:%u:%u%n", &d, &lo, &hi, &n) != 3 || c[n] || v % 4 || v < 0x100 || v > 0x3ffc)
+                die("%s: bad game switch row: %s", path, key);
+            memcpy(m->state_env[m->n_state_env].name, key + 4, (size_t)(c - (key + 4))); m->state_env[m->n_state_env].name[c - (key + 4)] = 0;
+            m->state_env[m->n_state_env].off = (uint32_t)v; m->state_env[m->n_state_env].def = d; m->state_env[m->n_state_env].lo = lo; m->state_env[m->n_state_env++].hi = hi;
         }
         else if (!strcmp(key, "BUILD_ID")) sscanf(line, "# %*s %32s", m->build_id);
         else for (int k = 0; k < KEY_N; k++) {
@@ -359,6 +369,10 @@ static void read_layout(module_t *m, const char *dir) {
 uint8_t *dm_fps_state;
 int dm_fps_step_max;   // the largest step the stubs give the game (STEP_MAX in its fixups table; 0 = FSTEP_MAX): the frame step holds frames and pays back within it (hle_nvn.c; upstream 1e3fd031)
 static const char *g_fps_mod;   // the module holding the state page (for the log)
+// The page a game's own switches live in (ENV rows): the frame step state page, or the switch page of a main without a frame step (SWITCH_STATE_OFF in its fixups table: the
+// interval floor's word and the switches of STUBS that asked for one). The host never reads a switch page as a frame step's: dm_fps_state stays NULL there
+static uint8_t *g_env_page;
+_Atomic(uint32_t *) dm_interval_floor;   // the interval floor's word (INTERVAL_FLOOR: patch_nso.py "Interval floor"), which hle_nvn.c interval_floor_tick writes; NULL: none
 static float g_render_scale_max = 1.0f;
 static int g_render_scale_stub;   // the game's build has a render-scale stub that reads state +0x10 (every frame in Breath of the Wild and Tears of the Kingdom, once at layer creation in Hades II): hle_nvn.c scale_lever
 int dm_render_scale_stub(void) { return g_render_scale_stub; }   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
@@ -381,9 +395,54 @@ float dm_game_aspect(void) {
     uint32_t bits = atomic_load_explicit((_Atomic uint32_t *)(void *)(st + 0x68), memory_order_acquire); float r; memcpy(&r, &bits, sizeof r);
     return isfinite(r) && r > 16.0f / 9.0f * 1.001f && r <= 8.0f ? r : 0;
 }
+// A game's own switches its stubs read (patches.py ctx.env, ENV:<name>:<default>:<lo>:<hi> rows in the fixups table: Breath of the Wild 1.9.0's DM_BOTW_*, Tears of the Kingdom
+// 1.4.3's DM_TOTK_SHADOW_BLUR and DM_TOTK_POSTFX, Ocarina of Time v131072's DM_OOT_PRESENT_NOWAIT): a u32 at state +off each. Written with its default when the page is installed,
+// so a stub never reads a zero it was not given; from the environment when the game starts (dm_fps_state_apply: 0 or lo..hi; unset or empty, the value a preset clears a switch
+// to: the default; anything else a red line, the default kept), one "game switches" line; and again about once a second from the present (dm_state_env_tick), so a preset picked
+// in the in-game menu (launcher.json preset_env) applies while the game runs: a change logs a line, a bad value then keeps the word as it is (its red line was at the start or
+// comes once). The environment is read under the in-game menu's lock (front.h front_env_copy; hle_fctl.c has the plain getenv one for builds without a front end)
+int front_env_copy(const char *name, char *out, size_t cap);
+static module_t *g_env_mod;
+enum { ENV_INSTALL, ENV_START, ENV_TICK };
+static void state_env_apply(int how) {
+    if (!g_env_mod || !g_env_page) return;
+    char note[512]; size_t o = 0; note[0] = 0;
+    for (int k = 0; k < g_env_mod->n_state_env; k++) {
+        const __typeof__(g_env_mod->state_env[0]) *r = &g_env_mod->state_env[k];
+        uint32_t *at = (uint32_t *)(void *)(g_env_page + r->off), val = r->def;
+        char e[24] = ""; int set = how != ENV_INSTALL && front_env_copy(r->name, e, sizeof e) && *e;
+        if (set) {
+            char *end; unsigned long x = strtoul(e, &end, 10);
+            if (end != e && !*end && (!x || (x >= r->lo && x <= r->hi))) val = (uint32_t)x;
+            else {   // not 0 or lo..hi: at the start the default, in game the word as it is, with one red line (not one a second)
+                static uint32_t warned;   // in game, the switches already reported (at most 16, dm.h)
+                uint32_t keep = how == ENV_TICK ? __atomic_load_n(at, __ATOMIC_RELAXED) : r->def;
+                if (how != ENV_TICK || !(warned >> k & 1)) {
+                    if (r->lo == r->hi) LOG("[RED] %s=%s: must be 0 or %u; keeping %u", r->name, e, r->lo, keep);
+                    else LOG("[RED] %s=%s: must be 0 or %u to %u; keeping %u", r->name, e, r->lo, r->hi, keep);
+                    if (how == ENV_TICK) warned |= 1u << k;
+                }
+                if (how == ENV_TICK) continue;
+                set = 0;
+            }
+        }
+        if (how == ENV_TICK) {
+            if (__atomic_load_n(at, __ATOMIC_RELAXED) == val) continue;
+            __atomic_store_n(at, val, __ATOMIC_RELAXED);
+            LOG("%s: game switch %s=%u%s (in game)", g_env_mod->name, r->name, val, set ? "" : " (default)");
+            continue;
+        }
+        __atomic_store_n(at, val, __ATOMIC_RELAXED);
+        if (how == ENV_START && o < sizeof note - 64) o += (size_t)snprintf(note + o, sizeof note - o, " %s=%u%s", r->name, val, set ? "" : " (default)");
+    }
+    if (how == ENV_START && g_env_mod->n_state_env) LOG("%s: game switches%s", g_env_mod->name, note);
+}
+void dm_state_env_tick(uint64_t presents) { if (g_env_mod && g_env_mod->n_state_env && presents % 60 == 0) state_env_apply(ENV_TICK); }
 static void install_fps_state(module_t *m) {
     if (m->fps_state_off + 0x40 > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
+    for (int k = 0; k < m->n_state_env; k++) if (m->fps_state_off + m->state_env[k].off + 4 > m->size) die("%s: game switch %s past the state page", m->name, m->state_env[k].name);
+    g_env_page = dm_fps_state; g_env_mod = m; state_env_apply(ENV_INSTALL);
     if (m->camera_aspect && !strcmp(m->name, "main") && (!strcmp(m->build_id, "cd57b23fa4bbad65803d9788c01821ee") || !strcmp(m->build_id, "277178b7dba1b6d4949a84778d4abc58"))) {
         if (m->fps_state_off + 0x6c > m->size) die("%s: frame step state page too small for the camera aspect", m->name);
         atomic_store_explicit(&g_cam_state, dm_fps_state, memory_order_release);
@@ -395,7 +454,7 @@ static void install_fps_state(module_t *m) {
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
-    if (!dm_fps_state) return;
+    if (!dm_fps_state) { state_env_apply(ENV_START); return; }   // a switch page: its game switches only
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     if (t != 0 && t != 30 && t != 60) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30 or 60; using the game's own frame step", e); t = 0; }
     float f = (float)t; memcpy(dm_fps_state, &f, sizeof f);
@@ -456,8 +515,20 @@ void dm_fps_state_apply(void) {
         atomic_store_explicit((_Atomic uint32_t *)(void *)(cam + 0x64), bits, memory_order_release);
         if (want > 0) LOG("%s: Ultrawide: the game's camera draws %.3f:1 into its 16:9 picture, stretched over the screen; the HUD keeps its shape", g_fps_mod, want);
     }
+    state_env_apply(ENV_START);
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
+}
+// A switch page (SWITCH_STATE_OFF): the ENV rows' words and the interval floor's, nothing a frame step reads. Its switches are written at install, at the start
+// (dm_fps_state_apply) and about once a second (dm_state_env_tick), as a state page's are
+static void install_switch_page(module_t *m) {
+    if (m->switch_state_off + 0x100 > m->size || m->switch_state_off < m->key_page_off + m->key_page_size) die("%s: switch page out of range", m->name);
+    for (int k = 0; k < m->n_state_env; k++) if (m->switch_state_off + m->state_env[k].off + 4 > m->size) die("%s: game switch %s past the switch page", m->name, m->state_env[k].name);
+    g_env_page = m->base + m->switch_state_off; g_fps_mod = m->name; g_env_mod = m; state_env_apply(ENV_INSTALL);
+}
+static void install_interval_floor(module_t *m, uint64_t page_off) {
+    if (!page_off || m->interval_floor < 0x40 || m->interval_floor % 4 || page_off + m->interval_floor + 4 > m->size) die("%s: interval floor outside its page", m->name);
+    atomic_store_explicit(&dm_interval_floor, (uint32_t *)(void *)(m->base + page_off + m->interval_floor), memory_order_release);
 }
 static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);
@@ -467,6 +538,8 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
+    else if (m->switch_state_off) install_switch_page(m);
+    if (m->interval_floor) install_interval_floor(m, m->fps_state_off ? m->fps_state_off : m->switch_state_off);
 }
 
 static void register_gates(module_t *m, const char *dir) {

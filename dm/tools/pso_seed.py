@@ -5,7 +5,9 @@ Each row is read as the host's warm_parse (dm/gfx/nvn/nvn_mtl.m) and pso_skey_pa
   · name only library keys <16 hex digits>_b of the profile's shader map (shader_map.tsv, column 4, as shmap_load reads it), each at the stage the map gives it
     (stage_of: vertex 0, pixel 1, geometry 2, hull / task 3, domain / mesh 4, compute 5): a key of another game version, or of another game, is refused
   · carry nothing of the device that wrote it: no path, no pointer (pso_skey_from clears the shader and specialized-fragment pointers), the bytes after each key's end,
-    the description's padding and border_spare zero, the flags (merged, fz, border) 0 or 1
+    the description's padding and the key's spare bytes zero (key_spare, pso_pad: what was border_spare), the flags (merged, fz, border, pool_mark_off) 0 or 1
+  · put on each colour slot (cfmt[8]) only a format Metal can render colour to, or 0 (unused): a depth, stencil, compressed or unknown format there makes MTLDevice and whole
+    Metal 4 pipeline builds abort (upstream 92dea66c4: an Ocarina of Time row with Depth32Float on slot 0)
 The rows keep their order (the order of first use, which is the prepare step's order: never sort them); a line repeated, or an R row whose key is an earlier one's, is left out
 as the host leaves it out.
 Usage:
@@ -26,8 +28,13 @@ sys.path.append(str(REPO / 'dm/gfx/tools'))
 from pso_skey_layout import SKEY, KEY as DESC, LENGTHS   # noqa: E402 (sizeof(pso_skey), where its pso_key starts, the row lengths pso_skey_parse reads: one place for this and pso_offline.py)
 STAGES = {'vertex': 0, 'pixel': 1, 'geometry': 2, 'hull': 3, 'task': 3, 'domain': 4, 'mesh': 4, 'compute': 5}   # stage_of in nvn_mtl.m
 KEY = re.compile(r'[0-9a-f]{16}_b\Z')   # a library's name: <map key>_b
-BORDER = DESC + 416   # pso_key.border, then border_spare
+BORDER = DESC + 416   # pso_key.border, then key_spare, pool_mark_off and pso_pad[2] (what was border_spare: pool_mark_off at the byte upstream's key has it, upstream c0fdbda57)
 PROVISIONAL = '# Provisional profile: empty until recorded'
+CFMT = DESC + 16   # pso_key.cfmt[8], after its vs / fs pointers
+# The colour-renderable Metal pixel formats (0: an unused slot): the formats mtl_pf_bytes in nvn_mtl.m sizes, upstream's pso_color_valid (92dea66c4). Depth / stencil (250-261),
+# block-compressed and unknown formats are not
+COLOUR = frozenset((0, 10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 30, 31, 32, 33, 34, 40, 41, 42, 43, 53, 54, 55, 60, 62, 63, 64, 65, 70, 71, 72, 73, 74, 80, 81,
+                    90, 91, 92, 93, 94, 103, 104, 105, 110, 112, 113, 114, 115, 123, 124, 125))
 
 
 def drop_s_default():   # the host's DM_PSO_DROP_S: on unless =0
@@ -80,10 +87,12 @@ def skey_problem(b, shmap, mesh=False):
     if not vclean or not fclean: return 'bytes after a shader key\'s end (device memory)'
     if any(b[86:DESC]): return 'padding bytes that are not zero (device memory)'
     if struct.unpack_from('<QQ', b, DESC) != (0, 0) or struct.unpack_from('<Q', b, DESC + 336)[0]: return 'a pointer of the device that wrote it'
-    border, spare = struct.unpack_from('<2I', b, BORDER)
-    if spare: return 'border_spare bytes that are not zero (device memory)'
-    if merged > 1 or fz > 1 or border > 1: return f'flags merged {merged} / fz {fz} / border {border} (0 or 1)'
+    border, = struct.unpack_from('<I', b, BORDER); spare, pmark, pad = b[BORDER + 4], b[BORDER + 5], b[BORDER + 6:BORDER + 8]
+    if spare or any(pad): return 'key_spare / pso_pad bytes that are not zero (device memory; upstream\'s early_read_only, which NX 18 does not have)'
+    if merged > 1 or fz > 1 or border > 1 or pmark > 1: return f'flags merged {merged} / fz {fz} / border {border} / pool_mark_off {pmark} (0 or 1)'
     if not fz and any(b[52:86]): return 'a specialized fragment description without the fz flag'
+    for i, f in enumerate(struct.unpack_from('<8I', b, CFMT)):
+        if f not in COLOUR: return f'pixel format {f} on colour slot {i}, which Metal cannot render colour to (MTLDevice and whole Metal 4 builds abort: upstream 92dea66c4)'
     if not vs: return 'no vertex shader'
     if mesh and (vs_stage != 4 or merged or fz): return 'not a task / mesh pipeline (pso_mesh_skey_parse)'
     if not mesh and vs_stage == 4: return 'a mesh shader in an R row'

@@ -3,8 +3,9 @@
 // frame shows it, and a tick without a new frame shows the same picture again on its own drawable, even after the game drew into its texture again (the snapshot, not the
 // game's texture), without counting as a present (g_present_n, g_pq_done, g_pres and the empty-tick count are the real frames'); a tick held for a long present interval with
 // the next frame waiting is passed over with the default ring of 2 and repeated with DM_PRESENT_SNAP=3 ("ring3"); an empty tick inside a hold is repeated; nothing while
-// presents are discarded (a suspend), in the rescue, or once a newer ticket was dropped; frame generation stays off. "off" (unset, or any value but 1): no repeat, no
-// snapshots, the counts as before (without DM_FRAMEGEN, which would turn snapshots on)
+// presents are discarded (a suspend), in the rescue, or once a newer ticket was dropped; frame generation stays off (DM_PRESENT_REPEAT=1 forces that). "profile": the same
+// with the profile's present_repeat and the Frame generation row off. "off" (unset, or any value but 1): no repeat, no snapshots, the counts as before (without DM_FRAMEGEN,
+// which would turn snapshots on). Frame generation with the profile's present repeat: t_framegen_dlss "with"
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
 @interface FakeLinkUpdate : NSObject
@@ -61,11 +62,12 @@ static uint64_t done_n(void) { pthread_mutex_lock(&g_pq_mu); uint64_t d = g_pq_d
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(120); setbuf(stdout, NULL);
     const char *mode = argc > 1 ? argv[1] : "on";
-    int off = !strcmp(mode, "off"), ring3 = !strcmp(mode, "ring3");
-    if (off) { const char *v = argc > 2 ? argv[2] : NULL; if (v) setenv("DM_PRESENT_REPEAT", v, 1); else if (DM_GAME_PRESENT_REPEAT) setenv("DM_PRESENT_REPEAT", "0", 1); else unsetenv("DM_PRESENT_REPEAT"); }   // a profile with present_repeat on (Bananza): off is =0
+    int off = !strcmp(mode, "off"), ring3 = !strcmp(mode, "ring3"), profile = !strcmp(mode, "profile");
+    if (profile) { unsetenv("DM_PRESENT_REPEAT"); g_rep_profile = 1; }   // the profile's present_repeat (Star Fox, Mario Kart World, Bananza) with the Frame generation row off: as before
+    else if (off) { const char *v = argc > 2 ? argv[2] : NULL; if (v) setenv("DM_PRESENT_REPEAT", v, 1); else if (DM_GAME_PRESENT_REPEAT) setenv("DM_PRESENT_REPEAT", "0", 1); else unsetenv("DM_PRESENT_REPEAT"); }   // a profile with present_repeat on (Bananza): off is =0
     else setenv("DM_PRESENT_REPEAT", "1", 1);
     setenv("DM_PRESENT_SNAP", ring3 ? "3" : "0", 1);
-    if (off) unsetenv("DM_FRAMEGEN"); else setenv("DM_FRAMEGEN", "1", 1);   // on: frame generation asked for too, which the repeat turns off (t_framegen_dlss "repeat off": on with another value)
+    if (off || profile) unsetenv("DM_FRAMEGEN"); else setenv("DM_FRAMEGEN", "1", 1);   // on: frame generation asked for too, which DM_PRESENT_REPEAT=1 turns off (t_framegen_dlss "repeat off": on with another value; "with": on with the profile's)
     setenv("DM_PRESENT_TRIM", "0", 1); setenv("DM_PRESENT_SHARPEN", "0", 1); setenv("DM_PRESENT_UPSCALE", "off", 1); setenv("DM_POST_AA", "off", 1); setenv("DM_PSO_PREPARE", "0", 1);
     mtl_init();
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
@@ -86,7 +88,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         printf("t_present_repeat off%s%s: %d checks, %d failed\n", argc > 2 ? " " : "", argc > 2 ? argv[2] : "", checks, failed); return failed != 0;
     }
     CHECK(rep_on() && mtl_snap_on() && g_snap_n == (ring3 ? 3 : 2), "on: present repeat, with present snapshots (a ring of 2 when DM_PRESENT_SNAP=0)");
-    CHECK(!fg_on(), "on: frame generation is off though DM_FRAMEGEN=1");
+    if (profile) CHECK(!fg_on() && mtl_framegen_why() == DM_FG_NONE, "profile: the Frame generation row off, the present repeat alone, as before");
+    else CHECK(!fg_on() && mtl_framegen_why() == DM_FG_REPEAT, "on: frame generation is off though DM_FRAMEGEN=1 (DM_PRESENT_REPEAT=1, an env file's)");
     id<CAMetalDrawable> e = tick();
     CHECK(g_rep_shown == 0 && g_present_n == 0, "a tick before any frame presents nothing");
     uint64_t t1 = present(40, one); id<CAMetalDrawable> a = tick();

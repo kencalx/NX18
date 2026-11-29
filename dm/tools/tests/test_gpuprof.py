@@ -81,6 +81,30 @@ class GpuProf(unittest.TestCase):
         e = self.frames[1800][0]._replace(colors=1, draws=5)
         self.assertEqual(gpuprof.class_key(e, 1600 * 900), 'half, >2 draws'); self.assertEqual(gpuprof.class_key(e, 3200 * 1800), 'quarter, >2 draws')
 
+    def test_sites(self):   # DM_NVN_PASS_LR: the call site at the line's end, with its caller or alone; a line without one is "no site"
+        log = [rp(2400, 0, 30.0, 40, 64, 64, 1, 0, 1, 0.0, 16, 16, 92, 0) + ' site main+0x24a9e4 from main+0x2611f0',
+               rp(2400, 1, 20.0, 41, 32, 32, 1, 0, 1, 40.0, 4, 4, 92, 0) + ' site main+0x24a9e4 from main+0x2611f0',
+               rp(2400, 2, 50.0, 42, 1600, 900, 1, 0, 1, 70.0, 0, 5625, 115, 0) + ' pcm site main+0x23dbf0',
+               rp(2400, 3, 5.0, 43, 16, 16, 1, 0, 1, 130.0, 1, 1, 70, 0)]
+        frames, _ = gpuprof.parse(log)
+        self.assertEqual([e.site for e in frames[2400]], ['main+0x24a9e4 from main+0x2611f0', 'main+0x24a9e4 from main+0x2611f0', 'main+0x23dbf0', ''])
+        d = {r[0]: r for r in gpuprof.aggregate(frames, 'site')[0]}
+        self.assertEqual(set(d), {'main+0x24a9e4 from main+0x2611f0', 'main+0x23dbf0', 'no site'})
+        self.assertAlmostEqual(d['main+0x24a9e4 from main+0x2611f0'][1], 2.0); self.assertAlmostEqual(d['main+0x24a9e4 from main+0x2611f0'][2], 50.0)
+        self.assertEqual(self.frames[600][0].site, '')   # the logs before it name none
+
+    def test_site_targets(self):   # DM_NVN_PASS_ALT_RT: the targets as a pass_alternate shape after the site, part of the group; a cube; a row with targets and no site
+        log = [rp(2400, 0, 30.0, 40, 128, 128, 1, 1, 1, 0.0, 16, 16, 92, 252) + ' site main+0xb50eae4 rt 128x128:92/252',
+               rp(2400, 1, 20.0, 41, 64, 64, 1, 1, 1, 40.0, 4, 4, 115, 252) + ' site main+0xb50eae4 rt 64x64:115/252',
+               rp(2400, 2, 10.0, 42, 64, 64, 1, 1, 1, 50.0, 4, 4, 115, 252) + ' site main+0xb50eae4 rt 64x64:115/252',
+               rp(2400, 3, 5.0, 43, 32, 32, 1, 0, 1, 60.0, 1, 1, 92, 0) + ' site main+0x24a9e4 from main+0x2611f0 rt cube:92',
+               rp(2400, 4, 5.0, 44, 16, 16, 1, 0, 1, 70.0, 1, 1, 70, 0) + ' rt 16x16:70/0']
+        frames, _ = gpuprof.parse(log)
+        self.assertEqual([e.site for e in frames[2400]], ['main+0xb50eae4 rt 128x128:92/252', 'main+0xb50eae4 rt 64x64:115/252', 'main+0xb50eae4 rt 64x64:115/252',
+                                                         'main+0x24a9e4 from main+0x2611f0 rt cube:92', 'rt 16x16:70/0'])
+        d = {r[0]: r for r in gpuprof.aggregate(frames, 'site')[0]}
+        self.assertAlmostEqual(d['main+0xb50eae4 rt 64x64:115/252'][1], 2.0); self.assertAlmostEqual(d['main+0xb50eae4 rt 64x64:115/252'][2], 30.0)   # one call site, apart by its targets
+
     def test_ab(self):
         phases = gpuprof.parse_ab(LOG)
         self.assertEqual([p['config'] for p in phases], ['base', 'BARRIER', 'base', 'BARRIER', 'base'])

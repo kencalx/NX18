@@ -32,6 +32,11 @@ static void *hook(const char *name) {
     CHECK(count == 1 && fn, name);
     return count == 1 ? fn : NULL;
 }
+// The profanity filter's word list version is nonzero: zero tells a game (STORY OF SEASONS: Grand Bazaar) the filter is unavailable, and it refuses every name
+static void ngc_checks(void) {
+    uint32_t (*ver)(void *) = hook("_ZN2nn3ngc15ProfanityFilter17GetContentVersionEv");
+    if (ver) CHECK(ver(NULL) != 0, "ngc: GetContentVersion is nonzero");
+}
 static void aoc_checks(void) {
     int (*count)(void) = hook("_ZN2nn3aoc17CountAddOnContentEv");
     int (*list)(int *, int, int) = hook("_ZN2nn3aoc16ListAddOnContentEPiii");
@@ -121,6 +126,7 @@ int main(void) {
         CHECK(blanks_live == 0 && !limg(local, 0), "a size out of the SDK's range makes no image");
     }
     aoc_checks();
+    ngc_checks();
     CHECK(unexpected == 0, "no guest symbol lookup or event binding");
     printf("pctl: %d checks, %d failed\n", checks, fails);
     return fails != 0;

@@ -21,6 +21,72 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return context.ConditionalSelect(context.FPCompareLess(context.FPAbsolute(v), ConstF(1.17549435e-38f)), ConstF(0), v);
         }
 
+        // nxnative (upstream NXNative 5cf95ddee, its compare and FTZ parts; NX 18 keeps FPMinMax without the signed-zero tie-break, 588aa89ea): an FP32 operand's bits when it is a
+        // constant, RZ, or a copy, absolute value or negation of one
+        public static bool TryGetConstF32Bits(Operand v, out int bits)
+        {
+            for (int depth = 0; depth < 8 && v != null; depth++)
+            {
+                if (v.Type == OperandType.Constant)
+                {
+                    bits = v.Value;
+                    return true;
+                }
+
+                if (v.Type == OperandType.Register && v.GetRegister() is { Type: RegisterType.Gpr, Index: RegisterConsts.RegisterZeroIndex })
+                {
+                    bits = 0;
+                    return true;
+                }
+
+                if (v is { Type: OperandType.LocalVariable, AsgOp: Operation op })
+                {
+                    if (op.Inst == Instruction.Copy)
+                    {
+                        v = op.GetSource(0);
+                        continue;
+                    }
+
+                    if (op.Inst == (Instruction.Absolute | Instruction.FP32) && TryGetConstF32Bits(op.GetSource(0), out int innerAbs))
+                    {
+                        bits = innerAbs & 0x7fffffff;
+                        return true;
+                    }
+
+                    if (op.Inst == (Instruction.Negate | Instruction.FP32) && TryGetConstF32Bits(op.GetSource(0), out int innerNeg))
+                    {
+                        bits = innerNeg ^ int.MinValue;
+                        return true;
+                    }
+                }
+
+                break;
+            }
+
+            bits = 0;
+            return false;
+        }
+
+        public static bool IsNonNanConstF32(Operand v) => TryGetConstF32Bits(v, out int bits) && (bits & 0x7fffffff) <= 0x7f800000;
+
+        // A normal non-zero float (|c| >= FLT_MIN) or ±Inf: every denormal is ordered against it as 0.0 is, so a flush of the other operand changes no comparison
+        public static bool IsNormalNonZeroConstF32(Operand v) => TryGetConstF32Bits(v, out int bits) && (bits & 0x7f800000) != 0 && (bits & 0x7fffffff) <= 0x7f800000;
+
+        // The operands of an FP32 comparison with .FTZ (ftz): each flushed (FlushDenormal), except one compared with a normal non-zero constant, where every one of the 16 comparison
+        // modes gives a denormal's answer for 0.0 too (upstream NXNative 5cf95ddee)
+        public static (Operand A, Operand B) FlushDenormalForCompare(EmitterContext context, Operand a, Operand b, bool ftz)
+        {
+            if (!ftz)
+            {
+                return (a, b);
+            }
+
+            Operand fa = IsNormalNonZeroConstF32(b) ? a : FlushDenormal(context, a);
+            Operand fb = IsNormalNonZeroConstF32(a) ? b : FlushDenormal(context, b);
+
+            return (fa, fb);
+        }
+
         // Directed rounding of FADD, FMUL and FFMA (.RM, .RP, .RZ; RoundMode 1, 2, 3). Metal only rounds to nearest, so the instruction is computed to nearest (r), the exact error of r is
         // computed with the operations below, and r is moved one ULP (an integer step on its bits) where the error lies on the side the mode excludes. Only the instructions with a directed
         // mode get the extra code. The error's

@@ -58,6 +58,33 @@ class LiveMenu(unittest.TestCase):
         row = settings_rows()['DM_LOW_POWER_CAP']
         self.assertEqual((row[1], row[5]), ('toggle', 'Game'))   # a choice in Customize › Other choices, not Troubleshooting
 
+    def test_frame_generation_is_a_live_row_with_the_hosts_status(self):   # the owner, 2026-11-28: off in game steps aside at once, the row says why it is not generating
+        self.assertIn('if (!strcmp(env, "DM_FRAMEGEN"))', self.live)
+        fg = read('dm/gfx/nvn/nvn_framegen.inc'); power = body(fg, 'static int fg_power_why(void) {')
+        self.assertIn('front_env_copy("DM_FRAMEGEN"', power)   # read under the menu's lock, with the preset, once a second
+        self.assertIn('FG_OFF', power)
+        self.assertIn('.enabled = power != FG_OFF', fg)   # stepped aside as for Battery Saver: no captures (g_fg_power) and the 30 Hz link (fg_keeps_60hz)
+        self.assertIn('fg_now_note(o.why);', body(fg, 'static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawable> dr, double target_ts) {'))   # the status is counted where the link decides, not polled
+        note = body(fg, 'static void fg_now_note(int why) {')
+        self.assertIn('why != FG_MENU', note)   # the menu's own frames do not make the status say "in-game menu"
+        self.assertIn('1000000000ull', note)    # published once a second
+        front_h = read('dm/host/front.h'); self.assertIn('int mtl_framegen_why(void);', front_h); self.assertIn('int mtl_framegen_why(void) {', fg)
+        self.assertIn('int mtl_framegen_why(void) {', read('dm/ios/tests/duo/Sources/DuoRuntimeStubs.m'))
+        for front in (self.front, read('dm/host/front_mac.m')):   # both menus read it when they build their rows (dm_setting_why), with the row's value under the lock
+            why = body(front, 'const char *dm_setting_why(const char *env) {')
+            self.assertIn('front_setting_framegen_why(mtl_framegen_why(), want,', why)
+            self.assertIn('front_env_copy("DM_FRAMEGEN"', why)
+        words = body(read('dm/host/front_setting.h'), 'static inline const char *front_setting_framegen_why(int fg, int want, const char *device) {')
+        for w in ('Waiting: the game is at 60 fps', 'Paused: the phone is warm', 'Paused: Low Power Mode', 'Off in menus and movies', 'This game gives no motion data yet', 'Turns on at the next start'):
+            with self.subTest(w=w): self.assertIn(f'"{w}"', words)
+        self.assertNotIn('DM_', words.replace('DM_FG_', ''), 'plain words: no switch names for the player')
+        for line in re.findall(r'return "([^"]+)"', words): self.assertLessEqual(len(line), 60, line)   # one line under the row (settings.py WHY_MAX)
+        menu = body(read('dm/ios/Sources/GameMenu.swift'), '@MainActor private func gameMenuRow(')
+        self.assertIn('s.preset != nil || s.env == "DM_FRAMEGEN"', menu)   # turned on again in game: the preset for its Battery Saver step-aside
+        self.assertIn('s.caution', menu)   # off: its caution, read before turning it on
+        row = settings_rows()['DM_FRAMEGEN']
+        self.assertEqual((row[1], row[3], row[5]), ('toggle', '0', 'Game'))
+
     def test_the_harness_has_the_host_calls_front_ios_makes(self):   # the Duo harness links front_ios.m and DmGamepad.m alone (dm/ios/tests/duo/project.yml)
         stubs = read('dm/ios/tests/duo/Sources/DuoRuntimeStubs.m')
         for decl, home in (('void mtl_present_upscale_set(const char *mode)', self.nvn), ('void mtl_present_sharpen_set(const char *level)', self.nvn),
@@ -140,7 +167,13 @@ class LiveMenu(unittest.TestCase):
         self.assertIn('if (shown == 2) { saved_choices(); dm_mac_preset_env(); }', launcher)
         mac = body(read('dm/mac/Launcher.swift'), 'public func dmMacPresetEnv() {')
         self.assertIn('model.exportPreset()', mac)
-        self.assertLess(mac.index('guard LauncherModel.framegenOn || switches else { return }'), mac.index('let model = LauncherModel(file.settings)'))   # nothing built without either
+        self.assertLess(mac.index('guard LauncherModel.framegenOn || switches || also else { return }'), mac.index('let model = LauncherModel(file.settings)'))   # nothing built without one
+        self.assertIn('s.also != nil && getenv(s.env).map { String(cString: $0) } == s.onValue', mac)   # also: only a saved toggle that is on (launcher.c saved_choices put it there)
+        self.assertLess(mac.index('model.exportAlso()'), mac.index('guard model.hasPresets,'))   # its switches whatever the presets
+        for f in ('func apply() {', 'func applySaved() {'):   # Play and a start without the screen give a toggle's own switches after the rows, before the preset
+            b = body(swift, f); self.assertLess(b.index('exportAlso()'), b.index('exportPreset()'), f)
+        also = body(swift, 'var alsoSwitches: [(env: String, value: String)] {')
+        self.assertIn('!fixed.contains(s.env)', also); self.assertIn('environment[$0] == nil', also)   # not for an env file's row, never over an env file's or the launch's switch
         self.assertLess(mac.index('guard model.hasPresets, getenv("DM_PRESET") == nil || switches else { return }'), mac.index('model.follow(macDeviceFacts, on: [])'))   # no device facts without presets
 
     def test_a_preset_switch_reaches_the_host_at_every_start_and_live(self):   # preset_env (Bananza's Battery Saver DM_FPS_CTL=hold30): no row, the host reads it again once a second
@@ -161,7 +194,7 @@ class LiveMenu(unittest.TestCase):
     def test_a_pick_reaches_the_environment_under_the_lock_the_present_thread_reads_it_under(self):   # setenv rewrites or reallocates a value another thread's getenv points at
         swift = read('dm/ios/Sources/LauncherSettings.swift'); menu = read('dm/ios/Sources/GameMenu.swift')
         self.assertNotIn('setenv', body(swift, 'func choose(_ s: Setting, _ v: String) -> Bool {'))   # the model saves; the menu sets the environment
-        self.assertIn('func pick(_ v: String) { if m.choose(s, v) { dm_setting_env(s.env, v); if s.preset != nil { gameMenuPresetEnv(m) } }; _ = dm_setting_live(s.env, v) }', menu)
+        self.assertIn('func pick(_ v: String) { if m.choose(s, v) { dm_setting_env(s.env, v); if s.preset != nil || s.env == "DM_FRAMEGEN" { gameMenuPresetEnv(m) } }; _ = dm_setting_live(s.env, v) }', menu)
         self.assertIn('void dm_setting_env(const char *env, const char *value);', read('dm/ios/Sources/DmGameMenu.h'))
         setter, copier = body(self.front, 'void dm_setting_env(const char *env, const char *value) {'), body(self.front, 'int front_env_copy(const char *name, char *out, size_t cap) {')
         for b, call in ((setter, 'setenv(env, value, 1)'), (copier, 'getenv(name)')):
