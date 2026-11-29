@@ -42,3 +42,7 @@ General tool changes first needed here; each applies to every game:
 - Long frames while walking in New Tristram, about four a minute: most are 65 to 131 ms of the game's own CPU work (submit about 3 ms, GPU about 5 ms), a few are first-use pipeline builds (23 to 37 ms). Their cause (streaming SNO assets on the main thread, or the host's file reads) is not measured.
 - Only update 2.7.7 is registered; the base game alone (v0) is not checked.
 - The archive tables are not read, so no file names or hashes are known; a shader file split across streams would be left out with a red line naming it (none in 2.7.7).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 44 rows (0 `S`, 44 `R`, 0 `C`) upstream NXNative's seed imports `cab873fa6` and `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 44 rows. Every row checks clean against this shader map; 117 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

@@ -57,6 +57,10 @@ Moving objects get their ambient light from eight values per object in a storage
 - The 12x12 cube the vertex shader mixes with the probe values holds 4 to 27 with `tex_flush_upload`, and read zeros without it.
 - [The guard band cull's](../../../docs/reference/shaders.md#a-guard-band-cull-in-every-vertex-shader-0x80d) real meaning, and the vertex output at `a[0x5c]` that 4,771 vertex shaders write and the translator drops (probably a shading rate, not checked).
 - `nn::codec VP9: busy (result 3603), a packet refused with 12 pictures waiting for a released buffer` (4 lines at the first movie, a red line until [a refusal was known to be no fault](../../../docs/reference/movies.md#the-submission-ready-event-counted-as-packets)); the movies seen play.
-- A `pso_manifest.tsv` has not been recorded, so the first race compiles pipelines as it goes.
+- A `pso_manifest.tsv` has not been recorded on NX 18's devices; upstream's 197 seed rows ([Prewarm list](#prewarm-list)) cover part of it, and the first race compiles the rest as it goes.
 - What `nvnTextureViewCompare`'s return value means is taken from its name.
 - City Trial played by hand, Road Trip, online, the base game, iOS: not tested.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 197 rows (0 `S`, 78 `R`, 119 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 197 rows. Every row checks clean against this shader map; 6,891 of upstream's new rows are refused by that check and left out (`--drop-invalid`), nearly all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

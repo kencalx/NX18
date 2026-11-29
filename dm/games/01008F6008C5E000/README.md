@@ -106,3 +106,7 @@ The other findings are Scarlet's ([Found on this game](../0100A3D008C5C000/READM
 
 - [Bluetooth LE at boot](../../../docs/reference/services.md#bluetooth-le-at-boot): 3.0.1 (`v720896`, a derived profile) calls `nn::bluetooth::InitializeBle` a second after boot and aborted without the `bt` service; the host answers the BLE calls offline (resolved).
 - [A recording that runs short before it writes into the game's memory](../../../docs/reference/nvn-objects.md#a-recording-that-runs-short-before-it-writes-into-the-games-memory): upstream, with its write-only reclaim (0d103787) alone, the host stopped at the 1 GB cap of lent command memory at frame 1,939 ([PR #2713](https://github.com/seedds/nxnative/pull/2713), which found the cause; resolved upstream; NX 18 took both changes together, not yet run here).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 21 rows (0 `S`, 21 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 21 rows. Every row checks clean against this shader map; 69 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

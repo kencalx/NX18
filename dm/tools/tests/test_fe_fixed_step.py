@@ -43,8 +43,8 @@ class Layout(unittest.TestCase):
         self.assertEqual(list(patch.STUBS), [patch.fe_main])
         self.assertTrue(getattr(patch.fe_stubs, 'switches', False), 'asks for a switch page: the main has no frame step')
         _, puts, _, envs = build(patch.fe_stubs)
-        self.assertEqual(envs, [('DM_FE_FIXED_STEP', 0x300, 1, 1, 1), ('DM_FE_CLOTH_30HZ', 0x304, 0, 1, 1)], 'fixed steps on, cloth off by default')
-        self.assertEqual(sorted(puts), sorted([s for s, *_ in patch.fixed_sites] + [patch.cloth_site]))
+        self.assertEqual(envs[:2], [('DM_FE_FIXED_STEP', 0x300, 1, 1, 1), ('DM_FE_CLOTH_30HZ', 0x304, 0, 1, 1)], 'fixed steps on, cloth off by default')
+        self.assertEqual(sorted(puts), sorted([s for s, *_ in patch.fixed_sites] + [patch.cloth_site] + [s for s, _ in patch.dlss_pick_sites] + [t[0] for t in patch.tier_sites]))   # test_fe_dlss_3x.py: the last five
 
     def test_each_site_is_checked_and_goes_back(self):
         words, puts, sites, _ = build(patch.fixed_step)
@@ -66,7 +66,7 @@ class Layout(unittest.TestCase):
     def test_only_x16_x17_and_the_site_register(self):
         try: import capstone
         except ImportError: self.skipTest('capstone')
-        words, _, _, _ = build(patch.fe_stubs)
+        words = build(patch.fixed_step)[0] + build(patch.cloth_30hz)[0]   # the DLSS pick's stubs: test_fe_dlss_3x.py
         md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM); md.detail = True
         written = set()
         for k, w in enumerate(words):

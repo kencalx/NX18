@@ -119,14 +119,24 @@ preset	battery	DM_DRS_LOWEST=1
 # The environment cube's mip chain and filters at half rate, as Donkey Kong Bananza's (pass_alternate cube:<colour>, nvn_pass_alt.h; since 2026-11-23 per visit: the game redraws two faces a frame over three frames, docs/reference/rendering.md Cubes spread over several frames): gpuprof on the iPhone (8f17ac43, heavy frames) put the RG11B10Float cube chain (64x64 down to 4x4, six faces) at ~1.0 ms of a 16.4 ms GPU frame. Reflections and the cube's ambient light follow the scene a frame later on alternate frames. A picture trade for Balanced and Battery Saver (owner, 2026-11-20); Quality draws it every frame (DM_NVN_CUBE_ALT=0). NX18-X2.0 open-optimizations.md
 pass_alternate	cube:92
 preset	quality	DM_NVN_CUBE_ALT=0
+# The bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change): the main bind main+0x245760 (its function runs to
+# +0x247200), the render buffer bind wrapper main+0x26f500 that most passes go through (its call main+0x26f608 named about 30 passes a frame, so their owners were unknown), the
+# tail-jumping bind main+0x9cbaf0 and the render target stack pop main+0x23dae0 (each pacibsp and a frame record, checked on e0f3ccfa by disassembly). Each pass is then named by
+# the first return address outside them and its caller; pass_alternate_sites' entries, the owners' own calls, are that first address, so they match as before
+pass_lr_skip	e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x23dae0-0x23e280,0x245760-0x247200,0x26f500-0x26f770,0x9cbaf0-0x9cbc00
 # Groups of small passes that change slowly, by the game function that issues them (Zelda Ghidra study 2026-11-28, P5; pass_alternate_sites, hle_nvn.c nvn_pass_site_alt): the
 # owner functions found by their debug strings (v131072 main offsets) are bloom main+0x24a9e0 (detect, reduce and its levels), the depth of field's mips +0x260270, the skin blur
 # +0x26ca00, the scene reduce / blur pyramid +0x64bec0 (from the post-effect driver +0x640320) and SSAO +0x927380. They bind their own targets through main+0x245760, which calls
 # nvnCommandBufferSetRenderTargets itself (site main+0x245954), directly or through main+0x9cbaf0, which tail-jumps there: the pass's caller frame (DM_NVN_PASS_LR's " from") is
-# then the owner's own call, and these entries are those return addresses (each bl + 4, read in main.elf): bloom 9, depth of field 8, skin blur 2, blur pyramid 1, SSAO 5, in that
+# then the owner's own call, and these entries are those return addresses (each bl + 4, read in main.elf; 25 at first): bloom 9, depth of field 7, skin blur 1, SSAO 5, in that
 # order. Left out on purpose: the owners' binds straight to main+0x23dae0 (bloom +0x24da30, SSAO +0x929620, ...), which are inlined pops of the render target stack that bind the
-# outer target again (the frame's picture after a composite), and the pops through the target's vtable (+0x28); a caller frame of main+0x23dae0 names no group. Static only: a
-# pass dump with DM_NVN_PASS_LR must show that each entry's pass writes only the group's own targets (a composite into the frame's picture must always draw: drop such an entry)
-# and price the groups first. Off: DM_NVN_PASS_ALT_LR=1 turns them on, and no preset sets it until the owner chooses; up to about 1 ms of GPU guessed, unmeasured. Risk: the
+# outer target again (the frame's picture after a composite), and the pops through the target's vtable (+0x28); a caller frame of main+0x23dae0 names no group.
+# Mac check (2026-11-29, a loaded M4 Max; pass dumps and DM_NVN_GPUPROF with DM_NVN_PASS_LR in the title, the opening's real-time scenes, Link's house and the deck outside; README
+# "Pass groups by call site"): three entries were dropped. Depth of field +0x260fe0 composites into the frame's picture (the scene's colour and depth targets). The pyramid's
+# +0x64c644 draws into a full-size RGBA8 screen mask that the post-effect driver clears and the projected shadows (main+0x236c54) draw into first each frame. The skin
+# blur's +0x26d0dc adds to a target the same owner's earlier pass (main+0x26ce58, through the wrapper) clears and draws first each frame. Kept on such a frame, those would
+# lose their own draws, not hold the previous picture. The other targets these groups drew were made again each frame (a new texture each time; nvn_pass_alt.h keeps only a
+# texture drawn the frame before), so as the host keeps passes now only bloom +0x24c1cc is ever kept, in scenes where its two 480x270 targets stay (about 0.03 ms).
+# Not drawn in any of those scenes: bloom's 8 after +0x24c1cc, the depth of field's last 4, skin +0x26f158 and the 5 of SSAO (unconfirmed). Off: DM_NVN_PASS_ALT_LR=1 turns them on, and no preset sets it until the owner chooses. Risk: the
 # analyzers feed exposure, so a group that skips may pump or flicker
-pass_alternate_sites	e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x24c1cc,0x24cae8,0x24e65c,0x24e7c8,0x24e9d4,0x24eb7c,0x24ed74,0x24f448,0x24f5f8,0x260c9c,0x260fe0,0x2628bc,0x262c30,0x262f0c,0x263710,0x263938,0x263c90,0x26d0dc,0x26f158,0x64c644,0x927d90,0x928c04,0x929208,0x929950,0x929bb8
+pass_alternate_sites	e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x24c1cc,0x24cae8,0x24e65c,0x24e7c8,0x24e9d4,0x24eb7c,0x24ed74,0x24f448,0x24f5f8,0x260c9c,0x2628bc,0x262c30,0x262f0c,0x263710,0x263938,0x263c90,0x26f158,0x927d90,0x928c04,0x929208,0x929950,0x929bb8

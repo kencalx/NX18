@@ -79,6 +79,40 @@ int main(void) { @autoreleasepool {
         mtl_tex_release(&t);
     }
     CHECK(zero_buf(1).length == (4u << 20), "the large rectangle keeps the zero buffer at 4 MiB");
+    // A waiting clear and a later attachment of the same subresource match by attachment format and layer count, not by the view's bytes (upstream c7e3d5c64, DM_NVN_LC_VIEW)
+    {
+        tex_t t2 = {.magic = MAGIC('T','E','X',0), .serial = 99830, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        tex_t ta = {.magic = MAGIC('T','E','X',0), .serial = 99831, .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 4, .levels = 1, .samples = 1}};
+        p_set_rt plain = {.n = 1, .color = {&t2}}, viewed = plain, swz = plain, other = plain, all = {.n = 1, .color = {&ta}}, one = all, four = all;
+        viewed.has_cview[0] = 1; viewed.cview[0] = (view_t){.set_format = 1, .format = NVN_FORMAT_RGBA8, .set_levels = 1, .base_level = 0, .nlevels = 1};
+        swz.has_cview[0] = 1; swz.cview[0] = (view_t){.set_swizzle = 1, .swz = {3, 2, 1, 0}, ._rsv = 7};
+        other.has_cview[0] = 1; other.cview[0] = (view_t){.set_format = 1, .format = NVN_FORMAT_RGBA8_SRGB};
+        one.has_cview[0] = 1; one.cview[0] = (view_t){.set_layers = 1, .min_layer = 0, .nlayers = 1};
+        four.has_cview[0] = 1; four.cview[0] = (view_t){.set_layers = 1, .min_layer = 0, .nlayers = 4, .set_target = 1, .target = NVN_TEXTURE_TARGET_2D_ARRAY};
+        CHECK(lc_same(&plain, 0, &viewed, 0) && lc_same(&viewed, 0, &plain, 0), "no view and a view of the texture's own format and one level: the same attachment");
+        CHECK(lc_same(&plain, 0, &swz, 0), "a view that differs only by its swizzle and its unused bytes: the same attachment");
+        CHECK(!lc_same(&plain, 0, &other, 0), "a view of another format (sRGB): not the same");
+        CHECK(!lc_same(&all, 0, &one, 0) && !lc_same(&one, 0, &all, 0), "every layer of an array and a view of its first layer: not the same");
+        CHECK(lc_same(&all, 0, &four, 0), "every layer of an array and a view of all four: the same");
+        // The whole array's waiting clear is not taken by a pass through a view of layer 0: it lands, every layer (lc_take, as a draw)
+        MTLTextureDescriptor *d = tex_desc(&ta, 0); d.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; CHECK(mt != nil, "array target allocates");
+        if (mt) {
+            res_add(mt); mtl_tex_init(&ta); serial_put(ta.serial, mt);
+            NvProg *pr = [NvProg new]; pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1;
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            p_set_rt empty = {0};
+            R.rt = all; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+            lc_push(); R.rt = empty;
+            R.rt = one; R.has_rt = 1;
+            uint64_t ta0, la0, ta1, la1; mtl_lc_stats(&ta0, &la0);
+            lc_take(pr);
+            mtl_lc_stats(&ta1, &la1);
+            CHECK(ta1 == ta0 && la1 == la0 + 1, "the whole array's waiting clear lands instead of being taken by a view of layer 0");
+            mtl_sub_commit(); mtl_drain();
+            mtl_tex_release(&ta);
+        }
+    }
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

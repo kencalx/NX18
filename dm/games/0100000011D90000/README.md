@@ -67,3 +67,7 @@ Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform
 - First battle and later areas remain untested.
 - User testing on iOS remains required.
 - Recheck the intermittent Core Audio callback stalls during a long run on the final host build.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 2,634 rows (0 `S`, 2,630 `R`, 4 `C`) upstream NXNative's seed imports `cab873fa6` and `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 2,634 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

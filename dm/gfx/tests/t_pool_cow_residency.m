@@ -3,6 +3,11 @@
 // 2. pool_walk past POOL_SUB_MS never returns a dirty table from an earlier submission whose retired textures may already have left the residency set, while still letting a table
 //    validated in the current submission (or an unchanged table) stand.
 // 3. res_check flags a placed texture removed from g_res_objects even when its MTLHeapTypePlacement heap remains resident, without false-positiving on MTLHeapTypeAutomatic stand-in heaps.
+// (upstream 6c402c401, parts 2-4; NX 18 had part 1, the teardown order)
+// 4. A memory pool's Finalize ends the finalized serials' entries (g_ghost) of the pool that neither the sharing table nor the package table names: one found by its ID's serial, one by
+//    the pool its package records.
+// 5. htab_gpu gives the dummy for a gone ID even when the ID still has a view.
+// 6. DM_RES_CHECK=1 (treg_res_check): a gone ID caching a view, and a stale entry in a current pool table, are flagged; a clean table and one a registration has made out of date are not.
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -213,12 +218,93 @@ int main(void) { @autoreleasepool {
     res_remove(aheap); res_commit();
     g_res_check_on = 0;
 
+    // 4. The pool's finalized serials' entries that no table names end with the pool
+    uint8_t *md = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (md == MAP_FAILED) abort();
+    memset(md, 0x33, 512 * 1024);
+    pool_t pd_pool = {0};
+    pool_builder_t pbd = {.mem = md, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pd_pool, (const NVNmemoryPoolBuilder *)&pbd), "pool D initialized");
+    NVNtexture t30 = {0}, t31 = {0};
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pd_pool, 0);
+    CHECK(h_nvnTextureInitialize(&t30, &tb), "t30 initialized on pool D");
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pd_pool, 262144);
+    CHECK(h_nvnTextureInitialize(&t31, &tb), "t31 initialized on pool D");
+    mtl_reg_tex(30, (const tex_t *)&t30, NULL);   // t30 has an ID; t31 none
+    tex_t snap30 = *(const tex_t *)&t30, snap31 = *(const tex_t *)&t31;
+    uint64_t s30 = snap30.serial, s31 = snap31.serial;
+    h_nvnTextureFinalize(&t30); h_nvnTextureFinalize(&t31);   // then resolved from snapshots, as a replayed record after the texture's Finalize
+    mtl_sub_begin();
+    id<MTLTexture> mt30 = tex_mtl_(&snap30, NULL), mt31 = tex_mtl_(&snap31, NULL);
+    id g30 = tex_get(s30), g31 = tex_get(s31);
+    CHECK(mt30 && mt31 && [g30 isKindOfClass:[NvPkg class]] && [g31 isKindOfClass:[NvPkg class]] && ((NvPkg *)g31)->pool == &pd_pool, "finalized t30 and t31 resolve as packages in the ghost table, each recording pool D");
+    ((NvPkg *)g30)->pool = NULL;   // t30's entry is found by its ID's serial alone
+    g30 = g31 = nil;
+    {   smu_lock();   // the package table no longer names them (another package took the key, or the entry went)
+        uint32_t ns = 0; alias_key ks[16];
+        for (uint32_t i = 0; i < g_pkg_share.cap && ns < 16; i++) { if (!g_pkg_share.vals[i]) continue; alias_key k; memcpy(&k, g_pkg_share.keys + (size_t)i * g_pkg_share.klen, sizeof k);
+            if (k.pool == (uint64_t)(uintptr_t)&pd_pool) ks[ns++] = k; }
+        for (uint32_t i = 0; i < ns; i++) hm_del_id(&g_pkg_share, &ks[i]);
+        pthread_mutex_unlock(&g_smu); }
+    CHECK(tex_get(s30) && tex_get(s31), "both ghost entries stay once the package table names neither");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool D submission completed");
+    mt30 = mt31 = nil;
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pd_pool);
+    CHECK(pd_pool.magic == 0, "the pool's Finalize clears its magic");
+    CHECK(g_treg[30].gone && !g_treg[30].view, "the pool's Finalize marks ID 30 gone, with no view");
+    CHECK(!tex_get(s30), "the ghost entry of ID 30's serial ends with its pool");
+    CHECK(!tex_get(s31), "the ghost package recording pool D ends with it");
+
+    // 5. htab_gpu: a gone ID gives the dummy even when it still has a view
+    memset(ma + 131072, 0, 16);
+    *(uint32_t *)(ma + 131072) = 10u;
+    S.ubo[0][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)(ma + 131072), .size = 16};
+    nvn_rbind hrb = {.kind = NVN_RB_TEXH, .reg = 0, .dtt = (uint8_t)MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+    mtl_sub_begin();
+    __unsafe_unretained id<MTLBuffer> htb = nil;
+    os_unfair_lock_lock(&g_rmu);
+    uint64_t hgpu0 = htab_gpu(0, &hrb, &htb);
+    CHECK(hgpu0 && g_htab_last && g_htab_last->n == 1 && g_treg[10].view && g_htab_last->elems[0] == g_treg[10].view_rid && g_htab_last->elems[0] != g_htab_last->elems[1], "htab_gpu gives live ID 10's view");
+    g_treg[10].gone = 1; reg_bump(10, 0);
+    uint64_t hgpu1 = htab_gpu(0, &hrb, &htb);
+    CHECK(hgpu1 && g_htab_last && g_htab_last->n == 1 && g_treg[10].view && g_htab_last->elems[0] == g_htab_last->elems[1], "htab_gpu gives the dummy for ID 10 marked gone, though its view is still there");
+    g_treg[10].gone = 0; reg_bump(10, 0);
+    os_unfair_lock_unlock(&g_rmu);
+    S.ubo[0][0] = (p_bind_buf){0};
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "htab_gpu submission completed");
+
+    // 6. DM_RES_CHECK=1: current pool tables and gone IDs
+    mtl_sub_begin();
+    os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &tmp); os_unfair_lock_unlock(&g_rmu);
+    id<MTLBuffer> b_chk = tmp;
+    uint64_t *b_chk_e = (uint64_t *)((uint8_t *)b_chk.contents + DMSH_POOL_HEAD);
+    uint64_t saved10 = b_chk_e[10];
+    CHECK(saved10 && saved10 != dummy(b_chk), "the current table holds ID 10's view");
+    g_res_check_on = 1; g_res_missing = 0;
+    treg_res_check();
+    CHECK(g_res_missing == 0, "a clean current table: nothing flagged");
+    b_chk_e[10] = 0xdeadbeefULL;
+    treg_res_check();
+    CHECK(g_res_missing == 1, "a stale resource ID in a current table is flagged");
+    b_chk_e[10] = saved10;
+    g_treg[10].gone = 1;
+    treg_res_check();
+    CHECK(g_res_missing >= 3, "a gone ID that still caches a view is flagged, and so is its entry in the table");
+    g_treg[10].gone = 0;
+    g_res_missing = 0;
+    b_chk_e[10] = 0xdeadbeefULL;
+    os_unfair_lock_lock(&g_rmu); reg_bump(10, 0); os_unfair_lock_unlock(&g_rmu);   // a registration since: the table is out of date until the next walk takes the ID again
+    treg_res_check();
+    CHECK(g_res_missing == 0, "a table a registration has made out of date is not checked");
+    b_chk_e[10] = saved10;
+    g_res_check_on = 0;
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the check's submission completed");
+
     // Cleanup
-    mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(20, NULL, NULL); mtl_reg_tex(21, NULL, NULL);
+    mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(20, NULL, NULL); mtl_reg_tex(21, NULL, NULL); mtl_reg_tex(30, NULL, NULL);
     h_nvnTextureFinalize(&t10); h_nvnTextureFinalize(&t11); h_nvnTextureFinalize(&t21);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pa); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pb);
     mtl_drain();
-    munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN);
+    munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN);
     printf("t_pool_cow_residency: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 } }

@@ -38,8 +38,8 @@ class Committed(unittest.TestCase):
         rows = self.rows(self.lines)
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 19607, 'R': 14789, 'C': 1782, 'M': 451, 'K': 36, 'rows': 36665})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 36665)
+        self.assertEqual(pso_seed.counts(keep), {'S': 19607, 'R': 15227, 'C': 1782, 'M': 488, 'K': 36, 'rows': 37140})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 37140)
         up = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Added on 2026-11-27 from upstream NXNative dc8710ec5, 41c5c8328, 95a9510c6'))
         up2 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-27 from upstream NXNative's list at 1a54371cf"))   # the second check: upstream's rows since the first
         block = self.rows(self.lines[up:up2])   # upstream's three small captures; its five bulk captures are still left out (the README)
@@ -58,11 +58,17 @@ class Committed(unittest.TestCase):
         for c in ('c79fb4d17', '4031aa56d', '045c179f1', '18a2480ac', '13105 refused rows', 'Depth32Float on colour slot 0', '92dea66c4'): self.assertIn(c, self.lines[up3])
         # upstream 92dea66c4's row (fb1ed54be1baced1_b / 247836a7c2c52254_b, Depth32Float on colour slot 0) stays out: collect refuses it, so bad above is empty only without it
         self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up3])} & {pso_seed.identity(r) for r in block3}, 'the third check repeats none above it')
-        block4 = self.rows(self.lines[up4:])   # only rows new upstream since 7bc66e5a3
+        up5 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))   # the fifth check, last
+        block4 = self.rows(self.lines[up4:up5])   # only rows new upstream since 7bc66e5a3
         self.assertEqual(pso_seed.counts(block4), {'S': 0, 'R': 3112, 'C': 2, 'M': 166, 'rows': 3280})
         self.assertIn('3280 rows (0 S, 3112 R, 2 C), 166 M', self.lines[up4])
         for c in ('d379ceda3', 'ab2712dfc', '92239217d', '3ec05262e', 'a325ae21c', 'f59463bc1', '53b6e312f', '50254 refused rows'): self.assertIn(c, self.lines[up4])
         self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up4])} & {pso_seed.identity(r) for r in block4}, 'the fourth check repeats none above it')
+        block5 = self.rows(self.lines[up5:])   # only rows new upstream since 53b6e312f
+        self.assertEqual(pso_seed.counts(block5), {'S': 0, 'R': 438, 'C': 0, 'M': 37, 'rows': 475})
+        self.assertIn('475 rows (0 S, 438 R, 0 C), 37 M', self.lines[up5])
+        for c in ("cab873fa6's 412 first, then 2c3702e91's 63", '11547 refused rows'): self.assertIn(c, self.lines[up5])
+        self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up5])} & {pso_seed.identity(r) for r in block5}, 'the fifth check repeats none above it')
 
     def test_test_build_4_block(self):
         above, block = self.rows(self.lines[:self.test4]), self.lines[self.test4 + 1:self.field]

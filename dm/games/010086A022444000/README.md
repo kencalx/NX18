@@ -42,3 +42,7 @@ On the Mac: the boot, the title, a new game, the intro and the descent into the 
 ## Found on this game
 
 - The spin-wait search's store rule takes more loops here: `main` 87 → 94, and the movie library's thread loop in `subsdk0` is wider: [development.md, Power](../../../docs/development.md#power).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 19 rows (0 `S`, 19 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 316 rows. Every row checks clean against this shader map; 1 of upstream's new rows is refused by that check and left out (`--drop-invalid`): an `R` row naming a mesh shader. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

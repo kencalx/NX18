@@ -28,9 +28,10 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.text.split('\n') if ln and not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 15697, 'R': 6587, 'C': 29, 'M': 0, 'rows': 22313})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 22313)
-        self.assertEqual(pso_seed.counts(keep[17392:]), {'S': 0, 'R': 4906, 'C': 15, 'M': 0, 'rows': 4921})   # upstream's rows this list lacked, last
+        self.assertEqual(pso_seed.counts(keep), {'S': 15697, 'R': 6669, 'C': 29, 'M': 0, 'rows': 22395})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 22395)
+        self.assertEqual(pso_seed.counts(keep[17392:22313]), {'S': 0, 'R': 4906, 'C': 15, 'M': 0, 'rows': 4921})   # upstream's rows this list lacked at 53b6e312f
+        self.assertEqual(pso_seed.counts(keep[22313:]), {'S': 0, 'R': 82, 'C': 0, 'M': 0, 'rows': 82})   # upstream's cab873fa6 and 2c3702e91 rows it lacked, last
         self.assertEqual(pso_seed.counts(keep[:17358]), {'S': 15694, 'R': 1650, 'C': 14, 'M': 0, 'rows': 17358})   # the rows before 2026-11-17's
 
     def test_header_counts_and_source(self):
@@ -52,6 +53,9 @@ class Committed(unittest.TestCase):
         up = next(ln for ln in head if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # every row of upstream's list it lacked (the owner confirmed the game, 2026-11-28)
         self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', up), ('4921', '0', '4906', '15'))
         for word in ('10c5d44ce', '7358330fa', '53b6e312f', '2101 refused rows', '1680 rows with a key this list already holds'): self.assertIn(word, up)
+        up2 = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))
+        self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', up2), ('82', '0', '82', '0'))
+        for word in ("cab873fa6's 81 first, then 2c3702e91's 1", '21095 refused rows', '2 rows with a key this list already holds'): self.assertIn(word, up2)
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.text.split('\n') if ln.startswith('C\t')]

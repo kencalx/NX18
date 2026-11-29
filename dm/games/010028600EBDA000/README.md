@@ -64,3 +64,7 @@ General host changes first needed here; each applies to every game:
 - The scaled copy when leaving the title: 04's 3D World section says it is skipped, its Link's Awakening section says `copy_t2t_draw` covers it.
 - The fur fin geometry shader (`RenderFinFur`) does not build.
 - `game.tsv` still says "In bring-up" and its memory values "until measured".
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 722 rows (0 `S`, 721 `R`, 1 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 722 rows. Every row checks clean against this shader map; 2,295 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

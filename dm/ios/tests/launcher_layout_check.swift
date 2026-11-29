@@ -28,3 +28,16 @@ import SwiftUI
     expect(collapsed == initial, "collapse restores the content height and top edge")
     return failed
 }
+
+// A locked range whose value the Gate cannot show as a meter (nan, inf, out of its range): the window's content lays out without trapping (upstream 52471c9c4)
+@MainActor func checkLockedRangeLayout(_ model: LauncherModel, defaults: UserDefaults, label: String) -> Int {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let view = NSHostingView(rootView: LauncherView(m: model, done: { _ in }, fit: { _ in }).defaultAppStorage(defaults))
+    view.frame = NSRect(x: 0, y: 0, width: 600, height: 760)
+    view.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    view.layoutSubtreeIfNeeded()
+    let ok = view.fittingSize.width > 0
+    print((ok ? "PASS " : "FAIL ") + "the Gate lays out with the render scale locked at \(label)")
+    return ok ? 0 : 1
+}

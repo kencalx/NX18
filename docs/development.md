@@ -1466,3 +1466,31 @@ How to credit upstream work in a commit:
 | `b46942a8` | `dbc26c7f7` | seedds, with Lennart Kotzur | Axiom Verge's profile (`0100052004384000`), with `tables_from split`; upstream's results only, not run on NX 18 |
 | `ee77d209` | `e500dfc3f` | seedds, with jojoiblack8-pixel | The shader split inflates Team Ninja's sized chunked zlib `.ZL_` files (`ktgl_zl`); not upstream's `head` refresh after `gust_gz` |
 | `08c9d1bb` | `e03edbd77` | seedds, with Momo | The shader split reads Vector Unit APF packages entry by entry (`apf_entries`, `apf_shaders`), with a fuzz seed |
+| `6e9be0bd` | `cab873fa6`, `2c3702e91` | seedds | Tears of the Kingdom: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `dae1552f` | `cab873fa6`, `2c3702e91` | seedds | Super Smash Bros. Ultimate: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `8e205232` | `cab873fa6` | seedds | Xenoblade Chronicles 3: the prewarm seed rows upstream's seed import added since `53b6e312f`, checked against NX 18's shader map |
+| `294ae58f` | `cab873fa6`, `2c3702e91` | seedds | Mario Kart 8 Deluxe: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `752a695c` | `cab873fa6`, `2c3702e91` | seedds | Donkey Kong Bananza: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `043b1247` | `cab873fa6` | seedds | Persona 5 Royal: the prewarm seed rows upstream's seed import added since `53b6e312f`, checked against NX 18's shader map |
+| `4c993dc7` | `cab873fa6`, `2c3702e91` | seedds | Fast Fusion: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `b536f8a8` | `cab873fa6`, `2c3702e91` | seedds | Pokemon Pokopia: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `cd8503e5` | `cab873fa6`, `2c3702e91` | seedds | FINAL FANTASY RESONANCE: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `47da0b91` | `2c3702e91` | seedds | Unicorn Overlord: the prewarm seed rows upstream's seed import added since `53b6e312f`, checked against NX 18's shader map |
+| `7bc36d88` | `2c3702e91` | seedds | Bayonetta 3: the prewarm seed rows upstream's seed import added since `53b6e312f`, checked against NX 18's shader map |
+| `4e4d2e00` | `cab873fa6`, `2c3702e91` | seedds | Breath of the Wild: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `f12c5279` | `cab873fa6`, `2c3702e91` | seedds | Ocarina of Time: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `de27d58e` | `cab873fa6`, `2c3702e91` | seedds | Fire Emblem Fortune's Weave: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `3940fb27` | `cab873fa6`, `2c3702e91` | seedds | Mario Kart World: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `7ca8c41c` | `cab873fa6`, `2c3702e91` | seedds | Super Mario Odyssey: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against NX 18's shader map |
+| `f79c159a` | `cab873fa6` | seedds | Star Fox: the prewarm seed rows upstream's seed import added since `53b6e312f`, checked against NX 18's shader map |
+| `4b02c8ca` | `cab873fa6`, `2c3702e91` | seedds | Other players' games, 49 lists: the prewarm seed rows upstream's seed imports added since `53b6e312f`, checked against each profile's shader map (not the Wonder Switch 1 program rows, nor profiles with no committed map) |
+| `fb7daeb3` | `d58ddb4f2` and `8cd6f8655` | seedds | A cloud save that cannot be read now (not downloaded yet, a read error, a newer build's format) is not taken for a damaged one: only a confirmed damaged one is kept and replaced (`SS_READ_UNAVAILABLE`, `SS_READ_MALFORMED`) |
+| `9174bc39` | `6c402c401` (parts 2-4) | seedds | A finalized pool's ghost entries no table names end with it (`NvPkg` records its pool), a gone texture ID never reaches a handle table, and `DM_RES_CHECK` scans the current pool tables |
+| `0bbe7bd6` | `52471c9c4` | seedds | The Gate shows a range an env file or the launch sets to nan, inf or out of its range as written, with no meter and no trap |
+| `6ac7bc11` | `fd64dd0a5` | seedds, with Joseph Hau | The crash census and the region dump walk the top level and count the dyld shared cache as system; `DM_MEMSTAT_DUMP` fires on elapsed time and keeps regions of 1 MiB; `t_memstat` |
+| `ccbb70a4` | `c7e3d5c64` (its `lc_same` part) | seedds | A waiting clear matches a later attachment by format and layer count, not by the view's bytes (`DM_NVN_LC_VIEW`) |
+| `9fc88a39` | `cec5ff248` (its reader) | seedds | The shader split reads Tomodachi Life's control-first descriptors in `main` |
+| `cd24cc1b` | `cec5ff248` (its profile) | seedds | Tomodachi Life: Living the Dream's profile (`010051F0207B2000`), with `tables_from split`; upstream's results only, not run on NX 18 |
+| `3a65ae32` | `e5b4feb4d` | seedds | WarioWare: Move It!'s profile (`010045B018EC2000`), with `tables_from split`; upstream's results only, not run on NX 18 |
+| `9ec29b9f` | `fb7c1a308` (its host part) | seedds | Unreal's allocator found by a UTF-8 `Binned3` name and UE 4.27's async-trim layout (slot 23); no red line for a profile without a seed list |
+| `4c49d685` | `6feb1d3f0` (`nacp.py` and the DLC index) | seedds | DLC numbered from the control data's `AddOnContentBaseId` through `programs.dlc_index` (not its `pack_nup.py` hunk) |

@@ -46,8 +46,9 @@ pass_lr_skip	76a489f3bd3642fa5e18bd83d32c98ba:0x1144000-0x1146000,0x1790000-0x17
 
 # ---- Graphics ----
 # KTGL orders every draw pass behind a full barrier of its own (nvnCommandBufferBarrier(3) before each render-target bind, main+0x17b6b54 / +0x17b6ba0), so draw_barriers game
-# alone would change nothing; with DM_POKOPIA_BARRIER_CUT=1 (patches.py) those two order fragments only. Both stay off until a Mac A/B (DM_NVN_BARRIER=ab DM_AB=600 with the cut on)
-# and a picture check of the first area and the town (README, KTGL's entry barriers); then this row and the cut's default go on together:
+# alone would change nothing; with DM_POKOPIA_BARRIER_CUT=1 (patches.py) those two order fragments only. Both stay off: the Mac A/B (2026-11-29, DM_NVN_BARRIER=ab DM_AB=600,
+# cut on and off, first area) skipped 36 of 43 entry barriers a frame but gave no GPU time beyond noise (-0.05 +- 0.06 ms; the cut off -0.14 +- 0.11 ms), picture unchanged
+# (README, KTGL's entry barriers). Only a phone A/B that shows a gain would turn this row and the cut's default on together:
 # draw_barriers	game
 
 # ---- Shader split (shader_split.py) ----

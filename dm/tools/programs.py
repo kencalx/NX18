@@ -33,9 +33,12 @@ def switch2(tid): return tid >> 56 == 0x04
 def same_application(a, b): return index(a) is not None and index(b) is not None and application(a) == application(b)
 
 
-def dlc_index(tid, app):
-    """The index of DLC title ID tid of the game whose program is app (aoc/<index>.img, the index the game asks for), or None when it is not one of that application's DLC"""
-    i = (tid & ~PLATFORM) - application(app) - 0x1000
+def dlc_index(tid, app, aoc_base=None):
+    """The index of DLC title ID tid of the game whose program is app (aoc/<index>.img, the index the game asks for), or None when it is not one of that application's DLC.
+    aoc_base: the control data's AddOnContentBaseId (nacp.ids), which the game counts its DLC from; None: the application + 0x1000, as Horizon makes it by default. The platform
+    byte counts on neither side (upstream 6feb1d3f0)"""
+    base = (aoc_base & ~PLATFORM) if aoc_base else application(app) + 0x1000
+    i = (tid & ~PLATFORM) - base
     return i if 0 < i <= MAX_DLC else None
 
 

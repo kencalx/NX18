@@ -93,6 +93,29 @@ import SwiftUI
         launched.reset(); launched.apply()
         expect(launched.values["DM_OPMODE"] == "0" && d.string(forKey: "launcher.DM_OPMODE") == "1", "Reset then Play keeps the saved choice of a setting fixed at launch")
         unsetenv("DM_OPMODE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_OPMODE")
+        // A range an env file or the launch sets to nan, inf, a value out of its range or no number is shown as written, with no meter, and nothing traps (upstream 52471c9c4)
+        expect(mm.rangeLabel(macScale, .nan) == "nan" && mm.rangeLabel(macScale, .infinity) == "inf" && mm.rangeLabel(macScale, 1e100) == String(1e100), "rangeLabel writes nan, inf and 1e100 as numbers, without trapping")
+        let badBounds = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_X","kind":"range","label":"X","note":"","default":"1.0","min":1.0,"max":0.5,"step":0.05}"#.utf8))
+        let badStep = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_X","kind":"range","label":"X","note":"","default":"1.0","min":0.5,"max":1.0,"step":0}"#.utf8))
+        expect(badBounds.rangeSpec == nil && badStep.rangeSpec == nil && !badBounds.accepts("0.75") && !badStep.accepts("0.75") && macScale.accepts("0.75") && !macScale.accepts("nan"), "a range with bounds or a step it cannot use takes no value; nan is not a value")
+        d.set("0.80", forKey: "launcher.DM_RENDER_SCALE")
+        for (sourceKey, isLaunch) in [("DM_ENV_LAUNCH_KEYS", true), ("DM_ENV_FILE_KEYS", false)] {
+            setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1); setenv(sourceKey, "DM_RENDER_SCALE", 1)
+            for raw in ["nan", "inf", "-inf", "1e100", "0.25", "2.0", "invalid", "0.75"] {
+                setenv("DM_RENDER_SCALE", raw, 1)
+                let lm = LauncherModel(mac.settings, defaults: d)
+                lm.values["DM_OPMODE"] = "1"
+                let valid = raw == "0.75"
+                expect(lm.gateValue(macScale) == (valid ? "75 %" : raw) && (macScale.validRangeValue(lm.shown(macScale)) != nil) == valid,
+                       valid ? "a locked range of 0.75 (\(sourceKey)) reads 75 % with its meter" : "a locked range of \(raw) (\(sourceKey)) reads as written, with no meter")
+                expect(lm.fixed.contains("DM_RENDER_SCALE") && lm.fromLaunch.contains("DM_RENDER_SCALE") == isLaunch && lm.values["DM_RENDER_SCALE"] == raw && !lm.advance(macScale, by: 1),
+                       "a locked range of \(raw) (\(sourceKey)) stays fixed with its value; a step does not move it")
+                lm.reset(); lm.apply()
+                expect(String(cString: getenv("DM_RENDER_SCALE")) == raw && d.string(forKey: "launcher.DM_RENDER_SCALE") == "0.80", "a locked range of \(raw) (\(sourceKey)): Reset and Play keep the variable and the saved choice")
+                if isLaunch && ["nan", "inf", "1e100", "2.0", "0.75"].contains(raw) { failed += checkLockedRangeLayout(lm, defaults: d, label: raw) }
+            }
+        }
+        unsetenv("DM_RENDER_SCALE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_RENDER_SCALE")
         // The cloud-save dialog's answers name the cloud's save (save_sync.c read_choice), whichever side the player keeps
         let lh = String(repeating: "a", count: 32), ch = String(repeating: "b", count: 32)
         let both = SaveSyncReport(line: "sync=1 cloud=1 local=\(lh) saved=1 files=1 size=1 chash=\(ch) csaved=2 cfiles=1 csize=1 cdevice=iPhone17,1 sametitle=1 conflict=1 pull=0")!

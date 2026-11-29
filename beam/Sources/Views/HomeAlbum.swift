@@ -8,22 +8,25 @@ import SwiftUI
 
 @MainActor @Observable final class HomeAlbumState {
     private(set) var browser: AlbumBrowser?
+    private(set) var scope: String?   // the one game's title when opened for it (Home's Captures), nil for every game's
     var isOpen: Bool { browser != nil }
     @ObservationIgnored weak var library: Library?
     @ObservationIgnored private var claimed: [ObjectIdentifier: (button: GCControllerButtonInput, state: GCControllerElement.SystemGestureState)] = [:]
     @ObservationIgnored private var titles: [UUID: String] = [:]
 
-    func open() {
+    /// `only`: one game's captures (Home's Captures action), else every game's
+    func open(only: UUID? = nil) {
         guard browser == nil, let library else { return }
-        let games = library.games.compactMap { g in g.identity.map { (id: g.id, title: g.title, titleID: $0.titleId) } }
+        let games = library.games.filter { only == nil || $0.id == only }.compactMap { g in g.identity.map { (id: g.id, title: g.title, titleID: $0.titleId) } }
         titles = Dictionary(games.map { ($0.id, $0.title) }, uniquingKeysWith: { a, _ in a })
+        scope = only.flatMap { id in games.first { $0.id == id }?.title }
         let b = AlbumBrowser { Self.captures(games) }
         b.columns = 5
         browser = b
         Task { await b.reload() }
         Task.detached(priority: .background) { AlbumThumbnails.prune() }
     }
-    func close() { browser = nil }
+    func close() { browser = nil; scope = nil }
     func toggle() { isOpen ? close() : open() }
     /// The Album button or the capture button: open or close with Home's sounds (Home's own presses already make theirs)
     func toggleWithSound() { HomeSounds.play(isOpen ? .b : .a); toggle() }
@@ -87,7 +90,7 @@ struct HomeAlbumButton: View {
     let state: HomeAlbumState
     var body: some View {
         Button { state.library = library; state.toggleWithSound() } label: {
-            Label("Album", systemImage: "photo.on.rectangle").font(.callout.weight(.medium)).foregroundStyle(NX18Palette.text)
+            Label("Album", systemImage: "photo.on.rectangle").font(.callout.weight(.medium)).foregroundStyle(HomeColor.text)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .homeCapsule()
         }
@@ -117,6 +120,7 @@ struct HomeAlbumView: View {
                         .buttonStyle(.plain)
                         .help("Back to Beam Home (B)")
                         Text("Album").font(.title2.weight(.semibold)).foregroundStyle(NX18Palette.text)
+                        if let t = state.scope { Text(t).font(.title3.weight(.medium)).foregroundStyle(NX18Palette.text).lineLimit(1) }   // opened for one game (Home's Captures)
                         Text(Self.count(b.items)).font(.callout).foregroundStyle(NX18Palette.muted)
                         Spacer()
                     }
@@ -151,7 +155,7 @@ struct HomeAlbumView: View {
                         .transition(.opacity)
                 }
             }
-            .preferredColorScheme(.dark)
+            .environment(\.colorScheme, .dark)   // the Album stays dark in both looks, as a gallery; held here, not asked of the window, so Home under it keeps its look
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await b.reload() } }
         }
     }

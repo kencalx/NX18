@@ -7,6 +7,7 @@ a game profile, the Switch 2 one by default), the refusals, pack_nup.py --list a
 import contextlib
 import io
 import os
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ REPO = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / 'dm/tools'))
 sys.path.insert(0, str(HERE))
+import nacp
 import programs
 import romfs_image
 import test_nsp_nup as nuptest   # its NUP writer, and the NSP script it loaded
@@ -54,6 +56,20 @@ class Ids(unittest.TestCase):
         self.assertEqual([programs.dlc_index(DLC, p) for p in (APP, APP + 1, S2)], [1, 1, 1])   # the 01 DLC of a 04 program: the platform byte is left out
         self.assertEqual(programs.dlc_index(0x040074A01BF13002, 0x040074A01BF12000), 2)   # a Switch 2 game's own, as before
         self.assertIsNone(programs.dlc_index(APP, APP)); self.assertIsNone(programs.dlc_index(APP + 0x1000 + 2001, APP)); self.assertIsNone(programs.dlc_index(0x0100000000DEF001, APP))
+
+    def test_dlc_index_from_the_control_datas_base(self):   # the NACP's AddOnContentBaseId (nacp.ids, upstream 6feb1d3f0); None: the application + 0x1000, as before
+        own = 0x0100000000ABE000
+        self.assertEqual([programs.dlc_index(own + 1, p, own) for p in (APP, S2)], [1, 1])   # counted from the base the control data names, for the 04 program too
+        self.assertEqual(programs.dlc_index(DLC, S2, (APP + 0x1000) | 0x0400000000000000), 1)   # the platform byte of the base does not count either
+        self.assertIsNone(programs.dlc_index(DLC, APP, own))   # below that base: not one of its DLC
+        self.assertEqual(programs.dlc_index(DLC, APP, None), programs.dlc_index(DLC, APP))
+        d = bytearray(0x4000); struct.pack_into('<QQ', d, nacp.NACP_AOC_BASE, own, APP)
+        self.assertEqual(nacp.ids_data(bytes(d)), (APP, own))
+        self.assertEqual(nacp.ids_data(bytes(0x4000)), (None, None))   # zero is none
+        self.assertEqual(nacp.ids_data(bytes(0x3070)), (None, None))   # too short
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(nacp.ids(Path(t) / 'control.nacp'), (None, None))
+            (Path(t) / 'control.nacp').write_bytes(bytes(d)); self.assertEqual(nacp.ids(Path(t) / 'control.nacp'), (APP, own))
 
     def test_pick(self):
         edition, three = {0: APP, 1: S2}, {0: 0x0100000000123000, 1: 0x0100000000123001, 2: 0x0100000000123002}

@@ -24,7 +24,8 @@ class Committed(unittest.TestCase):
         self.grown = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Grown on 2026-11-16'))   # the X2.0 sessions' rows
         self.grown21 = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Grown on 2026-11-21'))   # a short X2.0 session's rows
         self.up = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-28 from upstream NXNative's list at 7bc66e5a3"))   # upstream's rows since 1a54371cf
-        self.up4 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # upstream's rows since 7bc66e5a3, last
+        self.up4 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # upstream's rows since 7bc66e5a3
+        self.up5 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))   # upstream's rows since 53b6e312f, last
 
     def found(self, pattern, text):
         """re.search(pattern, text).groups(), or the test fails naming the pattern"""
@@ -36,8 +37,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 3624, 'R': 2624, 'C': 85, 'M': 0, 'rows': 6333})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6333)
+        self.assertEqual(pso_seed.counts(keep), {'S': 3624, 'R': 3184, 'C': 96, 'M': 0, 'rows': 6904})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6904)
 
     def test_the_mac_rows_then_the_iphone_rows(self):
         mac = [ln for ln in self.lines[:self.note] if not ln.startswith('#')]
@@ -45,7 +46,13 @@ class Committed(unittest.TestCase):
         grown = [ln for ln in self.lines[self.grown:self.grown21] if not ln.startswith('#')]
         late = [ln for ln in self.lines[self.grown21:self.up] if not ln.startswith('#')]
         up = [ln for ln in self.lines[self.up:self.up4] if not ln.startswith('#')]
-        up4 = [ln for ln in self.lines[self.up4:] if not ln.startswith('#')]
+        up4 = [ln for ln in self.lines[self.up4:self.up5] if not ln.startswith('#')]
+        up5 = [ln for ln in self.lines[self.up5:] if not ln.startswith('#')]
+        self.assertEqual(pso_seed.counts(up5), {'S': 0, 'R': 560, 'C': 11, 'M': 0, 'rows': 571})
+        self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', self.lines[self.up5]), ('571', '0', '560', '11'))
+        for word in ("cab873fa6's 292 first, then 2c3702e91's 279", '39 refused rows', '123 rows with a key this list already holds not repeated'): self.assertIn(word, self.lines[self.up5])
+        self.assertFalse({pso_seed.identity(r) for r in self.lines[:self.up5] if not r.startswith('#')} & {pso_seed.identity(r) for r in up5}, 'the third check repeats none above it')
+        self.assertFalse([r for r in up5 if '_bg' in r or '5f626776' in r], 'no geometry reader rows')
         self.assertEqual(pso_seed.counts(up4), {'S': 0, 'R': 227, 'C': 1, 'M': 0, 'rows': 228})
         self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', self.lines[self.up4]), ('228', '0', '227', '1'))
         self.assertIn('626 rows with a key this list already holds not repeated', self.lines[self.up4])
@@ -84,7 +91,7 @@ class Committed(unittest.TestCase):
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
-        self.assertEqual(len(c), 85)
+        self.assertEqual(len(c), 96)
         self.assertTrue(all(self.shmap.get(k[:-2]) == 'compute' for k in c))
 
 

@@ -206,7 +206,8 @@ class Committed(unittest.TestCase):
         rows = pso_seed.rows_of((g / 'pso_manifest.tsv').read_bytes().decode('utf-8'), strip_cr=False)
         keep, bad = pso_seed.collect(rows, shmap)
         self.assertEqual((bad, len(keep), len(rows)), ([], len(rows), len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 30357, 'R': 3107, 'C': 3, 'M': 0, 'rows': 33467})
+        self.assertEqual(pso_seed.counts(keep), {'S': 30357, 'R': 3129, 'C': 3, 'M': 0, 'rows': 33489})
+        self.assertEqual(pso_seed.counts(keep[-22:]), {'S': 0, 'R': 22, 'C': 0, 'M': 0, 'rows': 22})   # upstream's cab873fa6 rows it lacked (2026-11-29, third check), last
 
     def grown(self, gid, counts, notes):
         """A list grown from iPhone sessions: every row checks clean against the map in the counts given, none repeated, and each
@@ -233,11 +234,13 @@ class Committed(unittest.TestCase):
         return rows
 
     def test_mario_kart_8_deluxe_grown_from_the_phone(self):   # its README, Files and shaders
-        rows = self.grown('0100152000022000', {'S': 3577, 'R': 19222, 'C': 28, 'M': 0, 'rows': 22827},
+        rows = self.grown('0100152000022000', {'S': 3577, 'R': 19439, 'C': 28, 'M': 0, 'rows': 23044},
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 5 min, build 431d5d18', (3133, 2566, 564, 3)),
                     ('# Added on 2026-11-15 from an earlier iPhone 18 Pro Max Documents/pso_user.tsv (0.5, build 5b302cd0', (395, 272, 123, 0)),
-                    ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (17783, 0, 17759, 24))])   # every row of upstream's list it lacked, last
-        self.assertEqual(pso_seed.counts(rows[-17783:]), {'S': 0, 'R': 17759, 'C': 24, 'M': 0, 'rows': 17783})
+                    ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (17783, 0, 17759, 24)),   # every row of upstream's list it lacked
+                    ('# Added on 2026-11-29 (third check) from upstream NXNative\'s seed imports cab873fa6 and 2c3702e91', (217, 0, 217, 0))])   # only rows new upstream since 53b6e312f, last
+        self.assertEqual(pso_seed.counts(rows[-217 - 17783:-217]), {'S': 0, 'R': 17759, 'C': 24, 'M': 0, 'rows': 17783})
+        self.assertEqual(pso_seed.counts(rows[-217:]), {'S': 0, 'R': 217, 'C': 0, 'M': 0, 'rows': 217})
 
 
     def test_catherine_grown_from_the_phone(self):   # its README, Shaders
@@ -250,7 +253,7 @@ class Committed(unittest.TestCase):
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 4 min, build 431d5d18', (444, 246, 198, 0))])
 
     def test_donkey_kong_bananza_grown_from_the_phone(self):   # its README, Files
-        rows = self.grown('040074A01BF12000', {'S': 8159, 'R': 14105, 'C': 51, 'M': 0, 'G': 9, 'rows': 22324},
+        rows = self.grown('040074A01BF12000', {'S': 8159, 'R': 14196, 'C': 51, 'M': 0, 'G': 9, 'rows': 22415},
                           [('# Grown on 2026-11-15 from an iPhone 18 Pro Max\'s Documents/pso_user.tsv after three play sessions', (4657, 4412, 245, 0)),
                            ('# Added on 2026-11-15 from an earlier iPhone 18 Pro Max Documents/pso_user.tsv (X1.0, build 6448f757', (8, 0, 8, 0)),
                            ('# Grown on 2026-11-17 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv after runs on chain ae1dd68dc11c', (283, 1, 282, 0)),
@@ -259,7 +262,10 @@ class Committed(unittest.TestCase):
                            ('# Added on 2026-11-27 from upstream NXNative\'s list at 1a54371cf', (30, 0, 30, 0)),   # upstream's rows since the last check; 8bd55038c (1.0) still left out
                            ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3 (MIT; its seed commits', (1673, 0, 1669, 4)),   # only rows new upstream since 1a54371cf, no S rows (28d41fc9d)
                            ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3 (MIT; seed commits 4a7a373f2', (5, 0, 0, 0)),   # its 5 G rows, with the shader-chain batch
-                           ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (5388, 0, 5387, 1))])   # only rows new upstream since 7bc66e5a3; then its 3 G rows
+                           ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (5388, 0, 5387, 1)),   # only rows new upstream since 7bc66e5a3; then its 3 G rows
+                           ('# Added on 2026-11-29 (third check) from upstream NXNative\'s seed imports cab873fa6 and 2c3702e91', (91, 0, 91, 0))])   # only rows new upstream since 53b6e312f, last
+        self.assertEqual(pso_seed.counts(rows[-91:]), {'S': 0, 'R': 91, 'C': 0, 'M': 0, 'rows': 91})
+        rows = rows[:-91]
         rows, late = rows[:-5388 - 3], rows[-5388 - 3:]   # the second check's two blocks: R / C rows, then G rows (a shader-build input) under their own note
         self.assertEqual(pso_seed.counts(late[:-3]), {'S': 0, 'R': 5387, 'C': 1, 'M': 0, 'rows': 5388})
         self.assertEqual(pso_seed.counts(late[-3:]), {'S': 0, 'R': 0, 'C': 0, 'M': 0, 'G': 3, 'rows': 3})
@@ -277,12 +283,13 @@ class Committed(unittest.TestCase):
                     ('# Added on 2026-11-27 from upstream NXNative\'s list at 1a54371cf', (604, 285, 316, 3))])
 
     def test_star_fox_grown_from_the_phone(self):   # its README, Pipelines on a first start
-        self.grown('0400E88025B1A000', {'S': 700, 'R': 1056, 'C': 16, 'M': 0, 'rows': 1772},
+        self.grown('0400E88025B1A000', {'S': 700, 'R': 1206, 'C': 17, 'M': 0, 'rows': 1923},
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 6 min, build 431d5d18', (83, 39, 44, 0)),
                     ('# Grown on 2026-11-16 from a second iPhone 18 Pro Max session (about 6 min, build 29dcbb4d', (6, 4, 2, 0)),
                     ('# Grown on 2026-11-19 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv after the X2.0 runs of 2026-11-17 to 19 on chain ae1dd68dc11c', (133, 61, 72, 0)),
                     ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3', (130, 0, 130, 0)),   # only rows new upstream since 1a54371cf
-                    ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (319, 0, 318, 1))])   # only rows new upstream since 7bc66e5a3
+                    ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (319, 0, 318, 1)),   # only rows new upstream since 7bc66e5a3
+                    ('# Added on 2026-11-29 (third check) from upstream NXNative\'s seed import cab873fa6', (151, 0, 150, 1))])   # only rows new upstream since 53b6e312f
 
     def test_13_sentinels_grown_from_the_phone(self):   # its README, Rendering (Prewarm list)
         self.grown('01003FC01670C000', {'S': 751, 'R': 147, 'C': 0, 'M': 0, 'rows': 898},

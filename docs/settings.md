@@ -78,7 +78,7 @@ On, the default in Balanced and Battery Saver, lets the game lower its resolutio
 
 ### Render scale
 
-The size of the 3D picture, from 50 to 100 %. Below 100 % the size is fixed there and the game's own dynamic resolution is off; 100 % keeps the game's own. Lower can be lighter on the GPU but is blurrier; the HUD and text keep their sharpness. Only games the app can scale offer it.
+The size of the 3D picture, from 50 to 100 %. Below 100 % the size is fixed there and the game's own dynamic resolution is off; 100 % keeps the game's own. Lower can be lighter on the GPU but is blurrier; the HUD and text keep their sharpness. Only games the app can scale offer it. A value an env file or the launch sets outside the game's range (or one that is not a number) is shown as it is written, with no pips beside it.
 
 Hades II goes up to 300 %: it renders its whole picture, the HUD and text included, at 1280x720 docked and handheld, and above 100 % it renders larger instead of being scaled up: 150 % is 1920x1080, 200 % 2560x1440, 300 % 3840x2160. Sharper on a large screen or window, at more GPU time (about 2.5 times the GPU time at 200 % on an Apple M6); on a small screen the difference is slight. [Its note](../dm/games/0100A00019DE0000/README.md#rendering) has the measurements.
 
@@ -107,7 +107,7 @@ Breath of the Wild renders 1280x720 in handheld mode. Docked it renders its worl
 
 - **When to change it:** turn it on if the picture looks soft and the device has GPU time to spare: on a Mac, or on an iPhone in handheld mode at 30 fps. For long sessions at 60 fps on an iPhone leave it at Standard.
 - **Cost:** more GPU time each frame, which can increase heat on an iPhone. [Breath of the Wild's measurements](../dm/games/01007EF00011E000/README.md#upscaling-current) cover Mac and iPhone; the matching iPhone Standard run and MetalFX's share of the thermal cost remain unmeasured. Nothing changes while the game's picture is as large as the screen. Unsupported devices and sizes use Standard scaling.
-- **On the Mac:** choose **MetalFX** under **Upscaling** on the [Gate](#the-mac-settings-window)'s Customize page, or set `DM_PRESENT_UPSCALE=metalfx` in its `env.txt` (off by default; on by default in Fire Emblem Fortune's Weave, whose Balanced draws a smaller picture). It helps in a large window or on a 4K screen.
+- **On the Mac:** choose **MetalFX** under **Upscaling** on the [Gate](#the-mac-settings-window)'s Customize page, or set `DM_PRESENT_UPSCALE=metalfx` in its `env.txt` (off by default; on by default in Fire Emblem Fortune's Weave, whose Balanced draws a 1920x1080 picture from 640x360). It helps in a large window or on a 4K screen.
 - **While you play** (iPhone, iPad and Mac): the [in-game menu](#in-game-menu) has **Upscaling** too, and a pick takes effect at the next frame. Switching back to MetalFX keeps its setup, so it does not pause again for the same picture size.
 
 ### Sharpening

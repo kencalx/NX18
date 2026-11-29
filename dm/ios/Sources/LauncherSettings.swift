@@ -31,12 +31,21 @@ struct Setting: Decodable, Identifiable {
         guard let preset else { return nil }
         return p == .balanced ? def : preset[p.rawValue] ?? def
     }
+    // A range's bounds and step when the list gives usable ones (finite, lo <= hi, a step above 0), and a value as a number when it is finite and within them. An env file or a
+    // launch variable may set a range to anything (nan, inf, 1e100, 2.0): such a value is shown as written, never turned into a meter or a percentage (upstream 52471c9c4)
+    var rangeSpec: (lo: Double, hi: Double, step: Double)? {
+        guard kind == "range", let lo = min, let hi = max, lo.isFinite, hi.isFinite, lo <= hi else { return nil }
+        let st = step ?? 0.05
+        return st.isFinite && st > 0 ? (lo, hi, st) : nil
+    }
+    func validRangeValue(_ v: String) -> Double? {
+        guard let r = rangeSpec, !v.contains(where: { $0 == "x" || $0 == "X" }), let n = Double(v), n.isFinite, n >= r.lo, n <= r.hi else { return nil }   // no hex: launcher.c's check agrees
+        return n
+    }
     func accepts(_ v: String) -> Bool {   // a saved choice the game still offers
         switch kind {
         case "choice": return options?.contains { $0[0] == v } ?? false
-        case "range":
-            guard !v.contains(where: { $0 == "x" || $0 == "X" }), let n = Double(v), n.isFinite, let lo = min, let hi = max else { return false }   // no hex: launcher.c's check agrees
-            return n >= lo && n <= hi
+        case "range": return validRangeValue(v) != nil
         case "toggle": return v == onValue || v == offValue
         default: return true
         }
@@ -293,12 +302,14 @@ struct SettingsFile: Decodable {
         }
     }
     // A range's label: its percentage, with the size in pixels for the chosen console mode when the list has the base size (the render scale)
+    // A value no Int holds (nan, inf, 1e100) is written as the number itself: Int() of it traps
     func rangeLabel(_ s: Setting, _ v: Double) -> String {
-        let p = "\(Int((v * 100).rounded())) %"
+        guard let pct = Int(exactly: (v * 100).rounded()) else { return String(v) }
+        let p = "\(pct) %"
         guard let b = s.base else { return p }
         let size = (values["DM_OPMODE"] ?? "1") == "0" ? b.handheld : b.docked
-        guard size.count == 2 else { return p }
-        return "\(Int((Double(size[0]) * v).rounded())) × \(Int((Double(size[1]) * v).rounded())) (\(p))"
+        guard size.count == 2, let w = Int(exactly: (Double(size[0]) * v).rounded()), let h = Int(exactly: (Double(size[1]) * v).rounded()) else { return p }
+        return "\(w) × \(h) (\(p))"
     }
     var changed: Bool { settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } }
 
@@ -408,8 +419,9 @@ struct SettingsFile: Decodable {
             }
             return false
         case "range":
-            let lo = s.min ?? 0, hi = s.max ?? 1, st = s.step ?? 0.05
-            let cur = Double(v) ?? hi
+            guard let r = s.rangeSpec else { return false }
+            let lo = r.lo, hi = r.hi, st = r.step
+            let cur = Double(v).flatMap { $0.isFinite ? Swift.min(hi, Swift.max(lo, $0)) : nil } ?? hi   // from a finite value within the bounds
             let next = Swift.min(hi, Swift.max(lo, lo + (((cur - lo) / st).rounded() + Double(delta)) * st))
             guard abs(next - cur) > 1e-6 else { return false }
             values[s.env] = String(format: "%.2f", next)

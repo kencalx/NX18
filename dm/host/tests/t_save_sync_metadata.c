@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -22,6 +23,27 @@ static int fail_open, fail_write, fail_close, fail_rename, cleanup_errno;
 static int closes, renames, unlinks, metadata_fd;
 static FILE *metadata;
 static char diagnostic[2048];
+// A packed save's read (ss_read's fopen "rb" of a path ending so) that fails: at the open, with EIO once `read_at` bytes are read, or with EIO where the end would be
+// (upstream d58ddb4f2's read-error fixture)
+static const char *fail_bundle_suffix;
+static int fail_bundle_open, fail_bundle_eof_eio;
+static size_t fail_bundle_read_at = (size_t)-1;
+static int ends(const char *s, const char *suffix);
+typedef struct { int fd; size_t pos, fail_at; int fail_eof; } fault_stream;
+static int fault_stream_read(void *cookie, char *buf, int n) {
+    fault_stream *fs = cookie;
+    if (fs->fail_at != (size_t)-1) {
+        if (fs->pos >= fs->fail_at) { errno = EIO; return -1; }
+        size_t allow = fs->fail_at - fs->pos;
+        if ((size_t)n > allow) n = (int)allow;
+    }
+    ssize_t k = read(fs->fd, buf, (size_t)n);
+    if (k < 0) return -1;
+    if (k == 0 && fs->fail_eof) { errno = EIO; return -1; }
+    fs->pos += (size_t)k;
+    return (int)k;
+}
+static int fault_stream_close(void *cookie) { fault_stream *fs = cookie; int r = close(fs->fd); free(fs); return r; }
 
 static FILE *test_fopen(const char *path, const char *mode) {
     if (!strcmp(mode, "w")) {
@@ -29,6 +51,18 @@ static FILE *test_fopen(const char *path, const char *mode) {
         metadata = fopen(path, mode);
         if (metadata) metadata_fd = fileno(metadata);
         return metadata;
+    }
+    if (fail_bundle_suffix && !strcmp(mode, "rb") && ends(path, fail_bundle_suffix)) {
+        if (fail_bundle_open) { errno = EIO; return NULL; }
+        if (fail_bundle_read_at != (size_t)-1 || fail_bundle_eof_eio) {
+            int fd = open(path, O_RDONLY); if (fd < 0) return NULL;
+            fault_stream *fs = malloc(sizeof *fs);
+            if (!fs) { close(fd); errno = ENOMEM; return NULL; }
+            fs->fd = fd; fs->pos = 0; fs->fail_at = fail_bundle_read_at; fs->fail_eof = fail_bundle_eof_eio;
+            FILE *sf = funopen(fs, fault_stream_read, NULL, NULL, fault_stream_close);
+            if (!sf) { close(fd); free(fs); return NULL; }
+            return sf;
+        }
     }
     return fopen(path, mode);
 }
@@ -571,6 +605,171 @@ static void size_record_cases(const char *folder) {
     unlink(p);
     rm_tree(root);
 }
+// A cloud save that cannot be read now is not a damaged one (upstream d58ddb4f2, with 8cd6f8655's snapshot guard): ss_read answers SS_READ_UNAVAILABLE for an open,
+// read or end-of-file I/O error and for a format version this build does not know, SS_READ_MALFORMED for a cut-off file or a wrong hash. Over a cloud save that changed
+// since the last sync, an unavailable one leaves the cloud's file, the base and the backups as they were (send_save, the mount, the report's cloud=-1); only a
+// confirmed damaged one is kept in the backups and replaced
+static void fault_clear(void) { fail_bundle_suffix = NULL; fail_bundle_open = 0; fail_bundle_read_at = (size_t)-1; fail_bundle_eof_eio = 0; }
+static int bundle_mount_child(const char *save, const char *title, const char *cloud_dir, const char *suffix, int open_eio, size_t read_at, int eof_eio) {
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) abort();
+    if (!pid) {   // the mount starts the sender: a process of its own, as a start is
+        setenv("DM_SAVE_SYNC", cloud_dir, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+        fail_bundle_suffix = suffix; fail_bundle_open = open_eio; fail_bundle_read_at = read_at; fail_bundle_eof_eio = eof_eio;
+        int mr = mount_once(save, title);
+        int flushed = mr == 0 ? save_sync_flush(5000) : 0;
+        _exit(mr != 0 ? 2 : flushed ? 0 : 1);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) return 99;
+    return WEXITSTATUS(st);
+}
+static int read_file_bytes(const char *path, uint8_t **out, size_t *len) {
+    *out = NULL; *len = 0;
+    int fd = open(path, O_RDONLY); struct stat st;
+    if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); return -1; }
+    uint8_t *b = malloc((size_t)st.st_size);
+    if (!b || read(fd, b, (size_t)st.st_size) != (ssize_t)st.st_size) { free(b); close(fd); return -1; }
+    close(fd); *out = b; *len = (size_t)st.st_size; return 0;
+}
+static int write_file_bytes(const char *path, const uint8_t *buf, size_t len) {
+    FILE *f = fopen(path, "wb"); if (!f) return -1;
+    int bad = len && fwrite(buf, 1, len, f) != len;
+    if (fclose(f)) bad = 1;
+    return bad ? -1 : 0;
+}
+static int count_cloud_backups(const char *save) {
+    char dir[PATH_MAX], **v; size_t n; int k = 0; snprintf(dir, sizeof dir, "%s-backups", save);
+    if (names_of(dir, &v, &n)) return 0;
+    for (size_t i = 0; i < n; i++) k += is_backup(v[i], "cloud");
+    free_names(v, n); return k;
+}
+static int cloud_holds(const char *cf, const char *root, const char *text) {   // the cloud's file is a save whose file a reads `text`
+    char into[PATH_MAX], p[PATH_MAX]; ss_meta m; int ok;
+    snprintf(into, sizeof into, "%s/peek", root); rm_tree(into);
+    snprintf(p, sizeof p, "%s/save/a", into);
+    ok = !ss_read(cf, into, &m) && file_is(p, text);
+    rm_tree(into); return ok;
+}
+static void read_error_cases(const char *folder) {
+    static const char *TID = "0100000000010000";
+    const char *name = "an unreadable cloud save is not a damaged one";
+    char root[PATH_MAX], cloud_dir[PATH_MAX], title_dir[PATH_MAX], cf[PATH_MAX], orig[PATH_MAX], local[PATH_MAX], remote[PATH_MAX], p[PATH_MAX], report[2048];
+    char v2_path[PATH_MAX], trunc_path[PATH_MAX], badhash_path[PATH_MAX];
+    ss_meta mo, ml, mr, m; sync_state st; int stored;
+    snprintf(root, sizeof root, "%s/read-err", folder); snprintf(cloud_dir, sizeof cloud_dir, "%s/cloud", root);
+    snprintf(title_dir, sizeof title_dir, "%s/%s", cloud_dir, TID); snprintf(cf, sizeof cf, "%s/save.dmsync", title_dir);
+    snprintf(orig, sizeof orig, "%s/orig/save", root); snprintf(local, sizeof local, "%s/local/save", root); snprintf(remote, sizeof remote, "%s/remote/save", root);
+    rm_tree(root); mkdirs(title_dir); mkdirs(orig); mkdirs(local); mkdirs(remote);
+
+    // Two saves that both changed since the one last synced
+    snprintf(p, sizeof p, "%s/a", orig); put(p, "common-base");
+    CHECK(!ss_scan(orig, &mo), "scan the save last synced");
+    snprintf(p, sizeof p, "%s/a", local); put(p, "local-progress");
+    write_base(local, mo.hash, cf);
+    CHECK(!ss_scan(local, &ml), "scan this device's save");
+    snprintf(p, sizeof p, "%s/a", remote); put(p, "cloud-progress-kept");
+    CHECK(!ss_pack(remote, TID, cf, &mr), "pack the cloud's save");
+    uint8_t *valid = NULL; size_t valid_len = 0;
+    int snapshot_ok = !read_file_bytes(cf, &valid, &valid_len) && valid_len > HDR + ENT;
+    CHECK(snapshot_ok, "a copy of the cloud's file");
+    if (!snapshot_ok) { free(valid); rm_tree(root); return; }   // CHECK goes on after a failure: what follows would work on nothing
+
+    // 1. ss_read: unavailable (open, header read, contents read, end-of-file read, version 2) or malformed (cut off, wrong hash); m cleared either way
+    fault_clear(); fail_bundle_suffix = "/save.dmsync"; fail_bundle_open = 1; errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0] && !m.device[0], "an open that fails: unavailable, errno EIO");
+    fault_clear(); fail_bundle_suffix = "/save.dmsync"; fail_bundle_read_at = 32; errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0], "a header read that fails: unavailable");
+    fault_clear(); fail_bundle_suffix = "/save.dmsync"; fail_bundle_read_at = HDR + ENT + 4; errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0] && !m.device[0] && !m.saved, "a contents read that fails: unavailable, the header's fields cleared");
+    fault_clear(); fail_bundle_suffix = "/save.dmsync"; fail_bundle_eof_eio = 1; errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0], "an error where the end would be is not taken for the end");
+    fault_clear();
+    snprintf(v2_path, sizeof v2_path, "%s/v2.dmsync", root); snprintf(trunc_path, sizeof trunc_path, "%s/trunc.dmsync", root); snprintf(badhash_path, sizeof badhash_path, "%s/badhash.dmsync", root);
+    uint8_t *mut = malloc(valid_len); if (!mut) abort();
+    uint32_t v2 = 2;
+    memcpy(mut, valid, valid_len); memcpy(mut + 8, &v2, 4);
+    CHECK(!write_file_bytes(v2_path, mut, valid_len), "write a version 2 file");
+    errno = 0;
+    CHECK(ss_read(v2_path, NULL, &m) == SS_READ_UNAVAILABLE && errno == ENOTSUP && !m.hash[0] && !m.title[0], "a format version this build does not know: unavailable, ENOTSUP");
+    CHECK(!write_file_bytes(trunc_path, valid, valid_len - 1), "write a cut-off file");
+    CHECK(ss_read(trunc_path, NULL, &m) == SS_READ_MALFORMED && !m.hash[0] && !m.title[0], "a cut-off file: malformed");
+    memcpy(mut, valid, valid_len); mut[16] = mut[16] == '0' ? '1' : '0';
+    CHECK(!write_file_bytes(badhash_path, mut, valid_len), "write a file with a wrong hash");
+    CHECK(ss_read(badhash_path, NULL, &m) == SS_READ_MALFORMED && !m.hash[0] && !m.title[0], "a wrong hash: malformed");
+
+    // 2. send_save over the changed cloud save, its fetched copy unreadable three ways: nothing sent, the cloud's file, the base and the backups as they were
+    for (int mode = 0; mode < 3; mode++) {
+        fault_clear(); fail_bundle_suffix = "/out/cloud.dmsync";
+        fail_bundle_open = mode == 0; fail_bundle_read_at = mode == 1 ? (size_t)(HDR + 4) : (size_t)-1; fail_bundle_eof_eio = mode == 2;
+        CHECK(send_save(local, TID, cf, NULL, &stored, NULL) == 0 && !stored, "send_save sends nothing over a cloud save it cannot read");
+        fault_clear();
+        uint8_t *now = NULL; size_t now_len = 0;
+        CHECK(!read_file_bytes(cf, &now, &now_len) && now_len == valid_len && !memcmp(now, valid, valid_len), "the cloud's file is as it was");
+        free(now);
+        read_base(local, &st);
+        CHECK(!strcmp(st.base, mo.hash), "the base is as it was");
+        CHECK(count_cloud_backups(local) == 0, "no cloud backup is made of a file that could not be read");
+    }
+    // 3. No fault: the two that both changed are still left for the next start (report conflict=1)
+    CHECK(send_save(local, TID, cf, NULL, &stored, NULL) == 0 && !stored && cloud_holds(cf, root, "cloud-progress-kept"), "without a fault, the cloud's changed save is not replaced");
+    read_base(local, &st);
+    CHECK(!strcmp(st.base, mo.hash), "the base stays the save last synced");
+    CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) && strstr(report, "cloud=1 ") && strstr(report, "conflict=1"), "the report: cloud=1, conflict=1");
+
+    // 4. The report and the mount: unavailable (a read error, version 2) is cloud=-1 and keeps everything
+    fault_clear(); fail_bundle_suffix = ".dmsync"; fail_bundle_read_at = HDR + 4;
+    CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) && strstr(report, "cloud=-1 ") && strstr(report, "chash=- ") && strstr(report, "cdevice=- ")
+          && strstr(report, "conflict=0"), "the report: a read error is cloud=-1");
+    fault_clear();
+    CHECK(bundle_mount_child(local, TID, cloud_dir, "/in.dmsync", 0, HDR + 4, 0) == 1, "the mount sends nothing over a cloud save it cannot read");
+    read_base(local, &st);
+    CHECK(!strcmp(st.base, mo.hash) && cloud_holds(cf, root, "cloud-progress-kept") && count_cloud_backups(local) == 0, "the mount: the base, the cloud's save and the backups as they were");
+    memcpy(mut, valid, valid_len); memcpy(mut + 8, &v2, 4);
+    CHECK(!write_file_bytes(cf, mut, valid_len), "a version 2 file in the cloud");
+    CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) && strstr(report, "cloud=-1 ") && strstr(report, "conflict=0"), "the report: version 2 is cloud=-1");
+    CHECK(send_save(local, TID, cf, NULL, &stored, NULL) == 0 && !stored, "send_save does not replace a version 2 file");
+    CHECK(bundle_mount_child(local, TID, cloud_dir, NULL, 0, (size_t)-1, 0) == 1, "the mount does not replace a version 2 file");
+    read_base(local, &st);
+    CHECK(!strcmp(st.base, mo.hash) && count_cloud_backups(local) == 0, "a version 2 file: the base and the backups as they were");
+
+    // 4b. save_sync_move into the folder that holds it: one there that cannot be checked (version 2, a read error) is never stored over, whichever way is asked
+    {
+        char from_dir[PATH_MAX], from_tid[PATH_MAX], from_cf[PATH_MAX], out[128]; ss_meta mf;
+        snprintf(from_dir, sizeof from_dir, "%s/cloud-from", root); snprintf(from_tid, sizeof from_tid, "%s/%s", from_dir, TID);
+        snprintf(from_cf, sizeof from_cf, "%s/save.dmsync", from_tid); mkdirs(from_tid);
+        CHECK(!ss_pack(local, TID, from_cf, &mf), "pack this device's save into the folder it leaves");
+        for (int how = 0; how < 3; how++) {
+            CHECK(save_sync_move(local, from_dir, cloud_dir, TID, (ss_move)how, 2000, out, sizeof out) == SS_MOVE_FAIL, "move: a version 2 file there fails the move");
+            uint8_t *now = NULL; size_t now_len = 0;
+            CHECK(!read_file_bytes(cf, &now, &now_len) && now_len == valid_len && !memcmp(now, mut, valid_len), "move: the version 2 file there is as it was");
+            free(now);
+        }
+        CHECK(!write_file_bytes(cf, valid, valid_len), "the cloud's save back");
+        fault_clear(); fail_bundle_suffix = "-to.dmsync"; fail_bundle_read_at = HDR + 4;
+        CHECK(save_sync_move(local, from_dir, cloud_dir, TID, SS_MOVE_REPLACE, 2000, out, sizeof out) == SS_MOVE_FAIL, "move: a read error there fails the move");
+        fault_clear();
+        CHECK(cloud_holds(cf, root, "cloud-progress-kept") && count_cloud_backups(local) == 0, "move: the save there is as it was, no backup made");
+        rm_tree(from_dir);
+    }
+
+    // 5. Confirmed damaged (cut off, wrong hash): the report's cloud=0; the mount keeps the file in the backups and this device's save replaces it
+    for (int kind = 0; kind < 2; kind++) {
+        char backups[PATH_MAX]; snprintf(backups, sizeof backups, "%s-backups", local);
+        rm_tree(backups); write_base(local, mo.hash, cf);
+        if (kind == 0) CHECK(!write_file_bytes(cf, valid, valid_len - 1), "a cut-off file in the cloud");
+        else { memcpy(mut, valid, valid_len); mut[16] = mut[16] == '0' ? '1' : '0'; CHECK(!write_file_bytes(cf, mut, valid_len), "a file with a wrong hash in the cloud"); }
+        CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) && strstr(report, "cloud=0 ") && strstr(report, "conflict=0"), "the report: a damaged file is cloud=0");
+        CHECK(bundle_mount_child(local, TID, cloud_dir, NULL, 0, (size_t)-1, 0) == 0, "the mount replaces a damaged file with this device's save");
+        CHECK(count_cloud_backups(local) == 1, "the damaged file is kept in a cloud backup first");
+        CHECK(cloud_holds(cf, root, "local-progress"), "the cloud holds this device's save");
+        read_base(local, &st);
+        CHECK(!strcmp(st.base, ml.hash), "the base is this device's save");
+    }
+    free(mut); free(valid);
+    rm_tree(root);
+}
 int main(void) {
     char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX];
     if (!mkdtemp(folder)) return 1;
@@ -608,6 +807,7 @@ int main(void) {
     cloud_backup_cases(folder);
     xattr_failure_cases(folder);
     size_record_cases(folder);
+    read_error_cases(folder);
     rmdir(folder);
     printf("save-sync metadata: %d checks, %d failed\n", checks, failures);
     return failures != 0;

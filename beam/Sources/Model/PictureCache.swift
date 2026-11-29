@@ -3,6 +3,7 @@
 // art, and every tile's icon, at full size on the main thread at each move)
 import Foundation
 import ImageIO
+import Synchronization
 
 enum PictureCache {
     /// One file a picture may come from, in order. `keepCopy`: when this file is read, a copy of it goes there if none is there yet (NX Play's cache, NXPlayPicture)
@@ -16,8 +17,10 @@ enum PictureCache {
         let stamps: [Stamp?], image: CGImage?
         init(stamps: [Stamp?], image: CGImage?) { self.stamps = stamps; self.image = image }
     }
-    /// The decoded pictures, about 1 MB for an icon and 3-4 MB for a key art: a few dozen games' icons and the key art Home showed last
+    /// The decoded pictures, about 1 MB for an icon and up to 8 MB for a key art (Home's 1920 pixels): a few dozen games' icons and the key art Home showed last
     nonisolated(unsafe) private static let memory: NSCache<NSString, Entry> = { let c = NSCache<NSString, Entry>(); c.totalCostLimit = 64 << 20; return c }()
+    /// The reads under way, by key: views asking for the same picture at once (Home's key art panel and its blurred backdrop) wait for one read, not one each
+    private static let reading = Mutex<[String: Task<CGImage?, Never>]>([:])
 
     static func key(_ sources: [Source], pixels: Int) -> String { sources.map(\.path).joined(separator: "\n") + "\n\(pixels)" }
 
@@ -28,7 +31,17 @@ enum PictureCache {
 
     /// The first of `sources` that reads as a picture, at most `pixels` on its long side, turned upright. From memory while none of the files changed (an icon or
     /// key art a new build wrote over, a pick the player changed: read again); nil when none is a picture. Never on the main thread
-    @concurrent static func load(_ sources: [Source], pixels: Int) async -> CGImage? { read(sources, pixels: pixels) }
+    @concurrent static func load(_ sources: [Source], pixels: Int) async -> CGImage? {
+        let k = key(sources, pixels: pixels), priority = Task.currentPriority
+        let (task, mine) = reading.withLock { d -> (Task<CGImage?, Never>, Bool) in
+            if let t = d[k] { return (t, false) }
+            let t = Task.detached(priority: priority) { read(sources, pixels: pixels) }
+            d[k] = t; return (t, true)
+        }
+        let image = await task.value
+        if mine { reading.withLock { _ = $0.removeValue(forKey: k) } }
+        return image
+    }
 
     static func read(_ sources: [Source], pixels: Int) -> CGImage? {
         let k = key(sources, pixels: pixels) as NSString

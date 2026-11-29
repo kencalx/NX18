@@ -34,6 +34,19 @@ import UniformTypeIdentifiers
         #expect(again !== img && again.width == 640 && again.height == 640, "a file written over (a new build's art): read again")
     }
 
+    @Test func oneReadForViewsAskingAtOnce() async throws {   // Home's key art panel and its backdrop ask for the same picture together: one decode, the same image
+        let dir = folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let art = dir.appending(path: "art.jpg"); try jpeg(art, w: 4000, h: 2250)
+        let s = [PictureCache.Source(path: art.path)]
+        async let a = PictureCache.load(s, pixels: 1920)
+        async let b = PictureCache.load(s, pixels: 1920)
+        async let c = PictureCache.load(s, pixels: 1920)
+        let (x, y, z) = await (a, b, c)
+        let img = try #require(x)
+        #expect(y === img && z === img, "the reads asked for at once share one")
+        #expect(PictureCache.cached(s, pixels: 1920) === img)
+    }
+
     @Test func noneIsKnownAndNXPlayCopied() async throws {
         let dir = folder(); defer { try? FileManager.default.removeItem(at: dir) }
         let none = [PictureCache.Source(path: dir.appending(path: "a.jpg").path)]

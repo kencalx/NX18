@@ -46,7 +46,7 @@ class LogPaths(unittest.TestCase):
     def test_named_lines(self):
         for line in ('MLOG("pipeline prewarm list %s: %lu lines", log_tail(path), nl);',
                      'user ? log_tail(user) : "");',
-                     'MLOG("[RED] pipeline prewarm: seed list does not exist: %s", log_tail(seed));',
+                     'MLOG("pipeline prewarm: no bundled seed list: %s", log_tail(seed));',
                      'metallib directory %s", (unsigned long)g_shmap.count, log_tail(path), log_tail(g_msl_dir));',
                      'opened in %.1f ms", log_tail(g_arch_dir),',
                      '%d workers (%s)", n, log_tail(pp), txt2 ? " and " : "", txt2 ? log_tail(pp2) : "",'):   # the prebuild's pair lists: on iOS in the app bundle, outside HOME

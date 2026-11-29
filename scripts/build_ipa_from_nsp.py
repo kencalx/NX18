@@ -1629,9 +1629,10 @@ def extract_dump(ex, name, src, app):   # one version of a dump folder (src: bas
     return dst
 
 
-def extract_aoc(nx, keys, repo, work, app, fam, logs):
+def extract_aoc(nx, keys, repo, work, app, fam, logs, aoc_base=None):
     """DLC NSPs in the folder → <id>_build/aoc/<index>.img (the RomFS of each one's data NCA; index = title ID − base − 0x1000, base the application's title ID even for one of its programs,
-    app + N, whose DLC are the application's). The host reports the DLC you supplied as installed and mounts it (DM_AOC_DIR).
+    app + N, whose DLC are the application's; aoc_base: the control data's AddOnContentBaseId when it names another start, appprog.dlc_index). The host reports the DLC you supplied as
+    installed and mounts it (DM_AOC_DIR).
     Returns None without DLC. Reused when the DLC NSPs (names, sizes and times) and nx_extract's sources are as at the last extraction (Monster Hunter Rise: 250 DLC, 30 s),
     and aoc/ holds the files that extraction wrote (names, sizes and times): a NUP, an NX or a dump folder packs its DLC into the same aoc/"""
     if not fam['dlc']: return None
@@ -1658,11 +1659,14 @@ def extract_aoc(nx, keys, repo, work, app, fam, logs):
     key = fingerprint(sorted((tid, p.name, p.stat().st_size, p.stat().st_mtime_ns) for tid, (_, p) in best.items()), ('files', [repo / 'dm/tools/nx_extract' / f for f in ('Program.cs', 'nx_extract.csproj')]))
     base = app & ~0xFFF   # a program (--program N, or one a launcher's build packs) is app + N: its DLC are numbered from the application, as the game asks for them
     if base != app: key = fingerprint(key, 'indices from the application')   # a program's aoc/ numbered from its own title ID before is made again
+    named = aoc_base and (aoc_base & ~appprog.PLATFORM) != appprog.application(app) + 0x1000   # the control data counts the DLC from another ID (upstream 6feb1d3f0)
+    if named: key = fingerprint(key, ('indices from the control data', aoc_base))   # an aoc/ numbered the default way is made again
     if dst.is_dir() and (note := reused(kf, fingerprint(key, ('stat', dst)))) is not None:
         PROG.end(f'{note}, reused (inputs unchanged)'); return dst
     rmtree(kf)
     for i, (tid, (_, p)) in enumerate(sorted(best.items())):
-        idx = tid - base - 0x1000
+        idx = appprog.dlc_index(tid, app, aoc_base) if named else None
+        if idx is None: idx = tid - base - 0x1000   # the default numbering, as before
         PROG.set(step='extracting', done=i, total=len(best), unit='DLC')
         say(f'DLC index {idx}: {p.name}')
         run([nx, keys, '--aoc', p, tmp / f'{idx}.img', '--romfs-image', f'{tid:016x}'], logs / f'aoc_{idx}.log')   # the DLC by its content meta's title ID: a merged package holds several
@@ -3974,7 +3978,9 @@ def main(args=None):
     for on, k in ((glslc, 'glslc_capture'), (uedec, 'ue_decode'), (src['oodle_packs'][0], 'oodle_packs'), (src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
     PROG.add(glslc + uedec + 1)
-    aoc = extract_aoc(nx, keys, repo, work, app, fam, logs)
+    # the DLC's numbering: the control data's AddOnContentBaseId, the packed version's, else the base game's (nacp.ids; a dump has no control data: the default)
+    aoc_base = next((a for d in (game, next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])) if (a := nacp.ids(d / 'control.nacp')[1])), None)
+    aoc = extract_aoc(nx, keys, repo, work, app, fam, logs, aoc_base)
     dlc_roms = sorted(p for p in aoc.iterdir() if p.is_dir() or p.suffix == '.img') if aoc else []
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name and bundle ID both come from the base NSP: the game name in its control data, and a bundle ID from its title ID; a setting / the command line overrides them

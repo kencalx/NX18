@@ -235,12 +235,12 @@ SWITCH_BINDING = [
     ('jit_route', '', {'what': 'a route for the nn::jit capture', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the game's own menus, for the image an iPhone serves"}),
     ('jit_out_code', '', {'what': 'where a nn::jit output lists the code it made', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the layout of the game's own output buffer, for the image an iPhone serves"}),
     ('op_mode', '', {'what': 'the operation mode at start', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the game's controls (handheld: the touch screen instead of a gyro pointer)"}),
-    ('vi_bufmax', '', {'what': "the display buffer tier the host answers, capped per mode (Fire Emblem Fortune's Weave's Balanced: 1280x720 handheld, so it renders 640x360 and its DLSS outputs 1280x720)",
+    ('vi_bufmax', '', {'what': "the display buffer tier the host answers, capped per mode (a profile's Balanced; Fire Emblem Fortune's Weave's Battery Saver sets DM_VI_BUFMAX=720 instead: it renders 640x360 and its DLSS outputs 1280x720)",
      'now': 'game', 'goal': 'game', 'purpose': 'power',
-     'why': "a picture trade the owner chose for Balanced and Battery Saver (Battery Saver DM_VI_BUFMAX=720 in either mode, Quality DM_VI_BUFMAX=0); only a game that sizes its frame from the answer gains (s2-ghidra-2026-11-28.md P1)"}),
-    ('present_upscale', '', {'what': "the present's Upscaling by default, MetalFX's spatial scaler where the picture is shown larger than the game renders it (Fire Emblem Fortune's Weave's Balanced, at its 1280x720 class)",
+     'why': "a picture trade for a game that sizes its frame from the answer (s2-ghidra-2026-11-28.md P1); no profile sets it since Fortune's Weave's Balanced became 640x360 into 1920x1080 (DM_FE_DLSS_3X, 2026-11-29)"}),
+    ('present_upscale', '', {'what': "the present's Upscaling by default, MetalFX's spatial scaler where the picture is shown larger than the game renders it (Fire Emblem Fortune's Weave's Balanced: its 1920x1080 picture to the screen)",
      'now': 'game', 'goal': 'game', 'purpose': 'rendering',
-     'why': "the launcher's Upscaling defaults to it, so it is the game's Balanced; it pays where a profile has the game draw a smaller picture (vi_bufmax), not for every game"}),
+     'why': "the launcher's Upscaling defaults to it, so it is the game's Balanced; it pays where the picture is shown larger than the game draws it, not for every game"}),
 ]
 
 

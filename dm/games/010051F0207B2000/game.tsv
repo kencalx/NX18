@@ -1,0 +1,40 @@
+# Game profile of Tomodachi Life: Living the Dream (Switch, update 1.0.2 = v131072). Upstream NXNative's profile (cec5ff248); not run on NX 18.
+# Notes and what is open: README.md. Format: see dm/games/README.md
+# Nintendo EPD's sead / agl / gsys with NintendoWare G3d2, Ui2d and Vfx2, SDK 20.5.3, NVN 55.15. The host loads main and sdk
+
+# ---- Identity ----
+title_id	010051F0207B2000
+program_id	010051F0207B2000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	Tomodachi Life: Living the Dream
+ipa	TomodachiLifeLivingTheDream.ipa
+app_category	public.app-category.games
+# The island tutorial uses the left stick for the cursor and the right stick for the camera
+pad_layout	full
+
+# ---- Versions ----
+build	v131072	1.0.2	main=a1efe1b6bbb0328f702f74b046ea1275	sdk=651781821e2c2e0b2bdfe905e8676f56
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Font/Font_CNzh.Nin_NX_NVN.bfarc.zs
+
+# ---- Memory ----
+# The NPDM declares no system resource. Startup asks for a 3.14 GB heap of the 3.25 GB heap region: 256 MB in front + 256 MB alias region + 256 MB stack region + 3.25 GB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares no system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Effect/=effect /Layout/=layout
+shader_note	Tomodachi Life: Living the Dream shaders
+# No registered shader tables: upstream commits none (its builds split them, upstream fa07c09f1) and NX 18 has not split this game, so each build's own split
+# makes them (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile). main's compute shaders need the control-first descriptor reader (shader_split.py raw_shaders)
+tables_from	split

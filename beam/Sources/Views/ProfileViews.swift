@@ -258,7 +258,6 @@ struct ProfileSheet: View {
                 .padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(width: 600, height: 440)
-        .background { ZStack { NX18Palette.background; NX18Glow() } }
-        .environment(\.colorScheme, .dark)
+        .background { ZStack { HomeColor.page; NX18Glow() } }   // Home's page in Home's look (Beam's appearance), as Home under it
     }
 }

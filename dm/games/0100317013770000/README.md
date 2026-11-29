@@ -49,3 +49,7 @@ The NSP script produced `MarioRabbidsSparksOfHope.ipa` (9.8 GB) on 2026-10-27, c
 - Play into a battle on the first planet, check later rendering and measure memory over sustained play; the initial exploration test does not establish whole-game compatibility.
 - Docked mode: coins are reported with wrong colours (GitHub issue #483; correct in handheld). Not investigated.
 - iOS testing is performed by the user.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 8 rows (0 `S`, 8 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 8 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

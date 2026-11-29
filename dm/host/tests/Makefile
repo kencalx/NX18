@@ -98,6 +98,7 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_haptics_apple
 	$(B)/t_drawable_count
 	$(B)/t_state_report
+	TMPDIR="$(abspath $(B))" $(B)/t_memstat
 	$(B)/t_clock_rescue
 	$(B)/t_front_role
 	$(B)/t_front_bright
@@ -474,6 +475,9 @@ run: $(B)/t_state_report
 $(B)/t_state_report: t_state_report.m ../state_report.m ../state_report.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_state_report.m -framework Foundation -framework StateReporting
 # DM_DRAWABLE_COUNT=2|3 on a CAMetalLayer (../front_drawable.h, the iOS and Mac front ends): unset leaves Metal's 3
+run: $(B)/t_memstat
+$(B)/t_memstat: t_memstat.m ../memstat.m ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_memstat.m -framework Foundation -framework Metal
 run: $(B)/t_drawable_count
 $(B)/t_drawable_count: t_drawable_count.m ../front_drawable.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_drawable_count.m -framework QuartzCore -framework Foundation

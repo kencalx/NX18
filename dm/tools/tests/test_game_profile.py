@@ -647,7 +647,9 @@ class PassAlternateSites(unittest.TestCase):   # passes drawn every other frame 
         self.assertEqual(list(on), ['0400486024DEC000'])
         main, sites = on['0400486024DEC000'].split(':')
         self.assertEqual(main, 'e0f3ccfaf50065ae4ea01eb5aeb13b1a')
-        self.assertEqual(len(sites.split(',')), 25)   # bloom 9, depth of field 8, skin blur 2, blur pyramid 1, SSAO 5 (the callers' return addresses, game.tsv)
+        self.assertEqual(len(sites.split(',')), 22)   # bloom 9, depth of field 7, skin blur 1, SSAO 5 (the callers' return addresses, game.tsv; the Mac check of 2026-11-29 dropped three)
+        for dropped in ('0x260fe0', '0x26d0dc', '0x64c644'):   # the depth of field's composite into the frame's picture, and two passes into targets other passes draw first each frame
+            self.assertNotIn(dropped, sites.split(','))
         for t in (REPO / 'dm/games').glob('*/game.tsv'):
             rows = t.read_text(encoding='utf-8').splitlines()
             self.assertFalse([r for r in rows if r.startswith('preset\t') and 'DM_NVN_PASS_ALT_LR' in r], f'{t.parent.name}: off in every preset until the owner chooses')
@@ -674,11 +676,12 @@ class PassLrSkip(unittest.TestCase):   # the bind wrappers a pass's call site is
             rc, out = header(self.BUILD + f'pass_lr_skip\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('pass_lr_skip', out, v)
 
-    def test_profiles_that_set_it(self):   # Pokopia, Fortune's Weave and Fast Fusion, on the mains of the S2 Ghidra study (2026-11-28, E7), each a build row of its profile
+    def test_profiles_that_set_it(self):   # Pokopia, Fortune's Weave and Fast Fusion, on the mains of the S2 Ghidra study (2026-11-28, E7), and Ocarina of Time (2026-11-29), each a build row of its profile
         on = {t.parent.name: l.split('\t')[1] for t in sorted((REPO / 'dm/games').glob('*/game.tsv')) for l in t.read_text(encoding='utf-8').splitlines() if l.startswith('pass_lr_skip\t')}
         self.assertEqual(on, {'0400A3A01EE4C000': '76a489f3bd3642fa5e18bd83d32c98ba:0x1144000-0x1146000,0x1790000-0x17c6000',
                               '04007EF01F8AE000': 'db93b0125f4850601d61c3edde012f8e:0x55c00-0x56000',
-                              '040041E0212AE000': 'e76e60ef4fe21decb40223b5de5e6396:0xf5500-0xf5548,0xf58c4-0xf58fc,0x106000-0x123000'})
+                              '040041E0212AE000': 'e76e60ef4fe21decb40223b5de5e6396:0xf5500-0xf5548,0xf58c4-0xf58fc,0x106000-0x123000',
+                              '0400486024DEC000': 'e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x23dae0-0x23e280,0x245760-0x247200,0x26f500-0x26f770,0x9cbaf0-0x9cbc00'})
 
 
 class HeatGpuStretch(unittest.TestCase):   # the stretch family (nvn_mtl.m post_run; hle_nvn.c scale_set) and the GPU headroom through it (drs_gpu_scale; hle_nvn.c drs_gpu_tick)

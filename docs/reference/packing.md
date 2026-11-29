@@ -452,6 +452,14 @@
 - **Fix:** `extract_aoc` numbers from the application's title ID (the build's with its low three hex digits cleared, as a base game's ends in `000`), and a program's DLC extraction key carries that change, so an `aoc/` numbered the old way is extracted again. `test_a_programs_dlc_are_the_applications` in `test_nsp_scan.py` checks the names.
 - **Found on:** METAL GEAR SOLID: Peace Walker - Master Collection Version (`0100C6F01C4F8000`, 1.3.1), whose launcher starts the game in program 1 (`0100C6F01C4F8001`): with the Multilingual Pack (`…9001`) and the Pre-Order Bonus (`…9002`), program 1 mounted the Pre-Order Bonus where it asked for the Multilingual Pack and ended at start; numbered from the application, it mounts `1.img` with the pack's 273 entries and gets past its start.
 
+### DLC numbered from the control data's add-on content base
+
+- **Symptom:** a game whose control data counts its DLC from another title ID than the application's + 0x1000 (`AddOnContentBaseId` in `control.nacp`) would mount no DLC, or the wrong one: the build's `DLC index N:` lines do not match the indices the game asks for (`aoc: reporting … add-on contents {…}`).
+- **Cause:** `extract_aoc` (`scripts/build_ipa_from_nsp.py`) numbered every DLC as title ID − application − 0x1000, Horizon's default. The game counts from its own `AddOnContentBaseId` (NACP `+0x3070`, before `SaveDataOwnerId` at `+0x3078`).
+- **Fix:** `nacp.ids` reads both IDs; the NSP build takes the base from the packed version's `control.nacp`, else the base game's, and numbers the DLC through `programs.dlc_index(tid, app, aoc_base)` when it names another start than the default (the platform byte counts on neither side, as before). Such an `aoc/` is extracted again (its key names the base); every other game keeps its numbering and its reused `aoc/`. A dump has no control data and keeps the default; the NUP and NX packers are not changed. From upstream NXNative `6feb1d3f0` (its `pack_nup.py` hunk not taken).
+- **Check:** `test_nsp_programs.py` `test_dlc_index_from_the_control_datas_base` (the base for a 01 and a 04 program, a base's platform byte, a DLC below the base, `nacp.ids` on bytes and files) and `test_nsp_scan.py` `test_dlc_numbered_from_the_control_datas_base` (`extract_aoc`'s image names with no base, the default one and another). On the owner's games, read-only: all 36 extracted `control.nacp` files name the default base (owner + 0x1000), so none is renumbered.
+- **Found on:** no game; upstream's audit of edition program IDs and add-on content bases.
+
 ## Launcher metadata
 
 ### A game packed from a NUP or a dump shows "Ver. ?" for a build its profile registers

@@ -641,10 +641,11 @@ def yield_every(ctx):
 # E7: the gsys cube-map unit's update (main+0xfbe5a0, 0xf8 B; only caller main+0x1015d84, a tail call from the per-view draw) renders the next faces of the cycle (its step +0xa,
 # faces per call +0xc) and filters at step 7 (main+0xfbf1a0); the follow-up (main+0xfbeb20) clears the cycle's target (+0xfa0), and only then does the calc (main+0xfbdd30)
 # start the next cycle (step 0). Nothing scales with the frame interval, so at 60 fps a cycle takes half the time it takes on the Switch. With DM_BOTW_CUBE_RATE=1 (state
-# +0x30c; 0 = every frame, the default until a Mac run shows the filter at half its rate, not stopped) the update returns at once on odd frames while the host steps the game
-# by one vsync (target fps set, state +0 not 0; host step +0x20 = 1; no step of the game's own, +0x24 = 0): the frame is the parity of the vsyncs stepped (+0x30), which the
-# setWaitVsyncInterval stub adds once a frame, so every unit skips the same frames and a cycle still runs to its filter, two frames per step. x16 / x17 and the flags are free
-# at a function's entry
+# +0x30c; 0 = every frame, the default) the update returns at once on odd frames while the host steps the game by one vsync (target fps set, state +0 not 0; host step
+# +0x20 = 1; no step of the game's own, +0x24 = 0): the frame is the parity of the vsyncs stepped (+0x30), which the setWaitVsyncInterval stub adds once a frame, so every unit
+# skips the same frames and a cycle still runs to its filter, two frames per step. x16 / x17 and the flags are free at a function's entry. Mac run (2026-11-29, guest probes,
+# README "Game switches"): the update ran on exactly half the frames and the filter once in 14 frames against once in 10 at 0 (0.71 of its rate: at 0 the cycle has three
+# idle frames after the filter, which fall inside the skipped frames at 1), not stopped but not halved, so the switch stays off
 def cube_rate(ctx):
     _env(ctx, 'DM_BOTW_CUBE_RATE', sw_cube, 0, 1, 1)
     site = 0xfbe5a0
@@ -744,10 +745,10 @@ BINDING = [
      'blocked': 'the camera update has no reviewed function fingerprint yet',
      'checked': "the site's 13 words by SHA-256 in main cd57b23f…; ComicBit/nxnative's Mac play at 16:9 and wider (outdoors, the inventory, the map); not run in NX 18"},
     {'what': "PlacementMgr's and RadarMgr's per-item yields on one call in N (DM_BOTW_YIELD_EVERY)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
-     'why': 'two call sites of the YieldThread wrapper in the game\'s own managers', 'checked': 'the sites\' words and the wrapper\'s in main cd57b23f… (radare2, 2026-11-28)',
+     'why': 'two call sites of the YieldThread wrapper in the game\'s own managers', 'checked': 'the sites\' words and the wrapper\'s in main cd57b23f… (radare2, 2026-11-28); Mac run (2026-11-29): PlacementMgr 4.6k yields a second at 32, about 51k at 1',
      'kept': 'two sites in a build that may not be updated (1.9.0); convert with the frame step when a new build appears'},
     {'what': "the cube-map unit update at the Switch's rate (DM_BOTW_CUBE_RATE)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
-     'why': "gsys's cube-map unit update at its entry, gated on the host's step", 'checked': 'its entry word and its cycle restart in main cd57b23f… (radare2, 2026-11-28); not run',
+     'why': "gsys's cube-map unit update at its entry, gated on the host's step", 'checked': 'its entry word and its cycle restart in main cd57b23f… (radare2, 2026-11-28); Mac run (2026-11-29): the update on half the frames, the filter at 0.71 of its rate, not half; off',
      'kept': 'one function in a build that may not be updated (1.9.0)'},
     {'what': 'the Z pre-pass config byte read as 0 (DM_BOTW_ZPREPASS, an A/B)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
      'why': "the two loads of gsys's z_pre_pass config byte", 'checked': 'both words in main cd57b23f… (radare2, 2026-11-28); not run',

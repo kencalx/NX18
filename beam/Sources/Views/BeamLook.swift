@@ -21,7 +21,7 @@ struct NX18Bar: View {
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.12))
+                Capsule().fill(HomeColor.track)   // white 12% in dark, black 12% in light
                 if let value {
                     Capsule().fill(NX18Palette.brand).frame(width: max(height, g.size.width * min(max(value, 0), 1)))
                         .animation(.snappy, value: value)
@@ -43,14 +43,15 @@ struct NX18Bar: View {
 // ---- Beam Home's controls (Home, its Album and viewer, the Profile sheet) ----
 
 /// A small control floating over Beam Home's art (the top bar's Library, Album, Renew All and Profile, the Album's way back, the viewer's actions): Liquid Glass where
-/// NX 18's glass rule allows it (NX18Surface: not under Reduce Transparency, Increase Contrast, Low Power Mode or heat), else the solid charcoal with a hairline. No opacity on it
+/// NX 18's glass rule allows it (NX18Surface: not under Reduce Transparency, Increase Contrast, Low Power Mode or heat), else the solid surface of the look (charcoal, or
+/// the light slab) with a hairline. No opacity on it
 struct HomeCapsule<S: InsettableShape>: ViewModifier {
     var shape: S
     var tint: Color? = nil
     var interactive = true   // a control: the glass answers the pointer. Not on a surface that only shows something (the hints, a progress card)
     func body(content: Content) -> some View {
         content
-            .nx18Surface(shape, fill: tint.map { $0.opacity(0.35) } ?? NX18Palette.charcoal, hairline: GateColor.hairline, tint: tint, interactive: interactive, art: true)
+            .nx18Surface(shape, fill: tint.map { $0.opacity(0.35) } ?? HomeColor.surface, hairline: GateColor.hairline, tint: tint, interactive: interactive, art: true)
             .contentShape(shape)
     }
 }
@@ -98,20 +99,20 @@ struct BeamHintsBar: View {
     private func item(_ h: BeamHint) -> some View {
         HStack(spacing: 8) {
             switch h.key {
-            case .pad(let b): NXPadGlyphView(glyphs.glyph(b), size: 22, relativeTo: .body).foregroundStyle(NX18Palette.text)
+            case .pad(let b): NXPadGlyphView(glyphs.glyph(b), size: 22, relativeTo: .body).foregroundStyle(HomeColor.text)
             case .minus: key("−")
             case .leftRight: key("◀ ▶")
             case .upDown: key("▲ ▼")
             }
-            Text(h.label).font(.body.weight(.medium)).foregroundStyle(NX18Palette.text)
+            Text(h.label).font(.body.weight(.medium)).foregroundStyle(HomeColor.text)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(spoken(h.key)): \(h.label)")
     }
     private func key(_ s: String) -> some View {
-        Text(s).font(.caption.weight(.bold)).foregroundStyle(NX18Palette.charcoal)
+        Text(s).font(.caption.weight(.bold)).foregroundStyle(HomeColor.keyInk)
             .padding(.horizontal, s.count > 1 ? 6 : 0).frame(minWidth: 22, minHeight: 22)
-            .background(Capsule().fill(NX18Palette.text))
+            .background(Capsule().fill(HomeColor.text))
     }
     private func spoken(_ k: BeamHintKey) -> String {
         switch k {

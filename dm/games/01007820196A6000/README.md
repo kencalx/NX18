@@ -36,7 +36,7 @@ Update 1.0.7 on the Mac (2026-11-10, Apple M6 16 GB, macOS 27.2, main at 47773ed
 ## Shaders
 
 - **Current:** 3,628 distinct shaders over both builds (the profile's tables are their union; 1.0.4 changes 45 of `shaders.rpf`'s); 1.0.0 has 3,583, all translated for the Mac: 3,413 from the 131 RAGE effects (`.nvn`, `rgxd`) in `shaders.rpf` (2,089 vertex, 1,324 pixel), 168 from effects in `main`, and 2 from the language selection's Double Eleven pack. Each RPF6 archive is read through `rpf6.py` ([RAGE RPF6 archives and `rgxd` effects](../../../docs/reference/shaders.md#rage-rpf6-archives-and-rgxd-effects)).
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty.
+- **Open:** the prewarm list (`pso_manifest.tsv`) has not been recorded on NX 18's devices; it holds upstream's 80 seed rows ([Prewarm list](#prewarm-list)).
 
 ## Memory
 
@@ -64,6 +64,10 @@ Otherwise it runs on mechanisms found on other games, including SDK 15.3.2's NVN
 - iPhone: the IPA is built but not tested; the 2.5 GB footprint needs the Increased Memory Limit entitlement.
 - Faint light-blue blocks on distant buildings at the horizon in Armadillo (1.0.0), and small dark blocks in distant foliage and on the ground in 1.0.4's title scenes: not looked at again since the depth fix ([Found on this game](#found-on-this-game)), which may be their cause too.
 - The sound has not been listened to.
-- The empty prewarm list ([Shaders](#shaders)).
+- A prewarm list recorded on NX 18's devices (it holds only upstream's rows: [Prewarm list](#prewarm-list)).
 - 1.0.4 and 1.0.7 beyond Armadillo, and on an iPhone.
 - Only the opening and Armadillo were played: riding, gunfights, the wider map and reloading a save are untested (1.0.7 writes a new save).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 80 rows (0 `S`, 80 `R`, 0 `C`) upstream NXNative's seed import `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 80 rows. Every row checks clean against this shader map; 4,698 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

@@ -54,7 +54,7 @@ extension LauncherModel {
         let v = shown(s)
         switch s.kind {
         case "choice": return optionLabel(s, v)
-        case "range": return "\(Int(((Double(v) ?? s.max ?? 1) * 100).rounded())) %"
+        case "range": return s.validRangeValue(v).flatMap { Int(exactly: ($0 * 100).rounded()) }.map { "\($0) %" } ?? v   // a value out of the range, nan or inf: as written
         default: return v == s.onValue ? "On" : "Off"
         }
     }
@@ -666,10 +666,14 @@ struct GatePanel: View {
                 HStack(spacing: 8) {
                     rowName(s, greyed: greyed, differs: differs)
                     Spacer(minLength: 6)
-                    PipMeter(value: Double(m.shown(s)) ?? s.max ?? 1, lo: s.min ?? 0, hi: s.max ?? 1, enabled: greyed == nil) { v in
-                        touch(f); m.values[s.env] = String(format: "%.2f", v)
+                    if let r = s.rangeSpec, let v = s.validRangeValue(m.shown(s)) {
+                        PipMeter(value: v, lo: r.lo, hi: r.hi, enabled: greyed == nil) { v in
+                            touch(f); m.values[s.env] = String(format: "%.2f", v)
+                        }
+                        .frame(width: 110)
+                    } else {
+                        Color.clear.frame(width: 110, height: 6)   // no meter for a value it cannot show (an env file's nan, inf or one out of the range): the value as text beside it
                     }
-                    .frame(width: 110)
                     Text(m.gateValue(s)).nxFont(.footnote).monospacedDigit().foregroundStyle(greyed == nil ? GateColor.line : GateColor.disabled).frame(minWidth: 44, alignment: .trailing)
                 }
                 .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 46)
@@ -919,7 +923,11 @@ struct PipMeter: View {
     let hi: Double
     var enabled = true
     let set: (Double) -> Void
-    private var lit: Int { hi > lo ? Int(((value - lo) / (hi - lo) * 10).rounded()) : 10 }
+    private var lit: Int {
+        guard hi > lo else { return 10 }
+        let k = ((value - lo) / (hi - lo) * 10).rounded()
+        return k.isFinite ? Int(Swift.min(Swift.max(k, 0), 10)) : 0
+    }
     var body: some View {
         GeometryReader { g in
             HStack(spacing: 3) {

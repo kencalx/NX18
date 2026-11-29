@@ -32,6 +32,22 @@ def name(path):
     return ''
 
 
+NACP_AOC_BASE = 0x3070   # ApplicationControlProperty: AddOnContentBaseId (u64), then SaveDataOwnerId (u64, the application's ID); upstream 6feb1d3f0
+
+
+def ids_data(data):
+    """(application owner ID, add-on content base ID) from NACP bytes; None for each it does not give (zero, or the bytes too short)"""
+    if len(data) < NACP_AOC_BASE + 16: return None, None
+    aoc, owner = struct.unpack_from('<QQ', data, NACP_AOC_BASE)
+    return owner or None, aoc or None
+
+
+def ids(path):
+    """(application owner ID, add-on content base ID) from a control.nacp file; (None, None) when it is absent"""
+    p = Path(path)
+    return ids_data(p.read_bytes()) if p.is_file() else (None, None)
+
+
 def version(path):
     """The display version (0x10 bytes at 0x3060, e.g. 1.2.1), cut to what iOS accepts as a bundle version (up to three dot-separated integers); a missing file or no leading number returns an empty string"""
     p = Path(path)

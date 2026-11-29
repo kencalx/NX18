@@ -40,7 +40,10 @@ int ss_scan(const char *save, ss_meta *m);
 // Packs the save into one file. 0 on success; m receives what was packed
 int ss_pack(const char *save, const char *title, const char *out, ss_meta *m);
 // Reads a packed save and checks all of it (the header, every entry, the hash, the end marker); with `into`, unpacks it there as into/save and into/save_device, and any size records as into/save.size and into/save_device.size.
-// 0 on success; a damaged or cut-off file, or a path that leaves the save, fails
+// SS_READ_OK (0): read whole. SS_READ_MALFORMED (1): confirmed damaged (cut off, a bad entry, a path that leaves the save, the hash or the end marker wrong).
+// SS_READ_UNAVAILABLE (-1): it could not be checked (open, read, allocation or unpack failure, or a format version this build does not know), errno kept:
+// an iCloud file not downloaded yet, or a newer build's, is never taken for a damaged one (upstream d58ddb4f2). On either failure m is cleared
+enum { SS_READ_UNAVAILABLE = -1, SS_READ_OK = 0, SS_READ_MALFORMED = 1 };
 int ss_read(const char *bundle, const char *into, ss_meta *m);
 typedef enum { SS_KEEP, SS_PULL, SS_PUSH, SS_ASK } ss_way;
 // Which way, from the three hashes ("" for none: no save here, no sync yet, nothing in the cloud). *both = both changed: then SS_ASK when a front end asks the
@@ -52,7 +55,7 @@ uint64_t ss_passes(void);                       // the sender's passes (each clo
 
 // ---- what a front end asks the player with (docs/frontends.md, The cloud saves folder) ----
 // Before the start, the two saves as the game's first mount will compare them, in one line of key=value pairs (no newline):
-//   sync=<0 off | 1 on> cloud=<1 read | 0 no save there (or a damaged file, which the mount replaces) | -1 not read within wait_ms>
+//   sync=<0 off | 1 on> cloud=<1 read | 0 no save there (or a confirmed damaged file, which the mount replaces) | -1 not read within wait_ms, or not verifiable>
 //   local=<hash|-> saved=<secs> files=<n> size=<bytes> chash=<hash|-> csaved=<secs> cfiles=<n> csize=<bytes> cdevice=<model, e.g. iPhone17,1|-> sametitle=<0|1> conflict=<0|1> pull=<0|1>
 // pull = a pull of the cloud's save did not finish (<save>.pull): what is in place may be half the cloud's, so conflict is 0; the start's mount puts this device's save back first
 // conflict = both changed since the last sync (or this device has never synced with this cloud file and both have a save; a base kept for another folder's file counts for

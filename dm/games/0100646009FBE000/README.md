@@ -37,3 +37,7 @@ The work folder is `<NSP folder>/0100646009FBE000-work`, with its own `venv`. Th
 ## Found on this game
 
 - [GLSLC outputs in base64 in Heaps' shader cache](../../../docs/reference/shaders.md#glslc-outputs-in-base64-in-heaps-shader-cache).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 2 rows (0 `S`, 2 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 87 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

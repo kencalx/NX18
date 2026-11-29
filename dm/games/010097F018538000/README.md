@@ -26,7 +26,7 @@ Update 1.0.6.1267 (v3080192) over the base game, SDK 20.5.29. Unity 6000.0.52f1 
 - The merged RomFS has 4,004 files, 4.03 GB: 3,967 UnityFS bundles and two FMOD banks. Six DLC NSPs: indices 1, 5 and 6 are licences, and indices 2, 3 and 4 hold content. Three carry `[ERR]` in their file names, but extraction reports no damaged file. The host reports all six as owned, and the game announces them.
 - 22,072 shaders (10,843 vertex, 10,847 pixel, 329 compute, 26 hull, 26 domain, one geometry): 22,061 from `Data/` and the player's 11 GLSLC outputs in `main`. All built for the Mac with no failure. 1,669 of them are in `Data/resources.assets`, which needed [a fix to the split](../../../docs/reference/shaders.md#unity-compute-kernels-with-no-code).
 - The prebuild makes pipeline bases from 10,849 shader pairs on the Mac: none fail, 116 are left to the draws.
-- `pso_manifest.tsv` is empty: no run recorded one.
+- `pso_manifest.tsv` was empty until upstream's seed rows ([Prewarm list](#prewarm-list)): no run on NX 18's devices recorded one.
 
 ## Mac routes
 
@@ -51,3 +51,7 @@ Update 1.0.6.1267 (v3080192) over the base game, SDK 20.5.29. Unity 6000.0.52f1 
 - The movie module decodes 1920x1080 at the start of the game, per the log, but no movie frame was looked at.
 - Serving customers at the sushi bar, everything after the first evening, and the DLC stories.
 - The base game alone was not played or registered; packing it takes a derived profile.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 364 rows (0 `S`, 356 `R`, 8 `C`) upstream NXNative's seed import `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 364 rows. Every row checks clean against this shader map; 2,352 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

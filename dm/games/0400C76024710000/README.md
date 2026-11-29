@@ -74,4 +74,8 @@ Measured on the M4 Pro, in a 1920x1080 window: 60 fps at the title, 44 to 52 fps
 - `[RED] stage 5 cb1 has no uniform buffer bound: shader 9d5de89b049f5915_b`: the shader reads slot 1 only for a workgroup count of 2,048 or more, so the unbound slot is not read; the line is still printed.
 - `[RED] queue 4: an event wait has held it 8.1 s`, once in one run, as the game left the title: the wait sat inside a frame of 11.9 s, 11.6 s of it 29 pipelines compiled at first use (the run skipped the prepare step), so the producer's submission was late, not missing. Not seen in the two runs after it.
 - The two shaders under [Shaders](#shaders).
-- How long the prepare step's 48,957 pipelines take on a first start has not been measured. A `pso_manifest.tsv` has not been recorded. Combat, later areas, a long session and iOS are not tested; the alias region above has no iPhone answer.
+- How long the prepare step's 48,957 pipelines take on a first start has not been measured. A `pso_manifest.tsv` has not been recorded on NX 18's devices (it holds upstream's 12 seed rows: [Prewarm list](#prewarm-list)). Combat, later areas, a long session and iOS are not tested; the alias region above has no iPhone answer.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 12 rows (0 `S`, 9 `R`, 0 `C`, 3 `M`) upstream NXNative's seed import `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 12 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

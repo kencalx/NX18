@@ -30,11 +30,13 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 700, 'R': 1056, 'C': 16, 'M': 0, 'rows': 1772})   # the X1.0 recording, X2.0 sessions, NXNative's ring course rows, the owner's 11-24 run, upstream's inbox rows, upstream's rows since 1a54371cf, then those since 7bc66e5a3
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 1772)
+        self.assertEqual(pso_seed.counts(keep), {'S': 700, 'R': 1206, 'C': 17, 'M': 0, 'rows': 1923})   # the X1.0 recording, X2.0 sessions, NXNative's ring course rows, the owner's 11-24 run, upstream's inbox rows, upstream's rows since 1a54371cf, those since 7bc66e5a3, then those since 53b6e312f
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 1923)
+        self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-151:], self.shmap)[0]), {'S': 0, 'R': 150, 'C': 1, 'M': 0, 'rows': 151})   # upstream's cab873fa6 rows, last
+        rows = rows[:-151]
         self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-319 - 208:-319 - 130], self.shmap)[0]), {'S': 43, 'R': 35, 'C': 0, 'M': 0, 'rows': 78})   # NXNative 8e38d3e03's
         self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-319 - 130:-319], self.shmap)[0]), {'S': 0, 'R': 130, 'C': 0, 'M': 0, 'rows': 130})   # upstream's rows since 1a54371cf (5cbfbfea7, ada6bba01, 39fdbff96)
-        self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-319:], self.shmap)[0]), {'S': 0, 'R': 318, 'C': 1, 'M': 0, 'rows': 319})   # upstream's rows since 7bc66e5a3 (d379ceda3, a325ae21c, 53b6e312f), last
+        self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-319:], self.shmap)[0]), {'S': 0, 'R': 318, 'C': 1, 'M': 0, 'rows': 319})   # upstream's rows since 7bc66e5a3 (d379ceda3, a325ae21c, 53b6e312f)
         self.assertEqual(pso_seed.counts(pso_seed.collect(rows[:999], self.shmap)[0]), {'S': 542, 'R': 443, 'C': 14, 'M': 0, 'rows': 999})   # the recording comes first
 
     def test_header_counts_and_source(self):
@@ -53,14 +55,18 @@ class Committed(unittest.TestCase):
         up2 = next(ln for ln in head if ln.startswith("# Added on 2026-11-28 from upstream NXNative's list at 7bc66e5a3"))
         self.assertIn('130 rows (0 S, 130 R, 0 C)', up2)
         self.assertIn('21 rows with a key this list already holds not repeated', up2)
-        up3 = next(ln for ln in head if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # only rows new upstream since 7bc66e5a3, the last rows
+        up3 = next(ln for ln in head if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # only rows new upstream since 7bc66e5a3
         self.assertIn('319 rows (0 S, 318 R, 1 C)', up3)
         self.assertIn('6 rows with a key this list already holds not repeated', up3)
-        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-319:]), {'S': 0, 'R': 318, 'C': 1, 'M': 0, 'rows': 319})
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-151 - 319:-151]), {'S': 0, 'R': 318, 'C': 1, 'M': 0, 'rows': 319})
+        up4 = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed import cab873fa6"))   # only rows new upstream since 53b6e312f, the last rows
+        self.assertIn('151 rows (0 S, 150 R, 1 C)', up4)
+        self.assertIn("1288 refused rows left out (--drop-invalid): every row 2c3702e91 added for this game", up4)
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-151:]), {'S': 0, 'R': 150, 'C': 1, 'M': 0, 'rows': 151})
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
-        self.assertEqual(len(c), 16)
+        self.assertEqual(len(c), 17)
         self.assertTrue(all(self.shmap.get(k[:-2]) == 'compute' for k in c))
 
 

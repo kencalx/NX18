@@ -16,6 +16,8 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var modsChanged: Bool?           // a mod was added or removed since the last start from Beam: the save is backed up first (beam-design §3.6)
     var builtIcon: String?           // the icon and key art Beam's latest build of the game reported (its game and art events), for the library and Home
     var builtArt: String?
+    var builtLogo: String?           // the logo the latest build packed (its art event's logo): Beam Home's top panel, after the player's pick
+    var lastPlayed: Date?            // the last start from Beam on this Mac: Beam Home's row puts the games played most recently first
     var art: URL?                    // the player's picks (SteamGridDB, Art.swift): --art, --logo, --icon at the next build
     var artFocus: ArtFocus?          // the player's framing of the key art (Adjust Framing, ArtFocus.swift): Beam Home and the game page now, --art-focus at the next build, the Mac app's preferences at once
     var artFocusStale: Bool?         // a new key art was picked: the framing the Mac app keeps is for the old picture, forgotten after its next Mac build (unless framed again)
@@ -255,6 +257,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         if let i = games.firstIndex(where: { $0.id == job.gameID }) {   // the build's icon and key art, kept for the library whichever route the build was for
             if let icon = job.game?.icon { games[i].builtIcon = icon }
             if let art = job.art?.path { games[i].builtArt = art }
+            if let logo = job.art?.logo { games[i].builtLogo = logo }
             save()
         }
         switch cancelled ? ScriptExit.interrupted : result?.exit {
@@ -277,6 +280,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     func play(_ id: UUID) {
         guard playing == nil, let app = macApp(id), let gi = games.firstIndex(where: { $0.id == id }) else { return }
         playing = id; lastEnd = nil
+        games[gi].lastPlayed = .now; save()   // Beam Home's row: most recently played first
         if games[gi].modsChanged == true, let tid = games[gi].identity?.titleId {   // the first start with a changed mod: the Mac save copied first
             backUpMacSave(titleID: tid); games[gi].modsChanged = nil; save()
         }

@@ -1,0 +1,44 @@
+# Game profile of WarioWare: Move It! (Switch, base build 1.0.0 = v0). Upstream NXNative's profile (e5b4feb4d); not run on NX 18.
+# Notes and what is open: README.md. Format: see dm/games/README.md
+# NintendoWare Bezel Engine 1.58.0 on NVN, SDK 14.3.0 (the sdk is Batman: Arkham Knight's build, under the SDK-wide address-region rules)
+
+# ---- Identity ----
+title_id	010045B018EC2000
+program_id	010045B018EC2000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	WarioWare: Move It!
+ipa	WarioWareMoveIt.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=79649021424c00fc3168d8f1fea6d829	subsdk0=1da80b86dbec7b78d16ed8f10c688606	subsdk1=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# Horizon's load order: subsdk0 is GLSLC and subsdk1 is NintendoSDK_movie
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	Archive/SoundStartup.nx.bea
+zip_store	.bea:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource: startup uses virtual address memory for StandardAllocator's 60 GiB reservation (main+0x10c358c).
+# With this alias region the host gives that allocator 4.06 GiB of address space on the iPhone layout
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_groups	/stream/=stream /Archive/=archive /movie/=movie
+shader_note	WarioWare: Move It! shaders
+# The game sets the NVN near plane to zero: the pipeline prebuild uses the matching main0_z vertex entry
+depth_mode	zero
+
+# ---- Shader split ----
+# No registered shader tables: upstream commits none (its builds split them, upstream fa07c09f1) and NX 18 has not split this game, so each build's own split
+# makes them (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

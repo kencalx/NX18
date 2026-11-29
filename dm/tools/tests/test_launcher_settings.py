@@ -623,8 +623,13 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertNotIn('DM_VI_BUFMAX', {r['env'] for r in fe['settings']})   # no new row (few settings)
         self.assertNotIn('DM_VI_BUFMAX', str(listed('040074A01BF12000').get('preset_env', {})))   # a game without the line keeps the host's answer
         self.assertIn('720', settings.PRESET_ENV['DM_VI_BUFMAX'])
-        # Balanced (the defaults): the profile's vi_bufmax handheld:720 with MetalFX's spatial scaler for the stretch (present_upscale metalfx); Quality lifts the cap
+        # Balanced (the defaults): the host's 1920x1080 answer with the game rendering 640x360 into it (its patches.py DM_FE_DLSS_3X, on by default) and MetalFX's spatial scaler
+        # for the stretch (present_upscale metalfx); Quality takes 960x540 again (DM_FE_DLSS_3X=0) with no cap
         self.assertEqual(fe['preset_env']['quality'].get('DM_VI_BUFMAX'), '0')
+        self.assertEqual(fe['preset_env']['quality'].get('DM_FE_DLSS_3X'), '0')
+        for p in ('battery', 'balanced'): self.assertNotIn('DM_FE_DLSS_3X', fe['preset_env'].get(p, {}))
+        self.assertNotIn('DM_FE_DLSS_3X', {r['env'] for r in fe['settings']})   # no new row (few settings)
+        self.assertEqual(settings.game.Game(settings.game.find_dir('04007EF01F8AE000')).get('vi_bufmax', 'off'), 'off', 'Balanced keeps the host\'s answer')
         up = next(r for r in fe['settings'] if r['env'] == 'DM_PRESENT_UPSCALE')
         self.assertEqual((up['default'], up['preset']['battery'], up['preset']['quality']), ('metalfx', 'off', 'metalfx'))
         bz = next(r for r in listed('040074A01BF12000')['settings'] if r['env'] == 'DM_PRESENT_UPSCALE')
