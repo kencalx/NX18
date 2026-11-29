@@ -63,3 +63,7 @@ Validation on the M4 Pro:
 - Trace the tutorial's cube placeholder and validate visible effects against the original game.
 - Validate later combat input windows, camera behavior and cinematic audio/video sync with the 60 fps profile; establish sustained performance without competing workloads.
 - Later levels and Bink movies are untested.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 693 rows (0 `S`, 680 `R`, 13 `C`) upstream NXNative's seed import `9e2d31c2a` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 693 rows. Every row checks clean against this shader map; 1 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

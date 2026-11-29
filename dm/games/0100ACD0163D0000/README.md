@@ -39,7 +39,7 @@ No frame-rate key: the game asks for present interval 2 and runs at 30 fps, as o
 
 ## Frame rate
 
-- **Current:** 30 fps in the diner on the Mac (an Apple M6, headless): frame time p50 33.4 / p95 42.8 ms, GPU p50 9.7 ms, about a minute after it loaded; the first seconds there are slower while pipelines are built on first use (p50 41.8 ms), and there is no `pso_manifest.tsv` yet. #384 runs it at 60 with `present_interval display` (the engine's own cap is 62); not taken here.
+- **Current:** 30 fps in the diner on the Mac (an Apple M6, headless): frame time p50 33.4 / p95 42.8 ms, GPU p50 9.7 ms, about a minute after it loaded; the first seconds there are slower while pipelines are built on first use (p50 41.8 ms), and there was no `pso_manifest.tsv` then (it now holds upstream's 78 seed rows: [Prewarm list](#prewarm-list)). #384 runs it at 60 with `present_interval display` (the engine's own cap is 62); not taken here.
 
 ## Mac routes
 
@@ -65,3 +65,7 @@ No frame-rate key: the game asks for present interval 2 and runs at 30 fps, as o
 - The `UE3` layout of [Unreal's FMallocBinned3 replaced by the host allocator](../../../docs/reference/memory.md#unreals-fmallocbinned3-replaced-by-the-host-allocator), and an SDK 14.3.0 instance of [the SDK's address-region node area](../../../docs/reference/memory.md#the-sdks-address-region-node-area).
 - [A 2D texture in a 3D slot binds the zero 3D texture](../../../docs/reference/rendering.md#a-2d-texture-in-a-3d-slot-binds-the-zero-3d-texture) and [An unbound uniform slot reads the zero bank](../../../docs/reference/rendering.md#an-unbound-uniform-slot-reads-the-zero-bank) (`stage 0 cb0` at boot).
 - [A same-core handoff holds only a waker pinned to that core](../../../docs/reference/threads.md#a-same-core-handoff-holds-only-a-waker-pinned-to-that-core) and [Lock-free queues published without barriers](../../../docs/reference/threads.md#lock-free-queues-published-without-barriers).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 78 rows (0 `S`, 59 `R`, 19 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 78 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

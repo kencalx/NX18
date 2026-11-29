@@ -5,19 +5,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dmsh_maxwell_ftz import EXIT, PT, RZ, TOOLS, code, s2r_tid, sts   # noqa: E402
+from test_dmsh_storage_offset import iadd_c, ldg, mov_c, shl_i   # noqa: E402
 sys.path.insert(0, str(TOOLS))
 import dmsh_abi as abi, dmsh_geometry, dmsh_reflect   # noqa: E402
 MAC_METAL = next(ast.literal_eval(n.value) for n in ast.parse((TOOLS / 'dmsh_build.py').read_text()).body   # read without running the build script, as test_dmsh_blend_zero.py
                  if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == 'MAC_METAL')
 
 
-# Upstream takes these from test_dmsh_storage_offset.py and test_dmsh_hull_cbe.py, which NX 18 does not have
-def mov_c(rd, slot, offset): return 0x4c98 << 48 | 0xf << 39 | slot << 34 | offset // 4 << 20 | PT << 16 | rd                                 # MOV rd, c[slot][offset]
-def iadd_c(rd, a, slot, offset, cc=False, x=False): return 0x4c10 << 48 | cc << 47 | x << 43 | slot << 34 | offset // 4 << 20 | PT << 16 | a << 8 | rd   # IADD[.CC][.X] rd, a, c[slot][offset]
-def ldg(rd, a): return 0xeed0 << 48 | 4 << 48 | 1 << 45 | PT << 16 | a << 8 | rd                                                            # LDG.E.32 rd, [a]
+# Upstream takes these from test_dmsh_hull_cbe.py, which NX 18 does not have
 def mov32i(rd, imm): return 0x010 << 52 | imm << 20 | 0xf << 12 | PT << 16 | rd
 def stg(ra, rd): return 0xeedc6 << 44 | PT << 16 | ra << 8 | rd                                           # STG.E.32 [ra], rd (the high word in ra + 1)
-def shl_i(rd, a, n): return 0x3848 << 48 | n << 20 | PT << 16 | a << 8 | rd                                                                 # SHL rd, a, n
 def isetp_ne(a, b): return 0x5b6 << 52 | 5 << 49 | 1 << 48 | PT << 39 | b << 20 | PT << 16 | a << 8 | 0 << 3 | PT   # ISETP.NE.AND P0, PT, a, b, PT
 
 
@@ -43,12 +40,23 @@ def kernel(first=12, second=13, offset=24, reverse=False, single=False, dynamic=
     return code(*body)
 
 
+def spilled_handle_kernel():
+    def local_access(opcode, register, byte_offset):
+        return opcode << 48 | PT << 16 | RZ << 8 | byte_offset << 20 | register
+
+    # LDL.B32 / STL.B32 through two different words of thread-local memory (upstream NXNative fb7c1a308, Hogwarts Legacy's buffer-texture handles)
+    return code(mov_c(4, 2, 0x168), mov_c(5, 2, 0x570), lop_or(8, 4, 5),
+                local_access(0xef54, 8, 36), local_access(0xef44, 9, 36),
+                local_access(0xef54, 9, 148), local_access(0xef44, 11, 148), tld_b(10, 11),
+                mov_c(20, 0, abi.C0_SSBO_CS), mov_c(21, 0, abi.C0_SSBO_CS + 4), stg(20, 10), EXIT)
+
+
 T4_DIR = str(Path(__file__).resolve().parent)   # t_mtl4.h, the Metal 4 command buffers the runner uses (NX 18 has no classic queue)
 RUNNER = r'''#import <Metal/Metal.h>
 #include "t_mtl4.h"
 #include <stdio.h>
 int main(int ac, char **av) { @autoreleasepool {
-    if (ac != 5) return 1;
+    if (ac != 6) return 1;
     id<MTLDevice> d = t4_dev(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e];
     if (!l) { puts(e.description.UTF8String); return 1; }
@@ -59,15 +67,18 @@ int main(int ac, char **av) { @autoreleasepool {
     id<MTLBuffer> args = [d newBufferWithLength:a.encodedLength options:MTLResourceStorageModeShared];
     id<MTLBuffer> out = [d newBufferWithLength:64 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bias = [d newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> driver = atoi(av[5]) < 0 ? nil : [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     id<MTLBuffer> data = [d newBufferWithLength:256 options:MTLResourceStorageModeShared];
     ((float *)data.contents)[0] = 37.5f;
     MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Float width:64 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
     id<MTLTexture> tex = [data newTextureWithDescriptor:td offset:0 bytesPerRow:256];
     [a setArgumentBuffer:args offset:0]; [a setTexture:tex atIndex:atoi(av[2])];
     [a setBuffer:out offset:0 atIndex:atoi(av[3])]; [a setBuffer:bias offset:0 atIndex:atoi(av[4])];
+    if (driver) [a setBuffer:driver offset:0 atIndex:atoi(av[5])];   // c0, when the shader reads it (upstream's runner also binds a storage length table NX 18 has no binding for)
     T4 *c = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_compute(c);
     [ce setComputePipelineState:t4_keep(c, p)]; t4_buf(c, ce, T4_CS, args, 0, 0);
     t4_use(c, tex); t4_use(c, out); t4_use(c, bias);
+    if (driver) t4_use(c, driver);
     [ce dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)]; t4_end(c, ce);
     if (t4_wait(c) != MTLCommandBufferStatusCompleted) return 1;   // status 2 is only t4_dev's: no Metal 4 device
     printf("%.1f\n", ((float *)out.contents)[0]); return 0;
@@ -77,8 +88,8 @@ int main(int ac, char **av) { @autoreleasepool {
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class ComputeUniformHandles(unittest.TestCase):
-    def translate(self, work, stage='cs', **options):
-        blob = kernel(**options)
+    def translate(self, work, stage='cs', blob=None, **options):
+        if blob is None: blob = kernel(**options)
         if stage == 'vs': blob = struct.pack('<I', 1 | 1 << 10) + bytes(0x4c) + blob
         (work / 'k.bin').write_bytes(blob)
         (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage=stage, code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[1, 1, 1], debug=True)]))
@@ -171,14 +182,28 @@ class ComputeUniformHandles(unittest.TestCase):
     def test_translated_fetch_on_gpu(self):
         with tempfile.TemporaryDirectory() as d:
             work = Path(d); _, msl, binds = self.translate(work)
-            (work / 'k.metal').write_text(msl); (work / 'r.m').write_text(RUNNER)
-            subprocess.run(MAC_METAL + [str(work / 'k.metal'), '-o', str(work / 'k.air')], check=True, capture_output=True)
-            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(work / 'k.air'), '-o', str(work / 'k.metallib')], check=True, capture_output=True)
-            subprocess.run(['clang', '-fobjc-arc', '-I', T4_DIR, '-framework', 'Metal', '-framework', 'Foundation', str(work / 'r.m'), '-o', str(work / 'r')], check=True, capture_output=True)
-            ids = [str(next(b['arg_id'] for b in binds if b['kind'] == kind)) for kind in (abi.KIND_TBUF_UBO, abi.KIND_SBUF, abi.KIND_TBIAS)]
-            r = subprocess.run([str(work / 'r'), str(work / 'k.metallib'), *ids], capture_output=True, text=True, timeout=30)
-            if r.returncode == 2: self.skipTest(r.stdout.strip())   # no Metal 4 device (t_mtl4.h t4_dev)
-            self.assertEqual((r.returncode, r.stdout.strip()), (0, '37.5'), r.stdout + r.stderr)
+            self.run_fetch(work, msl, binds, abi.KIND_TBUF_UBO)
+
+    @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1 on a Mac with Xcode')
+    def test_spilled_descriptor_fetch_on_gpu(self):   # BindlessLocalMemory: the handle stored to local memory twice and reloaded is c2[0x168] | c2[0x570]
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d); res, msl, binds = self.translate(work, blob=spilled_handle_kernel())
+            self.assertFalse(any('Failed to find handle source' in note for note in res['notes']), res['notes'])
+            texture, = [b for b in binds if b['kind'] == abi.KIND_TBUF]
+            self.assertEqual(texture['reg'], 128)
+            self.run_fetch(work, msl, binds, abi.KIND_TBUF)
+
+    def run_fetch(self, work, msl, binds, texture_kind):
+        (work / 'k.metal').write_text(msl); (work / 'r.m').write_text(RUNNER)
+        subprocess.run(MAC_METAL + [str(work / 'k.metal'), '-o', str(work / 'k.air')], check=True, capture_output=True)
+        subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(work / 'k.air'), '-o', str(work / 'k.metallib')], check=True, capture_output=True)
+        subprocess.run(['clang', '-fobjc-arc', '-I', T4_DIR, '-framework', 'Metal', '-framework', 'Foundation', str(work / 'r.m'), '-o', str(work / 'r')], check=True, capture_output=True)
+        resources = {b['kind']: b for b in binds}
+        ids = [str(resources[k]['arg_id']) for k in (texture_kind, abi.KIND_SBUF, abi.KIND_TBIAS)]
+        ids.append(str(resources.get(abi.KIND_DRVCB, {}).get('arg_id', -1)))
+        r = subprocess.run([str(work / 'r'), str(work / 'k.metallib'), *ids], capture_output=True, text=True, timeout=30)
+        if r.returncode == 2: self.skipTest(r.stdout.strip())   # no Metal 4 device (t_mtl4.h t4_dev)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, '37.5'), r.stdout + r.stderr)
 
 
 if __name__ == '__main__':

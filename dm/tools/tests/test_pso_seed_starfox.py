@@ -30,9 +30,11 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 700, 'R': 1206, 'C': 17, 'M': 0, 'rows': 1923})   # the X1.0 recording, X2.0 sessions, NXNative's ring course rows, the owner's 11-24 run, upstream's inbox rows, upstream's rows since 1a54371cf, those since 7bc66e5a3, then those since 53b6e312f
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 1923)
-        self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-151:], self.shmap)[0]), {'S': 0, 'R': 150, 'C': 1, 'M': 0, 'rows': 151})   # upstream's cab873fa6 rows, last
+        self.assertEqual(pso_seed.counts(keep), {'S': 700, 'R': 1247, 'C': 18, 'M': 0, 'rows': 1965})   # the X1.0 recording, X2.0 sessions, NXNative's ring course rows, the owner's 11-24 run, upstream's inbox rows, upstream's rows since 1a54371cf, those since 7bc66e5a3, those since 53b6e312f, then those since cec5ff248
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 1965)
+        self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-42:], self.shmap)[0]), {'S': 0, 'R': 41, 'C': 1, 'M': 0, 'rows': 42})   # upstream's 68e2c10c3 and 9e2d31c2a rows, last
+        rows = rows[:-42]
+        self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-151:], self.shmap)[0]), {'S': 0, 'R': 150, 'C': 1, 'M': 0, 'rows': 151})   # upstream's cab873fa6 rows
         rows = rows[:-151]
         self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-319 - 208:-319 - 130], self.shmap)[0]), {'S': 43, 'R': 35, 'C': 0, 'M': 0, 'rows': 78})   # NXNative 8e38d3e03's
         self.assertEqual(pso_seed.counts(pso_seed.collect(rows[-319 - 130:-319], self.shmap)[0]), {'S': 0, 'R': 130, 'C': 0, 'M': 0, 'rows': 130})   # upstream's rows since 1a54371cf (5cbfbfea7, ada6bba01, 39fdbff96)
@@ -58,15 +60,20 @@ class Committed(unittest.TestCase):
         up3 = next(ln for ln in head if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # only rows new upstream since 7bc66e5a3
         self.assertIn('319 rows (0 S, 318 R, 1 C)', up3)
         self.assertIn('6 rows with a key this list already holds not repeated', up3)
-        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-151 - 319:-151]), {'S': 0, 'R': 318, 'C': 1, 'M': 0, 'rows': 319})
-        up4 = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed import cab873fa6"))   # only rows new upstream since 53b6e312f, the last rows
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-42 - 151 - 319:-42 - 151]), {'S': 0, 'R': 318, 'C': 1, 'M': 0, 'rows': 319})
+        up4 = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed import cab873fa6"))   # only rows new upstream since 53b6e312f
         self.assertIn('151 rows (0 S, 150 R, 1 C)', up4)
         self.assertIn("1288 refused rows left out (--drop-invalid): every row 2c3702e91 added for this game", up4)
-        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-151:]), {'S': 0, 'R': 150, 'C': 1, 'M': 0, 'rows': 151})
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-42 - 151:-42]), {'S': 0, 'R': 150, 'C': 1, 'M': 0, 'rows': 151})
+        up5 = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed imports 68e2c10c3 and 9e2d31c2a"))   # only rows new upstream since cec5ff248, the last rows
+        self.assertIn('42 rows (0 S, 41 R, 1 C)', up5)
+        self.assertIn("68e2c10c3's 10 first, then 9e2d31c2a's 32", up5)
+        self.assertNotIn('refused', up5)
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines if not ln.startswith('#')][-42:]), {'S': 0, 'R': 41, 'C': 1, 'M': 0, 'rows': 42})
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
-        self.assertEqual(len(c), 17)
+        self.assertEqual(len(c), 18)
         self.assertTrue(all(self.shmap.get(k[:-2]) == 'compute' for k in c))
 
 

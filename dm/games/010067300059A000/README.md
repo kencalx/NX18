@@ -45,3 +45,7 @@ The NSP script produces the unsigned `MarioRabbidsKingdomBattle.ipa` (about 5 GB
 
 - Check later battles, the Donkey Kong DLC and sustained memory use.
 - iOS testing is performed by the user.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 581 rows (0 `S`, 581 `R`, 0 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 1,674 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

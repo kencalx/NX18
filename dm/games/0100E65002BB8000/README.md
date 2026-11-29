@@ -52,3 +52,7 @@ General host changes first needed here (PR #120, before this profile's change); 
 ## Open
 
 - About one frame in 800 takes 24–47 ms (nine in two idle minutes in the farmhouse): game CPU time, with no pipeline build, upload or present in it, while the main thread otherwise sleeps 95% of each frame in `SleepThread` (sampled), whose host sleep is exact. Probably BRUTE's Boehm collector; not checked further.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 2 rows (0 `S`, 2 `R`, 0 `C`) upstream NXNative's seed import `9e2d31c2a` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 8 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

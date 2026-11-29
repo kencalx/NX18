@@ -47,3 +47,7 @@ The work folder is `<NSP folder>/01009D901BC56000-work`. `run/boot.py <log name>
 ## Found on this game
 
 - The stripped Unity 6 Shader layout, hash `2ec7223d…`: [shaders.md](../../../docs/reference/shaders.md#unity-shader-layouts-written-out-for-players-without-bundles).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 106 rows (0 `S`, 106 `R`, 0 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 386 rows. Every row checks clean against this shader map; 153 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

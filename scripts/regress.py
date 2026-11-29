@@ -285,9 +285,15 @@ class Game:
             # a game the revision does not know (its profile is new in the candidate: a bring-up PR): the baseline's chain translates its shaders with the candidate's profile,
             # the same inputs, so the comparison is of the chains alone
             src = REPO / 'dm/games' / self.id
-        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED))[:16]   # validated.tsv records a result about the profile, it is not an input of it
+        # A derived profile (build_ipa_from_nsp.py derive_profile, shader_only) symlinks patches.py to the checkout's profile so patch_nso.py deduplicates it by realpath.
+        # Copying that link turns it into a regular file claiming the same builds twice (and leaks the checkout's cuts into other revisions); linking it to tree's patches.py
+        # inside a content-keyed profiles/<key> cache would leak the first tree's path into a second tree with identical patch bytes. Omit the symlink from the copy: patch_nso.py
+        # already loads tree.path/dm/games/<id>/patches.py directly and rewriter_key(tree) tracks it, while provisional profiles keep their own regular-file patches.py (upstream fc77e2555)
+        skip = {VALIDATED}
+        if self.derived and (src / 'patches.py').is_symlink(): skip.add('patches.py')
+        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in skip))[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
-        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED))
+        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*sorted(skip)))
         return dst
 
 
@@ -1620,9 +1626,14 @@ def cmd_impact(a):
     return 0
 
 
-def select(a, smoke):
-    games = find_games(a.games.split(',') if a.games else None)
+def local_games(want=None):   # every command that works on the games stops here when there is none: a mistyped --games-dir is not an empty list (upstream 42323eaf7)
+    games = find_games(want)
     if not games: raise HarnessError(f'no game with a Mac build under {GAMES}')
+    return games
+
+
+def select(a, smoke):
+    games = local_games(a.games.split(',') if a.games else None)
     say('games: ' + ', '.join(f"{g.id} ({g.name}, {g.kind}{', route' if g.route() else ''}{', the build profile' if g.derived else ''})" for g in games))
     return games
 
@@ -1720,7 +1731,7 @@ def validated_text(gid):   # the last green chain per mode, and whether it is th
 
 
 def cmd_list(a):
-    for g in find_games():
+    for g in local_games():
         r = g.route()
         bl = sorted(p.parent.name + '/' + p.stem for p in (game_root(g) / 'baselines').glob('*/smoke-*.json'))
         say(f'{g.id}  {g.name}  {g.kind}  build {g.ver}  route: {"yes" if r else "no (dm/games/" + g.id + "/smoke.tsv)"}  baselines: {", ".join(bl) or "none"}  green: {validated_text(g.id)}')

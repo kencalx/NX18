@@ -31,8 +31,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 10062, 'C': 224, 'M': 14, 'rows': 16852})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 16852)
+        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 10330, 'C': 224, 'M': 14, 'rows': 17120})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 17120)
         self.assertEqual(pso_seed.counts(keep[:6563]), {'S': 4900, 'R': 1526, 'C': 125, 'M': 12, 'rows': 6563})   # the X1.0 recording first
         grown = next(ln for ln in self.lines if ln.startswith('# Grown on 2026-11-16'))
         self.assertIn('2404 rows (652 S, 1733 R, 19 C)', grown)
@@ -56,10 +56,14 @@ class Committed(unittest.TestCase):
         self.assertIn('481 rows (0 S, 479 R, 2 C), 0 M', up4)
         for c in ('d379ceda3', 'ab2712dfc', '3ec05262e', 'f59463bc1', '53b6e312f', '36851 refused rows'): self.assertIn(c, up4)
         self.assertEqual(pso_seed.counts(keep[16205:16686]), {'S': 0, 'R': 479, 'C': 2, 'M': 0, 'rows': 481})   # only rows new upstream since 7bc66e5a3
-        up5 = next(ln for ln in self.lines if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))   # the fifth check's rows, last
+        up5 = next(ln for ln in self.lines if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))   # the fifth check's rows
         self.assertIn('166 rows (0 S, 166 R, 0 C), 0 M', up5)
         for c in ("cab873fa6's 137 first, then 2c3702e91's 29", '585 refused rows'): self.assertIn(c, up5)
-        self.assertEqual(pso_seed.counts(keep[16686:]), {'S': 0, 'R': 166, 'C': 0, 'M': 0, 'rows': 166})   # only rows new upstream since 53b6e312f
+        self.assertEqual(pso_seed.counts(keep[16686:16852]), {'S': 0, 'R': 166, 'C': 0, 'M': 0, 'rows': 166})   # only rows new upstream since 53b6e312f
+        up6 = next(ln for ln in self.lines if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed imports 68e2c10c3, bb865c46e, 6a80c9699 and 9e689c5ba"))   # the sixth check's rows, last
+        self.assertIn('268 rows (0 S, 268 R, 0 C), 0 M', up6)
+        for c in ("68e2c10c3's 116 first, then bb865c46e's 5, then 6a80c9699's 37, then 9e689c5ba's 110", '5496 refused rows'): self.assertIn(c, up6)
+        self.assertEqual(pso_seed.counts(keep[16852:]), {'S': 0, 'R': 268, 'C': 0, 'M': 0, 'rows': 268})   # only rows new upstream since cec5ff248
 
     def test_header_counts_and_source(self):
         head = [ln for ln in self.lines if ln.startswith('#')]

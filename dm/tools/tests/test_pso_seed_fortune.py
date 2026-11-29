@@ -25,7 +25,8 @@ class Committed(unittest.TestCase):
         self.grown21 = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Grown on 2026-11-21'))   # a short X2.0 session's rows
         self.up = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-28 from upstream NXNative's list at 7bc66e5a3"))   # upstream's rows since 1a54371cf
         self.up4 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # upstream's rows since 7bc66e5a3
-        self.up5 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))   # upstream's rows since 53b6e312f, last
+        self.up5 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))   # upstream's rows since 53b6e312f
+        self.up6 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed imports 68e2c10c3, 9e2d31c2a and 6a80c9699"))   # upstream's rows since cec5ff248, last
 
     def found(self, pattern, text):
         """re.search(pattern, text).groups(), or the test fails naming the pattern"""
@@ -37,8 +38,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 3624, 'R': 3184, 'C': 96, 'M': 0, 'rows': 6904})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6904)
+        self.assertEqual(pso_seed.counts(keep), {'S': 3624, 'R': 4009, 'C': 103, 'M': 0, 'rows': 7736})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 7736)
 
     def test_the_mac_rows_then_the_iphone_rows(self):
         mac = [ln for ln in self.lines[:self.note] if not ln.startswith('#')]
@@ -47,7 +48,14 @@ class Committed(unittest.TestCase):
         late = [ln for ln in self.lines[self.grown21:self.up] if not ln.startswith('#')]
         up = [ln for ln in self.lines[self.up:self.up4] if not ln.startswith('#')]
         up4 = [ln for ln in self.lines[self.up4:self.up5] if not ln.startswith('#')]
-        up5 = [ln for ln in self.lines[self.up5:] if not ln.startswith('#')]
+        up5 = [ln for ln in self.lines[self.up5:self.up6] if not ln.startswith('#')]
+        up6 = [ln for ln in self.lines[self.up6:] if not ln.startswith('#')]
+        self.assertEqual(pso_seed.counts(up6), {'S': 0, 'R': 825, 'C': 7, 'M': 0, 'rows': 832})
+        self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', self.lines[self.up6]), ('832', '0', '825', '7'))
+        for word in ("68e2c10c3's 37 first, then 9e2d31c2a's 781, then 6a80c9699's 14", '2 rows with a key this list already holds not repeated'): self.assertIn(word, self.lines[self.up6])
+        self.assertNotIn('refused', self.lines[self.up6])
+        self.assertFalse({pso_seed.identity(r) for r in self.lines[:self.up6] if not r.startswith('#')} & {pso_seed.identity(r) for r in up6}, 'the fourth check repeats none above it')
+        self.assertFalse([r for r in up6 if '_bg' in r or '5f626776' in r], 'no geometry reader rows')
         self.assertEqual(pso_seed.counts(up5), {'S': 0, 'R': 560, 'C': 11, 'M': 0, 'rows': 571})
         self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', self.lines[self.up5]), ('571', '0', '560', '11'))
         for word in ("cab873fa6's 292 first, then 2c3702e91's 279", '39 refused rows', '123 rows with a key this list already holds not repeated'): self.assertIn(word, self.lines[self.up5])
@@ -91,7 +99,7 @@ class Committed(unittest.TestCase):
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
-        self.assertEqual(len(c), 96)
+        self.assertEqual(len(c), 103)
         self.assertTrue(all(self.shmap.get(k[:-2]) == 'compute' for k in c))
 
 

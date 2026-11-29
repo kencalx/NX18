@@ -131,6 +131,9 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         SubgroupBarrier,
         // nxnative: Ampere LDSM in a compute shader (InstEmitAmpereTensor.ALdsm), lowered to its per-lane emulation by TensorPass once the HMMAs it feeds are known
         MatrixLoad,
+        // nxnative: Maxwell SAM / RAM (set and restore the active mask), markers that SampleMask reads and removes (upstream NXNative fb7c1a308)
+        Sam,
+        Ram,
 
         Count,
 

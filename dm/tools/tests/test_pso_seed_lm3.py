@@ -35,9 +35,11 @@ class Committed(unittest.TestCase):
         # X1.0's 5,663 rows, then the 269 R rows of the earlier iPhone list (NX 18 port of 14ea5ad2) it did not hold,
         # then the 92 R rows of the 2026-11-15 session (build 431d5d18) less its geometry-path rows,
         # then the 73 R rows of the 2026-11-16 session (build 29dcbb4d) the list lacked, less its geometry-path rows,
-        # then the 9 R rows of the 2026-11-17 runs (chain ae1dd68dc11c) the list lacked, less its geometry-path rows
-        self.assertEqual(pso_seed.counts(keep), {'S': 5317, 'R': 788, 'C': 1, 'M': 0, 'rows': 6106})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6106)
+        # then the 9 R rows of the 2026-11-17 runs (chain ae1dd68dc11c) the list lacked, less its geometry-path rows,
+        # then the 19 R rows upstream's seed import 68e2c10c3 added that the list lacked (2026-11-29, fourth check)
+        self.assertEqual(pso_seed.counts(keep), {'S': 5317, 'R': 807, 'C': 1, 'M': 0, 'rows': 6125})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6125)
+        self.assertEqual(pso_seed.counts(keep[6106:]), {'S': 0, 'R': 19, 'C': 0, 'M': 0, 'rows': 19})
         self.assertEqual(pso_seed.counts(keep[:6097]), {'S': 5317, 'R': 779, 'C': 1, 'M': 0, 'rows': 6097})
         self.assertEqual(pso_seed.counts(keep[:6024]), {'S': 5317, 'R': 706, 'C': 1, 'M': 0, 'rows': 6024})
         self.assertEqual(pso_seed.counts(keep[:5932]), {'S': 5317, 'R': 614, 'C': 1, 'M': 0, 'rows': 5932})
@@ -75,6 +77,9 @@ class Committed(unittest.TestCase):
         self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', grown3), ('9', '0', '9', '0'))
         for word in ('ae1dd68dc11c', '_bgv', '--drop-invalid', '3190f30b989e314e'):
             self.assertIn(word, grown3)
+        up = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed import 68e2c10c3"))
+        self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', up), ('19', '0', '19', '0'))
+        for word in ('3 refused rows', '87 rows with a key this list already holds not repeated'): self.assertIn(word, up)
 
     def test_compute_row_is_a_map_compute_shader(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]

@@ -12,17 +12,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dmsh_maxwell_ftz import EXIT, PT, TOOLS, code, sts, s2r_tid, fsetp  # noqa: E402
+from test_dmsh_storage_offset import ldg, mov_c  # noqa: E402
 sys.path.insert(0, str(TOOLS))
 import dmsh_chain  # noqa: E402
 import dmsh_reflect  # noqa: E402
 from dmsh_reflect import reflect  # noqa: E402
 
 HAVE_GPTR = hasattr(dmsh_reflect, 'gptr_sites')
-
-
-# Upstream takes these from test_dmsh_storage_offset.py, which NX 18 does not have
-def mov_c(rd, slot, offset): return 0x4c98 << 48 | 0xf << 39 | slot << 34 | offset // 4 << 20 | PT << 16 | rd   # MOV rd, c[slot][offset]
-def ldg(rd, a): return 0xeed0 << 48 | 4 << 48 | 1 << 45 | PT << 16 | a << 8 | rd                              # LDG.E.32 rd, [a]
 
 
 def translate(test, job, code_bytes):   # the translator's report and the shader's Metal source (upstream's StorageOffset.translate)

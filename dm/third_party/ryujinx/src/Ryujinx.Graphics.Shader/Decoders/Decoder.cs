@@ -300,6 +300,10 @@ namespace Ryujinx.Graphics.Shader.Decoders
                     case InstName.Shfl:
                         context.SetUsedFeature(FeatureFlags.Shuffle);
                         break;
+                    case InstName.Sam:
+                    case InstName.Ram:
+                        context.SetUsedFeature(FeatureFlags.SampleMask);
+                        break;
                     case InstName.Ldl:
                     case InstName.Stl:
                         context.SetUsedFeature(FeatureFlags.LocalMemory);

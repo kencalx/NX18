@@ -10,6 +10,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     static class GlobalToStorage
     {
         private const int DriverReservedCb = 0;
+        private const int ShaderConstantsCb = 1;
         private const int PushCb = 24;   // NVN2 push constants (dm/gfx/nvn/dmsh_abi.h DMSH_PUSH_BANK)
 
         // A constant buffer that holds buffer addresses: the driver's (c0: storage and uniform entries) and NVN2's push constants (c24: the buffer entries a game pushes)
@@ -82,15 +83,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // nxnative: whether the shader has a global memory store or atomic: then the raw lookup's register cache also keeps the entry's index, for the write log (GetRawCacheMemory)
             public readonly bool HasGlobalWrite;
 
+            // nxnative: the shader package embeds c[1] (QueryConstantBuffer1Size), so its words are literals, never a buffer's address (CanHoldBaseAddress, upstream NXNative fb7c1a308)
+            public readonly bool HasEmbeddedConstants;
+
             // nxnative: enable 2-entry private register cache when the shader has >= 2 distinct raw global lookup sites
             public bool TwoEntryRawCache;
 
-            public GtsContext(HelperFunctionManager hfm, bool hasGlobalWrite)
+            public GtsContext(HelperFunctionManager hfm, bool hasGlobalWrite, bool hasEmbeddedConstants)
             {
                 _entries = [];
                 _sharedEntries = new Dictionary<LsKey, Dictionary<uint, SearchResult>>();
                 _hfm = hfm;
                 HasGlobalWrite = hasGlobalWrite;
+                HasEmbeddedConstants = hasEmbeddedConstants;
             }
 
             // nxnative: the function that finds a raw access's pool table entry past the last one it chose (GetRawFindFunction), -1 before the first
@@ -301,7 +306,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         {
             // The register cache is one for the whole shader, whose functions run this pass one by one: a function with no global write keeps the entry's index too when another one writes
             // (ResourceManager.RawCacheIndex), or a write after its refill would log the entry the cache held before
-            GtsContext gtsContext = new(hfm, resourceManager.RawCacheIndex || HasGlobalWrite(blocks));
+            GtsContext gtsContext = new(hfm, resourceManager.RawCacheIndex || HasGlobalWrite(blocks), gpuAccessor.QueryConstantBuffer1Size() != 0);
 
             // Pre-collect SharedMemory/LocalMemory base-address stores so FindUniqueBaseAddressCb has complete visibility during raw coalescing discovery.
             foreach (BasicBlock block in blocks)
@@ -2813,12 +2818,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (TryUnwrapHandle(globalAddress, block, out Operand handleCb))
             {
-                return GetBaseAddressCbWithOffset(handleCb, Const(0), 0, handle: true);
+                return GetBaseAddressCbWithOffset(gtsContext, handleCb, Const(0), 0, handle: true);
             }
 
             if (globalAddress.Type == OperandType.ConstantBuffer)
             {
-                return GetBaseAddressCbWithOffset(globalAddress, Const(0), 0);
+                return GetBaseAddressCbWithOffset(gtsContext, globalAddress, Const(0), 0);
             }
 
             Operation operation = globalAddress.AsgOp as Operation;
@@ -2851,8 +2856,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
 
                 SearchResult result = TryUnwrapHandle(baseAddr, block, out Operand baseHandleCb)
-                    ? GetBaseAddressCbWithOffset(baseHandleCb, offset, 0, handle: true)
-                    : GetBaseAddressCbWithOffset(baseAddr, offset, 0);
+                    ? GetBaseAddressCbWithOffset(gtsContext, baseHandleCb, offset, 0, handle: true)
+                    : GetBaseAddressCbWithOffset(gtsContext, baseAddr, offset, 0);
                 if (result.Found)
                 {
                     return result;
@@ -2897,20 +2902,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // NVN2's push constants (c[24]) hold addresses too: PRAGMATA's compute shaders add an offset from c1 to a buffer entry the game pushed (push block 1), and the c1
             // operand, the shader's own constants, was taken for the base (its first word, 8): the buffer had no slot and the shader did not load
-            if (src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer &&
-                IsAddressCb(src1.GetCbufSlot()) && !IsAddressCb(src2.GetCbufSlot()))
+            // An embedded c1 word is a literal (CanHoldBaseAddress): the other operand is the base, so an address in no binding reaches the pool lookup (upstream NXNative fb7c1a308)
+            if (CanHoldBaseAddress(gtsContext, src1) && (!CanHoldBaseAddress(gtsContext, src2) ||
+                (IsAddressCb(src1.GetCbufSlot()) && !IsAddressCb(src2.GetCbufSlot()))))
             {
-                return GetBaseAddressCbWithOffset(src1, src2, constOffset, handle1);
+                return GetBaseAddressCbWithOffset(gtsContext, src1, src2, constOffset, handle1);
             }
 
-            if (src1.Type != OperandType.ConstantBuffer ||
-                (src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer) ||
-                (src2.Type == OperandType.ConstantBuffer && IsAddressCb(src2.GetCbufSlot())))
-            {
-                return GetBaseAddressCbWithOffset(src2, src1, constOffset, handle2);
-            }
-
-            return GetBaseAddressCbWithOffset(src1, src2, constOffset, handle1);
+            return GetBaseAddressCbWithOffset(gtsContext, src2, src1, constOffset, handle2);
         }
 
         // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4). When the
@@ -2964,9 +2963,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return SearchResult.NotFound;
         }
 
-        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset, bool handle = false)
+        // nxnative: c1 supplied by the shader package contains literals. Treating them as a binding can also give later reloads the wrong provenance when a local spill word is reused.
+        private static bool CanHoldBaseAddress(GtsContext gtsContext, Operand operand) => operand.Type == OperandType.ConstantBuffer &&
+            (operand.GetCbufSlot() != ShaderConstantsCb || !gtsContext.HasEmbeddedConstants);
+
+        private static SearchResult GetBaseAddressCbWithOffset(GtsContext gtsContext, Operand baseAddress, Operand offset, int constOffset, bool handle = false)
         {
-            if (baseAddress.Type == OperandType.ConstantBuffer)
+            if (CanHoldBaseAddress(gtsContext, baseAddress))
             {
                 int sbCbSlot = baseAddress.GetCbufSlot();
                 int sbCbOffset = baseAddress.GetCbufOffset();

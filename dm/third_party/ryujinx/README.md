@@ -34,5 +34,9 @@ Three projects from Ryujinx 1.3.2: `Ryujinx.Graphics.Shader`, `Ryujinx.Common` a
 - The same file, `EmitIadd`: with `.X` a negated word is `~x`, and without `.X` a negated zero sets the carry.
 - `Ryujinx.Graphics.Shader/Instructions/InstEmitConversion.cs`, `EmitI2F`: Maxwell `I2F.F32.U32.RZ` and `.S32.RZ` convert toward zero.
 
+- `Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessLocalMemory.cs` (new), run from `Optimizer.cs` before `GlobalToStorage` in shaders with local memory: a buffer-texture fetch whose handle is reloaded from a fixed thread-local word takes the `c[2]` words (or two ORed) that every store reaching the reload agrees on (NXNative `fb7c1a308`). See [Buffer-texture handles spilled to thread-local memory](../../../docs/reference/shaders.md#buffer-texture-handles-spilled-to-thread-local-memory).
+- `Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs` (`CanHoldBaseAddress`, `GtsContext.HasEmbeddedConstants`): an embedded `c[1]` word is never a storage-buffer base (NXNative `fb7c1a308`). See [Embedded shader constants treated as storage-buffer addresses](../../../docs/reference/shaders.md#embedded-shader-constants-treated-as-storage-buffer-addresses).
+- `Ryujinx.Graphics.Shader/Instructions/InstEmit.cs` (`Sam`, `Ram`), `IntermediateRepresentation/Instruction.cs`, `Decoders/Decoder.cs`, `Translation/FeatureFlags.cs` (`SampleMask`) and `Translation/Optimizations/SampleMask.cs` (new), run from `Optimizer.cs`: Maxwell SAM / RAM are markers, and a zero-gradient cube comparison between them samples at explicit LOD 0 and keeps its own lane's result (NXNative `fb7c1a308`). See [Zero-gradient cube comparisons between SAM and RAM](../../../docs/reference/shaders.md#zero-gradient-cube-comparisons-between-sam-and-ram).
+
 The shader translation tool in `dm/gfx/tools/dmsh_xlate` references them to translate the original Switch shaders to SPIR-V.
 License: MIT, see `LICENSE.txt`. Upstream: <https://github.com/Ryubing>.

@@ -135,6 +135,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`); the Vulkan and OpenGL layers were 
 - **Fix:** a cube view whose layer count is not a multiple of 6 now takes its layers as cubes when the texture has that many faces (`tex_by_id`; else it is read as a 2D array with a red line).
 - **Found on:** [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) (as the player first walks out of the house).
 
+### A texture view without a target reads as the texture's target
+
+- **Symptom:** faces turned from the sun are dark and tinted by the scene's ambient floor colour, while lit faces look right; the log has `cube binding fallback: texture ID <n> has a 2D descriptor; zero cube bound` for a texture whose NVN target is CUBEMAP, and no `[RED]` line. A shader that writes its cube sample out shows zero.
+- **Cause:** an NVN texture view that sets levels or layers but no target reads with the texture's own target. The host made such a view with the type of the host texture under it, and the host keeps cube textures as 2D arrays ([above](#cube-textures-held-as-6-layer-2d-arrays)): a CUBEMAP texture registered with a view of levels 0 + 7 and layers 0 + 1 became a one-layer 2D array, which `tex_fit` cannot turn into a cube, so the cube slot got the zero cube.
+- **Fix:** `tex_by_id` takes the view's type from the view's target, else the texture's (upstream 165e4db93), so the view is a cube and its one layer counts as a cube ([above](#cube-views-count-their-layers-in-cubes)).
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_view_levels`: a CUBEMAP texture registered with a view of levels 0 + 7 and layers 0 + 1 and no target is a cube of seven levels.
+- **Found on:** Yo-kai Watch 4++ upstream (not an NX 18 game): its 128x128 environment cube map is registered that way, and every wall facing away from the sun was dark blue. Upstream also notes that TotK, Pikmin 4 and Mario + Rabbids Kingdom Battle register cube textures with views of levels only (all six faces): those were 2D arrays that `tex_fit` turned into the same cube, and are cubes at once now. Not seen on an owner game here.
+
 ### Texture views with a range past their source
 
 - **Symptom:** an abort in Metal's validation on the replay thread: `(newSliceRange.location + newSliceRange.length)(3) must be <= (2)` (or the same for levels). Metal aborts the whole process for it, with or without the debug layer. S2Arm had three such reports from one game on an iPhone (Pokémon Sword / Shield's title IDs); not seen here.

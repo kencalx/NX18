@@ -36,7 +36,7 @@ Update 1.2.1 (v196608) over the base game, SDK 9.4.0. Moon Studios' game (publis
 - The RomFS has 4,981 files, 2.83 GB: 308 UnityFS bundles (`data_1.unity3d` and the rest, 1.32 GB), 3,989 Wwise `.wem` streams and 124 `.bnk` banks under `Data/StreamingAssets` (1.44 GB), two `.mp4` logo movies and two `.wmv`.
 - 52,638 shaders, from the UnityFS bundles and main's GLSLC outputs. All built for the Mac in 26 minutes, none failed.
 - The NSP script's prebuild makes pipeline bases from 26,600 shader pairs in about 3 minutes on the Mac (15,584 built, 10 left to the draws, none failed).
-- `pso_manifest.tsv` is empty: no run recorded one.
+- `pso_manifest.tsv` was empty until upstream's seed rows ([Prewarm list](#prewarm-list)): no run on NX 18's devices recorded one.
 
 ## Sound
 
@@ -63,3 +63,7 @@ Update 1.2.1 (v196608) over the base game, SDK 9.4.0. Moon Studios' game (publis
 
 - [Unity's constant-buffer table changed by two threads at once](../../../docs/reference/threads.md#unitys-constant-buffer-table-changed-by-two-threads-at-once): the boot crash in the first second of shader loading.
 - [Counter reports of a running submission refused uniform shadows by page](../../../docs/reference/rendering.md#counter-reports-of-a-running-submission-refused-uniform-shadows-by-page): seconds at 35–40 fps (15–18 fps on an M3 Max) after a slow frame, issue #1660.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 12,675 rows (0 `S`, 12,674 `R`, 1 `C`) upstream NXNative's seed import `9e2d31c2a` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 12,675 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

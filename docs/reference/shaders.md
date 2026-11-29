@@ -1492,6 +1492,30 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** Sid Meier's Civilization VI (upstream's profile; none here): all 382 deleted accesses in four compute shaders restored. Their later gameplay use has not been exercised.
 - **Check:** `DMSH_TEST_XLATE=<translator> DMSH_TEST_GPU=1 python3 dm/gfx/tests/test_dmsh_compute_uniform_handles.py`; synthetic Maxwell checks both handle orders and descriptor/offset boundaries, and executes a translated fetch on Metal. `t_tbuf_handle` checks production binding of both uniform words.
 
+### Buffer-texture handles spilled to thread-local memory
+
+- **Symptom:** `Failed to find handle source for bindless access of type "textureBuffer".` The build counts the deleted fetches, which return zero.
+- **Cause:** the shader ORs two descriptor words from `c[2]` and spills the handle through one or more thread-local memory words. A reload hides the handle's constant-buffer origin before bindless lowering. The compiler can reuse the same local word for unrelated values elsewhere in the shader.
+- **Fix:** `BindlessLocalMemory` (upstream NXNative `fb7c1a308`) walks back from a fixed-word reload to the stores that reach it, following predecessor blocks and earlier reloads. It puts the original descriptor words back at the buffer fetch when every path supplies the same handle. Conflicting stores, unknown aliasing, calls and paths without a store leave the handle unresolved. Other uses of the same reload keep the memory operation. It runs before `GlobalToStorage`, only in shaders with local memory.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics) (upstream): 55 fetches in seven compute shaders.
+- **Check:** `test_dmsh_bindless_local_memory.py` (the C# fixture `bindless_local_memory/`) runs spill chains and joins, including an aliasing store, a call, a different handle and an uninitialized path. `DMSH_TEST_XLATE=<translator> DMSH_TEST_GPU=1 python3 dm/gfx/tests/test_dmsh_compute_uniform_handles.py` runs a translated two-spill fetch on Metal (`test_spilled_descriptor_fetch_on_gpu`).
+
+### Embedded shader constants treated as storage-buffer addresses
+
+- **Symptom:** `reflection conversion failed: B binding cp_s4 has no resolved slot number` for a compute shader. Its reflection names `c[1]` as the base of a storage buffer.
+- **Cause:** the storage address analysis took any aligned constant-buffer word for a possible base. An embedded `c[1]` (the shader package's own constants) holds literals. The shader added a literal to an integer hash and spilled the result to local memory; a later pointer reload from the reused word inherited the false address.
+- **Fix:** `GlobalToStorage.CanHoldBaseAddress` (upstream NXNative `fb7c1a308`) rules out bank 1 as a storage-buffer base when the shader has embedded constants (`QueryConstantBuffer1Size`). When one operand of an address add is such a word, the other one is the base. Addresses that still have no recognized buffer go through the GPU memory pool lookup with the original address, including single paths of a merged address. A game's own uniform banks are unchanged.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics) (upstream): compute shader `329b62f64273d64b`, literals at `c[1]+0x48`.
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_storage_offset.py` reloads a spill holding arithmetic with an embedded literal: the load goes to the pool lookup (`cb_slot` 0xff).
+
+### Zero-gradient cube comparisons between SAM and RAM
+
+- **Symptom:** a cube shadow comparison can return zero when lane zero of the quad is inactive. The translated shader shuffles the sample result from that lane. The build reported unimplemented `SAM` and `RAM` instructions.
+- **Cause:** the Maxwell compiler brackets the synthetic sampling quad with `SAM` and `RAM`. In a cube comparison with zero gradients the coordinate adjustment adds zero in every lane. Metal runs only the participating lanes, so shuffling the result from inactive lane zero can lose the comparison.
+- **Fix:** `SAM` and `RAM` become IR markers (`Instruction.Sam` / `Ram`, `FeatureFlags.SampleMask`), and `SampleMask` (upstream NXNative `fb7c1a308`) matches a zero-gradient cube comparison in the bracketed region and samples at explicit LOD zero. When there is a result shuffle, it proves that the coordinates, handle and comparison reference agree within the quad before replacing that shuffle with the local result. It removes the markers and logs `Shader SAM/RAM region is not a zero-gradient cube comparison.` for any other region, nonzero gradients included, which then translates as before.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics) (upstream): all 2,440 `SAM`/`RAM` regions of its archives, in 97 pixel and 77 compute shaders.
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_cube_compare_gradient.py` checks a zero-gradient sequence and a nonzero-gradient one outside the lowering's scope.
+
 ### A store only a dispatch's first invocation makes
 
 - **Symptom:** objects from a compute-built list flicker: each is in one of two states, on and off irregularly and independently of the others, while the draws are the same frame to frame and the camera is still. Whole groups may vanish or appear in one frame and stay that way until the list's next rebuild. Shots of consecutive frames show the change per frame jumping between two levels.

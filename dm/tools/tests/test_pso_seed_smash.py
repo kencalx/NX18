@@ -31,9 +31,10 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 13622, 'R': 21152, 'C': 29, 'M': 0, 'rows': 34803})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 34803)
-        self.assertEqual(pso_seed.counts(keep[30132:]), {'S': 0, 'R': 4670, 'C': 1, 'M': 0, 'rows': 4671})   # upstream's cab873fa6 and 2c3702e91 rows this list lacked, last
+        self.assertEqual(pso_seed.counts(keep), {'S': 13622, 'R': 22062, 'C': 29, 'M': 0, 'rows': 35713})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 35713)
+        self.assertEqual(pso_seed.counts(keep[34803:]), {'S': 0, 'R': 910, 'C': 0, 'M': 0, 'rows': 910})   # upstream's 68e2c10c3 rows this list lacked, last
+        self.assertEqual(pso_seed.counts(keep[30132:34803]), {'S': 0, 'R': 4670, 'C': 1, 'M': 0, 'rows': 4671})   # upstream's cab873fa6 and 2c3702e91 rows this list lacked
         self.assertEqual(pso_seed.counts(keep[18930:30132]), {'S': 0, 'R': 11191, 'C': 11, 'M': 0, 'rows': 11202})   # upstream's rows this list lacked at 53b6e312f
         self.assertEqual(pso_seed.counts(keep[:18930]), {'S': 13622, 'R': 5291, 'C': 17, 'M': 0, 'rows': 18930})   # the rows before 2026-11-28's
         self.assertEqual(pso_seed.counts(keep[:17817]), {'S': 13051, 'R': 4752, 'C': 14, 'M': 0, 'rows': 17817})   # the rows before 2026-11-24's
@@ -41,7 +42,8 @@ class Committed(unittest.TestCase):
         self.assertEqual(pso_seed.counts(keep[:16266]), {'S': 12328, 'R': 3925, 'C': 13, 'M': 0, 'rows': 16266})
         self.assertEqual({len(r.split('\t')[1]) for r in rows[:18930] if r.startswith('R\t')}, {1024})   # the phone's rows carry the border field
         self.assertEqual({len(r.split('\t')[1]) for r in rows[18930:30132] if r.startswith('R\t')}, {1024, 1008, 880})
-        self.assertEqual({len(r.split('\t')[1]) for r in rows[30132:] if r.startswith('R\t')}, {1024, 1008, 880})   # upstream's older rows read with the later fields zero, as the host reads them
+        self.assertEqual({len(r.split('\t')[1]) for r in rows[30132:34803] if r.startswith('R\t')}, {1024, 1008, 880})   # upstream's older rows read with the later fields zero, as the host reads them
+        self.assertEqual({len(r.split('\t')[1]) for r in rows[34803:] if r.startswith('R\t')}, {1024})   # 68e2c10c3's rows all carry the border field
 
     def test_header_counts_and_source(self):
         head = [ln for ln in self.lines if ln.startswith('#')]
@@ -67,6 +69,10 @@ class Committed(unittest.TestCase):
         up2 = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))
         self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', up2), ('4671', '0', '4670', '1'))
         for word in ("cab873fa6's 4441 first, then 2c3702e91's 230", '1377 refused rows', '631 rows with a key this list already holds'): self.assertIn(word, up2)
+        up3 = next(ln for ln in head if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed import 68e2c10c3"))
+        self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', up3), ('910', '0', '910', '0'))
+        for word in ('all from 68e2c10c3', '264 rows with a key this list already holds'): self.assertIn(word, up3)
+        self.assertNotIn('refused', up3)
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
