@@ -45,7 +45,7 @@ def builds_of(g):   # {build ID: module name} of a profile's build rows (a profi
 
 class Registry(unittest.TestCase):
     def test_no_build_claimed_twice(self):
-        for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES'):
+        for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'X18_RENAME'):
             seen = {}
             for p, m in MODS.items():
                 for bid in getattr(m, kind, {}):
@@ -65,11 +65,17 @@ class Registry(unittest.TestCase):
                     self.assertTrue(callable(fn), f'{p} {kind} {bid}')
             for bid, fn in getattr(m, 'STUBS', {}).items():   # a switch page for a main's STUBS without a frame step (switches = True, patch_nso.py SW_WANT): never with a FRAME_STEP of the build
                 if hasattr(fn, 'switches'): self.assertTrue(fn.switches is True and bid not in getattr(m, 'FRAME_STEP', {}), f'{p} STUBS {bid} switches')
+            for bid, rows in getattr(m, 'X18_RENAME', {}).items():   # (start, end, 'sha256:<digest of the function's bytes>', what): patch_nso.py "x18 rename"
+                self.assertRegex(bid, r'^[0-9a-f]{32}$')
+                for start, end, digest, what in rows:
+                    self.assertTrue(isinstance(start, int) and isinstance(end, int) and 0 <= start < end and start % 4 == 0 and end % 4 == 0 and what, f'{p} X18_RENAME {bid} {start:#x}')
+                    self.assertRegex(digest, r'^sha256:[0-9a-f]{64}$', f'{p} X18_RENAME {bid} {start:#x}')
+                self.assertEqual(len({r[0] for r in rows}), len(rows), f'{p} X18_RENAME {bid}: a function twice')
             for bid, names in getattr(m, 'CAPABILITIES', {}).items():
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 self.assertEqual(len(names), len(set(names)))
                 for name in names: self.assertRegex(name, r'^[A-Z][A-Z0-9_]*$')
-            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_OBS', 'MATCH_SURVEY', 'BINDING', 'MOD_NATIVE')} - set(dir(__import__('nso_asm'))),
+            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_OBS', 'MATCH_SURVEY', 'BINDING', 'MOD_NATIVE', 'X18_RENAME')} - set(dir(__import__('nso_asm'))),
                              f'{p}: a table patch_nso.py does not read')   # MOD_NATIVE: game_mods.py reads it (a mod's records the stubs carry)
             # every patch file states each patch's binding (docs_patches.py "Binding"), and no goal is tighter than the binding now
             self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
@@ -225,7 +231,7 @@ class Registry(unittest.TestCase):
         for p, m in MODS.items():
             if p.name != 'patches.py' or not (p.parent / 'game.tsv').is_file(): continue
             own = builds_of(p.parent.name)
-            for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES'):
+            for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'X18_RENAME'):
                 for bid in getattr(m, kind, {}):
                     self.assertIn(bid, own, f'{p}: {kind} of {bid}, which is no build of profile {p.parent.name}')
                     self.assertNotEqual(own[bid], 'sdk', f'{p}: {bid} is an sdk build; its patches go in dm/tools/sdk_patches.py')

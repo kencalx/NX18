@@ -10,6 +10,7 @@
 #   ldxr* / ldxp → ldaxr* / ldaxp, stxr* / stxp → stlxr* / stlxp: every exclusive access gets acquire or release ordering (exclusive_order_sites; the games ran on the Switch's Cortex-A57 without it, Apple cores need it)
 #   the completer of Trinity's per-frame rendezvous: dmb ish between its flag store and its load of the state word (trinity_completer_sites; exactly one such function in a module, or no change)
 #   spin wait loops     → a copy whose back-edges pass a spin gate (the host yields there; a busy poll costs nothing on the Switch, see "Spin waits")
+#   X18_RENAME rows     → the function as a copy with x18 renamed to a register it never touches, behind an entry stub and the DM_X18_RENAME switch (x18_rename.py, "x18 rename")
 #   Registered cuts (CUTS of the patch files, restricted by NSO build ID, see "Registered patches"): before rewriting, the original bytes are asserted one by one and any mismatch aborts; results are listed in <name>.cuts.tsv
 #   Function-matched cuts (MATCH_CUTS of the selected game's patches.py): unknown builds only, unique complete-function and direct-callee fingerprints, then original-byte assertions
 #   Registered observation gates (OBS of the patch files, restricted by build ID; MATCH_OBS of the selected game's patches.py places them by function on other builds): one instruction at the entry is replaced with "enter the host observation callback → execute the original instruction → jump back", so diagnostics modify zero code at runtime; listed in <name>.obs.tsv
@@ -107,6 +108,8 @@ else:
 #     the original code, logged but not red (games without virtual address memory never reach it). engine_patches.py's MATCH_CUTS are engine-wide in the same way: fixes of
 #     middleware code (Unity, Unreal, ...) for every game's module that ships it, logged but not red where nothing matches
 #   CAPABILITIES = {build ID: (name,...)}: verified main-build features exposed by fixups metadata to the launcher
+#   X18_RENAME = {build ID: [(start, end, 'sha256:<digest of the function's bytes as the file has them>', what)]}: hot functions whose x18 uses run as a copy with x18 renamed to a
+#     register the function never touches, behind the DM_X18_RENAME switch (x18_rename.py, "x18 rename" below); a row that the proof refuses keeps the function's x18 blocks (a red line)
 #   BINDING = [{what, now, goal, purpose, why[, blocked or kept][, checked]}]: not read here; each patch's binding now and the loosest it could have (dm/tools/docs_patches.py "Binding", docs/agents/game-patches.md)
 SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS, keyed by module name)
 PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), f) for f in SHARED] + sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(__file__))), '../games/*/patches.py')))
@@ -118,7 +121,7 @@ patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
 def load_patches():
-    tables, where = {'CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_OBS': {}, 'MATCH_SURVEY': {}, 'SDK_MATCH_CUTS': {}, 'CAPABILITIES': {}}, {}
+    tables, where = {'CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_OBS': {}, 'MATCH_SURVEY': {}, 'SDK_MATCH_CUTS': {}, 'CAPABILITIES': {}, 'X18_RENAME': {}}, {}
     for n, path in enumerate(PATCH_FILES):
         spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         for kind, table in tables.items():
@@ -195,9 +198,9 @@ if NAME == 'main' and os.environ.get('DM_GAME'):
         assert m_, f'interval_floor must be <main build ID>:0x<offset>:<original word>: {v_!r}'
         if m_[1] == BUILD_ID: INTERVAL_FLOOR = (int(m_[2], 16), int(m_[3], 16))
 # A switch page: the frame step state page's place and layout for a main without a frame step. It holds the game switches of the build's STUBS when the stub function asks
-# for one (switches = True on it: Fire Emblem Fortune's Weave, Pokémon Pokopia, Star Fox) and the interval floor's host word (state +0xf8). The fixups table names it SWITCH_STATE_OFF,
+# for one (switches = True on it: Fire Emblem Fortune's Weave, Pokémon Pokopia, Star Fox), the interval floor's host word (state +0xf8) and the x18 rename's switch (X18_RENAME rows, +0xff0). The fixups table names it SWITCH_STATE_OFF,
 # not FPS_STATE_OFF, so the host never takes the main for one with a frame step (hle_nvn.c reads dm_fps_state for that); the loader writes its ENV rows as for a state page
-SW_WANT = NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False))
+SW_WANT = NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False) or PATCHES['X18_RENAME'].get(BUILD_ID))
 if (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT) and NAME == 'main' and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x4000 + 0x1000:
     PATCH_OFF += 0x10000
 for off, ob, nb, why in cuts:
@@ -1684,6 +1687,39 @@ for wseg in windows:
     use_area(wseg[0].address); st, lo, hi = site_window(wseg); stat('window'); put_branch(lo, st)
 for parts in retries:
     use_area(parts[0][0][0].address); st = site_retry_window(parts); stat('retry_window'); put_branch(parts[0][0][0].address, st)
+
+# ---- x18 rename (X18_RENAME of this build's patch file: Ocarina of Time v131072's zstd decoder; dm/tools/x18_rename.py) ----
+# Each row's function gets a copy in the patch area with its x18 operands re-encoded to a register it never touches (R), behind an entry stub: the switch word DM_X18_RENAME
+# (state +0xff0 of the frame step state page or the switch page, 1 by default) 0 runs the original code with its x18 blocks, anything else saves R, loads it from the thread
+# slot K18 and calls the copy, whose thunks store R back to the slot before every call and exit and load it again after every call. The proof (x18_rename.plan) is made here,
+# on the image as the cuts left it, and holds the copy's words; the function's own x18 sites get their blocks below as always (the off path runs them). Only once every other
+# rewrite is done (after the spin waits) are the stub and the copy assembled, after everything else in the patch area (so the rest of it is laid out as without them), and the
+# function's first word becomes the branch to the stub, and only if nothing else changed a word of it (a stub, a gate, a spin wait's back-edge)
+import x18_rename
+X18_ROWS = PATCHES['X18_RENAME'].get(BUILD_ID, [])
+X18_PAGE = KEY_PAGE_OFF + 0x4000 if NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT) else 0   # where FS_STATE_OFF / SW_STATE_OFF will be (below)
+X18_RANGES = sorted((r[0], r[1]) for r in X18_ROWS)
+x18_ren = []   # [(row, plan, the function's words when the proof was made)]
+def x18_refuse(row, why): print(f'[RED] {NAME}: x18 rename +{row[0]:#x}..+{row[1]:#x} ({row[3]}): refused: {why}; its x18 sites keep their blocks')
+def x18_inbound(lo, hi): return x18_rename.inbound(IMG, lo, hi, X18_RANGES)
+if X18_ROWS:
+    import loader_census, nso_match
+    x18_refs = [x for found in in_parallel(x18_inbound, [(lo, min(lo + 0x100000, e)) for s, e in CODE_RANGES for lo in range(s, e, 0x100000)]) for x in found]
+    x18_refs += x18_rename.inbound(IMG, 0, 0, X18_RANGES, extra=list(loader_census.got_values(bytes(IMG)).items()))   # pointers the relocations make
+    x18_eh, x18_module_eh = x18_rename.unwind(IMG, nso_code.fde_table(IMG))
+    x18_nothrow = x18_rename.Nothrow(IMG, function_ends.items(), x18_eh, nso_match.Image(IMG, TEXT_END)._plt_import)
+for row in X18_ROWS:
+    s_, e_, digest_, what_ = row
+    try:
+        if not X18_PAGE: raise x18_rename.Refuse('no switch page (a main without a frame step state page or a switch page)')
+        if function_ends.get(s_) != e_: raise x18_rename.Refuse(f'not the bounds of an unwind entry (the entry at +{s_:#x} ends at {function_ends.get(s_, 0):#x})')
+        if digest_ != 'sha256:' + hashlib.sha256(ORIG_TEXT[s_:e_]).hexdigest(): raise x18_rename.Refuse(f'the function\'s bytes do not match the row (SHA-256 {hashlib.sha256(ORIG_TEXT[s_:e_]).hexdigest()})')
+        p_ = x18_rename.plan(IMG, s_, e_, md=md, inbound_refs=[x for x in x18_refs if s_ < x[1] < e_], fn_starts=frozenset(function_ends),
+                             eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh), other_sites=[a for a, (k, _) in kinds.items() if s_ <= a < e_ and k != 'x18'], nothrow=x18_nothrow)
+    except x18_rename.Refuse as r_:
+        x18_refuse(row, r_); continue
+    x18_ren.append((row, p_, bytes(IMG[s_:e_])))
+
 for a in sorted(kinds):
     if a in done: continue
     use_area(a)
@@ -2233,6 +2269,32 @@ for g in spin_regions: spin_emit(g)
 if os.environ.get('DM_SPIN_LIST'):
     for T, bes, n in spin_sites: print(f'{NAME} spin wait {T:#x} ({n} instructions), back-edges ' + ' '.join(f'{b:#x}' for b in bes))
 
+# ---- x18 rename: the entry branches (see above), now that every other rewrite is done ----
+x18_installed = []
+for row, p_, before_ in x18_ren:
+    s_, e_ = row[0], row[1]
+    changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] == 'x18' and o not in done)]
+    spin_ = [g['T'] for g in spin_regions if any(s_ <= a < e_ for a in g['R'])]
+    page_ = FS_STATE_OFF or SW_STATE_OFF
+    use_area(s_); base_ = here()
+    first_ = x18_rename.relocate_entry(struct.unpack_from('<I', IMG, s_)[0], s_, base_ + 4 * (x18_rename.STUB_WORDS - 2))
+    try:
+        if changed_: raise x18_rename.Refuse(f'another rewrite changed its word at +{changed_[0]:#x} (a stub, a gate or a cut), which the copy does not have')
+        if spin_: raise x18_rename.Refuse(f'a spin wait at +{spin_[0]:#x} in it, whose copy has no spin gate')
+        if page_ != X18_PAGE: raise x18_rename.Refuse(f'the state page is at {page_:#x}, not {X18_PAGE:#x} (a frame step that wrote no site)')
+        if first_ is None: raise x18_rename.Refuse(f'its first word {struct.unpack_from("<I", IMG, s_)[0]:08x} cannot move to the off path')
+        words_, keys_, off_ = x18_rename.build(p_, base_, KEY_PAGE_OFF, KEY_INDEX['K18'], X18_PAGE)
+    except x18_rename.Refuse as r_:
+        x18_refuse(row, r_); continue
+    if not x18_installed: fs_env(x18_rename.ENV, x18_rename.STATE_WORD, 1, 1, 1)
+    words_[off_] = first_
+    at_ = len(patch)
+    for k_ in keys_: fix.append((at_ + 4 * k_, 'K18'))
+    for w in words_: emit(w)
+    put_branch(s_, base_); stat('x18_rename'); x18_installed.append((s_, e_))
+    print(f'{NAME}: x18 rename +{s_:#x}..+{e_:#x} ({row[3]}): accepted, x18 as x{p_["R"]}: {p_["sites"]} x18 sites, {p_["calls"]} calls, {p_["exits"]} exits '
+          f'({p_["spills"]} calls and exits store x{p_["R"]} to the slot), {p_["br_in"]} indirect branches stay in the copy; {x18_rename.ENV}=0 runs the x18 blocks')
+
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
 patch = patch_front
@@ -2251,7 +2313,7 @@ if FAR:   # patch area before the base: file = text + ro + data (padded to 16K) 
 else:
     open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
-    for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+    for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
     if FAR: f.write(f'# IMAGE_SIZE\t{IMAGE_SIZE:#x}\n# FILE_IMAGE_LEN\t{FILE_IMAGE_LEN:#x}\n')   # patch area before the base (negative PATCH_OFF): whole image size, length of the image part of the file
@@ -2305,6 +2367,7 @@ def changed_runs():
             words.update(w for w in range(o, min(o + 0x1000, TEXT_END), 4) if IMG[w:w + 4] != ORIG_TEXT[w:w + 4]
                          and not (w in ORDERED and struct.unpack_from('<I', IMG, w)[0] == struct.unpack_from('<I', ORIG_TEXT, w)[0] | 0x8000))   # ordering alone
     for wseg in windows: words.update(range(wseg[0].address, wseg[-1].address + 4, 4))
+    for s_, e_ in x18_installed: words.update(range(s_, e_, 4))   # its copy runs instead (x18 rename)
     for g in spin_regions:
         for a in g['R']:
             n = g['nodes'][a]; pre = n.get('pre', 0)

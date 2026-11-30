@@ -157,6 +157,18 @@ def v131072_stubs(ctx):
 STUBS = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': v131072_stubs}   # v131072 main
 
 
+# x18 rename (patch_nso.py "x18 rename", dm/tools/x18_rename.py; NX18-X2.0 recomp-feasibility-2026-11-29.md): these functions run as a copy with x18 renamed to a register they never
+# touch, instead of a patch block per x18 use; DM_X18_RENAME=0 runs their x18 blocks. The rewrite log names the register and the proof (or the reason it refused).
+# main+0xf02e0 is the zstd 1.3.x sequence decoder of the loading and decompression threads (ARes Loading, ParallelDecompThread): 12 x18 sites, the table entry it loads for
+# every sequence, as x29 (it uses x19..x28 and never x29); renamed in place on the Mac it made the game's whole zstd decoder 1.45x faster, every output byte the same.
+# main+0x370a5a0 is the hot loop of aal::LowPrioWorkerThread (2.7% of guest CPU in the Mac profile, about half of it in x18 blocks): 84 x18 sites, as x20.
+# Not listed: main+0x690e80 (ModuleSystemWorker / BaseProcExecutor) uses x19..x29, so no register is free
+X18_RENAME = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': [   # v131072 main
+    (0xf02e0, 0xf0844, 'sha256:52dbb652fcd0a4a77e42dd215335a6d001ec2e6732f51b324738f5bfefe75632', 'zstd sequence decode'),
+    (0x370a5a0, 0x370af28, 'sha256:44b09269f74a2c95b92f6a93debe7dd44a1da870af8a418c2a147f132785209c', 'aal::LowPrioWorkerThread loop'),
+]}
+
+
 BINDING = [
     {'what': 'frame ratio from the host\'s step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own frame-ratio division, found by its function's fingerprint on any build that keeps the function",
@@ -168,6 +180,10 @@ BINDING = [
      'why': "the game's present function at a fixed site in the v131072 main (Zelda Ghidra study 2026-11-28, E9); a fingerprint of the present function would carry it to another build",
      'kept': 'an experiment on a build that may not be updated (v131072), six words asserted around the site; convert if it is ever turned on by default',
      'checked': 'v131072 main: the gate load, the poll loop, the SleepThread call and the free x16 / x17 read by disassembly of main.elf (radare2, 2026-11-28); the rewrite of the real main writes the site'},
+    {'what': 'x18 renamed to a free register in the zstd sequence decoder and the audio worker loop (DM_X18_RENAME, on by default)', 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "two functions of the v131072 main by offset and SHA-256; the rewriter proves each one (a free register, no reference into it, every call and exit) on the bytes it rewrites",
+     'kept': 'a build that may not be updated (v131072); a function fingerprint (as MATCH_CUTS has) would carry the rows to another build',
+     'checked': 'v131072 main: the rewrite of the real main accepts both, the proof refuses main+0x690e80 (no free register); the copy of main+0xf02e0 run in place on 3,000 of the game\'s .zs files with the same output and x18 slot as the base rewrite; the 12 re-encoded words of main+0xf02e0 equal the feasibility test\'s, which llvm-objdump checked (2026-11-29)'},
     {'what': 'dynamic resolution: full size, or a climb on the load measured at each level under the host\'s GPU headroom floor', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the game's own dynamic-resolution level function and update, found by their functions' fingerprints on any build that keeps both; switchable (DM_DYNAMIC_RESOLUTION)",
      'checked': 'v131072 main: one function with each fingerprint (the level function a leaf, x2..x11 / x16 / x17 / s0..s2 free), its callers, the update and the controller fields read by disassembly, the fields read in play (2026-11-08); the climb run natively against a model of the update and in play to full size (2026-11-09); the floor clamp run natively on a Mac (dm/gfx/tests t_drs_gpu, 2026-11-21)'},
