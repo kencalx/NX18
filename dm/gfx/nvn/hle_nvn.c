@@ -5591,6 +5591,27 @@ static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t of
 }
 NVN_NOPROTO(nvnCommandBufferPushGraphicsConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 0, w, off, n, data); }
 NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 1, w, off, n, data); }
+// The Deferred variants: the same arguments, data a pointer the driver reads only when it executes the command. NVN2's driver puts a token {block, offset, size, pointer} in the
+// command buffer's control memory and reads the bytes when the queue processes the command buffer, at submit, then sends them as the immediate call does (upstream S2Arm's notes
+// from Fire Emblem: Fortune's Weave's SDK 22, sdk+0x673810 / +0x673cc0 record, +0x6738a0 reads; the immediate call's arguments in the same order). The pointer is host memory as
+// every other address here, so the record keeps it and the queue reads it at submit, on the submitting thread (nvn_queue.inc nq_push_ptr, which turns it into OP_PUSH_CONST): a game
+// may record the command once and write the bytes before each submit, and write the next submit's right after this one. A GPU write earlier in the same submission is not seen, as on the console, where the bytes are read before the GPU runs the commands. The driver sends nothing for
+// fewer than 4 bytes; here a block past the host's, a size outside 4 to DMSH_PUSH_SIZE, a range past its block or a null pointer is one red line for each call, and no record
+static int g_push_ptr_red[2], g_push_ptr_seen[2];   // graphics, compute: refusals and calls, each logged once (t_push_deferred counts them)
+static void push_const_ptr(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
+    const char *name = compute ? "nvnCommandBufferPushComputeConstantsDeferred" : "nvnCommandBufferPushGraphicsConstantsDeferred";
+    const uint64_t blocks = compute ? 2 : DMSH_PUSH_BLOCKS;
+    if (w >= blocks || n < 4 || n > DMSH_PUSH_SIZE || off > DMSH_PUSH_SIZE - n || !data) {
+        if (!g_push_ptr_red[compute]++) LOG("[RED] %s(block %llu, offset %#llx, size %#llx, %p): outside the host's push constant blocks (%llu blocks of %#x bytes, 4 bytes at least), dropped",
+            name, (unsigned long long)w, (unsigned long long)off, (unsigned long long)n, data, (unsigned long long)blocks, DMSH_PUSH_SIZE);
+        return;
+    }
+    if (!g_push_ptr_seen[compute]++) LOG("%s: first call: block %llu, offset %#llx, size %#llx, bytes read at submit from %p", name, (unsigned long long)w, (unsigned long long)off, (unsigned long long)n, data);
+    p_push_const_ptr *r = REC(c, OP_PUSH_CONST_PTR, p_push_const_ptr);
+    r->compute = (uint16_t)compute; r->offset = (uint16_t)(w * DMSH_PUSH_SIZE + off); r->size = (uint32_t)n; r->src = (uint64_t)(uintptr_t)data;
+}
+NVN_NOPROTO(nvnCommandBufferPushGraphicsConstantsDeferred, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const_ptr(c, 0, w, off, n, data); }
+NVN_NOPROTO(nvnCommandBufferPushComputeConstantsDeferred, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const_ptr(c, 1, w, off, n, data); }
 // NVN2 command buffer modes Donkey Kong Bananza sets on every command buffer it begins: they tune how the GPU's front end runs the commands (whether compute may overlap the next
 // work, how geometry is processed, how commands are recorded), not what they produce. The host records and replays every command in order on Metal, so none changes its result.
 // Logged once each with the first value; open: what the values select on the console

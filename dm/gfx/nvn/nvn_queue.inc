@@ -628,8 +628,21 @@ static void nq_end(nq_job *j) { if(j->last && j->last->kind==NQ_COMMANDS && !j->
 // keeps every signal it records. Each node is a Metal command buffer of its own, so a cut ends the open render pass: BioShock Infinite signals an event per occlusion query, and a cut
 // at each took its title screen from 88 to 189 passes a frame and from 734 MB to 2.58 GB of attachment loads (issue #2112); NieR:Automata's heavy scenes made about 850 Metal submissions
 // a frame. A second signal of a word already in the node still cuts it (nq_signal_on)
+// Push*ConstantsDeferred (OP_PUSH_CONST_PTR, hle_nvn.c push_const_ptr): NVN2's driver reads the bytes when the queue processes the command buffer at submit, so they are read here, on
+// the submitting thread, and go into the job as the immediate push they stand for (OP_PUSH_CONST, the bytes inline). Read at replay instead, they raced the game: the replay runs later
+// on its own thread, and a game writing the next submit's bytes right after this submit had them drawn by this one. A record outside the host's blocks is dropped (the recorder refuses those)
+static void nq_push_ptr(nq_job *j,const uint8_t *a,op_hdr h) {
+    p_push_const_ptr r; if(h.size<8+sizeof r) return; memcpy(&r,a,sizeof r);
+    if(!r.src || r.size<4 || r.size>DMSH_PUSH_SIZE || (uint32_t)r.offset+r.size>DMSH_PUSH_BLOCKS*DMSH_PUSH_SIZE) return;
+    _Alignas(8) uint8_t rec[8+sizeof(p_push_const)+DMSH_PUSH_SIZE+8]={0}; uint32_t sz=(uint32_t)((8+sizeof(p_push_const)+r.size+7)&~(size_t)7);
+    op_hdr o={OP_PUSH_CONST,sz}; p_push_const pc={.compute=r.compute,.offset=r.offset,.size=r.size}; memcpy(rec,&o,8); memcpy(rec+8,&pc,sizeof pc);
+    memcpy(rec+8+sizeof pc,(const void *)(uintptr_t)r.src,r.size);
+    nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) { n=nq_append(j,NQ_COMMANDS); nq_spare_take(n); }
+    nq_bytes(n,rec,sz);
+}
 static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
     const uint8_t *a=p+8;
+    if(h.op==OP_PUSH_CONST_PTR) { nq_push_ptr(j,a,h); return; }
     if(h.op==OP_END || h.op==OP_JUMP || h.op==OP_CALL) die("NVN command list: a %s record inside a recording's piece at %p",h.op==OP_END?"END":h.op==OP_JUMP?"JUMP":"CALL",(const void *)p);
     if(h.op==OP_WAIT_EVENT || h.op==OP_WAIT_SYNC || h.op==OP_FENCE_SYNC) {
         nq_end(j); nq_node *n=nq_append(j,h.op==OP_WAIT_EVENT?NQ_EVENT:h.op==OP_WAIT_SYNC?NQ_SYNC:NQ_FENCE);
@@ -654,11 +667,11 @@ static void nq_record(nq_job *j,const uint8_t *p,op_hdr h) {
 // records is expanded straight into the node, not into a buffer on the stack and then record by record. A plain record is one whose cap_rec_fields walk names no object the queue
 // snapshots (CAP_K_PROG / CAP_K_TEX: nq_snapshot_object) and that neither cuts the job (waits, fences, signals: nq_signals_in_node stays on that path) nor is refused there (END, JUMP,
 // CALL; OP_MULTI_DRAW's and OP_BIND_VBUF's fields are checked there: the recorder never makes a bad one, and a recorded-over piece's still dies as before). The list is NX 18's own op list (upstream's 65-op mask has five ops NX 18 lacks and orders OP_DEPTH_BOUNDS last); t_nvn walks every op
-// through cap_rec_fields to check it. =0: every record through nq_record, as before
-_Static_assert(OP_COUNT_ == 60 && OP_COUNT_ <= 64, "nvn_queue.inc: a record op was added or removed: decide whether NQ_SPECIAL takes it");
+// through cap_rec_fields to check it. OP_PUSH_CONST_PTR is special: its bytes are read at submit (nq_push_ptr). =0: every record through nq_record, as before
+_Static_assert(OP_COUNT_ == 61 && OP_COUNT_ <= 64, "nvn_queue.inc: a record op was added or removed: decide whether NQ_SPECIAL takes it");
 #define NQ_SPECIAL ((1ull << OP_END) | (1ull << OP_JUMP) | (1ull << OP_CALL) | (1ull << OP_WAIT_EVENT) | (1ull << OP_WAIT_SYNC) | (1ull << OP_FENCE_SYNC) | (1ull << OP_SIGNAL_EVENT) | \
                     (1ull << OP_SET_RT) | (1ull << OP_BIND_PROGRAM) | (1ull << OP_COPY_B2T) | (1ull << OP_COPY_T2B) | (1ull << OP_COPY_T2T) | (1ull << OP_CLEAR_TEX) | (1ull << OP_DLSS) | \
-                    (1ull << OP_MULTI_DRAW) | (1ull << OP_BIND_VBUF))
+                    (1ull << OP_MULTI_DRAW) | (1ull << OP_BIND_VBUF) | (1ull << OP_PUSH_CONST_PTR))
 static inline int nq_plain_op(uint32_t op) { return op < OP_COUNT_ && !(NQ_SPECIAL >> op & 1); }   // a compact record's op has its arguments above bit 8: never plain
 static int nq_bulk=-1;   // a unit test may set it directly
 static int nq_bulk_on(void) { if(nq_bulk<0) { const char *e=getenv("DM_NVN_NQ_BULK"); nq_bulk=!(e && !strcmp(e,"0")); if(!nq_bulk) LOG("DM_NVN_NQ_BULK=0: every NVN record is copied into the queue one by one, as before"); } return nq_bulk; }

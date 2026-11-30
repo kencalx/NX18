@@ -1583,6 +1583,14 @@ check_t_depth_bounds: t_depth_bounds
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./$<
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./$<
 
+# NVN2 push constants, immediate and Deferred (t_push_deferred.m): the bytes each draw reads from c[24], the Deferred pointer read at replay, refusals, dedup, on and off the encode thread
+t_push_deferred: t_push_deferred.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_push_deferred.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_push_deferred
+check_t_push_deferred: t_push_deferred
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./$<
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./$<
+
 t_render_enable_queue: t_render_enable_queue.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_render_enable_queue.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 .PHONY: check_t_render_enable_queue

@@ -519,7 +519,7 @@ void mtl_pf_scope(int on) { if (!pf_on()) return; t_sop = -1; if (on) { t_pf_las
 // end are not counted (the commands they lead to are), nor the time a game submit took the lock between two commands (nq_sub_yield)
 enum { SOP_N = 64, SOP_NS = 200000 };
 static _Atomic uint64_t g_sop_ns[SOP_N], g_sop_n[SOP_N];
-static const char *const k_sop_name[] = {"end", "jump", "begin", "call", "signal_event", "report_counter", "copy_b2b", "update_ub", "set_rt", "clear_color", "clear_ds", "viewports", "scissor", "depth_range", "bind_program", "bind_state", "bind_vattr", "bind_vstream", "bind_vbuf", "bind_ubo", "bind_ssbo", "bind_tex", "bind_samp", "stencil", "poly_offset", "draw", "draw_idx", "dispatch", "barrier", "set_tex_pool", "set_samp_pool", "copy_b2t", "copy_stride", "blend_color", "copy_t2b", "bind_img", "copy_t2t", "reset_counter", "clear_tex", "clear_buf", "depth_clamp", "render_cond", "fence_sync", "tf_bind", "tf_state", "rast_discard", "vp_swizzle", "bind_tex1", "prim_restart", "bind_ubo_small", "bind_vbuf1", "draw_tex", "alpha_ref", "push_const", "dlss", "multi_draw", "wait_event", "wait_sync", "depth_bounds"};
+static const char *const k_sop_name[] = {"end", "jump", "begin", "call", "signal_event", "report_counter", "copy_b2b", "update_ub", "set_rt", "clear_color", "clear_ds", "viewports", "scissor", "depth_range", "bind_program", "bind_state", "bind_vattr", "bind_vstream", "bind_vbuf", "bind_ubo", "bind_ssbo", "bind_tex", "bind_samp", "stencil", "poly_offset", "draw", "draw_idx", "dispatch", "barrier", "set_tex_pool", "set_samp_pool", "copy_b2t", "copy_stride", "blend_color", "copy_t2b", "bind_img", "copy_t2t", "reset_counter", "clear_tex", "clear_buf", "depth_clamp", "render_cond", "fence_sync", "tf_bind", "tf_state", "rast_discard", "vp_swizzle", "bind_tex1", "prim_restart", "bind_ubo_small", "bind_vbuf1", "draw_tex", "alpha_ref", "push_const", "dlss", "multi_draw", "wait_event", "wait_sync", "depth_bounds", "line_width", "push_const_ptr"};
 static inline void sop_tick(uint32_t op) {   // the replay thread, at each command while a scope is tracked
     pfm(PFM_CMD);   // the 'other' page-ins so far go to the last command's step
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -21737,6 +21737,7 @@ static int ls_dead_scan(uint64_t ser, int has_v, const view_t *v, uint64_t mem, 
             case OP_COPY_B2B: { uint64_t s_, d, nb; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&nb, (const uint8_t *)a + 16, 8);
                 if (ls_range_hits(s_, nb, mem, msize) || ls_range_hits(d, nb, mem, msize)) return 0; break; }
             case OP_CLEAR_BUF: { const p_clear_buf *cb = a; if (ls_range_hits(cb->addr, cb->size, mem, msize)) return 0; break; }
+            case OP_PUSH_CONST_PTR: { const p_push_const_ptr *pc = a; if (ls_range_hits(pc->src, pc->size, mem, msize)) return 0; break; }   // reads the memory at replay
             case OP_BEGIN: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
             case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL:
             case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST:
@@ -21785,6 +21786,14 @@ static void sd_finish(void) {
     g_nsd = 0;
 }
 int nvn_dpool_base(const void *pool, int tex);   // hle_nvn.c: where a descriptor pool's IDs start in the host table
+// NVN2 push constants into the graphics (0) or compute (1) group's c[24] at byte offset (OP_PUSH_CONST, OP_PUSH_CONST_PTR). The same bytes as held already: no copy and no
+// argument re-encode (upstream S2Arm 5442e030f; NVN2 games set them again before many draws). DM_NVN_PUSH_DEDUP=0: copied and the group's stages re-encoded, as before
+static void push_put(int compute, uint32_t offset, const void *src, uint32_t size) {
+    uint8_t *dst = S.push[compute] + offset;
+    if (g_push_dedup && !memcmp(dst, src, size)) return;
+    memcpy(dst, src, size);
+    for (int st = 0; st < 6; st++) if ((st == 5) == (compute != 0)) args_dirty_w(st, AW_PUSH);
+}
 static int state_op(uint32_t op, const void *a) {
     switch (op) {
         case OP_SCISSOR: R.sc = *(const p_scissor *)a; R.has_sc = 1; break;
@@ -21852,11 +21861,12 @@ static int state_op(uint32_t op, const void *a) {
         case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; memcpy(S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
         case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;
         case OP_ALPHA_REF: S.alpha_ref = ((const p_alpha_ref *)a)->ref; break;   // data for at_bind, not part of the pipeline
-        case OP_PUSH_CONST: { const p_push_const *b = a; uint8_t *dst = S.push[b->compute ? 1 : 0] + b->offset;
-            // The same bytes as held already: no copy and no argument re-encode (upstream S2Arm 5442e030f; NVN2 games set them again before many draws). DM_NVN_PUSH_DEDUP=0: as before
-            if (g_push_dedup && !memcmp(dst, b->data, b->size)) break;
-            memcpy(dst, b->data, b->size);
-            for (int st = 0; st < 6; st++) if ((st == 5) == (b->compute != 0)) args_dirty_w(st, AW_PUSH); break; }
+        case OP_PUSH_CONST: { const p_push_const *b = a; push_put(b->compute != 0, b->offset, b->data, b->size); break; }
+        // Push*ConstantsDeferred: the queue reads the bytes at submit and passes them on as OP_PUSH_CONST (nvn_queue.inc nq_push_ptr), so this record reaches the replay only from a
+        // capture or a test: the bytes read from its pointer now. The recorder checked the range; a record that fails it here changes nothing
+        case OP_PUSH_CONST_PTR: { const p_push_const_ptr *b = a;
+            if (b->src && b->size >= 4 && b->size <= DMSH_PUSH_SIZE && (uint32_t)b->offset + b->size <= sizeof S.push[0]) push_put(b->compute != 0, b->offset, (const void *)(uintptr_t)b->src, b->size);
+            break; }
         case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
         case OP_TF_BIND: { const p_tf_bind *b = a; if (b->index >= 0 && b->index < 4) S.tf[b->index] = *b; break; }
         case OP_TF_STATE: { const p_tf_state *b = a; S.tf_on = b->what == 0 || b->what == 3; break; }
@@ -22143,7 +22153,7 @@ static int sm_scan(const uint8_t *p, const p_set_rt *rt, int cur, int *lo, int *
             case OP_UPDATE_UB: if (!ubd_on()) return n; break;
             case OP_DRAW: case OP_DRAW_IDX: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
             case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET:
-            case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_COPY_STRIDE: break;
+            case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_COPY_STRIDE: break;
             default: return n;
         }
         p += h.size;
@@ -22246,7 +22256,7 @@ static const uint8_t *rg_plan(const uint8_t *p, NvProg *pr) {
             case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
             case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SAMP: case OP_STENCIL: case OP_POLY_OFFSET:
             case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: break;
-            default: ok = 0;
+            default: ok = 0;   // OP_PUSH_CONST_PTR among them: bytes read at replay, as deferred texture binds above
         }
         if (!ok || ncur >= RG_OPS) { end = p; break; }
         cur_op[ncur] = p; cur_sig[ncur] = rg_op_sig(h.op, a); ncur++;
@@ -24465,7 +24475,7 @@ static int lc_keeps(uint32_t op) {
         case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DRAW: case OP_DRAW_IDX: case OP_BEGIN: case OP_JUMP: case OP_CALL:
         case OP_SCISSOR: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
         case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL:
-        case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE:
+        case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: case OP_COPY_STRIDE:
         case OP_TF_BIND: case OP_TF_STATE: case OP_RAST_DISCARD: case OP_PRIM_RESTART: case OP_BARRIER: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_RENDER_COND:
         case OP_UPDATE_UB: case OP_COPY_B2B: case OP_CLEAR_BUF: return 1;
         default: return 0;
@@ -24588,7 +24598,7 @@ static int csh_dispatch_ahead(void) {
             case OP_DRAW: case OP_DRAW_IDX:
             case OP_ALPHA_REF: case OP_BIND_IMG: case OP_BIND_PROGRAM: case OP_BIND_SAMP: case OP_BIND_SSBO: case OP_BIND_STATE: case OP_BIND_TEX: case OP_BIND_TEX1:
             case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_VATTR: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_VSTREAM: case OP_BLEND_COLOR: case OP_COPY_STRIDE:
-            case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_DEPTH_RANGE: case OP_POLY_OFFSET: case OP_PRIM_RESTART: case OP_PUSH_CONST: case OP_RAST_DISCARD: case OP_SCISSOR: case OP_SET_SAMP_POOL:
+            case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_DEPTH_RANGE: case OP_POLY_OFFSET: case OP_PRIM_RESTART: case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: case OP_RAST_DISCARD: case OP_SCISSOR: case OP_SET_SAMP_POOL:
             case OP_SET_TEX_POOL: case OP_STENCIL: case OP_TF_BIND: case OP_VIEWPORTS: case OP_VP_SWIZZLE:
                 continue;
             default: g_csh_why = hq.op; return 0;   // OP_TF_STATE and everything state_op does not take stop the full scan too
@@ -27284,7 +27294,7 @@ void mtl_exec(const uint8_t *p) {
                 break; }
             case OP_SCISSOR: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
             case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL:
-            case OP_POLY_OFFSET: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE:
+            case OP_POLY_OFFSET: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: case OP_COPY_STRIDE:
                 state_op(h.op, a); break;
             // PASSDUMP O lines: the viewports the game sets, with the pass they fall in (one set before its pass opens takes that pass's number, as the P lines do). The D line
             // prints the one a draw used, so a viewport the pass set is told from one carried over. Printed here, not in state_op: look-ahead scans replay state_op too

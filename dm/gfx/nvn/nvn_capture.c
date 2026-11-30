@@ -36,13 +36,17 @@ CAP_OFF(p_multi_draw, stride, 24); CAP_OFF(p_multi_draw, max, 32); CAP_OFF(p_mul
 _Static_assert(OP_MULTI_DRAW == 55, "keep existing capture op numbers stable");
 _Static_assert(OP_DEPTH_BOUNDS == 58 && sizeof(p_depth_bounds) == 12, "keep existing capture op numbers stable");
 _Static_assert(OP_LINE_WIDTH == 59 && sizeof(p_line_width) == 4, "keep existing capture op numbers stable");
-_Static_assert(OP_COUNT_ == 60, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
+CAP_SIZE(p_push_const_ptr, 16); CAP_OFF(p_push_const_ptr, size, 4); CAP_OFF(p_push_const_ptr, src, 8);
+_Static_assert(OP_PUSH_CONST_PTR == 60, "keep existing capture op numbers stable");
+_Static_assert(OP_COUNT_ == 61, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
 
 #define MULTI_DRAW_LAYOUT "op 55 p_multi_draw 48 ind 0 cnt 8 ibuf 16 stride 24 max 32 prim 36 itype 40\n"
 // SetDepthBounds became a record (OP_DEPTH_BOUNDS, no pointers): a capture holding one needs a replay that knows it, and older captures have none
 #define DEPTH_BOUNDS_LAYOUT "op 58 p_depth_bounds 12\n"
 // SetLineWidth became a record (OP_LINE_WIDTH, no pointers; upstream 7eaf79116): appended last, so earlier captures keep their layout
 #define LINE_WIDTH_LAYOUT "op 59 p_line_width 4\n"
+// Push*ConstantsDeferred became a record (OP_PUSH_CONST_PTR): the game's pointer, read at replay, is captured as a read range of size bytes; appended last
+#define PUSH_CONST_PTR_LAYOUT "op 60 p_push_const_ptr 16 size 4 src 8\n"
 // Copy strides travel after a copy's texture snapshot (p_copy_strides) instead of as OP_COPY_STRIDE records; the replay still takes OP_COPY_STRIDE from older captures
 #define COPY_STRIDES_LAYOUT "p_copy_strides 16 at 192\n"
 _Static_assert(sizeof(p_copy_strides) == 16 && COPY_STRIDES_OFF == 192, "nvn_capture.c: p_copy_strides moved: update COPY_STRIDES_LAYOUT");
@@ -55,15 +59,15 @@ const char *cap_layout(void) {
            "p_bind_handles 280 src 16\np_bind_tex1 24 nobase 0x100 short 16\np_bind_state short\np_draw 48 ind 24 mdi_cnt 32\np_draw_idx 56 ibuf 24 ind 32 mdi_cnt 40\np_dispatch 32 ind 24\np_set_pool 8\n"
            "p_copy_b2t 64 src 0 tex 8\np_copy_t2t 104 src 0 dst 8\np_clear_tex 72 tex 0\np_clear_buf 24 addr 0\np_tf_bind 24 addr 8\np_tf_state 16 ctl 8\np_render_cond 16 addr 8\n"
            "signal_event 16 val 0\nreport_counter 16 addr 8\ncopy_b2b 24 src 0 dst 8\nupdate_ub dst 0\nfence_sync 8 sync 0\njump 8\ncall 8\n"
-           MULTI_DRAW_LAYOUT COPY_STRIDES_LAYOUT DEPTH_BOUNDS_LAYOUT VIEWPORT_ORIGIN_LAYOUT LINE_WIDTH_LAYOUT;
+           MULTI_DRAW_LAYOUT COPY_STRIDES_LAYOUT DEPTH_BOUNDS_LAYOUT VIEWPORT_ORIGIN_LAYOUT LINE_WIDTH_LAYOUT PUSH_CONST_PTR_LAYOUT;
 }
 
 int cap_layout_matches(const char *layout, size_t n) {
-    // Each addition is appended. Captures with an earlier complete layout (before the line width opcode, before recorded viewport origins, before the depth bounds opcode, before the copy strides' tail, before the multi-draw opcode) still use the same op numbers and payloads.
+    // Each addition is appended. Captures with an earlier complete layout (before the deferred push constant opcode, before the line width opcode, before recorded viewport origins, before the depth bounds opcode, before the copy strides' tail, before the multi-draw opcode) still use the same op numbers and payloads.
     const char *current = cap_layout();
     // Before recorded viewport origins the payloads are the same; the zero-filled origin slot keeps the former device-origin interpretation
-    size_t full = strlen(current), no_lwidth = full - (sizeof LINE_WIDTH_LAYOUT - 1), no_origin = no_lwidth - (sizeof VIEWPORT_ORIGIN_LAYOUT - 1), no_dbnd = no_origin - (sizeof DEPTH_BOUNDS_LAYOUT - 1), no_strides = no_dbnd - (sizeof COPY_STRIDES_LAYOUT - 1), no_multi = no_strides - (sizeof MULTI_DRAW_LAYOUT - 1);
-    return (n == full || n == no_lwidth || n == no_origin || n == no_dbnd || n == no_strides || n == no_multi) && !memcmp(layout, current, n);
+    size_t full = strlen(current), no_pptr = full - (sizeof PUSH_CONST_PTR_LAYOUT - 1), no_lwidth = no_pptr - (sizeof LINE_WIDTH_LAYOUT - 1), no_origin = no_lwidth - (sizeof VIEWPORT_ORIGIN_LAYOUT - 1), no_dbnd = no_origin - (sizeof DEPTH_BOUNDS_LAYOUT - 1), no_strides = no_dbnd - (sizeof COPY_STRIDES_LAYOUT - 1), no_multi = no_strides - (sizeof MULTI_DRAW_LAYOUT - 1);
+    return (n == full || n == no_pptr || n == no_lwidth || n == no_origin || n == no_dbnd || n == no_strides || n == no_multi) && !memcmp(layout, current, n);
 }
 
 const char *cap_record_unsupported(uint32_t op) {
@@ -111,6 +115,7 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
         case OP_REPORT_COUNTER: return HAS(8) && ops->addr(ctx, F(8), 16, 1);  // type, address of the 16-byte report
         case OP_COPY_B2B: { if (!HAS(16)) return 0; uint64_t n = u64_at(payload + 16); return ops->addr(ctx, F(0), n, 0) & ops->addr(ctx, F(8), n, 1); }
         case OP_UPDATE_UB: { if (!HAS(8)) return 0; return ops->addr(ctx, F(0), u64_at(payload + 8), 1); }   // dst, n, inline data
+        case OP_PUSH_CONST_PTR: return HAS(8) && ops->addr(ctx, F(8), (uint32_t)i32_at(payload + 4), 0);   // compute, offset, size; the bytes' address, read at replay
         case OP_FENCE_SYNC: case OP_WAIT_SYNC: return HAS(0) && ops->obj(ctx, CAP_K_SYNC, F(0), payload, (uint32_t)plen);
         case OP_SET_RT: {
             int32_t n = HAS(0) ? i32_at(payload) : -1; if (n < 0 || n > 8 || !HAS(offsetof(p_set_rt, depth))) return 0;
