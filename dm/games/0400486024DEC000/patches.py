@@ -161,11 +161,11 @@ STUBS = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': v131072_stubs}   # v131072 main
 # touch, instead of a patch block per x18 use; DM_X18_RENAME=0 runs their x18 blocks. The rewrite log names the register and the proof (or the reason it refused).
 # main+0xf02e0 is the zstd 1.3.x sequence decoder of the loading and decompression threads (ARes Loading, ParallelDecompThread): 12 x18 sites, the table entry it loads for
 # every sequence, as x29 (it uses x19..x28 and never x29); renamed in place on the Mac it made the game's whole zstd decoder 1.45x faster, every output byte the same.
-# main+0x370a5a0 is the hot loop of aal::LowPrioWorkerThread (2.7% of guest CPU in the Mac profile, about half of it in x18 blocks): 84 x18 sites, as x20.
+# main+0x370a5a0 (aal::LowPrioWorkerThread's loop, 84 x18 sites, as x20) is held out: on a quiet Mac its thread used ~20x less CPU renamed than with its x18 blocks, more than
+# the blocks cost, so the copy may do less work than the original; it comes back only after a differential test of the loop in place (2026-11-29).
 # Not listed: main+0x690e80 (ModuleSystemWorker / BaseProcExecutor) uses x19..x29, so no register is free
 X18_RENAME = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': [   # v131072 main
     (0xf02e0, 0xf0844, 'sha256:52dbb652fcd0a4a77e42dd215335a6d001ec2e6732f51b324738f5bfefe75632', 'zstd sequence decode'),
-    (0x370a5a0, 0x370af28, 'sha256:44b09269f74a2c95b92f6a93debe7dd44a1da870af8a418c2a147f132785209c', 'aal::LowPrioWorkerThread loop'),
 ]}
 
 
@@ -180,8 +180,8 @@ BINDING = [
      'why': "the game's present function at a fixed site in the v131072 main (Zelda Ghidra study 2026-11-28, E9); a fingerprint of the present function would carry it to another build",
      'kept': 'an experiment on a build that may not be updated (v131072), six words asserted around the site; convert if it is ever turned on by default',
      'checked': 'v131072 main: the gate load, the poll loop, the SleepThread call and the free x16 / x17 read by disassembly of main.elf (radare2, 2026-11-28); the rewrite of the real main writes the site'},
-    {'what': 'x18 renamed to a free register in the zstd sequence decoder and the audio worker loop (DM_X18_RENAME, on by default)', 'now': 'build', 'goal': 'game', 'purpose': 'power',
-     'why': "two functions of the v131072 main by offset and SHA-256; the rewriter proves each one (a free register, no reference into it, every call and exit) on the bytes it rewrites",
+    {'what': 'x18 renamed to a free register in the zstd sequence decoder (DM_X18_RENAME, on by default)', 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "one function of the v131072 main by offset and SHA-256; the rewriter proves each one (a free register, no reference into it, every call and exit) on the bytes it rewrites",
      'kept': 'a build that may not be updated (v131072); a function fingerprint (as MATCH_CUTS has) would carry the rows to another build',
      'checked': 'v131072 main: the rewrite of the real main accepts both, the proof refuses main+0x690e80 (no free register); the copy of main+0xf02e0 run in place on 3,000 of the game\'s .zs files with the same output and x18 slot as the base rewrite; the 12 re-encoded words of main+0xf02e0 equal the feasibility test\'s, which llvm-objdump checked (2026-11-29)'},
     {'what': 'dynamic resolution: full size, or a climb on the load measured at each level under the host\'s GPU headroom floor', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
