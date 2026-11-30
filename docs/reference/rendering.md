@@ -83,6 +83,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`); the Vulkan and OpenGL layers were 
 - **Phone check:** an Ocarina of Time or Mario Kart World log against `DM_NVN_VC_WAYS=0`: views made against reused, the evictions, the replay time per frame and the memory footprint.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) and [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) (the phone logs' counts); upstream NXNative `7ba14f791` (textures with more than 8 views at once).
 
+### Texture views made again: finalized textures kept no view
+
+- **Symptom:** with no view evicted (`0 live ones evicted from a full set`), a Time Profiler trace of the replay thread still shows `newTextureViewWithPixelFormat` from `tex_by_id_ptr_` under `pool_walk` / `pool_entry`: Ocarina of Time on an M4 Max, 2.8 s of the replay thread's 26 s in 60 s, about 35,000 views a second, most of them never counted as made (the cache refused them).
+- **Cause:** the game keeps texture IDs whose texture it finalized. The pool walk resolves them each submission through the finalized-texture table (`g_ghost`), and their per-ID views retire with the submission (`treg_finish_submission`). The view cache kept live textures only, since nothing would have dropped a finalized texture's set, so each submission made those views again.
+- **Fix:** in `nvn_mtl.m` (`vc_set_for`, `DM_NVN_VC_GHOST`, on by default; `=0` keeps live textures only, as before), for every game: a finalized texture the ghost table holds gets a set too; its eviction from the table (`ghost_evict`, under `g_smu`) lists the serial, and the submission's end drops its set under `g_rmu` (`vc_ghost_drain`), the order the two locks are taken in. A hit is checked against the current base texture as before, so a serial put again since only misses. The memory report's view line counts the sets made for finalized textures.
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_vc_ways`: a finalized texture's views found again with the same base and not with another, its set kept until the submission's end after the eviction and gone then; a finalized texture the table does not hold keeps none; negative control at `DM_NVN_VC_GHOST=0`: no set, and an eviction lists nothing.
+- **Measured:** Ocarina of Time `field-run` on an M4 Max, alternated 3 runs each in one binary: replay thread 8.37 to 7.68 ms a frame (-8.2%), its instructions 73.8 to 61.3 M (-16.9%), process CPU 32.2 to 30.8 ms a frame (-4.1%); views made 4.9 million in a run before (4.7 million of them never cached), about 200,000 after, with 5.8 million reused; footprint unchanged (12.3-12.4 GB). Not yet measured on the iPhone.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (2026-11-30).
+
 ### Compatible views for a mismatched declared texture type
 
 - **Symptom:** daylight scenes washed out to white (every read of a texture returned one fixed value); `texture type mismatch` red lines, among them `declares slot … as Metal type 6, texture ID … is type 5` (a cube in a cube array slot).

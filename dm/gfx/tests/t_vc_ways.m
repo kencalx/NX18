@@ -1,7 +1,8 @@
 // The texture view cache's ways (nvn_mtl.m vc_put / vc_get, DM_NVN_VC_WAYS; adapted from upstream NXNative 7ba14f791's growing sets and S2Arm 1c61e3e2e's empty way first).
 // A texture's set grows from 8 ways to 64 as it takes more distinct views, all of them found again; only a full set of 64 evicts, in turn. A way emptied for a replaced base
 // texture is filled first: a full 8-way set keeps its 7 live views. Negative control: DM_NVN_VC_WAYS=0 (8 ways in turn, as before) evicts a live view in the same sequence,
-// and a 9th view evicts the first. The set's grown arrays go with it (mtl_vc_drop)
+// and a 9th view evicts the first. The set's grown arrays go with it (mtl_vc_drop). A finalized texture the ghost table holds keeps its views too (DM_NVN_VC_GHOST): found again
+// with the same base texture, not with another, and gone at the submission's end after the ghost entry's eviction; one the table does not hold, or with DM_NVN_VC_GHOST=0, keeps none
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -59,6 +60,26 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 4; i++) mtl_vc_drop(t[i].serial);
     CHECK("dropped sets are gone", !set_of(s1) && !set_of(s2) && !set_of(s3) && !set_of(s4));
     for (int i = 0; i < 4; i++) mtl_tex_release(&t[i]);
+    // 5. finalized textures (DM_NVN_VC_GHOST): serials from 2^61, which no texture object owns, go to the ghost table
+    g_vc_ghost = 1;
+    uint64_t kg = (1ull << 61) + 1, kn = (1ull << 61) + 2, gs0 = g_vc_ghost_sets;
+    tex_put(kg, g_base);
+    put(kg, 0, g_base); put(kg, 1, g_base);
+    CHECK("a ghost texture's views are found again", has(kg, 0, g_base) && has(kg, 1, g_base) && g_vc_ghost_sets == gs0 + 1);
+    CHECK("not against another base texture", !has(kg, 1, g_base2) && has(kg, 0, g_base));
+    put(kn, 0, g_base);
+    CHECK("a finalized texture the ghost table does not hold keeps no view", !set_of(kn) && !has(kn, 0, g_base));
+    pthread_mutex_lock(&g_smu); ghost_evict(kg); pthread_mutex_unlock(&g_smu);
+    CHECK("the eviction leaves the set until the submission's end", set_of(kg) != NULL);
+    treg_finish_submission();
+    CHECK("then the set is gone", !set_of(kg) && !has(kg, 0, g_base) && !g_vc_ghost_pending);
+    // negative control: DM_NVN_VC_GHOST=0 keeps live textures' views only, as before
+    g_vc_ghost = 0;
+    uint64_t k0 = (1ull << 61) + 3;
+    tex_put(k0, g_base); put(k0, 0, g_base);
+    CHECK("as before: a ghost texture keeps no view", !set_of(k0) && !has(k0, 0, g_base));
+    pthread_mutex_lock(&g_smu); ghost_evict(k0); pthread_mutex_unlock(&g_smu);
+    CHECK("as before: its eviction lists nothing", !g_vc_ghost_pending);
     mtl_drain();
     printf("t_vc_ways: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

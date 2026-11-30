@@ -5566,6 +5566,22 @@ static void pool_tex_put(uint64_t serial, const void *pool) {
 }
 static uint64_t g_alias_pool_entries;   // serial entries that went with their pool's Finalize, in total (the memory line), under g_smu
 static nvn_hmap g_ghost = {.klen = 8}; static uint64_t g_ghost_puts;
+// Views of finalized textures in the view cache (vc_set_for, DM_NVN_VC_GHOST): a serial the ghost table holds gets a set too, and its evictions (ghost_evict) list the serial here, under
+// g_smu, for the view cache to drop its set at the submission's end (vc_ghost_drain, under g_rmu, which comes before g_smu). Ocarina of Time keeps reading texture IDs whose texture it
+// finalized: each submission's pool walk made their views again (they retire with it, treg_finish_submission) and the cache, live textures only, kept none: about 35,000 Metal texture views
+// a second on an M4 Max, 2.8 s of the replay thread's 26 s in a 60 s Time Profiler trace. DM_NVN_VC_GHOST=0: live textures only, as before
+static int g_vc_ghost = -1;   // a unit test may set it
+static int vc_ghost_on(void) {
+    if (g_vc_ghost < 0) { const char *e = getenv("DM_NVN_VC_GHOST"); g_vc_ghost = !(e && !strcmp(e, "0")); if (!g_vc_ghost) MLOG("DM_NVN_VC_GHOST=0: the view cache keeps live textures' views only, as before"); }
+    return g_vc_ghost;
+}
+static uint64_t *g_vc_ghost_gone; static size_t g_vc_ghost_ngone, g_vc_ghost_capgone;   // evicted ghost serials whose view sets go at the next drain, under g_smu
+static _Atomic int g_vc_ghost_pending;   // some are listed: the submission's end takes the locks only then
+static void vc_ghost_note_gone(uint64_t k) {   // g_smu held
+    if (g_vc_ghost <= 0) return;   // no ghost set was made: vc_ghost_on decides before the first
+    if (g_vc_ghost_ngone == g_vc_ghost_capgone) { size_t c = g_vc_ghost_capgone ? 2 * g_vc_ghost_capgone : 256; uint64_t *p = realloc(g_vc_ghost_gone, c * sizeof *p); if (!p) MDIE("the evicted finalized textures' view list"); g_vc_ghost_gone = p; g_vc_ghost_capgone = c; }
+    g_vc_ghost_gone[g_vc_ghost_ngone++] = k; atomic_store_explicit(&g_vc_ghost_pending, 1, memory_order_relaxed);
+}
 typedef struct ghost_use { struct ghost_use *prev, *next; uint64_t serial, frame, sub; } ghost_use;   // a ghost entry's last use (frame, submission) and its place in the list
 static nvn_hmap g_ghost_use = {.klen = 8};    // serial → its ghost_use: the same serials as g_ghost, under g_smu
 static ghost_use *g_ghost_lru, *g_ghost_mru;  // the list, least recently used first, under g_smu
@@ -5646,7 +5662,7 @@ static int ghost_in_flight(const ghost_use *u) { return u->sub > atomic_load_exp
 static void ghost_evict(uint64_t k) {   // k's ghost entry goes with its place in the list; its texture after the submission in flight, and its serial resolves anew (a note)
     ghost_use *u = nvn_hm_del(&g_ghost_use, &k); if (u) { ghost_unlink(u); free(u); }
     id ev = hm_get_id(&g_ghost, &k); if (!ev) return;
-    ghost_held_add((__bridge void *)ev, -1); obj_drop(ev); hm_del_id(&g_ghost, &k); ser_note(k);
+    ghost_held_add((__bridge void *)ev, -1); obj_drop(ev); hm_del_id(&g_ghost, &k); ser_note(k); vc_ghost_note_gone(k);
 }
 // Entries above keep go, least recently used first, at most budget of them; the walk ends at the first entry a submission in flight used, and with idle_only at the first used in the
 // last GHOST_IDLE_FRAMES frames and GHOST_IDLE_SUBS submissions (every entry after either was used later). Returns the entries let go
@@ -10127,12 +10143,12 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
                (unsigned long long)(g_si_bytes >> 20), (unsigned long long)g_si_gpu_n, (unsigned long long)(g_si_gpu_bytes >> 20), g_si_mode < 2 ? " (DM_NVN_SHARED_IDLE=2 releases them too)" : "",
                (unsigned long long)g_si_reg_kept, g_si_walk_ns / 1e6);
           g_si_win_n = g_si_win_bytes = 0; }
-    { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *), mtl_vc_ways_stats(uint64_t *, uint64_t *), mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *), mtl_tba_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void);
+    { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *), mtl_vc_ways_stats(uint64_t *, uint64_t *); uint64_t mtl_vc_ghost_sets(void); void mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *), mtl_tba_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void);
       unsigned vn; uint64_t vh, vm, vg, ve, tb, tm, tf, tc, tcb, ga, gab, gas, gac;
       mtl_vc_stats(&vn, &vh, &vm); mtl_vc_ways_stats(&vg, &ve); mtl_tb2_stats(&tb, &tm, &tf, &tc, &tcb); mtl_tba_stats(&ga, &gab, &gas, &gac);
-      MLOG("texture views by texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu live ones evicted from a full set, %llu sets grown; DM_NVN_VC_WAYS); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
+      MLOG("texture views by texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu live ones evicted from a full set, %llu sets grown; DM_NVN_VC_WAYS; sets made for finalized textures %llu, DM_NVN_VC_GHOST); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
            "(tbuf_as_2d); buffer textures below the alignment copied on the GPU %llu times (%llu MB, render passes split %llu), on the CPU %llu times (tba_prepare); texture type mismatches no view bridges %llu in total (tex_mis_note)",
-           vn, (unsigned long long)vh, (unsigned long long)vm, (unsigned long long)ve, (unsigned long long)vg, (unsigned long long)tb, (unsigned long long)tm, (unsigned long long)tf, (unsigned long long)tc, (unsigned long long)(tcb >> 20),
+           vn, (unsigned long long)vh, (unsigned long long)vm, (unsigned long long)ve, (unsigned long long)vg, (unsigned long long)mtl_vc_ghost_sets(), (unsigned long long)tb, (unsigned long long)tm, (unsigned long long)tf, (unsigned long long)tc, (unsigned long long)(tcb >> 20),
            (unsigned long long)ga, (unsigned long long)(gab >> 20), (unsigned long long)gas, (unsigned long long)gac, (unsigned long long)mtl_tex_mis_count()); }
     if (g_allocprof > 0) { char ab[256]; int o = 0; for (int i = 0; i < g_alloc_n && o < 200; i++) o += snprintf(ab + o, sizeof ab - o, " #%d %llu MB", i, (unsigned long long)(g_alloc4[i].allocatedSize >> 20));
         for (int i = 0; i < (int)g_up_nslots && o < 240; i++) o += snprintf(ab + o, sizeof ab - o, " up%d %llu", i, (unsigned long long)(g_up_alloc4[i].allocatedSize >> 20));
@@ -12628,7 +12644,9 @@ static void treg_retire_serial(uint64_t ser) {
     if (head) ser_note(ser);
     os_unfair_lock_unlock(&g_rmu);
 }
+static void vc_ghost_drain(void);
 static void treg_finish_submission(void) {
+    if (atomic_load_explicit(&g_vc_ghost_pending, memory_order_relaxed)) { rmu_lock(); vc_ghost_drain(); os_unfair_lock_unlock(&g_rmu); }   // one listed after this look goes at the next submission's end
     if (!g_ntreg_transient) return;
     rmu_lock();
     for (size_t i = 0; i < g_ntreg_transient; i++) {
@@ -12680,15 +12698,20 @@ static id<MTLTexture> vc_get(uint64_t ser, const vc_key *k, id<MTLTexture> base)
     }
     return nil;
 }
-static vc_set *vc_set_for(uint64_t ser, const void *pool) {   // the texture's entry, made if needed; NULL for a texture already finalized (resolved through g_ghost): nothing would drop the entry
-    smu_lock(); int live = nvn_hm_get(&g_tex_live, &ser) != NULL; pthread_mutex_unlock(&g_smu);
-    if (!live) return NULL;
+// The texture's entry, made if needed. A finalized texture (resolved through g_ghost) has one while the ghost table holds it (DM_NVN_VC_GHOST): its eviction drops the entry
+// (vc_ghost_drain), as a live one's Finalize does (mtl_vc_drop); NULL for one the table does not hold, which nothing would drop
+static uint64_t g_vc_ghost_sets;   // entries made for finalized textures, in total
+static vc_set *vc_set_for(uint64_t ser, const void *pool) {
+    int gh = vc_ghost_on();
+    smu_lock(); int live = nvn_hm_get(&g_tex_live, &ser) != NULL; if (!live && gh) gh = nvn_hm_get(&g_ghost, &ser) != NULL; pthread_mutex_unlock(&g_smu);
+    if (!live && !gh) return NULL;
     vc_set *s = nvn_hm_get(&g_vc, &ser);
     if (!s) {
         if (g_vc.n >= VC_MAX) nvn_hm_clear(&g_vc, vc_set_free);
         if (!(s = calloc(1, sizeof *s))) return NULL;
         s->pool = pool; s->k = s->k0; s->view = s->v0; s->cap = VC_WAYS; s->n = vc_ways() ? 0 : VC_WAYS;   // as before: all 8 ways looked at, taken in turn
         nvn_hm_put(&g_vc, &ser, s);
+        if (!live) g_vc_ghost_sets++;
     }
     return s;
 }
@@ -12710,7 +12733,15 @@ static void vc_put(uint64_t ser, const void *pool, const vc_key *k, id<MTLTextur
     s->k[i] = *k; s->view[i] = (void *)CFBridgingRetain(v); g_vc_new++;
 }
 void mtl_vc_drop(uint64_t ser) { rmu_lock(); vc_set *s = nvn_hm_del(&g_vc, &ser); if (s) vc_set_free(s); os_unfair_lock_unlock(&g_rmu); }
+// The sets of the ghost entries evicted since the last drain go (caller holds g_rmu). A serial put into the ghost table again meanwhile loses a set it may have taken since: a miss, not a
+// wrong view (vc_get checks the base texture)
+static void vc_ghost_drain(void) {
+    smu_lock(); size_t n = g_vc_ghost_ngone; uint64_t *v = n ? g_vc_ghost_gone : NULL; if (n) { g_vc_ghost_gone = NULL; g_vc_ghost_ngone = g_vc_ghost_capgone = 0; } atomic_store_explicit(&g_vc_ghost_pending, 0, memory_order_relaxed); pthread_mutex_unlock(&g_smu);
+    for (size_t i = 0; i < n; i++) { vc_set *s = nvn_hm_del(&g_vc, &v[i]); if (s) vc_set_free(s); }
+    free(v);
+}
 void mtl_vc_stats(unsigned *n, uint64_t *hit, uint64_t *made) { rmu_lock(); *n = g_vc.n; *hit = g_vc_hit; *made = g_vc_new; os_unfair_lock_unlock(&g_rmu); }
+uint64_t mtl_vc_ghost_sets(void) { rmu_lock(); uint64_t n = g_vc_ghost_sets; os_unfair_lock_unlock(&g_rmu); return n; }
 void mtl_vc_ways_stats(uint64_t *grown, uint64_t *evicted) { rmu_lock(); *grown = g_vc_grown; *evicted = g_vc_evicted; os_unfair_lock_unlock(&g_rmu); }
 static void tb2_gone_clear(void);
 static void vc_drop_pool(const void *pool) {   // caller holds g_rmu
