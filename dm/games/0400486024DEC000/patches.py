@@ -6,35 +6,44 @@ from nso_asm import ADRP, B
 
 # The game's frame ratio. Once a frame the function at main+0x6e6be0 (v131072) divides its base rate (60.0, or 30.0 while bit 0 of [x21+0x24f] is set) by the int frame rate at
 # [x21+0x2c8] (fdiv s8,s1,s0 at +0xe4) and hands the result to the time object (main+0x3b4e300: ratio at +0x10, 1 / ratio at +0x14, round(60 / ratio) at +0x1c), which the game
-# steps by; the frame's own time never enters it, so a frame that takes two vsyncs at rate 60 plays at half speed. The stub gives the ratio the host's step instead: step × base / 60
-# (the division's value when the host keeps frames 60 / rate vsyncs), and counts the vsyncs stepped. Until the host has decided a step, and at fps_target 0, the division runs.
+# steps by; the frame's own time never enters it, so a frame that takes two vsyncs at rate 60 plays at half speed. The stub gives the ratio the host's step instead: step × base / unit,
+# the unit the ticks a second the host counts the step in (state +0x38: 120, written by the loader for this stub, so 2 / 3 / 4 ticks are 60 / 40 / 30 fps; 0, a page nothing wrote
+# there, divides by 60: the division's value when the host keeps frames 60 / rate vsyncs), and counts the units stepped (+0x30). The ratio is a float, so 3 ticks (25 ms, 40 fps on a
+# 120 Hz screen) are a ratio of 1.5 at base 60 and 0.75 at base 30 (upstream NXNative 5fc927d5e, PR #2840). Until the host has decided a step, and at fps_target 0, the division runs.
 # s0 and x16 / x17 are free there (s0 is written again on every path before it is read; the function uses neither x16 nor x17); s1 keeps the base rate.
 # x21 is right for both fields (main.elf, 2026-11-28): x21 = [[x0+0xa8]+0x20], loaded at +0x24, and the loads ldr s0,[x21,#0x2c8] (+0xb8) and ldrb w8,[x21,#0x24f] (+0xc0) set up
 # the division; x19 holds x0 itself, whose flag word +0xd38 the ldclr just before the site (+0xdc) clears. The Zelda Ghidra study's note that the site uses x19 took that ldclr for them
 # Lichii (a GPL emulator; only the fact was taken) found the division (its notes: main+0x6E6CC4, 60 / [x21+0x2C8])
+frame_ratio = (   # after the ADRP of the state page into x16; the ADRP into x17 after the first 7 words (the add has read x17 then), a B back to the site + 4 after words 14 and 15
+    0xb9400211,   # ldr w17,[x16]          target fps (0 = off)
+    0x340001f1,   # cbz w17,orig (+15)
+    0xb9402211,   # ldr w17,[x16,#0x20]    step
+    0x340001b1,   # cbz w17,orig (+13)     not decided yet
+    0x1e230220,   # ucvtf s0,w17
+    0xf9401a10,   # ldr x16,[x16,#0x30]
+    0x8b110210,   # add x16,x16,x17
+    0xf9001a30,   # str x16,[x17,#0x30]    units stepped
+    0x1e210808,   # fmul s8,s0,s1          step × base rate
+    0xb9403a30,   # ldr w16,[x17,#0x38]    the step's ticks a second (0 = 60)
+    0x35000050,   # cbnz w16,+2
+    0x52800790,   # mov w16,#60
+    0x1e230200,   # ucvtf s0,w16
+    0x1e201908,   # fdiv s8,s8,s0          / the unit
+    0x1e201828)   # orig: fdiv s8,s1,s0
+
+
 def frame_step(ctx):
     here, emit, fs_site, fs_put, FS_STATE_OFF, base = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state, ctx.base
     site = base + 0xe4
     fs_site(site, '2818201e')   # fdiv s8,s1,s0
     start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
-    for w in (0xb9400211,   # ldr w17,[x16]          target fps (0 = off)
-              0x340001b1,   # cbz w17,orig (+13)
-              0xb9402211,   # ldr w17,[x16,#0x20]    step in vsyncs
-              0x34000171,   # cbz w17,orig (+11)     not decided yet
-              0x1e230220,   # ucvtf s0,w17
-              0xf9401a10,   # ldr x16,[x16,#0x30]
-              0x8b110210):  # add x16,x16,x17
-        emit(w)
+    for w in frame_ratio[:7]: emit(w)
     emit(ADRP(17, here(), FS_STATE_OFF))
-    for w in (0xf9001a30,   # str x16,[x17,#0x30]    vsyncs stepped
-              0x1e210808,   # fmul s8,s0,s1          step × base rate
-              0x52a84e10,   # mov w16,#0x42700000    60.0
-              0x1e270200,   # fmov s0,w16
-              0x1e201908):  # fdiv s8,s8,s0          / 60
-        emit(w)
+    for w in frame_ratio[7:14]: emit(w)
     emit(B(here(), site + 4))
-    emit(0x1e201828); emit(B(here(), site + 4))   # orig: fdiv s8,s1,s0; back
-    fs_put(site, [B(site, start)], 'frame ratio: the host\'s step × base rate / 60 instead of base rate / the game\'s frame rate (state page target fps; 0 = the game\'s ratio)')
+    emit(frame_ratio[14]); emit(B(here(), site + 4))   # orig: fdiv s8,s1,s0; back
+    fs_put(site, [B(site, start)], 'frame ratio: the host\'s step × base rate / its unit (state +0x38: 120 = ticks of 1/120 s, else 60) instead of base rate / the game\'s frame rate (state page target fps; 0 = the game\'s ratio)')
+    ctx.capabilities.add('FRAME_STEP_120')   # takes its step in ticks of 1/120 s: the loader writes 120 at +0x38, and 40 fps (3 ticks) is offered
     dynamic_resolution(ctx)
 
 # The game's dynamic resolution (game__gfx__DynamicResolutionParam: LoadThreshold, ReduceCounterMax, IncreaseCounterMax and a list of levels, each a ResolutionReduceScale and a
@@ -150,8 +159,45 @@ def present_nowait(ctx):
     ctx.put(nowait_site, [B(nowait_site, start)], 'Presentation Thread: its GPU-completion gate read as 0 with state +0x2a0 (DM_OOT_PRESENT_NOWAIT), so it presents without polling the frame\'s GPU event; 0 = the game\'s gate')
 
 
+# Two readers of the frame ratio that truncate it (the time object's ratio, +0x10 of [[main+0x4c7e890]]; read for 40 fps, 2026-11-30, radare2 / capstone on main.elf, NX18-X2.0
+# fps40-2026-11-30.md). At 60 and 30 fps the ratio is a whole number (1 or 2, and 2 or 3 on a paid-back frame), so truncating it lost nothing; at 40 fps it is 1.5 (2.5 paid back):
+#  - the item pickup window's number count-up (function main+0xa67e50; LayoutMsg/PickUpWin_00, T_Num_00, mc_CountUpEnd): each frame the shown value moves toward the target by
+#    (int)(ratio × n) (fcvtzs w12,s0 at main+0xa68300; n = max(1, |target − shown| / 50), so 1 below a gap of 100), up (main+0xa6830c) or down (main+0xa686b8): at 1.5 it moved 1 a
+#    frame, 40 a second where 60 counts 60, and the window stays 1.5 times as long;
+#  - a recorded input stream's tick counter near the Ocarina code (function main+0x32932b0; Ocarina, OcarinaCreationMgr): (unsigned)ratio is added each frame to a count of 60 Hz
+#    ticks (fcvtzu w8,s0 at main+0x3293410) that entries' durations are compared with, so at 1.5 the replay ran at 2/3 of its tempo.
+# Each conversion goes to a stub that carries the fraction in a state-page float of its own (+0x2b0 the count-up's, +0x2b4 the tick counter's): floor(carry + value), the rest kept,
+# so 1.5 gives 1, 2, 1, 2 … and the count moves at real speed. At a whole value the carry stays exactly 0 and the result is the truncation's, so 60 and 30 fps are unchanged. Both
+# functions read neither x16 / x17 nor s16 / s17; s0 is kept (the tick counter's passes it on to main+0x3294df0). The flags are set again after each site (cmp at main+0xa68304; the
+# add at main+0x3293414 sets none). Without a frame step state page (no frame-ratio stub placed) both are left out: the ratio is then the game's own, a whole number at 30 and 60
+ratio_carry = {   # site: (back, original word, state offset, the words around it asserted, what)
+    0xa68300: (0xa68304, 0x1e38000c, 0x2b0, ((0xa682ec, 0xbd4011a0), (0xa682f8, 0x1e230181), (0xa682fc, 0x1e210800), (0xa68304, 0x6b09011f), (0xa6830c, 0x8b2cc169), (0xa686b8, 0xcb2cc169)),
+               "item pickup window's count-up step (int)(frame ratio × n)"),
+    0x3293410: (0x3293414, 0x1e390008, 0x2b4, ((0x329340c, 0xbd401100), (0x3293414, 0x0b080128), (0x3293418, 0xb8346a68), (0x329342c, 0x94000671)),
+                "recorded input stream's 60 Hz tick count (unsigned)(frame ratio)"),
+}
+
+
+def ratio_carry_words(off, signed, reg):   # ldr s16,[x16,#off]; fadd s16,s16,s0; fcvtms / fcvtmu wR,s16; scvtf / ucvtf s17,wR; fsub s16,s16,s17; str s16,[x16,#off]
+    imm = (off // 4) << 10
+    return (0xbd400210 | imm, 0x1e202a10, (0x1e30020c if signed else 0x1e310208) & ~0x1f | reg, (0x1e220011 if signed else 0x1e230011) | reg << 5, 0x1e313a10, 0xbd000210 | imm)
+
+
+def ratio_carries(ctx):
+    if not getattr(ctx, 'state', 0):
+        print('[RED] frame ratio carries (item pickup count-up, recorded input ticks): no frame step state page in this main; left out (exact at 30 and 60 fps without them)'); return
+    for site, (back, orig, off, around, what) in ratio_carry.items():
+        ctx.site(site, struct.pack('<I', orig).hex())
+        for at, w in around: ctx.site(at, struct.pack('<I', w).hex())
+        signed = orig == 0x1e38000c; reg = orig & 0x1f
+        start = ctx.here(); ctx.emit(ADRP(16, start, ctx.state))
+        for w in ratio_carry_words(off, signed, reg): ctx.emit(w)
+        ctx.emit(B(ctx.here(), back))
+        ctx.put(site, [B(site, start)], f'{what}: floor of it plus the fraction carried in state +{off:#x}, instead of truncated (40 fps: a ratio of 1.5)')
+
+
 def v131072_stubs(ctx):
-    water_substeps(ctx); present_nowait(ctx)
+    water_substeps(ctx); present_nowait(ctx); ratio_carries(ctx)
 
 
 STUBS = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': v131072_stubs}   # v131072 main
@@ -174,7 +220,11 @@ X18_RENAME = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': [   # v131072 main
 BINDING = [
     {'what': 'frame ratio from the host\'s step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own frame-ratio division, found by its function's fingerprint on any build that keeps the function",
-     'checked': 'v131072 main: one function with this fingerprint, the site and its free registers read by disassembly (2026-11-08)'},
+     'checked': 'v131072 main: one function with this fingerprint, the site and its free registers read by disassembly (2026-11-08); the stub in ticks of 1/120 s (state +0x38, upstream 5fc927d5e) run natively at 2 / 3 / 4 ticks and without a unit (test_frame_ratio_stub.py, 2026-11-30)'},
+    {'what': 'frame ratio readers that truncate it (the item pickup window\'s count-up, a recorded input stream\'s tick counter): the fraction carried in the state page', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "two conversions at fixed sites in the v131072 main that only matter at a fractional ratio (40 fps); exact at 30 and 60, where the ratio is whole",
+     'kept': 'a build that may not be updated (v131072), the words around each site asserted; convert with the frame step when a new build appears',
+     'checked': 'v131072 main: both sites, their functions, the free x16 / x17 / s16 / s17 and every load of the time object\'s ratio read by disassembly of main.elf (radare2 and capstone, 2026-11-30); the stub words run natively (test_frame_ratio_stub.py)'},
     {'what': 'water surface substeps rounded from base × frame ratio instead of truncated (the water simulation dispatcher)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's water dispatcher at a fixed site in the v131072 main, ported from MacNativeGames c13d32f2; it only matters at a fractional frame ratio or above 60 fps",
      'kept': 'one site in a build that may not be updated (v131072), eight words asserted around it; convert with the frame step when a new build appears'},

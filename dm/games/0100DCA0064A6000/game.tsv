@@ -46,6 +46,10 @@ present_interval	display
 # to 51-54; on, without edge smoothing, 36-52 fps for most of the route's second half, GPU p50 17-24 ms against 16.7. It adds about 1.5-2 ms of GPU time in light areas and
 # 5-9 ms in busy rooms. The launcher's Ultrawide row says so (settings.tsv hint); it stays off by default, as for every game. See README.md, Ultrawide
 ultrawide_cost	fps
+# The game's own dynamic resolution acts at 60 fps (DM_LM3_DRS60, patches.py drs60, on by default; NX18-X2.0 s1-ghidra-2026-11-29.md P2): its controller's 30 fps budgets
+# (frame 34.0 ms, GPU 32.0 ms) become 17.0 / 16.0 while the frame limiter is at 60, so heavy rooms drop to its own floor (0.8333, 1600x900 docked) instead of dropping frames.
+# Balanced and Battery Saver (at 30 the game's budgets stay anyway); Quality keeps the full picture (the switch at 0, read again about once a second, so a change in game applies)
+preset	quality	DM_LM3_DRS60=0
 
 # ---- Input ----
 # Luigi moves with the left stick and aims with the right; the D-pad calls up the Virtual Boo: the iPhone pad starts in the 3D layout, which has both

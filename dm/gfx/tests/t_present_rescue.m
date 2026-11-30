@@ -193,6 +193,23 @@ static void vrr120(void) {   // 60 fps in fullscreen on a variable-refresh scree
     g_dm_present_link = 2; link_sync(); CHECK("DM_PRESENT_LINK=2 keeps the 120 Hz link in a window", g_link_mode == 2 && test_match_fps == 120);
     g_dm_present_link = 1; test_screen_hz = 0; test_variable_refresh = 0; link_sync(); g_link = nil; g_link_started = 0;
 }
+static void forty(void) {   // 40 fps takes the 120 Hz link (3 ticks = 25 ms) and asks front_screen_match for 120; a 30 fps stretch goes to the 30 Hz link and back (upstream 5fc927d5e)
+    reset(); test_fullscreen = 0; test_variable_refresh = 0; test_screen_hz = 120; test_game_fps = 40; g_present_link_env = 0;
+    SilentDisplayLink *link = [SilentDisplayLink new]; g_link = link; g_link_started = 1;
+    link_sync();
+    CHECK("40 fps takes the 120 Hz link", g_link_mode == 2 && link.preferredFrameRateRange.preferred == 120 && mtl_link_rate() == 120);
+    CHECK("40 fps asks the screen matcher for 120 Hz", test_match_fps == 120);
+    CHECK("40 fps leaves the requested mode as it was", g_dm_present_link == 1);
+    test_game_fps = 30; link_sync();
+    CHECK("a 30 fps stretch during 40 fps takes the 30 Hz link", g_link_mode == 3 && test_match_fps == 30);
+    test_game_fps = 40; link_sync();
+    CHECK("back at 40: the 120 Hz link, asked for 120 Hz", g_link_mode == 2 && link.preferredFrameRateRange.preferred == 120 && test_match_fps == 120);
+    test_game_fps = 60; link_sync();
+    CHECK("60 fps in a window: the 60 Hz link again", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
+    test_game_fps = 40; g_present_link_env = 1; g_dm_present_link = 1; link_sync();
+    CHECK("explicit DM_PRESENT_LINK=1 keeps the 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
+    g_present_link_env = 0; test_game_fps = 60; test_screen_hz = 0; link_sync(); g_link = nil; g_link_started = 0;
+}
 static void metal_lifecycle(void) {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     CHECK("Metal device available", device != nil); if (!device) return;
@@ -225,7 +242,7 @@ static void raced_tick(void) {
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(10); setbuf(stdout, NULL);
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--metal"))) return 2;
-    thresholds(); backoff(); settings(); startup_rescue(); lifecycle(); latency(); thirty(); vrr120(); raced_tick();
+    thresholds(); backoff(); settings(); startup_rescue(); lifecycle(); latency(); thirty(); vrr120(); forty(); raced_tick();
     if (argc == 2) metal_lifecycle();
     printf("present rescue: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

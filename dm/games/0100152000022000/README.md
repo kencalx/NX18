@@ -53,6 +53,15 @@ The game builds Mii heads from the console's MiiModel system data, starting at b
 - **Resolved: a 2D array in a cube slot.** As a race loads, the game binds a one-layer 2D array (format 0x44) at slot 10 of two pixel shaders that declare a cube there, and it was bound as is (`texture type mismatch … declares slot 10 as Metal type 5, texture … is type 3`). The zero cube is now bound for a 2D array of fewer than six layers in a cube slot (`tex_fit`).
 - The race records conditional rendering as a course loads; `render_cond on` evaluates it at replay.
 
+## Battery Saver: handheld mode
+
+- **The change** (`game.tsv` `preset battery DM_OPMODE=0`; the owner's choice, NX18-X2.0 s1-ghidra-2026-11-29.md P1): **Battery Saver** sets the Console mode tile to **Handheld** (the one quick tile a profile's preset may move, `settings.py` `TILE_PRESETS`): the game's own 720p handheld path (Digital Foundry: a solid 60 on the Switch), 44% of the docked pixels. **Balanced** and **Quality** keep **Docked**. The game had no Battery Saver chip before (no frame-rate row); it has one now.
+- **Live or next start:** not traced. The game may size its targets once at boot; if a preset picked in the in-game menu leaves the picture at 1080p until the next start, that is the reason (a Mac check would settle it: `DM_OPMODE` changed in game, then the race's pass sizes).
+- **Estimate:** GPU 8.3 → 4.5-5.5 ms a frame. No frame-rate change (60 either way, the game has no 30 fps hold).
+- **Input:** Player 1 is the Handheld controller then (`hle_hid.c` `connected_id`, Npad id 0x20, style Handheld): a controller, the touch controls and the keyboard all feed it, as they feed No1 docked, and players 2-8 stay on No2-No8. Touches the controls do not take reach the game's touch screen in handheld mode, as on a Switch in your hands: the menus take taps, as on the Switch.
+- **Phone check (Battery Saver, from a fresh start):** the race at 720p (Vitals' GPU lower than Balanced over the same course), the HUD, the map and the item box whole; the controller steers and uses items; a second controller joins as player 2 for split screen; then the preset picked in the in-game menu mid-race: whether the size changes at once or at the next start.
+- **Off:** pick **Docked** on the Console mode tile (the presets read *Custom (from Battery Saver)*), or `DM_OPMODE=1` in `env.txt`, which fixes the tile so no preset moves it.
+
 ## Files and shaders
 
 - 29,785 shaders across 4.0.0 and 4.0.1 (12,579 vertex, 17,177 pixel, 28 compute, 1 geometry): BNSH in the courses' and objects' `.bfsha` / `.bfres` archives inside the `.szs` SARCs (courses, objects, karts, drivers), the effects' `.ptcl`, the layouts, agl's two BAHS sharcb and `main`; 19,012 variation pairs.

@@ -84,6 +84,7 @@ typedef struct {
     uint64_t switch_state_off; // a switch page in its place for a main without a frame step (SWITCH_STATE_OFF: game switches and the interval floor only); 0 = none
     uint32_t interval_floor;   // the interval floor's word in that page (INTERVAL_FLOOR, patch_nso.py "Interval floor"; hle_nvn.c interval_floor_tick); 0 = none
     uint32_t step_max;         // the largest step the frame step stubs give the game (the fixups table's STEP_MAX, patch_nso.py ctx.step_max); 0 = FSTEP_MAX (upstream 1e3fd031)
+    int fstep_t120;            // the frame step stub takes its step in ticks of 1/120 s (the FRAME_STEP_120 capability: state +0x38 120, and 40 fps; upstream 5fc927d5e)
     uint32_t render_scale_max; // a render-scale stub's largest scale (the fixups table's RENDER_SCALE, patch_nso.py): DM_RENDER_SCALE is held to it; 0 = no such stub
     uint32_t live_scale;       // 1: the render-scale stubs also read the host's live factor at state +0x14 (the fixups table's LIVE_SCALE, patch_nso.py ctx.live_scale; heat ladder step 4)
     uint32_t camera_aspect;    // 1: the frame step stubs set the camera's aspect from state +0x64 and acknowledge it at +0x68 (the fixups table's CAMERA_ASPECT; loader.c dm_game_aspect)

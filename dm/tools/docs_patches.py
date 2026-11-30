@@ -223,6 +223,8 @@ SWITCH_BINDING = [
     ('fps_resume', '', {'what': 'the frame across a stay in the background on time and owing nothing, the 30 after it not stepping the hold up', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',
      'why': 'what every game under the frame step should get: the guest clock is frozen while the app is away, so the stay is no time the game lost; per game (Ocarina of Time) in X1.0 only for the frozen release',
      'blocked': 'X1.0 is frozen: the default for every game is X2.0 work, after an iPhone A/B with a trip out of the app'}),
+    ('fps_40', '', {'what': 'the game checked at 40 fps: the heat ladder\'s 40 fps rung and DM_FPS_40', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "only for a game whose frame step stub counts ticks of 1/120 s and whose speed holds at a ratio of 1.5 (Ocarina of Time: FRAME_STEP_120)"}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),
     ('fps_target', '', {'what': 'frame rate target', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'a choice per game'}),
     ('fps_max', '', {'what': 'a frame rate of 120 allowed (fps_target and the launcher\'s Frame rate)', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',

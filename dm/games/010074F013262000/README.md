@@ -79,6 +79,14 @@ first battle, character/camera movement and Expansion Pass menus ran for
 This extends the evidence for the original layout on Mac. Later-game peaks,
 iPad gameplay and DLC content beyond those menus remain unvalidated.
 
+## Battery Saver: handheld mode
+
+- **The change** (`game.tsv` `preset battery DM_OPMODE=0`; the owner's choice, NX18-X2.0 s1-ghidra-2026-11-29.md P1): **Battery Saver** sets the Console mode tile to **Handheld** (the one quick tile a profile's preset may move, `settings.py` `TILE_PRESETS`): the game's handheld resolution factor. **Balanced** and **Quality** keep **Docked**. The game had no Battery Saver chip before (always 30 fps, no frame-rate row); it has one now.
+- **Live:** the game takes the operation and performance mode notifications (`main+0x1283900`, cases 0x1e / 0x1f; the host pushes both, `hle_oe.c` `dm_set_opmode`), refreshes its docked flag (data `main+0x1b2590d`) every frame in `main+0xe98e94`, and when not docked its resolution update (`main+0xf54aac`) multiplies by the handheld factor (view +0x20c8 / +0x20cc); the present picks its other table (GOT `main+0x1b65938` / `main+0x1b65858`). A preset picked in the in-game menu should apply at once. The factor's value is not read yet, so the saving is not priced.
+- **Input:** Player 1 is the Handheld controller then (`hle_hid.c` `connected_id`, Npad id 0x20, style Handheld): a controller, the touch controls and the keyboard all feed it, as they feed No1 docked, and players 2-8 stay on No2-No8. Touches the controls do not take reach the game's touch screen in handheld mode, as on a Switch in your hands.
+- **Phone check (Battery Saver):** Colony 9 and a battle: Vitals' GPU and power lower than Balanced, the picture softer but the HUD, the battle menu and the text sharp; the controller drives the field, the camera and the battle arts; switching the preset in the in-game menu changes the picture within a frame or two.
+- **Off:** pick **Docked** on the Console mode tile (the presets read *Custom (from Battery Saver)*), or `DM_OPMODE=1` in `env.txt`, which fixes the tile so no preset moves it.
+
 ## Files and shaders
 
 - The merged RomFS is 14.15 GB: 238 WebM movies, nine Wwise PCKs, and `bf3.arh` /

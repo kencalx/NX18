@@ -118,6 +118,7 @@ enum GateText {
             case "DM_PRESENT_UPSCALE": if t == "metalfx" { parts.append("MetalFX upscaling") }
             case "DM_POST_AA": if t != "off" { parts.append("smoother edges") }
             case "DM_UPSCALER": if t == "metalfx" { parts.append("MetalFX for the game's upscaler") }
+            case "DM_OPMODE": if t == "0" { parts.append("handheld mode") }   // the one quick tile a profile's preset may move (settings.py TILE_PRESETS: Battery Saver's Handheld)
             default: break
             }
         }
@@ -128,6 +129,7 @@ enum GateText {
         if m.presetEnv[p.rawValue]?["DM_NVN_PASS_ALT"] == "0" { parts.append("full detail") }   // a switch no row sets: the profile's pass_alternate view drawn every frame (Donkey Kong Bananza's Quality)
         if m.presetEnv[p.rawValue]?["DM_NVN_CUBE_ALT"] == "0" { parts.append("full detail") }   // the profile's cube passes drawn every frame (Donkey Kong Bananza's environment cube)
         if m.presetEnv[p.rawValue]?["DM_NVN_UP_BILINEAR"] == "0" { parts.append("full detail") }   // the game's upscaler by MetalFX, not a bilinear stretch (Donkey Kong Bananza's Quality; the same words, listed once)
+        if m.presetEnv[p.rawValue]?["DM_LM3_DRS60"] == "0" { parts.append("full resolution") }   // Luigi's Mansion 3's Quality: its own dynamic resolution keeps the 30 fps budgets (its patches.py drs60)
         var uniq: [String] = []
         for x in parts where !uniq.contains(x) { uniq.append(x) }
         guard var line = uniq.isEmpty ? nil : uniq.joined(separator: ", ") else { return presetLine[p] ?? "" }
@@ -512,7 +514,7 @@ struct GatePanel: View {
                     Spacer(minLength: 8)
                     Text(presetSummary).nxFont(.caption).monospacedDigit().foregroundStyle(GateColor.line).lineLimit(1)
                 }
-                if p == .battery, let hint = batteryHint {   // W13: a quick tile that costs power while Battery Saver is lit; the tile is never flipped
+                if p == .battery, let hint = batteryHint {   // W13: a quick tile that costs power while Battery Saver is lit; the tile is never flipped (except Console mode where a profile gives Battery Saver Handheld, settings.py TILE_PRESETS: lit, it is Handheld already)
                     Text(hint).nxFont(.caption, weight: .semibold).foregroundStyle(GateColor.line).lineLimit(1)
                 }
             }

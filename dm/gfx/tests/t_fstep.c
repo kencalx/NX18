@@ -199,6 +199,87 @@ static double mean_periodic(void) {
     return at2 / (m.real - t0);
 }
 
+// Ticks of 1/120 s at 60 and 30 fps (nvn_fstep.t120: Ocarina of Time's FRAME_STEP_120 stub counts in them for the whole run, 40 fps or not): the same frames, every input twice
+// as large, must give the same decisions frame for frame, each count twice as large (doubling a double is exact, so the comparisons are exact too). Two controllers in lockstep
+// over random streams that pass through every rule: hitches and bursts, stalls, loads, a stay in the background, a fast movie's pin, screen verdicts, a slowed CPU, the GPU's
+// own slowed reference, caps 60 ↔ 30, a step the game fixes itself, fps_hold_backoff, a game's largest step
+typedef struct { nvn_fstep v, t; nvn_fgpu gv, gt; } lockp;
+static int lock_bad; static uint64_t lock_ups, lock_probes, lock_failed, lock_bursts, lock_paid, lock_downs;
+#define LS2(f) if (p->t.f != 2 * p->v.f) { if (lock_bad++ < 5) printf("    frame %ld: %s %g in ticks, %g in vsyncs\n", n, #f, (double)p->t.f, (double)p->v.f); }
+#define LG2(f) if (p->gt.f != 2 * p->gv.f) { if (lock_bad++ < 5) printf("    frame %ld: GPU %s %g in ticks, %g in vsyncs\n", n, #f, (double)p->gt.f, (double)p->gv.f); }
+#define LG1(f) if (p->gt.f != p->gv.f) { if (lock_bad++ < 5) printf("    frame %ld: GPU %s %g in ticks, %g in vsyncs\n", n, #f, (double)p->gt.f, (double)p->gv.f); }
+#define LS1(f) if (p->t.f != p->v.f) { if (lock_bad++ < 5) printf("    frame %ld: %s %g in ticks, %g in vsyncs\n", n, #f, (double)p->t.f, (double)p->v.f); }
+static void lock_cmp(const lockp *p, long n) {
+    LS2(k) LS2(step) LS2(debt) LS2(hold) LS2(since) LS2(tsince) LS2(run) LS2(crun) LS2(cref) LS2(ccur) LS2(ck) LS2(ckmin) LS2(pk) LS2(pfrom) LS2(psum) LS2(phold)
+    LS2(lgpu) LS2(over_sum) LS2(dropped) LS2(pa) LS2(pb) LS2(last_cost[0]) LS2(last_cost[1]) LS2(last_cost[2])
+    for (int i = 1; i <= 2; i++) if (p->t.cref_at[2 * i] != 2 * p->v.cref_at[i]) { if (lock_bad++ < 5) printf("    frame %ld: cref_at[%d]\n", n, i); }
+    if (p->v.kmin == FSTEP_MAX + 1 || p->v.kmin == FSTEP_OWN) { LS1(kmin) } else { LS2(kmin) }
+    LS1(late_run) LS1(fit_run) LS1(trial) LS1(probe) LS1(grace) LS1(plate) LS1(ptotal) LS1(tpend) LS1(fbym) LS1(tbym) LS1(cn) LS1(pn) LS1(pover) LS1(upf) LS1(pinned) LS1(rgrace)
+    LS1(inburst) LS1(bwait) LS1(over_i) LS1(late) LS1(paid) LS1(ups) LS1(downs) LS1(failed) LS1(probes) LS1(bursts)
+    LG2(ref) LG2(cur) LG2(avg) LG2(pre) LG2(post) LG1(n) LG1(pn) LG1(fail) LG1(was) for (int i = 1; i <= 2; i++) if (p->gt.ref_at[2 * i] != 2 * p->gv.ref_at[i]) { if (lock_bad++ < 5) printf("    frame %ld: GPU ref_at[%d]\n", n, i); }
+    if (p->gt.k != 2 * p->gv.k) { if (lock_bad++ < 5) printf("    frame %ld: GPU hold %d in ticks, %d in vsyncs\n", n, p->gt.k, p->gv.k); }
+    if (p->gt.pre_k != 2 * p->gv.pre_k) { if (lock_bad++ < 5) printf("    frame %ld: GPU pre_k %d in ticks, %d in vsyncs\n", n, p->gt.pre_k, p->gv.pre_k); }
+    for (int a = 1; a <= 2; a++) for (int b = 1; b <= 3; b++)
+        if (p->gt.ratio_at[2 * a][2 * b] != p->gv.ratio_at[a][b] || p->gt.ratio_n[2 * a][2 * b] != p->gv.ratio_n[a][b]) { if (lock_bad++ < 5) printf("    frame %ld: GPU ratio [%d][%d]\n", n, a, b); }
+}
+#undef LS1
+#undef LS2
+#undef LG1
+#undef LG2
+static uint32_t lock_r;
+static double lock_u(void) { lock_r = lock_r * 1664525u + 1013904223u; return ((lock_r >> 8) & 0xffff) / 65536.0; }
+// One stream of n frames with the seed's mix; returns the frames compared
+static long lockstep_run(uint32_t seed, long n, int backoff, int smax, int noretry, int ramp) {
+    lockp p; memset(&p, 0, sizeof p); lock_r = seed;
+    p.v.per_vsync = 1; p.t.per_vsync = 2; p.t.t120 = 1; p.v.backoff = p.t.backoff = backoff; p.v.smax = p.t.smax = smax; p.gv.noretry = p.gt.noretry = noretry; p.v.ramp = p.t.ramp = ramp;
+    double base = 0.6; int kmin = 1, kmax = 3, fixed = 0, pin = 0, screen = 0, hold_on = 1; long left = 0; int mode = 0;
+    unsigned char lateq[8] = {0}; long nq = 0;
+    for (long i = 0; i < n; i++) {
+        if (left-- <= 0) {   // a new stretch: its scene cost and what goes on in it
+            mode = (int)(lock_u() * 10); left = 30 + (long)(lock_u() * 900);
+            base = 0.3 + lock_u() * 1.6;
+            if (lock_u() < 0.15) kmin = kmin == 1 ? 2 : 1;   // the cap: 60 ↔ 30 (a movie of 30, heat, Low Power Mode)
+            if (lock_u() < 0.1) hold_on = !hold_on;
+            kmax = !hold_on ? kmin : kmin >= 2 ? 2 : 3;
+            fixed = lock_u() < 0.05 ? 2 + (lock_u() < 0.5) : 0;   // BotW's VFR override
+            if (lock_u() < 0.1) pin = !pin;
+            screen = lock_u() < 0.4;
+        }
+        double w = base * (0.9 + 0.2 * lock_u());
+        if (mode == 1 && lock_u() < 0.05) w = 1.15 + 0.1 * lock_u();     // short bursts on the CPU side
+        if (mode == 2 && lock_u() < 0.01) w = 3 + lock_u() * 30;         // stalls and loads
+        double gpu = mode == 3 ? 0 : w * (mode == 4 ? 0.95 : 0.4 + 0.6 * lock_u());
+        if (mode == 5 && lock_u() < 0.3) gpu = 0.05;                     // an idle GPU
+        int k = p.v.k ? p.v.k : kmin;
+        double shown = w > k ? w : k + (lock_u() < 0.1 ? 0.12 * lock_u() : 0);
+        int away = mode == 6 && lock_u() < 0.003, slow = mode == 7 && lock_u() < 0.5;
+        if (away) shown += 100 + lock_u() * 2000;
+        double slack = mode == 8 ? 60.0 / 144 : 0;
+        p.v.shown_slack = slack; p.t.shown_slack = 2 * slack;
+        p.v.pin = p.t.pin = pin; p.v.away = p.t.away = away; p.v.gpu = gpu; p.t.gpu = 2 * gpu;
+        if (screen && nq >= 8) { p.v.screen = p.t.screen = lateq[nq % 8] ? 2 : 1; }
+        lateq[nq % 8] = shown > k + FSTEP_LATE; nq++;
+        int hv = nvn_fstep_nothold(&p.v, kmin, shown, w, gpu, away), ht = nvn_fstep_nothold(&p.t, 2 * kmin, 2 * shown, 2 * w, 2 * gpu, away);
+        int sv = nvn_fstep_gpu_slowed(&p.gv, gpu, &p.v, kmin), st = nvn_fstep_gpu_slowed(&p.gt, 2 * gpu, &p.t, 2 * kmin);
+        int nv = nvn_fstep_next(&p.v, shown, w, kmin, kmax, fixed, slow || sv), nt = nvn_fstep_next(&p.t, 2 * shown, 2 * w, 2 * kmin, 2 * kmax, 2 * fixed, slow || st);
+        int fv = nvn_fstep_fit60(&p.v, 1), ft = nvn_fstep_fit60(&p.t, 2);
+        if ((nt != 2 * nv || hv != ht || sv != st || fv != ft) && lock_bad++ < 5) printf("    frame %ld: step %d / %d, not holding %d / %d, GPU slowed %d / %d, 60 fits %d / %d (ticks / vsyncs)\n", i, nt, nv, ht, hv, st, sv, ft, fv);
+        lock_cmp(&p, i);
+        if (lock_bad > 5) return i;
+    }
+    lock_ups += p.v.ups; lock_probes += p.v.probes; lock_failed += p.v.failed; lock_bursts += p.v.bursts; lock_paid += p.v.paid; lock_downs += p.v.downs;
+    return n;
+}
+static void lockstep_cases(void) {
+    char b[200]; long frames = 0; int seeds = 0;
+    for (uint32_t seed = 1; seed <= 60; seed++, seeds++) frames += lockstep_run(seed, 40000, seed % 2, seed % 5 == 0 ? 2 : 0, seed % 3 == 0, seed % 4 != 0);
+    snprintf(b, sizeof b, "ticks of 1/120 s at 60 / 30: %ld frames over %d streams, each decision the same as in vsyncs (%d differences)", frames, seeds, lock_bad);
+    check(!lock_bad, b);
+    snprintf(b, sizeof b, "  through %llu step ups, %llu downs, %llu probes, %llu failed trials, %llu bursts paid back, %llu frames paid back", (unsigned long long)lock_ups,
+             (unsigned long long)lock_downs, (unsigned long long)lock_probes, (unsigned long long)lock_failed, (unsigned long long)lock_bursts, (unsigned long long)lock_paid);
+    check(lock_ups > 300 && lock_probes > 300 && lock_failed > 200 && lock_bursts > 20 && lock_downs > 300, b);
+}
+
 #if FSTEP_FIT_WIDE
 // The Mac's fit (FSTEP_FIT 0.95), from upstream NXNative 293b1d4db
 static void wide_cases(void) {
@@ -246,7 +327,7 @@ static void wide_cases(void) {
 #endif
 int main(void) {
 #if FSTEP_FIT_WIDE
-    wide_cases(); printf("== %d checks, %d failed (the Mac's fit) ==\n", checks, fail); return fail != 0;
+    wide_cases(); lockstep_cases(); printf("== %d checks, %d failed (the Mac's fit) ==\n", checks, fail); return fail != 0;
 #endif
     {   // 120 fps (hle_nvn.c fps_high): kmin 1, kmax 2, in ticks of 1/120 s. The target follows the hold, so a hold above what frames take is the game at the right speed
         sim m = {0}; m.s.per_vsync = 2; m.s.no_payback = 1;
@@ -1059,6 +1140,83 @@ int main(void) {
         int during = t.s.trial > 0 && !t.s.failed && t.s.ups == 1; run(&t, 3, 1.6, 1, 3, 0);
         snprintf(b, sizeof b, "  a fit trial across a stay is judged after the grace: failed %llu, the wait %.0f vsyncs", (unsigned long long)t.s.failed, t.s.hold);
         check(k2 == 2 && tr && during && t.s.failed == 1 && t.s.hold == 2 * FSTEP_HOLD0 && t.s.ups == 2, b);
+    }
+    lockstep_cases();
+    {   // The state page's unit (+0x38, FSTEP_UNIT_OFF): 120 for a FRAME_STEP_120 stub, else vsyncs
+        _Alignas(8) uint8_t page[64] = {0}; nvn_fstep_target_put(page, 60);
+        check(!nvn_fstep_t120(page) && !nvn_fstep_t120(NULL) && nvn_fstep_target(page) == 60, "a page in vsyncs (+0x38 0) is not in 1/120 s ticks");
+        uint32_t unit = 120; memcpy(page + FSTEP_UNIT_OFF, &unit, 4);
+        check(nvn_fstep_t120(page), "  a page whose unit is 120 counts in ticks of 1/120 s");
+    }
+    {   // 40 fps (upstream 5fc927d5e): kmin 3, kmax 4 with Hold frames on (hle_nvn.c fstep_kmax). Frames that fit hold 3 ticks (25 ms) and step 3: game time = real time
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2;
+        run(&m, 600, 2.0, 3, 4, 0);
+        snprintf(b, sizeof b, "40 fps: 16.7 ms frames hold 3 ticks and step 3, game time %.0f = real time %.0f ticks (k %d, ups %llu)", m.game, m.real, m.s.k, (unsigned long long)m.s.ups);
+        check(m.s.k == 3 && m.next == 3 && m.s.ups == 0 && m.s.paid == 0 && m.game == m.real, b);
+        int seen[8] = {0}; double real0 = m.real, game0 = m.game;
+        for (int i = 0; i < 600; i++) { run(&m, 1, 3.6, 3, 4, 0); seen[m.s.k]++; }   // 30 ms frames: 40 does not hold
+        snprintf(b, sizeof b, "  30 ms frames: to 30 (4 ticks), never 5 or 6 (k %d: 3 %d / 4 %d / 5 %d / 6 %d frames)", m.s.k, seen[3], seen[4], seen[5], seen[6]);
+        check(m.s.k == 4 && !seen[5] && !seen[6] && seen[3] < 20, b);
+        snprintf(b, sizeof b, "  game time %.1f against real time %.1f ticks (debt %.2f)", m.game - game0, m.real - real0, m.s.debt);
+        check(fabs((m.real - real0) - (m.game - game0) - m.s.debt) < 2.01 && m.s.debt < 2.01, b);
+        run(&m, 1200, 2.0, 3, 4, 0);
+        snprintf(b, sizeof b, "  frames that fit 3 ticks again: a trial back to 40 holds (k %d, downs %llu)", m.s.k, (unsigned long long)m.s.downs);
+        check(m.s.k == 3 && m.s.downs >= 1, b);
+        uint64_t paid = m.s.paid; real0 = m.real; game0 = m.game;
+        m.real += 12; m.game += m.next; m.next = nvn_fstep_next(&m.s, 12, 12, 3, 4, 0, 0);   // one 100 ms hitch
+        run(&m, 60, 2.0, 3, 4, 0);
+        snprintf(b, sizeof b, "  a 100 ms hitch: %llu ticks paid back one a frame (steps of 4), hold stays 3; game time %.0f = real time %.0f", (unsigned long long)(m.s.paid - paid), m.game - game0, m.real - real0);
+        check(m.s.k == 3 && m.s.paid - paid == 9 && m.game - game0 == m.real - real0, b);
+        sim f = {0}; f.s.t120 = 1; f.s.per_vsync = 2;   // Hold frames off (Ocarina of Time's default, D9): a fixed 40, late frames paid back
+        run(&f, 300, 2.0, 3, 3, 0); run(&f, 300, 3.4, 3, 3, 0);
+        snprintf(b, sizeof b, "  Hold frames off (kmax 3): 28 ms frames stay at hold 3, the lateness paid back (paid %llu, k %d)", (unsigned long long)f.s.paid, f.s.k);
+        check(f.s.k == 3 && f.s.ups == 0 && f.s.paid > 100 && fabs(f.real - f.game - f.s.debt) < 1e-9 + f.s.dropped, b);
+    }
+    {   // 60 and 30 in ticks (the lockstep above in short): holds stay whole vsyncs, even ticks
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2; int odd = 0;
+        for (int i = 0; i < 600; i++) { run(&m, 1, i < 120 ? 1.0 : 2.6, 2, 6, 0); odd += m.s.k % 2; }   // 21.7 ms frames at a 60 cap
+        snprintf(b, sizeof b, "ticks at 60: 21.7 ms frames step to 4 ticks (30 fps), not 3 (k %d, odd holds %d)", m.s.k, odd);
+        check(m.s.k == 4 && !odd, b);
+        for (int i = 0; i < 300; i++) { run(&m, 1, 4.6, 2, 6, 0); odd += m.s.k % 2; }
+        snprintf(b, sizeof b, "  38 ms frames: 6 ticks (20 fps), not 5 (k %d, odd holds %d)", m.s.k, odd);
+        check(m.s.k == 6 && !odd, b);
+        for (int i = 0; i < 2400; i++) { run(&m, 1, 1.0, 2, 6, 0); odd += m.s.k % 2; }
+        snprintf(b, sizeof b, "  cheap frames again: back down by whole vsyncs to 2 ticks (k %d, odd holds %d)", m.s.k, odd);
+        check(m.s.k == 2 && !odd, b);
+        sim s = {0}; s.s.t120 = 1; s.s.per_vsync = 2; run(&s, 60, 1.0, 2, 6, 0);
+        s.real += 60; s.game += s.next; s.next = nvn_fstep_next(&s.s, 60, 60, 2, 6, 0, 0);   // a 0.5 s stall: debt capped at 30 ticks (0.25 s)
+        run(&s, 60, 1.0, 2, 6, 0);
+        snprintf(b, sizeof b, "  0.5 s stall: 15 steps of 2 ticks paid back, %.0f ticks dropped (as 15 vsyncs, 29 dropped... in vsyncs) (paid %llu)", s.s.dropped, (unsigned long long)s.s.paid);
+        check(s.s.paid == 15 && s.real - s.game == s.s.dropped && s.s.k == 2, b);
+    }
+    {   // Cap changes in ticks: 40 → 30 → 40 (a probe at once) → 60 → 40
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2;
+        run(&m, 300, 1.5, 3, 4, 0); int k40 = m.s.k;
+        run(&m, 1, 1.5, 4, 4, 0); int k30 = m.s.k;
+        run(&m, 300, 1.5, 4, 4, 0);
+        run(&m, 1, 1.5, 3, 4, 0); int k40b = m.s.k, probe = m.s.probe;
+        run(&m, 300, 1.5, 3, 4, 0);
+        run(&m, 1, 1.5, 2, 6, 0); int k60 = m.s.k;
+        run(&m, 300, 1.5, 2, 6, 0);
+        run(&m, 1, 1.5, 3, 4, 0); int k40c = m.s.k;
+        snprintf(b, sizeof b, "cap changes in ticks (40 → 30 → 40 → 60 → 40): holds %d → %d → %d (probe %d) → %d → %d", k40, k30, k40b, probe, k60, k40c);
+        check(k40 == 3 && k30 == 4 && k40b == 3 && probe == 1 && k60 == 2 && k40c == 3 && m.s.ups == 0, b);
+        check(m.s.cref_at[3] >= 0 && m.s.ckmin == 3, "  each kmin keeps its own slot (2, 3 and 4 ticks)");
+    }
+    {   // The GPU reference: a slot for each kmin up to 4 ticks, ratios for each hold up to 6
+        nvn_fgpu g = {0}; nvn_fstep at = {0}; at.t120 = 1; at.k = 4;
+        for (int i = 0; i < 40; i++) nvn_fstep_gpu_slowed(&g, 1.0, &at, 4);
+        check(g.ref_at[4] > 0.99 && g.ref_at[4] < 1.01, "GPU reference at kmin 4 ticks is kept (30 fps in ticks)");
+        nvn_fgpu h = {0}; nvn_fstep s = {0}; s.t120 = 1; s.k = 3;
+        for (int i = 0; i < 40; i++) nvn_fstep_gpu_slowed(&h, 2.0, &s, 3);
+        s.k = 4; int sl = 0; for (int i = 0; i < 40; i++) sl = nvn_fstep_gpu_slowed(&h, 3.4, &s, 3);
+        check(h.q == 1 && sl == FSTEP_FIT_WIDE * 0 + (3.4 > FSTEP_FIT * (FSTEP_FIT_WIDE ? 3 : 3)), "  at 40, hold 4: the GPU's fit is against 3 ticks (one tick down)");
+    }
+    {   // The heat ladder's measures in ticks at 40: "not holding" past 3 ticks and the late margin; "60 would fit" against 2 ticks
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2; run(&m, 120, 1.6, 3, 3, 0);
+        check(nvn_fstep_nothold(&m.s, 3, 3.0, 2.0, 1.0, 0) == 0 && nvn_fstep_nothold(&m.s, 3, 3.3, 3.3, 3.2, 0) == 1 && nvn_fstep_nothold(&m.s, 3, 3.15, 2.0, 1.0, 0) == 0,
+              "40 fps: a frame of 3 ticks holds, one 0.3 late with its GPU does not, 0.15 late is within the margin (0.2 ticks)");
+        check(nvn_fstep_fit60(&m.s, 2) && !nvn_fstep_fit60(&m.s, 1), "  frames of 1.6 ticks at 40: 60 would fit (0.85 of 2 ticks), not 120");
     }
     {   // The long-frame log (nvn_lf_long): 60 fps at 16.7 ms frames with 10 ms of GPU work, then a step up to hold 2. Judged by the running mean alone (held 0, as before the
         // hold was passed) the first frames of 33.3 ms read as long until the mean caught up; judged against their hold none does, and a frame past the hold still counts

@@ -54,6 +54,11 @@ PRESET_ENV.update({'DM_FE_DLSS_3X': {'0'}})   # Fire Emblem Fortune's Weave's Qu
 # lossless; Battery Saver, Balanced and Custom leave it unset, the host's default, lossy compression for large RGBA16F and sRGB 8-bit colour render targets (nvn_mtl.m lossy_why)
 HOST_PRESET_ENV = {'quality': {'DM_NVN_LOSSY': '0'}}
 PRESET_ENV.update({'DM_NVN_LOSSY': {'0'}})   # a profile may also give another preset the lossless answer (preset battery DM_NVN_LOSSY=0); never on: on is the host's default
+PRESET_ENV.update({'DM_LM3_DRS60': {'0'}})   # Luigi's Mansion 3's Quality: its own dynamic resolution keeps the 30 fps budgets at 60, so the picture stays at full size (its patches.py drs60, a game switch read again about once a second)
+# Quick tiles (level=basic) no preset moves (presets-first §5), with the one exception a profile's preset row may make, and only to these values: Console mode to Handheld in
+# Battery Saver (the owner's choice, NX18-X2.0 s1-ghidra-2026-11-29.md P1), for a game whose handheld mode is its own lighter picture (720p, or its handheld device profile).
+# The tile then moves with the chip as a preset row does, live in game too (the operation mode change notification), and Balanced and Quality keep it at the game's default
+TILE_PRESETS = {'DM_OPMODE': {'battery': {'0'}}}
 # A rule is [<option>:]<when>~<why>, and <when> is terms joined by &, all of which must hold. A front end evaluates two kinds of term on the device:
 # - <VAR>=<v>/<v> or <VAR>!=<v>/<v>: another row's current value (a range compares as a number), or the environment for a switch no row sets (ENV_ONLY); false when neither has it
 # - DEVICE_TERMS: what the device, its screen or the app has
@@ -367,6 +372,11 @@ def build(gid, patched, control):
         if preset is not None and m.get('level') == 'basic': sys.exit(f'settings.tsv:{n}: a level=basic row is a quick tile, which no preset may move: drop its preset or its level')
         if preset is not None:   # the game's own preset values (the profile's preset key: Hades II's Render scale, OoT's Dynamic resolution)
             for name, ov in overrides.get(var, {}).items(): preset[name] = ov
+        elif var in overrides:   # a row with no preset of its own: only a quick tile TILE_PRESETS lets a profile move, to the values it names (Console mode: Handheld in Battery Saver)
+            for name, ov in overrides[var].items():
+                if ov not in TILE_PRESETS.get(var, {}).get(name, ()):
+                    sys.exit(f'{g.id}: preset {name} sets {var}={ov}, a row no preset moves' + (f' (a profile may give it only {TILE_PRESETS[var]})' if var in TILE_PRESETS else ''))
+            preset = dict(overrides[var])
         inactive[var] = parsed.get('inactive', [])
         if not shown(cond, n): continue
         s = {'env': var, 'kind': kind, 'section': section, 'label': label, 'note': note, 'default': value(default, n), **m}

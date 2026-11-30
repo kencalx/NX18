@@ -59,3 +59,10 @@ alloc_retry_lr	c9a3dd7702075ecd90101f4555389582:0x6c20ef4,0x6c210e4,0x6c21134
 # ---- Shader split ----
 shader_groups	re_chunk=sdf
 shader_note	Monster Hunter Rise shaders
+
+# ---- Presets ----
+# Battery Saver plays in handheld mode (the owner's choice; NX18-X2.0 s1-ghidra-2026-11-29.md P1): window setup at 1280x720 (GetOperationMode at main+0x6b0f8b0), and the
+# MessageSuperviseThread (main+0x6bc8fc4; notifications on at main+0x6bc8adc) reads the mode again on the notification, with GetDefaultDisplayResolution read every begin-frame
+# (main+0x770eff4), so an in-game preset change should apply at once. Probably the game's largest GPU lever. The Console mode tile moves to Handheld with the chip (settings.py
+# TILE_PRESETS), Balanced and Quality stay docked. Player 1 is the Handheld npad then (hle_hid.c); a controller still plays it
+preset	battery	DM_OPMODE=0

@@ -48,3 +48,8 @@ mem_map_limit	on
 # helpers main+0xe99cf0..+0xe9f5d8 (their functions run to main+0xe9f5f0), and the SetRenderTargets wrappers main+0xea8e60 (38 sites in 33 functions) and main+0xea8f38 with the clear
 # helpers main+0xea9d78, +0xea9f74 and +0xeaa170 (to main+0xeaa360). Range ends are the functions' own ends from main's eh_frame; checked on 82d187fe by disassembly (2026-11-29)
 pass_lr_skip	82d187fe9ef9be921b8e1b1cddf7bd28:0xe99cf0-0xe9f5f0,0xea8e60-0xeaa360
+# Battery Saver plays in handheld mode (the owner's choice; NX18-X2.0 s1-ghidra-2026-11-29.md P1): the Console mode tile moves to Handheld with the chip (settings.py
+# TILE_PRESETS), Balanced and Quality stay docked. The game takes the operation and performance mode notifications (main+0x1283900, cases 0x1e / 0x1f) and refreshes its docked flag
+# (data main+0x1b2590d) every frame (main+0xe98e94); not docked, its resolution update (main+0xf54aac) applies the handheld factor (view +0x20c8 / +0x20cc), so an in-game preset
+# change should apply at once. Player 1 is the Handheld npad then (hle_hid.c); a controller still plays it
+preset	battery	DM_OPMODE=0

@@ -36,10 +36,10 @@ MTL_T_DEP=../nvn/hle_nvn.c ../../host/dm_spin.h ../../host/dm_line.h ../../host/
 MTL_T_SRC=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX))
 # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
 # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
-# runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_gpu_lost_front, t_framewg_count, t_acq_pace_hold,
+# runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_link_ticks_screen, t_gpu_lost_front, t_framewg_count, t_acq_pace_hold,
 # t_gpu_wait_hold), fixtures test_image_atomic_bounds.py and test_global_memory.py build themselves (t_atomic_return, t_global_memory), t_geometry_primitive_id (the GPU half of test_dmsh_geometry.py, which gives it the directory of
 # its translated fixtures), t_compute_loops (test_dmsh_compute_loops.py supplies its rewritten fixtures), t_gpuprof, which CI's CPU subset runs (.github/workflows/tests.yml), and t_metalwa (the GPU half of test_dmsh_metalwa.py)
-NOT_RUN = t_host_stubs t_present_rescue_focus t_gpu_lost_front t_framewg_count t_acq_pace_hold t_gpu_wait_hold t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_metalwa
+NOT_RUN = t_host_stubs t_present_rescue_focus t_link_ticks_screen t_gpu_lost_front t_framewg_count t_acq_pace_hold t_gpu_wait_hold t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_metalwa
 RUN_TESTS = $(filter-out $(NOT_RUN),$(basename $(sort $(wildcard t_*.c t_*.m))))
 check_t_%: t_%
 	$(RUN_ENV) ./$<
@@ -288,8 +288,8 @@ check_t_perf_order: t_perf_order
 	DM_NVN_SLICE_MRT=0 DM_NVN_LEVEL_GROUP=0 MTL_DEBUG_LAYER=1 ./t_perf_order
 	DM_NVN_RT_SUBSET=0 MTL_DEBUG_LAYER=1 ./t_perf_order
 	DM_NVN_FACE_MERGE=0 MTL_DEBUG_LAYER=1 ./t_perf_order
-t_link_ticks: t_link_ticks.m $(MTL_T_DEP)
-	clang $(CFLAGS) -fobjc-arc -o $@ t_link_ticks.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+t_link_ticks: t_link_ticks.m t_link_ticks_screen.c $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_link_ticks.m t_link_ticks_screen.c $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 t_bg_purge: t_bg_purge.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_bg_purge.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 .PHONY: check_t_bg_purge
@@ -405,6 +405,9 @@ check_t_pool_dying: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pool_finalize: t_pool_finalize.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_finalize.m $(MTL_T_SRC) $(FW)
 # The texture view cache's ways (DM_NVN_VC_WAYS; adapted from upstream NXNative 7ba14f791 and S2Arm 1c61e3e2e)
+t_retired_keep: t_retired_keep.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_retired_keep.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+check_t_retired_keep: RUN_ENV = MTL_DEBUG_LAYER=1
 t_vc_ways: t_vc_ways.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_vc_ways.m $(MTL_T_SRC) $(FW)
 check_t_vc_ways: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -843,6 +846,7 @@ check_t_mem_trim: t_mem_trim
 	DM_BG_TRIM=0 MTL_DEBUG_LAYER=1 ./t_mem_trim
 	DM_NVN_FB_SNAP_IDLE=0 MTL_DEBUG_LAYER=1 ./t_mem_trim
 	DM_NVN_FB_SNAP_KEEP=0 MTL_DEBUG_LAYER=1 ./t_mem_trim
+	DM_NVN_LOW_TRIM=0 MTL_DEBUG_LAYER=1 ./t_mem_trim
 t_sbw: t_sbw.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_sbw.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_sbw
@@ -1268,6 +1272,8 @@ check_t_dead_targets: t_dead_targets
 	MTL_DEBUG_LAYER=1 ./t_dead_targets
 	MTL_DEBUG_LAYER=1 ./t_dead_targets --off
 	DM_NVN_RT_DEAD_PRESSURE=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
+	DM_NVN_RT_DEAD_BURST=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
+	DM_NVN_LOW_TRIM=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
 t_srgb_alias: t_srgb_alias.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_srgb_alias.m $(MTL_T_SRC) $(FW)
 check_t_srgb_alias: RUN_ENV = MTL_DEBUG_LAYER=1

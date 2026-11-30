@@ -1819,8 +1819,10 @@ obs += region_obs
 # State page = the page after the key page (zero in the file, read-write in both loaders): +0 float target fps written by the loader (fps_target, DM_FPS_TARGET; 0 = every stub
 # runs the original instructions), +4 30 fps movie/cinematic flag, +8 double lead (TOTK), +0x10 float render scale (TOTK, BotW), +0x14 float the host's live factor under it
 # (ctx.live_scale: the heat ladder's resolution rungs and the GPU clock rescue, hle_nvn.c scale_set; 0 = none yet), +0x18 double game seconds (TOTK),
-# +0x20 u32 step in vsyncs (host; 0 = not decided yet), +0x24 u32 a step the game fixes itself (BotW's VFR override; 0 = none), +0x28 u32 AoC's vsyncs per update, marked by
-# its first stub (0 = off), +0x30 u64 vsyncs stepped (the stubs; logged by the host to check the game's speed), +0x40 u32 1 = the game's own dynamic resolution runs, 0 = its
+# +0x20 u32 step in vsyncs, or in the unit at +0x38 (host; 0 = not decided yet), +0x24 u32 a step the game fixes itself (BotW's VFR override, vsyncs; 0 = none), +0x28 u32 AoC's vsyncs per update, marked by
+# its first stub (0 = off), +0x30 u64 units stepped (the stubs; logged by the host to check the game's speed), +0x38 u32 the step's unit in ticks a second: 120 for a stub that
+# declares the FRAME_STEP_120 capability (Ocarina of Time's ratio stub; written by the loader, fixed for the run; upstream 5fc927d5e), 0 = vsyncs of 1/60 s,
+# +0x40 u32 1 = the game's own dynamic resolution runs, 0 = its
 # stub holds full resolution (DM_DYNAMIC_RESOLUTION, written by the loader; the stub declares the DYNAMIC_RESOLUTION capability), +0x64 float the camera aspect the host asks for
 # (Ultrawide on a wider screen: its width / height; 0 = the game's own), +0x68 float the aspect the camera stub last wrote, stored after it (the CAMERA_ASPECT capability: Breath of the
 # Wild 1.9.0 and Tears of the Kingdom 1.4.3; loader.c dm_game_aspect), +0x100..+0x3ffc a build's own fields, among them its game switches (ctx.env below: Breath of the Wild 1.9.0's

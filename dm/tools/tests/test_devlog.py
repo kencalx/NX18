@@ -347,6 +347,17 @@ class FrontEnd(unittest.TestCase):   # frames made while the in-game menu (or a 
                          ['headroom under 2048 MB (1900 MB): render targets drawn over released sooner', 'memory warning, 1580 MiB left',
                           'render targets released at a memory warning: 237, 469 MB (headroom 1580 → 2037 MB)', 'render targets released at low memory headroom: 4, 1 MB'])
 
+    def test_burst_and_low_trim_events(self):   # nvn_mtl.m's DM_NVN_RT_DEAD_BURST start line (tu_burst_read) and the low-headroom trim's line (mtl_trim_at, DM_NVN_LOW_TRIM) as it prints them are memory events
+        src = (REPO / 'dm/gfx/nvn/nvn_mtl.m').read_text(errors='replace')
+        b = re.search(r'MLOG\("(render targets drawn over \(DM_NVN_RT_DEAD_BURST\): a load burst, [^"]*)"', src)
+        self.assertTrue(b and 'g_trim_why[' in src and '"low headroom"' in src, "the burst line's format and the trim's reason in nvn_mtl.m")
+        assert b
+        vals = iter(['797', '2', '4491', '5288', '2903', '205240', '0.3'])
+        line = re.sub(r'%(?:\.0f|\.1f|llu|d|s)', lambda m: next(vals, '0'), b.group(1))
+        lines = ['[dm] [nvn-mtl] ' + line, '[dm] [nvn-mtl] memory trim (low headroom): 412.5 MB in all: render targets drawn over 0 (0.0 MB), render-target heaps waiting 3 (96.0 MB)']
+        self.assertEqual([e['what'] for e in read(lines)['events']['list']],
+                         ['load burst, footprint up 797 MB to 5288 MB (headroom 2903 MB): render targets drawn over released sooner', 'memory trim at low headroom: 412 MB'])
+
     def test_heat_and_low_power_holds(self):   # hle_nvn.c thermal_capped and nvn_engine_hold_tick: the hold, the engine limit's two changes, the in-game menu's switch and the end, in that order
         s = read(['[dm] [nvn] Low Power Mode: the game holds 30 fps until it has been off for 30 s (the Low Power Mode at 30 fps setting, DM_LOW_POWER_CAP)',
                   '[dm] [nvn] engine frame limit 60 → 30 fps at present 120 (Low Power Mode)', '[dm] [nvn] Low Power Mode at 30 fps off (in-game menu)',

@@ -4,7 +4,8 @@
 // pressure (mtl_pressure) only asks: the trim runs at the next submission's start; DM_MEMORY_TRIM=0 logs it and asks nothing. Going to the background (dm_gfx_suspend(1)) trims
 // after its drain; DM_BG_TRIM=0 does not. Idle snapshots (fix 13): FB_SNAP_IDLE submissions after their last use the snapshots go; DM_NVN_FB_SNAP_IDLE=0 keeps them. A snapshot that
 // comes back after that release (13 Sentinels' 64 MB one, about every 10 s) is kept from then on, up to FB_SNAP_KEEP_MB in all; the full trim still releases it, going to the background
-// keeps the shapes it remembers and memory pressure forgets them; a new shape takes any other free entry before a kept one; DM_NVN_FB_SNAP_KEEP=0 lets it go again when idle, as before
+// keeps the shapes it remembers and memory pressure forgets them; a new shape takes any other free entry before a kept one; DM_NVN_FB_SNAP_KEEP=0 lets it go again when idle, as before.
+// A low-headroom spell's start (a stand-in headroom of 1,900 MB; DM_NVN_LOW_TRIM) trims the same at that submission's start, once in 30 s; DM_NVN_LOW_TRIM=0 or DM_MEMORY_TRIM=0 do not
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -21,6 +22,7 @@ static void settle(void) {   // the deferred releases whose fence has passed run
     for (int i = 0; i < 400 && queued(); i++) { @autoreleasepool { defer_drain(); res_commit(); } usleep(5000); }
     for (int i = 0; i < 10; i++) { usleep(10000); @autoreleasepool { defer_drain(); res_commit(); } }   // a kick's drain takes its entries off the queue before it removes them from the set
 }
+static uint64_t g_fake_avail; static uint64_t fake_avail(void) { return g_fake_avail; }   // a stand-in for os_proc_available_memory (the low-headroom trim, DM_NVN_LOW_TRIM)
 static int snaps(void) { int n = 0; for (int i = 0; i < 8; i++) n += g_fbc[i].snap != nil; return n; }
 static size_t big_slots(void) { size_t b = 0; for (unsigned i = 0; i < 3; i++) { if (g_up_slot_blk[i].length > UP_SLOT_BLOCK) b += g_up_slot_blk[i].length; b += g_up_slot_over[i].length; } return b; }
 // What a game leaves idle: n_heaps 32 MB heaps waiting for reuse (an NvRecycledHeap gives its heap to the list when it goes, as rh_texture's owner does when the target's texture is
@@ -91,6 +93,28 @@ int main(void) { @autoreleasepool {
     CHECK(atomic_load(&g_trim_n) == n0 + (uint64_t)trim_on, trim_on ? "pressure: the submission's start trimmed" : "DM_MEMORY_TRIM=0: no trim");
     CHECK(waiting() == (trim_on ? 0u : 2u) && held_resident(held, nheld) == (trim_on ? 0 : nheld), trim_on ? "pressure: heaps, blocks and snapshots left the residency set" : "DM_MEMORY_TRIM=0: all kept");
     if (!trim_on) { dm_gfx_trim(4); settle(); }
+    // 2b. The headroom to the memory limit going under 2,048 MB (a low spell's start, DM_NVN_LOW_TRIM) asks the same trim at once, without iOS's warning, less the render targets
+    // drawn over (the spell's own passes take those); a second spell within 30 s asks none
+    {
+        int low_on = trim_on && (!getenv("DM_NVN_LOW_TRIM") || atoi(getenv("DM_NVN_LOW_TRIM")));
+        nheld = 0; want = make_idle(held, &nheld); n0 = atomic_load(&g_trim_n);
+        atomic_store(&g_trim_press_at, 0); g_rh_avail = fake_avail; g_fake_avail = 1900ull * MB; g_tu_hr_at = 0;
+        mtl_sub_begin();   // tu_tick reads the headroom, the spell begins and asks; the same submission's start runs the trim
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the next submission completes"); mtl_drain(); settle();
+        CHECK(g_tu_low && atomic_load(&g_trim_n) == n0 + (uint64_t)low_on && !atomic_load(&g_trim_req), low_on ? "low headroom: the submission's start trimmed" : "DM_NVN_LOW_TRIM=0 or DM_MEMORY_TRIM=0: no trim");
+        CHECK(!low_on || g_trim_last_lv == TRIM_LOW, "at the low-headroom level");
+        CHECK(waiting() == (low_on ? 0u : 2u) && big_slots() == (low_on ? 0 : big_slots()) && held_resident(held, nheld) == (low_on ? 0 : nheld),
+              low_on ? "low headroom: heaps, staging blocks and snapshots left the residency set, as at a warning" : "no low trim: all kept");
+        if (!low_on) { dm_gfx_trim(4); settle(); }
+        g_fake_avail = 2700ull * MB; g_tu_hr_at = 0; mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
+        CHECK(!g_tu_low, "the headroom recovers: the spell ends");
+        nheld = 0; want = make_idle(held, &nheld); n0 = atomic_load(&g_trim_n);
+        g_fake_avail = 1900ull * MB; g_tu_hr_at = 0; mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_drain(); settle();
+        CHECK(g_tu_low && atomic_load(&g_trim_n) == n0 && waiting() == 2, "a second spell within 30 s of that trim: none, the heaps still wait");
+        g_fake_avail = 2700ull * MB; g_tu_hr_at = 0; mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
+        g_rh_avail = NULL; g_tu_low = 0; g_tu_hr_at = 0;
+        dm_gfx_trim(4); settle();
+    }
     // 3. Going to the background
     nheld = 0; want = make_idle(held, &nheld); n0 = atomic_load(&g_trim_n);
     dm_gfx_suspend(1); settle();

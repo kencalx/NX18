@@ -2,7 +2,7 @@
 // Breath of the Wild 1.9.0) step the game by the vsyncs (1/60 s) the host hands them each frame, and the host keeps each frame on screen for k vsyncs (hle_nvn.c present_itv).
 // At a steady rate the step is the time on screen: even motion, and only steps the games' own interval logic uses (60 / 30 / 20 fps). Real time the game falls behind (a late
 // frame, a hitch) is a debt paid back one extra vsync per frame, so over time game time = real time. k follows the frames' cost: three late frames in a row step up to the cost
-// (30 fps when 60 does not hold: no 40 fps steps on 120 Hz screens) when the frames at k also fall short of it on average (FSTEP_LATE over the last FSTEP_RUN frames); 30 frames
+// (30 fps when 60 does not hold; 40 fps steps only in ticks of 1/120 s, nvn_fstep.t120 below) when the frames at k also fall short of it on average (FSTEP_LATE over the last FSTEP_RUN frames); 30 frames
 // in a row on time whose cost, or the mean cost of the hold's frames, would fit k − 1 try it, and a trial that fails waits twice as long before the next (1 s → 8 s), so a device
 // on the edge does not flap.
 // The average (upstream NXNative 1e3fd031, issue #1823): a frame late by FSTEP_LATE is the rate of a hold that does not hold (53 fps is not 60), but three such frames in a row
@@ -93,6 +93,14 @@
 // calls late whose own cost fits the new hold is one made before the step, and does not count toward another (opening a menu in BotW: six frames of 34 ms at a cost of 0.72–0.76
 // stepped 1 → 2 → 3 within 3 presents)
 #define FSTEP_UP_LAG 8
+// Ticks of 1/120 s (nvn_fstep.t120, upstream NXNative 5fc927d5e: a FRAME_STEP_120 stub, Ocarina of Time's, patch_nso.py state +0x38 = 120, fixed for the run): the game takes its
+// step in them in any count, so kmin is 2 at 60 fps, 3 at 40 and 4 at 30. Every count here is then in ticks, and every vsync-sized margin and limit doubles (u below), so the
+// same frames give the same decisions at 60 and 30 as in vsyncs, each count twice as large (t_fstep: the lockstep cases). At an even kmin (60, 30) a hold moves by whole vsyncs
+// (q = 2 ticks: holds 2 / 4 / 6), at an odd one (40: 3 ticks, shown only on a 120 Hz link) by one tick, 3 or 4, never 5; a paid-back step is q ticks more than the hold
+// (at 40 one tick: the stub's ratio is a float, so 4 ticks is a ratio of 2)
+#define FSTEP_KMIN_MAX 4                 // the largest kmin: 30 fps in ticks of 1/120 s
+#define FSTEP_OWN (FSTEP_KMIN_MAX + 1)   // nvn_fstep.kmin while the game sets its own step (BotW's VFR override)
+#define FSTEP_HOLD_TOP (2 * FSTEP_MAX)   // the longest hold in either unit: FSTEP_MAX vsyncs, twice that in ticks of 1/120 s
 // The back-off after a held probe's short run (nvn_fstep.backoff, set by the caller: the profile's fps_hold_backoff burst, DM_FPS_HOLD_BACKOFF; Ocarina of Time, X1.0). Ocarina of
 // Time on an iPhone 18 Pro Max (X1.0, run B, 90-120 s) had a short burst on the CPU side every 1.3-2.3 s at hold 1: 3 frames late at a cost of 1.12-1.23 with the GPU at 0.81-1.05
 // (the late line 1.1), beside 11-21 ms of submit against a usual 5-7. Each probe back to hold 1 held its 60 frames, the next burst ended its run under FSTEP_HOLD_MAX, and the
@@ -127,7 +135,8 @@ typedef struct {
                               // trial with FSTEP_FIT_WIDE, on the iPhone one the mean started (tbym), until a trial whose every frame fitted holds below it
     int fbym, tbym;           // frames left of the FSTEP_RUN after the last in the fit run that fitted only through the mean (ccur, 0 = none among the last FSTEP_RUN); the trial
                               // in progress started so (fbym > 0 when it starts: X1.0's per-frame rule would not have started it on that frame)
-    int per_vsync;            // set by the caller: the ticks a 1/60 s vsync is (0 = 1). At 120 fps the unit is 1/120 s (hle_nvn.c fps_high), and the waits between trials stay the same real time
+    int per_vsync;            // set by the caller: the ticks a 1/60 s vsync is (0 = 1, or 2 with t120). At 120 fps the unit is 1/120 s (hle_nvn.c fps_high), and the waits between trials stay the same real time
+    int t120;                 // set by the caller (kept): every count is in ticks of 1/120 s that the game takes in any count (FSTEP_KMIN_MAX above; per_vsync 2), and the margins double with it
     double shown_slack;       // vsyncs a frame on time may show longer than k (set by the caller): one refresh on screens whose rate is not a multiple of 60; the cost keeps FSTEP_LATE
     int screen;               // set by the caller before each call, then cleared: 0 = judge lateness by shown and cost; 1 = the screen showed a recent frame on time, 2 = late. With present
                               // snapshots (nvn_mtl.m) the game runs ahead of the screen and a frame that runs long is absorbed, so only what the screen shows counts
@@ -135,7 +144,7 @@ typedef struct {
                               // crun when the last run of FSTEP_HOLD_MAX or more ended in a step up or a cap change (0 = none yet)
     double ccur; int ck, cn;  // the cost of the frames on time at the longer hold ck (running mean) and their count
     int ckmin;                // the kmin run, crun and cref belong to
-    double cref_at[FSTEP_MAX + 1];   // cref of each kmin, kept while another kmin is in force
+    double cref_at[FSTEP_KMIN_MAX + 1];   // cref of each kmin, kept while another kmin is in force
     double pk, pfrom, psum; int pn, pover;   // a failed probe's cost at kmin and the cost at the longer hold it started from (0 = none); the cost and count of the probe in
                               // progress's frames after its grace; failed probes in a row whose cost at kmin was over FSTEP_OVER of it
     double phold;             // vsyncs a probe waits for after a step up (at least hold): FSTEP_HOLD0, doubled after each failed probe up to FSTEP_PHOLD_MAX
@@ -161,7 +170,8 @@ static inline int nvn_fstep_pheld(const nvn_fstep *s, int kmin) { double e = nvn
 // Whether a probe may start: not while held off as above, for at most FSTEP_PHOLD_MAX since the last step up. The cost at the longer hold alone does not tell a scene kmin
 // cannot hold from one it can, as the GPU clock follows the hold: BotW's heavy area took 22–24 ms at hold 2, and a scene that held hold 1 at 14.4 ms took about 25 there.
 // Held off for good, a game that left the heavy area for such a scene stayed at 30 fps until a load (t_fstep: the heavy stretch, then the GPU-slowed scene)
-static inline int nvn_fstep_probe_ok(const nvn_fstep *s, int kmin) { return !nvn_fstep_pheld(s, kmin) || s->since >= FSTEP_PHOLD_MAX * (s->per_vsync ? s->per_vsync : 1); }
+static inline int nvn_fstep_pv(const nvn_fstep *s) { return s->per_vsync ? s->per_vsync : s->t120 ? 2 : 1; }   // ticks a 1/60 s vsync is, for the waits in real time
+static inline int nvn_fstep_probe_ok(const nvn_fstep *s, int kmin) { return !nvn_fstep_pheld(s, kmin) || s->since >= FSTEP_PHOLD_MAX * nvn_fstep_pv(s); }
 // Forget what failed probes measured, and their hold-offs (the scene changed). pfrom stays: each probe sets its own (a cap's rise starts one and forgets in the same frame)
 static inline void nvn_fstep_pforget(nvn_fstep *s, double hold0) { s->pk = 0; s->pover = 0; s->phold = hold0; }
 static inline void nvn_fstep_pstart(nvn_fstep *s, double cost) { s->pfrom = s->cn ? s->ccur : cost; s->psum = 0; s->pn = 0; }   // what the probe starts from
@@ -169,21 +179,26 @@ static inline void nvn_fstep_pstart(nvn_fstep *s, double cost) { s->pfrom = s->c
 // Once per frame. shown: real time since the previous frame's start, in vsyncs; cost: the frame's work, max(CPU, GPU), in vsyncs (a GPU that cannot keep up makes frames late too); kmin: 1 at a 60 fps cap, 2 at 30;
 // kmax: the longest hold (FSTEP_MAX; 2 at a 30 fps cap, where the display link runs at 30 Hz and holds only even counts); fixed: a step the game has set itself (BotW's
 // VFR override; 0 = none), which the host then holds as it is; slow: the CPU runs below its speed for reasons other than heat, so a cost above k − 1 is no evidence
-// against kmin (probes). Returns the step for the next frame; s->k is how long that frame stays on screen
+// against kmin (probes). Returns the step for the next frame; s->k is how long that frame stays on screen. With s->t120 every count here (shown, cost, gpu, kmin, kmax, fixed,
+// the step) is in ticks of 1/120 s
 static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int kmin, int kmax, int fixed, int slow) {
-    const double hold0 = FSTEP_HOLD0 * (s->per_vsync ? s->per_vsync : 1), hold_max = FSTEP_HOLD_MAX * (s->per_vsync ? s->per_vsync : 1);
+    const int pv = nvn_fstep_pv(s), u = s->t120 ? 2 : 1;   // ticks per vsync: of the real-time waits (also 2 at 120 fps), of the margins and limits (t120 only)
+    const double hold0 = FSTEP_HOLD0 * pv, hold_max = FSTEP_HOLD_MAX * pv;
+    const double late_by = FSTEP_LATE * u, short_max = FSTEP_SHORT_MAX * u, debt_max = FSTEP_DEBT_MAX * u, ceil_slack = 0.05 * u;
     const int away = s->away; s->away = 0;   // the caller's, for this call only
     if (kmin < 1) kmin = 1;
-    const int smax = s->smax > 0 && s->smax < FSTEP_MAX ? s->smax : FSTEP_MAX;   // the game's largest step
+    if (kmin > FSTEP_KMIN_MAX) kmin = FSTEP_KMIN_MAX;
+    const int smax = (s->smax > 0 && s->smax < FSTEP_MAX ? s->smax : FSTEP_MAX) * u;   // the game's largest step
     if (kmax > smax) kmax = smax;
     if (kmin > smax) kmin = smax;
     if (kmax < kmin) kmax = kmin;
+    const int q = s->t120 && kmin % 2 ? 1 : u;   // the ticks a hold moves by: whole vsyncs, or one tick at 40 fps
     if (!s->hold) s->hold = hold0;
     if (!s->phold) s->phold = hold0;
     if (fixed > 0) {   // the game's own step: speed is right by construction, nothing to pay back
         s->k = s->step = fixed < smax ? fixed : smax;
         s->debt = 0; s->late_run = s->fit_run = s->trial = s->probe = s->grace = s->tpend = 0; s->run = 0;
-        s->kmin = FSTEP_MAX + 1;   // when it ends, k starts again from kmin
+        s->kmin = FSTEP_OWN;   // when it ends, k starts again from kmin
         nvn_fstep_pforget(s, hold0);   // a cutscene: another scene, as a cap change is
         return s->step;
     }
@@ -191,27 +206,27 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     int held = s->k;   // the frame that just ended stayed on screen this long
     const double sh = away ? held : shown;   // a frame across a stay in the background: on time, owing nothing, and the frames after it get rgrace
     if (held != s->over_k) { s->over_k = held; s->over_sum = 0; s->over_i = 0; memset(s->over, 0, sizeof s->over); }   // judged against the hold in force, not the frames before a step
-    { double over = sh - held; if (over < -1) over = -1; if (over > FSTEP_SHORT_MAX) over = FSTEP_SHORT_MAX;
+    { double over = sh - held; if (over < -u) over = -u; if (over > short_max) over = short_max;
       s->over_sum += over - s->over[s->over_i]; s->over[s->over_i] = over; s->over_i = (s->over_i + 1) % FSTEP_RUN; }
     s->last_cost[0] = s->last_cost[1]; s->last_cost[1] = s->last_cost[2]; s->last_cost[2] = cost;
     s->debt += sh - s->step;
-    if (s->debt > FSTEP_DEBT_MAX) { s->dropped += s->debt - FSTEP_DEBT_MAX; s->debt = FSTEP_DEBT_MAX; }
-    if (s->debt < -1) s->debt = -1;   // ahead (a frame shorter than its step): nothing slows the game down, so at most one vsync is remembered
+    if (s->debt > debt_max) { s->dropped += s->debt - debt_max; s->debt = debt_max; }
+    if (s->debt < -u) s->debt = -u;   // ahead (a frame shorter than its step): nothing slows the game down, so at most one vsync is remembered
     s->since += sh; s->tsince += sh;
     if (s->tpend && s->tsince >= hold_max) { s->tpend = 0; s->hold = hold0; if (s->k <= kmin) nvn_fstep_pforget(s, hold0); }   // the trial's run lasted (FSTEP_FIT_WIDE, or the mean's trial)
     if (away) s->rgrace = FSTEP_GRACE;
-    if (shown >= FSTEP_DEBT_MAX * (s->per_vsync ? s->per_vsync : 1)) nvn_fstep_pforget(s, hold0);   // a load or a trip to the background: another scene
+    if (shown >= FSTEP_DEBT_MAX * pv) nvn_fstep_pforget(s, hold0);   // a load or a trip to the background: another scene
     if (s->pin != s->pinned) {   // a fast movie starts or ends: another scene, and no trial or probe carries over it
         s->pinned = s->pin; s->trial = s->probe = s->grace = s->tpend = 0; s->late_run = s->fit_run = 0; s->upf = 0; s->run = 0; s->cn = 0;
         s->hold = hold0; nvn_fstep_pforget(s, hold0);
     }
     if (s->pinned) {   // while it plays: kmin, the cap's fastest hold, whatever the frames cost; only the debt is paid back
         s->k = s->kmin = kmin; s->screen = 0;
-        s->step = s->k + (s->debt >= 1 && s->k < smax);
+        s->step = s->k + (s->debt >= q && s->k + q <= smax ? q : 0);
         s->paid += s->step > s->k;
         return s->step;
     }
-    int cap_probe = kmin < s->kmin && s->kmin <= FSTEP_MAX && s->k > kmin;
+    int cap_probe = kmin < s->kmin && s->kmin <= FSTEP_KMIN_MAX && s->k > kmin;
     if (cap_probe) {   // the cap rose: a probe at once, whose grace covers the clocks still set for the longer hold
         s->k = kmin; s->probes++; s->trial = FSTEP_RUN; s->probe = 1; s->grace = FSTEP_GRACE; s->fit_run = s->late_run = 0; s->pa = s->pb = 0; s->plate = s->ptotal = 0;
         nvn_fstep_pstart(s, cost);
@@ -219,14 +234,14 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     if (s->k > kmax) s->k = kmax;
     s->kmin = kmin;
     int scr = s->screen; s->screen = 0;
-    int late = away ? 0 : scr ? scr == 2 : shown > held + FSTEP_LATE + s->shown_slack || cost > held + FSTEP_LATE, grace = s->grace > 0;
+    int late = away ? 0 : scr ? scr == 2 : shown > held + late_by + s->shown_slack || cost > held + late_by, grace = s->grace > 0;
     int rg = !away && s->rgrace > 0; if (rg) s->rgrace--;
     if (grace && !cap_probe) {   // the completed frame at the old cap does not consume the new hold's grace
         if (s->grace > FSTEP_GRACE / 2) s->pa += cost; else s->pb += cost;
         s->plate += late; s->ptotal++;
         if (!--s->grace && s->ramp && s->plate && s->ptotal + FSTEP_GRACE <= FSTEP_PROBE_MAX && s->pb <= (1 - FSTEP_RAMP) * s->pa) { s->grace = FSTEP_GRACE; s->pa = s->pb = 0; s->plate = 0; }   // still getting cheaper: another window
     }
-    int lagged = s->upf > 0 && scr == 2 && cost <= held + FSTEP_LATE;   // the screen's verdict on a frame before the last step up
+    int lagged = s->upf > 0 && scr == 2 && cost <= held + late_by;   // the screen's verdict on a frame before the last step up
     if (s->upf > 0) s->upf--;
     if (late) { s->late++; s->late_run = grace || lagged || rg ? 0 : s->late_run + 1; s->fit_run = 0; s->lgpu = s->late_run > 1 && s->lgpu > s->gpu ? s->lgpu : s->gpu; } else s->late_run = 0;
     if (!s->late_run) s->inburst = 0;
@@ -234,12 +249,12 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     if (s->probe == 1 && !grace && !cap_probe && held <= kmin && !away) { s->psum += cost; s->pn++; }   // the probe's frames after its grace: kmin's cost
     // The cost of the frames on time (a hitch is not what the scene costs): at kmin, and at the longer hold
     if (kmin != s->ckmin) {   // another cap: its run starts over, and what held it before comes back
-        if (s->ckmin >= 1 && s->ckmin <= FSTEP_MAX) {
+        if (s->ckmin >= 1 && s->ckmin <= FSTEP_KMIN_MAX) {
             // A cap can end a sustained run before any hitch saved its cost. Short runs keep the earlier proven reference.
             if (s->run >= hold_max && s->crun > 0) s->cref = s->crun;
             s->cref_at[s->ckmin] = s->cref;
         }
-        s->ckmin = kmin; s->run = s->crun = 0; s->cref = kmin <= FSTEP_MAX ? s->cref_at[kmin] : 0;
+        s->ckmin = kmin; s->run = s->crun = 0; s->cref = s->cref_at[kmin];
         nvn_fstep_pforget(s, hold0);
     }
     // A frame the screen showed on time while its cost did not fit (absorbed by present snapshots) is not what the hold costs: the probes would take it for the scene that held kmin
@@ -253,22 +268,23 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     // A rate below k over the last FSTEP_RUN frames (the slots not filled yet since the hold changed count as on time), without the window's longest frame (one stall is
     // not a rate); the screen's verdict (present snapshots) is its own, and with no payback (120 fps) three late frames are enough
     double omax = 0; for (int i = 0; i < FSTEP_RUN; i++) if (s->over[i] > omax) omax = s->over[i];
-    int short_of_k = scr || s->no_payback || s->over_sum - omax > FSTEP_LATE * FSTEP_RUN;
+    int short_of_k = scr || s->no_payback || s->over_sum - omax > late_by * FSTEP_RUN;
     double c3 = s->last_cost[0] < s->last_cost[1] ? s->last_cost[0] : s->last_cost[1]; if (s->last_cost[2] < c3) c3 = s->last_cost[2];
-    int want = (int)ceil(c3 - 0.05);   // a step up goes to the cost of the cheapest of the three late frames, at least one vsync
-    if (want < s->k + 1) want = s->k + 1;
+    int want = (int)ceil(c3 - ceil_slack);   // a step up goes to the cost of the cheapest of the three late frames, at least one vsync (q ticks), in whole q
+    if (want < s->k + q) want = s->k + q;
+    want = (want + q - 1) / q * q;
     if (want > kmax) want = kmax;
     // backoff: late frames at kmin whose GPU fitted and that ask for one vsync more are a short burst on the CPU side: paid back, no step up (FSTEP_BURST_N of them at most).
     // Only where the average would step up: a burst the average already pays back is no burst
-    int burst = s->backoff && s->late_run >= 3 && s->k < kmax && short_of_k && held <= kmin && s->late_run <= FSTEP_BURST_N && s->lgpu > 0 && s->lgpu <= held + FSTEP_LATE
-                && want <= held + 1 && (s->inburst || !s->bwait);
+    int burst = s->backoff && s->late_run >= 3 && s->k < kmax && short_of_k && held <= kmin && s->late_run <= FSTEP_BURST_N && s->lgpu > 0 && s->lgpu <= held + late_by
+                && want <= held + q && (s->inburst || !s->bwait);
     if (burst && !s->inburst) { s->bursts++; s->inburst = 1; s->bwait = FSTEP_RUN; }
     if (s->late_run >= 3 && s->k < kmax && short_of_k && !burst) {   // step up to the cost, at least one vsync
         s->inburst = 0;
         if (s->trial || s->tpend || (s->probe == 2 && s->since < hold_max)) {
             s->failed++; s->trial = 0; s->hold = s->hold * 2 < hold_max ? s->hold * 2 : hold_max;
             if (s->probe) {   // a failed probe: what it measured at kmin, and the probes' own hold-off
-                s->phold = s->phold * 2 < FSTEP_PHOLD_MAX * (s->per_vsync ? s->per_vsync : 1) ? s->phold * 2 : FSTEP_PHOLD_MAX * (s->per_vsync ? s->per_vsync : 1);
+                s->phold = s->phold * 2 < FSTEP_PHOLD_MAX * pv ? s->phold * 2 : FSTEP_PHOLD_MAX * pv;
                 if (s->probe == 1) { s->pk = s->pn ? s->psum / s->pn : cost; s->pover = s->pk > FSTEP_OVER * kmin ? s->pover + 1 : 0; }
                 else s->pover = 0;   // its run at kmin held for a while: kmin fits, at times
             }
@@ -287,17 +303,17 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     // shorter hold absorbs, and they kept the trial from ever starting
     double fitc = s->ck == s->k && s->cn && s->ccur < cost ? s->ccur : cost;
     if (!late) {
-        int fit = s->k > kmin && fitc <= FSTEP_FIT * (s->k - 1);
+        int fit = s->k > kmin && fitc <= FSTEP_FIT * (s->k - q);
         s->fit_run = fit ? s->fit_run + 1 : 0;
         // a frame that fitted only through the mean among this run's last FSTEP_RUN (frames left of them; a late frame ends the run, so the next frame on time starts it over)
-        s->fbym = !fit ? 0 : cost > FSTEP_FIT * (s->k - 1) ? FSTEP_RUN : s->fit_run > 1 && s->fbym > 0 ? s->fbym - 1 : 0;
+        s->fbym = !fit ? 0 : cost > FSTEP_FIT * (s->k - q) ? FSTEP_RUN : s->fit_run > 1 && s->fbym > 0 ? s->fbym - 1 : 0;
     }
-    if (s->fit_run >= FSTEP_RUN && s->since >= s->hold && !s->trial) { s->k--; s->downs++; s->trial = FSTEP_RUN; s->tbym = s->fbym > 0; s->fit_run = 0; }
+    if (s->fit_run >= FSTEP_RUN && s->since >= s->hold && !s->trial) { s->k -= q; s->downs++; s->trial = FSTEP_RUN; s->tbym = s->fbym > 0; s->fit_run = 0; }
     else if ((slow || nvn_fstep_same(s)) && s->k > kmin && s->since >= s->hold && s->since >= s->phold && !s->trial && nvn_fstep_probe_ok(s, kmin)) {   // probe: straight to kmin, so the controller sees the whole deadline
         s->k = kmin; s->downs++; s->probes++; s->trial = FSTEP_RUN; s->probe = 1; s->grace = FSTEP_GRACE; s->fit_run = s->late_run = 0; s->pa = s->pb = 0; s->plate = s->ptotal = 0;
         nvn_fstep_pstart(s, cost);
     }
-    s->step = s->k + (s->debt >= 1 && s->k < smax);
+    s->step = s->k + (s->debt >= q && s->k + q <= smax ? q : 0);
     s->paid += s->step > s->k;
     return s->step;
 }
@@ -306,18 +322,19 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
 // step the hold up and the frames are then on time at the longer hold, which a late-frame share would read as holding. Called before nvn_fstep_next with the frame that just
 // ended (s->k is the hold it stayed on screen; kmin the cap's): 0 holding, 1 not holding with the GPU over the frame (resolution helps), 2 not holding on the CPU side (it
 // does not: the ladder skips 70% to 40 fps), -1 not counted (a stay in the background, a probe's or a stay's grace, a fast movie's pin, the first frame, a frame held at the
-// game's own step: BotW's VFR override, marked kmin > FSTEP_MAX until the next call without it, so the frame just after it ends is left out too; the game chose that rate,
-// and resolution or effects do not change it)
+// game's own step: BotW's VFR override, marked kmin FSTEP_OWN until the next call without it, so the frame just after it ends is left out too; the game chose that rate,
+// and resolution or effects do not change it). In ticks of 1/120 s with s->t120, as nvn_fstep_next
 static inline int nvn_fstep_nothold(const nvn_fstep *s, int kmin, double shown, double cost, double gpu, int away) {
-    if (away || !s->k || s->grace > 0 || s->rgrace > 0 || s->pinned || s->kmin > FSTEP_MAX) return -1;
-    int held = s->k, bad = held > kmin || shown > held + FSTEP_LATE + s->shown_slack || cost > held + FSTEP_LATE;
+    if (away || !s->k || s->grace > 0 || s->rgrace > 0 || s->pinned || s->kmin > FSTEP_KMIN_MAX) return -1;
+    const double late_by = FSTEP_LATE * (s->t120 ? 2 : 1);
+    int held = s->k, bad = held > kmin || shown > held + late_by + s->shown_slack || cost > held + late_by;
     return !bad ? 0 : gpu > 0 && gpu >= 0.9 * cost ? 1 : 2;
 }
 // "60 would fit again" (the ladder's evidence exit, heat-ladder.md §7.2): the cost at the hold in force, at kmin the running cost of its frames (crun), at a longer hold the estimate
 // from the last failed probe (nvn_fstep_pest) or the hold's own running cost (ccur), is within FSTEP_FIT of the 60 fps hold (k60: 1, or 2 in ticks of 1/120 s). Works while a 40
-// or 30 cap is on, where kmin's frames are the 30 or 40 fps ones. Not while the game fixes its own step (kmin > FSTEP_MAX): the frame step measures nothing there
+// or 30 cap is on, where kmin's frames are the 30 or 40 fps ones. Not while the game fixes its own step (kmin FSTEP_OWN): the frame step measures nothing there
 static inline int nvn_fstep_fit60(const nvn_fstep *s, int k60) {
-    double c = !s->k || s->kmin > FSTEP_MAX ? 0 : s->k > s->kmin ? (nvn_fstep_pest(s) > 0 ? nvn_fstep_pest(s) : s->cn ? s->ccur : 0) : s->crun;
+    double c = !s->k || s->kmin > FSTEP_KMIN_MAX ? 0 : s->k > s->kmin ? (nvn_fstep_pest(s) > 0 ? nvn_fstep_pest(s) : s->cn ? s->ccur : 0) : s->crun;
     return c > 0 && c <= FSTEP_FIT * (k60 > 0 ? k60 : 1);
 }
 
@@ -349,22 +366,23 @@ static inline int nvn_fstep_fit60(const nvn_fstep *s, int k60) {
                               // 1.03–1.09 vsyncs at hold 1 after the grace, 0.99–1.00 at hold 2; with the ratio taken as 1 the estimate, 1.00, kept starting probes). Below it the
                               // probe's frames were another scene or a stall, and it gives none (a load's stall failed probes there at GPU 4.4 and 5.7 vsyncs, a ratio of 0.15)
 typedef struct {
-    double ref, cur, avg; int n, k, kmin; double ref_at[FSTEP_MAX + 1];   // GPU time at kmin (running mean; of every kmin in ref_at); at the current hold k (of 8 frames, of 32) and its frame count; kmin of the last frame
+    double ref, cur, avg; int n, k, kmin; double ref_at[FSTEP_KMIN_MAX + 1];   // GPU time at kmin (running mean; of every kmin in ref_at); at the current hold k (of 8 frames, of 32) and its frame count; kmin of the last frame
     double pre, post; int pre_k, pn, was, fail;   // the last probe: the time at the hold pre_k it started from (0: none to compare), its frames' GPU time at kmin and their count; nvn_fstep.probe last
                                                   // frame; it failed, and its ratio waits for FSTEP_GPU_N frames at the hold after it
-    double ratio_at[FSTEP_MAX + 1][FSTEP_MAX + 1]; int ratio_n[FSTEP_MAX + 1][FSTEP_MAX + 1];   // [kmin][k]: GPU time at hold k against kmin's, the largest of the failed probes', and their count
+    double ratio_at[FSTEP_KMIN_MAX + 1][FSTEP_HOLD_TOP + 1]; int ratio_n[FSTEP_KMIN_MAX + 1][FSTEP_HOLD_TOP + 1];   // [kmin][k] (ticks of 1/120 s with nvn_fstep.t120): GPU time at hold k against kmin's, the largest of the failed probes', and their count
     int noretry;              // set by the caller (kept): 1 = no probe each FSTEP_PHOLD_MAX by the reference where the ratio decides (upstream's rule; the host's DM_FSTEP_GPU_RETRY=0)
+    int q;                    // the ticks a hold moves by at the last call's kmin (nvn_fstep_next's q: 1 in vsyncs, 2 at 60 / 30 in ticks of 1/120 s, 1 at 40)
 } nvn_fgpu;
 // The hold's ratio when it decides (0: the reference does)
 static inline double nvn_fgpu_ratio(const nvn_fgpu *g) {
-    return g->kmin >= 1 && g->kmin <= FSTEP_MAX && g->k >= 1 && g->k <= FSTEP_MAX && g->ratio_n[g->kmin][g->k] >= FSTEP_GPU_FAILS ? g->ratio_at[g->kmin][g->k] : 0;
+    return g->kmin >= 1 && g->kmin <= FSTEP_KMIN_MAX && g->k >= 1 && g->k <= FSTEP_HOLD_TOP && g->ratio_n[g->kmin][g->k] >= FSTEP_GPU_FAILS ? g->ratio_at[g->kmin][g->k] : 0;
 }
 // NX 18: where the ratio says the scene does not fit kmin, the reference still starts a probe once FSTEP_PHOLD_MAX (32 s) has passed since the last step up (late), the bound
 // nvn_fstep_probe_ok gives the failed probes over budget. A ratio learned in one scene is applied to the next, and a heavy scene as slow at either hold (ratio 1: Breath of the
 // Wild's GPU-bound area on an iPhone, 22-24 ms at hold 2 and as much in each probe) would keep a later scene whose clock follows the hold (14.4 ms at hold 1, about 25 at hold
 // 2) at the longer hold until a load: one probe each 32 s finds hold 1 again (t_fstep: the heavy stretch, then the GPU-slowed scene). noretry drops it, as upstream has it
 static inline int nvn_fgpu_slow(const nvn_fgpu *g, int late) {
-    if (g->n < FSTEP_GPU_N || g->cur <= FSTEP_FIT * (FSTEP_FIT_WIDE ? g->kmin : g->k - 1)) return 0;
+    if (g->n < FSTEP_GPU_N || g->cur <= FSTEP_FIT * (FSTEP_FIT_WIDE ? g->kmin : g->k - (g->q > 0 ? g->q : 1))) return 0;
     double r = nvn_fgpu_ratio(g); int by_ref = g->ref > 0 && g->cur >= FSTEP_GPU_SLOW * g->ref;
     return r > 0 ? g->cur / r <= g->kmin || (late && !g->noretry && by_ref) : by_ref;
 }
@@ -374,22 +392,23 @@ static inline void nvn_fgpu_learn(nvn_fgpu *g, int kmin, int k, double t) {
     if (r > *at) *at = r;
     g->ratio_n[kmin][k]++;
 }
-// Once per frame, with the frame's GPU time (vsyncs; 0 = none finished yet) and the step's state the frame ran under (its hold, probe and grace)
+// Once per frame, with the frame's GPU time (vsyncs, or ticks with nvn_fstep.t120; 0 = none finished yet) and the step's state the frame ran under (its hold, probe and grace)
 static inline int nvn_fstep_gpu_slowed(nvn_fgpu *g, double gpu, const nvn_fstep *s, int kmin) {
-    if (kmin < 1 || kmin > FSTEP_MAX) return 0;   // no reference slot for it (hle_nvn.c passes 1 or 2)
+    if (kmin < 1 || kmin > FSTEP_KMIN_MAX) return 0;   // no reference slot for it (hle_nvn.c passes 1 or 2, in ticks of 1/120 s 2 to 4)
+    g->q = s->t120 && kmin % 2 == 0 ? 2 : 1;
     int k = s->k ? s->k : kmin, probe = s->probe;
     if (kmin != g->kmin) g->fail = 0;   // another cap: the clocks the probe measured are not this one's
-    if (probe == 1 && g->was != 1) { g->pre_k = g->kmin == kmin && g->k > kmin && g->k <= FSTEP_MAX && g->n >= FSTEP_GPU_N ? g->k : 0; g->pre = g->cur < g->avg ? g->cur : g->avg; g->post = 0; g->pn = 0; g->fail = 0; }   // a probe from hold g->k
+    if (probe == 1 && g->was != 1) { g->pre_k = g->kmin == kmin && g->k > kmin && g->k <= FSTEP_HOLD_TOP && g->n >= FSTEP_GPU_N ? g->k : 0; g->pre = g->cur < g->avg ? g->cur : g->avg; g->post = 0; g->pn = 0; g->fail = 0; }   // a probe from hold g->k
     else if (probe != 1 && g->was == 1) g->fail = !probe && k > kmin && g->pn >= FSTEP_GPU_PN;   // it ended: failed when the hold went up again
     g->was = probe;
     if (probe == 1 && k <= kmin && gpu > 0 && s->grace <= FSTEP_GRACE / 2) { g->post = g->pn ? g->post + (gpu - g->post) / 4 : gpu; g->pn++; }   // weighted to the last frames: the clock at its highest
     g->ref = g->ref_at[kmin]; g->kmin = kmin;
-    const int late = s->since >= FSTEP_PHOLD_MAX * (s->per_vsync ? s->per_vsync : 1);
+    const int late = s->since >= FSTEP_PHOLD_MAX * nvn_fstep_pv(s);
     if (gpu <= 0) return nvn_fgpu_slow(g, late);
     if (k <= kmin) { if (probe != 1) g->ref = g->ref_at[kmin] = g->ref > 0 ? g->ref + (gpu - g->ref) / 32 : gpu; g->n = 0; g->k = k; g->fail = 0; return 0; }
     if (k != g->k) { g->k = k; g->n = 0; }
     g->n++; g->cur = g->n > 1 ? g->cur + (gpu - g->cur) / 8 : gpu; g->avg = g->n > 1 ? g->avg + (gpu - g->avg) / (g->n < 32 ? g->n : 32) : gpu;
-    if (g->fail && g->n >= FSTEP_GPU_N && k <= FSTEP_MAX) {   // the failed probe's ratios: this hold's after it, and the hold it started from (the smaller time where they are one)
+    if (g->fail && g->n >= FSTEP_GPU_N && k <= FSTEP_HOLD_TOP) {   // the failed probe's ratios: this hold's after it, and the hold it started from (the smaller time where they are one)
         double t = g->cur < g->avg ? g->cur : g->avg;
         if (k == g->pre_k) nvn_fgpu_learn(g, kmin, k, g->pre < t ? g->pre : t);
         else { nvn_fgpu_learn(g, kmin, k, t); if (g->pre_k) nvn_fgpu_learn(g, kmin, g->pre_k, g->pre); }
@@ -411,3 +430,10 @@ static inline int nvn_lf_long(nvn_lfmean *m, double fr, double gpu, double held)
     m->ef += ((fr < 3 * m->ef ? fr : 3 * m->ef) - m->ef) / 16; m->eg += ((gpu < 3 * m->eg ? gpu : 3 * m->eg) - m->eg) / 16;
     return lf || lg;
 }
+
+// The frame step state page's target (+0 float fps, 0 = every stub runs the game's own instructions) and step unit (+0x38 u32: 120 = ticks of 1/120 s for a FRAME_STEP_120 stub,
+// 0 = vsyncs of 1/60 s; written by loader.c dm_fps_state_apply before the game runs and fixed for the run; upstream NXNative 5fc927d5e)
+#define FSTEP_UNIT_OFF 0x38
+static inline float nvn_fstep_target(const uint8_t *page) { uint32_t b = __atomic_load_n((const uint32_t *)page, __ATOMIC_RELAXED); float t; memcpy(&t, &b, sizeof t); return t; }
+static inline void nvn_fstep_target_put(uint8_t *page, float t) { uint32_t b; memcpy(&b, &t, sizeof b); __atomic_store_n((uint32_t *)page, b, __ATOMIC_RELAXED); }
+static inline int nvn_fstep_t120(const uint8_t *page) { return page && __atomic_load_n((const uint32_t *)(page + FSTEP_UNIT_OFF), __ATOMIC_RELAXED) == 120; }

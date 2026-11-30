@@ -84,6 +84,8 @@
 // Also kept: DM_NVN_SYNCWAIT_SITES and DM_NVN_SYNCSPIN_TRACE (=1, measurement only: nvnSyncWait's blocked waits and unreached zero-timeout polls by guest call site; threads.md; 2026-11-29)
 // Also kept: DM_NVN_SYNCSPIN_WAKE (=0: a zero-timeout nvnSyncWait polled again and again with nothing between answers at once again, the off side of the bare poll hold; threads.md; 2026-11-29)
 // Also kept: DM_NVN_LOSSY (=0 / =1 / =2: lossy GPU compression of large colour render targets off, on (the default outside Quality) or wider, for the picture and battery A/B; rendering.md; 2026-11-29)
+// Also kept: DM_NVN_RT_DEAD_BURST and DM_NVN_LOW_TRIM (=0: no short wait for render targets drawn over at a load burst; no cache trim at a low-headroom spell's start; the off sides of
+// Ocarina of Time's memory-peak A/B; memory.md; 2026-11-30)
 static const char *const dm_player_kept_keys[]={"DM_NVN_WAITS","DM_NVN_ACQ_DEFER","DM_SLOWFRAME","DM_REPLAY_RT","DM_REPLAY_SPARES","DM_FPS_HOLD_BACKOFF","DM_FPS_RESUME","DM_MOVIE_RESTART","DM_FIELD_LOG","DM_POWER_DETAIL","DM_YIELD_STORM","DM_YIELD_PARK","DM_NVN_GHOST",
     "DM_NVN_MDX_PRESCAN","DM_SW2_MODE","DM_NVN_BCRT_CACHE","DM_NVN_FAMILY_PFV","DM_NVN_FAMILY_NOCOMPRESS","DM_NVN_FB_SNAP_KEEP","DM_NVN_FB_SNAP_IDLE",
     "DM_NVN_FB_TILE_EARLY","DM_NVN_PASS_SPLIT","DM_NVN_PASS_SPLIT_MAX","DM_NVN_MFX_DIRECT","DM_NVN_MFX_SAME","DM_NVN_CLEAR_BATCH","DM_NVN_POOL_LAZY_RUN","DM_NVN_POOL_EARLY","DM_NVN_STENCIL_SPLAT","DM_NVN_FB_DEPTH_ALIAS","DM_NVN_SUB_MERGE","DM_NVN_SUB_IDLE_FB","DM_NVN_SUB_DRAIN","DM_NVN_CUT_HOLD","DM_NVN_CUT_EVENT","DM_NVN_PREDICT_NEXT","DM_NVN_DISPATCH_RANGE","DM_NVN_BG_PURGE","DM_NVN_CACHE_VOLATILE",
@@ -94,7 +96,7 @@ static const char *const dm_player_kept_keys[]={"DM_NVN_WAITS","DM_NVN_ACQ_DEFER
     "DM_NVN_GMEM_PGEN",
     "DM_NVN_VC_WAYS","DM_NVN_FB_TILED","DM_NVN_GMEM_SPLIT",
     "DM_NVN_SYNCWAIT_SITES","DM_NVN_SYNCSPIN_TRACE","DM_NVN_PASS_KEY","DM_NVN_DRAW_SKIP_LR","DM_NVN_SYNCSPIN_WAKE",
-    "DM_NVN_LOSSY","DM_NVN_VCONV_MEMO"};
+    "DM_NVN_LOSSY","DM_NVN_VCONV_MEMO","DM_NVN_RT_DEAD_BURST","DM_NVN_LOW_TRIM"};
 static inline int dm_player_diagnostic_key(const char *key) {
     // Encoding placement changes scheduling, not diagnostics or launcher state.
     if(!strcmp(key,"DM_NVN_ENC_THREAD"))return 0;

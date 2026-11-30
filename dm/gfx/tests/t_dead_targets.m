@@ -16,6 +16,10 @@
 // back-off over more than one window and spell (a step weighs the remakes of its own window's releases alone), each step and spell's end saying no more made again than released;
 // the window's line giving the pressure waits; a family's and a recycled target's heaps, freed by a pressure pass, alive and resident while the GPU holds a submission before the
 // release, freed after it; DM_NVN_RT_DEAD_PRESSURE=ab releasing sooner only in the phases it is on.
+// Load bursts (DM_NVN_RT_DEAD_BURST, with stand-ins for the footprint and the clock too): the hysteresis's edges and the 2 s window; Ocarina of Time's 150 s load of 2026-11-30
+// replayed (the burst 1.4 s before the headroom is low, ending with it); in a burst with the headroom never low, targets drawn over and unused 300 ms go while one read 200 ms before,
+// one nothing drew over and one used in the last 4 frames stay; the usual wait after it; the 10 s hold; ab. The cache trim at a low spell's start (DM_NVN_LOW_TRIM): asked once at
+// the spell's start and run at the next submission's start; nothing more within the spell; none within 30 s of the last pressure trim; a warning takes its place, and is not replaced.
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -83,6 +87,8 @@ static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = o && [g_res_o
 static int rh_waits(id h) { int w = 0; os_unfair_lock_lock(&g_rh_lk); for (unsigned i = 0; h && i < g_rh_n && !w; i++) w = g_rh[i].heap == (__bridge void *)h; os_unfair_lock_unlock(&g_rh_lk); return w; }
 static uint64_t g_fake_avail; static uint64_t fake_avail(void) { return g_fake_avail; }
 static void headroom(uint64_t mb) { g_fake_avail = mb << 20; g_tu_hr_at = 0; }   // the stand-in for os_proc_available_memory, read at the next tu_due
+static uint64_t g_fake_foot = 4000ull << 20; static uint64_t fake_foot(void) { return g_fake_foot; }   // the stand-in for the footprint (DM_NVN_RT_DEAD_BURST), read with the headroom
+static void memory(uint64_t hr_mb, uint64_t fp_mb, uint64_t t_ms) { g_fake_avail = hr_mb << 20; g_fake_foot = fp_mb << 20; g_tu_test_ns = t_ms * 1000000ull; g_tu_hr_at = 0; }   // a reading at t_ms
 static uint64_t g_fr;   // the frame the pressure part is at
 static void due(uint32_t now, int frames) { for (int k = 0; k < frames; k++) { atomic_store(&g_cur_frame, ++g_fr); tu_frame_note(g_fr, now); } at(now); tu_due(); }   // a submission's start at `now`, `frames` frames beginning then
 static void settle(void) {   // the released textures' fences pass, the deferred releases run and the residency set lets go of what left it (as in t_rt_recycle)
@@ -329,7 +335,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         // The rule in the replay. O: old-area targets that new ones (N) drew over; R: one drawn over that is read 200 ms before the first low check
         pass(990);   // what the parts above left dead goes now, so the counts below are this part's
         uint64_t f0 = atomic_load(&g_cur_frame); g_fr = f0 + 1000;
-        g_rh_avail = fake_avail; headroom(4096);
+        g_rh_avail = fake_avail; headroom(4096); g_tu_foot = fake_foot;   // a steady footprint: no load burst in this part
         enum { NOLD = 4, NB = 12 };
         static tex_t o[NOLD], n[NOLD], r, rn, sx, sn, b[NB], bn[NB], c, cn, w, wn;
         __weak id<MTLTexture> wo[NOLD]; __weak id<MTLHeap> wh;
@@ -539,6 +545,137 @@ int main(int argc, char **argv) { @autoreleasepool {
         for (int k = 0; k < NB; k++) { mtl_tex_release(&b[k]); mtl_tex_release(&bn[k]); }
         mtl_tex_release(&r); mtl_tex_release(&rn); mtl_tex_release(&sx); mtl_tex_release(&sn); mtl_tex_release(&c); mtl_tex_release(&cn); mtl_tex_release(&w); mtl_tex_release(&wn);
         g_rh_avail = NULL; g_tu_low = 0; g_tu_hr_at = 0; atomic_store(&g_cur_frame, f0);
+    }
+    {   // Load bursts (DM_NVN_RT_DEAD_BURST) and the cache trim at a low spell's start (DM_NVN_LOW_TRIM), with stand-ins for the headroom, the footprint and the clock
+        int press = tu_press_mode() != 0, burst = press && tu_burst_mode() != 0, trim_on = mem_trim_on(), low_trim = press && trim_on && (!getenv("DM_NVN_LOW_TRIM") || atoi(getenv("DM_NVN_LOW_TRIM")));
+        // The hysteresis's edges
+        CHECK(!tu_burst_next(0, 1ull << 40, 0, 0) && !tu_burst_next(1, 1ull << 40, 0, 0), "burst: with no headroom known (the Mac) never");
+        CHECK(!tu_burst_next(0, 767ull << 20, 4096ull << 20, 0) && tu_burst_next(0, 768ull << 20, 4096ull << 20, 0), "burst: it begins at 768 MB up");
+        CHECK(tu_burst_next(1, 384ull << 20, 4096ull << 20, 0) && !tu_burst_next(1, 383ull << 20, 4096ull << 20, 0), "burst: it ends under 384 MB up with the headroom over 2,560 MB");
+        CHECK(tu_burst_next(1, 0, 2560ull << 20, 9999999999ull) && !tu_burst_next(1, 0, 2560ull << 20, 10000000000ull), "burst: at 2,560 MB or less it ends 10 s after the footprint stopped rising");
+        g_tu_fs_n = 0; uint64_t lo = 0;
+        tu_burst_rise(1000000000ull, 5000ull << 20, &lo); tu_burst_rise(2000000000ull, 4000ull << 20, &lo);
+        CHECK(tu_burst_rise(3500000000ull, 4700ull << 20, &lo) == 700ull << 20 && lo == 4000ull << 20, "burst: the rise is over the lowest reading of the last 2 s");
+        CHECK(tu_burst_rise(4100000000ull, 4800ull << 20, &lo) == 100ull << 20 && lo == 4700ull << 20, "burst: a reading over 2 s old counts no more");
+        g_tu_fs_n = 0;
+        settle(); settle(); due(2980, 6); CHECK(!g_tu_pend.n, "the last part's release line is out");
+        pass(2990);   // what the parts above left dead goes now
+        uint64_t f0 = atomic_load(&g_cur_frame); g_fr = f0 + 5000;
+        g_rh_avail = fake_avail; g_tu_foot = fake_foot; g_tu_shift = 0; atomic_store(&g_trim_press_at, 0); atomic_store(&g_trim_req, 0);
+        // Ocarina of Time's area load at 150 s (2026-11-30, 67a50769): the headroom from about 3,700 to 2,040 MB in 2.5 s, its least 1,876 MB 1.5 s later, then back over 2,560
+        // MB as the old targets went; the footprint is the 8,191 MB limit less the headroom. A reading every 200 ms
+        double t_burst = -1, t_low = -1, t_burst_end = -1, t_low_end = -1; int asked_at_low = -1; uint64_t lt0 = g_tu_low_trims;
+        capture();
+        for (int k = 0; k <= 60; k++) {
+            double t = k * 0.2, hr = t < 1.0 ? 3700 : t < 3.5 ? 3700 - (t - 1.0) * 664 : t < 5.0 ? 2040 - (t - 3.5) * 109 : t < 7.0 ? 1876 + (t - 5.0) * 412 : 2700;
+            memory((uint64_t)hr, 8191 - (uint64_t)hr, 100000 + (uint64_t)(k * 200)); due(3000 + 2 * k, 12);
+            if (g_tu_burst && t_burst < 0) t_burst = t;
+            if (!g_tu_burst && t_burst >= 0 && t_burst_end < 0) t_burst_end = t;
+            if (g_tu_low && t_low < 0) { t_low = t; asked_at_low = atomic_load(&g_trim_req) == TRIM_LOW; }
+            if (!g_tu_low && t_low >= 0 && t_low_end < 0) t_low_end = t;
+        }
+        captured();
+        printf("the 150 s load replayed: the burst from %.1f s to %.1f s, low headroom from %.1f s to %.1f s\n", t_burst, t_burst_end, t_low, t_low_end);
+        CHECK(press ? t_low > 3.4 && t_low < 3.8 && t_low_end > 6.0 : t_low < 0, press ? "low headroom from the 2,048 MB crossing, about 2.5 s into the load" : "=0: no low headroom");
+        CHECK(burst ? t_burst > 2.0 && t_burst < 2.4 && t_low - t_burst >= 1.2 : t_burst < 0, burst ? "the burst begins 768 MB into the load, 1.2 s or more before the headroom is low" : "burst off: none begins");
+        CHECK(!burst || (t_burst_end >= t_low_end && t_burst_end < 7.4), "and ends once the footprint stopped rising and the headroom is over 2,560 MB");
+        { char ln[2048];
+          const char *b0 = line_with(g_log, "(DM_NVN_RT_DEAD_BURST): a load burst, the footprint up ", ln, sizeof ln);
+          CHECK(!burst || (b0 && strstr(b0, "within 2 s (") && strstr(b0, "headroom to the system memory limit")), "the burst's start is one line with its numbers");
+          const char *b1 = line_with(g_log, "(DM_NVN_RT_DEAD_BURST): the load burst over at frame", ln, sizeof ln);
+          CHECK(!burst || (b1 && strstr(b1, "released sooner in it")), "and its end another");
+          CHECK(burst || !strstr(g_log, "(DM_NVN_RT_DEAD_BURST): a load burst"), "burst off: no burst line");
+          const char *lt = line_with(g_log, "memory trim at low headroom (DM_NVN_LOW_TRIM): headroom", ln, sizeof ln);
+          CHECK(low_trim ? lt != NULL : !lt, low_trim ? "the low spell's trim is asked in one line" : "low trim off: none asked"); }
+        CHECK(asked_at_low == (press ? low_trim : -1) && g_tu_low_trims == lt0 + (uint64_t)low_trim, low_trim ? "low trim: asked once, at the spell's start" : "low trim off: nothing asked");
+        // The trim runs at the next submission's start, as a warning's, less the drawn-over targets' pass; once a spell, and not within 30 s of the last pressure trim
+        uint64_t tn0 = atomic_load(&g_trim_n);
+        mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
+        CHECK(atomic_load(&g_trim_n) == tn0 + (uint64_t)low_trim && (!low_trim || (g_trim_last_lv == TRIM_LOW && atomic_load(&g_trim_press_at))) && !atomic_load(&g_trim_req),
+              low_trim ? "low trim: the next submission's start ran it (level TRIM_LOW)" : "low trim off: no trim");
+        uint64_t sk0 = g_tu_low_trim_skips;
+        memory(1900, 6291, 200000); due(4000, 6); memory(2300, 5891, 200400); due(4002, 6); memory(1950, 6241, 200800); due(4004, 6);
+        CHECK(g_tu_low == press && g_tu_low_trims == lt0 + (uint64_t)low_trim && g_tu_low_trim_skips == sk0 + (uint64_t)low_trim && !atomic_load(&g_trim_req),
+              "a new spell within 30 s of the last pressure trim asks none, and says so; under 2,048 MB again within it, nothing more");
+        memory(2700, 5491, 201200); due(4006, 6); memory(1900, 6291, 201600); due(4008, 6);
+        CHECK(g_tu_low == press && g_tu_low_trims == lt0 + (uint64_t)low_trim && g_tu_low_trim_skips == sk0 + 2 * (uint64_t)low_trim && !atomic_load(&g_trim_req), "nor the next");
+        atomic_store(&g_trim_press_at, atomic_load(&g_trim_press_at) - 31000000000ull);
+        memory(2700, 5491, 202000); due(4010, 6); memory(1900, 6291, 202400); due(4012, 6);
+        CHECK(g_tu_low_trims == lt0 + 2 * (uint64_t)low_trim && atomic_load(&g_trim_req) == (low_trim ? TRIM_LOW : 0), "31 s later a new spell asks again");
+        CHECK(!low_trim || (mtl_pressure(1) && atomic_load(&g_trim_req) == 1), "an iOS warning asked meanwhile takes its place");
+        atomic_store(&g_trim_req, 0); atomic_store(&g_trim_press_at, 0);
+        memory(2700, 5491, 202800); due(4014, 6); atomic_store(&g_trim_req, 1); memory(1900, 6291, 203200); due(4016, 6);
+        CHECK(atomic_load(&g_trim_req) == 1 && g_tu_low_trims == lt0 + 2 * (uint64_t)low_trim, "a warning's trim asked already is not replaced by the low one");
+        atomic_store(&g_trim_req, 0);
+        memory(2700, 5491, 203600); due(4018, 6);
+        CHECK(!g_tu_low, "the spell ends");
+        // The rule in a burst, with the headroom never low: O, old targets that new ones (N) drew over at 5001; R, drawn over at 5005 after a read at 5004; L, a live target nothing
+        // overlaps; Q, read in a 600 ms frame among the last 4 and drawn over after. Only what another drew over after its last use, unused for 300 ms (and the last 4 frames), goes
+        enum { NOB = 4 };
+        static tex_t o[NOB], n[NOB], r, rn, l, q, qn, pp, ppn;
+        __weak id<MTLTexture> wo[NOB], wl;
+        settle(); settle(); g_tu_fs_n = 0; memory(4200, 3991, 300000); due(5000, 6); CHECK(!g_tu_pend.n, "no release line waits");
+        uint64_t pn0 = g_tu_press_n, bl0 = g_tu_burst_lines;
+        @autoreleasepool {
+            at(5000);
+            for (int k = 0; k < NOB; k++) { o[k] = target(&pool, 107001 + k, (48 << 20) + ((int64_t)k << 16), NVN_FORMAT_RGBA8, 64); id<MTLTexture> x = tex_mtl(&o[k]); drawn(x); wo[k] = x; }
+            r = target(&pool, 107011, (48 << 20) + (8 << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&r));
+            l = target(&pool, 107012, (48 << 20) + (9 << 16), NVN_FORMAT_RGBA8, 64); { id<MTLTexture> x = tex_mtl(&l); drawn(x); wl = x; }
+            at(5001); for (int k = 0; k < NOB; k++) { n[k] = target(&pool, 107021 + k, (48 << 20) + ((int64_t)k << 16), NVN_FORMAT_R32F, 64); drawn(tex_mtl(&n[k])); }
+            rn = target(&pool, 107031, (48 << 20) + (8 << 16), NVN_FORMAT_R32F, 64);
+            at(5004); tex_mtl(&r); at(5005); drawn(tex_mtl(&rn));
+        }
+        submissions();
+        memory(4100, 4091, 300200); due(5002, 6);
+        CHECK(!g_tu_burst && shared(wo[0]), "steady: no burst, an old target unused 100 ms stays");
+        memory(3200, 4991, 300400); due(5006, 6);   // 1,000 MB up within 0.4 s, the headroom 3,200 MB (not low)
+        CHECK(g_tu_burst == burst && !g_tu_low && g_tu_burst_lines == bl0 + (uint64_t)burst, burst ? "1,000 MB up within 2 s: a burst, its line, the headroom not low" : "burst off: none");
+        int ogone = 1; for (int k = 0; k < NOB; k++) ogone &= !shared(wo[k]);
+        CHECK(burst ? ogone && g_tu_press_n == pn0 + NOB && (g_tu_pend.why & 4) && !(g_tu_pend.why & 1) : !ogone && g_tu_press_n == pn0,
+              burst ? "in the burst the old targets, unused 500 ms, go at the pressure wait, released for a load burst" : "burst off: they wait out the usual 3 s");
+        CHECK(shared(tex_get(r.serial)), "R, read 200 ms ago and drawn over since, stays");
+        CHECK(shared(wl) && tex_get(l.serial) == wl, "L, which nothing drew over, stays");
+        // Q: read at 5010, in the first of four 600 ms frames, then drawn over
+        @autoreleasepool { at(5007); q = target(&pool, 107041, (48 << 20) + (10 << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&q)); qn = target(&pool, 107042, (48 << 20) + (10 << 16), NVN_FORMAT_R32F, 64); }
+        memory(3150, 5041, 300600); due(5008, 6);
+        CHECK(shared(tex_get(r.serial)) != burst, burst ? "unused 300 ms, R goes" : "burst off: R stays");
+        memory(3100, 5091, 300800); due(5010, 1); @autoreleasepool { at(5011); tex_mtl(&q); at(5012); drawn(tex_mtl(&qn)); }
+        submissions(); memory(2900, 5300, 301400); due(5016, 1); memory(2700, 5500, 302000); due(5022, 1); memory(2600, 5700, 302600); due(5028, 1);
+        CHECK(!burst || (g_tu_burst && !g_tu_low), "the footprint still rising (659 MB over the last 2 s), the headroom not low: the burst goes on");
+        CHECK(shared(tex_get(q.serial)) && shared(wl), "Q, used in the last 4 frames, stays though unused 1.6 s; L stays");
+        // The burst ends: the rise under 384 MB over the last 2 s, with the headroom over 2,560 MB
+        memory(3100, 5091, 303000); due(5032, 6);
+        CHECK(!g_tu_burst && g_tu_burst_lines == bl0 + 2 * (uint64_t)burst, burst ? "the footprint down again with 3,100 MB of headroom: the burst over, its line" : "burst off: no line");
+        CHECK(shared(wl), "L stays through it all");
+        @autoreleasepool { at(5033); pp = target(&pool, 107051, (48 << 20) + (11 << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&pp)); at(5034); ppn = target(&pool, 107052, (48 << 20) + (11 << 16), NVN_FORMAT_R32F, 64); drawn(tex_mtl(&ppn)); }
+        submissions(); memory(3100, 5091, 303200); due(5040, 6);
+        CHECK(shared(tex_get(pp.serial)), "after it a target drawn over and unused 600 ms stays: the usual 3 s wait again");
+        // The hold: a burst that leaves the headroom at 2,300 MB (under 2,560, never under 2,048) ends 10 s after the footprint stopped rising
+        g_tu_fs_n = 0; memory(3300, 4891, 400000); due(5100, 6); memory(2300, 5891, 400400); due(5104, 6);
+        CHECK(g_tu_burst == burst && !g_tu_low, "a burst to 2,300 MB of headroom, not low");
+        int end_at = -1;
+        for (int k = 1; k <= 70 && end_at < 0; k++) { memory(2300, 5891, 400400 + (uint64_t)k * 200); due(5104 + 2 * k, 6); if (!g_tu_burst) end_at = k; }
+        CHECK(burst ? end_at == 59 : end_at == 1, burst ? "it ends 10 s after the rise over the last 2 s went under 384 MB (11.8 s after the footprint stopped rising)" : "burst off: never on");
+        // DM_NVN_RT_DEAD_BURST=ab: followed in every phase, applied only in the phases it is on
+        pass(5290);   // P and Q, dead by now, go at the usual wait
+        if (press) {
+            int m0 = g_tu_burst_mode; long len0 = g_ab_len, ph0 = atomic_load(&g_ab_phase);
+            g_ab_len = 4; g_tu_burst_mode = sw_mode_of("DM_NVN_RT_DEAD_BURST", "ab", 1);
+            static tex_t ab, abn;
+            @autoreleasepool { at(5300); ab = target(&pool, 107061, (48 << 20) + (12 << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&ab)); at(5301); abn = target(&pool, 107062, (48 << 20) + (12 << 16), NVN_FORMAT_R32F, 64); drawn(tex_mtl(&abn)); }
+            submissions();
+            uint64_t pa = g_tu_press_n;
+            atomic_store(&g_ab_phase, 0); g_tu_fs_n = 0; memory(4000, 4191, 500000); due(5302, 6); memory(3100, 5091, 500400); due(5306, 6);
+            CHECK(g_tu_burst && shared(tex_get(ab.serial)) && g_tu_press_n == pa, "ab phase 0: the burst is followed, A (unused 500 ms) stays at the usual wait");
+            atomic_store(&g_ab_phase, 1); memory(3100, 5091, 500600); due(5308, 6);
+            CHECK(!shared(tex_get(ab.serial)) && g_tu_press_n == pa + 1, "ab phase 1: it goes at the pressure wait");
+            mtl_tex_release(&ab); mtl_tex_release(&abn);
+            g_tu_burst_mode = m0; g_ab_len = len0; atomic_store(&g_ab_phase, ph0);
+        }
+        for (int k = 0; k < NOB; k++) { mtl_tex_release(&o[k]); mtl_tex_release(&n[k]); }
+        mtl_tex_release(&r); mtl_tex_release(&rn); mtl_tex_release(&l); mtl_tex_release(&q); mtl_tex_release(&qn); mtl_tex_release(&pp); mtl_tex_release(&ppn);
+        g_rh_avail = NULL; g_tu_foot = mem_footprint; g_tu_test_ns = 0; g_tu_low = 0; g_tu_burst = 0; g_tu_fs_n = 0; g_tu_hr_at = 0; atomic_store(&g_cur_frame, f0);
+        settle();
     }
     {   // Many resolution families (Luigi's Mansion 3's dynamic resolution in 1-pixel steps: about 14 scaling targets, every size visited kept as a member). NF families of NM sizes at
         // one offset each, the largest read every frame: every other size is drawn over by it and kept. The pass asks each family's member in use, not all its members (the asks are

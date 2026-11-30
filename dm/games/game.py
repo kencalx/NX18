@@ -199,6 +199,8 @@ def header_one(g):
     if fhb not in ('double', 'burst'): sys.exit(f'{g.id}: fps_hold_backoff must be double or burst: {fhb}')
     frs = g.get('fps_resume', 'off')   # the frame across a stay in the background on time and owing nothing, the 30 after it not stepping the hold up (nvn_fstep.h nvn_fstep.away; DM_FPS_RESUME overrides): on / off
     if frs not in ('on', 'off'): sys.exit(f'{g.id}: fps_resume must be on or off: {frs}')
+    f40 = g.get('fps_40', 'off')   # the game is checked at 40 fps (its frame step stub counts ticks of 1/120 s, FRAME_STEP_120): the heat ladder's 40 fps rung and DM_FPS_40 (hle_nvn.c fps40_ok): on / off
+    if f40 not in ('on', 'off'): sys.exit(f'{g.id}: fps_40 must be on or off: {f40}')
     rrt = g.get('replay_rt', 'off')   # a time-constraint policy for the NVN queue replay and encode threads, sized to their CPU time per frame (hle_nvn.c nvn_rtw_tick; DM_REPLAY_RT overrides): on / off
     if rrt not in ('on', 'off'): sys.exit(f'{g.id}: replay_rt must be on or off: {rrt}')
     yst = g.get('yield_storm', 'count')   # runs of yields with no other work past 500 µs (hle_thread.c ystorm_note; DM_YIELD_STORM overrides): count (counted for the power line) / sleep (each further yield sleeps up to 50 µs)
@@ -408,6 +410,7 @@ def header_one(g):
          f'#define DM_GAME_FPS_HOLD {int(fh == "on")}',
          f'#define DM_GAME_FPS_HOLD_BACKOFF {int(fhb == "burst")}',
          f'#define DM_GAME_FPS_RESUME {int(frs == "on")}',
+         f'#define DM_GAME_FPS_40 {int(f40 == "on")}',
          f'#define DM_GAME_REPLAY_RT {int(rrt == "on")}',
          f'#define DM_GAME_FRAME_WG {int(fwg == "on")}',
          f'#define DM_GAME_REPLAY_SPARES {int(rsp == "on")}',

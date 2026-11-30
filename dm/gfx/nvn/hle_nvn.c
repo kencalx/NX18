@@ -3102,6 +3102,10 @@ static double g_pres_exp[TWIN], g_pres_exp_last;   // how long that frame should
 // with the frame step at 2 vsyncs every frame stays 33.3 ms, which is not a dropped frame
 static uint8_t g_hold_ring[16];
 static int fstep_hz(void);
+static int fstep_t120(void), fstep_kv(void);   // below: a frame step in ticks of 1/120 s (40 fps)
+static const char *fps40_refused(void);       // below: why 40 fps cannot be shown now (NULL = it can)
+static _Atomic int g_heat_40;   // the heat ladder's 40 fps rung (R3) is on (heat_sample, after each sample; fps_step_cap reads it)
+static _Atomic int g_fs_cap;    // the frame step's cap the last present took (fps_step_cap): a cap of 40 is the clock rescue's and the GPU headroom's target
 static double pres_expect_ms(uint64_t n) {   // the interval between presents n - 1 and n shows frame n - 1: the display link holds it for its own present's hold, the Mac pacer spaces present n by n's, so the larger of the two
     int k = g_hold_ring[n % 16] > g_hold_ring[(n - 1) % 16] ? g_hold_ring[n % 16] : g_hold_ring[(n - 1) % 16];
     double held = (k ? k : 1) * 1000.0 / fstep_hz(), tgt = 1000.0 / mtl_fps_target();   // at least one frame period of the target (33.3 ms when the game itself asks for 30)
@@ -3409,6 +3413,7 @@ static void clock_rescue_tick(uint64_t frame) {
     if (dt > 2.0) { r.below = 0; return; }   // after a pause or the background: no rate to judge
     float page = 0; int fixed = 0;   // the frame step's target; a step the game fixes itself (vsyncs, 0: none), read as fstep_tick reads it
     if (dm_fps_state) { memcpy(&page, dm_fps_state, sizeof page); fixed = (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED); }
+    if (atomic_load_explicit(&g_fs_cap, memory_order_relaxed) == 40 && page > 40) page = 40;   // the frame step's 40 fps (the heat ladder's rung, DM_FPS_40): 40 is not stuck below 60
     const double tgt = nvn_rescue_target(dm_fps_state ? &page : NULL, fixed, dm_fps_state ? 0 : dm_fctl_top_fps());
     // A stuck clock, not a moment: the last two probe readings both slow and the GPU busy at least 45% of the second. A single reading caught a load spike, and a light stretch
     // (the pause menu, a cool-down) reads slow on the probe while the clock is fine (Bananza runs 10 and 11; NX18-X2.0 bananza-alldata-analysis.md): the rescue then fired for nothing
@@ -3984,7 +3989,23 @@ int nvn_heat_can_lever(int rung) {   // the resolution rungs (R1, R2) where the 
     const int l = scale_lever();
     return (rung == HEAT_R1 || rung == HEAT_R2) && (l == SCALE_LIVE || l == SCALE_STRETCH);
 }
-__attribute__((weak)) int dm_heat_can(int rung) { return nvn_heat_can_lever(rung); }   // a game's resolution (R1, R2), effects (RE) and 40 fps (R3) levers: none for RE and R3 yet (step 5)
+// 40 fps where the game is checked at it (its profile's fps_40 on: Ocarina of Time) and its frame step counts ticks of 1/120 s at a target above 40 (the rung lowers 60 to 40);
+// whether the screen shows it now is the sample's ok40 (fps40_refused). heat-ladder.md D12: with Auto scaling on the ladder decides 40 (R3), so DM_FPS_40 is not read
+static int fps40_ok(void) { return DM_GAME_FPS_40 && fstep_t120() && nvn_fstep_target(dm_fps_state) > 40; }
+// DM_FPS_40 (heat-ladder.md D12, the owner's 40 fps toggle; no Gate row until Auto scaling has one): 1 turns a 60 target into 40, where fps40_ok, with Auto scaling off
+// (DM_HEAT_STEPS=0); with it on the heat ladder's 40 fps rung decides and the switch is ignored with a line. Read once (env.txt, the launcher)
+static int dm_fps_40_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_FPS_40"), *st = getenv("DM_HEAT_STEPS"); int on = e && !strcmp(e, "1"), ladder = !(st && !strcmp(st, "0"));
+        v = on && !ladder && fps40_ok();
+        if (on && ladder) LOG("[nvn] DM_FPS_40=1 not taken: Auto scaling is on (DM_HEAT_STEPS), where the heat ladder's 40 fps rung decides 40 (heat-ladder.md D12)");
+        else if (on && !v) LOG("[nvn] DM_FPS_40=1 not taken: %s", !DM_GAME_FPS_40 ? "this game is not checked at 40 fps (its profile's fps_40)" : !fstep_t120() ? "this build's frame step takes whole vsyncs of 1/60 s only" : "the target is 40 or less already");
+        else if (v) LOG("[nvn] DM_FPS_40=1: the frame step caps 60 at 40 (3 ticks of 1/120 s) where the screen shows it, else 30");
+    }
+    return v;
+}
+__attribute__((weak)) int dm_heat_can(int rung) { return nvn_heat_can_lever(rung) || (rung == HEAT_R3 && fps40_ok()); }   // a game's resolution (R1, R2), effects (RE) and 40 fps (R3) levers: none for RE yet
 __attribute__((weak)) int front_heat_dim_ok(void) { return 0; }   // the front end can dim the screen (hot-dim, step 3)
 __attribute__((weak)) void front_heat_dim(int level) { (void)level; }   // and dims it to level 0-2 (it applies it on the main thread); no-op on the Mac
 uint64_t mtl_gpu_probe_last(double *ratio);   // nvn_mtl.m
@@ -4074,10 +4095,11 @@ static int heat_sample(void) {
             uint64_t away = stay_ns(now) - stay_seen; stay_seen += away;   // the app's time away since the last sample, when nothing was sampled
             if (away) nvn_heat_win_reset(&g_heat_win); else nvn_heat_win_close(&g_heat_win);
             int gb = 0; double share = nvn_heat_win_share(&g_heat_win, &gb);
-            nvn_heat_in in = { .now = now, .away = away, .th = th, .lp = lp, .lp_set = lp_on, .nothold = share, .gpu_bound = gb, .fit60 = atomic_load(&g_heat_fit60), .ok40 = 0, .charging = 0 };
+            nvn_heat_in in = { .now = now, .away = away, .th = th, .lp = lp, .lp_set = lp_on, .nothold = share, .gpu_bound = gb, .fit60 = atomic_load(&g_heat_fit60), .ok40 = h->can[HEAT_R3] && !fps40_refused(), .charging = 0 };
             const int was_capped = h->capped; const uint64_t r4_off0 = h->off_at[HEAT_R4], r4_wait0 = h->wait[HEAT_R4];
             nvn_heat_sample(h, &in);
             atomic_store_explicit(&g_heat_rung, h->depth, memory_order_relaxed);   // the rungs on, for frame generation (nvn_heat_rung)
+            atomic_store_explicit(&g_heat_40, nvn_heat_on(h, HEAT_R3), memory_order_relaxed);   // the 40 fps rung, for the frame step's cap (fps_step_cap)
             // A rung or cap change (resolution, effects, 40, 30, Low Power Mode's 30): "60 not holding" starts again on the frames at it, so frames late at 70% or 40 are
             // frames drawn there (D15 (a), D1), and each state-1 step's evidence is its own. nvn_heat_frame resets it at the frame step's other cap changes (a movie, the target)
             for (int i = 0; i < h->nev; i++) if (h->ev[i].rung <= HEAT_R4 || h->ev[i].rung == HEAT_NR + 3) { nvn_heat_win_reset(&g_heat_win); break; }
@@ -4191,7 +4213,14 @@ static int fps_high(void) {
     }
     return v;
 }
-static int fstep_hz(void) { return fps_high() ? 120 : 60; }   // the ticks the frame step counts in
+// Ticks of 1/120 s for a frame step state page in that unit (nvn_fstep.h FSTEP_UNIT_OFF: a FRAME_STEP_120 stub, Ocarina of Time's, written by the loader before the game runs and
+// fixed for the run; upstream NXNative 5fc927d5e) while the host steps the game (target above 0): steps and holds are counted in them at every cap, 2 / 3 / 4 at 60 / 40 / 30 fps
+// (nvn_fstep.t120), and presentation follows them. At 60 and 30 every decision is the one in vsyncs, each count twice as large (t_fstep's lockstep). At a target of 0 the
+// game's own interval logic runs, in vsyncs as before
+static int fstep_t120(void) { return dm_fps_state && nvn_fstep_t120(dm_fps_state) && nvn_fstep_target(dm_fps_state) > 0; }
+static int fstep_kv(void) { return fstep_t120() ? 2 : 1; }   // the frame step's units in a 1/60 s vsync (the late margin's and the limits' scale)
+static int fstep_hz(void) { return fps_high() || fstep_t120() ? 120 : 60; }   // the ticks the frame step counts in
+static const char *fstep_unit(void) { return fps_high() || fstep_t120() ? "ticks of 1/120 s" : "vsyncs"; }
 // Once per present: what the screen and the game's state allow now, and a display link at the rate the screen can show (DM_PRESENT_LINK keeps its own choice)
 // iOS: 120 fps is offered on the Mac only (settings.tsv's DM_FPS_TARGET row, platform:mac) and was never checked on an iPhone or iPad. Their front end reports the screen's rate now
 // (front_ios.m front_screen_max_fps, 120 on a ProMotion screen), so an env.txt DM_FPS_TARGET=120 is held at 60 with the 60 Hz link, as it was while the iOS front end reported none:
@@ -4210,14 +4239,38 @@ static void high_cap_tick(void) {
     atomic_store(&g_high_cap, cap);
     if (!link_env) mtl_link_mode_set(ok ? 2 : 1);
 }
+// 40 fps (a cap of 40 in a page in ticks of 1/120 s): each frame 3 ticks of a 120 Hz link, 25 ms, which only a screen at a multiple of 120 Hz shows evenly (on a 60 Hz link it would
+// be 1 or 2 refreshes, 16.7 or 33.3 ms). Elsewhere the cap is 30, with a line. No window (headless): the pacer's clock holds 25 ms. front_screen_capable_fps: a Mac ProMotion screen
+// that front_screen_match switched to a fixed 60 Hz for a movie still comes back to 40. Low Power Mode first: iOS reports the screen at 60 Hz in it (upstream 5fc927d5e). An
+// AirPlay or external screen has no row in this host yet (heat-ladder.md D12's "on a TV": iOS reports the device's own screen, front_ios.m screen_cache)
+static int dm_fps_40_on(void);   // below: DM_FPS_40 (heat-ladder.md D12)
+static const char *fps40_refused(void) {
+    if (!fstep_t120()) return "this build's frame step takes whole vsyncs of 1/60 s only";
+    if (!mtl_has_window()) return NULL;
+    const char *le = getenv("DM_PRESENT_LINK");
+    if (le && atoi(le) != 0 && atoi(le) != 2) return "DM_PRESENT_LINK=1 pins the display link to 60 Hz";
+    if (dm_low_power_now()) return "Low Power Mode limits the screen to 60 Hz";
+    int hz = front_screen_capable_fps();
+    if (hz <= 0) hz = mtl_display_hz();
+    if (hz < 120 || hz % 120) return "the screen does not run at a multiple of 120 Hz";
+    return NULL;
+}
 static int fps_step_cap(void) {
     if (!dm_fps_state) return fps_high() ? atomic_load(&g_high_cap) : 0;
-    uint32_t b = __atomic_load_n((uint32_t *)dm_fps_state, __ATOMIC_RELAXED); float t; memcpy(&t, &b, sizeof t);
+    float t = nvn_fstep_target(dm_fps_state);
     if (t <= 0) return 0;
     // Movies and a 30 fps target still need thermal samples: heat must reset the
     // calm interval, and cooling during those caps counts towards recovery.
     int thermal = thermal_capped();
-    return movie_30() || t <= 30 || thermal ? 30 : 60;   // a movie of 30: its player takes a picture per game frame, paced for the Switch's 30 (hle_movie.c); a faster one pins the hold instead
+    int c = movie_30() || t <= 30 || thermal ? 30 : 60;   // a movie of 30: its player takes a picture per game frame, paced for the Switch's 30 (hle_movie.c); a faster one pins the hold instead
+    // 40: the target (DM_FPS_TARGET=40, a FRAME_STEP_120 stub: loader.c), the heat ladder's 40 fps rung, or DM_FPS_40 with Auto scaling off (D12); 30 where 40 cannot be shown
+    if (c == 60 && (t <= 40 || (fstep_t120() && (atomic_load_explicit(&g_heat_40, memory_order_relaxed) || dm_fps_40_on())))) {
+        const char *why = fps40_refused(); static _Atomic(const char *) why_was;
+        if (why != atomic_exchange(&why_was, why) && why) LOG("[nvn] 40 fps: %s, so the frame step holds 30", why);
+        c = why ? 30 : 40;
+    }
+    atomic_store_explicit(&g_fs_cap, c, memory_order_relaxed);
+    return c;
 }
 static int fstep_on(void) { return fps_step_cap() != 0; }   // the host decides the steps in whole vsyncs
 // Engine-native frame limiters have no frame-step state page. Their requested
@@ -4307,7 +4360,7 @@ int nvn_fps_high_now(void) { return atomic_load(&g_fs_k) == 1 ? 120 : 60; }   //
 // waits for the next vblank each frame is held to the event's rate whatever the present cap: Unity's NVN device waits until its vblank time (set from the event) passes
 // (The Rogue Prince of Persia: main+0x14f65f0), so at 120 every frame came two ticks late and the hold fell back to 60. The hold's trial at 120 must already have the event at 120
 int nvn_vsync_hz(void) { return fps_high() && atomic_load(&g_fs_k) == 1 && atomic_load(&g_high_cap) == 120 ? 120 : 60; }
-int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == 1 && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
+int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == fstep_kv() && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
     // The interval mode comes from the game profile (present_interval, default game): whether frames follow the present interval the game sets depends on whether the game's logic counts frames, which differs per game. Environment variables override it, and can override the fixed 60 Hz.
@@ -4341,6 +4394,9 @@ static int window_interval(const win_t *o) { present_cfg(o); return g_display_mo
 static int link_wait(const win_t *o, uint64_t timeout_ns) {
     static int hz_was, rate_was, remainder;   // acquire thread only, as with mtl_link_wait_ticks
     if (fps_high()) { int t = present_itv(o) * mtl_link_rate() / 120; return mtl_link_wait_ticks(t < 1 ? 1 : t, timeout_ns); }   // the hold, in ticks of 1/120 s, on a link at 120 or 60 Hz
+    // A frame step in ticks of 1/120 s: the hold on a link at 120, 60 or 30 Hz, rounded up, so a hold the link cannot show (3 ticks on a 60 Hz link while it changes to 120) stays
+    // longer (2 refreshes), not shorter; whole vsyncs take the link ticks mtl_link_wait_tick gives them
+    if (fstep_t120() && fps_present_cap()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_wait_ticks(t < 1 ? 1 : t, timeout_ns); }
     int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
     if (hz != hz_was || rate != rate_was) { remainder = 0; hz_was = hz; rate_was = rate; }
     if (hz) {
@@ -4405,10 +4461,11 @@ static int fstep_hold(void) {
 // The longest hold the frame step may give at cap c (nvn_fstep_next's kmax). fps_hold decides first at every target (upstream 0a554d79f): off keeps it at the cap's vsyncs
 // (1 tick at 120, 2 when capped to 60); on keeps the 120 rule, where three late frames step down to 60 so games that step by their target keep real speed, and no further
 static int fstep_kmax(int c) {
-    int kmin = fstep_hz() / c;
+    int kmin = fstep_hz() / c, kv = fstep_kv();   // in ticks of 1/120 s (fstep_t120) the holds of vsyncs twice as large, and 40 falls back to 30 (4 ticks) and no further
     if (!fstep_hold()) return kmin;
     if (fps_high()) return 2;
-    return kmin >= 2 ? 2 : FSTEP_MAX;
+    if (c == 40 && kv == 2) return 4;
+    return kmin >= 2 * kv ? 2 * kv : FSTEP_MAX * kv;
 }
 // Short bursts on the CPU side at hold 1 (nvn_fstep.h nvn_fstep.backoff, FSTEP_BURST_N): the profile's fps_hold_backoff, double (the default: they step up, and a held probe's
 // run at hold 1 they end is a failed probe that doubles the waits up to 8 s) or burst (Ocarina of Time: they are paid back without a step up, so they end no run);
@@ -4509,6 +4566,7 @@ static int drs_scale_on(void) {
 static double drs_target_fps(void) {
     float page = 0; int fixed = 0;
     if (dm_fps_state) { memcpy(&page, dm_fps_state, sizeof page); fixed = (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED); }
+    if (atomic_load_explicit(&g_fs_cap, memory_order_relaxed) == 40 && page > 40) page = 40;   // the frame step's 40 fps cap, as the clock rescue reads it
     if (dm_fctl_hold30()) return 30;
     return nvn_rescue_target(dm_fps_state ? &page : NULL, fixed, dm_fps_state ? 0 : dm_fctl_top_fps());
 }
@@ -4576,8 +4634,9 @@ void nvn_heat_tick(uint64_t presents) {
 // Once per present, before this frame's period is taken: the time since the previous frame's start (shown) and the frame's cost decide this frame's hold and the next frame's step.
 // Cost = max(CPU: the time between the frames' starts without the pacing wait, GPU: the latest finished frame's GPU time), in vsyncs
 static void fstep_tick(const win_t *o, int c) {
-    static uint64_t prev, t0, v0, fixed_sum, held[FSTEP_MAX + 1]; static int nlog;
+    static uint64_t prev, t0, v0, fixed_sum, held[FSTEP_HOLD_TOP + 1]; static int nlog;
     const double v = 1e9 / fstep_hz();
+    const int t120 = fstep_t120(), kv = t120 ? 2 : 1;   // ticks of 1/120 s (a FRAME_STEP_120 stub): every count below in them, the late margin twice as large
     uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait, aw = g_fs_start ? g_fs_away : away_ns(); g_fs_start = g_fs_wait = 0;
     static uint64_t prev_aw; double away_ms = prev ? (aw - prev_aw) / 1e6 : 0; prev_aw = aw;   // of the time since the previous frame's start, the stay in the background
     double shown = prev ? (st - prev) / v : 0, gpu = 0; prev = st;
@@ -4585,18 +4644,19 @@ static void fstep_tick(const win_t *o, int c) {
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
     int kmin = fstep_hz() / c, kmax = fstep_kmax(c), k0 = g_fs.k,   // at 120 fps a late frame steps down to 60 while fps_hold allows it, and no further (fstep_kmax)
          kmin0 = g_fs.kmin, probe0 = g_fs.probe, pinned0 = g_fs.pinned;
-    int fixed = dm_fps_state ? (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED) : 0;
+    int fixed = dm_fps_state ? (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED) * kv : 0;   // the game writes it in vsyncs
     uint64_t probes0 = g_fs.probes, failed0 = g_fs.failed, late0 = g_fs.late, bursts0 = g_fs.bursts;
     // A screen whose rate is not a multiple of 60 (144, 165 Hz) shows the link's 1/60 s ticks on their nearest refreshes (nvn_mtl.m link_range), so a frame on time can show for one
     // refresh more than its hold: a cheap 50 ms frame shows 54.5 ms at 165 Hz, which counted as late kept the hold at 20 fps for good
-    int hz = front_screen_max_fps(); g_fs.shown_slack = hz > fstep_hz() && hz % fstep_hz() && mtl_link_active() ? (double)fstep_hz() / hz : 0;
+    // (the link's 1/60 s ticks, or its 1/120 s ones at 40 fps and 120: in frame-step units fstep_hz() / hz, twice 60 / hz in ticks of 1/120 s at 60 and 30)
+    int hz = front_screen_max_fps(), lhz = fps_high() || c == 40 ? 120 : 60; g_fs.shown_slack = hz > lhz && hz % lhz && mtl_link_active() ? (double)fstep_hz() / hz : 0;
     // A movie above 30 fps holds kmin while it plays (nvn_fstep.pin); its frames teach the GPU reference nothing about the game's scenes
     int fast = movie_fast(), mfps = fast ? dm_movie_fps() : 0;
     g_fg.noretry = !mtl_fstep_gpu_retry_on();
     int cslow = fstep_cpu_slowed(o->presents), gslow = !fast && nvn_fstep_gpu_slowed(&g_fg, gpu, &g_fs, kmin) && dm_thermal_now() <= 1 && !dm_low_power_now();   // same gates as the CPU's
     if (fast != g_fs.pin) {
         static int nmv;
-        if (nmv++ < 40) { if (fast) LOG("[nvn] frame step: a %d fps movie plays from present %llu: hold %d %s until it ends (no steps up, trials or probes; its pictures follow their times)", mfps, (unsigned long long)o->presents, kmin, fps_high() ? "ticks of 1/120 s" : "vsyncs");
+        if (nmv++ < 40) { if (fast) LOG("[nvn] frame step: a %d fps movie plays from present %llu: hold %d %s until it ends (no steps up, trials or probes; its pictures follow their times)", mfps, (unsigned long long)o->presents, kmin, fstep_unit());
                           else LOG("[nvn] frame step: the movie ended at present %llu: steps up and probes from hold %d again", (unsigned long long)o->presents, kmin); }
         g_fs.pin = fast;
     }
@@ -4610,20 +4670,20 @@ static void fstep_tick(const win_t *o, int c) {
         if (a < 0) g_fs.screen = 2; else if (a > 0 && b > 0) g_fs.screen = pres_shifted_ms(pn, a, b) > 1.25 * pres_expect_ms(pn) ? 2 : 1;
         static uint16_t slow_bits; static int slow_k; int k = g_fs.k ? g_fs.k : kmin;
         if (k != slow_k) { slow_k = k; slow_bits = 0; }   // judged against the hold in force, not the frames before a step
-        slow_bits = (uint16_t)(slow_bits << 1 | (shown > k + FSTEP_LATE));
+        slow_bits = (uint16_t)(slow_bits << 1 | (shown > k + FSTEP_LATE * kv));
         if (__builtin_popcount(slow_bits) >= 12) g_fs.screen = 2;
     }
     // A probe's grace lasts while its frames keep getting cheaper (nvn_fstep.h FSTEP_RAMP): macOS raises the GPU clock for the shorter deadline over seconds, not the iPhone's 30 frames
     // (Breath of the Wild on an M5 Pro: the probe's 33 frames took the clock 338 → 432 MHz and its GPU time 24.8 → 18.5 ms, then it failed at 22 ms frames; hold 1 needed about 560 MHz)
     g_fs.ramp = mtl_probe_ramp_on();
-    g_fs.per_vsync = fstep_hz() / 60;
+    g_fs.per_vsync = fstep_hz() / 60; g_fs.t120 = t120;
     g_fs.smax = dm_fps_step_max;   // the stub's largest step (Mario Kart World: 2): frames held longer than the game steps would play in slow motion (upstream 1e3fd031)
     g_fs.no_payback = fps_high();   // at 120 fps a game may step by its target, not by the step: a late frame is slow motion there, so three raise the hold whatever the average (while fps_hold allows it, fstep_kmax)
     g_fs.backoff = fstep_backoff(); g_fs.gpu = gpu;
     const int away = away_ms > 0 && fstep_resume(); g_fs.away = away;   // fps_resume: the frame across a stay in the background is on time and owes nothing
     const int heat_v = nvn_fstep_nothold(&g_fs, kmin, shown, cost, gpu, away_ms > 0);   // the heat ladder's "60 not holding", judged on the frame that just ended (before the step)
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || gslow);
-    nvn_heat_frame_h(heat_v, shown, nvn_fstep_fit60(&g_fs, fstep_hz() / 60), kmin, heat_hitch());
+    nvn_heat_frame_h(heat_v, shown / kv, nvn_fstep_fit60(&g_fs, fstep_hz() / 60), kmin, heat_hitch());   // the window's frame lengths in vsyncs, as before ticks
     // The last frames' CPU and GPU (vsyncs) and whether each was late, for the reason a step up gives (DM_FIELD_LOG): which side of the frame the late ones ran long on
     static double rc[3], rg[3]; static uint32_t lbits; static unsigned ri;
     lbits = lbits << 1 | (g_fs.late != late0); rc[ri % 3] = cpu; rg[ri % 3] = gpu; ri++;
@@ -4631,7 +4691,7 @@ static void fstep_tick(const win_t *o, int c) {
     atomic_store(&g_fs_k, g_fs.k);
     held[g_fs.k]++; if (fixed) fixed_sum += (uint64_t)n;   // the stubs count only the host's steps
     static int fixed_was, nfix;
-    if (fixed != fixed_was && nfix < 40) { nfix++; if (fixed) LOG("[nvn] frame step: the game fixes its own step at %d vsyncs at present %llu", fixed, (unsigned long long)o->presents); else LOG("[nvn] frame step: the game hands the step back to the host at present %llu", (unsigned long long)o->presents); }
+    if (fixed != fixed_was && nfix < 40) { nfix++; if (fixed) LOG("[nvn] frame step: the game fixes its own step at %d vsyncs at present %llu", fixed / kv, (unsigned long long)o->presents); else LOG("[nvn] frame step: the game hands the step back to the host at present %llu", (unsigned long long)o->presents); }
     fixed_was = fixed;
     // The change lines: 40 in a run (DM_FIELD_LOG=0, as in X1.0), else 40 in each window of 1800 presents, whose game time line counts every change
     const int flog = field_log(); static int nwin; int *nl = flog ? &nwin : &nlog;
@@ -4648,13 +4708,13 @@ static void fstep_tick(const win_t *o, int c) {
         // without the pacing wait, against their GPU; the late line is the hold + FSTEP_LATE); a fit trial says what fitted
         char up[200] = "3 late frames", fit[96] = "trial";
         if (flog) {
-            double mc = fmax(rc[0], fmax(rc[1], rc[2])), mg = fmax(rg[0], fmax(rg[1], rg[2])), line = k0 + FSTEP_LATE;
+            double mc = fmax(rc[0], fmax(rc[1], rc[2])), mg = fmax(rg[0], fmax(rg[1], rg[2])), line = k0 + FSTEP_LATE * kv;
             snprintf(up, sizeof up, "3 late frames in a row, %d of the last 30; their CPU at most %.2f, GPU at most %.2f: %s", __builtin_popcount(lbits & 0x3fffffffu), mc, mg,
                      mg <= line ? "the CPU side" : mc <= line ? "the GPU" : "the CPU and the GPU");
             snprintf(fit, sizeof fit, "fit trial: %d frames in a row costing at most %.2f of hold %d", FSTEP_RUN, FSTEP_FIT, g_fs.k);
         }
-        LOG("[nvn] frame step: hold %d → %d %s at present %llu (%s; cost %.2f, GPU %.2f%s)%s", k0, g_fs.k, fps_high() ? "ticks of 1/120 s" : "vsyncs", (unsigned long long)o->presents,
-            fixed ? "the game's own step" : kmin0 > FSTEP_MAX ? "the game's own step ended" : g_fs.pinned && !pinned0 ? "a fast movie" : kmin != kmin0 ? "the cap changed" : g_fs.k > k0 ? up : g_fs.probes != probes0 ? why : fit, cost, gpu, held, ++*nl == 40 ? cutm : "");
+        LOG("[nvn] frame step: hold %d → %d %s at present %llu (%s; cost %.2f, GPU %.2f%s)%s", k0, g_fs.k, fstep_unit(), (unsigned long long)o->presents,
+            fixed ? "the game's own step" : kmin0 > FSTEP_KMIN_MAX ? "the game's own step ended" : g_fs.pinned && !pinned0 ? "a fast movie" : kmin != kmin0 ? "the cap changed" : g_fs.k > k0 ? up : g_fs.probes != probes0 ? why : fit, cost, gpu, held, ++*nl == 40 ? cutm : "");
     }
     static int pann;   // the failed-probe line said the probes are held off (nvn_fstep_pheld), and no line has said they are allowed again
     if (probe0 == 1 && g_fs.probe != 1 && !fixed && *nl < 40) {   // whether the controller raised the clock for the shorter deadline, and what the probe measured at kmin
@@ -4698,17 +4758,23 @@ static void fstep_tick(const win_t *o, int c) {
     char wn[200] = ""; static uint64_t wl, wp, wu, wd, wpr, wf; static double wdr;
     if (flog && o->presents % 1800 == 0) {
         int w = snprintf(wn, sizeof wn, "; in this window %llu late, %llu vsyncs paid back, %.0f dropped, %llu up / %llu down (%llu probes, %llu failed trials)", (unsigned long long)(g_fs.late - wl),
-                 (unsigned long long)(g_fs.paid - wp), g_fs.dropped - wdr, (unsigned long long)(g_fs.ups - wu), (unsigned long long)(g_fs.downs - wd), (unsigned long long)(g_fs.probes - wpr), (unsigned long long)(g_fs.failed - wf));
+                 (unsigned long long)(g_fs.paid - wp), (g_fs.dropped - wdr) / fstep_kv(), (unsigned long long)(g_fs.ups - wu), (unsigned long long)(g_fs.downs - wd), (unsigned long long)(g_fs.probes - wpr), (unsigned long long)(g_fs.failed - wf));
         static uint64_t wb; if (g_fs.backoff && w > 0 && (size_t)w < sizeof wn) snprintf(wn + w, sizeof wn - (size_t)w, ", %llu short bursts on the CPU side paid back without a step up", (unsigned long long)(g_fs.bursts - wb));
         wl = g_fs.late; wp = g_fs.paid; wdr = g_fs.dropped; wu = g_fs.ups; wd = g_fs.downs; wpr = g_fs.probes; wf = g_fs.failed; wb = g_fs.bursts; nwin = 0;
     }
     if (!dm_fps_state) {   // 120 fps: no game clock to read; the frames at each hold say how much of the time it held 120
         if (o->presents % 1800 == 0) { LOG("[nvn] 120 fps: held 1 / 2 ticks %llu / %llu frames, %llu late, %llu up / %llu down (%llu probes, %llu failed trials)%s", (unsigned long long)held[1], (unsigned long long)held[2], (unsigned long long)g_fs.late, (unsigned long long)g_fs.ups, (unsigned long long)g_fs.downs, (unsigned long long)g_fs.probes, (unsigned long long)g_fs.failed, wn); memset(held, 0, sizeof held); }
     } else if (o->presents % 1800 == 0) {   // game time against real time (1.000 = normal speed; lower when a device cannot hold 20 fps or after long stalls)
-        uint64_t vs = __atomic_load_n((uint64_t *)(dm_fps_state + 0x30), __ATOMIC_RELAXED) + fixed_sum, t = now_ns();
-        if (t0) LOG("[nvn] frame step: game time %.2f s in %.2f s (%.3f of real time); held 1 / 2 / 3 vsyncs %llu / %llu / %llu frames, %llu late, %llu vsyncs paid back, %.0f dropped, %llu up / %llu down (%llu probes, %llu failed trials)%s",
-                    (vs - v0) / 60.0, (t - t0) / 1e9, (vs - v0) / 60.0 / ((t - t0) / 1e9), (unsigned long long)held[1], (unsigned long long)held[2], (unsigned long long)held[3],
+        uint64_t vs = __atomic_load_n((uint64_t *)(dm_fps_state + 0x30), __ATOMIC_RELAXED) + fixed_sum, t = now_ns();   // the units stepped: vsyncs, or ticks of 1/120 s
+        const double ups = 60.0 * kv;
+        // In ticks of 1/120 s with no odd hold in the window (60 and 30 fps), the line in vsyncs as before (scripts/devlog.py reads it): held 1 / 2 / 3 vsyncs are 2 / 4 / 6 ticks;
+        // with a hold of 3 (40 fps) the ticks themselves. A paid-back frame counts once either way, and its step is q ticks more than its hold (nvn_fstep.h)
+        if (t0 && t120 && (held[3] || held[5])) LOG("[nvn] frame step: game time %.2f s in %.2f s (%.3f of real time); held 2 / 3 / 4 / 6 ticks of 1/120 s %llu / %llu / %llu / %llu frames, %llu late, %llu frames paid back, %.0f ticks dropped, %llu up / %llu down (%llu probes, %llu failed trials)%s",
+                    (vs - v0) / ups, (t - t0) / 1e9, (vs - v0) / ups / ((t - t0) / 1e9), (unsigned long long)held[2], (unsigned long long)held[3], (unsigned long long)held[4], (unsigned long long)held[6],
                     (unsigned long long)g_fs.late, (unsigned long long)g_fs.paid, g_fs.dropped, (unsigned long long)g_fs.ups, (unsigned long long)g_fs.downs, (unsigned long long)g_fs.probes, (unsigned long long)g_fs.failed, wn);
+        else if (t0) LOG("[nvn] frame step: game time %.2f s in %.2f s (%.3f of real time); held 1 / 2 / 3 vsyncs %llu / %llu / %llu frames, %llu late, %llu vsyncs paid back, %.0f dropped, %llu up / %llu down (%llu probes, %llu failed trials)%s",
+                    (vs - v0) / ups, (t - t0) / 1e9, (vs - v0) / ups / ((t - t0) / 1e9), (unsigned long long)held[kv], (unsigned long long)held[2 * kv], (unsigned long long)held[3 * kv],
+                    (unsigned long long)g_fs.late, (unsigned long long)g_fs.paid, g_fs.dropped / kv, (unsigned long long)g_fs.ups, (unsigned long long)g_fs.downs, (unsigned long long)g_fs.probes, (unsigned long long)g_fs.failed, wn);
         t0 = t; v0 = vs; memset(held, 0, sizeof held);
     }
 }
@@ -4737,7 +4803,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     int c = fps_step_cap();
     dr_tick();
     drs_gpu_tick(o->presents);   // GPU headroom under the game's dynamic resolution (DM_DRS_GPU_TARGET)
-    if (dm_fps_state) { static int was; int th = 0; if (c != was) { LOG("[nvn] frame step cap %d → %d fps at present %llu%s", was, c, (unsigned long long)o->presents, c == 30 && was == 60 ? (movie_30() ? " (movie playing)" : (th = thermal_capped()) & CAP_HEAT ? " (thermal state serious)" : th ? " (Low Power Mode)" : "") : ""); was = c; } }
+    if (dm_fps_state) { static int was; int th = 0; if (c != was) {
+        const char *why = c == 30 && was > 30 ? (movie_30() ? " (movie playing)" : (th = thermal_capped()) & CAP_HEAT ? " (thermal state serious)" : th ? " (Low Power Mode)" : nvn_fstep_target(dm_fps_state) > 30 ? " (40 fps not shown here: the line above)" : "")
+                        : c == 40 ? (nvn_fstep_target(dm_fps_state) <= 40 ? " (DM_FPS_TARGET 40: 3 ticks of 1/120 s a frame)" : atomic_load(&g_heat_40) ? " (heat ladder: 40 fps)" : " (DM_FPS_40)") : "";
+        LOG("[nvn] frame step cap %d → %d fps at present %llu%s", was, c, (unsigned long long)o->presents, why); was = c; } }
     if (c) fstep_tick(o, c);
     nvn_engine_hold_tick(o->presents);   // before the limiter is written: it and the present cap flip together
     dm_fps_lock_tick();   // after the frame step: at 120 fps the target follows the hold just decided
@@ -4873,7 +4942,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           // "Long" is relative to recent conditions: when running steadily at 30 fps (menus / windowless host) or under sustained overload, every frame is > 20 ms; those are not long frames and must not flood the log - a frame has to be 40% above the sliding mean of the last 16 frames to count.
           // The mean lags a step of the hold by 8-9 frames, so a frame of two or three vsyncs that the frame step (or the game's own interval) asked for is judged against its hold as well (nvn_fstep.h nvn_lf_long)
           static nvn_lfmean lm = {16.7, 8};
-          double held = r->hold > 1 ? r->hold * 1000.0 / fstep_hz() : 0;
+          double held = r->hold > fstep_kv() ? r->hold * 1000.0 / fstep_hz() : 0;   // longer than one vsync (2 ticks of 1/120 s at 60 in ticks: no hold, as one vsync was)
           int lng = r->f == f - 8 && nvn_lf_long(&lm, r->fr, g, held);
           if (on && lng && f - 8 > 0) { char b[3584]; int n;
               n = snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; draws with a hybrid pipeline %u",

@@ -39,7 +39,7 @@ What it reads (docs/development.md, Reading a device log):
   frame rate         [nvn] the game sets present interval A → B (from …): how often the game changed its own interval, to 2 or more and back to 1; [nvn] frame-rate
                      controller: the host's probes of a game's own controller (hle_fctl.c: probe, back at interval 1, held 8 s, failed, dropped; its summary lines past
                      its 60th event line)
-  events             background and resume, focus changes, thermal state and Low Power Mode changes and the caps they set (the frame step's, an engine frame limit's, a display-mode present cap's), memory warnings and the render targets released sooner at memory pressure (DM_NVN_RT_DEAD_PRESSURE: a low headroom spell's start, each release with the headroom before and after), in-game menu changes, the in-game
+  events             background and resume, focus changes, thermal state and Low Power Mode changes and the caps they set (the frame step's, an engine frame limit's, a display-mode present cap's), memory warnings and the render targets released sooner at memory pressure (DM_NVN_RT_DEAD_PRESSURE: a low headroom spell's start, each release with the headroom before and after; DM_NVN_RT_DEAD_BURST: a load burst's start), the cache trim at a low spell's start (DM_NVN_LOW_TRIM), in-game menu changes, the in-game
                      menu opening and closing (front end: in-game menu open / closed; on the Mac a menu of the menu bar), and a menu open a minute or more or never closed,
                      and what draws the iPhone's touch controls (front end: touch controls drawn into the game's frame / on their layers / hidden: a layer over the
                      game's costs a refresh of display-link lead, so a raised stretch names it)
@@ -162,6 +162,8 @@ RX = {k: re.compile(v) for k, v in {
     'front_change': r'^front end: (thermal state|Low Power Mode) → (\S+) \((\d+) s after launch\)',
     'mem_warning': r'front end: iOS memory warning \((\d+) s after launch\): footprint (\d+) MiB, (\d+) MiB left',
     'rt_low': r'^\[nvn-mtl\] render targets drawn over \(DM_NVN_RT_DEAD_PRESSURE\): headroom to the system memory limit (\d+) MB, under (\d+) MB',   # nvn_mtl.m tu_low_now: a low spell begins
+    'rt_burst': r'^\[nvn-mtl\] render targets drawn over \(DM_NVN_RT_DEAD_BURST\): a load burst, the footprint up (\d+) MB within [\d.]+ s \(\d+ → (\d+) MB\), headroom to the system memory limit (\d+) MB',   # nvn_mtl.m tu_burst_read: a load burst begins
+    'low_trim': r'^\[nvn-mtl\] memory trim \(low headroom\): ([\d.]+) MB in all',   # nvn_mtl.m mtl_trim_at level TRIM_LOW (DM_NVN_LOW_TRIM): the caches trimmed at a low spell's start
     'rt_press': r'^\[nvn-mtl\] render targets drawn over and unused for [\d.]+ s, released at ([^(]+?) \(DM_NVN_RT_DEAD_PRESSURE\): (\d+) textures, (\d+) MB \(and \d+ resolution-family members '
                 r'in \d+ whole families, their heaps ([\d.]+) MB\).*?headroom to the system memory limit (?:(\d+) → (\d+) MB|none)',   # nvn_mtl.m tu_press_line: what went sooner, once the GPU was done with it
     'focus': r'^oe focus state → (\d+)( \(library applet (?:open|closed)\))?',
@@ -411,6 +413,8 @@ def scan(lines: list[str]) -> tuple[dict[str, list[tuple[int, Any, int]]], list[
                   + (f' (thermal state {m.group(1)} for {m.group(2)} s)' if m.group(2) else f' (thermal state {m.group(1)} after {m.group(3)} s away)'), 'cap', None)
         elif kind == 'mem_warning' and m: ev = (f'memory warning, {m.group(3)} MiB left', 'memory', float(m.group(1)))
         elif kind == 'rt_low' and m: ev = (f'headroom under {m.group(2)} MB ({m.group(1)} MB): render targets drawn over released sooner', 'memory', None)
+        elif kind == 'rt_burst' and m: ev = (f'load burst, footprint up {m.group(1)} MB to {m.group(2)} MB (headroom {m.group(3)} MB): render targets drawn over released sooner', 'memory', None)
+        elif kind == 'low_trim' and m: ev = (f'memory trim at low headroom: {round(float(m.group(1)))} MB', 'memory', None)
         elif kind == 'rt_press' and m: ev = (f'render targets released at {m.group(1)}: {m.group(2)}, {int(m.group(3)) + round(float(m.group(4)))} MB'
                                              + (f' (headroom {m.group(5)} → {m.group(6)} MB)' if m.group(5) else ''), 'memory', None)
         elif kind == 'controller' and m: ev = (f"controller '{m.group(1)}' {m.group(2)}", 'controller', None)

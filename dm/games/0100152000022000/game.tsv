@@ -59,3 +59,7 @@ present_trim	60
 # main+0x64a680 and its 7 entry wrappers to main+0x64b028, and main+0xa69bb8. Each range starts and ends at a function boundary of main's eh_frame (the study's draft ran into three
 # functions past them). Checked on 158c0c73 by disassembly (2026-11-29); 4.0.0's main is not covered
 pass_lr_skip	158c0c7399aabd7bf83795c2ef3484c7:0x626900-0x626a70,0x62e820-0x62e980,0x6340a0-0x634a44,0x64a59c-0x64b028,0xa69bb8-0xa69c60
+# Battery Saver plays in handheld mode (the owner's choice; NX18-X2.0 s1-ghidra-2026-11-29.md P1): the game's own 720p handheld path, 44% of the docked pixels (estimate: GPU
+# 8.3 -> 4.5-5.5 ms). The Console mode tile moves to Handheld with the chip (settings.py TILE_PRESETS), Balanced and Quality stay docked. Whether the game resizes on the operation
+# mode notification while it runs is not traced: an in-game preset change may need the next start. Player 1 is the Handheld npad then (hle_hid.c); a controller still plays it
+preset	battery	DM_OPMODE=0

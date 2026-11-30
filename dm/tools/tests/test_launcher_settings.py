@@ -611,6 +611,43 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertNotIn('DM_NVN_PASS_ALT_LR', {r['env'] for r in on['settings']})   # no new row (few settings)
         with self.assertRaises(SystemExit): listed('preset\tbattery\tDM_NVN_PASS_ALT_LR=0\n')   # only 1: off is the host's default
 
+    def test_luigis_mansion_3_quality_keeps_the_30_fps_budgets(self):   # DM_LM3_DRS60=0 (its patches.py drs60): Quality's full picture at 60; Balanced and Battery Saver take the default, 1
+        self.assertEqual(settings.PRESET_ENV['DM_LM3_DRS60'], {'0'})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+            os.environ.pop('SETTINGS_PLATFORM', None)
+            out = settings.build('0100DCA0064A6000', tmp, Path(tmp) / 'control.nacp')
+        self.assertEqual(out['preset_env']['quality'].get('DM_LM3_DRS60'), '0')
+        self.assertNotIn('DM_LM3_DRS60', str({p: v for p, v in out['preset_env'].items() if p != 'quality'}))
+        self.assertNotIn('DM_LM3_DRS60', {r['env'] for r in out['settings']})   # no new row (few settings)
+        self.assertEqual(out['presets'], ['battery', 'balanced', 'quality'])
+
+    def test_battery_saver_may_move_console_mode_to_handheld(self):   # settings.py TILE_PRESETS: the one quick tile a profile's preset row may move (NX18-X2.0 s1-ghidra P1)
+        self.assertEqual(settings.TILE_PRESETS, {'DM_OPMODE': {'battery': {'0'}}})
+        def listed(gid, extra=''):
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp) / gid; d.mkdir()
+                (d / 'game.tsv').write_text((ROOT / 'dm/games' / gid / 'game.tsv').read_text(encoding='utf-8') + extra, encoding='utf-8')
+                with patch.object(settings.game, 'load', return_value=settings.game.Game(d)), patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                        patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                    os.environ.pop('SETTINGS_PLATFORM', None)
+                    return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        for gid in ('01006A800016E000', '0100152000022000', '010074F013262000', '010069C01AB82000', '0100B04011742000'):   # Smash, MK8D, XC3, SMT V, MHR
+            with self.subTest(gid=gid):
+                out = listed(gid); rows = {r['env']: r for r in out['settings']}
+                op = rows['DM_OPMODE']
+                self.assertEqual((op['default'], op['preset'], op.get('level')), ('1', {'battery': '0', 'quality': '1', 'performance': '1'}, 'basic'))   # Handheld in Battery Saver; Balanced, Quality docked; still a quick tile
+                self.assertIn('battery', out['presets']); self.assertIn('DM_OPMODE', out['moves']['battery'])
+                self.assertNotIn('DM_OPMODE', out['moves'].get('quality', []))
+                self.assertNotIn('DM_OPMODE', str(out.get('preset_env', {})))   # the row itself moves: no host switch beside it
+                self.assertEqual(conforms(out, schema, schema), [])
+        lm3 = {r['env']: r for r in listed('0100DCA0064A6000')['settings']}
+        self.assertNotIn('preset', lm3['DM_OPMODE'], 'a game without the profile row: no preset touches Console mode')
+        smash = '01006A800016E000'
+        for bad in ('preset\tquality\tDM_OPMODE=0\n', 'preset\tbattery\tDM_OPMODE=1\n', 'preset\tbattery\tDM_LANG=ja\n', 'preset\tbattery\tDM_RUMBLE=0\n'):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as e: listed(smash, bad)   # only Handheld, only in Battery Saver, only Console mode
+            self.assertIn('a row no preset moves', str(e.exception))
+
     def test_quality_never_gets_lossy_compression(self):   # DM_NVN_LOSSY (nvn_mtl.m lossy_why): on by default (Battery Saver, Balanced, Custom), 0 in every game's Quality (HOST_PRESET_ENV)
         self.assertEqual(settings.HOST_PRESET_ENV, {'quality': {'DM_NVN_LOSSY': '0'}})
         self.assertEqual(settings.PRESET_ENV['DM_NVN_LOSSY'], {'0'})   # a profile may only take it off, never on: on is the host's default

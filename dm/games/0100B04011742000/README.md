@@ -50,6 +50,14 @@ Game-specific findings. The general host changes they led to are listed under [F
 - Shadow vertex inputs: 16,781 side libraries, 344 MB on iOS (21% of its shader libraries, 1.5% of its IPA); its Mac and iPhone runs so far load none. Its 8- and 16-bit integer formats feeding float inputs (red line 99, about 60,000 vertices per submission on its Mac route into the opening) still go through the CPU, since shadows cover only integer inputs.
 - **Geometry shaders** (53) do not translate: SPIRV-Cross writes `unknown main0_out main0()` for the geometry stage, and Metal has none.
 
+## Battery Saver: handheld mode
+
+- **The change** (`game.tsv` `preset battery DM_OPMODE=0`; the owner's choice, NX18-X2.0 s1-ghidra-2026-11-29.md P1): **Battery Saver** sets the Console mode tile to **Handheld** (the one quick tile a profile's preset may move, `settings.py` `TILE_PRESETS`), beside its 30 fps. **Balanced** and **Quality** keep **Docked**.
+- **What the game does with it:** RE Engine sets its window up at 1280x720 handheld (`GetOperationMode` at `main+0x6b0f8b0`), reads the mode again in its MessageSuperviseThread (`main+0x6bc8fc4`, `main+0x6bc8de0` / `+0x6bc90d0`; notifications turned on at `main+0x6bc8adc`) and reads `GetDefaultDisplayResolution` (`hle_oe.c`: 1280x720 handheld) at every begin-frame (`main+0x770eff4`), so a preset picked in the in-game menu should apply at once. Probably the game's largest GPU lever; not measured yet.
+- **Input:** Player 1 is the Handheld controller then (`hle_hid.c` `connected_id`, Npad id 0x20, style Handheld): a controller, the touch controls and the keyboard all feed it, as they feed No1 docked, and players 2-8 stay on No2-No8. Touches the controls do not take reach the game's touch screen in handheld mode, as on a Switch in your hands.
+- **Phone check (Battery Saver):** Kamura and one hunt: Vitals' GPU and power lower than Balanced, the HUD, the map and the item bar whole; the controller drives the hunter, the camera and the Wirebugs; then the preset picked in the in-game menu: the picture changes within a second with no long hitch.
+- **Off:** pick **Docked** on the Console mode tile (the presets read *Custom (from Battery Saver)*), or `DM_OPMODE=1` in `env.txt`, which fixes the tile so no preset moves it.
+
 ## Movies
 
 - H.264 (type 1) into the client's NVN texture (output 3 = RGBA, mode 2), with AAC 5.1 sound (type 4, PCM16). VideoToolbox decodes to BGRA for that mode (`mavc_set_rgba`), and AAC goes through AudioToolbox's converter with an MPEG-4 ES descriptor built from the AudioSpecificConfig in `csd-0`. The game ends a stream with time −1 and the whole 4 MB input buffer as its length: that packet carries no data (decoding it gave VideoToolbox −12909 and AudioToolbox −50). It also deletes its decoders (`D0`), so the host frees the object with the game's `operator delete` after its own state. Its movies never bring parameter sets to `Configure`.

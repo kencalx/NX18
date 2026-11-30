@@ -3597,6 +3597,7 @@ static void pkg_spare_trim(void);   // packaged-texture spares let go when idle 
 static void fb_trim_idle(void);   // same-pass feedback snapshots let go when idle (FB_SNAP_IDLE)
 static void bcrt_trim_idle(void); static uint64_t bcrt_trim(uint64_t idle_ns, uint64_t fence, int *nout);   // render-target shadows let go when idle (BCRT_IDLE_NS) or trimmed
 static _Atomic int g_trim_req;   // a memory pressure level that asks for a trim at the next submission's start (mtl_pressure); 0: none
+static _Atomic uint64_t g_trim_press_at;   // when the last trim of a warning, critical or low-headroom level ran (CLOCK_UPTIME_RAW ns; mtl_trim_at): DM_NVN_LOW_TRIM's rate limit (tu_low_trim_ask)
 static _Atomic uint64_t g_trim_n, g_trim_bytes;   // trims and their bytes, in total (the memory line)
 static int g_trim_last_lv;   // the last trim's level (mtl_trim_at; the tests)
 static _Atomic uint64_t g_fbc_n, g_fbc_bytes, g_fbc_freed, g_fbc_freed_bytes;   // feedback snapshot textures kept and their bytes (at the last look, fb_trim); let go and their bytes, in total (the memory line)
@@ -5571,6 +5572,7 @@ static nvn_hmap g_ghost = {.klen = 8}; static uint64_t g_ghost_puts;
 // finalized: each submission's pool walk made their views again (they retire with it, treg_finish_submission) and the cache, live textures only, kept none: about 35,000 Metal texture views
 // a second on an M4 Max, 2.8 s of the replay thread's 26 s in a 60 s Time Profiler trace. DM_NVN_VC_GHOST=0: live textures only, as before
 static int g_vc_ghost = -1;   // a unit test may set it
+static uint64_t g_retired_kept;   // views of retired registrations kept past their submission (treg_keep_until, DM_NVN_RETIRED_KEEP), in total, under g_rmu
 static int vc_ghost_on(void) {
     if (g_vc_ghost < 0) { const char *e = getenv("DM_NVN_VC_GHOST"); g_vc_ghost = !(e && !strcmp(e, "0")); if (!g_vc_ghost) MLOG("DM_NVN_VC_GHOST=0: the view cache keeps live textures' views only, as before"); }
     return g_vc_ghost;
@@ -10146,9 +10148,9 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *), mtl_vc_ways_stats(uint64_t *, uint64_t *); uint64_t mtl_vc_ghost_sets(void); void mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *), mtl_tba_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void);
       unsigned vn; uint64_t vh, vm, vg, ve, tb, tm, tf, tc, tcb, ga, gab, gas, gac;
       mtl_vc_stats(&vn, &vh, &vm); mtl_vc_ways_stats(&vg, &ve); mtl_tb2_stats(&tb, &tm, &tf, &tc, &tcb); mtl_tba_stats(&ga, &gab, &gas, &gac);
-      MLOG("texture views by texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu live ones evicted from a full set, %llu sets grown; DM_NVN_VC_WAYS; sets made for finalized textures %llu, DM_NVN_VC_GHOST); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
+      MLOG("texture views by texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu live ones evicted from a full set, %llu sets grown; DM_NVN_VC_WAYS; sets made for finalized textures %llu, DM_NVN_VC_GHOST; views of finalized textures kept past their submission %llu, DM_NVN_RETIRED_KEEP); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
            "(tbuf_as_2d); buffer textures below the alignment copied on the GPU %llu times (%llu MB, render passes split %llu), on the CPU %llu times (tba_prepare); texture type mismatches no view bridges %llu in total (tex_mis_note)",
-           vn, (unsigned long long)vh, (unsigned long long)vm, (unsigned long long)ve, (unsigned long long)vg, (unsigned long long)mtl_vc_ghost_sets(), (unsigned long long)tb, (unsigned long long)tm, (unsigned long long)tf, (unsigned long long)tc, (unsigned long long)(tcb >> 20),
+           vn, (unsigned long long)vh, (unsigned long long)vm, (unsigned long long)ve, (unsigned long long)vg, (unsigned long long)mtl_vc_ghost_sets(), (unsigned long long)g_retired_kept, (unsigned long long)tb, (unsigned long long)tm, (unsigned long long)tf, (unsigned long long)tc, (unsigned long long)(tcb >> 20),
            (unsigned long long)ga, (unsigned long long)(gab >> 20), (unsigned long long)gas, (unsigned long long)gac, (unsigned long long)mtl_tex_mis_count()); }
     if (g_allocprof > 0) { char ab[256]; int o = 0; for (int i = 0; i < g_alloc_n && o < 200; i++) o += snprintf(ab + o, sizeof ab - o, " #%d %llu MB", i, (unsigned long long)(g_alloc4[i].allocatedSize >> 20));
         for (int i = 0; i < (int)g_up_nslots && o < 240; i++) o += snprintf(ab + o, sizeof ab - o, " up%d %llu", i, (unsigned long long)(g_up_alloc4[i].allocatedSize >> 20));
@@ -12509,7 +12511,7 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view, *view_fam; ui
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *alt2, *alt2_of; uint64_t alt2_rid; uint8_t alt2_type;   // the alt view before it (DM_NVN_TEX_ALT2): an ID read as two types, or from two views, keeps both
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
-                 int prev, next, retired, gone; uint64_t transient_sub; uint8_t tt1;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views)
+                 int prev, next, retired, gone; uint64_t transient_sub; uint8_t tt1, tlisted;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views); transient_sub: the last submission a retired registration's view lives in (treg_keep_until), tlisted: on g_treg_transient
                  void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no; uint32_t used; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none; reg_frame: the frame of the registration
 static treg_t *g_treg; static int g_ntreg;
 // fam_is_valid / fam_pool_masked for texture ID tid when t is the ID's cached view: its family and geometry were taken when the view was made (tex_by_id_ref), so no walk to the
@@ -12568,6 +12570,38 @@ static void ser_sync(void) {
 }
 static inline uint64_t treg_ep(void) { if (g_ser_gen != g_ser_synced) ser_sync(); return g_treg_ep; }
 static int *g_treg_transient; static size_t g_ntreg_transient, g_treg_transient_cap;
+// How long a retired registration's view lives (DM_NVN_RETIRED_KEEP): a view of a texture the game has finalized (the ID is read late, through tex_mtl) goes at the end of its
+// submission (treg_finish_submission), as nothing may hold that texture past it: a texture tex_put refused (its pool finalized since the reading), or one only this view holds, leaves the
+// residency set behind the submission's fence. When the ghost table holds the view's root texture, though, that texture stays alive and resident until the entry goes, and its eviction or
+// replacement notes the serial (ghost_evict, tex_put_locked, tex_names_move), which sends the ID and the pool tables that name it down the slow path, as a live texture's change does.
+// Such a view then lives to the end of a window of RETIRED_KEEP submissions (aligned, so the views of a window go together and a pool table takes its retired IDs again once a window,
+// pool_snap.sub), not of its own submission. Ocarina of Time keeps reading the IDs of textures it finalized: its pool tables took about 500 such IDs a frame again (about 16 submissions a frame on the
+// Mac), each down tex_by_id's slow path (a texture lookup, a view-cache hit, a retain and later a release, the family lookup): objc_release 0.76 s and fam_owner 0.65 s of the replay
+// thread's 24.7 s in a 60 s Time Profiler trace (M4 Max). Once a window the ID is still resolved again, so its ghost entry is still marked used (ghost_used) while the game reads it.
+// DM_NVN_RETIRED_KEEP=<n>: windows of n submissions (2-4096; 256 by default, about 16 frames of Ocarina of Time on the Mac); 0 or 1: every retired view goes at its submission's end, as before
+enum { RETIRED_KEEP = 256, RETIRED_KEEP_MAX = 4096 };
+static int g_retired_keep = -1;   // a unit test may set it
+static int retired_keep(void) {
+    if (g_retired_keep < 0) { const char *e = getenv("DM_NVN_RETIRED_KEEP"); int v = e && *e ? atoi(e) : RETIRED_KEEP; g_retired_keep = v <= 1 ? 1 : v > RETIRED_KEEP_MAX ? RETIRED_KEEP_MAX : v;
+        if (e && *e) MLOG("DM_NVN_RETIRED_KEEP=%s: %s", e, g_retired_keep > 1 ? "views of finalized textures the ghost table holds live to the end of a window of that many submissions" : "every retired registration's view goes at its submission's end, as before"); }
+    return g_retired_keep;
+}
+// The last submission retired registration rp's view (just made, from base) lives in: the window's last when the ghost table holds base's root texture, else this one. Caller holds g_rmu
+static uint64_t treg_keep_until(const treg_t *rp, id<MTLTexture> base) {
+    int k = retired_keep();
+    if (k <= 1 || rp->gone || !rp->t.serial || !base) return g_sub_serial;
+    id<MTLTexture> root = base; while (root.parentTexture) root = root.parentTexture;
+    uint64_t ser = rp->t.serial; int held = 0;
+    smu_lock();
+    id o = g_ghost.n ? hm_get_id(&g_ghost, &ser) : nil;
+    if (o) { id<MTLTexture> t = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
+        while (t.parentTexture) t = t.parentTexture;
+        held = t && t == root; }
+    pthread_mutex_unlock(&g_smu);
+    if (!held) return g_sub_serial;
+    g_retired_kept++;
+    return (g_sub_serial / (uint64_t)k + 1) * (uint64_t)k - 1;
+}
 // Lock-free copy of texture ID → serial (the replay hot path only needs the serial): texture IDs are 20 bits, fixed 1M entries (BSS, only touched pages are used),
 // release write at registration, relaxed atomic read on the reader side, without entering g_rmu (the former h_ser locked and unlocked on every lookup, thousands of times per frame in the camp)
 static _Atomic uint64_t g_tser[1 << 20];
@@ -12649,11 +12683,14 @@ static void treg_finish_submission(void) {
     if (atomic_load_explicit(&g_vc_ghost_pending, memory_order_relaxed)) { rmu_lock(); vc_ghost_drain(); os_unfair_lock_unlock(&g_rmu); }   // one listed after this look goes at the next submission's end
     if (!g_ntreg_transient) return;
     rmu_lock();
+    size_t keep = 0;   // the views that live on (DM_NVN_RETIRED_KEEP) stay on the list, in order
     for (size_t i = 0; i < g_ntreg_transient; i++) {
-        treg_t *r = &g_treg[g_treg_transient[i]];
-        if (r->retired && r->transient_sub == g_sub_serial) treg_drop_views(r);
+        int id_ = g_treg_transient[i]; treg_t *r = &g_treg[id_];
+        if (r->retired && r->view && r->transient_sub > g_sub_serial) { g_treg_transient[keep++] = id_; continue; }
+        if (r->retired && r->transient_sub <= g_sub_serial) treg_drop_views(r);
+        r->tlisted = 0;
     }
-    g_ntreg_transient = 0;
+    g_ntreg_transient = keep;
     os_unfair_lock_unlock(&g_rmu);
 }
 // Texture views by texture serial and view parameters, beside the per-ID view: KTGL (Age of Calamity) registers a texture into the next ID of a ring before every bind (about 21,000
@@ -12918,7 +12955,7 @@ static void tidle_line(const tidle_tally *ta, uint64_t foot, uint64_t fcap, uint
 // targets drawn over (DM_NVN_RT_DEAD's own pass), the finalized-texture table or frame generation. At most once every TIDLE_TRIM_NS while over the cap; a trim that frees under
 // TIDLE_TRIM_LITTLE (the caches hold little: a cap under what the game needs would trim every minute for nothing) doubles the time to the next, up to TIDLE_TRIM_MAX_NS (said once),
 // and one that frees that much sets it back. DM_MEMORY_TRIM=0 (no trim at all) turns it off too. =0 off
-enum { TRIM_FOOT = 5, TIDLE_TRIM_LITTLE = 64u << 20 }; static const uint64_t TIDLE_TRIM_NS = 60000000000ull, TIDLE_TRIM_MAX_NS = 600000000000ull;
+enum { TRIM_FOOT = 5, TRIM_LOW = 6, TIDLE_TRIM_LITTLE = 64u << 20 }; static const uint64_t TIDLE_TRIM_NS = 60000000000ull, TIDLE_TRIM_MAX_NS = 600000000000ull;   // TRIM_LOW: a low-headroom spell's start (DM_NVN_LOW_TRIM, tu_low_trim_ask)
 static int g_tidle_trim = -1; static uint64_t g_tidle_trim_at, g_tidle_trims, g_tidle_trim_every = 60000000000ull;   // the switch, the last request (ns), requests in all, the wait (the tests)
 static int mem_trim_on(void);   // DM_MEMORY_TRIM (below)
 static void tidle_trim_done(uint64_t freed) {   // mtl_trim_at, after a TRIM_FOOT trim: the next request's wait
@@ -13473,12 +13510,15 @@ static void *tex_by_id_ptr_(int tid) {
             else vc_put(rp->t.serial, rp->t.pool, &k, v);
         }
     }
-    if (rp->retired && rp->transient_sub != g_sub_serial) {
-        if (g_ntreg_transient == g_treg_transient_cap) {
-            g_treg_transient_cap = g_treg_transient_cap ? g_treg_transient_cap * 2 : 64;
-            g_treg_transient = realloc_or_die(g_treg_transient, g_treg_transient_cap * sizeof *g_treg_transient, "the transient texture registrations");
+    if (rp->retired) {   // the view goes at the end of submission transient_sub (treg_finish_submission): this one, or its window's last when the ghost table holds its texture
+        if (!rp->tlisted) {
+            if (g_ntreg_transient == g_treg_transient_cap) {
+                g_treg_transient_cap = g_treg_transient_cap ? g_treg_transient_cap * 2 : 64;
+                g_treg_transient = realloc_or_die(g_treg_transient, g_treg_transient_cap * sizeof *g_treg_transient, "the transient texture registrations");
+            }
+            g_treg_transient[g_ntreg_transient++] = tid; rp->tlisted = 1;
         }
-        g_treg_transient[g_ntreg_transient++] = tid; rp->transient_sub = g_sub_serial;
+        rp->transient_sub = treg_keep_until(rp, v);
     }
     rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl;
     // the view's compressed family and geometry, fixed for the view's life (its heap is retained by its root texture, which the view holds): the bindings and pool walks read
@@ -19175,8 +19215,8 @@ static uint64_t dummy_samp_rid(void) { static uint64_t rid; if (!rid) rid = dumm
 #define POOL_SNAPS 16
 // Each table keeps two lists of IDs, so that a change takes again only the IDs it can reach (n -1: more than pool_ids_max() of them, and that change builds the table whole):
 // dead: the IDs a texture table holds the dummy for because their storage did not exist (pool_entry), which a memory pool added later can bring (REG_POOL);
-// trans: the IDs whose entry is a view of a retired registration made in submission sub, which goes at that submission's end (treg_finish_submission), so the next submission
-// takes them again. Walking through Ocarina of Time's Kokiri Forest, about 100 of its 33,025 IDs hold such a view; more than 1,024 while it streams an area in behind its pause menu.
+// trans: the IDs whose entry is a view of a retired registration, which goes at the end of its submission or of its window (treg_keep_until, treg_finish_submission); sub is the earliest
+// such end, and the next submission after it takes them again. Walking through Ocarina of Time's Kokiri Forest, about 100 of its 33,025 IDs hold such a view; more than 1,024 while it streams an area in behind its pause menu.
 // With pool_ids_8k a list holds as many IDs as one patch takes (pool_gpu): with 1,024 as its limit, each submission behind that menu built the table whole upstream (1,927 of about
 // 2,000 builds, 1.4-1.6 a frame of 9 ms, 50-55 fps for five seconds; PR #2389). Port of NXNative 034e91a8's limit alone (not its ghost table), which upstream gives every game; here
 // only a game whose profile asks (Ocarina of Time) while X1.0 is frozen, every other game's lists holding 1,024 as before. A list grows by doubling as it fills: at most 32 KB,
@@ -19512,11 +19552,11 @@ static void pool_seen_scan(void) {
             g_seen_todo[i] &= ~(1u << b);
             void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv); if (!tv || !tr) continue;
             if (treg_fam_pool_masked(id_, (__bridge id<MTLTexture>)tv, g_treg[id_].t.serial)) continue;   // a compressed family member whose heap holds another size stays the dummy (ser_note on a size switch)
-            MTLTextureType tt = ((__bridge id<MTLTexture>)tv).textureType; int trans = g_treg[id_].retired && g_treg[id_].transient_sub == g_sub_serial;
+            MTLTextureType tt = ((__bridge id<MTLTexture>)tv).textureType; uint64_t trans = g_treg[id_].retired && g_treg[id_].transient_sub >= g_sub_serial ? g_treg[id_].transient_sub : 0;
             for (int k = 0; k < POOL_SNAPS; k++) { pool_snap *q = &g_psnap[k]; int at = id_ - q->base;
                 if (!q->buf || q->samp || at < 0 || (uint32_t)at >= *(uint32_t *)q->buf.contents || (MTLTextureType)q->dtt != tt) continue;
                 pool_snap_set(q, (uint32_t)at, tr, &forked);
-                if (trans) { ids_push(&q->trans, id_); if (!q->sub) q->sub = g_sub_serial; } }   // a view of a retired registration goes at this submission's end, so the next one takes it again (pool_gpu)
+                if (trans) { ids_push(&q->trans, id_); q->sub = q->sub ? MIN(q->sub, trans) : trans; } }   // a view of a retired registration goes at the end of submission trans, so the next one takes it again (pool_gpu)
         }
     }
 }
@@ -19602,8 +19642,8 @@ void mtl_pool_stats(uint64_t s[POOL_STATS]) {
 void mtl_pool_spare_stats(uint64_t s[5]) { s[0] = g_pool_made; s[1] = g_pool_reused; s[2] = (uint64_t)g_npool_spare; s[3] = (uint64_t)pool_spares(); s[4] = g_pool_dropped; }
 // One entry of a pool table, as the walk takes it: the resource ID of what the ID holds (0: nothing of the type, or a texture not made). gone counts IDs without storage, and *dead is set for
 // one whose storage does not exist (yet): one marked gone stays so until it is registered again, which is noted. left / left_req count the textures past limit (what this frame may still
-// make) and those of them a shader read. *transient is set for a view of a retired registration, which goes at the end of this submission. Caller holds g_rmu
-static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone, int *left, int *left_req, int *transient, int *dead) {
+// make) and those of them a shader read. *transient is set for a view of a retired registration: the submission at whose end it goes (this one, or its window's last, treg_keep_until). Caller holds g_rmu
+static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone, int *left, int *left_req, uint64_t *transient, int *dead) {
     if (samp) return samp_reg(id_) && samp_fast(id_) ? g_srid[id_] : 0;
     if (id_ <= 0) return 0;
     if (id_ >= g_ntreg || !g_treg[id_].ok) return 0;
@@ -19626,7 +19666,7 @@ static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone
     // a pool entry carries no offset table entry, so a buffer texture whose view starts before it (tbuf_lead) is read that many elements early through it
     if (got == MTLTextureTypeTextureBuffer && !g_red_once[182]) { uint32_t lead = tbuf_lead(id_, (__bridge id<MTLTexture>)tv);
         if (lead) RED_ONCE(182, "buffer texture (texture ID %d) whose view starts %u elements before it (below Metal's view alignment), read through a texture pool or handle table: read %u elements early", id_, lead, lead); }
-    if (g_treg[id_].retired && g_treg[id_].transient_sub == g_sub_serial) *transient = 1;
+    if (g_treg[id_].retired && g_treg[id_].transient_sub >= g_sub_serial) *transient = g_treg[id_].transient_sub;   // the last submission its view lives in (treg_keep_until)
     return tr;
 }
 static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretained id<MTLBuffer> *out);
@@ -19720,7 +19760,7 @@ static void treg_res_check(void) {
     uint64_t rg = atomic_load(&g_reg_gen), sg = atomic_load(&g_ser_gen);
     for (int k = 0; k < POOL_SNAPS && g_res_missing < 40; k++) {
         const pool_snap *q = &g_psnap[k];
-        if (!q->buf || q->samp || q->sync_sub != g_sub_serial || q->reg != rg || q->ser != sg || (q->sub && q->sub != g_sub_serial)) continue;
+        if (!q->buf || q->samp || q->sync_sub != g_sub_serial || q->reg != rg || q->ser != sg || (q->sub && q->sub < g_sub_serial)) continue;
         uint32_t n = *(const uint32_t *)q->buf.contents;
         const uint64_t *e = (const uint64_t *)(const void *)((const uint8_t *)q->buf.contents + DMSH_POOL_HEAD);
         uint64_t dmy = e[n];
@@ -19754,7 +19794,7 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
     for (int i = 0; i < POOL_SNAPS && !p; i++) { pool_snap *q = &g_psnap[i];
         if (!q->buf) { if (!free_) free_ = q; }
         else if (q->samp == samp && q->dtt == dtt && q->dpf == dpf && q->base == base) p = q; }
-    int stale = p && p->sub && p->sub != g_sub_serial;   // its transient entries name views that went at the end of submission p->sub
+    int stale = p && p->sub && p->sub < g_sub_serial;   // its transient entries name views that went at the end of submission p->sub (the earliest such end)
     int walk_on = p && p->left && p->frame != atomic_load(&g_cur_frame) && (p->left_req || !pool_budget_full() || (!p->over && stand_on()));   // left: the walk goes on next frame, unless the budget has no room and nothing read waits: another walk would build the same table (but one, when the budget has filled since the last: what that left out for a later walk gets its stand-in)
     if (p && p->reg == rg && p->ser == sg && !stale && !walk_on) { g_pw_how = PW_FAST; p->sync_sub = g_sub_serial; pool_memo_put(p, rg, sg); *out = p->buf; return p->gpu; }
     // Only registrations and noted storage changes since the table was built (each generation in its log), the IDs without storage after a pool change and the transient IDs in a
@@ -19801,21 +19841,21 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
                                                   g_ppw[PP_TEXSLOW] += sl; g_ppw[PP_TAKE] += tk; g_ppw[PP_RESOLVE] += el > sl + tk ? el - sl - tk : 0; } } while (0)
         uint64_t *e = (uint64_t *)((uint8_t *)p->buf.contents + DMSH_POOL_HEAD), dummy = e[nn], room = samp ? UINT64_MAX : pool_room(), spent = g_walk_spent;
         int gone = 0, left = 0, left_req = 0; id<MTLBuffer> b = nil; uint64_t *be = NULL, lpos = 0;   // lpos: the log position the old buffer holds, where this patch's entries begin
-        pool_ids nd = {0}, nt = {0}; ids_begin(0); ids_begin(1);
+        pool_ids nd = {0}, nt = {0}; ids_begin(0); ids_begin(1); uint64_t tend = !stale && p->sub ? p->sub : UINT64_MAX;   // tend: the earliest end of a listed view
         if (!pools) ids_keep(0, &nd, &p->dead);    // not taken again: they stay on the list for the next pool change
-        if (!stale) ids_keep(1, &nt, &p->trans);   // this submission's views, still good
+        if (!stale) ids_keep(1, &nt, &p->trans);   // views that live on, still good
         for (size_t k = 0; k < nid; k++) {
             int i = ids[k] - base; if (i < 0 || i >= nn) continue;
             uint64_t used = g_walk_spent - spent, limit = used < room ? room - used : 0;   // what this patch made comes off the room
-            int d = 0, t = 0; uint64_t r = pool_entry(samp, dtt, ids[k], limit, &gone, &left, &left_req, &t, &d); r = r ? r : dummy;
+            int d = 0; uint64_t t = 0, r = pool_entry(samp, dtt, ids[k], limit, &gone, &left, &left_req, &t, &d); r = r ? r : dummy;
             if (d) ids_add(0, &nd, ids[k]);
-            if (t) ids_add(1, &nt, ids[k]);
+            if (t) { ids_add(1, &nt, ids[k]); tend = MIN(tend, t); }
             if (r == (be ? be[i] : e[i])) continue;
             if (!b) { b = pool_patch_take(p); be = (uint64_t *)((uint8_t *)b.contents + DMSH_POOL_HEAD); lpos = g_plog[p - g_psnap].n; }
             be[i] = r; plog_add(p, (uint32_t)i, r);
         }
         g_stat_pool_pchg += pools; g_stat_pool_schg += stale; free(p->dead.v); free(p->trans.v);
-        p->reg = rg; p->ser = sg; p->sub = nt.n ? g_sub_serial : 0; p->sync_sub = g_sub_serial; p->dead = nd; p->trans = nt;   // p->vg stays: a patch takes only some entries again, so a mapping request since the last whole build still builds it whole
+        p->reg = rg; p->ser = sg; p->sub = nt.n ? (tend != UINT64_MAX ? tend : g_sub_serial) : 0; p->sync_sub = g_sub_serial; p->dead = nd; p->trans = nt;   // p->vg stays: a patch takes only some entries again, so a mapping request since the last whole build still builds it whole
         if (left) { p->left += left; p->left_req += left_req; p->frame = atomic_load(&g_cur_frame); }   // textures past this frame's room: the walk goes on next frame, as for its own
         PP_RESOLVED();
         #undef PP_RESOLVED
@@ -19842,18 +19882,18 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
     uint8_t *c = b.contents; *(uint32_t *)c = (uint32_t)n; if (!samp) *(uint64_t *)(c + 8) = pool_seen_gpu();
     uint64_t *e = (uint64_t *)(c + DMSH_POOL_HEAD), dummy = samp ? dummy_samp_rid() : (dummy_tex(dtt, dpf) ? g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] : 0);
     int real = 0, gone = 0, left = 0, left_req = 0; uint64_t limit = samp ? UINT64_MAX : pool_walk_limit(base, n);
-    pool_ids nd = {0}, nt = {0}; ids_begin(0); ids_begin(1);
+    pool_ids nd = {0}, nt = {0}; ids_begin(0); ids_begin(1); uint64_t tend = UINT64_MAX;
     if (!samp) pool_ra(NULL, 0, base, n, dtt, limit);   // DM_NVN_POOL_READAHEAD
     for (int i = 0; i < n; i++) {
-        int d = 0, t = 0; uint64_t r = pool_entry(samp, dtt, base + i, limit, &gone, &left, &left_req, &t, &d);
+        int d = 0; uint64_t t = 0, r = pool_entry(samp, dtt, base + i, limit, &gone, &left, &left_req, &t, &d);
         if (d) ids_add(0, &nd, base + i);
-        if (t) ids_add(1, &nt, base + i);
+        if (t) { ids_add(1, &nt, base + i); tend = MIN(tend, t); }
         e[i] = r ? r : dummy; real += r != 0;
     }
     e[n] = dummy;
     pool_table_give(p->buf, -1, 0); free(p->dead.v); free(p->trans.v); plog_build(p, n);   // the spares of the table's earlier build, or of another table in this slot, are of no live table now
-    // Retired registrations drop their views at submission end; their resource IDs cannot outlive that submission (trans, taken again by the next one)
-    *p = (pool_snap){b, b.gpuAddress, rg, sg, atomic_load(&g_cur_frame), nt.n ? g_sub_serial : 0, g_sub_serial, samp, dtt, dpf, base, left, left_req, nd, nt, samp || g_walk_over, vg};
+    // Retired registrations drop their views at the end of their submission or window (treg_keep_until); their resource IDs cannot outlive that (trans, taken again by the next one)
+    *p = (pool_snap){b, b.gpuAddress, rg, sg, atomic_load(&g_cur_frame), nt.n ? (tend != UINT64_MAX ? tend : g_sub_serial) : 0, g_sub_serial, samp, dtt, dpf, base, left, left_req, nd, nt, samp || g_walk_over, vg};
     g_psnap_gen++;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     double ms = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6; g_stat_pool_ms += ms;
@@ -19908,8 +19948,9 @@ static uint32_t g_tu_checked; static uint64_t g_tu_skipped;   // g_tu_now at the
 //    under 2 GB about 2 s before the warning (GPU allocated 7,822 -> 8,285 MB from 3087.7 to 3089.0 s) and back over 2.5 GB after the release; of the log's 332 readings only
 //    one more went under 2 GB (2,023 MB at frame 153438, another area load, no warning);
 //  - a memory warning (mtl_trim_at, levels 1 and 2) runs a pass at TU_PRESS_IDLE at once, before the heaps waiting go (rh_trim_all).
-// Simpler than telling an area load from a burst of new targets, and as early: no rule can release a target before another draws over it, which the new area's first frames do,
-// and by then the headroom is low. A pressure pass's wait is never shorter than the last TU_PRESS_FRAMES frames took (tu_frames_wait), so a target used in them stays and a load's
+// No rule can release a target before another draws over it, which the new area's first frames do; but the headroom is not always low by then: in the 2026-11-30 logs a load
+// fell 1.7 GB inside the usual wait before it crossed 2,048 MB, so a load burst (the footprint up 768 MB within 2 s, DM_NVN_RT_DEAD_BURST, tu_burst_read) starts the same wait
+// sooner, and a low spell's start trims the caches a warning would (DM_NVN_LOW_TRIM, tu_low_trim_ask). A pressure pass's wait is never shorter than the last TU_PRESS_FRAMES frames took (tu_frames_wait), so a target used in them stays and a load's
 // long frames (790 ms in that run) do not make the targets drawn every frame go and come back; nor longer than the usual wait. What it releases gives its memory back (g_tu_drop: the
 // recycled or family heap is freed) instead of waiting for reuse. The back-off (tu_backoff): when TU_BACKOFF_MIN or more of the targets pressure passes released since the last step
 // or the low spell's start, and a quarter or more of them, are made again within TU_PRESS_REMADE_DS (10 s) of their release, the low-headroom wait doubles (600 ms, 1.2 s, 2.4 s, then
@@ -20039,14 +20080,100 @@ static void tu_bo_window(int from) {
     g_tu_bo_n0 = g_tu_press_n; g_tu_bo_from = from;
     os_unfair_lock_lock(&g_tu_lk); g_tu_bo_ep++; g_tu_bo_q = 0; if (from == 1) { g_tu_spell_ep = g_tu_bo_ep; g_tu_spell_q = 0; } os_unfair_lock_unlock(&g_tu_lk);
 }
-// The headroom (at most every TU_HR_EVERY_NS) and whether it is low; a low spell's start and end are a line each, and its end takes the back-off down a step
-static int tu_low_now(void) {
-    if (!g_rh_avail || !tu_press_mode()) return 0;
-    uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    if (g_tu_hr_at && t - g_tu_hr_at < TU_HR_EVERY_NS) return g_tu_low;
-    g_tu_hr_at = t; g_tu_hr = g_rh_avail();
-    int low = tu_low_next(g_tu_low, g_tu_hr);
-    if (low == g_tu_low) return low;
+// Load bursts (DM_NVN_RT_DEAD_BURST; fix 2 of NX18-X2.0 oot-mem-peak-2026-11-30.md). At an area load the old area's targets and the new area's are alive together: in Ocarina of
+// Time's iPhone 18 Pro Max run of 2026-11-30 (67a50769, 152 s) the headroom went from about 3.7 to 2.04 GB in about 2.5 s, all of it inside the usual 3 s wait, so nothing went until
+// the low-headroom check above crossed 2,048 MB, and the load then allocated faster than the pressure passes freed for about 1.5 s more (least headroom 1,876 MB; 1.2-1.9 GB of the
+// 4.9 GB graphics ledger were targets drawn over). So the same short wait also applies from the moment the footprint (task_vm_info phys_footprint, read with the headroom, every
+// TU_HR_EVERY_NS) has risen by TU_BURST_RISE (768 MB) or more over its lowest reading of the last TU_BURST_WIN_NS (2 s): the burst. It ends once the rise over the last 2 s is under
+// TU_BURST_QUIET (384 MB, the hysteresis) and the headroom is over TU_HEADROOM_OK (2,560 MB), or the rise has stayed under TU_BURST_QUIET for TU_BURST_HOLD_NS (10 s) whatever the
+// headroom (the low-headroom mode carries on under 2,048 MB). Only the wait changes, as for the low headroom: the same rule (a target goes only once another drew over its bytes after its
+// last use, and never sooner than the last TU_PRESS_FRAMES frames took), the same back-off, the same release line ("a load burst"), the pool read marks kept in every frame while it
+// lasts (pm_tick). iOS only, as the low-headroom mode: with no headroom known (the Mac, the Simulator) it never begins. Lines: its start (the rise, from and to, the headroom) and its end
+// (how long, what went sooner in it and how many pressure releases were made again within 10 s while it lasted). DM_NVN_RT_DEAD_BURST=0 turns it off, ab alternates it with the
+// DM_AB phases; DM_NVN_RT_DEAD_PRESSURE=0 turns it off too
+enum { TU_BURST_RING = 32 };
+static const uint64_t TU_BURST_RISE = 768ull << 20, TU_BURST_QUIET = 384ull << 20, TU_BURST_WIN_NS = 2000000000ull, TU_BURST_HOLD_NS = 10000000000ull;
+static int g_tu_burst_mode = -1;   // DM_NVN_RT_DEAD_BURST (sw_mode; the tests set it)
+static int tu_burst_mode(void) { if (g_tu_burst_mode < 0) g_tu_burst_mode = sw_mode("DM_NVN_RT_DEAD_BURST", 1); return g_tu_burst_mode; }
+static uint64_t (*g_tu_foot)(void) = mem_footprint;   // the footprint the burst is read from (the tests give one)
+static uint64_t g_tu_test_ns;   // the tests' clock for the headroom and footprint reads (0: CLOCK_MONOTONIC)
+static int g_tu_burst;   // a load burst is on. Submit thread, as is all below
+static struct { uint64_t t, fp; } g_tu_fs[TU_BURST_RING]; static unsigned g_tu_fs_n;   // the footprint readings (a ring; those of the last 2 s count)
+static struct { uint64_t n, bytes, quick, frame, t, quiet_t; uint32_t at; } g_tu_bs;   // the counts when the burst began; when the rise last stopped being under TU_BURST_QUIET
+static uint64_t g_tu_bursts, g_tu_burst_lines;   // bursts begun, their start and end lines (the tests)
+static uint64_t tu_clock(void) { return g_tu_test_ns ? g_tu_test_ns : clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+// A footprint reading at t into the ring; the rise over the lowest reading of the last TU_BURST_WIN_NS (this one included), and that reading (*lo)
+static uint64_t tu_burst_rise(uint64_t t, uint64_t fp, uint64_t *lo) {
+    const unsigned w = g_tu_fs_n++ % TU_BURST_RING; g_tu_fs[w].t = t; g_tu_fs[w].fp = fp;
+    uint64_t m = fp; unsigned k = g_tu_fs_n < TU_BURST_RING ? g_tu_fs_n : TU_BURST_RING;
+    for (unsigned i = 0; i < k; i++) { const unsigned j = (g_tu_fs_n - 1 - i) % TU_BURST_RING; if (t - g_tu_fs[j].t > TU_BURST_WIN_NS) break; if (g_tu_fs[j].fp < m) m = g_tu_fs[j].fp; }
+    if (lo) *lo = m;
+    return fp - m;
+}
+// The burst's hysteresis: it begins at a rise of TU_BURST_RISE or more; it ends at a rise under TU_BURST_QUIET with the headroom over TU_HEADROOM_OK, or quiet for TU_BURST_HOLD_NS
+static int tu_burst_next(int on, uint64_t rise, uint64_t avail, uint64_t quiet_ns) {
+    if (!avail) return 0;   // no headroom known: never (the Mac, the Simulator)
+    if (!on) return rise >= TU_BURST_RISE;
+    if (rise >= TU_BURST_QUIET) return 1;
+    return !(avail > TU_HEADROOM_OK || quiet_ns >= TU_BURST_HOLD_NS);
+}
+// The footprint read with the headroom (tu_low_now): a burst's start or end, a line each
+static void tu_burst_read(uint64_t t) {
+    if (!tu_burst_mode()) { g_tu_burst = 0; return; }
+    uint64_t fp = g_tu_foot ? g_tu_foot() : 0, lo = fp;
+    if (!fp) return;
+    uint64_t rise = tu_burst_rise(t, fp, &lo);
+    if (g_tu_burst && rise >= TU_BURST_QUIET) g_tu_bs.quiet_t = 0; else if (g_tu_burst && !g_tu_bs.quiet_t) g_tu_bs.quiet_t = t;
+    int on = tu_burst_next(g_tu_burst, rise, g_tu_hr, g_tu_bs.quiet_t ? t - g_tu_bs.quiet_t : 0);
+    if (on == g_tu_burst) return;
+    g_tu_burst = on;
+    uint64_t f = atomic_load(&g_cur_frame);
+    os_unfair_lock_lock(&g_tu_lk); uint64_t quick = g_tu_press_quick; os_unfair_lock_unlock(&g_tu_lk);
+    if (on) {
+        g_tu_bs.n = g_tu_press_n; g_tu_bs.bytes = g_tu_press_bytes; g_tu_bs.quick = quick; g_tu_bs.frame = f; g_tu_bs.t = t; g_tu_bs.at = g_tu_now; g_tu_bs.quiet_t = 0; g_tu_bursts++; g_tu_burst_lines++;
+        MLOG("render targets drawn over (DM_NVN_RT_DEAD_BURST): a load burst, the footprint up %llu MB within %.0f s (%llu → %llu MB), headroom to the system memory limit %llu MB, at frame %llu: "
+             "released after %.1f s unused (and the last %d frames), a check every %d ms, until the footprint rises under %llu MB in %.0f s with the headroom over %llu MB, or %.0f s after it stopped rising%s",
+             (unsigned long long)(rise >> 20), TU_BURST_WIN_NS / 1e9, (unsigned long long)(lo >> 20), (unsigned long long)(fp >> 20), (unsigned long long)(g_tu_hr >> 20), (unsigned long long)f,
+             tu_press_wait(g_tu_now, 0) / 10.0, TU_PRESS_FRAMES, TU_PRESS_EVERY * 100, (unsigned long long)(TU_BURST_QUIET >> 20), TU_BURST_WIN_NS / 1e9, (unsigned long long)(TU_HEADROOM_OK >> 20),
+             TU_BURST_HOLD_NS / 1e9, g_tu_low ? "; the low-headroom wait is on already" : "");
+    } else {
+        uint64_t n = g_tu_press_n - g_tu_bs.n, q = quick - g_tu_bs.quick; g_tu_burst_lines++;
+        MLOG("render targets drawn over (DM_NVN_RT_DEAD_BURST): the load burst over at frame %llu after %.1f s: footprint %llu MB (up %llu MB in the last %.0f s), headroom %llu MB; %llu textures, "
+             "%llu MB released sooner in it, %llu pressure releases made again within %d s while it lasted; %s", (unsigned long long)f, (t - g_tu_bs.t) / 1e9, (unsigned long long)(fp >> 20),
+             (unsigned long long)(rise >> 20), TU_BURST_WIN_NS / 1e9, (unsigned long long)(g_tu_hr >> 20), (unsigned long long)n, (unsigned long long)((g_tu_press_bytes - g_tu_bs.bytes) >> 20),
+             (unsigned long long)q, TU_PRESS_REMADE_DS / 10, g_tu_low ? "the low-headroom wait goes on" : "the usual wait again");
+    }
+}
+// The cache trim at a low spell's start (DM_NVN_LOW_TRIM; fix 3 of NX18-X2.0 oot-mem-peak-2026-11-30.md). iOS's memory warnings follow the whole phone's pressure, not this app's limit:
+// in Ocarina of Time's run of 2026-11-30 (67a50769) the warning came 3 s after the least headroom (152 s low, 155 s warning, 2,693 MiB left), and its trim freed 601 MB (render-target
+// heaps waiting, the upload staging pool and blocks, packaged-texture spares and the rest), 3 s or more after the bottom. So when the headroom first goes under TU_LOW_HEADROOM (a
+// low spell's start, tu_low_now) the next submission's start runs the warning's trim (mtl_trim_at level TRIM_LOW, behind that submission's fence as a warning's is): every class a
+// warning's trim takes but the render targets drawn over, which the spell's own passes release at its backed-off wait. Once a low spell, and not within TU_LOW_TRIM_GAP_NS (30 s) of the
+// last trim at a warning, critical or low-headroom level (g_trim_press_at), so a churn that dips under 2,048 MB again and again does not trim each time; a warning asked meanwhile
+// takes its place (trim_req_raise). Lines: the ask (or why not), and the trim's own line ("memory trim (low headroom)"). DM_NVN_LOW_TRIM=0 turns it off; DM_MEMORY_TRIM=0 too. It rides
+// on the low-headroom reading of DM_NVN_RT_DEAD and DM_NVN_RT_DEAD_PRESSURE (iOS only), so either at 0 turns it off as well
+static const uint64_t TU_LOW_TRIM_GAP_NS = 30000000000ull;
+static int g_tu_low_trim = -1;   // DM_NVN_LOW_TRIM (the tests set it)
+static uint64_t g_tu_low_trims, g_tu_low_trim_skips;   // trims asked at a spell's start; spell starts that asked none (the rate limit, a trim already asked) (the tests)
+static void tu_low_trim_ask(void) {
+    if (g_tu_low_trim < 0) { const char *e = getenv("DM_NVN_LOW_TRIM"); g_tu_low_trim = !e || !*e || atoi(e) != 0; if (!g_tu_low_trim) MLOG("DM_NVN_LOW_TRIM=0: no cache trim at a low-headroom spell's start; the caches wait for iOS's memory warning"); }
+    if (!g_tu_low_trim || !mem_trim_on()) return;
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_load(&g_trim_press_at);
+    if (last && ns - last < TU_LOW_TRIM_GAP_NS) {
+        g_tu_low_trim_skips++;
+        MLOG("memory trim at low headroom (DM_NVN_LOW_TRIM): none, a pressure trim ran %.1f s ago (at most one every %.0f s)", (ns - last) / 1e9, TU_LOW_TRIM_GAP_NS / 1e9);
+        return;
+    }
+    int cur = atomic_load(&g_trim_req);
+    while ((cur == 0 || cur == TRIM_FOOT) && !atomic_compare_exchange_weak(&g_trim_req, &cur, TRIM_LOW)) {}
+    if (cur != 0 && cur != TRIM_FOOT) { g_tu_low_trim_skips++; MLOG("memory trim at low headroom (DM_NVN_LOW_TRIM): a memory pressure %s trim is asked already, and does as much", cur == 2 ? "critical" : "warning"); return; }
+    g_tu_low_trims++;
+    MLOG("memory trim at low headroom (DM_NVN_LOW_TRIM): headroom %llu MB, under %llu MB: the caches kept for reuse and the upload staging are trimmed at the next submission's start, "
+         "not at iOS's warning (once a low spell, at most one every %.0f s)", (unsigned long long)(g_tu_hr >> 20), (unsigned long long)(TU_LOW_HEADROOM >> 20), TU_LOW_TRIM_GAP_NS / 1e9);
+}
+// The headroom (at most every TU_HR_EVERY_NS) and whether it is low; a low spell's start and end are a line each, and its end takes the back-off down a step. The footprint is read
+// with it, for a load burst (tu_burst_read), and a low spell's start asks for the cache trim (tu_low_trim_ask)
+static void tu_low_turn(int low) {   // a low spell's start or end (tu_low_now)
     g_tu_low = low;
     uint64_t f = atomic_load(&g_cur_frame);
     if (low) {
@@ -20055,15 +20182,26 @@ static int tu_low_now(void) {
         MLOG("render targets drawn over (DM_NVN_RT_DEAD_PRESSURE): headroom to the system memory limit %llu MB, under %llu MB, at frame %llu: released after %.1f s unused (and the last %d frames), "
              "a check every %d ms, until the headroom is over %llu MB", (unsigned long long)(g_tu_hr >> 20), (unsigned long long)(TU_LOW_HEADROOM >> 20), (unsigned long long)f,
              tu_press_wait(g_tu_now, 0) / 10.0, TU_PRESS_FRAMES, TU_PRESS_EVERY * 100, (unsigned long long)(TU_HEADROOM_OK >> 20));
+        tu_low_trim_ask();
     } else {
         int step = g_tu_shift > 0; if (step) g_tu_shift--;
         char bo[96] = ""; if (step) snprintf(bo, sizeof bo, "; the back-off down a step: %.1f s at the next low headroom", (TU_PRESS_IDLE << g_tu_shift) / 10.0);
         os_unfair_lock_lock(&g_tu_lk); uint64_t q = g_tu_spell_q; os_unfair_lock_unlock(&g_tu_lk);
         uint64_t n = g_tu_press_n - g_tu_spell.n; if (q > n) q = n;   // (a texture released under two serials and made again as two textures would count twice)
         MLOG("render targets drawn over (DM_NVN_RT_DEAD_PRESSURE): headroom back to %llu MB, over %llu MB, at frame %llu after %.1f s low: %llu textures, %llu MB released sooner in it, "
-             "%llu of them made again within %d s; the wait is %.1f s again%s", (unsigned long long)(g_tu_hr >> 20), (unsigned long long)(TU_HEADROOM_OK >> 20), (unsigned long long)f,
-             (g_tu_now - g_tu_spell.at) / 10.0, (unsigned long long)n, (unsigned long long)((g_tu_press_bytes - g_tu_spell.bytes) >> 20), (unsigned long long)q, TU_PRESS_REMADE_DS / 10, g_tu_idle / 10.0, bo);
+             "%llu of them made again within %d s; the wait is %.1f s again%s%s", (unsigned long long)(g_tu_hr >> 20), (unsigned long long)(TU_HEADROOM_OK >> 20), (unsigned long long)f,
+             (g_tu_now - g_tu_spell.at) / 10.0, (unsigned long long)n, (unsigned long long)((g_tu_press_bytes - g_tu_spell.bytes) >> 20), (unsigned long long)q, TU_PRESS_REMADE_DS / 10, g_tu_idle / 10.0, bo,
+             g_tu_burst ? " once the load burst is over (DM_NVN_RT_DEAD_BURST)" : "");
     }
+}
+static int tu_low_now(void) {
+    if (!g_rh_avail || !tu_press_mode()) return 0;
+    uint64_t t = tu_clock();
+    if (g_tu_hr_at && t - g_tu_hr_at < TU_HR_EVERY_NS) return g_tu_low;
+    g_tu_hr_at = t; g_tu_hr = g_rh_avail();
+    int low = tu_low_next(g_tu_low, g_tu_hr);
+    if (low != g_tu_low) tu_low_turn(low);
+    tu_burst_read(t);   // after the spell's turn, so the burst's lines say whether the low-headroom wait goes on
     return low;
 }
 // The back-off: of the targets pressure passes released in its window (since its last step or the low spell's start), TU_BACKOFF_MIN or more, and a quarter or more, made again
@@ -20087,9 +20225,10 @@ static void tu_press_line(void) {
     if (!g_tu_pend.n || atomic_load(&g_done) < g_tu_pend.fence + 2 || g_tu_now - g_tu_pend.at < 10) return;
     uint64_t hr1 = g_rh_avail ? g_rh_avail() : 0, fp1 = mem_footprint(); char hr[64];
     if (g_tu_pend.hr0 && hr1) snprintf(hr, sizeof hr, "%llu → %llu MB", (unsigned long long)(g_tu_pend.hr0 >> 20), (unsigned long long)(hr1 >> 20)); else snprintf(hr, sizeof hr, "none");
-    static const char *const whyn[] = {"", "low memory headroom", "a memory warning", "low memory headroom and a memory warning"};
+    static const char *const whyn[] = {"", "low memory headroom", "a memory warning", "low memory headroom and a memory warning", "a load burst", "low memory headroom and a load burst",
+                                       "a load burst and a memory warning", "low memory headroom, a load burst and a memory warning"};   // why: 1 low headroom, 2 a warning, 4 a load burst
     MLOG("render targets drawn over and unused for %.1f s, released at %s (DM_NVN_RT_DEAD_PRESSURE): %llu textures, %llu MB (and %llu resolution-family members in %llu whole families, their heaps %.1f MB), "
-         "freed, not kept for reuse; headroom to the system memory limit %s, footprint %llu → %llu MB; from frame %llu, %llu pass%s", g_tu_pend.wait / 10.0, whyn[g_tu_pend.why & 3],
+         "freed, not kept for reuse; headroom to the system memory limit %s, footprint %llu → %llu MB; from frame %llu, %llu pass%s", g_tu_pend.wait / 10.0, whyn[g_tu_pend.why & 7],
          (unsigned long long)g_tu_pend.n, (unsigned long long)(g_tu_pend.bytes >> 20), (unsigned long long)g_tu_pend.fam, (unsigned long long)g_tu_pend.fam_n, g_tu_pend.fam_bytes / 1048576.0,
          hr, (unsigned long long)(g_tu_pend.fp0 >> 20), (unsigned long long)(fp1 >> 20), (unsigned long long)g_tu_pend.frame, (unsigned long long)g_tu_pend.passes, g_tu_pend.passes == 1 ? "" : "es");
     memset(&g_tu_pend, 0, sizeof g_tu_pend); g_tu_press_lines++;
@@ -20099,12 +20238,12 @@ static void tu_press_line(void) {
 static void tu_due(void) {
     tu_frame_note(atomic_load_explicit(&g_cur_frame, memory_order_relaxed), g_tu_now);
     if (!sw_on(tu_mode())) return;
-    int low = tu_low_now() && sw_on(tu_press_mode());
+    int low = tu_low_now() && sw_on(tu_press_mode()), burst = g_tu_burst && sw_on(tu_burst_mode()) && sw_on(tu_press_mode());   // a load burst: the same wait (DM_NVN_RT_DEAD_BURST)
     if (g_tu_pend.n) tu_press_line();
     if (g_tu_press_n != g_tu_bo_n0) tu_backoff();
     uint32_t idle = g_tu_idle, every = g_tu_every;
-    if (low) { idle = tu_press_wait(g_tu_now, 0); if (every > TU_PRESS_EVERY) every = TU_PRESS_EVERY; }
-    if (g_tu_now - g_tu_checked >= every) tu_check_at(idle, low);
+    if (low || burst) { idle = tu_press_wait(g_tu_now, 0); if (every > TU_PRESS_EVERY) every = TU_PRESS_EVERY; }
+    if (g_tu_now - g_tu_checked >= every) tu_check_at(idle, (low ? 1 : 0) | (burst ? 4 : 0));
 }
 // A memory warning (mtl_trim_at, levels 1 and 2, at a submission's start): a pass at the pressure wait at once. Returns what went
 static tu_dead_stats tu_press_warning(void) {
@@ -20123,6 +20262,7 @@ static void tu_tick(void) {   // when a submission begins; with DM_NVN_RT_DEAD=a
                                  (unsigned long long)(TU_LOW_HEADROOM >> 20), (unsigned long long)(TU_HEADROOM_OK >> 20), TU_PRESS_EVERY * 100, TU_PRESS_REMADE_DS / 10);
         if (tu_press_mode()) MLOG("DM_NVN_RT_DEAD_PRESSURE: render targets drawn over and unused for %d ms (and the last %d frames) are released at a memory warning%s, and freed, not kept for reuse",
                                   TU_PRESS_IDLE * 100, TU_PRESS_FRAMES, lowh);
+        if (tu_press_mode() && g_rh_avail) MLOG("DM_NVN_RT_DEAD_BURST: %s", tu_burst_mode() ? "the same wait from a load burst on (the footprint up 768 MB or more within 2 s), until it is over" : "off (=0): no load-burst wait");
     }
     static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
     g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
@@ -20160,7 +20300,7 @@ static void pm_tick(void) {   // the submit thread, at each submission's start
     if (f == g_pm_frame) return;   // every submission of a frame takes the same pipelines
     g_pm_frame = f;
     int off = 0;
-    if (sw_on(pm_mode()) && g_seen_buf && !g_tu_low && f > g_pm_on_until) {
+    if (sw_on(pm_mode()) && g_seen_buf && !g_tu_low && !g_tu_burst && f > g_pm_on_until) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         off = g_pm_on_ns && now - g_pm_on_ns < PM_PROBE_NS;
         if (!off) g_pm_on_ns = now;
@@ -20702,8 +20842,8 @@ static int prog_border(NvProg *pr) { __unsafe_unretained NvShader *vs = pr->sh[0
 // buffer creation, a residency set addition (res_add: vm_region_recurse_64) and a deferred release at every build (Hogwarts Legacy builds about 1,800 a second: 26% of the replay's samples
 // upstream). The arena slice lives until its submission's fence, so the snapshot keeps the table's resolved entries (elems) on the CPU and writes them into the next submission's arena
 // when the same table is asked for there (epoch: g_arena_epoch of its slice), without resolving the handles again or moving g_psnap_gen: an argument block holding the old slice's address
-// is reused only within its submission (encode_args_: ab_pass / ab_sub). sub_trans: the submission whose retired registration's view an entry names (its view goes at that submission's end,
-// treg_finish_submission), so a later submission builds the table again, as pool_gpu's trans list does. bytes are rounded down to whole handles before the pass check, so the check compares
+// is reused only within its submission (encode_args_: ab_pass / ab_sub). sub_trans: the earliest submission at whose end a retired registration's view an entry names goes (its own, or its
+// window's last: treg_keep_until, treg_finish_submission), so a later submission builds the table again, as pool_gpu's trans list does. bytes are rounded down to whole handles before the pass check, so the check compares
 // what the snapshot stores (before, a buffer of 4 bytes past a handle never matched and read the handles again at every draw)
 #define HTAB_SNAPS 64
 typedef struct { __strong id<MTLBuffer> buf; __unsafe_unretained id<MTLBuffer> abuf; uint64_t gpu, reg, sgen, pass, sub, addr, epoch, sub_trans; int npend, valid; uint8_t *copy; uint64_t *ser, *elems; uint32_t bytes, cap, ecap, n; int samp, dtt, dpf, tb, sb, c2s; } htab_snap;   // ser: each element's texture serial, for fb_texu_reads; sub, npend: the submission and its queued writes (g_npend) when the handles were last read; buf: its own buffer (DM_NVN_HTAB_ARENA=0), abuf: its arena block (borrowed)
@@ -20734,7 +20874,7 @@ static uint64_t htab_gpu(int stage, const nvn_rbind *b, __unsafe_unretained id<M
     for (int i = 0; i < HTAB_SNAPS && !p; i++) { htab_snap *q = &g_htab[i];
         if (!q->valid) { if (!free_) free_ = q; }
         else if (q->addr == addr && q->samp == samp && q->dtt == b->dtt && q->dpf == b->dpf && q->tb == S.tex_base && q->sb == S.samp_base && q->c2s == c2s) p = q; }
-    const int stale = ar && p && p->sub_trans && p->sub_trans != g_sub_serial;   // an entry names a view that went at the end of submission sub_trans
+    const int stale = ar && p && p->sub_trans && p->sub_trans < g_sub_serial;   // an entry names a view that went at the end of submission sub_trans (the earliest such end)
     if (p && !stale && (!ar || p->epoch == g_arena_epoch) && p->pass == g_pass.serial && p->sub == g_sub_serial && p->reg == rg && p->sgen == sg && p->bytes == bytes && !htab_written(p, addr, addr + bytes)) { g_ht_how = HT_SAME; p->npend = g_npend; g_htab_last = p; *out = htab_buf(p); return p->gpu; }
     static uint8_t now[65536]; g_stat_htab_reads++;
     bytes &= ~7u; memset(now, 0, bytes); for (uint32_t i = 0; i < bytes; i += 4096) ubo_read(stage, reg, b->off + i, MIN(bytes - i, 4096u), now + i);
@@ -20750,7 +20890,7 @@ static uint64_t htab_gpu(int stage, const nvn_rbind *b, __unsafe_unretained id<M
     for (uint32_t k = bytes / 8; k > 0 && !n; k--) if (w[(k - 1) * 2]) n = k;
     uint64_t dummy = samp ? dummy_samp_rid() : (dummy_tex(b->dtt, b->dpf) ? g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3] : 0);
     if (p->cap < bytes) { free(p->copy); free(p->ser); p->copy = malloc(bytes ? bytes : 8); p->ser = malloc(bytes ? bytes : 8); p->cap = bytes; }
-    static uint64_t e[8193]; int sub_trans = 0;
+    static uint64_t e[8193]; uint64_t sub_trans = 0;
     for (uint32_t k = 0; k < n; k++) { uint64_t r = 0; p->ser[k] = 0;
         if (samp) { int sid = c2s >= 0 ? c2s : ubo_samp_id(w[k * 2]); if (samp_reg(sid) && samp_fast(sid)) r = g_srid[sid]; }
         else { int tid = ubo_tex_id(w[k * 2]); if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone && (g_treg[tid].view || tex_storage_live(&g_treg[tid].t))) {   // as for the samplers: other data, not a handle; a gone ID never, even with a view (upstream 6c402c401)
@@ -20759,7 +20899,7 @@ static uint64_t htab_gpu(int stage, const nvn_rbind *b, __unsafe_unretained id<M
                 if (t && t.textureType != (MTLTextureType)b->dtt) { uint64_t r2 = 0; t = tex_fit_elem(tid, t, (MTLTextureType)b->dtt, &r2); tr = t ? r2 : 0; }   // a handle the shader does not pick here may be another kind
                 if (t && b->dtt == (uint8_t)MTLTextureTypeTextureBuffer && !g_red_once[182]) { uint32_t lead = tbuf_lead(tid, t);   // see pool_entry
                     if (lead) RED_ONCE(182, "buffer texture (texture ID %d) whose view starts %u elements before it (below Metal's view alignment), read through a texture pool or handle table: read %u elements early", tid, lead, lead); }
-                if (t) { r = tr; p->ser[k] = g_treg[tid].t.serial; if (g_treg[tid].retired && g_treg[tid].transient_sub == g_sub_serial) sub_trans = 1; } } }
+                if (t) { r = tr; p->ser[k] = g_treg[tid].t.serial; uint64_t te = g_treg[tid].transient_sub; if (g_treg[tid].retired && te >= g_sub_serial) sub_trans = sub_trans ? MIN(sub_trans, te) : te; } } }
         e[k] = r ? r : dummy; }
     e[n] = dummy;
     memcpy(p->copy, now, bytes);
@@ -20768,7 +20908,7 @@ static uint64_t htab_gpu(int stage, const nvn_rbind *b, __unsafe_unretained id<M
     if (ar) {
         if (p->valid && p->n == n && !memcmp(p->elems, e, 8 * (size_t)(n + 1))) { g_ht_how = HT_SAMEIDS;
             if (p->epoch != g_arena_epoch) { htab_emit(p); g_stat_htab_emits++; }
-            p->reg = rg; p->sgen = sg; p->pass = g_pass.serial; p->sub = g_sub_serial; p->sub_trans = sub_trans ? g_sub_serial : 0; p->npend = g_npend; p->bytes = bytes; g_htab_last = p; *out = p->abuf; return p->gpu; }
+            p->reg = rg; p->sgen = sg; p->pass = g_pass.serial; p->sub = g_sub_serial; p->sub_trans = sub_trans; p->npend = g_npend; p->bytes = bytes; g_htab_last = p; *out = p->abuf; return p->gpu; }
         if (p->ecap < n + 1) { free(p->elems); p->elems = realloc_or_die(NULL, 8 * (size_t)(n + 1), "a handle table's entries"); p->ecap = n + 1; }
         memcpy(p->elems, e, 8 * (size_t)(n + 1));
         p->n = n; htab_emit(p);
@@ -20780,7 +20920,7 @@ static uint64_t htab_gpu(int stage, const nvn_rbind *b, __unsafe_unretained id<M
         if (p->buf) defer_obj_release(p->buf);
         p->buf = buf; p->gpu = buf.gpuAddress;
     }
-    p->valid = 1; p->sub_trans = ar && sub_trans ? g_sub_serial : 0;
+    p->valid = 1; p->sub_trans = ar ? sub_trans : 0;
     p->reg = rg; p->sgen = sg; p->pass = g_pass.serial; p->sub = g_sub_serial; p->npend = g_npend; p->addr = addr; p->bytes = bytes; p->n = n; p->samp = samp; p->dtt = b->dtt; p->dpf = b->dpf; p->tb = S.tex_base; p->sb = S.samp_base; p->c2s = c2s;
     g_psnap_gen++;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
@@ -26987,7 +27127,7 @@ static const char *cctx_snap(void) { static char b[320]; cctx_t c = cctx_take();
 // When the game itself asks for 30 fps (pacing by the game's present interval, interval 2, hle_nvn.c) the display link runs at 30 Hz too: games whose logic counts frames, such as Engage, are not pulled up to 60 fps by the display link on iOS
 __attribute__((weak)) int nvn_game_fps(void) { return 60; }   // hle_nvn.c provides the strong definition
 int mtl_fps_target(void) { static int env = -2; if (env == -2) { const char *e = getenv("DM_FPS"); env = e ? atoi(e) : -1; if (env != 30 && env != 60) env = -1; else MLOG("DM_FPS=%d: frame rate pinned by the test switch", env); }
-    int g = nvn_game_fps(); return env > 0 ? env : g == 30 || g == 120 ? g : 60; }
+    int g = nvn_game_fps(); return env > 0 ? env : g == 30 || g == 40 || g == 120 ? g : 60; }   // 40: a frame step in ticks of 1/120 s (hle_nvn.c fps_step_cap)
 // Hand a submission to the GPU in segments (DM_NVN_CUT=draw count, 0 = off; default 64): when the game holds back the next frame's submit until this frame's GPU work is done (The Legend of Zelda: Breath of the Wild: the main thread's nvnSyncWait on the fence of the frame just submitted),
 // the GPU sits idle for the milliseconds the host spends translating inside the submit (in the shrine each frame is GPU 13 ms + translation 7 ms back to back). Each time this many draws have accumulated, the command buffer encoded so far is committed between two passes: the GPU runs the earlier passes while the CPU translates the later ones.
 // Cut only when no encoder is open and no pass is deferred / merged / hoisted; commit this batch's uploads first (later draws use them). The fence signal and completion work stay on the last segment only: the queue executes in commit order and every encoder starts with a queue barrier
@@ -29229,7 +29369,7 @@ void mtl_bg_purge(int bg) { @autoreleasepool {
          (unsigned long)g_bg_purged.count, (unsigned long)lost_pkg.count, lost_rt, (unsigned long long)(lost_b >> 20), (unsigned long long)(f0 >> 20), (unsigned long long)(g_bg_fp_in >> 20));
     g_bg_purged = nil; g_bg_purged_pkg = nil; g_bg_fp_in = 0;
 } }
-static const char *const g_trim_why[] = {"pressure back to normal", "memory pressure warning", "memory pressure critical", "going to the background", "asked", "footprint cap"};   // 5: TRIM_FOOT
+static const char *const g_trim_why[] = {"pressure back to normal", "memory pressure warning", "memory pressure critical", "going to the background", "asked", "footprint cap", "low headroom"};   // 5: TRIM_FOOT, 6: TRIM_LOW
 static void fg_trim(int level, uint64_t fence);   // frame generation (nvn_framegen.inc)
 // A critical trim (mtl_trim_at level 2: iOS's or the Mac's critical pressure, a GPU out-of-memory failure) also has malloc give its free pages back to the system
 // (malloc_zone_pressure_relief over every zone; ported from kid-with-sword-remake dd434b17, cheemu21, MIT), once a critical spell: again only after the pressure went back to
@@ -29253,10 +29393,11 @@ static void relief_at_critical(void) {
              b / 1048576.0, fp0 / 1048576.0, mem_footprint() / 1048576.0, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, (unsigned long long)n, all / 1048576.0);
     });
 }
-// g_trim_req raised to want (1 warning, 2 critical; any thread): a pressure trim takes the place of the footprint cap's (tidle_trim_ask), and a lower level asked leaves a higher one
+// g_trim_req raised to want (1 warning, 2 critical; any thread): a pressure trim takes the place of the footprint cap's (tidle_trim_ask) and of a low-headroom spell's
+// (TRIM_LOW, tu_low_trim_ask, which trims the same less the drawn-over targets' pass), and a lower level asked leaves a higher one
 static void trim_req_raise(int want) {
     int cur = atomic_load(&g_trim_req);
-    while ((cur < want || cur == TRIM_FOOT) && !atomic_compare_exchange_weak(&g_trim_req, &cur, want)) {}
+    while ((cur < want || cur == TRIM_FOOT || cur == TRIM_LOW) && !atomic_compare_exchange_weak(&g_trim_req, &cur, want)) {}
 }
 static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     sc_forget_all();
@@ -29265,7 +29406,8 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     defer_drain();
     pthread_mutex_lock(&g_deferred_mu); unsigned long q1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     int nrh = 0, nup = 0, nsp = 0, nfb = 0, nar = 0, nvk = 0, nbc = 0;
-    // a pressure warning: the render targets drawn over and unused for 300 ms go first (DM_NVN_RT_DEAD_PRESSURE, tu_press_warning), their heaps freed with them once the fence passes
+    // a pressure warning: the render targets drawn over and unused for 300 ms go first (DM_NVN_RT_DEAD_PRESSURE, tu_press_warning), their heaps freed with them once the fence passes.
+    // A low-headroom spell's trim (TRIM_LOW, DM_NVN_LOW_TRIM) leaves them to the spell's own passes, at its backed-off wait; the rest is a warning's
     tu_dead_stats rt = level == 1 || level == 2 ? tu_press_warning() : (tu_dead_stats){0}; uint64_t brt = rt.bytes + rt.fam_bytes;
     int foot = level == TRIM_FOOT;   // the footprint cap's (tidle_trim_ask): the caches kept for reuse alone, not the upload staging blocks, the finalized-texture table or frame generation
     uint64_t brh = rh_trim_all(&nrh), bup = foot ? 0 : up_trim_idle(0, fence, &nup), bsp = pkg_spare_release(0, fence, &nsp), bfb = fb_trim(0, fence, &nfb), bar = g_arenas ? arena_trim(0, &nar) : 0, bbc = bcrt_trim(0, fence, &nbc);
@@ -29274,7 +29416,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     unsigned ngh = level >= 1 && !foot ? ghost_trim() : 0;   // a finalized-texture table above the default's 512 back down to it (the profile's ghost_table); its textures wait for the fence
     // Under memory pressure a feedback snapshot is kept again only once it has come back again (fb_keep_try); going to the background keeps the shapes. Only when fb_trim ran: with a
     // submission open it releases nothing (no call site does that now), and forgetting the shapes of textures still kept would leave the log naming them as kept again later
-    if ((level == 1 || level == 2) && !atomic_load(&g_sub_open)) fb_gone_forget();
+    if ((level == 1 || level == 2 || level == TRIM_LOW) && !atomic_load(&g_sub_open)) fb_gone_forget();
     up_unwire_sweep(0);   // pools only texture uploads read leave the residency set at once, the idle rule aside (DM_NVN_UNWIRE_UP); committed with the rest below
     if (!foot) sp_vol_trim();   // empty sparse tile heaps volatile at once (DM_NVN_SPARSE_VOLATILE): they stay, for the next tiles, and the system may take them
     atomic_store(&g_fx_trim_req, 1);
@@ -29284,10 +29426,11 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc;
     if (foot) tidle_trim_done(total);
     atomic_fetch_add(&g_trim_n, 1); atomic_fetch_add(&g_trim_bytes, total); g_trim_last_lv = level;
+    if (level == 1 || level == 2 || level == TRIM_LOW) atomic_store(&g_trim_press_at, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     const double M = 1048576.0;
     MLOG("memory trim (%s): %.1f MB in all: render targets drawn over %u (%.1f MB), render-target heaps waiting %d (%.1f MB), upload staging blocks %d (%.1f MB), packaged-texture spares %d (%.1f MB), feedback snapshots %d (%.1f MB), render-target shadows %d (%.1f MB), per-frame arena blocks %d (%.1f MB), kept vertex conversions %d (%.1f MB), "
          "finalized-texture table entries %u (down to %d), deferred-release queue %lu of %lu entries released; present effects that are off go at the next present; footprint %.0f MB before, %.1f ms",
-         g_trim_why[level >= 0 && level <= TRIM_FOOT ? level : 4], total / M, rt.n, brt / M, nrh, brh / M, nup, bup / M, nsp, bsp / M, nfb, bfb / M, nbc, bbc / M, nar, bar / M, nvk, bvk / M, ngh, (int)ghost_floor(), q0 > q1 ? q0 - q1 : 0, q0, fp0 / M, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+         g_trim_why[level >= 0 && level <= TRIM_LOW ? level : 4], total / M, rt.n, brt / M, nrh, brh / M, nup, bup / M, nsp, bsp / M, nfb, bfb / M, nbc, bbc / M, nar, bar / M, nvk, bvk / M, ngh, (int)ghost_floor(), q0 > q1 ? q0 - q1 : 0, q0, fp0 / M, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
     return total;
 } }
 // The trim at once (dm_gfx_trim): only with no submission open and every submission and present completed (dm_gfx_suspend after mtl_drain; the tests), so for the last fence
@@ -29697,6 +29840,7 @@ static void link_layer_back_locked(void) { g_link_owns_layer = 0; pthread_cond_b
 // ticks (g_link_vperiod, NvMetalDisplayLinkDelegate): 60 a second on average, each frame shown on the refreshes nearest its 1/60 s slot. DM_LINK_VTICK=0 keeps the system's choice.
 // In fullscreen the Mac front end switches such a screen to a rate that is a multiple where it has one (front_screen_match), and the range is set again for it (link_sync)
 __attribute__((weak)) int front_screen_max_fps(void) { return 0; }   // front_mac.m, front_ios.m; graphics unit tests have none
+__attribute__((weak)) int front_screen_capable_fps(void) { return front_screen_max_fps(); }   // front_mac.m: the screen's own rate before front_screen_match; iOS and the tests follow front_screen_max_fps
 __attribute__((weak)) void front_screen_match(int fps) { (void)fps; }   // front_mac.m; graphics unit tests and iOS have none
 __attribute__((weak)) void front_picture_shape(int w, int h) { (void)w; (void)h; }   // front_mac.m, front_ios.m; graphics unit tests have none
 __attribute__((weak)) void front_picture_size(int w, int h) { (void)w; (void)h; }   // front_ios.m; the Mac's drawable keeps the window's pixels, and graphics unit tests have none
@@ -29769,6 +29913,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     int fps30 = want && mtl_fps_target() == 30, fg_keep = 0;
     if (fg_on()) fg_keep = fps30 && link_30hz() && fg_keeps_60hz();   // frame generation (nvn_framegen.inc)
     if (fps30 && link_30hz() && !fg_keep) want = 3;   // Power-saving mode: display link at 30 Hz (frame generation keeps the 60 Hz link where it can generate: its generated frames take the ticks between; fg_keeps_60hz)
+    if (!g_present_link_env && want && mtl_fps_target() == 40) want = 2;   // 40 fps: the 120 Hz link, each frame 3 of its ticks (25 ms), when the link's rate is automatic (upstream 5fc927d5e)
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     static int vrr_was; int vrr = want == 1 && link_vrr_120(), fg_vrr = vrr;   // variable-refresh fullscreen that kept its mode: the 120 Hz link paces the 60 (link_vrr_120)
     // Frame generation's 60 Hz link would be the 120 Hz one there, where it generates nothing (a link other than 60 Hz): the 30 fps cap's 30 Hz link back. The 60 Hz match was

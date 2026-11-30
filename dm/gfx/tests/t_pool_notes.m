@@ -93,6 +93,7 @@ static void retired_many(int max, int ntex, int per) {
 int main(void) { @autoreleasepool {
     setenv("DM_NVN_RT_RECYCLE", "0", 1);   // textures with allocations of their own: one placed in a recycled heap is resident through its heap, whatever retires it
     mtl_init();
+    g_retired_keep = 1;   // DM_NVN_RETIRED_KEEP=0: these cases follow each retired registration's view to its submission's end (t_retired_keep takes the windows)
     uint8_t *ma = pages(), *mb = pages(), *mc = pages();
     // Pool A holds texture ID 1; pool B is a pool object whose storage the host does not map yet (a virtual pool before its first mapping): ID 2 there has no storage
     pool_t a = {0}, b = {0}; pool_builder_t pb = {.mem = ma, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};

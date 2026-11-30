@@ -218,6 +218,31 @@ class FpsResume(unittest.TestCase):   # the frame across a stay in the backgroun
         self.assertIn('fps_resume', (REPO / 'dm/games/0400486024DEC000/README.md').read_text(encoding='utf-8'))
 
 
+class Fps40(unittest.TestCase):   # the game is checked at 40 fps: the heat ladder's 40 fps rung and DM_FPS_40 (hle_nvn.c fps40_ok; heat-ladder.md D12)
+    def macro(self, rows, gid=None):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d, 'game.h')
+            if gid is None:
+                Path(d, ID).mkdir(); (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+                env = {**os.environ, 'DM_GAMES_DIR': d}
+            else: env = {k: v for k, v in os.environ.items() if k != 'DM_GAMES_DIR'}
+            subprocess.run([sys.executable, str(GAME), 'header', gid or ID, str(out)], env=env, check=True, capture_output=True)
+            return [l for l in out.read_text().splitlines() if 'FPS_40' in l]
+
+    def test_values_and_the_default(self):
+        self.assertEqual(self.macro(''), ['#define DM_GAME_FPS_40 0'])
+        self.assertEqual(self.macro('fps_40\ton\n'), ['#define DM_GAME_FPS_40 1'])
+        for v in ('1', 'yes', ''):
+            rc, out = header(f'fps_40\t{v}\n')
+            self.assertNotEqual(rc, 0, v); self.assertIn('fps_40 must be on or off', out, v)
+
+    def test_profiles_that_set_it(self):   # Ocarina of Time alone: its frame-ratio stub counts ticks of 1/120 s (FRAME_STEP_120)
+        on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
+              if any(l.split('\t')[:2] == ['fps_40', 'on'] for l in tsv.read_text(encoding='utf-8').splitlines())]
+        self.assertEqual(on, ['0400486024DEC000'])
+        self.assertIn('FRAME_STEP_120', (REPO / 'dm/games/0400486024DEC000/patches.py').read_text(encoding='utf-8'))
+
+
 class ReplayRt(unittest.TestCase):   # the NVN queue replay and encode threads' time-constraint policy (nvn_rt.h, hle_nvn.c nvn_rtw_tick; DM_REPLAY_RT overrides)
     def macro(self, rows, gid=None):
         with tempfile.TemporaryDirectory() as d:

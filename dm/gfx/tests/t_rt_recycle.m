@@ -68,6 +68,7 @@ static void cap_cases(pool_t *pool) {
     CHECK(rh_cap_for(8ull << 30) == 256u << 20 && rh_cap_for(3ull << 30) == 256u << 20, "3 GB of headroom or more: 256 MB");
     CHECK(rh_cap_for(1ull << 30) == 32u << 20 && rh_cap_for(200ull << 20) == 32u << 20, "1 GB or less: 32 MB");
     CHECK(rh_cap_for(2ull << 30) == 144u << 20, "2 GB: half way, 144 MB");
+    int lt0 = g_tu_low_trim; g_tu_low_trim = 0;   // the cap alone: 512 MB of headroom would begin a low spell, whose trim (DM_NVN_LOW_TRIM) lets every heap waiting go
     for (int round = 0; round < 3; round++) {
         uint64_t avail = round == 0 ? 0 : round == 1 ? 512ull << 20 : 8ull << 30;   // 0: no headroom source (the Mac)
         g_rh_avail = round ? fake_avail : NULL; g_fake_avail = avail; g_rh_cap_at = 0;
@@ -87,6 +88,7 @@ static void cap_cases(pool_t *pool) {
         mtl_sub_commit(); mtl_drain(); mtl_sub_begin();   // the next round starts with none waiting
         CHECK(waiting() == 0, "the idle heaps go before the next round");
     }
+    g_tu_low_trim = lt0;
     // With no heap waiting the cap still follows the headroom: the memory line's cap reads the headroom of now, not of the last time a heap waited. Round 2 left 256 MB (8 GB of headroom)
     g_rh_avail = fake_avail; g_fake_avail = 512ull << 20; g_rh_cap_at = 0;
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin();   // rh_trim with none waiting

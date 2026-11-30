@@ -179,6 +179,40 @@ static void trans_case(NvShader *cs, id<MTLComputePipelineState> pso, tex_t *tx,
     } else CHECK(!g_treg[id_].view && ts->sub == g_sub_serial, "negative control: without the note, the next submission keeps the entries of a view that went");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the next submission completed");
 }
+// DM_NVN_RETIRED_KEEP: the ghost table holding the finalized texture, the retired registration's view lives to the end of its window of submissions (treg_keep_until), and the
+// table's note (sub_trans) names that end: the next submission inside the window keeps the table and its entry, the view still the same; past the window's end the view has gone and
+// the table is resolved again, the view made again
+static void keep_case(NvShader *cs, id<MTLComputePipelineState> pso, tex_t *tx, int id_) {
+    if (g_htab_arena <= 0) return;
+    enum { KW = 4 }; g_retired_keep = KW;
+    uint8_t *ubo = mem + 0x300; uint64_t handle = (uint64_t)id_ | (1ull << 20); memset(ubo, 0, 64); memcpy(ubo, &handle, 8);
+    id<MTLBuffer> result = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared]; res_add(result);
+    while (g_sub_serial % KW != KW - 1) { mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); }   // the next submission is a window's first
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    uint64_t wend = (g_sub_serial / KW + 1) * KW - 1;
+    mtl_tex_release(tx);
+    htab_dispatch(cs, pso, ubo, result, "kept: the retired registration's submission encodes");
+    htab_snap *ts = g_htab_last; for (int i = 0; i < HTAB_SNAPS; i++) if (g_htab[i].valid && !g_htab[i].samp && g_htab[i].addr == (uint64_t)ubo) ts = &g_htab[i];
+    smu_lock(); int held = g_ghost.n && hm_get_id(&g_ghost, &tx->serial) != nil; pthread_mutex_unlock(&g_smu);
+    CHECK(held && g_treg[id_].retired && g_treg[id_].view && g_treg[id_].transient_sub == wend, "kept: the ghost table holds the texture, and the view lives to the window's end");
+    CHECK(ts->sub_trans == wend, "kept: the snapshot notes the window's end");
+    void *v = g_treg[id_].view; uint64_t e0 = ts->elems[0];
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "kept: the submission completed");
+    CHECK(g_treg[id_].view == v, "kept: the view outlives its submission");
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    ts->sgen = atomic_load(&g_ser_gen); ts->reg = atomic_load(&g_reg_gen);
+    htab_dispatch(cs, pso, ubo, result, "kept: the next submission encodes");
+    CHECK(g_treg[id_].view == v && ts->elems[0] == e0 && e0 == g_treg[id_].view_rid && ts->sub_trans == wend, "kept: the next submission keeps the entry, which names the view it still holds");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "kept: the next submission completed");
+    while (g_sub_serial < wend) { mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); }
+    CHECK(!g_treg[id_].view, "kept: the view went at the window's end");
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    ts->sgen = atomic_load(&g_ser_gen); ts->reg = atomic_load(&g_reg_gen);
+    htab_dispatch(cs, pso, ubo, result, "kept: the submission after the window encodes");
+    CHECK(g_treg[id_].view && ts->elems[0] == g_treg[id_].view_rid && ts->sub_trans > wend, "kept: past the window the table is resolved again, the view made again");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "kept: that submission completed");
+    g_retired_keep = 1;
+}
 // T_HTAB_BENCH=1: the cost of a table build (each of 256 uniform blocks of 8 handles in turn, more than the 64 snapshots hold, so each lookup builds) and of an unchanged table's first
 // look in a new submission (8 blocks), per call, best of 5, with the switch as set
 static void bench(void) {
@@ -211,6 +245,7 @@ static void bench(void) {
 int main(void) { @autoreleasepool {
     alarm(45);setenv("DM_PSO_ARCHIVE","off",1);setenv("DM_PSO_PREBUILD","0",1);setenv("DM_PSO_MANIFEST","off",1);setenv("DM_PSO_USER","/dev/null",1);setenv("DM_PSO_RECORD","/dev/null",1);
     mtl_init();NSError *error=nil;
+    g_retired_keep = 1;   // DM_NVN_RETIRED_KEEP=0: each retired registration's view goes at its submission's end (trans_case); keep_case takes windows
     id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct TP {uint n;ulong seen;array<texture2d<float>,1> e;};struct SP {uint n;ulong seen;array<sampler,1> e;};\n"
         "struct A {constant TP*t[[id(0)]];constant SP*s[[id(1)]];};\n"
@@ -235,6 +270,7 @@ int main(void) { @autoreleasepool {
     compute_case(cs,cps,1);
     cross_sub_case(cs,cps,&t[0]);
     for (int c = 0; c < 2; c++) { tex_t tx; id<MTLTexture> tex=texture(&tx,2,1); if(!tex)return 2; [tex replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:values[0] bytesPerRow:8]; tx.mem=mem+0x5000+0x1000*c; tx.L.size=8; memcpy((void *)tx.mem,values[0],8); mtl_reg_tex(4+c,&tx,NULL); trans_case(cs,cps,&tx,4+c,c); }
+    { tex_t tx; id<MTLTexture> tex=texture(&tx,2,1); if(!tex)return 2; [tex replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:values[0] bytesPerRow:8]; tx.mem=mem+0x7000; tx.L.size=8; memcpy((void *)tx.mem,values[0],8); mtl_reg_tex(6,&tx,NULL); keep_case(cs,cps,&tx,6); }
     if (getenv("T_HTAB_BENCH")) bench();
     printf("t_htab_update: %d checks, %d failed\n",checks,failed);return failed!=0;
 } }

@@ -132,12 +132,72 @@ def worker_wait(ctx):
     ctx.put(worker_site, [B(worker_site, start)], f'nnMain: job context 1 waits on its light event when idle with DM_LM3_WORKER_WAIT (state +{sw_worker:#x}; 0 = it polls with SleepThread(0) as shipped)')
 
 
+# The dynamic resolution acts at 60 fps (DM_LM3_DRS60; NX18-X2.0 s1-ghidra-2026-11-29.md P2), 1.4.0 main only. The controller main+0x45d420 (from the frame task main+0x79f480)
+# averages the last frames' frame time (s9, main+0x45dbe8) and GPU time (s14, main+0x45dcf0, from the ring main+0x17ce020) in milliseconds, and drops the scale to its floor
+# (0.8333, main+0x13c95a8) when the frame time is over 34.0 (main+0x13c9134, loaded at main+0x45ddb8) or the GPU time over 32.0 (main+0x13c959c, loaded at main+0x45ddcc); else it
+# climbs back toward 1.0. Before that, where [main+0x1be5944] is 1 and the performance configuration is not the handheld one (0x20004), it treats the GPU as the limit only when
+# the GPU time is over the same 32.0 (loaded again at main+0x45dd7c) and the frame time at least 0.95 of it; otherwise it scales the GPU time by 0.8 for the test and holds the
+# climb ([+0xc148] >= 20). Those are 30 fps budgets: at 60 the phone's GPU times of 12-22 ms never pass 32, so the scale stays 1.0 while the heavy rooms drop frames (lm3-r2: GPU
+# p50 17-19 ms, 153 drops in two windows). With the switch, each of the three loads goes to a stub that loads the game's value first and, while the game's own frame limiter
+# (main+0x13c94dc, the float hle_fpslock.c writes: 16.167 ms at 60, the shipped 33.333 at 30 and under the heat or Low Power Mode hold) is under 25 ms, puts the 60 fps budget in
+# its place: 17.0 ms for the frame, 16.0 for the GPU (half the game's, the same margins over a 16.67 ms frame). At 30 the game's own budgets stay, so Battery Saver and the holds
+# need nothing else, and the limiter word follows a preset picked in game. The constants themselves are not rewritten (32.0 has 6 readers). Each site's adrp (x8: the page of
+# main+0x13c9000, which holds the budgets and the limiter's float) and load are asserted; the stubs use x16 / x17 and s16 / s17 (the function never reads v16 / v17, and the
+# flags are written again by the fcmp after each site before any read)
+drs_sites = ((0x45ddb8, 0x45ddb4, 0xbd413500, 0, 0x134, 0x31),   # ldr s0,[x8,#0x134]   frame time budget 34.0 -> 17.0
+             (0x45ddcc, 0x45ddc8, 0xbd459d00, 0, 0x59c, 0x30),   # ldr s0,[x8,#0x59c]   GPU budget 32.0 -> 16.0
+             (0x45dd7c, 0x45dd78, 0xbd459d01, 1, 0x59c, 0x30))   # ldr s1,[x8,#0x59c]   the GPU-bound test's 32.0 -> 16.0
+drs_page_adrp = 0x90007b68   # adrp x8, main+0x13c9000 from the page of main+0x45d000
+drs_limiter = 0x4dc          # main+0x13c94dc: the limiter's frame time in ms, on the same page
+sw_drs60 = 0x304             # switch page word: DM_LM3_DRS60
+drs_controller_words = ((0x45dbe8, 0x1e211809),   # fdiv s9,s0,s1      the frame time average
+                        (0x45dcf0, 0x1e22180e),   # fdiv s14,s0,s2     the GPU time average
+                        (0x45ddc0, 0x1e202120),   # fcmp s9,s0         against the frame budget
+                        (0x45ddd0, 0x1e2021c0),   # fcmp s14,s0        against the GPU budget
+                        (0x45dd84, 0x1e2121c0),   # fcmp s14,s1        the GPU-bound test
+                        (0x45ddbc, 0xbd45aa6d))   # ldr s13,[x19,#0x5a8]   the floor, 0.8333
+
+
+def _fmov_s(rd, imm8): return 0x1e201000 | imm8 << 13 | rd   # fmov sD, #imm (0x30 16.0, 0x31 17.0, 0x39 25.0)
+
+
+def drs60(ctx):
+    if hasattr(ctx, 'orig_words'):
+        for site, adrp_at, ldr, *_ in drs_sites:
+            got = ctx.orig_words(adrp_at, 1)[0]
+            assert got == drs_page_adrp, f'main+{adrp_at:#x}: {got:08x}, not adrp x8 of main+0x13c9000 before the budget load at main+{site:#x}'
+        for at, w in drs_controller_words:
+            got = ctx.orig_words(at, 1)[0]
+            assert got == w, f'main+{at:#x}: {got:08x}, not {w:08x} in the dynamic-resolution controller'
+    for site, _, ldr, rt, off, imm8 in drs_sites:
+        ctx.site(site, struct.pack('<I', ldr).hex())
+        assert ldr == 0xbd400000 | (off // 4) << 10 | 8 << 5 | rt
+        start = ctx.here()
+        ctx.emit(ldr)                                                 # ldr sT,[x8,#off]       the game's 30 fps budget
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        ctx.emit(0xb9400211 | (sw_drs60 // 4) << 10)                  # ldr w17,[x16,#0x304]   DM_LM3_DRS60
+        back = start + 9 * 4
+        ctx.emit(0x34000000 | ((back - ctx.here()) >> 2) << 5 | 17)   # cbz w17,back           0: the game's budget
+        ctx.emit(0xbd400000 | (drs_limiter // 4) << 10 | 8 << 5 | 16)   # ldr s16,[x8,#0x4dc]   the limiter's frame time
+        ctx.emit(_fmov_s(17, 0x39))                                   # fmov s17,#25.0
+        ctx.emit(0x1e312200)                                          # fcmp s16,s17
+        ctx.emit(0x54000005 | ((back - ctx.here()) >> 2) << 5)        # b.pl back              25 ms or more (30 fps), or not a number: the game's budget
+        ctx.emit(_fmov_s(rt, imm8))                                   # fmov sT,#17.0 / #16.0  the 60 fps budget
+        assert ctx.here() == back
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], f'dynamic resolution: the {"frame time" if off == 0x134 else "GPU"} budget at main+{0x13c9000 + off:#x} becomes '
+                f'{16 + (imm8 & 0xf)}.0 ms while the frame limiter is under 25 ms (60 fps), with DM_LM3_DRS60 (state +{sw_drs60:#x}; 0 = the game\'s 30 fps budgets)')
+
+
 def lm3_stubs(ctx):
     skeleton_guard(ctx, at_140)
     if not getattr(ctx, 'state', 0):   # no switch page: the worker wait is left out, a red line
-        print('[RED] worker core 1\'s event wait (DM_LM3_WORKER_WAIT): no switch page in this module; left out'); return
-    getattr(ctx, 'env', lambda *a: None)('DM_LM3_WORKER_WAIT', sw_worker, 1, 1, 1)   # on by default (the test policy: efficiency on); 0 = as shipped
+        print('[RED] worker core 1\'s event wait (DM_LM3_WORKER_WAIT) and the 60 fps dynamic resolution (DM_LM3_DRS60): no switch page in this module; left out'); return
+    env = getattr(ctx, 'env', lambda *a: None)
+    env('DM_LM3_WORKER_WAIT', sw_worker, 1, 1, 1)   # on by default (the test policy: efficiency on); 0 = as shipped
     worker_wait(ctx)
+    env('DM_LM3_DRS60', sw_drs60, 1, 1, 1)   # on by default (Balanced and Battery Saver; Quality's preset 0, game.tsv); 0 = the game's 30 fps budgets at any frame rate
+    drs60(ctx)
 
 
 lm3_stubs.switches = True   # its game switch needs a switch page (patch_nso.py SW_WANT): this main has no frame step
@@ -154,4 +214,8 @@ BINDING = [
      'why': "nnMain's job-context setup, at a fixed site of one build, calls the game's own event-wait setter for context 1 as it does for context 2 inline",
      'kept': 'one build (1.4.0); convert to a function-matched site when an update appears',
      'checked': "1.4.0 main: nnMain main+0xb5eef4..+0xb5ef84, the setter main+0x7a8e90, the worker loop main+0x7a9130 and the register use after the site by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten"},
+    {'what': "the dynamic resolution's frame-time and GPU budgets are 60 fps ones while the frame limiter is at 60 (DM_LM3_DRS60)", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the controller compares only against 30 fps budgets (34.0 / 32.0 ms), so at 60 it never lowers the resolution; three budget loads of one build go through stubs keyed by the game's own limiter float",
+     'kept': 'one build (1.4.0); convert to a function-matched site when an update appears',
+     'checked': "1.4.0 main: the controller main+0x45d420..+0x45df58 by disassembly (Capstone, 2026-11-30): the three loads, their adrp, the averages and compares asserted; the real main rewritten, the stubs disassembled"},
 ]

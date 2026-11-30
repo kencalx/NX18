@@ -56,6 +56,10 @@ fps_hold	off
 # frames either side three late frames held 30 fps for about a second. on: that frame is on time and owes nothing, and the 30 frames after it pay their lateness back without
 # stepping the hold up (nvn_fstep.h nvn_fstep.away). DM_FPS_RESUME=0 in env.txt turns it off. Not yet run on the phone
 fps_resume	on
+# 40 fps (upstream NXNative 5fc927d5e, ported 2026-11-30): the frame-ratio stub takes its step in ticks of 1/120 s (FRAME_STEP_120), so 3 ticks of a 120 Hz screen are 25 ms of
+# game time. on: the heat ladder may take its 40 fps rung (R3) here, and DM_FPS_40=1 turns a 60 target into 40 while Auto scaling is off (DM_HEAT_STEPS=0; heat-ladder.md D12).
+# DM_FPS_TARGET=40 in env.txt asks for 40 directly. Upstream measured game time 1.000 of real time at 40 on an A20 Pro; not yet run on the owner's phone with this host
+fps_40	on
 # A frame stood in the display link's queue nearly all the time on an iPhone 18 Pro Max at 30 fps, a tick (33 ms) more from enqueue to display; the 60 fps run had two or more
 # frames waiting on part of the ticks in most windows after its first 3 minutes. 60 ticks in a row with two or more frames waiting drop one (DM_PRESENT_TRIM, which env.txt can
 # set, 0 for off): at 30 fps game enqueue to display about 85 -> 53 ms, 9 frames dropped in 2.5 minutes, no smoothness cost seen. Checked only at 30 fps on iOS: the game's
