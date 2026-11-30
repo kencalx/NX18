@@ -11,11 +11,16 @@
 #include <unistd.h>
 static int wait_for_render(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
 static kern_return_t render_policy_set(thread_t, thread_policy_flavor_t, thread_policy_t, mach_msg_type_number_t);
+#include <os/lock.h>
+static void test_ul_lock(os_unfair_lock_t);
 #define pthread_cond_timedwait_relative_np wait_for_render
 #define thread_policy_set render_policy_set
+#define os_unfair_lock_lock test_ul_lock
 #include "../hle_audren.c"
+#undef os_unfair_lock_lock
 #undef thread_policy_set
 #undef pthread_cond_timedwait_relative_np
+#include <dispatch/dispatch.h>
 
 // Synthetic render loops must not promote the test runner. One short-lived pthread below exercises the real Mach boundary (upstream 2edad1828).
 static struct { int live, started, active, fail, sets, resets; } policy;
@@ -32,7 +37,6 @@ static kern_return_t render_policy_set(thread_t thread, thread_policy_flavor_t f
     }
     return KERN_SUCCESS;
 }
-
 enum { SAMPLES = 240, NMIX = 8, NCMD = 6 };
 enum { PACE_BLOCKS = 2000 };
 static struct {
@@ -47,6 +51,12 @@ static struct {
     int slow_pm, hitch, hitched, wall, wall_callbacks, wall_played, stall_renders, zero_fill;
     uint64_t stall_at, stall_ns;
     int queued_pre, queued_post;
+    // DM_AUDREN_CQ_FREE / DM_AUDREN_UPDATER_RT, on the updates' thread: catch-up renders, and of them those that found cq_mu free (it was not held across the render), with the slot
+    // reserved (busy) and cu_lk held; SDK updates, and of them those with upd_lk held. On the render thread: its takings of the update lock, and of them those behind upd_lk.
+    // gate: the catch-up render waits for the render thread to wait for it on cu_lk (busy_waits)
+    pthread_t render_th; int cu_renders, cu_free, cu_busy, cu_held, upd_calls, upd_held, rt_locks, rt_lent, gate, busy_waits;
+    dispatch_semaphore_t inside, go;
+    uint64_t hash;   // FNV-1a of every appended block's PCM
 } pace;
 static _Alignas(8) uint8_t pace_sys[0x300];
 static void *pace_sym(const char *name);
@@ -82,6 +92,7 @@ int dm_pcmout_append(void *k, void *b) {
         for (int i = 0; i < SAMPLES; i++, pcm += DM_AUDIO_SINK_CHANNELS)
             assert(pcm[0] == expected && pcm[1] == -expected && pcm[6] == expected && pcm[7] == -expected);
         assert(pace.appended - pace.released < audio_io_blocks(pace.io_frames));   // no more than the blocks in flight
+        for (size_t i = 0; i < block->size; i++) pace.hash = (pace.hash ^ ((const uint8_t *)block->ptr)[i]) * 0x100000001b3ull;
         pace.output[pace.appended++ % NBUF] = b;
         if (pace.appended == PACE_BLOCKS) atomic_store(&t_ar->open, 0);
         return 1;
@@ -447,6 +458,16 @@ static void test_update_lock(void) {
 
 static span_t pace_generate(void *sys, void *cl, size_t n) {
     (void)sys; (void)cl; (void)n;
+    if (!pthread_equal(pthread_self(), pace.render_th)) {   // an update's catch-up frame, under g_render_mu
+        ar_t *a = &g_ar[0];
+        pace.cu_renders++; pace.cu_busy += a->busy;
+        if (os_unfair_lock_trylock(&a->cu_lk)) os_unfair_lock_unlock(&a->cu_lk); else pace.cu_held++;   // held by this thread (another would have to have set busy)
+        if (pace.gate) { dispatch_semaphore_signal(pace.inside); assert(!dispatch_semaphore_wait(pace.go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))); }
+        // DM_AUDREN_CQ_FREE: cq_mu is free (the render thread takes it only for moments); off, this thread holds it
+        int got = EBUSY;
+        for (int i = 0; i < (cq_free_on() ? 2000 : 1) && (got = pthread_mutex_trylock(&a->cq_mu)) != 0; i++) usleep(500);
+        if (!got) { pthread_mutex_unlock(&a->cq_mu); pace.cu_free++; }
+    }
     int frame = ++pace.rendered;
     for (int i = 0; i < SAMPLES; i++) { mix[i] = frame; mix[SAMPLES + i] = -frame; }
     return (span_t){list, build(20, NCMD)};
@@ -456,7 +477,23 @@ static void pace_tmax(void *p, uint32_t n) { (void)p; (void)n; }
 static void pace_setup(void *p, const void *cl, size_t n) { (void)p; (void)cl; (void)n; }
 static Result pace_update(void *sys, void *o, size_t on, void *p, size_t pn, const void *in, size_t inn) {
     (void)sys; (void)o; (void)on; (void)p; (void)pn; (void)in; (void)inn;
+    if (!pthread_equal(pthread_self(), pace.render_th)) {
+        pace.upd_calls++;
+        if (os_unfair_lock_trylock(&g_ar[0].upd_lk)) os_unfair_lock_unlock(&g_ar[0].upd_lk); else pace.upd_held++;
+    }
     return RES_OK;
+}
+// The SDK's update lock: taken by the render thread behind upd_lk with DM_AUDREN_UPDATER_RT (update_lock_lent)
+static void pace_sdk_lock(void *m) {
+    (void)m;
+    if (!pthread_equal(pthread_self(), pace.render_th)) return;
+    pace.rt_locks++;
+    if (os_unfair_lock_trylock(&g_ar[0].upd_lk)) os_unfair_lock_unlock(&g_ar[0].upd_lk); else pace.rt_lent++;
+}
+// The render thread's wait for a catch-up being rendered (render_main, DM_AUDREN_CQ_FREE), on cu_lk: the gated catch-up goes on once the render thread waits for it there
+static void test_ul_lock(os_unfair_lock_t l) {
+    if (pace.gate && l == &g_ar[0].cu_lk && pthread_equal(pthread_self(), pace.render_th) && g_ar[0].busy) { pace.busy_waits++; pace.gate = 0; dispatch_semaphore_signal(pace.go); }
+    os_unfair_lock_lock(l);
 }
 static void pace_exec(void *sys, void *state) {
     (void)state;
@@ -494,6 +531,14 @@ static int wait_for_render(pthread_cond_t *cv, pthread_mutex_t *mu, const struct
         ar_t *a = &g_ar[0];
         assert(a->cq_head == a->cq_tail);
         assert(!pthread_create(&pace.catchup, NULL, pace_catchup, pace_sys));
+        if (pace.gate) {   // the paced wait ends while the catch-up is still rendering: the render thread then waits for it (busy) rather than render a newer frame
+            pthread_mutex_unlock(mu);
+            assert(!dispatch_semaphore_wait(pace.inside, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+            pthread_mutex_lock(mu);
+            assert(a->busy && a->cq_head == a->cq_tail);
+            pace_advance(pace.now + (uint64_t)delay->tv_nsec);
+            return ETIMEDOUT;
+        }
         struct timespec timeout = { .tv_sec = 1 };
         while (a->cq_head == a->cq_tail) assert(!pthread_cond_timedwait_relative_np(cv, mu, &timeout));
         return 0;
@@ -511,16 +556,45 @@ static void pace_run(void) {
     lock_plt_stub();
     lock_got = (void *)pace_noop;
     lock_fn(F_IMPL, 0x2d0, F_STUB);
-    lock_syms[0].name = "_ZN2nn2os12SdkMutexType4LockEv"; lock_syms[0].p = (void *)pace_noop;
+    lock_syms[0].name = "_ZN2nn2os12SdkMutexType4LockEv"; lock_syms[0].p = (void *)pace_sdk_lock;
     lock_syms[1].name = "_ZN2nn5audio6server17AudioRenderSystem10UpdateImplEPvmS3_mPKvm"; lock_syms[1].p = lock_code + F_IMPL;
     pthread_mutex_init(&a->cq_mu, NULL); pthread_cond_init(&a->cq_cv, NULL);
     atomic_store(&a->open, 1);
+    pace.render_th = pthread_self();
     render_main(a);
     assert(!pthread_join(pace.catchup, NULL));
     assert(pace.waits > 1 && pace.bursts > 1);
     assert(atomic_load(&a->catchups) == 1 && a->cq_head == a->cq_tail);
     assert(pace.appended == PACE_BLOCKS && pace.rendered == PACE_BLOCKS);
+    // the updates' thread: one catch-up frame, cq_mu free during its render and cu_lk held with DM_AUDREN_CQ_FREE, cq_mu held without; upd_lk held through the SDK's Update with
+    // DM_AUDREN_UPDATER_RT; the render thread took the update lock behind upd_lk at every fresh render with it, never without
+    assert(pace.cu_renders == 1 && pace.cu_free == cq_free_on() && pace.cu_busy == cq_free_on() && pace.cu_held == cq_free_on() && pace.upd_calls == 1);
+    assert(pace.upd_held == upd_rt_on() && pace.rt_locks >= PACE_BLOCKS - 2 && pace.rt_lent == (upd_rt_on() ? pace.rt_locks : 0));
+    assert(!a->busy && !a->fresh && os_unfair_lock_trylock(&a->cu_lk) && os_unfair_lock_trylock(&a->upd_lk));
+    os_unfair_lock_unlock(&a->cu_lk); os_unfair_lock_unlock(&a->upd_lk);
     pthread_cond_destroy(&a->cq_cv); pthread_mutex_destroy(&a->cq_mu);
+}
+// DM_AUDREN_CQ_FREE: the catch-up frame rendered outside cq_mu gives the same 2,000 blocks, sample for sample, as with the switch off; and with the catch-up held inside its render
+// past the paced wait, the render thread waits for it on cu_lk (busy) and plays it, then renders on: a fresh render meanwhile would have played its newer frame first (the order
+// assertion in dm_pcmout_append). DM_AUDREN_UPDATER_RT on and off: upd_lk held or not (pace_run's checks)
+static uint64_t cq_run(const char *cq, const char *rt, int gate) {
+    if (cq) setenv("DM_AUDREN_CQ_FREE", cq, 1); else unsetenv("DM_AUDREN_CQ_FREE");
+    if (rt) setenv("DM_AUDREN_UPDATER_RT", rt, 1); else unsetenv("DM_AUDREN_UPDATER_RT");
+    g_cq_free = g_upd_rt = -1;
+    pace.rate = 48000; pace.device_frames = 512; pace.gate = gate;
+    if (gate) { pace.inside = dispatch_semaphore_create(0); pace.go = dispatch_semaphore_create(0); }
+    pace_run();
+    if (gate) assert(pace.busy_waits == 1 && !pace.gate);
+    uint64_t h = pace.hash;
+    memset(&pace, 0, sizeof pace);
+    unsetenv("DM_AUDREN_CQ_FREE"); unsetenv("DM_AUDREN_UPDATER_RT"); g_cq_free = g_upd_rt = -1;
+    return h;
+}
+static void test_cq_free(void) {
+    uint64_t on = cq_run(NULL, NULL, 0), off = cq_run("0", NULL, 0), gated = cq_run(NULL, NULL, 1), plain = cq_run(NULL, "0", 0), gated_plain = cq_run(NULL, "0", 1);
+    assert(on && on == off && on == gated && on == plain && on == gated_plain);
+    printf("audren catch-up outside the queue lock: 2000 blocks identical with DM_AUDREN_CQ_FREE on and off (FNV %016llx); the render thread waits for a catch-up in progress on "
+           "its cu_lk; the SDK's Update under upd_lk and the render thread's update lock behind it, not with DM_AUDREN_UPDATER_RT=0\n", (unsigned long long)on);
 }
 // io_frames: DM_AUDIO_IO_MS's granted frames (NX 18, audio_io.h): 0 unset (4 blocks in flight), 1024 a 21.33 ms device buffer (7 blocks)
 static void test_render_cadence(int rate, int frames, uint32_t io_frames) {
@@ -629,6 +703,7 @@ int main(int argc, char **argv) {
     test_render_cadence(48000, 512, 0);
     test_render_cadence(48000, 1024, 1024);   // DM_AUDIO_IO_MS=20 as granted: 7 blocks in flight
     for (int kind = DRAIN_STALL; kind <= DRAIN_SLOW; kind++) { test_render_drain(kind, 0); if (kind != DRAIN_HITCH) test_render_drain(kind, 1); }   // S2Arm 2ff6e1c37's cases: no lag left after a stall
+    test_cq_free();
     puts("audren layout: update lock read off Update or UpdateImpl, renderers' own blocks, bounded histograms, malformed-list rejection, unaligned and truncated headers, SDK 4/5/6/16/21 stereo PCM and empty/incomplete startup recovery passed");
     return 0;
 }

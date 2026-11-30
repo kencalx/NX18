@@ -8488,6 +8488,10 @@ static void tex_zero_fill(id<MTLTexture> mt) {
     __weak id<MTLTexture> tex; uint64_t serial, bytes, frame0; uint32_t w, h, tw, th, nx, ny, bpp, nmap, logged_q; MTLPixelFormat pf;
     uint32_t done[4];   // the tile rectangle (x0, y0, x1, y1, inclusive) last found all mapped: a pass's draws mostly repeat it, and a mapped tile stays mapped
     uint32_t *slot;   // per tile: heap slot + 1, 0 = not mapped
+    // DM_NVN_LZ_AHEAD (lz_ahead_start): the normal texture a whole clear would make, made ahead on a worker. ahead_st LZA_*: the worker takes QUEUED to MAKING, then stores ahead and
+    // READY (release); the submit thread takes READY (or QUEUED, cancelling) to DONE and only then reads ahead. ahead_blk: the worker's block, waited for once at most (lz_ahead_take)
+    // CLAIMED: MAKING, with one submit-thread caller waiting for the block (no other may wait for it)
+    _Atomic int ahead_st; id<MTLTexture> ahead; dispatch_block_t ahead_blk; uint64_t ahead_tid, ahead_ns; struct lz_desc_key_ *ahead_key;
 } @end
 static _Atomic uint64_t g_lz_n, g_lz_live, g_lz_bytes, g_lz_tiles, g_lz_peak, g_lz_whole, g_lz_kept;   // textures made; live; their bytes; tiles mapped in the live ones; the most at once;
                                                                                                     // made normal by a whole clear (lz_whole); mapped whole at one instead (lz_whole_pays)
@@ -8496,7 +8500,9 @@ static _Atomic uint64_t g_lz_n, g_lz_live, g_lz_bytes, g_lz_tiles, g_lz_peak, g_
     uint32_t n = 0; pthread_mutex_lock(&g_sp_mu);
     for (size_t i = 0; slot && i < (size_t)nx * ny; i++) if (slot[i]) { sp_release(slot[i] - 1); n++; }   // back to the free list once the GPU is past the fence (sp_slot_free)
     pthread_mutex_unlock(&g_sp_mu);
-    atomic_fetch_sub(&g_lz_tiles, n); atomic_fetch_sub(&g_lz_live, 1); atomic_fetch_sub(&g_lz_bytes, bytes); free(slot);
+    atomic_fetch_sub(&g_lz_tiles, n); atomic_fetch_sub(&g_lz_live, 1); atomic_fetch_sub(&g_lz_bytes, bytes); free(slot); free(ahead_key);
+    id<MTLTexture> m = ahead; ahead = nil;   // DM_NVN_LZ_AHEAD: one made ahead and never taken is freed on a utility queue, not wherever this runs (a look of lz_tick's on the submit thread)
+    if (m) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ (void)m; });
 }
 @end
 static char g_lz_key;   // a lazy texture's NvLazy, as its associated object
@@ -8535,9 +8541,12 @@ static void lz_line(const char *why) {
          (unsigned long long)((bytes > mapped ? bytes - mapped : 0) >> 20), (unsigned long long)atomic_load(&g_lz_peak), (unsigned long long)(atomic_load(&g_lz_peak) * SP_TILE >> 20));
 }
 static void lz_at_exit(void) { lz_line("at exit"); }
-static void lz_tick(uint64_t f) {   // from mtl_set_frame: a line a minute (at 60 fps) while lazy textures exist and the mapped tiles have changed
+static void lz_ahead_expire(uint64_t f);
+static void lz_tick(uint64_t f) {   // from mtl_set_frame: a line a minute (at 60 fps) while lazy textures exist and the mapped tiles have changed; textures made ahead and not taken go (lz_ahead_expire)
     static uint64_t last_f, last_tiles = ~0ull;
-    if (!atomic_load_explicit(&g_lz_n, memory_order_relaxed) || f < last_f + 3600) return;
+    if (!atomic_load_explicit(&g_lz_n, memory_order_relaxed)) return;
+    lz_ahead_expire(f);
+    if (f < last_f + 3600) return;
     uint64_t tiles = atomic_load(&g_lz_tiles); last_f = f;
     if (tiles != last_tiles) { last_tiles = tiles; lz_line("every 3600 frames"); }
 }
@@ -8596,6 +8605,115 @@ out:;
 static void lz_map_all(NvLazy *z, id<MTLTexture> mt, const char *why) { lz_map(z, mt, 0, 0, z->w, z->h, why); }
 // The GPU writes t in a way the host cannot bound (a copy, a texture clear through a colour view, an image binding, an attachment through a colour view): every tile
 static void lz_wrote(id<MTLTexture> t, const char *why) { id<MTLTexture> root = nil; NvLazy *z = lz_of(t, &root); if (z) lz_map_all(z, root, why); }
+// ---- Whole textures made ahead (DM_NVN_LZ_AHEAD) ----
+// Ocarina of Time makes its 12288x12288 Depth16 shadow target (288 MB) lazy again at each area load, and about 17 frames later clears all of it to a non-zero depth, so lz_whole made
+// it a normal 288 MB texture on the submit thread then: 44-87 ms of an in-play frame per load on an iPhone 18 Pro Max (NX18-X2.0 oot-load-hitch-2026-11-30.md). A description that
+// a whole clear has made normal before (lz_seen) is made normal again ahead, on a worker, as soon as its lazy texture is made: the same texture lz_whole makes (a recycled heap
+// where rh_fits, else an allocation of its own, the same descriptor), only its Metal object, before the clear. The clear's lz_whole takes it; nothing else does: the prepared texture is
+// not resident, named, nor in any table until then, and it holds no content anyone reads (the clear writes every texel before anything reads it, as for the one made at the clear).
+// res_add, the names and the retirement of the lazy one stay where they were, on the submit thread at the clear. lz_whole waits for a worker that has begun (dispatch_block_wait lends
+// the worker its priority), and cancels one that has not (then makes it itself, as before). Memory: only with the headroom above its size and 1 GB (iOS; none known on the Mac), only
+// when lz_whole_pays would make it normal now, and a prepared texture no clear has taken after LZA_FRAMES frames, or once the headroom falls under 1 GB, is let go and its
+// description forgotten (lz_tick), as is one whose lazy texture goes, keeps its tiles (lz_whole_pays), is cleared after its pool's Finalize or through a view
+static int lz_whole_pays(NvLazy *z, uint64_t *need, uint64_t *free_, uint64_t *heaps);
+enum { LZA_NONE, LZA_QUEUED, LZA_MAKING, LZA_CLAIMED, LZA_READY, LZA_DONE, LZA_FRAMES = 300, LZA_SEEN = 8 };
+static int g_lza_mode = -1;
+static int lz_ahead_on(void) { if (g_lza_mode < 0) { g_lza_mode = sw_mode("DM_NVN_LZ_AHEAD", 1); if (!g_lza_mode && depth_lazy_on()) MLOG("DM_NVN_LZ_AHEAD=0: a lazy depth texture cleared whole is made a normal texture at the clear, as before"); } return sw_on(g_lza_mode); }
+static _Atomic uint64_t g_lza_made, g_lza_used, g_lza_waited, g_lza_dropped;   // made ahead; taken by a clear; of those, waited for; let go unused
+typedef struct lz_desc_key_ { uint32_t w, h; MTLPixelFormat pf; MTLTextureUsage usage; MTLStorageMode sm; } lz_desc_key;
+static os_unfair_lock g_lza_lk = OS_UNFAIR_LOCK_INIT;
+static lz_desc_key g_lz_seen[LZA_SEEN]; static unsigned g_lz_nseen;   // descriptions a whole clear made normal (under g_lza_lk)
+static NSHashTable *g_lza_pend;   // lazy textures' NvLazy with a texture made or being made ahead, weak (under g_lza_lk)
+static _Atomic int g_lza_any;      // g_lza_pend holds any (lz_tick's look without the lock)
+static void (*g_lza_test_making)(void);   // a unit test's: called on the worker once it has begun (MAKING)
+static lz_desc_key lz_key(MTLTextureDescriptor *d) { lz_desc_key k; memset(&k, 0, sizeof k); k.w = (uint32_t)d.width; k.h = (uint32_t)d.height; k.pf = d.pixelFormat; k.usage = d.usage; k.sm = d.storageMode; return k; }
+static int lz_seen_find(const lz_desc_key *k) { for (unsigned i = 0; i < g_lz_nseen; i++) if (!memcmp(&g_lz_seen[i], k, sizeof *k)) return (int)i; return -1; }
+static void lz_seen_note(MTLTextureDescriptor *d) {
+    lz_desc_key k = lz_key(d);
+    os_unfair_lock_lock(&g_lza_lk);
+    if (lz_seen_find(&k) < 0) { if (g_lz_nseen == LZA_SEEN) memmove(g_lz_seen, g_lz_seen + 1, (LZA_SEEN - 1) * sizeof *g_lz_seen), g_lz_nseen--; g_lz_seen[g_lz_nseen++] = k; }
+    os_unfair_lock_unlock(&g_lza_lk);
+}
+static void lz_seen_forget(const lz_desc_key *k) {
+    os_unfair_lock_lock(&g_lza_lk);
+    int i = lz_seen_find(k); if (i >= 0) { memmove(g_lz_seen + i, g_lz_seen + i + 1, (g_lz_nseen - (unsigned)i - 1) * sizeof *g_lz_seen); g_lz_nseen--; }
+    os_unfair_lock_unlock(&g_lza_lk);
+}
+static int lz_headroom_low(uint64_t extra) { uint64_t a = g_rh_avail ? g_rh_avail() : 0; return a && a < extra + (1ull << 30); }   // the headroom (iOS) under extra + 1 GB
+static dispatch_queue_t lz_ahead_q(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.lz-ahead", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    return q;
+}
+// Start making z's normal texture of description d on the worker, when the switch, the memory and the description allow (lz_make, submit thread)
+static void lz_ahead_start(NvLazy *z, const tex_t *t, MTLTextureDescriptor *d) {
+    if (!lz_ahead_on() || !d) return;
+    lz_desc_key k = lz_key(d);
+    os_unfair_lock_lock(&g_lza_lk); int seen = lz_seen_find(&k) >= 0; os_unfair_lock_unlock(&g_lza_lk);
+    if (!seen) return;
+    uint64_t need, free_, heaps;
+    if (!lz_whole_pays(z, &need, &free_, &heaps)) return;   // a clear now would map its tiles instead
+    if (lz_headroom_low(z->bytes)) { static int nl; if (nl++ < 8) MLOG("lazy depth texture ser=%llu %ux%u %s: not made ahead (the headroom is under its %llu MB and 1 GB)", (unsigned long long)z->serial, z->w, z->h, lz_fmt(z->pf), (unsigned long long)(z->bytes >> 20)); return; }
+    MTLTextureDescriptor *dc = [d copy]; int fits = rh_fits(t, dc.usage); (void)rh_mode();   // the recycled heaps' switch read here, not first on the worker
+    if (!(z->ahead_key = malloc(sizeof k))) return;
+    *z->ahead_key = k;
+    atomic_store(&z->ahead_st, LZA_QUEUED);
+    __weak NvLazy *wz = z;
+    dispatch_block_t b = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_USER_INITIATED, 0, ^{ @autoreleasepool {
+        NvLazy *s = wz; int st = LZA_QUEUED;
+        if (!s || !atomic_compare_exchange_strong(&s->ahead_st, &st, LZA_MAKING)) return;   // gone, or the clear came first and cancelled it
+        if (g_lza_test_making) g_lza_test_making();
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        id<MTLTexture> m = fits ? rh_place(dc) : nil; if (!m) m = [g_dev newTextureWithDescriptor:dc];
+        s->ahead = m; s->ahead_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; pthread_threadid_np(NULL, &s->ahead_tid);
+        if (m) atomic_fetch_add(&g_lza_made, 1);
+        atomic_store_explicit(&s->ahead_st, LZA_READY, memory_order_release);   // from MAKING or CLAIMED: nothing else leaves those two
+
+    } });
+    z->ahead_blk = b;
+    os_unfair_lock_lock(&g_lza_lk); if (!g_lza_pend) g_lza_pend = [NSHashTable weakObjectsHashTable]; [g_lza_pend addObject:z]; atomic_store(&g_lza_any, 1); os_unfair_lock_unlock(&g_lza_lk);
+    dispatch_async(lz_ahead_q(), b);
+}
+// The texture made ahead for z, now z's own caller's (submit thread): nil when none was started, the worker had not begun (cancelled: the caller makes one as before) or it failed.
+// A worker that has begun is waited for (*waited 1). Returned retained, never autoreleased: a texture let go must not wait in the submit thread's autorelease pool and be freed there
+static id<MTLTexture> lz_ahead_take(NvLazy *z, int *waited) __attribute__((ns_returns_retained));
+static id<MTLTexture> lz_ahead_take(NvLazy *z, int *waited) {
+    *waited = 0;
+    int st = LZA_QUEUED;
+    if (atomic_compare_exchange_strong(&z->ahead_st, &st, LZA_DONE)) return nil;
+    if (st == LZA_MAKING && atomic_compare_exchange_strong(&z->ahead_st, &st, LZA_CLAIMED)) {   // the one caller that waits for the block (a block is waited for once at most)
+        *waited = 1; dispatch_block_wait(z->ahead_blk, DISPATCH_TIME_FOREVER); st = LZA_READY;
+    }
+    if (st != LZA_READY || !atomic_compare_exchange_strong(&z->ahead_st, &st, LZA_DONE)) return nil;   // none, or another caller's
+    atomic_thread_fence(memory_order_acquire);
+    id<MTLTexture> m = z->ahead; z->ahead = nil; z->ahead_blk = nil;
+    return m;
+}
+// Let go of a texture z had made ahead (unused: freed on a utility queue, its recycled heap, if any, back to the list then), and forget its description when `forget`
+static void lz_ahead_drop(NvLazy *z, int forget, const char *why) {
+    if (!z || atomic_load(&z->ahead_st) == LZA_NONE) return;
+    int waited; id<MTLTexture> m = lz_ahead_take(z, &waited);
+    if (!m) return;
+    atomic_fetch_add(&g_lza_dropped, 1);
+    if (forget && z->ahead_key) lz_seen_forget(z->ahead_key);
+    static int nl; if (nl++ < 16) MLOG("lazy depth texture ser=%llu %ux%u %s: the normal texture made ahead is let go unused (%s, frame %llu, made in frame %llu)%s", (unsigned long long)z->serial, z->w, z->h, lz_fmt(z->pf), why,
+                                       (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)z->frame0, forget ? "; its description is not made ahead again until a clear makes it normal" : "");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ (void)m; });
+}
+// lz_tick, each frame while any is pending: one no clear took within LZA_FRAMES frames, or any at low headroom, goes
+static void lz_ahead_expire(uint64_t f) {
+    if (!atomic_load_explicit(&g_lza_any, memory_order_relaxed)) return;
+    NSArray *all; os_unfair_lock_lock(&g_lza_lk); all = g_lza_pend.allObjects; if (!all.count) atomic_store(&g_lza_any, 0); os_unfair_lock_unlock(&g_lza_lk);
+    if (!all.count) return;
+    int low = -1;
+    for (NvLazy *z in all) {
+        int st = atomic_load(&z->ahead_st);
+        if (st == LZA_DONE || st == LZA_NONE) { os_unfair_lock_lock(&g_lza_lk); [g_lza_pend removeObject:z]; os_unfair_lock_unlock(&g_lza_lk); continue; }
+        if (st != LZA_READY) continue;
+        if (low < 0) low = lz_headroom_low(0);
+        if (low || f > z->frame0 + LZA_FRAMES) { lz_ahead_drop(z, 1, low ? "the headroom is under 1 GB" : "no whole clear within 300 frames"); os_unfair_lock_lock(&g_lza_lk); [g_lza_pend removeObject:z]; os_unfair_lock_unlock(&g_lza_lk); }
+    }
+}
 // A placement sparse texture for a GPU texture t (tex_desc's d) that qualifies, with no tile mapped; nil otherwise, and with one line a format when this GPU has no such texture
 static id<MTLTexture> lz_make(const tex_t *t, MTLTextureDescriptor *d) {
     if (!d || !depth_lazy_on()) return nil;
@@ -8630,6 +8748,7 @@ static id<MTLTexture> lz_make(const tex_t *t, MTLTextureDescriptor *d) {
     res_add(mt);
     MLOG("lazy depth texture ser=%llu %ux%u %s: %llu MB not backed until the GPU writes it (placement sparse, %u tiles of %ux%u, none mapped; %s)", (unsigned long long)t->serial, z->w, z->h, lz_fmt(pf),
          (unsigned long long)(z->bytes >> 20), z->nx * z->ny, z->tw, z->th, g_lz_env ? "DM_NVN_DEPTH_LAZY" : DM_GAME_DEPTH_LAZY ? "game profile depth_lazy" : "the iPhone default");
+    lz_ahead_start(z, t, d);   // DM_NVN_LZ_AHEAD: a description a whole clear made normal before, made normal ahead on a worker
     return mt;
 }
 // Whether a normal texture for z adds at most an eighth more memory than mapping its other tiles (an eighth: a recycled heap's headroom up to 32 MB, rh_heap): those take the tiles the heaps
@@ -8661,6 +8780,7 @@ static id<MTLTexture> lz_whole(const tex_t *t, id<MTLTexture> in, const char *wh
     if (t && t->pool && t->pool->magic != MAGIC('P', 'O', 'O', 'L')) {
         static int said; if (!said++) MLOG("lazy depth texture ser=%llu %ux%u %s: %s after its memory pool's Finalize: kept as it is, not made a normal texture nor mapped (first case)",
                                            (unsigned long long)z->serial, z->w, z->h, lz_fmt(z->pf), why);
+        lz_ahead_drop(z, 0, "its memory pool was finalized");
         return nil;
     }
     if (t && t->pool && g_pool_read_after) g_pool_read_after(t->pool);
@@ -8672,17 +8792,28 @@ static id<MTLTexture> lz_whole(const tex_t *t, id<MTLTexture> in, const char *wh
                  "heaps): the heaps, which are never freed, grow by %llu MB, a normal texture would take %llu MB", (unsigned long long)z->serial, z->w, z->h, lz_fmt(z->pf), why,
                  (unsigned long long)need, (unsigned long long)atomic_load(&g_cur_frame), z->nmap, z->nx * z->ny, (unsigned long long)free_, (unsigned long long)(heaps * SP_TILE >> 20),
                  (unsigned long long)(z->bytes >> 20));
+        lz_ahead_drop(z, 1, "its tiles are mapped instead");
         lz_map_all(z, root, why); return nil;
     }
     MTLTextureDescriptor *d = t && in == root ? tex_desc(t, 0) : nil;
-    id<MTLTexture> mt = nil;
+    id<MTLTexture> mt = nil; int ahead = 0, waited = 0; uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (d && d.textureType == MTLTextureType2D && d.pixelFormat == root.pixelFormat && d.width == root.width && d.height == root.height && d.mipmapLevelCount == 1 && (d.usage & MTLTextureUsageRenderTarget)) {
-        mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
-    }
+        // DM_NVN_LZ_AHEAD: the texture made ahead, when it is the one made here (the same description; the worker's descriptor was tex_desc's at lz_make)
+        id<MTLTexture> a = atomic_load(&z->ahead_st) != LZA_NONE ? lz_ahead_take(z, &waited) : nil;
+        if (a && a.textureType == d.textureType && a.pixelFormat == d.pixelFormat && a.width == d.width && a.height == d.height && a.depth == d.depth && a.mipmapLevelCount == d.mipmapLevelCount
+            && a.arrayLength == d.arrayLength && a.sampleCount == d.sampleCount && a.usage == d.usage && a.storageMode == d.storageMode && a.cpuCacheMode == d.cpuCacheMode
+            && a.allowGPUOptimizedContents == d.allowGPUOptimizedContents && a.compressionType == d.compressionType && a.swizzle.red == d.swizzle.red && a.swizzle.green == d.swizzle.green
+            && a.swizzle.blue == d.swizzle.blue && a.swizzle.alpha == d.swizzle.alpha) { mt = a; ahead = 1; }
+        else if (a) { atomic_fetch_add(&g_lza_dropped, 1); dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ (void)a; }); }   // another description now: freed off this thread
+        if (!mt) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d]; }
+    } else lz_ahead_drop(z, 0, "it is cleared through a view");
     if (!mt) {
         static int said; if (!said++) MLOG("lazy depth texture ser=%llu: %s cannot make it a normal texture (cleared through a view, or no texture of its description could be made): every tile mapped instead", (unsigned long long)z->serial, why);
         lz_map_all(z, root, why); return nil;
     }
+    uint64_t made_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    if (ahead) { atomic_fetch_add(&g_lza_used, 1); if (waited) atomic_fetch_add(&g_lza_waited, 1); }
+    if (lz_ahead_on()) lz_seen_note(d);   // made normal by a whole clear: the next lazy texture of this description is made normal ahead
     res_add(mt);
     int had_tu = 0; if (g_tu.n) { os_unfair_lock_lock(&g_tu_lk); had_tu = tu_find(root) != NULL; os_unfair_lock_unlock(&g_tu_lk); }
     smu_lock(); int named = tex_names_move(root, mt, t->serial, 1); pthread_mutex_unlock(&g_smu);
@@ -8690,10 +8821,13 @@ static id<MTLTexture> lz_whole(const tex_t *t, id<MTLTexture> in, const char *wh
     if (had_tu) { tu_register(mt, t->serial); tu_wrote(mt); } else tu_forget(mt);   // a record a freed texture left at its address is not its own (as alias_put)
     defer_obj_release(root);
     atomic_fetch_add(&g_lz_whole, 1);
-    static int nl; if (nl++ < 64)
+    static int nl; if (nl++ < 64) {
+        char how[160];
+        if (ahead) snprintf(how, sizeof how, "made ahead on a worker in %.1f ms (DM_NVN_LZ_AHEAD)%s, %.1f ms here", z->ahead_ns / 1e6, waited ? ", waited for" : "", made_ns / 1e6);
+        else snprintf(how, sizeof how, "made here in %.1f ms", made_ns / 1e6);
         MLOG("lazy depth texture ser=%llu %ux%u %s: made a normal texture by %s in frame %llu (made in frame %llu, %u of %u tiles mapped): every tile would be mapped, so it is backed whole "
-             "(%llu MB) and not zeroed, the clear writing every texel", (unsigned long long)z->serial, z->w, z->h, lz_fmt(z->pf), why, (unsigned long long)atomic_load(&g_cur_frame),
-             (unsigned long long)z->frame0, z->nmap, z->nx * z->ny, (unsigned long long)(z->bytes >> 20));
+             "(%llu MB) and not zeroed, the clear writing every texel; %s", (unsigned long long)z->serial, z->w, z->h, lz_fmt(z->pf), why, (unsigned long long)atomic_load(&g_cur_frame),
+             (unsigned long long)z->frame0, z->nmap, z->nx * z->ny, (unsigned long long)(z->bytes >> 20), how); }
     return mt;
 }
 

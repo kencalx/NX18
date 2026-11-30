@@ -9,7 +9,11 @@
 // another value makes it a normal texture, and one of a part or a channel mask (which clear_tex does not draw for depth) maps nothing; Ocarina of Time's save load (a 12288x12288
 // Depth16 whose first use is a whole clear to a non-zero depth: no tile mapped, no heap made); a texture copy into it maps every tile; a copy out of an unmapped region reads 0; the
 // switch off, the profile's default and a GPU without such textures (the fallback, a normal texture); a pool finalized before its texture objects takes a lazy one and a normal one
-// made of one with it, and a pinned one cleared whole to another depth after that is neither made a normal texture nor mapped
+// made of one with it, and a pinned one cleared whole to another depth after that is neither made a normal texture nor mapped. DM_NVN_LZ_AHEAD: Ocarina of Time's next area load
+// (its shadow target's description made normal by a whole clear before) has its normal texture made ahead on a worker, not resident nor named until the clear, whose lz_whole takes it
+// (no texture made on the submit thread at the clear) and reads as the texture backed whole; the first load, the switch off and too little headroom make none ahead; one no clear
+// takes within 300 frames is let go and its description forgotten; a clear before the worker begins cancels it and makes the texture itself, as before; a clear while the worker
+// makes it waits for it and takes it
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
 void *front_metal_layer(void) { return NULL; }
@@ -35,6 +39,9 @@ static id<MTLTexture> make(tex_t *t, uint64_t serial, int format, unsigned w, un
     return mt;
 }
 static NvLazy *lz(id<MTLTexture> t) { return lz_of(t, NULL); }
+static uint64_t avail_1200mb(void) { return 1200ull << 20; }   // a headroom for g_rh_avail
+static dispatch_semaphore_t g_making_in;   // the worker has begun making a texture ahead; it then takes 100 ms more
+static void making_slow(void) { dispatch_semaphore_signal(g_making_in); usleep(100000); }
 static void make_in(tex_t *t, pool_t *pool, uint64_t serial, int format, unsigned w, unsigned h) {   // a texture object of a memory pool, made by nothing yet
     memset(t, 0, sizeof *t); t->magic = MAGIC('T', 'E', 'X', 0); t->serial = serial; t->pool = pool; t->off = (int64_t)(serial & 0xff) << 24;
     t->d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = format, .width = w, .height = h, .depth = 1, .levels = 1, .samples = 1, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
@@ -371,6 +378,101 @@ int main(void) { @autoreleasepool {
         CHECK(atomic_load(&g_lz_live) == oo_live0, "the two lazy textures are gone once the GPU is done with them");
         on = on32 = nil; mtl_tex_release(&oo); mtl_tex_release(&o32);
         unhold();
+    }
+
+    // DM_NVN_LZ_AHEAD: Ocarina of Time's 12288x12288 Depth16 shadow target in its CPU_NO_ACCESS pool (a recycled heap of its own, rh_fits), made lazy at each area load and cleared
+    // whole to a non-zero depth about 17 frames later
+    if (depth_lazy_on()) {
+        settle(); hold_free();
+        pool_t ap = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE};
+        uint64_t me; pthread_threadid_np(NULL, &me);
+        os_unfair_lock_lock(&g_lza_lk); g_lz_nseen = 0; os_unfair_lock_unlock(&g_lza_lk);   // no description seen: a game's first load
+        __block id<MTLTexture> (^lazy_in)(tex_t *, uint64_t) = ^id<MTLTexture>(tex_t *t, uint64_t serial) {
+            make_in(t, &ap, serial, NVN_FORMAT_DEPTH16, 12288, 12288);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); id<MTLTexture> m = tex_mtl(t); mtl_sub_commit(); mtl_drain(); return m; };
+        int (^settled)(NvLazy *) = ^int(NvLazy *z) {   // the worker done (or never started): the state after, waited for up to 10 s
+            for (int i = 0; i < 10000; i++) { int st = atomic_load(&z->ahead_st); if (st != LZA_QUEUED && st != LZA_MAKING) return st; usleep(1000); }
+            return -1; };
+        lz_reset("0"); tex_t pt; id<MTLTexture> plain16 = make(&pt, 99749, NVN_FORMAT_DEPTH16, 12288, 12288); lz_reset("1");   // the texture backed whole, without the switch
+        t_clear_ds(&pt, 1, 0, (p_scissor){0});
+        uint64_t used0 = atomic_load(&g_lza_used), made0 = atomic_load(&g_lza_made), drop0 = atomic_load(&g_lza_dropped);
+        // The first load: nothing seen, so nothing made ahead; its clear makes it normal on the submit thread and notes the description
+        tex_t s1; id<MTLTexture> l1 = lazy_in(&s1, 99741);
+        CHECK(l1 && lz(l1) && atomic_load(&lz(l1)->ahead_st) == LZA_NONE, "LZ_AHEAD, the first load: lazy, and nothing made ahead (no whole clear has made its description normal yet)");
+        t_clear_ds(&s1, 1, 0, (p_scissor){0});
+        id<MTLTexture> n1 = tex_mtl(&s1);
+        CHECK(n1 && !n1.isSparse && objc_getAssociatedObject(n1, &g_rh_owner_key) && atomic_load(&g_lza_used) == used0, "its clear makes it a normal texture at the clear, in a recycled heap of its own, as before");
+        n1 = nil; l1 = nil; mtl_tex_release(&s1); drains();
+        // The next load: its normal texture made on the worker as the lazy one is made
+        tex_t s2; id<MTLTexture> l2 = lazy_in(&s2, 99742); NvLazy *z2 = lz(l2);
+        CHECK(z2 && settled(z2) == LZA_READY && z2->ahead && atomic_load(&g_lza_made) == made0 + 1, "LZ_AHEAD, the next load: its normal texture is made ahead");
+        CHECK(z2 && z2->ahead_tid && z2->ahead_tid != me, "on a worker thread, not the submit thread");
+        id<MTLTexture> a2 = z2 ? z2->ahead : nil;
+        CHECK(a2 && !a2.isSparse && a2.width == 12288 && a2.pixelFormat == MTLPixelFormatDepth16Unorm && objc_getAssociatedObject(a2, &g_rh_owner_key), "the same texture the clear makes: 12288x12288 Depth16, in a recycled heap of its own");
+        CHECK(a2 && ![g_res_objects containsObject:a2] && tex_get(s2.serial) == l2, "not resident nor named before the clear: the serial still names the lazy one");
+        for (uint64_t f = 1; f <= 17; f++) lz_tick(z2->frame0 + f);
+        CHECK(atomic_load(&z2->ahead_st) == LZA_READY && z2->ahead == a2, "17 frames on it is still waiting for the clear");
+        printf("12288x12288 Depth16 made ahead on the worker in %.2f ms\n", z2->ahead_ns / 1e6);
+        t_clear_ds(&s2, 1, 0, (p_scissor){0});
+        id<MTLTexture> n2 = tex_mtl(&s2);
+        CHECK(n2 && n2 == a2 && atomic_load(&g_lza_used) == used0 + 1 && atomic_load(&z2->ahead_st) == LZA_DONE && !z2->ahead,
+              "the clear's lz_whole takes the texture made ahead: no texture is made on the submit thread at the clear");
+        CHECK([g_res_objects containsObject:n2] && !lz(n2), "it is resident and named from the clear on");
+        CHECK(reads_value(n2, 1), "it reads 1 everywhere");
+        matches(n2, plain16, "LZ_AHEAD: the texture made ahead and cleared to 1");
+        a2 = n2 = nil; l2 = nil; z2 = nil; mtl_tex_release(&s2); drains();
+        // The switch off: nothing made ahead, the clear makes it as before
+        setenv("DM_NVN_LZ_AHEAD", "0", 1); g_lza_mode = -1;
+        {   tex_t s3; id<MTLTexture> l3 = lazy_in(&s3, 99743); usleep(20000);
+            CHECK(lz(l3) && atomic_load(&lz(l3)->ahead_st) == LZA_NONE, "DM_NVN_LZ_AHEAD=0: nothing made ahead");
+            uint64_t u = atomic_load(&g_lza_used); t_clear_ds(&s3, 1, 0, (p_scissor){0}); id<MTLTexture> n3 = tex_mtl(&s3);
+            CHECK(n3 && !n3.isSparse && atomic_load(&g_lza_used) == u && reads_value(n3, 1), "and its clear makes the normal texture itself, reading 1");
+            n3 = l3 = nil; mtl_tex_release(&s3); drains(); }
+        unsetenv("DM_NVN_LZ_AHEAD"); g_lza_mode = -1;
+        // Made ahead and never cleared within 300 frames: let go (freed off the submit thread), its description forgotten
+        {   tex_t s4; id<MTLTexture> l4 = lazy_in(&s4, 99744); NvLazy *z4 = lz(l4);
+            CHECK(z4 && settled(z4) == LZA_READY && z4->ahead, "another load's texture made ahead");
+            __weak id<MTLTexture> w4 = z4->ahead;
+            lz_tick(z4->frame0 + LZA_FRAMES); CHECK(atomic_load(&z4->ahead_st) == LZA_READY, "kept through 300 frames");
+            lz_tick(z4->frame0 + LZA_FRAMES + 1);
+            lz_desc_key k = lz_key(tex_desc(&s4, 0)); os_unfair_lock_lock(&g_lza_lk); int seen = lz_seen_find(&k) >= 0; os_unfair_lock_unlock(&g_lza_lk);
+            CHECK(atomic_load(&z4->ahead_st) == LZA_DONE && !z4->ahead && atomic_load(&g_lza_dropped) == drop0 + 1 && !seen, "no clear in 301 frames: let go, and its description forgotten");
+            for (int i = 0; i < 5000 && w4; i++) usleep(1000);
+            CHECK(!w4, "and freed off the submit thread");
+            tex_t s5; id<MTLTexture> l5 = lazy_in(&s5, 99745); usleep(20000);
+            CHECK(lz(l5) && atomic_load(&lz(l5)->ahead_st) == LZA_NONE, "so the next one is not made ahead");
+            // too little headroom (iOS's os_proc_available_memory under its 288 MB and 1 GB): not made ahead, though the description is seen again
+            lz_seen_note(tex_desc(&s5, 0));
+            uint64_t (*avail0)(void) = g_rh_avail; g_rh_avail = avail_1200mb;
+            tex_t s6; id<MTLTexture> l6 = lazy_in(&s6, 99746); usleep(20000);
+            CHECK(lz(l6) && atomic_load(&lz(l6)->ahead_st) == LZA_NONE, "1.2 GB of headroom: not made ahead (288 MB + 1 GB)");
+            g_rh_avail = avail0;
+            // a clear before the worker has begun (the worker's queue held): cancelled, the clear makes the texture itself as before; the worker then does nothing
+            dispatch_suspend(lz_ahead_q());
+            tex_t s7; id<MTLTexture> l7 = lazy_in(&s7, 99747); NvLazy *z7 = lz(l7);
+            CHECK(z7 && atomic_load(&z7->ahead_st) == LZA_QUEUED, "a texture queued to be made ahead");
+            uint64_t u = atomic_load(&g_lza_used), m = atomic_load(&g_lza_made);
+            t_clear_ds(&s7, 1, 0, (p_scissor){0}); id<MTLTexture> n7 = tex_mtl(&s7);
+            dispatch_resume(lz_ahead_q()); dispatch_sync(lz_ahead_q(), ^{});
+            CHECK(n7 && !n7.isSparse && atomic_load(&z7->ahead_st) == LZA_DONE && !z7->ahead && atomic_load(&g_lza_used) == u && atomic_load(&g_lza_made) == m,
+                  "its clear before the worker began cancels it and makes the texture itself; the worker makes nothing");
+            CHECK(reads_value(n7, 1), "it reads 1 everywhere");
+            // a clear while the worker is making it: the clear waits for it (once; dispatch_block_wait lends the worker its priority) and takes it
+            g_making_in = dispatch_semaphore_create(0); g_lza_test_making = making_slow;
+            tex_t s8; id<MTLTexture> l8 = lazy_in(&s8, 99748); NvLazy *z8 = lz(l8);
+            CHECK(z8 && !dispatch_semaphore_wait(g_making_in, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), "a texture being made ahead");
+            uint64_t w = atomic_load(&g_lza_waited); u = atomic_load(&g_lza_used);
+            t_clear_ds(&s8, 1, 0, (p_scissor){0}); id<MTLTexture> n8 = tex_mtl(&s8);
+            g_lza_test_making = NULL;
+            CHECK(n8 && !n8.isSparse && atomic_load(&g_lza_waited) == w + 1 && atomic_load(&g_lza_used) == u + 1 && atomic_load(&z8->ahead_st) == LZA_DONE && !z8->ahead,
+                  "a clear while the worker makes it waits for it and takes it");
+            CHECK(reads_value(n8, 1), "it reads 1 everywhere");
+            n8 = l8 = n7 = l7 = l6 = l5 = l4 = nil; z4 = z7 = z8 = nil;
+            mtl_tex_release(&s4); mtl_tex_release(&s5); mtl_tex_release(&s6); mtl_tex_release(&s7); mtl_tex_release(&s8); }
+        plain16 = nil; mtl_tex_release(&pt);
+        unhold();
+        printf("LZ_AHEAD: %llu made ahead, %llu taken by a clear (%llu waited for), %llu let go\n", (unsigned long long)atomic_load(&g_lza_made), (unsigned long long)atomic_load(&g_lza_used),
+               (unsigned long long)atomic_load(&g_lza_waited), (unsigned long long)atomic_load(&g_lza_dropped));
     }
 
     // A memory pool finalized before its texture object (Ocarina of Time's 12288x12288 shadow target: the pool at the load into Hyrule Field, the object only at the next load;

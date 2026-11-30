@@ -17,8 +17,11 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <os/lock.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -102,6 +105,12 @@ typedef struct {
     uint64_t last_r; int updated;            // the render count at the last update, once there was one
     int16_t cq[CQ][FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; int cq_n[CQ]; uint32_t cq_head, cq_tail;   // output queue of catch-up frames
     pthread_mutex_t cq_mu; pthread_cond_t cq_cv;   // serializes catch-up publication, dequeue and fresh renders; wake on enqueue, dequeue or close
+    // DM_AUDREN_CQ_FREE: a render in progress outside cq_mu, set and cleared under it (and cq_cv broadcast when cleared): fresh, the render thread's own; busy, an update's catch-up
+    // frame into the slot at cq_tail, published (cq_tail++) when done. At most one of the two at a time, so renders keep the order cq_mu gave them
+    int fresh, busy;
+    os_unfair_lock cu_lk;                    // DM_AUDREN_CQ_FREE: held by the update rendering the busy catch-up frame, so the render thread waiting for it lends it its priority
+    os_unfair_lock upd_lk;                   // DM_AUDREN_UPDATER_RT: held by an update while the SDK's Update runs (and holds the update lock); the render thread takes it around its own
+    const void *wired; size_t wired_n;       // DM_AUDREN_WIRE: the work buffer's pages wired at the open, unwired at Close
     int sink_logged;
     int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)]; uint32_t up_pos;   // up_3_2's last samples and position
     int16_t pcm[NBUF][FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; aout_buf bufs[NBUF];   // the blocks its output plays from (six channels plus their stereo fold): AudioOut queues only the pointer and copies the samples when the sound card asks (issue #1336)
@@ -148,6 +157,44 @@ static void render_rt_end(void) {
     kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_STANDARD_POLICY, NULL, THREAD_STANDARD_POLICY_COUNT);
     if (kr != KERN_SUCCESS) LOG("[RED] audren: cannot restore render thread default policy (%d)", (int)kr);
 }
+// The three load-time switches (Ocarina of Time's area loads: 88 ms of the output zero-padded behind one 102 ms render, NX18-X2.0 oot-load-hitch-2026-11-30.md section 3). Each is on
+// unless set to 0; read once (a test resets them to -1)
+static _Atomic int g_cq_free = -1, g_upd_rt = -1, g_wire = -1;   // the open reads all three before its render thread starts; atomic all the same (the render thread and the updates read them)
+static int audren_sw(_Atomic int *v, const char *name, const char *off_line) {
+    int m = atomic_load_explicit(v, memory_order_relaxed);
+    if (m < 0) { const char *e = getenv(name); int want = !(e && *e && atoi(e) == 0); m = -1; if (atomic_compare_exchange_strong(v, &m, want) && !want) LOG("audren: %s=0: %s", name, off_line); m = atomic_load(v); }
+    return m;
+}
+static int cq_free_on(void) { return audren_sw(&g_cq_free, "DM_AUDREN_CQ_FREE", "catch-up frames are rendered under the catch-up queue lock and fresh renders hold it, as before"); }
+static int upd_rt_on(void) { return audren_sw(&g_upd_rt, "DM_AUDREN_UPDATER_RT", "the render thread waits for the update lock as before, lending the updating thread nothing"); }
+static int wire_on(void) { return audren_sw(&g_wire, "DM_AUDREN_WIRE", "the renderer's work buffer is not wired, as before"); }
+// DM_AUDREN_UPDATER_RT: the game thread in AudioRenderSystem::Update (the hook below) holds the SDK's update lock, which the render thread's command generation waits for. That
+// thread runs at user-interactive like every guest thread, so during a load it queues for a core behind the loader's workers while the real-time render thread waits on it: the
+// update lock is the guest's (ArbitrateLock), and a real-time waiter lends a guest owner nothing (its owner boost is DM_QOS_MAP's, class to class). So the hook holds a host lock of
+// the renderer's (upd_lk, an os_unfair_lock) while the SDK's Update runs, and the render thread takes it, and lets it go, around its own taking of the update lock (render_once).
+// While the render thread waits there, the kernel lends the owner its priority: on an M-series Mac a user-interactive owner went from 31 to 63 (the top of the user band) while a
+// time-constraint waiter waited, and back to 31 after, its QoS class unchanged. The updater runs as before whenever the render thread is not waiting for it. Not a time-constraint
+// policy for the updater's span: setting one takes a thread out of QoS for good (its class reads 0 after the standard policy comes back, and setting the class again is refused),
+// so the game's audio thread would end at the default priority, below its user-interactive one. Nor a QoS override: it cannot lift a user-interactive thread. With
+// DM_AUDREN_CQ_FREE the render thread waits for a catch-up render the same way, on cu_lk (render_main); without it, on cq_mu, a pthread mutex, which lends as well
+// DM_AUDREN_WIRE: the renderer's work buffer (command generation and the CPU DSP read and write it every 5 ms; 0x2e7000 bytes in Ocarina of Time) wired for the renderer's life, so
+// none of its pages is paged out and faulted back in behind a load's reads while the real-time render thread waits. Guest memory is file backed: an evicted page there is a read.
+// Wave data is not covered (it is the game's, and much larger). A refused wire (a memory-lock limit) is one line and the pages are touched once instead. g_wire_lock / g_wire_unlock: a test's
+static int (*g_wire_lock)(const void *, size_t), (*g_wire_unlock)(const void *, size_t);
+static int wire_range(const void *p, size_t n, const void **wp, size_t *wn) {   // the whole pages under [p, p + n): 1 wired
+    *wp = NULL; *wn = 0;
+    if (!p || !n || !wire_on()) return 0;
+    uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)p & ~(pg - 1), hi = ((uintptr_t)p + n + pg - 1) & ~(pg - 1);
+    if ((g_wire_lock ? g_wire_lock : mlock)((const void *)lo, hi - lo)) {
+        static int said; if (!said++) LOG("audren: the renderer's work buffer %p+%#zx could not be wired (errno %d): its pages are touched once instead", p, n, errno);
+        for (uintptr_t a = lo; a < hi; a += pg) (void)*(volatile const uint8_t *)a;
+        return 0;
+    }
+    *wp = (const void *)lo; *wn = hi - lo;
+    static int said; if (!said++) LOG("audren: the renderer's work buffer %p+%#zx wired while the renderer is open (DM_AUDREN_WIRE)", p, n);
+    return 1;
+}
+static void wire_drop(const void *p, size_t n) { if (p && n) (void)(g_wire_unlock ? g_wire_unlock : munlock)(p, n); }
 
 static void render_main(void *arg) {
     ar_t *a = arg; t_ar = a;
@@ -181,6 +228,15 @@ static void render_main(void *arg) {
             struct timespec delay = { .tv_nsec = (long)(next_exec - now) };
             pthread_cond_timedwait_relative_np(&a->cq_cv, &a->cq_mu, &delay);
         }
+        // DM_AUDREN_CQ_FREE: an update's catch-up frame being rendered (busy) comes before any newer frame: with nothing queued the thread waits for it to be published (it was
+        // blocked on cq_mu for that whole render before), and frames already queued play meanwhile
+        // It waits on cu_lk, which the update holds through that render, so the wait lends the update this thread's priority as waiting on cq_mu did; then on cq_cv for the moment
+        // between the render's end and its publication
+        int cqf = cq_free_on();
+        while (cqf && a->busy && a->cq_head == a->cq_tail && atomic_load(&a->open)) {
+            pthread_mutex_unlock(&a->cq_mu); os_unfair_lock_lock(&a->cu_lk); os_unfair_lock_unlock(&a->cu_lk); pthread_mutex_lock(&a->cq_mu);
+            if (a->busy && a->cq_head == a->cq_tail && atomic_load(&a->open)) pthread_cond_wait(&a->cq_cv, &a->cq_mu);
+        }
         if (!atomic_load(&a->open)) { pthread_mutex_unlock(&a->cq_mu); break; }
         const int16_t *src; int got;
         int queued = a->cq_head != a->cq_tail;
@@ -190,7 +246,10 @@ static void render_main(void *arg) {
         } else {
             next_exec = now_ns() + RENDER_MIN_NS;
             a->frame_n = 0;
+            // DM_AUDREN_CQ_FREE: rendered with cq_mu released, fresh keeping updates' catch-up checks and their records of the render count out until it is done, as holding cq_mu did
+            if (cqf) { a->fresh = 1; pthread_mutex_unlock(&a->cq_mu); }
             exec(a->handle[0], a->handle[1]);   // SDK: generate commands → CPU processing (output taken in the host takeover) → signal the game's renderer event
+            if (cqf) { pthread_mutex_lock(&a->cq_mu); a->fresh = 0; pthread_cond_broadcast(&a->cq_cv); }
             src = a->frame; got = a->frame_n;
         }
         int n = got ? got : 240;
@@ -283,17 +342,19 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
         } else { destroy(ev); hle_bind_system_event(ev, 1); }   // no free renderer event: the earlier behaviour, which needs the game's object to live
     }
     module_t *m = module_of(ra);
+    (void)cq_free_on(); (void)upd_rt_on();   // the switches read before the render thread starts
+    const void *wp; size_t wn; wire_range(work, sz, &wp, &wn);   // DM_AUDREN_WIRE: the buffer the SDK renders in (the host's own when it backs it), before the render thread starts
     pthread_mutex_lock(&g_ar_mu);
     ar_t *a = NULL;
     for (int i = 0; i < AR_MAX && !a; i++) if (!g_ar[i].handle[0]) a = &g_ar[i];
     if (a) {   // the slot's old contents are of a closed renderer, whose thread has ended; memset leaves no lock held
         memset(a, 0, sizeof *a);
         pthread_mutex_init(&a->cq_mu, NULL); pthread_cond_init(&a->cq_cv, NULL);
-        a->handle[0] = handle[0]; a->handle[1] = handle[1]; atomic_store(&a->open, 1);
+        a->handle[0] = handle[0]; a->handle[1] = handle[1]; a->wired = wp; a->wired_n = wn; atomic_store(&a->open, 1);
     }
     pthread_mutex_unlock(&g_ar_mu);
     LOG("audren: renderer %d opened from %s+%#llx", a ? ar_index(a) : -1, m ? m->name : "host", m ? (unsigned long long)((uint8_t *)ra - m->base) : 0ULL);
-    if (!a) { LOG("[RED] audren: more than %d renderers: this one is not rendered", AR_MAX); return r; }
+    if (!a) { wire_drop(wp, wn); LOG("[RED] audren: more than %d renderers: this one is not rendered", AR_MAX); return r; }
     a->render_tt = dm_guest_thread_spawn(render_main, a, 9, 0x10000);
     return r;
 }
@@ -311,12 +372,14 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
         pthread_mutex_lock(&a->cq_mu);
         atomic_store(&a->open, 0);
         pthread_cond_broadcast(&a->cq_cv);
+        while (a->busy) pthread_cond_wait(&a->cq_cv, &a->cq_mu);   // DM_AUDREN_CQ_FREE: an update's catch-up render outside cq_mu ends before the SDK frees the renderer
         pthread_mutex_unlock(&a->cq_mu);
         dm_guest_thread_join(a->render_tt);
         a->render_tt = NULL;
     }
     void *owned = objmap_del(obj), *sev = rev_find(obj);
     orig(obj, state);
+    if (a) { wire_drop(a->wired, a->wired_n); a->wired = NULL; a->wired_n = 0; }   // before the buffer goes back to the game (or is freed below)
     free(owned);
     if (a) { pthread_mutex_lock(&g_ar_mu); a->handle[0] = NULL; a->sys = NULL; pthread_mutex_unlock(&g_ar_mu); }
     if (sev) {   // the SDK's Close does not touch the event (SDK 3 to 18); destroying it closes the renderer's ends, and the game's copied read end stays the game's
@@ -535,6 +598,12 @@ static int update_lock(size_t *off, int *os_mutex) {
     LOG("[RED] audren: no update lock read off AudioRenderSystem::Update or UpdateImpl: keeping +%#zx, where command generation may race the game's RequestUpdate", *off);
     return 0;
 }
+static void update_lock_lent(ar_t *a, void (*lock)(void *), void *mu) {
+    int lend = t_ar == a && upd_rt_on();
+    if (lend) os_unfair_lock_lock(&a->upd_lk);
+    lock(mu);
+    if (lend) os_unfair_lock_unlock(&a->upd_lk);
+}
 static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
     static int (*mode)(void *), (*device)(void *); static uint8_t *(*cbuf)(void *); static size_t (*cbsz)(void *), (*gen)(void *, void *, size_t);
     static span_t (*gen20)(void *, void *, size_t); static size_t mu_off;
@@ -561,7 +630,9 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
     uint64_t t0 = now_ns();
     // Command generation must exclude the game thread's RequestUpdate (AudioRenderSystem::Update, which holds the mutex at mu_off): the original system thread (SendCommandToDsp) generates under the same lock. Processing (the CPU DSP) stays outside the lock, as in the original.
     uint8_t *cl; size_t n;
-    lock(sys + mu_off);
+    // DM_AUDREN_UPDATER_RT: the render thread takes the update lock behind upd_lk, which an update holds while the SDK's Update holds the update lock: waiting for it here lends that
+    // thread the render thread's priority (the guest's lock lends nothing). Lock order g_render_mu, upd_lk, the update lock; the update takes upd_lk without g_render_mu
+    update_lock_lent(a, lock, sys + mu_off);
     if (gen20) { span_t sp = gen20(sys, *(uint8_t **)(sys + 0xf8), *(size_t *)(sys + 0x100)); cl = sp.p; n = sp.n; }
     else { cl = cbuf(sys); n = gen(sys, cl, cbsz(sys)); }
     unlock(sys + mu_off);
@@ -625,29 +696,47 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     ar_t *a = ar_of_sys(sys);
     if (!a) return orig(sys, o, on, p, pn, in, inn);   // two renderers just opened, neither has rendered: at most one catch-up frame less
     uint64_t u = atomic_fetch_add(&a->updates, 1) + 1;
-    // Under cq_mu: the render thread's fresh render and this check cannot interleave, and a queued frame is published (cq_tail) only once its PCM is written
+    int cqf = cq_free_on();
+    // Under cq_mu: the render thread's fresh render and this check cannot interleave, and a queued frame is published (cq_tail) only once its PCM is written.
+    // DM_AUDREN_CQ_FREE: neither holds cq_mu while it renders; this waits instead for a fresh render (or another update's catch-up) in progress to end, as it waited for cq_mu
     pthread_mutex_lock(&a->cq_mu);
+    while (cqf && (a->fresh || a->busy)) pthread_cond_wait(&a->cq_cv, &a->cq_mu);
     if (atomic_load(&a->open) && a->updated && atomic_load(&a->renders) == a->last_r) {
         uint64_t c = atomic_fetch_add(&a->catchups, 1) + 1;
         if (c <= 3) LOG("audren: renderer %d: no frame rendered before update %llu, rendering a catch-up frame first (%llu so far)", ar_index(a), (unsigned long long)u, (unsigned long long)c);
         if (a->cq_tail - a->cq_head >= CQ) {   // queue full: wait for the render thread to play one (every 5 ms), so catch-up frames keep real time; at most 50 ms (an output that stopped)
             struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 50000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
             while (atomic_load(&a->open) && a->cq_tail - a->cq_head >= CQ && !pthread_cond_timedwait(&a->cq_cv, &a->cq_mu, &dl)) {}
+            // the wait released cq_mu: the render thread may have played the queue out and begun a fresh render, or another update rendered a catch-up; either ends first
+            while (cqf && (a->fresh || a->busy)) pthread_cond_wait(&a->cq_cv, &a->cq_mu);
         }
         if (atomic_load(&a->open)) {
             if (a->cq_tail - a->cq_head < CQ) {
                 uint32_t slot = a->cq_tail % CQ;
-                render_once(a, sys, a->cq[slot], &a->cq_n[slot]);
+                if (cqf) {   // the slot is this update's (busy) until it is published: the render thread plays only slots before it, and renders nothing newer meanwhile
+                    os_unfair_lock_lock(&a->cu_lk); a->busy = 1; pthread_mutex_unlock(&a->cq_mu);   // (the render thread takes cu_lk only without cq_mu, and lets it go at once)
+                    render_once(a, sys, a->cq[slot], &a->cq_n[slot]);
+                    os_unfair_lock_unlock(&a->cu_lk); pthread_mutex_lock(&a->cq_mu); a->busy = 0;
+                } else render_once(a, sys, a->cq[slot], &a->cq_n[slot]);
                 a->cq_tail++;
                 pthread_cond_broadcast(&a->cq_cv);   // a render thread pacing its next fresh render plays it now
-            } else render_once(a, sys, NULL, NULL);   // still full (the output stopped): render anyway, output discarded
+            } else if (cqf) {   // still full (the output stopped): render anyway, output discarded
+                os_unfair_lock_lock(&a->cu_lk); a->busy = 1; pthread_mutex_unlock(&a->cq_mu);
+                render_once(a, sys, NULL, NULL);
+                os_unfair_lock_unlock(&a->cu_lk); pthread_mutex_lock(&a->cq_mu); a->busy = 0; pthread_cond_broadcast(&a->cq_cv);
+            } else render_once(a, sys, NULL, NULL);
         }
     }
     static int tr = -1; if (tr < 0) tr = getenv("DM_AUDREN_TRACE") != NULL;
     if (tr && u < 200) LOG("audren update #%llu t=%.3f ms, %llu frames rendered since the last update", (unsigned long long)u, now_ns() / 1e6, (unsigned long long)(atomic_load(&a->renders) - (a->updated ? a->last_r : 0)));
     pthread_mutex_unlock(&a->cq_mu);
+    // DM_AUDREN_UPDATER_RT: upd_lk held while the SDK's Update holds the update lock, so a render thread waiting for that lends this thread its priority (render_once)
+    int lend = upd_rt_on();
+    if (lend) os_unfair_lock_lock(&a->upd_lk);
     Result res = orig(sys, o, on, p, pn, in, inn);
+    if (lend) os_unfair_lock_unlock(&a->upd_lk);
     pthread_mutex_lock(&a->cq_mu);
+    while (cqf && (a->fresh || a->busy)) pthread_cond_wait(&a->cq_cv, &a->cq_mu);   // a render in progress counts as before this record, as when it held cq_mu
     a->last_r = atomic_load(&a->renders); a->updated = 1;
     pthread_mutex_unlock(&a->cq_mu);
     return res;
