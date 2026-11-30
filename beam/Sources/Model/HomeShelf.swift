@@ -172,11 +172,16 @@ enum HomeActions {
         }
     }
 
-    /// The manual first (when its file is there), then the player's own documents ready to open; those still in iCloud are counted apart (Quick Look cannot show them yet)
-    static func documents(manual: URL?, manualExists: Bool, files: [AlbumItem]) -> (ready: [URL], downloading: Int) {
-        let docs = files.filter { $0.kind == .document }
-        let ready = (manualExists ? manual.map { [$0] } ?? [] : []) + docs.filter { !$0.downloading }.map(\.url)
-        return (ready, docs.filter(\.downloading).count)
+    /// The manual first (when its file is there), then the player's own documents ready to open, less the manual's own file (Beam keeps its copy among My files: GameManual.swift);
+    /// those still in iCloud, the manual too, are counted apart (Quick Look cannot show them yet). toFetch: the ones to ask iCloud for
+    static func documents(manual: GameManual.State, files: [AlbumItem]) -> (ready: [URL], downloading: Int, toFetch: [URL]) {
+        var own: URL?
+        switch manual { case .ready(let u), .downloading(let u): own = u.standardizedFileURL; default: break }
+        let docs = files.filter { $0.kind == .document && $0.url.standardizedFileURL != own }
+        var ready = docs.filter { !$0.downloading }.map(\.url), fetch = docs.filter(\.downloading).map(\.url)
+        if case .ready(let u) = manual { ready.insert(u, at: 0) }
+        if case .downloading(let u) = manual { fetch.insert(u, at: 0) }
+        return (ready, fetch.count, fetch)
     }
 
     /// The folder Save folder shows, never read or changed: the NX 18 folder's when the game's saves go there (its <title ID> folder, else the NX 18 folder itself), else the

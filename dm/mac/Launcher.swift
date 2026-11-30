@@ -490,7 +490,8 @@ struct LauncherView: View {
             if let a = extras.about { AboutGameSheet(about: a, name: name, art: extras.art, focus: artFocus, tint: extras.tint) }
         }
         .task {   // the player's documents, listed once as the window appears (the NX 18 folder's read is coordinated, off the main thread)
-            mine = await GameDocuments.load(manual: nil, guide: nil, guideRoot: nil, companion: nil, nx18: GameDocuments.macNX18Folder(), titleID: info("DMTitleID"))
+            // the manual is the menu's first item on its own: not listed again, only matched so the player's copies of it are left out (GameDocuments.isCopy)
+            mine = await GameDocuments.load(manual: extras.manual, guide: nil, guideRoot: nil, companion: nil, nx18: GameDocuments.macNX18Folder(), titleID: info("DMTitleID"), listsManual: false)
             if !mine.isEmpty { fputs(GameDocuments.summary(mine) + " (the window's Manual pill)\n", stderr) }
         }
         .task {

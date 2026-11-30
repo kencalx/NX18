@@ -8,7 +8,11 @@ extension Library {
         let f = ModStore.folder(titleID: ident.titleId)
         try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
         if !beamKeepsMods(ident.titleId), let own = GameFolderMods.read(g.source), !own.isEmpty { req.mods = own.folder } else { req.mods = f }
-        if let m = g.manual, FileManager.default.fileExists(atPath: m.path) { req.manual = m }
+        switch manualState(g) {
+        case .ready(let u): req.manual = u
+        case .downloading(let u): try? FileManager.default.startDownloadingUbiquitousItem(at: u); req.manual = u   // brought down before the script starts (runScript)
+        default: break
+        }
         let have = { (u: URL?) in u.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil } }
         req.art = have(g.art); req.logo = have(g.logo); req.icon = have(g.icon)
         req.artFocus = g.artFocus
@@ -119,11 +123,65 @@ extension Library {
         if let i = games.firstIndex(where: { $0.id == id }) { games[i].modsChanged = true; save() }
     }
 
-    func setManual(_ url: URL?, for id: UUID) {
-        if let url {
-            guard (try? FileHandle(forReadingFrom: url).read(upToCount: 4)) == Data("%PDF".utf8) else { lastError = "That file is not a PDF."; return }
+    /// The folders a game's manual may be in (GameManual.places) for the switch and the NX 18 folder connected now
+    func manualPlaces(_ g: LibraryGame) -> [URL] {
+        guard let tid = g.identity?.titleId else { return [] }
+        return GameManual.places(library: folder, titleID: tid, keepInNX18: settings.myFilesInNX18, nx18: connectedNX18())
+    }
+    /// Where the game's manual is now (GameManual.State)
+    func manualState(_ g: LibraryGame) -> GameManual.State {
+        GameManual.state(file: g.manualFile, reference: g.manual, places: manualPlaces(g))
+    }
+
+    /// Add Manual and Replace: the picked PDF copied into the game's My files place (GameManual.swift), off the main thread; with Keep My files in the NX 18 folder on, the
+    /// ledger notes it so turning the switch off brings it back. Replace then moves Beam's previous copy to the Trash (never a file of the player's)
+    func setManual(_ url: URL, for id: UUID) async {
+        guard let g = games.first(where: { $0.id == id }), let tid = g.identity?.titleId else { return }
+        let into = myFilesFolder(g), library = folder, nx18 = myFilesNX18
+        guard let into else { return }
+        let got = await Task.detached(priority: .userInitiated) { () -> (name: String, players: Bool)?? in
+            guard GameManual.isPDF(url) else { return .none }
+            guard let got = GameManual.bringIn(url, into: into) else { return .some(nil) }
+            if !got.players, let nx18 { MyFilesPlace.noteAdded(got.name, titleID: tid, library: library, nx18: nx18) }
+            return got
+        }.value
+        guard let got else { lastError = "That file is not a PDF."; return }
+        guard let got else { lastError = "The manual could not be copied into Beam."; return }
+        guard let i = games.firstIndex(where: { $0.id == id }) else { return }
+        let old = games[i].manualFile, oldIsPlayers = games[i].manualIsPlayers == true, places = manualPlaces(games[i])
+        games[i].manualFile = got.name; games[i].manualIsPlayers = got.players ? true : nil; games[i].manual = nil
+        save()
+        if let old, !oldIsPlayers, old != got.name { await trashManual(old, places: places) }
+    }
+    /// Remove: the game goes without a manual from its next build. Beam's copy goes to the Trash; a file of the player's stays where it is
+    func removeManual(for id: UUID) async {
+        guard let i = games.firstIndex(where: { $0.id == id }) else { return }
+        let old = games[i].manualFile, oldIsPlayers = games[i].manualIsPlayers == true, places = manualPlaces(games[i])
+        games[i].manualFile = nil; games[i].manualIsPlayers = nil; games[i].manual = nil
+        save()
+        if let old, !oldIsPlayers { await trashManual(old, places: places) }
+    }
+    private func trashManual(_ name: String, places: [URL]) async {
+        let move = trashFile
+        let ok = await Task.detached(priority: .userInitiated) { GameManual.trash(name, in: places, using: move) }.value
+        if !ok && GameManual.find(name, in: places) != .missing(name) { lastError = "Beam's copy of the old manual could not be moved to the Trash." }
+    }
+
+    /// Manuals kept as a path by Beam before copies (LibraryGame.manual): a file still there is copied into the game's place (the original stays as it was), the library
+    /// saved in the new form; one gone stays as it is, and the game page says to add it again. Runs once at launch (Library.init)
+    func copyInOldManuals() async {
+        let library = folder, nx18 = myFilesNX18
+        for g in games where g.manualFile == nil {
+            guard let old = g.manual, g.identity != nil, let into = myFilesFolder(g), let tid = g.identity?.titleId else { continue }
+            let got = await Task.detached(priority: .utility) { () -> (name: String, players: Bool)? in
+                guard FileManager.default.fileExists(atPath: old.path), GameManual.isPDF(old), let got = GameManual.bringIn(old, into: into) else { return nil }
+                if !got.players, let nx18 { MyFilesPlace.noteAdded(got.name, titleID: tid, library: library, nx18: nx18) }
+                return got
+            }.value
+            guard let got, let i = games.firstIndex(where: { $0.id == g.id }), games[i].manual == old, games[i].manualFile == nil else { continue }
+            games[i].manualFile = got.name; games[i].manualIsPlayers = got.players ? true : nil; games[i].manual = nil
+            save()
         }
-        if let i = games.firstIndex(where: { $0.id == id }) { games[i].manual = url; save() }
     }
 
     /// The Mac app's save copied before the first start with a changed mod: <DM_ROOT>/save into Beam's Backups (nothing when the game has no save yet)
@@ -192,18 +250,21 @@ extension Library {
         g.identity.map { MyFilesPlace.current(library: folder, titleID: $0.titleId, keepInNX18: settings.myFilesInNX18, nx18: myFilesNX18) }
     }
     /// The NX 18 folder My files go to: the one this Mac's games use, when the switch is on
-    var myFilesNX18: URL? { settings.myFilesInNX18 ? ProfileSetup.connectedFolder().flatMap { MyFilesPlace.reachable($0) ? $0 : nil } : nil }   // a folder gone since: Beam's
+    var myFilesNX18: URL? { settings.myFilesInNX18 ? connectedNX18().flatMap { MyFilesPlace.reachable($0) ? $0 : nil } : nil }   // a folder gone since: Beam's
     /// Brings My files to where the switch says (MyFilesPlace.settle), off the main thread and one settle at a time: every game at the switch and at launch, one game when its page
     /// opens (a folder connected since then). What moved shows under the switch (myFilesNote)
     func settleMyFiles(titleIDs: [String]? = nil) async {
         let before = myFilesSettle
-        let library = folder, on = settings.myFilesInNX18, nx18 = ProfileSetup.connectedFolder()
+        let library = folder, on = settings.myFilesInNX18, nx18 = connectedNX18()
         let run = Task { () -> MyFilesPlace.Report in
             await before?.value
             return await Task.detached(priority: .userInitiated) { MyFilesPlace.settle(library: library, keepInNX18: on, nx18: nx18, titleIDs: titleIDs) }.value
         }
         myFilesSettle = Task { _ = await run.value }
         let r = await run.value
+        for (tid, names) in r.renamed {   // a manual that got a free name where it went (" 2"): the game keeps the new one
+            for i in games.indices where games[i].identity?.titleId.uppercased() == tid { if let n = games[i].manualFile, let to = names[n] { games[i].manualFile = to; save() } }
+        }
         if r.moved > 0 { myFilesSettled += 1 }
         guard titleIDs == nil || r != MyFilesPlace.Report() else { return }
         let n = r.moved
@@ -215,10 +276,12 @@ extension Library {
         myFilesNote = text.isEmpty ? nil : text
     }
     /// Every file in My files copied into a Beam install's Documents/Companion with devicectl. The folder is listed off the main thread under a coordinated read (with the
-    /// switch on it is in iCloud Drive); a file still in iCloud cannot be copied yet: it is asked for, and the player is told how many stayed behind
+    /// switch on it is in iCloud Drive); a file still in iCloud cannot be copied yet: it is asked for, and the player is told how many stayed behind. Beam's copy of the manual
+    /// stays out when the app carries it (GameManual.leftOutOfSend), with nothing said: the app shows it as Manual
     func sendMyFiles(_ g: LibraryGame, to r: InstallRecord) async {
         guard let dir = myFilesFolder(g) else { return }
-        let (files, inICloud) = await Task.detached(priority: .userInitiated) { MyFilesPlace.toSend(dir) }.value
+        let skip = GameManual.leftOutOfSend(manualFile: g.manualFile, app: r.appManual)
+        let (files, inICloud) = await Task.detached(priority: .userInitiated) { MyFilesPlace.toSend(dir, leavingOut: skip) }.value
         var sent = 0
         do { for f in files { try await DeviceCtl.copyFile(f, of: r.bundleID, on: r.deviceID, to: "Documents/Companion/\(f.lastPathComponent)"); sent += 1 } }
         catch { lastError = "Could not send the files to \(r.deviceName): \(error.localizedDescription)"; return }

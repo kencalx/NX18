@@ -229,7 +229,7 @@ struct LauncherView: View {
         .overlay(alignment: .topLeading) { if cardOpen { cardLayer } }
         .nxTextRoot()   // NX 18's UI font for every text below that names no style (NXFont.swift); the guide and About set it again on their own roots
         .tint(GateColor.line)
-        .task { mine = await Self.playerDocuments() }
+        .task { mine = await Self.playerDocuments(manual: content.manual) }
         .fullScreenCover(isPresented: shown(.guide)) {
             LauncherGuideSheet(content: content, scroller: scroller, mine: mine, closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil,
                                turnNames: pad.connected ? (pad.glyphs.name(NXShoulder.l), pad.glyphs.name(NXShoulder.r)) : nil) { sheet = nil }
@@ -771,9 +771,10 @@ struct LauncherView: View {
 
     // The guide's button and sheet: the game's guide or manual, or the player's own documents
     private var hasReading: Bool { content.hasGuide || !mine.isEmpty }
-    static func playerDocuments() async -> [GameDocument] {
-        let found = await GameDocuments.load(manual: nil, guide: nil, guideRoot: nil, companion: GameDocuments.companionFolder(), nx18: NX18Profile.folderURL(),
-                                             titleID: Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String)
+    /// `manual`: the app's own, shown on its own and not listed again, so the player's copies of it are left out (GameDocuments.isCopy)
+    static func playerDocuments(manual: URL?) async -> [GameDocument] {
+        let found = await GameDocuments.load(manual: manual, guide: nil, guideRoot: nil, companion: GameDocuments.companionFolder(), nx18: NX18Profile.folderURL(),
+                                             titleID: Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String, listsManual: false)
         if !found.isEmpty { fputs(GameDocuments.summary(found) + " (the Gate's My files)\n", stderr) }
         return found
     }

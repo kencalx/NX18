@@ -7,6 +7,7 @@
 //   · off: only the files the ledger names move back, from the connected folder and from any folder connected before it that is still there. The rest of <TITLE ID>/Documents is not Beam's to take: another Mac's Beam put it there, or the player did in the Files app,
 //     and other devices still use it; it stays, and the game page says where to find it. A file still in iCloud (a placeholder) is asked for and waits for the next settle
 // Moves are coordinated (NSFileCoordinator, for moving and replacing) and never overwrite: a name already taken gets " 2" ("map.pdf" → "map 2.pdf", then " 3" and so on).
+// A file that gets a free name where it goes is named in the report (renamed), so the game's manual, which Beam keeps among My files by name (GameManual.swift), follows it.
 // Nothing is ever deleted. A file the ledger names that is gone from the folder (removed or renamed on another device) is dropped from the ledger. Logs give counts only
 import Foundation
 
@@ -15,6 +16,8 @@ enum MyFilesPlace {
         var moved = 0      // files moved this time
         var waiting = 0    // still in iCloud: asked for, moved at a later settle
         var failed = 0
+        var renamed: [String: [String: String]] = [:]   // TITLE ID: old name → new, for files that got a free name where they went (" 2"): the manual follows it (GameManual.swift)
+        static func == (a: Report, b: Report) -> Bool { a.moved == b.moved && a.waiting == b.waiting && a.failed == b.failed }   // the counts: what the note says
     }
 
     static func local(library: URL, titleID: String) -> URL {
@@ -66,14 +69,14 @@ enum MyFilesPlace {
     }
 
     /// What Send My Files copies from a game's My files: the folder listed under a coordinated read (the NX 18 folder is in iCloud Drive, where another device may be
-    /// writing), its files only (no folders, hidden or partly written ones), and how many are still in iCloud, which are asked for so a later send has them. Blocks: run it
-    /// off the main thread
-    static func toSend(_ dir: URL) -> (files: [URL], inICloud: Int) {
+    /// writing), its files only (no folders, hidden or partly written ones), and how many are still in iCloud, which are asked for so a later send has them. `leavingOut`: a
+    /// file not sent, nor counted or asked for (the manual the device's app already carries: GameManual.leftOutOfSend). Blocks: run it off the main thread
+    static func toSend(_ dir: URL, leavingOut skip: String? = nil) -> (files: [URL], inICloud: Int) {
         let fm = FileManager.default
         var files: [URL] = [], inICloud = 0, err: NSError?
         NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: dir, options: .immediatelyAvailableMetadataOnly, error: &err) { d in
             for u in (try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.isDirectoryKey])) ?? [] {
-                guard let e = GameDocuments.placeholder(u.lastPathComponent) else { continue }
+                guard let e = GameDocuments.placeholder(u.lastPathComponent), e.name != skip else { continue }
                 if e.placeholder { inICloud += 1; try? fm.startDownloadingUbiquitousItem(at: d.appending(path: e.name)); continue }
                 if (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { continue }
                 files.append(dir.appending(path: e.name))
@@ -174,7 +177,10 @@ enum MyFilesPlace {
             for tid in all.map({ $0.uppercased() }) where wanted?.contains(tid) ?? true {
                 let from = local(library: library, titleID: tid), to = GameDocuments.nx18Folder(titleID: tid, nx18: nx18)
                 for f in entries(from) {
-                    if let name = move(f, into: to) { added[tid, default: []].append(name); report.moved += 1 } else { report.failed += 1 }
+                    if let name = move(f, into: to) {
+                        added[tid, default: []].append(name); report.moved += 1
+                        if name != f.lastPathComponent { report.renamed[tid, default: [:]][f.lastPathComponent] = name }
+                    } else { report.failed += 1 }
                 }
             }
         } else {
@@ -191,7 +197,10 @@ enum MyFilesPlace {
                             try? fm.startDownloadingUbiquitousItem(at: f); report.waiting += 1; continue
                         }
                         guard fm.fileExists(atPath: f.path) else { done[key, default: [:]][tid, default: []].insert(name); continue }   // removed or renamed elsewhere: no longer Beam's to bring back
-                        if move(f, into: to) != nil { done[key, default: [:]][tid, default: []].insert(name); report.moved += 1 } else { report.failed += 1 }
+                        if let got = move(f, into: to) {
+                            done[key, default: [:]][tid, default: []].insert(name); report.moved += 1
+                            if got != name { report.renamed[tid, default: [:]][name] = got }
+                        } else { report.failed += 1 }
                     }
                 }
             }

@@ -199,7 +199,8 @@ extension Library {
                 }
                 let rec = InstallRecord(deviceID: device.id, deviceName: device.name, gameID: id, bundleID: bundleID, titleID: ident.titleId,
                                         installed: earlier.map { installs[$0].installed } ?? .now, expires: prov?.expires, freeTeam: team.free,
-                                        increasedMemoryLimit: prov?.increasedMemoryLimit ?? false, lastPlayed: earlier.flatMap { installs[$0].lastPlayed })
+                                        increasedMemoryLimit: prov?.increasedMemoryLimit ?? false, lastPlayed: earlier.flatMap { installs[$0].lastPlayed },
+                                        appManual: .of(job.art))
                 if let e = earlier { installs[e] = rec } else { installs.append(rec) }
                 deviceApps[device.id] = try? await DeviceCtl.apps(on: device.id)
                 job.state = .done

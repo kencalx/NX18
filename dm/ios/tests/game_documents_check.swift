@@ -1,5 +1,6 @@
 // The game apps' documents (dm/ios/Sources/GameDocuments.swift), run by test_game_documents.py in a temporary folder it names: the manual and guide first, then the player's
 // documents from Documents/Companion (what Beam sent) and the NX 18 folder's <TITLE ID>/Documents, by name; a name in both shown once; iCloud placeholders listed as downloading;
+// the player's copies of the app's manual left out (same size, then same bytes, compared once; by size alone in iCloud);
 // only the kinds the apps can show; the Mac's connected folder read from its nx18-folder line. Nothing here leaves the temporary folder
 import Foundation
 
@@ -19,6 +20,7 @@ import Foundation
                   "NX 18/0100ABC0000A0000/Documents/Walkthrough.md", "NX 18/0100ABC0000A0000/Documents/page.html", "NX 18/0100ABC0000A0000/Documents/photo.HEIC",
                   "NX 18/0100ABC0000A0000/Captures/shot.png"] { write(f) }
         try? FileManager.default.createDirectory(at: root.appendingPathComponent("NX 18/0100ABC0000A0000/Documents/folder.pdf"), withIntermediateDirectories: true)   // a folder: left out
+        try? Data("%PDF the game's own manual".utf8).write(to: root.appendingPathComponent("app/dm/manual.pdf"))   // not the player's PDFs' size: none is a copy of it
 
         let companion = GameDocuments.companionFolder(documents: root.appendingPathComponent("docs"))
         expect(companion?.lastPathComponent == "Companion", "the companion folder is Documents/Companion")
@@ -72,6 +74,48 @@ import Foundation
         expect(GameDocuments.blocks(md, markdown: false).first == "# Walkthrough\nThe first area.\nStill the first.", "plain text splits at blank lines only")
         expect(GameDocuments.heading("## Boss")! == (2, "Boss") && GameDocuments.heading("### End ###")! == (3, "End") && GameDocuments.heading("#")! == (1, ""), "heading levels and text")
         expect(GameDocuments.heading("#hashtag") == nil && GameDocuments.heading("    # code") == nil && GameDocuments.heading("####### seven") == nil, "not headings")
+
+
+        // The player's copies of the app's manual (Beam keeps its copy among My files: the NX 18 folder's Documents, and Send My Files): left out, so the manual shows once.
+        // Same size, then the same bytes; a file still in iCloud by the size its placeholder records, shown when it records none; with no manual in the app, all shown
+        let m = root.appendingPathComponent("m"), mtid = "0100abc0000b0000", mdocs = "m/NX 18/0100ABC0000B0000/Documents"
+        let manualBytes = Data("%PDF-1.7 the game's manual, version one".utf8)
+        func put(_ rel: String, _ d: Data) { let u = root.appendingPathComponent(rel); try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true); try? d.write(to: u) }
+        func stub(_ rel: String, size: Int?) {
+            var p: [String: Any] = ["NSURLNameKey": "x.pdf", "NSURLFileResourceTypeKey": "NSURLFileResourceTypeRegular"]
+            if let size { p["NSURLFileSizeKey"] = size }
+            put(rel, try! PropertyListSerialization.data(fromPropertyList: p, format: .binary, options: 0))
+        }
+        put("m/app/dm/manual.pdf", manualBytes)
+        put("\(mdocs)/Game manual.pdf", manualBytes)                                         // Beam's copy in the NX 18 folder: left out
+        put("m/docs/Companion/Sent manual.pdf", manualBytes)                                  // and the one Send My Files sent: left out
+        put("\(mdocs)/same size.pdf", Data("%PDF-1.7 the game's manual, version two".utf8))  // the same size, other bytes: shown
+        put("\(mdocs)/notes.txt", manualBytes)                                               // not a PDF: shown
+        stub("\(mdocs)/.cloud manual.pdf.icloud", size: manualBytes.count)                   // in iCloud, the manual's size: left out
+        stub("\(mdocs)/.cloud other.pdf.icloud", size: manualBytes.count + 1)                // in iCloud, another size: shown
+        stub("\(mdocs)/.cloud unknown.pdf.icloud", size: nil)                                // in iCloud, no size recorded: shown
+        let mcomp = GameDocuments.companionFolder(documents: m.appendingPathComponent("docs")), mnx = m.appendingPathComponent("NX 18"), mman = m.appendingPathComponent("app/dm/manual.pdf")
+        func titles(_ d: [GameDocument]) -> [String] { d.map { "\($0.title)|\($0.source.rawValue)" } }
+        let before = GameDocuments.copyChecks.compared
+        let withManual = GameDocuments.list(manual: mman, guide: nil, guideRoot: nil, companion: mcomp, nx18: mnx, titleID: mtid)
+        print(titles(withManual).joined(separator: "\n"))
+        expect(titles(withManual) == ["Manual|app", "cloud other|nx18", "cloud unknown|nx18", "notes|nx18", "same size|nx18"],
+               "the manual once: its copies in the NX 18 folder and Companion left out, a same-size PDF with other bytes, other sizes and unknown sizes shown")
+        let reads = GameDocuments.copyChecks.compared - before
+        expect(reads == 3, "same-size files compared once each (the two copies and the other bytes): \(reads)")
+        _ = GameDocuments.list(manual: mman, guide: nil, guideRoot: nil, companion: mcomp, nx18: mnx, titleID: mtid)
+        expect(GameDocuments.copyChecks.compared - before == 3, "a second listing reads no file again")
+        let gate = GameDocuments.list(manual: mman, guide: nil, guideRoot: nil, companion: mcomp, nx18: mnx, titleID: mtid, listsManual: false)
+        expect(titles(gate) == Array(titles(withManual).dropFirst()), "the Gate's My files: the manual not listed (shown on its own), its copies still left out")
+        let noManual = GameDocuments.list(manual: nil, guide: nil, guideRoot: nil, companion: mcomp, nx18: mnx, titleID: mtid)
+        expect(["Game manual|nx18", "Sent manual|companion", "cloud manual|nx18"].allSatisfy(titles(noManual).contains),
+               "an app built before it carried the manual: the player's copies show (the only ones)")
+        let unread = GameDocuments.list(manual: m.appendingPathComponent("app/dm/missing.pdf"), guide: nil, guideRoot: nil, companion: mcomp, nx18: mnx, titleID: mtid, listsManual: false)
+        expect(titles(unread) == titles(noManual), "a manual that cannot be read matches nothing")
+        try? await Task.sleep(for: .milliseconds(1100))   // a new modification time for the file written again
+        put("\(mdocs)/Game manual.pdf", Data("%PDF-1.7 the player's own edit of it v1".utf8))
+        let edited = GameDocuments.list(manual: mman, guide: nil, guideRoot: nil, companion: mcomp, nx18: mnx, titleID: mtid)
+        expect(titles(edited).contains("Game manual|nx18") && !titles(edited).contains("Sent manual|companion"), "a copy written over with other bytes (the same size) is compared again and shows: \(titles(edited))")
 
         #if os(macOS)
         let support = root.appendingPathComponent("support")

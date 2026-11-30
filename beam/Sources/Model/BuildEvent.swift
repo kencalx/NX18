@@ -16,7 +16,7 @@ struct GameEvent: Decodable, Sendable, Equatable {
     var out: String?; var icon: String?
     var build: String?         // main's build ID of the packed version, 16 hex digits (Beam B0, N3)
 }
-struct ArtEvent: Decodable, Sendable, Equatable { var path: String?; var source: String?; var url: String?; var logo: String?; var about: String? }
+struct ArtEvent: Decodable, Sendable, Equatable { var path: String?; var source: String?; var url: String?; var logo: String?; var about: String?; var manual: String? }   // manual: the --manual PDF packed, null without one
 struct SayEvent: Decodable, Sendable, Equatable {
     var msg: String
     var isError: Bool { msg.hasPrefix("[RED] ") }

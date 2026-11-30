@@ -11,7 +11,10 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var identity: IdentifyEvent?
     var added = Date()
     var lastBuild: BuildRecord?
-    var manual: URL?                 // the game's manual (PDF) the player added: --manual at the next build
+    var manual: URL?                 // Beam before copies: the path of the PDF the player picked. Copied in at launch while it is there (GameManual.swift); kept only when it is gone,
+                                     // so the game page says to add it again
+    var manualFile: String?          // the game's manual (PDF): Beam's copy, by name, in the game's My files place (GameManual.swift), --manual at the next build
+    var manualIsPlayers: Bool?       // true: manualFile is a file the player already had in My files, used where it is (Replace and Remove leave it)
     var customName: String?          // the player's name for the game (Rename): Beam's library, and the app's name at the next build (--app-name)
     var modsChanged: Bool?           // a mod was added or removed since the last start from Beam: the save is backed up first (beam-design §3.6)
     var builtIcon: String?           // the icon and key art Beam's latest build of the game reported (its game and art events), for the library and Home
@@ -90,6 +93,9 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var lastError: String?
     var myFilesNote: String?         // what the last settle of My files did (Settings, under Keep My files in the NX 18 folder)
     @ObservationIgnored var myFilesSettle: Task<Void, Never>?   // the settle running, which the next one waits for (LibraryMods.swift settleMyFiles)
+    @ObservationIgnored var connectedNX18: @Sendable () -> URL? = { ProfileSetup.connectedFolder() }   // the NX 18 folder this Mac connected (a test's own)
+    @ObservationIgnored var trashFile: @Sendable (URL) -> Bool = { GameManual.trashItem($0) }   // Replace and Remove's Move to Trash for Beam's copy of a manual (a test's own)
+    @ObservationIgnored var manualMigration: Task<Void, Never>?   // manuals Beam before copies kept as a path, copied in at launch (LibraryMods.swift copyInOldManuals)
     var myFilesSettled = 0           // counts finished settles that moved something: an open game page reads its My files again
     var lastAdded: UUID?             // the window selects it (a game opened with Beam from Finder or the Dock)
     var showingHome = false
@@ -138,6 +144,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         file = folder.appending(path: "library.json")
         installsFile = folder.appending(path: "installs.json")
         load()
+        manualMigration = Task { await self.copyInOldManuals() }
         installs = (try? JSONDecoder().decode([InstallRecord].self, from: Data(contentsOf: installsFile))) ?? []
         sources = (try? JSONDecoder().decode([SavedSource].self, from: Data(contentsOf: folder.appending(path: "sources.json")))) ?? []
     }
@@ -243,6 +250,12 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         if Task.isCancelled || job.state == .cancelled { job.state = .cancelled; return }   // a Cancel during the checks before it (the git stamp, the Profile, a device's apps)
         job.state = .running
         var req = req
+        if let m = req.manual, !FileManager.default.fileExists(atPath: m.path) {   // the manual still in iCloud (Library.dress): brought down first, else the build goes without it
+            if !(await Task.detached(priority: .userInitiated) { GameManual.bringDown(m) }.value) {
+                req.manual = nil
+                job.messages.append(SayEvent(msg: "The manual is still downloading from iCloud, so this build goes without it. Build again once it has downloaded."))
+            }
+        }
         if req.artFocus != nil && !checkout.knows("--art-focus") { req.artFocus = nil }   // an NX 18 from before the option stops at it: built with the middle of the art (a Mac app's framing is still written after its build)
         let stream = AsyncStream<BuildEvent>.makeStream()
         let pump = Task { @MainActor in for await e in stream.stream { job.apply(e); self.updateDock() } }

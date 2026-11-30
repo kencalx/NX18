@@ -8,6 +8,8 @@
 // A listing reads folders, and the NX 18 folder is in iCloud Drive: list() blocks and is for a background thread (load() runs it there). A file iCloud has not brought down is a
 // placeholder (.<name>.icloud): listed as downloading under the name it will have, and asked for only when the player opens it (fetch, a coordinated read, which makes iCloud
 // download it and waits). Reads of the NX 18 folder are coordinated (NSFileCoordinator), as the Profile's are (NX18Profile.swift).
+// Beam keeps its copy of the game's manual among the game's My files, so with the switch on it is in the NX 18 folder's Documents too, and Send My Files may send it: a PDF
+// of the player's with the same size and bytes as the app's own manual is left out, so the manual shows once (isCopy).
 // Shown: PDF, pictures (png, jpg, heic, webp), plain text and Markdown, and HTML pages (shown by the apps with no network, as the guide is). Anything else is left out, since the
 // game app has nothing to show it with. Logs give counts only: never a file's name or a folder's path
 import Foundation
@@ -70,17 +72,21 @@ enum GameDocuments {
     #endif
 
     /// Everything the game app can show, in order: the manual, the guide, then the player's documents by name. A name in both of the player's folders shows once: the NX 18 folder's,
-    /// unless that one is still in iCloud and the copy Beam sent is here. Blocks on the folders (the NX 18 folder's read is coordinated): call off the main thread
-    static func list(manual: URL?, guide: URL?, guideRoot: URL?, companion: URL?, nx18: URL?, titleID: String?) -> [GameDocument] {
+    /// unless that one is still in iCloud and the copy Beam sent is here. A PDF of the player's that is the app's own manual (Beam keeps its copy of the manual among the game's
+    /// My files, so it is in the NX 18 folder and goes out with Send My Files) is left out: the manual shows once, as Manual (isCopy). An app built before it carried the
+    /// manual has none to match, and the player's copy shows. `listsManual: false`: the manual is not listed (the Gate shows it on its own), only matched against.
+    /// Blocks on the folders (the NX 18 folder's read is coordinated): call off the main thread
+    static func list(manual: URL?, guide: URL?, guideRoot: URL?, companion: URL?, nx18: URL?, titleID: String?, listsManual: Bool = true) -> [GameDocument] {
         var out: [GameDocument] = []
-        if let manual { out.append(GameDocument(url: manual, title: "Manual", kind: .manual, source: .app)) }
+        let bundled = manual.flatMap(stamp)
+        if let manual, listsManual { out.append(GameDocument(url: manual, title: "Manual", kind: .manual, source: .app)) }
         if let guide { out.append(GameDocument(url: guide, title: "Game guide", kind: .guide, source: .app, root: guideRoot)) }
         var mine: [String: GameDocument] = [:]
-        if let companion { for d in read(companion, source: .companion) { mine[d.url.lastPathComponent.lowercased()] = d } }
+        if let companion { for d in read(companion, source: .companion, without: bundled) { mine[d.url.lastPathComponent.lowercased()] = d } }
         if let nx18, let titleID, !titleID.isEmpty {
             var found: [GameDocument] = []
             let dir = nx18Folder(titleID: titleID, nx18: nx18)
-            if FileManager.default.fileExists(atPath: dir.path) { coordinated(read: dir) { found = read($0, source: .nx18, as: dir) } }
+            if FileManager.default.fileExists(atPath: dir.path) { coordinated(read: dir) { found = read($0, source: .nx18, as: dir, without: bundled) } }
             for d in found {
                 let key = d.url.lastPathComponent.lowercased()
                 if d.downloading, let here = mine[key], !here.downloading { continue }
@@ -95,22 +101,90 @@ enum GameDocuments {
     }
 
     /// list() on a background thread
-    static func load(manual: URL?, guide: URL?, guideRoot: URL?, companion: URL?, nx18: URL?, titleID: String?) async -> [GameDocument] {
-        await Task.detached(priority: .userInitiated) { list(manual: manual, guide: guide, guideRoot: guideRoot, companion: companion, nx18: nx18, titleID: titleID) }.value
+    static func load(manual: URL?, guide: URL?, guideRoot: URL?, companion: URL?, nx18: URL?, titleID: String?, listsManual: Bool = true) async -> [GameDocument] {
+        await Task.detached(priority: .userInitiated) {
+            list(manual: manual, guide: guide, guideRoot: guideRoot, companion: companion, nx18: nx18, titleID: titleID, listsManual: listsManual)
+        }.value
     }
 
-    /// A folder's documents (the ones shown), placeholders as downloading. `as` names the folder in the URLs (a coordinated read may hand back another URL for it)
-    static func read(_ dir: URL, source: GameDocument.Source, as named: URL? = nil) -> [GameDocument] {
+    /// A folder's documents (the ones shown), placeholders as downloading. `as` names the folder in the URLs (a coordinated read may hand back another URL for it); `without`:
+    /// the app's manual, whose copies are left out (isCopy)
+    static func read(_ dir: URL, source: GameDocument.Source, as named: URL? = nil, without manual: FileStamp? = nil) -> [GameDocument] {
         guard let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey]) else { return [] }
         let base = named ?? dir
         var out: [GameDocument] = []
         for e in entries {
             guard let p = placeholder(e.lastPathComponent), let k = kind(of: p.name) else { continue }
             if !p.placeholder, (try? e.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { continue }
+            if k == .pdf, let manual, isCopy(of: manual, entry: e, placeholder: p.placeholder) { continue }
             out.append(GameDocument(url: base.appendingPathComponent(p.name), title: (p.name as NSString).deletingPathExtension, kind: k, source: source, downloading: p.placeholder))
         }
         return out
     }
+
+    // MARK: The player's copies of the app's manual
+
+    /// A file as the copy check knows it: where, how big, when last written
+    struct FileStamp: Hashable, Sendable { let path: String; let size: Int; let modified: Date? }
+    /// A file's stamp, nil when it cannot be read (gone, a folder)
+    static func stamp(_ url: URL) -> FileStamp? {
+        var u = url
+        u.removeAllCachedResourceValues()
+        guard let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]), v.isRegularFile == true, let size = v.fileSize else { return nil }
+        return FileStamp(path: u.path, size: size, modified: v.contentModificationDate)
+    }
+
+    /// Whether a directory entry is a copy of the app's manual: the same size, then the same bytes. A file not on this device (an iCloud placeholder, .<name>.icloud, or a
+    /// file iCloud has evicted) is not read, which would download it: its size decides, from the placeholder's own record of it or the file's attributes, and a file whose
+    /// size is unknown is shown. The comparison of a file is kept (by its stamp and the manual's), so a listing every few seconds reads each file once
+    static func isCopy(of manual: FileStamp, entry e: URL, placeholder: Bool) -> Bool {
+        if placeholder { return placeholderSize(e) == manual.size }
+        let v = try? e.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+        guard let size = v?.fileSize, size == manual.size else { return false }
+        if v?.isUbiquitousItem == true, v?.ubiquitousItemDownloadingStatus == .notDownloaded { return true }
+        let key = CopyChecks.Key(manual: manual, file: FileStamp(path: e.path, size: size, modified: v?.contentModificationDate))
+        if let known = copyChecks.verdict(key) { return known }
+        let same = sameBytes(URL(fileURLWithPath: manual.path), e)
+        copyChecks.keep(key, same)
+        return same
+    }
+
+    /// The size an iCloud placeholder records for its file (its property list's NSURLFileSizeKey), nil when it has none
+    static func placeholderSize(_ e: URL) -> Int? {
+        guard let d = try? Data(contentsOf: e, options: .mappedIfSafe), d.count < 65_536,
+              let plist = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [String: Any] else { return nil }
+        return (plist["NSURLFileSizeKey"] as? NSNumber)?.intValue
+    }
+
+    /// Whether two files hold the same bytes, read 1 MB at a time side by side (the first difference stops it)
+    static func sameBytes(_ a: URL, _ b: URL) -> Bool {
+        guard let fa = try? FileHandle(forReadingFrom: a), let fb = try? FileHandle(forReadingFrom: b) else { return false }
+        defer { try? fa.close(); try? fb.close() }
+        do {
+            while true {   // nil at the end of the file
+                let x = try fa.read(upToCount: 1 << 20) ?? Data(), y = try fb.read(upToCount: 1 << 20) ?? Data()
+                if x != y { return false }
+                if x.isEmpty { return true }
+            }
+        } catch { return false }
+    }
+
+    /// The comparisons made so far, by file and manual stamp (a file written again has a new stamp and is compared again); a lock, as listings run on background threads
+    final class CopyChecks: @unchecked Sendable {
+        struct Key: Hashable { let manual: FileStamp; let file: FileStamp }
+        private let lock = NSLock()
+        private var verdicts: [Key: Bool] = [:]
+        private var reads = 0
+        func verdict(_ k: Key) -> Bool? { lock.withLock { verdicts[k] } }
+        func keep(_ k: Key, _ same: Bool) {
+            lock.withLock {
+                if verdicts.count >= 256 { verdicts.removeAll() }
+                verdicts[k] = same; reads += 1
+            }
+        }
+        var compared: Int { lock.withLock { reads } }   // files compared byte by byte so far (a test's count)
+    }
+    static let copyChecks = CopyChecks()
 
     /// A document ready to show: a placeholder is brought down by a coordinated read (iCloud downloads the file for it and the read waits), on a background thread. nil when it
     /// could not be read (no connection, the file gone). The game keeps running meanwhile: the apps show the row as downloading until this returns

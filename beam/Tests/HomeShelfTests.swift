@@ -134,9 +134,15 @@ import Testing
         let manual = URL(fileURLWithPath: "/g/Manual.pdf"), guide = URL(fileURLWithPath: "/mine/map.png"), cloud = URL(fileURLWithPath: "/mine/route.pdf")
         let files = [AlbumItem(url: guide, kind: .document, place: .myFiles, date: .now), AlbumItem(url: cloud, kind: .document, place: .nx18, date: .now, downloading: true),
                      AlbumItem(url: URL(fileURLWithPath: "/mine/shot.png"), kind: .screenshot, place: .mac, date: .now)]
-        let d = HomeActions.documents(manual: manual, manualExists: true, files: files)
+        let d = HomeActions.documents(manual: .ready(manual), files: files)
         #expect(d.ready == [manual, guide] && d.downloading == 1, "the manual first, then My files ready to open; captures are not documents")
-        #expect(HomeActions.documents(manual: manual, manualExists: false, files: []).ready.isEmpty, "a manual whose file is gone is left out")
+        #expect(HomeActions.documents(manual: .missing("Manual.pdf"), files: []).ready.isEmpty, "a manual whose file is gone is left out")
+        // Beam's copy of the manual is among My files: listed once, first
+        let copy = URL(fileURLWithPath: "/mine/Manual.pdf")
+        let withCopy = files + [AlbumItem(url: copy, kind: .document, place: .myFiles, date: .now)]
+        #expect(HomeActions.documents(manual: .ready(copy), files: withCopy).ready == [copy, guide], "the manual not twice")
+        let pending = HomeActions.documents(manual: .downloading(copy), files: withCopy.map { $0.url == copy ? AlbumItem(url: copy, kind: .document, place: .myFiles, date: .now, downloading: true) : $0 })
+        #expect(pending.ready == [guide] && pending.downloading == 2 && pending.toFetch.first == copy, "a manual still in iCloud is counted and asked for, as My files' are")
         #expect(HomeActions.target(.documents, built, documents: d.ready, downloading: d.downloading) == .documents([manual, guide]), "Quick Look over them")
         if case .note(let s) = HomeActions.target(.documents, built, downloading: 2) { #expect(s.contains("downloading")) } else { Issue.record("only iCloud placeholders: wait") }
         if case .note(let s) = HomeActions.target(.documents, built) { #expect(s.contains("No manual")) } else { Issue.record("none: where to add them") }

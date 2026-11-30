@@ -1,6 +1,7 @@
 """The documents a game app shows while the game runs (dm/ios/Sources/GameDocuments.swift, shared by the iPhone and iPad app and the Mac's game app): compiled alone with
 game_documents_check.swift and run on folders it writes in a temporary folder (the app's manual and guide, Documents/Companion, an NX 18 folder with iCloud placeholders).
-Also: the Mac's in-game menu module and Beam compile it (dm/host/Makefile MENU_SWIFT, beam/project.yml), and it logs no names or paths."""
+Also: the Mac's in-game menu module and Beam compile it (dm/host/Makefile MENU_SWIFT, beam/project.yml), it logs no names or paths, and the Gates' own lists of the player's
+documents (which show the manual on its own) still hand it the manual, so the player's copies of it are left out there too."""
 from pathlib import Path
 import re
 import shutil
@@ -25,6 +26,13 @@ class GameDocumentsWiring(unittest.TestCase):
         self.assertEqual(imports, {'Foundation'}, 'the viewers are each app\'s own')
         for line in re.findall(r'fputs\((.*)\)', src):
             self.assertNotRegex(line, r'\\\((url|dir|name|doc|path|p\.)', line)
+
+    def test_the_gates_match_the_manual_without_listing_it(self):
+        ios = (REPO / 'dm/ios/Sources/Launcher.swift').read_text(encoding='utf-8')
+        mac = (REPO / 'dm/mac/Launcher.swift').read_text(encoding='utf-8')
+        self.assertIn('playerDocuments(manual: content.manual)', ios)
+        self.assertRegex(ios, r'GameDocuments\.load\(manual: manual,[^\n]*\n[^\n]*listsManual: false\)')
+        self.assertRegex(mac, r'GameDocuments\.load\(manual: extras\.manual,.*listsManual: false\)')
 
 
 @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs the macOS Swift toolchain')

@@ -301,14 +301,14 @@ struct HomeView: View {
             facts.hasSettings = library.library_settingsSource(g.id) != nil
             perform(HomeActions.target(a, facts))
         case .documents:
-            let manual = g.manual, mine = library.myFilesFolder(g), place: AlbumItem.Place = library.myFilesNX18 != nil ? .nx18 : .myFiles
+            let file = g.manualFile, reference = g.manual, places = library.manualPlaces(g), mine = library.myFilesFolder(g), place: AlbumItem.Place = library.myFilesNX18 != nil ? .nx18 : .myFiles
             Task {
-                let (files, has) = await Task.detached(priority: .userInitiated) {
+                let (files, manual) = await Task.detached(priority: .userInitiated) {
                     (mine.map { Album.read($0, place: place, captures: false, download: false).sorted { $0.date > $1.date } } ?? [],
-                     manual.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+                     GameManual.state(file: file, reference: reference, places: places))
                 }.value
-                let d = HomeActions.documents(manual: manual, manualExists: has, files: files)
-                if d.ready.isEmpty { for f in files where f.downloading { Album.fetch(f.url) } }   // asked of iCloud now: there the next time
+                let d = HomeActions.documents(manual: manual, files: files)
+                if d.ready.isEmpty { for u in d.toFetch { Album.fetch(u) } }   // asked of iCloud now: there the next time
                 perform(HomeActions.target(a, facts, documents: d.ready, downloading: d.downloading))
             }
         case .saveFolder:

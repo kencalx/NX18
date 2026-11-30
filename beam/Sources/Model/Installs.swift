@@ -16,6 +16,18 @@ struct InstallRecord: Codable, Sendable, Equatable, Identifiable {
     var lastPlayed: Date?            // Beam's launch from the device page; else the install date stands in
     var savedCopy: URL?              // a save copied off before Beam removed the app: put back at the next install
     var removed = false              // swapped out by Beam: no longer on the device
+    var appManual: AppManual?        // the manual the installed app carries (its build's art event); nil: not known (installed by a Beam before this was kept)
+
+    /// What the installed app has for the manual: Send My Files leaves Beam's copy out when the app carries it (GameManual.leftOutOfSend)
+    enum AppManual: Codable, Sendable, Equatable {
+        case without              // built without a manual
+        case packed(String)       // built with this file (its name: the game's manualFile then)
+        /// From a build's art event: nil when the build sent none
+        static func of(_ art: ArtEvent?) -> AppManual? {
+            guard let art else { return nil }
+            return art.manual.map { .packed(URL(fileURLWithPath: $0).lastPathComponent) } ?? .without
+        }
+    }
 
     func daysLeft(now: Date = .now) -> Int? {
         expires.map { Int(($0.timeIntervalSince(now) / 86_400).rounded(.down)) }

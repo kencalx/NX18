@@ -40,7 +40,7 @@ struct ModsSection: View {
             .task(id: g.modsChanged) { reload(ident.titleId) }
             .task { if library.sourceLists.isEmpty && !library.sources.isEmpty { await library.refreshSources() } }
             .fileImporter(isPresented: $pickFile, allowedContentTypes: [.zip, .data]) { r in if case .success(let u) = r { addingFile = u } }
-            .fileImporter(isPresented: $pickManual, allowedContentTypes: [.pdf]) { r in if case .success(let u) = r { library.setManual(u, for: gameID) } }
+            .fileImporter(isPresented: $pickManual, allowedContentTypes: [.pdf]) { r in if case .success(let u) = r { Task { await library.setManual(u, for: gameID) } } }
             .sheet(isPresented: Binding(get: { addingFile != nil }, set: { if !$0 { addingFile = nil } })) {
                 if let f = addingFile { AddModFileSheet(file: f) { kind, variant, author in
                     Task { busy = "file"; await library.addModFile(f, kind: kind, variant: variant, author: author, for: g); reload(ident.titleId); busy = nil }
@@ -110,19 +110,30 @@ struct ModsSection: View {
         .opacity(o.fits ? 1 : 0.6)
     }
 
+    /// The manual: Beam's copy among the game's My files (GameManual.swift), or a manual whose file is gone (added before Beam copied manuals), to add again
     private func manualRow(_ g: LibraryGame) -> some View {
-        HStack(spacing: 10) {
+        let state = library.manualState(g)
+        let has = state != .none
+        return HStack(spacing: 10) {
             Image(systemName: "book.closed").foregroundStyle(NX18Palette.coral).frame(width: 20)
             VStack(alignment: .leading, spacing: 2) {
-                Text(g.manual.map { "Manual: \($0.lastPathComponent)" } ?? "Manual")
-                Text(g.manual == nil ? "The game's manual (PDF), in the app's guide window." : "Goes into the app at the next build. Keep the app to your own devices.")
-                    .font(.caption).foregroundStyle(.secondary)
+                switch state {
+                case .none: Text("Manual")
+                case .ready(let u), .downloading(let u): Text("Manual: \(u.lastPathComponent)")
+                case .missing(let n): Text("Manual: \(n)")
+                }
+                Text(GameManual.note(state))
+                    .font(.caption).foregroundStyle(state.isMissing ? AnyShapeStyle(NX18Palette.coral) : AnyShapeStyle(.secondary))
             }
             Spacer()
-            if g.manual != nil { Button("Remove") { library.setManual(nil, for: g.id) } }
-            Button(g.manual == nil ? "Add Manual…" : "Replace…") { pickManual = true }
+            if has { Button("Remove") { Task { await library.removeManual(for: g.id) } } }
+            Button(state.isMissing ? "Add Again…" : has ? "Replace…" : "Add Manual…") { pickManual = true }
         }
     }
+}
+
+private extension GameManual.State {
+    var isMissing: Bool { if case .missing = self { true } else { false } }
 }
 
 /// A mod file of the player's own: its kind (the packer takes frame-rate and Ultrawide mods only), the frame rate it is for, and whose it is

@@ -87,6 +87,7 @@ struct AlbumSection: View {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await reload(mine) } }
             .onChange(of: library.myFilesSettled) { Task { await reload(library.myFilesFolder(g)) } }   // the switch moved them (Settings): read where they are now
             .onChange(of: mine) { Task { await reload(mine) } }
+            .onChange(of: g.manualFile) { Task { await reload(mine) } }   // a manual added or removed: its copy leaves or joins the list
         }
     }
 
@@ -114,7 +115,9 @@ struct AlbumSection: View {
             (mine.map { Album.read($0, place: place, captures: false, download: false).sorted { $0.date > $1.date } } ?? [],
              other.map { Album.read($0, place: .nx18, captures: false, download: false).count } ?? 0)
         }.value
-        if new != docs { docs = new }
+        let manual = g.manualFile, here = mine?.standardizedFileURL   // the manual has its own row (Mods › Manual): Beam's copy of it is not listed again here
+        let shown = new.filter { !($0.url.lastPathComponent == manual && $0.url.deletingLastPathComponent().standardizedFileURL == here) }
+        if shown != docs { docs = shown }
         if left != leftInNX18 { leftInNX18 = left }
     }
     /// Where this game's My files are, in a line beside the heading
