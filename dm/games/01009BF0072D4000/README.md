@@ -46,3 +46,8 @@ General host changes first needed here; each applies to every game:
 ## Open
 
 - The fin fur geometry shader does not build.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-27, second check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 5,435 rows (5,428 `S`, 7 `R`, 0 `C`) of upstream NXNative's list at `1a54371cf` (rows from before the last check; inbox captures and recordings from upstream's players) that it lacked, below its rows; the list is now 5,961 rows. Every row checks clean against this shader map. Not recorded on NX 18's devices; a first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 48 rows (0 `S`, 48 `R`, 0 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 6,009 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

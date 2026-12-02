@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import sys
 import tempfile
 from typing import Any
@@ -44,7 +45,7 @@ def builds_of(g):   # {build ID: module name} of a profile's build rows (a profi
 
 class Registry(unittest.TestCase):
     def test_no_build_claimed_twice(self):
-        for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES'):
+        for kind in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'X18_RENAME'):
             seen = {}
             for p, m in MODS.items():
                 for bid in getattr(m, kind, {}):
@@ -56,18 +57,30 @@ class Registry(unittest.TestCase):
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 for off, ob, nb, why in cuts:
                     self.assertTrue(isinstance(off, int) and HEX.match(ob) and HEX.match(nb) and len(ob) == len(nb) and len(ob) % 8 == 0 and why, f'{p} {bid} {off:#x}')
+            for bid, offs in getattr(m, 'ALIAS_CUTS', {}).items():
+                self.assertRegex(bid, r'^[0-9a-f]{32}$')
+                own = {c[0] for c in getattr(m, 'CUTS', {}).get(bid, [])}
+                self.assertTrue(offs and len(offs) == len(set(offs)) and set(offs) <= own, f'{p} ALIAS_CUTS {bid}: not offsets of its CUTS')
             for bid, gates in getattr(m, 'OBS', {}).items():
                 for off, oid, word, why in gates:
                     self.assertTrue(isinstance(off, int) and isinstance(oid, int) and HEX.match(word) and len(word) == 8 and why, f'{p} {bid} {off:#x}')
             for kind in ('FRAME_STEP', 'STUBS'):
                 for bid, fn in getattr(m, kind, {}).items():
                     self.assertTrue(callable(fn), f'{p} {kind} {bid}')
+            for bid, fn in getattr(m, 'STUBS', {}).items():   # a switch page for a main's STUBS without a frame step (switches = True, patch_nso.py SW_WANT): never with a FRAME_STEP of the build
+                if hasattr(fn, 'switches'): self.assertTrue(fn.switches is True and bid not in getattr(m, 'FRAME_STEP', {}), f'{p} STUBS {bid} switches')
+            for bid, rows in getattr(m, 'X18_RENAME', {}).items():   # (start, end, 'sha256:<digest of the function's bytes>', what): patch_nso.py "x18 rename"
+                self.assertRegex(bid, r'^[0-9a-f]{32}$')
+                for start, end, digest, what in rows:
+                    self.assertTrue(isinstance(start, int) and isinstance(end, int) and 0 <= start < end and start % 4 == 0 and end % 4 == 0 and what, f'{p} X18_RENAME {bid} {start:#x}')
+                    self.assertRegex(digest, r'^sha256:[0-9a-f]{64}$', f'{p} X18_RENAME {bid} {start:#x}')
+                self.assertEqual(len({r[0] for r in rows}), len(rows), f'{p} X18_RENAME {bid}: a function twice')
             for bid, names in getattr(m, 'CAPABILITIES', {}).items():
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 self.assertEqual(len(names), len(set(names)))
                 for name in names: self.assertRegex(name, r'^[A-Z][A-Z0-9_]*$')
-            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'BINDING')} - set(dir(__import__('nso_asm'))),
-                             f'{p}: a table patch_nso.py does not read')
+            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS', 'MATCH_OBS', 'MATCH_SURVEY', 'BINDING', 'MOD_NATIVE', 'MOD_NATIVE_OFFERED', 'X18_RENAME')} - set(dir(__import__('nso_asm'))),
+                             f'{p}: a table patch_nso.py does not read')   # MOD_NATIVE, MOD_NATIVE_OFFERED: game_mods.py reads them (a mod's records the stubs carry; a role offered with no mod)
             # every patch file states each patch's binding (docs_patches.py "Binding"), and no goal is tighter than the binding now
             self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
             for e in m.BINDING: self.assertIsNone(docs_patches.binding_error(e, own=p.name == 'patches.py'), f'{p}')
@@ -95,6 +108,16 @@ class Registry(unittest.TestCase):
                 self.assertTrue(rules)
                 for rule in rules: validate(rule)
 
+    def test_function_matched_gates(self):
+        # observation gates placed by function (MATCH_OBS), in a game's own patches.py: each rule valid (nso_match.validate_gates)
+        from nso_match import validate_gates
+        for p, m in MODS.items():
+            for module, rules in getattr(m, 'MATCH_OBS', {}).items():
+                self.assertEqual(p.name, 'patches.py', f'{p}: gates placed by function belong to a game')
+                self.assertIn(module, game.load(p.parent.name).words('modules'), f'{p}: MATCH_OBS of {module!r}, a module the profile lacks (patch_nso.py would never read it)')
+                self.assertTrue(rules)
+                for rule in rules: validate_gates(rule)
+
     def test_engine_rules(self):
         # engine-wide rules (engine_patches.py): function-matched cuts of a game's own modules, never of Nintendo's sdk, whatever the profile
         from nso_match import validate
@@ -104,6 +127,102 @@ class Registry(unittest.TestCase):
         for module, rules in m['MATCH_CUTS'].items():
             self.assertNotEqual(module, 'sdk', "Nintendo's SDK fixes belong in sdk_patches.py")
             for rule in rules: validate(rule)
+
+    def test_function_surveys(self):
+        # read-only surveys (MATCH_SURVEY), in a game's own patches.py, of a module its profile loads, each valid (nso_match.validate_survey), beside a MATCH_CUTS rule they serve
+        from nso_match import validate_survey
+        for p, m in MODS.items():
+            for module, entries in getattr(m, 'MATCH_SURVEY', {}).items():
+                self.assertEqual(p.name, 'patches.py', f'{p}: surveys belong to a game')
+                self.assertIn(module, game.load(p.parent.name).words('modules'))
+                self.assertTrue(getattr(m, 'MATCH_CUTS', {}).get(module), f'{p}: a survey of {module!r} runs only after a MATCH_CUTS rule of it misses')
+                for entry in entries: validate_survey(entry)
+
+    def test_xenoblade_x_switch_2_allocator_cuts(self):
+        # Xenoblade Chronicles X Switch 2 Edition 2.0.0: its own cuts of the allocator's outer region (main+0xadbb84, 16 bytes) and first arena (main+0xae37a0, 604 bytes), registered
+        # for its main and the same by function for a later build; upstream's Switch 1 rule (696- and 16-byte fingerprints, NXNative b32d0bf3b) is retired. The outer region is 12 GB
+        # (movz x0,#0x3,lsl#32), which the profile's alias region holds beside the SDK's node area and the game's 64 MB region (test_xcx_s2_arena.py checks the words' values)
+        m = MODS[REPO / 'dm/games/0400453019AA8001/patches.py']
+        self.assertEqual(list(m.CUTS), ['cecd404955035a51747c746cfa652e10'])
+        self.assertIn('main=cecd404955035a51747c746cfa652e10', (REPO / 'dm/games/0400453019AA8001/game.tsv').read_text(encoding='utf-8'), "the profile's 2.0.0 main")
+        (rule,) = m.MATCH_CUTS['main']
+        outer, arena = rule['functions']
+        self.assertEqual((arena['size'], arena['fingerprints']), (604, ['aa8756fd14c0b5bf53405cfcf03047baad5afb53c780c9845f1e2cacb4ecf1ab']))
+        self.assertEqual((outer['size'], outer['fingerprints']), (16, ['05434e5717139c8b8a8da0123b9ab4f78e7af757ee67cb86c446b4a027f0741d']))
+        self.assertNotIn('b00403a9284d46d15659fc765ce9c0d0474170eb6b9fe2369a4fb69f5458bba2', str(m.MATCH_CUTS), 'the Switch 1 rule is retired')
+        # the rule gives back 2.0.0's registered rows exactly, at the two functions' starts there
+        by_rule = [(0xadbb84 + o, a, b) for o, a, b, _ in outer['cuts']] + [(0xae37a0 + o, a, b) for o, a, b, _ in arena['cuts']]
+        self.assertEqual(by_rule, [c[:3] for c in m.CUTS['cecd404955035a51747c746cfa652e10']])
+        (off, old, new, _), = outer['cuts']
+        word = struct.unpack('<I', bytes.fromhex(new))[0]
+        self.assertEqual((off, old), (0, 'e001c0d2'))
+        self.assertEqual(word & 0xffe0001f, 0xd2c00000, 'movz x0, #imm, lsl #32')
+        region = ((word >> 5) & 0xffff) << 32
+        self.assertEqual(region, 12 << 30)
+        g = game.load('0400453019AA8001')
+        alias, reserve, stack = g.int('mem_alias'), g.int('mem_reserve'), g.int('mem_stack')
+        self.assertLessEqual(0x3e00000 + region + (64 << 20) + (256 << 20), alias, 'node area, the 12 GB region, the 64 MB region and room for later ones')
+        self.assertEqual(reserve - alias - stack - 0x10000000, 128 << 20, 'the heap region as before the larger alias region')
+        self.assertLessEqual(reserve, 0x550000000, "no larger than Fire Emblem Fortune's Weave's block, which plays on the iPhone 18 Pro Max")
+        # the startup probe maps up to the region's size and keeps what it reached only when a map fails: the region must be larger than the pool, with the pool limit on
+        self.assertGreater(region, g.int('app_pool'))
+        self.assertEqual(g.get('mem_map_limit'), 'on')
+
+    def test_unity_stream_buffer_writer_sleep_fingerprints(self):
+        # the writer-sleep function's fingerprints: FFCC 1.0.3, Raging Loop / FFCC 1.0.0's log helper, a third body, and Thronebreaker 1.0.2's (upstream ffe0d357b); one cut, the same
+        # ldr -> ldar at +0x168 for all of them (a fingerprint is a whole function, so one of another body never reaches the cut's check bytes)
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rule = next(r for r in m['MATCH_CUTS']['main'] if r['name'].startswith('Unity 2018 ThreadedStreamBuffer'))
+        sleep = next(f for f in rule['functions'] if f['size'] == 576)
+        self.assertEqual(len(sleep['fingerprints']), 4)
+        self.assertEqual(len(set(sleep['fingerprints'])), 4, 'no fingerprint twice')
+        self.assertIn('e1bff2e6d23005e70825edfaa2b79abb67f475c3615a6d364cebc76befd49815', sleep['fingerprints'])   # Thronebreaker 1.0.2 main+0x2ba7290
+        self.assertEqual([c[:3] for c in sleep['cuts']], [(0x168, '290140b9', '29fddf88')])
+        self.assertEqual(sum(len(f['cuts']) for f in rule['functions']), 8, 'eight sites in four functions')
+
+    def test_redengine_va_reserve_check(self):
+        # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
+        import struct
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        check = m['check_redengine_va_reserve']
+        rules = [r for r in m['MATCH_CUTS']['main'] if r['name'].startswith('REDengine 3 virtual address reservation')]
+        self.assertEqual(len(rules), 2)
+        for r in rules:
+            self.assertTrue(r.get('alias_only'))
+
+        def make_module(sym_name, valid_plt=True):
+            img = bytearray(0x6000)
+            # MOD0 at 0x1000 pointing to DT_DYNAMIC at 0x1100
+            struct.pack_into('<I', img, 4, 0x1000)
+            img[0x1000:0x1004] = b'MOD0'
+            struct.pack_into('<i', img, 0x1004, 0x100)
+            # DT_DYNAMIC at 0x1100: DT_STRTAB(5)=0x2000, DT_SYMTAB(6)=0x2200, DT_JMPREL(23)=0x2400, DT_PLTRELSZ(2)=24
+            dyn = [(5, 0x2000), (6, 0x2200), (23, 0x2400), (2, 24), (0, 0)]
+            for i, (t, v) in enumerate(dyn):
+                struct.pack_into('<qQ', img, 0x1100 + i * 16, t, v)
+            raw = sym_name.encode('ascii') + b'\0'
+            img[0x2001:0x2001 + len(raw)] = raw
+            # Sym 1 at 0x2200 + 24: st_name=1
+            struct.pack_into('<I', img, 0x2218, 1)
+            # JMPREL entry at 0x2400: r_offset=got=0x3008, r_info=(1<<32)|1026
+            struct.pack_into('<QQq', img, 0x2400, 0x3008, (1 << 32) | 1026, 0)
+            # Function at 0x200: bl at 0x214 -> plt at 0x400 (imm26 = (0x400-0x214)//4 = 0x7b)
+            struct.pack_into('<I', img, 0x214, 0x94000000 | ((0x400 - 0x214) // 4))
+            # PLT stub at 0x400: adrp x16, #0x3000; ldr x17, [x16, #8]; add x16, x16, #8; br x17
+            # adrp x16 from page 0x0 to page 0x3000: imm=3 -> immlo=3, immhi=0 -> 0xf0000010
+            struct.pack_into('<IIII', img, 0x400,
+                             0xf0000010,
+                             0xf9400611 if valid_plt else 0xd503201f,
+                             0x91002210,
+                             0xd61f0220)
+            return docs_patches.types.SimpleNamespace(image=img, text_end=0x1000)
+
+        check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm'), 0x200)
+        with self.assertRaises(MatchError):
+            check(make_module('_ZN2nn2os17FreeAddressRegionEm'), 0x200)
+        with self.assertRaises(MatchError):
+            check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
 
     def test_function_matched_frame_steps(self):
         # one frame step per main, in a game's own patches.py; its stub writes only inside the function it was matched by and the other functions it names (docs_patches.frame_step_sites
@@ -117,9 +236,11 @@ class Registry(unittest.TestCase):
                     validate_stub(rule)
                     if 'calls' in rule:   # anchored: with each reviewed result of its find, the stub writes at the function's start plus the offset it found
                         for found in rule['reviewed']:
-                            sites, _, _, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, found=found)
-                            self.assertTrue(sites, f'{p}: {rule["name"]} writes no site')
+                            sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', ()), found=found)
+                            self.assertTrue(sites or any(in_others.values()), f'{p}: {rule["name"]} writes no site')
                             self.assertTrue(all(0x100000 <= off < 0x100000 + 0x100000 for off, _ in sites), f'{p}: {rule["name"]} writes outside its function')
+                            for label, got in in_others.items():
+                                self.assertTrue(all(0 <= off < 0x1000000 for off, _ in got), f'{p}: {label} writes outside its function')
                         continue
                     sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', {}))
                     self.assertTrue(sites, f'{p}: {rule["name"]} writes no site')
@@ -129,9 +250,20 @@ class Registry(unittest.TestCase):
                     if rule.get('others'):   # none found: the stub leaves those parts out
                         rest = []
                         ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=lambda w: None, site=lambda off, orig: None, put=lambda off, words, why, rest=rest: rest.append(off),
-                                                                 state=0x9000000, render_scale=0, base=0x100000, others={label: None for label in rule['others']}, capabilities=set())
+                                                                 state=0x9000000, render_scale=0, step_max=0, base=0x100000, others={label: None for label in rule['others']}, capabilities=set())
                         rule['stub'](ctx)
                         self.assertTrue(all(0x100000 <= off < 0x100000 + rule['size'] for off in rest), f'{p}: {rule["name"]} writes outside its function without its others')
+
+    def test_mario_kart_world_declares_its_largest_step(self):
+        # its stub caps the step it gives the game at 2 (mov w8,#2; csel ls), the game's own intervals, and says so (ctx.step_max), or the host holds frames 3 vsyncs while the game
+        # steps 2 (slow motion) and loses the debt it pays back with a step of 3 (upstream NXNative 1e3fd031)
+        m = MODS[REPO / 'dm/games/0400C3F00006E000/patches.py']
+        words = []
+        ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=words.append, site=lambda off, orig: None, put=lambda off, words, why: None, state=0x9000000,
+                                                 render_scale=0, step_max=0, base=0x100000, others={}, found=None, capabilities=set(), address=lambda off: 0)
+        m.MATCH_FRAME_STEP['main'][0]['stub'](ctx)
+        self.assertIn(0x52800048, words)   # mov w8,#2: the cap
+        self.assertEqual(ctx.step_max, 2)
 
     def test_sdk_wide_rules_change_what_their_names_say(self):
         # the rules were taken from registered SDK cuts, and the builds they reproduce exactly have no row any more: each cut replaces the constant its rule names (0x3fe00000, the node
@@ -149,7 +281,7 @@ class Registry(unittest.TestCase):
         for p, m in MODS.items():
             if p.name != 'patches.py' or not (p.parent / 'game.tsv').is_file(): continue
             own = builds_of(p.parent.name)
-            for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES'):
+            for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'X18_RENAME'):
                 for bid in getattr(m, kind, {}):
                     self.assertIn(bid, own, f'{p}: {kind} of {bid}, which is no build of profile {p.parent.name}')
                     self.assertNotEqual(own[bid], 'sdk', f'{p}: {bid} is an sdk build; its patches go in dm/tools/sdk_patches.py')
@@ -159,6 +291,160 @@ class Registry(unittest.TestCase):
         m = MODS[REPO / 'dm/tools/sdk_patches.py']
         self.assertFalse(getattr(m, 'OBS', {}) or getattr(m, 'FRAME_STEP', {}) or getattr(m, 'STUBS', {}))
         for bid in m.CUTS: self.assertIn(bid, sdk, f'sdk_patches.py: {bid} is no sdk build of any profile')
+
+
+# The render-scale stubs that read the host's live factor at state +0x14 (heat ladder step 4, hle_nvn.c scale_set): run on a small evaluator of the instructions they use, with
+# the player's Render scale at +0x10, the factor at +0x14 and the game's own scale in its register, so what each combination draws at is checked, not only the words
+AREA, STATE = 0x8000000, 0x9000000
+def f32(x): return struct.unpack('<f', struct.pack('<f', x))[0]
+
+
+def a64(code, pc, x, s, mem, stop):
+    """Run the stub's words (code at AREA) from pc until a branch leaves the patch area: returns that target; x / s (registers) and the flags change in place. mem(addr, size)
+    reads memory. Only the instructions the render-scale stubs use: adrp, ldr (unsigned offset: w, x, s), fcmp, b.cond, b, cbz / cbnz, fmov (immediate, register, from w),
+    fmul, fminnm, mov (movz) and eor w8,w8,#0x3f800000"""
+    n = z = c = v = 0
+    for _ in range(200):
+        if not AREA <= pc < AREA + len(code): return pc
+        w = struct.unpack_from('<I', code, pc - AREA)[0]; nxt = pc + 4
+        rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+        sx = lambda val, bits: val - (1 << bits) if val & 1 << (bits - 1) else val
+        if w & 0x9f000000 == 0x90000000:   # adrp
+            x[rd] = (pc & ~0xfff) + (sx(((w >> 5) & 0x7ffff) << 2 | (w >> 29) & 3, 21) << 12)
+        elif w & 0x3b400000 == 0x39400000:   # ldr (unsigned offset)
+            size, fp = w >> 30, (w >> 26) & 1; a = x[rn] + (((w >> 10) & 0xfff) << size)
+            if fp: assert size == 2; s[rd] = struct.unpack('<f', mem(a, 4))[0]
+            else: x[rd] = int.from_bytes(mem(a, 1 << size), 'little')
+        elif w & 0xffe0fc17 == 0x1e202000:   # fcmp s, s / #0.0
+            a, b = s[rn], 0.0 if w & 8 else s[rm]
+            n, z, c, v = (1, 0, 0, 0) if a < b else (0, 1, 1, 0) if a == b else (0, 0, 1, 0) if a > b else (0, 0, 1, 1)
+        elif w & 0xff000010 == 0x54000000:   # b.cond
+            cond = w & 15; take = {0: z, 1: not z, 0xa: n == v, 0xb: n != v, 0xc: not z and n == v, 0xd: z or n != v}[cond]
+            if take: nxt = pc + 4 * sx((w >> 5) & 0x7ffff, 19)
+        elif w & 0xfc000000 == 0x14000000: nxt = pc + 4 * sx(w & 0x3ffffff, 26)   # b
+        elif w & 0xfe000000 == 0x34000000:   # cbz / cbnz (32-bit)
+            if ((x[rd] & 0xffffffff) == 0) != bool(w & 0x01000000): nxt = pc + 4 * sx((w >> 5) & 0x7ffff, 19)
+        elif w & 0xff201fe0 == 0x1e201000:   # fmov s, #imm
+            i8 = (w >> 13) & 0xff; b6 = (i8 >> 6) & 1
+            s[rd] = struct.unpack('<f', struct.pack('<I', (i8 >> 7) << 31 | ((1 - b6) << 7 | (0x1f if b6 else 0) << 2 | (i8 >> 4) & 3) << 23 | (i8 & 15) << 19))[0]
+        elif w & 0xfffffc00 == 0x1e204000: s[rd] = s[rn]   # fmov s, s
+        elif w & 0xffe0fc00 == 0x1e200800: s[rd] = f32(s[rn] * s[rm])   # fmul
+        elif w & 0xffe0fc00 == 0x1e207800: s[rd] = min(s[rn], s[rm])   # fminnm (no NaN here)
+        elif w == 0x52091908: x[8] = (x[8] ^ 0x3f800000) & 0xffffffff   # eor w8,w8,#0x3f800000
+        elif w & 0xff800000 == 0x52800000: x[rd] = ((w >> 5) & 0xffff) << (16 * ((w >> 21) & 3))   # mov (movz) w, #imm
+        elif w & 0xfffffc00 == 0x1e270000: s[rd] = struct.unpack('<f', struct.pack('<I', x[rn] & 0xffffffff))[0]   # fmov s, w
+        else: raise AssertionError(f'{pc:#x}: {w:08x} is not an instruction this evaluator knows')
+        pc = nxt
+    raise AssertionError('no exit in 200 instructions')
+
+
+def stub_run(path, call):
+    """Assemble a game's frame step stubs at AREA against a recording ctx: (code, {site: (words, why)}, ctx)"""
+    m = load(path, 'live'); words, puts = [], {}
+    ctx = docs_patches.types.SimpleNamespace(here=lambda: AREA + 4 * len(words), emit=words.append, site=lambda off, orig: None, put=lambda off, ws, why: puts.__setitem__(off, (ws, why)),
+                                             state=STATE, render_scale=0, live_scale=0, step_max=0, base=0x100000, others={}, found=None, capabilities=set(), address=lambda off: 0)
+    call(m, ctx)
+    return b''.join(struct.pack('<I', w) for w in words), puts, ctx
+
+
+def branch_target(puts, site):
+    (w,), why = puts[site]
+    assert w & 0xfc000000 == 0x14000000, f'{site:#x}: not a branch'
+    d = w & 0x3ffffff; d -= (d & 0x2000000) << 1
+    return site + 4 * d, why
+
+
+def state_mem(p, h, extra=None):
+    page = bytearray(0x40); struct.pack_into('<ff', page, 0x10, p, h)
+    def mem(a, size):
+        if STATE <= a < STATE + 0x40: return bytes(page[a - STATE:a - STATE + size])
+        if extra and a in extra: return extra[a]
+        return bytes(size)
+    return mem
+
+
+class LiveScaleStubs(unittest.TestCase):
+    # (player's Render scale at +0x10 (0: unset), the host's factor at +0x14 (0: none yet), the game's own scale) -> what the 3D views are drawn at
+    CASES = [(0, 0, 0.9, 0.9), (1.0, 0, 0.9, 0.9), (0.75, 0, 0.9, 0.75),   # no factor: as before LIVE_SCALE (the game's own, or the player's fixed scale)
+             (1.0, 0.85, 0.9, 0.85), (1.0, 0.85, 0.8, 0.8), (0, 0.7, 1.0, 0.7), (1.0, 0.5, 0.5, 0.5),   # at the game's own scale: the lower of it and the factor
+             (0.75, 0.85, 0.9, 0.6375), (0.5, 1.0, 0.9, 0.5), (0.75, 0.6667, 1.0, 0.500025),   # under a fixed scale: player x factor (the host floors the product at 0.5)
+             (1.0, 1.0, 0.8, 0.8), (0.75, 1.0, 0.9, 0.75)]   # the factor back at 1.0: the game's own scale or the player's, at once
+
+    def test_breath_of_the_wild(self):
+        code, puts, ctx = stub_run(REPO / 'dm/games/01007EF00011E000/patches.py', lambda m, c: m.frame_step(c))
+        self.assertEqual((ctx.render_scale, ctx.live_scale), (1, 1), 'a render-scale stub that reads +0x14: the fixups table says LIVE_SCALE')
+        apply, why = branch_target(puts, 0x1266880); self.assertIn('+0x14', why)
+        for p, h, game_scale, want in self.CASES:
+            x, sv = [0] * 32, [0.0] * 32; x[20] = 0x7000000; sv[8] = f32(game_scale)
+            out = a64(code, apply, x, sv, state_mem(p, h, {0x7000158: struct.pack('<Q', 0xabcdef)}), None)
+            self.assertEqual(out, 0x1266884, 'back after the replaced load')
+            self.assertEqual(x[8], 0xabcdef, 'the replaced ldr x8,[x20,#0x158] still runs')
+            self.assertAlmostEqual(sv[8], f32(want), 6, f'player {p}, factor {h}, the game at {game_scale}: s8 {sv[8]}, want {want}')
+        skip, _ = branch_target(puts, 0x126686c)
+        for p, h, taken in ((0, 0, False), (1.0, 0, False), (0.75, 0, True), (1.0, 0.85, True), (0, 1.0, True), (1.0, 1.0, True)):
+            out = a64(code, skip, [0] * 32, [0.0] * 32, state_mem(p, h), None)
+            self.assertEqual(out, 0x1266880 if taken else 0x1266950, f'player {p}, factor {h}, at the skip site (reached only with the dynamic mode off): {"the apply block" if taken else "the original skip"}')
+
+    def test_tears_of_the_kingdom(self):
+        view = 0x600000
+        def run(m, c):   # the anchored rule's stub (upstream 4448a49e1): the six functions in ctx.base / ctx.others, their sites as 1.4.3's reviewed find returned them
+            c.base = 0x200000; c.others = {'frame step': 0x100000, 'game step reader 2': 0x300000, 'menu fade': 0x400000, 'swapchain argument': 0x500000, 'view render size': view}
+            c.found = m.MATCH_FRAME_STEP['main'][0]['reviewed'][0]; m.stub(c)
+        code, puts, ctx = stub_run(REPO / 'dm/games/0100F2C0115B6000/patches.py', run)
+        self.assertEqual((ctx.render_scale, ctx.live_scale), (1, 1), 'a render-scale stub that reads +0x14: the fixups table says LIVE_SCALE')
+        size, _ = branch_target(puts, view + 0x9c); dyn, why = branch_target(puts, view + 0x15c); self.assertIn('+0x14', why)
+        for p, h, game_scale, want in self.CASES:
+            # the size: the extents x the player's scale (main+0xd5cc0, unchanged), then x the multiplier this stub leaves in s6
+            x, sv = [0] * 32, [0.0] * 32; sv[2], sv[5], sv[3], sv[4] = 1600.0, 1.0, 896.0, 1.0
+            self.assertEqual(a64(code, size, x, sv, state_mem(p, h), None), view + 0xac)
+            extent = sv[0]
+            x, sv = [0] * 32, [0.0] * 32; x[8] = 0x7000000
+            self.assertEqual(a64(code, dyn, x, sv, state_mem(p, h, {0x7000028: struct.pack('<f', game_scale)}), None), view + 0x160)
+            self.assertAlmostEqual(extent * sv[6] / 1600.0, f32(want), 5, f'player {p}, factor {h}, the game at {game_scale}: {extent} x {sv[6]}, want {want} of 1600')
+
+
+class CatherineSixty(unittest.TestCase):
+    # Catherine: Full Body (upstream NXNative 8d44bd6ac, NX 18's form): GFD's startup rate and the game's 60 Hz flag follow the target the loader writes at state +0 (0, 30.0 or
+    # 60.0): at 60 the rate is 60, the flag 1 and a fixed step of 1 vsync is published at +0x24; at 0 or 30 the original instructions run (Battery Saver keeps the stock 30)
+    BASE, GETTER, FLAG = 0x100000, 0x200000, 0x300360
+
+    def assemble(self, others):
+        m = load(REPO / 'dm/games/0100BF00112C0000/patches.py', 'catherine'); words, puts, sites = [], {}, []
+        ctx = docs_patches.types.SimpleNamespace(here=lambda: AREA + 4 * len(words), emit=words.append, site=lambda off, orig: sites.append((off, orig)),
+                                                 put=lambda off, ws, why: puts.__setitem__(off, (ws, why)), state=STATE, base=self.BASE, others=others,
+                                                 address=lambda off: self.FLAG if off == self.GETTER else 0)
+        m.MATCH_FRAME_STEP['main'][0]['stub'](ctx)
+        return b''.join(struct.pack('<I', w) for w in words), puts, sites
+
+    def test_both_or_neither(self):
+        code, puts, _ = self.assemble({'timing getter': None})
+        self.assertEqual((code, puts), (b'', {}), 'without the getter nothing is written (the rewriter then leaves no state page)')
+        _, puts, sites = self.assemble({'timing getter': self.GETTER})
+        self.assertEqual(sorted(puts), [self.BASE + 0x84, self.GETTER + 4])
+        self.assertEqual(sites, [(self.BASE + 0x84, 'e80f1f32'), (self.GETTER + 4, '00814d39')], 'the original mov w8,#30 and ldrb w0,[x8,#0x360]')
+
+    def test_target_selects_the_mode(self):
+        try:
+            from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM  # pyright: ignore[reportMissingImports]   (optional: skipped without it)
+            from unicorn.arm64_const import UC_ARM64_REG_PC, UC_ARM64_REG_X0, UC_ARM64_REG_X8, UC_ARM64_REG_NZCV  # pyright: ignore[reportMissingImports]
+        except ImportError: self.skipTest('unicorn not installed')
+        code, puts, _ = self.assemble({'timing getter': self.GETTER})
+        rate, _ = branch_target(puts, self.BASE + 0x84); timing, _ = branch_target(puts, self.GETTER + 4)
+        for target, mode in ((0.0, 0), (30.0, 0), (60.0, 1)):
+            for game_flag in (0, 1):
+                uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+                for page in (AREA, STATE, self.BASE, self.GETTER, self.FLAG & ~0xfff): uc.mem_map(page, 0x1000)
+                uc.mem_write(AREA, code); uc.mem_write(STATE, struct.pack('<f', target)); uc.mem_write(self.FLAG, bytes([game_flag]))
+                uc.reg_write(UC_ARM64_REG_NZCV, 0x60000000); uc.reg_write(UC_ARM64_REG_X8, 0xdead)
+                uc.emu_start(rate, self.BASE + 0x88, count=20)
+                self.assertEqual(uc.reg_read(UC_ARM64_REG_PC), self.BASE + 0x88)
+                self.assertEqual(uc.reg_read(UC_ARM64_REG_X8), 60 if mode else 30, f'target {target}: the startup rate')
+                uc.reg_write(UC_ARM64_REG_X8, self.FLAG & ~0xfff)   # the getter's own adrp x8 ran before the site
+                uc.emu_start(timing, self.GETTER + 8, count=20)
+                self.assertEqual(uc.reg_read(UC_ARM64_REG_PC), self.GETTER + 8, 'back at the getter\'s ret')
+                self.assertEqual(uc.reg_read(UC_ARM64_REG_X0), 1 if mode else game_flag, f'target {target}, the game\'s flag {game_flag}')
+                self.assertEqual(struct.unpack('<I', uc.mem_read(STATE + 0x24, 4))[0], mode, f'target {target}: the fixed step (+0x24)')
+                self.assertEqual(uc.reg_read(UC_ARM64_REG_NZCV), 0x60000000, 'the flags are left alone')
 
 
 class ExternalRegistry(unittest.TestCase):

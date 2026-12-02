@@ -403,8 +403,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (ftz)
             {
-                srcA = FlushDenormal(context, srcA);
-                srcB = FlushDenormal(context, srcB);
+                (srcA, srcB) = FlushDenormalForCompare(context, srcA, srcB, ftz: true);
             }
 
             Operand res = GetFPComparison(context, cmpOp, srcA, srcB, fpType);
@@ -455,8 +454,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (ftz)
             {
-                srcA = FlushDenormal(context, srcA);
-                srcB = FlushDenormal(context, srcB);
+                (srcA, srcB) = FlushDenormalForCompare(context, srcA, srcB, ftz: true);
             }
 
             Operand p0Res = GetFPComparison(context, cmpOp, srcA, srcB, fpType);
@@ -542,6 +540,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
         private static Operand GetFPComparison(EmitterContext context, FComp cond, Operand srcA, Operand srcB, Instruction fpType = Instruction.FP32)
         {
             Operand res;
+            bool aNonNan = fpType == Instruction.FP32 && IsNonNanConstF32(srcA);
+            bool bNonNan = fpType == Instruction.FP32 && IsNonNanConstF32(srcB);
 
             if (cond == FComp.T)
             {
@@ -553,13 +553,21 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (cond is FComp.Nan or FComp.Num)
             {
-                res = context.BitwiseOr(context.IsNan(srcA, fpType), context.IsNan(srcB, fpType));
+                // nxnative (upstream NXNative 5cf95ddee): a constant that is not a NaN needs no test
+                res = aNonNan && bNonNan ? Const(IrConsts.False)
+                    : aNonNan ? context.IsNan(srcB, fpType)
+                    : bNonNan ? context.IsNan(srcA, fpType)
+                    : context.BitwiseOr(context.IsNan(srcA, fpType), context.IsNan(srcB, fpType));
 
                 if (cond == FComp.Num)
                 {
                     res = context.BitwiseNot(res);
                 }
             }
+            // nxnative: upstream NXNative 5cf95ddee also wrote every unordered comparison but EQU as the negation of an ordered one (NEU as !(a == b)). Not kept (2026-12-01):
+            // Metal's compiler folds a == a to true, so a game's NaN test FSETP.NEU x, x became false and the NaN went on. Bayonetta 3's PS_Cns (bc81affcfed03823) zeroes
+            // its colour where x != x; with the negation its title screen and scene backgrounds came out white on the Mac and the iPhone 18 Pro Max. The unordered forms keep
+            // cmp || isnan(a) || isnan(b) as before, without the isnan of a constant that is not a NaN
             else
             {
                 Instruction inst = (cond & ~FComp.Nan) switch
@@ -576,8 +584,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if ((cond & FComp.Nan) != 0)
                 {
-                    res = context.BitwiseOr(res, context.IsNan(srcA, fpType));
-                    res = context.BitwiseOr(res, context.IsNan(srcB, fpType));
+                    if (!aNonNan)
+                    {
+                        res = context.BitwiseOr(res, context.IsNan(srcA, fpType));
+                    }
+
+                    if (!bNonNan)
+                    {
+                        res = context.BitwiseOr(res, context.IsNan(srcB, fpType));
+                    }
                 }
             }
 

@@ -113,7 +113,8 @@ def components():
          'The GPU widening of 8-bit indices and the in-pass clears of the Metal layer. Its visibility-counter lowering in NX 18\'s shader translator (run on the Mac) shapes the shaders the app carries.',
          [file('dm/third_party/macnativegames/LICENSE')]),
         ('dav1d', 'VideoLAN and dav1d authors', 'BSD-2-Clause', 'https://code.videolan.org/videolan/dav1d',
-         'Decodes the games\' AV1 movies.',
+         'In the Mac app: decodes the games\' AV1 movies on a Mac without a hardware AV1 decoder (M1, M2). The iPhone and iPad app does not include it: their chips decode AV1 '
+         'in hardware.',
          [file('dm/third_party/dav1d/COPYING')]),
         ('libvpx', 'The WebM Project authors', 'BSD-3-Clause, with an additional patent grant', 'https://chromium.googlesource.com/webm/libvpx',
          'Decodes the games\' VP9 movies.',
@@ -179,7 +180,7 @@ def render():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or 'third_party_notices').split('\n')[0])
     ap.add_argument('--check', action='store_true', help='exit 1 when the committed file differs from what the sources make')
     a = ap.parse_args()
     text = render()

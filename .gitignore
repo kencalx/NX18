@@ -19,3 +19,5 @@ dm/games/*/cb_extent.tsv
 *.private.ttf
 *.private.otf
 *.private.ttc
+# Switch keys: never commit
+*.keys

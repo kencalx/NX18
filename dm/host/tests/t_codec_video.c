@@ -4,39 +4,70 @@
 #include "../hle.h"
 #undef HLE_FORCE
 #define HLE_FORCE(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
+#include <VideoToolbox/VideoToolbox.h>
+static OSStatus vt_test_decode(VTDecompressionSessionRef, CMSampleBufferRef, VTDecodeFrameFlags, void *, VTDecodeInfoFlags *);
+static OSStatus vt_test_create(CFAllocatorRef, CMVideoFormatDescriptionRef, CFDictionaryRef, CFDictionaryRef, const VTDecompressionOutputCallbackRecord *, VTDecompressionSessionRef *);
+static int vt_no_hw;   // 1: VideoToolbox has no hardware AV1 decoder, as on an M1 or M2 (the host asks VTIsHardwareDecodeSupported)
+static Boolean vt_test_hw(CMVideoCodecType t) { return !vt_no_hw && VTIsHardwareDecodeSupported(t); }
+#define VTDecompressionSessionDecodeFrame vt_test_decode
+#define VTDecompressionSessionCreate vt_test_create
+#define VTIsHardwareDecodeSupported vt_test_hw
 #include "../hle_movie.c"
 #include "../hle_codec_video.c"
-// VideoToolbox's decode is wrapped so a test can play iOS invalidating a session in the background (kVTInvalidSessionErr): returned by the decode, or given to the callback.
-// Its session creation is wrapped too, so a test can play iOS refusing a new hardware session while the app is still inactive (kVTVideoDecoderNotAvailableNowErr)
-#include <VideoToolbox/VideoToolbox.h>
-static OSStatus vt_decode(VTDecompressionSessionRef, CMSampleBufferRef, VTDecodeFrameFlags, void *, VTDecodeInfoFlags *);
-static OSStatus vt_create(CFAllocatorRef, CMVideoFormatDescriptionRef, CFDictionaryRef, CFDictionaryRef, const VTDecompressionOutputCallbackRecord *, VTDecompressionSessionRef *);
-#define VTDecompressionSessionDecodeFrame vt_decode
-#define VTDecompressionSessionCreate vt_create
 #include "../hle_movie_avc.c"
 #include "../hle_movie_av1.c"
+#include "../hle_movie_vp9.c"
 #undef VTDecompressionSessionDecodeFrame
 #undef VTDecompressionSessionCreate
+#undef VTIsHardwareDecodeSupported
 #include <assert.h>
-static int vt_fail, vt_calls;   // vt_fail: 1 = the next decode returns kVTInvalidSessionErr, 2 = it gives that error to the callback and returns noErr (then 0 again)
+#include <unistd.h>
+#include "movie_vt_data.h"
+#include "movie_vp9_data.h"
+// VideoToolbox's decode and session creation are wrapped (before hle_movie.c, whose hle_movie_vt.h calls them) so a test can play iOS invalidating a session in the background
+// (kVTInvalidSessionErr) and refusing a new hardware session while the app is inactive (kVTVideoDecoderNotAvailableNowErr).
+// NX 18's: vt_fail 1 = the next decode returns kVTInvalidSessionErr, 2 = it gives that error to the callback and returns noErr (then 0 again); vt_create_fail: the next creation returns it.
+// Upstream's (PR #2877): a callback error, a refused creation that also makes the app inactive, and a second loss during the replay or the resubmission
+static int vt_fail, vt_calls;
 static mavc *vt_avc; static mav1 *vt_av1;   // whose callback mode 2 calls
-static OSStatus vt_decode(VTDecompressionSessionRef vs, CMSampleBufferRef sb, VTDecodeFrameFlags fl, void *src, VTDecodeInfoFlags *info) {
+static OSStatus vt_create_fail; static int vt_creates;
+static _Atomic int vt_callback_error, vt_refuse_create, vt_refused;
+static _Atomic int vt_double_loss, vt_initial_failed;
+static mavc *vt_callback_avc; static mav1 *vt_callback_av1;
+static OSStatus vt_test_decode(VTDecompressionSessionRef session, CMSampleBufferRef sample, VTDecodeFrameFlags flags, void *source, VTDecodeInfoFlags *info) {
     vt_calls++;
     int f = vt_fail; vt_fail = 0;
     if (f == 1) return kVTInvalidSessionErr;
-    if (f == 2) { if (vt_avc) on_frame(vt_avc, src, kVTInvalidSessionErr, 0, NULL, kCMTimeInvalid, kCMTimeInvalid); else av1_on_frame(vt_av1, src, kVTInvalidSessionErr, 0, NULL, kCMTimeInvalid, kCMTimeInvalid); return noErr; }
-    return VTDecompressionSessionDecodeFrame(vs, sb, fl, src, info);
+    if (f == 2) { if (vt_avc) on_frame(vt_avc, source, kVTInvalidSessionErr, 0, NULL, kCMTimeInvalid, kCMTimeInvalid); else av1_on_frame(vt_av1, source, kVTInvalidSessionErr, 0, NULL, kCMTimeInvalid, kCMTimeInvalid); return noErr; }
+    int second = atomic_load(&vt_double_loss);
+    if (second && atomic_load(&vt_initial_failed) &&
+        ((second == 1 && (flags & kVTDecodeFrame_DoNotOutputFrame)) || (second == 2 && !flags))) {
+        atomic_store(&vt_double_loss, 0); VTDecompressionSessionInvalidate(session);
+    }
+    if (atomic_exchange(&vt_callback_error, 0)) {
+        if (vt_callback_avc) on_frame(vt_callback_avc, source, kVTInvalidSessionErr, 0, NULL, kCMTimeInvalid, kCMTimeInvalid);
+        else av1_on_frame(vt_callback_av1, source, kVTInvalidSessionErr, 0, NULL, kCMTimeInvalid, kCMTimeInvalid);
+        return noErr;
+    }
+    OSStatus status = VTDecompressionSessionDecodeFrame(session, sample, flags, source, info);
+    if (status == kVTInvalidSessionErr) atomic_store(&vt_initial_failed, 1);
+    return status;
 }
-static OSStatus vt_create_fail; static int vt_creates;   // vt_create_fail: the next session creation returns it (then 0 again)
-static OSStatus vt_create(CFAllocatorRef al, CMVideoFormatDescriptionRef fd, CFDictionaryRef spec, CFDictionaryRef attrs, const VTDecompressionOutputCallbackRecord *cb, VTDecompressionSessionRef *vs) {
+static OSStatus vt_test_create(CFAllocatorRef allocator, CMVideoFormatDescriptionRef format, CFDictionaryRef specification, CFDictionaryRef attributes,
+                                const VTDecompressionOutputCallbackRecord *callback, VTDecompressionSessionRef *session) {
     vt_creates++;
     OSStatus f = vt_create_fail; vt_create_fail = 0;
-    if (f) { *vs = NULL; return f; }
-    return VTDecompressionSessionCreate(al, fd, spec, attrs, cb, vs);
+    if (f) { *session = NULL; return f; }
+    if (atomic_exchange(&vt_refuse_create, 0)) {
+        *session = NULL; dm_movie_active(0); atomic_store(&vt_refused, 1);
+        return kVTVideoDecoderNotAvailableNowErr;
+    }
+    return VTDecompressionSessionCreate(allocator, format, specification, attributes, callback, session);
 }
 static char g_err[8192];   // what one call logged
 #define LOGGED(stmt) do { fflush(stderr); int s_ = dup(2); FILE *t_ = tmpfile(); assert(s_ >= 0 && t_); dup2(fileno(t_), 2); stmt; fflush(stderr); dup2(s_, 2); close(s_); \
                           rewind(t_); size_t k_ = fread(g_err, 1, sizeof g_err - 1, t_); g_err[k_] = 0; fclose(t_); } while (0)
+static int reds(void) { int n = 0; for (const char *p = g_err; (p = strstr(p, "[RED]")); p++) n++; return n; }   // red lines in what one call logged
 
 uint64_t now_ns(void) { return 1; }
 static uint64_t test_guest;   // the guest clock (hle_os.c guest_ns: frozen while the app is in the background), which the pacing's movie clock runs on
@@ -157,20 +188,21 @@ static void pace_print(const char *what, const pace_res *r) {
            what, r->frames, r->shown, r->max_jump - 1, r->starved, r->mono, r->eos_last, r->fps60, r->bg_skips, r->gap_jump);
 }
 
-// A VideoToolbox session iOS invalidated in the background (hle_movie_avc.c, hle_movie_av1.c; Ocarina of Time's opening movie after the notification panel): with movie_vt_restart the
-// session is dropped and a new one starts at the next key frame. The units before it reach no decoder and show the last picture again at their own times; one plain line says
-// so, no red one. Off, as before
+// A VideoToolbox session iOS invalidated in the background (hle_movie_avc.c, hle_movie_av1.c; Ocarina of Time's opening movie after the notification panel), when no replay can
+// rebuild it (hle_movie_vt.h; these cases empty the replay history first, as when no key frame came since the session began): with movie_vt_restart the session is dropped and a
+// new one starts at the next key frame. The units before it reach no decoder and show the last picture again at their own times; one plain line says so, no red one. Off, as before.
+// An error found at a key frame itself is replayed (the history holds that key frame alone)
 static const uint8_t h264_p[] = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x10};   // a non-IDR slice header alone: it must never reach a decoder (vt_fail fails it before)
 static const uint8_t av1_inter[] = {0x12, 0x00, 0x32, 0x02, 0x30, 0x00};   // temporal delimiter, then a frame OBU whose header starts show_existing_frame 0, frame_type 1 (inter)
 static int red_y(const uint8_t *y, size_t stride, int w, int h) { for (int r = 0; r < h; r++) for (int x = 0; x < w; x++) if (abs(y[(size_t)r * stride + x] - 81) > 4) return 0; return 1; }
 static void vt_restart_avc(void) {
     static uint8_t nv12[64 * 64 * 3 / 2]; int64_t pts; int r, calls;
     setenv("DM_MOVIE_RESTART", "1", 1);
-    mavc *a = mavc_new(); vt_avc = a;
+    mavc *a = mavc_new(NULL); vt_avc = a;
     assert(!mavc_decode(a, h264, sizeof h264, 0) && a->vs && mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && red_y(nv12, 64, 64, 64));
     // Pictures before the IDR show the last picture taken again, at their own times (STILL(t): the red frame at t, and nothing else queued)
     #define STILL(t) (mavc_queued(a) == 1 && mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && pts == (t) && red_y(nv12, 64, 64, 64))
-    vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 1000));   // the session died while the app was away: a non-IDR packet finds it
+    movie_vt_clear(&a->history); vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 1000));   // the session died while the app was away: a non-IDR packet finds it
     assert(!r && !a->vs && a->restart && a->restarts == 1 && STILL(1000));
     assert(strstr(g_err, "[movie] AVC: VideoToolbox's session was invalidated") && strstr(g_err, "at the next IDR picture") && !strstr(g_err, "[RED]"));
     calls = vt_calls; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 2000));   // skipped until the IDR: no decoder, the still picture, nothing logged
@@ -178,23 +210,23 @@ static void vt_restart_avc(void) {
     assert(!mavc_decode(a, h264_p, sizeof h264_p, 1500) && !mavc_queued(a));   // a picture whose time is before one shown (a B picture): none, the times stay in order
     assert(!mavc_decode(a, h264, sizeof h264, 3000) && a->vs && !a->restart && vt_calls == calls + 1);   // the IDR: a new session from the parameter sets
     assert(mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && pts == 3000 && red_y(nv12, 64, 64, 64));
-    vt_fail = 1; LOGGED(r = mavc_decode(a, h264, sizeof h264, 4000));   // found at an IDR: a new session decodes that same picture
-    assert(!r && a->vs && !a->restart && a->restarts == 2 && strstr(g_err, "at this IDR picture") && !strstr(g_err, "[RED]"));
+    vt_fail = 1; LOGGED(r = mavc_decode(a, h264, sizeof h264, 4000));   // found at an IDR: replayed, a new session decodes that same picture, no restart
+    assert(!r && a->vs && !a->restart && a->restarts == 1 && !strstr(g_err, "invalidated") && !strstr(g_err, "[RED]"));
     assert(mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && pts == 4000 && red_y(nv12, 64, 64, 64));
-    vt_fail = 2; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 5000));   // the error in the callback, the decode returning noErr
-    assert(!r && !a->vs && a->restart && !a->lost && a->restarts == 3 && !strstr(g_err, "[RED]") && STILL(5000));
+    movie_vt_clear(&a->history); vt_fail = 2; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 5000));   // the error in the callback, the decode returning noErr
+    assert(!r && !a->vs && a->restart && a->restarts == 2 && !strstr(g_err, "[RED]") && STILL(5000));
     assert(!mavc_decode(a, h264, sizeof h264, 6000) && a->vs && mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && pts == 6000);
     // iOS refuses the new session (the app still inactive, kVTVideoDecoderNotAvailableNowErr): still waiting for an IDR, so the P pictures after it reach no session that lacks their reference
-    vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 7000)); assert(!r && !a->vs && a->restart && a->restarts == 4 && STILL(7000));
+    movie_vt_clear(&a->history); vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 7000)); assert(!r && !a->vs && a->restart && a->restarts == 3 && STILL(7000));
     vt_create_fail = kVTVideoDecoderNotAvailableNowErr; calls = vt_creates; LOGGED(r = mavc_decode(a, h264, sizeof h264, 8000));
     assert(!r && vt_creates == calls + 1 && !a->vs && a->restart && STILL(8000) && strstr(g_err, "not available yet") && !strstr(g_err, "[RED]"));
     calls = vt_calls; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 9000)); assert(!r && vt_calls == calls && !a->vs && a->restart && STILL(9000) && !g_err[0]);
     assert(!mavc_decode(a, h264, sizeof h264, 10000) && a->vs && !a->restart && mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && pts == 10000 && red_y(nv12, 64, 64, 64));
-    vt_fail = 1; vt_create_fail = kVTVideoDecoderNotAvailableNowErr; LOGGED(r = mavc_decode(a, h264, sizeof h264, 11000));   // found at an IDR, and the new session refused: the next IDR
-    assert(!r && !a->vs && a->restart && a->restarts == 5 && !strstr(g_err, "[RED]") && STILL(11000));
-    LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 12000)); assert(!r && !a->vs && a->restart && STILL(12000));
-    assert(!mavc_decode(a, h264, sizeof h264, 13000) && a->vs && !a->restart && mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && pts == 13000);
-    vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 14000)); assert(a->restart && STILL(14000));   // any other refusal: the old red line, and still the next IDR
+    // Found at an IDR, and the replay's new session refused while the app is active: the restart at this IDR, whose own new session decodes it
+    vt_fail = 1; vt_create_fail = kVTVideoDecoderNotAvailableNowErr; LOGGED(r = mavc_decode(a, h264, sizeof h264, 11000));
+    assert(!r && a->vs && !a->restart && a->restarts == 4 && strstr(g_err, "at this IDR picture") && !strstr(g_err, "[RED]"));
+    assert(mavc_take(a, 0, nv12, 64, 64, &pts) == 1 && pts == 11000 && red_y(nv12, 64, 64, 64));
+    movie_vt_clear(&a->history); vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 14000)); assert(a->restart && STILL(14000));   // any other refusal: the old red line, and still the next IDR
     vt_create_fail = kVTVideoDecoderMalfunctionErr; LOGGED(r = mavc_decode(a, h264, sizeof h264, 15000));
     assert(r == -1 && !a->vs && a->restart && strstr(g_err, "[RED] movie: VideoToolbox cannot create an AVC decode session") && STILL(15000));
     LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 16000)); assert(!r && !a->vs && a->restart && STILL(16000));
@@ -204,12 +236,12 @@ static void vt_restart_avc(void) {
     mavc_free(a);
     // Off (DM_MOVIE_RESTART=0, or a profile without movie_restart): as before, the packet fails with a red line and the session is kept
     setenv("DM_MOVIE_RESTART", "0", 1);
-    a = mavc_new(); vt_avc = a;
+    a = mavc_new(NULL); vt_avc = a;
     assert(!mavc_decode(a, h264, sizeof h264, 0) && mavc_take(a, 0, nv12, 64, 64, &pts) == 1);
-    vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 1000));
+    movie_vt_clear(&a->history); vt_fail = 1; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 1000));
     assert(r == -1 && a->vs && !a->restart && !a->restarts && !a->last && !mavc_queued(a) && strstr(g_err, "[RED] movie: AVC decode submission failed (-12903"));
     vt_fail = 2; LOGGED(r = mavc_decode(a, h264_p, sizeof h264_p, 2000));
-    assert(!r && a->vs && !a->lost && !a->restart);   // the callback's error is the old red one (already logged once for this decoder)
+    assert(r == -1 && a->vs && !a->restart);   // the callback's error fails the submission too (movie_vt_submit returns it), its red line already logged once for this decoder
     mavc_free(a); vt_avc = NULL;
     unsetenv("DM_MOVIE_RESTART"); assert(movie_vt_restart() == DM_GAME_MOVIE_RESTART);   // without the variable: the profile's movie_restart
     setenv("DM_MOVIE_RESTART", "1", 1); assert(movie_vt_restart()); setenv("DM_MOVIE_RESTART", "0", 1); assert(!movie_vt_restart()); unsetenv("DM_MOVIE_RESTART");
@@ -230,7 +262,7 @@ static int av1_gap_play(int gap, int *stills) {
         test_guest += 16666667;
         for (int k = 0; k < 8 && sent < n; k++) {
             int key = sent == 0 || sent >= gap; uint64_t id;
-            if (sent == 1) vt_fail = 1;
+            if (sent == 1) { vt_fail = 1; movie_vt_clear(&cv_of(da)->av1->history); }   // the fallback: no replay history
             Result x = h_cv_av1submit(&id, da, key ? av1 : av1_inter, key ? sizeof av1 : sizeof av1_inter, PACE_ITV(sent), sent == n - 1);
             if (x == CV_BUSY) break;
             assert(!x); sent++;
@@ -251,27 +283,28 @@ static void vt_restart_av1(void) {
     assert(av1_key(av1, sizeof av1) && !av1_key(av1_inter, sizeof av1_inter) && !av1_key(seq_inter, 19) && !av1_key(av1, 2));
     if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) { puts("AV1 session restart: skipped, this Mac has no hardware AV1 decoder"); return; }
     setenv("DM_MOVIE_RESTART", "1", 1); setenv("DM_AV1_DAV1D", "0", 1);
-    mav1 *a = mav1_new(); vt_av1 = a; mav1_picture pic; int r, calls;
+    mav1 *a = mav1_new(NULL); vt_av1 = a; mav1_picture pic; int r, calls;
     assert(mav1_decode(a, av1, sizeof av1, &pic) == 1 && red_y(pic.y, pic.ystride, 64, 64));
     // Units before the key frame show the last picture again (STILL: the red frame), for their own times
     #define STILL (r == 1 && red_y(pic.y, pic.ystride, 64, 64))
-    vt_fail = 1; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic));
+    movie_vt_clear(&a->history); vt_fail = 1; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic));
     assert(STILL && !a->vs && a->restart && a->restarts == 1 && !a->soft);
     assert(strstr(g_err, "[movie] AV1: VideoToolbox's session was invalidated") && strstr(g_err, "at the next key frame") && !strstr(g_err, "[RED]"));
     calls = vt_calls; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic)); assert(STILL && vt_calls == calls && !g_err[0]);
     LOGGED(r = mav1_decode(a, seq_inter, 19, &pic)); assert(STILL && vt_calls == calls && !a->vs && a->restart && !g_err[0]);   // a sequence header alone does not start it
     assert(mav1_decode(a, av1, sizeof av1, &pic) == 1 && a->vs && !a->restart && red_y(pic.y, pic.ystride, 64, 64));
-    vt_fail = 1; LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic));   // found at a key frame: a new session decodes it
-    assert(r == 1 && a->vs && !a->restart && a->restarts == 2 && strstr(g_err, "at this key frame") && !strstr(g_err, "[RED]") && red_y(pic.y, pic.ystride, 64, 64));
-    vt_fail = 2; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic));   // the error in the callback
-    assert(STILL && !a->vs && a->restart && !a->lost && a->restarts == 3 && !strstr(g_err, "[RED]"));
+    vt_fail = 1; LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic));   // found at a key frame: replayed, a new session decodes it, no restart
+    assert(r == 1 && a->vs && !a->restart && a->restarts == 1 && !strstr(g_err, "invalidated") && !strstr(g_err, "[RED]") && red_y(pic.y, pic.ystride, 64, 64));
+    movie_vt_clear(&a->history); vt_fail = 2; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic));   // the error in the callback
+    assert(STILL && !a->vs && a->restart && a->restarts == 2 && !strstr(g_err, "[RED]"));
     // iOS refuses the new session (the app still inactive, kVTVideoDecoderNotAvailableNowErr): still waiting for a key frame on VideoToolbox, not dav1d for the rest of the movie
     vt_create_fail = kVTVideoDecoderNotAvailableNowErr; calls = vt_creates; LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic));
     assert(STILL && vt_creates == calls + 1 && !a->vs && a->restart && !a->soft && strstr(g_err, "not available yet") && !strstr(g_err, "[RED]"));
     calls = vt_calls; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic)); assert(STILL && vt_calls == calls && !a->vs && a->restart && !g_err[0]);
     assert(mav1_decode(a, av1, sizeof av1, &pic) == 1 && a->vs && !a->restart && !a->soft && red_y(pic.y, pic.ystride, 64, 64));
-    vt_fail = 1; vt_create_fail = kVTVideoDecoderNotAvailableNowErr; LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic));   // found at a key frame, and the new session refused
-    assert(STILL && !a->vs && a->restart && !a->soft && a->restarts == 4 && !strstr(g_err, "[RED]"));
+    // Found at a key frame, and the replay's new session refused while the app is active: the restart at this key frame, whose own new session decodes it
+    vt_fail = 1; vt_create_fail = kVTVideoDecoderNotAvailableNowErr; LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic));
+    assert(r == 1 && a->vs && !a->restart && !a->soft && a->restarts == 3 && strstr(g_err, "at this key frame") && !strstr(g_err, "[RED]") && red_y(pic.y, pic.ystride, 64, 64));
     assert(mav1_decode(a, av1, sizeof av1, &pic) == 1 && a->vs && !a->restart && !a->soft);
     #undef STILL
     mav1_reset(a); assert(!a->restart && !a->last);   // a new stream (Stop / Flush) starts as before, with no picture to show again
@@ -280,7 +313,7 @@ static void vt_restart_av1(void) {
     _Alignas(16) static uint8_t da[0x400]; memset(da, 0, sizeof da); uint64_t id;
     assert(!h_cv_av1tm(da, NULL, 0, 0x10000, 64, 64, 1, 3, 2, 2) && cv_of(da)); vt_av1 = cv_of(da)->av1;
     assert(!h_cv_av1submit(&id, da, av1, sizeof av1, 0, false) && cv_of(da)->nheld == 1);
-    vt_fail = 1; LOGGED(assert(!h_cv_av1submit(&id, da, av1_inter, sizeof av1_inter, 16666667, false))); assert(cv_of(da)->nheld == 2 && cv_of(da)->held_ts[1] == 16666667 && !strstr(g_err, "[RED]"));
+    movie_vt_clear(&cv_of(da)->av1->history); vt_fail = 1; LOGGED(assert(!h_cv_av1submit(&id, da, av1_inter, sizeof av1_inter, 16666667, false))); assert(cv_of(da)->nheld == 2 && cv_of(da)->held_ts[1] == 16666667 && !strstr(g_err, "[RED]"));
     assert(!h_cv_av1submit(&id, da, av1_inter, sizeof av1_inter, 33333333, false) && cv_of(da)->nheld == 3 && cv_of(da)->held_ts[2] == 33333333);
     assert(!h_cv_av1submit(&id, da, av1, sizeof av1, 50000000, false) && cv_of(da)->nheld == 4 && cv_of(da)->held_ts[3] == 50000000);
     assert(!h_cv_av1fin(da)); vt_av1 = NULL;
@@ -291,15 +324,263 @@ static void vt_restart_av1(void) {
     assert(at >= 60 && at <= 66 && stills >= 50 && !strstr(g_err, "[RED]"));
     // Off: as before
     setenv("DM_MOVIE_RESTART", "0", 1);
-    a = mav1_new(); vt_av1 = a;
+    a = mav1_new(NULL); vt_av1 = a;
     assert(mav1_decode(a, av1, sizeof av1, &pic) == 1);
-    vt_fail = 1; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic));
+    movie_vt_clear(&a->history); vt_fail = 1; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic));
     assert(r == -1 && a->vs && !a->restart && !a->restarts && !a->last && strstr(g_err, "[RED] movie: AV1 decode submission failed (-12903"));
+    mav1_free(a); vt_av1 = NULL;
+    // A replay whose new session VideoToolbox refuses: one red line, with that refusal (the iOS build without dav1d too, where av1_open only keeps the reason for no_decoder)
+    a = mav1_new(NULL); vt_av1 = a;
+    assert(mav1_decode(a, av1, sizeof av1, &pic) == 1 && a->history.key);
+    vt_fail = 1; vt_create_fail = kVTVideoDecoderMalfunctionErr; LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic));
+    assert(r == -1 && !a->soft && reds() == 1 && strstr(g_err, "[RED] movie: VideoToolbox cannot create an AV1 session (-12911)"));
     mav1_free(a); vt_av1 = NULL;
     unsetenv("DM_MOVIE_RESTART"); unsetenv("DM_AV1_DAV1D");
 }
 
+// Real VideoToolbox sessions invalidated between packets, as can happen while
+// iOS takes the app out of focus. The decoder must still return every picture.
+static void vt_session_lifecycle(void) {
+    mavc *c = mavc_new(NULL); uint8_t nv12[64 * 64 * 3 / 2]; int64_t pts;
+    int avc_pictures = 0, av1_pictures = 3;
+    for (int i = 0; i < 3; i++) {
+        if (i == 1) { assert(c->vs); VTDecompressionSessionInvalidate(c->vs); }
+        mavc_decode(c, h264, sizeof h264, i * 1000);
+        while (mavc_take(c, 1, nv12, 64, 64, &pts)) avc_pictures++;
+    }
+    mavc_free(c);
+    if (VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
+        mav1 *a = mav1_new(NULL); mav1_picture pic; av1_pictures = 0;
+        for (int i = 0; i < 3; i++) {
+            if (i == 1) { assert(a->vs && !a->soft); VTDecompressionSessionInvalidate(a->vs); }
+            if (mav1_decode(a, av1, sizeof av1, &pic) == 1) av1_pictures++;
+        }
+        mav1_free(a);
+    } else puts("VideoToolbox lifecycle: hardware AV1 unavailable; AV1 case skipped");
+    printf("invalidated VideoToolbox sessions: H.264 %d/3 pictures, AV1 %d/3 pictures\n", avc_pictures, av1_pictures);
+    fflush(stdout);
+    assert(avc_pictures == 3 && av1_pictures == 3);
+}
+static uint64_t vt_hash(const uint8_t *p, size_t stride, int width, int height) {
+    uint64_t hash = 0;
+    for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) hash = hash * 31 + p[(size_t)y * stride + x];
+    return hash;
+}
+static void vt_reference_recovery(void) {
+    uint64_t expected_avc[36], expected_av1[36];
+    for (int loss = -1; loss < 14; loss++) {
+        mavc *c = mavc_new(NULL); uint8_t nv12[64 * 64 * 3 / 2]; int64_t pts; int got = 0;
+        // Three loops without Flush, with PTS restarting at zero. Reordering
+        // can leave pictures from the preceding loop queued at an invalidation.
+        for (int loop = 0; loop < 3; loop++) {
+            for (int i = 0; i < 12; i++) {
+                if ((loss < 12 ? loss : 7) == i && c->vs) {
+                    atomic_store(&vt_initial_failed, 0); atomic_store(&vt_double_loss, loss < 12 ? 0 : loss - 11);
+                    VTDecompressionSessionInvalidate(c->vs);
+                }
+                assert(!mavc_decode(c, vt_avc_data + vt_avc_packets[i].offset, (int)vt_avc_packets[i].size, vt_avc_packets[i].pts * 33333));
+                while (mavc_take(c, 0, nv12, 64, 64, &pts)) {
+                    assert(got < 36 && pts == (got % 12) * 33333);
+                    uint64_t hash = vt_hash(nv12, 64, 64, 96);
+                    if (loss < 0) expected_avc[got] = hash; else assert(expected_avc[got] == hash);
+                    got++;
+                }
+            }
+        }
+        while (mavc_take(c, 1, nv12, 64, 64, &pts)) {
+            assert(got < 36 && pts == (got % 12) * 33333);
+            uint64_t hash = vt_hash(nv12, 64, 64, 96);
+            if (loss < 0) expected_avc[got] = hash; else assert(expected_avc[got] == hash);
+            got++;
+        }
+        assert(got == 36); mavc_drop(c); assert(!c->history.count); mavc_free(c);
+        if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) continue;
+        mav1 *a = mav1_new(NULL); mav1_picture pic; got = 0;
+        for (int loop = 0; loop < 3; loop++) for (int i = 0; i < 12; i++) {
+            if ((loss < 12 ? loss : 7) == i && a->vs) {
+                atomic_store(&vt_initial_failed, 0); atomic_store(&vt_double_loss, loss < 12 ? 0 : loss - 11);
+                VTDecompressionSessionInvalidate(a->vs);
+            }
+            assert(mav1_decode(a, vt_av1_data + vt_av1_packets[i].offset, vt_av1_packets[i].size, &pic) == 1);   // NX 18's AV1 pictures carry no time: one a unit, in order
+            uint64_t hash = vt_hash(pic.y, pic.ystride, pic.w, pic.h) ^ vt_hash(pic.uv, pic.uvstride, pic.w, pic.h / 2);
+            if (loss < 0) expected_av1[got] = hash; else assert(expected_av1[got] == hash);
+            got++;
+        }
+        assert(got == 36 && !a->soft); mav1_reset(a); assert(!a->history.count); mav1_free(a);
+    }
+    puts("VideoToolbox reference recovery: all 36 original pictures and timestamps across three loops, loss at each packet and again during replay/resubmission");
+}
+static void vt_avc_mmco_zero_pts(void) {
+    uint64_t expected[12];
+    for (int zero_pts = 0; zero_pts < 2; zero_pts++) {
+        mavc *c = mavc_new(NULL); uint8_t nv12[64 * 64 * 3 / 2]; int64_t pts; int got = 0, prev_y = -1;
+        for (int i = 0; i < 12; i++) {
+            int64_t in_pts = zero_pts ? 0 : (int64_t)vt_avc_mmco_packets[i].pts * 33333;
+            assert(!mavc_decode(c, vt_avc_mmco_data + vt_avc_mmco_packets[i].offset, (int)vt_avc_mmco_packets[i].size, in_pts));
+            assert(c->ordered && c->dpb_tracked);
+            while (mavc_take(c, 0, nv12, 64, 64, &pts)) {
+                assert(got < 12 && pts == (zero_pts ? 0 : (int64_t)got * 33333));
+                assert((int)nv12[0] > prev_y); prev_y = nv12[0];
+                uint64_t hash = vt_hash(nv12, 64, 64, 96);
+                if (!zero_pts) expected[got] = hash; else assert(expected[got] == hash);
+                got++;
+            }
+        }
+        while (mavc_take(c, 1, nv12, 64, 64, &pts)) {
+            assert(got < 12 && pts == (zero_pts ? 0 : (int64_t)got * 33333));
+            assert((int)nv12[0] > prev_y); prev_y = nv12[0];
+            uint64_t hash = vt_hash(nv12, 64, 64, 96);
+            if (!zero_pts) expected[got] = hash; else assert(expected[got] == hash);
+            got++;
+        }
+        assert(got == 12); mavc_free(c);
+    }
+    puts("VideoToolbox H.264 b-pyramid strict (MMCO 1) with zero PTS: all 12 pictures in presentation order");
+}
+static void vt_av1_random_access(void) {
+    mav1 a = {0}; size_t n = 0; const uint8_t *seq = find_seq(av1, sizeof av1, &n);
+    assert(seq && n <= sizeof a.seq); memcpy(a.seq, seq, n); a.nseq = n;
+    const uint8_t shown[] = {0x32, 1, 0x10}, hidden[] = {0x32, 1, 0}, inter[] = {0x32, 1, 0x30}, existing[] = {0x32, 1, 0x80};
+    assert(av1_shown_key(&a, shown, sizeof shown));
+    assert(!av1_shown_key(&a, hidden, sizeof hidden));   // a hidden key frame may refresh only selected reference slots
+    assert(!av1_shown_key(&a, inter, sizeof inter) && !av1_shown_key(&a, existing, sizeof existing));
+    assert(!av1_shown_key(&a, seq, n));   // a sequence header alone is no picture
+    a.seq[2] |= 8;   // reduced_still_picture_header implies a shown key frame
+    assert(av1_shown_key(&a, hidden, sizeof hidden));
+}
+// NX 18 decodes an nn::codec packet inside its submission (no worker thread), so a submission whose replay waits for the app to become active waits on the submitting thread,
+// holding the decoder's lock; Flush / Stop (cv_dec_reset) and Finalize cancel the wait before they take the lock
+typedef struct { uint8_t *dec; const uint8_t *p; size_t n; int64_t ts; Result r; } vt_sub;
+static void *vt_submit_thread(void *arg) { vt_sub *s = arg; uint64_t id; s->r = cv_dec_submit(&id, s->dec, s->p, s->n, s->ts, false); return NULL; }
+static void vt_worker_lifecycle(void) {
+    for (int codec = CV_H264; codec <= CV_AV1; codec++) {
+        if (codec == CV_AV1 && !VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) continue;
+        for (int action = 0; action < 4; action++) {
+            _Alignas(16) uint8_t dec[0x400] = {0}; uint64_t id;
+            const uint8_t *packet = codec == CV_H264 ? h264 : av1;
+            size_t size = codec == CV_H264 ? sizeof h264 : sizeof av1;
+            assert(!cv_dec_init(dec, codec, 64, 64, 1, 3, NULL, 0));
+            cv_dec *d = cv_of(dec); vt_callback_avc = d->avc; vt_callback_av1 = d->av1;
+            assert(!cv_dec_submit(&id, dec, packet, size, 1000, false));
+            assert(d->nheld == 1 && d->held_ts[0] == 1000);
+            atomic_store(&vt_callback_error, 1);
+            atomic_store(&vt_refused, 0); atomic_store(&vt_refuse_create, 1);
+            vt_sub sub = {dec, packet, size, 2000, -1}; pthread_t th;
+            assert(!pthread_create(&th, NULL, vt_submit_thread, &sub));
+            alarm(5);   // a lifecycle cancellation deadlock is a test failure
+            while (!atomic_load(&vt_refused)) usleep(200);
+            usleep(2000); assert(sub.r == -1);   // still waiting for the app to become active
+            if (action == 3) { assert(!cv_dec_fin(dec)); pthread_join(th, NULL); assert(!sub.r); }   // Finalize must finish while still inactive
+            else {
+                if (action) {   // Flush or Stop cancels the interrupted packet, then a new stream can start
+                    assert(!cv_dec_reset(dec)); pthread_join(th, NULL); assert(!sub.r && !d->nheld);
+                    dm_movie_active(1);
+                    assert(!cv_dec_submit(&id, dec, packet, size, 3000, false));
+                } else { dm_movie_active(1); pthread_join(th, NULL); assert(!sub.r); }
+                assert(d->nheld == (action ? 1 : 2));
+                assert(d->held_ts[action ? 0 : 1] == (action ? 3000 : 2000));
+                assert(!cv_dec_fin(dec));
+            }
+            dm_movie_active(1); alarm(0);
+            vt_callback_avc = NULL; vt_callback_av1 = NULL;
+        }
+    }
+    puts("VideoToolbox submissions: callback invalidation, inactive session refusal, resume, Flush, Stop and Finalize");
+}
+// VP9 through nn::codec on VideoToolbox and on libvpx (hle_movie_vp9.c, DM_VP9_LIBVPX=1): the same NV12 pictures, times and end of stream, read back as a player does
+// (movie_vp9_data.h's 96x64 stream: superframes, a second key frame). Pacing off, so every picture is handed out. → pictures read
+#define VP9_NV12 (96 * 64 * 3 / 2)
+static int vp9_codec_play(int libvpx, uint8_t (*out)[VP9_NV12], int64_t *times, int *eos_at) {
+    if (libvpx) setenv("DM_VP9_LIBVPX", "1", 1); else unsetenv("DM_VP9_LIBVPX");
+    setenv("DM_CODEC_PACE", "0", 1);
+    _Alignas(16) static uint8_t pd[0x400], pp[2][0x40], pm[2][96 * 64 * 4]; memset(pd, 0, sizeof pd);
+    cv_pref pf = h_cv_pref(96, 64, 3, 0); uint64_t sz, al; assert(!h_cv_poolsize(&sz, &al, &pf, 1));
+    for (int i = 0; i < 2; i++) assert(!h_cv_pool(pp[i], pm[i], sz, &pf, 1, 0));
+    assert(!h_cv_vp9init2(pd, 0x10000, 96, 64, 1, 1, 3, NULL, 0));
+    uint32_t idx = 0; cv_sync sy; uint16_t w, h, cw, ch; int64_t ts; bool eos; int have = 0, got = 0; *eos_at = -1;
+    for (uint32_t i = 0; i < 2; i++) assert(!h_cv_vp9reg(pd, i, pp[i], 0));
+    for (int i = 0; i < 2; i++) { assert(!h_cv_vp9acq(&idx, &sy, pd)); h_cv_vp9rel(pd, idx, sy); }
+    int n = (int)(sizeof vp9_main_len / sizeof vp9_main_len[0]); size_t off = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t id; assert(!h_cv_vp9submit(&id, pd, vp9_main + off, vp9_main_len[i], (int64_t)i * 33333333, i == n - 1)); off += vp9_main_len[i];
+        for (;;) {
+            if (!have) { if (h_cv_vp9acq(&idx, &sy, pd)) break; have = 1; }
+            if (!h_gs_trywait(&sy)) break;
+            assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, pd, idx) && w == 96 && h == 64 && got < 40);
+            uint8_t *nv = out[got];
+            assert(!h_cv_nv12(pp[idx], 0, 0, 0, 96, 64, nv, 96, 96 * 64, nv + 96 * 64, 96, 96 * 32));
+            times[got] = ts; if (eos) *eos_at = got;
+            got++; h_cv_vp9rel(pd, idx, sy); have = 0;
+        }
+    }
+    assert(!h_cv_vp9fin(pd));
+    for (int i = 0; i < 2; i++) h_cv_poolfin(pp[i]);
+    unsetenv("DM_CODEC_PACE"); unsetenv("DM_VP9_LIBVPX");
+    return got;
+}
+static void vt_vp9_codec(void) {
+    static uint8_t a[40][VP9_NV12], b[40][VP9_NV12]; int64_t ta[40], tb[40]; int ea, eb;
+    int na = vp9_codec_play(1, a, ta, &ea), nb = vp9_codec_play(0, b, tb, &eb);
+    assert(na == 36 && nb == na && ea == na - 1 && eb == ea && !memcmp(ta, tb, sizeof ta[0] * (size_t)na) && !memcmp(a, b, sizeof a[0] * (size_t)na));
+    printf("VP9 through nn::codec: %d pictures to the end of stream, %s and libvpx the same\n", na, mvpx_vp9_hardware() ? "VideoToolbox" : "libvpx (no hardware VP9 decoder)");
+}
+#ifdef DM_NO_DAV1D
+// The iOS build, without dav1d (t_codec_video_nodav1d is built with DM_NO_DAV1D and without libdav1d.a, as the iOS app): a device without the hardware decoder, or a stream
+// VideoToolbox refuses, gives one red line naming the stream and no picture for any unit, and through nn::codec the end of the stream still comes, so the movie ends and the
+// game goes on; DM_AV1_DAV1D=1 says dav1d is not in this build and VideoToolbox decodes
+static void av1_without_dav1d(void) {
+    mav1_picture pic; int r; mav1 *a;
+    vt_no_hw = 1;   // no hardware decoder
+    a = mav1_new(NULL); assert(a->soft && strstr(mav1_backend(a), "no decoder"));
+    LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic));
+    assert(r == -1 && reds() == 1 && strstr(g_err, "[RED] movie: no decoder for the 64x64 AV1 stream (profile 0, level ") && strstr(g_err, "this device has no hardware AV1 decoder, and this build has no dav1d"));
+    LOGGED(r = mav1_decode(a, av1_inter, sizeof av1_inter, &pic)); assert(r == -1 && !g_err[0]);   // one line for the stream
+    LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic)); assert(r == -1 && !g_err[0]);
+    mav1_reset(a); LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic)); assert(r == -1 && reds() == 1);   // a new stream: its own line
+    mav1_free(a);
+    {   // through nn::codec: no pictures, and the end of the stream as a buffer of its own
+        _Alignas(16) static uint8_t da[0x400], pp[3][0x40], pm[3][64 * 64 * 4];
+        cv_pref pf = h_cv_pref(64, 64, 3, 0); uint64_t sz, al, id; assert(!h_cv_poolsize(&sz, &al, &pf, 1));
+        for (int i = 0; i < 3; i++) assert(!h_cv_pool(pp[i], pm[i], sz, &pf, 1, 0));
+        LOGGED(assert(!h_cv_av1tm(da, NULL, 0, 0x10000, 64, 64, 1, 3, 2, 2))); assert(strstr(g_err, "(no decoder: no AV1 hardware, and no dav1d in this build on the host)"));
+        uint32_t idx = 0; cv_sync sy; uint16_t w, h, cw, ch; int64_t ts; bool eos;
+        for (uint32_t i = 0; i < 3; i++) assert(!h_cv_av1reg(da, i, pp[i], 0));
+        for (int i = 0; i < 3; i++) { assert(!h_cv_av1acq(&idx, &sy, da)); h_cv_av1rel(da, idx, sy); }
+        LOGGED(assert(!h_cv_av1submit(&id, da, av1, sizeof av1, 0, false))); assert(reds() == 1 && cv_of(da)->nheld == 0 && !cv_of(da)->eos_pending);
+        LOGGED(assert(!h_cv_av1submit(&id, da, av1_inter, sizeof av1_inter, 16666667, false))); assert(!reds() && cv_of(da)->nheld == 0);
+        LOGGED(assert(!h_cv_av1submit(&id, da, av1_inter, sizeof av1_inter, 33333333, true))); assert(!reds() && strstr(g_err, "end of stream after 0 pictures"));
+        assert(!h_cv_av1acq(&idx, &sy, da) && h_gs_trywait(&sy));
+        assert(!h_cv_av1props(&w, &h, &cw, &ch, &ts, &eos, da, idx) && eos && !w && !h);
+        h_cv_av1rel(da, idx, sy);
+        assert(!h_cv_av1fin(da));
+        for (int i = 0; i < 3; i++) h_cv_poolfin(pp[i]);
+    }
+    vt_no_hw = 0;
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) { puts("AV1 without dav1d: VideoToolbox checks skipped, this Mac has no hardware AV1 decoder"); return; }
+    setenv("DM_AV1_DAV1D", "1", 1);   // nothing to pick: VideoToolbox decodes, and one line says so
+    LOGGED(a = mav1_new(NULL)); assert(!a->soft && !strcmp(mav1_backend(a), "VideoToolbox") && strstr(g_err, "DM_AV1_DAV1D=1 is ignored: dav1d is not in this build"));
+    assert(mav1_decode(a, av1, sizeof av1, &pic) == 1 && red_y(pic.y, pic.ystride, 64, 64));
+    mav1_free(a); unsetenv("DM_AV1_DAV1D");
+    // A stream VideoToolbox refuses: one red line with what it said, then nothing; a new stream tries VideoToolbox again
+    a = mav1_new(NULL); vt_create_fail = kVTVideoDecoderUnsupportedDataFormatErr;
+    LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic));
+    assert(r == -1 && a->soft && reds() == 1 && strstr(g_err, "no decoder for the 64x64 AV1 stream") && strstr(g_err, "VideoToolbox cannot create an AV1 session (-12910), and this build has no dav1d"));
+    LOGGED(r = mav1_decode(a, av1, sizeof av1, &pic)); assert(r == -1 && !g_err[0]);
+    mav1_reset(a); assert(!a->soft && mav1_decode(a, av1, sizeof av1, &pic) == 1 && red_y(pic.y, pic.ystride, 64, 64));
+    mav1_free(a);
+    puts("AV1 without dav1d: no hardware decoder and a refused stream give one red line and no picture, the end of the stream still comes; DM_AV1_DAV1D=1 is ignored");
+}
+#endif
 int main(void) {
+#ifdef DM_NO_DAV1D
+    av1_without_dav1d();
+#endif
+    vt_vp9_codec();
+    vt_session_lifecycle();
+    vt_reference_recovery();
+    vt_avc_mmco_zero_pts();
+    vt_av1_random_access();
+    vt_worker_lifecycle();
     _Alignas(16) static uint8_t dec[0x400], pool[3][0x40], spt[0x80], mem[16 * 16 * 4];
     uint64_t size, align, id; uint32_t idx; cv_sync sync; uint16_t w, h, cw, ch; int64_t ts; bool eos;
 
@@ -443,9 +724,13 @@ int main(void) {
         size_t seqn = 0; assert(find_seq(obu, (bit + 7) / 8, &seqn) == obu && seqn == (bit + 7) / 8);
         assert(!mav1_av1c(delimiter, sizeof delimiter, c, &aw, &ah) && !find_seq(delimiter, sizeof delimiter, &seqn));
         // The red frame on each backend this Mac has (VideoToolbox where the chip decodes AV1, and dav1d, which DM_AV1_DAV1D=1 picks), as NV12: Y 81, Cb 90, Cr 240 (BT.601, video range)
+#ifndef DM_NO_DAV1D
         for (int soft = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) ? 0 : 1; soft < 2; soft++) {
+#else
+        for (int soft = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) ? 0 : 1; soft < 1; soft++) {   // no dav1d in this build (t_codec_video_nodav1d, as iOS): VideoToolbox only
+#endif
             setenv("DM_AV1_DAV1D", soft ? "1" : "0", 1);
-            mav1 *a = mav1_new(); assert(!strcmp(mav1_backend(a), soft ? "dav1d" : "VideoToolbox"));
+            mav1 *a = mav1_new(NULL); assert(!strcmp(mav1_backend(a), soft ? "dav1d" : "VideoToolbox"));
             mav1_picture pic; assert(mav1_decode(a, av1, sizeof av1, &pic) == 1 && pic.w == 64 && pic.h == 64 && pic.matrix == 1 && !pic.full_range);   // no matrix in the stream: BT.601 at 64 lines
             for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) assert(abs(pic.y[(size_t)y * pic.ystride + x] - 81) <= 4);
             for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x += 2) { assert(abs(pic.uv[(size_t)y * pic.uvstride + x] - 90) <= 6); assert(abs(pic.uv[(size_t)y * pic.uvstride + x + 1] - 240) <= 6); }
@@ -572,9 +857,20 @@ int main(void) {
             assert(!h_cv_vp9acq(&idx, &sync, td[j])); h_cv_vp9rel(td[j], 0, sync);   // the second picture, handed out with 9 decoded: the signal is up
         }
         assert(dm_movie_fps() == 60 && g_cv_sig == 2);
+        // the movies' state for the first innocent-victim GPU error's line (dm_movie_state): the signal and both decoders; a busy decoder is not waited for
+        char st[1024]; dm_movie_state(st, sizeof st); printf("movie state: %s\n", st);
+        assert(strstr(st, "the last picture ") == st && strstr(st, "(interval 16666 us); VP9 decoder ") && strstr(st, "16x16: 2 pictures handed out, 2 of them in this movie, 7 decoded and waiting, its clock running"));
+        assert(strstr(strstr(st, "VP9 decoder") + 1, "VP9 decoder"));
+        pthread_mutex_lock(&cv_of(td[1])->mu); dm_movie_state(st, sizeof st); pthread_mutex_unlock(&cv_of(td[1])->mu);
+        assert(strstr(st, ": busy (decoding)"));
+        pthread_mutex_lock(&g_cv_mu); dm_movie_state(st, sizeof st); pthread_mutex_unlock(&g_cv_mu);
+        assert(strstr(st, "; the decoder table busy"));
+        char tiny[16]; dm_movie_state(tiny, sizeof tiny); assert(strlen(tiny) == sizeof tiny - 1);   // cut, not overrun
         assert(!h_cv_vp9fin(td[0]) && dm_movie_playing() && dm_movie_fps() == 60);   // the first one's end does not end the second one's movie
         assert(!h_cv_vp9fin(td[1]) && !dm_movie_playing() && !g_cv_sig);
         for (int j = 0; j < 2; j++) h_cv_poolfin(tp[j]);
+        dm_movie_state(st, sizeof st); printf("movie state: %s\n", st);
+        assert(strstr(st, "no movie picture since the last stop; no video decoder; the last stop or flush ") && strstr(st, "; the last image pool finalized 0.0"));
     }
     vt_restart_avc(); vt_restart_av1();
     puts("VideoToolbox session restart: an invalidated session is dropped, the units before the next key frame skipped, one plain line; off, the red line as before");

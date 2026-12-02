@@ -29,8 +29,21 @@ integrated into the base/update shader census, so DLC rendering is unvalidated.
   containing region cannot work. [patches.py](patches.py) changes that arena's
   bump increment, subtraction and capacity together, to 512 MB + 128 KB, and its
   containing region to 4 GB. All changes are gated by main build ID `82d187fe9ef9be921b8e1b1cddf7bd28`,
-  also reported for 2.2.0 below.
+  also reported for 2.2.0 below, and listed in `ALIAS_CUTS`.
   The SDK build takes the existing node-area and large-region alignment cuts.
+- **Resolved on Mac, compact layout exhaustion** ([GitHub issue #3149](https://github.com/seedds/nxnative/issues/3149),
+  [ALIAS_CUTS](../../../docs/reference/memory.md#cuts-that-only-fit-an-iphones-alias-region)):
+  with the 4 GB / 512 MB compact cuts applied on the Mac, the cutscene after the
+  first chapter's mid-scene battle returned null for a 0x217a0-byte allocation
+  (`sig=11 addr=0x8` at `main+0x43060` ← `main+0xbaa58c`); `DM_SVC=1` on M3 Max
+  measured about 4.23 GB of virtual address space used in that region (241–243 MB
+  first arena, 3,924 MB in subsequent windows, and a 64 MB top block). The Mac
+  loader now restores all six `ALIAS_CUTS` at load when the alias region is at
+  least 64 GB, keeping Monolith's 60 GB layout (clearing that cutscene on M3 Max);
+  iOS and smaller `DM_ALIAS_SIZE` runs keep the compact layout.
+  **Open:** the separate handheld-mode Zstd worker crash in issue #3149
+  (`pc=main+0x1266910 lr=main+0x1257cd4 addr=0x7174 x0=0`) still needs a rerun
+  with the restored 60 GB layout before associating it with the same cause.
 - A 40-second diagnostic run with the original arenas had 2,092.4 MB committed:
   about 203 MB in the first arena, about 1.8 GB in subsequent windows, and a 64 MB
   allocation near the end of the reservation. Original-layout opening battle
@@ -38,6 +51,22 @@ integrated into the base/update shader census, so DLC rendering is unvalidated.
   of capacity in the compact first arena; later-game peaks remain unvalidated.
 - Compact runs stayed at the title for over ten minutes without an allocator
   failure. This validates the title allocation pattern, not later gameplay peaks.
+- **A full heap, named** (`alloc_retry_lr` / `alloc_wait_lr` in [game.tsv](game.tsv),
+  `hle_thread.c` `alloc_retry_note`, `DM_ALLOC_RETRY_LOG`, on unless `0`): the physical
+  page commit `main+0x12435a0` (0x63c bytes), on an `AllocateMemoryPages` failure, frees
+  a 4 MB reserve, calls the out-of-memory callback and retries after `SleepThread(1 ms)`
+  at six calls (`main+0x1243794`, `+0x124381c`, `+0x12438a4`, `+0x12439d8`, `+0x1243a50`,
+  `+0x1243ac8`): with the compact first arena's 286 MB of headroom unvalidated later in
+  the game, the profile names their return addresses, and the host's SleepThread makes
+  them a red line at most once a second (`[RED] heap full: … it holds a … MB heap and …
+  MB in its alias region of the 3285 MB application pool …`). The new / delete entry
+  points (`main+0x1288xxx`..`0x128dxxx`, 25 sleeps) sleep 1 ms while the word at
+  `main+0x234d7c0` (or `+0x234d7c4`) is set: counted only, on the threads line
+  (`lock-word sleeps N`). Checked: all 31 calls are `bl SleepThread` by disassembly of
+  main.elf (radare2, 2026-11-29). NX18-X2.0 s1-ghidra-2026-11-29.md C4. Phone check: no
+  `heap full` line in a long session; the threads line's `lock-word sleeps` says how
+  often the allocator holds its callers
+  ([A full heap retried in silence](../../../docs/reference/memory.md#a-full-heap-retried-in-silence)).
 - `pad_layout full` supplies both sticks and the D-pad.
 
 ### Update 2.2.0 and address-space evidence
@@ -62,6 +91,14 @@ first battle, character/camera movement and Expansion Pass menus ran for
 1,173.6 seconds without an allocation failure (2,690 MB footprint, 2,734 MB peak).
 This extends the evidence for the original layout on Mac. Later-game peaks,
 iPad gameplay and DLC content beyond those menus remain unvalidated.
+
+## Battery Saver: handheld mode
+
+- **The change** (`game.tsv` `preset battery DM_OPMODE=0`; the owner's choice, NX18-X2.0 s1-ghidra-2026-11-29.md P1): **Battery Saver** sets the Console mode tile to **Handheld** (the one quick tile a profile's preset may move, `settings.py` `TILE_PRESETS`): the game's handheld resolution factor. **Balanced** and **Quality** keep **Docked**. The game had no Battery Saver chip before (always 30 fps, no frame-rate row); it has one now.
+- **Live:** the game takes the operation and performance mode notifications (`main+0x1283900`, cases 0x1e / 0x1f; the host pushes both, `hle_oe.c` `dm_set_opmode`), refreshes its docked flag (data `main+0x1b2590d`) every frame in `main+0xe98e94`, and when not docked its resolution update (`main+0xf54aac`) multiplies by the handheld factor (view +0x20c8 / +0x20cc); the present picks its other table (GOT `main+0x1b65938` / `main+0x1b65858`). A preset picked in the in-game menu should apply at once. The factor's value is not read yet, so the saving is not priced.
+- **Input:** Player 1 is the Handheld controller then (`hle_hid.c` `connected_id`, Npad id 0x20, style Handheld): a controller, the touch controls and the keyboard all feed it, as they feed No1 docked, and players 2-8 stay on No2-No8. Touches the controls do not take reach the game's touch screen in handheld mode, as on a Switch in your hands.
+- **Phone check (Battery Saver):** Colony 9 and a battle: Vitals' GPU and power lower than Balanced, the picture softer but the HUD, the battle menu and the text sharp; the controller drives the field, the camera and the battle arts; switching the preset in the in-game menu changes the picture within a frame or two.
+- **Off:** pick **Docked** on the Console mode tile (the presets read *Custom (from Battery Saver)*), or `DM_OPMODE=1` in `env.txt`, which fixes the tile so no preset moves it.
 
 ## Files and shaders
 
@@ -196,6 +233,7 @@ During a movie, Plus then a held X skips it. The diagnostic watchdog is off when
 
 ## Found on this game
 
+- [Screen UVs a pixel shader computes from the clip position](../../../docs/reference/shaders.md#screen-uvs-a-pixel-shader-computes-from-the-clip-position): S2Arm's `038af36eb178a2bf` (6 outputs) and `a93aa7a906dc4e2d` (5). Read through the new readable-tile rule, this game's chain `ae1dd68dc11c` library gives 2,213 more readable-tile versions with an NDC sample and 7,663 vertex shaders with a `screen_pos` output; not yet run or measured here.
 - [Same-pass feedback through a read-only image](../../../docs/reference/rendering.md#same-pass-feedback-read-through-a-snapshot): lighting shader `15816d836842bfb5` reads its R32Uint zone mask between barriers. Reading the previous frame’s mask made the Colony Sigma cutscene alternate in brightness. Resolved ([#1009](https://github.com/seedds/nxnative/issues/1009)): measured on an Apple M2 in Events Theater chapter 1's Colony Sigma battle, 8 of 10 bursts flipped brightness every frame before (sign-flip fraction 0.83–1.00), at most 0.28 of 11 after. The extra snapshots cost GPU time there: p50 50.4 → 53.0 ms, 18.3 → 17.2 fps. Open: if the shader loads the mask at its own pixel, a tile read (as sampled textures have) would avoid that cost; it needs the translator to record image loads' coordinates.
 - [Monolith ARH1, XBC1 and HCPS/SLCT shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers).
 - [Subgroup operations rewritten for a one-lane subgroup](../../../docs/reference/shaders.md#subgroup-operations-rewritten-for-a-one-lane-subgroup).
@@ -205,5 +243,13 @@ During a movie, Plus then a held X skips it. The diagnostic watchdog is off when
 - [Transform feedback captured by a vertex entry point](../../../docs/reference/rendering.md#transform-feedback-captured-by-a-vertex-entry-point): interleaved outputs and geometry capture.
 - [A host lock held across a same-core handoff](../../../docs/reference/threads.md#a-host-lock-held-across-a-same-core-handoff): contended native decoder waits must release a handoff.
 - [oe calls answered without an applet proxy](../../../docs/reference/services.md#oe-calls-answered-without-an-applet-proxy): enabling album-image notifications dereferenced the absent SelfController.
+- [Cuts that only fit an iPhone's alias region](../../../docs/reference/memory.md#cuts-that-only-fit-an-iphones-alias-region): the Mac loader restores the six allocator cuts at load when the alias region is at least 64 GB.
 - [The SDK's address-region node area](../../../docs/reference/memory.md#the-sdks-address-region-node-area) and [1 GB alignment of regions of 1 GB and more](../../../docs/reference/memory.md#1-gb-alignment-of-regions-of-1-gb-and-more).
 - [Block-compressed storage the CPU wrote before first use](../../../docs/reference/nvn-objects.md#block-compressed-storage-the-cpu-wrote-before-first-use): uncompressed 3D particle steering fields, taken from their storage too (GitHub issue #1011).
+
+Shader tables split again on 2026-11-19 from the owner's new dump (base v0, update v720896 2.2.1, DLC waves 1-4 with wave 4 at v131072, Future Redeemed): 35,014 shader map rows (7,958 new keys, all from `/aoc/4/bf3_dlc04.ard`, the base and update's 27,056 keys unchanged but renumbered, with upstream's first-copy selection) and 23,000 shader pairs (5,352 new). The DLC's shaders are now in the tables; its rendering has not been played yet.
+- [Which game function sets each pass's targets](../../../docs/reference/rendering.md#which-game-function-sets-each-passs-targets): the bind helpers (`main+0xe99cf0..+0xe9f5f0`) and the SetRenderTargets wrappers with their clear helpers (`main+0xea8e60..+0xeaa360`); `pass_lr_skip` names each pass past them (NX18-X2.0 s1-ghidra-2026-11-29.md E12). Mac check: one `DM_NVN_GPUPROF=every:600` run in Colony 9, `gpuprof.py --by site` shows owner sites, not `main+0xea8e…`. Not run yet.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 428 rows (0 `S`, 428 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 9,890 rows. Every row checks clean against this shader map; 177 of upstream's new rows are refused by that check and left out (`--drop-invalid`): 123 name keys this map lacks (other game versions) and 54 name `_bgv` geometry-path libraries, which the prewarm drops (`warm_map_stage`). 506 more have the key of a row the list already holds and are not repeated. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

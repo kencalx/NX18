@@ -7,7 +7,7 @@ Update 1.0.1 (v65536) over the base game, SDK 14.3.1. Unity 2021.3.15f1 IL2CPP w
 | Setting | Where | Why |
 |---|---|---|
 | `sys_resource 0x1000000` | [`game.tsv`](game.tsv) | the NPDM's 16 MB of system resource: virtual address memory |
-| 5 GB guest layout: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0x40000000` | `game.tsv` | [Cult of the Lamb](../01002E7016C46000/README.md#memory)'s layout, the same Unity family; the NSP script's heap check chose the 1 GB pool: the game sets no heap, and with the hardware pool the alias region reached +4.27 of 4.38 GB within its first seconds |
+| 5 GB guest layout: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `stdalloc_cap 0x40000000` | `game.tsv` | [Cult of the Lamb](../01002E7016C46000/README.md#memory)'s layout, the same Unity family; the NSP script's heap check chose the 1 GB pool: the game sets no heap, and with the hardware pool the alias region reached +4.27 of 4.38 GB within its first seconds |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 (log: `depth mode near=0`), so the pipeline bases made before it runs take the `main0_z` vertex entries |
 | `shader_groups /Data/=data` | `game.tsv` | everything with shaders is under `Data/`: the player's serialized files and the `StreamingAssets` bundles |
 
@@ -25,7 +25,7 @@ Update 1.0.1 (v65536) over the base game, SDK 14.3.1. Unity 2021.3.15f1 IL2CPP w
 
 - The merged RomFS has 1,934 files, 6.35 GB: 1,277 UnityFS bundles and 46 CRI USM movies (1.01 GB). The survey also reports an FMOD marker in `main`.
 - 82,032 shaders (40,983 vertex, 40,987 pixel, 56 compute, 6 geometry): 82,021 from `Data/` and the player's 11 GLSLC outputs in `main`. All built for the Mac with no failure. It takes about an hour and a half on an M6 on a busy Mac, the longest step of a first build.
-- `pso_manifest.tsv` has 380 lines (263 shaders, 117 render pipelines): the `pso_user.tsv` of two runs along the route below, not a separate `DM_PSO_RECORD` pass with prewarm off.
+- `pso_manifest.tsv` has 380 lines (263 shaders, 117 render pipelines): the `pso_user.tsv` of two runs along the route below, not a separate `DM_PSO_RECORD` pass with prewarm off. Grown on 2026-11-15 from the owner's iPhone 18 Pro Max session (about 4 minutes, build `431d5d18`, with its log): 444 more rows (246 S, 198 R), what that session built beyond the shipped list (it compiled 154 bases in play, 9.0 s on all threads, the longest such frame 142 ms). The list is now 824 rows (509 S, 315 R).
 
 ## Mac routes
 
@@ -39,11 +39,13 @@ Update 1.0.1 (v65536) over the base game, SDK 14.3.1. Unity 2021.3.15f1 IL2CPP w
 - Mushroom Way's battle ground and lower foliage were nearly black, Mario and the UI lit: the baked shadowmask is RGBA4, and its channels read reversed: [RGBA4 textures in Metal's channel order](../../../docs/reference/rendering.md#rgba4-textures-in-metals-channel-order). Checked from a copied save at Mushroom Way: a Goomba battle dark on the host before the fix, lit after it, with an attack played, windowless and muted.
 - The first NSP script run prebuilt its pipeline archive at the default depth mode: [Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree). The check boots now set the key.
 - Calls `nvnCommandBufferSetSubpixelPrecisionBias` and `nvnCommandBufferSetConservativeRasterDilate` repeatedly (thousands of times in six minutes) without turning conservative rasterization on, on the route tested: see [Conservative rasterization remains unimplemented](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented).
+- [The bundled pipeline archive opened at the first submission](../../../docs/reference/shaders.md#the-bundled-pipeline-archive-opened-at-the-first-submission): its 2.5 GB archive took 1.2 s to open at the first submission on an iPhone 18 Pro Max (2026-11-15); it now starts opening at the game's start, beside the rest of it. Not yet measured on the phone.
 
 ## Open
 
 - **Current (2026-11-05):** the translator deletes 20 bindless accesses in 4 shaders (4 pixel; texture2D 20), whose results read 0: `0918eb68f1a71924` `220a6f463d1b1588` `768ad53b637e9686` `8027369dadd26a36`. The cause is not traced, and whether a route reaches them is not known. [Losses a shader build reports](../../../docs/reference/shaders.md#losses-a-shader-build-reports).
 - Everything past the first battle's first attack: the rest of the game, party members, a save and its load. This was a short test on purpose.
 - Nobody has watched it in motion or listened to it: the checks are single frames and the log. Sound is checked only in the log (one AudioOut with 6 channels; a few underruns of 5 ms, under the load above). Input has gone only through `DM_CTL`, not a controller or the keyboard.
+- The profile was migrated (owner, 2026-12-02) from `app_pool 0x40000000` to the hardware pool (`app_pool 0xCD500000`) plus `stdalloc_cap 0x40000000` (1 GB StandardAllocator cap; [The heap check's 1 GB pool picked a game's low graphics](../../../docs/reference/memory.md#the-heap-checks-1-gb-pool-picked-a-games-low-graphics)), as upstream's 46a837120 did for the same Unity family. Run with it on the owner's iPhone 18 Pro Max (2026-12-02, build 82bac501e, Quality, docked, 9.5 min): StandardAllocator::Initialize asked for 3.14 GB and got the 1.00 GB cap, 59.9 fps on average (1 of 545 one-second ticks under 55), footprint 1.9 → 2.3 GB, no memory warning. Two red lines, nvnCommandBufferSetSubpixelPrecisionBias and SetConservativeRasterDilate called with 0 (unimplemented, nothing drawn differently seen).
 - iPhone and iPad runtime validation; no IPA has been built. Memory there is the first thing to watch.
 - The base game alone was not played or registered; packing it takes a derived profile.

@@ -61,6 +61,9 @@ namespace Ryujinx.Graphics.Shader.Translation
         // nxnative: TranslationFlags.MetalUniformBounds
         public bool UniformBounds { get; set; }
 
+        // nxnative: TranslationFlags.MetalBufferImageBias
+        public bool BufferImageBias { get; set; }
+
         public ResourceManager(ShaderStage stage, IGpuAccessor gpuAccessor, ResourceReservations reservations = null)
         {
             _gpuAccessor = gpuAccessor;
@@ -69,8 +72,9 @@ namespace Ryujinx.Graphics.Shader.Translation
             _stage = stage;
             _stagePrefix = GetShaderStagePrefix(stage);
 
-            // Constant buffer banks 0-17 (Maxwell's), 24: NVN2's push constants (c[24]), and 25: the uniform slots' sizes (Constants.NxUniformSizesBank)
-            _cbSlotToBindingMap = new SetBindingPair[Constants.NxUniformSizesBank + 1];
+            // Constant buffer banks 0-17 (Maxwell's), 24: NVN2's push constants (c[24]), 25: the uniform slots' sizes (Constants.NxUniformSizesBank), and 26: the
+            // buffer images' offsets (Constants.NxBufferImageBiasBank)
+            _cbSlotToBindingMap = new SetBindingPair[Constants.NxBufferImageBiasBank + 1];
             // Storage buffers the global-to-storage pass found: the stage's storage buffer table and, for compute, its uniform buffer address table (NVN 16 + 16 slots)
             _sbSlotToBindingMap = new SetBindingPair[32];
             _cbSlotToBindingMap.AsSpan().Fill(new(-1, -1));
@@ -162,10 +166,58 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
         }
 
-        // nxnative: the pool table entry a raw global memory helper chose last in this invocation (GlobalToStorage.TryGenerateRawStorageOp), one word for each helper, zero at the start
-        public int AddRawLastEntryMemory()
+        // nxnative: the pool table entry cached in private registers across a shader's raw global memory helpers (GlobalToStorage.TryGenerateRawStorageOp):
+        // {baseLo, baseHi, span, deltaLo, deltaHi} and, when the shader has any global write/atomic, the entry index for gmem_log.
+        // Zero-initialized: span == 0 sends the first access (and any 4 GiB-straddling entry) through dmsh_raw_find.
+        private int[] _rawCacheMemoryIds;
+        private int[] _rawCacheMemory2Ids;
+
+        // nxnative: the shader has more than one function and one of them a global store or atomic (TranslatorContext.Translate): every function's raw helpers keep the index, as
+        // the cache is the whole shader's. A function without a write that refilled only the other five words would leave a later write's hit logging the entry cached before
+        public bool RawCacheIndex { get; set; }
+
+        public int[] GetRawCacheMemory(bool withIndex)
         {
-            return Properties.AddLocalMemory(new MemoryDefinition($"gmem_last_{Properties.LocalMemories.Count}", AggregateType.U32, 1, zeroInit: true));
+            if (_rawCacheMemoryIds != null && withIndex && _rawCacheMemoryIds.Length < 6)
+            {
+                throw new InvalidOperationException("raw global memory: a function with a global write after one that made the register cache without the entry's index");
+            }
+
+            if (_rawCacheMemoryIds == null)
+            {
+                int count = withIndex ? 6 : 5;
+                _rawCacheMemoryIds = new int[count];
+                string[] names = ["gmem_lo", "gmem_hi", "gmem_span", "gmem_dlo", "gmem_dhi", "gmem_idx"];
+                for (int i = 0; i < count; i++)
+                {
+                    _rawCacheMemoryIds[i] = Properties.AddLocalMemory(new MemoryDefinition(names[i], AggregateType.U32, 1, zeroInit: true));
+                }
+            }
+
+            return _rawCacheMemoryIds;
+        }
+
+        // nxnative: second private register-cache slot for shaders with >= 2 raw global lookup sites (e.g. alternating index + struct buffers in a loop),
+        // preventing 1-entry thrashing without adding register pressure to single-site shaders.
+        public int[] GetRawCacheMemory2(bool withIndex)
+        {
+            if (_rawCacheMemory2Ids != null && withIndex && _rawCacheMemory2Ids.Length < 6)
+            {
+                throw new InvalidOperationException("raw global memory: a function with a global write after one that made the second register cache slot without the entry's index");
+            }
+
+            if (_rawCacheMemory2Ids == null)
+            {
+                int count = withIndex ? 6 : 5;
+                _rawCacheMemory2Ids = new int[count];
+                string[] names = ["gmem2_lo", "gmem2_hi", "gmem2_span", "gmem2_dlo", "gmem2_dhi", "gmem2_idx"];
+                for (int i = 0; i < count; i++)
+                {
+                    _rawCacheMemory2Ids[i] = Properties.AddLocalMemory(new MemoryDefinition(names[i], AggregateType.U32, 1, zeroInit: true));
+                }
+            }
+
+            return _rawCacheMemory2Ids;
         }
 
         // nxnative: words 1 to 3 of a raw vector load (GlobalToStorage.TryGenerateRawStorageOp), one for the shader: the helper writes them and the loads of those words read them
@@ -180,6 +232,25 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             return _rawVectorMemoryId;
+        }
+
+        // nxnative: 2-entry span outputs {h0lo, h0hi, h1lo, h1hi, split, r1} written by dmsh_raw_base for same-base coalesced raw loads (GlobalToStorage.GetRawBaseFunction);
+        // read immediately into SSA locals right after the inline call so Metal/LLVM keeps them in registers.
+        private int[] _rawBaseMemoryIds;
+
+        public int[] GetRawBaseMemory()
+        {
+            if (_rawBaseMemoryIds == null)
+            {
+                string[] names = ["gmem_h0lo", "gmem_h0hi", "gmem_h1lo", "gmem_h1hi", "gmem_split", "gmem_r1"];
+                _rawBaseMemoryIds = new int[names.Length];
+                for (int i = 0; i < names.Length; i++)
+                {
+                    _rawBaseMemoryIds[i] = Properties.AddLocalMemory(new MemoryDefinition(names[i], AggregateType.U32, 1));
+                }
+            }
+
+            return _rawBaseMemoryIds;
         }
 
         private int AddMemoryDefinition(string name, AggregateType type, int arrayLength = 1)
@@ -250,6 +321,130 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             return setAndBinding.Binding;
         }
+
+        // nxnative: each operation on a buffer image or a buffer texture, as the structured program meets it (TranslationFlags.MetalBufferImageBias). Each gets the
+        // next entries of the offset table at its first operation, one for a single binding and one per element for an array of buffer textures (an access reads the
+        // entry of the element it indexes), and the shader declares the table, as long as its entries, with the first of them (CodeGen/Spirv/Instructions.cs
+        // BiasBufferImageCoordinate). The index is the handle's: declarations of one handle in other formats are one texture at one offset, and the build finds a
+        // binding's index by its slot and handle (dmsh_reflect.py buffer_image_bias). An image handle and a texture handle name different descriptors, so each kind has
+        // its own. An array of images keeps its coordinates: the host binds an array of images as it is
+        private readonly Dictionary<(bool IsImage, int CbufSlot, int Handle), int> _bufferImageBiasByHandle = new();
+        private int _bufferBiasEntries;
+
+        public void NoteBufferResource(bool isImage, int setIndex, int binding)
+        {
+            SetBindingPair pair = new(setIndex, binding);
+            IReadOnlyDictionary<SetBindingPair, int> noted = isImage ? Properties.BufferImageBiases : Properties.BufferTextureBiases;
+
+            if (!BufferImageBias || noted.ContainsKey(pair) ||
+                !(isImage ? Properties.Images : Properties.Textures).TryGetValue(pair, out TextureDefinition definition) || definition.ArrayLength < 1 ||
+                (isImage && definition.ArrayLength != 1))
+            {
+                return;
+            }
+
+            (bool, int, int)? handle = null;
+
+            foreach ((TextureInfo info, TextureMeta meta) in isImage ? _usedImages : _usedTextures)
+            {
+                if (meta.Set == setIndex && meta.Binding == binding)
+                {
+                    handle = (isImage, info.CbufSlot, info.Handle);
+                    break;
+                }
+            }
+
+            // Only a game's texture or image, which the host binds by its handle: the translator's own buffer textures (the geometry topology table, trb_data) are views it
+            // makes at offset 0, and the build would find no binding to give their entries to
+            if (handle == null)
+            {
+                return;
+            }
+
+            if (!_bufferImageBiasByHandle.TryGetValue(handle.Value, out int index))
+            {
+                if (_bufferBiasEntries + definition.ArrayLength > Constants.NxBufferImageBiases)
+                {
+                    return;
+                }
+
+                index = _bufferBiasEntries;
+                _bufferBiasEntries += definition.ArrayLength;
+                _bufferImageBiasByHandle.Add(handle.Value, index);
+            }
+
+            if (isImage)
+            {
+                Properties.AddBufferImageBias(pair, index);
+            }
+            else
+            {
+                Properties.AddBufferTextureBias(pair, index);
+            }
+
+            Properties.BufferImageBiasBinding = GetBufferImageBiasBinding();
+        }
+
+        // nxnative: the offset table, bank Constants.NxBufferImageBiasBank: one u32 an entry, in uint4 data[], declared again as it grows
+        private int GetBufferImageBiasBinding()
+        {
+            int slot = Constants.NxBufferImageBiasBank;
+            SetBindingPair setAndBinding = _cbSlotToBindingMap[slot];
+
+            if (setAndBinding.Binding < 0)
+            {
+                setAndBinding = _gpuAccessor.CreateConstantBufferBinding(slot);
+                _cbSlotToBindingMap[slot] = setAndBinding;
+                SetUsedConstantBufferBinding(setAndBinding.Binding);
+            }
+
+            StructureType type = new(new[]
+            {
+                new StructureField(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "data", (_bufferBiasEntries + 3) / 4),
+            });
+
+            Properties.AddOrUpdateConstantBuffer(new(BufferLayout.Std140, setAndBinding.SetIndex, setAndBinding.Binding, $"{_stagePrefix}_c{slot.ToString(CultureInfo.InvariantCulture)}", type));
+
+            return setAndBinding.Binding;
+        }
+
+        // nxnative: GlobalToStorage lowers a compute uniform-address load to a storage binding. Its origin still identifies the uniform slot, including when the loaded word is a texture handle.
+        public bool TryGetComputeUniformSlot(int binding, out int uniformSlot)
+        {
+            uniformSlot = -1;
+            if (_stage != ShaderStage.Compute) return false;
+
+            foreach ((int slot, int key) in _sbSlotsReverse)
+            {
+                if (_sbSlotToBindingMap[slot].Binding != binding) continue;
+                (int cb, int offset) = UnpackSbCbInfo(key);
+                int address = offset * 4 - Constants.NxComputeUniformBase;
+                if (cb != 0 || address < 0 || address % Constants.NxComputeUniformStride != 0 || address / Constants.NxComputeUniformStride >= Constants.NxComputeUniformSlots) return false;
+                uniformSlot = address / Constants.NxComputeUniformStride;
+                return true;
+            }
+
+            return false;
+        }
+
+        // nxnative: the constant buffer word that holds the address of a storage buffer binding (the NVN descriptor the host reads it from), for raw pointer discovery
+        public bool TryGetStorageBufferDescriptor(int binding, out int sbCbSlot, out int sbCbOffset)
+        {
+            for (int slot = 0; slot < _sbSlotToBindingMap.Length; slot++)
+            {
+                if (_sbSlotToBindingMap[slot].Binding == binding && _sbSlotsReverse.TryGetValue(slot, out int key))
+                {
+                    (sbCbSlot, sbCbOffset) = UnpackSbCbInfo(key);
+                    return true;
+                }
+            }
+
+            sbCbSlot = sbCbOffset = 0;
+            return false;
+        }
+
+        // nxnative: the shader's raw pointer sources (GlobalToStorage.FindPointerSite), by (storage buffer cb slot, cb word, byte offset of the pointer word); the value is the site number
+        public readonly Dictionary<(int, int, int), int> PointerSites = new();
 
         public bool TryGetStorageBufferBinding(int sbCbSlot, int sbCbOffset, bool write, out int binding)
         {
@@ -698,15 +893,17 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public TextureDescriptor[] GetTextureDescriptors(bool includeArrays = true)
         {
-            return GetDescriptors(_usedTextures, includeArrays);
+            // nxnative: with each buffer texture's index in the offset table (NoteBufferResource)
+            return GetDescriptors(_usedTextures, includeArrays, meta => Properties.BufferTextureBiases.TryGetValue(new(meta.Set, meta.Binding), out int index) ? index : -1);
         }
 
         public TextureDescriptor[] GetImageDescriptors(bool includeArrays = true)
         {
-            return GetDescriptors(_usedImages, includeArrays);
+            // nxnative: with each buffer image's index in the offset table (NoteBufferResource)
+            return GetDescriptors(_usedImages, includeArrays, meta => Properties.BufferImageBiases.TryGetValue(new(meta.Set, meta.Binding), out int index) ? index : -1);
         }
 
-        private static TextureDescriptor[] GetDescriptors(IReadOnlyDictionary<TextureInfo, TextureMeta> usedResources, bool includeArrays)
+        private static TextureDescriptor[] GetDescriptors(IReadOnlyDictionary<TextureInfo, TextureMeta> usedResources, bool includeArrays, Func<TextureMeta, int> bufferBias = null)
         {
             List<TextureDescriptor> descriptors = new();
 
@@ -729,7 +926,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                     info.Handle,
                     info.ArrayLength,
                     info.Separate,
-                    meta.UsageFlags));
+                    meta.UsageFlags,
+                    bufferBias?.Invoke(meta) ?? -1));
             }
 
             if (hasAnyArray && includeArrays)
@@ -750,7 +948,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                         info.Handle,
                         info.ArrayLength,
                         info.Separate,
-                        meta.UsageFlags));
+                        meta.UsageFlags,
+                        bufferBias?.Invoke(meta) ?? -1));   // nxnative: an array of buffer textures' first entry in the offset table
                 }
             }
 

@@ -31,8 +31,9 @@
 #    (newly failing by the rule of dm/gfx/tools/shader_regressions.py, which the NSP script applies to one game's previous build; a new shader that fails is listed apart),
 #    the SHA-256 of the MSL (<key>_b.metal), of the reflection (<key>_b.json without its chain fields) and of the variant libraries (_bf, _bv, _bp, _bg*). A build is kept per chain version,
 #    shader package, profile inputs and compilers (<NSP folder>/<id>-work/regress/chain/<key>/; only the few used last stay, prune_chains), so a revision whose chain did not change costs nothing, and dmsh_build.py uses the build's own shader cache (DMSH_CAS), so MSL
-#    that did not change is not compiled again. Then the vertex / pixel interface of every pipeline base pso_offline.py would put into the pipeline archive (shader_pairs.tsv and
-#    pso_pairs.tsv): a pixel shader input [[user(locnN)]] the vertex shader does not write, or writes with another type, makes metal-tt refuse the whole archive (GitHub issue #283).
+#    that did not change is not compiled again. Then the vertex / pixel interface of the pipeline bases pso_offline.py would put into the pipeline archive: a pixel shader input
+#    [[user(locnN)]] the vertex shader does not write, or writes with another type, makes metal-tt refuse it (GitHub issue #283). For a base of the pairs of shader_pairs.tsv and
+#    pso_pairs.tsv, that stops the archive's build; for a layout base or stand-in of the prewarm list's R rows (pso_manifest.tsv), its group is compiled again in halves.
 # 2. Smoke (runtime): the game in the Mac host (window, no audio), from a copy of the route's save, with the route's buttons, under a watchdog: the frame it must reach, crash (exit status,
 #    the host's CRASH line, a DiagnosticReports file), hang (no frame for `hang` seconds once frames came; before stopping the host the harness asks for its state dump, DM_CTL
 #    "dump", into the log and samples every host thread into the run folder's hang_sample.txt), the prepare step's time, [RED] lines (numbers, addresses and paths normalized; a shader
@@ -41,7 +42,7 @@
 #    and starts the game on its archive; --quick runs the chain checks and a 60 s boot without the prebuild (DM_PSO_PREBUILD=0).
 #    A route, dm/games/<id>/smoke.tsv, key <TAB> value lines: save (a folder relative to the NSP folder, `run` = <id>_build/run/save, `new` = empty), keys (DM_KEYS), secs (full run),
 #    quick (quick run, default 60), reach (<frame>@<seconds>: the frame number the game must have presented by then), window (<start> <TAB> <length>: the frame-time window),
-#    shots (comma-separated seconds), hang (seconds without a frame, default 20), prebuild (on / off: the full mode's prebuild, default on for an NVN game), capture (the frame `capture` records).
+#    shots (comma-separated seconds of play, counted from the first frame the game presents: a cold start prepares pipelines for minutes before frame 1, and a shot timed from the process start would land elsewhere on a moving title screen — GitHub issue #3513. `secs` / `quick`, a `reach` deadline and a `window` count the same way; startup before frame 1 is bounded by `max(secs, --prebuild-limit)` for NVN so cold prepares are not cut short and wedged boots still time out, and the pipeline prepare is reported on its own as prepare_s), hang (seconds without a frame, default 20), prebuild (on / off: the full mode's prebuild, default on for an NVN game), capture (the frame `capture` records).
 # 4. Replay (`replay`, an NVN game with a capture; GPU, no game run): the game's current capture (DM_NVN_CAPTURE, made by `capture` from the route's `capture` frame with the wall clock,
 #    DM_PSO_HYBRID=0 and no prebuild) replayed --repeat times by each revision's dm/gfx/tests/nvn_replay, with that revision's shader libraries (DM_MSL_DIR, DM_NVN_SHMAP on the replayer's
 #    command line, so a capture made on another chain still replays while every program's bindings match). `capture` stores the frame's noise beside it in
@@ -58,11 +59,12 @@
 #       "chain": {"kind": "nvn", "baseline": BUILD, "candidate": BUILD, "newly_failing": [{"key", "status", "error"}], "added_failing": [same],
 #                 "newly_passing": [key],
 #                 "changed": {"msl", "reflection", "variants", "shaders", "keys": [key, at most 200]}, "added": n, "removed": n,
-#                 "interface": {"baseline": n, "candidate": n, "new": [PAIR], "known": [PAIR, at most 50]}},
+#                 "interface": {"baseline": n, "candidate": n, "new": [PAIR], "known": [PAIR, at most 50], "rows_checked": n, "halved_new": [ROWBASE], "halved_known": [ROWBASE, at most 50]}},
 #       "smoke": {"route": {...}, "baseline": [RUN], "candidate": [RUN], "diff": {"new_red": [{"text", "count"}], "missing_libs": [baseline, candidate median per run], "shots": {<s>: {"dhash_bits", "rgb_diff", "baseline_noise"}},
 #                 "fps_p50_change_pct", "frame_p99_change_pct", "peak_footprint_change_pct", "prepare_change_s", "prebuild_change_s"}}}}}
 #   BUILD = {"key", "chain", "inputs", "total", "ok", "failed", "secs" (the build's time, 0 when reused), "failed_by_status": {status: n}}
 #   PAIR = {"vs", "entry", "ps", "missing": [locnN], "type": ["locnN vs-type/ps-type"]}
+#   ROWBASE = PAIR with "base": "layout" or "stand-in" and "ps_entry" (the fragment entry the row's targets call for)
 #   RUN = {"exit": code or -signal or null (stopped by the harness), "crash": {"line", "type", "signal"} or null, "hang_at_s", "hang_sample" (file name or null), "hang_dump" (the log holds the host's state dump), "first_frame_s", "max_frame", "reached",
 #          "prepare_s", "prebuild": {"secs", "pairs", "built", "archived", "failed", "done", "hang"}, "fps", "frame_p50", "frame_p99", "frame_max", "dropped", "over_budget",
 #          "peak_footprint_mb", "red": {normalized text: count}, "shots": {<s>: {"dhash"}}, "secs", "modules", "host",
@@ -97,7 +99,8 @@ rfs = shader_lib.romfs
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
 GAMES = Path(os.environ.get('REGRESS_GAMES', ''))
 HOST_DIRS = ('dm/host', 'dm/gfx', 'dm/gfx/nvn', 'dm/gfx/nvn/include', 'dm/gfx/tex')   # as build_ipa_from_nsp.py: the host's sources and headers
-REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
+HOST_SWIFT_DIRS = ('dm/mac', 'dm/ios/Sources')   # as build_ipa_from_nsp.py: the in-game menu's Swift and bridging headers
+REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py', 'dm/tools/x18_rename.py')
 HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dotnet', 'metal', 'metal-tt', 'air-tt', 'applegpu-nt', 'dmsh_xlate', 'spirv-cross'}   # jobs that skew a measurement
 HEAVY_PY = r'(dmsh_build|shader_split|own_compilers|patch_nso)\.py'   # (the shared measuring rule)
 # Tolerances, from runs of one revision against itself (docs/development.md, The regression harness)
@@ -282,9 +285,15 @@ class Game:
             # a game the revision does not know (its profile is new in the candidate: a bring-up PR): the baseline's chain translates its shaders with the candidate's profile,
             # the same inputs, so the comparison is of the chains alone
             src = REPO / 'dm/games' / self.id
-        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED))[:16]   # validated.tsv records a result about the profile, it is not an input of it
+        # A derived profile (build_ipa_from_nsp.py derive_profile, shader_only) symlinks patches.py to the checkout's profile so patch_nso.py deduplicates it by realpath.
+        # Copying that link turns it into a regular file claiming the same builds twice (and leaks the checkout's cuts into other revisions); linking it to tree's patches.py
+        # inside a content-keyed profiles/<key> cache would leak the first tree's path into a second tree with identical patch bytes. Omit the symlink from the copy: patch_nso.py
+        # already loads tree.path/dm/games/<id>/patches.py directly and rewriter_key(tree) tracks it, while provisional profiles keep their own regular-file patches.py (upstream fc77e2555)
+        skip = {VALIDATED}
+        if self.derived and (src / 'patches.py').is_symlink(): skip.add('patches.py')
+        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in skip))[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
-        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED))
+        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*sorted(skip)))
         return dst
 
 
@@ -407,9 +416,16 @@ def prune_chains(g):
 
 
 def chain_cache(tree, g):
-    """The compile cache a chain build of this revision uses: the player's build's one file when there is one, which a cache from before it moves into first, else the work folder's. A revision from before
-    shader_cache.py wants a folder, regress/cas, kept as a tar between builds. Its chain key differs, as it covers dmsh_mtlcache.py, and its compiles are not shared"""
-    if not (tree.path / 'dm/tools/shader_cache.py').is_file(): return game_root(g) / 'cas'
+    """The compile cache a chain build of this revision uses. A revision with one file per chain (shader_cache.for_chain) gets the player's cache folder, where it writes its chain's own file over the
+    older generations (the player's next build drops the files of other chains; the work folder's when the player has none yet). Before that: the player's build's one file when there is one, which a
+    cache from before it moves into first, else the work folder's. A revision from before shader_cache.py wants a folder, regress/cas, kept as a tar between builds. Its chain key differs, as it
+    covers dmsh_mtlcache.py, and its compiles are not shared"""
+    sc = tree.path / 'dm/tools/shader_cache.py'
+    if not sc.is_file(): return game_root(g) / 'cas'
+    if 'def for_chain(' in sc.read_text(errors='replace'):
+        folder = g.build / 'shader/cache' if (g.build / 'shader/cache').is_dir() else game_root(g) / 'cas-gen'
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
     shared, own = g.build / 'shader/cache/cas.db', game_root(g) / 'cas.db'
     shader_cache.adopt(g.build / 'shader/cache/cas', shared, say)
     if shared.is_file(): return shared
@@ -450,16 +466,17 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
     env.update(XLATE=str(tools_dir / 'dmsh_xlate_bin/dmsh_xlate'), DMSH_CAS=str(cas))
     entry = tools_dir / ('own_compilers.py' if (tools_dir / 'own_compilers.py').is_file() else 'dmsh_build.py')
     lib = out / f'b-{v}'
+    tar = not (tree.path / 'dm/tools/shader_cache.py').is_file()   # a revision from before shader_cache.py: its cache folder is kept as a tar
     if not done:
         say(f'  {g.id}: chain {v} (inputs {inp}) of {tree.id}: translating the shaders ({jobs} workers) → {out}')
-        if cas.suffix != '.db': tree_tar.unpack(cas, say)
+        if tar: tree_tar.unpack(cas, say)
         rc, paused = run_heavy([sys.executable, entry, g.build / 'shader/pkg', out], log, tree.path, env, a, f'{g.id} shader build'); t0 += paused
         if rc or not (shader_lib.view(lib) / '_b_build.json').is_file():   # a folder (an older revision's dmsh_build.py) or the image a newer one writes
             raise HarnessError(f'{g.id}: dmsh_build.py of {tree.id} failed (exit {rc}); last lines of {log}:\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=8)))
         prof = out / 'profile'; prof.mkdir(exist_ok=True)   # the tables the host reads beside the shader map, as this build made them
         for src in g.profile_dir(tree).glob('*.tsv'): shutil.copyfile(src, prof / src.name)
         (out / 'built.ok').write_text(f'{tree.id}\n')
-        if cas.suffix != '.db': tree_tar.pack(cas, say)
+        if tar: tree_tar.pack(cas, say)
     say(f'  {g.id}: hashing the outputs of chain {v}')
     shaders = nvn_manifest(shader_lib.view(lib), jobs)
     st = collections.Counter(s['st'] for s in shaders.values())
@@ -545,39 +562,78 @@ def msl_io(src, entry, stage):
 
 
 def interface_check(tree, g, out):
-    """The shader pairs of shader_pairs.tsv and pso_pairs.tsv whose pixel shader reads a [[user(locnN)]] input that the vertex shader does not write, or writes with another type,
-    among the pipeline bases pso_offline.py would put into the archive (the tree's pso_offline.plan, run on those pairs only: it reads every library): metal-tt refuses such a
-    pipeline, and one refused pipeline fails the whole archive (GitHub issue #283). The entry points are pso_offline's: the reflection's entry (entry_z for a near = 0 game)"""
+    """The pipeline bases pso_offline.py would put into the archive whose pixel shader reads a [[user(locnN)]] input that the vertex shader does not write, or writes with another
+    type: metal-tt refuses such a pipeline (GitHub issue #283). The tree's own planner (pso_offline.py) decides which bases the archive holds, run on the suspects only (it reads
+    every library):
+    - bad: the bases of the pairs of shader_pairs.tsv and pso_pairs.tsv (plan). A refused group of pair bases stops the archive's build, so one is a failure;
+    - halved: the layout bases (plan_layout) and stand-ins (plan_standins) of the profile's prewarm list's R rows (pso_manifest.tsv), each {'base': 'layout' or 'stand-in', ...}.
+      metal-tt refusing one of their groups of 64 is not fatal: the group is compiled again in halves down to the base it refuses, about 2 x log2(64) = 12 more metal-tt runs for
+      each such base, which is then left to the device. plan_standins's own filter (user_locations, the AIR's location strings) sees no types, and plan_layout has none.
+    The vertex shader's outputs are read from <key>_b.metal whatever its library (_b, or the shadow-input _bv and pulling _bp variants, which change its inputs only and whose MSL
+    is not kept). The entry points are pso_offline's: the vertex reflection's entry (entry_z for a near = 0 game); for a pair, the pixel shader's entry; for an R row, the one its
+    targets call for (fragment_entry: entry_u, entry_m, entry_d), every one of them weighed for the suspects, the planner's choice for the result"""
     lib = chain_lib(out); chain = shader_lib.name_of(lib)[2:]
     prof = g.profile_dir(tree)
     pairs = [prof / 'shader_pairs.tsv', prof / 'pso_pairs.tsv' if (prof / 'pso_pairs.tsv').is_file() else g.build / 'shader/pso_pairs.tsv']
     po = tree.path / 'dm/gfx/tools/pso_offline.py'
     if not po.is_file(): return {'checked': 0, 'note': 'no pso_offline.py in this revision', 'bad': []}
     mod = load_module('pso_offline_' + tree.id.replace('-', '_'), po)
-    todo = mod.read_pairs(mod.pair_text([p for p in pairs if p.is_file()]))
+    todo = (mod.read_pairs_files([p for p in pairs if p.is_file()]) if hasattr(mod, 'read_pairs_files') else mod.read_pairs(mod.pair_text([p for p in pairs if p.is_file()])))   # a baseline tree before NXNative faf91a9df has no read_pairs_files
     zero = depth_zero(g, tree)
-    keys = {k for pr in todo for k in pr}
+    man, rows = prof / 'pso_manifest.tsv', []   # (R row, vertex key, pixel key) of the rows with both shaders; a revision before the layout bases reads none
+    if man.is_file() and all(hasattr(mod, f) for f in ('read_layouts', 'parse_render_key')):
+        for text in mod.read_layouts([str(man)]):
+            k = mod.parse_render_key(text)
+            if k and str(k.get('vs', '')).endswith('_b') and str(k.get('fs', '')).endswith('_b'): rows.append((text, k['vs'][:-2], k['fs'][:-2]))
+    keys = {k for pr in todo for k in pr} | {k for _, vk, fk in rows for k in (vk, fk)}
     def load(k):
         try: return k, json.loads((lib / f'{k}_b.json').read_bytes()), (lib / f'{k}_b.metal').read_text(errors='replace')
         except (OSError, ValueError): return k, None, None
     with cf.ThreadPoolExecutor(8) as ex: got = {k: (j, src) for k, j, src in ex.map(load, keys)}
     cache, suspects = {}, {}
     def io(k, entry, stage):
-        if (k, entry) not in cache: cache[k, entry] = msl_io(got[k][1], entry, stage) if got[k][1] else None
+        if (k, entry) not in cache: cache[k, entry] = msl_io(got[k][1], entry, stage) if k in got and got[k][1] else None
         return cache[k, entry]
-    checked = 0
-    for vk, fk in todo:
-        vj, fj = got[vk][0], got[fk][0]
-        if not vj or not fj or vj.get('chain') != chain or fj.get('chain') != chain: continue
-        ve = vj['entry_z'] if zero and vj.get('entry_z') else vj.get('entry'); fe = fj.get('entry') or 'main0'
-        vo, fi = io(vk, ve, 'vs'), io(fk, fe, 'ps'); checked += 1
-        if vo is None or fi is None: continue
+    def mismatch(vk, ve, fk, fe):   # (locations not written, 'locnN vertex type/pixel type'), or None: none, or not known
+        vo, fi = io(vk, ve, 'vs'), io(fk, fe, 'ps')
+        if vo is None or fi is None: return None
         miss = sorted((l for l in fi if l not in vo), key=lambda l: int(l[4:]))
         ty = [f'{l} {vo[l]}/{fi[l]}' for l in sorted(fi, key=lambda l: int(l[4:])) if l in vo and vo[l] != fi[l]]
-        if miss or ty: suspects[vk, fk] = {'vs': vk, 'entry': ve, 'ps': fk, 'missing': miss, 'type': ty}
+        return (miss, ty) if miss or ty else None
+    def refl(vk, fk):
+        vj, fj = got.get(vk, (None,))[0], got.get(fk, (None,))[0]
+        return (vj, fj) if vj and fj and vj.get('chain') == chain and fj.get('chain') == chain else None
+    def ventry(vj): return vj['entry_z'] if zero and vj.get('entry_z') else vj.get('entry')
+    checked = 0
+    for vk, fk in todo:
+        r = refl(vk, fk)
+        if not r: continue
+        ve = ventry(r[0]); fe = r[1].get('entry') or 'main0'; checked += 1
+        mm = mismatch(vk, ve, fk, fe)
+        if mm: suspects[vk, fk] = {'vs': vk, 'entry': ve, 'ps': fk, 'missing': mm[0], 'type': mm[1]}
     bases, _, _ = mod.plan(lib, chain, list(suspects), zero) if suspects else ([], [], {})
-    planned = {(vl[:16], fl[:16]) for vl, _, fl, _ in bases}
-    return {'checked': checked, 'bad': [x for pr, x in suspects.items() if pr in planned], 'not_in_archive': len(suspects) - len(planned & suspects.keys())}
+    planned = {(vl.rsplit('_', 1)[0], fl.rsplit('_', 1)[0]) for vl, _, fl, _ in bases}   # <key>_b / <key>_bp
+    res = {'checked': checked, 'bad': [x for pr, x in suspects.items() if pr in planned], 'not_in_archive': len(suspects) - len(planned & suspects.keys())}
+    # the R rows: a pair is a suspect when any fragment entry it may take reads what the vertex shader does not write as it reads it; the planners then say which bases of the
+    # suspects' rows the archive holds, and with which entry points
+    sus, rsus = {}, []
+    for text, vk, fk in rows:
+        if (vk, fk) not in sus:
+            r = refl(vk, fk)
+            ents = ({r[1].get(e) for e in ('entry', 'entry_u', 'entry_m', 'entry_d') if r[1].get(e)} or {'main0'}) if r else set()
+            sus[vk, fk] = bool(r) and any(mismatch(vk, ventry(r[0]), fk, fe) for fe in ents)
+        if sus[vk, fk]: rsus.append(text)
+    halved, seen = [], set()
+    for kind, fn in (('layout', 'plan_layout'), ('stand-in', 'plan_standins')):
+        if not rsus or not hasattr(mod, fn): continue
+        for b in getattr(mod, fn)(lib, chain, rsus, zero, bases)[0]:   # bases: a row's base that is a pair's is reported once, above
+            (vl, ve), (fl, fe) = b.vert, b.frag
+            vk, fk = vl.rsplit('_', 1)[0], fl.rsplit('_', 1)[0]
+            mm = mismatch(vk, ve, fk, fe) if fl.endswith('_b') else None
+            sig = (kind, vk, ve, fk, fe)
+            if mm and sig not in seen: seen.add(sig); halved.append({'base': kind, 'vs': vk, 'entry': ve, 'ps': fk, 'ps_entry': fe, 'missing': mm[0], 'type': mm[1]})
+    res['rows_checked'] = sum(1 for (vk, fk) in sus if refl(vk, fk)); res['halved'] = halved
+    return res
 
 
 def chain_diff(b, c):
@@ -598,11 +654,14 @@ def chain_diff(b, c):
            'added': len(cs.keys() - bs.keys()), 'removed': len(bs.keys() - cs.keys())}
     bi, ci = b.get('interface'), c.get('interface')
     if bi is not None or ci is not None:
-        sig = lambda x: (x['vs'], x['entry'], x['ps'])
+        sig = lambda x: (x.get('base', 'pair'), x['vs'], x['entry'], x['ps'], x.get('ps_entry'))
         old = {sig(x) for x in (bi or {}).get('bad', [])}
         cb = (ci or {}).get('bad', [])
         out['interface'] = {'baseline': len((bi or {}).get('bad', [])), 'candidate': len(cb), 'checked': (ci or {}).get('checked'),
                             'new': [x for x in cb if sig(x) not in old], 'known': [x for x in cb if sig(x) in old][:50]}
+        # the R rows' layout bases and stand-ins metal-tt will refuse: each costs its group's halving, not the archive (interface_check)
+        oh = {sig(x) for x in (bi or {}).get('halved', [])}; ch = (ci or {}).get('halved', [])
+        out['interface'].update(halved_new=[x for x in ch if sig(x) not in oh], halved_known=[x for x in ch if sig(x) in oh][:50], rows_checked=(ci or {}).get('rows_checked'))
     out['losses'] = loss_diff(bs, cs)
     return out
 
@@ -638,6 +697,7 @@ def build_summary(m):
 
 def host_for(tree, g, jobs):
     srcs = [p for d in HOST_DIRS for p in sorted((tree.path / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.h', '.S', '.inc')]
+    srcs += [p for d in HOST_SWIFT_DIRS if (tree.path / d).is_dir() for p in sorted((tree.path / d).iterdir()) if p.is_file() and p.suffix in ('.swift', '.h')]
     if (tree.path / 'dm/gfx/tools/host_msl.py').is_file():   # older baseline revisions compiled these sources at run time
         r = sh(['make', '-s', f'GAME={g.id}', 'host_msl'], cwd=tree.path / 'dm/host', env=g.env(tree))
         if r.returncode: raise HarnessError(f'{g.id}: host shader libraries of {tree.id} do not build:\n{r.stdout}{r.stderr}')
@@ -927,8 +987,9 @@ def save_digest(d):
 def smoke_context(g, art, route, a, hardware):
     """Reuse a baseline only for the same route, save bytes, build artifacts, machine and run settings. Old records without this context are recorded again."""
     env = {k: v for k, v in os.environ.items() if k.startswith(('DM_', 'DMSH_', 'XLATE_')) and not k.startswith('DM_SAVE_SYNC')}   # cloud saves are off in every run (run_env)
-    # Version 2 also records pipeline_status: older cached runs cannot establish whether the profile matched runtime depth.
-    return json.loads(json.dumps({'checks': 2, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
+    # Version 2 also records pipeline_status: older cached runs cannot establish whether the profile matched runtime depth. Version 3 counts route seconds (shots, reach, window, limit)
+    # from the first presented frame (upstream NXNative cb58c93e5, its issue #3513).
+    return json.loads(json.dumps({'checks': 3, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
                                  'profile': digest(sorted(art['profile'].glob('*.tsv'))), 'machine': hardware, 'tools': a.tools_fp, 'env': env, 'overrides': a.env,
                                  'no_hud': a.no_hud, 'runs': a.runs, 'prebuild_limit': a.prebuild_limit, 'prebuild_hang': a.prebuild_hang}))
 
@@ -973,8 +1034,9 @@ def smoke_run(g, tree, art, route, quick, outdir, a):
     env['DM_KEYS'] = route['keys']
     if not prebuild and g.kind == 'nvn': env['DM_PSO_PREBUILD'] = '0'
     shots = [t for t in route['shots'] if t < secs - 1]
+    start_limit = max(secs, getattr(a, 'prebuild_limit', 0) or 0) if g.kind == 'nvn' else secs
     r = run_watched([host, modules], env, outdir, outdir / 'log.txt', a, limit=secs, hang=route['hang'], kind=g.kind, what=f'{g.id} smoke', shots=shots,
-                    frames=outdir / 'frames.tsv' if g.kind == 'nvn' else None)
+                    frames=outdir / 'frames.tsv' if g.kind == 'nvn' else None, start_limit=start_limit)
     text = (outdir / 'log.txt').read_text(errors='replace')
     red, crash_line, prep, _ = read_log(text)
     if g.kind == 'nvn': res['pipeline'] = pipeline_status(text, g.get_depth_zero)
@@ -987,14 +1049,17 @@ def smoke_run(g, tree, art, route, quick, outdir, a):
         res['reached'] = (r['frame_at'](t) >= n) if t <= secs else None
     else: res['reached'] = r['max_frame'] > 0
     if g.kind == 'nvn' and (outdir / 'frames.tsv').is_file():
+        shift = r['first_frame_s'] or 0.0   # the frame log counts from the process start; a route counts play seconds (#3513)
         w0, wl = route['window'] or (secs / 2, secs / 2 - 2)
-        w1 = min(w0 + wl, secs - 1)
+        w0 += shift
+        w1 = min(w0 + wl, shift + secs - 1)
         if w1 > w0:
             s = bench.summary(*bench.frames(outdir / 'frames.tsv', w0, w1), w1 - w0, 1000.0 / 60)
-            res.update({k: s.get(k) for k in ('fps', 'frame_p50', 'frame_p99', 'frame_max', 'dropped', 'over_budget')}, window=[w0, w1])
+            res.update({k: s.get(k) for k in ('fps', 'frame_p50', 'frame_p99', 'frame_max', 'dropped', 'over_budget')}, window=[round(w0, 1), round(w1, 1)])
     elif r['presents']:
+        shift = r['first_frame_s'] or 0.0
         w0, wl = route['window'] or (secs / 2, secs / 2 - 2)
-        pts = [(t, n) for t, n in r['presents'] if w0 <= t <= w0 + wl]
+        pts = [(t, n) for t, n in r['presents'] if w0 + shift <= t <= w0 + shift + wl]
         if len(pts) >= 2: res['fps'] = round((pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]), 1)
     res['shots'] = {}
     for t in shots:
@@ -1015,8 +1080,8 @@ def hang_evidence(p, cwd):
     return out.name if r.returncode == 0 and out.is_file() else None
 
 
-def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames=None, until=None):
-    """Runs one host process under the watchdog, holding the measuring lock and keeping the display on; stops it after limit seconds, or once its log has a line matching until"""
+def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames=None, until=None, start_limit=None):
+    """Runs one host process under the watchdog, holding the measuring lock and keeping the display on; stops after limit seconds (play seconds from the first frame for games, with startup bounded by start_limit, default limit), or once its log has a line matching until"""
     check_disk(a.min_free_gb)
     busy = not wait_idle(a.wait_idle)
     take_lock(a.lock, what)
@@ -1027,16 +1092,23 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
         with open(log, 'w') as lf: p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         caf = subprocess.Popen(['caffeinate', '-d', '-i', '-w', str(p.pid)])
         todo = list(shots); last_fp = 0
+        start_cap = limit if start_limit is None else start_limit
         while p.poll() is None:
             el = time.monotonic() - t0
-            if el >= limit: break
+            # `limit` is play seconds for a game run: a cold pipeline prepare runs before frame 1 (reported as
+            # prepare_s) and must not eat the route or kill it before frame 1, while `start_cap` still bounds a
+            # wedged boot that never presents a frame (#3513). `prebuild` never presents frames and uses wall time.
+            if kind == 'prebuild':
+                if el >= limit: break
+            elif st['first'] is None:
+                if el >= start_cap: break
+            elif el - st['first'] >= limit:
+                break
             if until and log.is_file():
                 with open(log, errors='replace') as fh:
                     fh.seek(st['upos']); chunk = fh.read(); cut = chunk.rfind('\n') + 1; st['upos'] += len(chunk[:cut].encode())
                 m = re.search(until, chunk[:cut])
                 if m: st['until'] = m.group(0); break
-            while todo and el >= todo[0]:
-                with open(cwd / 'ctl', 'a') as c: c.write(f'shot {cwd}/shot_{todo.pop(0):g}s.png\n')
             new = False
             if frames is not None and frames.is_file():
                 with open(frames, errors='replace') as fh:
@@ -1056,6 +1128,13 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
             if new:
                 st['last_new'] = el; st['frame_t'].append((el, st['max_frame']))
                 if st['first'] is None and kind != 'prebuild': st['first'] = el
+            # A shot's seconds count from the frame the game presents first, not from the process: a cold start
+            # that prepares pipelines for minutes before frame 1 would otherwise land every shot on a different
+            # point of a moving title screen, and check would report a regression that is not one (#3513).
+            # A run that presents no frame at all gets no shots; it fails on the frame it did not reach anyway.
+            base = 0.0 if kind == 'prebuild' else st['first']
+            while base is not None and todo and el - base >= todo[0]:
+                with open(cwd / 'ctl', 'a') as c: c.write(f'shot {cwd}/shot_{todo.pop(0):g}s.png\n')
             if (st['first'] is not None or kind == 'prebuild') and st['last_new'] is not None and el - st['last_new'] > hang:
                 st['hang'] = round(st['last_new'], 1); break
             if el - last_fp >= 1:
@@ -1077,10 +1156,11 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
         if a.lock and bench.lock_holder(a.lock) == os.getpid(): a.lock.unlink(missing_ok=True)   # only a lock this process holds
     rc = None if stopped or p is None else p.returncode
     ft = st['frame_t']
+    t0f = st['first'] or 0.0   # play seconds, so a route's reach deadline is not charged for the cold start before frame 1
     def frame_at(t):
         best = -1
         for e, n in ft:
-            if e <= t: best = n
+            if e - t0f <= t: best = n
         return best
     return {'exit': rc, 'hang_at_s': st['hang'], 'first_frame_s': round(st['first'], 1) if st['first'] is not None else None, 'max_frame': st['max_frame'],
             'peak_mb': round(st['peak'] / 1048576) if st['peak'] else None, 'presents': st['presents'], 'frame_at': frame_at, 't0': t0w, 'wall': round(time.monotonic() - t0, 1), 'busy': busy,
@@ -1246,6 +1326,9 @@ def cmd_baseline(a):
             if m.get('interface', {}).get('bad'):
                 bad = m['interface']['bad']; gr['chain']['interface'] = {'baseline': len(bad), 'checked': m['interface']['checked'], 'known': bad[:50]}
                 gr['status'] = 'NEW-FAIL'; gr['reasons'].append(f'{len(bad)} pipeline bases whose pixel shader reads an output the vertex shader does not write (metal-tt refuses the archive)')
+            if m.get('interface', {}).get('halved'):
+                hv = m['interface']['halved']; gr['chain'].setdefault('interface', {'baseline': 0, 'checked': m['interface']['checked'], 'known': []})['halved_known'] = hv[:50]
+                gr['known'].append(f'{len(hv)} layout bases or stand-ins of the prewarm rows with a pixel input the vertex shader does not write as it reads it (metal-tt refuses each: its group is compiled in halves)')
             if route:
                 t1 = time.time()
                 runs = smoke_series(g, tree, art, route, a.quick, 'baseline', a, a.runs)
@@ -1295,6 +1378,8 @@ def cmd_check(a, smoke=True):
             itf = cd.get('interface')
             if itf and itf['new']: levels['NEW-FAIL'].append(f"{len(itf['new'])} new pipeline bases with a pixel input the vertex shader does not write (metal-tt refuses the archive)")
             if itf and itf['known']: gr['known'].append(f"{itf['candidate'] - len(itf['new'])} pipeline bases with a pixel input the vertex shader does not write (as in the baseline: GitHub issue #283)")
+            if itf and itf.get('halved_new'): levels['CHANGED'].append(f"{len(itf['halved_new'])} new layout bases or stand-ins of the prewarm rows with a pixel input the vertex shader does not write as it reads it (metal-tt refuses each: its group is compiled in halves, about 12 more metal-tt runs, and that base left to the device)")
+            if itf and itf.get('halved_known'): gr['known'].append(f"{len(itf['halved_known'])} layout bases or stand-ins of the prewarm rows with a pixel input the vertex shader does not write as it reads it (as in the baseline: their groups are compiled in halves)")
             if route:
                 t1 = time.time(); mode = 'quick' if a.quick else 'full'
                 bf = baseline_dir(base, g) / f'smoke-{mode}.json'
@@ -1561,9 +1646,14 @@ def cmd_impact(a):
     return 0
 
 
-def select(a, smoke):
-    games = find_games(a.games.split(',') if a.games else None)
+def local_games(want=None):   # every command that works on the games stops here when there is none: a mistyped --games-dir is not an empty list (upstream 42323eaf7)
+    games = find_games(want)
     if not games: raise HarnessError(f'no game with a Mac build under {GAMES}')
+    return games
+
+
+def select(a, smoke):
+    games = local_games(a.games.split(',') if a.games else None)
     say('games: ' + ', '.join(f"{g.id} ({g.name}, {g.kind}{', route' if g.route() else ''}{', the build profile' if g.derived else ''})" for g in games))
     return games
 
@@ -1626,7 +1716,10 @@ def report_md(rep):
         if ch.get('changed', {}).get('keys'): L.append('  - changed shaders: ' + ', '.join(f'`{k}`' for k in ch['changed']['keys'][:40]) + (' …' if ch['changed']['shaders'] > 40 else ''))
         itf = ch.get('interface') or {}
         for x in (itf.get('new', []) + itf.get('known', []))[:20]:
-            L.append(f"  - {'new' if x in itf.get('new', []) else 'known'} interface: vs `{x['vs']}` {x['entry']} → ps `{x['ps']}`: " + ', '.join(f'{l} not written' for l in x['missing']) + ', '.join(x['type']))
+            L.append(f"  - {'new' if x in itf.get('new', []) else 'known'} interface: vs `{x['vs']}` {x['entry']} → ps `{x['ps']}`: " + ', '.join([f'{l} not written' for l in x['missing']] + x['type']))
+        for x in (itf.get('halved_new', []) + itf.get('halved_known', []))[:20]:
+            L.append(f"  - {'new' if x in itf.get('halved_new', []) else 'known'} {x['base']} interface (its group compiled in halves): vs `{x['vs']}` {x['entry']} → ps `{x['ps']}` {x['ps_entry']}: "
+                     + ', '.join([f'{l} not written' for l in x['missing']] + x['type']))
         d = (g.get('smoke') or {}).get('diff') or {}
         for x in d.get('new_red', [])[:15]: L.append(f"  - new RED ×{x['count']}: `{x['text']}`")
         if d.get('shots'): L.append('  - screenshots (s: dHash bits / RGB diff / baseline noise): ' + ', '.join(f"{t}: {v['dhash_bits']}/{v['rgb_diff']}/{v['baseline_noise']}" for t, v in d['shots'].items()))
@@ -1658,7 +1751,7 @@ def validated_text(gid):   # the last green chain per mode, and whether it is th
 
 
 def cmd_list(a):
-    for g in find_games():
+    for g in local_games():
         r = g.route()
         bl = sorted(p.parent.name + '/' + p.stem for p in (game_root(g) / 'baselines').glob('*/smoke-*.json'))
         say(f'{g.id}  {g.name}  {g.kind}  build {g.ver}  route: {"yes" if r else "no (dm/games/" + g.id + "/smoke.tsv)"}  baselines: {", ".join(bl) or "none"}  green: {validated_text(g.id)}')

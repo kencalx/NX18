@@ -46,6 +46,10 @@ present_interval	display
 # to 51-54; on, without edge smoothing, 36-52 fps for most of the route's second half, GPU p50 17-24 ms against 16.7. It adds about 1.5-2 ms of GPU time in light areas and
 # 5-9 ms in busy rooms. The launcher's Ultrawide row says so (settings.tsv hint); it stays off by default, as for every game. See README.md, Ultrawide
 ultrawide_cost	fps
+# The game's own dynamic resolution acts at 60 fps (DM_LM3_DRS60, patches.py drs60, on by default; NX18-X2.0 s1-ghidra-2026-11-29.md P2): its controller's 30 fps budgets
+# (frame 34.0 ms, GPU 32.0 ms) become 17.0 / 16.0 while the frame limiter is at 60, so heavy rooms drop to its own floor (0.8333, 1600x900 docked) instead of dropping frames.
+# Balanced and Battery Saver (at 30 the game's budgets stay anyway); Quality keeps the full picture (the switch at 0, read again about once a second, so a change in game applies)
+preset	quality	DM_LM3_DRS60=0
 
 # ---- Input ----
 # Luigi moves with the left stick and aims with the right; the D-pad calls up the Virtual Boo: the iPhone pad starts in the 3D layout, which has both
@@ -56,3 +60,9 @@ shader_groups	/init.dict=init
 shader_note	Luigi's Mansion 3 shaders
 # the NVN depth mode the game sets (nvnDeviceSetDepthMode near = 0): the pipeline archive made offline holds the main0_z vertex entries (dm/gfx/tools/pso_offline.py)
 depth_mode	zero
+
+# ---- Diagnostics ----
+# The bind wrapper a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s1-ghidra-2026-11-29.md E12): one function,
+# main+0x7cd880 to its eh_frame end main+0x7ce864, sets targets, clears, viewports, scissors, barriers and SaveZCullData for every pass, and is the only reader of the SetRenderTargets
+# slot main+0x1cd5270 (its load at main+0x7cd910..). Checked on 79e5950f by disassembly (2026-11-29)
+pass_lr_skip	79e5950ffa85acf63e28c9aec051eac2:0x7cd880-0x7ce864

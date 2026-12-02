@@ -84,25 +84,29 @@ def load(name=None):
     return Game(d)
 
 
-def all_games():
-    out, seen = [], set()
+def all_games(skip=()):   # skip: profile folders left out (the NSP script's own provisional and derived profiles, which it never takes as registered ones)
+    out, seen, skip = [], set(), {Path(d).resolve() for d in skip}
     for root in search_dirs():
-        if not root.is_dir(): continue
+        if not root.is_dir() or root.resolve() in skip: continue
         for d in sorted(root.iterdir()):
             if (d / 'game.tsv').exists() and d.name not in seen: seen.add(d.name); out.append(Game(d))
     return out
 
 
-def by_title(tid):
-    return next((g for g in all_games() if g.title_id == tid), None)
+def by_title(tid, skip=()):
+    return next((g for g in all_games(skip) if g.title_id == tid), None)
 
 
-def by_build(main_id):   # the profile whose build rows register this main build ID (a release of the same build under another title ID: the NSP script's same_build)
-    return next((g for g in all_games() if any(b.get('main') == main_id for b in g.builds().values())), None)
+def by_build(main_id, skip=()):   # the profile whose build rows register this main build ID (a release of the same build under another title ID: the NSP script's same_build)
+    return next((g for g in all_games(skip) if any(b.get('main') == main_id for b in g.builds().values())), None)
 
 
-# agl's upscaler network (NDSR), by where the shader map found each key: the compute shaders of agl_ndsr.pck (Donkey Kong Bananza's 24 in its release library, Splatoon Raiders' 20 in its debug one)
-UPSCALER_SOURCE = re.compile(r'/agl_ndsr\.pck#')
+# The upscaler network (NDSR), by where the shader map found each key: the compute shaders of an NDSR pack (shader_split.py ndsr_shaders: a source ending in #NDSR@<offset>), whatever
+# ships it. The pack is a library several engines carry under their own names: agl's agl_ndsr.pck (Donkey Kong Bananza, Splatoon Raiders, Mario Kart World, Nintendo Switch Sports Resort)
+# and its siblings agl_ndsr_vr.pck and agl_ndsr_vr_light.pck (Ocarina of Time), Kirby Air Riders' and Fast Fusion's .ndsr files (the same 20 networks), Star Fox's nested in a VIPR container
+# (Splatoon Raiders' 20), and the pack inside nn::ndve's movie file. Being named only lets the host read a shader's colour from its code; one whose colour it does not know, or a dispatch
+# it cannot draw, runs as the game's (nvn_mtl.m up_mfx_color, up_mfx_encode)
+UPSCALER_SOURCE = re.compile(r'#NDSR@0x[0-9a-f]+$')
 
 
 def upscaler_keys(g):
@@ -117,6 +121,7 @@ def upscaler_keys(g):
 
 
 SHARPEN = ('off', 'low', 'medium', 'high')   # present_sharpen's values, in the order of DM_PRESENT_SHARPEN's levels 0 to 3 (nvn_upscale_pick.h sharp_parse)
+VI_BUFMAX = ('720', '1080', '1440', '2160')   # vi_bufmax's heights, in the order of the display buffer tiers 0 to 3 (hle_vi.c k_buf_max_res)
 
 
 def header(g):
@@ -155,6 +160,24 @@ def header_multi(progs):
     return '\n'.join(L + [''])
 
 
+# The game's own cvar overlay served from the profile (hle_fs.c game_cvar_mount; game_cvar.h): cvar_file names the RomFS file a game reads its console variables from at start (a JSON
+# object, Star Fox's /veclipse_build.cvar), and each cvar row <set> <name>=<value> one variable the host serves in it for that set: balanced (the default: DM_GAME_CVAR_SET unset or
+# empty), battery (DM_GAME_CVAR_SET=battery, the Battery Saver preset); off (Quality) serves none. A value is a JSON literal: true, false, a number, or a string without spaces
+CVAR_SETS = ('balanced', 'battery')
+CVAR_VALUE = r'true|false|-?\d+(\.\d+)?([eE][-+]?\d+)?|"[^"\\\s;]*"'
+def cvar_rows(g):
+    """(file, [(set, name, value)]) of the profile's cvar overlay: ('', []) without one"""
+    f, rows = g.get('cvar_file', ''), []
+    if f and not re.fullmatch(r'(/[\w.-]+)+', f): sys.exit(f'{g.id}: cvar_file must be a RomFS path (/<name>[/<name>...]): {f}')
+    for r in g.values('cvar'):
+        m = re.fullmatch(r'([a-z]+)\t([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)=(.+)', '\t'.join(r))
+        if not m or m[1] not in CVAR_SETS or not re.fullmatch(CVAR_VALUE, m[3]): sys.exit(f'{g.id}: cvar takes <{"|".join(CVAR_SETS)}> <name>=<true|false|number|"string">: {" ".join(r)}')
+        if any(s == m[1] and n == m[2] for s, n, _ in rows): sys.exit(f'{g.id}: cvar {m[1]} {m[2]} given twice')
+        rows.append((m[1], m[2], m[3]))
+    if rows and not f: sys.exit(f'{g.id}: cvar rows need cvar_file, the RomFS file they are served in')
+    return f, rows
+
+
 def header_one(g):
     """the host's game_profile.h: the profile constants the host uses, as macros"""
     q = lambda s: '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
@@ -162,10 +185,10 @@ def header_one(g):
     vers = ', '.join('{' + q(b['main']) + ', ' + q(b['display']) + '}' for b in g.builds().values() if 'main' in b)
     pi = g.get('present_interval', 'game')   # present interval: game = as the game sets it (as on the Switch), display = one frame per display tick
     if pi not in ('game', 'display'): sys.exit(f'{g.id}: present_interval must be game or display: {pi}')
-    pic = g.get('present_interval_choice', 'off')   # on: the launcher offers Frame rate 30 / 60 as DM_PRESENT_INTERVAL game / display (a game whose logic runs on its own clock, checked at both rates)
-    if pic not in ('on', 'off'): sys.exit(f'{g.id}: present_interval_choice must be on or off: {pic}')
-    if pic == 'on' and int(g.get('fps_target', '0') or 0): sys.exit(f'{g.id}: present_interval_choice and fps_target both make a Frame rate row: give the profile one of them')
-    if pic == 'on' and pi != 'game': sys.exit(f'{g.id}: present_interval_choice offers 30 / 60 itself (its row starts at 30, DM_PRESENT_INTERVAL game): leave present_interval at game')
+    pic = g.get('present_interval_choice', 'off')   # on: the launcher offers Frame rate 30 / 60 as DM_PRESENT_INTERVAL game / display (a game whose logic runs on its own clock, checked at both rates); on60: the same, starting at 60 (Balanced and Quality), Battery Saver at 30
+    if pic not in ('on', 'on60', 'off'): sys.exit(f'{g.id}: present_interval_choice must be on, on60 or off: {pic}')
+    if pic != 'off' and int(g.get('fps_target', '0') or 0): sys.exit(f'{g.id}: present_interval_choice and fps_target both make a Frame rate row: give the profile one of them')
+    if pic != 'off' and pi != 'game': sys.exit(f'{g.id}: present_interval_choice offers 30 / 60 itself (its row starts at 30, DM_PRESENT_INTERVAL game): leave present_interval at game')
     ft = g.get('fps_target', '0')   # frame rate cap of the rewriter's frame step (FRAME_STEP in the profile's patches.py: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0) or of the engine's own frame limit (hle_fpslock.c): 0 = the game's own step, 30 / 60
     if ft not in ('0', '30', '60'): sys.exit(f'{g.id}: fps_target must be 0, 30 or 60: {ft}')
     fm = g.get('fps_max', '60')   # the highest rate fps_target and the player's Frame rate may take: 120 only for a game checked at that speed (hle_nvn.c fps_high)
@@ -176,6 +199,8 @@ def header_one(g):
     if fhb not in ('double', 'burst'): sys.exit(f'{g.id}: fps_hold_backoff must be double or burst: {fhb}')
     frs = g.get('fps_resume', 'off')   # the frame across a stay in the background on time and owing nothing, the 30 after it not stepping the hold up (nvn_fstep.h nvn_fstep.away; DM_FPS_RESUME overrides): on / off
     if frs not in ('on', 'off'): sys.exit(f'{g.id}: fps_resume must be on or off: {frs}')
+    f40 = g.get('fps_40', 'off')   # the game is checked at 40 fps (its frame step stub counts ticks of 1/120 s, FRAME_STEP_120): the heat ladder's 40 fps rung and DM_FPS_40 (hle_nvn.c fps40_ok): on / off
+    if f40 not in ('on', 'off'): sys.exit(f'{g.id}: fps_40 must be on or off: {f40}')
     rrt = g.get('replay_rt', 'off')   # a time-constraint policy for the NVN queue replay and encode threads, sized to their CPU time per frame (hle_nvn.c nvn_rtw_tick; DM_REPLAY_RT overrides): on / off
     if rrt not in ('on', 'off'): sys.exit(f'{g.id}: replay_rt must be on or off: {rrt}')
     yst = g.get('yield_storm', 'count')   # runs of yields with no other work past 500 µs (hle_thread.c ystorm_note; DM_YIELD_STORM overrides): count (counted for the power line) / sleep (each further yield sleeps up to 50 µs)
@@ -186,12 +211,18 @@ def header_one(g):
     if rsp not in ('on', 'off'): sys.exit(f'{g.id}: replay_spares must be on or off: {rsp}')
     dzc = g.get('depth_zero_copy', 'off')   # new single-sample Depth16 / Depth32F textures zeroed by copies from the zero buffer, not a clear pass (nvn_mtl.m tex_zero_fill; DM_DEPTH_ZERO_COPY overrides): on / off
     if dzc not in ('on', 'off'): sys.exit(f'{g.id}: depth_zero_copy must be on or off: {dzc}')
+    dlz = g.get('depth_lazy', 'off')   # single-sample 2D Depth16 / Depth32F textures of 64 MB or more made placement sparse, tiles mapped where the GPU writes (nvn_mtl.m lz_make; DM_NVN_DEPTH_LAZY overrides): on / off
+    if dlz not in ('on', 'off'): sys.exit(f'{g.id}: depth_lazy must be on or off: {dlz}')
     pik = g.get('pool_ids_8k', 'off')   # a pool table's lists of IDs to take again hold 8,192 IDs, as one patch takes, instead of 1,024 (nvn_mtl.m pool_ids_max; DM_POOL_IDS_8K overrides): on / off
     if pik not in ('on', 'off'): sys.exit(f'{g.id}: pool_ids_8k must be on or off: {pik}')
     gtb = g.get('ghost_table', '512')   # textures of finalized texture objects replay still resolves, at most, the least recently used going first (nvn_mtl.m ghost_cap; DM_NVN_GHOST overrides): 64 to 8192
     if not (gtb.isdigit() and 64 <= int(gtb) <= 8192): sys.exit(f'{g.id}: ghost_table must be a number of textures from 64 to 8192 (512 without the key): {gtb}')
+    upsl = g.get('upload_slots', '3')   # upload batch slots in rotation, how many batches the submit thread may be ahead of the GPU (nvn_mtl.m up_slots_pick; DM_NVN_UP_SLOTS overrides): 3 to 8
+    if not (upsl.isdigit() and 3 <= int(upsl) <= 8): sys.exit(f'{g.id}: upload_slots must be a number of slots from 3 to 8 (3 without the key): {upsl}')
     utp = g.get('ue_texture_pool', '0')   # Unreal's r.Streaming.PoolSize in MB, raised to this on the Mac (hle_uecvar.c; DM_UE_TEXTURE_POOL overrides, and turns it on for iOS): 0 = the game's own pool
     if not utp.isdigit(): sys.exit(f"{g.id}: ue_texture_pool must be megabytes (0 = the game's own pool): {utp}")
+    ufb = g.get('ue_fence_block_ms', '0')   # Unreal's g.TimeToBlockOnRenderFence in ms, written to this (hle_uecvar.c; DM_UE_FENCE_BLOCK_MS overrides): 0 = the game's own (1)
+    if not ufb.isdigit() or int(ufb) > 33: sys.exit(f"{g.id}: ue_fence_block_ms must be 0 (the game's own) to 33 ms: {ufb}")
     ufc = g.get('ue_fps_cvar', 't.MaxFPS')   # the Unreal console variable the host writes fps_target into (hle_fpslock.c; found by name by the rewriter, ue_cvar.py NAMES): a game's own frame limit its settings apply to t.MaxFPS
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,30}', ufc): sys.exit(f'{g.id}: ue_fps_cvar must be a console variable name: {ufc}')
     ps = g.get('present_snap', 'off')   # present snapshots by default (nvn_mtl.m mtl_snap_on; DM_PRESENT_SNAP and the iOS launcher's Frame buffering override it): on / off
@@ -203,6 +234,8 @@ def header_one(g):
         sys.exit(f'{g.id}: present_trim must be 0 (off) or 30 to 600 display-link ticks: {ptr}')
     psh = g.get('present_sharpen', 'off')   # the present's Sharpening by default (nvn_mtl.m present_sharpen; DM_PRESENT_SHARPEN and the launcher's Sharpening override it): off / low / medium / high
     if psh not in SHARPEN: sys.exit(f'{g.id}: present_sharpen must be off, low, medium or high: {psh}')
+    pup = g.get('present_upscale', 'off')   # the present's Upscaling by default (nvn_mtl.m fx_mode; DM_PRESENT_UPSCALE and the launcher's Upscaling override it): off / metalfx
+    if pup not in ('off', 'metalfx'): sys.exit(f'{g.id}: present_upscale must be off or metalfx: {pup}')
     paa = g.get('post_aa', 'off')   # the present's edge smoothing by default (nvn_mtl.m aa_mode, CMAA2; DM_POST_AA and the launcher's Anti-aliasing override it): off / edge / edge-sharp
     if paa not in ('off', 'edge', 'edge-sharp'): sys.exit(f'{g.id}: post_aa must be off, edge or edge-sharp: {paa}')
     uwc = g.get('ultrawide_cost', 'none')   # what the launcher's Ultrawide (a mod of the ultrawide role, settings.tsv DM_MOD_ULTRAWIDE) was measured to cost this game on an iPhone: none / fps (it drops below 60 fps where the game held 60 without it; the row's hint says so)
@@ -231,8 +264,82 @@ def header_one(g):
     if sks and (not m or not 0x30 <= int(m[1], 0) or not 0 < int(m[2], 0) or int(m[1], 0) + int(m[2], 0) > 0x880 or (int(m[1], 0) < 0x760 and int(m[1], 0) + int(m[2], 0) > 0x700)):   # not over +0x700..+0x75f, the code area and compute fields the tools read
         sys.exit(f'{g.id}: shader_key_skip takes <offset>+<length> within the first 0x880 bytes of the control section, past its header (+0x30) and clear of +0x700..+0x75f: {sks}')
     sko, skl = (int(m[1], 0), int(m[2], 0)) if m else (0, 0)
+    aui = g.words('aspect_ui_prefixes', '')   # Ultrawide's camera: the vertex shaders (their keys' first 8 hex digits) that draw the HUD onto a floating-point final picture (nvn_mtl.m aspect_ui)
+    if any(not re.fullmatch(r'[0-9a-f]{8}', p) for p in aui): sys.exit(f'{g.id}: aspect_ui_prefixes takes 8 lowercase hex digits per vertex shader key: {" ".join(aui)}')
     rcd = g.get('render_cond', 'off')   # NVN conditional rendering evaluated at replay, timestamp reports with counter 0 (nvn_mtl.m OP_RENDER_COND): on / off
     if rcd not in ('on', 'off'): sys.exit(f'{g.id}: render_cond must be on or off: {rcd}')
+    # the profile's patches.py gives its render-scale stubs the host's live factor (ctx.live_scale = 1: Breath of the Wild, Tears of the Kingdom), so a build of it whose fixups
+    # table lacks LIVE_SCALE is from before it and a repack gives it the heat ladder's resolution rungs (hle_nvn.c scale_lever's line says so; not a profile key)
+    pp = g.dir / 'patches.py'
+    lsp = int(pp.is_file() and re.search(r'^[^#\n]*\bctx\.live_scale\s*=\s*1\b', pp.read_text(encoding='utf-8'), re.M) is not None)
+    hgs = g.get('heat_gpu_stretch', 'off')   # the heat ladder's resolution rungs and the GPU clock rescue through the GPU time the game's own dynamic resolution reads, stretched (hle_nvn.c scale_set, nvn_mtl.m post_run; NX18-X2.0 heat-ladder.md §6): on / off
+    if hgs not in ('on', 'off'): sys.exit(f'{g.id}: heat_gpu_stretch must be on or off: {hgs}')
+    dgs = g.get('drs_gpu_scale', 'off')   # the GPU headroom controller (nvn_drs_gpu.h) through the game's live render scale lever, the stretch or the +0x14 stubs: its factor composes with the heat's (hle_nvn.c drs_gpu_tick; DM_DRS_GPU_SCALE=0, Quality's preset line, turns it off)
+    if dgs not in ('on', 'off') or (dgs == 'on' and hgs != 'on' and not lsp): sys.exit(f'{g.id}: drs_gpu_scale must be on or off, and on needs heat_gpu_stretch on or a patches.py with ctx.live_scale = 1: {dgs}')
+    gts_s = g.get('gpu_time_scale', '1')   # the GPU time between the game's counter reports read at this factor, under the heat stretch (nvn_heat.h nvn_scale_stretch_at, nvn_mtl.m post_run; DM_GPU_TIME_SCALE overrides): 0.25 to 1, needs heat_gpu_stretch on
+    try: gts = float(gts_s)
+    except ValueError: gts = -1.0
+    if not (0.25 <= gts <= 1) or (gts != 1 and hgs != 'on'): sys.exit(f'{g.id}: gpu_time_scale must be from 0.25 to 1, and below 1 needs heat_gpu_stretch on: {gts_s}')
+    # Passes drawn every other frame (nvn_pass_alt.h, nvn_mtl.m rp_begin_ex_): off, or shapes joined by commas (at most 4), each <W>x<H>:<colour>/<depth> (Metal pixel formats; DM_NVN_PASS_ALT=0
+    # turns these off) or cube:<colour> (any level and face of a cube texture in that format, no depth; DM_NVN_CUBE_ALT=0 turns these off)
+    pal = g.get('pass_alternate', 'off'); pas = []
+    for sh in ([] if pal == 'off' else pal.split(',')):
+        pam, pcm = re.fullmatch(r'(\d+)x(\d+):(\d+)/(\d+)', sh), re.fullmatch(r'cube:(\d+)', sh)
+        if pam and all(0 < int(v) < 65536 for v in pam.groups()): pas.append((*(int(v) for v in pam.groups()), 0))
+        elif pcm and 0 < int(pcm[1]) < 65536: pas.append((0, 0, int(pcm[1]), 0, 1))
+        else: sys.exit(f'{g.id}: pass_alternate must be off or shapes joined by commas, each <W>x<H>:<colour>/<depth> or cube:<colour> (Metal pixel formats): {pal}')
+    if len(pas) > 4 or len(set(pas)) != len(pas): sys.exit(f'{g.id}: pass_alternate takes at most 4 shapes, none twice: {pal}')
+    # Passes drawn every other frame by the game's call site (nvn_mtl.m pa_site_drop / rp_begin_ex_, hle_nvn.c nvn_pass_site_alt; off unless DM_NVN_PASS_ALT_LR=1, a preset's switch): off, or
+    # <main build ID>:<offset>,... (at most 32, none twice; the main of a build row), each a return address main+offset as DM_NVN_PASSDUMP and DM_NVN_GPUPROF print a pass's site or its caller (DM_NVN_PASS_LR)
+    pls = g.get('pass_alternate_sites', 'off'); plm = re.fullmatch(r'([0-9a-f]{32}):((?:0x[0-9a-f]+,)*0x[0-9a-f]+)', pls) if pls != 'off' else None
+    plo = [int(x, 16) for x in plm[2].split(',')] if plm else []
+    if pls != 'off' and (not plm or len(plo) > 32 or len(set(plo)) != len(plo) or any(not 0 < o <= 0x7ffffffc or o % 4 for o in plo)):
+        sys.exit(f'{g.id}: pass_alternate_sites must be off or <main build ID>:<offset>,<offset>... (at most 32 aligned return address offsets, none twice): {pls}')
+    if plm and plm[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:   # the offsets are of one build's code: a typo or a build the profile lost would name nothing
+        sys.exit(f'{g.id}: pass_alternate_sites names main build {plm[1]}, which no build row of the profile has')
+    # The engine's bind wrappers a pass's call site is named past (hle_nvn.c site_pick, DM_NVN_PASS_LR): off, or <main build ID>:<start>-<end>,... (at most 8 ranges of main offsets, each
+    # start below its end, both aligned, none overlapping; the main of a build row). A SetRenderTargets whose return address lies in one is named by the first return address up the guest's
+    # frame chain outside them (at most 8 frames), and its caller, so that one wrapper's hundreds of callers stay apart (Pokémon Pokopia's two KTGL layers, Fortune's Weave's gxc wrappers)
+    lks = g.get('pass_lr_skip', 'off'); lkm = re.fullmatch(r'([0-9a-f]{32}):((?:0x[0-9a-f]+-0x[0-9a-f]+,)*0x[0-9a-f]+-0x[0-9a-f]+)', lks) if lks != 'off' else None
+    lkr = sorted(tuple(int(x, 16) for x in r.split('-')) for r in lkm[2].split(',')) if lkm else []
+    if lks != 'off' and (not lkm or len(lkr) > 8 or any(not 0 <= a < b <= 0x7ffffffc or a % 4 or b % 4 for a, b in lkr) or any(lkr[i][1] > lkr[i + 1][0] for i in range(len(lkr) - 1))):
+        sys.exit(f'{g.id}: pass_lr_skip must be off or <main build ID>:<start>-<end>,... (at most 8 aligned main offset ranges, start below end, none overlapping): {lks}')
+    if lkm and lkm[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+        sys.exit(f'{g.id}: pass_lr_skip names main build {lkm[1]}, which no build row of the profile has')
+    # A game's allocator retrying a full heap (hle_thread.c alloc_retry_note; NX18-X2.0 s1-ghidra-2026-11-29.md C4): off, or <main build ID>:<offset>,... (at most 32 aligned return
+    # address offsets, none twice; the main of a build row), each the return address of a retry's SleepThread call in main as the first one up the guest's frame chain outside the SDK
+    # (a call through a wrapper that tail-branches to SleepThread returns to the wrapper's caller). alloc_retry_lr: such a sleep is a red line at most once a second (DM_ALLOC_RETRY_LOG);
+    # alloc_wait_lr: an allocator's sleeps on its own lock word, counted on the threads line
+    alr = {}
+    for key, v in (('alloc_retry_lr', g.get('alloc_retry_lr', 'off')), ('alloc_wait_lr', g.get('alloc_wait_lr', 'off'))):
+        m = re.fullmatch(r'([0-9a-f]{32}):((?:0x[0-9a-f]+,)*0x[0-9a-f]+)', v) if v != 'off' else None
+        offs = [int(x, 16) for x in m[2].split(',')] if m else []
+        if v != 'off' and (not m or len(offs) > 32 or len(set(offs)) != len(offs) or any(not 0 < o <= 0x7ffffffc or o % 4 for o in offs)):
+            sys.exit(f'{g.id}: {key} must be off or <main build ID>:<offset>,<offset>... (at most 32 aligned return address offsets of main, none twice): {v}')
+        if m and m[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+            sys.exit(f'{g.id}: {key} names main build {m[1]}, which no build row of the profile has')
+        alr[key] = (m[1] if m else '', offs)
+    if alr['alloc_retry_lr'][1] and alr['alloc_wait_lr'][1] and alr['alloc_retry_lr'][0] != alr['alloc_wait_lr'][0]:
+        sys.exit(f'{g.id}: alloc_retry_lr and alloc_wait_lr name different main builds')
+    if set(alr['alloc_retry_lr'][1]) & set(alr['alloc_wait_lr'][1]): sys.exit(f'{g.id}: alloc_retry_lr and alloc_wait_lr share a return address')
+    # The game's own interval controller's minimum raised to the host's floor (patch_nso.py "Interval floor", hle_nvn.c interval_floor_tick): <main build ID>:0x<offset>:<original word>, the
+    # ldp w, w, [xN] that loads its [min, max] in that main (one build row's), so Battery Saver's 30 fps and the heat / Low Power Mode hold reach a game that picks its own interval
+    ifl = g.get('interval_floor', 'off'); ifm = re.fullmatch(r'([0-9a-f]{32}):0x([0-9a-f]+):([0-9a-f]{8})', ifl) if ifl != 'off' else None
+    if ifl != 'off' and (not ifm or int(ifm[2], 16) % 4 or int(ifm[3], 16) & 0xffc00000 != 0x29400000):
+        sys.exit(f'{g.id}: interval_floor must be off or <main build ID>:0x<offset>:<original word> of an ldp w, w, [xN, #imm]: {ifl}')
+    if ifm and ifm[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+        sys.exit(f'{g.id}: interval_floor names main build {ifm[1]}, which no build row of the profile has')
+    ubl = g.get('upscaler_bilinear', 'off')   # the game's upscaler, where MetalFX would draw it, a bilinear stretch instead (nvn_mtl.m up_bil_on; DM_NVN_UP_BILINEAR=0 / =1 overrides): on / off
+    if ubl not in ('on', 'off'): sys.exit(f'{g.id}: upscaler_bilinear must be on or off: {ubl}')
+    ck_s = g.get('clock_kick', 'off')   # the GPU clock kick (hle_nvn.c clock_kick_tick; DM_CLOCK_KICK=<ms> or =0 overrides): off, or a hold of 20 to 300 ms at a present once the clock is stuck
+    if ck_s != 'off' and not (ck_s.isdigit() and 20 <= int(ck_s) <= 300): sys.exit(f'{g.id}: clock_kick must be off or 20 to 300 (ms): {ck_s}')
+    ckm = 0 if ck_s == 'off' else int(ck_s)
+    ffs = g.get('fps_fixed_at_start', 'off')   # the game takes its frame rate once at start (a patch chooses it from the target then): no cap can lower it mid-game, so the Low Power Mode row is not offered (settings.tsv)
+    if ffs not in ('on', 'off'): sys.exit(f'{g.id}: fps_fixed_at_start must be on or off: {ffs}')
+    fgt = g.get('framegen_tested', 'off')   # frame generation checked on a real screen for this game (the launcher's Frame generation row drops its caution, settings.py): on / off
+    if fgt not in ('on', 'off'): sys.exit(f'{g.id}: framegen_tested must be on or off: {fgt}')
+    prp = g.get('present_repeat', 'off')   # the present repeat on by default (nvn_present_repeat.inc rep_on; DM_PRESENT_REPEAT=1 / =0 overrides): on / off
+    if prp not in ('on', 'off'): sys.exit(f'{g.id}: present_repeat must be on or off: {prp}')
     tfu = g.get('tex_flush_upload', 'off')   # textures written by the CPU into a pool and published with nvnMemoryPoolFlushMappedRange are uploaded like packaged ones (hle_nvn.c): on / off
     if tfu not in ('on', 'off'): sys.exit(f'{g.id}: tex_flush_upload must be on or off: {tfu}')
     tdu = g.get('tex_dirty_upload', 'off')   # with tex_flush_upload: a registered texture the CPU writes after init without any flush is uploaded too (dirty pages, hle_nvn.c nvn_ft_written): on / off
@@ -246,6 +353,8 @@ def header_one(g):
     ups = upscaler_keys(g)   # the game's own upscaler shaders, which DM_UPSCALER=metalfx (the launcher's Game's upscaler) replaces with MetalFX's spatial scaler (nvn_mtl.m up_mfx_encode)
     dbr = g.get('draw_barriers', 'full')   # how draw passes are ordered (nvn_mtl.m barrier_game): full = each waits for all earlier GPU work, game = by the game's own barriers, so vertex work overlaps the previous pass's fragments
     if dbr not in ('full', 'game'): sys.exit(f'{g.id}: draw_barriers must be full or game: {dbr}')
+    pcm = g.get('pass_compute', 'on')   # one-draw colour passes as compute dispatches of the pairs' kernels (nvn_mtl.m pcm_run; dmsh_pcomp.py; DM_NVN_PCM overrides): on (the default, for testing every game) / off (a game whose picture or run shows a fault with it)
+    if pcm not in ('on', 'off'): sys.exit(f'{g.id}: pass_compute must be on or off: {pcm}')
     sev = g.get('signal_events', 'node')   # where a GPU event signal leaves its submission's commands (nvn_queue.inc nq_signals_in_node; DM_NVN_SIGNAL_EVENTS overrides): node (the default) = the node goes on and its signals publish in order at its completion, split = it ends its command node (one Metal submission each; a fallback)
     if sev not in ('split', 'node'): sys.exit(f'{g.id}: signal_events must be split or node: {sev}')
     om = g.get('op_mode', 'console')   # the operation mode reported at start (hle_oe.c dm_opmode; DM_OPMODE overrides): console = docked, handheld = touch screen in use (Super Mario Galaxy's pointer)
@@ -255,8 +364,18 @@ def header_one(g):
     if pm not in ('follow', 'boost'): sys.exit(f'{g.id}: perf_mode must be follow or boost: {pm}')
     dmo = g.get('depth_mode', 'gl')   # the NVN depth mode the game sets, for the pipeline archive made offline (dm/gfx/tools/pso_offline.py; the host follows the game at run time): gl / zero
     if dmo not in ('gl', 'zero'): sys.exit(f'{g.id}: depth_mode must be gl or zero: {dmo}')
+    stage_copy = g.get('tex_copy_staging', '')   # <main build ID>:<return address offset> of a verified caller of nvnCommandBufferCopyBufferToTexture whose staging bytes are taken at record time (hle_nvn.c rec_staged_texture_upload)
+    sc = re.fullmatch(r'([0-9a-f]{32}):(0x[0-9a-f]+)', stage_copy) if stage_copy else None
+    if stage_copy and (not sc or not 0 < int(sc[2], 16) <= 0x7ffffffc or int(sc[2], 16) % 4):
+        sys.exit(f'{g.id}: tex_copy_staging takes a main build ID and an aligned return address offset: {stage_copy}')
     api = g.get('device_api', '55.15')   # the NVN API major.minor version nvnDeviceGetInteger reports (hle_nvn.c)
     if not re.fullmatch(r'\d+\.\d+', api): sys.exit(f'{g.id}: device_api must be major.minor: {api}')
+    # a cap on the display buffer tier the host answers (hle_vi.c buf_max_cap; DM_VI_BUFMAX overrides in either mode): off, or handheld:<p> and / or docked:<p>, p one of 720 1080 1440 2160
+    vbm = g.words('vi_bufmax', 'off'); vbc = {'handheld': -1, 'docked': -1}
+    for t in ([] if vbm == ['off'] else vbm):
+        mode, _, px = t.partition(':')
+        if mode not in vbc or vbc[mode] != -1 or px not in VI_BUFMAX: sys.exit(f'{g.id}: vi_bufmax must be off, or handheld:<p> and / or docked:<p> once each, p one of {" ".join(VI_BUFMAX)}: {" ".join(vbm)}')
+        vbc[mode] = VI_BUFMAX.index(px)
     src = f'dm/games/{g.id}' if g.dir.parent == HERE else str(g.dir)
     L = [f'// Generated by dm/games/game.py from {src}/game.tsv; do not edit',
          '#pragma once',
@@ -282,7 +401,7 @@ def header_one(g):
          f'#define DM_GAME_SCREEN_ASPECT {("off", "on").index(g.get("screen_aspect", "off"))}',   # stubs that follow a screen taller than 16:9 (DM_SCREEN_ASPECT): off / on
          f'#define DM_GAME_DISPLAY_VERSIONS {vers}',
          f'#define DM_GAME_PRESENT_DISPLAY {int(pi == "display")}',
-         f'#define DM_GAME_PRESENT_CHOICE {int(pic == "on")}',   # the launcher's Frame rate as the present interval (settings.tsv DM_PRESENT_INTERVAL)
+         f'#define DM_GAME_PRESENT_CHOICE {("off", "on", "on60").index(pic)}',   # the launcher's Frame rate as the present interval (settings.tsv DM_PRESENT_INTERVAL)
          f'#define DM_GAME_CORE_PREEMPT {int(cp == "on")}',
          f'#define DM_GAME_ALLOC_BIG_ALIGN {int(aba == "on")}',
          f'#define DM_GAME_MOVIE_RESTART {int(mvr == "on")}',
@@ -291,19 +410,24 @@ def header_one(g):
          f'#define DM_GAME_FPS_HOLD {int(fh == "on")}',
          f'#define DM_GAME_FPS_HOLD_BACKOFF {int(fhb == "burst")}',
          f'#define DM_GAME_FPS_RESUME {int(frs == "on")}',
+         f'#define DM_GAME_FPS_40 {int(f40 == "on")}',
          f'#define DM_GAME_REPLAY_RT {int(rrt == "on")}',
          f'#define DM_GAME_FRAME_WG {int(fwg == "on")}',
          f'#define DM_GAME_REPLAY_SPARES {int(rsp == "on")}',
          f'#define DM_GAME_DEPTH_ZERO_COPY {int(dzc == "on")}',
+         f'#define DM_GAME_DEPTH_LAZY {int(dlz == "on")}',
          f'#define DM_GAME_POOL_IDS_8K {int(pik == "on")}',
          f'#define DM_GAME_YIELD_STORM {int(yst == "sleep")}',
          f'#define DM_GAME_GHOST_TABLE {int(gtb)}',
+         f'#define DM_GAME_UPLOAD_SLOTS {int(upsl)}',
          f'#define DM_GAME_UE_TEXTURE_POOL {int(utp)}',
+         f'#define DM_GAME_UE_FENCE_BLOCK_MS {int(ufb)}',
          f'#define DM_GAME_UE_FPS_CVAR {q(ufc)}',
          f'#define DM_GAME_PRESENT_SNAP {int(ps == "on")}',
          f'#define DM_GAME_PRESENT_TRIM {int(ptr)}',   # display-link ticks in a row with two or more frames waiting before one is dropped (0 off, -1 no key: the host's default)
          f'#define DM_GAME_PRESENT_SHARPEN {SHARPEN.index(psh)}',   # 0 off to 3 high: settings.tsv DM_PRESENT_SHARPEN's levels
          f'#define DM_GAME_POST_AA {q(paa)}',   # settings.tsv DM_POST_AA's values (nvn_upscale_pick.h aa_parse)
+         f'#define DM_GAME_PRESENT_UPSCALE {q(pup)}',   # settings.tsv DM_PRESENT_UPSCALE's values (nvn_upscale_pick.h up_parse)
          f'#define DM_GAME_ULTRAWIDE_COST {q(uwc)}',   # for the launcher only: settings.tsv DM_MOD_ULTRAWIDE's hint tests it (settings.py); the host does not read it
          f'#define DM_GAME_ENC_THREAD {int(et == "on")}',
          *([f'#define DM_GAME_SHARED_FONT_TTF {int(sf == "ttf")}'] if g.get('shared_font', '') else []),   # without the key the host decides by the SDK version (hle_sdk16.c)
@@ -312,14 +436,43 @@ def header_one(g):
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
          f'#define DM_GAME_TEX_FLUSH_UPLOAD {int(tfu == "on")}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
+         f'#define DM_GAME_ASPECT_UI_PREFIXES {q(" ".join(aui))}',   # for nvn_mtl.m aspect_ui (Ultrawide's camera: CAMERA_ASPECT builds); empty: a packed final picture needs none
          f'#define DM_GAME_RENDER_COND {int(rcd == "on")}',
+         f'#define DM_GAME_HEAT_GPU_STRETCH {int(hgs == "on")}',
+         f'#define DM_GAME_DRS_GPU_SCALE {int(dgs == "on")}',
+         f'#define DM_GAME_GPU_TIME_SCALE {gts!r}',   # 1.0: the reports' true times
+         f'#define DM_GAME_PASS_ALT_N {len(pas)}',   # 0: no pass drawn every other frame
+         f'#define DM_GAME_PASS_ALT_SHAPES {{{", ".join("{%d, %d, %d, %d, %d}" % sh for sh in pas) or "{0}"}}}',   # pa_shape: w, h, colour, depth, cube
+         f'#define DM_GAME_ALT_SITE_N {len(plo)}',   # 0: no pass drawn every other frame by its call site
+         f'#define DM_GAME_ALT_SITE_BUILD "{plm[1] if plm else ""}"',
+         f'#define DM_GAME_ALT_SITES {{{", ".join("%#x" % o for o in plo) or "0"}}}',   # main offsets of return addresses (a pass's site or its caller)
+         f'#define DM_GAME_LR_SKIP_N {len(lkr)}',   # 0: a pass's site is its SetRenderTargets call and the caller one frame up
+         f'#define DM_GAME_LR_SKIP_BUILD "{lkm[1] if lkm else ""}"',
+         f'#define DM_GAME_LR_SKIP {{{", ".join("%#x, %#x" % r for r in lkr) or "0"}}}',   # main offset ranges [start, end), as pairs
+         f'#define DM_GAME_ALLOC_RETRY_N {len(alr["alloc_retry_lr"][1])}',   # 0: no allocator retry sleeps named
+         f'#define DM_GAME_ALLOC_RETRY {{{", ".join("%#x" % o for o in alr["alloc_retry_lr"][1]) or "0"}}}',   # main offsets of the retries' return addresses
+         f'#define DM_GAME_ALLOC_WAIT_N {len(alr["alloc_wait_lr"][1])}',   # 0: no allocator lock-word sleeps named
+         f'#define DM_GAME_ALLOC_WAIT {{{", ".join("%#x" % o for o in alr["alloc_wait_lr"][1]) or "0"}}}',
+         f'#define DM_GAME_ALLOC_LR_BUILD "{alr["alloc_retry_lr"][0] or alr["alloc_wait_lr"][0]}"',   # the main build they were found in
+         f'#define DM_GAME_UP_BILINEAR {int(ubl == "on")}',
+         f'#define DM_GAME_CLOCK_KICK {ckm}',   # 0: no GPU clock kick
+         f'#define DM_GAME_FPS_FIXED_START {int(ffs == "on")}',
+         f'#define DM_GAME_PRESENT_REPEAT {int(prp == "on")}',
+         f'#define DM_GAME_FRAMEGEN_TESTED {int(fgt == "on")}',   # read by settings.py only (Frame generation's caution)
+         f'#define DM_GAME_LIVE_SCALE_PATCH {lsp}',
          f'#define DM_GAME_TEX_DIRTY_UPLOAD {int(tdu == "on")}',
          f'#define DM_GAME_TEX_DYN_SLOTS {int(tds == "on")}',
+         f'#define DM_GAME_TEX_COPY_STAGING_BUILD "{sc[1] if sc else ""}"',
+         f'#define DM_GAME_TEX_COPY_STAGING_PC {sc[2] if sc else 0}',
          f'#define DM_GAME_DRAW_BARRIERS_GAME {int(dbr == "game")}',
+         f'#define DM_GAME_PASS_COMPUTE {int(pcm == "on")}',
          f'#define DM_GAME_SIGNAL_EVENTS_NODE {int(sev == "node")}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
          f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
+         f'#define DM_GAME_CVAR_FILE {q(cvar_rows(g)[0])}',   # the game's own cvar overlay in RomFS (hle_fs.c game_cvar_mount); "" = none
+         f'#define DM_GAME_CVAR_ROWS {q(";".join(" ".join(r) for r in cvar_rows(g)[1]))}',   # "<set> <name> <value>;...": its variables per preset set
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
+         *([f'#define DM_GAME_VI_BUFMAX_HANDHELD {vbc["handheld"]}', f'#define DM_GAME_VI_BUFMAX_DOCKED {vbc["docked"]}'] if g.get('vi_bufmax', '') else []),   # the display buffer tier's cap, 0 720p to 3 2160p, -1 none; without the key hle_vi.c's -1
          '']
     return '\n'.join(L)
 

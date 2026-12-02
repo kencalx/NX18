@@ -58,7 +58,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand srcB = GetSrcReg(context, op.SrcB);
             Operand srcC = GetSrcReg(context, op.SrcC);
 
-            EmitIadd3(context, op.Lrs, srcA, srcB, srcC, op.Apart, op.Bpart, op.Cpart, op.Dest, op.NegA, op.NegB, op.NegC);
+            EmitIadd3(context, op.Lrs, srcA, srcB, srcC, op.Apart, op.Bpart, op.Cpart, op.Dest, op.NegA, op.NegB, op.NegC, op.X, op.WriteCC);
         }
 
         public static void Iadd3I(EmitterContext context)
@@ -69,7 +69,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand srcB = GetSrcImm(context, Imm20ToSInt(op.Imm20));
             Operand srcC = GetSrcReg(context, op.SrcC);
 
-            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC);
+            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC, op.X, op.WriteCC);
         }
 
         public static void Iadd3C(EmitterContext context)
@@ -80,7 +80,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
             Operand srcC = GetSrcReg(context, op.SrcC);
 
-            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC);
+            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC, op.X, op.WriteCC);
         }
 
         public static void ImadR(EmitterContext context)
@@ -323,8 +323,21 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool extended,
             bool writeCC)
         {
-            srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
-            srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
+            // nxnative: with .X a negated source is ~x, not -x: the carry in stands for the + 1 of the low word's -x = ~x + 1, so IADD R1.CC, R6, -R8 then
+            // IADD.X R13, R7, -R9 is the 64-bit difference (Luigi's Mansion 3; upstream's -R9 made its high word one too high). Without .X, -x = ~x + 1 carries
+            // when x is 0, so a negated zero sets C as well (upstream left it clear: IADD RZ.CC, -R10, R1 then ISETP.GT.U32.X compared 64-bit values wrongly for R10 = 0)
+            Operand negated = avgMode == AvgMode.NegA ? srcA : avgMode == AvgMode.NegB ? srcB : null;
+
+            if (extended)
+            {
+                srcA = avgMode == AvgMode.NegA ? context.BitwiseNot(srcA) : srcA;
+                srcB = avgMode == AvgMode.NegB ? context.BitwiseNot(srcB) : srcB;
+            }
+            else
+            {
+                srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
+                srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
+            }
 
             Operand res = context.IAdd(srcA, srcB);
 
@@ -334,6 +347,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             SetIaddFlags(context, res, srcA, srcB, writeCC, extended);
+
+            if (writeCC && !extended && negated != null)
+            {
+                context.Copy(GetCF(), context.BitwiseOr(GetCF(), context.ICompareEqual(negated, Const(0))));
+            }
 
             // TODO: SAT.
 
@@ -352,7 +370,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int rd,
             bool negateA,
             bool negateB,
-            bool negateC)
+            bool negateC,
+            bool extended,
+            bool writeCC)
         {
             Operand Extend(Operand src, HalfSelect part)
             {
@@ -375,6 +395,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 }
 
                 return src;
+            }
+
+            if ((extended || writeCC) && mode == Lrs.None)
+            {
+                EmitIadd3Carry(context, Extend(srcA, partA), Extend(srcB, partB), Extend(srcC, partC), rd, negateA, negateB, negateC, extended, writeCC);
+
+                return;
+            }
+            else if (extended || writeCC)
+            {
+                context.TranslatorContext.GpuAccessor.Log("Iadd3 with .CC or .X and a shifted sum is not implemented.");
             }
 
             srcA = context.INegate(Extend(srcA, partA), negateA);
@@ -403,7 +434,52 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             context.Copy(GetDest(rd), res);
 
-            // TODO: CC, X, corner cases.
+            // TODO: corner cases.
+        }
+
+        // nxnative: IADD3 .CC / .X, a word of a wider sum (nvdisasm: IADD3 R1.CC, R1, R4, -R2 then IADD3.X R7, R13, R5, -R3, a 64-bit a + b - c in Luigi's Mansion 3's
+        // compute shader, the only pair in Switch 1 game code). A negated source is ~x, and without .X each one adds 1 (so -x is ~x + 1, and its carry counts); .X adds
+        // the carry in instead, which makes the high words' sum the 64-bit one. Three words can carry up to 3: CF holds its bit 0 and VF its bit 1, and .X takes
+        // CF + 2 VF, so an IADD3 pair is exact for every input (an IADD .X after IADD3.CC reads CF alone; not met). Upstream passed neither flag and lost the carry
+        private static void EmitIadd3Carry(
+            EmitterContext context,
+            Operand srcA,
+            Operand srcB,
+            Operand srcC,
+            int rd,
+            bool negateA,
+            bool negateB,
+            bool negateC,
+            bool extended,
+            bool writeCC)
+        {
+            srcA = negateA ? context.BitwiseNot(srcA) : srcA;
+            srcB = negateB ? context.BitwiseNot(srcB) : srcB;
+            srcC = negateC ? context.BitwiseNot(srcC) : srcC;
+
+            Operand carryIn = extended
+                ? context.IAdd(context.BitwiseAnd(GetCF(), Const(1)), context.ShiftLeft(context.BitwiseAnd(GetVF(), Const(1)), Const(1)))
+                : Const((negateA ? 1 : 0) + (negateB ? 1 : 0) + (negateC ? 1 : 0));
+
+            Operand ab = context.IAdd(srcA, srcB);
+            Operand abc = context.IAdd(ab, srcC);
+            Operand res = context.IAdd(abc, carryIn);
+
+            context.Copy(GetDest(rd), res);
+
+            if (writeCC)
+            {
+                // Each add carries at most once (carryIn is at most 3)
+                Operand carry = context.IAdd(
+                    context.IAdd(context.ConditionalSelect(context.ICompareLessUnsigned(ab, srcA), Const(1), Const(0)),
+                        context.ConditionalSelect(context.ICompareLessUnsigned(abc, ab), Const(1), Const(0))),
+                    context.ConditionalSelect(context.ICompareLessUnsigned(res, abc), Const(1), Const(0)));
+
+                context.Copy(GetCF(), context.ICompareNotEqual(context.BitwiseAnd(carry, Const(1)), Const(0)));
+                context.Copy(GetVF(), context.ICompareNotEqual(context.BitwiseAnd(carry, Const(2)), Const(0)));
+
+                SetZnFlags(context, res, setCC: true, extended: extended);
+            }
         }
 
         private static void EmitImad(

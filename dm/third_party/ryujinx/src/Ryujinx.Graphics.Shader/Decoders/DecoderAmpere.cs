@@ -210,6 +210,29 @@ namespace Ryujinx.Graphics.Shader.Decoders
             return true;
         }
 
+        // Where IPA reads a user attribute (addr: its byte address, -1 for the indexed form, which can read any): at the centroid (location 1, bits 76..77) or elsewhere.
+        // A flat read (frequency 1, bits 78..79) takes no sample location. Switch 2 games read centroid attributes with IPA.PASS.CENTROID (Mario Kart World, Ocarina of Time)
+        private static void SetIpaLocation(ShaderDefinitions definitions, AmpereOp a, int addr)
+        {
+            if (a.Bits(78, 80) == 1)
+            {
+                return;
+            }
+
+            int mask = addr < 0 ? -1
+                : addr >= AttributeConsts.UserAttributeBase && addr < AttributeConsts.UserAttributeEnd ? 1 << ((addr - AttributeConsts.UserAttributeBase) >> 4)
+                : 0;
+
+            if (a.Bits(76, 78) == 1)
+            {
+                definitions.CentroidInputs |= mask;
+            }
+            else
+            {
+                definitions.CenterInputs |= mask;
+            }
+        }
+
         private static void FillBlockAmpere(
             ShaderDefinitions definitions,
             IGpuAccessor gpuAccessor,
@@ -242,15 +265,26 @@ namespace Ryujinx.Graphics.Shader.Decoders
                 {
                     case AmpereOpcodes.Ipa:
                         SetUserAttributeUses(definitions, context, a.Bits(64, 72) << 2, 1, false, false, false);
+                        SetIpaLocation(definitions, a, a.Bits(64, 72) << 2);
                         break;
                     case AmpereOpcodes.IpaIdx:
                         SetUserAttributeUses(definitions, context, 0, 1, false, true, false);
+                        SetIpaLocation(definitions, a, -1);
                         break;
                     case AmpereOpcodes.Ald:
                         SetUserAttributeUses(definitions, context, a.Bits(40, 50), a.Bits(74, 76) + 1, a.Bit(79), a.Ra != RegisterConsts.RegisterZeroIndex, a.Bit(76));
                         break;
                     case AmpereOpcodes.Ast:
-                        SetUserAttributeUses(definitions, context, a.Bits(40, 50), a.Bits(74, 76) + 1, true, a.Ra != RegisterConsts.RegisterZeroIndex, a.Bit(76));
+                        if (a.Bit(76) && !a.Bit(77) && a.Ra != RegisterConsts.RegisterZeroIndex)
+                        {
+                            // An indexed AST.P can reach any patch word, not the per-control-point output array. The emitter dispatches by fixed patch location.
+                            SetUserAttributeUses(definitions, context, AttributeConsts.UserAttributePerPatchBase,
+                                (AttributeConsts.UserAttributePerPatchEnd - AttributeConsts.UserAttributePerPatchBase) / 4, true, false, true);
+                        }
+                        else
+                        {
+                            SetUserAttributeUses(definitions, context, a.Bits(40, 50), a.Bits(74, 76) + 1, true, a.Ra != RegisterConsts.RegisterZeroIndex, a.Bit(76));
+                        }
                         break;
                     case 0x389:
                     case 0x589:

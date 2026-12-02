@@ -1,7 +1,5 @@
 """A store only a dispatch's first invocation makes (dmsh_rewrite.py first_store): recognised exactly, taken out of the shader for the host; anything else stays. The pattern is Splatoon Raiders' Hoian_Proc 029d9c3ec1fcb39f."""
-import ast
 from pathlib import Path
-import re
 import sys
 import unittest
 

@@ -298,7 +298,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (uint32_t i = 0; i < rp_npr; i++) if (rp_pr[i].serial) { prog_keys_t *k = pk_get(rp_pr[i].serial);   // keyed by serial, as SetShaders keys them
         memcpy(k->key, rp_prc[i].key, sizeof k->key); k->ok = rp_prc[i].ok; }
     for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_DPOL) for (size_t o = 0; o + sizeof(cap_dpol) <= rp_ch[i].c.raw; o += sizeof(cap_dpol)) { cap_dpol p; memcpy(&p, rp_ch[i].d + o, sizeof p);
-        if (g_ntpb < NDPOOL) g_tpb[g_ntpb++] = (struct dpool_base){&rp_dp[p.index], p.tex_base}; if (g_nspb < NDPOOL) g_spb[g_nspb++] = (struct dpool_base){&rp_dp[p.index], p.samp_base}; }
+        dpool_install(&g_tpb, &rp_dp[p.index], (int)p.tex_base, rp_dp[p.index].n); dpool_install(&g_spb, &rp_dp[p.index], (int)p.samp_base, rp_dp[p.index].n); }
     // how the replay layer held each texture: live ones are initialized (kept in the serial table, not the finalized-texture ghost table), CPU-written ones uploaded from their pools
     uint64_t nlive = 0, ncpu = 0;
     for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_TKND) for (size_t o = 0; o + sizeof(cap_tknd) <= rp_ch[i].c.raw; o += sizeof(cap_tknd)) {
@@ -358,7 +358,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             if (s == 1) mtl_stats(&pass0, &draw0);
             mtl_set_frame(frame_no);
             mtl_set_queue_origin_lower_left(qll);
-            mtl_sub_begin(); nvn_ft_poll(); mtl_sub_index(hs, (int)nh);
+            mtl_sub_begin(); nvn_ft_poll();
             for (uint32_t i = 0; i < nh; i++) { mtl_exec_rest(hs + i + 1, (int)(nh - i - 1)); mtl_exec((const uint8_t *)(uintptr_t)hs[i]); }
             mtl_exec_rest(NULL, 0); mtl_sub_commit();
             exec_ns += now_ns() - t1;

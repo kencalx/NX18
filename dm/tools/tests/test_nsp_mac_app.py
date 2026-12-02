@@ -2,6 +2,7 @@
 runtime; the launcher's environment for the host (the bundle's files, the save, temporary files and log in the player's Library), the previous log kept, environment files, the host's exit
 code returned and SIGTERM forwarded to it, an alert when the game data is missing; the script's options and its pack_app.py command line; --seen-shaders' keys and partial library.
 No game files, keys or Xcode needed: a stand-in host compiled here records what it was given (temporary files only in a temporary folder)."""
+import argparse
 import contextlib
 import errno
 import importlib.util
@@ -41,10 +42,10 @@ extern char **environ;
 static void term(int s) { (void)s; _exit(3); }
 int main(int argc, char **argv) {
     char p[1024]; snprintf(p, sizeof p, "%s/host_run.txt", getenv("HOME")); FILE *f = fopen(p, "w");
+    printf("standin host output\n"); fflush(stdout); fprintf(stderr, "standin host error output\n");   // while host_run.txt is open: a 1 or 2 the launcher left free is that file's
     for (char **e = environ; *e; e++) fprintf(f, "%s\n", *e);
     for (int i = 0; i < argc; i++) fprintf(f, "argv%d=%s\n", i, argv[i]);
     char cwd[1024]; fprintf(f, "cwd=%s\n", getcwd(cwd, sizeof cwd)); fclose(f);
-    printf("standin host output\n"); fflush(stdout);
     if (getenv("STANDIN_WAIT")) { signal(SIGTERM, term); for (;;) pause(); }
     return 7;
 }
@@ -119,11 +120,11 @@ class PackReuse(unittest.TestCase):
             'patched/main.gates.tsv': b'gates', 'patched/main.cuts.tsv': b'cuts', 'patched/main.obs.tsv': b'obs', 'patched/nro.tsv': b'nro',
             'romfs/marker': b'game', 'msl/k.metallib': b'lib', 'msl/k.json': b'{}', 'msl/inputs.tsv': b'stamp',
             'font/nintendo_ext.ttf': b'font', 'aoc/1/data': b'dlc', 'pso/gpu.mtl4a': b'archive',
-            'pso/prebuilt.tsv': b'prebuilt', 'pso/rest_pairs.tsv': b'rest', 'pso/archive.tsv': b'index',
+            'pso/prebuilt.tsv': b'prebuilt', 'pso/rest_pairs.tsv': b'rest', 'pso/standins.tsv': b'standins', 'pso/archive.tsv': b'index',
             'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'art.jpg': b'art', 'logo.png': b'\x89PNG logo', 'about.json': b'{}', 'manual.pdf': b'%PDF-1.7', 'source/launcher.c': b'launcher',
-            'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/ui_font.h': b'ui font api', 'tools/romfs.py': b'reader',
-            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherGuideFiles.swift': b'guide',
-            'ios/Sources/SaveSyncReport.swift': b'report', 'ios/Sources/NXFont.swift': b'text styles', 'uifont.ttf': b'\x00\x01\x00\x00 stand-in font',
+            'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/ui_font.h': b'ui font api', 'host/log_redirect.h': b'log', 'tools/romfs.py': b'reader',
+            'source/Launcher.swift': b'window', 'source/MacFirstSync.swift': b'first sync', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherGuideFiles.swift': b'guide',
+            'ios/Sources/SaveSyncReport.swift': b'report', 'ios/Sources/NXFont.swift': b'text styles', 'ios/Sources/LauncherPanel.swift': b'gate', 'ios/Sources/LauncherFocus.swift': b'gate', 'ios/Sources/NX18Look.swift': b'gate', 'ios/Sources/NX18Glass.swift': b'gate', 'ios/Sources/NXButtonGlyph.swift': b'gate', 'ios/Sources/NXButtonGlyphData.swift': b'gate', 'ios/Sources/NX18Card.swift': b'gate', 'ios/Sources/NX18Profile.swift': b'profile', 'ios/Sources/GameDocuments.swift': b'documents', 'ios/Sources/ArtFocus.swift': b'art framing', 'uifont.ttf': b'\x00\x01\x00\x00 stand-in font',
             'ios/Resources/ThirdPartyNotices.txt': b'notices',
         }
         for n in pack_app.TABLES: files['profile/' + n] = n.encode()
@@ -207,15 +208,27 @@ class PackReuse(unittest.TestCase):
         self.assert_reused()
         self.assertEqual((partial / 'leave').read_text(), 'untouched')
 
+    def test_source_identity_invalidates_reuse_and_matches_metadata(self):   # upstream NXNative 5572329f3
+        # The same runtime files, another checkout: the reuse must not keep an earlier DMCommit, clean, dirty or outside Git
+        info = Path(self.args.out) / 'Contents/Info.plist'
+        with mock.patch.object(pack_app, 'source_commit') as commit:
+            for identity in ('a' * 12, 'b' * 12, 'b' * 12 + '+dirty', None):
+                with self.subTest(identity=identity):
+                    commit.return_value = identity; commit.reset_mock()
+                    self.assert_repacked(); commit.assert_called_once_with()
+                    self.assertEqual(plistlib.loads(info.read_bytes()).get('DMCommit'), identity)
+                    commit.reset_mock(); self.assert_reused(); commit.assert_called_once_with()
+
     def test_each_selected_file_content_invalidates_even_with_same_stat(self):
         self.pack()
         names = ['dmhost', 'patched/main.patched.bin', 'patched/main.fixups.tsv', 'patched/main.gates.tsv', 'patched/main.cuts.tsv',
                  'patched/main.obs.tsv', 'patched/nro.tsv', 'msl/k.metallib', 'msl/k.json', 'msl/inputs.tsv', 'font/nintendo_ext.ttf',
-                 'pso/gpu.mtl4a', 'pso/prebuilt.tsv', 'pso/rest_pairs.tsv', 'pso/archive.tsv', 'env.txt', 'icon.jpg', 'art.jpg', 'logo.png', 'about.json', 'manual.pdf', 'source/launcher.c',
-                 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherGuideFiles.swift', 'ios/Sources/SaveSyncReport.swift',
-                 'ios/Sources/NXFont.swift',   # the settings window's sources
+                 'pso/gpu.mtl4a', 'pso/prebuilt.tsv', 'pso/rest_pairs.tsv', 'pso/standins.tsv', 'pso/archive.tsv', 'env.txt', 'icon.jpg', 'art.jpg', 'logo.png', 'about.json', 'manual.pdf', 'source/launcher.c',
+                 'source/Launcher.swift', 'source/MacFirstSync.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherGuideFiles.swift', 'ios/Sources/SaveSyncReport.swift',
+                 'ios/Sources/NXFont.swift', 'ios/Sources/LauncherPanel.swift', 'ios/Sources/LauncherFocus.swift', 'ios/Sources/NX18Look.swift', 'ios/Sources/NX18Glass.swift', 'ios/Sources/NXButtonGlyph.swift', 'ios/Sources/NXButtonGlyphData.swift', 'ios/Sources/NX18Card.swift', 'ios/Sources/NX18Profile.swift', 'ios/Sources/GameDocuments.swift', 'ios/Sources/ArtFocus.swift',   # the settings window's sources, the Gate panel's with them
                  'host/save_sync.c', 'host/save_sync.h', 'host/ui_font.h',   # the cloud-save code the launcher links (its send after the host exits), the UI font's registration
-                 'ios/Resources/ThirdPartyNotices.txt']   # the third-party notices every app carries
+                 'ios/Resources/ThirdPartyNotices.txt',   # the third-party notices every app carries
+                 'host/log_redirect.h']   # the launcher's log onto 1 and 2
         names += ['profile/' + n for n in pack_app.TABLES]
         for name in names:
             with self.subTest(name=name):
@@ -246,7 +259,7 @@ class PackReuse(unittest.TestCase):
     def test_all_metadata_sign_identity_and_selected_paths_invalidate(self):
         self.pack()
         for name, value in [('name', 'New Game'), ('version', '2.0'), ('bundle_id', 'org.test.new'), ('category', 'public.app-category.action-games'),
-                            ('lang', 'ja'), ('title_id', '0100000000000000'), ('marker', 'empty'), ('msl_name', 'custom'), ('sign', 'Fixture identity')]:
+                            ('lang', 'ja'), ('title_id', '0100000000000000'), ('marker', 'empty'), ('msl_name', 'custom'), ('sign', 'Fixture identity'), ('art_focus', '0.3,0.5,1')]:
             with self.subTest(option=name): setattr(self.args, name, value); self.assert_repacked()
         for name in ('host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'env_file', 'icon', 'art', 'logo', 'about', 'manual', 'pso_pairs'):
             with self.subTest(path=name):
@@ -275,8 +288,8 @@ class PackReuse(unittest.TestCase):
         self.assertIn(c[c.index('-o') + 1], s)   # launcher.c's object, with its main
         sync = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('save_sync.c'))
         self.assertIn(sync[sync.index('-o') + 1], s)   # save_sync.c's object: the launcher sends the save once the host has exited
-        self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], ['Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherGuideFiles.swift', 'SaveSyncReport.swift',
-                                                                           'NXFont.swift'])
+        self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], ['Launcher.swift', 'MacFirstSync.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherGuideFiles.swift', 'SaveSyncReport.swift',
+                                                                           'NXFont.swift', 'LauncherPanel.swift', 'LauncherFocus.swift', 'NX18Look.swift', 'NX18Glass.swift', 'NXButtonGlyph.swift', 'NXButtonGlyphData.swift', 'NX18Card.swift', 'NX18Profile.swift', 'GameDocuments.swift', 'ArtFocus.swift'])
         self.assertIn('CoreText', [s[i + 1] for i, x in enumerate(s) if x == '-framework'])   # ui_font.h's registration
 
     def test_selected_file_modes_and_file_additions_and_removals_invalidate(self):
@@ -304,7 +317,7 @@ class PackReuse(unittest.TestCase):
         info = plistlib.loads((out / 'Contents/Info.plist').read_bytes())
         self.assertEqual(info['DMModuleFiles'], ['main.cuts.tsv', 'main.fixups.tsv', 'main.gates.tsv', 'main.obs.tsv', 'main.patched.bin', 'nro.tsv'])
         self.assertEqual(sorted(p.name for p in (out / 'Contents/Resources/dm/font').iterdir()), ['nintendo_ext.ttf'])
-        self.assertEqual(sorted(p.name for p in (out / 'Contents/Resources/pso').iterdir()), ['archive.tsv', 'gpu.mtl4a', 'prebuilt.tsv', 'rest_pairs.tsv'])
+        self.assertEqual(sorted(p.name for p in (out / 'Contents/Resources/pso').iterdir()), ['archive.tsv', 'gpu.mtl4a', 'prebuilt.tsv', 'rest_pairs.tsv', 'standins.tsv'])
         self.assert_reused()
 
     def test_output_path_and_optional_inputs_invalidate(self):
@@ -333,6 +346,62 @@ class PackReuse(unittest.TestCase):
         empty.rename(empty.with_name('renamed')); self.assert_repacked()
         shutil.rmtree(self.args.out); self.assert_repacked()
 
+    def test_data_bundles_reused_only_as_the_last_pack_left_them(self):
+        # a pack that changes the host clones the data bundles with their signatures; one whose files changed since the last pack (its seal in the app is its code hash only) is made again
+        def signed(): return {Path(c[-1]).name for c in self.commands if '--sign' in c}   # what the last pack signed
+        self.pack()
+        app, plugins = Path(self.args.out), Path(self.args.out) / 'Contents/PlugIns'
+        bundles = {'GameData.bundle', 'ShaderLibraries.bundle', 'PipelineArchive.bundle', 'AddOnContent.bundle'}
+        self.assertEqual({p.name for p in plugins.iterdir()}, bundles)
+        (self.tmp / 'dmhost').write_bytes(b'other host')
+        out = self.pack()
+        for label in ('game files', 'shader libraries', 'pipeline archive', 'add-on content'): self.assertIn(f'step: {label} (reused, signed)\n', out)
+        self.assertEqual(signed(), {'dmhost', app.name + '.partial'})
+        res = app / 'Contents/Resources'
+        changes = (('romfs/marker', lambda p: p.write_bytes(b'gamf')),   # the same size
+                   ('msl/msl/added.metallib', lambda p: p.write_bytes(b'x')), ('pso/gpu.mtl4a', Path.unlink), ('aoc/1/data', lambda p: p.chmod(0o600)))
+        for name, change in changes:
+            with self.subTest(change=name):
+                change(res / name); out = self.pack()
+                self.assertEqual(len([n for n in signed() if n.endswith('.bundle')]), 1)   # that bundle only
+                self.assertEqual(out.count('(reused, signed)'), 3)
+        self.assertEqual((app / 'Contents/Resources/romfs/marker').read_bytes(), b'game')
+        self.assertFalse((app / 'Contents/Resources/msl/msl/added.metallib').exists())
+        self.assertTrue((app / 'Contents/Resources/pso/gpu.mtl4a').is_file())
+        self.key.unlink(); self.args.name = 'Renamed'   # no record of what the last pack left: nothing is reused
+        self.pack(); self.assertEqual(signed() & bundles, bundles)
+
+    def test_large_files_are_not_read_for_the_keys(self):
+        # the shader libraries and the pipeline archive are keyed by stat, as the RomFS: a pack that changes only the host reads none of the game's data
+        self.pack(); (self.tmp / 'dmhost').write_bytes(b'other host')
+        real, read = pack_app.digest, []
+        with mock.patch.object(pack_app, 'digest', lambda p: (read.append(Path(p)), real(p))[1]): self.pack()
+        self.assertIn(self.tmp / 'dmhost', read)
+        self.assertFalse([p for p in read if p.parent in (self.tmp / 'msl', self.tmp / 'pso')])
+
+    def test_programs_in_data_bundles(self):
+        # a game of several programs: each other program's RomFS in a data bundle of its own, its libraries with the first's in ShaderLibraries, reused as the first program's
+        t = self.tmp
+        for d in ('p1/patched', 'p1/romfs', 'p1/msl', 'p1/profile', 'p1/html'): (t / d).mkdir(parents=True)
+        for n, b in (('patched/main.patched.bin', b'code1'), ('patched/main.fixups.tsv', b'f1'), ('romfs/data', b'game1'), ('msl/k.metallib', b'lib1'), ('profile/shader_map.tsv', b'map1'), ('html/index.html', b'page')):
+            (t / 'p1' / n).write_bytes(b)
+        self.args.program = ['\t'.join(['1', *(str(t / 'p1' / d) for d in ('patched', 'romfs', 'msl', 'profile', 'html'))])]
+        self.pack()
+        res, plugins = Path(self.args.out) / 'Contents/Resources', Path(self.args.out) / 'Contents/PlugIns'
+        self.assertTrue((res / 'p1/romfs').is_symlink())
+        self.assertEqual((res / 'p1/romfs').resolve(), (plugins / 'GameData1.bundle/Contents/Resources/p1/romfs').resolve())
+        self.assertEqual((res / 'p1/romfs/data').read_bytes(), b'game1'); self.assertEqual((res / 'p1/html/index.html').read_bytes(), b'page')
+        self.assertEqual((plugins / 'ShaderLibraries.bundle/Contents/Resources/msl/p1/msl/k.metallib').read_bytes(), b'lib1')
+        self.assertIn('DM_ROMFS=@R@/p1/romfs\tDM_MSL_DIR=@R@/msl/p1', (res / 'dm/programs.tsv').read_text())
+        (t / 'dmhost').write_bytes(b'other host')
+        self.assertEqual(self.pack().count('(reused, signed)'), 5)
+        (t / 'p1/romfs/data').write_bytes(b'game2')
+        out = self.pack()
+        self.assertIn('step: program 1 game files\n', out); self.assertEqual(out.count('(reused, signed)'), 4)
+        self.assertEqual((res / 'p1/romfs/data').read_bytes(), b'game2')
+        (t / 'p1/msl/k.metallib').write_bytes(b'lib2')
+        self.assertIn('step: shader libraries\n', self.pack())
+
     def test_unpacked_files_and_unselected_split_pairs_do_not_invalidate(self):
         self.pack()
         for name in ('msl/k.metal', 'msl/_b_build.json', 'msl/analysis/report.txt', 'patched/main.sites.tsv', 'profile/game.tsv',
@@ -360,6 +429,14 @@ class PackReuse(unittest.TestCase):
         self.assert_repacked()
         self.assertEqual([n for n in ('art.jpg', 'logo.png', 'about.json', 'manual.pdf') if (dm / n).exists()], [])
         self.assertEqual((dm / 'ThirdPartyNotices.txt').read_bytes(), b'notices')   # every app, art or none: the window's Acknowledgements (dm/tools/third_party_notices.py)
+
+    def test_art_focus_lands_beside_the_art(self):   # --art-focus (the NSP script's, x,y,zoom): Resources/dm/art_focus.json, only with art; the window's own framing replaces it
+        self.pack()
+        dm = Path(self.args.out) / 'Contents/Resources/dm'
+        self.assertFalse((dm / 'art_focus.json').exists())
+        self.args.art_focus = '0.25,0.6,1.5'; self.assert_repacked()   # in the reuse key
+        self.assertEqual(json.loads((dm / 'art_focus.json').read_text()), {'x': 0.25, 'y': 0.6, 'zoom': 1.5})
+        self.args.art = None; self.assert_repacked(); self.assertFalse((dm / 'art_focus.json').exists())   # no art, no framing
 
     def test_ui_font_lands_in_resources_dm_uifont(self):   # --ui-font: Resources/dm/uifont/ui.<ext> (never dm/font, the game's shared fonts) and its name in Info.plist; without it neither
         self.pack()
@@ -531,11 +608,13 @@ class App(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): shutil.rmtree(cls.tmp)
 
-    def launch(self, wait=False, app=None, args=(), **env):
+    def launch(self, wait=False, app=None, args=(), closed=None, **env):
         home = self.tmp / 'home'
         e = dict(HOME=str(home), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin', **{'DM_LAUNCHER': '0', 'DM_TEST_METAL4': '1', **env})   # never the settings window in a test; Metal 4 taken as there (the host is a stand-in)
         if wait: e['STANDIN_WAIT'] = '1'
-        return subprocess.Popen([(app or self.app) / 'Contents/MacOS/nxnative', *args], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        cmd = [(app or self.app) / 'Contents/MacOS/nxnative', *args]
+        if closed is not None: cmd = ['/bin/sh', '-c', f'exec "$@" {closed}>&-', 'sh', *cmd]   # started with that descriptor closed
+        return subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def host_run(self):
         out = {}
@@ -548,7 +627,7 @@ class App(unittest.TestCase):
         self.assertFalse(self.app.with_name(self.app.name + '.partial').exists())
         self.assertEqual(sorted(p.name for p in (c / 'MacOS').iterdir()), ['dmhost', 'nxnative'])
         self.assertEqual(sorted(p.name for p in (c / 'Resources/dm').iterdir()),
-                         ['ThirdPartyNotices.txt', 'c1_full.tsv', 'env.txt', 'font', 'launcher.json', 'main.changed.tsv', 'main.cuts.tsv', 'main.fixups.tsv', 'main.gates.tsv', 'main.obs.tsv', 'main.patched.bin', 'pso_manifest.tsv', 'pso_pairs.tsv',
+                         ['ThirdPartyNotices.txt', 'c1_full.tsv', 'env.txt', 'font', 'launcher.json', 'main.changed.tsv', 'main.cuts.tsv', 'main.fixups.tsv', 'main.gates.tsv', 'main.obs.tsv', 'main.patched.bin', 'nx18-manual.pdf', 'pso_manifest.tsv', 'pso_pairs.tsv',
                           'shader_map.tsv', 'shader_pairs.tsv'])   # the shader pairs: the pipeline prebuild's, without which hybrid draws have no stand-in
         self.assertEqual([p.name for p in (c / 'Resources/msl').iterdir()], ['b-0123456789ab.img'])   # the libraries only, as one file, not the compile cache
         sys.path.insert(0, str(Path(__file__).resolve().parents[1])); import romfs
@@ -578,9 +657,10 @@ class App(unittest.TestCase):
         p = plistlib.loads((self.app / 'Contents/Info.plist').read_bytes())
         self.assertEqual((p['CFBundleExecutable'], p['CFBundleName'], p['CFBundleIdentifier'], p['CFBundleShortVersionString']), ('nxnative', 'Game: Test', 'org.nxnative.01008cf01baac000', '1.0.1'))
         self.assertEqual((p['DMTitleID'], p['DMLanguage'], p['DMRomfsMarker'], p['CFBundleIconFile']), (TID, 'fr', 'region_common/audio/edward.bfsar', 'AppIcon'))
-        self.assertIs(p['LSSupportsGameMode'], False)   # macOS's Game Mode holds the GPU at its lowest clock (frame-rate.md)
+        self.assertIs(p['LSSupportsGameMode'], True)   # on again since the macOS 27.3 recheck (frame-rate.md, macOS Game Mode holds the GPU at its lowest clock)
         self.assertEqual(p['DMSettings'], [])   # launcher.json's settings, as the saved choices they accept: none here
         self.assertRegex(p['DMCommit'], r'^[0-9a-f]{12}(\+dirty)?$')   # the packing checkout (scripts/bug_report.py, the host's start line)
+        self.assertEqual(p['DMRelease'], (REPO / 'dm/RELEASE').read_text().split()[0])   # NX 18's release name, shown on the Gate with the commit
         self.assertEqual(p['DMChain'], '0123456789ab')   # the chain of the libraries packed (msl/b-<chain>)
 
     def test_packed_language_is_the_lists(self):   # --lang a game lacks: the Game language row's default (settings.py: the game's first), with or without the window
@@ -598,7 +678,8 @@ class App(unittest.TestCase):
         after the launch environment, the player's env.txt and the bundle's, and ignored with DM_SAVED_CHOICES=0"""
         domain = f'org.nxnative.test.{uuid.uuid4().hex}'   # never a real game's domain
         listed = {'schema': 1, 'game': TID, 'settings': [
-            {'env': 'DM_FPS_TARGET', 'kind': 'choice', 'section': 'Game', 'label': 'Frame rate', 'note': '', 'default': '60', 'options': [['30', '30 fps'], ['60', '60 fps']]},
+            {'env': 'DM_FPS_TARGET', 'kind': 'choice', 'section': 'Game', 'label': 'Frame rate', 'note': '', 'default': '60', 'options': [['30', '30 fps'], ['60', '60 fps']],
+             'preset': {'battery': '30'}},   # a preset row: the saved 30 is Battery Saver (DM_PRESET, frame generation's only)
             {'env': 'DM_RENDER_SCALE', 'kind': 'range', 'section': 'Game', 'label': 'Render scale', 'note': '', 'default': '1.0', 'min': 0.5, 'max': 1.0, 'step': 0.05},
             {'env': 'DM_FPS_HOLD', 'kind': 'toggle', 'section': 'Performance', 'label': 'Hold', 'note': '', 'default': 'on', 'on': 'on', 'off': 'off'},
             {'env': 'DM_LANG', 'kind': 'choice', 'section': 'Game', 'label': 'Language', 'note': '', 'default': 'fr', 'options': [['fr', 'French'], ['ja', 'Japanese']]},
@@ -634,6 +715,13 @@ class App(unittest.TestCase):
             self.assertEqual((r['DM_BOTH'], r['DM_BAKED']), ('player', '1'))   # the player's env.txt and the bundle's win over a saved choice
             self.assertNotIn('DM_OPMODE', r)
             self.assertEqual((r['DM_ENV_FILE_KEYS'], r['DM_ENV_LAUNCH_KEYS']), ('DM_BOTH DM_BAKED', ''))   # what the settings window keeps: the env files' variables
+            log = (self.tmp / f'home/Library/Logs/nxnative/{TID}.log').read_text   # read when called
+            # Frame generation off (no DM_FRAMEGEN, every player who leaves it so): the saved choices and nothing else, no DM_PRESET and no line for it
+            self.assertNotIn('DM_PRESET', r); self.assertNotIn('DM_PRESET', log())
+            r = run(app, DM_FRAMEGEN='1')   # frame generation on: the preset the saved choices make, for its Battery Saver step-aside
+            self.assertEqual(r['DM_PRESET'], 'battery'); self.assertIn('launcher: DM_PRESET=battery', log())
+            r = run(app, DM_FRAMEGEN='1', DM_PRESET='quality')   # the launch's own value stays
+            self.assertEqual(r['DM_PRESET'], 'quality'); self.assertNotIn('launcher: DM_PRESET=', log())
             r = run(app, DM_FPS_TARGET='60', DM_RENDER_SCALE='0.5')   # a front end's launch overrides: they win, and are not saved
             self.assertEqual((r['DM_FPS_TARGET'], r['DM_RENDER_SCALE']), ('60', '0.5'))
             self.assertEqual(r['DM_ENV_LAUNCH_KEYS'], 'DM_FPS_TARGET DM_RENDER_SCALE')   # the window shows them fixed ("Set at launch")
@@ -642,6 +730,10 @@ class App(unittest.TestCase):
             self.assertEqual(subprocess.run(['defaults', 'read', domain, 'launcher.DM_FPS_TARGET'], capture_output=True, text=True).stdout.strip(), '30')
             r = run(app, DM_SAVED_CHOICES='0')
             self.assertEqual((r.get('DM_FPS_TARGET'), r.get('DM_RENDER_SCALE'), r['DM_LANG']), (None, None, 'fr'))
+            # The settings model (Launcher.swift dm_mac_preset_env) is built only with frame generation on: its init says this line again, launcher.c's saved_choices says it once
+            self.assertEqual((log().count('saved choices ignored (DM_SAVED_CHOICES=0)'), r.get('DM_PRESET')), (1, None))
+            r = run(app, DM_SAVED_CHOICES='0', DM_FRAMEGEN='1')
+            self.assertEqual((log().count('saved choices ignored (DM_SAVED_CHOICES=0)'), r.get('DM_PRESET')), (2, 'balanced'))
             save('DM_RENDER_SCALE', '-float', '0.75')   # not a string
             self.assertNotIn('DM_RENDER_SCALE', run(app))
             save('DM_RENDER_SCALE', '-string', ' 0.75')   # a number the iPhone's settings screen would not take either
@@ -655,6 +747,71 @@ class App(unittest.TestCase):
         finally:
             subprocess.run(['defaults', 'delete', domain], capture_output=True)
             Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
+
+    def test_cloud_saves_place(self):
+        """launcher.c dm_mac_cloud_place: DM_SAVE_SYNC from the launch environment > the NX 18 card's choice (nx18.cloud) > the NX 18 folder by default when one is connected and
+        there and the game has no own folder > its own folder (cloudSaves.folder) > off; the NX 18 folder only with the Profile switch on. The log names the place, never a path.
+        Then the layout: the Mac's save sent through the NX 18 folder is the file an iPhone's host reads through the same folder (<folder>/<title ID>/save.dmsync, cloud_path)"""
+        domain = f'org.nxnative.test.{uuid.uuid4().hex}'   # never a real game's domain; HOME is the test's own (never the real NX 18 folder)
+        home = self.tmp / 'home'; logs = home / 'Library/Logs/nxnative'; line = home / 'Library/Application Support/nxnative/nx18-folder'
+        nx, own, gone = self.tmp / 'iCloud/NX 18 Player', self.tmp / 'iCloud/Game Own', self.tmp / 'iCloud/Gone'
+        nx.mkdir(parents=True); own.mkdir(parents=True); line.parent.mkdir(parents=True, exist_ok=True)
+        a = types.SimpleNamespace(**vars(self.args)); a.out = str(self.tmp / 'Cloud.app'); a.icon = None; a.bundle_id = domain
+        with mock.patch.object(pack_app, 'sign', lambda *x: None), mock.patch('sys.stdout'): pack_app.pack(a)
+        app = self.tmp / 'Cloud.app'
+
+        def pref(key, value):
+            if value is None: subprocess.run(['defaults', 'delete', domain, key], capture_output=True)
+            else: subprocess.run(['defaults', 'write', domain, key, *(['-bool', value] if value in ('YES', 'NO') else ['-string', value])], check=True)
+
+        def run(own_folder=None, choice=None, connected=None, profile=None, **env):
+            pref('cloudSaves.folder', None if own_folder is None else str(own_folder)); pref('nx18.cloud', choice); pref('nx18.profile', profile)
+            if connected: line.write_text(f'{connected}\n')
+            else: line.unlink(missing_ok=True)
+            p = self.launch(app=app, **env); out = p.communicate(timeout=30)[0].decode()
+            self.assertEqual(p.returncode, 7, out)
+            text = (logs / f'{TID}.log').read_text()
+            ours = '\n'.join(ln for ln in text.splitlines() if ln.startswith('launcher:'))   # the launcher's lines (the host's save sync names its file: save_sync.c)
+            for folder in (nx, own, gone): self.assertNotIn(str(folder), ours, 'no path in the launcher lines (privacy)')
+            return self.host_run().get('DM_SAVE_SYNC'), text
+
+        try:
+            self.assertEqual(run()[0], None)   # nothing chosen, nothing connected: off
+            sync, log = run(own_folder=own)
+            self.assertEqual(sync, str(own)); self.assertIn("launcher: cloud saves through this game's own folder", log)
+            sync, log = run(connected=nx)   # an NX 18 folder connected (the card, Beam) and no own folder: the NX 18 folder, chosen or not
+            self.assertEqual(sync, str(nx)); self.assertIn('launcher: cloud saves through the NX 18 folder', log)
+            self.assertEqual(run(own_folder=own, connected=nx)[0], str(own))   # an own folder and no choice: it stays (existing players' saves do not move by themselves)
+            self.assertEqual(run(own_folder=own, connected=nx, choice='shared')[0], str(nx))   # the card's NX 18 folder
+            self.assertEqual(run(connected=nx, choice='own')[0], None)   # the card's Own folder, with none chosen: off
+            self.assertEqual(run(own_folder=own, connected=nx, choice='shared', profile='NO')[0], str(nx))   # the card's choice holds with the switch off (as on the iPhone): Off moves the save first
+            self.assertEqual(run(connected=nx, profile='NO')[0], None)   # the default needs the switch on
+            self.assertEqual(run(own_folder='', connected=nx)[0], None)   # turned off ("" stored): this Mac keeps its own save, the default never syncs it
+            self.assertEqual(run(own_folder='', connected=nx, choice='shared')[0], str(nx))
+            sync, log = run(own_folder=own, connected=gone, choice='shared')   # the connected folder is not there (iCloud Drive off): its own folder, and the log says why
+            self.assertEqual(sync, str(own)); self.assertIn('the NX 18 folder, which is not connected or cannot be reached now; they go through its own folder', log)
+            self.assertEqual(run(connected=gone)[0], None)
+            self.assertEqual(run(own_folder=own, connected=nx, choice='shared', DM_SAVE_SYNC=str(own))[0], str(own))   # the launch's DM_SAVE_SYNC wins over everything
+            # The layout: a save this Mac sends through the NX 18 folder lands at <NX 18>/<title ID>/save.dmsync, and the host reading that folder with the title as the iPhone
+            # names it (dm_save_title, any case) reads the same file
+            save = home / f'Library/Application Support/nxnative/{TID}/save'; (save / 'slot.bin').write_bytes(b'mac save')
+            run(connected=nx)
+            cloud = nx / TID / 'save.dmsync'
+            self.assertTrue(cloud.is_file(), sorted(str(x) for x in nx.rglob('*')))
+            phone = self.tmp / 'phone-save'; phone.mkdir()
+            (self.tmp / 'report.c').write_text('#include <stdio.h>\n#include "save_sync.h"\nint main(int c, char **v) { char out[1024]; '
+                                               'if (save_sync_report(v[1], v[2], v[3], 2000, out, sizeof out)) return 1; puts(out); return 0; }\n')
+            subprocess.run(['xcrun', 'clang', '-arch', 'arm64', '-I', REPO / 'dm/host', '-o', self.tmp / 'report', self.tmp / 'report.c', REPO / 'dm/host/save_sync.c'], check=True)
+            mac = subprocess.run([self.tmp / 'report', save, TID, nx], capture_output=True, text=True, check=True).stdout
+            phone_line = subprocess.run([self.tmp / 'report', phone, TID.lower(), nx], capture_output=True, text=True, check=True).stdout
+            chash = dict(kv.split('=', 1) for kv in mac.split())['chash']
+            self.assertNotEqual(chash, '-', mac)
+            self.assertIn('cloud=1', phone_line); self.assertEqual(dict(kv.split('=', 1) for kv in phone_line.split())['chash'], chash, phone_line)
+        finally:
+            subprocess.run(['defaults', 'delete', domain], capture_output=True)
+            Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
+            line.unlink(missing_ok=True)
+            shutil.rmtree(home / f'Library/Application Support/nxnative/{TID}/save', ignore_errors=True)
 
     def test_signed(self):   # ad-hoc, both the host and the bundle, never the hardened runtime (it refuses the executable memory the host makes for the game's code)
         for target in (self.app, self.app / 'Contents/MacOS/dmhost'):
@@ -702,6 +859,20 @@ class App(unittest.TestCase):
         p = self.launch(); p.communicate(timeout=30)   # an app built without one: nothing set, nothing logged
         r = self.host_run(); self.assertNotIn('DM_UI_FONT', r); self.assertNotIn('DM_UI_FONT_NAME', r); self.assertNotIn('ui font', logs.read_text())
 
+    def test_launch_with_a_standard_descriptor_closed(self):
+        """Started with 2 (or 1) closed, open() gave the log that very descriptor and the launcher closed it after the dup2s, so the next file opened took it. Now every line is
+        in the log, the launcher's and the host's, and the file the host opens first (host_run.txt) gets none (dm/host/log_redirect.h; t_log_redirect covers the other mixes)"""
+        log, run = self.tmp / f'home/Library/Logs/nxnative/{TID}.log', self.tmp / 'home/host_run.txt'
+        for closed in (2, 1):
+            with self.subTest(closed=closed):
+                p = self.launch(closed=closed); out = p.communicate(timeout=30)[0]
+                self.assertEqual(p.returncode, 7)
+                text = log.read_text()
+                for line in (f'launcher: Game: Test ({TID}), host ', 'launcher: no settings window', 'launcher: the host exited with 7', 'standin host output', 'standin host error output'):
+                    self.assertIn(line, text)
+                self.assertNotIn('standin host', run.read_text()); self.assertNotIn('launcher:', run.read_text())
+                self.assertNotIn(b'launcher:', out)
+
     def test_sigterm(self):   # forwarded to the host, whose exit code comes back
         p = self.launch(wait=True)
         for _ in range(100):
@@ -714,7 +885,8 @@ class App(unittest.TestCase):
     def test_missing_data(self):
         broken = self.tmp / 'Broken.app'; shutil.rmtree(broken, ignore_errors=True)
         subprocess.run(['/bin/cp', '-R', self.app, broken], check=True)
-        shutil.rmtree(broken / 'Contents/Resources/romfs')
+        r = broken / 'Contents/Resources/romfs'
+        shutil.rmtree(r.resolve() if r.is_symlink() else r)   # the data itself: in its data bundle, behind the link
         (self.tmp / 'home/alert.txt').unlink(missing_ok=True)
         p = subprocess.run([broken / 'Contents/MacOS/nxnative'], env=dict(HOME=str(self.tmp / 'home'), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin'), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 1)
@@ -728,6 +900,33 @@ class App(unittest.TestCase):
         self.assertFalse((home / 'host_run.txt').exists())
         self.assertIn('does not support Metal 4', (home / 'alert.txt').read_text())
         self.assertIn('does not support Metal 4', (home / f'Library/Logs/nxnative/{TID}.log').read_text())
+
+    def test_data_bundles(self):
+        # the game's files sit in signed nested bundles (Contents/PlugIns/<name>.bundle) behind links in Resources, and the app's signature holds them by hash
+        r = Path(self.app) / 'Contents/Resources/romfs'
+        self.assertTrue(r.is_symlink())
+        self.assertEqual(r.resolve(), (Path(self.app) / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs').resolve())
+        self.assertFalse((Path(self.app) / 'Contents/PlugIns/GameData.bundle/Contents/MacOS').exists())   # data only: no executable
+        self.assertEqual(len(json.loads(Path(f'{self.app}.key').read_text())['data']['GameData']), 64)
+        subprocess.run(['codesign', '--verify', '--strict', self.app], check=True, capture_output=True)
+        seal = plistlib.loads((Path(self.app) / 'Contents/_CodeSignature/CodeResources').read_bytes())['files2']
+        self.assertIn('cdhash', seal['PlugIns/GameData.bundle'])
+        self.assertFalse(any(k.startswith('PlugIns/GameData.bundle/') for k in seal))
+
+    def test_data_bundles_repacked(self):
+        # another host: the data bundles are cloned with their signatures; a data file changed in the app since: its bundle is made again. Each result verifies whole (--deep reads every file)
+        out, host = self.tmp / 'Repack.app', self.tmp / 'host-other'
+        subprocess.run(['xcrun', 'clang', '-arch', 'arm64', '-O1', '-o', host, self.tmp / 'host.c'], check=True)
+        args = argparse.Namespace(**{**vars(self.args), 'out': str(out)})
+        def pack():
+            with contextlib.redirect_stdout(io.StringIO()) as o: pack_app.pack(args)
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', out], check=True, capture_output=True)
+            return o.getvalue()
+        pack(); args.host = str(host)
+        self.assertEqual(pack().count('(reused, signed)'), 4)
+        data = out / 'Contents/Resources/romfs/region_common/audio/edward.bfsar'; data.write_bytes(b'snf')
+        self.assertEqual(pack().count('(reused, signed)'), 3)
+        self.assertEqual(data.read_bytes(), b'snd')
 
     def test_missing_modules(self):
         for missing in (('main.patched.bin',), ('main.fixups.tsv',), ('main.patched.bin', 'main.fixups.tsv')):
@@ -797,7 +996,7 @@ class App(unittest.TestCase):
         msls = sum(p.stat().st_size for pat in pack_app.MSL_FILES for p in Path(a.msl).glob(pat) if p.is_file() and p.name != '_b_build.json')
         pso = sum(p.stat().st_size for pat in pack_app.PSO_FILES for p in Path(a.pso).glob(pat))
         with mock.patch.object(pack_app, 'can_clone', lambda *a: False), mock.patch.object(pack_app, 'tree_bytes', lambda d: 0), \
-             mock.patch.object(shutil, 'disk_usage', lambda p: types.SimpleNamespace(free=(1 << 30) + msls + pso - 1)), contextlib.redirect_stdout(io.StringIO()) as o:
+             mock.patch.object(shutil, 'disk_usage', lambda p: types.SimpleNamespace(free=(1 << 30) + msls + pso - 1)), mock.patch.object(pack_app.vol_space, 'important_bytes', lambda p: None), contextlib.redirect_stdout(io.StringIO()) as o:
             with self.assertRaisesRegex(SystemExit, 'the app needs'): pack_app.pack(a)
         self.assertEqual(o.getvalue(), ''); self.assertFalse(Path(a.out).exists())
 
@@ -809,7 +1008,7 @@ class App(unittest.TestCase):
         lists = sum(p.stat().st_size for d, pats in (('patched', pack_app.MODULE_FILES), ('msl', pack_app.MSL_FILES), ('pso', pack_app.PSO_FILES))
                     for pat in pats for p in (self.tmp / d).glob(pat) if p.is_file() and p.name != '_b_build.json')
         with mock.patch.object(pack_app, 'can_clone', can_clone), mock.patch.object(pack_app, 'tree_bytes', tree_bytes), \
-             mock.patch.object(shutil, 'disk_usage', lambda p: types.SimpleNamespace(free=(1 << 30) + lists - 1)), contextlib.redirect_stdout(io.StringIO()):
+             mock.patch.object(shutil, 'disk_usage', lambda p: types.SimpleNamespace(free=(1 << 30) + lists - 1)), mock.patch.object(pack_app.vol_space, 'important_bytes', lambda p: None), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(SystemExit, 'the app needs'): pack_app.pack(a)
         self.assertEqual(len(probed), 5); self.assertEqual(counted, [(self.tmp / 'aoc').resolve()])
 
@@ -856,7 +1055,7 @@ class Script(unittest.TestCase):
              mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: 'applegpu_g14s'), mock.patch.object(nsp, 'say', self.said.append):
             nsp.mac_app(sys.executable, REPO, out, 0x01008CF01BAAC000, tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader/cache' if gfx == 'nvn' else tmp / 'shader',
                         kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''),
-                        gpu_option=kw.get('gpu_option', True), **{k: kw[k] for k in ('art', 'about', 'manual', 'logo', 'ui_font') if k in kw})
+                        gpu_option=kw.get('gpu_option', True), **{k: kw[k] for k in ('art', 'about', 'manual', 'logo', 'ui_font', 'art_focus') if k in kw})
         self.pso_cmd = next((c for c in ran if c[1].endswith('pso_offline.py')), None)   # before the packer
         self.settings_cmd = next(c for c in ran if c[1].endswith('dm/games/settings.py'))
         c = ran[-1]; return {c[i]: c[i + 1] for i in range(3, len(c) - 1) if c[i].startswith('--')}, tmp
@@ -885,6 +1084,11 @@ class Script(unittest.TestCase):
         self.assertEqual((o['--art'], o['--logo'], o['--about'], o['--manual']), (str(art), str(logo), str(about), str(manual)))
         o, _ = self.pack_cmd('nvn', art=art)
         self.assertEqual(o['--art'], str(art)); self.assertNotIn('--logo', o); self.assertNotIn('--about', o); self.assertNotIn('--manual', o)
+
+    def test_art_focus_option(self):   # --art-focus goes to the packer with the art, never without it
+        o, _ = self.pack_cmd('nvn', art=Path('/b/art/art.jpg'), art_focus='0.25,0.5,1')
+        self.assertEqual(o['--art-focus'], '0.25,0.5,1')
+        o, _ = self.pack_cmd('nvn', art_focus='0.25,0.5,1'); self.assertNotIn('--art-focus', o)
 
     def test_ui_font_options(self):   # --ui-font / UI_FONT (ui_font_info's path and PostScript name) go to the packer; without one, no option
         o, _ = self.pack_cmd('nvn', ui_font=(Path('/f/My UI.ttf'), 'MyUI-Regular', 'My UI'))
@@ -1027,7 +1231,7 @@ class SeenShaders(unittest.TestCase):   # --seen-shaders: the keys, the partial 
             self.assertEqual(len(self.ran), 1, self.ran)   # own_compilers.py alone
             cmd, env = self.ran[0]
             self.assertEqual(cmd[2:], [str(self.sh / 'pkg'), str(self.sh / 'partial'), a, b])
-            self.assertEqual((env['DMSH_CAS'], env['DMSH_TARGETS']), (str(self.sh / 'cache/cas.db'), 'mac')); self.assertNotIn('IOSOUT', env)
+            self.assertEqual((env['DMSH_CAS'], env['DMSH_TARGETS']), (str(self.sh / 'cache'), 'mac')); self.assertNotIn('IOSOUT', env)
             self.assertFalse(old.exists()); self.assertTrue((self.sh / f'partial/b-{self.CHAIN}/k_b.metallib').is_file())
             self.assertFalse((self.sh / f'partial/b-{self.CHAIN}/inputs.tsv').exists()); self.assertFalse((self.tmp / 'c1_full.tsv').exists())   # no stamp: unlisted shaders are not proven safe
             self.assertEqual(self.build([a, b]), self.sh / 'partial'); self.assertEqual(self.ran, [])   # reused

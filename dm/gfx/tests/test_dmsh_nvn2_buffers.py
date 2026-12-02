@@ -10,7 +10,7 @@ ULDC64_C0_20 = (0x000fe20000000a00, 0x0000080000047ab9)   # ULDC.64 UR4, c[0][0x
 ULDC64_C0_10 = (0x000fe20000000a00, 0x0000040000047ab9)   # ULDC.64 UR4, c[0][0x10]
 LDG_UR4 = (0x000ea200081e8900, 0x00000004ff057981)       # LDG.E R5, [UR4] (Ra = RZ)
 ULDCX = (0x000fe40008000800, 0x0000040004057ab9)         # ULDC UR5, cx[UR4][0x10], a word (bit 91: the bank's handle in the uniform register at 24)
-MOV_R5_UR5 = (0x000fe20008000000, 0x0000000500057c02)    # MOV R5, UR5
+MOV_R5_UR5 = (0x000fe20008000f00, 0x0000000500057c02)    # MOV R5, UR5 (the whole lane mask at 72..75, as compilers write it)
 SUATOM_R5 = (0x004ea200001ee000, 0x00000c05030c7593)     # SUATOM.ADD on image slot 0 (c0 word 12), adding R5: keeps R5 alive
 ULDC64_C29_10 = (0x000fe20000000a00, 0x0000040000047ab9 | 29 << 54)   # ULDC.64 UR4, c[29][0x10]: the pixel stage's buffer bank, entry 1
 LDG_R0_UR4 = (0x000ea200081e8900, 0x00000004ff007981)    # LDG.E R0, [UR4] (Ra = RZ): colour 0's x, so it stays
@@ -81,6 +81,24 @@ class Nvn2Buffers(unittest.TestCase):
         res = self.translate(b''.join(inst(*i) for i in code), [1, 0, 0, 0x40, 0, 0, 0, 0x10])
         self.assertEqual([t for t in res['textures'] if t['cbuf_slot'] not in (0, 2)], [], res['textures'])   # no texture named by a word of the uniform buffer
         self.assertTrue(any(t['array'] > 32 for t in res['textures']), res['textures'])   # the pool array
+
+    def test_indexed_native_c0_texture_handles_use_the_driver_table(self):
+        # Fast Fusion's fog: the byte offset comes from a uniform, LDC reads c0[offset], and a fixed c0 sampler word is ORed in. With 1 UBO, 4 combined textures and 4 separate
+        # textures, native separate textures start at 0x40 and the sampler at 0x60. Canonical c2 has the separate textures at 0x168 and the sampler at 0x568.
+        ldc = (0x000fe20000000800, 0x0000000006067b82)
+        sampler = (MOV_R6_C3_10[0], 0xa02 | 0x7000 | 7 << 16 | 0x60 << 38)
+        combine = (LOP3_R6_OR_SAMPLER[0], 0x212 | 0x7000 | 6 << 16 | 6 << 24 | 7 << 32)
+        code = [MOV_R6_C3_10, ldc, sampler, combine, TEX_LZ_R6, SUATOM_R7, EXIT]
+        res = self.translate(b''.join(inst(*i) for i in code), [1, 0, 4, 0x70, 0, 4, 1])
+        self.assertTrue(any(t['cbuf_slot'] == (2 | 3 << 16) and t['handle'] == 0x10568000 for t in res['textures']), res['textures'])
+        self.assertFalse(any(t['cbuf_slot'] & 0xffff == 0 for t in res['textures']), res['textures'])
+        self.assertFalse(any(c['slot'] == 0 for c in res['cbufs']), res['cbufs'])
+
+    def test_indexed_native_c0_combined_handles_use_the_driver_table(self):
+        ldc = (0x000fe20000000800, 0x0000000006067b82)
+        res = self.translate(b''.join(inst(*i) for i in [MOV_R6_C3_10, ldc, TEX_LZ_R6, SUATOM_R7, EXIT]), [1, 0, 4, 0x50, 0])
+        self.assertTrue(any(t['cbuf_slot'] == 2 and t['handle'] == 0 for t in res['textures']), res['textures'])
+        self.assertFalse(any(c['slot'] == 0 for c in res['cbufs']), res['cbufs'])
 
 
     def test_a_handle_read_as_2d_and_as_a_2d_array_is_an_array(self):

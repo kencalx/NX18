@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # dm/tools/gpuprof.py: the host's [gpuprof] and [ab] lines (DM_NVN_GPUPROF, DM_AB) parsed from a synthetic log, the per-frame totals, the groupings and the A/B medians
-import contextlib, importlib.util, io, os, sys, tempfile, unittest
+import contextlib, importlib.util, io, tempfile, unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -80,6 +80,45 @@ class GpuProf(unittest.TestCase):
         # the reference is the largest colour pass, not the 2048x2048 shadow map: an 800x450 pass is half of 1600x900 per axis
         e = self.frames[1800][0]._replace(colors=1, draws=5)
         self.assertEqual(gpuprof.class_key(e, 1600 * 900), 'half, >2 draws'); self.assertEqual(gpuprof.class_key(e, 3200 * 1800), 'quarter, >2 draws')
+
+    def test_sites(self):   # DM_NVN_PASS_LR: the call site at the line's end, with its caller or alone; a line without one is "no site"
+        log = [rp(2400, 0, 30.0, 40, 64, 64, 1, 0, 1, 0.0, 16, 16, 92, 0) + ' site main+0x24a9e4 from main+0x2611f0',
+               rp(2400, 1, 20.0, 41, 32, 32, 1, 0, 1, 40.0, 4, 4, 92, 0) + ' site main+0x24a9e4 from main+0x2611f0',
+               rp(2400, 2, 50.0, 42, 1600, 900, 1, 0, 1, 70.0, 0, 5625, 115, 0) + ' pcm site main+0x23dbf0',
+               rp(2400, 3, 5.0, 43, 16, 16, 1, 0, 1, 130.0, 1, 1, 70, 0)]
+        frames, _ = gpuprof.parse(log)
+        self.assertEqual([e.site for e in frames[2400]], ['main+0x24a9e4 from main+0x2611f0', 'main+0x24a9e4 from main+0x2611f0', 'main+0x23dbf0', ''])
+        d = {r[0]: r for r in gpuprof.aggregate(frames, 'site')[0]}
+        self.assertEqual(set(d), {'main+0x24a9e4 from main+0x2611f0', 'main+0x23dbf0', 'no site'})
+        self.assertAlmostEqual(d['main+0x24a9e4 from main+0x2611f0'][1], 2.0); self.assertAlmostEqual(d['main+0x24a9e4 from main+0x2611f0'][2], 50.0)
+        self.assertEqual(self.frames[600][0].site, '')   # the logs before it name none
+
+    def test_site_targets(self):   # DM_NVN_PASS_ALT_RT: the targets as a pass_alternate shape after the site, part of the group; a cube; a row with targets and no site
+        log = [rp(2400, 0, 30.0, 40, 128, 128, 1, 1, 1, 0.0, 16, 16, 92, 252) + ' site main+0xb50eae4 rt 128x128:92/252',
+               rp(2400, 1, 20.0, 41, 64, 64, 1, 1, 1, 40.0, 4, 4, 115, 252) + ' site main+0xb50eae4 rt 64x64:115/252',
+               rp(2400, 2, 10.0, 42, 64, 64, 1, 1, 1, 50.0, 4, 4, 115, 252) + ' site main+0xb50eae4 rt 64x64:115/252',
+               rp(2400, 3, 5.0, 43, 32, 32, 1, 0, 1, 60.0, 1, 1, 92, 0) + ' site main+0x24a9e4 from main+0x2611f0 rt cube:92',
+               rp(2400, 4, 5.0, 44, 16, 16, 1, 0, 1, 70.0, 1, 1, 70, 0) + ' rt 16x16:70/0']
+        frames, _ = gpuprof.parse(log)
+        self.assertEqual([e.site for e in frames[2400]], ['main+0xb50eae4 rt 128x128:92/252', 'main+0xb50eae4 rt 64x64:115/252', 'main+0xb50eae4 rt 64x64:115/252',
+                                                         'main+0x24a9e4 from main+0x2611f0 rt cube:92', 'rt 16x16:70/0'])
+        d = {r[0]: r for r in gpuprof.aggregate(frames, 'site')[0]}
+        self.assertAlmostEqual(d['main+0xb50eae4 rt 64x64:115/252'][1], 2.0); self.assertAlmostEqual(d['main+0xb50eae4 rt 64x64:115/252'][2], 30.0)   # one call site, apart by its targets
+
+    def test_keys(self):   # DM_NVN_PASS_KEY: --by key groups by the first draw's shaders (vs / fs on the row) and the shape; a row without them is "no key"
+        log = [rp(2400, 0, 30.0, 40, 1920, 1080, 1, 0, 1, 0.0, 0, 8100, 115, 0) + ' tex 77 vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00',
+               rp(2400, 1, 20.0, 41, 1920, 1080, 1, 0, 1, 40.0, 0, 8100, 115, 0) + ' tex 78 vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00',
+               rp(2400, 2, 25.0, 42, 1920, 1080, 1, 0, 1, 70.0, 0, 8100, 115, 0) + ' tex 79 vs 1a2b3c4d5e6f7081 fs 0011223344556677 site main+0x1426eb0',
+               rp(2400, 3, 5.0, 43, 960, 540, 1, 0, 1, 100.0, 0, 2025, 115, 0) + ' tex 80 vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00',
+               rp(2400, 4, 5.0, 44, 16, 16, 1, 0, 1, 110.0, 1, 1, 70, 0)]
+        frames, _ = gpuprof.parse(log)
+        self.assertEqual(frames[2400][0].key, 'vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00'); self.assertEqual(frames[2400][4].key, '')
+        self.assertEqual(frames[2400][2].site, 'main+0x1426eb0')   # the site still parses after the key
+        d = {r[0]: r for r in gpuprof.aggregate(frames, 'key')[0]}
+        self.assertEqual(len(d), 4)   # one shape and shaders (two passes), its other fragment shader, its half size, and the row with no key
+        full = [k for k in d if k.startswith('vs 1a2b3c4d5e6f7081 fs 99aabbccddeeff00 1920x1080')]
+        self.assertEqual(len(full), 1); self.assertAlmostEqual(d[full[0]][1], 2.0); self.assertAlmostEqual(d[full[0]][2], 50.0)
+        self.assertTrue(any(k.startswith('no key ') for k in d))
 
     def test_ab(self):
         phases = gpuprof.parse_ab(LOG)

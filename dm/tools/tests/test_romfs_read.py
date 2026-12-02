@@ -61,6 +61,25 @@ class ReadImage(unittest.TestCase):
         with romfs.open(self.virtual / 'data/game.zip', 'rb') as f, zipfile.ZipFile(f) as z:
             self.assertEqual(z.read('member'), b'archive member')
 
+    def test_unbuffered_read_clamps_and_avoids_overreading(self):
+        sizes = []
+        real_pread = romfs._os.pread
+        def spy_pread(fd, n, off):
+            sizes.append(n)
+            return real_pread(fd, n, off)
+        with patch.object(romfs._os, 'pread', side_effect=spy_pread):
+            with romfs.open(self.virtual / 'data/archive', 'rb', buffering=0) as f:
+                self.assertEqual(f.read(32), self.data[:32])
+                self.assertEqual(f.read(0), b'')
+                f.seek(len(self.data) - 6)
+                self.assertEqual(f.read(1 << 30), self.data[-6:])
+                self.assertEqual(f.read(16), b'')
+            with self.assertRaises(ValueError): f.read(1)
+            with romfs.open(self.virtual / 'a', 'rb', buffering=0) as f:
+                self.assertEqual(f.read(-1), b'prefix!')
+                self.assertEqual(f.read(), b'')
+        self.assertEqual(sizes, [32, 6, 7])
+
     def test_build_scanners_discover_the_same_inputs_from_image_and_folder(self):
         with patch.dict(os.environ, DM_GAME='010020D01AD24000'):
             import shader_split
@@ -155,7 +174,7 @@ class ExtractImage(unittest.TestCase):
                 bad[f'bad{i}.nro'] = bytes(body); good[f'good{i}'] = bytes([0x60 + i]) * 0x10000
             for name, data in {**bad, **good}.items(): (src / name).write_bytes(data)
             project = root / 'fixture.csproj'
-            project.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>'
+            project.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><RollForward>Major</RollForward>'
                                '<StartupObject>Fixture</StartupObject><AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup><ItemGroup>'
                                f'<Compile Include="{REPO}/dm/tools/nx_extract/Program.cs" Link="Extractor.cs" />'
                                '<PackageReference Include="LibHac" Version="0.19.0" /></ItemGroup></Project>')
@@ -186,7 +205,7 @@ class ExtractImage(unittest.TestCase):
             data = b'\x00\x01\x02\xff' * (2 << 20)
             (src / 'data/large').write_bytes(data); (src / 'zero').touch()
             project = root / 'fixture.csproj'
-            project.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>'
+            project.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><RollForward>Major</RollForward>'
                                '<StartupObject>Fixture</StartupObject><AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup><ItemGroup>'
                                f'<Compile Include="{REPO}/dm/tools/nx_extract/Program.cs" Link="Extractor.cs" />'
                                '<PackageReference Include="LibHac" Version="0.19.0" /></ItemGroup></Project>')

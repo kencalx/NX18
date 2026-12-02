@@ -4,15 +4,20 @@ and the host writes the variables the profile decides on (hle_fpslock.c: the fra
 ue_texture_pool).
 A TAutoConsoleVariable is a global in main's data: its static constructor loads the name (adrp + add), registers it through IConsoleManager (a blr), takes the object's address (adrp + add)
 and stores the variable's value pointer at +0x10 (str x0, [xN, #0x10]); the value holds the game thread's copy, then the render thread's. The same sequence registers every variable in the
-Unreal games here: Yoshi's Crafted World (UE 4.1x, UTF-32 names), Pikmin 4 (4.26), OCTOPATH TRAVELER II and DRAGON QUEST VII Reimagined (4.27, UTF-16), OCTOPATH TRAVELER 0 (UE 5, a
-base constructor called between the address and the store) and FINAL FANTASY RESONANCE (5.6); OCTOPATH TRAVELER (4.18) inlines it, addressing the objects from a page base made far
+Unreal games here: Yoshi's Crafted World (UE 4.1x, UTF-32 names), Pikmin 4 (4.26), OCTOPATH TRAVELER II and DRAGON QUEST VII Reimagined (4.27, UTF-16), Hogwarts Legacy (4.27, UTF-8),
+OCTOPATH TRAVELER 0 (UE 5, a base constructor called between the address and the store) and FINAL FANTASY RESONANCE (5.6); OCTOPATH TRAVELER (4.18) inlines it, addressing the objects from a page base made far
 before the name (registered_at, base_of). A name registered at two objects gives none, with a [RED] reason.
 Usage on its own: ue_cvar.py <module>... (the objects of NAMES in each)"""
 import re, struct, sys, os
 
 # The variables the host may write: the engine's frame limit, its present interval (rhi., or nvn. in the Switch RHI of UE 4.18), the texture streaming pool, and a game's own frame-limit
 # variable a profile names with ue_fps_cvar (SHIN MEGAMI TENSEI V: Vengeance's Project.FrameRateLimit, which its settings apply to t.MaxFPS). A name a profile names must be listed here
-NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit')
+# r.DynamicRes.FrameTimeBudget: the dynamic resolution's frame-time budget, written at the target's frame time (hle_fpslock.c; upstream NXNative 62a38b800)
+NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit', 'r.DynamicRes.FrameTimeBudget')
+# Variables registered as a reference to an engine global (FAutoConsoleVariableRef: the name in x1, the int's address in x2 of the registration), found as the int itself and named
+# '&<name>' in the fixups: g.TimeToBlockOnRenderFence, the milliseconds the game thread waits on its render fence per pass before it runs its own tasks again (1 in UE 4.27 and 5.6;
+# FFrameEndSync::Sync, hle_uecvar.c ue_fence_block_ms)
+REFS = ('g.TimeToBlockOnRenderFence',)
 RET = 0xD65F03C0
 
 def adrp_page(w, pc):
@@ -125,8 +130,8 @@ def find(img, text_end, ro_off, data_off, name):
     """(main's offset of the TAutoConsoleVariable registered under name, reason), or (None, why not); why starts '[RED] ' when the name is registered at more than one object"""
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     objs = set()
-    for z in (2, 4):   # TCHAR: UTF-16 (UE 4.2x and 5), UTF-32 (older Switch builds)
-        pat = name.encode('utf-16-le' if z == 2 else 'utf-32-le') + b'\0' * z
+    for z in (1, 2, 4):   # TCHAR: UTF-8 (8-bit TCHAR builds such as Hogwarts Legacy's UE 4.27), UTF-16 (UE 4.2x and 5), UTF-32 (older Switch builds)
+        pat = name.encode({1: 'utf-8', 2: 'utf-16-le', 4: 'utf-32-le'}[z]) + b'\0' * z
         s = img.find(pat, ro_off, data_off)
         while s >= 0:
             if s % z == 0:
@@ -148,12 +153,38 @@ def find(img, text_end, ro_off, data_off, name):
     o = objs.pop()
     return o, f'{name} at {o:#x}'
 
+def find_ref(img, text_end, ro_off, data_off, name):
+    """(main's offset of the int registered by reference under name, reason), or (None, why not): an add x1 of the name after an adrp x1 of its page, then within 8 words an adrp x2
+    and add x2, x2 (the int's address), the one int every such registration names"""
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    ints = set()
+    for z in (2, 4):
+        pat = name.encode('utf-16-le' if z == 2 else 'utf-32-le') + b'\0' * z
+        s = img.find(pat, ro_off, data_off)
+        while s >= 0:
+            if s % z == 0:
+                add = struct.pack('<I', 0x91000021 | (s & 0xFFF) << 10); j = -1
+                while (j := img.find(add, j + 1, text_end)) >= 0:
+                    if j % 4 or j < 4 or not is_adrp(word(j - 4)) or word(j - 4) & 31 != 1 or adrp_page(word(j - 4), j - 4) != s & ~0xFFF: continue
+                    for k in range(j + 4, min(j + 36, text_end - 4), 4):
+                        w, x = word(k), word(k + 4)
+                        if is_adrp(w) and w & 31 == 2 and x & 0xFFC003FF == 0x91000042: ints.add(adrp_page(w, k) + ((x >> 10) & 0xFFF)); break
+            s = img.find(pat, s + z, data_off)
+    if not ints: return None, f'{name}: not registered by reference'
+    if len(ints) > 1: return None, f'[RED] {name}: registered by reference to {len(ints)} ints (' + ', '.join(f'{o:#x}' for o in sorted(ints)) + ')'
+    o = ints.pop()
+    return o, f'{name} (a reference) at {o:#x}'
+
 def find_all(img, text_end, ro_off, data_off):
-    """{name: offset} of the NAMES registered once, and the reasons of those not found (a [RED] one first)"""
+    """{name: offset} of the NAMES registered once ('&' + name for REFS: the int's offset), and the reasons of those not found (a [RED] one first)"""
     found, why = {}, []
     for n in NAMES:
         o, r = find(img, text_end, ro_off, data_off, n)
         if o is not None: found[n] = o
+        else: why.append(r)
+    for n in REFS:
+        o, r = find_ref(img, text_end, ro_off, data_off, n)
+        if o is not None: found['&' + n] = o
         else: why.append(r)
     return found, sorted(why, key=lambda r: not r.startswith('[RED] '))
 

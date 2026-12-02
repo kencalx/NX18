@@ -16,7 +16,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             RunOptimizationPasses(context.Blocks, context.ResourceManager);
 
+            // nxnative: zero-gradient cube compares between SAM and RAM take explicit LOD 0 (upstream NXNative fb7c1a308)
+            if (context.UsedFeatures.HasFlag(FeatureFlags.SampleMask))
+            {
+                SampleMask.RunPass(context.Blocks, context.GpuAccessor);
+                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            }
+
             // TODO: Some of those are not optimizations and shouldn't be here.
+
+            // nxnative: buffer-texture handles spilled to local memory and reloaded (upstream NXNative fb7c1a308)
+            if (context.UsedFeatures.HasFlag(FeatureFlags.LocalMemory))
+            {
+                BindlessLocalMemory.RunPass(context.Blocks);
+            }
 
             GlobalToStorage.RunPass(context.Hfm, context.Blocks, context.ResourceManager, context.GpuAccessor, context.TargetLanguage);
 

@@ -128,7 +128,9 @@ class UnrealMemory(unittest.TestCase):
         }
         keys = pg.guess(facts, hooks=set())
         reserve, alias, stack = (int(keys[k][0], 0) for k in ('mem_reserve', 'mem_alias', 'mem_stack'))
-        self.assertGreaterEqual(alias, 64 * 1024**3)
+        # An iPhone reserves the profile's block as it is: 5 GB is the total proven on a phone (issue #2278: a 64 GB block stopped Dispatch at launch)
+        self.assertLessEqual(reserve, 5 * 1024**3)
+        self.assertGreaterEqual(alias, 4 * 1024**3)
         # mem_init puts the modules before the alias region, then stacks and the heap.
         heap = reserve - 0x10000000 - alias - stack
         self.assertGreaterEqual(heap, 128 * pg.MiB)
@@ -259,6 +261,29 @@ class AddressRegions(unittest.TestCase):
 
     def test_no_table(self):
         self.assertEqual(pg.region_findings('', 0x118000000), [])
+
+
+class HeaderReads(unittest.TestCase):
+    def test_read_exact_assembles_short_reads(self):
+        # upstream 457630720: the header scans read unbuffered, and _read_exact puts short reads together without losing bytes
+        class ShortStream:
+            def __init__(self, data): self._d = data; self._i = 0
+            def read(self, n):
+                chunk = self._d[self._i:self._i + min(n, 3)]
+                self._i += len(chunk)
+                return chunk
+        self.assertEqual(pg._read_exact(ShortStream(b'0123456789abcdef'), 10), b'0123456789')
+        self.assertEqual(pg._read_exact(ShortStream(b'short'), 32), b'short')
+        self.assertEqual(pg._read_exact(ShortStream(b''), 32), b'')
+        self.assertEqual(pg._read_exact(ShortStream(b'abc'), 0), b'')
+
+    def test_romfs_files_reads_only_the_header(self):
+        import tempfile, pathlib
+        with tempfile.TemporaryDirectory() as t:
+            root = pathlib.Path(t) / 'romfs'; (root / 'assets').mkdir(parents=True)
+            (root / 'assets/big.bin').write_bytes(b'A' * 65536); (root / 'assets/small.bin').write_bytes(b'tiny')
+            got = sorted(pg.romfs_files(root))
+        self.assertEqual(got, [('/assets/big.bin', 65536, b'A' * 32), ('/assets/small.bin', 4, b'tiny')])
 
 
 if __name__ == '__main__':

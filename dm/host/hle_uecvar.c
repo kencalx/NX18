@@ -18,8 +18,32 @@ uint64_t dm_ue_cvar(const char *name) {
 // device profile sets it (DRAGON QUEST VII Reimagined: 200 on the Switch, 1000 on Windows) and the streaming manager reads it again whenever it changes. The host raises a smaller
 // value the game sets to the target, whenever the game sets it back; a larger one, or -1 (no pool size: the engine sizes its pool otherwise), stays. The profile key applies on the
 // Mac; on iOS only DM_UE_TEXTURE_POOL turns it on (Documents/env.txt), until an iPhone run shows the memory fits. DM_UE_TEXTURE_POOL=0 leaves the game's value
+// ue_fence_block_ms: g.TimeToBlockOnRenderFence, the milliseconds the game thread waits on its render fence per pass at each frame's end before it runs its own queued tasks
+// and waits again (FFrameEndSync::Sync -> GameThreadWaitForTask -> FEvent::Wait -> nn::os::TimedWaitEvent; FINAL FANTASY RESONANCE main+0x1521290, SHIN MEGAMI TENSEI V: Vengeance
+// has the same variable, both 1 as shipped). A reference to an engine int (FAutoConsoleVariableRef: ue_cvar.py REFS, '&' + name in the fixups), read at every pass, so the host
+// writes it whenever it differs (an ini or the console may set it). Longer passes still end on the fence's signal; at 1 ms FINAL FANTASY RESONANCE's game thread took about 10-14
+// timed wakes a frame (NX18-X2.0 s1-ghidra-2026-11-29.md E9). DM_UE_FENCE_BLOCK_MS=<ms> overrides the profile (1 = as shipped, 0 = the game's own, whatever it sets)
+static void ue_fence_block_tick(const uint8_t *base) {
+    static int state = -1, target, nlog; static uint64_t off;
+    if (!state) return;
+    if (state < 0) {
+        state = 0;
+        const char *e = getenv("DM_UE_FENCE_BLOCK_MS");
+        target = e && *e ? atoi(e) : DM_GAME_UE_FENCE_BLOCK_MS;
+        if (target <= 0 || target > 33) { if (e && *e && strcmp(e, "0")) LOG("[RED] DM_UE_FENCE_BLOCK_MS=%s: must be 0 (the game's own) or 1 to 33 ms; the game's own", e); return; }
+        off = dm_ue_cvar("&g.TimeToBlockOnRenderFence");
+        if (!off) { LOG("[RED] main: Unreal g.TimeToBlockOnRenderFence not found in main by the rewriter (ue_cvar.py REFS; %d ms not applied)", target); return; }
+        LOG("main: Unreal g.TimeToBlockOnRenderFence at main+%#llx: the game thread's render fence waits in passes of %d ms (%s)", (unsigned long long)off, target, e && *e ? "DM_UE_FENCE_BLOCK_MS" : "game profile ue_fence_block_ms");
+        state = 1;
+    }
+    int32_t cur, *p = (int32_t *)(uintptr_t)(base + off);
+    if (!rd((uint64_t)(uintptr_t)p, &cur, sizeof cur) || cur == target) return;
+    dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, target, __ATOMIC_RELAXED);
+    if (nlog < 4) { nlog++; LOG("main: Unreal g.TimeToBlockOnRenderFence %d → %d ms", cur, target); }
+}
 void dm_ue_cvar_tick(void) {
     static int state = -1, target, nlog; static uint64_t obj_off; static const char *src;
+    { static const uint8_t *mb; static int looked; if (!looked) { looked = 1; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) mb = g_mod[i].base; } if (mb) ue_fence_block_tick(mb); }
     if (!state) return;
     if (state < 0) {
         state = 0;

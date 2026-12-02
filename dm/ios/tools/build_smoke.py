@@ -18,11 +18,15 @@ import sys
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games'))
 import game
+sys.path.insert(0, str(REPO / 'dm/ios/tools'))
+import devices
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new scratch directory for inputs and build products')
+    parser.add_argument('--device', choices=tuple(devices.DEVICES), default=devices.DEFAULT,
+                        help='the device the app is built for (dm/ios/tools/devices.py; default iphone): ipad also runs the project\'s CPU check on the linked app')
     args = parser.parse_args()
     profile = game.load(os.environ.get('GAME') or os.environ.get('DM_GAME'))
     root = args.output.resolve()
@@ -49,7 +53,8 @@ def main():
         (patched / f'{name}.patched.bin').write_bytes(bytes(0x10000))
         fixups = patched / f'{name}.fixups.tsv'
         fixups.write_text('# TEXT_END 0x4000\n# PATCH_OFF 0xc000\n'
-                          '# KEY_PAGE_OFF 0x8000\n# KEY_PAGE_SIZE 0x4000\n')
+                          '# KEY_PAGE_OFF 0x8000\n# KEY_PAGE_SIZE 0x4000\n'
+                          '# ALIAS_CUT\t0x100\t1f2003d5\t00000000\n')
         shutil.copyfile(fixups, tables / fixups.name)
 
     env = dict(os.environ, GAME=profile.id, DM_GAME=profile.id,
@@ -64,7 +69,7 @@ def main():
 
     config = run(sys.executable, ios / 'tools/gen_build.py', REPO / 'dm/host', gen, capture=True).stdout
     flags = run(sys.executable, ios / 'tools/gen_embed.py', patched, gen / 'embed.S', *modules, capture=True).stdout.strip()
-    (gen / 'dm.xcconfig').write_text(config + f'OTHER_LDFLAGS = $(inherited) $(DM_FRAMEWORKS) {flags}\n')
+    (gen / 'dm.xcconfig').write_text(config + devices.xcconfig(args.device) + f'OTHER_LDFLAGS = $(inherited) $(DM_FRAMEWORKS) {flags}\n')
     run('xcodegen', 'generate')
 
     # Exercise the real resource-copy phase with tiny, clearly synthetic data.
@@ -101,7 +106,15 @@ def main():
         raise RuntimeError('The app does not carry the third-party notices at dm/ThirdPartyNotices.txt')
     if (app / '_CodeSignature').exists() or (app / 'embedded.mobileprovision').exists():
         raise RuntimeError('The smoke-test app must be unsigned')
-    print(f'iOS smoke build passed: {executable}', flush=True)
+    family = info.get('UIDeviceFamily')
+    if family != [int(f) for f in devices.device(args.device)['family'].split(',')]:
+        raise RuntimeError(f'UIDeviceFamily {family} is not the {args.device} build\'s ({devices.device(args.device)["family"]})')
+    if args.device != devices.DEFAULT:   # the project's phase ran it too; checked here as well, so the smoke build fails whatever the phase's environment
+        import cpu_scan
+        found, n = cpu_scan.scan(executable, devices.device(args.device)['cpu'])
+        if found: raise RuntimeError(f'{sum(found.values())} of {n} instructions the {devices.device(args.device)["cpu"]} lacks: {dict(found.most_common(8))}')
+        print(f'CPU check: {n} instructions, none the {devices.device(args.device)["cpu"]} lacks', flush=True)
+    print(f'iOS smoke build passed ({args.device}, {devices.device(args.device)["cpu"]}): {executable}', flush=True)
 
 
 if __name__ == '__main__':

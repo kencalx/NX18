@@ -103,3 +103,24 @@ if [ -n "$DM_RESOURCE_PSO" ]; then
 else
     rm -rf "$APP/pso"
 fi
+# The player's NX 18 Profile, which NX 18 Beam puts in every game it installs (DM_PROFILE_SEED, a build setting on its xcodebuild line; NX18Profile.swift applySeed): a folder with
+# profile.stamp goes to <App>/NX18ProfileSeed; without one the app has none (a build after Beam's leaves no older seed behind)
+if [ -n "${DM_PROFILE_SEED:-}" ] && [ -f "$DM_PROFILE_SEED/profile.stamp" ]; then
+    mkdir -p "$APP/NX18ProfileSeed"; /usr/bin/rsync -a --delete -- "$DM_PROFILE_SEED/" "$APP/NX18ProfileSeed/" || die "copy the profile seed"
+else
+    rm -rf "$APP/NX18ProfileSeed"
+fi
+# The controls for all my games, which Beam puts beside it (DM_CONTROLS_SEED; LauncherSettings.swift NX18Controls.applySeed): a folder with controls.txt goes to
+# <App>/NX18ControlsSeed; without one the app has none
+if [ -n "${DM_CONTROLS_SEED:-}" ] && [ -f "$DM_CONTROLS_SEED/controls.txt" ]; then
+    mkdir -p "$APP/NX18ControlsSeed"; /usr/bin/rsync -a --delete -- "$DM_CONTROLS_SEED/" "$APP/NX18ControlsSeed/" || die "copy the controls seed"
+else
+    rm -rf "$APP/NX18ControlsSeed"
+fi
+# This game's own controls from Beam's game page (DM_GAME_CONTROLS_SEED; TouchLayout.swift NX18TouchLayout.applySeed, LauncherSettings.swift NX18Controls.applyGameSeed): a folder
+# with touch_layout.txt or controls.txt goes to <App>/NX18GameControlsSeed; without one the app has none
+if [ -n "${DM_GAME_CONTROLS_SEED:-}" ] && { [ -f "$DM_GAME_CONTROLS_SEED/touch_layout.txt" ] || [ -f "$DM_GAME_CONTROLS_SEED/controls.txt" ]; }; then
+    mkdir -p "$APP/NX18GameControlsSeed"; /usr/bin/rsync -a --delete -- "$DM_GAME_CONTROLS_SEED/" "$APP/NX18GameControlsSeed/" || die "copy the game controls seed"
+else
+    rm -rf "$APP/NX18GameControlsSeed"
+fi

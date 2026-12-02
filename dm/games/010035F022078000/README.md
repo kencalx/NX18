@@ -58,3 +58,8 @@ General changes first needed here; each applies to every game:
 - Past the tutorial's first steps: the rest of the tutorial, the episodes, other stages and characters, the add-on characters.
 - Speed at 60 and 120 judged by eye in the tutorial battle only; not compared over the same inputs at both rates.
 - No IPA built, nothing run on an iPhone.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 399 rows (0 `S`, 395 `R`, 4 `C`) upstream NXNative's seed imports `cab873fa6` and `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 399 rows. Every row checks clean against this shader map; 319 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 3 rows (0 `S`, 3 `R`, 0 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 402 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

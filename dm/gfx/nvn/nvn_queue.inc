@@ -4,6 +4,7 @@
 
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *);
+void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket);   // hle_vi.c: a frame's present is in the present queue with this ticket (the layer's frame history)
 
 // Ready continuations of NVN queues share the renderer's one ordered Metal queue.
 // An unresolved wait parks its queue, never the submitting CPU or another queue.
@@ -14,11 +15,12 @@ typedef struct nq_node {
     unsigned kind, mode, closed, waiting; volatile uint32_t *event; uint32_t value;   // event, mode, value: an NQ_EVENT node's wait
     struct nq_signal { volatile uint32_t *word; unsigned mode; uint32_t value; } *signals; unsigned nsignals, signals_cap;   // an NQ_COMMANDS node's GPU event signals in recorded order, issued at its completion (nq_event_issued)
     struct nq_signal signal0; uint64_t signal_set;   // signal0: the first signal, so a node of one signal (split mode) allocates no array (nq_pooled); signal_set: this node's mark in nq_signal_words (nq_signal_on)
-    uint64_t wait_fence, event_predecessor, wait_since; unsigned wait_kind, wait_said; const sync_t *sync_source; nq_receipt *receipt;   // wait_since, wait_said: a wait that holds the queue past 5 s is logged once
+    uint64_t wait_fence, event_predecessor, wait_since; unsigned wait_kind, wait_said, wait_present; const sync_t *sync_source; nq_receipt *receipt, *next_receipt;   // wait_since, wait_said: a wait that holds the queue past 5 s is logged once
+    // wait_present, next_receipt: a wait on a deferred acquire's sync (fenced 4, nq_snapshot_sync): receipt is the image's own last present, whose texture comes back first, next_receipt the present after it
     tex_t texture; double period; int crop[4];
 } nq_node;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
-typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame; } nq_job;
+typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, submitted, written, seq; } nq_job;   // seq: its place in enqueue order (nq_enqueue)   // submitted: guest ns of its nvnQueueSubmitCommands (mtl_sub_ready); written: the dirty-page clock then (mtl_sub_cpu_limit)
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     free(j->objects.keys); free(j->objects.vals); free(j);
@@ -38,7 +40,7 @@ static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payloa
 }
 static const cap_ops nq_snapshot_ops={nq_snapshot_address,nq_snapshot_object};
 typedef struct nq_queue {
-    struct nq_queue *next; uint64_t serial, physical, present, copy; int origin;
+    struct nq_queue *next; uint64_t serial, physical, present, copy, wait_passed, wait_written; int origin;   // wait_passed: guest ns a wait it held for passed (mtl_sub_ready); wait_written: the dirty-page clock when its last wait was passed (mtl_sub_cpu_limit)
     nq_job *first, *last; nq_receipt *tail;
 } nq_queue;
 static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -47,6 +49,40 @@ static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
 static _Atomic uint64_t nq_event_polls;   // the replay's 1 ms polls for a mapped event word that ended by their timeout (the threads line, power_line): one host wakeup each
+// DM_NVN_EVWAIT_TRACE (diagnostic, off by default): what the replay's 1 ms polls wait for (docs/reference/frame-rate.md "The replay's 1 ms event polls"). A queue parked on an
+// event word with no GPU write of it queued polls every 1 ms until the word holds the value (mapped_event_wait in nq_worker): Ocarina of Time's time out 224-327 times a second.
+// The game's nvnEventSignal and the GPU's signals publish the word (nq_event_publish) and wake the replay, so a word that times out is written some other way. With the switch on, each
+// timed-out poll counts the words waited on then (by word and queue: nq_evt_timeout), nvnEventInitialize names each word's pool and offset (nq_evt_register), each publish its kind
+// (CPU: nvnEventSignal; GPU: a command buffer's signal), and the queue line's frame writes a line of the words that timed out most since the last (nq_evt_text). All under nq_mu
+static _Atomic int nq_evt=-1;   // 1 on (DM_NVN_EVWAIT_TRACE set, not 0), read at the first event made; a unit test may set it
+static int nq_evt_on(void) {
+    if(atomic_load_explicit(&nq_evt,memory_order_relaxed)<0) { const char *e=getenv("DM_NVN_EVWAIT_TRACE"); int v=e && *e && strcmp(e,"0"); atomic_store_explicit(&nq_evt,v,memory_order_relaxed); if(v) LOG("[nvn] DM_NVN_EVWAIT_TRACE: the replay's timed-out 1 ms event polls are counted by word, its pool and offset, the queue and who last wrote it (a line every 300 frames)"); }
+    return atomic_load_explicit(&nq_evt,memory_order_relaxed);
+}
+static inline int nq_evt_set(void) { return atomic_load_explicit(&nq_evt,memory_order_relaxed)>0; }   // the hooks: on, and no getenv
+enum { NQ_EVT_WORDS=4096, NQ_EVT_WAITS=64 };
+typedef struct { volatile uint32_t *word; const void *pool; uint64_t pool_size; int64_t off; uint64_t cpu, gpu; int last; } nq_evt_word;   // last: 0 no publish seen, 1 CPU, 2 GPU
+typedef struct { volatile uint32_t *word; uint64_t queue, n, seen; uint32_t want; unsigned mode; } nq_evt_wait;   // n: timed-out polls while this queue waited on this word; seen: n at the last line
+static nq_evt_word nq_evt_words[NQ_EVT_WORDS]; static unsigned nq_evt_nwords;
+static nq_evt_wait nq_evt_waits[NQ_EVT_WAITS]; static unsigned nq_evt_nwaits; static uint64_t nq_evt_lost;   // lost: timeouts of waits past the table
+static nq_evt_word *nq_evt_word_of(volatile uint32_t *w,int add) {   // under nq_mu; NULL when absent (add 0) or the table is full
+    unsigned k=(unsigned)(((uintptr_t)w>>2)*0x9e3779b1u)&(NQ_EVT_WORDS-1);
+    for(unsigned i=0;i<NQ_EVT_WORDS;i++,k=(k+1)&(NQ_EVT_WORDS-1)) {
+        if(nq_evt_words[k].word==w) return &nq_evt_words[k];
+        if(!nq_evt_words[k].word) { if(!add || nq_evt_nwords>=NQ_EVT_WORDS*3/4) return NULL; nq_evt_nwords++; nq_evt_words[k].word=w; return &nq_evt_words[k]; }
+    }
+    return NULL;
+}
+// nvnEventInitialize (hle_nvn.c): word is the event's, at off in the pool whose storage is pool (size bytes)
+static void nq_evt_register(volatile uint32_t *word,const void *pool,uint64_t size,int64_t off) {
+    if(nq_evt_on()<=0) return;
+    pthread_mutex_lock(&nq_mu); nq_evt_word *e=nq_evt_word_of(word,1); if(e) { e->pool=pool; e->pool_size=size; e->off=off; } pthread_mutex_unlock(&nq_mu);
+}
+static void nq_evt_publish(volatile uint32_t *word,uint64_t gpu_fence) {   // under nq_mu
+    nq_evt_word *e=nq_evt_word_of(word,1); if(!e) return;
+    if(gpu_fence) { e->gpu++; e->last=2; } else { e->cpu++; e->last=1; }
+}
+static void nq_evt_timeout(void);   // after the queues (nq_queue): every queue parked on a word, counted
 // The last GPU write of each event word not yet landed: its submission's fence, and for a WRITE signal the value it leaves (exact). A wait the queued value satisfies needs no
 // completion: its continuation is encoded after the writer's on the one ordered Metal queue, as the next submission of one NVN queue is, and memory the writer's completion lands
 // on the CPU (reports, render-target readbacks) is that same in-flight case. An ADD's result depends on the writes landing before it, so such a wait still waits for them
@@ -131,6 +167,7 @@ enum { NQ_POOL_MAX=1024 };
 static nq_node *nq_node_pool; static nq_receipt *nq_receipt_pool; static unsigned nq_node_npool, nq_receipt_npool;
 static int nq_pool=-1;   // 1 free lists and inline signal, 0 off (a unit test may set it directly)
 static _Atomic uint64_t nq_stat_nodes, nq_stat_nodes_pooled, nq_stat_receipts, nq_stat_receipts_pooled, nq_stat_no_spare;
+static _Atomic uint64_t nq_stat_bulk_runs, nq_stat_bulk_recs;   // DM_NVN_NQ_BULK: runs copied whole into a node and the records in them (plain and compact), for the queue line
 static int nq_pooled(void) {
     if(nq_pool<0) { const char *e=getenv("DM_NVN_NODE_POOL"); int on=!(e && !strcmp(e,"0")); if(!on) LOG("[nvn] queue nodes and receipts allocated one by one (DM_NVN_NODE_POOL=0)"); nq_pool=on; }
     return nq_pool;
@@ -160,8 +197,17 @@ static void nq_put(nq_receipt *r) {
     if(nq_pooled()) { os_unfair_lock_lock(&nq_pool_mu); if(nq_receipt_npool<NQ_POOL_MAX) { r->spare_next=nq_receipt_pool; nq_receipt_pool=r; nq_receipt_npool++; r=NULL; } os_unfair_lock_unlock(&nq_pool_mu); }
     free(r);
 }
-static void nq_set_sync(sync_t *s,nq_receipt *r) { if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence); r->refs++; s->fence=(uintptr_t)r; s->fenced=3; }
-void nvn_sync_release(sync_t *s) { pthread_mutex_lock(&nq_mu); if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence); s->fenced=0; s->fence=0; pthread_mutex_unlock(&nq_mu); }
+// What a sync holds goes before it is set again (nq_mu held): its receipt (fenced 3), or its reference to a deferred acquire (fenced 4, hle_nvn.c acq_defer_t), whose last reference gives
+// back the receipts the acquire still held
+static void nq_sync_drop(sync_t *s) {
+    if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence);
+    else if(s->fenced==4) { uint64_t tk,nx; acq_defer_unref_take((acq_defer_t *)(uintptr_t)s->fence,&tk,&nx); nq_put((nq_receipt *)(uintptr_t)tk); nq_put((nq_receipt *)(uintptr_t)nx); }
+}
+static void nq_set_sync(sync_t *s,nq_receipt *r) { nq_sync_drop(s); r->refs++; s->fence=(uintptr_t)r; s->fenced=3; }
+void nvn_sync_release(sync_t *s) { pthread_mutex_lock(&nq_mu); nq_sync_drop(s); s->fenced=0; s->fence=0; pthread_mutex_unlock(&nq_mu); }
+// A deferred acquire's sync (DM_NVN_ACQ_DEFER): the sync takes the reference the acquire made for it. nvn_sync_ref_acq: a reference of the caller's own, 0 when the sync no longer holds one
+void nvn_sync_set_acq(sync_t *s,uint64_t handle) { pthread_mutex_lock(&nq_mu); nq_sync_drop(s); s->fence=handle; s->fenced=4; pthread_mutex_unlock(&nq_mu); }
+uint64_t nvn_sync_ref_acq(const sync_t *s) { pthread_mutex_lock(&nq_mu); uint64_t h=s->fenced==4?s->fence:0; if(h) acq_defer_ref((acq_defer_t *)(uintptr_t)h); pthread_mutex_unlock(&nq_mu); return h; }
 static nq_queue *nq_get(queue_t *q) {
     nq_queue *p=nq_queues; while(p && p->serial!=q->serial) p=p->next;
     if(!p) { p=calloc(1,sizeof *p); if(!p) die("queue state allocation failed"); p->serial=q->serial; p->origin=q->origin_ll; p->next=nq_queues; nq_queues=p; }
@@ -171,6 +217,7 @@ static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->publis
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
+    if(s->fenced==4) { *fence=0; return 1; }   // a deferred acquire's handle is no fence (nvnSyncWait waits on it itself: hle_nvn.c acq_sync_wait)
     if(!s->fenced) return 0; *fence=s->fence; return 1;
 }
 void nvn_queue_gpu_progress(void) {
@@ -180,6 +227,7 @@ void nvn_queue_gpu_progress(void) {
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
+    if(nq_evt_set()) nq_evt_publish(word,gpu_fence);   // DM_NVN_EVWAIT_TRACE: who wrote it (the switch is read when the first event is made, nq_evt_register)
     if(mode==1) atomic_fetch_add_explicit((_Atomic uint32_t *)word,value,memory_order_release);
     else atomic_store_explicit((_Atomic uint32_t *)word,value,memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
@@ -189,12 +237,22 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
         if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? gpu_fence>=n->event_predecessor : nq_event_pending(word)<=mtl_completed_fence()) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) { n->event=NULL; n->wait_fence=gpu_fence; }
     }
     pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    dm_evpoll_publish(word);   // a guest thread's poll of this word sleeping (hle_thread.c, DM_NVN_EVPOLL_WAKE): woken now, not at its timer
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
 static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
     n->wait_kind=s->fenced; n->wait_fence=s->fence;
     if(s->fenced==3) { n->receipt=(nq_receipt *)(uintptr_t)s->fence; n->receipt->refs++; }
+    // A deferred acquire's sync (fenced 4, hle_nvn.c acq_defer_t; upstream c17a54984): while its wait has not run, the image's own last present is waited for here, its texture
+    // given back (wait_present, as the acquire's ticket wait did); then the GPU end of the present after it (next_receipt, DM_NVN_ACQ_NEXT), else the commits the deferred acquire
+    // holds (wait_fence: at the acquire, or when its wait ended if the game submitted nothing since), as the acquire's sync was. The display pacing stays on the CPU (nvnSyncWait, or the window's next acquire)
+    else if(s->fenced==4) {
+        uint64_t tk=0,nx=0,gf=0; acq_defer_snap((acq_defer_t *)(uintptr_t)s->fence,&tk,&nx,&gf);
+        n->wait_fence=gf;
+        if(tk) { n->receipt=(nq_receipt *)(uintptr_t)tk; n->receipt->refs++; n->wait_present=1; }
+        if(nx) { n->next_receipt=(nq_receipt *)(uintptr_t)nx; n->next_receipt->refs++; }
+    }
 }
 // The submit-cost probes run once per nvn_queue_submit and once per replayed COMMANDS or PRESENT node, so in split mode once per GPU event signal. By default a reading is one THREAD_BASIC_INFO
 // call on a port kept per thread (hle_nvn.c thr_times) plus thread_selfcounts: about 0.9 us a scope on an M4 Max. DM_NVN_SUBMIT_PROBES=full keeps the earlier reading, clock_gettime for the CPU
@@ -205,19 +263,27 @@ static int nq_probe_full(void) {
     if(nq_probes_full<0) { const char *e=getenv("DM_NVN_SUBMIT_PROBES"); nq_probes_full=e && !strcmp(e,"full"); if(nq_probes_full) LOG("[nvn] submit-cost probes: full (DM_NVN_SUBMIT_PROBES=full): clock_gettime plus a thread port made and released per reading"); }
     return nq_probes_full;
 }
-typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;   // a scope's start; nq_cost_end returns its wall and CPU time in the same fields
+typedef struct { uint64_t wall, cpu, instr, cycles, sys, out, pin, flt; } nq_cost;   // pin / flt: the process's page-ins and faults at the start (nq_task_events)   // a scope's start; nq_cost_end returns its wall and CPU time in the same fields
+// The wall time this thread spent out of its scope (nq_sub_yield: the replay's lends of g_sub_mu, counted as its g_sub_mu waits instead): left out of the scope's wall time
+static __thread uint64_t nq_cost_out_ns;
 static nq_cost nq_cost_begin(void) {
-    nq_cost c={.wall=now_ns()};
+    nq_cost c={.wall=now_ns(),.out=nq_cost_out_ns}; nq_task_events(&c.pin,&c.flt);
     if(nq_probe_full()) { c.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); c.sys=thr_sys_ns(); } else thr_times(&c.cpu,&c.sys);
     thr_counts(&c.instr,&c.cycles); return c;
 }
-static nq_cost nq_cost_end(nq_cost c) {
-    int full=nq_probe_full(); uint64_t dw=now_ns()-c.wall, cpu=0, sys=0, ins, cyc;
+static nq_cost nq_cost_end_role(nq_cost c, int replay);
+static nq_cost nq_cost_end(nq_cost c) { return nq_cost_end_role(c, 0); }
+// replay: the scope is a replayed node's (the replay's own work), else a submit on the game's thread; the long-frame line splits them (g_lfs, hle_nvn.c)
+static nq_cost nq_cost_end_role(nq_cost c, int replay) {
+    int full=nq_probe_full(); uint64_t dw=now_ns()-c.wall, cpu=0, sys=0, ins, cyc, out=nq_cost_out_ns-c.out; dw=dw>out?dw-out:0;
     if(full) cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); else thr_times(&cpu,&sys);
     thr_counts(&ins,&cyc); if(full) sys=thr_sys_ns();
     uint64_t dc=cpu-c.cpu;
     atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
     atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
+    { uint64_t pin=0,flt=0; nq_task_events(&pin,&flt); const int k0=replay ? 0 : 1;
+      if(c.pin|c.flt) { atomic_fetch_add_explicit(&g_lfs_pin[k0],pin-c.pin,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_flt[k0],flt-c.flt,memory_order_relaxed); } }
+    { const int k=replay ? 0 : 1; atomic_fetch_add_explicit(&g_lfs_wall[k],dw,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_cpu[k],dc,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_sys[k],sys-c.sys,memory_order_relaxed); }
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,sys-c.sys);
     return (nq_cost){.wall=dw,.cpu=dc};
@@ -226,10 +292,57 @@ static nq_cost nq_cost_end(nq_cost c) {
 // the wall time each side waits for g_sub_mu while the other holds it: a submit behind a replayed node, the replay behind a submit's copy. A lock is tried first, so an uncontended one
 // reads no clock (nq_sub_lock)
 static _Atomic uint64_t nq_stat_submits, nq_stat_copy_wall_ns, nq_stat_copy_cpu_ns, nq_stat_sub_wait_ns[2], nq_stat_sub_waits[2];   // [0] the game's submits, [1] the replay
+// The replay lends g_sub_mu to a waiting submit between two commands of a long node (DM_NVN_SUB_YIELD, on by default; =0 as before, kept in player builds). The replay held it across a
+// whole node, so the game's submit, which needs it only to copy its commands (nq_flatten), waited for the rest of the node: Ocarina of Time's submit thread about 1 ms a frame, 2-4 ms
+// in heavy stretches (NX18-X2.0 oot-alldata-analysis.md, ranked fix 3). A submit that finds the lock taken counts itself in g_exec_yield_want; the replay, at the top of mtl_exec's
+// loop (the previous command done, the next not begun), sees it, marks the lock lent (g_sub_lent), lets it go, waits until the submit has taken it (at most NQ_YIELD_WAIT_NS), takes
+// it back once the submit's copy is done and goes on with the node.
+// Why that point is safe for a submit's copy: the replay is blocked while the copy runs, so nothing runs at the same time that did not before; only where in the node the copy's
+// effects land moves. Those effects are a new node of the submit's own job, spare command copies (nq_spare_take; the replay gives its node's back only after the node), the queue's
+// signal words (nq_signal_*, the submit's alone), and the snapshots of the programs and textures its commands name (nq_snapshot_object): a program pin (g_prog_pins: the replay
+// changes it only at a node's start or end, at commit, or in a finalize), the program's translation built or found (prog_get: shader and program caches only added to, its one-entry
+// cache checked by object, serial and serial-table generation, and a new serial table entry, as texture objects made on game threads add while the replay runs), and a texture pin
+// (under g_smu, as on any game thread). The replay keeps no state across commands that these change, and each of its own look-ups is done by the end of a command.
+// Program and queue finalization (hle_nvn.c sub_lock_whole) change the replay's bindings, so they never take a lent lock: they wait until the replay has it back. At most one yield
+// every NQ_YIELD_GAP_NS of a node, so submits arriving one after another cannot keep the replay off its node. A submit that does not take the lent lock within NQ_YIELD_WAIT_NS (woken
+// but not running: low QoS, an efficiency core) ends the lending for the rest of the node (g_exec_yield cleared until the next node), so a lend costs the replay at most that wait plus a
+// copy, and a starved submitter one such wait a node. The gap is checked by the clock only every NQ_YIELD_SKIP commands while a submit waits.
+// The replay's time without the lock counts as its g_sub_mu wait (nq_stat_sub_wait_ns[1]) and is left out of its node's cost scope (nq_cost_out_ns)
+enum { NQ_YIELD_GAP_NS=50000, NQ_YIELD_WAIT_NS=200000, NQ_YIELD_SKIP=16 };
+static int nq_yield=-1;   // 1 lend, 0 never; read once at the worker's start (nq_start). A unit test may set it directly while no node is replayed
+static void nq_yield_init(void) { const char *e=getenv("DM_NVN_SUB_YIELD"); int on=!(e && !strcmp(e,"0")); if(!on) LOG("[nvn] the replay holds g_sub_mu across each whole command node, as before (DM_NVN_SUB_YIELD=0)"); nq_yield=on; }
+static int nq_yield_on(void) { return nq_yield>0; }
+static pthread_mutex_t nq_lend_mu=PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t nq_lend_cv=PTHREAD_COND_INITIALIZER;
+static uint64_t nq_lend_taken;   // under nq_lend_mu: submits that took a lent g_sub_mu
+static uint64_t nq_yield_last; static unsigned nq_yield_skip;   // the replay's: when it last had the lock back from a yield; commands left before the gap is checked again
+static _Atomic uint64_t nq_stat_yields, nq_stat_yield_ns, nq_stat_yield_copies, nq_stat_yield_timeouts;   // the queue line: yields, the replay's time without the lock in them, submits that copied in them, lends no submit took
 static void nq_sub_lock(int replay) {   // dm_host_mutex_lock(&g_sub_mu), timed when contended
     if(pthread_mutex_trylock(&g_sub_mu)!=EBUSY) return;
-    uint64_t t0=now_ns(); dm_host_work++; pthread_mutex_lock(&g_sub_mu); dm_host_work--;
+    int lend=!replay && nq_yield_on();
+    uint64_t t0=now_ns(); dm_host_work++;
+    if(lend) atomic_fetch_add_explicit(&g_exec_yield_want,1,memory_order_acq_rel);
+    pthread_mutex_lock(&g_sub_mu); dm_host_work--;
+    if(lend) {
+        atomic_fetch_sub_explicit(&g_exec_yield_want,1,memory_order_acq_rel);
+        if(g_sub_lent) { atomic_fetch_add_explicit(&nq_stat_yield_copies,1,memory_order_relaxed); pthread_mutex_lock(&nq_lend_mu); nq_lend_taken++; pthread_cond_signal(&nq_lend_cv); pthread_mutex_unlock(&nq_lend_mu); }
+    }
     atomic_fetch_add_explicit(&nq_stat_sub_wait_ns[replay],now_ns()-t0,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_sub_waits[replay],1,memory_order_relaxed);
+}
+static void nq_sub_yield(void) {   // the replay, g_sub_mu held, between two commands of a node (mtl_exec): a game submit waits for the lock
+    if(nq_yield_skip) { nq_yield_skip--; return; }
+    uint64_t t0=now_ns(); if(t0-nq_yield_last<NQ_YIELD_GAP_NS) { nq_yield_skip=NQ_YIELD_SKIP; return; }
+    pthread_mutex_lock(&nq_lend_mu); uint64_t seq=nq_lend_taken; pthread_mutex_unlock(&nq_lend_mu);
+    g_sub_lent=1; pthread_mutex_unlock(&g_sub_mu); dm_host_work++;
+    pthread_mutex_lock(&nq_lend_mu);   // until a submit has taken it (it may already have), or none waits any more, or the bound
+    for(uint64_t el;nq_lend_taken==seq && atomic_load_explicit(&g_exec_yield_want,memory_order_acquire)>0 && (el=now_ns()-t0)<NQ_YIELD_WAIT_NS;) {
+        uint64_t left=NQ_YIELD_WAIT_NS-el; struct timespec tick={0,(long)left}; pthread_cond_timedwait_relative_np(&nq_lend_cv,&nq_lend_mu,&tick); }
+    int taken=nq_lend_taken!=seq; pthread_mutex_unlock(&nq_lend_mu);
+    pthread_mutex_lock(&g_sub_mu); dm_host_work--;
+    g_sub_lent=0; pthread_cond_broadcast(&g_sub_lent_cv);   // a finalize that found it lent takes it at the node's end
+    if(!taken) { g_exec_yield=NULL; atomic_fetch_add_explicit(&nq_stat_yield_timeouts,1,memory_order_relaxed); }   // no submit came: no more lending in this node
+    uint64_t t1=now_ns(); nq_yield_last=t1; nq_yield_skip=NQ_YIELD_SKIP; nq_cost_out_ns+=t1-t0;
+    atomic_fetch_add_explicit(&nq_stat_yields,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_yield_ns,t1-t0,memory_order_relaxed);
+    atomic_fetch_add_explicit(&nq_stat_sub_wait_ns[1],t1-t0,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_sub_waits[1],1,memory_order_relaxed);   // the replay's g_sub_mu waits
 }
 static void nq_wait_stats(uint64_t v[7]) {   // running totals: submits, their copy's wall and CPU ns, g_sub_mu waits (ns, count) of the submits and of the replay
     v[0]=atomic_load_explicit(&nq_stat_submits,memory_order_relaxed); v[1]=atomic_load_explicit(&nq_stat_copy_wall_ns,memory_order_relaxed); v[2]=atomic_load_explicit(&nq_stat_copy_cpu_ns,memory_order_relaxed);
@@ -261,6 +374,40 @@ static void nq_spare_give(nq_node *n) {
     if(n->bytes && n->capacity<=NQ_SPARE_MAX && nq_nspare<cap && (cap<=NQ_SPARES || nq_spare_bytes+n->capacity<=NQ_SPARE_BYTES)) {
         nq_spare[nq_nspare].bytes=n->bytes; nq_spare[nq_nspare].capacity=n->capacity; nq_nspare++; nq_spare_bytes+=n->capacity; n->bytes=NULL; n->capacity=0; nq_spare_stat(); }
 }
+static void nq_evt_timeout(void) {   // under nq_mu: a 1 ms poll timed out; each queue parked on an event word counts it
+    for(nq_queue *q=nq_queues;q;q=q->next) {
+        nq_node *n=q->first ? q->first->first : NULL;
+        if(!n || n->kind!=NQ_EVENT || !n->waiting || !n->event) continue;
+        nq_evt_wait *w=NULL;
+        for(unsigned i=0;i<nq_evt_nwaits && !w;i++) if(nq_evt_waits[i].word==n->event && nq_evt_waits[i].queue==q->serial) w=&nq_evt_waits[i];
+        if(!w && nq_evt_nwaits<NQ_EVT_WAITS) { w=&nq_evt_waits[nq_evt_nwaits++]; w->word=n->event; w->queue=q->serial; }
+        if(!w) { nq_evt_lost++; continue; }
+        w->n++; w->want=n->value; w->mode=n->mode;
+    }
+}
+// The trace line's text (no lock held): the words that timed out most since the last line, at most 4, each with its pool and offset, its queue, the value waited for and the word's
+// value now, a GPU write of it queued or not, and its publishes since the start by kind; frames: the frames since the last line. 0 when none timed out since
+static size_t nq_evt_text(char *out,size_t cap,uint64_t frames) {
+    nq_evt_wait top[4]; unsigned nt=0; uint64_t tot=0, lost;
+    pthread_mutex_lock(&nq_mu);
+    for(unsigned i=0;i<nq_evt_nwaits;i++) { nq_evt_wait *w=&nq_evt_waits[i]; uint64_t d=w->n-w->seen; if(!d) continue; tot+=d;
+        unsigned k=nt<4 ? nt++ : 4; while(k>0 && top[k-1].n-top[k-1].seen<d) { if(k<4) top[k]=top[k-1]; k--; } if(k<4) top[k]=*w;
+        w->seen=w->n; }
+    lost=nq_evt_lost; nq_evt_lost=0;
+    char by[4][320]; double nf=frames?(double)frames:1;
+    for(unsigned i=0;i<nt;i++) { const nq_evt_word *e=nq_evt_word_of(top[i].word,0); uint32_t now=atomic_load_explicit((_Atomic uint32_t *)top[i].word,memory_order_acquire);
+        int queued=nq_event_pending(top[i].word)>mtl_completed_fence();
+        char where[64]; if(e && e->pool) snprintf(where,sizeof where,"pool %p+%#llx (of %#llx bytes)",e->pool,(unsigned long long)e->off,(unsigned long long)e->pool_size); else snprintf(where,sizeof where,"word %p (no event made it)",(void *)top[i].word);
+        snprintf(by[i],sizeof by[i],"%s on queue %llu waits for %s %#x, now %#x, %.1f a frame, %s; published by the CPU %llu, the GPU %llu%s",where,(unsigned long long)top[i].queue,top[i].mode==0?"==":">=",top[i].want,now,
+                 (top[i].n-top[i].seen)/nf,queued?"a GPU write queued":"no GPU write queued",(unsigned long long)(e?e->cpu:0),(unsigned long long)(e?e->gpu:0),
+                 !e || !e->last ? " (never: a plain store into the pool, or a GPU memory write such as a report or a copy)" : e->last==1 ? " (last: nvnEventSignal)" : " (last: a GPU signal)"); }
+    pthread_mutex_unlock(&nq_mu);
+    if(!tot && !lost) return 0;
+    size_t o=(size_t)snprintf(out,cap,"%.1f timed-out 1 ms polls a frame on %u word%s",tot/nf,nt,nt==1?"":"s");
+    for(unsigned i=0;i<nt && o<cap;i++) o+=(size_t)snprintf(out+o,cap-o,"%s%s",i?"; ":": ",by[i]);
+    if(lost && o<cap) o+=(size_t)snprintf(out+o,cap-o,"; %llu more past the table",(unsigned long long)lost);
+    return o<cap?o:cap-1;
+}
 // When the queue line is due: the first time the replay's frame passes a multiple of 300 after the last line, given the frames since it (0 when not due); the first frame seen only sets the
 // baseline. frame is the frame of the last replayed job, and it goes back whenever jobs of two queues interleave (a job of frame 599 on one queue waiting on a frame-600 job of another), so a
 // frame at or below the last line's is ignored: compared by its multiple of 300 alone, such a frame wrote a line of zeros over a wrapped frame count and moved the baseline back, and the next
@@ -275,18 +422,24 @@ static uint64_t nq_report_due(uint64_t frame,uint64_t *reported) {
 // started without a spare copy (they allocate it as they grow), the GPU event writes recorded (nq_event_issued) and the time this bookkeeping took on the replay thread and in GPU progress,
 // with the event words in flight now and the most at once since the start, counted with the map and with the list (DM_NVN_EVENT_MAP=0) alike
 static void nq_report(uint64_t frame,uint64_t frames) {
-    static uint64_t p[8]; uint64_t v[8]={atomic_load(&nq_stat_nodes),atomic_load(&nq_stat_nodes_pooled),atomic_load(&nq_stat_receipts),atomic_load(&nq_stat_receipts_pooled),atomic_load(&nq_stat_no_spare),atomic_load(&nq_stat_event_writes),atomic_load(&nq_stat_event_ns),0};
+    static uint64_t p[13]; uint64_t v[13]={atomic_load(&nq_stat_nodes),atomic_load(&nq_stat_nodes_pooled),atomic_load(&nq_stat_receipts),atomic_load(&nq_stat_receipts_pooled),atomic_load(&nq_stat_no_spare),atomic_load(&nq_stat_event_writes),atomic_load(&nq_stat_event_ns),
+                                          atomic_load(&nq_stat_yields),atomic_load(&nq_stat_yield_copies),atomic_load(&nq_stat_yield_ns),atomic_load(&nq_stat_yield_timeouts),atomic_load(&nq_stat_bulk_runs),atomic_load(&nq_stat_bulk_recs)};
     pthread_mutex_lock(&nq_mu); unsigned peak=nq_stat_event_peak, inflight=nq_event_inflight(); pthread_mutex_unlock(&nq_mu);
     double nf=frames?(double)frames:1;
     char sp[96]=""; if(nvn_replay_spares()) snprintf(sp,sizeof sp," (spare copies kept %llu of %d, %.2f MB)",(unsigned long long)atomic_load_explicit(&nq_stat_spares,memory_order_relaxed),nq_spare_n(),atomic_load_explicit(&nq_stat_spare_bytes,memory_order_relaxed)/1048576.0);   // replay_spares only: every other game's line as before
-    LOG("[nvn] queue up to frame %llu, per frame: nodes %.1f (%.1f from the free list), receipts %.1f (%.1f from the free list), command nodes without a spare copy %.1f%s; GPU event writes %.1f, their bookkeeping %.3f ms; event words in flight %u, at most %u",
-        frame,(v[0]-p[0])/nf,(v[1]-p[1])/nf,(v[2]-p[2])/nf,(v[3]-p[3])/nf,(v[4]-p[4])/nf,sp,(v[5]-p[5])/nf,(v[6]-p[6])/1e6/nf,inflight,peak);
+    char ly[160]=""; if(nq_yield_on()) snprintf(ly,sizeof ly,"; g_sub_mu lent to the game's submits mid-node %.1f (%.1f copies, %.1f not taken), the replay without it %.3f ms",(v[7]-p[7])/nf,(v[8]-p[8])/nf,(v[10]-p[10])/nf,(v[9]-p[9])/1e6/nf);   // DM_NVN_SUB_YIELD=0: the line as before
+    char bk[96]=""; if(v[11]!=p[11]) snprintf(bk,sizeof bk,"; record runs copied whole %.1f (%.1f records, DM_NVN_NQ_BULK)",(v[11]-p[11])/nf,(v[12]-p[12])/nf);   // DM_NVN_NQ_BULK=0: the line as before
+    LOG("[nvn] queue up to frame %llu, per frame: nodes %.1f (%.1f from the free list), receipts %.1f (%.1f from the free list), command nodes without a spare copy %.1f%s; GPU event writes %.1f, their bookkeeping %.3f ms; event words in flight %u, at most %u%s%s",
+        frame,(v[0]-p[0])/nf,(v[1]-p[1])/nf,(v[2]-p[2])/nf,(v[3]-p[3])/nf,(v[4]-p[4])/nf,sp,(v[5]-p[5])/nf,(v[6]-p[6])/1e6/nf,inflight,peak,ly,bk);
     memcpy(p,v,sizeof p);
+    if(nq_evt_set()) { char t[1400]; if(nq_evt_text(t,sizeof t,frames)) LOG("[nvn] event wait timeouts up to frame %llu (DM_NVN_EVWAIT_TRACE): %s",frame,t); }
 }
 // The replay's time-constraint policy (nvn_rt.h; profile key replay_rt, DM_REPLAY_RT): ticked once a frame before the node's work, outside its cost scope
+static uint64_t nq_oldest(void) { uint64_t o=UINT64_MAX; for(nq_queue *q=nq_queues;q;q=q->next) if(q->first && q->first->seq<o) o=q->first->seq; return o; }   // under nq_mu
 static nvn_rtw nq_rtw={.name="NVN queue replay"};
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
+    void mtl_pc_claim(void); mtl_pc_claim();   // its pool lookup table is a plain global (nvn_mtl.m DM_NVN_PC_LAST)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
     uint64_t frame=UINT64_MAX, reported=UINT64_MAX; const int rt=nvn_replay_rt();
     for(;;) {
@@ -305,8 +458,10 @@ static void *nq_worker(void *unused) {
                     // The queued GPU write satisfies the wait: the GPU runs this continuation after it (nq_event_write). Ocarina of Time waits on about 25 events a frame; each wait
                     // for the writer's completion left the GPU idle while the host encoded the next submission, 2 ms of its 14.5 ms frame, which its dynamic resolution read as work
                     nq_event_write *queued=predecessor>mtl_completed_fence() ? nq_event_write_of(n->event) : NULL;
-                    if(queued && queued->exact && nq_predicate(queued->value,n->mode,n->value)) break;
-                    if(predecessor>mtl_completed_fence() || !nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value)) {
+                    // The writer's fence goes with the wait (q->physical below): a fence right behind it waits for the writer
+                    if(queued && queued->exact && nq_predicate(queued->value,n->mode,n->value)) { n->wait_fence=queued->fence; break; }
+                    // A GPU taken as lost (mtl_gpu_gone) writes nothing more: the wait gives way, as every wait on the GPU then does
+                    if(!mtl_gpu_gone() && (predecessor>mtl_completed_fence() || !nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value))) {
                         // A queue held more than 5 s by one event wait: what it waits for, since the game's own GPU watchdog acts on the fences behind it (PRAGMATA aborts after 15 s)
                         uint64_t t=now_ns(); if(!n->wait_since) n->wait_since=t;
                         else if(t-n->wait_since>5000000000ull && !n->wait_said) { static _Atomic int said; n->wait_said=1; if(atomic_fetch_add(&said,1)<8)
@@ -315,10 +470,11 @@ static void *nq_worker(void *unused) {
                         n->waiting=1; mapped_event_wait=1; continue; }
                 }
                 if(n->kind==NQ_SYNC) {
-                    if(n->receipt && !n->receipt->published) {
+                    nq_receipt *pending=n->receipt && !n->receipt->published ? n->receipt : n->next_receipt && !n->next_receipt->published ? n->next_receipt : NULL;
+                    if(pending) {
                         uint64_t t=now_ns(); if(!n->wait_since) n->wait_since=t;
                         else if(t-n->wait_since>5000000000ull && !n->wait_said) { static _Atomic int said; n->wait_said=1; if(atomic_fetch_add(&said,1)<8)
-                            LOG("[RED] queue %llu: a sync wait has held it %.1f s: the fence it waits for (receipt %p) is not published yet",(unsigned long long)q->serial,(t-n->wait_since)/1e9,(void *)n->receipt); }
+                            LOG("[RED] queue %llu: a sync wait has held it %.1f s: the fence it waits for (receipt %p) is not published yet",(unsigned long long)q->serial,(t-n->wait_since)/1e9,(void *)pending); }
                         continue; }
                     // Targets are immutable snapshots. One Metal queue orders an encoded producer before this continuation. A sync not yet fenced when the wait was submitted
                     // (wait_kind 0) is a snapshot of nothing to wait for, and the wait passes. Sparking! ZERO, on one NVN queue, waits on a sync before that queue's own first
@@ -329,45 +485,82 @@ static void *nq_worker(void *unused) {
             if(q) break;
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
-            if(mapped_event_wait) { struct timespec tick={0,1000000}; if(pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick)==ETIMEDOUT) atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed); }
+            if(mapped_event_wait) { struct timespec tick={0,1000000}; if(pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick)==ETIMEDOUT) { atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed); if(nq_evt_set()) nq_evt_timeout(); } }
             else pthread_cond_wait(&nq_cv,&nq_mu);
         }
         j->first=n->next; if(!j->first) j->last=NULL;
         // Round-robin ready queues: a continually fed independent producer cannot starve another queue.
         if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }
-        if(n->kind==NQ_SYNC || n->kind==NQ_EVENT) { uint64_t f=n->receipt?n->receipt->fence:n->wait_fence; if(f>q->physical) q->physical=f; }
+        uint64_t wait_phys=0, wait_copy=0;   // a deferred acquire's own last present: its texture comes back before what follows replays (nq_snapshot_sync)
+        if(n->kind==NQ_SYNC || n->kind==NQ_EVENT) {
+            uint64_t f=n->receipt?n->receipt->fence:n->wait_fence;
+            if(n->wait_present || n->next_receipt) { f=n->wait_fence; if(n->receipt && n->receipt->fence>f) f=n->receipt->fence; if(n->next_receipt && n->next_receipt->fence>f) f=n->next_receipt->fence; }
+            if(n->wait_present && n->receipt) { wait_phys=n->receipt->present; wait_copy=n->receipt->copy; }
+            if(f>q->physical) q->physical=f;
+        }
+        if((n->kind==NQ_SYNC || n->kind==NQ_EVENT) && n->wait_since) q->wait_passed=guest_ns();   // the GPU could not start what follows before this either
+        // What follows a wait may read what the game wrote before the wait passed, after its submit (a CPU write, then the event word it waits for): its writes' limit is then at least now
+        if(n->kind==NQ_SYNC || n->kind==NQ_EVENT) q->wait_written=nvn_dirty_now();
         if(n->kind==NQ_FENCE) nq_publish(n->receipt,q->physical);
+        uint64_t oldest=nq_oldest();   // this job is still at its queue's head
         pthread_mutex_unlock(&nq_mu);
+        if(wait_phys) mtl_present_wait_texture(wait_phys,wait_copy);   // as nvn_queue_present_wait: the present thread has taken it (a snapshot: its copy has run)
         uint64_t fence=0, present=0, copy=0;
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
             nq_sub_lock(1); void *pool=objc_autoreleasePoolPush();
             dm_host_work++; mtl_prepare(); dm_host_work--;
+            mtl_prog_release_drain();   // programs a game thread re-set meanwhile (nvnProgramSetShaders): their old serials go now, under g_sub_mu
             if(rt && frame!=j->frame) nvn_rtw_tick(&nq_rtw,j->frame);
-            gfx_enter(); nq_cost cost=nq_cost_begin();
+            gfx_enter(); nq_cost cost=nq_cost_begin(); mtl_pf_scope(1);
             if(frame!=j->frame) { frame=j->frame; mtl_set_frame(frame); }
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
             if(n->kind==NQ_COMMANDS) {
                 uint64_t handle=(uintptr_t)n->bytes;
                 nvn_cap_submit(1,&handle);
-                mtl_sub_begin(); nvn_ft_poll(); mtl_sub_index(&handle,1);
-                mtl_exec_rest(NULL,0); mtl_exec(n->bytes); fence=mtl_sub_commit();
+                mtl_sub_begin(); mtl_pool_reap(oldest); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); mtl_sub_cpu_limit(j->written>q->wait_written?j->written:q->wait_written); nvn_ft_poll();
+                mtl_exec_rest(NULL,0);
+                g_exec_yield=nq_yield_on()?nq_sub_yield:NULL; nq_yield_last=0; nq_yield_skip=0; mtl_exec(n->bytes); g_exec_yield=NULL;   // a waiting submit may take g_sub_mu between its commands (nq_sub_yield)
+                fence=mtl_sub_commit(); mtl_sub_cpu_limit(UINT64_MAX);
             } else {
                 nvn_cap_present(&n->texture,n->crop);
                 present=mtl_present(&n->texture,n->period,n->crop,&copy); mtl_tex_unpin(n->texture.serial);
+                // The layer's frame history (hle_vi.c) learns this frame's ticket in the present queue only now: until here vi::ListFrameHistory reports the frame queued. j->frame is
+                // dm_nvn_frame_count() before the present's dump_frame counted it (hle_nvn.c), and the history numbers it after: +1. The ticket is the queue's own count, not
+                // mtl_present's answer: in the background (mtl_present_discard) that is 0 and the count stays where it was, so the frame reads as the one before it, as it did when the
+                // ticket was read at the game's call. One worker presents, under g_sub_mu, so the count is this present's
+                { uint64_t pq,pd; mtl_present_progress(&pq,&pd); dm_vi_frame_ticket(j->frame+1,pq); }
             }
-            nq_cost_end(cost); gfx_leave(); objc_autoreleasePoolPop(pool); if(n->kind==NQ_COMMANDS) nq_spare_give(n); pthread_mutex_unlock(&g_sub_mu);
+            mtl_pf_scope(0); nq_cost_end_role(cost,1); gfx_leave(); objc_autoreleasePoolPop(pool); if(n->kind==NQ_COMMANDS) nq_spare_give(n); pthread_mutex_unlock(&g_sub_mu);
         }
         pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; q->copy=copy; j->receipt->present=present; j->receipt->copy=copy; }
         if(fence) { q->physical=fence; if(n->nsignals) { uint64_t t0=now_ns(); for(unsigned i=0;i<n->nsignals;i++) nq_event_issued(n->signals[i].word,fence,n->signals[i].mode,n->signals[i].value); atomic_fetch_add_explicit(&nq_stat_event_ns,now_ns()-t0,memory_order_relaxed); } }
-        if(n->receipt) nq_put(n->receipt); nq_node_free(n); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        if(n->receipt) nq_put(n->receipt); if(n->next_receipt) nq_put(n->next_receipt); nq_node_free(n); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
         uint64_t frames=nq_report_due(frame,&reported); if(frames) nq_report(frame,frames);
     }
     return NULL;
 }
-static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
+static void nq_start(void) { nq_yield_init(); pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
 static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=nq_node_new(); n->kind=kind; if(j->last) j->last->next=n; else j->first=n; j->last=n; return n; }
-// A node's command copy grows by doubling (from 4 KB): growing 4 KB at a time took a reallocation for every 4 KB, each possibly a copy of all before it, under g_sub_mu
-static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { size_t want=(n->length+length+4095)&~(size_t)4095, grown=n->capacity*2; n->capacity=grown>want?grown:want; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts, so the old buffer cannot leak into a continuing process
+// A node's command copy grows by doubling (from 4 KB): growing 4 KB at a time took a reallocation for every 4 KB, each possibly a copy of all before it, under g_sub_mu.
+// The size addition is checked before allocating (upstream 2a67900bf)
+static __attribute__((noinline, cold)) void nq_grow(nq_node *n, size_t want) {
+    size_t cap = n->capacity <= SIZE_MAX / 2 ? 2 * n->capacity : want;
+    cap = cap < want ? want : cap;
+    if (cap < 4096) cap = 4096;
+    void *grown = realloc(n->bytes, cap);
+    if (!grown) die("queue commands allocation failed");
+    n->bytes = grown;
+    n->capacity = cap;
+}
+static inline void nq_reserve(nq_node *n, size_t length) {
+    if (length > SIZE_MAX - n->length) die("queue commands allocation overflow");
+    if (n->length + length > n->capacity) nq_grow(n, n->length + length);
+}
+static void nq_bytes(nq_node *n, const void *bytes, size_t length) {
+    nq_reserve(n, length);
+    memcpy(n->bytes + n->length, bytes, length);
+    n->length += length;
+}
 // Where a GPU event signal leaves the commands around it (profile key signal_events; DM_NVN_SIGNAL_EVENTS=node / split overrides it). node (the default, upstream's behaviour since
 // issue #2112): the signal stays inside its node, which goes on to the next wait (WAIT_EVENT, WAIT_SYNC), FENCE_SYNC or the end of the submitted commands, and the node's signals publish in
 // recorded order when the whole node completes: each still after every GPU write before it (post_run in nvn_mtl.m publishes the events last), only later. split (a fallback): the signal
@@ -435,8 +628,21 @@ static void nq_end(nq_job *j) { if(j->last && j->last->kind==NQ_COMMANDS && !j->
 // keeps every signal it records. Each node is a Metal command buffer of its own, so a cut ends the open render pass: BioShock Infinite signals an event per occlusion query, and a cut
 // at each took its title screen from 88 to 189 passes a frame and from 734 MB to 2.58 GB of attachment loads (issue #2112); NieR:Automata's heavy scenes made about 850 Metal submissions
 // a frame. A second signal of a word already in the node still cuts it (nq_signal_on)
+// Push*ConstantsDeferred (OP_PUSH_CONST_PTR, hle_nvn.c push_const_ptr): NVN2's driver reads the bytes when the queue processes the command buffer at submit, so they are read here, on
+// the submitting thread, and go into the job as the immediate push they stand for (OP_PUSH_CONST, the bytes inline). Read at replay instead, they raced the game: the replay runs later
+// on its own thread, and a game writing the next submit's bytes right after this submit had them drawn by this one. A record outside the host's blocks is dropped (the recorder refuses those)
+static void nq_push_ptr(nq_job *j,const uint8_t *a,op_hdr h) {
+    p_push_const_ptr r; if(h.size<8+sizeof r) return; memcpy(&r,a,sizeof r);
+    if(!r.src || r.size<4 || r.size>DMSH_PUSH_SIZE || (uint32_t)r.offset+r.size>DMSH_PUSH_BLOCKS*DMSH_PUSH_SIZE) return;
+    _Alignas(8) uint8_t rec[8+sizeof(p_push_const)+DMSH_PUSH_SIZE+8]={0}; uint32_t sz=(uint32_t)((8+sizeof(p_push_const)+r.size+7)&~(size_t)7);
+    op_hdr o={OP_PUSH_CONST,sz}; p_push_const pc={.compute=r.compute,.offset=r.offset,.size=r.size}; memcpy(rec,&o,8); memcpy(rec+8,&pc,sizeof pc);
+    memcpy(rec+8+sizeof pc,(const void *)(uintptr_t)r.src,r.size);
+    nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) { n=nq_append(j,NQ_COMMANDS); nq_spare_take(n); }
+    nq_bytes(n,rec,sz);
+}
 static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
     const uint8_t *a=p+8;
+    if(h.op==OP_PUSH_CONST_PTR) { nq_push_ptr(j,a,h); return; }
     if(h.op==OP_END || h.op==OP_JUMP || h.op==OP_CALL) die("NVN command list: a %s record inside a recording's piece at %p",h.op==OP_END?"END":h.op==OP_JUMP?"JUMP":"CALL",(const void *)p);
     if(h.op==OP_WAIT_EVENT || h.op==OP_WAIT_SYNC || h.op==OP_FENCE_SYNC) {
         nq_end(j); nq_node *n=nq_append(j,h.op==OP_WAIT_EVENT?NQ_EVENT:h.op==OP_WAIT_SYNC?NQ_SYNC:NQ_FENCE);
@@ -457,23 +663,53 @@ static void nq_record(nq_job *j,const uint8_t *p,op_hdr h) {
     uint8_t x[REC_EXPAND_MAX] __attribute__((aligned(8))); size_t n=rec_expand(p,x);
     for(size_t o=0;o<n;) { op_hdr c; memcpy(&c,x+o,8); nq_record_one(j,x+o,c); o+=c.size; }
 }
-// A handle is the recording's control list (nvn_obj.h ctl_e): its pieces of records, its links to more control memory. Calls were copied in when they were recorded
+// DM_NVN_NQ_BULK (default; upstream NXNative 6ccaca8e2, slice 1 of PR #3344): a run of records that nq_record_one would only copy goes into the node in one copy, and a run of compact
+// records is expanded straight into the node, not into a buffer on the stack and then record by record. A plain record is one whose cap_rec_fields walk names no object the queue
+// snapshots (CAP_K_PROG / CAP_K_TEX: nq_snapshot_object) and that neither cuts the job (waits, fences, signals: nq_signals_in_node stays on that path) nor is refused there (END, JUMP,
+// CALL; OP_MULTI_DRAW's and OP_BIND_VBUF's fields are checked there: the recorder never makes a bad one, and a recorded-over piece's still dies as before). The list is NX 18's own op list (upstream's 65-op mask has five ops NX 18 lacks and orders OP_DEPTH_BOUNDS last); t_nvn walks every op
+// through cap_rec_fields to check it. OP_PUSH_CONST_PTR is special: its bytes are read at submit (nq_push_ptr). =0: every record through nq_record, as before
+_Static_assert(OP_COUNT_ == 61 && OP_COUNT_ <= 64, "nvn_queue.inc: a record op was added or removed: decide whether NQ_SPECIAL takes it");
+#define NQ_SPECIAL ((1ull << OP_END) | (1ull << OP_JUMP) | (1ull << OP_CALL) | (1ull << OP_WAIT_EVENT) | (1ull << OP_WAIT_SYNC) | (1ull << OP_FENCE_SYNC) | (1ull << OP_SIGNAL_EVENT) | \
+                    (1ull << OP_SET_RT) | (1ull << OP_BIND_PROGRAM) | (1ull << OP_COPY_B2T) | (1ull << OP_COPY_T2B) | (1ull << OP_COPY_T2T) | (1ull << OP_CLEAR_TEX) | (1ull << OP_DLSS) | \
+                    (1ull << OP_MULTI_DRAW) | (1ull << OP_BIND_VBUF) | (1ull << OP_PUSH_CONST_PTR))
+static inline int nq_plain_op(uint32_t op) { return op < OP_COUNT_ && !(NQ_SPECIAL >> op & 1); }   // a compact record's op has its arguments above bit 8: never plain
+static int nq_bulk=-1;   // a unit test may set it directly
+static int nq_bulk_on(void) { if(nq_bulk<0) { const char *e=getenv("DM_NVN_NQ_BULK"); nq_bulk=!(e && !strcmp(e,"0")); if(!nq_bulk) LOG("DM_NVN_NQ_BULK=0: every NVN record is copied into the queue one by one, as before"); } return nq_bulk; }
+// The job's open command node, made (with a spare command copy) if there is none, as nq_record_one makes it
+static nq_node *nq_open_commands(nq_job *j) { nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) { n=nq_append(j,NQ_COMMANDS); nq_spare_take(n); } return n; }
+// A handle is the recording's control list (nvn_obj.h ctl_e): its pieces of records, its links to more control memory. Calls were copied in when they were recorded.
+// A piece runs what its command memory holds at submit, as the GPU runs a command set's bytes: the records that fit in it (nvn_piece_record). A game may record over a called
+// recording before the list that calls it is submitted (docs/reference/nvn-objects.md, "A called recording recorded over before its caller is submitted")
 static void nq_flatten(nq_job *j,const uint8_t *list) {
     for(const uint8_t *e=list;;e+=8) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
         if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
         if(k!=CTL_CHUNK) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
-        const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v);
-        while(p<pe) { op_hdr h; memcpy(&h,p,8);
-            if(h.size<8 || h.size&7 || h.size>(size_t)(pe-p)) die("NVN command list %p: record {op %u, size %u} at %p, %zu bytes into its piece of %zu at %p",(const void *)list,h.op,h.size,(const void *)p,(size_t)(p-ctl_addr(v)),ctl_chunk_bytes(v),(const void *)ctl_addr(v));
-            nq_record(j,p,h); p+=h.size; }
+        const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v); op_hdr h;
+        if(!nq_bulk_on()) { while(nvn_piece_record(list,v,p,pe,&h)) { nq_record(j,p,h); p+=h.size; } }
+        else for(int have=nvn_piece_record(list,v,p,pe,&h);have;) {
+            if(nq_plain_op(h.op)) {   // a run of plain records: one copy
+                const uint8_t *run=p; uint64_t k=0;
+                do { p+=h.size; k++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_plain_op(h.op));
+                nq_node *n=nq_open_commands(j); nq_bytes(n,run,(size_t)(p-run));
+                atomic_fetch_add_explicit(&nq_stat_bulk_runs,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_bulk_recs,k,memory_order_relaxed);
+            } else if(rec_compact(h.op)) {   // a run of compact records: expanded in place (rec_expand writes what it wrote to the stack before)
+                nq_node *n=nq_open_commands(j); uint64_t k=0;
+                do { nq_reserve(n,REC_EXPAND_MAX); n->length+=rec_expand(p,n->bytes+n->length); p+=h.size; k++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && rec_compact(h.op));
+                atomic_fetch_add_explicit(&nq_stat_bulk_runs,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_bulk_recs,k,memory_order_relaxed);
+            } else { nq_record_one(j,p,h); p+=h.size; have=nvn_piece_record(list,v,p,pe,&h); }
+        }
         if(v&CTL_LAST) return;
     }
 }
-static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
+// Submissions enqueued so far, in enqueue order (nq_mu): a job's seq. nvnMemoryPoolFinalize notes the count (nvn_queue_seq); the replay tells nvn_mtl.m the oldest job not done at each
+// submission it begins (mtl_pool_reap), so a finalized pool stays findable until the first submission after its Finalize has been replayed
+static _Atomic uint64_t nq_seq;
+uint64_t nvn_queue_seq(void) { return atomic_load_explicit(&nq_seq,memory_order_acquire); }
+static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=atomic_fetch_add_explicit(&nq_seq,1,memory_order_acq_rel)+1; if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
-    j->objects.klen=16; j->frame=dm_nvn_frame_count();
+    j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
     // No scheduler lock while copying descriptors or resolving shader libraries.
     nq_sub_lock(0); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
@@ -486,6 +722,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
         if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
         node->sync_source=NULL;
     }
+    j->written=nvn_dirty_now();   // the game's writes up to its submit: those its commands may read (nvn_mtl.m reup_defer)
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
 }
 // The window retains this logical receipt until it reacquires or finalizes that image.
@@ -502,20 +739,38 @@ void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; 
 void nvn_queue_present_release(uint64_t ticket) {
     if(!ticket) return; pthread_mutex_lock(&nq_mu); nq_put((nq_receipt *)(uintptr_t)ticket); pthread_mutex_unlock(&nq_mu);
 }
+void nvn_queue_present_ref(uint64_t ticket) {
+    if(!ticket) return; pthread_mutex_lock(&nq_mu); ((nq_receipt *)(uintptr_t)ticket)->refs++; pthread_mutex_unlock(&nq_mu);
+}
+void nvn_sync_set_present(sync_t *s,uint64_t ticket) {
+    nq_receipt *r=(nq_receipt *)(uintptr_t)ticket; pthread_mutex_lock(&nq_mu);
+    if(r->published) { nq_sync_drop(s); s->fenced=2; s->fence=r->fence; }   // replayed: the GPU fence it ended at, waited as an acquire sync
+    else nq_set_sync(s,r);   // not yet: SyncWait and QueueWaitSync wait for its replay first, then its fence
+    pthread_mutex_unlock(&nq_mu);
+}
 void nvn_queue_present_wait(uint64_t ticket) {
     if(!ticket) return; nq_receipt *r=(nq_receipt *)(uintptr_t)ticket;
-    pthread_mutex_lock(&nq_mu); while(!r->published) pthread_cond_wait(&nq_cv,&nq_mu); uint64_t physical=r->present, copy=r->copy; pthread_mutex_unlock(&nq_mu);
+    pthread_mutex_lock(&nq_mu);
+    if(!r->published) { pthread_mutex_unlock(&nq_mu); nvn_acquire_block(); pthread_mutex_lock(&nq_mu); }   // it blocks: inside an acquire, the acquiring guest thread gives its core away (hle_nvn.c; not under this lock)
+    while(!r->published) pthread_cond_wait(&nq_cv,&nq_mu); uint64_t physical=r->present, copy=r->copy; pthread_mutex_unlock(&nq_mu);
     if(physical) mtl_present_wait_texture(physical,copy);   // the texture's next acquire: a snapshot's copy, else the present itself
 }
 void nvn_queue_fence(queue_t *q,sync_t *s) {
     pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q);
-    if(p->tail) nq_set_sync(s,p->tail); else { if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence); s->fenced=1; s->fence=p->physical; }
+    if(p->tail) nq_set_sync(s,p->tail); else { nq_sync_drop(s); s->fenced=1; s->fence=p->physical; }
     pthread_mutex_unlock(&nq_mu);
 }
+// The GPU fence a queue receipt's sync (fenced 3) stands for once the replay has published it, else 0 (hle_nvn.c sync_wait_plain: a zero-timeout poll's fence, DM_NVN_SYNCPOLL_WAKE)
+uint64_t nvn_sync_published_fence(const sync_t *s) {
+    uint64_t fence=0; pthread_mutex_lock(&nq_mu);
+    if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(r->published) fence=r->fence; }
+    pthread_mutex_unlock(&nq_mu); return fence;
+}
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
-    uint64_t start=now_ns(),fence=0; pthread_mutex_lock(&nq_mu);
+    uint64_t start=now_ns(),fence=0; int blk=0; pthread_mutex_lock(&nq_mu);
     while(!nq_sync_encoded(s,&fence)) {
         uint64_t elapsed=now_ns()-start; if(timeout!=UINT64_MAX && elapsed>=timeout) { pthread_mutex_unlock(&nq_mu); return 0; }
+        if(!blk) { blk=1; pthread_mutex_unlock(&nq_mu); nvn_acquire_block(); pthread_mutex_lock(&nq_mu); continue; }   // it blocks until the replay has encoded the work: inside the game's nvnQueueFinish or nvnSyncWait the guest thread gives its core away (hle_nvn.c; not under this lock)
         if(timeout==UINT64_MAX) pthread_cond_wait(&nq_cv,&nq_mu);
         else { uint64_t left=timeout-elapsed; struct timespec ts={(time_t)(left/1000000000ull),(long)(left%1000000000ull)}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&ts); }
     }

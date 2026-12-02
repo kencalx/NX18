@@ -381,7 +381,7 @@ static uint64_t cap_reg_write(uint32_t submit) {   // the new regions, whole; â†
         for (size_t k = 0; k < nb; k++) { uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, r->size - o); if (cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o, len) != r->hash[k]) moved += len; }
         cap_regn hh = {g_cap_rid[i], r->kind, r->lo, r->size}; r->pending = 0;
         uint8_t *b = malloc(sizeof hh + r->size); if (!b) { cap_fail("out of memory for a region"); continue; }
-        memcpy(b, &hh, sizeof hh); memcpy(b + sizeof hh, (const void *)(uintptr_t)r->lo, (size_t)r->size);
+        memcpy(b, &hh, sizeof hh); dm_copy_big(b + sizeof hh, (const void *)(uintptr_t)r->lo, (size_t)r->size, DMC_CAPTURE);
         cap_reg_hash(r, b + sizeof hh);   // of the copy: a write after it is a change for the next diff
         cap_put(&g_cap_w, CAP_REGN, submit, b, sizeof hh + r->size, 1); free(b);
     }

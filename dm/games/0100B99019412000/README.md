@@ -57,3 +57,7 @@ General host changes first needed here; each applies to every game:
 ## Open
 
 - `game.tsv`'s header says the game plays on the Mac and does not mention the iPhone, where it plays.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 65 rows (0 `S`, 64 `R`, 1 `C`) upstream NXNative's seed import `9e2d31c2a` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 615 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

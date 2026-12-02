@@ -1,13 +1,22 @@
 // swkbd unit test (takes seconds): lay out a ShowKeyboardArg by hand following the SDK layout, have swkbd_show write back the String, and all expected bytes are computed by hand.
 // Build and run: cd dm/host/tests && clang -O1 -I.. -o /tmp/t_swkbd t_swkbd.c ../hle_swkbd.c && /tmp/t_swkbd
+#define DM_LOG_IMPL   // the log lines are kept (g_log) for the privacy checks below; hle_swkbd.c's weak dm_log gives way to this one
 #include "../hle.h"
+#include <stdarg.h>
 #include <stdio.h>
+static char g_log[4096];
+void dm_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsnprintf(g_log, sizeof g_log, fmt, ap); va_end(ap); fprintf(stderr, "%s\n", g_log); }
 
 Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, char *, int));
 int front_text_input(const char *t, const char *s, const char *g, const char *i, int m, char *o, int c) { (void)t; (void)s; (void)g; (void)i; (void)m; (void)o; (void)c; return -1; }
 
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("  ✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static int sdk_major = 16;
+static size_t sdk_workbuf_offset = 0;
+int dm_sdk_major(void) { return sdk_major; }
+size_t dm_sdk_swkbd_workbuf_offset(void) { return sdk_workbuf_offset; }
 
 // Input stub: record the arguments received and return as configured
 static const char *g_reply; static int g_ret, g_called; static char g_title[256], g_init[256]; static int g_max;
@@ -17,7 +26,7 @@ static int stub(const char *t, const char *s, const char *g, const char *i, int 
     return g_ret;
 }
 
-static uint8_t arg[0x500], work[0x1000], sbuf[0x7d4];
+static uint8_t arg[0x580], work[0x1000], sbuf[0x7d4];   // ShowKeyboardArg through SDK 18 (+0x518) and a hypothetical future offset (+0x560)
 static struct { uint8_t *p; uint64_t n; } str = {sbuf, sizeof sbuf};
 static void mkarg(int utf8, int maxlen, const uint16_t *init, int ilen) {
     memset(arg, 0, sizeof arg); memset(work, 0, sizeof work); memset(sbuf, 0xAA, sizeof sbuf);
@@ -93,6 +102,91 @@ int main(void) {
     static const uint8_t w7[] = {'K', 'b', 'd', 0};
     CHECK(r == 0 && bytes_eq(w7, sizeof w7) && g_called == 0, "DM_KBD path differs (input box called %d times)", g_called);
     unsetenv("DM_KBD");
+
+    printf("8 the log gives the typed and the initial text as their length, not the text (a player's name)\n");
+    static const uint16_t pat[] = {'P', 'a', 't', 0x00E9};   // "Paté": 4 characters, 5 UTF-8 bytes
+    unsetenv("DM_SWKBD_LOG_TEXT");
+    mkarg(1, 16, pat, 4); g_ret = 1; g_reply = "Rosalind";
+    swkbd_show(&str, arg, stub);
+    CHECK(strstr(g_log, "initial (4 characters)") && strstr(g_log, "→ OK (8 characters)"), "log line: %s", g_log);
+    CHECK(!strstr(g_log, "Rosalind") && !strstr(g_log, "Pat"), "the log carries the text: %s", g_log);
+    mkarg(1, 16, pat, 4); g_ret = 0; swkbd_show(&str, arg, stub);
+    CHECK(strstr(g_log, "→ cancel") && !strstr(g_log, "Pat"), "cancel line: %s", g_log);
+    printf("9 DM_SWKBD_LOG_TEXT=1 (diagnostic) logs the text itself, as before\n");
+    setenv("DM_SWKBD_LOG_TEXT", "1", 1);
+    mkarg(1, 16, pat, 4); g_ret = 1; g_reply = "Rosalind";
+    swkbd_show(&str, arg, stub);
+    CHECK(strstr(g_log, "initial 'Pat\xC3\xA9'") && strstr(g_log, "→ OK 'Rosalind'"), "log line: %s", g_log);
+    unsetenv("DM_SWKBD_LOG_TEXT");
+
+    printf("10 SDK 4 keyboard: the work buffer pointer is at +0x400; +0x4d0 is past its argument\n");
+    sdk_major = 4;
+    mkarg(0, 16, hero, 4);
+    memcpy(arg + 0x400, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0xEE, sizeof(uint8_t *));   // what lies past SDK 4's argument: an unrelated word, which the host used to follow
+    g_ret = 1; g_reply = "World";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t wsdk4[] = {'W', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, 0, 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 4 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(wsdk4, sizeof wsdk4), "SDK 4 UTF-16 write-back bytes differ");
+    printf("11 SDK 6 keyboard keeps +0x4d0\n");
+    sdk_major = 6;
+    mkarg(0, 16, hero, 4); memset(arg + 0x400, 0xEE, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "World"; r = swkbd_show(&str, arg, stub);
+    CHECK(!strcmp(g_init, "Hero") && r == 0, "SDK 6 initial text decoded as '%s', expected Hero", g_init);
+    sdk_major = 16;
+
+    printf("9 SDK 1 keyboard uses the work buffer at +0x3e0\n");
+    sdk_major = 1;
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x3e0, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x400, 0x55, sizeof(uint8_t *));   // poison newer slots to ensure they are not read
+    memset(arg + 0x4d0, 0x55, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Ray";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w9[] = {'R', 'a', 'y', 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 1 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w9, sizeof w9), "SDK 1 UTF-8 write-back bytes differ");
+
+    printf("10 SDK 18+ fallback uses +0x518 (issue #3546)\n");
+    sdk_major = 19;   // Pokémon Friends' SDK 19.3.11: MakePreset clears 0x518 bytes, so +0x4d0 stays 0
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x518, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Carl";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w10[] = {'C', 'a', 'r', 'l', 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 19 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w10, sizeof w10), "SDK 19 UTF-8 write-back bytes differ");
+
+    printf("11 unknown SDK (0) and unverified boundaries (2, 17) fail closed without reading past an older struct\n");
+    uint8_t *small_arg = calloc(1, 0x3e0);   // exact minimal size up to SDK 1's workBuf: ASan catches any read at +0x3e0/+0x400/+0x4d0/+0x518
+    if (!small_arg) return 1;
+    int unk_sdks[] = {0, 2, 17};
+    for (size_t i = 0; i < sizeof unk_sdks / sizeof *unk_sdks; i++) {
+        sdk_major = unk_sdks[i];
+        mkarg(1, 10, hero, 4);
+        memcpy(small_arg, arg, 0x3e0);
+        g_ret = 1; g_reply = "Safe";
+        r = swkbd_show(&str, small_arg, stub);
+        static const uint8_t w11[] = {'S', 'a', 'f', 'e', 0};
+        CHECK(g_init[0] == 0, "SDK %d should skip initial text when layout is unknown, got '%s'", sdk_major, g_init);
+        CHECK(r == 0 && bytes_eq(w11, sizeof w11), "SDK %d write-back bytes differ", sdk_major);
+    }
+    free(small_arg);
+
+    printf("12 SDK-decoded offset takes precedence even when SDK version is unknown or layout grows\n");
+    sdk_major = 0;
+    sdk_workbuf_offset = 0x560;
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x560, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Decoded";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w12[] = {'D', 'e', 'c', 'o', 'd', 'e', 'd', 0};
+    CHECK(!strcmp(g_init, "Hero"), "decoded +0x560 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w12, sizeof w12), "decoded +0x560 write-back bytes differ");
+    sdk_workbuf_offset = 0;
 
     printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
     return fails != 0;

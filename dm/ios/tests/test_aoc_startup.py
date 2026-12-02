@@ -16,6 +16,7 @@ class AocStartup(unittest.TestCase):
         cls.tools = tempfile.TemporaryDirectory(); cls.addClassCleanup(cls.tools.cleanup)
         root = Path(cls.tools.name)
         main = (REPO / 'dm/ios/Sources/main.m').read_text()
+        shown = main[main.index('static NSString *log_path'):main.index('static int romfs_image_complete')]   # the start lines' paths (Documents/..., <App>/...)
         locator = main[main.index('static void aoc_locate'):main.index('// Boot prerequisites')]
         source = root / 'aoc.m'
         source.write_text('#import <Foundation/Foundation.h>\n#include <stdio.h>\n#include <stdlib.h>\n'
@@ -23,7 +24,7 @@ class AocStartup(unittest.TestCase):
                           '@interface FixtureBundle : NSObject\n+ (instancetype)mainBundle;\n- (NSString *)resourcePath;\n@end\n'
                           '@implementation FixtureBundle\n+ (instancetype)mainBundle { return [self new]; }\n'
                           '- (NSString *)resourcePath { return fixture_bundle; }\n@end\n#define NSBundle FixtureBundle\n'
-                          '#define NSSearchPathForDirectoriesInDomains(a,b,c) @[fixture_doc]\n' + locator +
+                          '#define NSSearchPathForDirectoriesInDomains(a,b,c) @[fixture_doc]\n' + shown + locator +
                           '\nint main(int argc, char **argv) { @autoreleasepool { if (argc < 3) return 2;\n'
                           'fixture_doc = @(argv[1]); fixture_bundle = @(argv[2]); aoc_locate();\n'
                           'const char *e = getenv("DM_AOC_DIR"); puts(e ? e : "(none)"); return 0; }}\n')
@@ -41,10 +42,10 @@ class AocStartup(unittest.TestCase):
             self.assertEqual(self.locate(doc, app), ('(none)', ''))
             (app / 'aoc').mkdir()
             out, log = self.locate(doc, app)
-            self.assertEqual(out, str(app / 'aoc')); self.assertIn(f'boot: DLC from {app / "aoc"}', log)
+            self.assertEqual(out, str(app / 'aoc')); self.assertIn('boot: DLC from <App>/aoc\n', log)
             (doc / 'aoc').mkdir()
             out, log = self.locate(doc, app)
-            self.assertEqual(out, str(doc / 'aoc')); self.assertIn(f'boot: DLC from {doc / "aoc"}', log)
+            self.assertEqual(out, str(doc / 'aoc')); self.assertIn('boot: DLC from Documents/aoc\n', log); self.assertNotIn(t, log)   # no container path in the log
 
     def test_a_file_named_aoc_does_not_count(self):
         with tempfile.TemporaryDirectory() as t:

@@ -10,9 +10,14 @@
 // iOS does not allow generating executable code at run time, so the stubs are generated at compile time by the macro, not written at run time as DM_HLECOUNT does
 // Log lines take the same entry (dm_log below, dm.h LOG): any take-over may log, and formatting one line takes about 2.7 KB of stack, so a line logged on a guest stack is
 // written on the host stack whether or not its take-over is registered through HLE_FORCE_BIG (the controller applet's stand-in from a game thread of Drag x Drive, PR #1943)
+#include <stdatomic.h>
+#include <time.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #define DM_LOG_IMPL   // dm_log is defined here, not by dm.h's weak definition
 #include "dm.h"
@@ -102,15 +107,71 @@ void *dm_bigstack_caller(void *ra) {
 
 // A log line (dm.h LOG). The variable arguments stay where the caller put them (on its stack, which stays mapped); only the formatting moves: log_emit is entered through
 // dm_bigstack_enter as a take-over is, with the argument list by address, so on a guest stack it runs on the host stack and anywhere else it is jumped to directly
+// Privacy: the home folder in a line becomes ~, so a shared log names neither the Mac's account (/Users/<name>) nor the iOS app's data container (its UUID). A match must be the
+// whole folder (followed by '/' or a character a folder name does not end in) and not the inside of a longer path; a "/private" in front of it goes too (iOS reports /var/mobile/... and
+// /private/var/mobile/... for the same folder). In place, the line only shortens; returns its new length
+size_t dm_log_tilde(char *s, size_t n, const char *home, size_t hn) {
+    while (hn > 1 && home[hn - 1] == '/') hn--;
+    if (!strncmp(home, "/private/", 9)) { home += 8; hn -= 8; }
+    if (hn < 2 || n < hn) return n;
+    size_t r = 0, w = 0;
+#define LT_NAME(c) (((c) >= 'a' && (c) <= 'z') || ((c) >= 'A' && (c) <= 'Z') || ((c) >= '0' && (c) <= '9') || (c) == '.' || (c) == '-' || (c) == '_')
+    while (r < n) {
+        if (s[r] == home[0] && r + hn <= n && !memcmp(s + r, home, hn) && (r + hn == n || !LT_NAME(s[r + hn]))) {
+            size_t b = w; if (b >= 8 && !memcmp(s + b - 8, "/private", 8)) b -= 8;
+            if (!b || !(LT_NAME(s[b - 1]) || s[b - 1] == '/')) { w = b; s[w++] = '~'; r += hn; continue; }
+        }
+        s[w++] = s[r++];
+    }
+#undef LT_NAME
+    return w;
+}
+static const char *g_log_home; static size_t g_log_home_n;
+static pthread_once_t g_log_home_once = PTHREAD_ONCE_INIT;
+static void log_home_init(void) { const char *h = getenv("HOME"); if (h && strlen(h) > 1) { g_log_home = strdup(h); g_log_home_n = strlen(h); } }
 static void log_emit(const char *fmt, va_list *ap) __attribute__((used));
 static void log_emit(const char *fmt, va_list *ap) {
-    flockfile(stderr); vfprintf(stderr, fmt, *ap); fputc('\n', stderr); funlockfile(stderr);
+    pthread_once(&g_log_home_once, log_home_init);
+    char buf[4096], *s = buf; va_list cp; va_copy(cp, *ap);
+    int n = vsnprintf(buf, sizeof buf, fmt, *ap);
+    if (n >= (int)sizeof buf && (s = malloc((size_t)n + 1))) vsnprintf(s, (size_t)n + 1, fmt, cp); else if (n >= (int)sizeof buf) { s = buf; n = (int)sizeof buf - 1; }
+    va_end(cp);
+    size_t len = n < 0 ? 0 : (size_t)n;
+    if (g_log_home) len = dm_log_tilde(s, len, g_log_home, g_log_home_n);
+    flockfile(stderr); fwrite(s, 1, len, stderr); fputc('\n', stderr); funlockfile(stderr);
+    if (s != buf) free(s);
 }
 void log_emit_bs(const char *fmt, va_list *ap);
 __asm__(".text\n.p2align 2\n.globl _log_emit_bs\n.private_extern _log_emit_bs\n_log_emit_bs:\n"
         "    adrp x16, _log_emit@PAGE\n    add x16, x16, _log_emit@PAGEOFF\n    b _dm_bigstack_enter\n");
+// DM_LOG_COST=1 (diagnostic): what the log itself costs, for a run with many logging switches on (the owner's all-data runs of 2026-11-18): every 5 s one line with the lines
+// written, the time spent writing them (formatting, the lock, the write) per second of the run, the slowest single line and how many lines took over 1 ms, all threads together.
+// Two clock reads a line while on, one relaxed load while off
+// read again every 256th line while off: the first lines come before the app applies env.txt (DM_LOG_COST=1 there printed nothing in the run of 12147a05)
+static int log_cost_on(void) {
+    static _Atomic int v = -1; static _Atomic uint32_t n; int x = atomic_load_explicit(&v, memory_order_relaxed);
+    if (x == 1) return 1;
+    if (x < 0 || !(atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) & 255)) { const char *e = getenv("DM_LOG_COST"); x = e && *e == '1'; atomic_store_explicit(&v, x, memory_order_relaxed); }
+    return x;
+}
+static _Atomic uint64_t g_lc_ns, g_lc_lines, g_lc_max, g_lc_slow, g_lc_t0;
+static void log_cost_line(const char *fmt, ...) { va_list ap; va_start(ap, fmt); log_emit_bs(fmt, &ap); va_end(ap); }
 void dm_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
+    if (!log_cost_on()) { log_emit_bs(fmt, &ap); va_end(ap); return; }
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     log_emit_bs(fmt, &ap);
     va_end(ap);
+    const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), d = t1 - t0;
+    atomic_fetch_add_explicit(&g_lc_ns, d, memory_order_relaxed); atomic_fetch_add_explicit(&g_lc_lines, 1, memory_order_relaxed);
+    if (d > 1000000) atomic_fetch_add_explicit(&g_lc_slow, 1, memory_order_relaxed);
+    uint64_t m = atomic_load_explicit(&g_lc_max, memory_order_relaxed); while (d > m && !atomic_compare_exchange_weak_explicit(&g_lc_max, &m, d, memory_order_relaxed, memory_order_relaxed)) {}
+    uint64_t w0 = atomic_load_explicit(&g_lc_t0, memory_order_relaxed);
+    if (!w0) { atomic_compare_exchange_strong(&g_lc_t0, &w0, t1); return; }
+    if (t1 - w0 < 5000000000ull || !atomic_compare_exchange_strong(&g_lc_t0, &w0, t1)) return;   // one thread reports each window
+    const uint64_t ns = atomic_exchange_explicit(&g_lc_ns, 0, memory_order_relaxed), n = atomic_exchange_explicit(&g_lc_lines, 0, memory_order_relaxed),
+                   mx = atomic_exchange_explicit(&g_lc_max, 0, memory_order_relaxed), sl = atomic_exchange_explicit(&g_lc_slow, 0, memory_order_relaxed);
+    const double s = (t1 - w0) / 1e9;
+    log_cost_line("[dm] log cost over %.1f s: %llu lines (%.0f a second), %.2f ms a second writing them (all threads), slowest %.2f ms, %llu over 1 ms (DM_LOG_COST)",
+                  s, (unsigned long long)n, n / s, ns / 1e6 / s, mx / 1e6, (unsigned long long)sl);
 }

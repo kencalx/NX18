@@ -58,3 +58,7 @@ With `DM_CTL`: A at the title; A starts the tile shown; Right moves between tile
 - `--platform mac-app`: the app holds all three programs; its settings window is the launcher's.
 - `--romfs separate` is refused: `Documents` holds one RomFS image.
 - The pipeline archive made offline and the pulling libraries are packed for the launcher (program 0, NVN), which, as every NVN program, always builds its pipelines through Metal 4; no iPhone run has used them yet. Programs 1 and 2 draw with Vulkan, which has neither.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 38 rows (0 `S`, 38 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 38 rows. Every row checks clean against this shader map; 4,799 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Writes docs/agents/game-patches.md, the index of game-specific code: per game, the rewriter's patches of its builds (CUTS, OBS, FRAME_STEP and STUBS sites, MATCH_CUTS and CAPABILITIES of its
+# Writes docs/agents/game-patches.md, the index of game-specific code: per game, the rewriter's patches of its builds (CUTS, OBS, FRAME_STEP and STUBS sites, X18_RENAME functions, MATCH_CUTS and CAPABILITIES of its
 # dm/games/<id>/patches.py, with each patch's reason), the host's rows keyed by its build IDs (32-hex string literals in dm/host and dm/gfx), and each patch's binding (below); then the SDK
 # cuts of dm/tools/sdk_patches.py by sdk build and the games that ship it, the SDK-wide function-matched rules, translator rules keyed by a shader's code hash, and the profile keys that switch
 # host behaviour away from their default, with the games that set them. The gaps (patches bound tighter than they could be) are listed first: the work list. Frame-step sites are found by running each
@@ -68,8 +68,14 @@ def payoff(gap):   # the Gaps order: open gaps, then blocked, kept and unreviewe
 
 # The host's build-keyed rows: (table, the start of the row's label ('' = any), main build ('' = any), entry); the first that fits classifies a row
 HOST_BINDING = [
+    ('', '', 'cd57b23fa4bbad65803d9788c01821ee', {'what': "Ultrawide's camera: the builds whose camera stubs read and acknowledge the host's ratio (loader.c)", 'now': 'build', 'goal': 'host', 'purpose': 'rendering',
+     'why': "the fixups table's CAMERA_ASPECT could say it alone; the build check keeps an older rewrite or another build from being handed a ratio",
+     'kept': 'only the builds whose camera stubs were checked publish the ratio', 'checked': 't_aspect (loader): key, build gate, Ultrawide and screen conditions, acknowledgement, bounds'}),
+    ('', '', '277178b7dba1b6d4949a84778d4abc58', {'what': "Ultrawide's camera: the builds whose camera stubs read and acknowledge the host's ratio (loader.c)", 'now': 'build', 'goal': 'host', 'purpose': 'rendering',
+     'why': "the fixups table's CAMERA_ASPECT could say it alone; the build check keeps an older rewrite or another build from being handed a ratio",
+     'kept': 'only the builds whose camera stubs were checked publish the ratio', 'checked': 't_aspect (loader): key, build gate, Ultrawide and screen conditions, acknowledgement, bounds'}),
     ('k_locks', 'RE Engine', '', {'what': "RE Engine's frame limit at a fixed pointer", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
-     'why': 'engine code other RE Engine games ship', 'blocked': 'one RE Engine game here'}),
+     'why': 'engine code other RE Engine games ship', 'blocked': 'Rise has not been verified with the engine matcher that finds Apollo Justice'}),
     ('k_locks', 'NLG', '', {'what': "Next Level Games' frame limiter target at a fixed address", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
      'why': "the studio's engine, which its other games ship", 'blocked': 'one game on that engine here'}),
     ('k_locks', 'Criterion', '', {'what': "Criterion's 60 fps mode, frame ticks and game step at fixed addresses", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
@@ -98,6 +104,52 @@ DEFAULT_SOON = 'a default for every game after `regress.py check` on the games'
 SWITCH_BINDING = [
     ('render_cond', '', {'what': 'NVN conditional rendering', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
      'why': f'what the GPU does; off by default only because other games drew everything before: {DEFAULT_SOON}'}),
+    ('heat_gpu_stretch', '', {'what': "the heat ladder's resolution rungs and the GPU clock rescue through the GPU time the game's own dynamic resolution reads, stretched",
+     'now': 'game', 'goal': 'game', 'purpose': 'power',
+     'why': "only a game whose dynamic resolution steers by the GPU time between its counter reports (agl's: the Mario Kart World family) lowers its resolution for it; "
+            "in another game the stretch would change what else reads those times (Breath of the Wild's interval controller, Ocarina of Time's load reading), so never host-wide (NX18-X2.0 heat-ladder.md §6)"}),
+    ('drs_gpu_scale', '', {'what': "the GPU headroom controller (a resolution floor while the GPU time per frame stays over 75% of the target's frame time, each step checked for a gain) through the game's live render scale lever: the stretched GPU time its dynamic resolution reads, or the +0x14 stubs' factor",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "needs a live lever (heat_gpu_stretch, or a patches.py with ctx.live_scale = 1); on in every game with one (Donkey Kong Bananza, Mario Kart World, Splatoon Raiders, Breath of the Wild, Tears of the Kingdom), off in Quality (DM_DRS_GPU_SCALE=0)"}),
+    ('gpu_time_scale', '', {'what': "the GPU time between the game's counter reports read at a factor of its length (Donkey Kong Bananza: 0.6144, as before NVN2 timestamps were nanoseconds)",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the owner's choice for one game after its iPhone run with true report times (60 fps 59% of the time against 83-93% before); every other game reads the GPU's true times"}),
+    ('pass_lr_skip', '', {'what': "the engine's bind wrappers (main offset ranges of one main build) a render pass's call site is named past, up the guest's frame chain (Pokémon Pokopia's two KTGL layers, Fortune's Weave's gxc wrappers, Fast Fusion's FrameBuffer and gfx binds)",
+     'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "which functions are wrappers is the engine's own, and an address range is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic of the pass tags (DM_NVN_PASS_LR), it changes no picture (S2 Ghidra study 2026-11-28, E7)"}),
+    ('alloc_retry_lr', '', {'what': "the return addresses of a game's allocator's retry sleeps after a failed allocation (one main build), each such sleep a red line at most once a second naming the heap (Monster Hunter Rise, Xenoblade Chronicles 3, Pokémon Pokopia)",
+     'now': 'game', 'goal': 'game', 'purpose': 'memory',
+     'why': "which sleeps are an allocator's retries is the engine's own, and a return address is one build's code, so the key names the main build and the host takes it for that main only; a diagnostic (DM_ALLOC_RETRY_LOG), it changes no timing (S1 Ghidra study 2026-11-29, C4)"}),
+    ('alloc_wait_lr', '', {'what': "the return addresses of an allocator's sleeps on its own lock word (one main build), counted on the threads line (Xenoblade Chronicles 3's new / delete)",
+     'now': 'game', 'goal': 'game', 'purpose': 'memory',
+     'why': "the same as alloc_retry_lr: one build's return addresses; counted only, never a red line (S1 Ghidra study 2026-11-29, C4)"}),
+    ('interval_floor', '', {'what': "the game's own interval controller's minimum raised to the host's floor after the ldp that loads it (one main build's site), so the 30 fps target and the heat / Low Power Mode hold make the game take its own 30 fps path (Super Mario Bros. Wonder – Nintendo Switch 2 Edition)",
+     'now': 'game', 'goal': 'game', 'purpose': 'power',
+     'why': "the game picks and steps by its own interval, so a present cap alone plays it in slow motion; the key names the main build and its original word, the rewriter asserts the word and refuses another form; other EPD sead GameFrameworkNx games can name their own ldp (Ghidra study 2026-11-28, E1)"}),
+    # before pass_alternate: a row's key matches as a prefix (classify)
+    ('pass_alternate_sites', '', {'what': "passes by the game's call site of their SetRenderTargets or its caller (return addresses in one main build), drawn every other frame like pass_alternate's shapes (Ocarina of Time: the callers in bloom, depth of field, skin blur, blur pyramid and SSAO)",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "a return address is one build's code, so the key names the main build and the host takes it for that main only; which passes can wait a frame is the game's own; off until a preset sets DM_NVN_PASS_ALT_LR=1, none does until the pass tags (DM_NVN_PASS_LR) price each group (Zelda Ghidra study 2026-11-28, P5)"}),
+    ('pass_alternate', '', {'what': "passes by shape (a size and formats, or any cube target of a format), drawn every other frame, keeping the previous frame's picture in between (Donkey Kong Bananza's 128x128 view and environment cube)",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "a picture trade the owner chose for Balanced and Battery Saver (Quality turns it off with DM_NVN_PASS_ALT=0 and DM_NVN_CUBE_ALT=0); which pass can wait a frame is the game's own (NX18-X2.0 gpu-clock-collapse.md, bananza-alldata-analysis.md)"}),
+    ('upscaler_bilinear', '', {'what': "the game's own upscaler, where MetalFX would draw it, drawn as a bilinear stretch instead (Donkey Kong Bananza)",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "a picture trade the owner chose for Balanced and Battery Saver (Quality turns it off with DM_NVN_UP_BILINEAR=0); a softer picture is the game's own call (NX18-X2.0 bananza-alldata-analysis.md)"}),
+    ('clock_kick', '', {'what': "a hold of the game at one present once the GPU clock is stuck low, so the GPU idles and iOS raises its clock (Donkey Kong Bananza: 120 ms)",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the owner's choice after Bananza's run 13 (four kicks, then 60 fps to 13 minutes where earlier runs sat near 40); DM_CLOCK_KICK=0 turns it off (NX18-X2.0 gpu-clock-collapse.md)"}),
+    ('fps_fixed_at_start', '', {'what': "the game's frame rate taken once at start, so no cap lowers it mid-game and the Low Power Mode row is left out (Catherine: Full Body)",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "Catherine's 60 fps mode (upstream 8d44bd6ac) is chosen when it starts; a mid-game cap would play it at half speed; the owner's choice: it is light enough to run without the heat hold"}),
+    ('cvar_file', '', {'what': "the game's own cvar file served with the profile's variables for the preset's set (cvar rows, DM_GAME_CVAR_SET; Star Fox's rom:/veclipse_build.cvar)",
+     'now': 'game', 'goal': 'game', 'purpose': 'power',
+     'why': "which variables a game reads, and which of them its presets trade, are the game's own; the serving (hle_fs.c game_cvar_mount) is host code any profile can name"}),
+    ('present_repeat', '', {'what': "the display link presents on every tick, the last frame again when there is no new one (Donkey Kong Bananza, with its clock kick)",
+     'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "Bananza's clock kick lifted the stuck GPU clock with it (run 13) and not without it (run 14); DM_PRESENT_REPEAT=0 turns it off (NX18-X2.0 gpu-clock-collapse.md)"}),
+    ('pass_compute', '', {'what': "one-draw colour passes kept as render passes instead of compute dispatches of their shader pairs' kernels (pass_compute off)", 'now': 'game', 'goal': 'host', 'purpose': 'correctness',
+     'why': "on for every game while each is tested with it (a render pass costs Apple GPUs a fixed 15-40 us; Breath of the Wild's Mac A/B: 145 -> 92 passes, GPU 10.9 -> 9.8 ms a frame); a game whose picture shows a fault sets off until the kernel path is fixed for it"}),
     ('draw_barriers', '', {'what': 'draw passes ordered by the game\'s own barriers', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate', 'why': f'what NVN specifies: {DEFAULT_SOON}'}),
     ('signal_events', '', {'what': 'GPU event signals end their command node (split; node, one Metal submission per node, is the default)', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',
      'why': 'a fallback for a game that needs an event published as soon as the work before it completes; no game sets it: the key could go'}),
@@ -114,12 +166,17 @@ SWITCH_BINDING = [
     ('depth_zero_copy', '', {'what': 'new single-sample Depth16 / Depth32F textures zeroed by copies from the zero buffer, not a clear pass', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
      'why': "upstream's default for every game (NXNative 4cdd5577): a clear pass on a large depth attachment fails with a GPU out-of-memory error on an M3 Pro; per game (Ocarina of Time) only for the frozen release",
      'blocked': 'X1.0 is frozen: the default for every game is X2.0 work, after an iPhone A/B on Ocarina of Time and regress.py on games with depth targets'}),
+    ('depth_lazy', '', {'what': 'single-sample 2D Depth16 / Depth32F textures of 64 MB or more made placement sparse, their tiles mapped and zeroed only where the GPU writes', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
+     'why': "game-agnostic in itself: a large depth texture the game draws into only in part, or only samples while it holds its zeros, takes memory only where it is drawn, and one it clears whole to a non-zero depth is made a normal texture at that clear (Ocarina of Time's save load); a key so a game can have it by default on the Mac once an A/B says so",
+     'blocked': 'on by default on the iPhone and iPad since the X2.0 test round; no game sets it for the Mac: a Mac A/B on a game with large shadow maps first'}),
     ('pool_ids_8k', '', {'what': "a pool table's lists of IDs to take again hold 8,192 instead of 1,024, past which a change builds the table whole", 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',
      'why': "upstream's limit for every game (NXNative 034e91a8): one patch takes 8,192 IDs, and with 1,024 a table was built whole at nearly every submission while Ocarina of Time streamed an area behind its menu; per game (Ocarina of Time) only for the frozen release",
      'blocked': 'X1.0 is frozen: the default for every game is X2.0 work, after an iPhone log of Ocarina of Time that reaches the old limit and regress.py on games with large pools'}),
     ('ghost_table', '', {'what': 'the finalized-texture table holds up to 4,096 instead of 512', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',
      'why': 'a table sized to what a game replays of its finalized textures; a larger one for every game holds more of those textures alive, so the size stays per game until a memory check on games near their limit',
      'blocked': 'an iPhone A/B on Ocarina of Time first, then a memory check of a larger default on games near their limit'}),
+    ('upload_slots', '', {'what': 'upload batches rotate over 8 slots instead of 3', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "a game that makes about 20 new textures a frame in several batches (Breath of the Wild) waited about 6 ms a frame for a slot while the GPU idled with 3 (MacNativeGames 6ecb27c1, a Mac); a game that makes few uploads gains nothing (Tears of the Kingdom did not) and its slots would only hold more staging, so it stays per game; NX 18's own iPhone A/B (DM_NVN_WAITS=1, DM_NVN_UP_SLOTS=3 against the profile) is still to come"}),
     ('yield_storm', '', {'what': 'a yield storm (a tight run of yields past 500 µs with no other work) sleeps the yielding worker up to 50 µs instead of only being counted', 'now': 'game', 'goal': 'host', 'purpose': 'power',
      'why': 'cuts the CPU a game burns spinning on yields once its clock drops; per game (Ocarina of Time, test 3 on battery) in X1.0 only for the frozen release',
      'blocked': 'iPhone runs on battery of other games that spin on yields, then a default for every game'}),
@@ -149,9 +206,12 @@ SWITCH_BINDING = [
     ('game_env', 'DOTNET_GCRegionRange=', {'what': ".NET's garbage-collector region range", 'now': 'game', 'goal': 'game', 'purpose': 'address space', 'why': "measured for the game's regions"}),
     ('stdalloc_cap', '', {'what': "StandardAllocator's address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "what the regions after it need, measured by the NSP script's region check; the host's cap is the default"}),
+    ('tex_copy_staging', '', {'what': "the bytes of one verified CPU staging upload call site taken when the copy is recorded", 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "names one game build's upload routine by its return address; NVN also copies from buffers the GPU writes, which must be read in command order"}),
     ('shader_key_skip', '', {'what': 'control-section bytes left out of shader keys', 'now': 'game', 'goal': 'game', 'purpose': 'shaders',
      'why': "the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key"}),
     ('ue_texture_pool', '', {'what': "Unreal's texture streaming pool", 'now': 'game', 'goal': 'game', 'purpose': 'memory', 'why': "the game's own budget, raised to its Windows value"}),
+    ('ue_fence_block_ms', '', {'what': "Unreal's render fence wait passes (g.TimeToBlockOnRenderFence)", 'now': 'game', 'goal': 'game', 'purpose': 'power', 'why': "the engine's own wait slice, found by its registered name, longer so fewer passes time out"}),
     ('snowdrop_pools', '', {'what': "Snowdrop's three page pools' address ranges", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the rewriter finds the allocator in any build (snowdrop_pools.py); the sizes are measured against each game's regions, and the cause, an iPhone's address space, is a platform limit"}),
     ('present_interval_choice', '', {'what': 'the launcher offers Frame rate 30 / 60 (DM_PRESENT_INTERVAL game / display)', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
@@ -163,10 +223,15 @@ SWITCH_BINDING = [
     ('fps_resume', '', {'what': 'the frame across a stay in the background on time and owing nothing, the 30 after it not stepping the hold up', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',
      'why': 'what every game under the frame step should get: the guest clock is frozen while the app is away, so the stay is no time the game lost; per game (Ocarina of Time) in X1.0 only for the frozen release',
      'blocked': 'X1.0 is frozen: the default for every game is X2.0 work, after an iPhone A/B with a trip out of the app'}),
+    ('fps_40', '', {'what': 'the game checked at 40 fps: the heat ladder\'s 40 fps rung and DM_FPS_40', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "only for a game whose frame step stub counts ticks of 1/120 s and whose speed holds at a ratio of 1.5 (Ocarina of Time: FRAME_STEP_120)"}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),
     ('fps_target', '', {'what': 'frame rate target', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'a choice per game'}),
     ('fps_max', '', {'what': 'a frame rate of 120 allowed (fps_target and the launcher\'s Frame rate)', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "only for a game checked at that speed: its logic must keep time at 120 frames a second (hle_nvn.c fps_high)"}),
+    ('aspect_ui_prefixes', '', {'what': "Ultrawide's camera: the vertex shaders that draw the HUD onto a floating-point final picture, squeezed so Stretch gives it back its shape", 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the game's own HUD shaders, named by their keys; a packed final picture (Breath of the Wild's) needs no list",
+     'checked': "12 of the 13 keys are in this game's shader map; ComicBit/nxnative's Mac play (the opening cave); not run in NX 18"}),
     ('ultrawide_cost', '', {'what': "the launcher's Ultrawide row says an Ultrawide mod drops the game below 60 fps on an iPhone", 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "a measurement of the game with its mod on a device: the same route with and without it"}),
     ('ue_fps_cvar', '', {'what': "the game's own Unreal frame-limit variable", 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's own variable, which its settings apply to t.MaxFPS; the rewriter finds it by name (ue_cvar.py)"}),
@@ -179,6 +244,12 @@ SWITCH_BINDING = [
     ('jit_route', '', {'what': 'a route for the nn::jit capture', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the game's own menus, for the image an iPhone serves"}),
     ('jit_out_code', '', {'what': 'where a nn::jit output lists the code it made', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the layout of the game's own output buffer, for the image an iPhone serves"}),
     ('op_mode', '', {'what': 'the operation mode at start', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the game's controls (handheld: the touch screen instead of a gyro pointer)"}),
+    ('vi_bufmax', '', {'what': "the display buffer tier the host answers, capped per mode (a profile's Balanced; Fire Emblem Fortune's Weave's Battery Saver sets DM_VI_BUFMAX=720 instead: it renders 640x360 and its DLSS outputs 1280x720)",
+     'now': 'game', 'goal': 'game', 'purpose': 'power',
+     'why': "a picture trade for a game that sizes its frame from the answer (s2-ghidra-2026-11-28.md P1); no profile sets it since Fortune's Weave's Balanced became 640x360 into 1920x1080 (DM_FE_DLSS_3X, 2026-11-29)"}),
+    ('present_upscale', '', {'what': "the present's Upscaling by default, MetalFX's spatial scaler where the picture is shown larger than the game renders it (Fire Emblem Fortune's Weave's Balanced: its 1920x1080 picture to the screen)",
+     'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the launcher's Upscaling defaults to it, so it is the game's Balanced; it pays where the picture is shown larger than the game draws it, not for every game"}),
 ]
 
 
@@ -222,7 +293,7 @@ def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of
     pos, puts = [0x6000000], []                    # render-scale stub, the sites in each of the rule's other functions ({label: [(offset, reason)]}) and the capabilities it declares
     def emit(w): pos[0] += 4
     at = {label: OTHER_BASE + i * 0x1000000 for i, label in enumerate(others)}
-    ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, base=base,
+    ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, step_max=0, base=base,
                                 others=at, found=found, capabilities=set(), address=lambda off: 0)
     fn(ctx)
     in_others = {label: sorted((off - a, why) for off, why in puts if a <= off < a + 0x1000000) for label, a in at.items()}
@@ -329,8 +400,9 @@ def page():
         m = mods.get(g.id)
         if not m and g.id not in host_games: continue
         text = files[g.id].read_text() if m else ''
-        cuts, obs, fs, st, mc, mfs, caps = (getattr(m, k, {}) for k in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'CAPABILITIES'))
-        bids = list(dict.fromkeys([*cuts, *obs, *fs, *st, *caps, *sorted(host_games.get(g.id, ()))]))
+        cuts, obs, fs, st, mc, mfs, mob, caps, ren = (getattr(m, k, {}) for k in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_OBS', 'CAPABILITIES', 'X18_RENAME'))
+        mst = getattr(m, 'MATCH_STUBS', {})
+        bids = list(dict.fromkeys([*cuts, *obs, *fs, *st, *caps, *ren, *sorted(host_games.get(g.id, ()))]))
         n_fs = 0; lines = [f'### {name(g)}', '', f'{note(g)}, `{g.id}`' + (f', {link(files[g.id])}' if m else '') + '.', '']
         es = list(bound(m, rel(files[g.id]), own=True)) if m else []
         for b in sorted(host_games.get(g.id, ())):
@@ -356,18 +428,30 @@ def page():
             if bid in st:
                 st_sites = frame_step_sites(st[bid])[0]; n_fs += len(st_sites)
                 for off, why in st_sites: lines.append(f'  - stub `+{off:#x}`: {why}')
+            for start, end, _, why in ren.get(bid, []): lines.append(f'  - x18 rename `+{start:#x}..+{end:#x}`: {why} (DM_X18_RENAME)')
             if caps.get(bid) or (bid in fs and fs_caps): lines.append(f'  - launcher capabilities: {", ".join(sorted(set(caps.get(bid, ())) | set(fs_caps if bid in fs else ())))}')
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
                 fns = r.get('functions', [r]); ncut = sum(len(f['cuts']) for f in fns)
                 lines.append(f'- **function-matched** (`{module}` of builds without CUTS): {r["name"]}: {len(fns)} function{"s" * (len(fns) > 1)}, {ncut} cut{"s" * (ncut > 1)}')
+        for module, rules in mob.items():
+            for r in rules:
+                fns = r.get('functions', [r])
+                lines.append(f'- **function-matched gates** (`{module}` of builds without OBS): {r["name"]}: ' + '; '.join(
+                    f'a function of {f["size"]:#x} bytes, ' + ', '.join(f'gate {n} at `+{d:#x}`' for d, n, _, _ in f['gates']) + ' in it' for f in fns))
         for module, rules in mfs.items():
             for i, r in enumerate(rules):
                 if 'calls' in r:   # anchored: its sites on the reviewed builds
-                    got = [frame_step_sites(r['stub'], found=f) for f in r['reviewed']]; n_fs += len(got[0][0]) * (i == 0); caps_a = got[0][3]
+                    got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0); caps_a = got[0][3]
+                    def _fmt_anchored(g):
+                        head = ', '.join(f'`+{off:#x}`' for off, _ in g[0]) + ' in it'
+                        tail = '; '.join(f'{label}: ' + ', '.join(f'`+{off:#x}`' for off, _ in sites) for label, sites in g[2].items() if sites)
+                        return f'{head} ({tail})' if tail else head
+                    shown = list(dict.fromkeys(_fmt_anchored(g) for g in got))
                     lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: the one function that calls `{r["calls"]}`, its sites checked in each build\'s code; '
-                                 + 'on the reviewed builds ' + '; '.join(', '.join(f'`+{off:#x}`' for off, _ in g[0]) for g in got) + ' in it'
+                                 + 'on the reviewed builds ' + '; '.join(shown)
                                  + (f'; launcher capabilities: {", ".join(caps_a)}' if caps_a else ''))
                     continue
                 sites, _, in_others, fs_caps = frame_step_sites(r['stub'], others=r.get('others', {})); n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
@@ -376,6 +460,12 @@ def page():
                              + ''.join(f'; {label}, a function of {r["others"][label]["size"]:#x} bytes, ' + ', '.join(f'`+{off:#x}`' for off, _ in got) + ' in it'
                                        for label, got in in_others.items())
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
+        for module, rules in mst.items():   # stubs placed by their function, with no state page (patch_nso.py MATCH_STUBS)
+            for i, r in enumerate(rules):
+                sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
+                n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
+                lines.append(f'- **function-matched stub** (`{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '
+                             + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it')
         sections += lines + ['']
         n_host = sum(len(host.get(b, [])) for b in bids)
         kinds = {}

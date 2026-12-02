@@ -278,6 +278,10 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             HelperFunctionManager hfm = new(funcs, Definitions.Stage);
 
+            // nxnative: the raw lookups' register cache is the whole shader's (ResourceManager.GetRawCacheMemory): with several functions, a global write in any of them makes every
+            // function's raw helpers keep the entry's index (GlobalToStorage.RunPass). One function alone decides it in that pass, as before
+            resourceManager.RawCacheIndex = functions.Length > 1 && Array.Exists(cfgs, cfg => GlobalToStorage.HasGlobalWrite(cfg.Blocks));
+
             for (int i = 0; i < functions.Length; i++)
             {
                 ControlFlowGraph cfg = cfgs[i];
@@ -319,6 +323,9 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                 funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
             }
+
+            // nxnative: after the lowering passes, on the shared memory accesses the code generator will see, with every function translated (a call follows its callee)
+            SharedMemoryFence.RunPass(funcs, functions.Length, hfm, Definitions.Stage, usedFeatures);
 
             resourceManager.UnifyArrayTypes(funcs);   // nxnative
 
@@ -400,6 +407,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             ResourceManager resourceManager = new(Definitions.Stage, GpuAccessor, GetResourceReservations());
 
             resourceManager.UniformBounds = Options.Flags.HasFlag(TranslationFlags.MetalUniformBounds);   // nxnative: before any uniform slot gets its binding
+            resourceManager.BufferImageBias = Options.Flags.HasFlag(TranslationFlags.MetalBufferImageBias);   // nxnative: see ResourceManager.NoteBufferImage
 
             if (IsTransformFeedbackEmulated)
             {

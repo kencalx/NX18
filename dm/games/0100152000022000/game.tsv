@@ -52,3 +52,14 @@ shader_note	Mario Kart 8 Deluxe shaders
 # waiting on every tick. 60 ticks in a row with two or more frames waiting drop one (DM_PRESENT_TRIM, which env.txt can set, 0 for off): 25-28 ms on the same course, 3 frames dropped, all in the
 # first 25 s, then one frame waiting for the rest of the 2-minute race, 60 fps held, no underruns; the owner felt no difference. Checked only on iOS; the Mac uses it untested
 present_trim	60
+
+# ---- Diagnostics ----
+# The agl / gsys bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s1-ghidra-2026-11-29.md E12), on
+# 4.0.1's main: the bind core main+0x626900, main+0x62e820, main+0x6340a0..+0x634a44 (main+0x6343e4 with its 4 entry wrappers), main+0x64a59c (alone over 120 call sites) with
+# main+0x64a680 and its 7 entry wrappers to main+0x64b028, and main+0xa69bb8. Each range starts and ends at a function boundary of main's eh_frame (the study's draft ran into three
+# functions past them). Checked on 158c0c73 by disassembly (2026-11-29); 4.0.0's main is not covered
+pass_lr_skip	158c0c7399aabd7bf83795c2ef3484c7:0x626900-0x626a70,0x62e820-0x62e980,0x6340a0-0x634a44,0x64a59c-0x64b028,0xa69bb8-0xa69c60
+# Battery Saver plays in handheld mode (the owner's choice; NX18-X2.0 s1-ghidra-2026-11-29.md P1): the game's own 720p handheld path, 44% of the docked pixels (estimate: GPU
+# 8.3 -> 4.5-5.5 ms). The Console mode tile moves to Handheld with the chip (settings.py TILE_PRESETS), Balanced and Quality stay docked. Whether the game resizes on the operation
+# mode notification while it runs is not traced: an in-game preset change may need the next start. Player 1 is the Handheld npad then (hle_hid.c); a controller still plays it
+preset	battery	DM_OPMODE=0

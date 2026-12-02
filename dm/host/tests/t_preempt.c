@@ -39,12 +39,12 @@ static void condition_order(void) {
         thr_t *t = &fifo_workers[i]; memset(t, 0, sizeof *t);
         pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
         t->started = 1; t->prio = i == 2 ? 45 : 46; t->core = 0; t->mask = 7;
-        pthread_mutex_lock(&G);
+        g_lock();
         t->handle = h_new(O_THREAD, t); t->all = g_all; g_all = t;
-        pthread_mutex_unlock(&G);
+        g_unlock();
         assert(!pthread_create(&threads[i], NULL, fifo_wait, t));
         for (;;) {
-            pthread_mutex_lock(&G); int waiting = t->wkind == 2; pthread_mutex_unlock(&G);
+            g_lock(); int waiting = t->wkind == 2; g_unlock();
             if (waiting) break;
             usleep(100);
         }
@@ -53,19 +53,19 @@ static void condition_order(void) {
     for (int i = 0; i < 3; i++) {
         atomic_store(&mutex_word, main_handle);
         uint64_t r[32] = {(uint64_t)&condition_key, 1}; svc_thread(0x1D, r);
-        pthread_mutex_lock(&G);
+        g_lock();
         assert(fifo_workers[expected[i]].wkind == 1);
         assert(atomic_load(&mutex_word) == (main_handle | WAITERS_BIT));
-        pthread_mutex_unlock(&G);
+        g_unlock();
         r[0] = (uint64_t)&mutex_word; svc_thread(0x1B, r);
         while (atomic_load(&fifo_done) != i + 1) usleep(100);
     }
     assert(atomic_load(&condition_key) == 0);
     for (int i = 2; i >= 0; i--) {
         thr_t *t = &fifo_workers[i]; pthread_join(threads[i], NULL);
-        pthread_mutex_lock(&G); assert(g_all == t); g_all = t->all;
+        g_lock(); assert(g_all == t); g_all = t->all;
         g_h[t->handle - 0x1000].type = O_FREE; g_h[t->handle - 0x1000].obj = NULL;
-        pthread_mutex_unlock(&G);
+        g_unlock();
         pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv);
     }
     puts("PASS: condition waiters selected by priority, then FIFO; mutex reacquired before return");
@@ -76,10 +76,10 @@ static void *work(void *arg) {
     pthread_setspecific(g_keythr, &worker);
     worker.mport = pthread_mach_thread_np(pthread_self());
     if (wait_kind == 0) {
-        pthread_mutex_lock(&G);
+        g_lock();
         worker_ready = 1;
-        while (!worker.started) pthread_cond_wait(&worker.cv, &G);
-        pthread_mutex_unlock(&G);
+        while (!worker.started) g_cond_wait(&worker.cv, NULL);
+        g_unlock();
     }
     uint32_t handle = event_read; uint64_t r[32] = {0};
     if (wait_kind == 4) {
@@ -122,16 +122,16 @@ static int delayed_wake(unsigned delay, int kind, int exclusion) {
     if (exclusion == 6) { worker_host_work = 1; worker.host_work = &worker_host_work; }   // host GPU work
     thr_t *self = pthread_getspecific(g_keythr); uint64_t self_mask = self->mask;
     if (exclusion == 7) self->mask = 5;   // the signaller can run on another guest core (Batman: Arkham Knight's job workers, mask 0x5)
-    pthread_mutex_lock(&G);
+    g_lock();
     worker.handle = h_new(O_THREAD, &worker); worker.all = g_all; g_all = &worker;
-    pthread_mutex_unlock(&G);
+    g_unlock();
     atomic_store(&payload, 0);
     atomic_store(&mutex_word, main_handle | WAITERS_BIT); atomic_store(&condition_key, 0);
     wait_kind = kind;
     worker_ready = 0;
     pthread_t w, d; assert(!pthread_create(&w, NULL, work, NULL));
     for (;;) {
-        pthread_mutex_lock(&G); int waiting = kind == 0 ? worker_ready : worker.wkind == kind; pthread_mutex_unlock(&G);
+        g_lock(); int waiting = kind == 0 ? worker_ready : worker.wkind == kind; g_unlock();
         if (waiting) break;
         usleep(100);
     }
@@ -143,11 +143,11 @@ static int delayed_wake(unsigned delay, int kind, int exclusion) {
     else { r[0] = (uint64_t)&mutex_word; svc_thread(0x1B, r); }
     assert(r[0] == 0);
     self->mask = self_mask;
-    pthread_mutex_lock(&G); int ordered = atomic_load(&payload) == 2 && worker.exited; pthread_mutex_unlock(&G);
+    g_lock(); int ordered = atomic_load(&payload) == 2 && worker.exited; g_unlock();
     pthread_join(d, NULL); pthread_join(w, NULL);
-    pthread_mutex_lock(&G); g_all = worker.all;
+    g_lock(); g_all = worker.all;
     unsigned slot = worker.handle - 0x1000; g_h[slot].type = O_FREE; g_h[slot].obj = NULL;
-    pthread_mutex_unlock(&G);
+    g_unlock();
     pthread_cond_destroy(&worker.cv); pthread_cond_destroy(&worker.pcv);
     r[0] = event_read; svc_thread(0x16, r);
     r[0] = event_write; svc_thread(0x16, r);
@@ -165,14 +165,14 @@ static thr_t *scope_new(thr_t *t, int prio) {
     memset(t, 0, sizeof *t);
     pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
     t->started = 1; t->prio = prio; t->core = 0; t->mask = 1;
-    pthread_mutex_lock(&G); t->handle = h_new(O_THREAD, t); t->all = g_all; g_all = t; pthread_mutex_unlock(&G);
+    g_lock(); t->handle = h_new(O_THREAD, t); t->all = g_all; g_all = t; g_unlock();
     return t;
 }
 static void scope_free(thr_t *t) {
-    pthread_mutex_lock(&G);
+    g_lock();
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
     g_h[t->handle - 0x1000].type = O_FREE; g_h[t->handle - 0x1000].obj = NULL;
-    pthread_mutex_unlock(&G);
+    g_unlock();
     pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv);
 }
 static void scope_wait(int ev) { uint32_t h = scope_ev[ev][1]; uint64_t r[32] = {0, (uint64_t)&h, 1, (uint64_t)-1}; svc_thread(0x18, r); assert(r[0] == 0); }
@@ -204,7 +204,7 @@ static void *scope_host_lock(void *arg) {   // waits on event 1, then waits for 
     thread_exit(t); return NULL;
 }
 static void scope_until_waiting(thr_t *t) {
-    for (;;) { pthread_mutex_lock(&G); int w = t->wkind == 4; pthread_mutex_unlock(&G); if (w) break; usleep(100); }
+    for (;;) { g_lock(); int w = t->wkind == 4; g_unlock(); if (w) break; usleep(100); }
 }
 // kind 0: a busy unrelated peer and one woken worker; 1: a dispatcher that wakes the worker; 2: a woken thread that yields to any thread;
 // 3: a woken thread that waits for a host lock the signaller holds (it never returned before that wait counted as blocked)
@@ -218,7 +218,7 @@ static int handoff_scope(int kind) {
     if (d) { assert(!pthread_create(&pd, NULL, scope_dispatcher, d)); scope_until_waiting(d); }
     if (kind == 3) pthread_mutex_lock(&scope_mu);
     scope_signal(d ? 0 : 1);
-    pthread_mutex_lock(&G); int payload = atomic_load(&scope_payload), done = w->exited; pthread_mutex_unlock(&G);
+    g_lock(); int payload = atomic_load(&scope_payload), done = w->exited; g_unlock();
     if (kind == 3) pthread_mutex_unlock(&scope_mu);
     atomic_store(&scope_release, 1);
     pthread_join(pw, NULL); if (d) pthread_join(pd, NULL);
@@ -311,7 +311,7 @@ static _Atomic int request_busy, request_seen;
 static int request_calls;
 static void *request_work(void *arg) {
     thr_t *t = arg; pthread_setspecific(g_keythr, t); t->host_work = &dm_host_work;
-    pthread_mutex_lock(&G); worker_ready = 1; while (!t->started) pthread_cond_wait(&t->cv, &G); pthread_mutex_unlock(&G);
+    g_lock(); worker_ready = 1; while (!t->started) g_cond_wait(&t->cv, NULL); g_unlock();
     for (int i = 0; i < request_calls; i++) dm_thread_service_request();
     atomic_store(&request_seen, atomic_load(&request_busy));
     atomic_store(&request_busy, 0);
@@ -323,24 +323,79 @@ static int service_request_start(int calls) {
     memset(&t, 0, sizeof t);
     pthread_cond_init(&t.cv, NULL); pthread_cond_init(&t.pcv, NULL);
     t.prio = 30; t.core = 0; t.mask = 1;
-    pthread_mutex_lock(&G); t.handle = h_new(O_THREAD, &t); t.all = g_all; g_all = &t; pthread_mutex_unlock(&G);
+    g_lock(); t.handle = h_new(O_THREAD, &t); t.all = g_all; g_all = &t; g_unlock();
     request_calls = calls; worker_ready = 0;
     atomic_store(&request_busy, 0); atomic_store(&request_seen, 0); atomic_store(&payload, 0);
     pthread_t w; assert(!pthread_create(&w, NULL, request_work, &t));
-    for (;;) { pthread_mutex_lock(&G); int ready = worker_ready; pthread_mutex_unlock(&G); if (ready) break; usleep(100); }
+    for (;;) { g_lock(); int ready = worker_ready; g_unlock(); if (ready) break; usleep(100); }
     r[0] = t.handle; svc_thread(0x09, r); assert(r[0] == 0);
     int held = atomic_load(&payload) == 2;   // the worker finished before the starter came back
     atomic_store(&request_busy, 1);          // the store the game makes after StartThread
     pthread_join(w, NULL);
     int seen = atomic_load(&request_seen), busy = atomic_load(&request_busy);
-    pthread_mutex_lock(&G); g_all = t.all;
+    g_lock(); g_all = t.all;
     unsigned slot = t.handle - 0x1000; g_h[slot].type = O_FREE; g_h[slot].obj = NULL;
-    pthread_mutex_unlock(&G);
+    g_unlock();
     pthread_cond_destroy(&t.cv); pthread_cond_destroy(&t.pcv);
     // Without a request the starter is held to the end, so the flag stays set (the old behaviour of every file system call); with one the worker sees the flag and clears it
     int ok = calls ? !held && seen == 1 && busy == 0 : held && seen == 0 && busy == 1;
     printf("%s: started worker with %d service requests: starter held to its end %d, worker saw the flag %d, flag afterwards %d\n", ok ? "PASS" : "FAIL", calls, held, seen, busy);
     return ok;
+}
+// A request from a thread in no handoff returns without G (DM_FS_HAND_PEEK): with G held by another thread for 100 ms it returns at once, and with the peek off (the negative
+// control: the old path) it waits for G. A thread in a handoff still leaves it. A peer dropping the thread's handoff entries under G (thr_free's shrink) while the thread makes
+// requests: every request either leaves the handoff under G or sees 0 (TSan: tsan-threads runs this test)
+static _Atomic int peek_hold_go, peek_hold_up;
+static void *peek_hold(void *arg) {
+    (void)arg; g_lock(); atomic_store(&peek_hold_up, 1);
+    while (!atomic_load(&peek_hold_go)) usleep(100);
+    usleep(100000); g_unlock(); return NULL;
+}
+static uint64_t peek_request_us(int peek) {
+    g_fs_peek = peek; atomic_store(&peek_hold_go, 0); atomic_store(&peek_hold_up, 0);
+    pthread_t h; assert(!pthread_create(&h, NULL, peek_hold, NULL));
+    while (!atomic_load(&peek_hold_up)) usleep(100);
+    atomic_store(&peek_hold_go, 1);
+    uint64_t t0 = now_ns(); dm_thread_service_request(); uint64_t us = (now_ns() - t0) / 1000;
+    pthread_join(h, NULL); g_fs_peek = 1;
+    return us;
+}
+static thr_t peek_waker;
+static _Atomic int peek_stop;
+static void *peek_shrink(void *arg) {   // thr_free's drop of a freed waker's entries, over and over
+    thr_t *me = arg;
+    while (!atomic_load(&peek_stop)) {
+        g_lock();
+        for (int i = 0; i < me->nhand; ) if (me->hand[i].by == &peek_waker) { me->hand[i] = me->hand[me->nhand - 1]; __atomic_store_n(&me->nhand, me->nhand - 1, __ATOMIC_RELAXED); } else i++;
+        g_unlock();
+        sched_yield();
+    }
+    return NULL;
+}
+static int service_request_peek(void) {
+    thr_t *me = pthread_getspecific(g_keythr); assert(me);
+    g_lock(); me->nhand = 0; g_unlock();
+    uint64_t fast = peek_request_us(1), slow = peek_request_us(0);
+    int ok = fast < 50000 && slow >= 80000;
+    printf("%s: service request in no handoff with G held 100 ms elsewhere: %llu us with the peek, %llu us without (the old path waits for G)\n", ok ? "PASS" : "FAIL", (unsigned long long)fast, (unsigned long long)slow);
+    // in a handoff: the request still leaves it
+    memset(&peek_waker, 0, sizeof peek_waker);
+    g_lock(); me->hand[0].by = &peek_waker; me->hand[0].epoch = 0; me->nhand = 1; me->start_by = NULL; g_unlock();
+    dm_thread_service_request();
+    g_lock(); int left = me->nhand == 0; g_unlock();
+    printf("%s: service request in a handoff leaves it\n", left ? "PASS" : "FAIL");
+    // a peer lowering nhand under G while the thread makes requests
+    atomic_store(&peek_stop, 0);
+    pthread_t sh; assert(!pthread_create(&sh, NULL, peek_shrink, me));
+    int rounds = 0;
+    for (int i = 0; i < 20000; i++) {
+        g_lock(); me->hand[0].by = &peek_waker; me->hand[0].epoch = 0; me->nhand = 1; g_unlock();
+        dm_thread_service_request();
+        g_lock(); rounds += me->nhand == 0; g_unlock();
+    }
+    atomic_store(&peek_stop, 1); pthread_join(sh, NULL);
+    printf("%s: requests with a peer dropping handoff entries: %d of 20000 ended out of the handoff\n", rounds == 20000 ? "PASS" : "FAIL", rounds);
+    return ok && left && rounds == 20000;
 }
 int main(int argc, char **argv) {
     (void)argv;
@@ -352,6 +407,7 @@ int main(int argc, char **argv) {
     int ok = 1;
     ok &= native_wait_handoff();
     ok &= native_join_handoff();
+    ok &= service_request_peek();
     ok &= service_request_start(0);
     for (int i = 0; i < 20; i++) ok &= service_request_start(1 + i % 2);
     if (argc == 1) for (int kind = 0; kind <= 3; kind++) ok &= handoff_scope(kind);   // with every runnable peer checked (core_preempt), the busy peer holds the signaller by design

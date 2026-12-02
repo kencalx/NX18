@@ -25,6 +25,7 @@ Update 1.0.7 on the Mac (2026-11-10, Apple M6 16 GB, macOS 27.2, main at 47773ed
 
 - **Current: 60 fps** (30 on the Switch), 30 with the player's **Frame rate** (`DM_FPS_TARGET=30`). The game asks for present interval 2 once (`main+0x38ea0`, before the language selection) and has no other limit: with presents at one a display tick (`present_interval display`) the language selection, the title scene and the opening ran at 16.67 ms frames on an Apple M6 (GPU p50 5.5 to 6.6 ms, 7.3 to 7.7 at 30). The cap is applied by the present interval alone ([A present interval that is the game's only limit, in display mode](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)), so the profile names no address and the setting holds for every build.
 - **Speed (2026-11-10, 1.0.7, the same presses from a save with no progress):** the opening cutscene, shot every 2 s from 2 to 92 s after A on Normal at 30 and at 60: each 30 fps shot matches a 60 fps shot 0 to 2 s earlier, the same lead from the first to the last (the 60 run started the cutscene a moment sooner); a game counting frames would gain a second a second. After control at Armadillo Station, 4 s of the left stick forward ends at the station's porch steps at both rates. Rockstar's update 1.03 for the PS4 release (Double Eleven's port too) added a 60 fps mode on the PS5.
+- **Heat and Low Power Mode (iPhone, iPad):** while the device is thermally serious, or in Low Power Mode with **Low Power Mode at 30 fps** on, the 60 fps present cap drops to 30 and returns 30 s after the cause ends ([Heat and Low Power Mode hold an engine limiter at 30 fps](../../../docs/reference/frame-rate.md#heat-and-low-power-mode-hold-an-engine-limiter-at-30-fps); `log.txt`: `present cap 60 → 30 fps`): the present cap alone, the 30 fps choice checked above. Not yet seen on a device.
 - Not checked at 60: riding, gunfights, Bink movies after the logo, and the iPhone (where the 2.5 GB footprint and heat may not hold 60).
 
 ## Files
@@ -35,7 +36,7 @@ Update 1.0.7 on the Mac (2026-11-10, Apple M6 16 GB, macOS 27.2, main at 47773ed
 ## Shaders
 
 - **Current:** 3,628 distinct shaders over both builds (the profile's tables are their union; 1.0.4 changes 45 of `shaders.rpf`'s); 1.0.0 has 3,583, all translated for the Mac: 3,413 from the 131 RAGE effects (`.nvn`, `rgxd`) in `shaders.rpf` (2,089 vertex, 1,324 pixel), 168 from effects in `main`, and 2 from the language selection's Double Eleven pack. Each RPF6 archive is read through `rpf6.py` ([RAGE RPF6 archives and `rgxd` effects](../../../docs/reference/shaders.md#rage-rpf6-archives-and-rgxd-effects)).
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty.
+- **Open:** the prewarm list (`pso_manifest.tsv`) has not been recorded on NX 18's devices; it holds upstream's 80 seed rows ([Prewarm list](#prewarm-list)).
 
 ## Memory
 
@@ -63,6 +64,11 @@ Otherwise it runs on mechanisms found on other games, including SDK 15.3.2's NVN
 - iPhone: the IPA is built but not tested; the 2.5 GB footprint needs the Increased Memory Limit entitlement.
 - Faint light-blue blocks on distant buildings at the horizon in Armadillo (1.0.0), and small dark blocks in distant foliage and on the ground in 1.0.4's title scenes: not looked at again since the depth fix ([Found on this game](#found-on-this-game)), which may be their cause too.
 - The sound has not been listened to.
-- The empty prewarm list ([Shaders](#shaders)).
+- A prewarm list recorded on NX 18's devices (it holds only upstream's rows: [Prewarm list](#prewarm-list)).
 - 1.0.4 and 1.0.7 beyond Armadillo, and on an iPhone.
 - Only the opening and Armadillo were played: riding, gunfights, the wider map and reloading a save are untested (1.0.7 writes a new save).
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 80 rows (0 `S`, 80 `R`, 0 `C`) upstream NXNative's seed import `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 80 rows. Every row checks clean against this shader map; 4,698 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 16 rows (0 `S`, 16 `R`, 0 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 96 rows. Every row checks clean against this shader map; 1 of upstream's new rows are refused by that check and left out (`--drop-invalid`), all naming keys this map lacks (other game versions). None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

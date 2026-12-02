@@ -4,8 +4,10 @@ Exercise the builder's real key/restore functions without game files or Xcode.
 import ast
 import collections
 import concurrent.futures as cf
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 from typing import Any
 import unittest
@@ -25,6 +28,7 @@ TOOLS = REPO / 'dm/gfx/tools'
 sys.path.insert(0, str(TOOLS))
 import dmsh_chain  # noqa: E402
 import dmsh_mtlcache  # noqa: E402
+import dmsh_rewrite  # noqa: E402
 import shader_cache  # noqa: E402
 sys.path.insert(0, str(REPO / 'dm/tools'))
 import romfs  # noqa: E402
@@ -128,7 +132,8 @@ class ShaderCache(unittest.TestCase):
             for d, extensions in ((mac, ('.metal', '.json')), (ios, ('.metallib', '.json'))):
                 for ext in extensions:
                     p = d / ('key' + suffix + ext)
-                    p.write_text(json.dumps({'chain': 'test-chain', 'stage': 'gs'}, indent=1) if ext == '.json' else suffix + ext)
+                    if ext == '.json': self.ns['atomic_json'](str(p), {'chain': 'test-chain', 'stage': 'gs'})   # as the build writes it: a hit gives the same bytes as a build
+                    else: p.write_text(suffix + ext)
                     expected[p] = p.read_bytes()
         self.ns['publish_cache']('key', 'digest', 'rule', 'source')
         for p in expected: p.unlink()
@@ -138,6 +143,11 @@ class ShaderCache(unittest.TestCase):
         # A later dual-target run needs the missing Mac libraries, rather than accepting analysis files as a Mac hit.
         self.ns['TARGETS'] = {'mac', 'ios'}
         self.assertFalse(self.ns['restore_cache']('key', 'digest'))
+
+    def test_reflection_json_is_written_compact(self):   # it ships in the app: no indentation or spaces (a fifth of its size)
+        p = Path(self.ns['out']) / 'key_b.json'
+        self.ns['atomic_json'](str(p), {'chain': 'test-chain', 'stage': 'cs', 'bindings': [{'kind': 'tex', 'name': 'é'}]})
+        self.assertEqual(p.read_bytes(), '{"chain":"test-chain","stage":"cs","bindings":[{"kind":"tex","name":"é"}]}'.encode())
 
     def test_an_entry_pruned_during_a_restore_is_a_miss(self):   # another build sharing the cache removed it after the look at its names
         root = self.ns['cache_path']('digest')
@@ -267,6 +277,48 @@ class ShaderCache(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in img.iterdir()), sorted([a + '_b.metal', a + '_b.metallib', b + '_b.metal', b + '_b.metallib', 'inputs.tsv']))
         self.assertEqual((img / (a + '_b.metallib')).read_bytes(), a.encode())
 
+    def test_first_build_preserves_deduplication_from_staging_to_image(self):
+        out = Path(self.ns['out']); payload = b'compiled library' * 1024
+        names = [f'{i:016x}_b.metallib' for i in range(12)]
+        for name in names:
+            (out / name).write_bytes(payload)
+            self.ns['commit'](name.split('_')[0])
+        store = self.ns['STORE']
+        self.assertEqual(store.db.execute('SELECT count(*) FROM blob').fetchone()[0], 1)
+        real_get, gets = store.get, []
+        def counted_get(name): gets.append(name); return real_get(name)
+        with mock.patch.object(store, 'get', side_effect=counted_get):
+            self.ns['publish_library']('mac')
+        self.assertEqual(len(gets), 1, 'duplicate staged blobs must not be fetched more than once')
+        image = romfs.Image(shader_lib.image_of(str(out)))
+        self.assertEqual(len({image.entry(image.find(n))[:2] for n in names}), 1,
+                         'publishing must not expand one staged blob into a copy per shader key')
+        for name in names: self.assertEqual((shader_lib.view(out) / name).read_bytes(), payload)
+        self.assertFalse(out.exists())
+        self.assertEqual(store.names('stage/'), set())
+
+    def test_disk_override_and_partial_build_keep_remaining_sharing(self):
+        out = Path(self.ns['out']); payload = b'compiled library' * 256
+        a, b, c = '1' * 16, '2' * 16, '3' * 16
+        for key in (a, b, c):
+            (out / f'{key}_b.metallib').write_bytes(payload)
+            self.ns['commit'](key)
+        (out / f'{a}_b.metallib').write_bytes(b'disk override')
+        self.ns['publish_library']('mac')
+        img_path = shader_lib.image_of(str(out))
+        image = romfs.Image(img_path)
+        self.assertEqual(image.entry(image.find(f'{b}_b.metallib'))[:2], image.entry(image.find(f'{c}_b.metallib'))[:2])
+        self.assertNotEqual(image.entry(image.find(f'{a}_b.metallib'))[:2], image.entry(image.find(f'{b}_b.metallib'))[:2])
+        self.assertEqual((shader_lib.view(out) / f'{a}_b.metallib').read_bytes(), b'disk override')
+        out.mkdir()
+        self.ns.update(want={a}, OLD_IMAGE={'mac': romfs.Path(img_path)}, STAMP_BEFORE='inputs', INPUTS='inputs')
+        (out / f'{a}_b.metallib').write_bytes(b'rebuilt a'); self.ns['commit'](a)
+        self.ns['publish_library']('mac')
+        image = romfs.Image(img_path)
+        self.assertEqual(image.entry(image.find(f'{b}_b.metallib'))[:2], image.entry(image.find(f'{c}_b.metallib'))[:2])
+        self.assertEqual((shader_lib.view(out) / f'{a}_b.metallib').read_bytes(), b'rebuilt a')
+        self.assertEqual((shader_lib.view(out) / f'{b}_b.metallib').read_bytes(), payload)
+
     def test_partial_build_keeps_the_image_less_the_keys_it_builds(self):
         out, built, kept = Path(self.ns['out']), '1' * 16, '2' * 16
         shader_lib.write({built + '_b.metal': b'old', built + '_bf.metallib': b'old variant', kept + '_b.metal': b'kept', 'inputs.tsv': b'game\tid\ninputs\told\n'},
@@ -307,7 +359,7 @@ class TargetSelection(unittest.TestCase):
                     ns: dict[str, Any] = dict(os=os, json=json, subprocess=subprocess, out=td, w=td, TARGETS=targets,
                               IOSOUT=str(ios) if 'ios' in targets else None, MESH_STATS=collections.Counter(),
                               MTL=types.SimpleNamespace(compile=compile_target), dmsh_mesh=types.SimpleNamespace(compose=compose),
-                              output=output, commit=mock.Mock())
+                              dmsh_rewrite=dmsh_rewrite, output=output, commit=mock.Mock())
                     exec(compile(ast.Module(body=[function], type_ignores=[]), '<mesh targets>', 'exec'), ns)
                     ns['mesh_finish'](('vertex', 'geometry'))
                     compose.assert_called_once_with('vertex source', 'geometry source', [36])
@@ -424,6 +476,56 @@ class MetalPrefill(unittest.TestCase):
         notes = self.cache.fill(str(self.old))
         self.assertEqual(self.cache.stats['mac', 'filled'], 2, notes)
 
+    def test_a_vertex_library_beside_a_pulling_or_shadow_input_library_does_not_prefill(self):   # it may be a piece of the vertex unit (dmsh_side.vs_unit), not the compile of its .metal
+        for side in ('_bp', '_bv'):
+            with self.subTest(side=side):
+                self.cache.store = shader_cache.Store(self.root / f'cas{side}.db'); self.cache.stats.clear()
+                self.earlier_libraries(self.cache.ident['mac'].hex())
+                (self.old / f'{2:016x}_b.metallib').write_bytes(b'CUT FROM ANOTHER SOURCE'); (self.old / f'{2:016x}{side}.metallib').write_bytes(b'SIDE')
+                notes = self.cache.fill(str(self.old))
+                self.assertEqual(self.cache.stats['mac', 'filled'], 2, notes)
+                (self.old / f'{2:016x}{side}.metallib').unlink()
+
+    def test_a_cut_library_is_told_in_its_own_targets_folder(self):   # an iPhone-only build: the Mac folder holds the sources and no library that would tell
+        ios = self.root / 'ios-old'; ios.mkdir()
+        def compile_current(msl, air, lib): Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
+        with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
+            cache = dmsh_mtlcache.Cache(shader_cache.Store(self.root / 'cas-ios.db'), {'ios': ('iphoneos', 'flags', compile_current)}, str(self.root))
+        for i in range(3):
+            stem = f'{i:016x}_b'; src = f'MSL {i}'.encode()
+            (self.old / (stem + '.metal')).write_bytes(src)
+            (ios / (stem + '.metallib')).write_bytes(b'TESTED ' + src if i < 2 else b'CUT FROM ANOTHER SOURCE')
+            (ios / (stem + '.json')).write_text(json.dumps({'chain_metal': 'flags', 'stage': 'vs', 'chain_compiler': cache.ident['ios'].hex()}))
+        (ios / f'{2:016x}_bp.metallib').write_bytes(b'PULLING')
+        notes = cache.fill(str(self.old), str(ios))
+        self.assertEqual(cache.stats['ios', 'filled'], 2, notes)
+
+    def test_a_cut_ios_base_cannot_prefill_after_packing_omits_its_pulling_library(self):
+        ios = self.root / 'b-ios'; ios.mkdir()
+
+        def compile_current(msl, air, lib):
+            Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
+
+        with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
+            cache = dmsh_mtlcache.Cache(shader_cache.Store(self.root / 'cas-ios.db'), {'ios': ('iphoneos', 'flags', compile_current)}, str(self.root))
+        for i in range(3):
+            stem = f'{i:016x}_b'
+            src = f'MSL {i}'.encode()
+            (self.old / (stem + '.metal')).write_bytes(src)
+            (ios / (stem + '.metallib')).write_bytes(b'TESTED ' + src if i < 2 else b'CUT FROM ANOTHER SOURCE')
+            reflection = cache.with_compiler('ios', {'stage': 'vs'})
+            if i == 2: reflection['chain_metal_cut'] = True
+            (ios / (stem + '.json')).write_text(json.dumps(reflection))
+        (ios / f'{2:016x}_bp.metallib').write_bytes(b'PULLING')
+        self.assertTrue(shader_lib.pack(ios, leave_out=True))
+        self.assertTrue(shader_lib.left_out_pulling(ios))
+
+        notes = cache.fill(str(self.old), str(ios))
+        self.assertEqual(cache.stats['ios', 'filled'], 2, notes)
+        result = self.root / 'result.metallib'
+        cache.compile('ios', str(self.old / f'{2:016x}_b.metal'), str(result))
+        self.assertEqual(result.read_bytes(), b'TESTED MSL 2')
+
     def test_compile_split_keeps_every_piece(self):
         msl = self.root / 'unit.metal'; msl.write_bytes(b'UNIT'); a, b = self.root / 'a.metallib', self.root / 'b.metallib'
         split = lambda lib: (lib[:6], lib[6:])
@@ -447,6 +549,86 @@ class MetalPrefill(unittest.TestCase):
         with self.assertRaises(ValueError): self.cache.compile_split('mac', str(msl), [str(a), str(b)], lambda lib: (lib,))   # fewer pieces than libraries
         self.assertEqual(sorted(p.name for p in self.root.glob('a.metallib*')), [])
         self.assertFalse(b.exists()); self.assertEqual(self.cache.stats['mac', 'compiled'], 0)
+
+
+class BuildProgress(unittest.TestCase):
+    """dmsh_build.py's DMSH_PROGRESS as ShaderWatch reads it (upstream NXNative d2939c1eb): the throttle within a step, the final count, the mesh libraries, one or two library images
+    and the tables, the file gone at the end"""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
+
+    def load_progress(self, path):   # dmsh_build.py's _prog and progress, run on their own
+        start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_prog' for t in n.targets))
+        end = next(i for i, n in enumerate(self.tree.body) if i > start and isinstance(n, ast.FunctionDef) and n.name == 'progress') + 1
+        ns: dict[str, Any] = dict(os=os, json=json, time=time, threading=threading, PROGRESS=str(path))
+        exec(compile(ast.Module(body=self.tree.body[start:end], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
+        return ns
+
+    def recorded(self, ns, path):   # every progress call, as ShaderWatch reads the file right after it
+        watch, seen, orig = nsp.ShaderWatch(path), [], ns['progress']
+        def record(*a, **kw):
+            orig(*a, **kw); w = watch()
+            if w is not None: seen.append(w)
+        ns['progress'] = record
+        return seen
+
+    def test_throttle_within_a_step_and_at_once_on_a_new_step_or_a_final_count(self):
+        prog = self.root / 'progress.json'; ns = self.load_progress(prog); now = [100.0]
+        ns['time'] = types.SimpleNamespace(time=lambda: now[0])
+        ns['progress']('compiling', 1, 10, cached=10, misses=0); self.assertEqual(json.loads(prog.read_text())['done'], 1)
+        now[0] = 100.1
+        ns['progress']('compiling', 2, 10, cached=10, misses=0); self.assertEqual(json.loads(prog.read_text())['done'], 1)   # within half a second of the same step
+        ns['progress']('compiling', 10, 10, force=True, cached=10, misses=0); self.assertEqual(json.loads(prog.read_text())['done'], 10)   # the final count
+        ns['progress']('c1 guard'); self.assertEqual(json.loads(prog.read_text()), {'step': 'c1 guard'})   # a new step
+
+    def test_the_last_shader_and_the_mesh_libraries(self):
+        prog = self.root / 'progress.json'; ns = self.load_progress(prog); seen = self.recorded(ns, prog)
+        fn: ast.stmt = next(n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name == 'finished')
+        ns.update(DONE=collections.Counter(), keys=['a', 'b'], cache_hits={'a', 'b'}, NMISS=0)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
+        ns['finished'](); ns['finished']()
+        self.assertEqual(seen[-1], {'step': 'compiling', 'done': 2, 'total': 2, 'unit': 'shaders', 'note': ''})
+        seen.clear()
+        start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_mesh' for t in n.targets))
+        end = next(i for i, n in enumerate(self.tree.body) if i > start and isinstance(n, ast.If)) + 1
+        ns.update(cf=cf, NJ=2, GAME=None, mesh_finish=lambda pair: None, dmsh_chain=types.SimpleNamespace(mesh_pairs=lambda *a: {('v1', 'g1'), ('v2', 'g2')}))
+        exec(compile(ast.Module(body=self.tree.body[start:end], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
+        self.assertEqual((seen[0], seen[-1]), ({'step': 'compiling mesh libraries', 'done': 0, 'total': 2, 'unit': 'pairs'},
+                                               {'step': 'compiling mesh libraries', 'done': 2, 'total': 2, 'unit': 'pairs'}))
+
+    def tail(self, ios=False, want=()):   # dmsh_build.py from the library images to its end, with one or two library folders
+        tag = f'{"ios" if ios else "mac"}-{len(want)}'
+        prog = self.root / f'progress-{tag}.json'; ns = self.load_progress(prog); seen = self.recorded(ns, prog)
+        mac = self.root / f'mac-{tag}' / 'b-0123456789ab'; mac.mkdir(parents=True); (mac / '0000000000000001_b.metal').write_bytes(b'msl' * 100)
+        ios_dir = self.root / f'ios-{tag}' / 'b-0123456789ab'
+        if ios: ios_dir.mkdir(parents=True); (ios_dir / '0000000000000001_b.metallib').write_bytes(b'lib' * 100)
+        funcs: list[ast.stmt] = [n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name in ('label_dir', 'publish_library', 'owned_output')]
+        store = shader_cache.Store(self.root / f'cas-{tag}.db'); self.addCleanup(store.close)
+        ns.update(os=os, sys=sys, re=re, shutil=shutil, shader_lib=shader_lib, dmsh_chain=dmsh_chain, STORE=store, STAGE='stage/test', OLD_IMAGE={},
+                  OUT_KEY=re.compile(r'([0-9a-f]{16})_b'), out=str(mac), IOSOUT=str(ios_dir) if ios else None, want=set(want),
+                  GAME=types.SimpleNamespace(id='0100000000000000', table=lambda n: self.root / n), INPUTS='aaaaaaaaaaaa', STAMP_BEFORE='aaaaaaaaaaaa',
+                  __file__=str(TOOLS / 'dmsh_build.py'), subprocess=types.SimpleNamespace(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, 'ok\n', '')))
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
+        start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_img_labels' for t in n.targets))
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(ast.Module(body=self.tree.body[start:], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
+        return [s['step'] for s in seen], seen, prog.exists()
+
+    def test_the_steps_after_the_shaders(self):
+        steps, seen, left = self.tail()
+        self.assertFalse(left)
+        self.assertEqual(list(dict.fromkeys(steps)), ['writing the library image', 'c1 guard', 'uniform read extents'])
+        img = [s for s in seen if s['step'] == 'writing the library image']
+        self.assertEqual((img[0]['done'], img[-1]['done'], img[-1]['total'], img[-1]['unit']), (0, 1, 1, 'files'))
+        self.assertIn('note', img[-1])
+        steps, _, left = self.tail(ios=True)
+        self.assertFalse(left)
+        self.assertEqual(list(dict.fromkeys(steps)), ['writing the Mac library image', 'writing the iOS library image', 'c1 guard', 'uniform read extents'])
+        steps, _, left = self.tail(want=('0000000000000001',))   # a partial build: no tables
+        self.assertFalse(left)
+        self.assertEqual(list(dict.fromkeys(steps)), ['writing the library image'])
 
 
 if __name__ == '__main__':

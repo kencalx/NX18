@@ -2,6 +2,8 @@
 
 Update 1.05 (v262144) over the base game, SDK 16.2.4. Vanillaware's engine, as in 13 Sentinels: Aegis Rim ([01003FC01670C000](../01003FC01670C000/README.md)), on NVN. Its ExeFS holds only `main` and `sdk` (no movie module); the `sdk` build is the one Brain Memory Training Academy ships ([0100F5D01DA3A000](../0100F5D01DA3A000/README.md)). Playable on the iPhone at 60 fps; on the Mac brought up through the logos, the title, a new game and the opening story scene with no red line.
 
+- **Split again 2026-11-24** under the first-copy rule for duplicate shaders (the owner's dump, update 1.05): `shader_map.tsv`, `shader_facts.tsv` and `pso_pairs.tsv` from that split; 1,366 shader_map rows changed copy ([Duplicate selection](../../../docs/reference/packing.md)).
+
 ## What it needs
 
 | Setting | Where | Why |
@@ -35,6 +37,9 @@ Each found by one boot ([Hardware Opus decoders built on the SDK's software deco
 - All data is in 7 CRI CPK archives (`Unicorn.CPK`, the profile's `romfs_marker`, `UnicornPatch.CPK` and one per language). Audio is CRI ADX2 with Opus streams (`nn::codec`'s hardware multi-stream decoder, replaced by the SDK's software one).
 - Both DLC NSPs (indices 1 and 2) are licences only: their RomFS holds just the SDK's placeholder file.
 - Shaders: not in RomFS. 2,188 GLSLC compiler outputs (magic `0x19866891`) compiled into `main`'s read-only segment, 1,725 distinct (614 vertex, 1,111 pixel), read by `shader_split.py` `glslc_shaders`. Single-stage programs, combined per draw. Every binding decodes.
+- Prewarm list: [`pso_manifest.tsv`](pso_manifest.tsv) is the owner's iPhone rows on the re-split tables (1,926), then on 2026-11-27 the 16 render pipeline rows of NXNative `a5c8dc250` (inbox captures of 1.00 from upstream's players, not recorded on NX 18's devices) that it lacked; its 1,725 shader rows were all here. 1,942 rows, every one clean against this shader map. Upstream's earlier `8386a7b32` rows were all here already.
+- **Upstream's seed rows (2026-11-28, second check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 141 rows (0 `S`, 141 `R`, 0 `C`) upstream NXNative's list gained from `7bc66e5a3` to `53b6e312f` (`53b6e312f`; inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 2,083 rows. Every row checks clean against this shader map, none refused. 75 more have the key of a row the list already holds and are not repeated. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 86 rows (0 `S`, 86 `R`, 0 `C`) upstream NXNative's seed import `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 2,169 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
 
 ## Input
 

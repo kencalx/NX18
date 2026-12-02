@@ -30,19 +30,41 @@ fps_max	120
 # near=-w, the host refused it ("the game's depth mode is not the one built for") and every Mac built its own 872 MB of bases on first start
 depth_mode	zero
 
+# ---- Presets ----
+# Battery Saver tells the game its display is 1280x720 (hle_vi.c buf_max_cap, DM_VI_BUFMAX=720, docked too): it renders 640x360 and its DLSS (MetalFX's temporal scaler,
+# nvn_mtl.m dlss_eval) outputs 1280x720, 2.25 times fewer pixels in every pass after its own sizing than 960x540 into 1920x1080. The game asks every frame (main+0x18141a8) and
+# sizes again when the answer changes (main+0x1818600, main+0x64a660), as at a Switch 2's dock or undock, so an in-game preset change applies within a second. The owner's
+# picture trade (s2-ghidra-2026-11-28.md P1); DM_VI_BUFMAX=0 in env.txt is the A/B's other arm
+preset	battery	DM_VI_BUFMAX=720
+# Balanced (the profile's defaults) keeps the host's handheld answer, 1920x1080, and has the game render 640x360 into it: its DLSS (MetalFX's temporal scaler at 3x, nvn_mtl.m
+# dlss_scaler_for; the game's DLSS setup main+0x1913b40 picks its method 1 for that ratio) outputs 1920x1080 and the interface draws at 1920x1080, for the 720p class's render cost
+# (patches.py DM_FE_DLSS_3X, on by default: the pair 960x540 → 1920x1080 at the three copies of its input size; a change of the switch resizes within a second). Mac run of
+# 2026-11-29 (M4 Max, handheld, the first map): GPU p50 6.02 ms against 7.50 at 960x540 and 6.20 in the 1280x720 class, interleaved, the machine loaded. The present still scales
+# the 1920x1080 picture to the screen with MetalFX's spatial scaler (nvn_mtl.m fx_encode; bilinear under Picture Stretch). The earlier Balanced, the 1280x720 class with that
+# spatial stretch, is the fallback: DM_VI_BUFMAX=720 in env.txt. Docked keeps the display's tier (a 1080p display's pair takes the 640x360 input too). Quality: DM_VI_BUFMAX=0
+# (no cap) and DM_FE_DLSS_3X=0, 960x540 into 1920x1080 handheld, and its own preset MetalFX
+present_upscale	metalfx
+preset	quality	DM_VI_BUFMAX=0
+preset	quality	DM_FE_DLSS_3X=0
+
 # ---- Files ----
 modules	main subsdk2 sdk
 romfs_marker	Fs.bin.zst
 zip_store	.zst:.mp4:.webm:.metallib
 
 # ---- Memory ----
-# The Switch 2 leaves games 9 GB of its 12 GB (Donkey Kong Bananza's figure, not measured here). The NPDM declares 64 MB of system resource, so virtual address memory is on.
-# 256 MB in front + alias region + 256 MB stack region + heap region: Splatoon Raiders' split as a starting point, to be measured
-mem_reserve	0x550000000
+# The Switch 2 leaves games 9 GB of its 12 GB (Donkey Kong Bananza's figure, not measured here). The NPDM declares 64 MB of system resource, so virtual address memory is on and main never sets a heap.
+# The Mac gives every Switch 2 game at least 128 GB of alias region. On iOS, 16 GB requires com.apple.developer.kernel.extended-virtual-addressing; mem_reserve adds only the standard 640 MB beside it (256 MB in front, 128 MB heap, 256 MB stacks) so DM_ALIAS_SIZE works on an unentitled iPhone without carrying unused heap (issue #3525).
+mem_reserve	0x428000000
 mem_alias	0x400000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x4000000
+
+# The four virtual gxc bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s2-ghidra-2026-11-28.md
+# E7): main+0x55d50, +0x55da0, +0x55e20, +0x55ec0 (each pacibsp, checked on db93b012 by disassembly). The render-graph executor (main+0xba0000-0xbd7000's PassNode lambdas) is
+# not in the range yet: one GPU profile with DM_NVN_PASS_LR says whether the walk stops there
+pass_lr_skip	db93b0125f4850601d61c3edde012f8e:0x55c00-0x56000
 
 # ---- Shader split (shader_split.py) ----
 shader_groups	/Shaders/=shader /Effect/=effect /Layout/=layout

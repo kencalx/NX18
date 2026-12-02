@@ -1,0 +1,18 @@
+{
+ "profile": "dm/pgo/host.profdata",
+ "profile_sha256": "15aa74e2c9f598572b23e7486f4fe5faac17be82216e55ad9d379c513006e85c",
+ "trained": "2026-12-02",
+ "source_commit": "9af44604b844a7da061e5731356023a129aaed57",
+ "source_dirty": false,
+ "game": "0400486024DEC000",
+ "procedure_short": "0400486024DEC000 play (bench.py field-long + field-run, Mac) merged with the synthetic tests at weight 10",
+ "procedure": "scripts/pgo_retrain.py: NX18_PGO=gen Mac host; scripts/bench.py routes field-long, field-run from a save copy, 1 run each; dm/tools/pgo.py train; pgo.py merge <play .profraw> -- --weighted-input=10,<synthetic profile>",
+ "routes": [
+  "field-long",
+  "field-run"
+ ],
+ "synthetic_weight": 10,
+ "chain": "d3bd483e954f",
+ "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
+ "notes": ""
+}

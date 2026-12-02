@@ -12,6 +12,9 @@
 // 16 DumpAllocatorStats, 17 IsInternallyThreadSafe, 18 ValidateHeap, 19 GetDescriptiveName, 20 OnMallocInitialized (main+0x5e4c0e8: TryMalloc / TryRealloc call +0x18 / +0x28, GCreateMalloc
 // calls +0x88 and +0xa0; Free is main+0x10, which reads the pool base as GetAllocationSize does). OCTOPATH TRAVELER II's vtable has no OnMallocInitialized, so the 21st word copied
 // is the next vtable's offset to top, which nothing calls
+// Hogwarts Legacy's UE 4.27 (the getter at slot 23, its name a UTF-8 string; upstream fb7c1a308) keeps slots 0-9 of the other 4.27 layout, then adds two slots whose defaults answer false
+// (10, 11; the guest's own), then 12 Trim, 13 schedule a trim, 14 wait for the trim (main+0x57b3bc8, +0x12e4940, +0x4322a0), 15-16 the TLS cache setup and teardown, and 17-24
+// InitializeStatsMetadata through OnMallocInitialized, the guest's own. The host has no trim task: all five do nothing, as Trim and the TLS calls do in the other layouts
 // Unreal Engine 5.6 (FINAL FANTASY RESONANCE; the getter at slot 26) adds MallocZeroed / TryMallocZeroed after Free and two TLS cache calls after the setup, and two cached-memory queries at the end: 0-1 destructors,
 // 2-5 FExec, 6 Malloc, 7 TryMalloc, 8 Realloc, 9 TryRealloc, 10 Free, 11 MallocZeroed, 12 TryMallocZeroed, 13 QuantizeSize, 14 GetAllocationSize, 15 Trim, 16 SetupTLSCachesOnCurrentThread,
 // 17 MarkTLSCachesAsUsedOnCurrentThread, 18 MarkTLSCachesAsUnusedOnCurrentThread, 19 ClearAndDisableTLSCachesOnCurrentThread, 20 InitializeStatsMetadata, 21 UpdateStats, 22 GetAllocatorStats,
@@ -25,16 +28,19 @@
 #include "hle.h"
 #include <malloc/malloc.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdatomic.h>
+#include "dm_line.h"   // DM_LINE (g_fast)
 
 // Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions
-enum { UE5, UE4_27, UE5_6, UE3 };
+enum { UE5, UE4_27, UE5_6, UE3, UE4_27_ASYNC_TRIM };
 // name: the slot of the name getter, which the rewriter reports (UE_MALLOC_SLOT); size32: the size arguments and results are 32-bit (UE3); try_malloc / try_realloc 0: no such slot
 static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, nothing[6]; bool size32; } k_lay[] = {
     [UE5] = { 22, 26, 6, 7, 8, 9, 10, 11, 12, { 13, 14, 15, 19 } },      // Trim, the TLS cache setup and teardown, DumpAllocatorStats
     [UE4_27] = { 19, 21, 3, 4, 5, 6, 7, 8, 9, { 10, 11, 12, 16 } },
     [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, { 15, 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
     [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, { 13, 21, 22 }, true },   // the TLS cache flush and setup, Trim
+    [UE4_27_ASYNC_TRIM] = { 23, 25, 3, 4, 5, 6, 7, 8, 9, { 12, 13, 14, 15, 16 } },   // Trim, schedule and wait for a trim, the TLS cache setup and teardown
 };
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; } k_ue[] = {   // cut_insn: the instruction the cut leaves
     // Batman: Arkham Knight 1.0.5: the allocator object (main+0x51818c0, bss), its vtable (main+0x329a408, 25 slots), the cut (main+0x192ec14: a branch past the inlined constructor)
@@ -49,6 +55,48 @@ static void used(int64_t d) {
     while (after > peak && !atomic_compare_exchange_weak(&g_peak, &peak, after)) {}
     if (after > peak && after >> 28 != peak >> 28) LOG("[mem] Unreal heap (host malloc zone) up to %.2f GB in use", after / 1073741824.0);
 }
+// Every FMemory allocation and free comes through here, from every Unreal thread, so its bookkeeping is per thread (DM_UE_HEAP_FAST, on by default; =0: as before, the shared
+// counters and ring and malloc_size on every call). FINAL FANTASY RESONANCE's CPU rose 66 -> 79% of a core across the builds that added the freed-block ring: each call did a
+// fetch_add, a load and a CAS on the two shared counters' cache line, malloc_size (a search of the registered zones) once or twice, and a fetch_add on the ring's shared index.
+// With the switch: the zone's own size call (the block is this zone's), the used bytes kept per thread and added to the shared counters each 1 MiB of change (the [mem] line's
+// 256 MB steps and the out-of-memory reports stay; a thread's pending change shows within 1 MiB), and the freed-block ring per thread (LATE_T blocks, with their sizes, so the
+// block pushed out needs no size call), which a thread's exit gives back (ue_tls_exit). The SMT V read of a block just freed is the freeing thread's own (release), which other
+// threads' frees no longer push out
+enum { LATE_T = 64, USED_BATCH = 1 << 20 };
+typedef struct { int64_t d; unsigned i; struct { void *p; size_t n; } late[LATE_T]; } ue_tls_t;
+DM_LINE(int, g_fast);   // set by zone_ready before guest code runs
+#define g_fast (g_fast_line_.g_fast)
+static pthread_key_t g_ue_key;
+static size_t sz(const void *p) { return g_fast ? g_zone->size(g_zone, p) : malloc_size(p); }
+static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and the pending count to the shared one
+    for (int i = 0; i < LATE_T; i++) if (s->late[i].p) { s->d -= (int64_t)s->late[i].n; malloc_zone_free(g_zone, s->late[i].p); s->late[i].p = NULL; }
+    if (s->d) { used(s->d); s->d = 0; }
+}
+static void ue_tls_exit(void *p) { ue_tls_give_back(p); free(p); }
+static ue_tls_t *ue_tls(void) {
+    ue_tls_t *s = pthread_getspecific(g_ue_key);
+    if (__builtin_expect(!s, 0)) {
+        s = calloc(1, sizeof *s); if (!s) die("Unreal heap: no memory for a thread's state");
+#ifndef DM_TEST_UE_NO_EXIT_FLUSH
+        pthread_setspecific(g_ue_key, s);
+#else   // negative control for t_ue_heap_fast only: no exit hook (the state is still found through a thread-local pointer)
+        static __thread ue_tls_t *t_s; if (t_s) { free(s); return t_s; } t_s = s;
+#endif
+    }
+    return s;
+}
+static inline void used_fast(int64_t d) {
+    ue_tls_t *s = ue_tls(); s->d += d;
+    if (s->d >= USED_BATCH || s->d <= -USED_BATCH) { used(s->d); s->d = 0; }
+}
+static void count(int64_t d) { if (g_fast) used_fast(d); else used(d); }
+static int64_t used_now(void) { if (g_fast) { ue_tls_t *s = ue_tls(); if (s->d) { used(s->d); s->d = 0; } } return atomic_load(&g_used); }   // with this thread's pending change
+// The zone is made (fill) or a test set it: the switch, and the key of the per-thread state
+static void zone_ready(void) {
+    const char *e = getenv("DM_UE_HEAP_FAST");
+    g_fast = !e || atoi(e) != 0;
+    if (g_fast && pthread_key_create(&g_ue_key, ue_tls_exit)) g_fast = 0;
+}
 // Unreal's virtual allocator provides a 64 KiB-aligned base for span-sized blocks. Wwise masks an
 // interior pointer to that boundary to find its header, even though it requests only 4 KiB alignment.
 static size_t align_of(size_t n, uint32_t a) {
@@ -58,17 +106,61 @@ static size_t align_of(size_t n, uint32_t a) {
 static void *alloc(size_t n, uint32_t a) {
     size_t alignment = align_of(n, a);
     void *p = alignment == 16 ? malloc_zone_malloc(g_zone, n ? n : 1) : malloc_zone_memalign(g_zone, alignment, n ? n : 1);
-    if (p) used((int64_t)malloc_size(p));
+    if (p) count((int64_t)sz(p));
     return p;
 }
-static void release(void *p) { if (p) { used(-(int64_t)malloc_size(p)); malloc_zone_free(g_zone, p); } }
+// Freed small blocks keep their contents for a while (the last LATE_N frees of blocks up to LATE_MAX bytes go to the zone only when later frees push them out). Unreal's
+// FMallocBinned3 leaves a freed small block as it was until the block is handed out again, and the zone zeroes it at once, so a game that reads a block just after freeing it worked
+// on the Switch and read zeros here. SHIN MEGAMI TENSEI V: Vengeance's battle tasks (BattleActionTaskFactory's AddPoolTaskListInner, main+0xe704f8): it appends the new task to its
+// wait group's list in place, then TMap::Add(Key, *Found) with that reference into the map's own elements; when Add needs a new slot the elements are reallocated and the value is
+// copied from the freed block, so the group's list read as empty, the waiting task (the attack's battle message) never started, and every landed hit or escape left the battle
+// waiting forever (upstream issues #1034 and #2345). Binned3's small blocks end at 64 KiB; larger ones are the OS's on the Switch too and are freed at once. At most LATE_N x LATE_MAX
+// (8 MiB) is held, in practice a few KiB
+enum { LATE_N = 256, LATE_MAX = 32768 };
+static void *_Atomic g_late[LATE_N];
+static _Atomic unsigned g_late_i;
+static void release_n(void *p, size_t n) {   // n: p's size (sz)
+    if (g_fast) {
+        if (n <= LATE_MAX) {
+            ue_tls_t *s = ue_tls(); unsigned i = s->i++ % LATE_T;
+            void *q = s->late[i].p; size_t qn = s->late[i].n;
+            s->late[i].p = p; s->late[i].n = n;
+            if (!q) return;
+            p = q; n = qn;
+        }
+        used_fast(-(int64_t)n); malloc_zone_free(g_zone, p);
+        return;
+    }
+    if (n <= LATE_MAX) {
+        p = atomic_exchange(&g_late[atomic_fetch_add(&g_late_i, 1) % LATE_N], p);
+        if (!p) return;
+        n = malloc_size(p);
+    }
+    used(-(int64_t)n); malloc_zone_free(g_zone, p);
+}
+static void release(void *p) { if (p) release_n(p, sz(p)); }
+static void late_flush(void) {   // tests: give every held block to the zone (with the switch, the calling thread's)
+    if (g_fast) { ue_tls_give_back(ue_tls()); return; }
+    for (int i = 0; i < LATE_N; i++) { void *p = atomic_exchange(&g_late[i], NULL); if (p) { used(-(int64_t)malloc_size(p)); malloc_zone_free(g_zone, p); } }
+}
 static void *realloc_aligned(void *p, size_t n, uint32_t a) {
     if (!p) return alloc(n, a);
     if (!n) { release(p); return NULL; }
+    // A small block is moved by hand, so the old one is released as above and keeps its contents: a block that still holds the new size at its boundary stays where it is
+    // (unless it would be more than half empty), as Binned3's realloc keeps a block whose bin holds the new size
+    size_t have = sz(p);
+    if (have <= LATE_MAX) {
+        size_t alignment = align_of(n, a);
+        if (n <= have && n * 2 >= have && !((uintptr_t)p & (alignment - 1))) return p;
+        void *r = alloc(n, a); if (!r) return NULL;
+        memcpy(r, p, have < n ? have : n);
+        if (g_fast) release_n(p, have); else release(p);
+        return r;
+    }
     // The zone's realloc first: it grows in place and gives back what a shrink leaves, and an in-place block keeps its boundary. Only a block it leaves off the boundary is copied
-    size_t old = malloc_size(p), alignment = align_of(n, a);
+    size_t old = g_fast ? have : malloc_size(p), alignment = align_of(n, a);
     void *q = malloc_zone_realloc(g_zone, p, n); if (!q) return NULL;
-    used((int64_t)malloc_size(q) - (int64_t)old);
+    count((int64_t)sz(q) - (int64_t)old);
     if (!((uintptr_t)q & (alignment - 1))) return q;
     void *r = alloc(n, a);
     if (!r) {
@@ -92,18 +184,23 @@ static void *m_Realloc(void *self, void *p, size_t n, uint32_t a) {
 static void *m_TryRealloc(void *self, void *p, size_t n, uint32_t a) { (void)self; return realloc_aligned(p, n, a); }
 static void m_Free(void *self, void *p) { (void)self; release(p); }
 static size_t m_QuantizeSize(void *self, size_t n, uint32_t a) { (void)self; (void)a; return malloc_good_size(n); }
-static bool m_GetAllocationSize(void *self, void *p, size_t *out) { (void)self; if (!p) return false; *out = malloc_size(p); return true; }
+static bool m_GetAllocationSize(void *self, void *p, size_t *out) { (void)self; if (!p) return false; *out = sz(p); return true; }
 static void *m_Malloc32(void *self, uint32_t n, uint32_t a) { return m_Malloc(self, n, a); }
 static void *m_Realloc32(void *self, void *p, uint32_t n, uint32_t a) { return m_Realloc(self, p, n, a); }
 static uint32_t m_QuantizeSize32(void *self, uint32_t n, uint32_t a) { (void)self; (void)a; size_t q = malloc_good_size(n); return q > UINT32_MAX ? n : (uint32_t)q; }
-static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p) return false; *out = (uint32_t)malloc_size(p); return true; }
+static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p) return false; *out = (uint32_t)sz(p); return true; }
 static void m_Nothing(void *self) { (void)self; }   // Trim (its bool argument is ignored), the thread-local cache setup and teardown, DumpAllocatorStats
-static void *g_vt[NSLOT];
+// The host's vtable with the two words before its address point: Itanium's offset to top and RTTI, copied from the guest's, so code that reads the allocator's type (a dynamic_cast,
+// typeid) still finds FMallocBinned3's typeinfo; the guest's vtable may carry it (ue_malloc.py), and a bare array put zeros or other data there
+static struct {
+    void *header[2];   // Itanium offset to top and RTTI, immediately before the address point
+    void *slots[NSLOT];
+} g_vtable;
 static const char *g_what;
 
 // Observation gate OBS_UE_MALLOC, on the cut constructor call: the object in the register the gate number's upper bits name (x0), before anything calls it
 static void obj_made(uint64_t *regs, int param) {
-    *(void **)(uintptr_t)regs[param] = g_vt;
+    *(void **)(uintptr_t)regs[param] = g_vtable.slots;
     static int once; if (!once++) LOG("%s: Unreal's allocator (FMallocBinned3 at %#llx) runs on a host malloc zone", g_what, (unsigned long long)regs[param]);
 }
 
@@ -123,15 +220,17 @@ int dm_ue_heap_owns(uint64_t a, uint64_t n) {
 
 // The host's vtable over the guest's (the trivial slots stay the guest's), and the zone behind it
 static void fill(const uint8_t *vtable, int L, const char *what) {
-    memcpy(g_vt, vtable, sizeof g_vt[0] * k_lay[L].nslot);
+    memcpy(g_vtable.header, vtable - sizeof g_vtable.header, sizeof g_vtable.header);
+    void **slots = g_vtable.slots;
+    memcpy(slots, vtable, sizeof slots[0] * k_lay[L].nslot);
     bool s32 = k_lay[L].size32;
-    g_vt[k_lay[L].malloc_] = s32 ? (void *)m_Malloc32 : (void *)m_Malloc; g_vt[k_lay[L].realloc_] = s32 ? (void *)m_Realloc32 : (void *)m_Realloc;
-    if (k_lay[L].try_malloc) g_vt[k_lay[L].try_malloc] = (void *)m_TryMalloc;
-    if (k_lay[L].try_realloc) g_vt[k_lay[L].try_realloc] = (void *)m_TryRealloc;
-    g_vt[k_lay[L].free_] = (void *)m_Free;
-    g_vt[k_lay[L].quantize] = s32 ? (void *)m_QuantizeSize32 : (void *)m_QuantizeSize; g_vt[k_lay[L].get_size] = s32 ? (void *)m_GetAllocationSize32 : (void *)m_GetAllocationSize;
-    for (int s = 0; s < 6 && k_lay[L].nothing[s]; s++) g_vt[k_lay[L].nothing[s]] = (void *)m_Nothing;
-    g_zone = malloc_create_zone(0, 0); malloc_set_zone_name(g_zone, "guest Unreal heap"); g_what = what;
+    slots[k_lay[L].malloc_] = s32 ? (void *)m_Malloc32 : (void *)m_Malloc; slots[k_lay[L].realloc_] = s32 ? (void *)m_Realloc32 : (void *)m_Realloc;
+    if (k_lay[L].try_malloc) slots[k_lay[L].try_malloc] = (void *)m_TryMalloc;
+    if (k_lay[L].try_realloc) slots[k_lay[L].try_realloc] = (void *)m_TryRealloc;
+    slots[k_lay[L].free_] = (void *)m_Free;
+    slots[k_lay[L].quantize] = s32 ? (void *)m_QuantizeSize32 : (void *)m_QuantizeSize; slots[k_lay[L].get_size] = s32 ? (void *)m_GetAllocationSize32 : (void *)m_GetAllocationSize;
+    for (int s = 0; s < 6 && k_lay[L].nothing[s]; s++) slots[k_lay[L].nothing[s]] = (void *)m_Nothing;
+    g_zone = malloc_create_zone(0, 0); malloc_set_zone_name(g_zone, "guest Unreal heap"); g_what = what; zone_ready();
 }
 
 // Called once the modules are loaded and relocated, before any guest code runs
@@ -151,7 +250,7 @@ void dm_ue_malloc_install(void) {
         for (int k = 0; k < (int)(sizeof k_ue / sizeof k_ue[0]); k++) if (!strcmp(m->build_id, k_ue[k].build)) {
             if (*(uint32_t *)(b + k_ue[k].cut) != (k_ue[k].cut_insn ? k_ue[k].cut_insn : 0xd503201f)) { LOG("[RED] %s: main is rewritten without the allocator cut (its patches.py): Unreal's own allocator runs", k_ue[k].what); return; }
             fill(b + k_ue[k].vtable, k_ue[k].layout, k_ue[k].what);
-            *(void **)(b + k_ue[k].obj) = g_vt;
+            *(void **)(b + k_ue[k].obj) = g_vtable.slots;
             LOG("%s: Unreal's allocator (main+%#llx) runs on a host malloc zone", k_ue[k].what, (unsigned long long)k_ue[k].obj);
         }
     }

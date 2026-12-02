@@ -26,5 +26,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         SharedMemory = 1 << 11,
         Store = 1 << 12,
         VtgAsCompute = 1 << 13,
+
+        // nxnative: the shader has SAM / RAM, so the SampleMask pass runs (upstream NXNative fb7c1a308)
+        SampleMask = 1 << 15,
     }
 }

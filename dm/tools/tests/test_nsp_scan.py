@@ -282,6 +282,14 @@ class Merged(unittest.TestCase):
             nsp.extract_aoc('nx', 'k', REPO, self.tmp / 'work', APP + 1, {'dlc': [(APP + 0x1001, 0, m), (APP + 0x1002, 0, m)]}, self.tmp / 'logs')
         self.assertEqual(made, ['1.img', '2.img'])
 
+    def test_dlc_numbered_from_the_control_datas_base(self):   # AddOnContentBaseId (nacp.ids, upstream 6feb1d3f0): the default base changes nothing; another one numbers from it
+        m = self.merged_nsp()
+        for aoc_base, want, work in ((None, ['2.img', '3.img'], 'w1'), (APP + 0x1000, ['2.img', '3.img'], 'w2'), (APP + 0x1001, ['1.img', '2.img'], 'w3')):
+            made = []
+            def fake_run(cmd, log, made=made, **k): made.append(Path(cmd[4]).name); Path(cmd[4]).parent.mkdir(parents=True, exist_ok=True); Path(cmd[4]).write_bytes(b'img')
+            with self.subTest(aoc_base=aoc_base), mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', mock.MagicMock()):
+                nsp.extract_aoc('nx', 'k', REPO, self.tmp / work, APP, {'dlc': [(APP + 0x1002, 0, m), (APP + 0x1003, 0, m)]}, self.tmp / 'logs', aoc_base)
+                self.assertEqual(made, want)
 
 if __name__ == '__main__':
     unittest.main()

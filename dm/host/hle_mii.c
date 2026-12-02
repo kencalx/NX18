@@ -48,6 +48,7 @@ static void mii_default(mii_charinfo *c, int gender, int index) {
     c->glass_color = 8; c->glass_scale = 4; c->glass_y = 10;
     c->mole_scale = 4; c->mole_x = 2; c->mole_y = 20;
 }
+void dm_mii_default_charinfo(void *out) { mii_default(out, 0, 0); }   // an amiibo's owner (hle_sdk16.c)
 
 // The object keeps its service pointer at +0, which the constructor zeroes and the destructor releases through its vtable when set; the host never sets it
 HLE_FORCE("_ZN2nn3mii8Database10InitializeEv", "mii:u service; the host's database: the six default Miis, none of the console's own", Result, h_mii_Init, void *self) {
@@ -154,3 +155,10 @@ int dm_mii_standin(const char *dir) {   // written once per process (the query a
 // The Mii editor (MiiEdit library applet): the player closed it without adding a Mii
 HLE_FORCE("_ZN2nn3mii9AppendMiiEPi", "MiiEdit applet; cancelled", Result, h_mii_Append, int *index) { DM_APPLET("Mii editor"); (void)index; LOG("mii: AppendMii (the host has no Mii editor: cancelled)"); return MII_RES_CANCELED; }
 HLE_FORCE("_ZN2nn3mii11ShowMiiEditEv", "MiiEdit applet; closed at once", Result, h_mii_Edit, void) { DM_APPLET("Mii editor"); LOG("mii: ShowMiiEdit (the host has no Mii editor)"); return RES_OK; }
+// EditAndUpdateMii opens the editor on a Mii and writes the edited one to *out. Unhooked, the SDK's StartImpl reached nn::applet::CreateLibraryApplet with no applet service and crashed
+// (sig 11, addr 0, sdk+0x1e3684; Nintendo Switch Sports Resort v65536 right after AppendMii). The host answers as the editor closed with no change: *out is the Mii as given
+HLE_FORCE("_ZN2nn3mii16EditAndUpdateMiiEPNS0_8CharInfoERKS1_", "MiiEdit applet; closed with no change", Result, h_mii_EditUpdate, mii_charinfo *out, const mii_charinfo *in) {
+    DM_APPLET("Mii editor");
+    if (out && in && out != in) memcpy(out, in, sizeof *out);
+    LOG("mii: EditAndUpdateMii (the host has no Mii editor: the Mii is kept as it was)"); return RES_OK;
+}

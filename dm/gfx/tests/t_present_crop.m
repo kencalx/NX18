@@ -7,6 +7,31 @@
 #include "../nvn/hle_nvn.c"
 #undef g_ft
 #include "t_mtl4.h"
+static dispatch_semaphore_t g_t_cap_sem;
+static size_t g_t_cap_thumb[2];   // the last capture's notice picture: width, height (0 when none)
+static void t_cap_done(void *ctx, const char *path, int ok, void *thumb) {
+    (void)path; *(int *)ctx = ok; g_t_cap_thumb[0] = thumb ? CGImageGetWidth((CGImageRef)thumb) : 0; g_t_cap_thumb[1] = thumb ? CGImageGetHeight((CGImageRef)thumb) : 0;
+    dispatch_semaphore_signal(g_t_cap_sem);
+}
+static uint8_t *t_rgba(CGImageRef img, size_t w, size_t h) {   // the picture as 8-bit sRGB bytes, as a viewer shows it
+    uint8_t *p = calloc(w * h, 4); CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(p, w, h, 8, w * 4, cs, kCGImageAlphaNoneSkipLast);
+    if (c) CGContextDrawImage(c, CGRectMake(0, 0, w, h), img);
+    CGContextRelease(c); CGColorSpaceRelease(cs); return p;
+}
+// dB over R, G and B; 99 for the same bytes, -1 for pictures of different sizes. edge > 0 leaves out the pixels within edge of the picture's middle lines (the test frame's
+// quadrant edges, pure red against green and blue, where HEIC's half-resolution colour, 4:2:0, blurs the hue: about 28 dB there whatever the quality below 1)
+static double t_psnr(CGImageRef a, CGImageRef b, int edge) {
+    size_t w = CGImageGetWidth(a), h = CGImageGetHeight(a);
+    if (CGImageGetWidth(b) != w || CGImageGetHeight(b) != h) return -1;
+    uint8_t *x = t_rgba(a, w, h), *y = t_rgba(b, w, h); double se = 0, n = 0;
+    for (size_t py = 0; py < h; py++) for (size_t px = 0; px < w; px++) {
+        if (edge > 0 && (labs((long)px - (long)w / 2) <= edge || labs((long)py - (long)h / 2) <= edge)) continue;
+        for (int c = 0; c < 3; c++) { size_t i = 4 * (py * w + px) + c; double d = (double)x[i] - y[i]; se += d * d; n++; }
+    }
+    free(x); free(y);
+    return se == 0 ? 99 : n == 0 ? -1 : 10 * log10(255.0 * 255.0 / (se / n));
+}
 uint64_t g_t0_ns;   // process start time from host main.c (used by hle_nvn's per-frame @t_s); unit test stub
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -215,6 +240,13 @@ int main(void) { @autoreleasepool {
             EXPECT("MetalFX only upscales the picture",sizes[i].upscale,fx_wanted(vp,sizes[i].cw,sizes[i].ch));
             EXPECT("picture width",sizes[i].w,(int)vp.width);EXPECT("picture height",sizes[i].h,(int)vp.height);
         }
+        {   // 1600 * (1710 / 1600) is 1710.0000000000002, so centring the unrounded size gave x = -1 and cut the picture's first column off the left edge
+            MTLViewport vp=present_viewport(1600,900,1710,1112);
+            EXPECT("size that rounds up a hair keeps the picture inside the canvas: x",0,(int)vp.originX);EXPECT("  y",75,(int)vp.originY);
+            EXPECT("  width",1710,(int)vp.width);EXPECT("  height",962,(int)vp.height);
+            vp=present_viewport(1280,720,3456,2234);   // 720 * 2.7 is 1944.0000000000002: the picture is 1944 high and centred on that, 145 rows from the top (144 from the unrounded size)
+            EXPECT("size that rounds down a hair is centred on the rounded size: y",145,(int)vp.originY);EXPECT("  height",1944,(int)vp.height);
+        }
         EXPECT("empty content is not upscaled",0,fx_wanted((MTLViewport){0,0,2868,1320,0,1},0,720));
         EXPECT("native size: not shown larger",DM_FX_NOT_LARGER,fx_why(present_viewport(1280,720,1280,720),1280,720));
         mtl_present_stretch(1);   // Picture Stretch: the whole canvas, and the bilinear pass for a picture stretched to another shape
@@ -300,6 +332,15 @@ int main(void) { @autoreleasepool {
         mtl_present_upscale_set("sharp");check_present_resize(big,192,96);
         EXPECT("menu: a value that is no mode is ignored",1,(int)g_fx_mode);
         atomic_store(&g_fx_req,-1);
+        {   // DM_PRESENT_UPSCALE unset or empty: the profile's present_upscale (DM_GAME_PRESENT_UPSCALE: off without the key, Fire Emblem Fortune's Weave's metalfx); a value set wins
+            const char *e0=getenv("DM_PRESENT_UPSCALE");char *was=e0?strdup(e0):NULL;int keep=g_fx_mode,prof=up_parse(DM_GAME_PRESENT_UPSCALE);
+            unsetenv("DM_PRESENT_UPSCALE");g_fx_mode=-1;EXPECT("upscale unset: the profile's present_upscale",prof,fx_mode(0));
+            setenv("DM_PRESENT_UPSCALE","",1);g_fx_mode=-1;EXPECT("upscale empty: the profile's present_upscale",prof,fx_mode(0));
+            setenv("DM_PRESENT_UPSCALE","off",1);g_fx_mode=-1;EXPECT("upscale off: Standard over the profile",UP_OFF,fx_mode(0));
+            setenv("DM_PRESENT_UPSCALE","metalfx",1);g_fx_mode=-1;EXPECT("upscale metalfx over the profile",UP_METALFX,fx_mode(0));
+            if(was){setenv("DM_PRESENT_UPSCALE",was,1);free(was);}else unsetenv("DM_PRESENT_UPSCALE");
+            g_fx_mode=keep;
+        }
         {   // Sharpening is not drawn over MetalFX's picture (its perceptual mode sharpens already): the same bytes as with Sharpening off
             uint8_t *x=malloc(192*96*4),*y=malloc(192*96*4);
             atomic_store(&g_sharp_mode,2);EXPECT("sharpening skipped under MetalFX",PRESENT_METALFX,check_present_live(big,NULL,192,96,x));
@@ -357,6 +398,109 @@ int main(void) { @autoreleasepool {
         });
         grab_present(big,whole,CGSizeMake(W,H));
         EXPECT("whole-window capture callback completes",0,(int)dispatch_semaphore_wait(grabbed,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+        {   // The player's screenshot (dm_gfx_capture, capture_present): one at a time, the picture's shape fitted in the screen, a whole PNG or HEIC (by the name) only under its name
+            NSString *dir=[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *png=[dir stringByAppendingPathComponent:@"2026-11-25 21.04.17.png"];
+            static dispatch_semaphore_t capDone;capDone=dispatch_semaphore_create(0);static int capOk;
+            EXPECT("capture: asked",1,dm_gfx_capture(png.fileSystemRepresentation,t_cap_done,&capOk));
+            EXPECT("capture: a second while one is pending is refused",0,dm_gfx_capture(png.fileSystemRepresentation,t_cap_done,&capOk));
+            g_t_cap_sem=capDone;
+            capture_present(big,whole,CGSizeMake(W*2,H));   // a screen twice as wide: the picture keeps its shape
+            capture_present(big,whole,CGSizeMake(W*2,H));   // taken already: nothing more
+            EXPECT("capture: done",0,(int)dispatch_semaphore_wait(capDone,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+            EXPECT("capture: written",1,capOk);
+            EXPECT("capture: no part file left",0,(int)[NSFileManager.defaultManager fileExistsAtPath:[png stringByAppendingString:@".part"]]);
+            CGImageSourceRef is=CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:png],NULL);CGImageRef im=is?CGImageSourceCreateImageAtIndex(is,0,NULL):NULL;
+            EXPECT("capture: a PNG",1,im!=NULL);
+            double k=fmin(2.0*W/big.width,(double)H/big.height);   // the source's shape fitted in the screen
+            if (im) { EXPECT("capture: width keeps the shape",(int)floor(big.width*k),(int)CGImageGetWidth(im));EXPECT("capture: height",(int)floor(big.height*k),(int)CGImageGetHeight(im)); }
+            if (is) { EXPECT("capture: a .png name is a PNG file",1,[(__bridge NSString *)CGImageSourceGetType(is) isEqualToString:UTTypePNG.identifier]);CFRelease(is); }
+            // the notice's small picture, drawn from the frame (capture_thumb): the picture's shape fitted in 208 x 120
+            EXPECT("capture: a thumbnail with the file",1,g_t_cap_thumb[0]>0&&g_t_cap_thumb[0]<=208&&g_t_cap_thumb[1]<=120);
+            if (im) EXPECT("capture: the thumbnail keeps the shape",1,fabs((double)g_t_cap_thumb[0]/g_t_cap_thumb[1]-(double)CGImageGetWidth(im)/CGImageGetHeight(im))<0.05);
+            {   // a .heic name (front_capture.h's default): a HEIC of the same frame, near-lossless against the PNG (capture_encode, quality 0.9)
+                NSString *heic=[dir stringByAppendingPathComponent:@"2026-11-25 21.04.18.heic"];
+                EXPECT("capture: HEIC asked",1,dm_gfx_capture(heic.fileSystemRepresentation,t_cap_done,&capOk));
+                capture_present(big,whole,CGSizeMake(W*2,H));
+                EXPECT("capture: HEIC done",0,(int)dispatch_semaphore_wait(capDone,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+                EXPECT("capture: HEIC written",1,capOk);
+                EXPECT("capture: no HEIC part file left",0,(int)[NSFileManager.defaultManager fileExistsAtPath:[heic stringByAppendingString:@".part"]]);
+                CGImageSourceRef hs=CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:heic],NULL);CGImageRef hm=hs?CGImageSourceCreateImageAtIndex(hs,0,NULL):NULL;
+                EXPECT("capture: a .heic name is a HEIC file",1,hs&&[(__bridge NSString *)CGImageSourceGetType(hs) isEqualToString:UTTypeHEIC.identifier]);
+                EXPECT("capture: the HEIC decodes",1,hm!=NULL);
+                if (hm&&im) {
+                    double all=t_psnr(im,hm,0),flat=t_psnr(im,hm,6);printf("capture: HEIC against the PNG of the same frame: %.1f dB PSNR, %.1f dB away from the quadrant edges\n",all,flat);
+                    EXPECT("capture: the HEIC is the frame (PSNR at least 40 dB against the PNG away from the hard colour edges)",1,flat>=40);
+                    EXPECT("capture: and at least 25 dB with them",1,all>=25);
+                }
+                EXPECT("capture: a thumbnail with the HEIC too",1,g_t_cap_thumb[0]>0);
+                CGImageRelease(hm);if (hs) CFRelease(hs);
+            }
+            CGImageRelease(im);
+            EXPECT("capture: the next is taken again",1,dm_gfx_capture([dir stringByAppendingPathComponent:@"b.png"].fileSystemRepresentation,NULL,NULL));
+            pthread_mutex_lock(&g_shotq_mu);g_pshot.pending=0;pthread_mutex_unlock(&g_shotq_mu);
+            [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        }
+        {   // DM_PRESENT_FX_DIRECT: a crop that is its whole texture is scaled from the texture itself, with the same bytes out as through the copy into fx->in. Sources: the sRGB
+            // picture above (shared), a private copy of it, an RGBA16Float one, and a texture whose size is not a multiple of 8; the live present and a capture; a crop that is
+            // not the whole texture goes through the copy (counted apart)
+            g_fx_mode=1;int keep=fx_direct_on();
+            MTLTextureDescriptor *pd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:big.pixelFormat width:N height:N mipmapped:NO];pd.storageMode=MTLStorageModePrivate;pd.usage=MTLTextureUsageShaderRead;
+            id<MTLTexture> priv=[g_dev newTextureWithDescriptor:pd];res_add(priv);res_commit();
+            { T4 *cb=t4_begin();id<MTL4ComputeCommandEncoder> bl=t4_copy(cb);t4_use(cb,big);t4_use(cb,priv);
+              [bl copyFromTexture:big sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(N,N,1) toTexture:priv destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+              t4_end(cb,bl);t4_wait(cb); }
+            id<MTLTexture> half=step_tex(N,N,N/3,30,220,255,NULL,1),odd=step_tex(50,38,17,10,240,255,NULL,0);res_add(half);res_add(odd);res_commit();
+            id<MTLTexture> shared=[g_dev newTextureWithDescriptor:bd];{uint8_t *q=malloc(N*N*4);[big getBytes:q bytesPerRow:N*4 fromRegion:MTLRegionMake2D(0,0,N,N) mipmapLevel:0];
+                [shared replaceRegion:MTLRegionMake2D(0,0,N,N) mipmapLevel:0 withBytes:q bytesPerRow:N*4];free(q);}res_add(shared);res_commit();   // big's picture in a texture no earlier case marked
+            id<MTLTexture> srcs[4]={priv,shared,half,odd};
+            mtl_present_upscale_set("metalfx");for(int w_=0;w_<4;w_++){g_present_n+=FX_REMAKE_PRESENTS;check_present_live(priv,NULL,192,96,NULL);}   // the live present's pick taken, its scaler made (the cases before leave it unsettled)
+            const char *names[4]={"sRGB private","sRGB shared","RGBA16Float","50x38"};
+            const int sz[2][2]={{192,96},{256,128}};
+            uint8_t *pa_=malloc(256*128*4),*pb_=malloc(256*128*4);
+            for(int i=0;i<4;i++)for(int k=0;k<2;k++){
+                int w=sz[k][0],h=sz[k][1];char nm[160];
+                atomic_store(&g_fx_direct,0);g_present_n+=FX_REMAKE_PRESENTS;int ka=check_present_live(srcs[i],NULL,w,h,pa_);uint64_t n0=atomic_load(&g_fx_direct_n);
+                atomic_store(&g_fx_direct,1);g_present_n+=FX_REMAKE_PRESENTS;int kb=check_present_live(srcs[i],NULL,w,h,pb_);uint64_t n1=atomic_load(&g_fx_direct_n);
+                snprintf(nm,sizeof nm,"MetalFX in place: %s at %dx%d, both through MetalFX",names[i],w,h);EXPECT(nm,PRESENT_METALFX*16+PRESENT_METALFX,ka*16+kb);
+                snprintf(nm,sizeof nm,"MetalFX in place: %s at %dx%d, read in place once (counted), the same bytes as through the copy",names[i],w,h);
+                EXPECT(nm,1,n1==n0+1&&!memcmp(pa_,pb_,(size_t)w*h*4));
+            }
+            {   // a capture (its own scaler, not counted) the same way; a crop that is not the whole texture copies (not counted)
+                uint8_t *c=malloc(192*96*4),*e=malloc(192*96*4);
+                atomic_store(&g_fx_direct,0);present_rgba(big,NULL,192,96,c);atomic_store(&g_fx_direct,1);uint64_t n0=atomic_load(&g_fx_direct_n);present_rgba(big,NULL,192,96,e);
+                EXPECT("MetalFX in place: a capture gives the same bytes, not counted as the live present's",1,!memcmp(c,e,192*96*4)&&atomic_load(&g_fx_direct_n)==n0);
+                const int part[4]={8,8,48,48};g_present_n+=FX_REMAKE_PRESENTS;check_present_live(big,part,192,96,NULL);
+                EXPECT("MetalFX in place: a crop inside the texture goes through the copy",1,atomic_load(&g_fx_direct_n)==n0&&g_fx_present.in!=nil);
+                free(c);free(e);
+            }
+            {   // fx_direct_plain: a source the copy reads differently from the texture itself keeps the copy, with the same bytes as =0: a swizzled texture (the copy takes
+                // the stored bytes, a read applies the swizzle), a 2D array of one slice and a texture with mips (the copy takes slice 0, level 0)
+                const int W=64,H=64;uint8_t *px=malloc(W*H*4);for(int y=0;y<H;y++)for(int x=0;x<W;x++){uint8_t *q=px+4*(y*W+x);q[0]=x<W/3?230:20;q[1]=40+y;q[2]=x<W/2?10:180;q[3]=255;}
+                MTLTextureDescriptor *sd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];sd.storageMode=MTLStorageModeShared;sd.usage=MTLTextureUsageShaderRead;
+                sd.swizzle=MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue,MTLTextureSwizzleGreen,MTLTextureSwizzleRed,MTLTextureSwizzleAlpha);
+                id<MTLTexture> swz=[g_dev newTextureWithDescriptor:sd];
+                MTLTextureDescriptor *ad=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];ad.storageMode=MTLStorageModeShared;ad.usage=MTLTextureUsageShaderRead;
+                ad.textureType=MTLTextureType2DArray;ad.arrayLength=1;id<MTLTexture> arr=[g_dev newTextureWithDescriptor:ad];
+                MTLTextureDescriptor *md=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:YES];md.storageMode=MTLStorageModeShared;md.usage=MTLTextureUsageShaderRead;
+                id<MTLTexture> mip=[g_dev newTextureWithDescriptor:md];
+                [swz replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:px bytesPerRow:W*4];
+                [arr replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 slice:0 withBytes:px bytesPerRow:W*4 bytesPerImage:W*H*4];
+                [mip replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:px bytesPerRow:W*4];
+                { uint8_t *z=calloc(W*H*4,1);for(NSUInteger l=1;l<mip.mipmapLevelCount;l++){NSUInteger lw=MAX(W>>l,1),lh=MAX(H>>l,1);[mip replaceRegion:MTLRegionMake2D(0,0,lw,lh) mipmapLevel:l withBytes:z bytesPerRow:lw*4];}free(z); }
+                res_add(swz);res_add(arr);res_add(mip);res_commit();free(px);
+                id<MTLTexture> odd_srcs[3]={swz,arr,mip};const char *odd_names[3]={"a swizzled texture","a 2D array of one slice","a texture with mips"};
+                uint8_t *oa=malloc(192*96*4),*ob=malloc(192*96*4);
+                for(int i=0;i<3;i++){char nm[160];
+                    atomic_store(&g_fx_direct,0);g_present_n+=FX_REMAKE_PRESENTS;int ka=check_present_live(odd_srcs[i],NULL,192,96,oa);uint64_t n0=atomic_load(&g_fx_direct_n);
+                    atomic_store(&g_fx_direct,1);g_present_n+=FX_REMAKE_PRESENTS;int kb=check_present_live(odd_srcs[i],NULL,192,96,ob);uint64_t n1=atomic_load(&g_fx_direct_n);
+                    snprintf(nm,sizeof nm,"MetalFX in place: %s goes through the copy (not counted), the same bytes as =0",odd_names[i]);
+                    EXPECT(nm,1,ka==PRESENT_METALFX&&kb==PRESENT_METALFX&&n1==n0&&!memcmp(oa,ob,192*96*4));
+                }
+                free(oa);free(ob);res_remove(swz);res_remove(arr);res_remove(mip);
+            }
+            free(pa_);free(pb_);res_remove(shared);res_remove(priv);res_remove(half);res_remove(odd);atomic_store(&g_fx_direct,keep);
+        }
         res_remove(big);g_fx_mode=0;
     } else printf("no Metal 4 MetalFX spatial scaler on this GPU: the MetalFX present is not checked\n");
     int invalid[4][4]={{-1,0,4,4},{0,-1,4,4},{0,0,0,4},{7,0,4,4}};
@@ -388,6 +532,17 @@ int main(void) { @autoreleasepool {
     pthread_mutex_lock(&g_pq_mu);
     int saved=tk && memcmp(g_pq[(tk-1)%PQ].crop,br,sizeof br)==0;pthread_mutex_unlock(&g_pq_mu);
     EXPECT("real QueuePresent: the frame's crop copy does not change with the window",1,saved);
+    {   // The window textures' render area (nvn_win_area.h): a crop held for WA_HOLD presents through the real QueuePresent becomes the texture's pass area, also when the present
+        // takes a snapshot (DM_PRESENT_SNAP=1: the area is the window texture's, not the snapshot's)
+        set((NVNwindow *)&win,0,0,4,4);
+        for(int i=0;i<=WA_HOLD;i++)present(&queue,(NVNwindow *)&win,0);
+        uint32_t a=0;for(int i=0;i<400&&!(a=wa_area(&g_wa,tex.serial));i++)usleep(5000);
+        EXPECT("window area: the presented 4x4 crop of the 8x8 window texture, once held",4<<16|4,(int)a);
+        set((NVNwindow *)&win,0,0,6,6);present(&queue,(NVNwindow *)&win,0);
+        for(int i=0;i<400&&(a=wa_area(&g_wa,tex.serial));i++)usleep(5000);
+        EXPECT("window area: a larger crop turns it off",0,(int)a);
+        nvn_queue_present_wait(win.ticket[0]);uint64_t qd,dd;mtl_present_progress(&qd,&dd);mtl_present_wait(qd);   // every one of these presents out of the way of the checks below
+    }
     h_nvnWindowFinalize((NVNwindow *)&win);
     {   // A window without a crop of its own presents by the vi layer crop (Link's Awakening in handheld mode: 1280x720 of its 1920x1080 window textures, cropped through vi::SetLayerCrop)
         int none[4]={0},lay[4]={0,4,4,4},over[4]={0,0,16,16},lc[4];
@@ -431,19 +586,38 @@ int main(void) { @autoreleasepool {
         present_shape(tall,&sa,&sb);EXPECT("a taller texture without DM_SCREEN_ASPECT: 16:9",1080,(int)sb);
         mtl_present_screen(1920,1344);present_shape(tall,&sa,&sb);EXPECT("DM_SCREEN_ASPECT: a texture that follows it keeps the taller shape",1344,(int)sb);
         present_shape(sw,&sa,&sb);EXPECT("DM_SCREEN_ASPECT: a 16:9 texture of a build without stubs stays 16:9",1080,(int)sb);mtl_present_screen(0,0);
-        {   // The render size for the iPhone's drawable (front_picture_size): the texture's pixels in the picture's shape, whichever direction needs more; never the crop's
-            int rw,rh;present_render_size(sw,1920,1080,&rw,&rh);EXPECT("render size of a 64x36 texture shown at 16:9, width",64,rw);EXPECT("render size of a 64x36 texture shown at 16:9, height",36,rh);
-            present_render_size(tall,1920,1080,&rw,&rh);EXPECT("render size of a 1920x1344 texture shown at 16:9 keeps its 1344 rows, width",2389,rw);EXPECT("height",1344,rh);
-            present_render_size(sw,4,3,&rw,&rh);EXPECT("render size of a 64x36 texture shown at 4:3: its 64 columns, width",64,rw);EXPECT("height",48,rh);
+        {   // The render size for the iPhone's drawable (front_picture_size): a source's pixels in the picture's shape, whichever direction needs more
+            int rw,rh;present_render_size(sw.width,sw.height,1920,1080,&rw,&rh);EXPECT("render size of a 64x36 texture shown at 16:9, width",64,rw);EXPECT("render size of a 64x36 texture shown at 16:9, height",36,rh);
+            present_render_size(tall.width,tall.height,1920,1080,&rw,&rh);EXPECT("render size of a 1920x1344 texture shown at 16:9 keeps its 1344 rows, width",2389,rw);EXPECT("height",1344,rh);
+            present_render_size(sw.width,sw.height,4,3,&rw,&rh);EXPECT("render size of a 64x36 texture shown at 4:3: its 64 columns, width",64,rw);EXPECT("height",48,rh);
+            present_render_size(1920,1080,1920,1080,&rw,&rh);EXPECT("a 1920x1080 crop of a 3840x2160 texture (Fortune's Weave): the crop's 1920 columns",1920,rw);EXPECT("and 1080 rows",1080,rh);
+        }
+        {   // present_size_step: the largest crop since the texture's size last changed, a new size after 30 presents (the first at once)
+            present_size_hold z={0};int pw=0,ph=0,n,i;
+            EXPECT("the first present reports at once",1,present_size_step(&z,3840,2160,1920,1080,&pw,&ph));EXPECT("the crop's width, not the texture's",1920,pw);EXPECT("height",1080,ph);
+            for(n=0,i=0;i<200;i++)n+=present_size_step(&z,3840,2160,1280+(i%7)*80,720+(i%7)*45,&pw,&ph);
+            EXPECT("a dynamic resolution's smaller crops resize nothing",0,n);
+            for(n=0,i=0;i<29;i++)n+=present_size_step(&z,3840,2160,2560,1440,&pw,&ph);
+            EXPECT("a larger crop waits 29 presents",0,n);
+            EXPECT("and counts at the 30th",1,present_size_step(&z,3840,2160,1280,720,&pw,&ph));EXPECT("held at the largest, width",2560,pw);EXPECT("height",1440,ph);
+            for(n=0,i=0;i<100;i++)n+=present_size_step(&z,3840,2160,1920,1080,&pw,&ph);
+            EXPECT("held through smaller crops after it",0,n);
+            for(n=0,i=0;i<100;i++)n+=present_size_step(&z,i&1?1280:3840,i&1?720:2160,i&1?1280:1920,i&1?720:1080,&pw,&ph);
+            EXPECT("two texture sizes in turn resize nothing",0,n);
+            for(n=0,i=0;i<29;i++)n+=present_size_step(&z,1280,720,960,540,&pw,&ph);
+            EXPECT("a new texture size waits 29 presents",0,n);
+            for(n=0,i=0;i<30;i++)n+=present_size_step(&z,1280,720,960,540,&pw,&ph);
+            EXPECT("then its crop counts after its own 30 (a mode change shrinks the drawable)",1,n);EXPECT("width",960,pw);EXPECT("height",540,ph);
         }
         // The front end's layout and the mouse follow the same shape, not the crop's (front_picture_shape): a real present of the 5:4 crop
         tex_t st={.magic=MAGIC('T', 'E', 'X', 0), .serial =10002};st.d.width=TW;st.d.height=TH;st.d.depth=st.d.levels=1;st.d.format=NVN_FORMAT_RGBA8;st.d.target=NVN_TEXTURE_TARGET_2D;serial_put(st.serial,sw);
         win_t w3={.ntex=1};w3.tex[0]=(NVNtexture *)&st;set((NVNwindow *)&w3,crop54[0],crop54[1],crop54[2],crop54[3]);
+        g_present_size=(present_size_hold){0};   // a first present: its size counts at once
         mtl_present_progress(&before,&done);
         present(&queue,(NVNwindow *)&w3,0);display_ticket(w3.ticket[0],before);
         h_nvnWindowFinalize((NVNwindow *)&w3);
         EXPECT("the shape reported to the front end is the layer's, width",1920,g_shape_w);EXPECT("the shape reported to the front end is the layer's, height",1080,g_shape_h);
-        EXPECT("a render size was reported to the front end",1,g_size_w>0&&g_size_h>0);
+        EXPECT("the render size reported to the front end is the 40x32 crop's in 16:9, width",57,g_size_w);EXPECT("height",32,g_size_h);
         res_remove(sw);
     }
     h_nvnQueueFinalize(&queue);

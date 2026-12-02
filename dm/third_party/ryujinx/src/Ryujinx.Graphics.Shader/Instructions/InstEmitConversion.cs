@@ -70,7 +70,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand src = GetSrcReg(context, op.SrcB);
 
-            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB);
+            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB, op.RoundMode);
         }
 
         public static void I2fI(EmitterContext context)
@@ -79,7 +79,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand src = GetSrcImm(context, Imm20ToSInt(op.Imm20));
 
-            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB);
+            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB, op.RoundMode);
         }
 
         public static void I2fC(EmitterContext context)
@@ -88,7 +88,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand src = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
 
-            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB);
+            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB, op.RoundMode);
         }
 
         public static void I2iR(EmitterContext context)
@@ -156,6 +156,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             srcB = context.FPSaturate(srcB, saturate, dstType.ToInstFPType());
+
+            // nxnative: F2F.F16.F32.RZ (rounding field 3 with bit 42 clear) packs toward zero; the pack rounds to nearest, so a result that rounded away from zero
+            // steps back one half ulp, as Ampere's F2FP.RZ does (AF2fpHalf). Final Fantasy Resonance, Monster Hunter Rise, Smash and Xenoblade 3 have it (5,659 in game code).
+            // F2F's RM and RP to a half are not met in game code and still round to nearest
+            if (srcType == DstFmt.F32 && dstType == DstFmt.F16 && (int)roundingMode == (int)RoundMode.Rz)
+            {
+                context.Copy(GetDest(rd), AF2fpHalf(context, srcB, context.PackHalf2x16(srcB, ConstF(0)), towardZero: true, relu: false));
+
+                return;
+            }
 
             WriteFP(context, dstType, srcB, rd);
 
@@ -239,7 +249,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ByteSel byteSelection,
             int rd,
             bool absolute,
-            bool negate)
+            bool negate,
+            RoundMode roundMode = RoundMode.Rn)
         {
             bool isSignedInt =
                 srcType is ISrcFmt.S8 or
@@ -263,6 +274,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 srcB = isSignedInt
                     ? context.BitfieldExtractS32(srcB, Const((int)byteSelection * 8), Const(size))
                     : context.BitfieldExtractU32(srcB, Const((int)byteSelection * 8), Const(size));
+            }
+
+            // nxnative: I2F.F32.U32.RZ / .S32.RZ converts toward zero (220,222 in the game code of 13 Switch 1 games; most are the compiler's integer division).
+            // The conversion rounds to nearest, which differs from 2^24 up: clearing the magnitude's bits below its 24 significant ones first makes it exact.
+            // An 8 or 16-bit source and an F64 result are always exact; RM, RP and an F16 result are not met in game code
+            if (roundMode == RoundMode.Rz && !isSmallInt && dstType == DstFmt.F32)
+            {
+                Operand negative = isSignedInt ? context.ICompareLess(srcB, Const(0)) : null;
+                Operand magnitude = isSignedInt ? context.ConditionalSelect(negative, context.INegate(srcB), srcB) : srcB;   // -2^31 reads 2^31 unsigned
+                Operand low = context.IMaximumS32(context.ISubtract(context.FindMSBU32(context.BitwiseOr(magnitude, Const(1))), Const(23)), Const(0));
+
+                magnitude = context.BitwiseAnd(magnitude, context.ShiftLeft(Const(-1), low));
+                srcB = isSignedInt ? context.ConditionalSelect(negative, context.INegate(magnitude), magnitude) : magnitude;
             }
 
             if (dstType == DstFmt.F64)

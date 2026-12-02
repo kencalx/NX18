@@ -10,9 +10,21 @@ void svc_thread_dump(void) {}
 void crash_install(void);
 void nvn_present_config(int hz, int display_mode);
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <errno.h>
 #include <unistd.h>
+#include <sys/wait.h>
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   // the host's clock (hle_os.c: Mach absolute time), which Metal's timestamps are on
+// A fake guest stack (6g): while set, the big-stack entry (hle_bigstack.c) takes a call made on it as a game thread's and switches to the host stack, as on the device
+static uintptr_t g_guest_lo, g_guest_hi;
+int dm_guest_as_contains(uintptr_t a) { return a >= g_guest_lo && a < g_guest_hi; }   // over t_host_stubs.c's weak one (no guest address space)
+// call_on(x0, x1, top, fn): fn(x0, x1) with sp = top; call_on_site is the return address the call leaves, the "game's call site"
+void call_on(uint64_t a, uint64_t b, uintptr_t top, const void *fn);
+extern const char call_on_site[];
+__asm__(".text\n.p2align 2\n.globl _call_on\n_call_on:\n"
+        "    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n    mov sp, x2\n    blr x3\n"
+        ".globl _call_on_site\n_call_on_site:\n"
+        "    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret\n");
 
 static int g_fail, g_n;
 #define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); g_n++;                 \
@@ -41,6 +53,37 @@ static void mem_cb(NVNcommandBuffer *c, NVNcommandBufferMemoryEvent ev, size_t m
     if (ev != NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY) return;
     size_t n = minsz > 256 ? minsz : 256;
     P(nvnCommandBufferAddCommandMemory)(c, &g_cmdpool, (ptrdiff_t)g_cmdoff, n); g_cmdoff += n;
+}
+
+// Callback handing out 64-byte blocks of g_blkpool in turn (Pokémon's 1 KB blocks, scaled to the test's records): a record larger than a block takes two of them, then a host-lent segment
+static uint8_t g_blkmem[8192] __attribute__((aligned(4096))); static size_t g_blkoff; static NVNmemoryPool g_blkpool;
+static void blk_cb(NVNcommandBuffer *c, NVNcommandBufferMemoryEvent ev, size_t minsz, void *data) {
+    (void)data; (void)minsz; if (ev != NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY) return;
+    P(nvnCommandBufferAddCommandMemory)(c, &g_blkpool, (ptrdiff_t)g_blkoff, 64); g_blkoff += 64;
+}
+// A list of an optional bind first (lead), a 400-byte SetViewports (larger than 64 bytes), then VP_NB binds of fragment UBO i & 15 at 0x10000 × (i + 1) + tag; and how many of those binds it replays
+enum { VP_NB = 40 };
+static NVNcommandHandle rec_vp_binds(NVNcommandBuffer *c, int lead, uint64_t tag) {
+    static const float vp[16 * 4]; P(nvnCommandBufferBeginRecording)(c);
+    if (lead) P(nvnCommandBufferBindUniformBuffer)(c, NVN_SHADER_STAGE_VERTEX, 15, 0x9990000, 0x100);
+    P(nvnCommandBufferSetViewports)(c, 0, 16, vp);
+    for (int i = 0; i < VP_NB; i++) P(nvnCommandBufferBindUniformBuffer)(c, NVN_SHADER_STAGE_FRAGMENT, i & 15, UINT64_C(0x10000) * (uint64_t)(i + 1) + tag, 0x100);
+    return P(nvnCommandBufferEndRecording)(c);
+}
+static int vp_binds_ok(NVNcommandHandle h, uint64_t tag) {
+    int good = 0; size_t ln; uint8_t *L = nvn_rec_linear(h, &ln);
+    for (const uint8_t *p = L; p < L + ln; ) {
+        op_hdr hd; memcpy(&hd, p, sizeof hd); if (!hd.size) break;
+        if (hd.op == OP_BIND_UBO || hd.op == OP_BIND_UBO_SMALL) {
+            p_bind_buf tmp; const p_bind_buf *b = bind_buf_rec(hd.op, p + 8, &tmp);
+            if (b->stage == NVN_SHADER_STAGE_FRAGMENT) {
+                if (b->index != (good & 15) || b->addr != UINT64_C(0x10000) * (uint64_t)(good + 1) + tag || b->size != 0x100) break;
+                good++;
+            }
+        }
+        p += hd.size;
+    }
+    free(L); return good;
 }
 
 // Counts the out-of-memory callbacks of a command buffer that should need none (the copy strides test)
@@ -117,7 +160,185 @@ static void *rtw_thread(void *arg) {
     dispatch_semaphore_signal(rt_set_done); dispatch_semaphore_wait(rt_may_end, DISPATCH_TIME_FOREVER); return NULL;
 }
 
+// NVN defaults are checked through public setters and getters, including reset
+// of previously assigned state; see docs/reference/nvn-objects.md.
+static void native_defaults(void) {
+    NVNmemoryPoolBuilder pb = {0}; uint8_t storage[16];
+    P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, sizeof storage);
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_UNCACHED);
+    P(nvnMemoryPoolBuilderSetDefaults)(&pb);
+    EXPECT("pool defaults retain device", 1, P(nvnMemoryPoolBuilderGetDevice)(&pb) == &dev);
+    EXPECT("pool defaults clear storage", 1, P(nvnMemoryPoolBuilderGetMemory)(&pb) == NULL && P(nvnMemoryPoolBuilderGetSize)(&pb) == 0);
+    EXPECT("pool default flags CPU_NO_ACCESS/GPU_CACHED", 0x21, P(nvnMemoryPoolBuilderGetFlags)(&pb));
+
+    NVNsamplerBuilder sb = {0}; NVNsampler sampler = {0};
+    P(nvnSamplerBuilderSetDevice)(&sb, &dev);
+    P(nvnSamplerBuilderSetMinMagFilter)(&sb, NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR, NVN_MAG_FILTER_NEAREST);
+    P(nvnSamplerBuilderSetLodClamp)(&sb, -4.f, 8.f);
+    P(nvnSamplerBuilderSetDefaults)(&sb);
+    NVNminFilter min; NVNmagFilter mag; float lo, hi;
+    P(nvnSamplerBuilderGetMinMagFilter)(&sb, &min, &mag);
+    EXPECT("sampler default minification is linear", NVN_MIN_FILTER_LINEAR, min);
+    EXPECT("sampler default magnification is linear", NVN_MAG_FILTER_LINEAR, mag);
+    P(nvnSamplerBuilderGetLodClamp)(&sb, &lo, &hi);
+    EXPECT("sampler default LOD clamp is [0,1000]", 1, lo == 0.f && hi == 1000.f);
+    EXPECT("default sampler initializes", 1, P(nvnSamplerInitialize)(&sampler, &sb));
+    P(nvnSamplerGetMinMagFilter)(&sampler, &min, &mag);
+    P(nvnSamplerGetLodClamp)(&sampler, &lo, &hi);
+    EXPECT("sampler keeps default filtering and LOD", 1,
+           min == NVN_MIN_FILTER_LINEAR && mag == NVN_MAG_FILTER_LINEAR && lo == 0.f && hi == 1000.f);
+    P(nvnSamplerFinalize)(&sampler);
+
+    NVNtextureBuilder tb = {0};
+    P(nvnTextureBuilderSetDevice)(&tb, &dev);
+    P(nvnTextureBuilderSetSize3D)(&tb, 7, 9, 11); P(nvnTextureBuilderSetLevels)(&tb, 4);
+    P(nvnTextureBuilderSetDefaults)(&tb);
+    EXPECT("texture default width is unset", 0, P(nvnTextureBuilderGetWidth)(&tb));
+    EXPECT("texture default height is unset", 0, P(nvnTextureBuilderGetHeight)(&tb));
+    EXPECT("texture default depth is unset", 0, P(nvnTextureBuilderGetDepth)(&tb));
+    EXPECT("texture default has one level", 1, P(nvnTextureBuilderGetLevels)(&tb));
+
+    NVNmultisampleState ms = {0};
+    P(nvnMultisampleStateSetAlphaToCoverageDither)(&ms, 0);
+    P(nvnMultisampleStateSetDefaults)(&ms);
+    EXPECT("default alpha-to-coverage dither enabled", 1, P(nvnMultisampleStateGetAlphaToCoverageDither)(&ms));
+}
+
+static void builder_queries(void) {
+    // Builder setters/getters retain full pointer, size and offset values. No allocation
+    // or Initialize is needed to inspect a builder's proposed storage.
+    NVNdeviceBuilder db = {0}; NVNmemoryPool pool = {0}; uint8_t storage[16];
+    const size_t size = 0x200000080ull; const ptrdiff_t offset = 0x100000028ll;
+    P(nvnDeviceBuilderSetFlags)(&db, 0x40000002);
+    EXPECT("device builder flags round trip", 0x40000002, P(nvnDeviceBuilderGetFlags)(&db));
+    P(nvnDeviceBuilderSetDefaults)(&db);
+    EXPECT("device builder reset clears flags", 0, P(nvnDeviceBuilderGetFlags)(&db));
+    NVNmemoryPoolBuilder pb = {0};
+    P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev); P(nvnMemoryPoolBuilderSetDefaults)(&pb);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, size); P(nvnMemoryPoolBuilderSetFlags)(&pb, 0x24);
+    EXPECT("pool builder storage pointer round trip", 1, P(nvnMemoryPoolBuilderGetMemory)(&pb) == storage);
+    EXPECT("pool builder full 64-bit size", size, P(nvnMemoryPoolBuilderGetSize)(&pb));
+    EXPECT("pool builder flags round trip", 0x24, P(nvnMemoryPoolBuilderGetFlags)(&pb));
+    NVNbufferBuilder bb = {0};
+    P(nvnBufferBuilderSetDevice)(&bb, &dev); P(nvnBufferBuilderSetDefaults)(&bb);
+    P(nvnBufferBuilderSetStorage)(&bb, &pool, offset, size);
+    EXPECT("buffer builder retains device", 1, P(nvnBufferBuilderGetDevice)(&bb) == &dev);
+    EXPECT("buffer builder returns pool pointer", 1, P(nvnBufferBuilderGetMemoryPool)(&bb) == &pool);
+    EXPECT("buffer builder full 64-bit offset", offset, P(nvnBufferBuilderGetMemoryOffset)(&bb));
+    EXPECT("buffer builder full 64-bit size", size, P(nvnBufferBuilderGetSize)(&bb));
+    P(nvnBufferBuilderSetDefaults)(&bb);
+    EXPECT("buffer builder reset retains device", 1, P(nvnBufferBuilderGetDevice)(&bb) == &dev);
+    EXPECT("buffer builder reset clears storage", 1, P(nvnBufferBuilderGetMemoryPool)(&bb) == NULL &&
+           P(nvnBufferBuilderGetMemoryOffset)(&bb) == 0 && P(nvnBufferBuilderGetSize)(&bb) == 0);
+    NVNtextureBuilder tb = {0};
+    P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
+    P(nvnTextureBuilderSetStorage)(&tb, &pool, offset); P(nvnTextureBuilderSetPackagedTextureData)(&tb, storage);
+    EXPECT("texture builder returns pool pointer", 1, P(nvnTextureBuilderGetMemoryPool)(&tb) == &pool);
+    EXPECT("texture builder full 64-bit offset", offset, P(nvnTextureBuilderGetMemoryOffset)(&tb));
+    EXPECT("texture builder packaged-data pointer", 1, P(nvnTextureBuilderGetPackagedTextureData)(&tb) == storage);
+    P(nvnTextureBuilderSetDepthStencilMode)(&tb, NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL);
+    EXPECT("texture builder stencil mode", NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL, P(nvnTextureBuilderGetDepthStencilMode)(&tb));
+    const int channels[][4] = {{1,0,5,2}, {0,0,0,0}};
+    for (unsigned i=0;i<2;i++) {
+        const int *c=channels[i]; NVNtextureSwizzle r=-1,g=-1,b=-1,a=-1;
+        P(nvnTextureBuilderSetSwizzle)(&tb,c[0],c[1],c[2],c[3]); P(nvnTextureBuilderGetSwizzle)(&tb,&r,&g,&b,&a);
+        EXPECT("texture builder swizzle round trip", 1, r==c[0] && g==c[1] && b==c[2] && a==c[3]);
+    }
+    P(nvnTextureBuilderSetDefaults)(&tb);
+    EXPECT("texture builder reset retains device", 1, P(nvnTextureBuilderGetDevice)(&tb) == &dev);
+    EXPECT("texture builder reset clears storage", 1, P(nvnTextureBuilderGetMemoryPool)(&tb) == NULL && P(nvnTextureBuilderGetMemoryOffset)(&tb) == 0);
+    EXPECT("texture builder reset clears packaged data", 1, P(nvnTextureBuilderGetPackagedTextureData)(&tb) == NULL);
+    EXPECT("texture builder reset selects depth", NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH, P(nvnTextureBuilderGetDepthStencilMode)(&tb));
+    NVNtextureSwizzle r=-1,g=-1,b=-1,a=-1; P(nvnTextureBuilderGetSwizzle)(&tb,&r,&g,&b,&a);
+    EXPECT("texture builder reset restores RGBA", 1, r==2 && g==3 && b==4 && a==5);
+    NVNsamplerBuilder sb = {0}; P(nvnSamplerBuilderSetDevice)(&sb, &dev); P(nvnSamplerBuilderSetDefaults)(&sb);
+    EXPECT("sampler builder reset retains device", 1, P(nvnSamplerBuilderGetDevice)(&sb) == &dev);
+}
+
+static void pool_access(void) {
+    const size_t size=65536; const ptrdiff_t offset=4096;
+    uint8_t *mem=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    if (mem==MAP_FAILED) abort();
+    const int flags[]={NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, NVN_MEMORY_POOL_FLAGS_CPU_CACHED};
+    NVNmemoryPoolBuilder pb={0}; P(nvnMemoryPoolBuilderSetDevice)(&pb,&dev); P(nvnMemoryPoolBuilderSetDefaults)(&pb);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb,mem,size);
+    NVNbufferBuilder bb={0}; P(nvnBufferBuilderSetDevice)(&bb,&dev); P(nvnBufferBuilderSetDefaults)(&bb);
+    for (unsigned i=0;i<3;i++) {
+        NVNmemoryPool pool={0}; NVNbuffer buf={0};
+        P(nvnMemoryPoolBuilderSetFlags)(&pb,flags[i]|NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        EXPECT("mapping test pool initializes",1,P(nvnMemoryPoolInitialize)(&pool,&pb));
+        P(nvnBufferBuilderSetStorage)(&bb,&pool,offset,512);
+        EXPECT("mapping test buffer initializes",1,P(nvnBufferInitialize)(&buf,&bb));
+        EXPECT("pool map respects CPU access",1,P(nvnMemoryPoolMap)(&pool)==(i ? mem : NULL));
+        EXPECT("buffer map respects CPU access and offset",1,P(nvnBufferMap)(&buf)==(i ? mem+offset : NULL));
+        EXPECT("GPU address survives CPU_NO_ACCESS",(uintptr_t)mem+offset,P(nvnBufferGetAddress)(&buf));
+        P(nvnBufferFinalize)(&buf); P(nvnMemoryPoolFinalize)(&pool);
+    }
+    NVNmemoryPool physical={0}, virtual_pool={0}; NVNbuffer buf;
+    P(nvnMemoryPoolBuilderSetFlags)(&pb,NVN_MEMORY_POOL_FLAGS_PHYSICAL|NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS);
+    EXPECT("physical backing pool initializes",1,P(nvnMemoryPoolInitialize)(&physical,&pb));
+    EXPECT("physical backing remains CPU-mappable",1,P(nvnMemoryPoolMap)(&physical)==mem);
+    P(nvnBufferBuilderSetStorage)(&bb,&physical,offset,512); memset(&buf,0xa5,sizeof buf);
+    EXPECT("physical pool cannot directly back a buffer",0,P(nvnBufferInitialize)(&buf,&bb));
+    EXPECT("failed physical-buffer init clears object",0,((const buf_t *)&buf)->magic);
+    P(nvnMemoryPoolBuilderSetFlags)(&pb,NVN_MEMORY_POOL_FLAGS_VIRTUAL|NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb,NULL,size);
+    EXPECT("virtual address pool initializes",1,P(nvnMemoryPoolInitialize)(&virtual_pool,&pb));
+    EXPECT("virtual address range is not a CPU mapping",1,P(nvnMemoryPoolMap)(&virtual_pool)==NULL);
+    P(nvnBufferBuilderSetStorage)(&bb,&virtual_pool,offset,512);
+    EXPECT("virtual pool can back a buffer",1,P(nvnBufferInitialize)(&buf,&bb));
+    EXPECT("unmapped virtual buffer has no CPU mapping",1,P(nvnBufferMap)(&buf)==NULL);
+    map_req map={&physical,0,0,size,0,0};
+    EXPECT("virtual pool maps physical backing",1,P(nvnMemoryPoolMapVirtual)(&virtual_pool,1,(const NVNmappingRequest *)&map));
+    EXPECT("mapped virtual pool still has no CPU mapping",1,P(nvnMemoryPoolMap)(&virtual_pool)==NULL);
+    EXPECT("mapped virtual buffer still has no CPU mapping",1,P(nvnBufferMap)(&buf)==NULL);
+    EXPECT("virtual mapping does not hide physical CPU mapping",1,P(nvnMemoryPoolMap)(&physical)==mem);
+    P(nvnBufferFinalize)(&buf); P(nvnMemoryPoolFinalize)(&virtual_pool); P(nvnMemoryPoolFinalize)(&physical); munmap(mem,size);
+}
+
+// A sparse pool's texture read through its page table (hle_nvn.c nvn_sparse_copy): physical pages that follow one another are copied as one run (dm_copy_big), a jump in the
+// physical pool starts another, an unmapped page reads 0 and counts as missed; a start and an end inside pages
+static void sparse_gather(void) {
+    const size_t psize = 1u << 20, vsize = 1u << 20;
+    uint8_t *mem = mmap(NULL, psize, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0); if (mem == MAP_FAILED) abort();
+    for (size_t i = 0; i < psize; i++) mem[i] = (uint8_t)(i * 7 + (i >> 12));
+    NVNmemoryPoolBuilder pb = {0}; P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev); P(nvnMemoryPoolBuilderSetDefaults)(&pb);
+    NVNmemoryPool physical = {0}, vp = {0};
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_PHYSICAL|NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS); P(nvnMemoryPoolBuilderSetStorage)(&pb, mem, psize);
+    EXPECT("sparse gather: physical pool", 1, P(nvnMemoryPoolInitialize)(&physical, &pb));
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_VIRTUAL|NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED); P(nvnMemoryPoolBuilderSetStorage)(&pb, NULL, vsize);
+    EXPECT("sparse gather: virtual pool", 1, P(nvnMemoryPoolInitialize)(&vp, &pb));
+    // virtual 0-192 KB <- physical 64-256 KB (one run), 192-320 KB <- 512-640 KB (a jump), 320-384 KB unmapped, 384-448 KB <- 0-64 KB
+    map_req m[3] = {{&physical, 0x10000, 0, 0x30000, 0, 0}, {&physical, 0x80000, 0x30000, 0x20000, 0, 0}, {&physical, 0, 0x60000, 0x10000, 0, 0}};
+    EXPECT("sparse gather: mapped", 1, P(nvnMemoryPoolMapVirtual)(&vp, 3, (const NVNmappingRequest *)m));
+    EXPECT("sparse gather: a page table", 1, nvn_sparse_pool(&vp));
+    uint64_t base = (uint64_t)P(nvnMemoryPoolGetBufferAddress)(&vp), a = base + 0x123, n = 0x70000 - 0x123 - 5;
+    uint8_t *want = malloc(n), *got = malloc(n);
+    for (uint64_t i = 0; i < n; i++) { uint64_t v = 0x123 + i; want[i] = v < 0x30000 ? mem[0x10000 + v] : v < 0x50000 ? mem[0x80000 + v - 0x30000] : v < 0x60000 ? 0 : mem[v - 0x60000]; }
+    for (int pass = 0; pass < 2; pass++) {   // streamed where the CPU can, then memcpy only
+        dm_copy_big_force(pass ? 0 : 1); memset(got, 0xEE, n); char line[512]; dm_copy_big_text(line, sizeof line);
+        EXPECT("sparse gather: missed bytes = the unmapped page", 0x10000, nvn_sparse_copy(&vp, got, a, n));
+        EXPECT("sparse gather: bytes", 0, memcmp(got, want, n));
+        EXPECT("sparse gather: two runs of 64 KB or more through dm_copy_big", 1, dm_copy_big_text(line, sizeof line) && strstr(line, "sparse gathers 2, ") != NULL);
+    }
+    dm_copy_big_force(-1);
+    free(want); free(got); P(nvnMemoryPoolFinalize)(&vp); P(nvnMemoryPoolFinalize)(&physical); munmap(mem, psize);
+}
+
+// cap_rec_fields walks with a spy (DM_NVN_NQ_BULK's plain op check): whether the walk named an object the queue snapshots
+static int g_spy_obj;
+static int spy_addr(void *ctx, uint64_t *f, uint64_t len, int w) { (void)ctx; (void)f; (void)len; (void)w; return 1; }
+static int spy_objf(void *ctx, int kind, uint64_t *f, uint8_t *payload, uint32_t size) { (void)ctx; (void)f; (void)payload; (void)size; if (kind == CAP_K_PROG || kind == CAP_K_TEX) g_spy_obj = 1; return 1; }
+static const cap_ops spy_ops = {spy_addr, spy_objf};
 int main(void) {
+    // An empty DM_NVN_TSV (set but empty, as an `env NAME=` line or iOS's env.txt can leave it) must count as off: no
+    // counting trampolines. nvn_counting caches its answer at the first call, so read it in a child forked before this
+    // process's first address lookup; this process's own first call must still see DM_NVN_COUNT=1 for the checks below.
+    { pid_t p = fork();
+      if (!p) { unsetenv("DM_NVN_COUNT"); setenv("DM_NVN_TSV", "", 1); _exit(nvn_counting() == 0 ? 0 : 1); }
+      int st = -1; if (p > 0) waitpid(p, &st, 0);
+      EXPECT("empty DM_NVN_TSV: call counts off", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1); }
     setenv("DM_NVN_COUNT", "1", 1);
     setenv("DM_REPLAY_RT", "1", 1);   // the thread policy lines below name the replay threads (rtw_states)
     setenv("DM_FRAME_WG", "0", 1);   // the frame workgroup off whatever the profile says: t_nvn_framewg checks it on
@@ -194,6 +415,46 @@ int main(void) {
             EXPECT("a failed key was not cached as zero", 0, memcmp(key, expected, sizeof key));
         }
     }
+    {   // Shader bytes the CPU cannot read are not keyed (keys_hash; ported from S2Arm 2ec0fcea, aad3c740): no fault, no key, the stage reported missing
+        size_t pg = (size_t)getpagesize();
+        uint8_t *m = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (m == MAP_FAILED) abort();
+        uint8_t *ctl = m, *code = m + pg; uint32_t ncode = 64; memset(ctl, 0, 0x880); memcpy(ctl + 0x704, &ncode, 4); memset(code, 0x3c, 64);
+        uint8_t key[8], good[8];
+        prog_t p = {.nstage = 1}; p.sd[0].control = ctl; p.sd[0].data = (uint64_t)(uintptr_t)code;
+        EXPECT("readable control and code: keyed", 1, prog_key(&p, 0, good));
+        p.sd[0].data = 0x100;   // a finalized buffer's address 0 plus 0x100
+        EXPECT("a code area at 0x100: no key, no fault", 0, prog_key(&p, 0, key));
+        p.sd[0].data = (uint64_t)(uintptr_t)(m + 2 * pg); mprotect(m + 2 * pg, pg, PROT_NONE);
+        EXPECT("a code area on a page without access: no key, no fault", 0, prog_key(&p, 0, key));
+        p.sd[0].data = (uint64_t)(uintptr_t)code; mprotect(ctl, pg, PROT_NONE);
+        EXPECT("a control section without access: no key, no fault", 0, prog_key(&p, 0, key));
+        mprotect(ctl, pg, PROT_READ | PROT_WRITE);
+        EXPECT("readable again: the same key", 1, prog_key(&p, 0, key) && !memcmp(key, good, 8));
+        munmap(m, 3 * pg);
+    }
+    {   // Finalize and flushes of objects never initialized, or finalized twice (ported from S2Arm 120d56ff, 81f4a9b8): nothing read through their fields, no fault
+        NVNbuffer buf; NVNmemoryPool pool; memset(&buf, 0xa5, sizeof buf); memset(&pool, 0xa5, sizeof pool);
+        h_nvnBufferFlushMappedRange(&buf, 0, 64); h_nvnMemoryPoolFlushMappedRange(&pool, 0, 64);
+        h_nvnMemoryPoolFinalize(&pool); h_nvnMemoryPoolFinalize(&pool);
+        EXPECT("flushes and Finalize of uninitialized objects: no fault", 1, 1);
+        uint8_t *mem = aligned_alloc(4096, 65536); memset(mem, 0, 65536);
+        NVNmemoryPoolBuilder pb; h_nvnMemoryPoolBuilderSetDefaults(&pb); h_nvnMemoryPoolBuilderSetDevice(&pb, &dev);
+        h_nvnMemoryPoolBuilderSetStorage(&pb, mem, 65536); h_nvnMemoryPoolBuilderSetFlags(&pb, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        EXPECT("a pool initializes", 1, h_nvnMemoryPoolInitialize(&pool, &pb));
+        h_nvnMemoryPoolFinalize(&pool);
+        EXPECT("finalized: its magic is gone", 0, ((pool_t *)&pool)->magic);
+        h_nvnMemoryPoolFinalize(&pool); h_nvnMemoryPoolFlushMappedRange(&pool, 0, 64);
+        EXPECT("a second Finalize and a flush after it: no fault", 1, 1);
+        free(mem);
+    }
+    {   // A null pool asked for its flags, size, address or mapping (ported from S2Arm 05b91f86c): 0 / NULL, nothing read; a buffer in a null pool is refused
+        EXPECT("null pool: flags 0", 0, (int)h_nvnMemoryPoolGetFlags(NULL));
+        EXPECT("null pool: size 0", 0, (int)h_nvnMemoryPoolGetSize(NULL));
+        EXPECT("null pool: buffer address 0", 1, h_nvnMemoryPoolGetBufferAddress(NULL) == 0);
+        EXPECT("null pool: no mapping", 1, h_nvnMemoryPoolMap(NULL) == NULL);
+        NVNbufferBuilder bb; h_nvnBufferBuilderSetDefaults(&bb); h_nvnBufferBuilderSetDevice(&bb, &dev); h_nvnBufferBuilderSetStorage(&bb, NULL, 0, 0x170);
+        NVNbuffer nb; EXPECT("null pool: BufferInitialize refuses", 0, h_nvnBufferInitialize(&nb, &bb));
+    }
     // Engine-native limiters have no FPS state page. Their launcher cap must
     // still pace presents and select the display-link rate in display mode.
     { win_t w={.interval=1};nvn_present_config(60,1);dm_fps_state=NULL;
@@ -228,6 +489,23 @@ int main(void) {
       EXPECT("stub state takes precedence over env",60,fps_present_cap());
       *(uint32_t *)(state+4)=1;
       EXPECT("the state page's movie flag is the host's copy, not read for the cap",60,fps_present_cap());
+      *(uint32_t *)(state+4)=0;
+      // a page in ticks of 1/120 s (+0x38 120, a FRAME_STEP_120 stub; headless: no window): 40 fps is 3 ticks, 25 ms; 60 and 30 are 2 and 4 ticks (upstream 5fc927d5e)
+      uint32_t unit=120;memcpy(state+FSTEP_UNIT_OFF,&unit,4);nvn_present_config(120,0);w.interval=1;
+      cap=40;memcpy(state,&cap,4);
+      EXPECT("ticks 40: present cap",40,fps_present_cap());
+      EXPECT("ticks 40: three ticks a frame",3,present_itv(&w));
+      EXPECT("ticks 40: period ns",25000000,present_period(&w));
+      EXPECT("ticks 40: display-link target",40,nvn_game_fps());
+      EXPECT("ticks 40: graphics layer's target (statistics, link)",40,mtl_fps_target());
+      cap=60;memcpy(state,&cap,4);
+      EXPECT("ticks 60: two ticks a frame",2,present_itv(&w));
+      EXPECT("ticks 60: period ns",16666666,present_period(&w));
+      EXPECT("ticks 60: graphics layer's target",60,mtl_fps_target());
+      cap=30;memcpy(state,&cap,4);
+      EXPECT("ticks 30: four ticks a frame",4,present_itv(&w));
+      EXPECT("ticks 30: graphics layer's target",30,mtl_fps_target());
+      unit=0;memcpy(state+FSTEP_UNIT_OFF,&unit,4);
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
     }
     // No frame step page and no engine limiter the host writes (a main the profile's
@@ -281,6 +559,16 @@ int main(void) {
     P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x30, &v); EXPECT("newest GPU code minor", 16, v);
     P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x2F, &v); EXPECT("oldest GPU code major", 1, v);
     P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x31, &v); EXPECT("oldest GPU code minor", 5, v);
+    // The X1 driver's own constants past the measured table (SDK 19.3's sdk): Frostpunk sizes a 32-slot binding table per stage to min(separate textures, separate samplers) and clears that
+    // many slots every frame, so 4096 samplers ran it past its end; the rest answered 0 with a red line before
+    P(nvnDeviceGetInteger)(&dev, NVN_DEVICE_INFO_SEPARATE_TEXTURE_BINDINGS_PER_STAGE, &v); EXPECT("separate texture bindings per stage (128 measured on X1)", 128, v);
+    P(nvnDeviceGetInteger)(&dev, NVN_DEVICE_INFO_SEPARATE_SAMPLER_BINDINGS_PER_STAGE, &v); EXPECT("separate sampler bindings per stage (32, the driver's)", 32, v);
+    P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x60, &v); EXPECT("X1 item 0x60 (65535, the driver's)", 65535, v);
+    P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x67, &v); EXPECT("X1 item 0x67, shader code alignment (256)", 256, v);
+    P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x68, &v); EXPECT("X1 item 0x68 (16383, the driver's last)", 16383, v);
+    P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x62, &v); EXPECT("X1 item 0x62 (32: the driver's table, the device's value read at init)", 32, v);
+    v = -1; P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x69, &v); EXPECT("X1 items past 0x68 answer 0", 0, v);
+    native_defaults(); builder_queries(); pool_access(); sparse_gather();
     // The Switch 2 table (NVN2's own constants: the newest seen, SDK 21.4.4's, as an older sdk's own switch answers its older versions through dm_sdk_nvn2_item): its GPU code range and Ampere's limits, the host's 16 vertex slots, and the run-time items
     EXPECT("NVN2: API 231.39", 231 * 100 + 39, g_devinfo2[0] * 100 + g_devinfo2[1]);
     EXPECT("NVN2: GPU code 201.0 to 201.20", 1, g_devinfo2[0x2E] == 201 && g_devinfo2[0x30] == 20 && g_devinfo2[0x2F] == 201 && g_devinfo2[0x31] == 0);
@@ -288,6 +576,35 @@ int main(void) {
     EXPECT("NVN2: the host's 16 vertex bindings, not Ampere's 32, and its 32 attributes", 1, g_devinfo2[0x06] == 16 && g_devinfo2[0x0E] == 32);
     EXPECT("NVN2: the memory pool page size is read at run time", DEVINFO_RT, g_devinfo2[NVN_DEVICE_INFO_MEMORY_POOL_PAGE_SIZE]);
     EXPECT("NVN2: items up to 0xA9", 0xAA, (int)(sizeof g_devinfo2 / sizeof *g_devinfo2));
+
+    {   // upstream #872: renderer setup reads its builder back through the exported NVN ABI.
+        NVNsamplerBuilder builders[2] = {0};
+        for (int i = 0; i < 2; i++) P(nvnSamplerBuilderSetDefaults)(&builders[i]);
+        const float border[4] = {-0.25f, 0.5f, 0.75f, 1.f};
+        P(nvnSamplerBuilderSetLodBias)(&builders[0], -2.25f);
+        P(nvnSamplerBuilderSetCompare)(&builders[0], NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE, NVN_COMPARE_FUNC_GEQUAL);
+        P(nvnSamplerBuilderSetBorderColor)(&builders[0], border);
+        P(nvnSamplerBuilderSetMaxAnisotropy)(&builders[0], 8.f);
+        P(nvnSamplerBuilderSetReductionFilter)(&builders[0], NVN_SAMPLER_REDUCTION_MAX);
+        // Query a changed builder, an independent default builder, then the changed one after SetDefaults. Expected values do not read host state.
+        for (int i = 0; i < 3; i++) {
+            if (i == 2) P(nvnSamplerBuilderSetDefaults)(&builders[0]);
+            const NVNsamplerBuilder *b = &builders[i == 1];
+            NVNcompareMode mode = NVN_COMPARE_MODE_LARGE;
+            NVNcompareFunc func = NVN_COMPARE_FUNC_LARGE;
+            float color[6] = {13.f, 17.f, 19.f, 23.f, 29.f, 31.f};
+            const float want[6] = {13.f, i ? 0.f : -0.25f, i ? 0.f : 0.5f, i ? 0.f : 0.75f, i ? 0.f : 1.f, 31.f};
+            EXPECT("builder LOD bias returned in float register", 1, P(nvnSamplerBuilderGetLodBias)(b) == (i ? 0.f : -2.25f));
+            P(nvnSamplerBuilderGetCompare)(b, &mode, &func);
+            EXPECT("builder compare mode written to caller", i ? NVN_COMPARE_MODE_NONE : NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE, mode);
+            EXPECT("builder compare function written to caller", i ? NVN_COMPARE_FUNC_LESS : NVN_COMPARE_FUNC_GEQUAL, func);
+            P(nvnSamplerBuilderGetBorderColor)(b, color + 1);
+            int equal = 1; for (int j = 0; j < 6; j++) if (color[j] != want[j]) equal = 0;
+            EXPECT("builder border writes exactly four floats", 1, equal);
+            EXPECT("builder anisotropy returned in float register", 1, P(nvnSamplerBuilderGetMaxAnisotropy)(b) == (i ? 1.f : 8.f));
+            EXPECT("builder reduction returned as enum", i ? NVN_SAMPLER_REDUCTION_AVERAGE : NVN_SAMPLER_REDUCTION_MAX, P(nvnSamplerBuilderGetReductionFilter)(b));
+        }
+    }
 
     NVNsamplerBuilder sb; NVNsampler sampler;
     P(nvnSamplerBuilderSetDefaults)(&sb);
@@ -459,6 +776,22 @@ int main(void) {
         P(nvnMemoryPoolBuilderSetStorage)(&pb, poolmem, sizeof poolmem);
     }
 
+    // Buffer flushes name a subrange relative to the buffer, not to its memory pool.
+    {
+        NVNbufferBuilder bb = {0}; NVNbuffer buffer = {0};
+        P(nvnBufferBuilderSetDevice)(&bb, &dev); P(nvnBufferBuilderSetDefaults)(&bb);
+        P(nvnBufferBuilderSetStorage)(&bb, &pool, 0x4000, 0x400);
+        EXPECT("flush buffer initializes", 1, P(nvnBufferInitialize)(&buffer, &bb));
+        P(nvnBufferFlushMappedRange)(&buffer, 0x80, 0x40);
+        EXPECT("buffer flush includes both offsets", 1, nvn_flushed(poolmem + 0x4080, 0x40));
+        EXPECT("buffer flush excludes preceding byte", 0, nvn_flushed(poolmem + 0x407f, 1));
+        EXPECT("buffer flush excludes following byte", 0, nvn_flushed(poolmem + 0x40c0, 1));
+        EXPECT("buffer flush excludes unadjusted offset", 0, nvn_flushed(poolmem + 0x80, 0x40));
+        P(nvnBufferFlushMappedRange)(&buffer, 0x200, 0);
+        EXPECT("zero-length buffer flush adds no span", 0, nvn_flushed(poolmem + 0x4200, 1));
+        P(nvnBufferFinalize)(&buffer); fl_drop(poolmem, sizeof poolmem);
+    }
+
     // 5. Command buffer: record uniform updates / events / counters / buffer copies / nested calls, with memory in 256 B segments to force multi-segment linking
     NVNcommandBuffer cb; P(nvnCommandBufferInitialize)(&cb, &dev);
     NVNmemoryPoolBuilder cpb; P(nvnMemoryPoolBuilderSetDefaults)(&cpb); P(nvnMemoryPoolBuilderSetStorage)(&cpb, g_cmdmem, sizeof g_cmdmem);
@@ -482,6 +815,11 @@ int main(void) {
     P(nvnCommandBufferSignalEvent)(&cb, &ev, NVN_EVENT_SIGNAL_MODE_WRITE, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 7);
     P(nvnCommandBufferSignalEvent)(&cb, &ev, NVN_EVENT_SIGNAL_MODE_ADD, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 5);
     P(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_TIMESTAMP, (NVNbufferAddress)cnt);
+    {   // Discards record nothing (keeping the content is what a discard allows) and are counted for the residency set line's attachment part
+        uint64_t c0 = g_discard_color, d0 = g_discard_ds;
+        P(nvnCommandBufferDiscardColor)(&cb, 0); P(nvnCommandBufferDiscardColor)(&cb, 3); P(nvnCommandBufferDiscardDepthStencil)(&cb);
+        EXPECT("discards counted: colour", 2, g_discard_color - c0); EXPECT("  depth / stencil", 1, g_discard_ds - d0); EXPECT("  the colour targets named", 0x9, g_discard_cmask & 0x9);
+    }
     NVNcommandHandle h1 = P(nvnCommandBufferEndRecording)(&cb);
     EXPECT("not recording after EndRecording", 0, P(nvnCommandBufferIsRecording)(&cb));
     P(nvnCommandBufferBeginRecording)(&cb);
@@ -785,6 +1123,133 @@ int main(void) {
         EXPECT("lists checked", 126, lists);
         P(nvnCommandBufferFinalize)(&c3); P(nvnMemoryPoolFinalize)(&mp);
     }
+    // Small real grants are guest memory too (Borderlands 3's UE callback gives 40/56 bytes). Keep an overflow's guest origin, but a regrant alone must keep its live list.
+    {
+        static uint8_t m[8192] __attribute__((aligned(4096))); NVNmemoryPoolBuilder mb; NVNmemoryPool mp; NVNcommandBuffer tiny, other;
+        P(nvnMemoryPoolBuilderSetDefaults)(&mb); P(nvnMemoryPoolBuilderSetStorage)(&mb, m, sizeof m); P(nvnMemoryPoolInitialize)(&mp, &mb);
+        P(nvnCommandBufferInitialize)(&tiny, &dev); P(nvnCommandBufferInitialize)(&other, &dev);
+        const size_t grants[] = {8, 40, 56};
+        for (size_t k = 0; k < sizeof grants / sizeof grants[0]; k++) {
+            size_t n = grants[k];
+            P(nvnCommandBufferAddCommandMemory)(&tiny, &mp, 0, n);
+            EXPECT("small grant uses the guest pool", (uintptr_t)m, (uintptr_t)CB(&tiny)->cur);
+            P(nvnCommandBufferBeginRecording)(&tiny); P(nvnCommandBufferBarrier)(&tiny, 1);
+            NVNcommandHandle h = P(nvnCommandBufferEndRecording)(&tiny);
+            EXPECT("8-byte barrier fits a small guest grant", 1, one_piece(h, m, 8));
+            EXPECT("small grant size is what the game added", n, P(nvnCommandBufferGetCommandMemorySize)(&tiny));
+            EXPECT("small guest grant counts the record only", 8, P(nvnCommandBufferGetCommandMemoryUsed)(&tiny));
+            EXPECT("small guest grant reports its remaining bytes", n - 8, P(nvnCommandBufferGetCommandMemoryFree)(&tiny));
+        }
+        for (size_t k = 1; k < sizeof grants / sizeof grants[0]; k++) for (int lead = 0; lead < 2; lead++) {
+            size_t n = grants[k];
+            P(nvnCommandBufferAddCommandMemory)(&tiny, &mp, 0, n);
+            NVNcommandHandle h = rec_vp_binds(&tiny, lead, 0);
+            int segment = -1;
+            for (int i = 0; i < g_nhostseg; i++) if (g_hostseg[i].busy && g_hostseg[i].rec_id == CB(&tiny)->rec_id) segment = i;
+            EXPECT("small-grant overflow retains its guest origin", 1, segment >= 0 && g_hostseg[segment].org_lo == (uintptr_t)m &&
+                   g_hostseg[segment].org_hi > (uintptr_t)m && g_hostseg[segment].org_hi <= (uintptr_t)(m + n));
+            P(nvnCommandBufferAddCommandMemory)(&tiny, &mp, 0, n);
+            EXPECT("regrant alone keeps small-grant overflow live", 1, segment >= 0 && g_hostseg[segment].busy);
+            P(nvnCommandBufferBeginRecording)(&tiny); P(nvnCommandBufferEndRecording)(&tiny);
+            EXPECT("empty recording keeps small-grant overflow live", 1, segment >= 0 && g_hostseg[segment].busy);
+            P(nvnCommandBufferAddCommandMemory)(&other, &mp, 4096, n); rec_vp_binds(&other, 0, 0xdead);
+            EXPECT("small-grant list survives another buffer's overflow", VP_NB, vp_binds_ok(h, 0));
+            P(nvnCommandBufferBeginRecording)(&tiny); P(nvnCommandBufferBarrier)(&tiny, 1); P(nvnCommandBufferEndRecording)(&tiny);
+            EXPECT("writing over the small grant reclaims its overflow", 0, segment >= 0 ? g_hostseg[segment].busy : -1);
+            int nseg = g_nhostseg, good = 1;
+            for (int frame = 0; frame < 16; frame++) {
+                P(nvnCommandBufferAddCommandMemory)(&tiny, &mp, 0, n);
+                h = rec_vp_binds(&tiny, lead, (uint64_t)frame << 32);
+                good &= vp_binds_ok(h, (uint64_t)frame << 32) == VP_NB;
+            }
+            EXPECT("reused small grants replay each recording whole", 1, good);
+            EXPECT("reused small grants need no additional host segments", nseg, g_nhostseg);
+            // Retire the final lists by writing their guest bytes, before reusing this fixture's pool.
+            P(nvnCommandBufferAddCommandMemory)(&tiny, &mp, 0, n);
+            P(nvnCommandBufferBeginRecording)(&tiny); P(nvnCommandBufferBarrier)(&tiny, 1); P(nvnCommandBufferEndRecording)(&tiny);
+            P(nvnCommandBufferAddCommandMemory)(&other, &mp, 4096, n);
+            P(nvnCommandBufferBeginRecording)(&other); P(nvnCommandBufferBarrier)(&other, 1); P(nvnCommandBufferEndRecording)(&other);
+        }
+        P(nvnCommandBufferFinalize)(&tiny); P(nvnCommandBufferFinalize)(&other); P(nvnMemoryPoolFinalize)(&mp);
+    }
+    // 5b''. A grant is not a write. Slot A (at 512) overflows its 64 bytes into a host-lent segment; slot B before it is then re-recorded with a grant of 512 bytes that
+    //       reaches over A's bytes but writes only one record (max(S, 512), as above). A is still live: another buffer's overflow must not be handed A's segment
+    {
+        static uint8_t m[8192] __attribute__((aligned(4096))); NVNmemoryPoolBuilder mb; NVNmemoryPool mp; NVNcommandBuffer ca, cb, cx;
+        P(nvnMemoryPoolBuilderSetDefaults)(&mb); P(nvnMemoryPoolBuilderSetStorage)(&mb, m, sizeof m); P(nvnMemoryPoolInitialize)(&mp, &mb);
+        P(nvnCommandBufferInitialize)(&ca, &dev); P(nvnCommandBufferInitialize)(&cb, &dev); P(nvnCommandBufferInitialize)(&cx, &dev);   // no callbacks: an overflow goes to a host segment
+        enum { NB = 40 };
+        P(nvnCommandBufferAddCommandMemory)(&ca, &mp, 512, 64); P(nvnCommandBufferBeginRecording)(&ca);
+        for (int i = 0; i < NB; i++) P(nvnCommandBufferBindUniformBuffer)(&ca, NVN_SHADER_STAGE_FRAGMENT, i & 15, UINT64_C(0x10000) * (uint64_t)(i + 1), 0x100);
+        NVNcommandHandle ha = P(nvnCommandBufferEndRecording)(&ca);
+        P(nvnCommandBufferAddCommandMemory)(&cb, &mp, 0, 1024); P(nvnCommandBufferBeginRecording)(&cb);   // B's grant covers A's slot; B writes 24 bytes at 0
+        P(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_VERTEX, 1, 0x7770000, 0x100); P(nvnCommandBufferEndRecording)(&cb);
+        P(nvnCommandBufferAddCommandMemory)(&cx, &mp, 4096, 64); P(nvnCommandBufferBeginRecording)(&cx);   // another overflow, which takes a free segment of the same size
+        for (int i = 0; i < NB; i++) P(nvnCommandBufferBindUniformBuffer)(&cx, NVN_SHADER_STAGE_COMPUTE, 0, 0xdead0000, 0x40);
+        P(nvnCommandBufferEndRecording)(&cx);
+        int good = 0; size_t ln; uint8_t *L = nvn_rec_linear(ha, &ln);
+        for (const uint8_t *p = L; p < L + ln; ) {
+            op_hdr h; memcpy(&h, p, sizeof h); if (!h.size) break;
+            if (h.op == OP_BIND_UBO || h.op == OP_BIND_UBO_SMALL) {
+                p_bind_buf tmp; const p_bind_buf *b = bind_buf_rec(h.op, p + 8, &tmp);
+                if (b->stage == NVN_SHADER_STAGE_FRAGMENT && b->index == (good & 15) && b->addr == UINT64_C(0x10000) * (uint64_t)(good + 1) && b->size == 0x100) good++;
+                else break;
+            }
+            p += h.size;
+        }
+        free(L);
+        EXPECT("live list keeps its lent segment after a wider grant", NB, good);
+        // A recorded again in place: its old records are overwritten, so its segment is free, and the next overflow of that size takes it instead of a new one
+        uint8_t *a_seg = NULL; pthread_mutex_lock(&g_hostseg_mu);
+        for (int i = 0; i < g_nhostseg; i++) if (g_hostseg[i].busy && g_hostseg[i].org_lo == (uintptr_t)(m + 512)) a_seg = g_hostseg[i].mem;
+        pthread_mutex_unlock(&g_hostseg_mu);
+        EXPECT("the lent segment is A's", 1, a_seg != NULL);
+        P(nvnCommandBufferAddCommandMemory)(&ca, &mp, 512, 64); P(nvnCommandBufferBeginRecording)(&ca);
+        P(nvnCommandBufferBindUniformBuffer)(&ca, NVN_SHADER_STAGE_FRAGMENT, 0, 0x5550000, 0x100); P(nvnCommandBufferEndRecording)(&ca);
+        int a_busy = 1, nseg = g_nhostseg; pthread_mutex_lock(&g_hostseg_mu);
+        for (int i = 0; i < g_nhostseg; i++) if (g_hostseg[i].mem == a_seg) a_busy = g_hostseg[i].busy;
+        pthread_mutex_unlock(&g_hostseg_mu);
+        EXPECT("re-recording A in place frees its segment", 0, a_busy);
+        P(nvnCommandBufferAddCommandMemory)(&cx, &mp, 4096, 64); P(nvnCommandBufferBeginRecording)(&cx);
+        for (int i = 0; i < NB; i++) P(nvnCommandBufferBindUniformBuffer)(&cx, NVN_SHADER_STAGE_COMPUTE, 0, 0xdead0000, 0x40);
+        P(nvnCommandBufferEndRecording)(&cx);
+        EXPECT("the next overflow reuses it: no new segment", nseg, g_nhostseg);
+        P(nvnCommandBufferFinalize)(&ca); P(nvnCommandBufferFinalize)(&cb); P(nvnCommandBufferFinalize)(&cx); P(nvnMemoryPoolFinalize)(&mp);
+    }
+    // 5b''''. A record that does not fit claims its position (Pokémon Legends: Z-A, Legends: Arceus and Violet: 1 KB blocks, a 1,400-byte SET_RT first). Each frame a buffer is given the
+    //        same block, and its first record takes two callback blocks and then a lent segment, writing nothing in the game's memory; the next frame's attempt in the same
+    //        blocks shows the last list dead, so its segment is taken again instead of a new one
+    {
+        static uint8_t m[8192] __attribute__((aligned(4096))); NVNmemoryPoolBuilder mb; NVNmemoryPool mp; NVNcommandBuffer ca, cb, cx, cv;
+        P(nvnMemoryPoolBuilderSetDefaults)(&mb); P(nvnMemoryPoolBuilderSetStorage)(&mb, m, sizeof m); P(nvnMemoryPoolInitialize)(&mp, &mb);
+        P(nvnMemoryPoolBuilderSetStorage)(&mb, g_blkmem, sizeof g_blkmem); P(nvnMemoryPoolInitialize)(&g_blkpool, &mb);
+        P(nvnCommandBufferInitialize)(&ca, &dev); P(nvnCommandBufferSetMemoryCallback)(&ca, blk_cb); P(nvnCommandBufferSetMemoryCallbackData)(&ca, NULL);
+        P(nvnCommandBufferInitialize)(&cb, &dev); P(nvnCommandBufferInitialize)(&cx, &dev); P(nvnCommandBufferInitialize)(&cv, &dev);   // no callbacks: an overflow goes to a host segment at once
+        int nseg = -1, good = 1;
+        for (int frame = 0; frame < 100; frame++) {
+            g_blkoff = 64; P(nvnCommandBufferAddCommandMemory)(&ca, &g_blkpool, 0, 64);
+            NVNcommandHandle h = rec_vp_binds(&ca, 0, (uint64_t)frame << 32);
+            good &= vp_binds_ok(h, (uint64_t)frame << 32) == VP_NB;
+            if (frame == 0) nseg = g_nhostseg;
+        }
+        EXPECT("an overflow before the first record: each frame's list replays whole", 1, good);
+        EXPECT("the next attempt in the same block takes its segment again: no new one", nseg, g_nhostseg);
+        // The two ways a live list lost its segment. A: its first record overflowed its 64-byte grant at 2048, so nothing is written there. B, the slot before, is granted
+        // [1536, 2560) (max(S, 512)) and writes one record at 1536: a grant is no write. Then another overflow, which takes a free segment of that size
+        P(nvnCommandBufferAddCommandMemory)(&cv, &mp, 2048, 64); NVNcommandHandle ha = rec_vp_binds(&cv, 0, 0);
+        P(nvnCommandBufferAddCommandMemory)(&cb, &mp, 1536, 1024); P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_VERTEX, 1, 0x7770000, 0x100); P(nvnCommandBufferEndRecording)(&cb);
+        P(nvnCommandBufferAddCommandMemory)(&cx, &mp, 6144, 64); rec_vp_binds(&cx, 0, 0xdead);
+        EXPECT("a wider grant over an overflowed list's byte keeps its segment", VP_NB, vp_binds_ok(ha, 0));
+        // C wrote a record at 1024 and ran short in the callback blocks at 4096; D re-records 2048, between the two but none of C's
+        P(nvnCommandBufferAddCommandMemory)(&ca, &g_blkpool, 1024, 64); g_blkoff = 4096; NVNcommandHandle hc = rec_vp_binds(&ca, 1, 0);
+        P(nvnCommandBufferAddCommandMemory)(&cb, &g_blkpool, 2048, 64); P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_VERTEX, 1, 0x7770000, 0x100); P(nvnCommandBufferEndRecording)(&cb);
+        P(nvnCommandBufferAddCommandMemory)(&cx, &mp, 7168, 64); rec_vp_binds(&cx, 0, 0xdead);
+        EXPECT("a write between a list's first block and its callback block keeps its segment", VP_NB, vp_binds_ok(hc, 0));
+        P(nvnCommandBufferFinalize)(&ca); P(nvnCommandBufferFinalize)(&cb); P(nvnCommandBufferFinalize)(&cx); P(nvnCommandBufferFinalize)(&cv);
+        P(nvnMemoryPoolFinalize)(&mp); P(nvnMemoryPoolFinalize)(&g_blkpool);
+    }
     // 5b'''. Calls and copies (NVN): CallCommands copies the called list's pieces into the caller's list, as the driver copies a command set's GPU FIFO entries, so the called
     //        recording's control memory may be given out again once the call is recorded (Donkey Kong Bananza resets its control arena twice per command arena: when a call
     //        pointed at the called list, the caller replayed whatever the next recordings wrote there); CopyCommands copies the records, so its command memory may go too
@@ -838,6 +1303,29 @@ int main(void) {
         EXPECT("control used: the entries in the last block", 1, P(nvnCommandBufferGetControlMemoryUsed)(&cl) > 0 && P(nvnCommandBufferGetControlMemoryUsed)(&cl) <= 32);
         memset(dst, 0, DSTN); P(nvnQueueSubmitCommands)(&q, 1, &hl); P(nvnQueueFinish)(&q);
         EXPECT("the linked list replays", 1, !memcmp(dst, d1, 16) && !memcmp(dst + 16, d2, 16) && !memcmp(dst + 32, d2, 16));
+        // A called recording recorded over before the caller is submitted (Advance Wars 1+2's rendering plugin re-adds its block for each event): the piece runs what its
+        // command memory holds then, as the GPU runs a command set's bytes. A record that does not fit in the piece ends it; records that fit run
+        {
+            static uint8_t d3[48]; memset(d3, 0x33, sizeof d3);
+            #define CALLEE_AT0(sz, data) do { P(nvnCommandBufferAddCommandMemory)(&ca, &mp, 0, 1024); P(nvnCommandBufferAddControlMemory)(&ca, ctl_a, sizeof ctl_a); \
+                P(nvnCommandBufferBeginRecording)(&ca); P(nvnCommandBufferUpdateUniformBuffer)(&ca, (uintptr_t)dst, DSTN, 0, (sz), (data)); hc = P(nvnCommandBufferEndRecording)(&ca); } while (0)
+            #define CALLER() do { P(nvnCommandBufferAddCommandMemory)(&cc, &mp, 1024, 1024); P(nvnCommandBufferAddControlMemory)(&cc, ctl_b, sizeof ctl_b); \
+                P(nvnCommandBufferBeginRecording)(&cc); P(nvnCommandBufferCallCommands)(&cc, 1, &hc); P(nvnCommandBufferUpdateUniformBuffer)(&cc, (uintptr_t)dst, DSTN, 48, 16, d2); \
+                hcall = P(nvnCommandBufferEndRecording)(&cc); } while (0)
+            CALLEE_AT0(16, d1); CALLER();
+            CALLEE_AT0(sizeof d3, d3);   // a longer record over the called piece's head
+            size_t ln; free(nvn_rec_linear(hcall, &ln));
+            EXPECT("recorded over by a longer record: the linear copy holds the caller's own record", rec_sz + 8, ln);
+            memset(dst, 0, DSTN); P(nvnQueueSubmitCommands)(&q, 1, &hcall); P(nvnQueueFinish)(&q);
+            static const uint8_t zero[48];
+            EXPECT("recorded over by a longer record: the piece is skipped, the caller's own record runs", 1, !memcmp(dst, zero, 48) && !memcmp(dst + 48, d2, 16));
+            CALLEE_AT0(16, d1); CALLER();
+            CALLEE_AT0(16, d3);   // a record of the same size: it fits, and runs as the GPU would run those bytes
+            memset(dst, 0, DSTN); P(nvnQueueSubmitCommands)(&q, 1, &hcall); P(nvnQueueFinish)(&q);
+            EXPECT("recorded over by a record that fits: it runs", 1, !memcmp(dst, d3, 16) && !memcmp(dst + 48, d2, 16));
+            #undef CALLEE_AT0
+            #undef CALLER
+        }
         P(nvnCommandBufferFinalize)(&ca); P(nvnCommandBufferFinalize)(&cc); P(nvnCommandBufferFinalize)(&cl); P(nvnMemoryPoolFinalize)(&mp); P(nvnMemoryPoolFinalize)(&dp);
     }
     // 5b''''. Compact records (nvn_obj.h OPC_*): each call recorded both ways expands to exactly the canonical records, in no more command memory
@@ -909,6 +1397,33 @@ int main(void) {
         EQ(P(nvnCommandBufferBarrier)(CB_, 0x1f)); EQ(P(nvnCommandBufferBarrier)(CB_, 1 << 30));
         EQ(P(nvnCommandBufferSetPrimitiveRestart)(CB_, 1, -1)); EQ(P(nvnCommandBufferSetPrimitiveRestart)(CB_, 1, 0xffff)); EQ(P(nvnCommandBufferSetPrimitiveRestart)(CB_, 0, 0x7fffffff));
         EQ(P(nvnCommandBufferSetScissor)(CB_, 0, 0, 1920, 1080)); EQ(P(nvnCommandBufferSetScissor)(CB_, -4, 0, 70000, 8));
+        // NVN polygons (9; Metal has none) are recorded as triangle fans (6), both ways and through every draw call, and other primitives keep theirs
+        for (int k = 0; k < 2; k++) {
+            g_rec_compact = !k; P(nvnCommandBufferAddCommandMemory)(&ce, &mp, 0, sizeof m); P(nvnCommandBufferBeginRecording)(&ce);
+            P(nvnCommandBufferDrawArrays)(CB_, NVN_DRAW_PRIMITIVE_POLYGON, 0, 5);
+            P(nvnCommandBufferDrawArraysInstanced)(CB_, NVN_DRAW_PRIMITIVE_POLYGON, 0, 5, 1, 2);
+            P(nvnCommandBufferDrawArraysIndirect)(CB_, NVN_DRAW_PRIMITIVE_POLYGON, 0x30000);
+            P(nvnCommandBufferDrawElements)(CB_, NVN_DRAW_PRIMITIVE_POLYGON, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, 0x10000);
+            P(nvnCommandBufferDrawElementsIndirect)(CB_, NVN_DRAW_PRIMITIVE_POLYGON, NVN_INDEX_TYPE_UNSIGNED_SHORT, 0x10000, 0x20000);
+            P(nvnCommandBufferDrawTransformFeedback)(CB_, NVN_DRAW_PRIMITIVE_POLYGON, 0x40000);
+            P(nvnCommandBufferDrawArrays)(CB_, NVN_DRAW_PRIMITIVE_QUADS, 0, 4);
+            // quad strips (8; Metal has none) are recorded as triangle strips (5), the same coverage
+            P(nvnCommandBufferDrawArrays)(CB_, NVN_DRAW_PRIMITIVE_QUAD_STRIP, 0, 7);   // 7: the odd last vertex is dropped (GL draws 2 quads, the strip would draw 5 triangles)
+            P(nvnCommandBufferDrawElements)(CB_, NVN_DRAW_PRIMITIVE_QUAD_STRIP, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, 0x10000);
+            P(nvnCommandBufferDrawElementsIndirect)(CB_, NVN_DRAW_PRIMITIVE_QUAD_STRIP, NVN_INDEX_TYPE_UNSIGNED_SHORT, 0x10000, 0x20000);
+            size_t ln; uint8_t *l = nvn_rec_linear(P(nvnCommandBufferEndRecording)(&ce), &ln);
+            int fans = 0, quads = 0, strips = 0, other = 0, odd = 0;
+            for (size_t o = 0; o + 8 <= ln; ) { op_hdr hh; memcpy(&hh, l + o, 8); if (!hh.size) break;
+                if (hh.op == OP_DRAW || hh.op == OP_DRAW_IDX) { int32_t pr; memcpy(&pr, l + o + 8, 4); if (pr == 6) fans++; else if (pr == 7) quads++; else if (pr == 5) strips++; else other++;
+                    if (hh.op == OP_DRAW && pr == 5) { p_draw dd = {0}; memcpy(&dd, l + o + 8, MIN(sizeof dd, (size_t)hh.size - 8)); odd += dd.count != 6; } }
+                o += hh.size; }
+            free(l);
+            EXPECT(k ? "polygon draws recorded as fans (canonical)" : "polygon draws recorded as fans (compact)", 6, fans);
+            EXPECT(k ? "quads keep their primitive (canonical)" : "quads keep their primitive (compact)", 10, quads * 10 + other);
+            EXPECT(k ? "quad strips recorded as triangle strips (canonical)" : "quad strips recorded as triangle strips (compact)", 3, strips);
+            EXPECT(k ? "a quad strip's odd last vertex dropped (canonical)" : "a quad strip's odd last vertex dropped (compact)", 0, odd);
+        }
+        g_rec_compact = 1;
         // A range a stage's table does not hold records nothing, either way (SetViewports with first -1 wrote S.vp[-1] at replay; a first near INT_MAX overflowed first + n)
         size_t ln0; { P(nvnCommandBufferAddCommandMemory)(&ce, &mp, 0, sizeof m); P(nvnCommandBufferBeginRecording)(&ce); free(nvn_rec_linear(P(nvnCommandBufferEndRecording)(&ce), &ln0)); }
         #define NONE(...) do { for (int k = 0; k < 2; k++) { size_t ln; g_rec_compact = !k; P(nvnCommandBufferAddCommandMemory)(&ce, &mp, 0, sizeof m); P(nvnCommandBufferBeginRecording)(&ce); __VA_ARGS__; \
@@ -929,6 +1444,93 @@ int main(void) {
         EXPECT("compact records expand to the canonical ones, in no more bytes", 0, bad);
         EXPECT("compact records are smaller in most cases", 1, smaller >= 35);
         P(nvnCommandBufferFinalize)(&ce); P(nvnMemoryPoolFinalize)(&mp);
+    }
+    // 5c. DM_NVN_NQ_BULK (upstream 6ccaca8e2): every op nq_flatten copies whole names no object the queue snapshots and passes cap_rec_fields on any payload (NX 18's own op list);
+    //     a list of plain, compact and special records flattens to the same nodes, bytes and signals either way. DM_NVN_REC_FAST: a recording through small segments (host-lent
+    //     ones past the first) comes out the same records and memory used either way
+    {
+        int plain_bad = 0, nplain = 0;
+        #define NQ_PLAIN_CHECK(mask, bad) do { (bad) = 0; for (uint32_t op = 0; op < OP_COUNT_; op++) { if ((mask) >> op & 1) continue; \
+            for (int pat = 0; pat < 2; pat++) { static uint8_t pl[1024]; memset(pl, pat ? 0x01 : 0, sizeof pl); g_spy_obj = 0; \
+                int ok = cap_rec_fields(op, pl, sizeof pl + 8, &spy_ops, NULL); if (!ok || g_spy_obj) { (bad)++; if ((mask) == NQ_SPECIAL) printf("op %u is not plain (cap_rec_fields %d, snapshots an object %d)\n", op, ok, g_spy_obj); } } } } while (0)
+        NQ_PLAIN_CHECK(NQ_SPECIAL, plain_bad);
+        for (uint32_t op = 0; op < OP_COUNT_; op++) nplain += nq_plain_op(op);
+        EXPECT("NQ_BULK: every plain op names no queue-snapshotted object and is never refused by cap_rec_fields", 0, plain_bad);
+        EXPECT("NQ_BULK: most ops are plain", 1, nplain >= 40 && !nq_plain_op(OP_COUNT_) && !nq_plain_op(OPC_BASE));
+        int ctl_bad; NQ_PLAIN_CHECK(NQ_SPECIAL & ~(1ull << OP_BIND_PROGRAM) & ~(1ull << OP_SET_RT), ctl_bad);
+        EXPECT("NQ_BULK negative control: a mask without BIND_PROGRAM and SET_RT fails the walk", 1, ctl_bad >= 2);
+        #undef NQ_PLAIN_CHECK
+        static uint32_t ev_w[1024] __attribute__((aligned(4096)));
+        NVNmemoryPoolBuilder eb; NVNmemoryPool ep; P(nvnMemoryPoolBuilderSetDefaults)(&eb); P(nvnMemoryPoolBuilderSetStorage)(&eb, ev_w, sizeof ev_w); P(nvnMemoryPoolInitialize)(&ep, &eb);
+        NVNeventBuilder evb; NVNevent ev[2]; P(nvnEventBuilderSetDefaults)(&evb); P(nvnEventBuilderSetStorage)(&evb, &ep, 0); P(nvnEventInitialize)(&ev[0], &evb); P(nvnEventBuilderSetStorage)(&evb, &ep, 64); P(nvnEventInitialize)(&ev[1], &evb);
+        static uint8_t m[1 << 16] __attribute__((aligned(4096))); NVNmemoryPoolBuilder mb; NVNmemoryPool mp; NVNcommandBuffer ce;
+        P(nvnMemoryPoolBuilderSetDefaults)(&mb); P(nvnMemoryPoolBuilderSetStorage)(&mb, m, sizeof m); P(nvnMemoryPoolInitialize)(&mp, &mb);
+        P(nvnCommandBufferInitialize)(&ce, &dev);
+        NVNcolorState cs; P(nvnColorStateSetDefaults)(&cs); P(nvnColorStateSetBlendEnable)(&cs, 1, 1);
+        float bc[4] = {0.25f, 0.5f, 0.75f, 1};
+        NVNbufferRange vb3[3] = {{0x40000, 0x100}, {0x41000, 0x200}, {0x42000, UINT64_C(0x100000001)}};   // one too large for a compact record: a canonical BIND_VBUF
+        // the recording: runs of plain records, compact records, ops 58 / 59 (depth bounds, line width), signals (some a second signal of a word, which cuts the node), a canonical vertex bind
+        #define NQ_LIST(cb) do { for (int i = 0; i < 40; i++) { \
+                P(nvnCommandBufferSetScissor)(cb, i, 0, 1280, 720); P(nvnCommandBufferSetDepthBounds)(cb, 1, 0.1f, 0.9f); P(nvnCommandBufferSetLineWidth)(cb, 2.0f + i); P(nvnCommandBufferSetBlendColor)(cb, bc); \
+                P(nvnCommandBufferBindUniformBuffer)(cb, NVN_SHADER_STAGE_FRAGMENT, i & 7, 0x30000 + 0x100 * (uint64_t)i, 0x100); P(nvnCommandBufferBindColorState)(cb, &cs); \
+                if (i % 9 == 4) P(nvnCommandBufferSignalEvent)(cb, &ev[i & 1], NVN_EVENT_SIGNAL_MODE_WRITE, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, (uint32_t)i); \
+                if (i % 13 == 6) P(nvnCommandBufferBindVertexBuffers)(cb, 0, 3, vb3); \
+                P(nvnCommandBufferDrawElementsBaseVertex)(cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 12 + i, 0x10000, 3); P(nvnCommandBufferSetDepthClamp)(cb, i & 1); \
+                P(nvnCommandBufferClearBuffer)(cb, 0x50000, 16, (uint32_t)i); } } while (0)
+        P(nvnCommandBufferAddCommandMemory)(&ce, &mp, 0, sizeof m); P(nvnCommandBufferBeginRecording)(&ce); NQ_LIST(&ce);
+        NVNcommandHandle hm = P(nvnCommandBufferEndRecording)(&ce);
+        nq_job jb[2]; int saved_bulk = nq_bulk; uint64_t runs0 = atomic_load(&nq_stat_bulk_runs);
+        for (int k = 0; k < 2; k++) { memset(&jb[k], 0, sizeof jb[k]); jb[k].objects.klen = 16; nq_bulk = !k; nq_flatten(&jb[k], (const uint8_t *)(uintptr_t)hm); nq_end(&jb[k]); }
+        nq_bulk = saved_bulk;
+        int same = 1, nodes = 0, sigs = 0;
+        for (nq_node *a = jb[0].first, *b = jb[1].first; a || b; a = a ? a->next : NULL, b = b ? b->next : NULL) {
+            if (!a || !b || a->kind != b->kind || a->length != b->length || a->nsignals != b->nsignals || a->closed != b->closed || (a->length && memcmp(a->bytes, b->bytes, a->length))) { same = 0; break; }
+            for (unsigned i = 0; i < a->nsignals; i++) same &= a->signals[i].word == b->signals[i].word && a->signals[i].value == b->signals[i].value && a->signals[i].mode == b->signals[i].mode;
+            nodes++; sigs += a->nsignals; }
+        EXPECT("NQ_BULK: the list flattens to the same nodes, bytes and signals as record by record", 1, same && nodes >= 2 && sigs >= 4);
+        EXPECT("NQ_BULK: runs were copied whole", 1, atomic_load(&nq_stat_bulk_runs) - runs0 >= 40);
+        // negative control: a CLEAR_TEX record copied whole keeps the game's texture object pointer, where nq_record_one puts the queue's snapshot
+        {   static tex_t tx; memset(&tx, 0, sizeof tx); tx.magic = MAGIC('T', 'E', 'X', 0); tx.serial = 0x7f000001;
+            uint32_t rsz = (uint32_t)((8 + sizeof(p_clear_tex) + 7) & ~7u); uint8_t *rp = calloc(1, rsz); op_hdr h0 = {OP_CLEAR_TEX, rsz}; memcpy(rp, &h0, 8); const tex_t *tp = &tx; memcpy(rp + 8, &tp, 8);
+            nq_job *jp = calloc(1, sizeof *jp); jp->objects.klen = 16; nq_record_one(jp, rp, h0); nq_end(jp);
+            nq_job jr = {0}; jr.objects.klen = 16; nq_node *rn = nq_open_commands(&jr); nq_bytes(rn, rp, h0.size); nq_end(&jr);
+            const tex_t *snap, *raw; memcpy(&snap, jp->first->bytes + 8, 8); memcpy(&raw, jr.first->bytes + 8, 8);
+            EXPECT("NQ_BULK negative control: a texture clear copied whole would name the game's object, not the snapshot", 1, raw == &tx && snap != raw && snap && snap->serial == tx.serial);
+            nq_node_free(jr.first); free(jr.objects.keys); free(jr.objects.vals); for (nq_node *n = jp->first, *nx; n; n = nx) { nx = n->next; nq_node_free(n); } nq_job_free(jp); free(rp); }
+        for (int k = 0; k < 2; k++) { for (nq_node *n = jb[k].first, *nx; n; n = nx) { nx = n->next; nq_node_free(n); } free(jb[k].objects.keys); free(jb[k].objects.vals); }
+        // DM_NVN_REC_FAST: the same list twice through 1 KB of the game's memory and host-lent segments past it, both ways
+        { size_t u[2], ln[2]; uint8_t *l[2]; int saved = g_rec_fast;
+          for (int k = 0; k < 2; k++) { g_rec_fast = !k; P(nvnCommandBufferAddCommandMemory)(&ce, &mp, 0, 1024); P(nvnCommandBufferBeginRecording)(&ce); NQ_LIST(&ce); NQ_LIST(&ce);
+              NVNcommandHandle hh = P(nvnCommandBufferEndRecording)(&ce); u[k] = P(nvnCommandBufferGetCommandMemoryUsed)(&ce); l[k] = nvn_rec_linear(hh, &ln[k]); }
+          g_rec_fast = saved;
+          EXPECT("REC_FAST: the same records and memory used with the fast cases as through the full paths", 1, ln[0] == ln[1] && !memcmp(l[0], l[1], ln[0]) && u[0] == u[1] && ln[0] > 8192);
+          free(l[0]); free(l[1]); }
+        // T_NQ_BENCH=1: flattening and recording one list of 50 rounds of the above, best of 9, both ways
+        if (getenv("T_NQ_BENCH")) {
+            static uint8_t big[4 << 20] __attribute__((aligned(4096))); NVNmemoryPoolBuilder bb; NVNmemoryPool bp; P(nvnMemoryPoolBuilderSetDefaults)(&bb); P(nvnMemoryPoolBuilderSetStorage)(&bb, big, sizeof big); P(nvnMemoryPoolInitialize)(&bp, &bb);
+            P(nvnCommandBufferAddCommandMemory)(&ce, &bp, 0, sizeof big); P(nvnCommandBufferBeginRecording)(&ce); for (int r = 0; r < 50; r++) NQ_LIST(&ce);
+            NVNcommandHandle hb = P(nvnCommandBufferEndRecording)(&ce); size_t nb; free(nvn_rec_linear(hb, &nb));
+            double best[2] = {1e9, 1e9}, rbest[2] = {1e9, 1e9}; int saved2 = nq_bulk, saved3 = g_rec_fast;
+            for (int it = 0; it < 9; it++) for (int k = 0; k < 2; k++) {
+                nq_bulk = !k; nq_job jj = {0}; jj.objects.klen = 16; struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+                nq_flatten(&jj, (const uint8_t *)(uintptr_t)hb); nq_end(&jj); clock_gettime(CLOCK_MONOTONIC, &t1);
+                double us = (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3; if (us < best[k]) best[k] = us;
+                for (nq_node *n = jj.first, *nx; n; n = nx) { nx = n->next; nq_node_free(n); } free(jj.objects.keys); free(jj.objects.vals);
+                g_rec_fast = !k; clock_gettime(CLOCK_MONOTONIC, &t0); P(nvnCommandBufferAddCommandMemory)(&ce, &bp, 0, sizeof big); P(nvnCommandBufferBeginRecording)(&ce); for (int r = 0; r < 50; r++) NQ_LIST(&ce); P(nvnCommandBufferEndRecording)(&ce); clock_gettime(CLOCK_MONOTONIC, &t1);
+                us = (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3; if (us < rbest[k]) rbest[k] = us; }
+            double dbest[2] = {1e9, 1e9};   // draws, uniform binds and scissors alone, through entry points looked up once: the record paths without the lookups or the calls' own work
+            NVNT_nvnCommandBufferBindUniformBuffer f_ubo = P(nvnCommandBufferBindUniformBuffer); NVNT_nvnCommandBufferSetScissor f_sc = P(nvnCommandBufferSetScissor); NVNT_nvnCommandBufferDrawElementsBaseVertex f_dr = P(nvnCommandBufferDrawElementsBaseVertex);
+            for (int it = 0; it < 9; it++) for (int k = 0; k < 2; k++) { g_rec_fast = !k; struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+                P(nvnCommandBufferAddCommandMemory)(&ce, &bp, 0, sizeof big); P(nvnCommandBufferBeginRecording)(&ce);
+                for (int i = 0; i < 20000; i++) { f_ubo(&ce, NVN_SHADER_STAGE_FRAGMENT, i & 7, 0x30000 + 0x100 * (uint64_t)(i & 63), 0x100); f_sc(&ce, i & 255, 0, 1280, 720); f_dr(&ce, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 12, 0x10000, 3); }
+                P(nvnCommandBufferEndRecording)(&ce); clock_gettime(CLOCK_MONOTONIC, &t1);
+                double us = (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3; if (us < dbest[k]) dbest[k] = us; }
+            nq_bulk = saved2; g_rec_fast = saved3;
+            printf("t_nvn bench: %zu KB of records, flatten %.0f us record by record (DM_NVN_NQ_BULK=0) vs %.0f us in runs; recording them through name lookups %.0f us full paths (DM_NVN_REC_FAST=0) vs %.0f us; 60,000 uniform binds, scissors and draws %.0f vs %.0f us\n", nb >> 10, best[1], best[0], rbest[1], rbest[0], dbest[1], dbest[0]);
+            P(nvnMemoryPoolFinalize)(&bp);
+        }
+        #undef NQ_LIST
+        P(nvnCommandBufferFinalize)(&ce); P(nvnMemoryPoolFinalize)(&mp); P(nvnEventFinalize)(&ev[0]); P(nvnEventFinalize)(&ev[1]); P(nvnMemoryPoolFinalize)(&ep);
     }
     // 5b''. Host segment sizes (hostseg_size), as Super Mario Odyssey grants 512 bytes from an empty pool before recording: such a grant gets a HOSTSEG_SMALL segment; a recording
     //       that outgrows it with no callback goes on in a full one, as a second piece of its control list, and replays whole through its handle; a record larger than HOSTSEG_SZ gets a segment that holds it;
@@ -1020,8 +1622,303 @@ int main(void) {
         P(nvnQueuePresentTexture)(&q, &win, idx[f]);
     }
     EXPECT("swapchain rotates 0,1,0,1", 0x0101, idx[0] << 12 | idx[1] << 8 | idx[2] << 4 | idx[3]);
-    EXPECT("sync signaled after acquire (0)", 0, P(nvnSyncWait)(&s2, 0));
+    // The acquire's sync is the GPU end of the present after the image's last one (DM_NVN_ACQ_NEXT), which can still be replaying here: a wait, then signalled
+    NVNsyncWaitResult awr = P(nvnSyncWait)(&s2, 5000000000ull);
+    EXPECT("wait on the acquire sync succeeds (0 or 1)", 1, awr == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || awr == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+    EXPECT("sync signaled after the acquire wait (0)", 0, P(nvnSyncWait)(&s2, 0));
     EXPECT("Barrier count = 4 frames × 5", 20, nvn_slot[bi].cnt - barriers0);
+
+    // 6a. An acquired image's sync is the GPU end of the present after the image's last one (DM_NVN_ACQ_NEXT, hle_nvn.c win_t.next_ticket; upstream 1999cbd1f's cases)
+    {
+        NVNeventBuilder eb; NVNevent ev;
+        static uint32_t ev_mem[4096] __attribute__((aligned(16384)));
+        NVNmemoryPoolBuilder epb; NVNmemoryPool ep;
+        P(nvnMemoryPoolBuilderSetDefaults)(&epb); P(nvnMemoryPoolBuilderSetStorage)(&epb, ev_mem, sizeof ev_mem);
+        P(nvnMemoryPoolInitialize)(&ep, &epb);
+        P(nvnEventBuilderSetDefaults)(&eb); P(nvnEventBuilderSetStorage)(&eb, &ep, 0);
+        P(nvnEventInitialize)(&ev, &eb);
+        NVNsync s_acq; P(nvnSyncInitialize)(&s_acq, &dev);
+        P(nvnQueueFinish)(&q);
+        // An image comes back once the present after its last one has run (hle_nvn.c win_t.next_ticket):
+        // (a) 2-image CPU SyncWait (including zero-timeout poll): acquiring A again waits for B's held present
+        // (b) Distinct-queue nvnQueueWaitSync: q2 waiting on A's acquire sync parks until q's held present of B publishes
+        // (c) 3-image swapchain: acquiring 0 waits on 1 (not held 2) for both SyncWait and q2 QueueWaitSync; acquiring 1 waits on held 2
+        // (d) nvnWindowSetNumActiveTextures 3->2 and 2->3 preserve each image's successor present
+        {
+            NVNqueueBuilder qb2; NVNqueue q2;
+            P(nvnQueueBuilderSetDevice)(&qb2, &dev); P(nvnQueueBuilderSetDefaults)(&qb2);
+            size_t qsz2 = P(nvnQueueBuilderGetQueueMemorySize)(&qb2);
+            void *qmem2 = aligned_alloc(4096, qsz2);
+            P(nvnQueueBuilderSetQueueMemory)(&qb2, qmem2, qsz2);
+            EXPECT("distinct queue q2 initializes", 1, P(nvnQueueInitialize)(&q2, &qb2));
+            NVNsync s_q2; P(nvnSyncInitialize)(&s_q2, &dev);
+            typedef void (*set_b)(NVNwindowBuilder *, int);
+            typedef void (*set_w)(NVNwindow *, int);
+
+            // (a) 2-image CPU SyncWait + zero-timeout poll
+            ev_mem[0] = 0;
+            int ia = -1, ib = -1, ic = -1;
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ia); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &win, ia);
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ib); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            NVNcommandHandle h_hold = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+            P(nvnQueuePresentTexture)(&q, &win, ib);
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ic);
+            EXPECT("2-image: image presented before held one comes back next", ia, ic);
+            EXPECT("2-image: zero-timeout SyncWait expires while successor present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 0));
+            EXPECT("2-image: finite SyncWait expires while successor present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 200000000ull));
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            NVNsyncWaitResult r_next = P(nvnSyncWait)(&s_acq, 5000000000ull);
+            EXPECT("2-image: SyncWait signals once held successor present runs", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            EXPECT("2-image: repeat zero-timeout SyncWait is already signaled", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&s_acq, 0));
+            P(nvnQueuePresentTexture)(&q, &win, ic);
+            P(nvnQueueFinish)(&q);
+
+            // (b) 2-image distinct-queue nvnQueueWaitSync waits on successor present
+            ev_mem[0] = 0;
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ia); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &win, ia);
+            P(nvnQueueFinish)(&q);   // ia's own present is already published and finished
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ib); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            h_hold = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+            P(nvnQueuePresentTexture)(&q, &win, ib);
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ic);
+            EXPECT("2-image queue wait: reacquires image A", ia, ic);
+            P(nvnQueueWaitSync)(&q2, &s_acq);
+            P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+            EXPECT("distinct queue q2 parks on successor present while ev==0", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_q2, 200000000ull));
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            NVNsyncWaitResult r_q2 = P(nvnSyncWait)(&s_q2, 5000000000ull);
+            EXPECT("distinct queue q2 proceeds once held successor present publishes", 1, r_q2 == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_q2 == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            r_next = P(nvnSyncWait)(&s_acq, 5000000000ull);
+            EXPECT("2-image queue wait: acquire sync also signals", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            P(nvnQueuePresentTexture)(&q, &win, ic);
+            P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
+
+            // (c) 3-image swapchain: image 0 depends on present 1 (not held present 2); image 1 depends on held present 2
+            NVNwindowBuilder wb3; NVNwindow w3;
+            NVNtexture *sc3[3] = {&sc[0], &sc[1], &sc[0]};
+            P(nvnWindowBuilderSetDevice)(&wb3, &dev); P(nvnWindowBuilderSetDefaults)(&wb3);
+            P(nvnWindowBuilderSetTextures)(&wb3, 3, sc3);
+            EXPECT("3-image window initializes", 1, P(nvnWindowInitialize)(&w3, &wb3));
+            int i0 = -1, i1 = -1, i2 = -1, r0 = -1, r1 = -1;
+            ev_mem[0] = 0;
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i0); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &w3, i0);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i1); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &w3, i1);
+            P(nvnQueueFinish)(&q);   // presents 0 and 1 are done
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i2); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            h_hold = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+            P(nvnQueuePresentTexture)(&q, &w3, i2);
+            // Acquiring image 0 waits on present 1 (already done), NOT held present 2
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);
+            EXPECT("3-image: fourth acquire returns image 0", i0, r0);
+            P(nvnQueueWaitSync)(&q2, &s_acq);
+            P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+            r_q2 = P(nvnSyncWait)(&s_q2, 2000000000ull);
+            EXPECT("3-image: q2 passes image 0 acquire sync while present 2 is held", 1, r_q2 == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_q2 == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            r_next = P(nvnSyncWait)(&s_acq, 2000000000ull);
+            EXPECT("3-image: CPU SyncWait passes image 0 acquire sync while present 2 is held", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            // Acquiring image 1 waits on held present 2 (both q2 QueueWaitSync and CPU SyncWait)
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r1);
+            EXPECT("3-image: fifth acquire returns image 1", i1, r1);
+            P(nvnQueueWaitSync)(&q2, &s_acq);
+            P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+            EXPECT("3-image: q2 parks on image 1 acquire sync while present 2 is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_q2, 200000000ull));
+            EXPECT("3-image: CPU SyncWait expires on image 1 acquire sync while present 2 is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 200000000ull));
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            r_q2 = P(nvnSyncWait)(&s_q2, 5000000000ull);
+            EXPECT("3-image: q2 proceeds for image 1 once present 2 runs", 1, r_q2 == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_q2 == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            r_next = P(nvnSyncWait)(&s_acq, 5000000000ull);
+            EXPECT("3-image: CPU SyncWait signals for image 1 once present 2 runs", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
+            P(nvnWindowFinalize)(&w3);
+
+            // (d1) Image-count change 3 -> 2: image 1 still waits on held present 2, and image 0 keeps its successor present (present 1) after image 1 is re-presented
+            EXPECT("3->2 window initializes", 1, P(nvnWindowInitialize)(&w3, &wb3));
+            ev_mem[0] = 0;
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i0); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &w3, i0);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i1); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &w3, i1);
+            P(nvnQueueFinish)(&q);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i2); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            h_hold = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+            P(nvnQueuePresentTexture)(&q, &w3, i2);
+            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w3, 2);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r1);   // 3 % 2 == 1
+            EXPECT("3->2: next acquire returns image 1", 1, r1);
+            P(nvnQueueWaitSync)(&q2, &s_acq);
+            P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+            EXPECT("3->2: q2 parks on image 1 acquire sync while inactive image 2's present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_q2, 200000000ull));
+            EXPECT("3->2: CPU SyncWait expires on image 1 while inactive image 2's present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 200000000ull));
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            r_q2 = P(nvnSyncWait)(&s_q2, 5000000000ull);
+            r_next = P(nvnSyncWait)(&s_acq, 5000000000ull);
+            EXPECT("3->2: image 1 proceeds once image 2's present runs", 1, (r_q2 == 0 || r_q2 == 1) && (r_next == 0 || r_next == 1));
+            P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
+            // Re-present image 1 behind an unsignaled event; image 0's successor must still be present 1 (non-zero, already done), not lost or replaced by the new present of image 1
+            ev_mem[0] = 0;
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            h_hold = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+            P(nvnQueuePresentTexture)(&q, &w3, r1);
+            EXPECT("3->2: image 0 retains its own successor receipt after image 1 is re-presented", 1, ((win_t *)&w3)->next_ticket[0] != 0);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);   // 4 % 2 == 0
+            EXPECT("3->2: following acquire returns image 0", 0, r0);
+            r_next = P(nvnSyncWait)(&s_acq, 2000000000ull);
+            EXPECT("3->2: image 0 waits on original successor (present 1), not new held present of image 1", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
+            P(nvnWindowFinalize)(&w3);
+
+            // (d2) Image-count change 2 -> 3: newly activated image 2 is free immediately; image 0 still waits on present 1; image 1 waits on held present 2
+            ((set_b)proc("nvnWindowBuilderSetNumActiveTextures"))(&wb3, 2);
+            EXPECT("2->3 window initializes with 2 active", 1, P(nvnWindowInitialize)(&w3, &wb3));
+            ev_mem[0] = 0;
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i0); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &w3, i0);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i1); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            P(nvnQueuePresentTexture)(&q, &w3, i1);
+            P(nvnQueueFinish)(&q);
+            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w3, 3);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &i2);   // 2 % 3 == 2 (never presented)
+            EXPECT("2->3: newly active image 2 is acquired", 2, i2);
+            EXPECT("2->3: never-presented image 2 is already signaled", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&s_acq, 0));
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            h_hold = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+            P(nvnQueuePresentTexture)(&q, &w3, i2);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);   // 3 % 3 == 0: successor is present 1 (done), not held present 2
+            EXPECT("2->3: next acquire returns image 0", 0, r0);
+            r_next = P(nvnSyncWait)(&s_acq, 2000000000ull);
+            EXPECT("2->3: image 0 passes while image 2's present is held", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            P(nvnQueuePresentTexture)(&q2, &w3, r0);
+            P(nvnQueueFinish)(&q2);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r1);   // 4 % 3 == 1: successor is held present 2
+            EXPECT("2->3: following acquire returns image 1", 1, r1);
+            P(nvnQueueWaitSync)(&q2, &s_acq);
+            P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+            EXPECT("2->3: q2 parks on image 1 acquire sync while image 2's present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_q2, 200000000ull));
+            EXPECT("2->3: CPU SyncWait expires on image 1 while image 2's present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 200000000ull));
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            r_q2 = P(nvnSyncWait)(&s_q2, 5000000000ull);
+            r_next = P(nvnSyncWait)(&s_acq, 5000000000ull);
+            EXPECT("2->3: image 1 proceeds once image 2's present runs", 1, (r_q2 == 0 || r_q2 == 1) && (r_next == 0 || r_next == 1));
+            P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
+            P(nvnWindowFinalize)(&w3);
+
+            P(nvnSyncFinalize)(&s_q2);
+            P(nvnQueueFinalize)(&q2);
+            free(qmem2);
+        }
+        // 6a2. The deferred acquire (DM_NVN_ACQ_DEFER; upstream c17a54984's cases, hand-ported, and NX 18's): armed by the CPU waits on acquire syncs above, an acquire with a
+        // sync returns at once and its waits are the sync's
+        {
+            win_t *wo = (win_t *)&win; int ia = -1, ib = -1, ic = -1;
+            EXPECT("deferral armed by the CPU waits on acquire syncs above", 1, atomic_load(&g_acq_armed));
+            P(nvnQueueFinish)(&q);
+            // (1) Super Mario Bros. Wonder – Nintendo Switch 2 Edition's order: its present thread presents the acquired image (here behind an event not yet signalled) before
+            // the game's CPU nvnSyncWait on the acquire's sync: the wait is for the image's previous present only, so it returns
+            ev_mem[0] = 0;
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ia);
+            EXPECT("the acquire's sync holds the deferred wait (fenced 4)", 4, ((sync_t *)&s_acq)->fenced);
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            NVNcommandHandle h_ev = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_ev);
+            P(nvnQueuePresentTexture)(&q, &win, ia);
+            NVNsyncWaitResult r = P(nvnSyncWait)(&s_acq, 5000000000ull);
+            EXPECT("Wonder's order: the sync wait after the image's own new present (held) does not wait for it", 1, r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            P(nvnQueueFinish)(&q);
+            // (2) The game acquires the next image before the present after the last one's last present is made (Wonder's present thread behind): that present, made later
+            // while the wait has not run, becomes the image's next present, and the sync waits for its GPU end (the acquire's sync when it waited itself)
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ib); P(nvnSyncWait)(&s_acq, UINT64_MAX);   // image B, not presented yet
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ic);   // image A again: its last present (in (1)) has no present after it
+            acq_defer_t *aw = wo->pending_acq;
+            EXPECT("image A again", ia, ic);
+            EXPECT("its next present is not known yet (want_next)", 1, aw && aw->want_next && !aw->nx);
+            ev_mem[0] = 0;
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+            h_ev = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_ev);
+            P(nvnQueuePresentTexture)(&q, &win, ib);   // held behind the event
+            EXPECT("B's present becomes A's next present", 1, aw && aw == wo->pending_acq && aw->nx && !aw->want_next);
+            EXPECT("the sync waits for that present's GPU end: expires while it is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 200000000ull));
+            P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+            r = P(nvnSyncWait)(&s_acq, 5000000000ull);
+            EXPECT("and is signalled once it has run", 1, r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            P(nvnQueuePresentTexture)(&q, &win, ic);
+            P(nvnQueueFinish)(&q);
+            // (3) A queue wait only (nvnQueueWaitSync, and a command buffer's WaitSync at its submit), no CPU wait: the queue passes, and the window's next acquire runs the wait
+            uint64_t dr = g_acq_drained;
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ia);
+            P(nvnQueueWaitSync)(&q, &s_acq);
+            P(nvnCommandBufferBeginRecording)(&cb);
+            P(nvnCommandBufferWaitSync)(&cb, &s_acq);
+            h_ev = P(nvnCommandBufferEndRecording)(&cb);
+            P(nvnQueueSubmitCommands)(&q, 1, &h_ev);
+            P(nvnQueuePresentTexture)(&q, &win, ia);
+            P(nvnQueueFinish)(&q);
+            EXPECT("queue waits on a deferred acquire's sync pass", 1, 1);
+            P(nvnWindowAcquireTexture)(&win, &s_acq, &ib);
+            EXPECT("the next acquire runs the wait no CPU wait took", 1, (long long)(g_acq_drained - dr));
+            // (4) The sync fenced again while its acquire is pending: it waits as the new fence; the window still runs the acquire's wait at its next acquire
+            P(nvnQueueFenceSync)(&q, &s_acq, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+            r = P(nvnSyncWait)(&s_acq, UINT64_MAX);
+            EXPECT("a deferred acquire's sync fenced again waits as the new fence", 1, r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            EXPECT("the window keeps the acquire", 1, wo->pending_acq != NULL);
+            P(nvnQueuePresentTexture)(&q, &win, ib);
+            dr = g_acq_drained;
+            P(nvnWindowAcquireTexture)(&win, NULL, &ic);
+            EXPECT("a null-sync acquire runs it first and waits itself (no deferral)", 1, (long long)(g_acq_drained - dr) == 1 && !wo->pending_acq);
+            P(nvnQueuePresentTexture)(&q, &win, ic);
+            P(nvnQueueFinish)(&q);
+            // (5) The window finalized with an acquire pending: the sync is signalled without a wait
+            NVNwindow w5; EXPECT("second window initializes", 1, P(nvnWindowInitialize)(&w5, &wb));
+            int i5 = -1;
+            P(nvnWindowAcquireTexture)(&w5, &s_acq, &i5);
+            P(nvnWindowFinalize)(&w5);
+            EXPECT("finalized with an acquire pending: its sync is signalled", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&s_acq, 0));
+            // (6) No present after the image's last one (here: never presented), and the game submits its frame before its CPU wait (Wonder's order): the sync is the commits at
+            // the acquire, not those at the wait, which would make the game wait for the GPU to finish the frame it has just submitted (every frame with DM_NVN_ACQ_NEXT=0)
+            NVNwindow w6; EXPECT("third window initializes", 1, P(nvnWindowInitialize)(&w6, &wb));
+            int i6 = -1;
+            P(nvnWindowAcquireTexture)(&w6, &s_acq, &i6);
+            acq_defer_t *a6 = ((win_t *)&w6)->pending_acq;
+            EXPECT("a never-presented image defers with no present to wait for", 1, a6 && !a6->tk && !a6->nx && !a6->want_next);
+            if (a6) {
+                acq_defer_ref(a6); uint64_t gf6 = a6->gf;
+                P(nvnCommandBufferBeginRecording)(&cb); P(nvnCommandBufferBarrier)(&cb, 0); NVNcommandHandle h6 = P(nvnCommandBufferEndRecording)(&cb);
+                P(nvnQueueSubmitCommands)(&q, 1, &h6); P(nvnQueueFinish)(&q);
+                EXPECT("the frame's submission committed past the acquire's commits", 1, mtl_last_fence() > gf6);
+                P(nvnSyncWait)(&s_acq, UINT64_MAX);
+                EXPECT("the wait after the game's submission keeps the acquire's commits", (long long)gf6, (long long)a6->gf);
+                acq_defer_unref(a6);
+            }
+            P(nvnWindowFinalize)(&w6);
+        }
+        P(nvnSyncFinalize)(&s_acq);
+        P(nvnEventFinalize)(&ev);
+        P(nvnMemoryPoolFinalize)(&ep);
+    }
 
     // 6b. Readback: pixel (x,y) = {x*16+y, y*16+x, 0x55, 0xAA} (expected values computed directly from the formula)
     {
@@ -1108,6 +2005,26 @@ int main(void) {
         EXPECT("ordinary packaged pitch remains unpadded",0x102000,P(nvnTextureBuilderGetStorageSize)(&b));
         P(nvnTextureBuilderSetPackagedTextureLayout)(&b,NULL);
         EXPECT("clearing packaged layout clears width too",0,((tex_builder_t*)&b)->d.pkg_layout);
+    }
+
+    // A fully backed mip chain in a non-virtual pool needs no storage for the sparse tile padding after its last mip.
+    {
+        static uint8_t storage[2 * 65536] __attribute__((aligned(16384)));
+        NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
+        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, 16384);
+        P(nvnMemoryPoolInitialize)(&pool, &pb);
+        NVNtextureBuilder b; NVNtexture texture;
+        P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
+        P(nvnTextureBuilderSetSize2D)(&b, 16, 8); P(nvnTextureBuilderSetLevels)(&b, 2);
+        P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8); P(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_SPARSE);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 0); P(nvnTextureInitialize)(&texture, &b);
+        const tex_t *t = (const tex_t *)&texture;
+        EXPECT("sparse builder retains its allocation size", 65536, P(nvnTextureBuilderGetStorageSize)(&b));
+        EXPECT("backed sparse mip chain uses two GOBs", 1024, t->L.size);
+        EXPECT("backed sparse mip chain retains its second mip offset", 512, nvn_tex_level_offset(&t->d, 1));
+        EXPECT("backed sparse mip chain retains its flag", NVN_TEXTURE_FLAGS_SPARSE, P(nvnTextureGetFlags)(&texture));
+        EXPECT("backed sparse mip chain is tracked", 1, nvn_dirty_tracked(t->mem, t->L.size));
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
     }
 
     // 6c. Write-protected dirty pages: after a packaged texture is uploaded its pool pages are read-only; game write → page fault → mark dirty → re-upload on next use; a direct host read() write needs prepare first
@@ -1424,6 +2341,30 @@ int main(void) {
         P(nvnWindowAcquireTexture)(&w2, NULL, &ix);
         EXPECT("5th acquire returns texture 1", 1, ix);
         nvn_present_config(0, 0);
+        // A game that changes its interval on alternate frames (Mario Kart World below its 60 fps) does not get a log line for each change: the first 8, then each power of two
+        // (upstream NXNative 5cf87e305). Counted from the changes the tests before made
+        uint64_t n0 = atomic_load(&g_itv_changes); int want = 0;
+        for (uint64_t k = n0 + 1; k <= n0 + 2000; k++) want += itv_log(k);
+        fflush(stderr); int keep = dup(2);
+        char tp[1024]; snprintf(tp, sizeof tp, "%s/t_nvn_itv_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".");
+        int fd = mkstemp(tp); EXPECT("temp file opened for interval log check", 1, fd >= 0);
+        if (fd >= 0) dup2(fd, 2);
+        for (int k = 0; k < 2000; k++) P(nvnWindowSetPresentInterval)(&w2, 2 - (k & 1));   // 2, 1, 2, 1, ...: every call a change (w2 holds 1)
+        P(nvnWindowSetPresentInterval)(&w2, 1);   // the same value again: no change, no line
+        fflush(stderr); dup2(keep, 2); close(keep);
+        static char lb[65536]; ssize_t nb = fd >= 0 ? pread(fd, lb, sizeof lb - 1, 0) : 0; if (fd >= 0) { close(fd); unlink(tp); } lb[nb > 0 ? nb : 0] = 0;
+        int lines = 0; for (const char *c = lb; (c = strstr(c, "the game sets present interval")); c++) lines++;
+        EXPECT("2,000 interval changes counted", 2000, (int)(atomic_load(&g_itv_changes) - n0));
+        EXPECT("... written for the first 8 and each power of two", want, lines);
+        EXPECT("... which is 20 lines at most", 1, lines <= 20);
+        {   // a game thread's call on its own stack goes through the big-stack entry (nvn_big_entry): the change names the game's call site, not the entry's return
+            static uint8_t gst[65536] __attribute__((aligned(16)));
+            g_guest_lo = (uintptr_t)gst; g_guest_hi = (uintptr_t)gst + sizeof gst; g_itv_ra = 0;
+            call_on((uint64_t)(uintptr_t)&w2, 2, g_guest_hi, proc("nvnWindowSetPresentInterval"));
+            g_guest_lo = g_guest_hi = 0;
+            EXPECT("present interval: caller through the big-stack entry", 1, g_itv_ra == (uint64_t)(uintptr_t)call_on_site);
+            P(nvnWindowSetPresentInterval)(&w2, 1);
+        }
     }
 
     // 6f. Present thread: when the drawable stays unavailable for a long time (the present thread stalls 200 ms each time), the present call still returns immediately;
@@ -1456,29 +2397,64 @@ int main(void) {
         EXPECT("builder: active defaults to the swap chain", 3, ((get_b)proc("nvnWindowBuilderGetNumActiveTextures"))(&wb4));
         ((set_b)proc("nvnWindowBuilderSetNumActiveTextures"))(&wb4, 2);
         EXPECT("builder: 2 active", 2, ((get_b)proc("nvnWindowBuilderGetNumActiveTextures"))(&wb4));
+        atomic_store(&g_wa_log, 1);   // DM_NVN_WIN_ACTIVE_LOG on for this block: changes and the presents at each count
+        uint64_t wa_c0 = atomic_load(&g_wa_changes), wa2 = atomic_load(&g_wa_at[2]), wa3 = atomic_load(&g_wa_at[3]);
         P(nvnWindowInitialize)(&w4, &wb4);
         EXPECT("window: 2 active", 2, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
         int ix, seq = 0;
         for (int k = 0; k < 4; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); seq = seq * 10 + ix; P(nvnQueuePresentTexture)(&q, &w4, ix); }
         EXPECT("2 of 3 active: textures 0 1 0 1", 101, seq);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);   // the same count: no change
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
         int seen = 0;
         for (int k = 0; k < 3; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix); }
         EXPECT("3 active again: every texture handed out", 7, seen);
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 4);
         EXPECT("4 of 3 (out of range): all stay active", 3, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
+        EXPECT("DM_NVN_WIN_ACTIVE_LOG: one change (2 -> 3; 2 again and 4 of 3 are none)", 1, atomic_load(&g_wa_changes) - wa_c0);
+        EXPECT("DM_NVN_WIN_ACTIVE_LOG: 4 presents at 2, 3 at 3", 43, (atomic_load(&g_wa_at[2]) - wa2) * 10 + atomic_load(&g_wa_at[3]) - wa3);
+        {   // a game thread's call on its own stack goes through the big-stack entry (nvn_big_entry): the change line names the game's call site, not the entry's return
+            static uint8_t gst[65536] __attribute__((aligned(16)));
+            g_guest_lo = (uintptr_t)gst; g_guest_hi = (uintptr_t)gst + sizeof gst; g_wa_ra = 0;
+            call_on((uint64_t)(uintptr_t)&w4, 2, g_guest_hi, proc("nvnWindowSetNumActiveTextures"));
+            g_guest_lo = g_guest_hi = 0;
+            EXPECT("DM_NVN_WIN_ACTIVE_LOG: caller through the big-stack entry", 1, g_wa_ra == (uint64_t)(uintptr_t)call_on_site);
+            EXPECT("  that call made 3 -> 2 active", 2, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
+        }
+        atomic_store(&g_wa_log, 0);
         mtl_present_flush();
     }
 
+    // 6h. Present interval past the hardware's 0..5 (a frame-rate mod's 1000): taken as 0 by both setters; 0..5 kept
+    {
+        NVNwindowBuilder wb5; NVNwindow w5; P(nvnWindowBuilderSetDevice)(&wb5, &dev); P(nvnWindowBuilderSetDefaults)(&wb5);
+        NVNtexture *sc2[2] = {&sc[0], &sc[1]}; P(nvnWindowBuilderSetTextures)(&wb5, 2, sc2);
+        P(nvnWindowBuilderSetPresentInterval)(&wb5, 1000);
+        EXPECT("builder interval 1000 -> 0", 0, P(nvnWindowBuilderGetPresentInterval)(&wb5));
+        P(nvnWindowBuilderSetPresentInterval)(&wb5, 5);
+        EXPECT("builder interval 5 kept", 5, P(nvnWindowBuilderGetPresentInterval)(&wb5));
+        P(nvnWindowInitialize)(&w5, &wb5);
+        P(nvnWindowSetPresentInterval)(&w5, 1000);
+        EXPECT("window interval 1000 -> 0", 0, ((win_t *)&w5)->interval);
+        P(nvnWindowSetPresentInterval)(&w5, -1);
+        EXPECT("window interval -1 -> 0", 0, ((win_t *)&w5)->interval);
+        P(nvnWindowSetPresentInterval)(&w5, 2);
+        EXPECT("window interval 2 kept", 2, ((win_t *)&w5)->interval);
+    }
+
     // 7. Unimplemented functions: return 0, report a failure, report only once
-    // Use a function that is still unimplemented (nvnBufferBuilderSetDefaults, used before, was implemented later and crashes on NULL)
+    // Exercise a real thunk while installing a stub only for this test.
     unsigned ui = 0; while (strcmp(nvn_names[ui], "nvnBufferBuilderGetDevice")) ui++;
-    ((void (*)(void *))proc("nvnBufferBuilderGetDevice"))(NULL); ((void (*)(void *))proc("nvnBufferBuilderGetDevice"))(NULL);
+    void *saved_fn = nvn_slot[ui].fn; uint64_t before = nvn_slot[ui].cnt;
+    nvn_slot[ui].fn = (void *)nvn_unimpl_entry;
+    EXPECT("unimplemented function returns zero", 1, P(nvnBufferBuilderGetDevice)(NULL) == NULL);
+    P(nvnBufferBuilderGetDevice)(NULL);
     EXPECT("unimplemented function marked as reported ([RED]) after a call", 1, g_unimpl_seen[ui] > 0);
-    EXPECT("unimplemented function count 2", 2, nvn_slot[ui].cnt);
-    for (int i = 0; i < 254; i++) ((void (*)(void *))proc("nvnBufferBuilderGetDevice"))(NULL);   // the 256th call is where a one-byte count wrapped to 0, and the next call reported again
-    EXPECT("unimplemented function count 256", 256, nvn_slot[ui].cnt);
+    EXPECT("unimplemented function counted twice", 2, nvn_slot[ui].cnt - before);
+    for (int i = 0; i < 254; i++) P(nvnBufferBuilderGetDevice)(NULL);   // a one-byte count used to wrap on the 256th call
+    EXPECT("unimplemented function counted 256 times", 256, nvn_slot[ui].cnt - before);
     EXPECT("unimplemented function stays reported past 256 calls", 1, g_unimpl_seen[ui]);
+    nvn_slot[ui].fn = saved_fn;
 
     // 8. A texture buffer as 2D rows for wrapped 1D fetches (x & 0x3FFF, x >> 14; nvn_mtl.m tbuf_as_2d): full rows back to back, one short row rounded to the alignment
     {
@@ -1490,6 +2466,21 @@ int main(void) {
         EXPECT("1,048,576 R32 elements: 64 rows", 1, nvn_tbuf_rows(1048576, 4, 64, &w, &h, &row) && w == 16384 && h == 64 && row == 65536);
         EXPECT("no elements: no rows", 0, nvn_tbuf_rows(0, 4, 64, &w, &h, &row));
         EXPECT("several rows whose alignment would break the wrapped address: refused", 0, nvn_tbuf_rows(20000, 4, 3, &w, &h, &row));
+    }
+
+    // 9. What the front end had over the game, for the long-frame tag and the 300-frame windows (front_ui; diagnostics only). The unit test links no host: no menu (the weak
+    // dm_front_menu_now) and in focus (nvn_mtl.m's weak dm_focus_now), so nothing is tagged. The texts are the ones scripts/devlog.py reads (dm/tools/tests/test_devlog.py)
+    {
+        EXPECT("front_ui without a host: nothing over the game", 0, front_ui());
+        EXPECT("tag of a frame made with nothing over it: none", 1, !strcmp(front_ui_tag(0), ""));
+        EXPECT("tag under the in-game menu", 1, !strcmp(front_ui_tag(FRONT_MENU), " (in-game menu open)"));
+        EXPECT("tag out of focus", 1, !strcmp(front_ui_tag(FRONT_AWAY), " (not in focus)"));
+        EXPECT("tag under both", 1, !strcmp(front_ui_tag(FRONT_MENU | FRONT_AWAY), " (in-game menu open, not in focus)"));
+        unsigned n[2] = {0, 0}; char t[96] = "x";
+        front_ui_note(t, sizeof t, n); EXPECT("window note with no such frame: empty (the line reads as before)", 1, !strcmp(t, ""));
+        front_ui_count(n, 0); front_ui_count(n, FRONT_MENU); front_ui_count(n, FRONT_MENU | FRONT_AWAY); front_ui_count(n, FRONT_AWAY); front_ui_count(n, FRONT_MENU);
+        EXPECT("frames counted under the menu", 3, n[0]); EXPECT("frames counted out of focus", 2, n[1]);
+        front_ui_note(t, sizeof t, n); EXPECT("window note", 1, !strcmp(t, "; in-game menu open 3 frames, not in focus 2 frames"));
     }
 
     printf("== %d checks, %d failed ==\n", g_n, g_fail);

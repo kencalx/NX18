@@ -33,6 +33,10 @@ Nothing: no host change was needed.
 ## Open
 
 - Not tested on the iPhone.
-- `pso_manifest.tsv` is not recorded yet (no prewarm).
+- `pso_manifest.tsv` has not been recorded on NX 18's devices; it holds upstream's seed rows ([Prewarm list](#prewarm-list)).
 - Only the base game 1.00 was packed.
 - The 2× run: which setting it used (it set DM_UPSCALE=2, which nothing reads), and whether the red edges and stripes at the start of a battle also show at 1× (which would make them the game's transition, not an upscaling fault), were not captured.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 141 rows (0 `S`, 141 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 141 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

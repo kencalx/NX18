@@ -11,11 +11,12 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('launcher_settings', ROOT / 'dm/games/settings.py')
+assert spec and spec.loader, 'dm/games/settings.py: no module spec'
 settings = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(settings)
 
 BOTW, WONDER, DQ11S = '01007EF00011E000', '010015100B514000', '01006C300E9F0000'
-PERFORMANCE_NVN = ['DM_PRESENT_SNAP', 'DM_PSO_PREBUILD', 'DM_NVN_ENC_THREAD', 'DM_FPS_HOLD', 'DM_METAL_HUD']
+TROUBLE_NVN = ['DM_PRESENT_SNAP', 'DM_PSO_PREBUILD', 'DM_NVN_ENC_THREAD', 'DM_FPS_HOLD', 'DM_METAL_HUD']   # Troubleshooting (presets-first P6): drawn only while one differs
 FRAME_STEP = ('FPS_STATE_OFF',)   # main's rewriter table of a build with a frame step state page (patch_nso.py): Hold frames when late reads it
 
 
@@ -97,19 +98,26 @@ class LauncherSettingsTests(unittest.TestCase):
                 self.assertEqual('DM_PRESENT_SNAP' in rows, api == 'nvn')
                 if api == 'nvn':
                     s = rows['DM_PRESENT_SNAP']
-                    self.assertEqual((s['kind'], s['section'], s['default']), ('toggle', 'Performance', '1'))   # Breath of the Wild's profile: present_snap on
+                    self.assertEqual((s['kind'], s['section'], s['default']), ('toggle', 'Troubleshooting', '1'))   # Breath of the Wild's profile: present_snap on
                     self.assertIn('latency', s['note'])
 
     def test_sections_keep_the_profile_defaults(self):
         botw, wonder = build(BOTW, 'nvn', fixups=FRAME_STEP), build(WONDER, 'nvn')
-        self.assertEqual([e for e, s in botw.items() if s['section'] == 'Performance'], PERFORMANCE_NVN)
+        self.assertEqual([e for e, s in botw.items() if s['section'] == 'Troubleshooting'], TROUBLE_NVN)
+        self.assertEqual(botw['DM_LOW_POWER_CAP']['section'], 'Game', 'Low Power Mode at 30 fps is a choice (Other choices), not troubleshooting')
         self.assertNotIn('DM_PSO_MTL4', botw)   # retired: every pipeline is built through MTL4Compiler, nothing to choose
         self.assertNotIn('needs', botw['DM_PSO_PREBUILD'])   # the prebuild is always there to turn off
         self.assertEqual(wonder['DM_PRESENT_SNAP']['default'], '0')
         self.assertEqual((botw['DM_PSO_PREBUILD']['default'], botw['DM_NVN_ENC_THREAD']['default'], botw['DM_METAL_HUD']['default']), ('1', '1', '0'))   # the host's iOS defaults
-        self.assertEqual(list(dict.fromkeys(s['section'] for s in botw.values())), ['Game', 'Controls', 'Performance'])
+        self.assertEqual(list(dict.fromkeys(s['section'] for s in botw.values())), ['Game', 'Controls', 'Troubleshooting'])
         self.assertNotIn('DM_FPS_HOLD', wonder)   # no frame step, as the Frame rate row
         self.assertIn('first start', botw['DM_PSO_PREBUILD']['note'])   # it runs once in the prepare step, before the first frame
+        self.assertIn('deferred-encoding error', botw['DM_NVN_ENC_THREAD']['note'])   # off only for a FATAL deferred encoding stop (docs/settings.md, Encode thread)
+        self.assertIn('GPU time', botw['DM_METAL_HUD']['note'])   # what Apple's overlay shows, as docs/settings.md's Performance HUD says
+        # On the Mac the row is off by default (the profile's enc_thread off), so the iPhone's "Leave on" note would push a Mac player against the tested default: a
+        # device:mac hint replaces it there, and only for games whose profile leaves it off (Need for Speed: Hot Pursuit Remastered's enc_thread on keeps the plain note on the Mac too)
+        self.assertEqual(botw['DM_NVN_ENC_THREAD']['hint'], [{'when': ['device:mac'], 'why': 'Off on the Mac by default: steadier slowest frames'}])
+        self.assertNotIn('hint', build('010029B0118E8000', 'nvn', 'mac')['DM_NVN_ENC_THREAD'])
 
     def test_hold_frames_takes_on_and_off(self):   # the host reads DM_FPS_HOLD as on / off (hle_nvn.c), not 1 / 0
         s = build(BOTW, 'nvn', fixups=FRAME_STEP)['DM_FPS_HOLD']
@@ -120,9 +128,9 @@ class LauncherSettingsTests(unittest.TestCase):
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter and touch feedback are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
-        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_TOUCH_SIZE', 'DM_TOUCH_OPACITY', 'DM_PICTURE_FIT'})
+        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_TOUCH_SIZE', 'DM_TOUCH_OPACITY', 'DM_PICTURE_FIT', 'DM_LOW_POWER_CAP', 'DM_CAPTURE_SYSTEM'})   # Low Power Mode at 30 fps: the Mac reports no Low Power Mode
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_SW2'})   # the Mac window's Display mode (front_mac.m reads 1 or 0); Switch 2 controllers (pad_switch2_apple.m, wired on the Mac only)
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN'})   # the Mac window's Display mode (front_mac.m reads 1 or 0)
         s = mac['DM_FULLSCREEN']
         self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
 
@@ -144,6 +152,30 @@ class LauncherSettingsTests(unittest.TestCase):
         s = build(BOTW, 'nvn', fixups=FRAME_STEP)['DM_FPS_HOLD']
         self.assertEqual(s['inactive'], [{'when': ['DM_FPS_TARGET=30/120'], 'why': 'Only matters at 60 fps'}])   # at 30 and 120 fps the hold is fixed (hle_nvn.c fstep_tick kmax)
         self.assertNotIn('DM_FPS_HOLD', build(BOTW, 'nvn'))
+
+    def test_controller_rows_on_both_platforms(self):   # controller remapping phase 1 (pad_map.h): six rows of the Controls page's Controller group, none on the main page
+        controller = ['DM_PAD_LAYOUT', 'DM_STICK_SWAP', 'DM_STICK_INVERT', 'DM_STICK_DEAD', 'DM_MOTION', 'DM_MOTION_SCALE']
+        connect = {'when': ['controller:none'], 'why': 'Connect a controller to use these'}
+        no_pad_on_mac = {'when': ['controller:none', 'device:mac'], 'why': 'Connect a controller to use these'}   # the phone's own gyro plays without one
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform):
+                rows = build(BOTW, 'nvn', platform)
+                envs = list(rows)
+                self.assertEqual(envs[envs.index('DM_PAD_LAYOUT'):envs.index('DM_PAD_LAYOUT') + 6], controller)
+                self.assertEqual([rows[e]['label'] for e in controller], ['Button layout', 'Swap sticks', 'Invert camera', 'Stick dead zone', 'Motion controls', 'Motion sensitivity'])
+                for e in controller:
+                    self.assertEqual(rows[e]['section'], 'Controls'); self.assertNotIn('level', rows[e], 'no controller row on the main page')
+                layout, swap, invert, dead, motion, scale = (rows[e] for e in controller)
+                self.assertEqual((layout['kind'], layout['default'], layout['options']), ('choice', 'switch', [['switch', 'Switch'], ['printed', 'As printed']]))   # pad_map_parse's words
+                self.assertEqual(layout['inactive'], [{'when': ['controller:nintendo'], 'why': 'Nintendo controller: buttons match'}])
+                self.assertEqual((swap['kind'], swap['default'], swap['on'], swap['off']), ('toggle', '0', '1', '0'))
+                self.assertEqual((invert['kind'], invert['default'], invert['on'], invert['off']), ('toggle', 'none', 'ry', 'none'))   # off by default; only the camera's y; DM_STICK_INVERT=lx,ly,rx,ry for the rest
+                self.assertEqual((dead['default'], dead['options']), ('0', [['0', 'Off'], ['0.08', 'Small'], ['0.15', 'Large']]))
+                self.assertEqual((motion['kind'], motion['default']), ('toggle', '1'))
+                self.assertEqual((scale['kind'], scale['default'], scale['needs']), ('choice', '1', 'DM_MOTION=1'))   # shown only while motion is on
+                self.assertEqual([float(o[0]) for o in scale['options']], [0.5, 0.75, 1, 1.25, 1.5, 2])   # 50 to 200 %, within pad_map.h's 25 to 400
+                for r in (layout, swap, invert, dead): self.assertEqual(r['hint'], [connect])
+                for r in (motion, scale): self.assertEqual(r['hint'], [no_pad_on_mac])
 
     def test_rumble_sub_rows_need_rumble_and_cutoff_greys_at_no_strength(self):
         rows = build(BOTW, 'nvn')
@@ -178,7 +210,9 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual((mac['inactive'], mac.get('hint')), ([nofx], None))
         for r in s['inactive'][1:]:   # each rule's window bounds against fx_why's 1 % around the picture's shape: greyed outside, MetalFX inside
             shape = {'DM_SCREEN_ASPECT=1.43': 1.43}.get(r['when'][2], 16 / 9)
-            op, bound = re.fullmatch(r'window(<|>=)([\d.]+)', r['when'][-1]).groups()
+            w = re.fullmatch(r'window(<|>=)([\d.]+)', r['when'][-1])
+            assert w, f'{r["when"]}: last condition is not a window bound'
+            op, bound = w.groups()
             if r['when'][2] == 'DM_SCREEN_ASPECT=auto' and op == '<': self.assertEqual(bound, '1.3'); continue   # below Match screen's 1.3 the picture is 16:9 (front_ios.m)
             off = abs(float(bound) / shape - 1)
             self.assertTrue(0.0099 <= off <= 0.0101, f'{r["when"]}: {off:.4f} off {shape:.3f}')
@@ -215,6 +249,58 @@ class LauncherSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:   # the key's values are checked
             (Path(d) / 'X').mkdir(); (Path(d) / 'X' / 'game.tsv').write_text((settings.game.find_dir(LM3) / 'game.tsv').read_text().replace('ultrawide_cost\tfps', 'ultrawide_cost\tslow'))
             with self.assertRaises(SystemExit): settings.game.header_one(settings.game.Game(Path(d) / 'X'))
+
+    def test_frame_generation_is_offered_on_every_switch_2_game_with_its_caution(self):   # the owner, 2026-11-28: off by default, the ghosting caution where untested
+        OOT, MKW, STARFOX, FW = '0400486024DEC000', '0400C3F00006E000', '0400E88025B1A000', '04007EF01F8AE000'
+        untested = 'Not tested on this game yet: moving scenes may ghost.'
+        for gid, platform in ((OOT, None), (OOT, 'mac'), (FW, None), (FW, 'mac')):
+            with self.subTest(gid=gid, platform=platform):
+                s = build(gid, 'nvn', platform)['DM_FRAMEGEN']
+                self.assertEqual((s['kind'], s['default'], s['on'], s['off'], s['section'], s['label']), ('toggle', '0', '1', '0', 'Game', 'Frame generation'))
+                self.assertEqual(s['note'], 'Shows 60 pictures a second when the game runs at 30. Adds a little input delay and uses more battery.')
+                self.assertEqual(s['caution'], untested, 'no profile has framegen_tested yet')
+                self.assertNotIn('preset', s, 'no preset moves it: a personal row')
+                self.assertNotIn('level', s, 'under Customize, not a quick tile')
+        self.assertNotIn('DM_FRAMEGEN', build('0100535012974000', 'vulkan', 'mac'), 'frame generation is the NVN host\'s (nvn_framegen.inc)')
+        # hidden on Switch 1 games (the owner, 2026-11-28): their upscalers give no depth and motion, so it can never generate there (Tears of the Kingdom's present repeat included)
+        TOTK = '0100F2C0115B6000'
+        for gid, platform in ((BOTW, None), (BOTW, 'mac'), (WONDER, None), (TOTK, None)):
+            with self.subTest(gid=gid, platform=platform):
+                self.assertNotIn('DM_FRAMEGEN', build(gid, 'nvn', platform), 'a Switch 1 game: no row')
+        # the console is the sdk module's, not the title ID's: a Switch 1 title ID packed with a Switch 2 sdk shows it
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+            os.environ.pop('SETTINGS_PLATFORM', None)
+            (Path(tmp) / 'sdk.bin').write_bytes(b'... spec: Ounce ...')
+            self.assertIn('DM_FRAMEGEN', {s['env'] for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']})
+        # zero motion where the game's upscaler is an NDSR network (no motion of its own); a game without one (DLSS's own motion) gets nothing more
+        self.assertEqual(build(OOT, 'nvn')['DM_FRAMEGEN']['also'], {'DM_FRAMEGEN_MOTION': 'zero'})
+        self.assertNotIn('also', build(FW, 'nvn')['DM_FRAMEGEN'])
+        # a game whose profile has the present repeat (Mario Kart World, Star Fox, Bananza) runs both (nvn_present_repeat.inc): the same untested caution, no pacing line
+        for gid in (MKW, STARFOX, '040074A01BF12000'):
+            with self.subTest(gid=gid):
+                self.assertEqual(build(gid, 'nvn')['DM_FRAMEGEN']['caution'], untested)
+        # Frame rate at 60 or 120: a hint, the row stays selectable
+        self.assertEqual(build(OOT, 'nvn')['DM_FRAMEGEN']['hint'], [{'when': ['DM_FPS_TARGET=60/120'], 'why': 'Works at 30 fps: set Frame rate to 30'}])
+        # a profile that says it was tested drops the caution; its value is checked
+        tested = lambda g, real=settings.game.header_one: real(g).replace('#define DM_GAME_FRAMEGEN_TESTED 0', '#define DM_GAME_FRAMEGEN_TESTED 1')
+        with patch.object(settings.game, 'header_one', tested):
+            self.assertNotIn('caution', build(FW, 'nvn')['DM_FRAMEGEN'])
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'X').mkdir(); (Path(d) / 'X' / 'game.tsv').write_text((settings.game.find_dir(BOTW) / 'game.tsv').read_text() + 'framegen_tested\tyes\n')
+            with self.assertRaises(SystemExit): settings.game.header_one(settings.game.Game(Path(d) / 'X'))
+        for g in settings.game.all_games():   # none yet: a profile sets it only after a real-screen test recorded in its README (dm/games/README.md, Keys)
+            self.assertEqual(g.get('framegen_tested', 'off'), 'off', f'{g.id}: framegen_tested on needs its real-screen test in the game\'s README; update this test with it')
+
+    def test_caution_and_also_are_strict(self):
+        t = build_table(row('DM_A', meta='caution=DM_GAME_FPS_MAX==120~Fast|always~Plain;also=DM_X_ON=1') + row('DM_B', meta='also=platform:mac~DM_X_MAC=1'))
+        self.assertEqual((t['DM_A']['caution'], t['DM_A']['also']), ('Plain', {'DM_X_ON': '1'}), 'the first clause that holds; also without a condition is always')
+        self.assertNotIn('also', t['DM_B'], 'a condition that fails: no switch')
+        for bad, why in [(row('DM_A', meta='also=DM_B=1') + row('DM_B'), 'a row sets'), (row('DM_A', 'choice', '1=One,2=Two', '1', 'also=DM_X=1'), 'for a toggle'),
+                         (row('DM_A', meta='caution=always~' + 'x' * (settings.WHY_MAX + 1)), 'longer than'), (row('DM_A', meta='caution=Plain'), 'does not match'),
+                         (row('DM_A', meta='also=DM_X'), 'does not match'), (row('DM_A', meta='caution=nonsense~Plain'), 'unknown condition')]:
+            with self.subTest(why=why), self.assertRaises(SystemExit) as e:
+                build_table(bad)
+            self.assertIn(why, str(e.exception))
 
     def test_device_and_environment_rules(self):
         rows, mac = build(BOTW, 'nvn'), build('0100F2C0115B6000', 'nvn', 'mac')
@@ -306,11 +392,25 @@ class LauncherSettingsTests(unittest.TestCase):
         mac = rows(['fps', 'ultrawide'], 'mac')
         self.assertIn('DM_MOD_FPS', mac); self.assertNotIn('DM_MOD_ULTRAWIDE', mac, 'Ultrawide stretches the picture, which only the iPhone and iPad front end does')
 
+    def test_ultrawide_for_the_games_own_camera(self):   # Breath of the Wild 1.9.0 / Tears of the Kingdom 1.4.3: the camera stubs declare CAMERA_ASPECT (patch_nso.py), no mod needed
+        rows = build(BOTW, 'nvn', fixups=FRAME_STEP + ('CAMERA_ASPECT',))
+        self.assertIn('DM_MOD_ULTRAWIDE', rows, 'the same Ultrawide row, no new one')
+        self.assertEqual(rows['DM_MOD_ULTRAWIDE']['label'], 'Ultrawide')
+        self.assertEqual(rows['DM_PICTURE_FIT']['inactive'], [{'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85'], 'why': 'Ultrawide always stretches the picture'}])
+        self.assertNotIn('DM_MOD_ULTRAWIDE', build(BOTW, 'nvn', fixups=FRAME_STEP), 'a build without the camera stubs and no mod: no row')
+        self.assertNotIn('DM_MOD_ULTRAWIDE', build(BOTW, 'nvn', 'mac', fixups=FRAME_STEP + ('CAMERA_ASPECT',)), 'the iPhone and iPad front end only')
+
+    def test_any_of_several_shown_terms(self):   # / in the shown column: any of them; a term without a kind takes the one before it
+        text = row('DM_A', shown='mods:ultrawide/fixups:K') + row('DM_B', shown='fixups:L/K') + row('DM_C', shown='fixups:L/M') + row('DM_D', shown='!fixups:L/K')
+        got = build_table(text, fixups=('K',))
+        self.assertTrue({'DM_A', 'DM_B'} <= set(got)); self.assertFalse({'DM_C', 'DM_D'} & set(got), '! negates the whole any')
+
     def test_frame_rate_as_the_present_interval(self):   # present_interval_choice: Persona 5 Royal's 30 / 60 (DM_PRESENT_INTERVAL game / display)
         p5r = build('01005CA01580E000', 'nvn')['DM_PRESENT_INTERVAL']
-        self.assertEqual((p5r['label'], p5r['default'], p5r['options']), ('Frame rate', 'game', [['game', '30 fps'], ['display', '60 fps']]))
+        self.assertEqual((p5r['label'], p5r['default'], p5r['options']), ('Frame rate', 'display', [['game', '30 fps'], ['display', '60 fps']]))   # on60: 60 in Balanced and Quality
+        self.assertEqual(p5r.get('preset', {}).get('battery'), 'game', 'Battery Saver keeps 30')
         self.assertNotIn('DM_PRESENT_INTERVAL', build(BOTW, 'nvn'), 'a game without the profile key keeps its own interval')
-        # The row starts at 30 fps (game): a profile that also sets present_interval display would have the launcher's default override its tested 60, so it is refused
+        # The row offers 30 and 60 itself: a profile that also sets present_interval display would have the launcher's default override its tested 60, so it is refused
         with tempfile.TemporaryDirectory() as tmp:
             src = ROOT / 'dm/games/01005CA01580E000'; d = Path(tmp) / src.name; d.mkdir()
             (d / 'game.tsv').write_text((src / 'game.tsv').read_text(encoding='utf-8') + 'present_interval\tdisplay\n', encoding='utf-8')
@@ -379,7 +479,9 @@ class LauncherSettingsTests(unittest.TestCase):
             listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
         rows = {s['env']: s for s in listed['settings']}
         self.assertEqual(listed['schema'], 1)
-        self.assertEqual([e for e, s in rows.items() if s.get('level') == 'basic'], ['DM_FPS_TARGET', 'DM_RENDER_SCALE', 'DM_OPMODE', 'DM_LANG', 'DM_RUMBLE'])
+        self.assertEqual([e for e, s in rows.items() if s.get('level') == 'basic'], ['DM_OPMODE', 'DM_LANG', 'DM_PICTURE_FIT', 'DM_SHOW_FPS', 'DM_TOUCH_SIZE', 'DM_TOUCH_OPACITY', 'DM_TOUCH_HAPTICS', 'DM_RUMBLE', 'DM_SW2'])   # the quick tiles (presets-first §5)
+        self.assertFalse([e for e, s in rows.items() if s.get('level') == 'basic' and 'preset' in s], 'no preset moves a quick tile')
+        self.assertEqual((listed['presets'], listed['moves']['battery'][:2]), (['battery', 'balanced', 'quality'], ['DM_FPS_TARGET', 'DM_RENDER_SCALE']))
         self.assertEqual(rows['DM_RUMBLE_GAIN']['needs'], 'DM_RUMBLE=1')
         self.assertFalse({'level', 'needs'} & set(rows['DM_METAL_HUD']), 'a row without meta has no optional fields')
 
@@ -398,18 +500,30 @@ class LauncherSettingsTests(unittest.TestCase):
         """preset: Battery and Quality's value per row (Balanced is the defaults), def resolved to the game's default, written for every preset"""
         rows = build(BOTW, 'nvn', fixups=('RENDER_SCALE',), mods=('fps',))
         fps, scale, up, aa, sharpen = (rows[v]['preset'] for v in ('DM_FPS_TARGET', 'DM_RENDER_SCALE', 'DM_PRESENT_UPSCALE', 'DM_POST_AA', 'DM_PRESENT_SHARPEN'))
-        self.assertEqual(fps, {'battery': '30', 'quality': rows['DM_FPS_TARGET']['default']})   # Quality keeps the tested frame rate
-        self.assertEqual((scale, up, aa), ({'battery': '0.75', 'quality': '1.0'}, {'battery': 'off', 'quality': 'metalfx'}, {'battery': 'off', 'quality': 'edge'}))
-        self.assertEqual(sharpen, {'battery': '0', 'quality': rows['DM_PRESENT_SHARPEN']['default']})
-        self.assertEqual(rows['DM_MOD_FPS']['preset'], {'battery': '0', 'quality': '0'})
+        self.assertEqual(fps, {'battery': '30', 'quality': rows['DM_FPS_TARGET']['default'], 'performance': rows['DM_FPS_TARGET']['default']})   # 120 where not offered: the default   # Quality keeps the tested frame rate
+        self.assertEqual((scale, up, aa), ({'battery': '0.75', 'quality': '1.0', 'performance': '1.0'}, {'battery': 'off', 'quality': 'metalfx', 'performance': 'off'}, {'battery': 'edge', 'quality': 'edge', 'performance': 'off'}))
+        self.assertEqual(sharpen, {'battery': '0', 'quality': rows['DM_PRESENT_SHARPEN']['default'], 'performance': rows['DM_PRESENT_SHARPEN']['default']})
+        self.assertNotIn('preset', rows['DM_MOD_FPS'], 'the High frame rate mod is a quick tile (P2)')
+        lp = rows['DM_LOW_POWER_CAP']   # Low Power Mode at 30 fps: off by default; automatic (greyed, shown on) at 30 fps, which the Battery preset sets
+        self.assertEqual(lp['default'], '0')
+        self.assertNotIn('preset', lp)
+        self.assertIn('DM_FPS_TARGET=30', str(lp.get('inactive')))
+        self.assertIn('1', str(lp.get('shows')))
         for v in ('DM_OPMODE', 'DM_LANG', 'DM_RUMBLE', 'DM_PRESENT_SNAP', 'DM_PSO_MTL4', 'DM_METAL_HUD'):
             self.assertNotIn('preset', rows.get(v, {}), f'{v}: no preset touches it')
         dr = build('010056B015FE8000', 'nvn', fixups=('DYNAMIC_RESOLUTION',))['DM_DYNAMIC_RESOLUTION']['preset']   # NieR:Automata's dynamic resolution
-        self.assertEqual(dr, {'battery': '1', 'quality': '0'})
+        self.assertEqual(dr, {'battery': '1', 'quality': '0', 'performance': '1'})
+        oot = build('0400486024DEC000', 'nvn', fixups=('DYNAMIC_RESOLUTION',))['DM_DYNAMIC_RESOLUTION']   # the profile's preset row: off in Performance only; on in Balanced (the default) and Battery Saver
+        self.assertEqual((oot['default'], oot['preset']), ('1', {'battery': '1', 'quality': '0', 'performance': '0'}))
+        hades = build('0100A00019DE0000', 'nvn', fixups=('RENDER_SCALE',))['DM_RENDER_SCALE']['preset']   # Hades II: its HUD scales with it
+        self.assertEqual((hades['battery'], hades['performance']), ('1.0', '1.0'))
+        with self.assertRaises(SystemExit) as e:
+            build_table(row('DM_X', meta='level=basic;preset=battery:1'))
+        self.assertIn('quick tile', str(e.exception))
         t = build_table(row('DM_A', 'choice', '1=One,2=Two?platform:mac', '1', 'preset=quality:2') + row('DM_B', 'toggle', 'on/off', '1', 'preset=battery:off')
                         + row('DM_C', 'range', '0.5:1:0.05', '1', 'preset=battery:0.5'))
-        self.assertEqual(t['DM_A']['preset'], {'battery': '1', 'quality': '1'}, 'an option this game does not offer, and a preset not named: the default')
-        self.assertEqual((t['DM_B']['preset'], t['DM_C']['preset']), ({'battery': 'off', 'quality': 'on'}, {'battery': '0.5', 'quality': '1'}))
+        self.assertEqual(t['DM_A']['preset'], {'battery': '1', 'quality': '1', 'performance': '1'}, 'an option this game does not offer, and a preset not named: the default')
+        self.assertEqual((t['DM_B']['preset'], t['DM_C']['preset']), ({'battery': 'off', 'quality': 'on', 'performance': 'on'}, {'battery': '0.5', 'quality': '1', 'performance': '1'}))
         for bad, why in [(row('DM_X', meta='preset=eco:1'), 'unknown preset'), (row('DM_X', meta='preset=battery:1,battery:0'), 'twice'),
                          (row('DM_X', meta='preset=battery:2'), 'never takes'), (row('DM_X', 'range', '0.5:1:0.05', '1', 'preset=battery:0.25'), 'never takes'),
                          (row('DM_X', 'range', '0.5:1:0.05', '1', 'preset=battery:low'), 'not a number'), (row('DM_X', 'choice', 'languages', 'en-US', 'preset=battery:ja'), 'only def')]:
@@ -461,6 +575,151 @@ class LauncherSettingsTests(unittest.TestCase):
         row = {'env': 'DM_X', 'kind': 'toggle', 'section': 'Picture', 'label': 'X', 'note': '', 'default': '1', 'on': '1', 'off': '0'}
         self.assertEqual(conforms({'schema': 1, 'game': BOTW, 'settings': [row]}, schema, schema), [])
         self.assertNotEqual(conforms({'schema': 1, 'game': BOTW, 'settings': [{**row, 'kind': 'slider'}]}, schema, schema), [])
+
+    def test_a_preset_switch_no_row_sets_draws_its_chip(self):   # Donkey Kong Bananza: Battery Saver holds its own controller at 30 (DM_FPS_CTL=hold30, hle_fctl.c), no row
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        def listed(gid):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                os.environ.pop('SETTINGS_PLATFORM', None)
+                return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+        bz = listed('040074A01BF12000')
+        self.assertIn('battery', bz['presets'])
+        self.assertEqual(bz['preset_env'], {'battery': {'DM_FPS_CTL': 'hold30', 'DM_DRS_LOWEST': '1', 'DM_BNZ_NDSR_RATE': '1', 'DM_BNZ_CUBE_INTERVAL': '16'}, 'quality': {'DM_NVN_PASS_ALT': '0', 'DM_NVN_CUBE_ALT': '0', 'DM_NVN_UP_BILINEAR': '0', 'DM_DRS_GPU_SCALE': '0', 'DM_NVN_LOSSY': '0'}})   # Battery Saver holds 30; Quality draws the visibility view and the environment cube every frame (no stale-depth keep), its upscaler by MetalFX (no bilinear stretch), and every render target lossless (every game's Quality)
+        for sw in ('DM_NVN_UP_BILINEAR', 'DM_NVN_CUBE_ALT'): self.assertNotIn(sw, {r['env'] for r in bz['settings']})   # no new row: the profile key turns it on, the Quality preset off
+        self.assertEqual(sorted(e for e in bz['moves']['battery'] if not any(r['env'] == e for r in bz['settings'])), ['DM_BNZ_CUBE_INTERVAL', 'DM_BNZ_NDSR_RATE', 'DM_DRS_LOWEST', 'DM_FPS_CTL'])   # it moves only those switches beside the rows
+        for sw in ('DM_FPS_CTL', 'DM_DRS_LOWEST', 'DM_BNZ_NDSR_RATE', 'DM_BNZ_CUBE_INTERVAL'):
+            self.assertNotIn(sw, {r['env'] for r in bz['settings']})   # no new row
+            self.assertNotIn(sw, bz['moves'].get('quality', []))
+        self.assertEqual(conforms(bz, schema, schema), [])
+        self.assertNotIn('balanced', bz['preset_env'])   # Balanced is the tested defaults: the headroom rules, no hold
+        self.assertEqual(listed(WONDER).get('preset_env'), {'quality': {'DM_NVN_LOSSY': '0'}})   # a game without one of its own: only every game's Quality switch (HOST_PRESET_ENV)
+        self.assertEqual(listed(BOTW)['preset_env'], {'battery': {'DM_BOTW_SHADOW': '720', 'DM_BOTW_TEX_LODBIAS': '1'}, 'quality': {'DM_NVN_LOSSY': '0'}})   # Breath of the Wild: Battery Saver's picture trades (its patches.py); GPU headroom off (2026-11-23), so Quality has only every game's switch (HOST_PRESET_ENV)
+
+    def test_battery_saver_holds_the_lowest_resolution(self):   # open list item 7: Battery Saver = 30 fps + the lowest resolution (nvn_drs_gpu.h hold, DM_DRS_LOWEST=1)
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        def listed(gid, fixups=()):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                os.environ.pop('SETTINGS_PLATFORM', None)
+                (Path(tmp) / 'main.fixups.tsv').write_text(''.join(f'# {k}\t1\n' for k in fixups))
+                return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+        oot = listed('0400486024DEC000', ('DYNAMIC_RESOLUTION',))
+        self.assertEqual(oot['preset_env'], {'battery': {'DM_DRS_LOWEST': '1'}, 'quality': {'DM_NVN_CUBE_ALT': '0', 'DM_NVN_LOSSY': '0'}})   # Battery Saver holds the lowest level; Quality as before, every render target lossless
+        self.assertIn('battery', oot['presets'])
+        self.assertIn('DM_DRS_LOWEST', oot['moves']['battery'])
+        for p in ('quality', 'performance', 'balanced'): self.assertNotIn('DM_DRS_LOWEST', oot['moves'].get(p, []))
+        self.assertNotIn('DM_DRS_LOWEST', {r['env'] for r in oot['settings']})   # no new row (few settings)
+        dr = next(r for r in oot['settings'] if r['env'] == 'DM_DYNAMIC_RESOLUTION')   # the hold needs the game's dynamic resolution, which Battery Saver keeps on
+        self.assertEqual((dr['default'], dr['preset']['battery']), ('1', '1'))
+        self.assertEqual(conforms(oot, schema, schema), [])
+        bz = listed('040074A01BF12000')
+        self.assertEqual(bz['preset_env']['battery'].get('DM_DRS_LOWEST'), '1')
+        self.assertEqual(bz['preset_env']['quality'].get('DM_DRS_GPU_SCALE'), '0')   # Quality: the controller off, so no hold either
+        # negative controls: games without the line give no hold; a profile may not ask the hold off (only 1), nor give it to another preset's value set
+        for gid in (WONDER, BOTW): self.assertNotIn('DM_DRS_LOWEST', str(listed(gid).get('preset_env', {})))
+        self.assertEqual(settings.PRESET_ENV['DM_DRS_LOWEST'], {'1'})
+
+    def test_battery_saver_may_draw_call_site_passes_every_other_frame(self):   # DM_NVN_PASS_ALT_LR=1, a preset's switch alone: off unless a profile's preset row sets it (pass_alternate_sites)
+        self.assertEqual(settings.PRESET_ENV['DM_NVN_PASS_ALT_LR'], {'1'})
+        OOT = '0400486024DEC000'
+        def listed(extra):
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp) / OOT; d.mkdir()
+                (d / 'game.tsv').write_text((ROOT / 'dm/games' / OOT / 'game.tsv').read_text(encoding='utf-8') + extra, encoding='utf-8')
+                with patch.object(settings.game, 'load', return_value=settings.game.Game(d)), patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                        patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                    os.environ.pop('SETTINGS_PLATFORM', None)
+                    (Path(tmp) / 'main.fixups.tsv').write_text('# DYNAMIC_RESOLUTION\t1\n')
+                    return settings.build(OOT, tmp, Path(tmp) / 'control.nacp')
+        on = listed('preset\tbattery\tDM_NVN_PASS_ALT_LR=1\n')
+        self.assertEqual(on['preset_env']['battery'].get('DM_NVN_PASS_ALT_LR'), '1')
+        for p in ('quality', 'balanced'): self.assertNotIn('DM_NVN_PASS_ALT_LR', on['preset_env'].get(p, {}))
+        self.assertNotIn('DM_NVN_PASS_ALT_LR', {r['env'] for r in on['settings']})   # no new row (few settings)
+        with self.assertRaises(SystemExit): listed('preset\tbattery\tDM_NVN_PASS_ALT_LR=0\n')   # only 1: off is the host's default
+
+    def test_luigis_mansion_3_quality_keeps_the_30_fps_budgets(self):   # DM_LM3_DRS60=0 (its patches.py drs60): Quality's full picture at 60; Balanced and Battery Saver take the default, 1
+        self.assertEqual(settings.PRESET_ENV['DM_LM3_DRS60'], {'0'})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+            os.environ.pop('SETTINGS_PLATFORM', None)
+            out = settings.build('0100DCA0064A6000', tmp, Path(tmp) / 'control.nacp')
+        self.assertEqual(out['preset_env']['quality'].get('DM_LM3_DRS60'), '0')
+        self.assertNotIn('DM_LM3_DRS60', str({p: v for p, v in out['preset_env'].items() if p != 'quality'}))
+        self.assertNotIn('DM_LM3_DRS60', {r['env'] for r in out['settings']})   # no new row (few settings)
+        self.assertEqual(out['presets'], ['battery', 'balanced', 'quality'])
+
+    def test_battery_saver_may_move_console_mode_to_handheld(self):   # settings.py TILE_PRESETS: the one quick tile a profile's preset row may move (NX18-X2.0 s1-ghidra P1)
+        self.assertEqual(settings.TILE_PRESETS, {'DM_OPMODE': {'battery': {'0'}}})
+        def listed(gid, extra=''):
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp) / gid; d.mkdir()
+                (d / 'game.tsv').write_text((ROOT / 'dm/games' / gid / 'game.tsv').read_text(encoding='utf-8') + extra, encoding='utf-8')
+                with patch.object(settings.game, 'load', return_value=settings.game.Game(d)), patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                        patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                    os.environ.pop('SETTINGS_PLATFORM', None)
+                    return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        for gid in ('01006A800016E000', '0100152000022000', '010074F013262000', '010069C01AB82000', '0100B04011742000'):   # Smash, MK8D, XC3, SMT V, MHR
+            with self.subTest(gid=gid):
+                out = listed(gid); rows = {r['env']: r for r in out['settings']}
+                op = rows['DM_OPMODE']
+                self.assertEqual((op['default'], op['preset'], op.get('level')), ('1', {'battery': '0', 'quality': '1', 'performance': '1'}, 'basic'))   # Handheld in Battery Saver; Balanced, Quality docked; still a quick tile
+                self.assertIn('battery', out['presets']); self.assertIn('DM_OPMODE', out['moves']['battery'])
+                self.assertNotIn('DM_OPMODE', out['moves'].get('quality', []))
+                self.assertNotIn('DM_OPMODE', str(out.get('preset_env', {})))   # the row itself moves: no host switch beside it
+                self.assertEqual(conforms(out, schema, schema), [])
+        lm3 = {r['env']: r for r in listed('0100DCA0064A6000')['settings']}
+        self.assertNotIn('preset', lm3['DM_OPMODE'], 'a game without the profile row: no preset touches Console mode')
+        smash = '01006A800016E000'
+        for bad in ('preset\tquality\tDM_OPMODE=0\n', 'preset\tbattery\tDM_OPMODE=1\n', 'preset\tbattery\tDM_LANG=ja\n', 'preset\tbattery\tDM_RUMBLE=0\n'):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as e: listed(smash, bad)   # only Handheld, only in Battery Saver, only Console mode
+            self.assertIn('a row no preset moves', str(e.exception))
+
+    def test_quality_never_gets_lossy_compression(self):   # DM_NVN_LOSSY (nvn_mtl.m lossy_why): on by default (Battery Saver, Balanced, Custom), 0 in every game's Quality (HOST_PRESET_ENV)
+        self.assertEqual(settings.HOST_PRESET_ENV, {'quality': {'DM_NVN_LOSSY': '0'}})
+        self.assertEqual(settings.PRESET_ENV['DM_NVN_LOSSY'], {'0'})   # a profile may only take it off, never on: on is the host's default
+        def listed(gid, host_env=None):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}), \
+                    patch.dict(settings.HOST_PRESET_ENV, host_env if host_env is not None else settings.HOST_PRESET_ENV, clear=host_env is not None):
+                os.environ.pop('SETTINGS_PLATFORM', None)
+                (Path(tmp) / 'main.fixups.tsv').write_text('# DYNAMIC_RESOLUTION\t1\n')
+                return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+        seen_quality = 0
+        for g in settings.game.all_games():
+            gid = g.id
+            try: out = listed(gid)
+            except SystemExit: continue   # a profile this list cannot be written for here (its own tests cover it)
+            penv = out.get('preset_env', {})
+            if 'quality' in out['presets']:
+                seen_quality += 1
+                self.assertEqual(penv['quality'].get('DM_NVN_LOSSY'), '0', f'{gid}: Quality keeps every render target lossless')
+                self.assertIn('DM_NVN_LOSSY', out['moves']['quality'])
+            for p in ('battery', 'balanced', 'performance'): self.assertNotIn('DM_NVN_LOSSY', penv.get(p, {}), f'{gid}: {p} keeps the host default, lossy where the rule allows')
+            self.assertNotIn('DM_NVN_LOSSY', {r['env'] for r in out['settings']}, 'no new row (few settings)')
+            self.assertEqual(out['presets'], listed(gid, {})['presets'], f'{gid}: the switch draws no chip of its own')
+        self.assertGreater(seen_quality, 0)
+
+    def test_battery_saver_takes_the_720p_display_class(self):   # Fire Emblem Fortune's Weave: DM_VI_BUFMAX=720 (hle_vi.c buf_max_cap), a preset's switch alone, no row (s2-ghidra P1)
+        def listed(gid):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                os.environ.pop('SETTINGS_PLATFORM', None)
+                (Path(tmp) / 'main.fixups.tsv').write_text('')
+                return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+        fe = listed('04007EF01F8AE000')
+        self.assertEqual(fe['preset_env']['battery'].get('DM_VI_BUFMAX'), '720')
+        self.assertIn('DM_VI_BUFMAX', fe['moves']['battery'])
+        self.assertNotIn('DM_VI_BUFMAX', {r['env'] for r in fe['settings']})   # no new row (few settings)
+        self.assertNotIn('DM_VI_BUFMAX', str(listed('040074A01BF12000').get('preset_env', {})))   # a game without the line keeps the host's answer
+        self.assertIn('720', settings.PRESET_ENV['DM_VI_BUFMAX'])
+        # Balanced (the defaults): the host's 1920x1080 answer with the game rendering 640x360 into it (its patches.py DM_FE_DLSS_3X, on by default) and MetalFX's spatial scaler
+        # for the stretch (present_upscale metalfx); Quality takes 960x540 again (DM_FE_DLSS_3X=0) with no cap
+        self.assertEqual(fe['preset_env']['quality'].get('DM_VI_BUFMAX'), '0')
+        self.assertEqual(fe['preset_env']['quality'].get('DM_FE_DLSS_3X'), '0')
+        for p in ('battery', 'balanced'): self.assertNotIn('DM_FE_DLSS_3X', fe['preset_env'].get(p, {}))
+        self.assertNotIn('DM_FE_DLSS_3X', {r['env'] for r in fe['settings']})   # no new row (few settings)
+        self.assertEqual(settings.game.Game(settings.game.find_dir('04007EF01F8AE000')).get('vi_bufmax', 'off'), 'off', 'Balanced keeps the host\'s answer')
+        up = next(r for r in fe['settings'] if r['env'] == 'DM_PRESENT_UPSCALE')
+        self.assertEqual((up['default'], up['preset']['battery'], up['preset']['quality']), ('metalfx', 'off', 'metalfx'))
+        bz = next(r for r in listed('040074A01BF12000')['settings'] if r['env'] == 'DM_PRESENT_UPSCALE')
+        self.assertEqual(bz['default'], 'off')   # every other game: Standard by default, as before
 
     def test_render_base_goes_into_the_render_scale_row(self):
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))

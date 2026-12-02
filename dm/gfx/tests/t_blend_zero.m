@@ -30,10 +30,28 @@ static const struct { int on, src, dst, eq; char a0, a1; uint32_t word; } rows[]
 };
 enum { NROWS = sizeof rows / sizeof *rows };
 static blend_st state(int r) { blend_st b = {.target = 0, .src_rgb = (uint64_t)rows[r].src, .dst_rgb = (uint64_t)rows[r].dst, .src_a = O, .dst_a = Z, .eq_rgb = (uint64_t)rows[r].eq, .eq_a = ADD}; return b; }
+// ONE + ZERO under ADD for colour and alpha on a float attachment is a direct write, blending off (upstream ce41059a4: LEGO Star Wars' bloom held +Inf in an R11G11B10F target
+// blended so); a state that reads the destination, or a unorm target, keeps blending
+static void replace_float_case(void) {
+    pso_key key = {.blend_en = 1, .chmask = 0xf};
+    key.cfmt[0] = MTLPixelFormatRG11B10Float;
+    key.blend[0] = state(0);
+    CHECK(!pso_desc(&key, nil, nil, nil, 0).colorAttachments[0].blendingEnabled);
+    key.cfmt[0] = MTLPixelFormatRGBA16Float;
+    CHECK(!pso_desc(&key, nil, nil, nil, 0).colorAttachments[0].blendingEnabled);
+    key.blend[0].dst_a = O;
+    CHECK(pso_desc(&key, nil, nil, nil, 0).colorAttachments[0].blendingEnabled);
+    key.blend[0] = state(2);
+    CHECK(pso_desc(&key, nil, nil, nil, 0).colorAttachments[0].blendingEnabled);
+    key.cfmt[0] = MTLPixelFormatRGBA8Unorm;
+    key.blend[0] = state(0);
+    CHECK(pso_desc(&key, nil, nil, nil, 0).colorAttachments[0].blendingEnabled);
+}
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc != 2) return 2;
     setenv("DM_MSL_DIR", argv[1], 1);
     mtl_init(); g_msl_dir = @(argv[1]);
+    replace_float_case();
     int on = bz_on();
     NSError *error = nil; NSString *source = [NSString stringWithContentsOfFile:[g_msl_dir stringByAppendingString:@"/blend.metal"] encoding:NSUTF8StringEncoding error:&error];
     id<MTLLibrary> lib = t4_lib(source, nil, &error);
@@ -64,7 +82,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     op_hdr end = {OP_END, 8}; memcpy(commands + used, &end, 8);
     #undef EMIT
     state_reset();
-    memset(&R, 0, sizeof R); mtl_sub_begin(); uint64_t handle = (uint64_t)commands; mtl_sub_index(&handle, 1); mtl_exec(commands);
+    memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands);
     id<MTLBuffer> pixels = [g_dev newBufferWithLength:256 * NROWS options:MTLResourceStorageModeShared];
     if (!pixels) abort();
     res_add(pixels); res_commit();   // the copy below writes it: resident as everything an encoder touches (t_mtl4.h)
@@ -75,13 +93,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int r = 0; r < NROWS; r++) {
         memset(&S.color, 0, sizeof S.color); S.color.blend_en = (uint32_t)rows[r].on; S.blend[0] = state(r);
         memset(g_pass.cfmt, 0, sizeof g_pass.cfmt); g_pass.cfmt[0] = MTLPixelFormatRGBA16Float; g_pso_lmap = NULL;
-        CHECK(bz_word() == (on ? rows[r].word : 0));
-        g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; CHECK(bz_word() == 0);   // not a float target: the option is the float blender's
+        CHECK(bz_word(g_pass.cfmt) == (on ? rows[r].word : 0));
+        g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; CHECK(bz_word(g_pass.cfmt) == 0);   // not a float target: the option is the float blender's
         g_pass.cfmt[0] = MTLPixelFormatRG11B10Float; g_pass.cfmt[1] = MTLPixelFormatRGBA16Float;
         static const uint8_t lmap[8] = {0xff, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}; g_pso_lmap = lmap;   // output 0 is physical target 1
-        CHECK(bz_word() == (on ? rows[r].word : 0));
+        CHECK(bz_word(g_pass.cfmt) == (on ? rows[r].word : 0));
         g_pso_lmap = NULL; S.color.blend_en = rows[r].on ? 2 : 0; S.blend[1] = state(r); memset(&S.blend[0], 0, sizeof S.blend[0]);
-        CHECK(bz_word() == (on ? rows[r].word << DMSH_BLEND_ZERO_BITS : 0));   // output 1's bits
+        CHECK(bz_word(g_pass.cfmt) == (on ? rows[r].word << DMSH_BLEND_ZERO_BITS : 0));   // output 1's bits
         // through draw_, which resets g_pso_lmap before it binds the draw's arguments: the word bz_bind sends is taken by the mapping first. A readable-tile merge's second phase,
         // output 0 at physical 1 (RGBA16F) while physical 0 is the first phase's normalized target: by physical index the guard would be off
         memset(&S.color, 0, sizeof S.color); S.color.blend_en = (uint32_t)rows[r].on; S.blend[0] = state(r); memset(&S.blend[1], 0, sizeof S.blend[1]); S.chmask.mask = 0xf;

@@ -34,8 +34,32 @@ class NroPack(unittest.TestCase):
         (dst / 'nro.tsv').write_text('# name\tsha256\tsize\tnrr\twhere\n' + self.row)
 
     def rewrite_process(self, cmd, **kwargs):
-        self.rewrites += 1; (Path(cmd[3]) / f'{cmd[4]}.patched.bin').write_bytes(b'rewritten')
+        self.rewrites += 1
+        out, mod = Path(cmd[3]), cmd[4]   # every output patch_nso.py writes for a module (build_ipa_from_nsp.py REWRITE_OUTPUT_EXTS)
+        (out / f'{mod}.patched.bin').write_bytes(b'rewritten')
+        (out / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+        (out / f'{mod}.gates.tsv').write_text('')
         return types.SimpleNamespace(poll=lambda: 0, returncode=0)
+
+    def test_missing_rewrite_product_invalidates_reuse(self):   # upstream fa180acb0: reuse wants every output of every module, not the rewritten code alone
+        self.build()
+        for missing in ('main.patched.bin', 'main.fixups.tsv', 'main.gates.tsv'):
+            with self.subTest(missing=missing):
+                (self.out / missing).unlink()
+                before = self.rewrites
+                self.build()
+                self.assertEqual(self.rewrites, before + 1)
+                self.assertTrue((self.out / missing).is_file())
+
+    def test_incomplete_staged_rewrite_fails_without_publishing(self):
+        def partial(cmd, **kwargs):
+            (Path(cmd[3]) / f'{cmd[4]}.patched.bin').write_bytes(b'only-bin')
+            return types.SimpleNamespace(poll=lambda: 0, returncode=0)
+        self.build()
+        (self.out / 'main.gates.tsv').unlink()
+        with mock.patch.object(nsp.subprocess, 'Popen', partial):
+            with self.assertRaisesRegex(nsp.BuildError, 'main.fixups.tsv.*main.gates.tsv'): self.build()
+        self.assertFalse((self.out / 'main.gates.tsv').exists(), 'the incomplete rewrite is not published')
 
     def build(self): nsp.rewrite(sys.executable, self.repo, self.exe, self.out, {}, self.logs, self.g)
 

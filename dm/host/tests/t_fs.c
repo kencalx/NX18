@@ -23,9 +23,10 @@ static int fake_clonefile(const char *src, const char *dst, uint32_t flags);
 #undef pwrite
 #undef clonefile
 ssize_t pwrite(int, const void *, size_t, off_t);
-static int g_clone_enotsup;                   // 1: clonefile fails as on HFS+ and exFAT (ENOTSUP), checked on disk images of both
+static int g_clone_enotsup, g_clone_err;      // g_clone_enotsup: clonefile fails as on HFS+ and exFAT (ENOTSUP); g_clone_err: injected clonefile errno
 static int fake_clonefile(const char *src, const char *dst, uint32_t flags) {
     if (g_clone_enotsup) { errno = ENOTSUP; return -1; }
+    if (g_clone_err) { errno = g_clone_err; return -1; }
     return clonefile(src, dst, flags);
 }
 
@@ -76,13 +77,30 @@ int main(void) {
     snprintf(rom, sizeof rom, "%s/rom", root); snprintf(overlay, sizeof overlay, "%s/overlay", root); snprintf(rdata, sizeof rdata, "%s/data", rom); snprintf(odata, sizeof odata, "%s/data", overlay);
     mkdir(rom, 0755); mkdir(overlay, 0755); mkdir(rdata, 0755); mkdir(odata, 0755);
     snprintf(fn, sizeof fn, "%s/same", rdata); put(fn, "base"); snprintf(fn, sizeof fn, "%s/same", odata); put(fn, "overlay"); snprintf(fn, sizeof fn, "%s/base", rdata); put(fn, "only-base"); snprintf(fn, sizeof fn, "%s/over", odata); put(fn, "only-overlay");
+    setenv("TMPDIR", root, 1);   // a profile's cvar overlay (game_cvar_mount) is written under the app's temporary folder: this test's own, removed at its end
     setenv("DM_ROMFS", rom, 1); setenv("DM_ROMFS_OVERLAY", overlay, 1); CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "mount RomFS with two layers (base + overlay)");
     size_t rom_cache = 0; CHECK(h_fs_QueryRomCacheIdx(&rom_cache, 0) == RES_OK && rom_cache == 0x1000, "SDK 19: the cache size overload with a program index");
     CHECK(h_fs_MountRomIdx("rom2", 0, NULL, 0) == RES_OK && read_fs("rom2:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "SDK 19: MountRom with a program index mounts the RomFS");
+    {   // the program's own index (Xenoblade Chronicles X's Switch 2 program mounts its index 1 as romo:) and another program's index both mount this program's RomFS, the host's only one
+        int own = (int)(DM_GAME_PROGRAM_ID & 0xfff), other = own ? 0 : 1;
+        CHECK(h_fs_MountRomIdx("own", own, NULL, 0) == RES_OK && read_fs("own:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "MountRom with this program's own index %d mounts its RomFS", own);
+        CHECK(h_fs_MountRomIdx("other", other, NULL, 0) == RES_OK && read_fs("other:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "MountRom with another program's index %d mounts this program's RomFS", other);
+    }
     CHECK(read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "overlay"), "the overlay file wins"); CHECK(read_fs("rom:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "falls back to the base when the overlay lacks the file");
     uint64_t rh; CHECK(h_fs_OpenFile(&rh, "rom:/data/same", MODE_WRITE) == RES_FAIL, "the two-layer mount refuses writes");
     CHECK(read_fs("rom:\\data\\over", got, sizeof got) && !strcmp(got, "only-overlay") && read_fs("rom:\\data\\base", got, sizeof got) && !strcmp(got, "only-base"), "backslashes separate as slashes do, in both layers");
     CHECK(h_fs_OpenFile(&rh, "rom:/data/base", MODE_READ) == RES_OK && rh && !(rh & 15), "a folder file's handle is 16-byte aligned, as a Horizon FileAccessor pointer is (%#llx)", (unsigned long long)rh); h_fs_CloseFile(rh);
+    static const char cvar_file[] = DM_GAME_CVAR_FILE, cvar_rows_[] = DM_GAME_CVAR_ROWS;
+    if (cvar_file[0] && !strncmp(cvar_rows_, "balanced ", 9)) {   // a profile with a cvar overlay (game_cvar_mount): this folder has no such file, so the
+        char cv[4096], cn[128]; const char *r = cvar_rows_ + 9; snprintf(fn, sizeof fn, "rom:%s", cvar_file);   // file served holds the balanced set alone,
+        snprintf(cn, sizeof cn, "\"%.*s\": ", (int)strcspn(r, " "), r);                                                       // the first row among it
+        CHECK(read_fs(fn, cv, sizeof cv) && cv[0] == '{' && strstr(cv, cn), "the profile's cvar file is served with its balanced set (%s)", cn);
+        CHECK(read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "overlay"), "the overlay folder still answers behind it");
+        // the game's file there but not readable (here a folder of its name): nothing served, so the game never gets the set without the file's own entries
+        char nofile[1200], cvdir[1400]; snprintf(nofile, sizeof nofile, "%s/rom-cvar-folder", root); mkdir(nofile, 0755); snprintf(cvdir, sizeof cvdir, "%s%s", nofile, cvar_file); mkdir(cvdir, 0755);
+        g_nmnt = 0; unsetenv("DM_ROMFS_OVERLAY"); setenv("DM_ROMFS", nofile, 1); atomic_store(&g_cvar_once, 0); g_cvar_root[0] = 0;
+        CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK && g_nmnt == 1 && !g_mnt[0].overlay[0] && !g_cvar_root[0], "a cvar file the host cannot read is not served (the game reads its own)");
+    }
     g_nmnt = 0;
     unsetenv("DM_ROMFS_OVERLAY");
     {   // game files that are neither a folder nor a file (a stale path, a fifo) stop the rom mount with a FATAL line, in a child so the abort does not end this test
@@ -104,6 +122,23 @@ int main(void) {
         memcpy(img, "DMROMFS1", 8); memcpy(img + 8, hd, sizeof hd); memcpy(img + 32, "helloxy", 7); memcpy(img + 39, e, sizeof e); memcpy(img + 39 + sizeof e, "dataabc", 7);
         char ip[1100]; snprintf(ip, sizeof ip, "%s/rom.img", root); FILE *f = fopen(ip, "wb"); fwrite(img, 1, sizeof img, f); fclose(f);
         setenv("DM_ROMFS", ip, 1); unsetenv("DM_ROMFS_OVERLAY"); CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "mount the image");
+        {   // DM_FSLOG names a file read from the image by the path it was opened with (it printed "?"), and starts at the first open even when that is an image entry (upstream 17cd080f4)
+            char lp[1100], line[256]; snprintf(lp, sizeof lp, "%s/fslog.tsv", root);
+            if (g_fslog) fclose(g_fslog);
+            g_fslog = NULL; g_fslog_ready = 0; setenv("DM_FSLOG", lp, 1);
+            CHECK(read_fs("rom:/data/c", got, sizeof got) && read_fs("rom:/data/a", got, sizeof got) && read_fs("rom:\\data\\c", got, sizeof got), "three image reads with DM_FSLOG");
+            if (g_fslog) fclose(g_fslog);
+            g_fslog = NULL; unsetenv("DM_FSLOG");
+            const char *want[] = {"\trom:/data/c\t0\t2\t", "\trom:/data/a\t0\t5\t", "\trom:\\data\\c\t0\t2\t"}; int lines = 0, ok = 1;
+            FILE *lf = fopen(lp, "r");
+            while (lf && fgets(line, sizeof line, lf)) { ok &= lines < 3 && strstr(line, want[lines]) != NULL; lines++; }
+            if (lf) fclose(lf);
+            CHECK(lf && lines == 3 && ok, "the log has the three reads, each under the path it was opened by (%d lines)", lines);
+            for (int mi = 0; mi < MAX_MOUNT; mi++) if (g_imgpath[mi]) {   // later cases mount other images into the same slots
+                for (uint64_t k = 0; k < g_mnt[mi].img->n; k++) free(g_imgpath[mi][k]);
+                free(g_imgpath[mi]); g_imgpath[mi] = NULL;
+            }
+        }
         CHECK(read_fs("rom:/data/a", got, sizeof got) && !strcmp(got, "hello"), "reads a file"); CHECK(read_fs("rom:/data/../data/c", got, sizeof got) && !strcmp(got, "xy"), "reads the next file, through ..");
         uint64_t h; size_t n = 0; int64_t sz = 0; char b[16] = {0};
         CHECK(h_fs_OpenFile(&h, "rom:/data/a", MODE_READ) == RES_OK && h_fs_ReadFile(&n, h, 3, b, 10) == RES_OK && n == 2 && !memcmp(b, "lo", 2), "a read stops at the end of the file (got %zu)", n);
@@ -127,6 +162,26 @@ int main(void) {
         CHECK(h_fs_ReadDirectory(&cnt, de, h, 4) == RES_OK && cnt == 3 && !strcmp(de[0].name, "a") && de[0].size == 5 && de[1].type == ENT_DIR && !strcmp(de[2].name, "c"), "lists a, b, c"); h_fs_CloseDirectory(h);
         CHECK(h_fs_OpenDirectory(&h, "rom:/", DIRMODE_FILE) == RES_OK && h_fs_ReadDirectory(&cnt, de, h, 4) == RES_OK && cnt == 0, "the file filter hides directories"); h_fs_CloseDirectory(h);
         CHECK(h_fs_OpenDirectory(&h, "rom:/data/b", DIRMODE_DIR | DIRMODE_FILE) == RES_OK && h_fs_DirCount(&cnt, h) == RES_OK && cnt == 0, "an empty directory"); h_fs_CloseDirectory(h);
+        {   // image directory handle streams via cursor without a snapshot: batched filtered reads, zeroed padding, and DirCount leaves cursor untouched
+            CHECK(h_fs_OpenDirectory(&h, "rom:/data", DIRMODE_FILE) == RES_OK && !((dirh_t *)h)->snap && ((dirh_t *)h)->img, "image directory opens with a cursor and no snapshot");
+            memset(de, 0xaa, sizeof de);
+            CHECK(h_fs_ReadDirectory(&cnt, de, h, 0) == RES_OK && cnt == 0, "a 0-entry read returns 0 and leaves the cursor at the start");
+            CHECK(h_fs_ReadDirectory(&cnt, de, h, 1) == RES_OK && cnt == 1 && !strcmp(de[0].name, "a") && de[0].type == ENT_FILE && de[0].size == 5, "first filtered 1-entry batch returns a");
+            int zero = 1; for (size_t i = 2; i < sizeof de[0].name; i++) zero &= !de[0].name[i];
+            for (size_t i = 0; i < sizeof de[0].pad0; i++) zero &= !de[0].pad0[i];
+            for (size_t i = 0; i < sizeof de[0].pad1; i++) zero &= !de[0].pad1[i];
+            CHECK(zero, "DirectoryEntry padding and name tail are zeroed");
+            CHECK(h_fs_DirCount(&cnt, h) == RES_OK && cnt == 2, "DirCount counts filtered files (2) mid-read");
+            CHECK(h_fs_ReadDirectory(&cnt, de, h, 1) == RES_OK && cnt == 1 && !strcmp(de[0].name, "c") && de[0].type == ENT_FILE && de[0].size == 2, "second batch skips directory b and returns c (cursor untouched by DirCount)");
+            CHECK(h_fs_ReadDirectory(&cnt, de, h, 1) == RES_OK && cnt == 0, "third batch reaches the end");
+            h_fs_CloseDirectory(h);
+            CHECK(h_fs_OpenDirectory(&h, "rom:/data", DIRMODE_DIR) == RES_OK && h_fs_DirCount(&cnt, h) == RES_OK && cnt == 1, "dir-only filter counts 1");
+            CHECK(h_fs_ReadDirectory(&cnt, de, h, 1) == RES_OK && cnt == 1 && !strcmp(de[0].name, "b") && de[0].type == ENT_DIR && de[0].size == 0, "dir-only batch returns b with size 0");
+            CHECK(h_fs_ReadDirectory(&cnt, de, h, 1) == RES_OK && cnt == 0, "dir-only second batch reaches the end");
+            h_fs_CloseDirectory(h);
+            CHECK(h_fs_OpenDirectory(&h, "rom:/data", 0) == RES_OK && h_fs_DirCount(&cnt, h) == RES_OK && cnt == 0 && h_fs_ReadDirectory(&cnt, de, h, 4) == RES_OK && cnt == 0, "mode 0 counts and lists nothing");
+            h_fs_CloseDirectory(h);
+        }
         g_nmnt = 0;
         char ov[1100], ovd[1200]; snprintf(ov, sizeof ov, "%s/imgov", root); snprintf(ovd, sizeof ovd, "%s/data", ov); mkdir(ov, 0755); mkdir(ovd, 0755);
         snprintf(fn, sizeof fn, "%s/a", ovd); put(fn, "mod"); snprintf(fn, sizeof fn, "%s/new", ovd); put(fn, "added");
@@ -307,11 +362,42 @@ int main(void) {
         h = 0; CHECK(h_fs_OpenDirectory(&h, "save:\\dir", DIRMODE_FILE) == RES_OK && h_fs_ReadDirectory(&cnt, de, h, 4) == RES_OK && cnt == 1 && !strcmp(de[0].name, "g"), "the directory lists g, not a name with backslashes (%s)", cnt ? de[0].name : "-"); h_fs_CloseDirectory(h);
     }
 
+    printf("⑦b a rename between two mounts is refused before either is touched, as Horizon refuses it (ResultRenameToOtherFileSystem)\n");
+    {   char rod[1100], tmpd[1100], q[1200]; int32_t t = -1;
+        snprintf(rod, sizeof rod, "%s/rodir", root); mkdir(rod, 0755); snprintf(tmpd, sizeof tmpd, "%s/tmpst", root); mkdir(tmpd, 0755);
+        CHECK(mount("rodir", rod, 1) == RES_OK && mount("tmpst", tmpd, 0) == RES_OK && mount_ex("dsave", save, 0, 1) == RES_OK && g_mnt[g_nmnt - 1].txn_root == g_mnt[0].txn_root,
+              "mount a read-only folder, a writable one and a second name for the save (one transaction)");
+        CHECK(h_fs_RenameFile("save:/dir/g", "rodir:/g") == RES_RENAME_OTHER_FS && h_fs_GetEntryType(&t, "save:/dir/g") == RES_OK, "a file into the read-only mount is refused, and stays");
+        snprintf(q, sizeof q, "%s/g", rod); CHECK(access(q, F_OK) != 0, "nothing is written into the read-only folder");
+        CHECK(h_fs_RenameDir("save:/dir", "tmpst:/dir") == RES_RENAME_OTHER_FS && h_fs_GetEntryType(&t, "save:/dir") == RES_OK && h_fs_GetEntryType(&t, "tmpst:/dir") != RES_OK,
+              "a directory into another writable mount is refused, and stays");
+        CHECK(h_fs_RenameFile("dsave:/dir/g", "save:/dir/h") == RES_RENAME_OTHER_FS && h_fs_GetEntryType(&t, "dsave:/dir/g") == RES_OK && h_fs_GetEntryType(&t, "save:/dir/h") != RES_OK,
+              "between two names of one save too: two mounts on Horizon");
+        CHECK(h_fs_RenameFile("dsave:/dir/g", "dsave:/dir/h") == RES_OK && h_fs_GetEntryType(&t, "save:/dir/h") == RES_OK, "on one mount the rename is made");
+        CHECK(h_fs_CreateFile("tmpst:/a", 0) == RES_OK && h_fs_RenameFile("tmpst:/a", "tmpst:/b") == RES_OK && h_fs_GetEntryType(&t, "tmpst:/b") == RES_OK, "and on a plain writable mount");
+    }
+
     printf("⑧ a save folder that cannot clone, and symlinks in recursive deletes\n");
     {   g_nmnt = 0; g_clone_enotsup = 1; int nf1 = g_nfail;
         CHECK(h_fs_MountSave("save", NULL) == RES_OK && g_mnt[0].ro && g_nfail == nf1 + 1, "clonefile ENOTSUP: the committed save mounts read-only and the front end is told once");
         CHECK(read_fs("save:/a", got, sizeof got) && !strcmp(got, "ok3"), "the committed save still reads (a = %s)", got);
         CHECK(write_save("save:/a", "lost") != RES_OK, "a write is refused");
+        {   // Repeated writes to a read-only mount keep failing, while their log lines are capped at 8 + 1 suppression notice
+            char logp[1200], line[1024]; snprintf(logp, sizeof logp, "%s/ro_log.txt", root);
+            int saved_err = dup(STDERR_FILENO), logfd = open(logp, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            int all_fail = 1, nlines = 0, nsup = 0;
+            atomic_store(&g_ro_write_logs, 0);
+            fflush(stderr); dup2(logfd, STDERR_FILENO); close(logfd);
+            for (int k = 0; k < 20; k++) if (write_save("save:/a", "lost") != RES_FAIL) all_fail = 0;
+            fflush(stderr); dup2(saved_err, STDERR_FILENO); close(saved_err);
+            FILE *lf = fopen(logp, "r");
+            while (lf && fgets(line, sizeof line, lf)) {
+                if (strstr(line, "fs write to a read-only mount:")) nlines++;
+                if (strstr(line, "(suppressing further messages)")) nsup++;
+            }
+            if (lf) fclose(lf);
+            CHECK(all_fail && nlines == 9 && nsup == 1, "20 read-only writes all fail and emit 8 lines + 1 suppression notice (got %d lines, %d notice)", nlines, nsup);
+        }
         snprintf(p, sizeof p, "%s/a", save); CHECK(same(p, "ok3"), "committed a is still ok3");
         g_clone_enotsup = 0; g_nmnt = 0;
         CHECK(h_fs_MountSave("save", NULL) == RES_OK && !g_mnt[0].ro, "with cloning back, the save mounts writable");
@@ -381,6 +467,171 @@ int main(void) {
         CHECK(h_fs_MountSave("save", NULL) == RES_OK && h_fs_OpenFile(&h, "save:/savedata0.bin", MODE_READ) != RES_OK, "an erased file stays erased at the next mount");
         CHECK(read_fs("save:/both.bin", got, sizeof got) && !strcmp(got, "new") && read_fs("save:/m/a", got, sizeof got) && !strcmp(got, "ma"), "a second mount changes nothing else");
 #undef OLD
+        g_nmnt = 0;
+    }
+
+    printf("⑩ stale writable handles refused after rollback (upstream 9a4a3c5f8)\n");
+    {   char s1[1100], s2[1100], f1[1200], f2[1200];
+        snprintf(s1, sizeof s1, "%s/stale1", root); snprintf(s2, sizeof s2, "%s/stale2", root);
+        mkdir(s1, 0755); mkdir(s2, 0755);
+        unsetenv("DM_TEST_FS_FAIL"); unsetenv("DM_TEST_FS_FAILAT");
+        setenv("DM_SAVE", s1, 1); g_nmnt = 0;
+        CHECK(h_fs_MountSave("save", NULL) == RES_OK && mount_ex("save2", s2, 0, 1) == RES_OK, "mount two independent transactional saves");
+        CHECK(h_fs_CreateFile("save:/stale", 0) == RES_OK && write_save("save:/stale", "orig") == RES_OK && h_fs_Commit("save") == RES_OK, "commit original bytes to save:/stale");
+        CHECK(h_fs_CreateFile("save2:/peer", 0) == RES_OK && write_save("save2:/peer", "peer0") == RES_OK && h_fs_Commit("save2") == RES_OK, "commit original bytes to save2:/peer");
+        uint64_t h = 0, h2 = 0, h_new = 0;
+        CHECK(h_fs_OpenFile(&h, "save:/stale", MODE_WRITE) == RES_OK, "open writable handle on save:/stale");
+        CHECK(h_fs_OpenFile(&h2, "save2:/peer", MODE_WRITE) == RES_OK, "open writable handle on unaffected save2:/peer");
+        g_mode = 1; g_calls = 0;
+        CHECK(h_fs_WriteFile(h, 0, "bad", 3, NULL) == RES_FAIL, "injected zero-byte write fails and taints save");
+        g_mode = 0;
+        CHECK(h_fs_Commit("save") == RES_FAIL, "commit rolls back save while handle h remains open");
+        snprintf(f1, sizeof f1, "%s/stale", s1); snprintf(f2, sizeof f2, "%s/peer", s2);
+        CHECK(same(f1, "orig"), "committed save:/stale remains orig after rollback");
+        CHECK(h_fs_WriteFile(h, 0, "after", 5, NULL) == RES_FAIL, "WriteFile refuses the stale handle after rollback");
+        CHECK(h_fs_SetFileSize(h, 1) == RES_FAIL, "SetFileSize refuses the stale handle after rollback");
+        CHECK(h_fs_SetFileSize(h2, 5) == RES_OK && h_fs_WriteFile(h2, 0, "peer1", 5, NULL) == RES_OK, "the other transaction's handle still writes and resizes");
+        h_fs_CloseFile(h2);
+        CHECK(h_fs_Commit("save2") == RES_OK && same(f2, "peer1"), "the other transaction commits peer1");
+        h_fs_CloseFile(h);
+        CHECK(h_fs_OpenFile(&h_new, "save:/stale", MODE_WRITE) == RES_OK, "close and reopen save:/stale (fd reuse)");
+        CHECK(h_fs_SetFileSize(h_new, 8) == RES_OK && h_fs_WriteFile(h_new, 0, "replaced", 8, NULL) == RES_OK, "the reopened handle writes");
+        h_fs_CloseFile(h_new);
+        CHECK(h_fs_Commit("save") == RES_OK && same(f1, "replaced"), "commit succeeds and save:/stale holds replaced");
+        g_nmnt = 0;
+    }
+
+    printf("⑪ save data size from control.nacp, ExtendSaveData records (upstream 325b9973a)\n");
+    {   char sroot[1100], sdir[1200], nacp_path[1200], rec[1300], drec[1300], tmp[1300], rom2[1200];
+        snprintf(sroot, sizeof sroot, "%s/savesize", root); mkdir(sroot, 0755);
+        snprintf(sdir, sizeof sdir, "%s/save", sroot);
+        snprintf(nacp_path, sizeof nacp_path, "%s/control.nacp", sroot);
+        snprintf(rec, sizeof rec, "%s.size", sdir); snprintf(drec, sizeof drec, "%s_device.size", sdir);
+        const uint64_t uid1[2] = {1, 2}, uid2[2] = {3, 4};   // one player: any user's account save is DM_SAVE's
+        int64_t size = -1, journal = -1;
+        setenv("DM_SAVE", sdir, 1); setenv("DM_CONTROL_NACP", nacp_path, 1);
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (256 << 20) && journal == (16 << 20), "no control.nacp and no record: 256 MB / 16 MB");
+        size = journal = -1;
+        CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "device save: no control.nacp and no record: 256 MB / 16 MB");
+        size = journal = -1;
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "size max without control.nacp: 256 MB / 16 MB");
+        // without control.nacp there is no extension limit (NX 18's packed apps carry none; upstream caps at 256 MB / 16 MB): a growth succeeds and is recorded
+        CHECK(h_fs_ExtendSave(uid1, 256 << 20, 16 << 20) == RES_OK && access(rec, F_OK) != 0, "no control.nacp: an extension to the current size succeeds, no record written");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20),
+              "no control.nacp: growth past 256 MB / 16 MB succeeds and is recorded");
+        CHECK(h_fs_ExtendDeviceSave((int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20),
+              "device, no control.nacp: the same");
+        unlink(rec); unlink(drec);
+        // records past the limit an older build wrote: the max stays the title's, the record answers and takes what it holds, and grows no further past the limit
+        put(rec, "536870912 33554432\n"); put(drec, "536870912 8388608\n");   // 512 / 32 MiB account, 512 / 8 MiB device (its journal under the limit)
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "a record past the limit: the size max is still 256 MB / 16 MB");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20), "and the record's 512 / 32 MiB is the save's size");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)300 << 20, 16 << 20) == RES_OK, "extensions within the record succeed");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)600 << 20, 32 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)600 << 20, 48 << 20) == RES_OK, "without control.nacp, growth past it succeeds too");
+        CHECK(h_fs_ExtendDeviceSave((int64_t)512 << 20, 16 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == (16 << 20),
+              "a journal under the limit still grows to it, the data size kept");
+        CHECK(h_fs_ExtendDeviceSave((int64_t)512 << 20, 20 << 20) == RES_OK, "and further");
+        unlink(rec); unlink(drec);
+        put(nacp_path, "short");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (256 << 20) && journal == (16 << 20), "a short control.nacp: 256 MB / 16 MB");
+        // account 62 MB / 1 MB, device 32 MB / 2 MB, no max
+        static uint8_t snacp[0x4000]; memset(snacp, 0, sizeof snacp);
+        const int64_t acc[2] = {62 << 20, 1 << 20}, dev[2] = {32 << 20, 2 << 20};
+        memcpy(snacp + 0x3080, acc, sizeof acc); memcpy(snacp + 0x3090, dev, sizeof dev);
+        FILE *f = fopen(nacp_path, "wb"); fwrite(snacp, 1, sizeof snacp, f); fclose(f);
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (62 << 20) && journal == (1 << 20), "UserAccountSaveDataSize / JournalSize from control.nacp");
+        CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (32 << 20) && journal == (2 << 20), "DeviceSaveDataSize / JournalSize from control.nacp");
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (62 << 20) && journal == (1 << 20), "size max: the base size when control.nacp declares no max");
+        {   // DM_CONTROL_NACP unset: control.nacp beside the game files (DM_ROMFS), as the NSP script extracts them
+            char romfs[1300]; snprintf(rom2, sizeof rom2, "%s/v0", sroot); mkdir(rom2, 0755); snprintf(romfs, sizeof romfs, "%s/RomFS", rom2); mkdir(romfs, 0755);
+            char beside[1300]; snprintf(beside, sizeof beside, "%s/control.nacp", rom2); f = fopen(beside, "wb"); fwrite(snacp, 1, sizeof snacp, f); fclose(f);
+            const char *was = getenv("DM_ROMFS"); char keep[1200]; snprintf(keep, sizeof keep, "%s", was ? was : "");
+            unsetenv("DM_CONTROL_NACP"); strlcat(romfs, "/", sizeof romfs); setenv("DM_ROMFS", romfs, 1);
+            CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (62 << 20) && journal == (1 << 20), "control.nacp found beside DM_ROMFS (trailing slash)");
+            if (*keep) setenv("DM_ROMFS", keep, 1); else unsetenv("DM_ROMFS");
+            setenv("DM_CONTROL_NACP", nacp_path, 1);
+        }
+        CHECK(h_fs_ExtendSave(uid1, 64 << 20, 1 << 20) == RES_EXT_SIZE_TOO_LARGE && access(rec, F_OK) != 0, "no max: growth past the base is ResultExtensionSizeTooLarge");
+        CHECK(h_fs_ExtendDeviceSave(48 << 20, 2 << 20) == RES_EXT_SIZE_TOO_LARGE, "device, no max: growth past the base is ResultExtensionSizeTooLarge");
+        CHECK(h_fs_ExtendSave(uid1, 62 << 20, 1 << 20) == RES_OK && access(rec, F_OK) != 0, "within the base: success, no record written");
+        const int64_t partial_mx[2] = {128 << 20, 0}; memcpy(snacp + 0x3148, partial_mx, sizeof partial_mx);
+        f = fopen(nacp_path, "wb"); fwrite(snacp, 1, sizeof snacp, f); fclose(f);
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (128 << 20) && journal == (1 << 20), "a partial max (journal 0) is never below the base journal");
+        const int64_t mx[2] = {128 << 20, 8 << 20}, dmx[2] = {64 << 20, 4 << 20};
+        memcpy(snacp + 0x3148, mx, sizeof mx); memcpy(snacp + 0x3158, dmx, sizeof dmx);
+        f = fopen(nacp_path, "wb"); fwrite(snacp, 1, sizeof snacp, f); fclose(f);
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (128 << 20) && journal == (8 << 20), "UserAccountSaveDataSizeMax / JournalSizeMax from control.nacp");
+        CHECK(h_fs_ExtendSave(uid1, -1, 0) == RES_INVALID_SIZE && h_fs_ExtendSave(uid1, 64 << 20, -1) == RES_INVALID_SIZE, "a negative size or journal is ResultInvalidSize");
+        CHECK(h_fs_ExtendDeviceSave(-1, 0) == RES_INVALID_SIZE && h_fs_ExtendDeviceSave(48 << 20, -1) == RES_INVALID_SIZE, "device: a negative size or journal is ResultInvalidSize");
+        CHECK(h_fs_ExtendSave(uid1, 129 << 20, 4 << 20) == RES_EXT_SIZE_TOO_LARGE && h_fs_ExtendSave(uid1, 96 << 20, 9 << 20) == RES_EXT_SIZE_TOO_LARGE, "past the max: ResultExtensionSizeTooLarge");
+        CHECK(h_fs_ExtendDeviceSave(65 << 20, 4 << 20) == RES_EXT_SIZE_TOO_LARGE && h_fs_ExtendDeviceSave(48 << 20, 5 << 20) == RES_EXT_SIZE_TOO_LARGE, "device, past the max: ResultExtensionSizeTooLarge");
+        CHECK(h_fs_ExtendSave(uid1, (96 << 20) + 1, 4 << 20) == RES_EXT_SIZE_INVALID && h_fs_ExtendSave(uid1, 96 << 20, (4 << 20) + 1) == RES_EXT_SIZE_INVALID, "growth not a multiple of 1 MiB: ResultExtensionSizeInvalid");
+        CHECK(access(rec, F_OK) != 0, "refused extensions write no record");
+        CHECK(h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (96 << 20) && journal == (4 << 20), "the size after an extension is the extended one");
+        CHECK(same(rec, "100663296 4194304\n"), "the record beside DM_SAVE: <save>.size");
+        CHECK(h_fs_ExtendSave(uid1, 112 << 20, 0) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (112 << 20) && journal == (4 << 20), "journal 0 grows the data and keeps the journal");
+        CHECK(h_fs_ExtendSave(uid1, 0, 8 << 20) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (112 << 20) && journal == (8 << 20), "size 0 grows the journal and keeps the data");
+        CHECK(h_fs_ExtendSave(uid1, 80 << 20, 2 << 20) == RES_OK && h_fs_ExtendSave(uid1, (80 << 20) + 1, (2 << 20) + 1) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (112 << 20) && journal == (8 << 20), "smaller sizes succeed and never shrink it");
+        CHECK(h_fs_SaveSize(&size, &journal, uid2) == RES_OK && size == (112 << 20) && journal == (8 << 20) && h_fs_SaveSize(&size, &journal, NULL) == RES_OK && size == (112 << 20), "one player: any user's account save size is DM_SAVE's");
+        CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (32 << 20) && journal == (2 << 20), "the device save's size is not the account save's extension");
+        CHECK(h_fs_ExtendDeviceSave(48 << 20, 4 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (48 << 20) && journal == (4 << 20) && same(drec, "50331648 4194304\n"), "the device save's own record: <save>_device.size");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (112 << 20) && journal == (8 << 20), "the account save's size is not the device save's extension");
+        {   char slash[1300]; snprintf(slash, sizeof slash, "%s//", sdir); setenv("DM_SAVE", slash, 1);
+            CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (112 << 20), "DM_SAVE with trailing slashes: the same record"); setenv("DM_SAVE", sdir, 1); }
+        put(rec, "garbage\n");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (62 << 20) && journal == (1 << 20), "a damaged record: the control data's base");
+        char bad_save[1200]; snprintf(bad_save, sizeof bad_save, "%s/missing_dir/save", sroot); setenv("DM_SAVE", bad_save, 1);
+        CHECK(h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) == RES_FAIL, "a record that cannot be written: failure (no folder)");
+        char blk_save[1200], brec[1300]; snprintf(blk_save, sizeof blk_save, "%s/blocked", sroot);
+        snprintf(brec, sizeof brec, "%s.size", blk_save); mkdir(brec, 0755); snprintf(tmp, sizeof tmp, "%s.tmp", brec);
+        setenv("DM_SAVE", blk_save, 1);
+        CHECK(h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) == RES_FAIL && access(tmp, F_OK) != 0, "a record that cannot be renamed into place: failure, no .tmp left");
+        rmdir(brec); setenv("DM_SAVE", sdir, 1);
+        CHECK(h_fs_SaveSize(&size, NULL, uid1) == RES_OK && h_fs_SaveSize(NULL, &journal, uid1) == RES_OK && h_fs_DeviceSaveSize(NULL, NULL) == RES_OK && h_fs_SaveSizeMax(NULL, NULL) == RES_OK, "null outputs are taken");
+        unsetenv("DM_SAVE");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (62 << 20) && journal == (1 << 20), "DM_SAVE unset: the control data's size");
+        CHECK(h_fs_ExtendSave(uid1, 64 << 20, 1 << 20) == RES_FAIL && h_fs_ExtendDeviceSave(48 << 20, 4 << 20) == RES_FAIL, "DM_SAVE unset: an extension fails");
+        unsetenv("DM_CONTROL_NACP");
+    }
+
+    printf("⑫ final save publication failure notifies the front end and stays retryable\n");
+    {   char s3[1100], w3[1200], f3[1200], wf3[1200], neu[1200], tgt[1200];
+        snprintf(s3, sizeof s3, "%s/pubfail", root); snprintf(w3, sizeof w3, "%s.work", s3);
+        snprintf(f3, sizeof f3, "%s/slot", s3); snprintf(wf3, sizeof wf3, "%s/slot", w3);
+        snprintf(neu, sizeof neu, "%s.new", s3); snprintf(tgt, sizeof tgt, "%s/pubtarget", root);
+        mkdir(s3, 0755); mkdir(tgt, 0755);
+        unsetenv("DM_TEST_FS_FAIL"); unsetenv("DM_TEST_FS_FAILAT");
+        setenv("DM_SAVE", s3, 1); g_nmnt = 0;
+        CHECK(h_fs_MountSave("save", NULL) == RES_OK, "mount transactional save for final-publish test");
+        CHECK(h_fs_CreateFile("save:/slot", 0) == RES_OK && write_save("save:/slot", "base") == RES_OK && h_fs_Commit("save") == RES_OK, "commit initial base bytes");
+        // Single-mount Commit: final clone ENOSPC notifies once with ENOSPC, preserves committed bytes and clean work tree, and retry publishes without another alert.
+        CHECK(write_save("save:/slot", "edit1") == RES_OK, "write edit1 to working save");
+        int nf0 = g_nfail; g_lasterr = 0; g_clone_err = ENOSPC;
+        CHECK(h_fs_Commit("save") == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOSPC,
+              "Commit returns failure and notifies once with ENOSPC on final clone failure (count=%d errno=%d)", g_nfail - nf0, g_lasterr);
+        CHECK(same(f3, "base") && same(wf3, "edit1") && access(neu, F_OK) != 0,
+              "Commit failure keeps previous committed bytes, preserves clean work save, and leaves no .new");
+        g_clone_err = 0;
+        CHECK(h_fs_Commit("save") == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit1"),
+              "clearing fault and retrying Commit publishes edit1 without another alert");
+        // Mount-list Commit: same contract through h_fs_CommitList.
+        const char *list[] = {"save"};
+        CHECK(write_save("save:/slot", "edit2") == RES_OK, "write edit2 to working save");
+        nf0 = g_nfail; g_lasterr = 0; g_clone_err = ENOSPC;
+        CHECK(h_fs_CommitList(list, 1) == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOSPC,
+              "CommitList returns failure and notifies once with ENOSPC on final clone failure (count=%d errno=%d)", g_nfail - nf0, g_lasterr);
+        CHECK(same(f3, "edit1") && same(wf3, "edit2") && access(neu, F_OK) != 0,
+              "CommitList failure keeps previous committed bytes, preserves clean work save, and leaves no .new");
+        g_clone_err = 0;
+        CHECK(h_fs_CommitList(list, 1) == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit2"),
+              "clearing fault and retrying CommitList publishes edit2 without another alert");
+        // Stale .new cleanup failure (rm_tree refuses symlink to directory with ENOTDIR) also notifies with original errno and stays retryable.
+        CHECK(write_save("save:/slot", "edit3") == RES_OK && symlink(tgt, neu) == 0, "stage edit3 with unremovable stale .new symlink");
+        nf0 = g_nfail; g_lasterr = 0;
+        CHECK(h_fs_Commit("save") == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOTDIR && same(f3, "edit2") && same(wf3, "edit3"),
+              "Commit notifies once with ENOTDIR when clearing stale .new fails and preserves committed/work saves");
+        CHECK(unlink(neu) == 0 && h_fs_Commit("save") == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit3"),
+              "removing stale .new and retrying Commit publishes edit3 without another alert");
         g_nmnt = 0;
     }
 

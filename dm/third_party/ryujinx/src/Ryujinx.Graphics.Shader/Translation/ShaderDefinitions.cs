@@ -49,6 +49,11 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public ImapPixelType[] ImapTypes { get; }
         public bool IaIndexing { get; private set; }
+
+        // nxnative: the user attribute locations (bit n: location n) an Ampere pixel shader's IPA reads at the centroid (sample location 1, bits 76..77), and those
+        // it reads at the pixel centre or at an offset from it (DecoderAmpere.FillBlockAmpere). A centroid one is declared Centroid; one read both ways is refused (InstEmit.AIpa)
+        public int CentroidInputs { get; set; }
+        public int CenterInputs { get; set; }
         public bool OaIndexing { get; private set; }
 
         public int OmapTargets { get; }

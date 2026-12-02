@@ -7,11 +7,17 @@ game still needs a workaround; enrolling a patch requires checking that assumpti
 A rule covers one function ({name, size, fingerprints, cuts}) or several that must change
 together ({name, functions: [{size, fingerprints, cuts}, ...]}): a multi-function rule
 applies only when every one of its functions matches, never in part.
+A rule can identify a short callee through a direct call in a uniquely matched
+caller ({called_by: {size, fingerprints, call}}), checking the callee's own
+fingerprint and original bytes at the resolved target.
 A frame-step rule ({name, size, fingerprints, stub}; patch_nso.py MATCH_FRAME_STEP) locates
 one function the same way and hands its start to the stub, which writes its sites there.
+Its others may name a short callee the same way ({size, fingerprints, called_by}).
 An anchored frame-step rule ({name, calls, find, stub, reviewed}) locates instead the one function that
 calls an imported symbol, whatever else changed in it, and its find(fn) reads that function
 and returns the site it checked (its own assumptions included) or raises MatchError.
+An observation-gate rule ({name, size, fingerprints, gates}; patch_nso.py MATCH_OBS) locates
+its function the same way and gives the OBS rows of its gates there, each original word checked.
 No fuzzy matching or guessed function boundaries; every locator finds exactly one place
 with its assumptions checked, or none.
 """
@@ -177,7 +183,7 @@ class Image:
                     cuts=[(offset - start, old, new, name)])
         validate(rule)
         if self.image[offset:offset + len(bytes.fromhex(old))] != bytes.fromhex(old): raise MatchError('original bytes do not match')
-        self.match(rule)  # an authoring tool must reject an ambiguous reference too
+        _same_cuts(self.match(rule), [(offset, old, new)])  # an authoring tool must reject an ambiguous reference too, and the rule must give back the cut on its own build
         return rule
 
     def patch_recipe(self, cuts, name) -> dict:
@@ -191,7 +197,22 @@ class Image:
         fns = [dict(size=self.functions[s] - s, fingerprints=[self.fingerprint(s)], cuts=c) for s, c in sorted(functions.items())]
         rule = dict(name=name, **fns[0]) if len(fns) == 1 else dict(name=name, functions=fns)
         validate(rule)
-        self.match_patch(rule)
+        _same_cuts(self.match_patch(rule), [c[:3] for c in cuts])
+        return rule
+
+    def gate_recipe(self, gates, name) -> dict:
+        """One MATCH_OBS rule from a build's reviewed OBS rows [(offset, number, original word, reason)], grouped by function; the caller must validate another build"""
+        functions = {}
+        for offset, number, word, reason in gates:
+            starts = [s for s, e in self.functions.items() if s <= offset and offset + 4 <= e]
+            if len(starts) != 1: raise MatchError(f'gate at {offset:#x} must belong to exactly one complete unwind function')
+            if f'{struct.unpack_from("<I", self.image, offset)[0]:08x}' != word.lower(): raise MatchError(f'original word does not match at {offset:#x}')
+            functions.setdefault(starts[0], []).append((offset - starts[0], number, word.lower(), reason))
+        fns = [dict(size=self.functions[s] - s, fingerprints=[self.fingerprint(s)], gates=g) for s, g in sorted(functions.items())]
+        rule = dict(name=name, **fns[0]) if len(fns) == 1 else dict(name=name, functions=fns)
+        got = self.match_gates(rule)
+        if sorted(g[:3] for g in got) != sorted((o, n, w.lower()) for o, n, w, _ in gates):
+            raise MatchError('the rule does not give back the registered gates on their own build')
         return rule
 
     def locate(self, size, fingerprints):
@@ -205,9 +226,28 @@ class Image:
         if len(matches) != 1: raise MatchError(f'{len(matches)} matching functions (need exactly one)')
         return matches[0]
 
+    def locate_callee(self, size, fingerprints, caller):
+        """The start of the function the direct call at caller['call'] in the one function matching the caller's size and fingerprints reaches, checked by its own size
+        and fingerprint (a short function whose fingerprint alone is ambiguous); MatchError otherwise"""
+        site = self.locate(caller['size'], caller['fingerprints']) + caller['call']
+        word, = struct.unpack_from('<I', self.image, site)
+        if word & 0xfc000000 != 0x94000000:
+            raise MatchError(f'expected a direct call at {site:#x}')
+        start = site + 4 * _signed(word & 0x3ffffff, 26)
+        if (self.functions.get(start) != start + size
+                or self.fingerprint(start) not in fingerprints):
+            raise MatchError(f'callee at {start:#x} does not match')
+        return start
+
     def match(self, rule):
         validate(rule)
-        start = self.locate(rule['size'], rule['fingerprints'])
+        caller = rule.get('called_by')
+        if caller is None:
+            start = self.locate(rule['size'], rule['fingerprints'])
+        else:
+            start = self.locate_callee(rule['size'], rule['fingerprints'], caller)
+        if 'check' in rule:   # relocated data the patch assumes (upstream NXNative 3dbc8295c): raises MatchError when it differs
+            rule['check'](self, start)
         cuts = []
         for delta, old, new, reason in rule['cuts']:
             off = start + delta
@@ -231,6 +271,22 @@ class Image:
         if misses: raise MatchError('; '.join(misses) + (f'; the other {n - len(misses)} matched' if len(misses) < n else ''))
         return cuts
 
+    def match_gates(self, rule):
+        """The OBS rows (offset, number, original word, reason) of an observation-gate rule, located as a cut rule is (every function exactly once, original words checked), or MatchError"""
+        validate_gates(rule)
+        numbers = [g[1] for fn in rule.get('functions', [rule]) for g in fn['gates']]
+        return [(off, n, f'{struct.unpack("<I", bytes.fromhex(old))[0]:08x}', why) for (off, old, _, why), n in zip(self.match_patch(_gates_as_cuts(rule)), numbers)]
+
+
+def validate_called_by(caller, name):
+    """called_by = {size, fingerprints, call}: the caller, matched by its size and fingerprints, and the function-relative offset of its direct call to the function"""
+    if not isinstance(caller, dict) or set(caller) != {'size', 'fingerprints', 'call'}:
+        raise ValueError('called_by needs the caller size, fingerprints and call offset')
+    validate_function(dict(caller, name=name))
+    call = caller['call']
+    if not isinstance(call, int) or call % 4 or not 0 <= call < caller['size']:
+        raise ValueError('invalid function-relative call')
+
 
 def validate_function(rule):
     """The function part of a rule: a name, its size and its fingerprints"""
@@ -242,15 +298,22 @@ def validate_function(rule):
 
 def validate_stub(rule):
     """A frame-step rule (patch_nso.py MATCH_FRAME_STEP): {name, size, fingerprints, stub[, others]}, stub(ctx) writing its sites at ctx.base + offsets inside the function;
-    others = {label: {size, fingerprints}} names more functions the stub patches or depends on (fields it reads), each found the same way (ctx.others[label], None when not
-    exactly one matches). Or anchored: {name, calls, find, stub, reviewed}, the one function that calls the imported symbol calls; find(fn) (a Function) returns what the stub
-    needs (ctx.found) after checking its assumptions, or raises MatchError; reviewed lists what find returned on the builds checked by hand (the binding page and the tests run
-    the stub with each)"""
+    others = {label: {size, fingerprints[, called_by]}} names more functions the stub patches or depends on (fields it reads), each found the same way, or a short one through
+    the direct call of a matched caller (called_by, as in a cut rule) (ctx.others[label], None when not exactly one matches). Or anchored: {name, calls, find, stub, reviewed[, others]},
+    the one function that calls the imported symbol calls; find(fn) (a Function) returns what the stub needs (ctx.found) after checking its assumptions (or (found, {label: start})
+    when others names companion functions located together, all or nothing), or raises MatchError; reviewed lists what find returned on the builds checked by hand (the binding
+    page and the tests run the stub with each)"""
     if 'calls' in rule:
-        if set(rule) != {'name', 'calls', 'find', 'stub', 'reviewed'}: raise ValueError('an anchored frame-step rule needs name, calls, find, stub and reviewed, and nothing else')
+        if not {'name', 'calls', 'find', 'stub', 'reviewed'} <= set(rule) <= {'name', 'calls', 'find', 'stub', 'reviewed', 'others'}:
+            raise ValueError('an anchored frame-step rule needs name, calls, find, stub and reviewed (and may name others)')
         if not isinstance(rule['reviewed'], (list, tuple)) or not rule['reviewed']: raise ValueError('an anchored frame-step rule lists what find returned on the reviewed builds')
         if not rule['name'] or not isinstance(rule['calls'], str) or not rule['calls']: raise ValueError('an anchored frame-step rule names the imported symbol it calls')
         if not callable(rule['find']) or not callable(rule['stub']): raise ValueError('an anchored frame-step rule\'s find and stub must be functions')
+        if 'others' in rule:
+            labels = rule['others']
+            if (not isinstance(labels, (list, tuple)) or not labels or len(set(labels)) != len(labels)
+                    or any(not isinstance(label, str) or not label for label in labels)):
+                raise ValueError('an anchored frame-step rule\'s others must be distinct non-empty labels')
         return
     if not {'name', 'size', 'fingerprints', 'stub'} <= set(rule) <= {'name', 'size', 'fingerprints', 'stub', 'others'}:
         raise ValueError('a frame-step rule needs name, size, fingerprints and stub (and may name others)')
@@ -258,8 +321,31 @@ def validate_stub(rule):
     if not callable(rule['stub']): raise ValueError('a frame-step rule\'s stub must be a function of the context')
     if not isinstance(rule.get('others', {}), dict): raise ValueError('a frame-step rule\'s others are {label: {size, fingerprints}}')
     for label, fn in rule.get('others', {}).items():
-        if not isinstance(fn, dict) or set(fn) != {'size', 'fingerprints'}: raise ValueError(f'another function of a frame-step rule ({label}) needs size and fingerprints')
+        if not isinstance(fn, dict) or not {'size', 'fingerprints'} <= set(fn) <= {'size', 'fingerprints', 'called_by'}:
+            raise ValueError(f'another function of a frame-step rule ({label}) needs size and fingerprints (and may name called_by)')
         validate_function(dict(fn, name=label))
+        if 'called_by' in fn: validate_called_by(fn['called_by'], label)
+
+
+def _anchor_locate(module, rule):
+    """Locate an anchored rule's function and optional companion functions: (start, others, found) or MatchError."""
+    callers = module.callers(rule['calls'])
+    if len(callers) != 1: raise MatchError(f'{len(callers)} functions call {rule["calls"]} (need exactly one)')
+    (start, calls), = callers.items()
+    res = rule['find'](Function(module, start, calls))
+    if 'others' not in rule:
+        return start, {}, res
+    if not isinstance(res, tuple) or len(res) != 2 or not isinstance(res[1], dict):
+        raise MatchError('anchored rule with others must return (found, {label: start})')
+    got, others = res
+    want = list(rule['others'])
+    if set(others) != set(want):
+        raise MatchError(f'anchored others mismatch: got {sorted(others)}, need {sorted(want)}')
+    for label in want:
+        fn_start = others[label]
+        if not isinstance(fn_start, int) or fn_start not in module.functions:
+            raise MatchError(f'{label}: {fn_start!r} is not a verified unwind function')
+    return start, {label: others[label] for label in want}, got
 
 
 def locate_stub(image, text_end, rules, report=print):
@@ -278,22 +364,24 @@ def locate_stub(image, text_end, rules, report=print):
     for i, rule in enumerate(rules, 1):
         try:
             if 'calls' in rule:
-                callers = module.callers(rule['calls'])
-                if len(callers) != 1: raise MatchError(f'{len(callers)} functions call {rule["calls"]} (need exactly one)')
-                (start, calls), = callers.items()
-                found.append((i, rule, start, rule['find'](Function(module, start, calls))))
-            else: found.append((i, rule, module.locate(rule['size'], rule['fingerprints']), None))
+                start, others, got = _anchor_locate(module, rule)
+                found.append((i, rule, start, others, got))
+            else: found.append((i, rule, module.locate(rule['size'], rule['fingerprints']), None, None))
         except MatchError as e: misses.append(str(e))
     if len(found) != 1:
         report(f'[RED] frame step {name!r} skipped: ' + (f'{len(found)} implementations match (need exactly one)' if found else '; '.join(misses)))
         return None
-    (i, rule, start, got), = found
+    (i, rule, start, others, got), = found
     report(f'frame step {name!r}: matched the function at {start:#x}' + (f' (the one that calls {rule["calls"]})' if 'calls' in rule else '')
            + (f' (implementation {i} of {len(rules)})' if len(rules) > 1 else ''))
+    if others is not None:
+        for label, at in others.items(): report(f'frame step {name!r}: {label} at {at:#x}')
+        return rule, start, others, got
     others = {}
     for label, fn in rule.get('others', {}).items():
         try:
-            others[label] = module.locate(fn['size'], fn['fingerprints']); report(f'frame step {name!r}: {label} at {others[label]:#x}')
+            others[label] = (module.locate_callee(fn['size'], fn['fingerprints'], fn['called_by']) if 'called_by' in fn
+                             else module.locate(fn['size'], fn['fingerprints'])); report(f'frame step {name!r}: {label} at {others[label]:#x}')
         except MatchError as e:
             others[label] = None; report(f'[RED] frame step {name!r}: {label} left out: {e}')
     return rule, start, others, got
@@ -334,15 +422,23 @@ class Function:
 
 def validate(rule):
     """Reject malformed rules and replacements whose meaning depends on an address."""
+    if 'alias_only' in rule and not isinstance(rule['alias_only'], bool):
+        raise ValueError('alias_only must be a bool')
     if 'functions' in rule:
-        if set(rule) != {'name', 'functions'}: raise ValueError('a patch of several functions needs only name and functions')
+        if not {'name', 'functions'} <= set(rule) <= {'name', 'functions', 'alias_only'}:
+            raise ValueError('a patch of several functions needs only name, functions and optional alias_only')
         if not isinstance(rule['functions'], (list, tuple)) or len(rule['functions']) < 2: raise ValueError('a patch of several functions needs at least two')
         for fn in rule['functions']:
-            if 'name' in fn or 'functions' in fn: raise ValueError('a function of a patch has size, fingerprints and cuts only')
+            if 'name' in fn or 'functions' in fn or 'alias_only' in fn: raise ValueError('a function of a patch has size, fingerprints, cuts and optional called_by and check')
             validate(dict(fn, name=rule['name']))
         return
-    if set(rule) != {'name', 'size', 'fingerprints', 'cuts'}: raise ValueError('function patch needs name, size, fingerprints and cuts')
+    required = {'name', 'size', 'fingerprints', 'cuts'}
+    if not required <= set(rule) <= required | {'called_by', 'check', 'alias_only'}:
+        raise ValueError('function patch needs name, size, fingerprints and cuts')
     validate_function(rule)
+    if 'called_by' in rule: validate_called_by(rule['called_by'], rule['name'])
+    if 'check' in rule and not callable(rule['check']):
+        raise ValueError('a function patch check must be callable')
     if not rule['cuts']: raise ValueError('function patch has no cuts')
     used = set()
     for delta, old, new, reason in rule['cuts']:
@@ -359,9 +455,9 @@ def validate(rule):
                 raise ValueError('replacement must not contain PC-relative instructions, except branches inside the matched function')
 
 
-def resolve(image, text_end, rules, report=print, outcomes=None, red=True):
+def resolve(image, text_end, rules, report=print, outcomes=None, red=True, alias_only=None):
     """Return verified cuts without mutating the image; refuse missing/ambiguous rules. outcomes, a list, gets (patch name, cut offsets or None, why) for each patch.
-    red=False logs a patch that does not apply as a plain line (SDK-wide patches, which a module may not need)"""
+    red=False logs a patch that does not apply as a plain line (SDK-wide patches, which a module may not need). alias_only, a set, receives the offsets of matched rules with alias_only=True."""
     if not rules: return []
     groups = {}
     # Rules with the same name are one patch's reviewed implementations (code another build changed, with its own size or cut offsets): exactly one of them must match
@@ -377,13 +473,14 @@ def resolve(image, text_end, rules, report=print, outcomes=None, red=True):
     for name, alternatives in groups.items():
         found, misses = [], []
         for i, rule in enumerate(alternatives, 1):
-            try: found.append((i, module.match_patch(rule)))
+            try: found.append((i, rule, module.match_patch(rule)))
             except MatchError as e: misses.append(str(e))
         if len(found) != 1:
             missed(name, f'{len(found)} implementations match (need exactly one)' if found else '; '.join(misses))
             continue
-        (i, got), = found
+        (i, matched_rule, got), = found
         cuts.extend(got)
+        if alias_only is not None and matched_rule.get('alias_only'): alias_only.update(c[0] for c in got)
         report(f'function patch {name!r}: matched at {", ".join(f"{c[0]:#x}" for c in got)}' + (f' (implementation {i} of {len(alternatives)})' if len(alternatives) > 1 else ''))
         if outcomes is not None: outcomes.append((name, [c[0] for c in got], f'implementation {i} of {len(alternatives)}'))
     occupied = set()
@@ -394,12 +491,139 @@ def resolve(image, text_end, rules, report=print, outcomes=None, red=True):
     return cuts
 
 
-def registered_cuts(build_id):
-    """The CUTS the patch files register for a build ID (dm/tools/sdk_patches.py, dm/games/*/patches.py), or None"""
+def _same_cuts(got, want):
+    """An authoring tool's self-check: the rule it made, matched on the build it came from, gives back exactly the cuts it was made from (offset, original, new)"""
+    if sorted((o, a.lower(), b.lower()) for o, a, b, *_ in got) != sorted((o, a.lower(), b.lower()) for o, a, b in want):
+        raise MatchError('the rule does not give back its cuts on their own build')
+
+
+def _gate_bytes(word):
+    """An OBS original word ('7100013f', the u32 as patch_nso.py reads it) as the bytes of a cut"""
+    return struct.pack('<I', int(word, 16)).hex()
+
+
+def _gates_as_cuts(rule):
+    """A gate rule as the cut rule of its sites, each keeping its original word: the matcher's checks with nothing written"""
+    if 'functions' in rule: return dict(name=rule['name'], functions=[_gates_as_cuts(fn) for fn in rule['functions']])
+    return {**{k: v for k, v in rule.items() if k != 'gates'}, 'cuts': [(d, _gate_bytes(w), _gate_bytes(w), why) for d, _, w, why in rule['gates']]}
+
+
+def validate_gates(rule):
+    """A MATCH_OBS rule: {name, size, fingerprints, gates[, called_by]} or {name, functions: [{size, fingerprints, gates[, called_by]}, ...]}, gates = [(function-relative
+    offset, observation number (OBS_* in dm/host/dm.h), original instruction word, reason)]. The word must be one an observation gate can run elsewhere (patch_nso.py site_obs):
+    nothing PC-relative and no indirect branch or return"""
+    if not isinstance(rule, dict): raise ValueError('an observation-gate rule is a dict')
+    for fn in rule.get('functions', [rule]):
+        if not isinstance(fn, dict) or 'cuts' in fn or not isinstance(fn.get('gates'), (list, tuple)) or not fn['gates']: raise ValueError('an observation-gate rule needs gates (and no cuts)')
+        for g in fn['gates']:
+            if not isinstance(g, (list, tuple)) or len(g) != 4: raise ValueError('a gate is (offset, number, original word, reason)')
+            delta, number, word, reason = g
+            if not isinstance(delta, int) or not isinstance(number, int) or not 0 < number < 1 << 32 or not reason or not isinstance(word, str) or len(word) != 8 \
+                    or any(c not in '0123456789abcdefABCDEF' for c in word): raise ValueError('invalid gate')
+            w = int(word, 16)
+            if _pc_relative(w) or w & 0xff9ffc1f == 0xd61f0000: raise ValueError('a gate\'s original instruction must not be PC-relative, an indirect branch or a return')
+    validate(_gates_as_cuts(rule))
+
+
+def resolve_gates(image, text_end, rules, report=print):
+    """The OBS rows of a module's MATCH_OBS rules, found before any cut changes the image: rules of one name are one patch's reviewed implementations (exactly one must
+    match, all its gates or none); a miss is a red line and no gate. Two patches gating one instruction stop the rewrite"""
+    if not rules: return []
+    groups = {}
+    for rule in rules: groups.setdefault(rule['name'], []).append(rule)
+    try: module = Image(image, text_end)
+    except MatchError as e:
+        for name in groups: report(f'[RED] observation gates {name!r} skipped: {e}')
+        return []
+    rows = []
+    for name, alternatives in groups.items():
+        found, misses = [], []
+        for rule in alternatives:
+            try: found.append(module.match_gates(rule))
+            except MatchError as e: misses.append(str(e))
+        if len(found) != 1:
+            report(f'[RED] observation gates {name!r} skipped: ' + (f'{len(found)} implementations match (need exactly one)' if found else '; '.join(misses)))
+            continue
+        rows += found[0]
+        report(f'observation gates {name!r}: matched at {", ".join(f"{g[0]:#x}" for g in found[0])}')
+    if len({g[0] for g in rows}) != len(rows): raise MatchError('observation gates overlap')
+    return rows
+
+
+def validate_survey(entry):
+    """A survey (patch_nso.py MATCH_SURVEY): {name, all: [(word, mask, label), ...][, show: [...]][, most: n]}, the complete unwind functions holding an instruction of every
+    all pattern (word & mask equal), with the offsets of each all and show pattern in them. It changes nothing: a build a rule missed names its candidate functions in the rewrite
+    log (offset, size, fingerprint), what a reviewer needs to enroll a rule for it without the game files at hand. A mask leaves at most 8 bits free"""
+    if set(entry) - {'name', 'all', 'show', 'most'} or not entry.get('name') or not entry.get('all'): raise ValueError('a survey needs name and all, and may have show and most')
+    for word, mask, label in list(entry['all']) + list(entry.get('show', [])):
+        if not (isinstance(word, int) and isinstance(mask, int) and 0 <= word <= 0xffffffff and 0 <= mask <= 0xffffffff and word & ~mask == 0 and label):
+            raise ValueError('a survey pattern is (word, mask, label), the word within the mask')
+        if bin(~mask & 0xffffffff).count('1') > 8: raise ValueError('a survey mask leaves at most 8 bits free')
+    if not isinstance(entry.get('most', 8), int) or not 1 <= entry.get('most', 8) <= 32: raise ValueError('most is 1 to 32')
+
+
+def _word_hits(image, text_end, word, mask):
+    """Word-aligned offsets below text_end of every instruction w with w & mask == word"""
+    free = [b for b in range(32) if not mask >> b & 1]
+    code, out = bytes(image[:min(text_end, len(image)) // 4 * 4]), []
+    for n in range(1 << len(free)):
+        value = word | sum(1 << b for i, b in enumerate(free) if n >> i & 1)
+        needle, at = struct.pack('<I', value), 0
+        while (at := code.find(needle, at)) >= 0:
+            if at % 4 == 0: out.append(at)
+            at += 1
+    return sorted(out)
+
+
+def survey(image, text_end, entries, report=print):
+    """Report, for each survey entry, the complete functions holding every all pattern (see validate_survey); returns [(name, [(start, size, fingerprint or why, {label: [function-relative offsets]})])]"""
+    import bisect
+    if not entries: return []
+    try: module = Image(image, text_end)
+    except MatchError as e:
+        for entry in entries: report(f'function survey {entry["name"]!r}: {e}')
+        return []
+    starts = sorted(module.functions)
+    def owner(off):
+        i = bisect.bisect_right(starts, off) - 1
+        return starts[i] if i >= 0 and off < module.functions[starts[i]] else None
+    results = []
+    for entry in entries:
+        validate_survey(entry)
+        def holding(word, mask, label):
+            fns: dict = {}
+            for off in _word_hits(image, text_end, word, mask):
+                s = owner(off)
+                if s is not None: fns.setdefault(s, {}).setdefault(label, []).append(off - s)
+            return fns
+        first, *rest = entry['all']
+        found = holding(*first)
+        for pattern in rest:
+            fns = holding(*pattern)
+            found = {s: {**found[s], **fns[s]} for s in found if s in fns}
+        for word, mask, label in entry.get('show', []):
+            for off in _word_hits(image, text_end, word, mask):
+                s = owner(off)
+                if s in found: found[s].setdefault(label, []).append(off - s)
+        rows = []
+        for s in sorted(found, key=lambda s: (module.functions[s] - s, s))[:entry.get('most', 8)]:
+            try: fp = module.fingerprint(s)
+            except MatchError as e: fp = f'no fingerprint ({e})'
+            rows.append((s, module.functions[s] - s, fp, found[s]))
+        shown = '; '.join(f'+{s:#x} ({size} bytes, fingerprint {fp}: ' + ', '.join(f'{label} at {"/".join(f"+{o:#x}" for o in offs)}' for label, offs in hits.items()) + ')'
+                          for s, size, fp, hits in rows)
+        report(f'function survey {entry["name"]!r}: {len(found)} functions hold {" and ".join(label for _, _, label in entry["all"])}'
+               + (f', the {len(rows)} shortest: {shown}' if rows else ''))
+        results.append((entry['name'], rows))
+    return results
+
+
+def registered_cuts(build_id, kind='CUTS'):
+    """The CUTS (or OBS) the patch files register for a build ID (dm/tools/sdk_patches.py, dm/games/*/patches.py), or None"""
     import glob, os, runpy
     here = os.path.dirname(os.path.abspath(__file__))
     for path in [os.path.join(here, 'sdk_patches.py')] + sorted(glob.glob(os.path.join(glob.escape(here), '../games/*/patches.py'))):   # escaped: brackets in a parent folder are a glob pattern
-        cuts = runpy.run_path(path).get('CUTS', {})
+        cuts = runpy.run_path(path).get(kind, {})
         if build_id in cuts: return cuts[build_id]
     return None
 
@@ -407,14 +631,22 @@ def registered_cuts(build_id):
 if __name__ == '__main__':
     import argparse, os
     from nso_syms import load
-    ap = argparse.ArgumentParser(description='Prepare an opt-in function patch from a reviewed NSO cut, or from all of a registered build\'s cuts as one patch (--registered); '
-                                 'verify its match on another build before registering it.')
+    ap = argparse.ArgumentParser(description='Prepare an opt-in function patch from a reviewed NSO cut, or from all of a registered build\'s cuts as one patch (--registered), or a MATCH_OBS rule '
+                                 'from its registered observation gates (--gates); verify its match on another build before registering it.')
     ap.add_argument('nso'); ap.add_argument('cut', nargs='*', metavar='offset old new name', help='one reviewed cut')
     ap.add_argument('--registered', metavar='NAME', help='every cut the patch files register for this NSO\'s build ID, as one patch NAME that applies whole or not at all')
+    ap.add_argument('--gates', metavar='NAME', help='every observation gate (OBS) the patch files register for this NSO\'s build ID, as one MATCH_OBS rule NAME')
     args = ap.parse_args()
     with open(args.nso, 'rb') as f: header = f.read(0x50)
     module = Image(load(args.nso), struct.unpack_from('<I', header, 0x18)[0])
-    if args.registered:
+    if args.gates:
+        if args.cut or args.registered: ap.error('--gates takes no cut and no --registered')
+        bid = header[0x40:0x50].hex()
+        gates = registered_cuts(bid, 'OBS')
+        if not gates: ap.error(f'no OBS registered for build {bid}')
+        where = f'{os.path.basename(args.nso)} {bid[:8]}'
+        rule = module.gate_recipe([(off, n, word, f'{why} (as {where} +{off:#x})') for off, n, word, why in gates], args.gates)
+    elif args.registered:
         if args.cut: ap.error('--registered takes no cut')
         bid = header[0x40:0x50].hex()
         cuts = registered_cuts(bid)

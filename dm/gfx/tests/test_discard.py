@@ -1,7 +1,5 @@
 """Discard entry points preserve vertex side effects and compile on both platforms."""
-import ast
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys

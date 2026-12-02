@@ -8,7 +8,7 @@ Update 1.3.0 (v393216) over the base game. Unity 2019.4.27f1 IL2CPP, SDK 11.4.3,
 |---|---|---|
 | SDK node area 1 GB → 62 MB and regions of 4 MB and more aligned to 2 MB | the SDK-wide rules in `dm/tools/sdk_patches.py` (`sdk+0x34e0c8` / `+0x34e164`; `sdk+0x34e2bc` / `+0x34e2c4` / `+0x34e2c8`) | `StandardAllocator::Initialize` aborts before `nnMain` without the node area cut; see [Memory](#memory) |
 | 5 GB block: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000` | [`game.tsv`](game.tsv) | virtual address memory: StandardAllocator and Unity reserve regions independently |
-| `app_pool 0x80000000` (2 GB) | `game.tsv` | 1 GB exhausts the game's malloc while loading; the hardware pool leaves little alias space beside StandardAllocator |
+| `app_pool 0xCD500000`, `stdalloc_cap 0x80000000` (2 GB) | `game.tsv` | 1 GB exhausts the game's malloc while loading; the hardware pool leaves little alias space beside StandardAllocator |
 | `sys_resource 0x1000000` | `game.tsv` | the NPDM's 16 MB system resource selects virtual address memory |
 | `fps_target 60`, `present_interval display` | `game.tsv`; Unity's `targetFrameRate` and `vSyncCount` found by the rewriter | raises Unity's own cap and the interval-2 present cap; see [Frame rate](#frame-rate) |
 
@@ -58,11 +58,18 @@ Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform
 - [Zero initialization of depth and stencil textures](../../../docs/reference/rendering.md#new-textures-start-as-zero).
 - [iOS layouts: portrait, a half-folded Duo, iPad windows](../../../docs/reference/rendering.md#ios-layouts-portrait-a-half-folded-duo-ipad-windows), from PR #683 (iPhone Duo).
 - [AudioOut stop releases pending buffers](../../../docs/reference/audio.md#stopping-an-audioout-releases-its-pending-buffers), reported on 1.0.0 in PR #190.
+- [A game restart reports a user clock change](../../../docs/reference/services.md#a-game-restart-reports-a-user-clock-change), observed as a renewed time penalty on Mac in 1.3.0.
 - [Unity's integer target frame rate](../../../docs/reference/frame-rate.md#unitys-integer-target-frame-rate).
 
 ## Open
 
+- The profile was migrated from `app_pool 0x80000000` to the hardware pool (`app_pool 0xCD500000`) plus `stdalloc_cap 0x80000000` (2 GB StandardAllocator cap; [The heap check's 1 GB pool picked a game's low graphics](../../../docs/reference/memory.md#the-heap-checks-1-gb-pool-picked-a-games-low-graphics)); re-testing under `DM_ALIAS_SIZE=<mem_alias>` on Mac / on iPhone with that layout remains open.
 - [FPSLocker Warehouse](https://github.com/masagrator/FPSLocker-Warehouse/blob/v4/README.md#L847) flags physics issues above 30 fps for this exact build. A short movement check cannot rule out every physics issue in later areas.
 - First battle and later areas remain untested.
 - User testing on iOS remains required.
 - Recheck the intermittent Core Audio callback stalls during a long run on the final host build.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 2,634 rows (0 `S`, 2,630 `R`, 4 `C`) upstream NXNative's seed imports `cab873fa6` and `2c3702e91` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 2,634 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 11 rows (0 `S`, 11 `R`, 0 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 2,645 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

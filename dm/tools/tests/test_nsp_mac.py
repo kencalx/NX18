@@ -2,7 +2,9 @@
 rebuilt after an iOS-only NVN build and an iOS build is not reused after a Mac-only one but builds its Mac libraries again (kept for the Mac run command), neither key without the Mac outputs' stamp (inputs.tsv, which the one
 chain version's c1_full.tsv / cb_extent.tsv name); the run command's environment file is read as the iOS app reads it.
 No game files, keys or Xcode needed (temporary files only in a temporary folder)."""
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
 import shutil
 import sys
@@ -229,7 +231,7 @@ class Nvn(Base):
         self.assertEqual(seen, [False])
 
     def store(self):
-        s = nsp.shader_cache.Store(self.sh / 'cache/cas.db'); self.addCleanup(s.close)
+        s = nsp.shader_cache.Store(self.sh / f'cache/cas-{CHAIN}.db'); self.addCleanup(s.close)
         return s
 
     def entries(self):   # the shaders the cache holds, as the next build that runs would read them
@@ -238,7 +240,7 @@ class Nvn(Base):
     def cas(self, *names, when=0):   # cache entries with a source and a library, last changed at when
         s = self.store()
         for n in names:
-            s.put(f'shader/{n}/mac/k_b.metal', b'm' * 100 + n.encode()[:0], when); s.put(f'shader/{n}/mac/k_b.metallib', b'l' * 1000, when)
+            s.put(f'shader/{n}/mac/k_b.metal', bytes(range(100)), when)   # bytes that do not compress: the size stays 0.1 KB; s.put(f'shader/{n}/mac/k_b.metallib', b'l' * 1000, when)
         s.close()
 
     def test_prune_shader_cache(self):   # entries the build did not list go once it succeeded; a listed one, one newer than the list and other names stay; only the sources count
@@ -251,6 +253,22 @@ class Nvn(Base):
         self.cas(OLD); said.clear()   # a reused build prunes too
         with mock.patch.object(nsp, 'say', said.append): self.build(False)
         self.assertEqual(self.ran, []); self.assertNotIn(OLD, self.entries()); self.assertIn(NEW, self.entries())
+
+    def test_older_compile_caches_go_with_a_build(self):   # other chains' files and the one file from before generations, once this chain has its own; a failed build keeps them
+        old = nsp.shader_cache.Store(self.sh / 'cache/cas.db'); old.put('metallib/ios/i.metallib', b'ios'); old.close()
+        other = nsp.shader_cache.Store(self.sh / 'cache/cas-fedcba987654.db'); other.put('metallib/mac/m.metallib', b'mac'); other.close()
+        self.build(False)
+        self.assertTrue((self.sh / 'cache/cas.db').exists())   # the chain has no file of its own yet
+        self.store().put('metallib/mac/a.metallib', b'a')
+        (self.sh / 'ios' / f'b-{CHAIN}.key').unlink()   # not reused: the step runs, and fails
+        def failing(cmd, log, env=None, cwd=None, on_line=None): raise nsp.BuildError('translator failed')
+        with mock.patch.object(nsp, 'run', failing), self.assertRaises(nsp.BuildError): self.build(False)
+        self.assertTrue((self.sh / 'cache/cas-fedcba987654.db').exists())
+        said = []
+        with mock.patch.object(nsp, 'say', said.append): self.build(False)
+        self.assertEqual(sorted(p.name for p in (self.sh / 'cache').glob('cas*.db')), [f'cas-{CHAIN}.db'])
+        self.assertEqual(self.store().get('metallib/ios/i.metallib'), b'ios')
+        self.assertTrue(any(m.startswith('removed old shader compile caches ') for m in said), said)
 
     def test_prune_shader_cache_needs_success_and_the_list(self):   # a failed build, or libraries from before the list, keep every entry
         self.build(False); self.cas(OLD)
@@ -273,6 +291,10 @@ class Nvn(Base):
         self.build(True)
         (self.tmp / 'cb_extent.tsv').write_text(f'# chain b-{CHAIN} inputs bbbbbbbbbbbb 2026-10-23T00:00:00+00:00\n')
         self.assertEqual(self.build(True), self.sh / 'cache'); self.assertEqual([Path(c[1]).name for c, _ in self.ran], ['cb_extent.py'])
+
+    def test_the_build_hands_the_table_memo(self):   # c1_guard.py / cb_extent.py keep their answers in the shader cache (DMSH_TABLE_MEMO)
+        self.build(True)
+        self.assertEqual(self.ran[0][1]['DMSH_TABLE_MEMO'], str(self.sh / 'cache'))
 
     def test_split_pairs_invalidate_shader_reuse(self):
         # A registered profile may have no pso_pairs.tsv: the split's copy feeds vs_pad.
@@ -297,6 +319,29 @@ class Nvn(Base):
         self.assertEqual(watch(), {'step': 'compiling', 'done': 7, 'total': 10, 'unit': 'shaders', 'note': '4 not cached'})
         p.write_text('{"step": "comp')   # half written: no progress this time, not an error
         self.assertIsNone(watch())
+
+    def test_shader_watch_follows_all_phases(self):   # the steps after the shaders, each under its own name (upstream NXNative d2939c1eb): mesh libraries, the library image(s), the tables
+        p = self.tmp / 'progress.json'; watch = nsp.ShaderWatch(p)
+        p.write_text('{"step": "compiling", "done": 42848, "total": 42848, "cached": 42848, "misses": 0}')
+        self.assertEqual(watch(), {'step': 'compiling', 'done': 42848, 'total': 42848, 'unit': 'shaders', 'note': ''})
+        p.write_text('{"step": "compiling mesh libraries", "done": 3, "total": 12, "unit": "pairs"}')
+        self.assertEqual(watch(), {'step': 'compiling mesh libraries', 'done': 3, 'total': 12, 'unit': 'pairs'})
+        p.write_text('{"step": "writing the library image", "done": 0, "total": 100, "unit": "files", "bytes": 0}')
+        self.assertEqual(watch(), {'step': 'writing the library image', 'done': 0, 'total': 100, 'unit': 'files'})
+        p.write_text('{"step": "writing the Mac library image", "done": 50, "total": 100, "unit": "files", "bytes": 2097152}')
+        self.assertEqual(watch(), {'step': 'writing the Mac library image', 'done': 50, 'total': 100, 'unit': 'files', 'note': '2.0 MB'})
+        p.write_text('{"step": "c1 guard"}')
+        self.assertEqual(watch(), {'step': 'c1 guard'})
+        p.write_text('{"step": "uniform read extents"}')
+        self.assertEqual(watch(), {'step': 'uniform read extents'})
+        with contextlib.redirect_stdout(io.StringIO()):
+            prog = nsp.Progress('off'); prog.plan(1); prog.stage('iOS shaders')
+            for payload in ('{"step": "writing the Mac library image", "done": 50, "total": 100, "unit": "files", "bytes": 2097152}',
+                            '{"step": "writing the iOS library image", "done": 10, "total": 40, "unit": "files", "bytes": 1048576}', '{"step": "c1 guard"}'):
+                p.write_text(payload); got = watch(); assert got is not None; prog.set(**got)
+            assert prog.cur is not None
+            self.assertEqual((prog.cur.step, prog.cur.done, prog.cur.total, prog.cur.unit, prog.cur.note), ('c1 guard', None, None, '', ''))
+            prog.close()
 
 
 class EnvFile(Base):

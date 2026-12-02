@@ -1,9 +1,16 @@
 // swkbd software keyboard (system applet) → host native input box. MakePreset / SetInitialTextUtf8 / GetRequired*Size are left to run as is in the SDK,
 // here we only read the ShowKeyboardArg they write and write back String per the output convention of the real swkbd applet.
-// Layout sources (offsets in the sdk image the host was first written against):
+// Layout sources (offsets in the sdk image the host was first written against, Diablo II: Resurrected's, SDK 11.4.3):
 //   ShowKeyboard 0x3a6770 moves KeyboardConfig field by field into the applet arguments: +0x24 title u16[65], +0xa6 subtitle u16[129], +0x1a8 hint u16[257],
 //     +0x3ac maximum length, +0x3b0 minimum length, +0x3bd isUseUtf8, +0x3c0 offset of the initial text within the work buffer, +0x3c4 UTF-16 length of the initial text;
 //     work buffer pointer / size at +0x4d0 / +0x4d8 (handed to the applet together with CreateLargeStorage)
+//   Across Nintendo SDKs, KeyboardConfig grew while the fields up to +0x3c4 stayed put; ShowKeyboardArg.workBuf moved:
+//     +0x3e0 on SDK 1 (Rayman Legends 1.3.1),
+//     +0x400 on SDK 3–5 (Manual Samuel 3.5.3, Mario Kart 8 Deluxe 4.4.0, Minecraft 4.4.1, OKAMI HD 4.5.0, Cuphead 5.5.0),
+//     +0x4d0 on SDK 6–16 (Fire Emblem: Three Houses 6.5.0 through Super Mario Bros. Wonder 16.2.12),
+//     +0x518 on SDK 18–22 (issue #3546: LEGO Voyagers 18.3.2, Kirby and the Forgotten Land Switch 2 19.3.7, Pokémon Friends 19.3.11, LOLLIPOP CHAINSAW RePOP 20.5.17, Ocarina of Time Switch 2 22.2.8).
+//   At run time dm_sdk_swkbd_workbuf_offset() decodes the offset straight from the mapped SDK's SetInitialText(Utf8); the verified SDK-version table is the fallback, and an
+//   unrecognized SDK (0, or an unverified boundary such as 2 or 17) fails closed and skips initial text rather than reading past an older ShowKeyboardArg.
 //   SetInitialTextUtf8 0x3a74c0: UTF-8 → UTF-16 written to work buffer+offset (offset 0x14, at most 500 characters + terminating 0)
 //   ReadCloseResultAndString 0x3a63f0: output storage = u32 CloseResult + text area; the text area is copied as is into String{+0 pointer, +8 capacity}, at most the capacity, which it only reads (Pikmin 4: sdk+0x39b7d0)
 //   ShowKeyboard wrap-up 0x3a6acc: CloseResult == 0 (OK) → Result 0, otherwise (cancel) → 0x29F; GetRequiredStringBufferSize = 0x7D4
@@ -15,7 +22,8 @@
 #include "front.h"
 
 enum { ARG_HEADER = 0x24, ARG_SUB = 0xa6, ARG_GUIDE = 0x1a8, ARG_MAXLEN = 0x3ac, ARG_MINLEN = 0x3b0, ARG_UTF8 = 0x3bd,
-       ARG_INIT_OFF = 0x3c0, ARG_INIT_LEN = 0x3c4, ARG_WORKBUF = 0x4d0,
+       ARG_INIT_OFF = 0x3c0, ARG_INIT_LEN = 0x3c4,
+       ARG_WORKBUF_SDK1 = 0x3e0, ARG_WORKBUF_SDK3_5 = 0x400, ARG_WORKBUF = 0x4d0, ARG_WORKBUF_SDK18 = 0x518,
        HEADER_N = 65, SUB_N = 129, GUIDE_N = 257 };
 #define SWKBD_RESULT_CANCELED 0x29Fu   // swkbd module 159 / description 1: the constant the SDK returns when CloseResult != 0
 
@@ -59,7 +67,27 @@ int g_swkbd_name_panel;
 int g_swkbd_min_chars = -1;     // ≥0 = this input needs at least that many characters (ShowKeyboardArg's minimum length; the applet keeps OK disabled until the text is long enough, so the front end's box keeps itself up until then)
 int g_swkbd_numeric_max = -1;   // ≥0 = this input is a quantity box, value = upper limit (set by dm_textinput.c, read by the front end input box, set back to -1 after use)
 int (*g_swkbd_unfilter)(void);   // registered by the host (dm_charname_unfilter in hle_charname.c; NULL in unit tests): keyboard requests from the naming panel bypass the game's ASCII typing filter
+// Privacy: what the player typed (often their own name) and the game's initial text go into the log as their length, "(N characters)"; the diagnostic switch DM_SWKBD_LOG_TEXT=1
+// logs the text itself in quotes, as before. Returns s itself (in quotes: *q set to "'") or its length written into b
+// (read at each keyboard: a keyboard is rare, and env.txt may set it after the start)
+const char *swkbd_log_text(const char *s, char *b, size_t n, const char **q) {
+    const char *e = getenv("DM_SWKBD_LOG_TEXT");
+    if (e && *e == '1') { *q = "'"; return s; }
+    size_t c = 0; for (const unsigned char *p = (const unsigned char *)s; *p; p++) c += (*p & 0xC0) != 0x80;   // UTF-8 code points
+    *q = ""; snprintf(b, n, "(%zu character%s)", c, c == 1 ? "" : "s"); return b;
+}
 typedef int (*swkbd_input_fn)(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap);
+static size_t swkbd_workbuf_offset(void) {
+    size_t off = dm_sdk_swkbd_workbuf_offset();
+    if (off) return off;
+    int sdk = dm_sdk_major();
+    if (sdk == 1) return ARG_WORKBUF_SDK1;
+    if (sdk >= 3 && sdk <= 5) return ARG_WORKBUF_SDK3_5;
+    if (sdk >= 6 && sdk <= 16) return ARG_WORKBUF;
+    if (sdk >= 18) return ARG_WORKBUF_SDK18;
+    return 0;   // fail closed: unknown SDK (0) or unverified boundary (2, 17) must not read past an older layout
+}
+
 Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {
     const uint8_t *arg = arg_;
     char title[HEADER_N * 3 + 1], sub[SUB_N * 3 + 1], guide[GUIDE_N * 3 + 1], init[501 * 3 + 1] = "", text[1002 * 3 + 1];
@@ -67,8 +95,15 @@ Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {
     swkbd_u16_to_u8((const uint16_t *)(arg + ARG_SUB), SUB_N, sub, sizeof sub);
     swkbd_u16_to_u8((const uint16_t *)(arg + ARG_GUIDE), GUIDE_N, guide, sizeof guide);
     int32_t maxlen, minlen, ilen, ioff; memcpy(&maxlen, arg + ARG_MAXLEN, 4); memcpy(&minlen, arg + ARG_MINLEN, 4); memcpy(&ilen, arg + ARG_INIT_LEN, 4); memcpy(&ioff, arg + ARG_INIT_OFF, 4);
-    const uint8_t *work; memcpy(&work, arg + ARG_WORKBUF, 8);
-    if (ilen > 0 && work) swkbd_u16_to_u8((const uint16_t *)(work + ioff), (size_t)ilen, init, sizeof init);
+    if (ilen > 0) {
+        size_t work_offset = swkbd_workbuf_offset();
+        if (work_offset) {
+            const uint8_t *work; memcpy(&work, arg + work_offset, sizeof work);
+            if (work) swkbd_u16_to_u8((const uint16_t *)(work + ioff), (size_t)ilen, init, sizeof init);
+        } else {
+            LOG("[RED] swkbd: cannot determine ShowKeyboardArg work-buffer offset (SDK %d); skipping initial text", dm_sdk_major());
+        }
+    }
 
     const char *script = getenv("DM_KBD");
     // The guest clock keeps running while the keyboard is up, as on the Switch: the applet blocks the calling thread and the game's other threads go on in real time. d2r-mobile froze it here
@@ -81,8 +116,9 @@ Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {
     int r = script ? (snprintf(text, sizeof text, "%s", script), 1) : (g_swkbd_min_chars = minlen > 0 ? minlen : -1, input(title, sub, guide, init, maxlen > 0 ? maxlen : 0, text, sizeof text));
     g_swkbd_numeric_max = -1;   // the numeric box mark applies to this one time only (set by dm_textinput.c before bringing up the keyboard)
     g_swkbd_min_chars = -1;     // the minimum length applies to this one time only
-    LOG("swkbd: title '%s' initial '%s' limit %d min %d → %s%s%s", title, init, maxlen, minlen,
-        r > 0 ? "OK '" : r == 0 ? "cancel" : "no window, treated as cancel", r > 0 ? text : "", r > 0 ? "'" : "");
+    { char ib[48], tb[48]; const char *iq, *is = swkbd_log_text(init, ib, sizeof ib, &iq), *tq = "", *ts = r > 0 ? swkbd_log_text(text, tb, sizeof tb, &tq) : "";
+      LOG("swkbd: title '%s' initial %s%s%s limit %d min %d → %s%s%s%s", title, iq, is, iq, maxlen, minlen,
+          r > 0 ? "OK " : r == 0 ? "cancel" : "no window, treated as cancel", tq, ts, tq); }
     if (r <= 0) return SWKBD_RESULT_CANCELED;
     if (g_swkbd_name_panel && g_swkbd_unfilter && g_swkbd_unfilter()) LOG("swkbd: naming panel -- turned off the game's ASCII input filter on the returned string (Chinese names allowed, see hle_charname.c)");
 
@@ -175,7 +211,8 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame upda
         if (script) { snprintf(text, sizeof text, "%s", script); r = 1; }
         else { guest_clock_freeze_for(2, 1); r = front_text_input("", "", "", "", max, text, sizeof text); guest_clock_freeze_for(2, 0); }
     }
-    LOG("swkbd: inline keyboard %p → %s%s%s", kb, r > 0 ? "OK '" : enter ? "cancel" : "no enter callback, cancel", r > 0 ? text : "", r > 0 ? "'" : "");
+    { char tb[48]; const char *tq = "", *ts = r > 0 ? swkbd_log_text(text, tb, sizeof tb, &tq) : "";
+      LOG("swkbd: inline keyboard %p → %s%s%s%s", kb, r > 0 ? "OK " : enter ? "cancel" : "no enter callback, cancel", tq, ts, tq); }
     pthread_mutex_lock(&g_ikb_mu); if (g_ikb[i].kb == kb) g_ikb[i].state = 1; pthread_mutex_unlock(&g_ikb_mu);   // the keyboard closes once the text is decided or cancelled
     if (r <= 0) { if (fn) fn(); return 1; }
     static ikb_str_arg a; memset(&a, 0, sizeof a);   // one keyboard request at a time; static keeps 1 KB off the guest stack

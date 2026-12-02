@@ -49,5 +49,6 @@ mem_used	0x4c00000
 # ---- Frame rate ----
 # The game asks for present interval 2 (30 fps) and steps its logic by its own clock: the community 60 fps patch for 1.0.2 (StevensND) only turns that 2 into 1, in the sdk's
 # NVN (sdk+0x486ca0, mov w8, #1), which the host replaces, so the patch has no effect here. present_interval display does the same at the host: 60 fps on an iPhone 18 Pro Max
-# at normal speed (2026-11-05). The launcher offers it as Frame rate 30 / 60 (README.md)
-present_interval_choice	on
+# at normal speed (2026-11-05). The launcher offers it as Frame rate 30 / 60 (README.md); on60: 60 is the default (Balanced and Quality), Battery Saver keeps 30
+# (the owner, 2026-11-30, after 14 min at 60 on an iPhone 18 Pro Max: 17 of 51,878 frames dropped, thermal 0)
+present_interval_choice	on60

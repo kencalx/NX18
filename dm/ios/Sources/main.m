@@ -1,18 +1,23 @@
 // iOS App entry: set the environment (game files, saves, shader libraries), write the host log to Documents/log.txt, create the window (front_ios.m), then run the host's dm_main on a big-stack thread.
 // The game files (RomFS) ship inside the App at <App>/romfs; Documents/romfs.img (one image, scripts/push_romfs.sh; its name in any letter case) or a Documents/romfs folder is also accepted (lets you swap them without reinstalling). The DLC folder aoc/ likewise: Documents/aoc, else <App>/aoc.
+#include <sys/sysctl.h>
+#include <TargetConditionals.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "game_profile.h"   // game profile constants (the RomFS marker path)
 #include "front.h"
+#include "log_redirect.h"   // dm_log_redirect (log_open)
 #include "romfs_image.h"
 #include "romfs_identity.h"
 #include "player_env.h"
+#include "pgo.h"       // dm_pgo_write (dm/host/pgo.c)
 #include "ui_font.h"   // NX 18's UI font (DM_UI_FONT, Info.plist DMUIFontFile), registered below before any view
 #ifndef DM_PLAYER_BUILD
 #define DM_PLAYER_BUILD 0
@@ -24,16 +29,32 @@ int dm_main(int argc, char **argv);   // dm/host/main.c compiled in with -Dmain=
 UIViewController *front_ios_root(void);
 void front_ios_scene(UIWindowScene *scene);
 void front_ios_focus_event(int ev);
+void dm_memory_reports_start(void);   // MemoryReports.swift: iOS's memory-kill reports of earlier runs into log.txt
 void dm_shortcut_cold(const char *type);   // LauncherShortcuts.swift: the home screen shortcut the app was opened with, for the launcher's start
 bool dm_shortcut_perform(const char *type);   // and one chosen while the app runs; false when it is not one of the app's
 
 static char *g_argv[4]; static int g_argc;
 
+// A path as the start lines show it: Documents/..., <App>/... or ~/... (the app's data container), else the path itself. A log the player shares then carries no container
+// or bundle folder (the device's UUIDs), as the MetricKit lines already do (MemoryReports.swift)
+static NSString *log_path(NSString *p) {
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSArray<NSArray<NSString *> *> *roots = @[@[doc ?: @"", @"Documents"], @[NSBundle.mainBundle.resourcePath ?: @"", @"<App>"], @[NSHomeDirectory() ?: @"", @"~"]];
+    for (NSString *q in @[p, p.stringByStandardizingPath])
+        for (NSArray<NSString *> *r in roots)
+            for (NSString *root in @[r[0], r[0].stringByStandardizingPath]) {
+                if (!root.length || [root isEqualToString:@"/"]) continue;
+                if ([q isEqualToString:root]) return r[1];
+                if ([q hasPrefix:[root stringByAppendingString:@"/"]]) return [r[1] stringByAppendingString:[q substringFromIndex:root.length]];
+            }
+    return p;
+}
+
 // Documents/romfs.img, one RomFS image file (dm/tools/romfs_image.py, scripts/push_romfs.sh): only a complete one counts. Its index is written last and ends the file, so a copy cut off partway is skipped
 static int romfs_image_complete(NSString *path) {
     romfs_img *m = romfs_image_open(path.fileSystemRepresentation);
     if (!m) {
-        if (errno != ENOENT) fprintf(stderr, "[RED] boot: invalid RomFS image %s (errno=%d); trying the folders\n", path.fileSystemRepresentation, errno);
+        if (errno != ENOENT) fprintf(stderr, "[RED] boot: invalid RomFS image %s (errno=%d); trying the folders\n", log_path(path).UTF8String, errno);
         return 0;
     }
     romfs_image_close(m); return 1;
@@ -97,7 +118,7 @@ static void aoc_locate(void) {
         BOOL dir = NO;
         if (![fm fileExistsAtPath:d isDirectory:&dir] || !dir) continue;
         setenv("DM_AOC_DIR", d.fileSystemRepresentation, 0);
-        fprintf(stderr, "boot: DLC from %s\n", d.fileSystemRepresentation);
+        fprintf(stderr, "boot: DLC from %s\n", log_path(d).UTF8String);
         return;
     }
 }
@@ -106,19 +127,39 @@ static void aoc_locate(void) {
 // Why a slim build found no usable game files: the verdict on Documents/romfs.img (the first of romfs_document_images), in the log and for the screen (front_ios_boot_message). NULL when the build has no romfs.id
 static char g_boot_message[640];
 const char *front_ios_boot_message(void) { return g_boot_message[0] ? g_boot_message : NULL; }
+// The saved Performance HUD choice turned Metal's process HUD on at launch (boot_env); startGame (front_ios.m) then turns the game layer's HUD off if the player switched it off before Play
+static bool g_hud_enabled_from_saved_choice;
+bool front_ios_hud_enabled_from_saved_choice(void) { return g_hud_enabled_from_saved_choice; }
 // Why this device cannot run the games: its GPU has no Metal 4, the only way the host draws (Metal 4 command queues and MTL4Compiler pipelines; mtl_init stops without it), or no BC
 // texture formats, which the games' textures use and the host does not decompress (dm/gfx/tex/README.md; the A16 and older, GitHub issue #704), so the screen says so instead of Metal
 // aborting at start or at the game's first BC texture. NULL on a supported device. Called by startGame (front_ios.m) once the launcher has set its switches: this makes the process's
-// first Metal device, and Metal reads MTL_HUD_ENABLED then; checked at launch, it kept the launcher's Performance HUD off (GitHub issue #840)
+// first Metal device, and Metal reads MTL_HUD_ENABLED then; checked at launch, it kept the launcher's Performance HUD off (GitHub issue #840). On an M4 iPad Air even that was too
+// late (upstream PR #1966): boot_env applies the saved HUD choice before UIApplicationMain
 const char *front_ios_device_check(void) {
     static char msg[320]; static int done;
     if (done++) return msg[0] ? msg : NULL;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the host takes (mtl_init repeats the Metal 4 check)
     int metal4 = gpu && [gpu supportsFamily:MTLGPUFamilyMetal4];
-    if (metal4 && gpu.supportsBCTextureCompression) return NULL;
-    snprintf(msg, sizeof msg, "This device's GPU (%s) %s. It needs an iPhone 15 Pro or newer (A17 Pro chip or later) or an iPad with an M1 chip or later.",
-             gpu ? gpu.name.UTF8String : "no Metal device", metal4 ? "cannot read BC-compressed textures, which the games use" : "does not support Metal 4, which the games are drawn with");
-    fprintf(stderr, "[RED] boot: %s\n", msg);
+    // each build names its own devices (Info.plist DMDevice, dm/ios/tools/devices.py): the A20 build (iphone, and an app without the key) and the iPad build. An older iPhone can stop
+    // with SIGILL on an A20 instruction before this check runs: the check is compiled with the app's -mcpu (no generic-CPU early check)
+    id dev = [NSBundle.mainBundle objectForInfoDictionaryKey:@"DMDevice"];
+    const int ipad = [dev isEqual:@"ipad"];
+    const char *needs = ipad ? "an iPad with an M3 chip or later" : "an iPhone 18 or later, the iPhone Duo or the iPad mini 8 (A20 Pro)";
+    // The supported devices, strictly (owner, 2026-12-02: NX 18 as a whole does not run on older devices, even when a build is retargeted): the iPhone build needs the A20's GPU
+    // family (Apple10) and its CPU's CSSC instructions (hw.optional.arm.FEAT_CSSC: the A20 has them, the M4 and older chips do not); the iPad build an M3-class chip: the Apple9 GPU
+    // family (M1 / M2 iPads are Apple7 / 8) with 3 or more performance cores (the A17 Pro iPad mini, also Apple9, has 2). Not in the Simulator, whose GPU and CPU are the Mac's
+    int cssc = 0, pcores = 0; size_t cl = sizeof cssc, pl = sizeof pcores;
+    if (sysctlbyname("hw.optional.arm.FEAT_CSSC", &cssc, &cl, NULL, 0) != 0) cssc = 0;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &pl, NULL, 0) != 0) pcores = 0;
+    int model_ok = TARGET_OS_SIMULATOR || (ipad ? (gpu && [gpu supportsFamily:MTLGPUFamilyApple9] && pcores >= 3)
+                                                : (gpu && [gpu supportsFamily:MTLGPUFamilyApple10] && cssc));
+    if (metal4 && gpu.supportsBCTextureCompression && model_ok) return NULL;
+    if (metal4 && gpu.supportsBCTextureCompression)
+        snprintf(msg, sizeof msg, "This version of NX 18 is made for %s, and this device (%s) is not one of them.", needs, gpu ? gpu.name.UTF8String : "no Metal device");
+    else
+        snprintf(msg, sizeof msg, "This device's GPU (%s) %s. This version of the game needs %s.",
+                 gpu ? gpu.name.UTF8String : "no Metal device", metal4 ? "cannot read BC-compressed textures, which the games use" : "does not support Metal 4, which the games are drawn with", needs);
+    fprintf(stderr, "[RED] boot: %s (Apple10 GPU %d, CSSC %d, performance cores %d)\n", msg, gpu ? (int)[gpu supportsFamily:MTLGPUFamilyApple10] : 0, cssc, pcores);
     return msg;
 }
 static void romfs_identity_report(NSString *doc) {
@@ -130,6 +171,8 @@ static void romfs_identity_report(NSString *doc) {
     fprintf(stderr, "[RED] boot: %s\n", g_boot_message);
 }
 
+// The Profile's name and picture path stay out of the log (gate-ui §20.5 Privacy): an env file's value shows as "(set)"
+static int dm_env_private(const char *k) { return !strcmp(k, "DM_NICK") || !strcmp(k, "DM_PROFILE_IMAGE"); }
 static NSString *program_env(void);
 // Cheats (dm/host/hle_cheats.c): Atmosphère cheat files, <build ID>.txt or the SD card's atmosphere/contents/<title ID>/cheats/ tree, in Documents/cheats unless an env file or the
 // launch environment names another folder with DM_CHEATS (DM_CHEATS= with no folder turns cheats off). The folder is made, with a README, so the Files app shows where they go; the in-game
@@ -156,7 +199,7 @@ static void cheats_locate(NSString *doc, NSString *res) {
         if ([name hasPrefix:@"."] || [fm fileExistsAtPath:to]) continue;
         if ([fm copyItemAtPath:[packed stringByAppendingPathComponent:name] toPath:to error:nil]) copied++;
     }
-    fprintf(stderr, "boot: cheats folder %s%s\n", dir.fileSystemRepresentation, copied ? [NSString stringWithFormat:@" (%d packed file(s) copied in)", copied].UTF8String : "");
+    fprintf(stderr, "boot: cheats folder %s%s\n", log_path(dir).UTF8String, copied ? [NSString stringWithFormat:@" (%d packed file(s) copied in)", copied].UTF8String : "");
 }
 
 // The device's pipeline archive (nvn_mtl.m pso4_init): DM_PSO_ARCHIVE's folder (off: none), else pso_archive/ beside pso_user.tsv (DM_PSO_USER, else in DM_SAVE's parent:
@@ -170,8 +213,20 @@ static void pso_archive_exclude(void) {
                   : s && *s ? [@(s).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_archive"] : nil;
     if (!dir) return;
     NSError *e = nil;
-    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e]) { fprintf(stderr, "boot: the pipeline archive folder %s could not be made: %s\n", dir.fileSystemRepresentation, e.localizedDescription.UTF8String); return; }
-    if (![[NSURL fileURLWithPath:dir isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", dir.fileSystemRepresentation, e.localizedDescription.UTF8String);
+    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e]) { fprintf(stderr, "boot: the pipeline archive folder %s could not be made: %s\n", log_path(dir).UTF8String, e.localizedDescription.UTF8String); return; }
+    if (![[NSURL fileURLWithPath:dir isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", log_path(dir).UTF8String, e.localizedDescription.UTF8String);
+}
+
+// Documents/log.txt onto descriptor 2, which the stream stderr, Swift's launcher log and crash.c's write(2, ...) all use (dm_log_redirect in log_redirect.h says why and how). It
+// was freopen(log, "w", stderr), which closes descriptor 2 before it opens the file and leaves it closed when the open fails (a full disk: log.txt has just been moved to
+// log.prev.txt, so it has to be created). The next file the app opened, possibly a save, then took descriptor 2, and a crash report or NSLog output went into it (the stream
+// stderr, closed by the failed freopen, wrote nothing). Now descriptor 2 is never free: a log that cannot be opened leaves stderr where the launch put it (/dev/null from the
+// Home Screen, Xcode's console), or on /dev/null when the launch left it closed, and says so there. An opened log.txt is as before: the same file, created with freopen's mode
+// (0666 less the umask) and truncated, line-buffered. This runs before the preload thread starts (dm_host_preload_start, at the end of boot_env)
+static void log_open(NSString *log) {
+    int err = dm_log_redirect(log.fileSystemRepresentation, 0666, STDERR_FILENO);
+    if (err) { fprintf(stderr, "[RED] boot: %s cannot be written (%s): no log for this run\n", log.fileSystemRepresentation, strerror(err)); return; }
+    clearerr(stderr); setvbuf(stderr, NULL, _IOLBF, 0);
 }
 
 static int boot_env(void) {
@@ -179,16 +234,19 @@ static int boot_env(void) {
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
     NSString *res = NSBundle.mainBundle.resourcePath;
     for (NSString *d in @[@"save", @"temp"]) [fm createDirectoryAtPath:[doc stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
+    // Log: the host only writes to stderr; redirect it to Documents/log.txt (the previous one is kept as log.prev.txt), retrieve it from the Files app when something goes wrong
+    NSString *log = [doc stringByAppendingPathComponent:@"log.txt"], *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];
+    [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:log toPath:prev error:nil];
+    log_open(log);   // first: nothing is written to stderr before it, so its setvbuf comes before any output on the stream (C leaves it undefined after), and a line below goes into the log
+#if DM_DEV_BUILD
+    fprintf(stderr, "boot: developer build (NX18_DEV, DM_DEV_BUILD=1)%s\n", DM_PLAYER_BUILD ? ": env.txt's DM_NVN_* and DM_SLOWFRAME lines are taken in this player build too" : "");
+#endif
     // Keep game files and scratch data out of device backups (Documents is backed up by default; a RomFS placed there is many GB). Saves, logs and the pipeline list stay in the backup;
     // the pipeline archive, which the device makes again from that list, is left out below (pso_archive_exclude), once DM_SAVE, whose folder it is in, is known
     for (NSString *d in [@[@"romfs", @"aoc", @"temp"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
         NSURL *u = [NSURL fileURLWithPath:[doc stringByAppendingPathComponent:d]]; NSError *e = nil;
         if ([fm fileExistsAtPath:u.path] && ![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", d.UTF8String, e.localizedDescription.UTF8String);
     }
-    // Log: the host only writes to stderr; redirect it to Documents/log.txt (the previous one is kept as log.prev.txt), retrieve it from the Files app when something goes wrong
-    NSString *log = [doc stringByAppendingPathComponent:@"log.txt"], *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];
-    [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:log toPath:prev error:nil];
-    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     // Environment switch files (for on-device diagnostics: a sideloaded app cannot be given environment variables from outside): one KEY=VALUE per line, # starts a comment; Documents/env.txt takes precedence over dm/env.txt in the bundle (put there by build_ipa.sh's DM_ENV_FILE)
     NSMutableArray<NSString *> *from_file = [NSMutableArray array], *from_launch = [NSMutableArray array];
     for (char **e = environ; *e; e++) {   // set at launch (Xcode, devicectl): before the env files, and the launcher keeps them
@@ -213,13 +271,26 @@ static int boot_env(void) {
             if (dm_player_env_dropped(k.UTF8String, v.UTF8String) || [launcher_keys containsObject:k] ||
                 ([launcher_keys containsObject:@"DM_METAL_HUD"] && [k isEqualToString:@"MTL_HUD_ENABLED"])) continue;
 #endif
-            if (!getenv(k.UTF8String)) { setenv(k.UTF8String, v.UTF8String, 0); [from_file addObject:k]; fprintf(stderr, "boot: env %s=%s (%s)\n", k.UTF8String, v.UTF8String, ef.lastPathComponent.UTF8String); }
+            if (!getenv(k.UTF8String)) { setenv(k.UTF8String, v.UTF8String, 0); [from_file addObject:k]; fprintf(stderr, "boot: env %s=%s (%s)\n", k.UTF8String, dm_env_private(k.UTF8String) ? "(set)" : v.UTF8String, ef.lastPathComponent.UTF8String); }
         }
     }
     setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
     dm_ui_font_register(res.fileSystemRepresentation);   // the UI font, before UIApplicationMain: every UIKit and SwiftUI text of NX 18 takes it (an env file's DM_UI_FONT=0 turns it off)
-    front_hud_env();   // an env file's DM_METAL_HUD; nothing in this process makes a Metal device before startGame (front_ios.m), which applies the launcher's
+    front_hud_env();   // DM_METAL_HUD from the launch environment or an env file
+    // The Gate's saved Performance HUD choice, before UIApplicationMain: on an M4 iPad Air MTL_HUD_ENABLED set at Play (startGame, front_ios.m) was too late for Metal's process-wide HUD
+    // (GitHub issue #840, upstream PR #1966). Not over an explicit DM_METAL_HUD or MTL_HUD_ENABLED, nor with DM_SAVED_CHOICES=0. DM_METAL_HUD is unset again, so Play still sets the
+    // player's choice; switched off before Play, startGame turns the game layer's HUD off (front_ios_hud_enabled_from_saved_choice). A first switch on takes effect at the next launch
+    const char *ignore_saved = getenv("DM_SAVED_CHOICES");
+    if (!getenv("DM_METAL_HUD") && !getenv("MTL_HUD_ENABLED") && (!ignore_saved || strcmp(ignore_saved, "0"))) {
+        id saved = [NSUserDefaults.standardUserDefaults objectForKey:@"launcher.DM_METAL_HUD"];   // LauncherSettings.swift's key, a string
+        if ([saved isKindOfClass:NSString.class] && [saved isEqualToString:@"1"]) {
+            setenv("DM_METAL_HUD", "1", 0);
+            front_hud_env();
+            unsetenv("DM_METAL_HUD");
+            g_hud_enabled_from_saved_choice = getenv("MTL_HUD_ENABLED") != NULL;
+        }
+    }
     // Game language (nn::oe::GetDesiredLanguage, hle_oe.c): the one the IPA was packed with (the NSP script's LANGUAGE / --language → DMLanguage in Info.plist), unless an env file sets DM_LANG
     // (or the launcher, which replaces this default before the game starts)
     NSString *lang = [NSBundle.mainBundle objectForInfoDictionaryKey:@"DMLanguage"];
@@ -231,7 +302,7 @@ static int boot_env(void) {
     setenv("DM_TEMP", [doc stringByAppendingPathComponent:@"temp"].fileSystemRepresentation, 0);
     pso_archive_exclude();
     setenv("DM_GUEST_FILE_DIR", NSTemporaryDirectory().fileSystemRepresentation, 0);   // DM_GUEST_FILE (hle_svc.c) keeps the guest's memory in files there
-    setenv("DM_FONT_DIR", [[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:@"font"].fileSystemRepresentation, 0);   // Shared-font stand-ins (standard.ttf / nintendo_ext.ttf): iOS lacks the macOS font path
+    setenv("DM_FONT_DIR", [[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:@"font"].fileSystemRepresentation, 0);   // Shared-font stand-ins, one per type (make_shared_fonts.py): iOS lacks the macOS font path
     aoc_locate();   // add-on content: Documents/aoc, else <App>/aoc; an empty Documents/aoc explicitly selects no DLC
     cheats_locate(doc, res);   // cheats: Documents/cheats, seeded from <App>/dm/cheats
     NSString *pso = [res stringByAppendingPathComponent:@"pso"];   // the pipeline archive made offline (build_ipa.sh, dm/gfx/tools/pso_offline.py): the shader pairs' bases, which the device then does not build
@@ -270,7 +341,7 @@ static NSString *program_env(void) {
     }
     NSString *romfs = romfs_locate(prog);
     if (!romfs) return nil;
-    fprintf(stderr, "boot: game files %s\n", romfs.fileSystemRepresentation);
+    fprintf(stderr, "boot: game files %s\n", log_path(romfs).UTF8String);
     setenv("DM_ROMFS", romfs.fileSystemRepresentation, 0);
     // The offline pages (hle_web.c's web applet, the settings screen's game guide in LauncherArt.swift): build_ipa.sh always packs them into the app as html (p<N>/html for a program), beside the app's own game files.
     // A slim build's game files are Documents/romfs.img (push_romfs.sh), with no html beside them, so DM_HTML then names the app's copy. An env file's or the launch's DM_HTML still wins
@@ -280,7 +351,7 @@ static NSString *program_env(void) {
         BOOL bd = NO, ad = NO;
         if (!([fm fileExistsAtPath:beside isDirectory:&bd] && bd) && [fm fileExistsAtPath:app isDirectory:&ad] && ad) {
             setenv("DM_HTML", app.fileSystemRepresentation, 1);
-            fprintf(stderr, "boot: offline pages %s (none beside the game files)\n", app.fileSystemRepresentation);
+            fprintf(stderr, "boot: offline pages %s (none beside the game files)\n", log_path(app).UTF8String);
         }
     }
     setenv("DM_NVN_SHMAP", [dmdir stringByAppendingPathComponent:@"shader_map.tsv"].fileSystemRepresentation, 0);
@@ -327,12 +398,13 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 // A home screen shortcut chosen while the app runs (in the background or on screen): the settings screen takes it, or the running game (LauncherShortcuts.swift)
 - (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done { done(dm_shortcut_perform(item.type.UTF8String)); }
 - (void)sceneWillResignActive:(UIScene *)s { front_ios_focus_event(0); }
-- (void)sceneDidEnterBackground:(UIScene *)s { front_ios_focus_event(1); }
+- (void)sceneDidEnterBackground:(UIScene *)s { front_ios_focus_event(1); dm_pgo_write("background"); }   // the PGO training build's counts (dm/host/pgo.c): the system may end the app from here without a word; a no-op in every other build
 - (void)sceneWillEnterForeground:(UIScene *)s { front_ios_focus_event(2); }
 - (void)sceneDidBecomeActive:(UIScene *)s { front_ios_focus_event(3); }
 @end
 
 int main(int argc, char **argv) {
     @autoreleasepool { g_boot_ok = boot_env(); }
+    dm_memory_reports_start();   // subscribed early: a late subscription can miss reports (WWDC26 session 222)
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(App.class)); }
 }

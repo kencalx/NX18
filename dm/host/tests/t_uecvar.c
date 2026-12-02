@@ -1,5 +1,5 @@
 // Unreal console variables named in main's fixups (dm_ue_cvar: the rewriter's ue_cvar.py finds them; dm/tools/tests/test_ue_cvar.py tests the search) and the texture pool raise
-// (dm_ue_cvar_tick): the values the host raises, keeps and leaves, and a main without the variable
+// (dm_ue_cvar_tick): the values the host raises, keeps and leaves, and a main without the variable; the render fence block (ue_fence_block_ms) the same way
 #include "../hle_uecvar.c"
 #include <assert.h>
 #include <sys/mman.h>
@@ -15,7 +15,24 @@ void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 4); writes
 enum { SIZE = 0x30000 };
 static void cvar(const char *name, uint64_t off) { strcpy(g_mod[0].ue_cvar[g_mod[0].n_ue_cvar].name, name); g_mod[0].ue_cvar[g_mod[0].n_ue_cvar++].off = off; }
 
+// g.TimeToBlockOnRenderFence (ue_fence_block_ms, DM_UE_FENCE_BLOCK_MS): 3 written to 4 ms and written back after the game sets it again; 4 =0 left as the game has it (the negative
+// control); 5 a main whose rewriter found no such reference left alone
+static void fence(int which) {
+    uint8_t *base = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
+    g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = SIZE;
+    unsetenv("DM_UE_TEXTURE_POOL"); setenv("DM_UE_FENCE_BLOCK_MS", which == 4 ? "0" : "4", 1);
+    uint64_t off = 0x21dc; int32_t *v = (int32_t *)(base + off); *v = 1;
+    if (which != 5) cvar("&g.TimeToBlockOnRenderFence", off);
+    dm_ue_cvar_tick();
+    if (which != 3) { assert(*v == 1 && writes == 0); return; }
+    assert(*v == 4 && writes == 1 && dm_ue_cvar("&g.TimeToBlockOnRenderFence") == off && !dm_ue_cvar("g.TimeToBlockOnRenderFence"));
+    dm_ue_cvar_tick(); assert(writes == 1);                            // already 4
+    *v = 1; dm_ue_cvar_tick(); assert(*v == 4 && writes == 2);         // the game set it again
+    munmap(base, SIZE);
+}
 static void check(int which) {
+    if (which >= 3) { fence(which); return; }
+    unsetenv("DM_UE_FENCE_BLOCK_MS");
     uint8_t *base = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
     g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = SIZE;
     uint64_t obj = 0x205c8;
@@ -37,10 +54,10 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the one-time lookup with fresh state
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 6; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
-    puts("Unreal console variables: named by the rewriter, the texture pool raised, kept and left as set, a missing variable left alone");
+    puts("Unreal console variables: named by the rewriter, the texture pool raised, kept and left as set, a missing variable left alone; the render fence block written, written back, =0 and a missing one left alone");
 }

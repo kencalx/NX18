@@ -1,0 +1,53 @@
+# Fast Fusion, SDK 20.5.13 (Ounce), NVN2.
+# The standard host and rewriter run this build; SHN! resources are read by the shared shader splitter.
+
+# ---- Identity ----
+title_id	040041E0212AE000
+program_id	040041E0212AE000
+
+# ---- App ----
+name	Fast Fusion
+ipa	FastFusion.ipa
+app_category	public.app-category.racing-games
+
+# ---- Versions ----
+build	v262144	v262144	main=e76e60ef4fe21decb40223b5de5e6396	sdk=bbaa095d525b16296c21f45ea0ae560b
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (C / libc), subsdk1 (C / libc)
+modules	main sdk
+romfs_marker	terrain/10_materials/00_snow_normal.bc7u.tex
+zip_store	.otf:.tex:.vma:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 9216 MB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares no system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split ----
+depth_mode	zero
+shader_groups	/objects/=objects /sets2/=sets2 /audio/=audio /particles/=particles /sets3/=sets3 /shaders/=shaders /menu/=menu /tracks/=tracks /sets/=sets /fonts/=fonts /bulletcache/=bulletcache /lightprobes/=lightprobes /terrain/=terrain /vibration/=vibration /materials/=materials /localize/=localize /ndsr/=ndsr /prefabs/=prefabs /scripts/=scripts /shadertextures/=shadertextures
+shader_note	Fast Fusion shaders
+# The bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change; NX18-X2.0 s2-ghidra-2026-11-28.md E7): the
+# FrameBuffer wrappers main+0xf5500 (0x48 bytes) and main+0xf58c4 (0x38), each calling gfx::SetRenderTargets main+0x109f80 (bl at main+0xf5538 / +0xf58ec), and the gfx layer around
+# it, main+0x106000-0x123000 (SetRenderTargets' other reader main+0x10d25c, the frame begin and end). Checked on e76e60ef by disassembly; pass owners sit two to three frames up
+pass_lr_skip	e76e60ef4fe21decb40223b5de5e6396:0xf5500-0xf5548,0xf58c4-0xf58fc,0x106000-0x123000
+
+# ---- Heat ----
+# The game's own dynamic resolution (the compiled scripts' sGpuScale controller) steers by its GPU percent (main+0xfae14: the span x 100 over the frame time at the display rate),
+# and the span is the time between its counter reports in the frame's one submission (main+0x120b30: the frame's end TIMESTAMP minus its begin, less a second report pair when
+# it has one, stored at +0x40), the shape of the Mario Kart World family's. So the heat ladder's resolution rungs (85%, 70%) reach it through that time stretched (hle_nvn.c
+# scale_set, nvn_mtl.m post_run), no game patch; the GPU clock rescue stays off, as in the family (DM_CLOCK_RESCUE=cool or =classic turns one on). DM_HEAT_GPU_STRETCH in
+# env.txt sets the stretches for an A/B. Not yet run: how far the script's controller follows the stretched time is unseen (NX18-X2.0 s2-ghidra-2026-11-28.md P3)
+heat_gpu_stretch	on
+# The GPU headroom controller through the same stretch (nvn_drs_gpu.h, hle_nvn.c drs_gpu_tick): while the GPU stays over 75% of the frame time the host stretches the time the
+# controller reads one step more (factors 0.9 to 0.5 of the picture side), and takes each step back when the GPU's busy did not fall; Balanced (the game draws no Battery Saver chip: no row or preset line moves it there), Quality off
+drs_gpu_scale	on
+preset	quality	DM_DRS_GPU_SCALE=0

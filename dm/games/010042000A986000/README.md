@@ -47,3 +47,7 @@ General host changes first needed here; each applies to every game:
 - iPhone: not built or run. Its 3.02 GB heap and 2.5 GB footprint may need a look on a phone with less memory.
 - The polling workers in [Frame rate](#frame-rate).
 - Base game v0 has not been run; only 1.7.3d is registered.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 3 rows (0 `S`, 3 `R`, 0 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 3 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

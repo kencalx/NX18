@@ -29,7 +29,10 @@ class XcodePipelineTests(unittest.TestCase):
                 with self.subTest(graphics=graphics, derived=derived):
                     self.prepare_fixture(graphics, derived)
 
-    def prepare_fixture(self, graphics, derived):
+    def test_prepare_for_ipad(self):   # --device ipad (X2.0 C9): the iPad build's own project folder, derived data and GPUs; the iPhone build's folders untouched
+        self.prepare_fixture('nvn', False, device='ipad')
+
+    def prepare_fixture(self, graphics, derived, device=None):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary).resolve()
             (root / 'prod.keys').touch()
@@ -80,7 +83,7 @@ class XcodePipelineTests(unittest.TestCase):
             try:
                 with redirect_stdout(output):
                     code = build.cli([str(root), '-k', str(root / 'prod.keys'), '--prepare-xcode',
-                                      '--language', 'ja', '--no-show-fps', '--no-motion', '--progress', 'json'])
+                                      '--language', 'ja', '--no-show-fps', '--no-motion', '--progress', 'json'] + (['--device', device] if device else []))
             finally:
                 progress.close()
             events = [json.loads(line) for line in output.getvalue().splitlines()]
@@ -103,7 +106,12 @@ class XcodePipelineTests(unittest.TestCase):
             self.assertEqual(environment['GFXAPI'], graphics)
             self.assertEqual(environment['DM_BUNDLE_ID'], 'com.example.saved')
             self.assertEqual(environment['DM_TEAM_ID'], 'ABCDEFGHIJ')
-            self.assertEqual(Path(environment['DM_XCODE_PROJECT_DIR']), root / f'{registered.id}_build/xcode')
+            sfx = '-ipad' if device == 'ipad' else ''
+            self.assertEqual(Path(environment['DM_XCODE_PROJECT_DIR']), root / f'{registered.id}_build/xcode{sfx}')
+            self.assertEqual(Path(environment['DM_XCODE_DERIVED_DATA']), root / f'{registered.id}_build/xcode-derived-data{sfx}')
+            self.assertEqual(environment['DM_DEVICE'], device or 'iphone')
+            if device == 'ipad': self.assertEqual(environment['DM_PSO_GPUS'], 'g15g,g16g,g17g', 'the iPad GPUs, not the profile\'s iPhone ones')
+            self.assertEqual(Path(register.call_args.args[1]), root / f'{registered.id}_build/xcode{sfx}/DmIOS.xcodeproj')
             register.assert_called_once()
             self.assertEqual(mocks['derive_profile'].call_count, int(derived))
             self.assertEqual(mocks['split_shaders'].call_args.args[8], derived)
@@ -235,6 +243,66 @@ class ResourceStagingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((app / 'pso').exists())
 
+    def test_profile_seed(self):   # NX 18 Beam's Profile seed (DM_PROFILE_SEED) goes to <App>/NX18ProfileSeed, and leaves with a build that names none
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            ios, romfs, shader, seed = root / 'xcode', root / 'romfs', root / 'shaders/b-fixture', root / 'seed dir/NX18ProfileSeed'
+            for folder in (ios / 'Gen', romfs, shader, seed):
+                folder.mkdir(parents=True)
+            (ios / 'Gen/dm.xcconfig').touch(); (romfs / 'marker').write_text('game'); (shader / 'k_bp.metallib').write_text('lib')
+            (seed / 'name.txt').write_text('Kiki\n'); (seed / 'profile.stamp').write_text('5 beammac\n')
+            chain_h = root / 'dmsh_chain.h'; chain_h.write_text('#define DMSH_CHAIN "fixture"\n')
+            app = root / 'products/DmIOS.app'
+            environment = dict(os.environ, SRCROOT=str(ios), TARGET_BUILD_DIR=str(app.parent), UNLOCALIZED_RESOURCES_FOLDER_PATH=app.name, PLATFORM_NAME='iphoneos')
+            environment.pop('DM_PROFILE_SEED', None); environment.pop('DM_CONTROLS_SEED', None); environment.pop('DM_GAME_CONTROLS_SEED', None)
+            with patch.object(sys, 'argv', ['gen_resources.py', str(ios), str(romfs), 'marker', str(shader), 'b-fixture', '', str(root / 'dd'), str(chain_h)]):
+                gen_resources.main()
+            def stage(**extra):
+                return subprocess.run(['bash', str(REPO / 'dm/ios/tools/stage_resources.sh')], env=dict(environment, **extra), capture_output=True, text=True)
+            result = stage(DM_PROFILE_SEED=str(seed))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((app / 'NX18ProfileSeed/name.txt').read_text(), 'Kiki\n')
+            self.assertEqual((app / 'NX18ProfileSeed/profile.stamp').read_text(), '5 beammac\n')
+            (seed / 'profile.stamp').unlink()   # a folder without a stamp is no Profile
+            self.assertEqual(stage(DM_PROFILE_SEED=str(seed)).returncode, 0)
+            self.assertFalse((app / 'NX18ProfileSeed').exists())
+            (seed / 'profile.stamp').write_text('6 beammac\n')
+            self.assertEqual(stage(DM_PROFILE_SEED=str(seed)).returncode, 0)
+            result = stage()   # a build from Xcode or another tool afterwards: no seed left from Beam's
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((app / 'NX18ProfileSeed').exists())
+            # the controls for all my games beside it (DM_CONTROLS_SEED, Beam's BeamControls.seed): <App>/NX18ControlsSeed, only from a folder holding controls.txt
+            controls = root / 'seed dir/NX18ControlsSeed'; controls.mkdir(parents=True)
+            (controls / 'controls.txt').write_text('DM_PAD_LAYOUT=printed\nstamp=2 beammac\n')
+            result = stage(DM_CONTROLS_SEED=str(controls))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((app / 'NX18ControlsSeed/controls.txt').read_text(), 'DM_PAD_LAYOUT=printed\nstamp=2 beammac\n')
+            self.assertFalse((app / 'NX18ProfileSeed').exists(), 'the two seeds travel apart: controls without a Profile')
+            (controls / 'controls.txt').unlink()
+            self.assertEqual(stage(DM_CONTROLS_SEED=str(controls)).returncode, 0)
+            self.assertFalse((app / 'NX18ControlsSeed').exists())
+            (controls / 'controls.txt').write_text('stamp=3 beammac\n')
+            self.assertEqual(stage(DM_CONTROLS_SEED=str(controls)).returncode, 0)
+            self.assertEqual(stage().returncode, 0)
+            self.assertFalse((app / 'NX18ControlsSeed').exists(), 'a build that names none leaves none')
+            # this game's own controls (DM_GAME_CONTROLS_SEED, Beam's BeamGameControls.seed): <App>/NX18GameControlsSeed, from a folder holding touch_layout.txt or controls.txt
+            game = root / 'seed dir/NX18GameControlsSeed'; game.mkdir(parents=True)
+            (game / 'touch_layout.txt').write_text('stamp=1 beammac\n[iphone 3d]\nabxy 0.8000 0.7000 1.20\n')
+            result = stage(DM_GAME_CONTROLS_SEED=str(game))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((app / 'NX18GameControlsSeed/touch_layout.txt').read_text(), 'stamp=1 beammac\n[iphone 3d]\nabxy 0.8000 0.7000 1.20\n')
+            self.assertFalse((app / 'NX18ControlsSeed').exists(), 'apart from the controls for all my games')
+            (game / 'touch_layout.txt').unlink(); (game / 'controls.txt').write_text('DM_STICK_SWAP=1\nstamp=2 beammac\n')
+            self.assertEqual(stage(DM_GAME_CONTROLS_SEED=str(game)).returncode, 0)
+            self.assertEqual(sorted(p.name for p in (app / 'NX18GameControlsSeed').iterdir()), ['controls.txt'], 'the folder as Beam made it: the old touch layout gone')
+            (game / 'controls.txt').unlink()
+            self.assertEqual(stage(DM_GAME_CONTROLS_SEED=str(game)).returncode, 0)
+            self.assertFalse((app / 'NX18GameControlsSeed').exists(), 'a folder with neither file is none')
+            (game / 'controls.txt').write_text('stamp=3 beammac\n')
+            self.assertEqual(stage(DM_GAME_CONTROLS_SEED=str(game)).returncode, 0)
+            self.assertEqual(stage().returncode, 0)
+            self.assertFalse((app / 'NX18GameControlsSeed').exists(), 'a build that names none leaves none')
+
 
 class ImageStaging(unittest.TestCase):
     def test_prepared_tools_symlink_stages_image_without_expanding_it(self):
@@ -283,6 +351,16 @@ class ImageStaging(unittest.TestCase):
             packed.write_bytes(b'newer'); stage(packed); self.assertEqual((app / 'msl/b-abc.img').read_bytes(), b'newer')
             stage(folder); self.assertEqual([p.name for p in (app / 'msl').iterdir()], ['b-abc']); self.assertEqual((app / 'msl/b-abc/k_b.metallib').read_text(), 'loose')
             stage(packed); self.assertEqual([p.name for p in (app / 'msl').iterdir()], ['b-abc.img'])
+
+
+from unittest import mock
+
+_dev_env = None
+def setUpModule():   # these tests expect NX18_DEV off, whatever the Mac's ~/NX18-work/NX18_DEV says (docs/development.md, "The developer switch")
+    global _dev_env
+    _dev_env = mock.patch.dict(os.environ, {'NX18_DEV': '0'}); _dev_env.start(); setattr(build, 'DEV', None)
+def tearDownModule():
+    if _dev_env is not None: _dev_env.stop()
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 """Unreal console variables found by their registered names (dm/tools/ue_cvar.py) on synthetic code, no game files: UE 4.18's constructor form with the object loaded before the
-name, UE 4.2x / 5's register call with the value pointer stored after it (and a base constructor between), a lookup that only reads the name, a name registered twice, UTF-32 names,
-the next variable's registration not taken for this one's; and every profile's ue_fps_cvar is a name the rewriter looks for."""
+name, UE 4.2x / 5's register call with the value pointer stored after it (and a base constructor between), a lookup that only reads the name, a name registered twice (including across encodings), UTF-8 and UTF-32 names,
+the next variable's registration not taken for this one's, a reference-form registration (an int's address in x2); and every profile's ue_fps_cvar is a name the rewriter looks for."""
 import struct
 import sys
 import unittest
@@ -21,7 +21,9 @@ def bl(frm, to): return B(frm, to) | 0x80000000
 def mov(d, s): return 0xAA0003E0 | s << 16 | d   # mov xD, xS
 
 
-def put_name(img, at, s, z=2): img[at:at + (len(s) + 1) * z] = s.encode('utf-16-le' if z == 2 else 'utf-32-le') + b'\0' * z
+def put_name(img, at, s, z=2):
+    raw = s.encode({1: 'utf-8', 2: 'utf-16-le', 4: 'utf-32-le'}[z]) + b'\0' * z
+    img[at:at + len(raw)] = raw
 
 
 def ctor_form(at, name, obj, nxt=None):
@@ -104,6 +106,35 @@ class FindTest(unittest.TestCase):
         o, why = find(image(lambda a: register_form(a, NAME, OBJ), z=4))
         self.assertEqual(o, OBJ, why)
 
+    def test_utf8_name(self):   # 8-bit TCHAR builds (Hogwarts Legacy's UE 4.27): names in UTF-8
+        for kind, seq in (
+            ('register', lambda a: register_form(a, NAME, OBJ)),
+            ('base_ctor', lambda a: register_form(a, NAME, OBJ, base_ctor=True)),
+            ('ctor', lambda a: ctor_form(a, NAME, OBJ)),
+            ('inlined', lambda a: inline_form(a, NAME, OBJ)),
+        ):
+            with self.subTest(kind=kind):
+                o, why = find(image(seq, z=1))
+                self.assertEqual(o, OBJ, why)
+
+    def test_utf8_name_need_not_be_word_aligned(self):
+        img = image(lambda a: register_form(a, NAME + 1, OBJ), z=1)
+        put_name(img, NAME + 1, 't.MaxFPS', z=1)
+        o, why = find(img)
+        self.assertEqual(o, OBJ, why)
+
+    def test_utf8_lookup_only_is_not_found(self):
+        o, why = find(image(lambda a: register_form(a, NAME, 0, store=False), z=1))
+        self.assertIsNone(o)
+        self.assertFalse(why.startswith('[RED] '), why)
+
+    def test_duplicate_across_encodings_is_red(self):
+        img = image(lambda a: register_form(a, NAME, OBJ), lambda a: register_form(a, OTHER, OBJ2), z=1)
+        put_name(img, OTHER, 't.MaxFPS', z=2)
+        o, why = find(img)
+        self.assertIsNone(o)
+        self.assertTrue(why.startswith('[RED] ') and '2 objects' in why, why)
+
     def test_lookup_only_is_not_found(self):
         o, why = find(image(lambda a: register_form(a, NAME, 0, store=False)))
         self.assertIsNone(o)
@@ -117,7 +148,21 @@ class FindTest(unittest.TestCase):
     def test_find_all(self):
         found, why = ue_cvar.find_all(bytes(image(lambda a: register_form(a, NAME, OBJ))), TEXT, RO, DATA)
         self.assertEqual(found, {'t.MaxFPS': OBJ})
-        self.assertEqual(len(why), len(ue_cvar.NAMES) - 1)
+        self.assertEqual(len(why), len(ue_cvar.NAMES) + len(ue_cvar.REFS) - 1)
+
+    def test_reference_form(self):   # FAutoConsoleVariableRef (g.TimeToBlockOnRenderFence): the name in x1, then the int's address in x2; found as the int, named '&' + name
+        ref, INT, INT2 = 0x8300, 0xa800, 0xa900
+        def reg(at, name, var): return [LDRX(8, 0), ADRP(1, at + 4, name), ADDI(1, 1, name & 0xfff), ADRP(3, at + 12, OTHER), ADDI(3, 3, OTHER & 0xfff), ADRP(2, at + 20, var), ADDI(2, 2, var & 0xfff), BLR(8), RET]
+        img = image(lambda a: reg(a, ref, INT)); put_name(img, ref, 'g.TimeToBlockOnRenderFence')
+        found, why = ue_cvar.find_all(bytes(img), TEXT, RO, DATA)
+        self.assertEqual(found.get('&g.TimeToBlockOnRenderFence'), INT, why)
+        img = image(lambda a: reg(a, ref, INT), lambda a: reg(a, ref, INT2)); put_name(img, ref, 'g.TimeToBlockOnRenderFence')
+        o, why = ue_cvar.find_ref(bytes(img), TEXT, RO, DATA, 'g.TimeToBlockOnRenderFence')
+        self.assertIsNone(o); self.assertTrue(why.startswith('[RED] ') and '2 ints' in why, why)
+        img = image(lambda a: register_form(a, ref, OBJ)); put_name(img, ref, 'g.TimeToBlockOnRenderFence')   # registered with no int: not a reference
+        self.assertIsNone(ue_cvar.find_ref(bytes(img), TEXT, RO, DATA, 'g.TimeToBlockOnRenderFence')[0])
+        self.assertLessEqual(len(ue_cvar.NAMES) + len(ue_cvar.REFS), 8, 'dm.h module_t ue_cvar[8]')
+        self.assertTrue(all(len(n) + 1 < 32 for n in ue_cvar.REFS), 'dm.h ue_cvar name[32] with the &')
 
 
 class ProfileTest(unittest.TestCase):

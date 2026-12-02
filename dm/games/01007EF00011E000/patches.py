@@ -1,7 +1,7 @@
 # The Legend of Zelda: Breath of the Wild (01007EF00011E000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
 # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import struct
-from nso_asm import ADDI, ADRP, B, LDRX
+from nso_asm import ADDI, ADRP, B, BL, LDRX, NOP
 CUTS = {
   # The Legend of Zelda: Breath of the Wild 1.9.0 (v1114112) main: 60 fps. The main loop of sead::GameFrameworkNx (main+0x112660c) runs a dynamic interval (framework +0x267 = 1):
   # every frame it computes how many vsyncs the last frame needed (rounded up), clamped to [2, max 3] (the max comes from the interval controller +0xc, constructed at main+0x1126c04); it steps up after 3 overrunning frames in a row,
@@ -85,30 +85,51 @@ def frame_step(ctx):
     # scale in 0.8–1.0 rounded to 0.05 steps (+0x1218, main+0x1266818), or the game's forced 0.75 / 0.5 (+0x284 & 0x1800), in s8; from main+0x1266880 it applies s8: each view's
     # scale (+0x28a0 / +0x28a4 = s8 × base width (+0x1214: 1600 docked, 1280 handheld) / output width), from which the scene buffers are sized each frame (main+0x106340c), the
     # shader ratio uking_dynamic_resolution_ratio and the other readers (main+0xc3c3f4, an LOD check at main+0x14126b4). Setting s8 there keeps them all consistent (a multiply in the
-    # size function, TOTK's way, would leave the ratio and those readers at the old scale). The apply block runs only when the dynamic path has just recomputed the scale (+0x280 bit 4,
-    # set at main+0x1266830) or in a forced mode, else main+0x126686c skips it; with a factor it is taken every frame, as in the dynamic mode, so the factor holds with dynamic
-    # resolution off too. Factors above 1.0 are refused by the loader: the per-frame texture pool's size is unknown. x8, s0, s1 and the flags are dead at both sites
+    # size function, TOTK's way, would leave the ratio and those readers at the old scale). The apply block runs whenever +0x280 bit 4 is set or in a forced mode, else
+    # main+0x126686c skips it. In 1.9.0 that is every call: the dynamic mode (+0x284 bit 21) is set at init (main+0x1261e6c) and nothing in the class clears it, and on that
+    # path main+0x1266830 sets bit 4 on every call (the kept scale and the recompute at main+0x1267070 both reach main+0x1266818), so the skip is reached only with the dynamic
+    # mode off, a state 1.9.0 does not enter in play. The skip site's tests (a scale or factor set: take the block) are kept for that state. Factors above 1.0 are refused by
+    # the loader: the per-frame texture pool's size is unknown. x8, s0, s1 and the flags are dead at both sites.
+    # The host's live factor (state +0x14, float; 0 = none yet; hle_nvn.c scale_set, the heat ladder's 85% / 70% and the GPU clock rescue's 0.75, composed under the player's and
+    # floored so player × it is at least 0.5): under a fixed Render scale (+0x10 neither 0 nor 1.0) s8 = that scale × the factor; at the game's own scale, the lower of s8 and the
+    # factor, so a heat step never raises the resolution. s8 is the game's scale at the apply block whenever the block runs (main+0x1266854: the rounded kept scale,
+    # main+0x126687c: a forced mode, main+0x126678c: +0x1224 with the dynamic mode off), and the block runs every call, so a factor back at 1.0 gives the game's own scale at the
+    # next call, as +0x10 back at 1.0 always did (there was no lagging restore: heat-ladder.md §6)
     fs_site(0x1266880, '88ae40f9'); fs_site(0x126686c, struct.pack('<I', B(0x126686c, 0x1266950)).hex())
     apply = here(); emit(ADRP(8, here(), FS_STATE_OFF))
     for w in (0xbd401100,   # ldr s0,[x8,#0x10]      render scale
               0x1e202008,   # fcmp s0,#0.0
-              0x540000ad,   # b.le orig (+5)         not set
+              0x5400014d,   # b.le own (+10)         not set: the game's own scale
               0x1e2e1001,   # fmov s1,#1.0
               0x1e212000,   # fcmp s0,s1
-              0x54000040,   # b.eq orig (+2)         1.0: the game's own scale
-              0x1e204008,   # fmov s8,s0             the host's scale
+              0x540000e0,   # b.eq own (+7)          1.0: the game's own scale
+              0x1e204008,   # fmov s8,s0             the player's scale
+              0xbd401500,   # ldr s0,[x8,#0x14]      the host's factor
+              0x1e202008,   # fcmp s0,#0.0
+              0x540000ed,   # b.le orig (+7)         none
+              0x1e200908,   # fmul s8,s8,s0          the player's scale × the host's factor
+              0x14000005,   # b orig (+5)
+              0xbd401500,   # own: ldr s0,[x8,#0x14] the host's factor
+              0x1e202008,   # fcmp s0,#0.0
+              0x5400004d,   # b.le orig (+2)         none
+              0x1e207908,   # fminnm s8,s8,s0        the lower of the game's scale and the host's factor
               0xf940ae88):  # orig: ldr x8,[x20,#0x158]
         emit(w)
     emit(B(here(), 0x1266884))
-    fs_put(0x1266880, [B(0x1266880, apply)], '3D view scale = the host render scale (1.0 = the game\'s dynamic resolution)'); ctx.render_scale = 1
+    fs_put(0x1266880, [B(0x1266880, apply)], '3D view scale = the host render scale (1.0 = the game\'s dynamic resolution) × the host\'s live factor (+0x14; at the game\'s own scale, the lower of the two)')
+    ctx.render_scale = 1; ctx.live_scale = 1
     start = here(); emit(ADRP(8, here(), FS_STATE_OFF))
+    for w in (0xb9401508,   # ldr w8,[x8,#0x14]      the host's factor (float bits)
+              0x350000c8):  # cbnz w8,apply (+6)     set: every frame
+        emit(w)
+    emit(ADRP(8, here(), FS_STATE_OFF))
     for w in (0xb9401108,   # ldr w8,[x8,#0x10]      render scale (float bits)
               0x34000088,   # cbz w8,skip (+4)       not set
               0x52091908,   # eor w8,w8,#0x3f800000
               0x34000048):  # cbz w8,skip (+2)       1.0
         emit(w)
     emit(B(here(), 0x1266880)); emit(B(here(), 0x1266950))   # apply the host's scale; skip: the original branch
-    fs_put(0x126686c, [B(0x126686c, start)], 'scale apply block taken every frame when the host render scale is not 1.0')
+    fs_put(0x126686c, [B(0x126686c, start)], 'scale apply block taken every frame when the host render scale is not 1.0 or the host has set its live factor')
     # Screen shape: a screen taller than 16:9 (the iPhone Duo's, about 1.43:1) gets a picture of its own shape instead of a stretched
     # or cut one. The game's sizes are constants: the output size static [main+0x1e43dc0] (1920x1080; set in nnMain and by its getter main+0x1261880) that sizes the
     # framework's window textures, the layout size static [main+0x1e43dd0] (1280x720; nnMain, getter main+0x12618dc), and the display mode switch main+0x1266074, which
@@ -471,6 +492,234 @@ def frame_step(ctx):
     emit(B(here(), 0xed81f4))
     fs_put(0xf75ba4, [B(0xf75ba4, start) | 0x80000000], 'screen copy into a 16:9 picture (camera photo): the screen\'s middle 16:9 band, not the whole taller screen squashed into it')
 
+    # Moving platforms above 30 fps (MacNativeGames b87be2a6f; cause and cure found by Phosquitos for SavageWindRecomp, its pull request #312, issue #209). The bodies the game moves
+    # (a Divine Beast's floor while it tilts, lifts, gates) get each physics step the angular velocity toward their target: main+0x12d57fc takes the angle of the turn left from
+    # hkQuaternion::getAngle (main+0xb06d4), 2 acos(|w|). Under about half a milliradian w rounds to 1.0 in a float and the turn reads as none; Vah Medoh's floor turns about
+    # 1.7 mrad per 30 fps frame, less per step at higher rates, so the floor stood still for some steps and then caught up at once, and Link on it hopped in place, more the higher
+    # the frame rate (MacNativeGames' report, 2026-11-13). The call goes to a stub that returns 2 atan2(|xyz|, |w|), the same angle without the rounding, through the game's own
+    # atan2f import (PLT main+0x159ff10, GOT main+0x1d78050); at target fps 0 it runs getAngle as shipped. The caller only reads s0 back (main+0x12d5804) and keeps its values on
+    # the stack across the call; the stub uses only caller-saved registers, as getAngle and its acosf call do
+    for at, w in ((0x12d57f8, 0x3c9983a0), (0x12d57fc, 0x97b76bb6), (0x12d5800, 0x3cd883a6), (0x12d5804, 0x1e2008c0),   # the call site and the reads of its result
+                  (0xb06d4, 0x3dc00000), (0xb06f8, 0x9453bdf6),                                                       # getAngle: the quaternion load, its acosf call
+                  (0x159ff10, 0xb0003ed0), (0x159ff14, 0xf9402a11), (0x159ff1c, 0xd61f0220)):                         # atan2f's PLT stub
+        fs_site(at, struct.pack('<I', w).hex())
+    start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
+    for w in (0xb9400211,   # ldr w17,[x16]          target fps (0 = off)
+              0x340001f1,   # cbz w17,orig (+15)
+              0x3dc00000,   # ldr q0,[x0]            x, y, z, w of the turn left
+              0x6e20dc01,   # fmul v1.4s,v0.4s,v0.4s
+              0x7e30d822,   # faddp s2,v1.2s         x^2 + y^2
+              0x5e140423,   # mov s3,v1.s[2]
+              0x1e232842,   # fadd s2,s2,s3          + z^2
+              0x5e1c0401,   # mov s1,v0.s[3]
+              0x1e20c021,   # fabs s1,s1             |w|
+              0x1e21c040,   # fsqrt s0,s2            |xyz|
+              0xa9bf7bfd,   # stp x29,x30,[sp,#-16]!
+              0x910003fd):  # mov x29,sp
+        emit(w)
+    emit(BL(here(), 0x159ff10))   # atan2f
+    for w in (0xa8c17bfd,   # ldp x29,x30,[sp],#16
+              0x1e202800,   # fadd s0,s0,s0          2 atan2(|xyz|, |w|)
+              0xd65f03c0):  # ret
+        emit(w)
+    emit(B(here(), 0xb06d4))   # orig: getAngle as shipped (a tail call: the caller's return address stays)
+    fs_put(0x12d57fc, [BL(0x12d57fc, start)], 'moving platforms: the turn angle is 2 atan2(|xyz|, |w|), small turns kept above 30 fps (state page target fps; 0 = hkQuaternion::getAngle)')
+    arrow_gravity(ctx)
+    camera_aspect(ctx)
+    yield_every(ctx)
+    cube_rate(ctx)
+    zprepass(ctx)
+    shadow_level3(ctx)
+    tex_lodbias(ctx)
+
+
+# Arrows above 30 fps (MacNativeGames c9fb354b, Luís Zimmermann; cause and cure found by Savage Wind Recomp, its #144). Once an arrow falls, its update (main+0x5ee668, x20 = the
+# arrow) makes its velocity the last one's direction x its speed (+0xb4) plus a gravity vector whose Y part is +0x108, in metres per console frame, with no time step: each
+# update turns the arrow down by the same angle, so at 60 fps it turned twice as fast a second as at 30 and landed short (MacNativeGames measured -18.6 degrees a second at 30,
+# -72.9 at 120). The gravity's load goes to a stub that scales it by the VFR's ratio (+0x3c: interval / 2, 1.0 at 30 fps as shipped, 0.5 at 60), the ratio the held-button stub
+# reads, so it follows the host's frame step and the game's own interval alike; no VFR yet or a ratio that is not positive keeps the shipped gravity. Upstream scales by its
+# runtime's measured ratio and only on the Mac; here it is the VFR's, on every device. x8 is loaded again (main+0x5ee74c, after the call at main+0x5ee744) before it is read and
+# s3 is not read after the fadd at main+0x5ee730. The stub sets no flags (cbz / tbnz, no fcmp): nothing says the code after the site does not read them
+arrow_site, arrow_back = 0x5ee734, 0x5ee738
+
+
+def arrow_gravity(ctx):
+    for at, w in ((0x5ee71c, 0xbd40b680),    # ldr s0,[x20,#0xb4]      speed
+                  (0x5ee724, 0xbd410683),    # ldr s3,[x20,#0x104]
+                  (0x5ee730, 0x1e232828),    # fadd s8,s1,s3           s3's last read
+                  (arrow_site, 0xbd410a81),  # ldr s1,[x20,#0x108]     gravity, Y
+                  (arrow_back, 0x1e212849),  # fadd s9,s2,s1
+                  (0x5ee744, 0x94150f9f),    # bl main+0xb325c0
+                  (0x5ee74c, 0xf9404288),    # ldr x8,[x20,#0x80]      x8 set again
+                  (0x5ee764, 0x1e27d000)):   # fmov s0,#30.0           per console frame x 30
+        ctx.site(at, struct.pack('<I', w).hex())
+    start = ctx.here(); ctx.emit(0xbd410a81)   # ldr s1,[x20,#0x108]     the gravity, as shipped
+    ctx.emit(ADRP(8, ctx.here(), 0x1e93890)); ctx.emit(LDRX(8, 8, 0x890 // 8))   # the VFR
+    for w in (0xb40000c8,   # cbz x8,back (+6)
+              0xb9403d08,   # ldr w8,[x8,#0x3c]      its ratio (float bits)
+              0x34000088,   # cbz w8,back (+4)
+              0x37f80068,   # tbnz w8,#31,back (+3)  negative
+              0x1e270103,   # fmov s3,w8
+              0x1e230821):  # fmul s1,s1,s3          gravity x ratio
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), arrow_back))   # back
+    ctx.put(arrow_site, [B(arrow_site, start)], 'arrows: the gravity added per update scaled by the VFR ratio, so an arrow turns down at the 30 fps rate at any frame step')
+
+
+# Ultrawide's camera (the launcher's Ultrawide on an iPhone, loader.c dm_game_aspect): the camera update (main+0x10eda5c) sets the scene projection's aspect each world frame in
+# the 13 words from main+0x10edae0. The stub runs them from the patch area, read from the image (ctx.words; the site is checked by its bytes' SHA-256, so no game code is kept
+# here), with the last one, the aspect's store, taking the host's ratio (state +0x64; 0 = the game's own) and then storing that ratio at +0x68 with release order, after the
+# projection has it: the host squeezes the HUD and the picture is stretched only once the camera really draws wider. The game still renders its 16:9 targets; the wider view
+# is drawn into them and Ultrawide's Stretch widens it on the screen. x8 / x9 are free at the site.
+# Adapted from ComicBit/nxnative eb9a42ba4 / a2f038d3f (MIT), which adapted MacNativeGames' games/totk/runtime/game_patches_botw.c (MIT, Copyright (c) 2026 MacNativeGames
+# contributors; https://github.com/ly05010419/MacNativeGames; the full notice is in dm/gfx/nvn/nvn_aspect.h)
+cam_want = 0x64   # state +0x64 the ratio the host asks for, +0x68 the ratio the camera last wrote (patch_nso.py, "State page")
+
+
+def camera_aspect(ctx):
+    site, n = 0x10edae0, 13
+    ctx.site(site, 'sha256:52:0c27a29c158781d29b905baa55e23f3ee6d23a34a09886594aaaac59f570c64d')
+    words = getattr(ctx, 'words', lambda off, k: [NOP] * k)(site, n)   # a dry run (docs_patches.py) has no image
+    start = ctx.here()
+    for w in words[:-1]: ctx.emit(w)
+    ctx.emit(ADRP(8, ctx.here(), ctx.state))
+    for w in (ADDI(8, 8, cam_want),
+              0x88dffd09,       # ldar w9,[x8]       the host's ratio (float bits)
+              0x34000049,       # cbz w9,+2          0: the game's own ratio
+              0x1e270120,       # fmov s0,w9
+              words[-1],        # the aspect's store
+              ADDI(8, 8, 4),    # +0x68
+              0x889ffd09):      # stlr w9,[x8]       after the store (0 too: the game's own again)
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), site + 4 * n))
+    ctx.put(site, [B(site, start)] + [NOP] * (n - 1), "camera aspect: the host's ratio (state +0x64; 0 = the game's own), acknowledged at +0x68 after the store (Ultrawide)")
+    ctx.capabilities.add('CAMERA_ASPECT')
+
+
+# The game's own switches below (NX18-X2.0 zelda-ghidra-2026-11-28.md): each stub reads a u32 at state +0x300.. that the loader writes from its DM_BOTW_*
+# variable when the game starts (ctx.env; patch_nso.py, loader.c state_env_apply), with its default written when the page is installed. A dry run without ctx.env declares none
+sw_yield, sw_yield_left, sw_cube, sw_zpre, sw_shadow, sw_lodbias = 0x300, (0x304, 0x308), 0x30c, 0x310, 0x314, 0x318
+yield_wrap = 0xeb0380   # sead's YieldThread wrapper: a plain b to nn::os::YieldThread's PLT stub (word 141bc1a8)
+
+
+def _env(ctx, name, off, default, lo, hi):
+    getattr(ctx, 'env', lambda *a: None)(name, off, default, lo, hi)
+
+
+def _ldr_w(rt, rn, off): return 0xb9400000 | (off // 4) << 10 | rn << 5 | rt   # ldr wT,[xN,#off]
+def _str_w(rt, rn, off): return 0xb9000000 | (off // 4) << 10 | rn << 5 | rt   # str wT,[xN,#off]
+
+
+# E2: PlacementMgr's scan (main+0x1540be0) calls the YieldThread wrapper for each scanned item whose flags have bit 1, 2 or 5 (main+0x1540e54, then back to the item step at
+# main+0x1540da4), and RadarMgr's loop (main+0xb39f9c, the head of its per-item loop: b.ne back to it at main+0xb39fe8) once per item: about 148k yields a second from
+# PlacementMgr on the phone (botw-r3), 99.95 % of them returning at once ("moved on"). Each bl goes to a stub that yields on one call in DM_BOTW_YIELD_EVERY (state +0x300,
+# 32 by default; 0 or 1: every call, as shipped), never on none: a countdown per site (+0x304 PlacementMgr, +0x308 RadarMgr) of the calls left before the next yield. The
+# other yields of the scan (main+0x154133c, +0x1541414, +0x154146c, +0x1541480) and RadarMgr's second (main+0xb3a764) stay. The sites are calls, so x16 / x17 and the flags are
+# the callee's; the skipped call returns with every other register as it was. The countdowns are plain loads and stores: two threads at one site could lose a decrement, which
+# only moves the next yield by a call
+def yield_every(ctx):
+    _env(ctx, 'DM_BOTW_YIELD_EVERY', sw_yield, 32, 1, 4096)
+    ctx.site(yield_wrap, 'a8c11b14')   # b nn::os::YieldThread (PLT)
+    for site, orig, left in ((0x1540e54, '4bbde597', sw_yield_left[0]), (0xb39f9c, 'f9d80d94', sw_yield_left[1])):
+        assert struct.pack('<I', BL(site, yield_wrap)).hex() == orig
+        ctx.site(site, orig)
+        start = ctx.here(); ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (_ldr_w(17, 16, left),       # calls left before the next yield
+                  0x34000091,                 # cbz w17,reload (+4)
+                  0x51000631,                 # sub w17,w17,#1
+                  _str_w(17, 16, left),
+                  0xd65f03c0,                 # ret                    this call does not yield
+                  _ldr_w(17, 16, sw_yield),   # reload: DM_BOTW_YIELD_EVERY
+                  0x34000071,                 # cbz w17,yield (+3)     0: every call
+                  0x51000631,                 # sub w17,w17,#1
+                  _str_w(17, 16, left)):
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), yield_wrap))   # yield: the wrapper returns to the site's next instruction
+        ctx.put(site, [BL(site, start)], f'YieldThread on one call in DM_BOTW_YIELD_EVERY (state +{sw_yield:#x}, countdown +{left:#x}; 0 or 1 = every call)')
+
+
+# E7: the gsys cube-map unit's update (main+0xfbe5a0, 0xf8 B; only caller main+0x1015d84, a tail call from the per-view draw) renders the next faces of the cycle (its step +0xa,
+# faces per call +0xc) and filters at step 7 (main+0xfbf1a0); the follow-up (main+0xfbeb20) clears the cycle's target (+0xfa0), and only then does the calc (main+0xfbdd30)
+# start the next cycle (step 0). Nothing scales with the frame interval, so at 60 fps a cycle takes half the time it takes on the Switch. With DM_BOTW_CUBE_RATE=1 (state
+# +0x30c; 0 = every frame, the default) the update returns at once on odd frames while the host steps the game by one vsync (target fps set, state +0 not 0; host step
+# +0x20 = 1; no step of the game's own, +0x24 = 0): the frame is the parity of the vsyncs stepped (+0x30), which the setWaitVsyncInterval stub adds once a frame, so every unit
+# skips the same frames and a cycle still runs to its filter, two frames per step. x16 / x17 and the flags are free at a function's entry. Mac run (2026-11-29, guest probes,
+# README "Game switches"): the update ran on exactly half the frames and the filter once in 14 frames against once in 10 at 0 (0.71 of its rate: at 0 the cycle has three
+# idle frames after the filter, which fall inside the skipped frames at 1), not stopped but not halved, so the switch stays off
+def cube_rate(ctx):
+    _env(ctx, 'DM_BOTW_CUBE_RATE', sw_cube, 0, 1, 1)
+    site = 0xfbe5a0
+    ctx.site(site, 'fd7bbca9')
+    start = ctx.here(); ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    for w in (_ldr_w(17, 16, sw_cube),   # DM_BOTW_CUBE_RATE
+              0x34000171,                # cbz w17,orig (+11)
+              _ldr_w(17, 16, 0),         # target fps (float bits; 0 = the game's own interval)
+              0x34000131,                # cbz w17,orig (+9)
+              _ldr_w(17, 16, 0x24),      # a step the game fixes itself
+              0x350000f1,                # cbnz w17,orig (+7)
+              _ldr_w(17, 16, 0x20),      # the host's step in vsyncs
+              0x7100063f,                # cmp w17,#1
+              0x54000081,                # b.ne orig (+4)
+              _ldr_w(17, 16, 0x30),      # vsyncs stepped (low word): the frame's parity
+              0x36000051,                # tbz w17,#0,orig (+2)  even: the update runs
+              0xd65f03c0,                # ret                   odd: skipped
+              0xa9bc7bfd):               # orig: stp x29,x30,[sp,#-0x40]!
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), site + 4))
+    ctx.put(site, [B(site, start)], f'cube-map unit update skipped on odd frames at a one-vsync host step (DM_BOTW_CUBE_RATE, state +{sw_cube:#x}; 0 = every frame)')
+
+
+# E8 (an A/B, off by default): gsys.bgmsconf has z_pre_pass on, and two loads of the config's byte +0x5c8 gate it: the stage that draws the pre-pass (main+0xfe6750, its draw
+# at main+0xfe6798) and the query of whether a shape takes it (main+0xfe67ac). With DM_BOTW_ZPREPASS=0 (state +0x310; 1, the default, is the game's own) both read 0, so the
+# pre-pass is not drawn and no shape is drawn as if it had been. Both sites are at a leaf's entry, x16 free; the flags are set after them (cmp w8,#0)
+def zprepass(ctx):
+    _env(ctx, 'DM_BOTW_ZPREPASS', sw_zpre, 1, 1, 1)
+    for site in (0xfe675c, 0xfe67b0):
+        ctx.site(site, '08215739')   # ldrb w8,[x8,#0x5c8]
+        start = ctx.here()
+        for w in (0x39572108,): ctx.emit(w)
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (_ldr_w(16, 16, sw_zpre),   # DM_BOTW_ZPREPASS
+                  0x35000050,                # cbnz w16,back (+2)   the game's own
+                  0x52800008):               # mov w8,#0            pre-pass off
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], f'Z pre-pass config byte read as 0 with DM_BOTW_ZPREPASS=0 (state +{sw_zpre:#x}; 1 = the game\'s own)')
+
+
+# P3 (Battery Saver): the sun shadow's cascade sizes are four halfwords built at cascade init (main+0x124ee70) and stored at +0x44: 480, 720, 720, 896. With DM_BOTW_SHADOW=<n>
+# (state +0x314; 0, the default, keeps 896) level 3 is n (480 to 896; the preset gives 720). Read once at init: a change needs a restart. x16 is free after the call at
+# main+0x124eeec (nothing reads it before the ret)
+def shadow_level3(ctx):
+    _env(ctx, 'DM_BOTW_SHADOW', sw_shadow, 0, 480, 896)
+    site = 0x124ef04
+    for at, orig in ((0x124eef8, '083c80d2'), (0x124eefc, '085aa0f2'), (0x124ef00, '085ac0f2'), (site, '0870e0f2'), (0x124ef08, '684204f8')):
+        ctx.site(at, orig)   # mov x8,#0x1e0; movk #0x2d0,lsl 16; movk #0x2d0,lsl 32; movk #0x380,lsl 48; stur x8,[x19,#0x44]
+    start = ctx.here(); ctx.emit(0xf2e07008)   # movk x8,#0x380,lsl #48 (896), as shipped
+    ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    for w in (_ldr_w(16, 16, sw_shadow),   # DM_BOTW_SHADOW
+              0x34000050,                  # cbz w16,back (+2)
+              0xb3503e08):                 # bfi x8,x16,#48,#16    level 3 = n
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), site + 4))
+    ctx.put(site, [B(site, start)], f'sun shadow cascade level 3 size from DM_BOTW_SHADOW (state +{sw_shadow:#x}; 0 = 896), read at start-up')
+
+
+# P6 (Battery Saver): the two sampler builders' LOD bias loads (main+0x12fa0 ldr s0,[x20,#0x10] and main+0xecc2f4 ldr s0,[x19,#0x110], each right before the call through
+# nvnSamplerBuilderSetLodBias's slot, GOT main+0x1d6d410) take +0.5 with DM_BOTW_TEX_LODBIAS=1 (state +0x318; 0, the default, is the game's): the sites the community
+# "Improved LOD" mod patches. Samplers built after the game starts take it. x16 is free between the calls; the flags are untouched
+def tex_lodbias(ctx):
+    _env(ctx, 'DM_BOTW_TEX_LODBIAS', sw_lodbias, 0, 1, 1)
+    for site, orig, nxt in ((0x12fa0, '801240bd', 0x12fa8), (0xecc2f4, '601241bd', 0xecc2fc)):
+        ctx.site(site, orig); ctx.site(nxt, {0x12fa8: '080942f9', 0xecc2fc: '080942f9'}[nxt])   # ldr x8,[x8,#0x410]: the SetLodBias slot
+        start = ctx.here(); ctx.emit(struct.unpack('<I', bytes.fromhex(orig))[0])
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (_ldr_w(16, 16, sw_lodbias),   # DM_BOTW_TEX_LODBIAS
+                  0x34000050,                   # cbz w16,back (+2)
+                  0x1e2c1000):                  # fmov s0,#0.5
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], f'sampler LOD bias +0.5 with DM_BOTW_TEX_LODBIAS=1 (state +{sw_lodbias:#x}; 0 = the game\'s)')
 
 FRAME_STEP = {'cd57b23fa4bbad65803d9788c01821ee': frame_step}
 
@@ -485,4 +734,29 @@ BINDING = [
             'functions recur)',
      'checked': 'nso_fnmap of its 44 sites into those 13 mains (2026-11-09)',
      'kept': '44 sites in 34 functions to fingerprint for an update that may not come (1.9.0, the Switch 2 Edition release); convert when a new build appears'},
+    {'what': "moving platforms' turn angle without float rounding (hkQuaternion::getAngle's caller)", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the game's keyframed-body step at a fixed call site; Havok's getAngle is shared, but the fix belongs to this caller, which only matters above the game's own 30 fps",
+     'kept': 'one call site in a build that may not be updated (1.9.0); convert with the frame step when a new build appears'},
+    {'what': "arrows' gravity per update scaled by the VFR ratio (the falling arrow's update)", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the game's arrow update at a fixed site, reading the game's own VFR; it only matters above the game's own 30 fps",
+     'kept': 'one site in a build that may not be updated (1.9.0); convert with the frame step when a new build appears'},
+    {'what': "Ultrawide's camera: the scene projection's aspect from the host, acknowledged after the store", 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the game's camera update and its projection's layout; the host's ratio, the HUD squeeze and the Stretch are general host behaviour",
+     'blocked': 'the camera update has no reviewed function fingerprint yet',
+     'checked': "the site's 13 words by SHA-256 in main cd57b23f…; ComicBit/nxnative's Mac play at 16:9 and wider (outdoors, the inventory, the map); not run in NX 18"},
+    {'what': "PlacementMgr's and RadarMgr's per-item yields on one call in N (DM_BOTW_YIELD_EVERY)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': 'two call sites of the YieldThread wrapper in the game\'s own managers', 'checked': 'the sites\' words and the wrapper\'s in main cd57b23f… (radare2, 2026-11-28); Mac run (2026-11-29): PlacementMgr 4.6k yields a second at 32, about 51k at 1',
+     'kept': 'two sites in a build that may not be updated (1.9.0); convert with the frame step when a new build appears'},
+    {'what': "the cube-map unit update at the Switch's rate (DM_BOTW_CUBE_RATE)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "gsys's cube-map unit update at its entry, gated on the host's step", 'checked': 'its entry word and its cycle restart in main cd57b23f… (radare2, 2026-11-28); Mac run (2026-11-29): the update on half the frames, the filter at 0.71 of its rate, not half; off',
+     'kept': 'one function in a build that may not be updated (1.9.0)'},
+    {'what': 'the Z pre-pass config byte read as 0 (DM_BOTW_ZPREPASS, an A/B)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the two loads of gsys's z_pre_pass config byte", 'checked': 'both words in main cd57b23f… (radare2, 2026-11-28); not run',
+     'kept': 'two sites in a build that may not be updated (1.9.0)'},
+    {'what': "the sun shadow's fourth cascade level from DM_BOTW_SHADOW", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "the cascade init's table of level sizes", 'checked': 'the four movs and the store in main cd57b23f… (radare2, 2026-11-28); not run',
+     'kept': 'one site in a build that may not be updated (1.9.0)'},
+    {'what': "the samplers' LOD bias +0.5 (DM_BOTW_TEX_LODBIAS)", 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': 'the two sampler builders\' bias loads before nvnSamplerBuilderSetLodBias', 'checked': 'both loads and the slot loads after them in main cd57b23f… (radare2, 2026-11-28); not run',
+     'kept': 'two sites in a build that may not be updated (1.9.0)'},
 ]

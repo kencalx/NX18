@@ -95,7 +95,7 @@ static id<MTLRenderPipelineState> geo_capture_pso(NvShader *vs) {
     id<MTLRenderPipelineState> ps = hm_get_id(&g_pso, &k);
     if (ps || hm_get_id(&g_pso_fail, &k)) return ps;
     NSError *e = nil;
-    ps = pso_build(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);   // its capture entry (geo_fn), no rasterization: the base is the pipeline, kept in the archive as the game's are; a vertex shader that samples declares the border corrections' constant: specialized as the draw's key says
+    ps = pso_build(pso_desc(&k, vs, nil, nil, 0), pso_off(&k), &e);   // its capture entry (geo_fn), no rasterization: the base is the pipeline, kept in the archive as the game's are; a vertex shader that samples declares the border corrections' constant: specialized as the draw's key says
     if (ps) hm_put_id(&g_pso, &k, ps);
     else { hm_put_id(&g_pso_fail, &k, NSNull.null); MLOG("[RED] geometry vertex capture %s: %s", vs->key, e.localizedDescription.UTF8String); }
     return ps;
@@ -139,7 +139,7 @@ static void vertex_dump(NvShader *vs, const p_draw *dw, const p_draw_idx *di) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
-    { int bad = bind_vbufs(en, &vs->rf); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
+    { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
     vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);
     enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
     mdi_wait();
@@ -333,11 +333,12 @@ static geo_access geo_access_of(NvProg *pr, NvShader *gs) {
 // program's own vertex and fragment stages draw the kept primitives. Instanced or multi-invocation draws, vertex shaders with
 // storage writes (they would run twice) and transform feedback keep the full kernel and its reader. So does a passthrough shader that writes the layer (its reader has it, the
 // vertex shader does not): Mario Tennis Fever's atmosphere table (d9c3a99828b4f39f, one 8x8 plane of a 64-plane 3D texture per draw) and its shadow map went to layer 0, and the
-// other planes stayed zero: a blue wash over the whole scene. DM_NVN_GEO_LEAN=0 turns it off.
+// other planes stayed zero: a blue wash over the whole scene. A vertex shader with a viewport mask also takes the full path: only the last
+// vertex-processing stage's mask counts, so running the vertex shader's raster entry again would clip a primitive the geometry shader kept. DM_NVN_GEO_LEAN=0 turns it off.
 static NvShader *geo_lean_pick(NvProg *pr, NvShader *gs, int topology, int instances) {
     static int lean_on = -1; if (lean_on < 0) { const char *e = getenv("DM_NVN_GEO_LEAN"); lean_on = !(e && !strcmp(e, "0")); }
-    NvShader *vs = pr->sh[0], *base = pr->sh[2];
-    if (!lean_on || instances > 1 || (gs && gs->geo_invocations != 1) || base->geo_invocations != 1 || !vs || vs->discard_fn || S.tf_on || !pr->sh[1] || !(topology == 0 || topology == 1 || topology == 3)) return NULL;
+    __unsafe_unretained NvShader *vs = pr->sh[0], *base = pr->sh[2];   // the program holds them, and a geometry shader its kernels
+    if (!lean_on || instances > 1 || (gs && gs->geo_invocations != 1) || base->geo_invocations != 1 || !vs || vs->discard_fn || vs->viewport_mask || S.tf_on || !pr->sh[1] || !(topology == 0 || topology == 1 || topology == 3)) return NULL;
     if (!(base->geo_bg_tried & 0x80)) { base->geo_bg_tried |= 0x80; base->geo_bgv_v = shader_get([[[NSString stringWithUTF8String:base->key] substringToIndex:16] stringByAppendingString:@"_bgv"], 0); }
     if (base->geo_bgv_v && base->geo_bgv_v->layer_out) return NULL;
     if (!(base->geo_lean_tried >> topology & 1)) {
@@ -345,7 +346,7 @@ static NvShader *geo_lean_pick(NvProg *pr, NvShader *gs, int topology, int insta
         NSString *key = [[NSString stringWithUTF8String:base->key] substringToIndex:16];
         base->geo_lean_v[topology] = shader_get([key stringByAppendingFormat:@"_bl%d", topology], 2);
     }
-    NvShader *lean = base->geo_lean_v[topology];
+    __unsafe_unretained NvShader *lean = base->geo_lean_v[topology];
     if (!lean || !lean->geo_slot || lean->geo_vertices != (uint32_t)nvn_geo_width(topology) || lean->geo_invocations != 1) return NULL;
     if (!lean->geo_pso && !lean->geo_pso_failed) { NSError *e = nil; lean->geo_pso = cps_new(lean->fn, &e);
         if (!lean->geo_pso || lean->geo_pso.maxTotalThreadsPerThreadgroup < 32) { lean->geo_pso = nil; lean->geo_pso_failed = 1; MLOG("[RED] lean geometry compute %s: %s; the full kernel draws", lean->key, e ? e.localizedDescription.UTF8String : "no 32-thread group"); } }
@@ -384,7 +385,25 @@ static uint32_t geo_mesh_prims(id<MTLFunction> f) {
     return prims;
 }
 static struct { NvShader *vs, *lean; id<MTLFunction> f; } g_geo_mesh_last;
+// Why a geometry draw took the compute path (geo_mesh_fn, geo_mesh_draw, geo_draw_), counted per pair for the log's "geometry compute path" line (mtl_geocomp_stats)
+enum { GCP_OFF, GCP_PRIM, GCP_INST, GCP_IND, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
+static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "instanced", "indirect", "restart or index type", "rasterizer discard or transform feedback",
+    "vertex shader without a pulling entry", "tessellation or mesh stages", "no lean kernel", "no mesh library (recorded as a G row)", "index buffer outside a Metal buffer", "mesh pipeline being built", "depth split"};
+static int g_geo_why;   // the reason of the last geo_mesh_fn / geo_mesh_draw that gave the compute path
+static uint64_t g_gcp[GCP_N];
+enum { GCP_PAIRS = 64 };
+// this window's pairs (mtl_geocomp_stats empties it). The encoding thread counts and the frame summary reads, so both hold g_gcp_lk; the shaders stay in g_shcache, so the pointers stay valid
+static struct { __unsafe_unretained NvShader *vs, *gs; uint64_t n; int why; } g_gcp_pair[GCP_PAIRS]; static int g_gcp_npair; static os_unfair_lock g_gcp_lk = OS_UNFAIR_LOCK_INIT;
+static void gcp_count(NvProg *pr, int why) {
+    NvShader *vs = pr ? pr->sh[0] : nil, *gs = pr ? pr->sh[2] : nil;
+    os_unfair_lock_lock(&g_gcp_lk); g_gcp[why]++;
+    int i = 0; while (i < g_gcp_npair && !(g_gcp_pair[i].vs == vs && g_gcp_pair[i].gs == gs && g_gcp_pair[i].why == why)) i++;
+    if (i < g_gcp_npair) g_gcp_pair[i].n++;
+    else if (i < GCP_PAIRS) { g_gcp_pair[i].vs = vs; g_gcp_pair[i].gs = gs; g_gcp_pair[i].why = why; g_gcp_pair[i].n = 1; g_gcp_npair++; }
+    os_unfair_lock_unlock(&g_gcp_lk);
+}
 static NSMutableDictionary *g_geo_mesh_runfn;   // a mesh entry → its run twin (dm_mesh_run..., dmsh_mesh.py), or NSNull: none in the library, or its pipeline failed
+static uint64_t g_geo_mesh_runfn_gen;   // changes with every write to g_geo_mesh_runfn (geo_mesh_take caches the last lookup)
 // Generated mesh entries inherit the vertex library's constants: one that declares any is noted specialized with the empty set (fn_spec), as shader_load notes the vertex shader, so
 // MTL4Compiler specializes it with the pipeline and fn_off can make its variant without the border corrections
 static id<MTLFunction> geo_mesh_entry(id<MTLLibrary> lib, NSString *name) {
@@ -393,14 +412,15 @@ static id<MTLFunction> geo_mesh_entry(id<MTLLibrary> lib, NSString *name) {
 }
 // The mesh entry for this draw's program, or nil (the compute path draws it)
 static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
-    if (!geo_mesh_on()) return nil;
+    if (!geo_mesh_on()) { g_geo_why = GCP_OFF; return nil; }
     int prim = dw ? dw->prim : di->prim, instances = dw ? dw->instances : di->instances, count = dw ? dw->count : di->count;
     NvShader *vs = pr->sh[0];
-    if (prim != 4 || count < 3 || instances > 1 || (dw ? dw->ind : di->ind) || (di && (S.restart.on || di->itype < 0 || di->itype > 2)) || S.rast_discard || S.tf_on ||
-        !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn || pr->sh[3] || pr->sh[4]) return nil;
-    NvShader *lean = geo_lean_pick(pr, NULL, 3, instances); if (!lean) return nil;
+    int why = prim != 4 || count < 3 ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (S.restart.on || di->itype < 0 || di->itype > 2) ? GCP_INDEX :
+              S.rast_discard || S.tf_on ? GCP_RAST : !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
+    if (why >= 0) { g_geo_why = why; return nil; }
+    NvShader *lean = geo_lean_pick(pr, NULL, 3, instances); if (!lean) { g_geo_why = GCP_LEAN; return nil; }
     // the last pair's answer, without a key string and a dictionary lookup a draw (strong references: a pair cannot be freed and another take its addresses)
-    if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean) return g_geo_mesh_last.f;
+    if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean) { if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB; return g_geo_mesh_last.f; }
     if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
     NSString *k = @(lean->key); id f = vs->geo_mesh[k];
     if (!f) {
@@ -410,11 +430,15 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
         f = lib ? geo_mesh_entry(lib, want) : nil;
         if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry(lib, nm); break; }   // fewer triangles a group (dm_mesh_p16)
         if (f) { if (!g_geo_mesh_runfn) g_geo_mesh_runfn = [NSMutableDictionary dictionary];   // its run twin: dm_mesh_z_p16 → dm_mesh_run_z_p16
-            g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)f]] = geo_mesh_entry(lib, [@"dm_mesh_run" stringByAppendingString:[((id<MTLFunction>)f).name substringFromIndex:7]]) ?: NSNull.null; }
-        static int n; if (f || n++ < 16) MLOG("geometry mesh: vertex %s kernel %s %s", vs->key, lean->key, f ? "has a mesh library" : "has no mesh library (geo_mesh.tsv): the compute path draws it");
+            g_geo_mesh_runfn_gen++; g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)f]] = geo_mesh_entry(lib, [@"dm_mesh_run" stringByAppendingString:[((id<MTLFunction>)f).name substringFromIndex:7]]) ?: NSNull.null; }
+        static int n; if (f || n++ < 16) MLOG("geometry mesh: vertex %s kernel %s %s", vs->key, lean->key, f ? "has a mesh library" : "has no mesh library: the compute path draws it, and the pipeline record lists the pair (G row)");
+        // A lean pair the game draws: the pipeline record's G row asks dmsh_build.py for its mesh library (mesh_pairs), so the libraries follow the pairs a game really draws, recorded as its
+        // pipelines are, with no list per game. Once per pair a process (this branch), and the user list keeps each line once
+        if (!lib) { pso_record("G\t%.16s\t%.16s\n", vs->key, lean->key); pso_user_record("G\t%.16s\t%.16s\n", vs->key, lean->key); }
         vs->geo_mesh[k] = f = f ?: NSNull.null;
     }
     g_geo_mesh_last.vs = vs; g_geo_mesh_last.lean = lean; g_geo_mesh_last.f = f == NSNull.null ? nil : f;
+    if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB;
     return g_geo_mesh_last.f;
 }
 static nvn_hmap g_pso_mesh = {.klen = sizeof(pso_key)}; static os_unfair_lock g_pso_mesh_lock = OS_UNFAIR_LOCK_INIT;
@@ -426,6 +450,9 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);   // the pipeline pulls its streams: no vertex layout in it
     k.fsfn = (__bridge void *)fn;
+    // The last built pipeline's key: depth-prepass mesh draws (Donkey Kong Bananza's map: 1,900-8,000 a frame) ask for the same pipeline draw after draw without the lock and hash lookup
+    static pso_key last_k; static __unsafe_unretained id<MTLRenderPipelineState> last_ps;
+    if (last_ps && !memcmp(&k, &last_k, sizeof k)) return last_ps;   // NOLINT(bugprone-suspicious-memory-comparison): pso_key_fill zeroes the whole key first, padding included (as the table's own lookup compares it)
     os_unfair_lock_lock(&g_pso_mesh_lock); id ps = hm_get_id(&g_pso_mesh, &k);
     if (!ps) { if (!g_pso_mesh_building) g_pso_mesh_building = [NSObject new]; hm_put_id(&g_pso_mesh, &k, g_pso_mesh_building); }
     os_unfair_lock_unlock(&g_pso_mesh_lock);
@@ -433,7 +460,7 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
         // Whole through the one Metal 4 compiler, from the functions' notes (fn4_note: the mesh entry and its run twin in geo_mesh_fn, the pixel shader in shader_load); a pixel
         // shader with constants is specialized by the pipeline. No depth / stencil formats: a Metal 4 pipeline serves any. No object function: the mesh grid is the dispatch's
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
-        MTL4FunctionDescriptor *mf = fn4_of_b(fn, !k.border), *ff = fn4_of_b(d.fragmentFunction ?: mtk_nop_fragment(), !k.border);   // without the border corrections unless a sampler the draw binds has a twin
+        MTL4FunctionDescriptor *mf = fn4_of_b(fn, pso_off(&k)), *ff = fn4_of_b(d.fragmentFunction ?: mtk_nop_fragment(), pso_off(&k));   // without the border corrections unless a sampler the draw binds has a twin
         MTL4MeshRenderPipelineDescriptor *m = nil; id<MTL4Compiler> comp = mtl_comp4();
         if (mf && ff && comp) {
             m = [MTL4MeshRenderPipelineDescriptor new]; m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = ff;
@@ -443,7 +470,7 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
         const char *vk = vs->key, *fk = fs ? fs->key : "-", *gk = g_geo_mesh.lean->key; pso_key kk = k; id<MTLFunction> mfn = fn;
         dispatch_async(pp_bg_queue(), ^{
             NSError *e = m ? nil : pso_err_nodesc(mf ? d.fragmentFunction : mfn); uint64_t t0 = bp_now();
-            id<MTLRenderPipelineState> p = m ? [comp newRenderPipelineStateWithDescriptor:m compilerTaskOptions:nil error:&e] : nil;
+            id<MTLRenderPipelineState> p = m ? plain_rps(comp, m, &e) : nil;
             MLOG("%sgeometry mesh pipeline: vertex %s fragment %s kernel %s, %.1f ms in the background%s%s", p ? "" : "[RED] ", vk, fk, gk, (bp_now() - t0) / 1e6, p ? "" : ": ",
                  p ? "" : e ? e.localizedDescription.UTF8String : "no error given");
             os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
@@ -452,9 +479,11 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     }
     // A failed pipeline sends the pair back to the compute path for good: with its mesh function still set, every draw of the pair left the geometry runs (geo_run_walk) and drew
     // alone (a mesh output over Metal's limit took Donkey Kong Bananza's translation from about 10 to 22-31 ms a frame)
-    if (ps == NSNull.null && run) g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)g_geo_mesh.fn]] = NSNull.null;   // the draws of the pair stay single
+    if (ps == NSNull.null && run) { g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)g_geo_mesh.fn]] = NSNull.null; g_geo_mesh_runfn_gen++; }   // the draws of the pair stay single
     else if (ps == NSNull.null && g_geo_mesh.lean) { NvShader *vs = pr->sh[0]; vs->geo_mesh[@(g_geo_mesh.lean->key)] = NSNull.null; g_geo_mesh_last.vs = nil; }
-    return ps == NSNull.null || ps == g_pso_mesh_building ? nil : ps;
+    if (ps == NSNull.null || ps == g_pso_mesh_building) return nil;
+    last_k = k; last_ps = ps;   // g_pso_mesh retains built pipelines for the life of the process (entries are never removed)
+    return ps;
 }
 static id<MTLRenderPipelineState> geo_mesh_pso(NvProg *pr) { return g_geo_mesh.ps = geo_mesh_pso_for(pr, g_geo_mesh.fn, 0); }
 // Mesh draws gathered into one dispatch. A mesh draw costs the M1 about 2.7 us however few triangles it has: Donkey Kong Bananza's depth prepass draws 420-550 of them a frame
@@ -464,7 +493,10 @@ static id<MTLRenderPipelineState> geo_mesh_pso(NvProg *pr) { return g_geo_mesh.p
 // any operation but bindings, a program bind and draws (geo_mesh_keeps, from mtl_exec), a draw that is not a mesh draw of the same pair (draw_, geo_mesh_draw), and the end of
 // the pass (rp_end). Bindings only change S and dirty flags, so nothing else reaches the encoder in between. The draws of a run then run in one dispatch, whose threadgroups the
 // GPU may rasterize in any order, so a run takes only draws whose result does not depend on their order: no colour writes, no stencil writes, depth written only with a test that
-// keeps the nearest (or the farthest), and a fragment shader with no resources (the fragment table is not in the record). Occlusion query counting may be on (it stays on for the rest
+// keeps the nearest (or the farthest), and a fragment shader that writes no memory. The fragment table is not in the record: the run is drawn with the table as it is then, so a
+// change to it while a run waits draws the run first (enc_r_args, geo_mesh_ft_change), and every draw of a run had the same fragment bindings. Before, a fragment shader with
+// any resource kept its draws single: Donkey Kong Bananza's alpha-tested prepass draws (fragment 7f7781d3621f0ce6, two uniform buffers and a discard) drew 1,700-2,800 mesh
+// draws a frame one by one, 14-23 fps in those areas. Occlusion query counting may be on (it stays on for the rest
 // of the game after the first samples-passed reset): a report ends the run (geo_mesh_keeps) and a pass keeps one slot, so a query's interval holds whole runs, and whether any of its
 // samples passed is the same in any order (the nearest fragment of each pixel passes whatever the order), which is what occlusion tests and conditional rendering ask. Only the exact
 // count can differ by fragments another order rejects. Donkey Kong Bananza resets that counter once and draws its depth prepass with counting on: refused, no draw ever joined a run.
@@ -473,7 +505,7 @@ typedef struct { uint64_t slot[31]; geo_mesh_args d; uint32_t group_end, n; } ge
 enum { GEO_MESH_RUN = 1024 };
 static struct { int n; uint32_t groups, prims; __unsafe_unretained id<MTL4RenderCommandEncoder> en; __unsafe_unretained id<MTLRenderPipelineState> ps, run_ps;
                 __unsafe_unretained NvShader *vs, *fs, *lean; __unsafe_unretained id<MTLFunction> fn; geo_mesh_rec r[GEO_MESH_RUN]; } g_mrun;
-static uint64_t g_mrun_draws, g_mrun_runs, g_mrun_ends[4];   // draws drawn in runs, runs; runs ended by an operation, another draw, the pass end, a full table
+static uint64_t g_mrun_draws, g_mrun_runs, g_mrun_ends[5];   // draws drawn in runs, runs; runs ended by an operation, another draw, the pass end, a full table, a change of the fragment table
 static int geo_mesh_run_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_NVN_GEO_MESH_RUN"); on = !(e && !strcmp(e, "0")); if (!on) MLOG("DM_NVN_GEO_MESH_RUN=0: every mesh draw is a dispatch of its own"); }
@@ -492,13 +524,14 @@ static void geo_mesh_flush_(int why) {
     [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];
     enc_r_vbuf(en, GEO_MESH_DRAW_SLOT, b.gpuAddress + o);
     [en drawMeshThreadgroups:MTLSizeMake(g_mrun.groups, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3 * g_mrun.prims, 1, 1)];
-    [en setRenderPipelineState:g_mrun.ps];   // as the draws left it
+    [en setRenderPipelineState:g_enc_pso ?: g_mrun.ps];   // as the draws left it (or the draw being encoded set it: a fragment table change, geo_mesh_ft_change)
     g_mrun_draws += (uint64_t)n; g_mrun_runs++;
     static int once; if (!once++) MLOG("geometry mesh run: first run, %d draws of vertex %s kernel %s in one dispatch of %u threadgroups", n, g_mrun.vs->key, g_mrun.lean->key, g_mrun.groups);
 }
 static void geo_mesh_flush(void) { geo_mesh_flush_(0); }
 static void geo_mesh_flush_draw(void) { geo_mesh_flush_(1); }
 static void geo_mesh_flush_pass(void) { geo_mesh_flush_(2); }
+static void geo_mesh_ft_change(void) { if (g_mrun.n) geo_mesh_flush_(4); }
 // The operations a waiting run can wait across (mtl_exec): they change bindings, the program or nothing, and draws decide for themselves
 static int geo_mesh_keeps(uint32_t op) {
     switch (op) {
@@ -509,12 +542,13 @@ static int geo_mesh_keeps(uint32_t op) {
 }
 // Whether the draw's result is the same in any order among the draws of a run (see above); the first refusal of each kind is logged
 static int geo_mesh_run_fits(NvProg *pr) {
-    static const char *const why[] = {"its fragment shader has resources", "it writes colour", "it writes stencil", "its depth test does not keep the nearest or the farthest",
+    static const char *const why[] = {"its fragment shader writes memory", "it writes colour", "it writes stencil", "its depth test does not keep the nearest or the farthest",
                                       "it writes depth with a depth bounds test, which reads the depth the run's other draws write"};
     static uint8_t logged;
     NvShader *fs = pr->sh[1]; int r = -1;
     uint32_t attached = 0; for (int i = 0; i < 8; i++) if (g_pass.cfmt[i]) attached |= 1u << i;
-    if (fs && (fs->rf.nb || fs->rf.bindless || fs->rf.dyn)) r = 0;
+    int fw = 0; if (fs) for (int i = 0; i < fs->rf.nb; i++) fw |= fs->rf.b[i].rw;   // any writable binding (storage, image, image atomics, global stores and their log); its reads are the same for every draw (geo_mesh_ft_change)
+    if (fw) r = 0;
     else if (draw_color_writes(pr) & attached) r = 1;
     else if (g_pass.hs && S.ds.st && (S.st_wmask[0] || S.st_wmask[1])) r = 2;
     else if (g_pass.hd && S.ds.dw && !(S.ds.dt && (S.ds.df == 1 || S.ds.df == 2 || S.ds.df == 4 || S.ds.df == 5 || S.ds.df == 7))) r = 3;   // NVN NEVER, LESS, LEQUAL, GREATER, GEQUAL
@@ -526,15 +560,22 @@ static int geo_mesh_run_fits(NvProg *pr) {
 }
 // The draw about to be dispatched (geo_mesh_encode, with its arguments bound): 1 when it joined the run instead
 static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
-    if (!geo_mesh_run_on() || g_defer_replaying) return 0;
-    NvProg *pr = g_geo_program;
+    if (!geo_mesh_run_on()) return 0;
+    __unsafe_unretained NvProg *pr = g_geo_program;   // geo_mesh_draw's raster program, held by the draw's own
     if (g_mrun.n && ((__bridge void *)en != (__bridge void *)g_mrun.en || g_geo_mesh.ps != g_mrun.ps || g_geo_mesh.fn != g_mrun.fn || pr->sh[0] != g_mrun.vs || pr->sh[1] != g_mrun.fs)) {
         static int once; if (!once++) MLOG("[RED] geometry mesh run: a draw reached the encoder changed from the run's (first case pass %llu); the run is drawn first", g_stat_pass);
         geo_mesh_flush_draw();
     }
     if (g_mrun.n == GEO_MESH_RUN) geo_mesh_flush_(3);
     if (!g_mrun.n) {
-        NSValue *k = [NSValue valueWithPointer:(__bridge const void *)g_geo_mesh.fn]; id f = g_geo_mesh_runfn[k];
+        // Cache the last mesh function's run twin: boxing an NSValue and looking up g_geo_mesh_runfn on every non-batched mesh draw took ~12% of the submit thread on Donkey Kong Bananza's map
+        static __unsafe_unretained id<MTLFunction> last_fn; static __unsafe_unretained id last_f; static uint64_t last_gen;
+        if ((__bridge void *)g_geo_mesh.fn != (__bridge void *)last_fn || last_gen != g_geo_mesh_runfn_gen) {
+            last_f = g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)g_geo_mesh.fn]];
+            last_fn = g_geo_mesh.fn;
+            last_gen = g_geo_mesh_runfn_gen;
+        }
+        id f = last_f;
         if (!f || f == NSNull.null || !geo_mesh_run_fits(pr)) return 0;   // no twin (a library from before runs, or a pair whose vertex resources are not all constant references)
         id<MTLRenderPipelineState> rps = geo_mesh_pso_for(pr, f, 1); if (!rps) return 0;   // built in the background: single draws until it is ready
         g_mrun.en = en; g_mrun.ps = g_geo_mesh.ps; g_mrun.run_ps = rps; g_mrun.fn = g_geo_mesh.fn; g_mrun.vs = pr->sh[0]; g_mrun.fs = pr->sh[1]; g_mrun.lean = g_geo_mesh.lean;
@@ -550,15 +591,15 @@ static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
 // m0 = (0, 1 instance) and m1.x = the draw's triangles, and the draw's index source
 static void geo_mesh_encode(id<MTL4RenderCommandEncoder> en_) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
-    [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];
     uint32_t tris = g_geo_mesh.a.count / 3;
     id<MTLBuffer> b; size_t o = arena_alloc(64, &b); uint8_t *p = (uint8_t *)b.contents + o;
     uint32_t info[8] = {0, 1, 0, 0, tris, 0, 0, 0}; memcpy(p, info, 32); memcpy(p + 32, &g_geo_mesh.a, sizeof g_geo_mesh.a);
     enc_r_vbuf(en, GEO_MESH_DRAW_SLOT, b.gpuAddress + o + 32);
     uint64_t save[5]; memcpy(save, g_geo_bind, sizeof save); memset(g_geo_bind, 0, sizeof g_geo_bind); g_geo_bind[3] = b.gpuAddress + o;
-    g_args_dirty[2] = 1; g_args_mesh = GEO_MESH_GS_SLOT; encode_args(en, g_geo_mesh.lean, 2, 0); g_args_mesh = 0; g_args_dirty[2] = 1;
+    args_dirty(2); g_args_mesh = GEO_MESH_GS_SLOT; encode_args(en, g_geo_mesh.lean, 2, 0); g_args_mesh = 0; args_dirty(2);
     memcpy(g_geo_bind, save, sizeof save);
-    if (geo_mesh_take(en)) return;
+    if (geo_mesh_take(en)) return;   // drawn with its run, which sets the mesh stage's table itself (geo_mesh_flush_)
+    [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];   // only a draw that draws alone needs it here: set at every mesh draw, it was one more recorded call a draw for the encode thread
     uint32_t pg = g_geo_mesh.prims;
     [en drawMeshThreadgroups:MTLSizeMake((tris + pg - 1) / pg, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3 * pg, 1, 1)];
 }
@@ -586,8 +627,8 @@ static id<MTLFunction> mtk_nop_fragment(void) {
 }
 // The Metal 4 descriptor of a native mesh pipeline, whole: no base with open colour state, as a game has some hundred of them, each with functions of its own. Its depth / stencil
 // formats are not named (Metal 4 pipelines serve any). nil when a function has no Metal 4 descriptor (fn4_of: the diagnostic fragment overrides)
-static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, int border) {
-    MTL4FunctionDescriptor *mf = fn4_of_b(ms->fn, !border), *of = ts ? fn4_of_b(ts->fn, !border) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, !border);
+static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, int off) {   // off: the key's FN_OFF_* mask (pso_off)
+    MTL4FunctionDescriptor *mf = fn4_of_b(ms->fn, off), *of = ts ? fn4_of_b(ts->fn, off) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, off);
     if (!mf || !of || !f4) return nil;
     MTL4MeshRenderPipelineDescriptor *m = [MTL4MeshRenderPipelineDescriptor new];
     m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = f4; m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
@@ -607,20 +648,20 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     if (archived) *archived = 0;
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
-    if (!pso_ds_valid((uint32_t)d.depthAttachmentPixelFormat, (uint32_t)d.stencilAttachmentPixelFormat)) return nil;
+    if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;   // a colour format Metal cannot render to, or an illegal depth / stencil pair: never to the compiler
     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
     pso4_init();
-    MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, ms, ff, k->border); id<MTL4Compiler> comp = mtl_comp4();
+    MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, ms, ff, pso_off(k)); id<MTL4Compiler> comp = mtl_comp4();
     if (!m4 || !comp) { if (error) *error = pso_err_nodesc(!fn4_of(ms->fn) ? ms->fn : !fn4_of(ff) ? ff : ts ? ts->fn : ms->mesh_obj); return nil; }
     int from_run = 0;
     id<MTLRenderPipelineState> ps = arch_lookup(m4, 0, &from_run);   // a period of mesh pipelines alone is a p file (no vertex layout)
     if (ps) {
         g_mtk_arch++; if (archived) *archived = 1;
-        if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(m4, 1);
+        if (from_run) compact_note(m4, 2, 0);
         return ps;
     }
-    ps = [comp newRenderPipelineStateWithDescriptor:m4 compilerTaskOptions:nil error:error];
-    if (ps) { g_mtk_built++; arch_harvest(m4, 0); }
+    ps = plain_rps(comp, m4, error);
+    if (ps) { g_mtk_built++; arch_harvest(m4); }
     return ps;
 }
 static void mtk_bind_key(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
@@ -633,6 +674,36 @@ static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<M
     id current = hm_get_id(&g_pso_mtk, k);
     if (!current || current == NSNull.null) hm_put_id(&g_pso_mtk, k, ps);
 }
+// mtk_pso's pipeline in a frame without pool read marks, as pm_pso for the other draws: the variant (k->pool_mark_off) when made; else the twin with the marks when made, while the
+// variant is built in the background (mtk_build on pp_bg_queue, into g_pm_mtk until a draw takes it into g_pso_mtk); nil, k left with the marks, when the twin is not made either
+static nvn_hmap g_pm_mtk = {.klen = sizeof(pso_key)}; static os_unfair_lock g_pm_mtk_lock = OS_UNFAIR_LOCK_INIT; static NSObject *g_pm_mtk_building;
+static id<MTLRenderPipelineState> mtk_pm_pso(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, uint32_t *hint) {
+    pso_key k1 = *k; k1.pool_mark_off = 1;
+    id v = pso_tab_get(&g_pso_mtk, &k1, hint);
+    if (v == NSNull.null) return nil;   // the variant failed: the twin stays (k keeps the marks)
+    if (v) { *k = k1; return v; }
+    id twin = hm_get_id(&g_pso_mtk, k);
+    if (!twin || twin == NSNull.null) return nil;
+    g_pm_twin_n++;
+    os_unfair_lock_lock(&g_pm_mtk_lock);
+    if (!g_pm_mtk_building) g_pm_mtk_building = [NSObject new];
+    id got = hm_get_id(&g_pm_mtk, &k1), kick = nil;
+    if (got && got != g_pm_mtk_building) hm_rel(nvn_hm_del(&g_pm_mtk, &k1));
+    else if (!got && pm_kick_ok()) { hm_put_id(&g_pm_mtk, &k1, g_pm_mtk_building); kick = g_pm_mtk_building; }
+    os_unfair_lock_unlock(&g_pm_mtk_lock);
+    if (got && got != g_pm_mtk_building) {
+        hm_put_id(&g_pso_mtk, &k1, got);
+        if (got == NSNull.null) { MLOG("[RED] pool read marks: the task / mesh variant without them of mesh %s fragment %s did not build; its draws keep the marks", ms->key, fs ? fs->key : "-"); return twin; }
+        g_pm_made_n++; g_pm_twin_n--; *k = k1;
+        pso_key rk = k1; rk.fsfn = NULL; pso_skey sk; char hex[sizeof sk * 2 + 1]; const char *task = ts ? ts->key : "-";
+        pso_skey_from(&rk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex); pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);   // prewarmed next time
+        return got;
+    }
+    if (kick) { atomic_fetch_add(&g_pm_inflight, 1);   // pm_kick_ok
+        dispatch_async(pp_bg_queue(), ^{ pso_key kk = k1; NSError *e = nil; id<MTLRenderPipelineState> p = mtk_build(&kk, ts, ms, fs, &e, NULL);
+            os_unfair_lock_lock(&g_pm_mtk_lock); hm_put_id(&g_pm_mtk, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pm_mtk_lock); atomic_fetch_sub(&g_pm_inflight, 1); }); }
+    return twin;
+}
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
@@ -640,7 +711,8 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     k.border |= border_need(ts, 3);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
-    id ps = hm_get_id(&g_pso_mtk, &k);
+    if (g_pm_off && (ms->pmark || (ts && ts->pmark) || (fs && fs->pmark))) { id v = mtk_pm_pso(&k, ts, ms, fs, &raster->mk_hint); if (v) return v; }   // a frame without pool read marks (pm_pso)
+    id ps = pso_tab_get(&g_pso_mtk, &k, &raster->mk_hint);   // DM_NVN_PSO_MEMO: the pixel program's last slot first (one per game program: geo_lean_raster)
     if (ps) return ps == NSNull.null ? nil : ps;
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
@@ -661,15 +733,67 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
          elapsed / 1e6, archived ? " (from the pipeline archive)" : "", (unsigned long long)atomic_load(&g_cur_frame));
     return ps;
 }
-static void mtk_encode(id<MTL4RenderCommandEncoder> en_) {
-    id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_; NvShader *ts = g_mtk.ts, *ms = g_mtk.ms;
+// The scratch buffer of the mesh shaders whose stage array is a device slice (reflection mesh_spill, dmsh_meshstage.py to_stage, DMSH_MESH_SCRATCH_* in dmsh_abi.h): one buffer for every draw,
+// made on first use, in shared storage so that the host writes the head's words and reads the overflow count. Its slices must outnumber the groups the GPU runs at once: with the stage array out of
+// threadgroup memory an Apple GPU core holds 3072 threads, 96 groups of 32, and twice that keeps a claim to about two tickets. The Mac reads its GPU's cores (gpu-core-count); iOS cannot,
+// and an iPad's M-series GPU has at most 10 (2048 slices, 32 MiB). NX 18: an iPhone's A-series GPU has 6 (A17 Pro to A19 Pro), at most 576 groups at once, so it takes 1024 slices (16 MiB):
+// still more slices than groups that can run, so a slice comes round again only when a group held it through 1023 later claims, and a claim fails only on 64 such stragglers in a row
+// (the red line counts any). The flags start 0 as a new buffer's bytes do, and a group zeroes its own slice, so nothing clears the buffer between draws
+static unsigned gpu_cores(void) {
+    unsigned n = 0;
+#if TARGET_OS_OSX
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &it) != KERN_SUCCESS) return 0;   // takes the matching dictionary
+    for (io_object_t s; !n && (s = IOIteratorNext(it)); IOObjectRelease(s)) {
+        CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n);
+        if (v) CFRelease(v);
+    }
+    IOObjectRelease(it);
+#endif
+    return n;
+}
+static uint32_t *mesh_scratch(uint64_t *gpu) {
+    static uint64_t addr; static uint32_t *head; static __strong id<MTLBuffer> buf; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned cores = gpu_cores(), want = cores ? cores * 96 * 2 : TARGET_OS_OSX ? 8192 : [g_dev.name hasPrefix:@"Apple A"] ? 6 * 96 : 2048, n = 1024;   // "Apple A19 Pro GPU": an iPhone
+        while (n < want && n < DMSH_MESH_SCRATCH_SLICES) n <<= 1;
+        buf = [g_dev newBufferWithLength:DMSH_MESH_SCRATCH_HEAD + (size_t)n * DMSH_MESH_SCRATCH_STRIDE options:MTLResourceStorageModeShared];
+        if (!buf) MDIE("failed to create the mesh scratch buffer (%u slices)", n);
+        head = buf.contents; head[DMSH_MESH_SCRATCH_MASK] = n - 1; head[DMSH_MESH_SCRATCH_DONE] = (uint32_t)atomic_load(&g_done);
+        res_add(buf); res_commit(); addr = buf.gpuAddress;
+        atomic_store(&g_mesh_scr, head);   // post_complete keeps DONE from now on (one it missed before this is only a later reclaim)
+        MLOG("mesh scratch: %u slices of %u bytes for the mesh shaders whose stage memory is a device slice (%u GPU cores%s)", n, DMSH_MESH_SCRATCH_STRIDE, cores, cores ? "" : ", not read");
+    });
+    *gpu = addr;
+    return head;
+}
+// Before a draw of a spilled mesh shader: the tag its groups claim slices with, the fence of the submission being encoded (or the next one), so that no tag a running group holds is DONE or
+// older (the commit comes after this store, and the tag only grows); a tag is never 0, a free flag. The groups that found no free slice drew nothing: a red line, the pool is too small
+static void mesh_scratch_bind(id<MTL4RenderCommandEncoder> en) {
+    uint64_t gpu; uint32_t *head = mesh_scratch(&gpu);
+    uint64_t f = atomic_load(&g_sub_open); if (!f) f = atomic_load(&g_fence) + 1;
+    __atomic_store_n(head + DMSH_MESH_SCRATCH_TAG, (uint32_t)f ? (uint32_t)f : 1u, __ATOMIC_RELAXED);
+    uint32_t over = __atomic_load_n(head + DMSH_MESH_SCRATCH_OVER, __ATOMIC_RELAXED);
+    if (over) RED_ONCE(173, "mesh scratch: %u mesh groups found none of the %u slices free and drew nothing (dmsh_abi.h DMSH_MESH_SCRATCH_*: the GPU ran more groups at once than the pool was sized for)", over, head[DMSH_MESH_SCRATCH_MASK] + 1);
+    enc_r_vbuf(en, DMSH_MESH_SCRATCH_SLOT, gpu);   // the mesh function's stage array (the table persists; enc_r_vbuf skips an unchanged address)
+}
+// The task and mesh stages' arguments, bound by draw() before its check that binding left the render pass open: encode_args can end the pass (a texture view's tex_upgrade copies
+//   through blit(), a texel buffer's aligned copy too), and mtk_encode used to bind them after that check, so drawMeshThreadgroups went to an ended encoder (or, on Metal 4, to the
+//   compute encoder blit() opened). The draw is then encoded again in a new pass, as for the vertex and pixel stages. Ported from S2Arm e1a06ced1 (Apache-2.0)
+static void mtk_bind(id<MTL4RenderCommandEncoder> en) {
+    NvShader *ts = g_mtk.ts, *ms = g_mtk.ms;
     [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];
+    [en setArgumentTable:g_ot atStages:MTLRenderStageObject];
+    if (ts) { args_dirty(3); encode_args(en, ts, 3, 0); }
+    if (g_enc == en) { args_dirty(4); encode_args(en, ms, 4, 1); }
+}
+static void mtk_encode(id<MTL4RenderCommandEncoder> en_) {
+    id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_; NvShader *ms = g_mtk.ms, *ts = g_mtk.ts;   // the stages' arguments: mtk_bind, from draw()
+    if (ms->rf.mesh_spill) mesh_scratch_bind(en);
     uint64_t draw_gpu = g_mtk.ind_rec;
     if (!g_mtk.ind) { id<MTLBuffer> b; size_t o = arena_alloc(16, &b); uint32_t rec[2] = {g_mtk.count, g_mtk.first}; memcpy((uint8_t *)b.contents + o, rec, 8); draw_gpu = b.gpuAddress + o; }
-    [en setArgumentTable:g_ot atStages:MTLRenderStageObject];
-    if (ts) { g_args_dirty[3] = 1; encode_args(en, ts, 3, 0); }
     if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, draw_gpu, DMSH_MESH_DRAW_SLOT); else [g_ot setAddress:draw_gpu atIndex:DMSH_MESH_DRAW_SLOT];
-    g_args_dirty[4] = 1; encode_args(en, ms, 4, 1);
     // A task shader's threadgroups are the draw's workgroups; with no task, the object function's are blocks of DMSH_MESH_GRID of them (mdx_mask writes their count at +16)
     MTLSize to = MTLSizeMake(ts ? ts->mesh_threads : 1, 1, 1), tm = MTLSizeMake(ms->mesh_threads, 1, 1);
     if (g_mtk.ind) [en drawMeshThreadgroupsWithIndirectBuffer:g_mtk.ind + (ts ? 0 : 16) threadsPerObjectThreadgroup:to threadsPerMeshThreadgroup:tm];
@@ -691,6 +815,7 @@ static void mesh_tasks_draw(const p_draw *dw) {
         RED_ONCE(150, "DrawMeshTasks without its task and mesh shaders (task %s mesh %s): draw skipped", ts ? ts->key : "-", ms ? ms->key : "-"); return; }
     image_prepare(pr, 1u << 3 | 1u << 4);
     if (g_nubd && (g_enc || ubd_lazy()) && ((ts && ubd_conflict_sh(ts, 3)) || ubd_conflict_sh(ms, 4))) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // as draw_ does for its stages
+    if (g_enc && (g_pass_vbar || g_rt_sub)) rp_end();   // a barrier from the vertex stage in the pass does not order task / mesh stages (DM_NVN_VBAR_PASS); a leading-target continuation takes no mesh draw (rt_sub_check)
     NvProg *raster = pr->geo_lean_raster;   // the pixel stage alone
     if (!raster || raster->sh[1] != pr->sh[1] || raster->sh[0]) { raster = [NvProg new]; raster->sh[1] = pr->sh[1]; pr->geo_lean_raster = raster; }
     uint64_t ind = 0, ind_rec = 0;
@@ -704,16 +829,20 @@ static void mesh_tasks_draw(const p_draw *dw) {
     g_geo_program = raster;
     p_draw triangle = {.prim = 4, .count = 3, .instances = 1};
     draw_(&triangle, NULL);
-    g_geo_program = nil; g_mtk.on = 0; args_dirty_all();
+    // DM_NVN_MTK_KEEP (on by default): the draw bound the task and mesh stages' arguments in the object and vertex tables, so those stages encode again; its pixel stage's block is the one
+    // the game program's fragment shader has, from the same bindings, as for a geometry mesh draw (geo_mesh_draw), so the fragment generation it was written at stays. Marked changed,
+    // each draw of a run of task / mesh draws (Ocarina of Time's foliage, shadows and enemies) wrote its pixel shader's block again. Only such a run gains: another program's draw of that shader still writes it (a program change, and the hard generation this moves)
+    { uint64_t f = g_args_gen[1]; g_geo_program = nil; g_mtk.on = 0; args_dirty_all(); if (g_mtk_keep > 0 && !g_mtk.miss) { g_args_gen[1] = f; g_mtk_kept++; } }
     if (g_mtk.miss) { g_mtk_wait++; return; }
-    swrite_note(pr); g_wr_epoch++;
+    swrite_note(pr);
     if (!g_mtk_n++) MLOG("task / mesh: first draw, task %s mesh %s fragment %s, %u workgroups from %u%s", ts ? ts->key : "-", ms->key, pr->sh[1] ? pr->sh[1]->key : "-", g_mtk.count, g_mtk.first, ind ? " (indirect)" : "");
 }
 static uint64_t g_geo_mesh_n, g_geo_mesh_wait;   // mesh draws; draws the compute path drew while their mesh pipeline was built
 static int geo_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     id<MTLFunction> fn = geo_mesh_fn(pr, dw, di); if (!fn) return 0;
     uint64_t ib = 0; void *mb; uint64_t mo;
-    if (di && !mtl_gpu_addr(di->ibuf, 1, &mb, &mo, &ib)) return 0;
+    if (di && !mtl_gpu_addr(di->ibuf, 1, &mb, &mo, &ib)) { g_geo_why = GCP_IB; return 0; }
+    if (g_enc && g_pass_vbar) rp_end();   // a barrier from the vertex stage in the pass does not order the mesh stages (DM_NVN_VBAR_PASS)
     uint32_t bi = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     NvProg *raster = pr->geo_lean_raster;
     if (!raster || raster->sh[0] != pr->sh[0] || raster->sh[1] != pr->sh[1]) { raster = [NvProg new]; raster->sh[0] = pr->sh[0]; raster->sh[1] = pr->sh[1]; pr->geo_lean_raster = raster; }
@@ -725,8 +854,10 @@ static int geo_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     g_geo_omit_colors = geo_color_omit();
     draw(&synthetic, NULL);
     g_geo_omit_colors = 0;
-    g_geo_program = nil; g_geo_mesh.on = 0; args_dirty_all();
-    if (g_geo_mesh.miss) { g_geo_mesh_wait++; return 0; }
+    // The draw bound the geometry stage's arguments in the vertex table and the vertex stage's for its raster program: those stages encode again. The fragment stage's block is the one
+    // the raster program's fragment shader had, from the same bindings, so it stays: re-encoded at every mesh draw, it moved in the frame arena and its address split every run (geo_mesh_ft_change)
+    { uint64_t f = g_args_gen[1]; g_geo_program = nil; g_geo_mesh.on = 0; args_dirty_all(); if (!g_geo_mesh.miss) g_args_gen[1] = f; }   // the fragment bindings' generation, as the draw wrote its block
+    if (g_geo_mesh.miss) { g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
     // the kernel's storage writes, noted as its arguments were encoded (always: geo_mesh_encode), so a drain's list of later writes holds them (g_wr_geo, drw_valid)
     swrite_note(pr); udc_note_draw(pr, 0); g_wr_epoch++; g_wr_geo++; g_mdx_epoch++;
     if (!g_geo_mesh_n++) MLOG("geometry mesh: first mesh draw, vertex %s kernel %s, %u triangles", pr->sh[0]->key, g_geo_mesh.lean->key, g_geo_mesh.a.count / 3);
@@ -746,6 +877,7 @@ typedef struct {
     uint64_t lean_job;
     uint32_t capture_words, direct_count;
     int lean;
+    int why;   // why it took the compute path (GCP_*), for a draw prepared ahead of its pass
 } geo_job;
 enum { GEO_RUN = 64 };
 static geo_job g_geo_run[GEO_RUN];
@@ -796,6 +928,27 @@ static int geo_query_run(void) {
     return g_geo_query_run;
 }
 // 1: j is ready; 0: this draw draws nothing; -1: cannot join an open run.
+// The draw's vertex numbers into order[] (count of them; index i itself when src is NULL, a non-indexed draw), with the lowest and highest outside restart markers: how many
+// those are. No primitive restart: one tight loop per index width (the compiler vectorizes it), not a variable-length copy and a restart test per index; that loop was about a
+// third of the geometry draw's instructions in S2Arm's replay of ~1k-index draws (ported from S2Arm dd39bf78, Apache-2.0). With restart, index by index as before
+static size_t geo_read_indices(const uint8_t *src, int isz, int count, int restart, uint32_t restart_index, uint32_t *order, uint32_t *lo, uint32_t *hi) {
+    uint32_t l = UINT32_MAX, h = 0; size_t n = 0;
+    if (count <= 0) return 0;
+    if (!restart) {
+        if (!src) { for (int i = 0; i < count; i++) order[i] = (uint32_t)i; l = 0; h = (uint32_t)count - 1; }
+        else if (isz == 2) for (int i = 0; i < count; i++) { uint16_t x; memcpy(&x, src + 2 * (size_t)i, 2); order[i] = x; l = MIN(l, (uint32_t)x); h = MAX(h, (uint32_t)x); }
+        else if (isz == 4) for (int i = 0; i < count; i++) { uint32_t x; memcpy(&x, src + 4 * (size_t)i, 4); order[i] = x; l = MIN(l, x); h = MAX(h, x); }
+        else for (int i = 0; i < count; i++) { uint32_t x = src[i]; order[i] = x; l = MIN(l, x); h = MAX(h, x); }
+        n = (size_t)count;
+    } else for (int i = 0; i < count; i++) {
+        uint32_t v = (uint32_t)i;
+        if (src) { v = 0; memcpy(&v, src + (size_t)i * isz, isz); }
+        order[i] = v;
+        if (v == restart_index) continue;
+        l = MIN(l, v); h = MAX(h, v); n++;
+    }
+    *lo = l; *hi = h; return n;
+}
 static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_job *j, int may_wait, uint32_t primitive_base) {
     *j = (geo_job){.pr = pr, .vs = pr ? pr->sh[0] : nil, .gs = pr ? pr->sh[2] : nil,
                    .dw = dw0 ? *dw0 : (p_draw){0}, .di = di0 ? *di0 : (p_draw_idx){0}, .has_di = di0 != NULL};
@@ -838,7 +991,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
         if (!may_wait) return -1;
         if (!geo_sync_cpu(&drained)) return 0;
     }
-    if (cp_on()) { if (drained) g_cp_geo_waited++; else g_cp_geo_safe++; }
+    if (cp_on()) atomic_fetch_add_explicit(drained ? &g_cp_geo_waited : &g_cp_geo_safe, 1, memory_order_relaxed);
     // The kernel for this topology and the reader, looked up by name once per geometry shader: building the names on every draw took about 40 % of geo_prep's time
     // in Donkey Kong Bananza (an NSString format, a substring and two dictionary lookups a draw, at hundreds of geometry draws a frame)
     if (!(base->geo_bg_tried >> topology & 1) || !(base->geo_bg_tried & 0x80)) {
@@ -874,13 +1027,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
       order=malloc((size_t)count*4+(keep?raw_n:0));
       if(!order){MLOG("[RED] geometry index allocation failed");return 0;}
       if(keep){uint8_t *snapshot=(uint8_t *)(order+count);memcpy(snapshot,source,raw_n);source=snapshot;}
-      for (int i = 0; i < count; i++) {
-        uint32_t v = (uint32_t)i;
-        if (di0) { v = 0; memcpy(&v, source + (size_t)i * isz, isz); }
-        order[i] = v;
-        if (restart && v == restart_index) continue;
-        lo = MIN(lo, v); hi = MAX(hi, v); nu++;
-      }
+      nu = geo_read_indices(di0 ? source : NULL, isz, count, restart, restart_index, order, &lo, &hi);
     }
     if (!nu) { free(order); return 0; }
     int64_t first = di0 ? (int64_t)lo + j->di.base_vertex : j->dw.first;
@@ -989,7 +1136,7 @@ static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
     memset(g_vbuf_need, 0, sizeof g_vbuf_need);   // a later draw's bounds do not apply here (geo_prepare)
     enc_r_pso(re, j->capture);
     {   // the capture shares its encoder with the job's other stages, which read what it writes: it is not skipped alone, and the stream's slot keeps an earlier buffer
-        int bad = bind_vbufs(re, &j->vs->rf);
+        int bad = bind_vbufs(re, &j->vs->rf, NULL, NULL);
         if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
     }
     vconv_bind(re, j->vs, 1, &j->vertex_range, NULL);
@@ -1051,13 +1198,13 @@ static int geo_run_passes(uint32_t op, const void *a) {
 }
 static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
     int n = 1;
-    if (!geo_hoist_on() || S.tf_on || g_geo_split_depth || g_defer_replaying || !g_exec_next || g_ret_n > 8) return n;
+    if (!geo_hoist_on() || S.tf_on || g_geo_split_depth || !g_exec_next || g_ret_n > 8) return n;
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
-    fz_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     const uint8_t *p; op_hdr h; const void *a;
     static geo_run_access run;   // 128 KiB: not on the stack
     run.w.n = run.r.n = run.unknown = 0; geo_run_note(&run, &g_geo_run[0].access);
-    for (int guard = 0; guard < 10000 && n < GEO_RUN && fz_next(&cur, &p, &h, &a); guard++) {
+    for (int guard = 0; guard < 10000 && n < GEO_RUN && op_next(&cur, &p, &h, &a); guard++) {
         if (geo_run_passes(h.op, a)) continue;
         if (h.op != OP_DRAW && h.op != OP_DRAW_IDX) break;
         p_draw dt; p_draw_idx it;
@@ -1067,26 +1214,27 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
         NvProg *pr = S.prog ? prog_get(S.prog) : nil;
         if (!pr || !pr->sh[2] || !pr->sh[2]->geo_vertices) break;
         if (geo_mesh_fn(pr, dw, di)) break;
+        int why = g_geo_why;
         int r = geo_prep(pr, dw, di, &g_geo_run[n], 0, 0);
         if (r <= 0) break;
+        g_geo_run[n].why = why;
         if (geo_run_conflict(&run, &g_geo_run[n].access)) { g_geo_dependency_splits++; break; }
         geo_run_note(&run, &g_geo_run[n].access);
         g_geo_run[n].op = p;
         geo_capture_one(re, &g_geo_run[n]);
         n++;
     }
-    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd;
+    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; fbc_gen_bump();
     return n;
 }
 static void geo_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base) { cp_stamp start = cp_begin(); geo_draw_(pr, dw0, di0, primitive_base); cp_end(6, start); }
 static void geo_draw_(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base) {
     for (int i = 1; i < g_geo_nrun; i++) if (g_geo_run[i].op && g_geo_run[i].op == g_exec_cur) {
-        g_geo_run[i].op = NULL; geo_raster(&g_geo_run[i], i == g_geo_nrun - 1); return;
+        g_geo_run[i].op = NULL; gcp_count(pr, g_geo_run[i].why); geo_raster(&g_geo_run[i], i == g_geo_nrun - 1); return;
     }
     g_geo_nrun = 0;
     if (!g_geo_split_depth && geo_mesh_draw(pr, dw0, di0)) return;
-    // Land deferred commands before checking their writes against the CPU read.
-    if (defer_has_active()) defer_fallback();
+    gcp_count(pr, g_geo_split_depth ? GCP_SPLIT : g_geo_why);
     lc_land(); rp_flush(); rp_end(); ubd_land();
     // This is already an encoder boundary. Start earlier GPU work before the
     // CPU prepares the next run; retain sub_cut's deferral/fence safety gates.
@@ -1107,21 +1255,21 @@ static void geo_draw_(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint
     if (n > 1) { g_geo_hoisted += n - 1; g_geo_hoist_runs++; }
     enc_r_end(re);
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
-    fz_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
+    op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
     if (n > 1) memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     id<MTL4ComputeCommandEncoder> ce = nil;
     int packs = 0;
     for (int i = 0; i < n; i++) {
         if (i) {
             const uint8_t *p; op_hdr h; const void *a;
-            while (fz_next(&cur, &p, &h, &a) && p != g_geo_run[i].op) state_op(h.op, a);
+            while (op_next(&cur, &p, &h, &a) && p != g_geo_run[i].op) state_op(h.op, a);
         }
         if (!ce) ce = enc_c_begin();
         geo_gs_one(ce, &g_geo_run[i]);
         if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
     }
-    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; }
+    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; fbc_gen_bump(); }
     int legacy = geo_pack_legacy(), small = 0;
     for (int i = 0; i < n; i++) if (!legacy && g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
     if (small) {

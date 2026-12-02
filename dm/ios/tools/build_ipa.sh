@@ -7,6 +7,11 @@
 #   Environment: GAME=game profile (dm/games/<base game title ID>, or one in DM_GAMES_DIR; required), W=the game's work folder (required: <NSP folder>/<title ID>-work, never the home folder), PATCHED / ROMFS / MSL_IOS can each be overridden
 #   DM_COPY_ROMFS=NO leaves the game files (RomFS) out of the IPA, as it does for the Xcode build phase: the package then stays small (a large game's full package can exceed what iOS extracts), and the app takes the files from Documents/romfs.img (scripts/push_romfs.sh); default: they are packed
 #   DM_SHADER_FILES=1 packs an NVN game's shader library as its separate files, msl/b-<chain>/, not as the one file b-<chain>.img, for install tools that cannot copy a large file (AltServer; pack_ipa.py --shader-files); default: off
+#   DM_PROFILE_SEED=<folder> (the NSP script's --profile-seed, NX 18 Beam's IPA for other install tools) is the player's NX 18 Profile: a folder holding profile.stamp is packed as DmIOS.app/NX18ProfileSeed, which the app
+#   takes on its first start or when it is newer (NX18Profile.applySeed); the Xcode route copies it in stage_resources.sh. Without one the IPA has none
+#   DM_CONTROLS_SEED=<folder> (the NSP script's --controls-seed) is the player's controls for all their games, the same way: a folder holding controls.txt is packed as DmIOS.app/NX18ControlsSeed (NX18Controls.applySeed)
+#   DM_GAME_CONTROLS_SEED=<folder> (the NSP script's --game-controls-seed) is this game's own controls from Beam's game page: a folder holding touch_layout.txt or controls.txt is packed as
+#   DmIOS.app/NX18GameControlsSeed (NX18TouchLayout.applySeed, NX18Controls.applyGameSeed)
 #   DM_ENTITLEMENTS=<plist> is the unsigned IPA's entitlements, signed ad-hoc into the executable (default: Increased Memory Limit and Extended Virtual Addressing, which need a paid developer account; an empty string = none)
 #   AOC=add-on content directory (default $W/data/aoc; when it exists it goes to DmIOS.app/aoc/<index>/; an empty string = none), GFXAPI=nvn (the default; NX 18 renders NVN games only, and another value stops the build)
 #   The app name is the game name in the base NSP's control data ($W/data/v0/control.nacp, else the one next to the RomFS), the app version is the display version in the packed game's control data (the one next to the RomFS:
@@ -22,6 +27,10 @@
 #   DMUIFontName (dm/host/ui_font.h registers it at launch; every NX 18 text takes it). Without it the app has no dm/uifont (one an earlier build left in DerivedData is removed) and draws with the system font
 #   both are also the launcher's defaults (dm/launcher.json from dm/games/settings.py; the player's choice there wins over them, Documents/env.txt over the choice);
 #   the IPA name, code modules, RomFS marker and shader tables come from the game profile
+#   DM_DEVICE=iphone | ipad is the device the app is built for (tools/devices.py; the NSP script's --device): iphone (the default) is the A20 build, as always; ipad the build for iPads with an
+#   M3 or later: -mcpu=apple-m3 and the iPad family only (DM_CPU / DM_DEVICE_FAMILY in Gen/dm.xcconfig), the M3 / M4 / M5 GPUs' pipeline archive unless DM_PSO_GPUS names others, DMDevice ipad
+#   in Info.plist, the IPA <name>-iPad.ipa, and its own pkg-ipad, xcode-dd-ipad, pso/bundle-ipad and Xcode project folder (xcode-ipad), so either build leaves the other's as it is. The project's
+#   "Check the CPU target" phase stops an iPad build that holds an instruction the M3 lacks (tools/cpu_scan.py)
 #   PROGRAMS_TSV=<file> (the NSP script, a multi-program application: Super Mario 3D All-Stars): one app holding several programs, one row each, "<index>\t<profile>\t<patched>\t<RomFS>\t<iOS shaders>\t<graphics API>",
 #   program 0's being GAME / PATCHED / ROMFS / MSL_IOS / GFXAPI (the app's name, version, icon and identity are its). Each program's modules go in sections tagged p<N> (gen_embed.py --tag),
 #   its tables and launcher settings in dm/p<N>/, its RomFS and offline HTML pages in p<N>/, its shader libraries in msl/p<N>/, and the host is built over a table of their profiles
@@ -35,12 +44,16 @@ export GAME; GD=$(python3 "$DM/games/game.py" dir "$GAME") || die "no game profi
 gp() { python3 "$DM/games/game.py" "$GAME" "$1" || die "game profile $GD: $1"; }   # read a key of the game profile
 [ -f "$GD/game.tsv" ] || die "no game profile $GD/game.tsv"
 [ -n "${W:-}" ] || die "W is not set: W=<NSP folder>/$GAME-work (the game's work folder) $0"
+DM_DEVICE=${DM_DEVICE:-iphone}; export DM_DEVICE
+dev() { python3 "$IOS_SOURCE/tools/devices.py" get "$DM_DEVICE" "$1"; }   # one of the device's settings (devices.py)
+dev cpu > /dev/null 2>&1 || die "DM_DEVICE=$DM_DEVICE: it must be $(python3 "$IOS_SOURCE/tools/devices.py" list | sed 's/ / or /g')"
+DSFX=$(dev suffix)   # the device's own folders and names: empty for the iPhone, -ipad for the iPad
 PKG=$(gp package)
 if [ -z "${ROMFS:-}" ] && [ -f "$W/data/$PKG/RomFS.img" ]; then ROMFS=$W/data/$PKG/RomFS.img; fi
 PATCHED=${PATCHED:-$W/build/patched_$PKG}; ROMFS=${ROMFS:-$W/data/$PKG/RomFS}; MSL_IOS=${MSL_IOS:-$W/build/ios/dmsh_b}; AOC=${AOC-$W/data/aoc}
 PREPARE_XCODE=NO; [ "${1:-}" != --prepare-xcode ] || PREPARE_XCODE=YES
-OUT_IPA=${1:-$(dirname "$W")/$(gp ipa)}; O=$W/build/ios/pkg; DD=$O/dd
-XCODE_DD=${DM_XCODE_DERIVED_DATA:-$W/build/ios/xcode-dd}
+OUT_IPA=${1:-$(dirname "$W")/$(python3 "$IOS_SOURCE/tools/devices.py" ipa "$DM_DEVICE" "$(gp ipa)")}; O=$W/build/ios/pkg$DSFX; DD=$O/dd
+XCODE_DD=${DM_XCODE_DERIVED_DATA:-$W/build/ios/xcode-dd$DSFX}
 MARKER=$(gp romfs_marker)
 NACP=$W/data/v0/control.nacp; [ -f "$NACP" ] || NACP=$(dirname "$ROMFS")/control.nacp
 [ -n "${DM_DISPLAY_NAME:-}" ] || DM_DISPLAY_NAME=$(python3 "$DM/tools/nacp.py" "$NACP") || die "no game name in $NACP (re-extract with nx_extract, or set DM_DISPLAY_NAME)"
@@ -51,7 +64,7 @@ export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-org.nxnative.$(echo "$GAME" | tr 'A
 if [ "${DM_SHOW_FPS:-0}" = 1 ]; then export DM_SHOW_FPS=YES; else export DM_SHOW_FPS=NO; fi
 export DM_LANG=${DM_LANG:-en-US}
 if [ "$PREPARE_XCODE" = YES ]; then
-  IOS=${DM_XCODE_PROJECT_DIR:-$W/xcode}
+  IOS=${DM_XCODE_PROJECT_DIR:-$W/xcode$DSFX}
   mkdir -p "$IOS" || die "mkdir $IOS"
   IOS=$(cd "$IOS" && pwd)
   [ "$IOS" != "$IOS_SOURCE" ] || die "the per-game Xcode project must be outside dm/ios"
@@ -60,6 +73,8 @@ if [ "$PREPARE_XCODE" = YES ]; then
   cp "$IOS_SOURCE/project.yml" "$IOS/project.yml" || die "copy project template"
   cd "$IOS" || die "cd $IOS"
   DM_SCHEME_NAME="$(echo "$DM_DISPLAY_NAME" | tr '/:' '__') ($GAME)"   # the scheme file is named after it
+  # the iPad build's project sits beside the iPhone build's in the same workspace: its scheme says so, so the one picked in Xcode for an iPad is never the A20 build
+  [ -z "$DSFX" ] || DM_SCHEME_NAME="$DM_SCHEME_NAME for $(dev name)"
 
 else DM_SCHEME_NAME=DmIOS; fi
 export DM_SCHEME_NAME
@@ -84,7 +99,7 @@ GFXAPI=${GFXAPI:-nvn}
   STAMP=$(lib_cat "$MSL_IOS/b-$V" inputs.tsv)
   printf '%s\n' "$STAMP" | grep -qxF "$(printf 'game\t%s' "$GAME")" && printf '%s\n' "$STAMP" | grep -qxF "$(printf 'inputs\t%s' "$IN")" ||
     die "the iOS shader libraries $MSL_IOS/b-$V are not a full build from this profile's current tables (inputs $IN; their stamp: $([ -n "$STAMP" ] && printf '%s\n' "$STAMP" | grep -v '^#' | tr '\n\t' '  ' || echo none)): build them again (IOSOUT=$MSL_IOS dmsh_build.py ...)"
-  head -1 "$GD/c1_full.tsv" 2> /dev/null | grep -q "^# chain b-$V inputs $IN " || die "$GD/c1_full.tsv is missing or not made from these libraries (chain $V, inputs $IN): a full dmsh_build.py run makes it and cb_extent.tsv"
+  head -1 "$GD/c1_full.tsv" 2> /dev/null | grep -Eq "^# chain b-$V inputs $IN( |$)" || die "$GD/c1_full.tsv is missing or not made from these libraries (chain $V, inputs $IN): a full dmsh_build.py run makes it and cb_extent.tsv"
 }
 check_program
 P0=$GAME; P0_PATCHED=$PATCHED; P0_ROMFS=$ROMFS; P0_MSL=$MSL_IOS; P0_GFX=$GFXAPI
@@ -102,9 +117,17 @@ if [ -n "${PROGRAMS_TSV:-}" ]; then
 fi
 
 t "app: $DM_DISPLAY_NAME $DM_APP_VERSION ($DM_BUNDLE_ID), language $DM_LANG$([ $DM_SHOW_FPS = YES ] && echo ', frame-rate counter on')"
+t "device: $(dev name) ($(dev cpu), device family $(dev family))"
 t "generate Gen/ (host sources, embedded modules, tables)"
 rm -rf Gen && mkdir -p Gen/dm || die "mkdir Gen"
 python3 tools/gen_build.py "$DM/host" Gen > Gen/dm.xcconfig || die "gen_build"
+python3 tools/devices.py xcconfig "$DM_DEVICE" >> Gen/dm.xcconfig || die "devices.py xcconfig"   # DM_CPU and DM_DEVICE_FAMILY, which project.yml's -mcpu and TARGETED_DEVICE_FAMILY read
+# NX18_DEV, the owner's developer switch (dm/tools/nx18_dev.py, docs/development.md): the app is compiled with DM_DEV_BUILD=1, so a player build (DM_PLAYER_BUILD=1) takes
+# env.txt's DM_NVN_* and DM_SLOWFRAME lines too (player_env.h) and the app's log names a developer build. Off: Gen/dm.xcconfig as before
+if NX18_DEV_SOURCE=$(python3 "$DM/tools/nx18_dev.py"); then
+  echo 'GCC_PREPROCESSOR_DEFINITIONS = $(inherited) DM_DEV_BUILD=1' >> Gen/dm.xcconfig
+  t "[RED] NX18_DEV is on ($NX18_DEV_SOURCE): a developer build (DM_DEV_BUILD=1), not for players"
+fi
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's modules under its tag (the host is built over a table of the programs' profiles: the first program's profile lists them, game.py header_multi)
   F=; : > Gen/embed.S
   while IFS= read -r row; do prog_set "$row"
@@ -119,7 +142,10 @@ echo "OTHER_LDFLAGS = \$(inherited) \$(DM_FRAMEWORKS) $F" >> Gen/dm.xcconfig
 program_tables() {
 cp "$PATCHED"/*.fixups.tsv "$PATCHED"/*.gates.tsv "$PATCHED"/*.cuts.tsv "$PATCHED"/*.obs.tsv $TD/ || die "copy rewriter tables"
 if [ -f "$PATCHED/nro.tsv" ]; then cp "$PATCHED/nro.tsv" $TD/ || die "copy the NRO table"; fi   # the NRO modules the game loads with nn::ro (hle_ro.c), embedded by gen_embed.py
-cp "$GD/shader_map.tsv" "$GD/pso_manifest.tsv" "$GD/c1_full.tsv" $TD/ || die "copy shader tables"
+cp "$GD/shader_map.tsv" "$GD/c1_full.tsv" $TD/ || die "copy shader tables"
+# A profile may have no recorded prewarm seeds yet (upstream NXNative 0c1346416: Pokopia). The host also reads the device's own list
+if [ -f "$GD/pso_manifest.tsv" ]; then cp "$GD/pso_manifest.tsv" $TD/ || die "copy pso_manifest.tsv"
+else t "no $GD/pso_manifest.tsv: no bundled prewarm seed list"; fi
 if [ -f "$GD/cb_extent.tsv" ]; then cp "$GD/cb_extent.tsv" $TD/ || die "copy cb_extent.tsv"; else t "no $GD/cb_extent.tsv: the host copies whole uniform bindings"; fi
 # the shader pairs, beside the shader map where the pipeline prebuild reads them (nvn_mtl.m pso_prebuild): without them the app makes no pulling bases, and a hybrid draw has no stand-in
 for f in shader_pairs.tsv pso_pairs.tsv; do if [ -f "$GD/$f" ]; then cp "$GD/$f" $TD/ || die "copy $f"; fi; done   # optional
@@ -142,9 +168,10 @@ else TD=Gen/dm; program_tables; LJ=Gen/dm/launcher.json; fi
 PSO=; PG=$(python3 "$DM/games/game.py" "$GAME" pso_gpu '') || die "game profile $GD: pso_gpu"
 PGK=g19p; N=0; for w in $PG; do case $w in none) N=9; break ;; esac; case ${w#applegpu_} in '' | *[!A-Za-z0-9]*) N=9; break ;; esac; N=$((N+1)); done
 if [ "$PG" ]; then case $N in 1 | 2 | 3 | 4) PGK=$(echo "$PG" | tr -s ' \t' ',') ;; *) t "profile $GD: pso_gpu '$PG' is not 1-4 whitespace-separated GPU architectures (each one such as g18p or applegpu_g19p, with or without the applegpu_ prefix; there is no none: DM_PSO_GPUS=none builds no archive) - taking g19p" ;; esac; fi
+[ -z "$DSFX" ] || PGK=$(dev gpus)   # the iPad build: the iPad GPUs (devices.py), not the profile's, which are the iPhone's
 if [ -n "${DM_PSO_GPUS+set}" ]; then GPUS=$DM_PSO_GPUS; else GPUS=$PGK; fi
 if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ] && [ "$GPUS" != none ] && [ -f "$GD/shader_pairs.tsv" ]; then
-  PSO=$W/build/ios/pso/bundle
+  PSO=$W/build/ios/pso/bundle$DSFX   # one per device: pso_offline.py removes the architectures a run does not ask for from its folder (the groups in pso/work are per architecture, shared)
   t "pipeline archive for $GPUS (metal-tt; minutes when its inputs changed)"
   python3 "$DM/gfx/tools/pso_offline.py" --game "$GAME" --msl "$MSL_IOS/b-$V" --out "$PSO" --work "$W/build/ios/pso/work" --gpu "$GPUS" ${DM_PSO_IOS_MIN:+--os-min "$DM_PSO_IOS_MIN"} \
     | while IFS= read -r ln; do t "$ln"; done
@@ -167,11 +194,17 @@ fit() { local n; n=$(sips -g pixelWidth -g pixelHeight "$3" 2> /dev/null | awk '
   if [ "$n" -eq 0 ] || [ "$n" -gt "$2" ]; then sips -s format "$1" -Z "$2" "$3" --out "$4" > /dev/null; else sips -s format "$1" "$3" --out "$4" > /dev/null; fi; }
 if [ -n "${DM_ART:-}" ] && [ -f "$DM_ART" ]; then case "$(printf %s "$DM_ART" | tr '[:upper:]' '[:lower:]')" in *.jpg|*.jpeg) cp "$DM_ART" Gen/dm/art.jpg;; *) fit jpeg 1920 "$DM_ART" Gen/dm/art.jpg;; esac \
   && t "launcher art: $DM_ART" || { rm -f Gen/dm/art.jpg; t "[RED] launcher art: cannot pack $DM_ART; the app is built without it (the launcher blurs the icon)"; }; fi
+# The art's framing (DM_ART_FOCUS, the NSP script's --art-focus "x,y" or "x,y,zoom"): dm/art_focus.json beside the art, the part of it the Gate shows until the player frames it
+# themselves (ArtFocus.swift: their own choice in the app's preferences comes first). Only with art; a value that is not numbers is a line, never the end of the build
+if [ -n "${DM_ART_FOCUS:-}" ]; then n='[0-9]+(\.[0-9]+)?'; if [ ! -f Gen/dm/art.jpg ]; then t "launcher art framing: no art, so none packed"; elif [[ "$DM_ART_FOCUS" =~ ^($n),($n)(,($n))?$ ]]; then printf '{"x": %s, "y": %s, "zoom": %s}\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[6]:-1}" > Gen/dm/art_focus.json && t "launcher art framing: $DM_ART_FOCUS"; else t "[RED] launcher art framing: $DM_ART_FOCUS is not x,y or x,y,zoom; the app is built with the centre"; fi; fi
 # The NSP script's logo.png is already a PNG of at most 1200 a side, copied as it is; another image (a WebP) goes through sips to a PNG, which keeps its alpha. Optional too: without it the launcher shows the name
 if [ -n "${DM_LOGO:-}" ] && [ -f "$DM_LOGO" ]; then case "$(printf %s "$DM_LOGO" | tr '[:upper:]' '[:lower:]')" in *.png) cp "$DM_LOGO" Gen/dm/logo.png;; *) fit png 1200 "$DM_LOGO" Gen/dm/logo.png;; esac \
   && t "launcher logo: $DM_LOGO" || { rm -f Gen/dm/logo.png; t "[RED] launcher logo: cannot pack $DM_LOGO; the app is built without it (the launcher shows the game's name)"; }; fi
 if [ -n "${DM_ABOUT:-}" ] && [ -f "$DM_ABOUT" ]; then cp "$DM_ABOUT" Gen/dm/about.json || die "copy DM_ABOUT"; t "About this game: $DM_ABOUT"; fi
+if [ -n "${DM_FACTS:-}" ] && [ -f "$DM_FACTS" ]; then cp "$DM_FACTS" Gen/dm/facts.json || die "copy DM_FACTS"; t "About facts: $DM_FACTS"; fi   # age ratings, tested line, known issue, mod credits (dm/tools/about_facts.py)
 if [ -n "${DM_MANUAL:-}" ] && [ -f "$DM_MANUAL" ]; then cp "$DM_MANUAL" Gen/dm/manual.pdf || die "copy DM_MANUAL"; t "manual: $DM_MANUAL"; fi
+NX18_MANUAL="$(cd "$(dirname "$0")/../../.." && pwd)/docs/manual/NX18-Manual.pdf"   # the NX 18 Manual, on the NX 18 card in every app (NX18Card.swift NX18Manual)
+if [ -f "$NX18_MANUAL" ]; then cp "$NX18_MANUAL" Gen/dm/nx18-manual.pdf || die "copy the NX 18 Manual"; fi
 # The third-party notices (dm/tools/third_party_notices.py): every app carries them as DmIOS.app/dm/ThirdPartyNotices.txt, which the settings screen's Acknowledgements shows (GuideViewer.swift)
 cp "$IOS_SOURCE/Resources/ThirdPartyNotices.txt" Gen/dm/ThirdPartyNotices.txt || die "copy the third-party notices"
 # The UI font (DM_UI_FONT, the NSP script's --ui-font): dm/uifont/ui.<ext> in the app, a name that says nothing of the font; not dm/font, the game's shared-font stand-ins. Asked for, so a missing
@@ -188,9 +221,10 @@ if [ -n "${DM_UI_FONT:-}" ]; then
 fi
 # The shader libraries go into the archive as DmIOS.app/msl/<folder>, or as the file DmIOS.app/msl/<folder>.img (main.m sets DM_MSL_DIR to msl)
 MSLDIR=b-$V
-# Shared-font stand-ins: standard = macOS's Arial Unicode (absent on iOS), Nintendo extension = button icons generated by make_ext_font.py (needs fontTools; FONT_PY names a python that has it)
-mkdir -p Gen/dm/font && cp "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial Unicode.ttf}" Gen/dm/font/standard.ttf || die "copy standard font (STD_FONT=a TTF)"
-"${FONT_PY:-python3}" "$DM/tools/make_ext_font.py" Gen/dm/font/nintendo_ext.ttf > /dev/null || die "make_ext_font.py (pip install fonttools, or FONT_PY=python with fontTools)"
+# Shared-font stand-ins, one per type (make_shared_fonts.py, about 7 s: unhinted cuts of STD_FONT, by default macOS's Arial Unicode, which iOS lacks, and the button icons; needs fontTools,
+# FONT_PY names a python that has it)
+mkdir -p Gen/dm/font && "${FONT_PY:-python3}" "$DM/tools/make_shared_fonts.py" Gen/dm/font "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial Unicode.ttf}" > /dev/null \
+  || die "make_shared_fonts.py (pip install fonttools, or FONT_PY=python with fontTools; STD_FONT=a TTF)"
 # App icon: the game's own icon (icon.jpg saved from the control data by nx_extract, the English 256x256 one). DM_ICON can point at another image; by default the icon.jpg next to the RomFS is used.
 # It is scaled to a 1024x1024 PNG in the asset catalog Gen/Assets.xcassets (a single-size app icon; actool generates the other sizes); with neither, the NX 18 icon
 # (docs/images/nx18/nx18-icon-square-1024.png) stands in, so the home screen does not show a blank tile.
@@ -201,8 +235,16 @@ if [ ! -f "$ICON" ] && [ -f "$NX18_ICON" ]; then t "no game icon ($ICON not foun
 mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\n' > Gen/Assets.xcassets/Contents.json || die "asset catalog"
 if [ -f "$ICON" ]; then
   AI=Gen/Assets.xcassets/AppIcon.appiconset; mkdir -p "$AI" || die "mkdir $AI"
-  sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null || die "sips: cannot convert the icon $ICON"
-  printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > "$AI/Contents.json"
+  # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked (upstream e8ac733c4)
+  sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
+  # The dark and tinted Home Screen looks (iOS 27 HIG, App icons > Icon formats): given one bitmap, iOS separates a foreground from the background itself and leaves out text and
+  # fine detail, which game box art does not survive. So both are given: dark is the art as it is, tinted a greyscale copy (through the grey profile and back to sRGB) the system tints
+  cp "$AI/icon.png" "$AI/icon-dark.png" || die "app icon: dark variant"
+  sips -m "/System/Library/ColorSync/Profiles/Generic Gray Gamma 2.2 Profile.icc" "$AI/icon.png" --out "$AI/icon-tinted.png" > /dev/null \
+    && sips -m "/System/Library/ColorSync/Profiles/sRGB Profile.icc" "$AI/icon-tinted.png" > /dev/null || die "sips: cannot make the tinted icon"
+  printf '%s\n' '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"},' \
+    '{"appearances":[{"appearance":"luminosity","value":"dark"}],"filename":"icon-dark.png","idiom":"universal","platform":"ios","size":"1024x1024"},' \
+    '{"appearances":[{"appearance":"luminosity","value":"tinted"}],"filename":"icon-tinted.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$AI/Contents.json"
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "app icon: $ICON"
 else t "no app icon ($ICON not found): the home-screen icon stays blank"; fi
@@ -221,7 +263,16 @@ xcodegen generate -q > /dev/null || die "xcodegen"
 # DMCommit / DMChain: the checkout that built the app (+dirty with uncommitted changes to tracked files) and the shader chain it carries, which the host logs at start (main.c)
 COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -C "$DM" status --porcelain --untracked-files=no 2> /dev/null)" ] || COMMIT=$COMMIT+dirty
   /usr/libexec/PlistBuddy -c "Add :DMCommit string $COMMIT" Gen/Info.plist > /dev/null || die "DMCommit"; t "source: $COMMIT"; }
+# DMRelease: NX 18's release name (dm/RELEASE), shown under the game's version on the Gate with the commit
+REL=$(head -n 1 "$DM/RELEASE" 2> /dev/null | tr -d '\r') && [ -n "$REL" ] && { /usr/libexec/PlistBuddy -c "Add :DMRelease string $REL" Gen/Info.plist > /dev/null || die "DMRelease"; }
 case "$MSLDIR" in b-*) /usr/libexec/PlistBuddy -c "Add :DMChain string ${MSLDIR#b-}" Gen/Info.plist > /dev/null || die "DMChain";; esac
+# DMDevice: the device the app is built for (iphone, ipad; tools/devices.py), for Beam and other tools to read from the app or the IPA (main.m's device check reads it to name the build's devices)
+plutil -insert DMDevice -string "$DM_DEVICE" Gen/Info.plist || die "DMDevice"
+# DMBuiltBy / DMBuildID (G17, gate-ui §20.5a): the builder's Profile name at build time (only when the NSP script found one) and a build ID, new for every build (one is made
+# here when the script gave none). plutil takes each value as one argument, so a space or an apostrophe in a name needs no quoting
+[ -n "${DM_BUILT_BY:-}" ] && { plutil -insert DMBuiltBy -string "$DM_BUILT_BY" Gen/Info.plist || die "DMBuiltBy"; }
+BID=${DM_BUILD_ID:-$(python3 -c "import secrets; a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; print(''.join(secrets.choice(a) for _ in range(4)) + '-' + ''.join(secrets.choice(a) for _ in range(4)))")}
+plutil -insert DMBuildID -string "$BID" Gen/Info.plist || die "DMBuildID"
 # DMUIFontFile / DMUIFontName: the UI font in the app and its PostScript name (ui_font.h dm_ui_font_register reads the file's own name and logs a difference)
 if [ -n "$UI_FONT_FILE" ]; then /usr/libexec/PlistBuddy -c "Add :DMUIFontFile string $UI_FONT_FILE" Gen/Info.plist > /dev/null || die "DMUIFontFile"
   [ -z "${DM_UI_FONT_NAME:-}" ] || /usr/libexec/PlistBuddy -c "Add :DMUIFontName string $DM_UI_FONT_NAME" Gen/Info.plist > /dev/null || die "DMUIFontName"; fi
@@ -262,12 +313,12 @@ if [ "$PREPARE_XCODE" = YES ]; then
   exit 0
 fi
 
-t "xcodebuild (Release, unsigned, iPhone + iPad)"
+t "xcodebuild (Release, unsigned, $([ -z "$DSFX" ] && echo 'iPhone + iPad, A20' || echo 'iPad, M3'))"
 mkdir -p "$O"
 xcodebuild -project DmIOS.xcodeproj -scheme DmIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DM_COPY_GAME_RESOURCES=NO \
   DM_XCODE_OUTPUT_ROOT="$DD" SYMROOT="$DD/Build/Products" OBJROOT="$DD/Build/Intermediates.noindex" build > "$O/build.log" 2>&1 \
-  || { grep -E 'error:' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
+  || { grep -E 'error:|\[RED\]' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
 # SYMROOT and OBJROOT above keep the unsigned build separate from the interactive Xcode app.
 APP=$DD/Build/Products/Release-iphoneos/DmIOS.app
 [ -n "$APP" ] && [ -d "$APP" ] || die "no built app"; t "app: $APP"
@@ -296,7 +347,7 @@ if [ -n "${DM_ENTITLEMENTS-default}" ]; then
   t "entitlements in the executable's ad-hoc signature (the install tool re-signs and keeps them)"
 fi
 P=Payload/DmIOS.app
-SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/html --skip $P/jit)
+SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/html --skip $P/jit --skip $P/NX18ProfileSeed --skip $P/NX18ControlsSeed --skip $P/NX18GameControlsSeed)
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's shader libraries, RomFS, offline HTML pages and nn::jit image under its own folder
   [ "${DM_COPY_ROMFS:-YES}" != NO ] || die "DM_COPY_ROMFS=NO: a game of several programs keeps its programs' files in the app"
   MAPS=("$P=$APP")
@@ -326,6 +377,13 @@ MAPS+=("$P/msl/$MSLDIR=$MSL_IOS/$MSLDIR" "$P=$APP")
   if [ -d "$(dirname "$ROMFS")/html" ]; then MAPS+=("$P/html=$(dirname "$ROMFS")/html"); t "offline HTML pages: $(dirname "$ROMFS")/html"; fi   # beside its RomFS, where the host finds them (hle_web.c)
   if [ -d "$(dirname "$ROMFS")/jit" ]; then MAPS+=("$P/jit=$(dirname "$ROMFS")/jit"); t "nn::jit image: $(dirname "$ROMFS")/jit"; fi
 fi
+# The player's NX 18 Profile (DM_PROFILE_SEED): into the app before the IPA is zipped; the install tool's signature then seals it. Never logged beyond "in the app"
+if [ -n "${DM_PROFILE_SEED:-}" ] && [ -f "$DM_PROFILE_SEED/profile.stamp" ]; then MAPS+=("$P/NX18ProfileSeed=$DM_PROFILE_SEED"); t "NX 18 Profile: in the app (NX18ProfileSeed)"; fi
+# The controls for all my games (DM_CONTROLS_SEED), the same way
+if [ -n "${DM_CONTROLS_SEED:-}" ] && [ -f "$DM_CONTROLS_SEED/controls.txt" ]; then MAPS+=("$P/NX18ControlsSeed=$DM_CONTROLS_SEED"); t "controls for all my games: in the app (NX18ControlsSeed)"; fi
+# This game's own controls (DM_GAME_CONTROLS_SEED), the same way
+if [ -n "${DM_GAME_CONTROLS_SEED:-}" ] && { [ -f "$DM_GAME_CONTROLS_SEED/touch_layout.txt" ] || [ -f "$DM_GAME_CONTROLS_SEED/controls.txt" ]; }; then
+  MAPS+=("$P/NX18GameControlsSeed=$DM_GAME_CONTROLS_SEED"); t "this game's own controls: in the app (NX18GameControlsSeed)"; fi
 t "pack IPA (already-compressed game files stored, everything else deflated)"
 # The pulling vertex libraries (<key>_bp, dm/gfx/tools/dmsh_pull.py) serve the hybrid pipelines and the device's prebuild, which every game has, so the libraries go in for every
 # game. IOS_PULL=0 explicitly omits them (a smaller app whose hybrid draws wait and whose prebuild has nothing to build); an IPA with an offline archive (pso/) always carries them, whatever IOS_PULL says (an Xcode build copies them always).

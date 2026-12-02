@@ -14,6 +14,15 @@ dm/gfx/tests/*	-	graphics tests
 dm/host/tests/*	-	host tests
 dm/gfx/tex/tests/*	-	CPU texture tests
 dm/sanitizers/*	-	test sanitizer configuration
+dm/host/hle_movie_av1.*	hle:*Av1Decoder*	AV1 decoding inside the nn::codec submission, beyond the static caller graph
+dm/host/hle_movie_avc.*	hle:*H264Decoder*	H.264 decoding inside the nn::codec submission, beyond the static caller graph
+dm/host/hle_movie_avc.*	hle:_ZN*5movie7Decoder*	H.264 decoding on the movie worker, beyond the static caller graph
+dm/host/hle_movie_vp9.*	hle:*Vp9Decoder*	VP9 decoding (VideoToolbox or libvpx) inside the nn::codec submission, beyond the static caller graph
+dm/host/hle_movie_vp9.*	hle:*Vp8Decoder*	VP8 decoding (libvpx) inside the nn::codec submission, beyond the static caller graph
+dm/host/hle_movie_vp9.*	hle:_ZN*5movie7Decoder*	VP8 / VP9 decoding on the movie worker, beyond the static caller graph
+dm/host/hle_movie_vt.h	hle:*Av1Decoder*	VideoToolbox reference history and lifecycle recovery
+dm/host/hle_movie_vt.h	hle:*H264Decoder*	VideoToolbox reference history and lifecycle recovery
+dm/host/hle_movie_vt.h	hle:_ZN*5movie7Decoder*	VideoToolbox reference history and lifecycle recovery
 dm/ios/tests/*	-	iOS tests
 .github/*	-	CI
 dm/games/*/README.md	-	a game's note
@@ -125,6 +134,7 @@ dm/gfx/tools/vbf.py	shader:stage:*	Virtuos archive input to shader scanning
 dm/gfx/tools/dmsh_mesh.py	shader:stage:gs	passthrough geometry composed into a mesh shader
 dm/host/hle_fpslock.c	present:*	build-gated engine frame limits and dynamic resolution
 dm/host/hle_uecvar.c	present:*	Unreal console variables found by name; the texture pool (profile ue_texture_pool)
+dm/tools/ue_cvar.py	present:*	Unreal console-variable fixups for frame limits, present intervals and texture pools
 dm/gfx/tools/smash_arc.py	*:*	Smash archive input to shader and NRO scanning
 dm/gfx/tools/uepak.py	shader:stage:*	Unreal archive input to shader scanning
 dm/host/romfs_image.h	hle:*fs*	RomFS image index validation shared by mounts and iOS startup
@@ -143,7 +153,7 @@ dm/host/hle.c	hle:*	the HLE tables
 dm/host/front_mac.m	present:*	the Mac front end
 dm/host/dm_input.h	hle:*hid*	the shared input interface
 dm/host/motion_apple.h	hle:*SixAxisSensor*	controller motion supplied by GameController
-dm/host/pad_apple.h	hle:*hid*	controller face buttons from GameController
+dm/host/pad_apple.h	hle:*hid*	controller face buttons and player lights from GameController
 dm/host/motion_fusion.h	hle:*SixAxisSensor*	six-axis motion mapping and orientation
 dm/host/motion_pro.h	hle:*SixAxisSensor*	passive Switch Pro Controller IMU decoder
 dm/host/motion_pro_mac.h	hle:*SixAxisSensor*	Mac Pro Controller raw motion transport and routing
@@ -151,5 +161,6 @@ dm/host/switch2_proto.h	hle:*hid*	Switch 2 controller protocol: reports, sticks,
 dm/host/pad_switch2_apple.h	hle:*hid*	Switch 2 controllers over Bluetooth LE (off unless DM_SW2=1)
 dm/host/pad_switch2_apple.m	hle:*hid*	Switch 2 controllers over Bluetooth LE (off unless DM_SW2=1)
 dm/host/front.h	present:*	the front end
+dm/host/front_bright.h	*:*	the iOS app's brightness lines (front_ios.m)
 dm/ios/*	*:*	the iOS app
 dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Transforms/GeometryToCompute.cs	shader:stage:gs	geometry compute input and output lowering

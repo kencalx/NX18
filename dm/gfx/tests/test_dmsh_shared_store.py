@@ -3,10 +3,8 @@
 dmsh_shared_store16_<id> as spirv-cross writes them, its refusals, the device form tg_spill gives a kernel past Metal's 32 KB, and on this Mac's GPU 64 threads storing
 neighbouring bytes and half-words into one array (every word as the stores leave it) and all of them storing one byte (one of their values, never a mix). With DMSH_TEST_XLATE (the
 translator), a task or mesh shader's index byte through the translator and the rewrite."""
-import ast
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -186,6 +184,17 @@ class Translated(unittest.TestCase):
         self.assertRegex(src, r'\nvoid dmsh_shared_store8_\d+\(')
         out = shared_store_msl(src)
         self.assertRegex(out, r'\(\(threadgroup uchar\*\)&_\d+\[0\]\)\[uint\(_\d+\)\] = uchar\(uint\(_\d+\)\);')
+        self.assertNotIn('atomic_compare_exchange', out)
+
+    def test_payload_halfword_through_the_translator(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_dmsh_ampere_mem as mem
+        case = mem.StageMemory('test_subword_payload_stores_use_their_width')
+        write = (case.PAYLOAD[0] & ~0xff00 | 0xb400, case.PAYLOAD[1])
+        src = case.msl(write)
+        self.assertRegex(src, r'\nvoid dmsh_shared_store16_\d+\(')
+        out = shared_store_msl(src)
+        self.assertRegex(out, r'\(\(threadgroup dm_ushort_alias\*\)&_\d+\[0\]\)\[uint\(_\d+\) >> 1u\] = ushort\(uint\(_\d+\)\);')
         self.assertNotIn('atomic_compare_exchange', out)
 
 

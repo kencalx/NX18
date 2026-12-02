@@ -2,7 +2,7 @@ import UIKit
 import XCTest
 @testable import DuoHarness
 
-// The settings screen's pieces that need no screen (Launcher.swift, LauncherController.swift, LauncherArt.swift) and the in-game menu's Settings screen at start
+// The settings screen's pieces that need no screen (Launcher.swift, LauncherController.swift, LauncherArt.swift) and the in-game menu's Exit and return to Gate
 // (GameMenu.swift): the controller's focus moves, the guide found in an app's offline pages in the game language, about.json read leniently, and the skip choice
 final class DuoLauncherTests: XCTestCase {
     func testFocusMapMovesByLineAndColumn() {
@@ -109,24 +109,21 @@ final class DuoLauncherTests: XCTestCase {
     }
 
     @MainActor
-    func testInGameMenuTurnsTheSkipOff() throws {
-        let suite = "DuoLauncherTests"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let s = try JSONDecoder().decode(SettingsFile.self, from: Data(#"{"settings": [{"env": "DM_SHOW_FPS", "kind": "toggle", "label": "Frame-rate counter", "note": "", "default": "0"}]}"#.utf8))
-        let m = LauncherModel(s.settings, defaults: defaults)
-        m.skipAtStart = true
-        XCTAssertTrue(defaults.bool(forKey: LauncherModel.skipKey))
-        let row = try XCTUnwrap(uiMenuElement(settingsAtStartRow(m)) as? UIAction)   // as the UIMenu shows it (DM_GAME_MENU=system)
-        XCTAssertEqual(row.title, "Settings screen at start")
-        XCTAssertEqual(row.state, .off, "Skipped: not ticked")
-        XCTAssertTrue(LauncherModel.skipsAtStart(defaults: defaults, environment: [:]))
-        m.skipAtStart = false   // what the row's action does
-        XCTAssertEqual((uiMenuElement(settingsAtStartRow(m)) as? UIAction)?.state, .on)
-        XCTAssertTrue(settingsAtStartRow(m).isOn, "and as the panel shows it")
-        XCTAssertNil(defaults.object(forKey: LauncherModel.skipKey), "Off is no key")
-        XCTAssertFalse(LauncherModel.skipsAtStart(defaults: defaults, environment: [:]))
+    func testInGameMenuExitAsksFirst() throws {
+        let s = try JSONDecoder().decode(SettingsFile.self, from: Data(#"{"settings": [{"env": "DM_SHOW_FPS", "kind": "toggle", "label": "Vitals", "note": "", "default": "0"}]}"#.utf8))
+        let m = LauncherModel(s.settings, defaults: try XCTUnwrap(UserDefaults(suiteName: "DuoLauncherTests")))
+        let row = settingsAtStartRow(m)
+        XCTAssertEqual(row.id, GameMenuExit.rowID)
+        XCTAssertEqual(row.title, "Exit and return to Gate", "The row's name (the owner, 2026-11-27; it was Gate at start)")
+        XCTAssertEqual(row.subtitle, "Ends the game; unsaved progress is lost")
+        guard case .submenu(let page) = row.kind else { return XCTFail("The row opens its confirmation, it does not exit") }
+        let items = page.flatMap(\.items)
+        XCTAssertEqual(items.map(\.title), ["Exit to Gate", "Keep Playing"])
+        XCTAssertEqual(items.map(\.id), [GameMenuExit.yesID, GameMenuExit.noID])
+        XCTAssertTrue(items[0].closesMenu, "Exit to Gate closes the panel first")
+        XCTAssertNil(items[1].perform, "Keep Playing does nothing but go back")
+        let menu = try XCTUnwrap(uiMenuElement(row) as? UIMenu)   // as the UIMenu shows it (DM_GAME_MENU=system): a submenu of the two
+        XCTAssertEqual(menu.children.map(\.title), ["Exit to Gate", "Keep Playing"])
     }
 
     // The cloud-save report's pull=<0|1> (save_sync.h): with a download of the cloud's save left unfinished nothing is asked, even beside conflict=1, and a line
@@ -145,4 +142,61 @@ final class DuoLauncherTests: XCTestCase {
         XCTAssertEqual(SaveSyncReport.step(try XCTUnwrap(SaveSyncReport(line: base + " conflict=1 pull=1"))), .play("ask"), "no question while a pull is pending")
         XCTAssertEqual(SaveSyncReport.step(try XCTUnwrap(SaveSyncReport(line: "sync=1 cloud=-1 local=aa conflict=0 pull=1"))), .unreadable, "a cloud not read is still said")
     }
+
+    // The Gate panel (LauncherPanel.swift): the strip's notes stay one line of at most 60 characters, and Customize repeats no row of the main page or the Touch page
+    @MainActor
+    func testGatePanelBriefsAndPages() throws {
+        XCTAssertEqual(GateText.brief("Short note. Second sentence that is long."), "Short note.")
+        let long = String(repeating: "word ", count: 30)
+        XCTAssertLessThanOrEqual(GateText.brief(long).count, 60)
+        XCTAssertTrue(GateText.brief(long).hasSuffix("…"))
+        let json = #"{"settings": [{"env": "DM_OPMODE", "kind": "choice", "section": "Game", "label": "Console mode", "note": "", "default": "1", "options": [["1", "Docked"], ["0", "Handheld"]]},"#
+            + #"{"env": "DM_FPS_TARGET", "kind": "choice", "section": "Game", "label": "Frame rate", "note": "", "default": "60", "options": [["30", "30 fps"], ["60", "60 fps"]], "preset": {"battery": "30"}},"#
+            + #"{"env": "DM_TOUCH_SIZE", "kind": "choice", "section": "Controls", "label": "Touch control size", "note": "", "default": "1", "options": [["0.7", "Small"], ["1", "Large"]]},"#
+            + #"{"env": "DM_PSO_PREBUILD", "kind": "toggle", "section": "Performance", "label": "Pipeline prebuild", "note": "", "default": "1"}]}"#
+        let file = try JSONDecoder().decode(SettingsFile.self, from: Data(json.utf8))
+        let m = LauncherModel(file.settings, defaults: UserDefaults(suiteName: "duo-gate-\(UUID().uuidString)")!)
+        XCTAssertEqual(m.gateFirstTiles, ["DM_OPMODE"])
+        XCTAssertEqual(m.gateSecondTiles, ["controls"], "Controls is a door to its page, where the touch controls are")
+        XCTAssertEqual(m.gateCustomizeGroups.map(\.title), ["Picture and performance"], "Troubleshooting only while one of its rows differs (presets-first P6)")
+        m.values["DM_PSO_PREBUILD"] = "0"
+        let groups = m.gateCustomizeGroups
+        XCTAssertEqual(groups.map(\.title), ["Picture and performance", "Troubleshooting"])
+        XCTAssertEqual(groups.flatMap(\.rows).map(\.env), ["DM_FPS_TARGET", "DM_PSO_PREBUILD"])
+        XCTAssertEqual(LauncherPreset.battery.gateName, "Battery Saver")
+    }
+
+    // The presets on the Gate (presets-first §4, §7, W9, W12; gate-ui O4): the drawn chips from the list, Custom from the base with Back to it, a toast's Undo, the notes built
+    // from the rows a preset moves, and the status line holding only the console and the preset state
+    @MainActor
+    func testGatePresetsCustomBackAndStatus() throws {
+        let json = #"{"presets": ["battery", "balanced", "quality"], "moves": {"battery": ["DM_FPS_TARGET", "DM_RENDER_SCALE"], "quality": ["DM_PRESENT_UPSCALE"]}, "settings": ["#
+            + #"{"env": "DM_FPS_TARGET", "kind": "choice", "section": "Game", "label": "Frame rate", "note": "", "default": "60", "options": [["30", "30 fps"], ["60", "60 fps"]], "preset": {"battery": "30", "quality": "60", "performance": "60"}},"#
+            + #"{"env": "DM_RENDER_SCALE", "kind": "range", "section": "Game", "label": "Render scale", "note": "", "default": "1.0", "min": 0.5, "max": 1.0, "step": 0.05, "preset": {"battery": "0.75", "quality": "1.0", "performance": "1.0"}},"#
+            + #"{"env": "DM_PRESENT_UPSCALE", "kind": "choice", "section": "Game", "label": "Upscaling", "note": "", "default": "off", "options": [["off", "Standard"], ["metalfx", "MetalFX"]], "inactive": [{"option": "metalfx", "when": ["mfx:none"], "why": "This device has no MetalFX scaler"}], "preset": {"battery": "off", "quality": "metalfx", "performance": "off"}},"#
+            + #"{"env": "DM_SHOW_FPS", "kind": "toggle", "section": "Game", "label": "Vitals", "note": "", "default": "0", "level": "basic"}]}"#
+        let file = try JSONDecoder().decode(SettingsFile.self, from: Data(json.utf8))
+        let m = LauncherModel(file.settings, defaults: UserDefaults(suiteName: "duo-presets-\(UUID().uuidString)")!)
+        m.takeList(file)
+        XCTAssertEqual(m.offeredPresets, [.battery, .balanced, .quality, .custom], "the list's drawn chips, Custom last, Performance waiting for A9b")
+        XCTAssertEqual(GateText.presetNote(m, .battery), "30 fps, lower resolution: less power and heat.")
+        XCTAssertTrue(GateText.presetNote(m, .quality).hasPrefix("MetalFX upscaling"))
+        m.applyPreset(.battery)
+        let scale = try XCTUnwrap(m.gateRow("DM_RENDER_SCALE") ?? m.settings.first { $0.env == "DM_RENDER_SCALE" })
+        XCTAssertFalse(m.pick(scale, "0.90"), "a fixed preset's row does not change by hand")
+        m.applyPreset(.custom)
+        XCTAssertTrue(m.pick(scale, "0.90")); XCTAssertEqual(m.presetLabel, "Custom")
+        m.applyPreset(.battery)
+        XCTAssertEqual(m.activePreset, .battery); XCTAssertEqual(m.values["DM_RENDER_SCALE"], "0.75")
+        m.applyPreset(.quality)
+        m.undo()
+        XCTAssertEqual(m.activePreset, .battery, "Undo")
+        var st = LauncherStatus(); st.console = .switch1; st.preset = m.presetLabel
+        XCTAssertEqual(st.parts().map(\.text), ["Switch 1", "Battery Saver"], "the Gate's line: the console and the preset state only")
+        XCTAssertEqual(m.gateRow("DM_SHOW_FPS")?.label, "Vitals")
+        m.facts.metalFX = false
+        m.applyPreset(.quality)
+        XCTAssertEqual(m.values["DM_PRESENT_UPSCALE"], "off", "a greyed option falls back"); XCTAssertEqual(m.activePreset, .quality, "the preset still lights")
+    }
+
 }

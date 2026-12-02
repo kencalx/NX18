@@ -9,7 +9,7 @@ Status: on the Mac (2026-11-06, M4 Pro), from a fresh save: the Xbox Game Studio
 | Setting | Where | Why |
 |---|---|---|
 | `tex_dyn_slots on` | [`game.tsv`](game.tsv) | 2 particle vertex shaders pick a buffer texture at run time; see [Shaders](#shaders) |
-| 64 GB alias region: `mem_reserve 0x1028000000`, `mem_alias 0x1000000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | the provisional Mac layout for Unreal: the rewriter's engine-wide rules cut FMallocBinned3's constructor (`dm/tools/ue_malloc.py`) and give the engine region what the alias region has room for (`dm/tools/ue_region.py`), 62 GB here. An iPhone needs a smaller block, as [Octopath Traveler 0](../01005270232F2000/README.md#memory)'s; not measured yet |
+| 5 GB block: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | the layout of every game with virtual address memory: the rewriter's engine-wide rules cut FMallocBinned3's constructor (`dm/tools/ue_malloc.py`) and give the 62 GB engine region what the alias region has room for (`dm/tools/ue_region.py`), 4.06 GB here. Until 2026-11-15 the provisional 64 GB alias region, which an iPhone cannot reserve ([Provisional Unreal profiles asked an iPhone for 64 GB](../../../docs/reference/memory.md#provisional-unreal-profiles-asked-an-iphone-for-64-gb)). With the iPhone's alias region on the Mac (`DM_ALIAS_SIZE=0x118000000`, M4 Pro, 2026-11-15): title, main menu and first control in Escape from Squid Coast, mapped up to +1.51 GB of the 4.38 GB alias region in about 4 minutes, a 2.46 GB footprint at most, 60 fps, no `[RED]` line |
 | `sys_resource 0x1400000` | `game.tsv` | the NPDM declares 20 MB of system resource |
 | `shader_groups ShaderArchive-Global-=global ShaderArchive-=game`, `depth_mode zero` | `game.tsv` | the two shader code archives; the game sets near = 0 depth |
 
@@ -33,8 +33,10 @@ No host or rewriter rule is specific to this game.
 
 ## Found on this game
 
+- [Provisional Unreal profiles asked an iPhone for 64 GB](../../../docs/reference/memory.md#provisional-unreal-profiles-asked-an-iphone-for-64-gb): resolved, the profile takes the 5 GB block (GitHub issue #2278); not yet on an iPhone
 - [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name): 60 and 120 by `rhi.SyncInterval` alone
 - [Layer frame history](../../../docs/reference/services.md#layer-frame-history)
+- [A frame read as shown before its own present was handed on](../../../docs/reference/services.md#a-frame-read-as-shown-before-its-own-present-was-handed-on): not yet checked on a device that the game still passes the logo movie (A/B against `DM_VI_FRAME_TICKET=0`)
 - [The offline pages of a sparse base game stop the build as a damaged NSP](../../../docs/reference/packing.md#the-offline-pages-of-a-sparse-base-game-stop-the-build-as-a-damaged-nsp)
 - [The survey's build ID lookup stops on the base game alone with a hash error](../../../docs/reference/packing.md#the-surveys-build-id-lookup-stops-on-the-base-game-alone-with-a-hash-error)
 - [A shader build leaves a file per shader output while it runs or after a stop](../../../docs/reference/packing.md#a-shader-build-leaves-a-file-per-shader-output-while-it-runs-or-after-a-stop): measured here, its 61,655 library files the same under the new chain
@@ -43,5 +45,8 @@ No host or rewriter rule is specific to this game.
 ## Open
 
 - iPhone: no IPA built; the guest block needs measuring for a phone ([What it needs](#what-it-needs)).
-- The prewarm list (`pso_manifest.tsv`) is empty.
+- The prewarm list (`pso_manifest.tsv`) was empty until upstream's rows (below).
+- **Upstream's seed rows (2026-11-27, second check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 772 rows (433 `S`, 303 `R`, 36 `C`) of upstream NXNative's list at `1a54371cf` (rows from before the last check; inbox captures and recordings from upstream's players); NX 18 had no rows for this game, so they are the whole list, 772 rows. Every row checks clean against this shader map. Not recorded on NX 18's devices; a first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 2 rows (0 `S`, 2 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 774 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
+- **Upstream's seed rows (2026-11-29, fourth check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 93 rows (0 `S`, 91 `R`, 2 `C`) upstream NXNative's seed import `68e2c10c3` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 867 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.
 - Only the start of the first level was played: later levels, couch co-op (more controllers), saves across boots and the other languages are untested.

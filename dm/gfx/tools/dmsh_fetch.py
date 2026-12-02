@@ -3,11 +3,15 @@
 # Built offline, as the entry point main0_f of the shader's own compile (fold); at runtime only function-constant specialization is done (no source compilation).
 # Usage: fold(msl, bindings, om_only_ok=False) → (the source with main0_f, metadata) or (None, reason)
 # Function constant numbering: FX_i (which color index the i-th rewritable sample reads, -1 = sample as usual) = i; FB_k (enable color input k) = 32 + k;
-#               OM_j_k (the j-th output writes to attachment k) = 64 + 8 j + k
+#               OM_j_k (the j-th output writes to attachment k) = 64 + 8 j + k, for up to 8 outputs (64-127: no other function constant of the compile is below 200)
 # Rewritable samples: .sample(sampler, select(_N, float2(0.0), isnan(_N))) on a 2D float texture, where _N = float2(in.m_X.x, in.m_X.y) (interpolated output unchanged),
 # or _N = float2(in.m_X.x / in.m_X.w, in.m_X.y / in.m_X.w) (projective: 'proj', the screen position deferred decals sample their G-buffer at; screen_varyings gives the vertex side),
+# or _N = float2(fma(in.m_X.x / in.m_X.w, 0.5, 0.5), fma(in.m_X.y / in.m_X.w, -0.5, 0.5)) (the clip position's NDC turned into a screen UV by the pixel shader itself: 'proj' and 'ndc',
+# Xenoblade Chronicles 3's G-buffer decals and lights; screen_positions gives the vertex side, an output that is gl_Position itself; S2Arm 4804ac50),
 # or _N = float2(gl_FragCoord.x [/ render scale] * U, gl_FragCoord.y [/ render scale] * V) with U, V uniform components ('frag_pos': their [slot, vector, component]; Splatoon Raiders'
-# ink stamps read their map at gl_FragCoord / 6400);
+# ink stamps read their map at gl_FragCoord / 6400),
+# or any other _N derived from the screen position (_screen_uv_vars) or, for a shader bf_want.tsv lists, any _N ('tiled', upstream NXNative c52ab2d0f): read from the tile only after the
+# game's ORDER_FRAGMENTS_TILED barrier, by whose contract a fragment reads earlier results only at its own pixel (nvn_mtl.m fb_tile_plan);
 # whether the texel is really fetched at this pixel is proven at runtime (correspondence between vertex uv and position, a screen varying with the viewport over the whole target,
 # or U and V = 1 / the target's size; texture size = target size); if it cannot be proven, the original version is used
 import collections
@@ -42,41 +46,15 @@ def _proj(msl, var, comp, locn):
     m = re.search(r'float %s = (_\d+) / (_\d+);' % re.escape(var), msl)
     return src(m.group(1), comp) if m and src(m.group(1), comp) == src(m.group(2), 'w') else None
 
+def _ndc(msl, var, comp, locn):
+    """var = fma(P, 0.5, 0.5) (comp x) or fma(P, -0.5, 0.5) (comp y), P a projective component (_proj) of in.m_X, var assigned once → m_X, or None (S2Arm 4804ac50: Xenoblade
+    Chronicles 3's G-buffer decals and lights turn the clip position's NDC into their screen UV themselves)"""
+    if not _once(msl, var): return None
+    m = re.search(r'float %s = fma\((_\d+), %s, 0\.5\);' % (re.escape(var), r'0\.5' if comp == 'x' else r'\(?-0\.5\)?'), msl)
+    return _proj(msl, m.group(1), comp, locn) if m else None
+
 _UNI = re.compile(r'\(\*spvDescriptorSet0\.fp_c(\d+)\)\._m0\[(\d+)\]\.([xyzw])')
 
-# A read of a game uniform slot at a computed offset, as the translator bounds it (TranslationFlags.MetalUniformBounds, GitHub issue #1860): the word when the slot's bound size
-# (the size table, bank DMSH_CBSIZE_BANK) holds its index, else 0, and out of bounds the read's index is row 0, so it stays inside the binding
-# (bool _5 = word < size; _5 ? c[_5 ? _3 : 0][_4] : 0.0). Reads at fixed offsets are not bounded in the shader: the host gives a binding shorter than they reach zeros up to there
-# (the reflection's "fixed", nvn_mtl.m ub_padded; GitHub issue #2066).
-# The translator's bounded read is a load and a choice (OpLoad, then OpSelect: the word is read wherever the size says, and only its value is chosen), but spirv-cross writes OpSelect
-# on a scalar as a conditional expression and forwards the load into it, cond ? read : 0, which reads only when the condition holds: Metal's compiler makes a branch, a load inside it
-# and a phi of every bounded read (seen in its LLVM IR at -O1 and -O2), where select(0, read, cond) is one load and a select. select_guards writes every bounded read as that select,
-# the translator's own meaning.
-# The branches are also what an M1's compiler gets wrong (GitHub PR #2127, macOS 26 on an M1 Pro, when reads at fixed offsets were bounded so too): OCTOPATH TRAVELER's tree material
-# (pixel shader 040208cd98c2ac2f) wrote a wrong volumetric lightmap word to G-buffer target 5 whenever a tree dither-faded, with every guard true; the lighting made NaN of it and
-# depth of field spread that into blue, green and white blocks. Which compiler step fails is not known (the same source was right at -O0, without the guards and with select; not
-# seen on newer Macs or an iPhone).
-# A bounded read select_guards cannot write as a select is an error (ValueError), so a change in what spirv-cross writes cannot bring the branches back unseen
-_GSIZE = r'\(\(\*spvDescriptorSet0\.[a-z]+_c%d\)\._m0\[\d\]\.[xyzw] >> 2u\)' % abi.CBSIZE_BANK   # a slot's size in words
-_GZERO = r'0(?:\.0|u)?'
-def _gchoice(cond, read):   # cond ? read : 0 as spirv-cross writes it, in parentheses (those after a name or > are a call's) or not as the expression around it needs
-    return re.compile('|'.join(form % (n, cond, n, read % n, n, _GZERO) for n, form in
-                               ((1, r'(?<![\w>])\((?P<q%d>%s) \? (?P<r%d>%s) : (?P<z%d>%s)\)'), (2, r'(?P<q%d>%s) \? (?P<r%d>%s) : (?P<z%d>%s)(?![\w.])'))))
-_GBOOL = re.compile(r'\bbool (_\d+) = [^;\n]* < %s;' % _GSIZE)   # the condition, a value of its own: the read's index and its choice both use it
-_GROW = _gchoice(r'_\d+', r'\(\*spvDescriptorSet0\.[a-z]+_c\d+\)\._m0\[(?P<i%s>_\d+) \? [^\]\n]+ : 0\](?:\[[^\]\n]+\]|\.[xyzw])')
-_GLEFT = re.compile(r'%s\) \?' % _GSIZE)
-
-def select_guards(msl):
-    if 'spvDescriptorSet0' not in msl: return msl
-    bools = set(_GBOOL.findall(msl))
-    def select(m):
-        n = '1' if m.group('q1') else '2'; c = m.group('q' + n)
-        if c not in bools or m.group('i' + n) != c: return m.group(0)
-        return 'select(%s, %s, %s)' % (m.group('z' + n), m.group('r' + n), c)
-    if bools: msl = _GROW.sub(select, msl)
-    left = _GLEFT.search(msl) or next((m for m in re.finditer(r'(?<!\[)\b(_\d+) \?', msl) if m.group(1) in bools), None)
-    if left: raise ValueError('a bounded uniform read is not written as a select: ' + msl[msl.rfind('\n', 0, left.start()) + 1:left.end() + 100].split('\n')[0].strip()[:160])
-    return msl
 _SCALE = '(*spvDescriptorSet0.support_buffer)._m5[0].x'   # the support buffer's render scale (Ryujinx's layout), which the host fills with 1 (nvn_mtl.m support buffer)
 
 def _frag_pos(msl, var, comp):
@@ -95,6 +73,62 @@ def _frag_pos(msl, var, comp):
         k = _UNI.fullmatch(u)
         if k and int(k.group(1)) >= 3 and re.fullmatch(r'_\d+', a) and pixel(a): return [int(k.group(1)) - 3, int(k.group(2)), 'xyzw'.index(k.group(3))]
     return None
+
+# ---- Screen-derived coordinates ('tiled' samples, upstream NXNative c52ab2d0f) ----
+
+_DECL_OR_ASSIGN = re.compile(r'^(?:(?:float[234]?|half[234]?|int[234]?|uint[234]?)\s+)?(_\d+)\s*=\s*(.+);$')
+_FLOAT2 = re.compile(r'^float2\(\s*(_\d+)\s*,\s*(_\d+)\s*\)$')
+_DIV_DEN = re.compile(r'/\s*(_\d+|in\.m_\d+\.w)\b')
+_FCOORD = re.compile(r'\bgl_FragCoord\.([xyzw]+)\b')
+_VAR_REF = re.compile(r'\b_\d+\b')
+_TEX_READ = re.compile(r'\.(?:sample|sample_compare|read|gather|gather_compare)\(')
+
+def _screen_uv_vars(text):
+    """The variables of main0's body (text, from its own '{') whose 2D value comes from the screen position: from both gl_FragCoord.x and gl_FragCoord.y, or both components
+    divided by an interpolated output's .w (through emulated round-toward-zero products, FTZ flushes, fma, clamps, uniform scales or offsets). One forward pass over the statements;
+    bool declarations are skipped, so a screen-space dither or branch test does not mark a mesh UV, and a coordinate a texture read's value moves is not one (NX 18).
+    Xenoblade Chronicles: Definitive Edition's decals project their screen position through emulated round-toward-zero products, which _proj cannot follow. Upstream NXNative
+    c52ab2d0f"""
+    if 'gl_FragCoord.' not in text and '/' not in text: return set()
+    # depth: text starts with the body's own '{'; taint bits: 1 gl_FragCoord.x, 2 gl_FragCoord.y, 4 over a varying's .w, 8 a 2D screen coordinate, 16 moved by a texture read's value
+    var_w, taint, depth = set(), {}, -1
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s: continue
+        if s == '{': depth += 1; continue
+        if s == '}': depth -= 1; continue
+        if s.startswith('bool '): continue
+        m = _DECL_OR_ASSIGN.match(s)
+        if not m: continue
+        lhs, rhs = m.group(1), m.group(2)
+        refs = _VAR_REF.findall(rhs)
+        if re.fullmatch(r'in\.m_\d+\.w', rhs): var_w.add(lhs)
+        elif var_w and any(v in var_w for v in refs) and not any(op in rhs for op in ('*', '+', '-', '/', 'sqrt', 'rsqrt')): var_w.add(lhs)
+        elif depth == 0: var_w.discard(lhs)
+        t = 0
+        f2 = _FLOAT2.match(rhs)
+        if f2:
+            ta, tb = taint.get(f2.group(1), 0), taint.get(f2.group(2), 0)
+            if (ta & 3) and (tb & 3) and ((ta | tb) & 3) == 3: t |= 8
+            if (ta & 4) and (tb & 4): t |= 8
+            t |= (ta | tb) & 16
+        else:
+            for fm in _FCOORD.finditer(rhs):
+                sw = fm.group(1)
+                if 'x' in sw and 'y' in sw: t |= 8
+                elif 'x' in sw: t |= 1
+                elif 'y' in sw: t |= 2
+            for dm in _DIV_DEN.finditer(rhs):
+                den = dm.group(1)
+                if den in var_w or den.endswith('.w'): t |= 4
+            # A texture read's value is data, not a coordinate (16): a coordinate it moves is no longer known to be the pixel's (NX 18: a refraction offset read from a normal map at
+            # the pixel moves the target's read off it, OffsetSample; upstream's pass takes it as screen-derived)
+            if _TEX_READ.search(rhs): t |= 16
+            else:
+                for v in refs: t |= taint.get(v, 0)
+        if t: taint[lhs] = (taint.get(lhs, 0) | t) if depth else t
+        elif depth == 0: taint.pop(lhs, None)
+    return {k for k, v in taint.items() if v & 8 and not v & 16}
 
 # ---- Screen varyings (vertex side of a projective sample) ----
 # Interpolated output locn K is the clip → screen varying when, in every vertex entry point (main0, main0_z, ...), its .x = (P.x + P.w) / 2, .y = (P.w − P.y) / 2 and .w = P.w,
@@ -158,8 +192,11 @@ def _lin(expr, env):
     except (ValueError, ZeroDivisionError):
         return None
 
-def _entry_screen(body, locn):
-    """The locns (out struct members → K) that are screen varyings in one entry point's body (the text between its braces)"""
+SCREEN = {'x': {'Px': 0.5, 'Pw': 0.5}, 'y': {'Py': -0.5, 'Pw': 0.5}, 'w': {'Pw': 1.0}}   # the clip → screen varying
+POSITION = {'x': {'Px': 1.0}, 'y': {'Py': 1.0}, 'w': {'Pw': 1.0}}                        # gl_Position itself
+
+def _entry_screen(body, locn, want=SCREEN):
+    """The locns (out struct members → K) whose .x, .y, .w are the linear forms want of the final position in one entry point's body (the text between its braces)"""
     if len(re.findall(r'\breturn\b', body)) != 1 or not re.search(r'\n    return out;\n$', body + '\n'): return set()
     depth, stmts = 0, []   # (depth, text) of each statement line
     lines = [ln.strip() for ln in body.split('\n')]
@@ -198,7 +235,6 @@ def _entry_screen(body, locn):
             if not d or d[0] >= at or nassign[name] != 1: return None
             memo[name] = None; memo[name] = _lin(d[2], env_at(d[0])); return memo[name]
         return env
-    want = {'x': {'Px': 0.5, 'Pw': 0.5}, 'y': {'Py': -0.5, 'Pw': 0.5}, 'w': {'Pw': 1.0}}
     got = set()
     for mem, k in locn.items():
         ok = True
@@ -208,15 +244,20 @@ def _entry_screen(body, locn):
         if ok: got.add(k)
     return got
 
-def screen_varyings(msl):
+def screen_varyings(msl, want=SCREEN):
     """The interpolated outputs (locn numbers, sorted) of a vertex shader that are its clip → screen varying in every entry point that returns the output struct"""
     ost = re.search(r'struct main0_out\s*\{(.*?)\};', msl, re.S)
     locn = {m.group(1): int(m.group(2)) for m in re.finditer(r'float4 (m_\d+) \[\[user\(locn(\d+)\)\]\]', ost.group(1) if ost else '')}
     entries = list(re.finditer(r'\nvertex main0_out \w+\(.*?\)\n\{\n(.*?)\n\}\n', msl, re.S))
     if not locn or not entries: return []
     got = set(locn.values())
-    for e in entries: got &= _entry_screen(e.group(1), locn)
+    for e in entries: got &= _entry_screen(e.group(1), locn, want)
     return sorted(got)
+
+def screen_positions(msl):
+    """The interpolated outputs (locn numbers, sorted) of a vertex shader that are gl_Position itself (.x, .y, .w) in every entry point that returns the output struct: the vertex side of
+    an 'ndc' sample, whose pixel shader turns it into the screen UV (S2Arm 4804ac50)"""
+    return screen_varyings(msl, POSITION)
 
 def fold(msl, bindings, om_only_ok=False):
     """The readable-tile version main0_f added to msl (a pixel shader's source, or the compile unit dmsh_side.unit made of it), to be cut from the one compile of the shader's other entry
@@ -237,33 +278,52 @@ def fold(msl, bindings, om_only_ok=False):
     # A sample the border colour correction wrapped (dmsh_rewrite.py border_emu) is taken whole: a tile read replaces the corrected sample, never feeds the correction
     pat = re.compile(r'(dm_bs\()?spvDescriptorSet0\.(\w+)\.sample\(spvDescriptorSet0\.(\w+)Smplr, select\((_\d+), float2\(0\.0\), isnan\(\4\)\)\)'
                      r'(?(1), spvDescriptorSet0\.%s, \d+u, spvDescriptorSet0\.\2, spvDescriptorSet0\.\3Smplr%s, select\(\4, float2\(0\.0\), isnan\(\4\)\)\))' % (abi.BORDER_MEMBER, abi.BORDER_TWIN))
-    calls, out_parts, pos = [], [], 0
+    screen_uv = _screen_uv_vars(text)
+    # (match, texture slot, call, priority, what samples of the slot share one call): priority 0 (projective, NDC, pixel-position, tiled) takes the 32 calls before 1 (a plain
+    # interpolated output), so a G-buffer read is not left out behind 32 mesh textures (upstream NXNative c52ab2d0f)
+    raw = []
     for m in pat.finditer(text):
         member, var = m.group(2), m.group(4)
         if member not in tex or member != m.group(3) or member not in reg: continue
         d = re.search(r'float2 %s = float2\((_\d+), (_\d+)\);' % var, text)
         a = d and re.search(r'float %s = in\.(m_\d+)\.x;' % d.group(1), text); b = d and re.search(r'float %s = in\.(m_\d+)\.y;' % d.group(2), text)
-        if a and b and a.group(1) == b.group(1) and a.group(1) in locn: how = {'varying_locn': locn[a.group(1)]}
+        if a and b and a.group(1) == b.group(1) and a.group(1) in locn: how, prio, sk = {'varying_locn': locn[a.group(1)]}, 1, ('uv', locn[a.group(1)])
         else:
             pa, pb = (_proj(text, d.group(1), 'x', locn), _proj(text, d.group(2), 'y', locn)) if d else (None, None)
             fx, fy = (_frag_pos(text, d.group(1), 'x'), _frag_pos(text, d.group(2), 'y')) if d else (None, None)
-            if pa and pa == pb: how = {'varying_locn': locn[pa], 'proj': 1}
-            elif fx and fy: how = {'frag_pos': [fx, fy]}
+            na, nb = (_ndc(text, d.group(1), 'x', locn), _ndc(text, d.group(2), 'y', locn)) if d and not (pa and pa == pb) else (None, None)
+            if pa and pa == pb: how, prio, sk = {'varying_locn': locn[pa], 'proj': 1}, 0, ('proj', locn[pa])
+            elif na and na == nb: how, prio, sk = {'varying_locn': locn[na], 'proj': 1, 'ndc': 1}, 0, ('ndc', locn[na])
+            elif fx and fy: how, prio, sk = {'frag_pos': [fx, fy]}, 0, ('fpos', tuple(map(tuple, (fx, fy))))
+            # A screen-derived coordinate no proof above follows, or any sample of a shader bf_want.tsv lists: read from the tile only after ORDER_FRAGMENTS_TILED (fb_tile_plan)
+            elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 0, ('tiled',)
             else: continue
-        i = len(calls)
-        if i >= 32: break
+        raw.append((m, reg[member], how, prio, sk))
+    calls, slot_fc = [], {}   # every sample of one slot and kind shares its call (one function constant)
+    for p in (0, 1):
+        for _, r, how, prio, sk in raw:
+            if prio != p or (r, sk) in slot_fc or len(calls) >= 32: continue
+            slot_fc[(r, sk)] = len(calls); calls.append({'fc': len(calls), 'tex_reg': r, **how})
+    out_parts, pos, sites = [], 0, collections.Counter()
+    for m, r, _, _, sk in raw:
+        i = slot_fc.get((r, sk))
+        if i is None: continue
         sel = ''.join(f'fx{i} == {k} ? fb{k} : ' for k in range(NFB))
-        out_parts.append(text[pos:m.start()]); out_parts.append(f'({sel}{m.group(0)})'); pos = m.end()
-        calls.append({'fc': i, 'tex_reg': reg[member], **how})
+        out_parts.append(text[pos:m.start()]); out_parts.append(f'({sel}{m.group(0)})'); pos = m.end(); sites[r] += 1
     if not calls and not om_only_ok:
         return None, 'no rewritable sample'
     # Mixed-use slots: the same texture also has other (non-rewritable) uses - at runtime this texture must not be switched to tile reads (the rewritten reads and the unrewritten ones would not see the same data)
-    conv = collections.Counter(c['tex_reg'] for c in calls)
+    conv = sites
     mixed = sorted({reg[mb] for mb in reg if mb in tex and text.count(f'spvDescriptorSet0.{mb}.') > conv[reg[mb]]})
     om = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
     if not om: return None, 'no output struct'
     outs = [(t, n, int(c)) for t, n, c in re.findall(r'(\w+) (m_\d+) \[\[color\((\d+)\)\]\];', om.group(1))]
-    if not outs or len(outs) > 4 or re.sub(r'\w+ m_\d+ \[\[color\(\d+\)\]\];', '', om.group(1)).strip(): return None, 'the output struct is not plain color outputs (or has more than 4)'
+    # up to 8 outputs (S2Arm 69f75818: Xenoblade Chronicles 3's G-buffer decals and lights write 5 and 6), OM_j_k 64-127
+    if not outs or len(outs) > 8 or re.sub(r'\w+ m_\d+ \[\[color\(\d+\)\]\];', '', om.group(1)).strip(): return None, 'the output struct is not plain color outputs (or has more than 8)'
+    # Past 4 outputs only with a sample the host can prove reads this pixel (projective, NDC or pixel-position), a screen-derived one ('tiled', read after a tiled barrier), or a
+    # profile's bf_want row: a version with only samples at a plain interpolated output is seldom drawn, and Xenoblade Chronicles 3 would have built 14,707 of them (about 22 KB each,
+    # Mac and iPhone)
+    if len(outs) > 4 and not om_only_ok and not any(c.get('proj') or c.get('frag_pos') or c.get('tiled') for c in calls): return None, 'more than 4 outputs and no sample a tile read can prove'
     rest = src[end:]
     if calls:   # the body's new parameters, and every call of it (the definition comes first) passing what turns the tile read off
         params = [f'int fx{i}' for i in range(len(calls))] + [f'float4 fb{k}' for k in range(NFB)]

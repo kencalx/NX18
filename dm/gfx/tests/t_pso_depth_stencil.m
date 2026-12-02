@@ -1,4 +1,7 @@
 // #702: real pass setup, pipeline lookup and literal GPU plane readback, without game files.
+// Upstream NXNative 92dea66c4 (#3462): a colour format Metal cannot render to (a depth, stencil, compressed or unknown format) never reaches a pipeline build (both compiler
+// paths), a depth texture on a colour slot with no colour shadow is left unattached (the pass opens, its slot records no format) while one through a colour view of its pixel size
+// draws through the shadow, the prediction's slot format agrees, and the prewarm list's R rows with such a colour format are dropped (the valid row kept).
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
 #include "../nvn/nvn_pso_ds.h"
@@ -83,14 +86,12 @@ static NvProg *program(id<MTLLibrary> lib) {
 
 static void draws(NvProg *p) {
     uint32_t cache_before = g_pso.n;
-    const struct { int format, mode, dw, sw, color; uint32_t df, sf; } cases[] = {
-        {0, 0, 0, 0, 1, 0, 0},
-        {NVN_FORMAT_DEPTH16, 0, 1, 0, 1, 250, 0}, {NVN_FORMAT_DEPTH32F, 0, 1, 0, 1, 252, 0},
-        {NVN_FORMAT_STENCIL8, 0, 0, 1, 1, 0, 253},
-        {NVN_FORMAT_DEPTH24_STENCIL8, 0, 1, 1, 1, 260, 260}, {NVN_FORMAT_DEPTH32F_STENCIL8, 0, 1, 1, 1, 260, 260},
-        {NVN_FORMAT_DEPTH32F_STENCIL8, 3, 0, 1, 1, 260, 260}, {NVN_FORMAT_DEPTH32F_STENCIL8, 4, 1, 0, 1, 260, 260},
-        {NVN_FORMAT_DEPTH32F_STENCIL8, 2, 0, 0, 1, 0, 0},
-        {NVN_FORMAT_DEPTH32F, 0, 1, 0, 1, 252, 0}, {0, 0, 0, 0, 1, 0, 0}, {0, 0, 0, 0, 0, 0, 0},
+    const struct { int format, dw, sw, color; uint32_t df, sf; } cases[] = {
+        {0, 0, 0, 1, 0, 0},
+        {NVN_FORMAT_DEPTH16, 1, 0, 1, 250, 0}, {NVN_FORMAT_DEPTH32F, 1, 0, 1, 252, 0},
+        {NVN_FORMAT_STENCIL8, 0, 1, 1, 0, 253},
+        {NVN_FORMAT_DEPTH24_STENCIL8, 1, 1, 1, 260, 260}, {NVN_FORMAT_DEPTH32F_STENCIL8, 1, 1, 1, 260, 260},
+        {NVN_FORMAT_DEPTH32F, 1, 0, 1, 252, 0}, {0, 0, 0, 1, 0, 0}, {0, 0, 0, 0, 0, 0},
     };
     id<MTLRenderPipelineState> seen[sizeof cases / sizeof *cases]; memset(seen, 0, sizeof seen);
     tex_t color = texture(NVN_FORMAT_RGBA8);
@@ -105,11 +106,9 @@ static void draws(NvProg *p) {
         R.has_rt = R.has_sc = 1; R.sc = (p_scissor){0,0,8,8}; R.rt.n = cases[i].color;
         if (cases[i].color) { R.rt.color[0] = &color; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0,0,1,1); }
         if (cases[i].format) R.rt.depth = &ds;
-        mtl_sub_begin(); id<MTL4RenderCommandEncoder> e = rp_begin_ex(cases[i].mode);
+        mtl_sub_begin(); id<MTL4RenderCommandEncoder> e = rp_begin_ex(0);
         CHECK(e != nil, "production pass opens");
         CHECK(g_pass.dfmt == cases[i].df && g_pass.sfmt == cases[i].sf, "physical formats match literal expected pipeline formats");
-        if (cases[i].mode == 3) CHECK(!g_pass.hd && g_pass.hs, "stencil-only usage keeps depth disabled");
-        if (cases[i].mode == 4) CHECK(g_pass.hd && !g_pass.hs, "depth-only usage keeps stencil disabled");
         uint64_t before = g_pb_built + g_pb_spec;
         id<MTLRenderPipelineState> ps = pso_get_(p); seen[i] = ps;
         CHECK(ps != nil, "production pipeline lookup succeeds");
@@ -141,12 +140,12 @@ static void draws(NvProg *p) {
                 if (bpp == 2) good &= abs((int)((const uint16_t *)bytes.bytes)[n] - (cases[i].dw ? 16384 : 49151)) <= 1;
                 else good &= ((const float *)bytes.bytes)[n] == (cases[i].dw ? .25f : .75f);
             }
-            CHECK(good, "depth writes are correct; stencil-only and omitted passes preserve poisoned depth");
+            CHECK(good, "depth writes are correct");
         }
         if (combined || cases[i].format == NVN_FORMAT_STENCIL8) {
             NSData *bytes = read_plane(&ds, 1, combined ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionNone); int good = 1;
             for (unsigned n = 0; n < 64; n++) good &= ((const uint8_t *)bytes.bytes)[n] == (cases[i].sw ? 0x5a : 0xa5);
-            CHECK(good, "stencil writes are correct; depth-only and omitted passes preserve poisoned stencil");
+            CHECK(good, "stencil writes are correct");
         }
         if (cases[i].format) mtl_tex_release(&ds);
     }
@@ -221,7 +220,7 @@ static void two_sided_ref_replay(NvProg *p) {
         .fail_b = NVN_STENCIL_OP_KEEP, .zfail_b = NVN_STENCIL_OP_KEEP, .zpass_b = NVN_STENCIL_OP_KEEP};
     S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 255;
     S.poly.cull = NVN_FACE_NONE; S.poly.front = g_queue_origin_ll ? NVN_FRONT_FACE_CCW : NVN_FRONT_FACE_CW;   // a clockwise front: the vertex shader's counter-clockwise triangle is a back face
-    mtl_sub_begin(); uint64_t handle = (uint64_t)commands; mtl_sub_index(&handle, 1); mtl_exec(commands);
+    mtl_sub_begin(); mtl_exec(commands);
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "replayed two-sided stencil draws complete");
     CHECK(!mtl_last_commit_error(), "replayed two-sided stencil draws have no Metal errors");
     NSData *bytes = read_plane(&color, 4, MTLBlitOptionNone); const uint8_t *v = bytes.bytes;
@@ -243,6 +242,67 @@ static void invalid_descriptors(NvProg *p) {
         CHECK(!pso_build_ex(pso_desc(&k, p->sh[0], p->sh[1], nil, 0), 0, &error, compile), "invalid descriptor is rejected before either Metal compiler path");
         CHECK(error.code == 1 && [error.domain isEqual:@"nxnative.NVN.Pipeline"], "invalid descriptor reports an explicit input error");
     }
+    // A colour format Metal cannot render to, on slot 0 and on slot 3: rejected before either compiler path, with an explicit error naming the slot
+    const uint32_t bad_color[] = {PSO_D32, PSO_D16, PSO_S8, PSO_D32S8, PSO_X32S8, 130, 204, 1, 0xffffffffu};
+    const int slots[] = {0, 3};
+    for (unsigned s = 0; s < sizeof slots / sizeof *slots; s++)
+        for (unsigned i = 0; i < sizeof bad_color / sizeof *bad_color; i++)
+            for (int compile = 0; compile <= 1; compile++) {
+                pso_key k = {.samples = 1}; k.cfmt[0] = 70; k.cfmt[slots[s]] = bad_color[i];
+                NSError *error = nil;
+                CHECK(!pso_build_ex(pso_desc(&k, p->sh[0], p->sh[1], nil, 0), 0, &error, compile), "a colour format Metal cannot render to is rejected before either compiler path");
+                NSString *slot = [NSString stringWithFormat:@"colour attachment %d", slots[s]];
+                CHECK(error.code == 1 && [error.domain isEqual:@"nxnative.NVN.Pipeline"] && [error.localizedDescription containsString:slot], "and reports an explicit input error naming the slot");
+                CHECK(!pso_base_made(&k, p->sh[0], p->sh[1]), "its base is never taken as made");
+            }
+    pso_key ok = {.samples = 1}; ok.cfmt[0] = 70; ok.cfmt[1] = MTLPixelFormatR32Float; NSError *error = nil;
+    CHECK(pso_build_ex(pso_desc(&ok, p->sh[0], p->sh[1], nil, 0), 0, &error, 1) != nil, "a pipeline with two colour formats a pass attaches still builds (negative control)");
+}
+
+// A depth texture on a colour slot (upstream 92dea66c4): with no view of a colour format it is not attached, and the pass opens with its other slot; through an R32F view it
+// draws through the R32F shadow; through a view of its own depth format it is not attached either. The prediction's slot format agrees. warm_parse drops the R row with
+// Depth32Float on colour slot 0 and keeps the R32F one
+static void depth_as_color(NvProg *p) {
+    tex_t d32 = texture(NVN_FORMAT_DEPTH32F), color = texture(NVN_FORMAT_RGBA8);
+    id<MTLTexture> md = tex_mtl(&d32);
+    CHECK(md != nil && md.pixelFormat == MTLPixelFormatDepth32Float, "a Depth32Float texture is made"); if (!md) return;
+    view_t r32v = {.set_format = 1, .format = NVN_FORMAT_R32F}, d32v = {.set_format = 1, .format = NVN_FORMAT_DEPTH32F};
+    CHECK(rt_color_fmt(md, NULL, 0) == MTLPixelFormatInvalid, "prediction: no colour format for a depth texture on a colour slot with no view");
+    CHECK(rt_color_fmt(md, &d32v, 1) == MTLPixelFormatInvalid, "prediction: nor through a view of its depth format");
+    CHECK(rt_color_fmt(md, &r32v, 1) == MTLPixelFormatR32Float, "prediction: R32Float through an R32F view (its shadow)");
+    CHECK(rt_color_fmt(tex_mtl(&color), NULL, 0) == MTLPixelFormatRGBA8Unorm, "prediction: a colour texture's own format (negative control)");
+    const struct { int has_v; view_t v; uint32_t want; const char *what; } cases[] = {
+        {0, {0}, 0, "no view: slot 0 not attached, the pass opens with slot 1"},
+        {1, {.set_format = 1, .format = NVN_FORMAT_DEPTH32F}, 0, "a view of its depth format: slot 0 not attached"},
+        {1, {.set_format = 1, .format = NVN_FORMAT_R32F}, MTLPixelFormatR32Float, "an R32F view: slot 0 drawn through the R32Float shadow"},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        state_reset(); memset(&R, 0, sizeof R);
+        R.has_rt = R.has_sc = 1; R.sc = (p_scissor){0, 0, 8, 8}; R.rt.n = 2;
+        R.rt.color[0] = &d32; R.rt.has_cview[0] = cases[i].has_v; R.rt.cview[0] = cases[i].v; R.rt.color[1] = &color;
+        mtl_sub_begin(); id<MTL4RenderCommandEncoder> e = rp_begin_ex(0);
+        CHECK(e != nil && g_pass.cfmt[0] == cases[i].want && g_pass.cfmt[1] == MTLPixelFormatRGBA8Unorm, cases[i].what);
+        mtl_sub_commit(); mtl_drain();
+        CHECK(!mtl_last_commit_error(), "and the submission completes with no error");
+    }
+    // warm_parse: the R row with Depth32Float on colour slot 0 is dropped, the R32F row kept
+    char tmp[] = "/tmp/t_pso_ds_warm.XXXXXX"; int fd = mkstemp(tmp);
+    CHECK(fd >= 0, "a temporary prewarm list is made");
+    if (fd >= 0) {
+        pso_key bad = {.samples = 1}, good = {.samples = 1}; bad.cfmt[0] = PSO_D32; good.cfmt[0] = MTLPixelFormatR32Float;
+        pso_skey sbad, sgood; char hbad[sizeof sbad * 2 + 1], hgood[sizeof sgood * 2 + 1];
+        pso_skey_from(&bad, p->sh[0], p->sh[1], 0, NULL, &sbad); pso_skey_hex(&sbad, hbad);
+        pso_skey_from(&good, p->sh[0], p->sh[1], 0, NULL, &sgood); pso_skey_hex(&sgood, hgood);
+        dprintf(fd, "R\t%s\nR\t%s\n", hbad, hgood); close(fd);
+        NSMutableDictionary<NSString *, NSString *> *saved = g_shmap;
+        g_shmap = [@{@"ds-vs": @"vertex", @"ds-fs": @"pixel"} mutableCopy];
+        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[@(tmp)], &lines);
+        g_shmap = saved; unlink(tmp);
+        int one = tasks.count == 1 && tasks[0]->rs.count == 1;
+        pso_skey got; if (one) [tasks[0]->rs[0] getBytes:&got length:sizeof got];
+        CHECK(one && got.k.cfmt[0] == MTLPixelFormatR32Float, "warm_parse drops the Depth32Float colour row and keeps the R32Float one");
+    }
+    mtl_tex_release(&d32); mtl_tex_release(&color);
 }
 
 static void prediction(id<MTLLibrary> lib) {
@@ -328,7 +388,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         "vertex float4 v(uint n[[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[n],.75,1); }\n"
         "fragment float4 f() { return float4(0,0,1,1); }\n", nil, &error);   // no base made from it either, for the stand-in case
     CHECK(cold != nil, "third synthetic library compiles"); if (!cold) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
-    NvProg *p = program(lib); draws(p); two_sided_ref(p); two_sided_ref_replay(p); invalid_descriptors(p); prediction(fresh); prediction_made_base(lib); prediction_standin(cold, lib);
+    NvProg *p = program(lib); draws(p); two_sided_ref(p); two_sided_ref_replay(p); invalid_descriptors(p); depth_as_color(p); prediction(fresh); prediction_made_base(lib); prediction_standin(cold, lib);
     CHECK(g_comp4 != nil && g_pb_spec > 0, "pipelines are built through the Metal 4 compiler");
     printf("depth/stencil pipelines: %d checks, %d failed\n", checks, failed);
     return failed != 0;

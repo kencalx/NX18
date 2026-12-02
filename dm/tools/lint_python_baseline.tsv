@@ -19,22 +19,18 @@ pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "byte
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	2	Argument of type "Unknown | int | None" cannot be assigned to parameter "offset" of type "int" in function "unpack_from" Type "Unknown | int | None" is not assignable to type "int" "None" is not assignable to "int"
 pyright	dm/gfx/tools/shader_split.py	reportAttributeAccessIssue	1	Cannot access attribute "get" for class "list[Any]" Attribute "get" is unknown
 pyright	dm/gfx/tools/shader_split.py	reportCallIssue	3	No overloads for "__getitem__" match the provided arguments
-pyright	dm/gfx/tools/shader_split.py	reportMissingImports	1	Import "backports" could not be resolved
 pyright	dm/gfx/tools/shader_split.py	reportOperatorIssue	1	Operator "<=" not supported for types "int" and "Any | tuple[Any, ...]" Operator "<=" not supported for types "int" and "tuple[Any, ...]"
-pyright	dm/gfx/tools/shader_split.py	reportOptionalIterable	5	Object of type "None" cannot be used as iterable value
+pyright	dm/gfx/tools/shader_split.py	reportOptionalIterable	4	Object of type "None" cannot be used as iterable value
 pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	1	"flush" is not a known attribute of "None"
 pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"read" is not a known attribute of "None"
 pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"write" is not a known attribute of "None"
 pyright	dm/gfx/tools/shader_split.py	reportOptionalSubscript	1	Object of type "None" is not subscriptable
 pyright	dm/gfx/tools/shader_split.py	reportSelfClsParameterName	5	Instance methods should take a "self" parameter
 pyright	dm/gfx/tools/smash_arc.py	reportMissingImports	1	Import "backports" could not be resolved
-pyright	dm/gfx/tools/uepak.py	reportArgumentType	9	Argument of type "tuple[Any, Any, *tuple[Any, ...]] | Any" cannot be assigned to parameter "stop" of type "SupportsIndex" in function "__new__" Type "tuple[Any, Any, *tuple[Any, ...]] | Any" is not assignable to type "SupportsIndex" "tuple[Any, Any, *tuple[Any, ...]]" is incompatible with protocol "SupportsIndex" "__index__" is not present
+pyright	dm/gfx/tools/uepak.py	reportArgumentType	6	Argument of type "tuple[Any, Any, *tuple[Any, ...]] | Any" cannot be assigned to parameter "stop" of type "SupportsIndex" in function "__new__" Type "tuple[Any, Any, *tuple[Any, ...]] | Any" is not assignable to type "SupportsIndex" "tuple[Any, Any, *tuple[Any, ...]]" is incompatible with protocol "SupportsIndex" "__index__" is not present
 pyright	dm/gfx/tools/uepak.py	reportGeneralTypeIssues	1	Index 0 is out of range for type tuple[()]
-pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "*" not supported for types "list[None]" and "tuple[Any, Any, *tuple[Any, ...]] | Any" Operator "*" not supported for types "list[None]" and "tuple[Any, Any, *tuple[Any, ...]]"
-pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "+" not supported for types "Unknown | tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[53]" Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[53]"
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[15]" Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[15]"
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "+=" not supported for types "Unknown | Any | int" and "Unknown | Any | tuple[Any, Any, *tuple[Any, ...]]" Operator "+" not supported for types "int" and "tuple[Any, Any, *tuple[Any, ...]]"
-pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "-=" not supported for types "Unknown | tuple[Any, Any, *tuple[Any, ...]] | Any" and "Unknown | tuple[Any, Any, *tuple[Any, ...]] | Any" Operator "-" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "tuple[Any, Any, *tuple[Any, ...]]"
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "<" not supported for types "tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[0]" Operator "<" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[0]"
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator ">>" not supported for types "tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[22]" Operator ">>" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[22]"
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator ">>" not supported for types "tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[23]" Operator ">>" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[23]"
@@ -126,9 +122,6 @@ pyright	dm/tools/tests/test_image_atomic_bounds.py	reportArgumentType	1	Argument
 pyright	dm/tools/tests/test_image_atomic_bounds.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
 pyright	dm/tools/tests/test_image_atomic_bounds.py	reportOptionalMemberAccess	1	"loader" is not a known attribute of "None"
 pyright	dm/tools/tests/test_image_atomic_bounds.py	reportOptionalSubscript	1	Object of type "None" is not subscriptable
-pyright	dm/tools/tests/test_launcher_settings.py	reportArgumentType	1	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
-pyright	dm/tools/tests/test_launcher_settings.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
-pyright	dm/tools/tests/test_launcher_settings.py	reportOptionalMemberAccess	1	"loader" is not a known attribute of "None"
 pyright	dm/tools/tests/test_nro_graphics.py	reportArgumentType	2	Argument of type "set[str]" cannot be assigned to parameter "nro_imports" of type "frozenset[Unknown]" in function "shader_sources" "set[str]" is not assignable to "frozenset[Unknown]"
 pyright	dm/tools/tests/test_nro_pack.py	reportArgumentType	1	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
 pyright	dm/tools/tests/test_nro_pack.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
@@ -164,9 +157,6 @@ pyright	dm/tools/tests/test_nsp_progress.py	reportOptionalMemberAccess	1	"loader
 pyright	dm/tools/tests/test_patches.py	reportArgumentType	3	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
 pyright	dm/tools/tests/test_patches.py	reportOptionalMemberAccess	3	"exec_module" is not a known attribute of "None"
 pyright	dm/tools/tests/test_patches.py	reportOptionalMemberAccess	3	"loader" is not a known attribute of "None"
-pyright	dm/tools/tests/test_pso_offline.py	reportArgumentType	1	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
-pyright	dm/tools/tests/test_pso_offline.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
-pyright	dm/tools/tests/test_pso_offline.py	reportOptionalMemberAccess	1	"loader" is not a known attribute of "None"
 pyright	dm/tools/tests/test_shader_regressions.py	reportArgumentType	2	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
 pyright	dm/tools/tests/test_shader_regressions.py	reportOptionalMemberAccess	2	"exec_module" is not a known attribute of "None"
 pyright	dm/tools/tests/test_shader_regressions.py	reportOptionalMemberAccess	2	"loader" is not a known attribute of "None"
@@ -177,7 +167,6 @@ pyright	scripts/bench.py	reportArgumentType	1	Argument of type "float" cannot be
 pyright	scripts/bench.py	reportCallIssue	1	No overloads for "round" match the provided arguments
 pyright	scripts/bench.py	reportOptionalMemberAccess	1	"group" is not a known attribute of "None"
 pyright	scripts/build_ipa_from_nsp.py	reportOptionalOperand	1	Operator "-" not supported for "None"
-ruff	dm/gfx/tools/shader_split.py	B006	1	Do not use mutable data structures for argument defaults
 ruff	dm/gfx/tools/shader_split.py	B023	1	Function definition does not bind loop variable `c`
 ruff	dm/gfx/tools/shader_split.py	B023	1	Function definition does not bind loop variable `order`
 ruff	dm/gfx/tools/shader_split.py	B023	1	Function definition does not bind loop variable `tab`
@@ -189,11 +178,6 @@ ruff	dm/gfx/tools/unityfs.py	B023	2	Function definition does not bind loop varia
 ruff	dm/tools/patch_nso.py	B023	1	Function definition does not bind loop variable `at`
 ruff	dm/tools/patch_nso.py	B023	2	Function definition does not bind loop variable `n`
 ruff	dm/tools/patch_nso.py	PIE808	1	Unnecessary `start` argument in `range`
-ruff	dm/tools/sdis.py	F841	1	Local variable `lo` is assigned to but never used
-ruff	dm/tools/tests/test_gpuprof.py	F401	1	`os` imported but unused
-ruff	dm/tools/tests/test_gpuprof.py	F401	1	`sys` imported but unused
 ruff	dm/tools/tests/test_image_atomic_bounds.py	B023	1	Function definition does not bind loop variable `dependencies`
-ruff	dm/tools/tests/test_nsp_nsz.py	F401	1	`sys` imported but unused
-ruff	dm/tools/tests/test_spin_waits.py	F401	1	`sys` imported but unused
 ruff	scripts/bench.py	B023	1	Function definition does not bind loop variable `ok`
 ruff	scripts/build_ipa_from_nsp.py	B020	1	Loop control variable `note` overrides iterable it iterates

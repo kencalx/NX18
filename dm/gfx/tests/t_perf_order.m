@@ -48,11 +48,16 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
 #define clock_gettime_nsec_np test_clock_gettime_nsec_np
 #define clock_gettime test_clock_gettime
 #define pthread_cond_timedwait test_pthread_cond_timedwait
+#define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #include "t_mtl4.h"
+#undef nvn_game_fps
 #undef pthread_cond_timedwait
 #undef clock_gettime
 #undef clock_gettime_nsec_np
+#define g_ft g_ft_hle
+#include "../nvn/hle_nvn.c"
+#undef g_ft
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -60,7 +65,7 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(s,c) do { int ok=!!(c); checks++; failed+=!ok; printf("%s: %s\n",s,ok?"PASS":"FAIL"); } while(0)
-typedef struct { uint8_t p[16384]; size_t n; } chain;
+typedef struct { uint8_t p[65536]; size_t n; } chain;
 static void emit(chain *c, unsigned op, const void *a, size_t n) {
     size_t sz=(8+n+7)&~7ull; if(c->n+sz>sizeof c->p) abort();
     op_hdr h={op,(uint32_t)sz}; memcpy(c->p+c->n,&h,8);
@@ -104,7 +109,10 @@ static void slices(id<MTLLibrary> lib) {
     tex_t t=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"red");
     chain c={0}; bind(&c,&pg,3);
-    for(int sl=0;sl<6;sl++) { rt(&c,&t,sl,NULL); triangle(&c); }
+    // Between some layers the compact uniform and vertex buffer binds the recorder writes (OP_BIND_UBO_SMALL, OP_BIND_VBUF1; Mario Kart World binds them between its per-layer
+    // draws): plain state, which must not end the look-ahead (sm_scan) any more than OP_BIND_UBO or OP_BIND_VBUF do
+    for(int sl=0;sl<6;sl++) { rt(&c,&t,sl,NULL); triangle(&c);
+        if(sl&1) { p_bind_ubo_small u={1,9,0,0}; emit(&c,OP_BIND_UBO_SMALL,&u,sizeof u); p_bind_vbuf1 v={15,0,0}; emit(&c,OP_BIND_VBUF1,&v,sizeof v); } }
     // Warm the demanded amplified pipeline before checking the actual merge.
     execute(&c);
     for(int i=0;i<g_sm_amp_n;i++) {
@@ -138,6 +146,353 @@ static void slices(id<MTLLibrary> lib) {
     CHECK("dynamic reflection splits merged pass",draw_samples_rt(p));
     g_exec_next=NULL; g_sm_plan.on=0;
 }
+// A draw into six layers of one level, a colour target per layer (fsp_plan): split into one draw per layer with one output each, every layer gets its own output.
+// Target i is layer 5 - i, so the layer each output goes to is the attachment's, not the output's number. A fragment that may discard keeps its targets and gives the same pixels
+static int faces_read(const tex_t *t) {   // layers holding anything but their output
+    id<MTLTexture> mt=tex_mtl(t);
+    id<MTLBuffer> out=[g_dev newBufferWithLength:6*256 options:MTLResourceStorageModeShared];
+    if(!out) return 0x3f;   // no buffer: every layer counts as wrong
+    T4 *cb=t4_begin(); id<MTL4ComputeCommandEncoder> e=t4_copy(cb); t4_use(cb,mt); t4_use(cb,out);
+    for(int sl=0;sl<6;sl++) [e copyFromTexture:mt sourceSlice:sl sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:out destinationOffset:sl*256 destinationBytesPerRow:32 destinationBytesPerImage:256];
+    t4_end(cb,e); t4_wait(cb);
+    int bad=0; const uint8_t *bytes=out.contents;
+    for(int sl=0;sl<6;sl++) { int k=5-sl; uint8_t want[4]={(uint8_t)(51*k),(uint8_t)(255-51*k),255,255};
+        for(int i=0;i<64;i++) if(memcmp(bytes+sl*256+4*i,want,4)) { bad|=1<<sl; break; } }
+    return bad;
+}
+static void faces(id<MTLLibrary> lib) {
+    tex_t t=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+    prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
+    p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
+    chain c={0}; bind(&c,&pg,3);
+    p_set_rt r={.n=6}; for(int i=0;i<6;i++) { r.color[i]=&t; r.has_cview[i]=1; r.cview[i]=(view_t){.set_layers=1,.min_layer=5-i,.nlayers=1}; }
+    emit(&c,OP_SET_RT,&r,sizeof r); triangle(&c);
+    execute(&c);   // asks for the six pipelines, built in the background: this draw keeps its targets
+    for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) { os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock); if(done) break; usleep(1000); }
+    CHECK("six outputs land in their six layers before the split",!faces_read(&t));
+    const char *sw=getenv("DM_NVN_FACE_SPLIT"); int on=!(sw && !strcmp(sw,"0"));   // 0: the same pixels with every draw kept whole
+    c.n-=8; uint64_t before=g_fsp_npass; execute(&c);
+    CHECK("a draw into six layers of one level is split",g_fsp_npass-before==(uint64_t)on);
+    CHECK("each layer holds its own output after the split",!faces_read(&t));
+    p->sh[1]->rf.may_discard=1; c.n-=8; before=g_fsp_npass; execute(&c);
+    CHECK("a fragment that may discard keeps its targets",g_fsp_npass==before);
+    CHECK("and gives the same layers",!faces_read(&t));
+}
+
+// Face-split draws of one level size into other textures or layers join the first one's pass (fsm_plan, DM_NVN_FACE_MERGE), passing over draws into another level: X level 0,
+// X level 1, then the halves of Y (layers 0-5 and 6-11) at levels 0 and 1, the order Mario Kart World's three cube chains come in. Two passes of three attachments instead of six,
+// and every layer of both levels holds its own output (the textures are cleared to zero first, so a draw that went nowhere shows)
+static tex_t texture_lv(int target, int format, int layers, int levels) { tex_t t=texture(target,format,layers); t.d.levels=levels; nvn_tex_layout(&t.d,&t.L); return t; }
+static int layers_read(const tex_t *t, int level, int base, const uint8_t *solid) {
+    id<MTLTexture> mt=tex_mtl(t); NSUInteger w=MAX(8u>>level,1u); NSUInteger img=w*w*4;
+    id<MTLBuffer> out=[g_dev newBufferWithLength:img*6 options:MTLResourceStorageModeShared]; if(!out) return 0x3f;
+    T4 *cb=t4_begin(); id<MTL4ComputeCommandEncoder> e=t4_copy(cb); t4_use(cb,mt); t4_use(cb,out);
+    for(int s=0;s<6;s++) [e copyFromTexture:mt sourceSlice:(NSUInteger)(base+s) sourceLevel:(NSUInteger)level sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,w,1) toBuffer:out destinationOffset:(NSUInteger)s*img destinationBytesPerRow:w*4 destinationBytesPerImage:img];
+    t4_end(cb,e); t4_wait(cb);
+    int bad=0; const uint8_t *bytes=out.contents;
+    for(int s=0;s<6;s++) { int k=5-s; uint8_t want[4]={(uint8_t)(51*k),(uint8_t)(255-51*k),255,255};
+        for(NSUInteger i=0;i<w*w;i++) if(memcmp(bytes+(NSUInteger)s*img+4*i,solid ? solid : want,4)) { bad|=1<<s; break; } }
+    return bad;
+}
+static void layers_zero(const tex_t *t, int levels, int layers) {
+    id<MTLTexture> mt=tex_mtl(t); T4 *cb=t4_begin();
+    for(int l=0;l<levels;l++) for(int s=0;s<layers;s++) { MTLRenderPassDescriptor *d=[MTLRenderPassDescriptor renderPassDescriptor];
+        d.colorAttachments[0].texture=mt; d.colorAttachments[0].level=(NSUInteger)l; d.colorAttachments[0].slice=(NSUInteger)s;
+        d.colorAttachments[0].loadAction=MTLLoadActionClear; d.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0); d.colorAttachments[0].storeAction=MTLStoreActionStore;
+        t4_end(cb,t4_pass(cb,d)); }
+    t4_wait(cb);
+}
+static void faces_target(chain *c, const tex_t *t, int level, int base) {
+    p_set_rt r={.n=6}; for(int i=0;i<6;i++) { r.color[i]=t; r.has_cview[i]=1; r.cview[i]=(view_t){.set_levels=1,.set_layers=1,.base_level=(uint8_t)level,.nlevels=1,.min_layer=(uint16_t)(base+5-i),.nlayers=1}; }
+    emit(c,OP_SET_RT,&r,sizeof r);
+}
+// Slice merge over several colour targets and 3D depth planes (DM_NVN_SLICE_MRT), and level-grouped cube / array mip chains (DM_NVN_LEVEL_GROUP): upstream 0adf5bbc6 (PR #3374)
+static void wait_sm_amp(void) {
+    for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) {
+        os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock);
+        if(done) break;
+        usleep(1000);
+    }
+}
+static int check_solid(const tex_t *t, int level, int lo, int hi, const uint8_t want[4], int planes) {   // planes: the layers are a 3D texture's depth planes
+    id<MTLTexture> mt=tex_mtl(t); NSUInteger w=MAX(t->d.width>>level,1u), h=MAX(t->d.height>>level,1u), img=w*h*4;
+    int n=hi-lo+1; id<MTLBuffer> out=[g_dev newBufferWithLength:(NSUInteger)n*img options:MTLResourceStorageModeShared]; if(!out) return 1;
+    T4 *cb=t4_begin(); id<MTL4ComputeCommandEncoder> e=t4_copy(cb); t4_use(cb,mt); t4_use(cb,out);
+    for(int s=0;s<n;s++) [e copyFromTexture:mt sourceSlice:planes ? 0 : (NSUInteger)(lo+s) sourceLevel:(NSUInteger)level sourceOrigin:MTLOriginMake(0,0,planes ? (NSUInteger)(lo+s) : 0) sourceSize:MTLSizeMake(w,h,1)
+                                 toBuffer:out destinationOffset:(NSUInteger)s*img destinationBytesPerRow:w*4 destinationBytesPerImage:img];
+    t4_end(cb,e); t4_wait(cb);
+    const uint8_t *bytes=out.contents;
+    for(NSUInteger i=0;i<(NSUInteger)n*w*h;i++) if(memcmp(bytes+4*i,want,4)) return 1;
+    return 0;
+}
+static void zero_3d(const tex_t *t, int depth) {
+    id<MTLTexture> mt=tex_mtl(t); T4 *cb=t4_begin();
+    for(int z=0;z<depth;z++) { MTLRenderPassDescriptor *d=[MTLRenderPassDescriptor renderPassDescriptor];
+        d.colorAttachments[0].texture=mt; d.colorAttachments[0].depthPlane=(NSUInteger)z;
+        d.colorAttachments[0].loadAction=MTLLoadActionClear; d.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0); d.colorAttachments[0].storeAction=MTLStoreActionStore;
+        t4_end(cb,t4_pass(cb,d)); }
+    t4_wait(cb);
+}
+static int mrt_on(void) { const char *e=getenv("DM_NVN_SLICE_MRT"); return sm_on() && !(e && !strcmp(e,"0")); }
+static int lg_on(void) { const char *e=getenv("DM_NVN_LEVEL_GROUP"); return sm_on() && !(e && !strcmp(e,"0")); }
+static void slices_mrt(id<MTLLibrary> lib) {
+    const uint8_t red[4]={255,0,0,255}, green[4]={0,255,0,255}, zero[4]={0,0,0,0};
+    prog_t pg={0}; NvProg *p=make_program(lib,&pg,"two"); p->sh[1]->rf.color_mask=3;
+    // Two 2D-array targets across six layers
+    tex_t a=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6), b=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+    chain c={0}; bind(&c,&pg,3);
+    for(int sl=0;sl<6;sl++) {
+        p_set_rt r={.n=2}; r.color[0]=&a; r.color[1]=&b;
+        for(int k=0;k<2;k++) { r.has_cview[k]=1; r.cview[k]=(view_t){.set_layers=1,.min_layer=(uint16_t)sl,.nlayers=1}; }
+        emit(&c,OP_SET_RT,&r,sizeof r); triangle(&c);
+    }
+    execute(&c); wait_sm_amp();
+    layers_zero(&a,1,6); layers_zero(&b,1,6);
+    int want=mrt_on();
+    c.n-=8; uint64_t before=g_sm_ncont, m0=g_sm_nmrt; execute(&c);
+    CHECK("two 2D-array targets merge across six layers",g_sm_ncont-before==(uint64_t)(want?5:0) && g_sm_nmrt-m0==(uint64_t)want);
+    CHECK("both 2D-array targets hold their own colour in all six layers",!check_solid(&a,0,0,5,red,0) && !check_solid(&b,0,0,5,green,0));
+
+    // Two 3D targets across depth planes 2..5 (a first plane above 0: the depth plane offset and the array length)
+    tex_t d0=texture(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6), d1=texture(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6);
+    chain c3={0}; bind(&c3,&pg,3);
+    for(int z=2;z<6;z++) {
+        p_set_rt r={.n=2}; r.color[0]=&d0; r.color[1]=&d1;
+        for(int k=0;k<2;k++) { r.has_cview[k]=1; r.cview[k]=(view_t){.set_layers=1,.set_target=1,.min_layer=(uint16_t)z,.nlayers=1,.target=NVN_TEXTURE_TARGET_3D}; }
+        emit(&c3,OP_SET_RT,&r,sizeof r); triangle(&c3);
+    }
+    execute(&c3); wait_sm_amp();
+    zero_3d(&d0,6); zero_3d(&d1,6);
+    c3.n-=8; before=g_sm_ncont; execute(&c3);
+    CHECK("two 3D targets merge across depth planes 2..5",g_sm_ncont-before==(uint64_t)(want?3:0));
+    CHECK("3D planes 2..5 hold their colours and planes 0..1 stay untouched",
+        !check_solid(&d0,0,2,5,red,1) && !check_solid(&d1,0,2,5,green,1) && !check_solid(&d0,0,0,1,zero,1) && !check_solid(&d1,0,0,1,zero,1));
+
+    // Targets that share storage do not merge
+    void *mem=NULL; if(posix_memalign(&mem,getpagesize(),getpagesize())) abort();
+    tex_t alias0=a, alias1=b; alias0.mem=mem; alias1.mem=(uint8_t *)mem+64; alias0.L.size=256; alias1.L.size=256;
+    p_set_rt ra={.n=2}; ra.color[0]=&alias0; ra.color[1]=&alias1;
+    ra.has_cview[0]=ra.has_cview[1]=1;
+    ra.cview[0]=ra.cview[1]=(view_t){.set_layers=1,.min_layer=0,.nlayers=1};
+    p_set_rt rb=ra; rb.cview[0].min_layer=rb.cview[1].min_layer=1;
+    int sl=-1;
+    CHECK("storage-aliasing targets refuse slice merge",!sm_rt_slice(&ra,&rb,&sl));
+    free(mem);
+
+    // Level sizes, not texture sizes: 16x16 level 1 matches 8x8 level 0; 16x16 level 0 does not
+    tex_t big=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+    big.d.width=16; big.d.height=16; big.d.levels=2; nvn_tex_layout(&big.d,&big.L);
+    reset(); R.has_rt=1; R.rt.n=2; R.rt.color[0]=&big; R.rt.color[1]=&b;
+    R.rt.has_cview[0]=R.rt.has_cview[1]=1;
+    R.rt.cview[0]=(view_t){.set_levels=1,.set_layers=1,.base_level=0,.nlevels=1,.min_layer=0,.nlayers=1};
+    R.rt.cview[1]=(view_t){.set_levels=1,.set_layers=1,.base_level=0,.nlevels=1,.min_layer=0,.nlayers=1};
+    chain nxt={0}; p_set_rt r1=R.rt; r1.cview[0].min_layer=r1.cview[1].min_layer=1; emit(&nxt,OP_SET_RT,&r1,sizeof r1); triangle(&nxt); emit(&nxt,OP_END,NULL,0);
+    g_exec_next=nxt.p; sm_plan(p);
+    CHECK("mismatched level sizes refuse slice merge",!g_sm_plan.on);
+    R.rt.cview[0].base_level=1; r1.cview[0].base_level=1;
+    nxt.n=0; emit(&nxt,OP_SET_RT,&r1,sizeof r1); triangle(&nxt); emit(&nxt,OP_END,NULL,0);
+    g_exec_next=nxt.p; sm_plan(p);
+    CHECK("matching level sizes (16x16 level 1 and 8x8 level 0) plan slice merge",!want || g_sm_plan.on);
+    g_exec_next=NULL; g_sm_plan.on=0;
+}
+static void emit_lv_seg(chain *c, const tex_t *t, int lv, int sl) {
+    float sz=(float)(8>>lv);
+    p_viewports vp={.first=0,.n=1,.v={{0,0,sz,sz}}}; emit(c,OP_VIEWPORTS,&vp,sizeof vp);
+    p_set_rt r={.n=1}; r.color[0]=t; r.has_cview[0]=1;
+    r.cview[0]=(view_t){.set_levels=1,.set_layers=1,.base_level=(uint8_t)lv,.nlevels=1,.min_layer=(uint16_t)sl,.nlayers=1};
+    emit(c,OP_SET_RT,&r,sizeof r); triangle(c);
+}
+static void level_group(id<MTLLibrary> lib) {
+    const uint8_t red[4]={255,0,0,255};
+    tex_t t=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,3);
+    prog_t pg={0}; make_program(lib,&pg,"red");
+    // Face by face, levels in the order 0, 2, 1: the last original segment is level 1 (not the highest), so the state after the run must be level 1's
+    const int lorder[3]={0,2,1};
+    chain c={0}; bind(&c,&pg,3);
+    for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) emit_lv_seg(&c,&t,lorder[i],sl);
+    execute(&c); wait_sm_amp();
+    layers_zero(&t,3,6);
+    int want=lg_on();
+    c.n-=8; uint64_t r0=g_rg_runs, c0=g_sm_ncont; execute(&c);
+    CHECK("face-by-face run of 3 levels regroups once and merges every level",g_rg_runs-r0==(uint64_t)want && g_sm_ncont-c0==(uint64_t)(want?15:0));
+    CHECK("every pixel of all 3 levels and 6 layers is red",!check_solid(&t,0,0,5,red,0) && !check_solid(&t,1,0,5,red,0) && !check_solid(&t,2,0,5,red,0));
+    CHECK("after the run, viewport and target are the last original segment's (level 1, layer 5)",
+        S.vp[0][2]==4.0f && S.vp[0][3]==4.0f && R.rt.has_cview[0] && R.rt.cview[0].base_level==1 && R.rt.cview[0].min_layer==5);
+
+    // The same op writing other slots in other segments (a uniform buffer in slot 0 or 1) does not regroup
+    chain bad_slot={0}; bind(&bad_slot,&pg,3);
+    for(int sl=0;sl<6;sl++) for(int lv=0;lv<3;lv++) {
+        p_bind_buf u={.stage=1,.index=(lv&1),.addr=0,.size=0};
+        emit(&bad_slot,OP_BIND_UBO,&u,sizeof u);
+        emit_lv_seg(&bad_slot,&t,lv,sl);
+    }
+    r0=g_rg_runs; execute(&bad_slot);
+    CHECK("uniform buffers bound to other slots across segments refuse level grouping",g_rg_runs==r0);
+
+    // A bound texture sharing the target's storage refuses; one apart from it does not
+    tex_t targ=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,3);
+    size_t pg_sz=(size_t)getpagesize(), msz=(targ.L.size+pg_sz-1)&~(pg_sz-1); if(msz<pg_sz) msz=pg_sz;
+    void *m0=NULL, *m1=NULL;
+    if(posix_memalign(&m0,pg_sz,msz) || posix_memalign(&m1,pg_sz,msz)) abort();
+    memset(m0,0,msz); memset(m1,0,msz); mtl_pool_add(m0,msz); mtl_pool_add(m1,msz);
+    targ.mem=m0;
+    tex_t alias=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1); alias.mem=(uint8_t *)m0+128; alias.L.size=256;
+    tex_t disjoint=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1); disjoint.mem=m1; disjoint.L.size=256;
+    mtl_reg_tex(505,&alias,NULL); mtl_reg_tex(506,&disjoint,NULL);
+    for(int use_alias=0;use_alias<2;use_alias++) {
+        chain bt={0}; bind(&bt,&pg,3);
+        p_bind_handles h={.stage=1,.first=0,.n=1,.h={use_alias?505u:506u}};
+        for(int sl=0;sl<6;sl++) for(int lv=0;lv<3;lv++) {
+            emit(&bt,OP_BIND_TEX,&h,sizeof h);
+            emit_lv_seg(&bt,&targ,lv,sl);
+        }
+        execute(&bt); wait_sm_amp();   // the first run builds the pipeline (this target's level sizes)
+        bt.n-=8; r0=g_rg_runs; execute(&bt);
+        CHECK(use_alias?"a bound texture sharing the target's storage refuses level grouping":"a bound texture apart from the target allows level grouping",
+            g_rg_runs-r0==(uint64_t)(!use_alias && want));
+    }
+    mtl_pool_del(m0); mtl_pool_del(m1); free(m0); free(m1);
+
+    // 3D texture levels do not enter level grouping
+    tex_t t3=texture_lv(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6,2);
+    chain c3={0}; bind(&c3,&pg,3);
+    for(int z=0;z<4;z++) for(int lv=0;lv<2;lv++) {
+        p_set_rt r={.n=1}; r.color[0]=&t3; r.has_cview[0]=1;
+        r.cview[0]=(view_t){.set_levels=1,.set_layers=1,.set_target=1,.base_level=(uint8_t)lv,.nlevels=1,.min_layer=(uint16_t)(z>>lv),.nlayers=1,.target=NVN_TEXTURE_TARGET_3D};
+        emit(&c3,OP_SET_RT,&r,sizeof r); triangle(&c3);
+    }
+    r0=g_rg_runs; execute(&c3);
+    CHECK("3D texture targets refuse level grouping",g_rg_runs==r0);
+}
+// Leading-target continuation (DM_NVN_RT_SUBSET, upstream dc9c2374b; adapted from upstream's t_rt_unbind leading_subset, which NX 18 does not have): two targets, then the
+// first alone with the same (no) depth, then both again go on in one pass; a draw that writes or reads past the game's targets, or a smaller trailing target, ends it
+static void leading_subset(id<MTLLibrary> lib) {
+    const uint8_t red[4]={255,0,0,255}, green[4]={0,255,0,255};
+    prog_t red_pg={0}, green_pg={0}, two_pg={0}, read_pg={0};
+    make_program(lib,&red_pg,"red"); make_program(lib,&green_pg,"green");
+    NvProg *two=make_program(lib,&two_pg,"two"); two->sh[1]->rf.color_mask=3;
+    NvProg *rd=make_program(lib,&read_pg,"read_tex"); NvShader *fs=rd->sh[1];
+    fs->fn=fn4_note(fs->fn,lib,@"read_tex",nil); fs->arg_len=[fs->fn newArgumentEncoderWithBufferIndex:0].encodedLength;
+    fs->rf.nb=1; fs->rf.b[0]=(nvn_rbind){.kind=NVN_RB_TEX,.reg=0,.aid=0,.dtt=MTLTextureType2D};
+    tex_t c0=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1), c1=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1), small=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
+    small.d.width=4; small.d.height=4; nvn_tex_layout(&small.d,&small.L);
+    mtl_reg_tex(610,&c1,NULL);
+    p_set_rt full={.n=2,.color={&c0,&c1}}, sub={.n=1,.color={&c0}}, shrunk={.n=2,.color={&c0,&small}};
+    const char *e=getenv("DM_NVN_RT_SUBSET"); int cont=rtc_on() && !(e && !strcmp(e,"0"));
+    #define RUN2(c) do { execute(&(c)); (c).n-=8; } while(0)   // the first run builds the pipelines
+    {   // 1. both targets (red, green), the first alone (green), both again (red into c0 only): one pass, c1 keeps its green
+        chain c={0};
+        emit(&c,OP_SET_RT,&full,sizeof full); bind(&c,&two_pg,3); triangle(&c);
+        emit(&c,OP_SET_RT,&sub,sizeof sub); bind(&c,&green_pg,3); triangle(&c);
+        emit(&c,OP_SET_RT,&full,sizeof full); bind(&c,&red_pg,3); triangle(&c);
+        RUN2(c); uint64_t before=g_stat_pass, n0=g_rt_sub_n; execute(&c);
+        CHECK("leading targets and then all of them again go on in one pass",g_stat_pass-before==(cont?1u:3u) && g_rt_sub_n-n0==(uint64_t)cont);
+        CHECK("the leading-target draw and the last draw leave c0 red",!check_solid(&c0,0,0,0,red,0));
+        CHECK("the trailing target keeps the first draw's green",!check_solid(&c1,0,0,0,green,0));
+    }
+    {   // 2. a draw on the leading target whose fragment writes past it (two outputs) ends the pass, so c1 keeps its clear (red)
+        chain c={0};
+        emit(&c,OP_SET_RT,&full,sizeof full); bind(&c,&green_pg,3);
+        p_clear_color clr={.index=1,.rgba={1,0,0,1},.mask=15}; emit(&c,OP_CLEAR_COLOR,&clr,sizeof clr); triangle(&c);
+        emit(&c,OP_SET_RT,&sub,sizeof sub); bind(&c,&two_pg,3); triangle(&c);
+        RUN2(c); uint64_t before=g_stat_pass; execute(&c);
+        CHECK("a draw writing past the game's targets ends the pass",g_stat_pass-before==2u);
+        CHECK("that draw still writes c0",!check_solid(&c0,0,0,0,red,0));
+        CHECK("and does not write the trailing target",!check_solid(&c1,0,0,0,red,0));
+    }
+    {   // 3. a draw on the leading target that reads the trailing one ends the pass and reads what the pass stored
+        p_bind_handles th={.stage=1,.first=0,.n=1,.h={610}};
+        chain c={0};
+        emit(&c,OP_SET_RT,&full,sizeof full); bind(&c,&two_pg,3); triangle(&c);   // c0 red, c1 green
+        emit(&c,OP_SET_RT,&sub,sizeof sub); bind(&c,&read_pg,3); emit(&c,OP_BIND_TEX,&th,sizeof th); triangle(&c);
+        RUN2(c); uint64_t before=g_stat_pass; execute(&c);
+        CHECK("a draw reading a trailing target ends the pass",g_stat_pass-before==2u);
+        CHECK("and reads the trailing target's stored pixels",!check_solid(&c0,0,0,0,green,0));
+    }
+    {   // 4. a trailing target smaller than the leading one: the pass's bounds are not the leading target's, so no continuation (c0 is not clipped to 4x4)
+        chain c={0};
+        p_clear_color clr0={.index=0,.rgba={0,0,0,1},.mask=15};
+        emit(&c,OP_SET_RT,&sub,sizeof sub); emit(&c,OP_CLEAR_COLOR,&clr0,sizeof clr0);
+        emit(&c,OP_SET_RT,&shrunk,sizeof shrunk); bind(&c,&two_pg,3); triangle(&c);
+        emit(&c,OP_SET_RT,&sub,sizeof sub); bind(&c,&green_pg,3); triangle(&c);
+        RUN2(c); uint64_t before=g_stat_pass; execute(&c);
+        CHECK("a smaller trailing target refuses the leading-target continuation",g_stat_pass-before==2u);
+        CHECK("the draw on the full-size leading target covers all 8x8 pixels",!check_solid(&c0,0,0,0,green,0));
+    }
+    {   // 5. a clear during the leading-target continuation, then all targets again: the clear lands on c0, c1 keeps its green
+        chain c={0};
+        p_clear_color clr0={.index=0,.rgba={0,1,0,1},.mask=15};
+        emit(&c,OP_SET_RT,&full,sizeof full); bind(&c,&two_pg,3); triangle(&c);   // c0 red, c1 green
+        emit(&c,OP_SET_RT,&sub,sizeof sub); emit(&c,OP_CLEAR_COLOR,&clr0,sizeof clr0);
+        emit(&c,OP_SET_RT,&full,sizeof full);
+        RUN2(c); execute(&c);
+        CHECK("a clear during the continuation lands on c0",!check_solid(&c0,0,0,0,green,0));
+        CHECK("and leaves the trailing target as it was",!check_solid(&c1,0,0,0,green,0));
+    }
+    #undef RUN2
+}
+static void merges(id<MTLLibrary> lib) {
+    tex_t x=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,2), y=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,12,2);
+    prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
+    p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
+    chain c={0}; bind(&c,&pg,3);
+    const struct { const tex_t *t; int level, base; } order[6]={{&x,0,0},{&x,1,0},{&y,0,0},{&y,1,0},{&y,0,6},{&y,1,6}};
+    for(int i=0;i<6;i++) { faces_target(&c,order[i].t,order[i].level,order[i].base); triangle(&c); }
+    execute(&c);   // the pipelines, if this program's are not built yet
+    for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) { os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock); if(done) break; usleep(1000); }
+    const char *fs=getenv("DM_NVN_FACE_SPLIT"), *fm=getenv("DM_NVN_FACE_MERGE"); int split=!(fs && !strcmp(fs,"0")), on=split && !(fm && !strcmp(fm,"0"));
+    layers_zero(&x,2,6); layers_zero(&y,2,12);
+    c.n-=8; uint64_t p0=g_fsp_npass, m0=g_fsm_npass, d0=g_fsm_moved; execute(&c);
+    CHECK("face-split draws of one level size into other textures and layers join the first one's pass",g_fsm_npass-m0==(uint64_t)(on?2:0) && g_fsm_moved-d0==(uint64_t)(on?4:0));
+    CHECK("six face-split draws in two passes, passing over the other level's",g_fsp_npass-p0==(uint64_t)(split?(on?2:6):0));
+    CHECK("every layer of both levels holds its own output",!layers_read(&x,0,0,NULL) && !layers_read(&x,1,0,NULL) && !layers_read(&y,0,0,NULL) && !layers_read(&y,0,6,NULL) && !layers_read(&y,1,0,NULL) && !layers_read(&y,1,6,NULL));
+    CHECK("no moved draw is left for a later submission",g_fsm_ntaken==0);
+}
+
+static void merge_read_order(id<MTLLibrary> lib) {
+    tex_t x=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
+    tex_t a=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+    tex_t c=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+    prog_t sample={0}, writer={0};
+    NvProg *p=make_program(lib,&sample,"six_read");
+    make_program(lib,&writer,"red");
+    NvShader *fs=p->sh[1];
+    p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil);
+    fs->fn=fn4_note(fs->fn,lib,@"six_read",nil);
+    fs->arg_len=[fs->fn newArgumentEncoderWithBufferIndex:0].encodedLength;
+    fs->rf.color_mask=0x3f; fs->rf.nb=1;
+    fs->rf.b[0]=(nvn_rbind){.kind=NVN_RB_TEX,.reg=0,.aid=0,.dtt=MTLTextureType2D};
+
+    NVNtexturePool pools[2];
+    CHECK("two descriptor pools initialize",h_nvnTexturePoolInitialize(&pools[0],NULL,0,256) && h_nvnTexturePoolInitialize(&pools[1],NULL,0,256));
+    tex_t decoy=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
+    for(int i=0;i<2;i++) {
+        p_set_pool pool={.pool=(dpool_t *)&pools[i]};
+        mtl_reg_tex(nvn_dpool_base(pool.pool,1)+3,&x,NULL);
+        if(i) mtl_reg_tex(3,&decoy,NULL);
+        chain list={0}; emit(&list,OP_SET_TEX_POOL,&pool,sizeof pool);
+        p_bind_handles h={.stage=1,.n=1,.h={(uint64_t)(nvn_dpool_base(pool.pool,1)+3)}};   // NX 18's records hold the bound pool's host IDs (format 1), not upstream's pool-relative handles
+        emit(&list,OP_BIND_TEX,&h,sizeof h);
+        bind(&list,&sample,3); faces_target(&list,&a,0,0); triangle(&list);
+        bind(&list,&writer,3); rt(&list,&x,-1,NULL); triangle(&list);
+        bind(&list,&sample,3); faces_target(&list,&c,0,0); triangle(&list);
+        execute(&list);
+        for(int j=0;j<g_sm_amp_n;j++) for(int k=0;k<2000;k++) {
+            os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[j].done; os_unfair_lock_unlock(&g_sm_amp_lock);
+            if(done) break;
+            usleep(1000);
+        }
+        layers_zero(&x,1,1);
+        list.n-=8;
+        uint64_t before=g_fsm_moved;
+        execute(&list);
+        CHECK("a repeated read after a write cannot move into the first draw's pass",g_fsm_moved==before);
+        const uint8_t black[]={0,0,0,0}, red[]={255,0,0,255};
+        CHECK("the first draw reads before the write",!layers_read(&a,0,0,black));
+        CHECK("the last draw reads after the write",!layers_read(&c,0,0,red));
+    }
+}
+
 static void hoists(id<MTLLibrary> lib) {
     prog_t pg={0}, cp={.serial=910000}; make_program(lib,&pg,"red");
     NvProg *cs=[NvProg new]; cs->sh[5]=[NvShader new]; cs->sh[5]->stage=5;
@@ -319,9 +674,18 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLLibrary> lib=t4_lib(@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint i [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],0,1); }\n"
         "fragment float4 red() { return float4(1,0,0,1); }\n"
+        "fragment float4 green() { return float4(0,1,0,1); }\n"
+        "struct RA { texture2d<float,access::read> source [[id(0)]]; };\n"
+        "fragment float4 read_tex(float4 p [[position]], constant RA &a [[buffer(0)]]) { return a.source.read(uint2(p.xy)); }\n"
+        "struct Two { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };\n"
+        "fragment Two two() { return {float4(1,0,0,1),float4(0,1,0,1)}; }\n"
+        "struct Six { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]]; float4 c4 [[color(4)]]; float4 c5 [[color(5)]]; };\n"
+        "fragment Six six() { Six o; o.c0=float4(0,1,1,1); o.c1=float4(0.2,0.8,1,1); o.c2=float4(0.4,0.6,1,1); o.c3=float4(0.6,0.4,1,1); o.c4=float4(0.8,0.2,1,1); o.c5=float4(1,0,1,1); return o; }\n"
+        "struct ReadArgs { texture2d<float> t [[id(0)]]; };\n"
+        "fragment Six six_read(constant ReadArgs &a [[buffer(0)]]) { float4 c=a.t.read(uint2(0)); return {c,c,c,c,c,c}; }\n"
         "struct Args { device uint *p [[id(0)]]; };\n"
         "kernel void compute_one(constant Args &a [[buffer(0)]]) { *a.p=73; }\n", nil, &error);
     if(!lib) { fprintf(stderr,"%s\n",error.localizedDescription.UTF8String); return 2; }
-    slices(lib); hoists(lib); posts();
+    slices(lib); slices_mrt(lib); level_group(lib); leading_subset(lib); faces(lib); merges(lib); merge_read_order(lib); hoists(lib); posts();
     printf("performance ordering: %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

@@ -1,0 +1,48 @@
+# Game profile of MARVEL vs. CAPCOM Fighting Collection: Arcade Classics (Switch, Japanese release, 1.0.4 = v262144). Plays on an iPhone 18 Pro Max at 60 fps (README.md)
+# Format: see dm/games/README.md
+# Capcom's MT Framework (.arc archives, MTSPK shader packages) on SDK 16.2.4, NVN; modules main and sdk.
+# Started from the NSP script's provisional profile (profile_guess.py); the owner's iPhone run changed none of its values and added depth_mode (README.md)
+
+# ---- Identity ----
+title_id	010069301E220000
+program_id	010069301E220000
+
+# ---- App ----
+name	MARVEL vs. CAPCOM Fighting Collection: Arcade Classics
+ipa	MarvelVsCapcomFightingCollectionArcadeClassics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=971cb339cd6c461bde83a2eeba8ec9ae	sdk=12f161039300861f1054371f0e36b8c9
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	nativeNXx64/arc/nx/game_50.arc
+zip_store	.arc:.mfx:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region (the game asks for 3.13 GB of it)
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+# 216 shaders (108 vertex, 108 pixel), all in the MTSPK package of nativeNXx64/sa/NX_64/root.arc
+shader_groups	/nativeNXx64/=nativenxx64
+shader_note	MARVEL vs. CAPCOM Fighting Collection: Arcade Classics shaders
+# the game calls nvnDeviceSetDepthMode with near = 0 (the iPhone run's log: "depth mode: near=0, vertex shaders use the main0_z entry"): the pipeline bases made before it runs are made for that mode
+depth_mode	zero
+# Anti-aliasing stays off in every preset (owner, 2026-12-02): the picture is pixel art, and edge smoothing found an edge at nearly every pixel (blend items for 87 % of the
+# pixels in one present) while the present cost 2.3 to 7.6 ms GPU p50 with it through MetalFX; Battery Saver and Quality turn it on in other games (settings.tsv DM_POST_AA)
+preset	battery	DM_POST_AA=off
+preset	quality	DM_POST_AA=off
+
+# ---- After the rewrite ----
+# used memory for the current rewritten modules, at least the default 64 MB
+mem_used	0x5000000

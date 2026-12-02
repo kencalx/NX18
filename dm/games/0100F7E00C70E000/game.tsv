@@ -1,0 +1,48 @@
+# Game profile of Hogwarts Legacy (Switch, original release with update 1.0.5 = v327680). Upstream NXNative's profile (fb7c1a308, 600fefedf); not run on NX 18.
+# Notes and what is open: README.md. Format: see dm/games/README.md
+# Unreal Engine 4.27 on NVN, SDK 17.5.4, NVN API 55.15, Wwise audio and Bink movies
+
+# ---- Identity ----
+title_id	0100F7E00C70E000
+program_id	0100F7E00C70E000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	Hogwarts Legacy
+ipa	HogwartsLegacy.ipa
+app_category	public.app-category.games
+# Movement and the camera each need a stick
+pad_layout	full
+
+# ---- Versions ----
+build	v327680	1.0.5	main=0c00fc37b0610fbdb2cf73aed0cc73e7	subsdk0=d0c48eef6dc2f1e7ac8b8dd5b5b03a60	sdk=1ea0b9fe6cd6867b18e374a5d53d7950
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie
+modules	main subsdk0 sdk
+romfs_marker	Phoenix/Content/Paks/pakchunk10-Switch.ucas
+zip_store	.bk2:.pak:.png:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The game asks for a 62 GiB engine region, and Unreal's FMallocBinned3 reserves 37 GiB in it: the host's allocator
+# replaces it (hle_uemalloc.c, UE 4.27 with async trim, getter slot 23), and with this alias region the engine gets 4.06 GiB on the iPhone layout
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game selects near-zero depth and an upper-left origin: the pipeline prebuild uses the matching main0_z vertex entry
+depth_mode	zero
+# The game's own present interval is two refreshes; at 60 the shared Unreal controls (t.MaxFPS, rhi.SyncInterval, found by name) set one. The launcher keeps 30
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Hogwarts Legacy shaders
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them (scripts/build_ipa_from_nsp.py
+# split_tables, a shader-only derived profile)
+tables_from	split

@@ -107,10 +107,49 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (TryGet(opcode, out Entry e))
             {
-                return new InstOp(address, lo, hi, e.Name, e.Emitter, e.Props);
+                return new InstOp(address, lo, hi, e.Name, Unread(new AmpereOp(lo, hi)) != null ? InstEmit.AUnreadModifier : e.Emitter, e.Props);
             }
 
             return new InstOp(address, lo, hi, InstName.Invalid, InstEmit.AUnsupported, InstProps.None);
+        }
+
+        // Modifiers nvdisasm 13.5 (-b SM86) reads in these fields, checked by flipping each bit of a game word, which the emitters do not read and which no game has
+        // (none of the eight built Switch 2 games' 8,805,508 distinct instruction words): an instruction with one is refused (InstEmit.AUnreadModifier), not translated
+        // without it. HFMA2.MMA .FMZ, F2I without .NTZ and HMMA's source negations came from the 2026-12-01 nv_isa_solver check (NX18-X2.0/isa-check-2026-12-01.md: every
+        // modifier field the solver found, flipped and translated; none in the built Switch 2 games). Alu: the 9-bit opcode of an ALU operation in any form (one not registered by its whole opcode); expected: the field's value in every game word
+        private static readonly (int Opcode, bool Alu, int Lo, int Hi, int Expected, string Name)[] _unread =
+        {
+            (AmpereOpcodes.Exit, false, 84, 87, 0, "EXIT .KEEPREFCOUNT / .PREEMPTED / .NO_ATEXIT"),
+            (0x002, true, 72, 76, 0xf, "MOV's lane mask"),
+            (0x009, true, 81, 83, 0, "FMNMX .NAN / .XORSIGN"),
+            (0x031, true, 76, 77, 0, "HFMA2 .FMZ"),
+            (0x035, true, 76, 77, 0, "HFMA2.MMA .FMZ"),
+            (0x105, true, 77, 78, 1, "F2I without .NTZ"),
+            (0x23c, false, 63, 64, 0, "HMMA -B"),
+            (0x23c, false, 72, 73, 0, "HMMA -A"),
+            (0x032, true, 76, 77, 0, "HMUL2 .FMZ"),
+            (0x03e, true, 77, 78, 0, "F2FP .SATFINITE"),
+            (0x03e, true, 81, 82, 0, "F2FP .RS"),
+            (0x3c2, false, 81, 84, RegisterConsts.PredicateTrueIndex, "R2UR's predicate output"),
+            (0x3c2, false, 84, 85, 0, "R2UR .OR"),
+            (0x822, false, 78, 80, 0, "FSWZADD .RM / .RP"),
+            (0x883, false, 76, 78, 0, "UP2UR's byte select (.B1 .. .B3)"),
+        };
+
+        // The first modifier of _unread the instruction has, null when none
+        public static string Unread(AmpereOp x)
+        {
+            foreach ((int opcode, bool alu, int lo, int hi, int expected, string name) in _unread)
+            {
+                bool match = alu ? (x.Opcode & 0x1ff) == opcode && !_exact.ContainsKey(x.Opcode) : x.Opcode == opcode;
+
+                if (match && x.Bits(lo, hi) != expected)
+                {
+                    return $"{name} (bits {lo}..{hi - 1} = {x.Bits(lo, hi)})";
+                }
+            }
+
+            return null;
         }
 
         public static bool HasUniformGuard(int opcode) => TryGet(opcode, out Entry e) && e.UniformGuard;
@@ -172,6 +211,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         public static void ANop(EmitterContext context)
         {
+        }
+
+        // An instruction with a modifier the emitters do not read (AmpereTable.Unread)
+        public static void AUnreadModifier(EmitterContext context)
+        {
+            throw AFail(context, AmpereTable.Unread(new AmpereOp(context.CurrOp)) + ", which no game has and the translator does not read");
         }
 
         private static NotSupportedException AFail(EmitterContext context, string what)
@@ -486,11 +531,23 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // ---- control flow ----
 
         // BRA [.U] target: taken where the guard (handled here, not by the caller) and the condition predicate (87..90, a uniform one with bit 91) both hold.
+        // Bits 32..33 are the branch mode, as nvdisasm 13.5 (-b SM86) reads them: 0 plain, 1 .U, 2 .DIV, 3 .CONV; bits 85 and 86 are .INC and .DEC. A .U branch is
+        // taken by the whole warp or by none of it: where every active lane's condition holds (VoteAll, Metal's simd_all), so a lane whose condition holds runs the
+        // region with its neighbours when one of them does not. The 822 in Donkey Kong Bananza, Fast Fusion, Mario Kart World and Xenoblade Chronicles X's pixel
+        // shaders all skip a region that the compiler guards again inside ('@!P0 BRA.U', then '@P0 TEX' with an implicit level of detail, then a per-thread
+        // '@!P0 BRA'): taken per thread, a lane that skipped computed no coordinates for its quad's derivatives, and a quad on the guard's edge could read the
+        // wrong mip. .DIV, .CONV, .INC and .DEC are in no game: refused, not read as a plain branch
         public static void ABra(EmitterContext context)
         {
             InstOp currOp = context.CurrOp;
             AmpereOp op = new(currOp);
             ulong target = Decoder.AmpereTarget(currOp);
+            int mode = op.Bits(32, 34);
+
+            if (mode >= 2 || op.Bit(85) || op.Bit(86))
+            {
+                throw AFail(context, $"BRA mode {mode} (.U 1, .DIV 2, .CONV 3) with .INC {(op.Bit(85) ? 1 : 0)} .DEC {(op.Bit(86) ? 1 : 0)}");
+            }
 
             if (target == currOp.Address + Decoder.AmpereInstSize)
             {
@@ -499,6 +556,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand label = context.GetLabel(target);
             Operand cond = AGuardAndCondition(context, op, op.Bit(91));
+
+            if (cond != null && mode == 1)
+            {
+                cond = context.VoteAll(cond);
+            }
 
             if (cond == null)
             {

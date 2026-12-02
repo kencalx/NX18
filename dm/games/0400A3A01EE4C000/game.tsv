@@ -33,10 +33,26 @@ app_pool	0x240000000
 sys_resource	0x0
 # nninitStartup asks for pool - used memory and does not check the answer; the rewritten modules take 82 MB, more than the default 64 MB SetHeapSize checks the request against
 mem_used	0x5600000
+# A full heap, named (hle_thread.c alloc_retry_note, DM_ALLOC_RETRY_LOG): the six allocator front-ends main+0x13c240..+0x13c600 sleep 1 ms after a null allocation and retry, up to
+# 5,000 times (their sleeps' return addresses; patches.py checks their words): a red line at most once a second
+alloc_retry_lr	76a489f3bd3642fa5e18bd83d32c98ba:0x13c2c8,0x13c388,0x13c44c,0x13c50c,0x13c5cc,0x13c690
 
 # ---- Pipelines ----
 # the game sets near = 0 (the log's depth mode line): the pipeline bases made before it runs are made for that mode
 depth_mode	zero
+
+# The KTGL backend's bind layers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic of DM_NVN_PASS_LR, the GPU profile and the pass dump,
+# no picture change; NX18-X2.0 s2-ghidra-2026-11-28.md E7): every draw-time bind returns to main+0x1144c44 (the bind helper main+0x1144ba0) from main+0x17b6b74 (the draw-state
+# flush main+0x17b69e0), so the walk goes past both layers to the draw function's caller. Checked on 76a489f3 by disassembly: main+0x1144c40 blr x8 (SetRenderTargets),
+# main+0x17b6b70 bl main+0x1144ba0
+pass_lr_skip	76a489f3bd3642fa5e18bd83d32c98ba:0x1144000-0x1146000,0x1790000-0x17c6000
+
+# ---- Graphics ----
+# KTGL orders every draw pass behind a full barrier of its own (nvnCommandBufferBarrier(3) before each render-target bind, main+0x17b6b54 / +0x17b6ba0), so draw_barriers game
+# alone would change nothing; with DM_POKOPIA_BARRIER_CUT=1 (patches.py) those two order fragments only. Both stay off: the Mac A/B (2026-11-29, DM_NVN_BARRIER=ab DM_AB=600,
+# cut on and off, first area) skipped 36 of 43 entry barriers a frame but gave no GPU time beyond noise (-0.05 +- 0.06 ms; the cut off -0.14 +- 0.11 ms), picture unchanged
+# (README, KTGL's entry barriers). Only a phone A/B that shows a gain would turn this row and the cut's default on together:
+# draw_barriers	game
 
 # ---- Shader split (shader_split.py) ----
 shader_groups	/motor_asset_re/=rdb

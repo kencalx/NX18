@@ -46,3 +46,14 @@ pad_layout	full
 # Shaders are inline in cooked packages in the six Unreal paks (Oodle / Zlib blocks, inline shader records).
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	SHIN MEGAMI TENSEI V: Vengeance shaders
+
+# ---- Graphics ----
+# The NVN depth mode the game sets (nvnDeviceSetDepthMode near = 0): its iPhone 18 Pro Max start on ccd735061 (2026-11-20) refused the bundled pipeline archive,
+# made for near = -w ("the game's depth mode is not the one built for"), and rebuilt 7,966 bases before the first frame (213 s, thermal 2). With this the archive made
+# offline holds the main0_z vertex entries (dm/gfx/tools/pso_offline.py)
+depth_mode	zero
+# Battery Saver plays in handheld mode (the owner's choice; NX18-X2.0 s1-ghidra-2026-11-29.md P1): the device profile chooser (main+0x1211cec, GetPerformanceMode at main+0x1211d18)
+# picks Switch_Handheld_Deferred over Switch_Console_Deferred: 1280x720 at 60-100% with the handheld AO and grass cull, against 1920x1080 at 60-80% docked (about 31-56% fewer pixels).
+# It runs at boot and on the performance mode notification (message 31, main+0x1211fac), so an in-game preset change should apply at once. The Console mode tile moves to Handheld
+# with the chip (settings.py TILE_PRESETS), Balanced and Quality stay docked. Player 1 is the Handheld npad then (hle_hid.c); a controller still plays it
+preset	battery	DM_OPMODE=0

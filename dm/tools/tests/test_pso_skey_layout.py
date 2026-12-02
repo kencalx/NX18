@@ -20,7 +20,7 @@ PROBE = r'''
 typedef struct { int stage; char key[24]; } NvShader;   /* what pso_skey_from reads of a shader (nvn_mtl.m's is an Objective-C object) */
 #include "nvn_pso_skey.h"
 int main(void) {   /* the lengths as pso_skey_parse computes them */
-    pso_skey s; size_t n = sizeof s * 2, old2 = n - 2 * (sizeof s.k.border + sizeof s.k.border_spare), old1 = old2 - 2 * sizeof s.k.attr_hi, old = old1 - 2 * (sizeof s.k.atest + sizeof s.k.logic);
+    pso_skey s; size_t n = sizeof s * 2, old2 = n - 2 * (sizeof s.k.border + sizeof s.k.key_spare + sizeof s.k.pool_mark_off + sizeof s.k.pso_pad), old1 = old2 - 2 * sizeof s.k.attr_hi, old = old1 - 2 * (sizeof s.k.atest + sizeof s.k.logic);
     printf("%zu %zu %zu %zu %zu %zu\n", sizeof s, offsetof(pso_skey, k), n, old2, old1, old);
     return 0;
 }

@@ -2,6 +2,8 @@
 // Without DM_WINDOW: the guest runs directly on the current thread, behaving the same as with no front end (windowless tests use this), with the task role a focused app has (front_role.h).
 // The window is fullscreen-capable (the green button and ⌃⌘F); DM_FULLSCREEN=1 starts it that way. ⌘Q quits, and so does a controller's Home button held for 2 s and
 // confirmed with A (home_quit.h); the left mouse button is the touchscreen.
+// The in-game menu (dm/mac/GameMenuMac.swift, the iPhone's panel over the game): a short press of the controller's Home, Escape, or the app menu's Game Menu… (⌘,) opens it;
+// the settings the running game takes at once (dm_setting_live), the presets, Cheats and More. The game keeps running and its input waits while it is up (game_menu_input.h).
 // Cheats (hle_cheats.c): the Cheats menu's rows toggle, reload (⌘R) and open the cheats folder; its first item "Show Cheats
 // Window" (⌘⇧C, or DM_CHEATS_WINDOW=1 at launch) opens a Cheats panel beside the game: sections, search, the master switch,
 // safe mode, values, details and the import of cheat files (see the code below).
@@ -16,6 +18,7 @@
 #include "dm.h"
 #include "front_drawable.h"   // DM_DRAWABLE_COUNT
 #include "front_role.h"   // DM_FOREGROUND_ROLE
+#include "front_mac_input.h"   // keyboard / controller routing across focus (DM_PAD_BACKGROUND)
 #include "dm_input.h"
 #include "front.h"
 #include "hle.h"
@@ -23,15 +26,20 @@
 #include "haptics_apple.h"
 #include "motion_apple.h"
 #include "motion_pro_mac.h"
+#include "pad_jc1_mac.h"
 #include "pad_apple.h"
 #include "pad_hid_mac.h"
 #include "pad_switch2_apple.h"
+#include "front_capture.h"   // the player's screenshots (mac_capture)
 static int s2pad_player(s2_pad *d);   // the Switch 2 pads' player slots (below, beside the raw HID pads')
 static void s2pad_read(s2_pad *d);
-static int g_merge_s2_rumble;   // DM_PAD_MERGE: player 1's rumble goes to the Switch 2 pads (merge_rumble_to_s2)
-static void merge_rumble_to_s2(int on);
+static void (*g_merge_sink)(const dm_haptic_state *);   // DM_PAD_MERGE: where player 1's rumble goes, the pads last used (merge_rumble_to): NULL for GameController's
+static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include "home_quit.h"
 #include "home_quit_mac.h"
+#include "game_menu_input.h"   // the in-game menu's input (gm_*)
+#include "front_setting.h"     // its rows' notes from the present (dm_setting_why)
+#include "hle_haptics.h"       // dm_haptics_set_enabled: Game rumble from the menu
 #include "ctrl_prompt.h"
 #include <signal.h>
 #include <math.h>
@@ -67,11 +75,17 @@ static CAMetalLayer *g_layer;
 static uint64_t g_btn;
 static int g_w, g_a, g_s, g_d;
 static int g_rl, g_ru, g_rr, g_rd;   // arrow keys pressed with Shift held: the right stick (each goes back up as it went down, whatever Shift does meanwhile)
-static int g_input_on = 1;   // main thread: the game window is key, so its keyboard, mouse and controllers reach the game (input_release / input_resume)
+static front_mac_input g_in = {.key = 1, .kbd_on = 1, .pad_on = 1};   // main thread: keyboard/mouse and controller routing across focus, minimize and modal boxes (front_mac_input.h)
+static int g_focus_keep;   // DM_FOCUS_KEEP=1: the game stays InFocus when the window resigns key
 
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
 static _Atomic int g_screen_fps;   // the window's screen's maximumFramesPerSecond, kept up to date when the window moves to another screen
 int front_screen_max_fps(void) { return g_screen_fps; }
+// The screen's own rate, kept while front_screen_match holds a mode it switched to (a ProMotion screen at a fixed 60 Hz for a 60 fps stretch is still a 120 Hz screen for 40 fps,
+// hle_nvn.c fps40_refused; upstream 5fc927d5e). Written on the main thread where the screen's own mode is read: screen_refresh while no switch of this host's holds, and on a switch back
+static _Atomic int g_screen_native_fps;
+int front_screen_capable_fps(void) { int hz = g_screen_native_fps; return hz > 0 ? hz : g_screen_fps; }
+static CGDisplayModeRef g_match_orig;   // below: the screen's own mode while this host holds a switch (NULL = none)
 static _Atomic CGDirectDisplayID g_screen_id;   // the window's screen (screen_refresh); 0 until the window is up, then the main display stands in
 int front_display_pixels(int *w, int *h) {
     CGDirectDisplayID id = g_screen_id; CGDisplayModeRef m = CGDisplayCopyDisplayMode(id ? id : CGMainDisplayID()); if (!m) return 0;
@@ -84,6 +98,7 @@ int front_screen_variable_refresh(void) { return g_screen_variable_refresh; }
 static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabilities of the current screen and mode, including a mode change without moving the window
     if (!screen) return;
     g_screen_fps = (int)screen.maximumFramesPerSecond;
+    if (!g_match_orig) g_screen_native_fps = g_screen_fps;
     g_screen_id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
     g_screen_variable_refresh = screen.minimumRefreshInterval > 0 && screen.maximumRefreshInterval > screen.minimumRefreshInterval;
 }
@@ -102,7 +117,10 @@ int front_fullscreen(void) { return g_fullscreen; }   // nvn_mtl.m link_latency:
 // 1 → 2 → 3 vsync steps at latency 1, issue #347), and the fixed 60 Hz mode held 60.0 fps at latency 1 (docs/reference/frame-rate.md). A screen with no such mode keeps its rate, and
 // the 120 Hz link paces it (nvn_mtl.m link_vrr_120)
 static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window; the frame rate to match (0 = not known yet), written by the present thread only
-static CGDirectDisplayID g_match_id; static CGDisplayModeRef g_match_orig; static int g_match_orig_vrr;   // main thread: the screen this host switched, its own mode (NULL = none switched) and whether that mode is variable-refresh
+// The window is covered (NSWindowDidChangeOcclusionStateNotification below): the Mac's GPU clock keeper stands down (nvn_gpu_keep.inc gk_allowed)
+static _Atomic int g_win_covered;
+int front_window_covered(void) { return g_win_covered; }
+static CGDirectDisplayID g_match_id; static int g_match_orig_vrr;   // main thread: the screen this host switched (its own mode: g_match_orig above) and whether that mode is variable-refresh
 static double mode_hz(CGDisplayModeRef m) { double hz = CGDisplayModeGetRefreshRate(m); return hz > 0 ? hz : 0; }   // 0 = not known (older built-in screens report none)
 static int hz_multiple(double hz, int fps) { double k = round(hz / fps); return k >= 1 && fabs(hz / fps - k) < 0.01; }   // 59.94 Hz counts as 60
 static CGError screen_set_mode(CGDirectDisplayID id, CGDisplayModeRef m) {   // for this app only (kCGConfigureForAppOnly)
@@ -115,7 +133,7 @@ static CGError screen_set_mode(CGDirectDisplayID id, CGDisplayModeRef m) {   // 
 static void screen_match_restore(int on_it) {   // main thread: the screen this host switched gets its own mode again; on_it: the window is on that screen
     double hz = mode_hz(g_match_orig); CGError r = screen_set_mode(g_match_id, g_match_orig);
     LOG("front end: screen %s %.0f Hz", r == kCGErrorSuccess ? "back at" : "could not be switched back to", hz);
-    if (r == kCGErrorSuccess && on_it) { if (hz > 0) g_screen_fps = (int)round(hz); g_screen_variable_refresh = g_match_orig_vrr; }   // the screen observer may not show the mode yet
+    if (r == kCGErrorSuccess && on_it) { if (hz > 0) g_screen_fps = g_screen_native_fps = (int)round(hz); g_screen_variable_refresh = g_match_orig_vrr; }   // the screen observer may not show the mode yet
     CGDisplayModeRelease(g_match_orig); g_match_orig = NULL;
 }
 static void screen_match_apply(void) {   // main thread: on a new frame rate, on entering and leaving fullscreen and on a move to another screen
@@ -162,7 +180,7 @@ void front_screen_match(int fps) {
     if (!g_layer || g_match_want == fps) return;   // no window (a windowless run's main thread runs the guest), or the rate as before
     g_match_want = fps; dispatch_async(dispatch_get_main_queue(), ^{ screen_match_apply(); });
 }
-// The pointer hides on game input while it is over the picture of the active game window (issue #675): AppKit shows it again when the mouse moves, input_release when
+// The pointer hides on game input while it is over the picture of the active game window (issue #675): AppKit shows it again when the mouse moves, and when
 // the window loses focus. The title bar, other windows and other apps keep theirs; the mouse is the touch screen (DmGameView), and moving it shows the pointer
 static void cursor_hide_for_input(void) {
     if (!g_win.isKeyWindow || !NSApp.isActive) return;
@@ -191,13 +209,18 @@ static int fn_shortcut(NSEvent *e) {
 }
 static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
 static int cp_poll(void);
+static gm_phase g_gm;   // the in-game menu (below, gm_open): while it is up, and until nothing is held after it, the controllers and the keyboard are its
+static void gm_pad(int p, uint64_t m, int32_t lx, int32_t ly);
+static int gm_key_event(NSEvent *e, int down);
+static void gm_release(void);
 static void on_key(NSEvent *e, int down) {
-    if (!g_input_on) return;
+    if (!g_in.kbd_on) return;
     unsigned short c = e.keyCode;
     if (cp_blocks_input(g_cp.phase)) {   // the prompt has the keyboard: Return or J (A) is done, Escape or K (B) closes it, no key reaches the game
         if (down && g_cp.phase == CP_OPEN) { if (c == 53 || c == 40) g_cp_cancel = 1; else if (c == 36 || c == 38) g_cp_confirm = 1; cp_poll(); }
         return;
     }
+    if (gm_key_event(e, down)) return;   // the in-game menu's keys, or Escape opening it
     switch (c) { case 13: g_w = down; break; case 0: g_a = down; break; case 1: g_s = down; break; case 2: g_d = down; break; }
     // An arrow key pressed with Shift held is the right stick until it is released; without Shift, the D-pad. The keyboard had no right stick: a 3D game's camera
     // could be turned only with a controller (Donkey Kong Bananza)
@@ -219,23 +242,31 @@ static pad_slots g_slots;
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
 static int g_merge, g_kbd_own;
 static int32_t pad_axis(float v) { return (int32_t)(fmaxf(-1.f, fminf(1.f, v)) * DM_STICK_MAX); }
-// A controller's state for player p, GameController or raw HID: a pressed button or a stick past 15% hides the pointer (cursor_hide_for_input), a resting stick's drift does not
-static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+// A controller's state for player p, GameController or raw HID: a pressed button or a stick past 15% hides the pointer (cursor_hide_for_input), a resting stick's drift does not.
+// The game gets it through the player's controller map (pad_map.h: pad PAD_MAP_NINTENDO for a pad whose buttons match by label, own its own dead zone); the in-game menu gets it
+// unmapped (gm_pad_route), as joining, the Home prompt and the controller prompt read it before this
+static void pad_set(int p, unsigned pad, float own, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    int32_t s[4] = {lx, ly, rx, ry};
+    pad_map pm = dm_pad_map();
+    if (!gm_pad_route(g_gm, &pm, pad, own, &m, s)) { gm_pad(p, m, lx, ly); return; }   // the in-game menu has the controllers: none of it reaches the game
     const int32_t dead = DM_STICK_MAX * 15 / 100;
-    if (m || abs(lx) > dead || abs(ly) > dead || abs(rx) > dead || abs(ry) > dead) cursor_hide_for_input();
-    dm_pad_set_player(p, m, lx, ly, rx, ry);
+    if (m || abs(s[0]) > dead || abs(s[1]) > dead || abs(s[2]) > dead || abs(s[3]) > dead) cursor_hide_for_input();
+    dm_pad_set_player(p, m, s[0], s[1], s[2], s[3]);
 }
 static void hq_poll(void);
 static home_quit g_hq;   // the Home button's hold and quit prompt (home_quit.h): while the prompt is open the controllers' input goes to it, not to the game
 static int g_press_to_join;   // DM_PAD_PRESS_TO_JOIN=1, below pad_read
 static int pad_join(const void *owner, const char *name);
 static const char *pad_name(GCController *c);
-static void pro_players_changed(GCController *gone);
+static void pad_lights(GCController *c, int p);
+static void pads_motion_changed(GCController *gone);
+// GameController's controllers that the host reads from their HID reports instead, so they stay unread here: identical pads (pad_hid_mac.h) and original Joy-Cons (pad_jc1_mac.h)
+static int pad_gc_unread(GCController *c) { return hidpad_gc_unread(c) || jc1_gc_unread(c); }
 static void pad_read(GCExtendedGamepad *g) {
-    if (!g_input_on) return;
+    if (!g_in.pad_on) return;
     hq_poll(); if (hq_blocks_input(g_hq.phase)) return;
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)g.controller);
-    if (p < 0 && (!g_press_to_join || hidpad_gc_unread(g.controller))) return;   // a model read from its HID reports: GameController's controller of it stays unread
+    if (p < 0 && (!g_press_to_join || pad_gc_unread(g.controller))) return;   // a controller read from its HID reports: GameController's controller of it stays unread
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
     #define K(btn, bit) if (btn.isPressed) m |= bit
     K(g.leftShoulder, DM_BTN_L); K(g.rightShoulder, DM_BTN_R); K(g.leftTrigger, DM_BTN_ZL); K(g.rightTrigger, DM_BTN_ZR);
@@ -244,29 +275,79 @@ static void pad_read(GCExtendedGamepad *g) {
     #undef K
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button
         GCController *c = g.controller; if (!m || (p = pad_join((__bridge const void *)c, pad_name(c))) < 0) return;
-        g_held[p] = c; dm_motion_attach(c, p); pro_players_changed(nil);
+        g_held[p] = c; pad_lights(c, p); dm_motion_attach(c, p); pads_motion_changed(nil);
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
-    if (g_merge_s2_rumble && m) merge_rumble_to_s2(0);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad
+    if (m) merge_rumble_to(NULL);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad or Joy-Cons read from HID
     dm_haptics_apple_controller(p, g.controller);
-    pad_set(p, m, pad_axis(g.leftThumbstick.xAxis.value), pad_axis(g.leftThumbstick.yAxis.value), pad_axis(g.rightThumbstick.xAxis.value), pad_axis(g.rightThumbstick.yAxis.value));
+    int32_t s[4] = {pad_axis(g.leftThumbstick.xAxis.value), pad_axis(g.leftThumbstick.yAxis.value), pad_axis(g.rightThumbstick.xAxis.value), pad_axis(g.rightThumbstick.yAxis.value)};
+    hidpad_kp20_sticks(g.controller, s);   // a Betop Kunpeng 20 in NS mode over USB: GameController's sticks read nothing, its report 0x30's do (pad_hid_mac.h)
+    pad_set(p, dm_pad_map_pad(g.controller), 0, m, s[0], s[1], s[2], s[3]);
 }
-// Home and Capture: without this macOS takes them as system gestures (Home opens the Games app). Capture has no function in the host, Home quits when it is held (hq_poll).
+// The player's screenshot (captures-album.md): Capture on a controller, or the app menu's Take Screenshot (⇧⌘S). front_capture.h names the file in DM_ROOT/Captures (the
+// game's Application Support folder, which Beam's Album reads) and the graphics side draws the game picture into it. A small notice shows at the window's top left for two seconds
+static NSView *g_cap_notice;
+static void mac_capture_notice(NSString *text) {
+    NSView *host = g_win.contentView; if (!host) return;
+    [g_cap_notice removeFromSuperview];
+    NSTextField *l = [NSTextField labelWithString:text];
+    l.font = dm_ui_font(14, NSFontWeightSemibold); l.textColor = NSColor.whiteColor; l.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView *pill = [NSView new]; pill.wantsLayer = YES; pill.translatesAutoresizingMaskIntoConstraints = NO;
+    pill.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.86].CGColor; pill.layer.cornerRadius = 12; pill.layer.cornerCurve = kCACornerCurveContinuous;
+    [pill addSubview:l]; [host addSubview:pill];
+    [NSLayoutConstraint activateConstraints:@[
+        [pill.leadingAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.leadingAnchor constant:12], [pill.topAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.topAnchor constant:10],
+        [l.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:14], [l.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-14],
+        [l.topAnchor constraintEqualToAnchor:pill.topAnchor constant:8], [l.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-8]]];
+    g_cap_notice = pill;
+    NSAccessibilityPostNotificationWithUserInfo(NSApp, NSAccessibilityAnnouncementRequestedNotification, @{NSAccessibilityAnnouncementKey: text});
+    __weak NSView *weak = pill;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        NSView *p = weak; if (!p) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0.3; p.animator.alphaValue = 0; } completionHandler:^{ [p removeFromSuperview]; if (g_cap_notice == p) g_cap_notice = nil; }];
+    });
+}
+static void mac_capture(void) {   // main thread
+    if (!front_capture_screenshot(^(NSString *path, BOOL ok, CGImageRef thumb) { (void)path; (void)thumb; mac_capture_notice(ok ? @"Screenshot saved" : @"Couldn't save the screenshot"); }))
+        LOG("capture: a screenshot is still being saved, or the Captures folder cannot be made");
+}
+void dm_mac_capture(void) { mac_capture(); }   // the in-game menu's Take Screenshot (GameMenu.swift macMoreRows), once the panel has gone
+// Home and Capture: without this macOS takes them as system gestures (Home opens the Games app). Capture takes a screenshot (mac_capture), Home quits when it is held (hq_poll).
 // macOS 27 respects the claim when the Home button setting for apps lets the app decide (hq_log_setting names it in the log)
+// A controller without Share may have its capture under another name (a phone-clip or third-party pad's screenshot button): any other button macOS ties to a system gesture
+// that is not one of the game's buttons (DmGamepad.m pad_capture_button, the same rule)
+static GCControllerButtonInput *pad_capture_button(GCController *c) {
+    GCPhysicalInputProfile *pr = c.physicalInputProfile;
+    if (pr.buttons[GCInputButtonShare]) return pr.buttons[GCInputButtonShare];
+    NSSet<NSString *> *game = [NSSet setWithObjects:GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY, GCInputLeftShoulder, GCInputRightShoulder, GCInputLeftTrigger,
+                               GCInputRightTrigger, GCInputButtonMenu, GCInputButtonOptions, GCInputLeftThumbstickButton, GCInputRightThumbstickButton, GCInputButtonHome, nil];
+    for (NSString *n in pr.buttons) { GCControllerButtonInput *b = pr.buttons[n]; if (b.boundToSystemGesture && ![game intersectsSet:b.aliases]) return b; }
+    return nil;
+}
 static void pad_keep_system_buttons(GCController *c) {
-    for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateDisabled;
-    c.extendedGamepad.buttonHome.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; (void)down; if (g_input_on) hq_poll(); };
+    for (NSString *n in c.physicalInputProfile.buttons) {
+        GCControllerButtonInput *b = c.physicalInputProfile.buttons[n];
+        if (b.boundToSystemGesture || [n isEqualToString:GCInputButtonHome] || [n isEqualToString:GCInputButtonShare]) b.preferredSystemGestureState = GCSystemGestureStateDisabled;
+    }
+    c.extendedGamepad.buttonHome.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; (void)down; if (g_in.pad_on) hq_poll(); };
+    pad_capture_button(c).pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; if (down && g_in.pad_on && !hq_blocks_input(g_hq.phase)) mac_capture(); };
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
+// Player lights of player p (pad_apple.h), and a log line when it has a player
+static void pad_lights(GCController *c, int p) {
+    if (dm_pad_lights(c, p)) LOG("controller '%s': player lights %d", pad_name(c), p + 1);
+    else if (p >= 0) LOG("controller '%s': player lights off (only players 1-4 have them)", pad_name(c));
+}
 static void npad_name(int p, char *out, size_t cap) { uint32_t id = dm_player_npad(p); if (id == 0x20) snprintf(out, cap, "handheld"); else snprintf(out, cap, "%u", id); }
-static void pro_players_changed(GCController *gone) {
+// The players' raw HID motion source follows the controllers (gone: one just removed, still listed): a Pro Controller's (motion_pro_mac.h)
+static void pads_motion_changed(GCController *gone) {
     int count = 0, player = -1;
     for (GCController *c in GCController.controllers) if (c != gone && c.extendedGamepad && [c.productCategory isEqualToString:@"Switch Pro Controller"]) {
         count++; player = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c);
     }
     dm_motion_pro_players(count, player);
 }
-static void pro_devices_changed(void) { pro_players_changed(nil); }
+static void pro_devices_changed(void) { pads_motion_changed(nil); }
 // DM_PAD_PRESS_TO_JOIN=1: a controller is no player until one of its buttons is pressed, then it is the lowest player free, as a console's "press a button" screen.
 // Whatever the port, the order of connection or the link (Bluetooth has no port), and for identical pads too: so the players pick their own order. Not with DM_PAD_MERGE
 // A raw HID pad joins this way without the setting too (hidpad_first_press), and then takes its slot as a connecting controller does (pad_slot_take)
@@ -279,7 +360,7 @@ static int pad_join(const void *owner, const char *name) {
 }
 // DM_PAD_MERGE: whether a controller still plays player 1 (gone: one just removed, not counted), a GameController one or a raw HID pad (pad_hid_mac.h)
 static int merge_pads_left(GCController *gone) {
-    if (g_hidpads || dm_switch2_pads()) return 1;
+    if (g_hidpads || g_jc1_pads || dm_switch2_pads()) return 1;
     for (GCController *c in GCController.controllers) if (c.extendedGamepad && c != gone) return 1;
     return 0;
 }
@@ -287,37 +368,52 @@ static int merge_pads_left(GCController *gone) {
 static void pads_changed(GCController *gone) {
     if (g_merge) {
         int any = 0;
+        for (GCController *c in GCController.controllers) if (jc1_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h), a lone Joy-Con's too (no extended gamepad profile)
         for (GCController *c in GCController.controllers) if (c.extendedGamepad && c != gone) {
-            any = 1; pad_keep_system_buttons(c); c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; pad_read(g); };
+            if (jc1_gc_unread(c)) { c.extendedGamepad.valueChangedHandler = nil; continue; }
+            int fresh = !c.extendedGamepad.valueChangedHandler;
+            any = 1; pad_keep_system_buttons(c);
+            if (fresh) pad_lights(c, 0);
+            c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; pad_read(g); };
             dm_motion_attach(c, 0);   // every controller is player 1: the last one moved drives its six-axis sensor
             pad_read(c.extendedGamepad);
         }
-        if (gone) dm_motion_detach(gone, 0);
-        if (!any) { if (!g_hidpads && !dm_switch2_pads()) dm_pad_set(0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }   // a raw HID pad still plays player 1 (pad_hid_mac.h)
-        pro_players_changed(gone);
+        if (gone) { if (!jc1_gc_unread(gone)) pad_lights(gone, -1); dm_motion_detach(gone, 0); }
+        if (!any) { if (!g_hidpads && !g_jc1_pads && !dm_switch2_pads()) dm_pad_set(0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }   // a raw HID pad still plays player 1 (pad_hid_mac.h)
+        hidpad_kp20_pair(gone);   // a Betop Kunpeng 20's sticks from its HID reports (pad_hid_mac.h)
+        pads_motion_changed(gone);
         return;
     }
     hidpad_twins_eval(gone); hidpad_twins_release();   // identical pads (pad_hid_mac.h): those GameController lists them all of again go back to it first
     NSArray<GCController *> *now = GCController.controllers; char nb[16];
-    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]] || hidpad_gc_unread(g_held[p]))) {
+    for (GCController *c in now) if (c != gone && jc1_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h), a lone Joy-Con's too (no extended gamepad profile)
+    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]] || pad_gc_unread(g_held[p]))) {
         npad_name(p, nb, sizeof nb); LOG("controller '%s' disconnected: player %d (npad %s) is free", pad_name(g_held[p]), p + 1, nb);
         g_held[p].extendedGamepad.valueChangedHandler = nil;
+        if (!jc1_gc_unread(g_held[p])) pad_lights(g_held[p], -1);   // pad_jc1_mac.h drives an original Joy-Con's own lights over HID
         dm_motion_detach(g_held[p], p);
         dm_haptics_apple_controller(p, nil);
         pad_slot_free(&g_slots, (__bridge const void *)g_held[p]); g_held[p] = nil;
         dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     }
     for (GCController *c in now) if (c.extendedGamepad && c != gone && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) {
-        if (hidpad_gc_unread(c)) { pad_keep_system_buttons(c); c.extendedGamepad.valueChangedHandler = nil; continue; }   // its model's pads are read from IOKit; Home and Capture stay out of macOS's hands
+        if (pad_gc_unread(c)) { pad_keep_system_buttons(c); c.extendedGamepad.valueChangedHandler = nil; continue; }   // read from IOKit; Home and Capture stay out of macOS's hands
         if (g_press_to_join) {   // a player at its first button (pad_read)
             pad_keep_system_buttons(c);
-            if (!c.extendedGamepad.valueChangedHandler) LOG("controller '%s' connected: press a button to play (DM_PAD_PRESS_TO_JOIN)", pad_name(c));
+            if (!c.extendedGamepad.valueChangedHandler) {
+                if (c.playerIndex != GCControllerPlayerIndexUnset) pad_lights(c, -1);
+                LOG("controller '%s' connected: press a button to play (DM_PAD_PRESS_TO_JOIN)", pad_name(c));
+            }
             c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; pad_read(g); };
             continue;
         }
         int p = pad_slot_take(&g_slots, (__bridge const void *)c, pad_name(c));
-        if (p < 0) { LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS); continue; }
-        g_held[p] = c; pad_keep_system_buttons(c);
+        if (p < 0) {
+            if (c.playerIndex != GCControllerPlayerIndexUnset) pad_lights(c, -1);
+            LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS);
+            continue;
+        }
+        g_held[p] = c; pad_keep_system_buttons(c); pad_lights(c, p);
         c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; pad_read(g); };
         dm_motion_attach(c, p);
         npad_name(p, nb, sizeof nb); LOG("controller '%s' connected: player %d (npad %s)%s", pad_name(c), p + 1, nb, c.motion.hasRotationRate ? ", with motion (gyro)" : "");
@@ -325,7 +421,8 @@ static void pads_changed(GCController *gone) {
     }
     hidpad_twins_take(gone);   // the pads of a model GameController lists fewer of, a player each
     dm_pad_players(pad_slot_mask(&g_slots));
-    pro_players_changed(gone);
+    hidpad_kp20_pair(gone);   // a Betop Kunpeng 20's sticks from its HID reports (pad_hid_mac.h)
+    pads_motion_changed(gone);
     cp_poll();   // a controller came or went while the controller applet's prompt is up
 }
 // Display sleep: macOS counts keyboard and mouse input as user activity, not a controller's, so in controller-only play the display dims and locks; the latency
@@ -347,6 +444,7 @@ static void pads_release(void) {
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
     for (hid_pad *d = g_hidpads; d; d = d->next) { int p = pad_slot_of(&g_slots, d); if (p >= 0) dm_pad_set_player(p, 0, 0, 0, 0, 0); }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int p = s2pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) { int p = jc1pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
 }
 static void hidpad_motion_clear(void) {   // the gyro of identical Pro Controllers read from IOKit (pad_hid_mac.h)
     for (hid_pad *d = g_hidpads; d; d = d->next) { int p = d->twin && hidpad_is_pro(d) ? pad_slot_of(&g_slots, d) : -1; if (p >= 0) dm_motion_clear_hid(p); }
@@ -357,25 +455,43 @@ static void pads_reread(void) {
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p].extendedGamepad) pad_read(g_held[p].extendedGamepad);
     for (hid_pad *d = g_hidpads; d; d = d->next) hidpad_read(d);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1pad_read(d);
 }
 static void hq_close(void);
-static void input_release(void) {
-    hq_close();   // the prompt or the hold indicator, if one is up: the Games app the system opens for Home takes the focus too
-    [NSCursor setHiddenUntilMouseMoves:NO];
-    display_awake(0);
-    g_input_on = 0;
-    dm_motion_pro_active(0); hidpad_motion_clear();
-    dm_switch2_active(0);
+static void kbd_release(void) {
     g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
-    pads_release();
 }
-static void input_resume(void) {
-    display_awake(1);
-    g_input_on = 1;
-    dm_motion_pro_active(1);
-    dm_switch2_active(1);
-    pads_reread();
+// What a change of focus, minimize or modal state lets go and takes up again (front_mac_input.h). Without DM_PAD_BACKGROUND keyboard and controllers go together, as before;
+// with it a window that is no longer key releases the keyboard and the mouse only, and GameController keeps delivering the controllers' events (button-ups included)
+static void input_apply(front_mac_input_diff d) {
+    if (d.gc_bg_changed) GCController.shouldMonitorBackgroundEvents = g_in.gc_bg ? YES : NO;
+    if (d.kbd_release || d.pad_release) gm_release();   // the in-game menu stays up; what was held for it is let go (no key-up comes to a window that is not key)
+    if (d.kbd_release) kbd_release();
+    if (d.pad_release) {
+        dm_motion_pro_active(0); hidpad_motion_clear();
+        dm_switch2_active(0); dm_jc1_active(0);
+        pads_release();
+    }
+    if (d.pad_resume) {
+        dm_motion_pro_active(1);
+        dm_switch2_active(1); dm_jc1_active(1);
+        pads_reread();
+    }
+}
+static void input_sync(int key, int miniaturized, int modal) { input_apply(front_mac_input_sync(&g_in, key, miniaturized, modal)); }
+// The window stops taking input (no longer key, minimized, a modal box up): the prompt or the hold indicator closes, if one is up (the Games app the system opens for Home takes the focus too)
+static void input_lost(void) { hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0); }
+static void input_modal_begin(void) {
+    input_lost();
+    g_text_box = 1;
+    input_sync(g_win ? g_win.isKeyWindow : 0, g_win ? g_win.miniaturized : 0, 1);
+}
+static void input_modal_end(void) {
+    g_text_box = 0;
+    int key = g_win && g_win.isKeyWindow;
+    display_awake(key);
+    input_sync(key, g_win ? g_win.miniaturized : 0, 0);
 }
 // Raw HID gamepads (pad_hid_mac.h): a player slot each, as a GameController controller, named by the device's product name. Identical pads that GameController lists
 // fewer of are read the same way, an identical Pro Controller from its report 0x30.
@@ -385,14 +501,14 @@ static void input_resume(void) {
 // GameController lists, so it is a player at its connection unless the setting is on
 static int hidpad_first_press(const hid_pad *d) { return !g_merge && (g_press_to_join || !d->twin); }
 static void hidpad_read(hid_pad *d) {
-    if (!g_input_on || hq_blocks_input(g_hq.phase)) return;
+    if (!g_in.pad_on || hq_blocks_input(g_hq.phase)) return;
     int p = g_merge ? 0 : pad_slot_of(&g_slots, d);
     int pro = d->twin && hidpad_is_pro(d);
     if (p < 0 && (!hidpad_first_press(d) || !(pro ? d->pro_m : pad_hid_buttons(&d->st)) || (p = pad_join(d, d->name)) < 0)) return;   // joins at its first button
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
-    if (pro) { pad_set(p, d->pro_m, d->pro_s[0], d->pro_s[1], d->pro_s[2], d->pro_s[3]); return; }
+    if (pro) { pad_set(p, PAD_MAP_NINTENDO, PAD_PRO_DEAD_PCT / 100.f, d->pro_m, d->pro_s[0], d->pro_s[1], d->pro_s[2], d->pro_s[3]); return; }   // an identical Pro Controller (pad_pro.h)
     int32_t s[4]; pad_hid_sticks(&d->st, s);
-    pad_set(p, pad_hid_buttons(&d->st), s[0], s[1], s[2], s[3]);
+    pad_set(p, 0, PAD_HID_DEAD, pad_hid_buttons(&d->st), s[0], s[1], s[2], s[3]);   // by position, as a GameController pad: the Button layout row applies (D5)
 }
 static void hidpad_attach(hid_pad *d) {
     if (hidpad_first_press(d)) { LOG("controller '%s' (HID) connected: press a button to play%s", d->name, g_press_to_join ? " (DM_PAD_PRESS_TO_JOIN)" : ""); hidpad_read(d); return; }
@@ -403,10 +519,11 @@ static void hidpad_attach(hid_pad *d) {
     hidpad_read(d);
 }
 static void hidpad_motion(hid_pad *d, const pro_motion_sample *s, int n) {
-    int p = g_input_on && !g_merge ? pad_slot_of(&g_slots, d) : -1; if (p < 0) return;
+    int p = g_in.pad_on && !g_merge ? pad_slot_of(&g_slots, d) : -1; if (p < 0) return;
     for (int i = 0; i < n; i++) dm_motion_set_hid(p, s[i].acc, s[i].rot, s[i].ns);
 }
 static void hidpad_models_changed(void) { pads_changed(nil); }
+static void hidpad_kp20_moved(void) { if (g_kp20_gc.extendedGamepad) pad_read(g_kp20_gc.extendedGamepad); }   // GameController sends no change for sticks it does not read
 static void hidpad_detach(hid_pad *d) {   // d is already off g_hidpads
     if (g_merge) {   // as pads_changed: released when the last controller goes away
         LOG("controller '%s' (HID) disconnected", d->name);
@@ -423,14 +540,25 @@ static void hidpad_detach(hid_pad *d) {   // d is already off g_hidpads
 // Switch 2 controllers over Bluetooth LE (pad_switch2_apple.h): a pad is a player's controller, as a GameController one or a raw HID pad
 static int s2pad_player(s2_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
 // DM_PAD_MERGE: player 1's rumble follows the controller last used, as pad_read hands it to a GameController one
-static void merge_rumble_to_s2(int on) {
-    if (!g_merge || g_merge_s2_rumble == on) return;
-    g_merge_s2_rumble = on; dm_haptics_apple_set_sink(0, on ? dm_switch2_rumble : NULL);
+static void merge_rumble_to(void (*sink)(const dm_haptic_state *)) {
+    if (!g_merge || g_merge_sink == sink) return;
+    g_merge_sink = sink; dm_haptics_apple_set_sink(0, sink);
 }
-static int s2pad_blocked(void) { return !g_input_on || hq_blocks_input(g_hq.phase) || cp_blocks_input(g_cp.phase); }   // no input to the game (focus lost, the Home or controller prompt up): its Joy-Con states are not sent (pad_switch2_apple.m)
+static int s2pad_blocked(void) { return !g_in.pad_on || hq_blocks_input(g_hq.phase) || cp_blocks_input(g_cp.phase); }   // no input to the game (controllers paused, the Home or controller prompt up): its Joy-Con states are not sent (pad_switch2_apple.m)
+static const s2_pad *g_s2_capture_down[8];   // the Switch 2 pads whose Capture is held (dropped in s2pad_detach)
+static int s2_capture_edge(const s2_pad *d, int held) {   // 1 at the press only
+    int at = -1, free_at = -1;
+    for (int i = 0; i < 8; i++) { if (g_s2_capture_down[i] == d) at = i; else if (!g_s2_capture_down[i] && free_at < 0) free_at = i; }
+    if (!held) { if (at >= 0) g_s2_capture_down[at] = NULL; return 0; }
+    if (at >= 0) return 0;
+    if (free_at >= 0) g_s2_capture_down[free_at] = d;
+    return 1;
+}
 static void s2pad_read(s2_pad *d) {
+    if (!g_in.pad_on) return;
     hq_poll();   // Home and the prompt's A and B come from these pads too
-    if (!g_input_on || hq_blocks_input(g_hq.phase)) return;
+    if (hq_blocks_input(g_hq.phase)) return;
+    if (s2_capture_edge(d, s2_pad_capture(&d->st))) mac_capture();   // Capture's press: a screenshot
     int p = s2pad_player(d);
     uint64_t m; int32_t s[4]; if (!s2_pad_input(&d->st, &m, s)) return;
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
@@ -438,8 +566,8 @@ static void s2pad_read(s2_pad *d) {
         dm_haptics_apple_set_sink(p, dm_switch2_rumble);   // its rumble goes over Bluetooth, not to a Core Haptics engine
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
-    if (m) merge_rumble_to_s2(1);
-    pad_set(p, m, s[0], s[1], s[2], s[3]);
+    if (m) merge_rumble_to(dm_switch2_rumble);
+    pad_set(p, PAD_MAP_NINTENDO, S2_DEAD_SHARE, m, s[0], s[1], s[2], s[3]);   // a Nintendo pad with its own dead zone (switch2_proto.h)
 }
 static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its first button press); 0: no free player (pad_switch2_apple.h)
     if (g_press_to_join && !g_merge) { LOG("controller '%s' (Bluetooth) connected: press a button to play (DM_PAD_PRESS_TO_JOIN)", d->name); cp_poll(); return 1; }
@@ -451,9 +579,10 @@ static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its 
     return 1;
 }
 static void s2pad_detach(s2_pad *d) {   // d is already off g_s2pads
+    s2_capture_edge(d, 0);
     if (g_merge) {
         LOG("controller '%s' (Bluetooth) disconnected", d->name);
-        if (!dm_switch2_pads()) merge_rumble_to_s2(0);
+        if (!dm_switch2_pads() && g_merge_sink == dm_switch2_rumble) merge_rumble_to(NULL);
         if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
         return;
     }
@@ -464,6 +593,44 @@ static void s2pad_detach(s2_pad *d) {   // d is already off g_s2pads
     dm_pad_players(pad_slot_mask(&g_slots));
     cp_poll();   // one player fewer
 }
+// Original Joy-Cons read from their HID reports (pad_jc1_mac.h): a pad is one Joy-Con or a left and a right one, a player from its first button press as a raw HID pad
+// (hidpad_first_press: with or without DM_PAD_PRESS_TO_JOIN), whose rumble goes to the Joy-Cons themselves
+static int jc1pad_player(jc1_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
+static int jc1pad_blocked(void) { return s2pad_blocked(); }
+static void jc1pad_read(jc1_pad *d) {
+    if (!g_in.pad_on) return;
+    hq_poll();   // Home and the prompt's A and B come from these pads too
+    if (hq_blocks_input(g_hq.phase)) return;
+    int p = jc1pad_player(d);
+    uint64_t m; int32_t s[4]; if (!jc1_pad_state(d, &m, s)) return;
+    if (p < 0) {   // joins at its first button
+        if (!m || (p = pad_join(d, d->name)) < 0) return;
+        dm_haptics_apple_set_sink(p, dm_jc1_rumble);
+    }
+    if (cp_poll()) return;   // the controller applet's prompt has the controllers
+    if (m) merge_rumble_to(dm_jc1_rumble);
+    pad_set(p, PAD_MAP_NINTENDO, PAD_PRO_DEAD_PCT / 100.f, m, s[0], s[1], s[2], s[3]);   // Joy-Cons, their sticks through pad_pro.h's dead zone
+}
+static void jc1pad_attach(jc1_pad *d) {
+    if (g_merge) LOG("controller '%s' (HID) connected: player 1 (DM_PAD_MERGE)", d->name);
+    else { LOG("controller '%s' (HID) connected: press a button to play", d->name); cp_poll(); }   // one more controller waiting to join
+    jc1pad_read(d);
+}
+static void jc1pad_detach(jc1_pad *d) {   // d is already off g_jc1_pads
+    if (g_merge) {
+        LOG("controller '%s' (HID) disconnected", d->name);
+        if (!g_jc1_pads && g_merge_sink == dm_jc1_rumble) merge_rumble_to(NULL);
+        if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
+        return;
+    }
+    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { cp_poll(); return; }   // one that had not joined: one fewer waiting
+    dm_haptics_apple_set_sink(p, NULL);
+    npad_name(p, nb, sizeof nb); LOG("controller '%s' (HID) disconnected: player %d (npad %s) is free", d->name, p + 1, nb);
+    dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    dm_pad_players(pad_slot_mask(&g_slots));
+    cp_poll();   // one player fewer
+}
+static void jc1_models_changed(void) { pads_changed(nil); }
 // Quit with the Home button (home_quit.h, LNPANDY/NX2Apple#336): held for 2 s it opens the prompt (home_quit_mac.h) over the game's view, A quits through the same path as ⌘Q
 // (NSApp terminate, so the save writer and the other exit handlers run as there), B or Home closes it. While the prompt is open the game is told it lost the focus, as the
 // Switch's HOME menu does, and gets no controller input or touch; the keyboard and ⌘Q work as always. DM_HOME_QUIT=0 turns it off
@@ -473,11 +640,12 @@ static NSView *g_hq_hold, *g_hq_prompt; static CAShapeLayer *g_hq_ring;
 static char g_hq_text[HQ_TEXTS][256];
 static void hq_start(void) {
     g_hq_on = hq_enabled(getenv("DM_HOME_QUIT"));
+    g_hq.no_quit = !g_hq_on;   // a press still opens the in-game menu
     char title[256]; snprintf(title, sizeof title, "Quit %s?", DM_GAME_NAME);
     const char *def[HQ_TEXTS] = {"Keep holding to quit", title, "Unsaved progress will be lost.", "Quit", "Cancel"};
     const char *text = getenv("DM_HOME_QUIT_TEXT");   // a front end's, in the player's language: one line per text, in home_quit.h's order
     for (int i = 0; i < HQ_TEXTS; i++) hq_text_line(text, i, def[i], g_hq_text[i], sizeof g_hq_text[i]);
-    LOG("front end: hold the Home button to quit %s", g_hq_on ? "is on" : "is off (DM_HOME_QUIT=0)");
+    LOG("front end: hold the Home button to quit %s; a short press opens the in-game menu", g_hq_on ? "is on" : "is off (DM_HOME_QUIT=0)");
 }
 // The Home button setting for apps, once, when the first controller is there (GameController reads it only while one is connected): "system" in the log
 // explains a hold that does nothing, since the system keeps Home whatever the host asks. A front end reads the setting itself (GCControllerHomeButtonSettingsManager)
@@ -499,6 +667,7 @@ static void hq_buttons(int *home, int *a, int *b, GCController **holder) {
         *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed;
     }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { if (s2_pad_home(&d->st)) *home = 1; s2_pad_ab(&d->st, a, b); }   // Switch 2 controllers: no GCController, so no holder (the prompt shows the default A / B symbols)
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) { if (jc1_pad_home(d)) *home = 1; jc1_pad_ab(d, a, b); }   // original Joy-Cons read from HID (pad_jc1_mac.h)
 }
 static void hq_fade(NSView *v, int in) {
     if (!v) return;
@@ -527,7 +696,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         break;
     }
     case HQ_SETTLE:
-        hq_hide_prompt(); dm_focus_set(1);
+        hq_hide_prompt(); if (g_win.isKeyWindow || g_focus_keep) dm_focus_set(1);   // with DM_PAD_BACKGROUND the prompt can close while another app is active
         LOG("front end: quit prompt closed, the game goes on");
         break;
     case HQ_IDLE:
@@ -539,13 +708,19 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         break;
     }
 }
+static void gm_toggle(const char *by);
 static void hq_poll(void) {
-    static int busy; if (!g_hq_on || !g_win || busy) return;
+    static int busy; if (!g_win || busy) return;
     busy = 1;
     int home, a, b; GCController *holder = nil; hq_buttons(&home, &a, &b, &holder);
+    if (gm_blocks_input(g_gm)) {   // the in-game menu is up (or settling): a new press of Home closes it, and no hold begins under it
+        if (home && !g_hq.home && g_gm == GM_OPEN) gm_toggle("Home");
+        g_hq.home = home; busy = 0; return;
+    }
     double now = CACurrentMediaTime();
     hq_phase was = g_hq.phase, ph = hq_step(&g_hq, now, home, a, b);
     if (ph != was) hq_changed(was, ph, holder);
+    if (hq_take_tap(&g_hq)) { busy = 0; gm_toggle("Home"); return; }   // a short press: the in-game menu
     double fill = hq_ring(&g_hq, now);
     if (fill >= 0) {
         if (!g_hq_hold) { NSView *cv = g_win.contentView; CAShapeLayer *ring = nil; g_hq_hold = hq_hold_view(cv.bounds, @(g_hq_text[HQ_TEXT_HOLD]), &ring); g_hq_ring = ring; [cv addSubview:g_hq_hold]; hq_fade(g_hq_hold, 1); }
@@ -569,11 +744,13 @@ static void cp_buttons(int *a, int *b) {
     for (GCController *c in GCController.controllers) { GCExtendedGamepad *g = c.extendedGamepad; if (g) { *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed; } }
     for (hid_pad *d = g_hidpads; d; d = d->next) { uint64_t m = d->twin && hidpad_is_pro(d) ? d->pro_m : pad_hid_buttons(&d->st); *a |= !!(m & DM_BTN_A); *b |= !!(m & DM_BTN_B); }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2_pad_ab(&d->st, a, b);   // Switch 2 controllers (pad_switch2_apple.h)
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1_pad_ab(d, a, b);             // original Joy-Cons read from HID (pad_jc1_mac.h)
 }
 static int cp_waiting(void) {   // connected controllers that are no player yet
     if (g_merge) return 0;
     int n = 0;
-    for (GCController *c in GCController.controllers) if (c.extendedGamepad && !hidpad_gc_unread(c) && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) n++;
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad && !pad_gc_unread(c) && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) n++;
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) if (pad_slot_of(&g_slots, d) < 0) n++;
     for (hid_pad *d = g_hidpads; d; d = d->next) if (pad_slot_of(&g_slots, d) < 0) n++;
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) if (pad_slot_of(&g_slots, d) < 0) n++;
     return n;
@@ -621,22 +798,148 @@ int front_ctrl_support(int min, int max) {
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     return g_cp_ok;
 }
+// ---------- The in-game menu: the iPhone's panel over the game (dm/mac/GameMenuMac.swift builds and draws it; GameMenu.swift's rows) ----------
+// It opens with a short press of the controller's Home (hq_poll: a hold still quits), Escape (GM_OPEN_KEY, which the game's key map leaves free) and the app menu's Game Menu… (⌘,),
+// and closes with Home and Game Menu… again, its own B, + and Close, or a click beside it. The game keeps running under it, as on the iPhone, and gets no controller, keyboard or
+// mouse input meanwhile (pad_set, on_key): each controller's buttons and left stick, and the keys, are handed to the panel as GM_* bits whenever they change (game_menu_input.h),
+// so nothing polls while it is shut or open. Once it closes the game reads its controllers again only when nothing is held (GM_SETTLE), so the press that closed it never reaches
+// the game. The log says when it opens and closes (dm_front_menu_set, which also marks the frames made under it). The rows the game takes at once apply through dm_setting_live below
+bool dm_mac_game_menu_open(void *view, uint32_t held);   // GameMenuMac.swift
+void dm_mac_game_menu_close(void);
+void dm_mac_game_menu_input(uint32_t bits);
+static uint32_t g_gm_pad[DM_PLAYERS], g_gm_keys;   // each player's controller and the keyboard, as the panel reads them
+static uint32_t gm_held(void) { uint32_t b = g_gm_keys; for (int p = 0; p < DM_PLAYERS; p++) b |= g_gm_pad[p]; return b; }
+static void gm_changed(void) {   // an input changed while the menu has the input
+    uint32_t held = gm_held();
+    if (g_gm == GM_OPEN) { dm_mac_game_menu_input(held); return; }
+    if ((g_gm = gm_settle(g_gm, held)) == GM_CLOSED) pads_reread();   // nothing held: the game reads each controller as it is now
+}
+static void gm_pad(int p, uint64_t m, int32_t lx, int32_t ly) {
+    if (p < 0 || p >= DM_PLAYERS) return;
+    uint32_t b = gm_bits(m, lx, ly);
+    if (b == g_gm_pad[p]) return;
+    g_gm_pad[p] = b; gm_changed();
+}
+static void gm_release(void) {
+    if (g_gm == GM_CLOSED) return;
+    memset(g_gm_pad, 0, sizeof g_gm_pad); g_gm_keys = 0;
+    gm_changed();
+}
+static void gm_open(const char *by) {
+    if (g_gm == GM_OPEN || !g_win || !g_in.kbd_on || cp_blocks_input(g_cp.phase) || hq_blocks_input(g_hq.phase)) return;
+    g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();   // nothing the game held stays pressed under the menu
+    if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    pads_release();
+    g_gm = GM_OPEN; memset(g_gm_pad, 0, sizeof g_gm_pad); g_gm_keys = 0;
+    pads_reread();   // each controller as it is now, into the menu's bits: a button held at the opening counts once it was let go
+    if (!dm_mac_game_menu_open((__bridge void *)g_win.contentView, gm_held())) { g_gm = GM_CLOSED; pads_reread(); return; }
+    dm_front_menu_set(1, by);
+}
+static void gm_toggle(const char *by) { if (g_gm == GM_OPEN) dm_mac_game_menu_close(); else if (g_gm == GM_CLOSED) gm_open(by); }
+// GameMenuMac.swift: the panel closed (its B, +, Close, a click beside it, Home, Game Menu…, a row that closes it first): the game has its input once nothing is held
+void dm_gamepad_panel_closed(void) {
+    if (g_gm != GM_OPEN) return;
+    g_gm = GM_SETTLE; dm_front_menu_set(0, "game menu");
+    gm_changed();
+}
+// A key while the menu has the keyboard (its moves: gm_key), or Escape opening it; 1 when it took the key. A key that was down when the menu opened is let go into nothing
+static int gm_key_event(NSEvent *e, int down) {
+    if (g_gm == GM_CLOSED) {
+        if (!down || e.keyCode != GM_OPEN_KEY) return 0;
+        gm_open("Escape"); return 1;
+    }
+    uint32_t b = gm_key(e.keyCode);
+    if (!b) return g_gm == GM_OPEN;   // a key the menu has no use for: nothing while it is up, the game's once it has closed
+    uint32_t was = g_gm_keys;
+    g_gm_keys = down ? (g_gm_keys | b) : (g_gm_keys & ~b);
+    if (g_gm_keys != was) gm_changed();
+    return 1;
+}
+@interface DmGameMenuTarget : NSObject @end
+@implementation DmGameMenuTarget
+- (void)gameMenu:(id)sender { (void)sender; gm_toggle("menu bar"); }   // the app menu's Game Menu… (⌘,)
+@end
+static DmGameMenuTarget *g_game_menu_target;
+// A controller GameController does not list is there (a raw HID pad, a Switch 2 pad, Joy-Cons read from HID): the panel shows its ring and button hints
+bool dm_mac_pads_any(void) { return g_hidpads || g_jc1_pads || dm_switch2_pads(); }
+
+// The in-game menu's picks go into the environment under one lock (dm_setting_env, from GameMenu.swift), and a host thread that reads one of those variables while the game runs
+// copies it under the same lock (front_env_copy, front.h), as on the iPhone (front_ios.m): DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN and DM_POST_AA on the present thread, DM_PRESET,
+// DM_FRAMEGEN and DM_FPS_CTL once a second (nvn_framegen.inc, hle_fctl.c), DM_NVN_LOSSY at most once a second as render targets are made (nvn_mtl.m lossy_mode). The others the Mac's menu sets are read on the main thread
+static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
+void dm_setting_env(const char *env, const char *value) { pthread_mutex_lock(&g_env_lock); setenv(env, value, 1); pthread_mutex_unlock(&g_env_lock); }
+int front_env_copy(const char *name, char *out, size_t cap) {
+    pthread_mutex_lock(&g_env_lock);
+    const char *e = getenv(name);
+    if (cap) strlcpy(out, e ? e : "", cap);
+    pthread_mutex_unlock(&g_env_lock);
+    return e != NULL;
+}
+void mtl_present_upscale_set(const char *mode);   // nvn_mtl.m: the present thread takes each at its next present
+void mtl_present_sharpen_set(const char *level);
+void mtl_present_aa_set(const char *mode);
+// The settings the Mac's in-game menu offers (GameMenu.swift), each taking effect while the game runs; the others wait for the next start, as the menu says. value NULL: only whether
+// env is one of them; otherwise apply it (the menu has saved it and put it in the environment, dm_setting_env). The iPhone's list (front_ios.m) less what the Mac has no row for
+// (Picture, Vitals, the touch controls, Low Power Mode's hold) and with Display mode, which enters or leaves full screen. Console mode changes as on a Switch put in or taken out
+// of its dock. Main thread
+bool dm_setting_live(const char *env, const char *value) {
+    if (!env || !g_win) return false;
+    if (!strcmp(env, "DM_OPMODE")) {
+        if (value) { int m = atoi(value) ? 1 : 0; dm_set_opmode(m); LOG("front end: console mode %s (in-game menu)", m ? "docked" : "handheld"); }
+        return true;
+    }
+    if (!strcmp(env, "DM_PRESENT_UPSCALE")) { if (value) { mtl_present_upscale_set(value); LOG("front end: upscaling %s (in-game menu)", value); } return true; }
+    if (!strcmp(env, "DM_PRESENT_SHARPEN")) { if (value) { mtl_present_sharpen_set(value); LOG("front end: sharpening %s (in-game menu)", value); } return true; }
+    if (!strcmp(env, "DM_POST_AA")) { if (value) { mtl_present_aa_set(value); LOG("front end: anti-aliasing %s (in-game menu)", value); } return true; }
+    if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
+    if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }   // the Controller rows: the host's map replaced at once (pad_map.h)
+    if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }   // as on the iPhone (front_ios.m): nvn_framegen.inc reads it once a second
+    if (!strcmp(env, "DM_FULLSCREEN")) {
+        if (value) {
+            int want = strcmp(value, "0") != 0, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+            if (want != full) [g_win toggleFullScreen:nil];
+            LOG("front end: display mode %s (in-game menu)", want ? "fullscreen" : "window");
+        }
+        return true;
+    }
+    return false;
+}
+// Nothing the Mac's front end holds while the game runs (the iPhone's Picture under Ultrawide)
+bool dm_setting_held(const char *env) { (void)env; return false; }
+const char *dm_setting_held_value(const char *env) { (void)env; return NULL; }
+// Why a live setting does nothing at the moment, as only the running game knows it: the present's last outcome for Upscaling, Sharpening and Anti-aliasing, and Frame generation's
+// status (front_setting.h)
+const char *dm_setting_why(const char *env) {
+    if (!g_win) return NULL;
+    if (env && !strcmp(env, "DM_FRAMEGEN")) { char v[4]; int want = front_env_copy("DM_FRAMEGEN", v, sizeof v) && !strcmp(v, "1"); return front_setting_framegen_why(mtl_framegen_why(), want, "Mac"); }   // the row's status (front_setting.h)
+    if (env && !strcmp(env, "DM_MOTION")) return front_setting_motion_why(env, dm_pad_map_motion_started_off(), !(dm_pad_map().flags & PAD_MAP_MOTION_OFF));
+    return front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 0);
+}
+// MetalFX upscaled at the last present: the menu leaves out the launcher's hint for the row
+bool dm_setting_working(const char *env) { return env && g_win && !strcmp(env, "DM_PRESENT_UPSCALE") && mtl_present_fx_why() == DM_FX_UPSCALED; }
+
 static void pads_start(void) {
     const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
     e = getenv("DM_KBD_PLAYER"); g_kbd_own = !g_merge && e && !strcmp(e, "own");
     e = getenv("DM_PAD_PRESS_TO_JOIN"); g_press_to_join = !g_merge && e && atoi(e);
+    front_mac_input_init(&g_in, front_mac_pad_background(getenv("DM_PAD_BACKGROUND")), g_win ? g_win.isKeyWindow : 1, g_win ? g_win.miniaturized : 0);
+    if (g_in.gc_bg) GCController.shouldMonitorBackgroundEvents = YES;
     static const char kbd = 0;
     if (g_kbd_own) pad_slot_take(&g_slots, &kbd, "keyboard");   // holds player 1 for good
     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : g_kbd_own ? "the keyboard is player 1, each controller a player of its own from player 2 on (DM_KBD_PLAYER=own)"
                                                                            : "each controller is a player of its own, the keyboard plays with player 1");
     if (g_press_to_join) LOG("front end: a controller becomes a player at its first button press, the lowest player free (DM_PAD_PRESS_TO_JOIN)");
+    if (g_in.pad_bg) LOG("front end: controllers stay active while another app is in front (DM_PAD_BACKGROUND); minimizing the window still releases them");
     hq_start();
+    (void)dm_pad_map();   // the player's controller map (pad_map.h) read from the environment now, on the main thread before the in-game menu can change it (dm_setting_live)
     pads_changed(nil);
     hq_log_setting();
     dm_motion_pro_start(pro_devices_changed);
+    dm_jc1_start(g_merge);
     hidpad_start();
     static const dm_switch2_front s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked};
     dm_switch2_start(&s2front);
+    if (!g_in.pad_on) { dm_motion_pro_active(0); dm_switch2_active(0); dm_jc1_active(0); }
 }
 
 // Mouse as a single-point touchscreen (front.h dm_touch_set): left button down / drag = finger 0, release = lifted. The content view takes the clicks,
@@ -646,9 +949,14 @@ static _Atomic double g_picture_aspect = 16.0 / 9.0;
 void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
 @interface DmGameView : NSView @end
 @implementation DmGameView
+- (void)toggleStickMotion:(NSMenuItem *)sender {   // Controls → Right Stick Motion (⌘⇧G): hle_hid.c dm_stick_motion_set
+    int enabled = !dm_stick_motion_enabled();
+    dm_stick_motion_set(enabled);
+    sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+}
 - (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
 - (void)mouseDragged:(NSEvent *)e {
-    if (!g_input_on) return;
+    if (!g_in.kbd_on) return;
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
     if (w <= 0 || h <= 0) return;
@@ -835,6 +1143,12 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 // short (section headers, labels, one row per cheat, a pair as one row, "set" cheats applied on click), the other builds'
 // files when none of this build is loaded, and Reload cheats (⌘R) / Open cheats folder. A click here also refreshes the
 // panel when one exists, so the two never disagree
+@interface DmCaptureTarget : NSObject
+@end
+@implementation DmCaptureTarget
+- (void)takeScreenshot:(id)sender { (void)sender; mac_capture(); }
+@end
+static DmCaptureTarget *g_capture_target;
 @interface DmCheatsMenuDelegate : NSObject <NSMenuDelegate>
 @end
 @implementation DmCheatsMenuDelegate
@@ -899,6 +1213,36 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
     [g_cheats_panel show];
 }
 @end
+// The Amiibo menu (hle_sdk16.c), rebuilt on every open
+@interface DmAmiiboMenuDelegate : NSObject <NSMenuDelegate>
+@end
+@implementation DmAmiiboMenuDelegate
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    [menu removeAllItems];
+    NSMenuItem *scan = [menu addItemWithTitle:@"Scan Amiibo…" action:@selector(scanAmiibo:) keyEquivalent:@"a"];
+    scan.target = self; scan.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    char name[128]; int have = dm_amiibo_name(name, sizeof name);
+    NSMenuItem *rm = [menu addItemWithTitle:have ? [NSString stringWithFormat:@"Remove %@", @(name)] : @"No amiibo on the reader" action:have ? @selector(removeAmiibo:) : nil keyEquivalent:@""];
+    rm.target = self; rm.enabled = have != 0;
+}
+- (void)scanAmiibo:(NSMenuItem *)it {
+    (void)it; NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.message = @"Choose an amiibo dump (.bin)"; panel.allowsMultipleSelection = NO; panel.canChooseDirectories = NO;
+    [panel beginWithCompletionHandler:^(NSModalResponse r) {
+        if (r != NSModalResponseOK || !panel.URL) return;
+        int rc = dm_amiibo_scan(panel.URL.fileSystemRepresentation);
+        if (rc <= 0) {
+            NSAlert *a = [NSAlert new];
+            a.messageText = rc < 0 ? @"Amiibo already on the reader" : @"Not an amiibo dump";
+            a.informativeText = rc < 0 ? @"Remove the current amiibo or wait for the game to finish reading it before scanning another."
+                                       : @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).";
+            [a runModal];
+        }
+    }];
+}
+- (void)removeAmiibo:(NSMenuItem *)it { (void)it; dm_amiibo_remove(); }
+@end
+static DmAmiiboMenuDelegate *g_amiibo_menu;
 static DmCheatsMenuDelegate *g_cheats_menu;   // NSMenu keeps its delegate unretained
 
 @implementation DmCheatsPanel {
@@ -1582,11 +1926,15 @@ void front_run(void (*guest)(void)) {
         // DM_WINDOW_TOP=1 orders it in front without activation and keeps it above other apps' windows; the log names every change of the window's visibility either way
         if (getenv("DM_WINDOW_TOP") && atoi(getenv("DM_WINDOW_TOP"))) { win.level = NSFloatingWindowLevel; [win orderFrontRegardless]; LOG("front end: window kept in front (DM_WINDOW_TOP)"); }
         [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeOcclusionStateNotification object:win queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-            (void)n; static int vis = -1; int v = (win.occlusionState & NSWindowOcclusionStateVisible) != 0; if (v == vis) return; vis = v;
+            (void)n; static int vis = -1; int v = (win.occlusionState & NSWindowOcclusionStateVisible) != 0; if (v == vis) return; vis = v; g_win_covered = !v;
             if (v) LOG("front end: window visible"); else LOG("front end: window covered (its display link fires about once a second: frame times measure nothing)"); }];
         // Main menu: AppKit runs ⌘ shortcuts only through menu items, so ⌘Q quits and ⌃⌘F toggles fullscreen from here (AppKit shows the item as Globe-F and keeps ⌃⌘F as a hidden twin)
         NSMenu *bar = [NSMenu new], *app = [NSMenu new], *wm = [[NSMenu alloc] initWithTitle:@"Window"];
         [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:app];
+        [app addItemWithTitle:@"Game Menu…" action:@selector(gameMenu:) keyEquivalent:@","].target = g_game_menu_target = [DmGameMenuTarget new];   // ⌘,: the in-game menu (gm_toggle)
+        [app addItem:NSMenuItem.separatorItem];
+        [app addItemWithTitle:@"Take Screenshot" action:@selector(takeScreenshot:) keyEquivalent:@"S"].target = g_capture_target = [DmCaptureTarget new];   // ⇧⌘S (the capital S adds Shift)
+        [app addItem:NSMenuItem.separatorItem];
         [app addItemWithTitle:[@"Quit " stringByAppendingString:@(DM_GAME_NAME)] action:@selector(terminate:) keyEquivalent:@"q"];
         // Cheats (hle_cheats.c): the rows rebuild on every open through the delegate, the same rows the file reload changes
         g_cheats_menu = [DmCheatsMenuDelegate new];
@@ -1598,11 +1946,31 @@ void front_run(void (*guest)(void)) {
         // Cheats menu has been opened once. Every open rebuilds them through the delegate as before
         [g_cheats_menu menuNeedsUpdate:cm];
         [[bar addItemWithTitle:@"Cheats" action:nil keyEquivalent:@""] setSubmenu:cm];
+        if (dm_game_imports("_ZN2nn3nfp")) {
+            g_amiibo_menu = [DmAmiiboMenuDelegate new];
+            NSMenu *am = [[NSMenu alloc] initWithTitle:@"Amiibo"];
+            am.delegate = g_amiibo_menu; am.autoenablesItems = NO;
+            [g_amiibo_menu menuNeedsUpdate:am];   // so that the key equivalent exists before the menu is first opened
+            [[bar addItemWithTitle:@"Amiibo" action:nil keyEquivalent:@""] setSubmenu:am];
+        }
         if (getenv("DM_CHEATS_WINDOW") && atoi(getenv("DM_CHEATS_WINDOW")))   // the Cheats panel open from the start (beside the game, not key)
             dispatch_async(dispatch_get_main_queue(), ^{ [g_cheats_menu showPanel:nil]; });
         [[bar addItemWithTitle:@"Window" action:nil keyEquivalent:@""] setSubmenu:wm];
         [wm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        // Controls, before Window: Right Stick Motion for a controller with no gyro (hle_hid.c stick_motion_sample; upstream NXNative 96b0cc329)
+        NSMenu *controls = [[NSMenu alloc] initWithTitle:@"Controls"];
+        NSMenuItem *stickMotion = [controls addItemWithTitle:@"Right Stick Motion" action:@selector(toggleStickMotion:) keyEquivalent:@"g"];
+        stickMotion.target = v;
+        stickMotion.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        stickMotion.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+        [[bar insertItemWithTitle:@"Controls" action:nil keyEquivalent:@"" atIndex:bar.numberOfItems - 1] setSubmenu:controls];
         NSApp.mainMenu = bar;
+        // A menu of this menu bar (Cheats, Window) opened over the game counts as a menu over the game too (the in-game menu itself is gm_open's): diagnostics only, the log says
+        // when one opens and closes ("front end: in-game menu open (menu bar)", hle_oe.c dm_front_menu_set) and the long-frame lines and 300-frame windows count the frames made
+        // while it was open (hle_nvn.c front_ui), so a hitch while the player read a menu is not taken for the game's. AppKit posts both notifications with the main menu as their
+        // object for any of its menus, on the main thread; a key equivalent (⌘R, ⌘Q) opens no menu and posts neither. Not while the in-game menu is up: its own open and close count
+        [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:bar queue:nil usingBlock:^(NSNotification *n) { (void)n; if (g_gm == GM_CLOSED) dm_front_menu_set(1, "menu bar"); }];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:bar queue:nil usingBlock:^(NSNotification *n) { (void)n; if (g_gm == GM_CLOSED) dm_front_menu_set(0, "menu bar"); }];
         const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
         if (fs && strcmp(fs, "0")) {
             // A game opened from a fullscreen app starts while macOS leaves that Space. Wait for activation and for the window to reach the active Space before asking for fullscreen
@@ -1657,12 +2025,13 @@ void front_run(void (*guest)(void)) {
         [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
         // DM_FOCUS_KEEP=1 (scripts/regress.py): the game stays in focus while its window is up, whichever app is active. Tears of the Kingdom stops presenting out of focus, so
         // another app taking the key window during an unattended run read as a hang (no frame after the last focus change)
-        static int keep = -1; if (keep < 0) keep = getenv("DM_FOCUS_KEEP") && atoi(getenv("DM_FOCUS_KEEP"));
-        [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_release(); if (!win.miniaturized && !g_text_box && !keep) dm_focus_set(2); }];
-        [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_resume(); dm_focus_set(1); }];
-        [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_release(); dm_focus_set(3); dm_audio_suspend(1); dm_gfx_suspend(1); }];
-        [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_gfx_suspend(0); dm_audio_suspend(0); dm_focus_set(2); }];
+        g_focus_keep = getenv("DM_FOCUS_KEEP") && atoi(getenv("DM_FOCUS_KEEP"));
+        [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_lost(); input_sync(0, win.miniaturized, g_text_box); if (!win.miniaturized && !g_text_box && !g_focus_keep) dm_focus_set(2); }];
+        [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; if (!g_text_box) display_awake(1); input_sync(1, win.miniaturized, g_text_box); dm_focus_set(1); }];
+        [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_lost(); input_sync(win.isKeyWindow, 1, g_text_box); dm_focus_set(3); dm_audio_suspend(1); dm_gfx_suspend(1); }];
+        [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_gfx_suspend(0); dm_audio_suspend(0); dm_focus_set(2); input_sync(win.isKeyWindow, 0, g_text_box); }];
         display_awake(win.isKeyWindow);   // the window may have become key (makeKeyAndOrderFront above) before these observers were installed
+        input_sync(win.isKeyWindow, win.miniaturized, g_text_box);
         // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)
         static guest_arg ga; ga.fn = guest;
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);
@@ -1717,7 +2086,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     dispatch_sync(dispatch_get_main_queue(), ^{
         // The box takes the keyboard and the mouse, so the game window never sees the key-up of the button or the touch-up of the click that opened it: nothing may stay pressed
         // while it is up, or the game reads the stuck button / touch the moment the box closes (Stardew Valley's character creation re-opened the keyboard endlessly)
-        g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
+        input_modal_begin();
         dm_touch_set(NULL, 0);
         int min_chars = g_swkbd_min_chars > 0 ? g_swkbd_min_chars : 0;
         NSString *info = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
@@ -1730,12 +2099,13 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
             f.stringValue = text ?: (initial ? @(initial) : @"");
             if (guide && *guide) f.placeholderString = @(guide);
             a.accessoryView = f; a.window.initialFirstResponder = f;
-            g_text_box = 1; r = [a runModal] == NSAlertFirstButtonReturn; g_text_box = 0;
+            r = [a runModal] == NSAlertFirstButtonReturn;
             text = f.stringValue;
             if (!r || (int)text.length >= min_chars) break;
             // On hardware the applet would not have accepted the shorter text (OK stayed disabled); a game that rejects it re-opens the keyboard for ever, so the box comes back with the rule instead
             info = [info stringByAppendingFormat:@"\nAt least %d characters are needed here.", min_chars];
         }
+        input_modal_end();
     });
     if (!r) return 0;
     (void)max_chars;                              // Truncation is done uniformly in hle_swkbd.c in UTF-16 units
@@ -1748,6 +2118,9 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
 // (EX_SOFTWARE), so a launcher or script that runs it sees a failed run: exit() runs the same atexit handlers as ⌘Q's terminate (the one will-terminate
 // observer, haptics_apple.m's, is an atexit handler too), whose exit status is 0
 void front_gpu_lost(void) {
+    int why = mtl_gpu_lost_why(), hang = why == 2, oom = why == 3;   // no GPU work finished for DM_GPU_LOST_S seconds (nvn_mtl.m gpu_watch), the GPU's memory full, or a revoked access
+    if (!g_layer && hang) die("GPU lost: no GPU work finished for DM_GPU_LOST_S seconds with work waiting");
+    if (!g_layer && oom) die("GPU lost: a command buffer came back out of GPU memory");
     if (!g_layer) die("GPU access revoked: macOS runs none of this process's GPU work any more");
     LOG("front end: the GPU no longer runs the game's work; telling the player and quitting");
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1757,8 +2130,10 @@ void front_gpu_lost(void) {
             NSAlert *a = [NSAlert new];
             a.alertStyle = NSAlertStyleCritical;
             a.messageText = [@"The GPU stopped running " stringByAppendingString:@(DM_GAME_NAME)];   // @(): the name is UTF-8, which %s would not read as such
-            a.informativeText = [NSString stringWithFormat:@"After a GPU error, macOS stopped running the game's GPU work, so nothing more can be drawn and the game quits. The log has the details. "
-                                                           "Please report it on GitHub with python3 scripts/bug_report.py %@, which collects the log.", @(DM_GAME_ID)];
+            a.informativeText = [NSString stringWithFormat:@"%@ The log has the details. Please report it on GitHub with python3 scripts/bug_report.py %@, which collects the log.",
+                                 oom ? @"The GPU ran out of memory, so the game quits rather than fill it further."
+                                 : hang ? @"The GPU finished none of the game's work for several seconds, so the game quits rather than stay frozen."
+                                      : @"After a GPU error, macOS stopped running the game's GPU work, so nothing more can be drawn and the game quits.", @(DM_GAME_ID)];
             [a addButtonWithTitle:@"Quit"];
             // An app opened in the background would leave the alert behind other apps' windows, and DM_WINDOW_TOP's floating game window would cover it
             [NSApp activateIgnoringOtherApps:YES];

@@ -7,6 +7,8 @@ static int test_fps_max = 120;
 #define DM_GAME_FPS_MAX test_fps_max
 static int test_high = 120;   // what the frame step's hold allows (hle_nvn.c)
 int nvn_fps_high_now(void) { return test_high; }
+static const char *test_hold;   // the graphics layer's heat or Low Power Mode hold (hle_nvn.c nvn_fps_hold_why): NULL, or its cause
+const char *nvn_fps_hold_why(void) { return test_hold; }
 #include "../hle_fpslock.c"
 #include <assert.h>
 #include <math.h>
@@ -18,6 +20,7 @@ static module_t test_modules[1];
 module_t *g_mod = test_modules;
 int g_nmod;
 static int writes;
+static const float M60 = 1000.0f / (1000.0f / 60 - 0.5f);   // a frame rate float at 60 with the margin (DM_FPSLOCK_MARGIN): 61.86 fps, the frame time less MS_MARGIN
 void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 4 || n == 8); writes++; }
 
 // adrp / add of a module offset into register r, at word i of the text (module offsets: the text at 0)
@@ -48,6 +51,7 @@ static uint8_t *frostbite(uint8_t *base, uint8_t *inst) {
 }
 
 static void check(int which) {
+    int uc = which >= 32 && which <= 36 ? which + 9 : which >= 38 && which <= 41 ? which + 8 : 0;   // Unity NVN cases, in upstream's numbering (41 to 49) so its test logic reads the same
     size_t len = 0x13000000;
     uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(base != MAP_FAILED);
@@ -55,25 +59,28 @@ static void check(int which) {
     strcpy(g_mod[0].build_id, "94ceae325c205c4b9d6f7235552f28fd");
     setenv("DM_FPS_TARGET", which == 27 ? "0" : which == 26 ? "120" : which >= 25 ? "60" : which == 22 || which == 24 ? "60" : which >= 19 ? "120" : which == 1 || which == 10 || which == 18 ? "30" : which == 2 || which == 11 ? "0" : "60", 1);
     if (which == 20) test_fps_max = 60;
+    if (which == 31) setenv("DM_FPSLOCK_MARGIN", "0", 1); else unsetenv("DM_FPSLOCK_MARGIN");
     int32_t *unity = (int32_t *)(base + 0x4afc868);
     *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
-    if (which == 6) {
+    if (which == 6 || which == 31) {   // 31: DM_FPSLOCK_MARGIN=0
         strcpy(g_mod[0].build_id, "c9a3dd7702075ecd90101f4555389582");
         *(uintptr_t *)(base + 0x1295b3f0) = (uintptr_t)object;
         f = (float *)(object + 0x434); *f = 30;
     } else if (which == 7) {
         strcpy(g_mod[0].build_id, "79e5950ffa85acf63e28c9aec051eac2");
         f = (float *)(base + 0x13c94dc); *f = 1000.0f / 30;
-    } else if (which == 8) {   // Octopath Traveler 0: the frame limit and the present interval, and a variable the host does not write
+    } else if (which == 8) {   // Octopath Traveler 0: the frame limit and the present interval, and a variable the host does not write; FINAL FANTASY RESONANCE's dynamic-resolution budget
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
-        cvar("r.Streaming.PoolSize", 0x7c71608); cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);
+        cvar("r.Streaming.PoolSize", 0x7c71608); cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690); cvar("r.DynamicRes.FrameTimeBudget", 0x8be8118);
         *(uintptr_t *)(base + 0x7c738d0 + 0x10) = (uintptr_t)object;
         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+        *(uintptr_t *)(base + 0x8be8118 + 0x10) = (uintptr_t)(object + 32);
         f = (float *)object; f[0] = f[1] = 30;
         sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
+        float *budget = (float *)(object + 32); budget[0] = budget[1] = 33.33f;
     } else if (which == 14) {
         strcpy(g_mod[0].build_id, "a48c0de3bc353efa0e4d359bde05ef24");
         *(uintptr_t *)(base + 0xda20e38) = (uintptr_t)object;
@@ -117,22 +124,61 @@ static void check(int which) {
         g_mod[0].fps_target_ptr = 0x21e60d8; g_mod[0].fps_target_field = 0x1dc;
         *(uintptr_t *)(base + 0x21e60d8) = (uintptr_t)object;
         *(int32_t *)(object + 0x1dc) = which == 17 ? 30 : 60;
+    } else if (which == 30) {   // NieR:Automata 1.0.3: the present interval at [display]+0x9c160 (2 = 30 fps) and the interval mode at display+0x504 (1 = 30 fps), both set by the game to 30
+        strcpy(g_mod[0].build_id, "3c10ec35c5ef4c3686b4053afb0e58e7");
+        *(uintptr_t *)(base + 0x192be00) = (uintptr_t)(base + 0x2000000);
+        *(uint32_t *)(base + 0x2000000 + 0x9c160) = 2; *(uint32_t *)(base + 0x192be00 + 0x504) = 1;
+    } else if (uc) {   // 32 to 36: Unity's NVN device, the vSyncCount and the vblank wait it caches (Graveyard Keeper 2); 36: only the count found; 38 to 41: with the fresh-vblank wait verified (GRIME II)
+        sync = (int32_t *)(base + 0x6000);
+        f = (float *)(base + 0x6010);
+        g_mod[0].unity_nvn_count = 0x6000;
+        if (uc != 45) g_mod[0].unity_nvn_period = 0x6010;
+        if (uc >= 46) g_mod[0].unity_nvn_single_vblank = 1;
+        if (uc == 42 || uc == 47) setenv("DM_FPS_TARGET", "30", 1);
+        if (uc == 43 || uc == 49) setenv("DM_FPS_TARGET", "0", 1);
+        *sync = uc == 44 || uc == 48 ? 0 : uc == 42 || uc == 47 ? 1 : 2;
+        *f = *sync / 60.0f;
+    } else if (which == 37) {   // RE Engine: MaxFps, a float beside the base rate the engine keeps as its time unit (Apollo Justice: Ace Attorney Trilogy)
+        g_mod[0].fps_target_ptr = 0x6000; g_mod[0].fps_target_field = 0x43c; g_mod[0].fps_target_f32 = 1;
+        *(uintptr_t *)(base + 0x6000) = (uintptr_t)object;
+        f = (float *)(object + 0x438); f[0] = f[1] = 30;
     } else if (which >= 9) {   // the present interval alone (UE 4.18's nvn.SyncInterval); 12: a main the rewriter found no variable in
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
         if (which != 12) cvar("nvn.SyncInterval", 0x8adca10);
         *(uintptr_t *)(base + 0x8adca10 + 0x10) = which == 13 ? 0 : (uintptr_t)object;
         sync = (int32_t *)object; sync[0] = sync[1] = which == 10 ? 1 : 2;
     }
-    int engine = which != 3 && which != 12;   // a limiter the host writes: any but a main the rewriter found no Unity field in (3) and one it found no Unreal variable in (12)
+    int engine = which != 3 && which != 12 && which != 36;   // a limiter the host writes: any but a main the rewriter found no Unity field in (3), one it found no Unreal variable in (12) and one with only half of Unity's NVN pair (36)
     if (which & 1) assert(dm_fps_lock_engine() == engine);   // the graphics layer's present cap may ask before the first present (the acquire)
     dm_fps_lock_tick();
     assert(dm_fps_lock_engine() == engine);
+    if (which == 37) {
+        assert(f[0] == 30 && f[1] == M60 && writes == 1);   // MaxFps changes (with NX 18's 60 fps margin, as the Monster Hunter Rise row), BaseFps remains the engine's time unit
+        dm_fps_lock_tick(); assert(writes == 1);
+        f[1] = 30; dm_fps_lock_tick(); assert(f[0] == 30 && f[1] == M60 && writes == 2);
+        munmap(base, len); return;
+    }
+    if (uc) {
+        int32_t want = uc == 41 || uc == 46 ? 1 : uc == 44 || uc == 48 ? 0 : 2;
+        float period = uc == 46 ? 0.0f : want / 60.0f;
+        int expected_writes = uc == 41 || uc == 42 || uc == 46 || uc == 47 ? 2 : 0;
+        assert(*sync == want && *f == period && writes == expected_writes);
+        dm_fps_lock_tick();
+        assert(writes == expected_writes);
+        if (uc == 41 || uc == 46) {
+            *sync = 2; *f = 2 / 60.0f;
+            dm_fps_lock_tick();
+            assert(*sync == want && *f == period && writes == 4);
+        }
+        munmap(base, len); return;
+    }
     if (which == 19) {   // 120: the target follows the hold, so the game's step stays what the screen shows; the game setting its own 30 again changes nothing
         int32_t *t = (int32_t *)(object + 0x1dc);
         assert(*t == 120);
         test_high = 60; dm_fps_lock_tick(); assert(*t == 60);
         test_high = 120; dm_fps_lock_tick(); assert(*t == 120);
         *t = 30; dm_fps_lock_tick(); assert(*t == 120);
+        test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(*t == 120);   // at 120 the hold follows the frame step's hold (high_cap_tick's 60), not this one
         munmap(base, len); return;
     }
     if (which == 20) { assert(*(int32_t *)(object + 0x1dc) == 60); munmap(base, len); return; }   // a game not checked at 120 runs at 60
@@ -155,6 +201,8 @@ static void check(int which) {
             assert(*sync == 1 && *t == -1 && writes == 1);
             dm_fps_lock_tick(); assert(writes == 1);
             *sync = 2; dm_fps_lock_tick(); assert(*sync == 1 && writes == 2);
+            test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(*sync == 2 && *t == -1 && writes == 3);   // two vsyncs a frame at the hold; targetFrameRate unset stays
+            test_hold = NULL; dm_fps_lock_tick(); assert(*sync == 1 && writes == 4);
         } else if (which == 26) {   // 120: still one vsync; the target follows the hold
             assert(*sync == 1 && *t == 120);
             test_high = 60; dm_fps_lock_tick(); assert(*sync == 1 && *t == 60);
@@ -163,39 +211,76 @@ static void check(int which) {
         else assert(*sync == 0 && *t == 60 && writes == 1);   // 29: a count of 0 is the game's choice to pace by targetFrameRate, which is raised
         munmap(base, len); return;
     }
+    if (which == 30) {   // 60, then the hold's 30 (the game's own interval and mode), then 60 again
+        uint32_t *itv = (uint32_t *)(base + 0x2000000 + 0x9c160), *mode = (uint32_t *)(base + 0x192be00 + 0x504);
+        assert(*itv == 1 && *mode == 0);
+        test_hold = "thermal state serious"; dm_fps_lock_tick(); assert(*itv == 2 && *mode == 1);
+        test_hold = NULL; dm_fps_lock_tick(); assert(*itv == 1 && *mode == 0);
+        munmap(base, len); return;
+    }
     if (which == 21) {
-        assert(f[0] == 120 && f[1] == 120 && sync[0] == 1 && sync[1] == 1);
-        test_high = 60; dm_fps_lock_tick(); assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1);
+        assert(f[0] == 120 && f[1] == 120 && sync[0] == 1 && sync[1] == 1);   // no margin at 120
+        test_high = 60; dm_fps_lock_tick(); assert(f[0] == M60 && f[1] == M60 && sync[0] == 1 && sync[1] == 1);
         munmap(base, len); return;
     }
     if (which == 0) {
         assert(*unity == 60 && writes == 1);
         dm_fps_lock_tick(); assert(writes == 1);
         *unity = 30; dm_fps_lock_tick(); assert(*unity == 60 && writes == 2);
-    } else if (which == 1) assert(*unity == 30 && writes == 1);
+        test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(*unity == 30 && writes == 3);   // the hold: 30, and back to 60 when it ends
+        test_hold = NULL; dm_fps_lock_tick(); assert(*unity == 60 && writes == 4);
+    } else if (which == 1) { assert(*unity == 30 && writes == 1); test_hold = "thermal state serious"; dm_fps_lock_tick(); assert(*unity == 30 && writes == 1); }   // a 30 target: nothing to hold
     else if (which >= 2 && which <= 5) {
         assert(writes == 0);
         assert(*unity == (which == 4 ? -1 : which == 5 ? 0 : 30));
-    } else if (which == 6) assert(*f == 60 && writes == 1);
-    else if (which == 7) assert(fabsf(*f - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 1);
-    else if (which == 8) assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1 && writes == 4);
+    } else if (which == 6) {   // the 60 fps margin (61.86), none at 30
+        assert(*f == M60 && fabsf(*f - 61.86f) < 0.01f && writes == 1);
+        dm_fps_lock_tick(); assert(writes == 1);
+        test_hold = "thermal state serious"; dm_fps_lock_tick(); assert(*f == 30 && writes == 2);   // RE Engine steps by the time that passed: 30 is the limit alone
+        test_hold = NULL; dm_fps_lock_tick(); assert(*f == M60 && writes == 3);
+    } else if (which == 31) {   // DM_FPSLOCK_MARGIN=0: exactly 60, as before
+        assert(*f == 60 && writes == 1);
+    } else if (which == 7) {   // Luigi's Mansion 3: the game's own 33.333 ms at the hold, as at a 30 target (no margin), and the 60 fps time with its margin after it
+        assert(fabsf(*f - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 1);
+        test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(fabsf(*f - 1000.0f / 30) < 0.001f && writes == 2);
+        dm_fps_lock_tick(); assert(writes == 2);
+        test_hold = NULL; dm_fps_lock_tick(); assert(fabsf(*f - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 3);
+    } else if (which == 8) {   // Unreal: the frame limit, the present interval and the dynamic resolution's budget (the target's frame time, less the 60 fps margin: ms_want)
+        float *budget = (float *)(object + 32);
+        assert(f[0] == M60 && f[1] == M60 && sync[0] == 1 && sync[1] == 1 && fabsf(budget[0] - (1000.0f / 60 - 0.5f)) < 0.001f && budget[1] == budget[0] && writes == 6);
+        test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(f[0] == 30 && f[1] == 30 && sync[0] == 2 && sync[1] == 2 && fabsf(budget[0] - 1000.0f / 30) < 0.001f && writes == 12);
+        test_hold = NULL; dm_fps_lock_tick(); assert(f[0] == M60 && f[1] == M60 && sync[0] == 1 && sync[1] == 1 && fabsf(budget[1] - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 18);
+    }
     else if (which == 9) {
         assert(sync[0] == 1 && sync[1] == 1 && writes == 2);
         dm_fps_lock_tick(); assert(writes == 2);
         sync[0] = sync[1] = 2; dm_fps_lock_tick();
         assert(sync[0] == 1 && sync[1] == 1 && writes == 4);
     } else if (which == 10) assert(sync[0] == 2 && sync[1] == 2 && writes == 2);
-    else if (which == 14) { double *d = (double *)(object + 8); assert(d[0] == 60 && d[1] == 60 && writes == 2); }
+    else if (which == 14) {   // EA SPORTS FC 27's regulator: target and reported rate
+        double *d = (double *)(object + 8); assert(d[0] == 60 && d[1] == 60 && writes == 2);
+        test_hold = "thermal state serious"; dm_fps_lock_tick(); assert(d[0] == 30 && d[1] == 30 && writes == 4);
+        test_hold = NULL; dm_fps_lock_tick(); assert(d[0] == 60 && d[1] == 60 && writes == 6);
+    }
     else if (which == 15) {
         assert(*(float *)(object + 0x34) == 60 && *(int32_t *)(object + 0x38) == 60 && writes == 2);
         dm_fps_lock_tick(); assert(writes == 2);
         *(int32_t *)(object + 0x38) = 30; dm_fps_lock_tick(); assert(*(int32_t *)(object + 0x38) == 60 && writes == 3);
+        test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(*(float *)(object + 0x34) == 30 && *(int32_t *)(object + 0x38) == 30 && writes == 5);   // Frostbite's simulation rate at the hold
+        test_hold = NULL; dm_fps_lock_tick(); assert(*(float *)(object + 0x34) == 60 && *(int32_t *)(object + 0x38) == 60 && writes == 7);
     } else if (which == 17) {
         int32_t *t = (int32_t *)(object + 0x1dc);
         assert(*t == 60 && writes == 1);
         dm_fps_lock_tick(); assert(writes == 1);
         *t = 30; dm_fps_lock_tick(); assert(*t == 60 && writes == 2);   // the game sets 30 again where gameplay starts
-    } else if (which == 18) assert(*(int32_t *)(object + 0x1dc) == 30 && writes == 1);
+        // Heat or Low Power Mode: the target the game steps by (60.0 / target a frame) goes to 30, the game's own value, and back to 60 once the hold ends
+        test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(*t == 30 && writes == 3);
+        dm_fps_lock_tick(); assert(*t == 30 && writes == 3);
+        test_hold = NULL; dm_fps_lock_tick(); assert(*t == 60 && writes == 4);
+    } else if (which == 18) {   // a 30 target: the hold changes nothing
+        assert(*(int32_t *)(object + 0x1dc) == 30 && writes == 1);
+        test_hold = "thermal state serious"; dm_fps_lock_tick(); assert(*(int32_t *)(object + 0x1dc) == 30 && writes == 1);
+    }
     else if (which == 16) assert(*(float *)(object + 0x34) == 30 && *(int32_t *)(object + 0x38) == 30 && writes == 0);
     else if (which == 13) {
         assert(sync[0] == 2 && sync[1] == 2 && writes == 0);
@@ -209,10 +294,10 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 30; i++) {
+    for (int i = 0; i < 42; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
-    puts("Frame limits: integer/float FPS, milliseconds, vsync copies, build gates, found fields and overrides passed");
+    puts("Frame limits: integer/float FPS, milliseconds, vsync copies, build gates, found fields, overrides and the heat / Low Power Mode hold passed");
 }

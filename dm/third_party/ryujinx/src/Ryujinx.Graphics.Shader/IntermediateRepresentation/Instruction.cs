@@ -73,6 +73,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         FindMSBU32,
         Floor,
         FusedMultiplyAdd,
+        HalfFusedMultiplyAdd,
         GroupMemoryBarrier,
         ImageLoad,
         ImageStore,
@@ -130,6 +131,11 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         SubgroupBarrier,
         // nxnative: Ampere LDSM in a compute shader (InstEmitAmpereTensor.ALdsm), lowered to its per-lane emulation by TensorPass once the HMMAs it feeds are known
         MatrixLoad,
+        // nxnative: Ampere MOVM.16.MT88 in a compute shader (InstEmitAmpereTensor.AMovm), lowered to its per-lane emulation by TensorPass once the HMMAs whose B it is are known
+        MatrixMove,
+        // nxnative: Maxwell SAM / RAM (set and restore the active mask), markers that SampleMask reads and removes (upstream NXNative fb7c1a308)
+        Sam,
+        Ram,
 
         Count,
 

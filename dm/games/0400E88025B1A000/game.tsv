@@ -42,3 +42,40 @@ shader_note	Star Fox shaders
 # The game calls nvnDeviceSetDepthMode(near=0) before its first frame, so its vertex shaders use the main0_z entries; the pipeline bases made before it runs (the app's archive made offline,
 # the Mac prebuild) are made for that mode. Without it the Mac app's archive was made for near = -w and refused: the first start built the bases of all 1,483 pairs itself before its first frame (README.md)
 depth_mode	zero
+# The GPU clock kick and the present repeat, as Donkey Kong Bananza's (hle_nvn.c clock_kick_tick, nvn_present_repeat.inc): this game's iPhone run showed the same stuck clock (the GPU probe at 3.2x in stretches, fps falling to the 40s-50s; NX18-X2.0 gpu-clock-collapse.md), and on Bananza the pair held 57.4 fps over 22 min (run 16). DM_CLOCK_KICK=0 / DM_PRESENT_REPEAT=0 turn them off
+clock_kick	120
+present_repeat	on
+
+# ---- Presets ----
+# The game's own dynamic-resolution target lowered (patches.py drs_margin, v131072 main; NX18-X2.0 s2-ghidra-2026-11-28.md P2 (a)): its handheld controller aims at budget x (1 - n/16)
+# instead of max(budget x 0.9, budget - 2 ms), 15 ms at 60. DM_SF_DRS_MARGIN is a game switch read again about once a second, so a preset picked in game applies at once: 3 (13.5 ms) by
+# default, Balanced; Battery Saver 4 (12.5 ms); Quality 0, the game's own
+preset	battery	DM_SF_DRS_MARGIN=4
+preset	quality	DM_SF_DRS_MARGIN=0
+
+# ---- The game's own cvar overlay ----
+# The game reads its console variables at start from rom:/veclipse_build.cvar (main+0xb669380, through main+0xb66caa0), then the platform's data cvars from data.zip. A variable a
+# file set stays: the second load skips it (main+0xb6af7e0 tests the flag at +0xd that each set, main+0xb6af9c0, raises), and registering it later keeps the file's value
+# (main+0xb6abe20), so this file's variables win over the platform's. The host serves it with the cvar rows of the preset's set (hle_fs.c game_cvar_mount): balanced by default,
+# battery in Battery Saver (DM_GAME_CVAR_SET=battery), none in Quality (=off); DM_GAME_CVARS=<name>=<value>,... adds to them for tests. Read once, when the game mounts its RomFS,
+# so a preset changed in game applies at the next start
+cvar_file	/veclipse_build.cvar
+preset	battery	DM_GAME_CVAR_SET=battery
+preset	quality	DM_GAME_CVAR_SET=off
+# The handheld dynamic-resolution floor (NX18-X2.0 s2-ghidra-2026-11-28.md P2 (b)): render.dynres_min_scale_x/y_handheld, float cvars registered at main+0xb38bc10 / +0xb38bc44
+# ("Override (when handheld, Nintendo only) minimum dynres ... scale; 0 to disable override"; the platform file sets 0.75), so the game can go lower to keep 60 when the phone's
+# GPU clock collapses: Balanced 0.6, Battery Saver 0.5; Quality the platform's 0.75
+cvar	balanced	render.dynres_min_scale_x_handheld=0.6
+cvar	balanced	render.dynres_min_scale_y_handheld=0.6
+cvar	battery	render.dynres_min_scale_x_handheld=0.5
+cvar	battery	render.dynres_min_scale_y_handheld=0.5
+# Battery Saver's cuts through the same file (NX18-X2.0 s2-ghidra-2026-11-28.md P2 (c)), each a variable the game registers (main+0xb38bddc..+0xb38d600) with its type: the shadow
+# reserve page 1024 (int; the platform file's 4096), at most 3 shadow cascades (int; the code's 4), the volumetric fog's height cells 24 handheld and docked (ints; the code's 33
+# handheld override and 50), planar reflections at 0.25 of their size (float; the code's 0.5), local light shadows off and motion blur off (bools; the platform file's true)
+cvar	battery	render.shadow_reserve_page_size=1024
+cvar	battery	render.shadow_cascade_max_count=3
+cvar	battery	render.volumetric_fog_h_handheld=24
+cvar	battery	render.volumetric_fog_h=24
+cvar	battery	render.planar_reflections_resolution_scale=0.25
+cvar	battery	render.local_light_shadows_enabled=false
+cvar	battery	render.motion_blur_enabled=false

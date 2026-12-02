@@ -71,3 +71,7 @@ General host changes first needed here; each applies to every game:
 ## Open
 
 - `game.tsv` still says the 3 geometry shaders "do not build"; the development notes and the geometry research say all 13,057 build, including them.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 46 rows (0 `S`, 46 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked, below its rows; the list is now 287 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

@@ -21,6 +21,7 @@ Update 1.6.2225577 (v393216) over the base game, SDK 13.3.5, Ubisoft's Snowdrop 
 
 - **Resolved: compute image writes discarded.** [Image bindings supply shader-write intent](../../../docs/reference/nvn-objects.md#image-bindings-supply-shader-write-intent). The game registers its depth-conversion output through `RegisterTexture` with only `COMPRESSIBLE`; the writable image binding now upgrades its backing before dispatch. The final Mac run uses the real image and renders the lit castle grounds.
 - **Open: black rectangles on the first planet's paths (GitHub issue #1010).** The reporter's log has a red line for `2251e8cf4ea90411`, which writes colour 0 as zero and only a mask in output 1's alpha, so a pipeline blending with `SRC1` gets that mask. With no dual-source entry point the second source counts as zero, which paints black where the destination factor is `SRC1_ALPHA`; the factor is not known here. [`dual_want.tsv`](dual_want.tsv) gives an entry point to all 65 of the game's 2,599 pixel shaders that write exactly colours 0 and 1, since the red line names only the first shader and the area is not reachable here; a pipeline takes it only when it reads `SRC1`. All 65 compile with it. Whether this is what paints the rectangles needs a run on that planet.
+- **Green and black blocks on the first planet's wet ground, on an M2 Pro.** [A discarded path that writes its outputs](../../../docs/reference/shaders.md#a-discarded-path-that-writes-its-outputs). The wet-ground box decal (`5a384a75f082fbf0`, vertex `0cbad471d0477ffa`) painted the pixels around its box, and bloom made a green glow of them; with its discarded returns writing no outputs a fixed walk around Beacon Town is clean (12 screenshots on M2 Pro, an app of chain `a05cb08bf288` with that one library replaced). Whether these are the black rectangles of issue #1010 is not established: those were reported from other builds and GPUs, and the same route has not been compared on a build made whole with the current chain.
 - **Current: inactive menu placeholder warnings.** Fragment shaders `184b0b673101a2da`, `4143b4dfc3115f89`, `a5c80eb8e6380096`, `0ca739a46129f292` and `ad34a496c970dff1` declare a 3D texture in slot 3, but some menu draws bind the game's 2D placeholder (texture ID 262). All ten sampling sites are guarded by fragment CB0 float `+0x180` being nonzero or NaN. A capture spanning frames 878–909 found 148 placeholder draws, each with this float exactly zero, and 42 draws with a real 3D texture, each with 150.0. No overlapping deferred uniform updates occurred. The type warning describes an unused binding on this captured route; no shader or binding workaround was added.
 
 ## Mac testing
@@ -41,6 +42,7 @@ The NSP script produced `MarioRabbidsSparksOfHope.ipa` (9.8 GB) on 2026-10-27, c
 - [oe calls answered without an applet proxy](../../../docs/reference/services.md#oe-calls-answered-without-an-applet-proxy): `EnableAlbumImageTakenNotification` reaches the am proxy the host does not create. The host now handles it alongside the disable call.
 - [Shader records in Snowdrop SDF data slices](../../../docs/reference/shaders.md#shader-records-in-snowdrop-sdf-data-slices).
 - [Separate virtual ranges in Snowdrop's page allocator](../../../docs/reference/memory.md#separate-virtual-ranges-in-snowdrops-page-allocator).
+- [A discarded path that writes its outputs](../../../docs/reference/shaders.md#a-discarded-path-that-writes-its-outputs): wet-ground box decal `5a384a75f082fbf0` corrupted surrounding pixels on M2 Pro (`applegpu_g14s`) until dead output writes and `dm_blend0` guards were dropped from discarded returns.
 
 ## Open
 
@@ -49,3 +51,7 @@ The NSP script produced `MarioRabbidsSparksOfHope.ipa` (9.8 GB) on 2026-10-27, c
 - Play into a battle on the first planet, check later rendering and measure memory over sustained play; the initial exploration test does not establish whole-game compatibility.
 - Docked mode: coins are reported with wrong colours (GitHub issue #483; correct in handheld). Not investigated.
 - iOS testing is performed by the user.
+
+## Prewarm list
+
+- **Upstream's seed rows (2026-11-29, third check):** [`pso_manifest.tsv`](pso_manifest.tsv) takes the 8 rows (0 `S`, 8 `R`, 0 `C`) upstream NXNative's seed import `cab873fa6` added to its list (inbox captures and recordings from upstream's players, not recorded on NX 18's devices) that it lacked; NX 18 had no rows for this game, so they are the whole list, 8 rows. Every row checks clean against this shader map. None is a row NX 18 left out before (checked against every removal in the list's history). A first start with them on the iPhone (prepare time, footprint) is not measured.

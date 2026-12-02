@@ -24,9 +24,13 @@ zip_store	.zs:.bwav:.webm:.metallib
 
 # ---- Memory ----
 # The Switch 2 leaves games 9 GB of its 12 GB (Donkey Kong Bananza's figure). The NPDM declares 48 MB of system resource, so virtual address memory is on.
-# nninitStartup asks SetHeapSize 0x18ce00000 (6.2 GB) with the 9 GB pool, as Mario Kart World. 256 MB in front + 4 GB alias region + 256 MB stack region + 8 GB heap region: a starting split, to be measured
-mem_reserve	0x320000000
-mem_alias	0x100000000
+# nninitStartup asks SetHeapSize 0x18ce00000 (6.2 GB) with the 9 GB pool, as Mario Kart World. 256 MiB in front + 8 GiB heap + 256 MiB stacks + 8 GiB alias region (NXNative
+# f7ae8a3a4, MIT): at 4 GiB the Chamber of Sages transition finds no aligned gap for a 50.03 MiB address region (SDK result 0x1803) and the game keeps presenting a white frame
+# (NXNative #3103, confirmed fixed on an iPhone 18 Pro). 16 GiB since 2026-11-21 (HookLink c03d45bd6, MIT, on an iPhone 18 Pro Max): after many area changes the
+# game had mapped up to +7.75 GB of the 8, and pulling the Master Sword left the white screen for good with nothing refused. The guest reservation is 24.5 GiB of
+# address space, not memory (guest files are sparse); the heap region stays 8 GiB
+mem_reserve	0x620000000
+mem_alias	0x400000000
 mem_map_limit	on
 mem_stack	0x10000000
 app_pool	0x240000000
@@ -52,6 +56,10 @@ fps_hold	off
 # frames either side three late frames held 30 fps for about a second. on: that frame is on time and owes nothing, and the 30 frames after it pay their lateness back without
 # stepping the hold up (nvn_fstep.h nvn_fstep.away). DM_FPS_RESUME=0 in env.txt turns it off. Not yet run on the phone
 fps_resume	on
+# 40 fps (upstream NXNative 5fc927d5e, ported 2026-11-30): the frame-ratio stub takes its step in ticks of 1/120 s (FRAME_STEP_120), so 3 ticks of a 120 Hz screen are 25 ms of
+# game time. on: the heat ladder may take its 40 fps rung (R3) here, and DM_FPS_40=1 turns a 60 target into 40 while Auto scaling is off (DM_HEAT_STEPS=0; heat-ladder.md D12).
+# DM_FPS_TARGET=40 in env.txt asks for 40 directly. Upstream measured game time 1.000 of real time at 40 on an A20 Pro; not yet run on the owner's phone with this host
+fps_40	on
 # A frame stood in the display link's queue nearly all the time on an iPhone 18 Pro Max at 30 fps, a tick (33 ms) more from enqueue to display; the 60 fps run had two or more
 # frames waiting on part of the ticks in most windows after its first 3 minutes. 60 ticks in a row with two or more frames waiting drop one (DM_PRESENT_TRIM, which env.txt can
 # set, 0 for off): at 30 fps game enqueue to display about 85 -> 53 ms, 9 frames dropped in 2.5 minutes, no smoothness cost seen. Checked only at 30 fps on iOS: the game's
@@ -102,3 +110,37 @@ draw_barriers	game
 # As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without these keys they stay zero: holes in the ground and the wrong materials
 tex_flush_upload	on
 tex_dirty_upload	on
+# Presets whose values differ here (settings.py preset_overrides; presets-first §6): Dynamic resolution stays off in Performance. Balanced and Battery Saver take the row's
+# default, on (owner, 2026-11-21: Balanced is 60 fps with dynamic resolution; an iPhone run on 7c56558b1 had the game step down to level 7 in heavy stretches with the GPU
+# still 86% busy, so the levels it takes do lighten the GPU even though the main scene passes are under half of its time)
+preset	performance	DM_DYNAMIC_RESOLUTION=0
+# Battery Saver at the lowest resolution (owner's preset plan: 30 fps, the lowest resolution, the cuts): the GPU headroom floor held at the level stub's lowest level, level 9
+# (0.333 of 2048x1152 in its level list, the main scene passes 854x480: the game's own floor, where its controller sat for minutes on the Mac, and where the iPhone 18 Pro Max
+# run on b8a67e1d7 spent most of its Balanced run at 59.8 fps with no red line: NX18-X2.0 open-optimizations.md), nvn_drs_gpu.h hold, DM_DRS_LOWEST=1. No step is checked for gain there: the scene passes cost about the same at 854x480 and 1440x810
+# (phone, 2026-11-23), but at 30 fps the gain sought is the GPU work and clock, not frames. Balanced keeps the headroom rules; Quality and Performance hold full size.
+# DM_DRS_LOWEST=0 in env.txt is the A/B's other arm (Battery Saver as before)
+preset	battery	DM_DRS_LOWEST=1
+# The environment cube's mip chain and filters at half rate, as Donkey Kong Bananza's (pass_alternate cube:<colour>, nvn_pass_alt.h; since 2026-11-23 per visit: the game redraws two faces a frame over three frames, docs/reference/rendering.md Cubes spread over several frames): gpuprof on the iPhone (8f17ac43, heavy frames) put the RG11B10Float cube chain (64x64 down to 4x4, six faces) at ~1.0 ms of a 16.4 ms GPU frame. Reflections and the cube's ambient light follow the scene a frame later on alternate frames. A picture trade for Balanced and Battery Saver (owner, 2026-11-20); Quality draws it every frame (DM_NVN_CUBE_ALT=0). NX18-X2.0 open-optimizations.md
+pass_alternate	cube:92
+preset	quality	DM_NVN_CUBE_ALT=0
+# The bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change): the main bind main+0x245760 (its function runs to
+# +0x247200), the render buffer bind wrapper main+0x26f500 that most passes go through (its call main+0x26f608 named about 30 passes a frame, so their owners were unknown), the
+# tail-jumping bind main+0x9cbaf0 and the render target stack pop main+0x23dae0 (each pacibsp and a frame record, checked on e0f3ccfa by disassembly). Each pass is then named by
+# the first return address outside them and its caller; pass_alternate_sites' entries, the owners' own calls, are that first address, so they match as before
+pass_lr_skip	e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x23dae0-0x23e280,0x245760-0x247200,0x26f500-0x26f770,0x9cbaf0-0x9cbc00
+# Groups of small passes that change slowly, by the game function that issues them (Zelda Ghidra study 2026-11-28, P5; pass_alternate_sites, hle_nvn.c nvn_pass_site_alt): the
+# owner functions found by their debug strings (v131072 main offsets) are bloom main+0x24a9e0 (detect, reduce and its levels), the depth of field's mips +0x260270, the skin blur
+# +0x26ca00, the scene reduce / blur pyramid +0x64bec0 (from the post-effect driver +0x640320) and SSAO +0x927380. They bind their own targets through main+0x245760, which calls
+# nvnCommandBufferSetRenderTargets itself (site main+0x245954), directly or through main+0x9cbaf0, which tail-jumps there: the pass's caller frame (DM_NVN_PASS_LR's " from") is
+# then the owner's own call, and these entries are those return addresses (each bl + 4, read in main.elf; 25 at first): bloom 9, depth of field 7, skin blur 1, SSAO 5, in that
+# order. Left out on purpose: the owners' binds straight to main+0x23dae0 (bloom +0x24da30, SSAO +0x929620, ...), which are inlined pops of the render target stack that bind the
+# outer target again (the frame's picture after a composite), and the pops through the target's vtable (+0x28); a caller frame of main+0x23dae0 names no group.
+# Mac check (2026-11-29, a loaded M4 Max; pass dumps and DM_NVN_GPUPROF with DM_NVN_PASS_LR in the title, the opening's real-time scenes, Link's house and the deck outside; README
+# "Pass groups by call site"): three entries were dropped. Depth of field +0x260fe0 composites into the frame's picture (the scene's colour and depth targets). The pyramid's
+# +0x64c644 draws into a full-size RGBA8 screen mask that the post-effect driver clears and the projected shadows (main+0x236c54) draw into first each frame. The skin
+# blur's +0x26d0dc adds to a target the same owner's earlier pass (main+0x26ce58, through the wrapper) clears and draws first each frame. Kept on such a frame, those would
+# lose their own draws, not hold the previous picture. The other targets these groups drew were made again each frame (a new texture each time; nvn_pass_alt.h keeps only a
+# texture drawn the frame before), so as the host keeps passes now only bloom +0x24c1cc is ever kept, in scenes where its two 480x270 targets stay (about 0.03 ms).
+# Not drawn in any of those scenes: bloom's 8 after +0x24c1cc, the depth of field's last 4, skin +0x26f158 and the 5 of SSAO (unconfirmed). Off: DM_NVN_PASS_ALT_LR=1 turns them on, and no preset sets it until the owner chooses. Risk: the
+# analyzers feed exposure, so a group that skips may pump or flicker
+pass_alternate_sites	e0f3ccfaf50065ae4ea01eb5aeb13b1a:0x24c1cc,0x24cae8,0x24e65c,0x24e7c8,0x24e9d4,0x24eb7c,0x24ed74,0x24f448,0x24f5f8,0x260c9c,0x2628bc,0x262c30,0x262f0c,0x263710,0x263938,0x263c90,0x26f158,0x927d90,0x928c04,0x929208,0x929950,0x929bb8
