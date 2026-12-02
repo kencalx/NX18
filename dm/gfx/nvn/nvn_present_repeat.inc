@@ -39,7 +39,7 @@ static int g_rep_aa_ai, g_rep_fx_ai; static uint64_t g_rep_aa_seq, g_rep_fx_seq;
 static uint64_t g_rep_shown, g_rep_ring, g_rep_alloc_busy, g_rep_other;   // link thread: repeats committed; ticks passed over by the ring rule, a busy allocator, anything else
 // The display link, after a real frame's present (it: the frame, ticket: its ticket, shown: present_now submitted it): the frame a later tick shows again
 static void rep_note(const pq_item *it, uint64_t ticket, int shown) {
-    if (shown && it->snap_v) { g_rep_it = *it; g_rep_ticket = ticket; } else g_rep_ticket = 0;
+    if (shown && it->snap_v) { g_rep_it = *it; g_rep_it.src = NULL; g_rep_ticket = ticket; } else g_rep_ticket = 0;   // the snapshot slot's texture by its serial (rep_tick_locked), not the present's reference
 }
 // present_fx_idle: a repeat whose present pass ran edge smoothing (aa) or the MetalFX scaler is still on the GPU
 static int rep_effect_busy(int aa) {

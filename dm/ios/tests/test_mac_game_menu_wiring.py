@@ -86,8 +86,11 @@ class MacGameMenu(unittest.TestCase):
         self.assertNotIn('if (!g_hq_on || !g_win || busy) return;', self.front)
 
     def test_input_waits_while_open_and_settles(self):
-        pad_set = body(self.front, 'static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {')
-        self.assertTrue(pad_set.lstrip('{ \n').startswith('if (gm_blocks_input(g_gm)) { gm_pad(p, m, lx, ly); return; }'), 'every controller path ends in pad_set')
+        pad_set = body(self.front, 'static void pad_set(int p, unsigned pad, float own, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {')
+        # every controller path ends in pad_set: the menu gets the state unmapped (game_menu_input.h gm_pad_route), the game through the player's controller map (pad_map.h)
+        self.assertIn('if (!gm_pad_route(g_gm, &pm, pad, own, &m, s)) { gm_pad(p, m, lx, ly); return; }', pad_set)
+        self.assertLess(pad_set.index('gm_pad_route'), pad_set.index('dm_pad_set_player'))
+        self.assertIn('if (gm_blocks_input(p)) return 0;', body(read('dm/host/game_menu_input.h'), 'static inline int gm_pad_route('))
         on_key = body(self.front, 'static void on_key(NSEvent *e, int down) {')
         self.assertIn('if (gm_key_event(e, down)) return;', on_key)
         opened = body(self.front, 'static void gm_open(const char *by) {')
@@ -95,7 +98,8 @@ class MacGameMenu(unittest.TestCase):
         closed = body(self.front, 'void dm_gamepad_panel_closed(void) {')
         self.assertIn('g_gm = GM_SETTLE', closed)
         self.assertIn('gm_settle(g_gm, held)) == GM_CLOSED) pads_reread()', self.front)
-        self.assertIn('gm_release();', body(self.front, 'static void input_release(void) {'))
+        # a focus change lets go of what was held for the menu (input_apply since the DM_PAD_BACKGROUND port fd5fb02d9, which split input_release into front_mac_input.h's decision)
+        self.assertIn('if (d.kbd_release || d.pad_release) gm_release();', body(self.front, 'static void input_apply(front_mac_input_diff d) {'))
 
     def test_swift_side_has_no_polling(self):
         self.assertNotIn('Timer.scheduledTimer', self.mac)
@@ -115,7 +119,7 @@ class MacGameMenu(unittest.TestCase):
         self.assertIn('let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]', self.menu)
         self.assertIn('"Cheats menu › Open cheats folder"', self.menu)
         # the iPhone's rows stay
-        self.assertIn('let gameMenuTileOrder = ["DM_PICTURE_FIT", "DM_OPMODE", "DM_SHOW_FPS", "DM_RUMBLE", "touch", "layout"]', self.menu)
+        self.assertIn('let gameMenuTileOrder = ["DM_PICTURE_FIT", "DM_OPMODE", "DM_SHOW_FPS", "DM_RUMBLE", "controls", "layout"]', self.menu)   # Controls: the Controller and Touch controls groups
         self.assertIn('dmShareLog(from: anchor)', self.menu)
 
 

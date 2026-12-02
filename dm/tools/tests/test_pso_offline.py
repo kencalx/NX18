@@ -1558,7 +1558,7 @@ class Default(unittest.TestCase):
         self.assertEqual(self.gpus(games, DM_PSO_GPUS='')['0100000000F0F000'][0].strip(), '')
         self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_DEVICE='iphone').items()},
                          {k: p[0].strip() for k, p in r.items()})   # DM_DEVICE=iphone is the default
-        ipad = 'g15g,g16g,g17g,g19p'   # the iPad build: the iPad GPUs (devices.py) whatever the profile's pso_gpu, which names the iPhone's
+        ipad = 'g15g,g16g,g17g'   # the iPad build: the iPad GPUs (devices.py) whatever the profile's pso_gpu, which names the iPhone's
         self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_DEVICE='ipad').items()}, {k: ipad for k in games})
         self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_DEVICE='ipad', DM_PSO_GPUS='g16g').items()}, {k: 'g16g' for k in games})   # --gpu narrows it (Beam)
         self.assertEqual(self.gpus(games, DM_DEVICE='ipad', DM_PSO_GPUS='none')['0100000000F0F003'][0].strip(), 'none')
@@ -1583,7 +1583,7 @@ class Default(unittest.TestCase):
                                  're': re, 'BuildError': RuntimeError}
                         exec(block, scope)
                         # the iPhone: --gpu, else PSO_GPUS, else the profile's; the iPad: --gpu, else its own GPUs (PSO_GPUS and pso_gpu are the iPhone's)
-                        self.assertEqual(scope['gpus'], explicit or setting or expected if device == 'iphone' else explicit or 'g15g,g16g,g17g,g19p')
+                        self.assertEqual(scope['gpus'], explicit or setting or expected if device == 'iphone' else explicit or 'g15g,g16g,g17g')
 
 
 class LibraryDigestMemo(unittest.TestCase):   # library_digest reads each library once per run; a rewritten library is read again

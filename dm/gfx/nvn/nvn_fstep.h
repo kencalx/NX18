@@ -365,11 +365,28 @@ static inline int nvn_fstep_fit60(const nvn_fstep *s, int k60) {
 #define FSTEP_GPU_RMIN 0.75   // the smallest ratio a probe gives: hold 1 can take a little longer than the longer hold (Ocarina of Time on an M4 Pro, whose clock barely moves:
                               // 1.03–1.09 vsyncs at hold 1 after the grace, 0.99–1.00 at hold 2; with the ratio taken as 1 the estimate, 1.00, kept starting probes). Below it the
                               // probe's frames were another scene or a stall, and it gives none (a load's stall failed probes there at GPU 4.4 and 5.7 vsyncs, a ratio of 0.15)
+// Probes the CPU failed, and ratios that go stale (upstream NXNative 5a855a5d5, issue #3083). A probe that failed while its GPU time at kmin after the grace (post) still fit
+// kmin failed on the CPU or another cause outside the GPU, and its ratio is not the GPU's: Ocarina of Time on an M5 Max at 60 fps (ticks of 1/120 s), two such probes at GPU
+// 1.48 and 1.30 against a hold of 2 gave a ratio of about 1.35 where the GPU's own at hold 4 is 2.5-3, and with hold 4 at 2.70 or more no probe started for 52 s. Such a probe
+// gives no ratio (cpu_fail instead, the advice FSTEP_SLOW_BACKOFF below until kmin holds or a probe fails on the GPU); NX 18 needs no wait of its own for it, as every failed
+// probe already doubles the probes' hold-off (nvn_fstep.phold, up to FSTEP_PHOLD_MAX), where upstream moves these onto its 1-60 s uhold. And Apple's GPU governor (macOS and
+// iOS) keeps a game near a fixed busy share at the longer hold (about 78% at hold 2 on the M5 Max at 120 fps: 1.55 ticks whatever the scene), so a ratio learned in a load
+// still calls a lighter scene after it not fitting. So: a hold's ratio is kept as its first FSTEP_GPU_FAILS probes gave it (later probes across turns of the camera no longer
+// raise it), and a probe that holds kmin from a hold whose ratio said it would not fit clears that ratio once kmin has held FSTEP_HOLD_MAX (8 s): the ratio was the load's.
+// The probe that finds such a scene again is NX 18's 32 s one by the reference (nvn_fgpu_slow's late, FSTEP_SLOW_RETRY below), where upstream re-probes after 16 s doubled
+// on each failure up to 120 s (its rhold); NX 18 keeps its 32 s, the bound the probes over budget have too (nvn_fstep_probe_ok)
+#define FSTEP_SLOW_NONE 0     // nvn_fstep_gpu_slowed's advice: the GPU calls for no probe to kmin
+#define FSTEP_SLOW_FAST 1     // the GPU slowed at the longer hold, and fits kmin by the reference or the ratio
+#define FSTEP_SLOW_BACKOFF 2  // as FAST, but the last probe failed on the CPU side (its GPU fit kmin): the log says so; the wait is the probes' doubling hold-off as for any
+#define FSTEP_SLOW_RETRY 3    // the ratio says kmin does not fit, but the reference calls the GPU slowed and FSTEP_PHOLD_MAX has passed since the last step up: a re-check
 typedef struct {
     double ref, cur, avg; int n, k, kmin; double ref_at[FSTEP_KMIN_MAX + 1];   // GPU time at kmin (running mean; of every kmin in ref_at); at the current hold k (of 8 frames, of 32) and its frame count; kmin of the last frame
     double pre, post; int pre_k, pn, was, fail;   // the last probe: the time at the hold pre_k it started from (0: none to compare), its frames' GPU time at kmin and their count; nvn_fstep.probe last
                                                   // frame; it failed, and its ratio waits for FSTEP_GPU_N frames at the hold after it
-    double ratio_at[FSTEP_KMIN_MAX + 1][FSTEP_HOLD_TOP + 1]; int ratio_n[FSTEP_KMIN_MAX + 1][FSTEP_HOLD_TOP + 1];   // [kmin][k] (ticks of 1/120 s with nvn_fstep.t120): GPU time at hold k against kmin's, the largest of the failed probes', and their count
+                                                  // (only one its GPU failed: post over kmin)
+    int cpu_fail, held_k;                         // 1: the last failed probe's GPU fit kmin (the CPU failed it); a hold whose ratio said kmin would not fit, from which a probe held
+                                                  // (its ratio is cleared once kmin has held FSTEP_HOLD_MAX; 0 = none)
+    double ratio_at[FSTEP_KMIN_MAX + 1][FSTEP_HOLD_TOP + 1]; int ratio_n[FSTEP_KMIN_MAX + 1][FSTEP_HOLD_TOP + 1];   // [kmin][k] (ticks of 1/120 s with nvn_fstep.t120): GPU time at hold k against kmin's, the largest of the first FSTEP_GPU_FAILS GPU-failed probes', and their count
     int noretry;              // set by the caller (kept): 1 = no probe each FSTEP_PHOLD_MAX by the reference where the ratio decides (upstream's rule; the host's DM_FSTEP_GPU_RETRY=0)
     int q;                    // the ticks a hold moves by at the last call's kmin (nvn_fstep_next's q: 1 in vsyncs, 2 at 60 / 30 in ticks of 1/120 s, 1 at 40)
 } nvn_fgpu;
@@ -382,11 +399,14 @@ static inline double nvn_fgpu_ratio(const nvn_fgpu *g) {
 // Wild's GPU-bound area on an iPhone, 22-24 ms at hold 2 and as much in each probe) would keep a later scene whose clock follows the hold (14.4 ms at hold 1, about 25 at hold
 // 2) at the longer hold until a load: one probe each 32 s finds hold 1 again (t_fstep: the heavy stretch, then the GPU-slowed scene). noretry drops it, as upstream has it
 static inline int nvn_fgpu_slow(const nvn_fgpu *g, int late) {
-    if (g->n < FSTEP_GPU_N || g->cur <= FSTEP_FIT * (FSTEP_FIT_WIDE ? g->kmin : g->k - (g->q > 0 ? g->q : 1))) return 0;
+    if (g->n < FSTEP_GPU_N || g->cur <= FSTEP_FIT * (FSTEP_FIT_WIDE ? g->kmin : g->k - (g->q > 0 ? g->q : 1))) return FSTEP_SLOW_NONE;
     double r = nvn_fgpu_ratio(g); int by_ref = g->ref > 0 && g->cur >= FSTEP_GPU_SLOW * g->ref;
-    return r > 0 ? g->cur / r <= g->kmin || (late && !g->noretry && by_ref) : by_ref;
+    const int fits = g->cpu_fail ? FSTEP_SLOW_BACKOFF : FSTEP_SLOW_FAST;
+    if (r > 0) return g->cur / r <= g->kmin ? fits : late && !g->noretry && by_ref ? FSTEP_SLOW_RETRY : FSTEP_SLOW_NONE;
+    return by_ref ? fits : FSTEP_SLOW_NONE;
 }
 static inline void nvn_fgpu_learn(nvn_fgpu *g, int kmin, int k, double t) {
+    if (g->ratio_n[kmin][k] >= FSTEP_GPU_FAILS) return;   // kept as the first probes gave it: later ones across turns of the camera do not raise it
     double r = t / g->post, *at = &g->ratio_at[kmin][k];
     if (r < FSTEP_GPU_RMIN) return;
     if (r > *at) *at = r;
@@ -394,18 +414,31 @@ static inline void nvn_fgpu_learn(nvn_fgpu *g, int kmin, int k, double t) {
 }
 // Once per frame, with the frame's GPU time (vsyncs, or ticks with nvn_fstep.t120; 0 = none finished yet) and the step's state the frame ran under (its hold, probe and grace)
 static inline int nvn_fstep_gpu_slowed(nvn_fgpu *g, double gpu, const nvn_fstep *s, int kmin) {
-    if (kmin < 1 || kmin > FSTEP_KMIN_MAX) return 0;   // no reference slot for it (hle_nvn.c passes 1 or 2, in ticks of 1/120 s 2 to 4)
+    if (kmin < 1 || kmin > FSTEP_KMIN_MAX) return FSTEP_SLOW_NONE;   // no reference slot for it (hle_nvn.c passes 1 or 2, in ticks of 1/120 s 2 to 4)
     g->q = s->t120 && kmin % 2 == 0 ? 2 : 1;
     int k = s->k ? s->k : kmin, probe = s->probe;
-    if (kmin != g->kmin) g->fail = 0;   // another cap: the clocks the probe measured are not this one's
-    if (probe == 1 && g->was != 1) { g->pre_k = g->kmin == kmin && g->k > kmin && g->k <= FSTEP_HOLD_TOP && g->n >= FSTEP_GPU_N ? g->k : 0; g->pre = g->cur < g->avg ? g->cur : g->avg; g->post = 0; g->pn = 0; g->fail = 0; }   // a probe from hold g->k
-    else if (probe != 1 && g->was == 1) g->fail = !probe && k > kmin && g->pn >= FSTEP_GPU_PN;   // it ended: failed when the hold went up again
+    if (kmin != g->kmin) { g->fail = g->cpu_fail = g->held_k = 0; }   // another cap: the clocks the probe measured are not this one's
+    if (probe == 1 && g->was != 1) { g->pre_k = g->kmin == kmin && g->k > kmin && g->k <= FSTEP_HOLD_TOP && g->n >= FSTEP_GPU_N ? g->k : 0; g->pre = g->cur < g->avg ? g->cur : g->avg; g->post = 0; g->pn = 0; g->fail = 0; g->held_k = 0; }   // a probe from hold g->k
+    else if (probe != 1 && g->was == 1) {   // it ended
+        g->fail = 0;
+        if (!probe && k > kmin && g->pn >= FSTEP_GPU_PN) { g->fail = g->post > kmin; g->cpu_fail = !g->fail; }   // failed (the hold went up again): on the GPU when its time at kmin did not fit kmin
+        else if (probe == 2 && k <= kmin && g->pre_k > kmin && g->pre_k <= FSTEP_HOLD_TOP && g->ratio_n[kmin][g->pre_k] >= FSTEP_GPU_FAILS && g->pre > FSTEP_FIT * kmin
+                 && g->pre / g->ratio_at[kmin][g->pre_k] > kmin) g->held_k = g->pre_k;   // held where the ratio said it would not: cleared once kmin holds FSTEP_HOLD_MAX
+    }
     g->was = probe;
     if (probe == 1 && k <= kmin && gpu > 0 && s->grace <= FSTEP_GRACE / 2) { g->post = g->pn ? g->post + (gpu - g->post) / 4 : gpu; g->pn++; }   // weighted to the last frames: the clock at its highest
     g->ref = g->ref_at[kmin]; g->kmin = kmin;
     const int late = s->since >= FSTEP_PHOLD_MAX * nvn_fstep_pv(s);
     if (gpu <= 0) return nvn_fgpu_slow(g, late);
-    if (k <= kmin) { if (probe != 1) g->ref = g->ref_at[kmin] = g->ref > 0 ? g->ref + (gpu - g->ref) / 32 : gpu; g->n = 0; g->k = k; g->fail = 0; return 0; }
+    if (k <= kmin) {
+        if (probe != 1) {
+            g->ref = g->ref_at[kmin] = g->ref > 0 ? g->ref + (gpu - g->ref) / 32 : gpu;
+            g->cpu_fail = 0;   // kmin holds again
+            if (g->held_k && (probe == 2 ? s->since : s->run) >= FSTEP_HOLD_MAX * nvn_fstep_pv(s)) { g->ratio_at[kmin][g->held_k] = 0; g->ratio_n[kmin][g->held_k] = 0; g->held_k = 0; }   // the ratio was another scene's
+        }
+        g->n = 0; g->k = k; g->fail = 0; return FSTEP_SLOW_NONE;
+    }
+    g->held_k = 0;   // a longer hold before the run at kmin lasted: the ratio stays
     if (k != g->k) { g->k = k; g->n = 0; }
     g->n++; g->cur = g->n > 1 ? g->cur + (gpu - g->cur) / 8 : gpu; g->avg = g->n > 1 ? g->avg + (gpu - g->avg) / (g->n < 32 ? g->n : 32) : gpu;
     if (g->fail && g->n >= FSTEP_GPU_N && k <= FSTEP_HOLD_TOP) {   // the failed probe's ratios: this hold's after it, and the hold it started from (the smaller time where they are one)

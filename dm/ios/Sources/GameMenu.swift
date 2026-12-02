@@ -1,5 +1,5 @@
 // The in-game menu, opened by the gamepad's menu button at the top centre (DmGamepad.m): the controller layout, then the settings-screen settings the running game takes at once
-// (front_ios.m dm_setting_live), grouped as on the settings screen, one row each (the touch controls' three: one Touch controls row, touchControlsRow), then the Cheats submenu
+// (front_ios.m dm_setting_live), grouped as on the settings screen, one row each (the Controller rows and the touch controls' three: one Controls row, controlsRow), then the Cheats submenu
 // (cheatsMenu), Gate at start (settingsAtStartRow) and Share log (dmShareLog). A pick is saved as Play saves it (LauncherModel.choose), so the settings screen shows it
 // at the next start; a setting an env file fixes is shown, not changed. Settings that need the next start (language, pipelines, the frame rate and so on), and the sliders, stay on
 // the settings screen, which the menu's title points to. A row that does nothing at the moment says why under its name (gameMenuRow): greyed when nothing the player picks there
@@ -129,10 +129,14 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
             var rows: [GameMenuItem] = section == "Controls" ? (layout.map { [$0] } ?? []) : []
             if section == "Controls" { placed = true }
             var touch: [(setting: Setting, item: GameMenuItem)] = [], touchAt = 0   // the touch controls' rows shown, and where the first was
+            var controller: [GameMenuItem] = [], controllerAt = 0                    // the Controller rows shown (LauncherModel.gateController), and where the first was
             for s in m.rows(in: section) where (s.kind == "choice" || s.kind == "toggle") && dm_setting_live(s.env, nil) {
-                if touchControlEnvs.contains(s.env) { if touch.isEmpty { touchAt = rows.count }; touch.append((s, gameMenuRow(m, s))) } else { rows.append(gameMenuRow(m, s)) }
+                if touchControlEnvs.contains(s.env) { if touch.isEmpty && controller.isEmpty { touchAt = rows.count }; touch.append((s, gameMenuRow(m, s))) }
+                else if controllerEnvs.contains(s.env) { if controller.isEmpty { controllerAt = rows.count }; controller.append(gameMenuRow(m, s)) }
+                else { rows.append(gameMenuRow(m, s)) }
             }
-            if !touch.isEmpty { rows.insert(contentsOf: touch.count > 1 ? [touchControlsRow(m, touch)] : touch.map(\.item), at: touchAt) }   // one alone stays a plain row
+            if !controller.isEmpty { rows.insert(controlsRow(m, controller, touch), at: min(controllerAt, touch.isEmpty ? controllerAt : touchAt)) }   // the Gate's Controls page
+            else if !touch.isEmpty { rows.insert(contentsOf: touch.count > 1 ? [touchControlsRow(m, touch)] : touch.map(\.item), at: touchAt) }   // an older list: one alone stays a plain row
             if !rows.isEmpty { sections.append(GameMenuSection(id: "section:\(section)", heading: section, items: rows)) }
         }
     }
@@ -154,8 +158,8 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
 }
 
 // The panel's first page in the Gate's language (gate-ui §19.2, presets-first §8): the preset chooser (the panel draws it from the launcher's model), the live quick tiles,
-// 3 per row (Picture, Console mode, Vitals, Game rumble, Touch controls, Controller layout: each only where the game takes it live and the list shows it), and the doors:
-// Customize (the live rows a preset sets, then the other live rows, then Back to the base while Custom), Cheats (only with a cheats folder), Manual & documents (only when there is
+// 3 per row (Picture, Console mode, Vitals, Game rumble, Controls, Controller layout: each only where the game takes it live and the list shows it), and the doors:
+// Customize (the live rows a preset sets, then the other live rows with Controls first where it is no tile: the Mac, then Back to the base while Custom), Cheats (only with a cheats folder), Manual & documents (only when there is
 // one: GameDocumentsViewer.swift) and More (Take Screenshot, Gate at start, Share log). Four doors stand two by two (GameMenuLayout.doorLines).
 // The same items as gameMenuSections (its rows, ids and actions), so a pick does what it does in the UIMenu; DM_GAME_MENU=system keeps that flat list
 struct GameMenuHome {
@@ -163,7 +167,7 @@ struct GameMenuHome {
     var doors: [GameMenuItem] = []
 }
 #if os(iOS)
-let gameMenuTileOrder = ["DM_PICTURE_FIT", "DM_OPMODE", "DM_SHOW_FPS", "DM_RUMBLE", "touch", "layout"]
+let gameMenuTileOrder = ["DM_PICTURE_FIT", "DM_OPMODE", "DM_SHOW_FPS", "DM_RUMBLE", "controls", "layout"]
 #else
 let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac's Gate swaps Display mode in for Picture (LauncherPanel.swift gateQuickFirst); no touch controls
 #endif
@@ -172,7 +176,7 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     let flat = gameMenuSections().flatMap(\.items)
     func item(_ key: String) -> GameMenuItem? {
         switch key {
-        case "touch": return flat.first { $0.id == "touch" } ?? flat.first { touchControlEnvs.contains(String($0.id.dropFirst(4))) }
+        case "controls": return flat.first { $0.id == "controls" || $0.id == "touch" } ?? flat.first { touchControlEnvs.contains(String($0.id.dropFirst(4))) }   // Touch controls in an older list
         case "layout": return flat.first { $0.id == "layout" }
         default: return flat.first { $0.id == "row:\(key)" }
         }
@@ -180,24 +184,19 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     var home = GameMenuHome()
     home.tiles = gameMenuTileOrder.compactMap(item)
     let onTiles = Set(home.tiles.map(\.id) + flat.filter { touchControlEnvs.contains(String($0.id.dropFirst(4))) }.map(\.id))
+    let controls = flat.first { $0.id == "controls" && !onTiles.contains($0.id) }   // the Mac: no tile for it, so first among the other choices (remap-design D3)
     let rest = flat.filter { $0.id.hasPrefix("row:") && !onTiles.contains($0.id) }
     var groups: [GameMenuSection] = []
     if let m = gameMenuModel {
         let preset = Set(m.presetRows.map { "row:\($0.env)" })
-        let a = rest.filter { preset.contains($0.id) }, b = rest.filter { !preset.contains($0.id) }
+        let a = rest.filter { preset.contains($0.id) }, b = (controls.map { [$0] } ?? []) + rest.filter { !preset.contains($0.id) }
         if !a.isEmpty { groups.append(GameMenuSection(id: "customize.preset", heading: "Picture", items: a)) }
         if !b.isEmpty { groups.append(GameMenuSection(id: "customize.other", heading: "Other choices", items: b)) }
-        if m.isCustom {
-            let base = m.basePreset
-            groups.append(GameMenuSection(id: "customize.back", items: [GameMenuItem(id: "customize.back", title: "Back to \(base.title)", subtitle: "The preset's settings again", symbol: "arrow.uturn.backward") { _ in
-                _ = gameMenuApplyPreset(m) { m.backToBase() }
-            }]))
-        }
-    } else if !rest.isEmpty {
-        groups.append(GameMenuSection(id: "customize.other", heading: "Other choices", items: rest))
+    } else if !rest.isEmpty || controls != nil {
+        groups.append(GameMenuSection(id: "customize.other", heading: "Other choices", items: (controls.map { [$0] } ?? []) + rest))
     }
     if !groups.isEmpty {
-        let n = groups.flatMap(\.items).filter { $0.id.hasPrefix("row:") }.count
+        let n = groups.flatMap(\.items).filter { $0.id.hasPrefix("row:") }.count + (controls != nil ? 1 : 0)
         home.doors.append(GameMenuItem(id: "door.customize", title: "Customize", subtitle: n == 1 ? "1 setting" : "\(n) settings", symbol: "slider.horizontal.3", kind: .submenu(groups)))
     }
     if let cheats = flat.first(where: { $0.id == "cheats" }) { home.doors.append(cheats) }
@@ -265,6 +264,47 @@ let gameMenuMoreSummary = "Screenshot, Exit, Log, Quit"   // Exit: to the Gate, 
 // ("Large · Normal · Feedback on", without a hidden row's part), or, while the touch controls are hidden (a controller, the Tap layout), says so as Touch feedback's own note does
 // (front_ios.m dm_setting_why). The settings screen keeps its three rows
 private let touchControlEnvs: Set<String> = ["DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_HAPTICS"]
+private let controllerEnvs: Set<String> = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE"]   // the Controller rows (LauncherModel.gateController; pad_map.h), live through dm_setting_live
+
+// Controls: the Gate's Controls page in the menu (remap-design §4): one row opening a page of two groups, Controller (Button layout, Swap sticks, Invert camera, Stick dead zone,
+// Motion controls and its sensitivity, each applied at once: front_ios.m / front_mac.m dm_setting_live, the host's dm_pad_map_set) under one line while the system remaps a
+// controller (DeviceFacts.customized), and Touch controls (iPhone and iPad). Its subtitle sums it up: "Switch layout" or "Customized" (as the Gate's tile), then the touch
+// controls' values or why they are hidden. The menu itself reads the controllers unmapped, so no choice here can lock the player out of it
+@MainActor private func controlsRow(_ m: LauncherModel, _ controller: [GameMenuItem], _ touch: [(setting: Setting, item: GameMenuItem)]) -> GameMenuItem {
+    var sections: [GameMenuSection] = []
+    let customized = m.facts.customized == true
+    let note: [GameMenuItem] = customized ? [GameMenuItem(id: "controls.customized", title: "This controller is customized in Settings.", disabled: true)] : []
+    sections.append(GameMenuSection(id: "controls.controller", heading: "Controller", items: note + controller + controlsForAllRow(m)))
+    var parts = [m.gateControlsValue]
+    if !touch.isEmpty {
+        let t = touchControlsRow(m, touch)
+        sections.append(GameMenuSection(id: "controls.touch", heading: "Touch controls", items: touch.map(\.item) + touchEditRow()))
+        if let sub = t.subtitle { parts.append(sub) }
+    }
+    return GameMenuItem(id: "controls", title: "Controls", subtitle: parts.joined(separator: " · "), symbol: "gamecontroller", summary: true, kind: .submenu(sections))
+}
+
+// Edit layout at the foot of the Touch controls group (the touch layout editor, TouchLayoutEditor.swift): the panel closes and the editor opens over the game, paused behind it
+private func touchEditRow() -> [GameMenuItem] {
+    #if os(iOS)
+    return [GameMenuItem(id: "controls.touch.edit", title: "Edit layout", subtitle: "Move, resize or hide controls, add buttons", symbol: "square.and.pencil", closesMenu: true) { anchor in
+        TouchLayoutEditor.openInGame(from: anchor)
+    }]
+    #else
+    return []   // the Mac has no touch controls
+    #endif
+}
+
+// Use for all my games at the foot of the Controller group, as on the Gate's Controls page (LauncherPanel.swift controlsForAll; LauncherModel.useControlsForAllGames): this game's
+// Controller rows become the controls for all my games, which the other games take at their next start. Greyed on an iPhone or iPad without the NX 18 folder; none with the
+// Profile off for this game
+@MainActor private func controlsForAllRow(_ m: LauncherModel) -> [GameMenuItem] {
+    guard m.controlsButton else { return [] }
+    let ready = m.controlsShare == .ready
+    return [GameMenuItem(id: "controls.all", title: "Use for all my games",
+                         subtitle: m.controlsNote ?? (ready ? "Your other games start with these" : "Connect the NX 18 folder on the NX 18 card to share these"),
+                         symbol: "square.on.square", disabled: !ready) { _ in m.useControlsForAllGames() }]
+}
 
 @MainActor private func touchControlsRow(_ m: LauncherModel, _ rows: [(setting: Setting, item: GameMenuItem)]) -> GameMenuItem {
     let parts = rows.map { r -> String in
@@ -471,7 +511,7 @@ private let cheatLabel: Int32 = 1, cheatPairOff: Int32 = 16, cheatOnce: Int32 = 
     let held = dm_setting_held(s.env), fixed = m.fixed.contains(s.env)
     let now = (held ? dm_setting_held_value(s.env).map { String(cString: $0) } : nil) ?? m.shown(s)   // the value the game has: Stretch while Ultrawide holds Picture
     let live: String? = dm_setting_why(s.env).map { String(cString: $0) }
-    let greyed: String? = held ? (live ?? "") : m.inactiveWhy(s)
+    let greyed: String? = held ? (live ?? "") : m.locked(s) ? m.lockedWhy : m.inactiveWhy(s)
     let ruled = m.optionInactive(s, now)   // the choice made does nothing while the rule holds (MetalFX with Stretch)
     let why = greyed ?? ruled ?? live ?? (dm_setting_working(s.env) ? nil : m.reason(s)?.why)
     // A toggle that is off shows its caution (settings.tsv caution: Frame generation not tested on this game yet) where nothing else is said, so it is read before turning it on

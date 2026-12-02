@@ -42,7 +42,7 @@ class DeviceOption(unittest.TestCase):
     def test_pipeline_archive_gpus(self):
         g = SimpleNamespace(get=lambda k, d='': {'pso_gpu': 'g18p g19p'}.get(k, d))
         self.assertEqual(build.ios_gpus('', g), 'g18p,g19p', 'the iPhone build: the profile\'s, as before')
-        self.assertEqual(build.ios_gpus('', g, 'ipad'), 'g15g,g16g,g17g,g19p', 'the iPad build: the iPad GPUs, never the profile\'s iPhone ones')
+        self.assertEqual(build.ios_gpus('', g, 'ipad'), 'g15g,g16g,g17g', 'the iPad build: the iPad GPUs, never the profile\'s iPhone ones')
         self.assertEqual(build.ios_gpus('g16g', g, 'ipad'), 'g16g', '--gpu still picks')
         self.assertEqual(build.ios_gpus('none', g, 'ipad'), 'none')
         args = SimpleNamespace(gpu=None)
@@ -59,14 +59,14 @@ class DeviceOption(unittest.TestCase):
 class IPadGPUs(unittest.TestCase):
     """The iPad build's archive GPUs (owner decision 2026-11-29): the full list without a device, one iPad's with --gpu (Beam's installs, beam/Sources/Model/IPadGPU.swift)"""
     def test_default_list(self):
-        self.assertEqual(devices.device('ipad')['gpus'], 'g15g,g16g,g17g,g19p', 'M3, M4, M5 and the iPad mini 8\'s A20 Pro')
+        self.assertEqual(devices.device('ipad')['gpus'], 'g15g,g16g,g17g', 'M3, M4 and M5; the iPad mini 8 (A20 Pro) takes the iPhone build')
         self.assertEqual(devices.device('iphone')['gpus'], 'g19p', 'the iPhone build as before')
         g = SimpleNamespace(get=lambda k, d='': d)
-        self.assertEqual(build.ios_gpus(build.ipa_gpus(SimpleNamespace(gpu=None), 'ipad'), g, 'ipad'), 'g15g,g16g,g17g,g19p', 'no --gpu: the command line\'s and the build menu\'s list')
+        self.assertEqual(build.ios_gpus(build.ipa_gpus(SimpleNamespace(gpu=None), 'ipad'), g, 'ipad'), 'g15g,g16g,g17g', 'no --gpu: the command line\'s and the build menu\'s list')
 
     def test_gpu_narrows_to_one(self):
         g = SimpleNamespace(get=lambda k, d='': {'pso_gpu': 'g18p'}.get(k, d))
-        for gpu in ('g15g', 'g16g', 'g17g', 'g19p', 'g18g'):   # g18g: a GPU the build does not know, taken as given
+        for gpu in ('g15g', 'g16g', 'g17g', 'g18g'):   # g18g: a GPU the build does not know, taken as given
             self.assertEqual(build.ios_gpus(build.ipa_gpus(SimpleNamespace(gpu=gpu), 'ipad'), g, 'ipad'), gpu)
         args = build.parse_args(['/g', '--device', 'ipad', '--gpu', 'g16g'])
         self.assertEqual((args.device, args.gpu), ('ipad', 'g16g'), 'the options Beam passes for a connected M4 iPad')
@@ -126,10 +126,9 @@ class StaleArchive(unittest.TestCase):
         self.assertEqual(self.built, ['applegpu_g17g'])
         self.assertEqual(self.run_gpus('g17g'), ['applegpu_g17g.mtl4a']); self.assertEqual(self.built, [], 'the same iPad again: reused')
         full = ','.join(devices.device('ipad')['gpus'].split(','))
-        self.assertEqual(self.run_gpus(full), ['applegpu_g15g.mtl4a', 'applegpu_g16g.mtl4a', 'applegpu_g17g.mtl4a', 'applegpu_g19p.mtl4a'], 'the full list: the missing ones made again')
-        self.assertEqual(self.built, ['applegpu_g15g', 'applegpu_g16g', 'applegpu_g19p'], 'and the one there kept')
-        self.assertIn('arch\tapplegpu_g15g applegpu_g16g applegpu_g17g applegpu_g19p\n', (self.out / 'archive.tsv').read_text())
-        self.assertEqual(self.run_gpus('g19p'), ['applegpu_g19p.mtl4a'], 'an iPad mini 8 (A20 Pro): its archive alone')
+        self.assertEqual(self.run_gpus(full), ['applegpu_g15g.mtl4a', 'applegpu_g16g.mtl4a', 'applegpu_g17g.mtl4a'], 'the full list: the missing ones made again')
+        self.assertEqual(self.built, ['applegpu_g15g', 'applegpu_g16g'], 'and the one there kept')
+        self.assertIn('arch\tapplegpu_g15g applegpu_g16g applegpu_g17g\n', (self.out / 'archive.tsv').read_text())
 
     def test_the_app_takes_the_folder_as_it_is(self):   # what goes into the app is the folder itself, so nothing left from an earlier GPU list reaches it
         s = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()

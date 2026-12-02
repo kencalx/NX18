@@ -69,6 +69,15 @@ enum NXFont {
     static func monoNS(size: CGFloat) -> NSFont { .monospacedSystemFont(ofSize: size, weight: .regular) }
     #endif
 
+    #if os(iOS)
+    /// UIKit's (the touch layout editor, TouchLayoutEditor.swift): the UI font at size times the scale, else the system font at size and weight, as ui_font.h dm_ui_font;
+    /// monospaced digits for a counter. iOS's Bold Text takes the system font
+    @MainActor static func ui(_ size: CGFloat, weight: UIFont.Weight = .regular, digits: Bool = false) -> UIFont {
+        if let n = name, !UIAccessibility.isBoldTextEnabled, let f = UIFont(name: n, size: size * scale) { return f }
+        return digits ? .monospacedDigitSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+    }
+    #endif
+
     /// A fixed size (the Mac banner's name and pills): the UI font at size times the scale, else the system font at size and weight
     static func fixed(_ size: CGFloat, weight: Font.Weight = .regular, boldText: Bool = false) -> Font {
         if let n = name, !boldText { return .custom(n, fixedSize: size * scale) }
@@ -81,18 +90,13 @@ private struct NXFontModifier: ViewModifier {
     enum Kind { case style(Font.TextStyle), fixed(CGFloat) }
     let kind: Kind
     let weight: Font.Weight
-    let onlyCustom: Bool
     @Environment(\.legibilityWeight) private var legibility
 
     func body(content: Content) -> some View {
         let bold = legibility == .bold
-        if onlyCustom && (NXFont.name == nil || bold) {
-            content   // the container's own styling (a List footer, a Form row), as before
-        } else {
-            switch kind {
-            case .style(let s): content.font(NXFont.style(s, weight: weight, boldText: bold))
-            case .fixed(let size): content.font(NXFont.fixed(size, weight: weight, boldText: bold))
-            }
+        switch kind {
+        case .style(let s): content.font(NXFont.style(s, weight: weight, boldText: bold))
+        case .fixed(let size): content.font(NXFont.fixed(size, weight: weight, boldText: bold))
         }
     }
 }
@@ -111,15 +115,11 @@ private struct NXTextRoot: ViewModifier {
 extension View {
     /// The text style in the UI font (else the system font at the style and weight, as before)
     func nxFont(_ style: Font.TextStyle, weight: Font.Weight = .regular) -> some View {
-        modifier(NXFontModifier(kind: .style(style), weight: weight, onlyCustom: false))
+        modifier(NXFontModifier(kind: .style(style), weight: weight))
     }
     /// A fixed size in the UI font (else the system font at that size and weight)
     func nxFont(size: CGFloat, weight: Font.Weight = .regular) -> some View {
-        modifier(NXFontModifier(kind: .fixed(size), weight: weight, onlyCustom: false))
-    }
-    /// The text style in the UI font, only with the UI font: text that takes its container's font today (a List or Form footer, an AppKit-backed control's title) keeps it without one
-    func nxFontIfCustom(_ style: Font.TextStyle) -> some View {
-        modifier(NXFontModifier(kind: .style(style), weight: .regular, onlyCustom: true))
+        modifier(NXFontModifier(kind: .fixed(size), weight: weight))
     }
     /// Fixed-width text (a license's text, NXFont.mono): the system's monospaced font at the style, with or without the UI font
     func nxMono(_ style: Font.TextStyle) -> some View { font(NXFont.mono(style)) }

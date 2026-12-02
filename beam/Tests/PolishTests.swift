@@ -86,7 +86,24 @@ import Testing
         #expect(HomeSounds.enabled(beam: true, system: nil), "the system switch never touched: on")
         #expect(HomeSounds.enabled(beam: true, system: NSNumber(value: 1)))
         #expect(!HomeSounds.enabled(beam: true, system: NSNumber(value: 0)), "Play user interface sound effects off: silent")
-        #expect(HomeSounds.sound(.left) == "Tink" && HomeSounds.sound(.a) == "Pop" && HomeSounds.sound(.b) == "Bottle")
+        #expect(HomeSounds.cue(.left) == .move && HomeSounds.cue(.a) == .select && HomeSounds.cue(.minus) == .select && HomeSounds.cue(.b) == .back)
+        #expect(HomeSounds.beamSetting(nil), "never set: on, as a console's are")
+        #expect(!HomeSounds.beamSetting(NSNumber(value: false)) && HomeSounds.beamSetting(NSNumber(value: true)), "the player's own choice stands")
+    }
+    @Test func everySoundShipsInTheApp() {   // NX 18's own sounds (scripts/make_sounds.py), in the bundle's Sounds folder
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "Resources/Sounds")
+        for c in HomeSounds.Cue.allCases { #expect(FileManager.default.fileExists(atPath: dir.appending(path: "\(c.rawValue).wav").path), "\(c.rawValue).wav") }
+    }
+    @Test func restScreenOrderAndGreeting() {   // HomeIdle.swift: the selected game first, then the row, at most HomeRest.games; the greeting by the hour
+        #expect(HomeRest.order([1, 2, 3, 4, 5, 6, 7], selected: 4) == [4, 1, 2, 3, 5])
+        #expect(HomeRest.order([1, 2], selected: nil) == [1, 2])
+        #expect(HomeRest.order([Int](), selected: nil).isEmpty)
+        #expect(HomeRest.greeting(name: "Sam", hour: 8) == "Good morning, Sam")
+        #expect(HomeRest.greeting(name: "Sam", hour: 13) == "Good afternoon, Sam")
+        #expect(HomeRest.greeting(name: "Sam", hour: 19) == "Good evening, Sam")
+        #expect(HomeRest.greeting(name: "Sam", hour: 2) == "Welcome back, Sam")
+        #expect(HomeRest.greeting(name: "Player", hour: 19) == "Good evening", "the default name is left out")
+        #expect(HomeRest.greeting(name: "  ", hour: 9) == "Good morning")
     }
     @Test func letterKeys() {
         #expect(PadEdges.letter("a") == .a && PadEdges.letter("B") == .b && PadEdges.letter("x") == .x && PadEdges.letter("Y") == .y)

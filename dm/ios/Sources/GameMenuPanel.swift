@@ -5,7 +5,7 @@
 // confirmation open as a page of the panel (‹ back; a choice on the Touch controls page opens a page over it, and B goes back one page at a time). The game keeps running, as under the UIMenu; the touch
 // controls and the controllers' input to the game wait while it is open (DmGamepad.m), and nothing pressed to close it reaches the game.
 //   Touch: a tap on a row picks it, on the dim (the menu button too) closes. A controller (LauncherController.swift's polling, while the panel is open only): the D-pad or the left
-//   stick moves the cyan ring, A picks, B goes back a page or closes, + closes; Home opens and closes it (DmGamepad.m). VoiceOver: a modal of buttons with their values and notes,
+//   stick moves the cyan ring, A picks, B goes back a page or closes, + closes; Home, or − and + held together for half a second, opens it (DmGamepad.m pad_chord); Home closes it too. VoiceOver: a modal of buttons with their values and notes,
 //   the escape gesture goes back or closes. Dynamic Type: the system's text size (the window keeps the UIMenu's one small size, front_ios.m), up to accessibility 3: fewer,
 //   wider columns. Share log closes the panel first: the share sheet and its alert are the system's
 // The Mac's game app draws the same panel over its game view (dm/mac/GameMenuMac.swift: an NSHostingView, scaled to the window): its controller events come from the host's
@@ -35,7 +35,7 @@ enum GameMenuLayout {
     // The sections in at most n columns. Fewer sections than columns: each its own column, and the tallest split over more, while it has more than split rows per column (the
     // first page keeps a short section whole; a page of options or cheats spreads out). More sections than columns: in order, cut where the columns come out even
     // The preset chips' columns: 2 × 2 for four (or two), one row of three for three, so the grid never shows an empty slot
-    static func presetColumns(_ count: Int) -> Int { count == 3 ? 3 : 2 }
+    static func presetColumns(_ count: Int) -> Int { count == 3 || count == 5 ? 3 : 2 }   // four (with Custom): 2 × 2; five (the Mac's Performance too): 3 + 2
 
     static func columns(_ sections: [GameMenuSection], fit n: Int, split: Int) -> [GameMenuColumn] {
         var merged: [GameMenuSection] = []   // neighbours under one heading (More: Cheats, then Take Screenshot, Exit and return to Gate and Share log) are one block
@@ -183,7 +183,6 @@ enum GameMenuLayout {
 
     func activate(_ item: GameMenuItem) {
         guard !item.disabled else { return }
-        if item.id == "customize.back" { backToBase(); if stack.last == "door.customize" { focus = page.sections.last?.items.last?.id }; return }   // through the chooser: the toast and the live rows
         switch item.kind {
         case .choice(let o):
             stack.append(item.id); focus = (o.first(where: \.isOn) ?? o.first)?.id
@@ -212,10 +211,9 @@ enum GameMenuLayout {
         guard let last = stack.popLast() else { close(); return }
         focus = last
     }
-    // The preset chooser (gate-ui §19.3): a chip, L / R, X, Back to X and Undo move the values as on the Gate; the live rows apply now, the rest at the next start
+    // The preset chooser (gate-ui §19.3): a chip, L / R, X (Undo) move the values as on the Gate; the live rows apply now, the rest at the next start
     func choosePreset(_ p: LauncherPreset) { change { $0.applyPreset(p) } }
     func stepPreset(_ d: Int) { change { $0.stepPreset(d) } }
-    func backToBase() { change { $0.backToBase() } }
     func undo() {
         guard let m = launcher, m.undoState != nil else { return }
         _ = gameMenuApplyPreset(m) { m.undo() }
@@ -285,7 +283,7 @@ enum GameMenuLayout {
         switch e {   // the chooser's buttons act on every page (L / R only inside the menu: the game has no controllers while it is open)
         case .l: stepPreset(-1); return
         case .r: stepPreset(1); return
-        case .x: if canUndo { undo() } else if launcher?.isCustom == true { backToBase() }; return
+        case .x: if canUndo { undo() }; return
         default: break
         }
         if page.id == nil { handleHome(e); return }
@@ -316,7 +314,6 @@ enum GameMenuLayout {
         case .a:
             guard let f = focus else { return }
             if f.hasPrefix("preset:"), let p = LauncherPreset(rawValue: String(f.dropFirst(7))) { choosePreset(p) }
-            else if f == "back" { backToBase() }
             else if let item = (home.tiles + home.doors).first(where: { $0.id == f }) { activate(item) }
         case .b, .plus: close()
         default: break
@@ -489,7 +486,6 @@ struct GameMenuPanelView: View {
             let ids = m.offeredPresets.map { "preset:" + $0.rawValue }
             let per = GameMenuLayout.presetColumns(ids.count)
             chooser = stride(from: 0, to: ids.count, by: per).map { Array(ids[$0..<min($0 + per, ids.count)]) }
-            if m.isCustom { chooser.append(["back"]) }
         }
         let tiles = model.home.tiles.map(\.id)
         var right = stride(from: 0, to: tiles.count, by: 3).map { Array(tiles[$0..<min($0 + 3, tiles.count)]) }
@@ -515,7 +511,7 @@ struct GameMenuPanelView: View {
         .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 8)
     }
 
-    // The preset chips, 2 × 2 (three: one row of three, so no slot stays empty), then the line: "Frame rate and resolution change at next start" (and what waits, once something does), or the Custom bar with Back (presets-first P7 (b))
+    // The preset chips, 2 × 2 (three: one row of three, so no slot stays empty), then the line: "Frame rate and resolution change at next start" (and what waits, once something does) (presets-first P7 (b))
     private func chooser(_ m: LauncherModel) -> some View {
         let active = m.activePreset
         return VStack(alignment: .leading, spacing: 8) {
@@ -540,9 +536,8 @@ struct GameMenuPanelView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Preset")
-            .accessibilityValue(m.isCustom ? "Custom, from \(m.basePreset.title)" : active?.title ?? "")
+            .accessibilityValue(active?.title ?? "")
             .accessibilityActions {
-                if m.isCustom { Button("Back to \(m.basePreset.title)") { model.backToBase() } }
                 if model.canUndo { Button("Undo") { model.undo() } }
             }
             if active != nil {
@@ -553,20 +548,6 @@ struct GameMenuPanelView: View {
                     }
                 }
                 .padding(.horizontal, 4)
-            } else {
-                HStack(spacing: 8) {
-                    Circle().fill(MenuColor.line).frame(width: 7, height: 7)
-                    Text(m.presetLabel).nxFont(.footnote, weight: .semibold).foregroundStyle(MenuColor.text).lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer(minLength: 4)
-                    Button { model.focus = "back"; model.backToBase() } label: {
-                        Text("Back to \(m.basePreset.title)").nxFont(.caption, weight: .semibold).foregroundStyle(MenuColor.line).lineLimit(1).minimumScaleFactor(0.8)
-                            .padding(.horizontal, 10).frame(minHeight: 44)
-                    }
-                    .buttonStyle(MenuTileStyle(focused: pad.connected && model.focus == "back", fill: MenuColor.well, radius: 12))
-                    .id("back")
-                }
-                .padding(.leading, 6)
-                .accessibilityElement(children: .contain)
             }
         }
     }
@@ -588,7 +569,7 @@ struct GameMenuPanelView: View {
         let key = item.id.hasPrefix("row:") ? String(item.id.dropFirst(4)) : item.id
         let value: String? = { switch item.kind {
             case .choice: return item.currentOption
-            case .submenu where item.summary: return dm_setting_why("DM_TOUCH_HAPTICS") != nil ? "Hidden" : item.subtitle?.components(separatedBy: " · ").first   // the reason goes to the strip
+            case .submenu where item.summary: return item.id == "touch" && dm_setting_why("DM_TOUCH_HAPTICS") != nil ? "Hidden" : item.subtitle?.components(separatedBy: " · ").first   // the reason goes to the strip; Controls: Switch layout or Customized
             default: return nil } }()
         let lamp: Bool? = { if case .toggle(let on) = item.kind { return on }; return nil }()
         return Button { model.focus = item.id; model.activate(item) } label: {
@@ -641,6 +622,7 @@ struct GameMenuPanelView: View {
                         if pad.connected { NXPadGlyphView(pad.glyphs.glyph(.x), size: 14, relativeTo: .caption2).foregroundStyle(MenuColor.line) }
                         Text("Undo").nxFont(.footnote, weight: .semibold).foregroundStyle(MenuColor.line)
                     }
+                    .lineLimit(1).fixedSize()   // Undo keeps its width; the toast text beside it shrinks instead (it wrapped to "Und/o")
                     .padding(.horizontal, 12).frame(minHeight: 44)
                 }
                 .buttonStyle(MenuTileStyle(fill: MenuColor.well, radius: 12))
@@ -660,13 +642,11 @@ struct GameMenuPanelView: View {
         return VStack(alignment: .leading, spacing: 3) {
             if let note, !note.isEmpty { Text(GateText.brief(note)).nxFont(.caption2).foregroundStyle(MenuColor.muted).lineLimit(1) }
             if pad.connected {
-                HStack(spacing: 10) {
-                    hint(g.glyph(.a), "Choose", MenuColor.line)
-                    hint(g.glyph(.b), page.id != nil ? "Back" : "Close", page.id != nil ? MenuColor.line : MenuColor.second)
-                    if model.launcher?.hasPresets == true {
-                        Text("\(GateText.shoulder(g.name(NXShoulder.l))) \(GateText.shoulder(g.name(NXShoulder.r))) Preset").nxFont(.caption2).foregroundStyle(MenuColor.muted).lineLimit(1).fixedSize()
-                    }
-                    hint(g.glyph(.plus), "Close", MenuColor.second)
+                // At large text sizes what does not fit goes, L R Preset first, then the words (the glyphs alone): no hint wraps or runs past the panel (LauncherPanel.swift's strip)
+                ViewThatFits(in: .horizontal) {
+                    hints(g, page, words: true, presets: true)
+                    hints(g, page, words: true, presets: false)
+                    hints(g, page, words: false, presets: false)
                 }
                 .nxFont(.caption2).foregroundStyle(MenuColor.muted)
                 .accessibilityHidden(true)   // VoiceOver has its own gestures
@@ -679,14 +659,32 @@ struct GameMenuPanelView: View {
     private func focusedNote(_ page: GameMenuPanelModel.Page) -> String? {
         guard pad.connected, let f = model.focus else { return nil }
         if f.hasPrefix("preset:"), let m = model.launcher, let p = LauncherPreset(rawValue: String(f.dropFirst(7))) { return GateText.presetNote(m, p) }
-        if f == "back", let m = model.launcher { return "The \(m.basePreset.title) preset's settings again" }
         let items = page.id == nil ? model.home.tiles + model.home.doors : page.sections.flatMap(\.items)
         return items.first { $0.id == f }?.subtitle
     }
-    private func hint(_ glyph: NXPadGlyph, _ text: String, _ tint: Color) -> some View {
-        HStack(spacing: 4) { NXPadGlyphView(glyph, size: 15, relativeTo: .caption2).foregroundStyle(tint); Text(text) }.fixedSize()
+    private func hints(_ g: NXPadGlyphs, _ page: GameMenuPanelModel.Page, words: Bool, presets: Bool) -> some View {
+        HStack(spacing: 10) {
+            hint(g.glyph(.a), "Choose", MenuColor.line, words)
+            hint(g.glyph(.b), page.id != nil ? "Back" : "Close", page.id != nil ? MenuColor.line : MenuColor.second, words)
+            if presets, model.launcher?.hasPresets == true {
+                Text("\(GateText.shoulder(g.name(NXShoulder.l))) \(GateText.shoulder(g.name(NXShoulder.r))) Preset").nxFont(.caption2).foregroundStyle(MenuColor.muted).lineLimit(1).fixedSize()
+            }
+            hint(g.glyph(.plus), "Close", MenuColor.second, words)
+        }
+    }
+    private func hint(_ glyph: NXPadGlyph, _ text: String, _ tint: Color, _ words: Bool = true) -> some View {
+        HStack(spacing: 4) { NXPadGlyphView(glyph, size: 15, relativeTo: .caption2).foregroundStyle(tint); if words { Text(text) } }.fixedSize()
     }
 
+    // The Controls page's stick tester (LauncherPanel.swift StickTester, as on the Gate's page): at the foot of the Controller group, only while a controller is connected and
+    // the page shows (its timeline ends with the view). No row: the controller's focus passes it by, and VoiceOver skips it
+    private func testerBlock(_ columns: [GameMenuColumn]) -> String? {
+        columns.flatMap(\.blocks).last { $0.id.hasPrefix("controls.controller") }?.id
+    }
+    private func stickTester(_ m: LauncherModel) -> some View {
+        StickTester(dead: Double(m.gateRow("DM_STICK_DEAD").map(m.shown) ?? "0") ?? 0, ring: MenuColor.separator, dot: MenuColor.line, faint: MenuColor.muted, text: MenuColor.text)
+            .padding(.horizontal, -2)
+    }
     private func grid(_ columns: [GameMenuColumn], page: GameMenuPanelModel.Page, colWidth: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 8) {
             ForEach(Array(columns.enumerated()), id: \.element.id) { index, col in
@@ -701,6 +699,7 @@ struct GameMenuPanelView: View {
                             GameMenuRowView(item: item, option: page.options, overview: page.id == nil, focused: pad.connected && model.focus == item.id) { model.focus = item.id; model.activate(item) }
                                 .id(item.id)
                         }
+                        if pad.connected, block.id == testerBlock(columns), let m = model.launcher { stickTester(m) }
                     }
                 }
                 .frame(width: max(colWidth, 0), alignment: .topLeading)
@@ -877,6 +876,7 @@ private struct GameMenuRowView: View {
         NotificationCenter.default.addObserver(self, selector: #selector(textSizeChanged), name: UIContentSizeCategory.didChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(padsChanged), name: .GCControllerDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(padsChanged), name: .GCControllerDidDisconnect, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(padsChanged), name: .GCControllerUserCustomizationsDidChange, object: nil)   // Controls' customized line
         parent.view.addSubview(view)
         followAnchor()
         didMove(toParent: parent)

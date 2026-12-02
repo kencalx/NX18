@@ -1,16 +1,13 @@
 // t_metalwa <lib.metallib|src.metal>: runs t_metalwa.metal's kernels on this Mac's GPU and checks them on the CPU.
 // One line per check: "<name>: bad <lanes with a wrong result> of <lanes>". Bounded: the waterfall stops at 4096 rounds a lane.
 // test_dmsh_metalwa.py (DMSH_TEST_METAL=1) builds and runs it.
-#import <Metal/Metal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "t_mtl4.h"   // Metal 4 command buffers and pipelines, a queue of the test's own
 
 enum { N = 64 * 32 };
 
 static id<MTLComputePipelineState> pipe_of(id<MTLDevice> d, id<MTLLibrary> lib, NSString *name) {   // NX 18's KK3 gate is a compile-time constant (dmsh_metalwa.py gate='target'): no function constants
-    NSError *e = nil; id<MTLFunction> f = [lib newFunctionWithName:name];
-    id<MTLComputePipelineState> p = f ? [d newComputePipelineStateWithFunction:f error:&e] : nil;
+    (void)d; NSError *e = nil; id<MTLFunction> f = t4_fn(lib, name);
+    id<MTLComputePipelineState> p = f ? t4_cps(f, &e) : nil;
     if (!p) { fprintf(stderr, "%s: %s\n", name.UTF8String, e ? e.description.UTF8String : "no function"); exit(1); }
     return p;
 }
@@ -23,22 +20,22 @@ static id<MTLBuffer> _Nonnull buf(id<MTLDevice> d, const void *bytes, NSUInteger
 
 static uint32_t rnd(void) { static uint32_t x = 7; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; }   // xorshift32: the same patterns on every run
 
-static void run(id<MTLCommandQueue> q, id<MTLComputePipelineState> p, NSArray<id<MTLBuffer>> *bufs) {
-    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+static void run(id<MTLComputePipelineState> p, NSArray<id<MTLBuffer>> *bufs) {
+    T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_compute(cb);
     [ce setComputePipelineState:p];
-    for (NSUInteger i = 0; i < bufs.count; i++) [ce setBuffer:bufs[i] offset:0 atIndex:i];
-    [ce dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
-    if (cb.error) { fprintf(stderr, "%s\n", cb.error.description.UTF8String); exit(1); }
+    for (NSUInteger i = 0; i < bufs.count; i++) t4_buf(cb, ce, T4_CS, bufs[i], 0, i);
+    [ce dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; t4_end(cb, ce);
+    if (t4_wait(cb) != MTLCommandBufferStatusCompleted) exit(1);   // t_mtl4.h has written the error
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 2) { fprintf(stderr, "usage: t_metalwa <lib.metallib|src.metal>\n"); return 2; }
-    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue]; NSError *e = nil;
+    id<MTLDevice> d = t4_dev(); NSError *e = nil;
     NSString *path = @(argv[1]);
     id<MTLLibrary> lib = nil;
     if ([path hasSuffix:@".metal"]) {
         NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&e];
-        lib = src ? [d newLibraryWithSource:src options:[MTLCompileOptions new] error:&e] : nil;
+        lib = src ? t4_lib(src, [MTLCompileOptions new], &e) : nil;
     } else {
         lib = [d newLibraryWithURL:[NSURL fileURLWithPath:path] error:&e];
     }
@@ -46,7 +43,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLBuffer> out = buf(d, NULL, N * 4); const uint32_t *r = out.contents;
     {   // kk3_branch: the odd lanes
         uint32_t in[2] = {0xaaaaaaaau, 0}; id<MTLBuffer> ib = buf(d, in, sizeof in);
-        run(q, pipe_of(d, lib, @"kk3_branch"), @[ib, out]);
+        run(pipe_of(d, lib, @"kk3_branch"), @[ib, out]);
         int bad = 0; for (int i = 0; i < N; i++) bad += r[i] != ((i & 1) ? 0xaaaaaaaau : 2u);
         printf("kk3_branch: bad %d of %d\n", bad, N);
     }
@@ -68,7 +65,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 }
             }
             id<MTLBuffer> vb = buf(d, v, sizeof v), ab = buf(d, a, sizeof a);
-            run(q, p, @[vb, out, ab]);
+            run(p, @[vb, out, ab]);
             int bad = 0, capped = 0, lanes = 0;
             for (int g = 0; g < N / 32; g++) {
                 uint32_t seen[32]; uint32_t distinct = 0;
@@ -84,7 +81,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     {   // kk9_break: the first active lane of each group breaks at once
         uint32_t in[2] = {0, 64}; id<MTLBuffer> ib = buf(d, in, sizeof in);
-        run(q, pipe_of(d, lib, @"kk9_break"), @[ib, out]);
+        run(pipe_of(d, lib, @"kk9_break"), @[ib, out]);
         int bad = 0; for (int i = 0; i < N; i++) bad += r[i] != (1u << (i & 31));
         printf("kk9_break: bad %d of %d\n", bad, N);
     }

@@ -103,7 +103,7 @@ extension Library {
         let checkout = settings.checkout
         guard let py = checkout.python() else { lastError = "No Python with NX 18's build modules. Run NX 18's setup (scripts/release/nx18-setup.sh)."; return }
         if ident.needsKeys && settings.keys == nil { lastError = "This game's NSP files need your console's keys. Choose prod.keys in Settings."; return }
-        let target = BuildRequest.Target.forDevice(device)   // an iPad gets the iPad build: the iPhone build's A20 code stops an M3 or M4 iPad
+        let target = BuildRequest.Target.forDevice(device)   // an M3-or-later iPad gets the iPad build (the iPhone build's A20 code stops an M3 or M4 iPad); an iPhone and the iPad mini 8 the A20 build
         if target == .iPad && !checkout.knows("--device") { lastError = "This copy of NX 18 cannot build for iPad yet. Update NX 18, then install again."; return }
         let job = BuildJob(gameID: id, target: target)
         job.device = device.name
@@ -157,6 +157,12 @@ extension Library {
             // the player's Profile as it is now (a renewal takes the then-current one): in the app before it is signed, as <App>.app/NX18ProfileSeed (ProfileSetup.swift)
             let seed = await ProfileSetup.seed()
             defer { if let seed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) } }
+            // the controls for all my games beside it, as <App>.app/NX18ControlsSeed (BeamControls.swift)
+            let controls = await BeamControls.seed()
+            defer { if let controls { try? FileManager.default.removeItem(at: controls.deletingLastPathComponent()) } }
+            // this game's own touch layout and Controller choices, as <App>.app/NX18GameControlsSeed (BeamGameControls.swift)
+            let gameControls = await BeamGameControls.seed(titleID: ident.titleId)
+            defer { if let gameControls { try? FileManager.default.removeItem(at: gameControls.deletingLastPathComponent()) } }
             var unpacked: URL?   // the certificate route's copy of the app (resign/), gone after the install, on success or failure
             do {
                 defer { if let unpacked { Resigner.discard(unpacked) } }
@@ -166,14 +172,17 @@ extension Library {
                 switch signer {
                 case .xcode(let t):
                     job.stageName = "Signing with your Apple account"; job.step = t.label; job.fraction = nil
-                    app = try await XcodeSigning.sign(work: work, titleID: ident.titleId, device: device, team: t, target: target, profileSeed: seed)   // the project's resource phase copies it
+                    app = try await XcodeSigning.sign(work: work, titleID: ident.titleId, device: device, team: t, target: target, profileSeed: seed, controlsSeed: controls, gameControlsSeed: gameControls)   // the project's resource phase copies them
                     prov = await ProvisioningInfo.of(app: app)
                 case .certificate(let identity, let profile):
                     guard let ipa = job.game?.out.map(URL.init(fileURLWithPath:)), FileManager.default.fileExists(atPath: ipa.path) else { throw DeviceError.noApp }
                     job.stageName = "Signing with your certificate"; job.step = identity.shownName; job.fraction = nil
-                    unpacked = work.appending(path: "resign")
-                    app = try await Resigner.unpack(ipa: ipa, into: unpacked!)
+                    let resign = work.appending(path: "resign")
+                    unpacked = resign
+                    app = try await Resigner.unpack(ipa: ipa, into: resign)
                     if let seed { ProfileSetup.writeSeed(from: seed, to: app.appending(path: NX18Profile.seedFolder)) }   // into the unpacked app, sealed by the signature below
+                    if let controls { BeamControls.writeSeed(from: controls, to: app.appending(path: NX18Controls.seedFolder)) }
+                    if let gameControls { BeamGameControls.copySeed(gameControls, into: app) }
                     try await Resigner.sign(app: app, identity: identity, profile: profile, bundleID: bundleID)
                     prov = ProvisioningInfo(expires: profile.expires, increasedMemoryLimit: profile.memory, extendedVirtualAddressing: profile.memory)
                 }
@@ -204,7 +213,7 @@ extension Library {
                 if let e = earlier { installs[e] = rec } else { installs.append(rec) }
                 deviceApps[device.id] = try? await DeviceCtl.apps(on: device.id)
                 job.state = .done
-                notify(g.title, ok: true, target: target)
+                notify(g.title, ok: true, target: target, game: id, installedOn: device.name)
             } catch {
                 job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)   // a stopped tool fails with its own message: the Cancel is why
             }

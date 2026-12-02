@@ -184,9 +184,13 @@ null destination. Device bring-up is open.
 
 ## Found on this game
 
+- 2026-11-30, iPhone (13c62f60c): the title screen drew with blocky, wrongly coloured textures everywhere; the log showed a large pool's chunk `0x71300e0000..0x7132000000` refused as a zero-copy buffer and a vertex stream skipped as in no pool. A chunk now falls back to a remapped view of the same pages as the small pools do, and logs the VM regions under it (`nvn_mtl.m` `big_new`). Whether that was the whole glitch: open until the next iPhone run.
 - [Indexed RomFS mounts](../../../docs/reference/services.md#mounting-the-current-programs-romfs-by-index)
   of the running program's own index (`romo:`, index 1) are its RomFS, with no red line.
 - [The Mac's console-sized alias region](../../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb)
   holds Monolith's startup reservation.
 - [Monolith's shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers)
   cover both archive indexes.
+- 2026-11-30, Mac (e30d61169): the same blocks and colours on the Mac title screen, so the chunk fallback was not the cause. The game's NVN2 device sets flag bit 16, which asks for the Tegra X1's order inside a GOB; the host used the Switch 2's order for every texture the game tiled itself, scrambling its grading LUTs and fonts. `nvnDeviceInitialize` now honours the flag (ported from NXNative a3e5ec1e3, kept as NX 18's one order per process). Mac title screen clean after it. 2026-12-01, iPhone (218b52603 or later): the owner reports the glitch gone.
+- 2026-12-01, iPhone (9cd8b0c84, Balanced, handheld, MetalFX): about 33 min, 114,358 frames, 2,507 dropped (2.2%), thermal 0 throughout, battery 100% to 90% on battery. Most of the run holds 60 (GPU p50 about 3 to 7 ms); the drops sit in a few GPU-bound stretches (GPU p50 16 to 19 ms, 45 to 50 fps): frames 12,300 to 14,100 (about 3.5 to 4 min in), 48,600 to 50,100, and 94,800 to 98,100 (about 27 to 28 min in). Pipelines were not the cause (no builds in those windows). Seed list grew by 1,005 `R` rows from this run.
+- 2026-12-01, iPhone (ed1ca5156, Balanced, handheld, MetalFX; the clock kick and present repeat on by profile): about 14 min, 50,352 frames, 148 dropped (0.3%, most in the first 5 s), thermal 0, battery 95% flat on battery, CPU 1.6 W on average. GPU p50 at most 14.6 ms in any 300-frame window; the GPU probe read 2.3x or more in 53 of 167 readings but the frames fit, so the kick never fired. Whether this run passed the first run's slow cutscene is not known. Seed list grew by 102 `R` rows.

@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-import c1_guard, cb_extent, dmsh_abi, dmsh_entry, dmsh_geometry
+import c1_guard, cb_extent, dmsh_entry, dmsh_geometry
 
 VERTEX = '''#include <metal_stdlib>
 using namespace metal;

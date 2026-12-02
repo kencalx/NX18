@@ -8,6 +8,7 @@
 // visits them, then the size records (upstream 60f0fe506), only in a save that has files. A save with no size record packs and hashes as before them; a build from before
 // them reads a file with one as damaged (an unknown entry type)
 #include "save_sync.h"
+#include "front.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <TargetConditionals.h>
 #include <ctype.h>
@@ -22,6 +23,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/clonefile.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/xattr.h>
@@ -42,6 +44,11 @@ static const char *const FOLDERS[2] = {"save", "save_device"};   // their names 
 
 // ---------- files ----------
 static void folder_path(const char *save, int i, char *out, size_t n) { snprintf(out, n, i ? "%s_device" : "%s", save); }
+static int folder_path_checked(const char *save, int i, char *out, size_t n) {   // folder_path, failing (ENAMETOOLONG) where it would cut the path short
+    int w = snprintf(out, n, i ? "%s_device" : "%s", save);
+    if (w < 0 || w >= (int)n) { errno = ENAMETOOLONG; return -1; }
+    return 0;
+}
 // The save's size records (hle_fs.c save_size_path: what ExtendSaveData / ExtendDeviceSaveData recorded), beside DM_SAVE as <save>.size and <save>_device.size, part of the
 // save: packed, hashed, sent, brought in, kept in the backups and put back by recover() with the folders. Their names in a packed save and in a backup folder
 static const char *const SIZE_FILES[2] = {"save.size", "save_device.size"};
@@ -124,12 +131,21 @@ static int rm_tree(const char *p) {   // rm -rf: 0 when nothing is left
 
 // Anything in it but Finder's .DS_Store: an empty folder is no save (the host makes DM_SAVE at every mount, DM_SAVE_device at the device save's). 1 yes, 0 no (or no
 // such folder), -1 it cannot be listed (opendir: EMFILE, ENOMEM, EACCES): never "no save", or a pull would swap the folder into the staging folder, which is cleared,
-// with no backup made, and ss_scan would call it empty and decide on that; callers take -1 as an error (pack_save fails, so the mount turns sync off; pull fails first)
+// with no backup made, and ss_scan would call it empty and decide on that; callers take -1 as an error (pack_save fails, so the mount turns sync off; pull fails first).
+// It stops at the first entry and allocates nothing: the sender's snapshot calls it under the host's locks (dm_fs_snapshot_committed, upstream faa911ca6)
 static int has_entries(const char *dir) {
-    char **v; size_t n, k = 0;
-    if (names_of(dir, &v, &n)) { struct stat st; return lstat(dir, &st) && errno == ENOENT ? 0 : -1; }
-    for (size_t i = 0; i < n; i++) k += strcmp(v[i], ".DS_Store") != 0;
-    free_names(v, n); return k > 0;
+    DIR *d = opendir(dir);
+    if (!d) { int e = errno; struct stat st; if (lstat(dir, &st) && errno == ENOENT) return 0; errno = e; return -1; }
+    int found = 0, err = 0;
+    for (;;) {
+        errno = 0; struct dirent *e = readdir(d);
+        if (!e) { err = errno; break; }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".DS_Store")) continue;
+        found = 1; break;
+    }
+    closedir(d);
+    if (err) { errno = err; return -1; }
+    return found;
 }
 
 typedef int (*visit_fn)(void *ctx, const char *abs, const char *rel, const struct stat *st);
@@ -846,17 +862,10 @@ static int send_save(const char *save, const char *title, const char *cloud, con
     snprintf(tmp, sizeof tmp, "%s.sync-tmp/out", save); snprintf(snap, sizeof snap, "%s/s", tmp);
     snprintf(packed, sizeof packed, "%s/save.dmsync", tmp); snprintf(theirs, sizeof theirs, "%s/cloud.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d)", tmp, errno); goto done; }
-    // A clone of the committed folders and the size records, taken while no Commit or ExtendSaveData can change them: the game may commit again while this packs
-    for (int i = 0; i < 2; i++) {
-        char from[PATH_MAX], to[PATH_MAX]; folder_path(save, i, from, sizeof from); folder_path(snap, i, to, sizeof to);
-        if (has_entries(from) && dm_fs_clone_committed(from, to)) { SRED("cloning %s failed (errno=%d)", from, errno); goto done; }
-    }
-    for (int i = 0; i < 2; i++) {
-        char from[PATH_MAX], to[PATH_MAX]; struct stat fs;
-        if (size_file_path(save, i, from, sizeof from) || size_file_path(snap, i, to, sizeof to)) { SRED("a save size record's path is too long: not sent"); goto done; }
-        if (lstat(from, &fs)) { if (errno == ENOENT) continue; SRED("%s cannot be read (errno=%d): not sent", from, errno); goto done; }
-        if (S_ISREG(fs.st_mode) && dm_fs_clone_committed(from, to)) { SRED("cloning %s failed (errno=%d)", from, errno); goto done; }
-    }
+    // One clone of both committed folders and both size records, taken under the host's locks once (dm_fs_snapshot_committed): no Commit or ExtendSaveData can come
+    // between two of them, so the save sent is one the game committed, not its account save of one Commit with its device save or size record of another. The game may
+    // commit again while this packs; the locks are let go before the packing, the cloud and the cleanup of a snapshot that failed part way (upstream faa911ca6)
+    if (dm_fs_snapshot_committed(save, snap)) { SRED("snapshotting %s failed (errno=%d): not sent", save, errno); goto done; }
     if (ss_pack(snap, title, packed, &mine)) { SRED("packing %s failed (errno=%d)", save, errno); goto done; }
     read_base(save, &st);
     again = !strcmp(mine.hash, st.base);   // the save this device last synced
@@ -867,6 +876,10 @@ static int send_save(const char *save, const char *title, const char *cloud, con
     // One that cannot be checked now (not downloaded yet, an I/O error, a newer build's format) is not taken for a damaged one: nothing is replaced (upstream d58ddb4f2)
     if (rr == SS_READ_UNAVAILABLE) { SLOG("the cloud's save %s cannot be verified now (errno=%d); sending later", cloud, errno); goto done; }
     bad = rr == SS_READ_MALFORMED;
+    if (got && !own && !bad && strcasecmp(other.title, title)) {   // another game's bundle at this game's name (a folder picked by hand): never replaced (upstream 064329b91)
+        SRED("not sent: the cloud's save %s is %s's, not %s's", cloud, other.title, title);
+        goto done;
+    }
     if (got && !bad && !strcmp(other.hash, mine.hash)) { write_base(save, mine.hash, cloud); ok = 1; goto done; }
     if (again && (bad || strcmp(got ? other.hash : "", seen))) {
         SLOG("the cloud's save %s changed meanwhile: this device's, the one it last synced, is not sent; the next start compares the two", cloud); ok = 1; goto done;
@@ -894,9 +907,80 @@ static int send_save(const char *save, const char *title, const char *cloud, con
     when(mine.saved, t, sizeof t);
     SLOG("sent: %d files, %.2f MB, saved %s, to %s%s%s%s", mine.files, stat(packed, &ps) ? 0.0 : ps.st_size / 1048576.0, t, cloud,
          own ? "; the cloud's copy was this device's last send, not read again" : "", why ? "; at once: " : "", why ? why : "");
+    front_save_event(2);   // the save icon's cloud tick (front.h)
 done:
     rm_tree(tmp); *strrchr(tmp, '/') = 0; rmdir(tmp);   // <save>.sync-tmp too, once nothing else is in it (a fetch that came too late may still be)
     return ok;
+}
+
+// ---------- one process at a time on a save (save_sync.h: save_store_acquire; upstream 26d1d9fd4) ----------
+// <save>.lock, beside the save, is never removed: two processes that open it always lock the same file. flock belongs to the open file, so a second
+// open in this process would be refused by this process's own lock: a lock file this process holds already (by device and inode, whatever the spelling)
+// is found in the table and reused. A fork's child closes what it inherited (pthread_atfork), so the parent's end lets the lock go for the child too
+typedef struct { dev_t dev; ino_t ino; int fd, persistent, temp_refs; uint64_t id; } store_lock;
+static pthread_mutex_t g_store_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_store_once = PTHREAD_ONCE_INIT;
+static store_lock *g_store; static size_t g_store_n, g_store_cap; static uint64_t g_store_next;
+static void store_atfork_prepare(void) { pthread_mutex_lock(&g_store_mu); }
+static void store_atfork_parent(void) { pthread_mutex_unlock(&g_store_mu); }
+static void store_atfork_child(void) { for (size_t i = 0; i < g_store_n; i++) close(g_store[i].fd); g_store_n = 0; pthread_mutex_unlock(&g_store_mu); }
+static void store_init(void) { pthread_atfork(store_atfork_prepare, store_atfork_parent, store_atfork_child); }
+
+static int store_acquire(const char *save, int persistent, uint64_t *token) {
+    if (token) *token = 0;
+    if (!save || !*save) { errno = EINVAL; return SS_LOCK_ERR; }
+    size_t len = strlen(save); while (len > 1 && save[len - 1] == '/') len--;   // as h_fs_MountSave strips them
+    char lp[PATH_MAX]; int w = snprintf(lp, sizeof lp, "%.*s.lock", (int)len, save);
+    if (w < 0 || (size_t)w >= sizeof lp) { errno = ENAMETOOLONG; return SS_LOCK_ERR; }
+    pthread_once(&g_store_once, store_init);
+    int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) return SS_LOCK_ERR;
+    struct stat st;
+    if (fstat(fd, &st)) { int e = errno; close(fd); errno = e; return SS_LOCK_ERR; }
+    if (!S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return SS_LOCK_ERR; }
+    pthread_mutex_lock(&g_store_mu);
+    for (size_t i = 0; i < g_store_n; i++) {
+        if (g_store[i].dev != st.st_dev || g_store[i].ino != st.st_ino) continue;
+        close(fd);   // this process holds it already
+        if (persistent) g_store[i].persistent = 1;
+        else { g_store[i].temp_refs++; if (token) *token = g_store[i].id; }
+        pthread_mutex_unlock(&g_store_mu);
+        return SS_LOCK_OK;
+    }
+    while (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EINTR) continue;
+        int e = errno; pthread_mutex_unlock(&g_store_mu); close(fd); errno = e;
+        return e == EWOULDBLOCK || e == EAGAIN ? SS_LOCK_BUSY : SS_LOCK_ERR;
+    }
+    if (g_store_n == g_store_cap) {
+        size_t cap = g_store_cap ? g_store_cap * 2 : 4;
+        store_lock *grown = realloc(g_store, cap * sizeof *grown);
+        if (!grown) { pthread_mutex_unlock(&g_store_mu); close(fd); errno = ENOMEM; return SS_LOCK_ERR; }   // closing the descriptor lets the lock go
+        g_store = grown; g_store_cap = cap;
+    }
+    uint64_t id = ++g_store_next;
+    g_store[g_store_n++] = (store_lock){.dev = st.st_dev, .ino = st.st_ino, .fd = fd, .persistent = persistent, .temp_refs = !persistent, .id = id};
+    if (!persistent && token) *token = id;
+    pthread_mutex_unlock(&g_store_mu);
+    return SS_LOCK_OK;
+}
+int save_store_acquire(const char *save) { return store_acquire(save, 1, NULL); }
+int save_store_acquire_temp(const char *save, uint64_t *token) {
+    if (!token) { errno = EINVAL; return SS_LOCK_ERR; }
+    return store_acquire(save, 0, token);
+}
+void save_store_release(uint64_t token) {
+    if (!token) return;
+    int fd = -1;
+    pthread_mutex_lock(&g_store_mu);
+    for (size_t i = 0; i < g_store_n; i++) {
+        if (g_store[i].id != token) continue;
+        if (g_store[i].temp_refs > 0) g_store[i].temp_refs--;
+        if (!g_store[i].persistent && !g_store[i].temp_refs) { fd = g_store[i].fd; g_store[i] = g_store[--g_store_n]; }
+        break;
+    }
+    pthread_mutex_unlock(&g_store_mu);
+    if (fd >= 0) close(fd);   // the lock goes with the descriptor
 }
 
 // ---------- the host: the first mount, the sender, flushes ----------
@@ -1190,7 +1274,18 @@ done:
 int save_sync_mount(const char *save, const char *title) {   // the first mount does it; a second one (the device save) waits for it and gets its answer
     static int unsafe;
     pthread_mutex_lock(&g_mount_mu);
-    if (!g_mounted) { g_mounted = 1; unsafe = mount_once(save, title) != 0; }
+    if (!g_mounted) {
+        // Before the recovery and the staging cleanup: another process on this save may be in the middle of either, or of a pull. Not latched: the next mount tries again
+        int lr = save_store_acquire(save);
+        if (lr != SS_LOCK_OK) {
+            int e = errno;
+            pthread_mutex_unlock(&g_mount_mu);
+            if (lr == SS_LOCK_BUSY) SRED("save %s is in use by another process: not mounted", save);
+            else SRED("cannot lock save %s (errno=%d): not mounted", save, e);
+            errno = e; return lr;
+        }
+        g_mounted = 1; unsafe = mount_once(save, title) != 0;
+    }
     int r = unsafe ? -1 : 0;
     pthread_mutex_unlock(&g_mount_mu);
     return r;
@@ -1249,19 +1344,29 @@ int save_sync_after_exit(const char *save, const char *title) {   // save: DM_SA
     char cloud[PATH_MAX], dd[PATH_MAX];
     if (!save || !*save) return 1;
     snprintf(dd, sizeof dd, "%s", save); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
+    // Another host on this save (a second copy of the app started meanwhile) may be pulling or committing: its own sender and the next start send what it commits
+    uint64_t tok = 0; int lr = save_store_acquire_temp(dd, &tok);
+    if (lr != SS_LOCK_OK) {
+        if (lr == SS_LOCK_BUSY) SLOG("save %s is in use by another process: nothing is sent after the game; that process or the next start sends it", dd);
+        else SRED("cannot lock save %s before the send after the game (errno=%d): not sent; the next start sends it", dd, errno);
+        return 0;
+    }
+    int ok = 0;
     pull_journal j;
-    if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); return 0; }   // what is in place may be half the cloud's
-    if (!cloud_file(title, cloud, sizeof cloud)) return 1;
+    if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); goto out; }   // what is in place may be half the cloud's
+    if (!cloud_file(title, cloud, sizeof cloud)) { ok = 1; goto out; }
     char held[SS_HASH + 1];
     choice_kind hc = read_choice(held);
-    if (hc == CH_HOLD) { SLOG("held for this start: nothing is sent; the next start checks again"); return 1; }
-    if (hc == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save this start: nothing is sent after the game; it is sent once it has been compared at a start that asks"); return 0; }
+    if (hc == CH_HOLD) { SLOG("held for this start: nothing is sent; the next start checks again"); ok = 1; goto out; }
+    if (hc == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save this start: nothing is sent after the game; it is sent once it has been compared at a start that asks"); goto out; }
     // The host may have ended before its sender sent what its mount found to send. When that is the save its base names (another folder picked, the cloud's file
     // removed), it goes only on the mount's own mark (push_mark: this start's mount found no file there) and only where it replaces nothing: a cloud with no file now
     // either. Any other is the next start's to compare
     char seen[SS_HASH + 2]; int marked = push_marked(dd, seen, sizeof seen);
-    int stored, ok = send_save(dd, title, cloud, marked && !*seen && no_cloud_file(cloud) ? "" : NULL, &stored, NULL);
+    int stored; ok = send_save(dd, title, cloud, marked && !*seen && no_cloud_file(cloud) ? "" : NULL, &stored, NULL);
     if (ok && marked) push_unmark(dd);
+out:
+    save_store_release(tok);
     return ok;
 }
 
@@ -1289,4 +1394,37 @@ __attribute__((weak)) int front_save_sync_store(const char *local, const char *c
     return !r;
 }
 
-__attribute__((weak)) int dm_fs_clone_committed(const char *dir, const char *to) { return clonefile(dir, to, 0) ? -1 : 0; }
+__attribute__((weak)) void front_save_event(int kind) { (void)kind; }   // front.h: the iOS front end draws the save icon; nothing elsewhere
+// The committed save's snapshot (save_sync.h). The checks and clones, which the caller runs under whatever locks it needs (hle_fs.c: its path and mount locks)
+int ss_snapshot_committed_unlocked(const char *save, const char *snap) {
+    if (!save || !*save || !snap || !*snap) { errno = EINVAL; return -1; }
+    for (int i = 0; i < 2; i++) {
+        char from[PATH_MAX], to[PATH_MAX];
+        if (folder_path_checked(save, i, from, sizeof from) || folder_path_checked(snap, i, to, sizeof to)) return -1;
+        int h = has_entries(from);
+        if (h < 0) return -1;   // a folder that cannot be listed is not "no save": packed as none, the send would take it out of the cloud's copy
+        if (h && clonefile(from, to, 0)) return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        char from[PATH_MAX], to[PATH_MAX]; struct stat st;
+        if (size_file_path(save, i, from, sizeof from) || size_file_path(snap, i, to, sizeof to)) return -1;
+        if (lstat(from, &st)) { if (errno == ENOENT) continue; return -1; }
+        if (S_ISREG(st.st_mode) && clonefile(from, to, 0)) return -1;
+    }
+    return 0;
+}
+void ss_discard_snapshot(const char *snap) {   // what a snapshot that failed part way left; errno kept
+    if (!snap || !*snap) return;
+    int e = errno;
+    for (int i = 0; i < 2; i++) {
+        char to[PATH_MAX];
+        if (!folder_path_checked(snap, i, to, sizeof to)) rm_tree(to);
+        if (!size_file_path(snap, i, to, sizeof to)) unlink(to);
+    }
+    errno = e;
+}
+// With no host running (the Mac launcher's send after the host, the tests) nothing can commit meanwhile, so no lock is needed; hle_fs.c's takes its locks
+__attribute__((weak)) int dm_fs_snapshot_committed(const char *save, const char *snap) {
+    if (ss_snapshot_committed_unlocked(save, snap)) { ss_discard_snapshot(snap); return -1; }
+    return 0;
+}

@@ -19,7 +19,7 @@
 #include <os/proc.h>   // os_proc_available_memory
 #endif
 
-#define SWITCH_ALIAS UINT64_C(0x1000000000)   // a Switch's alias region: 64 GB
+#define SWITCH_ALIAS DM_SWITCH_ALIAS   // a Switch's alias region: 64 GB
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
 // Size 5 GB: the game needs the first 1 GB (alias region, stacks) + one whole heap block (application memory pool of 3285 MiB, see APP_POOL below),
@@ -337,13 +337,7 @@ static void mem_init_once(void) {
     // The alias region is the Switch's 64 GB on the Mac (or the profile's, when larger): games lay their regions out for that much, and what the profile can give an iPhone (one
     // reservation of at most 6 GB) crashed Trails in the Sky 1st Chapter at launch and Just Dance within a minute. It is address space, not memory: the application pool bounds
     // what is mapped. DM_ALIAS_SIZE=<bytes> sets another size, the heap and stacks as they are; the profile's value reproduces an iPhone's address space on the Mac (the NSP script's heap check)
-#if TARGET_OS_IPHONE
-    size_t alias = DM_GAME_MEM_ALIAS;
-#else
-    size_t alias = DM_GAME_MEM_ALIAS > SWITCH_ALIAS ? DM_GAME_MEM_ALIAS : SWITCH_ALIAS;
-#endif
-    const char *as = getenv("DM_ALIAS_SIZE");
-    if (as && *as) { alias = (size_t)strtoull(as, NULL, 0); if (alias < 0x10000000 || (alias & (pg - 1))) die("DM_ALIAS_SIZE %s: at least 256 MB, in whole host pages", as); }
+    size_t alias = dm_alias_size();
     g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias;
     g_as = mmap(NULL, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_as == MAP_FAILED) die("reserve guest AS");
@@ -407,7 +401,8 @@ enum { I_CoreMask=0, I_PriorityMask=1, I_AliasAddr=2, I_AliasSize=3, I_HeapAddr=
        I_AslrAddr=12, I_AslrSize=13, I_StackAddr=14, I_StackSize=15, I_SysResTotal=16, I_SysResUsed=17,
        I_ProgramId=18, I_InitProcIdRange=19, I_UserExcAddr=20, I_TotalNonSys=21, I_UsedNonSys=22, I_IsApplication=23, I_FreeThreadCount=24,
        I_ThreadTickCount=25, I_IsSvcPermitted=26, I_IoRegionHint=27, I_AliasExtraSize=28,
-       I_RemoteAddr=29, I_RemoteSize=30, I_RemoteUsage0=31, I_RemoteUsage1=32, I_PageSize=33 };
+       I_RemoteAddr=29, I_RemoteSize=30, I_RemoteUsage0=31, I_RemoteUsage1=32, I_PageSize=33, I_TransferMemoryHint=34,
+       I_AddressSpaceSize=36, I_ShadowStackAddr=37, I_ShadowStackSize=38, I_ThreadTickCountDeprecated=0xf0000002u };
 
 static uint8_t g_seen[256];
 
@@ -1141,7 +1136,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         regs[0] = 0; return 0;
     }
     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value
-        uint64_t id = regs[1], v = 0;
+        uint32_t id = (uint32_t)regs[1]; uint64_t v = 0;   // InfoType is 32 bits wide
         switch (id) {
         case I_CoreMask: v = 7; break;
         case I_PriorityMask: v = 0; break;
@@ -1177,7 +1172,19 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // nn::os::GetRemoteMemoryUsage returns types 31 and 32. The SDK's only user is the GPU driver's boot (nv::InitializeGraphics → nn::gs::sdk::BootGraphicsSystem →
         // BootWithRemoteMemory), which the host's own nv::InitializeGraphics replaces (dm/gfx/hle_nv.c), so the process has no remote region and no remote memory (Donkey Kong Bananza)
         case I_RemoteAddr: case I_RemoteSize: case I_RemoteUsage0: case I_RemoteUsage1: v = 0; break;
-        default: { static uint8_t seen[64]; if (id < 64 && !seen[id]) { seen[id] = 1; LOG("[RED] svc GetInfo: unknown info type %llu (answered 0)", (unsigned long long)id); } v = 0; break; }
+        case I_ThreadTickCountDeprecated: v = 0; break;
+        case I_ResourceLimit: case I_IdleTick: case I_InitProcIdRange: case I_TransferMemoryHint:
+        case I_AddressSpaceSize: case I_ShadowStackAddr: case I_ShadowStackSize: {   // real info types the host has no answer for: 0, as before, with a red line
+            static uint8_t seen[I_ShadowStackSize + 1];
+            if (!seen[id]) { seen[id] = 1; LOG("[RED] svc GetInfo: unimplemented info type %u (answered 0)", id); }
+            break;
+        }
+        default: {
+            // An invalid info type fails before the kernel writes the value: the caller's x1 survives the SVC (upstream 499ae2e3b: NBA 2K26 1.10 stopped at its cover screen on a 0 there)
+            static uint8_t seen[64]; if (id < 64 && !seen[id]) { seen[id] = 1; LOG("svc GetInfo: invalid info type %u (ResultInvalidEnumValue, x1 kept)", id); }
+            regs[0] = 0xf001;   // ResultInvalidEnumValue (kernel module 1, description 120)
+            return 0;
+        }
         }
         regs[0] = 0; regs[1] = v; return 0;
     }

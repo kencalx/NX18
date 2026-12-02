@@ -75,7 +75,7 @@ HOST_BINDING = [
      'why': "the fixups table's CAMERA_ASPECT could say it alone; the build check keeps an older rewrite or another build from being handed a ratio",
      'kept': 'only the builds whose camera stubs were checked publish the ratio', 'checked': 't_aspect (loader): key, build gate, Ultrawide and screen conditions, acknowledgement, bounds'}),
     ('k_locks', 'RE Engine', '', {'what': "RE Engine's frame limit at a fixed pointer", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
-     'why': 'engine code other RE Engine games ship', 'blocked': 'one RE Engine game here'}),
+     'why': 'engine code other RE Engine games ship', 'blocked': 'Rise has not been verified with the engine matcher that finds Apollo Justice'}),
     ('k_locks', 'NLG', '', {'what': "Next Level Games' frame limiter target at a fixed address", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
      'why': "the studio's engine, which its other games ship", 'blocked': 'one game on that engine here'}),
     ('k_locks', 'Criterion', '', {'what': "Criterion's 60 fps mode, frame ticks and game step at fixed addresses", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
@@ -401,6 +401,7 @@ def page():
         if not m and g.id not in host_games: continue
         text = files[g.id].read_text() if m else ''
         cuts, obs, fs, st, mc, mfs, mob, caps, ren = (getattr(m, k, {}) for k in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_OBS', 'CAPABILITIES', 'X18_RENAME'))
+        mst = getattr(m, 'MATCH_STUBS', {})
         bids = list(dict.fromkeys([*cuts, *obs, *fs, *st, *caps, *ren, *sorted(host_games.get(g.id, ()))]))
         n_fs = 0; lines = [f'### {name(g)}', '', f'{note(g)}, `{g.id}`' + (f', {link(files[g.id])}' if m else '') + '.', '']
         es = list(bound(m, rel(files[g.id]), own=True)) if m else []
@@ -442,9 +443,15 @@ def page():
         for module, rules in mfs.items():
             for i, r in enumerate(rules):
                 if 'calls' in r:   # anchored: its sites on the reviewed builds
-                    got = [frame_step_sites(r['stub'], found=f) for f in r['reviewed']]; n_fs += len(got[0][0]) * (i == 0); caps_a = got[0][3]
+                    got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0); caps_a = got[0][3]
+                    def _fmt_anchored(g):
+                        head = ', '.join(f'`+{off:#x}`' for off, _ in g[0]) + ' in it'
+                        tail = '; '.join(f'{label}: ' + ', '.join(f'`+{off:#x}`' for off, _ in sites) for label, sites in g[2].items() if sites)
+                        return f'{head} ({tail})' if tail else head
+                    shown = list(dict.fromkeys(_fmt_anchored(g) for g in got))
                     lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: the one function that calls `{r["calls"]}`, its sites checked in each build\'s code; '
-                                 + 'on the reviewed builds ' + '; '.join(', '.join(f'`+{off:#x}`' for off, _ in g[0]) for g in got) + ' in it'
+                                 + 'on the reviewed builds ' + '; '.join(shown)
                                  + (f'; launcher capabilities: {", ".join(caps_a)}' if caps_a else ''))
                     continue
                 sites, _, in_others, fs_caps = frame_step_sites(r['stub'], others=r.get('others', {})); n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
@@ -453,6 +460,12 @@ def page():
                              + ''.join(f'; {label}, a function of {r["others"][label]["size"]:#x} bytes, ' + ', '.join(f'`+{off:#x}`' for off, _ in got) + ' in it'
                                        for label, got in in_others.items())
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
+        for module, rules in mst.items():   # stubs placed by their function, with no state page (patch_nso.py MATCH_STUBS)
+            for i, r in enumerate(rules):
+                sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
+                n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
+                lines.append(f'- **function-matched stub** (`{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '
+                             + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it')
         sections += lines + ['']
         n_host = sum(len(host.get(b, [])) for b in bids)
         kinds = {}

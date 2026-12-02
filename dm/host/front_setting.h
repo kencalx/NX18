@@ -56,3 +56,8 @@ static inline const char *front_setting_framegen_why(int fg, int want, const cha
     default: return NULL;
     }
 }
+// Motion controls (the Controls page's Controller group, pad_map.h): turned on in game after a start with motion off, it waits for the next start, since the front ends start their
+// controllers' and the phone's motion sensors only at the start (DM_MOTION=0 never starts them). started_off: dm_pad_map_motion_started_off(); on: the map's motion is on now
+static inline const char *front_setting_motion_why(const char *env, int started_off, int on) {
+    return env && !strcmp(env, "DM_MOTION") && started_off && on ? "Turns on at the next start" : NULL;
+}

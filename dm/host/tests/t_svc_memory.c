@@ -131,6 +131,15 @@ static uint64_t unmap(uintptr_t d, uintptr_t s, size_t n) { return call(5, d, s,
 static uint64_t info(unsigned id) {
     uint64_t r[31] = {0, id}; svc_dispatch(0x29, r, 0); assert(!r[0]); return r[1];
 }
+// An invalid info type answers ResultInvalidEnumValue and leaves the caller's x1 as it was (upstream 499ae2e3b); a real type the host has no answer for is still 0
+static void info_invalid(void) {
+    uint64_t unknown_info[31] = {0, 0x55};
+    svc_dispatch(0x29, unknown_info, 0);
+    assert(unknown_info[0] == 0xf001 && unknown_info[1] == 0x55);
+    uint64_t idle[31] = {0, 10};
+    svc_dispatch(0x29, idle, 0);
+    assert(idle[0] == 0 && idle[1] == 0);
+}
 typedef struct { uint64_t base, size; uint32_t state, attr, perm, ipc, device, reserved; } memory_info;
 static memory_info query(uintptr_t a) {
     uint8_t out[57]; memset(out, 0xa7, sizeof out);
@@ -735,5 +744,6 @@ int main(int argc, char **argv) {
     g_nmod = 0;
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
     printf("memory SVCs passed (map limit=%d, host page=%d, guest files %d)\n", DM_GAME_MEM_MAP_LIMIT, memory_getpagesize(), g_gf_n);
+    info_invalid();
     return 0;
 }

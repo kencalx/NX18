@@ -116,7 +116,7 @@ class Wiring(unittest.TestCase):
         bg = body(self.nvn, 'static void pso_prebuild_bg(void) {')
         self.assertIn('pso_guard_mark("the prewarm ended, no prebuild")', bg)
         self.assertIn('pso_guard_mark("the prewarm ended, nothing to prebuild")', bg)
-        present = body(self.nvn, 'static int present_now(const tex_t *t,')
+        present = body(self.nvn, 'static int present_now(id<MTLTexture> src, const tex_t *t,')   # the Metal texture resolved at enqueue (upstream 7426ef149)
         self.assertIn('if (atomic_load_explicit(&g_psg.watching, memory_order_relaxed)) pso_guard_frame();', present)
 
     def test_its_defaults(self):

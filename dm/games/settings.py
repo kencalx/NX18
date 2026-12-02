@@ -73,6 +73,7 @@ DEVICE_TERMS = (r'device:(iphone|ipad|mac)(/(iphone|ipad|mac))*',   # the kind o
                 r'hz(<|>=)\d+',                                    # the highest refresh rate of the connected screens (hle_nvn.c's 120 fps test)
                 r'haptics:none',                                   # no haptic engine in the device (CHHapticEngine supportsHaptics, as haptics_apple.m and DmGamepad.m test it)
                 r'controller:none',                                # no game controller connected now
+                r'controller:nintendo',                            # every game controller connected now is a Nintendo one (a Pro Controller, Joy-Con: pad_apple.h dm_pad_labelled), so its buttons match by label
                 r'tv:none',                                        # no external display (a TV) connected now: front_ios.m shows the picture there, whole, when one is
                 r'mfx:none',                                       # no Metal 4 MetalFX spatial scaler (nvn_mtl.m's test before it upscales)
                 r'capture:on')                                     # GPU capture: Metal's capture layer loaded, or an app built for capture (MetalCaptureEnabled), nvn_mtl.m's capture profile

@@ -1,6 +1,5 @@
 """Border colours Metal has no sampler state for (dmsh_rewrite.py border_emu): the rewrite of a shader's samples, the reflection of the twins and the block, the readable-tile variant
 of a rewritten shader, the compile on both platforms, and with DM_TEST_BORDER (the t_border executable) the samples on the GPU."""
-import ast
 import os
 from pathlib import Path
 import re
@@ -14,7 +13,6 @@ TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
 import dmsh_abi as abi   # noqa: E402
 import dmsh_fetch   # noqa: E402
-import dmsh_geometry   # noqa: E402
 
 from dmsh_reflect import reflect   # noqa: E402
 from dmsh_rewrite import border_emu   # noqa: E402

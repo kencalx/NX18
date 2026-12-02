@@ -44,9 +44,9 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
         guard g != groups else { return }
         groups = g; items = g.flatMap(\.items)
         if let u = focusURL, let i = items.firstIndex(where: { $0.url == u }) { focus = i } else { focus = min(focus, max(items.count - 1, 0)) }
-        if viewing != nil {
+        if let open = viewing {
             if let u = viewURL, let i = items.firstIndex(where: { $0.url == u }) { viewing = i }
-            else if items.isEmpty { close() } else { viewing = min(viewing!, items.count - 1); mode = .look }
+            else if items.isEmpty { close() } else { viewing = min(open, items.count - 1); mode = .look }
         }
     }
     func index(of item: AlbumItem) -> Int? { items.firstIndex(of: item) }
@@ -209,13 +209,15 @@ struct AlbumThumb: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06))
+            // The tile's size comes from its column alone; the thumbnail fills it as an overlay, so a wide capture never makes the tile wider than its column (in a narrow
+            // window it was drawn past its column, over the next tile)
+            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06))
+            .frame(height: height).frame(maxWidth: .infinity)
+            .overlay {
                 if let thumb { Image(decorative: thumb, scale: 2).resizable().scaledToFill() }
                 else { Image(systemName: item.downloading ? "icloud.and.arrow.down" : "photo").font(.title).foregroundStyle(.secondary) }
-                if item.kind == .recording { Image(systemName: "play.circle.fill").font(.system(size: 30)).foregroundStyle(.white, NX18Palette.coral) }
             }
-            .frame(height: height).frame(maxWidth: .infinity)
+            .overlay { if item.kind == .recording { Image(systemName: "play.circle.fill").font(.system(size: 30)).foregroundStyle(.white, NX18Palette.coral) } }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NX18Palette.brand, lineWidth: 4).padding(-5).opacity(focused ? 1 : 0))
             Text(item.date.formatted(date: .omitted, time: .shortened)).font(.caption).lineLimit(1)

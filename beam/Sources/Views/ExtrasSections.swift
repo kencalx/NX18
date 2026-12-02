@@ -47,6 +47,7 @@ struct ArtSection: View {
     @State private var picking: ArtKind?
     @State private var framing = false          // Adjust Framing's sheet (ArtFramingSheet)
     @State private var pickedKeyArt = false     // a new key art was just picked: its framing opens once the picker has closed
+    @State private var canFrame = false         // the key art the next build packs reads as a picture (HomeBackdrop.packedArt), read in the task below
 
     var body: some View {
         if let g = library.games.first(where: { $0.id == gameID }), let ident = g.identity {
@@ -62,7 +63,7 @@ struct ArtSection: View {
                             let u: URL? = k == .keyArt ? g.art : k == .logo ? g.logo : g.icon
                             VStack(spacing: 6) {
                                 Group {
-                                    if let u, let img = NSImage(contentsOf: u) { Image(nsImage: img).resizable().scaledToFit() }
+                                    if let u { ArtThumb(url: u, game: g) }
                                     else { Text("The build's own").font(.caption).foregroundStyle(.secondary) }
                                 }
                                 .frame(width: k == .keyArt ? 200 : 90, height: 90)
@@ -72,14 +73,14 @@ struct ArtSection: View {
                                     Button("Choose…") { picking = k }.disabled(!SteamGridKey.isSet)
                                     if u != nil { Button("Reset") { library.setArt(nil, k, for: g.id) } }
                                     // the part of the key art the Gate shows: the pick, else the art the last build used (never a banner only NX Play has: the build may pack another)
-                                    if k == .keyArt, HomeBackdrop.packedArt(for: g) != nil { Button("Adjust Framing…") { framing = true } }
+                                    if k == .keyArt, canFrame { Button("Adjust Framing…") { framing = true } }
                                 }
                                 .controlSize(.small)
                             }
                         }
                     }
                     Text("Without a pick, the build finds the game's banner in the public title list. Picks apply at the next build.").font(.caption).foregroundStyle(.secondary)
-                    if HomeBackdrop.packedArt(for: g) == nil { Text("To frame the key art, choose one or build the game once: framing is made on the picture the game will show.").font(.caption).foregroundStyle(.secondary) }
+                    if !canFrame { Text("To frame the key art, choose one or build the game once: framing is made on the picture the game will show.").font(.caption).foregroundStyle(.secondary) }
                     if g.artFocus != nil { Text("Key art framed: Beam Home shows it now, a Mac app at its next start, an iPhone or iPad from its next build.").font(.caption).foregroundStyle(.secondary) }
                 }
                 .padding(6)
@@ -90,6 +91,31 @@ struct ArtSection: View {
             .sheet(isPresented: $framing) {
                 if let img = HomeBackdrop.packedArt(for: g) { ArtFramingSheet(image: img, start: g.artFocus ?? .centre) { library.setArtFocus($0, for: g.id) } }
             }
+            .task(id: g) {   // whether the key art the next build packs reads as a picture, off the main thread (the body ran HomeBackdrop.packedArt's full read twice)
+                let s = [g.art?.path, g.builtArt].compactMap { $0.map { PictureCache.Source(path: $0) } }
+                let ok = await PictureCache.load(s, pixels: GameIcon.pixels) != nil
+                if !Task.isCancelled { canFrame = ok }
+            }
+        }
+    }
+}
+
+/// A pick's picture in the Art section, read and shrunk off the main thread (PictureCache), as GameIcon reads its icon
+private struct ArtThumb: View {
+    let url: URL, game: LibraryGame
+    @State private var loaded: GameIcon.Loaded?
+    var body: some View {
+        let sources = [PictureCache.Source(path: url.path)], key = PictureCache.key(sources, pixels: GameIcon.pixels)
+        let img = loaded?.key == key ? loaded?.image : PictureCache.cached(sources, pixels: GameIcon.pixels)
+        Group {
+            if let img { Image(decorative: img, scale: 1).resizable().scaledToFit() }
+            else if loaded?.key == key { Text("The build's own").font(.caption).foregroundStyle(.secondary) }   // read, and not a picture
+            else { Color.clear }
+        }
+        .task(id: game) {   // again when the game changes (a new pick); the file's date tells whether a read is needed
+            let s = [PictureCache.Source(path: url.path)]
+            let img = await PictureCache.load(s, pixels: GameIcon.pixels)
+            if !Task.isCancelled { loaded = GameIcon.Loaded(key: PictureCache.key(s, pixels: GameIcon.pixels), image: img) }
         }
     }
 }

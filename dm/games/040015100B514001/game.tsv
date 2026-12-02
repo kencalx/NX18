@@ -44,6 +44,12 @@ interval_floor	ec47e6f8846d2a7b6892e2682845c725:0x1bbf54:29402e88
 # The game sets conditional rendering (SetRenderEnableConditional): upstream's host evaluates it for every game and played this one so; NX 18 evaluates it only with this key (without it, a red line and everything drawn)
 render_cond	on
 
+# ---- GPU clock ----
+# The GPU clock kick and the present repeat, as Donkey Kong Bananza's (hle_nvn.c clock_kick_tick, nvn_present_repeat.inc): the owner's iPhone run on a TV (13c62f60c, 2026-12-01,
+# Quality, docked, phone cooler attached) showed the same stuck clock: the GPU probe at 3.07x for about 30 s, the GPU at 14-15 ms a frame and 40-50 fps at thermal 0. DM_CLOCK_KICK=0 / DM_PRESENT_REPEAT=0 turn them off
+clock_kick	120
+present_repeat	on
+
 # ---- Shader split ----
 # No registered shader tables: each build's own split makes them (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile). The merged 1.2.1 NUP splits to 37,306 keys,
 # the two-program layout upstream registered to 30,630, so no one set of tables matches every legally owned and acquired copy and the strict comparison would stop one of them

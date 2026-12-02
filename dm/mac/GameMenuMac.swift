@@ -41,7 +41,7 @@ import SwiftUI
         self.handle = handle
         blocked = Self.heldAtOpen; held = Self.heldAtOpen
         Self.active = self
-        let names: [Notification.Name] = [.GCControllerDidConnect, .GCControllerDidDisconnect]
+        let names: [Notification.Name] = [.GCControllerDidConnect, .GCControllerDidDisconnect, .GCControllerUserCustomizationsDidChange]   // Controls' customized line too
         let observers = names.map { NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) { _ in MainActor.assumeIsolated { GameMenuMacPad.active?.refreshPads() } } }
         while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }   // the sleep ends at the cancel: nothing runs meanwhile
         observers.forEach(NotificationCenter.default.removeObserver)
@@ -137,7 +137,8 @@ struct GameMenuMacRoot: View {
     f.kind = .mac
     f.hz = NSScreen.screens.map(\.maximumFramesPerSecond).max()
     f.haptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
-    f.controller = !GCController.controllers().isEmpty || dm_mac_pads_any()
+    f.readControllers()   // LauncherPanel.swift
+    if dm_mac_pads_any() { f.controller = true; f.nintendo = false }   // pads read from HID or Bluetooth (front_mac.m): a raw HID pad follows Button layout, so it is not greyed
     f.tv = false
     if let dev = MTLCreateSystemDefaultDevice() { f.metalFX = MTLFXSpatialScalerDescriptor.supportsMetal4FX(dev) }   // the game's own device: Metal returns the same one
     f.gpuCapture = MTLCaptureManager.shared().supportsDestination(.gpuTraceDocument)
@@ -154,7 +155,8 @@ struct GameMenuMacRoot: View {
     }
     let model = LauncherModel(file.settings)
     model.takeList(file)
-    model.follow(gameMenuMacFacts, on: [.GCControllerDidConnect, .GCControllerDidDisconnect, NSApplication.didChangeScreenParametersNotification])
+    model.follow(gameMenuMacFacts, on: [.GCControllerDidConnect, .GCControllerDidDisconnect, .GCControllerUserCustomizationsDidChange, NSApplication.didBecomeActiveNotification,
+                                        NSApplication.didChangeScreenParametersNotification])
     gameMenuModel = model
 }
 

@@ -54,6 +54,24 @@ import Foundation
         p.batteryReading = { (level, false) }; p.begin(preset: "battery", autoScaling: false, now: at(100)); p.end(now: at(110))
         r = PlayRecord.read(p.url); near(r.sessions.last?.batteryMinutes ?? -1, 0, "plugged in: no battery minutes")
 
+        // the low-battery note: the estimate from a full charge scaled to the level, in 5-minute steps; 5 min at the least
+        expect(PlayRecord.lowBatteryText(level: 20, fullMinutes: 180) == "Battery 20 %  ·  about 35 min of play left", "20 % of 3 h: about 35 min")
+        expect(PlayRecord.lowBatteryText(level: 10, fullMinutes: 600) == "Battery 10 %  ·  about 1 h of play left", "10 % of 10 h: about 1 h")
+        expect(PlayRecord.lowBatteryText(level: 2, fullMinutes: 100) == "Battery 2 %  ·  about 5 min of play left", "the least it says is 5 min")
+        // the low-battery note fires once at 20 % and once at 10 % on battery, only with an estimate
+        do {
+            let q = PlayRecord(); q.url = p.url
+            var notes: [String] = []
+            let o = NotificationCenter.default.addObserver(forName: PlayRecord.lowBatteryNote, object: nil, queue: nil) { n in notes.append(n.userInfo?["text"] as? String ?? "") }
+            var level = 25.0
+            q.batteryReading = { (level, true) }
+            q.begin(preset: "battery", autoScaling: false, now: at(200))
+            for (i, l) in [21.0, 19.5, 18, 12, 9.5, 9].enumerated() { level = l; q.checkpoint(now: at(201 + Double(i))) }
+            q.end(now: at(210))
+            NotificationCenter.default.removeObserver(o)
+            let est = PlayRecord.read(p.url).batteryEstimate(preset: "battery")
+            expect(est == nil ? notes.isEmpty : notes.count == 2, "low battery: two notes with an estimate (20 %, 10 %), none without (\(notes))")
+        }
         print("play record: \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

@@ -153,6 +153,30 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(s['inactive'], [{'when': ['DM_FPS_TARGET=30/120'], 'why': 'Only matters at 60 fps'}])   # at 30 and 120 fps the hold is fixed (hle_nvn.c fstep_tick kmax)
         self.assertNotIn('DM_FPS_HOLD', build(BOTW, 'nvn'))
 
+    def test_controller_rows_on_both_platforms(self):   # controller remapping phase 1 (pad_map.h): six rows of the Controls page's Controller group, none on the main page
+        controller = ['DM_PAD_LAYOUT', 'DM_STICK_SWAP', 'DM_STICK_INVERT', 'DM_STICK_DEAD', 'DM_MOTION', 'DM_MOTION_SCALE']
+        connect = {'when': ['controller:none'], 'why': 'Connect a controller to use these'}
+        no_pad_on_mac = {'when': ['controller:none', 'device:mac'], 'why': 'Connect a controller to use these'}   # the phone's own gyro plays without one
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform):
+                rows = build(BOTW, 'nvn', platform)
+                envs = list(rows)
+                self.assertEqual(envs[envs.index('DM_PAD_LAYOUT'):envs.index('DM_PAD_LAYOUT') + 6], controller)
+                self.assertEqual([rows[e]['label'] for e in controller], ['Button layout', 'Swap sticks', 'Invert camera', 'Stick dead zone', 'Motion controls', 'Motion sensitivity'])
+                for e in controller:
+                    self.assertEqual(rows[e]['section'], 'Controls'); self.assertNotIn('level', rows[e], 'no controller row on the main page')
+                layout, swap, invert, dead, motion, scale = (rows[e] for e in controller)
+                self.assertEqual((layout['kind'], layout['default'], layout['options']), ('choice', 'switch', [['switch', 'Switch'], ['printed', 'As printed']]))   # pad_map_parse's words
+                self.assertEqual(layout['inactive'], [{'when': ['controller:nintendo'], 'why': 'Nintendo controller: buttons match'}])
+                self.assertEqual((swap['kind'], swap['default'], swap['on'], swap['off']), ('toggle', '0', '1', '0'))
+                self.assertEqual((invert['kind'], invert['default'], invert['on'], invert['off']), ('toggle', 'none', 'ry', 'none'))   # off by default; only the camera's y; DM_STICK_INVERT=lx,ly,rx,ry for the rest
+                self.assertEqual((dead['default'], dead['options']), ('0', [['0', 'Off'], ['0.08', 'Small'], ['0.15', 'Large']]))
+                self.assertEqual((motion['kind'], motion['default']), ('toggle', '1'))
+                self.assertEqual((scale['kind'], scale['default'], scale['needs']), ('choice', '1', 'DM_MOTION=1'))   # shown only while motion is on
+                self.assertEqual([float(o[0]) for o in scale['options']], [0.5, 0.75, 1, 1.25, 1.5, 2])   # 50 to 200 %, within pad_map.h's 25 to 400
+                for r in (layout, swap, invert, dead): self.assertEqual(r['hint'], [connect])
+                for r in (motion, scale): self.assertEqual(r['hint'], [no_pad_on_mac])
+
     def test_rumble_sub_rows_need_rumble_and_cutoff_greys_at_no_strength(self):
         rows = build(BOTW, 'nvn')
         self.assertEqual((rows['DM_RUMBLE_GAIN']['needs'], rows['DM_RUMBLE_MIN']['needs']), ('DM_RUMBLE=1', 'DM_RUMBLE=1'))
@@ -383,9 +407,10 @@ class LauncherSettingsTests(unittest.TestCase):
 
     def test_frame_rate_as_the_present_interval(self):   # present_interval_choice: Persona 5 Royal's 30 / 60 (DM_PRESENT_INTERVAL game / display)
         p5r = build('01005CA01580E000', 'nvn')['DM_PRESENT_INTERVAL']
-        self.assertEqual((p5r['label'], p5r['default'], p5r['options']), ('Frame rate', 'game', [['game', '30 fps'], ['display', '60 fps']]))
+        self.assertEqual((p5r['label'], p5r['default'], p5r['options']), ('Frame rate', 'display', [['game', '30 fps'], ['display', '60 fps']]))   # on60: 60 in Balanced and Quality
+        self.assertEqual(p5r.get('preset', {}).get('battery'), 'game', 'Battery Saver keeps 30')
         self.assertNotIn('DM_PRESENT_INTERVAL', build(BOTW, 'nvn'), 'a game without the profile key keeps its own interval')
-        # The row starts at 30 fps (game): a profile that also sets present_interval display would have the launcher's default override its tested 60, so it is refused
+        # The row offers 30 and 60 itself: a profile that also sets present_interval display would have the launcher's default override its tested 60, so it is refused
         with tempfile.TemporaryDirectory() as tmp:
             src = ROOT / 'dm/games/01005CA01580E000'; d = Path(tmp) / src.name; d.mkdir()
             (d / 'game.tsv').write_text((src / 'game.tsv').read_text(encoding='utf-8') + 'present_interval\tdisplay\n', encoding='utf-8')
@@ -476,7 +501,7 @@ class LauncherSettingsTests(unittest.TestCase):
         rows = build(BOTW, 'nvn', fixups=('RENDER_SCALE',), mods=('fps',))
         fps, scale, up, aa, sharpen = (rows[v]['preset'] for v in ('DM_FPS_TARGET', 'DM_RENDER_SCALE', 'DM_PRESENT_UPSCALE', 'DM_POST_AA', 'DM_PRESENT_SHARPEN'))
         self.assertEqual(fps, {'battery': '30', 'quality': rows['DM_FPS_TARGET']['default'], 'performance': rows['DM_FPS_TARGET']['default']})   # 120 where not offered: the default   # Quality keeps the tested frame rate
-        self.assertEqual((scale, up, aa), ({'battery': '0.75', 'quality': '1.0', 'performance': '1.0'}, {'battery': 'off', 'quality': 'metalfx', 'performance': 'off'}, {'battery': 'off', 'quality': 'edge', 'performance': 'off'}))
+        self.assertEqual((scale, up, aa), ({'battery': '0.75', 'quality': '1.0', 'performance': '1.0'}, {'battery': 'off', 'quality': 'metalfx', 'performance': 'off'}, {'battery': 'edge', 'quality': 'edge', 'performance': 'off'}))
         self.assertEqual(sharpen, {'battery': '0', 'quality': rows['DM_PRESENT_SHARPEN']['default'], 'performance': rows['DM_PRESENT_SHARPEN']['default']})
         self.assertNotIn('preset', rows['DM_MOD_FPS'], 'the High frame rate mod is a quick tile (P2)')
         lp = rows['DM_LOW_POWER_CAP']   # Low Power Mode at 30 fps: off by default; automatic (greyed, shown on) at 30 fps, which the Battery preset sets

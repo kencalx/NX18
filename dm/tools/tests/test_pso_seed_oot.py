@@ -38,8 +38,8 @@ class Committed(unittest.TestCase):
         rows = self.rows(self.lines)
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 19607, 'R': 15434, 'C': 1782, 'M': 496, 'K': 36, 'rows': 37355})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 37355)
+        self.assertEqual(pso_seed.counts(keep), {'S': 19607, 'R': 15988, 'C': 1783, 'M': 529, 'K': 36, 'rows': 37943})   # 1 row of upstream's b9f48bd3c (2026-12-02); 1 row of 2026-12-01 (the owner's docked-mode run), 151 of the final upstream check
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 37943)
         up = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Added on 2026-11-27 from upstream NXNative dc8710ec5, 41c5c8328, 95a9510c6'))
         up2 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-27 from upstream NXNative's list at 1a54371cf"))   # the second check: upstream's rows since the first
         block = self.rows(self.lines[up:up2])   # upstream's three small captures; its five bulk captures are still left out (the README)
@@ -70,11 +70,28 @@ class Committed(unittest.TestCase):
         self.assertIn('475 rows (0 S, 438 R, 0 C), 37 M', self.lines[up5])
         for c in ("cab873fa6's 412 first, then 2c3702e91's 63", '11547 refused rows'): self.assertIn(c, self.lines[up5])
         self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up5])} & {pso_seed.identity(r) for r in block5}, 'the fifth check repeats none above it')
-        block6 = self.rows(self.lines[up6:])   # only rows new upstream since cec5ff248
+        up7 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-30 from the owner's iPhone pso_user.tsv (build c08ab7aa3)"))   # the owner's device rows, last
+        block6 = self.rows(self.lines[up6:up7])   # only rows new upstream since cec5ff248
         self.assertEqual(pso_seed.counts(block6), {'S': 0, 'R': 207, 'C': 0, 'M': 8, 'rows': 215})
         self.assertIn('215 rows (0 S, 207 R, 0 C), 8 M', self.lines[up6])
         for c in ("68e2c10c3's 112 first, then 9e2d31c2a's 88, then 9e689c5ba's 15", '8692 refused rows'): self.assertIn(c, self.lines[up6])
         self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up6])} & {pso_seed.identity(r) for r in block6}, 'the sixth check repeats none above it')
+        up8 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-30 (fifth check)"))
+        up9 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-12-01 from the owner's iPhone 18 Pro Max"))   # the owner's docked-mode run
+        up10 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-12-01 (final check)"))   # upstream's seed imports of the final check, last
+        block8 = self.rows(self.lines[up8:up9])   # upstream's seed imports of the 2026-11-30 (fifth) check
+        self.assertEqual(pso_seed.counts(self.rows(self.lines[up9:up10])), {'S': 0, 'R': 1, 'C': 0, 'M': 0, 'rows': 1})
+        up11 = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Added on 2026-12-02 (rest2 pass)'))
+        block10 = self.rows(self.lines[up10:up11])
+        self.assertEqual(pso_seed.counts(self.rows(self.lines[up11:])), {'S': 0, 'R': 1, 'C': 0, 'M': 0, 'rows': 1})   # upstream's seed import b9f48bd3c (2026-12-02), last
+        self.assertEqual(pso_seed.counts(block10), {'S': 0, 'R': 140, 'C': 0, 'M': 11, 'rows': 151})
+        self.assertIn('151 rows (0 S, 140 R, 0 C), 11 M', self.lines[up10])
+        self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up10])} & {pso_seed.identity(r) for r in block10}, 'the final check repeats none above it')
+        self.assertEqual(pso_seed.counts(block8), {'S': 0, 'R': 412, 'C': 1, 'M': 19, 'rows': 432})
+        self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up8])} & {pso_seed.identity(r) for r in block8}, 'the fifth check repeats none above it')
+        block7 = self.rows(self.lines[up7:up8])   # the mesh pipelines the owner's iPhone built in play on c08ab7aa3
+        self.assertEqual(pso_seed.counts(block7), {'S': 0, 'R': 0, 'C': 0, 'M': 3, 'rows': 3})
+        self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up7])} & {pso_seed.identity(r) for r in block7}, 'the device rows repeat none above them')
 
     def test_test_build_4_block(self):
         above, block = self.rows(self.lines[:self.test4]), self.lines[self.test4 + 1:self.field]

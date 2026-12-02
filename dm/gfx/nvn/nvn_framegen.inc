@@ -527,7 +527,7 @@ static int fg_present_gen(const pq_item *it, uint64_t ticket, id<CAMetalDrawable
     return gen;
 }
 static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawable> dr, double target_ts) {
-    id<MTLTexture> src = tex_mtl(&it->t);
+    id<MTLTexture> src = (__bridge id<MTLTexture>)it->src;   // resolved at enqueue (present_enqueue), never on the display link's thread
     int power = fg_power_why();
     fg_in in = {.enabled = power != FG_OFF, .supported = fg_supported(), .movie = dm_movie_playing(), .menu = atomic_load(&g_fg_hold) || dm_front_menu_now(), .period = (int)lround(it->period * 60.0),
                 .link_mode = g_dm_present_link == 1 ? g_link_mode : 0, .rescue = atomic_load(&g_rescue_mode) != 0, .thermal = power == FG_THERMAL, .battery = power == FG_BATTERY,
@@ -601,7 +601,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];   // MetalFX opens encoders of its own, which take no barrier: this one orders it after the frame's work and the presents before
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
     if (partial) [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:col destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): MetalFX's encoders take no barrier and their stages are not ours to know
     [ce endEncoding];
     fi.colorTexture = col; fi.prevColorTexture = nil; fi.depthTexture = c.dep; fi.motionTexture = c.mot; fi.outputTexture = g_fg_out; fi.uiTexture = nil;
     fi.contentWidth = c.cw; fi.contentHeight = c.ch; fi.depthContentOffsetX = c.dox; fi.depthContentOffsetY = c.doy; fi.motionContentOffsetX = c.mox; fi.motionContentOffsetY = c.moy;
@@ -614,7 +614,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         ce = [cb computeCommandEncoder];
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
         [ce copyFromTexture:g_fg_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:g_fg_win destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(r[0], r[1], 0)];
-        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): MetalFX's encoders take no barrier and their stages are not ours to know
         [ce endEncoding];
     }
     int kind = present_encode_m4(cb, partial ? g_fg_win : g_fg_out, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present);
@@ -666,11 +666,11 @@ double mtl_presented_shift(uint64_t n) { if (!fg_on()) return 0; fg_shift_ent e 
 // the present thread takes the pending frame first, present_main)
 static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) {
     if (!g_dm_present_link || g_rescue_mode || fg_tick(&g_fg_seq, 0, 0, 0) != FG_A_PENDING) return 0;
-    pq_item it = g_fg_pend_it; uint64_t ticket = g_fg_seq.ticket; g_link_it_tin = it.t_in;
+    pq_item it = g_fg_pend_it; g_fg_pend_it.src = NULL; uint64_t ticket = g_fg_seq.ticket; g_link_it_tin = it.t_in;   // this copy owns its texture now
     link_ent *le = &g_link_ring[ticket % PRING]; if (le->n == ticket) { le->target = target_ts; le->lead_ms = (target_ts - cb) * 1e3; }   // ticks and gap stay the take tick's
     fg_shift_note(ticket);
     pthread_mutex_unlock(&g_pq_mu);
-    int submitted; @autoreleasepool { submitted = present_now(&it.t, it.period, it.frame, ticket, it.crop, dr, target_ts); mtl_tex_unpin(it.t.serial); }
+    int submitted; @autoreleasepool { submitted = pq_present(&it, ticket, dr, target_ts); }
     if (rep_on()) rep_note(&it, ticket, submitted);   // the present repeat shows this real frame again on the ticks after it that take no frame (a hitch, a clock kick's hold)
     if (!submitted) { pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); pthread_mutex_unlock(&g_pq_mu); }
     return 1;
@@ -678,6 +678,6 @@ static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) 
 // Under g_pq_mu: a pending real frame that will not be shown (a suspend, a discard, a stall): counted as dropped, its texture unpinned. Returns its ticket (0: none)
 static uint64_t fg_drop_pending_locked(void) {
     uint64_t t = fg_flush(&g_fg_seq);
-    if (t) { g_pres[t % PRING] = (pres_ent){t, -1}; mtl_tex_unpin(g_fg_pend_it.t.serial); g_link_dropped++; if (g_pq_done < t) g_pq_done = t; atomic_store(&g_fg_prev_ticket, 0); pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); }
+    if (t) { g_pres[t % PRING] = (pres_ent){t, -1}; pq_release(&g_fg_pend_it); g_link_dropped++; if (g_pq_done < t) g_pq_done = t; atomic_store(&g_fg_prev_ticket, 0); pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); }
     return t;
 }

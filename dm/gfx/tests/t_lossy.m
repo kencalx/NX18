@@ -129,20 +129,19 @@ int main(void) { @autoreleasepool {
 
     // A lossy target that needs a different-format view: made again losslessly (tex_upgrade), with its content (a clear, which lossy blocks keep exactly)
     if (lossy_gpu() && ta) {
-        id<MTLCommandQueue> q = [g_dev newCommandQueue];
-        id<MTLCommandBuffer> cb = [q commandBuffer];
+        T4 *cb = t4_begin();
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new]; rp.colorAttachments[0].texture = ta; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1);
-        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        t4_end(cb, t4_pass(cb, rp)); t4_wait(cb);
         state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
         id<MTLTexture> up = tex_upgrade_pfv(&a, ta, MTLPixelFormatRG32Uint);
         mtl_sub_commit(); mtl_drain();
         CHECK(up && up != ta && up.compressionType == MTLTextureCompressionTypeLossless && (up.usage & MTLTextureUsagePixelFormatView), "the format-view upgrade of a lossy target: a lossless texture with the usage");
         CHECK(made(&a) == up, "the serial resolves to the upgraded one");
         id<MTLBuffer> b = [g_dev newBufferWithLength:8 options:MTLResourceStorageModeShared];
-        cb = [q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        cb = t4_begin(); id<MTL4ComputeCommandEncoder> be = t4_copy(cb); t4_use(cb, up); t4_use(cb, b);
         [be copyFromTexture:up sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(700, 500, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:8 destinationBytesPerImage:8];
-        [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        t4_end(cb, be); t4_wait(cb);
         const uint16_t *h = b.contents;
         CHECK(h[0] == f2h(0.25f) && h[1] == f2h(0.5f) && h[2] == f2h(0.75f) && h[3] == f2h(1), "its content came over exactly");
         // The DLSS path (dlss_eval) asks for usage the lossy target already has, only to drop the compression: the remake is lossless with the same usage

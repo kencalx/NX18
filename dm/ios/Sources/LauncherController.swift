@@ -73,7 +73,6 @@ import UIKit
         if g.rightTrigger.isPressed { k.insert(.zr) }
         return k
     }
-    private static func pressedNow() -> Set<Key> { GCController.controllers().reduce(into: Set<Key>()) { $0.formUnion(keys($1)) } }
 
     // Polls the connected controllers until the task is cancelled (the screen goes), calling handle on the main actor for each event. The idle rule (gate-ui GW20): every 16 ms
     // only while a controller is connected, the app is active and input is changing (a button held, or within 2 s of the last change); then the loop sleeps until a pad's
@@ -91,6 +90,10 @@ import UIKit
     }
     private(set) var idleWaits = 0   // the Duo harness's check: how often the loop went to sleep
     private(set) var waiting = false
+    // The waiting loop's handlers, to put back (waitForInput); nil when none is out. One loop waits at a time: the Gate's, or the in-game menu panel's
+    private static var restore: (() -> Void)?
+    // Puts the controllers' handlers back now, before the Gate starts the game (Launcher.swift), so DmGamepad.m sets its own on pads that have none
+    static func handBack() { let r = restore; restore = nil; r?() }
     // Until a connected pad's input changes, a controller connects or goes, or the app becomes active again; a pad's handler is set only for this wait
     private func waitForInput() async {
         idleWaits += 1; waiting = true
@@ -103,8 +106,12 @@ import UIKit
         for g in pads { let before = g.valueChangedHandler; g.valueChangedHandler = { p, e in before?(p, e); cont.yield() } }
         let names: [Notification.Name] = [.GCControllerDidConnect, .GCControllerDidDisconnect, UIApplication.didBecomeActiveNotification]
         let obs = names.map { NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) { _ in cont.yield() } }
+        // The handlers go back once: at the end of the wait, or earlier through handBack when the Gate starts the game. A Play tapped on the screen came while the loop waited
+        // here, and the view's task is cancelled only after done() has started the game: DmGamepad.m's pad_listen found this wait's handler on each pad and set none of its own,
+        // and this defer then put back the Gate's empty one, so the controller did nothing until it reconnected (owner, 2026-12-01). A Play pressed with A came while polling
+        Self.restore = { for (g, h) in zip(pads, previous) { g.valueChangedHandler = h } }   // as before the wait: none on the Gate, the game's own while its menu is open
         defer {
-            for (g, h) in zip(pads, previous) { g.valueChangedHandler = h }   // as before the wait: none on the Gate, the game's own while its menu is open
+            Self.handBack()
             obs.forEach(NotificationCenter.default.removeObserver)
             cont.finish()
         }

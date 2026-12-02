@@ -238,7 +238,7 @@ static int ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu) {
         uint32_t groups = staged ? (a->W + 31) / 32 * a->tiles_y : (a->tiles_x * a->tiles_y + 3) / 4;
         [ce dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
-    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // what follows (4f41ccf2) waits for the image
+    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // what follows (4f41ccf2) waits for the image; kept wide (12-01 barrier audit), its readers may be any stage
     enc_c_end(ce);
     args_dirty_all();
     return 1;
@@ -274,7 +274,7 @@ static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
     if (into) g_nd.game_rs = out;
     [at setTexture:pic.gpuResourceID atIndex:0]; [at setTexture:dith.gpuResourceID atIndex:1]; [at setTexture:(into ? into : out).gpuResourceID atIndex:2];
     [ce dispatchThreadgroups:MTLSizeMake(80, 180, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
     enc_c_end(ce);
     args_dirty_all();
     return 1;
@@ -293,7 +293,7 @@ static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1]; [at setAddress:g_nd.cnt.gpuAddress + 8 * slot atIndex:1];
     [ce dispatchThreadgroups:MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
     enc_c_end(ce);
     args_dirty_all();
     uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
@@ -353,7 +353,7 @@ static int ndve_mfx_scale(id<MTLTexture> pic, id<MTLTexture> out, int flip, int 
             [ce setComputePipelineState:g_nd.ps[NK_FLIP]]; [at setTexture:pic.gpuResourceID atIndex:0]; [at setTexture:color.gpuResourceID atIndex:1];
             [ce dispatchThreadgroups:MTLSizeMake(1920 / 32, (1080 + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         } else enc_b_copy_texture(ce, pic, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(1920, 1080, 1), color, 0, 0, MTLOriginMake(0, 0, 0));
-        [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+        [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
         enc_c_end(ce);
     }
     mfx_order();   // the scaler after the frame's work so far (MetalFX opens encoders of its own, which take no barrier)
@@ -365,7 +365,7 @@ static int ndve_mfx_scale(id<MTLTexture> pic, id<MTLTexture> out, int flip, int 
     if (!sout) {   // MetalFX's output into the game's canvas: enc_c_begin's queue barrier waits for the scaler's encoders
         id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
         enc_b_copy_texture(ce, result, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(ow, oh, 1), out, 0, 0, MTLOriginMake(0, 0, 0));
-        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
         enc_c_end(ce);
     }
     args_dirty_all();

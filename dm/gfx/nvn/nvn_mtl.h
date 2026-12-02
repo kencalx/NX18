@@ -85,6 +85,12 @@ int mtl_bg_purge_on(void);                           // DM_NVN_BG_PURGE is not 0
 void mtl_arch_save(int wait_ms, int ending);         // The pipeline archive's unwritten captures, written now even during the prewarm (going to the background, quitting); ending: the process ends after waiting up to wait_ms
 void mtl_arch_hold(void);                            // Going to the background with the drain not finished: the crash marker's background state only, nothing handed over (that needs the compiler)
 void mtl_arch_resume(void);                          // Back in the foreground: compacting writes arm the pipeline archive's crash marker again (none while in the background)
+// The GPU clock keeper (Mac only, nvn_gpu_keep.inc; no-ops on iOS): dm_gfx_suspend stands it down and waits for its spin (1) or lets it run again (0); the host's own clock
+// measures stand it down while they need the GPU light: a GPU clock kick's hold (GK_HOLD_KICK) and the clock rescue's cool-down (GK_HOLD_COOL)
+enum { GK_HOLD_KICK = 1, GK_HOLD_COOL = 2 };
+void mtl_gpu_keep_suspend(int on);
+void mtl_gpu_keep_hold(int bit, int on);
+const char *dm_gfx_keep_held(void);                  // hle_nvn.c: why the host holds the game's rate itself (Battery Saver, the frame step's 30 fps cap, a movie), NULL when it does not
 int mtl_arch_wait(int wait_ms);                      // Waits up to wait_ms for the archive's writes handed over (mtl_arch_save); 1: none left
 enum { MTL_QUIT_ARCH_MS = 10000 };   // what quitting gives the archive's write (atexit; the graceful exit: dm.h DM_QUIT_ARCH_MS, the same): a file of 900 bases took 1.8-4 s on Macs
 void mtl_warm_stop(void);   // the process is ending: the pipeline prewarm takes no more lines, and what it has not built is left to the next start (no compiles beside the archive's write)

@@ -57,8 +57,21 @@
 //        record no build writes are refused; an extension with no Commit is sent, the other device brings it in; an older cloud save without records takes them out,
 //        into the backup
 //   (37) a held start (DM_SAVE_SYNC_CHOICE=hold) sends nothing, at the mount, in play or after the host; save_sync_synced says when a folder's file was synced with
+//   (38) one process at a time on a save (upstream 26d1d9fd4): a size record written before the first mount; process A holds the save (account, a second name, the device
+//        save, both extensions) with uncommitted writes, and process B is refused on all of them with ResultTargetLocked, the Mac launcher's send after the host waits,
+//        and another save mounts and commits in B meanwhile; A commits and ends, then the launcher's send and a new start go on; a kill lets the save go; so does execve
+//   (39) one snapshot of the committed save for the sender (upstream faa911ca6): Commits and extensions of the account and the device save (1/1 -> 2/1 -> 2/2) racing the
+//        snapshot, held at its start: the snapshot is one committed state (never 1/2, never a size record of another), the writer waits for it, the cloud gets 2/2;
+//        the same on the live sender's flush; 12 rounds
+#include "../save_sync.h"
+// (39): hle_fs.c's dm_fs_snapshot_committed calls this in place of ss_snapshot_committed_unlocked (save_sync.c), under the host's locks: it can hold the snapshot at its
+// start while a writer thread tries to Commit and extend, and check every snapshot taken is one committed state
+static int test_snapshot_committed_unlocked(const char *save, const char *snap);
+#define ss_snapshot_committed_unlocked test_snapshot_committed_unlocked
 #include "../hle_fs.c"
+#undef ss_snapshot_committed_unlocked
 #include <ctype.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
@@ -94,6 +107,28 @@ static void put(const char *p, const char *s) { FILE *f = fopen(p, "w"); fputs(s
 static int same(const char *p, const char *s) {
     char b[64] = {0}; FILE *f = fopen(p, "r"); if (!f) return 0; size_t k = fread(b, 1, sizeof b - 1, f); fclose(f);
     return k == strlen(s) && !memcmp(b, s, k);
+}
+static int copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb"), *out = in ? fopen(dst, "wb") : NULL;
+    if (!in || !out) { if (in) fclose(in); if (out) fclose(out); return 0; }
+    unsigned char buf[4096]; size_t n; int ok = 1;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    if (ferror(in)) ok = 0;
+    if (fclose(out)) ok = 0;
+    fclose(in);
+    return ok;
+}
+static int same_file(const char *a, const char *b) {
+    FILE *fa = fopen(a, "rb"), *fb = fa ? fopen(b, "rb") : NULL;
+    if (!fa || !fb) { if (fa) fclose(fa); if (fb) fclose(fb); return 0; }
+    unsigned char ba[4096], bb[4096]; int eq = 1;
+    for (;;) {
+        size_t na = fread(ba, 1, sizeof ba, fa), nb = fread(bb, 1, sizeof bb, fb);
+        if (na != nb || memcmp(ba, bb, na)) { eq = 0; break; }
+        if (na == 0) { if (ferror(fa) || ferror(fb)) eq = 0; break; }
+    }
+    fclose(fa); fclose(fb);
+    return eq;
 }
 static void mkd(const char *p) { char c[1200]; snprintf(c, sizeof c, "%s", p); for (char *s = c + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(c, 0755); *s = '/'; } mkdir(c, 0755); }
 static void set_mtime(const char *p, time_t t) { struct timeval tv[2] = {{t, 0}, {t, 0}}; utimes(p, tv); }
@@ -351,7 +386,88 @@ static int swapped_after_store(const char *save, const char *cloud, const char *
     int st; waitpid(p, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 255;
 }
 
-int main(void) {
+static pthread_mutex_t g_snap_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_snap_cv = PTHREAD_COND_INITIALIZER;
+static int g_snap_barrier, g_snap_entered, g_snap_hold_ms, g_snap_check;
+static _Atomic int g_snap_step, g_snap_raced, g_snap_seen, g_snap_torn, g_snap_seen_21;
+static int read_small(const char *p, char *buf, size_t n) { FILE *f = fopen(p, "r"); if (!f) return 0; size_t k = fread(buf, 1, n - 1, f); fclose(f); buf[k] = 0; return 1; }
+// The states the save goes through, ver.txt of the account and the device save with the size records: 1/1 (64/2, 40/3), 2/1 (64/2 or 80/4, 40/3), 2/2 (80/4, 40/3 or 48/4).
+// 1/2, or a size record of another state, is torn
+static int snap_state_ok(const char *a, const char *d, const char *asz, const char *dsz, int *is_21) {
+    int a1 = !strcmp(a, "1"), a2 = !strcmp(a, "2"), d1 = !strcmp(d, "1"), d2 = !strcmp(d, "2");
+    int as1 = !strcmp(asz, "67108864 2097152\n"), as2 = !strcmp(asz, "83886080 4194304\n"), ds1 = !strcmp(dsz, "41943040 3145728\n"), ds2 = !strcmp(dsz, "50331648 4194304\n");
+    if (is_21) *is_21 = a2 && d1 && as2 && ds1;
+    return (a1 && d1 && as1 && ds1) || (a2 && d1 && (as1 || as2) && ds1) || (a2 && d2 && as2 && (ds1 || ds2));
+}
+static int snap_valid(const char *snap, int *is_21) {
+    char p[PATH_MAX], a[16] = "", d[16] = "", asz[64] = "", dsz[64] = "";
+    snprintf(p, sizeof p, "%s/ver.txt", snap); if (!read_small(p, a, sizeof a)) return 0;
+    snprintf(p, sizeof p, "%s_device/ver.txt", snap); if (!read_small(p, d, sizeof d)) return 0;
+    snprintf(p, sizeof p, "%s.size", snap); (void)read_small(p, asz, sizeof asz);
+    snprintf(p, sizeof p, "%s_device.size", snap); (void)read_small(p, dsz, sizeof dsz);
+    return snap_state_ok(a, d, asz, dsz, is_21);
+}
+static int test_snapshot_committed_unlocked(const char *save, const char *snap) {
+    int hold = 0, before = 0, check;
+    pthread_mutex_lock(&g_snap_mu);
+    check = g_snap_check;
+    if (g_snap_barrier) { g_snap_barrier = 0; g_snap_entered = 1; hold = g_snap_hold_ms; before = atomic_load(&g_snap_step); pthread_cond_broadcast(&g_snap_cv); }
+    pthread_mutex_unlock(&g_snap_mu);
+    if (hold) { usleep((useconds_t)hold * 1000); if (atomic_load(&g_snap_step) != before) atomic_store(&g_snap_raced, 1); }   // the writer got past a lock the snapshot holds
+    int r = ss_snapshot_committed_unlocked(save, snap);
+    if (hold && atomic_load(&g_snap_step) != before) atomic_store(&g_snap_raced, 1);
+    if (!r && check) { int is_21 = 0; atomic_fetch_add(&g_snap_seen, 1); if (!snap_valid(snap, &is_21)) atomic_store(&g_snap_torn, 1); if (is_21) atomic_store(&g_snap_seen_21, 1); }
+    return r;
+}
+typedef struct { const uint64_t *uid; int acc, dev, err; } snap_writer;
+static void *snap_writer_thread(void *arg) {   // once the snapshot has started: the account save to 2 and 80/4, then the device save to 2 and 48/4
+    snap_writer *w = arg;
+    pthread_mutex_lock(&g_snap_mu); while (!g_snap_entered) pthread_cond_wait(&g_snap_cv, &g_snap_mu); pthread_mutex_unlock(&g_snap_mu);
+    if (w->acc) {
+        if (h_fs_Commit("save") != RES_OK) { w->err |= 1; return NULL; }
+        atomic_store(&g_snap_step, 21);
+        if (h_fs_ExtendSave(w->uid, 80 << 20, 4 << 20) != RES_OK) { w->err |= 2; return NULL; }
+    }
+    if (w->dev) {
+        if (h_fs_Commit("CommonSave") != RES_OK) { w->err |= 4; return NULL; }
+        atomic_store(&g_snap_step, 22);
+        if (h_fs_ExtendDeviceSave(48 << 20, 4 << 20) != RES_OK) { w->err |= 8; return NULL; }
+    }
+    return NULL;
+}
+static void snap_arm(int hold_ms, int step) {
+    pthread_mutex_lock(&g_snap_mu); g_snap_barrier = 1; g_snap_entered = 0; g_snap_hold_ms = hold_ms; g_snap_check = 1; pthread_mutex_unlock(&g_snap_mu);
+    atomic_store(&g_snap_step, step); atomic_store(&g_snap_raced, 0); atomic_store(&g_snap_seen, 0); atomic_store(&g_snap_torn, 0); atomic_store(&g_snap_seen_21, 0);
+}
+static int stage_ver(const char *path, const char *val) {   // an uncommitted ver.txt
+    uint64_t h = 0;
+    if (h_fs_OpenFile(&h, path, MODE_WRITE) != RES_OK && (h_fs_CreateFile(path, (int64_t)strlen(val)) != RES_OK || h_fs_OpenFile(&h, path, MODE_WRITE) != RES_OK)) return -1;
+    int bad = h_fs_SetFileSize(h, (int64_t)strlen(val)) != RES_OK || h_fs_WriteFile(h, 0, val, strlen(val), NULL) != RES_OK;
+    h_fs_CloseFile(h); return bad ? -1 : 0;
+}
+static int cloud_state(const char *bundle, const char *tmp, char want_acc, char want_dev) {   // the cloud's file is the state want_acc/want_dev, with its size records
+    char out[PATH_MAX], p[PATH_MAX + 32], a[16] = "", d[16] = "", asz[64] = "", dsz[64] = ""; ss_meta m;
+    snprintf(out, sizeof out, "%s/unpacked", tmp); rm_tree(out);   // hle_fs.c's
+    if (ss_read(bundle, out, &m) != SS_READ_OK) return 0;
+    snprintf(p, sizeof p, "%s/save/ver.txt", out); if (!read_small(p, a, sizeof a)) return 0;
+    snprintf(p, sizeof p, "%s/save_device/ver.txt", out); if (!read_small(p, d, sizeof d)) return 0;
+    snprintf(p, sizeof p, "%s/save.size", out); (void)read_small(p, asz, sizeof asz);
+    snprintf(p, sizeof p, "%s/save_device.size", out); (void)read_small(p, dsz, sizeof dsz);
+    int ok = a[0] == want_acc && !a[1] && d[0] == want_dev && !d[1];
+    ok &= want_acc == '1' ? !strcmp(asz, "67108864 2097152\n") : !strcmp(asz, "83886080 4194304\n");
+    ok &= want_dev == '1' ? !strcmp(dsz, "41943040 3145728\n") : !strcmp(dsz, "50331648 4194304\n");
+    return ok;
+}
+
+extern int (*t_game_imports)(const char *);   // t_fs_stub.c
+static int dual_save_imports(const char *prefix) { return !strcmp(prefix, "_ZN2nn2fs13MountSaveData"); }   // main mounts account save data too: the device save is a save of its own
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--check-lock")) {   // (38): the program execve starts in the place of one that held the save
+        setenv("DM_SAVE", argv[2], 1); unsetenv("DM_SAVE_SYNC");
+        Result r = h_fs_MountSave("save", NULL);
+        return r == RES_OK ? 0 : r == RES_TARGET_LOCKED ? 2 : 3;
+    }
     char root[1024]; const char *sp = getenv("TMPDIR"); snprintf(root, sizeof root, "%s/t_save_sync.XXXXXX", sp ? sp : "/private/tmp");
     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
     char p[1400], q[1400], u[1400], bundle[1400];
@@ -484,6 +600,50 @@ int main(void) {
     CHECK(save_sync_after_exit(A, DM_GAME_ID) == 1 && mtime_of(cf) == sent, "a second time there is nothing to send (the cloud's file is not rewritten)");
     unsetenv("DM_SAVE_SYNC");
     CHECK(save_sync_after_exit(A, DM_GAME_ID) == 1, "sync off: nothing to do");
+
+    {   // foreign-title bundles at the destination must never be overwritten or accepted as synced
+        char fa[1200], fempty[1200], fcloud[1200], fcf[1400], fbase[1400], bsnap[1400], cfsnap[1400], fdata[1400];
+        char low_id[32]; ss_meta fm;
+        snprintf(fa, sizeof fa, "%s/foreign/a/save", root); mkd(fa);
+        snprintf(fempty, sizeof fempty, "%s/foreign/empty/save", root); mkd(fempty);
+        snprintf(fcloud, sizeof fcloud, "%s/foreign/cloud", root); mkd(fcloud);
+        snprintf(fcf, sizeof fcf, "%s/%s/save.dmsync", fcloud, id);
+        snprintf(fbase, sizeof fbase, "%s.sync", fa);
+        snprintf(bsnap, sizeof bsnap, "%s/foreign/base.snap", root);
+        snprintf(cfsnap, sizeof cfsnap, "%s/foreign/cloud.snap", root);
+        snprintf(fdata, sizeof fdata, "%s/game.dat", fa);
+        for (size_t i = 0; i < sizeof low_id - 1 && id[i]; i++) { low_id[i] = (char)tolower((unsigned char)id[i]); low_id[i + 1] = 0; }
+
+        put(fdata, "a1");
+        setenv("DM_SAVE_SYNC", fcloud, 1);
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 1 && cloud_has(fcf, root, "game.dat", "a1") && copy_file(fbase, bsnap),
+              "foreign title: seed title A and its base");
+
+        // (a) valid title B bundle holding title A's old payload (matching A's base)
+        CHECK(!ss_pack(fa, "010000000000000B", fcf, &fm) && copy_file(fcf, cfsnap), "foreign title: plant title B bundle with old A payload");
+        put(fdata, "a2");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+              "foreign title with old A payload: unsent, destination bytes and base file unchanged");
+
+        // (b) valid title B bundle holding the same hash as A's new local save
+        CHECK(!ss_pack(fa, "010000000000000B", fcf, &fm) && copy_file(fcf, cfsnap), "foreign title: plant title B bundle with new A payload");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+              "foreign title with same hash as new local save: unsent, destination bytes and base file unchanged");
+
+        // (c) valid empty title B bundle
+        CHECK(!ss_pack(fempty, "010000000000000B", fcf, &fm) && !ss_read(fcf, NULL, &fm) && fm.files == 0 && copy_file(fcf, cfsnap),
+              "foreign title: plant valid empty title B bundle");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+              "valid empty foreign title bundle: unsent, destination bytes and base file unchanged");
+
+        // (d) normal same-title sending (case-insensitive title match)
+        char fa_old[1200]; snprintf(fa_old, sizeof fa_old, "%s/foreign/a_old/save", root); mkd(fa_old);
+        snprintf(p, sizeof p, "%s/game.dat", fa_old); put(p, "a1");
+        CHECK(!ss_pack(fa_old, low_id, fcf, &fm), "same title: restore title A bundle with old base payload (lowercase title)");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 1 && cloud_has(fcf, root, "game.dat", "a2") && !ss_read(fcf, NULL, &fm) && !strcasecmp(fm.title, DM_GAME_ID),
+              "same title: edit sends normally and updates the destination");
+        unsetenv("DM_SAVE_SYNC");
+    }
 
     printf("(8) the game's own folder chosen\n");
     char C[1200], own[1300]; snprintf(C, sizeof C, "%s/mac2/save", root); mkd(C); snprintf(own, sizeof own, "%s/%s", cloud, id);
@@ -1130,7 +1290,241 @@ int main(void) {
         CHECK(!save_sync_synced(H, DM_GAME_ID, "0") && !exists(hcg), "sync off: none");
     }
 
+    printf("(38) one process at a time on a save: a second process is refused, the launcher's send waits, a kill and an execve let the save go\n");
+    {   char lroot[1200], LA[1200], LB[1200], lcloud[1200], lcf[1400], nacp_l[1300], pre[1300], lid[24];
+        const uint64_t uid1[2] = {1, 2};
+        for (size_t i = 0; i <= strlen(DM_GAME_ID); i++) lid[i] = (char)toupper((unsigned char)DM_GAME_ID[i]);
+        snprintf(lroot, sizeof lroot, "%s/lock", root); snprintf(LA, sizeof LA, "%s/saveA", lroot); snprintf(LB, sizeof LB, "%s/saveB", lroot);
+        snprintf(lcloud, sizeof lcloud, "%s/cloud", lroot); snprintf(lcf, sizeof lcf, "%s/%s/save.dmsync", lcloud, lid);
+        snprintf(nacp_l, sizeof nacp_l, "%s/control.nacp", lroot); snprintf(pre, sizeof pre, "%s/pre/save", lroot);
+        mkd(LA); mkd(LB); mkd(lcloud); mkd(pre);
+        static uint8_t lnacp[0x4000]; memset(lnacp, 0, sizeof lnacp);
+        const int64_t acc[2] = {62 << 20, 1 << 20}, dev[2] = {32 << 20, 2 << 20}, mx[2] = {128 << 20, 8 << 20}, dmx[2] = {64 << 20, 4 << 20};
+        memcpy(lnacp + 0x3080, acc, sizeof acc); memcpy(lnacp + 0x3090, dev, sizeof dev); memcpy(lnacp + 0x3148, mx, sizeof mx); memcpy(lnacp + 0x3158, dmx, sizeof dmx);
+        FILE *nf = fopen(nacp_l, "wb"); fwrite(lnacp, 1, sizeof lnacp, nf); fclose(nf);
+        setenv("DM_CONTROL_NACP", nacp_l, 1);
+
+        // An extension before the first mount takes the lock for the call only: a process after it mounts the save and reads both sizes
+        fflush(stdout); fflush(stderr);
+        pid_t pe = fork();
+        if (!pe) { setenv("DM_SAVE", pre, 1); unsetenv("DM_SAVE_SYNC"); _exit((h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) != RES_OK) + (h_fs_ExtendDeviceSave(48 << 20, 4 << 20) != RES_OK)); }
+        int st = 0; waitpid(pe, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "both extensions before the first mount go through");
+        fflush(stdout); fflush(stderr);
+        pe = fork();
+        if (!pe) {
+            setenv("DM_SAVE", pre, 1); unsetenv("DM_SAVE_SYNC");
+            int64_t s1 = 0, j1 = 0, s2 = 0, j2 = 0;
+            int bad = h_fs_MountSave("save", NULL) != RES_OK;
+            bad += h_fs_SaveSize(&s1, &j1, uid1) != RES_OK || s1 != (96 << 20) || j1 != (4 << 20);
+            bad += h_fs_DeviceSaveSize(&s2, &j2) != RES_OK || s2 != (48 << 20) || j2 != (4 << 20);
+            _exit(bad);
+        }
+        waitpid(pe, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "another process mounts the save after them and reads 96 / 4 and 48 / 4 MiB");
+
+        // A holds LA: the account save, a second name for it, the device save (main mounts both), both extensions, and writes not committed yet
+        int ready[2], go[2];
+        CHECK(pipe(ready) == 0 && pipe(go) == 0, "pipes");
+        fflush(stdout); fflush(stderr);
+        pid_t pa = fork();
+        if (!pa) {
+            close(ready[0]); close(go[1]);
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", LA, 1); setenv("DM_SAVE_SYNC", lcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            int bad = h_fs_MountSave("save", NULL) != RES_OK;
+            bad += h_fs_MountSave("alias", NULL) != RES_OK;
+            bad += h_fs_MountDeviceSave("CommonSave") != RES_OK;
+            bad += h_fs_ExtendSave(uid1, 80 << 20, 2 << 20) != RES_OK;
+            bad += h_fs_ExtendDeviceSave(40 << 20, 2 << 20) != RES_OK;
+            bad += write_save("save:/slot.dat", "A") != RES_OK;
+            bad += write_save("CommonSave:/dev.dat", "D") != RES_OK;
+            char b = bad ? 'E' : 'R', c = 0;
+            if (write(ready[1], &b, 1) != 1 || read(go[0], &c, 1) != 1) bad++;
+            bad += h_fs_Commit("save") != RES_OK;
+            bad += h_fs_Commit("CommonSave") != RES_OK;
+            if (save_sync_flush(10000) != 1) bad++;
+            fflush(stdout); fflush(stderr); _exit(bad);
+        }
+        close(ready[1]); close(go[0]);
+        char sig = 0;
+        CHECK(read(ready[0], &sig, 1) == 1 && sig == 'R', "process A holds the save: account, a second name, device save, both extensions, uncommitted writes");
+        close(ready[0]);
+        fflush(stdout); fflush(stderr);
+        pid_t pb = fork();
+        if (!pb) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", LA, 1); setenv("DM_SAVE_SYNC", lcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            int bad = 0;
+            if (h_fs_MountSave("save", NULL) != RES_TARGET_LOCKED) bad |= 1;
+            if (h_fs_MountDeviceSave("CommonSave") != RES_TARGET_LOCKED) bad |= 2;
+            if (h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) != RES_TARGET_LOCKED) bad |= 4;
+            if (h_fs_ExtendDeviceSave(48 << 20, 4 << 20) != RES_TARGET_LOCKED) bad |= 8;
+            if (save_sync_after_exit(LA, DM_GAME_ID) != 0) bad |= 16;
+            setenv("DM_SAVE", LB, 1);   // another save mounts and commits meanwhile: a refusal is not kept as the start's answer
+            if (h_fs_MountSave("saveB", NULL) != RES_OK || write_save("saveB:/b.dat", "B") != RES_OK || h_fs_Commit("saveB") != RES_OK) bad |= 32;
+            fflush(stdout); fflush(stderr); _exit(bad);
+        }
+        int sb = 0; waitpid(pb, &sb, 0);
+        CHECK(WIFEXITED(sb) && WEXITSTATUS(sb) == 0, "process B: ResultTargetLocked for the save, the device save and both extensions, the launcher's send waits; another save mounts and commits");
+        snprintf(p, sizeof p, "%s.work/slot.dat", LA); snprintf(q, sizeof q, "%s_device.work/dev.dat", LA);
+        CHECK(same(p, "A") && same(q, "D"), "A's work folders are as A left them");
+        snprintf(p, sizeof p, "%s.size", LA); snprintf(q, sizeof q, "%s_device.size", LA);
+        CHECK(same(p, "83886080 2097152\n") && same(q, "41943040 2097152\n"), "and so are A's size records");
+        char c = 'G'; CHECK(write(go[1], &c, 1) == 1, "A goes on"); close(go[1]);
+        int sa = 0; waitpid(pa, &sa, 0);
+        CHECK(WIFEXITED(sa) && WEXITSTATUS(sa) == 0, "process A commits, sends and ends");
+        snprintf(p, sizeof p, "%s/slot.dat", LA); snprintf(q, sizeof q, "%s_device/dev.dat", LA);
+        CHECK(same(p, "A") && same(q, "D"), "A's commits are in its save");
+        snprintf(p, sizeof p, "%s/b.dat", LB);
+        CHECK(same(p, "B"), "B's other save is committed");
+        CHECK(cloud_has(lcf, root, "slot.dat", "A"), "A's save is in the cloud");
+        setenv("DM_SAVE_SYNC", lcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+        CHECK(save_sync_after_exit(LA, DM_GAME_ID) == 1, "after A, the Mac launcher's send takes the lock and finds the save in step");
+
+        // A process killed while it holds the save: the system lets the lock go
+        int up[2]; CHECK(pipe(up) == 0, "pipe");
+        fflush(stdout); fflush(stderr);
+        pid_t pk = fork();
+        if (!pk) {
+            close(up[0]); setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+            char b = h_fs_MountSave("save", NULL) == RES_OK && write_save("save:/slot.dat", "X") == RES_OK ? 'R' : 'E';
+            if (write(up[1], &b, 1) != 1) _exit(1);
+            for (;;) pause();
+        }
+        close(up[1]); sig = 0;
+        CHECK(read(up[0], &sig, 1) == 1 && sig == 'R', "a process holds the save with X not committed");
+        close(up[0]);
+        fflush(stdout); fflush(stderr);
+        pid_t pc = fork();
+        if (!pc) { setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC"); _exit(h_fs_MountSave("save", NULL) == RES_TARGET_LOCKED ? 0 : 1); }
+        waitpid(pc, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "another process is refused while it runs");
+        kill(pk, SIGKILL); waitpid(pk, &st, 0);
+        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "it is killed");
+        fflush(stdout); fflush(stderr);
+        pc = fork();
+        if (!pc) {
+            setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+            int bad = h_fs_MountSave("save", NULL) != RES_OK;
+            uint64_t h = 0; char buf[8] = {0}; size_t got = 0;
+            if (h_fs_OpenFile(&h, "save:/slot.dat", MODE_READ) != RES_OK || h_fs_ReadFile(&got, h, 0, buf, sizeof buf) != RES_OK || got != 1 || buf[0] != 'A') bad++;
+            if (h) h_fs_CloseFile(h);
+            _exit(bad);
+        }
+        waitpid(pc, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "then the next process mounts the save and reads the committed A, not X");
+
+        // execve (oe::ExecuteProgram): the lock's descriptor is close-on-exec, so the program started in the process's place mounts the save
+        fflush(stdout); fflush(stderr);
+        pid_t px = fork();
+        if (!px) {
+            setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+            if (h_fs_MountSave("save", NULL) != RES_OK) _exit(10);
+            execl(argv[0], argv[0], "--check-lock", LA, (char *)NULL);
+            _exit(11);
+        }
+        waitpid(px, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "an execve lets the lock go: the program started in its place mounts the save");
+        snprintf(p, sizeof p, "%s.lock", LA);
+        CHECK(exists(p), "the lock file stays beside the save");
+        unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");
+    }
+
+    printf("(39) one snapshot of the committed save for the sender: Commits and extensions racing it never give a torn one\n");
+    {   char sroot[1200], nacp_s[1300]; const uint64_t uid1[2] = {1, 2}; char sid[24];
+        for (size_t i = 0; i <= strlen(DM_GAME_ID); i++) sid[i] = (char)toupper((unsigned char)DM_GAME_ID[i]);
+        snprintf(sroot, sizeof sroot, "%s/snap", root); snprintf(nacp_s, sizeof nacp_s, "%s/control.nacp", sroot); mkd(sroot);
+        static uint8_t snacp[0x4000]; memset(snacp, 0, sizeof snacp);
+        const int64_t acc[2] = {62 << 20, 1 << 20}, dev[2] = {32 << 20, 2 << 20}, mx[2] = {128 << 20, 8 << 20}, dmx[2] = {64 << 20, 4 << 20};
+        memcpy(snacp + 0x3080, acc, sizeof acc); memcpy(snacp + 0x3090, dev, sizeof dev); memcpy(snacp + 0x3148, mx, sizeof mx); memcpy(snacp + 0x3158, dmx, sizeof dmx);
+        FILE *nf = fopen(nacp_s, "wb"); fwrite(snacp, 1, sizeof snacp, nf); fclose(nf);
+        char S[3][1200], SC[3][1200], SF[3][1400], ST[3][1200];
+        for (int k = 0; k < 3; k++) {
+            snprintf(S[k], sizeof S[k], "%s/p%d/save", sroot, k + 1); snprintf(SC[k], sizeof SC[k], "%s/p%d/cloud", sroot, k + 1);
+            snprintf(SF[k], sizeof SF[k], "%s/%s/save.dmsync", SC[k], sid); snprintf(ST[k], sizeof ST[k], "%s/p%d/check", sroot, k + 1);
+            mkd(S[k]); mkd(SC[k]); mkd(ST[k]);
+        }
+        // 1. Held at 1/1 while a writer goes 1/1 -> 2/1 -> 2/2: the writer waits for the snapshot, which is 1/1; the flush after it sends 2/2
+        fflush(stdout); fflush(stderr);
+        pid_t c = fork();
+        if (!c) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", S[0], 1); setenv("DM_SAVE_SYNC", SC[0], 1); setenv("DM_CONTROL_NACP", nacp_s, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            if (h_fs_MountSave("save", NULL) != RES_OK || h_fs_MountDeviceSave("CommonSave") != RES_OK) _exit(1);
+            if (stage_ver("save:/ver.txt", "1") || stage_ver("CommonSave:/ver.txt", "1") || h_fs_Commit("save") != RES_OK || h_fs_Commit("CommonSave") != RES_OK) _exit(2);
+            if (h_fs_ExtendSave(uid1, 64 << 20, 2 << 20) != RES_OK || h_fs_ExtendDeviceSave(40 << 20, 3 << 20) != RES_OK) _exit(3);
+            if (save_sync_flush(10000) != 1 || !cloud_state(SF[0], ST[0], '1', '1')) _exit(4);
+            if (stage_ver("save:/ver.txt", "2") || stage_ver("CommonSave:/ver.txt", "2")) _exit(5);
+            snap_arm(25, 11);
+            snap_writer w = {uid1, 1, 1, 0}; pthread_t t;
+            if (pthread_create(&t, NULL, snap_writer_thread, &w)) _exit(6);
+            char snap[PATH_MAX], v[16] = "", pc[PATH_MAX + 16]; snprintf(snap, sizeof snap, "%s/manual", ST[0]);
+            if (dm_fs_snapshot_committed(S[0], snap)) _exit(7);
+            pthread_join(t, NULL);
+            if (w.err || atomic_load(&g_snap_raced) || atomic_load(&g_snap_torn)) _exit(8);
+            snprintf(pc, sizeof pc, "%s/ver.txt", snap); if (!read_small(pc, v, sizeof v) || strcmp(v, "1")) _exit(9);
+            snprintf(pc, sizeof pc, "%s_device/ver.txt", snap); if (!read_small(pc, v, sizeof v) || strcmp(v, "1")) _exit(10);
+            if (save_sync_flush(10000) != 1 || !cloud_state(SF[0], ST[0], '2', '2')) _exit(11);
+            _exit(0);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "held at 1/1: the writer waits, the snapshot is 1/1, then the cloud gets 2/2 (child step %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        // 2. The live sender's flush, held at 2/1 while the writer goes on to 2/2: it snapshots 2/1, every snapshot is a committed state, the cloud ends at 2/2
+        fflush(stdout); fflush(stderr);
+        c = fork();
+        if (!c) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", S[1], 1); setenv("DM_SAVE_SYNC", SC[1], 1); setenv("DM_CONTROL_NACP", nacp_s, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            if (h_fs_MountSave("save", NULL) != RES_OK || h_fs_MountDeviceSave("CommonSave") != RES_OK) _exit(1);
+            if (stage_ver("save:/ver.txt", "1") || stage_ver("CommonSave:/ver.txt", "1") || h_fs_Commit("save") != RES_OK || h_fs_Commit("CommonSave") != RES_OK) _exit(2);
+            if (h_fs_ExtendSave(uid1, 64 << 20, 2 << 20) != RES_OK || h_fs_ExtendDeviceSave(40 << 20, 3 << 20) != RES_OK) _exit(3);
+            if (save_sync_flush(10000) != 1 || !cloud_state(SF[1], ST[1], '1', '1')) _exit(4);
+            if (stage_ver("save:/ver.txt", "2") || stage_ver("CommonSave:/ver.txt", "2")) _exit(5);
+            if (h_fs_Commit("save") != RES_OK || h_fs_ExtendSave(uid1, 80 << 20, 4 << 20) != RES_OK) _exit(6);
+            snap_arm(25, 21);
+            snap_writer w = {uid1, 0, 1, 0}; pthread_t t;
+            if (pthread_create(&t, NULL, snap_writer_thread, &w)) _exit(7);
+            if (save_sync_flush(10000) != 1) _exit(8);
+            pthread_join(t, NULL);
+            if (w.err || atomic_load(&g_snap_raced) || atomic_load(&g_snap_torn)) _exit(9);
+            if (!atomic_load(&g_snap_seen_21) || atomic_load(&g_snap_seen) < 1) _exit(10);
+            if (save_sync_flush(10000) != 1 || !cloud_state(SF[1], ST[1], '2', '2') || atomic_load(&g_snap_torn)) _exit(11);
+            _exit(0);
+        }
+        waitpid(c, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the sender held at 2/1: the writer waits, the snapshot is 2/1, none torn, the cloud ends at 2/2 (child step %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        // 3. Twelve rounds of 1/1 -> 2/1 -> 2/2 racing a held snapshot and one not held
+        fflush(stdout); fflush(stderr);
+        c = fork();
+        if (!c) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", S[2], 1); unsetenv("DM_SAVE_SYNC"); setenv("DM_CONTROL_NACP", nacp_s, 1);
+            if (h_fs_MountSave("save", NULL) != RES_OK || h_fs_MountDeviceSave("CommonSave") != RES_OK) _exit(1);
+            if (stage_ver("save:/ver.txt", "1") || stage_ver("CommonSave:/ver.txt", "1") || h_fs_Commit("save") != RES_OK || h_fs_Commit("CommonSave") != RES_OK) _exit(2);
+            if (h_fs_ExtendSave(uid1, 64 << 20, 2 << 20) != RES_OK || h_fs_ExtendDeviceSave(40 << 20, 3 << 20) != RES_OK) _exit(3);
+            for (int r = 0; r < 12; r++) {
+                char szp[PATH_MAX], sp1[PATH_MAX], sp2[PATH_MAX];
+                if (stage_ver("save:/ver.txt", "1") || stage_ver("CommonSave:/ver.txt", "1") || h_fs_Commit("save") != RES_OK || h_fs_Commit("CommonSave") != RES_OK) _exit(4);
+                snprintf(szp, sizeof szp, "%s.size", S[2]); put(szp, "67108864 2097152\n");   // back to 1/1's records
+                snprintf(szp, sizeof szp, "%s_device.size", S[2]); put(szp, "41943040 3145728\n");
+                if (stage_ver("save:/ver.txt", "2") || stage_ver("CommonSave:/ver.txt", "2")) _exit(5);
+                snap_arm(2, 11);
+                snap_writer w = {uid1, 1, 1, 0}; pthread_t t;
+                if (pthread_create(&t, NULL, snap_writer_thread, &w)) _exit(6);
+                snprintf(sp1, sizeof sp1, "%s/r%d", ST[2], r); snprintf(sp2, sizeof sp2, "%s/r%d-mid", ST[2], r);
+                if (dm_fs_snapshot_committed(S[2], sp1) || dm_fs_snapshot_committed(S[2], sp2)) _exit(7);
+                pthread_join(t, NULL);
+                if (w.err || atomic_load(&g_snap_raced) || atomic_load(&g_snap_torn)) _exit(8);
+            }
+            _exit(0);
+        }
+        waitpid(c, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "12 rounds: no snapshot torn (child step %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");
+    }
+
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
-    if (!fails) { char c[1200]; snprintf(c, sizeof c, "rm -rf '%s'", root); system(c); }
+    if (!fails) rm_tree(root);
     return fails != 0;
 }

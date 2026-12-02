@@ -14,12 +14,23 @@ function after the basename of the file compiled, so one profile serves every bu
       session with the committed profile: iOS names are renamed to the Mac's, hle_bigstack.c is left out (KEEP_OUT). --host-names keeps only the host's functions.
   pgo.py show <profdata> [--host-names <profraw>]
       Its size, functions and the share of the host's functions it covers (by name and hash).
+  pgo.py check [--game <id>] [--profile <profdata>]
+      Is the profile stale against today's source? Compiles the Mac host's objects front end only (no link, no game files; a few seconds) to get each function's name and
+      control-flow hash as the build sees them, and weighs the profile's functions by their counts: the share of the counts whose function still has the same hash applies,
+      the rest (function changed or gone) is ignored by clang. ok / warn (more than WARN_STALE of the counts stale: retrain with scripts/pgo_retrain.py) / fail (unreadable by
+      this toolchain's llvm-profdata, or under FAIL_APPLIED of the counts still apply: the build would get next to nothing from it). Exit status 1 only on fail. The test pass runs
+      it (dm/tools/tests/test_pgo_profile.py). dm/pgo/host.provenance.json records what the profile was trained from (scripts/pgo_retrain.py writes it).
 The toolchain's own llvm-profdata (xcrun) reads and writes it: a profile from a newer toolchain may not be readable by an older one, and the build then leaves it out."""
-import argparse, concurrent.futures, os, shlex, subprocess, sys, tempfile
+import argparse, concurrent.futures, hashlib, json, os, re, shlex, subprocess, sys, tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PROFILE = REPO / 'dm/pgo/host.profdata'
+PROVENANCE = REPO / 'dm/pgo/host.provenance.json'
+TRAIN_GAME = '0400486024DEC000'   # Ocarina of Time: the game the committed profile is trained from (scripts/pgo_retrain.py), and the one check() compiles the host for
+# check(): the profile's counts weigh its functions (the hot loops of the replay thread dominate, which is what the optimizer uses them for)
+WARN_STALE = 0.05     # more than 5% of the counts in functions changed or gone since training: warn, retrain
+FAIL_APPLIED = 0.20   # under 20% of the counts still apply (or the toolchain cannot read it): fail, the profile no longer does its job
 # hle_bigstack.c's inline-assembly entry and its return path must stay together (the reason LTO is off, dm/host/Makefile): no profile moves its code
 KEEP_OUT = ('hle_bigstack.c',)
 # The training: each test of dm/gfx/tests with its arguments and environment, at the production defaults (no switch turned off, no Metal validation: it only slows the run).
@@ -173,13 +184,136 @@ def train(game, work, out):
     print(summary(out, hs))
 
 
+def weight(ls):
+    """A record's weight: the sum of its counter values"""
+    try: i = ls.index('# Num Counters:'); n = int(ls[i + 1]); j = ls.index('# Counter Values:')
+    except (ValueError, IndexError): return 0
+    return sum(int(x) for x in ls[j + 1:j + 1 + n] if x.isdigit())
+
+
+_PROFN = re.compile(r'^(@"?__profn_[^"=]*"?) = .*constant \[\d+ x i8\] c"(.*)"\s*(?:,.*)?$', re.M)
+_INCR = re.compile(r'@llvm\.instrprof\.increment(?:\.step)?\(ptr (@"?__profn_[^",]*"?), i64 (-?\d+),')
+
+
+def ir_functions(ir):
+    """The (name, hash) of every function an instrumented compile's front-end IR counts (clang -fprofile-instr-generate -emit-llvm -Xclang -disable-llvm-passes):
+    the name as the profile has it (a static function as "<file>:<name>"), the hash unsigned as llvm-profdata prints it"""
+    names = {m.group(1): re.sub(r'\\([0-9A-Fa-f]{2})', lambda e: chr(int(e.group(1), 16)), m.group(2)) for m in _PROFN.finditer(ir)}
+    return {(names[v], str(int(h) & (2 ** 64 - 1))) for v, h in _INCR.findall(ir) if v in names}
+
+
+def host_compiles(game):
+    """The Mac host's own compile commands (dm/host/Makefile, as the build runs them; not libvpx or dav1d), each with its source; from the training build's dry run"""
+    host = REPO / 'dm/host'
+    subprocess.run(['make', '-s', '-C', host, f'GAME={game}', 'game_profile', 'host_msl'], check=True, capture_output=True)
+    cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, f'GAME={game}', f'gen/{game}/dmhost'], capture_output=True, text=True, check=True,
+                         env=dict(os.environ, NX18_PGO='gen')).stdout
+    out = []
+    for l in cmd.splitlines():
+        if not l.startswith('clang') or '-fprofile-instr-generate' not in l: continue
+        t = shlex.split(l)
+        if '-c' not in t or '-o' not in t: continue
+        src = t[t.index('-c') + 1]
+        # the use build's flags otherwise: pgo.c compiles differently in the training build (DM_PGO_GEN), so its hash is the use build's here
+        out.append((src, [x for x in t if x not in ('-MMD', '-MP', '-g', '-c', '-DDM_PGO_GEN=1')]))
+    return out
+
+
+def current_functions(game):
+    """{(name, hash): source} of the Mac host as today's source compiles it: each object front end only, to IR (no optimization, no link), in parallel"""
+    comps = host_compiles(game)
+    if not comps: raise RuntimeError('no compile commands of the host in the dry run of dm/host/Makefile')
+    with tempfile.TemporaryDirectory() as d:
+        def one(k):
+            src, t = comps[k]; t = list(t); ll = f'{d}/{k}.ll'
+            t[t.index('-o') + 1] = ll
+            r = subprocess.run(t[:1] + ['-emit-llvm', '-S', '-Xclang', '-disable-llvm-passes', '-w'] + t[1:], cwd=REPO / 'dm/host', capture_output=True, text=True)
+            if r.returncode: raise RuntimeError(f'{src} did not compile: {r.stderr.strip()[-400:]}')
+            fs = ir_functions(Path(ll).read_text(errors='replace')); os.unlink(ll)
+            return {f: os.path.normpath(src) for f in fs}
+        out = {}
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+            for m in ex.map(one, range(len(comps))): out.update(m)
+    return out
+
+
+def assess(recs, cur):
+    """The staleness of profile records [(name, hash, lines)] against today's functions {(name, hash): source}: a dict with the verdict and its numbers"""
+    names = {}
+    for (n, h), src in cur.items(): names.setdefault(n, src)
+    total = applied = changed_w = gone_w = 0; changed, gone = [], []
+    files = {}
+    for n, h, ls in recs:
+        w = weight(ls); total += w
+        src = cur.get((n, h)) or names.get(n) or (n.partition(':')[0] if ':' in n else '?')
+        f = files.setdefault(os.path.basename(src), [0, 0]); f[0] += w
+        if (n, h) in cur: applied += w
+        elif n in names: changed_w += w; changed.append((w, n)); f[1] += w
+        else: gone_w += w; gone.append((w, n)); f[1] += w
+    share = applied / total if total else 0.0
+    stale = (changed_w + gone_w) / total if total else 1.0
+    verdict = 'fail' if share < FAIL_APPLIED else 'warn' if stale > WARN_STALE else 'ok'
+    host_n = len({n for n, _ in cur})
+    covered = sum(1 for n, h, _ in recs if (n, h) in cur)
+    return {'verdict': verdict, 'records': len(recs), 'total': total, 'applied': share, 'stale': stale, 'changed': sorted(changed, reverse=True),
+            'gone': sorted(gone, reverse=True), 'changed_share': changed_w / total if total else 0.0, 'gone_share': gone_w / total if total else 0.0,
+            'host_functions': host_n, 'covered': covered,
+            'files': sorted(((f, w, s) for f, (w, s) in files.items()), key=lambda x: -x[1])}
+
+
+def provenance(path=PROVENANCE):
+    try: return json.loads(Path(path).read_text())
+    except (OSError, ValueError): return None
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check(game=None, profile=PROFILE):
+    """The staleness check: (verdict 'ok' | 'warn' | 'fail', report text)"""
+    prov = provenance() if Path(profile) == PROFILE else None
+    game = game or (prov or {}).get('game') or TRAIN_GAME
+    rel = os.path.relpath(profile, REPO) if Path(profile).resolve().is_relative_to(REPO) else str(profile)
+    if not Path(profile).is_file(): return 'fail', f'PGO check: no profile at {rel}: the build runs without one (retrain: python3 scripts/pgo_retrain.py)'
+    try: recs = records(profile)
+    except (subprocess.CalledProcessError, OSError) as e:
+        return 'fail', (f'PGO check FAIL: {rel} is not readable by this toolchain\'s llvm-profdata (xcrun llvm-profdata), so every build leaves it out (dm/host/Makefile, '
+                        f'gen_build.py). Retrain it with this Xcode: python3 scripts/pgo_retrain.py ({e})')
+    recs = [r for r in recs if r[0].partition(':')[0] not in KEEP_OUT]
+    a = assess(recs, current_functions(game))
+    lines = [f'PGO check {a["verdict"].upper()}: {rel}, host built for {game}: {100 * a["applied"]:.1f}% of the profile\'s counts apply to today\'s source '
+             f'({100 * a["changed_share"]:.1f}% in {len(a["changed"])} changed functions, {100 * a["gone_share"]:.1f}% in {len(a["gone"])} functions gone); '
+             f'{a["covered"]} of {a["records"]} profiled functions match, {100 * a["covered"] / max(1, a["host_functions"]):.1f}% of the host\'s {a["host_functions"]}. '
+             f'Thresholds: warn over {100 * WARN_STALE:g}% stale, fail under {100 * FAIL_APPLIED:g}% applying.']
+    hot = [(f, w, s) for f, w, s in a['files'] if s][:6]
+    if hot: lines.append('  stale counts by file: ' + ', '.join(f'{f} {100 * s / a["total"]:.1f}%' for f, w, s in hot))
+    top = sorted(a['changed'] + a['gone'], reverse=True)[:8]
+    if top: lines.append('  hottest stale functions: ' + ', '.join(f'{n} ({100 * w / a["total"]:.2f}%)' for w, n in top))
+    if prov:
+        if prov.get('profile_sha256') != sha256(profile):
+            lines.append(f'  note: {os.path.relpath(PROVENANCE, REPO)} describes another profile (its sha256 differs): record the training with scripts/pgo_retrain.py')
+        else:
+            c = prov.get('source_commit', '')
+            since = subprocess.run(['git', '-C', REPO, 'rev-list', '--count', f'{c}..HEAD', '--', 'dm/host', 'dm/gfx/nvn'], capture_output=True, text=True)
+            n = since.stdout.strip() if since.returncode == 0 else '?'
+            lines.append(f'  trained {prov.get("trained", "?")} from {prov.get("procedure_short", "?")} at {c[:10]}; {n} commits to dm/host or dm/gfx/nvn since')
+    else: lines.append(f'  note: no provenance record ({os.path.relpath(PROVENANCE, REPO)})')
+    if a['verdict'] == 'warn': lines.append('  Retrain: python3 scripts/pgo_retrain.py --build <the game\'s build folder> --save <a save copy> --work <scratch folder> (docs/development.md, PGO)')
+    if a['verdict'] == 'fail': lines.append('  The profile barely applies any more: retrain it (python3 scripts/pgo_retrain.py) or build with NX18_PGO=0 meanwhile.')
+    return a['verdict'], '\n'.join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     a = sub.add_parser('train'); a.add_argument('--game', required=True); a.add_argument('--work', required=True); a.add_argument('-o', default=str(PROFILE))
     a = sub.add_parser('merge'); a.add_argument('-o', required=True); a.add_argument('inputs', nargs='+'); a.add_argument('--host-names')
     a = sub.add_parser('show'); a.add_argument('profile'); a.add_argument('--host-names')
+    a = sub.add_parser('check'); a.add_argument('--game'); a.add_argument('--profile', default=str(PROFILE))
     o = ap.parse_args()
+    if o.cmd == 'check':
+        v, text = check(o.game, Path(o.profile).resolve()); print(text); sys.exit(1 if v == 'fail' else 0)
     if o.cmd == 'train': train(o.game, o.work, o.o)
     elif o.cmd == 'merge':
         with tempfile.TemporaryDirectory() as d:

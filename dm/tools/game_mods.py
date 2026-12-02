@@ -542,6 +542,23 @@ def native_sites(role, exefs, games_dirs=None):
     return out
 
 
+# A role a profile's own stubs do whole, offered with no mod in the mods folder (MOD_NATIVE_OFFERED = {build ID: {role: why}} in its patches.py): Mario Kart 8 Deluxe's Ultrawide,
+# whose camera and HUD stubs take nothing from the mod (owner, 2026-12-01: the launcher's Ultrawide was gone once the mod left the mods folder). A mod of the role still goes
+# through native_sites as before; the build adds the role only where no mod gave it (build_ipa_from_nsp.py native_variants)
+def native_offered(exefs, games_dirs=None):
+    """{role: why} of the roles a profile's stubs offer with no mod, for the ExeFS's code modules"""
+    import importlib.util
+    ids = _module_ids(exefs)
+    out = {}
+    for n, p in enumerate(native_files(exefs, games_dirs)):
+        spec = importlib.util.spec_from_file_location(f'native_offered_{n}', p)
+        if spec is None or spec.loader is None: continue
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        for bid, roles in getattr(mod, 'MOD_NATIVE_OFFERED', {}).items():
+            if bid in ids: out.update(roles)
+    return out
+
+
 def _native_split(plan, modules, native, report, carried):
     """plan's items without the records a profile's stubs carry (native: native_sites'), each such patch with a line; the modules some were taken from in carried"""
     for mod in list(plan):

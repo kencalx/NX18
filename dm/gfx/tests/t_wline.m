@@ -4,8 +4,7 @@
 // index (the segments touching it dropped), 8-bit indices, two instances, and a segment with one endpoint behind the eye (the visible part exactly 4 rows, to the edge, and
 // its output, the vertex ID, interpolated along it as the clipper would). A 45-degree segment: a parallelogram 4 rows high in each of its 32 columns, and with the
 // multisampled rule the rectangle 4 pixels across it, pixel for pixel
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "t_mtl4.h"   // Metal 4 command buffers and pipelines, a queue of the test's own
 static int checks, failed;
 #define EXPECT(name, want, got) do { long w = (want), g = (got); checks++; if (w != g) { fprintf(stderr, "%s: expected %ld, got %ld\n", name, w, g); failed++; } } while (0)
 static NSString *k_vs =
@@ -20,7 +19,7 @@ typedef struct { uint64_t base; uint32_t stride, divisor; } dm_vstream_c;
 typedef struct { dm_vstream_c s[16]; uint32_t attr[32]; } dm_vlayout_c;   // NX 18: all 32 of NVN2's attributes (dmsh_pull.metal)
 typedef struct { uint64_t ib; float vp[2]; float width; uint32_t prim, count; int32_t base; uint32_t isz, restart, ri, zclip, rect, pad; } wl_block;   // nvn_wline.inc
 enum { W = 64 };
-static id<MTLDevice> dev; static id<MTLCommandQueue> q; static id<MTLRenderPipelineState> ps;
+static id<MTLDevice> dev; static id<MTLRenderPipelineState> ps;
 static float cov[W][W];
 static uint32_t g_rect;   // the multisampled rule: a rectangle across the segment   // [row][column], row 0 at the top
 // Draws verts (clip positions) as primitive prim (1 lines, 2 loop, 3 strip), count elements, indexed when isz (indices idx), base: first vertex / base vertex
@@ -36,17 +35,17 @@ static void draw(const float (*verts)[4], int nv, int prim, int count, const voi
     id<MTLTexture> t = [dev newTextureWithDescriptor:td];
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new]; rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0); rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+    T4 *cb = t4_begin(); id<MTL4RenderCommandEncoder> en = t4_pass(cb, rp);
     [en setRenderPipelineState:ps]; [en setCullMode:MTLCullModeNone];
-    [en setVertexBytes:u length:sizeof u atIndex:0]; [en setVertexBytes:&L length:sizeof L atIndex:16]; [en setVertexBytes:&b length:sizeof b atIndex:15];
-    [en useResource:vb usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; if (ib) [en useResource:ib usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+    t4_bytes(cb, en, T4_VS, u, sizeof u, 0); t4_bytes(cb, en, T4_VS, &L, sizeof L, 16); t4_bytes(cb, en, T4_VS, &b, sizeof b, 15);
+    t4_use(cb, vb); t4_use(cb, ib);   // read through their addresses in the layout and line blocks
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)nseg * 6 instanceCount:(NSUInteger)instances];
-    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    t4_end(cb, en); EXPECT("no GPU error", MTLCommandBufferStatusCompleted, t4_wait(cb));
     [t getBytes:cov bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, W) mipmapLevel:0];
 }
 static long covered(int x0, int y0, int x1, int y1) { long n = 0; for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) n += cov[y][x] != 0; return n; }
 int main(void) { @autoreleasepool {
-    dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue]; NSError *e = nil;
+    dev = t4_dev(); NSError *e = nil;
     char dir[] = "/tmp/t_wline.XXXXXX"; if (!mkdtemp(dir)) return 1;
     NSString *in = [@(dir) stringByAppendingPathComponent:@"v.metal"], *out = [@(dir) stringByAppendingPathComponent:@"vp.metal"];
     [k_vs writeToFile:in atomically:NO encoding:NSUTF8StringEncoding error:nil];
@@ -55,11 +54,11 @@ int main(void) { @autoreleasepool {
     NSString *pull = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:nil];
     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
     MTLCompileOptions *o = [MTLCompileOptions new]; o.preserveInvariance = YES;
-    id<MTLLibrary> lp = [dev newLibraryWithSource:pull options:o error:&e], lf = lp ? [dev newLibraryWithSource:k_fs options:o error:&e] : nil;
+    id<MTLLibrary> lp = t4_lib(pull, o, &e), lf = lp ? t4_lib(k_fs, o, &e) : nil;
     if (!lp || !lf) { fprintf(stderr, "compile: %s\n", e.localizedDescription.UTF8String); return 1; }
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.vertexFunction = [lp newFunctionWithName:@"main0_wl"]; d.fragmentFunction = [lf newFunctionWithName:@"fs"];
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.vertexFunction = t4_fn(lp, @"main0_wl"); d.fragmentFunction = t4_fn(lf, @"fs");
     d.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
-    ps = [dev newRenderPipelineStateWithDescriptor:d error:&e]; if (!ps) { fprintf(stderr, "pipeline: %s\n", e.localizedDescription.UTF8String); return 1; }
+    ps = t4_rps(d, &e); if (!ps) { fprintf(stderr, "pipeline: %s\n", e.localizedDescription.UTF8String); return 1; }
     // pixel x = (ndc x + 1) * 32, row = (1 - ndc y) * 32
     const float list[4][4] = {{-0.5f, 0, 0, 1}, {0.5f, 0, 0, 1}, {-0.75f, -0.5f, 0, 1}, {-0.75f, 0.5f, 0, 1}};
     draw(list, 4, 1, 4, NULL, 0, 0, 0, 0, 1, 0);

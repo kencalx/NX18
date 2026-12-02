@@ -24,6 +24,11 @@ targets:
         buildPhase: resources
       - path: Resources/Credits.rtf
         buildPhase: resources
+      - path: ../docs/manual/NX18-Manual.pdf   # the NX 18 Manual (Help › NX 18 Manual, HelpView.swift)
+        buildPhase: resources
+      - path: Resources/Sounds   # Beam Home's interface sounds (scripts/make_sounds.py writes them; HomeSounds plays them), copied as the folder Sounds
+        type: folder
+        buildPhase: resources
       - path: ../scripts/release/nx18-setup.sh   # NX 18's setup, which Beam runs with --json before NX 18 is on the Mac (Setup.swift)
         buildPhase: resources
       # NX 18's own UI, compiled as the Mac launcher compiles it (dm/mac/pack_app.py swift_sources, less Launcher.swift, whose MacCloud Beam's Shims.swift stands in for):
@@ -43,6 +48,7 @@ targets:
       - path: ../dm/ios/Sources/NX18Profile.swift
       - path: ../dm/ios/Sources/GameDocuments.swift   # the game apps' documents: Beam keeps My files in the NX 18 folder under its names (MyFilesPlace.swift)
       - path: ../dm/ios/Sources/ArtFocus.swift        # the key art's framing: Adjust Framing on the game page, Beam Home's backdrop, and what Beam gives the games it builds
+      - path: ../dm/ios/Sources/TouchLayout.swift     # the touch layout file (touch_layout.txt) and its NX 18 folder sync: the game page's touch layout editor, and the seed Beam builds in
     dependencies:
       - sdk: SwiftUI.framework
       - sdk: AppKit.framework

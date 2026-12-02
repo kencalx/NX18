@@ -39,6 +39,9 @@ uw_context = ((0x3cd30c, 0x1e213861),   # fsub s1,s3,s1
 # its cave over the live function. {build ID: {role: (((start, end), ...), why)}}
 MOD_NATIVE = {uw_build: {'ultrawide': (((aspect_site, aspect_site + 4), (0x8baae8, 0x8baaf0), (hud_site, hud_site + 4), (fn_entry, fn_entry + 0x1c)),
                                        "the profile's own Ultrawide stubs (DM_MK8D_UW_NATIVE): the mod's code cave would overwrite the live gsys function at main+0xafee4c")}}
+# The stubs take nothing from the mod (the camera and HUD scales above are the iPhone's own), so the launcher offers Ultrawide with no mod in the mods folder too (game_mods.py
+# native_offered; owner, 2026-12-01)
+MOD_NATIVE_OFFERED = {uw_build: {'ultrawide': "NX 18's own Ultrawide stubs (DM_MK8D_UW_NATIVE): the camera and the HUD, no mod needed"}}
 
 
 def mov_w16(v): return (0x52800010 | (v & 0xffff) << 5, 0x72a00010 | (v >> 16) << 5)   # mov w16,#lo; movk w16,#hi,lsl #16

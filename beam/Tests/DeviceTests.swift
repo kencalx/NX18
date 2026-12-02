@@ -102,6 +102,12 @@ import Testing
         #expect(BuildRequest.Target.forDevice(dev("iPad Air 11-inch (M3)")) == .iPad)
         #expect(BuildRequest.Target.forDevice(dev("iPhone 18 Pro Max")) == .iPhone)
         #expect(BuildRequest.Target.forDevice(dev("iPhone Duo")) == .iPhone)
+        func pad(_ productType: String?) -> DeviceInfo { DeviceInfo(id: "P", name: "Tab", model: "iPad mini (A20 Pro)", platform: "iOS", paired: true, connected: true, physical: true, productType: productType) }
+        for p in ["iPad19,1", "iPad19,2", "iPad19,1-A", "iPad19,2-B"] { #expect(BuildRequest.Target.forDevice(pad(p)) == .iPhone, "the iPad mini 8 (A20 Pro) \(p): the A20 build") }
+        for p in [nil, "", "iPad16,3", "iPad17,2-A", "iPad20,1", "iPad19,1-AB", "iPad19,3"] {   // M4, M5 thinned, a later iPad, garbage, an identifier the set does not have
+            #expect(BuildRequest.Target.forDevice(pad(p)) == .iPad, "\(p ?? "nil"): the iPad build")
+        }
+        #expect(IPadGPU.gpu(for: pad("iPad19,1")) == nil, "no --gpu, no install IPA, no iPad folders for an iPad mini 8")
         let parsed = DeviceCtl.parseDevices(["devices": [["identifier": "E", "deviceProperties": ["name": "Tab"], "connectionProperties": [:],
                                                           "hardwareProperties": ["platform": "iOS", "reality": "physical", "deviceType": "iPad"]]]])
         #expect(parsed.first?.isIPad == true, "no marketing name: the device type says iPad")
@@ -160,10 +166,10 @@ import Testing
         for p in ["iPad15,3", "iPad15,4", "iPad15,5", "iPad15,6"] { #expect(IPadGPU.gpu(productType: p) == "g15g", "M3 \(p)") }
         for p in ["iPad16,3", "iPad16,4", "iPad16,5", "iPad16,6", "iPad16,8", "iPad16,9", "iPad16,10", "iPad16,11"] { #expect(IPadGPU.gpu(productType: p) == "g16g", "M4 \(p)") }
         for p in ["iPad17,1", "iPad17,2", "iPad17,3", "iPad17,4"] { #expect(IPadGPU.gpu(productType: p) == "g17g", "M5 \(p)") }
-        for p in ["iPad19,1", "iPad19,2"] { #expect(IPadGPU.gpu(productType: p) == "g19p", "A20 Pro (iPad mini 8) \(p)") }
+        for p in ["iPad19,1", "iPad19,2"] { #expect(IPadGPU.gpu(productType: p) == nil, "A20 Pro (iPad mini 8) \(p): not an iPad build device") }
         #expect(IPadGPU.gpu(productType: "iPad16,3-A") == "g16g", "a thinning variant reads as its identifier")
         #expect(Set(IPadGPU.byProductType.values) == Set(IPadGPU.fullList), "every GPU of the table is in the full list, and the reverse")
-        #expect(IPadGPU.fullList == ["g15g", "g16g", "g17g", "g19p"], "devices.py's ipad gpus")
+        #expect(IPadGPU.fullList == ["g15g", "g16g", "g17g"], "devices.py's ipad gpus")
     }
     @Test func unknownGetsTheFullList() {
         for p in [nil, "", "iPad18,1", "iPad20,1", "iPad16,1", "iPad14,8", "iPad16,7", "iPhone19,2", "iPad16,3-AB"] {   // a newer iPad, the A17 Pro mini, an M2, a gap, an iPhone, garbage
@@ -191,8 +197,7 @@ import Testing
         let work = URL(fileURLWithPath: "/space/X")
         #expect(IPadGPU.installIPA(work: work, gpu: "g16g").path == "/space/X/ipad-g16g.ipa")
         let others = IPadGPU.otherInstallIPAs(work: work, gpu: "g16g").map(\.path)
-        #expect(others == ["/space/X/ipad-g15g.ipa", "/space/X/ipad-g15g.ipa.idx", "/space/X/ipad-g17g.ipa", "/space/X/ipad-g17g.ipa.idx",
-                           "/space/X/ipad-g19p.ipa", "/space/X/ipad-g19p.ipa.idx"])
+        #expect(others == ["/space/X/ipad-g15g.ipa", "/space/X/ipad-g15g.ipa.idx", "/space/X/ipad-g17g.ipa", "/space/X/ipad-g17g.ipa.idx"])
         #expect(!others.contains { $0.hasSuffix("-iPad.ipa") || $0.contains("g16g") })
     }
 }

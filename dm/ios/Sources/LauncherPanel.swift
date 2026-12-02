@@ -1,11 +1,13 @@
 // The Gate's system menu (NX18-X2.0 gate-ui.md, A9a-2b step 1): the settings side of the iOS launcher (Launcher.swift) as NX 18's own panel in place of the Settings-app list.
 // A solid slab with a hairline edge holds pages: the main page (the preset chips, the preset line or the Custom bar, the quick tiles in two rows split by the two doors,
-// Customize and Cloud saves, then the mod tiles), Customize (Picture and performance, Other choices, Troubleshooting, Reset all settings), Cloud saves, Touch controls, and a
+// Customize and Cloud saves, then the mod tiles), Customize (Picture and performance, Other choices, Troubleshooting, Reset all settings), Cloud saves, Controls (the Controller
+// group, controller remapping phase 1, and the Touch controls group; the iPhone's Controls tile opens it, the Mac's Customize a Controls door), and a
 // tick list for a choice of three or more options. A hint strip at the foot shows the focused or last-touched item's note in one line, and the pad's buttons while a controller
 // is connected. Touch and controller are equals (gate-ui §10): a tap does what A does, a horizontal swipe on a quick tile steps it, every target is at least 44 pt.
 // The controller's focus is the launcher's own state (LauncherFocus, LauncherController.swift); this file draws it and reports touches back (last input wins). iOS only for
 // now: the Mac window keeps its Form until the Mac step (gate-ui §16 step 3)
 import SwiftUI
+import GameController
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -13,51 +15,64 @@ import UIKit
 // MARK: - Pages
 
 enum GatePage: Hashable, Sendable {
-    case main, customize, cloud, touch, options(String)   // options: the tick list of the row whose env is given
+    case main, customize, cloud, controls, options(String)   // options: the tick list of the row whose env is given
 }
 
 // The rows each page draws, from the model's visible rows (LauncherModel.rows), in the order gate-ui G10 sets for the main page
 extension LauncherModel {
 #if os(macOS)
-    // The Mac's swaps (gate-ui §13): Display mode in place of Picture, Switch 2 controllers in place of Touch controls; no Vitals tile until the Mac's Vitals (F8)
+    // The Mac's swaps (gate-ui §13): Display mode in place of Picture, Switch 2 controllers in place of Controls (a door in Customize there); no Vitals tile until the Mac's Vitals (F8)
     static let gateQuickFirst = ["DM_OPMODE", "DM_LANG", "DM_FULLSCREEN"]        // Console mode · Game language · Display mode
     static let gateQuickSecond = ["DM_SHOW_FPS", "DM_RUMBLE", "DM_SW2"]          // Game rumble · Switch 2 controllers (Vitals only where the Mac offers the row)
 #else
     static let gateQuickFirst = ["DM_OPMODE", "DM_LANG", "DM_PICTURE_FIT"]       // Console mode · Game language · Picture
-    static let gateQuickSecond = ["DM_SHOW_FPS", "DM_RUMBLE"]                    // Vitals · Game rumble, then the Touch controls door
+    static let gateQuickSecond = ["DM_SHOW_FPS", "DM_RUMBLE"]                    // Vitals · Game rumble, then the Controls tile
 #endif
     static let gateMods = ["DM_MOD_FPS", "DM_MOD_ULTRAWIDE"]                      // shown only when the app was packed with the mod, or for Ultrawide a build whose own camera widens (settings.tsv shown column)
     static let gateTouch = ["DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_HAPTICS"]
+    // The Controls page's Controller group (controller remapping phase 1, NX18-X2.0 remap-design.md; the host's pad_map.h): no row on the main page
+    static let gateController = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE"]
 
     var gateRows: [Setting] { sections.flatMap { rows(in: $0) } }
     func gateRow(_ env: String) -> Setting? { gateRows.first { $0.env == env } }
     var gateTouchRows: [Setting] { Self.gateTouch.compactMap(gateRow) }
+    var gateControllerRows: [Setting] { Self.gateController.compactMap(gateRow) }   // Motion sensitivity only while motion is on (its needs)
+    // Where the Controls page opens: the main page's tile where the touch controls are (iPhone and iPad), else a door in Customize (the Mac, Beam)
+    var gateControlsTile: Bool { !gateTouchRows.isEmpty }
+    var gateControlsDoor: Bool { gateTouchRows.isEmpty && !gateControllerRows.isEmpty }
+    // The Controls tile's and door's value: Customized while a Controller row differs from its default or the system remaps a controller (DeviceFacts.customized), else Switch layout
+    var gateControlsValue: String {
+        gateControllerRows.contains { !$0.isDefault(values[$0.env] ?? $0.def) } || facts.customized == true ? "Customized" : "Switch layout"
+    }
     var gateFirstTiles: [String] { Self.gateQuickFirst.filter { gateRow($0) != nil } }
-    var gateSecondTiles: [String] { Self.gateQuickSecond.filter { gateRow($0) != nil } + (gateTouchRows.isEmpty ? [] : ["touch"]) }
+    var gateSecondTiles: [String] { Self.gateQuickSecond.filter { gateRow($0) != nil } + (gateControlsTile ? ["controls"] : []) }
     var gateModTiles: [String] { Self.gateMods.filter { gateRow($0) != nil } }
     // Customize's groups: the rows a preset sets, the other choices, and the Troubleshooting section's rows, drawn only while one of them differs from its default so a saved
-    // workaround stays visible (presets-first P6; "Performance" is the section's name in an older list). Rows on the main page or the Touch page are not repeated
+    // workaround stays visible (presets-first P6; "Performance" is the section's name in an older list). Rows on the main page or the Controls page are not repeated
     static func isTrouble(_ s: Setting) -> Bool { s.sectionTitle == "Troubleshooting" || s.sectionTitle == "Performance" }
     var gateCustomizeGroups: [(title: String, note: String, rows: [Setting])] {
-        let onMain = Set(Self.gateQuickFirst + Self.gateQuickSecond + Self.gateMods + Self.gateTouch)
+        let onMain = Set(Self.gateQuickFirst + Self.gateQuickSecond + Self.gateMods + Self.gateTouch + Self.gateController)
         let rest = gateRows.filter { !onMain.contains($0.env) }
         let preset = rest.filter { $0.preset != nil }
         let troubleAll = rest.filter { $0.preset == nil && Self.isTrouble($0) }
         let trouble = troubleAll.contains { !$0.isDefault(values[$0.env] ?? $0.def) } ? troubleAll : []
         let other = rest.filter { $0.preset == nil && !Self.isTrouble($0) }
-        return [("Picture and performance", "Set by the presets", preset), ("Other choices", "Additional settings", other),
+        return [("Picture and performance", customOn ? "Your own, in Custom" : "Change these in Custom", preset), ("Other choices", "Additional settings", other),
                 ("Troubleshooting", "You changed one of these. Choose it to go back", trouble)].filter { !$0.rows.isEmpty }
     }
     func optionLabel(_ s: Setting, _ v: String) -> String { s.options?.first { $0[0] == v }?[1] ?? v }
-    // A row's value as the panel writes it: an option's label, a range's percentage, On or Off
+    // A row's value as the panel writes it: an option's label, a range's percentage (with its size in pixels for the console mode where the list has the base size: the render scale
+    // of Breath of the Wild and the other games with render_base, rangeLabel; owner, 2026-12-01), On or Off
     func gateValue(_ s: Setting) -> String {
         let v = shown(s)
         switch s.kind {
         case "choice": return optionLabel(s, v)
-        case "range": return s.validRangeValue(v).flatMap { Int(exactly: ($0 * 100).rounded()) }.map { "\($0) %" } ?? v   // a value out of the range, nan or inf: as written
+        case "range": return s.validRangeValue(v).map { s.base != nil ? rangeLabel(s, $0) : gatePercent($0) } ?? v   // a value out of the range, nan or inf: as written
         default: return v == s.onValue ? "On" : "Off"
         }
     }
+    // A range's percentage alone (the status line's short form, and a list without the base size); a value no Int holds: as written
+    func gatePercent(_ x: Double) -> String { Int(exactly: (x * 100).rounded()).map { "\($0) %" } ?? String(x) }
     // Rows whose note is drawn under their name as well as in the strip, with the row's caution after it (settings.tsv caution): a choice to read before turning it on, its cost
     // and whether it was tested on this game (Frame generation). Every other row keeps its note for the strip, as gate-ui GW2 has it
     static let gateNoteRows: Set<String> = ["DM_FRAMEGEN"]
@@ -102,10 +117,11 @@ enum GateText {
         .balanced: "The settings this game was tested with.",
         .quality: "Sharper picture: full resolution and smoothing.",
         .performance: "Higher frame rate where the game offers it.",
+        .custom: "Your own settings, kept for this game.",
     ]
     // A preset's note, built from the rows it moves in this game (presets-first W12): fixed text would be wrong in most games. Cost words where a preset costs more
     @MainActor static func presetNote(_ m: LauncherModel, _ p: LauncherPreset) -> String {
-        if p == .balanced { return presetLine[.balanced]! }
+        if p == .balanced || p == .custom { return presetLine[p]! }
         var parts: [String] = []
         for s in m.moves(p) {
             guard let t0 = s.target(p) else { continue }
@@ -204,7 +220,7 @@ struct NX18Icon: View {
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
-    static func forPreset(_ p: LauncherPreset) -> Kind { switch p { case .battery: .battery; case .balanced: .balanced; case .quality: .quality; case .performance: .performance } }
+    static func forPreset(_ p: LauncherPreset) -> Kind { switch p { case .battery: .battery; case .balanced: .balanced; case .quality: .quality; case .performance: .performance; case .custom: .sliders } }
     static func forTile(_ id: String) -> Kind {
         switch id {
         case "DM_OPMODE": .console
@@ -212,7 +228,7 @@ struct NX18Icon: View {
         case "DM_PICTURE_FIT": .picture
         case "DM_SHOW_FPS": .vitals
         case "DM_RUMBLE": .rumble
-        case "touch": .touch
+        case "touch", "controls": .touch
         case "DM_MOD_FPS": .rocket
         case "DM_MOD_ULTRAWIDE": .wide
         default: .sliders
@@ -292,11 +308,13 @@ struct GatePanel: View {
     let gateAtStartLocked: Bool             // DM_LAUNCHER from an env file or the launch decides
     let footer: AnyView                     // the end of Customize: the game's and NX 18's versions and the button icons' credit (Launcher.swift; About this game carries them too)
     let acknowledgements: Bool
+    var account: AnyView? = nil             // the player's picture and name at the right of the main page's header (the iPhone, iPad and Mac Gates: NX18ProfileBadge); nil elsewhere
     let touched: (LauncherFocus) -> Void    // a touch moves the controller's focus there (last input wins)
     let act: (GateAction) -> Void           // what a press asks the launcher for (the folder picker, Acknowledgements, the reset question)
     @State private var shake: [LauncherFocus: CGFloat] = [:]
     @State private var lastTouched: LauncherFocus?
     @State private var toastShown = false
+    @State private var customHint = 0   // counts taps on a row a fixed preset locks: the "Change in Custom" capsule shows for each, about 6 s
     @Namespace private var ringSpace   // the shared focus ring's (GateRing)
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -342,9 +360,17 @@ struct GatePanel: View {
 #endif
         .accessibilityAction(.escape) { pop() }   // VoiceOver's two-finger scrub goes back a page too
         .animation(reduceMotion ? nil : .spring(duration: 0.18), value: padShown ? focus : nil)   // the ring slides with the controller's focus
-        .overlay(alignment: .bottom) { if toastShown, m.undoState != nil { toast.padding(.bottom, 64).transition(.opacity) } }
-        .onChange(of: m.isCustom) { _, custom in   // VoiceOver hears the change to Custom and back (gate-ui §12)
-            AccessibilityNotification.Announcement(custom ? "Custom, from \(m.basePreset.title)" : (m.activePreset?.title ?? "")).post()
+        .overlay(alignment: .bottom) {
+            if toastShown, m.undoState != nil { toast.padding(.bottom, 64).transition(.opacity) }
+            else if customHintShown, !m.isCustom { customHintView.padding(.bottom, 64).transition(.opacity) }
+        }
+        .task(id: customHint) {   // a locked row's tap: the capsule offering Custom, about 6 s; a later tap starts it again
+            guard customHint > 0 else { return }
+            customHintShown = true
+            AccessibilityNotification.Announcement(m.lockedWhy + ". Choose Custom to change it.").post()
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            customHintShown = false
         }
         .task(id: m.presetChange) {   // a preset change's toast with Undo, about 5 s (presets-first W9); a later change starts it again
             guard m.presetChange > 0 else { return }
@@ -374,8 +400,9 @@ struct GatePanel: View {
     private func pop() { if !pages.isEmpty { pages.removeLast() } }
     private func onPage(_ f: LauncherFocus) -> Bool {
         switch (page, f) {
-        case (.main, .preset), (.main, .tile), (.main, .door), (.main, .backToPreset): return true
-        case (.customize, .row), (.customize, .action("gate")), (.customize, .reset), (.customize, .acknowledgements), (.touch, .row), (.cloud, .action), (.options, .option): return true
+        case (.main, .preset), (.main, .tile), (.main, .door): return true
+        case (.customize, .row), (.customize, .action("gate")), (.customize, .door("controls")), (.customize, .reset), (.customize, .acknowledgements), (.controls, .row), (.controls, .action("controls.all")), (.controls, .action("touch.edit")), (.cloud, .action),
+             (.options, .option): return true
         default: return f == .pageBack && !pages.isEmpty
         }
     }
@@ -387,7 +414,7 @@ struct GatePanel: View {
         case .main: "Settings"
         case .customize: "Customize"
         case .cloud: "Cloud saves"
-        case .touch: "Touch controls"
+        case .controls: "Controls"
         case .options(let env): m.gateRow(env)?.label ?? "Choose"
         }
     }
@@ -409,6 +436,7 @@ struct GatePanel: View {
                     .padding(.leading, 6).frame(minHeight: 44).accessibilityAddTraits(.isHeader)
             }
             Spacer()
+            if pages.isEmpty, let account { account }
         }
         .padding(.horizontal, 8)
     }
@@ -420,7 +448,7 @@ struct GatePanel: View {
         case .main: mainPage
         case .customize: customizePage
         case .cloud: cloudPage
-        case .touch: rowsPage(m.gateTouchRows)
+        case .controls: controlsPage
         case .options(let env): if let s = m.gateRow(env) { optionsPage(s) }
         }
     }
@@ -465,13 +493,29 @@ struct GatePanel: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Preset")
-        .accessibilityValue(m.isCustom ? "Custom, from \(m.basePreset.title)" : active?.title ?? "")
-        .accessibilityActions {   // one-step actions in place of the strip's buttons (gate-ui §12): Back to the base preset while Custom, Undo while the toast's change can be undone
-            if m.isCustom { Button("Back to \(m.basePreset.title)") { m.backToBase() } }
+        .accessibilityValue(active?.title ?? "")
+        .accessibilityActions {   // a one-step action in place of the toast's button (gate-ui §12): Undo while the toast's change can be undone
             if m.undoState != nil { Button("Undo") { m.undo(); toastShown = false } }
         }
     }
 
+    @State private var customHintShown = false
+    // After a tap on a row a fixed preset locks: which preset sets it, and a button to Custom (44 pt), where the row can change
+    private var customHintView: some View {
+        HStack(spacing: 10) {
+            Text("Set by \(m.basePreset.title)").nxFont(.footnote, weight: .semibold).foregroundStyle(GateColor.text).lineLimit(1).minimumScaleFactor(0.85)
+            Button { customHintShown = false; m.applyPreset(.custom) } label: {
+                Text("Change in Custom").nxFont(.footnote, weight: .semibold).foregroundStyle(GateColor.line)
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+            }
+            .buttonStyle(GateTileStyle(fill: GateColor.well, radius: 12))
+            .accessibilityHint("Chooses Custom, where every setting can change")
+        }
+        .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 2)
+        .background(Capsule().fill(GateColor.tile).shadow(color: .black.opacity(0.25), radius: 8, y: 2))
+        .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+    }
     // The toast after a preset change: what moved, and Undo (44 pt; the only part that takes touches; X with a controller while it shows)
     private var toast: some View {
         HStack(spacing: 10) {
@@ -481,6 +525,7 @@ struct GatePanel: View {
                     if padShown { Text(verbatim: "X").nxFont(.caption, weight: .bold).foregroundStyle(GateColor.line) }
                     Text("Undo").nxFont(.footnote, weight: .semibold).foregroundStyle(GateColor.line)
                 }
+                .lineLimit(1).fixedSize()   // Undo keeps its width; the toast text beside it shrinks instead (it wrapped to "Und/o")
                 .padding(.horizontal, 12).frame(minHeight: 44)
             }
             .buttonStyle(GateTileStyle(fill: GateColor.well, radius: 12))
@@ -505,7 +550,7 @@ struct GatePanel: View {
         if on("DM_MOD_ULTRAWIDE", "1") { return "Ultrawide uses more power" }
         return nil
     }
-    // The preset's note and a short summary of what it sets, or while the values match no preset the Custom bar with its way back
+    // The chosen chip's note and a short summary of what it sets (Custom's: what the player's own values give)
     @ViewBuilder private var presetLine: some View {
         if let p = m.activePreset {
             VStack(alignment: .leading, spacing: 2) {
@@ -519,26 +564,12 @@ struct GatePanel: View {
                 }
             }
             .padding(.horizontal, 4)
-        } else {
-            HStack(spacing: 8) {
-                Circle().fill(GateColor.line).frame(width: 7, height: 7)
-                Text(m.presetLabel).nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text).lineLimit(1).minimumScaleFactor(0.85)
-                Spacer()
-                Button { touch(.backToPreset); m.backToBase() } label: {
-                    Text("Back to \(m.basePreset.title)").nxFont(.footnote, weight: .semibold).foregroundStyle(GateColor.line)
-                        .padding(.horizontal, 12).frame(minHeight: 44)
-                }
-                .buttonStyle(GateTileStyle(focused: padShown && focus == .backToPreset, fill: GateColor.well, radius: 12))
-                .gateScrollID(LauncherFocus.backToPreset)
-            }
-            .padding(.leading, 8)
-            .accessibilityElement(children: .contain)
         }
     }
     private var presetSummary: String {
         var parts: [String] = []
         if let s = m.gateRow("DM_FPS_TARGET") { parts.append(m.gateValue(s)) }
-        if let s = m.gateRow("DM_RENDER_SCALE") { parts.append(m.gateValue(s).replacingOccurrences(of: " %", with: "%")) }
+        if let s = m.gateRow("DM_RENDER_SCALE") { parts.append((s.validRangeValue(m.shown(s)).map(m.gatePercent) ?? m.shown(s)).replacingOccurrences(of: " %", with: "%")) }   // the percentage alone here, as before
         return parts.joined(separator: " · ")
     }
 
@@ -552,10 +583,10 @@ struct GatePanel: View {
     // A quick tile: the value or a lamp at the top, the name below. A tap does what A does: a two-value tile flips, three or more open the tick list; a swipe steps the value
     @ViewBuilder private func quickTile(_ id: String) -> some View {
         let f = LauncherFocus.tile(id)
-        if id == "touch" {
-            tileButton(f, name: "Touch controls", value: m.gateTouchRows.first.map(m.gateValue) ?? "", lamp: nil, icon: .touch, greyed: nil) { pages.append(.touch) }
+        if id == "controls" {
+            tileButton(f, name: "Controls", value: m.gateControlsValue, lamp: nil, icon: .touch, greyed: nil) { pages.append(.controls) }
         } else if let s = m.gateRow(id) {
-            let greyed = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : m.inactiveWhy(s)
+            let greyed = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : m.locked(s) ? m.lockedWhy : m.inactiveWhy(s)
             tileButton(f, name: s.env == "DM_SHOW_FPS" ? s.label : s.label, value: s.kind == "toggle" ? nil : m.gateValue(s),
                        lamp: s.kind == "toggle" ? (m.shown(s) == s.onValue) : nil, icon: NX18Icon.forTile(id), greyed: greyed) { press(s, f) }
                 .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { g in
@@ -613,18 +644,63 @@ struct GatePanel: View {
         .gateScrollID(f)
     }
 
-    // MARK: Customize, Touch controls and the rows
+    // MARK: Customize, Controls and the rows
 
     private var customizePage: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(m.gateCustomizeGroups, id: \.title) { g in
                 groupLabel(g.title, g.note)
                 ForEach(g.rows) { s in row(s) }
-                if g.title == "Other choices" { otherAppChoices }
+                if g.title == "Other choices" { controlsDoor; otherAppChoices }
             }
-            if !m.gateCustomizeGroups.contains(where: { $0.title == "Other choices" }) { groupLabel("Other choices", "Additional settings"); otherAppChoices }
+            if !m.gateCustomizeGroups.contains(where: { $0.title == "Other choices" }) { groupLabel("Other choices", "Additional settings"); controlsDoor; otherAppChoices }
             actionRow(.reset, name: "Reset all settings", sub: "Brings back all settings this game was tested with.", coral: true, enabled: m.changed) { act(.confirmReset) }
             footer.nxFont(.caption2).foregroundStyle(GateColor.muted).padding(.horizontal, 4).padding(.top, 4)
+        }
+    }
+    // The Mac's (and Beam's) way to the Controls page, which the iPhone opens from its main page's tile: a door at the head of the app's own choices (remap-design D3)
+    @ViewBuilder private var controlsDoor: some View {
+        if m.gateControlsDoor { actionRow(.door("controls"), name: "Controls", sub: m.gateControlsValue, coral: false, enabled: true) { pages.append(.controls) } }
+    }
+    // The Controls page: the Controller group (the player's controller map, pad_map.h: Button layout, Swap sticks, Invert camera, Stick dead zone, Motion controls and its
+    // sensitivity), with one line while the system remaps a controller (Settings' per-app controller customization, which the game reads: DeviceFacts.customized), and a small
+    // stick tester while a controller is connected; then the Touch controls group (iPhone and iPad)
+    private var controlsPage: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !m.gateControllerRows.isEmpty {
+                groupLabel("Controller", "Buttons, sticks and motion")
+                if m.facts.customized == true {
+                    Text("This controller is customized in Settings.").nxFont(.caption).foregroundStyle(GateColor.muted).padding(.horizontal, 4)
+                }
+                ForEach(m.gateControllerRows) { s in row(s) }
+                if m.facts.controller == true { StickTester(dead: Double(m.gateRow("DM_STICK_DEAD").map(m.shown) ?? "0") ?? 0) }
+                controlsForAll
+            }
+            if !m.gateTouchRows.isEmpty {
+                groupLabel("Touch controls", "On the screen")
+                ForEach(m.gateTouchRows) { s in row(s) }
+                touchEdit
+            }
+        }
+    }
+    // Edit layout (the touch layout editor, TouchLayoutEditor.swift): this game's own touch layout, over the Gate before it starts; the in-game menu's Controls page has the
+    // same button. iPhone and iPad only
+    @ViewBuilder private var touchEdit: some View {
+        #if os(iOS)
+        actionRow(.action("touch.edit"), name: "Edit layout", sub: "Move, resize or hide controls, and add buttons that press several at once.", coral: false, enabled: true) {
+            TouchLayoutEditor.openAtGate(m)
+        }
+        #endif
+    }
+    // Use for all my games (remap-design §5): the Controller rows become the controls for all my games, which every game takes where it has no own choice (LauncherModel
+    // useControlsForAllGames). Greyed on an iPhone or iPad without the NX 18 folder, which carries them to the other games; none with the Profile off for this game, nor on
+    // Beam's own Controls page, which is the controls for all my games itself
+    @ViewBuilder private var controlsForAll: some View {
+        if m.controlsButton {
+            let ready = m.controlsShare == .ready
+            actionRow(.action("controls.all"), name: "Use for all my games",
+                      sub: m.controlsNote ?? (ready ? "Your other games start with these, except where you chose otherwise in a game." : "Connect the NX 18 folder on the NX 18 card to share these."),
+                      coral: false, chevron: false, enabled: ready) { m.useControlsForAllGames() }
         }
     }
     // The app's own choices at the end of Other choices (gate-ui G9): Gate at start, Acknowledgements until About this game links them (GW3)
@@ -650,17 +726,13 @@ struct GatePanel: View {
         .padding(.horizontal, 4).padding(.top, 8)
     }
 
-    private func rowsPage(_ rows: [Setting]) -> some View {
-        VStack(alignment: .leading, spacing: 8) { ForEach(rows) { s in row(s) } }
-    }
-
     // One row grammar: the name on the left (the reason under it while greyed), the value on the right. A choice reads ‹ value ›: ‹ and › step, a tap on the name or the value
     // opens the tick list (three or more options) or steps (two); a toggle is an On or Off capsule and a tap anywhere flips it; a range is ten pips and a percentage
     // A row's VoiceOver value: its value, and "changed from Balanced" where the dot shows (gate-ui §12)
     private func a11yValue(_ s: Setting, _ differs: Bool) -> String { m.gateValue(s) + (differs ? ", changed from \(m.basePreset.title)" : "") }
     @ViewBuilder private func row(_ s: Setting) -> some View {
         let f = LauncherFocus.row(s.env)
-        let greyed = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : m.inactiveWhy(s)
+        let greyed = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : m.locked(s) ? m.lockedWhy : m.inactiveWhy(s)
         let differs = m.changedFromBase(s)   // differs from the base preset: the dot, and "changed from Balanced" for VoiceOver
         Group {
             switch s.kind {
@@ -747,7 +819,7 @@ struct GatePanel: View {
         .buttonStyle(.plain)
         .accessibilityHidden(true)
     }
-    private func actionRow(_ f: LauncherFocus, name: String, sub: String?, coral: Bool, enabled: Bool, action: @escaping () -> Void) -> some View {
+    private func actionRow(_ f: LauncherFocus, name: String, sub: String?, coral: Bool, chevron: Bool? = nil, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button { touch(f); if enabled { action() } else { refuse(f) } } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -755,13 +827,14 @@ struct GatePanel: View {
                     if let sub { Text(sub).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(2) }
                 }
                 Spacer()
-                if !coral { Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted) }
+                if chevron ?? !coral { Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted) }
             }
-            .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 46)
+            .padding(.horizontal, 12).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 46)   // a two-line note keeps its room from the edge (Edit layout)
         }
         .buttonStyle(GateTileStyle(focused: padShown && focus == f))
         .modifier(GateShake(amount: shake[f] ?? 0))
         .accessibilityLabel(name)
+        .accessibilityHint(enabled ? (sub ?? "") : "Dimmed. \(sub ?? "")")   // VoiceOver: the note under the name, and why a greyed one does nothing (Use for all my games)
         .gateScrollID(f)
     }
 
@@ -771,7 +844,7 @@ struct GatePanel: View {
             ForEach(s.options ?? [], id: \.[0]) { o in
                 let f = LauncherFocus.option(s.env, o[0])
                 let chosen = m.shown(s) == o[0]
-                let why = chosen ? nil : (m.optionInactive(s, o[0]) ?? (m.inactiveWhy(s) ?? (m.fixed.contains(s.env) ? "Set by an env file" : nil)))
+                let why = chosen ? nil : (m.locked(s) ? m.lockedWhy : m.optionInactive(s, o[0]) ?? (m.inactiveWhy(s) ?? (m.fixed.contains(s.env) ? "Set by an env file" : nil)))
                 Button { touch(f); if m.canPick(s, o[0]) && !m.fixed.contains(s.env) { m.pick(s, o[0]); pop(); touch(pages.isEmpty ? .tile(s.env) : .row(s.env)) } else { refuse(f) } } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -825,13 +898,12 @@ struct GatePanel: View {
             Text(note(noted)).nxFont(.caption).foregroundStyle(GateColor.muted).lineLimit(1).truncationMode(.tail)
                 .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
             if padShown {
-                HStack(spacing: 13) {
-                    hint(.a, "Choose")
-                    hint(.b, pages.isEmpty ? "Play line" : "Back")
-                    if m.hasPresets {
-                        Text("\(GateText.shoulder(glyphs.name(NXShoulder.l))) \(GateText.shoulder(glyphs.name(NXShoulder.r))) Preset").nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(1)
-                    }
-                    hint(.plus, "Play")
+                // Each hint one line, never wrapped: at large text sizes the strip drops what does not fit, the L R Preset hint first, then the words (the glyphs alone, in
+                // the same order), so the normal sizes keep the full line (ViewThatFits takes the first that fits the width)
+                ViewThatFits(in: .horizontal) {
+                    hints(words: true, presets: true)
+                    hints(words: true, presets: false)
+                    hints(words: false, presets: false)
                 }
             }
         }
@@ -840,18 +912,31 @@ struct GatePanel: View {
         .overlay(alignment: .top) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
         .accessibilityHidden(true)
     }
-    private func hint(_ b: NXButton, _ text: String) -> some View {
+    private func hints(words: Bool, presets: Bool) -> some View {
+        HStack(spacing: 13) {
+            hint(.a, "Choose", words)
+            hint(.b, pages.isEmpty ? "Play line" : "Back", words)
+            if presets && m.hasPresets {
+                Text("\(GateText.shoulder(glyphs.name(NXShoulder.l))) \(GateText.shoulder(glyphs.name(NXShoulder.r))) Preset").nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(1).fixedSize()
+            }
+            hint(.plus, "Play", words)
+        }
+    }
+    private func hint(_ b: NXButton, _ text: String, _ words: Bool = true) -> some View {
         HStack(spacing: 4) {
             NXPadGlyphView(glyphs.glyph(b), size: 15, relativeTo: .caption2).foregroundStyle(b == .plus ? GateColor.coral : GateColor.line)
-            Text(text).nxFont(.caption2).foregroundStyle(GateColor.muted)
+            if words { Text(text).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(1) }
         }
+        .fixedSize()
     }
     // The strip's line for an item: its brief note (gate-ui §14), never more than one line
     private func note(_ f: LauncherFocus?) -> String {
         switch f {
         case .preset(let p)?: return GateText.brief(GateText.presetNote(m, p))
-        case .backToPreset?: return "Puts the preset rows back to \(m.basePreset.title). Toggles stay."
-        case .tile("touch")?: return "Size, opacity and feedback of the touch controls."
+        case .tile("controls")?: return "Controller buttons, sticks and motion; touch controls."
+        case .door("controls")?: return "Your controller's buttons, sticks and motion."
+        case .action("controls.all")?: return "Other games start with these; a game's own choice wins."
+        case .action("touch.edit")?: return "Place and size each touch control, and add combo buttons."
         case .tile(let env)?, .row(let env)?: return m.gateRow(env).map(m.gateBrief) ?? ""
         case .door("customize")?: return "Every setting, grouped. Presets set the first group."
         case .door("cloud")?: return "Keep this game's save in step with your other devices."
@@ -878,6 +963,10 @@ struct GatePanel: View {
     }
     private func step(_ s: Setting, _ f: LauncherFocus, _ d: Int) { if !m.advance(s, by: d), !m.editable(s) { refuse(f) } }
     private func refuse(_ f: LauncherFocus) {
+        switch f {   // a row a fixed preset locks: offer Custom, where it can change
+        case .row(let env), .tile(let env): if let s = m.gateRow(env), m.locked(s) { customHint += 1 }
+        default: break
+        }
 #if os(iOS)
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
 #endif
@@ -889,6 +978,66 @@ struct GatePanel: View {
 
 // What a press on the panel asks the launcher for
 enum GateAction: Equatable, Sendable { case chooseCloudFolder, confirmCloudOff, confirmReset, acknowledgements }
+
+// The controllers' facts for the Controls page (remap-design §2, §3), as the front ends read the pads: every connected controller a Nintendo one (pad_apple.h dm_pad_labelled's
+// rule: its buttons match by label, so Button layout does nothing for it), and whether the system remaps one for this app (Settings' per-app controller customization,
+// GCPhysicalInputProfile.hasRemappedElements), which the game reads as remapped: one line on the page says so. Read again on a connect, a disconnect, a customization change and
+// a return to the foreground (the facts' follow, Launcher.swift)
+extension DeviceFacts {
+    @MainActor mutating func readControllers() {
+        let pads = GCController.controllers()
+        controller = !pads.isEmpty
+        nintendo = !pads.isEmpty && pads.allSatisfy { c in let k = c.productCategory; return k == "Switch Pro Controller" || k.contains("Joy-Con") }
+        customized = pads.contains { $0.physicalInputProfile.hasRemappedElements }
+    }
+}
+
+// MARK: - The stick tester
+
+// A small stick tester on the Controls page (remap-design §4, the console feel): a ring with the controller's left stick as a dot, through the Stick dead zone as the game gets it
+// (the inner ring; the round zone and rescale of pad_map.h pad_map_stick), so a drifting stick is seen resting at the centre, and the raw position as a faint dot. Drawn only while a
+// controller is connected and the page shows: a 30 Hz timeline that stops with the view, no timer or thread of its own. Decorative: VoiceOver skips it
+struct StickTester: View {
+    let dead: Double
+    var ring = GateColor.hairline, dot = GateColor.line, faint = GateColor.muted, text = GateColor.text   // the in-game menu's page passes its MenuColor set (GameMenuPanel.swift)
+    var body: some View {
+        HStack(spacing: 12) {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
+                let raw = Self.stick(), out = Self.through(raw, dead)
+                Canvas { ctx, sz in
+                    let r = Swift.min(sz.width, sz.height) / 2 - 2, c = CGPoint(x: sz.width / 2, y: sz.height / 2)
+                    func circle(_ radius: CGFloat, at p: CGPoint) -> Path { Path(ellipseIn: CGRect(x: p.x - radius, y: p.y - radius, width: 2 * radius, height: 2 * radius)) }
+                    func at(_ v: CGPoint) -> CGPoint { CGPoint(x: c.x + v.x * r, y: c.y - v.y * r) }
+                    ctx.stroke(circle(r, at: c), with: .color(ring), lineWidth: 1.5)
+                    if dead > 0 { ctx.fill(circle(r * dead, at: c), with: .color(ring.opacity(0.6))) }
+                    ctx.fill(circle(3, at: at(raw)), with: .color(faint.opacity(0.5)))
+                    ctx.fill(circle(5, at: at(out)), with: .color(dot))
+                }
+            }
+            .frame(width: 56, height: 56)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Left stick").nxFont(.subheadline).foregroundStyle(text)
+                Text(dead > 0 ? "Inside the dead zone the stick reads as centred." : "Move the stick to see what the game gets.").nxFont(.caption2).foregroundStyle(faint).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .accessibilityHidden(true)
+    }
+    // The first connected controller's left stick (x right, y up, -1 to 1); the centre with none
+    @MainActor static func stick() -> CGPoint {
+        guard let s = (GCController.current ?? GCController.controllers().first)?.extendedGamepad?.leftThumbstick else { return .zero }
+        return CGPoint(x: CGFloat(s.xAxis.value), y: CGFloat(s.yAxis.value))
+    }
+    // pad_map.h pad_map_stick: a round zone, the travel past it scaled back to start at 0, each axis clamped
+    static func through(_ p: CGPoint, _ d: Double) -> CGPoint {
+        let r = (p.x * p.x + p.y * p.y).squareRoot()
+        guard d > 0 else { return p }
+        guard r > d else { return .zero }
+        let k = (r - d) / (1 - d) / r
+        return CGPoint(x: Swift.min(Swift.max(p.x * k, -1), 1), y: Swift.min(Swift.max(p.y * k, -1), 1))
+    }
+}
 
 // MARK: - Row controls
 

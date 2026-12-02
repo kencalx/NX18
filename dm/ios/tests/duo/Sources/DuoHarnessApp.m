@@ -115,6 +115,43 @@ static void duo_pad_script(void) {
 @interface DuoHarnessAppDelegate : UIResponder <UIApplicationDelegate>
 @end
 
+// DUO_TV_SHOTS=<folder>: a stand-in TV for the Gate's TV copy (Launcher.swift LauncherTV), where the Simulator offers no external display scene: a 1920 x 1080 point window
+// behind the harness's own, handed to the Gate as a TV's root would be (dm_tv_gate_screen), drawn to <folder>/tv-<seconds>.png at each of DUO_TV_TIMES (seconds after the
+// start, default 4,8,12), for screenshots beside the phone's (simctl io screenshot) while DUO_PAD_SCRIPT moves the focus
+void dm_tv_gate_screen(void *root);
+static UIWindow *duo_tv_window;
+static void duo_tv_preview(UIWindowScene *scene) {
+    NSString *dir = NSProcessInfo.processInfo.environment[@"DUO_TV_SHOTS"];
+    if (!dir.length) return;
+    NSString *times = NSProcessInfo.processInfo.environment[@"DUO_TV_TIMES"] ?: @"4,8,12";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC * 1.5)), dispatch_get_main_queue(), ^{
+        duo_tv_window = [[UIWindow alloc] initWithWindowScene:scene];
+        duo_tv_window.frame = CGRectMake(0, 0, 1920, 1080);
+        duo_tv_window.windowLevel = UIWindowLevelNormal - 1;   // behind the phone's window: the phone stays as it is
+        UIViewController *tv = [UIViewController new];
+        tv.view.backgroundColor = UIColor.blackColor;
+        duo_tv_window.rootViewController = tv;
+        duo_tv_window.hidden = NO;
+        NSLog(@"duo: stand-in TV connected (1920x1080 points)");
+        dm_tv_gate_screen((__bridge void *)tv);
+    });
+    for (NSString *t in [times componentsSeparatedByString:@","]) {
+        double at = t.doubleValue;
+        if (at <= 0) continue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC * at)), dispatch_get_main_queue(), ^{
+            UIView *v = duo_tv_window.rootViewController.view;
+            if (!v) return;
+            UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat]; f.scale = 1; f.opaque = YES;
+            UIImage *img = [[[UIGraphicsImageRenderer alloc] initWithSize:v.bounds.size format:f] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+                [v drawViewHierarchyInRect:v.bounds afterScreenUpdates:YES];
+            }];
+            NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"tv-%g.png", at]];
+            [UIImagePNGRepresentation(img) writeToFile:path atomically:YES];
+            NSLog(@"duo: stand-in TV drawn to %@", path);
+        });
+    }
+}
+
 @interface DuoHarnessSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) UILabel *diagnosticsLabel;
@@ -142,7 +179,7 @@ static void duo_pad_script(void) {
     configurationForConnectingSceneSession:(UISceneSession *)session
     options:(UISceneConnectionOptions *)options {
     (void)application; (void)options;
-    return [[UISceneConfiguration alloc] initWithName:@"Default" sessionRole:session.role];
+    return [[UISceneConfiguration alloc] initWithName:[session.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive] ? @"TV" : @"Default" sessionRole:session.role];   // a TV: front_ios.m DmTVSceneDelegate, as main.m
 }
 @end
 
@@ -159,6 +196,7 @@ static void duo_pad_script(void) {
     duo_backdrop(root, 0);
     duo_pad_kind();
     duo_pad_script();
+    duo_tv_preview((UIWindowScene *)scene);
     double menuAt = NSProcessInfo.processInfo.environment[@"DUO_MENU_OPEN"].doubleValue;   // docs/settings.md, In-game menu: open it after that many seconds, for a screenshot
     if (menuAt > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC * menuAt)), dispatch_get_main_queue(), ^{ NSLog(@"duo: in-game menu open"); dm_gamepad_menu_open(); });
 

@@ -50,7 +50,7 @@ int main(void) { @autoreleasepool {
     CHECK("an empty submission completes", mtl_wait(mtl_sub_commit(), 2000000000ull));
     CHECK("encoding runs on its own thread", rec_on() && g_rb_started);
 
-    tex_t t = new_tex(93001);
+    tex_t t = new_tex(93001); mtl_tex_init(&t);   // live, as a window texture the game initialized: present_enqueue takes only a made host texture for a finalized one
     hold_encoder();
     uint64_t v0 = g_pup_v;
     uint64_t tk = mtl_present(&t, 1. / 60, NULL, NULL);
@@ -67,7 +67,7 @@ int main(void) { @autoreleasepool {
 
     // A texture made inside a submission: its fill's batch is flushed ahead of the submission's command buffer and on the queue once the commit drains the encode thread
     // (g_up_seq_drained). The next present has nothing to wait for and notes nothing
-    tex_t u = new_tex(93002);
+    tex_t u = new_tex(93002); mtl_tex_init(&u);
     mtl_sub_begin();
     unsigned seq0 = g_up_seq; tex_mtl(&u);
     SETUP("the texture made inside the submission opened an upload batch", g_up_seq != seq0 && g_up_cb != nil);
@@ -82,7 +82,7 @@ int main(void) { @autoreleasepool {
     g_link_trim = 1;
     pthread_mutex_lock(&g_pq_mu); g_dm_present_link = 1; g_link_started = 1; g_link_owns_layer = 1; pthread_mutex_unlock(&g_pq_mu);
     g_delegate = [NvMetalDisplayLinkDelegate new];
-    tex_t w = new_tex(93003);
+    tex_t w = new_tex(93003); mtl_tex_init(&w);
     hold_encoder();
     v0 = g_pup_v;
     uint64_t t1 = mtl_present(&w, 1. / 60, NULL, NULL), t2 = mtl_present(&t, 1. / 60, NULL, NULL);

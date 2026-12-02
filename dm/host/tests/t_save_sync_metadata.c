@@ -7,6 +7,8 @@
 // second mount gets the first's answer. Older backups are pruned only when a pull completes, and nothing is sent after the host while a journal is pending.
 // The metadata file's format both ways: what an older build reads of a file this one writes (its reader, copied below), and what this one reads of an older build's
 // file (no cloud line). The save size records (upstream 60f0fe506) through the pull, its journal and the recovery (size_record_cases).
+// The sender's snapshot (upstream faa911ca6): a clone that fails at its second, third or fourth part leaves nothing of the snapshot, and send_save then leaves the cloud's
+// file, the base and <save>.sync-tmp as they were (snapshot_failure_cases).
 #include <errno.h>
 #include <setjmp.h>
 #include <fcntl.h>
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/clonefile.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -120,6 +123,11 @@ static ssize_t test_getxattr(const char *path, const char *name, void *value, si
     if (fail_xattr_suffix && ends(path, fail_xattr_suffix)) { errno = fail_xattr_errno; return -1; }
     return getxattr(path, name, value, size, position, options);
 }
+static const char *fail_clone_suffix;   // the next clonefile to a path ending so fails with ENOSPC (a full disk)
+static int test_clonefile(const char *src, const char *dst, uint32_t flags) {
+    if (fail_clone_suffix && ends(dst, fail_clone_suffix)) { fail_clone_suffix = NULL; errno = ENOSPC; return -1; }
+    return clonefile(src, dst, flags);
+}
 static int test_unlink(const char *path) {
     unlinks++;
     int r = unlink(path);
@@ -133,6 +141,7 @@ static int test_unlink(const char *path) {
 #define unlink test_unlink
 #define renamex_np test_renamex_np
 #define getxattr test_getxattr
+#define clonefile test_clonefile
 #include "../save_sync.c"
 #undef fopen
 #undef fprintf
@@ -141,6 +150,7 @@ static int test_unlink(const char *path) {
 #undef unlink
 #undef renamex_np
 #undef getxattr
+#undef clonefile
 
 static int checks, failures;
 #define CHECK(c, label) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL: %s (%s)\n", name, label); } } while (0)
@@ -770,6 +780,49 @@ static void read_error_cases(const char *folder) {
     free(mut); free(valid);
     rm_tree(root);
 }
+// The sender's snapshot (dm_fs_snapshot_committed's default, as the Mac launcher's send after the host has it): the account save, the device save and both size records.
+// A clone that fails at the second, third or fourth part leaves none of the parts before it; send_save then sends nothing and leaves the cloud's file, the base and
+// <save>.sync-tmp as they were, and sends once the fault is gone (upstream faa911ca6)
+static void snapshot_failure_cases(const char *folder) {
+    const char *name = "snapshot clone failure", *TID = "0100000000010000";
+    char root[PATH_MAX], local[PATH_MAX], dev[PATH_MAX], cloud_dir[PATH_MAX], cf[PATH_MAX], p[PATH_MAX], snap_dir[PATH_MAX], snap[PATH_MAX];
+    sync_state st; ss_meta m1, now; int stored = 0;
+    snprintf(root, sizeof root, "%s/snap-fail", folder); snprintf(local, sizeof local, "%s/local/save", root); snprintf(dev, sizeof dev, "%s_device", local);
+    snprintf(cloud_dir, sizeof cloud_dir, "%s/cloud", root); snprintf(cf, sizeof cf, "%s/%s/save.dmsync", cloud_dir, TID);
+    snprintf(snap_dir, sizeof snap_dir, "%s/direct", root); snprintf(snap, sizeof snap, "%s/s", snap_dir);
+    mkdirs(local); mkdirs(dev); snprintf(p, sizeof p, "%s/%s", cloud_dir, TID); mkdirs(p); mkdirs(snap_dir);
+    snprintf(p, sizeof p, "%s/progress.dat", local); put(p, "v1-acc");
+    snprintf(p, sizeof p, "%s/dev.dat", dev); put(p, "v1-dev");
+    snprintf(p, sizeof p, "%s.size", local); put(p, "67108864 2097152\n");
+    snprintf(p, sizeof p, "%s_device.size", local); put(p, "33554432 2097152\n");
+    CHECK(send_save(local, TID, cf, NULL, &stored, NULL) == 1 && stored, "v1, all four parts, is sent");
+    CHECK(ss_read(cf, NULL, &m1) == SS_READ_OK && m1.files == 2, "the cloud holds v1");
+    read_base(local, &st);
+    CHECK(!strcmp(st.base, m1.hash), "the base is v1");
+    snprintf(p, sizeof p, "%s/progress.dat", local); put(p, "v2-acc");
+    snprintf(p, sizeof p, "%s/dev.dat", dev); put(p, "v2-dev");
+    snprintf(p, sizeof p, "%s.size", local); put(p, "83886080 4194304\n");
+    snprintf(p, sizeof p, "%s_device.size", local); put(p, "50331648 4194304\n");
+    const char *parts[3] = {"/s_device", "/s.size", "/s_device.size"};
+    for (int i = 0; i < 3; i++) {
+        fail_clone_suffix = parts[i]; errno = 0;
+        CHECK(dm_fs_snapshot_committed(local, snap) == -1 && errno == ENOSPC, "a failed clone fails the snapshot with its errno");
+        char c[4][PATH_MAX];
+        snprintf(c[0], sizeof c[0], "%s", snap); snprintf(c[1], sizeof c[1], "%s_device", snap); snprintf(c[2], sizeof c[2], "%s.size", snap); snprintf(c[3], sizeof c[3], "%s_device.size", snap);
+        CHECK(access(c[0], F_OK) && access(c[1], F_OK) && access(c[2], F_OK) && access(c[3], F_OK), "nothing of the snapshot is left");
+        fail_clone_suffix = parts[i]; stored = 0;
+        CHECK(send_save(local, TID, cf, NULL, &stored, NULL) == 0 && !stored, "send_save sends nothing");
+        CHECK(ss_read(cf, NULL, &now) == SS_READ_OK && !strcmp(now.hash, m1.hash), "the cloud still holds v1");
+        read_base(local, &st);
+        CHECK(!strcmp(st.base, m1.hash), "the base is still v1");
+        snprintf(p, sizeof p, "%s.sync-tmp", local);
+        CHECK(access(p, F_OK) != 0, "<save>.sync-tmp is gone");
+    }
+    fail_clone_suffix = NULL;
+    CHECK(send_save(local, TID, cf, NULL, &stored, NULL) == 1 && stored, "with no fault, v2 is sent");
+    CHECK(ss_read(cf, NULL, &now) == SS_READ_OK && strcmp(now.hash, m1.hash) && now.files == 2, "the cloud holds v2");
+    rm_tree(root);
+}
 int main(void) {
     char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX];
     if (!mkdtemp(folder)) return 1;
@@ -808,6 +861,7 @@ int main(void) {
     xattr_failure_cases(folder);
     size_record_cases(folder);
     read_error_cases(folder);
+    snapshot_failure_cases(folder);
     rmdir(folder);
     printf("save-sync metadata: %d checks, %d failed\n", checks, failures);
     return failures != 0;

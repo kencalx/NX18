@@ -136,7 +136,7 @@ $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(
 	@mkdir -p $(dir $@)
 	clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
 $(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(PGO_STAMP) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(HOST_FRAMEWORKS) $(MENU_LIBS)
+	clang $(HOST_CFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(HOST_FRAMEWORKS) $(MENU_LIBS)
 	dsymutil $@
 ifneq ($(strip $(GAME)),)
 -include $(HOST_OBJ:.o=.d)

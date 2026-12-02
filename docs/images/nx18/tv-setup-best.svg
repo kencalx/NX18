@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" font-family="-apple-system, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif">
+  <title>Best big screen setup: the iPhone or iPad, on a clip-on cooler, connects by one USB-C cable to the dock's computer (IN) port. The dock sends HDMI to the TV, powers the cooler from a USB port, takes a wired controller on another USB port (or use Bluetooth), and is powered by its own adapter, which also charges the phone.</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#16171b"/><stop offset="1" stop-color="#0d0e11"/></linearGradient>
+    <radialGradient id="glow" cx="0.78" cy="0.12" r="0.6"><stop offset="0" stop-color="#00C8F5" stop-opacity="0.13"/><stop offset="1" stop-color="#00C8F5" stop-opacity="0"/></radialGradient>
+    <linearGradient id="scr" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b3640"/><stop offset="0.55" stop-color="#24262c"/><stop offset="1" stop-color="#3b2622"/></linearGradient>
+  </defs>
+  <rect width="960" height="520" rx="24" fill="url(#bg)"/>
+  <rect x="0.5" y="0.5" width="959" height="519" rx="23.5" fill="none" stroke="#ffffff" stroke-opacity="0.09"/>
+  <text x="40" y="54" fill="#f1f1f4" font-size="24" font-weight="700" letter-spacing="-0.4">Best big screen setup</text>
+  <text x="40" y="80" fill="#a3a3ad" font-size="14">One cable to the phone. The dock does the rest.</text>
+
+  <!-- cables, drawn first so devices sit on top -->
+  <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M252 182 H420 V312" stroke="#00C8F5"/>                 <!-- 1 phone to IN -->
+    <path d="M560 312 V292 H700 V272" stroke="#9CD1E2"/>            <!-- 2 HDMI to TV -->
+    <path d="M170 250 V290 H360 V312" stroke="#9CD1E2"/>            <!-- 3 USB to cooler -->
+    <path d="M214 438 H490 V384" stroke="#9CD1E2" stroke-dasharray="7 6"/> <!-- 4 controller -->
+    <path d="M612 352 H640 V470 H858" stroke="#FF6B5A"/>            <!-- 5 power -->
+  </g>
+
+  <!-- phone on a cooler -->
+  <text x="170" y="128" fill="#f1f1f4" font-size="14" font-weight="600" text-anchor="middle">iPhone or iPad</text>
+  <rect x="88" y="146" width="164" height="74" rx="16" fill="#26272c" stroke="#ffffff" stroke-opacity="0.2"/>
+  <rect x="96" y="154" width="148" height="58" rx="10" fill="url(#scr)"/>
+  <rect x="248" y="176" width="8" height="12" rx="2" fill="#00C8F5"/>
+  <rect x="134" y="222" width="72" height="28" rx="12" fill="#1f2025" stroke="#9CD1E2" stroke-opacity="0.6"/>
+  <g stroke="#9CD1E2" stroke-opacity="0.55" stroke-width="1.5"><path d="M146 232 h48"/><path d="M152 240 h36"/></g>
+  <text x="40" y="276" fill="#a3a3ad" font-size="12">clip-on cooler</text>
+
+  <!-- dock -->
+  <rect x="330" y="312" width="282" height="72" rx="12" fill="#1f2025" stroke="#ffffff" stroke-opacity="0.16"/>
+  <rect x="330" y="380" width="282" height="4" rx="2" fill="#FF6B5A" opacity="0.6"/>
+  <text x="471" y="362" fill="#f1f1f4" font-size="14" font-weight="600" text-anchor="middle">Thunderbolt or USB-C dock</text>
+  <g font-size="10" fill="#a3a3ad" text-anchor="middle" font-weight="600">
+    <rect x="347" y="306" width="26" height="10" rx="3" fill="#2d2e34" stroke="#9CD1E2"/>
+    <rect x="404" y="306" width="32" height="10" rx="3" fill="#2d2e34" stroke="#00C8F5"/>
+    <rect x="542" y="306" width="36" height="10" rx="3" fill="#2d2e34" stroke="#9CD1E2"/>
+    <rect x="477" y="380" width="26" height="9" rx="3" fill="#2d2e34" stroke="#9CD1E2"/>
+    <rect x="606" y="342" width="10" height="20" rx="3" fill="#2d2e34" stroke="#FF6B5A"/>
+    <text x="360" y="331">USB</text><text x="420" y="331">IN</text><text x="560" y="331">HDMI</text>
+  </g>
+
+  <!-- TV -->
+  <rect x="640" y="112" width="282" height="160" rx="10" fill="#0b0c0f" stroke="#ffffff" stroke-opacity="0.16"/>
+  <rect x="651" y="123" width="260" height="138" rx="4" fill="url(#scr)"/>
+  <text x="781" y="198" fill="#d6d6dc" font-size="14" font-weight="600" text-anchor="middle">16:9, up to 1080p</text>
+  <text x="781" y="100" fill="#f1f1f4" font-size="14" font-weight="600" text-anchor="middle">TV or monitor</text>
+
+  <!-- controller -->
+  <path d="M92 420c0-13 11-22 28-22h66c17 0 28 9 28 22l6 26c2 10-6 17-15 15l-16-4-10-10h-52l-10 10-16 4c-9 2-17-5-15-15z" fill="#1f2025" stroke="#ffffff" stroke-opacity="0.2"/>
+  <circle cx="134" cy="426" r="8" fill="#2d2e34" stroke="#9CD1E2" stroke-opacity="0.6"/><circle cx="172" cy="426" r="8" fill="#2d2e34" stroke="#9CD1E2" stroke-opacity="0.6"/>
+  <text x="153" y="492" fill="#f1f1f4" font-size="14" font-weight="600" text-anchor="middle">Controller</text>
+
+  <!-- outlet -->
+  <rect x="858" y="444" width="44" height="52" rx="8" fill="#1f2025" stroke="#ffffff" stroke-opacity="0.2"/>
+  <rect x="872" y="458" width="4" height="12" rx="1" fill="#6d6d77"/><rect x="884" y="458" width="4" height="12" rx="1" fill="#6d6d77"/>
+
+  <!-- step numbers on the cables -->
+  <g font-size="12" font-weight="700" text-anchor="middle" fill="#0d0e11">
+    <circle cx="336" cy="182" r="11" fill="#00C8F5"/><text x="336" y="186">1</text>
+    <circle cx="630" cy="292" r="11" fill="#9CD1E2"/><text x="630" y="296">2</text>
+    <circle cx="265" cy="290" r="11" fill="#9CD1E2"/><text x="265" y="294">3</text>
+    <circle cx="352" cy="438" r="11" fill="#9CD1E2"/><text x="352" y="442">4</text>
+    <circle cx="750" cy="470" r="11" fill="#FF6B5A"/><text x="750" y="474">5</text>
+  </g>
+
+  <!-- key -->
+  <g font-size="12" fill="#c9c9cf">
+    <text x="656" y="316"><tspan fill="#00C8F5" font-weight="700">1</tspan>  USB-C: phone to the dock’s computer (IN) port</text>
+    <text x="656" y="338"><tspan fill="#9CD1E2" font-weight="700">2</tspan>  HDMI: dock to the TV</text>
+    <text x="656" y="360"><tspan fill="#9CD1E2" font-weight="700">3</tspan>  USB: powers the cooler</text>
+    <text x="656" y="382"><tspan fill="#9CD1E2" font-weight="700">4</tspan>  Controller: USB to the dock, or Bluetooth</text>
+    <text x="656" y="404"><tspan fill="#FF6B5A" font-weight="700">5</tspan>  Power: the dock’s adapter, which also</text>
+    <text x="671" y="420">charges the phone</text>
+  </g>
+</svg>

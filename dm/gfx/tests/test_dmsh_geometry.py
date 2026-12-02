@@ -1,5 +1,4 @@
 """Synthetic geometry lowering, compiler and optional native GPU regressions."""
-import ast
 import json
 import os
 from pathlib import Path
@@ -562,8 +561,15 @@ vertex main0_out main0(uint v [[vertex_id]], uint i [[instance_id]])
                     if sdk == 'macosx':
                         subprocess.run(['xcrun', '-sdk', sdk, 'metallib', str(air), '-o', str(path.with_suffix('.metallib'))], check=True, capture_output=True)
             if os.environ.get('DMSH_TEST_GPU') == '1':
+                # The native replay test: the one DM_TEST_GEOMETRY_PRIMITIVE_ID names (a wrong path fails below), else the one built beside this file; with neither, the GPU
+                # half is skipped and says what builds it (it was a failure, though only a build step was missing; the translation and the Metal compiles above have run)
                 binary = os.environ.get('DM_TEST_GEOMETRY_PRIMITIVE_ID')
-                self.assertTrue(binary, 'set DM_TEST_GEOMETRY_PRIMITIVE_ID to the native replay test')
+                if not binary:
+                    built = Path(__file__).resolve().parent / 't_geometry_primitive_id'
+                    if not (built.is_file() and os.access(built, os.X_OK)):
+                        self.skipTest('the GPU replay needs the native t_geometry_primitive_id: make -C dm/gfx/tests GAME=<id> t_geometry_primitive_id '
+                                      '(or set DM_TEST_GEOMETRY_PRIMITIVE_ID to it)')
+                    binary = str(built)
                 result = subprocess.run([binary, directory], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 print(result.stdout.strip())

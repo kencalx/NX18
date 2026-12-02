@@ -2,6 +2,7 @@
 #import "DuoHarnessRuntime.h"
 #include "dm.h"
 #include "dm_input.h"
+#include "pad_map.h"
 #include "haptics_apple.h"
 #include "pad_switch2_apple.h"
 #include "hle.h"
@@ -87,6 +88,17 @@ void dm_motion_set(int player, const float acceleration[3], const float rotation
 void dm_motion_set_switch(int player, const float acceleration[3], const float rotation[3]) {
     (void)player; (void)acceleration; (void)rotation;
 }
+
+// The player's controller map (hle_hid.c, pad_map.h): the identity, so the harness's players get each pad as before; the in-game menu's Controller rows replace it as on a device
+static pad_map g_duo_pad_map = {0, 0, 100};   // PAD_MAP_IDENTITY
+pad_map dm_pad_map(void) { return g_duo_pad_map; }
+void dm_pad_map_set(pad_map m) { g_duo_pad_map = m; }
+void dm_pad_map_reload(int (*copy)(const char *name, char *out, size_t cap)) {
+    char v[6][32];
+    for (int i = 0; i < 6; i++) if (!copy(pad_map_envs[i], v[i], sizeof v[i])) v[i][0] = 0;
+    g_duo_pad_map = pad_map_parse(v[0], v[1], v[2], v[3], v[4], v[5], NULL);
+}
+int dm_pad_map_motion_started_off(void) { return 0; }
 
 int dm_six_axis_wanted(void) { return 0; }   // the harness runs no game: the phone's motion sensors stay off (DmGamepad.m, motion on demand)
 void dm_six_axis_hook(void (*cb)(void)) { (void)cb; }
@@ -206,6 +218,8 @@ int dm_audio_io_ms(void) { return 0; }   // DM_AUDIO_IO_MS unset (audio_io.h)
 void dm_audio_io_granted(double seconds) { (void)seconds; }
 uint32_t dm_audio_io_frames(void) { return 0; }
 void dm_focus_set(int state) { (void)state; }
+void dm_applet_enter(const char *name) { (void)name; }   // hle_oe.c: the touch layout editor takes the game's focus as a library applet would (DmGamepad.m dm_gamepad_edit_begin)
+void dm_applet_leave(void) {}
 static int g_front_menu;   // hle_oe.c's front-end menu state, as DmGamepad.m last reported it (dm_front_menu_set: its log line and the long-frame tag)
 void dm_front_menu_set(int open, const char *where) { (void)where; g_front_menu = open != 0; }
 int duo_harness_front_menu(void) { return g_front_menu; }

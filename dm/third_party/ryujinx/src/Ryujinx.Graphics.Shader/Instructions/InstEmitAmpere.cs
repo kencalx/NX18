@@ -115,13 +115,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // Modifiers nvdisasm 13.5 (-b SM86) reads in these fields, checked by flipping each bit of a game word, which the emitters do not read and which no game has
         // (none of the eight built Switch 2 games' 8,805,508 distinct instruction words): an instruction with one is refused (InstEmit.AUnreadModifier), not translated
-        // without it. Alu: the 9-bit opcode of an ALU operation in any form (one not registered by its whole opcode); expected: the field's value in every game word
+        // without it. HFMA2.MMA .FMZ, F2I without .NTZ and HMMA's source negations came from the 2026-12-01 nv_isa_solver check (NX18-X2.0/isa-check-2026-12-01.md: every
+        // modifier field the solver found, flipped and translated; none in the built Switch 2 games). Alu: the 9-bit opcode of an ALU operation in any form (one not registered by its whole opcode); expected: the field's value in every game word
         private static readonly (int Opcode, bool Alu, int Lo, int Hi, int Expected, string Name)[] _unread =
         {
             (AmpereOpcodes.Exit, false, 84, 87, 0, "EXIT .KEEPREFCOUNT / .PREEMPTED / .NO_ATEXIT"),
             (0x002, true, 72, 76, 0xf, "MOV's lane mask"),
             (0x009, true, 81, 83, 0, "FMNMX .NAN / .XORSIGN"),
             (0x031, true, 76, 77, 0, "HFMA2 .FMZ"),
+            (0x035, true, 76, 77, 0, "HFMA2.MMA .FMZ"),
+            (0x105, true, 77, 78, 1, "F2I without .NTZ"),
+            (0x23c, false, 63, 64, 0, "HMMA -B"),
+            (0x23c, false, 72, 73, 0, "HMMA -A"),
             (0x032, true, 76, 77, 0, "HMUL2 .FMZ"),
             (0x03e, true, 77, 78, 0, "F2FP .SATFINITE"),
             (0x03e, true, 81, 82, 0, "F2FP .RS"),

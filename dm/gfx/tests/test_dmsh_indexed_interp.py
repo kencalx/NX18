@@ -217,14 +217,13 @@ vertex vs_out test_vs(uint vid [[vertex_id]]) {
 }
 '''
 
-GPU_RUNNER = r'''#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+GPU_RUNNER = r'''#include "t_mtl4.h"   // Metal 4 command buffers and pipelines (NX 18 has no classic queue)
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-static int render_once(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRenderPipelineState> pso,
+static int render_once(id<MTLDevice> dev, id<MTLRenderPipelineState> pso,
                        id<MTLFunction> fs, uint32_t idx_byte_offset, float out_rgba[4]) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                                                                   width:16 height:16 mipmapped:NO];
@@ -246,16 +245,14 @@ static int render_once(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRenderPip
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
     rpd.colorAttachments[0].clearColor = MTLClearColorMake(-1, -1, -1, -1);
 
-    id<MTLCommandBuffer> cmd = [q commandBuffer];
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+    T4 *cmd = t4_begin();
+    id<MTL4RenderCommandEncoder> enc = t4_pass(cmd, rpd);
     [enc setRenderPipelineState:pso];
-    [enc setFragmentBuffer:args offset:0 atIndex:0];
-    [enc useResource:cb usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    t4_buf(cmd, enc, T4_FS, args, 0, 0);
+    t4_use(cmd, cb);
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    if (cmd.error) { fprintf(stderr, "cmd error: %s\n", cmd.error.description.UTF8String); return 1; }
+    t4_end(cmd, enc);
+    if (t4_wait(cmd) != MTLCommandBufferStatusCompleted) return 1;   // t_mtl4.h has written the error
 
     float pixels[16 * 16 * 4];
     [tex getBytes:pixels bytesPerRow:16 * 16 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
@@ -265,26 +262,25 @@ static int render_once(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRenderPip
 }
 
 int main(int argc, const char **argv) { @autoreleasepool {
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) return 77;
+    if (!MTLCreateSystemDefaultDevice()) return 77;
+    id<MTLDevice> dev = t4_dev();   // status 2 without a Metal 4 device
     NSError *err = nil;
     id<MTLLibrary> vlib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&err];
     id<MTLLibrary> flib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[2])] error:&err];
-    id<MTLFunction> vs = [vlib newFunctionWithName:@"test_vs"];
-    id<MTLFunction> fs = [flib newFunctionWithName:@"main0"];
+    id<MTLFunction> vs = t4_fn(vlib, @"test_vs");
+    id<MTLFunction> fs = t4_fn(flib, @"main0");
     if (!vs || !fs) { fprintf(stderr, "missing functions: %s\n", err.description.UTF8String); return 1; }
 
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = vs;
     desc.fragmentFunction = fs;
     desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
-    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+    id<MTLRenderPipelineState> pso = t4_rps(desc, &err);
     if (!pso) { fprintf(stderr, "pso: %s\n", err.description.UTF8String); return 1; }
 
-    id<MTLCommandQueue> q = [dev newCommandQueue];
     float p0[4], p1[4];
-    if (render_once(dev, q, pso, fs, 0x80u, p0)) return 1;
-    if (render_once(dev, q, pso, fs, 0xa0u, p1)) return 1;
+    if (render_once(dev, pso, fs, 0x80u, p0)) return 1;
+    if (render_once(dev, pso, fs, 0xa0u, p1)) return 1;
 
     uint32_t flat_bits = 0;
     memcpy(&flat_bits, &p0[1], sizeof(flat_bits));
@@ -422,7 +418,7 @@ class IndexedFragmentInterpolation(unittest.TestCase):
             runner_src = root / 'runner.m'
             runner_bin = root / 'runner'
             runner_src.write_text(GPU_RUNNER)
-            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Foundation', '-framework', 'Metal',
+            subprocess.run(['clang', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Foundation', '-framework', 'Metal',
                             str(runner_src), '-o', str(runner_bin)], check=True)
 
             for name, code, arch in (
@@ -442,6 +438,7 @@ class IndexedFragmentInterpolation(unittest.TestCase):
                     r = subprocess.run([str(runner_bin), str(vs_lib), str(fs_lib), '1' if arch else '0'], capture_output=True, text=True)
                     if r.returncode == 77:
                         self.skipTest('no Metal GPU available')
+                    if r.returncode == 2: self.skipTest(r.stdout.strip())   # no Metal 4 device (t_mtl4.h t4_dev)
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

@@ -9,6 +9,7 @@
 // it once, and a controller button held while the app opens shows the screen anyway, best effort; with cloud saves on, the screen shows for the cloud-save check that Play
 // runs, and the game starts by itself when the check has nothing to ask, as it does for the Game shortcut, only with the app in front: LauncherShortcuts.swift)
 // the rails and the mark keep the logo's colours. A game controller drives a focus ring over all of it (LauncherController.swift)
+import Combine
 import CoreHaptics
 import GameController
 import Metal
@@ -41,7 +42,7 @@ private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryK
     f.window = ratio(app?.effectiveGeometry.coordinateSpace.bounds.size)
     f.hz = app.map { $0.screen.maximumFramesPerSecond }
     f.haptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
-    f.controller = !GCController.controllers().isEmpty
+    f.readControllers()   // connected, Nintendo ones only, customized in Settings (LauncherPanel.swift)
     f.tv = scenes.contains { $0.session.role == .windowExternalDisplayNonInteractive }
 #if canImport(MetalFX)
     if metalDeviceMade, let dev = MTLCreateSystemDefaultDevice() { f.metalFX = MTLFXSpatialScalerDescriptor.supportsMetal4FX(dev) }   // Metal 4 itself: the device check (main.m) refused a GPU without it
@@ -87,7 +88,7 @@ private struct DocumentPicker: UIViewControllerRepresentable {
 
 
 
-private enum LauncherSheet: Identifiable { case guide, about, acknowledgements; var id: Self { self } }
+enum LauncherSheet: Identifiable { case guide, about, acknowledgements; var id: Self { self } }
 
 // The stacked layout's art side: as tall as its content needs at the width it gets (its ideal height), but at least least and at most most, its content then laid out at that
 // height (the Spacer above the name takes what is left). A fixed frame let a large text size or a short window push Play under the settings
@@ -115,43 +116,59 @@ struct LauncherView: View {
     let screen: Int   // this presentation's number (LauncherShortcuts.screen): a shortcut reaches only the current screen
     let checkAtStart: Bool             // shown for the cloud-save check of a start that skips the screen (Skip this screen next time, the Game shortcut): Play's check runs as it appears
     @State private var content: LauncherContent
-    @State private var mine: [GameDocument] = []   // the player's own guides and maps (GameDocuments.swift: sent by Beam, or in the NX 18 folder), listed as the screen appears: the guide's My files
+    // What both copies of the Gate draw (LauncherShared below): the phone's, which the player touches and the controller drives, and the TV's (LauncherTV), which only shows it
+    @ObservedObject private var shared: LauncherShared
+    let tv: Bool   // this is the TV's copy: display only, no tasks, sheets, dialogs or inputs of its own
     @State private var startTaken = false
-    @StateObject private var pad = LauncherGamepad()
-    @State private var focus: LauncherFocus? = .play
-    @State private var sheet: LauncherSheet?
-    @State private var cloudPicking = false
+    @State private var greeted = false     // the greeting beside the NX 18 mark has faded (a few seconds after the Gate shows)
     @State private var stacked = false      // the art above the settings (portrait, a narrow window): the preset chips are below Play then, not beside it (focusMap)
     @State private var guideAfter = false   // a Guide shortcut waiting for About or the folder picker to finish closing: UIKit presents nothing from a view controller that is still presenting, so the guide opens after
-    @State private var status = LauncherStatus()
     @State private var scroller = LauncherScroller()
     @State private var textHeight: CGFloat = 140   // the name, status line and buttons over the art: the height the scrim under them covers
-    @State private var checking = false            // Play is comparing this iPhone's save with the cloud's (start)
     @State private var check = 0                   // which Play the running check is for: one the player went on from without it is dropped
     @State private var autoCheck = 0               // the check that runs by itself for a skipped start (checkAtStart), 0 when none: the player asking for the screen stops it (stopAutoStart)
     @State private var held: HeldStart?            // a check's answer that came while the app was not active: the game starts when it is next in front (startHeld)
     @State private var report: SaveSyncReport?
-    @State private var asking: SaveSyncReport.Step?
-    @State private var pages: [GatePage] = []       // the Gate panel's page stack (LauncherPanel.swift): empty is the main page
-    @State private var confirming: GateAction?      // Reset all settings or Turn off cloud saves, waiting for the question's answer
-    @State private var cardOpen = false             // the NX 18 card over the hero (NX18Card.swift)
-    @State private var cardFocus: NX18CardItem = .picture   // the pad's focus inside the card (§20.1: it starts on the picture)
-    @StateObject private var profileFlow = NX18ProfileFlow()  // the card's Profile rows and their flows (NX18ProfileFlow.swift)
-    @State private var artFocus = ArtFocus.centre   // the part of the key art the art side shows (ArtFocus.swift): artwork.focus as the screen opens, the player's framing after Done
-    @State private var framing: ArtFocus?           // the framing mode (Adjust art on the NX 18 card, or a long press on the art): the framing being made, drawn live; nil when not framing
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var arrived = LauncherView.arrivedOnce   // the arrival fade has run (once per launch)
+    @State private var arrived: Bool   // the arrival fade has run (once per launch)
     @MainActor static var arrivedOnce = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass   // the NX 18 card's width and scrolling (cardLayer): the space the Gate has, not the device
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-    init(m: LauncherModel, dir: URL?, content: LauncherContent, artwork: LauncherArtwork, startWith: LauncherShortcut? = nil, checkAtStart: Bool = false, screen: Int = 0, play: @escaping () -> Void) {
+    init(m: LauncherModel, dir: URL?, content: LauncherContent, artwork: LauncherArtwork, startWith: LauncherShortcut? = nil, checkAtStart: Bool = false, screen: Int = 0,
+         shared: LauncherShared? = nil, tv: Bool = false, play: @escaping () -> Void) {
         self.m = m; self.dir = dir; self.artwork = artwork; self.startWith = startWith; self.checkAtStart = checkAtStart; self.screen = screen; self.play = play
-        _content = State(initialValue: content)
-        _artFocus = State(initialValue: artwork.focus)
+        _content = State(initialValue: content); contentAtStart = content
+        _shared = ObservedObject(wrappedValue: shared ?? LauncherShared(artFocus: artwork.focus))
+        self.tv = tv
+        _arrived = State(initialValue: tv ? false : LauncherView.arrivedOnce)   // the TV's copy fades in by itself as it appears (onAppear), not with the phone's arrival
     }
+
+    // The TV's copy of this Gate (LauncherTV): the same model and shared state, the content and art this screen opened with
+    func tvCopy() -> LauncherView {
+        LauncherView(m: m, dir: dir, content: contentAtStart, artwork: artwork, screen: screen, shared: shared, tv: true) {}
+    }
+    private let contentAtStart: LauncherContent
+    var sharedState: LauncherShared { shared }   // the Duo harness's check that both copies draw one state
+
+    // The shared state, read and written as the view's own: a touch or the controller on the phone changes it, and both copies draw the change
+    private var pad: LauncherGamepad { shared.pad }
+    private var profileFlow: NX18ProfileFlow { shared.profileFlow }
+    private var focus: LauncherFocus? { get { shared.focus } nonmutating set { shared.focus = newValue } }
+    private var sheet: LauncherSheet? { get { shared.sheet } nonmutating set { shared.sheet = newValue } }
+    private var cloudPicking: Bool { get { shared.cloudPicking } nonmutating set { shared.cloudPicking = newValue } }
+    private var mine: [GameDocument] { get { shared.mine } nonmutating set { shared.mine = newValue } }
+    private var status: LauncherStatus { get { shared.status } nonmutating set { shared.status = newValue } }
+    private var checking: Bool { get { shared.checking } nonmutating set { shared.checking = newValue } }
+    private var asking: SaveSyncReport.Step? { get { shared.asking } nonmutating set { shared.asking = newValue } }
+    private var pages: [GatePage] { get { shared.pages } nonmutating set { shared.pages = newValue } }
+    private var confirming: GateAction? { get { shared.confirming } nonmutating set { shared.confirming = newValue } }
+    private var cardOpen: Bool { get { shared.cardOpen } nonmutating set { shared.cardOpen = newValue } }
+    private var cardFocus: NX18CardItem { get { shared.cardFocus } nonmutating set { shared.cardFocus = newValue } }
+    private var artFocus: ArtFocus { get { shared.artFocus } nonmutating set { shared.artFocus = newValue } }
+    private var framing: ArtFocus? { get { shared.framing } nonmutating set { shared.framing = newValue } }
 
     private var name: String { (info("CFBundleDisplayName") as? String) ?? (info("CFBundleName") as? String) ?? "Game" }
     private var version: String? { (info("CFBundleShortVersionString") as? String).flatMap { $0.isEmpty ? nil : $0 } }
@@ -174,16 +191,20 @@ struct LauncherView: View {
     @State private var housingTrailing = false   // the camera housing is on the settings' side (iPhone landscape, top of the phone to the right)
     // From the window scene's orientation: landscape left has the home side on the left, so the top of the phone, and its camera housing, on the right
     private static func housingOnTrailing() -> Bool {
-        guard UIDevice.current.userInterfaceIdiom == .phone,
-              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }) ??
-                UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return true }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter { $0.session.role == .windowApplication }   // not a TV's scene
+        guard UIDevice.current.userInterfaceIdiom == .phone, let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return true }
         return scene.effectiveGeometry.interfaceOrientation != .landscapeRight
     }
     private var here: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }   // this device in the save questions ("This iPad's save"); the Mac says "Mac"
     private var launcherFromEnv: Bool { LauncherModel.launcherSetByEnv() }   // an env file's or the launch's DM_LAUNCHER, not main.m's for a program record
     private func ring(_ f: LauncherFocus) -> Bool { pad.connected && focus == f && sheet == nil && !cardOpen }   // the card's own focus only while it is open
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if tv { tvBody } else { phoneBody }
+    }
+
+    // The Gate as both copies draw it: the art side, the rails and the settings, the NX 18 card over them
+    private var drawn: some View {
         GeometryReader { g in
             // Side by side whenever the window is clearly landscape and at least 560 pt wide: an iPhone Duo's cover screen in landscape leaves about 590 pt beside its camera, and
             // stacked there (a 466 pt tall screen) the settings had about 200 pt of height under a 250 pt hero. Below about 760 pt the art takes 40 %
@@ -211,24 +232,58 @@ struct LauncherView: View {
                     }
                 }
             }
-            .onChange(of: g.size, initial: true) { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() }   // the window's shape: rotated, or resized under Stage Manager or Split View
+            .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() } }   // the window's shape: rotated, or resized under Stage Manager or Split View
             .onChange(of: wide, initial: true) { stacked = !wide }
         }
         .background(pageBackground.ignoresSafeArea())
         // The Gate's arrival (owner, 2026-11-17): once per launch it fades in from the launch screen while settling from 101.5 % to its size, 0.55 s, ease-out; under
         // Reduce Motion a plain 0.3 s fade. Nothing animates after it (the Gate's idle rules, gate-ui §22); a return to the Gate from a game shows it at once
         .opacity(arrived ? 1 : 0)
-        .scaleEffect(arrived || reduceMotion ? 1 : 1.015)
+        .scaleEffect(arrived || reduceMotion || tv ? 1 : 1.015)
+        // The look follows the NX 18 card's Appearance choice through the host's style (NX18Look.swift, DmHostingController.followAppearance); the art side holds itself dark
+        .overlay(alignment: .topLeading) { if cardOpen { cardLayer } }
+        .nxTextRoot()   // NX 18's UI font for every text below that names no style (NXFont.swift); the guide and About set it again on their own roots
+        .tint(GateColor.line)
+    }
+
+    // The TV's copy (LauncherTV): the same Gate, the same page, focus ring, card and framing, drawn at the TV's 16:9 (no touch reaches it: the TV's scene takes no input).
+    // It runs nothing of its own: the phone's copy reads the controller, follows the status line and the player's documents, and opens the sheets and questions. What only
+    // the phone shows over the Gate (the guide, About this game, a question, a folder picker, Edit layout's editor) is a calm line on the TV over the Gate, dimmed
+    private var tvBody: some View {
+        drawn
+            .overlay { if let away = phoneOnly { LauncherTVAway(what: away, device: here).transition(.opacity) } }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: phoneOnly)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)   // VoiceOver reads the phone's copy
+            .onAppear { if !arrived { withAnimation(.easeOut(duration: reduceMotion ? 0.2 : 0.4)) { arrived = true } } }   // a TV connected now, or the Gate shown with one: a plain fade
+            .onReceive(NotificationCenter.default.publisher(for: TouchLayoutEditor.shownChanged)) { _ in editing = TouchLayoutEditor.shown != nil }
+    }
+    @State private var editing = TouchLayoutEditor.shown != nil   // the TV's copy: Edit layout's editor is up on the phone
+    // What the phone shows over the Gate that the TV does not mirror, named for the TV's line; nil when the Gate itself is what the phone shows
+    private var phoneOnly: String? {
+        if editing { return "Edit layout" }
+        switch sheet {
+        case .guide?: return content.guide != nil ? "Game guide" : content.manual != nil ? "Manual" : "My files"
+        case .about?: return "About this game"
+        case .acknowledgements?: return "Acknowledgements"
+        case nil: break
+        }
+        let f = profileFlow
+        if f.photoPicking || f.crop != nil || f.nameEditing { return "Profile" }
+        if cloudPicking || f.folderPicking { return "Choosing a folder" }
+        if asking != nil || confirming != nil || f.question != nil { return "A question" }
+        return nil
+    }
+
+    private var phoneBody: some View {
+        drawn
         .onAppear {
             guard !arrived else { return }
             if Self.arrivedOnce { arrived = true; return }
             Self.arrivedOnce = true
             withAnimation(reduceMotion ? .easeOut(duration: 0.3) : .easeOut(duration: 0.55)) { arrived = true }
         }
-        // The look follows the NX 18 card's Appearance choice through the host's style (NX18Look.swift, DmHostingController.followAppearance); the art side holds itself dark
-        .overlay(alignment: .topLeading) { if cardOpen { cardLayer } }
-        .nxTextRoot()   // NX 18's UI font for every text below that names no style (NXFont.swift); the guide and About set it again on their own roots
-        .tint(GateColor.line)
+        .onDisappear { LauncherTV.phoneGone(screen) }   // taken away without Play (Play ends the TV's copy itself): the TV goes black again
         .task { mine = await Self.playerDocuments(manual: content.manual) }
         .fullScreenCover(isPresented: shown(.guide)) {
             LauncherGuideSheet(content: content, scroller: scroller, mine: mine, closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil,
@@ -269,6 +324,7 @@ struct LauncherView: View {
             // a sheet over the framing (a Guide or About shortcut): the pad goes to the sheet, so the framing ends as Cancel ends it, never left half made under it
             if sheet != nil, framing != nil { endFraming(save: false) }
         }
+        .onChange(of: cardOpen) { if !cardOpen { m.takeControlsDefault() } }   // the card's Profile switch or a folder connected there: the controls for all my games follow
         .onChange(of: cloudPicking) { pad.holdUntilReleased(); if cloudPicking { stopAutoStart("the cloud-save folder picker opened") } }
         .onChange(of: asking) { pad.holdUntilReleased() }        // the press that answered a save question is no press on the settings
         .onReceive(LauncherShortcuts.requests) { if screen == LauncherShortcuts.screen { shortcut($0) } }   // a home screen shortcut chosen while the screen is up, for this screen only
@@ -276,6 +332,7 @@ struct LauncherView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in startHeld() }   // came first in the iOS 27.3 Simulator, the application still inactive, and the application's then started it: this one is for an application that stays active (a TV's scene, not tried)
         .onAppear {
             NX18Profile.shared.lookAtFolder()   // the NX 18 folder's Profile at Gate open: a cheap look within 1 s (§20.5)
+            m.takeControlsDefault()             // and the controls for all my games it brought (remap-design §5)
             guard !startTaken else { return }
             if let s = startWith { startTaken = true; shortcut(s) }   // the one the app was opened with
             else if checkAtStart { startTaken = true; start(); autoCheck = check }   // a skipped start's cloud-save check: as if Play had been pressed, the game starting by itself when nothing is asked
@@ -333,15 +390,29 @@ struct LauncherView: View {
                           glyphs: pad.connected ? pad.glyphs : nil, reset: { framing = .centre }, cancel: { endFraming(save: false) }, done: { endFraming(save: true) })
                 .frame(maxWidth: 420)
           } else {
-            Button { openCard() } label: {
-                NX18Mark(height: 24)
-                    .background { if artwork.art != nil { NX18MarkShade(strong: reduceTransparency) } }   // over art only: the plain backdrop is dark already
-                    .frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle())   // a 44 pt target (G12)
+            HStack(alignment: .center, spacing: 12) {
+                Button { openCard() } label: {
+                    NX18Mark(height: 24)
+                        .background { if artwork.art != nil { NX18MarkShade(strong: reduceTransparency) } }   // over art only: the plain backdrop is dark already
+                        .frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle())   // a 44 pt target (G12)
+                }
+                .buttonStyle(NX18PressStyle())
+                .nx18Focus(ring(.mark), cornerRadius: 8)
+                .accessibilityLabel("NX 18").accessibilityHint("Opens the NX 18 card: the version and Appearance")
+                // the greeting beside the mark, then gone after a few seconds (the owner, 12-02): it says hello and leaves the art to the game
+                Text(LauncherGreeting.text(name: NX18Profile.shared.name, hour: Calendar.current.component(.hour, from: Date())))
+                    .nxFont(.subheadline, weight: .semibold).foregroundStyle(NX18Palette.onArt).lineLimit(1)
+                    .shadow(color: .black.opacity(0.35), radius: 6, y: 1)
+                    .opacity(greeted ? 0 : 1)
+                    .accessibilityHidden(greeted)
+                    .allowsHitTesting(false)
             }
-            .buttonStyle(NX18PressStyle())
-            .nx18Focus(ring(.mark), cornerRadius: 8)
-            .accessibilityLabel("NX 18").accessibilityHint("Opens the NX 18 card: the version and Appearance")
             .padding(.top, -10)
+            .task {   // once per Gate: 4 s, then a short fade (no movement, so Reduce Motion keeps it)
+                guard !greeted else { return }
+                try? await Task.sleep(for: .seconds(4))
+                withAnimation(.easeOut(duration: 0.6)) { greeted = true }
+            }
             if artwork.art == nil, height >= 300, let icon = artwork.icon {   // the sharp icon only where it leaves the name and buttons room (the blurred one stays behind)
                 Image(uiImage: icon).resizable().aspectRatio(1, contentMode: .fit)
                     .frame(width: iconSide, height: iconSide)
@@ -583,7 +654,7 @@ struct LauncherView: View {
             }
         }
         .transition(.opacity)
-        .nx18ProfileFlow(profileFlow)
+        .unlessTV(tv) { $0.nx18ProfileFlow(profileFlow) }   // its pickers and questions on the phone only
     }
     private var cardProfileRows: NX18CardProfile {
         let f = profileFlow, padOn = pad.connected
@@ -601,6 +672,7 @@ struct LauncherView: View {
         }
         o.append(.appearance)
         if artwork.art != nil { o.append(.art) }   // Adjust art, last: only with key art
+        if NX18Manual.url != nil { o.append(.manual) }   // the NX 18 Manual, last
         return o
     }
 
@@ -715,32 +787,34 @@ struct LauncherView: View {
 
     // The Gate's system menu (LauncherPanel.swift): the slab with its pages, beside the art (or under it, stacked)
     private func settings(blend: Edge) -> some View {
-        GatePanel(m: m, pages: $pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
+        GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
                   savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                  touched: { focus = $0 }, act: gateAct)
+                  account: tv ? AnyView(NX18ProfileBadge()) : AnyView(NX18ProfileBadge(open: openCard)), touched: { focus = $0 }, act: gateAct)
             .background { LauncherBackdrop(wash: artwork.wash, page: pageBackground, edge: background, blend: blend).ignoresSafeArea() }
             .accessibilityHidden(framing != nil)
             .overlay {   // the framing mode: the settings stay in place, dimmed, and take no touch until Done or Cancel
                 if framing != nil { Color.black.opacity(0.5).ignoresSafeArea().contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true).transition(.opacity) }
             }
-            .sheet(isPresented: $cloudPicking, onDismiss: guideAfterClosing) {
-                DocumentPicker(types: [.folder]) { url in
-                    cloudPicking = false
-                    if dm_store_cloud_saves(url) {
-                        fputs("launcher: cloud saves folder chosen\n", stderr)
-                        if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
-                    }
-                    else { fputs("launcher: cloud saves folder could not be remembered\n", stderr) }
-                    refreshCloud()
-                } onCancel: { cloudPicking = false }
-            }
-            .alert(confirming == .confirmReset ? "Reset all settings?" : "Turn off cloud saves?", isPresented: confirmShown) {
-                Button(confirming == .confirmReset ? "Reset" : "Turn Off", role: .destructive) { confirmYes() }
-                Button("Cancel", role: .cancel) { confirming = nil }
-            } message: {
-                let what = confirming == .confirmReset ? "Every setting goes back to the values this game was tested with. Gate at start and cloud saves stay as they are."
-                                                       : "This device keeps its own save. Your other devices keep theirs."
-                Text(verbatim: what + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) confirms, \(pad.glyphs.name(.b)) cancels." : ""))   // one string: Text's + is deprecated in iOS 26
+            .unlessTV(tv) { $0   // the folder picker and the questions: the phone's
+                .sheet(isPresented: $shared.cloudPicking, onDismiss: guideAfterClosing) {
+                    DocumentPicker(types: [.folder]) { url in
+                        cloudPicking = false
+                        if dm_store_cloud_saves(url) {
+                            fputs("launcher: cloud saves folder chosen\n", stderr)
+                            if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
+                        }
+                        else { fputs("launcher: cloud saves folder could not be remembered\n", stderr) }
+                        refreshCloud()
+                    } onCancel: { cloudPicking = false }
+                }
+                .alert(confirming == .confirmReset ? "Reset all settings?" : "Turn off cloud saves?", isPresented: confirmShown) {
+                    Button(confirming == .confirmReset ? "Reset" : "Turn Off", role: .destructive) { confirmYes() }
+                    Button("Cancel", role: .cancel) { confirming = nil }
+                } message: {
+                    let what = confirming == .confirmReset ? "Every setting goes back to the values this game was tested with. Gate at start and cloud saves stay as they are."
+                                                           : "This device keeps its own save. Your other devices keep theirs."
+                    Text(verbatim: what + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) confirms, \(pad.glyphs.name(.b)) cancels." : ""))   // one string: Text's + is deprecated in iOS 26
+                }
             }
     }
     private var panelFooter: some View {
@@ -793,14 +867,18 @@ struct LauncherView: View {
         let saves = ProcessInfo.processInfo.environment["DM_SAVE"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("save")
         if let saves { status.lastPlayed = await Task.detached(priority: .utility) { LauncherStatus.lastModified(under: saves) }.value }
+        let record = await Task.detached(priority: .utility) { PlayRecord.read() }.value   // play time and the last session, for the Gate's line (Library, not Documents)
+        status.playMinutes = record.totalMinutes
+        if let d = record.lastPlayed, d > (status.lastPlayed ?? .distantPast) { status.lastPlayed = d }
         status.console = m.console.flatMap(LauncherStatus.Console.init(rawValue:))
         refreshCloud()   // free memory left the line with the Gate panel (gate-ui O4), and its 2-second refresh with it
     }
-    // The Gate's status line (gate-ui O4): only the console and the preset state; last played and cloud saves live in About this game › Your play
+    // The Gate's status line (gate-ui O4, and the owner's console touches): the console, the preset, play time and when it was last played; cloud saves live in About this game
     private var gateStatus: LauncherStatus {
         var s = LauncherStatus()
         s.console = status.console
         s.preset = m.hasPresets ? m.presetLabel : nil
+        s.playMinutes = status.playMinutes; s.lastPlayed = status.lastPlayed
         return s
     }
     // This game's cloud-save folder as the start uses it (CloudSaves.m dm_cloud_saves_env): the NX 18 folder while the Profile shares this game's saves there, else the game's own
@@ -824,7 +902,6 @@ struct LauncherView: View {
                 let chips = m.offeredPresets.map { LauncherFocus.preset($0) }
                 let cols = stackedChips ? 2 : chips.count
                 lines += stride(from: 0, to: chips.count, by: cols).map { Array(chips[$0..<Swift.min($0 + cols, chips.count)]) }
-                if m.activePreset == nil { lines.append([.backToPreset]) }
             }
             for row in [m.gateFirstTiles, m.gateSecondTiles, m.gateModTiles] where !row.isEmpty {
                 lines.append(row.map { LauncherFocus.tile($0) })
@@ -835,17 +912,21 @@ struct LauncherView: View {
             lines.append([.pageBack])
             for g in m.gateCustomizeGroups {
                 lines += g.rows.map { [LauncherFocus.row($0.env)] }
-                if g.title == "Other choices" { lines.append([.action("gate")]); if LauncherNotices.available { lines.append([.acknowledgements]) } }
+                if g.title == "Other choices" { if m.gateControlsDoor { lines.append([.door("controls")]) }; lines.append([.action("gate")]); if LauncherNotices.available { lines.append([.acknowledgements]) } }
             }
             if !m.gateCustomizeGroups.contains(where: { $0.title == "Other choices" }) {
+                if m.gateControlsDoor { lines.append([.door("controls")]) }
                 lines.append([.action("gate")]); if LauncherNotices.available { lines.append([.acknowledgements]) }
             }
             lines.append([.reset])
         case .cloud:
             lines += [[.pageBack], [.action("cloud.choose")]]
             if status.cloud != .off { lines.append([.action("cloud.off")]) }
-        case .touch:
-            lines.append([.pageBack]); lines += m.gateTouchRows.map { [LauncherFocus.row($0.env)] }
+        case .controls:   // the Controller group, then the Touch controls group (LauncherPanel.swift controlsPage)
+            lines.append([.pageBack]); lines += m.gateControllerRows.map { [LauncherFocus.row($0.env)] }
+            if !m.gateControllerRows.isEmpty, m.controlsButton { lines.append([.action("controls.all")]) }   // Use for all my games, at the foot of the Controller group
+            lines += m.gateTouchRows.map { [LauncherFocus.row($0.env)] }
+            if !m.gateTouchRows.isEmpty { lines.append([.action("touch.edit")]) }   // Edit layout, at the foot of the Touch controls group
         case .options(let env):
             lines.append([.pageBack]); lines += (m.gateRow(env)?.options ?? []).map { [LauncherFocus.option(env, $0[0])] }
         }
@@ -855,6 +936,7 @@ struct LauncherView: View {
     private var stackedChips: Bool { typeSize >= .xxLarge }   // the panel's 2 × 2 (and one column) chips: two a line for the controller too
 
     private func handle(_ e: LauncherPadEvent) {
+        if TouchLayoutEditor.shown != nil { if e == .b { TouchLayoutEditor.closeShown() }; return }   // Edit layout's editor is up over the Gate: B closes it (Done), nothing reaches the Gate behind it
         if let f = framing, let art = artwork.art {   // the framing mode: the stick and D-pad move the window over the art, L / R zoom, A keeps, B cancels, X centres
             switch e {
             case .up, .down, .left, .right:
@@ -884,6 +966,7 @@ struct LauncherView: View {
                 case .saves: profileFlow.savesTapped()
                 case .captures: profileFlow.capturesTapped()
                 case .art: closeCard(); beginFraming()
+                case .manual: NX18Manual.open()
                 }
             case .b: closeCard()
             default: break
@@ -919,9 +1002,9 @@ struct LauncherView: View {
             if e == .a { confirming = c; confirmYes() } else if e == .b { confirming = nil }
             return
         }
-        // L and R step the drawn presets with wrap from anywhere; X is Undo while a preset change's toast shows, else goes back to the base preset while Custom (presets-first W9)
+        // L and R step the chips (Custom last) with wrap from anywhere; X is Undo while a preset change's toast shows (presets-first W9)
         if m.hasPresets, e == .l || e == .r { m.stepPreset(e == .r ? 1 : -1); return }
-        if e == .x { if m.undoState != nil { m.undo() } else if m.isCustom { m.backToBase() }; return }
+        if e == .x { if m.undoState != nil { m.undo() }; return }
         let map = focusMap
         // An item no longer drawn (a page changed by touch, Back to Balanced gone): the page's first item, or Play on the main page
         let cur = focus.flatMap { map.contains($0) ? $0 : nil } ?? (pages.isEmpty ? .play : map.lines.first?.first ?? .play)
@@ -941,7 +1024,7 @@ struct LauncherView: View {
                 switch p {
                 case .customize: focus = .door("customize")
                 case .cloud: focus = .door("cloud")
-                case .touch: focus = .tile("touch")
+                case .controls: focus = m.gateControlsTile ? .tile("controls") : .door("controls")
                 case .options(let env): focus = pages.last == nil ? .tile(env) : .row(env)
                 case .main: focus = .play
                 }
@@ -960,11 +1043,11 @@ struct LauncherView: View {
         case .about: sheet = .about
         case .mark: openCard()
         case .card: break   // the card's own items: NX18Card handles them (handle)
-        case .backToPreset: m.backToBase()
         case .door("customize"): pages.append(.customize); focus = .pageBack
         case .door("cloud"): pages.append(.cloud); focus = .pageBack
+        case .door("controls"): pages.append(.controls); focus = .pageBack
         case .door: break
-        case .tile("touch"): pages.append(.touch); focus = .pageBack
+        case .tile("controls"): pages.append(.controls); focus = .pageBack
         case .tile(let env), .row(let env):
             guard let s = m.gateRow(env), m.editable(s) else { return }
             if s.kind == "choice", (s.options?.count ?? 0) >= 3 { pages.append(.options(env)); focus = .option(env, m.shown(s)) }
@@ -975,12 +1058,151 @@ struct LauncherView: View {
         case .action("gate"): if !launcherFromEnv { m.skipAtStart.toggle() }
         case .action("cloud.choose"): cloudPicking = true
         case .action("cloud.off"): confirming = .confirmCloudOff
+        case .action("controls.all"): if m.controlsShare == .ready { m.useControlsForAllGames() }
+        case .action("touch.edit"): TouchLayoutEditor.openAtGate(m)
         case .action: break
         case .pageBack: handle(.b)
         case .reset: if m.changed { confirming = .confirmReset }
         case .acknowledgements: if LauncherNotices.available { sheet = .acknowledgements }
         }
     }
+}
+
+// MARK: The TV Gate
+
+// The Gate's state both copies draw (the TV Gate, docs/playing.md On a TV): the controller's focus, the panel's page, the NX 18 card and its focus, the open sheet, the
+// art's framing, the status line and Play's cloud-save check. LauncherModel already held the settings both copies show; this holds the rest, so a touch on the phone or a
+// controller press moves the ring and the page on the phone and on the TV alike. One per shown Gate (presentLauncher), owned by its views: the phone's, and the TV's while one is
+// connected. The controller poll and the card's Profile flow are in it too (the TV's copy shows the same hints and rows), their changes passed on as this object's
+@MainActor final class LauncherShared: ObservableObject {
+    @Published var focus: LauncherFocus? = .play
+    @Published var pages: [GatePage] = []           // the Gate panel's page stack (LauncherPanel.swift): empty is the main page
+    @Published var sheet: LauncherSheet?
+    @Published var cloudPicking = false
+    @Published var cardOpen = false                 // the NX 18 card over the hero (NX18Card.swift)
+    @Published var cardFocus: NX18CardItem = .picture   // the pad's focus inside the card (§20.1: it starts on the picture)
+    @Published var artFocus: ArtFocus               // the part of the key art the art side shows (ArtFocus.swift): artwork.focus as the screen opens, the player's framing after Done
+    @Published var framing: ArtFocus?               // the framing mode (Adjust art on the NX 18 card, or a long press on the art): the framing being made, drawn live; nil when not framing
+    @Published var status = LauncherStatus()
+    @Published var checking = false                 // Play is comparing this iPhone's save with the cloud's (start)
+    @Published var asking: SaveSyncReport.Step?     // a save question up on the phone
+    @Published var confirming: GateAction?          // Reset all settings or Turn off cloud saves, waiting for the question's answer
+    @Published var mine: [GameDocument] = []        // the player's own guides and maps (GameDocuments.swift: sent by Beam, or in the NX 18 folder), listed as the screen appears: the guide's My files
+    let pad = LauncherGamepad()                     // polled by the phone's copy only (its .task)
+    let profileFlow = NX18ProfileFlow()             // the card's Profile rows and their flows (NX18ProfileFlow.swift); their sheets hang off the phone's copy only
+    private var passOn: [AnyCancellable] = []
+    init(artFocus: ArtFocus) {
+        self.artFocus = artFocus
+        passOn = [pad.objectWillChange.sink { [weak self] _ in MainActor.assumeIsolated { self?.objectWillChange.send() } },
+                  profileFlow.objectWillChange.sink { [weak self] _ in MainActor.assumeIsolated { self?.objectWillChange.send() } }]
+    }
+}
+
+extension View {
+    // What the phone's copy of the Gate has and the TV's has not (its sheets, pickers and questions)
+    @ViewBuilder func unlessTV<V: View>(_ tv: Bool, _ phone: (Self) -> V) -> some View { if tv { self } else { phone(self) } }
+}
+
+// A TV (cable or AirPlay) during the Gate: front_ios.m gives the TV its own scene (DmTVSceneDelegate, DmTVVC), which stayed black until the game's picture moved there, so iOS
+// showed the phone's 19.5:9 Gate squeezed onto it. Now the TV shows a second, display-only copy of the Gate (LauncherView with tv), laid out at 960 x 540 points, 16:9, and
+// scaled to the TV's picture, drawn at the TV's pixels: like a console's home screen on its dock, from across the room. The phone keeps its touch Gate; both read the same
+// LauncherModel and LauncherShared. Nothing is made while no TV is connected; the copy goes when Play starts the game (the TV then shows the game, as before), when the Gate
+// goes, or when the TV disconnects (its scene and window go with it). Main thread
+@MainActor enum LauncherTV {
+    static let design = CGSize(width: 960, height: 540)   // the TV copy's layout size: about an iPhone's landscape Gate, at 16:9
+    private static weak var screen: UIViewController?     // the TV scene's root (DmTVVC) while a TV is connected
+    private static weak var phone: DmHostingController<LauncherView>?   // the Gate shown on the phone, while it is up
+    private(set) static var copy: DmHostingController<LauncherView>?    // the TV's copy, while both are there
+    private static var frame: LauncherTVFrame?
+
+    // front_ios.m: a TV connected (its scene's root view controller) or gone (nil)
+    static func tvChanged(_ root: UIViewController?) { screen = root; follow() }
+    // The Gate is up on the phone (presentLauncher), and has gone (Play, before the game starts: nil)
+    static func gate(_ h: DmHostingController<LauncherView>?) { phone = h; follow() }
+    // The phone's copy left the screen (its onDisappear): the Gate went without Play (a full-screen guide over it is no going: it is still presented)
+    static func phoneGone(_ screenNumber: Int) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))   // the dismissal's end: presentingViewController is cleared once it has finished
+            guard let p = phone, p.rootView.screen == screenNumber, p.presentingViewController == nil, p.viewIfLoaded?.window == nil else { return }
+            gate(nil)
+        }
+    }
+    private static func follow() {
+        if let c = copy, phone == nil || screen == nil || c.parent !== screen || c.rootView.screen != phone?.rootView.screen {
+            c.willMove(toParent: nil); frame?.removeFromSuperview(); c.removeFromParent()
+            copy = nil; frame = nil
+            fputs("launcher: the TV's Gate is gone\(screen == nil ? " (TV disconnected)" : phone == nil ? " (the game starts, or the Gate went)" : "")\n", stderr)
+        }
+        guard copy == nil, let p = phone, let root = screen else { return }
+        let h = DmHostingController(rootView: p.rootView.tvCopy())
+        h.followAppearance()
+        h.safeAreaRegions = []   // the copy lays itself out at its own size; the TV's safe area is the frame's
+        h.view.backgroundColor = .black
+        let f = LauncherTVFrame(content: h.view) { s in   // drawn at the TV's pixels, not scaled up from the layout's
+            let px = (root.view.window?.screen.scale ?? 1) * s
+            if !h.traitOverrides.contains(UITraitDisplayScale.self) || h.traitOverrides.displayScale != px { h.traitOverrides.displayScale = px }   // reading an unset override throws
+        }
+        f.frame = root.view.bounds
+        root.addChild(h); root.view.addSubview(f); h.didMove(toParent: root)
+        root.view.setNeedsLayout()   // DmTVVC fits its views to the picture's shape (16:9 before a game); the frame fits 16:9 within that again
+        copy = h; frame = f
+        fputs("launcher: the Gate is on the TV too (\(Int(root.view.bounds.width))x\(Int(root.view.bounds.height)) points, drawn at 16:9)\n", stderr)
+    }
+}
+
+// The TV copy's frame: its 960 x 540 layout fitted at 16:9 in the middle of the TV's picture (black around it on a TV of another shape), scaled up as a whole
+final class LauncherTVFrame: UIView {
+    private let content: UIView
+    private let scaled: (CGFloat) -> Void
+    private(set) var scale: CGFloat = 0
+    init(content: UIView, scaled: @escaping (CGFloat) -> Void) {
+        self.content = content; self.scaled = scaled
+        super.init(frame: .zero)
+        backgroundColor = .black; clipsToBounds = true; isUserInteractionEnabled = false
+        addSubview(content)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let d = LauncherTV.design, s = Swift.min(bounds.width / d.width, bounds.height / d.height)
+        guard s > 0 else { return }
+        content.transform = .identity
+        content.bounds = CGRect(origin: .zero, size: d)
+        content.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        content.transform = CGAffineTransform(scaleX: s, y: s)
+        if s != scale { scale = s; scaled(s) }
+    }
+}
+
+// The TV's line while the phone shows something over the Gate that the TV does not mirror (the guide, About this game, a question, a picker, Edit layout's editor): the Gate
+// stays behind, dimmed, and a quiet capsule says where it is, as a console says "continue on the touch screen". Static: no animation but its fade in and out
+private struct LauncherTVAway: View {
+    let what: String
+    let device: String   // "iPhone" or "iPad"
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55)
+            HStack(spacing: 14) {
+                Image(systemName: device == "iPad" ? "ipad.landscape" : "iphone.gen3").font(.title2)   // system: symbol
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(what).nxFont(.headline, weight: .semibold)
+                    Text("On your \(device)").nxFont(.subheadline).foregroundStyle(NX18Palette.onArt)
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 24).padding(.vertical, 14)
+            .background(Capsule().fill(NX18Palette.charcoal))
+            .overlay(Capsule().strokeBorder(NX18Palette.separator, lineWidth: 1))
+        }
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+// front_ios.m DmTVSceneDelegate: the TV's scene root (DmTVVC) when a TV connects, NULL when it goes
+@_cdecl("dm_tv_gate_screen")
+public func dmTVGateScreen(_ root: UnsafeMutableRawPointer?) {
+    nonisolated(unsafe) let root = root
+    MainActor.assumeIsolated { LauncherTV.tvChanged(root.map { Unmanaged<UIViewController>.fromOpaque($0).takeUnretainedValue() }) }
 }
 
 // Shows the launcher over the root view controller and calls done once the settings are in the environment; false (done is not called) when there is no launcher, or when it is
@@ -1018,7 +1240,8 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
         guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return none() }
         let model = LauncherModel(file.settings)
         model.takeList(file)   // the console, the drawn presets and their moves, then the stored base preset
-        model.follow(iosDeviceFacts, on: [.GCControllerDidConnect, .GCControllerDidDisconnect, UIScene.willConnectNotification, UIScene.didDisconnectNotification])
+        model.follow(iosDeviceFacts, on: [.GCControllerDidConnect, .GCControllerDidDisconnect, .GCControllerUserCustomizationsDidChange, UIApplication.didBecomeActiveNotification,
+                                          UIScene.willConnectNotification, UIScene.didDisconnectNotification])   // a customization made in Settings while the app was away: on its return
         gameMenuModel = model   // the in-game menu shows and saves the same choices (GameMenu.swift)
         let parent = Unmanaged<UIViewController>.fromOpaque(viewController).takeUnretainedValue()
         // Skipped: the saved choices apply as Play would have applied them
@@ -1090,11 +1313,14 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     let view = LauncherView(m: model, dir: dir, content: content, artwork: artwork, startWith: startWith, checkAtStart: checkAtStart, screen: LauncherShortcuts.screen) {
         guard let h = host else { return }
         host = nil
+        LauncherTV.gate(nil)   // the TV's copy goes before the game starts: the TV shows the game's picture, as before
         LauncherShortcuts.screenUp = false   // a shortcut from now on finds the game running
         model.apply()
-        // dismissing ends the view's tasks: its controller polling stops (it sets no handler, so the game's DmGamepad.m finds the controllers as they were). Dismissed from the parent, so
+        // dismissing ends the view's tasks: its controller polling stops. Its idle wait's handlers go back first (handBack), as the task ends only after done() has started the game,
+        // so the game's DmGamepad.m finds the controllers as they were. Dismissed from the parent, so
         // a guide or About still over the screen (a Game shortcut plays from there) goes with it: dismissing the screen itself would take away only what it presented
-        (h.presentingViewController ?? h).dismiss(animated: false) { done(); metalDeviceMade = true; model.refreshFacts() }   // done() started the game, whose device is made: the facts learn MetalFX now
+        LauncherGamepad.handBack()
+        (h.presentingViewController ?? h).dismiss(animated: false) { LauncherGamepad.handBack(); done(); metalDeviceMade = true; model.refreshFacts() }   // done() started the game, whose device is made: the facts learn MetalFX now
     }
     let h = DmHostingController(rootView: view)
     h.followAppearance()   // the look the NX 18 card's Appearance asks for (Match device by default): the screen, its sheets, pickers and menus; the art side holds itself dark
@@ -1102,6 +1328,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     host = h
     LauncherShortcuts.screenUp = true
     parent.present(h, animated: false)
+    LauncherTV.gate(h)   // with a TV connected, the Gate shows there too (front_ios.m tells LauncherTV when one connects later)
     fputs("launcher: \(file.settings.count) settings shown\(content.art != nil ? ", with art" : "")\(artwork.logo != nil ? ", logo" : "")\(content.guide != nil ? ", game guide" : "")\(content.manual != nil ? ", manual" : "")\(content.hasAbout ? ", about" : "")\n", stderr)
 }
 

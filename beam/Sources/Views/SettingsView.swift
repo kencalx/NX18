@@ -1,4 +1,4 @@
-// Beam's Settings window: the NX 18 folder, the keys file (its path only), where builds go, and the player's Profile with the iCloud NX 18 folder
+// Beam's Settings window: the NX 18 folder, the keys file (its path only), where builds go, the player's Profile with the iCloud NX 18 folder, and the controls for all my games
 import SwiftUI
 
 struct SettingsView: View {
@@ -34,9 +34,10 @@ struct SettingsView: View {
                 Text("Builds take several gigabytes per game. By default each game's build folder is a \"build\" folder beside its files.")
             }
             ProfileSettingsSection()   // the picture, the name and the NX 18 folder (one folder: the Mac games' and the Album's)
+            ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)
             Section("Beam") {
                 Toggle("Check for Beam updates once a day", isOn: Binding(get: { settings.updateChecks }, set: { settings.updateChecks = $0 }))
-                Toggle("Menu sounds in Beam Home", isOn: Binding(get: { UserDefaults.standard.bool(forKey: "homeSounds") }, set: { UserDefaults.standard.set($0, forKey: "homeSounds") }))
+                Toggle("Menu sounds in Beam Home", isOn: Binding(get: { HomeSounds.beamSetting(UserDefaults.standard.object(forKey: HomeSounds.beamKey)) }, set: { UserDefaults.standard.set($0, forKey: HomeSounds.beamKey) }))
             }
             SourcesSection()
             ArtKeySection()

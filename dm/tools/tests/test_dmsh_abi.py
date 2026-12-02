@@ -22,10 +22,12 @@ import dmsh_abi as abi   # noqa: E402
 # a single texture bind record's flag bit in nvn_obj.h (BIND_TEX1_NOBASE).
 # 0x1000 where it is not the pool table's entry count (DMSH_GMEM_MAP_ENTRIES): the 4 KB page step of nvn_mtl.m's sparse residency map.
 # In nvn_mtl.m also: 'tex', 'samp' and 'img' as log names of why a stage's argument blocks changed (g_aw_name), and 0x100 / 0x110 as the compute run-ahead's stop reasons
-# (scan reasons from 0x100, the g_csh_why_n table of 0x110), none of them the ABI's values.
+# (scan reasons from 0x100, the g_csh_why_n table of 0x110), none of them the ABI's values. Since the pass-as-compute work (daf1b24be, 0228d821f, 038d4ecdf) nvn_mtl.m has two more
+# viewport swizzle checks (sw == 0x100 where a pass's viewport is taken for compute and in lcv_area), 4 in all beside the run-ahead's 4, and "geometry" once more as the log name of a
+# reason a pass is not run as compute (g_pcm_whyn), beside the encoder profile's op name, the facts json key and the stage name.
 # A count may only go down; when it does, lower it here.
 BASELINE = {
-    'dm/gfx/nvn/nvn_mtl.m': {"'?'": 3, "'geometry'": 3, "'tex'": 1, "'samp'": 1, "'img'": 1, '0x100': 6, '0x110': 4, '0x1000': 2},
+    'dm/gfx/nvn/nvn_mtl.m': {"'?'": 3, "'geometry'": 4, "'tex'": 1, "'samp'": 1, "'img'": 1, '0x100': 8, '0x110': 4, '0x1000': 2},
     'dm/gfx/nvn/nvn_refl.m': {"'c1'": 1},
     'dm/gfx/nvn/nvn_refl.h': {},
     'dm/gfx/nvn/nvn_obj.h': {'0x100': 1},

@@ -6,7 +6,7 @@ iphone (the default): the Apple A20 build, -mcpu=apple-a20, as every build befor
   / ctz on general registers), so an iPad with an M chip stops with SIGILL in this build.
 ipad: the build for iPads with an M3 or later, -mcpu=apple-m3 for every compiled piece (the app's C, Objective-C and assembly, the host and its libraries; the game's
   rewritten code is the rewriter's own words, no compiler target), TARGETED_DEVICE_FAMILY 2, and its pipeline archive for the M3, M4 and M5 GPUs (applegpu_g15g,
-  g16g, g17g: the base chips iPads carry) and the A20 Pro's (g19p: the iPad mini 8, iPad19,1 / 19,2, which takes the iPad build in Beam). nvn_mtl.m pso_bundle_file opens
+  g16g, g17g: the base chips iPads carry; the iPad mini 8, iPad19,1 / 19,2, has the A20 Pro and takes the iphone build in Beam). nvn_mtl.m pso_bundle_file opens
   only the file named after its own GPU (<MTLDevice.architecture.name>.mtl4a); a GPU the build has no archive for (a later iPad's, such as an M6) starts all the same and
   builds its pipeline bases on its first start ("pipeline archive bundled with the app: none for this GPU" in its log). --gpu (DM_PSO_GPUS) narrows it to one iPad's GPU:
   NX 18 Beam passes the connected iPad's when it installs (beam/Sources/Model/IPadGPU.swift), pso_offline.py then leaves only that archive in pso/bundle-ipad.
@@ -21,7 +21,7 @@ import sys
 DEFAULT = 'iphone'
 DEVICES = {
     'iphone': {'cpu': 'apple-a20', 'family': '1,2', 'gpus': 'g19p', 'suffix': '', 'ipa_suffix': '', 'name': 'iPhone'},
-    'ipad': {'cpu': 'apple-m3', 'family': '2', 'gpus': 'g15g,g16g,g17g,g19p', 'suffix': '-ipad', 'ipa_suffix': '-iPad', 'name': 'iPad'},
+    'ipad': {'cpu': 'apple-m3', 'family': '2', 'gpus': 'g15g,g16g,g17g', 'suffix': '-ipad', 'ipa_suffix': '-iPad', 'name': 'iPad'},
 }
 
 

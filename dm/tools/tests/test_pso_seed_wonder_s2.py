@@ -44,7 +44,7 @@ class Committed(unittest.TestCase):
         keep, bad = pso_seed.collect(self.rows, own_map(self.rows))
         self.assertEqual(bad, [])
         self.assertEqual(len(keep), len(self.rows))
-        self.assertEqual(pso_seed.counts(keep), {'S': 6990, 'R': 815, 'C': 14, 'M': 0, 'K': 15, 'rows': 7834})
+        self.assertEqual(pso_seed.counts(keep), {'S': 7072, 'R': 1095, 'C': 15, 'M': 0, 'K': 15, 'rows': 8197})   # 100 R of 2026-12-01 (the owner's run on a TV)
 
     def test_a_stage_mismatch_is_refused(self):   # the list's own map still catches a row that names a shader at another stage
         k = next(r for r in self.rows if r.startswith('K\t'))
@@ -82,8 +82,18 @@ class Committed(unittest.TestCase):
         m = re.search(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\), (\d+) M', up[0])
         if m is None: self.fail(f'no count line in {up[0]!r}')
         self.assertEqual(m.groups(), ('591', '0', '578', '13', '0'))
-        self.assertEqual(pso_seed.counts(self.rows[7243:]), {'S': 0, 'R': 578, 'C': 13, 'M': 0, 'rows': 591})
+        self.assertEqual(pso_seed.counts(self.rows[7243:7834]), {'S': 0, 'R': 578, 'C': 13, 'M': 0, 'rows': 591})
         for word in ('7071a5ef2', '39fdbff96', '98 refused rows'): self.assertIn(word, up[0])
+
+    def test_phone_rows_of_2026_11_30(self):   # the owner's iPhone list from a run of 932c245fc: its rows new to the list, last; its new K rows wait for the next chain batch
+        note = [ln for ln in self.lines if ln.startswith("# Added on 2026-11-30 from the owner's iPhone pso_user.tsv (build 932c245fc")]
+        self.assertEqual(len(note), 1)
+        self.assertEqual(self.lines.index(note[0]), self.lines.index(self.rows[7834]) - 1)
+        self.assertIn('263 rows (82 S, 180 R, 1 C), 0 M, 0 K', note[0])
+        self.assertEqual(pso_seed.counts(self.rows[7834:8097]), {'S': 82, 'R': 180, 'C': 1, 'M': 0, 'rows': 263})
+        self.assertEqual(pso_seed.counts(self.rows[8097:]), {'S': 0, 'R': 100, 'C': 0, 'M': 0, 'rows': 100})   # the owner's run on a TV (2026-12-01), last
+        above = {pso_seed.identity(r) for r in self.rows[:7834]}
+        self.assertFalse(above & {pso_seed.identity(r) for r in self.rows[7834:]}, 'the phone rows repeat none above them')
 
 
 if __name__ == '__main__':

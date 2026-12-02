@@ -67,6 +67,7 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_sf
 	$(B)/t_time
 	$(B)/t_sync_wait $(QUIET)
+	$(B)/t_arbitrate_lock
 	$(B)/t_shared_font
 	$(B)/t_system_event
 	$(B)/t_vorbis
@@ -79,7 +80,7 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_movie_avc
 	$(B)/t_nv
 	$(B)/t_vi_history $(QUIET)
-	$(B)/t_nfc
+	TMPDIR="$(abspath $(B))" $(B)/t_nfc
 	$(B)/t_sw2_mode
 	$(B)/t_motion
 	$(B)/t_motion_apple
@@ -88,6 +89,7 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
 	$(B)/t_game_menu_input
+	$(B)/t_pad_map
 	$(B)/t_ctrl_prompt
 	$(B)/t_motion_pro
 	$(B)/t_motion_pro_mac
@@ -104,6 +106,7 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	TMPDIR="$(abspath $(B))" $(B)/t_memstat
 	$(B)/t_clock_rescue
 	$(B)/t_front_role
+	$(B)/t_front_input
 	$(B)/t_front_bright
 	$(B)/t_touch_draw
 	$(B)/t_audio_io
@@ -166,6 +169,9 @@ $(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ..
 sync-wait: $(B)/t_sync_wait
 	$(B)/t_sync_wait
 .PHONY: sync-wait
+run: $(B)/t_arbitrate_lock
+$(B)/t_arbitrate_lock: t_arbitrate_lock.c t_condvar_stub.c ../hle_thread.c ../thread.c ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -DDM_TEST_REAL_THREAD -I.. $(GINC) -o $@ t_arbitrate_lock.c t_condvar_stub.c ../thread.c
 run: $(B)/t_symbols
 run: $(B)/t_server_environment
 $(B)/t_server_environment: t_server_environment.c ../hle_offline.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
@@ -394,7 +400,7 @@ $(B)/t_nfc: t_nfc.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_nfc.c
 .PHONY: nfc
 nfc: $(B)/t_nfc
-	$(B)/t_nfc
+	TMPDIR="$(abspath $(B))" $(B)/t_nfc
 # DM_SW2_MODE: nn::pl::IsRunningOnOunce answers false (a Switch 1) unless the switch is on
 run: $(B)/t_sw2_mode
 $(B)/t_sw2_mode: t_sw2_mode.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
@@ -410,7 +416,7 @@ run: $(B)/t_motion_apple
 $(B)/t_motion_apple: t_motion_apple.m ../motion_apple.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_motion_apple.m -framework Foundation -framework GameController
 run: $(B)/t_pad_apple
-$(B)/t_pad_apple: t_pad_apple.m ../pad_apple.h ../dm_input.h | $(B)
+$(B)/t_pad_apple: t_pad_apple.m ../pad_apple.h ../pad_map.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_pad_apple.m -framework Foundation -framework GameController
 # account::GetUserId takes the host's handles and handles a game built itself (upstream 84e63860acf)
 run: $(B)/t_account
@@ -435,8 +441,12 @@ $(B)/t_home_quit: t_home_quit.c ../home_quit.h | $(B)
 $(B)/t_home_quit_mac: t_home_quit_mac.m ../home_quit_mac.h ../ui_font.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_home_quit_mac.m -framework Cocoa -framework QuartzCore -framework CoreText
 run: $(B)/t_game_menu_input
-$(B)/t_game_menu_input: t_game_menu_input.c ../game_menu_input.h ../dm_input.h | $(B)
+$(B)/t_game_menu_input: t_game_menu_input.c ../game_menu_input.h ../pad_map.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_game_menu_input.c
+# The player's controller map (../pad_map.h: plain C, no game profile): button layout, stick swap, inversion, dead zone, motion scale, the switches' values
+run: $(B)/t_pad_map
+$(B)/t_pad_map: t_pad_map.c ../pad_map.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wextra -fsanitize=address,undefined -I.. -o $@ t_pad_map.c
 run: $(B)/t_ctrl_prompt
 $(B)/t_ctrl_prompt: t_ctrl_prompt.c ../ctrl_prompt.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_ctrl_prompt.c
@@ -459,6 +469,10 @@ $(B)/t_haptics: t_haptics.c ../hle_haptics.c ../hle_haptics.h ../dm_input.h | $(
 run: $(B)/t_front_role
 $(B)/t_front_role: t_front_role.c ../front_role.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_role.c
+# Mac input focus routing policy (DM_PAD_BACKGROUND, upstream issue #3206).
+run: $(B)/t_front_input
+$(B)/t_front_input: t_front_input.c ../front_mac_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_input.c
 # The iOS front end's brightness lines (../front_bright.h, front_ios.m): DM_BRIGHT_PROBE's value, the change lines' storm guard, the probe's own-set match
 run: $(B)/t_front_bright
 $(B)/t_front_bright: t_front_bright.c ../front_bright.h | $(B)
@@ -487,10 +501,10 @@ $(B)/t_memstat: t_memstat.m ../memstat.m ../dm.h $(GAME_DEP) | $(B)
 run: $(B)/t_drawable_count
 $(B)/t_drawable_count: t_drawable_count.m ../front_drawable.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_drawable_count.m -framework QuartzCore -framework Foundation
-$(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ../hle_haptics.c ../hle_haptics.h | $(B)
+$(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ../hle_haptics.c ../hle_haptics.h ../pad_jc1.h ../pad_pro.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_haptics_apple.m ../hle_haptics.c -framework Cocoa -framework GameController -framework CoreHaptics -framework IOKit
 $(B)/t_time: t_time.c ../hle_time.c ../hle_table.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_time.c ../hle_table.c
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_time.c ../hle_table.c -framework CoreFoundation
 $(B)/t_oe: t_oe.c ../hle_oe.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_oe.c
 $(B)/t_condvar: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
@@ -706,12 +720,13 @@ include ../../sanitizers/sanitizers.mk
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
-TSAN_T = t_ue_heap_fast t_audio t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait
+TSAN_T = t_ue_heap_fast t_audio t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_nfc
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
 tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_ue_heap_fast
+	TMPDIR="$(abspath $(B))" $(B)/t_nfc
 	$(B)/t_audio
 	$(B)/t_audio_stats
 	$(B)/t_audio_device
@@ -729,6 +744,7 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_notify_sched --all-peers
 	$(B)/t_altstack
 	$(B)/t_sync_wait
+	$(B)/t_arbitrate_lock
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
 	$(B)/t_handoff_wait

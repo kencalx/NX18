@@ -8,7 +8,7 @@
 import ImageIO
 import SwiftUI
 
-enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, picture, name, profile, folder, saves, captures, art }
+enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, picture, name, profile, folder, saves, captures, art, manual }
 
 // What the card's Profile rows show and do; the platform builds it (iOS: from NX18ProfileFlow). nil: the card shows no Profile section
 struct NX18CardProfile {
@@ -32,6 +32,7 @@ struct NX18Card: View {
     var profileRows: NX18CardProfile? = nil
     var scrolls = false                   // iPhone landscape: the header stays, the body scrolls under it
     var adjustArt: (() -> Void)? = nil    // Adjust art: the Gate's framing mode for the key art (ArtFocus.swift); nil without key art, and the row is not shown
+    var openManual: (() -> Void)? = NX18Manual.url == nil ? nil : { NX18Manual.open() }   // the NX 18 Manual (docs/manual): shown when the app carries it
     @State private var look = NX18Appearance.current
     @ObservedObject private var profile = NX18Profile.shared
     @Environment(\.colorScheme) private var scheme
@@ -88,7 +89,8 @@ struct NX18Card: View {
             appearanceRow.id(NX18CardItem.appearance)
             Text("Light or dark menus. Match device follows the device.").nxFont(.caption).foregroundStyle(GateColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
-            if let adjustArt { row(.art, "Key art", "Choose the part the Gate shows", action: adjustArt, button: "Adjust") }   // an action, not a setting: the framing is made on the art itself
+            if let adjustArt { row(.art, "Key art", "Choose the part the Gate shows", action: adjustArt, button: "Adjust") }
+            if let openManual { row(.manual, "NX 18 Manual", "How to play, set up and get help", action: openManual, button: "Open") }   // an action, not a setting: the framing is made on the art itself
             if let glyphs {
                 if let s = profileRows?.strip { Text(s).nxFont(.caption).foregroundStyle(GateColor.text).fixedSize(horizontal: false, vertical: true) }
                 HStack(spacing: 14) {
@@ -247,3 +249,62 @@ struct NX18ProfilePictureView: View {
         .id(version)
     }
 }
+
+/// The player at the top right of the Gate's settings (the owner, 12-02): the Profile's picture and name, above the preset chips; a tap opens the NX 18 card where they
+/// change. Shown only once the player has set a name or a picture, so a fresh install's "Player" and default picture stay out of the way
+struct NX18ProfileBadge: View {
+    @ObservedObject private var profile = NX18Profile.shared
+    var open: (() -> Void)? = nil
+    var body: some View {
+        if profile.isSet {
+            Button { open?() } label: {
+                HStack(spacing: 8) {
+                    Text(profile.name).nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text).lineLimit(1).truncationMode(.tail)
+                    NX18ProfilePictureView(version: profile.pictureVersion, has: profile.hasPicture, url: profile.pictureURL).frame(width: 28, height: 28)
+                }
+                .padding(.horizontal, 6).frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(NX18PressStyle())
+            .disabled(open == nil)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Profile, \(profile.name)")
+            .accessibilityHint(open == nil ? "" : "Opens the NX 18 card")
+        }
+    }
+}
+
+/// The NX 18 Manual (docs/manual/NX18-Manual.pdf), carried in every app as dm/nx18-manual.pdf (iOS: build_ipa.sh / stage_resources.sh; the Mac app: pack_app.py;
+/// Beam: its Resources). iOS opens it in Quick Look over the Gate; the Mac in the default PDF app
+enum NX18Manual {
+    static var url: URL? {
+        let candidates = [Bundle.main.resourceURL?.appendingPathComponent("dm/nx18-manual.pdf"), Bundle.main.url(forResource: "nx18-manual", withExtension: "pdf"), Bundle.main.url(forResource: "NX18-Manual", withExtension: "pdf")]
+        return candidates.compactMap { $0 }.first { FileManager.default.isReadableFile(atPath: $0.path) }
+    }
+    @MainActor static func open() {
+        guard let u = url else { return }
+        #if os(iOS)
+        NX18ManualPreview.present(u)
+        #else
+        NSWorkspace.shared.open(u)
+        #endif
+    }
+}
+
+#if os(iOS)
+import QuickLook
+/// Quick Look over whatever the key window shows (the Gate, or the in-game menu's card)
+@MainActor final class NX18ManualPreview: NSObject, QLPreviewControllerDataSource {
+    private static var current: NX18ManualPreview?
+    private let item: URL
+    private init(_ u: URL) { item = u }
+    static func present(_ u: URL) {
+        guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
+        var top = root; while let p = top.presentedViewController { top = p }
+        let src = NX18ManualPreview(u); current = src
+        let q = QLPreviewController(); q.dataSource = src
+        top.present(q, animated: true)
+    }
+    nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+    nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { MainActor.assumeIsolated { item as NSURL } }
+}
+#endif

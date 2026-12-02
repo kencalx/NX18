@@ -222,13 +222,14 @@ struct GameFolderMods: Sendable, Equatable {
 
     static func folder(of source: URL) -> URL { BuildRequest.gameFolder(of: source).appending(path: "mods", directoryHint: .isDirectory) }
 
-    /// The packer's name rules (role_of): Ultrawide by "ultrawide" or a 21:9-style ratio, frame rate by "fps" or "frame rate"
+    /// The packer's name rules (role_of): Ultrawide by "ultrawide" or a 21:9-style ratio, frame rate by "fps" or "frame rate". Compiled once: the Mods section asks for
+    /// each row's kind in its body
+    private static let ultrawideName = try! NSRegularExpression(pattern: #"ultra\s*-?\s*wide|\b(\d{2})\s*[.:x]\s*(9|10)\b|\b(21|32)\s*[.:x]\s*9\b"#, options: .caseInsensitive)
+    private static let framerateName = try! NSRegularExpression(pattern: #"(\d+)\s*-?\s*fps|fps\s*-?\s*(\d+)|\bfps\b|frame\s*rate"#, options: .caseInsensitive)
     static func kind(of name: String) -> ModKind? {
-        let uw = try! NSRegularExpression(pattern: #"ultra\s*-?\s*wide|\b(\d{2})\s*[.:x]\s*(9|10)\b|\b(21|32)\s*[.:x]\s*9\b"#, options: .caseInsensitive)
-        let fps = try! NSRegularExpression(pattern: #"(\d+)\s*-?\s*fps|fps\s*-?\s*(\d+)|\bfps\b|frame\s*rate"#, options: .caseInsensitive)
         let r = NSRange(name.startIndex..., in: name)
-        if uw.firstMatch(in: name, range: r) != nil { return .ultrawide }
-        if fps.firstMatch(in: name, range: r) != nil { return .framerate }
+        if ultrawideName.firstMatch(in: name, range: r) != nil { return .ultrawide }
+        if framerateName.firstMatch(in: name, range: r) != nil { return .framerate }
         return nil
     }
 

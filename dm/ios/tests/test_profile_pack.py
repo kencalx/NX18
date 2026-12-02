@@ -172,6 +172,94 @@ class ProfilePackTests(unittest.TestCase):
                         self.assertNotIn('Payload/DmIOS.app/NX18ProfileSeed/', names)
                     self.assertIn('Payload/DmIOS.app/executable', names)
 
+    def test_the_controls_seed_goes_into_the_ipa(self):
+        # The controls for all my games (DM_CONTROLS_SEED, the NSP script's --controls-seed) ride with the IPA as DmIOS.app/NX18ControlsSeed, as the Profile's seed does: only a
+        # folder holding controls.txt, and never a stale one from the app folder
+        gid = '01007EF00011E000'
+        for case in ('seed', 'none'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                dm = root / 'dm'; header = dm / 'host/gen' / gid / 'game_profile.h'; header.parent.mkdir(parents=True)
+                header.write_text(game.header(game.Game(REPO / 'dm/games' / gid)))
+                app, shaders, romfs, seed = root / 'DmIOS.app', root / 'shaders/b-fixture', root / 'romfs', root / 'beam seed/NX18ControlsSeed'
+                for folder in (app / 'NX18ControlsSeed', shaders, romfs, seed): folder.mkdir(parents=True)
+                for name in ('fixture_b.metallib', 'fixture_bp.metallib', 'fixture_b.json'): (shaders / name).write_text(name)
+                (app / 'executable').write_text('app'); (app / 'NX18ControlsSeed/controls.txt').write_text('stamp=1 stale\n')
+                (romfs / 'marker').write_text('romfs')
+                (seed / 'controls.txt').write_text('DM_STICK_DEAD=0.08\nstamp=4 beammac\n')
+                (root / 'tools').symlink_to(REPO / 'dm/ios/tools', target_is_directory=True)
+                out = root / 'fixture.ipa'
+                env = {k: v for k, v in os.environ.items() if k not in ('IOS_PULL', 'DM_GAMES_DIR', 'DM_GAMES_FIRST', 'DM_PROFILE_SEED', 'DM_CONTROLS_SEED', 'PSO', 'DM_COPY_ROMFS')}
+                env.update(GAME=gid, DM=str(dm), APP=str(app), MSL_IOS=str(shaders.parent), MSLDIR='b-fixture', AOC='', ROMFS=str(romfs), OUT_IPA=str(out),
+                           PROFILE_TOOL=str(REPO / 'dm/games/game.py'))
+                if case == 'seed': env['DM_CONTROLS_SEED'] = str(seed)
+                script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
+                packing = script[script.index('\nP=Payload/DmIOS.app\n'):]
+                r = subprocess.run(['/bin/bash', '-c', 'set -u\nt() { echo "$*"; }; die() { echo "$*" >&2; exit 1; }\n'
+                                    'gp() { python3 "$PROFILE_TOOL" "$GAME" "$1"; }\n' + packing], cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                with zipfile.ZipFile(out) as archive:
+                    names = set(archive.namelist())
+                    seeded = {n for n in names if n.startswith('Payload/DmIOS.app/NX18ControlsSeed/') and not n.endswith('/')}
+                    if case == 'seed':
+                        self.assertEqual(seeded, {'Payload/DmIOS.app/NX18ControlsSeed/controls.txt'})
+                        self.assertEqual(archive.read('Payload/DmIOS.app/NX18ControlsSeed/controls.txt'), b'DM_STICK_DEAD=0.08\nstamp=4 beammac\n')
+                    else:
+                        self.assertEqual(seeded, set(), 'no seed: none in the IPA, not even the app folder\'s stale one')
+
+    def test_the_game_controls_seed_goes_into_the_ipa(self):
+        # This game's own controls from Beam's game page (DM_GAME_CONTROLS_SEED, the NSP script's --game-controls-seed) ride with the IPA as DmIOS.app/NX18GameControlsSeed:
+        # only a folder holding touch_layout.txt or controls.txt, and never a stale one from the app folder
+        gid = '01007EF00011E000'
+        for case in ('seed', 'none'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                dm = root / 'dm'; header = dm / 'host/gen' / gid / 'game_profile.h'; header.parent.mkdir(parents=True)
+                header.write_text(game.header(game.Game(REPO / 'dm/games' / gid)))
+                app, shaders, romfs, seed = root / 'DmIOS.app', root / 'shaders/b-fixture', root / 'romfs', root / 'beam seed/NX18GameControlsSeed'
+                for folder in (app / 'NX18GameControlsSeed', shaders, romfs, seed): folder.mkdir(parents=True)
+                for name in ('fixture_b.metallib', 'fixture_bp.metallib', 'fixture_b.json'): (shaders / name).write_text(name)
+                (app / 'executable').write_text('app'); (app / 'NX18GameControlsSeed/touch_layout.txt').write_text('stamp=1 stale\n')
+                (romfs / 'marker').write_text('romfs')
+                (seed / 'touch_layout.txt').write_text('stamp=4 beammac\n[iphone 3d]\ndpad - - 1.00 hidden\n'); (seed / 'controls.txt').write_text('DM_STICK_SWAP=1\nstamp=2 beammac\n')
+                (root / 'tools').symlink_to(REPO / 'dm/ios/tools', target_is_directory=True)
+                out = root / 'fixture.ipa'
+                env = {k: v for k, v in os.environ.items() if k not in ('IOS_PULL', 'DM_GAMES_DIR', 'DM_GAMES_FIRST', 'DM_PROFILE_SEED', 'DM_CONTROLS_SEED', 'DM_GAME_CONTROLS_SEED', 'PSO', 'DM_COPY_ROMFS')}
+                env.update(GAME=gid, DM=str(dm), APP=str(app), MSL_IOS=str(shaders.parent), MSLDIR='b-fixture', AOC='', ROMFS=str(romfs), OUT_IPA=str(out),
+                           PROFILE_TOOL=str(REPO / 'dm/games/game.py'))
+                if case == 'seed': env['DM_GAME_CONTROLS_SEED'] = str(seed)
+                script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
+                packing = script[script.index('\nP=Payload/DmIOS.app\n'):]
+                r = subprocess.run(['/bin/bash', '-c', 'set -u\nt() { echo "$*"; }; die() { echo "$*" >&2; exit 1; }\n'
+                                    'gp() { python3 "$PROFILE_TOOL" "$GAME" "$1"; }\n' + packing], cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                with zipfile.ZipFile(out) as archive:
+                    names = set(archive.namelist())
+                    seeded = {n for n in names if n.startswith('Payload/DmIOS.app/NX18GameControlsSeed/') and not n.endswith('/')}
+                    if case == 'seed':
+                        self.assertEqual(seeded, {'Payload/DmIOS.app/NX18GameControlsSeed/touch_layout.txt', 'Payload/DmIOS.app/NX18GameControlsSeed/controls.txt'})
+                        self.assertEqual(archive.read('Payload/DmIOS.app/NX18GameControlsSeed/touch_layout.txt'), b'stamp=4 beammac\n[iphone 3d]\ndpad - - 1.00 hidden\n')
+                    else:
+                        self.assertEqual(seeded, set(), 'no seed: none in the IPA, not even the app folder\'s stale one')
+
+    def test_the_nsp_script_hands_its_game_controls_seed_to_the_ipa_only(self):
+        s = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
+        self.assertIn("ap.add_argument('--game-controls-seed'", s)
+        self.assertIn("ipa_env['DM_GAME_CONTROLS_SEED'] = str(game_controls_seed)", s)
+        check = s[s.index('    game_controls_seed = '):]; check = check[:check.index('\n    if manual:')]
+        self.assertIn('(mac or prepare_xcode): raise BuildError', check)
+        self.assertIn("('touch_layout.txt', 'controls.txt')", check)
+        self.assertNotIn('{game_controls_seed}', check, 'the error never names the seed folder')
+
+    def test_the_nsp_script_hands_its_controls_seed_to_the_ipa_only(self):
+        s = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
+        self.assertIn("ap.add_argument('--controls-seed'", s)
+        self.assertIn("ipa_env['DM_CONTROLS_SEED'] = str(controls_seed)", s)
+        check = s[s.index('    controls_seed = '):]; check = check[:check.index('\n    if manual:')]
+        self.assertIn('(mac or prepare_xcode): raise BuildError', check)
+        self.assertIn("'controls.txt').is_file(): raise BuildError", check)
+        self.assertNotIn('{controls_seed}', check, 'the error never names the seed folder')
+
     def test_the_nsp_script_hands_its_profile_seed_to_the_ipa_only(self):
         # --profile-seed becomes build_ipa.sh's DM_PROFILE_SEED for the IPA; the Xcode route takes the seed at xcodebuild, a Mac app reads the Mac's Profile itself
         s = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()

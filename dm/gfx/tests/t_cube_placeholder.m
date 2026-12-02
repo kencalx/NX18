@@ -27,7 +27,7 @@ static id<MTLTexture> texture(MTLTextureType type, NSUInteger layers) {
 static void run_case(id<MTLTexture> descriptor, MTLTextureType want, id<MTLTexture> primary, id<MTLComputePipelineState> pipeline) {
     unsigned before = errors(); uint64_t rid = 0;
     os_unfair_lock_lock(&g_rmu);
-    id<MTLTexture> fitted = tex_fit(272, descriptor, want, &rid);
+    id<MTLTexture> fitted = tex_fit(272, descriptor, want, NVN_DPF_FLOAT, &rid);
     os_unfair_lock_unlock(&g_rmu);
     CHECK(fitted && fitted.textureType == want, "fallback matches the shader's declared type");
     CHECK(rid == fitted.gpuResourceID._impl && rid != 0, "binding uses the fallback's actual resource ID");
@@ -90,8 +90,27 @@ int main(void) { @autoreleasepool {
         run_case(lut, lc[i].want, lc[i].primary, lp);
     }
     // In a 2D slot no fallback: the caller binds the 3D texture as is and reports it
-    if (lut) { uint64_t rid = 0; os_unfair_lock_lock(&g_rmu); id<MTLTexture> fitted = tex_fit(272, lut, MTLTextureType2D, &rid); os_unfair_lock_unlock(&g_rmu);
+    if (lut) { uint64_t rid = 0; os_unfair_lock_lock(&g_rmu); id<MTLTexture> fitted = tex_fit(272, lut, MTLTextureType2D, NVN_DPF_FLOAT, &rid); os_unfair_lock_unlock(&g_rmu);
         CHECK(fitted == nil, "a 3D texture in a 2D slot keeps its size for a size query (no zero texture)"); }
+    // The zero texture takes the declared pixel class, and a handle array's view lookup (tex_fit_view) makes no zero texture: the caller binds its own (upstream bde2e1a5c)
+    if (lut) { id<MTLTexture> flat = texture(MTLTextureType2D, 1); uint64_t rid = 0;
+        os_unfair_lock_lock(&g_rmu);
+        id<MTLTexture> uint_array = tex_fit(272, lut, MTLTextureType2DArray, NVN_DPF_UINT, &rid);
+        CHECK(uint_array && uint_array.textureType == MTLTextureType2DArray && uint_array.pixelFormat == MTLPixelFormatRGBA32Uint && rid == uint_array.gpuResourceID._impl && rid != 0,
+              "a uint 2D array slot gets a uint 2D array zero texture and its resource ID");
+        id<MTLTexture> sint_array = tex_fit(272, lut, MTLTextureType2DArray, NVN_DPF_SINT, &rid);
+        CHECK(sint_array && sint_array.textureType == MTLTextureType2DArray && sint_array.pixelFormat == MTLPixelFormatRGBA32Sint && rid == sint_array.gpuResourceID._impl && rid != 0,
+              "a sint 2D array slot gets a sint 2D array zero texture and its resource ID");
+        id<MTLTexture> uint_cube = tex_fit(272, flat, MTLTextureTypeCube, NVN_DPF_UINT, &rid);
+        CHECK(uint_cube && uint_cube.textureType == MTLTextureTypeCube && uint_cube.pixelFormat == MTLPixelFormatRGBA32Uint && rid == uint_cube.gpuResourceID._impl && rid != 0,
+              "a uint cube slot gets a uint cube zero texture and its resource ID");
+        id<MTLTexture> uint_vol = tex_fit(272, flat, MTLTextureType3D, NVN_DPF_UINT, &rid);
+        CHECK(uint_vol && uint_vol.textureType == MTLTextureType3D && uint_vol.pixelFormat == MTLPixelFormatRGBA32Uint && rid == uint_vol.gpuResourceID._impl && rid != 0,
+              "a uint 3D slot gets a uint 3D zero texture and its resource ID");
+        CHECK(!tex_fit_view(272, flat, MTLTextureTypeCube, &rid), "a handle array's view lookup: nil for a 2D texture in a cube element");
+        CHECK(!tex_fit_view(272, flat, MTLTextureType3D, &rid), "a handle array's view lookup: nil for a 2D texture in a 3D element");
+        CHECK(!tex_fit_view(272, lut, MTLTextureType2DArray, &rid), "a handle array's view lookup: nil for a 3D texture in a 2D array element");
+        os_unfair_lock_unlock(&g_rmu); }
     // Its report is a plain line, not a red one (tex_mis_3d_in_2d, S2Arm 1b229450c); expected values by the rule, written out: MTLTextureType 2D = 2, 2D array = 3, cube = 5, 3D = 7, buffer = 9
     CHECK(tex_mis_3d_in_2d(2, 7), "a 3D texture in a 2D slot: a plain line");
     CHECK(tex_mis_3d_in_2d(3, 7), "a 3D texture in a 2D array slot: a plain line");

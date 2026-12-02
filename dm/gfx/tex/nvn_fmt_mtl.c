@@ -33,9 +33,8 @@ static const ent T[0x9D] = {
     [0x0D] = E(RG8Unorm), E(RG8Snorm), E(RG8Uint), E(RG8Sint),
     [0x11] = E(RG16Float), E(RG16Unorm), E(RG16Snorm), E(RG16Uint), E(RG16Sint),
     [0x16] = E(RG32Float), E(RG32Uint), E(RG32Sint),
-    // 0x19–0x24 RGB8 / RGB16 / RGB32 three-component: Metal has no 3-component pixel formats → return 0.
-    // Handling: on upload expand per pixel to the 4-component format of the same kind (RGBA8 / RGBA16 / RGBA32, a = 1; for integer kinds a = raw value 1), sampled as RGBX;
-    //           when used as a buffer texture (target BUFFER), the shader reads the 3 components manually instead.
+    // 0x19–0x24 RGB8 / RGB16 / RGB32 three-component: no counterpart for an ordinary texture → 0 (invalid on the Switch too: NVN takes them for buffer textures and vertex
+    // attributes). Buffer textures map them to the three-component formats of the 27 SDKs (nvn_fmt_to_mtl_tbuf below)
     [0x19] = N, N, N, N, N, N, N, N, N, N, N, N,
     [0x25] = E(RGBA8Unorm), E(RGBA8Snorm), E(RGBA8Uint), E(RGBA8Sint),
     [0x29] = E(RGBA16Float), E(RGBA16Unorm), E(RGBA16Snorm), E(RGBA16Uint), E(RGBA16Sint),
@@ -56,7 +55,7 @@ static const ent T[0x9D] = {
     [0x41] = X(BC1), E(BC1), E(BC2), E(BC3), X(BC1_sRGB), E(BC1_sRGB), E(BC2_sRGB), E(BC3_sRGB),
     [0x49] = E(BC4_U), E(BC4_S), E(BC5_U), E(BC5_S), E(BC7), E(BC7_sRGB), E(BC6H_S), E(BC6H_U),
     // *_UI2F / *_I2F: integer storage, read as float (conversion without normalization). Metal has no such read mode → substituted with the same-width integer format; the shader samples as integer and then converts to float;
-    // 3-component ones are handled like the 0x19 group (return 0)
+    // 3-component ones: 0 here, like the 0x19 group; a buffer texture maps them (nvn_fmt_to_mtl_tbuf)
     [0x51] = S(R8Uint), S(R8Sint), S(R16Uint), S(R16Sint), S(R32Uint), S(R32Sint),
     [0x57] = S(RG8Uint), S(RG8Sint), S(RG16Uint), S(RG16Sint), S(RG32Uint), S(RG32Sint),
     [0x5D] = N, N, N, N, N, N,
@@ -84,3 +83,23 @@ int nvn_fmt_to_mtl(int f, uint32_t *mtl, uint8_t swz[4]) {
     if (swz && e.rb == 2) { swz[0] = NVN_SWZ_A; swz[1] = NVN_SWZ_B; swz[2] = NVN_SWZ_G; swz[3] = NVN_SWZ_R; }
     return e.kind;
 }
+
+// Buffer textures (NVN TARGET_BUFFER) also take the three-component formats: the 27 SDKs add RGB8 / RGB16 / RGB32 pixel formats, valid only for a texture buffer
+// (MTLTextureTypeTextureBuffer) and with no shader write (MTLPixelFormat.h), as NVIDIA's hardware and NVN take them. A fetch returns a = 1, as Maxwell's does. The integer-read-as-float
+// group (0x5D–0x62) takes the same-width integer formats as substitutes, as the one- and two-component groups at 0x51 and 0x57 do. Every other format maps as nvn_fmt_to_mtl.
+// Before, each of these was refused (tex_buffer's red line 36) and the shader read 0
+enum { RGB8Unorm = 45, RGB8Snorm = 46, RGB8Uint = 47, RGB8Sint = 48, RGB16Unorm = 95, RGB16Snorm = 96, RGB16Uint = 97, RGB16Sint = 98, RGB16Float = 99,
+       RGB32Uint = 120, RGB32Sint = 121, RGB32Float = 122 };
+static const ent TB[0x63] = {
+    [0x19] = E(RGB8Unorm), E(RGB8Snorm), E(RGB8Uint), E(RGB8Sint),
+    [0x1D] = E(RGB16Float), E(RGB16Unorm), E(RGB16Snorm), E(RGB16Uint), E(RGB16Sint),
+    [0x22] = E(RGB32Float), E(RGB32Uint), E(RGB32Sint),
+    [0x5D] = S(RGB8Uint), S(RGB8Sint), S(RGB16Uint), S(RGB16Sint), S(RGB32Uint), S(RGB32Sint),
+};
+int nvn_fmt_to_mtl_tbuf(int f, uint32_t *mtl, uint8_t swz[4]) {
+    if (f <= 0 || f >= (int)(sizeof TB / sizeof *TB) || !TB[f].kind) return nvn_fmt_to_mtl(f, mtl, swz);
+    if (mtl) *mtl = TB[f].mtl;
+    if (swz) { swz[0] = NVN_SWZ_R; swz[1] = NVN_SWZ_G; swz[2] = NVN_SWZ_B; swz[3] = NVN_SWZ_A; }
+    return TB[f].kind;
+}
+int nvn_mtl_pf_rgb3(uint32_t pf) { return (pf >= RGB8Unorm && pf <= RGB8Sint) || (pf >= RGB16Unorm && pf <= RGB16Float) || (pf >= RGB32Uint && pf <= RGB32Float); }

@@ -31,7 +31,7 @@ class ExitToGate(unittest.TestCase):
     def setUp(self):
         self.menu = read('dm/ios/Sources/GameMenu.swift'); self.panel = read('dm/ios/Sources/GameMenuPanel.swift')
         self.front = read('dm/ios/Sources/front_ios.m'); self.settings = read('dm/ios/Sources/LauncherSettings.swift')
-        self.shortcuts = read('dm/ios/Sources/LauncherShortcuts.swift'); self.launcher = read('dm/ios/Sources/Launcher.swift')
+        self.shortcuts = read('dm/ios/Sources/LauncherShortcuts.swift') + read('dm/ios/Sources/LauncherStart.swift'); self.launcher = read('dm/ios/Sources/Launcher.swift')   # the start rule is in LauncherStart.swift
 
     def test_row_replaces_gate_at_start(self):
         self.assertIn('static let title = "Exit and return to Gate", note = "Ends the game; unsaved progress is lost"', self.menu)

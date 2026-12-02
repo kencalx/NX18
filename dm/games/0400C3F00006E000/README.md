@@ -23,6 +23,8 @@ A Switch 2 game. Brought up on the base game (v0), SDK 19.3.3 built for the Swit
 
 The full Mac build translates all 11,561. Getting there took four things, all general:
 
+Since 2026-12-02 the map has 11,558 shaders: the split takes a BAHS entry only when the archive's binary record array holds it (upstream NXNative `5df3dbe88`; [payload outside a control section](../../../docs/reference/shaders.md#a-control-sections-words-read-as-a-bahs-entry)), which drops `492c73d1f5f3d6d6` (`DrivePassShaderDefault.sharcb@0x2efac`, 0x1b4 bytes into a compute record: another vertex program's control section over the first 0x500 bytes of the code region, where the first shader has 0x200) and `9b3f57f8a4011005` (`agl_common.sharcb@0x48db4` and again `@0x50b94`, each 0x164 into a fragment record: a fragment program's control section over the first vertex shader's code). Neither is in a prewarm list, a device's pipeline list or a pair table; the v0 files were split again (2026-12-02) and give upstream's refreshed map (`54e57a7c8`) row for row.
+
 - 25 are task and mesh shaders (7 task, 18 mesh), which the split used to file as vertex and domain: [NVN2 task and mesh shaders](../../../docs/reference/shaders.md#nvn2-task-and-mesh-shaders). They draw the bushes and grass tufts beside the track.
 - 8 pixel shaders use UP2UR with masks 8 and 0x40, and one compute shader (`ab77eaee44cfef88`) SURED: [Ampere shader code](../../../docs/reference/shaders.md#ampere-shader-code-switch-2).
 - The 168 compute shaders of `DrivePassShaderDefault` that declare 48 KB of shared memory build since [Compute shared memory past 32 KB](../../../docs/reference/shaders.md#compute-shared-memory-past-32-kb); before it, the 3D scene of the title had sky and clouds over black geometry. A probe on the base game (2026-11-09) counted their dispatches from the title to the first race: all direct, of 1 to 3 workgroups, 700 to 2,400 every 300 frames before the race and 6 a frame in it, so the slices indexed modulo 512 they had before never collided here (pull request #1242).
@@ -157,6 +159,7 @@ Update 1.8.0 (v917504, SDK 21.4.0) is not on this Mac. Pull request #1116 ported
 
 ## Found on this game
 
+- [Small GPU-written sparse staging textures dropped writes across physical-page remaps](../../../docs/reference/nvn-objects.md#small-gpu-written-sparse-staging-textures-dropped-writes-across-physical-page-remaps) (upstream 4d256070b: Free Roam rideable boats destroyed after ~1.5 s in 1.8.0, [issue #3441](https://github.com/seedds/nxnative/issues/3441))
 - [Texture views made again: a texture held more views than its ways](../../../docs/reference/rendering.md#texture-views-made-again-a-texture-held-more-views-than-its-ways): the phone logs' view counts (334,052 made against 760,775 reused); the view cache grows to 64 ways and fills an emptied way first (`DM_NVN_VC_WAYS`, adapted from upstream NXNative `7ba14f791` and S2Arm `1c61e3e2e`). Open: the phone check against `=0`.
 - [Job runners that yield after every claim](../../../docs/reference/threads.md#job-runners-that-yield-after-every-claim): 19 sites in four runners, one claim in 32 yields now (2026-11-28).
 

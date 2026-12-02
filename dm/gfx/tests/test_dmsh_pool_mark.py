@@ -12,7 +12,6 @@ false (negative control) and true, draws 32 full-screen layers at 1024x1024:
 Run with DMSH_TEST_GPU=1 python3 dm/gfx/tests/test_dmsh_pool_mark.py (the times go to stderr)."""
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys

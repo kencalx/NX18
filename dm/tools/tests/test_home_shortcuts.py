@@ -92,7 +92,7 @@ class HomeShortcutsTests(unittest.TestCase):
             self.assertIn('no Guide', out)
 
     def test_types_agree_with_the_app_and_the_harness(self):
-        swift = (REPO / 'dm/ios/Sources/LauncherShortcuts.swift').read_text(encoding='utf-8')
+        swift = (REPO / 'dm/ios/Sources/LauncherShortcuts.swift').read_text(encoding='utf-8') + (REPO / 'dm/ios/Sources/LauncherStart.swift').read_text(encoding='utf-8')   # the shortcut kinds are in LauncherStart.swift
         self.assertIn('case game, launcher, guide', swift)
         self.assertIn('static let typePrefix = "dm.shortcut."', swift)
         self.assertEqual(re.findall(r'dm\.shortcut\.(\w+)', (REPO / 'dm/ios/tests/duo/project.yml').read_text(encoding='utf-8')), ['game', 'launcher', 'guide'])

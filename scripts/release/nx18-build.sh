@@ -38,7 +38,7 @@ KEYS="$HOME/keys/prod.keys"
 #   iphone: the iPhone build, for the iPhone 18 and later, the iPhone Duo and the iPad mini 8 (the A20 chip).
 #   ipad: the iPad build, for iPads with an M3 chip or later (an iPhone build does not run on an M3 or M4 iPad).
 #   Both need iOS / iPadOS 27.2 or later. Their ready-made shader pipelines are for the iPhone 18's GPU and the
-#   M3, M4 and M5 iPads' and iPad mini 8's (A20 Pro) GPUs; another device builds its own at first start, and its log names its GPU, which
+#   M3, M4 and M5 iPads' GPUs; another device builds its own at first start, and its log names its GPU, which
 #   EXTRA_ARGS=(--gpu <name>) adds to the next build.
 TARGET="iphone"
 

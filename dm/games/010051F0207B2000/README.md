@@ -17,6 +17,14 @@ Upstream NXNative's profile ([`cec5ff248`](https://github.com/seedds/nxnative/co
 - On an Apple M4 Pro (macOS 27.2.1, Xcode 27.2): the first-run clock and region screens and the interactive island tutorial; settled 300-frame samples on the island held 30 fps (33.33 ms p99) at about 2.4 GiB footprint. The ad-hoc-signed Mac app reached the island in the same route. The unsigned IPA passed its ZIP check; no device run.
 - On the Mac keyboard J confirms and K goes back; WASD moves the cursor and Shift with the arrow keys the camera (the left and right sticks).
 
+## Frame rate (upstream 8a40b9685)
+
+The profile targets 60 fps (upstream's change and upstream's measurements; not run on NX 18). The game normally asks NVN to present every two refreshes, and its update clock advances by the same two ticks. Forcing one refresh only at NVN doubled game speed. Lowering the game's own minimum gave 60 fps at normal speed on the test Mac, but the native controller kept advancing one tick under injected present delays because it measured CPU time before present.
+
+The game's interval controller now takes the [host's frame step](../../../docs/reference/frame-rate.md#a-fixed-frame-step-plays-in-slow-motion-on-a-slow-mac) and applies it through its existing interval store. The same value reaches the game's update clock, including when the host falls back to longer intervals. `DM_FPS_TARGET=0` selects the game's original controller. The rewrite finds the same function in 1.0.0 and 1.0.2 without a build ID or fixed module offset. Builds without a match keep the original pacing.
+
+On the M4 Pro, version 1.0.2 held 59.7 fps over ten settled seconds on the island tutorial, up from 30.0 fps at the stock cap. Median on-screen intervals went from 33.33 to 16.67 ms. The signed Mac app advanced 30.00 s of game time in 30.00 s of wall time over 1,800 settled frames. An injected 25 ms delay before each present brought the output to 30.0 fps and the update clock took two ticks per frame, keeping pace with wall time. The 1.0.0 match was verified offline.
+
 ## Found on this game
 
 - [Control-first shader descriptors in main](../../../docs/reference/shaders.md#control-first-shader-descriptors-in-main).

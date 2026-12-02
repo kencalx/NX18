@@ -115,6 +115,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var refreshingDevices = false
     var renewingAll = false
     var renewNote: String?           // how the last Renew All ended, in plain words (the library's alert, or Home's note)
+    var ready: ReadyNote?            // the last build or install that finished well: Beam Home's "ready" card (HomeView.swift), shown while Beam is in front
     let reminders: any ExpiryScheduler   // the day-before-expiry notifications (ExpiryReminders)
     var swapQuestion: SwapQuestion?
     struct SwapQuestion: Equatable { var gameID: UUID; var device: DeviceInfo; var victim: String; var victimTitle: String }
@@ -226,11 +227,14 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             }
             // an iPhone build's IPA, which goes to other install tools (Route B): the player's Profile as it is now goes in, as in every install Beam makes (ProfileSetup.swift)
             var req = req
-            if target.isIOS { req.profileSeed = await ProfileSetup.seed() }
+            if target.isIOS { req.profileSeed = await ProfileSetup.seed(); req.controlsSeed = await BeamControls.seed() }   // and the controls for all my games (BeamControls.swift)
+            if target.isIOS { req.gameControlsSeed = await BeamGameControls.seed(titleID: ident.titleId) }   // and this game's own touch layout and Controller choices (BeamGameControls.swift)
             let folder = checkout.folder
             let stamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value   // the NX 18 this build is made from, read as it starts
             await runScript(job, req, py: py, checkout: checkout)
             if let seed = req.profileSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
+            if let seed = req.controlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
+            if let seed = req.gameControlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
             if job.state != .cancelled, let i = games.firstIndex(where: { $0.id == id }) {
                 if case .failed(let why) = job.state { games[i].lastBuild = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp) }
                 else { games[i].lastBuild = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp) }
@@ -239,7 +243,9 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
                     if let f = games[i].artFocus { MacArtFocus.write(f, app: app) } else if games[i].artFocusStale == true { MacArtFocus.forget(app: app) }
                     if games[i].artFocusStale != nil { games[i].artFocusStale = nil; save() }
                 }
-                notify(games[i].title, ok: job.state == .done, target: target)
+                notify(games[i].title, ok: job.state == .done, target: target, game: id)
+                // a build from a newer NX 18 may know the game better than the reading saved when it was added (a profile added since: the untested warning)
+                if job.state == .done { await identifyNow(id, quiet: true) }
                 await checkRebuilds(force: true)
             }
         }
@@ -254,6 +260,14 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             if !(await Task.detached(priority: .userInitiated) { GameManual.bringDown(m) }.value) {
                 req.manual = nil
                 job.messages.append(SayEvent(msg: "The manual is still downloading from iCloud, so this build goes without it. Build again once it has downloaded."))
+            }
+        }
+        if let m = req.manual, m.path.contains("/Mobile Documents/") {   // a manual in iCloud Drive (the NX 18 folder's Documents): the script Beam starts may not open it there
+            // (macOS gives Beam the folder, not the processes it starts: "PermissionError: Operation not permitted", owner 12-02), so it gets Beam's copy in the temporary folder
+            let copy = FileManager.default.temporaryDirectory.appending(path: "BeamManual-\(UUID().uuidString).pdf")
+            if (try? FileManager.default.copyItem(at: m, to: copy)) != nil { req.manual = copy } else {
+                req.manual = nil
+                job.messages.append(SayEvent(msg: "Beam could not read the manual in iCloud Drive, so this build goes without it."))
             }
         }
         if req.artFocus != nil && !checkout.knows("--art-focus") { req.artFocus = nil }   // an NX 18 from before the option stops at it: built with the middle of the art (a Mac app's framing is still written after its build)
@@ -327,11 +341,33 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         else { tile.badgeLabel = running.isEmpty ? nil : "…" }
     }
     private func askToNotify() { SystemExpiryScheduler.askToNotify() }
-    func notify(_ title: String, ok: Bool, target: BuildRequest.Target) {
+    /// A build or install's end: Home's card while Beam is in front (a finished one only), else a notification. installedOn: the device an install went to; nil for a build
+    func notify(_ title: String, ok: Bool, target: BuildRequest.Target, game: UUID? = nil, installedOn: String? = nil) {
+        if ok, let game, NSApp.isActive {
+            ready = ReadyNote(game: game, title: title,
+                              line: installedOn.map { "Installed on \($0)" } ?? (target == .mac ? "Ready to play" : "Ready to install on your \(target.shown)"))
+        }
         guard !NSApp.isActive else { return }   // the window says it already
         let c = UNMutableNotificationContent()
         c.title = ok ? "\(title) is built" : "\(title): the build stopped"
         c.body = ok ? (target == .mac ? "Ready to play on this Mac." : "Ready to install on your \(target.shown).") : "Open Beam to see why."
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    }
+}
+
+/// A finished build or install, for Beam Home's card: the game, its name and one line on what is ready. Each a new id, so the same game finishing twice shows twice
+struct ReadyNote: Equatable, Identifiable {
+    let id = UUID()
+    let game: UUID, title: String, line: String
+}
+
+extension Library {
+    /// The library's games by name, A to Z, as Finder sorts names (numbers in order, case and accents aside); the order they were added in breaks a tie.
+    /// The library list shows them so; Beam Home keeps its own order (most recently played first)
+    var alphabetical: [LibraryGame] {
+        games.enumerated().sorted { a, b in
+            let c = a.element.title.localizedStandardCompare(b.element.title)
+            return c == .orderedSame ? a.offset < b.offset : c == .orderedAscending
+        }.map(\.element)
     }
 }

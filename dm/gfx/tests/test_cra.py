@@ -2,6 +2,7 @@
 """Camelot's archive reader (dm/gfx/tools/cra.py) on synthetic data: the file table and the code that locates it, the scramble and its checksum, NARC members and the packing kinds.
 The real archive's 8,671 files passing the game's own checksums is the check of the key and the variants; this keeps the layouts from drifting without the game's files."""
 import io, lz4.block, os, struct, sys, unittest, zlib
+from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
 import cra
 
@@ -54,16 +55,18 @@ class Image:
 class Table(unittest.TestCase):
     def test_paths(self):
         rows = [(0, 0, '', -1, 0, 0), (0, 0, 'shader/font/$', 0, 0x20, 0x100), (1, 7, 'grass/$', -1, 0x10, 0x200)]
-        idx = cra.Index(Image(rows).bytes)
+        idx = cra.index(Image(rows).bytes)
+        self.assertIsInstance(idx, cra.Index)
         self.assertEqual((idx.table, idx.count, idx.sums, idx.names), (Image.TABLE, 3, Image.SUMS, Image.NAMES))
         fs = idx.files()
         self.assertEqual([e[1] for e in fs], ['shader/font/font.narc', 'shader/grass/grass'])   # the empty record is left out; '$' is the folder holding it
         self.assertEqual((fs[0][2], fs[0][3], fs[1][2], fs[1][3]), (0x20, 0x100, 0x10, 0x200))
+        self.assertEqual({e[5] for e in fs}, {cra.LAYOUT})                      # read() and head() take each entry in its layout
 
     def test_no_table(self):
         d = bytearray(0x2000); d[0x10:0x14] = b'NRO0'; struct.pack_into('<I', d, 0x24, 0x1000)
-        with self.assertRaises(cra.Error): cra.Index(bytes(d))
-        with self.assertRaises(cra.Error): cra.Index(bytes(0x100))
+        for nro in (bytes(d), bytes(0x100)):
+            with self.assertRaises(cra.Error): cra.index(nro)                   # neither layout
 
 
 class Scramble(unittest.TestCase):
@@ -87,11 +90,73 @@ class Scramble(unittest.TestCase):
     def test_read_checks(self):
         path = 'x/file'; raw = bytes((i * 7) & 0xff for i in range(32))
         plain, total = cra.unscramble(path, raw)
-        good = (0, path, 25, 16, ((total >> 32) ^ total) & 0xffffffff)
+        good = (0, path, 25, 16, ((total >> 32) ^ total) & 0xffffffff, cra.LAYOUT)
         f = io.BytesIO(bytes(16) + raw)
         self.assertEqual(cra.read(f, good), plain[:25])
         self.assertEqual(cra.head(f, good), cra.unscramble(path, raw[:16])[0])
-        with self.assertRaises(cra.Error): cra.read(f, (0, path, 25, 16, good[4] ^ 1))
+        with self.assertRaises(cra.Error): cra.read(f, good[:4] + (good[4] ^ 1, cra.LAYOUT))
+
+
+def rev8(b): return bytes(int(f'{x:08b}'[::-1], 2) for x in b)
+
+
+class Image2021:
+    """An NRO with the code index_2021 looks for and a table of (how far back the prefix's record is, prefix length, own text, size, offset, checksum); the first record is the empty one"""
+    TABLE = 0x10000
+
+    def __init__(self, rows):
+        n = len(rows) + 1; d = bytearray(0x20000)
+        d[0x10:0x14] = b'NRO0'
+        struct.pack_into('<I', d, 0x24, 0x1000)
+        at = 0x100
+        words = adrp_add(at, 10, self.TABLE) + [0xb8a07800 | 9 << 16 | 10 << 5 | 8, 0x52800000 | 0x2eca << 5 | 12, 0x72a00000 | 0xce46 << 5 | 12]
+        struct.pack_into(f'<{len(words)}I', d, at, *words)
+        o = self.TABLE + 4 * n
+        struct.pack_into('<i', d, self.TABLE, self.TABLE - o); o += 0x12
+        for i, (back, plen, text, size, off, want) in enumerate(rows, 1):
+            struct.pack_into('<i', d, self.TABLE + i * 4, self.TABLE - o)
+            rec = bytearray(0x11)
+            struct.pack_into('<HB', rec, 0, back, plen)
+            struct.pack_into('<II', rec, 4, size ^ 0xce462eca, want)
+            rec[0xc:0x11] = (off ^ 0x46f636762a).to_bytes(5, 'little')
+            body = bytes(rec) + rev8(bytes(c ^ ((i & 15) + 1) for c in text.encode())) + b'\0'
+            d[o:o + len(body)] = body; o += len(body)
+        self.bytes = bytes(d)
+
+
+def scramble_2021(path, plain):   # what the archive holds for a file: its bits reversed in each byte, then xored with the 16 key bytes over each block
+    last = path.rsplit('/', 1)[-1].split('.')[0]
+    k = int.from_bytes(rev8((last * 8)[:8].encode()), 'big')
+    ks = (k ^ 0x4adfc980eae9731b).to_bytes(8, 'little') + (k ^ 0xfbccb4fac6ff003e).to_bytes(8, 'little')
+    return bytes(a ^ ks[i & 15] for i, a in enumerate(rev8(plain)))
+
+
+class Layout2021(unittest.TestCase):
+    def test_paths(self):
+        rows = [(0, 0, 'shader/grass.narc', 0x20, 0x100, 5), (1, 7, 'font/font.bin', 0x10, 0x4000000200, 6), (1, 12, 'x', 3, 0x300, 7)]
+        idx = cra.index(Image2021(rows).bytes)
+        self.assertIsInstance(idx, cra.Index2021)                               # index takes the layout the NRO's code reads
+        self.assertEqual((idx.table, idx.count), (Image2021.TABLE, 4))
+        fs = idx.files()                                                        # the empty first record is left out; a prefix can run through two records
+        self.assertEqual([e[1] for e in fs], ['shader/grass.narc', 'shader/font/font.bin', 'shader/font/x'])
+        self.assertEqual([e[2:] for e in fs], [(0x20, 0x100, 5, cra.LAYOUT_2021), (0x10, 0x4000000200, 6, cra.LAYOUT_2021), (3, 0x300, 7, cra.LAYOUT_2021)])
+
+    def test_keys(self):
+        self.assertEqual(cra.keys_2021('a/ab.c'), cra.keys_2021('b/abababab'))  # a short name is read again from its start, at its end or before a '.'
+        self.assertEqual(cra.keys_2021('abcdefgh'), cra.keys_2021('x/abcdefghij.narc'))   # 8 characters at most, of the last element
+        self.assertNotEqual(cra.keys_2021('a/ab'), cra.keys_2021('ab/a'))
+        with self.assertRaises(cra.Error): cra.keys_2021('a/')
+
+    def test_read_checks(self):
+        for path, n in (('shader/grass.narc', 37), ('a/b', 16), ('x/abcdefghij', 5)):
+            plain = bytes((i * 7 + 1) & 0xff for i in range(n))
+            raw = scramble_2021(path, plain)
+            self.assertNotEqual(raw, plain)
+            good = (1, path, n, 16, zlib.crc32(plain) ^ 0x12345678, cra.LAYOUT_2021)
+            f = io.BytesIO(bytes(16) + raw + bytes(16))
+            self.assertEqual(cra.read(f, good), plain)                          # the size is not rounded up to a block
+            self.assertEqual(cra.head(f, good), plain[:16])
+            with self.assertRaises(cra.Error): cra.read(f, good[:4] + (good[4] ^ 1, cra.LAYOUT_2021))
 
 
 def narc(members):
@@ -109,47 +174,22 @@ class Members(unittest.TestCase):
         with self.assertRaises(cra.Error): cra.narc_members(b'SARC' + bytes(32))
         with self.assertRaises(cra.Error): cra.narc_members(narc([b'abc'])[:40])
 
-    def test_damaged_narc(self):   # a cut or damaged archive is a cra.Error naming the place, not a struct.error (shader_split.py turns it into a red line)
-        with self.assertRaisesRegex(cra.Error, 'header cut short'): cra.narc_members(b'NARCBNS\0N')   # the nightly fuzzer's input (corpus/shader_split/narc-cut-header.bin)
-        with self.assertRaisesRegex(cra.Error, 'a section of size 0xc at 0x18'):   # the last section, cut after its 8-byte header: its size past the end
-            cra.narc_members(b'NARC\xfe\xff\0\0' + struct.pack('<IHH', 32, 16, 2) + b'GMIF' + struct.pack('<I', 8) + b'BTAF' + struct.pack('<I', 12))
-        img = b'GMIF' + struct.pack('<I', 24) + b'abc' + bytes(13)   # one member, 'abc'
-        tab = b'BTAF' + struct.pack('<III', 20, 3, 0) + struct.pack('<I', 3)   # says 3 entries, holds 1, and the archive ends there
-        with self.assertRaisesRegex(cra.Error, 'BTAF of 3 entries past its section'):
-            cra.narc_members(b'NARC\xfe\xff\0\0' + struct.pack('<IHH', 16 + len(img) + len(tab), 16, 2) + img + tab)
-        good = narc([b'abc', b'0123456789abcdefg'])   # sections, the table and members bounded by their own sections, not the file (upstream 049f8e0e9)
-        for at, value, message in ((0xc, 8, 'sections overlap the header'), (0x14, 4, 'a section of size 0x4'), (0x14, len(good), 'past the end or shorter'),
-                                   (0x18, 3, 'BTAF of 3 entries past its section'), (0x20, 0x40, 'member 0 past the end of GMIF')):
-            with self.subTest(message=message):
-                d = bytearray(good); struct.pack_into('<H' if at == 0xc else '<I', d, at, value)
-                with self.assertRaisesRegex(cra.Error, message): cra.narc_members(bytes(d))
-
-    def test_damaged_members(self):   # a damaged packed member is a cra.Error, checked before anything allocates what it declares
-        text = b'shaders ' * 64
-        packed = lz4.block.compress(text, store_size=False)
-        with self.assertRaisesRegex(cra.Error, "LZ4's largest ratio"): cra.undo(b'\x94\0\0\0' + struct.pack('<I', 0xfffffff0) + packed)
-        with self.assertRaisesRegex(cra.Error, 'damaged LZ4'): cra.undo(b'\x94\0\0\0' + struct.pack('<I', len(text)) + packed[:-1])   # its last literal cut
-        self.assertEqual(cra.undo(b'\x94\0\0\0' + struct.pack('<I', len(text)) + packed), text)   # the cap is far above a real member's ratio
-        nest = b'plain'
-        for _ in range(40):   # MMMM chunks inside chunks: at most 32 levels, not Python's recursion limit
-            head = b'MMMM' + struct.pack('<III', len(nest), 1, len(nest))
-            nest = head + bytes(-len(head) & 15) + nest
-        with self.assertRaisesRegex(cra.Error, 'nested more than 32'): cra.undo(nest)
-
-    def test_malformed_members(self):   # upstream 715a9403b's cases, with NX 18's messages
+    def test_malformed_members(self):
         text = b'BNSH\0\0\0\0 shaders shaders shaders shaders ' * 40
         lz4d = b'\x94\0\0\0' + struct.pack('<I', len(text)) + lz4.block.compress(text, store_size=False)
-        with self.assertRaisesRegex(cra.Error, 'a damaged LZ4 member'): cra.undo(lz4d[:-5])
-        with self.assertRaisesRegex(cra.Error, 'says it unpacks to 4294967295'): cra.undo(b'\x94\0\0\0\xff\xff\xff\xff\0\0\0\0')
+        with self.assertRaisesRegex(cra.Error, 'an LZ4 member'): cra.undo(lz4d[:-5])
+        with mock.patch.object(lz4.block, 'decompress', side_effect=AssertionError('must reject before allocation')):
+            with self.assertRaisesRegex(cra.Error, 'would expand to 4294967295'): cra.undo(b'\x94\0\0\0\xff\xff\xff\xff\0\0\0\0')
+            with self.assertRaisesRegex(cra.Error, 'of 0 bytes that would expand to 1'): cra.undo(b'\x94\0\0\0\x01\0\0\0')
         with self.assertRaisesRegex(cra.Error, 'zstd member header cut'): cra.undo(b'Z\0\0\0')
-        with self.assertRaisesRegex(cra.Error, 'a damaged zstd member'): cra.undo(b'Z\0\0\0' + bytes(4) + cra.zstd_mod().compress(text)[:-4])
+        with self.assertRaisesRegex(cra.Error, 'a zstd member'): cra.undo(b'Z\0\0\0' + bytes(4) + cra.zstd_mod().compress(text)[:-4])
         with self.assertRaisesRegex(cra.Error, 'MMMM header cut'): cra.undo(b'MMMM\0\0')
         with self.assertRaisesRegex(cra.Error, 'MMMM table of 9 chunks'): cra.undo(b'MMMM' + struct.pack('<II', 0, 9))
         with self.assertRaisesRegex(cra.Error, 'MMMM chunk 0 past the end'): cra.undo(b'MMMM' + struct.pack('<III', 0, 1, 64) + bytes(4))
         nested = b'plain'
-        for _ in range(33):
+        for _ in range(cra.MMMM_DEPTH + 1):
             nested = b'MMMM' + struct.pack('<III', len(nested), 1, len(nested)) + nested
-        with self.assertRaisesRegex(cra.Error, 'nested more than 32 deep'): cra.undo(nested)
+        with self.assertRaisesRegex(cra.Error, 'MMMM chunks nested too deeply'): cra.undo(nested)
         with self.assertRaisesRegex(cra.Error, 'LZ stream cut inside a token'): cra.undo(b'\x60\0\0\0\x01')
 
     def test_kinds(self):

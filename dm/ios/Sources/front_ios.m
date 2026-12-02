@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #include "front.h"
 #include "front_setting.h"   // the present's notes for the in-game menu's rows, shared with the Mac (dm_setting_why)
+#include "pad_map.h"   // the Controls page's Controller rows, live from the in-game menu (dm_setting_live)
 #include "hle.h"
 #include "dm.h"
 #include "front_drawable.h"   // DM_DRAWABLE_COUNT
@@ -171,6 +172,7 @@ static void tv_attach(void);
 - (void)applyVitals:(int)level;
 @end
 static DmRootVC *g_root;
+static void dm_toasts_follow(void);
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
 static BOOL g_pictured;   // the game's first picture was reported (front_picture_shape); main thread
 // The drawable at the picture's render size (front_picture_size, DmGameView picturePixels) wherever the present scales the picture bilinearly: Upscaling Standard, or Picture
@@ -243,10 +245,12 @@ static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "
 }
 // The game view, the pad and the frame-rate counter are made once the launcher has set the switches they read (DM_SHOW_FPS, DM_METAL_HUD); the host's loading began at app launch (main.m)
 - (void)startGame {
+    dm_toasts_follow();   // the play record's low-battery note over the game (dm_game_toast)
     if (self.game) return;
     if (!getenv("DM_PLAY_AT")) {   // a start without the settings screen (or its Play): the start's timeline counts from here (dm/host/hle_lifecycle.c; the screen's Play sets it, Launcher.swift)
         struct timespec w; clock_gettime(CLOCK_REALTIME, &w); char v[32]; snprintf(v, sizeof v, "%lld.%06ld", (long long)w.tv_sec, w.tv_nsec / 1000); setenv("DM_PLAY_AT", v, 1);
     }
+    (void)dm_pad_map();     // the player's controller map (pad_map.h) read from the environment now, on the main thread before the in-game menu can change it (dm_setting_live)
     dm_cloud_saves_env();   // DM_SAVE_SYNC from the launcher's Cloud saves pick, before the game's first save mount reads it (CloudSaves.m, save_sync.h)
     dm_profile_env();       // the Profile's name and picture for the games, also at a start that skipped the Gate (NX18Profile.swift; a cheap look at the NX 18 folder within 1 s)
     dm_play_record_event(1);   // the play record's session (PlayRecord.swift, on the device only)
@@ -404,8 +408,10 @@ UIViewController *front_ios_root(void) { return [DmRootVC new]; }
 
 // A TV (cable or AirPlay): iOS gives the app the TV as a scene of its own instead of mirroring the phone. The game's view moves there, 16:9 fills the TV, and the game is
 // docked as a Switch on its dock (1080p, the operation mode change notification); the phone keeps the pad. Unplugging puts the view back and the mode the game had before
+// During the Gate the TV shows the Gate's own display-only copy at 16:9 (Launcher.swift LauncherTV, a child of this view controller); Play takes it away before the game's view comes
 @interface DmTVVC : UIViewController
 @end
+void dm_tv_gate_screen(void *root);   // Launcher.swift: a TV's root (NULL: gone), for the Gate's TV copy
 @implementation DmTVVC
 - (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor = UIColor.blackColor; }
 - (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; for (UIView *v in self.view.subviews) v.frame = dm_aspect_fit(self.view.bounds, g_picture_aspect); }
@@ -503,6 +509,9 @@ bool dm_setting_live(const char *env, const char *value) {
         return true;
     }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
+    // The Controller rows (Button layout, Swap sticks, Invert camera, Stick dead zone, Motion controls and sensitivity): the host's map replaced at once (pad_map.h), and the phone's
+    // motion sensors follow Motion controls (DmGamepad.m sensors_apply)
+    if (pad_map_env(env)) { if (value) { dm_pad_map_reload(front_env_copy); dm_gamepad_motion_changed(); } return true; }
     if (!strcmp(env, "DM_LOW_POWER_CAP")) { if (value) dm_low_power_cap_set(atoi(value) != 0); return true; }   // the 30 fps hold in Low Power Mode (hle_nvn.c thermal_capped), at its next sample
     // Frame generation: off steps aside within a second (nvn_framegen.inc fg_power_why reads DM_FRAMEGEN with the preset, under this lock); on comes back as fast if it started on,
     // else waits for the next start, as its status line says (dm_setting_why)
@@ -527,6 +536,7 @@ const char *dm_setting_why(const char *env) {
         return onTV ? "The TV shows the whole picture" : g_root.split ? "Applies in landscape only" : NULL;
     }
     if (!strcmp(env, "DM_OPMODE")) return g_tv_mode_was >= 0 ? "Held at Docked while a TV is connected" : NULL;   // the pick applies once it is unplugged (dm_setting_live)
+    if (!strcmp(env, "DM_MOTION")) return front_setting_motion_why(env, dm_pad_map_motion_started_off(), !(dm_pad_map().flags & PAD_MAP_MOTION_OFF));   // front_setting.h
     if (!strcmp(env, "DM_TOUCH_SIZE") || !strcmp(env, "DM_TOUCH_OPACITY") || !strcmp(env, "DM_TOUCH_HAPTICS")) {
         if (!dm_gamepad_touch_hidden()) return NULL;
         return !strcmp(env, "DM_TOUCH_SIZE") ? "Only sizes the menu button now" : "Touch controls are hidden";   // the menu button and the counter still follow the size
@@ -549,8 +559,9 @@ bool dm_setting_working(const char *env) { return env && g_root.game && !strcmp(
     self.window.rootViewController = [DmTVVC new];
     self.window.hidden = NO;   // without a window iOS goes on mirroring the phone; not key, so the phone's window keeps the keyboard
     g_tv = self.window; tv_attach();
+    dm_tv_gate_screen((__bridge void *)self.window.rootViewController);   // while the Gate is up, its TV copy goes there (Launcher.swift LauncherTV; nothing once the game runs)
 }
-- (void)sceneDidDisconnect:(UIScene *)s { if (g_tv == self.window) tv_detach(); self.window = nil; }
+- (void)sceneDidDisconnect:(UIScene *)s { if (g_tv == self.window) { tv_detach(); dm_tv_gate_screen(NULL); } self.window = nil; }
 @end
 
 // Thermal state and screen brightness for the power and present rows every 300 frames (hle_nvn.c; its weak defaults return -1 on the Mac). thermalState: 0 nominal, 1 fair, 2 serious, 3 critical.
@@ -1064,4 +1075,74 @@ void front_ios_focus_event(int ev) {
             if (g_session_off) front_ios_audio_session();
             front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_gfx_inactive(0); probe_arm(); dm_play_record_event(1); dm_movie_active(1); break;   // dm_movie_active: a movie decoder iOS ended waits for this to start again (hle_movie_vt.h)
     }
+}
+
+// MARK: The save icon and the game toast (the owner's console touches, X2.0)
+
+// The save icon: while the game commits its save (hle_fs.c, front_save_event 1), a small turning arrows glyph at the bottom centre, between the sticks, for 2 s after the
+// last Commit; once the save reached the cloud folder (save_sync.c, 2), a cloud tick for 1.6 s. Over the game's view only (not in the game's own captures); still under
+// Reduce Motion. The host calls it from its threads: only queued here
+static UIImageView *g_save_icon; static uint64_t g_save_gen;
+static void save_icon_show(int kind) {
+    UIView *v = g_root.view;
+    if (!v || !g_root.game || !g_root.launched) return;
+    if (!g_save_icon) {
+        g_save_icon = [UIImageView new];
+        g_save_icon.tintColor = UIColor.whiteColor; g_save_icon.contentMode = UIViewContentModeScaleAspectFit; g_save_icon.alpha = 0; g_save_icon.userInteractionEnabled = NO;
+        g_save_icon.layer.shadowColor = UIColor.blackColor.CGColor; g_save_icon.layer.shadowOpacity = 0.5; g_save_icon.layer.shadowRadius = 3; g_save_icon.layer.shadowOffset = CGSizeZero;
+        g_save_icon.isAccessibilityElement = NO;
+        [v addSubview:g_save_icon];
+    }
+    UIEdgeInsets sa = v.safeAreaInsets; CGFloat s = 22;
+    g_save_icon.frame = CGRectMake((v.bounds.size.width - s) / 2, v.bounds.size.height - MAX(sa.bottom, 8) - s - 10, s, s);
+    [v bringSubviewToFront:g_save_icon];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
+    [g_save_icon.layer removeAnimationForKey:@"turn"];
+    g_save_icon.image = [UIImage systemImageNamed:kind == 2 ? @"checkmark.icloud" : @"arrow.triangle.2.circlepath" withConfiguration:cfg];
+    if (kind == 1 && !UIAccessibilityIsReduceMotionEnabled()) {
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        a.fromValue = @0; a.toValue = @(2 * M_PI); a.duration = 1.0; a.repeatCount = HUGE_VALF;
+        [g_save_icon.layer addAnimation:a forKey:@"turn"];
+    }
+    [UIView animateWithDuration:0.2 animations:^{ g_save_icon.alpha = 0.85; }];
+    uint64_t gen = ++g_save_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC * (kind == 2 ? 1.6 : 2.0))), dispatch_get_main_queue(), ^{
+        if (gen != g_save_gen) return;   // a later Commit or send keeps it up
+        [UIView animateWithDuration:0.3 animations:^{ g_save_icon.alpha = 0; } completion:^(BOOL done) { if (done && gen == g_save_gen) [g_save_icon.layer removeAnimationForKey:@"turn"]; }];
+    });
+}
+void front_save_event(int kind) { dispatch_async(dispatch_get_main_queue(), ^{ save_icon_show(kind); }); }
+
+// The game toast: a capsule at the top centre with an SF Symbol and one line, about 5 s (a newer one replaces it); VoiceOver says it. Main thread
+static UIView *g_toast; static uint64_t g_toast_gen;
+void dm_game_toast(NSString *text, NSString *symbol) {
+    UIView *v = g_root.view;
+    if (!v || !text.length) return;
+    [g_toast removeFromSuperview];
+    UIView *box = [UIView new]; box.userInteractionEnabled = NO;
+    box.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.82]; box.layer.cornerRadius = 18; box.layer.cornerCurve = kCACornerCurveContinuous;
+    UIImageView *im = [[UIImageView alloc] initWithImage:symbol.length ? [UIImage systemImageNamed:symbol withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]] : nil];
+    im.tintColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.45 alpha:1];   // NX 18's coral
+    UILabel *lb = [UILabel new]; lb.font = dm_ui_font(15, UIFontWeightSemibold); lb.textColor = UIColor.whiteColor; dm_ui_label_text(lb, text);
+    [lb sizeToFit]; CGFloat iw = im.image ? 22 : 0, w = MIN(lb.bounds.size.width + iw + 36, v.bounds.size.width - 32), h = 36;
+    im.frame = CGRectMake(14, (h - 20) / 2, 20, 20); lb.frame = CGRectMake(14 + iw + (iw ? 6 : 0), 0, w - 28 - iw - (iw ? 6 : 0), h);
+    [box addSubview:im]; [box addSubview:lb];
+    box.frame = CGRectMake((v.bounds.size.width - w) / 2, MAX(v.safeAreaInsets.top, 8) + 8, w, h);
+    box.alpha = 0; [v addSubview:box]; g_toast = box;
+    [UIView animateWithDuration:0.25 animations:^{ box.alpha = 1; }];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, text);
+    uint64_t gen = ++g_toast_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (gen != g_toast_gen) return;
+        [UIView animateWithDuration:0.3 animations:^{ box.alpha = 0; } completion:^(BOOL d) { (void)d; if (gen == g_toast_gen) { [box removeFromSuperview]; g_toast = nil; } }];
+    });
+}
+// The play record's low-battery note (PlayRecord.swift lowBatteryNote) shown as the game toast, with a battery glyph
+static void dm_toasts_follow(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:@"dm.playRecord.lowBattery" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            NSString *t = n.userInfo[@"text"]; if ([t isKindOfClass:NSString.class]) dm_game_toast(t, @"battery.25percent");
+        }];
+    });
 }

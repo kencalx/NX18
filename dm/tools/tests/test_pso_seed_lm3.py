@@ -37,9 +37,12 @@ class Committed(unittest.TestCase):
         # then the 73 R rows of the 2026-11-16 session (build 29dcbb4d) the list lacked, less its geometry-path rows,
         # then the 9 R rows of the 2026-11-17 runs (chain ae1dd68dc11c) the list lacked, less its geometry-path rows,
         # then the 19 R rows upstream's seed import 68e2c10c3 added that the list lacked (2026-11-29, fourth check)
-        self.assertEqual(pso_seed.counts(keep), {'S': 5317, 'R': 807, 'C': 1, 'M': 0, 'rows': 6125})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6125)
-        self.assertEqual(pso_seed.counts(keep[6106:]), {'S': 0, 'R': 19, 'C': 0, 'M': 0, 'rows': 19})
+        self.assertEqual(pso_seed.counts(keep), {'S': 5317, 'R': 834, 'C': 1, 'M': 0, 'rows': 6152})   # 5 rows of 2026-12-01 (the owner's Ghost Gallery run), 14 of the final upstream check
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6152)
+        self.assertEqual(pso_seed.counts(keep[6106:6125]), {'S': 0, 'R': 19, 'C': 0, 'M': 0, 'rows': 19})
+        self.assertEqual(pso_seed.counts(keep[6125:6133]), {'S': 0, 'R': 8, 'C': 0, 'M': 0, 'rows': 8})   # upstream's seed imports of the 2026-11-30 (fifth) check
+        self.assertEqual(pso_seed.counts(keep[6133:6138]), {'S': 0, 'R': 5, 'C': 0, 'M': 0, 'rows': 5})   # the owner's Ghost Gallery run (2026-12-01)
+        self.assertEqual(pso_seed.counts(keep[6138:]), {'S': 0, 'R': 14, 'C': 0, 'M': 0, 'rows': 14})   # upstream's seed imports of the 2026-12-01 (final) check, last
         self.assertEqual(pso_seed.counts(keep[:6097]), {'S': 5317, 'R': 779, 'C': 1, 'M': 0, 'rows': 6097})
         self.assertEqual(pso_seed.counts(keep[:6024]), {'S': 5317, 'R': 706, 'C': 1, 'M': 0, 'rows': 6024})
         self.assertEqual(pso_seed.counts(keep[:5932]), {'S': 5317, 'R': 614, 'C': 1, 'M': 0, 'rows': 5932})

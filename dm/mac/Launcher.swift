@@ -255,7 +255,7 @@ public func dmMacFirstSync() -> Int32 {
     f.kind = .mac
     f.hz = NSScreen.screens.map(\.maximumFramesPerSecond).max()
     f.haptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
-    f.controller = !GCController.controllers().isEmpty
+    f.readControllers()   // connected, Nintendo ones only, customized in System Settings (LauncherPanel.swift)
     f.tv = false
     if let dev = MTLCreateSystemDefaultDevice() { f.metalFX = MTLFXSpatialScalerDescriptor.supportsMetal4FX(dev) }   // Metal 4 itself: launcher.c refused a Mac without it (dm_mac_metal4_missing)
     // nvn_mtl.m's capture profile (pso4_capture): Metal's capture layer, which the environment the host inherits loads (MTL_CAPTURE_ENABLED=1 or METAL_CAPTURE_ENABLED=1); asked
@@ -453,7 +453,7 @@ struct LauncherView: View {
             NX18Rails(axis: .horizontal, flowing: true)   // one cycle, then still; an input runs one more (GW19, LauncherRow.swift)
             GatePanel(m: m, pages: $pages, focus: focus, padShown: focus != nil, quiet: cardOpen, glyphs: NXPadGlyphs(), status: cloudStatus,
                       savesInNX18Folder: cloudPlace.inNX18, gateAtStartLocked: false, footer: AnyView(panelFooter), acknowledgements: MacNoticesWindow.url != nil,
-                      touched: { _ in focus = nil; NX18RailsIdle.pulse() }, act: act)
+                      account: AnyView(NX18ProfileBadge(open: { cardOpen = true })), touched: { _ in focus = nil; NX18RailsIdle.pulse() }, act: act)
                 .frame(maxHeight: .infinity)
                 .accessibilityHidden(framing != nil)
                 .overlay { if framing != nil { Color.black.opacity(0.5).contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true) } }   // Adjust Art: the settings wait, dimmed
@@ -485,6 +485,7 @@ struct LauncherView: View {
         .onChange(of: focus) { NX18RailsIdle.pulse() }
         .onAppear { if m.skipAtStart == show { m.skipAtStart = !show } }   // Gate at start (Customize) is the Mac's "Show this window at launch"
         .onChange(of: m.skipAtStart) { _, skip in show = !skip }
+        .onChange(of: cardOpen) { if !cardOpen { m.takeControlsDefault() } }   // the card's Profile switch or a folder connected there: the controls for all my games follow
         .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in look = NX18Appearance.current; NSApp.keyWindow?.appearance = look.appearance }
         .sheet(isPresented: $aboutShown) {
             if let a = extras.about { AboutGameSheet(about: a, name: name, art: extras.art, focus: artFocus, tint: extras.tint) }
@@ -574,6 +575,7 @@ struct LauncherView: View {
             switch p {
             case .customize: focus = .door("customize")
             case .cloud: focus = .door("cloud")
+            case .controls: focus = .door("controls")
             case .options(let env): focus = pages.isEmpty ? .tile(env) : .row(env)
             default: focus = map.lines.first?.first
             }
@@ -584,9 +586,9 @@ struct LauncherView: View {
     private func press(_ f: LauncherFocus) {
         switch f {
         case .preset(let p): m.applyPreset(p)
-        case .backToPreset: m.backToBase()
         case .door("customize"): pages.append(.customize); focus = .pageBack
         case .door("cloud"): pages.append(.cloud); focus = .pageBack
+        case .door("controls"): pages.append(.controls); focus = .pageBack
         case .tile(let env), .row(let env):
             guard let s = m.gateRow(env), m.editable(s) else { return }
             if s.kind == "choice", (s.options?.count ?? 0) >= 3 { pages.append(.options(env)); focus = .option(env, m.shown(s)) }
@@ -597,6 +599,7 @@ struct LauncherView: View {
         case .action("gate"): m.skipAtStart.toggle()
         case .action("cloud.choose"): act(.chooseCloudFolder)
         case .action("cloud.off"): act(.confirmCloudOff)
+        case .action("controls.all"): if m.controlsShare == .ready { m.useControlsForAllGames() }
         case .pageBack: _ = key(.escape)
         case .reset: if m.changed { act(.confirmReset) }
         case .acknowledgements: act(.acknowledgements)
@@ -610,7 +613,6 @@ struct LauncherView: View {
         case .main:
             if m.hasPresets {
                 lines.append(m.offeredPresets.map { LauncherFocus.preset($0) })
-                if m.activePreset == nil { lines.append([.backToPreset]) }
             }
             if !m.gateFirstTiles.isEmpty { lines.append(m.gateFirstTiles.map { LauncherFocus.tile($0) }) }
             lines.append([.door("customize"), .door("cloud")])
@@ -618,14 +620,17 @@ struct LauncherView: View {
         case .customize:
             lines.append([.pageBack])
             for g in m.gateCustomizeGroups { lines += g.rows.map { [LauncherFocus.row($0.env)] } }
+            if m.gateControlsDoor { lines.append([.door("controls")]) }   // the Controls page (LauncherPanel.swift controlsDoor), before the app's own choices
             lines.append([.action("gate")])
             if MacNoticesWindow.url != nil { lines.append([.acknowledgements]) }
             lines.append([.reset])
         case .cloud:
             lines += [[.pageBack], [.action("cloud.choose")]]
             if cloudStatus != .off { lines.append([.action("cloud.off")]) }
-        case .touch:
-            lines.append([.pageBack]); lines += m.gateTouchRows.map { [LauncherFocus.row($0.env)] }
+        case .controls:   // the Controller group, then the Touch controls group (none on the Mac)
+            lines.append([.pageBack]); lines += m.gateControllerRows.map { [LauncherFocus.row($0.env)] }
+            if !m.gateControllerRows.isEmpty, m.controlsButton { lines.append([.action("controls.all")]) }   // Use for all my games, at the foot of the Controller group
+            lines += m.gateTouchRows.map { [LauncherFocus.row($0.env)] }
         case .options(let env):
             lines.append([.pageBack]); lines += (m.gateRow(env)?.options ?? []).map { [LauncherFocus.option(env, $0[0])] }
         }
@@ -1352,9 +1357,13 @@ public func dmMacLauncher() -> Int32 {
             fputs("launcher: settings window off (hold Option at launch to show it)\n", stderr)
             return SaveCheck.withoutWindow() ? 2 : 0
         }
+        // The controls for all my games (remap-design §5): the NX 18 folder's when newer, else the Mac's copy goes there (the Mac's in-game menu writes the Mac's copy alone);
+        // a cheap look within 1 s, with the Profile and NX 18 folder on for this game. A start without the window reads the Mac's copy (launcher.c controls_env)
+        if NX18Controls.profileOn(.standard), let folder = NX18FolderSync.folderURL() { NX18ControlsSync.look(local: NX18Controls.localRoot(), folder: folder) }
         let model = LauncherModel(file.settings)
         model.takeList(file)   // the console, the drawn presets and the stored base preset
-        model.follow(macDeviceFacts, on: [.GCControllerDidConnect, .GCControllerDidDisconnect, NSApplication.didChangeScreenParametersNotification])
+        model.follow(macDeviceFacts, on: [.GCControllerDidConnect, .GCControllerDidDisconnect, .GCControllerUserCustomizationsDidChange, NSApplication.didBecomeActiveNotification,
+                                          NSApplication.didChangeScreenParametersNotification])
         let app = NSApplication.shared, launcher = Launcher(model)
         app.setActivationPolicy(.regular)
         app.delegate = launcher

@@ -51,6 +51,7 @@ static uint8_t *frostbite(uint8_t *base, uint8_t *inst) {
 }
 
 static void check(int which) {
+    int uc = which >= 32 && which <= 36 ? which + 9 : which >= 38 && which <= 41 ? which + 8 : 0;   // Unity NVN cases, in upstream's numbering (41 to 49) so its test logic reads the same
     size_t len = 0x13000000;
     uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(base != MAP_FAILED);
@@ -127,16 +128,50 @@ static void check(int which) {
         strcpy(g_mod[0].build_id, "3c10ec35c5ef4c3686b4053afb0e58e7");
         *(uintptr_t *)(base + 0x192be00) = (uintptr_t)(base + 0x2000000);
         *(uint32_t *)(base + 0x2000000 + 0x9c160) = 2; *(uint32_t *)(base + 0x192be00 + 0x504) = 1;
+    } else if (uc) {   // 32 to 36: Unity's NVN device, the vSyncCount and the vblank wait it caches (Graveyard Keeper 2); 36: only the count found; 38 to 41: with the fresh-vblank wait verified (GRIME II)
+        sync = (int32_t *)(base + 0x6000);
+        f = (float *)(base + 0x6010);
+        g_mod[0].unity_nvn_count = 0x6000;
+        if (uc != 45) g_mod[0].unity_nvn_period = 0x6010;
+        if (uc >= 46) g_mod[0].unity_nvn_single_vblank = 1;
+        if (uc == 42 || uc == 47) setenv("DM_FPS_TARGET", "30", 1);
+        if (uc == 43 || uc == 49) setenv("DM_FPS_TARGET", "0", 1);
+        *sync = uc == 44 || uc == 48 ? 0 : uc == 42 || uc == 47 ? 1 : 2;
+        *f = *sync / 60.0f;
+    } else if (which == 37) {   // RE Engine: MaxFps, a float beside the base rate the engine keeps as its time unit (Apollo Justice: Ace Attorney Trilogy)
+        g_mod[0].fps_target_ptr = 0x6000; g_mod[0].fps_target_field = 0x43c; g_mod[0].fps_target_f32 = 1;
+        *(uintptr_t *)(base + 0x6000) = (uintptr_t)object;
+        f = (float *)(object + 0x438); f[0] = f[1] = 30;
     } else if (which >= 9) {   // the present interval alone (UE 4.18's nvn.SyncInterval); 12: a main the rewriter found no variable in
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
         if (which != 12) cvar("nvn.SyncInterval", 0x8adca10);
         *(uintptr_t *)(base + 0x8adca10 + 0x10) = which == 13 ? 0 : (uintptr_t)object;
         sync = (int32_t *)object; sync[0] = sync[1] = which == 10 ? 1 : 2;
     }
-    int engine = which != 3 && which != 12;   // a limiter the host writes: any but a main the rewriter found no Unity field in (3) and one it found no Unreal variable in (12)
+    int engine = which != 3 && which != 12 && which != 36;   // a limiter the host writes: any but a main the rewriter found no Unity field in (3), one it found no Unreal variable in (12) and one with only half of Unity's NVN pair (36)
     if (which & 1) assert(dm_fps_lock_engine() == engine);   // the graphics layer's present cap may ask before the first present (the acquire)
     dm_fps_lock_tick();
     assert(dm_fps_lock_engine() == engine);
+    if (which == 37) {
+        assert(f[0] == 30 && f[1] == M60 && writes == 1);   // MaxFps changes (with NX 18's 60 fps margin, as the Monster Hunter Rise row), BaseFps remains the engine's time unit
+        dm_fps_lock_tick(); assert(writes == 1);
+        f[1] = 30; dm_fps_lock_tick(); assert(f[0] == 30 && f[1] == M60 && writes == 2);
+        munmap(base, len); return;
+    }
+    if (uc) {
+        int32_t want = uc == 41 || uc == 46 ? 1 : uc == 44 || uc == 48 ? 0 : 2;
+        float period = uc == 46 ? 0.0f : want / 60.0f;
+        int expected_writes = uc == 41 || uc == 42 || uc == 46 || uc == 47 ? 2 : 0;
+        assert(*sync == want && *f == period && writes == expected_writes);
+        dm_fps_lock_tick();
+        assert(writes == expected_writes);
+        if (uc == 41 || uc == 46) {
+            *sync = 2; *f = 2 / 60.0f;
+            dm_fps_lock_tick();
+            assert(*sync == want && *f == period && writes == 4);
+        }
+        munmap(base, len); return;
+    }
     if (which == 19) {   // 120: the target follows the hold, so the game's step stays what the screen shows; the game setting its own 30 again changes nothing
         int32_t *t = (int32_t *)(object + 0x1dc);
         assert(*t == 120);
@@ -259,7 +294,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 42; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

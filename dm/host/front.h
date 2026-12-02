@@ -138,3 +138,6 @@ void dm_web_failed(const char *why);
 // again, when the player allowed notifications (else it asks on screen to open the app again); it returns when the notification is scheduled. With no DM_EXEC_OUT (an app of one program, which asks to start itself again) it asks the player on
 // screen to open the app again. The default (hle_oe.c, weak) returns at once
 void front_program_handoff(int index, const char *name);
+// The save icon (the owner's console touches, X2.0): 1 when a Commit of the game's save went through (hle_fs.c), 2 when the save reached the cloud folder
+// (save_sync.c, after a send). Called from the host's threads: the front end only queues its drawing. The default does nothing (the Mac)
+void front_save_event(int kind);

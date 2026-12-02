@@ -1,5 +1,7 @@
 // iOS App entry: set the environment (game files, saves, shader libraries), write the host log to Documents/log.txt, create the window (front_ios.m), then run the host's dm_main on a big-stack thread.
 // The game files (RomFS) ship inside the App at <App>/romfs; Documents/romfs.img (one image, scripts/push_romfs.sh; its name in any letter case) or a Documents/romfs folder is also accepted (lets you swap them without reinstalling). The DLC folder aoc/ likewise: Documents/aoc, else <App>/aoc.
+#include <sys/sysctl.h>
+#include <TargetConditionals.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #include <pthread.h>
@@ -138,10 +140,26 @@ const char *front_ios_device_check(void) {
     if (done++) return msg[0] ? msg : NULL;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the host takes (mtl_init repeats the Metal 4 check)
     int metal4 = gpu && [gpu supportsFamily:MTLGPUFamilyMetal4];
-    if (metal4 && gpu.supportsBCTextureCompression) return NULL;
-    snprintf(msg, sizeof msg, "This device's GPU (%s) %s. It needs an iPhone 15 Pro or newer (A17 Pro chip or later) or an iPad with an M1 chip or later.",
-             gpu ? gpu.name.UTF8String : "no Metal device", metal4 ? "cannot read BC-compressed textures, which the games use" : "does not support Metal 4, which the games are drawn with");
-    fprintf(stderr, "[RED] boot: %s\n", msg);
+    // each build names its own devices (Info.plist DMDevice, dm/ios/tools/devices.py): the A20 build (iphone, and an app without the key) and the iPad build. An older iPhone can stop
+    // with SIGILL on an A20 instruction before this check runs: the check is compiled with the app's -mcpu (no generic-CPU early check)
+    id dev = [NSBundle.mainBundle objectForInfoDictionaryKey:@"DMDevice"];
+    const int ipad = [dev isEqual:@"ipad"];
+    const char *needs = ipad ? "an iPad with an M3 chip or later" : "an iPhone 18 or later, the iPhone Duo or the iPad mini 8 (A20 Pro)";
+    // The supported devices, strictly (owner, 2026-12-02: NX 18 as a whole does not run on older devices, even when a build is retargeted): the iPhone build needs the A20's GPU
+    // family (Apple10) and its CPU's CSSC instructions (hw.optional.arm.FEAT_CSSC: the A20 has them, the M4 and older chips do not); the iPad build an M3-class chip: the Apple9 GPU
+    // family (M1 / M2 iPads are Apple7 / 8) with 3 or more performance cores (the A17 Pro iPad mini, also Apple9, has 2). Not in the Simulator, whose GPU and CPU are the Mac's
+    int cssc = 0, pcores = 0; size_t cl = sizeof cssc, pl = sizeof pcores;
+    if (sysctlbyname("hw.optional.arm.FEAT_CSSC", &cssc, &cl, NULL, 0) != 0) cssc = 0;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &pl, NULL, 0) != 0) pcores = 0;
+    int model_ok = TARGET_OS_SIMULATOR || (ipad ? (gpu && [gpu supportsFamily:MTLGPUFamilyApple9] && pcores >= 3)
+                                                : (gpu && [gpu supportsFamily:MTLGPUFamilyApple10] && cssc));
+    if (metal4 && gpu.supportsBCTextureCompression && model_ok) return NULL;
+    if (metal4 && gpu.supportsBCTextureCompression)
+        snprintf(msg, sizeof msg, "This version of NX 18 is made for %s, and this device (%s) is not one of them.", needs, gpu ? gpu.name.UTF8String : "no Metal device");
+    else
+        snprintf(msg, sizeof msg, "This device's GPU (%s) %s. This version of the game needs %s.",
+                 gpu ? gpu.name.UTF8String : "no Metal device", metal4 ? "cannot read BC-compressed textures, which the games use" : "does not support Metal 4, which the games are drawn with", needs);
+    fprintf(stderr, "[RED] boot: %s (Apple10 GPU %d, CSSC %d, performance cores %d)\n", msg, gpu ? (int)[gpu supportsFamily:MTLGPUFamilyApple10] : 0, cssc, pcores);
     return msg;
 }
 static void romfs_identity_report(NSString *doc) {

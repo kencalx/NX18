@@ -49,11 +49,34 @@ int main(void) { @autoreleasepool {
     CHECK(h_nvnSamplerPoolInitialize(&sc, NULL, 0x20000, 1), "a one-entry pool initialized");
     int bc = nvn_dpool_base(&sc, 0);
     CHECK(reserved(bc, 1.f) && (bc + 1 >= g_nsreg || !g_sreg_ok[bc + 1]), "a one-entry pool gets entry 0 only");
-    // Pools past the 16 numbered apart share the first one's numbering (dpool_add): they must not overwrite what the game registered there
-    NVNsamplerPool more[16]; memset(more, 0, sizeof more);
-    for (int i = 0; i < 16; i++) h_nvnSamplerPoolInitialize(&more[i], NULL, 0, 8);
-    CHECK(g_nspb == NDPOOL, "the host numbers 16 pools apart");
-    CHECK(g_sreg[ba].minf == NVN_MIN_FILTER_NEAREST, "a pool past them does not overwrite the first pool's ID 0");
+    // More than 16 live pools of each kind get ranges of their own, and a finalized pool's range is cleared and taken again (upstream 8f33ecac5: Wargroove passes 16 pools
+    // in its first campaign scene; before, the 17th and later shared the first pool's numbering)
+    {
+        NVNtexturePool tp[20]; NVNsamplerPool mp[20]; memset(tp, 0, sizeof tp); memset(mp, 0, sizeof mp);
+        int tb[20], mb[20], apart = 1;
+        for (int i = 0; i < 20; i++) {
+            CHECK(h_nvnTexturePoolInitialize(&tp[i], NULL, 0, 264) && h_nvnSamplerPoolInitialize(&mp[i], NULL, 0, 264), "twenty pools of each kind initialize");
+            tb[i] = nvn_dpool_base(&tp[i], 1); mb[i] = nvn_dpool_base(&mp[i], 0);
+            if (i && (tb[i] < tb[i - 1] + 264 || mb[i] < mb[i - 1] + 264)) apart = 0;
+        }
+        CHECK(apart && mb[0] > bc, "live ranges are disjoint, past the 16th pool too");
+        CHECK(g_sreg[ba].minf == NVN_MIN_FILTER_NEAREST, "a later pool does not overwrite the first pool's ID 0");
+        tex_t tx; memset(&tx, 0, sizeof tx); tx.magic = MAGIC('T', 'E', 'X', 0); tx.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 4, .height = 4, .depth = 1, .levels = 1, .samples = 1};
+        h_nvnTexturePoolRegisterTexture(&tp[17], 263, (const NVNtexture *)&tx, NULL);
+        h_nvnSamplerPoolRegisterSamplerBuilder(&mp[17], 263, &bld);
+        CHECK(g_treg[tb[17] + 263].ok && g_sreg_ok[mb[17] + 263] && reserved(mb[17], 1.f), "each pool receives its own registrations");
+        h_nvnTexturePoolFinalize(&tp[17]); h_nvnSamplerPoolFinalize(&mp[17]);
+        CHECK(!g_treg[tb[17] + 263].ok && !g_sreg_ok[mb[17] + 263] && !g_sreg_ok[mb[17]], "a finalized pool's registrations are retired");
+        CHECK(nvn_dpool_base(&tp[17], 1) == 0 && nvn_dpool_base(&mp[17], 0) == 0, "a finalized pool has no range");
+        NVNtexturePool tn; NVNsamplerPool mn; memset(&tn, 0, sizeof tn); memset(&mn, 0, sizeof mn);
+        CHECK(h_nvnTexturePoolInitialize(&tn, NULL, 0, 200) && h_nvnSamplerPoolInitialize(&mn, NULL, 0, 200), "a later pool initializes");
+        CHECK(nvn_dpool_base(&tn, 1) == tb[17] && nvn_dpool_base(&mn, 0) == mb[17], "the freed ranges are taken again");
+        CHECK(!g_treg[tb[17] + 263].ok && !g_sreg_ok[mb[17] + 263] && reserved(mb[17], 1.f), "a reused range starts empty, but for the driver's two samplers");
+        // the same pool object initialized again with no Finalize keeps its range (NX 18 keys a range by the object's address)
+        CHECK(h_nvnSamplerPoolInitialize(&mp[3], NULL, 0, 264) && nvn_dpool_base(&mp[3], 0) == mb[3], "a pool initialized again in place keeps its range");
+        for (int i = 0; i < 20; i++) { h_nvnTexturePoolFinalize(&tp[i]); h_nvnSamplerPoolFinalize(&mp[i]); }
+        h_nvnTexturePoolFinalize(&tn); h_nvnSamplerPoolFinalize(&mn);
+    }
     printf("t_samp_reserved: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

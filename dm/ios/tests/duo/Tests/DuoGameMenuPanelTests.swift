@@ -236,6 +236,64 @@ final class DuoGameMenuPanelTests: XCTestCase {
         XCTAssertEqual((menu.children.first as? UIMenu)?.options.contains(.singleSelection), true, "Each choice its own options")
     }
 
+    private static let controlsList = """
+    {"schema": 1, "settings": [
+     {"env": "DM_TOUCH_SIZE", "kind": "choice", "section": "Controls", "label": "Touch control size", "note": "", "default": "1", "options": [["0.7", "Small"], ["0.85", "Medium"], ["1", "Large"]]},
+     {"env": "DM_TOUCH_OPACITY", "kind": "choice", "section": "Controls", "label": "Touch control opacity", "note": "", "default": "1", "options": [["0.4", "Faint"], ["0.7", "Light"], ["1", "Normal"], ["1.5", "Strong"]]},
+     {"env": "DM_PAD_LAYOUT", "kind": "choice", "section": "Controls", "label": "Button layout", "note": "", "default": "switch", "options": [["switch", "Switch"], ["printed", "As printed"]]},
+     {"env": "DM_STICK_SWAP", "kind": "toggle", "section": "Controls", "label": "Swap sticks", "note": "", "default": "0", "on": "1", "off": "0"},
+     {"env": "DM_MOTION", "kind": "toggle", "section": "Controls", "label": "Motion controls", "note": "", "default": "1", "on": "1", "off": "0"},
+     {"env": "DM_MOTION_SCALE", "kind": "choice", "section": "Controls", "label": "Motion sensitivity", "note": "", "default": "1", "needs": "DM_MOTION=1", "options": [["0.5", "50 %"], ["1", "100 %"], ["2", "200 %"]]}
+    ]}
+    """
+
+    // Controls (controller remapping phase 1): with the Controller rows in the list the touch controls' rows and the Controller rows are one Controls row, whose page has the
+    // Controller group (Motion sensitivity only while Motion controls is on; Use for all my games at its foot where the Profile allows it) and the Touch controls group with
+    // Edit layout at its foot; no Touch controls row of its own. Its summary starts with the Gate tile's value
+    @MainActor
+    func testTheControlsRowOpensTheControllerAndTouchGroups() throws {
+        let suite = "DuoGameMenuPanelTests.controls"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        let file = try JSONDecoder().decode(SettingsFile.self, from: Data(Self.controlsList.utf8))
+        let m = LauncherModel(file.settings, defaults: defaults)
+        gameMenuModel = m
+        defer {
+            gameMenuModel = nil
+            _ = dm_setting_live("DM_MOTION", "1"); unsetenv("DM_MOTION")
+            defaults.removePersistentDomain(forName: suite)
+        }
+        func controls() throws -> GameMenuItem { try XCTUnwrap(gameMenuSections().flatMap(\.items).first { $0.id == "controls" }, "One Controls row") }
+        let ids = gameMenuSections().flatMap(\.items).map(\.id)
+        XCTAssertFalse(ids.contains("touch"), "No Touch controls row beside it: \(ids)")
+        XCTAssertFalse(ids.contains { $0.hasPrefix("row:DM_PAD_LAYOUT") || $0.hasPrefix("row:DM_TOUCH_") }, "Not on the menu's first page: \(ids)")
+        let row = try controls()
+        XCTAssertEqual(row.title, "Controls")
+        XCTAssertTrue(row.summary)
+        XCTAssertEqual(row.subtitle?.components(separatedBy: " · ").first, m.gateControlsValue, "The Gate tile's value first")
+        guard case .submenu(let sections) = row.kind else { return XCTFail("A page of its own") }
+        XCTAssertEqual(sections.map(\.id), ["controls.controller", "controls.touch"])
+        XCTAssertEqual(sections.map(\.heading), ["Controller", "Touch controls"])
+        let controller = sections[0].items.map(\.id).filter { $0 != "controls.customized" }
+        XCTAssertEqual(Array(controller.prefix(4)), ["row:DM_PAD_LAYOUT", "row:DM_STICK_SWAP", "row:DM_MOTION", "row:DM_MOTION_SCALE"])
+        XCTAssertEqual(controller.last, m.controlsButton ? "controls.all" : "row:DM_MOTION_SCALE", "Use for all my games at the group's foot")
+        XCTAssertEqual(sections[1].items.map(\.id), ["row:DM_TOUCH_SIZE", "row:DM_TOUCH_OPACITY", "controls.touch.edit"], "Edit layout at the foot of Touch controls")
+        XCTAssertTrue(try XCTUnwrap(sections[1].items.last).closesMenu, "Edit layout closes the panel: the editor opens over the game")
+
+        m.values["DM_MOTION"] = "0"
+        guard case .submenu(let off) = try controls().kind else { return XCTFail("A page of its own") }
+        XCTAssertFalse(off[0].items.map(\.id).contains("row:DM_MOTION_SCALE"), "Motion sensitivity only while Motion controls is on")
+        m.values["DM_MOTION"] = nil
+        guard case .submenu(let on) = try controls().kind else { return XCTFail("A page of its own") }
+        XCTAssertTrue(on[0].items.map(\.id).contains("row:DM_MOTION_SCALE"))
+
+        let model = GameMenuPanelModel(anchor: nil)
+        model.activate(try controls())
+        XCTAssertEqual(model.page.id, "controls")
+        XCTAssertEqual(model.page.title, "Controls")
+        XCTAssertEqual(model.page.sections.map(\.id), ["controls.controller", "controls.touch"])
+    }
+
     @MainActor
     func testTheMenuButtonsIconSweepsFromCyanToCoral() throws {
         let (_, button) = try productionMenuButton()
@@ -357,20 +415,22 @@ final class DuoGameMenuPanelTests: XCTestCase {
         XCTAssertEqual(model.toast, "Quality · Upscaling MetalFX")
         XCTAssertEqual(preset(), "quality")
 
-        // A hand change on Customize: Custom (from Quality); X goes back to the base, and Customize's last row is Back while Custom
+        // A preset row on Customize is locked in Quality: the pick does nothing. In Custom it changes, and Quality's value comes back with Quality
         model.activate(try XCTUnwrap(model.home.doors.first))
         XCTAssertEqual(model.page.title, "Customize")
         let row = try XCTUnwrap(model.page.sections.flatMap(\.items).first { $0.id == "row:DM_PRESENT_UPSCALE" })
-        model.activate(row)
-        model.activate(try XCTUnwrap(model.page.sections.flatMap(\.items).first { $0.id == "row:DM_PRESENT_UPSCALE=bilinear" }))
+        XCTAssertTrue(row.disabled || row.subtitle == "Set by Quality", "locked in Quality, and says why")
+        XCTAssertFalse(m.choose(try XCTUnwrap(m.settings.first { $0.env == "DM_PRESENT_UPSCALE" }), "bilinear"))
+        model.back()
+        model.choosePreset(.custom)
         XCTAssertTrue(m.isCustom)
-        XCTAssertEqual(m.presetLabel, "Custom (from Quality)")
-        XCTAssertEqual(preset(), "custom", "A hand change to a preset row: Custom")
-        XCTAssertEqual(model.page.sections.last?.items.last?.title, "Back to Quality", "Customize ends with Back while Custom")
-        model.handle(.x)
+        XCTAssertEqual(preset(), "custom", "Custom: custom")
+        XCTAssertTrue(m.choose(try XCTUnwrap(m.settings.first { $0.env == "DM_PRESENT_UPSCALE" }), "bilinear"))
+        model.handle(.l)
         XCTAssertFalse(m.isCustom)
         XCTAssertEqual(m.values["DM_PRESENT_UPSCALE"], "metalfx")
-        XCTAssertEqual(preset(), "quality", "Back to the base")
+        XCTAssertEqual(preset(), "quality", "L from Custom: Quality")
+        model.activate(try XCTUnwrap(model.home.doors.first)); model.back()
 
         // The first page's ring: zones side by side, along a line into the next zone, up and down in a zone
         model.back()

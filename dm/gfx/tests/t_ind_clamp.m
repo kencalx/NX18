@@ -33,8 +33,7 @@ typedef struct { uint64_t rec, cnt, out, st; uint32_t i, words, id, pad; uint64_
 static void kernel_cases(void) {
     NSError *e = nil;
     id<MTLLibrary> lib = host_msl_lib(g_dev, "mdx", &e);
-    id<MTLFunction> f = [lib newFunctionWithName:@"mdx_mask"];
-    id<MTLComputePipelineState> ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
+    id<MTLComputePipelineState> ps = lib ? host_cps(lib, @"mdx_mask", nil, &e) : nil;   // as the host makes it (mdx_encode)
     if (!ps) { CK(0, "mdx_mask pipeline: %s", e.localizedDescription.UTF8String); return; }
     enum { NJ = 8 };
     static const uint32_t rec[NJ][5] = {
@@ -63,14 +62,12 @@ static void kernel_cases(void) {
     j[6] = (mjob){r0 + 6 * 20, 0, o0 + 6 * 32, s0, 0, 4, 13, 0, 0};
     j[7] = (mjob){r0 + 7 * 20, r0 + 7 * 20, o0 + 7 * 32, 0, 1024, 0, 14, 0, 0};
     id<MTLBuffer> jb = [g_dev newBufferWithBytes:j length:sizeof j options:MTLResourceStorageModeShared];
-    id<MTLCommandQueue> q = [g_dev newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer];
-    id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
-    [ce setComputePipelineState:ps]; [ce setBuffer:jb offset:0 atIndex:0];
-    [ce useResource:rb usage:MTLResourceUsageRead]; [ce useResource:cb usage:MTLResourceUsageRead];
-    [ce useResource:ob usage:MTLResourceUsageWrite]; [ce useResource:sb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    T4 *c = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_compute(c);   // the buffers the jobs name by address are made resident by hand, as the host's dispatch does
+    [ce setComputePipelineState:ps]; t4_buf(c, ce, T4_CS, jb, 0, 0);
+    t4_use(c, rb); t4_use(c, cb); t4_use(c, ob); t4_use(c, sb);
     [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    [ce endEncoding]; [c commit]; [c waitUntilCompleted];
-    if (c.error) { CK(0, "kernel command buffer: %s", c.error.localizedDescription.UTF8String); return; }
+    t4_end(c, ce);
+    if (t4_wait(c) != MTLCommandBufferStatusCompleted) { CK(0, "kernel command buffer failed"); return; }
     const uint32_t (*o)[8] = (const uint32_t (*)[8])ob.contents; const uint32_t *st = (const uint32_t *)sb.contents;
     CK(o[0][0] == 0 && o[0][1] == 22610265u && o[0][2] == 22544732u && o[0][3] == 22937947u && o[0][4] == 22610265u, "A bad record past 2^28 vertices: count 0, the rest copied (got %u)", o[0][0]);
     CK(o[1][0] == 500 && o[1][2] == 100, "B first 100, storage for 600: count 1000 cut to 500 (got %u)", o[1][0]);
@@ -93,12 +90,12 @@ static void kernel_cases(void) {
         for (int r = 0; r < 10; r++) {   // odd runs: the same dispatch of padding jobs only (out 0), the command buffer's own GPU time
             if (r & 1) memset(jj, 0, (size_t)n * sizeof(mjob));
             else for (int k = 0; k < n; k++) jj[k] = (mjob){rbn.gpuAddress + 20 * (uint64_t)k, 0, obn.gpuAddress + 32 * (uint64_t)k, s0, 0, 5, (uint32_t)k, 0, 1u << 20};
-            id<MTLCommandBuffer> cn = [q commandBuffer]; id<MTLComputeCommandEncoder> en = [cn computeCommandEncoder];
-            [en setComputePipelineState:ps]; [en setBuffer:jbn offset:0 atIndex:0];
-            [en useResource:rbn usage:MTLResourceUsageRead]; [en useResource:obn usage:MTLResourceUsageWrite]; [en useResource:sb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            T4 *cn = t4_begin(); id<MTL4ComputeCommandEncoder> en = t4_compute(cn); NvOnce *once = cn->o;   // the one-off command buffer keeps its GPU start and end (gpu0, gpu1)
+            [en setComputePipelineState:ps]; t4_buf(cn, en, T4_CS, jbn, 0, 0);
+            t4_use(cn, rbn); t4_use(cn, obn); t4_use(cn, sb);
             [en dispatchThreadgroups:MTLSizeMake((NSUInteger)n / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [en endEncoding]; [cn commit]; [cn waitUntilCompleted];
-            double us = (cn.GPUEndTime - cn.GPUStartTime) * 1e6; double *m = r & 1 ? &empty : &best; if (us > 0 && us < *m) *m = us;
+            t4_end(cn, en); t4_wait(cn);
+            double us = (once->gpu1 - once->gpu0) * 1e6; double *m = r & 1 ? &empty : &best; if (us > 0 && us < *m) *m = us;
         }
         printf("info   mdx_mask with the clamp, %4d indirect draws: %.1f us GPU, %.1f us with padding jobs only (one command buffer each, best of 5)\n", n, best, empty);
     }

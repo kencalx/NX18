@@ -63,7 +63,8 @@ struct DevicesSection: View {
                 Label(MemoryEntitlements.freeTeamText, systemImage: "memorychip").font(.callout).foregroundStyle(NX18Palette.coral)
             }
             if let d = chosen, d.isIPad {   // which build an install takes (BuildRequest.Target.forDevice)
-                Text(IPadGPU.gpu(for: d) == nil ? "Beam builds the iPad version for \(d.name), made for iPads with an M3 chip or later."
+                Text(BuildRequest.Target.forDevice(d) == .iPhone ? "Beam builds the iPhone and iPad mini version for \(d.name), made for the A20 Pro chip."
+                     : IPadGPU.gpu(for: d) == nil ? "Beam builds the iPad version for \(d.name), made for iPads with an M3 chip or later."
                      : "Beam builds the iPad version for \(d.name), with its shaders made ready for this iPad's chip.").font(.callout).foregroundStyle(.secondary)   // IPadGPU: one GPU's archive
             }
             if chosen?.developerMode == false {

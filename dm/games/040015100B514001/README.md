@@ -41,7 +41,9 @@ PR #2957, by seedds with Josh Haines, made from a legally owned and acquired cop
   for this game (the pool limit for every Switch 2 game, `a694f1799`; conditional rendering for
   every game) and was played so. NX 18's defaults are off, and the provisional profile had neither.
   `render_cond on` makes the host evaluate those conditions, which is what draws the silhouettes
-  only where they belong; the red line goes with it.
+  only where they belong; the red line goes with it. Resolved on the iPhone 18 Pro Max (2026-11-30,
+  build `932c245fc`, Balanced, on battery): Mario's body and the floor under the fountain draw
+  correctly, no red line, 59.4 fps mean (60 in 91% of seconds), 0.53 W of CPU.
 - No shader tables are registered: `tables_from split` in [`game.tsv`](game.tsv) makes each build
   take them from its own `shader_split.py` run over the legally owned and acquired files it is built
   from, in a shader-only derived profile in the build folder (`<build folder>/profile/040015100B514001`,

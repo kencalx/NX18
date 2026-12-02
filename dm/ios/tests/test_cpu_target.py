@@ -17,8 +17,8 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/ios/tools'))
 import devices  # noqa: E402
 
-CHIPS = {'iphone': ('apple-a20',), 'ipad': ('apple-m3', 'apple-m4', 'apple-m5', 'apple-a20')}   # the chips each build runs on: its target promises only what every one of them has
-# (the iPad build's apple-a20: the iPad mini 8, which Beam sends the iPad build like every iPad, BuildRequest.Target.forDevice)
+CHIPS = {'iphone': ('apple-a20',), 'ipad': ('apple-m3', 'apple-m4', 'apple-m5')}   # the chips each build runs on: its target promises only what every one of them has
+# (the iPad mini 8's A20 Pro takes the iPhone build: Beam's BuildRequest.Target.forDevice)
 NEEDED = ('__ARM_FEATURE_ATOMICS',)
 
 
@@ -56,7 +56,7 @@ class CpuTarget(unittest.TestCase):
         self.assertEqual((d['cpu'], d['family']), ('apple-m3', '2'))
         self.assertEqual(devices.ipa_name('Zelda.ipa', 'ipad'), 'Zelda-iPad.ipa')
         self.assertTrue(d['suffix'])
-        self.assertEqual(d['gpus'].split(','), ['g15g', 'g16g', 'g17g', 'g19p'], 'the M3, M4 and M5 GPUs, and the A20 Pro of the iPad mini 8, which takes the iPad build in Beam (owner, 2026-11-29)')
+        self.assertEqual(d['gpus'].split(','), ['g15g', 'g16g', 'g17g'], 'the M3, M4 and M5 GPUs; the iPad mini 8 (A20 Pro) takes the iPhone build (owner, 2026-12-01)')
         with self.assertRaises(ValueError): devices.device('ipod')
 
     def test_each_target_promises_no_feature_its_chips_lack(self):

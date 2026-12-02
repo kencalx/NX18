@@ -1,26 +1,11 @@
-> [!IMPORTANT]
-> **This is the X2.0 preview branch, for testers.** It isn't a release: for that, use [main](https://github.com/kencalx/NX18/tree/main) and the [releases](https://github.com/kencalx/NX18/releases). Expect rough edges, and back up your saves first.
->
-> **Getting the preview.** Clone this branch into its own folder, then build your legally owned and acquired games from it as [Getting started](docs/getting-started.md) describes:
->
-> ```bash
-> git clone -b x2-preview https://github.com/kencalx/NX18.git ~/NX18-preview
-> ```
->
-> With NX Play, choose `~/NX18-preview` at **Settings › General › nxnative repository**. NX Play brings it up to date with this branch before each build. With the script, run it from `~/NX18-preview`, after `git -C ~/NX18-preview pull` for the latest preview.
->
-> **Telling us how it went.** Share what worked and what didn't in [Testing](https://github.com/kencalx/NX18/discussions/categories/testing). Bugs go in an [issue](https://github.com/kencalx/NX18/issues/new/choose), with the log from Share log. iPhone Duo owners: see [Testing on iPhone Duo](docs/duo-testing.md) and its [report form](https://github.com/kencalx/NX18/issues/new?template=duo_report.yml). Never share game files, keys or saves.
->
-> **New to try: Switch 2 controllers on iPhone and iPad.** Joy-Con 2 and the Pro Controller 2 now work on iPhone and iPad as well as on the Mac. Turn on **Switch 2 controllers** (a quick tile on the game's start screen, or `DM_SW2=1` in `env.txt`). On iPhone and iPad, hold the small Sync button on a controller after each start of the game until its lights sweep; iOS asks once for Bluetooth access. In [Testing](https://github.com/kencalx/NX18/discussions/categories/testing), say which controller and device you used, whether it paired, and how the buttons, sticks, motion and rumble felt.
-
-<p align="center"><a href="https://github.com/kencalx/NX18/releases"><img src="docs/images/nx18/readme/nx18-readme-hero.png" alt="NX 18 System update X1.0 release. Native apps, built on your Mac, for your legally owned and acquired games on A20 iPhones, iPads and M-series Macs. Not an emulator. NX 18 includes no games, keys or mods." width="100%"></a></p>
+<p align="center"><a href="https://github.com/kencalx/NX18/releases"><img src="docs/images/nx18/readme/nx18-readme-hero.png" alt="NX 18 System update X2.0 release. Play it your way, everywhere you play. Native apps for your legally owned and acquired games, now with a console-style Gate, controls that are yours, and NX 18 Beam for Mac. For the iPhone 18 and later, the iPhone Duo, iPads with M3 and later, and every Apple silicon Mac. Not an emulator. NX 18 includes no games, keys or mods." width="100%"></a></p>
 
 <p align="center">
-<a href="https://github.com/kencalx/NX18/releases"><img src="docs/images/nx18/readme/nx18-badge-x1-release.png" alt="X1.0 Release" width="150"></a>
-<a href="#requirements"><img src="docs/images/nx18/readme/nx18-badge-metal4.png" alt="Metal 4" width="96"></a>
-<a href="#what-you-need"><img src="docs/images/nx18/readme/nx18-badge-a20.png" alt="A20 iPhone · iPad" width="181"></a>
-<a href="#what-you-need"><img src="docs/images/nx18/readme/nx18-badge-mac.png" alt="M-series Mac" width="146"></a>
-<a href="LICENSE"><img src="docs/images/nx18/readme/nx18-badge-mit.png" alt="MIT License" width="130"></a>
+<a href="https://github.com/kencalx/NX18/releases"><img src="docs/images/nx18/readme/nx18-badge-x2-release.png" alt="X2.0 Release" width="132"></a>
+<a href="#requirements"><img src="docs/images/nx18/readme/nx18-badge-metal4.png" alt="Metal 4" width="104"></a>
+<a href="#what-you-need"><img src="docs/images/nx18/readme/nx18-badge-a20.png" alt="iPhone 18 · iPhone Duo · iPad M3+" width="257"></a>
+<a href="#what-you-need"><img src="docs/images/nx18/readme/nx18-badge-mac.png" alt="Apple silicon Mac" width="172"></a>
+<a href="LICENSE"><img src="docs/images/nx18/readme/nx18-badge-mit.png" alt="MIT License" width="116"></a>
 </p>
 
 <p align="center">
@@ -33,24 +18,25 @@ Built on your Mac. Not an emulator. The game's code runs natively on the Apple c
 <a href="docs/getting-started.md"><b>Getting started</b></a> · <a href="https://github.com/kencalx/NX18/releases"><b>Releases</b></a> · <a href="docs/settings.md"><b>Settings</b></a> · <a href="#reporting-a-problem"><b>Report a problem</b></a> · <a href="#acknowledgements"><b>Acknowledgements</b></a>
 </p>
 
-## System update X1.0
+## System update X2.0
 
-<p align="center"><a href="https://github.com/kencalx/NX18/releases"><img src="docs/images/nx18/readme/nx18-readme-more.png" alt="More! System update X1.0. More frames: ready-made pipelines in the app, faster first starts, fewer hitches. More efficient: 0.5 W of CPU power for a 3D platformer at 60 fps. More screen: Stretch or Match screen, and your own Ultrawide mod becomes an option. More responsive: 25 to 33 ms from game to display on iPhone, down from about 43 to 49 ms. More to come: X2.0 is planned, with lower power use among its goals. Measured on iPhone 18 Pro Max, iOS 27.3. CPU power of the game's own process only. Times are approximate. 0.5 W with the player's own Ultrawide mod on. NX 18 includes no games, keys or mods. Plans, not promises." width="900"></a></p>
+<p align="center"><a href="https://github.com/kencalx/NX18/releases"><img src="docs/images/nx18/readme/nx18-readme-features.png" alt="What's new in X2.0. The Gate: a console-style start for every game, with Vitals while you play, full controller navigation, and a 16:9 Gate on your TV. Controls that are yours: button layout, swapped sticks, inverted camera, dead zone and motion, per game or for all your games. Your touch layout: move, resize and hide every touch control, separately on iPhone and iPad, and add combo buttons. NX 18 Beam for Mac: build and install your games for iPhone, iPad and Mac. Dynamic Fit: tested presets, a steady 40 or 30 when 60 won't hold, a heat ladder and memory care. Checked shader accuracy: 0 wrong decodes in about 666 million instruction words from 28 games. No games, keys or mods included." width="900"></a></p>
 
-- **More frames.** Ready-made pipelines now ship in the app, so a first start compiles far less, and fewer are built while you play.
-- **More efficient.** About 0.5 W of CPU power for a 3D platformer at 60 fps on an iPhone 18 Pro Max, and fewer CPU wakeups in lock-heavy games.
-- **More responsive.** On iPhone and iPad, a frame that waits too long for the screen is skipped, so the picture keeps up with your input. On the iPhone, game-to-display time fell from about 43–49 ms to about 25–33 ms.
-- **More screen.** Fit, Fill or Stretch the picture, and match a taller screen in games that support it. Your own Ultrawide mod becomes an option in the launcher, which now shows its frame-rate cost where it was measured.
-- **More console.** NX 18's own in-game menu and a refreshed launcher, with touch, a controller or VoiceOver.
-- **More to come.** X2.0 is planned, with lower power use among its goals. Plans, not promises.
+- **The Gate.** A console-style start for every game, with presets tested per game, Vitals while you play, full controller navigation, and a 16:9 Gate on your TV.
+- **Controls, your way.** Button layout, sticks, motion and a full touch layout editor, per game or for all your games.
+- **NX 18 Beam for Mac.** Build, install and play your games from one app, with Beam Home for a controller and the Album for your captures.
+- **Dynamic Fit.** Presets tested per game, a steady 40 or 30 when 60 won't hold, a heat ladder that steps down before the system throttles, and memory care that keeps games running.
+- **Checked accuracy.** Shader translation swept against NVIDIA's own disassembler for both Switch architectures: no wrong decodes in about 666 million instruction words from 28 games.
+- **One ecosystem.** Your saves, Profile, controls and captures follow you between iPhone, iPad and Mac through the NX 18 folder in iCloud Drive.
+- **The NX 18 Manual.** In every game's Gate, in Beam's Help menu and in the docs.
 
-Power figures are CPU power: the game's own process, not the GPU or the display. The full release notes, with how each figure was measured, are on the [Releases](https://github.com/kencalx/NX18/releases) page.
+The full release notes are on the [Releases](https://github.com/kencalx/NX18/releases) page. How it all works: [Technical](docs/technical.md).
 
 ## What you need
 
 - **Your legally owned and acquired games**, dumped from your own Switch or Switch 2, and your own `prod.keys` for `.nsp` and `.xci` games. NX 18 includes no games, keys or firmware.
 - **A Mac** with Apple silicon (M-series) and Metal 4, on macOS 27.2 or later. To build: Xcode 27.2 or 27.3, [Homebrew](https://brew.sh) and Python 3.12 or newer.
-- **To play on iPhone or iPad:** a device with an Apple A20 chip, on iOS or iPadOS 27.2 or later. NX 18 is built for the A20 and tested on the iPhone 18 Pro Max. The iPhone 18 Pro, iPhone Duo and iPad mini 8 should work too, but aren't tested yet.
+- **To play on iPhone or iPad:** an iPhone 18 or later, the iPhone Duo, or an iPad with an M3 chip or later, on iOS or iPadOS 27.2 or later. iPads with an M3 or later get their own build, the iPad build; the iPad mini 8 takes the iPhone build. NX 18 is tested on the iPhone 18 Pro Max. The iPhone 18 Pro, iPhone Duo, iPad mini 8 and iPads with an M3 or later should work too, but aren't tested yet.
 - **A sideloading tool** for iPhone and iPad, such as AltStore, SideStore, Sideloadly or LiveContainer. A paid Apple Developer account is recommended, not required.
 
 Every detail, down to the Metal compiler: [Requirements](#requirements).
@@ -61,13 +47,13 @@ Every detail, down to the Metal compiler: [Requirements](#requirements).
 2. **Build your game.** Copy `nx18-build.sh` to your home folder, set your game, your keys and the target (`iphone`, `ipad` or `mac-app`) at its top, and run it. It says where the IPA or Mac app is. Your keys stay on your Mac.
 3. **Play.** On the Mac, open the app. On iPhone or iPad, sideload the IPA, then make sure the game gets the [Increased Memory Limit](#increased-memory-limit).
 
-New to this? [Getting started](docs/getting-started.md) goes one step at a time, from a new Mac to playing. Rather build in an app than in Terminal? [Build with NX Play instead](docs/getting-started.md#build-with-nx-play-instead): NX Play, a community Mac app, builds with your NX 18 folder. Every command and option: [Building](docs/building.md).
+New to this? [Getting started](docs/getting-started.md) goes one step at a time, from a new Mac to playing, with **NX 18 Beam**, NX 18's Mac app, which builds and installs your games. Rather use Terminal, or NX Play? [Without Beam](docs/getting-started.md#4-without-beam-terminal-or-nx-play). Every command and option: [Building](docs/building.md).
 
 <p align="center"><img src="docs/images/nx18/readme/nx18-readme-divider.png" alt="" width="100%"></p>
 
 ## About NX 18
 
-NX 18 is built on [NXNative](https://github.com/seedds/nxnative) by seedds and its contributors. It aims NXNative at the newest Apple hardware: the Apple A20 chip and M-series Macs, drawing through Metal 4 only. NX 18 adds its own in-game menu, a refreshed launcher, ready-made pipelines and release scripts, and keeps taking in NXNative's fixes ([Acknowledgements](#acknowledgements)).
+NX 18 is built on [NXNative](https://github.com/seedds/nxnative) by seedds and its contributors. It aims NXNative at the newest Apple hardware: the iPhone 18 and later and the iPhone Duo, iPads with an M3 chip or later, and M-series Macs, drawing through Metal 4 only. NX 18 adds its own in-game menu, a refreshed launcher, ready-made pipelines and release scripts, and keeps taking in NXNative's fixes ([Acknowledgements](#acknowledgements)).
 
 This repository holds no game code, art or files. NX 18 is an unofficial fan project, not affiliated with Nintendo, Apple or any game publisher.
 
@@ -114,13 +100,13 @@ Every setting: [Settings](docs/settings.md). Controls and saves: [Playing](docs/
 ## Requirements
 
 - **Mac:** Apple silicon with Metal 4, macOS 27.2 or later (NX 18 draws through Metal 4 only; a virtual Mac, whose GPU has no Metal 4, is not supported). Building games requires Xcode 27.2 or 27.3.
-- **iPhone:** A20 chip (iPhone 18 family, iPhone Duo, iPad mini 8) or later, with iOS 27 or later, for upstream's builds; this fork's is built for the A20 Pro and needs iOS 27.2 or later (below).
-- **iPad:** M4 chip or later, with iPadOS 27 or later, for upstream's builds; this fork's is built for the A20 Pro and needs iPadOS 27.2 or later (below).
+- **iPhone:** iPhone 18 or later (the A20 chip: the iPhone 18 family and the iPhone Duo), with iOS 27.2 or later. The iPhone build.
+- **iPad:** an iPad with an M3 chip or later, with iPadOS 27.2 or later. The iPad build: the target `ipad` in `nx18-build.sh`, `--device ipad` for the build script, and Beam picks it for an iPad. The iPad mini 8, with an A20, takes the iPhone build.
 
-NX 18's iPhone and iPad builds are made for the Apple A20 chip and need iOS or iPadOS 27.2 or later. They don't run on older chips or older systems.
+NX 18 makes two builds for iOS. The iPhone build is made for the Apple A20 chip. The iPad build is made for the M3, and runs on every later iPad chip. The iPhone build doesn't run on an iPad with an M3 or M4: it uses instructions those chips lack. Neither runs on older chips or on systems before iOS and iPadOS 27.2. Every supported iPhone and iPad decodes AV1 video in hardware, which the games' AV1 movies use, so the iPhone and iPad builds are smaller: they leave out the software AV1 decoder (dav1d) that the Mac app keeps for the M1 and M2.
 
 - **Tested** on the iPhone 18 Pro Max.
-- **Should work, not tested yet:** the iPhone 18 Pro, iPhone Duo and iPad mini 8.
+- **Should work, not tested yet:** the iPhone 18 Pro, iPhone Duo, iPad mini 8 and iPads with an M3 chip or later.
 - **Switch 2 games:** all were tested on the Mac, and five were also played on the iPhone 18 Pro Max. iPad builds are untested. Each game's note lists the devices it was tested on.
 - **To build:** [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027) 27.2 or 27.3: Xcode 27.2 (build 27B52, Metal Toolchain 27B47, Metal compiler 32023.922.4), which runs on macOS 27.2, or the Xcode 27.3 beta (Metal compiler 32023.925.10), which needs macOS 27.3. The shaders are built with either compiler, and the build check refuses any other one unless you allow it: [Xcode and the Metal compiler](docs/building.md#xcode-and-the-metal-compiler).
 
@@ -168,19 +154,19 @@ How each game runs on NX 18 (frame rate, resolution, devices tested) is in its [
 
 ## What's next
 
-Plans, not promises. Nothing here has a date. X2.0 is planned with:
+Plans, not promises. Nothing here has a date. X3.0 is planned with:
 
-- **More room for games.** Less memory and storage use, Switch 2 games first. A one-time notice when a game seems to run without the Increased Memory Limit.
-- **Lower power use.** More efficiency work, on top of X1.0's.
-- **New ways to play.** Portrait on iPhone. A Play on TV row that guides you through AirPlay, and turns the phone into the controller. A companion screen with guides and quick settings. Per-game button mapping, frame generation and a Performance preset.
-- **NX 18's own Mac app.** It builds and installs your legally owned and acquired games, with mods, cheats, artwork and guides in one place, and step-by-step help with sideloading, LiveContainer included.
-- **Games and fixes.** OpenGL and Vulkan games come back with a Metal 4 port. The Nintendo Switch Sports Resort shader fix. More ready-made pipeline lists. A steadier 60 fps in the heaviest Switch 2 games. Newer fixes from NXNative. A Switch 2 mode for games that carry their Nintendo Switch 2 Edition, when your copy includes it. A fit check for the iPhone Duo.
+- **Smoother frames.** Frame generation from 60 to 120 fps on ProMotion screens.
+- **A better picture per game.** Quality patches tuned for each game, and richer presets.
+- **More mods built in.** More code and RomFS mods, and built-in Ultrawide for more games, among them Super Mario Odyssey, Luigi's Mansion 3, Xenoblade Chronicles 3, Unicorn Overlord and 13 Sentinels.
+- **Nintendo Switch 2 Editions.** A Switch 2 mode for games whose files include the Edition's upgrade.
+- **Games and fixes.** More tested games, and the NXNative fixes held back for the X2.0 release.
 
 ## For developers
 
 How NX 18 works, every build option, and how to bring up a game:
 
-[Building](docs/building.md) · [How it works](docs/development.md) · [Game notes](dm/games/README.md#games) · [Bring-up and debugging](docs/agents/README.md) · [Front ends](docs/frontends.md) · [Contributing](CONTRIBUTING.md)
+[Manual (PDF)](docs/manual/NX18-Manual.pdf) · [Building](docs/building.md) · [Technical](docs/technical.md) · [How it works](docs/development.md) · [Game notes](dm/games/README.md#games) · [Bring-up and debugging](docs/agents/README.md) · [Front ends](docs/frontends.md) · [Contributing](CONTRIBUTING.md)
 
 ## Acknowledgements
 
@@ -193,7 +179,7 @@ NX 18 stands on other people's work. Their licenses: [dm/third_party](dm/third_p
 - **[LibHac 0.19.0](https://www.nuget.org/packages/LibHac/0.19.0)** by Alex Barney (MIT): `dm/tools/nx_extract` uses it to read NSPs and lay updates over the base game.
 - **[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross)** (Apache-2.0): turns SPIR-V into Metal Shading Language.
 - **[MacNativeGames](https://github.com/ly05010419/MacNativeGames)** (MIT): in `dm/gfx/nvn/nvn_mtl.m`, 8-bit indices widened on the GPU, clears inside a pass and the upload slot count for Breath of the Wild (its `6ecb27c1`); in the shader translator, the visibility-counter lowering; and, in `dm/gfx/nvn/nvn_ndve.inc`, the idea of skipping the movie network for a MetalFX scale on the iPhone; and, in `scripts/build_ipa_from_nsp.py`, the idea of reading and hashing a build's input files on all cores (its `f0bb4fd5394`) (none of its code).
-- **[kid-with-sword-remake](https://github.com/cheemu21/kid-with-sword-remake)** (MIT), an NXNative fork for The Legend of Zelda: Ocarina of Time: in `dm/gfx/nvn/nvn_mtl.m` and `dm/gfx/nvn/hle_nvn.c`, the read-ahead of pools, buffers and textures at setup (`DM_NVN_PREREAD`, its L7.7) and the addressed pools made resident a few at a time ahead of the raw memory table (`DM_NVN_RES_TRICKLE_MB`, its L7.8), adapted to NX 18's residency ([frame rate](docs/reference/frame-rate.md#area-loads-waited-on-the-replays-own-page-faults)).
+- **[kid-with-sword-remake](https://github.com/cheemu21/kid-with-sword-remake)** (MIT), an NXNative fork for The Legend of Zelda: Ocarina of Time: in `dm/gfx/nvn/nvn_mtl.m` and `dm/gfx/nvn/hle_nvn.c`, the read-ahead of pools, buffers and textures at setup (`DM_NVN_PREREAD`, its L7.7) and the addressed pools made resident a few at a time ahead of the raw memory table (`DM_NVN_RES_TRICKLE_MB`, its L7.8), adapted to NX 18's residency ([frame rate](docs/reference/frame-rate.md#area-loads-waited-on-the-replays-own-page-faults)); and from its L8.2, a critical memory trim at a GPU out-of-memory failure (`DM_MEMORY_OOM_TRIM`) and malloc's free pages given back at a critical trim (`DM_MEMORY_RELIEF`) ([memory](docs/reference/memory.md#a-gpu-out-of-memory-failure-released-nothing-before-the-32-failures-stop)).
 - **[S2Arm](https://github.com/jhaizhou-ops/S2Arm)** (Apache-2.0), which shares this NVN-on-Metal layer's ancestry: its reports and fixes, re-written by hand against NX 18's code (none of its code copied): a present interval past the hardware's maximum, polygons drawn as triangle fans, RGB9E5 render targets written through R32UI views, a cap on nested command list calls, compute dispatches ordered by the memory they touch and then by the game's barriers, same-pass tile reads for pixel shaders that turn the clip position into their screen UV themselves, with up to 8 outputs (Xenoblade), and earlier the swap chain's active texture count and vertex streams in no memory pool. Each is credited where it is described ([rendering](docs/reference/rendering.md), [frame rate](docs/reference/frame-rate.md), [NVN objects](docs/reference/nvn-objects.md)).
 - **Switch Button Icons and Controls** by Zacksly: Button Icons and Controls by Zacksly (CC BY 3.0 Licensed | zacksly.itch.io), modified: recoloured. The button glyphs of the iPhone and iPad app's controller hints (the settings screen's "Press A to play", the guide's Y, B to close, the in-game menu's A and B), in [`dm/ios/Resources/ButtonIcons`](dm/ios/Resources/ButtonIcons/README.md) with the licence.
 - **[CMAA2](https://github.com/GameTechDev/CMAA2)** (Intel, Apache-2.0): the edge smoothing behind the Anti-aliasing setting, ported to Metal in `dm/gfx/msl/cmaa2.metal`. **[FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR)** (AMD, MIT): the RCAS sharpening behind the Sharpening setting, in `dm/gfx/msl/present.metal`.

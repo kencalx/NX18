@@ -157,7 +157,7 @@ final class DuoLauncherTests: XCTestCase {
         let file = try JSONDecoder().decode(SettingsFile.self, from: Data(json.utf8))
         let m = LauncherModel(file.settings, defaults: UserDefaults(suiteName: "duo-gate-\(UUID().uuidString)")!)
         XCTAssertEqual(m.gateFirstTiles, ["DM_OPMODE"])
-        XCTAssertEqual(m.gateSecondTiles, ["touch"], "Touch controls is a door to its page")
+        XCTAssertEqual(m.gateSecondTiles, ["controls"], "Controls is a door to its page, where the touch controls are")
         XCTAssertEqual(m.gateCustomizeGroups.map(\.title), ["Picture and performance"], "Troubleshooting only while one of its rows differs (presets-first P6)")
         m.values["DM_PSO_PREBUILD"] = "0"
         let groups = m.gateCustomizeGroups
@@ -178,13 +178,15 @@ final class DuoLauncherTests: XCTestCase {
         let file = try JSONDecoder().decode(SettingsFile.self, from: Data(json.utf8))
         let m = LauncherModel(file.settings, defaults: UserDefaults(suiteName: "duo-presets-\(UUID().uuidString)")!)
         m.takeList(file)
-        XCTAssertEqual(m.offeredPresets, [.battery, .balanced, .quality], "the list's drawn chips, Performance waiting for A9b")
+        XCTAssertEqual(m.offeredPresets, [.battery, .balanced, .quality, .custom], "the list's drawn chips, Custom last, Performance waiting for A9b")
         XCTAssertEqual(GateText.presetNote(m, .battery), "30 fps, lower resolution: less power and heat.")
         XCTAssertTrue(GateText.presetNote(m, .quality).hasPrefix("MetalFX upscaling"))
         m.applyPreset(.battery)
-        m.values["DM_RENDER_SCALE"] = "0.90"
-        XCTAssertEqual(m.presetLabel, "Custom (from Battery Saver)")
-        m.backToBase()
+        let scale = try XCTUnwrap(m.gateRow("DM_RENDER_SCALE") ?? m.settings.first { $0.env == "DM_RENDER_SCALE" })
+        XCTAssertFalse(m.pick(scale, "0.90"), "a fixed preset's row does not change by hand")
+        m.applyPreset(.custom)
+        XCTAssertTrue(m.pick(scale, "0.90")); XCTAssertEqual(m.presetLabel, "Custom")
+        m.applyPreset(.battery)
         XCTAssertEqual(m.activePreset, .battery); XCTAssertEqual(m.values["DM_RENDER_SCALE"], "0.75")
         m.applyPreset(.quality)
         m.undo()

@@ -173,18 +173,31 @@ class UnreadModifiers(mem.Translated):
         'R2UR.OR': ((0x000fe200000e0000, 0x00000000000403c2), 84),
         'FSWZADD.RM': ((0x000fe20000000000, 0x0000005a05027822), 78),
         'UP2UR.B1': ((0x000fe20008000000, 0x000000013f047883), 76),
+        # from the 2026-12-01 nv_isa_solver check: each modifier field the solver found, flipped and translated
+        'HMMA -A': ((0x04aff000000008ff, 0x000000041020723c), 72),            # Donkey Kong Bananza's HMMA.16816.F16
+        'HMMA -B': ((0x04aff000000008ff, 0x000000041020723c), 63),
+        'F2I without .NTZ': ((0x004e26000021f100, 0x0000000100007305), 77),    # Pokemon Pokopia's; every F2I of the games has .NTZ
+        'HFMA2.MMA.FMZ': ((0x000fe20000000000, 0x3c003c0005047435), 76),      # no game has HFMA2.MMA: a hand-made HFMA2.MMA R4, R5, R0, 1, 1
     }
 
     def test_each_is_refused(self):
         for name, ((hi, lo), bit) in self.CASES.items():
             with self.subTest(name):
-                flipped = (hi ^ (1 << (bit - 64)), lo)
+                flipped = (hi ^ (1 << (bit - 64)), lo) if bit >= 64 else (hi, lo ^ (1 << bit))
                 self.assertIn('which no game has', self.refused(inst(*flipped) + inst(*EXIT)))
 
     def test_the_game_words_are_not(self):
         for name, ((hi, lo), _) in self.CASES.items():
             with self.subTest(name):
                 self.assertNotIn('which no game has', self.translate_log(inst(hi, lo) + inst(*EXIT)))
+
+    def test_f2fp_merge_c_with_relu_or_bf16_is_refused(self):
+        # F2FP.MERGE_C R10, c[0x3][0x0], R10: Pokemon Pokopia's; .RELU (75) and .BF16 (76) are not read on the merge path, and no game sets them there
+        word = (0x000fe2000000400a, 0x00c00000ff0a7a3e)
+        self.assertNotIn('F2FP.MERGE_C with', self.translate_log(inst(*word) + inst(*EXIT)))
+        for name, bit in (('.RELU', 75), ('.BF16', 76)):
+            with self.subTest(name):
+                self.assertIn(f'F2FP.MERGE_C with {name}', self.refused(inst(word[0] | 1 << (bit - 64), word[1]) + inst(*EXIT)))
 
     def translate_log(self, code):   # the translator's output, whether or not it translates (some of these words need a pixel shader)
         with tempfile.TemporaryDirectory() as d:

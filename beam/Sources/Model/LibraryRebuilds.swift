@@ -26,7 +26,9 @@ extension Library {
             for (id, s) in found { if let i = games.firstIndex(where: { $0.id == id }) { games[i].lastBuild?.nx18 = s } }
             if !found.isEmpty { save() }
         }
-        let built = games.compactMap { g in g.lastBuild.flatMap { $0.ok ? RebuildRule.Built(id: g.id, from: $0.nx18, titles: RebuildRule.titles(of: g.identity)) : nil } }
+        // A Mac build whose app is gone (moved to the Trash, its build folder deleted) has nothing to update: no mark. An iPhone or iPad build keeps its mark, as the game stays
+        // installed on the device after its IPA goes
+        let built = games.compactMap { g in g.lastBuild.flatMap { $0.ok && ($0.target != .mac || macApp(g.id) != nil) ? RebuildRule.Built(id: g.id, from: $0.nx18, titles: RebuildRule.titles(of: g.identity)) : nil } }
         let r = await Task.detached(priority: .utility) { RebuildRule.check(built, folder: folder) }.value
         if r != rebuilds { rebuilds = r }
     }

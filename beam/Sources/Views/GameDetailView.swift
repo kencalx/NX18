@@ -7,6 +7,7 @@ struct GameDetailView: View {
     @State private var version: String?
     @State private var settingsSource: GameSettingsSource?
     @State private var cloudPlace: NX18CloudSaves.Place?   // the Mac app's cloud saves, read when the page opens and after its settings close
+    @State private var controlsOpen = false   // Controls…: this game's touch layout and Controller choices for its iPhone and iPad app (GameControlsView.swift)
 
     var body: some View {
         if let game = library.games.first(where: { $0.id == gameID }) {
@@ -29,6 +30,9 @@ struct GameDetailView: View {
             .sheet(isPresented: Binding(get: { settingsSource != nil }, set: { if !$0 { settingsSource = nil } })) {
                 if let s = settingsSource { GameSettingsView(title: game.title, source: s) }
             }
+            .sheet(isPresented: $controlsOpen) {
+                if let tid = game.identity?.titleId { GameControlsView(title: game.title, titleID: tid, devices: library.devices) }
+            }
             .toolbar {
                 ToolbarItem {   // Beam's title beside the game's buttons: a mark, not a control (no glass behind it)
                     Image("BeamTitle").resizable().scaledToFit().frame(height: 20).accessibilityLabel("NX 18 Beam")
@@ -41,6 +45,7 @@ struct GameDetailView: View {
                     Button("Remove from Library", systemImage: "minus.circle") { library.remove(gameID) }
                         .help("Removes the game from Beam's list. Its files are not touched.")
                 }
+                ToolbarItem { HelpTitleButton() }   // last, so the "?" is at the far right of the title bar
             }
         }
     }
@@ -60,9 +65,12 @@ struct GameDetailView: View {
                             Button("Settings", systemImage: "slider.horizontal.3") { settingsSource = library.macApp(gameID).flatMap(GameSettingsSource.init(app:)) }
                                 .buttonStyle(.glass)
                         }
+                        Button("Controls", systemImage: "gamecontroller") { controlsOpen = true }   // the touch layout and Controller choices the iPhone and iPad app is built with
+                            .buttonStyle(.glass)
+                            .help("This game's touch layout and controller choices for iPhone and iPad")
                         Group {
                             Menu("Build for iPhone or iPad", systemImage: "iphone") {   // two builds: the iPhone's A20 code does not run on an M3 or M4 iPad
-                                Button("For iPhone", systemImage: "iphone") { library.build(gameID, target: .iPhone, package: chosen(i)) }
+                                Button("For Apple A20 chipset devices", systemImage: "iphone") { library.build(gameID, target: .iPhone, package: chosen(i)) }
                                 Button("For iPad (M3 or later)", systemImage: "ipad") { library.build(gameID, target: .iPad, package: chosen(i)) }
                             }
                             .menuStyle(.button)

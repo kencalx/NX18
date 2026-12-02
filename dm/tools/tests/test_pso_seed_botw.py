@@ -39,7 +39,7 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 12874, 'R': 15157, 'C': 83, 'M': 0, 'rows': 28114})
+        self.assertEqual(pso_seed.counts(keep), {'S': 12874, 'R': 15998, 'C': 83, 'M': 0, 'rows': 28955})
 
     def test_the_mac_rows_then_the_iphone_rows(self):
         mac = [ln for ln in self.lines[:self.note] if not ln.startswith('#')]
@@ -55,13 +55,19 @@ class Committed(unittest.TestCase):
         up3 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-28 from upstream NXNative's list at 7bc66e5a3"))   # the third check's rows
         up4 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-28 (second check) from upstream NXNative's list at 53b6e312f"))   # the fourth check's rows
         up5 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (third check) from upstream NXNative's seed imports cab873fa6 and 2c3702e91"))   # the fifth check's rows
-        up6 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed imports 68e2c10c3 and 9e2d31c2a"))   # the sixth check's rows, last
+        up6 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed imports 68e2c10c3 and 9e2d31c2a"))   # the sixth check's rows
+        up7 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-30 from the owner's iPhone pso_user.tsv (build bcbc9e2a1)"))   # the render pipelines the owner's iPhone built in play, last
         uprows = [ln for ln in self.lines[up:up2] if not ln.startswith('#')]
         up2rows = [ln for ln in self.lines[up2:up3] if not ln.startswith('#')]
         up3rows = [ln for ln in self.lines[up3:up4] if not ln.startswith('#')]
         up4rows = [ln for ln in self.lines[up4:up5] if not ln.startswith('#')]
         up5rows = [ln for ln in self.lines[up5:up6] if not ln.startswith('#')]
-        up6rows = [ln for ln in self.lines[up6:] if not ln.startswith('#')]
+        up6rows = [ln for ln in self.lines[up6:up7] if not ln.startswith('#')]
+        up8 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-30 (fifth check)"))
+        up7rows = [ln for ln in self.lines[up7:up8] if not ln.startswith('#')]
+        up9 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-12-01 (final check)"))
+        up8rows = [ln for ln in self.lines[up8:up9] if not ln.startswith('#')]
+        up9rows = [ln for ln in self.lines[up9:] if not ln.startswith('#')]
         self.assertEqual(pso_seed.counts(mac), {'S': 819, 'R': 960, 'C': 10, 'M': 0, 'rows': 1789})
         self.assertEqual(pso_seed.counts(phone), {'S': 4070, 'R': 392, 'C': 5, 'M': 0, 'rows': 4467})
         self.assertEqual(pso_seed.counts(x1), {'S': 38, 'R': 197, 'C': 0, 'M': 0, 'rows': 235})
@@ -93,6 +99,12 @@ class Committed(unittest.TestCase):
         self.assertIn('145 rows (0 S, 145 R, 0 C)', self.lines[up6])
         for word in ("68e2c10c3's 142 first, then 9e2d31c2a's 3", '8831 refused rows'): self.assertIn(word, self.lines[up6])
         self.assertFalse((above | {pso_seed.identity(r) for r in uprows + up2rows + up3rows + up4rows + up5rows}) & {pso_seed.identity(r) for r in up6rows}, 'the sixth check repeats none above it')
+        self.assertEqual(pso_seed.counts(up7rows), {'S': 0, 'R': 6, 'C': 0, 'M': 0, 'rows': 6})   # the iPhone's own rows; its K rows wait for the next chain batch
+        self.assertFalse({pso_seed.identity(r) for r in self.lines[:up7] if not r.startswith('#')} & {pso_seed.identity(r) for r in up7rows}, 'the device rows repeat none above them')
+        self.assertEqual(pso_seed.counts(up8rows), {'S': 0, 'R': 490, 'C': 0, 'M': 0, 'rows': 490})   # upstream's seed imports of the 2026-11-30 (fifth) check
+        self.assertEqual(pso_seed.counts(up9rows), {'S': 0, 'R': 345, 'C': 0, 'M': 0, 'rows': 345})   # upstream's seed imports of the 2026-12-01 (final) check, last
+        self.assertIn('345 rows (0 S, 345 R, 0 C)', self.lines[up9])
+        self.assertFalse({pso_seed.identity(r) for r in self.lines[:up9] if not r.startswith('#')} & {pso_seed.identity(r) for r in up9rows}, 'the final check repeats none above it')
         lengths = [len(r.split('\t')[1]) for r in x1 if r.startswith('R\t')]
         self.assertEqual((lengths[:66].count(1008), lengths[66:].count(1024)), (66, 131), 'the later 0.5 rows, then X1.0\'s with the border field')
 

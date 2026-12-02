@@ -61,7 +61,14 @@ import SwiftUI
                 Button("Renew All") { library.renewAll() }   // the iPhone and iPad installs within 2 days of expiry, on the devices connected now
                     .disabled(!library.renewDue() || library.renewingAll)
             }
+            CommandGroup(replacing: .help) { HelpMenuButton() }   // Beam's own help window (Views/HelpView.swift), not Help Viewer; the menu's search field stays
         }
+        Window("NX 18 Beam Help", id: "help") {
+            HelpView()
+        }
+        .defaultSize(width: 980, height: 680)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
         Window("Storage", id: "storage") {
             StorageView().environment(library).environment(settings)
         }

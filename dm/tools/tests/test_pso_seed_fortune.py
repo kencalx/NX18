@@ -38,8 +38,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 3624, 'R': 4009, 'C': 103, 'M': 0, 'rows': 7736})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 7736)
+        self.assertEqual(pso_seed.counts(keep), {'S': 3624, 'R': 6379, 'C': 129, 'M': 0, 'rows': 10132})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 10132)
 
     def test_the_mac_rows_then_the_iphone_rows(self):
         mac = [ln for ln in self.lines[:self.note] if not ln.startswith('#')]
@@ -49,7 +49,14 @@ class Committed(unittest.TestCase):
         up = [ln for ln in self.lines[self.up:self.up4] if not ln.startswith('#')]
         up4 = [ln for ln in self.lines[self.up4:self.up5] if not ln.startswith('#')]
         up5 = [ln for ln in self.lines[self.up5:self.up6] if not ln.startswith('#')]
-        up6 = [ln for ln in self.lines[self.up6:] if not ln.startswith('#')]
+        up7 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-30 (fifth check)"))
+        up6 = [ln for ln in self.lines[self.up6:up7] if not ln.startswith('#')]
+        up8 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-12-01 (final check)"))
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines[up7:up8] if not ln.startswith('#')]), {'S': 0, 'R': 16, 'C': 0, 'M': 0, 'rows': 16})   # upstream's seed imports of the 2026-11-30 (fifth) check
+        up9 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-12-02 (rest2 pass)"))
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines[up8:up9] if not ln.startswith('#')]), {'S': 0, 'R': 2088, 'C': 24, 'M': 0, 'rows': 2112})   # upstream's seed imports of the 2026-12-01 (final) check
+        self.assertEqual(pso_seed.counts([ln for ln in self.lines[up9:] if not ln.startswith('#')]), {'S': 0, 'R': 266, 'C': 2, 'M': 0, 'rows': 268})   # upstream's seed import b9f48bd3c (2026-12-02), last
+        self.assertIn('2112 rows (0 S, 2088 R, 24 C)', self.lines[up8])
         self.assertEqual(pso_seed.counts(up6), {'S': 0, 'R': 825, 'C': 7, 'M': 0, 'rows': 832})
         self.assertEqual(self.found(r'(\d+) rows \((\d+) S, (\d+) R, (\d+) C\)', self.lines[self.up6]), ('832', '0', '825', '7'))
         for word in ("68e2c10c3's 37 first, then 9e2d31c2a's 781, then 6a80c9699's 14", '2 rows with a key this list already holds not repeated'): self.assertIn(word, self.lines[self.up6])
@@ -99,7 +106,7 @@ class Committed(unittest.TestCase):
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
-        self.assertEqual(len(c), 103)
+        self.assertEqual(len(c), 129)
         self.assertTrue(all(self.shmap.get(k[:-2]) == 'compute' for k in c))
 
 

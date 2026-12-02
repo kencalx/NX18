@@ -27,6 +27,11 @@ struct HomeView: View {
     @State private var framing: Framing?   // Adjust Framing, from the key art's menu: the game and the picture it frames, read when asked for
     @State private var presets: [UUID: String] = [:]   // the preset each Mac build's settings are, read when the game is selected (and again after its settings close)
     @State private var pageSize = 5      // the games the row shows at once: its arrows move by that many
+    @State private var lastInput = Date()   // the last press, key or mouse move: the rest screen comes HomeRest.after it (HomeIdle.swift)
+    @State private var resting = false
+    @State private var restDim = false
+    @State private var greeted = false   // Home's greeting, once each time it opens
+    @State private var readyCard: ReadyNote?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme   // Beam's appearance (the Mac's): Home's dark or light look (HomeLook.swift)
 
@@ -41,7 +46,7 @@ struct HomeView: View {
             HomeBackdrop(game: selected)   // the selected game's art, blurred, as the phone's Gate draws it
             VStack(spacing: 0) {
                 topBar
-                NX18Rails(axis: .horizontal, thickness: 2.5, flowing: true)   // the phone's animated cyan-to-coral line
+                NX18Rails(axis: .horizontal, thickness: 2.5, flowing: !resting && active)   // the phone's animated cyan-to-coral line; still while Home rests or Beam is behind
                 if games.isEmpty {
                     Spacer()
                     VStack(spacing: 12) {   // the console's empty home: what to do, in plain words
@@ -73,8 +78,30 @@ struct HomeView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 600)   // the window while Home shows: room for the game, its five actions and the row (the library's own minimum is smaller)
-        .onAppear { withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .easeOut(duration: 0.45)) { booted = true } }
+        .onAppear { withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .easeOut(duration: 0.45)) { booted = true }; HomeSounds.play(.home); greeted = false; lastInput = .now }
         .overlay { HomeAlbumView(state: album) }
+        .overlay { if resting { HomeRestView(games: HomeRest.order(games, selected: selected), clock: clock, dim: restDim, wake: wake).transition(.opacity) } }
+        .overlay(alignment: .top) {
+            if let r = readyCard { HomeReadyCard(note: r, game: library.games.first { $0.id == r.game }).padding(.top, 72).transition(.move(edge: .top).combined(with: .opacity)) }
+        }
+        .onContinuousHover { _ in   // a mouse move is input: it wakes Home, and keeps it awake (counted at most every HomeRest.hoverEvery, the rest timer restarts on each)
+            if resting { wake() } else if Date().timeIntervalSince(lastInput) > HomeRest.hoverEvery { lastInput = .now }
+        }
+        .task(id: RestKey(active: active, lastInput: lastInput, resting: resting)) {   // the rest screen after HomeRest.after with no input, then its dark after HomeRest.dimAfter
+            guard active else { return }
+            try? await Task.sleep(for: .seconds(resting ? HomeRest.dimAfter : HomeRest.after), tolerance: .seconds(5))
+            guard !Task.isCancelled else { return }
+            if resting { restDim = true; return }
+            if album.isOpen || showingProfile || preview != nil || framing != nil || library.settingsRequest != nil || library.playing != nil { lastInput = .now; return }   // busy: wait again
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.8)) { resting = true }
+        }
+        .onChange(of: library.ready?.id) {   // a build or install finished: the card for six seconds, with its sound
+            guard let r = library.ready else { return }
+            HomeSounds.play(.ready)
+            AccessibilityNotification.Announcement("\(r.title): \(r.line)").post()
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.45)) { readyCard = r }
+            Task { try? await Task.sleep(for: .seconds(6)); withAnimation(.easeIn(duration: 0.3)) { if readyCard?.id == r.id { readyCard = nil } } }
+        }
         .preferredColorScheme(Self.forcedScheme)   // none: Home follows Beam's appearance, dark or light (HomeLook.swift)
         .focusable()
         .focused($keyFocus)
@@ -130,6 +157,7 @@ struct HomeView: View {
             flash("\((n.object as? GCController)?.vendorName ?? "The controller") disconnected")
         }
     }
+    private struct RestKey: Hashable { let active: Bool; let lastInput: Date; let resting: Bool }
     private struct PresetKey: Hashable { let game: UUID?; let app: URL?; let settingsOpen: Bool; let active: Bool }
     private struct Framing: Identifiable { let id: UUID; let image: NSImage }
 
@@ -189,6 +217,13 @@ struct HomeView: View {
     private func readProfile() async {
         let p = await Task.detached(priority: .utility) { BeamProfile.load(nx18: Album.nx18Folder(chosen: nil)) }.value   // off the main thread: it may list iCloud Drive
         if p != profile { profile = p }
+        if !greeted { greeted = true; flash(HomeRest.greeting(name: p.name, hour: Calendar.current.component(.hour, from: .now))) }   // Home's greeting, once as it opens, with the Profile's name
+    }
+    /// Home wakes from its rest: the screen goes, the timer starts again, the keys come back to Home
+    private func wake() {
+        lastInput = .now; restDim = false
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) { resting = false }
+        keyFocus = true
     }
 
     // MARK: The two panels
@@ -198,7 +233,7 @@ struct HomeView: View {
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
         return HomeHero(game: g, subtitle: line, status: status(g), focused: focus.focusedAction, playable: mac, playing: playing, anyPlaying: library.playing != nil,
                         canFrame: g.art != nil || g.builtArt != nil, note: note,
-                        choose: { a in withFocus { focus.area = .action(a) }; HomeSounds.play(.a); activate(a) },
+                        choose: { a in withFocus { focus.area = .action(a) }; HomeSounds.play(startsGame(a) ? .play : .select); activate(a) },
                         adjustFraming: { adjustFraming(g) })
     }
 
@@ -272,10 +307,13 @@ struct HomeView: View {
     }
 
     private func press(_ p: PadEdges.Press) {
-        HomeSounds.play(p)
+        lastInput = .now
+        if resting { wake(); return }   // the press that wakes Home does nothing else
+        if album.isOpen { HomeSounds.play(p) }
         if album.press(p) { return }
         var f = focus
         let out = f.press(p, count: shelf.count)
+        if !album.isOpen { if case .activate(let a) = out, startsGame(a) { HomeSounds.play(.play) } else { HomeSounds.play(p) } }   // Play's own rising notes when it starts a game
         withFocus { focus = f }
         switch out {
         case .moved, .stayed: break
@@ -286,6 +324,12 @@ struct HomeView: View {
         case .other(.minus): showingProfile = true
         case .other: break
         }
+    }
+    /// Whether choosing the action starts a game: Play on a game built for this Mac, with none playing
+    private func startsGame(_ a: HomeAction) -> Bool {
+        let games = shelf
+        guard a == .play, library.playing == nil, games.indices.contains(focus.selected) else { return false }
+        return library.macApp(games[focus.selected].id) != nil
     }
     private func withFocus(_ change: () -> Void) { withAnimation(reduceMotion ? nil : .snappy(duration: 0.18), change) }
 

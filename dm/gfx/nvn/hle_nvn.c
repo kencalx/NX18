@@ -28,6 +28,7 @@
 #include "../../host/frame_wg.h"
 #include "nvn_dirty.h"
 #include "nvn_shkey.h"
+#include "dm_copy.h"   // dm_copy_big: sparse gathers, and the big-copy line of the power tick
 #include <os/lock.h>   // the render pass call site table (site_id)
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -158,7 +159,9 @@ NVN(nvnDeviceBuilderGetFlags, int, const NVNdeviceBuilder *b) { return (int)((co
 NVN(nvnDeviceInitialize, NVNboolean, NVNdevice *d, const NVNdeviceBuilder *b) {
     dev_t_ *o = (dev_t_ *)d; memset(o, 0, sizeof *o);
     o->magic = MAGIC('D', 'E', 'V', 0); o->flags = ((const dev_builder_t *)b)->flags;
-    nvn_gob_switch2 = dm_sdk_ounce();   // the Switch 2's order inside a GOB, for the textures the game tiled itself (nvn_deswizzle.h)
+    // The Switch 2's order inside a GOB, for the textures the game tiled itself (nvn_deswizzle.h). NVN2 device flag bit 16 asks for the Tegra X1's order instead: Xenoblade Chronicles X's
+    // Switch 2 Edition sets it, and with the Switch 2's order its grading LUTs and fonts came out as blocks in the wrong colours (ported from NXNative a3e5ec1e3, which keeps the order per texture)
+    nvn_gob_switch2 = dm_sdk_ounce() && !(o->flags & 0x10000);
     nvn_timestamp_ns = dm_sdk_ounce();   // NVN2's counter reports record nanoseconds (nvn_timestamp.h)
     o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
     mtl_set_depth_zero(0);   // NVN's default depth mode: near = -w (GL)
@@ -369,37 +372,90 @@ NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
 // Fire Emblem: Three Houses: a 12,544-entry texture pool and a 3,856-entry sampler pool for the scene, and 4,096-entry ones its 2D UI command buffer binds. Both fill IDs from 256 up; the scene's
 // default 8×8 white texture overwrote the UI's textures, and the title menu's labels, the name entry and other menus drew as plain bars or not at all. The scene also registers each draw's
 // textures into fresh IDs of a ring in its large pool (8,729 and up a few seconds in); with the table's capacity taken from the last pool alone, those all read as empty slots and the screen was black
-enum { NDPOOL = 16 };
-static struct dpool_base { const void *pool; int base; } g_tpb[NDPOOL], g_spb[NDPOOL];
-static int g_ntpb, g_nspb, g_tnext, g_snext;
+// Wargroove creates a pair of small pools per texture batch and passes 16 pools during its first campaign scene: every live pool gets a range of its own, a finalized pool's range is
+// cleared and taken again by a later pool that fits, so the tables stay bounded as batches retire (upstream 8f33ecac5; before, pools past the 16th shared the first pool's numbering and
+// drew from unrelated sprite atlases). NX 18 keys a range by the pool object's address, as before: a pool initialized again at the same address without a Finalize keeps its range
+typedef struct { const void *pool; int base, size, used; } dpool_range;
+typedef struct { dpool_range *ranges; size_t count, cap; int next; } dpool_table;   // next: where a new range starts (256-aligned), one past every range handed out
+static dpool_table g_tpb, g_spb;
 static pthread_mutex_t g_dpool_mu = PTHREAD_MUTEX_INITIALIZER;
-static int dpool_add(struct dpool_base *t, int *nt, int *next, const void *pool, int n, const char *kind) {   // → the pool's base (assigned at its first Initialize); -1 past NDPOOL pools
-    pthread_mutex_lock(&g_dpool_mu);
-    int i = 0; while (i < *nt && t[i].pool != pool) i++;
-    if (i == *nt) {
-        if (*nt == NDPOOL) { pthread_mutex_unlock(&g_dpool_mu); LOG("[RED] %s pools exceed %d: later ones share the first pool's numbering", kind, NDPOOL); return -1; }
-        t[i] = (struct dpool_base){pool, *next}; (*nt)++; *next += (n + 255) & ~255;
-        if (i) LOG("[nvn] pool #%d (%s, %d entries): numbered from %d in the host table, separate from the earlier pools", i + 1, kind, n, t[i].base);
-    }
-    int b = t[i].base; pthread_mutex_unlock(&g_dpool_mu); return b;
+enum { DPOOL_ID_LIMIT = (1 << 20) - 1 };   // the all-ones texture ID stays outside the host table
+static void dpool_clear(int base, int n, int tex) {   // a range's registrations go before another pool takes it (NVN: the game has finished with a pool it finalizes)
+    for (int id = base; id < base + n; id++) { if (tex) mtl_reg_tex(id, NULL, NULL); else mtl_reg_samp(id, NULL); }
 }
-static int dpool_base(const struct dpool_base *t, int nt, const void *pool) { for (int i = 0; i < nt; i++) if (t[i].pool == pool) return t[i].base; return 0; }
-int nvn_dpool_base(const void *pool, int tex) { return tex ? dpool_base(g_tpb, g_ntpb, pool) : dpool_base(g_spb, g_nspb, pool); }   // the replay's bound pools (nvn_mtl.m state_op)
+static int dpool_add(dpool_table *t, const void *pool, int n, int tex) {   // → the pool's base; -1 when the table has no room for it (a red line; the pool then reads through the first one's numbering)
+    const char *kind = tex ? "texture" : "sampler";
+    if (n < 0) n = 0;
+    int size = (n + 255) & ~255, stale = -1, stale_n = 0;
+    pthread_mutex_lock(&g_dpool_mu);
+    size_t i = 0; while (i < t->count && !(t->ranges[i].used && t->ranges[i].pool == pool)) i++;
+    if (i < t->count && t->ranges[i].size < size) {   // initialized again, larger, with no Finalize between: its old range is given up
+        stale = t->ranges[i].base; stale_n = t->ranges[i].size; t->ranges[i].used = 0; t->ranges[i].pool = NULL; i = t->count;
+    }
+    if (i == t->count) {
+        i = 0; while (i < t->count && (t->ranges[i].used || t->ranges[i].size < size || t->ranges[i].base == stale)) i++;
+        if (i == t->count) {
+            if (size > DPOOL_ID_LIMIT - t->next) {
+                pthread_mutex_unlock(&g_dpool_mu);
+                LOG("[RED] %s descriptor table has no range for %d entries: this pool shares the first pool's numbering", kind, n);
+                if (stale >= 0) dpool_clear(stale, stale_n, tex);
+                return -1;
+            }
+            if (i == t->cap) {
+                size_t cap = t->cap ? t->cap * 2 : 16; dpool_range *r = realloc(t->ranges, cap * sizeof *r);
+                if (!r) die("nvn: out of memory for the descriptor pool ranges");
+                t->ranges = r; t->cap = cap;
+            }
+            t->ranges[i] = (dpool_range){.base = t->next, .size = size}; t->next += size; t->count++;
+            if (i) LOG("[nvn] pool #%zu (%s, %d entries): numbered from %d in the host table, separate from the other live pools", i + 1, kind, n, t->ranges[i].base);
+        }
+        t->ranges[i].used = 1; t->ranges[i].pool = pool;
+    }
+    int b = t->ranges[i].base; pthread_mutex_unlock(&g_dpool_mu);
+    if (stale >= 0) dpool_clear(stale, stale_n, tex);
+    return b;
+}
+static int dpool_base(dpool_table *t, const void *pool) {
+    int b = 0;
+    pthread_mutex_lock(&g_dpool_mu);
+    for (size_t i = 0; i < t->count; i++) if (t->ranges[i].used && t->ranges[i].pool == pool) { b = t->ranges[i].base; break; }
+    pthread_mutex_unlock(&g_dpool_mu);
+    return b;
+}
+int nvn_dpool_base(const void *pool, int tex) { return dpool_base(tex ? &g_tpb : &g_spb, pool); }   // the replay's bound pools (nvn_mtl.m state_op)
+// A capture's pool with the base it had when recorded (dm/gfx/tests/nvn_replay.m): a range of its own, whatever the other ranges are
+static __attribute__((unused)) void dpool_install(dpool_table *t, const void *pool, int base, int n) {
+    pthread_mutex_lock(&g_dpool_mu);
+    if (t->count == t->cap) { size_t cap = t->cap ? t->cap * 2 : 16; dpool_range *r = realloc(t->ranges, cap * sizeof *r); if (!r) die("nvn: out of memory for the descriptor pool ranges"); t->ranges = r; t->cap = cap; }
+    int size = ((n > 0 ? n : 0) + 255) & ~255;
+    t->ranges[t->count++] = (dpool_range){.pool = pool, .base = base, .size = size, .used = 1};
+    if (base + size > t->next) t->next = base + size;
+    pthread_mutex_unlock(&g_dpool_mu);
+}
+static void dpool_finalize(dpool_table *t, const void *pool, int tex) {   // the pool's registrations are retired and its range is free for a later pool
+    int b = -1, n = 0;
+    pthread_mutex_lock(&g_dpool_mu);
+    for (size_t i = 0; i < t->count; i++) if (t->ranges[i].used && t->ranges[i].pool == pool) { b = t->ranges[i].base; n = t->ranges[i].size; t->ranges[i].used = 0; t->ranges[i].pool = NULL; break; }
+    pthread_mutex_unlock(&g_dpool_mu);
+    if (b >= 0) dpool_clear(b, n, tex);
+}
 // The pools each command buffer last bound are kept in its own host state (cmd_t tex_base / samp_base). They used to be a 64-entry list of command buffers that was never cleared:
 // Dark Souls Remastered binds one of 12 sampler pools in more than 64 command buffers, and every later one read its samplers through the first pool's numbering
 NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
     *(dpool_t *)tp = (dpool_t){(const pool_t *)p, off, n}; OLOG("TexturePool n=%d", n);
-    dpool_add(g_tpb, &g_ntpb, &g_tnext, tp, n, "texture"); mtl_set_tex_pool_n(g_tnext);
+    dpool_add(&g_tpb, tp, n, 1);
+    pthread_mutex_lock(&g_dpool_mu); int end = g_tpb.next; pthread_mutex_unlock(&g_dpool_mu);
+    mtl_set_tex_pool_n(end);
     return 1;
 }
-NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { (void)tp; }
+NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_finalize(&g_tpb, tp, 1); }
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    mtl_reg_tex(dpool_base(g_tpb, g_ntpb, tp) + id, (const tex_t *)t, (const view_t *)v);
+    mtl_reg_tex(dpool_base(&g_tpb, tp) + id, (const tex_t *)t, (const view_t *)v);
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image
 // registers into the same table. Hyrule Warriors: Age of Calamity registers the images its compute shaders write in the first battle (earlier games registered only textures)
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    mtl_reg_image(dpool_base(g_tpb, g_ntpb, tp) + id, (const tex_t *)t, (const view_t *)v);
+    mtl_reg_image(dpool_base(&g_tpb, tp) + id, (const tex_t *)t, (const view_t *)v);
 }
 // Entries 0 and 1 of a sampler pool: the game's own NVN driver writes two sampler descriptors there in nvnSamplerPoolInitialize, and a game may sample with sampler ID 0 without
 // registering it. The S2Arm project read it in the disassembly of six SDK versions (ported from its 3b477729; not checked against a driver here): linear minification and
@@ -407,7 +463,7 @@ NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const N
 // none. With the driver replaced the replay had none, and a draw sampling ID 0 drew with the stand-in sampler ("sampler ID %d not registered"; S2Arm counted 5,315 such draws in a run
 // of one game on its Android build). They are registered here; a game that registers these IDs itself later overrides them, as its write to the pool memory does on the console.
 // A pool too small for both gets what fits
-static void samp_pool_reserved(int base, int n) {   // base: the pool's (dpool_add); -1, a pool sharing the first one's numbering, registers none over the first one's
+static void samp_pool_reserved(int base, int n) {   // base: the pool's (dpool_add); -1, a pool the table had no room for, registers none over the first pool's
     if (base < 0) return;
     samp_par r; memset(&r, 0, sizeof r);
     r.minf = NVN_MIN_FILTER_LINEAR; r.magf = NVN_MAG_FILTER_LINEAR; r.ws = r.wt = r.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE;
@@ -416,13 +472,13 @@ static void samp_pool_reserved(int base, int n) {   // base: the pool's (dpool_a
 }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
     *(dpool_t *)sp = (dpool_t){(const pool_t *)p, off, n}; OLOG("SamplerPool n=%d", n);
-    samp_pool_reserved(dpool_add(g_spb, &g_nspb, &g_snext, sp, n, "sampler"), n);
+    samp_pool_reserved(dpool_add(&g_spb, sp, n, 0), n);
     return 1;
 }
-NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { (void)sp; }
-NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) { mtl_reg_samp(dpool_base(g_spb, g_nspb, sp) + id, &((const samp_t *)s)->p); }
+NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { dpool_finalize(&g_spb, sp, 0); }
+NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) { mtl_reg_samp(dpool_base(&g_spb, sp) + id, &((const samp_t *)s)->p); }
 // straight from a builder, without a sampler object (FINAL FANTASY TACTICS - The Ivalice Chronicles registers its samplers this way)
-NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) { mtl_reg_samp(dpool_base(g_spb, g_nspb, sp) + id, &((const samp_builder_t *)b)->p); }
+NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) { mtl_reg_samp(dpool_base(&g_spb, sp) + id, &((const samp_builder_t *)b)->p); }
 // Unreal Engine reads a descriptor pool's size back at device setup (Octopath Traveler 0)
 NVN(nvnTexturePoolGetMemoryPool, const NVNmemoryPool *, const NVNtexturePool *tp) { return (const NVNmemoryPool *)((const dpool_t *)tp)->pool; }
 NVN(nvnTexturePoolGetMemoryOffset, ptrdiff_t, const NVNtexturePool *tp) { return (ptrdiff_t)((const dpool_t *)tp)->off; }
@@ -701,6 +757,17 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     o->magic = MAGIC('T', 'E', 'X', 0); o->d = s->d; o->pool = s->pool; o->off = s->off;
     o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8); o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
     nvn_tex_layout(&o->d, &o->L);
+    // Grand Bazaar puts complete sparse mip chains in non-virtual pools sized without the final 64 KiB tile padding.
+    // Limit the backed span to the chain's end if it fits. The sparse flag and every mip's layout still describe the guest bytes.
+    if ((o->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && o->L.layers == 1 && s->pool && s->pool->mem &&
+        !(s->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && s->off >= 0 && (uint64_t)s->off < s->pool->size) {
+        uint64_t available = s->pool->size - (uint64_t)s->off;
+        if (o->L.size > available) {
+            unsigned levels = o->d.levels ? o->d.levels : 1;
+            uint64_t mip_end = nvn_tex_level_offset(&o->d, levels);
+            if (mip_end && mip_end <= available) o->L.size = o->L.layer_size = mip_end;
+        }
+    }
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
     o->serial = nvn_new_serial(); mtl_tex_init(o);
     if (o->mem && !s->pkg_data && !(s->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | 0x200))) mtl_preread(o->mem, o->L.size);   // its data back from the guest files ahead of the GPU's first use (DM_NVN_PREREAD)
@@ -2068,8 +2135,8 @@ NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) {
     if (g_rec_compact && (unsigned)bits < (1u << 24)) { crec(c, OPC_BARRIER, (uint32_t)bits, 0); return; }
     *(int32_t *)rec(c, OP_BARRIER, 8) = bits;
 }
-NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) { REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->tex_base = dpool_base(g_tpb, g_ntpb, p); }
-NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(g_spb, g_nspb, p); }
+NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) { REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->tex_base = dpool_base(&g_tpb, p); }
+NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(&g_spb, p); }
 
 // A buffer <-> texture copy: the record, its texture snapshot, and the command buffer's copy strides after them when one is set (p_copy_strides in nvn_obj.h)
 static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) {
@@ -2235,7 +2302,6 @@ NVN(nvnVertexAttribStateGetStreamIndex, int, const NVNvertexAttribState *s) { re
 static _Atomic uint64_t g_sub_wall_ns, g_sub_cpu_ns, g_sub_instr;   // Wall clock / this thread's CPU time / this thread's retired instruction count for submit (excluding present) (taken away per frame)
 static _Atomic uint64_t g_cum_sub_instr, g_cum_sub_cpu_ns;   // Cumulative versions of the above (the "translation" summary row every 300 frames takes the difference; on a real device read through the log port: instructions per draw / submit CPU per frame)
 extern int thread_selfcounts(int type, void *buf, size_t nbytes);   // This thread's cumulative {instructions, cycles} (libSystem private interface, present on both Mac and iOS)
-static uint64_t thr_instr(void) { uint64_t c[2] = {0, 0}; thread_selfcounts(1, c, sizeof c); return c[0]; }
 // Supplementary readings for the submit path (on a real device Metal 4 instruction count is -18% while submit CPU time is +49%; need to tell apart kernel mode, execution efficiency, or frequency throttling):
 // this thread's cycle count (the second item of the same interface), kernel-mode CPU time (THREAD_BASIC_INFO), wall clock
 static void thr_counts(uint64_t *instr, uint64_t *cyc) { uint64_t c[2] = {0, 0}; thread_selfcounts(1, c, sizeof c); *instr = c[0]; *cyc = c[1]; }
@@ -2471,6 +2537,8 @@ void dm_gfx_exiting(void) { mtl_pso_guard_away(4, 1); }
 void dm_gfx_suspend(int on) {
     mtl_pso_guard_away(1, on);   // first, before any wait (the graphics calls, the drain and its 3 s limit, a resume's retry): a start that ends while the app is in the background
                                  // (swiped away, jetsam) or while a stuck drain holds it is no crash of the bundled pipeline archive
+    mtl_gpu_keep_suspend(on);   // the Mac's GPU clock keeper: stands down and its spin on the GPU finishes before the drain below (no-op on iOS). After a resume whose drain is still owed
+                                // it may run again, but nothing is presented then, which stands it down too
     uint64_t t0 = susp_now();
     if (!on) mtl_bg_purge(0);   // before the gate opens: the textures marked purgeable going to the background are non-volatile again, the emptied ones queued for upload (nothing after a stuck drain, which marks none)
     pthread_mutex_lock(&g_susp_mu);
@@ -3368,7 +3436,10 @@ static void clock_kick_tick(uint64_t frame) {
     if (pnn && pnn != pn) { pn = pnn; pr[0] = pr[1]; pr[1] = r1; }
     const double share = busy0 && busy > busy0 ? (busy - busy0) / 1e9 / dt : 0; busy0 = busy;
     if (dt > 2.0) { below = 0; return; }   // after a pause or the background
-    const int top = dm_fctl_top_fps() > 0 ? dm_fctl_top_fps() : 60; const double fps = df / dt;
+    // The frame step's cap counts as the top rate: Battery Saver's 30 (DM_FPS_TARGET) and the 40 fps rung are a chosen rate, not a stuck clock. Without it Tears of the Kingdom
+    // on Battery Saver was measured against 60 and kicked 7 times in 4 minutes at a steady 30.0 fps, each a 250 ms freeze for nothing (owner's iPhone run, 13c62f60c, 2026-12-01)
+    int top = dm_fctl_top_fps() > 0 ? dm_fctl_top_fps() : 60; const double fps = df / dt;
+    { const int fc = atomic_load_explicit(&g_fs_cap, memory_order_relaxed); if (fc > 0 && fc < top) top = fc; }
     const int held = dm_movie_playing() || heat_state() >= 3 || dm_fctl_hold30() || dm_low_power_now();   // heat_state only reads the ladder (thermal_capped samples it)
     if (fps >= 0.9 * top) { if (now - last_good >= 60) wait = 10; if (!last_good) last_good = now; below = 0; streak = 0; return; }
     last_good = last_good ? last_good : now;
@@ -3434,6 +3505,7 @@ static void clock_rescue_tick(uint64_t frame) {
     else if (scale_lever() == SCALE_STRETCH) snprintf(what, sizeof what, "the GPU time its dynamic resolution reads ×%.2f", k); else snprintf(what, sizeof what, "3D views at %.2f of the game's size", v);
     if (step == RESCUE_START) {
         if (!dm_fps_state && !r.cool) dm_fctl_rescue();
+        if (r.cool) mtl_gpu_keep_hold(GK_HOLD_COOL, 1);   // the cool-down wants the GPU light: the Mac's GPU clock keeper stands down for it (nvn_gpu_keep.inc)
         if (!dm_fps_state && r.cool) dm_fctl_cool(1);   // the cool-down holds the game at 20 (the load drops by rate too: run 7's cool-downs at the game's own 48-60 fps kept the GPU 50-80% busy)
         pinned = pin && !dm_fps_state && dm_fctl_pin(r.hold);
         if (pinned) dm_fctl_pin_counts(&pf0, &ps0); else if (pin) dm_fctl_pin(0);   // nothing gated to hold: no pin left set for a controller that comes later
@@ -3442,11 +3514,20 @@ static void clock_rescue_tick(uint64_t frame) {
             pinned ? ", the game's controller held at interval 1 for it" : pin ? ", no game frame-rate controller gated by the host to hold at interval 1" : "", r.wait);
     } else {
         char ph[160] = "";
+        if (r.cool) mtl_gpu_keep_hold(GK_HOLD_COOL, 0);
         if (r.cool) dm_fctl_cool(0);   // the controller back to the host's rule: it probes back to 60 when its frames are light
         if (pinned) { uint64_t pf, ps; dm_fctl_pin(0); dm_fctl_pin_counts(&pf, &ps); pinned = 0;
             snprintf(ph, sizeof ph, "; interval 1 released: %llu steps to interval 2 blocked (%llu frames handed interval 1's band)", (unsigned long long)(ps - ps0), (unsigned long long)(pf - pf0)); }
         LOG("[nvn] GPU clock %s #%u over at frame %llu: %.1f fps, GPU probe %.2fx; %s%s%s", r.cool ? "cool-down" : "rescue", r.count, (unsigned long long)frame, in.fps, ratio, what, !in.held ? "" : fixed >= 2 ? " (the game fixed its own step)" : !capped && !dm_movie_playing() ? " (thermal state 2 or worse)" : " (a hold or a movie began)", ph);
     }
+}
+// The Mac's GPU clock keeper (nvn_gpu_keep.inc gk_allowed, its thread): the host's own 30 fps holds are chosen rates, not a clock the longer hold lowered, so it does not probe them
+const char *dm_gfx_keep_held(void) {
+    if (dm_fctl_hold30()) return "Battery Saver holds the game at 30 fps";
+    const int fc = atomic_load_explicit(&g_fs_cap, memory_order_relaxed);
+    if (fc > 0 && fc <= 30) return "the frame step's cap holds 30 fps";
+    if (dm_movie_playing()) return "a movie is playing";
+    return NULL;
 }
 // Vitals (nvn_vitals.h, NX18-X2.0 vitals.md): the present thread publishes once a second what the front ends show, and nothing at all while Vitals is off and the in-game
 // menu is closed (one relaxed load per present and per tick). Public sources only: task_info's CPU energy and time, the display's presented times (taken 8 presents late at the
@@ -3538,6 +3619,7 @@ static void power_line(uint64_t frame) {
             (e - pe) / 1e9 / s, (e - pe) / 1e6 / nf, nf / s, (cpu - pcpu) / 1e7 / s, cpu > pcpu ? 100.0 * (double)(p - pp) / (double)(cpu - pcpu) : 0, (iw - piw) / s, (idw - ppw) / s, gbusy > pgbusy ? (gbusy - pgbusy) / 1e6 / s : 0.0, gt, dm_thermal_now(), yt);
         power_detail(frame, s, 1);
         { char sw[1024]; if (nvn_sws_text(sw, sizeof sw)) LOG("[nvn] sync waits up to frame %llu: %s", frame, sw); }
+        { char bc[512]; if (dm_copy_big_text(bc, sizeof bc)) LOG("[nvn] big copies up to frame %llu: %s", frame, bc); }   // dm_copy_big (dm_copy.c), the DM_SSVE_COPY A/B
         { char sh[160]; if (nvn_ssw_text(sh, sizeof sh)) LOG("[nvn] sync poll holds up to frame %llu: %s", frame, sh); }   // DM_NVN_SYNCSPIN_WAKE: bare poll loops held on their fence (nvn_ssw_text)   // DM_NVN_SYNCWAIT_SITES, DM_NVN_SYNCSPIN_TRACE: nvnSyncWait's sites (nvn_sws_text)
         { char gp[240]; if (mtl_gpu_probe_line(gp, sizeof gp)) LOG("[nvn] GPU probe up to frame %llu: %s", frame, gp); }   // a GPU-clock signal (nvn_mtl.m mtl_gpu_probe_tick, DM_GPU_PROBE)
         { char fw[512]; if (mtl_fwire_stats(fw, sizeof fw)) LOG("[nvn] residency page-ins up to frame %llu: %s", frame, fw); }   // its own line: the residency line is cut at 512 bytes
@@ -4653,7 +4735,9 @@ static void fstep_tick(const win_t *o, int c) {
     // A movie above 30 fps holds kmin while it plays (nvn_fstep.pin); its frames teach the GPU reference nothing about the game's scenes
     int fast = movie_fast(), mfps = fast ? dm_movie_fps() : 0;
     g_fg.noretry = !mtl_fstep_gpu_retry_on();
-    int cslow = fstep_cpu_slowed(o->presents), gslow = !fast && nvn_fstep_gpu_slowed(&g_fg, gpu, &g_fs, kmin) && dm_thermal_now() <= 1 && !dm_low_power_now();   // same gates as the CPU's
+    // gslow: nvn_fstep_gpu_slowed's advice (nvn_fstep.h FSTEP_SLOW_*: a probe the GPU fits, one after a probe the CPU failed, the 32 s re-check), under the same gates as the CPU's
+    int cslow = fstep_cpu_slowed(o->presents), graw = fast ? FSTEP_SLOW_NONE : nvn_fstep_gpu_slowed(&g_fg, gpu, &g_fs, kmin),
+        gslow = dm_thermal_now() <= 1 && !dm_low_power_now() ? graw : FSTEP_SLOW_NONE;
     if (fast != g_fs.pin) {
         static int nmv;
         if (nmv++ < 40) { if (fast) LOG("[nvn] frame step: a %d fps movie plays from present %llu: hold %d %s until it ends (no steps up, trials or probes; its pictures follow their times)", mfps, (unsigned long long)o->presents, kmin, fstep_unit());
@@ -4697,11 +4781,13 @@ static void fstep_tick(const win_t *o, int c) {
     const int flog = field_log(); static int nwin; int *nl = flog ? &nwin : &nlog;
     const char *cutm = flog ? "; further changes in this window only counted in its game time line" : "; further changes only counted below";
     if (k0 && g_fs.k != k0 && *nl < 40) {
-        char why[160], held[48] = ""; int w = snprintf(why, sizeof why, "probe");
+        char why[224], held[48] = ""; int w = snprintf(why, sizeof why, "probe");
         if (cslow) w += snprintf(why + w, sizeof why - w, ", CPU %d%% on performance cores", g_fs_pshare);
         double gr = nvn_fgpu_ratio(&g_fg);   // the failed probes' ratio: the scene's time at kmin is cur over it
-        if (gslow && gr > 0) w += snprintf(why + w, sizeof why - w, ", GPU %.2f at hold %d, %.2f at hold %d by the failed probes", g_fg.cur, g_fg.k, g_fg.cur / gr, kmin);
-        else if (gslow) w += snprintf(why + w, sizeof why - w, ", GPU %.2f× its time at hold %d", g_fg.cur / g_fg.ref, kmin);
+        const char *gnote = gslow == FSTEP_SLOW_BACKOFF ? " (after a probe the CPU failed)" : gslow == FSTEP_SLOW_RETRY ? " (re-check: 32 s since the last step up)" : "";
+        if (gslow && gr > 0) w += snprintf(why + w, sizeof why - w, ", GPU %.2f at hold %d, %.2f at hold %d by the failed probes%s", g_fg.cur, g_fg.k, g_fg.cur / gr, kmin, gnote);
+        else if (gslow) w += snprintf(why + w, sizeof why - w, ", GPU %.2f× its time at hold %d%s", g_fg.cur / g_fg.ref, kmin, gnote);
+        if (w >= (int)sizeof why) w = sizeof why - 1;   // snprintf returns the length it would have written
         if (nvn_fstep_same(&g_fs)) snprintf(why + w, sizeof why - w, ", cost %.2f× the cost that held hold %d", g_fs.ccur / g_fs.cref, kmin);
         if (g_fs.k > k0 && g_fs.cref > 0) snprintf(held, sizeof held, "; hold %d held at %.2f", kmin, g_fs.cref);   // what a probe compares the longer hold's cost with
         // DM_FIELD_LOG: a step up says how many of the last 30 frames were late and on which side the three that stepped it ran long (their CPU, the time between frame starts
@@ -4727,7 +4813,7 @@ static void fstep_tick(const win_t *o, int c) {
             }
         }
         if (g_fg.pn >= FSTEP_GPU_PN && w < (int)sizeof pm)   // its GPU time at kmin after the first half of its grace, set against the longer hold before and after it (nvn_fgpu.ratio_at)
-            snprintf(pm + w, sizeof pm - w, "; GPU %.2f at hold %d after its grace", g_fg.post, kmin);
+            snprintf(pm + w, sizeof pm - w, "; GPU %.2f at hold %d after its grace%s", g_fg.post, kmin, g_fs.probe != 2 && g_fg.post <= kmin ? " (fits the hold: the CPU side failed it, no ratio learned)" : "");
         LOG("[nvn] frame step: the probe %s at present %llu (CPU %d%% on performance cores%s)%s", g_fs.probe == 2 ? "held" : "failed", (unsigned long long)o->presents, g_fs_pshare, pm, ++*nl == 40 ? cutm : "");
     }
     else if (probe0 == 2 && !g_fs.probe && g_fs.failed != failed0 && *nl < 40)
@@ -4830,7 +4916,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         if (lag) usleep((useconds_t)lag * 1000);
     }
     { const int k = atomic_exchange_explicit(&g_kick_ms, 0, memory_order_relaxed);   // DM_CLOCK_KICK: hold the game here, the GPU drains to idle, then let it try 60 at once
-      if (k > 0) { usleep((useconds_t)k * 1000); dm_fctl_rescue(); } }
+      if (k > 0) { mtl_gpu_keep_hold(GK_HOLD_KICK, 1); usleep((useconds_t)k * 1000); mtl_gpu_keep_hold(GK_HOLD_KICK, 0); dm_fctl_rescue(); } }   // the Mac's GPU clock keeper stands down for the hold (nvn_gpu_keep.inc)
     gfx_enter();
     uint64_t t0 = now_ns(), away = away_ns(); static uint64_t prev_away; double bg_ms = (away - prev_away) / 1e6; prev_away = away;   // of the time since the last present, how much the app was away
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // enqueue only, return immediately
@@ -5782,10 +5868,18 @@ uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
 uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;
     if (!v) { pthread_mutex_unlock(&g_vp_mu); memset(dst, 0, n); return n; }
+    // Pages whose physical pages follow one another are copied as one run (dm_copy_big: 64 KB and more through the SME unit), not 4 KB at a time
     for (uint64_t p = 0, o = a - (uint64_t)(uintptr_t)v->base; p < n;) {
         uint64_t at = o + p, k = 0x1000 - (at & 0xFFF); if (k > n - p) k = n - p;
         const vpte *e = at < v->size ? vpt_get(v, at) : NULL;
-        if (e && e->phys) memcpy((uint8_t *)dst + p, e->phys + (at & 0xFFF), k); else { memset((uint8_t *)dst + p, 0, k); miss += k; }
+        if (e && e->phys) {
+            const uint8_t *s = e->phys + (at & 0xFFF);
+            for (uint64_t q; p + k < n && (q = o + p + k) < v->size;) {   // q: page-aligned from the second page on
+                const vpte *f = vpt_get(v, q); if (!f || f->phys != s + k) break;
+                k += n - p - k < 0x1000 ? n - p - k : 0x1000;
+            }
+            dm_copy_big((uint8_t *)dst + p, s, k, DMC_SPARSE);
+        } else { memset((uint8_t *)dst + p, 0, k); miss += k; }
         p += k;
     }
     pthread_mutex_unlock(&g_vp_mu); return miss;

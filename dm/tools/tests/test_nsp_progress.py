@@ -327,6 +327,28 @@ class Cli(unittest.TestCase):
         self.assertIn('[RED] not a folder:', es[-1]['msg'])
 
 class HumanModes(unittest.TestCase):
+    def test_main_ending_by_an_exception_ends_the_stage_and_stops_the_ticker(self):
+        # A caller of main other than cli (a test that stops it with a mock): the open stage ends with its ✗ line and the ticker thread stops. Left running, it wrote the
+        # stage's beat line every BEAT seconds into whatever sys.stdout was later (test_triage_report's redirected report, in the full run)
+        class Stop(Exception): pass
+        self.assertTrue(hasattr(nsp.main, '__wrapped__'), 'main is wrapped by closes_progress')
+        prog = nsp.Progress('lines')
+        @nsp.closes_progress
+        def run():
+            prog.plan(3); prog.stage('survey: code modules', step='reading')
+            raise Stop
+        with mock.patch.object(nsp, 'PROG', prog), contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(Stop): run()
+            ticker = prog.ticker
+            self.assertIsNone(prog.cur); self.assertIsNone(ticker)
+            self.assertIn('✗ [1/3] survey: code modules', out.getvalue())
+            self.assertEqual(prog.mode, 'lines')   # the mode stays: cli's message after it is still JSON in json mode
+        def done():
+            prog.plan(1); prog.stage('pack'); prog.end('done'); return 7
+        with mock.patch.object(nsp, 'PROG', prog), contextlib.redirect_stdout(io.StringIO()) as out:   # a run that returns with its stages ended: the ticker stops, nothing more is printed
+            self.assertEqual(nsp.closes_progress(done)(), 7)
+            self.assertIsNone(prog.ticker); self.assertNotIn('✗', out.getvalue())
+
     def test_lines(self):
         for mode in ('bar', 'lines', 'off'):
             with self.subTest(mode=mode), contextlib.redirect_stdout(io.StringIO()) as out:

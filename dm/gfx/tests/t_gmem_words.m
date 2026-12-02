@@ -105,6 +105,35 @@ int main(void) { @autoreleasepool {
         S.ssbo[0][0].addr = 1; gmem_discover(sh, 0);
         S.ssbo[0][0].addr = (uint64_t)(uintptr_t)src + 4 * MB - 12;
         CHECK("invalid sources leave the table intact", DISCOVERED(ptr));
+        {   // DM_NVN_GPTR_MEMO: a pointer into a range found before at the same pool generation is not looked up again, and what is addressed is the same on and off
+            uint8_t *src2 = src + 4096;   // not the word the queued inline update above covers
+            S.ssbo[0][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)src2, .size = 16};
+            uint8_t *mm = mmap(NULL, 8 * MB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (mm == MAP_FAILED) abort();
+            uint8_t *m1 = mm, *m2 = mm + 4 * MB; uint64_t p1 = (uint64_t)(uintptr_t)m1 + 0x40, p2 = (uint64_t)(uintptr_t)m2 + 0x80;
+            mtl_pool_add(m1, 4 * MB);
+            g_gptr_memo_on = 1; uint64_t k0 = g_gptr_memo; memcpy(src2 + 8, &p1, 8);
+            CHECK("memo on: a pointer into a pool not addressed yet is discovered", DISCOVERED((uint64_t)(uintptr_t)m1));
+            gmem_discover(sh, 0);   // the generation its own addition moved: looked up once more, then kept
+            uint64_t k1 = g_gptr_memo; int n0 = g_naddr; uint64_t g0 = atomic_load(&g_pool_gen);
+            for (int i = 0; i < 8; i++) { uint64_t q = p1 + 0x1000u * (unsigned)i; memcpy(src2 + 8, &q, 8); gmem_discover(sh, 0); }
+            CHECK("memo on: pointers into the same range are answered by the memo, nothing changes", g_gptr_memo == k1 + 8 && g_naddr == n0 && atomic_load(&g_pool_gen) == g0 && k1 >= k0);
+            mtl_pool_add(m2, 4 * MB);   // a pool comes: the generation moves, every kept range is looked up again
+            uint64_t k2 = g_gptr_memo; memcpy(src2 + 8, &p1, 8); gmem_discover(sh, 0);
+            CHECK("memo on: a pool added drops the kept ranges", g_gptr_memo == k2);
+            memcpy(src2 + 8, &p2, 8);
+            CHECK("memo on: a pointer into the new pool is discovered", DISCOVERED((uint64_t)(uintptr_t)m2));
+            // a pool taken out and another made over part of its range: a pointer into the old range past the new pool addresses nothing new; one into the new pool is found
+            mtl_pool_del(m1); mtl_pool_add(m1, 1 * MB); int n1 = g_naddr; uint64_t past = (uint64_t)(uintptr_t)m1 + 2 * MB;
+            uint64_t k3 = g_gptr_memo, a3 = g_gptr_added; memcpy(src2 + 8, &past, 8); gmem_discover(sh, 0);
+            CHECK("memo on: a pointer past a smaller pool made over a removed one is looked up and reaches no pool", g_gptr_memo == k3 && g_gptr_added == a3 && g_naddr == n1);
+            // off: the same sequence of words looks every one up and leaves the same addressed ranges
+            g_gptr_memo_on = 0; uint64_t k4 = g_gptr_memo; int n2 = g_naddr;
+            for (int i = 0; i < 8; i++) { uint64_t q = p2 + 0x1000u * (unsigned)i; memcpy(src2 + 8, &q, 8); gmem_discover(sh, 0); }
+            CHECK("memo off: no word is answered by the memo, the addressed ranges stand", g_gptr_memo == k4 && g_naddr == n2);
+            g_gptr_memo_on = 1;
+            for (int i = 0; i < 8; i++) { uint64_t q = p2 + 0x1000u * (unsigned)i; memcpy(src2 + 8, &q, 8); gmem_discover(sh, 0); }
+            CHECK("memo on again: the same words leave the same addressed ranges", g_naddr == n2 && g_gptr_memo > k4);
+        }
         #undef DISCOVERED
         CHECK("pointer update submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull));
         memset(&S.ssbo[0][0], 0, sizeof S.ssbo[0][0]);

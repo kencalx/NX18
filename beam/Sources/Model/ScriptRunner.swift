@@ -21,8 +21,11 @@ enum ScriptRunner {
         p.environment = Self.scriptEnvironment(environment ?? ProcessInfo.processInfo.environment)
         if let directory { p.currentDirectoryURL = directory }
         // Not taskpolicy -b nor a background QoS for a build started while a game plays: the script would set either on itself, and Beam could not lift it when the game
-        // ends (a process's own darwin background is not the one setpriority from another process clears), so such a build stayed throttled to its end
-        p.qualityOfService = .utility
+        // ends (a process's own darwin background is not the one setpriority from another process clears), so such a build stayed throttled to its end.
+        // User-initiated, not utility: the player asked for the build and waits on it, and the shader compiles keep every core busy for minutes, where utility ran an all-core
+        // job 2.5-3x slower (16-core M-series, 2026-11-30: 13-14 s against 34-48 s, no thermal warning). BuildPriority's darwin background still overrides it while a game plays.
+        // The owner's call (2026-11-30): builds trade power for speed; the efficiency pillar is for the games, and Beam already asks before a build on battery
+        p.qualityOfService = .userInitiated
         let out = Pipe(), err = Pipe()
         p.standardOutput = out; p.standardError = err; p.standardInput = FileHandle.nullDevice
         let box = ProcessBox(p)

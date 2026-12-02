@@ -442,14 +442,15 @@ class CompareFtz(Alu):
     def test_against_a_normal_constant_flushes_none(self):   # upstream 5cf95ddee: FSETP.NEU.FTZ.AND P0, PT, R19, 1.0f, PT; a denormal compares with 1.0 as 0.0 does
         msl = self.kept((self.FSETP[0], 0x3f8000001300780b), self.FSEL, srcs=(19, 20))
         self.assertNotIn(self.FLUSH, msl)
-        self.assertNotIn('isnan(', msl)
+        self.assertEqual(msl.count('isnan('), 1)   # R19's; the constant 1.0 takes none
 
-    def test_unordered_compares_without_isnan(self):   # upstream 5cf95ddee: NEU and LTU as the negation of an ordered compare, not cmp || isnan(a) || isnan(b)
+    def test_unordered_compares_keep_their_nan_tests(self):   # NEU and LTU stay cmp || isnan(a) || isnan(b): upstream 5cf95ddee's negated ordered compare is not kept, as
+        # Metal folds a == a to true and a NaN test FSETP.NEU x, x became false (Bayonetta 3's white backgrounds, 2026-12-01)
         neu = self.kept(self.FSETP, self.FSEL, srcs=(19, 20))
-        self.assertNotIn('isnan(', neu)
-        self.assertRegex(neu, r'bool (_\d+) = _\d+ == _\d+;\n\s*bool _\d+ = !\1;')
+        self.assertEqual(neu.count('isnan('), 2)
+        self.assertNotRegex(neu, r'bool (_\d+) = _\d+ == _\d+;\n\s*bool _\d+ = !\1;')
         ltu = ((self.FSETP[0] & ~(0xf << 12)) | (0x9 << 12), self.FSETP[1])
-        self.assertNotIn('isnan(', self.kept(ltu, self.FSEL, srcs=(19, 20)))
+        self.assertEqual(self.kept(ltu, self.FSEL, srcs=(19, 20)).count('isnan('), 2)
 
     def test_equ_keeps_its_nan_tests(self):   # EQU is no negation of an ordered compare: a == b || isnan(a) || isnan(b), as before
         equ = ((self.FSETP[0] & ~(0xf << 12)) | (0xa << 12), self.FSETP[1])

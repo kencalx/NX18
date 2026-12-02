@@ -143,6 +143,20 @@ int main(void) { @autoreleasepool {
         [b removeObjectForKey:@"pointers"]; check("raw pointers: an older translator's binding converts", 0, nvn_refl_from_json(j, &r, err, sizeof err)); check("raw pointers: none", 0, r.ngptr);
         nvn_refl_free(&r);
     }
+    {   // A direct texture handle in the sampler table binds one argument.
+        NSMutableDictionary *b = [@{@"kind": @"tex_c2a", @"off": @(DMSH_C2_SAMP + DMSH_C2_ROW),
+            @"msl_name": @"fp_t_tcb_15C", @"msl_type": @"texture2d<float>"} mutableCopy];
+        NSDictionary *j = @{@"route": @"B", @"bindings": @[b]};
+        check("sampler-table texture: conversion", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("sampler-table texture: replay kind", NVN_RB_TEXA, r.b[0].kind);
+        check("sampler-table texture: one element", 1, r.b[0].n);
+        check("sampler-table texture: c2 offset", DMSH_C2_SAMP + DMSH_C2_ROW, r.b[0].off);
+        check("sampler-table texture: Metal type", MTLTextureType2D, r.b[0].dtt);
+        for (NSNumber *offset in @[@(DMSH_C2_SAMP - DMSH_C2_ROW), @(DMSH_C2_SAMP + 1), @(DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS)]) {
+            b[@"off"] = offset;
+            check("sampler-table texture: invalid offset", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
+        }
+    }
     {   // native image atomics (dmsh_atomic.py): one read_write image, marked atomic by the build; an image the shader only stores to is not
         NSDictionary *j = @{@"route": @"B", @"bindings": @[
             @{@"kind": @"img", @"reg": @2, @"arg_id": @0, @"msl_name": @"cp_i_cb2_4C_r32ui", @"msl_type": @"texture_buffer<uint, access::read_write>", @"atomic": @YES},

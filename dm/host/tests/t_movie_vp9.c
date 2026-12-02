@@ -49,6 +49,7 @@ void mavc_avcc(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n;
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) { (void)a; (void)p; (void)n; (void)pts_us; abort(); }
 int mavc_take(mavc *a, int flush, uint8_t *nv12, int w, int h, int64_t *pts_us) { (void)a; (void)flush; (void)nv12; (void)w; (void)h; (void)pts_us; abort(); }
 int mavc_bt709(const mavc *a, int h) { (void)a; (void)h; abort(); }
+int mavc_ready(const mavc *a) { (void)a; abort(); }   // md_pump asks only for a decoder with an AVC stream
 
 typedef struct { const uint8_t *d; const uint16_t *len; int n; } stream;
 #define STREAM(x) ((stream){x, x##_len, (int)(sizeof x##_len / sizeof x##_len[0])})

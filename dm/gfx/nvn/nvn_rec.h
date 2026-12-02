@@ -322,57 +322,110 @@ DM_LINE(_Atomic uint64_t, g_cur_frame);   // the replay's frame (mtl_set_frame):
 // Whether indirect command buffers could save encode time: per frame, the share of render passes whose recorded stream (every record between the pass's begin and its end: the
 // op and the arguments it uses, object pointers included; the begin with its descriptor, a new object each frame, labels and timestamps left out) is byte-identical to a pass of the previous frame, with their draws and the encode
 // thread's time in them. Hashed on the encode thread as it makes the records (each record's words folded with a rotation apiece, then one multiply into the pass's hash). Logged every 300 frames: "[pass repeat] up to frame N, per frame: ...".
-// Off by default: t_pass_repeat measures the hashing at 3.3 ns a record on an M4 Max P core, 0.07 ms for a 20,000-record frame (about three times that on the iPhone's capped cores),
-// over the 0.05 ms a frame an always-on count may cost.
+// Off by default: t_pass_repeat measured the raw hashing at 3.3 ns a record on an M4 Max P core, 0.07 ms for a 20,000-record frame (about three times that on the iPhone's capped
+// cores), over the 0.05 ms a frame an always-on count may cost; with L1 and L2 (below) 5.6-8.3 ns a record, and on the replay thread 0.07-0.09 ms a frame.
 // Counts the encode thread's records only: DM_NVN_ENC_THREAD=0 gives no line
+// The raw hash is a lower bound: argument blocks and uniform shadows live in the per-frame arena, so a pass that binds the same things at new addresses does not match. Two more
+// hashes go beside it (the line's "normalized" part):
+// - L1, structure: op codes, pipeline and depth-stencil states (cached objects: their pointers are their identities), fixed-function values and draw parameters; for an argument
+//   table write (RO_T_ADDR / RO_T_TEX / RO_T_SAMP) only the slot, for a table bound (RO_R_TABLE) its stages and, at the next draw, which slots it holds; the index and
+//   indirect buffers' addresses left out.
+// - L2, bindings: L1 plus what is bound, by identity. An address in a frame arena (nvn_mtl.m pr_addr_id): its allocation's size, the offset into it and a hash of its bytes (up to
+//   4 KB), where an arena address among those bytes (a uniform shadow, a handle table) counts by its size and offset only: an indirect command buffer reads the uniforms' contents as
+//   it draws, so they may change. Any other address is a guest memory pool's buffer or another kept one, at a fixed address: the address is (pool, offset). A texture or sampler, in
+//   a table write or inside a block, by its Metal resource ID, which is fixed for the view's or the sampler's life: the registration's view, the sampler key's state. The replay
+//   computes an address's identity as it records (arena bytes are its own), into a word the record does not use otherwise (a[3] of RO_T_ADDR, a[13] / a[14] of a draw), only
+//   with the switch on. A table's slots are kept per table as written (also between passes), and the first draw after a table is bound folds what the table then holds: a
+//   slot the pass rewrites before drawing counts as rewritten, one it leaves counts as carried in.
+// - The replay thread's CPU time (CLOCK_THREAD_CPUTIME_ID, as nvn_rtw_tick reads it) from a render pass's begin to its end, carried by the pass's RO_END record (a[0], with
+//   PR_RP_MAGIC in a[1]), so the line can say how much of the translation falls in L1- and L2-identical passes. That is the time an indirect command buffer's reuse could save.
 static int g_pr = -1;   // -1 not read, 0 off, 1 on
+static int g_pr_rp = -1;   // the replay thread's copy (pr_rp_init: before its first record and its first arena); its per-record cost with the switch off is this one test
+static uint64_t g_pr_rp_t0; static int g_pr_rp_open;   // the replay thread's CPU time at the open render pass's begin
+enum { PR_RP_MAGIC = 0x5052 };
+static void pr_rp_init(void) { if (g_pr_rp < 0) { const char *e = getenv("DM_NVN_PASS_REPEAT"); g_pr_rp = e && atoi(e) > 0; } }
+static uint64_t pr_addr_id(uint64_t gpu);   // nvn_mtl.m: an address's identity for L2 (replay thread)
+static inline void pr_rp_begin(void) { g_pr_rp_t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); g_pr_rp_open = 1; }
+static inline void pr_rp_end(rec_t *r) {
+    if (g_pr_rp_open) { r->a[0] = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - g_pr_rp_t0; r->a[1] = PR_RP_MAGIC; g_pr_rp_open = 0; } else r->a[1] = 0;
+}
 static uint8_t g_pr_nargs[RO_FLUSH + 1];   // the argument words an op uses (pr_init); 0 for ops that are not part of a pass's stream
-enum { PR_MAX = 2048 };
-static uint64_t g_pr_h, g_pr_t0, g_pr_frame, g_pr_prev[PR_MAX], g_pr_this[PR_MAX];
+static uint8_t g_pr_skip[RO_FLUSH + 1];    // the words L1 leaves out (addresses, tables), as a bit mask
+enum { PR_MAX = 2048, PR_TABS = 16, PR_TSLOTS = 32 };
+static uint64_t g_pr_h, g_pr_h1, g_pr_h2, g_pr_t0, g_pr_frame, g_pr_prev[3][PR_MAX], g_pr_this[3][PR_MAX];
 static int g_pr_open, g_pr_draws, g_pr_nprev, g_pr_nthis, g_pr_frames;
 static uint64_t g_pr_passes, g_pr_rep, g_pr_draws_all, g_pr_draws_rep, g_pr_ns, g_pr_ns_rep;
+static uint64_t g_pr_rep1, g_pr_rep2, g_pr_draws_rep1, g_pr_draws_rep2, g_pr_rns, g_pr_rns1, g_pr_rns2;   // L1, L2; the replay thread's ns in passes, in L1- and L2-identical ones
+// An argument table's slots as written (encode thread): buffers, textures, samplers by identity, and which are set
+typedef struct { uint64_t t; uint32_t mb, mx, ms; uint64_t b[PR_TSLOTS], x[PR_TSLOTS], s[PR_TSLOTS]; } pr_tab;
+static pr_tab g_pr_tab[PR_TABS]; static int g_pr_ntab, g_pr_tnext;
+static struct { uint64_t t, s; } g_pr_pend[4]; static int g_pr_npend;   // tables bound in the open pass and not yet folded (by stages)
+static pr_tab *pr_tab_of(uint64_t t) {
+    for (int i = 0; i < g_pr_ntab; i++) if (g_pr_tab[i].t == t) return &g_pr_tab[i];
+    pr_tab *p = &g_pr_tab[g_pr_ntab < PR_TABS ? g_pr_ntab++ : g_pr_tnext++ % PR_TABS];
+    memset(p, 0, sizeof *p); p->t = t; return p;
+}
 static void pr_init(void) {
     const char *e = getenv("DM_NVN_PASS_REPEAT"); g_pr = e && atoi(e) > 0;
-    static const struct { uint8_t op, n; } na[] = {
-        {RO_BAR_QUEUE, 3}, {RO_BAR_AFTER_STAGES, 3}, {RO_BAR_ENCODER, 3},
-        {RO_R_TABLE, 2}, {RO_R_PSO, 1}, {RO_R_DSS, 1}, {RO_R_VIEWPORT, 6}, {RO_R_SCISSOR, 4}, {RO_R_CULL, 1}, {RO_R_WINDING, 1}, {RO_R_FILL, 1}, {RO_R_BIAS, 3}, {RO_R_CLIP, 1},
-        {RO_R_DBND, 2}, {RO_R_SREF, 2}, {RO_R_BLEND, 4}, {RO_R_VIS, 2}, {RO_R_AMP, 3}, {RO_R_CMAP, 1},
-        {RO_R_DRAW, 3}, {RO_R_DRAW_INST, 5}, {RO_R_DRAW_IND, 2}, {RO_R_DRAW_IDX, 8}, {RO_R_DRAW_IDX_IND, 5}, {RO_R_MESH, 3}, {RO_R_MESH_IND, 3},
-        {RO_R_STORE_C, 2}, {RO_R_STORE_D, 1}, {RO_R_STORE_S, 1}, {RO_T_ADDR, 3}, {RO_T_TEX, 3}, {RO_T_SAMP, 3}};
-    for (size_t i = 0; i < sizeof na / sizeof *na; i++) g_pr_nargs[na[i].op] = na[i].n;
-    if (g_pr) MLOG("DM_NVN_PASS_REPEAT=1: render passes recorded byte for byte as one of the previous frame are counted (the [pass repeat] line every 300 frames)");
+    static const struct { uint8_t op, n, skip; } na[] = {
+        {RO_BAR_QUEUE, 3, 0}, {RO_BAR_AFTER_STAGES, 3, 0}, {RO_BAR_ENCODER, 3, 0},
+        {RO_R_TABLE, 2, 1}, {RO_R_PSO, 1, 0}, {RO_R_DSS, 1, 0}, {RO_R_VIEWPORT, 6, 0}, {RO_R_SCISSOR, 4, 0}, {RO_R_CULL, 1, 0}, {RO_R_WINDING, 1, 0}, {RO_R_FILL, 1, 0}, {RO_R_BIAS, 3, 0}, {RO_R_CLIP, 1, 0},
+        {RO_R_DBND, 2, 0}, {RO_R_SREF, 2, 0}, {RO_R_BLEND, 4, 0}, {RO_R_VIS, 2, 0}, {RO_R_AMP, 3, 0}, {RO_R_CMAP, 1, 0},
+        {RO_R_DRAW, 3, 0}, {RO_R_DRAW_INST, 5, 0}, {RO_R_DRAW_IND, 2, 2}, {RO_R_DRAW_IDX, 8, 8}, {RO_R_DRAW_IDX_IND, 5, 4 | 16}, {RO_R_MESH, 3, 0}, {RO_R_MESH_IND, 3, 1},
+        {RO_R_STORE_C, 2, 0}, {RO_R_STORE_D, 1, 0}, {RO_R_STORE_S, 1, 0}, {RO_T_ADDR, 3, 3}, {RO_T_TEX, 3, 3}, {RO_T_SAMP, 3, 3}};
+    for (size_t i = 0; i < sizeof na / sizeof *na; i++) { g_pr_nargs[na[i].op] = na[i].n; g_pr_skip[na[i].op] = na[i].skip; }
+    if (g_pr) MLOG("DM_NVN_PASS_REPEAT=1: render passes recorded byte for byte as one of the previous frame are counted, and as the same structure (L1) and bindings (L2) at new addresses (the [pass repeat] line every 300 frames)");
 }
 static int pr_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
-static int pr_seen(uint64_t h) {   // in the previous frame's (sorted) set
-    int lo = 0, hi = g_pr_nprev - 1;
-    while (lo <= hi) { int m = (lo + hi) / 2; if (g_pr_prev[m] == h) return 1; if (g_pr_prev[m] < h) lo = m + 1; else hi = m - 1; }
+static int pr_seen(int k, uint64_t h) {   // in the previous frame's (sorted) set: 0 raw, 1 L1, 2 L2
+    const uint64_t *s = g_pr_prev[k]; int lo = 0, hi = g_pr_nprev - 1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if (s[m] == h) return 1; if (s[m] < h) lo = m + 1; else hi = m - 1; }
     return 0;
 }
-static void pr_frame(uint64_t f) {   // a new frame's first pass: this frame's set becomes the previous one; the line every 300 frames
-    memcpy(g_pr_prev, g_pr_this, (size_t)g_pr_nthis * sizeof *g_pr_this); g_pr_nprev = g_pr_nthis; g_pr_nthis = 0;
-    qsort(g_pr_prev, (size_t)g_pr_nprev, sizeof *g_pr_prev, pr_cmp);
+static void pr_frame(uint64_t f) {   // a new frame's first pass: this frame's sets become the previous ones; the line every 300 frames
+    for (int k = 0; k < 3; k++) { memcpy(g_pr_prev[k], g_pr_this[k], (size_t)g_pr_nthis * sizeof **g_pr_this); qsort(g_pr_prev[k], (size_t)g_pr_nthis, sizeof **g_pr_prev, pr_cmp); }
+    g_pr_nprev = g_pr_nthis; g_pr_nthis = 0;
     g_pr_frame = f;
     if (++g_pr_frames < 300) return;
-    double nf = g_pr_frames;
+    double nf = g_pr_frames, np = g_pr_passes ? 100.0 / g_pr_passes : 0.0, nd = g_pr_draws_all ? 100.0 / g_pr_draws_all : 0.0;
     MLOG("[pass repeat] up to frame %llu, per frame: render passes %.1f, %.1f%% of them byte-identical to a pass of the previous frame; draws %.1f, %.1f%% in those passes; "
-         "encode thread time in render passes %.3f ms, %.3f ms of it in the identical ones", (unsigned long long)f, g_pr_passes / nf, g_pr_passes ? 100.0 * g_pr_rep / g_pr_passes : 0.0,
-         g_pr_draws_all / nf, g_pr_draws_all ? 100.0 * g_pr_draws_rep / g_pr_draws_all : 0.0, mach_s(g_pr_ns) * 1e3 / nf, mach_s(g_pr_ns_rep) * 1e3 / nf);
+         "encode thread time in render passes %.3f ms, %.3f ms of it in the identical ones; normalized: L1 %.1f%% of passes / %.1f%% of draws, L2 %.1f%% / %.1f%%; "
+         "replay thread time in render passes %.3f ms, %.3f ms in L1-identical, %.3f ms in L2-identical", (unsigned long long)f, g_pr_passes / nf, g_pr_rep * np,
+         g_pr_draws_all / nf, g_pr_draws_rep * nd, mach_s(g_pr_ns) * 1e3 / nf, mach_s(g_pr_ns_rep) * 1e3 / nf,
+         g_pr_rep1 * np, g_pr_draws_rep1 * nd, g_pr_rep2 * np, g_pr_draws_rep2 * nd, g_pr_rns / nf / 1e6, g_pr_rns1 / nf / 1e6, g_pr_rns2 / nf / 1e6);
     g_pr_frames = 0; g_pr_passes = g_pr_rep = g_pr_draws_all = g_pr_draws_rep = g_pr_ns = g_pr_ns_rep = 0;
+    g_pr_rep1 = g_pr_rep2 = g_pr_draws_rep1 = g_pr_draws_rep2 = g_pr_rns = g_pr_rns1 = g_pr_rns2 = 0;
+}
+static inline uint64_t pr_fold(uint64_t h, uint64_t x) { h = (h ^ x) * 0xff51afd7ed558ccdull; return h ^ (h >> 29); }
+static inline uint64_t pr_mix(uint64_t x) { x ^= x >> 31; x *= 0x7fb5d329728ea185ull; return x ^ (x >> 27); }
+static uint64_t pr_tab_l2(const pr_tab *p) {   // what a table holds, by identity (RO_R_TABLE's L2 part)
+    uint64_t h = 0x7ab1e;
+    for (uint32_t m = p->mb; m; m &= m - 1) { int i = __builtin_ctz(m); h = pr_fold(h, p->b[i] + (uint64_t)i); }
+    for (uint32_t m = p->mx; m; m &= m - 1) { int i = __builtin_ctz(m); h = pr_fold(h, p->x[i] + ((uint64_t)i << 8)); }
+    for (uint32_t m = p->ms; m; m &= m - 1) { int i = __builtin_ctz(m); h = pr_fold(h, p->s[i] + ((uint64_t)i << 16)); }
+    return h;
 }
 static void pr_note(const rec_t *r) {
     uint32_t op = r->op;
+    if (op >= RO_T_ADDR && op <= RO_T_SAMP) {   // a table's slot, by identity: kept whether a pass is open or not (the tables persist across encoders)
+        uint64_t i = r->a[2];
+        if (i < PR_TSLOTS) { pr_tab *p = pr_tab_of(r->a[0]); uint32_t bit = 1u << i;
+            if (op == RO_T_ADDR) { p->b[i] = r->a[3]; p->mb |= bit; } else if (op == RO_T_TEX) { p->x[i] = r->a[1]; p->mx |= bit; } else { p->s[i] = r->a[1]; p->ms |= bit; } }
+    }
     if (op == RO_RE_BEGIN) {
         uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
         if (f != g_pr_frame) pr_frame(f);
-        g_pr_open = 1; g_pr_h = 0xcbf29ce484222325ull; g_pr_draws = 0; g_pr_t0 = mach_absolute_time();
+        g_pr_open = 1; g_pr_h = g_pr_h1 = g_pr_h2 = 0xcbf29ce484222325ull; g_pr_draws = 0; g_pr_npend = 0; g_pr_t0 = mach_absolute_time();
         return;
     }
     if (!g_pr_open) return;
     if (op == RO_END) {
-        uint64_t dt = mach_absolute_time() - g_pr_t0; int rep = pr_seen(g_pr_h);
-        if (g_pr_nthis < PR_MAX) g_pr_this[g_pr_nthis++] = g_pr_h;
-        g_pr_passes++; g_pr_draws_all += (uint64_t)g_pr_draws; g_pr_ns += dt;
+        uint64_t dt = mach_absolute_time() - g_pr_t0, rns = r->a[1] == PR_RP_MAGIC ? r->a[0] : 0; int rep = pr_seen(0, g_pr_h), rep1 = pr_seen(1, g_pr_h1), rep2 = pr_seen(2, g_pr_h2);
+        if (g_pr_nthis < PR_MAX) { g_pr_this[0][g_pr_nthis] = g_pr_h; g_pr_this[1][g_pr_nthis] = g_pr_h1; g_pr_this[2][g_pr_nthis] = g_pr_h2; g_pr_nthis++; }
+        g_pr_passes++; g_pr_draws_all += (uint64_t)g_pr_draws; g_pr_ns += dt; g_pr_rns += rns;
         if (rep) { g_pr_rep++; g_pr_draws_rep += (uint64_t)g_pr_draws; g_pr_ns_rep += dt; }
+        if (rep1) { g_pr_rep1++; g_pr_draws_rep1 += (uint64_t)g_pr_draws; g_pr_rns1 += rns; }
+        if (rep2) { g_pr_rep2++; g_pr_draws_rep2 += (uint64_t)g_pr_draws; g_pr_rns2 += rns; }
         g_pr_open = 0;
         return;
     }
@@ -380,6 +433,25 @@ static void pr_note(const rec_t *r) {
     uint64_t x = op; int n = g_pr_nargs[op];   // the record's words folded with a rotation each (no carried chain), then one multiply into the pass's hash
     for (int i = 0; i < n; i++) x += __builtin_rotateleft64(r->a[i], 9 * i + 1) ^ (0x9e3779b97f4a7c15ull * (uint64_t)(i + 1));
     uint64_t h = (g_pr_h ^ x) * 0xff51afd7ed558ccdull; g_pr_h = h ^ (h >> 29);
+    // L1: the same words without the addresses and tables; L2: L1 and the identities of what they bind
+    uint64_t x1 = x, x2; unsigned skip = g_pr_skip[op];
+    if (skip) { x1 = op; for (int i = 0; i < n; i++) x1 += __builtin_rotateleft64(skip >> i & 1 ? 0 : r->a[i], 9 * i + 1) ^ (0x9e3779b97f4a7c15ull * (uint64_t)(i + 1)); }
+    switch (op) {
+    case RO_R_TABLE: {   // what the table holds is folded at the next draw: slots written between the bind and the draw count as written
+        int k = 0; while (k < g_pr_npend && g_pr_pend[k].s != r->a[1]) k++;
+        if (k < 4) { g_pr_pend[k].t = r->a[0]; g_pr_pend[k].s = r->a[1]; if (k == g_pr_npend) g_pr_npend++; }
+        x2 = x1; break; }
+    case RO_T_ADDR: x2 = x1 + pr_mix(r->a[3]); break;
+    case RO_T_TEX: case RO_T_SAMP: x2 = x1 + pr_mix(r->a[1]); break;
+    case RO_R_DRAW_IND: case RO_R_DRAW_IDX: case RO_R_MESH_IND: x2 = x1 + pr_mix(r->a[13]); break;
+    case RO_R_DRAW_IDX_IND: x2 = x1 + pr_mix(r->a[13]) + pr_mix(r->a[14] ^ 1); break;
+    default: x2 = x1;
+    }
+    if (g_pr_npend && op >= RO_R_DRAW && op <= RO_R_MESH_IND) {   // the tables bound since the last draw: which slots they hold (L1), and what (L2)
+        for (int k = 0; k < g_pr_npend; k++) { const pr_tab *p = pr_tab_of(g_pr_pend[k].t); uint64_t m = pr_mix(p->mb | (uint64_t)p->mx << 32) ^ pr_mix(p->ms + g_pr_pend[k].s); x1 += m; x2 += m + pr_tab_l2(p); }
+        g_pr_npend = 0;
+    }
+    g_pr_h1 = pr_fold(g_pr_h1, x1); g_pr_h2 = pr_fold(g_pr_h2, x2);
     if (op >= RO_R_DRAW && op <= RO_R_MESH_IND) g_pr_draws++;
 }
 static void rec_exec(const rec_t *r) {
@@ -540,7 +612,7 @@ static __attribute__((noinline)) rec_t *rec_put_slow(uint32_t op, uint32_t nobj)
     if (g_rb_cur && g_rb_cur->n >= rec_blk_n()) rec_publish();
     if (!g_rb_cur) {
         pthread_mutex_lock(&g_rb_mu);
-        if (!g_rb_started) { pthread_t th; pthread_attr_t at; if (!g_rx_ev) g_rx_ev = [g_dev newSharedEvent]; /* made before the thread: the replay reads it too (rec_gpu_busy) */ pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
+        if (!g_rb_started) { pthread_t th; pr_rp_init(); pthread_attr_t at; if (!g_rx_ev) g_rx_ev = [g_dev newSharedEvent]; /* made before the thread: the replay reads it too (rec_gpu_busy) */ pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
             if (pthread_create(&th, &at, rec_thread, NULL)) MDIE("deferred encoding: cannot start the encode thread"); pthread_attr_destroy(&at); g_rb_started = 1; }
         g_rb_cur = g_rb_free; if (g_rb_cur) g_rb_free = g_rb_cur->next;
         pthread_mutex_unlock(&g_rb_mu);
@@ -609,7 +681,8 @@ static __attribute__((noreturn)) void rec_missing(id o, SEL s) { MDIE("deferred 
 
 // Argument tables: every stand-in is made once and kept for good (rec_table), so the real table is passed without a retain
 @interface DmRecTable : NSObject { @public id real; } @end
-static inline void rec_table_op(uint32_t op, id t, uint64_t v, NSUInteger i) { rec_t *r = rec_put(op, 0); r->a[0] = (uint64_t)(uintptr_t)(__bridge void *)((DmRecTable *)t)->real; r->a[1] = v; r->a[2] = i; }
+static inline void rec_table_op(uint32_t op, id t, uint64_t v, NSUInteger i) { rec_t *r = rec_put(op, 0); r->a[0] = (uint64_t)(uintptr_t)(__bridge void *)((DmRecTable *)t)->real; r->a[1] = v; r->a[2] = i;
+    if (__builtin_expect(g_pr_rp > 0, 0) && op == RO_T_ADDR) r->a[3] = pr_addr_id(v); }   // DM_NVN_PASS_REPEAT: the address's identity (L2)
 @implementation DmRecTable
 - (void)setAddress:(uint64_t)gpu atIndex:(NSUInteger)i { rec_table_op(RO_T_ADDR, self, gpu, i); }
 - (void)setTexture:(MTLResourceID)t atIndex:(NSUInteger)i { rec_table_op(RO_T_TEX, self, t._impl, i); }
@@ -622,7 +695,7 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
 @implementation DmRecEnc
 - (BOOL)conformsToProtocol:(Protocol *)p { return p == @protocol(MTL4CommandEncoder) || p == @protocol(MTL4RenderCommandEncoder) || p == @protocol(MTL4ComputeCommandEncoder) || [super conformsToProtocol:p]; }
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
-- (void)endEncoding { rec_put(RO_END, 0); }
+- (void)endEncoding { rec_t *r = rec_put(RO_END, 0); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_end(r); }   // DM_NVN_PASS_REPEAT: the replay thread's time in a render pass
 - (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_QUEUE, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
 - (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_AFTER_STAGES, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
 - (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_ENCODER, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
@@ -647,13 +720,13 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
 - (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)v vertexCount:(NSUInteger)n { rec_t *r = rec_put(RO_R_DRAW, 0); r->a[0] = p; r->a[1] = v; r->a[2] = n; }
 - (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)v vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
     rec_t *r = rec_put(RO_R_DRAW_INST, 0); r->a[0] = p; r->a[1] = v; r->a[2] = n; r->a[3] = i; r->a[4] = b; }
-- (void)drawPrimitives:(MTLPrimitiveType)p indirectBuffer:(uint64_t)g { rec_t *r = rec_put(RO_R_DRAW_IND, 0); r->a[0] = p; r->a[1] = g; }
+- (void)drawPrimitives:(MTLPrimitiveType)p indirectBuffer:(uint64_t)g { rec_t *r = rec_put(RO_R_DRAW_IND, 0); r->a[0] = p; r->a[1] = g; if (__builtin_expect(g_pr_rp > 0, 0)) r->a[13] = pr_addr_id(g); }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len instanceCount:(NSUInteger)i baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
-    rec_t *r = rec_put(RO_R_DRAW_IDX, 0); r->a[0] = p; r->a[1] = n; r->a[2] = t; r->a[3] = g; r->a[4] = len; r->a[5] = i; r->a[6] = (uint64_t)bv; r->a[7] = bi; }
+    rec_t *r = rec_put(RO_R_DRAW_IDX, 0); r->a[0] = p; r->a[1] = n; r->a[2] = t; r->a[3] = g; r->a[4] = len; r->a[5] = i; r->a[6] = (uint64_t)bv; r->a[7] = bi; if (__builtin_expect(g_pr_rp > 0, 0)) r->a[13] = pr_addr_id(g); }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len indirectBuffer:(uint64_t)ind {
-    rec_t *r = rec_put(RO_R_DRAW_IDX_IND, 0); r->a[0] = p; r->a[1] = t; r->a[2] = g; r->a[3] = len; r->a[4] = ind; }
+    rec_t *r = rec_put(RO_R_DRAW_IDX_IND, 0); r->a[0] = p; r->a[1] = t; r->a[2] = g; r->a[3] = len; r->a[4] = ind; if (__builtin_expect(g_pr_rp > 0, 0)) { r->a[13] = pr_addr_id(g); r->a[14] = pr_addr_id(ind); } }
 - (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH, 0); r->a[0] = g.width; r->a[1] = m.width; r->a[2] = o.width; }
-- (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)ib threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH_IND, 0); r->a[0] = ib; r->a[1] = m.width; r->a[2] = o.width; }
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)ib threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH_IND, 0); r->a[0] = ib; r->a[1] = m.width; r->a[2] = o.width; if (__builtin_expect(g_pr_rp > 0, 0)) r->a[13] = pr_addr_id(ib); }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_R_STORE_C, 0); r->a[0] = a; r->a[1] = i; }
 - (void)setDepthStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_D, 0)->a[0] = a; }
 - (void)setStencilStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_S, 0)->a[0] = a; }
@@ -693,7 +766,7 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
 - (void)beginCommandBufferWithAllocator:(id)a { rec_put(RO_CB_BEGIN, 1)->a[0] = rec_obj(a); }
 - (void)endCommandBuffer { rec_put(RO_CB_END, 0); }
-- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
+- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin(); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
 - (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return [DmRecEnc new]; }
 @end
 

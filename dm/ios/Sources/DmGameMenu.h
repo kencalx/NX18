@@ -18,6 +18,7 @@ bool dm_pad_layout_offered(int layout);   // Tap only in handheld mode
 void dm_pad_layout_set(int layout);   // releases every touch first, and is saved for the next start
 void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
 void dm_gamepad_touch_look(const char *env, const char *value);   // DM_TOUCH_SIZE or DM_TOUCH_OPACITY, at once (DmGamepad.m)
+void dm_gamepad_motion_changed(void);   // Motion controls changed in the in-game menu: the phone's motion sensors follow (DmGamepad.m sensors_apply)
 double dm_gamepad_size(void);   // the touch controls' size factor (DM_TOUCH_SIZE; 1 = Large)
 bool dm_setting_live(const char *env, const char *value);   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
 void dm_setting_env(const char *env, const char *value);   // front_ios.m: a pick into the environment, under the lock a host thread copies such a variable under (front.h front_env_copy)
@@ -47,6 +48,11 @@ void dm_cheat_toggle(int i);
 void dm_cheats_reload(void);
 int dm_cheats_master(void);
 void dm_cheats_master_set(int on);
+// A short note over the game (front_ios.m): an SF Symbol and one line, about 5 s, VoiceOver says it. Main thread. The low-battery note uses it (PlayRecord.swift)
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+void dm_game_toast(NSString *text, NSString *symbol);
+#endif
 #ifdef __cplusplus
 }
 #endif

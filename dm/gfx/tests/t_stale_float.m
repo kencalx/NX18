@@ -3,6 +3,7 @@
 // destination weight whereas Metal keeps NaN x 0 = NaN. Where first-use storage in a CPU_NO_ACCESS pool holds any NaN or infinite float element, tex_init_fill skips the fill so the
 // texture starts from zeros instead. Finite storage keeps its content, and CPU-visible pools are untouched. DM_NVN_STALE_FLOAT=1 keeps all storage as-is.
 #include "../nvn/nvn_mtl.m"
+#include "t_mtl4.h"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -39,9 +40,8 @@ static void readback_storage(const nvn_texdesc *desc, size_t bpp, int pool_flags
     }
     memset(out, 0xab, total);
     if (image) {
-        static id<MTLCommandQueue> queue; if (!queue) queue = [g_dev newCommandQueue];
         id<MTLBuffer> b = [g_dev newBufferWithLength:total options:MTLResourceStorageModeShared];
-        id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> e = t4_copy(cb); t4_use(cb, image); t4_use(cb, b);
         size_t off = 0;
         for (unsigned l = 0; l < levels; l++) {
             uint32_t w, h, z; tex_lsize(&t, l, &w, &h, &z);
@@ -51,8 +51,8 @@ static void readback_storage(const nvn_texdesc *desc, size_t bpp, int pool_flags
                 off += (size_t)w * h * z * bpp;
             }
         }
-        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        CHECK("readback completes", cb.status == MTLCommandBufferStatusCompleted);
+        t4_end(cb, e);
+        CHECK("readback completes", t4_wait(cb) == MTLCommandBufferStatusCompleted);
         memcpy(out, b.contents, total);
     }
     mtl_tex_release(&t); mtl_drain(); mtl_alias_drop_pool(pool);

@@ -13,7 +13,7 @@
 #include <stdlib.h>
 
 enum { TOUCH_OFF = 0, TOUCH_ON = 1, TOUCH_PLACE = 2 };   // touch_frame on
-#define TOUCH_QUADS 32   // the left stick's ring and knob and the 16 keys draw 18 at most
+#define TOUCH_QUADS 32   // the left stick's ring and knob, the 16 keys and up to 8 combo buttons (TouchLayout.h TL_COMBOS) draw 26 at most
 // One control: dst, where it goes on the canvas (x, y, w, h normalized on the canvas, y down); src, its look in the atlas (normalized on the atlas)
 typedef struct { float dst[4], src[4]; } touch_quad;
 typedef struct {

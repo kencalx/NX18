@@ -3,7 +3,7 @@ integer outputs bit for bit and float outputs through their normalized target's 
 outputs get none. With --fixture <dir>, writes the replay test's shaders (t_logic.m): the base source and its side library, compiled"""
 import pathlib, shutil, subprocess, sys, tempfile, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
-import dmsh_abi, dmsh_entry, dmsh_logic, dmsh_side
+import dmsh_abi, dmsh_entry, dmsh_side
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # its sibling test module, also when the file runs alone (python -m unittest <file>, as CI does)
 from test_dmsh_alpha import compile_lib   # noqa: E402
 

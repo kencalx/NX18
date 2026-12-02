@@ -31,7 +31,9 @@ Only v131072's build row: the base game, v0, has not been run. Its one patch fil
 
 ## Shaders
 
-2,856 in [`shader_map.tsv`](shader_map.tsv): 1,483 vertex, 1,305 pixel, 68 compute; 2,828 one per archive member, no task or mesh shaders, and the rest from the two NDSR upscaler networks embedded in `VIPR` containers. All of them translate. A build takes about 4 minutes in all on an M4 Pro. Each member is the engine's shader binary (`_vrender_shader_binary_t`), read as a single-stage program and paired at draw time (`separable_pairs`: 1,480 cover pairs).
+2,856 in [`shader_map.tsv`](shader_map.tsv): 1,483 vertex, 1,305 pixel, 68 compute; 2,828 one per archive member, no task or mesh shaders, and the rest from the two NDSR upscaler networks embedded in `VIPR` containers. All of them translate. A build takes about 4 minutes in all on an M4 Pro. Each member is the engine's shader binary (`_vrender_shader_binary_t`), read as a single-stage program and paired at draw time (`separable_pairs`).
+
+The cover (2026-12-02, upstream NXNative `1a54371cf`; [NVN2](../../../docs/reference/shaders.md#single-stage-programs-paired-with-a-cover)): 5,920 pairs, each of the 1,480 vertex shaders with 4 pixel shaders (`1767adc6cd624dab`, `55aecb0282c2c2c2`, `064aa4ef9352483e`, `df2e2969eafd0c36`) that together read inputs 0–7 and 10–14, every input any of the 1,305 pixel shaders reads. Before, the input map was read 0x30 bytes past the SPH and the cover was one shader (`00e30f439a85ebc1`) reading input 0, though 1,148 pixel shaders read another: a vertex shader was padded for input 0 alone. The map and the facts are unchanged; the vertex shaders' padding changes, so the shader libraries are built again. Not yet run on NX 18 with this cover.
 
 ## The picture
 

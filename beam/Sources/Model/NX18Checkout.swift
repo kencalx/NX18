@@ -80,8 +80,9 @@ struct BuildRequest: Sendable, Equatable {
         var shown: String { switch self { case .iPhone: "iPhone"; case .iPad: "iPad"; case .mac: "Mac" } }
         /// The folders the iPad build keeps apart from the iPhone build's in the game's build folder (devices.py suffix: xcode-ipad, xcode-derived-data-ipad)
         var folderSuffix: String { self == .iPad ? "-ipad" : "" }
-        /// The build an install on this device takes: an iPad gets the iPad build, an iPhone the iPhone build (the A20 iPad mini 8 runs both; it takes the iPad one)
-        static func forDevice(_ d: DeviceInfo) -> Target { d.isIPad ? .iPad : .iPhone }
+        /// The build an install on this device takes: an iPhone and the iPad mini 8 (A20 Pro, IPadGPU.a20iPads) the iPhone build, every other iPad the iPad build, an
+        /// identifier Beam does not know included (a later iPad keeps getting the iPad build)
+        static func forDevice(_ d: DeviceInfo) -> Target { d.isIPad && !IPadGPU.isA20(productType: d.productType) ? .iPad : .iPhone }
     }
     var source: URL              // the game: a folder of NSPs or a dump, a .nup or a .nx
     var target: Target
@@ -97,6 +98,8 @@ struct BuildRequest: Sendable, Equatable {
     var artFocus: ArtFocus?      // --art-focus: the player's framing of the key art (the app starts with it; a framing made in the app comes first)
     var appName: String?         // --app-name: the player's name for the game (Rename)
     var profileSeed: URL?        // --profile-seed: the player's Profile (ProfileSetup.seed) in the IPA for other tools (Route B); the Xcode route takes it at xcodebuild, a Mac app reads the Mac's own
+    var controlsSeed: URL?       // --controls-seed: the controls for all my games (BeamControls.seed), the same way
+    var gameControlsSeed: URL?   // --game-controls-seed: this game's own touch layout and Controller choices (BeamGameControls.seed), the same way
     var gpu: String?             // --gpu, the iPad build only: the pipeline archive for one iPad's GPU (an install on a known iPad, IPadGPU); nil: the build's full list
     var xcode: XcodePrep?        // --prepare-xcode: an Xcode project to sign with the player's account (iPhone install, beam-design §3.4 Route A)
     struct XcodePrep: Sendable, Equatable { var bundleID: String; var teamID: String; var workspace: URL }
@@ -129,6 +132,8 @@ struct BuildRequest: Sendable, Equatable {
         if let appName { a += ["--app-name", appName] }
         if let output { a += ["-o", output.path] }
         if let profileSeed, target.isIOS, xcode == nil { a += ["--profile-seed", profileSeed.path] }
+        if let controlsSeed, target.isIOS, xcode == nil { a += ["--controls-seed", controlsSeed.path] }
+        if let gameControlsSeed, target.isIOS, xcode == nil { a += ["--game-controls-seed", gameControlsSeed.path] }
         if let x = xcode {   // the workspace in the build folder, never NxNative.xcworkspace beside the player's game folder
             a += ["--prepare-xcode", "--keep-extracted", "--bundle-id", x.bundleID, "--team-id", x.teamID, "--xcode-workspace", x.workspace.path]
         }

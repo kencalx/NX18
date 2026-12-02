@@ -102,6 +102,13 @@ class MK8D(unittest.TestCase):
             (Path(d) / 'main').write_bytes(b'NSO0' + bytes(0x3c) + bytes(16) + bytes(0x100 - 0x50))
             self.assertEqual(gm.native_sites('ultrawide', d, []), {}, 'another main build')
 
+    def test_native_offered(self):   # Ultrawide is offered with no mod in the mods folder (owner, 2026-12-01): the 4.0.1 main finds it by its NSO header; another build does not
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'main').write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(mk8d.uw_build) + bytes(0x100 - 0x50))
+            self.assertEqual(gm.native_offered(d, []), {'ultrawide': mk8d.MOD_NATIVE_OFFERED[mk8d.uw_build]['ultrawide']})
+            (Path(d) / 'main').write_bytes(b'NSO0' + bytes(0x3c) + bytes(16) + bytes(0x100 - 0x50))
+            self.assertEqual(gm.native_offered(d, []), {}, 'another main build')
+
 @unittest.skipUnless(sys.platform == 'darwin' and platform.machine() == 'arm64' and shutil.which('xcrun'), 'runs the stubs natively on an arm64 Mac')
 class Run(unittest.TestCase):
     def run_c(self, asm, src):

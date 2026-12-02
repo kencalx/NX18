@@ -5,6 +5,7 @@
 #pragma once
 #include <stdint.h>
 #include "dm_input.h"
+#include "pad_map.h"
 
 // The panel's inputs, in the order of LauncherPadEvent (dm/ios/Sources/LauncherFocus.swift): up, down, left, right, A, B, X, Y, +, -, L, R, ZL, ZR
 enum {
@@ -23,6 +24,15 @@ static inline int gm_blocks_input(gm_phase p) { return p != GM_CLOSED; }
 
 // After an input change while settling: closed once nothing is held
 static inline gm_phase gm_settle(gm_phase p, uint32_t held) { return p == GM_SETTLE && !held ? GM_CLOSED : p; }
+
+// A controller's state (its Switch buttons by position, or by label on a Nintendo pad, and its sticks) on its way: to the panel while it blocks input, unmapped, so the panel's A is
+// always the pad's Switch A whatever the player's Button layout, Swap sticks or dead zone (a mapping can never lock them out of the menu); 0 is returned and the state is
+// left as it is. Otherwise through the player's controller map (pad_map.h; pad, own: pad_map_apply's) for the game, and 1
+static inline int gm_pad_route(gm_phase p, const pad_map *map, unsigned pad, float own, uint64_t *m, int32_t s[4]) {
+    if (gm_blocks_input(p)) return 0;
+    pad_map_apply(map, pad, own, m, s);
+    return 1;
+}
 
 // A controller's state as the panel reads it: the Switch buttons (dm_input.h DM_BTN_*, as the host maps the pad: A is the right button, or the one printed A on a Nintendo pad)
 // and the D-pad, with the left stick past 60 % as the D-pad too (ly up is positive), as the Gate reads a pad (LauncherController.swift)

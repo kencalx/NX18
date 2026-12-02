@@ -13,10 +13,6 @@ import AppKit
 import UIKit
 #endif
 
-extension LauncherModel {
-    func binding(_ s: Setting) -> Binding<String> { Binding(get: { self.shown(s) }, set: { self.pick(s, $0) }) }   // the value the row shows (shown); a greyed row or option is refused (pick)
-}
-
 
 // MARK: - The NX 18 look (docs/images/nx18/make_logo.py): charcoal surfaces, cyan accents, coral for Play, Reset and the 18. The accents, the rails and the mark keep these
 // colours on every game; only the background may take a little of the art's colour (background(tint:))
@@ -430,18 +426,23 @@ struct LauncherStatus: Equatable {
     struct Part: Identifiable, Equatable { let id: String; let text: String; let dot: Color? }
 
     var lastPlayed: Date? = nil
+    var playMinutes: Double? = nil   // this game's play time on this device (PlayRecord.swift's record), for the Gate's line
     var cloud: Cloud = .off
     var memoryFree: UInt64? = nil
     var console: Console? = nil
-    var preset: String? = nil   // the preset state ("Balanced", "Custom (from Balanced)"): the Gate's line holds only it and the console (gate-ui O4)
+    var preset: String? = nil   // the chosen chip ("Balanced", "Custom"): the Gate's line holds only it and the console (gate-ui O4)
 
     func parts(now: Date = Date()) -> [Part] {
         var out: [Part] = []
         if let c = console { out.append(Part(id: "console", text: c.text, dot: c.dot)) }
         if let p = preset { out.append(Part(id: "preset", text: p, dot: nil)) }
+        if let m = playMinutes, m >= 1 {   // "14 h played", "35 min played": whole minutes, as About this game › Your play counts them
+            let t = Int(m.rounded(.down)), h = t / 60, r = t % 60
+            out.append(Part(id: "time", text: (h == 0 ? "\(r) min" : r == 0 || h >= 10 ? "\(h) h" : "\(h) h \(r) min") + " played", dot: nil))
+        }
         if let d = lastPlayed {
             let f = RelativeDateTimeFormatter()
-            f.unitsStyle = .full
+            f.unitsStyle = .full; f.dateTimeStyle = .named   // "yesterday", "last week", not "1 day ago"
             out.append(Part(id: "played", text: "Last played \(f.localizedString(for: Swift.min(d, now), relativeTo: now))", dot: nil))
         }
         switch cloud {
@@ -469,6 +470,15 @@ struct LauncherStatus: Equatable {
     }
 }
 // The status line as one wrapping line of muted text with the console's coloured dot, read by VoiceOver as one sentence. Nothing for a status with nothing known
+// The Gate's greeting beside the NX 18 mark, fading after a few seconds (the owner's console touches, X2.0; moved 12-02): by the hour, with the Profile's name unless it is the default
+enum LauncherGreeting {
+    static func text(name: String, hour: Int) -> String {
+        let part = switch hour { case 5..<12: "Good morning"; case 12..<17: "Good afternoon"; case 17..<22: "Good evening"; default: "Welcome back" }
+        let n = name.trimmingCharacters(in: .whitespaces)
+        return n.isEmpty || n == "Player" ? part : "\(part), \(n)"
+    }
+}
+
 struct LauncherStatusLine: View {
     let status: LauncherStatus
     var color: Color = NX18Palette.muted

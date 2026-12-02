@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # scripts/bench.py: the measured window of the host's per-frame rows (DM_NVN_TSV) and the percentiles taken from it, and the profiles' bench.tsv routes
+import signal
 import argparse, contextlib, importlib.util, io, json, os, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
@@ -66,6 +67,8 @@ assert save.read_text() == 'original'
 save.write_text('child changed its copy')
 pathlib.Path(os.environ['DM_NVN_TSV']).write_text('1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n')
 pathlib.Path('paths.json').write_text(json.dumps(paths))
+import signal
+while True: signal.pause()   # a host stays up until the script stops it: one that exits by itself, even with 0, fails the run (test_host_early_exit)
 ''')
             host.chmod(0o755)
             route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
@@ -76,15 +79,68 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
                 for extra in (['--variant', variant + ',pso=variant/pso'], ['--variant', variant, '--pso-archive', 'variant/pso'],
                               ['--variant', variant + ',pso=off'], ['--variant', variant, '--pso-archive', 'off']):
                     with mock.patch.object(sys, 'argv', ['bench.py', build.name, '--out', 'relative-results', '--runs', '1', '--no-hud'] + extra), \
-                         mock.patch.object(bench, 'routes', return_value={'test': route}), contextlib.redirect_stdout(io.StringIO()):
+                         mock.patch.object(bench, 'routes', return_value={'test': route}), mock.patch.object(bench, 'EXIT_TAIL', 1.0), contextlib.redirect_stdout(io.StringIO()):
                         with self.assertRaises(SystemExit) as ex: bench.main()
                     self.assertEqual(ex.exception.code, 0, (root / 'relative-results/base-1/log.txt').read_text())
+                    self.assertNotIn('host_exit', json.loads((root / 'relative-results/results.json').read_text())['results']['base'][0])
                     results = json.loads((root / 'relative-results/results.json').read_text())
                     self.assertEqual(results['results']['base'][0]['frames'], 1)
                     self.assertTrue((root / 'relative-results/results.md').is_file())
                     self.assertEqual((build / 'run/save/sentinel').read_text(), 'original')
             finally:
                 os.chdir(cwd)
+
+    def test_host_early_exit(self):
+        # upstream 4bc156259: a host that ends before the script stops it (an exit code, an early exit 0, a signal) keeps its partial timings and its exit code in results.json,
+        # is left out of the medians, is named on stdout, and makes the script exit with 1; a host that stays up is a good run
+        with mock.patch.dict(os.environ), tempfile.TemporaryDirectory() as d:
+            os.environ.pop('DM_PSO_BUNDLE', None)
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            host = root / 'host'
+            host.write_text('''#!/bin/sh
+printf '1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n' > "$DM_NVN_TSV"
+case "$FAKE_EXIT" in
+    stay) exec sleep 60 ;;
+    kill) kill -9 $$ ;;
+    *) exit "$FAKE_EXIT" ;;
+esac
+''')
+            host.chmod(0o755)
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+            for mode, want_rc, want_exit in (('stay', 0, None), ('70', 1, 70), ('0', 1, 0), ('kill', 1, -signal.SIGKILL)):
+                out = root / f'out-{mode}'; buf = io.StringIO()
+                argv = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={host},FAKE_EXIT={mode}']
+                with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                     mock.patch.object(bench, 'EXIT_TAIL', 0.4), contextlib.redirect_stdout(buf):
+                    with self.assertRaises(SystemExit) as ex: bench.main()
+                self.assertEqual(ex.exception.code, want_rc, mode)
+                r = json.loads((out / 'results.json').read_text())['results']['base'][0]
+                self.assertEqual(r['frames'], 1, mode)
+                self.assertEqual(r.get('host_exit'), want_exit, mode)
+                md = (out / 'results.md').read_text()
+                if want_exit is None: self.assertIn('| base | 1 | 10 |', md)
+                else:
+                    self.assertIn('| base | 0 | – |', md)
+                    self.assertIn(f'host exited early with {want_exit}', buf.getvalue())
+        self.assertEqual(bench.table({'failed': [{'frames': 2, 'fps': 1, 'host_exit': 70}]}, ['fps', 'gpu_p50']).splitlines()[-1], '| failed | 0 | – | – |')
+
+    def test_out_folder_lock_and_stale_files(self):
+        # upstream ed044282c: one writer per --out folder, a run folder cleared of this script's own files before a rerun, results written whole
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / 'out'; run = out / 'base-1'; (run / 'save').mkdir(parents=True); (run / 'temp').mkdir()
+            for name in ('frames.tsv', 'log.txt', 'ctl', 'shot_12s.png', 'keep.txt', 'save/old', 'temp/old'): (run / name).write_text('stale')
+            bench._clean_run_dir(run)
+            self.assertEqual(sorted(p.name for p in run.iterdir()), ['keep.txt'])
+            bench._write_atomic(out / 'results.md', 'whole')
+            self.assertEqual((out / 'results.md').read_text(), 'whole')
+            self.assertEqual([p.name for p in out.iterdir() if p.name.endswith('.tmp')], [])
+            with bench.hold_out_lock(out):
+                self.assertEqual((out / '.bench.lock').read_text().strip(), str(os.getpid()))
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as ex:
+                    with bench.hold_out_lock(out): self.fail('a second writer of the same folder got the lock')
+                self.assertEqual(ex.exception.code, 1); self.assertIn('already writing', err.getvalue())
+            with bench.hold_out_lock(out): pass   # released: the next invocation takes it
 
     def test_failed_launch_releases_lock(self):
         with tempfile.TemporaryDirectory() as d:

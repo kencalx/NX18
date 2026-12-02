@@ -10,6 +10,7 @@
 // 6. DM_RES_CHECK=1 (treg_res_check): a gone ID caching a view, and a stale entry in a current pool table, are flagged; a clean table and one a registration has made out of date are not.
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
+#include "t_mtl4.h"
 #undef nvn_game_fps
 #define g_ft g_ft_hle
 #include "../nvn/hle_nvn.c"
@@ -46,31 +47,27 @@ static int gpu_sample_2d(id<MTLBuffer> tab, int idx, float out[4]) {
         NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct P { uint n; ulong seen; array<texture2d<float>, 1> e; };\n"
             "kernel void k(constant P& p [[buffer(0)]], constant uint& i [[buffer(1)]], device float4 *o [[buffer(2)]]) { o[0] = (&p.e[0])[min(i, p.n)].read(uint2(0, 0), 0u); }\n";
-        NSError *err = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
+        NSError *err = nil; id<MTLLibrary> lib = t4_lib(src, nil, &err);
         if (!lib) { fprintf(stderr, "library: %s\n", err.description.UTF8String); return 0; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"k"];
+        id<MTLFunction> fn = t4_fn(lib, @"k");
         if (!fn) { fputs("pipeline: missing Metal function k\n", stderr); return 0; }
-        ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        ps = t4_cps(fn, &err);
         if (!ps) { fprintf(stderr, "pipeline: %s\n", err.description.UTF8String); return 0; }
     }
     id<MTLBuffer> ob = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     id<MTLBuffer> ib = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
     *(uint32_t *)ib.contents = (uint32_t)idx;
-    res_add(ob); res_add(ib); res_commit();
-    static id<MTLCommandQueue> q; if (!q) q = [g_dev newCommandQueue];   // NX 18 replays on a Metal 4 queue only: a classic queue of the test's own, with the host's residency set
-    id<MTLCommandBuffer> cb = [q commandBuffer];
-    [cb useResidencySet:g_res];
-    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    // A one-off command buffer on the host's Metal 4 queue, whose residency set is the host's: the table's textures are resident only as the host keeps them (the test's own
+    // buffers, and a table the host no longer keeps, through t4_buf)
+    T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_compute(cb);
     [ce setComputePipelineState:ps];
-    [ce setBuffer:tab offset:0 atIndex:0];
-    [ce setBuffer:ib offset:0 atIndex:1];
-    [ce setBuffer:ob offset:0 atIndex:2];
+    t4_buf(cb, ce, T4_CS, tab, 0, 0);
+    t4_buf(cb, ce, T4_CS, ib, 0, 1);
+    t4_buf(cb, ce, T4_CS, ob, 0, 2);
     [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    [ce endEncoding];
-    [cb commit]; [cb waitUntilCompleted];
-    int ok = cb.status == MTLCommandBufferStatusCompleted && !cb.error;
+    t4_end(cb, ce);
+    int ok = t4_wait(cb) == MTLCommandBufferStatusCompleted;
     if (ok) memcpy(out, ob.contents, 16);
-    res_remove(ob); res_remove(ib); res_commit();
     return ok;
 }
 static int approx(float x, uint8_t b) { return fabsf(x - (float)b / 255.0f) < 0.02f; }

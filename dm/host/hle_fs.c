@@ -26,6 +26,7 @@
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
+#define RES_TARGET_LOCKED  0xE02u      // fs module 2, description 7: ResultTargetLocked (another process has this save: save_store_acquire, save_sync.h)
 #define RES_RENAME_OTHER_FS 0x2F2402u  // fs module 2, description 6034: ResultRenameToOtherFileSystem
 enum { MODE_READ = 1, MODE_WRITE = 2, MODE_APPEND = 4 };
 enum { ENT_DIR = 0, ENT_FILE = 1 };
@@ -238,14 +239,15 @@ static int img_path(const char *p, int *mi, int64_t *k) {
     return 0;
 }
 static void save_old_names(const char *from, const char *to);
-static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
+// live_ro: a read-only mount of a directory another mount commits into (this game's own save, mounted read-only): not immutable, so its names are scanned live and a commit shows
+static Result mount_impl(const char *name, const char *dir, int ro, int txn, int live_ro) {
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_nmnt; i++)
         if (mnt_named(&g_mnt[i], name)) { pthread_mutex_unlock(&g_lock); return RES_OK; }
     if (g_nmnt >= MAX_MOUNT) die("mount table full");
     strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
-    g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].immutable = ro && !txn; g_mnt[g_nmnt].aoc = 0; g_mnt[g_nmnt].released = 0; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0;
+    g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].immutable = ro && !txn && !live_ro; g_mnt[g_nmnt].aoc = 0; g_mnt[g_nmnt].released = 0; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0;
     g_mnt[g_nmnt].txn_root = -1;
     atomic_store(&g_mnt[g_nmnt].poison, 0);
     atomic_store(&g_mnt[g_nmnt].work_gen, 0);
@@ -262,7 +264,7 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
     } else if (txn) {
         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
         mkdir(dir, 0755);
-        save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's clone takes (dm_fs_clone_committed)
+        save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's snapshot takes (dm_fs_snapshot_committed)
         const char *why = NULL;
         if (!access(work, F_OK) && rm_tree(work)) why = "cannot clear the work directory left over from last time";
         else if (!access(neu, F_OK) && rm_tree(neu)) why = "cannot clear the .new left over from last time";
@@ -280,7 +282,7 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
     } else strlcpy(g_mnt[g_nmnt].dir, dir, sizeof g_mnt[0].dir);
     g_mnt[g_nmnt].img = NULL;
     struct stat ist;
-    if (ro && !txn) {   // game files: a RomFS folder, or a RomFS image file in its place
+    if (ro && !txn && !live_ro) {   // game files: a RomFS folder, or a RomFS image file in its place
         // A path that is neither is a stale or mistyped one (an old run command still naming the RomFS folder a rebuild replaced with RomFS.img): stop here, not at the game's
         // first failed read (Echoes of Wisdom crashed 0.3 s after nnMain, GitHub issue #615). Add-on content and system data check their own paths before they mount
         if (stat(dir, &ist) || !(S_ISDIR(ist.st_mode) || S_ISREG(ist.st_mode)))
@@ -294,6 +296,7 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
     LOG("fs mount %s: → %s%s%s", name, txn ? g_mnt[g_nmnt - 1].dir : dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", g_mnt[g_nmnt - 1].overlay[0] ? " (overlay first)" : "");
     return RES_OK;
 }
+static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 0); }
 static Result mount(const char *name, const char *dir, int ro) { return mount_ex(name, dir, ro, 0); }
 
 // Add-on content under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the add-on it names: Pokémon Friends'
@@ -596,13 +599,20 @@ static Result save_path_error(const char *op, const char *path) {
     if (!fs_guest_error(e)) save_poison_path(path, e);
     errno = e; return err_res(op, path);
 }
+// Cap repeated read-only write errors: a save manager retrying failed writes in a tight loop (e.g. after ENOSPC or non-APFS fallback) can otherwise flood the log
+static _Atomic uint64_t g_ro_write_logs;
+static void log_ro_write(const char *path) {
+    uint64_t k = atomic_fetch_add(&g_ro_write_logs, 1);
+    if (k < 8) LOG("fs write to a read-only mount: %s", path);
+    else if (k == 8) LOG("fs write to a read-only mount: %s (suppressing further messages)", path);
+}
 // Name resolution shares one lock with create/rename/enumerate, aliases and xattr are published to the guest together.
 #define HP_ACCESS(path, create, mutating) PATH_LOCK(); char hp[1024]; int ro = 0; if (!host_path_ex(path, hp, sizeof hp, &ro, create)) return (mutating) ? save_path_error("path", path) : err_res("path", path)
 #define HP_EX(path, create) HP_ACCESS(path, create, 0)
 #define HP(path) HP_EX(path, 0)
-#define RW() if (ro) { LOG("fs write to a read-only mount: %s", hp); return RES_FAIL; }
+#define RW() if (ro) { log_ro_write(hp); return RES_FAIL; }
 // Create directory / create file: if the target exists, answer "already exists" as a writable mount would -- that is the only failure the game understands (the original save storage never fails to write); with a generic failure it carries on with a null handle
-#define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; LOG("fs write to a read-only mount: %s", hp); return RES_FAIL; }
+#define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; log_ro_write(hp); return RES_FAIL; }
 
 // ---------- Mount ----------
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
@@ -905,6 +915,12 @@ static Result save_size_extend(int device, int64_t size, int64_t journal) {
     if (size < 0 || journal < 0) return RES_INVALID_SIZE;
     char p[1100];
     if (save_size_path(p, sizeof p, device)) { LOG("[RED] fs extend %s save data: DM_SAVE is unset or too long, cannot record size", device ? "device" : "account"); return RES_FAIL; }
+    // The save's lock (save_sync.h), both records under DM_SAVE's: held already after the save mount; taken here for the call only before it (a game may extend first),
+    // so another process on this save never sees a .size.tmp of this one's
+    const char *d = getenv("DM_SAVE"); uint64_t tok = 0;
+    int lr = save_store_acquire_temp(d, &tok);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs extend %s save data: save %s is in use by another process", device ? "device" : "account", d); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs extend %s save data: cannot lock save %s (errno=%d)", device ? "device" : "account", d, errno); return RES_FAIL; }
     int64_t max_s = 0, max_j = 0;
     save_size_max_limit(device, &max_s, &max_j, NULL);
     // NX 18's packed apps carry no control.nacp, so without control data there is no limit: an extension succeeds and is recorded, as the host's no-op did before
@@ -914,23 +930,23 @@ static Result save_size_extend(int device, int64_t size, int64_t journal) {
     int64_t cur_s = 0, cur_j = 0;
     save_size_current_locked(p, device, &cur_s, &cur_j, NULL);
     if (size <= cur_s && journal <= cur_j) {
-        pthread_mutex_unlock(&g_lock);
+        pthread_mutex_unlock(&g_lock); save_store_release(tok);
         LOG("fs extend %s save data to %lld bytes (journal %lld): already %lld / %lld", device ? "device" : "account", (long long)size, (long long)journal, (long long)cur_s, (long long)cur_j);
         return RES_OK;
     }
     if ((size > cur_s && size > max_s) || (journal > cur_j && journal > max_j)) {
-        pthread_mutex_unlock(&g_lock);
+        pthread_mutex_unlock(&g_lock); save_store_release(tok);
         LOG("fs extend %s save data (%lld bytes, journal %lld) exceeds max (%lld, %lld)", device ? "device" : "account", (long long)size, (long long)journal, (long long)max_s, (long long)max_j);
         return RES_EXT_SIZE_TOO_LARGE;
     }
     if ((size > cur_s && size % SAVE_EXT_UNIT) || (journal > cur_j && journal % SAVE_EXT_UNIT)) {
-        pthread_mutex_unlock(&g_lock);
+        pthread_mutex_unlock(&g_lock); save_store_release(tok);
         LOG("fs extend %s save data to %lld bytes (journal %lld): not aligned to 1 MiB", device ? "device" : "account", (long long)size, (long long)journal);
         return RES_EXT_SIZE_INVALID;
     }
     int64_t new_s = size > cur_s ? size : cur_s, new_j = journal > cur_j ? journal : cur_j;
     int bad = save_size_put_locked(p, device, new_s, new_j);
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_lock); save_store_release(tok);
     if (bad) return RES_FAIL;
     save_sync_committed();   // the cloud's copy of the save carries the record: sent as a Commit is (save_sync.h)
     LOG("fs extend %s save data to %lld bytes (journal %lld)", device ? "device" : "account", (long long)new_s, (long long)new_j);
@@ -964,8 +980,12 @@ HLE_FORCE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", "fsp-srv; extend sav
 }
 HLE_FORCE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", "fsp-srv; the save directory is created at mount time", Result, h_fs_EnsureSave, const void *uid) { (void)uid; return RES_OK; }
 // Another application's save data (Tears of the Kingdom asks by application ID and would mount it read-only): the host keeps only this game's own save, which exists once mounted
-HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; only this game's own save data exists", int, h_fs_SaveExisting, uint64_t app, const void *uid) {
-    (void)uid; LOG("fs asks whether save data exists: program %016llx → %s", (unsigned long long)app, app == DM_GAME_PROGRAM_ID ? "this game, yes" : "another program, no"); return app == DM_GAME_PROGRAM_ID;
+// An ApplicationId of 0 names the calling application (Horizon's fsp-srv), not another program: both save calls that take an ApplicationId read 0 as this game.
+// Any other ID still names another program's save data, which the host does not have
+static uint64_t save_app_self(uint64_t app) { return app ? app : DM_GAME_PROGRAM_ID; }
+HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; only this game's own save data exists (ApplicationId 0 is the calling application)", int, h_fs_SaveExisting, uint64_t app, const void *uid) {
+    int own = save_app_self(app) == DM_GAME_PROGRAM_ID;
+    (void)uid; LOG("fs asks whether save data exists: program %016llx → %s", (unsigned long long)app, own ? "this game, yes" : "another program, no"); return own;
 }
 HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this game's own save data exists for registered users (returns bool)", int, h_fs_SaveExists, const void *uid) {
     return h_fs_SaveExisting(DM_GAME_PROGRAM_ID, uid);
@@ -978,10 +998,39 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this gam
 // The save sync of the first mount (save_sync.h). A save that a pull of the cloud's left half replaced and could not put back is not mounted: the game would play on, and
 // commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
 // start tries again
-static void save_sync_or_stop(const char *dd) {
-    if (save_sync_mount(dd, DM_GAME_ID)) die("this game's save %s is not whole after a pull of the cloud's save that could not be undone: not mounted (the [save-sync] lines above say where this device's save is kept; the next start tries again)", dd);
+// Before it, the save's lock (save_sync.h, save_store_acquire): another process on this save (a second host, the Mac launcher's send after one) answers ResultTargetLocked,
+// with nothing cleared, recovered or mounted, and no stop: its folders (.work, .new, .sync-tmp, the backups' staging, a pull's journal) are that process's
+static Result save_lock_or_refuse(const char *what, const char *name, const char *dd) {
+    int lr = save_store_acquire(dd);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount %s %s: save %s is in use by another process", what, name, dd); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs mount %s %s: cannot lock save %s (errno=%d)", what, name, dd, errno); return RES_FAIL; }
+    return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; another program's save data: none", Result, h_fs_MountSaveRO, const char *name, uint64_t app, const void *uid) {
+static Result save_sync_or_stop(const char *dd) {
+    int r = save_sync_mount(dd, DM_GAME_ID);
+    if (r == SS_LOCK_BUSY) { LOG("[RED] save %s is in use by another process: not mounted", dd); return RES_TARGET_LOCKED; }
+    if (r) die("this game's save %s is not whole after a pull of the cloud's save that could not be undone: not mounted (the [save-sync] lines above say where this device's save is kept; the next start tries again)", dd);
+    return RES_OK;
+}
+// This game's own save data, read-only: the committed save folder (not the work directory, so uncommitted writes do not show), every write refused. The save's lock and the
+// save sync come first, as for MountSaveData (this may be the first mount). A first launch has no committed save: an empty folder, as the console's new save data
+static Result mount_own_save_ro(const char *name) {
+    const char *d = getenv("DM_SAVE");
+    if (!d || !*d) { LOG("[RED] fs read-only mount of this game's save data %s: DM_SAVE is not set, answered as no save data", name); return RES_TARGET_NOT_FOUND; }
+    char dd[1024]; strlcpy(dd, d, sizeof dd); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
+    struct stat st;
+    if (!stat(dd, &st) && !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return RES_TARGET_NOT_FOUND; }
+    Result r = save_lock_or_refuse("save data read-only", name, dd);
+    if (r == RES_TARGET_LOCKED) return r;
+    if (r != RES_OK) return RES_TARGET_NOT_FOUND;
+    r = save_sync_or_stop(dd);   // the cloud's save comes in before anything reads the committed one
+    if (r != RES_OK) return r;
+    if (mkdir(dd, 0755) && errno != EEXIST) { LOG("[RED] fs read-only mount of this game's save data %s: cannot create the save folder %s (errno=%d), answered as no save data", name, dd, errno); return RES_TARGET_NOT_FOUND; }
+    if (stat(dd, &st) || !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return RES_TARGET_NOT_FOUND; }
+    return mount_impl(name, dd, 1, 0, 1);
+}
+HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; this game's own save data read-only (the committed save; ApplicationId 0 is the calling application); another program's: none", Result, h_fs_MountSaveRO, const char *name, uint64_t app, const void *uid) { dm_thread_service_request();
+    if (save_app_self(app) == DM_GAME_PROGRAM_ID) return mount_own_save_ro(name);
     (void)uid; LOG("[RED] fs read-only mount of another program's save data %s: program %016llx, the host has none", name, (unsigned long long)app); return 0x7d402u;   // fs ResultTargetNotFound
 }
 const char *dm_save_title(void) { return DM_GAME_ID; }   // save_sync.h: the iPhone launcher names the cloud file with it before the game runs
@@ -991,8 +1040,9 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; save data 
     const char *d = getenv("DM_SAVE");
     if (!d) die("DM_SAVE is not set: point it at a writable copy of a save directory");
     char dd[1024]; strlcpy(dd, d, sizeof dd); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;   // strip trailing slashes (.work / .new are appended at the same level)
-    save_sync_or_stop(dd);   // DM_SAVE_SYNC: the cloud's save comes in before the work directory is cloned from the committed one (save_sync.h)
-    return mount_ex(name, dd, 0, 1);
+    Result r = save_lock_or_refuse("save data", name, dd);
+    if (r == RES_OK) r = save_sync_or_stop(dd);   // DM_SAVE_SYNC: the cloud's save comes in before the work directory is cloned from the committed one (save_sync.h)
+    return r == RES_OK ? mount_ex(name, dd, 0, 1) : r;
 }
 // Device save data: one save for the console instead of one per user. Animal Crossing: New Horizons keeps its island there (3.0.3's main mounts no account save data at all); the host
 // has one player, so it is the host save directory with its transaction, as the account save. Its size and extension are its own (<DM_SAVE>_device.size, h_fs_DeviceSaveSize).
@@ -1004,8 +1054,10 @@ HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → t
     const char *d = getenv("DM_SAVE");
     if (!d) die("DM_SAVE is not set: point it at a writable copy of a save directory");
     char dd[1024]; strlcpy(dd, d, sizeof dd); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
-    save_sync_or_stop(dd);   // the cloud's save holds both, so it comes in at whichever of the two mounts first
-    strlcat(dd, "_device", sizeof dd);
+    Result r = save_lock_or_refuse("device save data", name, dd);   // DM_SAVE's lock: the device save and its size record go with the account save
+    if (r == RES_OK) r = save_sync_or_stop(dd);   // the cloud's save holds both, so it comes in at whichever of the two mounts first
+    if (r != RES_OK) return r;
+    if (strlcat(dd, "_device", sizeof dd) >= sizeof dd) return RES_FAIL;
     return mount_ex(name, dd, 0, 1);
 }
 // The device save's size: its own record (<DM_SAVE>_device.size), else the control data's DeviceSaveDataSize / JournalSize (0x3090 / 0x3098), else 256 MB / 16 MB; max 0x3158 / 0x3160
@@ -1019,12 +1071,18 @@ uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
 // (gate-ui §19.8): the game's own commits, with cloud saves on or off; a refused commit does not count, and a burst shows its last
 static _Atomic uint64_t g_save_last_ns;
 uint64_t dm_fs_last_commit_ns(void) { return atomic_load(&g_save_last_ns); }
-// The cloud sender's copy of a committed save (save_sync.c): a Commit holds both locks for its clone and swap, so the clone taken under them is one whole committed version
-int dm_fs_clone_committed(const char *dir, const char *to) {
-    PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    int r = clonefile(dir, to, 0) ? -1 : 0, e = errno;
-    pthread_mutex_unlock(&g_lock);
-    errno = e; return r;
+// The cloud sender's copy of a committed save (save_sync.h, upstream faa911ca6): a Commit holds both locks for its clone and swap, and ExtendSaveData holds g_lock for its
+// record, so both folders and both size records checked and cloned under one hold of both are one committed state, never one Commit's account save with another's device
+// save or size record. The locks are let go before a snapshot that failed part way is removed, and before the sender hashes, packs and reaches the cloud
+int dm_fs_snapshot_committed(const char *save, const char *snap) {
+    int r, e;
+    {
+        PATH_LOCK(); pthread_mutex_lock(&g_lock);
+        r = ss_snapshot_committed_unlocked(save, snap); e = r ? errno : 0;
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (r) { ss_discard_snapshot(snap); errno = e; return -1; }
+    return 0;
 }
 // Both Commit overloads share this transaction engine. Caller holds the path
 // and mount locks; front-end failure notification is delivered after unlocking.
@@ -1068,15 +1126,25 @@ static Result commit_mount_locked(int i, int *notify_error) {
     }
     char neu[1100]; snprintf(neu, sizeof neu, "%s.new", g_mnt[i].commit);
     Result r = RES_OK;
-    if (!access(neu, F_OK) && rm_tree(neu)) { LOG("[RED] save commit: cannot clear the %s left over errno=%d (committed version unchanged)", neu, errno); r = RES_FAIL; }
-    else if (clonefile(g_mnt[i].dir, neu, 0)) { LOG("[RED] save commit: clonefile %s failed errno=%d (committed version unchanged)", neu, errno); r = RES_FAIL; }
-    else if (renamex_np(neu, g_mnt[i].commit, RENAME_SWAP)) { LOG("[RED] save commit: atomic swap failed errno=%d (committed version unchanged)", errno); rm_tree(neu); r = RES_FAIL; }
-    else rm_tree(neu);                                                  // the old version that was swapped out
+    if (!access(neu, F_OK) && rm_tree(neu)) {
+        int err = errno ? errno : EIO;
+        LOG("[RED] save commit: cannot clear the %s left over errno=%d (committed version unchanged)", neu, err);
+        *notify_error = err; r = RES_FAIL;
+    } else if (clonefile(g_mnt[i].dir, neu, 0)) {
+        int err = errno ? errno : EIO;
+        LOG("[RED] save commit: clonefile %s failed errno=%d (committed version unchanged)", neu, err);
+        rm_tree(neu); *notify_error = err; r = RES_FAIL;
+    } else if (renamex_np(neu, g_mnt[i].commit, RENAME_SWAP)) {
+        int err = errno ? errno : EIO;
+        LOG("[RED] save commit: atomic swap failed errno=%d (committed version unchanged)", err);
+        rm_tree(neu); *notify_error = err; r = RES_FAIL;
+    } else rm_tree(neu);                                                  // the old version that was swapped out
     // Timing readouts (integer microseconds, no floating point): how long the clone + atomic swap took; how long in total from this transaction's first save write to the end of the commit (the game writing files + the commit; 0 = no save write in this transaction)
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1); atomic_store(&g_save_last_ns, tc2);
-        save_sync_committed();   // wakes the cloud sender, which clones the committed save through dm_fs_clone_committed above (save_sync.h)
+        save_sync_committed();   // wakes the cloud sender, which takes one snapshot of the committed save through dm_fs_snapshot_committed above (save_sync.h)
+        front_save_event(1);     // the save icon (front.h)
     }
     return r;
 }
@@ -1141,7 +1209,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (img_path(path, &mi, &k)) {
         if (k < 0) return err_res("open", path);
         if (!g_mnt[mi].img->e[k].type) return RES_PATH_NOT_FOUND;
-        if (mode & (MODE_WRITE | MODE_APPEND)) { LOG("fs write to a read-only mount: %s", path); return RES_FAIL; }
+        if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
         const romfs_img *im = g_mnt[mi].img; img_ent *ent = &im->e[k];   // a damaged file is named once, at its first open, and its opens are counted (img_damaged_open)
         uint8_t fl = __atomic_load_n(&ent->flags, __ATOMIC_RELAXED); uint32_t head = 0;
         if (!(fl & IMG_ENT_HEAD_READ)) { int c = img_head_check(im, ent, &head); if (c) fl = __atomic_or_fetch(&ent->flags, IMG_ENT_HEAD_READ | (c == 2 ? IMG_ENT_BAD_HEAD : 0), __ATOMIC_RELAXED); }

@@ -39,15 +39,19 @@ class Committed(unittest.TestCase):
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual(len(bad), 6)
         self.assertTrue(all(re.search(r'_bg[0v]', str(b)) for b in bad), bad)
-        self.assertEqual(pso_seed.counts(keep), {'S': 3982, 'R': 1051, 'C': 0, 'M': 0, 'rows': 5033})
-        self.assertEqual(len(rows), 5039)
+        self.assertEqual(pso_seed.counts(keep), {'S': 3982, 'R': 1871, 'C': 0, 'M': 0, 'rows': 5853})
+        self.assertEqual(len(rows), 5859)
 
     def test_the_first_rows_then_the_0_5_rows_then_the_x1_0_rows(self):
         self.assertLess(self.note, self.x1)
         first = self.rows(self.lines[:self.note])
         phone = self.rows(self.lines[self.note:self.x1])
         x1 = self.rows(self.lines[self.x1:self.x2])
-        x2 = self.rows(self.lines[self.x2:])
+        x3i = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-30 (fifth check)"))
+        x2 = self.rows(self.lines[self.x2:x3i])
+        x4i = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-12-01 (final check)"))
+        self.assertEqual(pso_seed.counts(pso_seed.collect(self.rows(self.lines[x3i:x4i]), self.shmap)[0]), {'S': 0, 'R': 283, 'C': 0, 'M': 0, 'rows': 283})   # upstream's seed imports of the 2026-11-30 (fifth) check
+        self.assertEqual(pso_seed.counts(pso_seed.collect(self.rows(self.lines[x4i:]), self.shmap)[0]), {'S': 0, 'R': 537, 'C': 0, 'M': 0, 'rows': 537})   # upstream's seed imports of the 2026-12-01 (final) check, last
         self.assertEqual(len(first), 3659)
         keep, bad = pso_seed.collect(phone, self.shmap)
         self.assertEqual((bad, pso_seed.counts(keep)), ([], {'S': 69, 'R': 146, 'C': 0, 'M': 0, 'rows': 215}))

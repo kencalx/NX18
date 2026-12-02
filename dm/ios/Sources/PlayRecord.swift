@@ -73,6 +73,15 @@ final class PlayRecord {
     var url = PlayRecord.defaultURL
     private(set) var current: PlaySession?
     private var lastLevel: Double?, lastAt: Date?, unplugged = false
+    private var warned: Set<Int> = []   // the low-battery notes given this session (20, 10)
+    // The low-battery note (the owner's console touches, X2.0): at 20 % and at 10 % on battery during play, the minutes of play left at this preset's rate on this device
+    // (batteryEstimate, scaled to the level); posted as lowBatteryNote with its text, which the front end shows over the game (front_ios.m). None before the estimate
+    // exists: iOS gives its own low-battery alert then
+    nonisolated static let lowBatteryNote = Notification.Name("dm.playRecord.lowBattery")
+    nonisolated static func lowBatteryText(level: Double, fullMinutes: Int) -> String {
+        let left = Int((Double(fullMinutes) * level / 100 / 5).rounded()) * 5
+        return "Battery \(Int(level.rounded())) %  ·  about \(left < 5 ? "5 min" : PlayRecordText.duration(minutes: Double(left))) of play left"
+    }
     // The battery level (percent) and whether the phone is unplugged, nil when unknown: UIDevice on the phone (monitoring on), a stand-in in play_record_check.swift
     var batteryReading: @MainActor () -> (level: Double, onBattery: Bool)? = {
         #if canImport(UIKit)
@@ -154,6 +163,14 @@ final class PlayRecord {
             s.batteryMinutes += now.timeIntervalSince(t0) / 60
             s.batteryUsed += Swift.max(0, l0 - level)
             current = s
+        }
+        if onBattery, let l0 = lastLevel, let s = current {
+            for th in [20, 10] where l0 > Double(th) && level <= Double(th) && !warned.contains(th) {
+                warned.insert(th)
+                if let full = Self.read(url).batteryEstimate(preset: s.preset) {
+                    NotificationCenter.default.post(name: Self.lowBatteryNote, object: nil, userInfo: ["text": Self.lowBatteryText(level: level, fullMinutes: full)])
+                }
+            }
         }
         lastLevel = level; lastAt = now; unplugged = onBattery
     }

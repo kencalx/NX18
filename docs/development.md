@@ -121,6 +121,14 @@ python3 scripts/cheat_anchor.py check FFCC.cheats.toml --nso <ExeFS/main>    # t
   - `import` refuses a file named after another build unless `--assume-build`; its unanchored cheats then stay bound to the file's own build. A file named after the game's title ID names no build, so it is taken as written for the NSO's build. `import` also counts the writes into the code that put back the word already there (restore entries): evidence that the file belongs to the NSO's build.
 - **Not yet:** `min` / `max` and never-decrease through pointer chains, anchors by IL2CPP names. Validation on FFCC and 13 Sentinels: [Cheats carried across game updates](reference/rewriter.md#cheats-carried-across-game-updates).
 
+## Amiibo
+
+The host's NFC device (`dm/host/hle_sdk16.c`, the `nn::nfp` family) finds an amiibo from a file: a raw dump of the NTAG215 tag of a figure you legally own and acquired (a `.bin` of 520 to 572 bytes). **Amiibo › Scan Amiibo…** (⇧⌘A) in the Mac game window puts one on the reader, `DM_AMIIBO=<file>` has one there from the start, and `DM_CTL` takes `amiibo <file>` and `amiibo-remove`. The menu is shown for a game that imports `nn::nfp`, and while an amiibo is on the reader `nn::nfc::IsNfcEnabled` also answers true.
+
+- **A scan lasts one detection.** A scanned amiibo waits on the reader until the game looks for a tag; when the game stops the detection that found it, the amiibo is gone, as a figure lifted off the controller, and the next use needs a new scan. **Remove** in the menu takes it off earlier, which the game sees as a tag removed (`DeactivateEvent`). Scanning another amiibo while one is active (`FOUND` or `MOUNTED`) is refused until the first is removed or its detection finishes.
+- **What comes from the dump:** the tag's 7-byte UID, the model block (character, variant, figure type, model number, series) and the write counter, which the tag holds unencrypted.
+- **What does not:** the owner's Mii, the nickname, the dates and the game's own data on the figure (the application area) are encrypted with keys the host does not have. The host answers a registered amiibo owned by the default Mii, nicknamed `NX 18`, written today, and keeps each amiibo's application area in `<DM_SYSTEM_DIR>/host/amiibo/<UID>.area` (shared across games on Mac and iOS; empty until a game creates it, and committed only by `CreateApplicationArea`, `RecreateApplicationArea` and `Flush`). So a figure's unlocks by model work, and data a real figure carries (a trained fighter, Wolf Link's hearts) does not come across. Open: reading a dump's own encrypted data with the player's key file, and an iOS file picker ([#860](https://github.com/seedds/nxnative/issues/860)).
+
 ## Guest memory SVCs
 
 `dm/host/hle_svc.c` serializes heap resizing, physical map/unmap, stack
@@ -387,6 +395,12 @@ python3 dm/tools/lint_c.py tidy -j 8           # the check CI runs; FILE... chec
 python3 dm/tools/lint_c.py tidy --update       # after fixing findings: lowers the counts, never adds one
 ```
 
+Both lint workflows compare a pull request's baseline against `HEAD^1`, the
+first parent of the merge commit GitHub checks out (with `fetch-depth: 2`),
+rather than fetching the moving base branch tip: if `main` shrinks its baseline
+while a job is queued, the older PR snapshot is not falsely flagged as growing
+it.
+
 Raising `LLVM_VERSION` takes a new baseline in the same change
 (`tidy --rebaseline`; `dm/tools/tests/test_lint_c.py` checks that the two name
 the same release).
@@ -527,7 +541,7 @@ python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --
 # the pipeline archive for another GPU too, beside the A20 / A20 Pro (applegpu_g19p) that a game gets by default ; --gpu none leaves it out
 python3 scripts/build_ipa_from_nsp.py ~/Games/BreathOfTheWild -k ~/keys/prod.keys --gpu g18p,g17p
 
-# the iPad build, for iPads with an M3 chip or later (BreathOfTheWild-iPad.ipa; its archive is for the M3, M4 and M5 GPUs and the iPad mini 8's A20 Pro; --gpu g16g makes only the M4's, as Beam does for a connected iPad)
+# the iPad build, for iPads with an M3 chip or later (BreathOfTheWild-iPad.ipa; its archive is for the M3, M4 and M5 GPUs; --gpu g16g makes only the M4's, as Beam does for a connected iPad)
 python3 scripts/build_ipa_from_nsp.py ~/Games/BreathOfTheWild -k ~/keys/prod.keys --device ipad
 
 # a game of several programs is packed as one, as any game: --program N packs one of its programs alone, for bring-up. Super Mario 3D All-Stars, the one profiled, is unsupported
@@ -657,7 +671,7 @@ Reuse works as for the IPA. Each shader output has its own key, named after the 
 - the GPU time per frame (p50 / p95), the frames the system dropped, and the game's speed against real time where the frame step logs it;
 - the `[RED]` lines of the run.
 
-`--variant 'label:KEY=VALUE,…'` adds a variant: environment switches, or another host (`host=`), other Mac shader libraries (`msl=` with `shmap=`), other rewritten modules (`patched=`) or another pipeline archive (`pso=`). Variants run in turn, `--runs` times each (2 by default), and the results are medians with their range. `--fps` and `--scale` set the frame rate target and the render scale for every variant. Each run's log, `frames.tsv` and two screenshots, taken at the same moments of the route, are in the output folder (`<id>_build/bench/<date-time>/`), with `results.md` and `results.json`. Load on the Mac moves the numbers, so compare the variants of one run of the script rather than separate runs.
+`--variant 'label:KEY=VALUE,…'` adds a variant: environment switches, or another host (`host=`), other Mac shader libraries (`msl=` with `shmap=`), other rewritten modules (`patched=`) or another pipeline archive (`pso=`). Variants run in turn, `--runs` times each (2 by default), and the results are medians with their range. `--fps` and `--scale` set the frame rate target and the render scale for every variant. Each run's log, `frames.tsv` and two screenshots, taken at the same moments of the route, are in the output folder (`<id>_build/bench/<date-time>/`), with `results.md` and `results.json`. A host that exits before the run ends (a crash, a signal or an early exit `0`) makes the script exit with 1; its partial timings and exit code (`host_exit`) stay in `results.json` and are left out of the medians. Load on the Mac moves the numbers, so compare the variants of one run of the script rather than separate runs.
 
 Relative output and variant paths are resolved from the terminal's working directory before the host starts in its run folder. Each metric's median and range use the runs that supplied it; a missing optional GPU or game-speed reading leaves a dash when no run supplied one. A failed launch releases `--lock` so another measurement can run. A lock whose process is gone, with no game running, is stale and removed.
 
@@ -685,7 +699,7 @@ Per game it checks:
 - **Replay** (`replay`, an NVN game with a capture; GPU, no game run): the game's current capture ([Frame capture and replay](#frame-capture-and-replay)) replayed by each revision's `nvn_replay`, built from that revision's tree, with that revision's shader libraries given on its command line, a few times each (`--repeat`, default 3), each replay compared with the live frame. A candidate replay that differs from the live frame in more pixels than the tolerance, twice the capture's measured noise (a few replays see less than the whole spread: Breath of the Wild measured 154, then gave 157), while the baseline's stay within it, is a `REGRESSION`; with both beyond it, `CHANGED` with the baseline's failure as known. A capture that replays exactly has no tolerance: any other frame is a `REGRESSION`. A capture the candidate cannot replay (the record layout changed, or a translated shader now takes other bindings or inputs than the records were made for) is an `ERROR` that asks for a new capture: the replay accepts another chain version as long as every program's bindings still match. `capture` runs the route of each game whose `smoke.tsv` has a `capture` frame with the given revision (wall clock, `DM_PSO_HYBRID=0`, no prebuild), stops once the frame is written, then replays it `--repeat` times (default 8): the largest number of pixels any of them differs from the live frame is the capture's noise, kept with it in `<NSP folder>/<id>-work/regress/captures/` (Super Mario Bros. Wonder 0, Pokemon Scarlet 7, Breath of the Wild 122: its depth-EQUAL variation, Tears of the Kingdom 163: its early fragment tests, each game's note, Open; 2026-10-30, chain `f3ceca86cac5`). A replay takes seconds where a route takes minutes, and checks the replay layer only: the guest, the host's services and frame pacing do not run.
 - **Smoke** (Mac host, window, no audio): the route `dm/games/<id>/smoke.tsv` from a copy of its save, under a watchdog: the frame it must reach, a crash, a hang (no frame for `hang` seconds), the prepare step's time, `[RED]` lines the baseline did not print (numbers, addresses and paths normalized), frame times from `DM_NVN_TSV`, the peak memory footprint, and perceptual hashes of screenshots at fixed times. The full mode first runs the pipeline prebuild (`DM_PSO_PREBUILD=tool`) under a watchdog and starts the game on its archive; `--quick` skips it (`DM_PSO_PREBUILD=0`).
 
-A route is `key <TAB> value` lines: `save` (a folder in the NSP folder, `run` for `<id>_build/run/save`, `new` for an empty one), `keys` (`DM_KEYS`, or a `DM_REC` recording joined to one line), `secs` and `quick` (the run lengths), `reach` (`<frame>@<seconds>`), `window` (start and length of the frame-time window), `shots` (seconds), `hang`, `capture` (the frame `regress.py capture` records). A game is `PASS`, `CHANGED` (MSL or numbers differ, nothing worse), `REGRESSION` (new `[RED]` lines, a screenshot, frame time, memory or prepare time beyond the tolerances at the top of the script), `NEW-FAIL` (a shader, the interface check, a crash, a hang or the frame that worked in the baseline fails) or `ERROR`. Failures the baseline has too are listed as known and do not fail the check. `report.json` (its schema is in the script's header) and `report.md` go to `<root>/reports/<date-time>-<command>/`; the screenshots, logs and frame rows stay in `<NSP folder>/<id>-work/regress/runs/`.
+A route is `key <TAB> value` lines: `save` (a folder in the NSP folder, `run` for `<id>_build/run/save`, `new` for an empty one), `keys` (`DM_KEYS`, or a `DM_REC` recording joined to one line), `secs` and `quick` (play-time run lengths after frame 1; NVN startup before frame 1 is bounded by `max(secs, --prebuild-limit)`), `reach` (`<frame>@<seconds>` of play), `window` (start and length of the frame-time window, in seconds of play), `shots` (seconds of play, counted from the first frame the game presents), `hang`, `capture` (the frame `regress.py capture` records). A game is `PASS`, `CHANGED` (MSL or numbers differ, nothing worse), `REGRESSION` (new `[RED]` lines, a screenshot, frame time, memory or prepare time beyond the tolerances at the top of the script), `NEW-FAIL` (a shader, the interface check, a crash, a hang or the frame that worked in the baseline fails) or `ERROR`. Failures the baseline has too are listed as known and do not fail the check. `report.json` (its schema is in the script's header) and `report.md` go to `<root>/reports/<date-time>-<command>/`; the screenshots, logs and frame rows stay in `<NSP folder>/<id>-work/regress/runs/`.
 
 ### Recording input (`DM_REC`)
 
@@ -747,7 +761,7 @@ The bundle holds what the IPA holds, with the Mac's shader libraries:
 
 ```
 <game name>.app/Contents/
-  Info.plist                 name, version, bundle ID, the profile's app_category, LSSupportsGameMode false (reference/frame-rate.md); NSBluetoothAlwaysUsageDescription for Switch 2 controllers (reference/services.md); DMTitleID, DMRomfsMarker, DMLanguage, DMModuleFiles and DMSettings for the launcher
+  Info.plist                 name, version, bundle ID, the profile's app_category, LSSupportsGameMode true (on again since the macOS 27.3 recheck, reference/frame-rate.md); NSBluetoothAlwaysUsageDescription for Switch 2 controllers (reference/services.md); DMTitleID, DMRomfsMarker, DMLanguage, DMModuleFiles and DMSettings for the launcher
   MacOS/nxnative             the launcher (dm/mac/launcher.c, linked by pack_app.py with swiftc in Swift 6 mode, as the iOS app, and its settings window: dm/mac/Launcher.swift, LauncherSettings.swift and LauncherRow.swift)
   MacOS/dmhost               the Mac host built for the profile
   Resources/romfs.img        the packed version's RomFS image (a link into PlugIns/GameData.bundle, below)
@@ -935,8 +949,11 @@ The host's C and Objective-C (the replay and encode threads in `nvn_mtl.m`, the 
 - **What it holds:** host function names (a static one as `<file name>:<name>`), control-flow hashes and counts. No game code or data. clang names a static function after the file it compiles, so the iOS build gets a copy with its link names (`gfx__nvn__nvn_mtl.m`) in `dm/host/gen/pgo/ios-host.profdata`, rewritten only when it changes.
 - **Training, the cheap way (no game files):** `python3 dm/tools/pgo.py train --game <id> --work <scratch folder>` builds the replay and encode tests of `dm/gfx/tests` instrumented (`pgo.py` `TRAIN`: `t_chain_cut` in other shapes than its default, `t_replay_fast`, `t_nvn` and others) and runs them at their defaults. It keeps their counts for the host's own functions (same name and hash, checked against an instrumented host) and writes `dm/pgo/host.profdata`. It takes about 5 minutes. Code those tests never reach (most HLE services, the loader) stays unprofiled and compiles as before. Untrained functions are left out (`--sparse`), so they are not marked cold.
 - **Training from play:** build with `NX18_PGO=gen` (`NX18_PGO=gen python3 scripts/build_ipa_from_nsp.py ...`, or `NX18_PGO=gen make -C dm/host GAME=<id>`). The replay runs slower in that build (about 23% in the A20 audit's synthetic run; Ocarina of Time on an M4 Max: 105.8 M instructions a frame against 80 M, 9.9 ms against 9.2), but it stays playable. A naked function must say `no_profile_instrument_function` (`dm/tools/tests/test_pgo_naked.py` checks): the training build puts its counter increment, through x8 and x9, in front of the function's own assembly, and `hle_offline.c`'s `h_prepo_Send`, which stores through x8, made Ocarina of Time abort at its first scene until 2026-11-30. The counts are written when the app goes to the background, at the graceful exit, at a FATAL and at a normal exit (`dm/host/pgo.c`). On the iPhone they go to `Documents/pgo/host-<pid>.profraw`, which the Files app shows. On the Mac they go to `$TMPDIR/nx18-pgo/dmhost-<pid>.profraw`, or to `LLVM_PROFILE_FILE` when it is set. Then run `python3 dm/tools/pgo.py merge -o dm/pgo/host.profdata <the .profraw files> [dm/pgo/host.profdata]`. It renames iOS names back to the Mac's and leaves out `hle_bigstack.c`. List the old profile among the inputs to add to it rather than replace it; to weigh it, put it after `--` as `--weighted-input=<weight>,dm/pgo/host.profdata` (the 2026-11-30 profile: the synthetic one at weight 10, so its functions stay warm beside play counts about 80 times larger).
-- **Check:** `python3 dm/tools/pgo.py show dm/pgo/host.profdata --host-names <a .profraw of an instrumented host>` gives its size, its functions and their share of the host's functions. Retrain after large changes to `nvn_mtl.m` or `hle_nvn.c`, or when the out-of-date counts grow. Use the same Xcode's `llvm-profdata` (`xcrun`) as the builds: an older toolchain may not read a newer profile.
+- **Staleness check, in the test pass:** `python3 dm/tools/pgo.py check` (run by `dm/tools/tests/test_pgo_profile.py`, a few seconds, no game files) compiles the Mac host's objects front end only, reads each function's name and control-flow hash from the IR as the build sees them, and weighs the profile's functions by their counts. clang ignores a function whose hash changed, so the share of the counts that still match is what the build gets. Over 5% of the counts stale (changed or gone): a warning, printed with the hottest stale functions and files; the pass goes on. Under 20% still matching, or a profile this toolchain's `llvm-profdata` cannot read (every build then silently leaves it out): the test fails. The thresholds are `WARN_STALE` and `FAIL_APPLIED` in `pgo.py`. 2026-12-01, 41 host commits after training: 97.4% of the counts apply (64 functions changed, `nvn_dirty_since_cached` and the pool walk the hottest), so OK.
+- **Retrain in one command:** `python3 scripts/pgo_retrain.py --build <Ocarina of Time's build folder> --save <a save that loads into Kakariko> --work <scratch folder>` runs the training above: the instrumented Mac host, `bench.py` `field-long` and `field-run` (one run each), `pgo.py train`, the merge with the synthetic profile at weight 10. It writes `dm/pgo/host.profdata` and its provenance `dm/pgo/host.provenance.json` (source commit, date, toolchain, routes, weight, sha256), then runs the check. About 15 minutes, all on the Mac (no device step); the build folder and save are only read (the runs see the build through a folder of links in the work folder). `--dry-run` lists the steps; `--out` writes elsewhere for an A/B before replacing the committed one. A play run that starts on a pipeline archive without the prewarm lists' bases compiles them before its first frame (209 s for Ocarina of Time on 2026-12-02, the whole `field-long` route): the script sees a first frame later than 30 s in the run's log, drops that run's counts and runs the route again. The Mac shader library must be of the tree's chain (`--msl`), and `DM_PSO_PREBUILD=tool` on the archive folder beforehand saves the routes their first-draw compiles.
+- **Show:** `python3 dm/tools/pgo.py show dm/pgo/host.profdata --host-names <a .profraw of an instrumented host>` gives its size, its functions and their share of the host's functions. Use the same Xcode's `llvm-profdata` (`xcrun`) as the builds: an older toolchain may not read a newer profile.
 - **The profile since 2026-11-30:** Ocarina of Time played on the Mac (`bench.py` routes `field-long` and `field-run` from the owner's Kakariko save, the title movie and the first scene's load included), merged with the synthetic one at weight 10: 647 KB, 3,540 of the host's 7,587 functions (46.7%, against the synthetic one's 1,970, 26.0%). Alternated `field-run`, 3 runs each, M4 Max, replay thread CPU a frame (`@sub_cpu_ms`) and its instructions (`@sub_instr`): synthetic profile 8.87 ms / 78.3 M, this one 8.43 ms / 74.1 M (-4.9% / -5.4%), no profile 8.95 ms / 79.7 M; process CPU a frame 32.5 to 32.0 ms (-1.5%). Mac build: 1 function out of date (`pgo.c`, which the training build compiles differently), against 23 with the old profile.
+- **Retrained 2026-12-02** (`scripts/pgo_retrain.py`, source d6e33c5e2, chain d3bd483e954f, Xcode 27.3) after the check warned at 94.7% (103 changed functions): 668 KB, 3,660 functions (46.9% of the host's 7,803), 100.0% of the counts apply. Old against new profile on the same source, `field-run`, 7 alternated pairs, M4 Max, medians: replay thread CPU a frame 6.36 to 6.32 ms (-0.6%, within the runs' spread), its instructions 50.35 M to 51.53 M (+2.3%), process CPU a frame 28.9 to 28.5 ms (-1.4%), GPU and fps the same. Time is not worse and the instruction count is a little higher: a retrain keeps the profile matching the source, it is not a speed-up in itself.
 - **Measured (M4 Max, 2026-11-29, synthetic profile, 369 KB, 1,983 of the host's 7,496 functions):** alternated `t_chain_cut` replay at `-O2`, median ms a frame. `12 96 0 40 3`: 0.740 to 0.603 (-18.6%, 10 pairs). `4 300 0 60 1`: 0.629 to 0.571 (-9.1%). Without the encode thread: 0.907 to 0.761 (-16.1%, 6 pairs). The critical path did not move. `nvn_mtl.m` compiles about 4 s slower (about 24 s to 28 s). The host's `__text` is 1.5% larger. On iOS the profile matches what it matches on the Mac: 1,295 of `nvn_mtl.m`'s 1,297 profiled functions and all 581 of `hle_nvn.c`'s (`-Wprofile-instr-missing`). Not yet measured on the iPhone.
 
 ## Prewarm lists
@@ -1531,3 +1548,158 @@ How to credit upstream work in a commit:
 | `80ab353b` | `fb7c1a308` (its translator part), `63a282dc7` | seedds | `BindlessLocalMemory`: a buffer-texture handle spilled to thread-local memory gets its `c[2]` words back; `GlobalToStorage`: an embedded `c[1]` word is never a storage-buffer base; `SampleMask`: a zero-gradient cube compare between `SAM` and `RAM` samples at LOD 0 with its own lane's result (Hogwarts Legacy). `test_dmsh_storage_offset.py` has upstream's embedded-constants test only (its other two are `713ac08eb`'s); translator, lock and header in `a9d2b96e` (chain `2887c0514fa9`) |
 | `7688581f` | `fb7c1a308` (its profile), `600fefedf` | seedds | Hogwarts Legacy's profile (`0100F7E00C70E000`), 60 fps target, with `tables_from split`; upstream's results only, not run on NX 18 |
 | `5322e18c` | `5fc927d5e` (PR #2840) | seedds, with Cagatay Ünlü | 40 fps for Ocarina of Time: its frame-ratio stub divides by the step's unit (state `+0x38`, `FRAME_STEP_120`), the loader takes `DM_FPS_TARGET=40`, and the host counts holds in ticks of 1/120 s (2 / 3 / 4 = 60 / 40 / 30) with a 120 Hz display link and 3-tick holds at 40, on a screen at a multiple of 120 Hz. NX 18: its own frame step rules converted too (a lockstep test shows 60 and 30 unchanged), no Frame rate value but heat-ladder.md D12's way (`fps_40`, the heat ladder's 40 fps rung, `DM_FPS_40` with Auto scaling off), and two truncating readers of the ratio carry their fraction (`main+0xa68300`, `main+0x3293410`). Upstream's Mac and A20 Pro numbers; not yet run on NX 18 or the owner's iPhone |
+| `dadf3480` | `05eab4bb9` | seedds | `t_save_sync` removes its fixtures without a shell |
+| `49cb03fc` | `bc832068e` | seedds | Decoded movie MediaData names its MIME type |
+| `5490b680` | `cbb5993d5` | seedds | Halley's movie player gets the SDK's AAC buffer capacity |
+| `5af55462` | `488087529` | seedds, with Alex Bolocan | H.264 output ordered by picture order count and decoded picture buffer occupancy |
+| `c3552926` | `f0af6c80b` | seedds | H.264 adaptive reference marking (MMCO), POC order kept under zero timestamps |
+| `fb01cce7` | `7744f7429` | seedds, with razzamatazm | SDK lookups search `subsdk<N>` when there is no `sdk` module |
+| `132e79ca` | `6802c2935` | seedds, with CatPawPrint and Eliran Zach | The software keyboard's work-buffer offset decoded from the SDK, failing closed |
+| `a2d103ea` | `8f33ecac5` | seedds | Every live descriptor pool has its own range; ranges of finalized pools are reused (NX 18's form) |
+| `950c5e3f` | `20498f7a6` | seedds | Indirect conversion caches dropped at a barrier after shader writes |
+| `afe31fa6` | `e1b77dda7` | seedds, with Cheerland | A large target's render area sized to the pass's scissor union (NX 18's own scan) |
+| `20d08aa6` | `1dae211a9` | seedds | `AudioOutputUnitStop` on a worker, off `g_aos_lock` (NX 18's adaptation, its own commit) |
+| `99afbdfa` | `c01f2964e` | seedds, with enjoyerofslop | Frostpunk: sampler-table texture reads in reflection (chain `9d27aede9515`), the Liquid Engine reader, the profile |
+| `5aa3b913` | `457630720` | seedds | RomFS header scans read unbuffered |
+| `97a57b44` | `4bc156259` | seedds, with pezzotti79 | `bench.py` leaves out runs whose host exited early |
+| `a56f7ccb` | `ed044282c` | seedds | `bench.py` locks its output folder and clears stale run files |
+| `a3da1610` | `fa180acb0` | seedds | A rewrite is reused or published only with every module output |
+| `723878df` | `0e7824173` | seedds | Cached DLC extraction retired when the source DLC is removed |
+| `4c739338` | `2649ebf8a` | seedds | RomFS format stamp by full file identity, written whole |
+| `552c5fe7` | `1b51e53aa` | seedds, with Stephen Schloesser | Profile for other players, upstream's results only, not run on NX 18: games/01002620102C6000: add BioShock 2 Remastered profile (PR #3261) |
+| `9e2173cf` | `2001c1bff` | seedds, with Alex Bolocan | Profile for other players, upstream's results only, not run on NX 18: games/010081A00EE62000: add Boomerang Fu profile (PR #2154) |
+| `9b27575e` | `3986b54d3` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Sega Mega Drive Classics 1.0.2 |
+| `a675e510` | `3facc519d` | seedds | Profile for other players, upstream's results only, not run on NX 18: games/0100005027A18000: add Graveyard Keeper 2 1.0.5 profile |
+| `fe1d5e8d` | `424b8f5bc` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Romancing SaGa 2: Revenge of the Seven 1.1.0 |
+| `75658d89` | `974182909` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: default Romancing SaGa 2 to 60 fps |
+| `a3a1e459` | `4f0693fdd` | seedds, with Lennart Kotzur | Profile for other players, upstream's results only, not run on NX 18: games/01000B20117B8000: add Re:ZERO - The Prophecy of the Throne 1.0.0 profile (#1687) |
+| `68c12325` | `5e388b57f` | seedds, with AlphaGolalala | Profile for other players, upstream's results only, not run on NX 18: game: port STORY OF SEASONS: Grand Bazaar |
+| `da3bf4ec` | `5a81a1031` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: STORY OF SEASONS: Grand Bazaar targets 60 fps |
+| `e9566d6e` | `60ef50c36` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Game Boy – Nintendo Classics 3.1.0 |
+| `db6e72ee` | `710d1da1f` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Game Boy Advance – Nintendo Classics 3.2.0 |
+| `730aa9b2` | `649c6d765` | seedds, with Amost | Profile for other players, upstream's results only, not run on NX 18: games/0100CF5010FEC000: add Bayonetta Origins profile (PR #2338) |
+| `00a12b15` | `8a40b9685` | seedds | Tomodachi Life: 60 fps with host pacing |
+| `02dc64b6` | `a9fef4553` | seedds, with jasonkimball82 | Profile for other players, upstream's results only, not run on NX 18: game: port DRAGON BALL FighterZ |
+| `fb993044` | `ab52234f6` | seedds, with KingProNoob2 | Profile for other players, upstream's results only, not run on NX 18: games/010023301E41C000: add Fate/stay night REMASTERED profile (PR #3161) |
+| `73dac3c6` | `dbe98b76b` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Graveyard Keeper 1.0.0.4633 |
+| `6935d940` | `f0b49e693` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port NEEDY STREAMER OVERLOAD 1.4.0 |
+| `d1095b84` | `a56b77d96` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: bring up Pokémon: Let’s Go, Pikachu! 1.0.2 |
+| `976d0310` | `92ad99960` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: Pokémon: Let's Go, Eevee! runs on the shared host |
+| `1ae4b62b` | `2b5b41f82` | seedds, with Eriksrevenge1 | Profile for other players, upstream's results only, not run on NX 18: games/0400FF500E34A001: add Xenoblade Chronicles: Definitive Edition Switch 2 profile (... |
+| `50e9b471` | `e32e556ce` | seedds | `tbdr_budget.py` without a generated shader map |
+| `afee1310` | `7128b4d1a` | seedds, with Alex Bolocan | The node-area cut matches the Switch 1 SDK 21.4 constructor |
+| `ea1d9b81` | `499ae2e3b` | seedds | `svcGetInfo` fails for an invalid info type and keeps x1 |
+| `a0a95d52` | `2daf825bc` | seedds, with Atomsk | The device location name is the host's IANA zone |
+| `4a1d0ff8` | `5ddd359fe` | seedds | Ten input buffers for a CPU-mode AVC decoder; Shantae: Risky's Revenge profile |
+| `fea27d41` | `6499442b4` | seedds | `nn::hidbus::GetBusHandle` answers no bus; NES – Nintendo Classics profile |
+| `5424895e` | `3e0d89dfa` | seedds, with Leandro Piccione | Lint ratchets compare against `HEAD^1` in pull requests |
+| `f4ac3ab7` | `82d07955d` | seedds, with zvyaga12 | The crash handler's stack dump read through `vm_read_overwrite` |
+| `60bb6e41` | `2a8ad3469` | seedds, with Ghostpi1 | Host/fs: cap repeated read-only mount write logs |
+| `a1977097` | `4448a49e1` | seedds, with Fred Chu | Rewriter/totk: locate 1.4.x frame-step sites structurally |
+| `ca773ea8` | `bde2e1a5c` | seedds, with Luigi | Gfx/nvn: typed zero textures and tex_fit_view for handle arrays (PR #2311) |
+| `7fec896d` | `236f12c83` … `fff9406c2` (12 seed imports) | seedds | Games: upstream's seed imports of the final check, for 17 of the owner's games |
+| `15e27051` | `236f12c83` … `fff9406c2` (12 seed imports) | seedds | Game: other players' games' prewarm seed rows of the final check, 46 lists |
+| `fe933367` | `efb6a1ada` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: add SEGA Genesis – Nintendo Switch Online |
+| `990243d2` | `a41e3d56e` | seedds | Profile for other players, upstream's results only, not run on NX 18: games/witcher3: record full macOS and iOS builds; reverted the same day (284df7f1): the profile waits for the REDengine cut |
+| `be18a963` | `bb18e3473` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Ace Combat 7 cartridge release |
+| `a9452546` | `29a6e9e07` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Sonic Frontiers 1.4.1 |
+| `afccec70` | `99fb309ce` | seedds | Profile for other players, upstream's results only, not run on NX 18: games/phoenix-wright: port Ace Attorney Trilogy 1.1.0 |
+| `10935274` | `c9e2b11e4` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Pokémon Friends 1.1.5 |
+| `97502916` | `2bd902bfa` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: LEGO MARVEL Super Heroes 1.0.1 port |
+| `4c4179a5` | `3561022cc` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: LEGO MARVEL Super Heroes at 60 fps |
+| `489a0d30` | `5ee3f6d36` | seedds | Profile for other players, upstream's results only, not run on NX 18: games: port Opus Magnum: Complete Edition |
+| `44115dc0` | `46cb1d3ae` | seedds | Profile for other players, upstream's results only, not run on NX 18: games: port CAPCOM BEAT 'EM UP BUNDLE |
+| `29325b9b` | `c4d9f4cb8` | seedds | Profile for other players, upstream's results only, not run on NX 18: games: port Cadence of Hyrule |
+| `39d7e435` | `1ca449bc9` | seedds | Profile for other players, upstream's results only, not run on NX 18: games: port CAPCOM FIGHTING COLLECTION |
+| `eade1524` | `7a2fe5508` | seedds | Profile for other players, upstream's results only, not run on NX 18: games: port Capcom Arcade 2nd Stadium |
+| `b0a76b04` | `38f913d44` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: Capcom Arcade Stadium port |
+| `65b5b762` | `df39b4b85` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Curious Expedition |
+| `dd172a89` | `63ee2b6b7` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Curious Expedition 2 |
+| `4917f7cd` | `8f776047f` | seedds, with Anderson Souza | Profile for other players, upstream's results only, not run on NX 18: game: port SUPER BOMBERMAN R 2 |
+| `50ed7139` | `e35b3cf2e` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Pokémon FireRed Version |
+| `a36c7280` | `a8950fca0` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port SHINOBI: Art of Vengeance 1.21 |
+| `33cc8c9f` | `f9488bfb8` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Pokémon LeafGreen Version |
+| `9eb126c1` | `21d49e2df` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Shovel Knight Dig 2.0.3 |
+| `72d112a3` | `2c9db2507` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port PARANORMASIGHT: The Seven Mysteries of Honjo |
+| `dcc0cdaa` | `bf4c02612` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Shovel Knight: Treasure Trove 4.2 |
+| `2433daa7` | `d7cb86367` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in PARANORMASIGHT: The Seven Mysteries of Honjo |
+| `b48a78f1` | `ceeb11de4` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Super Mario Bros. 35 for offline practice |
+| `22a4d023` | `7d6b20c2a` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Avatar Legends: The Fighting Game 1.0.5 |
+| `55e4a9e1` | `fcfb33034` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Grand Theft Auto III 1.0.8 |
+| `6404900d` | `5727e09bc` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Grand Theft Auto III |
+| `b05baf64` | `beb6fa387` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Tetris Effect: Connected 1.0.0 |
+| `abbea57d` | `3d2cc32c1` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Tetris Forever 1.0.7 |
+| `b4691016` | `036491622` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Grand Theft Auto San Andreas 1.0.8 |
+| `4396c74d` | `de4b832c3` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Ticket to Ride 1.10.0 |
+| `e458c97a` | `584b15391` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Grand Theft Auto San Andreas |
+| `0190c984` | `10ad9df3b` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: The Sokoban 1.0.0 boots and plays |
+| `64647a16` | `f82adf92f` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port The World Ends with You -Final Remix- |
+| `faceb644` | `af1e51593` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Grand Theft Auto Vice City 1.0.8 |
+| `f4927900` | `0d0f4b12c` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Rune Factory 3 Special 1.0.4 |
+| `822e92af` | `80ed47109` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Grand Theft Auto Vice City |
+| `1ee52b0c` | `f669c82a8` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port GRIME II 1.3.19000 |
+| `6b2a5b52` | `ffd304ee3` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Core Keeper 1.3.0.5 |
+| `e7a952fd` | `2b67b3819` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port GRIME 1.3.9 |
+| `ba7165a2` | `580b17518` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Core Keeper |
+| `535857d0` | `bbf8e4353` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Rune Factory: Guardians of Azuma 1.1.4 |
+| `528fb2ca` | `ef9ca1e7e` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in GRIME |
+| `db4c972c` | `aeb71e146` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Rune Factory: Guardians of Azuma |
+| `6b90b4fa` | `26e7a282e` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Subnautica |
+| `412cb856` | `13f6e12e8` | seedds, with dationguyen | Profile for other players, upstream's results only, not run on NX 18: game: port Sonic Racing: CrossWorlds 1.41 |
+| `9209a69a` | `5ea094954` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Subnautica: Below Zero |
+| `b2ceae1c` | `bce6c4cc7` | seedds | Profile for other players, upstream's results only, not run on NX 18: game/sonic-racing: select native 60 fps for one-player races |
+| `09e82ff1` | `5b6180e05` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: add Uncharted Waters IV HD profile |
+| `326629f9` | `dcecd27d6` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Wingspan 1.7.723 |
+| `15c9769d` | `5d7afcaf2` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Green Hell 1.0 |
+| `9d1fa5af` | `2faee5917` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: target 60 fps in Green Hell |
+| `e921f3fc` | `1d0d6c29d` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: run Uncharted Waters IV HD at 60 fps; reverted the same day (b5971845); ported again on 12-02 with MATCH_STUBS |
+| `83d2fc27` | `1947b1f1b` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: What Remains of Edith Finch targets 60 fps; reverted the same day (53a37b95): its packer is not in NX 18 |
+| `fe869415` | `d83d77fda` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port WITCH ON THE HOLY NIGHT 1.0.3 |
+| `4e305715` | `db0c6fec1` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Kirby and the Forgotten Land Switch 2 Edition |
+| `b5113c75` | `41f9c100b` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Monument Valley 1.0.643 |
+| `d5991877` | `946d1d0a2` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Monument Valley 2 1.0.385 |
+| `fe35e7bb` | `6e0c4e43e` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Monument Valley 3 1.5.20461 |
+| `b03da0e8` | `600196d14` | seedds | Profile for other players, upstream's results only, not run on NX 18: game/starlink: default to 60 fps with display pacing; reverted the same day (64c4269b): its packer is not in NX 18 |
+| `e195650c` | `90e43476e` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Voice of Cards: The Beasts of Burden 1.0.1 |
+| `3637e3b0` | `bb18e3473` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: port Ace Combat 7 cartridge release |
+| `cc41676e` | `4ad8e52dd` | seedds, with اسامه وردان زكيه | Ios/pack_ipa: close the old IPA before replacing it, skip the index without APFS |
+| `4d0bbb83` | `4f4e737c4` | seedds | Rewriter: preserve Unreal allocator constructor stores |
+| `fcc7aa71` | `e227582a5` | seedds, with Kayyluhh | The Mac GPU clock keeper: the clock lifted when a lowered clock holds 30 fps (PR #3586; the 12-01 port's commit names only seedds, Kayyluhh is its upstream co-author) |
+| `74aeee39` | `953d15f4c`, `e26d42aec` | seedds, with bymaxmarc and Stephen Schloesser | Host/fs: this game's own save data mounts read-only; ApplicationId 0 is the calling application |
+| `fd5fb02d` | `f0eea7793` | seedds, with Ultra9k | Host/mac: opt-in DM_PAD_BACKGROUND keeps controllers active out of focus |
+| `f846124d` | `2caac44f4` | seedds | Host/fps: recognize Unity NVN vblank timing; Graveyard Keeper 2 targets 60 fps |
+| `bb239de4` | `5dfc86ae8`, `41cf6091f` | seedds | Apollo Justice: Ace Attorney Trilogy profile (not run on NX 18); RE Engine's `MaxFps` found for its 60 fps target |
+| `9d88f79b` | `3d1058655` | seedds, with MasaGratoR | Rewriter: the native 60 fps target in Sonic Frontiers, by Hedgehog Engine 2's frame clock |
+| `a92caf84` | `c317d8ab8` | seedds | Host/fps: pace GRIME II at a 60 fps target |
+| `2ec2b8a9` | `aa6431a46` | seedds | Frostpunk targets 60 fps by Liquid Engine's render period (NX 18's page layout; not run on NX 18) |
+| `0173c3f9` | `cfdae4aa4` | seedds, with Lucas Azzola | Host/input: GameController player lights on Mac and iOS |
+| `136f2444` | `e953b5b82` | seedds, with LNP | Host/haptics: preserve Joy-Con actuator routing |
+| `ba9cad8f` | `b396df3a9` | seedds, with DarkDelacroix-hash | The Joy-Con handshake and a per-actuator rumble report shared (the Joy-Con part of PR #989 only) |
+| `7a3f3b53` | `36c092856` | seedds, with Victor Lourenço | Host/haptics: Switch Pro Controllers rumble through their HD rumble report |
+| `ee08dd1b` | `3e8f1ce57` | seedds, with Jiatong He | Host/haptics: 8BitDo Ultimate 2 Wireless rumbles through HID report 0x05 |
+| `97c3227b` | `c93492cbb` | seedds, with darodrig | Host/haptics: Stadia controllers rumble through the shared dual-ERM HID report 0x05 |
+| `d3e9af8f` | `600547ee5` | seedds, with WizardOfCodez | Host/haptics: Amazon Luna controllers rumble through erm_hid, written off the rumble queue |
+| `959182fe` | `de9585970` | seedds, with dationguyen | Host/switch2: the console command channel as fallback for Joy-Con 2 replacements |
+| `625e2400` | `35346bb52` | seedds, with fly2xj | Host/switch2: low-latency BLE interval, clock and rest rate follow it |
+| `1c605bf2` | `7c5ad2c4b` | seedds, with AlphaGolalala | A backed sparse mip chain keeps its backed range (the sparse half of the commit) |
+| `e654729c` | `99f66edee` | seedds, with Eliran Zach | Host/threads: lock words whose owner names no thread answered as Horizon does |
+| `a79575b8` | `ac06047e6` | seedds | Host/thread: the thread handle at ThreadLocalRegion+0x110 |
+| `1412afec` | `5c8e97bee` | seedds, with Roan de Graaf | Host/nfc: scan an amiibo dump onto the host's virtual NFC reader |
+| `c5968695` | `50b9b6615` | seedds, with Turtle | Ocarina of Time 1.0.0 (v0): a second frame-step implementation with its dynamic-resolution functions (PR #3319); the owner's v131072 main rewrites byte-identical |
+| `cf8dbbac` | `36ae90d7e` | seedds, with Riski Aditiawarman | Tools/ue_cvar: find UTF-8 Unreal console-variable names |
+| `f626b3d8` | `46a837120` | seedds | 17 of upstream's 21 Unity profiles move from a reduced `app_pool` to `stdalloc_cap`; three are not in NX 18, Super Mario RPG waits for the owner |
+| `84cf9e76` | `aa9e0ff71` | seedds | `MATCH_STUBS`: stubs placed by their function without a state page (the profile-level part) |
+| `b290958e` | `1d0d6c29d` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: run Uncharted Waters IV HD at 60 fps |
+| `cd533ba0` | `8c31ce97e` | seedds | Clubhouse Games: 51 Worldwide Classics profile (not run on NX 18); Maxwell jump tables bounded by a register recovered in the translator's decoder (chain `d3bd483e954f`) |
+| `757b5505` | `b9f48bd3c` | seedds | Games: upstream's seed import of 12-02 for five of the owner's games |
+| `8109a85a` | `b9f48bd3c` | seedds | Game: other players' games' prewarm seed rows of 12-02, 7 lists |
+| `d39a072f` | `50666f86c` | seedds | Profile for other players, upstream's results only, not run on NX 18: games/manual-samuel: register the base Switch build |
+| `cbf31104` | `3dbc8295c` | seedds | Let's Go, Pikachu! targets 60 fps; a function rule's `check` hook in the matcher (not run on NX 18) |
+| `67fc0ede` | `38088bd2c` | seedds | Profile for other players, upstream's results only, not run on NX 18: game: Pokémon: Let's Go, Eevee! targets 60 fps |
+| `47813314` | `7d38c8e0a` (PR #3218) | seedds, with Gabriel Tran | Alias-only cuts: `ALIAS_CUTS` / `alias_only` in the rewriter, `ALIAS_CUT` rows in `fixups.tsv`, the Mac loader restores them under a 64 GB alias region; Xenoblade Chronicles 3's six allocator cuts marked (its main rewritten before and after: only the six rows differ; not run) |
+| `418525d0` | `074190010` | seedds | `gen_embed.py` reads `fixups.tsv` rows with several fields (the `ALIAS_CUT` rows) |
+| `1a718823` | `3142c2ac7` | seedds, with Samuel Azcona | REDengine 3's 48 GiB address reservation cut for an iPhone's alias region (alias-only engine rules); profile for other players, upstream's results only, not run on NX 18: The Witcher 3: Wild Hunt (US). Not buildable until `shader_split.py` has the REDengine 3 reader |
+| `b55ccd23` | `a41e3d56e` | seedds | Profile for other players, upstream's results only, not run on NX 18: games/witcher3: record full macOS and iOS builds |
+| `8340413c` | `cb58c93e5` | seedds, with Denis Golovachev | `regress.py` counts a route's seconds from the first presented frame, startup bounded on its own; smoke baselines are version 3 and recorded again |
+| `f64ae03e` | `5df3dbe88` (PR #2943), with the maps of `c075ab26d`, `54e57a7c8` and `db970cc09` | seedds, with gino8080, Aleksei Iatsiuk, kleo-silva and rmsa5 | A BAHS entry counts only in a slot of the archive's binary record array: descriptor-shaped payload gives no shader. Held at the 12-02 sync, on since the owner's files showed all six rows false; the maps of Donkey Kong Bananza, Mario Kart World, Ocarina of Time and Splatoon Raiders refreshed |
+| `50225c51` | `1a54371cf` (its cover reading) | seedds, with anotherchy and Corvux | The single-stage cover reads an NVN2 pixel shader's input map at its SPH, the code area's start (`pixel_input_cover`); Pokémon Pokopia's and Star Fox's pair tables split again |

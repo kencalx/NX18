@@ -80,16 +80,27 @@ enum { SS_MOVE_FAIL = -1, SS_MOVE_DONE = 0, SS_MOVE_SAME = 1, SS_MOVE_ASK = 2 };
 int save_sync_move(const char *save, const char *from, const char *to, const char *title, ss_move how, int wait_ms, char *out, size_t n);
 
 // ---- the host ----
+// One process at a time on a save (upstream 26d1d9fd4): a nonblocking flock on <save>.lock, a file beside the save that stays there (opened O_CLOEXEC | O_NOFOLLOW).
+// The account save, the device save (<save>_device) and both size records share it. Taken before the start's recovery of a pull, the staging cleanup, the transactional
+// mount (.work / .new), a size record's write and the Mac launcher's send after the host, so a second host on the same DM_SAVE (or the launcher's send while a host runs)
+// cannot clear another process's live folders. The system lets it go when the process ends (a crash or a kill too) and at an execve (oe::ExecuteProgram).
+// In one process it is taken once per lock file (the same file under another spelling too) and kept to the end; a fork's child does not keep the parent's.
+// SS_LOCK_OK (0): this process holds it; SS_LOCK_BUSY (1): another process does; SS_LOCK_ERR (-1): it could not be opened or locked (errno set)
+enum { SS_LOCK_ERR = -1, SS_LOCK_OK = 0, SS_LOCK_BUSY = 1 };
+int save_store_acquire(const char *save);                          // held to the end of the process
+int save_store_acquire_temp(const char *save, uint64_t *token);    // held until save_store_release(*token); a lock this process holds already stays held after it
+void save_store_release(uint64_t token);                           // 0: nothing
 const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
-// The game's first save mount (hle_fs.c): puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says), then
-// brings the cloud's save in when it is the one to keep, and starts the sender. 0: the save may be mounted (whether or not the cloud's came in); -1: it may not, as this
-// device's save could not be put back whole (the log says where it is; the next start tries again). A second mount gets the first's answer
+// The game's first save mount (hle_fs.c): takes the save's lock (save_store_acquire), puts back this device's save from a pull of the cloud's that did not finish (<save>.pull,
+// whatever DM_SAVE_SYNC says), then brings the cloud's save in when it is the one to keep, and starts the sender. 0: the save may be mounted (whether or not the cloud's came
+// in); SS_LOCK_BUSY: another process has the save, nothing was done and the next call tries again; -1: it may not, as this device's save could not be put back whole (the log
+// says where it is; the next start tries again), or its lock could not be taken. A second mount gets the first's answer
 int save_sync_mount(const char *save, const char *title);
 void save_sync_committed(void);           // a Commit went through (hle_fs.c, under its locks: it only wakes the sender)
 // In play the sender waits QUIET_MS after the last Commit and GAP_MS (3 minutes) after its last send (save_sync.c); these send at once, past both:
 void save_sync_soon(const char *why);     // without waiting (the in-game menu opening, the game leaving focus or going to the background, the graceful exit): why is a static string for the log
 int save_sync_flush(int timeout_ms);      // and waits (the iPhone app going to the background, the graceful exit): 1 = in step with the cloud, 0 = not (yet)
-int save_sync_after_exit(const char *save, const char *title);   // the Mac launcher once the host has exited (a crash included): 1 = in step, 0 = not
+int save_sync_after_exit(const char *save, const char *title);   // the Mac launcher once the host has exited (a crash included): 1 = in step, 0 = not (also: another process has the save)
 
 // ---- what the platform provides (weak defaults in save_sync.c: plain file copies, which the Mac's iCloud Drive takes) ----
 // Copies the cloud's file to a local one; the iPhone app goes through NSFileCoordinator, which downloads a file iCloud has only listed (SaveSync.m).
@@ -97,5 +108,10 @@ int save_sync_after_exit(const char *save, const char *title);   // the Mac laun
 int front_save_sync_fetch(const char *cloud, const char *local);
 // Puts a local file at the cloud path, replacing the file there as a whole. 1 = done
 int front_save_sync_store(const char *local, const char *cloud);
-// Clones the committed save folder `dir` to `to` while no Commit can swap it (hle_fs.c takes its lock; the default, with no host running, does not need one). 0 on success
-int dm_fs_clone_committed(const char *dir, const char *to);
+// One snapshot of the committed save for the sender (upstream faa911ca6): both folders (<save>, <save>_device) and both size records (<save>.size, <save>_device.size)
+// cloned into <snap>, <snap>_device, <snap>.size and <snap>_device.size while no Commit or ExtendSaveData can change any of them. hle_fs.c takes its path and mount locks
+// once, in their usual order, around ss_snapshot_committed_unlocked, and lets them go before it removes a snapshot that failed part way; the default (no host running: the
+// Mac launcher's send after the host) needs no lock. 0 on success; -1 with errno set and nothing of the snapshot left
+int dm_fs_snapshot_committed(const char *save, const char *snap);
+int ss_snapshot_committed_unlocked(const char *save, const char *snap);   // the checks and clones alone: the caller holds any locks. 0, or -1 with errno set (parts may be left)
+void ss_discard_snapshot(const char *snap);                                // removes what a snapshot left, errno kept

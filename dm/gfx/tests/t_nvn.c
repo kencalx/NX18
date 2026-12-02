@@ -297,6 +297,35 @@ static void pool_access(void) {
     P(nvnBufferFinalize)(&buf); P(nvnMemoryPoolFinalize)(&virtual_pool); P(nvnMemoryPoolFinalize)(&physical); munmap(mem,size);
 }
 
+// A sparse pool's texture read through its page table (hle_nvn.c nvn_sparse_copy): physical pages that follow one another are copied as one run (dm_copy_big), a jump in the
+// physical pool starts another, an unmapped page reads 0 and counts as missed; a start and an end inside pages
+static void sparse_gather(void) {
+    const size_t psize = 1u << 20, vsize = 1u << 20;
+    uint8_t *mem = mmap(NULL, psize, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0); if (mem == MAP_FAILED) abort();
+    for (size_t i = 0; i < psize; i++) mem[i] = (uint8_t)(i * 7 + (i >> 12));
+    NVNmemoryPoolBuilder pb = {0}; P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev); P(nvnMemoryPoolBuilderSetDefaults)(&pb);
+    NVNmemoryPool physical = {0}, vp = {0};
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_PHYSICAL|NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS); P(nvnMemoryPoolBuilderSetStorage)(&pb, mem, psize);
+    EXPECT("sparse gather: physical pool", 1, P(nvnMemoryPoolInitialize)(&physical, &pb));
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_VIRTUAL|NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED); P(nvnMemoryPoolBuilderSetStorage)(&pb, NULL, vsize);
+    EXPECT("sparse gather: virtual pool", 1, P(nvnMemoryPoolInitialize)(&vp, &pb));
+    // virtual 0-192 KB <- physical 64-256 KB (one run), 192-320 KB <- 512-640 KB (a jump), 320-384 KB unmapped, 384-448 KB <- 0-64 KB
+    map_req m[3] = {{&physical, 0x10000, 0, 0x30000, 0, 0}, {&physical, 0x80000, 0x30000, 0x20000, 0, 0}, {&physical, 0, 0x60000, 0x10000, 0, 0}};
+    EXPECT("sparse gather: mapped", 1, P(nvnMemoryPoolMapVirtual)(&vp, 3, (const NVNmappingRequest *)m));
+    EXPECT("sparse gather: a page table", 1, nvn_sparse_pool(&vp));
+    uint64_t base = (uint64_t)P(nvnMemoryPoolGetBufferAddress)(&vp), a = base + 0x123, n = 0x70000 - 0x123 - 5;
+    uint8_t *want = malloc(n), *got = malloc(n);
+    for (uint64_t i = 0; i < n; i++) { uint64_t v = 0x123 + i; want[i] = v < 0x30000 ? mem[0x10000 + v] : v < 0x50000 ? mem[0x80000 + v - 0x30000] : v < 0x60000 ? 0 : mem[v - 0x60000]; }
+    for (int pass = 0; pass < 2; pass++) {   // streamed where the CPU can, then memcpy only
+        dm_copy_big_force(pass ? 0 : 1); memset(got, 0xEE, n); char line[512]; dm_copy_big_text(line, sizeof line);
+        EXPECT("sparse gather: missed bytes = the unmapped page", 0x10000, nvn_sparse_copy(&vp, got, a, n));
+        EXPECT("sparse gather: bytes", 0, memcmp(got, want, n));
+        EXPECT("sparse gather: two runs of 64 KB or more through dm_copy_big", 1, dm_copy_big_text(line, sizeof line) && strstr(line, "sparse gathers 2, ") != NULL);
+    }
+    dm_copy_big_force(-1);
+    free(want); free(got); P(nvnMemoryPoolFinalize)(&vp); P(nvnMemoryPoolFinalize)(&physical); munmap(mem, psize);
+}
+
 // cap_rec_fields walks with a spy (DM_NVN_NQ_BULK's plain op check): whether the walk named an object the queue snapshots
 static int g_spy_obj;
 static int spy_addr(void *ctx, uint64_t *f, uint64_t len, int w) { (void)ctx; (void)f; (void)len; (void)w; return 1; }
@@ -539,7 +568,7 @@ int main(void) {
     P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x68, &v); EXPECT("X1 item 0x68 (16383, the driver's last)", 16383, v);
     P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x62, &v); EXPECT("X1 item 0x62 (32: the driver's table, the device's value read at init)", 32, v);
     v = -1; P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x69, &v); EXPECT("X1 items past 0x68 answer 0", 0, v);
-    native_defaults(); builder_queries(); pool_access();
+    native_defaults(); builder_queries(); pool_access(); sparse_gather();
     // The Switch 2 table (NVN2's own constants: the newest seen, SDK 21.4.4's, as an older sdk's own switch answers its older versions through dm_sdk_nvn2_item): its GPU code range and Ampere's limits, the host's 16 vertex slots, and the run-time items
     EXPECT("NVN2: API 231.39", 231 * 100 + 39, g_devinfo2[0] * 100 + g_devinfo2[1]);
     EXPECT("NVN2: GPU code 201.0 to 201.20", 1, g_devinfo2[0x2E] == 201 && g_devinfo2[0x30] == 20 && g_devinfo2[0x2F] == 201 && g_devinfo2[0x31] == 0);
@@ -1976,6 +2005,26 @@ int main(void) {
         EXPECT("ordinary packaged pitch remains unpadded",0x102000,P(nvnTextureBuilderGetStorageSize)(&b));
         P(nvnTextureBuilderSetPackagedTextureLayout)(&b,NULL);
         EXPECT("clearing packaged layout clears width too",0,((tex_builder_t*)&b)->d.pkg_layout);
+    }
+
+    // A fully backed mip chain in a non-virtual pool needs no storage for the sparse tile padding after its last mip.
+    {
+        static uint8_t storage[2 * 65536] __attribute__((aligned(16384)));
+        NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
+        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, 16384);
+        P(nvnMemoryPoolInitialize)(&pool, &pb);
+        NVNtextureBuilder b; NVNtexture texture;
+        P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
+        P(nvnTextureBuilderSetSize2D)(&b, 16, 8); P(nvnTextureBuilderSetLevels)(&b, 2);
+        P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8); P(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_SPARSE);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 0); P(nvnTextureInitialize)(&texture, &b);
+        const tex_t *t = (const tex_t *)&texture;
+        EXPECT("sparse builder retains its allocation size", 65536, P(nvnTextureBuilderGetStorageSize)(&b));
+        EXPECT("backed sparse mip chain uses two GOBs", 1024, t->L.size);
+        EXPECT("backed sparse mip chain retains its second mip offset", 512, nvn_tex_level_offset(&t->d, 1));
+        EXPECT("backed sparse mip chain retains its flag", NVN_TEXTURE_FLAGS_SPARSE, P(nvnTextureGetFlags)(&texture));
+        EXPECT("backed sparse mip chain is tracked", 1, nvn_dirty_tracked(t->mem, t->L.size));
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
     }
 
     // 6c. Write-protected dirty pages: after a packaged texture is uploaded its pool pages are read-only; game write → page fault → mark dirty → re-upload on next use; a direct host read() write needs prepare first

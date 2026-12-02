@@ -359,6 +359,7 @@ class Repro(unittest.TestCase):
                     subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(air), '-o', str(lib)], check=True)
                     target = lib
                 r = subprocess.run([str(run), str(target)], capture_output=True, text=True, timeout=60)
+                if r.returncode == 2 and 'no Metal 4 device' in r.stdout: self.skipTest(r.stdout.strip())   # t_mtl4.h's exit on a Mac without one
                 self.assertEqual(r.returncode, 0, r.stderr)
                 res[name] = {l.split(': bad ')[0]: int(l.split(': bad ')[1].split()[0]) for l in r.stdout.splitlines()}
                 self.assertEqual(len(res[name]), 9, r.stdout)

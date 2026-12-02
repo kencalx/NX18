@@ -28,9 +28,11 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.text.split('\n') if ln and not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 15697, 'R': 7217, 'C': 31, 'M': 0, 'rows': 22945})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 22945)
-        self.assertEqual(pso_seed.counts(keep[22395:]), {'S': 0, 'R': 548, 'C': 2, 'M': 0, 'rows': 550})   # upstream's 68e2c10c3, 9e2d31c2a and 9e689c5ba rows this list lacked, last
+        self.assertEqual(pso_seed.counts(keep), {'S': 15697, 'R': 8553, 'C': 31, 'M': 0, 'rows': 24281})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 24281)
+        self.assertEqual(pso_seed.counts(keep[22395:22945]), {'S': 0, 'R': 548, 'C': 2, 'M': 0, 'rows': 550})
+        self.assertEqual(pso_seed.counts(keep[23055:]), {'S': 0, 'R': 1226, 'C': 0, 'M': 0, 'rows': 1226})   # upstream's seed imports of the 2026-12-01 (final) check, last
+        self.assertEqual(pso_seed.counts(keep[22945:23055]), {'S': 0, 'R': 110, 'C': 0, 'M': 0, 'rows': 110})   # upstream's seed imports of the 2026-11-30 (fifth) check   # upstream's 68e2c10c3, 9e2d31c2a and 9e689c5ba rows this list lacked, last
         self.assertEqual(pso_seed.counts(keep[17392:22313]), {'S': 0, 'R': 4906, 'C': 15, 'M': 0, 'rows': 4921})   # upstream's rows this list lacked at 53b6e312f
         self.assertEqual(pso_seed.counts(keep[22313:22395]), {'S': 0, 'R': 82, 'C': 0, 'M': 0, 'rows': 82})   # upstream's cab873fa6 and 2c3702e91 rows it lacked
         self.assertEqual(pso_seed.counts(keep[:17358]), {'S': 15694, 'R': 1650, 'C': 14, 'M': 0, 'rows': 17358})   # the rows before 2026-11-17's

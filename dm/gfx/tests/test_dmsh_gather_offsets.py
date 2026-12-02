@@ -3,7 +3,6 @@ in plain and array forms, or one gather when the offsets form a 2x2 square (gath
 runs, and a square's one gather matches its four gathers bit for bit at positions inside, between and outside the texels, clamped and repeating."""
 import ast
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys

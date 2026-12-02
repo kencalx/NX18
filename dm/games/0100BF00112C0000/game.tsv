@@ -25,8 +25,9 @@ shader_versions	v131072
 # ---- Frame rate ----
 # 30 fps on the Switch (present interval 2, 30 Hz game timing). patches.py (upstream NXNative 8d44bd6ac) gives GFD a startup rate of 60 and takes the game's 60 Hz timing branch
 # when the target at start is 60, else keeps the stock code: the launcher's Frame rate, Battery Saver 30. At 60 the game fixes its step at 1 vsync (state +0x24), so no host cap
-# holds its frames longer (its steps are fixed: a hold would play it slowly). Not yet run in NX 18: upstream's Mac runs only (README, Frame rate)
-fps_target	60
+# holds its frames longer (its steps are fixed: a hold would play it slowly). Default 30 since 2026-12-02: on the owner's iPhone the 60 fps mode played the game at
+# double speed (README, Frame rate); 60 stays in the launcher's Frame rate for whoever wants to try it
+fps_target	30
 
 # ---- Files ----
 # load order as on Horizon: main, subsdk*, sdk (subsdk0 = GLSLC, subsdk1 = NintendoSDK_movie)

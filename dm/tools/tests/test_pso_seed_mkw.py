@@ -31,8 +31,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 10330, 'C': 224, 'M': 14, 'rows': 17120})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 17120)
+        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 10506, 'C': 227, 'M': 14, 'rows': 17299})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 17299)
         self.assertEqual(pso_seed.counts(keep[:6563]), {'S': 4900, 'R': 1526, 'C': 125, 'M': 12, 'rows': 6563})   # the X1.0 recording first
         grown = next(ln for ln in self.lines if ln.startswith('# Grown on 2026-11-16'))
         self.assertIn('2404 rows (652 S, 1733 R, 19 C)', grown)
@@ -63,7 +63,9 @@ class Committed(unittest.TestCase):
         up6 = next(ln for ln in self.lines if ln.startswith("# Added on 2026-11-29 (fourth check) from upstream NXNative's seed imports 68e2c10c3, bb865c46e, 6a80c9699 and 9e689c5ba"))   # the sixth check's rows, last
         self.assertIn('268 rows (0 S, 268 R, 0 C), 0 M', up6)
         for c in ("68e2c10c3's 116 first, then bb865c46e's 5, then 6a80c9699's 37, then 9e689c5ba's 110", '5496 refused rows'): self.assertIn(c, up6)
-        self.assertEqual(pso_seed.counts(keep[16852:]), {'S': 0, 'R': 268, 'C': 0, 'M': 0, 'rows': 268})   # only rows new upstream since cec5ff248
+        self.assertEqual(pso_seed.counts(keep[16852:17120]), {'S': 0, 'R': 268, 'C': 0, 'M': 0, 'rows': 268})
+        self.assertEqual(pso_seed.counts(keep[17120:17158]), {'S': 0, 'R': 36, 'C': 2, 'M': 0, 'rows': 38})   # upstream's seed imports of the 2026-11-30 (fifth) check   # only rows new upstream since cec5ff248
+        self.assertEqual(pso_seed.counts(keep[17158:]), {'S': 0, 'R': 140, 'C': 1, 'M': 0, 'rows': 141})   # upstream's seed imports of the 2026-12-01 (final) check, last
 
     def test_header_counts_and_source(self):
         head = [ln for ln in self.lines if ln.startswith('#')]
@@ -80,7 +82,7 @@ class Committed(unittest.TestCase):
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
-        self.assertEqual(len(c), 224)
+        self.assertEqual(len(c), 227)
         self.assertTrue(all(self.shmap.get(k[:-2]) == 'compute' for k in c))
 
     def test_mesh_rows_are_map_task_mesh_pipelines(self):

@@ -114,15 +114,13 @@ def expected(bits, width):
     return values
 
 
-RUNNER = r'''#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+RUNNER = r'''#include "t_mtl4.h"
 int main(int argc, char **argv) { @autoreleasepool {
-    id<MTLDevice> d = MTLCreateSystemDefaultDevice();
-    if (!d) { fprintf(stderr, "no Metal device\n"); return 2; }
+    id<MTLDevice> d = t4_dev();   // status 2 without a Metal 4 device
     NSError *e = nil;
     id<MTLLibrary> lib = [d newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];
-    id<MTLFunction> f = [lib newFunctionWithName:@"main0"];
-    id<MTLComputePipelineState> ps = f ? [d newComputePipelineStateWithFunction:f error:&e] : nil;
+    id<MTLFunction> f = t4_fn(lib, @"main0");
+    id<MTLComputePipelineState> ps = f ? t4_cps(f, &e) : nil;
     if (!ps) { fprintf(stderr, "pipeline: %s\n", e.description.UTF8String); return 1; }
     NSData *data = [NSData dataWithContentsOfFile:@(argv[2])];
     NSUInteger rows = data.length / 32;
@@ -131,13 +129,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLArgumentEncoder> args = [f newArgumentEncoderWithBufferIndex:0];
     id<MTLBuffer> bindings = [d newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
     [args setArgumentBuffer:bindings offset:0]; [args setBuffer:input offset:0 atIndex:0]; [args setBuffer:output offset:0 atIndex:1];
-    id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> cb = [q commandBuffer];
-    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce setComputePipelineState:ps]; [ce setBuffer:bindings offset:0 atIndex:0];
-    [ce useResource:input usage:MTLResourceUsageRead]; [ce useResource:output usage:MTLResourceUsageWrite];
+    T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_compute(cb);
+    [ce setComputePipelineState:t4_keep(cb, ps)]; t4_buf(cb, ce, T4_CS, bindings, 0, 0);
+    t4_use(cb, input); t4_use(cb, output);
     [ce dispatchThreads:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
-    if (cb.error) { fprintf(stderr, "gpu: %s\n", cb.error.description.UTF8String); return 1; }
+    t4_end(cb, ce);
+    if (t4_wait(cb) != MTLCommandBufferStatusCompleted) return 1;   // t_mtl4.h has written the error
     return [[NSData dataWithBytes:output.contents length:output.length] writeToFile:@(argv[3]) atomically:YES] ? 0 : 1;
 } }
 '''
@@ -182,14 +179,16 @@ class OrderedNotEqual(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') and sys.platform == 'darwin', 'set DMSH_TEST_GPU=1 for Metal GPU readback')
     def test_gpu_preserves_ordered_and_unordered_results(self):
         (self.work / 'run.m').write_text(RUNNER)
-        self.checked(['clang', '-fobjc-arc', '-O1', str(self.work / 'run.m'), '-framework', 'Metal', '-framework', 'Foundation', '-o', str(self.work / 'run')])
+        self.checked(['clang', '-fobjc-arc', '-O1', '-I', str(Path(__file__).resolve().parent), str(self.work / 'run.m'), '-framework', 'Metal', '-framework', 'Foundation', '-o', str(self.work / 'run')])   # -I: t_mtl4.h (NX 18 has no classic queue)
         data = [word for row in ROWS for word in row]
         (self.work / 'input').write_bytes(struct.pack(f'<{len(data)}I', *data))
         for bits, width, stem in self.shaders:
             with self.subTest(bits=bits, width=width):
                 self.checked([*mac_metal(), str(stem.with_suffix('.metal')), '-o', str(stem.with_suffix('.air'))])
                 self.checked(['xcrun', '-sdk', 'macosx', 'metallib', str(stem.with_suffix('.air')), '-o', str(stem.with_suffix('.metallib'))])
-                self.checked([str(self.work / 'run'), str(stem.with_suffix('.metallib')), str(self.work / 'input'), str(self.work / 'output')])
+                run = subprocess.run([str(self.work / 'run'), str(stem.with_suffix('.metallib')), str(self.work / 'input'), str(self.work / 'output')], capture_output=True, text=True, timeout=90)
+                if run.returncode == 2: self.skipTest(run.stdout.strip())   # no Metal 4 device (t_mtl4.h t4_dev)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 blob = (self.work / 'output').read_bytes()
                 got = struct.unpack(f'<{len(blob) // 4}I', blob)
                 want = expected(bits, width)

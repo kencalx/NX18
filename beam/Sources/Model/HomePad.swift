@@ -1,6 +1,7 @@
 // Beam Home's controller (HomeView.swift): its presses as GameController sends them, never read in a loop. Each edge once; a held direction repeats after 0.4 s, then
 // every 0.12 s, by a timer that runs only while a direction is held. Home starts it while it shows and Beam is in front, and stops it otherwise
 import AppKit
+import AVFoundation
 import Foundation
 import GameController
 
@@ -137,17 +138,34 @@ struct PadEdges {
     }
 }
 
-/// Beam Home's optional menu sounds (Settings, off by default): a soft tick on a move, a click on a choice or an opening, a lower note on going back or closing, the Mac's
-/// own system sounds. Silent too when the Mac's "Play user interface sound effects" (Sound settings) is off, as the system's own interface sounds are
+/// Beam Home's menu sounds, NX 18's own (beam/scripts/make_sounds.py writes them into Resources/Sounds): a high tick on a move, a pop on a choice or an opening, the
+/// same voice lower on going back or closing, four rising notes when Play starts a game, a soft pair when Home opens, three light notes when a build or install is ready.
+/// On unless turned off in Settings (Menu sounds in Beam Home), as a console's are; silent too when the Mac's "Play user interface sound effects" (Sound settings) is off,
+/// as the system's own interface sounds are. Each sound is read once, on its first use, and replays from its start
 enum HomeSounds {
-    static var on: Bool { enabled(beam: UserDefaults.standard.bool(forKey: "homeSounds"), system: UserDefaults.standard.object(forKey: systemKey)) }
+    enum Cue: String, CaseIterable, Sendable { case move, select, back, play, home, ready }
+    static let beamKey = "homeSounds"
+    static var on: Bool { enabled(beam: beamSetting(UserDefaults.standard.object(forKey: beamKey)), system: UserDefaults.standard.object(forKey: systemKey)) }
     static let systemKey = "com.apple.sound.uiaudio.enabled"   // the global domain's switch, absent until the player first turns it off
     nonisolated static func enabled(beam: Bool, system: Any?) -> Bool { beam && ((system as? NSNumber)?.boolValue ?? true) }
-    nonisolated static func sound(_ p: PadEdges.Press) -> String {
-        switch p { case .left, .right, .up, .down: "Tink"; case .a, .y, .x, .minus: "Pop"; case .b: "Bottle" }
+    /// Beam's own switch: on until the player turns it off. Off by default before X2.0, but Settings wrote the key only when the player flipped the toggle, so a stored
+    /// value is always the player's own choice and nothing needs moving over
+    nonisolated static func beamSetting(_ stored: Any?) -> Bool { (stored as? NSNumber)?.boolValue ?? true }
+    nonisolated static func cue(_ p: PadEdges.Press) -> Cue {
+        switch p { case .left, .right, .up, .down: .move; case .a, .y, .x, .minus: .select; case .b: .back }
     }
-    @MainActor static func play(_ p: PadEdges.Press) {
-        guard on else { return }
-        NSSound(named: NSSound.Name(sound(p)))?.play()
+    @MainActor static func play(_ p: PadEdges.Press) { play(cue(p)) }
+    @MainActor static func play(_ c: Cue) {
+        guard on, let player = player(c) else { return }
+        player.currentTime = 0
+        player.play()
+    }
+    @MainActor private static var players: [Cue: AVAudioPlayer] = [:]
+    @MainActor private static func player(_ c: Cue) -> AVAudioPlayer? {
+        if let p = players[c] { return p }
+        guard let url = Bundle.main.url(forResource: c.rawValue, withExtension: "wav", subdirectory: "Sounds"), let p = try? AVAudioPlayer(contentsOf: url) else { return nil }
+        p.prepareToPlay()
+        players[c] = p
+        return p
     }
 }

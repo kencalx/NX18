@@ -1,6 +1,7 @@
 // An absent attribute keeps its implicit W=1.0 component (as float bits) in native fetch,
 // while unknown non-zero formats and inactive shadow declarations read zeros.
 #include "../nvn/nvn_mtl.m"
+#include "t_mtl4.h"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -24,16 +25,15 @@ int main(void) { @autoreleasepool {
         "    o[1] = in.b | as_type<uint4>(in.b_vf) | as_type<uint4>(in.b_vo);\n"
         "}\n";
     NSError *error = nil;
-    id<MTLLibrary> library = [g_dev newLibraryWithSource:source options:nil error:&error];
+    id<MTLLibrary> library = t4_lib(source, nil, &error);
     if (!library) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
-    id<MTLCommandQueue> queue = [g_dev newCommandQueue];
     id<MTLBuffer> out = [g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
     int failed = 0, checks = 0;
     NSString *names[] = {@"vf", @"vu", @"vi"};
     for (int type = 0; type < 3; type++) for (int mode = 0; mode < 3; mode++) {
         // mode 0: beyond S.nattr, mode 1: explicitly absent (fmt 0), mode 2: unknown non-zero format (reads zeros)
         NvShader *vs = [NvShader new];
-        vs->fn = [library newFunctionWithName:names[type]];
+        vs->fn = t4_fn(library, names[type]);
         vs->rf.nv = 1;
         vs->rf.v[0].loc = vs->rf.v[0].nvn = 12;
         vs->rf.v[0].ct = type;
@@ -44,19 +44,18 @@ int main(void) { @autoreleasepool {
         pso_key_fill(&key, vs, nil, formats, 0, 0, 1, 0);
         MTLRenderPipelineDescriptor *descriptor = pso_desc(&key, vs, nil, nil, 0);
         descriptor.rasterizationEnabled = NO;
-        id<MTLRenderPipelineState> pipeline = [g_dev newRenderPipelineStateWithDescriptor:descriptor error:&error];
+        id<MTLRenderPipelineState> pipeline = t4_rps(descriptor, &error);
         if (!pipeline) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.renderTargetWidth = pass.renderTargetHeight = pass.defaultRasterSampleCount = 1;
         memset(out.contents, 0xEE, 16);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
-        [encoder setRenderPipelineState:pipeline];
-        [encoder setVertexBuffer:out offset:0 atIndex:1];
-        [encoder setVertexBuffer:vertex_constants() offset:0 atIndex:30];
+        T4 *command = t4_begin(); id<MTL4RenderCommandEncoder> encoder = t4_pass(command, pass);
+        [encoder setRenderPipelineState:t4_keep(command, pipeline)];
+        t4_buf(command, encoder, T4_VS, out, 0, 1);
+        t4_buf(command, encoder, T4_VS, vertex_constants(), 0, 30);
         [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:1];
-        [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
-        if (command.error) { fprintf(stderr, "%s\n", command.error.localizedDescription.UTF8String); return 2; }
+        t4_end(command, encoder);
+        if (t4_wait(command) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "the draw's command buffer failed\n"); return 2; }
         uint32_t expected[] = {0, 0, 0, mode == 2 ? 0u : 0x3f800000u};
         checks++;
         if (memcmp(out.contents, expected, sizeof expected)) {
@@ -69,8 +68,8 @@ int main(void) { @autoreleasepool {
         _Float16 h4[4] = {1.0f, 2.0f, 3.0f, 0.0f};
         id<MTLBuffer> vb = [g_dev newBufferWithBytes:h4 length:sizeof h4 options:MTLResourceStorageModeShared];
         NvShader *vs = [NvShader new];
-        vs->fn = [library newFunctionWithName:@"vu"];
-        vs->vfn = [library newFunctionWithName:@"vsh"];
+        vs->fn = t4_fn(library, @"vu");
+        vs->vfn = t4_fn(library, @"vsh");
         vs->vfn_state = 1;
         vs->rf.has_vin = 1;
         vs->rf.nv = 2;
@@ -85,20 +84,19 @@ int main(void) { @autoreleasepool {
         descriptor.rasterizationEnabled = NO;
         checks++;
         if (descriptor.vertexFunction != vs->vfn) { failed++; fprintf(stderr, "FAIL shadow-input pipeline not selected\n"); }
-        id<MTLRenderPipelineState> pipeline = [g_dev newRenderPipelineStateWithDescriptor:descriptor error:&error];
+        id<MTLRenderPipelineState> pipeline = t4_rps(descriptor, &error);
         if (!pipeline) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.renderTargetWidth = pass.renderTargetHeight = pass.defaultRasterSampleCount = 1;
         memset(out.contents, 0xEE, 32);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
-        [encoder setRenderPipelineState:pipeline];
-        [encoder setVertexBuffer:out offset:0 atIndex:1];
-        [encoder setVertexBuffer:vb offset:0 atIndex:VB_SLOT(0)];
-        [encoder setVertexBuffer:vertex_constants() offset:0 atIndex:30];
+        T4 *command = t4_begin(); id<MTL4RenderCommandEncoder> encoder = t4_pass(command, pass);
+        [encoder setRenderPipelineState:t4_keep(command, pipeline)];
+        t4_buf(command, encoder, T4_VS, out, 0, 1);
+        t4_buf(command, encoder, T4_VS, vb, 0, VB_SLOT(0));
+        t4_buf(command, encoder, T4_VS, vertex_constants(), 0, 30);
         [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:1];
-        [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
-        if (command.error) { fprintf(stderr, "%s\n", command.error.localizedDescription.UTF8String); return 2; }
+        t4_end(command, encoder);
+        if (t4_wait(command) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "the draw's command buffer failed\n"); return 2; }
         uint32_t want0[4] = {0x3f800000u, 0x40000000u, 0x40400000u, 0u};
         uint32_t want1[4] = {0u, 0u, 0u, 0x3f800000u};
         const uint32_t *got = out.contents;

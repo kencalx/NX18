@@ -18,6 +18,15 @@
 #include <time.h>
 #include <math.h>
 #include "motion_fusion.h"
+#include "pad_map.h"
+
+// The host exposes no external Joy-Con bus accessories. GetBusHandle leaves the output untouched when no bus is available
+// (SDK 20.5.21, +0x53c478 checks the reply flag before the store). NES Classics 9.1.0 polls this once per frame.
+HLE_FORCE("_ZN2nn6hidbus12GetBusHandleEPNS0_9BusHandleERKjNS0_7BusTypeE", "no external controller bus handle is available",
+          bool, h_hidbus_GetBusHandle, void *out, const uint32_t *id, uint32_t bus_type) {
+    (void)out; (void)id; (void)bus_type;
+    return false;
+}
 
 enum { NPAD_NO1 = 0, NPAD_HANDHELD = 0x20 };
 enum { STYLE_FULLKEY = 1u << 0, STYLE_HANDHELD = 1u << 1, STYLE_JOYDUAL = 1u << 2, STYLE_JOYLEFT = 1u << 3, STYLE_JOYRIGHT = 1u << 4 };
@@ -247,6 +256,8 @@ static void *ctl_main(void *arg) {
                 size_t n = strlen(line); if (!n || line[n - 1] != '\n') break;   // a line still being written: read it next time
                 off += (long)n; line[--n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0;
                 if (!n || line[0] == '#') continue;
+                if (!strncmp(line, "amiibo ", 7)) { int dm_amiibo_scan(const char *path); dm_amiibo_scan(line + 7); continue; }
+                if (!strcmp(line, "amiibo-remove")) { void dm_amiibo_remove(void); dm_amiibo_remove(); continue; }
                 if (!strcmp(line, "dump")) { crash_dump_now("DM_CTL dump"); continue; }
                 if (!strncmp(line, "atrace ", 7)) { void probe_atrace(uint64_t lo, uint64_t n); char *e2; uint64_t a = strtoull(line + 7, &e2, 16); probe_atrace(a, strtoull(e2, NULL, 0)); continue; }   // probe.c
                 if (!strncmp(line, "program ", 8)) { void dm_oe_execute(int index, const void *param, size_t n); LOG("DM_CTL: oe::ExecuteProgram(%d)", atoi(line + 8)); dm_oe_execute(atoi(line + 8), NULL, 0); continue; }
@@ -950,13 +961,52 @@ static live_motion *stick_motion_sample(motion_state *out) {
 static pthread_once_t g_motion_once = PTHREAD_ONCE_INIT;
 static motion_map g_motion_map; static float g_motion_gain = 0.5f; static int g_motion_off, g_motion_log, g_phone_mode;
 static void motion_env(void) {
-    const char *e = getenv("DM_MOTION"); g_motion_off = e && !atoi(e);
+    const char *e; g_motion_off = dm_pad_map_motion_started_off();   // DM_MOTION=0 at the start (read once with the controller map, pad_map.h): the in-game menu may change it since
     if (!motion_map_parse(&g_motion_map, getenv("DM_MOTION_AXES"))) LOG("[hid] DM_MOTION_AXES='%s' is not like \"x,-z,y\": using x,y,z", getenv("DM_MOTION_AXES"));
     if ((e = getenv("DM_MOTION_ACC_SIGN")) && atof(e) < 0) g_motion_map.acc_sign = -1;
     if ((e = getenv("DM_MOTION_GAIN"))) g_motion_gain = (float)atof(e);
     g_motion_log = (e = getenv("DM_MOTION_LOG")) && atoi(e);
     e = getenv("DM_PHONE_MOTION"); g_phone_mode = !e || !strcmp(e, "auto") ? -1 : !!atoi(e);
 }
+// The player's controller map (pad_map.h): the front ends apply its button and stick parts, this file its motion parts (motion_set_to). Read from the environment at the first
+// use, from any thread (the front ends' first controller event, or the first motion sample); the in-game menu replaces it whole (dm_pad_map_set). One atomic load per use
+#define PAD_MAP_UNREAD UINT64_MAX
+static _Atomic uint64_t g_pad_map = PAD_MAP_UNREAD;
+static _Atomic int g_pad_map_motion_off0 = -1;   // DM_MOTION=0 at the start (the front ends' sensors were never started)
+static void pad_map_log(pad_map m, const char *why) {
+    if (!m.flags) { LOG("[hid] controller map: the defaults (%s)", why); return; }
+    LOG("[hid] controller map (%s): layout %s, sticks %s, inverted%s%s%s%s%s, dead zone %.1f %%, motion %s at %d %%", why, m.flags & PAD_MAP_PRINTED ? "as printed" : "Switch",
+        m.flags & PAD_MAP_SWAP ? "swapped" : "as they are", m.flags & PAD_MAP_INV_LX ? " lx" : "", m.flags & PAD_MAP_INV_LY ? " ly" : "", m.flags & PAD_MAP_INV_RX ? " rx" : "",
+        m.flags & PAD_MAP_INV_RY ? " ry" : "", m.flags & (PAD_MAP_INV_LX | PAD_MAP_INV_LY | PAD_MAP_INV_RX | PAD_MAP_INV_RY) ? "" : " none", m.dead / 10.0,
+        m.flags & PAD_MAP_MOTION_OFF ? "off" : "on", m.motion);
+}
+pad_map dm_pad_map(void) {
+    uint64_t v = atomic_load_explicit(&g_pad_map, memory_order_acquire);
+    if (__builtin_expect(v != PAD_MAP_UNREAD, 1)) return pad_map_unpack(v);
+    const char *bad = NULL;
+    pad_map m = pad_map_parse(getenv("DM_PAD_LAYOUT"), getenv("DM_STICK_SWAP"), getenv("DM_STICK_INVERT"), getenv("DM_STICK_DEAD"), getenv("DM_MOTION"), getenv("DM_MOTION_SCALE"), &bad);
+    uint64_t want = PAD_MAP_UNREAD;
+    if (atomic_compare_exchange_strong(&g_pad_map, &want, pad_map_pack(m))) {   // the first reader logs; another thread that raced it takes the same values
+        atomic_store(&g_pad_map_motion_off0, (m.flags & PAD_MAP_MOTION_OFF) != 0);
+        if (bad) LOG("[RED] [hid] %s='%s' cannot be read: that part of the controller map keeps its default", bad, getenv(bad));
+        if (m.flags || bad) pad_map_log(m, "at start");
+        return m;
+    }
+    return pad_map_unpack(want);
+}
+void dm_pad_map_set(pad_map m) {
+    (void)dm_pad_map();   // the start's values are read first, so the motion state at start stays the environment's
+    atomic_store_explicit(&g_pad_map, pad_map_pack(m), memory_order_release);
+    pad_map_log(m, "in-game menu");
+}
+void dm_pad_map_reload(int (*copy)(const char *name, char *out, size_t cap)) {
+    char v[6][32]; const char *bad = NULL;
+    for (int i = 0; i < 6; i++) if (!copy(pad_map_envs[i], v[i], sizeof v[i])) v[i][0] = 0;
+    pad_map m = pad_map_parse(v[0], v[1], v[2], v[3], v[4], v[5], &bad);
+    if (bad) LOG("[RED] [hid] %s cannot be read: that part of the controller map keeps its default", bad);
+    dm_pad_map_set(m);
+}
+int dm_pad_map_motion_started_off(void) { (void)dm_pad_map(); return atomic_load(&g_pad_map_motion_off0) == 1; }
 static void motion_set_to(live_motion *m, int p, const float acc[3], const float rot[3], int source, uint64_t sample_ns);
 static void motion_set(int p, const float acc[3], const float rot[3], int source, uint64_t sample_ns) {
     if (p < 0 || p >= DM_PLAYERS || (source == 1 && p)) return;
@@ -979,6 +1029,7 @@ static void motion_set_to(live_motion *m, int p, const float acc[3], const float
         LOG("imu raw %s p%d t=%.4f (%.1f ms before arrival) acc %+.4f %+.4f %+.4f G rot %+.4f %+.4f %+.4f rad/s", source == 1 ? "phone" : source == 2 ? (m == &g_joy_motion[p][0] ? "joyL" : m == &g_joy_motion[p][1] ? "joyR" : "hid") : "gc",
             p + 1, (double)(sample_ns ? sample_ns : now_ns()) / 1e9, sample_ns ? (double)((int64_t)(now_ns() - sample_ns)) / 1e6 : 0.0, acc[0], acc[1], acc[2], rot[0], rot[1], rot[2]);
     pthread_once(&g_motion_once, motion_env); if (g_motion_off) return;
+    pad_map pm = dm_pad_map(); if (pm.flags & PAD_MAP_MOTION_OFF) return;   // Motion controls off in the in-game menu: the stream goes stale and the sensor lies flat
     // A stream's first sample of all zeros is no reading yet (a sensor at rest reads 1 G): a Joy-Con 2's first report carries one, which put a 0 G sample into the history. Later
     // zeros can be a real free fall (motion_apple.h), so only a stream with nothing fresh drops them
     if (!acc[0] && !acc[1] && !acc[2] && !rot[0] && !rot[1] && !rot[2]) {
@@ -997,6 +1048,7 @@ static void motion_set_to(live_motion *m, int p, const float acc[3], const float
     // GameController reports the gyro with its rest offset (a DualSense: 0.34, 0.20, -0.66 deg/s): the host learns it while the controller rests and takes it off (motion_rest),
     // as the Joy-Con 2 front end does for its own (s2_rest); the HID and phone sources come corrected
     float rc[3]; if (!source) { motion_rest_update(&m->rest, acc, rot, (double)t / 1e9); motion_rest_apply(&m->rest, rot, (double)t / 1e9, rc); rot = rc; }
+    float scaled[3]; if (pm.flags & PAD_MAP_MOTION_SCALE) { memcpy(scaled, rot, sizeof scaled); pad_map_motion(&pm, scaled); rot = scaled; }   // Motion sensitivity, on the rest-corrected rate
     motion_update(&m->st, source ? &identity : &g_motion_map, acc, rot, dt, g_motion_gain);
     if (g_motion_log && !p && t - m->logged > 1000000000ull) {
         m->logged = t;

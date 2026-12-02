@@ -93,16 +93,16 @@ class FloatAdd(unittest.TestCase):
     def test_sums_on_gpu(self):
         body = loop('b', 0, 'v', 10) + loop('b', 1, 'w', 20) + loop('b', 2, 'v', 30) + loop('b', 3, 'w', 40)
         body += '    if (_10 || _20 || _30 || _40) { b._m0[0] = as_type<uint>(-1.0f); }\n'
-        runner = r'''#import <Metal/Metal.h>
-#include <stdio.h>
+        runner = r'''#include "t_mtl4.h"
 int main(int ac, char **av) { @autoreleasepool {
-    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
+    id<MTLDevice> d = t4_dev(); NSError *e = nil;
     for (int k = 1; k < ac; k++) {
-        id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[k])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
-        id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+        id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[k])] error:&e]; if (!l) { puts(e.description.UTF8String); return 1; }
+        id<MTLComputePipelineState> ps = t4_cps(t4_fn(l, @"k"), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
         id<MTLBuffer> b = [d newBufferWithLength:16 options:MTLResourceStorageModeShared]; memset(b.contents, 0, 16);
-        id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
-        [ce setComputePipelineState:ps]; [ce setBuffer:b offset:0 atIndex:0]; [ce dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
+        T4 *c = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_compute(c);
+        [ce setComputePipelineState:t4_keep(c, ps)]; t4_buf(c, ce, T4_CS, b, 0, 0); [ce dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; t4_end(c, ce);
+        if (t4_wait(c) != MTLCommandBufferStatusCompleted) return 1;   // status 2 is only t4_dev's: no Metal 4 device
         const float *f = b.contents; printf("%g %g %g %g\n", f[0], f[1], f[2], f[3]);
     }
     return 0;
@@ -118,8 +118,9 @@ int main(int ac, char **av) { @autoreleasepool {
             self.assertIn('atomic_float', (w / 'native.metal').read_text())
             self.assertIn('dm_atomic_add_f32', (w / 'native.metal').read_text())
             (w / 'r.m').write_text(runner)
-            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            subprocess.run(['clang', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)   # -I: t_mtl4.h, the Metal 4 command buffers the runner uses (NX 18 has no classic queue)
             out = subprocess.run([str(w / 'r')] + libs, capture_output=True, text=True)
+            if out.returncode == 2: self.skipTest(out.stdout.strip())   # no Metal 4 device (t_mtl4.h t4_dev)
             want = f'{sum((i & 7) * 0.25 for i in range(8192)):g} 8192 {sum((i & 7) * 0.25 for i in range(8192)):g} 8192'
             self.assertEqual(out.stdout.split('\n')[:2], [want, want], out.stdout + out.stderr)
 

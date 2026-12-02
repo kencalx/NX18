@@ -20,7 +20,7 @@ struct LibraryView: View {
                 NavigationSplitView {
                     List(selection: $selection) {
                         Section("Games") {
-                            ForEach(library.games) { g in GameRow(game: g).tag(g.id).contextMenu { GameContextMenu(gameID: g.id) } }
+                            ForEach(library.alphabetical) { g in GameRow(game: g).tag(g.id).contextMenu { GameContextMenu(gameID: g.id) } }
                         }
                     }
                     .safeAreaInset(edge: .bottom) { RebuildBar() }   // NX 18 moved on: the games it changed, rebuilt three at a time
@@ -39,9 +39,10 @@ struct LibraryView: View {
                     }
                 } detail: {
                     if let id = selection, library.games.contains(where: { $0.id == id }) {
-                        GameDetailView(gameID: id)
+                        GameDetailView(gameID: id)   // its toolbar ends with the "?" (NX 18 Beam Help), after the game's own buttons
                     } else {
                         AddGameTile(dropping: dropping) { picking = true }
+                            .toolbar { ToolbarItem(placement: .primaryAction) { HelpTitleButton() } }   // "?" at the title bar's far right: NX 18 Beam Help
                     }
                 }
             } else {

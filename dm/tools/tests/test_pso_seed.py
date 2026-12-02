@@ -181,11 +181,11 @@ class NoSRows(unittest.TestCase):
         import shutil
         sys.path.insert(0, str(REPO / 'dm/games')); sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
         import dmsh_chain, game
-        src = REPO / 'dm/games/0100BC0018138000'   # Super Mario RPG: 509 S rows beside R rows
+        src = REPO / 'dm/games/0100BC0018138000'   # Super Mario RPG: 701 S rows beside R rows
         prof = self.p / src.name; shutil.copytree(src, prof, ignore=shutil.ignore_patterns('*.md'))
         before = dmsh_chain.inputs(game.load(str(prof)))
         n, why = pso_seed.strip_s(prof / 'pso_manifest.tsv', game.load(str(prof)))
-        self.assertEqual((n, why), (509, None))
+        self.assertEqual((n, why), (701, None))
         self.assertEqual(dmsh_chain.inputs(game.load(str(prof))), before)
         # negative control: a digest that read the S rows refuses the cut and leaves the list as it was
         shutil.copyfile(src / 'pso_manifest.tsv', prof / 'pso_manifest.tsv'); raw = (prof / 'pso_manifest.tsv').read_bytes()
@@ -206,7 +206,7 @@ class Committed(unittest.TestCase):
         rows = pso_seed.rows_of((g / 'pso_manifest.tsv').read_bytes().decode('utf-8'), strip_cr=False)
         keep, bad = pso_seed.collect(rows, shmap)
         self.assertEqual((bad, len(keep), len(rows)), ([], len(rows), len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 30357, 'R': 3148, 'C': 3, 'M': 0, 'rows': 33508})
+        self.assertEqual(pso_seed.counts(keep), {'S': 30357, 'R': 3170, 'C': 3, 'M': 0, 'rows': 33530})
         self.assertEqual(pso_seed.counts(keep[-19 - 22:-19]), {'S': 0, 'R': 22, 'C': 0, 'M': 0, 'rows': 22})   # upstream's cab873fa6 rows it lacked (2026-11-29, third check)
         self.assertEqual(pso_seed.counts(keep[-19:]), {'S': 0, 'R': 19, 'C': 0, 'M': 0, 'rows': 19})   # upstream's 9e2d31c2a rows it lacked (2026-11-29, fourth check), last
 
@@ -235,12 +235,15 @@ class Committed(unittest.TestCase):
         return rows
 
     def test_mario_kart_8_deluxe_grown_from_the_phone(self):   # its README, Files and shaders
-        rows = self.grown('0100152000022000', {'S': 3577, 'R': 19457, 'C': 28, 'M': 0, 'rows': 23062},
+        rows = self.grown('0100152000022000', {'S': 3577, 'R': 19823, 'C': 28, 'M': 0, 'rows': 23428},
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 5 min, build 431d5d18', (3133, 2566, 564, 3)),
                     ('# Added on 2026-11-15 from an earlier iPhone 18 Pro Max Documents/pso_user.tsv (0.5, build 5b302cd0', (395, 272, 123, 0)),
                     ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (17783, 0, 17759, 24)),   # every row of upstream's list it lacked
                     ('# Added on 2026-11-29 (third check) from upstream NXNative\'s seed imports cab873fa6 and 2c3702e91', (217, 0, 217, 0)),   # only rows new upstream since 53b6e312f
-                    ('# Added on 2026-11-29 (fourth check) from upstream NXNative\'s seed imports 68e2c10c3 and 9e2d31c2a', (18, 0, 18, 0))])   # only rows new upstream since cec5ff248, last
+                    ('# Added on 2026-11-29 (fourth check) from upstream NXNative\'s seed imports 68e2c10c3 and 9e2d31c2a', (18, 0, 18, 0)),   # only rows new upstream since cec5ff248
+                    ('# Added on 2026-12-01 (final check) from upstream NXNative\'s seed imports', (220, 0, 220, 0))])   # upstream's seed imports of the 2026-12-01 (final) check, last
+        self.assertEqual(pso_seed.counts(rows[-220:]), {'S': 0, 'R': 220, 'C': 0, 'M': 0, 'rows': 220})
+        rows = rows[:-220]
         self.assertEqual(pso_seed.counts(rows[-18 - 217 - 17783:-18 - 217]), {'S': 0, 'R': 17759, 'C': 24, 'M': 0, 'rows': 17783})
         self.assertEqual(pso_seed.counts(rows[-18 - 217:-18]), {'S': 0, 'R': 217, 'C': 0, 'M': 0, 'rows': 217})
         self.assertEqual(pso_seed.counts(rows[-18:]), {'S': 0, 'R': 18, 'C': 0, 'M': 0, 'rows': 18})
@@ -252,11 +255,14 @@ class Committed(unittest.TestCase):
                     ('# Grown on 2026-11-16 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv', (703, 381, 322, 0))])
 
     def test_super_mario_rpg_grown_from_the_phone(self):   # its README, Files and shaders
-        self.grown('0100BC0018138000', {'S': 509, 'R': 315, 'C': 0, 'M': 0, 'rows': 824},
-                   [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 4 min, build 431d5d18', (444, 246, 198, 0))])
+        rows = self.grown('0100BC0018138000', {'S': 701, 'R': 1030, 'C': 0, 'M': 0, 'rows': 1731},
+                   [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 4 min, build 431d5d18', (444, 246, 198, 0)),
+                    ("# Added on 2026-11-30 from the owner's iPhone 18 Pro Max Documents/pso_user.tsv (5113a23d3, Quality", (448, 192, 256, 0)),
+                    ("# Added on 2026-12-01 (final check) from upstream NXNative's seed import 236f12c83", (459, 0, 459, 0))])   # upstream's seed imports of the 2026-12-01 (final) check, last
+        self.assertEqual(pso_seed.counts(rows[-459:]), {'S': 0, 'R': 459, 'C': 0, 'M': 0, 'rows': 459})
 
     def test_donkey_kong_bananza_grown_from_the_phone(self):   # its README, Files
-        rows = self.grown('040074A01BF12000', {'S': 8159, 'R': 14408, 'C': 51, 'M': 0, 'G': 9, 'rows': 22627},
+        rows = self.grown('040074A01BF12000', {'S': 8159, 'R': 14646, 'C': 51, 'M': 0, 'G': 9, 'rows': 22865},
                           [('# Grown on 2026-11-15 from an iPhone 18 Pro Max\'s Documents/pso_user.tsv after three play sessions', (4657, 4412, 245, 0)),
                            ('# Added on 2026-11-15 from an earlier iPhone 18 Pro Max Documents/pso_user.tsv (X1.0, build 6448f757', (8, 0, 8, 0)),
                            ('# Grown on 2026-11-17 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv after runs on chain ae1dd68dc11c', (283, 1, 282, 0)),
@@ -267,7 +273,12 @@ class Committed(unittest.TestCase):
                            ('# Added on 2026-11-28 from upstream NXNative\'s list at 7bc66e5a3 (MIT; seed commits 4a7a373f2', (5, 0, 0, 0)),   # its 5 G rows, with the shader-chain batch
                            ('# Added on 2026-11-28 (second check) from upstream NXNative\'s list at 53b6e312f', (5388, 0, 5387, 1)),   # only rows new upstream since 7bc66e5a3; then its 3 G rows
                            ('# Added on 2026-11-29 (third check) from upstream NXNative\'s seed imports cab873fa6 and 2c3702e91', (91, 0, 91, 0)),   # only rows new upstream since 53b6e312f
-                           ('# Added on 2026-11-29 (fourth check) from upstream NXNative\'s seed imports 68e2c10c3 and 9e2d31c2a', (212, 0, 212, 0))])   # only rows new upstream since cec5ff248, last
+                           ('# Added on 2026-11-29 (fourth check) from upstream NXNative\'s seed imports 68e2c10c3 and 9e2d31c2a', (212, 0, 212, 0)),   # only rows new upstream since cec5ff248
+                           ('# Added on 2026-12-01 (final check) from upstream NXNative\'s seed imports', (93, 0, 93, 0))])   # upstream's seed imports of the 2026-12-01 (final) check, last
+        self.assertEqual(pso_seed.counts(rows[-93:]), {'S': 0, 'R': 93, 'C': 0, 'M': 0, 'rows': 93})
+        rows = rows[:-93]
+        self.assertEqual(pso_seed.counts(rows[-145:]), {'S': 0, 'R': 145, 'C': 0, 'M': 0, 'rows': 145})   # upstream's seed imports of the 2026-11-30 (fifth) check
+        rows = rows[:-145]
         self.assertEqual(pso_seed.counts(rows[-212:]), {'S': 0, 'R': 212, 'C': 0, 'M': 0, 'rows': 212})
         rows = rows[:-212]
         self.assertEqual(pso_seed.counts(rows[-91:]), {'S': 0, 'R': 91, 'C': 0, 'M': 0, 'rows': 91})
@@ -289,7 +300,7 @@ class Committed(unittest.TestCase):
                     ('# Added on 2026-11-27 from upstream NXNative\'s list at 1a54371cf', (604, 285, 316, 3))])
 
     def test_star_fox_grown_from_the_phone(self):   # its README, Pipelines on a first start
-        self.grown('0400E88025B1A000', {'S': 700, 'R': 1247, 'C': 18, 'M': 0, 'rows': 1965},
+        self.grown('0400E88025B1A000', {'S': 700, 'R': 1265, 'C': 19, 'M': 0, 'rows': 1984},
                    [('# Grown on 2026-11-15 from an iPhone 18 Pro Max play session (about 6 min, build 431d5d18', (83, 39, 44, 0)),
                     ('# Grown on 2026-11-16 from a second iPhone 18 Pro Max session (about 6 min, build 29dcbb4d', (6, 4, 2, 0)),
                     ('# Grown on 2026-11-19 from the same iPhone 18 Pro Max\'s Documents/pso_user.tsv after the X2.0 runs of 2026-11-17 to 19 on chain ae1dd68dc11c', (133, 61, 72, 0)),

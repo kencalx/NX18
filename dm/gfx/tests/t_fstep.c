@@ -56,6 +56,8 @@ static uint64_t heavy_stretch(ssim *x, int screen) {
     while (x->m.real - t0 < 3600) { if (screen) srun(x, 1, 1.4, 0); else { x->m.slow = nvn_fstep_gpu_slowed(&x->g, 1.4, &x->m.s, 1); run(&x->m, 1, 1.4, 1, 3, 0); } }
     return x->m.s.probes - p0;
 }
+// One frame whose GPU time gpu feeds the GPU reference (nvn_fstep_gpu_slowed's advice is the frame step's slow) and whose cost is w, at a cap of kmin and kmax
+static void gpu_frame_at(sim *m, nvn_fgpu *g, double gpu, double w, int kmin, int kmax) { m->slow = nvn_fstep_gpu_slowed(g, gpu, &m->s, kmin); m->s.gpu = gpu; run(m, 1, w, kmin, kmax, 0); }
 static void step1(ssim *x, int screen, double w) { if (screen) srun(x, 1, w, 0); else { x->m.slow = nvn_fstep_gpu_slowed(&x->g, w, &x->m.s, 1); run(&x->m, 1, w, 1, 3, 0); } }
 // Real time (vsyncs) from the cost falling to w until the hold is 1, then 600 frames more; *held: the hold stayed 1 through them
 static double recover(ssim *x, int screen, double w, int *held) {
@@ -1239,6 +1241,122 @@ int main(void) {
         nvn_lfmean o = {16.7, 8};
         for (int i = 0; i < 120; i++) nvn_lf_long(&o, v, 10, 0);
         check(nvn_lf_long(&o, 25, 10, 0) && nvn_lf_long(&o, v, 18, 0), "  at hold 1 a 25 ms frame and 18 ms of GPU work are long, as before");
+    }
+    // Probes the CPU failed and ratios that go stale (upstream NXNative 5a855a5d5, issue #3083; nvn_fstep.h FSTEP_SLOW_*). Upstream's cases with NX 18's waits: the re-check where
+    // the ratio says kmin does not fit is NX 18's probe by the reference FSTEP_PHOLD_MAX (32 s) after the last step up, where upstream's comes after 16 s doubled up to 120 s
+    {   // 120 fps, Apple's GPU governor at a fixed busy share: GPU 0.83 ticks at hold 1, then a load where hold 1 takes 1.25 and the governor keeps hold 2 at 1.55 (78% busy) during
+        // the load and after it. The load's two failed probes give hold 2 the ratio 1.24, which calls the light scene after it not fitting: the re-check finds hold 1, and once it
+        // has held 8 s the ratio is cleared, so a second hitch comes back by the reference's probe within a second or two
+        sim m = {0}; m.s.per_vsync = 2; m.s.no_payback = 1; nvn_fgpu g = {0};
+        int at1_after = 0, trap = 0, seen = 0, cleared = 0, at2_second = 0;
+        for (int i = 0; i < 9000; i++) {
+            int k = m.s.k ? m.s.k : 1;
+            double gt = i < 600 ? 0.83 : i < 1500 ? (k == 1 ? 1.25 : 1.55) : i >= 6000 && i < 6005 ? 1.6 : (k == 1 ? 0.83 : 1.55);
+            if (g.ratio_n[1][2] >= FSTEP_GPU_FAILS) seen = 1;
+            if (seen && i >= 1500 && i < 6000 && g.ratio_n[1][2] == 0) cleared = 1;
+            if (i >= 1500 && i < 6000) { at1_after += k == 1; if (k > 1 && !at1_after) trap++; }
+            if (i >= 6005) at2_second += k > 1;
+            gpu_frame_at(&m, &g, gt, gt, 1, 2);
+        }
+        snprintf(b, sizeof b, "120 fps, GPU at a fixed busy share (#3083): hold 2 for %d frames after the load, %d of 4500 at 120, ratio cleared %d, 2nd hitch %d frames at 60",
+                 trap, at1_after, cleared, at2_second);
+        check(seen && cleared && m.s.k == 1 && trap <= FSTEP_PHOLD_MAX * 2 && at2_second <= 200, b);
+    }
+    for (int t120 = 0; t120 <= 1; t120++) {   // the same at 60 fps, in vsyncs and in ticks: 1.20 at hold 1 in the load, then 0.80, the governor keeping hold 2 at 1.55
+        sim m = {0}; m.s.t120 = t120; m.s.per_vsync = t120 ? 2 : 1; nvn_fgpu g = {0};
+        const int u = t120 ? 2 : 1, kmin = u, kmax = 3 * u;
+        int at_kmin = 0, seen = 0, cleared = 0;
+        for (int i = 0; i < 6600; i++) {
+            int k = m.s.k ? m.s.k : kmin;
+            double gt = (i < 600 ? 0.80 : i < 1600 ? (k == kmin ? 1.20 : 1.55) : (k == kmin ? 0.80 : 1.55)) * u;
+            if (g.ratio_n[kmin][2 * u] >= FSTEP_GPU_FAILS) seen = 1;
+            if (seen && i >= 1600 && g.ratio_n[kmin][2 * u] == 0) cleared = 1;
+            if (i >= 1600) at_kmin += k == kmin;
+            gpu_frame_at(&m, &g, gt, gt, kmin, kmax);
+        }
+        snprintf(b, sizeof b, "  60 fps (%s): back to hold %d (%d of 5000 frames there, ratio cleared %d)", t120 ? "ticks" : "vsyncs", kmin, at_kmin, cleared);
+        check(seen && cleared && m.s.k == kmin && at_kmin >= 5000 - (int)FSTEP_PHOLD_MAX - 300 && fabs(m.real - m.game - m.s.debt) < 2.01, b);
+    }
+    {   // Ocarina of Time on an M5 Max at 60 fps in ticks (#3083): a CPU spike fails the probes while their GPU (1.40 ticks) fits hold 2: no ratio, and once the spike ends hold 2
+        // comes back while the governor keeps hold 4 at 3.0 ticks (over the 1.35 × 2 the poisoned ratio called not fitting). NX 18's hold-off of probes over budget (the CPU's
+        // 2.7 ticks at hold 2 in both, over 1.15 × 2) keeps the next probe up to FSTEP_PHOLD_MAX after the last step up (upstream: 2,700 frames or more at hold 2)
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2; nvn_fgpu g = {0};
+        int at2_after = 0, max_rn = 0, cpu_failed = 0; uint64_t f_during = 0;
+        for (int i = 0; i < 4200; i++) {
+            int k = m.s.k ? m.s.k : 2;
+            double gt = i < 600 ? 1.0 : k == 2 ? 1.40 : i < 1200 ? 2.0 : 3.0;
+            double w = i >= 600 && i < 1200 ? 2.7 : gt;
+            gpu_frame_at(&m, &g, gt, w, 2, 6);
+            if (g.ratio_n[2][4] > max_rn) max_rn = g.ratio_n[2][4];
+            cpu_failed |= g.cpu_fail;
+            if (i == 1199) f_during = m.s.failed;
+            if (i >= 1200) at2_after += k == 2;
+        }
+        snprintf(b, sizeof b, "probes the CPU failed (OoT, M5 Max, ticks): %llu failed, no ratio (%d), hold 2 again (%d of 3000 frames)", (unsigned long long)f_during, max_rn, at2_after);
+        check(f_during >= 2 && cpu_failed && max_rn == 0 && g.ratio_at[2][4] == 0 && m.s.k == 2 && at2_after >= 3000 - (int)(FSTEP_PHOLD_MAX * 2 / 4) - 60, b);
+    }
+    {   // the CPU needs hold 4 for good (2.7 ticks) while the GPU fits hold 2 (1.3; 2.8 at hold 4): no ratio, and the probes back off to one each FSTEP_PHOLD_MAX (NX 18's
+        // doubling hold-off of failed probes over budget; upstream's uhold, 60 s)
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2; nvn_fgpu g = {0};
+        uint64_t p = 0; double last = 0, gap = 1e9; int late_probes = 0;
+        for (int i = 0; i < 24000; i++) {
+            int k = m.s.k ? m.s.k : 2;
+            double gt = i < 600 ? 1.0 : k == 2 ? 1.3 : 2.8, w = i < 600 ? 1.0 : fmax(gt, 2.7);
+            gpu_frame_at(&m, &g, gt, w, 2, 6);
+            if (m.s.probes != p) { p = m.s.probes; if (m.real >= 12000 * 4) { late_probes++; if (last) gap = fmin(gap, m.real - last); } last = m.real; }
+        }
+        snprintf(b, sizeof b, "  the CPU needs hold 4 for good: no ratio (%d), probes %.0f s apart at least (%d in the last half)", g.ratio_n[2][4], gap / 120, late_probes);
+        check(m.s.k == 4 && g.ratio_n[2][4] == 0 && late_probes >= 2 && gap >= FSTEP_PHOLD_MAX * 2, b);
+    }
+    {   // a scene the GPU cannot hold at hold 1 (1.25 there, 1.55 at hold 2): the ratio stays as its two probes gave it, and the re-checks come one each FSTEP_PHOLD_MAX
+        sim m = {0}; nvn_fgpu g = {0}; uint64_t p = 0; double last = 0, gap = 1e9; int late_probes = 0; double r2 = 0;
+        for (int i = 0; i < 36000; i++) {
+            int k = m.s.k ? m.s.k : 1;
+            double gt = i < 600 ? 0.80 : k == 1 ? 1.25 : 1.55;
+            gpu_frame_at(&m, &g, gt, gt, 1, 3);
+            if (!r2 && g.ratio_n[1][2] >= FSTEP_GPU_FAILS) r2 = g.ratio_at[1][2];
+            if (m.s.probes != p) { p = m.s.probes; if (m.real >= 18000 * 2) { late_probes++; if (last) gap = fmin(gap, m.real - last); } last = m.real; }
+        }
+        snprintf(b, sizeof b, "  hold 1 does not fit: ratio %.2f kept (%d probes), re-checks %.0f s apart at least (%d in the last half)", g.ratio_at[1][2], g.ratio_n[1][2], gap / 60, late_probes);
+        check(m.s.k == 2 && g.ratio_n[1][2] == FSTEP_GPU_FAILS && g.ratio_at[1][2] == r2 && late_probes >= 2 && gap >= FSTEP_PHOLD_MAX, b);
+    }
+    {   // a light menu (a fit trial to hold 1) does not clear the ratio, nor a re-check whose run at hold 1 ends within 8 s
+        sim m = {0}; nvn_fgpu g = {0};
+        for (int i = 0; i < 1600; i++) { int k = m.s.k ? m.s.k : 1; double gt = i < 600 ? 0.80 : k == 1 ? 1.25 : 1.55; gpu_frame_at(&m, &g, gt, gt, 1, 3); }
+        double r0 = g.ratio_at[1][2]; int n0 = g.ratio_n[1][2];
+        for (int i = 0; i < 700; i++) gpu_frame_at(&m, &g, 0.40, 0.40, 1, 3);
+        int menu = n0 >= FSTEP_GPU_FAILS && m.s.k == 1 && g.ratio_n[1][2] == n0 && g.ratio_at[1][2] == r0;
+        for (int i = 0; i < 30; i++) gpu_frame_at(&m, &g, 1.55, 1.55, 1, 3);
+        int in_p2 = 0, p2_frames = 0; uint64_t f0 = m.s.failed;
+        for (int i = 0; i < 6000 && m.s.failed == f0; i++) {
+            int k = m.s.k ? m.s.k : 1;
+            if (m.s.probe == 2) { in_p2 = 1; p2_frames++; }
+            double gt = k > 1 ? 1.55 : in_p2 && p2_frames >= 120 ? 1.40 : 0.80;
+            gpu_frame_at(&m, &g, gt, gt, 1, 3);
+        }
+        snprintf(b, sizeof b, "  a menu keeps the ratio (%d); a re-check held under 8 s keeps it (%d) and counts as failed (%llu)", menu, g.ratio_n[1][2] == n0, (unsigned long long)(m.s.failed - f0));
+        check(menu && in_p2 && g.ratio_n[1][2] == n0 && g.ratio_at[1][2] == r0 && m.s.failed == f0 + 1, b);
+    }
+    {   // the advice itself: a probe the CPU failed marks the next ones (BACKOFF); where the ratio says kmin does not fit, the re-check (RETRY) only FSTEP_PHOLD_MAX after the step up
+        nvn_fgpu g = {0}; nvn_fstep s = {0}; s.k = 1;
+        for (int i = 0; i < 40; i++) nvn_fstep_gpu_slowed(&g, 0.5, &s, 1);
+        s.k = 2; int a0 = 0; for (int i = 0; i < 40; i++) a0 = nvn_fstep_gpu_slowed(&g, 1.2, &s, 1);
+        s.k = 1; s.probe = 1; s.grace = 0; for (int i = 0; i < 10; i++) nvn_fstep_gpu_slowed(&g, 0.9, &s, 1);
+        s.k = 2; s.probe = 0; int a1 = 0; for (int i = 0; i < 40; i++) a1 = nvn_fstep_gpu_slowed(&g, 1.2, &s, 1);
+        snprintf(b, sizeof b, "  advice: %d by the reference, %d after a probe whose GPU fit hold 1 (no ratio: %d)", a0, a1, g.ratio_n[1][2]);
+        check(a0 == FSTEP_SLOW_FAST && a1 == FSTEP_SLOW_BACKOFF && g.cpu_fail && g.ratio_n[1][2] == 0, b);
+        nvn_fgpu r = {0}; nvn_fstep q = {0}; q.k = 1;
+        for (int i = 0; i < 40; i++) nvn_fstep_gpu_slowed(&r, 0.5, &q, 1);
+        for (int n = 0; n < FSTEP_GPU_FAILS; n++) {
+            q.k = 2; q.probe = 0; for (int i = 0; i < 40; i++) nvn_fstep_gpu_slowed(&r, 1.5, &q, 1);
+            q.k = 1; q.probe = 1; q.grace = 0; for (int i = 0; i < 10; i++) nvn_fstep_gpu_slowed(&r, 1.4, &q, 1);
+            q.k = 2; q.probe = 0;
+        }
+        int b0 = 0; for (int i = 0; i < 40; i++) b0 = nvn_fstep_gpu_slowed(&r, 1.5, &q, 1);
+        q.since = FSTEP_PHOLD_MAX; int b1 = nvn_fstep_gpu_slowed(&r, 1.5, &q, 1);
+        snprintf(b, sizeof b, "  ratio %.2f (%d probes): advice %d at once, %d after 32 s (the re-check)", r.ratio_at[1][2], r.ratio_n[1][2], b0, b1);
+        check(r.ratio_n[1][2] == FSTEP_GPU_FAILS && b0 == FSTEP_SLOW_NONE && b1 == FSTEP_SLOW_RETRY, b);
+        r.noretry = 1; check(nvn_fstep_gpu_slowed(&r, 1.5, &q, 1) == FSTEP_SLOW_NONE, "  DM_FSTEP_GPU_RETRY=0 (noretry): no re-check");
     }
     printf("== %d checks, %d failed ==\n", checks, fail);
     return fail != 0;

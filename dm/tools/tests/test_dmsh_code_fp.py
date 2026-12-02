@@ -88,8 +88,21 @@ class Coverage(unittest.TestCase):
 
     def test_in_the_shader_key(self):
         # made again from the restored MSL on every build, a hit too: dmsh_fetch (but for screen_varyings), dmsh_vin, dmsh_pull, dmsh_mesh (and dmsh_side's dmsh_alpha, dmsh_logic, which
-        # only its unit calls). dmsh_side is keyed: fs_uint and fs_dual write main0's shared body. dmsh_facts: its row is in the key
-        self.assertEqual(self.imported - self.keyed - NO_OUTPUT - {'dmsh_fetch', 'dmsh_vin', 'dmsh_pull', 'dmsh_mesh', 'dmsh_facts'}, set())
+        # only its unit calls), and dmsh_pcomp: pc_finish composes each pair's kernel from the two shaders' restored MSL on every build, as mesh_finish does a mesh library (and the
+        # module is in the chain version, test_in_the_chain_version). dmsh_side is keyed: fs_uint and fs_dual write main0's shared body. dmsh_facts: its row is in the key
+        self.assertEqual(self.imported - self.keyed - NO_OUTPUT - {'dmsh_fetch', 'dmsh_vin', 'dmsh_pull', 'dmsh_mesh', 'dmsh_pcomp', 'dmsh_facts'}, set())
+
+    def test_pass_compute_kernels_made_on_every_build(self):   # what keeps dmsh_pcomp out of the key: pc_finish runs for every pair of every build, from output(), not inside the cache-miss path
+        tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
+        users = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                 for n in ast.walk(f) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == 'dmsh_pcomp'}
+        self.assertEqual(users, {'pc_finish'})
+        pc = next(f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == 'pc_finish')   # a top-level function
+        calls = {n.func.id for n in ast.walk(pc) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        self.assertIn('output', calls)   # the restored (or just built) MSL of both shaders
+        src = (TOOLS / 'dmsh_build.py').read_text()
+        self.assertIn('ex.submit(pc_finish, p) for p in _pc', src)
+        self.assertIn('_pc = sorted(dmsh_chain.pc_pairs(GAME))', src)
 
     def test_screen_varyings_in_the_shader_key(self):   # raster_facts takes it when a shader misses the cache, and a hit restores what it gave from the reflection
         names = {n.attr for n in ast.walk(self.code_fp) if isinstance(n, ast.Attribute)}

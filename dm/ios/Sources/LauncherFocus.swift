@@ -5,12 +5,12 @@ import Foundation
 // What the focus ring can be on: the hero's buttons, and the Gate panel's chips, tiles, doors, rows and actions (LauncherPanel.swift)
 enum LauncherFocus: Hashable, Sendable {
     case preset(LauncherPreset), play, guide, about
-    case tile(String)              // a quick tile on the main page: a setting's env, or "touch" (the Touch controls page)
-    case door(String)              // "customize" or "cloud"
-    case row(String)               // a setting's row on Customize or Touch controls
+    case tile(String)              // a quick tile on the main page: a setting's env, or "controls" (the Controls page)
+    case door(String)              // "customize", "cloud", or "controls" (the Mac's way to the Controls page, in Customize)
+    case row(String)               // a setting's row on Customize or Controls
     case option(String, String)    // one option of a tick list: the setting's env and the value
     case action(String)            // "gate" (Gate at start), "cloud.choose", "cloud.off"
-    case pageBack, backToPreset, reset, acknowledgements
+    case pageBack, reset, acknowledgements
     case mark                      // the NX 18 mark above Play: opens the NX 18 card (G12, G13)
     case card(String)              // an item of the open NX 18 card: "close" or "appearance" (NX18Card.swift)
 }

@@ -610,8 +610,11 @@ def run_op(o, work, runner, steps, xc, env):
     d.mkdir()
     (d / 'k.bin').write_bytes(o['program'])
     w = len(o['ins']) + len(o['outs'])
-    job = [dict(key='k', stage='cs', arch='sm86', code=str(d / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, reduced=True,
-                nvn2_cs=[0, 0, 3, 0x40, 0], shared=32 * w * 4)]
+    arch = o.get('arch', 'sm86')   # test_dmsh_maxwell_fmz.py runs sm50 programs through the same harness
+    job = [dict(key='k', stage='cs', arch=arch, code=str(d / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, reduced=True,
+                shared=32 * w * 4)]
+    if arch == 'sm86':
+        job[0]['nvn2_cs'] = [0, 0, 3, 0x40, 0]
     (d / 'jobs.json').write_text(json.dumps(job))
     r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(d / 'jobs.json'), str(d)], capture_output=True, text=True, env=env)
     if r.returncode or not (d / 'k.spv').exists():

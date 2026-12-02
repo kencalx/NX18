@@ -33,6 +33,11 @@ sys_resource	0x6000000
 # MapPhysicalMemory refused past the 9 GiB pool, as on Horizon: upstream ran this game with it, as its host turns it on for every Switch 2 game (NXNative a694f1799, not ported); NX 18's default is off
 mem_map_limit	on
 
+# ---- GPU clock ----
+# The GPU clock kick and the present repeat, as Donkey Kong Bananza's (hle_nvn.c clock_kick_tick, nvn_present_repeat.inc): this game's iPhone run (9cd8b0c84, 2026-12-01, 33 min) showed the same stuck clock: the GPU probe at 3.2x through a cutscene and two later stretches, the GPU at 16-19 ms a frame and 45-50 fps at thermal 0 (README.md). DM_CLOCK_KICK=0 / DM_PRESENT_REPEAT=0 turn them off
+clock_kick	120
+present_repeat	on
+
 # ---- Shader split ----
 shader_groups	/movie/=movie /movie4/=movie4 /sound/=sound
 shader_note	Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition shaders

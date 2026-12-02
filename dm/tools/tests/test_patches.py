@@ -45,7 +45,7 @@ def builds_of(g):   # {build ID: module name} of a profile's build rows (a profi
 
 class Registry(unittest.TestCase):
     def test_no_build_claimed_twice(self):
-        for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'X18_RENAME'):
+        for kind in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'X18_RENAME'):
             seen = {}
             for p, m in MODS.items():
                 for bid in getattr(m, kind, {}):
@@ -57,6 +57,10 @@ class Registry(unittest.TestCase):
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 for off, ob, nb, why in cuts:
                     self.assertTrue(isinstance(off, int) and HEX.match(ob) and HEX.match(nb) and len(ob) == len(nb) and len(ob) % 8 == 0 and why, f'{p} {bid} {off:#x}')
+            for bid, offs in getattr(m, 'ALIAS_CUTS', {}).items():
+                self.assertRegex(bid, r'^[0-9a-f]{32}$')
+                own = {c[0] for c in getattr(m, 'CUTS', {}).get(bid, [])}
+                self.assertTrue(offs and len(offs) == len(set(offs)) and set(offs) <= own, f'{p} ALIAS_CUTS {bid}: not offsets of its CUTS')
             for bid, gates in getattr(m, 'OBS', {}).items():
                 for off, oid, word, why in gates:
                     self.assertTrue(isinstance(off, int) and isinstance(oid, int) and HEX.match(word) and len(word) == 8 and why, f'{p} {bid} {off:#x}')
@@ -75,8 +79,8 @@ class Registry(unittest.TestCase):
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 self.assertEqual(len(names), len(set(names)))
                 for name in names: self.assertRegex(name, r'^[A-Z][A-Z0-9_]*$')
-            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_OBS', 'MATCH_SURVEY', 'BINDING', 'MOD_NATIVE', 'X18_RENAME')} - set(dir(__import__('nso_asm'))),
-                             f'{p}: a table patch_nso.py does not read')   # MOD_NATIVE: game_mods.py reads it (a mod's records the stubs carry)
+            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS', 'MATCH_OBS', 'MATCH_SURVEY', 'BINDING', 'MOD_NATIVE', 'MOD_NATIVE_OFFERED', 'X18_RENAME')} - set(dir(__import__('nso_asm'))),
+                             f'{p}: a table patch_nso.py does not read')   # MOD_NATIVE, MOD_NATIVE_OFFERED: game_mods.py reads them (a mod's records the stubs carry; a role offered with no mod)
             # every patch file states each patch's binding (docs_patches.py "Binding"), and no goal is tighter than the binding now
             self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
             for e in m.BINDING: self.assertIsNone(docs_patches.binding_error(e, own=p.name == 'patches.py'), f'{p}')
@@ -176,6 +180,50 @@ class Registry(unittest.TestCase):
         self.assertEqual([c[:3] for c in sleep['cuts']], [(0x168, '290140b9', '29fddf88')])
         self.assertEqual(sum(len(f['cuts']) for f in rule['functions']), 8, 'eight sites in four functions')
 
+    def test_redengine_va_reserve_check(self):
+        # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
+        import struct
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        check = m['check_redengine_va_reserve']
+        rules = [r for r in m['MATCH_CUTS']['main'] if r['name'].startswith('REDengine 3 virtual address reservation')]
+        self.assertEqual(len(rules), 2)
+        for r in rules:
+            self.assertTrue(r.get('alias_only'))
+
+        def make_module(sym_name, valid_plt=True):
+            img = bytearray(0x6000)
+            # MOD0 at 0x1000 pointing to DT_DYNAMIC at 0x1100
+            struct.pack_into('<I', img, 4, 0x1000)
+            img[0x1000:0x1004] = b'MOD0'
+            struct.pack_into('<i', img, 0x1004, 0x100)
+            # DT_DYNAMIC at 0x1100: DT_STRTAB(5)=0x2000, DT_SYMTAB(6)=0x2200, DT_JMPREL(23)=0x2400, DT_PLTRELSZ(2)=24
+            dyn = [(5, 0x2000), (6, 0x2200), (23, 0x2400), (2, 24), (0, 0)]
+            for i, (t, v) in enumerate(dyn):
+                struct.pack_into('<qQ', img, 0x1100 + i * 16, t, v)
+            raw = sym_name.encode('ascii') + b'\0'
+            img[0x2001:0x2001 + len(raw)] = raw
+            # Sym 1 at 0x2200 + 24: st_name=1
+            struct.pack_into('<I', img, 0x2218, 1)
+            # JMPREL entry at 0x2400: r_offset=got=0x3008, r_info=(1<<32)|1026
+            struct.pack_into('<QQq', img, 0x2400, 0x3008, (1 << 32) | 1026, 0)
+            # Function at 0x200: bl at 0x214 -> plt at 0x400 (imm26 = (0x400-0x214)//4 = 0x7b)
+            struct.pack_into('<I', img, 0x214, 0x94000000 | ((0x400 - 0x214) // 4))
+            # PLT stub at 0x400: adrp x16, #0x3000; ldr x17, [x16, #8]; add x16, x16, #8; br x17
+            # adrp x16 from page 0x0 to page 0x3000: imm=3 -> immlo=3, immhi=0 -> 0xf0000010
+            struct.pack_into('<IIII', img, 0x400,
+                             0xf0000010,
+                             0xf9400611 if valid_plt else 0xd503201f,
+                             0x91002210,
+                             0xd61f0220)
+            return docs_patches.types.SimpleNamespace(image=img, text_end=0x1000)
+
+        check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm'), 0x200)
+        with self.assertRaises(MatchError):
+            check(make_module('_ZN2nn2os17FreeAddressRegionEm'), 0x200)
+        with self.assertRaises(MatchError):
+            check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
+
     def test_function_matched_frame_steps(self):
         # one frame step per main, in a game's own patches.py; its stub writes only inside the function it was matched by and the other functions it names (docs_patches.frame_step_sites
         # with that base), and writes no site in another function it could not find (ctx.others[label] None)
@@ -188,9 +236,11 @@ class Registry(unittest.TestCase):
                     validate_stub(rule)
                     if 'calls' in rule:   # anchored: with each reviewed result of its find, the stub writes at the function's start plus the offset it found
                         for found in rule['reviewed']:
-                            sites, _, _, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, found=found)
-                            self.assertTrue(sites, f'{p}: {rule["name"]} writes no site')
+                            sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', ()), found=found)
+                            self.assertTrue(sites or any(in_others.values()), f'{p}: {rule["name"]} writes no site')
                             self.assertTrue(all(0x100000 <= off < 0x100000 + 0x100000 for off, _ in sites), f'{p}: {rule["name"]} writes outside its function')
+                            for label, got in in_others.items():
+                                self.assertTrue(all(0 <= off < 0x1000000 for off, _ in got), f'{p}: {label} writes outside its function')
                         continue
                     sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', {}))
                     self.assertTrue(sites, f'{p}: {rule["name"]} writes no site')
@@ -337,7 +387,10 @@ class LiveScaleStubs(unittest.TestCase):
 
     def test_tears_of_the_kingdom(self):
         view = 0x600000
-        code, puts, ctx = stub_run(REPO / 'dm/games/0100F2C0115B6000/patches.py', lambda m, c: m.stub(c, 0x100000, 0x200000, 0x300000, 0x400000, 0x500000, view))
+        def run(m, c):   # the anchored rule's stub (upstream 4448a49e1): the six functions in ctx.base / ctx.others, their sites as 1.4.3's reviewed find returned them
+            c.base = 0x200000; c.others = {'frame step': 0x100000, 'game step reader 2': 0x300000, 'menu fade': 0x400000, 'swapchain argument': 0x500000, 'view render size': view}
+            c.found = m.MATCH_FRAME_STEP['main'][0]['reviewed'][0]; m.stub(c)
+        code, puts, ctx = stub_run(REPO / 'dm/games/0100F2C0115B6000/patches.py', run)
         self.assertEqual((ctx.render_scale, ctx.live_scale), (1, 1), 'a render-scale stub that reads +0x14: the fixups table says LIVE_SCALE')
         size, _ = branch_target(puts, view + 0x9c); dyn, why = branch_target(puts, view + 0x15c); self.assertIn('+0x14', why)
         for p, h, game_scale, want in self.CASES:

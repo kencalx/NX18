@@ -130,7 +130,7 @@ int main(void) { @autoreleasepool {
             uint64_t rid2[2] = {0}, ridc[2] = {0}; int same = 1, types = 1;
             for (int k = 0; k < 20; k++) {
                 id<MTLTexture> t = tex_by_id(aid); uint64_t a = 0, c = 0;
-                id<MTLTexture> v2 = tex_fit(aid, t, MTLTextureType2D, &a), vc = tex_fit(aid, t, MTLTextureTypeCube, &c);
+                id<MTLTexture> v2 = tex_fit(aid, t, MTLTextureType2D, NVN_DPF_FLOAT, &a), vc = tex_fit(aid, t, MTLTextureTypeCube, NVN_DPF_FLOAT, &c);
                 types &= v2.textureType == MTLTextureType2D && vc.textureType == MTLTextureTypeCube && vc.arrayLength == 1 && v2.parentTexture == vc.parentTexture;
                 if (k == 0) { rid2[on] = a; ridc[on] = c; } else same &= a == rid2[on] && c == ridc[on];
             }

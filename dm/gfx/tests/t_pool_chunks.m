@@ -61,6 +61,22 @@ int main(void) { @autoreleasepool {
     CHECK("a long range in one buffer", big.length >= 100 * MB && g_npool == n1 + 1);
     id<MTLBuffer> again = look(base + 300 * MB + 4096, 4096);
     CHECK("its stride keeps the long chunk", again == big);
+    {   // a chunk Metal refuses (g_pool_refuse 1): made over a remapped view of the same pages, not left out (a GPU write through it lands in the guest's memory); with the
+        // view refused too (2): no chunk
+        uint64_t ra = base + 700 * MB; void *rb = NULL; uint64_t ro = 0;
+        g_pool_refuse = 1; int got = mtl_addr(ra, 4096, &rb, &ro); g_pool_refuse = 0;
+        id<MTLBuffer> rv = (__bridge id<MTLBuffer>)rb;
+        CHECK("a refused chunk: made over a remapped view", got && rv && (uint64_t)(uintptr_t)rv.contents + ro != ra);
+        if (got && rv) {
+            T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_copy(cb);
+            t4_use(cb, rv), [ce fillBuffer:rv range:NSMakeRange(ro, 4096) value:0x5a]; t4_end(cb, ce); t4_wait(cb);
+            int same = 1; for (int i = 0; i < 4096; i++) same &= mem[700 * MB + i] == 0x5a;
+            CHECK("the view's GPU write is in the guest's memory", same);
+        }
+        void *nb = NULL; uint64_t no = 0;
+        g_pool_refuse = 2; int got2 = mtl_addr(base + 800 * MB, 4096, &nb, &no); g_pool_refuse = 0;
+        CHECK("a chunk refused twice: none", !got2);
+    }
     // The pool's end
     CHECK("past the end: not found", !mtl_gpu_addr(base + GB - 8, 64, &mb, &mo, &gpu));
     CHECK("at the end: found", mtl_gpu_addr(base + GB - 8, 8, &mb, &mo, &gpu));

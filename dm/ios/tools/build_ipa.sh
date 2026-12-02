@@ -9,6 +9,9 @@
 #   DM_SHADER_FILES=1 packs an NVN game's shader library as its separate files, msl/b-<chain>/, not as the one file b-<chain>.img, for install tools that cannot copy a large file (AltServer; pack_ipa.py --shader-files); default: off
 #   DM_PROFILE_SEED=<folder> (the NSP script's --profile-seed, NX 18 Beam's IPA for other install tools) is the player's NX 18 Profile: a folder holding profile.stamp is packed as DmIOS.app/NX18ProfileSeed, which the app
 #   takes on its first start or when it is newer (NX18Profile.applySeed); the Xcode route copies it in stage_resources.sh. Without one the IPA has none
+#   DM_CONTROLS_SEED=<folder> (the NSP script's --controls-seed) is the player's controls for all their games, the same way: a folder holding controls.txt is packed as DmIOS.app/NX18ControlsSeed (NX18Controls.applySeed)
+#   DM_GAME_CONTROLS_SEED=<folder> (the NSP script's --game-controls-seed) is this game's own controls from Beam's game page: a folder holding touch_layout.txt or controls.txt is packed as
+#   DmIOS.app/NX18GameControlsSeed (NX18TouchLayout.applySeed, NX18Controls.applyGameSeed)
 #   DM_ENTITLEMENTS=<plist> is the unsigned IPA's entitlements, signed ad-hoc into the executable (default: Increased Memory Limit and Extended Virtual Addressing, which need a paid developer account; an empty string = none)
 #   AOC=add-on content directory (default $W/data/aoc; when it exists it goes to DmIOS.app/aoc/<index>/; an empty string = none), GFXAPI=nvn (the default; NX 18 renders NVN games only, and another value stops the build)
 #   The app name is the game name in the base NSP's control data ($W/data/v0/control.nacp, else the one next to the RomFS), the app version is the display version in the packed game's control data (the one next to the RomFS:
@@ -25,7 +28,7 @@
 #   both are also the launcher's defaults (dm/launcher.json from dm/games/settings.py; the player's choice there wins over them, Documents/env.txt over the choice);
 #   the IPA name, code modules, RomFS marker and shader tables come from the game profile
 #   DM_DEVICE=iphone | ipad is the device the app is built for (tools/devices.py; the NSP script's --device): iphone (the default) is the A20 build, as always; ipad the build for iPads with an
-#   M3 or later: -mcpu=apple-m3 and the iPad family only (DM_CPU / DM_DEVICE_FAMILY in Gen/dm.xcconfig), the M3 / M4 / M5 and A20 Pro GPUs' pipeline archive unless DM_PSO_GPUS names others, DMDevice ipad
+#   M3 or later: -mcpu=apple-m3 and the iPad family only (DM_CPU / DM_DEVICE_FAMILY in Gen/dm.xcconfig), the M3 / M4 / M5 GPUs' pipeline archive unless DM_PSO_GPUS names others, DMDevice ipad
 #   in Info.plist, the IPA <name>-iPad.ipa, and its own pkg-ipad, xcode-dd-ipad, pso/bundle-ipad and Xcode project folder (xcode-ipad), so either build leaves the other's as it is. The project's
 #   "Check the CPU target" phase stops an iPad build that holds an instruction the M3 lacks (tools/cpu_scan.py)
 #   PROGRAMS_TSV=<file> (the NSP script, a multi-program application: Super Mario 3D All-Stars): one app holding several programs, one row each, "<index>\t<profile>\t<patched>\t<RomFS>\t<iOS shaders>\t<graphics API>",
@@ -200,6 +203,8 @@ if [ -n "${DM_LOGO:-}" ] && [ -f "$DM_LOGO" ]; then case "$(printf %s "$DM_LOGO"
 if [ -n "${DM_ABOUT:-}" ] && [ -f "$DM_ABOUT" ]; then cp "$DM_ABOUT" Gen/dm/about.json || die "copy DM_ABOUT"; t "About this game: $DM_ABOUT"; fi
 if [ -n "${DM_FACTS:-}" ] && [ -f "$DM_FACTS" ]; then cp "$DM_FACTS" Gen/dm/facts.json || die "copy DM_FACTS"; t "About facts: $DM_FACTS"; fi   # age ratings, tested line, known issue, mod credits (dm/tools/about_facts.py)
 if [ -n "${DM_MANUAL:-}" ] && [ -f "$DM_MANUAL" ]; then cp "$DM_MANUAL" Gen/dm/manual.pdf || die "copy DM_MANUAL"; t "manual: $DM_MANUAL"; fi
+NX18_MANUAL="$(cd "$(dirname "$0")/../../.." && pwd)/docs/manual/NX18-Manual.pdf"   # the NX 18 Manual, on the NX 18 card in every app (NX18Card.swift NX18Manual)
+if [ -f "$NX18_MANUAL" ]; then cp "$NX18_MANUAL" Gen/dm/nx18-manual.pdf || die "copy the NX 18 Manual"; fi
 # The third-party notices (dm/tools/third_party_notices.py): every app carries them as DmIOS.app/dm/ThirdPartyNotices.txt, which the settings screen's Acknowledgements shows (GuideViewer.swift)
 cp "$IOS_SOURCE/Resources/ThirdPartyNotices.txt" Gen/dm/ThirdPartyNotices.txt || die "copy the third-party notices"
 # The UI font (DM_UI_FONT, the NSP script's --ui-font): dm/uifont/ui.<ext> in the app, a name that says nothing of the font; not dm/font, the game's shared-font stand-ins. Asked for, so a missing
@@ -261,7 +266,7 @@ COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -
 # DMRelease: NX 18's release name (dm/RELEASE), shown under the game's version on the Gate with the commit
 REL=$(head -n 1 "$DM/RELEASE" 2> /dev/null | tr -d '\r') && [ -n "$REL" ] && { /usr/libexec/PlistBuddy -c "Add :DMRelease string $REL" Gen/Info.plist > /dev/null || die "DMRelease"; }
 case "$MSLDIR" in b-*) /usr/libexec/PlistBuddy -c "Add :DMChain string ${MSLDIR#b-}" Gen/Info.plist > /dev/null || die "DMChain";; esac
-# DMDevice: the device the app is built for (iphone, ipad; tools/devices.py), for Beam and other tools to read from the app or the IPA (the app's code does not read it: the iPhone build stays the same)
+# DMDevice: the device the app is built for (iphone, ipad; tools/devices.py), for Beam and other tools to read from the app or the IPA (main.m's device check reads it to name the build's devices)
 plutil -insert DMDevice -string "$DM_DEVICE" Gen/Info.plist || die "DMDevice"
 # DMBuiltBy / DMBuildID (G17, gate-ui §20.5a): the builder's Profile name at build time (only when the NSP script found one) and a build ID, new for every build (one is made
 # here when the script gave none). plutil takes each value as one argument, so a space or an apostrophe in a name needs no quoting
@@ -342,7 +347,7 @@ if [ -n "${DM_ENTITLEMENTS-default}" ]; then
   t "entitlements in the executable's ad-hoc signature (the install tool re-signs and keeps them)"
 fi
 P=Payload/DmIOS.app
-SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/html --skip $P/jit --skip $P/NX18ProfileSeed)
+SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/html --skip $P/jit --skip $P/NX18ProfileSeed --skip $P/NX18ControlsSeed --skip $P/NX18GameControlsSeed)
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's shader libraries, RomFS, offline HTML pages and nn::jit image under its own folder
   [ "${DM_COPY_ROMFS:-YES}" != NO ] || die "DM_COPY_ROMFS=NO: a game of several programs keeps its programs' files in the app"
   MAPS=("$P=$APP")
@@ -374,6 +379,11 @@ MAPS+=("$P/msl/$MSLDIR=$MSL_IOS/$MSLDIR" "$P=$APP")
 fi
 # The player's NX 18 Profile (DM_PROFILE_SEED): into the app before the IPA is zipped; the install tool's signature then seals it. Never logged beyond "in the app"
 if [ -n "${DM_PROFILE_SEED:-}" ] && [ -f "$DM_PROFILE_SEED/profile.stamp" ]; then MAPS+=("$P/NX18ProfileSeed=$DM_PROFILE_SEED"); t "NX 18 Profile: in the app (NX18ProfileSeed)"; fi
+# The controls for all my games (DM_CONTROLS_SEED), the same way
+if [ -n "${DM_CONTROLS_SEED:-}" ] && [ -f "$DM_CONTROLS_SEED/controls.txt" ]; then MAPS+=("$P/NX18ControlsSeed=$DM_CONTROLS_SEED"); t "controls for all my games: in the app (NX18ControlsSeed)"; fi
+# This game's own controls (DM_GAME_CONTROLS_SEED), the same way
+if [ -n "${DM_GAME_CONTROLS_SEED:-}" ] && { [ -f "$DM_GAME_CONTROLS_SEED/touch_layout.txt" ] || [ -f "$DM_GAME_CONTROLS_SEED/controls.txt" ]; }; then
+  MAPS+=("$P/NX18GameControlsSeed=$DM_GAME_CONTROLS_SEED"); t "this game's own controls: in the app (NX18GameControlsSeed)"; fi
 t "pack IPA (already-compressed game files stored, everything else deflated)"
 # The pulling vertex libraries (<key>_bp, dm/gfx/tools/dmsh_pull.py) serve the hybrid pipelines and the device's prebuild, which every game has, so the libraries go in for every
 # game. IOS_PULL=0 explicitly omits them (a smaller app whose hybrid draws wait and whose prebuild has nothing to build); an IPA with an offline archive (pso/) always carries them, whatever IOS_PULL says (an Xcode build copies them always).

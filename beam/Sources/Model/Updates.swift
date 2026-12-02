@@ -34,9 +34,10 @@ enum BeamUpdate {
     /// "beam-1.2" / "beam-1.2.3" → [1, 2, 3]; nil for any other tag (NX 18's own X2.0 and so on)
     static func version(_ tag: String) -> [Int]? {
         guard tag.hasPrefix("beam-") else { return nil }
-        let parts = tag.dropFirst(5).split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
-        guard !parts.isEmpty, parts.allSatisfy({ $0 != nil }) else { return nil }
-        return parts.map { $0! }
+        let parts = tag.dropFirst(5).split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap { Int($0) }
+        guard !numbers.isEmpty, numbers.count == parts.count else { return nil }   // every part a number
+        return numbers
     }
     static func newer(_ a: [Int], than b: [Int]) -> Bool {
         for i in 0..<max(a.count, b.count) { let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0; if x != y { return x > y } }

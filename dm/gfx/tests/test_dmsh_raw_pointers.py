@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_maxwell_ftz import EXIT, PT, TOOLS, code, sts, s2r_tid, fsetp  # noqa: E402
+from test_dmsh_maxwell_ftz import EXIT, TOOLS, code, sts, s2r_tid, fsetp  # noqa: E402
 from test_dmsh_storage_offset import ldg, mov_c  # noqa: E402
 sys.path.insert(0, str(TOOLS))
 import dmsh_chain  # noqa: E402

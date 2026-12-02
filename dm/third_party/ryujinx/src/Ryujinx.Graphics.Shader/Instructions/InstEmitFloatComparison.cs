@@ -564,21 +564,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     res = context.BitwiseNot(res);
                 }
             }
-            else if ((cond & FComp.Nan) != 0 && (cond & ~FComp.Nan) != FComp.Eq)
-            {
-                // nxnative (upstream NXNative 5cf95ddee): every unordered comparison but EQU is the exact negation of an ordered one (LTU is !(a >= b), NEU is !(a == b)), one
-                // compare instead of cmp || isnan(a) || isnan(b). Exact under the build's -fmetal-math-mode=relaxed, which keeps NaNs
-                Instruction negatedOrdered = (cond & ~FComp.Nan) switch
-                {
-                    FComp.Lt => Instruction.CompareGreaterOrEqual,
-                    FComp.Le => Instruction.CompareGreater,
-                    FComp.Gt => Instruction.CompareLessOrEqual,
-                    FComp.Ne => Instruction.CompareEqual,
-                    FComp.Ge => Instruction.CompareLess,
-                    _ => throw new ArgumentException($"Unexpected condition \"{cond}\"."),
-                };
-                res = context.BitwiseNot(context.Add(negatedOrdered | fpType, Local(), srcA, srcB));
-            }
+            // nxnative: upstream NXNative 5cf95ddee also wrote every unordered comparison but EQU as the negation of an ordered one (NEU as !(a == b)). Not kept (2026-12-01):
+            // Metal's compiler folds a == a to true, so a game's NaN test FSETP.NEU x, x became false and the NaN went on. Bayonetta 3's PS_Cns (bc81affcfed03823) zeroes
+            // its colour where x != x; with the negation its title screen and scene backgrounds came out white on the Mac and the iPhone 18 Pro Max. The unordered forms keep
+            // cmp || isnan(a) || isnan(b) as before, without the isnan of a constant that is not a NaN
             else
             {
                 Instruction inst = (cond & ~FComp.Nan) switch

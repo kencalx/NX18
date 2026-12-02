@@ -35,24 +35,12 @@ enum NX18ProfileName {
     static let refusal = "Letters, digits, spaces and - ' . _ only, up to 10."
 }
 
-struct NX18Stamp: Comparable, Equatable {
-    var generation: Int
-    var device: String
-    init(generation: Int, device: String) { self.generation = generation; self.device = device }
-    init?(_ line: String) {
-        let p = line.split(separator: " ")
-        guard p.count >= 2, let g = Int(p[0]) else { return nil }
-        generation = g; device = String(p[1])
-    }
-    var line: String { "\(generation) \(device)" }
-    static func < (a: NX18Stamp, b: NX18Stamp) -> Bool { a.generation != b.generation ? a.generation < b.generation : a.device < b.device }
-}
-
+// NX18Stamp, the folder's coordinated access and the device id are in LauncherSettings.swift (NX18FolderSync), which the controls for all my games share (remap-design §5)
 @MainActor
 final class NX18Profile: ObservableObject {
     static let shared = NX18Profile()
     nonisolated static let switchKey = "nx18.profile"
-    nonisolated static let deviceKey = "nx18.device"
+    nonisolated static let deviceKey = NX18FolderSync.deviceKey
     nonisolated static let changed = Notification.Name("nx18.profile.changed")
 
     @Published private(set) var name = "Player"
@@ -89,12 +77,7 @@ final class NX18Profile: ObservableObject {
     var pictureURL: URL { local.appendingPathComponent("picture.jpg") }
     var isSet: Bool { name != "Player" || hasPicture }
 
-    nonisolated static var deviceID: String {
-        if let d = UserDefaults.standard.string(forKey: deviceKey), !d.isEmpty { return d }
-        let d = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
-        UserDefaults.standard.set(d, forKey: deviceKey)
-        return d
-    }
+    nonisolated static var deviceID: String { NX18FolderSync.deviceID }
 
     func reload() {
         let n = (try? String(contentsOf: local.appendingPathComponent("name.txt"), encoding: .utf8))?.split(separator: "\n").first.map(String.init) ?? ""
@@ -169,16 +152,7 @@ final class NX18Profile: ObservableObject {
     }
 
     // ---- the NX 18 folder ----
-    nonisolated static func folderURL() -> URL? {
-        #if os(iOS)
-        guard let p = dm_nx18_folder_path(nil) else { return nil }
-        return URL(fileURLWithPath: p, isDirectory: true)
-        #else
-        let f = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("nxnative/nx18-folder")
-        guard let line = (try? String(contentsOf: f, encoding: .utf8))?.split(separator: "\n").first, !line.isEmpty else { return nil }
-        return URL(fileURLWithPath: String(line), isDirectory: true)
-        #endif
-    }
+    nonisolated static func folderURL() -> URL? { NX18FolderSync.folderURL() }
     func refreshFolderState() {
         #if os(iOS)
         var stale: ObjCBool = false
@@ -215,6 +189,10 @@ final class NX18Profile: ObservableObject {
         let pulled = OSAllocatedUnfairLock(initialState: false)   // written by the read, which may finish after a timeout: a lock, not a captured var (Swift 6)
         DispatchQueue.global(qos: .userInitiated).async {
             let c = NX18ProfileSync.pull(local: local, folder: folder); pulled.withLock { $0 = c }
+            if local == NX18Profile.localRoot() { NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: folder) }   // the controls for all my games (remap-design §5): the same look, the Gate takes them (LauncherModel.takeControlsDefault)
+            #if os(iOS)
+            if local == NX18Profile.localRoot(), let tid = NX18TouchLayout.titleID { NX18TouchLayoutSync.pull(local: NX18TouchLayout.localRoot(), folder: folder, titleID: tid) }   // this game's touch layout (TouchLayout.swift): the touch controls read it when the game view is made
+            #endif
             if once { NX18Profile.pullInFlight.withLock { $0 = false } }
             done.signal()
         }
@@ -318,27 +296,13 @@ enum NX18ProfileSync {
         return done.wait(timeout: .now() + timeout) == .timedOut ? nil : result.withLock { $0 }
     }
 
-    static func coordinated(read url: URL, _ body: (URL) -> Void) {
-        var err: NSError?
-        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &err) { body($0) }
-        if let err { fputs("profile: the NX 18 folder could not be read (\(err.code))\n", stderr) }
-    }
-    static func coordinated(write url: URL, _ body: (URL) -> Void) {
-        var err: NSError?
-        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: [], error: &err) { body($0) }
-        if let err { fputs("profile: the NX 18 folder could not be written (\(err.code))\n", stderr) }
-    }
+    static func coordinated(read url: URL, _ body: (URL) -> Void) { NX18FolderSync.coordinated(read: url, "profile", body) }
+    static func coordinated(write url: URL, _ body: (URL) -> Void) { NX18FolderSync.coordinated(write: url, "profile", body) }
 
     // iCloud keeps conflict versions after two offline edits: the version holding the highest stamp stays (for the stamp file itself; other files follow the stamp's
     // winner as written), the others are removed and marked resolved
     static func resolveConflicts(_ url: URL) {
-        guard let others = NSFileVersion.unresolvedConflictVersionsOfItem(at: url), !others.isEmpty else { return }
-        if url.lastPathComponent == "profile.stamp", let cur = readStamp(url) {
-            let best = others.compactMap { v -> (NSFileVersion, NX18Stamp)? in readStamp(v.url).map { (v, $0) } }.max { $0.1 < $1.1 }
-            if let best, best.1 > cur { _ = try? best.0.replaceItem(at: url) }
-        }
-        try? NSFileVersion.removeOtherVersionsOfItem(at: url)
-        for v in others { v.isResolved = true }
+        if url.lastPathComponent == "profile.stamp" { NX18FolderSync.resolveConflicts(url) { readStamp($0) } } else { NX18FolderSync.resolveConflicts(url) }
     }
 }
 

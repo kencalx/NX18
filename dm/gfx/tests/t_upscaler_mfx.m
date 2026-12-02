@@ -208,6 +208,7 @@ int main(void) { @autoreleasepool {
     CHECK(up_mfx_wanted(named) == (on && DM_GAME_UPSCALER_N), "a shader the profile names is swapped exactly when DM_UPSCALER=metalfx (none in a profile without upscalers)");
     CHECK(!up_mfx_wanted(other), "a shader the profile does not name is never swapped");
     // DM_UPSCALER=ab with DM_AB (upstream def4aca69): MetalFX may stand in, and does in every second phase (phase 0 the game's network); without DM_AB the switch is off
+    up_mfx_on();   // the mode is set where the switch is first read, and a profile without upscalers (Luigi's Mansion 3) never reads it: up_mfx_wanted stops at DM_GAME_UPSCALER_N
     if (ab) {
         CHECK(on ? g_up_mfx_mode >= 2 : g_up_mfx_mode == 0, on ? "DM_UPSCALER=ab with DM_AB: an A/B mode" : "DM_UPSCALER=ab without DM_AB: off");
         long ph0 = atomic_load(&g_ab_phase); int ph[4];

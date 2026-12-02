@@ -34,6 +34,24 @@ int main(void) {
     CHECK(gm_settle(GM_OPEN, 0) == GM_OPEN, "open stays open");
     CHECK(gm_settle(GM_CLOSED, GM_A) == GM_CLOSED, "closed stays closed");
 
+    // The controllers' way (gm_pad_route): with Button layout As printed and the sticks swapped, the panel still gets the pad's own A, B and left stick, unmapped, so a
+    // mapping can never lock the player out of the menu; the game gets the mapped state once the menu has closed
+    {
+        pad_map pm = pad_map_parse("printed", "1", "ry", NULL, NULL, NULL, NULL);
+        uint64_t m = DM_BTN_A; int32_t s[4] = {0, DM_STICK_MAX, 0, 0};
+        CHECK(!gm_pad_route(GM_OPEN, &pm, 0, 0, &m, s), "open: to the panel");
+        CHECK(m == DM_BTN_A && s[1] == DM_STICK_MAX && s[3] == 0, "open: unmapped");
+        CHECK(gm_bits(m, s[0], s[1]) == (GM_A | GM_UP), "the panel's A is the pad's Switch A, up is its left stick");
+        m = DM_BTN_B; s[1] = 0;
+        CHECK(!gm_pad_route(GM_SETTLE, &pm, 0, 0, &m, s) && gm_bits(m, s[0], s[1]) == GM_B, "settling: B is still B (the press that closed it)");
+        m = DM_BTN_A; s[0] = 0; s[1] = DM_STICK_MAX; s[2] = s[3] = 0;
+        CHECK(gm_pad_route(GM_CLOSED, &pm, 0, 0, &m, s), "closed: to the game");
+        CHECK(m == DM_BTN_B && s[1] == 0 && s[3] == -DM_STICK_MAX, "closed: as printed, swapped and the camera inverted");
+        m = DM_BTN_A; CHECK(gm_pad_route(GM_CLOSED, &pm, PAD_MAP_NINTENDO, 0, &m, s) && m == DM_BTN_A, "closed, a Nintendo pad: its A");
+        pad_map id = PAD_MAP_IDENTITY; m = DM_BTN_A; s[0] = 5; s[1] = s[2] = s[3] = 0;
+        CHECK(gm_pad_route(GM_CLOSED, &id, 0, 0, &m, s) && m == DM_BTN_A && s[0] == 5, "the defaults: as before");
+    }
+
     printf("t_game_menu_input: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

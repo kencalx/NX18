@@ -6,7 +6,7 @@ A Switch 2 game: v131072, SDK 22.2.0 built for the Switch 2 (`Ounce`), NVN2 API 
 
 | Setting | Where | Why |
 |---|---|---|
-| `mem_alias 0x400000000`, `mem_reserve 0x550000000`, `mem_stack 0x10000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | Splatoon Raiders' split as a starting point; the Switch 2's 9 GB |
+| `mem_alias 0x400000000`, `mem_reserve 0x428000000`, `mem_stack 0x10000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | the Switch 2's 9 GB pool and a 16 GB alias region for iOS (the Mac uses 128 GB; iOS requires `com.apple.developer.kernel.extended-virtual-addressing`); `mem_reserve` keeps only the standard 640 MB beside `mem_alias` (256 MB in front, 128 MB heap, 256 MB stacks) so `DM_ALIAS_SIZE` works on an unentitled iPhone without carrying unused heap ([issue #3525](https://github.com/seedds/nxnative/issues/3525)) |
 | `sys_resource 0x4000000` | `game.tsv` | the NPDM declares 64 MB, so virtual address memory is on |
 | `pad_layout full` | `game.tsv` | the game asks for most of the controller at once |
 | `zip_store .zst:.mp4:.webm:.metallib` | `game.tsv` | the RomFS's files are compressed already |

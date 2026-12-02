@@ -140,12 +140,13 @@ def settings_rules(listed):   # DMSettings: what the launcher accepts as each se
 
 
 def info_plist(a, minos, icon):
-    # LSSupportsGameMode off: macOS's Game Mode holds the GPU at its lowest clock while it is busy (docs/reference/frame-rate.md, macOS Game Mode holds the GPU at its lowest clock)
+    # LSSupportsGameMode on again (owner, 2026-12-02): on macOS 27.3 an OoT run held 60 fps in Game Mode with GPU p50 13.6 ms against 14.1 off, no clock collapse (docs/reference/frame-rate.md,
+    # macOS Game Mode holds the GPU at its lowest clock: the 27.2 finding and the recheck)
     p = {'CFBundleName': a.name, 'CFBundleDisplayName': a.name, 'CFBundleIdentifier': a.bundle_id or f'org.nxnative.{a.title_id.lower()}',
          'CFBundleVersion': a.version or '1.0', 'CFBundleShortVersionString': a.version or '1.0', 'CFBundlePackageType': 'APPL', 'CFBundleExecutable': EXE,
          'CFBundleInfoDictionaryVersion': '6.0', 'LSMinimumSystemVersion': minos, 'LSArchitecturePriority': ['arm64'], 'NSHighResolutionCapable': True,
          'NSBluetoothAlwaysUsageDescription': 'Connect Switch 2 Joy-Con and Pro Controllers over Bluetooth.',
-         'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': False, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1}
+         'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': True, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1}
     if icon: p['CFBundleIconFile'] = 'AppIcon'
     if a.ui_font:   # the UI font in the app and its PostScript name (launcher.c, dm/host/ui_font.h)
         p['DMUIFontFile'] = ui_font_file(a.ui_font)
@@ -424,6 +425,8 @@ def pack(a):
     if a.about: shutil.copyfile(a.about, dm / 'about.json')
     if a.facts: shutil.copyfile(a.facts, dm / 'facts.json')   # About this game's facts: age ratings, tested line, known issue, mod credits
     if a.manual: shutil.copyfile(a.manual, dm / 'manual.pdf')
+    nx18_manual = HERE.parent.parent / 'docs/manual/NX18-Manual.pdf'   # the NX 18 Manual, on the NX 18 card (NX18Card.swift NX18Manual)
+    if nx18_manual.is_file(): shutil.copyfile(nx18_manual, dm / 'nx18-manual.pdf')
     if a.ui_font: (dm / 'uifont').mkdir(); shutil.copyfile(a.ui_font, res / ui_font_file(a.ui_font))   # data only: no extended attributes of the player's copy
     msl_dst = res / 'msl' / (a.msl_name or msl.name)
     old_app = out if out.is_dir() else None

@@ -164,7 +164,7 @@ class LiveMenu(unittest.TestCase):
         self.assertIn('v = e && !strcmp(e, "1");', body(fg, 'static int fg_on(void) {'))   # the switch the launcher's side reads the same way
         # The Mac's start without its window: the Swift side decides (a settings model, this Mac's screens and controllers only with frame generation on or a preset switch)
         launcher = read('dm/mac/launcher.c')
-        self.assertIn('if (shown == 2) { saved_choices(); dm_mac_preset_env(); }', launcher)
+        self.assertIn('if (shown == 2) { saved_choices(); controls_env(); dm_mac_preset_env(); }', launcher)   # the controls for all my games between them (test_controls_default_wiring)
         mac = body(read('dm/mac/Launcher.swift'), 'public func dmMacPresetEnv() {')
         self.assertIn('model.exportPreset()', mac)
         self.assertLess(mac.index('guard LauncherModel.framegenOn || switches || also else { return }'), mac.index('let model = LauncherModel(file.settings)'))   # nothing built without one
@@ -243,6 +243,8 @@ class LiveMenu(unittest.TestCase):
         self.assertIn('int dm_gamepad_touch_hidden(void) {', self.pad)
         why = body(self.front, 'const char *dm_setting_why(const char *env) {')
         live = set(re.findall(r'!strcmp\(env, "(DM_[A-Z0-9_]+)"\)', self.live))
+        if 'pad_map_env(env)' in self.live:   # the Controller rows, answered together (pad_map.h pad_map_envs)
+            live |= set(re.findall(r'"(DM_[A-Z0-9_]+)"', re.search(r'pad_map_envs\[6\] = \{([^}]*)\}', read('dm/host/pad_map.h'))[1]))
         self.assertLessEqual(set(re.findall(r'!strcmp\(env, "(DM_[A-Z0-9_]+)"\)', why)), live, 'a note only for a row the menu shows')
         for call in ('mtl_present_fx_why()', 'mtl_present_sharp_why()', 'mtl_present_aa_why()', 'dm_gamepad_touch_hidden()', 'g_tv_mode_was', 'g_root.ultrawideStretch', 'g_root.split'):
             self.assertIn(call, why)
@@ -271,6 +273,46 @@ class LiveMenu(unittest.TestCase):
         self.assertIn('aa_outcome(live, DM_AA_RAN);', aa)
         for name in ('DM_FX_OFF', 'DM_SHARP_METALFX', 'DM_AA_RAN'):
             self.assertIn(name, read('dm/host/front.h'))
+
+    def test_the_controller_rows_apply_at_once_under_controls(self):   # controller remapping phase 1 (pad_map.h): the Gate's Controls page in the menu, every row live
+        menu = read('dm/ios/Sources/GameMenu.swift'); mac = read('dm/host/front_mac.m'); pad_map = read('dm/host/pad_map.h'); hid = read('dm/host/hle_hid.c')
+        envs = ['DM_PAD_LAYOUT', 'DM_STICK_SWAP', 'DM_STICK_INVERT', 'DM_STICK_DEAD', 'DM_MOTION', 'DM_MOTION_SCALE']
+        rows = settings_rows()
+        for env in envs:
+            with self.subTest(env=env):
+                self.assertIn(rows[env][1], ('choice', 'toggle'))   # the menu offers choice and toggle rows only
+                self.assertEqual(rows[env][5], 'Controls')
+                self.assertIn(f'"{env}"', pad_map)   # pad_map_envs: what dm_setting_live answers for
+        self.assertIn('static const char *const pad_map_envs[6] = {' + ', '.join(f'"{e}"' for e in envs) + '};', pad_map)
+        self.assertIn('LauncherModel.gateController', menu)
+        self.assertIn('static let gateController = [' + ', '.join(f'"{e}"' for e in envs) + ']', read('dm/ios/Sources/LauncherPanel.swift'))
+        # a pick: the host's map read again under the menu's lock and replaced with one atomic store; the phone's sensors follow Motion controls
+        self.assertIn('if (pad_map_env(env)) { if (value) { dm_pad_map_reload(front_env_copy); dm_gamepad_motion_changed(); } return true; }', self.live)
+        self.assertIn('if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }', body(mac, 'bool dm_setting_live(const char *env, const char *value) {'))
+        self.assertIn('atomic_store_explicit(&g_pad_map, pad_map_pack(m), memory_order_release);', body(hid, 'void dm_pad_map_set(pad_map m) {'))
+        self.assertIn('if (!copy(pad_map_envs[i], v[i], sizeof v[i]))', body(hid, 'void dm_pad_map_reload(int (*copy)(const char *name, char *out, size_t cap)) {'))
+        # read from the environment once, on the main thread at the start, before the menu exists; the host's motion reads the start's state, not the live variable
+        self.assertIn('(void)dm_pad_map();', body(self.front, '- (void)startGame {'))
+        self.assertIn('(void)dm_pad_map();', body(mac, 'static void pads_start(void) {'))
+        self.assertIn('g_motion_off = dm_pad_map_motion_started_off();', body(hid, 'static void motion_env(void) {'))
+        self.assertNotIn('getenv("DM_MOTION")', body(hid, 'static void motion_env(void) {'))
+        self.assertIn('!(dm_pad_map().flags & PAD_MAP_MOTION_OFF)', body(self.pad, 'static void sensors_apply(void) {'))
+        # Motion controls turned on after a start with motion off waits for the next start, and says so on both menus (front_setting.h)
+        self.assertIn('"Turns on at the next start"', body(read('dm/host/front_setting.h'), 'static inline const char *front_setting_motion_why(const char *env, int started_off, int on) {'))
+        for front in (self.front, mac): self.assertIn('front_setting_motion_why(env, dm_pad_map_motion_started_off()', body(front, 'const char *dm_setting_why(const char *env) {'))
+        # the menu's row: Controls, the Controller group (the customized line first) and the Touch controls group
+        group = body(menu, '@MainActor private func controlsRow(_ m: LauncherModel, _ controller: [GameMenuItem], _ touch: [(setting: Setting, item: GameMenuItem)]) -> GameMenuItem {')
+        for part in ('title: "Controls"', 'heading: "Controller"', 'heading: "Touch controls"', '"This controller is customized in Settings."', 'm.facts.customized == true', 'm.gateControlsValue', 'summary: true'):
+            self.assertIn(part, group)
+        self.assertIn('controllerEnvs.contains(s.env)', body(menu, '@MainActor func gameMenuSections() -> [GameMenuSection] {'))
+        self.assertIn('name: .GCControllerUserCustomizationsDidChange', read('dm/ios/Sources/GameMenuPanel.swift'))
+        # the game alone gets the map: the iPhone's chord, joining and the prompt read the pad first, its in-game panel reads GameController itself
+        read_pad = body(self.pad, 'static void read_pad(GCController *c) {')
+        self.assertLess(read_pad.index('pad_chord(c, pad_buttons(c))'), read_pad.index('pad_map_apply('))
+        self.assertLess(read_pad.index('if (cp_poll()) return;'), read_pad.index('pad_map_apply('))
+        self.assertLess(read_pad.index('pad_map_apply('), read_pad.index('dm_pad_set_player('))
+        self.assertIn('pad_map_apply(&pm, PAD_MAP_NINTENDO, S2_DEAD_SHARE, &m, st);', body(self.pad, 'static void s2pad_read(s2_pad *d) {'))
+        self.assertNotIn('dm_pad_map', read('dm/ios/Sources/GameMenuPanel.swift'))
 
     def test_the_touch_controls_rows_are_one_row_opening_a_page(self):   # the in-game menu only: the settings screen keeps its three rows
         menu = read('dm/ios/Sources/GameMenu.swift'); panel = read('dm/ios/Sources/GameMenuPanel.swift')

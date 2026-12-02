@@ -4,7 +4,8 @@
 // descriptor stay. Its entry goes at once and its ID's view with it, but its object waits in the deferred-release queue for the open submission's fence; the next use makes it
 // again from guest memory, and a copy of it reads the bytes the CPU wrote. Then the commit itself releases the one bound lately once it too has been unused for the wait.
 // Run with DM_NVN_IDLE_TEX_MB unset and =0 (check_t_idle_tex): at 0 nothing goes at all. With T_IDLE_FOOT=1 the headroom stays high and the footprint goes over the cap instead
-// (DM_NVN_IDLE_TEX_FOOT_MB, given 1000 MB here): under the cap nothing goes, over it the same one goes, with the footprint cap's line; =0 off: nothing goes
+// (DM_NVN_IDLE_TEX_FOOT_MB, given 1000 MB here): under the cap nothing goes, over it the same one goes, with the footprint cap's line; =0 off: nothing goes. Last, without
+// T_IDLE_FOOT, sustained memory pressure (TIDLE_PRESS_DS, upstream NXNative 65edb5af7) with the headroom high
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -125,6 +126,32 @@ int main(void) { @autoreleasepool {
         uint64_t n1 = g_tidle_n;
         g_tu_now = 200; g_tidle_at = 0; g_tidle_foot_last = 0; mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "a submission completes");
         CHECK(!live(T_RECENT) && g_tidle_n - n1 >= 1 && live(T_GPU) && live(T_POOL) && live(T_DISPLAY) && live(T_PIN), "the commit releases it once it too is idle, the others still stay");
+    }
+    // Sustained memory pressure (upstream NXNative 65edb5af7): with the headroom high, a pressure event at the action level (iOS a warning, the Mac critical) finds both textures
+    // in use, and its trim and sweep free neither. With no second event, once one has been unused for TIDLE_PRESS_DS the sweep every TIDLE_PRESS_NS releases it, counted as a
+    // pressure release; the one still bound, the GPU-written, pool-named, display and pinned ones stay. A warning on the Mac does not sweep, and back to normal nothing goes
+    if (!by_foot) {
+        g_fake = 4ull << 30; g_tu_now = 1000; bind(T_IDLE); bind(T_RECENT);
+        uint64_t p0 = g_tidle_press_n, n2 = g_tidle_n;
+        #define PRESS_COMMIT() do { g_tidle_at = 0; mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "a submission completes"); } while (0)
+        if (!TARGET_OS_IPHONE) {
+            mtl_pressure(1); g_tu_now = 1000 + TIDLE_PRESS_DS + 1; bind(T_RECENT); g_tidle_press_at = 0; PRESS_COMMIT();
+            CHECK(live(T_IDLE) && g_tidle_press_n == p0 && g_tidle_n == n2, "the Mac: a warning alone does not sweep");
+            g_tu_now = 2000; bind(T_IDLE); bind(T_RECENT);
+        }
+        uint32_t t0 = g_tu_now;
+        mtl_pressure(TARGET_OS_IPHONE ? 1 : 2); g_tidle_press_at = 0; PRESS_COMMIT();
+        CHECK(live(T_IDLE) && live(T_RECENT) && g_tidle_press_n == p0 && (g_tidle_press_at || !on), "both in use: the event's trim and the first pressure sweep free neither");
+        g_tu_now = t0 + TIDLE_PRESS_DS + 1; bind(T_RECENT); PRESS_COMMIT();
+        CHECK(live(T_IDLE) && g_tidle_press_n == p0, "a pressure sweep waits TIDLE_PRESS_NS after the last");
+        g_tidle_press_at = 0; PRESS_COMMIT();
+        if (on) {
+            CHECK(!live(T_IDLE) && g_tidle_press_n == p0 + 1 && g_tidle_press_bytes > 0, "pressure held, no new event: the texture unused for 30 s goes, counted as a pressure release");
+            CHECK(live(T_RECENT) && live(T_GPU) && live(T_POOL) && live(T_DISPLAY) && live(T_PIN), "the one still bound and the GPU-written, pool-named, display and pinned ones stay");
+        } else CHECK(live(T_IDLE) && g_tidle_press_n == p0, "DM_NVN_IDLE_TEX_MB=0: no pressure sweep either");
+        mtl_pressure(0); bind(T_IDLE); g_tu_now += TIDLE_PRESS_DS + 1; bind(T_RECENT); g_tidle_press_at = 0; uint64_t p1 = g_tidle_press_n; PRESS_COMMIT();
+        CHECK(live(T_IDLE) && g_tidle_press_n == p1, "back to normal: no pressure sweep");
+        #undef PRESS_COMMIT
     }
     mtl_tex_unpin(((tex_t *)&tex[T_PIN])->serial);
     h_nvnCommandBufferFinalize(&cmd);

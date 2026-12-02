@@ -153,7 +153,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     alarm(30); setbuf(stdout, NULL);
     int fast = !(argc > 1 && !strcmp(argv[1], "feedback"));
     if (!fast) setenv("DM_NVN_FAST_WAKE", "0", 1);
-    setenv("DM_PRESENT_SNAP", "0", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_RT", "0", 1); setenv("DM_FRAME_WG", "0", 1);
+    setenv("DM_PRESENT_SNAP", "0", 1); setenv("DM_PRESENT_REPEAT", "0", 1);   // the profile's present_repeat (Bananza, Star Fox, Mario Kart World) turns the snapshots on whatever DM_PRESENT_SNAP says
+    setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_RT", "0", 1); setenv("DM_FRAME_WG", "0", 1);
     mtl_init();
     NVNdeviceBuilder db = {0}; h_nvnDeviceBuilderSetDefaults(&db); CHECK(h_nvnDeviceInitialize(&dev, &db), "device initialized");
     NVNqueueBuilder qb = {0}; h_nvnQueueBuilderSetDefaults(&qb); h_nvnQueueBuilderSetDevice(&qb, &dev);

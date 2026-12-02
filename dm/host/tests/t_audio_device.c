@@ -142,7 +142,7 @@ static OSStatus mock_aogpds(AudioObjectID id, const AudioObjectPropertyAddress *
     (void)id; (void)pa; (void)q; (void)qd; (void)sz; return kAudioHardwareUnknownPropertyError;   // device lists: none (DM_AUDIO_DEVICE is unset here)
 }
 static OSStatus mock_init(AudioUnit au) { assert(au == fake_au()); return unit.init_error; }
-static dispatch_semaphore_t start_entered, start_allowed, guest_returned, device_stopped, guest_closed, device_disposed;
+static dispatch_semaphore_t start_entered, start_allowed, stop_entered, stop_allowed, guest_returned, device_stopped, guest_closed, device_disposed;
 static OSStatus start_result;
 // free_run (route_change): the mock device calls back from a thread of its own every 5 ms while started, from 20 ms after its start (the system bringing the route up); a route switch
 // (dev_gap) stops its callbacks until the unit is started again. A stop waits out a callback in flight, as AudioOutputUnitStop does
@@ -162,6 +162,8 @@ static OSStatus mock_start(AudioUnit au) {
 static OSStatus mock_stop(AudioUnit au) {
     assert(au == fake_au());
     if (atomic_load(&free_run)) { atomic_store(&dev_running, 0); while (atomic_load(&dev_in_cb)) sched_yield(); }
+    if (stop_entered) dispatch_semaphore_signal(stop_entered);   // blocked_stop: a device that blocks in its stop (a USB / HAL device)
+    if (stop_allowed) dispatch_semaphore_wait(stop_allowed, DISPATCH_TIME_FOREVER);
     if (device_stopped) dispatch_semaphore_signal(device_stopped);
     return noErr;
 }
@@ -194,6 +196,12 @@ static void *guest_start(void *out) {
 static void *guest_close(void *out) { h_au_Close(out); dispatch_semaphore_signal(guest_closed); return NULL; }
 static int signaled(dispatch_semaphore_t s, int seconds) {
     return dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC)) == 0;
+}
+// Close of an output whose device plays: Close returns at once and the stop's worker disposes the unit (au_stop_device). Wait for that before the next step reads the mock unit
+static void close_playing(void *out) {
+    dispatch_semaphore_t d = dispatch_semaphore_create(0); device_disposed = d;
+    h_au_Close(out); assert(signaled(d, 5));
+    device_disposed = NULL; dispatch_release(d);
 }
 static void blocked_start(void *out) {
     start_entered = dispatch_semaphore_create(0);
@@ -305,12 +313,105 @@ static void start_during_slow_tick(void) {
         while (atomic_load(&g_wd_slow) < slow0 + 2 && now_ns() < until) { au_render(a, NULL, NULL, 0, 1, &bl); usleep(1000); }
         assert(atomic_load(&g_wd_slow) >= slow0 + 2);
     }
-    h_au_Close(out); assert(signaled(device_stopped, 1));
+    close_playing(out); assert(signaled(device_stopped, 1));
     dispatch_release(start_entered); dispatch_release(start_allowed); dispatch_release(guest_returned); dispatch_release(device_stopped);
     start_entered = start_allowed = guest_returned = device_stopped = NULL;
     puts("audio watchdog: a start during a 250 ms wait is handed to the device at once");
 }
 
+static void route_drained(void *p);
+static void *guest_stop(void *out) { h_au_Stop(out); dispatch_semaphore_signal(guest_returned); return NULL; }
+static int lock_is_free(void) {   // g_aos_lock can be taken within a second: no holder is inside the device's stop
+    uint64_t until = now_ns() + NSEC_PER_SEC; int got;
+    while (!(got = !pthread_mutex_trylock(&g_aos_lock)) && now_ns() < until) usleep(1000);
+    if (got) pthread_mutex_unlock(&g_aos_lock);
+    return got;
+}
+// The device takes over: its start returns, then callbacks arrive until the watchdog hands the queue to it (BK_AU). 1 when it did within two seconds
+static int device_plays(aout *a, AudioBufferList *bl) {
+    uint64_t until = now_ns() + 2 * NSEC_PER_SEC; int bk;
+    do { au_render(a, NULL, NULL, 0, 1, bl); usleep(2000); pthread_mutex_lock(&g_aos_lock); bk = a->backend; pthread_mutex_unlock(&g_aos_lock); } while (bk != BK_AU && now_ns() < until);
+    return bk == BK_AU;
+}
+// A device that blocks in AudioOutputUnitStop (upstream NXNative 1dae211a9; a USB or HAL device, issue #1030) holds nothing up: the stop runs on a worker, off g_aos_lock. The game's
+// Stop returns at once; when the watchdog finds the device stalled, the silent sink releases the game's buffers while the stop still blocks; a late callback of the stopping device
+// outputs silence and takes nothing from the queue; a reset meanwhile replaces the unit only once the stop has returned, and then starts it; Close returns at once and leaves the
+// unit and the output to the stop's worker
+static void blocked_stop(void) {
+    atomic_store(&free_run, 0); start_result = noErr;
+    unit.device = 1; unit.rate = 48000; unit.range = (AudioValueRange){15, 4096}; unit.frames = 512; unit.route_ch = 2;
+    uint32_t out[16] = {0}; uint8_t prm[16]; h_au_InitParam(prm);
+    assert(h_au_OpenDef0(out, prm) == RES_OK);
+    aout *a = ao(out);
+    dispatch_sync_f(route_queue(), NULL, route_drained);
+    start_entered = dispatch_semaphore_create(0); start_allowed = dispatch_semaphore_create(0);
+    stop_entered = dispatch_semaphore_create(0); stop_allowed = dispatch_semaphore_create(0);
+    guest_returned = dispatch_semaphore_create(0); device_stopped = dispatch_semaphore_create(0);
+    guest_closed = dispatch_semaphore_create(0); device_disposed = dispatch_semaphore_create(0);
+    int16_t samples[2] = {-1, -1};
+    AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof samples, samples}}};
+    pthread_t guest;
+
+    // 1. The game's own Stop while the device plays: it returns although the device's stop blocks, and the lock is free meanwhile
+    assert(!pthread_create(&guest, NULL, guest_start, out));
+    assert(signaled(start_entered, 2)); dispatch_semaphore_signal(start_allowed); pthread_join(guest, NULL); assert(signaled(guest_returned, 2));
+    assert(device_plays(a, &bl));
+    assert(!pthread_create(&guest, NULL, guest_stop, out));
+    assert(signaled(stop_entered, 2) && signaled(guest_returned, 1) && lock_is_free());
+    pthread_join(guest, NULL);
+    pthread_mutex_lock(&g_aos_lock); assert(a->start_phase == AU_STOPPING && a->backend == BK_NONE && atomic_load(&a->hold_device)); pthread_mutex_unlock(&g_aos_lock);
+    // Start again while that stop still blocks: the silent sink plays at once, and the unit starts only when the stop has returned
+    assert(!pthread_create(&guest, NULL, guest_start, out)); pthread_join(guest, NULL); assert(signaled(guest_returned, 2));
+    assert(!signaled(start_entered, 0));
+    dispatch_semaphore_signal(stop_allowed);
+    assert(signaled(device_stopped, 2) && signaled(start_entered, 2));
+    dispatch_semaphore_signal(start_allowed);
+    assert(device_plays(a, &bl));
+
+    // 2. The device stops calling back: the watchdog (300 ms) hands the queue to the silent sink and asks for the stop, which blocks. Buffers are released meanwhile
+    assert(signaled(stop_entered, 3) && lock_is_free());
+    pthread_mutex_lock(&g_aos_lock); assert(a->backend == BK_NULL && a->start_phase == AU_STOPPING && a->stalled && a->retry_at); pthread_mutex_unlock(&g_aos_lock);
+    static int16_t pcm[480 * 2];
+    for (unsigned i = 0; i < sizeof pcm / sizeof *pcm; i++) pcm[i] = 4321;
+    aout_buf b = {.ptr = pcm, .cap = sizeof pcm, .size = sizeof pcm};
+    assert(h_au_Append(out, &b));
+    uint64_t until = now_ns() + NSEC_PER_SEC; aout_buf *released;
+    while (!(released = h_au_Released(out)) && now_ns() < until) usleep(1000);
+    assert(released == &b);
+    // A late callback of the stopping device: silence, and the queue untouched
+    static int16_t pcm2[RATE * 2];
+    for (unsigned i = 0; i < sizeof pcm2 / sizeof *pcm2; i++) pcm2[i] = 4321;
+    aout_buf b2 = {.ptr = pcm2, .cap = sizeof pcm2, .size = sizeof pcm2};
+    assert(h_au_Append(out, &b2));
+    samples[0] = samples[1] = -1; au_render(a, NULL, NULL, 0, 1, &bl);
+    assert(!samples[0] && !samples[1]);
+    // A media services reset while the stop blocks: the unit is replaced only once the stop has returned, then started
+    unsigned disposals = unit.disposals;
+    dm_audio_reset(); assert(unit.disposals == disposals && lock_is_free());
+    dispatch_semaphore_signal(stop_allowed);
+    assert(signaled(device_stopped, 2) && signaled(start_entered, 2) && unit.disposals == disposals + 1);
+    dispatch_semaphore_signal(start_allowed);
+    a = ao(out); assert(device_plays(a, &bl));
+
+    // 3. Stalled again, and Close while the stop blocks: Close returns at once, and the stop's worker disposes the unit and frees the output
+    assert(signaled(stop_entered, 3));
+    assert(!pthread_create(&guest, NULL, guest_close, out));
+    assert(signaled(guest_closed, 2)); pthread_join(guest, NULL);
+    assert(!object.key && unit.disposals == disposals + 1);
+    pthread_mutex_lock(&g_aos_lock); for (int i = 0; i < AOMAX; i++) assert(g_aos[i] != a); pthread_mutex_unlock(&g_aos_lock);
+    dispatch_semaphore_signal(stop_allowed);
+    assert(signaled(device_stopped, 2) && signaled(device_disposed, 2) && unit.disposals == disposals + 2);
+
+    dispatch_release(device_disposed); device_disposed = NULL; dispatch_release(guest_closed); dispatch_release(device_stopped); device_stopped = NULL;
+    dispatch_release(guest_returned); dispatch_release(stop_allowed); stop_allowed = NULL; dispatch_release(stop_entered); stop_entered = NULL;
+    dispatch_release(start_allowed); dispatch_release(start_entered);
+    puts("audio stop off the lock: Stop, the watchdog's stall, a reset and Close all return while the device blocks in its stop; the silent sink releases buffers meanwhile");
+}
+// The unit's stop runs on a worker, off g_aos_lock (au_stop_device): wait for it to return and put the output back to AU_IDLE. Called with g_aos_lock held, which the worker needs
+static void stop_returned(aout *o) {
+    uint64_t until = now_ns() + 5 * NSEC_PER_SEC;
+    while (o->start_phase == AU_STOPPING) { pthread_mutex_unlock(&g_aos_lock); assert(now_ns() < until); usleep(200); pthread_mutex_lock(&g_aos_lock); }
+}
 // The watchdog's pass, before any output opens (so before its thread starts): a 250 ms tick with no new callback only suspects a stall; the 50 ms tick after it decides, as before, on 200 ms without one
 static void watchdog_ticks(void) {
     const char *wd_env = getenv("DM_AUDIO_WD_MS"); char wd_keep[16] = ""; if (wd_env) snprintf(wd_keep, sizeof wd_keep, "%s", wd_env);
@@ -333,7 +434,8 @@ static void watchdog_ticks(void) {
     t += 250 * ms; assert(!wd_pass(t, 250 * ms, 250) && a.backend == BK_AU);   // the device stops calling back: suspected
     t += 50 * ms; assert(!wd_pass(t, 50 * ms, 50));   // 300 ms without a callback on a 50 ms tick: the stall, as before
     assert(a.backend == BK_NULL && a.stalled && signaled(device_stopped, 1));
-    null_stop(&a); a.stalled = 0; a.backend = BK_AU; a.wd_n = atomic_load(&a.cb_n); a.wd_t = t;
+    assert(a.start_phase == AU_STOPPING || a.start_phase == AU_IDLE); stop_returned(&a); assert(a.start_phase == AU_IDLE && a.retry_at);
+    null_stop(&a); a.stalled = 0; a.retry_at = 0; a.retry_ms = 0; a.backend = BK_AU; atomic_store(&a.hold_device, 0); a.wd_n = atomic_load(&a.cb_n); a.wd_t = t;
     t += 50 * ms; atomic_fetch_add(&a.cb_n, 1); assert(wd_pass(t, 50 * ms, 50));
     t += 50 * ms; a.start_phase = AU_WAIT_CALLBACK; assert(!wd_pass(t, 50 * ms, 50) && a.start_phase == AU_WAIT_CALLBACK);   // a start waiting for its first callback is never the healthy tick
     a.start_phase = AU_IDLE; a.wd_n = atomic_load(&a.cb_n); a.wd_t = t;
@@ -348,13 +450,15 @@ static void watchdog_ticks(void) {
     t += 50 * ms; assert(!wd_pass(t, 50 * ms, 50) && a.backend == BK_NULL && signaled(device_stopped, 1));
     printf("stall decided %.0f ms after the last callback (the log's figure: %.0f ms)\n", (t - last_cb) / 1e6, (t - a.wd_t) / 1e6);
     assert(t - last_cb <= 350 * ms && t - a.wd_t == t - last_cb);
-    null_stop(&a); a.stalled = 0; a.backend = BK_AU; a.wd_n = atomic_load(&a.cb_n); a.wd_t = t;
+    assert(a.start_phase == AU_STOPPING || a.start_phase == AU_IDLE); stop_returned(&a); assert(a.start_phase == AU_IDLE && a.retry_at);
+    null_stop(&a); a.stalled = 0; a.retry_at = 0; a.retry_ms = 0; a.backend = BK_AU; atomic_store(&a.hold_device, 0); a.wd_n = atomic_load(&a.cb_n); a.wd_t = t;
     // The last callback 40 ms before a healthy pass: the device still calls back; the next pass suspects and the 50 ms one after it decides, and the log gives the full 340 ms
     t += 50 * ms; atomic_fetch_add(&a.cb_n, 1); assert(wd_pass(t, 50 * ms, 50));
     t += 250 * ms; atomic_store(&a.cb_t, t - 40 * ms); atomic_fetch_add(&a.cb_n, 1); assert(wd_pass(t, 250 * ms, 250) && a.wd_t == t - 40 * ms);
     t += 250 * ms; assert(!wd_pass(t, 250 * ms, 250) && a.backend == BK_AU);
     t += 50 * ms; assert(!wd_pass(t, 50 * ms, 50) && a.backend == BK_NULL && signaled(device_stopped, 1) && t - a.wd_t == 340 * ms);
-    null_stop(&a); a.stalled = 0; a.backend = BK_AU; a.wd_n = atomic_load(&a.cb_n); a.wd_t = t;
+    assert(a.start_phase == AU_STOPPING || a.start_phase == AU_IDLE); stop_returned(&a); assert(a.start_phase == AU_IDLE && a.retry_at);
+    null_stop(&a); a.stalled = 0; a.retry_at = 0; a.retry_ms = 0; a.backend = BK_AU; atomic_store(&a.hold_device, 0); a.wd_n = atomic_load(&a.cb_n); a.wd_t = t;
     // A stop of the whole process for 600 ms during a 250 ms tick: the pass 850 ms after the last is a late wake-up (more than 150 ms past its tick) and only restarts the count, so the device, whose I/O
     // thread resumes with it, has 200 ms again to call back. Under the old rule (four ticks, 1000 ms) it was a suspicion, and the next 50 ms pass stood the silent sink in at "900 ms"
     t += 50 * ms; atomic_fetch_add(&a.cb_n, 1); assert(wd_pass(t, 50 * ms, 50));
@@ -363,7 +467,8 @@ static void watchdog_ticks(void) {
     t += 50 * ms; atomic_fetch_add(&a.cb_n, 1); assert(wd_pass(t, 50 * ms, 50));
     t += 300 * ms; assert(!wd_pass(t, 300 * ms, 250) && a.backend == BK_AU);   // 50 ms late on a 250 ms tick: still a suspicion, not a late wake-up
     t += 50 * ms; assert(!wd_pass(t, 50 * ms, 50) && a.backend == BK_NULL && signaled(device_stopped, 1));
-    null_stop(&a); a.stalled = 0; a.backend = BK_AU;
+    assert(a.start_phase == AU_STOPPING || a.start_phase == AU_IDLE); stop_returned(&a); assert(a.start_phase == AU_IDLE && a.retry_at);
+    null_stop(&a); a.stalled = 0; a.retry_at = 0; a.retry_ms = 0; a.backend = BK_AU; atomic_store(&a.hold_device, 0);
     g_aos[0] = g_aos[1] = NULL; pthread_mutex_unlock(&g_aos_lock);
     dispatch_release(device_stopped); device_stopped = NULL;
     puts("audio watchdog: 250 ms ticks while called back, a suspicion decided at 50 ms from the last callback's own time, stalls as before, a late wake-up 150 ms past its tick");
@@ -479,7 +584,7 @@ static void route_change(void) {
     rc_state(&backend, &stalled);
     assert(atomic_load(&dev_starts) == s0 && backend == BK_AU && atomic_load(&rc_out->cb_n) > c0 + 20);
     atomic_store(&rc_game_quit, 1); pthread_join(game, NULL);
-    h_au_Close(out);
+    close_playing(out);
     atomic_store(&rc_quit, 1); pthread_join(dev, NULL);
     atomic_store(&free_run, 0);
     puts("audio route change: the unit restarted at once on the new route, its first callback audible, no silent sink and no underrun burst; no restart without a change");
@@ -688,7 +793,8 @@ int main(void) {
     unit.init_error = 0; test_sink_route();
     start_during_slow_tick();
     route_change();
-    puts("audio device: buffer configuration, blocked start, callback handoff, retry and lifecycle passed");
+    blocked_stop();
+    puts("audio device: buffer configuration, blocked start and stop, callback handoff, retry and lifecycle passed");
     return 0;
 }
 

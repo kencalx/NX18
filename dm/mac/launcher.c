@@ -6,7 +6,8 @@
 // (the previous run's kept as <title ID>.prev.log). Environment switches: one KEY=VALUE per line in <Application Support folder>/env.txt, then Resources/dm/env.txt (the first one wins; neither
 // replaces a variable already set), as the iOS app reads Documents/env.txt and dm/env.txt. Then the player's saved choices: launcher.<VAR> strings in the app's preferences domain (its bundle ID), which a
 // front end or a settings window writes, each checked against the bundle's settings (Info.plist DMSettings, from launcher.json) and used only for a variable still unset; DM_SAVED_CHOICES=0 ignores them.
-// So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, the host's tested defaults (docs/frontends.md, Saved choices).
+// So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, the controls for all my games (controls_env, the Controller rows only), the host's
+// tested defaults (docs/frontends.md, Saved choices).
 // Before the host starts, the settings window (dm/mac/Launcher.swift dm_mac_launcher, linked in by pack_app.py) runs in this process and puts the player's settings into the environment; it keeps
 // what the launch environment and the env files set (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window,
 // with the saved choices; so does "Show this window at launch" turned off.
@@ -171,6 +172,40 @@ static int profile_on(CFStringRef domain) {   // nx18.profile in this app's pref
     return on;
 }
 
+// The controls for all my games (NX18-X2.0 remap-design §5; NX18Controls in dm/ios/Sources/LauncherSettings.swift): ~/Library/Application Support/nxnative/Controls/controls.txt,
+// shared by every NX 18 Mac app, KEY=value lines of the Controller rows (and a stamp line, which this skips). For a start without the window, after the saved choices: a
+// Controller row still unset (no launch value, env file or own choice for this game) takes the file's value when this build offers it (DMSettings), with the Profile and NX 18
+// folder switch on for this game (nx18.profile). So the order is the window's: env files, the own choice, the controls for all my games, the tested default. The window's Play
+// puts them in itself (LauncherModel.apply); its opening brings the NX 18 folder's newer copy here (dm/mac/Launcher.swift)
+static const char *const controls_keys[] = {"DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE"};
+static void controls_env(void) {
+    CFArrayRef rules = setting_rules(); CFStringRef domain = CFBundleGetIdentifier(CFBundleGetMainBundle()); const char *home = getenv("HOME");
+    if (!rules || !domain || !home || !*home || !profile_on(domain)) return;
+    char p[PATH_MAX], ln[512];
+    if (snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/Controls/controls.txt", home) >= (int)sizeof p) return;
+    FILE *f = fopen(p, "r"); if (!f) return;
+    while (fgets(ln, sizeof ln, f)) {
+        char *k = ln; while (*k == ' ' || *k == '\t') k++;
+        char *e = k + strlen(k); while (e > k && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        char *eq = strchr(k, '=');
+        if (*k == '#' || !eq) continue;
+        *eq = 0; char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+        for (char *t = eq - 1; t > k && (*t == ' ' || *t == '\t'); t--) *t = 0;
+        int known = 0; for (size_t i = 0; i < sizeof controls_keys / sizeof *controls_keys; i++) known |= !strcmp(k, controls_keys[i]);
+        if (!known || !*v || getenv(k)) continue;   // a launch value, an env file or the player's own choice for this game wins
+        for (CFIndex i = 0; i < CFArrayGetCount(rules); i++) {
+            CFTypeRef rule = CFArrayGetValueAtIndex(rules, i); char env[128];
+            if (!rule_env(rule, env, sizeof env) || strcmp(env, k)) continue;
+            CFStringRef cv = CFStringCreateWithCString(NULL, v, kCFStringEncodingUTF8);
+            if (cv && saved_accepted(rule, cv, v)) { setenv(k, v, 0); fprintf(stderr, "launcher: env %s=%s (all my games)\n", k, v); }
+            else fprintf(stderr, "launcher: the controls for all my games' %s=%s not used: this build does not offer it\n", k, v);
+            if (cv) CFRelease(cv);
+            break;
+        }
+    }
+    fclose(f);
+}
+
 // Cloud saves (dm/host/save_sync.h): the folder DM_SAVE_SYNC names. Two places, as on the iPhone (dm/ios/Sources/CloudSaves.m, dm_cloud_saves_env): this game's own folder
 // (cloudSaves.folder in the app's preferences, chosen on the Gate's Cloud saves page, Launcher.swift) or the Mac's NX 18 folder (nxnative/nx18-folder, one line, written by the
 // NX 18 card and NX 18 Beam). The NX 18 card's This game's saves (nx18.cloud = "shared" or "own") chooses between them; with no choice yet, a game with no own folder uses the
@@ -329,7 +364,7 @@ int main(int argc, char **argv) {
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
     int shown = window ? dm_mac_launcher() : 2;
     if (!shown) return 0;   // Quit: no game
-    if (shown == 2) { saved_choices(); dm_mac_preset_env(); }   // the window's Play sets DM_PRESET and a preset's switches with the settings (LauncherModel.apply); the env files and the launch environment are in by now. It returns at once without frame generation or a preset switch (preset_env)
+    if (shown == 2) { saved_choices(); controls_env(); dm_mac_preset_env(); }   // the window's Play sets DM_PRESET and a preset's switches with the settings (LauncherModel.apply); the env files and the launch environment are in by now. It returns at once without frame generation or a preset switch (preset_env)
     if (shown == 2 && !getenv("DM_PLAY_AT")) {   // the start's timeline (dm/host/hle_lifecycle.c): the window's Play sets it (Launcher.swift); with no window, from the app's opening
         char v[32]; snprintf(v, sizeof v, "%lld.%06ld", (long long)opened.tv_sec, opened.tv_nsec / 1000); setenv("DM_PLAY_AT", v, 1);
     }

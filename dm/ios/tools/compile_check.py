@@ -35,7 +35,7 @@ warn = re.search(r'^\s*WARNING_CFLAGS:\s*([^#\n]+)', open(f'{ios}/project.yml', 
 assert warn, 'no WARNING_CFLAGS in dm/ios/project.yml'
 target = re.search(r'^\s*deploymentTarget:[^\n]*\n\s*iOS:\s*["\']?(\d+(?:\.\d+)*)', open(f'{ios}/project.yml', encoding='utf-8').read(), re.M)   # the app's deployment target, as the Xcode build takes it
 assert target, 'no deploymentTarget iOS in dm/ios/project.yml'
-flags = ['-arch', 'arm64', f'-miphoneos-version-min={target.group(1)}', f'-mcpu={devices.device(os.environ.get("DM_DEVICE"))["cpu"]}', '-fobjc-arc', '-O1'] + shlex.split(warn.group(1)) + list(dict.fromkeys(defs)) + [f'-I{d}' for d in incs + dirs]
+flags = ['-arch', 'arm64', f'-miphoneos-version-min={target.group(1)}', f'-mcpu={devices.device(os.environ.get("DM_DEVICE"))["cpu"]}', '-fobjc-arc', '-fmodules', '-O1'] + shlex.split(warn.group(1)) + list(dict.fromkeys(defs)) + [f'-I{d}' for d in incs + dirs]
 def one(s):
     c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
     if s.endswith('.c'): c[4:4] = ['-std=gnu11']

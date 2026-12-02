@@ -68,7 +68,6 @@ static int fctl_mode(void) {
     if (m < 0) { char e[16]; m = fctl_mode_parse(front_env_copy("DM_FPS_CTL", e, sizeof e) ? e : NULL, 0); atomic_store_explicit(&g_fc_mode, m, memory_order_relaxed); }
     return m;
 }
-static int fctl_on(void) { return fctl_mode() != FCTL_MODE_GAME; }   // the host hands the controller a measure (its rule or the hold)
 int dm_fctl_hold30(void) { return fctl_mode() == FCTL_MODE_HOLD30; }   // hle_nvn.c: the GPU time scale and the clock rescue follow it
 // The top rate: 60 over the lowest interval the controller may take, 30 under the hold (the clock rescue's target, so it leaves a game held at 30 alone)
 int dm_fctl_top_fps(void) { int t = atomic_load_explicit(&g_fc_top, memory_order_relaxed); return t > 30 && dm_fctl_hold30() ? 30 : t; }
