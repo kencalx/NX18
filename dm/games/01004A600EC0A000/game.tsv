@@ -40,3 +40,8 @@ shader_note	Immortals Fenyx Rising shaders
 # No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
 # (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
 tables_from	split
+
+# ---- Frame rate ----
+# Anvil's Switch window asks for present interval 2: the host's display pacing lifts the cap (upstream 388d4f163: 59.75 fps facing the sea at the shore on a Mac, was 9.56)
+fps_target	60
+present_interval	display

@@ -1358,6 +1358,34 @@ int main(void) {
         check(r.ratio_n[1][2] == FSTEP_GPU_FAILS && b0 == FSTEP_SLOW_NONE && b1 == FSTEP_SLOW_RETRY, b);
         r.noretry = 1; check(nvn_fstep_gpu_slowed(&r, 1.5, &q, 1) == FSTEP_SLOW_NONE, "  DM_FSTEP_GPU_RETRY=0 (noretry): no re-check");
     }
+    {   // the screen's verdict after a hold change (upstream 606b8eda4): the 8 presents read back are the old hold's frames, on time until P → P + 1 reaches the screen
+        nvn_fstep_screen sc = {0};
+        nvn_fstep_screen_note_hold(&sc, 1, 10);
+        nvn_fstep_screen_note_hold(&sc, 2, 100);   // stepped up to hold 2 at present 100
+        int pre = nvn_fstep_screen_verdict(&sc, 99, 40.0, 33.3, 0), dropped = nvn_fstep_screen_verdict(&sc, 100, -1, 33.3, 0);
+        int after = nvn_fstep_screen_verdict(&sc, 101, 50.0, 33.3, 0), ok = nvn_fstep_screen_verdict(&sc, 102, 34.0, 33.3, 0), none = nvn_fstep_screen_verdict(&sc, 103, 0, 33.3, 0);
+        snprintf(b, sizeof b, "  screen verdicts: %d before the change, %d dropped at it, %d late after it, %d on time, %d no reading", pre, dropped, after, ok, none);
+        check(pre == 1 && dropped == 1 && after == 2 && ok == 1 && none == 0, b);
+        nvn_fstep_screen_note_hold(&sc, 2, 200);   // the same hold: nothing changes
+        int late12 = 0; for (int i = 0; i < 16; i++) late12 = nvn_fstep_screen_verdict(&sc, 104 + i, 34.0, 33.3, i % 4 != 0);
+        snprintf(b, sizeof b, "  12 of 16 frames started late: verdict %d (k_at %llu)", late12, (unsigned long long)sc.k_at);
+        check(late12 == 2 && sc.k_at == 100, b);
+        nvn_fstep_screen_note_hold(&sc, 3, 300);
+        check(sc.slow_bits == 0 && nvn_fstep_screen_verdict(&sc, 290, -1, 50.0, 1) == 1, "  a new hold clears the late frames and covers its own 8 presents back");
+    }
+    {   // a failed probe steps up at most back to where it started (upstream 606b8eda4): hold 2 at a 30 fps cap, the cap rises to 60 (a probe at once from 2 to 1), and its
+        // frames cost 2.6 vsyncs on the clocks the longer hold left: the step up goes back to 2, not on to 3
+        sim m = {0};
+        for (int i = 0; i < 600; i++) run(&m, 1, 1.5, 2, 2, 0);
+        int k30 = m.s.k; uint64_t u0 = m.s.ups; int first = 0;
+        for (int i = 0; i < 400 && !first; i++) { run(&m, 1, 2.6, 1, 3, 0); if (m.s.ups > u0) first = m.s.k; }
+        snprintf(b, sizeof b, "  failed cap probe: hold %d at 30, %d probe(s), first step up to %d", k30, (int)m.s.probes, first);
+        check(k30 == 2 && m.s.probes >= 1 && first == 2 && m.s.pfk == 0, b);
+        uint64_t u1 = m.s.ups; int second = 0;
+        for (int i = 0; i < 400 && !second; i++) { run(&m, 1, 2.6, 1, 3, 0); if (m.s.ups > u1) second = m.s.k; }
+        snprintf(b, sizeof b, "  still late at hold 2: the next step up goes to %d", second);
+        check(second == 3, b);
+    }
     printf("== %d checks, %d failed ==\n", checks, fail);
     return fail != 0;
 }

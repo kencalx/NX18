@@ -13484,6 +13484,9 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     rmu_lock();
     if (!sp && (id_ >= g_nsreg || !g_sreg_ok[id_])) { os_unfair_lock_unlock(&g_rmu); return; }   // sp NULL: the ID's registration is retired (a finalized sampler pool's range)
+    // The same sampler registered again (games re-register their samplers every frame): a no-op, so its Metal sampler states and the argument blocks that hold them stay
+    // valid (upstream 5478086ee's short-circuit; mtl_reg_tex has its own). memcmp may see padding differ and do the work anyway, never the reverse
+    if (sp && id_ < g_nsreg && g_sreg_ok[id_] && !memcmp(&g_sreg[id_], sp, sizeof *sp)) { os_unfair_lock_unlock(&g_rmu); return; }
     if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc_or_die(g_sreg, n * sizeof *g_sreg, "the sampler registrations"); g_sreg_ok = realloc_or_die(g_sreg_ok, n, "the sampler registrations"); g_sview = realloc_or_die(g_sview, n * sizeof *g_sview, "the sampler registrations"); g_srid = realloc_or_die(g_srid, n * sizeof *g_srid, "the sampler registrations");
         g_sview_w = realloc_or_die(g_sview_w, n * sizeof *g_sview_w, "the sampler registrations"); g_srid_w = realloc_or_die(g_srid_w, n * sizeof *g_srid_w, "the sampler registrations"); g_sbk = realloc_or_die(g_sbk, n * sizeof *g_sbk, "the sampler registrations");
         memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid);
@@ -21870,6 +21873,15 @@ static __attribute__((noinline)) void bl_note(NvShader *sh, int st, const uint64
     if (!pk) { g_bls.slot_full += nslot; g_bls.tab_full += ntab; g_bls.other_full += nother; }
     g_bls.ticks += mach_absolute_time() - t0;
 }
+// A writable buffer image writes guest memory directly: its bytes (from its own offset, past the view's lead) go in the GPU write tracker, so a CPU reader of them waits for the
+// GPU first. The geometry path's indirect draws read their arguments on the CPU (nvn_geometry.inc geo_cpu_hazard): Immortals Fenyx Rising's arguments written through a buffer
+// image were read stale (upstream 388d4f163)
+static void tbuf_note_write(int tid, id<MTLTexture> t, uint32_t lead) {
+    const tex_t *bt = tid >= 0 && tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid].t : NULL;
+    if (!bt || !bt->mem || bt->d.target != NVN_TEXTURE_TARGET_BUFFER || t.width <= lead) return;
+    int bw, bh, bpb = nvn_fmt_bpb(bt->d.format, &bw, &bh);
+    if (bpb > 0) sbw_note((uint64_t)(uintptr_t)bt->mem, (uint64_t)(t.width - lead) * (uint64_t)bpb, SBW_GPU);
+}
 static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) {
     if (nvn_stage == 1 && !metal_vertex && sh->has_alpha && atest_on()) at_bind(en);   // also for a shader without bindings
     if (nvn_stage == 1 && !metal_vertex && sh->has_bz) bz_bind(en);
@@ -21999,6 +22011,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
                 if (b->tbx) { if (tbias) tbias[b->tbx - 1] = lead; }
                 else if (lead) RED_ONCE(119, "buffer image whose view starts %u elements before it (below Metal's view alignment), in shader %s (stage %d) with no offset table entry for it (an array of images, or past %d of them): its accesses land %u elements early",
                                         lead, sh->key, nvn_stage, DMSH_TBIAS_SLOTS, lead);
+                if (b->rw || b->atom) tbuf_note_write(tid, t, lead);
             }
             if (b->atom && !img_atomic_ok(t, b)) {   // see dummy_img_atomic; an unbound slot's write sink is not atomic-capable either
                 if (real) { id<MTLTexture> base = t; while (base.parentTexture) base = base.parentTexture;

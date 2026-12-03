@@ -49,6 +49,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [13 Sentinels: Aegis Rim, Japanese release](010045C014650000/README.md) | `010045C014650000` | 1.00 (base) | 10.8.2 | Vanillaware's engine | NVN |
 | [ACE COMBAT 7: SKIES UNKNOWN DELUXE EDITION (cartridge)](010039301B7E0000/README.md) | `010039301B7E0000` | 1.0.0 (provisional Mac profile) | 15.3.2 | Unreal Engine 4.18.2, trueSKY, CRIWARE, Wwise | NVN |
 | [Apollo Justice: Ace Attorney Trilogy](010020D01B890000/README.md) | `010020D01B890000` | 1.0.1 | 15.3.2 | Capcom's RE Engine, Havok, Wwise | NVN |
+| [Atelier Ryza 2: Lost Legends & the Secret Fairy DX](01004D5023B32000/README.md) | `01004D5023B32000` | 1.1.0 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN |
 | [Avatar Legends: The Fighting Game](0100CBB027BA4000/README.md) | `0100CBB027BA4000` | 1.0.5 | 21.4.1 | Abare Engine, bgfx, FMOD | NVN |
 | [Cadence of Hyrule: Crypt of the NecroDancer featuring The Legend of Zelda](01000B900D8B0000/README.md) | `01000B900D8B0000` | 1.5.0 | 6.5.0 | FMOD | NVN |
 | [Capcom Arcade 2nd Stadium](0100DC60167B4000/README.md) | `0100DC60167B4000` | 1.0.5 | 13.3.0 | Capcom's RE Engine | NVN |
@@ -95,7 +96,12 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Bayonetta](010076F0049A2000/README.md) | `010076F0049A2000` | 1.1 | 3.6.0 | PlatinumGames' engine (Wii U form) | NVN |
 | [Bayonetta 2](01007960049A0000/README.md) | `01007960049A0000` | 1.2 | 3.6.0 | PlatinumGames' engine (Wii U form) | NVN |
 | [Bayonetta 3](01004A4010FEA000/README.md) | `01004A4010FEA000` | 1.2.0 | 13.3.2 | PlatinumGames' engine | NVN |
+| [Library Of Ruina](0100E7A019246000/README.md) | `0100E7A019246000` | 1.03 (provisional Mac profile) | 15.3.2 | Unity 2021.3.19f1 IL2CPP, FMOD | NVN |
 | [Manual Samuel](0100748009A28000/README.md) | `0100748009A28000` | 1.0.0 (base) | 3.5.3 | Unity 5.6.4p2 IL2CPP, FMOD | NVN |
+| [Mini Motorways](01000D3015088000/README.md) | `01000D3015088000` | 1.22 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN |
+| [Risk of Rain 2](010076D00E4BA000/README.md) | `010076D00E4BA000` | 1.4.1 (provisional Mac profile) | 16.2.6 | Unity 2021.3.33f1 IL2CPP, Wwise | NVN |
+| [Risk of Rain](0100AAA00ACBE000/README.md) | `0100AAA00ACBE000` | 1.0.3 | 4.5.0 | — | NVN |
+| [Sifu](01007B5017A12000/README.md) | `01007B5017A12000` | v393216 (provisional Mac profile) | 13.3.2 | Unreal Engine 4.26.2, Wwise | NVN |
 | [The Binding of Isaac: Rebirth](01009BC00C38A000/README.md) | `01009BC00C38A000` | 1.0 (base) | 5.5.0 | its own engine | NVN |
 | [Big Brain Academy: Brain vs. Brain](0100620012D6E000/README.md) | `0100620012D6E000` | 1.2.0 | 11.4.3 | NintendoWare Bezel Engine 1.56 | NVN |
 | [BioShock Remastered](0100AD10102B2000/README.md) | `0100AD10102B2000` | 1.0.2 (provisional Mac profile) | 9.3.1 | Unreal Engine 3 (Blind Squirrel), Scaleform, Bink | NVN |
@@ -224,6 +230,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Tetris Forever](0100FAA020246000/README.md) | `0100FAA020246000` | 1.0.7 (Mac tested) | 21.4.2 | Digital Eclipse's Bakesale Engine, NintendoSDK_movie | NVN |
 | [Ticket to Ride](010081D01E246000/README.md) | `010081D01E246000` | 1.10.0 (Mac tested) | 20.5.19 | Unity 6000.0.60f1 IL2CPP, FMOD | NVN |
 | [Uncharted Waters IV with Power-Up Kit HD Version](0100F0E0136BE000/README.md) | `0100F0E0136BE000` | 1.0.2 (Mac tested) | 10.4.1 | Koei Tecmo's KTGL, KTSL2 | NVN |
+| [Vampire Survivors](010089A0197E4000/README.md) | `010089A0197E4000` | 1.14.111 (Mac opening verified) | 19.3.13 | Unity 6000.0.36f1 IL2CPP, FMOD | NVN |
 | [Voice of Cards: The Beasts of Burden](010022D016030000/README.md) | `010022D016030000` | 1.0.1 (Mac opening verified) | 13.3.5 | Unity 2019.4.36f1 IL2CPP, CRIWARE | NVN |
 | [Voice of Cards: The Forsaken Maiden](0100C39012E2A000/README.md) | `0100C39012E2A000` | 1.0.3 (Mac opening verified) | 12.3.9 | Unity 2019.4.31f1 IL2CPP, CRIWARE | NVN |
 | [Voice of Cards: The Isle Dragon Roars](010071400F836000/README.md) | `010071400F836000` | 1.0.3 (Mac opening verified) | 10.4.1 | Unity 2019.4.18f1 IL2CPP, CRIWARE | NVN |

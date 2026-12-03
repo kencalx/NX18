@@ -54,6 +54,7 @@ void guest_clock_read_wait(void) {}
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return 0; }
 uint64_t dm_entropy64(void) { return 0; }
+int dm_sdk_ounce(void) { return 0; }   // No SDK module is loaded in this fixture (a Switch game).
 int thr_limit_used(void) { return 0; }
 int dm_ue_heap_owns(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; } // No Unreal allocator is installed in this fixture.
 // This fixture calls the SVC dispatcher directly, without rewritten guest gates.
@@ -719,6 +720,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
     atomic_store(&sweep_in_init, 0);
     alias = addresses[0]; stack = info(I_StackAddr); heap = info(I_HeapAddr);
+    assert(info(I_CoreMask) == (dm_sdk_ounce() ? 0x3f : 0x7));
 #if !TARGET_OS_IPHONE
     if (!getenv("DM_ALIAS_SIZE")) assert(info(I_AliasSize) == SWITCH_ALIAS);   // the Mac's alias region is a Switch's, whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
 #endif

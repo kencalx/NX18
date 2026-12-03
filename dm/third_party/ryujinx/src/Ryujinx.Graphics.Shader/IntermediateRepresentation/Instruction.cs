@@ -136,6 +136,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         // nxnative: Maxwell SAM / RAM (set and restore the active mask), markers that SampleMask reads and removes (upstream NXNative fb7c1a308)
         Sam,
         Ram,
+        // nxnative: Ampere MUFU.TANH (InstEmitAmpereAlu.AMufu)
+        HyperbolicTangent,
 
         Count,
 

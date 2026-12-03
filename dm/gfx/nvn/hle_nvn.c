@@ -4434,6 +4434,7 @@ void nvn_engine_hold_tick(uint64_t presents) {   // once per present (nvnQueuePr
 const char *nvn_fps_hold_why(void) { int h = atomic_load(&g_engine_hold); return h ? thermal_why(h) : NULL; }
 static int fps_present_cap(void) { int c = present_cap_base(); return c == 60 && atomic_load(&g_engine_hold) ? 30 : c; }
 static nvn_fstep g_fs;   // present thread only
+static nvn_fstep_screen g_fscr;   // present snapshots' screen verdict: the present the hold changed at (nvn_fstep_screen_verdict)
 static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fstep_gpu_slowed)
 static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided yet)
 // The display link runs at 30 Hz at a 30 cap, except while the game fixes its own step at 1 (BotW's VFR override)
@@ -4748,14 +4749,12 @@ static void fstep_tick(const win_t *o, int c) {
     // no evidence against the hold (Breath of the Wild in Zora's Domain stepped to 30 at a GPU time of 0.75 vsyncs: the frame's CPU time held its waits on its own GPU work).
     // Lateness is then what the screen shows: the on-screen interval of the frame 8 presents back against its hold (pres_expect_ms), late by a quarter or dropped
     // A game that is slower than its hold frame after frame (not a few long frames: 12 of the last 16 started late) is late too, though the screen misses only every few frames:
-    // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30
+    // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30.
+    // The intervals of the 8 presents after a hold change are the old hold's frames: on time (nvn_fstep_screen_verdict, upstream 606b8eda4)
     if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && o->presents > 9) {   // (frames the stall fallback drops say nothing about the game: judged by cost then)
-        uint64_t pn = o->presents - 8; double a = mtl_presented_time(pn), b = mtl_presented_time(pn - 1);
-        if (a < 0) g_fs.screen = 2; else if (a > 0 && b > 0) g_fs.screen = pres_shifted_ms(pn, a, b) > 1.25 * pres_expect_ms(pn) ? 2 : 1;
-        static uint16_t slow_bits; static int slow_k; int k = g_fs.k ? g_fs.k : kmin;
-        if (k != slow_k) { slow_k = k; slow_bits = 0; }   // judged against the hold in force, not the frames before a step
-        slow_bits = (uint16_t)(slow_bits << 1 | (shown > k + FSTEP_LATE * kv));
-        if (__builtin_popcount(slow_bits) >= 12) g_fs.screen = 2;
+        uint64_t pn = o->presents - 8; double a = mtl_presented_time(pn), b = mtl_presented_time(pn - 1); int k = g_fs.k ? g_fs.k : kmin;
+        double iv = a < 0 ? -1 : a > 0 && b > 0 ? pres_shifted_ms(pn, a, b) : 0;   // less frame generation's one-tick shift
+        g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, iv, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
     }
     // A probe's grace lasts while its frames keep getting cheaper (nvn_fstep.h FSTEP_RAMP): macOS raises the GPU clock for the shorter deadline over seconds, not the iPhone's 30 frames
     // (Breath of the Wild on an M5 Pro: the probe's 33 frames took the clock 338 → 432 MHz and its GPU time 24.8 → 18.5 ms, then it failed at 22 ms frames; hold 1 needed about 560 MHz)
@@ -4767,6 +4766,7 @@ static void fstep_tick(const win_t *o, int c) {
     const int away = away_ms > 0 && fstep_resume(); g_fs.away = away;   // fps_resume: the frame across a stay in the background is on time and owes nothing
     const int heat_v = nvn_fstep_nothold(&g_fs, kmin, shown, cost, gpu, away_ms > 0);   // the heat ladder's "60 not holding", judged on the frame that just ended (before the step)
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || gslow);
+    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);   // the present the new hold takes effect at
     nvn_heat_frame_h(heat_v, shown / kv, nvn_fstep_fit60(&g_fs, fstep_hz() / 60), kmin, heat_hitch());   // the window's frame lengths in vsyncs, as before ticks
     // The last frames' CPU and GPU (vsyncs) and whether each was late, for the reason a step up gives (DM_FIELD_LOG): which side of the frame the late ones ran long on
     static double rc[3], rg[3]; static uint32_t lbits; static unsigned ri;

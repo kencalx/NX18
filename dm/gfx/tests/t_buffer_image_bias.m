@@ -121,6 +121,15 @@ int main(void) { @autoreleasepool {
         for (int i = 0; i < W; i++) ok &= o[i] == 500u + (uint32_t)i && o[W + i] == 700u + (uint32_t)i;
         CHECK(ok, "an array of buffer textures reads each element's own elements, each by its own entry");
     }
+    {   // a writable buffer image's writes go in the GPU write tracker, so the geometry path's CPU read of indirect arguments there waits for them (upstream 388d4f163)
+        os_unfair_lock_lock(&g_rmu);
+        uint64_t lo = (uint64_t)(uintptr_t)(mem + ALIGNED);
+        int before = sbw_hits(lo, lo + 16);
+        tbuf_note_write(702, at, 0);
+        int after = sbw_hits(lo, lo + 16) && geo_cpu_hazard(lo, 16), past = sbw_hits(lo + W * 4 + 4096, lo + W * 4 + 4097);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(!before && after && !past, "a writable buffer image's bytes are a GPU write the geometry path's CPU reads wait for (and nothing past it)");
+    }
     mtl_pool_del(mem);
     printf("t_buffer_image_bias: %d checks, %d failed\n", checks, failed);
     return failed != 0;

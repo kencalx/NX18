@@ -2907,8 +2907,9 @@ def shader_keys(g):   # the base shaders dmsh_build.py builds, shared by progres
 SHADER_MISSING = re.compile(r'\[RED\] (?:shader ([0-9a-f]{16}) \([^)]*\) failed to load:|failed to load shader ([0-9a-f]{16})_b:)')   # what the host logs for a shader its library lacks (nvn_mtl.m)
 
 
-def seen_listed(g):   # the keys of the profile's shader_seen.tsv
-    return set(re.findall(r'^[0-9a-f]{16}\b', g.table('shader_seen.tsv').read_text(errors='replace'), re.M))
+def seen_listed(g):   # the keys of the profile's shader_seen.tsv (none when it has none: an --onboard start)
+    f = g.table('shader_seen.tsv')
+    return set(re.findall(r'^[0-9a-f]{16}\b', f.read_text(errors='replace'), re.M)) if f.is_file() else set()
 
 
 def seen_logs(work, app):   # the logs a --seen-shaders build reads: the run command's, the app's and the one before it (only opening the app and quitting in its settings window starts a new log)
@@ -2916,7 +2917,7 @@ def seen_logs(work, app):   # the logs a --seen-shaders build reads: the run com
     return work / 'run/host.log', logs / f'{app:016X}.log', logs / f'{app:016X}.prev.log'
 
 
-def seen_keys(g, sh, logs):
+def seen_keys(g, sh, logs, onboard=False):
     """The keys of a partial Mac library: the profile's shader_seen.tsv, those of the last partial build (sh/partial-keys.txt) and those the logs report missing. The file keeps what earlier runs added, as a
     shader that loads no longer shows in the next log. Only keys of the shader map go in: a list or a log of another game version may name others, and the builder knows only the map's. No key at all stops
     the build, as the builder takes no keys for the whole map. Returns the keys, sorted"""
@@ -2928,6 +2929,9 @@ def seen_keys(g, sh, logs):
         try: found.update(a or b for a, b in SHADER_MISSING.findall(log.read_text(errors='replace')))
         except OSError: pass
     keys = sorted((listed | earlier | found) & known)
+    if not keys and onboard:   # an onboarding start (scripts/onboard.py): no shader yet; the boot's log names those the game asks for, and the next round builds them
+        say('onboarding start: no shaders yet; this boot\'s log names those the game asks for, and the next --onboard round builds them')
+        sh.mkdir(parents=True, exist_ok=True); atomic_text(done, ''); return []
     if not keys: raise BuildError(f'none of the {len(listed):,} shaders in {g.table("shader_seen.tsv")} is in this version\'s shader map: build the whole map, without --seen-shaders')
     sh.mkdir(parents=True, exist_ok=True); atomic_text(done, ''.join(k + '\n' for k in keys))
     extra = len(set(keys) - listed)
@@ -3089,6 +3093,9 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     ios, log = sh / 'ios', logs / 'dmsh_build.log'
     PROG.stage('Mac shaders' if mac else 'iOS shaders')
     chain = chain_of(repo)
+    if seen is not None and not seen:   # an onboarding start (seen_keys with onboard): an empty partial library; every draw logs its missing shader
+        out = sh / 'partial'; rmtree(out); (out / f'b-{chain}').mkdir(parents=True)
+        PROG.end('none yet (onboarding start)'); return out
     shader_cache.adopt(sh / 'cache/cas', shader_cache.chain_file(sh / 'cache', chain), say)
     out = sh / 'partial' if seen else sh / 'cache' if mac else ios
     libs, kf, kmac = out / f'b-{chain}', ios / f'b-{chain}.key', out / 'key' if seen else sh / f'mac-b-{chain}.key'
@@ -3538,6 +3545,7 @@ def parse_args(argv):
     ap.add_argument('--gpu', help='NVN games: GPU architectures the app gets its pipeline archive for, made on this Mac with metal-tt, comma-separated: g18p (A19 / A19 Pro), or the name a device\'s log gives when the app has no archive for its GPU; '
                     'none = no archive, the device builds the bases on its first start (default: the PSO_GPUS setting; when that is empty, a profile uses its pso_gpu key or g19p; --device ipad: g15g,g16g,g17g,g19p, the M3, M4, M5 and A20 Pro). '
                     'With --platform mac-app: the Mac app\'s archive, by default for this Mac\'s GPU (none: the app builds the bases on its first start)')
+    ap.add_argument('--onboard', action='store_true', help='with --seen-shaders (scripts/onboard.py): a game with no shader_seen.tsv starts from no shaders; the boot logs the ones it asks for, which the next round builds')
     ap.add_argument('--seen-shaders', action=argparse.BooleanOptionalAction, help='--platform mac or mac-app: build only the shaders the profile\'s playtests used (its shader_seen.tsv) and those the last runs\' logs reported missing, not the whole map: '
                     'minutes instead of hours, but areas the list does not cover draw without the rest until this runs again (default: the SEEN_SHADERS setting, off)')
     ap.add_argument('--glslc-play', action='append', metavar='DIR', help='a folder of shaders the game compiled with its own GLSLC while it was played (the app\'s Documents/glslc_play, hle_glslc.c), '
@@ -3988,7 +3996,7 @@ def main(args=None):
         g, provisional = gamemod.load(f'{app:016X}'), True
         say('[RED] provisional game profile: values guessed from the survey, the game may not boot; bring it up per docs/agents after packing')
     say(f'game profile: {g.id}{" (provisional: " + str(g.dir) + ")" if provisional else ""}')
-    if seen_shaders and not g.table('shader_seen.tsv').is_file(): raise BuildError(f'--seen-shaders: game profile {g.id} has no list of the shaders its playtests used ({g.table("shader_seen.tsv")}): build the whole map, without this option')
+    if seen_shaders and not g.table('shader_seen.tsv').is_file() and not getattr(args, 'onboard', False): raise BuildError(f'--seen-shaders: game profile {g.id} has no list of the shaders its playtests used ({g.table("shader_seen.tsv")}): build the whole map, without this option')
     builds, need = g.builds(), g.words('shader_versions')
     have, derived = nsp_versions(fam), False
     if provisional:   # Do not silently pin a cached survey to an older input version.
@@ -4162,7 +4170,7 @@ def main(args=None):
     pkey = split_shaders(py, repo, [rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute)
     if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
     if from_split: seed_check(g)
-    seen = seen_keys(g, sh, seen_logs(work, app)) if seen_shaders else None
+    seen = seen_keys(g, sh, seen_logs(work, app), onboard=bool(getattr(args, 'onboard', False))) if seen_shaders else None
     ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(ipa_gpus(args, device), g, device), prepare_xcode, env))
     motion = MOTION if args.motion is None else args.motion
     jit = uses_jit(game / 'ExeFS')

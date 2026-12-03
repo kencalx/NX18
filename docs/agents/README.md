@@ -24,6 +24,16 @@ Everything here was learned on Diablo II: Resurrected (SDK ~12, NVN 53, the orig
 - **Write code comments in English**, and start log lines that mark something unimplemented or wrong with `[RED] `.
 - **Test where it runs.** The Mac host (`dm/host/dmhost`) is the development loop; the iOS app reuses the same host and graphics code. Never claim something works on iOS without running it there.
 
+## Start here: one command to a verdict
+
+Before any hand work, run the onboarding command (X3.0 Track G) on the game:
+
+```
+python3 scripts/onboard.py <game folder or .nup> [--keys prod.keys] [--secs 120] -- --work-dir <a build folder of your own>
+```
+
+It builds the game for this Mac in fast mode (`build_ipa_from_nsp.py --platform mac --seen-shaders --onboard`: a game with no profile gets the survey and a provisional profile, and no shaders at first), boots it headless for `--secs`, and repeats build-and-boot rounds, each building the shaders the last boot asked for, until a boot asks for none. Then `dm/tools/boot_verdict.py` says how far it got: crashed, stalled, started, frames, menu or playing, with the first missing piece (the first import, NVN function or SVC the host lacks that the game called, else the red line before the stop). Persona 4 Golden went from its files to "frames, none missing" in about 5 minutes. Over many games, `boot_verdict.py --tally <onboard folders>` ranks the missing pieces by how many games each blocks first: implement those first. The checklist below is what follows when the verdict is not yet "playing".
+
 ## Checklist for a new title
 
 1. Run `scripts/build_ipa_from_nsp.py` on the title's NSP folder. With no profile for its title ID, it writes `<NSP folder>/<title ID>_survey/survey.md`:
