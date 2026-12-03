@@ -6,8 +6,8 @@ import Observation
 
 /// Which NX 18 Beam sets up: the X2.0 release tag ("System X2.0"); a later Beam moves it to the next release's tag
 enum BeamSystem {
-    static let ref = "X2.0"
-    static let shown = "X2.0"
+    static let ref = "X2.0.1"
+    static let shown = "X2.0.1"
 }
 
 struct SetupEvent: Decodable, Sendable, Equatable {

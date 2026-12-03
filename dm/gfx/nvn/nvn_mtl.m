@@ -20346,10 +20346,15 @@ static uint64_t tu_burst_rise(uint64_t t, uint64_t fp, uint64_t *lo) {
     if (lo) *lo = m;
     return fp - m;
 }
-// The burst's hysteresis: it begins at a rise of TU_BURST_RISE or more; it ends at a rise under TU_BURST_QUIET with the headroom over TU_HEADROOM_OK, or quiet for TU_BURST_HOLD_NS
+// The burst's hysteresis: it begins at a rise of TU_BURST_RISE or more with the headroom under TU_BURST_HEADROOM; it ends at a rise under TU_BURST_QUIET with the headroom over
+// TU_HEADROOM_OK, or quiet for TU_BURST_HOLD_NS. TU_BURST_HEADROOM (GitHub issue #2): Splatoon Raiders on an iPad Pro M5 (d02baf474) began a burst in each of three combat
+// stretches with 7-10 GB of headroom (the footprint up 828-1,149 MB in 2 s), released up to 5.1 GB of targets drawn over at 0.3 s, 80 of them made again within 10 s, and its
+// frames ran 40-104 ms while that went on (each of the three stutters the player reported began at a burst). Ocarina's load that the burst is for began at about 3.7 GB, and a
+// burst that takes the headroom under 4 GB is caught then (the check runs every TU_HR_EVERY_NS while the rise of the last 2 s lasts)
+static const uint64_t TU_BURST_HEADROOM = 4096ull << 20;
 static int tu_burst_next(int on, uint64_t rise, uint64_t avail, uint64_t quiet_ns) {
     if (!avail) return 0;   // no headroom known: never (the Mac, the Simulator)
-    if (!on) return rise >= TU_BURST_RISE;
+    if (!on) return rise >= TU_BURST_RISE && avail < TU_BURST_HEADROOM;
     if (rise >= TU_BURST_QUIET) return 1;
     return !(avail > TU_HEADROOM_OK || quiet_ns >= TU_BURST_HOLD_NS);
 }
@@ -20498,7 +20503,7 @@ static void tu_tick(void) {   // when a submission begins; with DM_NVN_RT_DEAD=a
                                  (unsigned long long)(TU_LOW_HEADROOM >> 20), (unsigned long long)(TU_HEADROOM_OK >> 20), TU_PRESS_EVERY * 100, TU_PRESS_REMADE_DS / 10);
         if (tu_press_mode()) MLOG("DM_NVN_RT_DEAD_PRESSURE: render targets drawn over and unused for %d ms (and the last %d frames) are released at a memory warning%s, and freed, not kept for reuse",
                                   TU_PRESS_IDLE * 100, TU_PRESS_FRAMES, lowh);
-        if (tu_press_mode() && g_rh_avail) MLOG("DM_NVN_RT_DEAD_BURST: %s", tu_burst_mode() ? "the same wait from a load burst on (the footprint up 768 MB or more within 2 s), until it is over" : "off (=0): no load-burst wait");
+        if (tu_press_mode() && g_rh_avail) MLOG("DM_NVN_RT_DEAD_BURST: %s", tu_burst_mode() ? "the same wait from a load burst on (the footprint up 768 MB or more within 2 s with the headroom under 4,096 MB), until it is over" : "off (=0): no load-burst wait");
     }
     static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
     g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;

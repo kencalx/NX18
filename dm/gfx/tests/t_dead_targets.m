@@ -550,7 +550,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         int press = tu_press_mode() != 0, burst = press && tu_burst_mode() != 0, trim_on = mem_trim_on(), low_trim = press && trim_on && (!getenv("DM_NVN_LOW_TRIM") || atoi(getenv("DM_NVN_LOW_TRIM")));
         // The hysteresis's edges
         CHECK(!tu_burst_next(0, 1ull << 40, 0, 0) && !tu_burst_next(1, 1ull << 40, 0, 0), "burst: with no headroom known (the Mac) never");
-        CHECK(!tu_burst_next(0, 767ull << 20, 4096ull << 20, 0) && tu_burst_next(0, 768ull << 20, 4096ull << 20, 0), "burst: it begins at 768 MB up");
+        CHECK(!tu_burst_next(0, 767ull << 20, 3700ull << 20, 0) && tu_burst_next(0, 768ull << 20, 3700ull << 20, 0), "burst: it begins at 768 MB up");
+        CHECK(!tu_burst_next(0, 1149ull << 20, 4096ull << 20, 0) && !tu_burst_next(0, 1149ull << 20, 7089ull << 20, 0) && tu_burst_next(0, 1149ull << 20, 4095ull << 20, 0),
+              "burst: not with 4 GB of headroom or more (issue #2: Splatoon Raiders on an iPad Pro M5 at 7-10 GB)");
         CHECK(tu_burst_next(1, 384ull << 20, 4096ull << 20, 0) && !tu_burst_next(1, 383ull << 20, 4096ull << 20, 0), "burst: it ends under 384 MB up with the headroom over 2,560 MB");
         CHECK(tu_burst_next(1, 0, 2560ull << 20, 9999999999ull) && !tu_burst_next(1, 0, 2560ull << 20, 10000000000ull), "burst: at 2,560 MB or less it ends 10 s after the footprint stopped rising");
         g_tu_fs_n = 0; uint64_t lo = 0;

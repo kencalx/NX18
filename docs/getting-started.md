@@ -34,7 +34,7 @@ Beam keeps itself up to date: when a new Beam is out, it offers **Install and Re
 4. **Install:** with the device connected, Beam installs the game. **Renew All** renews your installs before they expire.
 5. **Play:** tap the game's icon. On the Mac, press **Play** in Beam, or open **Beam Home** for your library full screen.
 
-A paid Apple Developer account keeps your games for a year and gives them the Increased Memory Limit (step 6) by itself. A free Apple Account works too, with Apple's limits: 7 days and 3 apps at a time. Rather use another tool? **Show IPA** on the game's page gives you the IPA, with step-by-step help for SideStore, AltStore Classic and Sideloadly beside it (step 5). Beam's **Help** menu, and the **?** in its title bar, cover every screen.
+Beam installs with a paid Apple Developer account, through Xcode or your own certificate and a profile with both memory entitlements (the Increased Memory Limit and Extended Virtual Addressing, step 6); your games then last a year. A free Apple Account can't carry those entitlements, so Beam doesn't install with one: use **Show IPA** and a sideloading tool instead (step 5). Rather use another tool anyway? **Show IPA** on the game's page gives you the IPA, with step-by-step help for SideStore, AltStore Classic and Sideloadly beside it (step 5). Beam's **Help** menu, and the **?** in its title bar, cover every screen.
 
 ## 4. Without Beam: Terminal or NX Play
 
