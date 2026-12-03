@@ -634,6 +634,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Audio
 
+- the host stops at boot with `[RED] sf: the game connects to service audren:u itself, which the host does not serve`, under `nn::audio::GetAudioRendererWorkBufferSize` or `OpenAudioRenderer`. → [SDK 1: the renderer is the `audren:u` service](../reference/audio.md#sdk-1-the-renderer-is-the-audrenu-service)
 - abort with Result 0x499 in `audio::GetAudioRendererWorkBufferSize`. → [SDK 8's longer `AudioRendererParameter`](../reference/audio.md#sdk-8s-longer-audiorendererparameter)
 - the game is silent; only the game's updates render (catch-up frames that nothing plays). The log has `audren: OpenAudioRenderer (no event)` and no `render thread started`. → [A renderer opened without an event](../reference/audio.md#a-renderer-opened-without-an-event)
 - `[RED] audren: a second renderer (the host drives only one)` with different parameters from the first open; later, `catch-up renders so far` in the thousands (7,625 in 6 minutes), about 10% of the first renderer's frames. → [A game with more than one renderer](../reference/audio.md#a-game-with-more-than-one-renderer)
