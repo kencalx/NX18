@@ -174,7 +174,7 @@ struct HomeView: View {
             Image("BeamTitle").resizable().scaledToFit().frame(height: 34)   // Beam's title (the NX 18 mark, BEAM between the beam's dashes): its light drawing in the light look (the asset's appearances)
                 .accessibilityLabel("NX 18 Beam")
                 .padding(.leading, 6)
-            Text("System X2.0").font(.callout.weight(.medium)).foregroundStyle(HomeColor.muted)
+            Text("System \(BeamSystem.shown)").font(.callout.weight(.medium)).foregroundStyle(HomeColor.muted)
             Spacer()
             if library.renewDue(now: clock) {   // an install runs out within 2 days: renew them all, as X does
                 Button { press(.x) } label: {
