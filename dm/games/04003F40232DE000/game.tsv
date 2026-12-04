@@ -26,9 +26,11 @@ zip_store	.fdata:.file:.rdb:.bin:.webm:.metallib
 
 # ---- Memory ----
 # The Switch 2 leaves games 9 GB of its 12 GB (Donkey Kong Bananza's figure, not measured here). The NPDM declares no system resource (META +0x14 = 0): no virtual address memory.
-# 256 MB in front + 256 MB alias region + 256 MB stack region + 9 GB heap region
-mem_reserve	0x270000000
-mem_alias	0x10000000
+# 256 MB in front + 16 GB alias region + 256 MB stack region + 9 GB heap region. The alias region was 256 MB: the Mac reserves at least 64 GB whatever the
+# profile says, so it played there, but an iPhone takes the profile's, and the game's allocator ran out about 3 s in (CRASH at main+0x289bc: a 0x50-byte
+# allocation through the object at +0x4048 came back null, 2026-12-04). 16 GB as Splatoon Raiders (SDK 21) needed
+mem_reserve	0x660000000
+mem_alias	0x400000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x0
