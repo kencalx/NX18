@@ -1104,8 +1104,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AMov(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            Operand src = AGet(context, AOne(context, x, neg: false, abs: false));
 
-            ASet(context, x, AGet(context, AOne(context, x, neg: false, abs: false)));
+            // Bits 72..75 are the quad lanes MOV writes (nvdisasm: MOV Rd, Ra, 0x1 / 0x2 / 0x4 / 0x8), as Maxwell's bits 39..42 (InstEmitMove.MovR): a lane whose
+            // bit is clear keeps Rd. Hyrule Warriors: Age of Imprisonment's pixel shaders 49241cf469c76830 and 02e49c189b769074 (and two more) move one lane at a time
+            // (mask 1); the field was refused as unread since 073ab01c1, so they went untranslated and their draws missing on the iPhone
+            int quadMask = x.Bits(72, 76);
+            if (quadMask != 0xf && x.Rd != RegisterConsts.RegisterZeroIndex)
+            {
+                Operand lane = context.BitwiseAnd(EmitLoadSubgroupLaneId(context), Const(3));
+                Operand write = context.ICompareNotEqual(context.BitwiseAnd(context.ShiftRightU32(Const(quadMask), lane), Const(1)), Const(0));
+                src = context.ConditionalSelect(write, src, Register(x.Rd, RegisterType.Gpr));
+            }
+
+            ASet(context, x, src);
         }
 
         // UMOV URd, imm (form 4) or URb (form 6)

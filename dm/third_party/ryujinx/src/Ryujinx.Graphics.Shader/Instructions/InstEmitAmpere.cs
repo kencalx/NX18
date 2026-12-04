@@ -120,7 +120,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
         private static readonly (int Opcode, bool Alu, int Lo, int Hi, int Expected, string Name)[] _unread =
         {
             (AmpereOpcodes.Exit, false, 84, 87, 0, "EXIT .KEEPREFCOUNT / .PREEMPTED / .NO_ATEXIT"),
-            (0x002, true, 72, 76, 0xf, "MOV's lane mask"),
             (0x009, true, 81, 83, 0, "FMNMX .NAN / .XORSIGN"),
             (0x031, true, 76, 77, 0, "HFMA2 .FMZ"),
             (0x035, true, 76, 77, 0, "HFMA2.MMA .FMZ"),

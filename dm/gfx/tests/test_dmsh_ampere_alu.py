@@ -167,6 +167,17 @@ class Brev(Alu):
         self.assertIn('reverse_bits', self.kept(self.BREV, srcs=(19,)))
 
 
+class QuadMov(Alu):
+    """MOV's quad lane mask (bits 72..75): a lane whose bit is clear keeps Rd, as Maxwell's MOV (Hyrule Warriors: Age of Imprisonment's 49241cf469c76830 and
+    02e49c189b769074 move with mask 1; refused as unread before)"""
+    def test_masked_move_selects_by_quad_lane(self):
+        import sass
+        masked, full = self.kept(sass.ampere('MOV R6, R19, 0x1'), srcs=(19,)), self.kept(sass.ampere('MOV R6, R19'), srcs=(19,))
+        lane = 'thread_index_in_simdgroup'   # the lane within the SIMD-group, which picks the quad lane
+        self.assertIn(lane, masked)
+        self.assertNotIn(lane, full)
+
+
 class F2ip(Alu):
     """F2IP.U8 (0x243): Ocarina of Time's FoliageShader 83df46a0b1b379b4 packs colour with it, its foliage mesh shaders one byte at a time"""
     PAIR = (0x000fc400000004ff, 0x000000152c067243)   # F2IP.U8 R6, R44, R21
