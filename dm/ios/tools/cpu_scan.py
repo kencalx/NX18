@@ -25,6 +25,10 @@ SECTIONS = ('__text', '__stubs', '__objc_stubs')
 LINE = re.compile(r'^\s*([0-9a-f]+):\s+(\S+)')
 SYMBOL = re.compile(r'^[0-9a-f]+ <(.+)>:$')
 NEVER_RUN = re.compile(r'_sve2?$')   # dav1d's SVE kernels, which no Apple target turns on (above)
+# NX 18's own functions that run only after a run-time check of the CPU feature they use: reported, not counted, as dav1d's kernels. dm_ssve_copy (dm_copy_ssve.S, SME2
+# streaming copies): dm_copy.c calls it only when hw.optional.arm.FEAT_SME2 says so (sme2_present) and DM_SSVE_COPY=1 asks for it; an M3 has no SME. Every iPad build
+# stopped on it from 12-01 (GitHub issue #2: 8 instructions, rdsvl, ptrue, ldnt1b, stnt1b, whilelo, ld1b, st1b, incb)
+RUN_GUARDED = {'dm_ssve_copy': 'FEAT_SME2, dm_copy.c sme2_present'}
 
 
 def objdump(path, flags):
@@ -45,7 +49,8 @@ def instructions(lines):
 
 def scan(path, cpu='apple-m3', never_run=None):
     """{mnemonic: count} of the instructions in the binary's compiled sections that the cpu cannot decode and every-extension decoding can, and the instructions read.
-    never_run: a Counter that gets {function: count} of those in functions no Apple device runs (NEVER_RUN), which are not in the first"""
+    never_run: a Counter that gets {function: count} of those in functions no Apple device runs (NEVER_RUN) or that run only after a run-time check of their
+    feature (RUN_GUARDED), which are not in the first"""
     chip, every = objdump(path, [f'--mcpu={cpu}']), objdump(path, ['--mattr=+all'])
     assert chip.stdout and every.stdout
     found, n = collections.Counter(), 0
@@ -54,7 +59,7 @@ def scan(path, cpu='apple-m3', never_run=None):
             if a != b: raise RuntimeError(f'{path}: the two disassemblies disagree at {a:#x} / {b:#x}')
             n += 1
             if m == '<unknown>' and e != '<unknown>':
-                if NEVER_RUN.search(fn):
+                if NEVER_RUN.search(fn) or fn in RUN_GUARDED:
                     if never_run is not None: never_run[fn] += 1
                 else: found[e] += 1
     finally:
@@ -99,7 +104,10 @@ def main(argv=None):
             continue
         skipped = collections.Counter()
         found, n = scan(path, a.cpu, skipped)
-        if skipped: print(f'{path}: {sum(skipped.values())} SVE instructions in dav1d\'s SVE kernels ({", ".join(sorted(skipped))}), which no Apple device runs: not counted')
+        if skipped:
+            guarded = sorted(f for f in skipped if f in RUN_GUARDED); kernels = sorted(f for f in skipped if f not in RUN_GUARDED)
+            if kernels: print(f'{path}: {sum(skipped[f] for f in kernels)} SVE instructions in dav1d\'s SVE kernels ({", ".join(kernels)}), which no Apple device runs: not counted')
+            for f in guarded: print(f'{path}: {skipped[f]} instructions in {f}, which runs only after a run-time check ({RUN_GUARDED[f]}): not counted')
         if found:
             bad += 1
             print(('error: ' if os.environ.get('XCODE_VERSION_ACTUAL') else '') + f'[RED] {path}: {sum(found.values())} of {n} instructions are ones the {a.cpu} lacks: '   # error: for Xcode's issue list (its phase)
