@@ -124,6 +124,7 @@ struct LauncherView: View {
     @State private var stacked = false      // the art above the settings (portrait, a narrow window): the preset chips are below Play then, not beside it (focusMap)
     @State private var guideAfter = false   // a Guide shortcut waiting for About or the folder picker to finish closing: UIKit presents nothing from a view controller that is still presenting, so the guide opens after
     @State private var scroller = LauncherScroller()
+    @State private var artLuma: CGFloat = 0   // the key art's lower third, mean luminance 0-1 (lowerLuma): bright art keeps a stronger scrim under the text
     @State private var textHeight: CGFloat = 140   // the name, status line and buttons over the art: the height the scrim under them covers
     @State private var check = 0                   // which Play the running check is for: one the player went on from without it is dropped
     @State private var autoCheck = 0               // the check that runs by itself for a skipped start (checkAtStart), 0 when none: the player asking for the screen stops it (stopAutoStart)
@@ -452,6 +453,20 @@ struct LauncherView: View {
 
     // The art aspect-filled and clipped, framed as the player chose (ArtFocus.swift; else the icon enlarged and blurred), fading into the background to the right (beside the
     // settings) and to the bottom. In the framing mode the art itself takes the drags and pinches (ArtFramingSurface) under the same fades, so it shows as it will be kept
+    /// The mean luminance (0-1) of an image's lower third, read once from a 16 x 8 downscale of it
+    static func lowerLuma(_ img: UIImage) -> CGFloat {
+        guard let cg = img.cgImage else { return 0 }
+        let w = 16, h = 8; var px = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
+        let third = cg.height / 3
+        guard let lower = cg.cropping(to: CGRect(x: 0, y: cg.height - third, width: cg.width, height: third)) else { return 0 }
+        ctx.draw(lower, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var sum: CGFloat = 0
+        for i in stride(from: 0, to: px.count, by: 4) { sum += 0.2126 * CGFloat(px[i]) + 0.7152 * CGFloat(px[i + 1]) + 0.0722 * CGFloat(px[i + 2]) }
+        return sum / CGFloat(w * h) / 255
+    }
+
     private func artLayer(wide: Bool) -> some View {
         ZStack {
             background
@@ -461,6 +476,16 @@ struct LauncherView: View {
                         ArtFramingSurface(image: Image(uiImage: art), natural: art.size, focus: Binding(get: { f }, set: { framing = $0 }))
                     } else {
                         FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)
+                            // the art softens toward the bottom, behind the name, status line and buttons (the owner, 12-04: readable text without a darker
+                            // scrim): a blurred copy faded in over the text's band, so the top of the art stays sharp
+                            .overlay {
+                                let band = Swift.min(1, (textHeight + 120) / Swift.max(artSize.height, 1)), start = Swift.max(0, 1 - band)
+                                FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)
+                                    .blur(radius: 16, opaque: true)
+                                    .mask(LinearGradient(stops: [.init(color: .clear, location: start), .init(color: .black, location: Swift.min(1, start + band * 0.45))],
+                                                         startPoint: .top, endPoint: .bottom))
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                            }
                             .contentShape(Rectangle())
                             .onLongPressGesture(minimumDuration: 0.6) { beginFraming() }   // a long press on the art: the framing mode, as Adjust art on the card
                             // VoiceOver's way to the long press: the art is one element with an Adjust art action (the card's row is the other way in)
@@ -474,6 +499,7 @@ struct LauncherView: View {
             }
             .clipped()
             .onGeometryChange(for: CGSize.self) { $0.size } action: { artSize = $0 }
+            .task(id: artwork.art.map { ObjectIdentifier($0) }) { artLuma = artwork.art.map(Self.lowerLuma) ?? 0 }
             Group {
             if wide {
                 LinearGradient(stops: [.init(color: background.opacity(0), location: 0.55), .init(color: background, location: 1)], startPoint: .leading, endPoint: .trailing)
@@ -488,8 +514,9 @@ struct LauncherView: View {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
                 // 50 % under the text and 70 % at the bottom (were 72 and 86 %; the owner, 12-04: the art pops more), the text's own shadows keep it readable
-                LinearGradient(stops: [.init(color: background.opacity(0), location: 0), .init(color: background.opacity(reduceTransparency ? 0.9 : 0.5), location: 0.35),
-                                       .init(color: background.opacity(reduceTransparency ? 0.95 : 0.7), location: 1)], startPoint: .top, endPoint: .bottom)
+                // bright art behind the text (artLuma, the lower third's mean luminance) keeps more of the scrim, so the muted status line still reads
+                LinearGradient(stops: [.init(color: background.opacity(0), location: 0), .init(color: background.opacity(reduceTransparency ? 0.9 : artLuma > 0.55 ? 0.66 : 0.5), location: 0.35),
+                                       .init(color: background.opacity(reduceTransparency ? 0.95 : artLuma > 0.55 ? 0.82 : 0.7), location: 1)], startPoint: .top, endPoint: .bottom)
                     .frame(height: textHeight + 48 + (wide ? 10 : 20) + 24)   // above the name, the hero's bottom padding, and the bottom safe area it runs into
             }
             }
