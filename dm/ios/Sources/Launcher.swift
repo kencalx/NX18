@@ -481,8 +481,8 @@ struct LauncherView: View {
                             .overlay {
                                 let band = Swift.min(1, (textHeight + 120) / Swift.max(artSize.height, 1)), start = Swift.max(0, 1 - band)
                                 FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)
-                                    .blur(radius: 16, opaque: true)
-                                    .mask(LinearGradient(stops: [.init(color: .clear, location: start), .init(color: .black, location: Swift.min(1, start + band * 0.45))],
+                                    .blur(radius: 8, opaque: true)   // 16 was too much (the owner, 12-04)
+                                    .mask(LinearGradient(stops: [.init(color: .clear, location: start), .init(color: .black.opacity(0.75), location: Swift.min(1, start + band * 0.7))],
                                                          startPoint: .top, endPoint: .bottom))
                                     .allowsHitTesting(false).accessibilityHidden(true)
                             }
