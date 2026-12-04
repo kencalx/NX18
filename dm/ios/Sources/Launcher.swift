@@ -442,7 +442,8 @@ struct LauncherView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }   // the art layer's scrim covers this much
           }
         }
-        .padding(.leading, 24).padding(.trailing, 20).padding(.top, 18).padding(.bottom, 20)
+        // side by side, the Play row's bottom runs level with the settings slab's (its .padding(10) in LauncherPanel.swift; the owner, 12-04); stacked, 20 as before
+        .padding(.leading, 24).padding(.trailing, 20).padding(.top, 18).padding(.bottom, wide ? 10 : 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .background { artLayer(wide: wide).ignoresSafeArea() }
