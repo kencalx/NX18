@@ -45,7 +45,9 @@ struct ArtSection: View {
     @Environment(Library.self) private var library
     let gameID: UUID
     @State private var picking: ArtKind?
-    @State private var importing: ArtKind?      // From File…: the slot the file importer fills
+    @State private var importing: ArtKind?      // From File…: the slot the file importer fills (kept until its result is handled)
+    @State private var importOpen = false       // the file importer is up. Separate from importing: SwiftUI closes the importer (its isPresented to false) before it
+                                                // calls the result handler, so a slot cleared on close was gone when the file came (the import did nothing, 12-04)
     @State private var importProblem: String?
     @State private var framing = false          // Adjust Framing's sheet (ArtFramingSheet)
     @State private var pickedKeyArt = false     // a new key art was just picked: its framing opens once the picker has closed
@@ -73,7 +75,7 @@ struct ArtSection: View {
                                 Text(k.label).font(.caption)
                                 HStack(spacing: 6) {
                                     Button("SteamGridDB…") { picking = k }.disabled(!SteamGridKey.isSet)
-                                    Button("From File…") { importing = k }
+                                    Button("From File…") { importing = k; importOpen = true }
                                     if u != nil { Button("Reset") { library.setArt(nil, k, for: g.id) } }
                                     // the part of the key art the Gate shows: the pick, else the art the last build used (never a banner only NX Play has: the build may pack another)
                                     if k == .keyArt, canFrame { Button("Adjust Framing…") { framing = true } }
@@ -92,8 +94,7 @@ struct ArtSection: View {
             .sheet(item: $picking, onDismiss: { if pickedKeyArt { pickedKeyArt = false; framing = true } }) { k in
                 ArtPicker(kind: k, name: g.title, titleID: ident.titleId) { url in library.setArt(url, k, for: g.id); if k == .keyArt { pickedKeyArt = true } }
             }
-            .fileImporter(isPresented: Binding(get: { importing != nil }, set: { if !$0 { importing = nil } }),
-                          allowedContentTypes: importing == .logo ? [.png, .webP] : [.png, .jpeg]) { r in
+            .fileImporter(isPresented: $importOpen, allowedContentTypes: importing == .logo ? [.png, .webP] : [.png, .jpeg]) { r in
                 guard let k = importing else { return }
                 importing = nil
                 switch r {
