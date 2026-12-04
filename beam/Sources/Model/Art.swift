@@ -108,6 +108,31 @@ enum SteamGrid {
         try data.write(to: dst, options: .atomic)
         return dst
     }
+    /// The player's own image file (From File…), copied into Beam's Art folder for the game as art / logo / icon, as SteamGridDB's picks are: the original can then move
+    /// or go. What the build takes: PNG or JPEG for the key art and the icon, PNG or WebP for the logo (a logo keeps its transparency); returns where it went
+    static func importFile(_ src: URL, kind: ArtKind, titleID: String, root: URL = Library.defaultFolder.appending(path: "Art")) throws -> URL {
+        let scoped = src.startAccessingSecurityScopedResource(); defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: src)
+        guard let ext = imageExtension(data) else { throw ModError.refused("\(src.lastPathComponent) is not a PNG, JPEG or WebP image.") }
+        let ok = kind == .logo ? ["png", "webp"].contains(ext) : ["png", "jpg"].contains(ext)
+        guard ok else { throw ModError.refused(kind == .logo ? "A logo is a PNG or WebP image (with transparency)." : "\(kind.label) is a PNG or JPEG image.") }
+        let dir = root.appending(path: titleID.uppercased(), directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where old.deletingPathExtension().lastPathComponent == kind.rawValue {
+            try? FileManager.default.removeItem(at: old)
+        }
+        let dst = dir.appending(path: "\(kind.rawValue).\(ext)")
+        try data.write(to: dst, options: .atomic)
+        return dst
+    }
+    /// png, jpg or webp by the first bytes; nil for anything else
+    static func imageExtension(_ d: Data) -> String? {
+        let b = [UInt8](d.prefix(12))
+        if b.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if b.starts(with: [0xFF, 0xD8, 0xFF]) { return "jpg" }
+        if b.count >= 12 && b[0...3] == [0x52, 0x49, 0x46, 0x46] && b[8...11] == [0x57, 0x45, 0x42, 0x50] { return "webp" }
+        return nil
+    }
     /// PNG, JPEG or WebP by their first bytes (what the build takes)
     static func isImage(_ d: Data) -> Bool {
         let b = [UInt8](d.prefix(12))

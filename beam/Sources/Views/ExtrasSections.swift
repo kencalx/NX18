@@ -45,6 +45,8 @@ struct ArtSection: View {
     @Environment(Library.self) private var library
     let gameID: UUID
     @State private var picking: ArtKind?
+    @State private var importing: ArtKind?      // From File…: the slot the file importer fills
+    @State private var importProblem: String?
     @State private var framing = false          // Adjust Framing's sheet (ArtFramingSheet)
     @State private var pickedKeyArt = false     // a new key art was just picked: its framing opens once the picker has closed
     @State private var canFrame = false         // the key art the next build packs reads as a picture (HomeBackdrop.packedArt), read in the task below
@@ -56,7 +58,7 @@ struct ArtSection: View {
                     HStack {
                         Text("Art").font(.headline)
                         Spacer()
-                        if !SteamGridKey.isSet { Text("Add a SteamGridDB key in Settings to choose art.").font(.caption).foregroundStyle(.secondary) }
+                        if !SteamGridKey.isSet { Text("Add a SteamGridDB key in Settings to choose art from SteamGridDB.").font(.caption).foregroundStyle(.secondary) }
                     }
                     HStack(alignment: .top, spacing: 16) {
                         ForEach(ArtKind.allCases, id: \.self) { k in
@@ -70,7 +72,8 @@ struct ArtSection: View {
                                 .background(RoundedRectangle(cornerRadius: 10).fill(NX18Palette.charcoal))
                                 Text(k.label).font(.caption)
                                 HStack(spacing: 6) {
-                                    Button("Choose…") { picking = k }.disabled(!SteamGridKey.isSet)
+                                    Button("SteamGridDB…") { picking = k }.disabled(!SteamGridKey.isSet)
+                                    Button("From File…") { importing = k }
                                     if u != nil { Button("Reset") { library.setArt(nil, k, for: g.id) } }
                                     // the part of the key art the Gate shows: the pick, else the art the last build used (never a banner only NX Play has: the build may pack another)
                                     if k == .keyArt, canFrame { Button("Adjust Framing…") { framing = true } }
@@ -79,7 +82,8 @@ struct ArtSection: View {
                             }
                         }
                     }
-                    Text("Without a pick, the build finds the game's banner in the public title list. Picks apply at the next build.").font(.caption).foregroundStyle(.secondary)
+                    Text("Without a pick, the build finds the game's banner in the public title list. Picks apply at the next build. Your own files: PNG or JPEG for key art and icon, PNG or WebP for the logo.").font(.caption).foregroundStyle(.secondary)
+                    if let importProblem { Text(importProblem).font(.caption).foregroundStyle(NX18Palette.coral) }
                     if !canFrame { Text("To frame the key art, choose one or build the game once: framing is made on the picture the game will show.").font(.caption).foregroundStyle(.secondary) }
                     if g.artFocus != nil { Text("Key art framed: Beam Home shows it now, a Mac app at its next start, an iPhone or iPad from its next build.").font(.caption).foregroundStyle(.secondary) }
                 }
@@ -87,6 +91,17 @@ struct ArtSection: View {
             }
             .sheet(item: $picking, onDismiss: { if pickedKeyArt { pickedKeyArt = false; framing = true } }) { k in
                 ArtPicker(kind: k, name: g.title, titleID: ident.titleId) { url in library.setArt(url, k, for: g.id); if k == .keyArt { pickedKeyArt = true } }
+            }
+            .fileImporter(isPresented: Binding(get: { importing != nil }, set: { if !$0 { importing = nil } }),
+                          allowedContentTypes: importing == .logo ? [.png, .webP] : [.png, .jpeg]) { r in
+                guard let k = importing else { return }
+                importing = nil
+                switch r {
+                case .success(let u):
+                    do { library.setArt(try SteamGrid.importFile(u, kind: k, titleID: ident.titleId), k, for: g.id); importProblem = nil; if k == .keyArt { framing = true } }
+                    catch { importProblem = error.localizedDescription }
+                case .failure(let e): importProblem = e.localizedDescription
+                }
             }
             .sheet(isPresented: $framing) {
                 if let img = HomeBackdrop.packedArt(for: g) { ArtFramingSheet(image: img, start: g.artFocus ?? .centre) { library.setArtFocus($0, for: g.id) } }
