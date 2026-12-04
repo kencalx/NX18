@@ -479,10 +479,10 @@ struct LauncherView: View {
                             // the art softens toward the bottom, behind the name, status line and buttons (the owner, 12-04: readable text without a darker
                             // scrim): a blurred copy faded in over the text's band, so the top of the art stays sharp
                             .overlay {
-                                let band = Swift.min(1, (textHeight + 120) / Swift.max(artSize.height, 1)), start = Swift.max(0, 1 - band)
+                                let band = Swift.min(1, (textHeight + 60) / Swift.max(artSize.height, 1)), start = Swift.max(0, 1 - band)   // over the status line and buttons, not the logo
                                 FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)
-                                    .blur(radius: 8, opaque: true)   // 16 was too much (the owner, 12-04)
-                                    .mask(LinearGradient(stops: [.init(color: .clear, location: start), .init(color: .black.opacity(0.75), location: Swift.min(1, start + band * 0.7))],
+                                    .blur(radius: 6, opaque: true)   // 16, then 8, were too much (the owner, 12-04)
+                                    .mask(LinearGradient(stops: [.init(color: .clear, location: start), .init(color: .black.opacity(0.6), location: Swift.min(1, start + band * 0.8))],
                                                          startPoint: .top, endPoint: .bottom))
                                     .allowsHitTesting(false).accessibilityHidden(true)
                             }
@@ -502,7 +502,8 @@ struct LauncherView: View {
             .task(id: artwork.art.map { ObjectIdentifier($0) }) { artLuma = artwork.art.map(Self.lowerLuma) ?? 0 }
             Group {
             if wide {
-                LinearGradient(stops: [.init(color: background.opacity(0), location: 0.55), .init(color: background, location: 1)], startPoint: .leading, endPoint: .trailing)
+                // the art's trailing edge into the background beside the settings: from 75 % across (was 55; the owner, 12-04: more of the art shows)
+                LinearGradient(stops: [.init(color: background.opacity(0), location: reduceTransparency ? 0.55 : 0.75), .init(color: background, location: 1)], startPoint: .leading, endPoint: .trailing)
             }
             topShade
             // lighter side by side (the owner, 12-04: the art pops more): it starts lower and ends at 80 %; Reduce Transparency keeps the stronger one
