@@ -573,7 +573,12 @@ static void install_fps_state(module_t *m) {
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
-    if (!dm_fps_state) { state_env_apply(ENV_START); return; }   // a switch page: its game switches only
+    if (!dm_fps_state) {   // a switch page: its game switches only
+        // no render-scale stub to read DM_RENDER_SCALE: say so, where it was set silently for nothing (GitHub issue #2: Splatoon Raiders with DM_RENDER_SCALE=0.75)
+        const char *rs = getenv("DM_RENDER_SCALE");
+        if (rs && strcmp(rs, "1") && strcmp(rs, "1.0")) LOG("[RED] DM_RENDER_SCALE=%s: this game has no render-scale stub (only games whose profile patches one, such as Tears of the Kingdom), so it renders at its own size; the GPU headroom and heat levers still lower a game's own dynamic resolution", rs);
+        state_env_apply(ENV_START); return;
+    }
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);
