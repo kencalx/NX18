@@ -1,5 +1,5 @@
 # kind: evidence  Hyrule Warriors: Age of Imprisonment shaders (GLSLC in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)
-# column 5 records where each key first appears; no PC shader pairing supplied
+# column 5 records where each key first appears, a copy in the game before one in an add-on; no PC shader pairing supplied
 package	index	stage	dm_ctl_sha16	source
 ps_main.bin	0	pixel	8c9fc22b5481aed1	main#GLSLC@0x1f38888
 ps_main.bin	1	pixel	1e7af90bb31a1ecd	main#GLSLC@0x1f399f8
