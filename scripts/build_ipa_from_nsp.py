@@ -2678,6 +2678,15 @@ def data_rows(b):   # a table's data rows (without # comment lines: the header c
     return [l for l in b.splitlines() if not l.startswith(b'#')]
 
 
+def pair_rows(b):   # a pair table's data rows before its '# cover:' section: the game's own pairs. The cover rows after it only pad vertex outputs (pso_offline.py and
+    # pso_prebuild skip them), and how they are chosen changed on 11-05 and 11-12, so a profile split before that has other covers for the same game files
+    rows = []
+    for l in b.splitlines():
+        if l.startswith(b'# cover:'): break
+        if not l.startswith(b'#'): rows.append(l)
+    return rows
+
+
 def table_difference(name, profile, split):
     """How a split table differs from the profile's, for the build error: the row counts on each side and the first such row of each. Rows are compared as sets of lines, so one row added early does not read as every later row changed."""
     a, b = collections.Counter(data_rows(profile)), collections.Counter(data_rows(split))
@@ -2879,6 +2888,12 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     else:
         # Data rows byte-identical to the profile's = the same game files the tables were built from; if not, stop (the profile's tables are left alone). Only data rows are compared: the header of Engage's profile tables was written by an older shader_split
         diff = [n for n in names if data_rows((tmp / 'tables' / n).read_bytes()) != data_rows(g.table(n).read_bytes())]
+        # Only the padding covers differ (the game's pairs match): the profile's tables were split with the older cover choice; its covers still pad every input, so the
+        # build goes on with the profile's tables (GitHub issue #3: Yoshi and the Mysterious Book; Hyrule Warriors: Age of Imprisonment, re-split 3eae36673)
+        cover_only = [n for n in diff if n.endswith('_pairs.tsv') and pair_rows((tmp / 'tables' / n).read_bytes()) == pair_rows(g.table(n).read_bytes())]
+        if cover_only:
+            say(f'{", ".join(cover_only)}: only the padding covers differ from the profile\'s (split with the older cover choice); the game\'s pairs match, so the profile\'s tables are used')
+            diff = [n for n in diff if n not in cover_only]
         if diff:
             rows = '\n'.join(table_difference(n, g.table(n).read_bytes(), (tmp / 'tables' / n).read_bytes()) for n in diff)
             raise BuildError(f'the split shader tables differ from game profile {g.id}\'s:\n{rows}\nEither these game files are not the versions the profile registers, or shader_split.py now reads them differently and the profile\'s tables were not split again (the split\'s tables: {tmp / "tables"})')

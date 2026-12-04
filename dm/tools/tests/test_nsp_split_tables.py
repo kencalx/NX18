@@ -107,6 +107,17 @@ class SplitTables(Base):
         self.assertIn('own = True', body[decide:dlc])
 
 
+class CoverRows(unittest.TestCase):   # GitHub issue #3: a profile split with the older cover choice stops a build only over its game pairs, not its covers
+    PROFILE = b'# kind: evidence\nv1\tp1\n# cover: single-stage padding pairs\nv2\tp2\nv2\tp3\n'
+
+    def test_the_game_pairs_are_the_rows_before_the_cover_section(self):
+        self.assertEqual(nsp.pair_rows(self.PROFILE), [b'v1\tp1'])
+
+    def test_other_covers_compare_equal_and_other_pairs_do_not(self):
+        self.assertEqual(nsp.pair_rows(b'# kind\nv1\tp1\n# cover: x\nv2\tp9\n'), nsp.pair_rows(self.PROFILE))
+        self.assertNotEqual(nsp.pair_rows(b'# kind\nv1\tp4\n# cover: x\nv2\tp2\n'), nsp.pair_rows(self.PROFILE))
+
+
 class WonderProfile(unittest.TestCase):
     def test_it_takes_its_tables_from_the_split(self):
         g = game.load('040015100B514001')
