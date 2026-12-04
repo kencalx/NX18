@@ -62,6 +62,17 @@ class CpuScan(unittest.TestCase):
         self.assertEqual(dict(found), {'ptrue': 1}, 'the plain function\'s SVE counts')
         self.assertEqual(dict(skipped), {'put_8tap_sve2': 1})
 
+    def test_run_guarded_functions_are_reported_not_counted(self):   # dm_ssve_copy runs only on a CPU with SME2 (cpu_scan.RUN_GUARDED; GitHub issue #2)
+        asm = self.tmp / 'g.S'
+        asm.write_text('.arch armv9-a+sme2\n.text\n.globl _copy_plain\n_copy_plain:\n  rdsvl x0, #1\n  ret\n'
+                       '.globl _dm_ssve_copy\n_dm_ssve_copy:\n  rdsvl x0, #1\n  ret\n')
+        o = self.tmp / 'g.o'
+        subprocess.run(['xcrun', '-sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios27.2', '-c', str(asm), '-o', str(o)], check=True)
+        skipped = __import__('collections').Counter()
+        found, _ = cpu_scan.scan(o, 'apple-m3', skipped)
+        self.assertEqual(dict(found), {'rdsvl': 1}, 'the unguarded function\'s SME counts')
+        self.assertEqual(dict(skipped), {'dm_ssve_copy': 1})
+
     def test_sections_digest_the_bytes(self):
         secs = cpu_scan.sections(self.obj['apple-m3'])
         text = [s for s in secs if s[1] == '__text']
