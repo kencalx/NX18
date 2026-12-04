@@ -32,6 +32,9 @@ zip_store	.fdata:.file:.rdb:.bin:.webm:.metallib
 mem_reserve	0x660000000
 mem_alias	0x400000000
 mem_stack	0x10000000
+# Three application cores, not the Switch 2's six (hle_svc.c GetInfo CoreMask): with six the game crashed about 3 s in on the Mac and the iPhone (main+0x289bc,
+# a null from its allocator) since f0183b60a; with three it runs, as on X2.0. Its NPDM declares cores 0-5; why six fails here is not known yet (2026-12-04)
+app_cores	3
 app_pool	0x240000000
 sys_resource	0x0
 

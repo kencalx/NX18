@@ -18,6 +18,9 @@
 #if TARGET_OS_IPHONE
 #include <os/proc.h>   // os_proc_available_memory
 #endif
+#ifndef DM_GAME_APP_CORES
+#define DM_GAME_APP_CORES 0   // the profile's app_cores (game.py), 0 = by the SDK; fixtures with their own profile header lack it
+#endif
 
 #define SWITCH_ALIAS DM_SWITCH_ALIAS   // a Switch's alias region: 64 GB
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
@@ -1146,7 +1149,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint32_t id = (uint32_t)regs[1]; uint64_t v = 0;   // InfoType is 32 bits wide
         switch (id) {
         // The application has cores 0–5 on Switch 2 and 0–2 on Switch (the NPDM thread capabilities).
-        case I_CoreMask: v = dm_sdk_ounce() ? 0x3f : 0x7; break;
+        // A profile's app_cores overrides it (DM_GAME_APP_CORES): Hyrule Warriors: Age of Imprisonment (NPDM cores 0-5) crashes about 3 s in with six on this host
+        // (a null from its allocator, main+0x289bc) and runs with three, as before f0183b60a; the cause in the game is not known yet (2026-12-04)
+        case I_CoreMask: v = DM_GAME_APP_CORES > 0 && DM_GAME_APP_CORES <= 6 ? (1ull << DM_GAME_APP_CORES) - 1 : dm_sdk_ounce() ? 0x3f : 0x7; break;
         case I_PriorityMask: v = 0; break;
         case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;
