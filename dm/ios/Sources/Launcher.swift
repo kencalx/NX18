@@ -479,15 +479,18 @@ struct LauncherView: View {
                 LinearGradient(stops: [.init(color: background.opacity(0), location: 0.55), .init(color: background, location: 1)], startPoint: .leading, endPoint: .trailing)
             }
             topShade
-            LinearGradient(stops: [.init(color: background.opacity(0), location: wide ? 0.45 : 0.35), .init(color: background.opacity(wide ? 0.92 : 1), location: 1)],
+            // lighter side by side (the owner, 12-04: the art pops more): it starts lower and ends at 80 %; Reduce Transparency keeps the stronger one
+            LinearGradient(stops: [.init(color: background.opacity(0), location: wide ? (reduceTransparency ? 0.45 : 0.55) : 0.35),
+                                   .init(color: background.opacity(wide ? (reduceTransparency ? 0.92 : 0.8) : 1), location: 1)],
                            startPoint: .top, endPoint: .bottom)
             // a scrim under the name, status line and buttons, whatever the art (a bright sky or a white logo field): from clear 48 pt above the name to most of the background
             // under the text, across the whole art side and into the safe areas, so the muted text keeps its contrast
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                LinearGradient(stops: [.init(color: background.opacity(0), location: 0), .init(color: background.opacity(reduceTransparency ? 0.9 : 0.72), location: 0.35),
-                                       .init(color: background.opacity(reduceTransparency ? 0.95 : 0.86), location: 1)], startPoint: .top, endPoint: .bottom)
-                    .frame(height: textHeight + 48 + 20 + 24)   // above the name, the hero's bottom padding, and the bottom safe area it runs into
+                // 50 % under the text and 70 % at the bottom (were 72 and 86 %; the owner, 12-04: the art pops more), the text's own shadows keep it readable
+                LinearGradient(stops: [.init(color: background.opacity(0), location: 0), .init(color: background.opacity(reduceTransparency ? 0.9 : 0.5), location: 0.35),
+                                       .init(color: background.opacity(reduceTransparency ? 0.95 : 0.7), location: 1)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: textHeight + 48 + (wide ? 10 : 20) + 24)   // above the name, the hero's bottom padding, and the bottom safe area it runs into
             }
             }
             .allowsHitTesting(false)   // the fades never take a touch: a long press or the framing's drags reach the art
