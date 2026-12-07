@@ -242,8 +242,12 @@ static void stamp_page(range_t *r, uintptr_t p) {
 }
 static _Atomic uint64_t g_sparse_writes;   // writes to pages protected for a placement sparse tile (nvn_dirty_sparse_writes)
 static void sparse_note(range_t *r, uintptr_t p) { _Atomic uint8_t *sp = atomic_load(&r->sparse); if (sp && atomic_exchange(&sp[p], 0)) atomic_fetch_add(&g_sparse_writes, 1); }
-static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has already changed the state from PROT to BUSY
-    mp(rb(r) + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
+static void unprotect_page(range_t *r, uintptr_t p, uint64_t *rw_seq) {   // The caller has already changed the state from PROT to BUSY
+    if (!rw_seq || !*rw_seq || atomic_load(&g_mp_begun) != *rw_seq) {
+        uint64_t b0 = atomic_load(&g_mp_done), d0 = atomic_load(&g_mp_begun);
+        mp(rb(r) + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
+        if (rw_seq) *rw_seq = (b0 == d0 && atomic_load(&g_mp_begun) == b0 + 1) ? b0 + 1 : 0;
+    }
     stamp_page(r, p); sparse_note(r, p);
     atomic_store(&r->state[p], PG_NONE);
 }
@@ -255,10 +259,10 @@ static int take_page(range_t *r, uintptr_t p, uint8_t *st) {
 }
 // Unprotect one page of a range: if protected, unprotect and stamp it; if another thread is changing its protection, wait for it to finish and look again -- if the other side was setting read-only, the page is PROT after the wait and still has to be unprotected
 // (an unprotect-before-write never reaches the fault handler, so it must be done here). Returns 1 = this page was protected by this module and is writable now; 0 = it was already NONE or the wait on BUSY timed out
-static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
+static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count, uint64_t *rw_seq) {
     for (;;) {
         uint8_t st;
-        if (take_page(r, p, &st)) { unprotect_page(r, p); if (count) atomic_fetch_add(count, 1); return 1; }
+        if (take_page(r, p, &st)) { unprotect_page(r, p, rw_seq); if (count) atomic_fetch_add(count, 1); return 1; }
         if (st != PG_BUSY) return 0;   // already NONE: either another thread just unprotected it (on_fault checks page_writable), or a read-only protection is not this module's (claiming it would loop forever)
         if (!busy_wait(r, p)) return 0;
     }
@@ -358,9 +362,9 @@ static int page_writable(uintptr_t a) {
 // when the page is writable by now; and when it is not, but a protection change of this module ran during the scan (a pool registered over the page and protected it, say),
 // the scan runs again. Only a scan and look with no change of this module during them hands the fault on as not ours (the next hook, or the crash path)
 // Release slot i's page at a when its range is live and holds a (the scan's test, also for an index candidate: a stale entry fails it)
-static int fault_slot(int i, uintptr_t a) {
+static int fault_slot(int i, uintptr_t a, uint64_t *rw_seq) {
     range_t *r = rg(i); int ours = 0;
-    if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours = release_page(r, (a - rb(r)) >> g_shift, &g_faults); unpin(r); }
+    if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours = release_page(r, (a - rb(r)) >> g_shift, &g_faults, rw_seq); unpin(r); }
     return ours;
 }
 DM_LINE(_Atomic uint64_t, g_fault_calls);   // write faults the hook was called for (claimed or not) and the time spent in it (mach ticks): nvn_dirty_fault_stats
@@ -369,10 +373,10 @@ DM_LINE(_Atomic uint64_t, g_fault_ticks);
 #define g_fault_ticks (g_fault_ticks_line_.g_fault_ticks)
 static int on_fault_(uintptr_t a) {
     for (int tries = 0; tries < 1000; tries++) {
-        uint64_t done = atomic_load(&g_mp_done); int ours = 0;
+        uint64_t done = atomic_load(&g_mp_done), rw_seq = 0; int ours = 0;
         uint32_t hit[IDX_HITS]; int k = idx_find(a, a + 1, hit), n = atomic_load(&g_nr);   // an indexed slot is below g_nr (counted before it is indexed)
-        if (k >= 0) { for (int j = 0; j < k; j++) if ((int)hit[j] < n) ours |= fault_slot((int)hit[j], a); }
-        else for (int i = 0; i < n; i++) ours |= fault_slot(i, a);   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
+        if (k >= 0) { for (int j = 0; j < k; j++) if ((int)hit[j] < n) ours |= fault_slot((int)hit[j], a, &rw_seq); }
+        else for (int i = 0; i < n; i++) ours |= fault_slot(i, a, &rw_seq);   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
         if (ours) return 1;
         if (page_writable(a)) return 1;
         if (atomic_load(&g_mp_begun) == done) return 0;   // none begun since the scan began, none in flight then: the page's protection is not this module's
@@ -400,7 +404,7 @@ static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
             if (count) atomic_fetch_add(count, i - run);
             open = 0;
         }
-        if (i <= q && st == PG_BUSY) release_page(r, i, count);   // another thread is changing it: wait, then unprotect it if it ended up protected
+        if (i <= q && st == PG_BUSY) release_page(r, i, count, NULL);   // another thread is changing it: wait, then unprotect it if it ended up protected
     }
 }
 static void prep_slot(int i, uintptr_t a, uintptr_t e) {

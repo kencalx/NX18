@@ -19,6 +19,7 @@ void bf_want_note(const char *key);
 
 // Memory pool: [mem, mem+size) is expanded outward to page boundaries to build a zero-copy buffer; look up the buffer and offset by GPU address (= CPU address)
 void mtl_pool_add(const void *mem, uint64_t size);
+void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags);   // mtl_pool_add recording NVNmemoryPoolFlags on pool_ent / big_pool (for U0 census)
 void mtl_preread(const void *mem, uint64_t size);   // DM_NVN_PREREAD (on by default): read this guest range ahead in the background (kid-with-sword-remake L7.7)
 void mtl_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this range, so raw global memory may reach it
 enum { AK_POOL = 1, AK_BUF = 2, AK_TEX = 4 };   // how the address was given: the pool's own (nvnMemoryPoolGetBufferAddress, MapVirtual), a buffer's, a texture's (census only)

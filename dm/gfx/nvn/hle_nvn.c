@@ -311,7 +311,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0;
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
-    else if (o->mem) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); }
+    else if (o->mem) { mtl_pool_add_flags(o->mem, o->size, o->flags); nvn_dirty_add_range(o->mem, o->size); }
     if (o->mem && !(o->flags & 0x200)) dm_device_share(o->mem, o->size, 1);   // the GPU maps the storage: the host refuses to unmap it until Finalize, as Horizon does (hle_svc.c)
     if (o->mem && !(o->flags & (0x200 | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS))) mtl_preread(o->mem, o->size);   // a pool is usually made over data a load just put there: read back from the guest files ahead of the GPU (DM_NVN_PREREAD)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
@@ -342,16 +342,27 @@ NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, 
     if (!(o->flags & 0x200)) fl_add(o->mem + off, n);
     ft_flush(o->mem + off, n);
 }
-// A GPU address exists only once the driver has given one: here, by a buffer (nvnBufferInitialize) or by a texture (nvnTextureGetTextureAddress). Raw global memory can reach only what these name (mtl_pool_addressed)
+// A GPU address exists only once the driver has given one: here, by a pool (nvnMemoryPoolGetBufferAddress), a buffer (nvnBufferGetAddress) or a texture (nvnTextureGetTextureAddress). Raw global memory can reach only what these name (mtl_pool_addressed)
 static void pool_mark_addressed(const pool_t *o, int kind) {
+    if (!o->mem || (o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS)) return;
     ((pool_t *)o)->asked = 1;
     static __thread const uint8_t *last; static __thread uint64_t last_sz, last_gen; static __thread int last_k;
     uint64_t gen = mtl_pool_addr_rem_gen();
-    if (o->mem && (o->mem != last || o->size != last_sz || kind != last_k || gen != last_gen)) {
+    if (o->mem != last || o->size != last_sz || kind != last_k || gen != last_gen) {
         last = o->mem; last_sz = o->size; last_k = kind; last_gen = gen;
         mtl_pool_addressed_k(o->mem, o->size, kind);
     }
 }   // kind: AK_POOL / AK_BUF (census)
+static void buf_mark_addressed(const pool_t *o, const uint8_t *addr, uint64_t len) {
+    if (!o || !addr || !len || (o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS)) return;
+    ((pool_t *)o)->asked = 1;
+    static __thread const uint8_t *last; static __thread uint64_t last_sz, last_gen;
+    uint64_t gen = mtl_pool_addr_rem_gen();
+    if (addr != last || len != last_sz || gen != last_gen) {
+        last = addr; last_sz = len; last_gen = gen;
+        mtl_pool_addressed_k(addr, len, AK_BUF);
+    }
+}
 // A shader-code pool's own address (NVN_MEMORY_POOL_FLAGS_SHADER_CODE, not virtual) is asked for to place programs: nvnProgramSetShaders takes code addresses. The GPU never reads that code,
 // as the shaders run translated and their constants are copied into the host's buffers (keys_hash reads it on the CPU through mtl_addr_known), so the pool's own address does not put it into
 // the raw pool table, where it would be made resident and its pages wired (mtl_pool_code_address). A buffer made in the pool still puts it in (nvnBufferInitialize), and a lookup by address
@@ -550,8 +561,12 @@ NVN(nvnTextureBuilderGetSparseTileLayout, void, const NVNtextureBuilder *b, NVNt
 // the CPU can write) are registered by address range; a flush that covers part of one marks it CPU-written (mtl_tex_cpu_written: uploaded from guest memory, re-uploaded
 // when its pages change). Off by default: in another game a flushed range could cover an image a shader writes, whose GPU content the upload would replace
 // stamp: dirty-page generation at registration (tex_dirty_upload); span: its tracked range (nvn_dirty_span), so a check needs no search over every pool; edge_h: hashes of its bytes in its edge pages at the stamp (ft_edges_take), edged = they hold
-typedef struct { const uint8_t *mem; uint64_t size; tex_t t; uint64_t stamp; const void *span; uint64_t edge_h[2]; int edged; } flush_tex;
-static flush_tex *g_ft; static size_t g_nft, g_cft; static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { const uint8_t *mem; uint64_t size; tex_t t; uint64_t stamp; const void *span; uint64_t edge_h[2]; int edged; uint8_t edge_skips, edge_poll; } flush_tex;
+static flush_tex *g_ft; static size_t g_nft, g_cft, g_ft_edge_poll_n; static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
+static void ft_erase_locked(size_t i) {
+    if (g_ft[i].edge_poll && g_ft_edge_poll_n) g_ft_edge_poll_n--;
+    g_ft[i] = g_ft[--g_nft];
+}
 // Serializes nvn_ft_poll's out-of-lock rewrite pass with nvnMemoryPoolFinalize (ft_drop_pool), so a poll never reads freed pool memory or resurrects g_cpu_pools after finalize. Lock order: g_ft_poll_mu → g_ft_mu / g_smu
 static pthread_mutex_t g_ft_poll_mu = PTHREAD_MUTEX_INITIALIZER;
 // Writes beside a registered texture (tex_dirty_upload). The tracker marks whole host pages (16 KB) dirty, and a texture's storage need not start or end on one: its first and last pages
@@ -577,15 +592,29 @@ static void ft_edges_take(flush_tex *f) {   // right after the stamp and the pro
     for (int i = 0; i < 2; i++) f->edge_h[i] = r[i][1] > r[i][0] ? ft_hash(r[i][0], r[i][1]) : 0;
     f->edged = !nvn_dirty_since_span(f->span, f->mem, f->size, f->stamp);
 }
+enum { FT_EDGE_POLL_K = 2 };
 static uint64_t g_ft_edge_skips;
 static int ft_written(flush_tex *f) {   // g_ft_mu held: the CPU wrote the texture's bytes since its stamp. Only its edge pages written, with its bytes there unchanged: stamped again, 0
+    uintptr_t r[2][2], ia, ie;
+    if (f->edge_poll) {
+        ft_edge_ranges(f->mem, f->size, r, &ia, &ie);
+        if (ie > ia && nvn_dirty_since_span(f->span, (const void *)ia, ie - ia, f->stamp)) return 1;
+        for (int i = 0; i < 2; i++) if (r[i][1] > r[i][0] && ft_hash(r[i][0], r[i][1]) != f->edge_h[i]) return 1;
+        return 0;
+    }
     if (!nvn_dirty_since_span(f->span, f->mem, f->size, f->stamp)) return 0;
     if (!f->edged) return 1;
-    uintptr_t r[2][2], ia, ie; ft_edge_ranges(f->mem, f->size, r, &ia, &ie);
-    uint64_t st = nvn_dirty_now(); nvn_dirty_protect(f->mem, f->size);   // take the stamp, protect, then read: a later write is seen at the next check
+    ft_edge_ranges(f->mem, f->size, r, &ia, &ie);
+    if (ie > ia && nvn_dirty_since_span(f->span, (const void *)ia, ie - ia, f->stamp)) return 1;
+    int promote = mtl_edge_poll_on() && f->edge_skips + 1 >= FT_EDGE_POLL_K;
+    uint64_t st = nvn_dirty_now();
+    if (promote) { if (ie > ia) nvn_dirty_protect((const void *)ia, ie - ia); }
+    else nvn_dirty_protect(f->mem, f->size);   // take the stamp, protect, then read: a later write is seen at the next check
     if (ie > ia && nvn_dirty_since_span(f->span, (const void *)ia, ie - ia, f->stamp)) return 1;
     for (int i = 0; i < 2; i++) if (r[i][1] > r[i][0] && ft_hash(r[i][0], r[i][1]) != f->edge_h[i]) return 1;
     f->stamp = st;
+    if (promote) { f->edge_poll = 1; g_ft_edge_poll_n++; }
+    else if (f->edge_skips < 255) f->edge_skips++;
     if (++g_ft_edge_skips <= 4) LOG("[nvn] registered texture: only the pages it shares with other data were written, its bytes there unchanged: not taken as written (ser=%llu %ux%u format %#x, %llu so far)",
                                     (unsigned long long)f->t.serial, f->t.d.width, f->t.d.height, f->t.d.format, (unsigned long long)g_ft_edge_skips);
     return 0;
@@ -599,7 +628,7 @@ static void ft_add(const tex_t *t) {
     // use in a profile with tex_dirty_upload. What the CPU wrote into the physical pages behind one is seen through the page table instead (tex_from_storage, sparse_look)
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !t->mem || !t->pool || t->pool->vp || t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return;
-    flush_tex f = {t->mem, t->L.size, *t, nvn_dirty_now(), NULL, {0, 0}, 0};
+    flush_tex f = {t->mem, t->L.size, *t, nvn_dirty_now(), NULL, {0, 0}, 0, 0, 0};
     if (DM_GAME_TEX_DIRTY_UPLOAD) nvn_dirty_protect(t->mem, t->L.size);   // see nvn_ft_written
     f.span = nvn_dirty_span(t->mem, t->L.size);
     if (DM_GAME_TEX_DIRTY_UPLOAD) ft_edges_take(&f);
@@ -611,9 +640,10 @@ static void ft_add(const tex_t *t) {
 static void ft_del(uint64_t serial) {
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !serial) return;
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { g_ft[i] = g_ft[--g_nft]; break; }
+    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { ft_erase_locked(i); break; }
     pthread_mutex_unlock(&g_ft_mu);
 }
+void nvn_ft_del(uint64_t serial) { ft_del(serial); }
 // A memory pool's Finalize ends every texture made on its storage, whether or not its texture objects have been finalized yet: drop them from g_ft before the pool's dirty range and
 // backing memory go, so nvn_ft_poll never hashes unmapped edge pages (ft_hash) or hands a dangling t->pool to mtl_tex_cpu_rewritten, and ft_flush never matches reused addresses
 static void ft_drop_pool(const void *pool) {
@@ -621,7 +651,7 @@ static void ft_drop_pool(const void *pool) {
     pthread_mutex_lock(&g_ft_poll_mu);
     pthread_mutex_lock(&g_ft_mu);
     for (size_t i = 0; i < g_nft;)
-        if (g_ft[i].t.pool == pool) g_ft[i] = g_ft[--g_nft]; else i++;
+        if (g_ft[i].t.pool == pool) ft_erase_locked(i); else i++;
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
 }
@@ -632,7 +662,7 @@ int nvn_ft_written(const tex_t *t) {
     if (!DM_GAME_TEX_DIRTY_UPLOAD || !t->serial) return 0;
     int r = 0; pthread_mutex_lock(&g_ft_mu);
     for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == t->serial) {
-        if (ft_written(&g_ft[i])) { r = 1; g_ft[i] = g_ft[--g_nft]; }
+        if (ft_written(&g_ft[i])) { r = 1; ft_erase_locked(i); }
         break; }
     pthread_mutex_unlock(&g_ft_mu);
     if (r) mtl_tex_cpu_written(t);
@@ -664,14 +694,27 @@ void nvn_ft_poll(void) {
     pthread_mutex_lock(&g_ft_mu);
     if (now != gen) { gen = now; left = g_nft; }   // guest memory changed: every entry gets one more look
     if (left > g_nft) left = g_nft;
+    int did_edge = 0;
     while (left && g_nft && scanned < FT_POLL_BYTES) {
         if (cur >= g_nft) cur = 0;
         scanned += g_ft[cur].size; left--;
+        if (g_ft[cur].edge_poll) did_edge = 1;
         if (ft_written(&g_ft[cur])) {   // writes beside it only (its edge pages, its bytes there unchanged) restamp it and are no hit
             if (nhit == chit && !(hit = realloc(hit, (chit = chit ? 2 * chit : 64) * sizeof *hit))) die("nvn_ft_poll allocation failed");
             hit[nhit].t = g_ft[cur].t; hit[nhit++].at = cur;
         }
         cur++;
+    }
+    // Edge-polled entries leave their partial edge pages writable, so a real CPU write to their own edge bytes moves neither g_now nor left: poll them here when the main scan has nothing left
+    if (!left && !did_edge && g_ft_edge_poll_n) {
+        for (size_t i = 0; i < g_nft && scanned < FT_POLL_BYTES; i++) {
+            if (!g_ft[i].edge_poll) continue;
+            scanned += g_ft[i].size;
+            if (ft_written(&g_ft[i])) {
+                if (nhit == chit && !(hit = realloc(hit, (chit = chit ? 2 * chit : 64) * sizeof *hit))) die("nvn_ft_poll allocation failed");
+                hit[nhit].t = g_ft[i].t; hit[nhit++].at = i;
+            }
+        }
     }
     pthread_mutex_unlock(&g_ft_mu);
     if (!nhit) { pthread_mutex_unlock(&g_ft_poll_mu); return; }
@@ -694,8 +737,11 @@ void nvn_ft_poll(void) {
         if (j >= g_nft || g_ft[j].t.serial != hit[i].t.serial)
             for (j = 0; j < g_nft && g_ft[j].t.serial != hit[i].t.serial; j++) {}
         if (j == g_nft) continue;
-        if (hit[i].how == MTL_REWRITE_GPU_NOW) { g_ft[j].stamp = st; ft_edges_take(&g_ft[j]); }   // its edges as they are now, read after st's protection
-        else g_ft[j] = g_ft[--g_nft];
+        if (hit[i].how == MTL_REWRITE_GPU_NOW) {
+            if (g_ft[j].edge_poll && g_ft_edge_poll_n) g_ft_edge_poll_n--;
+            g_ft[j].edge_poll = 0; g_ft[j].edge_skips = 0; g_ft[j].stamp = st; ft_edges_take(&g_ft[j]);
+        }   // its edges as they are now, read after st's protection
+        else ft_erase_locked(j);
     }
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
@@ -704,7 +750,7 @@ static void ft_flush(const uint8_t *a, uint64_t n) {
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !a || !n) return;
     pthread_mutex_lock(&g_ft_mu);
     for (size_t i = 0; i < g_nft;)
-        if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) { mtl_tex_cpu_written(&g_ft[i].t); g_ft[i] = g_ft[--g_nft]; } else i++;
+        if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) { mtl_tex_cpu_written(&g_ft[i].t); ft_erase_locked(i); } else i++;
     pthread_mutex_unlock(&g_ft_mu);
 }
 // Flushed ranges (every game): what the CPU published with nvnMemoryPoolFlushMappedRange, as disjoint [lo, hi) spans sorted by start (touching spans merge), dropped with their pool.
@@ -787,13 +833,14 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
             (unsigned long long)o->off, o->d.target, o->d.format, o->d.flags, o->d.samples, o->d.width, o->d.height, o->d.depth, o->d.levels, o->d.stride, (unsigned long long)o->L.size); }
     }
     // See SetPackagedTextureData. Linear textures are not re-uploaded as packaged: they are created on the pool buffer (tex_linear), whatever the pool's CPU access, and read what was copied in
+    int cpu_init = 0;
     if (s->pkg_data && o->mem) {
         memcpy(o->mem, s->pkg_data, o->L.size);
-        if (!(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) mtl_tex_cpu_written(o);
+        if (!(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) { mtl_tex_cpu_written(o); cpu_init = 1; }
     }
     OLOG("Texture %p %ux%ux%u lv%u fmt=%#x tgt=%d flags=%#x size=%#llx", (void *)t, o->d.width, o->d.height, o->d.depth,
          o->d.levels, o->d.format, o->d.target, o->d.flags, o->L.size);
-    ft_add(o);
+    if (!cpu_init) ft_add(o);
     return 1;
 }
 // The texture's registration for the CPU's writes (ft_add) goes only when this Finalize ends the texture. NVNtexture is plain data and engines finalize copies of it while the
@@ -821,7 +868,7 @@ static int tex_bytes_elsewhere(const tex_t *o) {
 }
 NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
     const tex_t *o = CTX(t);
-    if (o->pool && !tex_bytes_elsewhere(o)) { ((pool_t *)o->pool)->asked = 1; mtl_pool_addressed_k(o->pool->mem + o->off, o->L.size ? o->L.size : 1, AK_TEX); }
+    if (o->pool && !(o->pool->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS) && !tex_bytes_elsewhere(o)) { ((pool_t *)o->pool)->asked = 1; mtl_pool_addressed_k(o->pool->mem + o->off, o->L.size ? o->L.size : 1, AK_TEX); }
     return o->pool ? (NVNtextureAddress)(o->pool->mem + o->off) : 0;
 }
 // The size of a texture's ZCull save area (SaveZCullData / RestoreZCullData). The host does no ZCull and never touches the area, but games allocate it from their own pools, and NVN
@@ -3834,9 +3881,10 @@ static void tsummary(uint64_t frame) {
       if (ws > 0) snprintf(fh, sizeof fh, "; fault hook %.0f/s, %.3f ms/s, %.2f us each (%s)", (fc - pfc) / ws, (fn - pfn) / 1e6 / ws, fc > pfc ? (fn - pfn) / 1e3 / (fc - pfc) : 0.0, nvn_dirty_index_on() ? "index" : "scan");
       else fh[0] = 0;
       pfc = fc; pfn = fn; pft = ft; }
-    LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, writes beside a texture only (not re-uploaded) %llu; write-protection faults %llu%s, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); missed %llu (cumulative); CPU-written textures alive %u; partial re-uploads %llu (levels of layers kept %llu, deswizzled %llu; %.1f MB kept), made whole as what they would keep was not known good (its upload still running or dropped) %llu", up, re, es, fa, fh, pr, op, oc, mtl_pkg_miss(), mtl_cpu_tex_count(), ptn, ptk, ptu, ptb / 1048576.0, ptw);
-    uint64_t cdn, cdb, cbn, cbi, cbk; void mtl_reup_coalesce_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); mtl_reup_coalesce_stats(&cdn, &cdb, &cbn, &cbi, &cbk);
-    LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, writes beside a texture only (not re-uploaded) %llu; write-protection faults %llu, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); missed %llu (cumulative); CPU-written textures alive %u; partial re-uploads %llu (levels of layers kept %llu, deswizzled %llu; %.1f MB kept), made whole as what they would keep was not known good (its upload still running or dropped) %llu; coalesced: re-uploads deferred to a later submission %llu (%.1f MB not read then), banded re-uploads %llu (%llu images, %.1f MB of their bands kept)", up, re, es, fa, pr, op, oc, mtl_pkg_miss(), mtl_cpu_tex_count(), ptn, ptk, ptu, ptb / 1048576.0, ptw, cdn, cdb / 1048576.0, cbn, cbi, cbk / 1048576.0);
+    uint64_t cdn, cdb, cbn, cbi, cbk, epl = 0, epc = 0; void mtl_reup_coalesce_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); mtl_reup_coalesce_stats(&cdn, &cdb, &cbn, &cbi, &cbk); mtl_pkg_edge_poll_stats(&epl, &epc);
+    size_t ft_live = 0, ft_ep = 0; uint64_t ft_es = 0;
+    pthread_mutex_lock(&g_ft_mu); ft_live = g_nft; ft_ep = g_ft_edge_poll_n; ft_es = g_ft_edge_skips; pthread_mutex_unlock(&g_ft_mu);
+    LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, writes beside a texture only (not re-uploaded) %llu (registered %llu); edge-polled %llu pkg (%llu checks) / %zu reg (registered alive %zu); write-protection faults %llu%s, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); missed %llu (cumulative); CPU-written textures alive %u; partial re-uploads %llu (levels of layers kept %llu, deswizzled %llu; %.1f MB kept), made whole as what they would keep was not known good (its upload still running or dropped) %llu; coalesced: re-uploads deferred to a later submission %llu (%.1f MB not read then), banded re-uploads %llu (%llu images, %.1f MB of their bands kept)", up, re, es, (unsigned long long)ft_es, (unsigned long long)epl, (unsigned long long)epc, ft_ep, ft_live, fa, fh, pr, op, oc, mtl_pkg_miss(), mtl_cpu_tex_count(), ptn, ptk, ptu, ptb / 1048576.0, ptw, cdn, cdb / 1048576.0, cbn, cbi, cbk / 1048576.0);
     {   // Whole sparse textures' content checks since the previous line (nvn_mtl.m pkg_sparse_clean): page-table walks, and checks the pool's change log and kept runs answered (DM_NVN_SPARSE_LOG)
         static uint64_t pw, pl; uint64_t w, l; int on; void mtl_sparse_check_stats(uint64_t *, uint64_t *, int *); mtl_sparse_check_stats(&w, &l, &on);
         if (w != pw || l != pl) LOG("[nvn] sparse texture checks: page-table walks %llu, from the change log %llu (DM_NVN_SPARSE_LOG %s)", (unsigned long long)(w - pw), (unsigned long long)(l - pl), on ? "on" : "off");
@@ -5128,14 +5176,22 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
     // compressing encoder (when the pause menu opens, and near a save commit): the buffer's one use is a texture-to-buffer copy of the picture's own extent, which lies inside the pool. Not an error by itself: one line.
     if ((uint64_t)bb->off + bb->size > bb->pool->size) ONCE_LOG("BufferInitialize: a buffer reaches past the end of its pool (offset %#llx size %#llx pool %#llx); only an access that leaves the pool is an error, and it is reported where it happens", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
     *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .pool = bb->pool, .off = bb->off, .size = bb->size};
-    pool_mark_addressed(bb->pool, AK_BUF);
     if (!(bb->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | 0x200)) && (uint64_t)bb->off < bb->pool->size) { uint64_t n = bb->size; if (n > bb->pool->size - (uint64_t)bb->off) n = bb->pool->size - (uint64_t)bb->off; mtl_preread(bb->pool->mem + bb->off, n); }   // DM_NVN_PREREAD
     OLOG("BufferInitialize %p pool=%p off=%#llx size=%#llx", (void *)buf, (const void *)bb->pool, (unsigned long long)bb->off, (unsigned long long)bb->size);
     return 1;
 }
 NVN(nvnBufferFinalize, void, NVNbuffer *buf) { ((buf_t *)buf)->magic = 0; }
 NVN(nvnBufferSetDebugLabel, void, NVNbuffer *buf, const char *s) { (void)buf; (void)s; }
-NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) { return (NVNbufferAddress)(BF(buf)->pool->mem + BF(buf)->off); }
+NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) {
+    const buf_t *bf = BF(buf); const pool_t *o = bf->pool;
+    if (!o || !o->mem) return 0;
+    if (!(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS) && bf->off >= 0 && (uint64_t)bf->off < o->size) {
+        uint64_t avail = o->size - (uint64_t)bf->off;
+        uint64_t len = bf->size ? (bf->size < avail ? bf->size : avail) : 1;
+        buf_mark_addressed(o, o->mem + bf->off, len);
+    }
+    return (NVNbufferAddress)(o->mem + bf->off);
+}
 // A buffer or pool the CPU has no access to (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) maps to NULL, as in NVN, though the host's storage is CPU memory: EA SPORTS FC 27's Frostbite
 // renderer takes a buffer's GPU address as GetAddress + (its data pointer − Map), with a null data pointer for such a buffer (OpcodeCopySubresource), so a real pointer made the
 // copy's destination address 0 (FATAL buffer copy address is in no memory pool)
@@ -5381,7 +5437,7 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
         o->mem = base;
         // An address may have been given out before it had storage (in the pool's own reserved range). Where none was and the CPU cannot reach the pool, it holds only textures whose
         // content Metal keeps apart (tex_bytes_elsewhere), so the mapping does not put the physical pool into the raw pool table; a buffer or the pool's address given out later does
-        if (o->asked || !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) mtl_pool_addressed_k(o->mem, o->size, AK_POOL);
+        if (!(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS) && (o->asked || !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS))) mtl_pool_addressed_k(o->mem, o->size, AK_POOL);
     }
     return 1;
 }
@@ -6164,7 +6220,7 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
         write_texels_prepare(t, level, layer0, r, nz);
         int ok = 1;
         for (int z = 0; z < nz && ok; z++) { unsigned layer, slice; region_image(t, layer0, r, z, &layer, &slice); ok = !write_region_bl(t, level, layer, slice, r, src + (size_t)z * img0, row0, bw, bh, bpb); }
-        if (ok) { mtl_tex_cpu_written(t); return; }
+        if (ok) { mtl_tex_cpu_written(t); ft_del(t->serial); return; }
     }
     uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
     size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
@@ -6187,6 +6243,7 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     }
     free(lin);
     mtl_tex_cpu_written(t);
+    ft_del(t->serial);
 }
 NVN(nvnTextureWriteTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src) { write_texels(CTX(t), (const view_t *)v, r, src, 0, 0); }
 // with the source's row and image strides in bytes (0 = tightly packed, as WriteTexels)

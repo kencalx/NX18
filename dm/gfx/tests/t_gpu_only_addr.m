@@ -52,13 +52,25 @@ int main(void) { @autoreleasepool {
         CHECK("a buffer texture's address puts the physical pool in the raw pool table", in_table((uint64_t)(uintptr_t)m + 65536) && pool_resident((uint64_t)(uintptr_t)m));
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     }
-    {   // a buffer in the GPU-only virtual pool
+    {   // a buffer in the GPU-only virtual pool: Initialize alone (and Map) leaves it out; GetAddress puts it in
         uint8_t *m = pages(LEN); pool_t phys, virt; pool_init(&phys, m, PHYS); pool_init(&virt, NULL, VIRT_GPU); map_whole(&virt, &phys);
         CHECK("mapped alone, the pool stays out", !in_table((uint64_t)(uintptr_t)m + 4096));
         buf_builder_t bb = {.pool = &virt, .off = 8192, .size = 4096}; NVNbuffer buf;
         CHECK("a buffer initializes in it", h_nvnBufferInitialize(&buf, (const NVNbufferBuilder *)&bb));
-        CHECK("a buffer puts the pool in the table", in_table((uint64_t)(uintptr_t)m + 4096) && pool_resident((uint64_t)(uintptr_t)m));
+        CHECK("BufferInitialize alone does not put the pool in the table", !in_table((uint64_t)(uintptr_t)m + 8192) && !pool_resident((uint64_t)(uintptr_t)m));
+        NVNbufferAddress ba = h_nvnBufferGetAddress(&buf);
+        CHECK("BufferGetAddress returns pool + offset and puts the pool in the table", ba == (NVNbufferAddress)(m + 8192) && in_table((uint64_t)(uintptr_t)m + 8192) && pool_resident((uint64_t)(uintptr_t)m));
         h_nvnBufferFinalize(&buf); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+    }
+    {   // GPU_NO_ACCESS pool: never admitted to the raw pool table even when GetBufferAddress / BufferGetAddress is called
+        uint8_t *m = pages(LEN); pool_t cpu_only; pool_init(&cpu_only, m, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS);
+        NVNbufferAddress pa = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&cpu_only);
+        buf_builder_t bb = {.pool = &cpu_only, .off = 4096, .size = 4096}; NVNbuffer buf;
+        CHECK("GPU_NO_ACCESS buffer initializes", h_nvnBufferInitialize(&buf, (const NVNbufferBuilder *)&bb));
+        NVNbufferAddress ba = h_nvnBufferGetAddress(&buf);
+        CHECK("GPU_NO_ACCESS pool stays out of the raw pool table", pa == (NVNbufferAddress)m && ba == (NVNbufferAddress)(m + 4096) && !in_table((uint64_t)(uintptr_t)m + 4096) && !pool_resident((uint64_t)(uintptr_t)m));
+        h_nvnBufferFinalize(&buf); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpu_only);
+        munmap(m, LEN);
     }
     {   // the virtual pool's own address asked before its first mapping. Upstream makes such a pool sparse (vmode 2, vpool_taken) and keeps the reserved range in the table; NX 18 has no
         // vpool_taken: the aliased mapping moves the pool onto the physical pages, and as an address was handed out (asked) the mapping puts the physical pool in the table
@@ -87,6 +99,17 @@ int main(void) { @autoreleasepool {
         CHECK("a 200 KB lookup resolves in one chunk", mtl_addr(base + (64u << 20), 200u << 10, &mb, &mo));
         CHECK("that chunk is smaller than the whole 305 MB pool", mb && ((__bridge id<MTLBuffer>)mb).length <= 2u * BIG_S);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+        // Plain 305 MB GPU-accessible pool: a 64 KB BufferGetAddress wires only its 16 MiB chunk in gmem_map, not big_full (all 305 MB)
+        pool_t big; pool_init_sz(&big, m, sz, CPU_POOL);
+        buf_builder_t bb = {.pool = &big, .off = (ptrdiff_t)(128u << 20), .size = 64u << 10}; NVNbuffer buf;
+        CHECK("a buffer in a 305 MB pool initializes", h_nvnBufferInitialize(&buf, (const NVNbufferBuilder *)&bb));
+        CHECK("BufferGetAddress inside a 305 MB pool enters the raw table without wiring the whole pool", h_nvnBufferGetAddress(&buf) == (NVNbufferAddress)(base + (128u << 20)) && in_table(base + (128u << 20)) && !in_table(base + (200u << 20)));
+        pthread_mutex_lock(&g_mu); int bi = big_of(base); int is_full = bi >= 0 && g_big[bi].full != 0; pthread_mutex_unlock(&g_mu);
+        CHECK("big_full was not triggered by a sub-range BufferGetAddress", !is_full);
+        char cls[1200]; pool_res_classes(cls, sizeof cls);
+        CHECK("U0 census reports addr/cpu_noacc/size breakdown", strstr(cls, "addr ") != NULL && strstr(cls, "cpu_noacc ") != NULL);
+        h_nvnBufferFinalize(&buf);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&big);
         munmap(m, sz);
     }
     printf("t_gpu_only_addr: %d checks, %d failed\n", checks, failed);

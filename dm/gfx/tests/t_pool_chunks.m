@@ -104,9 +104,12 @@ int main(void) { @autoreleasepool {
     mtl_pool_addressed((void *)0x1000, 0x1000); mtl_pool_addressed((void *)0x3000, 0x1000); mtl_pool_addressed((void *)0x2000, 0x1000); CHECK("touching ranges merge", g_naddr == 1 && g_addr[0].lo == 0x1000 && g_addr[0].hi == 0x4000);
     mtl_pool_addressed((void *)0x2000, 0x100); CHECK("a covered range adds nothing", g_naddr == 1);
     mtl_pool_addressed((void *)0x8000, 0x1000); CHECK("a separate range", g_naddr == 2 && addr_meets(0x8800, 0x8900) && !addr_meets(0x5000, 0x6000) && addr_meets(0x3fff, 0x5000) && !addr_meets(0x4000, 0x5000));
-    // Once one is given out, the table reaches all of it, and lookups then have the whole pool
+    // A sub-range address inside the 1 GB pool wires only its 16 MiB chunk in the raw table (not big_full); addressing the whole pool promotes it to big_full
     mtl_pool_addressed((void *)(uintptr_t)(base + 900 * MB), 4096);
     mtl_sub_begin(); CHECK("pool table made again", gmem_map_gpu() != 0); finish();
+    CHECK("a sub-range address keeps the pool in chunks (no big_full)", g_big[0].full == 0 && look(base + 900 * MB, 4096).length <= 2u * BIG_S);
+    mtl_pool_addressed((void *)(uintptr_t)base, GB);
+    mtl_sub_begin(); CHECK("pool table made whole", gmem_map_gpu() != 0); finish();
     CHECK("the whole pool has an entry", g_big[0].full > 0 && g_pools[g_big[0].full - 1].end == base + GB);
     CHECK("lookups take it", look(base + 900 * MB, 4096).length == GB);
     // The lookup hint of a 2 MiB chunk: tagged with the chunk, names the entry holding all of it, and a chunk only partly inside has none of its own
@@ -284,7 +287,7 @@ int main(void) { @autoreleasepool {
             CHECK("protected again: a CPU write makes it the CPU's", !gws_owned(g0, g0 + 4 * MB));
         }
         nvn_dirty_protect(wp + 600 * MB, 4096);
-        mtl_pool_addressed(wp + 700 * MB, 4096);
+        mtl_pool_addressed(wp, GB);
         mtl_sub_begin(); CHECK("pool table over the protected pool", gmem_map_gpu() != 0); finish();
         CHECK("the whole-pool buffer over a protected page takes GPU writes", look(wb + 700 * MB, 4096).length == GB && gpu_fill_ok(wb + 700 * MB, 4096, 0x7c));
         // Pools are 4 KB aligned and buffers whole host pages: a pool made after its neighbour's texture protected the page they share

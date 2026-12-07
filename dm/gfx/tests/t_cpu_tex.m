@@ -12,6 +12,7 @@ void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
+void crash_install(void);
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
@@ -229,10 +230,141 @@ static void poll_beside(void) {
     h_nvnTextureFinalize(&a); h_nvnTextureFinalize(&b); h_nvnTextureFinalize(&c); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
     defer_drain(); munmap(mem, len);
 }
+// No g_ft double-tracking: textures promoted via tex_cpu_content, SetPackagedTextureData, or WriteTexels leave g_ft
+static void ft_no_double_track(void) {
+    const size_t len = 1 << 20;
+    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    memset(mem + 65536, 0x77, 4096);
+    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "no-dup: pool initialized");
+    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetWidth(&tb, 4); h_nvnTextureBuilderSetHeight(&tb, 4); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    // 1. Pre-filled texture taken by tex_cpu_content at first use
+    NVNtexture t1 = {0}; h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 65536);
+    CHECK(h_nvnTextureInitialize(&t1, &tb), "no-dup: t1 initialized");
+    uint64_t s1 = ((const tex_t *)&t1)->serial;
+    CHECK(nvn_ft_tracked(s1), "no-dup: t1 starts in g_ft");
+    mtl_sub_begin(); id<MTLTexture> mt1 = tex_mtl((const tex_t *)&t1); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "no-dup: t1 resolved");
+    CHECK(mt1 && tex_cpu_written(s1) && !nvn_ft_tracked(s1), "no-dup: tex_cpu_content removes t1 from g_ft");
+    // 2. WriteTexels removes from g_ft
+    NVNtexture t2 = {0}; h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 131072);
+    CHECK(h_nvnTextureInitialize(&t2, &tb), "no-dup: t2 initialized");
+    uint64_t s2 = ((const tex_t *)&t2)->serial;
+    uint8_t px[64]; memset(px, 0x33, sizeof px); NVNcopyRegion reg = {0, 0, 0, 4, 4, 1};
+    h_nvnTextureWriteTexels(&t2, NULL, &reg, px);
+    CHECK(tex_cpu_written(s2) && !nvn_ft_tracked(s2), "no-dup: WriteTexels removes t2 from g_ft");
+    // 3. SetPackagedTextureData never enters g_ft
+    NVNtexture t3 = {0}; h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 196608);
+    uint8_t pkg_bytes[4096]; memset(pkg_bytes, 0x55, sizeof pkg_bytes);
+    h_nvnTextureBuilderSetPackagedTextureData(&tb, pkg_bytes);
+    CHECK(h_nvnTextureInitialize(&t3, &tb), "no-dup: t3 initialized with packaged data");
+    uint64_t s3 = ((const tex_t *)&t3)->serial;
+    CHECK(tex_cpu_written(s3) && !nvn_ft_tracked(s3), "no-dup: SetPackagedTextureData skips g_ft");
+    h_nvnTextureFinalize(&t1); h_nvnTextureFinalize(&t2); h_nvnTextureFinalize(&t3);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
+    defer_drain(); munmap(mem, len);
+}
 #else
 static void poll_asks_again(void) { printf("poll_asks_again: skipped, the profile has no tex_dirty_upload\n"); }
 static void poll_beside(void) { printf("poll_beside: skipped, the profile has no tex_dirty_upload\n"); }
+static void ft_no_double_track(void) { printf("ft_no_double_track: skipped, the profile has no tex_dirty_upload\n"); }
 #endif
+// Adaptive edge-poll promotion (DM_NVN_EDGE_POLL): after PKG_EDGE_POLL_K writes beside an NvPkg in a shared 16 KB host page, the texture promotes to interior-only WP + per-submission edge memcmp:
+// subsequent neighbor writes cause 0 WP faults and 0 false bindless ser_notes, while a real CPU write to the texture's own edge bytes (no fault!) or interior page is still detected and re-uploaded
+static void edge_poll_stops_fault_storm(void) {
+    crash_install();
+    int was_ep = g_edge_poll; g_edge_poll = 1;
+    const size_t len = 4 << 20, pg = (size_t)getpagesize(), off = 4 * pg + 0x200;
+    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "edge-poll: pool initialized");
+    NVNtextureBuilder tb; NVNtexture tex = {0}; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetWidth(&tb, 256); h_nvnTextureBuilderSetHeight(&tb, 256); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, (ptrdiff_t)off);
+    memset(mem + off, 0x22, 256 * 256 * 4);
+    CHECK(h_nvnTextureInitialize(&tex, &tb), "edge-poll: texture initialized");
+    tex_t *t = (tex_t *)&tex;
+    mtl_tex_cpu_written(t); nvn_ft_del(t->serial);
+    mtl_reg_tex(5, t, NULL);
+    mtl_sub_begin();
+    os_unfair_lock_lock(&g_rmu);
+    void *v0 = NULL; uint64_t r0 = tex_fast_rid(5, &v0);
+    treg_sampled_pkg_add(5);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(v0 && r0, "edge-poll: initial upload + bindless registration");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "edge-poll: initial submission committed");
+    NvPkg *pk = tex_get(t->serial);
+    CHECK(pk && [pk isKindOfClass:[NvPkg class]] && !pk->edge_poll && pk->edge_n[0] && pk->edge_n[1], "edge-poll: starts with full WP and both edges captured");
+    uint8_t *before = t->mem - 0x100, *after = t->mem + t->L.size + 0x40;
+    uint64_t up0, re0; mtl_pkg_stats(&up0, &re0);
+    // First PKG_EDGE_POLL_K neighbor writes trigger promotion
+    for (int k = 0; k < PKG_EDGE_POLL_K; k++) {
+        *before = (uint8_t)(0x10 + k); *after = (uint8_t)(0x20 + k);   // real hardware write faults
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu); void *vk = NULL; tex_fast_rid(5, &vk); os_unfair_lock_unlock(&g_rmu);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "edge-poll: promotion submission committed");
+    }
+    CHECK(pk->edge_poll == 1 && g_treg[5].view_pkg == 2 && g_treg[5].sampled_edge == 1, "edge-poll: promoted to interior-only WP + sampled_edge");
+    uint64_t fa_prom, pr_prom; nvn_dirty_stats(&fa_prom, &pr_prom);
+    uint64_t notes_prom = g_stat_pkg_note_noted;
+    // Next 8 neighbor writes across 8 submissions must cause ZERO WP faults, ZERO false ser_notes, ZERO re-uploads
+    for (int k = 0; k < 8; k++) {
+        *before = (uint8_t)(0x50 + k); *after = (uint8_t)(0x60 + k);
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu); void *vk = NULL; tex_fast_rid(5, &vk); os_unfair_lock_unlock(&g_rmu);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "edge-poll: quiet neighbor submission committed");
+    }
+    uint64_t fa_after, pr_after, up1, re1; nvn_dirty_stats(&fa_after, &pr_after); mtl_pkg_stats(&up1, &re1);
+    CHECK(fa_after == fa_prom, "edge-poll: 8 consecutive neighbor writes caused 0 WP faults");
+    CHECK(g_stat_pkg_note_noted == notes_prom, "edge-poll: 0 false bindless ser_notes on neighbor writes");
+    CHECK(re1 == re0, "edge-poll: 0 spurious re-uploads on neighbor writes");
+    // Now modify the texture's OWN edge byte (without faulting — edge page is writable!)
+    t->mem[0] ^= 0xff;
+    mtl_sub_begin();   // treg_sampled_pkg_notes MUST detect it and call ser_note!
+    CHECK(g_stat_pkg_note_noted > notes_prom, "edge-poll: bindless treg_sampled_pkg_notes catches real edge write without a fault");
+    os_unfair_lock_lock(&g_rmu); void *v1 = NULL; tex_fast_rid(5, &v1); os_unfair_lock_unlock(&g_rmu);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "edge-poll: edge-rewrite submission committed");
+    uint64_t up2, re2; mtl_pkg_stats(&up2, &re2);
+    CHECK(v1 && v1 != v0 && re2 == re1 + 1, "edge-poll: real edge write re-uploads texture and replaces view");
+    // Write to an interior whole page: must STILL fault and re-upload
+    uint64_t fa_pre_int, pr_pre_int; nvn_dirty_stats(&fa_pre_int, &pr_pre_int);
+    uint8_t *mid = (uint8_t *)(((uintptr_t)t->mem + 2 * pg) & ~(uintptr_t)(pg - 1));
+    mid[0] ^= 0xff;
+    uint64_t fa_post_int, pr_post_int; nvn_dirty_stats(&fa_post_int, &pr_post_int);
+    CHECK(fa_post_int > fa_pre_int, "edge-poll: interior whole page remains write-protected and faults on write");
+    mtl_sub_begin();
+    os_unfair_lock_lock(&g_rmu); void *v2 = NULL; tex_fast_rid(5, &v2); os_unfair_lock_unlock(&g_rmu);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "edge-poll: interior-rewrite submission committed");
+    uint64_t up3, re3; mtl_pkg_stats(&up3, &re3);
+    CHECK(v2 && re3 == re2 + 1, "edge-poll: interior page write triggers re-upload");
+    mtl_reg_tex(5, NULL, NULL); h_nvnTextureFinalize(&tex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
+    defer_drain(); munmap(mem, len);
+    g_edge_poll = was_ep;
+}
+// Shared-page fault dedup: 3 adjacent 4 KB pools inside one 16 KB host page issue only 1 mprotect(RW) on a write fault
+static void fault_dedup_shared_page(void) {
+    crash_install();
+    size_t pg = (size_t)getpagesize();
+    if (pg < 16384) return;
+    uint8_t *mem = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    nvn_dirty_add_range(mem, 4096);
+    nvn_dirty_add_range(mem + 4096, 4096);
+    nvn_dirty_add_range(mem + 8192, 4096);
+    uint64_t st = nvn_dirty_now();
+    nvn_dirty_protect(mem, 4096);
+    nvn_dirty_protect(mem + 4096, 4096);
+    nvn_dirty_protect(mem + 8192, 4096);
+    uint64_t mp0, pg0, ns0; nvn_dirty_mp_stats(&mp0, &pg0, &ns0);
+    mem[0] = 0xab;   // 1 hardware write fault releasing all 3 ranges
+    uint64_t mp1, pg1, ns1; nvn_dirty_mp_stats(&mp1, &pg1, &ns1);
+    CHECK(mp1 == mp0 + 1, "shared-page fault dedup: 3 overlapping pools take 1 mprotect(RW), not 3");
+    CHECK(nvn_dirty_since(mem, 4096, st) && nvn_dirty_since(mem + 4096, 4096, st) && nvn_dirty_since(mem + 8192, 4096, st), "shared-page fault dedup: all 3 ranges stamped dirty");
+    nvn_dirty_remove_range(mem); nvn_dirty_remove_range(mem + 4096); nvn_dirty_remove_range(mem + 8192);
+    munmap(mem, pg);
+}
 static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
 static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu); defer_drain(); } }   // the GPU passed every fence
 // The GPU's first write over a texture taken from its storage (cpu_unc_drop): every serial that held the package now holds its texture, the package goes, and the serials go one by
@@ -458,6 +590,6 @@ int main(int argc, const char **argv) { @autoreleasepool {
     own.serial = 900002; mtl_tex_init(&own); moved = own; own.magic = 0; mtl_tex_release(&moved);
     CHECK(!nvn_hm_get(&g_tex_live, &moved.serial), "a copy outliving the object it was initialized in ends the texture");
     retired_classification(); descriptor_replacement(); defer_drain_wait_inflight();
-    if (argc > 1 && !strcmp(argv[1], "--metal")) { mtl_init(); finalized_upload(0); finalized_upload(1); for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); poll_beside(); handover_holders(); handover_during_finalize(); image_over_3d(0); image_over_3d(1); }
+    if (argc > 1 && !strcmp(argv[1], "--metal")) { mtl_init(); finalized_upload(0); finalized_upload(1); for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); poll_beside(); ft_no_double_track(); edge_poll_stops_fault_storm(); fault_dedup_shared_page(); handover_holders(); handover_during_finalize(); image_over_3d(0); image_over_3d(1); }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
