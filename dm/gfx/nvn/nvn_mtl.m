@@ -1153,12 +1153,53 @@ static uint64_t rh_cap(void) {   // submit thread (rh_trim)
 // that uses it is encoded. The memory line gives the MB volatile now and the entries the system emptied and that were made again. DM_NVN_CACHE_VOLATILE=0 keeps them non-volatile,
 // as before. A test sets g_cv_test_empty to have the next takes find their entry emptied (on the Mac the kernel cannot be made to purge on demand)
 static const uint64_t CV_IDLE_NS = 250000000ull;
+static const uint64_t CV_IDLE_MAX_NS = 4000000000ull;   // backoff ceiling (> RH_IDLE_NS = 3 s, so churning waiting heaps stop being marked volatile while the OS purges them immediately)
+static const uint64_t CV_BO_WIN_NS = 2000000000ull;     // burst window for volatile purge-thrash detection
+static const uint64_t CV_BO_CALM_NS = 30000000000ull;   // calm time with no empties before halving the wait back toward CV_IDLE_NS
+enum { CV_BO_EMPTIES = 16 };                            // empties within CV_BO_WIN_NS that double g_cv_idle_ns
 static const uint64_t CV_FB_KEEP_IDLE_NS = 2000000000ull;   // kept feedback snapshots (DM_NVN_FB_SNAP_KEEP): wait longer before going volatile so returning shapes are not purged between nearby uses
 enum { CV_FB_IDLE_SUBS = 30 };   // feedback snapshots: minimum submissions without a take before one is marked (paired with CV_IDLE_NS / CV_FB_KEEP_IDLE_NS so multi-submit games do not mark after a few frames)
 static int g_cv_on = -1;   // read once (a test may set it)
 static int cv_on(void) { if (g_cv_on < 0) { const char *e = getenv("DM_NVN_CACHE_VOLATILE"); g_cv_on = !(e && !strcmp(e, "0")); if (!g_cv_on) MLOG("DM_NVN_CACHE_VOLATILE=0: idle reuse-cache entries stay non-volatile"); } return g_cv_on; }
 static _Atomic uint64_t g_cv_bytes, g_cv_n, g_cv_marked, g_cv_emptied, g_cv_emptied_bytes;   // volatile now (bytes, entries); marked, and found emptied and made again, in total
+static _Atomic uint64_t g_cv_idle_ns = CV_IDLE_NS;   // adaptive idle wait before marking entries volatile (doubles on purge storms, halves after calm)
+static os_unfair_lock g_cv_bo_lk = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_cv_bo_win_ns, g_cv_bo_last_ns; static unsigned g_cv_bo_cnt, g_cv_bo_logs;
 static _Atomic int g_cv_test_empty;   // test hook: the next n takes (cv_back) report their entry emptied
+// When iOS actively purges volatile reuse-cache entries right after marking (observed on iPhone 18 Pro Max: 682 empties / 1,596 MB in 10 s, driving 899 residency commits),
+// double the idle wait up to CV_IDLE_MAX_NS so hot caches stop churning into new heap allocations + residency commits; halve it back after CV_BO_CALM_NS without empties.
+static void cv_note_empty(void) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC), prev = 0, next = 0; int log = 0;
+    os_unfair_lock_lock(&g_cv_bo_lk);
+    if (!g_cv_bo_win_ns || now - g_cv_bo_win_ns >= CV_BO_WIN_NS) { g_cv_bo_win_ns = now; g_cv_bo_cnt = 0; }
+    g_cv_bo_last_ns = now;
+    if (++g_cv_bo_cnt >= CV_BO_EMPTIES) {
+        g_cv_bo_cnt = 0; g_cv_bo_win_ns = now;
+        prev = atomic_load_explicit(&g_cv_idle_ns, memory_order_relaxed);
+        if (prev < CV_IDLE_MAX_NS) {
+            next = MIN(prev * 2, CV_IDLE_MAX_NS);
+            atomic_store_explicit(&g_cv_idle_ns, next, memory_order_relaxed);
+            log = g_cv_bo_logs < 8 ? ++g_cv_bo_logs : 0;
+        }
+    }
+    os_unfair_lock_unlock(&g_cv_bo_lk);
+    if (log) MLOG("idle cache volatile backoff (DM_NVN_CACHE_VOLATILE): %u entries emptied within %.0f s: idle wait %.2f → %.2f s",
+                  (unsigned)CV_BO_EMPTIES, CV_BO_WIN_NS / 1e9, prev / 1e9, next / 1e9);
+}
+static uint64_t cv_idle_ns(void) {
+    uint64_t cur = atomic_load_explicit(&g_cv_idle_ns, memory_order_relaxed);
+    if (cur <= CV_IDLE_NS) return cur;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    os_unfair_lock_lock(&g_cv_bo_lk);
+    cur = atomic_load_explicit(&g_cv_idle_ns, memory_order_relaxed);
+    if (cur > CV_IDLE_NS && g_cv_bo_last_ns && now - g_cv_bo_last_ns >= CV_BO_CALM_NS) {
+        cur = MAX(cur / 2, CV_IDLE_NS);
+        atomic_store_explicit(&g_cv_idle_ns, cur, memory_order_relaxed);
+        g_cv_bo_last_ns = now;
+    }
+    os_unfair_lock_unlock(&g_cv_bo_lk);
+    return cur;
+}
 // Mark o (a heap, buffer or texture) volatile; bytes is what it holds. 1 when it was non-volatile and is volatile now
 static int cv_mark(id o, uint64_t bytes) {
     if (!o) return 0;
@@ -1175,6 +1216,7 @@ static int cv_back(id o, uint64_t bytes) {
     atomic_fetch_sub(&g_cv_bytes, bytes); atomic_fetch_sub(&g_cv_n, 1);
     if (was != MTLPurgeableStateEmpty) return 0;
     atomic_fetch_add(&g_cv_emptied, 1); atomic_fetch_add(&g_cv_emptied_bytes, bytes);
+    cv_note_empty();
     return 1;
 }
 // A marked entry released without being taken back (a trim, the idle release): only the count
@@ -1218,24 +1260,27 @@ static id<MTLHeap> rh_heap(uint64_t size, MTLStorageMode sm, MTLCPUCacheMode cm,
     if (!size) return nil;
     int on = sw_on(rh_mode());
     uint64_t top = size + size / 2;
-    void *got = NULL; uint64_t got_size = 0; int got_vol = 0;
-    if (on) {
+    while (on) {
+        void *got = NULL; uint64_t got_size = 0; int got_vol = 0;
         os_unfair_lock_lock(&g_rh_lk);
         unsigned best = g_rh_n;
         for (unsigned i = 0; i < g_rh_n; i++) {
-            if (g_rh[i].size < size || g_rh[i].size > top || (best < g_rh_n && g_rh[i].size >= g_rh[best].size)) continue;
+            if (g_rh[i].size < size || g_rh[i].size > top) continue;
+            if (best < g_rh_n) {   // prefer a non-volatile heap over a volatile one (guaranteed non-empty, no purgeable syscall), then the smallest size
+                if (g_rh[i].vol > g_rh[best].vol) continue;
+                if (g_rh[i].vol == g_rh[best].vol && g_rh[i].size >= g_rh[best].size) continue;
+            }
             id<MTLHeap> h = (__bridge id<MTLHeap>)g_rh[i].heap;
             if (h.storageMode != sm || h.cpuCacheMode != cm) continue;   // (a placed texture takes its heap's hazard tracking: a placement heap reports untracked, a descriptor default)
             best = i;
         }
         if (best < g_rh_n) { got = g_rh[best].heap; got_size = g_rh[best].size; got_vol = g_rh[best].vol; g_rh_bytes -= g_rh[best].size; g_rh[best] = g_rh[--g_rh_n]; }
         os_unfair_lock_unlock(&g_rh_lk);
-    }
-    if (got) {
+        if (!got) break;
         id<MTLHeap> h = CFBridgingRelease(got);
-        // marked volatile while it waited: non-volatile again before its texture is made; one the system emptied leaves (as rh_trim's) and a new heap is made in its place
-        if (got_vol && cv_back(h, got_size)) { res_remove(h); atomic_fetch_add(&g_rh_trimmed, 1); }
-        else { *reused = 1; atomic_fetch_add(&g_rh_reused, 1); return h; }
+        // marked volatile while it waited: non-volatile again before its texture is made; one the system emptied leaves (as rh_trim's) and the next fitting waiting heap is tried
+        if (got_vol && cv_back(h, got_size)) { res_remove(h); atomic_fetch_add(&g_rh_trimmed, 1); continue; }
+        *reused = 1; atomic_fetch_add(&g_rh_reused, 1); return h;
     }
     MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = on ? size + MIN(size / 8, (uint64_t)RH_SLACK) : size;
     hd.storageMode = sm; hd.cpuCacheMode = cm; hd.hazardTrackingMode = hm;
@@ -1446,8 +1491,8 @@ static void rh_trim(void) {
         if (g_rh[old].vol) cv_gone(g_rh[old].size);
         drop[nd++] = g_rh[old].heap; g_rh_bytes -= g_rh[old].size; g_rh[old] = g_rh[--g_rh_n];
     }
-    // Heaps that have waited CV_IDLE_NS go volatile (DM_NVN_CACHE_VOLATILE): none is in use (rh_wait). Under the lock, so a heap is never taken (rh_heap) between the look and the mark
-    if (cv_on()) for (unsigned i = 0, k = 0; i < g_rh_n && k < 16; i++) if (!g_rh[i].vol && now - g_rh[i].t >= CV_IDLE_NS) { g_rh[i].vol = 1; k++; if (!cv_mark((__bridge id)g_rh[i].heap, g_rh[i].size)) g_rh[i].vol = 0; }
+    // Heaps that have waited cv_idle_ns() go volatile (DM_NVN_CACHE_VOLATILE): none is in use (rh_wait). Under the lock, so a heap is never taken (rh_heap) between the look and the mark
+    if (cv_on()) { uint64_t cv_wait = cv_idle_ns(); for (unsigned i = 0, k = 0; i < g_rh_n && k < 16; i++) if (!g_rh[i].vol && now - g_rh[i].t >= cv_wait) { g_rh[i].vol = 1; k++; if (!cv_mark((__bridge id)g_rh[i].heap, g_rh[i].size)) g_rh[i].vol = 0; } }
     os_unfair_lock_unlock(&g_rh_lk);
     for (unsigned i = 0; i < nd; i++) { id<MTLHeap> h = CFBridgingRelease(drop[i]); res_remove(h); }
     if (nd) atomic_fetch_add(&g_rh_trimmed, nd);
@@ -7165,7 +7210,7 @@ static void up_pool_trim(void) {   // a submission's start (up_trim): 5 s unused
     if (!idle && !low) {
         // unused for CV_IDLE_NS: the pooled blocks go volatile (DM_NVN_CACHE_VOLATILE). Each was put by its batch's feedback handler (the GPU is done with it) and is written whole by
         // the next batch that takes it (up_pool_get takes it back first). Under the lock, so a block is never taken between the look and the mark
-        if (now - used >= CV_IDLE_NS && cv_on()) {
+        if (cv_on() && now - used >= cv_idle_ns()) {
             os_unfair_lock_lock(&g_up_pool_lk);
             if (g_up_pool_used_ns == used && g_up_pool.count != g_up_pool_vol.count) {
                 if (!g_up_pool_vol) g_up_pool_vol = [NSMutableSet set];
@@ -23425,9 +23470,9 @@ static int fb_vol_take(fb_cache_t *e) {
 static inline int fb_live(const fb_cache_t *e);
 static void fb_vol_sweep(void) {
     if (!cv_on() || atomic_load(&g_sub_open)) return;
-    uint64_t done = atomic_load(&g_done), now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t done = atomic_load(&g_done), now = clock_gettime_nsec_np(CLOCK_MONOTONIC), cv_wait = cv_idle_ns();
     for (int i = 0; i < 8; i++) { fb_cache_t *e = &g_fbc[i];
-        uint64_t wait = e->keep ? CV_FB_KEEP_IDLE_NS : CV_IDLE_NS;
+        uint64_t wait = e->keep ? MAX(CV_FB_KEEP_IDLE_NS, cv_wait) : cv_wait;
         if (!e->snap || e->vol || g_sub_serial - e->sub < CV_FB_IDLE_SUBS || (e->t && now - e->t < wait) || !e->fence || e->fence > done || fb_live(e)) continue;
         e->vol = cv_mark(fb_vol_obj(e->snap), rh_tex_bytes(e->snap, 0)); }
 }

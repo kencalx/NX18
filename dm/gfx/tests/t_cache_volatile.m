@@ -368,6 +368,48 @@ int main(int argc, char **argv) { @autoreleasepool {
         int n; up_pool_release(&n); res_commit(); t[0] = t[1] = nil;
         CHECK("released: nothing counted", atomic_load(&g_cv_n) == 0 && atomic_load(&g_cv_bytes) == 0);
     }
+    // ---------- 5. rh_heap non-volatile preference, empty retry, and volatile thrash backoff ----------
+    if (!off) @autoreleasepool {
+        int n0 = 0; rh_trim_all(&n0); settle();
+        uint64_t need = [g_dev heapTextureSizeAndAlignWithDescriptor:rt_desc(1024)].size;
+        // Prefer a slightly larger non-volatile fitting heap over a smaller volatile one
+        id<MTLHeap> hvol = wait_heap(need + 64 * 1024);
+        rh_age(CV_IDLE_NS + 1000000); rh_trim();
+        CHECK("prefer non-volatile: smaller heap is volatile", st(hvol) == MTLPurgeableStateVolatile);
+        id<MTLHeap> hnv = wait_heap(need + 256 * 1024);
+        uint64_t made0 = g_rh_made, reused0 = g_rh_reused;
+        id<MTLTexture> t1 = rh_place(rt_desc(1024));
+        CHECK("prefer non-volatile: picked non-volatile heap without allocating", t1 && heap_of(t1) == hnv && g_rh_made == made0 && g_rh_reused == reused0 + 1 && waits(hvol));
+        t1 = nil; hnv = nil; hvol = nil;
+        rh_trim_all(&n0); settle();
+        // Retry past an emptied volatile heap to reuse a second fitting volatile heap without allocating a new one
+        id<MTLHeap> ha = wait_heap(need + 64 * 1024), hb = wait_heap(need + 256 * 1024);
+        rh_age(CV_IDLE_NS + 1000000); rh_trim();
+        CHECK("retry: both fitting heaps volatile", st(ha) == MTLPurgeableStateVolatile && st(hb) == MTLPurgeableStateVolatile);
+        [ha setPurgeableState:MTLPurgeableStateEmpty];
+        made0 = g_rh_made; reused0 = g_rh_reused;
+        id<MTLTexture> t2 = rh_place(rt_desc(1024));
+        CHECK("retry: skipped emptied heap and reused second fitting heap", t2 && heap_of(t2) == hb && !waits(ha) && !resident(ha) && g_rh_made == made0 && g_rh_reused == reused0 + 1);
+        CHECK("retry: reused heap is non-volatile and reads back", st(hb) == MTLPurgeableStateNonVolatile && round_trip(t2, 8));
+        t2 = nil; ha = nil; hb = nil;
+        rh_trim_all(&n0); settle();
+        // Purge-thrash backoff: CV_BO_EMPTIES empties in a 2 s window double cv_idle_ns() up to CV_IDLE_MAX_NS, suppressing rh_trim volatile marking at CV_IDLE_NS; calm halves it back
+        os_unfair_lock_lock(&g_cv_bo_lk); g_cv_bo_cnt = 0; g_cv_bo_win_ns = 0; g_cv_bo_last_ns = 0; atomic_store(&g_cv_idle_ns, CV_IDLE_NS); os_unfair_lock_unlock(&g_cv_bo_lk);
+        for (int i = 0; i < CV_BO_EMPTIES; i++) cv_note_empty();
+        CHECK("backoff: idle wait doubled after CV_BO_EMPTIES empties", cv_idle_ns() == CV_IDLE_NS * 2);
+        id<MTLHeap> hc = wait_heap(need + 64 * 1024);
+        rh_age(CV_IDLE_NS + 1000000); rh_trim();
+        CHECK("backoff: heap aged CV_IDLE_NS stays non-volatile while backed off", st(hc) == MTLPurgeableStateNonVolatile);
+        rh_age(CV_IDLE_NS + 1000000); rh_trim();
+        CHECK("backoff: heap aged past doubled wait goes volatile", st(hc) == MTLPurgeableStateVolatile);
+        hc = nil; rh_trim_all(&n0); settle();
+        for (int s = 0; s < 5; s++) for (int i = 0; i < CV_BO_EMPTIES; i++) cv_note_empty();
+        CHECK("backoff: capped at CV_IDLE_MAX_NS", cv_idle_ns() == CV_IDLE_MAX_NS);
+        os_unfair_lock_lock(&g_cv_bo_lk); g_cv_bo_last_ns -= CV_BO_CALM_NS + 1000000; os_unfair_lock_unlock(&g_cv_bo_lk);
+        CHECK("backoff: halves after CV_BO_CALM_NS without empties", cv_idle_ns() == CV_IDLE_MAX_NS / 2);
+        os_unfair_lock_lock(&g_cv_bo_lk); g_cv_bo_cnt = 0; g_cv_bo_win_ns = 0; g_cv_bo_last_ns = 0; atomic_store(&g_cv_idle_ns, CV_IDLE_NS); os_unfair_lock_unlock(&g_cv_bo_lk);
+        CHECK("backoff: nothing counted volatile after cleanup", atomic_load(&g_cv_n) == 0 && atomic_load(&g_cv_bytes) == 0);
+    }
     CHECK("no GPU error", !mtl_last_commit_error());
     printf("t_cache_volatile%s: %d checks, %d failed; %llu marked, %llu emptied and made again\n", off ? " (off)" : "", checks, failed,
            (unsigned long long)atomic_load(&g_cv_marked), (unsigned long long)atomic_load(&g_cv_emptied));
