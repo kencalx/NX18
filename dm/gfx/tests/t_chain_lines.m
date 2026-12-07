@@ -50,6 +50,21 @@ int main(void) { @autoreleasepool {
     busy_ms(5); dm_tcore_sample(DM_TCORE_ENCODE, 100); busy_ms(5);
     dm_tcore_text(out, sizeof out, 1.0); q = strstr(out, " encode "); ep = ee = -1; if (q) sscanf(q, " encode %lf / %lf", &ep, &ee);
     CHECK(ep == 0 && ee == 0, "the role's first sample on a new thread added %.0f + %.0f ms", ep, ee);
+    // 3. rec_note_wait_until (DM_NVN_LINK_NOWAIT): returns 1 when satisfied, 0 when deadline passes before note advances, 1 when signalled in time
+    { _Atomic uint64_t note = 5;
+      CHECK(rec_note_wait_until(&note, 5, CACurrentMediaTime() + 0.01) == 1, "already satisfied note returns 1");
+      double t0 = CACurrentMediaTime();
+      CHECK(rec_note_wait_until(&note, 6, t0 + 0.015) == 0, "unsatisfied note times out cleanly at deadline");
+      double dt = (CACurrentMediaTime() - t0) * 1000.0;
+      CHECK(dt >= 10.0 && dt < 60.0, "deadline wait lasted %.1f ms", dt);
+      _Atomic uint64_t *np = &note;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8000000), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          pthread_mutex_lock(&g_note_mu); atomic_store(np, 6); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu);
+      });
+      t0 = CACurrentMediaTime();
+      CHECK(rec_note_wait_until(&note, 6, t0 + 0.100) == 1, "signalled before deadline returns 1");
+      dt = (CACurrentMediaTime() - t0) * 1000.0;
+      CHECK(dt < 60.0, "woke promptly in %.1f ms", dt); }
     printf("t_chain_lines: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

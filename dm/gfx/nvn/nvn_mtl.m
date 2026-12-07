@@ -1153,7 +1153,8 @@ static uint64_t rh_cap(void) {   // submit thread (rh_trim)
 // that uses it is encoded. The memory line gives the MB volatile now and the entries the system emptied and that were made again. DM_NVN_CACHE_VOLATILE=0 keeps them non-volatile,
 // as before. A test sets g_cv_test_empty to have the next takes find their entry emptied (on the Mac the kernel cannot be made to purge on demand)
 static const uint64_t CV_IDLE_NS = 250000000ull;
-enum { CV_FB_IDLE_SUBS = 30 };   // feedback snapshots: submissions without a take before one is marked
+static const uint64_t CV_FB_KEEP_IDLE_NS = 2000000000ull;   // kept feedback snapshots (DM_NVN_FB_SNAP_KEEP): wait longer before going volatile so returning shapes are not purged between nearby uses
+enum { CV_FB_IDLE_SUBS = 30 };   // feedback snapshots: minimum submissions without a take before one is marked (paired with CV_IDLE_NS / CV_FB_KEEP_IDLE_NS so multi-submit games do not mark after a few frames)
 static int g_cv_on = -1;   // read once (a test may set it)
 static int cv_on(void) { if (g_cv_on < 0) { const char *e = getenv("DM_NVN_CACHE_VOLATILE"); g_cv_on = !(e && !strcmp(e, "0")); if (!g_cv_on) MLOG("DM_NVN_CACHE_VOLATILE=0: idle reuse-cache entries stay non-volatile"); } return g_cv_on; }
 static _Atomic uint64_t g_cv_bytes, g_cv_n, g_cv_marked, g_cv_emptied, g_cv_emptied_bytes;   // volatile now (bytes, entries); marked, and found emptied and made again, in total
@@ -1254,11 +1255,19 @@ static id<MTLTexture> rh_place(MTLTextureDescriptor *d) {
     objc_setAssociatedObject(mt, &g_rh_owner_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return mt;
 }
-// The memory a texture holds: its recycled heap's size when rh_place made it, else its own allocation. drop: its heap is freed with it, not kept for reuse (NvRecycledHeap)
+// The R32 storage under a 32-bit colour texture that takes image atomics (tex_upgrade): resident as long as the colour view over it lives, which is what the game's names hold
+@interface NvAtomicRaw : NSObject { @public id<MTLTexture> raw; } @end
+@implementation NvAtomicRaw
+- (void)dealloc { res_remove(raw); }
+@end
+static char g_atomic_raw_key;
+// The memory a texture holds: its recycled heap's size when rh_place made it, else its underlying atomic storage (NvAtomicRaw), else its own allocation. drop: its heap is freed with it, not kept for reuse (NvRecycledHeap)
 static uint64_t rh_tex_bytes(id<MTLTexture> t, int drop) {
     NvRecycledHeap *o = t ? objc_getAssociatedObject(t, &g_rh_owner_key) : nil;
     if (o && drop) o->drop = 1;
-    return o ? o->heap.size : t.allocatedSize;
+    if (o) return o->heap.size;
+    NvAtomicRaw *ar = t ? objc_getAssociatedObject(t, &g_atomic_raw_key) : nil;
+    return ar && ar->raw ? ar->raw.allocatedSize : t.allocatedSize;
 }
 // A shared texture in a GPU-only pool (tex_mtl_) that the GPU can render or write to, in recycled memory: the CPU never writes its storage, and the new texture is filled from what
 // the host holds of it (tex_init_fill) or zeroed, as a new allocation is. NVN asks no flag of a render target (Mario Kart World's resized targets include some without COMPRESSIBLE),
@@ -1292,6 +1301,11 @@ static uint32_t g_tu_bo_ep, g_tu_spell_ep; static uint64_t g_tu_bo_q, g_tu_spell
 enum { TU_PRESS_REMADE_DS = 100 };   // 10 s
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
 static int tu_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_RT_DEAD", 1); return m; }   // on by default, as NXNative has it: 0 off, ab alternates with the DM_AB phases
+static id tu_root(id o) {   // root texture for g_tu: a reinterpret-upgraded atomic texture (NvAtomicRaw) is a view whose sub-views flatten to raw as their parentTexture
+    id x = o;
+    while (x && [x respondsToSelector:@selector(parentTexture)] && ((id<MTLTexture>)x).parentTexture) x = ((id<MTLTexture>)x).parentTexture;
+    return x;
+}
 static tu_rec *tu_find(id o) {   // o's record, or its parent's for a view. Caller holds g_tu_lk
     for (id x = o; x; x = [x respondsToSelector:@selector(parentTexture)] ? ((id<MTLTexture>)x).parentTexture : nil) {
         uintptr_t k = (uintptr_t)(__bridge void *)x; tu_rec *r = nvn_hm_get(&g_tu, &k); if (r) return r; }
@@ -1393,7 +1407,7 @@ static void sc_note_sk(id<MTLTexture> root, MTLPixelFormat pf, int plane, const 
 static void bg_pkg_gpu_wrote(id<MTLTexture> t);
 static void tu_wrote(id o) { sc_forget((id<MTLTexture>)o); tu_stamp(o, 1); bg_pkg_gpu_wrote((id<MTLTexture>)o); }
 static void tu_register(id<MTLTexture> t, uint64_t serial) {
-    uintptr_t k = (uintptr_t)(__bridge void *)t; void *fam = (__bridge void *)objc_getAssociatedObject(t, &g_image_heap_owner_key);   // set when it was made (image_texture), never changed
+    id rt = tu_root(t); uintptr_t k = (uintptr_t)(__bridge void *)rt; void *fam = (__bridge void *)objc_getAssociatedObject(t, &g_image_heap_owner_key);   // set when it was made (image_texture), never changed
     os_unfair_lock_lock(&g_tu_lk);
     tu_rec *r = nvn_hm_get(&g_tu, &k); if (!r) { r = malloc(sizeof *r); if (!r) MDIE("the render target use records"); nvn_hm_put(&g_tu, &k, r); }
     *r = (tu_rec){g_tu_now, 0, g_tu_pass_no, 0, fam};
@@ -1402,10 +1416,23 @@ static void tu_register(id<MTLTexture> t, uint64_t serial) {
         if ((gone & 1) && g_tu_now - (uint32_t)(gone >> 1) <= TU_PRESS_REMADE_DS) { uint32_t ep = (uint32_t)(gone >> 33); g_tu_press_quick++; g_tu_bo_q += ep == g_tu_bo_ep; g_tu_spell_q += ep >= g_tu_spell_ep; } }
     os_unfair_lock_unlock(&g_tu_lk);
 }
-static void tu_forget(id o) {   // a new shared texture: a record left at its address by a freed one is not its own (alias_put; tu_register makes one for a covered texture after it)
+// Move DM_NVN_RT_DEAD coverage to an upgraded replacement texture (tex_upgrade) without counting the upgrade as a remake of an evicted target
+static void tu_transfer(id<MTLTexture> to, const tu_rec *from) {
+    if (!to || !from) return;
+    id rt = tu_root(to); uintptr_t k = (uintptr_t)(__bridge void *)rt; void *fam = (__bridge void *)objc_getAssociatedObject(to, &g_image_heap_owner_key);
+    os_unfair_lock_lock(&g_tu_lk);
+    tu_rec *r = nvn_hm_get(&g_tu, &k); if (!r) { r = malloc(sizeof *r); if (!r) MDIE("the render target use records"); nvn_hm_put(&g_tu, &k, r); }
+    *r = (tu_rec){g_tu_now, from->wr, g_tu_pass_no, 0, fam};
+    os_unfair_lock_unlock(&g_tu_lk);
+}
+static void tu_forget(id o) {   // a new shared texture: a record left at its address (or its root's) by a freed one is not its own (alias_put; tu_register makes one for a covered texture after it)
     if (!o || !g_tu.n) return;
-    uintptr_t k = (uintptr_t)(__bridge void *)o;
-    os_unfair_lock_lock(&g_tu_lk); free(nvn_hm_del(&g_tu, &k)); os_unfair_lock_unlock(&g_tu_lk);
+    id rt = tu_root(o);
+    uintptr_t k = (uintptr_t)(__bridge void *)o, rk = (uintptr_t)(__bridge void *)rt;
+    os_unfair_lock_lock(&g_tu_lk);
+    free(nvn_hm_del(&g_tu, &k));
+    if (rk != k) free(nvn_hm_del(&g_tu, &rk));
+    os_unfair_lock_unlock(&g_tu_lk);
 }
 // When a submission begins: heaps that waited RH_IDLE_NS, and the oldest past rh_cap() bytes, leave the residency set and are freed
 static void rh_trim(void) {
@@ -1440,12 +1467,6 @@ static uint64_t rh_trim_all(int *n) {
     }
     *n = k; return bytes;
 }
-// The R32 storage under a 32-bit colour texture that takes image atomics (tex_upgrade): resident as long as the colour view over it lives, which is what the game's names hold
-@interface NvAtomicRaw : NSObject { @public id<MTLTexture> raw; } @end
-@implementation NvAtomicRaw
-- (void)dealloc { res_remove(raw); }
-@end
-static char g_atomic_raw_key;
 // DM_RES_CHECK=1 (diagnostic): if textures / buffers the shader accesses through the argument block are not in the residency set, print the first 40 (textures are attributed to the actual allocation via parent texture / underlying buffer)
 static int g_res_check_on;
 // It also keeps the submission that last bound each texture or buffer, for defer_drain: an object retired behind an earlier fence than a binding's goes while that binding is on the GPU, which this
@@ -2324,7 +2345,7 @@ DM_LINE(_Atomic uint64_t, g_pool_gen, 1);
 static _Atomic uint64_t g_pool_drop_gen;   // g_pool_gen as of the last pool taken out (pool_take_out): a raw pool table built before it may name a buffer that is going (gmem_map)
 // The raw pool table's own generation (DM_NVN_GMEM_PGEN, gmem_map_at): moved, under g_mu, only by a change the table can see: an address given in a new range (g_addr), a pool or a large
 // pool's chunk added over an addressed range, an addressed pool taken out (g_gmem_drop_gen too). g_pool_gen also moves for every other pool (a streaming game's sparse runs remapped many
-// times a second), and each move built the table again. g_addr only grows, so a pool that meets no addressed range when it goes never met one when a table was built
+// times a second), and each move built the table again. Finalized pools drop their range from g_addr only after pool_take_out has checked addr_meets and bumped g_gmem_drop_gen
 static _Atomic uint64_t g_gmem_pgen = 1, g_gmem_drop_gen;
 static inline void gmem_pgen_bump(int drop) { uint64_t g = atomic_fetch_add(&g_gmem_pgen, 1) + 1; if (drop) atomic_store(&g_gmem_drop_gen, g); }
 typedef struct { uintptr_t lo, hi, base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; uintptr_t end; int reach; uint64_t blen; } pc_ent;   // blen: buf.length (the pool's, kept at its creation)
@@ -2406,8 +2427,31 @@ static int reg_read(uint64_t g, int *id_, int *samp) {   // → 0 when note g is
 // out and nothing wires it for the table's sake. With the getter-only filter, Ocarina of Time: 172 pools of 3,721 MB of the 4,588 MB, its whole 2,432 MB
 // graphics pool among them; with them in, the first scene passed 12 GB of Metal's 12.1 GB working set and took a 16 GB Mac into swap, and once into a kernel panic in IOGPUGroupMemory
 static struct { uintptr_t lo, hi; } *g_addr; static int g_naddr, g_addr_cap;   // sorted, disjoint. Under g_mu
+static _Atomic uint64_t g_addr_rem_gen;   // bumped whenever g_addr drops a range (hle_nvn.c pool_mark_addressed TLS cache)
+uint64_t mtl_pool_addr_rem_gen(void) { return atomic_load_explicit(&g_addr_rem_gen, memory_order_acquire); }
 static int addr_first(uintptr_t lo) { int a = 0, b = g_naddr; while (a < b) { int m = (a + b) / 2; if (g_addr[m].hi <= lo) a = m + 1; else b = m; } return a; }   // the first range that ends after lo
 static int addr_meets(uintptr_t lo, uintptr_t hi) { int i = addr_first(lo); return i < g_naddr && g_addr[i].lo < hi; }
+// Subtract [lo, hi) from sorted disjoint g_addr. Caller holds g_mu
+static int addr_sub_locked(uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo || !g_naddr) return 0;
+    int i = addr_first(lo), changed = 0;
+    while (i < g_naddr && g_addr[i].lo < hi) {
+        if (lo <= g_addr[i].lo && hi >= g_addr[i].hi) {
+            memmove(g_addr + i, g_addr + i + 1, (size_t)(g_naddr - i - 1) * sizeof *g_addr);
+            g_naddr--; changed = 1;
+        } else if (lo > g_addr[i].lo && hi < g_addr[i].hi) {
+            if (g_naddr == g_addr_cap) { g_addr_cap = g_addr_cap ? g_addr_cap * 2 : 256; g_addr = realloc_or_die(g_addr, (size_t)g_addr_cap * sizeof *g_addr, "the addressed range table"); }
+            memmove(g_addr + i + 2, g_addr + i + 1, (size_t)(g_naddr - i - 1) * sizeof *g_addr);
+            g_addr[i + 1].lo = hi; g_addr[i + 1].hi = g_addr[i].hi; g_addr[i].hi = lo;
+            g_naddr++; changed = 1; break;
+        } else if (lo <= g_addr[i].lo) {
+            g_addr[i].lo = hi; changed = 1; break;
+        } else {
+            g_addr[i].hi = lo; changed = 1; i++;
+        }
+    }
+    return changed;
+}
 static int pool_held(uint64_t addr, uint64_t len); static int pidx_pos(uintptr_t lo, int n); static void pidx_sort(void);
 // How the address was given (mtl_pool_addressed_k), OR'd into the ak of each pool of g_pools the range meets: for the census only (mem_census, pool_res_classes), which tells the pools
 // the raw table keeps resident by the call that put them in it. g_addr is the same whatever the kind
@@ -2622,10 +2666,47 @@ static void big_moved(int i) {   // caller holds g_mu: entry i has a new index
 // and a new pool at the same address wrapped it again. Engage's title demo cycles scenes; GPU allocated grew to 5.4 GB and resident memory to 3.6 GB in 850 s.
 // In an autorelease pool of its caller's: this runs on the guest thread that finalizes the pool, whose implicit pool never drains, and adding to the weak table g_dead_pools left the buffer
 // autoreleased there, so every finalized pool buffer stayed alive for good (Ghost Trick: Phantom Detective, 125 buffers and 6.6 GB of GPU allocations 300 frames into the boot, 0 with the pool)
-static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone) {   // caller holds g_mu
+// Drop [lo, hi) from g_addr except sub-ranges still covered by another remaining live pool in g_pools / g_big. Caller holds g_mu
+static void addr_remove_locked(uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo || !addr_meets(lo, hi)) return;
+    int changed = 0;
+    uintptr_t cur = lo;
+    while (cur < hi) {
+        uintptr_t next_lo = hi, next_hi = hi;
+        for (int k = 0; k < g_nbig; k++) if (g_big[k].hi > cur && g_big[k].lo < hi) {
+            if (g_big[k].lo <= cur) { cur = MIN(g_big[k].hi, hi); next_lo = cur; break; }
+            if (g_big[k].lo < next_lo) { next_lo = g_big[k].lo; next_hi = MIN(g_big[k].hi, hi); }
+        }
+        if (next_lo == cur) continue;
+        if (g_npool) {
+            pidx_sort();
+            int p = pidx_pos(cur, g_npool); if (p > 0) p--;
+            for (int k = p; k < g_npool && g_pools[g_pidx[k]].lo < hi; k++) {
+                const pool_ent *e = &g_pools[g_pidx[k]];
+                if (e->hi <= cur) continue;
+                if (e->lo <= cur) { cur = MIN(e->hi, hi); next_lo = cur; break; }
+                if (e->lo < next_lo) { next_lo = e->lo; next_hi = MIN(e->hi, hi); }
+            }
+        }
+        if (next_lo == cur) continue;
+        changed |= addr_sub_locked(cur, next_lo);
+        cur = next_hi;
+    }
+    if (changed) { atomic_fetch_add_explicit(&g_addr_rem_gen, 1, memory_order_release); atomic_fetch_add(&g_pool_gen, 1); gmem_pgen_bump(1); }
+}
+void mtl_pool_unaddress(const void *mem, uint64_t size) {
+    if (!mem || !size) return;
+    uintptr_t lo = (uintptr_t)mem, hi = lo + size;
+    if (hi <= lo) return;
+    mu_lock(); addr_remove_locked(lo, hi); pthread_mutex_unlock(&g_mu);
+}
+static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, uintptr_t *out_lo, uintptr_t *out_hi) {   // caller holds g_mu
+    uintptr_t rlo = UINTPTR_MAX, rhi = 0;
     int bg = -1; for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem) bg = k;
     for (int i = 0; i < g_npool; i++)
         if (g_pools[i].key == mem) { id<MTLBuffer> b = g_pools[i].buf;
+            if (g_pools[i].lo < rlo) rlo = g_pools[i].lo;
+            if (g_pools[i].hi > rhi) rhi = g_pools[i].hi;
             if (b) { [g_keep removeObject:b]; [gone addObject:b]; if (g_pools[i].res) g_pool_res_n--;   // a lazy run no lookup reached has no buffer (pool_materialize)
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
                 [g_dead_pools addObject:b]; }
@@ -2635,10 +2716,14 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone) 
             if (bg < 0) break;   // a large pool has an entry per chunk
             i--; }
     if (bg >= 0) {
+        if (g_big[bg].lo < rlo) rlo = g_big[bg].lo;
+        if (g_big[bg].hi > rhi) rhi = g_big[bg].hi;
         [gone addObjectsFromArray:g_big[bg].old];
         if (addr_meets(g_big[bg].lo, g_big[bg].hi)) gmem_pgen_bump(1);
         free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_plast = -1; atomic_store(&g_pool_drop_gen, atomic_fetch_add(&g_pool_gen, 1) + 1); atomic_fetch_sub(&g_big_n, 1);
     }
+    if (out_lo) *out_lo = rhi > rlo ? rlo : 0;
+    if (out_hi) *out_hi = rhi > rlo ? rhi : 0;
 }
 // Once out of the table and with g_pool_gen bumped, a buffer is reached only by what a submission already encoded: so with none open it waits for the last committed fence, not the
 // next one, which a game that stops submitting never reaches (defer_kick). The open flag is read after the bump, and mtl_sub_begin sets it before its lookups, each side with a full
@@ -2658,7 +2743,8 @@ void mtl_pool_del(const void *mem) {
     reg_bump(-1, REG_POOL);
     @autoreleasepool {
     NSMutableArray<id<MTLBuffer>> *gone = [NSMutableArray array];
-    mu_lock(); pool_take_out(mem, gone); pool_gone_release(gone); pthread_mutex_unlock(&g_mu);
+    uintptr_t lo = 0, hi = 0;
+    mu_lock(); pool_take_out(mem, gone, &lo, &hi); if (hi > lo) addr_remove_locked(lo, hi); pool_gone_release(gone); pthread_mutex_unlock(&g_mu);
     }
 }
 // A pool the game finalized is taken out in replay order (ported from S2Arm d9af7859, Apache-2.0): commands the game recorded before its nvnMemoryPoolFinalize and submitted after it,
@@ -2674,7 +2760,9 @@ static void pool_dying_take(uintptr_t lo, uintptr_t hi, uint64_t oldest, NSMutab
     for (int i = 0; i < g_ndying; i++) {
         pool_dying *d = &g_dying[i];
         if (!((hi > lo && d->lo < hi && lo < d->hi) || (oldest && oldest > d->after + 1))) continue;
-        pool_take_out(d->key, gone);
+        uintptr_t dlo = d->lo, dhi = d->hi;
+        pool_take_out(d->key, gone, NULL, NULL);
+        addr_remove_locked(dlo, dhi);
         g_dying[i--] = g_dying[--g_ndying];
     }
 }
@@ -2705,7 +2793,7 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
     @autoreleasepool {
     NSMutableArray<id<MTLBuffer>> *gone = [NSMutableArray array];
     mu_lock();
-    for (int i = 0; i < ndel; i++) pool_take_out(del[i], gone);
+    for (int i = 0; i < ndel; i++) pool_take_out(del[i], gone, NULL, NULL);
     for (int i = 0; i < nadd; i++) { pool_dying_take(n[i].lo, n[i].hi, 0, gone); pool_new_put(&n[i]); }
     pool_gone_release(gone);
     pthread_mutex_unlock(&g_mu);
@@ -5827,9 +5915,8 @@ typedef struct { uint32_t n, serials, pinned, fam, fam_n, fam_kept; uint64_t byt
 static int g_tu_drop;   // a pressure pass runs (tu_pass_at): what it releases gives its heap back (NvRecycledHeap, NvImageHeap drop) instead of waiting for reuse. Under g_smu
 static int g_tu_fam_mode = -1;   // DM_NVN_RT_DEAD_FAMILY (sw_mode; the tests set it)
 static int tu_fam_on(void) { if (g_tu_fam_mode < 0) g_tu_fam_mode = sw_mode("DM_NVN_RT_DEAD_FAMILY", 1); return sw_on(g_tu_fam_mode); }
-static int tu_use_of(id o, tu_rec *u) {   // o's stamps, and the pass's mark that keeps its record (tu_pass's sweep). 0: not covered
-    uintptr_t k = (uintptr_t)(__bridge void *)o;
-    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = nvn_hm_get(&g_tu, &k); if (r) { r->pass = g_tu_pass_no; *u = *r; } os_unfair_lock_unlock(&g_tu_lk);
+static int tu_use_of(id o, tu_rec *u) {   // o's stamps (walking parentTexture for reinterpret views), and the pass's mark that keeps its record (tu_pass's sweep). 0: not covered
+    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = tu_find(o); if (r) { r->pass = g_tu_pass_no; *u = *r; } os_unfair_lock_unlock(&g_tu_lk);
     return r != NULL;
 }
 // A family member the family rule kept (on: at its last use, if that is still `idle` old at `now`) or found not dead (off). A pass is skipped while no covered target is unused for the
@@ -5837,8 +5924,7 @@ static int tu_use_of(id o, tu_rec *u) {   // o's stamps, and the pass's mark tha
 // family goes only when a member not dead becomes dead, and that member then is unused for the wait (dead needs it) and not marked (the rule marks only members it found dead or did not ask, and unmarks the member it finds not dead: alias_dead_locked), or it left
 // the table. Counted, the members kept for a size in use that the game reads every frame made every check run a pass (every 700 ms at the default) for as long as the family lived
 static void tu_kept(id o, int on, uint32_t now, uint32_t idle) {
-    uintptr_t k = (uintptr_t)(__bridge void *)o;
-    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = nvn_hm_get(&g_tu, &k); if (r) r->kept = on && r->use && now - r->use >= idle ? r->use : 0; os_unfair_lock_unlock(&g_tu_lk);
+    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = tu_find(o); if (r) r->kept = on && r->use && now - r->use >= idle ? r->use : 0; os_unfair_lock_unlock(&g_tu_lk);
 }
 static uint32_t g_tu_kept_gone;   // g_alias_gone after the last pass that asked every entry (alias_dead_locked; tu_rec_idle)
 static int tu_kept_holds(void) { return tu_fam_on() && atomic_load_explicit(&g_alias_gone, memory_order_relaxed) == g_tu_kept_gone; }
@@ -5859,7 +5945,8 @@ static int alias_dead_one(const alias_key *k, void *val, const tu_rec *u, uint32
         }
     }
     if (!over) return 0;
-    return CFSetContainsValue(pinned, val) ? 2 : 1;
+    id rt = tu_root((__bridge id)val);
+    return (CFSetContainsValue(pinned, val) || (rt != (__bridge id)val && CFSetContainsValue(pinned, (__bridge const void *)rt))) ? 2 : 1;
 }
 static void dead_push(alias_key **vk, uint32_t *nv, uint32_t *cap, const alias_key *k) {
     if (*nv == *cap) { *cap = *cap ? *cap * 2 : 64; *vk = realloc_or_die(*vk, *cap * sizeof **vk, "the released shared textures"); }
@@ -5931,7 +6018,7 @@ static tu_dead_stats alias_dead_locked(uint32_t now, uint32_t idle, uint32_t max
     for (uint32_t i = 0; i < g_alias.cap; i++) {
         if (i && !(i & 1023)) { os_unfair_lock_unlock(&g_tu_lk); os_unfair_lock_lock(&g_tu_lk); }
         void *val = g_alias.vals[i]; if (!val) continue;
-        uintptr_t k = (uintptr_t)val; tu_rec *r = nvn_hm_get(&g_tu, &k);
+        tu_rec *r = tu_find((__bridge id)val);
         if (!r) { if (fam_on) CFSetAddValue(unc, val); continue; }
         r->pass = g_tu_pass_no; ents[ne++] = (tu_ent){i, UINT32_MAX, *r, -1};
     }
@@ -5965,7 +6052,9 @@ static tu_dead_stats alias_dead_locked(uint32_t now, uint32_t idle, uint32_t max
         int d = tu_ask(x, now, idle, pinned);
         if (d == 2) st.pinned++;
         if (d != 1) continue;
-        dead_push(&vk, &nv, &cap, alias_key_at(x->slot)); CFSetAddValue(dead, val); nb++;
+        dead_push(&vk, &nv, &cap, alias_key_at(x->slot)); CFSetAddValue(dead, val);
+        { id rt = tu_root((__bridge id)val); if (rt != (__bridge id)val) CFSetAddValue(dead, (__bridge const void *)rt); }
+        nb++;
     }
     int unc_built = 0; CFMutableSetRef unc_own = NULL;
     for (uint32_t fi = 0; fi < nf; fi++) {
@@ -6369,14 +6458,15 @@ static unsigned md_ext_of(const tex_t *t) {
     return n && (big >> (n - 1)) > 4 ? 2 : 0;
 }
 static _Atomic uint64_t g_mdr_n[MDR_N], g_mdr_bytes[MDR_N];   // uploads that kept every level, by reason, and the bytes of their top K levels (what leaving them out would have saved)
+static _Atomic uint32_t g_mdr_flags_mask; static _Atomic uint64_t g_mdr_samples_n;   // which disallowed flag bits (past MINIMAL_LAYOUT and COMPRESSIBLE) and multisampled uploads hit MDR_FLAGS
 // The reason t itself cannot be made without its top k levels (MDR_*), or -1: every reason md_pick checks of the texture, the floor last
 static int md_shape_why(const tex_t *t, unsigned k) {
     if (!fmt_compressed(t->d.format)) return MDR_FORMAT;
     if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_ARRAY) return MDR_TARGET;
+    if (t->pool && nvn_sparse_pool(t->pool)) return MDR_SPARSE;   // before MDR_FLAGS so a sparse-pool texture carrying NVN_TEXTURE_FLAGS_SPARSE is counted as sparse, not flags
     uint32_t extra = t->d.flags & ~(uint32_t)NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT;
     if (t->d.samples > 1 || (extra & ~(uint32_t)NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return MDR_FLAGS;
     if (extra && !md_cflag_on()) return MDR_CFLAG;
-    if (t->pool && nvn_sparse_pool(t->pool)) return MDR_SPARSE;
     uint32_t w = t->d.width, h = t->d.height, n = t->d.levels, big = MAX(w, h);
     unsigned fit = 1; while (big >> fit) fit++;
     if (n > fit || n < k + 2) return MDR_CHAIN;
@@ -6399,14 +6489,29 @@ static unsigned md_pick(const tex_t *t, int path, int *why) {
 static void md_tally(const tex_t *t, int why) {
     if (why < 0 || why >= MDR_N) return;
     atomic_fetch_add_explicit(&g_mdr_n[why], 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_mdr_bytes[why], md_bytes(t, (unsigned)md_k()), memory_order_relaxed);
+    if (why == MDR_FLAGS) {
+        uint32_t bad = t->d.flags & ~(uint32_t)(NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        if (bad) atomic_fetch_or_explicit(&g_mdr_flags_mask, bad, memory_order_relaxed);
+        if (t->d.samples > 1) atomic_fetch_add_explicit(&g_mdr_samples_n, 1, memory_order_relaxed);
+    }
 }
 // The tally's text for the mip drop line: "; uploads that kept every level in all, by reason (the MB of their top levels): R N (M MB), …", the reasons with any, in MDR_* order
 static void md_tally_text(char *out, size_t n) {
     int o = snprintf(out, n, "; uploads that kept every level in all, by reason (the MB of their top levels):"); int any = 0;
     for (int r = 0; r < MDR_N && o > 0 && (size_t)o < n; r++) {
         uint64_t c = atomic_load_explicit(&g_mdr_n[r], memory_order_relaxed); if (!c) continue;
-        o += snprintf(out + o, n - (size_t)o, "%s %s %llu (%.1f MB)", any ? "," : "", mdr_name[r], (unsigned long long)c,
-                      atomic_load_explicit(&g_mdr_bytes[r], memory_order_relaxed) / 1048576.0); any = 1;
+        if (r == MDR_FLAGS) {
+            uint32_t fm = atomic_load_explicit(&g_mdr_flags_mask, memory_order_relaxed); uint64_t sn = atomic_load_explicit(&g_mdr_samples_n, memory_order_relaxed);
+            o += snprintf(out + o, n - (size_t)o, "%s %s %llu (%.1f MB", any ? "," : "", mdr_name[r], (unsigned long long)c,
+                          atomic_load_explicit(&g_mdr_bytes[r], memory_order_relaxed) / 1048576.0);
+            if (fm && o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ", mask %#x", fm);
+            if (sn && o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ", samples>1 %llu", (unsigned long long)sn);
+            if (o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ")");
+        } else {
+            o += snprintf(out + o, n - (size_t)o, "%s %s %llu (%.1f MB)", any ? "," : "", mdr_name[r], (unsigned long long)c,
+                          atomic_load_explicit(&g_mdr_bytes[r], memory_order_relaxed) / 1048576.0);
+        }
+        any = 1;
     }
     if (!any) out[0] = 0;
 }
@@ -6738,7 +6843,7 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
 // before, so the others kept reading the old copy while writes went to the new one, and the old texture stayed in g_alias_set. Slots are replaced in place (no insert, so no table resize
 // during the walk). note: each serial moved is noted (ser_note), so the texture IDs and pool table entries of those serials alone are taken again; without it the caller bumps g_ser_gen
 // (all of them). Returns whether `serial` was among them. Caller holds g_smu; the caller retires `from`
-static int tex_names_move(id<MTLTexture> from, id<MTLTexture> to, uint64_t serial, int note) {
+static int tex_names_move(id<MTLTexture> from, id<MTLTexture> to, uint64_t serial, int note, int *out_shared) {
     nvn_hmap *tables[] = {&g_by_serial, &g_ghost}; int named = 0, shared = 0;
     for (unsigned j = 0; j < 2; j++) for (uint32_t i = 0; i < tables[j]->cap; i++) {
         if (tables[j]->vals[i] != (__bridge void *)from) continue;
@@ -6756,7 +6861,8 @@ static int tex_names_move(id<MTLTexture> from, id<MTLTexture> to, uint64_t seria
         if (g_alias.vals[i] != (__bridge void *)from) continue;
         void *old = g_alias.vals[i]; g_alias.vals[i] = (void *)CFBridgingRetain(to); CFRelease(old); shared = 1;
     }
-    if (shared) { CFSetRemoveValue(g_alias_set, (__bridge const void *)from); CFSetAddValue(g_alias_set, (__bridge const void *)to); tu_forget(to); }   // as alias_put: a record a freed texture left at its address is not its own (the lazy path registers it after)
+    if (shared) { CFSetRemoveValue(g_alias_set, (__bridge const void *)from); CFSetAddValue(g_alias_set, (__bridge const void *)to); tu_forget(to); }   // as alias_put: a record a freed texture left at its address is not its own (the lazy / upgrade path registers it after)
+    if (out_shared) *out_shared = shared;
     return named;
 }
 // In-place upgrade: when the original texture was not created with PixelFormatView (off by default, to keep Apple GPU lossless compression) but a different-format view is needed, create a new one with the original spec + PixelFormatView, copy over every slice × level, and replace the registration.
@@ -6833,11 +6939,14 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
     if ([holder isKindOfClass:[NvPkg class]]) { id<MTLTexture> old = ((NvPkg *)holder)->tex; ((NvPkg *)holder)->tex = upgraded; ((NvPkg *)holder)->tex_seq = 0; ((NvPkg *)holder)->tex_gen = 0; defer_obj_release(old); ser_bump_bare(EPR_UPGRADE);   // filled by this submission's blit, after its upload batch: no partial re-upload copies from it
         if (((NvPkg *)holder)->view) { defer_obj_unref(((NvPkg *)holder)->view); ((NvPkg *)holder)->view = nil; ((NvPkg *)holder)->vbase = 0; } }   // a sparse texture's view of the old one: bound whole until its next upload
     else {
-        // Every name of the old texture moves to the upgraded one (tex_names_move); the old texture is retired once the submissions that used it complete, the view caches follow g_ser_gen (PR #107)
+        // Every name of the old texture moves to the upgraded one (tex_names_move); the old texture is retired once the submissions that used it complete, the view caches follow g_ser_gen (PR #107).
+        // Preserve DM_NVN_RT_DEAD coverage when the upgraded texture stays in g_alias so upgraded render targets do not stay leaked in the sharing table forever
+        tu_rec old_tu = {0}; int had_tu = tu_use_of(base, &old_tu), shared = 0;
         smu_lock();
-        int named = tex_names_move(base, upgraded, t->serial, 0);
+        int named = tex_names_move(base, upgraded, t->serial, 0, &shared);
         ser_bump_bare(EPR_UPGRADE);
         pthread_mutex_unlock(&g_smu);
+        if (had_tu && shared) tu_transfer(upgraded, &old_tu);
         if (view) {
             id<MTLTexture> nv = mtl_view_sw(upgraded, view.pixelFormat, view.textureType, NSMakeRange(0, upgraded.mipmapLevelCount), NSMakeRange(0, upgraded.arrayLength), view.swizzle);
             static int nview; if (nview++ < 4) MLOG("sRGB / linear view ser=%llu made again on its upgraded parent (%d so far)", (unsigned long long)t->serial, nview);
@@ -7286,22 +7395,23 @@ static void unw_init(void) {
 }
 // The 10 s line (mtl_unwire_report, called beside the guest file's line): what left and came back, and the resident pools by class (pool_res_classes)
 // The resident pools by class, exactly (n_tex_reads / n_other count every lookup, mtl_addr): U1 only uploads read it and no raw pool table can name it (not addressed: the sweep's),
-// U2 only uploads read it and a raw table, built or to come, keeps it (addressed), split by how its address was given (ak: its own address or a virtual pool's
-// mapping, buffers only, textures only, both or not known), U3 anything else read it; EV the sweep took it out and it is out now. Each with its count, MB and the MB of it in
-// file pages (fwire_range). For the 10 s line, and for the idle-texture cap's line (claude/x2-cap2's tidle_line) once merged
+// U2 only uploads read it and a raw table, built or to come, keeps it (addressed), U0 wired by the raw pool table alone with 0 lookups (neither upload nor other use),
+// U3 anything else read it (n_other > 0); EV the sweep took it out and it is out now. U2 and U0 are each split by how the address was given (ak: POOL, BUF only, TEX only, other).
 void pool_res_classes(char *out, size_t on) {
-    enum { U1, U2, U3, EV, NC }; uint64_t c[NC] = {0}, b[NC] = {0}, f[NC] = {0}, ak[4] = {0};   // ak: U2's MB by POOL, BUF only, TEX only, other
+    enum { U1, U2, U0, U3, EV, NC }; uint64_t c[NC] = {0}, b[NC] = {0}, f[NC] = {0}, ak[4] = {0}, ak0[4] = {0};   // ak / ak0: U2's / U0's MB by POOL, BUF only, TEX only, other
     typedef struct { uintptr_t lo; size_t n; int k; } cls_ent; cls_ent *v = NULL; int nv = 0;
     mu_lock();
     if (g_npool) v = malloc((size_t)g_npool * sizeof *v);
     for (int i = 0; v && i < g_npool; i++) {
         pool_ent *p = &g_pools[i]; int k;
         if (p->ev) k = EV; else if (!p->res) continue;
-        else if (!p->n_tex_reads || p->n_other) k = U3;
+        else if (p->n_other) k = U3;
+        else if (!p->n_tex_reads) k = U0;
         else k = addr_meets(p->lo, p->hi) ? U2 : U1;
         uint64_t z = p->buf.length;
         c[k]++; b[k] += z;
-        if (k == U2) ak[(p->ak & AK_POOL) ? 0 : p->ak == AK_BUF ? 1 : p->ak == AK_TEX ? 2 : 3] += z;
+        int ai = (p->ak & AK_POOL) ? 0 : p->ak == AK_BUF ? 1 : p->ak == AK_TEX ? 2 : 3;
+        if (k == U2) ak[ai] += z; else if (k == U0) ak0[ai] += z;
         v[nv++] = (cls_ent){p->base, (size_t)z, k};
     }
     pthread_mutex_unlock(&g_mu);
@@ -7316,8 +7426,9 @@ void pool_res_classes(char *out, size_t on) {
     free(v);
     #define CM(x) (unsigned long long)((x) >> 20)
     snprintf(out, on, "resident pools: only uploads read, no raw table names (U1) %llu / %llu MB (file %llu MB); only uploads read, kept by the raw table (U2) %llu / %llu MB (file %llu MB; POOL %llu MB BUF %llu MB TEX %llu MB other %llu MB); "
-             "other uses (U3) %llu / %llu MB (file %llu MB); unwired now (EV) %llu / %llu MB (file %llu MB)",
+             "raw table only, 0 lookups (U0) %llu / %llu MB (file %llu MB; POOL %llu MB BUF %llu MB TEX %llu MB other %llu MB); other uses (U3) %llu / %llu MB (file %llu MB); unwired now (EV) %llu / %llu MB (file %llu MB)",
              (unsigned long long)c[U1], CM(b[U1]), CM(f[U1]), (unsigned long long)c[U2], CM(b[U2]), CM(f[U2]), CM(ak[0]), CM(ak[1]), CM(ak[2]), CM(ak[3]),
+             (unsigned long long)c[U0], CM(b[U0]), CM(f[U0]), CM(ak0[0]), CM(ak0[1]), CM(ak0[2]), CM(ak0[3]),
              (unsigned long long)c[U3], CM(b[U3]), CM(f[U3]), (unsigned long long)c[EV], CM(b[EV]), CM(f[EV]));
     #undef CM
 }
@@ -7330,7 +7441,7 @@ void mtl_unwire_report(void) {
     for (int i = 0; i < g_npool; i++) if (g_pools[i].ev) { out_n++; out_b += g_pools[i].buf.length; }
     uint64_t un = g_unw_n, ub = g_unw_b, wn = g_unw_would_n, wb = g_unw_would_b, r0 = g_unw_re[0], r1 = g_unw_re[1], r2 = g_unw_re[2], st = g_unw_sticky, sn = g_unw_src_n, sb = g_unw_src_b, sw = g_unw_sweeps, swn = g_unw_sweep_ns;
     pthread_mutex_unlock(&g_mu);
-    char cls[600]; pool_res_classes(cls, sizeof cls);
+    char cls[900]; pool_res_classes(cls, sizeof cls);
     const char *mode = g_unw_measure ? "m" : g_unw_mode == 1 ? "1" : g_unw_mode ? "ab" : "0";
     MLOG("[mem] upload-only unwire (DM_NVN_UNWIRE_UP=%s): unwired %llu pools / %llu MB this period (%llu / %llu MB total, now out %llu / %llu MB), would unwire (m, last sweep) %llu / %llu MB; re-added: upload fallback %llu, other use %llu, raw table %llu; sticky %llu; %s; uploads read through a batch buffer after unwire %llu / %llu MB; sweep %llu us (%llu sweeps)",
          mode, (unsigned long long)(un - last_n), (unsigned long long)((ub - last_b) >> 20), (unsigned long long)un, (unsigned long long)(ub >> 20), (unsigned long long)out_n, (unsigned long long)(out_b >> 20),
@@ -7653,8 +7764,8 @@ static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int 
     mu_lock(); int k = big_of(addr), in = k >= 0 && !g_big[k].full;
     // A pool the upload-only unwire took out (ev) is read the same way, its address given out or not, while no raw pool table has been built (the sweep takes out no addressed pool,
     // up_unwire_sweep, but one may be addressed after it went; once a table is built it puts that one back): its next upload wires only the texture's pages, for the batch, and the pool stays out
-    int unw = 0;
-    if (k < 0 && len) { int i = pool_find(addr, len); in = i >= 0 && !g_pools[i].res && (!addr_meets(g_pools[i].lo, g_pools[i].hi) || (g_pools[i].ev && !g_gmem_buf)); unw = in && g_pools[i].ev; }
+    int unw = 0, small = 0;
+    if (k < 0 && len) { int i = pool_find(addr, len); in = i >= 0 && !g_pools[i].res && (!addr_meets(g_pools[i].lo, g_pools[i].hi) || (g_pools[i].ev && !g_gmem_buf)); unw = in && g_pools[i].ev; small = in; }
     pthread_mutex_unlock(&g_mu);
     if (!in || !len || g_up_src_refuse) return nil;
     uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)addr & ~(pg - 1), b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
@@ -7665,7 +7776,7 @@ static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int 
     if (!buf) return nil;
     if (budget) g_up_src_bytes += b - a;
     res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a; g_up_big_srcs++;
-    if (unw) { mu_lock(); g_unw_src_n++; g_unw_src_b += b - a; pthread_mutex_unlock(&g_mu); }
+    if (unw || small) { mu_lock(); if (small) { int i = pool_find(addr, len); if (i >= 0) g_pools[i].n_tex_reads++; } if (unw) { g_unw_src_n++; g_unw_src_b += b - a; } pthread_mutex_unlock(&g_mu); }
     return buf;
 }
 // Partial re-upload (DM_NVN_REUPLOAD_PART=0 turns it off): a re-upload deswizzles only the levels and layers whose storage was written since the content it builds on was read, and keeps
@@ -8887,9 +8998,10 @@ static id<MTLTexture> lz_whole(const tex_t *t, id<MTLTexture> in, const char *wh
     if (lz_ahead_on()) lz_seen_note(d);   // made normal by a whole clear: the next lazy texture of this description is made normal ahead
     res_add(mt);
     int had_tu = 0; if (g_tu.n) { os_unfair_lock_lock(&g_tu_lk); had_tu = tu_find(root) != NULL; os_unfair_lock_unlock(&g_tu_lk); }
-    smu_lock(); int named = tex_names_move(root, mt, t->serial, 1); pthread_mutex_unlock(&g_smu);
+    int shared = 0;
+    smu_lock(); int named = tex_names_move(root, mt, t->serial, 1, &shared); pthread_mutex_unlock(&g_smu);
     if (!named) tex_put_made(t, fs, mt);
-    if (had_tu) { tu_register(mt, t->serial); tu_wrote(mt); } else tu_forget(mt);   // a record a freed texture left at its address is not its own (as alias_put)
+    if (had_tu && shared) { tu_register(mt, t->serial); tu_wrote(mt); } else tu_forget(mt);   // a record a freed texture left at its address is not its own (as alias_put)
     defer_obj_release(root);
     atomic_fetch_add(&g_lz_whole, 1);
     static int nl; if (nl++ < 64) {
@@ -20907,7 +21019,7 @@ static void gmem_discover(NvShader *sh, int stage) {
         if (!ptr) continue;
         // DM_NVN_GPTR_MEMO (on by default; =0 as before): the last logical ranges found, with the pool generation they were found at. A pointer into one of them while that
         // generation holds finds the same pool or run (every pool added or taken out moves g_pool_gen under g_mu, as the per-thread address cache relies on: pc_get) and its
-        // range already addressed (kept at a generation read after mtl_pool_addressed's own move; g_addr only grows), so the lookup under g_mu and the addressed-range search
+        // range already addressed (kept at a generation read after mtl_pool_addressed's own move; any g_addr removal bumps g_pool_gen), so the lookup under g_mu and the addressed-range search
         // would change nothing. Ocarina of Time reads the same few pointers at nearly every draw: 0.8% of the replay thread (M4 Max trace, 2026-12-01)
         static __thread struct { uint64_t gen; uintptr_t lo, hi; } memo[4]; static __thread unsigned memo_at;
         const uint64_t pgen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
@@ -23293,7 +23405,7 @@ void ms_after(void) {
 static int g_fb_mode = -1;   // 0 none, 1 writers with reuse until a barrier, 2 every sampling draw, fresh
 static uint64_t g_fb_bar, g_fb_reuse, g_fb_split;   // game barriers so far (OP_BARRIER with bits); draws that reused a snapshot; passes ended before a write to an attachment an earlier draw read
 static uint64_t g_fb_pass = UINT64_MAX; static uint32_t g_fb_wmask, g_fb_rmask, g_fb_dread, g_fb_dwrote;   // the current Metal render pass: color slots written and read directly; depth / stencil planes read (or could have been: bindless) and written (FB_DS_*)
-typedef struct { uint64_t ser, bar, sub, use, draw, dclr; int lv, sl, keep, vol; uint32_t lvm; uint64_t fence; __strong id<MTLTexture> snap; } fb_cache_t;   // use: when it was last taken or reused (g_fbc_use); draw: the draw it was last handed to (g_draw_seq); keep: its texture came back after the idle release and stays (fb_keep_try); lvm: the levels copied into it (fb_prepare's whole-view snapshots)
+typedef struct { uint64_t ser, bar, sub, use, draw, dclr, t; int lv, sl, keep, vol; uint32_t lvm; uint64_t fence; __strong id<MTLTexture> snap; } fb_cache_t;   // use: when it was last taken or reused (g_fbc_use); draw: the draw it was last handed to (g_draw_seq); t: monotonic ns of its last take or reuse (fb_vol_sweep); keep: its texture came back after the idle release and stays (fb_keep_try); lvm: the levels copied into it (fb_prepare's whole-view snapshots)
 static fb_cache_t g_fbc[8]; static uint64_t g_fbc_use;   // fence: the fence of the submission that last took it; vol: marked volatile (DM_NVN_CACHE_VOLATILE, fb_vol_sweep)
 // What a snapshot's volatile mark goes on: its recycled heap (rh_place: one texture at offset 0, so the heap is the snapshot's memory alone), else the texture
 static id fb_vol_obj(id<MTLTexture> snap) { NvRecycledHeap *o = objc_getAssociatedObject(snap, &g_rh_owner_key); return o ? (id)o->heap : (id)snap; }
@@ -23306,14 +23418,17 @@ static int fb_vol_take(fb_cache_t *e) {
     rh_tex_bytes(e->snap, 1); defer_obj_release(e->snap); e->snap = nil;
     return 1;
 }
-// Between submissions (fb_trim_idle): snapshots no submission has taken for CV_FB_IDLE_SUBS, whose last submission the GPU has completed, go volatile. A snapshot is valid only in
-// the submission that took it (fb_live) and is copied into again at its next take, so nothing reads its content after that fence
+// Between submissions (fb_trim_idle): snapshots no submission has taken for CV_FB_IDLE_SUBS and CV_IDLE_NS (CV_FB_KEEP_IDLE_NS for kept ones), whose last submission the GPU has
+// completed, go volatile. The time floor keeps multi-submit games (6-8 submissions a frame) from marking a snapshot after a few frames, and the longer wait for kept snapshots
+// stops them from being purged and re-allocated across short pauses that DM_NVN_FB_SNAP_KEEP was meant to bridge. A snapshot is valid only in the submission that took it (fb_live)
+// and is copied into again at its next take, so nothing reads its content after that fence
 static inline int fb_live(const fb_cache_t *e);
 static void fb_vol_sweep(void) {
     if (!cv_on() || atomic_load(&g_sub_open)) return;
-    uint64_t done = atomic_load(&g_done);
+    uint64_t done = atomic_load(&g_done), now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     for (int i = 0; i < 8; i++) { fb_cache_t *e = &g_fbc[i];
-        if (!e->snap || e->vol || g_sub_serial - e->sub < CV_FB_IDLE_SUBS || !e->fence || e->fence > done || fb_live(e)) continue;
+        uint64_t wait = e->keep ? CV_FB_KEEP_IDLE_NS : CV_IDLE_NS;
+        if (!e->snap || e->vol || g_sub_serial - e->sub < CV_FB_IDLE_SUBS || (e->t && now - e->t < wait) || !e->fence || e->fence > done || fb_live(e)) continue;
         e->vol = cv_mark(fb_vol_obj(e->snap), rh_tex_bytes(e->snap, 0)); }
 }
 static int fb_mode(void) {
@@ -23396,7 +23511,7 @@ static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t 
     fb_cache_t *e = NULL;
     for (int i = 0; i < 8 && !e; i++) if (g_fbc[i].snap && g_fbc[i].ser == ser && g_fbc[i].lv == lv && g_fbc[i].sl == sl) e = &g_fbc[i];
     if (e && !fb_shape(e, k)) { e->ser = 0; e = NULL; }   // the attachment was made again in another format or size, or the view's shape changed: its snapshot is no longer this key's
-    if (e && !force && fb_live(e)) { e->use = ++g_fbc_use; e->draw = g_draw_seq; *fresh = 0; return e; }
+    if (e && !force && fb_live(e)) { e->use = ++g_fbc_use; e->draw = g_draw_seq; e->t = clock_gettime_nsec_np(CLOCK_MONOTONIC); *fresh = 0; return e; }
     if (!e) {   // by rank: same shape and not live, not live and not kept, not live and kept, same shape (every entry live), least recently used within a rank; none this draw holds.
         // keep is 0 with DM_NVN_FB_SNAP_KEEP=0 (and an empty entry's always), so there the order is the one before kept entries
         int best = 1 << 30;
@@ -23417,8 +23532,8 @@ static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t 
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView; d.storageMode = MTLStorageModePrivate;
         e->keep = 0; e->snap = rh_place(d); if (!e->snap) e->snap = [g_dev newTextureWithDescriptor:d];   // recycled memory: a resized attachment's snapshot takes the heap of an earlier size's
         if (!e->snap) { e->ser = 0; return NULL; } res_add(e->snap);   // full queue barriers separate a copy from the draws that read the earlier content
-        fb_keep_try(e); if (kp) e->keep = 1; }   // a shape the idle release let go before: kept from now on (above)
-    e->ser = ser; e->lv = lv; e->sl = sl; e->bar = g_fb_bar; e->sub = g_sub_serial; e->fence = g_fence + 1; e->use = ++g_fbc_use; e->draw = g_draw_seq; e->lvm = 0; *fresh = 1; return e;
+        if (kp) e->keep = 1; else fb_keep_try(e); }   // an emptied kept snapshot stays kept without re-running fb_keep_try (which would recount and log it as a new return after idle release)
+    e->ser = ser; e->lv = lv; e->sl = sl; e->bar = g_fb_bar; e->sub = g_sub_serial; e->fence = g_fence + 1; e->use = ++g_fbc_use; e->draw = g_draw_seq; e->t = clock_gettime_nsec_np(CLOCK_MONOTONIC); e->lvm = 0; *fresh = 1; return e;
 }
 // The attachment's level and layer alone, which the caller copies when it is fresh
 static fb_cache_t *fb_snap(uint64_t ser, int lv, int sl, MTLPixelFormat pf, NSUInteger w, NSUInteger h, int force, int *fresh) {
@@ -29892,7 +30007,9 @@ static int g_link_it_depth;    // Frames that were waiting in the present queue 
 // The display link callback's deadline and blocking, for its 300-tick line (measurement only): g_lk_deadline is the callback's update.targetTimestamp (the time by which its work
 // should be done; 0 outside a callback), g_lk_cw_ns how long it blocked for the encode thread's notes before present_now (snap_commit_wait, pup_commit_wait, sub_commit_wait),
 // g_lk_aw_ns how long present_now blocked for the present allocator's previous present on the GPU. Written and read on the display link's thread
-static double g_lk_deadline; static uint64_t g_lk_cw_ns, g_lk_aw_ns;
+static double g_lk_deadline; static uint64_t g_lk_cw_ns, g_lk_aw_ns, g_link_note_defer;
+// DM_NVN_LINK_NOWAIT (default 1; 0 restores unconditional blocking): do not block the display link callback past update.targetTimestamp waiting for the encode thread's notes
+static int link_nowait_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_LINK_NOWAIT"); v = !(e && !strcmp(e, "0")); } return v; }
 // p50, p95 and the largest of the n values in v (sorted in place); zeros when n is 0
 static void lk_pct(double *v, int n, double out[3]) {
     out[0] = out[1] = out[2] = 0; if (n <= 0) return;
@@ -30076,18 +30193,19 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
         lead_n++;
         if (lead_n % 300 == 0) {
             // the nvn-present thread's wakes over these 300 ticks (it has no work while the link owns the layer: about 1 a second with DM_PRESENT_WAKE, 3 a tick without)
-            static uint64_t wk_was; uint64_t wk = atomic_load_explicit(&g_pmain_wakes, memory_order_relaxed), late_n = atomic_load_explicit(&g_pmain_late, memory_order_relaxed);
+            static uint64_t wk_was, def_was; uint64_t wk = atomic_load_explicit(&g_pmain_wakes, memory_order_relaxed), late_n = atomic_load_explicit(&g_pmain_late, memory_order_relaxed), def_n = g_link_note_defer - def_was;
+            char def_s[64] = ""; if (def_n) snprintf(def_s, sizeof def_s, ", deferred for encode notes %llu", (unsigned long long)def_n);
             int dsum = 0, dmax = 0, dstand = 0; for (int i = 0; i < 300; i++) { dsum += depths[i]; if (depths[i] > dmax) dmax = depths[i]; dstand += depths[i] >= 2; }
             double a[300]; memcpy(a, leads, sizeof a);
             for (int i = 1; i < 300; i++) { double v = a[i]; int j = i - 1; while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; } a[j + 1] = v; }
             double b[300]; memcpy(b, e2e, sizeof b);
             for (int i = 1; i < 300; i++) { double v = b[i]; int j = i - 1; while (j >= 0 && b[j] > v) { b[j + 1] = b[j]; j--; } b[j + 1] = v; }
             MLOG("display link up to tick %llu: ticks 300, presents %llu, empty ticks %llu (held for the present interval %llu), old frames dropped by merging %llu; submission ahead of target display p50 %.3f ms / min %.3f ms; game enqueue to target display p50 %.3f ms / min %.3f / max %.3f ms; "
-                 "frames queued at the callback mean %.2f / max %d, two or more on %d of 300, standing frames trimmed %llu%s; present thread woke %llu%s",
+                 "frames queued at the callback mean %.2f / max %d, two or more on %d of 300, standing frames trimmed %llu%s%s; present thread woke %llu%s",
                  (unsigned long long)g_link_tick_n, (unsigned long long)g_present_n, (unsigned long long)g_link_empty, (unsigned long long)g_link_held,
-                 (unsigned long long)g_link_dropped, a[149], a[0], b[149], b[0], b[299], dsum / 300.0, dmax, dstand, (unsigned long long)g_link_trims, lk_line(late, cw, aw),
+                 (unsigned long long)g_link_dropped, a[149], a[0], b[149], b[0], b[299], dsum / 300.0, dmax, dstand, (unsigned long long)g_link_trims, lk_line(late, cw, aw), def_s,
                  (unsigned long long)(wk - wk_was), late_n ? " (a hand-back missed its signal: DM_PRESENT_WAKE)" : "");
-            wk_was = wk;
+            wk_was = wk; def_was = g_link_note_defer;
         }
     }
     [g_q4 signalDrawable:dr];
@@ -30119,6 +30237,8 @@ typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4];
      // src: the Metal texture present_enqueue resolved for it (CFBridgingRetain; the queue slot owns it, with t's pin, until a present takes them, pq_take_src, or a drop lets both go, pq_release)
      // snap_v: the snapshot copy this present shows (snap_commit_wait); up_v: the upload batch present_enqueue flushed for it (pup_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait)   // t_in: the time the game handed this frame into the present queue (CACurrentMediaTime)
 static void snap_commit_wait(uint64_t v);
+static int snap_commit_ready(uint64_t v);
+static int snap_commit_wait_until(uint64_t v, double deadline);
 // With Metal encoding on its own thread an upload batch present_enqueue flushes is only recorded (rec_commit_upload): a RO_NOTE behind it sets g_pup_cmt to its g_pup_v, and the present
 // thread waits for that before present_now commits the display command buffer straight to the queue, so the upload reaches the queue first
 static _Atomic uint64_t g_pup_cmt; static uint64_t g_pup_v;   // g_pup_v: submit thread only
@@ -30230,6 +30350,34 @@ static int rep_on(void); static int rep_forced(void); static int rep_tick_locked
         else snprintf(why, sizeof why, "%s %d", g_link_trim_src == TRIM_PLATFORM ? "iOS default" : "set", trim);
         if (trim) MLOG("display link: a frame left waiting through %d ticks in a row is dropped once (%s)%s", trim, why, fifo ? "" : "; nothing to trim with DM_PRESENT_FIFO=0"); }
     g_link_it_depth = (int)MIN(g_pq_in - g_pq_read, (uint64_t)PQ);
+    // Bounded wait for the encode thread's notes before popping (DM_NVN_LINK_NOWAIT): if the encode thread is behind (e.g. area load or CPU clock floor), wait only until 2 ms before
+    // update.targetTimestamp; if its notes have not landed by then, leave the frame queued for the next tick (and repeat the last frame if present_repeat is on) instead of stalling
+    // the display link past its deadline across multiple refreshes
+    if (link_nowait_on() && rec_on() && g_lk_deadline > 0) {
+        uint64_t pt = ticket;
+        if (fifo && pt > first && !(trim && g_link_standing + 1 >= trim)) pt = pt - first >= 2 ? g_pq_in - 1 : first;
+        const pq_item *cand = &g_pq[(pt - 1) % PQ];
+        int ready = snap_commit_ready(cand->snap_v) && (!cand->up_v || atomic_load(&g_pup_cmt) >= cand->up_v) && (!cand->sub_v || atomic_load(&g_sub_cmt) >= cand->sub_v);
+        if (!ready) {
+            uint64_t sv = cand->snap_v, uv = cand->up_v, fv = cand->sub_v;
+            pthread_mutex_unlock(&g_pq_mu);
+            uint64_t cw0 = ws_t0(); double dl = g_lk_deadline - 0.002;
+            int ok = snap_commit_wait_until(sv, dl) && rec_note_wait_until(&g_pup_cmt, uv, dl) && rec_note_wait_until(&g_sub_cmt, fv, dl);
+            g_lk_cw_ns = ws_t0() - cw0;
+            pthread_mutex_lock(&g_pq_mu);
+            if (!g_dm_present_link || g_rescue_mode || g_pq_read == g_pq_in) { g_lk_cw_ns = 0; pthread_mutex_unlock(&g_pq_mu); return; }
+            first = g_pq_read + 1; ticket = g_pq_in; g_link_it_depth = (int)MIN(g_pq_in - g_pq_read, (uint64_t)PQ);
+            pt = ticket;
+            if (fifo && pt > first && !(trim && g_link_standing + 1 >= trim)) pt = pt - first >= 2 ? g_pq_in - 1 : first;
+            cand = &g_pq[(pt - 1) % PQ];
+            ready = ok && snap_commit_ready(cand->snap_v) && (!cand->up_v || atomic_load(&g_pup_cmt) >= cand->up_v) && (!cand->sub_v || atomic_load(&g_sub_cmt) >= cand->sub_v);
+            if (!ready) {
+                g_link_note_defer++; g_lk_cw_ns = 0;
+                if (rep_on()) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }
+                pthread_mutex_unlock(&g_pq_mu); return;
+            }
+        }
+    }
     if (fifo && ticket > first) {
         if (trim && ++g_link_standing >= trim) { g_link_standing = 0; g_link_trims++; }   // the newest (ticket stays g_pq_in)
         else ticket = ticket - first >= 2 ? g_pq_in - 1 : first;
@@ -30242,7 +30390,7 @@ static int rep_on(void); static int rep_forced(void); static int rep_tick_locked
     pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done);
     pthread_mutex_unlock(&g_pq_mu);
     int submitted;
-    { uint64_t cw0 = ws_t0(); snap_commit_wait(it.snap_v); pup_commit_wait(it.up_v); sub_commit_wait(it.sub_v); g_lk_cw_ns = ws_t0() - cw0; }   // the display link line's blocking (present_now)
+    { uint64_t cw0 = ws_t0(); snap_commit_wait(it.snap_v); pup_commit_wait(it.up_v); sub_commit_wait(it.sub_v); g_lk_cw_ns += ws_t0() - cw0; }   // the display link line's blocking (present_now)
     int gen = 0;
     if (fg_on()) @autoreleasepool { gen = fg_present_gen(&it, ticket, update.drawable, update.targetPresentationTimestamp); }   // the generated frame on this tick, the real one on the next
     if (gen) { pthread_mutex_lock(&g_pq_mu); g_fg_pend_it = it; it.src = NULL; fg_pend(&g_fg_seq, ticket); pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); pthread_mutex_unlock(&g_pq_mu); submitted = 1; }   // the broadcast: a present thread that took over meanwhile (a rescue) waits for this frame
@@ -30473,6 +30621,8 @@ int mtl_snap_on(void) {
     return v;
 }
 static void snap_commit_wait(uint64_t v) { if (v) rec_note_wait(&g_snap_cmt, v); }
+static int snap_commit_ready(uint64_t v) { return !v || atomic_load(&g_snap_cmt) >= v; }
+static int snap_commit_wait_until(uint64_t v, double deadline) { return !v || rec_note_wait_until(&g_snap_cmt, v, deadline); }
 static void present_wait_at(uint64_t tk, const char *site);
 // Under the suspend's limit (t_drain_by, mtl_drain_by) both waits end there and a copy not done returns 0 instead of stopping the process; 1 when the copies are done
 static int snap_drain(void) {

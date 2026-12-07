@@ -55,6 +55,7 @@ enum { EDGE = 256, ROUNDS = 16, PER = 4, BYTES = ROUNDS * PER * 2 * EDGE };
 static id<MTLBuffer> g_in, g_out; static unsigned g_round;
 static int uploads_done(void) { for (int t = 0; t < 5000; t++) { if (!atomic_load(&g_up_pending)) return 1; usleep(1000); } return 0; }
 static void pool_age(uint64_t ns) { os_unfair_lock_lock(&g_up_pool_lk); g_up_pool_used_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - ns; os_unfair_lock_unlock(&g_up_pool_lk); }
+static void fb_age(uint64_t ns) { for (int i = 0; i < 8; i++) if (g_fbc[i].snap) g_fbc[i].t -= ns; }
 static uint64_t pool_bytes(void) { os_unfair_lock_lock(&g_up_pool_lk); uint64_t b = g_up_pool_bytes; os_unfair_lock_unlock(&g_up_pool_lk); return b; }
 static unsigned burst(__strong id<MTLBuffer> temps[2]) {   // one batch of four 24 MB allocations, the last two in temporary blocks; each one's edge bytes go through it and back
     unsigned r = g_round++ % ROUNDS; int nt = 0; id<MTLBuffer> prev = nil;
@@ -215,19 +216,23 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK("a snapshot is taken", e && e->snap && fresh);
         id<MTLTexture> s0 = e->snap; id m0 = fb_vol_obj(s0);
         // a submission still open: the sweep marks nothing, however old the entry looks
-        uint64_t sub0 = e->sub; e->sub -= CV_FB_IDLE_SUBS + 1; fb_vol_sweep();
+        uint64_t sub0 = e->sub, t0 = e->t; e->sub -= CV_FB_IDLE_SUBS + 1; e->t -= CV_IDLE_NS + 1000000; fb_vol_sweep();
         CHECK("open submission: never marked", !e->vol && st(m0) == MTLPurgeableStateNonVolatile);
-        e->sub = sub0;
+        e->sub = sub0; e->t = t0;
         id<MTLSharedEvent> gate = [g_dev newSharedEvent]; [g_q4 waitForEvent:gate value:1];
         uint64_t f = mtl_sub_commit(); rec_publish();
-        // the GPU has not completed its submission: an entry old in submissions is still not marked
-        e->sub -= CV_FB_IDLE_SUBS + 1; fb_vol_sweep();
+        // the GPU has not completed its submission: an entry old in submissions and time is still not marked
+        e->sub -= CV_FB_IDLE_SUBS + 1; e->t -= CV_IDLE_NS + 1000000; fb_vol_sweep();
         CHECK("in flight: never marked before its fence", !e->vol && st(m0) == MTLPurgeableStateNonVolatile);
         gate.signaledValue = 1; CHECK("the held submission completes", mtl_wait(f, 5000000000ull));
-        e->sub = sub0;
+        e->sub = sub0; e->t = t0;
         for (int i = 0; i < CV_FB_IDLE_SUBS - 2; i++) sub();
+        fb_age(CV_IDLE_NS + 1000000);
         CHECK("an entry taken a few submissions ago is not marked", !e->vol && st(m0) == MTLPurgeableStateNonVolatile);
+        e->t = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         for (int i = 0; i < 4; i++) sub();
+        CHECK("an entry past CV_FB_IDLE_SUBS but under CV_IDLE_NS is not marked (multi-submit games)", !e->vol && st(m0) == MTLPurgeableStateNonVolatile);
+        fb_age(CV_IDLE_NS + 1000000); sub();
         if (off) CHECK("off: an idle snapshot stays non-volatile", !e->vol && st(m0) == MTLPurgeableStateNonVolatile);
         else CHECK("an idle snapshot whose fence passed is volatile, and resident", e->vol && st(m0) == MTLPurgeableStateVolatile && e->snap == s0 && (resident(m0) || resident(s0)));
         // taken again for another key of the same shape: the same texture, non-volatile, copied into again
@@ -237,6 +242,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
         CHECK("it reads back what was written", round_trip(e->snap, 4));
         if (!off) {
+            fb_age(CV_IDLE_NS + 1000000);
             for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
             CHECK("volatile again", e->vol && st(m0) == MTLPurgeableStateVolatile);
             [(id<MTLHeap>)m0 setPurgeableState:MTLPurgeableStateEmpty];
@@ -248,6 +254,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
             CHECK("it reads back what was written", round_trip(e3->snap, 5));
             // the hook, on an entry of the same shape
+            fb_age(CV_IDLE_NS + 1000000);
             for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
             id<MTLTexture> s1 = e3->snap; atomic_store(&g_cv_test_empty, 1);
             mtl_sub_begin();
@@ -256,6 +263,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
             CHECK("hook: it reads back what was written", round_trip(e4->snap, 6));
             // marked, then the full trim releases it: nothing left counted
+            fb_age(CV_IDLE_NS + 1000000);
             for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
             CHECK("volatile before the trim", atomic_load(&g_cv_n) >= 1);
         }
@@ -265,22 +273,36 @@ int main(int argc, char **argv) { @autoreleasepool {
     // ---------- 4. Kept snapshots emptied, the idle release of volatile ones, and the footprint cap's trim ----------
     if (!off) @autoreleasepool {
         int fresh = 0;
-        // a kept snapshot (as fb_keep_try leaves a shape that came back) goes volatile, is emptied, and its own key comes back: a new texture, still kept
+        // a kept snapshot (whose shape is in g_fb_gone, as fb_trim / fb_keep_try leaves it) waits CV_FB_KEEP_IDLE_NS before going volatile; when emptied and its own key
+        // comes back: a new texture, still kept, without recounting g_fbc_kept or logging a repeat idle-release return
         mtl_sub_begin(); g_draw_seq++;
         fb_cache_t *a = fb_snap(94001, 0, 0, MTLPixelFormatRGBA8Unorm, 256, 256, 1, &fresh);
-        a->keep = 1;
+        fb_gone_note(a->snap); a->keep = 1;
         CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        fb_age(CV_IDLE_NS + 1000000);
         for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
-        CHECK("kept: volatile once idle", a->vol && a->keep);
-        id<MTLTexture> sa = a->snap; uint64_t kept0 = atomic_load(&g_fbc_kept);
+        CHECK("kept: not volatile after CV_IDLE_NS alone", !a->vol && a->keep);
+        fb_age(CV_FB_KEEP_IDLE_NS); sub();
+        CHECK("kept: volatile once idle past CV_FB_KEEP_IDLE_NS", a->vol && a->keep);
+        id<MTLTexture> sa = a->snap; uint64_t kept0 = atomic_load(&g_fbc_kept); int logs0 = g_fb_keep_logs;
         [(id<MTLHeap>)fb_vol_obj(sa) setPurgeableState:MTLPurgeableStateEmpty];
         mtl_sub_begin(); g_draw_seq++;
         fb_cache_t *a2 = fb_snap(94001, 0, 0, MTLPixelFormatRGBA8Unorm, 256, 256, 0, &fresh);
-        CHECK("kept and emptied, its own key back: a new texture, fresh, still kept", a2 == a && a->snap && a->snap != sa && fresh && a->keep && !a->vol && atomic_load(&g_fbc_kept) == kept0);
+        CHECK("kept and emptied, its own key back: a new texture, fresh, still kept (not recounted or re-logged)", a2 == a && a->snap && a->snap != sa && fresh && a->keep && !a->vol && atomic_load(&g_fbc_kept) == kept0 && g_fb_keep_logs == logs0);
         CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
         CHECK("it reads back what was written", round_trip(a->snap, 7));
+        // kept and emptied, another key of the same shape comes back: still kept, not recounted or re-logged
+        fb_age(CV_FB_KEEP_IDLE_NS + 1000000);
+        for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
+        CHECK("kept A volatile again for same-shape key test", a->vol && a->keep);
+        sa = a->snap; [(id<MTLHeap>)fb_vol_obj(sa) setPurgeableState:MTLPurgeableStateEmpty];
+        mtl_sub_begin(); g_draw_seq++;
+        fb_cache_t *a3 = fb_snap(94002, 0, 0, MTLPixelFormatRGBA8Unorm, 256, 256, 0, &fresh);
+        CHECK("kept and emptied, another key of the same shape: still kept, not recounted or re-logged", a3 == a && a->snap && a->snap != sa && fresh && a->keep && !a->vol && atomic_load(&g_fbc_kept) == kept0 && g_fb_keep_logs == logs0);
+        CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
         // the review's case: the kept entry of shape A, volatile and emptied, taken by a new key of shape B through the rank search (every other entry live in this draw's
         // submission): B's texture must not inherit A's keep
+        fb_age(CV_FB_KEEP_IDLE_NS + 1000000);
         for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
         CHECK("kept A volatile again", a->vol && a->keep);
         [(id<MTLHeap>)fb_vol_obj(a->snap) setPurgeableState:MTLPurgeableStateEmpty];
@@ -292,6 +314,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK("B is not kept (A's keep went with A's shape)", !b->keep && !b->vol);
         CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
         // the idle release of a volatile, non-kept snapshot: its heap goes back to the list non-volatile
+        fb_age(CV_IDLE_NS + 1000000);
         for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
         id<MTLHeap> hb = fb_vol_obj(b->snap);
         CHECK("B volatile once idle", b->vol && hb && st(hb) == MTLPurgeableStateVolatile);
@@ -306,6 +329,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         mtl_sub_begin(); g_draw_seq++;
         fb_cache_t *c = fb_snap(94300, 0, 0, MTLPixelFormatRGBA8Unorm, 128, 128, 1, &fresh);
         CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        fb_age(CV_IDLE_NS + 1000000);
         for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
         CHECK("C volatile once idle", c->vol);
         __weak id<MTLHeap> whc;
@@ -315,7 +339,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         settle();
         @autoreleasepool { id<MTLHeap> hc = whc;
             CHECK("emptied C released: its heap is not handed back to the list", c->snap == nil && (!hc || !waits(hc)) && atomic_load(&g_cv_emptied) == e0 + 1); }
-        mtl_drain(); mtl_trim(4); settle();
+        mtl_drain(); mtl_trim(4); fb_gone_forget(); settle();
         CHECK("nothing counted volatile after the trim", atomic_load(&g_cv_n) == 0 && atomic_load(&g_cv_bytes) == 0);
     }
     // the footprint cap's trim (TRIM_FOOT) with volatile entries: waiting heaps and snapshots go and leave the count; the staging pool is not the cap trim's, so its volatile
@@ -330,6 +354,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK("mtl_sub_commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
         __strong id<MTLBuffer> t[2] = {nil};
         unsigned r = burst(t); up_settle(); CHECK("a burst's bytes went through its blocks", round_ok(r));
+        fb_age(CV_IDLE_NS + 1000000);
         for (int i = 0; i < CV_FB_IDLE_SUBS + 2; i++) sub();
         pool_age(CV_IDLE_NS + 1000000); sub();
         if (off) CHECK("off: nothing volatile before the cap trim", atomic_load(&g_cv_n) == 0 && !d->vol);

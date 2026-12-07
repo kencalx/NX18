@@ -72,6 +72,10 @@ present_snap	on
 # fast ones; it and 'dm-encode' had QoS user-interactive alone, no frame deadline. on: each declares a time-constraint policy sized to its own CPU time per frame (nvn_rt.h,
 # hle_nvn.c nvn_rtw_tick). DM_REPLAY_RT=0 in env.txt turns it off. Not yet run on the phone
 replay_rt	on
+# iPhone 18 Pro Max A/B (2026-12-07, X2.0, Balanced 60 fps, thermal 0, battery): without the work interval P-cores dropped to 1.44 GHz at 76.6 s and stayed there (40-54 fps);
+# with DM_FRAME_WG=1 P-cores held 4.53-4.75 GHz to 93.8 s (55 s at 57.8-59.9 fps) and recovered twice after 1.44 GHz dips (to 3.06-4.12 GHz for 27 s at 58.3-60.0 fps, then
+# 2.90-4.23 GHz for 13 s at 58.8-59.5 fps), with 0 skips, 0 start/finish errors and 0 audio underruns. DM_FRAME_WG=0 in env.txt turns it off
+frame_wg	on
 # About 20 command nodes a frame against 4 spare command copies (the queue line's 'command nodes without a spare copy' about 20 a frame), and about 6 new pool tables of about 312 KB a
 # frame against 16 spares, all in flight. on: 32 copies (16 MB in all) and 64 tables, the newest table dropped when every spare is in flight (nvn_queue.inc nvn_replay_spares,
 # nvn_mtl.m pool_table_give). DM_REPLAY_SPARES=0 in env.txt turns it off. Not yet run on the phone

@@ -290,11 +290,12 @@ class FrameWg(unittest.TestCase):   # the frame deadline told through a work int
             rc, out = header(f'frame_wg\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('frame_wg must be on or off', out, v)
 
-    def test_no_profile_sets_it(self):   # Ocarina of Time too: DM_FRAME_WG=1 in env.txt arms it for a run (its note says so)
+    def test_profiles_setting_it(self):   # Ocarina of Time sets frame_wg on after the iPhone 18 Pro Max A/B; every other profile leaves it off
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[0] == 'frame_wg' for l in tsv.read_text(encoding='utf-8').splitlines())]
-        self.assertEqual(on, [])
-        self.assertEqual(self.macro('', '0400486024DEC000'), ['#define DM_GAME_FRAME_WG 0'])
+        self.assertEqual(on, ['0400486024DEC000'])
+        self.assertEqual(self.macro('', '0400486024DEC000'), ['#define DM_GAME_FRAME_WG 1'])
+        self.assertEqual(self.macro('', '010062B01525C000'), ['#define DM_GAME_FRAME_WG 0'])
         self.assertIn('DM_FRAME_WG', (REPO / 'dm/games/0400486024DEC000/README.md').read_text(encoding='utf-8'))
 
 

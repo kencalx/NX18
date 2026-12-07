@@ -23,6 +23,8 @@ void mtl_preread(const void *mem, uint64_t size);   // DM_NVN_PREREAD (on by def
 void mtl_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this range, so raw global memory may reach it
 enum { AK_POOL = 1, AK_BUF = 2, AK_TEX = 4 };   // how the address was given: the pool's own (nvnMemoryPoolGetBufferAddress, MapVirtual), a buffer's, a texture's (census only)
 void mtl_pool_addressed_k(const void *mem, uint64_t size, int kind);   // mtl_pool_addressed, noting the kind in the pools the range meets
+void mtl_pool_unaddress(const void *mem, uint64_t size);   // drop a finalized pool's range from g_addr where no remaining live pool covers it
+uint64_t mtl_pool_addr_rem_gen(void);   // bumped whenever g_addr drops a range (invalidates hle_nvn.c's pool_mark_addressed TLS cache)
 void mtl_unwire_report(void);   // the upload-only unwire's 10 s line (DM_NVN_UNWIRE_UP; hle_svc.c, beside the guest file's line)
 void pool_res_classes(char *out, size_t n);   // the resident memory pools by class (U1 / U2 / U3 / EV) for a log line
 void mtl_pool_code_address(const void *mem, uint64_t size);   // a shader-code pool's own address (hle_nvn.c nvnMemoryPoolGetBufferAddress): counted, kept out of the raw pool table

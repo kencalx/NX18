@@ -732,6 +732,40 @@ int main(int argc, char **argv) { @autoreleasepool {
         for (int f = 0; f < NF; f++) for (int m = 0; m < NM; m++) mtl_tex_release(&fm[f][m]);
         for (int f = 0; f < 6; f++) mtl_tex_release(&fo[f]);
     }
+    {   // tex_upgrade (normal ShaderWrite and reinterpret RGBA8 -> R32Uint atomic) preserves DM_NVN_RT_DEAD coverage so upgraded targets do not leak in g_alias
+        tex_t ug = target(&pool, 400001, 200 << 20, NVN_FORMAT_RGBA8, 256);
+        tex_t ugo = target(&pool, 400002, 200 << 20, NVN_FORMAT_R32F, 256);
+        tex_t ua = target(&pool, 400003, 204 << 20, NVN_FORMAT_RGBA8, 256);
+        tex_t uao = target(&pool, 400004, 204 << 20, NVN_FORMAT_R32F, 256);
+        __weak id<MTLTexture> wug, wua, wraw;
+        uint64_t rem0 = g_tu_remade, bytes0 = g_tu_bytes;
+        uint64_t raw_sz = 0;
+        at(7000);
+        @autoreleasepool {
+            id<MTLTexture> bg = tex_mtl(&ug), ba = tex_mtl(&ua);
+            drawn(bg); drawn(ba);
+            id<MTLTexture> upg = tex_upgrade(&ug, bg, MTLTextureUsageShaderWrite, bg.pixelFormat);
+            id<MTLTexture> upa = tex_upgrade(&ua, ba, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic, MTLPixelFormatR32Uint);
+            wug = upg; wua = upa; wraw = upa.parentTexture;
+            raw_sz = rh_tex_bytes(upa, 0);
+            tu_rec rg, ra;
+            CHECK(upg && upg != bg && tu_use_of(upg, &rg) && rg.wr > 0, "normal upgrade keeps RT_DEAD coverage and write stamp");
+            CHECK(upa && upa != ba && wraw && tu_use_of(upa, &ra) && ra.wr > 0 && raw_sz >= 256u * 256u * 4u, "reinterpret atomic upgrade keeps RT_DEAD coverage on root and reports NvAtomicRaw bytes");
+            CHECK(g_tu_remade == rem0, "upgrades are not counted as remade targets");
+            // Stamps on a sub-view of the reinterpret target hit its root record
+            id<MTLTexture> sv = [upa newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
+            at(7005); tu_stamp(sv, 0);
+            CHECK(tu_use_of(upa, &ra) && ra.use == 7005, "a stamp on a sub-view of a reinterpret upgraded target updates its record");
+        }
+        at(7010);
+        @autoreleasepool { drawn(tex_mtl(&ugo)); drawn(tex_mtl(&uao)); }
+        submissions();
+        pass(7050);
+        settle();
+        CHECK(!tex_get(ug.serial) && !wug, "normal upgraded target drawn over and unused is released and freed");
+        CHECK(!tex_get(ua.serial) && !wua && !wraw && g_tu_bytes >= bytes0 + raw_sz, "reinterpret atomic upgraded target drawn over and unused is released, its raw storage freed and counted");
+        mtl_tex_release(&ug); mtl_tex_release(&ugo); mtl_tex_release(&ua); mtl_tex_release(&uao);
+    }
     {   // DM_NVN_RT_DEAD_MS: the wait, and a pass every quarter of it (100 ms to 1 s)
         static const struct { const char *ms; uint32_t idle, every; } cs[] = {{"1000", 10, 2}, {"3000", 30, 7}, {"20", 1, 1}, {"60000", 600, 10}};
         g_tu_manual = 0;

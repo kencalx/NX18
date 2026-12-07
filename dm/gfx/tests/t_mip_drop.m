@@ -180,7 +180,7 @@ int main(void) { @autoreleasepool {
         CHECK(ok_r, K ? "each upload that kept every level is counted by its reason" : "with the switch off nothing is counted");
         CHECK(!K || atomic_load(&g_mdr_bytes[MDR_FLOOR]) >= md_bytes((tex_t *)&ex[1], K), "with the bytes of its top levels");
         char why[1024]; md_tally_text(why, sizeof why); printf("mip drop tally:%s\n", why);
-        CHECK(K ? strstr(why, ", below the size floor 1 (") && strstr(why, "; uploads that kept every level in all, by reason (the MB of their top levels): not block-compressed ") == why : !why[0], "the line's tally names them");
+        CHECK(K ? strstr(why, ", below the size floor 1 (") && strstr(why, ", mask 0x4)") && strstr(why, "; uploads that kept every level in all, by reason (the MB of their top levels): not block-compressed ") == why : !why[0], "the line's tally names them and the disallowed flag mask");
     }
 
     // Made whole: a texture-to-buffer copy of the dropped texture reads the game's level 0 (and level 1) byte for byte

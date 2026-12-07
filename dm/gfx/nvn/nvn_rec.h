@@ -219,6 +219,25 @@ static void rec_note_wait_at(_Atomic uint64_t *p, uint64_t v, const char *site) 
     wn_out(WN_NOTE);
 }
 #define rec_note_wait(p, v) rec_note_wait_at(p, v, LOCK_SITE)
+// Bounded wait for the display link callback (DM_NVN_LINK_NOWAIT): wait until p >= v or CACurrentMediaTime() reaches deadline. Returns 1 if p >= v, 0 if the deadline arrived first
+static int rec_note_wait_until(_Atomic uint64_t *p, uint64_t v, double deadline) {
+    if (!v || atomic_load(p) >= v) return 1;
+    if (deadline <= 0) { rec_note_wait(p, v); return 1; }
+    wn_in(WN_NOTE, v);
+    pthread_mutex_lock(&g_note_mu);
+    while (atomic_load(p) < v && !drain_over()) {
+        double rem = deadline - CACurrentMediaTime();
+        if (rem <= 0) break;
+        if (rem > 0.05) rem = 0.05;
+        struct timespec ts = {0, (long)(rem * 1e9)};
+        if (ts.tv_nsec < 1000) ts.tv_nsec = 1000;
+        pthread_cond_timedwait_relative_np(&g_note_cv, &g_note_mu, &ts);
+    }
+    int ok = atomic_load(p) >= v;
+    pthread_mutex_unlock(&g_note_mu);
+    wn_out(WN_NOTE);
+    return ok;
+}
 
 // ---------- The encode thread ----------
 static id g_rx_cb, g_rx_enc;   // the encode thread's real command buffer and open encoder

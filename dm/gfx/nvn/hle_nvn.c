@@ -343,7 +343,15 @@ NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, 
     ft_flush(o->mem + off, n);
 }
 // A GPU address exists only once the driver has given one: here, by a buffer (nvnBufferInitialize) or by a texture (nvnTextureGetTextureAddress). Raw global memory can reach only what these name (mtl_pool_addressed)
-static void pool_mark_addressed(const pool_t *o, int kind) { ((pool_t *)o)->asked = 1; static __thread const uint8_t *last; static __thread int last_k; if (o->mem && (o->mem != last || kind != last_k)) { last = o->mem; last_k = kind; mtl_pool_addressed_k(o->mem, o->size, kind); } }   // kind: AK_POOL / AK_BUF (census)
+static void pool_mark_addressed(const pool_t *o, int kind) {
+    ((pool_t *)o)->asked = 1;
+    static __thread const uint8_t *last; static __thread uint64_t last_sz, last_gen; static __thread int last_k;
+    uint64_t gen = mtl_pool_addr_rem_gen();
+    if (o->mem && (o->mem != last || o->size != last_sz || kind != last_k || gen != last_gen)) {
+        last = o->mem; last_sz = o->size; last_k = kind; last_gen = gen;
+        mtl_pool_addressed_k(o->mem, o->size, kind);
+    }
+}   // kind: AK_POOL / AK_BUF (census)
 // A shader-code pool's own address (NVN_MEMORY_POOL_FLAGS_SHADER_CODE, not virtual) is asked for to place programs: nvnProgramSetShaders takes code addresses. The GPU never reads that code,
 // as the shaders run translated and their constants are copied into the host's buffers (keys_hash reads it on the CPU through mtl_addr_known), so the pool's own address does not put it into
 // the raw pool table, where it would be made resident and its pages wired (mtl_pool_code_address). A buffer made in the pool still puts it in (nvnBufferInitialize), and a lookup by address
@@ -5213,6 +5221,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
 static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     struct vpool *v = o->vp; if (!v) return;
     for (int k = 0; k < v->nrun; k++) mtl_pool_del(v->base + v->run[k].lo);
+    mtl_pool_unaddress(v->base, v->len);
     munmap(v->base, v->len);
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
     for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; break; }

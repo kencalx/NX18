@@ -56,6 +56,35 @@ int main(void) { @autoreleasepool {
     mtl_pool_replace(NULL, 0, add, asz, 1);
     CHECK("a replacement over it takes the finalized pool out", entries(mem) == 0 && entries(mem + 4 * MB) == 1 && g_ndying == 0 && !find(mem + 100, 64) && find(mem + 4 * MB + 8, 64));
     mtl_pool_del(mem + 4 * MB);
+    // Finalized addressed pools drop their range from g_addr so recycled guest addresses do not falsely wire new texture-only pools
+    {
+        uint64_t rg0 = mtl_pool_addr_rem_gen();
+        mtl_pool_add(mem, 8 * MB); mtl_pool_addressed_k(mem, 8 * MB, AK_BUF);
+        CHECK("addressed pool in g_addr", addr_meets((uintptr_t)mem, (uintptr_t)mem + 8 * MB));
+        mtl_pool_retire(mem, 8 * MB, 40);
+        mtl_pool_reap(41); CHECK("not yet reaped: still in g_addr", addr_meets((uintptr_t)mem, (uintptr_t)mem + 8 * MB));
+        mtl_pool_reap(42); CHECK("reaped: dropped from g_addr and rem_gen bumped", !addr_meets((uintptr_t)mem, (uintptr_t)mem + 8 * MB) && mtl_pool_addr_rem_gen() > rg0);
+        // Immediate reuse before reap: pool_dying_take drops old range before new pool is added
+        mtl_pool_add(mem, 8 * MB); mtl_pool_addressed_k(mem, 8 * MB, AK_BUF);
+        mtl_pool_retire(mem, 8 * MB, 50);
+        mtl_pool_add(mem, 4 * MB);
+        CHECK("new texture-only pool over dying addressed pool starts unaddressed", !addr_meets((uintptr_t)mem, (uintptr_t)mem + 8 * MB));
+        mtl_pool_del(mem);
+        // Overlapping live pool preserves its own sub-range when another pool goes
+        mtl_pool_add(mem, 8 * MB); mtl_pool_add(mem + 4 * MB, 8 * MB);
+        mtl_pool_addressed_k(mem, 12 * MB, AK_BUF);
+        mtl_pool_del(mem);
+        CHECK("uncovered left half dropped, overlapping live pool preserved", !addr_meets((uintptr_t)mem, (uintptr_t)mem + 4 * MB) && addr_meets((uintptr_t)mem + 4 * MB, (uintptr_t)mem + 12 * MB));
+        mtl_pool_del(mem + 4 * MB);
+        CHECK("both gone: whole range dropped", !addr_meets((uintptr_t)mem, (uintptr_t)mem + 12 * MB));
+        // Sparse virtual pool remap (mtl_pool_replace) keeps g_addr intact until mtl_pool_unaddress
+        mtl_pool_add(mem, 2 * MB); mtl_pool_addressed_k(mem, 8 * MB, AK_POOL);
+        const void *rdel[1] = {mem}, *radd[1] = {mem}; uint64_t rsz[1] = {4 * MB};
+        mtl_pool_replace(rdel, 1, radd, rsz, 1);
+        CHECK("sparse run replace keeps virtual pool addressed", addr_meets((uintptr_t)mem, (uintptr_t)mem + 8 * MB));
+        mtl_pool_del(mem); mtl_pool_unaddress(mem, 8 * MB);
+        CHECK("vpool drop unaddresses virtual pool range", !addr_meets((uintptr_t)mem, (uintptr_t)mem + 8 * MB));
+    }
     mtl_sub_begin(); CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull)); mtl_drain();
     munmap(big, 640 * MB); munmap(mem, 64 * MB);
     printf("t_pool_dying: %d checks, %d failed\n", checks, failed);

@@ -178,7 +178,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       uint64_t n0 = g_unw_n; tick(4 * SEC); sub_empty(); settle();
       // A late first raw table put every addressed pool the sweep had taken out back at once, in front of that draw's queue commit: none goes before a table exists
       CHECK("with no raw table, an addressed upload-only pool stays", pent(amem).res && !pent(amem).ev && committed(pent(amem).buf) && g_unw_n == n0);
-      char cls[600]; pool_res_classes(cls, sizeof cls);
+      char cls[900]; pool_res_classes(cls, sizeof cls);
       CHECK("the census counts it as kept for the raw table before one is built", strstr(cls, "kept by the raw table (U2) 1 /") != NULL);
       mtl_pool_del(amem); mtl_drain(); munmap(amem, 1u << 20); }
     mtl_pool_add(qmem, 4u << 20); nvn_dirty_add_range(qmem, 4u << 20);
@@ -198,12 +198,15 @@ int main(int argc, char **argv) { @autoreleasepool {
       printf("raw table re-add: queue commits checked %d, with the re-add not committed %d\n", atomic_load(&q_seen), atomic_load(&q_bad));
       CHECK("every queue commit after it found it committed", atomic_load(&q_seen) > 0 && atomic_load(&q_bad) == 0);
       settle(); CHECK("it is in the committed set", committed(pent(qmem).buf)); }
-    { uint8_t *p2 = anon_mem(1u << 20); mtl_pool_add(p2, 1u << 20); mtl_pool_addressed_k(p2, 1u << 20, AK_TEX); upload_lookup(p2, 4096);
+    { uint8_t *p2 = anon_mem(1u << 20), *p0 = anon_mem(1u << 20); mtl_pool_add(p2, 1u << 20); mtl_pool_addressed_k(p2, 1u << 20, AK_TEX); upload_lookup(p2, 4096);
+      mtl_pool_add(p0, 1u << 20); mtl_pool_addressed_k(p0, 1u << 20, AK_POOL);
+      mtl_sub_begin(); (void)gmem_map(); CHECK("raw-only pool submission completes", mtl_wait(mtl_sub_commit(), 10 * SEC)); mtl_drain(); settle();
       tick(4 * SEC); sub_empty(); settle();
       CHECK("once a raw table exists, an addressed upload-only pool stays", pent(p2).res && !pent(p2).ev && pent(qmem).res);
-      char cls[600]; pool_res_classes(cls, sizeof cls); printf("%s\n", cls);
+      char cls[900]; pool_res_classes(cls, sizeof cls); printf("%s\n", cls);
       CHECK("the census line counts it as kept by the raw table", strstr(cls, "kept by the raw table (U2) 2 /") != NULL);
-      mtl_pool_del(p2); }   // not unmapped: g_addr keeps its range, and a later pool at the same address would count as addressed
+      CHECK("the census line counts a raw-table-only pool with 0 lookups as U0, not U3", strstr(cls, "raw table only, 0 lookups (U0) 1 /") != NULL);
+      mtl_pool_del(p2); mtl_pool_del(p0); }   // not unmapped: g_addr keeps their ranges, and a later pool at the same address would count as addressed
 
     // ---------- 12: overlapping pools, the note of a flushed batch ----------
     // Y holds the texture's whole storage, X holds its start but not its end: the upload's lookup (pool_find with the texture's length) reads Y's buffer. With g_plast cleared, as any
@@ -377,7 +380,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       mtl_tex_release(&u.t); mtl_tex_release(&v.t); free(u.ref); free(v.ref);
       mtl_drain(); nvn_dirty_remove_range(wmem); mtl_pool_del(wmem); mtl_drain(); munmap(wmem, WN); }
 
-    { char cls[600]; pool_res_classes(cls, sizeof cls); printf("%s\n", cls); mtl_unwire_report(); }
+    { char cls[900]; pool_res_classes(cls, sizeof cls); printf("%s\n", cls); mtl_unwire_report(); }
     mtl_drain(); nvn_dirty_remove_range(pmem); nvn_dirty_remove_range(qmem); mtl_pool_del(pmem); mtl_pool_del(qmem); mtl_drain();
     printf("t_pool_unwire: %d checks, %d failed\n", checks, failed);
     return failed != 0;
