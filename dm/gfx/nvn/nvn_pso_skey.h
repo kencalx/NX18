@@ -19,6 +19,12 @@ typedef struct {
                                                     // reads as 0 (marks kept). key_spare and pso_pad stay 0
 } pso_key;
 static inline va_st pso_key_attr(const pso_key *k, int a) { return a < 16 ? k->attr[a] : k->attr_hi[a - 16]; }
+static inline uint32_t pso_key_tag(const pso_key *k) {
+    uint32_t a0; memcpy(&a0, &k->attr[0], sizeof a0);
+    uint32_t t = k->cfmt[0] ^ (k->cfmt[1] * 2654435761u) ^ (k->dfmt << 16) ^ (k->sfmt << 8) ^ (k->samples << 24);
+    t ^= k->blend_en ^ (k->chmask * 0x9e3779b1u) ^ a0 ^ ((uint32_t)k->pool_mark_off << 31) ^ (k->border << 30);
+    return t ^ (t >> 16);
+}
 
 typedef struct {
     uint8_t kind, fbmask;

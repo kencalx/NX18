@@ -677,9 +677,9 @@ static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<M
 // mtk_pso's pipeline in a frame without pool read marks, as pm_pso for the other draws: the variant (k->pool_mark_off) when made; else the twin with the marks when made, while the
 // variant is built in the background (mtk_build on pp_bg_queue, into g_pm_mtk until a draw takes it into g_pso_mtk); nil, k left with the marks, when the twin is not made either
 static nvn_hmap g_pm_mtk = {.klen = sizeof(pso_key)}; static os_unfair_lock g_pm_mtk_lock = OS_UNFAIR_LOCK_INIT; static NSObject *g_pm_mtk_building;
-static id<MTLRenderPipelineState> mtk_pm_pso(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, uint32_t *hint) {
+static id<MTLRenderPipelineState> mtk_pm_pso(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, nvn_hm_hint4 *hint) {
     pso_key k1 = *k; k1.pool_mark_off = 1;
-    id v = pso_tab_get(&g_pso_mtk, &k1, hint);
+    id v = pso_tab_get(&g_pso_mtk, &k1, pso_key_tag(&k1), hint);
     if (v == NSNull.null) return nil;   // the variant failed: the twin stays (k keeps the marks)
     if (v) { *k = k1; return v; }
     id twin = hm_get_id(&g_pso_mtk, k);
@@ -712,7 +712,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
     if (g_pm_off && (ms->pmark || (ts && ts->pmark) || (fs && fs->pmark))) { id v = mtk_pm_pso(&k, ts, ms, fs, &raster->mk_hint); if (v) return v; }   // a frame without pool read marks (pm_pso)
-    id ps = pso_tab_get(&g_pso_mtk, &k, &raster->mk_hint);   // DM_NVN_PSO_MEMO: the pixel program's last slot first (one per game program: geo_lean_raster)
+    id ps = pso_tab_get(&g_pso_mtk, &k, pso_key_tag(&k), &raster->mk_hint);   // DM_NVN_PSO_MEMO: the pixel program's 4-way slot cache first (one per game program: geo_lean_raster)
     if (ps) return ps == NSNull.null ? nil : ps;
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);

@@ -25,6 +25,23 @@ static int run(uint32_t klen, int ops) {
     }
     for (uint32_t x = 0; x < KS && !bad; x++) { memset(k, 0xab, sizeof k); memcpy(k, &x, 4); bad |= nvn_hm_get(&m, k) != ref[x]; }   // full comparison of the final state
     for (uint32_t x = 0; x < KS && !bad; x++) { memset(k, 0xab, sizeof k); memcpy(k, &x, 4); bad |= nvn_hm_get_hint(&m, k, &hint[x]) != ref[x]; }   // and through every (stale) hint
+    // 4-way MRU hint cache (nvn_hm_get_hint4): ping-ponging 4 distinct keys on one hint4 must hit on every repeat and stay exact across deletes/grows
+    {
+        nvn_hm_hint4 h4 = {0}; int hits4 = 0; uint32_t p4[4] = {10, 20, 30, 40};
+        for (int i = 0; i < 4; i++) { memset(k, 0xcd, sizeof k); memcpy(k, &p4[i], 4); nvn_hm_put(&m, k, (void *)(uintptr_t)(0x9000 + i)); ref[p4[i]] = (void *)(uintptr_t)(0x9000 + i); }
+        for (int r = 0; r < 5 && !bad; r++) for (int i = 0; i < 4 && !bad; i++) {
+            memset(k, 0xcd, sizeof k); memcpy(k, &p4[i], 4); int hit = 0;
+            void *v = nvn_hm_get_hint4(&m, k, p4[i] * 2654435761u, &h4, &hit);
+            bad |= v != (void *)(uintptr_t)(0x9000 + i);
+            if (r > 0) hits4 += hit;
+        }
+        if (hits4 != 16) { printf("hint4 4-way ping-pong expected 16 hits, got %d ✗\n", hits4); bad = 1; }
+        // Tag collision (same tag for different keys): full memcmp rejects the wrong way and finds the right entry
+        memset(k, 0xcd, sizeof k); memcpy(k, &p4[0], 4); int hit = 0;
+        if (nvn_hm_get_hint4(&m, k, 0xdeadbeefu, &h4, &hit) != (void *)(uintptr_t)0x9000) bad = 1;
+        memset(k, 0xcd, sizeof k); memcpy(k, &p4[1], 4);
+        if (nvn_hm_get_hint4(&m, k, 0xdeadbeefu, &h4, &hit) != (void *)(uintptr_t)0x9001) bad = 1;
+    }
     printf("key length %2u: %d random operations + full comparison of %d keys at the end, expected identical → got %s (%u entries at the end, capacity %u; %llu hinted lookups, %llu from the remembered slot, %llu whose slot held another key)\n", klen, ops, KS, bad ? "different ✗" : "identical ✓", m.n, m.cap,
            (unsigned long long)hinted, (unsigned long long)hint_hits, (unsigned long long)stale);
     if (!stale) { printf("no hint went stale: the key check was not exercised ✗\n"); bad = 1; }

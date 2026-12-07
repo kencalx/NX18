@@ -307,9 +307,12 @@ typedef struct { CFTypeRef o; int add; uint64_t seq; } res_op;
 static res_op *g_res_q; static size_t g_res_qn, g_res_qcap;   // under g_res_mu
 DM_LINE(_Atomic uint64_t, g_res_seq, 1);   // the next change's number; every change below g_res_done is committed (raised under g_res_commit_mu, after [g_res commit])
 #define g_res_seq (g_res_seq_line_.g_res_seq)
+DM_LINE(_Atomic uint64_t, g_res_add_seq, 1);   // one past the latest add's seq (pure removals do not advance it, so rca_queue_guard never blocks on removals)
+#define g_res_add_seq (g_res_add_seq_line_.g_res_add_seq)
 DM_LINE(_Atomic uint64_t, g_res_done, 1);
 #define g_res_done (g_res_done_line_.g_res_done)
-static __thread uint64_t t_res_seq;   // one past the calling thread's latest change
+static __thread uint64_t t_res_seq, t_res_add_seq;   // one past the calling thread's latest change / latest add
+static size_t g_res_pend_adds; static uint64_t g_res_pend_rm_bytes;   // pending adds and pending removal bytes in g_res_q; under g_res_mu
 static pthread_mutex_t g_res_commit_mu = PTHREAD_MUTEX_INITIALIZER;   // taken before g_res_mu, never inside it
 static id<MTLSharedEvent> g_ev;
 DM_LINE(_Atomic uint64_t, g_fence);                // Highest committed fence value (incremented exclusively by the submit thread)
@@ -779,6 +782,13 @@ static void res_q_put(id<MTLAllocation> r, int add) {   // Caller holds g_res_mu
     uint64_t s = atomic_fetch_add_explicit(&g_res_seq, 1, memory_order_relaxed);   // under g_res_mu: the queue stays in number order
     g_res_q[g_res_qn++] = (res_op){CFBridgingRetain(r), add, s};
     t_res_seq = s + 1;
+    if (add) {
+        atomic_store_explicit(&g_res_add_seq, s + 1, memory_order_release);
+        t_res_add_seq = s + 1;
+        g_res_pend_adds++;
+    } else {
+        g_res_pend_rm_bytes += r.allocatedSize;
+    }
 }
 // File pages under a shared buffer that joins the set are wired through the CPU's fault path (mlock) before the commit, and given back after it, when the commit holds them for the
 // GPU (port of NXNative 2261a388). A commit wires an added buffer's pages itself, and pages a file in from the GPU driver's wiring path (IOGPUResourceGroupUpdateResources → the VM →
@@ -1642,7 +1652,14 @@ static int res_commit_take(uint64_t want, const char *site) {
     if ((g_nfwire && g_fwire[0].seq < want) || (g_pw_busy && g_pw_lo < want)) { res_mu_unlock(); res_commit_unlock(); return 0; }
     size_t n = SEQ_BELOW(g_res_q, g_res_qn, want), nfw = SEQ_BELOW(g_fwired, g_nfwired, want);
     res_op *q = NULL;
-    if (n) { q = realloc_or_die(NULL, n * sizeof *q, "the residency changes"); memcpy(q, g_res_q, n * sizeof *q); memmove(g_res_q, g_res_q + n, (g_res_qn - n) * sizeof *q); g_res_qn -= n; }
+    if (n) {
+        q = realloc_or_die(NULL, n * sizeof *q, "the residency changes"); memcpy(q, g_res_q, n * sizeof *q); memmove(g_res_q, g_res_q + n, (g_res_qn - n) * sizeof *q); g_res_qn -= n;
+        if (!g_res_qn) { g_res_pend_adds = 0; g_res_pend_rm_bytes = 0; }
+        else for (size_t i = 0; i < n; i++) {
+            if (q[i].add) { if (g_res_pend_adds) g_res_pend_adds--; }
+            else { uint64_t b = ((__bridge id<MTLAllocation>)q[i].o).allocatedSize; g_res_pend_rm_bytes = g_res_pend_rm_bytes > b ? g_res_pend_rm_bytes - b : 0; }
+        }
+    }
     fwire_t *fw = fw_take(g_fwired, &g_nfwired, nfw);
     int oom = atomic_load(&g_gpu_lost) == GL_OOM;
     if (oom) [g_res_objects removeAllObjects];   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
@@ -1709,7 +1726,7 @@ static void res_commit_all(const char *site) {
     res_mu_lock();
     while (g_pw_busy) pthread_cond_wait(&g_pw_cv, &g_res_mu);
     uint64_t want = atomic_load_explicit(&g_res_seq, memory_order_relaxed);
-    res_op *q = g_res_q; size_t n = g_res_qn; g_res_q = NULL; g_res_qn = g_res_qcap = 0;
+    res_op *q = g_res_q; size_t n = g_res_qn; g_res_q = NULL; g_res_qn = g_res_qcap = 0; g_res_pend_adds = 0; g_res_pend_rm_bytes = 0;
     fwire_t *fw = g_fwire; size_t nfw = g_nfwire; g_fwire = NULL; g_nfwire = g_cfwire = 0;   // the file pages wired for exactly these changes
     fwire_t *fwd = g_fwired; size_t nfwd = g_nfwired; g_fwired = NULL; g_nfwired = g_cfwired = 0;
     if (nfw) { g_pw_busy = 1; g_pw_lo = 0; }   // its wiring is the one under way (one at a time)
@@ -1783,7 +1800,7 @@ static dispatch_queue_t res_commit_q(void);
 static void res_drop_all(void) { @autoreleasepool {
     res_commit_lock(); res_mu_lock();
     while (g_pw_busy) pthread_cond_wait(&g_pw_cv, &g_res_mu);   // a prewire under way (DM_NVN_RES_PREWIRE) holds ranges of the changes dropped here
-    res_op *q = g_res_q; size_t n = g_res_qn; g_res_q = NULL; g_res_qn = g_res_qcap = 0;
+    res_op *q = g_res_q; size_t n = g_res_qn; g_res_q = NULL; g_res_qn = g_res_qcap = 0; g_res_pend_adds = 0; g_res_pend_rm_bytes = 0;
     fwire_t *fw = g_fwire; g_fwire = NULL; g_nfwire = g_cfwire = 0;
     fwire_t *fwd = g_fwired; size_t nfwd = g_nfwired; g_fwired = NULL; g_nfwired = g_cfwired = 0;
     [g_res_objects removeAllObjects];
@@ -1830,6 +1847,12 @@ static void rcw_text(char *out, size_t n, uint64_t now) {
     else snprintf(out, n, "%d commit%s queued, none begun", k, k == 1 ? "" : "s");
 }
 static int res_pending(void) { res_mu_lock(); int n = g_res_qn != 0; res_mu_unlock(); return n; }
+static int res_commit_soon_needed(void) {
+    res_mu_lock();
+    int need = g_res_pend_adds > 0 || g_res_pend_rm_bytes >= (32u << 20) || g_res_qn >= 128;
+    res_mu_unlock();
+    return need;
+}
 // ---------- Residency commits off the replay thread (DM_NVN_RES_ASYNC) ----------
 // Ocarina of Time's area loads on the iPhone 18 Pro Max (e2b4122f, NX18-X2.0 oot-alldata-analysis.md item 7) spent 142-300 ms of a load frame in residency commits on the replay
 // thread: 15 to 117 commits, each taken on the spot where something joined the set (a pool's first lookup, the raw pool table's pools, each upload batch, each submission), one of
@@ -1876,20 +1899,20 @@ static int res_commit_soon(int queue, int pool_added) {
     }
     atomic_fetch_add_explicit(&g_rca_soon, 1, memory_order_relaxed);
     if (pool_added) atomic_fetch_add(&g_pool_res_lazy, pool_added);
-    if (pool_added || res_pending()) rca_kick();
+    if (pool_added || res_commit_soon_needed()) rca_kick();
     return 1;
 }
-// The encode thread, before each queue commit: what the replay handed off is in the set first (any change queued before the record was put). seq: the number the next change had
-// when the record was put (res_seq_now; 0 not known: every change made so far), with the encode thread's own changes since (t_res_seq: a framework's encoding, RO_CB_BLOCK). With
+// The encode thread, before each queue commit: what the replay handed off is in the set first (any add queued before the record was put; pure removals never need to precede GPU use). seq: the add number
+// when the record was put (res_seq_now; 0 not known: every add made so far), with the encode thread's own adds since (t_res_add_seq: a framework's encoding, RO_CB_BLOCK). With
 // DM_NVN_RES_PREWIRE that is all it commits or waits for: changes the replay made after the record (the worker paging in the next frame's uploads) are not this command buffer's.
 // =0: every change queued so far, and a worker commit under way is waited for, as before
-static uint64_t res_seq_now(void) { return atomic_load_explicit(&g_res_seq, memory_order_relaxed); }
+static uint64_t res_seq_now(void) { return atomic_load_explicit(&g_res_add_seq, memory_order_acquire); }
 static void rca_queue_guard(uint64_t seq) {
     if (g_rca_mode <= 0) return;
     uint64_t want = 0;
     if (pw_on()) {
         atomic_fetch_add_explicit(&g_rg_n, 1, memory_order_relaxed);
-        want = seq ? (seq > t_res_seq ? seq : t_res_seq) : res_seq_now();
+        want = seq ? (seq > t_res_add_seq ? seq : t_res_add_seq) : res_seq_now();
         if (atomic_load_explicit(&g_res_done, memory_order_acquire) >= want) { atomic_fetch_add_explicit(&g_rg_skip, 1, memory_order_relaxed); return; }
     }
     t_rca_role = 2; res_commit_to(want, LOCK_SITE); t_rca_role = 0;
@@ -2056,6 +2079,8 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
             int registered = [g_res_objects containsObject:obj];
             res_mu_unlock();
             if (registered) res_remove((id<MTLResource>)obj);
+            NvRecycledHeap *rh = objc_getAssociatedObject(obj, &g_rh_owner_key);
+            if (rh && rh->drop && rh->heap) { res_remove(rh->heap); rh->heap = nil; }   // co-queue drop=1 heap removal in the same commit batch (avoids a second commit when CFRelease runs dealloc)
         }
         d->object = nil;
     }
@@ -5326,11 +5351,11 @@ static int tex_need_pfv(MTLPixelFormat base, MTLPixelFormat view) {
 // Cache tables on the replay hot path always use nvn_hmap (C hash, keys not boxed); the table stores CFBridgingRetain'ed objects, CFRelease'd on replace / delete
 static void hm_rel(void *v) { CFRelease(v); }
 static __unsafe_unretained id hm_get_id(const nvn_hmap *m, const void *k) { return (__bridge id)nvn_hm_get(m, k); }
-// A render pipeline table lookup with the program's remembered slot (DM_NVN_PSO_MEMO, nvn_hm_get_hint): the answer is the table's whatever it did since; off, a plain lookup
-static __unsafe_unretained id pso_tab_get(const nvn_hmap *m, const void *k, uint32_t *hint) {
+// A render pipeline table lookup with the program's 4-way MRU slot cache (DM_NVN_PSO_MEMO, nvn_hm_get_hint4): the answer is the table's whatever it did since; off, a plain lookup
+static __unsafe_unretained id pso_tab_get(const nvn_hmap *m, const void *k, uint32_t tag, nvn_hm_hint4 *hint) {
     if (!hint || g_pso_memo <= 0) return hm_get_id(m, k);
-    uint32_t h0 = *hint; void *v = nvn_hm_get_hint(m, k, hint);
-    if (v && h0 && *hint == h0) g_pso_memo_hit++; else g_pso_memo_miss++;   // the slot tried first held k: no hash
+    int hit = 0; void *v = nvn_hm_get_hint4(m, k, tag, hint, &hit);
+    if (v && hit) g_pso_memo_hit++; else g_pso_memo_miss++;   // a cached way held k: no hash
     return (__bridge id)v;
 }
 static void hm_put_id(nvn_hmap *m, const void *k, id o) { void *old = nvn_hm_put(m, k, (void *)CFBridgingRetain(o)); if (old) CFRelease(old); }
@@ -12157,7 +12182,7 @@ typedef struct { int8_t fx[32]; uint8_t fbmask, lmap[8]; } bf_key;
 #include "nvn_geometry.h"
 #include "nvn_feedback.h"
 enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved (ported from NXNative e59c910ad)
-@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *geo_raster, *geo_lean_raster; int8_t c_sw, c_iw, c_img; uint8_t stages; uint32_t pm_hint, mk_hint; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *geo_raster, *geo_lean_raster; int8_t c_sw, c_iw, c_img; uint8_t stages; nvn_hm_hint4 pm_hint, mk_hint; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
 @implementation NvProg @end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
 @interface WarmItem : NSObject { @public int kind, record; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end   // record: a prefetched library, written to the prewarm lists when claimed (shader_get's lines)
@@ -14755,7 +14780,7 @@ static id<MTLBuffer> vertex_constants(void) {
     return b;
 }
 static int bind_vbufs(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di) {
-    static struct { uint64_t addr, size, gpu, gen; } cache[16];
+    static struct { uint64_t lo, hi, end, delta, gen; int reach; } cache[16];
     uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
     unsigned used = vs_streams(rf); int bad = -1;
     // Only the streams the vertex shader's inputs read are bound: the pipeline's vertex descriptor names no other (pso_desc takes the same inputs), and a game leaves the streams
@@ -14764,16 +14789,18 @@ static int bind_vbufs(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const
     // slots keep what they held, which no pipeline of this draw reads
     unsigned want = rf ? used : 0xffffu;
     g_vbuf_prefix_mask = 0;
-    for (int s = 0; s < 16; s++) {
+    for (unsigned m = want; m; m &= m - 1) {
+        int s = __builtin_ctz(m);
         uint64_t addr = S.vbuf[s].address, gpu;
-        if (!addr || !(want >> s & 1)) continue;
-        if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { cache[s].addr = 0; enc_r_vbuf(en, VB_SLOT(s), c); continue; } }   // not cached: the copy is per submission
+        if (!addr) continue;
+        if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { cache[s].gen = 0; enc_r_vbuf(en, VB_SLOT(s), c); continue; } }   // not cached: the copy is per submission
         uint64_t size = S.vbuf[s].size ? S.vbuf[s].size : 1;
-        if (g_vbuf_cache && cache[s].addr == addr && cache[s].size == size && cache[s].gen == gen) { gpu = cache[s].gpu; g_vbuf_reuse++; }
-        else {
+        if (g_vbuf_cache && cache[s].gen == gen && addr >= cache[s].lo && addr < cache[s].hi && (size > 1 ? (addr <= cache[s].end && size <= cache[s].end - addr) : cache[s].reach != REACH_SHORT)) {
+            gpu = addr + cache[s].delta; g_vbuf_reuse++;
+        } else {
             void *mb; uint64_t mo; g_vbuf_resolve++;
             if (!mtl_gpu_addr(addr, size, &mb, &mo, &gpu)) {
-                cache[s].addr = 0;
+                cache[s].gen = 0;
                 uint64_t bytes = !(addr & 3) && (used >> s & 1) ? vbuf_draw_bytes(s, rf, dw, di) : 0;
                 if (bytes && bytes < size && mtl_gpu_addr(addr, bytes, &mb, &mo, &gpu)) {
                     g_vbuf_prefix_mask |= 1u << s; g_vbuf_prefix_bytes[s] = bytes;
@@ -14784,7 +14811,12 @@ static int bind_vbufs(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const
                 if (bad < 0 && used >> s & 1) bad = s;   // a stale stream no input reads is no matter
                 continue;
             }
-            cache[s].addr = addr; cache[s].size = size; cache[s].gpu = gpu; cache[s].gen = gen;
+            const pc_ent *c = g_pc_last > 0 && !t_tex_upload_lookup ? &t_pc.last : NULL;
+            if (c && t_pc.gen == gen && addr >= c->lo && addr < c->hi && pc_holds(c, addr, size) && c->gpu + (addr - c->base) == gpu) {
+                cache[s].lo = c->lo; cache[s].hi = c->hi; cache[s].end = c->end; cache[s].delta = c->gpu - c->base; cache[s].reach = c->reach; cache[s].gen = gen;
+            } else {
+                cache[s].lo = addr; cache[s].hi = addr + 1; cache[s].end = addr + size; cache[s].delta = gpu - addr; cache[s].reach = size > 1 ? REACH_SHORT : REACH_END; cache[s].gen = gen;
+            }
         }
         enc_r_vbuf(en, VB_SLOT(s), gpu);
     }
@@ -18806,9 +18838,9 @@ static __unsafe_unretained id<MTLRenderPipelineState> sm_amp_get(const pso_key *
 // its twin with the marks is made, the twin, while the variant is built in the background (the pending builds, pso_pend_try; at most PM_KICKS kicked a submission) for a later
 // draw to take. nil, k left with the marks, when neither is made: the draw takes the usual path for the twin (archive, stand-in, build), as before; the variant comes at a later draw.
 // A variant that fails to build leaves the twin in its place for good. The draw's merged-pass state (g_pso_lmap, g_pso_fsfn) is in k and in the build's descriptor
-static __unsafe_unretained id<MTLRenderPipelineState> pm_pso(pso_key *k, NvShader *vs, NvShader *fs, uint32_t *hint) {
+static __unsafe_unretained id<MTLRenderPipelineState> pm_pso(pso_key *k, NvShader *vs, NvShader *fs, nvn_hm_hint4 *hint) {
     pso_key k1 = *k; k1.pool_mark_off = 1;
-    __unsafe_unretained id<MTLRenderPipelineState> v = pso_tab_get(&g_pso, &k1, hint);
+    __unsafe_unretained id<MTLRenderPipelineState> v = pso_tab_get(&g_pso, &k1, pso_key_tag(&k1), hint);
     if (v) { *k = k1; return v; }
     __unsafe_unretained id<MTLRenderPipelineState> twin = hm_get_id(&g_pso, k);
     if (!twin) return nil;
@@ -18857,7 +18889,7 @@ static void *pso_get_ptr_(NvProg *pr) {   // borrowed: g_pso (or g_pso_hy) holds
     // DM_PSO_PULL_ALL=1 (diagnostic): every draw that has a pulling pipeline draws with it, never with the pipeline for its layout
     { static int all = -1; if (all < 0) { const char *ev = getenv("DM_PSO_PULL_ALL"); all = ev && !strcmp(ev, "1"); if (all) MLOG("DM_PSO_PULL_ALL=1: every draw with a pulling pipeline draws with it (diagnostic)"); }
       if (all && !g_pso_lmap && !ms_fn && hybrid_on()) { __unsafe_unretained id<MTLRenderPipelineState> h = hybrid_get(&k, vs, fs); if (h) { g_pso_pull = 1; return (__bridge void *)h; } } }
-    __unsafe_unretained id<MTLRenderPipelineState> cached = pso_tab_get(&g_pso, &k, &pr->pm_hint);   // DM_NVN_PSO_MEMO: the program's last slot first
+    __unsafe_unretained id<MTLRenderPipelineState> cached = pso_tab_get(&g_pso, &k, pso_key_tag(&k), &pr->pm_hint);   // DM_NVN_PSO_MEMO: the program's 4-way slot cache first
     PD("J pipeline source=draw pass=%llu key=%016llx cache=%d vs=%s fs=%s depth=%u stencil=%u samples=%u", g_pass.serial,
        (unsigned long long)nvn_hm_hash(&k, sizeof k), cached != nil, vs->key, fs ? fs->key : "-", k.dfmt, k.sfmt, k.samples);
     if (cached) return (__bridge void *)cached;
@@ -20639,7 +20671,9 @@ static tu_dead_stats tu_pass_at(uint32_t idle, int why) { @autoreleasepool {
     if (!g_tu.n) return st;
     uint64_t *sers = NULL; uint32_t nser = 0;
     smu_lock();
-    g_tu_drop = why != 0; st = alias_dead_locked(now, idle, TU_MAX, &sers, &nser); g_tu_drop = 0;
+    // Drop heaps instead of recycling only on a real memory warning (why == 2) or when headroom is genuinely below TU_LOW_HEADROOM (not while comfortably back at 2.1-2.5 GB in the hysteresis band, where rh_cap + DM_NVN_CACHE_VOLATILE already cap footprint)
+    g_tu_drop = (why == 2) || (why != 0 && (!g_tu_hr || g_tu_hr < TU_LOW_HEADROOM));
+    st = alias_dead_locked(now, idle, TU_MAX, &sers, &nser); g_tu_drop = 0;
     pthread_mutex_unlock(&g_smu);
     if (nser) {
         rmu_lock();
@@ -26658,7 +26692,7 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_r(const disp_rng *rg) {
     }
     g_dsp_game_bar = 0;   // a game barrier orders the dispatches before it with the next one only
     if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
-    args_dirty_all_w(AW_DISPATCH);
+    args_dirty_w(5, AW_DISPATCH);   // compute dispatch touches only g_ct (stage 5); SSBO writes invalidate graphics stages via g_sbw_gen
     return e;
 }
 static id<MTL4ComputeCommandEncoder> dispatch_enc(void) { return dispatch_enc_r(NULL); }   // the host's kernels in the copy encoder: the old rule

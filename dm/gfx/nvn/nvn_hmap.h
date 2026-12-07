@@ -43,6 +43,37 @@ static inline void *nvn_hm_get_hint(const nvn_hmap *m, const void *k, uint32_t *
         if (!memcmp(m->keys + (size_t)i * m->klen, k, m->klen)) { *hint = i + 1; return m->vals[i]; }
     }
 }
+// 4-way MRU slot cache for long keys (e.g. 424-byte pso_key where a shader alternates across 2-4 targets, blend states, or pool_mark_off):
+// checks a 32-bit caller tag before touching the key's cache lines, promotes hits to way 0, and always validates via full memcmp.
+typedef struct { uint32_t slot[4], tag[4]; } nvn_hm_hint4;
+static inline void *nvn_hm_get_hint4(const nvn_hmap *m, const void *k, uint32_t tag, nvn_hm_hint4 *h, int *hit) {
+    if (hit) *hit = 0;
+    if (!m->n) return NULL;
+    for (int w = 0; w < 4; w++) {
+        uint32_t s = h->slot[w];
+        if (!s) break;
+        if (h->tag[w] != tag) continue;
+        if (s <= m->cap && m->vals[s - 1] && !memcmp(m->keys + (size_t)(s - 1) * m->klen, k, m->klen)) {
+            if (w) {
+                for (int j = w; j > 0; j--) { h->slot[j] = h->slot[j - 1]; h->tag[j] = h->tag[j - 1]; }
+                h->slot[0] = s; h->tag[0] = tag;
+            }
+            if (hit) *hit = 1;
+            return m->vals[s - 1];
+        }
+    }
+    for (uint32_t i = (uint32_t)nvn_hm_hash(k, m->klen) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
+        if (!m->vals[i]) return NULL;
+        if (!memcmp(m->keys + (size_t)i * m->klen, k, m->klen)) {
+            uint32_t s = i + 1;
+            int pos = 3;
+            for (int w = 0; w < 4; w++) if (!h->slot[w] || h->slot[w] == s) { pos = w; break; }
+            for (int j = pos; j > 0; j--) { h->slot[j] = h->slot[j - 1]; h->tag[j] = h->tag[j - 1]; }
+            h->slot[0] = s; h->tag[0] = tag;
+            return m->vals[i];
+        }
+    }
+}
 static inline void *nvn_hm_put(nvn_hmap *m, const void *k, void *v);
 static inline void nvn_hm_grow(nvn_hmap *m) {
     nvn_hmap o = *m;
