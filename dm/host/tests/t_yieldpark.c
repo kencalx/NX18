@@ -195,7 +195,7 @@ int main(void) {
     atomic_store(&quit, 1); pthread_join(wp, 0);
 
     // Post-park wakeup re-check with 8 µs latency (contended core / 1.5 GHz scan): keeps pk_reg armed, re-parks immediately without re-spinning 50 µs,
-    // and does NOT fire spurious park_progress() bumps
+    // and does NOT fire spurious park_progress() bumps; a second consecutive 8 µs pass on a moving run breaks out instead of trapping a worker in park-after-every-job mode
     park_set("1");
     { other_svc(); uint64_t ctr = 0, p0 = self()->npark, t0 = now_ns();
       while (self()->npark == p0 && now_ns() - t0 < 5000000) yield_pass(&ctr);
@@ -205,8 +205,44 @@ int main(void) {
       yield_pass(&ctr);
       assert(atomic_load(&g_pk_word) == w0);   // no spurious park_progress() bump
       assert(self()->pk_reg == 1 && self()->npark == p1 + 1);   // stayed registered and re-parked immediately
-      other_svc(); assert(!self()->pk_reg); }
-    puts("PASS: post-park re-check under 20 µs stays registered, re-parks immediately, and fires no spurious wake");
+      busy_until(now_ns() + 8000);   // second consecutive 8 µs pass on moved==1: breaks out of tight run
+      yield_pass(&ctr);
+      assert(self()->pk_reg == 0 && self()->ys_parked == 0 && self()->npark == p1 + 1);
+      other_svc(); }
+    puts("PASS: post-park re-check bridges once on moved==1, breaks on sustained 8 µs work");
+
+    // Repeating-signature barrier (!moved) still bridges consecutive 8 µs post-park re-checks
+    { other_svc(); uint64_t p0 = self()->npark, t0 = now_ns();
+      uint64_t r[32] = {0}; r[19] = 0x1111; r[30] = 0x400000;
+      while (self()->npark == p0 && now_ns() - t0 < 5000000) { r[0] = 0; svc_thread(0x0B, r); }
+      assert(self()->npark > p0 && self()->pk_reg == 1 && self()->ys_parked == 1);
+      uint64_t p1 = self()->npark;
+      busy_until(now_ns() + 8000); r[0] = 0; svc_thread(0x0B, r);
+      busy_until(now_ns() + 8000); r[0] = 0; svc_thread(0x0B, r);
+      assert(self()->pk_reg == 1 && self()->npark == p1 + 2);
+      other_svc(); }
+    puts("PASS: repeating barrier (!moved) bridges consecutive post-park 8 µs re-checks");
+
+    // Cooperative pointer-advancing job worker (same lr, distinct heap job ptr + queue cursor) never falsely parks
+    { other_svc(); uint64_t p0 = self()->npark, t0 = now_ns();
+      for (uint64_t step = 0; now_ns() - t0 < 1000000; step++) {
+          uint64_t r[32] = {0}; r[20] = 0x10000000ull + step * 0x140ull; r[25] = step; r[30] = 0x3b58f20ull;
+          svc_thread(0x0B, r);
+      }
+      assert(self()->npark == p0 && self()->pk_reg == 0);
+      other_svc(); }
+    puts("PASS: cooperative pointer-advancing job worker never parks");
+
+    // Repeating period-12 pointer barrier STILL classifies as !moved (YRUN_SIGS=16) and parks
+    { other_svc(); uint64_t p0 = self()->npark, t0 = now_ns();
+      for (uint64_t step = 0; self()->npark == p0 && now_ns() - t0 < 5000000; step++) {
+          uint64_t idx = step % 12;
+          uint64_t r[32] = {0}; r[20] = 0x10000000ull + idx * 0x140ull; r[25] = idx; r[30] = 0x3b58f20ull;
+          svc_thread(0x0B, r);
+      }
+      assert(self()->npark > p0);
+      other_svc(); }
+    puts("PASS: period-12 repeating pointer barrier still parks");
 
     // oversubscribed: twice as many spinning waiters as cores, and the work they wait for
     int ncpu = 8; size_t sz = sizeof ncpu; sysctlbyname("hw.ncpu", &ncpu, &sz, 0, 0); ncpu *= 2; if (ncpu > 64) ncpu = 64;

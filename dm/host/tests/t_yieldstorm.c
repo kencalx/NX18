@@ -189,9 +189,11 @@ int main(void) {
     assert(!strstr(line, "yield storms") && !strstr(line, "tight runs") && strstr(line, "(back-off sleeps 0)"));
     puts("PASS: DM_YIELD_STORM=0 neither counts nor sleeps, and the line is as before");
 
-    // Period-3 and period-4 repeating barrier loops (distinct x19-x28 per yield site): stop reading as "moved on" after the first cycle and reach back-off past 2 ms
+    // Period-3, period-4, and period-12 repeating barrier loops (distinct x19-x28 per yield site): stop reading as "moved on" after the first cycle and reach back-off past 2 ms
     mode("count"); assert(ystorm_mode() == 1);
-    for (int period = 3; period <= 4; period++) {
+    int periods[3] = {3, 4, 12};
+    for (int pi = 0; pi < 3; pi++) {
+        int period = periods[pi];
         other_svc(); a = now_counts(); t0 = test_now_ns();
         for (int step = 0; test_now_ns() - t0 < 3000000; step++) {
             atomic_fetch_add(&clk, 500);
@@ -202,7 +204,20 @@ int main(void) {
         b = now_counts();
         assert(b.moved - a.moved <= (uint64_t)period && b.backoff > a.backoff);
     }
-    puts("PASS: period 3-4 repeating barrier loops stop reading as moved on and reach yield back-off");
+    puts("PASS: period 3, 4, and 12 repeating barrier loops stop reading as moved on and reach yield back-off");
+
+    // Cooperative pointer-advancing job worker causes 0 storms and 0 storm sleeps in sleep mode, while single-counter spin still storms & sleeps
+    mode("sleep"); assert(ystorm_mode() == 2);
+    other_svc(); a = now_counts(); t0 = test_now_ns();
+    for (uint64_t step = 0; test_now_ns() - t0 < 2000000; step++) {
+        atomic_fetch_add(&clk, 500);
+        uint64_t r[32] = {0}; r[20] = 0x10000000ull + step * 0x140ull; r[25] = step; r[30] = 0x3b58f20ull;
+        svc_thread(0x0B, r);
+    }
+    b = now_counts();
+    assert(b.storms == a.storms && b.sleeps == a.sleeps);
+    mode("count"); assert(ystorm_mode() == 1);
+    puts("PASS: cooperative pointer-advancing job worker causes 0 yield storms and 0 storm sleeps");
 
     // A 1.5 GHz cooperative barrier loop (3 fast 0.5 µs yields + 1 slower 3.5 µs queue scan) stays in one continuous tight run (1 storm, no <10 µs fragmentation),
     // while two consecutive slow 5 µs passes still break the tight run
