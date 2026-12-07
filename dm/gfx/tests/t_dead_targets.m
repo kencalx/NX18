@@ -361,10 +361,10 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK(press ? ogone && g_tu_press_n == pn0 + NOLD : !ogone && g_tu_press_n == pn0, press ? "low: the old targets go after 600 ms unused, counted as pressure releases" : "=0: the old targets stay");
         CHECK(shared(tex_get(r.serial)), "a target read 200 ms ago stays, though drawn over since");
         CHECK(!press || (tu_press_wait(1006, 0) == TU_PRESS_IDLE && g_tu_pend.n == NOLD && (g_tu_pend.why & 1)), "the pressure wait is 300 ms at 60 fps, and the release waits for its line");
-        if (press) {   // their heaps are freed with them, not kept waiting for reuse (g_tu_drop)
+        if (press) {   // between 1 GB and 2 GB headroom, released targets park in g_rh (A1b) for reuse; heaps drop below TU_DROP_HEADROOM (1 GB) or at a memory warning
             settle();
-            int freed = 1; for (int k = 0; k < NOLD; k++) freed &= !wo[k];
-            CHECK(freed && !rh_waits(wh) && !resident(wh), "a pressure release frees its target and the target's heap, which does not wait for reuse");
+            int freed = 1; for (int k = 0; k < NOLD; k++) { NvRecycledHeap *rh = wo[k] ? objc_getAssociatedObject(wo[k], &g_rh_owner_key) : nil; freed &= (!wo[k] || (rh && !rh->heap)); }
+            CHECK(freed && rh_waits(wh) && resident(wh), "low headroom (1,900 MB, above 1 GB drop threshold): target released, heap kept waiting for reuse");
         }
         due(1008, 6);
         CHECK(shared(tex_get(r.serial)) != press, press ? "unused 400 ms, the target read before goes" : "=0: it stays");
@@ -500,9 +500,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         rec_drain(); [g_q4 waitForEvent:gate value:1];   // nothing committed from here runs until the gate opens
         uint64_t held = mtl_sub_commit(); mtl_sub_begin();
         uint64_t fn1 = g_tu_fam_n;
-        headroom(1900); due(1246, 6);
+        headroom(900); due(1246, 6);
         @autoreleasepool {
-            CHECK(shared(w64) == !press && shared(w48) == !press && shared(ws) == !press, press ? "low: F goes whole and S goes, unused 500 ms" : "=0: they stay");
+            CHECK(shared(w64) == !press && shared(w48) == !press && shared(ws) == !press, press ? "low (< 1 GB): F goes whole and S goes, unused 500 ms" : "=0: they stay");
             CHECK(g_tu_fam_n == fn1 + press, "F counted as a whole family");
             for (int k = 0; k < 3; k++) { defer_drain(); res_commit(); }
             CHECK(held > atomic_load(&g_done), "the submission before the release is still held");

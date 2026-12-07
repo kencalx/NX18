@@ -35,6 +35,7 @@ static id live(uint64_t k) { pthread_mutex_lock(&g_smu); id o = hm_get_id(&g_by_
 static id ghost(uint64_t k) { pthread_mutex_lock(&g_smu); id o = hm_get_id(&g_ghost, &k); pthread_mutex_unlock(&g_smu); return o; }
 static int holds(id o) { pthread_mutex_lock(&g_smu); int r = entry_holds((__bridge void *)o); pthread_mutex_unlock(&g_smu); return r; }
 static int shared(id o) { pthread_mutex_lock(&g_smu); int r = o && g_alias_set && CFSetContainsValue(g_alias_set, (__bridge const void *)o); pthread_mutex_unlock(&g_smu); return r; }
+static int rh_parked(id o) { NvRecycledHeap *rh = o ? objc_getAssociatedObject(o, &g_rh_owner_key) : nil; return rh && !rh->heap; }
 static uint64_t pool_entries(void) { pthread_mutex_lock(&g_smu); uint64_t n = g_alias_pool_entries; pthread_mutex_unlock(&g_smu); return n; }
 static uint64_t gen(void) { return atomic_load(&g_ser_gen); }
 static int noted_since(uint64_t serial, uint64_t g0) {   // the serial table's note log holds a note for serial after generation g0 (ser_note)
@@ -167,10 +168,10 @@ int main(void) { @autoreleasepool {
             CHECK(tex_mtl(&p) == wp && wp, "a pin still holds its texture, and a look finds it there");
         }
         settle();
-        CHECK(!wa && !wf && !wv, "once the submission in flight completes, P's textures are freed though their objects live on");
+        CHECK((!wa || rh_parked(wa)) && (!wf || rh_parked(wf)) && !wv, "once the submission in flight completes, P's textures are freed or parked resident in g_rh though their objects live on");
         CHECK(wp, "the pinned one stays");
         mtl_tex_unpin(p.serial); settle();
-        CHECK(!wp, "unpinned, it goes too");
+        CHECK(!wp || rh_parked(wp), "unpinned, it goes too");
         uint64_t e1 = pool_entries();
         mtl_tex_release(&a); mtl_tex_release(&p); mtl_tex_release(&x); mtl_tex_release(&y);
         CHECK(!live(a.serial) && !live(p.serial) && pool_entries() == e1, "the objects' own Finalize, later, finds nothing to end");
@@ -241,7 +242,7 @@ int main(void) { @autoreleasepool {
         pool_finalize(&T);
         CHECK(!shared(wun) && !live(un.serial) && pool_entries() == e0 + 1, "the pool's Finalize ends the target over it, and only that one: the released one has no entry left to end");
         settle();
-        CHECK(!wu && !wun, "both are freed");
+        CHECK(!wu && (!wun || rh_parked(wun)), "pressure target freed; other freed or parked resident in g_rh");
         CHECK(!rh_waits(wuh) && (!wuh || !resident(wuh)), "the released target's heap is freed, not also kept for reuse");
         CHECK(wunh && rh_waits(wunh) && waiting() == w0 + 1, "the other's heap waits for the next target, once");
         mtl_tex_release(&u); mtl_tex_release(&un);
@@ -278,7 +279,7 @@ int main(void) { @autoreleasepool {
         @autoreleasepool { CHECK(!by_id(700) && g_treg[700].gone, "after the Finalize the ID is gone and reads as an empty slot"); }
         CHECK(!live(s.serial) && alias_pool_n(&V) == 0 && ended(s.serial), "no entry is left: none under the serial, none under the dead pool's key");
         settle();
-        CHECK(!w1 && !w2, "the texture is freed once the submission in flight completes, its object still live");
+        CHECK((!w1 || rh_parked(w1)) && (!w2 || rh_parked(w2)), "the texture is freed or parked resident in g_rh once the submission in flight completes, its object still live");
         mtl_reg_tex(700, NULL, NULL); mtl_tex_release(&s);
         CHECK(!ended(s.serial), "the object's own Finalize ends the mark");
         step("a walk during the Finalize");
@@ -315,7 +316,7 @@ int main(void) { @autoreleasepool {
         CHECK(w4 && !rh_waits(wh4), "what it made is retired: kept until the submission in flight completes, its heap not handed out for reuse before that");
         W.magic = 0;
         settle();
-        CHECK(!w3 && !w4, "both are freed once the submission in flight completes, the object still live");
+        CHECK((!w3 || rh_parked(w3)) && (!w4 || rh_parked(w4)), "both are freed or parked resident in g_rh once the submission in flight completes, the object still live");
         // The same serial initialized again, on a new pool: the mark goes, and its texture is kept again
         pool_t W2 = W; W2.magic = MAGIC('P','O','O','L');
         target(&u, &W2, 97041, 0, NVN_FORMAT_RGBA16F, 64);
@@ -385,7 +386,7 @@ int main(void) { @autoreleasepool {
             CHECK(g_rc_w && !rh_waits(g_rc_wh), l);
             settle();
             snprintf(l, sizeof l, "%s: then freed, out of the residency set", cs[c].what);
-            CHECK(!g_rc_w, l);
+            CHECK(!g_rc_w || (!c && rh_parked(g_rc_w)), l);
             if (cs[c].obj == 2) mtl_tex_release(&g);
         }
         // A buffer texture (a view on the pool's buffer, resident by itself): refused and retired as well

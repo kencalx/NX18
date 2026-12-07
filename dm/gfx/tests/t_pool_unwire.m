@@ -322,16 +322,17 @@ int main(int argc, char **argv) { @autoreleasepool {
       atomic_store(&g_up_slot_back[0], 4);
       CHECK("all back: W 5", up_back_floor() == 5);
       g_up_nslots = ns; g_up_seq = seq; for (unsigned j = 0; j < UP_SLOTS_MAX; j++) atomic_store(&g_up_slot_back[j], back[j]); }
-    { const size_t RN = 224u << 20; uint8_t *rmem = anon_mem(RN);   // under BIG_MIN (256 MB since upstream 3dd1f7a65): one buffer of the whole pool; the third upload ends at 208 MB
+    { const size_t RN = 112u << 20; uint8_t *rmem = anon_mem(RN);   // under BIG_MIN (128 MB): one buffer of the whole pool; 5 x 32 MB = 160 MB staging flushes partway through
       pool_t rpool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = rmem, .size = RN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
       mtl_pool_add(rmem, RN); nvn_dirty_add_range(rmem, RN);
-      upl u[3]; for (int i = 0; i < 3; i++) make(&u[i], rmem, &rpool, (size_t)(72 * i) << 20, 4096, 4096, 300 + i);
-      g_up_src_refuse = 1; unsigned s0 = g_up_seq; id<MTLTexture> t[3];
-      mtl_sub_begin(); for (int i = 0; i < 3; i++) t[i] = tex_mtl(&u[i].t); unsigned s1 = g_up_seq;
+      upl u[5]; for (int i = 0; i < 3; i++) make(&u[i], rmem, &rpool, (size_t)(32 * i) << 20, 4096, 2048, 300 + i);
+      for (int i = 3; i < 5; i++) { u[i] = u[i - 3]; u[i].t.serial = 300 + i; u[i].t.d.format = NVN_FORMAT_RGBA8_SRGB; u[i].ref = malloc(u[i].bytes); memcpy(u[i].ref, u[i - 3].ref, u[i].bytes); mtl_tex_init(&u[i].t); }
+      g_up_src_refuse = 1; unsigned s0 = g_up_seq; id<MTLTexture> t[5];
+      mtl_sub_begin(); for (int i = 0; i < 5; i++) t[i] = tex_mtl(&u[i].t); unsigned s1 = g_up_seq;
       CHECK("the staging flushed the batch partway through a texture", s1 >= s0 + 2);
       CHECK("the pool is noted with the batch that read it after the flush", pent(rmem).up_seq == s1);
       CHECK("the submission completes", mtl_wait(mtl_sub_commit(), 30 * SEC)); g_up_src_refuse = 0; mtl_drain(); settle();
-      for (int i = 0; i < 3; i++) { CHECK("every texel matches", t[i] && same_texels(t[i], &u[i])); mtl_tex_release(&u[i].t); free(u[i].ref); }
+      for (int i = 0; i < 5; i++) { CHECK("every texel matches", t[i] && same_texels(t[i], &u[i])); mtl_tex_release(&u[i].t); free(u[i].ref); }
       tick(4 * SEC); sub_empty(); CHECK("once its batches are back it leaves", !pent(rmem).res);
       mtl_drain(); nvn_dirty_remove_range(rmem); mtl_pool_del(rmem); mtl_drain(); munmap(rmem, RN); }
 
@@ -353,7 +354,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       mtl_drain(); nvn_dirty_remove_range(xmem); mtl_pool_del(xmem); mtl_pool_del(ymem); mtl_drain(); munmap(xmem, XN); munmap(ymem, 1u << 20); }
 
     // ---------- 11: the wiring falls; clean pages can be dropped; a later upload pages in only its texture ----------
-    { const size_t WN = 192u << 20; uint8_t *wmem = file_mem(WN);   // under BIG_MIN (256 MB): one buffer of the whole pool
+    { const size_t WN = 96u << 20; uint8_t *wmem = file_mem(WN);   // under BIG_MIN (128 MB): one buffer of the whole pool
       for (size_t i = 0; i < WN; i += 4096) wmem[i] = (uint8_t)(i >> 12);
       pool_t wpool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = wmem, .size = WN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
       mtl_pool_add(wmem, WN); nvn_dirty_add_range(wmem, WN);
@@ -373,7 +374,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       printf("page-ins: resident share after an invalidate: in the set %.2f, out of it %.2f (after %d ms); system wired %.1f -> %.1f MB (other processes move it too)\n", r0, r1, ms, sys0 / 1048576.0, sys1 / 1048576.0);
       CHECK("in the set the pool's pages are pinned (an invalidate keeps them)", r0 > 0.9);
       CHECK("out of it they are not: the wiring fell, the kernel can drop the clean pages", r1 < 0.05);
-      upl v; make(&v, wmem, &wpool, 128u << 20, 512, 512, 901); msync(wmem, WN, MS_SYNC); msync(wmem, WN, MS_INVALIDATE);
+      upl v; make(&v, wmem, &wpool, 64u << 20, 512, 512, 901); msync(wmem, WN, MS_SYNC); msync(wmem, WN, MS_INVALIDATE);
       uint64_t p0 = rusage_pageins(NULL); id<MTLTexture> t2 = upload_sub(&v); uint64_t p1 = rusage_pageins(NULL);
       printf("page-ins: an upload of a 1 MB texture after the unwire: %llu page-ins; resident share of the pool %.3f\n", (unsigned long long)(p1 - p0), resident_share(wmem, WN));
       CHECK("its texels match", t && t2 && same_texels(t2, &v));

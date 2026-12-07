@@ -162,6 +162,33 @@ int main(void) { @autoreleasepool {
     tex_t m1; make_in(&m1, &lp, 99810, NVN_FORMAT_RGBA16F, 1920, 1080, C); id<MTLTexture> tm1 = made(&m1);
     CHECK(tm1 && tm1.compressionType == MTLTextureCompressionTypeLossless && atomic_load(&g_lossy_n[LOSSY_GPU]) >= 1, "a GPU without lossy compression: the qualifying target lossless, counted as GPU");
 
+    // Wave 4A: DRS resolution family (image_texture) lossy compression + mid-run preset toggle consistency
+    atomic_store(&g_lossy_gpu, -1);
+    if (lossy_gpu()) {
+        set_mode("1");
+        uint8_t dummy_mem[64] = {0};
+        pool_t fp = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = CNA, .mem = dummy_mem, .size = 64ull << 20};
+        tex_t f1600 = {0}, f1280 = {0}, f960 = {0}, ref1600;
+        f1600.magic = f1280.magic = f960.magic = MAGIC('T', 'E', 'X', 0);
+        f1600.serial = 99820; f1280.serial = 99821; f960.serial = 99822;
+        f1600.pool = f1280.pool = f960.pool = &fp; f1600.off = f1280.off = f960.off = 0;
+        f1600.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F, .width = 1600, .height = 900, .depth = 1, .levels = 1, .samples = 1, .flags = C};
+        f1280.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F, .width = 1280, .height = 720, .depth = 1, .levels = 1, .samples = 1, .flags = C};
+        f960.d  = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F, .width = 960,  .height = 540, .depth = 1, .levels = 1, .samples = 1, .flags = C};
+        mtl_tex_init(&f1600); mtl_tex_init(&f1280); mtl_tex_init(&f960);
+        id<MTLTexture> tf1600 = made(&f1600), tf1280 = made(&f1280);
+        CHECK(tf1600 && tf1280 && tf1600.heap && tf1600.heap == tf1280.heap, "DRS family: 1600x900 and 1280x720 share one placement heap");
+        CHECK(tf1600 && tf1600.compressionType == MTLTextureCompressionTypeLossy && tf1280 && tf1280.compressionType == MTLTextureCompressionTypeLossy, "DRS family: both members are lossy");
+        // Compare against a lossless standalone 1600x900 RGBA16F target
+        set_mode("0");
+        make_in(&ref1600, &lp, 99823, NVN_FORMAT_RGBA16F, 1600, 900, C); id<MTLTexture> tref1600 = made(&ref1600);
+        CHECK(tf1600 && tref1600 && tf1600.heap.size * 10 <= tref1600.allocatedSize * 6 + (4u << 20), "DRS lossy family heap uses <= 60% of lossless memory (+slack)");
+        // Mid-run DM_NVN_LOSSY=0 toggle: a new member joining the existing lossy family inherits owner->lossy cleanly
+        id<MTLTexture> tf960 = made(&f960);
+        CHECK(tf960 && tf960.heap == tf1600.heap && tf960.compressionType == MTLTextureCompressionTypeLossy, "DRS family: new member after DM_NVN_LOSSY=0 inherits existing heap's lossy state");
+        set_mode(NULL);
+    }
+
     printf("t_lossy: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }}
