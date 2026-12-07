@@ -3,7 +3,7 @@
 //   eligible: the host texture is the game's level K down; a sample whose derivatives ask for the game's level L reads level max(L, K); a texture ID's view of levels [b, b + n)
 //             reads the game's level max(b, K) first; a sampler's top-level clamp counts from the host's first level (documented); a 2D array keeps its layers; a CPU write
 //             re-uploads it still dropped, with the new content
-//   excluded: uncompressed, below DM_NVN_MIP_DROP_MIN, a chain that stops early, a cube, a rectangle, an IMAGE texture, a thin strip, one a host use resolved first
+//   excluded: uncompressed, below DM_NVN_MIP_DROP_MIN, a chain that stops early, a cube, a rectangle, a DISPLAY texture, a thin strip, one a host use resolved first (IMAGE on BC is dropped)
 //   made whole: a texture-to-buffer copy of a dropped texture reads the game's level 0 byte for byte, the texture stays whole after a later CPU write, the texture ID sees it
 // Run with DM_NVN_MIP_DROP=2, 1 and 0 (check_t_mip_drop): every expectation follows the K the host read
 // Also the long-frame line's split of the replay's time (nvn_lft.h), which these uploads drive: a texture made whole, an upload deswizzled on the CPU, the replay's lock waits
@@ -161,7 +161,7 @@ int main(void) { @autoreleasepool {
     CHECK(make_tex(&ex[n_ex++], NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 2, 0), "BC1 1024x1024 with 2 levels");
     CHECK(make_tex(&ex[n_ex++], NVN_TEXTURE_TARGET_CUBEMAP, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 11, 0), "BC1 cube 1024");
     CHECK(make_tex(&ex[n_ex++], NVN_TEXTURE_TARGET_RECTANGLE, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 1, 0), "BC1 rectangle");
-    CHECK(make_tex(&ex[n_ex++], NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 11, NVN_TEXTURE_FLAGS_IMAGE), "BC1 with IMAGE");
+    CHECK(make_tex(&ex[n_ex++], NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 11, NVN_TEXTURE_FLAGS_DISPLAY), "BC1 with DISPLAY");
     CHECK(make_tex(&ex[n_ex++], NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 16, 1, 11, 0), "BC1 1024x16 strip (its smaller side under 16 << K)");
     for (int i = 0; i < n_ex; i++) {
         id<MTLTexture> t = by_id(410 + i, &ex[i], NULL); while (t.parentTexture) t = t.parentTexture;
@@ -174,13 +174,13 @@ int main(void) { @autoreleasepool {
     CHECK(th && th.width == 1024 && th.mipmapLevelCount == 11, "a host use's first upload makes every level");
     id<MTLTexture> thid = by_id(420, &h, NULL);
     CHECK(thid == th, "a later texture ID lookup keeps it whole");
-    {   // the tally: RGBA8 not block-compressed, 512 below the floor, 2 levels not a whole chain, the cube and the rectangle not 2D, IMAGE a flag, the strip too thin, the host use first
+    {   // the tally: RGBA8 not block-compressed, 512 below the floor, 2 levels not a whole chain, the cube and the rectangle not 2D, DISPLAY a flag, the strip too thin, the host use first
         static const int want[MDR_N] = {[MDR_FORMAT] = 1, [MDR_FLOOR] = 1, [MDR_CHAIN] = 1, [MDR_TARGET] = 2, [MDR_FLAGS] = 1, [MDR_SHAPE] = 1, [MDR_OUTSIDE] = 1};
         int ok_r = 1; for (int r = 0; r < MDR_N; r++) ok_r &= atomic_load(&g_mdr_n[r]) - why0[r] == (uint64_t)(K ? want[r] : 0);
         CHECK(ok_r, K ? "each upload that kept every level is counted by its reason" : "with the switch off nothing is counted");
         CHECK(!K || atomic_load(&g_mdr_bytes[MDR_FLOOR]) >= md_bytes((tex_t *)&ex[1], K), "with the bytes of its top levels");
         char why[1024]; md_tally_text(why, sizeof why); printf("mip drop tally:%s\n", why);
-        CHECK(K ? strstr(why, ", below the size floor 1 (") && strstr(why, ", mask 0x4)") && strstr(why, "; uploads that kept every level in all, by reason (the MB of their top levels): not block-compressed ") == why : !why[0], "the line's tally names them and the disallowed flag mask");
+        CHECK(K ? strstr(why, ", below the size floor 1 (") && strstr(why, ", mask 0x1)") && strstr(why, ", 2-level 1)") && strstr(why, "; uploads that kept every level in all, by reason (the MB of their top levels): not block-compressed ") == why : !why[0], "the line's tally names them, the disallowed flag mask and the 2-level split");
     }
 
     // Made whole: a texture-to-buffer copy of the dropped texture reads the game's level 0 (and level 1) byte for byte
@@ -257,21 +257,23 @@ int main(void) { @autoreleasepool {
         int cf_on = md_cflag_on(), p_on = md_partial_on();
         printf("DM_NVN_MIP_DROP_COMPRESSIBLE=%d DM_NVN_MIP_DROP_PARTIAL=%d\n", cf_on, p_on);
         uint64_t c0 = atomic_load(&g_mdr_n[MDR_CFLAG]), s0 = atomic_load(&g_mdr_n[MDR_SHORT]), e1 = atomic_load(&g_md_ext_n[1]), e2 = atomic_load(&g_md_ext_n[2]), live0 = atomic_load(&g_md_live_n);
-        static NVNtexture cf, sh, cfi;
+        static NVNtexture cf, sh, img, cfd;
         CHECK(make_tex(&cf, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 11, NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT), "BC1 1024x1024 COMPRESSIBLE | MINIMAL_LAYOUT");
         CHECK(make_tex(&sh, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 6, 0), "BC1 1024x1024 with 6 levels (down to 32 texels)");
-        CHECK(make_tex(&cfi, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 11, NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE), "BC1 1024x1024 COMPRESSIBLE | IMAGE");
+        CHECK(make_tex(&img, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 11, NVN_TEXTURE_FLAGS_IMAGE), "BC1 1024x1024 IMAGE (nn::gfx BNTX default)");
+        CHECK(make_tex(&cfd, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT1, 1024, 1024, 1, 11, NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY), "BC1 1024x1024 COMPRESSIBLE | DISPLAY");
         uint64_t f0 = atomic_load(&g_mdr_n[MDR_FLAGS]);
-        id<MTLTexture> tcf = by_id(440, &cf, NULL), tsh = by_id(441, &sh, NULL), tcfi = by_id(442, &cfi, NULL); settle();
+        id<MTLTexture> tcf = by_id(440, &cf, NULL), tsh = by_id(441, &sh, NULL), timg = by_id(442, &img, NULL), tcfd = by_id(443, &cfd, NULL); settle();
         unsigned kc = cf_on ? K : 0, ks = p_on ? K : 0;
         CHECK(tcf && dropped(tcf, &cf, kc), cf_on ? "COMPRESSIBLE: made without its top K levels" : "COMPRESSIBLE with its switch off: made whole");
         CHECK(tsh && dropped(tsh, &sh, ks), p_on ? "a chain that stops early: made without its top K levels" : "a chain that stops early with its switch off: made whole");
-        CHECK(tcfi && dropped(tcfi, &cfi, 0) && atomic_load(&g_mdr_n[MDR_FLAGS]) - f0 == (K ? 1 : 0), "COMPRESSIBLE with another flag (IMAGE) stays whole, counted under flags or samples");
+        CHECK(timg && dropped(timg, &img, K) && reads_level(timg, s_all, 1024, 0, 0, K, 0), "BC1 with IMAGE is dropped (block-compressed formats cannot be shader-written)");
+        CHECK(tcfd && dropped(tcfd, &cfd, 0) && atomic_load(&g_mdr_n[MDR_FLAGS]) - f0 == (K ? 1 : 0), "COMPRESSIBLE with a disallowed flag (DISPLAY) stays whole, counted under flags or samples");
         int ok_c = 1; for (unsigned L = 0; L < 11; L++) ok_c &= reads_level(tcf, s_all, 1024, L, 0, MAX(L, kc), 0);
         int ok_s = 1; for (unsigned L = 0; L < 6; L++) ok_s &= reads_level(tsh, s_all, 1024, L, 0, MAX(L, ks), 0);
         CHECK(ok_c && ok_s, "each reads the game's level max(L, K) by its derivatives (L where it is whole), the short chain's last level its own");
         CHECK(atomic_load(&g_mdr_n[MDR_CFLAG]) - c0 == (K && !cf_on) && atomic_load(&g_mdr_n[MDR_SHORT]) - s0 == (K && !p_on), "with a switch off its texture is counted by its own reason");
-        CHECK(atomic_load(&g_md_ext_n[1]) - e1 == (kc ? 1 : 0) && atomic_load(&g_md_ext_n[2]) - e2 == (ks ? 1 : 0) && atomic_load(&g_md_live_n) - live0 == (kc ? 1u : 0u) + (ks ? 1u : 0u),
+        CHECK(atomic_load(&g_md_ext_n[1]) - e1 == (kc ? 1 : 0) && atomic_load(&g_md_ext_n[2]) - e2 == (ks ? 1 : 0) && atomic_load(&g_md_live_n) - live0 == (K ? 1u : 0u) + (kc ? 1u : 0u) + (ks ? 1u : 0u),
               "each one dropped is counted live under its switch");
         CHECK(atomic_load(&g_md_ext_bytes[1]) == (kc ? md_bytes((tex_t *)&cf, K) : 0) && atomic_load(&g_md_ext_bytes[2]) == (ks ? md_bytes((tex_t *)&sh, K) : 0), "with the bytes of its top levels");
         char ext[256]; md_ext_text(ext, sizeof ext); printf("mip drop switches:%s\n", ext);

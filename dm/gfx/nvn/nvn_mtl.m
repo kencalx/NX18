@@ -6435,7 +6435,7 @@ static void pkg_share_put_locked(const tex_t *t, uint64_t fs, NvPkgRef *r) { ali
 // compressed textures); NX 18's release-2 notes listed it as R1. A shader's sample with derivatives picks the same level of the game's texture it would have (the host texture's level
 // l is the game's level l + K, and its size is the game's halved K times, so the computed level falls by K too), down to the first level kept: the image loses only the finest detail.
 // Eligible (md_pick): an upload the replay asks for while sampling through a texture ID (tex_by_id, t_md_sample), of a 2D texture or 2D array in a BC or ASTC format, no flag but
-// MINIMAL_LAYOUT (no render target, image, display, linear or sparse texture), its larger side at least DM_NVN_MIP_DROP_MIN texels (1024) and its smaller side at least 16 << K,
+// MINIMAL_LAYOUT and IMAGE (block-compressed formats cannot be shader-written, and nn::gfx sets IMAGE unconditionally; no render target, display, linear or sparse texture), its larger side at least DM_NVN_MIP_DROP_MIN texels (1024) and its smaller side at least 16 << K,
 // both sides even K times over (so the host's level 0 is the game's level K exactly) and keeping a whole block where the game's size has whole blocks, with every level down to 4
 // texels or fewer and no more than its size holds, in a pool that is not sparse, never drawn into (no render-target or image use carried over). Every other host use of the texture
 // (a copy from or into it, a readback, a clear, an attachment, an image binding, a capture: every tex_mtl outside tex_by_id) names levels by the game's numbers: the texture is made
@@ -6503,13 +6503,16 @@ static unsigned md_ext_of(const tex_t *t) {
     return n && (big >> (n - 1)) > 4 ? 2 : 0;
 }
 static _Atomic uint64_t g_mdr_n[MDR_N], g_mdr_bytes[MDR_N];   // uploads that kept every level, by reason, and the bytes of their top K levels (what leaving them out would have saved)
-static _Atomic uint32_t g_mdr_flags_mask; static _Atomic uint64_t g_mdr_samples_n;   // which disallowed flag bits (past MINIMAL_LAYOUT and COMPRESSIBLE) and multisampled uploads hit MDR_FLAGS
+static _Atomic uint32_t g_mdr_flags_mask; static _Atomic uint64_t g_mdr_samples_n;   // which disallowed flag bits (past MINIMAL_LAYOUT, IMAGE and COMPRESSIBLE) and multisampled uploads hit MDR_FLAGS
+static _Atomic uint64_t g_mdr_chain_1, g_mdr_chain_2;   // 1-level vs 2-level uploads counted under MDR_CHAIN
 // The reason t itself cannot be made without its top k levels (MDR_*), or -1: every reason md_pick checks of the texture, the floor last
 static int md_shape_why(const tex_t *t, unsigned k) {
     if (!fmt_compressed(t->d.format)) return MDR_FORMAT;
     if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_ARRAY) return MDR_TARGET;
     if (t->pool && nvn_sparse_pool(t->pool)) return MDR_SPARSE;   // before MDR_FLAGS so a sparse-pool texture carrying NVN_TEXTURE_FLAGS_SPARSE is counted as sparse, not flags
-    uint32_t extra = t->d.flags & ~(uint32_t)NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT;
+    // IMAGE only matters for uncompressed textures (tex_storage_ok, tidle_src_why, tex_storage_dst): shaders cannot image-write BC/ASTC,
+    // and nn::gfx::detail::TextureImpl::SetupBuilder sets IMAGE (0x4) unconditionally on every BNTX texture
+    uint32_t extra = t->d.flags & ~(uint32_t)(NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | NVN_TEXTURE_FLAGS_IMAGE);
     if (t->d.samples > 1 || (extra & ~(uint32_t)NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return MDR_FLAGS;
     if (extra && !md_cflag_on()) return MDR_CFLAG;
     uint32_t w = t->d.width, h = t->d.height, n = t->d.levels, big = MAX(w, h);
@@ -6535,9 +6538,12 @@ static void md_tally(const tex_t *t, int why) {
     if (why < 0 || why >= MDR_N) return;
     atomic_fetch_add_explicit(&g_mdr_n[why], 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_mdr_bytes[why], md_bytes(t, (unsigned)md_k()), memory_order_relaxed);
     if (why == MDR_FLAGS) {
-        uint32_t bad = t->d.flags & ~(uint32_t)(NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        uint32_t bad = t->d.flags & ~(uint32_t)(NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
         if (bad) atomic_fetch_or_explicit(&g_mdr_flags_mask, bad, memory_order_relaxed);
         if (t->d.samples > 1) atomic_fetch_add_explicit(&g_mdr_samples_n, 1, memory_order_relaxed);
+    } else if (why == MDR_CHAIN) {
+        if (t->d.levels == 1) atomic_fetch_add_explicit(&g_mdr_chain_1, 1, memory_order_relaxed);
+        else if (t->d.levels == 2) atomic_fetch_add_explicit(&g_mdr_chain_2, 1, memory_order_relaxed);
     }
 }
 // The tally's text for the mip drop line: "; uploads that kept every level in all, by reason (the MB of their top levels): R N (M MB), …", the reasons with any, in MDR_* order
@@ -6551,6 +6557,13 @@ static void md_tally_text(char *out, size_t n) {
                           atomic_load_explicit(&g_mdr_bytes[r], memory_order_relaxed) / 1048576.0);
             if (fm && o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ", mask %#x", fm);
             if (sn && o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ", samples>1 %llu", (unsigned long long)sn);
+            if (o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ")");
+        } else if (r == MDR_CHAIN) {
+            uint64_t c1 = atomic_load_explicit(&g_mdr_chain_1, memory_order_relaxed), c2 = atomic_load_explicit(&g_mdr_chain_2, memory_order_relaxed);
+            o += snprintf(out + o, n - (size_t)o, "%s %s %llu (%.1f MB", any ? "," : "", mdr_name[r], (unsigned long long)c,
+                          atomic_load_explicit(&g_mdr_bytes[r], memory_order_relaxed) / 1048576.0);
+            if (c1 && o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ", 1-level %llu", (unsigned long long)c1);
+            if (c2 && o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ", 2-level %llu", (unsigned long long)c2);
             if (o > 0 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, ")");
         } else {
             o += snprintf(out + o, n - (size_t)o, "%s %s %llu (%.1f MB)", any ? "," : "", mdr_name[r], (unsigned long long)c,
