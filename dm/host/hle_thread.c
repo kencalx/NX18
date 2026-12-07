@@ -89,9 +89,11 @@ typedef struct thr {
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
     uint64_t nsleep, nsleep_seen;             // Timed SleepThread calls (over 20.1 µs; shorter ones are yields, case 0x0B), and their count at the last power report (dm_wake_stats)
-    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the step signature at the last two steps (a run lasts while no other SVC comes between two steps and the signature matches one of the last two); when the last yield or short timed-out wait returned (poll_wait_begin)
+    enum { YRUN_SIGS = 8 };
+    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, yrun_ysigs[YRUN_SIGS], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, the step signature at the last two steps (shared with poll_wait_end), and a small ring of up to YRUN_SIGS consecutive yield signatures (for period 3..8 cooperative barriers); when the last yield or short timed-out wait returned (poll_wait_begin)
+    uint8_t yrun_ysign, yrun_ysigi;
     uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
-    uint64_t ys_svc, ys_t0, ys_ret, ys_d, ys_n; int ys_in;   // Current tight run of yields (ystorm_note): nsvc of the last yield, when the run began, when its last yield returned, that yield's host time when it did not sleep, the yields in the run; past the storm start
+    uint64_t ys_svc, ys_t0, ys_ret, ys_d, ys_n; int ys_in; uint8_t ys_parked, ys_bridged;   // Current tight run of yields (ystorm_note): nsvc of the last yield, when the run began, when its last yield returned, that yield's host time when it did not sleep, the yields in the run; past the storm start; whether the last yield parked (post-park re-check grace) or bridged a brief scan/preemption gap
     uint64_t tight_ns, tight_ns_seen, nstorm, nstorm_seen, nstsleep, nstsleep_seen, nmoved, nmoved_seen, nsched, nsched_seen, nshort, nshort_seen;   // CPU time in tight runs, yield storms, their sleeps (sleep mode), yields that moved on (x19–x28 changed), sched_yield calls, SleepThread calls of 20.1 µs or less, with the counts at the last power report (dm_yield_top)
     uint64_t ys_hist[6], ys_hist_seen[6];     // Tight runs ended, by length (YS_HIST_EDGES), and at the last power report
     struct ysite *ysites; uint32_t ysite_tick;   // DM_YIELD_SITES: the sampled yield and short-sleep call sites (ysite_note), made at the thread's first sample
@@ -1252,6 +1254,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
 // the eighth only shows with a start under 8 caps. A sleep over SP_NEAR_NS is on time (sleep_precise); a shorter one, which sleep_precise would skip, is one nanosleep. A yield the
 // back-off already sleeps keeps its sleep, and clock waits keep theirs. 0 / off: neither, the yield path as before
 #define YS_GAP_NS 2000
+#define YS_BRIDGE_NS 20000   // max gap bridged across a single scan/preemption spike in an active tight run or a post-park wakeup re-check (matches SPIN_GAP_NS); also the same-SVC threshold for park_progress()
 static const uint64_t YS_HIST_EDGES[5] = {10000, 100000, 500000, 2000000, 10000000};   // tight run lengths: < 10 µs, < 100 µs, < 500 µs, < 2 ms, < 10 ms, longer
 static _Atomic int g_ys_mode = -1;   // 0 off, 1 count, 2 sleep; published after g_ys_start and g_ys_cap
 static uint64_t g_ys_start = 500000, g_ys_cap = 50000;
@@ -1294,10 +1297,16 @@ static void ystorm_close(thr_t *me) {
 static uint64_t ystorm_note(thr_t *me, uint64_t y0) {
     int mode = ystorm_mode();
     if (!mode) return 0;
-    int cont = me->ys_svc + 1 == me->nsvc && me->ys_ret && y0 >= me->ys_ret && y0 - me->ys_ret < YS_GAP_NS;   // no other SVC and next to no guest work since the last yield
+    uint64_t gap = (me->ys_svc + 1 == me->nsvc && me->ys_ret && y0 >= me->ys_ret) ? y0 - me->ys_ret : UINT64_MAX;
+    int fast = gap < YS_GAP_NS;   // no other SVC and next to no guest work since the last yield
+    // Keep a confirmed tight run alive across a single brief scan/preemption spike (< YS_BRIDGE_NS) when not two slow passes in a row,
+    // or across post-park wakeup scheduling latency (ys_parked). Sustained work-between-yields loops (>= 5 µs every pass) never reach ys_n >= 2 (or break on the second slow pass).
+    int bridge = !fast && gap < YS_BRIDGE_NS && (me->ys_parked || (me->ys_n >= 2 && !me->ys_bridged));
+    int cont = fast || bridge;
     me->ys_svc = me->nsvc;
-    if (!cont) { ystorm_close(me); me->ys_t0 = y0; me->ys_in = 0; me->ys_n = 1; return 0; }
-    me->ys_n++; me->tight_ns += (y0 - me->ys_ret) + me->ys_d;   // the guest work since the last yield and that yield's host time (none when it slept)
+    if (!cont) { ystorm_close(me); me->ys_t0 = y0; me->ys_in = 0; me->ys_n = 1; me->ys_bridged = 0; return 0; }
+    me->ys_bridged = (uint8_t)bridge;
+    me->ys_n++; me->tight_ns += (fast ? gap : YS_GAP_NS) + me->ys_d;   // the guest work since the last yield (clamped to YS_GAP_NS on a bridged wakeup/preemption gap) and that yield's host time (none when it slept)
     if (!me->ys_in && y0 - me->ys_t0 >= g_ys_start) { me->ys_in = 1; me->nstorm++; }
     if (mode != 2 || !me->ys_in || atomic_load_explicit(&g_ys_acq, memory_order_relaxed) == me) return 0;
     uint64_t s = (y0 - me->ys_t0) / 8; if (s < 10000) s = 10000;
@@ -1492,18 +1501,27 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
     uint64_t spv = 0, spg = 0; volatile void *spw = me->ep_word && me->ep_kind == 1 ? syncpoll_take(me, &spv, &spg, y0) : NULL;   // the GPU sync it just polled: a back-off or park waits for its fence
     int same = me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last step
-    int moved = same && me->yrun_sig != sig && me->yrun_sig2 != sig;   // the loop moved on since its last two steps
-    int clock = g_yield_clock && me->yrun_yield && me->yrun_yield == me->nsvc && !moved && dm_clock_reads != me->yrun_clk;   // consecutive yields whose pass read the clock
+    int consec_yield = same && me->yrun_yield && me->yrun_yield == me->nsvc;   // previous step was also a yield (not poll_wait_end)
+    int seen_sig = same && (me->yrun_sig == sig || me->yrun_sig2 == sig);
+    if (!seen_sig && consec_yield) {
+        for (int i = 0; i < me->yrun_ysign; i++) if (me->yrun_ysigs[i] == sig) { seen_sig = 1; break; }
+    }
+    int moved = same && !seen_sig;   // the loop moved on since its recent yield signatures (period 1..YRUN_SIGS repeating barriers stay !moved)
+    int clock = g_yield_clock && consec_yield && !moved && dm_clock_reads != me->yrun_clk;   // consecutive yields whose pass read the clock
     int clkread = same && dm_clock_reads != me->yrun_clk;   // the pass read the clock, its registers moved or not: a wait for a time, never parked (DM_YIELD_PARK)
     me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_clk = dm_clock_reads;
-    // A yield that does not continue a tight run (another SVC came between, or 2 µs of guest work or more since the last yield) is progress for a parked thread: a worker back from
-    // a blocking wait that ran its job with no SVC, stored its done flag and yields comes here with another SVC before it, whose bumps were before the job
-    if (!(same && me->ys_ret && y0 >= me->ys_ret && y0 - me->ys_ret < YS_GAP_NS)) park_progress();
-    uint64_t st = ystorm_note(me, y0), sl0 = me->nbackoff + me->nstsleep + me->npark;   // st: 0 unless DM_YIELD_STORM sleeps; sl0: whether this yield sleeps (a back-off, clock wait, storm sleep or park)
+    if (!consec_yield) { me->yrun_ysigs[0] = sig; me->yrun_ysign = 1; me->yrun_ysigi = 1; }
+    else if (!seen_sig) { me->yrun_ysigs[me->yrun_ysigi++ & (YRUN_SIGS - 1)] = sig; if (me->yrun_ysign < YRUN_SIGS) me->yrun_ysign++; }
+    // A yield that follows another SVC (!same) or real guest work (>= YS_BRIDGE_NS) is progress for a parked thread: a worker back from a blocking wait or a real job with no SVC
+    // wakes waiters immediately, while a brief 2-20 µs barrier scan, post-park wakeup latency, or OS preemption on consecutive yields does not cause a thundering-herd wake storm
+    uint64_t ygap = (same && me->ys_ret && y0 >= me->ys_ret) ? y0 - me->ys_ret : UINT64_MAX;
+    if (!same || ygap >= YS_BRIDGE_NS) park_progress();
+    uint64_t st = ystorm_note(me, y0), sl0 = me->nbackoff + me->nstsleep + me->npark, pk0 = me->npark;   // st: 0 unless DM_YIELD_STORM sleeps; sl0: whether this yield sleeps (a back-off, clock wait, storm sleep or park)
     int pk = park_check(me, y0, clkread);   // DM_YIELD_PARK: park instead of a storm sleep, a sched_yield or returning at once
     if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
     else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, g_pk_cap, 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else { me->nsched++; sched_yield(); } }   // yield_for, or a park or storm's sleep
     else { me->nmoved++; if (pk) { if (!syncpoll_yield(me, g_pk_cap, 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); }
+    me->ys_parked = (me->npark != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(&g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
     me->poll_ret = me->ys_ret = now_ns();
     me->ys_d = me->nbackoff + me->nstsleep + me->npark != sl0 ? 0 : me->poll_ret - y0;   // the yield's host time, for the tight run's CPU time; none of a yield that slept
@@ -2119,7 +2137,7 @@ static void lock_owner_red(const char *svc, uint64_t addr, uint32_t word, uint32
 static int svc_thread_impl(int num, uint64_t *regs) {
     { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; }
       // any thread SVC but a yield (SleepThread up to 20.1 µs, case 0x0B) ends the caller's tight run and is progress for a parked thread (DM_YIELD_PARK)
-      if (num != 0x0B || (int64_t)regs[0] > SP_NEAR_NS + 100) { if (me && me->pk_reg) park_reg(me, 0); park_progress(); } }
+      if (num != 0x0B || (int64_t)regs[0] > SP_NEAR_NS + 100) { if (me) { if (me->pk_reg) park_reg(me, 0); me->ys_parked = 0; me->ys_bridged = 0; } park_progress(); } }
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)

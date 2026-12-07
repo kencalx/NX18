@@ -194,6 +194,20 @@ int main(void) {
 
     atomic_store(&quit, 1); pthread_join(wp, 0);
 
+    // Post-park wakeup re-check with 8 µs latency (contended core / 1.5 GHz scan): keeps pk_reg armed, re-parks immediately without re-spinning 50 µs,
+    // and does NOT fire spurious park_progress() bumps
+    park_set("1");
+    { other_svc(); uint64_t ctr = 0, p0 = self()->npark, t0 = now_ns();
+      while (self()->npark == p0 && now_ns() - t0 < 5000000) yield_pass(&ctr);
+      assert(self()->npark > p0 && self()->pk_reg == 1 && self()->ys_parked == 1);
+      uint32_t w0 = atomic_load(&g_pk_word); uint64_t p1 = self()->npark;
+      busy_until(now_ns() + 8000);   // 8 µs wake-to-recheck latency (< YS_BRIDGE_NS = 20 µs)
+      yield_pass(&ctr);
+      assert(atomic_load(&g_pk_word) == w0);   // no spurious park_progress() bump
+      assert(self()->pk_reg == 1 && self()->npark == p1 + 1);   // stayed registered and re-parked immediately
+      other_svc(); assert(!self()->pk_reg); }
+    puts("PASS: post-park re-check under 20 µs stays registered, re-parks immediately, and fires no spurious wake");
+
     // oversubscribed: twice as many spinning waiters as cores, and the work they wait for
     int ncpu = 8; size_t sz = sizeof ncpu; sysctlbyname("hw.ncpu", &ncpu, &sz, 0, 0); ncpu *= 2; if (ncpu > 64) ncpu = 64;
     park_set("0"); double a = oversubscribed(ncpu, 50000000);

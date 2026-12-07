@@ -355,5 +355,33 @@ int main(void) {
     }
     test_cache_slot_reuse();
     test_adjacent_multi_range_span();
+    {
+        uint8_t *tp = mmap(NULL, 5 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (tp == MAP_FAILED) { perror("mmap"); exit(2); }
+        nvn_dirty_add_range(tp, 5 * pg);
+        uint64_t f0[NVN_WP_N], p0[NVN_WP_N], f1[NVN_WP_N], p1[NVN_WP_N];
+        nvn_dirty_fault_by(f0, p0);
+        nvn_dirty_protect_tag(tp + 0 * pg, pg, NVN_WP_PKG_UP);
+        nvn_dirty_protect_tag(tp + 1 * pg, pg, NVN_WP_GWS);
+        nvn_dirty_protect_tag(tp + 2 * pg, pg, NVN_WP_FT);
+        nvn_dirty_protect_sparse(tp + 3 * pg, pg);
+        nvn_dirty_protect_tag(tp + 4 * pg, pg, NVN_WP_PKG_EDGE);
+        tp[0 * pg] = 1;
+        tp[1 * pg] = 2;
+        tp[2 * pg] = 3;
+        tp[3 * pg] = 4;
+        dm_guest_write_prepare(tp + 4 * pg, pg); tp[4 * pg] = 5;   // host pre-write: must not count as a fault
+        nvn_dirty_fault_by(f1, p1);
+        EXPECT("tagged fault: pkg upload", 1, (long long)(f1[NVN_WP_PKG_UP] - f0[NVN_WP_PKG_UP]));
+        EXPECT("tagged fault: gws", 1, (long long)(f1[NVN_WP_GWS] - f0[NVN_WP_GWS]));
+        EXPECT("tagged fault: ft", 1, (long long)(f1[NVN_WP_FT] - f0[NVN_WP_FT]));
+        EXPECT("tagged fault: sparse", 1, (long long)(f1[NVN_WP_SPARSE] - f0[NVN_WP_SPARSE]));
+        EXPECT("host pre-write not counted as tagged fault", 0, (long long)(f1[NVN_WP_PKG_EDGE] - f0[NVN_WP_PKG_EDGE]));
+        EXPECT("tagged protected pages: pkg upload", 1, (long long)(p1[NVN_WP_PKG_UP] - p0[NVN_WP_PKG_UP]));
+        EXPECT("tagged protected pages: gws", 1, (long long)(p1[NVN_WP_GWS] - p0[NVN_WP_GWS]));
+        EXPECT("tagged protected pages: edge", 1, (long long)(p1[NVN_WP_PKG_EDGE] - p0[NVN_WP_PKG_EDGE]));
+        nvn_dirty_remove_range(tp);
+        munmap(tp, 5 * pg);
+    }
     return g_fail != 0;
 }

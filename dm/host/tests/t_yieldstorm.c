@@ -188,5 +188,32 @@ int main(void) {
     dm_yield_top(line, sizeof line); puts(line);
     assert(!strstr(line, "yield storms") && !strstr(line, "tight runs") && strstr(line, "(back-off sleeps 0)"));
     puts("PASS: DM_YIELD_STORM=0 neither counts nor sleeps, and the line is as before");
+
+    // Period-3 and period-4 repeating barrier loops (distinct x19-x28 per yield site): stop reading as "moved on" after the first cycle and reach back-off past 2 ms
+    mode("count"); assert(ystorm_mode() == 1);
+    for (int period = 3; period <= 4; period++) {
+        other_svc(); a = now_counts(); t0 = test_now_ns();
+        for (int step = 0; test_now_ns() - t0 < 3000000; step++) {
+            atomic_fetch_add(&clk, 500);
+            uint64_t r[32] = {0}; for (int i = 19; i <= 28; i++) r[i] = 0x2000 + (uint64_t)i;
+            r[19] = 0x5000 + (uint64_t)(step % period);
+            svc_thread(0x0B, r);
+        }
+        b = now_counts();
+        assert(b.moved - a.moved <= (uint64_t)period && b.backoff > a.backoff);
+    }
+    puts("PASS: period 3-4 repeating barrier loops stop reading as moved on and reach yield back-off");
+
+    // A 1.5 GHz cooperative barrier loop (3 fast 0.5 µs yields + 1 slower 3.5 µs queue scan) stays in one continuous tight run (1 storm, no <10 µs fragmentation),
+    // while two consecutive slow 5 µs passes still break the tight run
+    other_svc(); a = now_counts(); t0 = test_now_ns();
+    for (int step = 0; test_now_ns() - t0 < 1000000; step++) pass((step % 4) == 3 ? 3500 : 500, 1);
+    other_svc(); pass(500, 1);
+    b = now_counts();
+    assert(b.storms - a.storms == 1 && b.hist[0] == a.hist[0] && b.hist[3] - a.hist[3] == 1);
+    other_svc(); a = now_counts();
+    pass(500, 1); pass(500, 1); pass(5000, 1); pass(5000, 1);   // two slow passes in a row break the run
+    assert(self()->ys_n == 1);
+    puts("PASS: single brief scan/preemption spike keeps an active tight run whole; sustained slow passes still break it");
     return 0;
 }

@@ -6692,7 +6692,7 @@ static id<MTLBuffer> pkg_edges_gpu(NvPkg *pk, const tex_t *t, uint64_t *e0n, uin
     if (pk->edge_poll) {   // GPU writes into eb asynchronously: keep full WP while eb is active
         pk->edge_poll = 0; pk->edge_skips = 0;
         atomic_fetch_sub_explicit(&g_pkg_edge_poll_n, 1, memory_order_relaxed);
-        nvn_dirty_protect(t->mem, t->L.size);
+        nvn_dirty_protect_tag(t->mem, t->L.size, NVN_WP_PKG_EDGE);
         ser_note(t->serial);
     }
     if (!pk->eb) {
@@ -6718,7 +6718,7 @@ static int pkg_edges_clean_(NvPkg *pk, const tex_t *t) {   // the covered pages 
             if (!now || r[i][1] - r[i][0] != pk->edge_n[i] || memcmp(pk->edge[i], now, pk->edge_n[i])) return 0;
         }
         uint64_t st = nvn_dirty_now();
-        if (ie > ia) nvn_dirty_protect((const void *)ia, ie - ia);   // interior whole pages only: leave noisy shared edge page(s) writable (as vk_get)
+        if (ie > ia) nvn_dirty_protect_tag((const void *)ia, ie - ia, NVN_WP_PKG_EDGE);   // interior whole pages only: leave noisy shared edge page(s) writable (as vk_get)
         uint64_t pn = nvn_dirty_now();
         if (ie > ia && nvn_dirty_since_span(pk->span, (const void *)ia, ie - ia, pk->stamp)) return 0;
         for (int i = 0; i < 2; i++) if (pk->edge_n[i]) {
@@ -6731,7 +6731,7 @@ static int pkg_edges_clean_(NvPkg *pk, const tex_t *t) {   // the covered pages 
         g_pkg_edge_skips++;
         return 1;
     }
-    uint64_t st = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);   // take the stamp, protect, then read (as pkg_upload): a later write is seen at the next check
+    uint64_t st = nvn_dirty_now(); nvn_dirty_protect_tag(t->mem, t->L.size, NVN_WP_PKG_EDGE);   // take the stamp, protect, then read (as pkg_upload): a later write is seen at the next check
     uint64_t pn = nvn_dirty_now();   // after the protect: the edge bytes compared below are the memory's from here (NvPkg pnow)
     if (ie > ia && nvn_dirty_since_span(pk->span, (const void *)ia, ie - ia, pk->stamp)) return 0;
     for (int i = 0; i < 2; i++) if (pk->edge_n[i]) {
@@ -8046,8 +8046,8 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         }
         if (!kept && mt == reuse) up_lost_drop(mt);   // uploaded whole: what a dropped batch left in it is overwritten
         if (sparse) nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size);
-        else if (t_pkg_edge_poll) { uintptr_t er[2][2], eia, eie; pkg_edge_ranges(t, er, &eia, &eie); if (eie > eia) nvn_dirty_protect((const void *)eia, eie - eia); }
-        else nvn_dirty_protect(t->mem, t->L.size);
+        else if (t_pkg_edge_poll) { uintptr_t er[2][2], eia, eie; pkg_edge_ranges(t, er, &eia, &eie); if (eie > eia) nvn_dirty_protect_tag((const void *)eia, eie - eia, NVN_WP_PKG_UP); }
+        else nvn_dirty_protect_tag(t->mem, t->L.size, NVN_WP_PKG_UP);
         g_pkg_pnow = nvn_dirty_now(); }
     size_t total = 0, total_up = 0, band_kept = 0;   // all levels and layers (the CPU path); those deswizzled on the GPU; the bytes of banded images kept
     for (unsigned l = 0, ri = 0; l < d.mipmapLevelCount; l++) {
@@ -9376,7 +9376,7 @@ static void gws_stamp(gws_span *s) {   // the stamp first, then the protection (
     s->stamp = s->seen = nvn_dirty_now();
     s->rg = e > a ? nvn_dirty_span((const void *)a, e - a) : NULL;
     if (s->rg) {
-        nvn_dirty_protect((const void *)a, e - a);
+        nvn_dirty_protect_tag((const void *)a, e - a, NVN_WP_GWS);
     }
 }
 // The CPU wrote a whole page of [lo, hi) within the span after its stamp; g_gws_mu held. Through the span's kept range: a scan of every registered pool per look would be on the
@@ -9456,6 +9456,9 @@ void mtl_tex_gpu_written(const tex_t *t) {
     size_t i = gws_find(lo);
     if (i < g_ngws && g_gws[i].lo == lo && g_gws[i].hi == hi) {
         gws_rewritten(&g_gws[i]);
+    } else if (i < g_ngws && g_gws[i].lo <= lo && g_gws[i].hi >= hi && !g_gws[i].taken &&
+               (nvn_dirty_now() == g_gws[i].seen || !gws_cpu_since(&g_gws[i], lo, hi))) {
+        // [lo, hi) is already covered by a clean GPU-owned span: keep it whole instead of splitting, re-protecting, and waking cpu_unc_drop
     } else {
         gws_set(lo, hi);
     }
@@ -15310,7 +15313,7 @@ static int ix_range_(const p_draw_idx *di, uint32_t *mn, uint32_t *mx) {
     const void *span = nvn_dirty_span(p, (size_t)n);
     if (!span) return 0;   // not in a tracked memory pool
     if (!e) { if (g_ir.n >= 1 << 16) { nvn_hm_clear(&g_ir, free); memset(g_vc_rgn, 0, sizeof g_vc_rgn); } e = calloc(1, sizeof *e); nvn_hm_put(&g_ir, &k, e); }
-    e->stamp = e->seen = nvn_dirty_now(); nvn_dirty_protect(p, (size_t)n); e->span = span; e->lo = di->ibuf; e->n = n; vc_rgn_mark(e->lo, e->n);   // take the stamp, protect, then read (as pkg_upload)
+    e->stamp = e->seen = nvn_dirty_now(); nvn_dirty_protect_tag(p, (size_t)n, NVN_WP_VC); e->span = span; e->lo = di->ibuf; e->n = n; vc_rgn_mark(e->lo, e->n);   // take the stamp, protect, then read (as pkg_upload)
     ix_minmax(p, isz, di->count, &e->mn, &e->mx); *mn = e->mn; *mx = e->mx;
     return 1;
 }
@@ -15417,7 +15420,7 @@ static uint64_t vk_get(const vk_key *k, uint64_t src, uint64_t es) {
     if (!b) return 0;
     uint64_t pg = (uint64_t)getpagesize(), plo = (src + pg - 1) & ~(pg - 1), phi = (src + sn) & ~(pg - 1), pn = phi > plo ? phi - plo : 0;
     e->lo = src; e->n = sn; e->plo = plo; e->pn = pn; e->span = span;
-    e->stamp = e->seen = nvn_dirty_now(); if (pn) nvn_dirty_protect((const void *)(uintptr_t)plo, (size_t)pn);   // take the stamp, protect, then read (as ix_range)
+    e->stamp = e->seen = nvn_dirty_now(); if (pn) nvn_dirty_protect_tag((const void *)(uintptr_t)plo, (size_t)pn, NVN_WP_VC);   // take the stamp, protect, then read (as ix_range)
     uint64_t head = pn ? plo - src : sn, tail = pn ? src + sn - phi : 0;
     if (!(e->edge = malloc((size_t)(head + tail) + 1))) { e->retry = g_sub_serial + 1; return 0; }   // not kept; the protected pages fault once and are let go (nvn_dirty)
     memcpy(e->edge, (const void *)(uintptr_t)src, (size_t)head); memcpy(e->edge + head, (const void *)(uintptr_t)(src + sn - tail), (size_t)tail);

@@ -10,7 +10,9 @@ void nvn_dirty_open(const void *addr, size_t len);                 // Make the c
 void nvn_dirty_close(void);                                        // Protect them again; those whose bytes changed meanwhile count as written
 void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed);    // Cumulative: pages nvn_dirty_open opened, and those of them that changed while open
 int nvn_dirty_tracked(const void *addr, size_t len);
+enum { NVN_WP_OTHER = 0, NVN_WP_PKG_UP = 1, NVN_WP_PKG_EDGE = 2, NVN_WP_FT = 3, NVN_WP_GWS = 4, NVN_WP_SPARSE = 5, NVN_WP_VC = 6, NVN_WP_N = 7 };
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
+void nvn_dirty_protect_tag(const void *addr, size_t len, int src); // The same, tagging newly-protected pages with caller source src (NVN_WP_*)
 void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile: a later write to one moves nvn_dirty_sparse_writes
 uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way
 uint64_t nvn_dirty_now(void);                                      // Current generation: take the content's stamp before nvn_dirty_protect and before reading it
@@ -27,6 +29,7 @@ int nvn_dirty_needed(const void *span, const void *addr, size_t len, uint64_t st
 // (when not NULL); SIZE_MAX when the span is untracked
 size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, uint64_t stamp, const uintptr_t (*ex)[2], int nex, uintptr_t *first);
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps);           // Cumulative: number of page faults triggered by game writes, number of pages unprotected before host writes
+void nvn_dirty_fault_by(uint64_t faults[NVN_WP_N], uint64_t prot_pages[NVN_WP_N]); // Cumulative WP faults and newly-protected pages by caller tag (NVN_WP_*)
 void nvn_dirty_fault_stats(uint64_t *calls, uint64_t *ns);         // Cumulative: write faults the page-fault hook was called for (this module's or not) and the time spent in it, mprotect included
 int nvn_dirty_index_on(void);                                      // 1 = the hooks find ranges through the address index (DM_NVN_DIRTY_INDEX, on by default from the first registration); 0 = they scan every range
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns);   // Cumulative: this module's mprotect call count, pages covered, time spent

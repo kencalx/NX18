@@ -608,8 +608,8 @@ static int ft_written(flush_tex *f) {   // g_ft_mu held: the CPU wrote the textu
     if (ie > ia && nvn_dirty_since_span(f->span, (const void *)ia, ie - ia, f->stamp)) return 1;
     int promote = mtl_edge_poll_on() && f->edge_skips + 1 >= FT_EDGE_POLL_K;
     uint64_t st = nvn_dirty_now();
-    if (promote) { if (ie > ia) nvn_dirty_protect((const void *)ia, ie - ia); }
-    else nvn_dirty_protect(f->mem, f->size);   // take the stamp, protect, then read: a later write is seen at the next check
+    if (promote) { if (ie > ia) nvn_dirty_protect_tag((const void *)ia, ie - ia, NVN_WP_FT); }
+    else nvn_dirty_protect_tag(f->mem, f->size, NVN_WP_FT);   // take the stamp, protect, then read: a later write is seen at the next check
     if (ie > ia && nvn_dirty_since_span(f->span, (const void *)ia, ie - ia, f->stamp)) return 1;
     for (int i = 0; i < 2; i++) if (r[i][1] > r[i][0] && ft_hash(r[i][0], r[i][1]) != f->edge_h[i]) return 1;
     f->stamp = st;
@@ -629,7 +629,7 @@ static void ft_add(const tex_t *t) {
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !t->mem || !t->pool || t->pool->vp || t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return;
     flush_tex f = {t->mem, t->L.size, *t, nvn_dirty_now(), NULL, {0, 0}, 0, 0, 0};
-    if (DM_GAME_TEX_DIRTY_UPLOAD) nvn_dirty_protect(t->mem, t->L.size);   // see nvn_ft_written
+    if (DM_GAME_TEX_DIRTY_UPLOAD) nvn_dirty_protect_tag(t->mem, t->L.size, NVN_WP_FT);   // see nvn_ft_written
     f.span = nvn_dirty_span(t->mem, t->L.size);
     if (DM_GAME_TEX_DIRTY_UPLOAD) ft_edges_take(&f);
     pthread_mutex_lock(&g_ft_mu);
@@ -719,7 +719,7 @@ void nvn_ft_poll(void) {
     pthread_mutex_unlock(&g_ft_mu);
     if (!nhit) { pthread_mutex_unlock(&g_ft_poll_mu); return; }
     uint64_t st = nvn_dirty_now();
-    for (size_t i = 0; i < nhit; i++) nvn_dirty_protect(hit[i].t.mem, hit[i].t.L.size);
+    for (size_t i = 0; i < nhit; i++) nvn_dirty_protect_tag(hit[i].t.mem, hit[i].t.L.size, NVN_WP_FT);
     static uint64_t up, kept;
     for (size_t i = 0; i < nhit; i++) {   // outside g_ft_mu: the question takes the serial table's and the storage spans' locks
         const tex_t *t = &hit[i].t;
@@ -3884,7 +3884,16 @@ static void tsummary(uint64_t frame) {
     uint64_t cdn, cdb, cbn, cbi, cbk, epl = 0, epc = 0; void mtl_reup_coalesce_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); mtl_reup_coalesce_stats(&cdn, &cdb, &cbn, &cbi, &cbk); mtl_pkg_edge_poll_stats(&epl, &epc);
     size_t ft_live = 0, ft_ep = 0; uint64_t ft_es = 0;
     pthread_mutex_lock(&g_ft_mu); ft_live = g_nft; ft_ep = g_ft_edge_poll_n; ft_es = g_ft_edge_skips; pthread_mutex_unlock(&g_ft_mu);
-    LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, writes beside a texture only (not re-uploaded) %llu (registered %llu); edge-polled %llu pkg (%llu checks) / %zu reg (registered alive %zu); write-protection faults %llu%s, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); missed %llu (cumulative); CPU-written textures alive %u; partial re-uploads %llu (levels of layers kept %llu, deswizzled %llu; %.1f MB kept), made whole as what they would keep was not known good (its upload still running or dropped) %llu; coalesced: re-uploads deferred to a later submission %llu (%.1f MB not read then), banded re-uploads %llu (%llu images, %.1f MB of their bands kept)", up, re, es, (unsigned long long)ft_es, (unsigned long long)epl, (unsigned long long)epc, ft_ep, ft_live, fa, fh, pr, op, oc, mtl_pkg_miss(), mtl_cpu_tex_count(), ptn, ptk, ptu, ptb / 1048576.0, ptw, cdn, cdb / 1048576.0, cbn, cbi, cbk / 1048576.0);
+    char fby[220]; fby[0] = 0;
+    { uint64_t fb[NVN_WP_N], pb[NVN_WP_N]; nvn_dirty_fault_by(fb, pb);
+      static const char *const nm[NVN_WP_N] = {"other", "pkg", "edge", "ft", "gws", "sp", "vc"};
+      size_t o = 0; int any = 0;
+      for (int i = 0; i < NVN_WP_N; i++) if (fb[i] || pb[i]) {
+          o += (size_t)snprintf(fby + o, sizeof fby - o, "%s%s %llu/%llup", any++ ? ", " : " [by: ", nm[i], (unsigned long long)fb[i], (unsigned long long)pb[i]);
+          if (o + 2 >= sizeof fby) break;
+      }
+      if (any && o + 2 <= sizeof fby) snprintf(fby + o, sizeof fby - o, "]"); }
+    LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, writes beside a texture only (not re-uploaded) %llu (registered %llu); edge-polled %llu pkg (%llu checks) / %zu reg (registered alive %zu); write-protection faults %llu%s%s, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); missed %llu (cumulative); CPU-written textures alive %u; partial re-uploads %llu (levels of layers kept %llu, deswizzled %llu; %.1f MB kept), made whole as what they would keep was not known good (its upload still running or dropped) %llu; coalesced: re-uploads deferred to a later submission %llu (%.1f MB not read then), banded re-uploads %llu (%llu images, %.1f MB of their bands kept)", up, re, es, (unsigned long long)ft_es, (unsigned long long)epl, (unsigned long long)epc, ft_ep, ft_live, fa, fby, fh, pr, op, oc, mtl_pkg_miss(), mtl_cpu_tex_count(), ptn, ptk, ptu, ptb / 1048576.0, ptw, cdn, cdb / 1048576.0, cbn, cbi, cbk / 1048576.0);
     {   // Whole sparse textures' content checks since the previous line (nvn_mtl.m pkg_sparse_clean): page-table walks, and checks the pool's change log and kept runs answered (DM_NVN_SPARSE_LOG)
         static uint64_t pw, pl; uint64_t w, l; int on; void mtl_sparse_check_stats(uint64_t *, uint64_t *, int *); mtl_sparse_check_stats(&w, &l, &on);
         if (w != pw || l != pl) LOG("[nvn] sparse texture checks: page-table walks %llu, from the change log %llu (DM_NVN_SPARSE_LOG %s)", (unsigned long long)(w - pw), (unsigned long long)(l - pl), on ? "on" : "off");
@@ -5968,7 +5977,7 @@ static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int 
 }
 static _Thread_local const void *t_rw_span;   // the dirty tracker's range of the last run (nvn_dirty_since_cached)
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since_cached(&t_rw_span, p, n, stamp); }
-static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
+static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect_tag(p, n, NVN_WP_SPARSE); return 0; }
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(pool, a, n, gen, run_written, stamp); }
 int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n) {   // every page of [a, a+n) has memory behind it
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); int ok = v != NULL;
