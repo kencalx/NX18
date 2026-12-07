@@ -711,10 +711,21 @@ static inline void rec_table_op(uint32_t op, id t, uint64_t v, NSUInteger i) { r
 static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable class]] ? ((DmRecTable *)t)->real : t; }
 
 @interface DmRecEnc : NSObject @end
+static DmRecEnc *g_rec_enc_pool[8];
+static unsigned g_rec_enc_next;
+static __unsafe_unretained id g_rec_enc_cur;
+static __unsafe_unretained id g_rec_cb_cur;
+static inline id rec_enc_take(void) {
+    unsigned i = g_rec_enc_next++ & 7u;
+    if (__builtin_expect(!g_rec_enc_pool[i], 0)) g_rec_enc_pool[i] = [DmRecEnc new];
+    g_rec_enc_cur = g_rec_enc_pool[i];
+    return g_rec_enc_cur;
+}
+static inline void rec_end_fast(void) { g_rec_enc_cur = nil; rec_t *r = rec_put(RO_END, 0); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_end(r); }
 @implementation DmRecEnc
 - (BOOL)conformsToProtocol:(Protocol *)p { return p == @protocol(MTL4CommandEncoder) || p == @protocol(MTL4RenderCommandEncoder) || p == @protocol(MTL4ComputeCommandEncoder) || [super conformsToProtocol:p]; }
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
-- (void)endEncoding { rec_t *r = rec_put(RO_END, 0); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_end(r); }   // DM_NVN_PASS_REPEAT: the replay thread's time in a render pass
+- (void)endEncoding { if (g_rec_enc_cur == self) g_rec_enc_cur = nil; rec_t *r = rec_put(RO_END, 0); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_end(r); }   // DM_NVN_PASS_REPEAT: the replay thread's time in a render pass
 - (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_QUEUE, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
 - (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_AFTER_STAGES, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
 - (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_ENCODER, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
@@ -785,12 +796,22 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
 - (void)beginCommandBufferWithAllocator:(id)a { rec_put(RO_CB_BEGIN, 1)->a[0] = rec_obj(a); }
 - (void)endCommandBuffer { rec_put(RO_CB_END, 0); }
-- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin(); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
-- (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return [DmRecEnc new]; }
+- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin(); return rec_enc_take(); }   // copied: the replay may reuse or change the descriptor afterwards
+- (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return rec_enc_take(); }
 @end
 
+// Render pass begin when the caller hands over ownership of a freshly created descriptor that it will not mutate afterwards (avoids [d copy] per pass)
+static inline id rec_begin_rp_owned(id cb, MTL4RenderPassDescriptor *d) {
+    if (__builtin_expect(rec_on() && g_rec_cb_cur && cb == g_rec_cb_cur, 1)) {
+        rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj(d);
+        if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin();
+        return rec_enc_take();
+    }
+    return [(id<MTL4CommandBuffer>)cb renderCommandEncoderWithDescriptor:d];
+}
+
 // The replay's entry points
-static id rec_cb_new(void) { if (!rec_on()) return [g_dev newCommandBuffer]; rec_put(RO_CB_NEW, 0); return [DmRecCB new]; }
+static id rec_cb_new(void) { if (!rec_on()) { g_rec_cb_cur = nil; return [g_dev newCommandBuffer]; } rec_put(RO_CB_NEW, 0); id cb = [DmRecCB new]; g_rec_cb_cur = cb; return cb; }
 // Work a framework encodes itself (MetalFX's scalers) needs the real command buffer: on the encoding thread, in order with the recorded encoders
 static void rec_cb_block(id cb, void (^block)(id<MTL4CommandBuffer>)) {
     if ([cb isKindOfClass:[DmRecCB class]]) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);
@@ -800,6 +821,7 @@ static id rec_table(id t) { if (!rec_on() || !t) return t; DmRecTable *s = [DmRe
 // The replay's main command buffer: committed once the uniform shadows queued so far are made (ubc_wait). end: the submission ends with this command buffer (the encode thread may hold
 // it and commit it with the next ones: held submissions)
 static void rec_commit(id cb, DmCommitFB *fb, int end) {
+    if (cb == g_rec_cb_cur) g_rec_cb_cur = nil;
     if ([cb isKindOfClass:[DmRecCB class]]) { g_rec_cmts++; rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(fb); r->a[2] = ubc_head(); r->a[5] = (uint64_t)end; r->a[6] = res_seq_now(); return; }
     ubc_wait(ubc_head());
     id<MTL4CommandBuffer> buffers[] = {cb}; MTL4CommitOptions *o = commit_opts(fb);

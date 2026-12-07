@@ -374,6 +374,52 @@ static int fault_slot(int i, uintptr_t a, uint64_t *rw_seq) {
     if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours = release_page(r, (a - rb(r)) >> g_shift, &g_faults, rw_seq); unpin(r); }
     return ours;
 }
+// Sequential NVN_WP_PKG_UP write-fault batching: when a single non-overlapping range takes consecutive sequential faults on NVN_WP_PKG_UP pages
+// (e.g., streaming texture compaction memcpy across hundreds of pages), unprotect 2..32 contiguous NVN_WP_PKG_UP pages in one mprotect() syscall,
+// stopping immediately at any non-PKG_UP, sparse, unprotected, or overlapping-range boundary.
+static int fault_slot_seq(int i, uintptr_t a, uint64_t *rw_seq) {
+    static _Thread_local uintptr_t t_base, t_next_p; static _Thread_local uint64_t t_born; static _Thread_local uint32_t t_run;
+    range_t *r = rg(i);
+    if (!live_at(i) || a < rb(r) || a >= re(r) || !pin(r)) return 0;
+    uintptr_t base = rb(r), end = re(r);
+    if (a < base || a >= end) { unpin(r); return 0; }
+    uintptr_t p = (a - base) >> g_shift, np = (end - base) >> g_shift;
+    uint64_t born = atomic_load_explicit(&r->born, memory_order_relaxed);
+    uint8_t src = atomic_load_explicit(&r->tag[p], memory_order_relaxed);
+    if (src == NVN_WP_PKG_UP && base == t_base && born == t_born && p == t_next_p) {
+        uint32_t batch = t_run < 32 ? t_run * 2 : 32;
+        if (p + batch > np) batch = (uint32_t)(np - p);
+        uint32_t hit2[IDX_HITS];
+        uintptr_t pa = base + (p << g_shift);
+        if (batch > 1 && idx_find(pa, pa + ((uintptr_t)batch << g_shift), hit2) == 1 && (int)hit2[0] == i) {
+            uint8_t st = PG_NONE;
+            if (take_page(r, p, &st)) {
+                _Atomic uint8_t *sp = atomic_load(&r->sparse);
+                uint32_t cnt = 1;
+                while (cnt < batch) {
+                    uintptr_t q = p + cnt;
+                    if (atomic_load_explicit(&r->tag[q], memory_order_relaxed) != NVN_WP_PKG_UP) break;
+                    if (sp && atomic_load_explicit(&sp[q], memory_order_relaxed)) break;
+                    uint8_t qst = PG_NONE;
+                    if (!take_page(r, q, &qst)) break;
+                    cnt++;
+                }
+                mp(pa, (size_t)cnt << g_shift, PROT_READ | PROT_WRITE);
+                for (uint32_t c = 0; c < cnt; c++) { stamp_page(r, p + c); sparse_note(r, p + c); atomic_store(&r->state[p + c], PG_NONE); }
+                atomic_fetch_add(&g_faults, 1);
+                atomic_fetch_add_explicit(&g_fault_by[NVN_WP_PKG_UP], 1, memory_order_relaxed);
+                t_next_p = p + cnt; t_run = batch;
+                unpin(r);
+                return 1;
+            }
+        }
+    }
+    int ours = release_page(r, p, &g_faults, rw_seq);
+    if (ours && src == NVN_WP_PKG_UP) { t_base = base; t_born = born; t_next_p = p + 1; t_run = 1; }
+    else if (ours) { t_run = 0; }
+    unpin(r);
+    return ours;
+}
 DM_LINE(_Atomic uint64_t, g_fault_calls);   // write faults the hook was called for (claimed or not) and the time spent in it (mach ticks): nvn_dirty_fault_stats
 #define g_fault_calls (g_fault_calls_line_.g_fault_calls)
 DM_LINE(_Atomic uint64_t, g_fault_ticks);
@@ -382,7 +428,8 @@ static int on_fault_(uintptr_t a) {
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t done = atomic_load(&g_mp_done), rw_seq = 0; int ours = 0;
         uint32_t hit[IDX_HITS]; int k = idx_find(a, a + 1, hit), n = atomic_load(&g_nr);   // an indexed slot is below g_nr (counted before it is indexed)
-        if (k >= 0) { for (int j = 0; j < k; j++) if ((int)hit[j] < n) ours |= fault_slot((int)hit[j], a, &rw_seq); }
+        if (k == 1 && (int)hit[0] < n) ours = fault_slot_seq((int)hit[0], a, &rw_seq);
+        else if (k >= 0) { for (int j = 0; j < k; j++) if ((int)hit[j] < n) ours |= fault_slot((int)hit[j], a, &rw_seq); }
         else for (int i = 0; i < n; i++) ours |= fault_slot(i, a, &rw_seq);   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
         if (ours) return 1;
         if (page_writable(a)) return 1;
