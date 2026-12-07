@@ -3,7 +3,7 @@
 dmsh_xlate	63a6c5f16b949270
 xlate_source	20f8bef9f0f135b8
 spirv-cross	76fd1e6829745948
-metal_macosx	Apple metal version 32023.925 (metalfe-32023.925.10)	Xcode 27.3
+metal_macosx	Apple metal version 32023.928 (metalfe-32023.928.1)	Xcode 27.3
 metal_macosx	Apple metal version 32023.922 (metalfe-32023.922.4)	Xcode 27.2
-metal_iphoneos	Apple metal version 32023.925 (metalfe-32023.925.10)	Xcode 27.3
+metal_iphoneos	Apple metal version 32023.928 (metalfe-32023.928.1)	Xcode 27.3
 metal_iphoneos	Apple metal version 32023.922 (metalfe-32023.922.4)	Xcode 27.2
