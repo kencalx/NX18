@@ -1,5 +1,5 @@
-// The upload slot count (nvn_mtl.m up_slots_pick, g_up_nslots; adapted from MacNativeGames 6ecb27c1 (MIT)): the profile's upload_slots, DM_NVN_UP_SLOTS over it, held to 3 to 8.
-// With DM_NVN_UP_SLOTS=8 (set here before mtl_init), 8 batches behind a GPU event are all in flight with no wait for a slot, the ninth waits for the first slot's batch, each batch's
+// The upload slot count (nvn_mtl.m up_slots_pick, g_up_nslots; adapted from MacNativeGames 6ecb27c1 (MIT)): the profile's upload_slots, DM_NVN_UP_SLOTS over it, held to 3 to 16.
+// With DM_NVN_UP_SLOTS=8 or 16 (set here before mtl_init), N batches behind a GPU event are all in flight with no wait for a slot, the next waits for the first slot's batch, each batch's
 // bytes land, up_seq_back reports every batch once it has come back, and each slot has its own parameter block. Run as is it checks the profile's count (3 for the test games)
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
@@ -9,7 +9,7 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
-enum { EDGE = 256, NB = 12 };
+enum { EDGE = 256, NB = 20 };
 static void batch(unsigned i, id<MTLBuffer> input, id<MTLBuffer> output) {   // a staged copy of EDGE bytes through the batch's staging, and one parameter cell
     up_begin();
     size_t off; id<MTLBuffer> b = up_alloc(4096, &off);
@@ -25,7 +25,7 @@ int main(void) { @autoreleasepool {
     CHECK("no override: the profile's count", up_slots_pick(NULL, 3, &why) == 3 && !strcmp(why, "the default"));
     CHECK("a profile of 8", up_slots_pick(NULL, 8, &why) == 8 && !strcmp(why, "game profile upload_slots"));
     CHECK("the override wins", up_slots_pick("3", 8, &why) == 3 && !strcmp(why, "DM_NVN_UP_SLOTS"));
-    CHECK("held to 8", up_slots_pick("20", 3, &why) == 8 && strstr(why, "held"));
+    CHECK("held to 16", up_slots_pick("20", 3, &why) == 16 && strstr(why, "held"));
     CHECK("held to 3", up_slots_pick("1", 8, &why) == 3 && strstr(why, "held"));
     CHECK("not a number: the profile's", up_slots_pick("8x", 5, &why) == 5 && strstr(why, "not a number"));
     CHECK("empty: the profile's", up_slots_pick("", 8, &why) == 8);

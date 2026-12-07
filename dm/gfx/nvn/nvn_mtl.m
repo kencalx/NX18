@@ -206,10 +206,10 @@ enum { SUB_FLIGHT_MAX = 128 };
 static id<MTL4CommandAllocator> g_alloc4[ALLOC_MAX]; static int g_alloc_n, g_alloc_cur;   // Command allocator pool of the main submission: at start pick one the GPU has finished with, create a new one if there is none (wait only at the cap)
 // Upload batch slots (adapted from MacNativeGames 6ecb27c1 (MIT)): each upload batch takes the next slot in rotation, and up_begin waits until that slot's previous batch has come
 // back. With 3 slots the submit thread can be at most 3 batches ahead of the GPU; a game that makes many new textures a frame, in several batches, then waits for a slot while the
-// GPU idles (MacNativeGames measured Breath of the Wild 1.9.0 at about 6 ms a frame of such waits with 3, 0.0-0.2 ms with 8). g_up_nslots of UP_SLOTS_MAX rotate, decided once in
+// GPU idles (MacNativeGames measured Breath of the Wild 1.9.0 at about 6 ms a frame of such waits with 3, 0.0-0.2 ms with 8; Kingdom Come: Deliverance needed 16 on iPad mini). g_up_nslots of UP_SLOTS_MAX rotate, decided once in
 // mtl_init before any batch (up_slots_pick: DM_NVN_UP_SLOTS, else the profile's upload_slots, else 3) and fixed for the run, as up_seq_back maps a batch number to its slot by it.
 // The waits show in DM_NVN_WAITS=1's [waits] line as 'upload slot'
-#define UP_SLOTS_MAX 8
+#define UP_SLOTS_MAX 16
 enum { UP_SLOTS_MIN = 3 };
 static id<MTL4CommandAllocator> g_up_alloc4[UP_SLOTS_MAX]; static unsigned g_up_nslots = UP_SLOTS_MIN;
 // The slot count from the profile's value and DM_NVN_UP_SLOTS (env, NULL when unset): a whole number there wins, held to UP_SLOTS_MIN..UP_SLOTS_MAX; unset, empty or not a number,
@@ -217,7 +217,7 @@ static id<MTL4CommandAllocator> g_up_alloc4[UP_SLOTS_MAX]; static unsigned g_up_
 static unsigned up_slots_pick(const char *env, long profile, const char **why) {
     long v = profile; *why = profile == UP_SLOTS_MIN ? "the default" : "game profile upload_slots";
     if (env && *env) { char *end; long e = strtol(env, &end, 10);
-        if (end != env && !*end) { v = e; *why = e < UP_SLOTS_MIN || e > UP_SLOTS_MAX ? "DM_NVN_UP_SLOTS, held to 3 to 8" : "DM_NVN_UP_SLOTS"; }
+        if (end != env && !*end) { v = e; *why = e < UP_SLOTS_MIN || e > UP_SLOTS_MAX ? "DM_NVN_UP_SLOTS, held to 3 to 16" : "DM_NVN_UP_SLOTS"; }
         else *why = profile == UP_SLOTS_MIN ? "DM_NVN_UP_SLOTS is not a number, so the default" : "DM_NVN_UP_SLOTS is not a number, so game profile upload_slots"; }
     return (unsigned)(v < UP_SLOTS_MIN ? UP_SLOTS_MIN : v > UP_SLOTS_MAX ? UP_SLOTS_MAX : v);
 }

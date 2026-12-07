@@ -452,11 +452,11 @@ class UploadSlots(unittest.TestCase):   # upload batch slots in rotation (nvn_mt
 
     def test_values_and_the_default(self):
         self.assertEqual(self.macro(''), ['#define DM_GAME_UPLOAD_SLOTS 3'])   # without the key: 3, every other game as before
-        for v in ('3', '5', '8'):
+        for v in ('3', '5', '8', '16'):
             self.assertEqual(self.macro(f'upload_slots\t{v}\n'), [f'#define DM_GAME_UPLOAD_SLOTS {v}'], v)
-        for v in ('2', '9', '0', '-1', 'on', '8x', ''):
+        for v in ('2', '17', '0', '-1', 'on', '8x', ''):
             rc, out = header(f'upload_slots\t{v}\n')
-            self.assertNotEqual(rc, 0, v); self.assertIn('upload_slots must be a number of slots from 3 to 8', out, v)
+            self.assertNotEqual(rc, 0, v); self.assertIn('upload_slots must be a number of slots from 3 to 16', out, v)
 
     def test_profiles_that_set_it(self):   # Breath of the Wild alone, and it names the key in its README; Tears of the Kingdom keeps 3 (no gain measured)
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))

@@ -217,8 +217,8 @@ def header_one(g):
     if pik not in ('on', 'off'): sys.exit(f'{g.id}: pool_ids_8k must be on or off: {pik}')
     gtb = g.get('ghost_table', '512')   # textures of finalized texture objects replay still resolves, at most, the least recently used going first (nvn_mtl.m ghost_cap; DM_NVN_GHOST overrides): 64 to 8192
     if not (gtb.isdigit() and 64 <= int(gtb) <= 8192): sys.exit(f'{g.id}: ghost_table must be a number of textures from 64 to 8192 (512 without the key): {gtb}')
-    upsl = g.get('upload_slots', '3')   # upload batch slots in rotation, how many batches the submit thread may be ahead of the GPU (nvn_mtl.m up_slots_pick; DM_NVN_UP_SLOTS overrides): 3 to 8
-    if not (upsl.isdigit() and 3 <= int(upsl) <= 8): sys.exit(f'{g.id}: upload_slots must be a number of slots from 3 to 8 (3 without the key): {upsl}')
+    upsl = g.get('upload_slots', '3')   # upload batch slots in rotation, how many batches the submit thread may be ahead of the GPU (nvn_mtl.m up_slots_pick; DM_NVN_UP_SLOTS overrides): 3 to 16
+    if not (upsl.isdigit() and 3 <= int(upsl) <= 16): sys.exit(f'{g.id}: upload_slots must be a number of slots from 3 to 16 (3 without the key): {upsl}')
     utp = g.get('ue_texture_pool', '0')   # Unreal's r.Streaming.PoolSize in MB, raised to this on the Mac (hle_uecvar.c; DM_UE_TEXTURE_POOL overrides, and turns it on for iOS): 0 = the game's own pool
     if not utp.isdigit(): sys.exit(f"{g.id}: ue_texture_pool must be megabytes (0 = the game's own pool): {utp}")
     ufb = g.get('ue_fence_block_ms', '0')   # Unreal's g.TimeToBlockOnRenderFence in ms, written to this (hle_uecvar.c; DM_UE_FENCE_BLOCK_MS overrides): 0 = the game's own (1)

@@ -581,11 +581,12 @@ static void signal_overwritten(int node) {
     NVNcommandHandle ph=P(nvnCommandBufferEndRecording)(&commands[1]);
     nvn_queue_test_hold(1);   // both jobs are queued before the replay takes either
     job cj,pj; enqueue(&cj,&queues[0],ch); int cr=returned(&cj,250000000ull); enqueue(&pj,&queues[1],ph); int pr=returned(&pj,250000000ull);
-    uint64_t f0=mtl_last_fence();
+    uint64_t f0=mtl_last_fence(), cn0=atomic_load(&nq_stat_coal_nodes);
     nvn_queue_test_hold(0);
     int released=receipt_encoded(&consumed,1000000000ull) && receipt_encoded(&produced,1000000000ull);
     CHECK(cr && pr && released,"the wait for the overwritten value is released at the producer's encode, while the GPU is held");
-    CHECK(mtl_last_fence()-f0==4,"four submissions: the producer's two writes of one event in two, and the consumer's work before and after its wait");
+    uint64_t cn=atomic_load(&nq_stat_coal_nodes)-cn0;
+    CHECK(cn<=1 && mtl_last_fence()-f0==4-cn,"submissions match the producer's two writes plus the consumer's nodes (coalesced if WRITE 1 encoded first)");
     gate.signaledValue=1;   // always release the GPU before cleanup
     int done=landed(&produced,5000000000ull) && landed(&consumed,2000000000ull);
     if(!done) { P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,1); done=landed(&consumed,5000000000ull); }   // rescue before failing
@@ -595,6 +596,67 @@ static void signal_overwritten(int node) {
     if(!done) _Exit(2);
     P(nvnSyncFinalize)(&consumed); P(nvnSyncFinalize)(&produced);
     nq_signal_node=saved;
+}
+// Coalescing consecutive NQ_COMMANDS nodes across already-satisfied mid-buffer waits (nvn_queue.inc nq_coalesce_on, DM_NVN_NQ_COALESCE):
+// ready waits absorb into one Metal submission (on) instead of splitting per wait (off), while an unsatisfied wait still splits the job in order
+static void case_coalesce(void) {
+    int saved=nq_coalesce_on();
+    uint32_t *dst=(uint32_t *)(memory+66000); uint64_t dst_addr=source_addr+(66000-65536);
+    for(int on=1;on>=0;on--) {
+        printf("CASE mid-buffer wait coalescing (%s)\n",on?"on":"off");
+        nq_coalesce=on;
+        P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,7);
+        NVNsync ready_sync, done_sync; P(nvnSyncInitialize)(&ready_sync,&device); P(nvnSyncInitialize)(&done_sync,&device);
+        P(nvnQueueFenceSync)(&queues[0],&ready_sync,NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE,0);
+        CHECK(landed(&ready_sync,5000000000ull),"ready sync published");
+        memset(dst,0,32);
+        begin_cmd(0);
+        for(uint32_t i=0;i<8;i++) {
+            uint32_t v=0x5100u+i;
+            P(nvnCommandBufferUpdateUniformBuffer)(&commands[0],dst_addr+i*4,4,0,4,&v);
+            if(i<7) {
+                if(i&1) P(nvnCommandBufferWaitSync)(&commands[0],&ready_sync);
+                else P(nvnCommandBufferWaitEvent)(&commands[0],&event,NVN_EVENT_WAIT_MODE_EQUAL,7);
+            }
+        }
+        P(nvnCommandBufferFenceSync)(&commands[0],&done_sync,NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE,0);
+        uint64_t f0=mtl_last_fence(), cn0=atomic_load(&nq_stat_coal_nodes), cw0=atomic_load(&nq_stat_coal_waits);
+        job j; enqueue(&j,&queues[0],P(nvnCommandBufferEndRecording)(&commands[0])); int r=returned(&j,250000000ull);
+        require_returned(&j,r); int done=landed(&done_sync,5000000000ull);
+        CHECK(r && done,"8-segment command buffer with 7 ready waits completes"); if(!done) _Exit(2);
+        CHECK(mtl_last_fence()-f0==(on?1u:8u),on?"on: 8 segments across 7 ready waits coalesce into 1 submission":"off: 8 segments replay as 8 submissions");
+        CHECK(atomic_load(&nq_stat_coal_nodes)-cn0==(on?7u:0u) && atomic_load(&nq_stat_coal_waits)-cw0==(on?7u:0u),on?"coalesced node and wait counters match (7 and 7)":"off: counters stay 0");
+        int bytes_ok=1; for(uint32_t i=0;i<8;i++) bytes_ok&=dst[i]==(0x5100u+i);
+        CHECK(bytes_ok,"all 8 segments wrote their payloads in order");
+        P(nvnSyncFinalize)(&ready_sync); P(nvnSyncFinalize)(&done_sync);
+    }
+    // Unsatisfied wait in the middle: 2 ready segments coalesce into submission 1, wait parks, then after signal 2 more ready segments coalesce into submission 2
+    printf("CASE mid-buffer wait coalescing stops at an unsatisfied wait\n");
+    nq_coalesce=1;
+    P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,1);
+    P(nvnEventSignal)(&event2,NVN_EVENT_SIGNAL_MODE_WRITE,0);
+    memset(dst,0,16);
+    NVNsync mid_sync, end_sync; P(nvnSyncInitialize)(&mid_sync,&device); P(nvnSyncInitialize)(&end_sync,&device);
+    begin_cmd(0);
+    uint32_t v0=0x6100u, v1=0x6101u, v2=0x6102u, v3=0x6103u;
+    P(nvnCommandBufferUpdateUniformBuffer)(&commands[0],dst_addr+0,4,0,4,&v0);
+    P(nvnCommandBufferWaitEvent)(&commands[0],&event,NVN_EVENT_WAIT_MODE_EQUAL,1);
+    P(nvnCommandBufferUpdateUniformBuffer)(&commands[0],dst_addr+4,4,0,4,&v1);
+    P(nvnCommandBufferWaitEvent)(&commands[0],&event2,NVN_EVENT_WAIT_MODE_EQUAL,1);
+    P(nvnCommandBufferUpdateUniformBuffer)(&commands[0],dst_addr+8,4,0,4,&v2);
+    P(nvnCommandBufferWaitEvent)(&commands[0],&event,NVN_EVENT_WAIT_MODE_EQUAL,1);
+    P(nvnCommandBufferUpdateUniformBuffer)(&commands[0],dst_addr+12,4,0,4,&v3);
+    P(nvnCommandBufferFenceSync)(&commands[0],&end_sync,NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE,0);
+    uint64_t f0=mtl_last_fence();
+    job j; enqueue(&j,&queues[0],P(nvnCommandBufferEndRecording)(&commands[0])); int r=returned(&j,250000000ull);
+    CHECK(r && !receipt_encoded(&end_sync,100000000ull),"unsatisfied middle wait parks the tail");
+    CHECK(mtl_last_fence()-f0==1,"prefix coalesced into 1 submission before the unsatisfied wait");
+    P(nvnEventSignal)(&event2,NVN_EVENT_SIGNAL_MODE_WRITE,1);
+    require_returned(&j,r); int done=landed(&end_sync,5000000000ull);
+    CHECK(done && mtl_last_fence()-f0==2,"tail coalesced into 1 more submission (2 total) after the wait released");
+    CHECK(dst[0]==v0 && dst[1]==v1 && dst[2]==v2 && dst[3]==v3,"all 4 segments wrote in order across the split");
+    P(nvnSyncFinalize)(&mid_sync); P(nvnSyncFinalize)(&end_sync);
+    nq_coalesce=saved;
 }
 static int env_is(const char *k,const char *v) { const char *e=getenv(k); return e && !strcmp(e,v); }
 // Waits until the replay has taken every queued job (each job's nodes are back in the free list or freed when its queue's first job moves on)
@@ -947,6 +1009,7 @@ int main(void) { @autoreleasepool {
     event_mirror_publication();
     signals_in_node(1); signals_in_node(0);
     signal_overwritten(1); signal_overwritten(0);
+    case_coalesce();
     CHECK(!posix_memalign((void **)&memory2,getpagesize(),524288),"second pool storage allocated"); if(!memory2) return 2; memset(memory2,0,524288);
     P(nvnMemoryPoolBuilderSetStorage)(&pb,memory2,524288); CHECK(P(nvnMemoryPoolInitialize)(&pool2,&pb),"second memory pool initialized");
     { int good=1; for(int i=0;i<2000;i++) { P(nvnEventBuilderSetStorage)(&eb,&pool2,16*i); good&=P(nvnEventInitialize)(&evs[i],&eb); } CHECK(good,"2,000 events initialized"); }

@@ -827,6 +827,7 @@ t_up_slot_count: t_up_slot_count.m $(MTL_T_DEP)
 check_t_up_slot_count: t_up_slot_count
 	MTL_DEBUG_LAYER=1 ./t_up_slot_count
 	DM_NVN_UP_SLOTS=8 MTL_DEBUG_LAYER=1 ./t_up_slot_count
+	DM_NVN_UP_SLOTS=16 MTL_DEBUG_LAYER=1 ./t_up_slot_count
 	DM_NVN_UP_SLOTS=8 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_up_slot_count
 	DM_NVN_UP_SLOTS=8 DM_NVN_STAGE_POOL_MB=0 MTL_DEBUG_LAYER=1 ./t_up_slot_count
 .PHONY: check_t_stage_pool
