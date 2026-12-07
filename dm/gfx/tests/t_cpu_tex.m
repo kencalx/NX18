@@ -365,6 +365,81 @@ static void fault_dedup_shared_page(void) {
     nvn_dirty_remove_range(mem); nvn_dirty_remove_range(mem + 4096); nvn_dirty_remove_range(mem + 8192);
     munmap(mem, pg);
 }
+// Unprotect-on-finalize (nvn_dirty_hold_protect / nvn_dirty_unhold): finalizing the last live handle of an NvPkg immediately releases its write-protection lease and evicts it from
+// g_pkg_share (even while defer_obj_release keeps the NvPkg alive for an in-flight GPU submission), so reusing the freed storage for the next streamed texture takes 0 WP faults and
+// never resurrects stale pixels from the dying NvPkg. Shared aliases keep protection until the last live holder finalizes.
+static void pkg_finalize_unhold(void) {
+    crash_install();
+    const size_t len = 4 << 20, pg = (size_t)getpagesize(), off = 4 * pg;
+    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "pkg-unhold: pool initialized");
+    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetWidth(&tb, 256); h_nvnTextureBuilderSetHeight(&tb, 256); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, (ptrdiff_t)off);
+    NVNtexture texA = {0};
+    memset(mem + off, 0xAA, 256 * 256 * 4);
+    CHECK(h_nvnTextureInitialize(&texA, &tb), "pkg-unhold: texA initialized");
+    tex_t *tA = (tex_t *)&texA;
+    mtl_tex_cpu_written(tA); nvn_ft_del(tA->serial);
+    mtl_sub_begin();
+    id<MTLTexture> mtA = tex_mtl(tA);
+    CHECK(mtA != nil, "pkg-unhold: texA uploaded");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pkg-unhold: texA submission committed");
+    NvPkg *pkA = tex_get(tA->serial);
+    CHECK(pkA && [pkA isKindOfClass:[NvPkg class]] && pkA->wp.span != NULL, "pkg-unhold: texA holds WP lease");
+    // Finalize texA WITHOUT draining defer_release: pkA is still alive on the deferred-release queue, yet its pages must already be writable and evicted from g_pkg_share
+    uint64_t uhc0, uhp0, uhc1, uhp1, fa0, pr0, fa1, pr1;
+    nvn_dirty_unhold_stats(&uhc0, &uhp0); nvn_dirty_stats(&fa0, &pr0);
+    h_nvnTextureFinalize(&texA);
+    nvn_dirty_unhold_stats(&uhc1, &uhp1);
+    CHECK(uhc1 > uhc0 && uhp1 - uhp0 >= (tA->L.size / pg), "pkg-unhold: finalize immediately unheld texA pages");
+    // Overwrite all of texA's storage directly on CPU: must take ZERO WP faults
+    memset(mem + off, 0xBB, tA->L.size);
+    nvn_dirty_stats(&fa1, &pr1);
+    CHECK(fa1 == fa0, "pkg-unhold: overwriting finalized texture storage takes 0 WP faults");
+    // Create texB at the EXACT same (pool, offset, shape) while pkA is still in defer_release: must NOT resurrect pkA or sample stale 0xAA bytes
+    NVNtexture texB = {0};
+    CHECK(h_nvnTextureInitialize(&texB, &tb), "pkg-unhold: texB initialized at same storage/shape");
+    tex_t *tB = (tex_t *)&texB;
+    mtl_tex_cpu_written(tB); nvn_ft_del(tB->serial);
+    mtl_sub_begin();
+    id<MTLTexture> mtB = tex_mtl(tB);
+    CHECK(mtB != nil && mtB != mtA, "pkg-unhold: texB uploaded into fresh MTLTexture (did not resurrect dying pkA)");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pkg-unhold: texB submission committed");
+    NvPkg *pkB = tex_get(tB->serial);
+    CHECK(pkB && pkB != pkA && pkB->wp.span != NULL, "pkg-unhold: texB has its own NvPkg and WP lease");
+    id<MTLCommandQueue> q = [g_dev newCommandQueue];
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:mtB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256];
+    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const uint8_t *px = (const uint8_t *)rb.contents;
+    CHECK(px[0] == 0xBB && px[1] == 0xBB && px[2] == 0xBB && px[3] == 0xBB, "pkg-unhold: GPU texture B holds new 0xBB pixels, not stale 0xAA");
+    // Shared alias: texC shares pkB via g_pkg_share; finalizing texB keeps pages protected until texC also finalizes
+    NVNtexture texC = {0};
+    CHECK(h_nvnTextureInitialize(&texC, &tb), "pkg-unhold: texC alias initialized");
+    tex_t *tC = (tex_t *)&texC;
+    mtl_tex_cpu_written(tC); nvn_ft_del(tC->serial);
+    mtl_sub_begin();
+    id<MTLTexture> mtC = tex_mtl(tC);
+    CHECK(mtC == mtB && tex_get(tC->serial) == pkB, "pkg-unhold: texC adopts live pkB via g_pkg_share");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pkg-unhold: texC submission committed");
+    h_nvnTextureFinalize(&texB);
+    nvn_dirty_stats(&fa0, &pr0);
+    mem[off] = 0xCC;   // texC is still live: must fault!
+    nvn_dirty_stats(&fa1, &pr1);
+    CHECK(fa1 > fa0, "pkg-unhold: finalizing one of two shared aliases keeps pages protected for the remaining live alias");
+    h_nvnTextureFinalize(&texC);
+    nvn_dirty_stats(&fa0, &pr0);
+    memset(mem + off, 0xDD, tC->L.size);
+    nvn_dirty_stats(&fa1, &pr1);
+    CHECK(fa1 == fa0, "pkg-unhold: finalizing the last shared alias unprotects all pages (0 faults)");
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
+    defer_drain(); munmap(mem, len);
+}
 static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
 static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu); defer_drain(); } }   // the GPU passed every fence
 // The GPU's first write over a texture taken from its storage (cpu_unc_drop): every serial that held the package now holds its texture, the package goes, and the serials go one by
@@ -590,6 +665,6 @@ int main(int argc, const char **argv) { @autoreleasepool {
     own.serial = 900002; mtl_tex_init(&own); moved = own; own.magic = 0; mtl_tex_release(&moved);
     CHECK(!nvn_hm_get(&g_tex_live, &moved.serial), "a copy outliving the object it was initialized in ends the texture");
     retired_classification(); descriptor_replacement(); defer_drain_wait_inflight();
-    if (argc > 1 && !strcmp(argv[1], "--metal")) { mtl_init(); finalized_upload(0); finalized_upload(1); for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); poll_beside(); ft_no_double_track(); edge_poll_stops_fault_storm(); fault_dedup_shared_page(); handover_holders(); handover_during_finalize(); image_over_3d(0); image_over_3d(1); }
+    if (argc > 1 && !strcmp(argv[1], "--metal")) { mtl_init(); finalized_upload(0); finalized_upload(1); for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); poll_beside(); ft_no_double_track(); edge_poll_stops_fault_storm(); fault_dedup_shared_page(); pkg_finalize_unhold(); handover_holders(); handover_during_finalize(); image_over_3d(0); image_over_3d(1); }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

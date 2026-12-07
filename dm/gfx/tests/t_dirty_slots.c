@@ -227,6 +227,119 @@ static void test_adjacent_multi_range_span(void) {
     munmap(blk, map_sz);
 }
 
+static void test_hold_unhold(void) {
+    size_t pg = (size_t)getpagesize();
+    size_t map_sz = 8 * pg;
+    uint8_t *blk = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (blk == MAP_FAILED) { perror("mmap"); exit(2); }
+    nvn_dirty_add_range(blk, map_sz);
+
+    // 1. Basic hold + unhold: zero WP faults when writing released pages, and no spurious dirty stamp.
+    uint64_t f0, p0, f1, p1, uc0, up0, uc1, up1;
+    nvn_dirty_stats(&f0, &p0); nvn_dirty_unhold_stats(&uc0, &up0);
+    nvn_dirty_hold h1 = {0};
+    uint64_t st0 = nvn_dirty_now();
+    EXPECT("hold_protect succeeds on single range", 1, nvn_dirty_hold_protect(blk, 4 * pg, NVN_WP_PKG_UP, &h1));
+    nvn_dirty_unhold(&h1);
+    EXPECT("unhold does not stamp pages dirty", 0, nvn_dirty_since(blk, 4 * pg, st0));
+    for (size_t i = 0; i < 4; i++) blk[i * pg] = (uint8_t)(i + 1);
+    nvn_dirty_stats(&f1, &p1); nvn_dirty_unhold_stats(&uc1, &up1);
+    EXPECT("unheld pages take zero WP faults on write", 0, (long long)(f1 - f0));
+    EXPECT("unhold stats count 1 call", 1, (long long)(uc1 - uc0));
+    EXPECT("unhold stats count 4 pages", 4, (long long)(up1 - up0));
+
+    // 2. Re-arm after unhold is a safe no-op (refcount is 0).
+    nvn_dirty_reprotect_held(&h1, NVN_WP_PKG_UP);
+    nvn_dirty_stats(&f0, &p0);
+    blk[0] = 0x11;
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("reprotect_held after unhold does not re-protect dead pages", 0, (long long)(f1 - f0));
+
+    // 3. Overlapping holders in the same range: releasing A leaves shared page protected for B.
+    nvn_dirty_hold hA = {0}, hB = {0};
+    EXPECT("hold A [0..4)", 1, nvn_dirty_hold_protect(blk, 4 * pg, NVN_WP_PKG_UP, &hA));
+    EXPECT("hold B [3..7)", 1, nvn_dirty_hold_protect(blk + 3 * pg, 4 * pg, NVN_WP_PKG_UP, &hB));
+    uint64_t stB = nvn_dirty_now();
+    nvn_dirty_unhold(&hA);
+    nvn_dirty_stats(&f0, &p0);
+    blk[0 * pg] = 1; blk[1 * pg] = 2; blk[2 * pg] = 3;
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("non-shared pages of A take zero faults after A unholds", 0, (long long)(f1 - f0));
+    blk[3 * pg] = 4;
+    nvn_dirty_stats(&f0, &p0);
+    EXPECT("shared page 3 still faults for live holder B", 1, (long long)(f0 - f1));
+    EXPECT("shared page 3 marks dirty for holder B", 1, nvn_dirty_since(blk + 3 * pg, 4 * pg, stB));
+
+    // 4. Fault while two holders active, re-arm, then one unholds: remaining holder stays protected.
+    nvn_dirty_hold hC = {0};
+    EXPECT("re-acquire hold C on page 3", 1, nvn_dirty_hold_protect(blk + 3 * pg, pg, NVN_WP_PKG_UP, &hC));
+    blk[3 * pg] = 5;   // faults while both B and C hold page 3 (ref == 2)
+    nvn_dirty_reprotect_held(&hB, NVN_WP_PKG_UP);   // re-arms without incrementing ref
+    nvn_dirty_unhold(&hC);   // ref 2 -> 1
+    nvn_dirty_stats(&f0, &p0);
+    blk[3 * pg] = 6;
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("after fault + rearm + C unhold, page 3 still faults for B", 1, (long long)(f1 - f0));
+    nvn_dirty_reprotect_held(&hB, NVN_WP_PKG_UP);
+    nvn_dirty_unhold(&hB);   // ref 1 -> 0 across [3..7)
+    nvn_dirty_stats(&f0, &p0);
+    for (size_t i = 3; i < 7; i++) blk[i * pg] = (uint8_t)(0x20 + i);
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("after B unholds, all of [3..7) takes zero faults", 0, (long long)(f1 - f0));
+
+    // 5. Sticky non-counted protector (NVN_WP_FT) prevents unhold from unprotecting its page.
+    nvn_dirty_hold hS = {0};
+    EXPECT("hold S [0..3)", 1, nvn_dirty_hold_protect(blk, 3 * pg, NVN_WP_PKG_UP, &hS));
+    nvn_dirty_protect_tag(blk + 1 * pg, pg, NVN_WP_FT);
+    nvn_dirty_unhold(&hS);
+    nvn_dirty_stats(&f0, &p0);
+    blk[0 * pg] = 7; blk[2 * pg] = 8;
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("non-sticky pages 0 and 2 take zero faults", 0, (long long)(f1 - f0));
+    blk[1 * pg] = 9;
+    nvn_dirty_stats(&f0, &p0);
+    EXPECT("sticky NVN_WP_FT page 1 still faults after counted unhold", 1, (long long)(f0 - f1));
+
+    // 6. Range removal + slot reuse at the exact same address: stale unhold is a no-op (born guard).
+    nvn_dirty_hold hOld = {0}, hNew = {0};
+    EXPECT("hold Old on pool 1", 1, nvn_dirty_hold_protect(blk, 2 * pg, NVN_WP_PKG_UP, &hOld));
+    nvn_dirty_remove_range(blk);
+    nvn_dirty_add_range(blk, map_sz);
+    EXPECT("hold New on pool 2 at same address", 1, nvn_dirty_hold_protect(blk, 2 * pg, NVN_WP_PKG_UP, &hNew));
+    nvn_dirty_unhold(&hOld);   // stale born: must not touch pool 2
+    nvn_dirty_stats(&f0, &p0);
+    blk[0] = 0x33;
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("stale unhold from removed pool does not unprotect new pool at same address", 1, (long long)(f1 - f0));
+    nvn_dirty_unhold(&hNew);
+    nvn_dirty_remove_range(blk);
+
+    // 7. Adjacent 4 KB-aligned pools sharing a 16 KB host page: unholding pool 1 leaves shared page protected for pool 2.
+    uint8_t *pA = blk, *pB = blk + pg + GUEST_PAGE_SIZE;
+    nvn_dirty_add_range(pA, pg + GUEST_PAGE_SIZE);
+    nvn_dirty_add_range(pB, 2 * pg - GUEST_PAGE_SIZE);
+    nvn_dirty_hold hPA = {0}, hPB = {0};
+    EXPECT("hold adjacent pool A", 1, nvn_dirty_hold_protect(pA, pg + GUEST_PAGE_SIZE, NVN_WP_PKG_UP, &hPA));
+    EXPECT("hold adjacent pool B", 1, nvn_dirty_hold_protect(pB, 2 * pg - GUEST_PAGE_SIZE, NVN_WP_PKG_UP, &hPB));
+    nvn_dirty_unhold(&hPA);
+    nvn_dirty_stats(&f0, &p0);
+    pA[0] = 0x41;   // exclusive page 0 of pool A
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("exclusive page of pool A takes zero faults after A unholds", 0, (long long)(f1 - f0));
+    pB[0] = 0x42;   // shared host page 1 (also held by pool B)
+    nvn_dirty_stats(&f0, &p0);
+    EXPECT("shared boundary page still faults for adjacent pool B", 1, (long long)(f0 - f1) >= 1);
+    nvn_dirty_reprotect_held(&hPB, NVN_WP_PKG_UP);
+    nvn_dirty_unhold(&hPB);
+    nvn_dirty_stats(&f0, &p0);
+    pB[0] = 0x43; pB[pg] = 0x44;
+    nvn_dirty_stats(&f1, &p1);
+    EXPECT("after adjacent pool B unholds too, shared boundary page takes zero faults", 0, (long long)(f1 - f0));
+    nvn_dirty_remove_range(pA);
+    nvn_dirty_remove_range(pB);
+    munmap(blk, map_sz);
+}
+
 int main(void) {
     crash_install();
 
@@ -355,6 +468,7 @@ int main(void) {
     }
     test_cache_slot_reuse();
     test_adjacent_multi_range_span();
+    test_hold_unhold();
     {
         uint8_t *tp = mmap(NULL, 5 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (tp == MAP_FAILED) { perror("mmap"); exit(2); }

@@ -13,6 +13,11 @@ int nvn_dirty_tracked(const void *addr, size_t len);
 enum { NVN_WP_OTHER = 0, NVN_WP_PKG_UP = 1, NVN_WP_PKG_EDGE = 2, NVN_WP_FT = 3, NVN_WP_GWS = 4, NVN_WP_SPARSE = 5, NVN_WP_VC = 6, NVN_WP_N = 7 };
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
 void nvn_dirty_protect_tag(const void *addr, size_t len, int src); // The same, tagging newly-protected pages with caller source src (NVN_WP_*)
+typedef struct { const void *span; uint64_t born; uintptr_t lo, hi; } nvn_dirty_hold; // Refcounted protection lease on a single tracked range (safe across range removal/reuse via born)
+int nvn_dirty_hold_protect(const void *addr, size_t len, int src, nvn_dirty_hold *out); // Protect and acquire one refcount hold; returns 1 if held (caller must pair with nvn_dirty_unhold), 0 if sticky fallback
+void nvn_dirty_reprotect_held(const nvn_dirty_hold *h, int src);   // Re-arm read-only protection on an already-held span without incrementing its refcount
+void nvn_dirty_unhold(const nvn_dirty_hold *h);                    // Release one refcount hold; batch-unprotects pages whose refcount hits 0 (and no overlapping range holds) without stamping
+void nvn_dirty_unhold_stats(uint64_t *calls, uint64_t *pages);     // Cumulative: nvn_dirty_unhold calls that unprotected pages, and pages unprotected on release
 void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile: a later write to one moves nvn_dirty_sparse_writes
 uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way
 uint64_t nvn_dirty_now(void);                                      // Current generation: take the content's stamp before nvn_dirty_protect and before reading it
