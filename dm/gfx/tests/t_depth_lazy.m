@@ -49,6 +49,7 @@ static void make_in(tex_t *t, pool_t *pool, uint64_t serial, int format, unsigne
 }
 static int live_entry(uint64_t k) { pthread_mutex_lock(&g_smu); int r = nvn_hm_get(&g_by_serial, &k) != NULL; pthread_mutex_unlock(&g_smu); return r; }
 static int ghost_entry(uint64_t k) { pthread_mutex_lock(&g_smu); int r = nvn_hm_get(&g_ghost, &k) != NULL; pthread_mutex_unlock(&g_smu); return r; }
+static int rh_parked(id o) { NvRecycledHeap *rh = o ? objc_getAssociatedObject(o, &g_rh_owner_key) : nil; return rh && !rh->heap; }
 static int rh_waits(id h) { int w = 0; os_unfair_lock_lock(&g_rh_lk); for (unsigned i = 0; h && i < g_rh_n && !w; i++) w = g_rh[i].heap == (__bridge void *)h; os_unfair_lock_unlock(&g_rh_lk); return w; }   // a recycled heap handed back for reuse
 // A game thread's Finalize of g_race_pool landing once a whole clear has read the pool as live (nvn_mtl.m g_pool_read_after), once; and the texture object's own Finalize after it
 // when g_race_tex is set
@@ -502,7 +503,7 @@ int main(void) { @autoreleasepool {
             lp.magic = 0; mtl_alias_drop_pool(&lp);   // nvnMemoryPoolFinalize: the magic goes, then the replay forgets the pool
             CHECK(!live_entry(pa.serial) && !live_entry(pb.serial) && !live_entry(pc.serial), "the pool's Finalize ends the three texture objects' entries");
             drains();
-            CHECK(!wa && !wb, "once the GPU is done with them, the lazy texture and the normal one are freed though their objects live on");
+            CHECK(!wa && (!wb || rh_parked(wb)), "once the GPU is done with them, the lazy texture is freed and the normal one is retired (freed or parked in recycled list) though their objects live on");
             CHECK(atomic_load(&g_lz_tiles) == tiles0 && atomic_load(&g_lz_live) == live0 + 1, "the lazy one's tiles back to the heaps; the pinned one stays");
             uint64_t whole1 = atomic_load(&g_lz_whole), kept1 = atomic_load(&g_lz_kept); hold_free();
             t_clear_ds(&pc, 1, 0, (p_scissor){0});   // a whole clear to 1 of the pinned one, after its pool's Finalize
@@ -544,7 +545,8 @@ int main(void) { @autoreleasepool {
             snprintf(l, sizeof l, "the racing clear (%s): the normal texture is retired, kept until the submission in flight completes, its heap not handed out before", who);
             CHECK(wn && !rh_waits(wh), l);
             mtl_sub_commit(); mtl_drain(); unhold();
-            snprintf(l, sizeof l, "the racing clear (%s): then freed, and the lazy one", who); CHECK(!wn && !wl, l);
+            snprintf(l, sizeof l, "the racing clear (%s): then retired (freed or parked in recycled list), and the lazy one freed", who); CHECK((!wn || (rh_parked(wn) && rh_waits(wh))) && !wl, l);
+            { int nt = 0; rh_trim_all(&nt); drains(); snprintf(l, sizeof l, "the racing clear (%s): trimming recycled list frees the parked texture", who); CHECK(!wn, l); }
             if (!between) mtl_tex_release(&pz);
         }
     }

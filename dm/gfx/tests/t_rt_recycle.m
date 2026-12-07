@@ -179,12 +179,21 @@ int main(void) { @autoreleasepool {
         @autoreleasepool { id<MTLTexture> ts = tex_mtl(&s); wt = ts; wh = ts.heap; CHECK(ts && ts.heap, "the target is placed in a heap of its own"); }
         pool.magic = 0; mtl_alias_drop_pool(&pool);   // nvnMemoryPoolFinalize: the magic goes, then the replay forgets the pool
         settle();
-        CHECK(!wt, "the texture of a finalized pool is freed while the game's texture object is still live");
-        CHECK(wh && waiting() == w0 + 1, "its heap waits in the recycled list once the submission in flight has completed");
+        CHECK(!tex_get(s.serial) && wh && waiting() == w0 + 1, "the finalized pool's target leaves the live table and its heap waits in the recycled list");
         @autoreleasepool { CHECK(tex_mtl(&s) == nil, "a look at the texture after its pool is gone makes nothing"); }
         pool.magic = MAGIC('P','O','O','L');
         mtl_tex_release(&s); settle();
         CHECK(waiting() == w0 + 1, "the object's later finalize frees nothing more");
+        // Exact-descriptor reuse: takes the parked resident texture directly with zero residency adds/removes and clears its old pixels
+        { uint64_t tr0 = atomic_load(&g_rh_tex_reused), add0 = atomic_load(&g_res_add_seq);
+          tex_t s2 = target(&pool, 95011, 0, 1024, 1024); mtl_tex_init(&s2);
+          id<MTLTexture> t2 = tex_mtl(&s2);
+          CHECK(t2 && t2 == wt && t2.heap == wh && atomic_load(&g_rh_tex_reused) == tr0 + 1, "exact descriptor reuses the parked resident texture directly");
+          CHECK(atomic_load(&g_res_add_seq) == add0, "reusing the parked resident texture adds nothing to the residency queue");
+          CHECK(all_zero(t2), "and clears it as a fresh allocation");
+          t2 = nil; mtl_tex_release(&s2); mtl_alias_drop_pool(&pool); settle();
+          int nt = 0; rh_trim_all(&nt); settle();
+          CHECK(!wt && !wh, "trimming the recycled list frees both the parked texture and its heap"); }
     }
     {   // the census (mem_census, DM_CTL restop) reads the textures a live entry, a finalized serial's entry and the deferred-release queue alone hold, each retained while it reads it
         // (its tables hold bare pointers, and a texture freed meanwhile crashed a census run during a load, upstream NXNative 8b830abb1), and writes every line. Textures that are no

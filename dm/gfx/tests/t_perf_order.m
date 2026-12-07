@@ -503,16 +503,30 @@ static void hoists(id<MTLLibrary> lib) {
     serial_put(cp.serial,cs);
     void *mem=NULL; if(posix_memalign(&mem,getpagesize(),getpagesize())) abort(); memset(mem,0,getpagesize()); mtl_pool_add(mem,getpagesize());
     tex_t t=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
-    for(int hazard=0;hazard<2;hazard++) {
-        chain c={0}; rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
+    for(int mode=0;mode<4;mode++) {
+        chain c={0}; rt(&c,&t,-1,NULL);
+        if(mode==3) { p_clear_color cc={.index=0,.mask=0xf,.rgba={0,0,1,1}}; emit(&c,OP_CLEAR_COLOR,&cc,sizeof cc); }
+        bind(&c,&pg,3); bind(&c,&cp,32);
         p_bind_buf b={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&c,OP_BIND_SSBO,&b,sizeof b);
 
         triangle(&c);
-        if(hazard) { uint32_t bits=~0u; emit(&c,OP_BARRIER,&bits,sizeof bits); }
+        if(mode==1) { uint32_t bits=~0u; emit(&c,OP_BARRIER,&bits,sizeof bits); }
+        if(mode==2) { uint64_t rc[2]={NVN_COUNTER_TYPE_TIMESTAMP,(uint64_t)mem+256}; emit(&c,OP_REPORT_COUNTER,rc,sizeof rc); uint64_t rz=NVN_COUNTER_TYPE_TIMESTAMP; emit(&c,OP_RESET_COUNTER,&rz,sizeof rz); }
+        p_dispatch d={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&d,sizeof d); triangle(&c);
+        *(uint32_t *)mem=0;
+        uint64_t before=g_csh_moved, passes0=g_stat_pass; execute(&c);
+        CHECK(mode==0?"independent dispatch hoisted once":mode==1?"independent dispatch hoisted across OP_BARRIER":mode==2?"independent dispatch hoisted across counter report/reset":"independent dispatch hoisted with pending color clear",g_csh_moved-before==cshoist_on());
+        if(mode==3 && cshoist_on()) CHECK("pending color clear does not open a spurious clear-only pass",g_stat_pass-passes0==1);
+        CHECK("compute writes expected shared memory",*(uint32_t *)mem==73);
+    }
+    {   // A counter report writing to the same address a dispatch writes prevents hoisting that dispatch
+        chain c={0}; rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
+        p_bind_buf b={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&c,OP_BIND_SSBO,&b,sizeof b);
+        triangle(&c);
+        uint64_t rc[2]={NVN_COUNTER_TYPE_TIMESTAMP,(uint64_t)mem}; emit(&c,OP_REPORT_COUNTER,rc,sizeof rc);
         p_dispatch d={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&d,sizeof d); triangle(&c);
         uint64_t before=g_csh_moved; execute(&c);
-        CHECK(hazard?"explicit game barrier prevents hoist":"independent dispatch hoisted once",g_csh_moved-before==(cshoist_on() && !hazard));
-        CHECK("compute writes expected shared memory",*(uint32_t *)mem==73);
+        CHECK("counter report overlapping dispatch write prevents hoist",g_csh_moved==before);
     }
     // Drive the production scanner with stencil writes and a stencil-only read.
     tex_t ds=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_DEPTH32F_STENCIL8,1);
@@ -523,8 +537,12 @@ static void hoists(id<MTLLibrary> lib) {
     S.ds.dw=0; S.ds.st=1; S.ds.zpass_f=NVN_STENCIL_OP_REPLACE; S.st_wmask[0]=255;
     chain next={0}; p_dispatch d={.x=1,.y=1,.z=1}; emit(&next,OP_DISPATCH,&d,sizeof d); emit(&next,OP_END,NULL,0);
     p_draw dw={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.count=3};
-    uint64_t before=g_csh_moved; mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+    uint64_t before=g_csh_moved, h0=g_args_hgen[0], h1=g_args_hgen[1]; mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
     CHECK("stencil read stays after stencil-writing draw",g_csh_moved==before);
+    CHECK("non-hoisting scan preserves graphics argument generations (no AW_RESTORE flush)",g_args_hgen[0]==h0 && g_args_hgen[1]==h1);
+    S.ds.dw=0; S.ds.st=0; R.clear_d=1; before=g_csh_moved; mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+    CHECK("depth/stencil read stays after pending depth clear",g_csh_moved==before);
+    R.clear_d=0;
     g_exec_next=NULL;
     reset(); csh_rng ranges[CSH_RN]; int nr=0;
     p_draw_idx indirect={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.ibuf=(uint64_t)mem,.ind=(uint64_t)mem+512};

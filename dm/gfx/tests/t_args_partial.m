@@ -135,15 +135,20 @@ static void cases(NvShader *fp, NvShader *fq, NvShader *fn_, NvShader *fd, id<MT
     bind_samp(S_CLAMP); st.rep = 0;
     if (P) { pk = args_partial(fp, 1, 1, 0, &tm, &sm); CHECK((pk & ~PK_X) == (PK_TEX | PK_SSBO | PK_SAMP) && tm == 2 && sm == 1, "three changes with blocks of another shader between them: all three in the history"); }
     step_p(fp, 1, "texture, storage and sampler changes over another shader's blocks");
-    // any hard change with them: in full
+    // a registration with a serial bump, or any non-partial hard change: in full; push constants and image bindings are tracked in the partial history (and skipped for shaders without them)
     bind_tex(0, TB); st.t0 = TB;
     { tex_t *tc = calloc(1, sizeof *tc); texture(tc, 2); tc->mem = mem + 0x6000; tc->L.size = 8; mtl_reg_tex(TC, tc, NULL); }
     step_p(fp, 0, "a texture change and a registration");
     bind_tex(0, TA); st.t0 = TA; push(5);
-    step_p(fp, 0, "a texture change and push constants");
+    step_p(fp, 1, "a texture change and push constants (PK_PUSH ignored by PKF_NOPUSH)");
+    { uint8_t w[4]; want_p(w); push(6); cnt a = take(); xdraw(fp, g_ppso, w); cnt b = take();
+      CHECK(P ? b.r - a.r == 1 && b.e == a.e && b.q == a.q : b.e - a.e == 1, P ? "push constants alone on a PKF_NOPUSH shader: zero-copy reuse" : "push constants alone (switch off): full encode"); }
     bind_ssbo(sbb); st.sb = sbb;
     { p_bind_handles b = {.stage=1, .first=0, .n=1}; b.h[0] = TA; state_op(OP_BIND_IMG, &b); }
-    step_p(fp, 0, "a storage change and an image binding");
+    step_p(fp, 1, "a storage change and an image binding (PK_IMG ignored by PKF_NOIMG)");
+    bind_tex(0, TB); st.t0 = TB; args_dirty_w(1, AW_OTHER);
+    step_p(fp, 0, "a texture change and a hard invalidation");
+    bind_tex(0, TA); st.t0 = TA; step_p(fp, 1, "restore texture slot 0");
     // a later pass: the cross-pass rule's block is patched too
     next_pass(); bind_tex(0, TB); st.t0 = TB;
     cnt a = take();

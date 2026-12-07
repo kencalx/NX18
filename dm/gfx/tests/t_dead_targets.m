@@ -762,7 +762,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         submissions();
         pass(7050);
         settle();
-        CHECK(!tex_get(ug.serial) && !wug, "normal upgraded target drawn over and unused is released and freed");
+        CHECK(!tex_get(ug.serial) && (!wug || !shared(wug)), "normal upgraded target drawn over and unused is released from live/sharing tables");
+        { int nt = 0; rh_trim_all(&nt); settle(); CHECK(!wug, "trimming the recycled list frees the parked upgraded target"); }
         CHECK(!tex_get(ua.serial) && !wua && !wraw && g_tu_bytes >= bytes0 + raw_sz, "reinterpret atomic upgraded target drawn over and unused is released, its raw storage freed and counted");
         mtl_tex_release(&ug); mtl_tex_release(&ugo); mtl_tex_release(&ua); mtl_tex_release(&uao);
     }

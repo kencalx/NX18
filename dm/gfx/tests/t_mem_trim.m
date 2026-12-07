@@ -24,6 +24,7 @@ static void settle(void) {   // the deferred releases whose fence has passed run
 }
 static uint64_t g_fake_avail; static uint64_t fake_avail(void) { return g_fake_avail; }   // a stand-in for os_proc_available_memory (the low-headroom trim, DM_NVN_LOW_TRIM)
 static int snaps(void) { int n = 0; for (int i = 0; i < 8; i++) n += g_fbc[i].snap != nil; return n; }
+static int rh_parked(id o) { NvRecycledHeap *rh = o ? objc_getAssociatedObject(o, &g_rh_owner_key) : nil; return rh && !rh->heap; }
 static size_t big_slots(void) { size_t b = 0; for (unsigned i = 0; i < 3; i++) { if (g_up_slot_blk[i].length > UP_SLOT_BLOCK) b += g_up_slot_blk[i].length; b += g_up_slot_over[i].length; } return b; }
 // What a game leaves idle: n_heaps 32 MB heaps waiting for reuse (an NvRecycledHeap gives its heap to the list when it goes, as rh_texture's owner does when the target's texture is
 // freed), a submission of upload batches that grows the slots' blocks to 24 MB and more with an overflow block, and snapshots of three attachment sizes. held: the objects, weak
@@ -136,7 +137,7 @@ int main(void) { @autoreleasepool {
         printf("idle snapshots %s: %d kept after %d idle submissions, %llu released\n", fb_idle ? "on" : "off (DM_NVN_FB_SNAP_IDLE=0)", snaps(), FB_SNAP_IDLE + 1, (unsigned long long)(atomic_load(&g_fbc_freed) - f0));
         CHECK(snaps() == (fb_idle ? 0 : 3), fb_idle ? "idle snapshots: all three go" : "DM_NVN_FB_SNAP_IDLE=0: all three kept");
         CHECK(atomic_load(&g_fbc_freed) - f0 == (fb_idle ? 3u : 0u), "idle snapshots: counted");
-        id s = s0; CHECK(fb_idle ? !s : s && resident(((id<MTLTexture>)s).heap ?: s), fb_idle ? "idle snapshots: freed" : "DM_NVN_FB_SNAP_IDLE=0: still resident");
+        id s = s0; CHECK(fb_idle ? (!s || rh_parked(s)) : s && resident(((id<MTLTexture>)s).heap ?: s), fb_idle ? "idle snapshots: released (freed or parked in recycled list)" : "DM_NVN_FB_SNAP_IDLE=0: still resident");
         s = nil;
     }
     // 5. A snapshot that comes back after the idle release stays (fb_keep_try): section 4 let 640x360 go, so the snapshot made again for it is kept through FB_SNAP_IDLE + 1 idle
@@ -154,11 +155,11 @@ int main(void) { @autoreleasepool {
         idle_subs(FB_SNAP_IDLE + 1); mtl_drain(); settle();
         { id k = k0, o = o0;
           printf("snapshots that come back %s: %d kept after %d idle submissions (%llu MB kept so)\n", keep_on ? "kept" : "released (DM_NVN_FB_SNAP_KEEP=0)", snaps(), FB_SNAP_IDLE + 1, (unsigned long long)(atomic_load(&g_fbc_keep_bytes) / MB));
-          CHECK(keep_on ? k && resident(((id<MTLTexture>)k).heap ?: k) : !k, keep_on ? "came back: still resident after FB_SNAP_IDLE + 1 idle submissions" : "DM_NVN_FB_SNAP_KEEP=0: released when idle, as before");
-          CHECK(!o, "came back: the shape never let go was released when idle"); }
+          CHECK(keep_on ? k && resident(((id<MTLTexture>)k).heap ?: k) : (!k || rh_parked(k)), keep_on ? "came back: still resident after FB_SNAP_IDLE + 1 idle submissions" : "DM_NVN_FB_SNAP_KEEP=0: released when idle, as before");
+          CHECK(!o || rh_parked(o), "came back: the shape never let go was released when idle"); }
         CHECK(snaps() == keep_on && atomic_load(&g_fbc_keep_n) == (uint64_t)keep_on && atomic_load(&g_fbc_kept) - m0 == (uint64_t)keep_on, "came back: counted for the memory line");
         dm_gfx_trim(3); settle();
-        { id k = k0; CHECK(snaps() == 0 && !k, "background trim: the kept snapshot is released too"); }
+        { id k = k0, o = o0; CHECK(snaps() == 0 && !k && !o, "background trim: the kept and parked snapshots are freed too"); }
         mtl_sub_begin(); e = fb_snap(92000, 0, 0, MTLPixelFormatRGBA16Float, 640, 360, 1, &fresh);
         CHECK(e && e->keep == keep_on, keep_on ? "after the background trim: made again and kept at once" : "DM_NVN_FB_SNAP_KEEP=0: after the background trim, not kept");
         mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_drain();

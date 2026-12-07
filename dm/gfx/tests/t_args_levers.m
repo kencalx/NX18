@@ -212,9 +212,9 @@ static void drv_cases(void) {
     bank_check(sh, 1, 2, DB_DERIVED, "a texture moved: c2");
     bind_tex(1, NVN_SEPTEX_SLOT0 + 69, TB); bind_tex(1, 33, 0); bind_tex(1, 40, TA); bind_samp(1, 67, S_CLAMP); bind_samp(1, 3, 0);
     bank_check(sh, 1, 2, DB_DERIVED, "a separate texture, a combined slot past 31 cleared and slot 40, two samplers");
-    bind_img(1, 1, TA);   // an image: a hard change the history does not hold
-    bank_check(sh, 1, 2, DB_FULL, "an image binding");
-    bank_check(sh, 1, 0, DB_FULL, "an image binding: c0");
+    bind_img(1, 1, TA);   // an image: tracked in PK_IMG (patches c2's image slot, reuses c0)
+    bank_check(sh, 1, 2, DB_DERIVED, "an image binding");
+    bank_check(sh, 1, 0, DB_HIT, "an image binding: c0");
     bind_tex(1, 33, TA);   // slot 33 shares its word with image slot 1, which is bound
     bank_check(sh, 1, 2, DB_DERIVED, "a combined slot past 31 under a bound image");
     bank_check(dy, 1, 2, DB_FULL, "a shader with dynamic handle arrays: a bank of its own kind");
@@ -223,9 +223,12 @@ static void drv_cases(void) {
     bank_check(sh, 1, 2, DB_FULL, "the other kind again: made whole");
     for (int i = 0; i < PK_RING + 4; i++) bind_tex(1, i, i & 1 ? TA : TB);   // a full history: its oldest entries joined
     bank_check(sh, 1, 2, DB_DERIVED, "more texture changes than the history holds");
-    push(3);
-    bank_check(sh, 1, 0, DB_FULL, "push constants (a hard change): c0");
-    bank_check(sh, 1, 2, DB_FULL, "push constants: c2");
+    push(3);   // push constants: tracked in PK_PUSH (neither c0 nor c2 holds push constants)
+    bank_check(sh, 1, 0, DB_HIT, "push constants: c0");
+    bank_check(sh, 1, 2, DB_HIT, "push constants: c2");
+    args_dirty_w(1, AW_OTHER);   // a hard change the history does not hold
+    bank_check(sh, 1, 0, DB_FULL, "hard invalidation: c0");
+    bank_check(sh, 1, 2, DB_FULL, "hard invalidation: c2");
     bank_check(sh, 0, 2, DB_FULL, "another stage: a bank of its own");
     pass_end("driver bank submission completed");
     pass_begin();
