@@ -78,6 +78,7 @@ int main(void) { @autoreleasepool {
     { MTLTextureDescriptor *d = good(); d.width = d.height = 255; CHECK(why(d) == LOSSY_SMALL, "255x255: lossless"); }
     { MTLTextureDescriptor *d = good(); d.width = d.height = 256; CHECK(why(d) == LOSSY_YES, "256x256: lossy"); }
     { MTLTextureDescriptor *d = good(); d.width = 4096; d.height = 32; CHECK(why(d) == LOSSY_SMALL, "4096x32 (a strip, a look-up target): lossless"); }
+    { MTLTextureDescriptor *d = good(); d.width = 64; d.height = 64; d.usage |= MTLTextureUsageShaderWrite; CHECK(why(d) == LOSSY_SMALL, "64x64 with pcm ShaderWrite counts as small, not usage"); }
     int fl_ok = 1;
     const uint32_t L3[] = {NVN_TEXTURE_FLAGS_IMAGE, NVN_TEXTURE_FLAGS_DISPLAY, NVN_TEXTURE_FLAGS_VIDEO_DECODE, NVN_TEXTURE_FLAGS_LINEAR, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, NVN_TEXTURE_FLAGS_SPARSE};
     for (size_t i = 0; i < sizeof L3 / sizeof *L3; i++)
@@ -122,7 +123,35 @@ int main(void) { @autoreleasepool {
     tex_t sm; make_in(&sm, &lp, 99805, NVN_FORMAT_RGBA16F, 64, 64, C); id<MTLTexture> tsm = made(&sm);
     CHECK(tsm && tsm.compressionType == MTLTextureCompressionTypeLossless, "a 64x64 RGBA16F target: lossless");
     tex_t im; make_in(&im, &lp, 99806, NVN_FORMAT_RGBA16F, 1920, 1080, C | NVN_TEXTURE_FLAGS_IMAGE); id<MTLTexture> tim = made(&im);
-    CHECK(tim && tim.compressionType == MTLTextureCompressionTypeLossless && (tim.usage & MTLTextureUsageShaderWrite), "an IMAGE target (shader-writable): lossless");
+    if (lossy_gpu()) {
+        CHECK(tim && tim.compressionType == MTLTextureCompressionTypeLossy && !(tim.usage & MTLTextureUsageShaderWrite), "an IMAGE target (DM_NVN_LOSSY_IMG=1): lossy until first image write");
+        // Verify Metal accepts a read-only image bind (access::read) on a lossy texture under MTL_DEBUG_LAYER=1
+        NSError *rerr = nil;
+        id<MTLLibrary> rlib = t4_lib(@"#include <metal_stdlib>\nusing namespace metal;\nkernel void rd(texture2d<float, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]]) { *out = t.read(uint2(0, 0)); }\n", nil, &rerr);
+        id<MTLComputePipelineState> rps = rlib ? t4_cps(t4_fn(rlib, @"rd"), &rerr) : nil;
+        id<MTLBuffer> rout = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        T4 *rcb = t4_begin(); id<MTL4ComputeCommandEncoder> rce = t4_compute(rcb);
+        [rce setComputePipelineState:t4_keep(rcb, rps)]; t4_tex(rcb, rce, T4_CS, tim, 0); t4_buf(rcb, rce, T4_CS, rout, 0, 0);
+        [rce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; t4_end(rcb, rce); t4_wait(rcb);
+        CHECK(rcb->status == MTLCommandBufferStatusCompleted, "read-only image shader (access::read) reads a lossy texture cleanly");
+        // Simulate first image write (image_prepare_): lossy_img_note + tex_upgrade makes it lossless + ShaderWrite, and sticky learning keeps recreations lossless
+        lossy_img_note(&im);
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        id<MTLTexture> tim_up = tex_upgrade(&im, tim, img_usage(&im, tim.pixelFormat), tim.pixelFormat);
+        mtl_sub_commit(); mtl_drain();
+        CHECK(tim_up && tim_up != tim && tim_up.compressionType == MTLTextureCompressionTypeLossless && (tim_up.usage & MTLTextureUsageShaderWrite), "first image write upgrades lossy IMAGE target to lossless + ShaderWrite");
+        tex_t im2; make_in(&im2, &lp, 99814, NVN_FORMAT_RGBA16F, 1920, 1080, C | NVN_TEXTURE_FLAGS_IMAGE); im2.off = im.off; mtl_tex_init(&im2);
+        // Drop old alias so im2 creates fresh storage at the same (pool, off, format)
+        mtl_tex_release(&im); mtl_drain();
+        id<MTLTexture> tim2 = made(&im2);
+        CHECK(tim2 && tim2.compressionType == MTLTextureCompressionTypeLossless && (tim2.usage & MTLTextureUsageShaderWrite), "sticky lossy_img_seen: recreated target at same (pool, off, format) starts lossless + ShaderWrite");
+        lossy_img_forget_pool(&lp);
+    } else CHECK(tim && tim.compressionType == MTLTextureCompressionTypeLossless && (tim.usage & MTLTextureUsageShaderWrite), "an IMAGE target without lossy GPU: lossless + ShaderWrite");
+    // DM_NVN_LOSSY_IMG=0 opt-out keeps NVN_TEXTURE_FLAGS_IMAGE lossless + ShaderWrite from creation
+    atomic_store(&g_lossy_img_defer, 0);
+    tex_t im0; make_in(&im0, &lp, 99815, NVN_FORMAT_RGBA16F, 1920, 1080, C | NVN_TEXTURE_FLAGS_IMAGE); id<MTLTexture> tim0 = made(&im0);
+    CHECK(tim0 && tim0.compressionType == MTLTextureCompressionTypeLossless && (tim0.usage & MTLTextureUsageShaderWrite), "DM_NVN_LOSSY_IMG=0: IMAGE target stays lossless + ShaderWrite");
+    atomic_store(&g_lossy_img_defer, 1);
     tex_t cv; make_in(&cv, &vis, 99807, NVN_FORMAT_RGBA16F, 1920, 1080, C); id<MTLTexture> tcv = made(&cv);
     CHECK(tcv && tcv.compressionType == MTLTextureCompressionTypeLossless, "a target in a CPU-visible pool: lossless");
     tex_t nc; make_in(&nc, &lp, 99808, NVN_FORMAT_RGBA16F, 1920, 1080, 0); id<MTLTexture> tnc = made(&nc);
@@ -158,7 +187,7 @@ int main(void) { @autoreleasepool {
         } else CHECK(0, "a second qualifying target is lossy");
     }
     uint64_t seen = atomic_load(&g_lossy_seen); lossy_counts_line(seen);
-    CHECK(seen >= 9 && atomic_load(&g_lossy_n[LOSSY_SMALL]) >= 1 && atomic_load(&g_lossy_n[LOSSY_USAGE]) >= 1 && atomic_load(&g_lossy_n[LOSSY_FORMAT]) >= 1 && atomic_load(&g_lossy_n[LOSSY_CPU]) >= 1 && atomic_load(&g_lossy_n[LOSSY_NOCOMP]) >= 1, "the counts by reason (the IMAGE target counts as usage: the host makes it shader-writable before the rule)");
+    CHECK(seen >= 9 && atomic_load(&g_lossy_n[LOSSY_SMALL]) >= 1 && atomic_load(&g_lossy_n[LOSSY_FLAGS]) >= 1 && atomic_load(&g_lossy_n[LOSSY_FORMAT]) >= 1 && atomic_load(&g_lossy_n[LOSSY_CPU]) >= 1 && atomic_load(&g_lossy_n[LOSSY_NOCOMP]) >= 1, "the counts by reason (DM_NVN_LOSSY_IMG=0 IMAGE target counts as NVN flags)");
 
     // A GPU without it (an M1 Mac): every target lossless
     atomic_store(&g_lossy_gpu, 0);
@@ -189,6 +218,17 @@ int main(void) { @autoreleasepool {
         // Mid-run DM_NVN_LOSSY=0 toggle: a new member joining the existing lossy family inherits owner->lossy cleanly
         id<MTLTexture> tf960 = made(&f960);
         CHECK(tf960 && tf960.heap == tf1600.heap && tf960.compressionType == MTLTextureCompressionTypeLossy, "DRS family: new member after DM_NVN_LOSSY=0 inherits existing heap's lossy state");
+        set_mode("1");
+        // DRS resolution family with NVN_TEXTURE_FLAGS_IMAGE (Nintendo nn::gfx default): shares one 50% lossy heap until image_prepare_ writes it
+        tex_t fi1440 = {0}, fi960 = {0};
+        fi1440.magic = fi960.magic = MAGIC('T', 'E', 'X', 0);
+        fi1440.serial = 99824; fi960.serial = 99825;
+        fi1440.pool = fi960.pool = &fp; fi1440.off = fi960.off = 16ull << 20;
+        fi1440.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F, .width = 1440, .height = 810, .depth = 1, .levels = 1, .samples = 1, .flags = C | NVN_TEXTURE_FLAGS_IMAGE};
+        fi960.d  = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F, .width = 960,  .height = 540, .depth = 1, .levels = 1, .samples = 1, .flags = C | NVN_TEXTURE_FLAGS_IMAGE};
+        mtl_tex_init(&fi1440); mtl_tex_init(&fi960);
+        id<MTLTexture> tfi1440 = made(&fi1440), tfi960 = made(&fi960);
+        CHECK(tfi1440 && tfi960 && tfi1440.heap && tfi1440.heap == tfi960.heap && tfi1440.compressionType == MTLTextureCompressionTypeLossy && tfi960.compressionType == MTLTextureCompressionTypeLossy, "DRS IMAGE family: 1440x810 and 960x540 share one 50% lossy placement heap");
         set_mode(NULL);
     }
 

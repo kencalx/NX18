@@ -1,0 +1,7 @@
+# One-draw passes run as compute kernels (pass_compute, dmsh_pcomp.py): vertex / pixel pairs unlocked on Ocarina of Time by pull-less [[vertex_id]], dm_killed, and sample_compare support (Wave 5 iPhone log, 10,558 PCM_NO(2) passes).
+1ee6c743fea2ad9c	b2ec7669e90a4d33
+37b2119674ef129c	9aa7f545bb5abcae
+37b2119674ef129c	d9ea345e8318e542
+5ee205b5ac8e9bdc	ffa519ea4929a3e5
+bd7193599471c6c0	b2ec7669e90a4d33
+cd8480cd648acaee	52becc0fce02b6a2

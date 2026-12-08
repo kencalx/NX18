@@ -6761,6 +6761,7 @@ static uint32_t pool_finalize_locked(const void *pool, CFSetRef also) {
 static void treg_drop_pool_views(const void *pool, uint64_t **sers, size_t *nsers);
 static void cpu_tex_drop_pool(const void *pool);
 static void gws_drop_pool(const pool_t *p);
+static void lossy_img_forget_pool(const void *pool);
 static void rmu_lock(void); static void rmu_unlock(void);
 // On memory pool Finalize, its texture IDs are marked gone, then the pool's textures and the serial entries that name them go (pool_finalize_locked says why), its packaged textures
 // leave g_pkg_share (a later pool at this address holds other bytes) and its image descriptions go, all in one hold of g_rmu (taken before g_smu). A reader holding g_rmu (a pool walk,
@@ -6805,6 +6806,7 @@ void mtl_alias_drop_pool(const void *pool) { @autoreleasepool {
     smu_unlock();
     rmu_unlock();
     gws_drop_pool(pool);
+    lossy_img_forget_pool(pool);
 } }
 static alias_key tex_alias_key(const tex_t *t) {
     alias_key k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
@@ -7210,9 +7212,56 @@ int front_env_copy(const char *name, char *out, size_t cap);
 enum { LOSSY_YES, LOSSY_OFF, LOSSY_GPU, LOSSY_DEPTH, LOSSY_FORMAT, LOSSY_USAGE, LOSSY_STORAGE, LOSSY_SHAPE, LOSSY_SMALL, LOSSY_FLAGS, LOSSY_NOCOMP, LOSSY_CPU, LOSSY_REFUSED, LOSSY_N };
 static const char *const g_lossy_name[LOSSY_N] = {"lossy", "off", "GPU", "depth/stencil", "format", "usage", "storage", "shape", "small", "NVN flags", "not COMPRESSIBLE", "CPU-visible pool", "Metal refused"};
 enum { LOSSY_MIN_SIDE = 64, LOSSY_MIN_PX = 256 * 256 };
-static _Atomic int g_lossy_mode = -1, g_lossy_gpu = -1;   // DM_NVN_LOSSY as last read (-1 not yet); this GPU has it (-1 not asked yet; a test may set it)
-static _Atomic uint64_t g_lossy_read_ns, g_lossy_seen, g_lossy_n[LOSSY_N];   // last read; render targets judged; by outcome
+static _Atomic int g_lossy_mode = -1, g_lossy_gpu = -1, g_lossy_img_defer = -1;   // DM_NVN_LOSSY as last read (-1 not yet); this GPU has it; DM_NVN_LOSSY_IMG (1: defer NVN_TEXTURE_FLAGS_IMAGE ShaderWrite on lossy RTs until image_prepare_)
+static _Atomic uint64_t g_lossy_read_ns, g_lossy_seen, g_lossy_n[LOSSY_N], g_lossy_img_upgraded;   // last read; render targets judged; by outcome; lossy targets upgraded on first image write
 static int lossy_parse(const char *e) { return !e || !*e ? 1 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "2") ? 2 : -1; }   // unset or empty (a preset clearing it): the default, on
+static int lossy_img_defer_on(void) {
+    int c = atomic_load_explicit(&g_lossy_img_defer, memory_order_relaxed);
+    if (c < 0) { const char *e = getenv("DM_NVN_LOSSY_IMG"); c = !(e && !strcmp(e, "0")); atomic_store_explicit(&g_lossy_img_defer, c, memory_order_relaxed); }
+    return c;
+}
+// Sticky ring of (pool, off, format) keys whose textures were actually bound for storage-image writes/atomics (image_prepare_):
+// once seen, future textures / resolution families at that storage keep img_usage from creation (0 repeated upgrades).
+enum { LOSSY_IMG_SEEN_MAX = 128 };
+typedef struct { const void *pool; int64_t off; uint32_t fmt; } lossy_img_key;
+static os_unfair_lock g_lossy_img_lk = OS_UNFAIR_LOCK_INIT;
+static lossy_img_key g_lossy_img_ring[LOSSY_IMG_SEEN_MAX];
+static uint32_t g_lossy_img_n, g_lossy_img_at;
+static int lossy_img_seen(const tex_t *t) {
+    if (!t || !t->pool) return 0;
+    os_unfair_lock_lock(&g_lossy_img_lk);
+    uint32_t n = g_lossy_img_n;
+    int hit = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_lossy_img_ring[i].pool == t->pool && g_lossy_img_ring[i].off == t->off && g_lossy_img_ring[i].fmt == t->d.format) { hit = 1; break; }
+    }
+    os_unfair_lock_unlock(&g_lossy_img_lk);
+    return hit;
+}
+static void lossy_img_note(const tex_t *t) {
+    if (!t || !t->pool) return;
+    os_unfair_lock_lock(&g_lossy_img_lk);
+    uint32_t n = g_lossy_img_n;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_lossy_img_ring[i].pool == t->pool && g_lossy_img_ring[i].off == t->off && g_lossy_img_ring[i].fmt == t->d.format) {
+            os_unfair_lock_unlock(&g_lossy_img_lk); return;
+        }
+    }
+    g_lossy_img_ring[g_lossy_img_at] = (lossy_img_key){t->pool, t->off, t->d.format};
+    g_lossy_img_at = (g_lossy_img_at + 1) % LOSSY_IMG_SEEN_MAX;
+    if (g_lossy_img_n < LOSSY_IMG_SEEN_MAX) g_lossy_img_n++;
+    os_unfair_lock_unlock(&g_lossy_img_lk);
+}
+static void lossy_img_forget_pool(const void *pool) {
+    if (!pool) return;
+    os_unfair_lock_lock(&g_lossy_img_lk);
+    for (uint32_t i = 0; i < g_lossy_img_n; ) {
+        if (g_lossy_img_ring[i].pool == pool) g_lossy_img_ring[i] = g_lossy_img_ring[--g_lossy_img_n];
+        else i++;
+    }
+    if (g_lossy_img_at > g_lossy_img_n) g_lossy_img_at = g_lossy_img_n % LOSSY_IMG_SEEN_MAX;
+    os_unfair_lock_unlock(&g_lossy_img_lk);
+}
 static int lossy_gpu(void) {
     int g = atomic_load(&g_lossy_gpu);
     if (g < 0) { g = g_dev && [g_dev supportsFamily:MTLGPUFamilyApple8]; atomic_store(&g_lossy_gpu, g); }
@@ -7235,8 +7284,8 @@ static int lossy_mode(void) {
     return v;
 }
 // Why a texture of this description stays lossless (LOSSY_*), or LOSSY_YES; mode as lossy_mode gives it, gpu whether the GPU has lossy compression. tex_flags: the NVN texture's, pool_flags
-// its memory pool's (has_pool 0: none). Pure: no Metal call, so the unit test (t_lossy) walks every case
-static int lossy_why(MTLTextureDescriptor *d, uint32_t tex_flags, int has_pool, uint32_t pool_flags, int mode, int gpu) {
+// its memory pool's (has_pool 0: none); allow_img: 1 when NVN_TEXTURE_FLAGS_IMAGE ShaderWrite is lazily deferred until image_prepare_ actually writes an image slot. Pure: no Metal call, so the unit test (t_lossy) walks every case
+static int lossy_why_ex(MTLTextureDescriptor *d, uint32_t tex_flags, int has_pool, uint32_t pool_flags, int mode, int gpu, int allow_img) {
     if (!mode) return LOSSY_OFF;
     if (!gpu) return LOSSY_GPU;
     MTLPixelFormat f = d.pixelFormat;
@@ -7244,19 +7293,27 @@ static int lossy_why(MTLTextureDescriptor *d, uint32_t tex_flags, int has_pool, 
     int fmt = f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGB10A2Unorm
            || (mode == 2 && (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm));
     if (!fmt) return LOSSY_FORMAT;
-    if (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic | MTLTextureUsagePixelFormatView))) return LOSSY_USAGE;
+    if (!(d.usage & MTLTextureUsageRenderTarget)) return LOSSY_USAGE;
     if (d.storageMode != MTLStorageModePrivate || !d.allowGPUOptimizedContents) return LOSSY_STORAGE;
     if (d.textureType != MTLTextureType2D || d.sampleCount > 1 || d.mipmapLevelCount != 1 || d.arrayLength != 1 || d.depth != 1 || d.placementSparsePageSize) return LOSSY_SHAPE;
     if (d.width < LOSSY_MIN_SIDE || d.height < LOSSY_MIN_SIDE || d.width * d.height < LOSSY_MIN_PX) return LOSSY_SMALL;
-    if (tex_flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) return LOSSY_FLAGS;
+    uint32_t bad_flags = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE;
+    if (!allow_img) bad_flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    if (tex_flags & bad_flags) return LOSSY_FLAGS;
     if (!(tex_flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return LOSSY_NOCOMP;
     if (!has_pool || !(pool_flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return LOSSY_CPU;
+    if (d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic | MTLTextureUsagePixelFormatView)) return LOSSY_USAGE;
     return LOSSY_YES;
+}
+static int lossy_why(MTLTextureDescriptor *d, uint32_t tex_flags, int has_pool, uint32_t pool_flags, int mode, int gpu) {
+    return lossy_why_ex(d, tex_flags, has_pool, pool_flags, mode, gpu, 0);
 }
 static inline int tex_lossy(id<MTLTexture> t) { id<MTLTexture> r = t.parentTexture ? t.parentTexture : t; return r && r.compressionType == MTLTextureCompressionTypeLossy; }
 static void lossy_counts_line(uint64_t n) {
     char b[512]; int o = snprintf(b, sizeof b, "lossy compression: %llu of %llu render targets lossy, lossless by reason:", (unsigned long long)atomic_load(&g_lossy_n[LOSSY_YES]), (unsigned long long)n);
     for (int i = 1; i < LOSSY_N && o < (int)sizeof b; i++) { uint64_t c = atomic_load(&g_lossy_n[i]); if (c) o += snprintf(b + o, sizeof b - o, " %s %llu", g_lossy_name[i], (unsigned long long)c); }
+    uint64_t upg = atomic_load(&g_lossy_img_upgraded);
+    if (upg && o < (int)sizeof b) o += snprintf(b + o, sizeof b - o, ", image-write upgrades %llu", (unsigned long long)upg);
     MLOG("%s (DM_NVN_LOSSY=%d)", b, atomic_load(&g_lossy_mode));
 }
 // tex_mtl_'s new render target: lossy when the rule allows (the descriptor's compression type set), before the texture is made. Returns the reason, for lossy_note
@@ -7265,23 +7322,39 @@ static NSUInteger lossy_pcm_min_px(void) {
     if (v < 0) { const char *e = getenv("DM_NVN_LOSSY_PCM_PX"); v = e && *e ? atol(e) : 1280L * 720L; if (v < 0) v = 0; }
     return (NSUInteger)v;
 }
+// Whether DM_NVN_LOSSY defers img_usage (MTLTextureUsageShaderWrite) on an NVN_TEXTURE_FLAGS_IMAGE render target so it can use 50% lossy compression
+// unless/until a shader actually writes it as a storage image (image_prepare_ -> tex_upgrade + lossy_img_note).
+// Nintendo's nn::gfx sets NVN_TEXTURE_FLAGS_IMAGE unconditionally on colour render targets even when no shader writes them as storage images.
+static int lossy_defer_img(const tex_t *t, MTLTextureDescriptor *d, uint64_t px) {
+    if (!(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) || !lossy_img_defer_on()) return 0;
+    int mode = lossy_mode(), gpu = lossy_gpu();
+    if (!mode || !gpu || lossy_img_seen(t)) return 0;
+    MTLTextureUsage saved = d.usage;
+    NSUInteger sw = d.width, sh = d.height;
+    d.usage = saved & ~(MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic);
+    if (px > (uint64_t)sw * sh && (sw < LOSSY_MIN_SIDE || sh < LOSSY_MIN_SIDE || (uint64_t)sw * sh < LOSSY_MIN_PX)) { d.width = 1280; d.height = 720; }
+    int why = lossy_why_ex(d, t->d.flags, t->pool != NULL, t->pool ? t->pool->flags : 0, mode, gpu, 1);
+    d.usage = saved; d.width = sw; d.height = sh;
+    return why == LOSSY_YES;
+}
 // Whether DM_NVN_LOSSY prefers omitting pass-as-compute's ShaderWrite usage so this large RT can use 50% lossy compression instead (smaller targets <= 960x540 keep pcm_usage)
 static int lossy_prefers_over_pcm_px(const tex_t *t, MTLTextureDescriptor *d, uint64_t px) {
     int mode = lossy_mode(), gpu = lossy_gpu();
     if (!mode || !gpu || px < (uint64_t)lossy_pcm_min_px()) return 0;
+    int allow_img = lossy_img_defer_on() && !lossy_img_seen(t);
     MTLTextureUsage saved = d.usage;
-    MTLTextureUsage iu = img_usage(t, d.pixelFormat);
+    MTLTextureUsage iu = allow_img ? 0 : img_usage(t, d.pixelFormat);
     d.usage = (saved & ~(MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic)) | iu;
     NSUInteger sw = d.width, sh = d.height;
-    if (px > (uint64_t)sw * sh && sw < LOSSY_MIN_SIDE) { d.width = 1280; d.height = 720; }   // family member smaller than largest: evaluate against family eligibility
-    else if (px > (uint64_t)sw * sh && (uint64_t)sw * sh < LOSSY_MIN_PX) { d.width = 1280; d.height = 720; }
-    int why = lossy_why(d, t->d.flags, t->pool != NULL, t->pool ? t->pool->flags : 0, mode, gpu);
+    if (px > (uint64_t)sw * sh && (sw < LOSSY_MIN_SIDE || sh < LOSSY_MIN_SIDE || (uint64_t)sw * sh < LOSSY_MIN_PX)) { d.width = 1280; d.height = 720; }   // family member smaller than largest: evaluate against family eligibility
+    int why = lossy_why_ex(d, t->d.flags, t->pool != NULL, t->pool ? t->pool->flags : 0, mode, gpu, allow_img);
     d.usage = saved; d.width = sw; d.height = sh;
     return why == LOSSY_YES;
 }
 static int lossy_pick(const tex_t *t, MTLTextureDescriptor *d) {
     if (!(d.usage & MTLTextureUsageRenderTarget)) return -1;   // not a render target: not counted
-    int why = lossy_why(d, t->d.flags, t->pool != NULL, t->pool ? t->pool->flags : 0, lossy_mode(), lossy_gpu());
+    int allow_img = lossy_img_defer_on() && !lossy_img_seen(t);
+    int why = lossy_why_ex(d, t->d.flags, t->pool != NULL, t->pool ? t->pool->flags : 0, lossy_mode(), lossy_gpu(), allow_img);
     if (why == LOSSY_YES) d.compressionType = MTLTextureCompressionTypeLossy;
     return why;
 }
@@ -7352,7 +7425,8 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     }
     d.storageMode = MTLStorageModePrivate;   // Render targets and assets both go in GPU private storage (lossless compression available)
     MTLTextureUsage iu = img_usage(t, d.pixelFormat), pu = pcm_usage(d, packaged);
-    d.usage = MTLTextureUsageShaderRead | (fmt_compressed(t->d.format) || packaged ? 0 : MTLTextureUsageRenderTarget) | iu;
+    d.usage = MTLTextureUsageShaderRead | (fmt_compressed(t->d.format) || packaged ? 0 : MTLTextureUsageRenderTarget);
+    if (iu && !lossy_defer_img(t, d, (uint64_t)d.width * d.height)) d.usage |= iu;   // defer ShaderWrite on lossy-eligible NVN_TEXTURE_FLAGS_IMAGE RTs until image_prepare_ actually writes them
     if (pu && !lossy_prefers_over_pcm_px(t, d, (uint64_t)d.width * d.height)) d.usage |= pu;   // pcm_usage: DM_NVN_PCM's kernels write small colour targets; 720p+ lossy-eligible RTs prefer 50% lossy compression
     // A depth-stencil texture has the format-view usage from the start: its stencil is read through an X32_Stencil8 view (stencil-mode views and textures, the depth-stencil copy), which Metal's
     // contract allows only with that usage. Apple GPUs read the view correctly without it, but the API validation layer aborts the process at the first such view (PR #106, found on Luigi's
@@ -10271,7 +10345,9 @@ static void family_pfv(MTLTextureDescriptor *d) {
 // passes keep their render pass (pcm_run's PCM_NO(5)). Uncompressed (DM_NVN_FAMILY_NOCOMPRESS=1) every member gets it, as before. The usage tex_desc gave a small member alone (pcm_usage)
 // is taken off when the family does not get it; an image's own shader-write usage (img_usage) stays
 static MTLTextureUsage fam_usage(const tex_t *t, MTLTextureDescriptor *d, uint64_t fam_px, int nocomp) {
-    MTLTextureUsage pcm = pcm_usage_ex(d, 0, 1), u = d.usage & ~(pcm & ~img_usage(t, d.pixelFormat));
+    int defer_img = !nocomp && lossy_defer_img(t, d, fam_px);
+    MTLTextureUsage iu = defer_img ? 0 : img_usage(t, d.pixelFormat);
+    MTLTextureUsage pcm = pcm_usage_ex(d, 0, 1), u = (d.usage & ~(MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic)) | iu;
     if (!nocomp && pcm && lossy_prefers_over_pcm_px(t, d, fam_px)) return u;
     return nocomp || fam_px <= (uint64_t)pcm_maxpx() ? u | pcm : u;
 }
@@ -10322,7 +10398,8 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
             if (sz.size > capacity) { capacity = sz.size; largest = od; }
         }
         if (!nocomp && (largest.usage & MTLTextureUsageRenderTarget)) {
-            lw = lossy_why(largest, t->d.flags, 1, t->pool->flags, lossy_mode(), lossy_gpu());
+            int allow_img = lossy_img_defer_on() && !lossy_img_seen(t);
+            lw = lossy_why_ex(largest, t->d.flags, 1, t->pool->flags, lossy_mode(), lossy_gpu(), allow_img);
             if (lw == LOSSY_YES) {
                 fam_lossy = 1;
                 d.compressionType = MTLTextureCompressionTypeLossy;
@@ -10892,7 +10969,16 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     pthread_mutex_unlock(&g_smu);
     unsigned long dead_n = 0; unsigned long long dead_mb = 0;
     // Objects read from a weak table come back retained + autoreleased: the frame hook runs on a guest thread with no autorelease pool that drains, so without this wrapper every buffer counted would be pinned for good (the readout creating the leak itself)
-    int pres = 0; @autoreleasepool { mu_lock(); pres = g_pool_res_n; for (id<MTLBuffer> b in g_dead_pools) { dead_n++; dead_mb += b.length; } pthread_mutex_unlock(&g_mu); } dead_mb >>= 20;   // host objects held by serial (textures / packaged textures / programs): if it climbs along with GPU allocated, textures are not being released
+    int pres = 0, nonres_pool_n = 0, dying_n = 0; uint64_t nonres_pool_b = 0, big_old_b = 0;
+    @autoreleasepool {
+        mu_lock();
+        pres = g_pool_res_n; dying_n = g_ndying;
+        for (int i = 0; i < g_npool; i++) if (g_pools[i].buf && !g_pools[i].res) { nonres_pool_b += g_pools[i].blen; nonres_pool_n++; }
+        for (int k = 0; k < g_nbig; k++) for (id<MTLBuffer> ob in g_big[k].old) big_old_b += ob.length;
+        for (id<MTLBuffer> b in g_dead_pools) { dead_n++; dead_mb += b.length; }
+        pthread_mutex_unlock(&g_mu);
+    }
+    dead_mb >>= 20;   // host objects held by serial (textures / packaged textures / programs): if it climbs along with GPU allocated, textures are not being released
     // os_proc_available_memory: how far this process is from being terminated by the system for memory, iOS only; the Mac writes "none". On a phone, a crash with no log is most likely this number reaching 0
     os_unfair_lock_lock(&g_rh_lk); unsigned rh_n = g_rh_n; uint64_t rh_bytes = g_rh_bytes; os_unfair_lock_unlock(&g_rh_lk);
     // What memory really holds beside GPU allocated, which counts the guest's pages again through every no-copy window onto them: the graphics ledger and the guest's charged pages, the figures memstat's graphics and guest charged columns give (dm/host/memstat.m), which scripts/devlog.py reads as memory series of their own
@@ -10927,10 +11013,14 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
         // what the footprint cap released (DM_NVN_IDLE_TEX_FOOT_MB), so a phone log says whether the cap holds
         { uint64_t ws = g_dev.recommendedMaxWorkingSetSize, ga = g_dev.currentAllocatedSize;
           res_commit_lock(); uint64_t rb = g_res ? g_res.allocatedSize : 0; unsigned long rn = g_res ? (unsigned long)g_res.allocationCount : 0ul; res_commit_unlock();
+          uint64_t off_res = ga > rb ? ga - rb : 0;
+          uint64_t other_b = off_res > nonres_pool_b + big_old_b ? off_res - nonres_pool_b - big_old_b : 0;
           MLOG("GPU working set up to frame %llu: GPU allocated %llu MB of the device's recommended working set %llu MB (%.0f%%); residency set %llu MB in %lu allocations; footprint %llu MB; "
-               "footprint cap for idle live textures %llu MB (DM_NVN_IDLE_TEX_FOOT_MB; released for it %llu, %llu MB in total)", frame, (unsigned long long)(ga >> 20), (unsigned long long)(ws >> 20),
+               "footprint cap for idle live textures %llu MB (DM_NVN_IDLE_TEX_FOOT_MB; released for it %llu, %llu MB in total); "
+               "outside residency set %llu MB (non-res pools %llu MB [%d], old chunks %llu MB, dying %d, other %llu MB)", frame, (unsigned long long)(ga >> 20), (unsigned long long)(ws >> 20),
                ws ? 100.0 * (double)ga / (double)ws : 0.0, (unsigned long long)(rb >> 20), rn, (unsigned long long)(mem_footprint() >> 20), (unsigned long long)(tidle_foot_cap() >> 20),
-               (unsigned long long)g_tidle_foot_n, (unsigned long long)(g_tidle_foot_bytes >> 20)); }
+               (unsigned long long)g_tidle_foot_n, (unsigned long long)(g_tidle_foot_bytes >> 20),
+               (unsigned long long)(off_res >> 20), (unsigned long long)(nonres_pool_b >> 20), nonres_pool_n, (unsigned long long)(big_old_b >> 20), dying_n, (unsigned long long)(other_b >> 20)); }
     });
     if (md_k())   // DM_NVN_MIP_DROP: what the dropped levels save, for any game's log (scripts/devlog.py's mip drop row)
         { char why[1024]; md_tally_text(why, sizeof why);   // and why the other uploads kept every level (md_pick)
@@ -21555,7 +21645,7 @@ static void image_prepare_(NvProg *pr, unsigned stages) {
             rmu_lock();
             if (tid >= g_ntreg || !g_treg[tid].ok || g_treg[tid].gone) { os_unfair_lock_unlock(&g_rmu); continue; }
             // The actual image binding is image intent too: some engines write a descriptor with RegisterTexture and use its handle in an image slot.
-            tex_t image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; mtl_tex_gpu_written(&image);
+            tex_t image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; lossy_img_note(&image); mtl_tex_gpu_written(&image);
             id<MTLTexture> base = tex_mtl(&image); sparse_gpu_wrote(&image); tu_wrote(base); if (base && mtl_fmt_depth(base.pixelFormat)) g_fb_dclr++; lz_wrote(base, "an image binding"); while (base.parentTexture) base = base.parentTexture; img_written_note(base);   // the clear record leaves it out from now on (sc_eligible)
             int reinterpret = b->atom && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
             int upgrade = base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret);
@@ -21566,10 +21656,11 @@ static void image_prepare_(NvProg *pr, unsigned stages) {
             rmu_lock();
             // A guest registration can change while the pass ends; resolve its current snapshot again under the descriptor lock.
             if (tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) {
-                image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+                image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; lossy_img_note(&image);
                 base = tex_mtl(&image); while (base.parentTexture) base = base.parentTexture;
                 reinterpret = b->atom && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
                 if (base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret)) {
+                    if (tex_lossy(base)) atomic_fetch_add_explicit(&g_lossy_img_upgraded, 1, memory_order_relaxed);
                     if (reinterpret) tex_upgrade(&image, base, img_usage(&image, base.pixelFormat) | MTLTextureUsageShaderAtomic, b->dpf == NVN_DPF_UINT ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint);
                     else tex_upgrade(&image, base, img_usage(&image, base.pixelFormat), base.pixelFormat);
                     args_dirty_all_w(AW_UPGRADE);
