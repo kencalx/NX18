@@ -26,11 +26,11 @@ if f'"{CHAIN}"' not in open(dmsh_chain.HEADER).read(): sys.exit(f'[RED] {dmsh_ch
 INPUTS = dmsh_chain.inputs(GAME)   # the digest of the profile's inputs, which a full build stamps on its libraries (b-<V>/inputs.tsv)
 XLATE = os.environ.get('XLATE', os.path.join(dmsh_chain.XLATE_DIR, 'dmsh_xlate'))
 SPIRV_CROSS = dmsh_chain.SPIRV_CROSS   # the in-repo build the lock records
-# PC1 RTX 5080 A/B winner (fast_mem_sroa + --compact-ids, gated to .spv > 32 KB): -56% .spv, -13% MSL, -42% as_type<>,
-# -45% spirv-cross time, -10.5% GPU compile time, -47 net spilling shaders, 0 spirv-val regressions (DMSH_SPIRV_OPT=0 disables)
-SPIRV_OPT = None if os.environ.get('DMSH_SPIRV_OPT') == '0' else (os.environ.get('SPIRV_OPT') or shutil.which('spirv-opt'))
+# Opt-in spirv-opt pass for .spv > 32 KB (DMSH_SPIRV_OPT=1 enables; default off: --merge-return breaks
+# discard_outputs/discard_unify/blend_zero/compute_loops and CFG rewrites double Model loop bodies & alter KK9 on OOT).
+SPIRV_OPT = (os.environ.get('SPIRV_OPT') or shutil.which('spirv-opt')) if os.environ.get('DMSH_SPIRV_OPT') == '1' else None
 SPIRV_OPT_MIN = int(os.environ.get('DMSH_SPIRV_OPT_MIN', '32768'))
-SPIRV_OPT_FLAGS = ['--compact-ids', '--eliminate-dead-branches', '--merge-return', '--scalar-replacement=100',
+SPIRV_OPT_FLAGS = ['--compact-ids', '--eliminate-dead-branches', '--scalar-replacement=100',
                    '--ssa-rewrite', '--ccp', '--simplify-instructions', '--vector-dce',
                    '--eliminate-dead-code-aggressive', '--compact-ids']
 def opt_spv(spv):

@@ -5,6 +5,7 @@ import ast
 import collections
 import concurrent.futures as cf
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -43,8 +44,9 @@ class ShaderCache(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
-        self.ns: dict[str, Any] = dict(hashlib=hashlib, os=os, json=json, re=re, threading=threading,
+        self.ns: dict[str, Any] = dict(hashlib=hashlib, os=os, errno=errno, json=json, re=re, threading=threading,
                        subprocess=subprocess, dmsh_chain=dmsh_chain, SPIRV_CROSS='converter',
+                       SPIRV_OPT=None, SPIRV_OPT_MIN=32768, SPIRV_OPT_FLAGS=[], STAGE_DIR={},
                        XC=['--msl'], MAC_RECORD='mac flags', IOSOUT=None, TARGETS={'mac'},
                        ios_metal=types.SimpleNamespace(RECORD='ios flags'), METAL_FP='tested Metal and SDK',
                        FACTS={}, MAP_ROWS={}, MAP_CONFLICT_ROWS={}, CODE_FP='source', PROFILE_ROWS=b'', PAIRS={},
@@ -54,7 +56,7 @@ class ShaderCache(unittest.TestCase):
                        STAMP_BEFORE=None, INPUTS='inputs')
         (root / 'out').mkdir()
         names = {'tool_fingerprint', 'shader_key', 'cache_path', 'cache_outputs', 'restore_cache', 'publish_cache', 'atomic_json', 'cache_meta_path',
-                 'vs_pad', 'partner_inputs', 'label_dir', 'output', 'commit', 'publish_library', 'submit', 'results'}
+                 'vs_pad', 'partner_inputs', 'label_dir', 'stage_dir', 'output', 'commit', 'publish_library', 'submit', 'results'}
         tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
         self.tree = tree
         nodes: list[ast.stmt] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -358,6 +360,7 @@ class TargetSelection(unittest.TestCase):
                         return p.read_bytes() if p.is_file() else None
                     ns: dict[str, Any] = dict(os=os, json=json, subprocess=subprocess, out=td, w=td, TARGETS=targets,
                               IOSOUT=str(ios) if 'ios' in targets else None, MESH_STATS=collections.Counter(),
+                              STAGE_DIR={}, stage_dir=lambda label, td=td, ios=ios: td if label == 'mac' else str(ios),
                               MTL=types.SimpleNamespace(compile=compile_target), dmsh_mesh=types.SimpleNamespace(compose=compose),
                               dmsh_rewrite=dmsh_rewrite, output=output, commit=mock.Mock())
                     exec(compile(ast.Module(body=[function], type_ignores=[]), '<mesh targets>', 'exec'), ns)
@@ -385,6 +388,26 @@ class TargetSelection(unittest.TestCase):
     def test_invalid_targets(self):
         for env in ({'DMSH_TARGETS': 'ios'}, {'DMSH_TARGETS': 'other'}, {'DMSH_TARGETS': ', '}):
             with self.subTest(env=env), self.assertRaises(SystemExit): self.selection(env)
+
+    def spirv_opt_config(self, env, which='/usr/local/bin/spirv-opt'):
+        tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
+        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'SPIRV_OPT' for t in n.targets))
+        end = next(i for i, n in enumerate(tree.body) if i > start and isinstance(n, ast.FunctionDef) and n.name == 'opt_spv')
+        ns: dict[str, Any] = dict(os=os, shutil=types.SimpleNamespace(which=lambda name: which))
+        with mock.patch.dict(os.environ, env, clear=True):
+            exec(compile(ast.Module(body=tree.body[start:end], type_ignores=[]), '<spirv-opt config>', 'exec'), ns)
+        return ns['SPIRV_OPT'], ns['SPIRV_OPT_FLAGS']
+
+    def test_spirv_opt_opt_in_and_no_merge_return(self):
+        opt, flags = self.spirv_opt_config({})
+        self.assertIsNone(opt)
+        self.assertNotIn('--merge-return', flags)
+        opt, _ = self.spirv_opt_config({'SPIRV_OPT': '/custom/spirv-opt'})
+        self.assertIsNone(opt)
+        opt, _ = self.spirv_opt_config({'DMSH_SPIRV_OPT': '1'})
+        self.assertEqual(opt, '/usr/local/bin/spirv-opt')
+        opt, _ = self.spirv_opt_config({'DMSH_SPIRV_OPT': '1', 'SPIRV_OPT': '/custom/spirv-opt'})
+        self.assertEqual(opt, '/custom/spirv-opt')
 
 
 class StageCache(unittest.TestCase):
@@ -604,9 +627,9 @@ class BuildProgress(unittest.TestCase):
         mac = self.root / f'mac-{tag}' / 'b-0123456789ab'; mac.mkdir(parents=True); (mac / '0000000000000001_b.metal').write_bytes(b'msl' * 100)
         ios_dir = self.root / f'ios-{tag}' / 'b-0123456789ab'
         if ios: ios_dir.mkdir(parents=True); (ios_dir / '0000000000000001_b.metallib').write_bytes(b'lib' * 100)
-        funcs: list[ast.stmt] = [n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name in ('label_dir', 'publish_library', 'owned_output')]
+        funcs: list[ast.stmt] = [n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name in ('label_dir', 'stage_dir', 'publish_library', 'owned_output')]
         store = shader_cache.Store(self.root / f'cas-{tag}.db'); self.addCleanup(store.close)
-        ns.update(os=os, sys=sys, re=re, shutil=shutil, shader_lib=shader_lib, dmsh_chain=dmsh_chain, STORE=store, STAGE='stage/test', OLD_IMAGE={},
+        ns.update(os=os, sys=sys, re=re, shutil=shutil, shader_lib=shader_lib, dmsh_chain=dmsh_chain, STORE=store, STAGE='stage/test', STAGE_DIR={}, OLD_IMAGE={},
                   OUT_KEY=re.compile(r'([0-9a-f]{16})_b'), out=str(mac), IOSOUT=str(ios_dir) if ios else None, want=set(want),
                   GAME=types.SimpleNamespace(id='0100000000000000', table=lambda n: self.root / n), INPUTS='aaaaaaaaaaaa', STAMP_BEFORE='aaaaaaaaaaaa',
                   __file__=str(TOOLS / 'dmsh_build.py'), subprocess=types.SimpleNamespace(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, 'ok\n', '')))
@@ -621,7 +644,7 @@ class BuildProgress(unittest.TestCase):
         self.assertFalse(left)
         self.assertEqual(list(dict.fromkeys(steps)), ['writing the library image', 'c1 guard', 'uniform read extents'])
         img = [s for s in seen if s['step'] == 'writing the library image']
-        self.assertEqual((img[0]['done'], img[-1]['done'], img[-1]['total'], img[-1]['unit']), (0, 1, 1, 'files'))
+        self.assertEqual((img[0]['done'], img[-1]['done'], img[-1]['total'], img[-1]['unit']), (0, 2, 2, 'files'))
         self.assertIn('note', img[-1])
         steps, _, left = self.tail(ios=True)
         self.assertFalse(left)
