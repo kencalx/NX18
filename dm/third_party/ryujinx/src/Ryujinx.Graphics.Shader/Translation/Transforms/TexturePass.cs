@@ -293,10 +293,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             bool hasOffset = (texOp.Flags & TextureFlags.Offset) != 0;
             bool hasOffsets = (texOp.Flags & TextureFlags.Offsets) != 0;
+            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
 
             bool needsOffsetsEmulation = hasOffsets && !gpuAccessor.QueryHostSupportsTextureGatherOffsets();
 
-            bool supportsRuntimeOffset = hasOffsets
+            bool supportsRuntimeOffset = (hasOffsets || (isGather && hasOffset))
                 ? gpuAccessor.QueryHostSupportsNonConstantTextureGatherOffsets()
                 : gpuAccessor.QueryHostSupportsNonConstantTextureOffset();
             bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !supportsRuntimeOffset);
@@ -308,7 +309,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 return node;
             }
 
-            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
             bool hasDerivatives = (texOp.Flags & TextureFlags.Derivatives) != 0;
             bool intCoords = (texOp.Flags & TextureFlags.IntCoords) != 0;
             bool hasLodBias = (texOp.Flags & TextureFlags.LodBias) != 0;
@@ -394,7 +394,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             {
                 Operand offset = texOp.GetSource(srcIndex++);
 
-                areAllOffsetsConstant &= offset.Type == OperandType.Constant;
+                areAllOffsetsConstant &= offset.Type == OperandType.Constant && (!isGather || (offset.Value >= -8 && offset.Value <= 7));
 
                 offsets[index] = offset;
             }

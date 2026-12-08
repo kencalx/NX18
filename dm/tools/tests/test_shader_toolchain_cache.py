@@ -401,7 +401,7 @@ class TargetSelection(unittest.TestCase):
     def test_spirv_opt_opt_in_and_no_merge_return(self):
         opt, flags = self.spirv_opt_config({})
         self.assertIsNone(opt)
-        self.assertNotIn('--merge-return', flags)
+        self.assertEqual(flags, ['--vector-dce', '--eliminate-dead-code-aggressive', '--compact-ids'])
         opt, _ = self.spirv_opt_config({'SPIRV_OPT': '/custom/spirv-opt'})
         self.assertIsNone(opt)
         opt, _ = self.spirv_opt_config({'DMSH_SPIRV_OPT': '1'})

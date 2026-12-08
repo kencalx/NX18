@@ -465,7 +465,8 @@ static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int
         for (int j = 0; j < nch; j++) {
             float v = 0;
             for (int k = 0; k < RS_T; k++) v += c[k] * (float)x[nch * k + j];
-            out[nch * m + j] = (int32_t)lrintf(v);
+            if (isnan(v)) v = 0.f;
+            out[nch * m + j] = v >= 2147483520.f ? INT32_MAX : v <= -2147483520.f ? INT32_MIN : (int32_t)lrintf(v);
         }
     }
     a->up_pos = pos - 3 * n;
@@ -474,8 +475,10 @@ static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int
 }
 static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // six sink channels, then the stereo fold, per sample
     if (len < 0x20) return 0;
-    uint32_t ncmd = *(const uint32_t *)(cl + 4), samples = *(const uint32_t *)(cl + 0x14), rate = *(const uint32_t *)(cl + 0x18);
-    const int32_t *mix = *(const int32_t *const *)(cl + 8); const uint8_t *cend = cl + len;
+    uint32_t ncmd, samples, rate; int16_t buf_cnt; uintptr_t mix_u;
+    memcpy(&ncmd, cl + 4, sizeof ncmd); memcpy(&mix_u, cl + 8, sizeof mix_u); memcpy(&buf_cnt, cl + 0x10, sizeof buf_cnt);
+    memcpy(&samples, cl + 0x14, sizeof samples); memcpy(&rate, cl + 0x18, sizeof rate);
+    const int32_t *mix = (const int32_t *)mix_u; const uint8_t *cend = cl + len;
     static int logged, hist_logged, layout_done;
     if (!layout_done && ncmd) {   // the header layout, from the first list that walks in exactly one (SDK 21's first lists have 4 commands or fewer, which the old layout would report as malformed)
         // A list generated before the game's first update need not walk in any layout: Mario Kart 8 Deluxe's (SDK 4.4.0) first list, made by the render thread before the first
@@ -505,8 +508,9 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
         int hist[64] = {0}, cand = -1, ncand = 0, cand4 = -1, ncand4 = 0, sink_sz = 0x148 + sink_body(); const uint8_t *q = cl + 0x20; char line[512] = {0}; size_t o = 0;
         for (uint32_t i = 0; i < ncmd; i++) {
             int sz = cmd_size(q); hist[cmd_id(q) & 63]++;
-            if (sz == sink_sz && *(const uint32_t *)(q + 0x130 + sink_body()) - 1 < 6) { cand = cmd_id(q); ncand++; }
-            if (g_hdr6 && (sz == 0x130 || sz == 0x138) && *(const uint32_t *)(q + 0x120) - 1 < 6) { cand4 = cmd_id(q); ncand4++; g_sink5 = sz == 0x138; }
+            uint32_t nin_c = 0;
+            if (sz == sink_sz) { memcpy(&nin_c, q + 0x130 + sink_body(), sizeof nin_c); if (nin_c - 1 < 6) { cand = cmd_id(q); ncand++; } }
+            if (g_hdr6 && (sz == 0x130 || sz == 0x138)) { memcpy(&nin_c, q + 0x120, sizeof nin_c); if (nin_c - 1 < 6) { cand4 = cmd_id(q); ncand4++; g_sink5 = sz == 0x138; } }
             q += sz;
         }
         for (int k = 0; k < 64; k++) if (hist[k]) {
@@ -525,17 +529,25 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
     for (uint32_t i = 0; i < ncmd; i++) {
         int size = cmd_size(c);
         if (cmd_id(c) == g_sink_id && cmd_on(c)) {
+            int need_sz = (g_sink4 ? (g_sink5 ? 0x130 : 0x12a) : 0x140) + sink_body();
+            if (size < need_sz) return 0;
             const uint8_t *b = c + sink_body();
-            uint32_t nin = *(const uint32_t *)(b + (g_sink4 ? 0x120 : 0x130)); int16_t in[6];
-            for (uint32_t j = 0; j < 6; j++) in[j] = g_sink4 && !g_sink5 ? ((const int8_t *)(b + 0x124))[j] : ((const int16_t *)(b + (g_sink4 ? 0x124 : 0x134)))[j];
-            const int32_t *up = *(const int32_t *const *)(b + (g_sink4 ? 0x118 : 0x128));
+            uint32_t nin; uintptr_t up_u; int16_t in[6];
+            memcpy(&nin, b + (g_sink4 ? 0x120 : 0x130), sizeof nin);
+            if (g_sink4 && !g_sink5) { for (uint32_t j = 0; j < 6; j++) in[j] = (int8_t)b[0x124 + j]; }
+            else memcpy(in, b + (g_sink4 ? 0x124 : 0x134), sizeof in);
+            memcpy(&up_u, b + (g_sink4 ? 0x118 : 0x128), sizeof up_u);
+            const int32_t *up = (const int32_t *)up_u;
             if (!a->sink_logged++) LOG("audren: DeviceSink inputs %u (%d %d …) rate %u samples per frame %u mix buffer %p upsample buffer %p%s", nin, nin ? in[0] : -1, nin > 1 ? in[1] : -1, rate, samples, (void *)mix, (void *)up,
                                rate == 32000 ? " (32 kHz: resampled to 48 kHz on the host)" : "");
-            if (!nin || samples > (rate == 48000 ? FRAME_MAX : FRAME_MAX * 2 / 3 - 1)) return 0;
+            if (!mix || !nin || !samples || samples > (rate == 48000 ? FRAME_MAX : FRAME_MAX * 2 / 3 - 1)) return 0;
             if (rate != 48000 && rate != 32000) { static int once; if (!once++) LOG("[RED] audren: renderer sample rate %u (the SDK takes 32000 or 48000): no sound", rate); return 0; }
             // Input buffers: the mix buffers the DeviceSink inputs name, at the renderer's rate (with CPU rendering the SDK makes no upsampler, below)
             const int32_t *ch[6]; uint32_t k = nin > 6 ? 6 : nin;
-            for (uint32_t j = 0; j < k; j++) ch[j] = mix + (size_t)in[j] * samples;
+            for (uint32_t j = 0; j < k; j++) {
+                if (in[j] < 0 || (buf_cnt > 0 && in[j] >= buf_cnt)) return 0;
+                ch[j] = mix + (size_t)in[j] * samples;
+            }
             // Channel order front-left front-right center LFE back-left back-right; 6 → 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
             enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
             static int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];   // capture runs under g_render_mu

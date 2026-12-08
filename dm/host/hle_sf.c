@@ -122,16 +122,25 @@ static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) { return l
 HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request on a session (svcSendSyncRequest) → answered by the host for its sessions", Result, h_sf_Send,
           uint32_t h, uint32_t *m, uint64_t size) {
     int i = sf_slot(h);
-    if (i < 0 || size < 0x40) { LOG("[RED] sf: SendSyncRequest on %#x (%llu bytes), not a host session", h, (unsigned long long)size); return 0xe401u; }   // kernel ResultInvalidHandle
+    if (i < 0 || !m || size < 0x40) { LOG("[RED] sf: SendSyncRequest on %#x (%llu bytes), not a host session", h, (unsigned long long)size); return 0xe401u; }   // kernel ResultInvalidHandle
     uint8_t *base = (uint8_t *)m;
     unsigned type = m[0] & 0xffff, nx = m[0] >> 16 & 15, na = m[0] >> 20 & 15, nb = m[0] >> 24 & 15, nw = m[0] >> 28 & 15, ndw = m[1] & 0x3ff;
     sf_req q; memset(&q, 0, sizeof q);
+    size_t max_w = (size < 0x1000 ? (size_t)size : 0x1000u) / 4, used_w = 2;
     uint32_t *p = m + 2;
     if (m[1] >> 31) {   // special header: process ID, copied and moved handles
-        uint32_t sh = *p++; if (sh & 1) p += 2;
-        for (unsigned k = 0; k < (sh >> 1 & 15); k++, p++) if (q.ncopy < 4) q.copy[q.ncopy++] = *p;
-        for (unsigned k = 0; k < (sh >> 5 & 15); k++, p++) if (q.nmove < 4) q.move[q.nmove++] = *p;
+        if (used_w + 1 > max_w) { LOG("[RED] sf: %s: special header truncated", g_sf[i].name); return 0xe401u; }
+        uint32_t sh = *p++; used_w++;
+        unsigned ncopy = sh >> 1 & 15, nmove = sh >> 5 & 15;
+        size_t sp_w = (size_t)((sh & 1) ? 2u : 0u) + ncopy + nmove;
+        if (used_w + sp_w > max_w) { LOG("[RED] sf: %s: special header (%zu words) exceeds %llu bytes", g_sf[i].name, used_w + sp_w, (unsigned long long)size); return 0xe401u; }
+        used_w += sp_w;
+        if (sh & 1) p += 2;
+        for (unsigned k = 0; k < ncopy; k++, p++) if (q.ncopy < 4) q.copy[q.ncopy++] = *p;
+        for (unsigned k = 0; k < nmove; k++, p++) if (q.nmove < 4) q.move[q.nmove++] = *p;
     }
+    size_t desc_w = (size_t)nx * 2 + (size_t)(na + nb + nw) * 3;
+    if (used_w + desc_w > max_w) { LOG("[RED] sf: %s: descriptors (%zu words) exceed %llu bytes", g_sf[i].name, used_w + desc_w, (unsigned long long)size); return 0xe401u; }
     for (unsigned k = 0; k < nx; k++, p += 2)
         if (q.nx < 4) { q.x[q.nx].p = (uint8_t *)(uintptr_t)sf_desc_addr(p[1], p[0] >> 12 & 15, p[0] >> 6 & 63); q.x[q.nx++].size = p[0] >> 16; }
     for (unsigned k = 0; k < na + nb + nw; k++, p += 3) {
@@ -141,9 +150,10 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
     }
     size_t data = (size_t)((uint8_t *)p - base), cm = (data + 15) & ~(size_t)15;
     int dom = g_sf[i].domain && (type == 4 || type == 6);
-    unsigned dtype = dom ? base[cm] : 1, obj = dom ? *(uint32_t *)(base + cm + 4) : 0;
     size_t hin = cm + (dom ? 16 : 0);
-    if (hin + 16 > size || data + ndw * 4 > size) { LOG("[RED] sf: %s: request of %u data words does not fit %llu bytes", g_sf[i].name, ndw, (unsigned long long)size); return 0xe401u; }
+    if (hin + 16 > size || data + (uint64_t)ndw * 4 > size) { LOG("[RED] sf: %s: request of %u data words does not fit %llu bytes", g_sf[i].name, ndw, (unsigned long long)size); return 0xe401u; }
+    unsigned dtype = 1; uint32_t obj = 0;
+    if (dom) { dtype = base[cm]; memcpy(&obj, base + cm + 4, 4); }
     uint32_t magic = *(uint32_t *)(base + hin), ver = *(uint32_t *)(base + hin + 4), cmd = *(uint32_t *)(base + hin + 8);
     static int trace = -1; if (trace < 0) trace = getenv("DM_SF_TRACE") && atoi(getenv("DM_SF_TRACE"));
     if (trace) { char hx[3 * 0x80 + 1] = ""; for (unsigned k = 0; k < 0x80 && k < size; k++) snprintf(hx + 3 * k, 4, "%02x ", base[k]); LOG("sf: %s request: %s", g_sf[i].name, hx); }

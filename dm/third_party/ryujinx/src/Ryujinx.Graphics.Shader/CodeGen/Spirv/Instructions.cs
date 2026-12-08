@@ -1805,6 +1805,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     dimensions++;
                 }
 
+                if (texOp.Index >= dimensions)
+                {
+                    int fallback = (type & SamplerType.Mask) == SamplerType.TextureCube && texOp.Index == 2 ? 6 : 1;
+                    return new OperationResult(AggregateType.S32, context.Constant(context.TypeS32(), fallback));
+                }
+
                 SpvInstruction resultType = dimensions == 1 ? context.TypeS32() : context.TypeVector(context.TypeS32(), dimensions);
 
                 SpvInstruction result;

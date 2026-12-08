@@ -26,8 +26,8 @@ static inline int audio_io_ms_parse(const char *value, int *bad) {
 // renderer is making, one of margin); 0 frames (the switch unset, nothing granted yet): AUDIO_IO_BLOCKS, as before. AUDIO_IO_BLOCKS to AUDIO_IO_BLOCKS_MAX
 static inline int audio_io_blocks(uint32_t frames) {
     if (!frames) return AUDIO_IO_BLOCKS;
-    int n = (int)((frames + AUDIO_IO_BLOCK_FRAMES - 1) / AUDIO_IO_BLOCK_FRAMES) + 2;
-    return n < AUDIO_IO_BLOCKS ? AUDIO_IO_BLOCKS : n > AUDIO_IO_BLOCKS_MAX ? AUDIO_IO_BLOCKS_MAX : n;
+    uint64_t n = ((uint64_t)frames + AUDIO_IO_BLOCK_FRAMES - 1) / AUDIO_IO_BLOCK_FRAMES + 2;
+    return n < AUDIO_IO_BLOCKS ? AUDIO_IO_BLOCKS : n > AUDIO_IO_BLOCKS_MAX ? AUDIO_IO_BLOCKS_MAX : (int)n;
 }
 
 // hle_audio.c: DM_AUDIO_IO_MS read once (0: unset); the front end hands it the duration the system granted (seconds), which the renderer reads as frames at 48 kHz (0 while the switch

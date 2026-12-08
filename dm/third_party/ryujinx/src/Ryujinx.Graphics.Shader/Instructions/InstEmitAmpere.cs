@@ -436,13 +436,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // The upper word of a 64-bit operand pair.
-        private static Operand AGetHigh(EmitterContext context, ASrc s)
+        private static Operand AGetHigh(EmitterContext context, ASrc s, bool isSigned = true)
         {
             return s.Kind switch
             {
                 AKind.Reg => s.Value == RegisterConsts.RegisterZeroIndex ? Const(0) : Register(s.Value + 1, RegisterType.Gpr),
                 AKind.UReg => s.Value == RegisterConsts.UniformZeroIndex ? Const(0) : Register(s.Value + 1, RegisterType.Uniform),
-                AKind.Imm => Const(s.Value < 0 ? -1 : 0),
+                AKind.Imm => Const(isSigned && s.Value < 0 ? -1 : 0),
                 AKind.BindlessCbuf => ABindlessConstant(context, s.Bank, Const(0), s.Value + 4),
                 _ => Cbuf(s.Bank, (s.Value >> 2) + 1),
             };

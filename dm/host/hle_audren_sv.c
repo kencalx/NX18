@@ -75,14 +75,16 @@ static void adpcm_ctx(sv_voice *v, const uint8_t *wb) {   // the wave buffer's c
     if (ctx && rd64(wb + 0x28) >= 6) { int16_t h[2]; memcpy(h, ctx + 2, 4); v->h1 = h[0]; v->h2 = h[1]; }
 }
 static float adpcm_next(sv_voice *v, const uint8_t *buf, uint64_t size) {   // the sample at dpos, then dpos + 1
+    if (v->dpos < 0) v->dpos = 0;
     const int16_t *co = (const int16_t *)(uintptr_t)rd64(v->p + 0x48);
     size_t frame = (size_t)v->dpos / 14, sub = (size_t)v->dpos % 14;
     v->dpos++;
-    if (!co || frame * 8 + 1 + sub / 2 >= size) return 0;
+    if (!buf || !co || frame * 8 + 1 + sub / 2 >= size) return 0;
     uint8_t hdr = buf[frame * 8], b = buf[frame * 8 + 1 + sub / 2];
-    int pred = hdr >> 4 & 7, nib = sub & 1 ? b & 15 : b >> 4;
+    int pred = hdr >> 4 & 7, nib = sub & 1 ? b & 15 : b >> 4, scale = hdr & 15;
+    if (scale > 12) scale = 12;
     if (nib >= 8) nib -= 16;
-    int32_t s = (nib * (1 << (hdr & 15)) * 2048 + 1024 + co[pred * 2] * v->h1 + co[pred * 2 + 1] * v->h2) >> 11;
+    int64_t s = (((int64_t)nib << scale) * 2048 + 1024 + (int64_t)co[pred * 2] * v->h1 + (int64_t)co[pred * 2 + 1] * v->h2) >> 11;
     s = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
     v->h2 = v->h1; v->h1 = (int16_t)s;
     return (float)s;
@@ -92,11 +94,19 @@ static void sv_decode(sv_rnd *r, sv_voice *v) {
     const uint8_t *wb = wb_of(v, v->idx), *buf = (const uint8_t *)(uintptr_t)rd64(wb);
     uint64_t size = rd64(wb + 8);
     int fmt = v->p[0xb], nch = (int)rd32(v->p + 0x18);
-    if (fmt == 6) { while (v->dpos <= v->pos) v->cur[0] = adpcm_next(v, buf, size); return; }
-    size_t bytes = fmt == 1 ? 1 : 2, off = (size_t)v->pos * (size_t)nch * bytes;
+    if (v->pos < 0) v->pos = 0;
+    if (nch < 1 || nch > 6) return;
+    if (fmt == 6) {
+        if (v->dpos < 0) v->dpos = 0;
+        if (!buf) { v->cur[0] = 0; v->dpos = v->pos + 1; return; }
+        while (v->dpos <= v->pos) v->cur[0] = adpcm_next(v, buf, size);
+        return;
+    }
+    uint64_t bytes = fmt == 1 ? 1 : 2, off = (uint64_t)v->pos * (uint64_t)nch * bytes;
     for (int c = 0; c < nch; c++) {
-        if (!buf || off + (size_t)(c + 1) * bytes > size) { v->cur[c] = 0; continue; }
-        v->cur[c] = fmt == 1 ? (float)((const int8_t *)buf)[off + (size_t)c] * 256.f : (float)((const int16_t *)(buf + off))[c];
+        if (!buf || off > size || (uint64_t)(c + 1) * bytes > size - off) { v->cur[c] = 0; continue; }
+        if (fmt == 1) v->cur[c] = (float)((const int8_t *)buf)[off + (uint64_t)c] * 256.f;
+        else { int16_t s16; memcpy(&s16, buf + off + (uint64_t)c * 2, 2); v->cur[c] = (float)s16; }
     }
     (void)r;
 }
@@ -118,9 +128,10 @@ static int sv_begin(sv_rnd *r, sv_voice *v) {
 // One sample on: the wave buffer's end loops it or consumes it (an end of stream restarts the played count) and starts the next. 0 when the voice runs out
 static int sv_step(sv_rnd *r, sv_voice *v) {
     const uint8_t *wb = wb_of(v, v->idx);
+    int32_t st = (int32_t)rd32(wb + 0x10), en = (int32_t)rd32(wb + 0x14);
     v->pos++; v->played++;
-    if (v->pos >= (int32_t)rd32(wb + 0x14)) {
-        if (wb[0x18]) { v->pos = (int32_t)rd32(wb + 0x10); if (v->p[0xb] == 6) { adpcm_ctx(v, wb); v->dpos = v->pos / 14 * 14; } }
+    if (v->pos >= en) {
+        if (wb[0x18] && rd64(wb) && st >= 0 && en > st) { v->pos = st; if (v->p[0xb] == 6) { adpcm_ctx(v, wb); v->dpos = v->pos / 14 * 14; } }
         else { int eos = wb[0x19]; sv_consume(v); if (eos) v->played = 0; return sv_begin(r, v); }
     }
     sv_decode(r, v);
@@ -129,7 +140,7 @@ static int sv_step(sv_rnd *r, sv_voice *v) {
 static float *mb_of(sv_rnd *r, int mix, int buf) { return r->mb + ((size_t)mix * MIXBUF + (size_t)buf) * (size_t)r->samples; }
 static int mix_index(sv_rnd *r, uint32_t id) {
     if (id == UNUSED_MIX) return -1;
-    if ((int)id < r->nmix && rd32(r->mix + (size_t)id * MIX_IN + 0x10) == id) return (int)id;
+    if (r->nmix > 0 && id < (uint32_t)r->nmix && rd32(r->mix + (size_t)id * MIX_IN + 0x10) == id) return (int)id;
     for (int i = 0; i < r->nmix; i++) if (rd32(r->mix + (size_t)i * MIX_IN + 0x10) == id) return i;
     return -1;
 }
@@ -142,11 +153,11 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
     if (v->p[0x24] || v->p[0x30]) sv_red(r, 3, "a voice biquad filter is not applied", v->p[0x24] + v->p[0x30]);
     int m = mix_index(r, rd32(v->p + 0x58));
     if (m < 0) return;
-    int dn = (int)rd32(r->mix + (size_t)m * MIX_IN + 8); if (dn > MIXBUF) dn = MIXBUF;
+    int dn = (int)rd32(r->mix + (size_t)m * MIX_IN + 8); if (dn < 0) dn = 0; if (dn > MIXBUF) dn = MIXBUF;
     float vol = rdf(v->p + 0x20), pitch = rdf(v->p + 0x1c), g[6][MIXBUF];
     for (int c = 0; c < nch; c++) {
         uint32_t id = rd32(v->p + 0x140 + 4 * c);
-        const uint8_t *cr = (int)id < r->ncr ? r->cr + (size_t)id * CR_IN : NULL;
+        const uint8_t *cr = (r->ncr > 0 && id < (uint32_t)r->ncr) ? r->cr + (size_t)id * CR_IN : NULL;
         for (int j = 0; j < dn; j++) g[c][j] = cr && cr[0x64] ? rdf(cr + 4 + 4 * j) * vol : 0;
     }
     double step = (double)rd32(v->p + 0xc) * pitch / r->rate;
@@ -163,7 +174,11 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
 // The DSP side of an Aux buffer: its own read and write offsets at +0x40 / +0x44 of the info (the game's at +0 / +4: nn::audio::ReadAuxBuffer, sdk+0x1595bc), samples as int32
 static void aux_write(uint8_t *info, int32_t *ring, uint32_t cap, const float *src, int n, uint32_t at, uint32_t advance) {
     uint32_t w = (rd32(info + 0x44) + at) % cap;
-    for (int i = 0; i < n; i++, w = (w + 1) % cap) { float x = src[i]; ring[w] = x > 2147483520.f ? INT32_MAX : x < -2147483520.f ? INT32_MIN : (int32_t)lrintf(x); }
+    for (int i = 0; i < n; i++, w = (w + 1) % cap) {
+        float x = src[i];
+        if (isnan(x)) x = 0.f;
+        ring[w] = x >= 2147483520.f ? INT32_MAX : x <= -2147483520.f ? INT32_MIN : (int32_t)lrintf(x);
+    }
     if (advance) wr32(info + 0x44, (rd32(info + 0x44) + advance) % cap);
 }
 static void aux_read(uint8_t *info, const int32_t *ring, uint32_t cap, float *dst, int n, uint32_t at, uint32_t advance) {
@@ -176,6 +191,8 @@ static void sv_effects(sv_rnd *r, int m, uint32_t id) {
     for (int i = 0; i < r->nfx && n < 64; i++) { const uint8_t *e = r->fx + (size_t)i * FX_IN; if (e[0] && rd32(e + 4) == id) order[n++] = i; }
     for (int a = 1; a < n; a++) for (int b = a; b > 0 && rd32(r->fx + (size_t)order[b] * FX_IN + 0x18) < rd32(r->fx + (size_t)order[b - 1] * FX_IN + 0x18); b--) { int t = order[b]; order[b] = order[b - 1]; order[b - 1] = t; }
     int nb = (int)rd32(r->mix + (size_t)m * MIX_IN + 8), S = r->samples;
+    if (nb < 0) nb = 0;
+    if (nb > MIXBUF) nb = MIXBUF;
     for (int k = 0; k < n; k++) {
         const uint8_t *e = r->fx + (size_t)order[k] * FX_IN, *d = e + 0x20;
         int type = e[0], on = e[2];
@@ -214,8 +231,9 @@ static void sv_effects(sv_rnd *r, int m, uint32_t id) {
 // +0x12b down-mix parameters set, +0x12c the four (front, centre, LFE, back)
 static void sv_render(sv_rnd *r, int16_t *dst) {
     int S = r->samples;
-    memset(r->mb, 0, sizeof(float) * (size_t)r->nmix * MIXBUF * (size_t)S);
     memset(dst, 0, sizeof(int16_t) * 2 * (size_t)S);
+    if (!r->mb || r->nmix <= 0) return;
+    memset(r->mb, 0, sizeof(float) * (size_t)r->nmix * MIXBUF * (size_t)S);
     for (int i = 0; i < r->nvoice; i++) sv_voice_render(r, &r->voice[i]);
     int depth[64] = {0}, maxd = 0, fin = -1;
     for (int i = 0; i < r->nmix && i < 64; i++) {
@@ -235,7 +253,9 @@ static void sv_render(sv_rnd *r, int16_t *dst) {
             sv_effects(r, i, rd32(m + 0x10));
             int t = mix_index(r, rd32(m + 0x924)); if (t < 0) continue;
             int nb = (int)rd32(m + 8), tb = (int)rd32(r->mix + (size_t)t * MIX_IN + 8); float vol = rdf(m);
+            if (nb < 0) nb = 0;
             if (nb > MIXBUF) nb = MIXBUF;
+            if (tb < 0) tb = 0;
             if (tb > MIXBUF) tb = MIXBUF;
             for (int a = 0; a < nb; a++) for (int b = 0; b < tb; b++) {
                 float g = vol * rdf(m + 0x24 + 4 * (a * MIXBUF + b)); if (g == 0) continue;
@@ -246,6 +266,8 @@ static void sv_render(sv_rnd *r, int16_t *dst) {
     if (fin < 0) return;
     sv_effects(r, fin, 0);
     float fv = rdf(r->mix + (size_t)fin * MIX_IN); int fb = (int)rd32(r->mix + (size_t)fin * MIX_IN + 8);
+    if (fb < 0) fb = 0;
+    if (fb > MIXBUF) fb = MIXBUF;
     for (int k = 0; k < r->nsink; k++) {
         const uint8_t *sk = r->sink + (size_t)k * SINK_IN;
         if (!sk[1]) continue;
@@ -262,9 +284,12 @@ static void sv_render(sv_rnd *r, int16_t *dst) {
             if (n == 1) L = R = ch[0];
             else if (n < 6) { L = ch[0]; R = ch[1]; }
             else { L = ch[0] * co[0] + ch[2] * co[1] + ch[3] * co[2] + ch[4] * co[3]; R = ch[1] * co[0] + ch[2] * co[1] + ch[3] * co[2] + ch[5] * co[3]; }
-            int32_t l = (int32_t)lrintf(L), rr = (int32_t)lrintf(R);
-            dst[2 * s] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
-            dst[2 * s + 1] = (int16_t)(rr > 32767 ? 32767 : rr < -32768 ? -32768 : rr);
+            if (isnan(L)) L = 0.f;
+            if (isnan(R)) R = 0.f;
+            float lc = L > 32767.f ? 32767.f : L < -32768.f ? -32768.f : L;
+            float rc = R > 32767.f ? 32767.f : R < -32768.f ? -32768.f : R;
+            dst[2 * s] = (int16_t)lrintf(lc);
+            dst[2 * s + 1] = (int16_t)lrintf(rc);
         }
         break;   // the first device sink is the console's output
     }
@@ -302,7 +327,10 @@ static Result sv_update(sv_rnd *r, const uint8_t *in, size_t in_len, uint8_t *ou
         ok = v != NULL; if (v) { memset(v + r->nvoice, 0, sizeof *v * (size_t)(nvo - r->nvoice)); r->voice = v; r->nvoice = nvo; }
     }
     if (!ok) { pthread_mutex_unlock(&r->mu); LOG("[RED] audren:u: out of memory for the renderer's state"); return RES_FAIL; }
-    memcpy(r->cr, crs, cr); memcpy(r->fx, fxs, fx); memcpy(r->mix, mxs, mx); memcpy(r->sink, sks, sk);
+    if (cr) memcpy(r->cr, crs, cr);
+    if (fx) memcpy(r->fx, fxs, fx);
+    if (mx) memcpy(r->mix, mxs, mx);
+    if (sk) memcpy(r->sink, sks, sk);
     for (int i = 0; i < nvo; i++) {
         const uint8_t *p = vos + (size_t)i * V_IN; sv_voice *v = &r->voice[i];
         if (!p[9]) { v->inuse = 0; continue; }
@@ -337,15 +365,24 @@ static int sv_out_frames(sv_rnd *r) { return (int)((int64_t)r->samples * OUT_RAT
 static void sv_to_48k(sv_rnd *r, int16_t *dst) {   // a renderer below 48 kHz (32 kHz: 160 samples per 5 ms) to the output's 240, linearly
     int n = sv_out_frames(r);
     if (r->rate == OUT_RATE) { memcpy(dst, r->frame, sizeof(int16_t) * 2 * (size_t)n); return; }
-    double step = (double)r->rate / OUT_RATE, pos = r->up_pos;
-    for (int k = 0; k < n; k++, pos += step) {
-        int i = (int)pos; float f = (float)(pos - i);
+    double base_pos = r->up_pos;
+    for (int k = 0; k < n; k++) {
+        double pos = base_pos + (double)k * r->rate / OUT_RATE;
+        int i = (int)pos;
+        if (i < 0) i = 0;
+        float f = (float)(pos - i);
         for (int c = 0; c < 2; c++) {
-            float a = i == 0 ? r->up_last[c] : r->frame[2 * (i - 1) + c], b = r->frame[2 * (i < r->samples ? i : r->samples - 1) + c];
-            dst[2 * k + c] = (int16_t)lrintf(a + (b - a) * f);
+            int i0 = i - 1 < r->samples ? i - 1 : r->samples - 1;
+            int i1 = i < r->samples ? i : r->samples - 1;
+            float a = i == 0 ? r->up_last[c] : r->frame[2 * i0 + c], b = r->frame[2 * i1 + c];
+            float v = a + (b - a) * f;
+            if (isnan(v)) v = 0.f;
+            v = v > 32767.f ? 32767.f : v < -32768.f ? -32768.f : v;
+            dst[2 * k + c] = (int16_t)lrintf(v);
         }
     }
-    r->up_pos = pos - r->samples;
+    double next_pos = base_pos + (double)n * r->rate / OUT_RATE - r->samples;
+    r->up_pos = next_pos < 1e-12 ? 0.0 : next_pos;
     r->up_last[0] = r->frame[2 * (r->samples - 1)]; r->up_last[1] = r->frame[2 * (r->samples - 1) + 1];
 }
 static void sv_render_main(void *arg) {

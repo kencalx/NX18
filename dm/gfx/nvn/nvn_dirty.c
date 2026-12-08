@@ -117,8 +117,9 @@ static int pin(range_t *r) {
 static void unpin(range_t *r) { atomic_fetch_sub_explicit(&r->pins, 1, memory_order_release); }
 // r pinned when it is live and holds all of [a, a+len); NULL otherwise
 static range_t *pin_holding(range_t *r, uintptr_t a, size_t len) {
-    if (!r || !pin(r)) return NULL;
-    if (a >= rb(r) && a + len <= re(r)) return r;
+    uintptr_t end = a + len;
+    if (!r || end < a || !pin(r)) return NULL;
+    if (a >= rb(r) && end <= re(r)) return r;
     unpin(r); return NULL;
 }
 typedef struct {
@@ -143,6 +144,7 @@ static range_t *find_span(uintptr_t start, size_t length) {
     static _Thread_local cached_span_t recent_spans[SPAN_CACHE_SIZE];
     static _Thread_local unsigned next_cache_slot;
     uintptr_t end = start + length;
+    if (end < start) return NULL;
     uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
 
     if (!(epoch & 1)) {
@@ -182,9 +184,11 @@ static range_t *find_span(uintptr_t start, size_t length) {
                 if (best < 0) return NULL;
                 range_t *range = rg(best);
                 // Cached for spans that hold this one: a lower slot holding such a span would hold this one too, and the index found none
-                recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){ .range = range, .base = rb(range), .end = re(range),
-                    .start_upper_bound = start + 1, .end_lower_bound = end - 1, .epoch = epoch };
-                next_cache_slot++;
+                if (length > 0) {
+                    recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){ .range = range, .base = rb(range), .end = re(range),
+                        .start_upper_bound = start + 1, .end_lower_bound = end - 1, .epoch = epoch };
+                    next_cache_slot++;
+                }
                 return range;
             }
         }
@@ -216,7 +220,7 @@ static range_t *find_span(uintptr_t start, size_t length) {
         }
 
         // Only cache a selection made against one unchanged, stable registry.
-        if (!(epoch & 1) && atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
+        if (length > 0 && !(epoch & 1) && atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
             recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){
                 .range = range,
                 .base = base,
@@ -391,7 +395,9 @@ static int fault_slot_seq(int i, uintptr_t a, uint64_t *rw_seq) {
         if (p + batch > np) batch = (uint32_t)(np - p);
         uint32_t hit2[IDX_HITS];
         uintptr_t pa = base + (p << g_shift);
-        if (batch > 1 && idx_find(pa, pa + ((uintptr_t)batch << g_shift), hit2) == 1 && (int)hit2[0] == i) {
+        uint64_t ep = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
+        if (!(ep & 1) && batch > 1 && idx_find(pa, pa + ((uintptr_t)batch << g_shift), hit2) == 1 && (int)hit2[0] == i &&
+            atomic_load_explicit(&g_range_epoch, memory_order_acquire) == ep) {
             uint8_t st = PG_NONE;
             if (take_page(r, p, &st)) {
                 _Atomic uint8_t *sp = atomic_load(&r->sparse);
@@ -473,7 +479,7 @@ static void prep_slot(int i, uintptr_t a, uintptr_t e) {
 }
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len;
-    if (!len) return;
+    if (!len || e < a) return;
     uint32_t hit[IDX_HITS]; int k = idx_find(a, e, hit), n = atomic_load(&g_nr);   // the ranges overlapping the write, by the address index; else every slot
     if (k >= 0) { for (int j = 0; j < k; j++) if ((int)hit[j] < n) prep_slot((int)hit[j], a, e); }
     else for (int i = 0; i < n; i++) prep_slot(i, a, e);
@@ -490,6 +496,7 @@ __attribute__((constructor)) static void dirty_init(void) {
 }
 
 void nvn_dirty_add_range(const void *mem, size_t size) {
+    if (!mem || !size || (uintptr_t)mem + size < (uintptr_t)mem || (uintptr_t)mem + size > UINTPTR_MAX - (g_pg - 1)) return;
     atomic_fetch_add(&g_adds_total, 1);
     pthread_mutex_lock(&g_slot_mu);
     idx_init();
@@ -586,7 +593,7 @@ void nvn_dirty_open(const void *addr, size_t len) {
     // Every range's protected pages are hashed and taken before any page is opened, so each hash is of a read-only page: adjacent pools share their first / last host page, and opening one
     // range's pages before hashing the next let a write to the shared page into that range's first hash, which then matched at the close (the write missed; t_dirty_race open_shared_page).
     // The taken pages stay BUSY meanwhile: a fault or host write on one waits for the open below, and neither holds a BUSY page of its own while it waits
-    for (int k = 0; len && k < n; k++) {
+    for (int k = 0; len && e >= a && k < n; k++) {
         range_t *r = rg(k);
         if (!live_at(k) || e <= rb(r) || a >= re(r)) continue;
         uintptr_t lo = a > rb(r) ? a : rb(r), hi = e < re(r) ? e : re(r), p = (lo - rb(r)) >> g_shift, q = (hi - 1 - rb(r)) >> g_shift;
@@ -691,7 +698,7 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, int spa
     if (mode == PROT_STICKY) {
         for (uintptr_t i = p; i <= q; i++) r->ref[i] = REF_STICKY;
     } else if (mode == PROT_HOLD) {
-        for (uintptr_t i = p; i <= q; i++) if (r->ref[i] < REF_STICKY) r->ref[i]++;
+        for (uintptr_t i = p; i <= q; i++) if (r->ref[i] < REF_STICKY - 1) r->ref[i]++;
     }
     // Consecutive pages are merged into one mprotect (per-page calls reach thousands per frame on the first upload of large textures; character select page startup frame 5: 4888 calls).
     // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing.
@@ -912,7 +919,9 @@ int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_
 int nvn_dirty_since_seq(const void *span, const void *addr, size_t len, uint64_t stamp, const void **wp, uint64_t *w) {
     *wp = NULL; *w = 0;
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr; range_t *r = pin_span((range_t *)span, a, len);
+    uintptr_t a = (uintptr_t)addr;
+    if (a + len < a) return 1;
+    range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return 1;   // untracked: dirty, as nvn_dirty_since_cached
     uint64_t s = atomic_load(&r->wseq);   // before the pages are read: a store they miss moves it after
     int wr = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // (born, as nvn_dirty_since_cached)
@@ -928,7 +937,9 @@ int nvn_dirty_since_seq(const void *span, const void *addr, size_t len, uint64_t
 // memory (hle_nvn.c nvn_sparse_since_runs, nvn_mtl.m pkg_sparse_clean) mostly lie in pools the game does not write between two looks, and each run read every page's generation
 int nvn_dirty_since_last(const void **span, const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr; range_t *r = pin_span((range_t *)*span, a, len); *span = r;
+    uintptr_t a = (uintptr_t)addr;
+    if (a + len < a) return 1;
+    range_t *r = pin_span((range_t *)*span, a, len); *span = r;
     if (!r) return 1;   // untracked: dirty, as nvn_dirty_since_cached
     int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // (born, as there)
     if (!w && atomic_load(&r->last) > stamp) {
@@ -945,7 +956,9 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { return nvn_d
 // up to limit: the writes made later in it reach a later reader. The packaged textures' coalesced re-uploads (nvn_mtl.m reup_needed)
 int nvn_dirty_needed(const void *span, const void *addr, size_t len, uint64_t stamp, uint64_t pnow, uint64_t limit) {
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr; range_t *r = pin_span((range_t *)span, a, len);
+    uintptr_t a = (uintptr_t)addr;
+    if (a + len < a) return 1;
+    range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return 1;
     int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed) || !pnow;
     uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
@@ -957,7 +970,9 @@ int nvn_dirty_needed(const void *span, const void *addr, size_t len, uint64_t st
 // the page's generation). nvn_mtl.m's DM_NVN_REUPLOADS line counts with no exception
 size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, uint64_t stamp, const uintptr_t (*ex)[2], int nex, uintptr_t *first) {
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr; range_t *r = pin_span((range_t *)span, a, len);
+    uintptr_t a = (uintptr_t)addr;
+    if (a + len < a) return SIZE_MAX;
+    range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return SIZE_MAX;
     uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift; size_t n = 0; int before = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // every page counts (born)
     for (uintptr_t i = p; i <= q; i++) {

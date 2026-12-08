@@ -239,5 +239,54 @@ class ImageAtomics(unittest.TestCase):
         self.assertEqual(dmsh_atomic.check_msl('float4 x;'), 'float4 x;')
 
 
+class PoolMarkDedup(unittest.TestCase):
+    HDR = ('struct spvDescriptorSetBuffer0\n{\n'
+           '    constant U0* fp_c3 [[id(0)]];\n'
+           '    device S0* fp_s0 [[id(1)]];\n'
+           '    constant spvPool_fp_t2ds_cb0_40000000* fp_t2ds_cb0_40000000 [[id(2)]];\n'
+           '};\n\n')
+
+    def test_debug_ssa_copies_dedup_preserving_in_scope_indices(self):
+        src = (self.HDR +
+               'fragment void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+               '    if (true)\n    {\n'
+               '        int _3572 = (*spvDescriptorSet0.fp_c3)._m0[12].x;\n'
+               '        uint _a = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_3572), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    }\n'
+               '    else\n    {\n'
+               '        int _3602 = (*spvDescriptorSet0.fp_c3)._m0[12].x;\n'
+               '        uint _b = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_3602), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    }\n}\n')
+        out = dmsh_reflect._dedup_pool_marks(src)
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        self.assertEqual(out.count('dm_pm_0 = dm_pool_mark('), 2)
+        self.assertIn('min(uint(_3572)', out)
+        self.assertIn('min(uint(_3602)', out)
+
+    def test_loop_invariant_ubo_dedups_and_loop_varying_or_mutable_ssbo_stays(self):
+        src = (self.HDR +
+               'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+               '    for (int _10 = 0; _10 < 4; _10++)\n    {\n'
+               '        int _400 = (*spvDescriptorSet0.fp_c3)._m0[4].x;\n'
+               '        uint _a = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_400), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        int _401 = (*spvDescriptorSet0.fp_c3)._m0[4].x;\n'
+               '        uint _b = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_401), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        int _500 = (*spvDescriptorSet0.fp_c3)._m0[_10].x;\n'
+               '        uint _c = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_500), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        int _501 = (*spvDescriptorSet0.fp_c3)._m0[_10].x;\n'
+               '        uint _d = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_501), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        int _600 = (*spvDescriptorSet0.fp_s0)._m0[4];\n'
+               '        uint _e = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_600), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        int _601 = (*spvDescriptorSet0.fp_s0)._m0[4];\n'
+               '        uint _f = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(_601), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    }\n}\n')
+        out = dmsh_reflect._dedup_pool_marks(src)
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        self.assertNotIn('dm_pm_1', out)
+        self.assertEqual(out.count('dm_pm_0 = dm_pool_mark('), 2)
+        self.assertIn('uint _c = dm_pool_mark(', out)
+        self.assertIn('uint _e = dm_pool_mark(', out)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -440,7 +440,10 @@ static uint64_t pr_tab_l2(const pr_tab *p) {   // what a table holds, by identit
 }
 static void pr_note(const rec_t *r) {
     uint32_t op = r->op;
-    if (op >= RO_T_ADDR && op <= RO_T_SAMP) {   // a table's slot, by identity: kept whether a pass is open or not (the tables persist across encoders)
+    if (op == RO_T_ADDR_BATCH) {
+        pr_tab *p = pr_tab_of(r->a[0]); uint64_t hdr = r->a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        for (unsigned k = 0; k < cnt; k++) { uint64_t idx = (hdr >> (4 + 5 * k)) & 0x1f; if (idx < PR_TSLOTS) { p->b[idx] = 0; p->mb |= 1u << idx; } }
+    } else if (op == RO_T_ADDR || op == RO_T_TEX || op == RO_T_SAMP) {   // a table's slot, by identity: kept whether a pass is open or not (the tables persist across encoders)
         uint64_t i = r->a[2];
         if (i < PR_TSLOTS) { pr_tab *p = pr_tab_of(r->a[0]); uint32_t bit = 1u << i;
             if (op == RO_T_ADDR) { p->b[i] = r->a[3]; p->mb |= bit; } else if (op == RO_T_TEX) { p->x[i] = r->a[1]; p->mx |= bit; } else { p->s[i] = r->a[1]; p->ms |= bit; } }
@@ -597,13 +600,13 @@ static void rec_exec(const rec_t *r) {
         if (a[3] == 1) {
             DmCommitFB *fb = rec_id(a[0]); id<MTL4CommandBuffer> ucb = rec_id(a[1]);
             if (a[2] > g_rx_res_seq) g_rx_res_seq = a[2];
-            if (fb && g_rx_npend < RX_PEND_MAX - 1 && rx_busy() && !atomic_load(&g_rx_drain) && rx_merge_on() && atomic_load(&g_up_pending) < (int)g_up_nslots - 1) {
+            if (fb && g_rx_npend > 0 && g_rx_npend < RX_PEND_MAX - 1 && rx_busy() && !atomic_load(&g_rx_drain) && rx_merge_on() && atomic_load(&g_up_pending) < (int)g_up_nslots - 1) {
                 // Hold the upload batch in queue order behind pending CBs instead of shattering DM_NVN_SUB_MERGE with a busy-GPU double commit
                 g_rx_held_cb[g_rx_npend] = ucb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++;
-                atomic_store(&g_rx_held, 1);
+                g_rx_want_stamp = 0; atomic_store(&g_rx_held, 1);
                 break;
             }
-            if (fb && g_rx_npend < RX_PEND_MAX) {
+            if (fb && g_rx_npend > 0 && g_rx_npend < RX_PEND_MAX) {
                 // Coalesce pending CBs + this upload batch into ONE single [g_q4 commit:] call
                 g_rx_held_cb[g_rx_npend] = ucb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++;
                 rx_flush();
@@ -953,7 +956,7 @@ static inline void rec_end_fast(void) { g_rec_enc_cur = nil; rec_t *r = rec_put(
 // Render pass begin when the caller hands over ownership of a freshly created descriptor that it will not mutate afterwards (avoids [d copy] per pass)
 static inline id rec_begin_rp_owned(id cb, MTL4RenderPassDescriptor *d) {
     if (__builtin_expect(rec_on() && g_rec_cb_cur && cb == g_rec_cb_cur, 1)) {
-        rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj(d);
+        rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]);
         if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin();
         return rec_enc_take();
     }

@@ -344,11 +344,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // where fast sin / cos are accurate, and a small t stays itself (sin of a small angle is not moved to near 2pi). Infinity and NaN give NaN, as the hardware
         private static Operand ATurnsToRadians(EmitterContext context, Operand turns)
         {
-            // nxnative: preserve -0.0 sign (otherwise (-0.0) - rint(-0.0) collapses to +0.0, flipping MUFU.SIN(-0.0); PC2 BUG-12b)
-            Operand reduced = context.ConditionalSelect(
-                context.FPCompareEqual(turns, ConstF(0f)),
-                turns,
-                context.FPSubtract(turns, context.FPRound(turns)));
+            // Preserve -0.0 sign for -0.0 and all negative integers (-1.0, -2.0, ..., -FLT_MAX) where x - rint(x) == +0.0 (Orin sm_87 verified)
+            Operand reduced = context.FPSubtract(turns, context.FPRound(turns));
+            Operand signedZero = context.ConditionalSelect(context.ICompareLess(turns, Const(0)), ConstF(-0.0f), ConstF(0f));
+            reduced = context.ConditionalSelect(context.FPCompareEqual(reduced, ConstF(0f)), signedZero, reduced);
             return context.FPMultiply(reduced, ConstF(2f * MathF.PI));
         }
 
@@ -877,7 +876,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 src = AGet(context, s);
             }
 
-            EmitF2F(context, (DstFmt)srcSize, (DstFmt)dstSize, IntegerRound.Pass, src, x.Rd, abs, neg, false);
+            bool sat = x.Bit(77);
+            EmitF2F(context, (DstFmt)srcSize, (DstFmt)dstSize, IntegerRound.Pass, src, x.Rd, abs, neg, sat);
 
             // F2F.F16.F32 .RM / .RP / .RZ (78..79): the pack rounds to nearest; the half read back (exact in 32 bits) tells which side of the float it fell.
             // The read goes through a mask: the optimizer takes an unpack of a pack for the packed float itself (PropagatePack), which would skip the rounding
@@ -885,7 +885,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (srcSize == 2 && dstSize == 1 && rnd != 0 && x.Rd != RegisterConsts.RegisterZeroIndex)
             {
-                Operand f = context.FPAbsNeg(src, abs, neg);
+                Operand f = context.FPSaturate(context.FPAbsNeg(src, abs, neg), sat);
                 Operand rd = Register(x.Rd, RegisterType.Gpr);
                 Operand back = context.UnpackHalf2x16Low(context.BitwiseAnd(rd, Const(0xffff)));
                 Operand res = ADirected(context, rnd, rd, context.FPCompareLess(f, back), context.FPCompareLess(back, f), context.FPCompareLess(f, ConstF(0f)));
@@ -1785,7 +1785,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     sum = next;
                 }
 
-                Operand hi1 = context.IAdd(hi, AGetHigh(context, c));
+                Operand hi1 = context.IAdd(hi, AGetHigh(context, c, signed));
                 Operand hi2 = context.IAdd(hi1, carry);
 
                 carryOut = context.BitwiseOr(
@@ -1845,7 +1845,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     sum = next;
                 }
 
-                Operand hi1 = context.IAdd(res, AGetHigh(context, c));
+                Operand hi1 = context.IAdd(res, AGetHigh(context, c, x.Bit(73)));
                 Operand hi2 = context.IAdd(hi1, carry);
 
                 carryOut = context.BitwiseOr(

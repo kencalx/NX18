@@ -3,7 +3,7 @@
 # the pool arrays it rewrites, pool_arrays), the driver segment words it reads (drv_reads) and those the replay does not fill (unfillable), and a pixel shader's raster facts
 # (raster_facts). Functions of the MSL text and the library ABI (dmsh_abi.py) only, with no build state, so tests import them. Part of the translation chain (dmsh_chain.FILES)
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
-import ast, re
+import ast, collections, re
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
 # The NVN driver's constant segments have one layout in every game, which dm/gfx/nvn/dmsh_abi.h holds for the host and this build (through dmsh_abi.py); nvn_mtl.m fills them the same way at run time.
@@ -574,12 +574,17 @@ def reflect(key, stage, msl, res):
 
 _PM_CALL = re.compile(r'dm_pool_mark\(([^,()]+),\s*')
 _PM_FUNC = re.compile(r'^(?:\[\[[^\]]*\]\]\s*)?(?:fragment|vertex|kernel|static\b[^\n]*)\s+[^\n;{}]+\)\s*\n\{\n', re.M)
-_PM_SKIP_IDS = {'min', 'max', 'uint', 'int', 'float', 'as_type', 'spvDescriptorSet0', 'in', 'out', 'n', 'x', 'y', 'z', 'w', 'r', 'g', 'b', 'a'}
+_PM_SCALAR_DEF = re.compile(r'^\s*(?:const\s+)?(?:int|uint|short|ushort|uchar|char)\s+(_\d+)\s*=\s*([^;\n]+);', re.M)
+_PM_WRITE = re.compile(r'(?<![\w.])(_\d+)\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)')
+_PM_PURE_CALLS = {'int', 'uint', 'short', 'ushort', 'uchar', 'char', 'as_type', 'min', 'max', 'clamp', 'select', 'abs', 'extract_bits', 'insert_bits'}
 
 def _dedup_pool_marks(src):
     """Deduplicate repeated dm_pool_mark(pool, index) calls within each function using CFG-safe lazy register caching
     (`uint dm_pm_k = 0xffffffffu; ... ((dm_pm_k == 0xffffffffu) ? (dm_pm_k = dm_pool_mark(...)) : dm_pm_k)`).
-    Only caches expressions whose SSA temporaries are assigned once and never declared inside a loop, guaranteeing 0 spurious marks on untaken branches and 0 stale marks across loop iterations."""
+    Canonicalizes single-assignment pure scalar temporaries (e.g. under XLATE_DEBUG=1) reading immutable buffers while keeping
+    each call site's own in-scope index expression, guaranteeing 0 spurious marks on untaken branches and 0 stale marks across loop iterations."""
+    ro_bufs = set(re.findall(r'^\s*(?:constant|const device)\s+\S+\s+(\w+)\s*\[\[id\(', src, re.M))
+    has_ref_param = bool(re.search(r'\bthread\s+(?:bool|float|int|uint|half|short|ushort)\s*[&*]', src))
     out, pos = [], 0
     for fm in _PM_FUNC.finditer(src):
         if fm.start() < pos: continue
@@ -618,22 +623,45 @@ def _dedup_pool_marks(src):
                     for vm in re.finditer(r'\b(_\d+)\b', ln): loop_vars.add(vm.group(1))
                 cur_d += ln.count('{') - ln.count('}')
                 while loop_depths and cur_d <= loop_depths[-1] and '}' in ln: loop_depths.pop()
+        writes = collections.Counter(m.group(1) for m in _PM_WRITE.finditer(body))
+        addr = set(re.findall(r'&\s*(_\d+)\b', body))
+        ssa_defs = {}
+        if not has_ref_param:
+            for dm in _PM_SCALAR_DEF.finditer(body):
+                v, rhs = dm.group(1), dm.group(2).strip()
+                if writes[v] != 1 or v in addr: continue
+                if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): continue
+                if not all(cm.group(1) in _PM_PURE_CALLS for cm in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(', rhs)): continue
+                if any(bm.group(1) not in ro_bufs for bm in re.finditer(r'\bspvDescriptorSet0\.(\w+)\b', rhs)): continue
+                chk = re.sub(r'\(\*spvDescriptorSet0\.\w+\)|spvDescriptorSet0\.\w+->n\b', '', rhs)
+                if '->' in chk or re.search(r'\*[A-Za-z_]', chk): continue
+                ssa_defs[v] = rhs
+        memo = {}
+        def canon(v, d=0, seen=()):
+            if v in memo: return memo[v]
+            if d >= 12 or v not in ssa_defs or v in seen: return v
+            res = '(' + re.sub(r'\b(_\d+)\b', lambda m: canon(m.group(1), d + 1, seen + (v,)), ssa_defs[v]) + ')'
+            memo[v] = res
+            return res
+        def canon_idx(idx):
+            return re.sub(r'\b(_\d+)\b', lambda m: canon(m.group(1)), idx)
+        call_keys = [(s, e, base, idx, canon_idx(idx)) for s, e, base, idx in calls]
         counts = {}
-        for _, _, base, idx in calls: counts[(base, idx)] = counts.get((base, idx), 0) + 1
+        for _, _, base, _, cidx in call_keys: counts[(base, cidx)] = counts.get((base, cidx), 0) + 1
         cache_keys = {}
         for key, cnt in counts.items():
             if cnt < 2: continue
-            _, idx = key
-            ids = set(re.findall(r'\b(_\d+)\b', idx))
-            if ids & loop_vars: continue
-            if any(len(re.findall(r'(?<![\w.])%s\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)' % re.escape(v), body)) > 1 for v in ids): continue
+            _, cidx = key
+            cids = set(re.findall(r'\b(_\d+)\b', cidx))
+            if cids & loop_vars: continue
+            if any(writes[v] > 1 or v in addr for v in cids): continue
             cache_keys[key] = f'dm_pm_{len(cache_keys)}'
         if not cache_keys: continue
         # Rewrite body with lazy register cache declarations at top of function
         decls = ''.join(f'    uint {v} = 0xffffffffu;\n' for v in cache_keys.values())
         nb, bp = [], 0
-        for s, e, base, idx in calls:
-            v = cache_keys.get((base, idx))
+        for s, e, base, idx, cidx in call_keys:
+            v = cache_keys.get((base, cidx))
             if v is None: continue
             nb.append(body[bp:s])
             nb.append(f'(({v} == 0xffffffffu) ? ({v} = dm_pool_mark({base}, {idx})) : {v})')

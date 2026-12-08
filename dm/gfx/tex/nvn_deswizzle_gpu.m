@@ -61,6 +61,13 @@ static int deswz_encode(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable>
     struct { uint64_t src_off, dst_off, base, pitch; uint32_t row_bytes, rows, slices, th, td, gobs_x, gob2; } p = {
         src_off, dst_off, base, dst_pitch, row_bytes, rows, slices, th, td, MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6), (uint32_t)nvn_gob_switch2   // GOB columns as laid out (nvn_tex_level_gobs)
     };
+    if (params_off > params.length || sizeof p > params.length - params_off) return -1;
+    if (src_off > src.length || base > src.length - src_off) return -1;
+    if (dst_off > dst.length || row_bytes > dst.length - dst_off) return -1;
+    if (slices && rows) {
+        uint64_t total_rows = (uint64_t)slices * rows;
+        if (total_rows > 1 && total_rows - 1 > (dst.length - dst_off - row_bytes) / dst_pitch) return -1;
+    }
     memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
     [enc setArgumentTable:table];
     [enc setComputePipelineState:g_nvn_deswz_pipeline];

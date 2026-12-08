@@ -118,22 +118,36 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             context.MarkLabel(lblNotZero);
 
-            Operand notNaNOrInf = context.ICompareNotEqual(exp, Const(0x7ff));
+            Operand rawExp = exp;
+            Operand rawMantNonZero = context.ICompareNotEqual(mantissa, Const(0));
+            Operand isNaNOrInf = context.ICompareEqual(rawExp, Const(0x7ff));
+            Operand isOverflow = context.ICompareGreater(rawExp, Const(0x47e));
+            Operand isUnderflow = context.ICompareLessOrEqual(rawExp, Const(0x369));
+            Operand isSubnorm = context.ICompareLessOrEqual(rawExp, Const(0x380));
 
             mantissa = context.BitwiseOr(mantissa, Const(0x40000000));
-            exp = context.ISubtract(exp, Const(0x381));
 
-            // Note: Overflow cases are not handled here and might produce incorrect results.
+            Operand subShift = context.IMinimumS32(context.IMaximumS32(context.ISubtract(Const(0x381), rawExp), Const(1)), Const(24));
+            Operand subMask = context.ISubtract(context.ShiftLeft(Const(1), subShift), Const(1));
+            Operand subSticky = context.ConditionalSelect(context.BitwiseAnd(mantissa, subMask), Const(1), Const(0));
+            Operand subMant = context.BitwiseOr(context.ShiftRightU32(mantissa, subShift), subSticky);
+            mantissa = context.ConditionalSelect(isSubnorm, subMant, mantissa);
+            exp = context.ConditionalSelect(isSubnorm, Const(0), context.ISubtract(rawExp, Const(0x381)));
 
             Operand roundBits = context.BitwiseAnd(mantissa, Const(0x7f));
             Operand roundBitsXor64 = context.BitwiseExclusiveOr(roundBits, Const(0x40));
             mantissa = context.ShiftRightU32(context.IAdd(mantissa, Const(0x40)), Const(7));
             mantissa = context.BitwiseAnd(mantissa, context.ConditionalSelect(roundBitsXor64, Const(~0), Const(~1)));
 
-            exp = context.ConditionalSelect(mantissa, exp, Const(0));
-            exp = context.ConditionalSelect(notNaNOrInf, exp, Const(0xff));
+            Operand normalPacked = context.ConditionalSelect(isUnderflow, Const(0), context.IAdd(mantissa, context.ShiftLeft(exp, Const(23))));
+            normalPacked = context.ConditionalSelect(isOverflow, Const(0x7f800000), normalPacked);
+            Operand nanInfPacked = context.ConditionalSelect(
+                rawMantNonZero,
+                context.BitwiseOr(context.BitwiseAnd(mantissa, Const(0x7fffff)), Const(0x7fc00000)),
+                Const(0x7f800000));
+            Operand packed = context.ConditionalSelect(isNaNOrInf, nanInfPacked, normalPacked);
 
-            Operand result = context.IAdd(context.IAdd(mantissa, context.ShiftLeft(exp, Const(23))), resultSign);
+            Operand result = context.BitwiseOr(packed, resultSign);
 
             context.Return(result);
 
@@ -152,6 +166,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             Operand notNaNOrInf = context.ICompareNotEqual(exp, Const(0xff));
             Operand expNotZero = context.ICompareNotEqual(exp, Const(0));
+            Operand isZero = context.BitwiseAnd(context.ICompareEqual(exp, Const(0)), context.ICompareEqual(mantissa, Const(0)));
             Operand notDenorm = context.BitwiseOr(expNotZero, context.ICompareEqual(mantissa, Const(0)));
 
             exp = context.IAdd(exp, Const(0x380));
@@ -162,6 +177,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             exp = context.ConditionalSelect(notNaNOrInf, exp, Const(0x7ff));
             exp = context.ConditionalSelect(notDenorm, exp, normExp);
+            exp = context.ConditionalSelect(isZero, Const(0), exp);
             mantissa = context.ConditionalSelect(expNotZero, mantissa, normMant);
 
             Operand resultLow = context.ShiftLeft(mantissa, Const(29));
