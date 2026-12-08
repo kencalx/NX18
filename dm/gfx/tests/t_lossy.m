@@ -44,7 +44,7 @@ int main(void) { @autoreleasepool {
     CHECK(why(good()) == LOSSY_YES, "a 1920x1080 RGBA16F render target, private, COMPRESSIBLE, in a CPU_NO_ACCESS pool: lossy");
     { MTLTextureDescriptor *d = good(); d.pixelFormat = MTLPixelFormatRGBA8Unorm_sRGB; CHECK(why(d) == LOSSY_YES, "sRGB RGBA8: lossy"); }
     { MTLTextureDescriptor *d = good(); d.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB; CHECK(why(d) == LOSSY_YES, "sRGB BGRA8: lossy"); }
-    { MTLTextureDescriptor *d = good(); d.pixelFormat = MTLPixelFormatRGB10A2Unorm; CHECK(why(d) == LOSSY_YES, "RGB10A2Unorm: lossy"); }
+    { MTLTextureDescriptor *d = good(); d.pixelFormat = MTLPixelFormatRGB10A2Unorm; CHECK(why(d) == LOSSY_FORMAT, "RGB10A2Unorm (normal/ID RT): lossless under DM_NVN_LOSSY=1"); }
     CHECK(lossy_why(good(), NVN_TEXTURE_FLAGS_COMPRESSIBLE, 1, CNA, 0, 1) == LOSSY_OFF, "DM_NVN_LOSSY=0: off");
     CHECK(lossy_why(good(), NVN_TEXTURE_FLAGS_COMPRESSIBLE, 1, CNA, 1, 0) == LOSSY_GPU, "a GPU without lossy compression: lossless");
     const MTLPixelFormat data[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, MTLPixelFormatRG11B10Float, MTLPixelFormatRGB9E5Float, MTLPixelFormatRGBA8Uint,
@@ -117,7 +117,7 @@ int main(void) { @autoreleasepool {
     tex_t s8; make_in(&s8, &lp, 99803, NVN_FORMAT_RGBA8_SRGB, 1280, 720, C); id<MTLTexture> ts8 = made(&s8);
     CHECK(ts8 && ts8.compressionType == (lossy_gpu() ? MTLTextureCompressionTypeLossy : MTLTextureCompressionTypeLossless), "an sRGB RGBA8 target: lossy where the GPU has it");
     tex_t r10; make_in(&r10, &lp, 99813, NVN_FORMAT_RGB10A2, 1280, 720, C); id<MTLTexture> tr10 = made(&r10);
-    CHECK(tr10 && tr10.compressionType == (lossy_gpu() ? MTLTextureCompressionTypeLossy : MTLTextureCompressionTypeLossless), "an RGB10A2 target: lossy where the GPU has it");
+    CHECK(tr10 && tr10.compressionType == MTLTextureCompressionTypeLossless, "an RGB10A2 target (where games keep normals/IDs): lossless under DM_NVN_LOSSY=1");
     tex_t l8; make_in(&l8, &lp, 99804, NVN_FORMAT_RGBA8, 1280, 720, C); id<MTLTexture> tl8 = made(&l8);
     CHECK(tl8 && tl8.compressionType == MTLTextureCompressionTypeLossless, "a linear RGBA8 target (where games keep data): lossless");
     tex_t sm; make_in(&sm, &lp, 99805, NVN_FORMAT_RGBA16F, 64, 64, C); id<MTLTexture> tsm = made(&sm);

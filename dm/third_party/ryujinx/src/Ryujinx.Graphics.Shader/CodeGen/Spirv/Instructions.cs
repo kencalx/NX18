@@ -1605,8 +1605,70 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             if (hasOffset)
             {
-                operandsMask |= offsetsConst ? ImageOperandsMask.ConstOffset : ImageOperandsMask.Offset;
-                operandsList.Add(offsets[0]);
+                if (offsetsConst)
+                {
+                    operandsMask |= ImageOperandsMask.ConstOffset;
+                    operandsList.Add(offsets[0]);
+                }
+                else if (isGather)
+                {
+                    operandsMask |= ImageOperandsMask.Offset;
+                    operandsList.Add(offsets[0]);
+                }
+                else if (intCoords)
+                {
+                    // nxnative: ImageOperands.Offset is only legal on OpImage*Gather (VUID-RuntimeSpirv-Offset-10213);
+                    // fold runtime texel offset directly into integer coordinates for OpImageFetch.
+                    SpvInstruction s32 = context.TypeS32();
+                    SpvInstruction pType = pCount > 1 ? context.TypeVector(s32, pCount) : s32;
+                    SpvInstruction addOff = offsets[0];
+
+                    if (pCount > coordsCount)
+                    {
+                        SpvInstruction[] elems = new SpvInstruction[pCount];
+                        for (int idx = 0; idx < coordsCount; idx++)
+                        {
+                            elems[idx] = coordsCount > 1 ? context.CompositeExtract(s32, offsets[0], (uint)idx) : offsets[0];
+                        }
+                        elems[coordsCount] = context.Constant(s32, 0);
+                        addOff = context.CompositeConstruct(pType, elems);
+                    }
+
+                    pCoords = context.IAdd(pType, pCoords, addOff);
+                }
+                else
+                {
+                    // nxnative: ImageOperands.Offset is illegal on OpImageSample* in Vulkan 1.2 (PC1 Bug V2) and Metal MSL;
+                    // apply runtime texel offset in normalized UV space using ImageQuerySizeLod (clamped >= 1).
+                    SpvInstruction s32 = context.TypeS32();
+                    SpvInstruction fp32 = context.TypeFP32();
+                    SpvInstruction rawImg = context.Image(declaration.ImageType, image);
+                    int qDims = coordsCount + (isArray ? 1 : 0);
+                    SpvInstruction qType = qDims > 1 ? context.TypeVector(s32, qDims) : s32;
+                    SpvInstruction lodZero = context.Constant(s32, 0);
+                    SpvInstruction qSize = context.ImageQuerySizeLod(qType, rawImg, lodZero);
+                    SpvInstruction oneI = context.Constant(s32, 1);
+
+                    SpvInstruction[] uvElems = new SpvInstruction[pCount];
+                    for (int idx = 0; idx < coordsCount; idx++)
+                    {
+                        SpvInstruction szI = qDims > 1 ? context.CompositeExtract(s32, qSize, (uint)idx) : qSize;
+                        szI = context.Select(s32, context.SLessThan(context.TypeBool(), szI, oneI), oneI, szI);
+                        SpvInstruction offI = coordsCount > 1 ? context.CompositeExtract(s32, offsets[0], (uint)idx) : offsets[0];
+                        SpvInstruction delta = context.FDiv(fp32, context.ConvertSToF(fp32, offI), context.ConvertSToF(fp32, szI));
+                        SpvInstruction coord = pCount > 1 ? context.CompositeExtract(fp32, pCoords, (uint)idx) : pCoords;
+                        uvElems[idx] = context.FAdd(fp32, coord, delta);
+                    }
+
+                    if (pCount > coordsCount)
+                    {
+                        uvElems[coordsCount] = context.CompositeExtract(fp32, pCoords, (uint)coordsCount);
+                    }
+
+                    pCoords = pCount > 1
+                        ? context.CompositeConstruct(context.TypeVector(fp32, pCount), uvElems)
+                        : uvElems[0];
+                }
             }
             else if (hasOffsets && offsetsConst)
             {

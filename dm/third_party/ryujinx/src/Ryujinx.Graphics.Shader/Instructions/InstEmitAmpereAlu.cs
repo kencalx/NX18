@@ -344,7 +344,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // where fast sin / cos are accurate, and a small t stays itself (sin of a small angle is not moved to near 2pi). Infinity and NaN give NaN, as the hardware
         private static Operand ATurnsToRadians(EmitterContext context, Operand turns)
         {
-            return context.FPMultiply(context.FPSubtract(turns, context.FPRound(turns)), ConstF(2f * MathF.PI));
+            // nxnative: preserve -0.0 sign (otherwise (-0.0) - rint(-0.0) collapses to +0.0, flipping MUFU.SIN(-0.0); PC2 BUG-12b)
+            Operand reduced = context.ConditionalSelect(
+                context.FPCompareEqual(turns, ConstF(0f)),
+                turns,
+                context.FPSubtract(turns, context.FPRound(turns)));
+            return context.FPMultiply(reduced, ConstF(2f * MathF.PI));
         }
 
         // F2I: destination signed (72) and size (75..77, log2 bytes), rounding (78..80), source size (84..86); a half source is the half 60..62 selects, as F2F's (Pokemon Pokopia: 1,067 shaders)
@@ -1909,34 +1914,38 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (!right && !high)
             {
                 // the low word of {hi:lo} << sh
-                res = context.ConditionalSelect(context.ICompareLessUnsigned(sh, Const(32)), context.ShiftLeft(lo, sh), Const(0));
+                Operand safeSh = context.BitwiseAnd(sh, Const(31));
+                res = context.ConditionalSelect(context.ICompareLessUnsigned(sh, Const(32)), context.ShiftLeft(lo, safeSh), Const(0));
             }
             else if (right && high)
             {
                 // the high word of {hi:lo} >> sh
-                Operand shr = signed ? context.ShiftRightS32(hi, context.IMinimumU32(sh, Const(31))) : context.ShiftRightU32(hi, sh);
+                Operand safeSh = context.BitwiseAnd(sh, Const(31));
+                Operand shr = signed ? context.ShiftRightS32(hi, context.IMinimumU32(sh, Const(31))) : context.ShiftRightU32(hi, safeSh);
                 res = signed ? shr : context.ConditionalSelect(context.ICompareLessUnsigned(sh, Const(32)), shr, Const(0));
             }
             else
             {
-                // the other word of the funnel: left .HI, or right low
+                // the other word of the funnel: left .HI, or right low (mask shift counts to 0..31 to prevent Metal MSL shift-by-32 UB)
                 Operand inner = context.ICompareEqual(sh, Const(0));
                 Operand under32 = context.ICompareLessUnsigned(sh, Const(32));
-                Operand back = context.ISubtract(Const(32), sh);
+                Operand safeSh = context.BitwiseAnd(sh, Const(31));
+                Operand safeBack = context.BitwiseAnd(context.ISubtract(Const(32), sh), Const(31));
                 Operand over = context.ISubtract(sh, Const(32));
+                Operand safeOver = context.BitwiseAnd(over, Const(31));
 
                 if (!right)
                 {
-                    Operand v = context.BitwiseOr(context.ShiftLeft(hi, sh), context.ShiftRightU32(lo, back));
+                    Operand v = context.BitwiseOr(context.ShiftLeft(hi, safeSh), context.ShiftRightU32(lo, safeBack));
                     v = context.ConditionalSelect(inner, hi, v);
-                    Operand big = context.ConditionalSelect(context.ICompareLessUnsigned(over, Const(32)), context.ShiftLeft(lo, over), Const(0));
+                    Operand big = context.ConditionalSelect(context.ICompareLessUnsigned(over, Const(32)), context.ShiftLeft(lo, safeOver), Const(0));
                     res = context.ConditionalSelect(under32, v, big);
                 }
                 else
                 {
-                    Operand v = context.BitwiseOr(context.ShiftRightU32(lo, sh), context.ShiftLeft(hi, back));
+                    Operand v = context.BitwiseOr(context.ShiftRightU32(lo, safeSh), context.ShiftLeft(hi, safeBack));
                     v = context.ConditionalSelect(inner, lo, v);
-                    Operand shiftedHi = signed ? context.ShiftRightS32(hi, context.IMinimumU32(over, Const(31))) : context.ShiftRightU32(hi, over);
+                    Operand shiftedHi = signed ? context.ShiftRightS32(hi, context.IMinimumU32(over, Const(31))) : context.ShiftRightU32(hi, safeOver);
                     Operand big = signed ? shiftedHi : context.ConditionalSelect(context.ICompareLessUnsigned(over, Const(32)), shiftedHi, Const(0));
                     res = context.ConditionalSelect(under32, v, big);
                 }

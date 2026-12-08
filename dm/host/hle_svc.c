@@ -1413,6 +1413,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         regs[0] = 0; regs[1] = v; return 0;
     }
+    case 0x07: // ExitProcess: terminate cleanly rather than returning 0 into post-Finalize code
+        LOG("svc ExitProcess");
+        _exit(0);
+    case 0x21: case 0x22: { // SendSyncRequest / SendSyncRequestWithUserBuffer: raw HIPC is unserved; fail explicitly instead of leaving an empty TLS response
+        if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("[RED] SVC %#x (SendSyncRequest*) on unhooked handle %#llx: returning ResultInvalidHandle (0xe401)", num, (unsigned long long)regs[0]); }
+        regs[0] = 0xe401; return 0;
+    }
     default:
         if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
         regs[0] = 0; return 0;

@@ -189,8 +189,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Instruction fpType = srcType.ToInstFPType();
 
-            bool isSignedInt = dstType is IDstFmt.S16 or IDstFmt.S32 or IDstFmt.S64;
-            bool isSmallInt = dstType is IDstFmt.U16 or IDstFmt.S16;
+            bool isSignedInt = dstType is IDstFmt.S8 or IDstFmt.S16 or IDstFmt.S32 or IDstFmt.S64;
+            bool isSmallInt = dstType is IDstFmt.U8 or IDstFmt.S8 or IDstFmt.U16 or IDstFmt.S16;
 
             Operand srcB = context.FPAbsNeg(src, absolute, negate, fpType);
 
@@ -204,7 +204,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             };
 
             Operand u32Sat = null;
-            Operand s16NotNan = null;
+            Operand s32MaxSat = null;
+            Operand sNotNan = null;
 
             if (!isSignedInt)
             {
@@ -229,17 +230,35 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (isSmallInt)
             {
-                // nxnative: float-clamp signed small-int (S16) before ConvertFToS so overflowing floats never hit UB; NaN maps to 0
+                // nxnative: float-clamp signed small-int (S8/S16) before ConvertFToS so overflowing floats never hit UB; NaN maps to 0
                 double minVal = GetIntMin(dstType);
                 double maxVal = GetIntMax(dstType);
                 if (srcType != DstFmt.F64)
                 {
                     Operand absBits = context.BitwiseAnd(srcB, Const(0x7fffffff));
-                    s16NotNan = context.ICompareLessOrEqualUnsigned(absBits, Const(0x7f800000));
+                    sNotNan = context.ICompareLessOrEqualUnsigned(absBits, Const(0x7f800000));
                 }
                 Operand cMin = srcType == DstFmt.F64 ? context.PackDouble2x32(minVal) : ConstF((float)minVal);
                 Operand cMax = srcType == DstFmt.F64 ? context.PackDouble2x32(maxVal) : ConstF((float)maxVal);
                 srcB = context.FPMinimum(context.FPMaximum(srcB, cMin, fpType), cMax, fpType);
+            }
+            else
+            {
+                // nxnative: float-clamp signed 32-bit F2I before ConvertFToS to avoid MSL -ffast-math UB on OOB/NaN (PC2 BUG-08):
+                // NaN -> 0, > 2147483520.0f -> INT_MAX, < -2147483648.0f -> INT_MIN
+                if (srcType != DstFmt.F64)
+                {
+                    Operand absBits = context.BitwiseAnd(srcB, Const(0x7fffffff));
+                    sNotNan = context.ICompareLessOrEqualUnsigned(absBits, Const(0x7f800000));
+                    s32MaxSat = context.FPCompareLess(ConstF(2147483520.0f), srcB, fpType);
+                    srcB = context.FPMinimum(context.FPMaximum(srcB, ConstF(-2147483648.0f), fpType), ConstF(2147483520.0f), fpType);
+                }
+                else
+                {
+                    Operand cMin = context.PackDouble2x32(-2147483648.0);
+                    Operand cMax = context.PackDouble2x32(2147483647.0);
+                    srcB = context.FPMinimum(context.FPMaximum(srcB, cMin, fpType), cMax, fpType);
+                }
             }
 
             if (srcType == DstFmt.F64)
@@ -259,15 +278,23 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 srcB = context.ConditionalSelect(u32Sat, Const(-1), srcB);
             }
-            else if (s16NotNan != null)
+            else
             {
-                srcB = context.ConditionalSelect(s16NotNan, srcB, Const(0));
-            }
-            else if (isSmallInt && srcType == DstFmt.F64 && isSignedInt)
-            {
-                int min = (int)GetIntMin(dstType);
-                int max = (int)GetIntMax(dstType);
-                srcB = context.IClampS32(srcB, Const(min), Const(max));
+                if (s32MaxSat != null)
+                {
+                    srcB = context.ConditionalSelect(s32MaxSat, Const(int.MaxValue), srcB);
+                }
+
+                if (sNotNan != null)
+                {
+                    srcB = context.ConditionalSelect(sNotNan, srcB, Const(0));
+                }
+                else if (isSmallInt && srcType == DstFmt.F64 && isSignedInt)
+                {
+                    int min = (int)GetIntMin(dstType);
+                    int max = (int)GetIntMax(dstType);
+                    srcB = context.IClampS32(srcB, Const(min), Const(max));
+                }
             }
 
             Operand dest = GetDest(rd);
@@ -301,7 +328,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             // TODO: Handle S/U64.
 
-            Operand srcB = context.IAbsNeg(src, absolute, negate);
+            // nxnative: extract narrow S8/U8/S16/U16 BEFORE abs/neg (PC2 BUG-07), and apply FPAbsNeg in float space
+            // so -0 -> -0.0f and |INT_MIN| -> +2^31 match NVIDIA hardware.
+            Operand srcB = src;
 
             if (isSmallInt)
             {
@@ -312,17 +341,56 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     : context.BitfieldExtractU32(srcB, Const((int)byteSelection * 8), Const(size));
             }
 
-            // nxnative: I2F.F32.U32.RZ / .S32.RZ converts toward zero (220,222 in the game code of 13 Switch 1 games; most are the compiler's integer division).
-            // The conversion rounds to nearest, which differs from 2^24 up: clearing the magnitude's bits below its 24 significant ones first makes it exact.
-            // An 8 or 16-bit source and an F64 result are always exact; RM, RP and an F16 result are not met in game code
-            if (roundMode == RoundMode.Rz && !isSmallInt && dstType == DstFmt.F32)
+            // nxnative: directed rounding (.RM / .RP / .RZ) for 32-bit int -> F32 (PC2 BUG-12a).
+            // Round to nearest first, compare back to the exact integer to detect |f| > |v| (magGt) or |f| < |v| (magLt),
+            // apply FPAbsNeg, then step +/- 1 ULP on IEEE-754 float bits according to the final sign and directed rounding mode.
+            if (roundMode != RoundMode.Rn && !isSmallInt && dstType == DstFmt.F32)
             {
-                Operand negative = isSignedInt ? context.ICompareLess(srcB, Const(0)) : null;
-                Operand magnitude = isSignedInt ? context.ConditionalSelect(negative, context.INegate(srcB), srcB) : srcB;   // -2^31 reads 2^31 unsigned
-                Operand low = context.IMaximumS32(context.ISubtract(context.FindMSBU32(context.BitwiseOr(magnitude, Const(1))), Const(23)), Const(0));
+                Operand f = isSignedInt ? context.IConvertS32ToFP32(srcB) : context.IConvertU32ToFP32(srcB);
+                Operand limit = ConstF(isSignedInt ? 2147483648f : 4294967296f);
+                Operand big = context.BitwiseNot(context.FPCompareLess(f, limit));
+                Operand safeF = context.ConditionalSelect(big, ConstF(0f), f);
+                Operand back = isSignedInt ? context.FP32ConvertToS32(safeF) : context.FP32ConvertToU32(safeF);
+                Operand gt = context.BitwiseOr(big, isSignedInt ? context.ICompareGreater(back, srcB) : context.ICompareGreaterUnsigned(back, srcB));
+                Operand lt = context.BitwiseAnd(context.BitwiseNot(big), isSignedInt ? context.ICompareLess(back, srcB) : context.ICompareLessUnsigned(back, srcB));
 
-                magnitude = context.BitwiseAnd(magnitude, context.ShiftLeft(Const(-1), low));
-                srcB = isSignedInt ? context.ConditionalSelect(negative, context.INegate(magnitude), magnitude) : magnitude;
+                Operand origNeg = isSignedInt ? context.ICompareLess(srcB, Const(0)) : null;
+                Operand magGt = origNeg != null ? context.ConditionalSelect(origNeg, lt, gt) : gt;
+                Operand magLt = origNeg != null ? context.ConditionalSelect(origNeg, gt, lt) : lt;
+
+                Operand fSigned = context.FPAbsNeg(f, absolute, negate, Instruction.FP32);
+                Operand resNeg = absolute
+                    ? (negate ? Const(1) : null)
+                    : (negate ? (origNeg != null ? context.BitwiseNot(origNeg) : Const(1)) : origNeg);
+
+                Operand away = null, toward = null;
+                if (roundMode == RoundMode.Rp)
+                {
+                    away = resNeg == null ? magLt : context.BitwiseAnd(context.BitwiseNot(resNeg), magLt);
+                    toward = resNeg == null ? null : context.BitwiseAnd(resNeg, magGt);
+                }
+                else if (roundMode == RoundMode.Rm)
+                {
+                    away = resNeg == null ? null : context.BitwiseAnd(resNeg, magLt);
+                    toward = resNeg == null ? magGt : context.BitwiseAnd(context.BitwiseNot(resNeg), magGt);
+                }
+                else // RoundMode.Rz
+                {
+                    toward = magGt;
+                }
+
+                if (away != null)
+                {
+                    fSigned = context.ConditionalSelect(away, context.IAdd(fSigned, Const(1)), fSigned);
+                }
+
+                if (toward != null)
+                {
+                    fSigned = context.ConditionalSelect(toward, context.IAdd(fSigned, Const(-1)), fSigned);
+                }
+
+                WriteFP(context, dstType, fSigned, rd);
+                return;
             }
 
             if (dstType == DstFmt.F64)
@@ -330,12 +398,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 srcB = isSignedInt
                     ? context.IConvertS32ToFP64(srcB)
                     : context.IConvertU32ToFP64(srcB);
+                srcB = context.FPAbsNeg(srcB, absolute, negate, Instruction.FP64);
             }
             else
             {
                 srcB = isSignedInt
                     ? context.IConvertS32ToFP32(srcB)
                     : context.IConvertU32ToFP32(srcB);
+                srcB = context.FPAbsNeg(srcB, absolute, negate, Instruction.FP32);
             }
 
             WriteFP(context, dstType, srcB, rd);
@@ -384,6 +454,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     : context.BitfieldExtractU32(src, Const((int)byteSelection * 8), Const(size));
             }
 
+            // nxnative: handle cross-sign I2I.*.SAT and |INT_MIN| saturation (PC2 BUG-04)
+            Operand isIntMin = saturate && srcIsSignedInt && (absolute || negate)
+                ? context.ICompareEqual(src, Const(int.MinValue))
+                : null;
             src = context.IAbsNeg(src, absolute, negate);
 
             if (saturate)
@@ -391,9 +465,29 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 int min = (int)GetIntMin(dstType);
                 int max = (int)GetIntMax(dstType);
 
-                src = dstIsSignedInt
-                    ? context.IClampS32(src, Const(min), Const(max))
-                    : context.IClampU32(src, Const(min), Const(max));
+                if (srcIsSignedInt && !dstIsSignedInt)
+                {
+                    Operand neg = context.ICompareLess(src, Const(0));
+                    src = context.ConditionalSelect(neg, Const(0), context.IMinimumU32(src, Const(max)));
+                }
+                else if (!srcIsSignedInt && dstIsSignedInt)
+                {
+                    src = context.IMinimumU32(src, Const(max));
+                }
+                else
+                {
+                    src = dstIsSignedInt
+                        ? context.IClampS32(src, Const(min), Const(max))
+                        : context.IClampU32(src, Const(min), Const(max));
+                }
+
+                if (isIntMin != null)
+                {
+                    int satVal = (absolute && negate)
+                        ? (dstIsSignedInt ? min : 0)
+                        : (dstType == ISrcDstFmt.U32 ? int.MinValue : max);
+                    src = context.ConditionalSelect(isIntMin, Const(satVal), src);
+                }
             }
 
             context.Copy(GetDest(rd), src);

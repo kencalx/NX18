@@ -26,6 +26,24 @@ if f'"{CHAIN}"' not in open(dmsh_chain.HEADER).read(): sys.exit(f'[RED] {dmsh_ch
 INPUTS = dmsh_chain.inputs(GAME)   # the digest of the profile's inputs, which a full build stamps on its libraries (b-<V>/inputs.tsv)
 XLATE = os.environ.get('XLATE', os.path.join(dmsh_chain.XLATE_DIR, 'dmsh_xlate'))
 SPIRV_CROSS = dmsh_chain.SPIRV_CROSS   # the in-repo build the lock records
+# PC1 RTX 5080 A/B winner (fast_mem_sroa + --compact-ids, gated to .spv > 32 KB): -56% .spv, -13% MSL, -42% as_type<>,
+# -45% spirv-cross time, -10.5% GPU compile time, -47 net spilling shaders, 0 spirv-val regressions (DMSH_SPIRV_OPT=0 disables)
+SPIRV_OPT = None if os.environ.get('DMSH_SPIRV_OPT') == '0' else (os.environ.get('SPIRV_OPT') or shutil.which('spirv-opt'))
+SPIRV_OPT_MIN = int(os.environ.get('DMSH_SPIRV_OPT_MIN', '32768'))
+SPIRV_OPT_FLAGS = ['--compact-ids', '--eliminate-dead-branches', '--merge-return', '--scalar-replacement=100',
+                   '--ssa-rewrite', '--ccp', '--simplify-instructions', '--vector-dce',
+                   '--eliminate-dead-code-aggressive', '--compact-ids']
+def opt_spv(spv):
+    if not SPIRV_OPT or not os.path.exists(spv) or os.path.getsize(spv) <= SPIRV_OPT_MIN: return
+    tmp = spv + '.opt'
+    try:
+        r = subprocess.run([SPIRV_OPT, *SPIRV_OPT_FLAGS, spv, '-o', tmp], capture_output=True, text=True, timeout=120)
+        if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0: os.replace(tmp, spv)
+        elif os.path.exists(tmp): os.unlink(tmp)
+    except (OSError, subprocess.SubprocessError):
+        if os.path.exists(tmp):
+            try: os.unlink(tmp)
+            except OSError: pass
 FACTS = dmsh_facts.load()
 if not os.path.exists(dmsh_facts.TABLE): sys.exit(f'[RED] no answer table {dmsh_facts.TABLE} (it comes with the game profile; an empty table = every query answered with defaults)')
 IOSOUT = os.environ.get('IOSOUT')   # destination for requested iOS libraries (iphoneos metallib + reflection)
@@ -114,8 +132,10 @@ def shader_rule_source(name):
 
 def tool_fingerprint():
     sc = subprocess.run([SPIRV_CROSS, '--version'], capture_output=True, text=True, timeout=30)
+    so = subprocess.run([SPIRV_OPT, '--version'], capture_output=True, text=True, timeout=30) if SPIRV_OPT else None
+    so_fp = (so.stdout + so.stderr + f':{SPIRV_OPT_MIN}:' + ' '.join(SPIRV_OPT_FLAGS)) if so and so.returncode == 0 else 'off'
     return ('lock\0' + open(dmsh_chain.LOCK).read() + '\0options\0' + dmsh_chain.options() +
-            '\0xlate\0' + dmsh_chain.xlate_source_sha() + '\0spirv-cross\0' + sc.stdout + sc.stderr +
+            '\0xlate\0' + dmsh_chain.xlate_source_sha() + '\0spirv-cross\0' + sc.stdout + sc.stderr + '\0spirv-opt\0' + so_fp +
             '\0xc\0' + repr(XC) + '\0mac\0' + MAC_RECORD + '\0ios\0' + (ios_metal.RECORD if IOSOUT else '') + '\0metal\0' + METAL_FP)
 
 # The profile keys that change how a shader is built (nvn_*, shader_*), as dmsh_chain.inputs takes them: part of every shader's cache key
@@ -821,6 +841,7 @@ def geometry_finish(key, w, j, c1):
         layout = dmsh_geometry.output_layout(code, t)
         k = job['key']; spv = os.path.join(w, k + '.spv')
         dmsh_geometry.flatten_sets(spv)
+        opt_spv(spv)
         r = subprocess.run([SPIRV_CROSS, *XC, spv], capture_output=True, text=True)
         if r.returncode: return 'geometry MSL failed', r.stderr.strip()[:160], None
         try: selected = dmsh_metalwa.apply(dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout))))))[0]   # precise, bit0_mask, select_guards, uniform_tests, and Metal compiler workarounds (dmsh_metalwa), as finish makes them
@@ -882,8 +903,10 @@ def finish(key, w, j, c1):
             return 'ok', '', refl
         try: return geometry_finish(key, w, j, c1)
         except (ValueError, subprocess.CalledProcessError) as e: return 'geometry failed', str(e)[:160], None
-    if j['stage'] in ('vs', 'ds'): spv_single_lane(os.path.join(w, key + '.spv'))   # one-lane subgroups (see spv_single_lane); a domain shader is a vertex function in Metal too
-    r = subprocess.run([SPIRV_CROSS, *XC, os.path.join(w, key + '.spv'), '--output', msl], capture_output=True, text=True)
+    spv_path = os.path.join(w, key + '.spv')
+    if j['stage'] in ('vs', 'ds'): spv_single_lane(spv_path)   # one-lane subgroups (see spv_single_lane); a domain shader is a vertex function in Metal too
+    opt_spv(spv_path)
+    r = subprocess.run([SPIRV_CROSS, *XC, spv_path, '--output', msl], capture_output=True, text=True)
     if r.returncode: return 'MSL failed', r.stderr.strip()[:160], None
     src = open(msl).read()
     if j['stage'] == 'vs':   # second pass: re-translate with inputs that are only used as integers reported as uint (see int_inputs)
@@ -891,9 +914,10 @@ def finish(key, w, j, c1):
         if extra:
             j['attr'].update(extra); jp = os.path.join(w, f'job1_{key}.json'); json.dump([j], open(jp, 'w'))
             rx = subprocess.run([XLATE, jp, w], capture_output=True, text=True)
-            if rx.returncode or not os.path.exists(os.path.join(w, key + '.spv')): return 'translation failed', ('integer-input retranslation: ' + rx.stderr.strip())[:160], None
-            spv_single_lane(os.path.join(w, key + '.spv'))
-            r = subprocess.run([SPIRV_CROSS, *XC, os.path.join(w, key + '.spv'), '--output', msl], capture_output=True, text=True)
+            if rx.returncode or not os.path.exists(spv_path): return 'translation failed', ('integer-input retranslation: ' + rx.stderr.strip())[:160], None
+            spv_single_lane(spv_path)
+            opt_spv(spv_path)
+            r = subprocess.run([SPIRV_CROSS, *XC, spv_path, '--output', msl], capture_output=True, text=True)
             if r.returncode: return 'MSL failed', r.stderr.strip()[:160], None
             src = open(msl).read()
     try: src = dmsh_atomic.check_msl(src)

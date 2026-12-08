@@ -192,17 +192,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             Operand srcB = context.BitwiseNot(src, invert);
 
-            Operand res;
+            // nxnative: FLO.S32.SH must use signed FindMSBS32 before XOR-31 (PC2 BUG-06)
+            Operand res = isSigned ? context.FindMSBS32(srcB) : context.FindMSBU32(srcB);
 
             if (sh)
             {
-                res = context.FindLSB(context.BitfieldReverse(srcB));
-            }
-            else
-            {
-                res = isSigned
-                    ? context.FindMSBS32(srcB)
-                    : context.FindMSBU32(srcB);
+                Operand isValid = context.ICompareNotEqual(res, Const(-1));
+                res = context.ConditionalSelect(isValid, context.BitwiseExclusiveOr(res, Const(31)), res);
             }
 
             context.Copy(GetDest(rd), res);

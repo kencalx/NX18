@@ -22,7 +22,7 @@ kernel void deswz_direct(device const uchar *src [[buffer(0)]], constant D& p [[
 // the GPU wrote into a texture into the storage the game may read or upload from). One thread per 16 bytes of a row: within a GOB they are contiguous, so a whole segment is one 16-byte
 // store. Only bytes in [x0, x1) of block rows [y0, y0 + rows) are written: the rest of the storage (other texels, GOB padding, a neighbour's bytes) keeps what it holds. Images are
 // layers layer_stride apart, or (d3) a 3D level's depth planes from z0, interleaved by its block depth (td); lin != 0: linear storage, rows lin bytes apart
-struct W { ulong src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n; uint x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; };
+struct W { ulong src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n; uint x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin, src_pad; };
 kernel void swz(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant W& p [[buffer(2)]], device uchar *eb [[buffer(3)]], uint3 id [[thread_position_in_grid]]) {
  uint xs = (p.x0 & ~15u) + (id.x << 4), y = p.y0 + id.y;
  if (xs >= p.x1 || id.y >= p.rows) return;
@@ -36,11 +36,15 @@ kernel void swz(device const uchar *src [[buffer(0)]], device uchar *dst [[buffe
   o += p.gob2 ? ((xs & 63u) >> 5) * 256u + ((y & 7u) >> 2) * 128u + ((xs & 31u) >> 4) * 64u + ((y & 3u) >> 1) * 32u + (y & 1u) * 16u
               : ((xs & 63u) >> 5) * 256u + ((y & 7u) >> 1) * 64u + ((xs & 31u) >> 4) * 32u + (y & 1u) * 16u;
  }
- ulong s = p.src_off + (ulong)id.z * p.img + (ulong)id.y * p.pitch + (ulong)(id.x << 4);
+ ulong row_off = p.src_off + (ulong)id.z * p.img + (ulong)id.y * p.pitch;
+ uint col0 = p.src_pad ? p.x0 : (p.x0 & ~15u);
  bool edge = o - p.dst_off < p.e0n || o - p.dst_off + 16ul > p.e1s;
- if (!edge && xs >= p.x0 && xs + 16u <= p.x1 && ((o | s) & 15ul) == 0ul) { *(device uint4 *)(dst + o) = *(device const uint4 *)(src + s); return; }
+ if (!edge && xs >= p.x0 && xs + 16u <= p.x1) {
+  ulong s = row_off + (ulong)(xs - col0);
+  if (((o | s) & 15ul) == 0ul) { *(device uint4 *)(dst + o) = *(device const uint4 *)(src + s); return; }
+ }
  for (uint i = 0; i < 16u; i++) if (xs + i >= p.x0 && xs + i < p.x1) {
-  uchar v = src[s + i]; dst[o + i] = v;
+  uchar v = src[row_off + (ulong)(xs + i - col0)]; dst[o + i] = v;
   ulong q = o - p.dst_off + i;   // the byte's offset in the texture's storage: its edge pages' bytes go to eb too
   if (q < p.e0n) eb[q] = v; else if (q >= p.e1s && q - p.e1s < p.e1n) eb[p.e0n + q - p.e1s] = v;
  }

@@ -38,9 +38,10 @@ for k in range(tags.get(35, 0) // 8):
         if e >> (b + 1) & 1: rel[where + b * 8] = struct.unpack_from('<Q', d, where + b * 8)[0]
     where += 63 * 8
 
+RETS = (0xd65f03c0, 0xd65f0bff, 0xd65f0fff)   # ret, retaa, retab (Switch 2 PAuth)
 # 1) loader: name -> GOT entry -> slot
 i, reg, got_of_reg, cur, fetched, slots, order = LOADER // 4, {}, {}, None, None, {}, []
-while w[i] != 0xd65f03c0:
+while w[i] not in RETS:
     x, pc = w[i], i * 4
     if x & 0x9f000000 == 0x90000000: reg[x & 31] = adrp(x, pc); got_of_reg.pop(x & 31, None)
     elif x & 0xffc00000 == 0x91000000 and (x & 31) == 1: cur = cstr(reg[(x >> 5) & 31] + ((x >> 10) & 0xfff))
@@ -85,7 +86,7 @@ for i in range(len(w)):
     if off & 0xfff not in offs or rn == 31: continue
     for j in range(i - 1, max(i - 4000, -1), -1):
         y = w[j]
-        if y == 0xd65f03c0: break
+        if y in RETS: break
         if writes(y, rn):
             if y & 0x9f000000 == 0x90000000 and (y & 31) == rn:
                 a = adrp(y, j * 4) + off

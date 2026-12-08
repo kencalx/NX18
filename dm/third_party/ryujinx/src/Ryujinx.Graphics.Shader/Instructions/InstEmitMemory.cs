@@ -307,6 +307,27 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     }
 
                     break;
+                case AtomOp.Inc:
+                case AtomOp.Dec:
+                    if (type is AtomSize.S32 or AtomSize.U32)
+                    {
+                        // nxnative: Maxwell ATOM / RED / ATOMS .INC / .DEC wrap-increment/decrement via CAS loop (PC2 BUG-02)
+                        Operand lblRetry = Label();
+                        context.MarkLabel(lblRetry);
+                        Operand cur = context.Load(storageKind, e0, e1);
+                        Operand next = op == AtomOp.Inc
+                            ? context.ConditionalSelect(context.ICompareGreaterOrEqualUnsigned(cur, value), Const(0), context.IAdd(cur, Const(1)))
+                            : context.ConditionalSelect(context.BitwiseOr(context.ICompareEqual(cur, Const(0)), context.ICompareGreaterUnsigned(cur, value)), value, context.IAdd(cur, Const(-1)));
+                        Operand prev = context.AtomicCompareAndSwap(storageKind, e0, e1, cur, next);
+                        context.BranchIfTrue(lblRetry, context.ICompareNotEqual(prev, cur));
+                        res = cur;
+                    }
+                    else
+                    {
+                        context.TranslatorContext.GpuAccessor.Log($"Invalid reduction type: {type}.");
+                    }
+
+                    break;
                 case AtomOp.And:
                     if (type is AtomSize.S32 or AtomSize.U32)
                     {

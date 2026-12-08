@@ -281,6 +281,27 @@ int main(void) { @autoreleasepool {
         CHECK(cf_on ? strstr(ext, "; of those held now, through DM_NVN_MIP_DROP_COMPRESSIBLE") == ext && strstr(ext, want) : !strstr(ext, "COMPRESSIBLE"), "the line's last part names what the switch saves now");
         CHECK(p_on == !!strstr(ext, "through DM_NVN_MIP_DROP_PARTIAL"), "and the partial chains' only when that switch is on");
     }
+    {   // Zero-filename Normal-Map & HD 16:9 UI-Card Guard (PC3 H1_V2, DM_NVN_MIP_DROP_PROTECT):
+        // BC5_SNORM, BC5_UNORM with (R,G,0,1), ASTC_*_UNORM with (R,A,0,1) or (R,G,0,1), and 1920x1080 / 1280x720 HD UI cards stay whole (MDR_SEMANTIC);
+        // BC5_UNORM (R,R,R,G) VFX masks and ASTC_4x4_UNORM (R,G,1,A) ORM maps are still eligible for mip drop
+        tex_t p = {0}; p.d.target = NVN_TEXTURE_TARGET_2D; p.d.width = 1024; p.d.height = 1024; p.d.depth = 1; p.d.levels = 11; p.d.samples = 1;
+        p.d.format = 0x4C; /* BC5_SNORM */
+        CHECK(md_is_protected_semantic(&p) == 1 && (!K || md_shape_why(&p, K) == (md_protect_on() ? MDR_SEMANTIC : -1)), "H1_V2: BC5_SNORM normal map protected");
+        p.d.format = 0x4B; /* BC5_UNORM */ p.set_swz = 1; p.swz = (uint16_t)(2u | (3u << 3) | (0u << 6) | (1u << 9)); /* (R,G,0,1) */
+        CHECK(md_is_protected_semantic(&p) == 1, "H1_V2: BC5_UNORM (R,G,0,1) normal map protected");
+        p.swz = (uint16_t)(2u | (2u << 3) | (2u << 6) | (3u << 9)); /* (R,R,R,G) */
+        CHECK(md_is_protected_semantic(&p) == 0, "H1_V2: BC5_UNORM (R,R,R,G) VFX mask not protected");
+        p.d.format = 0x7C; /* ASTC_5x5_UNORM */ p.swz = (uint16_t)(2u | (5u << 3) | (0u << 6) | (1u << 9)); /* (R,A,0,1) */
+        CHECK(md_is_protected_semantic(&p) == 1, "H1_V2: ASTC_5x5_UNORM (R,A,0,1) SW2 normal map protected");
+        p.d.format = 0x79; /* ASTC_4x4_UNORM */ p.swz = (uint16_t)(2u | (3u << 3) | (1u << 6) | (5u << 9)); /* (R,G,1,A) */
+        CHECK(md_is_protected_semantic(&p) == 0, "H1_V2: ASTC_4x4_UNORM (R,G,1,A) ORM map not protected");
+        p.d.format = NVN_FORMAT_RGBA_DXT1; p.set_swz = 0; p.swz = 0; p.d.width = 1920; p.d.height = 1080;
+        CHECK(md_is_protected_semantic(&p) == 1, "H1_V2: 1920x1080 HD UI card protected");
+        p.d.width = 1280; p.d.height = 720;
+        CHECK(md_is_protected_semantic(&p) == 1, "H1_V2: 1280x720 HD UI card protected");
+        p.d.width = 1024; p.d.height = 1024;
+        CHECK(md_is_protected_semantic(&p) == 0, "H1_V2: standard 1024x1024 BC1 albedo not protected");
+    }
     printf("mip drop (K=%u): %d checks, %d failed\n", K, checks, failed);
     return failed != 0;
 } }

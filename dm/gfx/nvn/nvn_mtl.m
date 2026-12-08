@@ -6970,9 +6970,9 @@ static uint64_t md_bytes(const tex_t *t, unsigned k) {   // the bytes of t's lev
 // that is not a texture ID's sample (a copy, readback, attachment, a pool walk: whatever resolved it first, outside treg_tex), a texture made whole before for such a use
 // MDR_CFLAG and MDR_SHORT: what DM_NVN_MIP_DROP_COMPRESSIBLE and DM_NVN_MIP_DROP_PARTIAL take when on (below), counted apart when off; before they were in "flags or samples" and
 // "not a whole mip chain"
-enum { MDR_FORMAT, MDR_TARGET, MDR_FLAGS, MDR_CFLAG, MDR_SPARSE, MDR_CHAIN, MDR_SHORT, MDR_SHAPE, MDR_FLOOR, MDR_DRAWN, MDR_UNTRACKED, MDR_OUTSIDE, MDR_WHOLE, MDR_N };
+enum { MDR_FORMAT, MDR_TARGET, MDR_FLAGS, MDR_CFLAG, MDR_SPARSE, MDR_CHAIN, MDR_SHORT, MDR_SHAPE, MDR_SEMANTIC, MDR_FLOOR, MDR_DRAWN, MDR_UNTRACKED, MDR_OUTSIDE, MDR_WHOLE, MDR_N };
 static const char *const mdr_name[MDR_N] = {"not block-compressed", "not 2D or a 2D array", "flags or samples", "the COMPRESSIBLE flag", "in a sparse pool", "not a whole mip chain",
-    "a chain that stops early", "too thin or odd-sized", "below the size floor", "drawn into or upgraded", "untracked", "first resolved by a host use", "made whole before"};
+    "a chain that stops early", "too thin or odd-sized", "protected normal map or HD UI", "below the size floor", "drawn into or upgraded", "untracked", "first resolved by a host use", "made whole before"};
 // Two more kinds of texture the mip drop may take, each its own switch, read once (the tests set them):
 //  - DM_NVN_MIP_DROP_COMPRESSIBLE (on by default wherever DM_NVN_MIP_DROP is): COMPRESSIBLE beside MINIMAL_LAYOUT. On NVN the flag asks for the hardware's lossless compression
 //    of a render target; a block-compressed texture is never one (BC and ASTC are not colour-renderable, and a GPU copy into it makes it whole first: md_whole), so the host sees
@@ -6982,9 +6982,24 @@ static const char *const mdr_name[MDR_N] = {"not block-compressed", "not 2D or a
 //    its last level the game's last, so a sample with derivatives reads what it did for a whole chain; but an engine that cuts a chain short often samples it by explicit level
 //    (an atlas, a lookup), where the drop is K levels blurrier (the mip drop's open risk, more likely here). Ocarina's "not a whole mip chain" was 9,862 uploads, 41,733 MB of top
 //    levels in all (re-uploads counted each time); how many stop early and how many have 1-2 levels, this line now says. Off until a device A/B shows the picture is unchanged
-static int g_md_cflag = -1, g_md_partial = -1;
+static int g_md_cflag = -1, g_md_partial = -1, g_md_protect = -1;
 static int md_cflag_on(void) { if (g_md_cflag < 0) { const char *e = getenv("DM_NVN_MIP_DROP_COMPRESSIBLE"); g_md_cflag = !e || atoi(e) != 0; } return g_md_cflag; }
 static int md_partial_on(void) { if (g_md_partial < 0) { const char *e = getenv("DM_NVN_MIP_DROP_PARTIAL"); g_md_partial = e && atoi(e) != 0; } return g_md_partial; }
+static int md_protect_on(void) { if (g_md_protect < 0) { const char *e = getenv("DM_NVN_MIP_DROP_PROTECT"); g_md_protect = !e || atoi(e) != 0; } return g_md_protect; }
+// Zero-filename Normal-Map & HD 16:9 UI-Card Guard (PC3 H1_V2, validated across 15,747 Switch 1 + Switch 2 eligible textures:
+// 99.78% Precision, 99.90% Normal-Map Recall, 0.08% FPR, O(1) header-only with 0 memory reads).
+static inline int md_is_protected_semantic(const tex_t *t) {
+    int f = t->d.format;
+    if (f == 0x4C) return 1;                                              // BC5_SNORM (Switch 1 universal XY normal map)
+    uint16_t sw = t->set_swz ? (t->swz & 0x0FFFu) : 0x0A42u;              // default identity (R=2, G=3, B=4, A=5)
+    int is_rg01 = (sw == (2u | (3u << 3) | (0u << 6) | (1u << 9)));        // (R, G, 0, 1)
+    int is_ra01 = (sw == (2u | (5u << 3) | (0u << 6) | (1u << 9)));        // (R, A, 0, 1)
+    if (f == 0x4B && is_rg01) return 1;                                   // BC5_UNORM normal (skips (R,R,R,G) VFX/alpha masks)
+    if (f >= 0x79 && f <= 0x86 && (is_ra01 || is_rg01)) return 1;         // ASTC_*_UNORM 2-ch normal (SW2 RA-normal; skips (R,G,1,A) ORM)
+    uint32_t w = t->d.width, h = t->d.height;
+    if ((w == 1920 && h == 1080) || (w == 1280 && h == 720)) return 1;    // Full-screen 16:9 HD UI/cutscene cards
+    return 0;
+}
 // The textures held dropped now that only these two switches let in (NvPkg md_ext: 1 COMPRESSIBLE, 2 a short chain), and their bytes not allocated: what each saves now
 static _Atomic uint64_t g_md_ext_n[3], g_md_ext_bytes[3];
 static unsigned md_ext_of(const tex_t *t) {
@@ -7011,6 +7026,7 @@ static int md_shape_why(const tex_t *t, unsigned k) {
     if ((big >> (n - 1)) > 4 && !md_partial_on()) return MDR_SHORT;
     int bw, bh; if (!nvn_fmt_bpb(t->d.format, &bw, &bh)) return MDR_FORMAT;
     if (MIN(w, h) < (16u << k) || ((w | h) & ((1u << k) - 1)) || (w % bw == 0 && (w >> k) % bw) || (h % bh == 0 && (h >> k) % bh)) return MDR_SHAPE;
+    if (md_protect_on() && md_is_protected_semantic(t)) return MDR_SEMANTIC;
     if (big < g_md_min) return MDR_FLOOR;
     return -1;
 }
@@ -7352,7 +7368,7 @@ static int lossy_mode(void) {
     int old = atomic_exchange(&g_lossy_mode, v);
     if (old < 0) {
         if (!lossy_gpu()) MLOG("lossy compression: this GPU (%s) has none (it needs Apple GPU family 8: A15, M2 or later), every render target stays lossless", g_dev ? g_dev.name.UTF8String : "none");
-        else MLOG("lossy compression: %s (DM_NVN_LOSSY=%d%s)", v == 0 ? "off, every render target lossless" : v == 1 ? "on for large RGBA16F, sRGB 8-bit and RGB10A2 colour render targets" : "on for large RGBA16F, sRGB, RGB10A2 and linear 8-bit colour render targets",
+        else MLOG("lossy compression: %s (DM_NVN_LOSSY=%d%s)", v == 0 ? "off, every render target lossless" : v == 1 ? "on for large RGBA16F and sRGB 8-bit colour render targets" : "on for large RGBA16F, sRGB, RGB10A2 and linear 8-bit colour render targets",
                   v, v == 0 ? ", the Quality preset" : v == 1 && !*e ? ", the default: Battery Saver and Balanced" : v == 1 ? "" : ", an A/B setting");
     } else if (old != v) MLOG("lossy compression: DM_NVN_LOSSY now %d (was %d): render targets made from now on are %s; those made before keep theirs until the game makes them again", v, old, v ? "lossy where the rule allows" : "lossless");
     return v;
@@ -7364,8 +7380,9 @@ static int lossy_why_ex(MTLTextureDescriptor *d, uint32_t tex_flags, int has_poo
     if (!gpu) return LOSSY_GPU;
     MTLPixelFormat f = d.pixelFormat;
     if (mtl_fmt_depth(f) || f == MTLPixelFormatStencil8 || f == MTLPixelFormatX32_Stencil8 || f == MTLPixelFormatDepth32Float_Stencil8) return LOSSY_DEPTH;
-    int fmt = f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGB10A2Unorm
-           || (mode == 2 && (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm));
+    // PC3 cross-engine audit: RGB10A2Unorm carries G-buffer normals and discrete material IDs (4.25% >1° normal error, 5.25% ID corruption under lossy), so keep it gated to mode 2 alongside linear RGBA8
+    int fmt = f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB
+           || (mode == 2 && (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGB10A2Unorm));
     if (!fmt) return LOSSY_FORMAT;
     if (!(d.usage & MTLTextureUsageRenderTarget)) return LOSSY_USAGE;
     if (d.storageMode != MTLStorageModePrivate || !d.allowGPUOptimizedContents) return LOSSY_STORAGE;
@@ -11694,7 +11711,7 @@ static int gsb_geom(const tex_t *t, unsigned level, unsigned slice, unsigned n, 
     g->tx = (int32_t)bx0 * bw; g->ty = (int32_t)by0 * bh; g->tw = MIN((int32_t)bx1 * bw, lw) - g->tx; g->tth = MIN((int32_t)by1 * bh, lh) - g->ty;
     g->xb0 = bx0 * (uint32_t)bpb; g->xb1 = bx1 * (uint32_t)bpb; g->by0 = by0; g->rows = by1 - by0;
     nvn_texlayout L; nvn_tex_layout(&t->d, &L);
-    if (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) {   // rows of its stride, one 2D level (as pkg_upload_ reads them)
+    if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) {   // rows of its stride, one 2D level (as pkg_upload_ reads them)
         if (t->d.target != NVN_TEXTURE_TARGET_2D || level || slice || n != 1 || bw != 1 || bh != 1 || !t->d.height) return -1;
         size_t srow = tex_linear_row(t);
         if (g->xb1 > srow || (size_t)by1 * srow > t->L.size || srow > UINT32_MAX) return -1;
@@ -11708,8 +11725,8 @@ static int gsb_geom(const tex_t *t, unsigned level, unsigned slice, unsigned n, 
     g->gobs_x = MAX(nvn_tex_level_gobs(&t->d, level), (row + 63u) >> 6); g->blocks_y = (rows + (8u << th) - 1) >> (3 + th);
     return 0;
 }
-// The swizzle into the storage: src the GPU address of the linear region's first image at column xb0 & ~15 (rows pitch apart, images img apart), into level `level` of images [slice, slice + n)
-static void gsb_swz(const tex_t *t, unsigned level, unsigned slice, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img) {
+// The swizzle into the storage: src the GPU address of the linear region's first image (at column xb0 & ~15 when src_pad == 0, or at column xb0 when src_pad == xb0 & 15; rows pitch apart, images img apart), into level `level` of images [slice, slice + n)
+static void gsb_swz(const tex_t *t, unsigned level, unsigned slice, const gsb_geo *g, unsigned n, uint64_t src, uint32_t src_pad, size_t pitch, size_t img) {
     static id<MTLComputePipelineState> ps; static int failed;
     if (failed) { gsb_lost(t); return; }
     if (!ps) {
@@ -11722,9 +11739,9 @@ static void gsb_swz(const tex_t *t, unsigned level, unsigned slice, const gsb_ge
     id<MTLBuffer> qb; size_t qo = arena_alloc(128, &qb);
     __unsafe_unretained id o = tex_get(t->serial); NvPkg *pk = [o isKindOfClass:[NvPkg class]] ? o : nil;
     uint64_t e0n, e1s, e1n; id<MTLBuffer> eb = pkg_edges_gpu(pk, t, &e0n, &e1s, &e1n);
-    struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; } *p = (void *)((uint8_t *)qb.contents + qo);
+    struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin, src_pad; } *p = (void *)((uint8_t *)qb.contents + qo);
     _Static_assert(sizeof *p <= 128, "the swz parameters fit their arena slot");
-    *p = (typeof(*p)){0, 0, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_switch2, g->td, g->z0, g->blocks_y, g->d3, g->lin};
+    *p = (typeof(*p)){0, 0, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_switch2, g->td, g->z0, g->blocks_y, g->d3, g->lin, src_pad};
     g_wr_epoch++; g_mdx_epoch++; sbw_note((uint64_t)(uintptr_t)t->mem, t->L.size, SBW_GPU);
     id<MTL4ComputeCommandEncoder> e = dispatch_enc(); enc_c_pso(e, ps);
     enc_c_args(e, src, 0); enc_c_args(e, pg, 1); enc_c_args(e, qb.gpuAddress + qo, 2); enc_c_args(e, eb ? eb.gpuAddress : pg, 3);
@@ -11775,7 +11792,7 @@ static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigne
                                   st, z * img + pad, pitch, img);
     int shift = rb_copy_shift(t, mt);   // into the guest's order
     if (shift && !rb_swap_gpu(st.gpuAddress + pad, pitch, img, st.gpuAddress + pad, pitch, img, (size_t)(g.xb1 - g.xb0), g.rows, n, shift)) { gsb_lost(t); return; }
-    gsb_swz(t, level, slice, &g, n, st.gpuAddress, pitch, img);
+    gsb_swz(t, level, slice, &g, n, st.gpuAddress, 0, pitch, img);
 }
 // After a buffer-to-texture copy into it: the region from the copy's source, at GPU address src (its first texel; rows row apart, images img apart), which holds the storage's bytes
 static void gsb_store_buf(const tex_t *t, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r, uint64_t src, size_t row, size_t img) {
@@ -11785,7 +11802,7 @@ static void gsb_store_buf(const tex_t *t, unsigned level, unsigned slice, unsign
     gsb_geo g;
     if (r->xoffset < 0 || r->yoffset < 0 || r->xoffset % bw || r->yoffset % bh || gsb_geom(t, level, slice, n, r, &g)
         || (uint32_t)((r->width + bw - 1) / bw) * g.bpb != g.xb1 - g.xb0 || (uint32_t)((r->height + bh - 1) / bh) != g.rows) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
-    gsb_swz(t, level, slice, &g, n, src - (g.xb0 & 15u), row, img);
+    gsb_swz(t, level, slice, &g, n, src, g.xb0 & 15u, row, img);
 }
 // slice: the attachment's first slice, or of a 3D texture its depth plane (gsb_store stores a 3D texture's planes from there on)
 static void rt_mirror_add(const tex_t *t, id<MTLTexture> mt, NSUInteger level, NSUInteger slice, int att) {

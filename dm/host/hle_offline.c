@@ -68,8 +68,9 @@ HLE_FORCE("_ZN2nn9bluetooth19ConnectToGattServerERKNS0_7AddressE", "BLE connect 
 
 // ---------- socket: offline. Initialization succeeds (the network library's global init depends on it), every later operation fails with errno = ENETDOWN ----------
 enum { SK_ENETDOWN = 50, SK_EAI_FAIL = 4 };
-HLE_FORCE("_ZN2nn6socket10InitializeEPvmmi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_sk_Init4, void *mem, uint64_t sz, uint64_t alloc, int conc) { (void)mem; (void)sz; (void)alloc; (void)conc; return RES_OK; }
-HLE_FORCE("_ZN2nn6socket8FinalizeEv", "pairs with Initialize (cut)", Result, h_sk_Fini, void) { return RES_OK; }
+void dm_socket_set_inited(int on);
+HLE_FORCE("_ZN2nn6socket10InitializeEPvmmi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_sk_Init4, void *mem, uint64_t sz, uint64_t alloc, int conc) { (void)mem; (void)sz; (void)alloc; (void)conc; dm_socket_set_inited(1); return RES_OK; }
+HLE_FORCE("_ZN2nn6socket8FinalizeEv", "pairs with Initialize (cut)", Result, h_sk_Fini, void) { dm_socket_set_inited(0); return RES_OK; }
 HLE_FORCE("_ZN2nn6socket12GetLastErrnoEv", "offline: ENETDOWN", int, h_sk_Errno, void) { return SK_ENETDOWN; }
 HLE_FORCE("_ZN2nn6socket6SocketEiii", "offline (cut): -1", int, h_sk_Socket3i, int a, int b, int c) { (void)a; (void)b; (void)c; return -1; }
 HLE_FORCE("_ZN2nn6socket8ShutdownEii", "offline (cut)", int, h_sk_Shutdown, int s, int h) { (void)s; (void)h; return -1; }
@@ -177,6 +178,9 @@ HLE_FORCE("_ZN2nn3err39ShowUnacceptableApplicationVersionErrorEv", "game version
 HLE_FORCE("_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", "application error applet; the host only logs it", void, h_err_ShowApp, const void *arg) { DM_APPLET("error"); (void)arg; LOG("game asks to show an application error (ApplicationErrorArg)"); }
 // Pokémon Sword (SDK 7.3.2): the error applet's network service form, after a failed online call
 HLE_FORCE("_ZN2nn3err23ShowNetworkServiceErrorENS0_9ErrorCodeE", "network service error applet; the host only logs it", void, h_err_ShowNet, uint64_t code) { DM_APPLET("error"); LOG("game asks to show a network service error: %04u-%04u", (unsigned)(code & 0xffffffff), (unsigned)(code >> 32)); }
+HLE_FORCE("_ZN2nn3err23ShowNetworkServiceErrorENS_6ResultE", "network service error applet (Result overload); the host only logs it", void, h_err_ShowNetRes, uint32_t res) { DM_APPLET("error"); LOG("game asks to show a network service error: Result %#x", res); }
+// subsdk0 movie error telemetry (27/32 Switch titles): logs only, avoids unserved erpt:c IPC abort on damaged streams
+HLE_FORCE("_ZN2nn3err21ReportMultimediaErrorENS_6ResultERKN5movie25MultimediaTelemetryReportE", "multimedia error telemetry; the host only logs it", void, h_err_ReportMedia, uint32_t res, const void *rep) { (void)rep; LOG("err::ReportMultimediaError: Result %#x", res); }
 
 // ---------- pdm: the system's play log ----------
 // Pokémon Sword asks at boot how often this user has launched two other games (main+0xc88074, one ID each call, 0x18 bytes {application ID, play time, launch count} per entry; the result is
@@ -209,6 +213,18 @@ HLE_FORCE("nnsocketGAIStrError", "resolver error text", const char *, h_c_sk_Gai
 HLE_FORCE("_ZN2nn4bcat10InitializeEv", "data delivery init (connects to the bcat service); the host has none, no-op", void, h_bcat_Init, void) {}
 HLE_FORCE("_ZN2nn4bcat25MountDeliveryCacheStorageEv", "mount delivery cache: no delivery data, fails", Result, h_bcat_Mount, void) { return RES_FAIL; }
 HLE_FORCE("_ZN2nn4bcat27UnmountDeliveryCacheStorageEv", "unmount delivery cache", void, h_bcat_Unmount, void) {}
+HLE_FORCE("_ZN2nn4bcat24RequestSyncDeliveryCacheEPNS0_21DeliveryCacheProgressE", "bcat delivery sync (offline): fails", Result, h_bcat_Sync, void *prog) { (void)prog; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat24RequestSyncDeliveryCacheEPNS0_21DeliveryCacheProgressEPKc", "bcat named delivery sync (offline): fails", Result, h_bcat_SyncDir, void *prog, const char *dir) { (void)prog; (void)dir; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat21DeliveryCacheProgress6UpdateEv", "bcat delivery progress update (offline): no-op", void, h_bcat_ProgUpd, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn4bcat31EnumerateDeliveryCacheDirectoryEPiPNS0_13DirectoryNameEi", "bcat enumerate directories (offline): empty", Result, h_bcat_EnumDir, int *out_n, void *buf, int cap) { (void)buf; (void)cap; if (out_n) *out_n = 0; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat22DeliveryCacheDirectory4OpenERKNS0_13DirectoryNameE", "bcat directory open (offline): fails", Result, h_bcat_DirOpen, void *self, const void *name) { (void)self; (void)name; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat22DeliveryCacheDirectory4OpenEPKc", "bcat directory open by path (offline): fails", Result, h_bcat_DirOpenStr, void *self, const char *name) { (void)self; (void)name; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat22DeliveryCacheDirectory4ReadEPiPNS0_27DeliveryCacheDirectoryEntryEi", "bcat directory read (offline): empty", Result, h_bcat_DirRead, void *self, int *out_n, void *buf, int cap) { (void)self; (void)buf; (void)cap; if (out_n) *out_n = 0; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat22DeliveryCacheDirectory5CloseEv", "bcat directory close (offline): no-op", void, h_bcat_DirClose, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile4OpenEPKc", "bcat file open by path (offline): fails", Result, h_bcat_FileOpenStr, void *self, const char *path) { (void)self; (void)path; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile4OpenERKNS0_13DirectoryNameERKNS0_8FileNameE", "bcat file open (offline): fails", Result, h_bcat_FileOpen, void *self, const void *dir, const void *file) { (void)self; (void)dir; (void)file; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile4ReadEPmlPvm", "bcat file read (offline): 0 bytes", Result, h_bcat_FileRead, void *self, size_t *out_sz, int64_t off, void *buf, size_t sz) { (void)self; (void)off; (void)buf; (void)sz; if (out_sz) *out_sz = 0; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile5CloseEv", "bcat file close (offline): no-op", void, h_bcat_FileClose, void *self) { (void)self; }
 
 // ---------- album: the capture album (Monster Hunter Rise saves its own photo-mode pictures there). Initialize connects to the capture service (capsrv, an abort in sm::Initialize at the start of
 // nnMain, main+0x6bc5478); the host has no album, so saving fails and showing it does nothing. GetImageWidth / GetImageHeight only compute and keep running in the SDK ----------

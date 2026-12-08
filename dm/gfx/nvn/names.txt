@@ -741,3 +741,5 @@ nvnWindowBuilderSetAcquireTimeout
 nvnWindowBuilderGetAcquireTimeout
 nvnWindowSetAcquireTimeout
 nvnWindowGetAcquireTimeout
+nvnInstallGlobalDebugCallback
+nvnPrivate0

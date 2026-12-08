@@ -119,52 +119,46 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool signedShift = maxShift == MaxShift.S64;
             int maxShiftConst = isLongShift ? 64 : 32;
 
+            // nxnative: match Maxwell/CUDA SHF semantics for shift==0, 32-bit .C clamp (>=32 -> A/C), and .S64.C (>=64 -> sign fill)
+            // while masking shift counts to 0..31 before bit-shift ops to prevent Metal MSL shift-by-32 UB (PC2 BUG-03)
             if (mask)
             {
                 srcB = context.BitwiseAnd(srcB, Const(maxShiftConst - 1));
             }
+            else
+            {
+                srcB = context.IMinimumU32(srcB, Const(maxShiftConst));
+            }
+
+            Operand isZero = context.ICompareEqual(srcB, Const(0));
+            Operand under32 = context.ICompareLessUnsigned(srcB, Const(32));
+            Operand safeShift = context.BitwiseAnd(srcB, Const(31));
+            Operand safeBack = context.BitwiseAnd(context.ISubtract(Const(32), srcB), Const(31));
+            Operand over = context.ISubtract(srcB, Const(32));
+            Operand safeOver = context.BitwiseAnd(over, Const(31));
 
             Operand res;
 
             if (left)
             {
-                // res = (C << B) | (A >> (32 - B))
-                res = context.ShiftLeft(srcC, srcB);
-                res = context.BitwiseOr(res, context.ShiftRightU32(srcA, context.ISubtract(Const(32), srcB)));
-
-                if (isLongShift)
-                {
-                    // res = B >= 32 ? A << (B - 32) : res
-                    Operand lowerShift = context.ShiftLeft(srcA, context.ISubtract(srcB, Const(32)));
-
-                    Operand shiftGreaterThan31 = context.ICompareGreaterOrEqualUnsigned(srcB, Const(32));
-                    res = context.ConditionalSelect(shiftGreaterThan31, lowerShift, res);
-                }
+                // High word of {srcC:srcA} << srcB
+                Operand v = context.BitwiseOr(context.ShiftLeft(srcC, safeShift), context.ShiftRightU32(srcA, safeBack));
+                v = context.ConditionalSelect(isZero, srcC, v);
+                Operand big = context.ConditionalSelect(context.ICompareLessUnsigned(over, Const(32)), context.ShiftLeft(srcA, safeOver), Const(0));
+                res = context.ConditionalSelect(under32, v, big);
             }
             else
             {
-                // res = (A >> B) | (C << (32 - B))
-                res = context.ShiftRightU32(srcA, srcB);
-                res = context.BitwiseOr(res, context.ShiftLeft(srcC, context.ISubtract(Const(32), srcB)));
-
-                if (isLongShift)
-                {
-                    // res = B >= 32 ? C >> (B - 32) : res
-                    Operand upperShift = signedShift
-                        ? context.ShiftRightS32(srcC, context.ISubtract(srcB, Const(32)))
-                        : context.ShiftRightU32(srcC, context.ISubtract(srcB, Const(32)));
-
-                    Operand shiftGreaterThan31 = context.ICompareGreaterOrEqualUnsigned(srcB, Const(32));
-                    res = context.ConditionalSelect(shiftGreaterThan31, upperShift, res);
-                }
-            }
-
-            if (!mask)
-            {
-                // Clamped shift value.
-                Operand isLessThanMax = context.ICompareLessUnsigned(srcB, Const(maxShiftConst));
-
-                res = context.ConditionalSelect(isLessThanMax, res, Const(0));
+                // Low word of {srcC:srcA} >> srcB
+                Operand v = context.BitwiseOr(context.ShiftRightU32(srcA, safeShift), context.ShiftLeft(srcC, safeBack));
+                v = context.ConditionalSelect(isZero, srcA, v);
+                Operand shiftedHi = signedShift
+                    ? context.ShiftRightS32(srcC, context.IMinimumU32(over, Const(31)))
+                    : context.ShiftRightU32(srcC, safeOver);
+                Operand big = signedShift
+                    ? shiftedHi
+                    : context.ConditionalSelect(context.ICompareLessUnsigned(over, Const(32)), shiftedHi, Const(0));
+                res = context.ConditionalSelect(under32, v, big);
             }
 
             context.Copy(GetDest(rd), res);

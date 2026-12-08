@@ -23,6 +23,7 @@ def adrp(w, pc):
     return w & 31, (pc & ~0xfff) + imm
 def addimm(w): return (w & 31, (w >> 5) & 31, (w >> 10) & 0xfff) if (w & 0xffc00000) == 0x91000000 else None
 def ldr64(w): return (w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 8) if (w & 0xffc00000) == 0xf9400000 else None
+RETS = (0xd65f03c0, 0xd65f0bff, 0xd65f0fff)   # ret, retaa, retab (Switch 2 PAuth)
 def is_call(w): return (w & 0xfc000000) == 0x94000000 or (w & 0xfffffc1f) == 0xd63f0000   # bl, blr
 def is_str_x0(w, base): return (w & 0xffc003ff) == 0xf9000000 | (base << 5) and ((w >> 10) & 0xfff) == 0   # str x0, [base]
 def str_x0(w): return ((w >> 5) & 31, ((w >> 10) & 0xfff) * 8) if (w & 0xffc0001f) == 0xf9000000 else None   # str x0, [base, #off] → (base, off)
@@ -88,7 +89,7 @@ def known_loads(words, got=None):
         if (w & 0xfc000000) == 0x14000000:   # b: the next block is reached from elsewhere, where x19–x28 still hold what the function hoisted into them (a loop's GL pointers)
             for k in [*range(19), 29, 30]: val.pop(k, None)
             continue
-        if w == 0xd65f03c0 or (w & 0xfffffc1f) == 0xd61f0000:   # ret, br: the function ends
+        if w in RETS or (w & 0xfffffc1f) == 0xd61f0000:   # ret, retaa, retab, br: the function ends
             val.clear(); continue
         if (w & 0x0a000000) == 0x08000000:   # loads and stores
             if (w & 0x3a000000) == 0x28000000:   # pairs: a load writes both, pre / post index writes the base
@@ -115,24 +116,45 @@ def main():
         e = img.find(b'\0', p, p + 256)
         try: return img[p:e].decode('ascii') if e > p else None
         except UnicodeDecodeError: return None
-    slot, loader, page = {}, set(), {}
-    for i in range(4, n - 3):
-        r = adrp(words[i], i * 4); a = addimm(words[i])
-        if r: page[r[0]] = r[1]   # the last address each register was given by adrp (+ add): LÖVE's glad keeps a few globals' addresses in x19–x28 across its loader
-        elif a and a[1] in page: page[a[0]] = page[a[1]] + a[2]
-        if not is_call(words[i]): continue
-        name = None
-        for k in range(i - 4, i - 1):   # the name: adrp + add into x0 or x1 just before the call
-            r = adrp(words[k], k * 4); s = addimm(words[k + 1])
-            if r and s and r[0] in (0, 1) and s[1] == r[0] and s[0] == r[0]: name = cstr(r[1] + s[2])
-        if not name: continue
-        r = adrp(words[i + 1], (i + 1) * 4); l = ldr64(words[i + 2]); s = str_x0(words[i + 1]); s2 = str_x0(words[i + 2])
-        if r and l and l[1] == r[0] and is_str_x0(words[i + 3], l[0]): at = r[1] + l[2]   # through the GOT: adrp + ldr of the slot's address, str x0 to it (Digimon)
-        elif r and s2 and s2[0] == r[0]: at = r[1] + s2[1]   # straight into the global: adrp + str x0, [page, #off] (LÖVE's glad: Balatro)
-        elif s and s[0] in page and s[0] not in (0, 1): at = page[s[0]] + s[1]   # str x0, [base, #off], base a page set earlier
-        else: continue
-        if name not in slot.setdefault(at, []): slot[at].append(name)   # a slot two names were stored into keeps both
-        loader.update(range((i - 4) * 4, (i + 4) * 4, 4))
+    slot, loader, reg, got_reg, pending = {}, set(), {}, {}, None
+    for i, w in enumerate(words):
+        if w in RETS or (w & 0xfffffc1f) == 0xd61f0000:
+            reg.clear(); got_reg.clear(); pending = None; continue
+        r = adrp(w, i * 4)
+        if r: reg[r[0]] = r[1]; got_reg.pop(r[0], None); continue
+        a = addimm(w)
+        if a:
+            if a[1] in reg: reg[a[0]] = reg[a[1]] + a[2]
+            else: reg.pop(a[0], None)
+            got_reg.pop(a[0], None); continue
+        l = ldr64(w)
+        if l:
+            if l[1] in reg: got_reg[l[0]] = reg[l[1]] + l[2]
+            else: got_reg.pop(l[0], None)
+            reg.pop(l[0], None); continue
+        s = str_x0(w)
+        if s and pending and i - pending[0] <= 16:
+            at = got_reg[s[0]] if s[0] in got_reg and s[1] == 0 else (reg[s[0]] + s[1] if s[0] in reg and s[0] not in (0, 1) else None)
+            if at is not None:
+                if pending[1] not in slot.setdefault(at, []): slot[at].append(pending[1])   # a slot two names were stored into keeps both
+                loader.update(range(max(0, pending[0] - 4) * 4, (i + 1) * 4, 4))
+                pending = None
+            continue
+        if is_call(w):
+            name = (cstr(reg[1]) if 1 in reg else None) or (cstr(reg[0]) if 0 in reg else None)
+            for k in (*range(19), 30): reg.pop(k, None); got_reg.pop(k, None)
+            pending = (i, name) if name else None
+            continue
+        if (w & 0xffe0ffe0) == 0xaa0003e0:   # mov xd, xm
+            rm, rd = (w >> 16) & 31, w & 31
+            if rm in reg: reg[rd] = reg[rm]
+            else: reg.pop(rd, None)
+            if rm in got_reg: got_reg[rd] = got_reg[rm]
+            else: got_reg.pop(rd, None)
+            continue
+        if (w & 0x1c000000) == 0x14000000 and (w & 0xfff00000) != 0xd5300000: continue
+        if (w & 0x0a000000) == 0x08000000: continue   # other loads/stores (e.g. stack spills/saves)
+        reg.pop(w & 31, None); got_reg.pop(w & 31, None)
     slot = {at: ' / '.join(sorted(names, key=len)) for at, names in slot.items()}
     refs, sites = collections.Counter(), collections.defaultdict(list)
     for i, at in known_loads(words, got_values(img)):

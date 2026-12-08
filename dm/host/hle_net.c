@@ -4,9 +4,12 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; return RES_OK; }
+static _Atomic int g_sk_inited;
+void dm_socket_set_inited(int on) { atomic_store_explicit(&g_sk_inited, on != 0, memory_order_relaxed); }
+HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; dm_socket_set_inited(1); return RES_OK; }
 // SDK 21 (Star Fox) inlines nn::socket::Initialize(const Config &) into the game, and the service connection is this call
-HLE_FORCE("_ZN2nn6socket8internal10InitializeEi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_InitializeInternal, int n) { (void)n; return RES_OK; }
+HLE_FORCE("_ZN2nn6socket8internal10InitializeEi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_InitializeInternal, int n) { (void)n; dm_socket_set_inited(1); return RES_OK; }
+HLE_FORCE("_ZN2nn6socket13IsInitializedEv", "whether the socket library was initialized", unsigned, h_socket_IsInitialized, void) { return atomic_load_explicit(&g_sk_inited, memory_order_relaxed); }
 HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { return RES_OK; }
 // The request is asynchronous on Horizon: SubmitNetworkRequest only hands it to the nifm service, and IsNetworkRequestOnHold stays true until the service has evaluated it, so a query
 // right after the submission finds it on hold. Pikmin 4 (Unreal Engine 4.26, main+0x203f3b0) relies on that: it starts its BCAT thread, whose Run (main+0x203f510) sets its status
@@ -28,6 +31,7 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
 HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable", int, h_nifm_Available, void) { return 0; }
 // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
 HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: not resolved, shows no system network screen", unsigned, h_nifm_HandleErr, void) { return 0; }
+HLE_FORCE("_ZN2nn4nifm26HandleNetworkRequestResultEv", "offline: network request result not resolved, shows no system network screen", Result, h_nifm_HandleReqRes, void) { return RES_FAIL; }
 HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { if (a) *a = 0; return RES_FAIL; }
 HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; return RES_FAIL; }
 HLE_FORCE("nnsslInitialize", "connects to the ssl service; the network library's global init needs it to succeed, offline creates no session (cut)", Result, h_ssl_Initialize, void) { return RES_OK; }
@@ -196,6 +200,11 @@ HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolu
 }
 HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
+HLE_FORCE("_ZN2nn6socket13GetHostByNameEPKc", "name resolution (cut): NULL", void *, h_sk_GetHostByName, const char *n) { (void)n; t_skerr = SK_ENETDOWN; return NULL; }
+HLE_FORCE("_ZN2nn6socket11GAIStrErrorEi", "resolver error text", const char *, h_sk_GaiStrInt, int e) { (void)e; return "network unavailable"; }
+HLE_FORCE("_ZN2nn6socket11GetNameInfoEPK8sockaddrjPcjS4_ji", "reverse name resolution (cut): EAI_FAIL", int, h_sk_GetNameInfo, const void *sa, unsigned sl, char *h, unsigned hl, char *s, unsigned svl, int f) {
+    (void)sa; (void)sl; (void)h; (void)hl; (void)s; (void)svl; (void)f; return 4;
+}
 HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return t_skerr; }
 // C interface
 SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { (void)a; (void)b; (void)c; return sk_fail(); }
@@ -215,6 +224,10 @@ HLE_FORCE("nnsocketSend", "bsd socket service (cut)", long, h_nsk_Send, int s, c
 HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
 HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return t_skerr; }
 HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_nsk_SetErrno, int e) { t_skerr = e; }
+HLE_FORCE("nnsocketRequestCancelHandle", "resolver cancel handle (cut): -1", int, h_nsk_ReqCancel, void) { return sk_fail(); }
+HLE_FORCE("nnsocketCancel", "resolver cancel (cut): -1", int, h_nsk_Cancel, int h) { (void)h; return sk_fail(); }
+HLE_FORCE("nnsslConnectionGetServerCertDetail", "ssl service (cut): fails", Result, h_ssl_CnGetCertDetail, void *c, void *a, void *b, unsigned d) { (void)c; (void)a; (void)b; (void)d; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetServerCertBuffer", "ssl service (cut): fails", Result, h_ssl_CnSetCertBuf, void *c, void *b, unsigned n) { (void)c; (void)b; (void)n; return RES_FAIL; }
 
 // ---------- ssl: offline, Initialize and a context's Create / Destroy succeed, everything else that contacts the service fails ----------
 // A context is a session of the local ssl service, so on Horizon Create works with no network and only a connection needs one; DRAGON QUEST BUILDERS 2 ends its startup when Create fails (main+0x861260).
