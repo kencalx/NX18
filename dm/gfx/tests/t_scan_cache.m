@@ -31,8 +31,21 @@ int main(void) { @autoreleasepool {
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &col; R.rt.depth = &dep;
     // 1. The first draw walks and keeps a finding of nothing; the second is answered by it (fb_prepare's walk and the depth rule)
     uint64_t h0 = g_fbsc_hits[0], h1 = g_fbsc_hits[1];
-    fb_prepare(pr); CHECK(g_fb_n == 0 && g_fbsc.fs == (__bridge const void *)fs && fs->fbd_dser == dep.serial, "the first draw keeps a finding of nothing");
+    fb_prepare(pr); CHECK(g_fb_n == 0 && fs->fbc_ok && fs->fbd_dser == dep.serial, "the first draw keeps a finding of nothing");
     fb_prepare(pr); CHECK(g_fbsc_hits[1] == h1 + 1 && g_fbsc_hits[0] == h0 + 1, "the second draw is answered by the kept findings");
+    // 1b. Per-shader colour cache + sampler-only bind invariance + shared depth->colour tstor cache
+    {
+        NvProg *pr2 = [NvProg new]; NvShader *fs2 = [NvShader new]; strcpy(fs2->key, "5ca9cac4e0000002"); fs2->stage = 1;
+        fs2->rf.nb = 1; fs2->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .aid = 0, .dtt = MTLTextureType2D}; pr2->sh[1] = fs2;
+        fb_prepare(pr2);   // populate fs2's per-shader cache
+        uint64_t a0 = g_fbsc_hits[0], a1 = g_fbsc_hits[1];
+        fb_prepare(pr); fb_prepare(pr2);   // alternating shaders both hit without thrashing
+        CHECK(g_fbsc_hits[0] == a0 + 2 && g_fbsc_hits[1] == a1 + 2, "alternating shaders keep their own per-shader scan caches");
+        p_bind_handles sh_ = {0}; sh_.stage = 1; sh_.first = 0; sh_.n = 1; sh_.h[0] = 5; state_op(OP_BIND_SAMP, &sh_);
+        a0 = g_fbsc_hits[0]; a1 = g_fbsc_hits[1];
+        fb_prepare(pr);
+        CHECK(g_fbsc_hits[0] == a0 + 1 && g_fbsc_hits[1] == a1 + 1, "sampler-only bind does not invalidate negative feedback scan cache");
+    }
     // 2. Each change makes the next draw walk again
     #define MOVES_(what, change, depth_too) do { fb_prepare(pr); uint64_t a0 = g_fbsc_hits[0], a1 = g_fbsc_hits[1]; change; fb_prepare(pr); CHECK(g_fbsc_hits[1] == a1 && (!(depth_too) || g_fbsc_hits[0] == a0), what); } while (0)
     #define MOVES(what, change) MOVES_(what, change, 1)
@@ -44,14 +57,14 @@ int main(void) { @autoreleasepool {
     MOVES("another depth target", R.rt.depth = &col2);
     R.rt.depth = &dep;
     R.rt.color[0] = &col;
-    MOVES("a sparse mapping generation other than the kept one", (g_fbsc.vg ^= 1, fs->fbd_vg ^= 1));   // (the mapping requests themselves are hle_nvn.c's: the key is checked)
+    MOVES("a sparse mapping generation other than the kept one", (fs->fbc_vg ^= 1, fs->fbd_vg ^= 1));   // (the mapping requests themselves are hle_nvn.c's: the key is checked)
     MOVES("state_reset", (state_reset(), bind_slot0(11)));
     MOVES("a queue switch", (mtl_queue_activate(4242), bind_slot0(11), R.has_rt = 1, R.rt.n = 1, R.rt.color[0] = &col, R.rt.depth = &dep));
     // 3. The bound ID registered as the colour target: the walk finds it (feedback), and as the depth target, the depth rule does
     fb_prepare(pr); fb_prepare(pr);
     mtl_reg_tex(11, &col, NULL); g_fb_rmask = 0;
     fb_prepare(pr); int colour_found = g_fb_n > 0 || g_fb_rmask != 0;
-    CHECK(colour_found && g_fbsc.fs == NULL, "the ID registered as the colour target: the walk finds it and keeps nothing");
+    CHECK(colour_found && !fs->fbc_ok, "the ID registered as the colour target: the walk finds it and keeps nothing");
     rp_end(); g_fb_rmask = 0; g_fb_dread = 0;
     mtl_reg_tex(11, &other, NULL); fb_prepare(pr); fb_prepare(pr);
     mtl_reg_tex(11, &dep, NULL); g_fb_dread = 0; fb_prepare(pr);
@@ -59,7 +72,7 @@ int main(void) { @autoreleasepool {
     rp_end(); g_fb_dread = 0; g_fb_rmask = 0;
     // 4. Negative control: back to a finding of nothing, then the ID registered as the colour target with the stamps put back as a missing generation would leave them
     mtl_reg_tex(11, &other, NULL); fb_prepare(pr); fb_prepare(pr);
-    uint64_t keep_fgen = g_fbsc.fgen; mtl_reg_tex(11, &col, NULL); g_fbsc.fgen = fbc_gen_load(); (void)keep_fgen;
+    uint64_t keep_fgen = fs->fbc_fgen; mtl_reg_tex(11, &col, NULL); fs->fbc_fgen = fbc_gen_load(); (void)keep_fgen;
     uint64_t c1 = g_fbsc_hits[1]; g_fb_rmask = 0; fb_prepare(pr);
     CHECK(g_fbsc_hits[1] == c1 + 1 && g_fb_n == 0 && g_fb_rmask == 0, "negative control: a kept finding with its stamp put back misses the target the slot names now");
     rp_end(); g_fb_rmask = 0;
@@ -71,7 +84,7 @@ int main(void) { @autoreleasepool {
         uint64_t ak = asrc.serial; id att = hm_get_id(&g_by_serial, &ak);
         MTLTextureDescriptor *d = tex_desc(&aoth, 0); d.storageMode = MTLStorageModePrivate; id<MTLTexture> sep = [g_dev newTextureWithDescriptor:d]; res_add(sep);
         serial_put(aoth.serial, sep); mtl_reg_tex(13, &aoth, NULL);
-        state_reset(); memset(&R, 0, sizeof R); bind_slot0(13); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &asrc; g_fb_rmask = 0; g_fbsc.fs = NULL;
+        state_reset(); memset(&R, 0, sizeof R); bind_slot0(13); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &asrc; g_fb_rmask = 0; fs->fbc_ok = 0;
         fb_prepare(pr); CHECK(g_fb_n == 0 && g_fb_rmask == 0, "storage alias: a separate host texture over the target's storage is not the attachment");
         serial_put(aoth.serial, att);   // the serial's host texture is the attachment's now
         uint64_t a1 = g_fbsc_hits[1]; fb_prepare(pr);
@@ -80,16 +93,16 @@ int main(void) { @autoreleasepool {
         if (g_fb_rebind) { args_dirty_all_w(AW_FB); g_fb_rebind = 0; }   // as the next fb_prepare starts, so the hand-kept finding is stamped after it
         fbsc_put(fs, fbc_gen_load(), nvn_sparse_gen()); a1 = g_fbsc_hits[1]; fb_prepare(pr);
         CHECK(g_fbsc_hits[1] == a1 + 1 && g_fb_n == 0 && g_fb_rmask == 0, "storage alias negative control: a kept finding answers the draw and misses the attachment");
-        rp_end(); g_fb_rmask = 0; g_fbsc.fs = NULL;
+        rp_end(); g_fb_rmask = 0; fs->fbc_ok = 0;
         state_reset(); memset(&R, 0, sizeof R); bind_slot0(11); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &col; R.rt.depth = &dep;
     }
     // 5. Off: nothing kept
-    g_fb_scan_cache = 0; mtl_reg_tex(11, &other, NULL); g_fbsc.fs = NULL; uint64_t o0 = g_fbsc_hits[0], o1 = g_fbsc_hits[1];
-    fb_prepare(pr); fb_prepare(pr); CHECK(g_fbsc_hits[0] == o0 && g_fbsc_hits[1] == o1 && g_fbsc.fs == NULL, "off: every draw walks");
+    g_fb_scan_cache = 0; mtl_reg_tex(11, &other, NULL); fs->fbc_ok = 0; uint64_t o0 = g_fbsc_hits[0], o1 = g_fbsc_hits[1];
+    fb_prepare(pr); fb_prepare(pr); CHECK(g_fbsc_hits[0] == o0 && g_fbsc_hits[1] == o1 && !fs->fbc_ok, "off: every draw walks");
     g_fb_scan_cache = 1;
     if (getenv("T_SCAN_BENCH")) {
         double best[2] = {1e9, 1e9}; enum { N = 200000 };
-        for (int r = 0; r < 5; r++) for (int k = 0; k < 2; k++) { g_fb_scan_cache = !k; g_fbsc.fs = NULL; fs->fbd_dser = 0; uint64_t t0 = bp_now();
+        for (int r = 0; r < 5; r++) for (int k = 0; k < 2; k++) { g_fb_scan_cache = !k; fs->fbc_ok = 0; fs->fbd_dser = 0; uint64_t t0 = bp_now();
             for (int i = 0; i < N; i++) fb_prepare(pr);
             double ns = (double)(bp_now() - t0) / N; if (ns < best[k]) best[k] = ns; }
         g_fb_scan_cache = 1;

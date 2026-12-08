@@ -537,6 +537,32 @@ int main(int argc, char **argv) { @autoreleasepool {
             mtl_tex_release(&ab); mtl_tex_release(&abn);
             g_tu_press_mode = m0; g_ab_len = len0; atomic_store(&g_ab_phase, ph0);
         }
+        // Sliding 10 s backoff bucket: in a long low spell, 60 quiet releases (> 10 s earlier) do not dilute a fresh burst of 20 releases where 8 (40%) are remade
+        if (press) {
+            enum { NQ = 60, NB2 = 20 };
+            static tex_t qx[NQ], qxn[NQ], bx[NB2], bxn[NB2];
+            headroom(1900); due(1500, 6);
+            CHECK(g_tu_low && g_tu_shift == 0, "sliding backoff: new low spell begins at shift 0");
+            @autoreleasepool {
+                at(1501); for (int k = 0; k < NQ; k++) { qx[k] = target(&pool, 104601 + k, (32 << 20) + ((int64_t)k << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&qx[k])); }
+                at(1502); for (int k = 0; k < NQ; k++) { qxn[k] = target(&pool, 104701 + k, (32 << 20) + ((int64_t)k << 16), NVN_FORMAT_R32F, 64); drawn(tex_mtl(&qxn[k])); }
+            }
+            submissions(); due(1508, 6);   // 60 released quietly, 0 remade
+            CHECK(g_tu_shift == 0, "sliding backoff: 60 quiet releases do not step");
+            due(1620, 6);                  // >= 10 s (100 ticks) later: rotates quiet bucket out of current bucket
+            @autoreleasepool {
+                at(1621); for (int k = 0; k < NB2; k++) { bx[k] = target(&pool, 104801 + k, (36 << 20) + ((int64_t)k << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&bx[k])); }
+                at(1622); for (int k = 0; k < NB2; k++) { bxn[k] = target(&pool, 104901 + k, (36 << 20) + ((int64_t)k << 16), NVN_FORMAT_R32F, 64); drawn(tex_mtl(&bxn[k])); }
+            }
+            submissions(); due(1628, 6);   // 20 released in new bucket
+            @autoreleasepool { at(1630); for (int k = 0; k < 8; k++) tex_mtl(&bx[k]); }   // 8 of 20 (40%) remade, whereas cumulative 8/80 = 10% would have been diluted!
+            due(1631, 6);
+            CHECK(g_tu_shift == 1, "sliding backoff: 8 of 20 remade in new bucket steps even after 60 older quiet releases");
+            headroom(2600); due(1632, 6);
+            CHECK(!g_tu_low && g_tu_shift == 0, "sliding backoff: spell ends cleanly back at shift 0");
+            for (int k = 0; k < NQ; k++) { mtl_tex_release(&qx[k]); mtl_tex_release(&qxn[k]); }
+            for (int k = 0; k < NB2; k++) { mtl_tex_release(&bx[k]); mtl_tex_release(&bxn[k]); }
+        }
         for (int k = 0; k < NX; k++) { mtl_tex_release(&x[k]); mtl_tex_release(&xn[k]); }
         for (int k = 0; k < NY; k++) { mtl_tex_release(&y[k]); mtl_tex_release(&yn[k]); }
         for (int k = 0; k < NZ; k++) { mtl_tex_release(&z[k]); mtl_tex_release(&zn[k]); }

@@ -98,6 +98,7 @@ static void cap_cases(pool_t *pool) {
 }
 
 int main(void) { @autoreleasepool {
+    setenv("DM_NVN_LOSSY", "0", 1);   // tests lossless RGBA16F heap sizing (1/8 slack) and reusing a COMPRESSIBLE target's heap for a non-COMPRESSIBLE one of the same lossless size step
     mtl_init(); void *mem = NULL; posix_memalign(&mem, 16384, 64 << 20); memset(mem, 0, 64 << 20);
     pool_t pool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = mem, .size = 64 << 20};
     mtl_sub_begin();
