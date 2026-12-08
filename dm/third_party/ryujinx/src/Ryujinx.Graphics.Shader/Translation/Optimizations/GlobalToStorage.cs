@@ -844,11 +844,22 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
             }
 
+            Dictionary<Operand, bool> domConstraints = CollectDomBranchConstraints(block);
+
             while (phis.TryDequeue(out phi))
             {
+                BasicBlock joinBlock = domConstraints != null ? FindPhiBlock(phi) : null;
+                int checkedCount = 0;
+
                 for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
                 {
                     BasicBlock phiBlock = phi.GetBlock(srcIndex);
+                    if (domConstraints != null && checkedCount + (phi.SourcesCount - srcIndex) > 1 && IsPhiEdgeDead(phiBlock, joinBlock, domConstraints))
+                    {
+                        continue;
+                    }
+
+                    checkedCount++;
                     Operand phiSource = phi.GetSource(srcIndex);
 
                     SearchResult result = FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false);
@@ -905,8 +916,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             raw = targetCbs.Count == 0;
 
             // nxnative: metadata only, before helper reuse or vector-load folding. The host discovers the actual target pool at binding time; scalar, vector and mixed-path
-            // accesses keep the existing raw table and helper signatures (including stores' write-log entries).
-            if ((raw || rawFallback >= 0) && operation.Inst == Instruction.Load)
+            // accesses keep the existing raw table and helper signatures (including stores' write-log entries). Covers Load, Store, and Atomic* operations.
+            if (raw || rawFallback >= 0)
             {
                 FindPointerSite(resourceManager, gpuAccessor, operation);
             }
@@ -2448,63 +2459,317 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // nxnative: bit 15 marks a target whose words hold a bindless constant buffer handle (SearchResult.Handle); constant buffer slots stay below it
         private const int HandleBit = 0x8000;
 
-        // nxnative: a raw load's pointer source for host-side pool discovery. Ocarina of Time's model shaders read five pointers at bytes 0-0x20 of storage slot 1 and load through each plus an index;
-        // 99.5% of its raw-table accesses (2,173 shaders) have that form. The address's low word is the sum of a storage buffer word at a constant offset and index terms, and its high
-        // word holds the next word of the same buffer: that pair is the pointer. When the high word names no such word, a single candidate in the low word is taken: the host
-        // only adds a real pool to the existing table; a guessed source cannot change the address the shader reads. Returns the source number, or -1
+        // nxnative: correlated-predicate Phi pruning (Rule A). Collects SSA bool conditions forced true/false on the immediate-dominator chain of `block`.
+        private static void NormalizeCond(ref Operand cond, ref bool required)
+        {
+            for (int depth = 0; depth < 8 && cond != null && cond.Type == OperandType.LocalVariable; depth++)
+            {
+                if (cond.AsgOp is Operation op)
+                {
+                    if (op.Inst == Instruction.Copy)
+                    {
+                        cond = op.GetSource(0);
+                        continue;
+                    }
+
+                    if (op.Inst == Instruction.LogicalNot)
+                    {
+                        cond = op.GetSource(0);
+                        required = !required;
+                        continue;
+                    }
+                }
+
+                break;
+            }
+        }
+
+        private static Dictionary<Operand, bool> CollectDomBranchConstraints(BasicBlock block)
+        {
+            Dictionary<Operand, bool> constraints = null;
+            BasicBlock child = block;
+
+            for (BasicBlock idom = block?.ImmediateDominator; idom != null && idom != child; child = idom, idom = idom.ImmediateDominator)
+            {
+                if (idom.GetLastOp() is Operation brOp &&
+                    (brOp.Inst == Instruction.BranchIfTrue || brOp.Inst == Instruction.BranchIfFalse) &&
+                    idom.Next != idom.Branch &&
+                    child.Predecessors.Count == 1)
+                {
+                    bool required;
+
+                    if (child == idom.Branch)
+                    {
+                        required = brOp.Inst == Instruction.BranchIfTrue;
+                    }
+                    else if (child == idom.Next)
+                    {
+                        required = brOp.Inst == Instruction.BranchIfFalse;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    Operand cond = brOp.GetSource(0);
+                    NormalizeCond(ref cond, ref required);
+
+                    if (cond != null && cond.Type == OperandType.LocalVariable)
+                    {
+                        constraints ??= [];
+                        constraints.TryAdd(cond, required);
+                    }
+                }
+            }
+
+            return constraints;
+        }
+
+        private static bool BlockStartsWithPhi(BasicBlock candidate, PhiNode phi)
+        {
+            if (candidate == null)
+            {
+                return false;
+            }
+
+            for (LinkedListNode<INode> n = candidate.Operations.First; n != null && n.Value is PhiNode p; n = n.Next)
+            {
+                if (p == phi)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static BasicBlock FindPhiBlock(PhiNode phi)
+        {
+            if (phi.SourcesCount == 0)
+            {
+                return null;
+            }
+
+            BasicBlock pred = phi.GetBlock(0);
+
+            if (BlockStartsWithPhi(pred.Next, phi))
+            {
+                return pred.Next;
+            }
+
+            if (BlockStartsWithPhi(pred.Branch, phi))
+            {
+                return pred.Branch;
+            }
+
+            return null;
+        }
+
+        private static bool IsPhiEdgeDead(BasicBlock phiBlock, BasicBlock joinBlock, Dictionary<Operand, bool> domConstraints)
+        {
+            // Direct conditional edge phiBlock -> joinBlock (e.g. skip-edge of `@P IADD3` diamond).
+            if (joinBlock != null &&
+                phiBlock.GetLastOp() is Operation br &&
+                (br.Inst == Instruction.BranchIfTrue || br.Inst == Instruction.BranchIfFalse) &&
+                phiBlock.Next != phiBlock.Branch)
+            {
+                bool required;
+
+                if (joinBlock == phiBlock.Branch)
+                {
+                    required = br.Inst == Instruction.BranchIfTrue;
+                }
+                else if (joinBlock == phiBlock.Next)
+                {
+                    required = br.Inst == Instruction.BranchIfFalse;
+                }
+                else
+                {
+                    goto CheckPred;
+                }
+
+                Operand cond = br.GetSource(0);
+                NormalizeCond(ref cond, ref required);
+
+                if (cond != null && domConstraints.TryGetValue(cond, out bool domVal) && domVal != required)
+                {
+                    return true;
+                }
+            }
+
+        CheckPred:
+            // Predicated body arm (unique predecessor branched to enter phiBlock).
+            BasicBlock cur = phiBlock;
+            for (int depth = 0; depth < 4 && cur != null && cur.Predecessors.Count == 1; depth++)
+            {
+                BasicBlock pred = cur.Predecessors[0];
+                if (pred == cur)
+                {
+                    break;
+                }
+
+                if (pred.GetLastOp() is Operation pbr &&
+                    (pbr.Inst == Instruction.BranchIfTrue || pbr.Inst == Instruction.BranchIfFalse) &&
+                    pred.Next != pred.Branch)
+                {
+                    bool required;
+
+                    if (cur == pred.Branch)
+                    {
+                        required = pbr.Inst == Instruction.BranchIfTrue;
+                    }
+                    else if (cur == pred.Next)
+                    {
+                        required = pbr.Inst == Instruction.BranchIfFalse;
+                    }
+                    else
+                    {
+                        cur = pred;
+                        continue;
+                    }
+
+                    Operand pCond = pbr.GetSource(0);
+                    NormalizeCond(ref pCond, ref required);
+
+                    if (pCond != null && domConstraints.TryGetValue(pCond, out bool domVal) && domVal != required)
+                    {
+                        return true;
+                    }
+                }
+
+                cur = pred;
+            }
+
+            return false;
+        }
+
+        // nxnative: a raw operation's pointer source(s) for host-side pool discovery. Ocarina of Time's model shaders read five pointers at bytes 0-0x20 of storage slot 1 and load through each plus an index;
+        // foliage compute shaders select between dual SSBO pointers via Phi/ConditionalSelect or load 64-bit pointers from dynamic UBO banks (c[4][R_idx]).
+        // Returns the last registered source number, or -1.
         private static int FindPointerSite(ResourceManager resourceManager, IGpuAccessor gpuAccessor, Operation operation)
         {
             List<(int, int)> low = [];
             List<(int, int)> high = [];
-            CollectPointerWords(operation.GetSource(0), 0, low, []);
-            CollectPointerWords(operation.GetSource(1), 0, high, []);
+            bool lowSummed = false, highSummed = false;
+            CollectPointerWords(resourceManager, operation.GetSource(0), 0, low, [], ref lowSummed);
+            CollectPointerWords(resourceManager, operation.GetSource(1), 0, high, [], ref highSummed);
 
-            (int, int)? pick = null;
+            if (lowSummed || highSummed)
+            {
+                return -1;   // two pointers summed: none is the base
+            }
+
+            List<(int, int)> matched = [];
 
             foreach ((int binding, int word) in low)
             {
-                if (high.Contains((binding, word + 1)))
+                if (binding >= 0)
                 {
-                    if (pick != null && pick != (binding, word))
+                    if (high.Contains((binding, word + 1)) && !matched.Contains((binding, word)))
                     {
-                        return -1;   // two pointers summed: none is the base
+                        matched.Add((binding, word));
+                    }
+                }
+                else
+                {
+                    // UBO pointer source: (-cbSlot, word) or (-cbSlot, -1) for dynamic offset
+                    if (word >= 0 && high.Contains((binding, word + 1)) && !matched.Contains((binding, word)))
+                    {
+                        matched.Add((binding, word));
+                    }
+                    else if (word < 0 && high.Contains((binding, -1)) && !matched.Contains((binding, -1)))
+                    {
+                        matched.Add((binding, -1));
+                    }
+                }
+            }
+
+            if (matched.Count == 0 && low.Count == 1 && low[0].Item1 >= 0)
+            {
+                matched.Add(low[0]);
+            }
+
+            int lastSite = -1;
+
+            foreach ((int pb, int pw) in matched)
+            {
+                (int, int, int) key;
+                string desc;
+
+                if (pb >= 0)
+                {
+                    if (pw > 0xfff8 / 4 || !resourceManager.TryGetStorageBufferDescriptor(pb, out int cbSlot, out int cbOffset))
+                    {
+                        continue;
                     }
 
-                    pick = (binding, word);
+                    key = (cbSlot, cbOffset, pw * 4);
+                    desc = $"c{cbSlot}[{cbOffset}] +{pw * 4}";
                 }
-            }
-
-            if (pick == null && low.Count == 1)
-            {
-                pick = low[0];
-            }
-
-            if (pick is not (int pb, int pw) || pw > 0xfff8 / 4 || !resourceManager.TryGetStorageBufferDescriptor(pb, out int cbSlot, out int cbOffset))
-            {
-                return -1;
-            }
-
-            var key = (cbSlot, cbOffset, pw * 4);
-
-            if (!resourceManager.PointerSites.TryGetValue(key, out int site))
-            {
-                if (resourceManager.PointerSites.Count >= 64)
+                else
                 {
-                    return -1;
+                    int cbSlot = -pb;
+                    if (cbSlot < 3 || cbSlot >= 19)
+                    {
+                        continue;
+                    }
+
+                    if (pw >= 0 && pw <= 0xfff8 / 4)
+                    {
+                        key = (cbSlot, -1, pw * 4);
+                        desc = $"c{cbSlot}[ubo] +{pw * 4}";
+                    }
+                    else if (pw < 0)
+                    {
+                        key = (cbSlot, -1, -1);
+                        desc = $"c{cbSlot}[ubo] +dyn";
+                    }
+                    else
+                    {
+                        continue;
+                    }
                 }
 
-                site = resourceManager.PointerSites.Count;
-                resourceManager.PointerSites.Add(key, site);
-                gpuAccessor.Log($"gptr site {site}: c{cbSlot}[{cbOffset}] +{pw * 4}");
+                if (!resourceManager.PointerSites.TryGetValue(key, out int site))
+                {
+                    if (resourceManager.PointerSites.Count >= 64)
+                    {
+                        continue;
+                    }
+
+                    site = resourceManager.PointerSites.Count;
+                    resourceManager.PointerSites.Add(key, site);
+                    gpuAccessor.Log($"gptr site {site}: {desc}");
+                }
+
+                lastSite = site;
             }
 
-            return site;
+            return lastSite;
         }
 
-        // The storage buffer words at constant offsets an address word is summed from: (binding, word offset), through copies, adds, ORs and masks
-        private static void CollectPointerWords(Operand op, int depth, List<(int, int)> words, HashSet<INode> seen)
+        // The storage/constant buffer words an address word derives from: (binding, word offset) for SSBO or (-cbSlot, word/-1) for UBO,
+        // distinguishing additive combinations (Add/BitwiseOr with pointers on both sides -> summed=true) from alternatives (PhiNode/ConditionalSelect).
+        private static void CollectPointerWords(ResourceManager resourceManager, Operand op, int depth, List<(int, int)> words, HashSet<INode> seen, ref bool summed)
         {
-            if (op == null || op.Type != OperandType.LocalVariable || depth > 16 || op.AsgOp == null || !seen.Add(op.AsgOp))
+            if (op == null || depth > 16)
+            {
+                return;
+            }
+
+            if (op.Type == OperandType.ConstantBuffer)
+            {
+                int cbSlot = op.GetCbufSlot();
+                int cbWord = op.GetCbufOffset();
+                if (cbSlot >= 3 && cbSlot < 19 && cbWord >= 0 && cbWord <= 0xfff8 / 4 && !words.Contains((-cbSlot, cbWord)))
+                {
+                    words.Add((-cbSlot, cbWord));
+                }
+
+                return;
+            }
+
+            if (op.Type != OperandType.LocalVariable || op.AsgOp == null || !seen.Add(op.AsgOp))
             {
                 return;
             }
@@ -2513,7 +2778,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 for (int i = 0; i < phi.SourcesCount; i++)
                 {
-                    CollectPointerWords(phi.GetSource(i), depth + 1, words, seen);
+                    CollectPointerWords(resourceManager, phi.GetSource(i), depth + 1, words, seen, ref summed);
                 }
 
                 return;
@@ -2533,28 +2798,67 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             words.Add((o.GetSource(0).Value, (int)w));
                         }
                     }
-
-                    return;
-                case Instruction.Copy:
-                case Instruction.Add:
-                case Instruction.BitwiseOr:
-                    for (int i = 0; i < o.SourcesCount; i++)
+                    else if (o.StorageKind == StorageKind.ConstantBuffer && o.SourcesCount == 4 && o.GetSource(0).Type == OperandType.Constant &&
+                             o.GetSource(1).Type == OperandType.Constant && o.GetSource(1).Value == 0 &&
+                             resourceManager.TryGetConstantBufferSlot(o.GetSource(0).Value, out int cbSlot) &&
+                             cbSlot >= 3 && cbSlot < 19)
                     {
-                        CollectPointerWords(o.GetSource(i), depth + 1, words, seen);
+                        long? vec = ConstValue(o.GetSource(2), 0);
+                        long? elem = ConstValue(o.GetSource(3), 0);
+                        int w = (vec is long v && elem is long e && v >= 0 && e >= 0 && v * 4 + e <= 0xfff8 / 4) ? (int)(v * 4 + e) : -1;
+                        if (!words.Contains((-cbSlot, w)))
+                        {
+                            words.Add((-cbSlot, w));
+                        }
                     }
 
                     return;
+                case Instruction.Copy:
+                    CollectPointerWords(resourceManager, o.GetSource(0), depth + 1, words, seen, ref summed);
+                    return;
+                case Instruction.ConditionalSelect:
+                    CollectPointerWords(resourceManager, o.GetSource(1), depth + 1, words, seen, ref summed);
+                    CollectPointerWords(resourceManager, o.GetSource(2), depth + 1, words, seen, ref summed);
+                    return;
+                case Instruction.Add:
+                case Instruction.BitwiseOr:
+                {
+                    int nonEmptySides = 0;
+                    for (int i = 0; i < o.SourcesCount; i++)
+                    {
+                        List<(int, int)> side = [];
+                        CollectPointerWords(resourceManager, o.GetSource(i), depth + 1, side, [.. seen], ref summed);
+                        if (side.Count > 0)
+                        {
+                            nonEmptySides++;
+                            foreach (var item in side)
+                            {
+                                if (!words.Contains(item))
+                                {
+                                    words.Add(item);
+                                }
+                            }
+                        }
+                    }
+
+                    if (nonEmptySides > 1)
+                    {
+                        summed = true;
+                    }
+
+                    return;
+                }
                 case Instruction.Subtract:
-                    CollectPointerWords(o.GetSource(0), depth + 1, words, seen);
+                    CollectPointerWords(resourceManager, o.GetSource(0), depth + 1, words, seen, ref summed);
                     return;
                 case Instruction.BitwiseAnd:
                     if (o.GetSource(1).Type == OperandType.Constant)
                     {
-                        CollectPointerWords(o.GetSource(0), depth + 1, words, seen);
+                        CollectPointerWords(resourceManager, o.GetSource(0), depth + 1, words, seen, ref summed);
                     }
                     else if (o.GetSource(0).Type == OperandType.Constant)
                     {
-                        CollectPointerWords(o.GetSource(1), depth + 1, words, seen);
+                        CollectPointerWords(resourceManager, o.GetSource(1), depth + 1, words, seen, ref summed);
                     }
 
                     return;

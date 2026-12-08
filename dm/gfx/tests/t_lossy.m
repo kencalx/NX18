@@ -44,14 +44,15 @@ int main(void) { @autoreleasepool {
     CHECK(why(good()) == LOSSY_YES, "a 1920x1080 RGBA16F render target, private, COMPRESSIBLE, in a CPU_NO_ACCESS pool: lossy");
     { MTLTextureDescriptor *d = good(); d.pixelFormat = MTLPixelFormatRGBA8Unorm_sRGB; CHECK(why(d) == LOSSY_YES, "sRGB RGBA8: lossy"); }
     { MTLTextureDescriptor *d = good(); d.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB; CHECK(why(d) == LOSSY_YES, "sRGB BGRA8: lossy"); }
+    { MTLTextureDescriptor *d = good(); d.pixelFormat = MTLPixelFormatRGB10A2Unorm; CHECK(why(d) == LOSSY_YES, "RGB10A2Unorm: lossy"); }
     CHECK(lossy_why(good(), NVN_TEXTURE_FLAGS_COMPRESSIBLE, 1, CNA, 0, 1) == LOSSY_OFF, "DM_NVN_LOSSY=0: off");
     CHECK(lossy_why(good(), NVN_TEXTURE_FLAGS_COMPRESSIBLE, 1, CNA, 1, 0) == LOSSY_GPU, "a GPU without lossy compression: lossless");
-    const MTLPixelFormat data[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGB10A2Unorm, MTLPixelFormatRG11B10Float, MTLPixelFormatRGB9E5Float, MTLPixelFormatRGBA8Uint,
+    const MTLPixelFormat data[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, MTLPixelFormatRG11B10Float, MTLPixelFormatRGB9E5Float, MTLPixelFormatRGBA8Uint,
                                    MTLPixelFormatRGBA16Uint, MTLPixelFormatR32Uint, MTLPixelFormatRG32Uint, MTLPixelFormatR32Float, MTLPixelFormatRG16Float, MTLPixelFormatR16Float, MTLPixelFormatR8Unorm,
                                    MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA16Unorm, MTLPixelFormatRGBA8Snorm, MTLPixelFormatBC1_RGBA};
     int fmt_ok = 1;
     for (size_t i = 0; i < sizeof data / sizeof *data; i++) { MTLTextureDescriptor *d = good(); d.pixelFormat = data[i]; fmt_ok &= why(d) == LOSSY_FORMAT; }
-    CHECK(fmt_ok, "linear 8-bit, RGB10A2, packed floats (RG11B10F and RGB9E5, which Metal refuses lossy), integer, one- and two-channel, 32-bit float, 16-bit unorm, snorm and BC formats: lossless");
+    CHECK(fmt_ok, "linear 8-bit, packed floats (RG11B10F and RGB9E5, which Metal refuses lossy), integer, one- and two-channel, 32-bit float, 16-bit unorm, snorm and BC formats: lossless");
     int deep_ok = 1;
     const MTLPixelFormat L1[] = {MTLPixelFormatDepth16Unorm, MTLPixelFormatDepth32Float, MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatStencil8};
     for (size_t i = 0; i < sizeof L1 / sizeof *L1; i++) {
@@ -114,6 +115,8 @@ int main(void) { @autoreleasepool {
     } else CHECK(ta && tr && ta.compressionType == MTLTextureCompressionTypeLossless && tr.compressionType == MTLTextureCompressionTypeLossless, "no lossy compression on this GPU: lossless");
     tex_t s8; make_in(&s8, &lp, 99803, NVN_FORMAT_RGBA8_SRGB, 1280, 720, C); id<MTLTexture> ts8 = made(&s8);
     CHECK(ts8 && ts8.compressionType == (lossy_gpu() ? MTLTextureCompressionTypeLossy : MTLTextureCompressionTypeLossless), "an sRGB RGBA8 target: lossy where the GPU has it");
+    tex_t r10; make_in(&r10, &lp, 99813, NVN_FORMAT_RGB10A2, 1280, 720, C); id<MTLTexture> tr10 = made(&r10);
+    CHECK(tr10 && tr10.compressionType == (lossy_gpu() ? MTLTextureCompressionTypeLossy : MTLTextureCompressionTypeLossless), "an RGB10A2 target: lossy where the GPU has it");
     tex_t l8; make_in(&l8, &lp, 99804, NVN_FORMAT_RGBA8, 1280, 720, C); id<MTLTexture> tl8 = made(&l8);
     CHECK(tl8 && tl8.compressionType == MTLTextureCompressionTypeLossless, "a linear RGBA8 target (where games keep data): lossless");
     tex_t sm; make_in(&sm, &lp, 99805, NVN_FORMAT_RGBA16F, 64, 64, C); id<MTLTexture> tsm = made(&sm);

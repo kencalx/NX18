@@ -3,7 +3,7 @@
 # the pool arrays it rewrites, pool_arrays), the driver segment words it reads (drv_reads) and those the replay does not fill (unfillable), and a pixel shader's raster facts
 # (raster_facts). Functions of the MSL text and the library ABI (dmsh_abi.py) only, with no build state, so tests import them. Part of the translation chain (dmsh_chain.FILES)
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
-import re
+import ast, re
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
 # The NVN driver's constant segments have one layout in every game, which dm/gfx/nvn/dmsh_abi.h holds for the host and this build (through dmsh_abi.py); nvn_mtl.m fills them the same way at run time.
@@ -53,10 +53,191 @@ def far_plane(body):
     if re.fullmatch(r'_\d+', v): return len(re.findall(r'(?<![\w.])%s\s*=[^=]' % re.escape(v), body)) == 1
     return re.fullmatch(r'-?\d+\.\d*(?:e[+-]?\d+)?', v) is not None
 
+_VS_DEPTH_Z = 'fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)'
+_SCMP_IMPLICIT = re.compile(r'\.sample_compare\s*\((?![^;]*\blevel\()')
+_FNUM = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$')
+_VP_UBO = re.compile(r'^\(\*spvDescriptorSet0\.vp_c(\d+)\)\._m0\[(\d+)\]\.([xyzw])$')
+
+def _f32(x):
+    import struct
+    return struct.unpack('<f', struct.pack('<f', float(x)))[0]
+
+def _i32(x):
+    x = int(x) & 0xffffffff
+    return x - 0x100000000 if x & 0x80000000 else x
+
+def _u32(x):
+    return int(x) & 0xffffffff
+
+def _eval_vid_positions(body, last):
+    """Pure AST-whitelisted evaluation of gl_Position(vid) for vid in 0..5 on attribute-less [[vertex_id]] VSs.
+    Returns [[x,y,z,w], ...] (6 entries) or None if any expression uses UBO/SSBO/attributes/unsupported ops or yields NaN/Inf/<3 distinct vertices."""
+    import math, struct
+    if 'gl_VertexIndex' not in body or 'in.' in body: return None
+    # Collect single-assignment scalar definitions of float/int/uint temporaries in main0
+    decls = {}
+    for m in re.finditer(r'^\s*(float|int|uint)\s+(_\w+)\s*=\s*([^;\n]+);', body, re.M):
+        ty, name, expr = m.group(1), m.group(2), m.group(3).strip()
+        if name in decls: return None
+        decls[name] = (ty, expr)
+    # Reject any reassignment of those temporaries
+    for name in decls:
+        if len(re.findall(r'(?<![\w.])%s\s*=(?!=)' % re.escape(name), body)) != 1: return None
+
+    def to_py(expr):
+        # Convert C/MSL scalar syntax into a small Python expression AST
+        s = expr.strip()
+        s = re.sub(r'\bas_type<float>\s*\(', '_as_f32(', s)
+        s = re.sub(r'\bas_type<int>\s*\(', '_as_i32(', s)
+        s = re.sub(r'\bas_type<uint>\s*\(', '_as_u32(', s)
+        s = re.sub(r'\bfloat\s*\(', '_c_f32(', s)
+        s = re.sub(r'\bint\s*\(', '_c_i32(', s)
+        s = re.sub(r'\buint\s*\(', '_c_u32(', s)
+        s = re.sub(r'(\d+)u\b', r'\1', s)
+        return s
+
+    def parse_ok(expr):
+        try: tree = ast.parse(to_py(expr), mode='eval')
+        except SyntaxError: return None
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Expression, ast.Load, ast.Constant, ast.UnaryOp, ast.BinOp, ast.Name, ast.Call, ast.operator, ast.unaryop)):
+                if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)): return None
+                if isinstance(node, ast.UnaryOp) and not isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert)): return None
+                if isinstance(node, ast.BinOp) and not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)): return None
+                if isinstance(node, ast.Call):
+                    if not isinstance(node.func, ast.Name) or node.func.id not in ('fma', '_as_f32', '_as_i32', '_as_u32', '_c_f32', '_c_i32', '_c_u32'): return None
+            else:
+                return None
+        return tree.body
+
+    parsed_decls = {}
+    for name, (ty, expr) in decls.items():
+        node = parse_ok(expr)
+        if node is not None: parsed_decls[name] = (ty, node)
+    roots = {}
+    for c in 'xyzw':
+        v = last.get(c)
+        if v is None: return None
+        node = parse_ok(v)
+        if node is None: return None
+        roots[c] = node
+
+    def ev(node, env, depth):
+        if depth > 48: raise ValueError('deep')
+        if isinstance(node, ast.Constant): return node.value
+        if isinstance(node, ast.Name):
+            if node.id == 'gl_VertexIndex': return env['gl_VertexIndex']
+            if node.id in env: return env[node.id]
+            if node.id not in parsed_decls: raise ValueError('unknown')
+            ty, dn = parsed_decls[node.id]
+            val = ev(dn, env, depth + 1)
+            val = _f32(val) if ty == 'float' else _i32(val) if ty == 'int' else _u32(val)
+            env[node.id] = val
+            return val
+        if isinstance(node, ast.UnaryOp):
+            x = ev(node.operand, env, depth + 1)
+            if isinstance(node.op, ast.UAdd): return x
+            if isinstance(node.op, ast.USub): return -x
+            if isinstance(node.op, ast.Invert): return ~int(x)
+        if isinstance(node, ast.BinOp):
+            a, b = ev(node.left, env, depth + 1), ev(node.right, env, depth + 1)
+            if isinstance(a, float) or isinstance(b, float):
+                a, b = float(a), float(b)
+                if isinstance(node.op, ast.Add): return _f32(a + b)
+                if isinstance(node.op, ast.Sub): return _f32(a - b)
+                if isinstance(node.op, ast.Mult): return _f32(a * b)
+                if isinstance(node.op, ast.Div):
+                    if b == 0.0: raise ValueError('div0')
+                    return _f32(a / b)
+                raise ValueError('fbitop')
+            ai, bi = int(a), int(b)
+            if isinstance(node.op, ast.Add): return _i32(ai + bi)
+            if isinstance(node.op, ast.Sub): return _i32(ai - bi)
+            if isinstance(node.op, ast.Mult): return _i32(ai * bi)
+            if isinstance(node.op, ast.BitAnd): return ai & bi
+            if isinstance(node.op, ast.BitOr): return ai | bi
+            if isinstance(node.op, ast.BitXor): return ai ^ bi
+            if isinstance(node.op, ast.LShift): return _u32(ai << (bi & 31))
+            if isinstance(node.op, ast.RShift): return ai >> (bi & 31)
+            raise ValueError('iop')
+        if isinstance(node, ast.Call):
+            fn = node.func.id
+            args = [ev(a, env, depth + 1) for a in node.args]
+            if fn == 'fma' and len(args) == 3: return _f32(float(args[0]) * float(args[1]) + float(args[2]))
+            if len(args) != 1: raise ValueError('arity')
+            x = args[0]
+            if fn == '_as_f32': return struct.unpack('<f', struct.pack('<I', _u32(x)))[0]
+            if fn == '_as_i32': return struct.unpack('<i', struct.pack('<f', float(x)))[0] if isinstance(x, float) else _i32(x)
+            if fn == '_as_u32': return struct.unpack('<I', struct.pack('<f', float(x)))[0] if isinstance(x, float) else _u32(x)
+            if fn == '_c_f32': return _f32(x)
+            if fn == '_c_i32': return _i32(int(x))
+            if fn == '_c_u32': return _u32(int(x))
+        raise ValueError('node')
+
+    pts = []
+    try:
+        for vid in range(6):
+            env = {'gl_VertexIndex': vid}
+            p = [float(ev(roots[c], env, 0)) for c in 'xyzw']
+            if any(not math.isfinite(x) for x in p): return None
+            pts.append(p)
+    except Exception:
+        return None
+    if len({(p[0], p[1]) for p in pts[:3]}) < 3: return None
+    return pts
+
+def _parse_affine_chain(body, var_attr):
+    """Map scalar float SSA temporaries to affine expressions (attr_name, comp, scale, bias) or constants ('const', None, 0.0, val) or UBO scalars ('ubo', (slot, vec, comp), 1.0, 0.0)."""
+    exprs = dict(var_attr)   # name -> (attr_name, comp, 1.0, 0.0)
+    decls = re.findall(r'^\s*float\s+(_\w+)\s*=\s*([^;\n]+);', body, re.M)
+    reassigned = {n for n in (d[0] for d in decls) if len(re.findall(r'(?<![\w.])%s\s*=(?!=)' % re.escape(n), body)) != 1}
+
+    def resolve(e):
+        e = e.strip()
+        if e in exprs: return exprs[e]
+        if _FNUM.fullmatch(e): return ('const', None, 0.0, float(e))
+        mu = _VP_UBO.fullmatch(e)
+        if mu and int(mu.group(1)) >= 3:
+            return ('ubo', (int(mu.group(1)) - 3, int(mu.group(2)), 'xyzw'.index(mu.group(3))), 1.0, 0.0)
+        # fma(a, s, b)
+        mf = re.fullmatch(r'fma\(([^,]+),\s*([^,]+),\s*([^)]+)\)', e)
+        if mf:
+            r0, r1, r2 = resolve(mf.group(1)), resolve(mf.group(2)), resolve(mf.group(3))
+            if r0 and r1 and r2 and r2[0] == 'const':
+                if r0[0] not in ('const', 'ubo') and r1[0] == 'const':
+                    return (r0[0], r0[1], r0[2] * r1[3], r0[3] * r1[3] + r2[3])
+                if r1[0] not in ('const', 'ubo') and r0[0] == 'const':
+                    return (r1[0], r1[1], r1[2] * r0[3], r1[3] * r0[3] + r2[3])
+            return None
+        # a * k, k * a, a + k, k + a, a - k
+        mb = re.fullmatch(r'([_\w.+-]+)\s*([*+-])\s*([_\w.+-]+)', e)
+        if mb:
+            ra, op, rb = resolve(mb.group(1)), mb.group(2), resolve(mb.group(3))
+            if ra and rb:
+                if op == '*':
+                    if ra[0] not in ('const', 'ubo') and rb[0] == 'const': return (ra[0], ra[1], ra[2] * rb[3], ra[3] * rb[3])
+                    if rb[0] not in ('const', 'ubo') and ra[0] == 'const': return (rb[0], rb[1], rb[2] * ra[3], rb[3] * ra[3])
+                    if ra[0] == 'const' and rb[0] == 'const': return ('const', None, 0.0, ra[3] * rb[3])
+                elif op == '+':
+                    if ra[0] not in ('const', 'ubo') and rb[0] == 'const': return (ra[0], ra[1], ra[2], ra[3] + rb[3])
+                    if rb[0] not in ('const', 'ubo') and ra[0] == 'const': return (rb[0], rb[1], rb[2], rb[3] + ra[3])
+                    if ra[0] == 'const' and rb[0] == 'const': return ('const', None, 0.0, ra[3] + rb[3])
+                elif op == '-':
+                    if ra[0] not in ('const', 'ubo') and rb[0] == 'const': return (ra[0], ra[1], ra[2], ra[3] - rb[3])
+                    if ra[0] == 'const' and rb[0] == 'const': return ('const', None, 0.0, ra[3] - rb[3])
+        return None
+
+    for name, e in decls:
+        if name in reassigned or name in exprs: continue
+        r = resolve(e)
+        if r is not None: exprs[name] = r
+    return resolve
+
 def raster_facts(stage, src):
     """Static facts needed for the runtime proof that the load can be skipped (full-coverage first draw) (nvn_mtl.m first_draw_covers):
-        Vertex: whether position x / y / z are taken unchanged from the .x / .y / .z of one and the same vertex attribute (w is the constant 1 or the same attribute's .w), with no branches and no clip distances in the main function - if so, pos_attr = attribute slot;
-        Fragment: whether it may discard (discard_fragment), whether it writes sample_mask, and which color indices it writes. Anything unrecognized is treated as "unprovable" (pos_attr = -1 / discard = 1).
+        Vertex: whether position x / y / z are an affine function of one vertex attribute (or deterministic [[vertex_id]] clip positions), with no branches and no clip distances in the main function;
+        Fragment: whether it may discard (discard_fragment), whether it writes sample_mask, which color indices it writes, and whether it has an implicit-LOD sample_compare.
+        Anything unrecognized is treated as "unprovable" (pos_attr = -1 / discard = 1).
         Also, not for that proof: whether a fragment shader reads the primitive ID, which a specialized Metal 4 pipeline does not give it (nvn_mtl.m pso_build_ex), and a vertex shader's
         clip → screen varyings (screen, dmsh_fetch.py screen_varyings) and outputs that are the clip position itself (screen_pos, screen_positions), the vertex side of the same-pixel proof for a projective sample's tile read (nvn_mtl.m fb_tile_plan), and whether it
         draws on the far plane (far, far_plane)"""
@@ -64,6 +245,7 @@ def raster_facts(stage, src):
         out = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
         mem = out.group(1) if out else ''
         return {'discard': int('discard_fragment' in src), 'sample_mask': int('sample_mask' in mem), 'primitive_id': int('[[primitive_id]]' in src),
+                'scmp_implicit': int(bool(_SCMP_IMPLICIT.search(src))),
                 'colors': sorted({int(x) for x in re.findall(r'\[\[color\((\d+)\)\]\]', mem)}),
                 # the colour outputs main0 declares float, unsigned and signed (bitmaps): a pipeline whose target takes another class takes the typed-output entry point (nvn_mtl.m pso_desc)
                 **{k: sum(1 << int(c) for ty, c in re.findall(r'^\s*(\w+)\s+\w+\s*\[\[color\((\d+)\)[^\]]*\]\];', mem, re.M) if ty.startswith(p))
@@ -76,16 +258,42 @@ def raster_facts(stage, src):
     if body and far_plane(body.group(1)): scr['far'] = 1
     if not body or re.search(r'\b(if|for|while|switch|do)\b|clip_distance|ClipDistance', body.group(1)): return {'pos_attr': -1, **scr}
     b = body.group(1)
-    attr = {m.group(2): int(m.group(3)) for m in attributes(src)}
-    var = {m.group(1): (m.group(2), m.group(3)) for m in re.finditer(r'float\s+(_\w+)\s*=\s*in\.(\w+)\.([xyzw]);', b)}
+    # Reject swizzle writes (e.g. out.gl_Position.xy = ...); support scalar .c = and whole-vector float4(a, b, c, d)
+    if re.search(r'out\.gl_Position\.[xyzw]{2,}\s*=[^=]', b): return {'pos_attr': -1, **scr}
     last = {}
-    for m in re.finditer(r'out\.gl_Position\.([xyzw])\s*=\s*([^;]+);', b): last[m.group(1)] = m.group(2).strip()
-    src_of = {c: var.get(v) for c, v in last.items()}
-    m0 = src_of.get('x')
-    if not m0 or m0[0] not in attr or any(src_of.get(c) != (m0[0], c) for c in 'xyz'): return {'pos_attr': -1, **scr}
-    if last.get('w') == '1.0': w = 'one'
-    elif src_of.get('w') == (m0[0], 'w'): w = 'attr'
+    for m in re.finditer(r'out\.gl_Position(?:\.([xyzw]))?\s*=\s*([^;]+);', b):
+        comp, val = m.group(1), m.group(2).strip()
+        if comp is None:
+            mv = re.fullmatch(r'float4\(([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)', val)
+            if not mv: return {'pos_attr': -1, **scr}
+            for c, g in zip('xyzw', mv.groups()): last[c] = g.strip()
+        else:
+            if comp == 'z' and val == _VS_DEPTH_Z: continue   # skip dmsh_entry.vs_depth's GL depth remap
+            last[comp] = val
+    attr = {m.group(2): int(m.group(3)) for m in attributes(src)}
+    if not attr:
+        pts = _eval_vid_positions(b, last)
+        if pts is not None: return {'pos_attr': -1, 'pos_vid': pts, **scr}
+        return {'pos_attr': -1, **scr}
+    var = {m.group(1): (m.group(2), m.group(3)) for m in re.finditer(r'float\s+(_\w+)\s*=\s*in\.(\w+)\.([xyzw]);', b)}
+    var_aff = {k: (v[0], v[1], 1.0, 0.0) for k, v in var.items()}
+    resolve = _parse_affine_chain(b, var_aff)
+    rx, ry, rz, rw = (resolve(last.get(c, '')) for c in 'xyzw')
+    if not rx or not ry or not rz or not rw: return {'pos_attr': -1, **scr}
+    if rx[0] not in attr or rx[1] != 'x' or ry[0] != rx[0] or ry[1] != 'y' or rx[2] == 0.0 or ry[2] == 0.0: return {'pos_attr': -1, **scr}
+    if rw[0] == 'const' and rw[3] == 1.0: w = 'one'
+    elif rw[0] == rx[0] and rw[1] == 'w' and rw[2] == 1.0 and rw[3] == 0.0: w = 'attr'
     else: return {'pos_attr': -1, **scr}
+    extra_pos = {}
+    if rz[0] == rx[0] and rz[1] == 'z' and rz[2] != 0.0:
+        if (rx[2], ry[2], rz[2], rx[3], ry[3], rz[3]) != (1.0, 1.0, 1.0, 0.0, 0.0, 0.0):
+            extra_pos.update(pos_z='attr', pos_scale=[rx[2], ry[2], rz[2]], pos_bias=[rx[3], ry[3], rz[3]])
+    elif rz[0] == 'const':
+        extra_pos.update(pos_z='const', pos_scale=[rx[2], ry[2], 0.0], pos_bias=[rx[3], ry[3], rz[3]])
+    elif rz[0] == 'ubo':
+        extra_pos.update(pos_z='ubo', pos_scale=[rx[2], ry[2], 1.0], pos_bias=[rx[3], ry[3], 0.0], pos_z_ubo=list(rz[1]))
+    else:
+        return {'pos_attr': -1, **scr}
     # uv pass-through (used for the "this-pixel addressing" proof in merge B step 2): the .x / .y of interpolated output locn K are taken unchanged from the .x / .y of vertex attribute A → uv_from_attr[K] = A
     ost = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
     locn = {m.group(1): int(m.group(2)) for m in re.finditer(r'(m_\d+) \[\[user\(locn(\d+)\)\]\]', ost.group(1) if ost else '')}
@@ -103,7 +311,7 @@ def raster_facts(stage, src):
         fx, fy = fm(olast.get((mem, 'x'), '')), fm(olast.get((mem, 'y'), ''))
         if fx and fy and fx[0][0] == fy[0][0] and fx[0][0] in attr and fx[0][1] == 'x' and fy[0][1] == 'y' and min(fx[1][0], fx[2][0], fy[1][0], fy[2][0]) >= 0:
             aff[str(k)] = {'attr': attr[fx[0][0]], 'sx': fx[1], 'ox': fx[2], 'sy': fy[1], 'oy': fy[2]}
-    return {'pos_attr': attr[m0[0]], 'pos_w': w, 'uv_from_attr': uv, 'uv_affine': aff, **scr}
+    return {'pos_attr': attr[rx[0]], 'pos_w': w, 'uv_from_attr': uv, 'uv_affine': aff, **extra_pos, **scr}
 
 def decode_tex(name):
     """fp_t_cb{slots}_{handle} / fp_t_tcb_{handle}: texture slot, sampler slot (Ryujinx TextureHandle encoding; c[2] handle table). Handle type 3 (SeparateConstantSamplerHandle) carries a constant
@@ -248,6 +456,7 @@ def pool_arrays(src):
         names = 3 if pools[nm][2] else 2   # each read names it twice, and once more in a mark; the member once (spvPool_<name> is one word)
         left = len(re.findall(r'\b%s\b' % re.escape(nm), src)) - names * len(re.findall(r'\.%s->e\[0\]\)\[' % re.escape(nm), src)) - 1
         if left: raise ValueError(f'{nm}: {left} uses of the pool array the rewrite does not cover')
+    if marked: src = _dedup_pool_marks(src)
     # The mark stores to memory, so Metal would test this fragment shader against depth after running it: every covered pixel is shaded (no hidden surface removal) and the depth it tests differs by
     # an ulp from a prepass's, which fails an EQUAL pass along contours. The mark is the host's own, so it must not change when the test runs: early, unless the shader discards or writes depth, which
     # a test before it would get wrong (then it stays late, and only costs the shading). A texture atomic (MSL 3.1, `.atomic_fetch_add(` on an image: dmsh_atomic.py) is a store as an image
@@ -363,19 +572,98 @@ def reflect(key, stage, msl, res):
             e['rw'] = bool(b and b['flags'] & 1)   # BufferUsageFlags.Write; Program.cs serializes the translator enum unchanged (atomics count as writes too)
     return binds
 
-_GPTR_SITE = re.compile(r'translator: gptr site (\d+): c(\d+)\[(\d+)\] \+(\d+)$')
+_PM_CALL = re.compile(r'dm_pool_mark\(([^,()]+),\s*')
+_PM_FUNC = re.compile(r'^(?:\[\[[^\]]*\]\]\s*)?(?:fragment|vertex|kernel|static\b[^\n]*)\s+[^\n;{}]+\)\s*\n\{\n', re.M)
+_PM_SKIP_IDS = {'min', 'max', 'uint', 'int', 'float', 'as_type', 'spvDescriptorSet0', 'in', 'out', 'n', 'x', 'y', 'z', 'w', 'r', 'g', 'b', 'a'}
+
+def _dedup_pool_marks(src):
+    """Deduplicate repeated dm_pool_mark(pool, index) calls within each function using CFG-safe lazy register caching
+    (`uint dm_pm_k = 0xffffffffu; ... ((dm_pm_k == 0xffffffffu) ? (dm_pm_k = dm_pool_mark(...)) : dm_pm_k)`).
+    Only caches expressions whose SSA temporaries are assigned once and never declared inside a loop, guaranteeing 0 spurious marks on untaken branches and 0 stale marks across loop iterations."""
+    out, pos = [], 0
+    for fm in _PM_FUNC.finditer(src):
+        if fm.start() < pos: continue
+        # Find matching closing brace of this function body
+        i, depth = fm.end(), 1
+        while i < len(src) and depth:
+            ch = src[i]
+            if ch == '{': depth += 1
+            elif ch == '}': depth -= 1
+            i += 1
+        if depth: continue
+        body = src[fm.end():i - 1]
+        if body.count('dm_pool_mark(') < 2: continue
+        # Collect all dm_pool_mark(base, index) calls with balanced parentheses
+        calls = []
+        p = 0
+        for cm in _PM_CALL.finditer(body):
+            if cm.start() < p: continue
+            j, d = cm.end(), 1
+            while j < len(body) and d:
+                d += (body[j] == '(') - (body[j] == ')'); j += 1
+            if d: continue
+            calls.append((cm.start(), j, cm.group(1).strip(), body[cm.end():j - 1].strip()))
+            p = j
+        if len(calls) < 2: continue
+        # Determine which local temporaries (_N) are loop-invariant & single-assignment inside this function
+        has_loop = bool(re.search(r'\b(for|while|do)\b', body))
+        loop_vars = set()
+        if has_loop:
+            # Mark any _N written or declared inside a loop body as unsafe to cache at function scope
+            cur_d, loop_depths = 0, []
+            for ln in body.split('\n'):
+                is_loop_hdr = bool(re.search(r'\b(for|while|do)\b', ln))
+                if is_loop_hdr: loop_depths.append(cur_d)
+                if loop_depths:
+                    for vm in re.finditer(r'\b(_\d+)\b', ln): loop_vars.add(vm.group(1))
+                cur_d += ln.count('{') - ln.count('}')
+                while loop_depths and cur_d <= loop_depths[-1] and '}' in ln: loop_depths.pop()
+        counts = {}
+        for _, _, base, idx in calls: counts[(base, idx)] = counts.get((base, idx), 0) + 1
+        cache_keys = {}
+        for key, cnt in counts.items():
+            if cnt < 2: continue
+            _, idx = key
+            ids = set(re.findall(r'\b(_\d+)\b', idx))
+            if ids & loop_vars: continue
+            if any(len(re.findall(r'(?<![\w.])%s\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)' % re.escape(v), body)) > 1 for v in ids): continue
+            cache_keys[key] = f'dm_pm_{len(cache_keys)}'
+        if not cache_keys: continue
+        # Rewrite body with lazy register cache declarations at top of function
+        decls = ''.join(f'    uint {v} = 0xffffffffu;\n' for v in cache_keys.values())
+        nb, bp = [], 0
+        for s, e, base, idx in calls:
+            v = cache_keys.get((base, idx))
+            if v is None: continue
+            nb.append(body[bp:s])
+            nb.append(f'(({v} == 0xffffffffu) ? ({v} = dm_pool_mark({base}, {idx})) : {v})')
+            bp = e
+        nb.append(body[bp:])
+        out.append(src[pos:fm.end()])
+        out.append(decls + ''.join(nb))
+        pos = i - 1
+    out.append(src[pos:])
+    return ''.join(out)
+
+_GPTR_SITE = re.compile(r'translator: gptr site (\d+): c(\d+)\[(\d+|ubo)\] \+(\d+|dyn)$')
 
 def gptr_sites(stage, res):
-    """Fixed pointer words in NVN storage slots, discovered by the translator's GlobalToStorage (upstream f15d65850): metadata for the existing raw pool table
-    (nvn_mtl.m gmem_discover), not GPU site entries. A translator without the discovery notes none: []"""
+    """Fixed pointer words in NVN storage slots (and UBO pointer banks/words), discovered by the translator's GlobalToStorage (upstream f15d65850): metadata for the existing raw pool table
+    (nvn_mtl.m gmem_discover), not GPU site entries. UBO sources encode reg = 0x80 | (cb_slot - 3), off = byte (or 0xffff for dynamic bank scan). A translator without the discovery notes none: []"""
     sites = {}
     base = SSBO.get(stage)
     for note in res.get('notes', ()):
         m = _GPTR_SITE.match(note)
         if not m: continue
-        k, cb_slot, cb_word, byte = map(int, m.groups())
-        off = cb_word * 4
-        reg = (off - base) // abi.C0_ROW if cb_slot == 0 and base is not None and 0 <= off - base < abi.C0_ROW * abi.C0_SSBO_SLOTS and (off - base) % abi.C0_ROW == 0 else -1
+        k, cb_slot_s, cb_word_s, byte_s = m.groups()
+        k, cb_slot = int(k), int(cb_slot_s)
+        if cb_word_s == 'ubo':
+            reg = (0x80 | (cb_slot - 3)) if 3 <= cb_slot < 19 else -1
+            byte = 0xffff if byte_s == 'dyn' else int(byte_s)
+        else:
+            off = int(cb_word_s) * 4
+            reg = (off - base) // abi.C0_ROW if cb_slot == 0 and base is not None and 0 <= off - base < abi.C0_ROW * abi.C0_SSBO_SLOTS and (off - base) % abi.C0_ROW == 0 else -1
+            byte = int(byte_s)
         sites[k] = [reg, byte]
     if sorted(sites) != list(range(len(sites))) or len(sites) > abi.GPTR_MAX: raise ValueError(f'gptr sites {sorted(sites)} are not 0..n-1 within {abi.GPTR_MAX}')
     return [sites[k] for k in range(len(sites)) if sites[k][0] >= 0]

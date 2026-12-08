@@ -195,6 +195,34 @@ def _gleft(msl, conds):
         low = k + 2; k = msl.find(' ?', low)
     return None
 
+_GSIZE_RE = re.compile(_GSIZE)
+_HOIST_FN = re.compile(r'^(?:\[\[[^\]]*\]\]\s*)?(?:fragment|vertex|kernel|static\b[^\n]*)\s+[^\n;{}]*spvDescriptorSet0[^\n;{}]*\)\s*\n\{\n', re.M)
+
+def _hoist_cbsize(msl):
+    """Hoist repeated c25 UBO-size loads `((*spvDescriptorSet0.*_c25)._m0[K].C >> 2u|4u)` within each function to `const uint dm_sz_k = ...;`."""
+    if f'_c{abi.CBSIZE_BANK}' not in msl: return msl
+    out, pos = [], 0
+    for fm in _HOIST_FN.finditer(msl):
+        if fm.start() < pos: continue
+        i, depth = fm.end(), 1
+        while i < len(msl) and depth:
+            ch = msl[i]
+            if ch == '{': depth += 1
+            elif ch == '}': depth -= 1
+            i += 1
+        if depth: continue
+        body = msl[fm.end():i - 1]
+        counts = collections.Counter(m.group(0) for m in _GSIZE_RE.finditer(body))
+        hoist = {expr: f'dm_sz_{idx}' for idx, (expr, cnt) in enumerate(counts.items()) if cnt >= 2}
+        if not hoist: continue
+        decls = ''.join(f'    const uint {var} = {expr};\n' for expr, var in hoist.items())
+        new_body = _GSIZE_RE.sub(lambda m: hoist.get(m.group(0), m.group(0)), body)
+        out.append(msl[pos:fm.end()])
+        out.append(decls + new_body)
+        pos = i - 1
+    out.append(msl[pos:])
+    return ''.join(out)
+
 def select_guards(msl):
     if 'spvDescriptorSet0' not in msl: return msl
     bools = set(_GBOOL.findall(msl))
@@ -206,7 +234,7 @@ def select_guards(msl):
     left = _GLEFT.search(msl)
     if not left and bools: left = _gleft(msl, bools)   # no condition names: no choice can be left over from one, so only this scan is skipped (the size test above always runs)
     if left: raise ValueError('a bounded uniform read is not written as a select: ' + msl[msl.rfind('\n', 0, left.start()) + 1:left.end() + 100].split('\n')[0].strip()[:160])
-    return msl
+    return _hoist_cbsize(msl)
 
 # A game uniform word tested against integer constants, as the translator writes a GLSL switch (Ryujinx's structurizer: one test of the word per case, flags for the fall-throughs,
 # the cases nested in each other): bool _5 = as_type<int>((*spvDescriptorSet0.fp_c5)._m0[16].w) != 102. The Metal front end's SimplifyCFG (at -O1 too) folds a chain of blocks

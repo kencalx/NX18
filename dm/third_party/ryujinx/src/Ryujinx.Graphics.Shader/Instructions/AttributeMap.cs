@@ -193,6 +193,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         public static void GenerateAttributeStore(EmitterContext context, int offset, bool isPerPatch, Operand value)
         {
+            if (!isPerPatch && offset == 0x5c)
+            {
+                // nxnative: Ampere per-primitive VRS shading-rate index (NAK_ATTR_VPRS_TABLE_INDEX, write-only AST).
+                // Dropping it renders at full 1x1 rate; silence the per-shader warning.
+                return;
+            }
+
             if (!(isPerPatch ? _attributesPerPatch : _attributes).TryGetValue(offset, out AttributeEntry entry))
             {
                 context.TranslatorContext.GpuAccessor.Log($"Attribute offset 0x{offset:X} is not valid.");

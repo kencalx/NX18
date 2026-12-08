@@ -20,7 +20,7 @@ int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d) {
     // Prefer retained compression for large images. This path targets many
     // small array layers where per-face dispatch/copy overhead dominates.
     return g_nvn_deswz_direct && d && d->format == 0x29 && (d->target == 4 || d->target == 9) &&
-        !(d->flags & 0x38) && d->samples <= 1 && d->width && d->height && d->width <= 64 && d->height <= 64 && d->depth >= 32;
+        !(d->flags & 0x78) && d->samples <= 1 && d->width && d->height && d->width <= 64 && d->height <= 64 && d->depth >= 32;
 }
 int nvn_deswz_gpu_direct_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
                             id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,

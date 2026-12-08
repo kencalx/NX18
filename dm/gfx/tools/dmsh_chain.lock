@@ -1,7 +1,7 @@
 # Translation chain tool fingerprints (written by tool_lock.py --update-lock; regenerate after changing tools and commit it).
 # metal_<sdk>: one line per tested Xcode, any of which the build takes (tool_lock.py)
-dmsh_xlate	63a6c5f16b949270
-xlate_source	20f8bef9f0f135b8
+dmsh_xlate	2e927c4663fc7b8c
+xlate_source	cd9a0caba474acb8
 spirv-cross	76fd1e6829745948
 metal_macosx	Apple metal version 32023.928 (metalfe-32023.928.1)	Xcode 27.3
 metal_macosx	Apple metal version 32023.922 (metalfe-32023.922.4)	Xcode 27.2

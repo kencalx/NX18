@@ -327,7 +327,10 @@ class Stage(unittest.TestCase):
 
     def test_mesh_with_a_task_reads_its_number_from_the_payload(self):
         src = self.mesh(task=True)[0]
-        self.assertIn('_23[4] = dm_tg;', src)
+        # Direct dm_payload read: dm_mrd returns tg for idx 0 (wg) and 4 (payload word 0) without copying dm_payload into _23
+        self.assertIn('if (idx == 0u || idx == 4u) return tg;', src)
+        self.assertIn('dm_stage_body(spvDescriptorSet0, gl_LocalInvocationID, _23, dm_payload, dm_tg);', src)
+        self.assertNotIn('dm_payload.w[i]', src)
         self.assertNotIn('main0_o', src)
 
     def test_mesh_without_a_task_counts_from_its_blocks_first(self):   # Metal's mesh grid holds at most METAL_MAX_GRID threadgroups: an object function launches the draw in blocks

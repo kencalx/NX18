@@ -227,6 +227,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private static void DeclareImages(CodeGenContext context, IEnumerable<TextureDefinition> images)
         {
             bool extendedFormats = false;
+            bool unknownFormatCaps = false;
 
             foreach (TextureDefinition image in images)
             {
@@ -241,6 +242,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.AddCapability(Capability.StorageImageExtendedFormats);
                 }
 
+                ImageFormat spvFormat = GetImageFormat(image.Format);
+                if (spvFormat == ImageFormat.Unknown && !unknownFormatCaps)
+                {
+                    unknownFormatCaps = true;
+                    context.AddCapability(Capability.StorageImageReadWithoutFormat);
+                    context.AddCapability(Capability.StorageImageWriteWithoutFormat);
+                }
+
                 SpvInstruction imageType = context.TypeImage(
                     context.GetType(image.Format.GetComponentType()),
                     dim,
@@ -248,7 +257,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     image.Type.HasFlag(SamplerType.Array),
                     image.Type.HasFlag(SamplerType.Multisample),
                     AccessQualifier.ReadWrite,
-                    GetImageFormat(image.Format));
+                    spvFormat);
 
                 SpvInstruction imagePointerType = context.TypePointer(StorageClass.UniformConstant, imageType);
                 SpvInstruction imageArrayPointerType = imagePointerType;

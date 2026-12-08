@@ -116,6 +116,39 @@ class PassCompute(unittest.TestCase):
         for body in ('x = dfdx(y);', 'x = fwidth(y);', 'discard_fragment();', 'x = t.sample_compare(s, uv, z);', 'x = simd_sum(y);', 'x = t.calculate_clamped_lod(s, uv);'):
             with self.assertRaises(ValueError, msg=body): dmsh_pcomp.gradient_samples(body)
         self.assertEqual(dmsh_pcomp.gradient_samples('x = t.sample_compare(s, uv, z, level(0));'), 'x = t.sample_compare(s, uv, z, level(0));')
+        self.assertEqual(dmsh_pcomp.gradient_samples('x = t.sample_compare(s, uv, z);', allow_scmp_lvl0=True), 'x = t.sample_compare(s, uv, z, level(0));')
+
+    def test_attrless_vid_discard_and_scmp(self):
+        vs_vid = '''#include <metal_stdlib>
+using namespace metal;
+struct main0_out
+{
+    float4 m_1 [[user(locn0)]];
+    float4 gl_Position [[position, invariant]];
+};
+vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    float2 q = float2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    out.gl_Position = float4(q * 2.0 - 1.0, 0.0, 1.0);
+    out.m_1 = float4(q, 0.0, 1.0);
+    return out;
+}
+'''
+        fs_disc = FS.replace('    out.m_9 =', '    if (uv.x < 0.0) discard_fragment();\n    out.m_9 =')
+        msl, info = dmsh_pcomp.compose(vs_vid, fs_disc)
+        self.assertIn('kernel void dm_pc(constant dm_f::spvDescriptorSetBuffer0& dm_fset', msl)   # empty vres: no leading comma
+        self.assertIn('bool dm_killed = false;', msl)
+        self.assertIn('dm_killed = true;', msl)
+        self.assertIn('bool dm_pass = dm_cov && !dm_killed;', msl)
+        self.assertNotIn('discard_fragment', msl)
+        if shutil.which('xcrun'):
+            import ios_metal
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / 'vid.metal'; src.write_text(msl)
+                for cmd in (mac_metal(), ios_metal.METAL):
+                    r = subprocess.run(cmd + [str(src), '-o', str(Path(tmp) / 'vid.air')], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
     def test_compose(self):
         msl, info = dmsh_pcomp.compose(VS, FS)

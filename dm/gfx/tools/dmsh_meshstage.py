@@ -181,6 +181,92 @@ def _device(msl):   # twin of the rewrite at the end of dmsh_build.py tg_spill: 
     return '\n'.join(out)
 
 
+def _try_direct_payload(pre, body_rest, mem, words, out_w, inp_w, pay_w):
+    """For a task-backed mesh shader, try reading task payload directly from `const object_data dm_payload_t& dm_payload` instead of copying it into stage_mem.
+    Shrinks stage_mem from `words` to `words - out_w`, dropping the copy loop + barrier and un-spilling shaders whose remaining stage_mem < SPILL_MIN.
+    Returns (new_pre, new_body, new_words) on success, or None (fail-closed) if any unrecognized pointer/atomic use of stage_mem is present."""
+    if out_w <= inp_w or words <= out_w: return None
+    real_words = words - out_w
+    # Helper functions taking `threadgroup spvUnsafeArray<uint, words>& <arg>` (e.g. dmsh_shared_store8_*)
+    helper_pat = re.compile(r'threadgroup\s+spvUnsafeArray<uint,\s*%d>&\s*(\w+)' % words)
+    # Verify every helper taking stage_mem only performs the known byte-store cast `((threadgroup uchar*)&arg[0])[expr] =`
+    new_pre = pre
+    for hm in list(helper_pat.finditer(pre)):
+        harg = hm.group(1)
+        # Find helper body
+        bo = pre.find('{', hm.end())
+        if bo < 0: return None
+        d, j = 1, bo + 1
+        while j < len(pre) and d:
+            d += (pre[j] == '{') - (pre[j] == '}'); j += 1
+        if d: return None
+        hbody = pre[bo:j]
+        # Every use of harg in hbody must be `((threadgroup uchar*)&harg[0])[expr]`
+        bstore = re.compile(r'\(\(threadgroup\s+uchar\*\)\s*&%s\[0\]\)\[' % re.escape(harg))
+        n_bs = len(bstore.findall(hbody))
+        if n_bs == 0 or len(re.findall(r'\b%s\b' % re.escape(harg), hbody)) != n_bs:
+            return None
+    # Rewrite helpers: shrink array size and subtract out_w * 4 bytes from byte store offsets
+    def shift_helper_body(src_pre):
+        out_p, p0 = [], 0
+        for hm in helper_pat.finditer(src_pre):
+            harg = hm.group(1)
+            bo = src_pre.find('{', hm.end())
+            d, j = 1, bo + 1
+            while j < len(src_pre) and d:
+                d += (src_pre[j] == '{') - (src_pre[j] == '}'); j += 1
+            hbody = src_pre[bo:j]
+            bstore = re.compile(r'(\(\(threadgroup\s+uchar\*\)\s*&%s\[0\]\)\[)' % re.escape(harg))
+            hb_out, hp = [], 0
+            for bm in bstore.finditer(hbody):
+                # balance [...]
+                k, bd = bm.end(), 1
+                while k < len(hbody) and bd:
+                    bd += (hbody[k] == '[') - (hbody[k] == ']'); k += 1
+                if bd: return None
+                idx_e = hbody[bm.end():k - 1]
+                hb_out.append(hbody[hp:bm.end()])
+                hb_out.append(f'({idx_e}) - {out_w * 4}u]')
+                hp = k
+            hb_out.append(hbody[hp:])
+            out_p.append(src_pre[p0:hm.start()])
+            out_p.append(f'threadgroup spvUnsafeArray<uint, {real_words}>& {harg}')
+            out_p.append(src_pre[hm.end():bo])
+            out_p.append(''.join(hb_out))
+            p0 = j
+        out_p.append(src_pre[p0:])
+        return ''.join(out_p)
+    new_pre = shift_helper_body(pre)
+    if new_pre is None: return None
+    # Now inspect and rewrite body_rest: allow only `mem[idx] =` (store), `mem[idx]` (read), and passing `mem` directly to a verified helper call `dmsh_shared_store8_*(..., mem)`
+    # Reject any `&mem`, `atomic_*` referencing mem, or compound assignment `mem[...] +=`
+    if re.search(r'&\s*%s\b' % re.escape(mem), body_rest): return None
+    nb, bp = [], 0
+    for m in re.finditer(r'\b%s\b' % re.escape(mem), body_rest):
+        if m.start() < bp: continue
+        after = body_rest[m.end():]
+        if after.startswith('['):
+            k, bd = m.end() + 1, 1
+            while k < len(body_rest) and bd:
+                bd += (body_rest[k] == '[') - (body_rest[k] == ']'); k += 1
+            if bd: return None
+            idx_e = body_rest[m.end() + 1:k - 1]
+            tail = body_rest[k:].lstrip(' \t')
+            if re.match(r'[+\-*/&|^]=|\+\+|--', tail): return None
+            nb.append(body_rest[bp:m.start()])
+            if tail.startswith('=') and not tail.startswith('=='):
+                nb.append(f'{mem}[({idx_e}) - {out_w}u]')
+            else:
+                nb.append(f'dm_mrd({mem}, dm_payload, dm_tg, {idx_e})')
+            bp = k
+        else:
+            # Must be a helper call argument `, mem)`
+            if not re.match(r'\s*\)', after): return None
+            nb.append(body_rest[bp:m.end()]); bp = m.end()
+    nb.append(body_rest[bp:])
+    return new_pre, ''.join(nb), real_words
+
+
 def to_stage(msl, i, reads=None):
     """The translated kernel as the object function main0 (kind 'ts'), or the mesh functions main0 and main0_z (kind 'ms': the two depth conventions, as dmsh_entry.py vs_depth gives a
     vertex shader, near = -w and near = 0). reads: {user(locnN) location: component mask} of what a mesh shader's paired pixel shaders read (pixel_reads), None when not known.
@@ -192,24 +278,42 @@ def to_stage(msl, i, reads=None):
     params, local, words, mem = _params(m[1]), m[2].strip(), int(m[3]), m[4]
     names = [_name(p) for p in params]
     plain = [re.sub(r'\s*\[\[.*\]\]$', '', p) for p in params]
-    # The kernel's body, called with the stage memory the wrapper owns: its early returns (a thread with nothing to write) come back to the wrapper's copy of the outputs. Its thread variables
-    # stay in it: one call a thread, as the kernel ran
-    src = (msl[:m.start()] + f'static inline __attribute__((always_inline)) void dm_stage_body({", ".join(plain + [f"threadgroup spvUnsafeArray<uint, {words}>& {mem}"])})\n{{\n' +
-           (f'    {local}\n' if local else '') + msl[m.end():])
+    lay, _ = memory(i)
+    thr, pay = i['threads'], i['payload'] + 3 >> 2
+    wg, inp, out, prim = lay[0] >> 2, lay[1] >> 2, lay[2] >> 2, lay[3]
+    head = f'struct dm_payload_t {{ uint w[{max(pay, 1)}]; }};\n'
+    direct_pay = None
+    if kind == 'ms' and i['task']:
+        direct_pay = _try_direct_payload(msl[:m.start()], msl[m.end():], mem, words, out, inp, pay)
+    if direct_pay is not None:
+        pre_src, body_rest, words = direct_pay
+        mrd = (f'{head}'
+               f'static inline __attribute__((always_inline)) uint dm_mrd(threadgroup spvUnsafeArray<uint, {words}>& m, const object_data dm_payload_t& p, uint tg, uint idx)\n{{\n'
+               f'    if (idx >= {out}u) return m[idx - {out}u];\n'
+               f'    if (idx == {wg}u || idx == {inp}u) return tg;\n'
+               f'    return idx >= {inp}u && idx < {inp + pay}u ? p.w[idx - {inp}u] : 0u;\n}}\n')
+        src = (pre_src + mrd +
+               f'static inline __attribute__((always_inline)) void dm_stage_body({", ".join(plain + [f"threadgroup spvUnsafeArray<uint, {words}>& {mem}", "const object_data dm_payload_t& dm_payload", "uint dm_tg"])})\n{{\n' +
+               (f'    {local}\n' if local else '') + body_rest)
+        head = ''   # dm_payload_t already emitted before dm_mrd
+        out_w, prim_b = 0, prim - out * 4
+    else:
+        # The kernel's body, called with the stage memory the wrapper owns: its early returns (a thread with nothing to write) come back to the wrapper's copy of the outputs. Its thread variables
+        # stay in it: one call a thread, as the kernel ran
+        src = (msl[:m.start()] + f'static inline __attribute__((always_inline)) void dm_stage_body({", ".join(plain + [f"threadgroup spvUnsafeArray<uint, {words}>& {mem}"])})\n{{\n' +
+               (f'    {local}\n' if local else '') + msl[m.end():])
+        out_w, prim_b = out, prim
     # A mesh shader's stage array of SPILL_MIN bytes or more leaves threadgroup memory: 5-16 KB a 32-thread group limited how many groups an Apple GPU held at once (about 0.09 ms a KB per
     # 16k groups on an M3 Pro), and the body ran 20-46 % faster with the array in a per-group device slice (Ocarina of Time's foliage meshes)
     spill = kind == 'ms' and i['threads'] == 32 and SPILL_MIN <= words * 4 <= abi.MESH_SCRATCH_STRIDE
     if spill:
         i['spill'] = 1   # the build writes the reflection's mesh_spill from it: the host binds the scratch buffer at abi.MESH_SCRATCH_SLOT
         src = _device(src)
-    call = f'dm_stage_body({", ".join(names + [mem])});'
     # The thread's and the threadgroup's numbers: the kernel's parameters where it has them (an attribute may appear once in a function), else parameters of the wrapper's own
     own = {t[3]: t[2] + ('.x' if t[1] == 'uint3' else '') for t in map(_THREAD.match, params) if t}
     lid, tg = own.get('thread_position_in_threadgroup', 'dm_lid'), own.get('threadgroup_position_in_grid', 'dm_tg')
     extra = [f'uint {v} [[{a}]]' for a, v in (('thread_position_in_threadgroup', 'dm_lid'), ('threadgroup_position_in_grid', 'dm_tg')) if a not in own]
-    lay, _ = memory(i)
-    thr, pay = i['threads'], i['payload'] + 3 >> 2
-    wg, inp, out, prim = lay[0] >> 2, lay[1] >> 2, lay[2] >> 2, lay[3]
+    call = f'dm_stage_body({", ".join(names + [mem] + (["dm_payload", tg] if direct_pay is not None else []))});'
     bar = 'mem_flags::mem_device | mem_flags::mem_threadgroup' if spill else 'mem_flags::mem_threadgroup'   # the device slice is ordered by the same barriers
     if spill:
         # The slice (dmsh_abi.h DMSH_MESH_SCRATCH_*): lane 0 takes a ticket and claims the slice at ticket & mask when its flag is free or names a submission that is over, compare-and-swap to
@@ -245,7 +349,6 @@ def to_stage(msl, i, reads=None):
                  f'    for (uint i = {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n'
                  f'    threadgroup_barrier({bar});\n')
         release = ''
-    head = f'struct dm_payload_t {{ uint w[{max(pay, 1)}]; }};\n'
     sig = ', '.join(params + extra)
     draw = f'constant uint* dm_draw [[buffer({abi.MESH_DRAW_SLOT})]]'   # the draw's {count, first}, which the host binds (nvn_geometry.inc mtk_encode)
     scr = f', device uchar* dm_scr [[buffer({abi.MESH_SCRATCH_SLOT})]]' if spill else ''   # the scratch buffer the host binds when the reflection says mesh_spill
@@ -264,7 +367,7 @@ def to_stage(msl, i, reads=None):
     v_blocks = max(max(max_v, 1) + BLOCK - 1, 0) // BLOCK
     nsys = i.get('primitive_system', 0)   # a primitive block's system values come first
     v_stride, p_stride = max(len(vertex), 1) * BLOCK, max(per_primitive(i), 1) * BLOCK   # words of a vertex or primitive attribute block
-    p_out = out + v_blocks * len(vertex) * BLOCK   # per-primitive blocks follow all vertex blocks
+    p_out = out_w + v_blocks * len(vertex) * BLOCK   # per-primitive blocks follow all vertex blocks
     word = lambda comps: [f'{mem}[b + {comps[k] * BLOCK}u]' if comps[k] is not None else None for k in range(4)]
     vm, pm = _members(vertex), {n: [c + nsys if c is not None else None for c in v] for n, v in _members(primitive).items()}
     pb = primitive_builtins(i)
@@ -286,7 +389,7 @@ def to_stage(msl, i, reads=None):
              ('struct dm_prim_t {\n' + ''.join(f'    uint {name} [[{attr}]];\n' for name, attr, _ in pb) + ''.join(f'    {_type(w)} p{n} [[user(locn{n})]];\n' for n, w in pw.items()) + '};\n'
               if pm or pb else '') +
              f'using dm_mesh_t = metal::mesh<dm_vertex_t, {"dm_prim_t" if pm or pb else "void"}, {max_v}, {max_p}, metal::topology::{TOPOLOGY[verts]}>;\n')
-    v_block = lambda v: f'{out}u + ({v} / {BLOCK}u) * {v_stride}u + {v} % {BLOCK}u'
+    v_block = lambda v: f'{out_w}u + ({v} / {BLOCK}u) * {v_stride}u + {v} % {BLOCK}u'
     p_block = lambda p: f'{p_out}u + ({p} / {BLOCK}u) * {p_stride}u + {p} % {BLOCK}u'
     sets = ''.join(f'        v.point_size = as_type<float>({word(c)[0]});\n' if n == 'psiz' else
                    f'        v.position = {_value(4, word(c))};\n' if n is None else
@@ -296,20 +399,29 @@ def to_stage(msl, i, reads=None):
     if None not in vm: raise ValueError('ms: its SPH enables no position component')
 
     def entry(name, gl):
-        # With a task the payload is the input, its word 0 the workgroup's number among the task's launches, as the hardware leaves it (+0 is not a word the task writes: it starts at +4)
-        fill = (f'    for (uint i = {lid}; i < {pay}u; i += {thr}u) {mem}[{inp}u + i] = dm_payload.w[i];\n'
-                f'    threadgroup_barrier({bar});\n'
-                f'    if ({lid} == 0u) {{ {mem}[{wg}] = {tg}; {mem}[{inp}] = {tg}; }}\n') if i['task'] else f'    if ({lid} == 0u) {mem}[{wg}] = dm_block.first + {tg};\n'
+        # With a task the payload is the input, its word 0 the workgroup's number among the task's launches, as the hardware leaves it (+0 is not a word the task writes: it starts at +4).
+        # With direct_pay, dm_mrd reads dm_payload and tg directly without copying payload into stage_mem or taking an extra pre-body barrier.
+        if direct_pay is not None:
+            fill = ''
+            pre_bar = ''
+        elif i['task']:
+            fill = (f'    for (uint i = {lid}; i < {pay}u; i += {thr}u) {mem}[{inp}u + i] = dm_payload.w[i];\n'
+                    f'    threadgroup_barrier({bar});\n'
+                    f'    if ({lid} == 0u) {{ {mem}[{wg}] = {tg}; {mem}[{inp}] = {tg}; }}\n')
+            pre_bar = f'    threadgroup_barrier({bar});\n'
+        else:
+            fill = f'    if ({lid} == 0u) {mem}[{wg}] = dm_block.first + {tg};\n'
+            pre_bar = f'    threadgroup_barrier({bar});\n'
         return (f'[[mesh]] void {name}({sig}, dm_mesh_t dm_out' + (', const object_data dm_payload_t& dm_payload [[payload]]' if i['task'] else ', const object_data dm_block_t& dm_block [[payload]]') +
                 scr + f')\n{{\n{start}{fill}'
-                f'    threadgroup_barrier({bar});\n    {call}\n    threadgroup_barrier({bar});\n'
-                f'    uint np = min({mem}[{prim >> 2}] >> 24, {max_p}u);\n'
+                f'{pre_bar}    {call}\n    threadgroup_barrier({bar});\n'
+                f'    uint np = min({mem}[{prim_b >> 2}] >> 24, {max_p}u);\n'
                 f'    if ({lid} == 0u) dm_out.set_primitive_count(np);\n'
                 f'    for (uint n = {lid}; n < {max_v}u; n += {thr}u)\n    {{\n        uint b = {v_block("n")};\n        dm_vertex_t v;\n{sets}' +
                 ('        v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
                 '        dm_out.set_vertex(n, v);\n    }\n' +
                 (f'    for (uint n = {lid}; n < np; n += {thr}u)\n    {{\n        uint b = {p_block("n")};\n        dm_prim_t p;\n{psets}        dm_out.set_primitive(n, p);\n    }}\n' if pm or pb else '') +
-                f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n' + release + '}\n')
+                f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim_b + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n' + release + '}\n')
     if i['task']: return src + '\n' + head + entry('main0', True) + '\n' + entry('main0_z', False)
     # The object function of a mesh shader with no task: one thread a block of METAL_MAX_GRID workgroups
     head += 'struct dm_block_t { uint first; };\n'

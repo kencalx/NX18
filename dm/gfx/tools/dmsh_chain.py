@@ -20,9 +20,11 @@ FILES += ['tools/dmsh_pcomp.py']   # pass-as-compute kernels (<vertex>_<pixel>_p
 # This target-specific lowering lives in the vendored translator. Include its
 # sources as well as the rebuilt translator's fingerprint; no old shader cache can bypass it.
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
-    'Instructions/InstEmitSurface.cs', 'IntermediateRepresentation/TextureFlags.cs',
-    'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs',
-    'Translation/Transforms/GeometryToCompute.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs', 'CodeGen/Spirv/Instructions.cs',
+    'Instructions/AttributeMap.cs', 'Instructions/InstEmitBitfield.cs', 'Instructions/InstEmitConversion.cs', 'Instructions/InstEmitSurface.cs',
+    'IntermediateRepresentation/TextureFlags.cs',
+    'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs', 'Translation/HelperFunctionManager.cs',
+    'Translation/Transforms/GeometryToCompute.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs',
+    'CodeGen/Spirv/Declarations.cs', 'CodeGen/Spirv/Instructions.cs',
     'StructuredIr/ShaderProperties.cs', 'Translation/Optimizations/BindlessElimination.cs', 'Translation/Optimizations/Optimizer.cs',
     'Translation/Optimizations/GlobalToStorage.cs', 'CodeGen/Spirv/SpirvGenerator.cs')]
 FILES += ['../mac/min_os.mk']   # MAC_MIN below

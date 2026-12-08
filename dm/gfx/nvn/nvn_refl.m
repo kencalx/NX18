@@ -69,7 +69,7 @@ static int tail_make(nvn_refl *r, int cap, const nvn_rbind *b, int nb, int own_f
     return 1;
 }
 void nvn_refl_init(nvn_refl *r) { memset(r, 0, sizeof *r); tables_none(r); }
-void nvn_refl_free(nvn_refl *r) { tail_drop(r); free(r->c1); free(r->gptr); nvn_refl_init(r); }
+void nvn_refl_free(nvn_refl *r) { tail_drop(r); free(r->c1); free(r->gptr); free(r->pos_vid); nvn_refl_init(r); }
 static int reserve(nvn_refl *r, int cap, int own_fc, int own_uv) {
     if (!r->fc) r->fc = &nvn_refl_fc_none;   // a zeroed struct
     if (!r->uv) r->uv = &nvn_refl_uv_none;
@@ -88,7 +88,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
     // Converted into whole-size arrays on the stack, then moved into a tail block of the real size (refl_done)
     nvn_rbind bt[NVN_REFL_MAXB]; nvn_refl_fc fct = nvn_refl_fc_none, *F = &fct; nvn_refl_uv uvt = nvn_refl_uv_none, *U = &uvt;
     memset(bt, 0, sizeof bt); o->b = bt;
-    #define FAIL(...) do { free(o->c1); free(o->gptr); nvn_refl_init(o); snprintf(err, errlen, __VA_ARGS__); return 1; } while (0)
+    #define FAIL(...) do { free(o->c1); free(o->gptr); free(o->pos_vid); nvn_refl_init(o); snprintf(err, errlen, __VA_ARGS__); return 1; } while (0)
     if (![j[@"route"] isEqual:@"B"]) FAIL("not a B reflection (route ≠ B; route A / PC-chain reflection is retired)");
     {   // Translated original Switch shaders: kind and NVN slot number are already parsed from the MSL member names by dmsh_build.py
         NSArray *bs = j[@"bindings"];
@@ -168,7 +168,8 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 for (id e in sources) {
                     if (![e isKindOfClass:[NSArray class]] || [e count] != 2 || ![e[0] isKindOfClass:[NSNumber class]] || ![e[1] isKindOfClass:[NSNumber class]]) FAIL("B binding %s: a raw pointer source is not [slot, byte]", nm.UTF8String);
                     int sreg = [e[0] intValue], soff = [e[1] intValue];
-                    if (sreg < 0 || sreg >= 16 || soff < 0 || soff > 0xfff8) FAIL("B binding %s: raw pointer slot %d byte %d out of range", nm.UTF8String, sreg, soff);
+                    int is_ubo = (sreg & 0x80) != 0, raw_reg = sreg & 0x7f;
+                    if (sreg < 0 || sreg > 0xff || raw_reg >= 16 || soff < 0 || (soff > 0xfff8 && !(is_ubo && soff == 0xffff))) FAIL("B binding %s: raw pointer slot %d byte %d out of range", nm.UTF8String, sreg, soff);
                     gp[ng].reg = (uint8_t)sreg; gp[ng].off = (uint16_t)soff; ng++;
                 }
                 if (ng) { if (!(o->gptr = malloc((size_t)ng * sizeof *o->gptr))) FAIL("raw pointer sources: allocation failed"); memcpy(o->gptr, gp, (size_t)ng * sizeof *o->gptr); o->ngptr = (uint8_t)ng; }
@@ -236,9 +237,40 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         NSDictionary *ra = j[@"raster"];
         o->pos_attr = -1; o->may_discard = 1; o->writes_smask = 1;
         if ([ra isKindOfClass:[NSDictionary class]]) {
-            if (ra[@"pos_attr"]) { int pa = [ra[@"pos_attr"] intValue]; o->pos_attr = (int8_t)(pa >= 0 && pa < 16 ? pa : -1); o->pos_w1 = [ra[@"pos_w"] isEqual:@"one"]; }
+            if (ra[@"pos_attr"]) {
+                int pa = [ra[@"pos_attr"] intValue];
+                o->pos_attr = (int8_t)(pa >= 0 && pa < 16 ? pa : -1);
+                o->pos_w1 = [ra[@"pos_w"] isEqual:@"one"];
+                if (o->pos_attr >= 0) {
+                    o->pos_kind = 1;
+                    o->pos_scale[0] = o->pos_scale[1] = o->pos_scale[2] = 1.0f;
+                    NSArray *ps = ra[@"pos_scale"], *pb = ra[@"pos_bias"], *zu = ra[@"pos_z_ubo"];
+                    if ([ps isKindOfClass:[NSArray class]] && ps.count == 3) for (int k = 0; k < 3; k++) o->pos_scale[k] = [ps[k] floatValue];
+                    if ([pb isKindOfClass:[NSArray class]] && pb.count == 3) for (int k = 0; k < 3; k++) o->pos_bias[k] = [pb[k] floatValue];
+                    NSString *pz = ra[@"pos_z"];
+                    if ([pz isEqual:@"const"]) o->pos_z_kind = 1;
+                    else if ([pz isEqual:@"ubo"] && [zu isKindOfClass:[NSArray class]] && zu.count == 3) {
+                        int s = [zu[0] intValue], v = [zu[1] intValue], c = [zu[2] intValue];
+                        if (s >= 0 && s < 16 && v >= 0 && v < 256 && c >= 0 && c < 4) { o->pos_z_kind = 2; o->pos_z_ubo[0] = (uint8_t)s; o->pos_z_ubo[1] = (uint8_t)v; o->pos_z_ubo[2] = (uint8_t)c; }
+                        else { o->pos_attr = -1; o->pos_kind = 0; }
+                    }
+                }
+            }
+            NSArray *pv = ra[@"pos_vid"];
+            if (o->pos_kind == 0 && [pv isKindOfClass:[NSArray class]] && pv.count == 6) {
+                float (*tbl)[4] = malloc(6 * sizeof *tbl);
+                if (!tbl) FAIL("pos_vid: allocation failed");
+                int ok = 1;
+                for (int k = 0; k < 6 && ok; k++) {
+                    NSArray *pt = pv[k];
+                    if (![pt isKindOfClass:[NSArray class]] || pt.count != 4) { ok = 0; break; }
+                    for (int c = 0; c < 4; c++) tbl[k][c] = [pt[c] floatValue];
+                }
+                if (ok) { o->pos_vid = tbl; o->pos_kind = 2; } else free(tbl);
+            }
             if (ra[@"discard"]) o->may_discard = [ra[@"discard"] intValue] != 0;
             if (ra[@"sample_mask"]) o->writes_smask = [ra[@"sample_mask"] intValue] != 0;
+            if (ra[@"scmp_implicit"]) o->scmp_implicit = [ra[@"scmp_implicit"] intValue] != 0;
             o->reads_prim_id = [ra[@"primitive_id"] intValue] != 0;
             o->pos_far = [ra[@"far"] intValue] != 0;
             for (NSNumber *c in ra[@"colors"]) if (c.intValue >= 0 && c.intValue < 8) o->color_mask |= (uint8_t)(1u << c.intValue);

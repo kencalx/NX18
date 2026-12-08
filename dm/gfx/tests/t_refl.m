@@ -27,13 +27,14 @@ static NSDictionary *load(const char *key) {
 static int same_refl(const nvn_refl *a, const nvn_refl *b, char *why, size_t wl) {
     // Byte copies, padding included: nvn_refl_from_json zeroes the whole struct (nvn_refl_free → nvn_refl_init's memset) before it sets a field, so the bytes compared are the fields
     // and zeros, and comparing the whole representation covers a field added later without a line here
-    nvn_refl x, y; memcpy(&x, a, sizeof x); memcpy(&y, b, sizeof y); x.b = y.b = NULL; x.fc = y.fc = NULL; x.uv = y.uv = NULL; x.tail = y.tail = NULL; x.cap = y.cap = 0; x.c1 = y.c1 = NULL; x.gptr = y.gptr = NULL;
+    nvn_refl x, y; memcpy(&x, a, sizeof x); memcpy(&y, b, sizeof y); x.b = y.b = NULL; x.fc = y.fc = NULL; x.uv = y.uv = NULL; x.tail = y.tail = NULL; x.cap = y.cap = 0; x.c1 = y.c1 = NULL; x.gptr = y.gptr = NULL; x.pos_vid = y.pos_vid = NULL;
     if (memcmp(&x, &y, sizeof x)) { snprintf(why, wl, "scalar fields differ"); return 0; }   // NOLINT(bugprone-suspicious-memory-comparison): padding zeroed by nvn_refl_from_json, copied by memcpy (above)
     if (a->nb && memcmp(a->b, b->b, (size_t)a->nb * sizeof *a->b)) { snprintf(why, wl, "bindings differ"); return 0; }
     if (memcmp(a->fc, b->fc, sizeof *a->fc)) { snprintf(why, wl, "fragment readable-tile tables differ"); return 0; }
     if (memcmp(a->uv, b->uv, sizeof *a->uv)) { snprintf(why, wl, "vertex readable-tile tables differ"); return 0; }
     if (a->c1_len && memcmp(a->c1, b->c1, a->c1_len)) { snprintf(why, wl, "c1 differs"); return 0; }
     if (a->ngptr && memcmp(a->gptr, b->gptr, (size_t)a->ngptr * sizeof *a->gptr)) { snprintf(why, wl, "raw pointer sources differ"); return 0; }
+    if ((a->pos_vid != NULL) != (b->pos_vid != NULL) || (a->pos_vid && memcmp(a->pos_vid, b->pos_vid, 6 * sizeof *a->pos_vid))) { snprintf(why, wl, "pos_vid differs"); return 0; }
     return 1;
 }
 static const long FIXED_BLOCK = (long)(sizeof(nvn_refl_fc) + sizeof(nvn_refl_uv) + NVN_REFL_MAXB * sizeof(nvn_rbind));   // what DM_NVN_REFL_FIXED=1 gives every shader

@@ -81,6 +81,17 @@ class Rewrite(unittest.TestCase):
         self.assertNotIn('early_fragment_tests', shader(True))   # a discard keeps its late test (the mark's store then costs the early one, which the constant gives back)
         self.assertNotIn('dm_pool_mark', shader(False, pool=False))   # negative control: no pool read, no mark, no constant
 
+    def test_dedup_repeated_pool_marks(self):
+        dup_read = ('uint _10 = uint(in.p.x) & 3u;\n'
+                    '    float4 c = spvDescriptorSet0.fp_t2d_cb0_40000000[_10].sample(s, in.uv)'
+                    ' + spvDescriptorSet0.fp_t2d_cb0_40000000[_10].sample(s, in.uv + 0.1)'
+                    ' + spvDescriptorSet0.fp_t2d_cb0_40000000[_10].sample(s, in.uv + 0.2)')
+        src = SRC.replace('float4 c = READ;', dup_read + ';').replace('DISCARD', '')
+        out = dmsh_reflect.pool_arrays(src)
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        self.assertEqual(out.count('dm_pm_0 == 0xffffffffu'), 3)
+        self.assertIn('[[early_fragment_tests]] fragment main0_out main0(', out)
+
 
 RUNNER = r'''#import <Metal/Metal.h>
 #include "t_mtl4.h"

@@ -142,9 +142,28 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand size = context.BitfieldExtractU32(srcB, Const(8), Const(8));
 
-            Operand res = isSigned
-                ? context.BitfieldExtractS32(srcA, position, size)
-                : context.BitfieldExtractU32(srcA, position, size);
+            // nxnative: MSL extract_bits is UB when position >= 32 or position + size > 32; match NVIDIA clamping & sign-extension
+            Operand inRange = context.ICompareLessUnsigned(position, Const(32));
+            Operand safePos = context.ConditionalSelect(inRange, position, Const(0));
+            Operand maxSize = context.ISubtract(Const(32), safePos);
+            Operand safeSize = context.ConditionalSelect(inRange, context.IMinimumU32(size, maxSize), Const(0));
+
+            Operand extracted = isSigned
+                ? context.BitfieldExtractS32(srcA, safePos, safeSize)
+                : context.BitfieldExtractU32(srcA, safePos, safeSize);
+
+            Operand res;
+
+            if (isSigned)
+            {
+                Operand nonZeroSize = context.ICompareNotEqual(size, Const(0));
+                Operand signFill = context.ConditionalSelect(nonZeroSize, context.ShiftRightS32(srcA, Const(31)), Const(0));
+                res = context.ConditionalSelect(inRange, extracted, signFill);
+            }
+            else
+            {
+                res = context.ConditionalSelect(inRange, extracted, Const(0));
+            }
 
             context.Copy(GetDest(rd), res);
 
@@ -157,7 +176,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand size = context.BitfieldExtractU32(srcB, Const(8), Const(8));
 
-            Operand res = context.BitfieldInsert(srcC, srcA, position, size);
+            // nxnative: MSL insert_bits is UB when position >= 32 or position + size > 32; match NVIDIA (OOB -> base)
+            Operand inRange = context.ICompareLessUnsigned(position, Const(32));
+            Operand safePos = context.ConditionalSelect(inRange, position, Const(0));
+            Operand maxSize = context.ISubtract(Const(32), safePos);
+            Operand safeSize = context.ConditionalSelect(inRange, context.IMinimumU32(size, maxSize), Const(0));
+
+            Operand inserted = context.BitfieldInsert(srcC, srcA, safePos, safeSize);
+            Operand res = context.ConditionalSelect(inRange, inserted, srcC);
 
             context.Copy(GetDest(rd), res);
         }

@@ -84,9 +84,11 @@ typedef struct {
     uint8_t htab;            // Has TEXH / SAMPH bindings (tables of a uniform buffer's handles, nvn_mtl.m htab_gpu; it also sets bindless): likewise
     uint8_t drv_read[3];     // B: reads driver segments c0 / c2 at runtime (indices 0, 2; gathered statically from the MSL at packaging time, tools/dmsh_reflect.py drv_reads)
     uint16_t c1_len;         // Length of the c1 constant segment (B; 0 / 256 / 512 / 768 across the whole library)
-    // For the fully-covering-first-draw proof (dmsh_reflect.py raster_facts; missing field = not provable): vertex - position xyz taken as-is from attribute pos_attr (-1 = no), w is the constant 1 (pos_w1) or taken from the same attribute's .w;
-    // fragment - may discard, writes sample_mask, bitmap of the color numbers written
-    int8_t pos_attr; uint8_t pos_w1, may_discard, writes_smask, color_mask, color_known;   // color_known: the color list was recorded at packaging (color_mask can be trusted)
+    // For the fully-covering-first-draw proof (dmsh_reflect.py raster_facts; missing field = not provable): vertex - position xyz from attribute pos_attr (-1 = no) with optional affine scale/bias and z source (pos_kind 1, or legacy pos_attr>=0 with pos_kind 0), or deterministic [[vertex_id]] table pos_vid[6][4] (pos_kind 2);
+    // fragment - may discard, writes sample_mask, implicit-LOD sample_compare (scmp_implicit), bitmap of the color numbers written
+    int8_t pos_attr; uint8_t pos_w1, pos_kind, pos_z_kind, pos_z_ubo[3], scmp_implicit, may_discard, writes_smask, color_mask, color_known;   // color_known: the color list was recorded at packaging (color_mask can be trusted)
+    float pos_scale[3], pos_bias[3];
+    float (*pos_vid)[4];     // pos_kind == 2: 6x4 clip-space vertices for [[vertex_id]] 0..5, malloc'd by nvn_refl_from_json (NULL otherwise)
     uint8_t fcols, ucols, scols, fcols_known;   // fragment: bitmaps of the colour outputs main0 declares float, unsigned and signed (dmsh_reflect.py raster_facts float_colors, uint_colors, sint_colors); a target of another class takes the typed-output entry point (nvn_mtl.m pso_cls)
     uint8_t reads_prim_id;   // fragment: reads the primitive ID, so its pipelines are built whole (nvn_mtl.m pso_build_ex)
     uint8_t pos_far;         // vertex: gl_Position z = w (dmsh_reflect.py far_plane): drawn with a depth bias past the far value and depth clamping (nvn_mtl.m draw)

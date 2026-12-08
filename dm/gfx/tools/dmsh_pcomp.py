@@ -114,11 +114,24 @@ def _receiver(s, end):
     return i
 
 
-def gradient_samples(src):
-    """every X.sample(args) as dm_qs(X, args); refuses derivatives and the sampling calls a kernel cannot take as they are"""
-    if re.search(r'\b(dfdx|dfdy|fwidth|discard_fragment|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\(', src):
+def gradient_samples(src, allow_discard=False, allow_scmp_lvl0=False):
+    """every X.sample(args) as dm_qs(X, args); refuses derivatives and the sampling calls a kernel cannot take as they are.
+    When allow_discard is True, leaves discard_fragment() for compose() to lower via dm_killed.
+    When allow_scmp_lvl0 is True, rewrites implicit-LOD .sample_compare(args) to .sample_compare(args, level(0))."""
+    ban = r'\b(dfdx|dfdy|fwidth|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\(' if allow_discard else r'\b(dfdx|dfdy|fwidth|discard_fragment|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\('
+    if re.search(ban, src):
         raise ValueError('pc: the pixel shader takes derivatives, discards or uses SIMD-group functions')
-    if re.search(r'\.sample_compare\s*\((?![^;]*\blevel\()', src): raise ValueError('pc: an implicit-LOD depth compare')
+    if not allow_scmp_lvl0 and re.search(r'\.sample_compare\s*\((?![^;]*\blevel\()', src):
+        raise ValueError('pc: an implicit-LOD depth compare')
+    if allow_scmp_lvl0 and '.sample_compare' in src:
+        sc_out, sc_pos = [], 0
+        for m in re.finditer(r'\.sample_compare\s*\(', src):
+            if m.start() < sc_pos: continue
+            end = _close(src, m.end(), '(', ')')
+            args = src[m.end():end - 1]
+            if 'level(' in args: continue
+            sc_out.append(src[sc_pos:end - 1]); sc_out.append(', level(0))'); sc_pos = end
+        src = ''.join(sc_out) + src[sc_pos:]
     out, pos = [], 0
     for m in re.finditer(r'\.sample\s*\(', src):
         if m.start() < pos: continue
@@ -167,9 +180,13 @@ def _fconsts(src):
 
 
 def compose(vs_src, fs_src):
-    # The vertex side: the pulling entry main0 as a function of its resources and the draw's numbers
+    # The vertex side: the pulling entry main0 as a function of its resources and the draw's numbers (or main0 directly for attribute-less [[vertex_id]] VSs)
     pulled, info = dmsh_pull.variant(vs_src)
-    if pulled is None or not isinstance(info, dict): raise ValueError(f'pc: no pulling entry: {info}')
+    if pulled is None or not isinstance(info, dict):
+        if info == 'no stage input' and '[[stage_in]]' not in vs_src and not re.search(r'\nstruct main0_in\n\{', vs_src):
+            pulled = dmsh_pull._drop_entries(vs_src, ('main0',))
+        else:
+            raise ValueError(f'pc: no pulling entry: {info}')
     if re.search(r'\[\[(clip_distance|render_target_array_index|viewport_array_index)\]\]', pulled): raise ValueError('pc: the vertex shader writes clip distances or a layer')
     vouts = _struct(pulled, 'main0_out')
     pos = [n for t, n, a, at in vouts if 'position' in at]
@@ -207,7 +224,26 @@ def compose(vs_src, fs_src):
     if not b: raise ValueError('pc: no body')
     bparams = dmsh_side_params(fsb[fsb.index('(', b[0]) + 1:b[1] - 1])
     fsb = _drop_fragment_entries(fsb)
-    fsb = gradient_samples(fsb)
+    has_discard = 'discard_fragment' in fsb
+    if has_discard:
+        # Only permit discard_fragment() when every site lies inside dm_body_main0 and the shader performs no side-effect writes (SSBO/image/atomic).
+        bm = dmsh_side.body(fsb)
+        if not bm: raise ValueError('pc: no body')
+        body_open = fsb.index('{', bm[1])
+        body_end = _close(fsb, body_open + 1, '{', '}')
+        if 'discard_fragment' in fsb[:body_open] or 'discard_fragment' in fsb[body_end:]:
+            raise ValueError('pc: discard_fragment outside dm_body_main0')
+        own = re.sub(r'^ +device T& operator \[\] \(size_t pos\) device\n *\{\n *return elements\[pos\];\n *\}', '', fsb, flags=re.M)
+        if re.search(r'\.write\(|\batomic_\w+_explicit\b|\.atomic_\w+\(|^\s*device\s', own, re.M):
+            raise ValueError('pc: discard_fragment with memory writes')
+        # Add `thread bool& dm_killed` parameter to dm_body_main0 and rewrite `discard_fragment();` -> `dm_killed = true;`
+        # (keeping the lane alive so sibling quad lanes compute exact dm_ddx/dm_ddy gradients).
+        sig_end = bm[1] - 1
+        sep = ', ' if bparams else ''
+        inner = re.sub(r'\bdiscard_fragment\s*\(\s*\)\s*;', 'dm_killed = true;', fsb[body_open:body_end])
+        fsb = fsb[:sig_end] + f'{sep}thread bool& dm_killed' + fsb[sig_end:body_open] + inner + fsb[body_end:]
+    scmp_lvl0 = bool(re.search(r'\.sample_compare\s*\((?![^;]*\blevel\()', fsb))
+    fsb = gradient_samples(fsb, allow_discard=has_discard, allow_scmp_lvl0=True)
     bargs = []
     for p in bparams:
         a = re.fullmatch(r'(.+?)\s*(\w+)', p)
@@ -219,6 +255,7 @@ def compose(vs_src, fs_src):
         elif name == 'gl_FragCoord': bargs.append('dm_fc')
         elif name == 'gl_FrontFacing': bargs.append('dm_front')
         else: raise ValueError('pc: body parameter ' + p)
+    if has_discard: bargs.append('dm_killed')
 
     # Function constants: one declaration per index across both sides (the host sets each once)
     fc_v, fc_f = _fconsts(pulled), _fconsts(fsb)
@@ -251,6 +288,7 @@ def compose(vs_src, fs_src):
     writes = '\n'.join(f'        dm_put(dm_t{c}, dm_s{c}, dm_d.bl[{c}], dm_d.bc, dm_r.{n}, dm_px);' for t, n, a, at in fouts for c in (_colour_slot(at[0]),))
     tex = ''.join(f', texture2d<float, access::write> dm_t{i} [[texture({i})]], texture2d<float, access::read> dm_s{i} [[texture({8 + i})]]' for i in range(ncol))
     vcall = ', '.join(vargs)
+    vlist = (', '.join(vres) + ', ') if vres else ''
     out = ['#include <metal_stdlib>', '#include <simd/simd.h>', '#include <metal_atomic>', 'using namespace metal;',
            *[line for _, (_, line) in sorted(hoist.items(), key=lambda kv: kv[1][0])],
            HELPERS,
@@ -259,7 +297,7 @@ def compose(vs_src, fs_src):
            # zf: the depth test's compare function + 1 (Metal's numbering; 0 none), zq: the depth format's unorm bits to round the pixel's depth to (0: float); bc: the blend constant; bl: each target's blending and write mask (dm_put);
            # base: the dispatch's first pixel; vtx: first vertex, base vertex, base instance, index type (0 none, 1-3: 8, 16, 32 bits) and buffer; count: 3, 4 (strip) or 6; vis: the occlusion query slot the covered pixels are added to (null: none); face: cull mode (0 none, 1 front, 2 back) and front winding (0 clockwise, 1 counter-clockwise)
            BLEND, 'struct dm_pc_draw { float4 vp; float2 dr; uint4 rect; uint2 base; uint first; int base_vertex; uint base_instance; uint itype; device const uchar* ib; uint cull; uint ccw; uint count; uint strip; device atomic_uint* vis; uint zf; uint zq; float4 bc; dm_pc_blend bl[8]; };',
-           f'''kernel void {ENTRY}({', '.join(vres)}, constant dm_f::spvDescriptorSetBuffer0& dm_fset [[buffer({FS_SLOT})]], constant dm_f::dm_blend_state& dm_fblend [[buffer({BLEND_SLOT})]],
+           f'''kernel void {ENTRY}({vlist}constant dm_f::spvDescriptorSetBuffer0& dm_fset [[buffer({FS_SLOT})]], constant dm_f::dm_blend_state& dm_fblend [[buffer({BLEND_SLOT})]],
     constant dm_pc_draw& dm_d [[buffer({DRAW_SLOT})]]{tex}, depth2d<float, access::read> dm_dz [[texture(16)]], uint dm_l [[thread_index_in_threadgroup]], uint2 dm_tg [[threadgroup_position_in_grid]])
 {{
     uint dm_q = dm_l >> 2, dm_i = dm_l & 3u;
@@ -304,9 +342,10 @@ def compose(vs_src, fs_src):
     float4 dm_fc = float4(dm_p, dm_d.dr.x + dm_z * (dm_d.dr.y - dm_d.dr.x), dm_sw);
 {'    dm_f::main0_in dm_in;' if fins is not None else ''}
 {chr(10).join(interp)}
+{'    bool dm_killed = false;' if has_discard else ''}
     dm_f::main0_out dm_r = dm_f::dm_body_main0({', '.join(bargs)});
-    bool dm_pass = dm_cov;
-    if (dm_d.zf && dm_cov) {{   // the depth test (no write): the pixel's depth, rounded as the target stores it, against the stored one
+    bool dm_pass = {'dm_cov && !dm_killed' if has_discard else 'dm_cov'};
+    if (dm_d.zf && dm_pass) {{   // the depth test (no write): the pixel's depth, rounded as the target stores it, against the stored one
         float zf = saturate(dm_fc.z), zs = dm_dz.read(dm_px);
         if (dm_d.zq) {{ float q = float((1u << dm_d.zq) - 1u); zf = rint(zf * q) / q; }}
         switch (dm_d.zf - 1u) {{ case 0u: dm_pass = false; break; case 1u: dm_pass = zf < zs; break; case 2u: dm_pass = zf == zs; break; case 3u: dm_pass = zf <= zs; break;
@@ -317,7 +356,9 @@ def compose(vs_src, fs_src):
     }}
     if (dm_d.vis) {{ uint n = simd_sum(dm_pass ? 1u : 0u); if (simd_is_first() && n) atomic_fetch_add_explicit(dm_d.vis, n, memory_order_relaxed); }}   // samples passed, as the pass's counting mode would count them
 }}''']
-    return '\n'.join(out) + '\n', {'colors': ncol, 'entry': ENTRY, 'fconsts': sorted(i for i, _ in hoist.values())}
+    meta = {'colors': ncol, 'entry': ENTRY, 'fconsts': sorted(i for i, _ in hoist.values())}
+    if scmp_lvl0: meta['scmp_lvl0'] = True
+    return '\n'.join(out) + '\n', meta
 
 
 def dmsh_side_params(s):

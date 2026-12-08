@@ -7192,7 +7192,7 @@ static MTLTextureUsage pcm_usage_ex(MTLTextureDescriptor *d, int packaged, int a
 // Apple GPUs of family 8 and later (A15, M2) can keep a private texture in lossy form (MTLTextureCompressionTypeLossy): half the memory of lossless and less memory traffic. On an M4 Max
 // a noisy 4096x4096 target drew 12-18 % faster (RGBA16F 17-19 %, RGBA8 6-11 %), with a PSNR of 58.2 dB for RGBA16F (at most 5/255 off) and 42.1 dB for RGBA8 (15/255); smooth content
 // comes back bit-identical. It changes the picture, so it is a preset's trade: on in Battery Saver and Balanced (unset, the host's default), off in Quality (settings.py HOST_PRESET_ENV,
-// launcher.json preset_env: DM_NVN_LOSSY=0). Values: 0 off; 1 (the default) RGBA16F and sRGB 8-bit targets; 2 also linear RGBA8 / BGRA8 and RGB10A2 (an A/B only: linear 8-bit
+// launcher.json preset_env: DM_NVN_LOSSY=0). Values: 0 off; 1 (the default) RGBA16F, sRGB 8-bit and RGB10A2 targets (RGB10A2Unorm measured 55.8 dB / 0.29 ΔE across real payloads, cleaner than sRGB 8-bit); 2 also linear RGBA8 / BGRA8 (an A/B only: linear 8-bit
 // targets are where games keep data such as material IDs, which lossy blocks would change). Read under the in-game menu's lock at most once a second (front_env_copy), so a preset
 // change in game applies to render targets made from then on; targets made before keep their compression until the game makes them again.
 // The rule, per texture (lossy_why): only a render target the GPU alone writes and the guest never reads as memory, in a colour format lossy may take. Metal's own conditions (MTLTexture.h):
@@ -7229,7 +7229,7 @@ static int lossy_mode(void) {
     int old = atomic_exchange(&g_lossy_mode, v);
     if (old < 0) {
         if (!lossy_gpu()) MLOG("lossy compression: this GPU (%s) has none (it needs Apple GPU family 8: A15, M2 or later), every render target stays lossless", g_dev ? g_dev.name.UTF8String : "none");
-        else MLOG("lossy compression: %s (DM_NVN_LOSSY=%d%s)", v == 0 ? "off, every render target lossless" : v == 1 ? "on for large RGBA16F and sRGB 8-bit colour render targets" : "on for large RGBA16F, sRGB and linear 8-bit and RGB10A2 colour render targets",
+        else MLOG("lossy compression: %s (DM_NVN_LOSSY=%d%s)", v == 0 ? "off, every render target lossless" : v == 1 ? "on for large RGBA16F, sRGB 8-bit and RGB10A2 colour render targets" : "on for large RGBA16F, sRGB, RGB10A2 and linear 8-bit colour render targets",
                   v, v == 0 ? ", the Quality preset" : v == 1 && !*e ? ", the default: Battery Saver and Balanced" : v == 1 ? "" : ", an A/B setting");
     } else if (old != v) MLOG("lossy compression: DM_NVN_LOSSY now %d (was %d): render targets made from now on are %s; those made before keep theirs until the game makes them again", v, old, v ? "lossy where the rule allows" : "lossless");
     return v;
@@ -7241,8 +7241,8 @@ static int lossy_why(MTLTextureDescriptor *d, uint32_t tex_flags, int has_pool, 
     if (!gpu) return LOSSY_GPU;
     MTLPixelFormat f = d.pixelFormat;
     if (mtl_fmt_depth(f) || f == MTLPixelFormatStencil8 || f == MTLPixelFormatX32_Stencil8 || f == MTLPixelFormatDepth32Float_Stencil8) return LOSSY_DEPTH;
-    int fmt = f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB
-           || (mode == 2 && (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGB10A2Unorm));
+    int fmt = f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGB10A2Unorm
+           || (mode == 2 && (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm));
     if (!fmt) return LOSSY_FORMAT;
     if (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic | MTLTextureUsagePixelFormatView))) return LOSSY_USAGE;
     if (d.storageMode != MTLStorageModePrivate || !d.allowGPUOptimizedContents) return LOSSY_STORAGE;
@@ -11497,7 +11497,8 @@ static int gsb_geom(const tex_t *t, unsigned level, unsigned slice, unsigned n, 
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!n || !bpb || level >= (t->d.levels ? t->d.levels : 1)) return -1;
     memset(g, 0, sizeof *g); g->bpb = (uint32_t)bpb;
-    int32_t lw = (int32_t)MAX(t->d.width >> level, 1u), lh = (int32_t)MAX(t->d.height >> level, 1u);
+    int32_t lw = (int32_t)MAX(t->d.width >> level, 1u);
+    int32_t lh = (t->d.target == NVN_TEXTURE_TARGET_1D || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) ? 1 : (int32_t)MAX(t->d.height >> level, 1u);
     int32_t x0 = 0, y0 = 0, x1 = lw, y1 = lh;
     if (r) { x0 = MAX(r->xoffset, 0); y0 = MAX(r->yoffset, 0); x1 = MIN(r->xoffset + r->width, lw); y1 = MIN(r->yoffset + r->height, lh); }
     if (x1 <= x0 || y1 <= y0) return -1;
@@ -13346,7 +13347,7 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view, *view_fam; ui
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *alt2, *alt2_of; uint64_t alt2_rid; uint8_t alt2_type;   // the alt view before it (DM_NVN_TEX_ALT2): an ID read as two types, or from two views, keeps both
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
-                 int prev, next, retired, gone; uint64_t transient_sub; uint8_t tt1, tlisted, sampled_pkg, sampled_edge, idle_evicted;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views); transient_sub: the last submission a retired registration's view lives in (treg_keep_until), tlisted: on g_treg_transient, sampled_pkg: on g_sampled_pkg_ids, sampled_edge: on g_sampled_edge_ids, idle_evicted: released by DM_NVN_IDLE_TEX_POOL (pool_entry returns dummy until pool_seen marks it again)
+                 int prev, next, retired, gone; uint64_t transient_sub; uint8_t tt1, static_tt1, tlisted, sampled_pkg, sampled_edge, idle_evicted;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views); transient_sub: the last submission a retired registration's view lives in (treg_keep_until), tt1: texture type + 1 once resolved into a pool table, static_tt1: statically known target type + 1 from registration, tlisted: on g_treg_transient, sampled_pkg: on g_sampled_pkg_ids, sampled_edge: on g_sampled_edge_ids, idle_evicted: released by DM_NVN_IDLE_TEX_POOL (pool_entry returns stand-in/dummy until pool_seen marks it again)
                  void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no; uint32_t used, reg_tu; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none; reg_frame: the frame of the registration; reg_tu: g_tu_now at registration
 static treg_t *g_treg; static int g_ntreg;
 // fam_is_valid / fam_pool_masked for texture ID tid when t is the ID's cached view: its family and geometry were taken when the view was made (tex_by_id_ref), so no walk to the
@@ -13792,10 +13793,15 @@ static const char *const g_tw_name[TW_N] = {"could go", "no texture ID", "ID gon
     "storage not its content", "packaged (DM_NVN_IDLE_TEX_PKG=0)", "mip drop", "view, sparse or buffer", "render-target or shader-write use", "named by another entry", "pinned or held",
     "storage the GPU wrote"};
 // DM_NVN_IDLE_TEX_POOL (on by default, gated on g_seen_buf != nil): allow idle eviction of read-only CPU/packaged textures named by a pool table (tt1 != 0)
-// once g_seen_buf proves no shader sampled them for TIDLE_POOL_DS (30 s); capped per sweep (< SER_NOTES) so pool_walk stays on the fast O(k) COW patch path
+// once g_seen_buf proves no shader sampled them for TIDLE_POOL_DS (30 s); capped per sweep (< SER_NOTES) so pool_walk stays on the fast O(k) COW patch path.
+// DM_NVN_IDLE_TEX_STANDIN (on by default): synthesize a tiny stand-in at eviction time while storage pages are still warm, preventing 1-frame black pops on reload without area-load page-in stalls.
 enum { TIDLE_POOL_DS = 300, TIDLE_MAX_POOL_PER_SWEEP = 256 };
-static int g_tidle_pool = -1;
+static int g_tidle_pool = -1, g_tidle_stand = -1;
 static int tidle_pool_on(void) { if (g_tidle_pool < 0) { const char *e = getenv("DM_NVN_IDLE_TEX_POOL"); g_tidle_pool = !e || !*e || atoi(e) != 0; } return g_tidle_pool; }
+static int tidle_pool_stand_on(void) { if (g_tidle_stand < 0) { const char *e = getenv("DM_NVN_IDLE_TEX_STANDIN"); g_tidle_stand = !e || !*e || atoi(e) != 0; } return g_tidle_stand; }
+static int stand_make(int id_);
+static uint64_t pool_tex_size(const tex_t *t);
+static int tex_storage_live(const tex_t *t);
 static int pool_seen_ready(void);
 static void pool_seen_fold(uint32_t now);
 static void pool_seen_clear(int id_);
@@ -14011,7 +14017,10 @@ static void tex_idle_commit(void) {   // mtl_sub_commit, submit thread, before t
         for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &c[j].ser); k; k = g_treg[k - 1].next) {
             treg_t *rr = &g_treg[k - 1];
             treg_drop_views(rr);
-            if (rr->tt1) { rr->idle_evicted = 1; pool_seen_clear(k - 1); }   // keep tt1 for O(1) wrong-type reject; clear seen so pool_entry returns dummy until GPU samples it again
+            if (rr->tt1) {
+                rr->idle_evicted = 1; pool_seen_clear(k - 1);
+                if (tidle_pool_stand_on() && !rr->stand && !rr->stand_no && pool_tex_size(&rr->t) > 4096 && tex_storage_live(&rr->t)) stand_make(k - 1);
+            }   // keep tt1 for O(1) wrong-type reject; clear seen so pool_entry returns stand-in/dummy until GPU samples it again
         }
         vc_set *s = nvn_hm_del(&g_vc, &c[j].ser); if (s) vc_set_free(s);
     }
@@ -14292,7 +14301,7 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
                     case 6: stt1 = (uint8_t)MTLTextureType2DMultisampleArray + 1; break;
                 }
             } }
-        rr->tt1 = g_pool_entry > 0 ? stt1 : 0; rr->idle_evicted = 0; rr->used = 0; rr->reg_tu = g_tu_now; rr->reg_frame = atomic_load(&g_cur_frame);   // used: the new texture is unused until a binding (tex_idle_commit)
+        rr->tt1 = 0; rr->static_tt1 = g_pool_entry > 0 ? stt1 : 0; rr->idle_evicted = 0; rr->used = 0; rr->reg_tu = g_tu_now; rr->reg_frame = atomic_load(&g_cur_frame);   // used: the new texture is unused until a binding (tex_idle_commit)
         rr->ok = t != NULL; if (t) rr->t = *t; rr->has_v = v != NULL; if (v) rr->v = *v;
         rr->retired = 0; rr->transient_sub = 0;
         if (t && t->serial) {
@@ -20803,7 +20812,10 @@ static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone
     // DM_NVN_POOL_ENTRY: an ID whose texture type is known (tt1, cleared by a registration) and not the table's holds nothing here, whatever its storage, budget or stand-in: answered
     // first. A patch takes each ID it reads in the registration log again in every table of the pool (a 2D one and a 2D-array one in Ocarina of Time), and the checks below cost a
     // lock or three an ID (tex_storage_live's g_mu, pool_unwritten_target's and pkg_shared's g_smu); they also counted such an ID as left out (a walk the next frame) or dead
-    if (g_pool_entry > 0 && r->tt1 && r->tt1 - 1 != dtt) return 0;
+    if (g_pool_entry > 0) {
+        uint8_t kt = r->tt1 ? r->tt1 : (!stand_on() ? r->static_tt1 : 0);
+        if (kt && kt - 1 != dtt) return 0;
+    }
     if (!r->view && !tex_storage_live(&r->t)) { ++*gone; *dead = 1; return 0; }
     if (!r->view && r->idle_evicted) {
         if (!pool_seen(id_)) return (r->stand && r->stand_tt1 - 1 == dtt) ? r->stand_rid : 0;   // cold pool-evicted texture: return dummy/stand-in without ++*left until GPU samples it again
@@ -21848,11 +21860,51 @@ static inline int gptr_memo_on(void) {
     if (__builtin_expect(g_gptr_memo_on < 0, 0)) { const char *e = getenv("DM_NVN_GPTR_MEMO"); g_gptr_memo_on = !(e && !strcmp(e, "0")); if (!g_gptr_memo_on) MLOG("DM_NVN_GPTR_MEMO=0: every raw pointer a shader's storage word holds is looked up in the pool table at each binding, as before"); }
     return g_gptr_memo_on;
 }
+static void gmem_discover_ptr(uint64_t ptr) {
+    g_gptr_reads++;
+    if (ptr < 0x10000ull) return;
+    // DM_NVN_GPTR_MEMO (on by default; =0 as before): the last logical ranges found, with the pool generation they were found at. A pointer into one of them while that
+    // generation holds finds the same pool or run (every pool added or taken out moves g_pool_gen under g_mu, as the per-thread address cache relies on: pc_get) and its
+    // range already addressed (kept at a generation read after mtl_pool_addressed's own move; any g_addr removal bumps g_pool_gen), so the lookup under g_mu and the addressed-range search
+    // would change nothing. Ocarina of Time reads the same few pointers at nearly every draw: 0.8% of the replay thread (M4 Max trace, 2026-12-01)
+    static __thread struct { uint64_t gen; uintptr_t lo, hi; } memo[4]; static __thread unsigned memo_at;
+    const uint64_t pgen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
+    if (gptr_memo_on()) { int hit = 0; for (int k = 0; k < 4 && !hit; k++) hit = memo[k].gen == pgen && ptr >= memo[k].lo && ptr < memo[k].hi;
+        if (hit) { g_gptr_memo++; return; } }
+    uintptr_t lo = 0, hi = 0;
+    pthread_mutex_lock(&g_mu);
+    int b = big_of(ptr), p = b < 0 ? pool_held(ptr, 1) : -1;
+    if (b >= 0) { lo = g_big[b].lo; hi = g_big[b].hi; }
+    else if (p >= 0) { lo = g_pools[p].lo; hi = g_pools[p].hi; }
+    int fresh = hi > lo && !addr_meets(lo, hi);
+    const uint64_t fgen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed);   // under g_mu: the generation this pool or run was found at
+    pthread_mutex_unlock(&g_mu);
+    if (fresh) { g_gptr_added++; g_gptr_bytes += hi - lo; }
+    if (hi > lo) mtl_pool_addressed((const void *)lo, hi - lo);
+    // kept only when nothing moved the generation from the lookup to after the range was addressed (its own addition moves it: the next read looks once more, then keeps)
+    if (hi > lo && ptr >= lo && ptr < hi && atomic_load_explicit(&g_pool_gen, memory_order_acquire) == fgen) { memo[memo_at & 3] = (__typeof__(memo[0])){fgen, lo, hi}; memo_at++; }
+}
 static void gmem_discover(NvShader *sh, int stage) {
     g_gptr_bindings++;
     for (int q = 0; q < sh->rf.ngptr; q++) {
-        const p_bind_buf *u = &S.ssbo[stage][sh->rf.gptr[q].reg]; uint64_t off = sh->rf.gptr[q].off, ptr = 0;
-        if (!u->addr || (u->size && (off > u->size || u->size - off < 8))) continue;
+        uint8_t r = sh->rf.gptr[q].reg; uint16_t off = sh->rf.gptr[q].off;
+        int is_ubo = (r & 0x80) != 0; uint8_t slot = r & 0x7f;
+        const p_bind_buf *u = is_ubo ? &S.ubo[stage][slot] : &S.ssbo[stage][slot];
+        if (!u->addr) continue;
+        if (is_ubo && off == 0xffffu) {   // dynamic UBO pointer table (e.g. c[4][R_idx]): scan bound UBO up to 4 KiB in 8-byte words
+            uint64_t lim = u->size ? MIN(u->size, 4096ull) : 4096ull;
+            lim &= ~7ull;
+            if (!lim || u->addr > UINT64_MAX - lim) continue;
+            if (!nvn_host_readable(u->addr, lim) || !mtl_addr_known(u->addr, lim)) continue;
+            for (uint64_t o = 0; o < lim; o += 8) {
+                uint64_t at = u->addr + o, ptr = 0; int kind;
+                if (!pend_read(at, 8, &ptr, &kind)) memcpy(&ptr, (const void *)(uintptr_t)at, 8);
+                if (ptr >= 0x10000ull) gmem_discover_ptr(ptr);
+            }
+            continue;
+        }
+        uint64_t ptr = 0;
+        if (u->size && ((uint64_t)off > u->size || u->size - off < 8)) continue;
         uint64_t at = u->addr + off;
         if (at < u->addr || at > UINT64_MAX - 8) continue;
         int kind;
@@ -21861,28 +21913,7 @@ static void gmem_discover(NvShader *sh, int stage) {
             if (!nvn_host_readable(at, 8) || !mtl_addr_known(at, 8)) continue;
             memcpy(&ptr, (const void *)(uintptr_t)at, 8);
         }
-        g_gptr_reads++;
-        if (!ptr) continue;
-        // DM_NVN_GPTR_MEMO (on by default; =0 as before): the last logical ranges found, with the pool generation they were found at. A pointer into one of them while that
-        // generation holds finds the same pool or run (every pool added or taken out moves g_pool_gen under g_mu, as the per-thread address cache relies on: pc_get) and its
-        // range already addressed (kept at a generation read after mtl_pool_addressed's own move; any g_addr removal bumps g_pool_gen), so the lookup under g_mu and the addressed-range search
-        // would change nothing. Ocarina of Time reads the same few pointers at nearly every draw: 0.8% of the replay thread (M4 Max trace, 2026-12-01)
-        static __thread struct { uint64_t gen; uintptr_t lo, hi; } memo[4]; static __thread unsigned memo_at;
-        const uint64_t pgen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
-        if (gptr_memo_on()) { int hit = 0; for (int k = 0; k < 4 && !hit; k++) hit = memo[k].gen == pgen && ptr >= memo[k].lo && ptr < memo[k].hi;
-            if (hit) { g_gptr_memo++; continue; } }
-        uintptr_t lo = 0, hi = 0;
-        pthread_mutex_lock(&g_mu);
-        int b = big_of(ptr), p = b < 0 ? pool_held(ptr, 1) : -1;
-        if (b >= 0) { lo = g_big[b].lo; hi = g_big[b].hi; }
-        else if (p >= 0) { lo = g_pools[p].lo; hi = g_pools[p].hi; }
-        int fresh = hi > lo && !addr_meets(lo, hi);
-        const uint64_t fgen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed);   // under g_mu: the generation this pool or run was found at
-        pthread_mutex_unlock(&g_mu);
-        if (fresh) { g_gptr_added++; g_gptr_bytes += hi - lo; }
-        if (hi > lo) mtl_pool_addressed((const void *)lo, hi - lo);
-        // kept only when nothing moved the generation from the lookup to after the range was addressed (its own addition moves it: the next read looks once more, then keeps)
-        if (hi > lo && ptr >= lo && ptr < hi && atomic_load_explicit(&g_pool_gen, memory_order_acquire) == fgen) { memo[memo_at & 3] = (__typeof__(memo[0])){fgen, lo, hi}; memo_at++; }
+        gmem_discover_ptr(ptr);
     }
 }
 // An argument block holds the pool table that was current when it was encoded. A pool made after that, later in the submission or on another thread while it is encoded, is not in it, and a raw
@@ -25949,15 +25980,11 @@ static int lcv_bytes(uint64_t lo, uint64_t n) {
     for (uint64_t pg = lo >> 12; pg <= (lo + n - 1) >> 12; pg++) { int k = sbw_slot(pg, 0); if (k >= 0 && g_sbwp[k].src) return 0; }
     void *mb; uint64_t mo; return mtl_addr(lo, n, &mb, &mo);
 }
-// The draw's clip positions as its vertex shader outputs them (pos_attr): 1 with *n positions (*strip: a triangle strip), 0 when they cannot be known
+// The draw's clip positions as its vertex shader outputs them (pos_attr affine or [[vertex_id]] table): 1 with *n positions (*strip: a triangle strip), 0 when they cannot be known
 static int lcv_positions(NvShader *vs, const p_draw *dw, const p_draw_idx *di, float pos[6][4], int *n, int *strip) {
-    if (!vs || vs->rf.pos_attr < 0 || (!dw && !di)) return 0;
-    int a = -1; for (int v = 0; v < vs->rf.nv; v++) if (vs->rf.v[v].loc == (uint8_t)vs->rf.pos_attr) { a = vs->rf.v[v].nvn; break; }
-    if (a < 0 || a >= 32 || a >= S.nattr) return 0;
-    va_st at = S.attr[a]; int nc = at.fmt == NVN_FORMAT_RG32F ? 2 : at.fmt == NVN_FORMAT_RGB32F ? 3 : at.fmt == NVN_FORMAT_RGBA32F ? 4 : 0;   // float, read as it is
-    if (!nc || at.stream >= 16) return 0;
-    vs_st st = S.stream[at.stream]; uint64_t base = S.vbuf[at.stream].address, size = S.vbuf[at.stream].size;
-    if (!st.stride || st.divisor || !base) return 0;   // a constant or per-instance position is no full-screen shape
+    if (!vs || (!dw && !di)) return 0;
+    int kind = vs->rf.pos_kind ? vs->rf.pos_kind : (vs->rf.pos_attr >= 0 ? 1 : 0);
+    if (!kind) return 0;
     int prim = dw ? dw->prim : di->prim, cnt = dw ? dw->count : di->count;
     if (dw ? dw->ind || dw->mdi_cnt || dw->instances > 1 : di->ind || di->mdi_cnt || di->instances > 1) return 0;
     if (prim == NVN_DRAW_PRIMITIVE_TRIANGLES) { if (cnt != 3 && cnt != 6) return 0; *strip = 0; }
@@ -25971,12 +25998,45 @@ static int lcv_positions(NvShader *vs, const p_draw *dw, const p_draw_idx *di, f
             if ((S.restart.on && x == S.restart.index) || (isz == 2 && x == 0xffff) || (isz == 4 && x == 0xffffffffu)) return 0;   // a restart, or one Metal makes of the type's largest index
             vid[i] = (int64_t)x + di->base_vertex; } }
     else for (int i = 0; i < cnt; i++) vid[i] = (int64_t)dw->first + i;
+    int gl_remap = vs->depth_moded && !vs->load_z;   // main0 appends out.gl_Position.z = fma(z, 0.5, w * 0.5) in GL [-w, w] depth mode
+    if (kind == 2) {
+        if (!vs->rf.pos_vid) return 0;
+        for (int i = 0; i < cnt; i++) {
+            if (vid[i] < 0 || vid[i] >= 6) return 0;
+            memcpy(pos[i], vs->rf.pos_vid[vid[i]], 4 * sizeof(float));
+            if (gl_remap) pos[i][2] = fmaf(pos[i][2], 0.5f, pos[i][3] * 0.5f);
+        }
+        *n = cnt; return 1;
+    }
+    if (vs->rf.pos_attr < 0) return 0;
+    int a = -1; for (int v = 0; v < vs->rf.nv; v++) if (vs->rf.v[v].loc == (uint8_t)vs->rf.pos_attr) { a = vs->rf.v[v].nvn; break; }
+    if (a < 0 || a >= 32 || a >= S.nattr) return 0;
+    va_st at = S.attr[a]; int nc = at.fmt == NVN_FORMAT_RG32F ? 2 : at.fmt == NVN_FORMAT_RGB32F ? 3 : at.fmt == NVN_FORMAT_RGBA32F ? 4 : 0;   // float, read as it is
+    if (!nc || at.stream >= 16) return 0;
+    vs_st st = S.stream[at.stream]; uint64_t base = S.vbuf[at.stream].address, size = S.vbuf[at.stream].size;
+    if (!st.stride || st.divisor || !base) return 0;   // a constant or per-instance position is no full-screen shape
+    float sx = vs->rf.pos_kind ? vs->rf.pos_scale[0] : 1.0f, sy = vs->rf.pos_kind ? vs->rf.pos_scale[1] : 1.0f, sz = vs->rf.pos_kind ? vs->rf.pos_scale[2] : 1.0f;
+    float bx = vs->rf.pos_kind ? vs->rf.pos_bias[0] : 0.0f, by = vs->rf.pos_kind ? vs->rf.pos_bias[1] : 0.0f, bz = vs->rf.pos_kind ? vs->rf.pos_bias[2] : 0.0f;
+    float ubo_z = 0.0f;
+    if (vs->rf.pos_kind == 1 && vs->rf.pos_z_kind == 2) {
+        uint8_t uslot = vs->rf.pos_z_ubo[0], uvec = vs->rf.pos_z_ubo[1], ucmp = vs->rf.pos_z_ubo[2];
+        const p_bind_buf *ub = uslot < 16 ? &S.ubo[0][uslot] : NULL;
+        uint64_t uoff = (uint64_t)uvec * 16 + (uint64_t)ucmp * 4;
+        if (ub && ub->addr && (!ub->size || uoff + 4 <= ub->size) && lcv_bytes(ub->addr + uoff, 4))
+            memcpy(&ubo_z, (const void *)(uintptr_t)(ub->addr + uoff), 4);
+        else if (!S.depth_clamp) return 0;
+    }
     for (int i = 0; i < cnt; i++) {
         if (vid[i] < 0) return 0;
         uint64_t off = (uint64_t)vid[i] * st.stride + at.offset;
         if (off + 4u * nc > size || !lcv_bytes(base + off, 4u * nc)) return 0;
         float f[4] = {0, 0, 0, 1}; memcpy(f, (const void *)(uintptr_t)(base + off), 4u * nc);
+        f[0] = fmaf(f[0], sx, bx); f[1] = fmaf(f[1], sy, by);
+        if (vs->rf.pos_kind == 1 && vs->rf.pos_z_kind == 1) f[2] = bz;
+        else if (vs->rf.pos_kind == 1 && vs->rf.pos_z_kind == 2) f[2] = ubo_z;
+        else f[2] = fmaf(f[2], sz, bz);
         if (vs->rf.pos_w1) f[3] = 1;
+        if (gl_remap) f[2] = fmaf(f[2], 0.5f, f[3] * 0.5f);
         memcpy(pos[i], f, sizeof f);
     }
     *n = cnt; return 1;
@@ -25986,7 +26046,7 @@ static int lcv_positions(NvShader *vs, const p_draw *dw, const p_draw_idx *di, f
 static uint32_t lcv_check(NvProg *pr, const p_draw *dw, const p_draw_idx *di, uint32_t m, const uint32_t cf[8], NSUInteger tw, NSUInteger th, int hd, int hs) {
     if (!m || !pr || g_geo_program || g_geo_mesh.on || g_mtk.on || g_wl.on || g_fsp_pass || g_sm_pass) return 0;
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-    if (!vs || !fs || pr->sh[2] || pr->sh[3] || pr->sh[4] || vs->layer_out || vs->rf.pos_attr < 0) return 0;
+    if (!vs || !fs || pr->sh[2] || pr->sh[3] || pr->sh[4] || vs->layer_out || (!vs->rf.pos_kind && vs->rf.pos_attr < 0)) return 0;
     if (S.rast_discard || S.tf_on || S.poly.cull != NVN_FACE_NONE || S.poly.mode != NVN_POLYGON_MODE_FILL || S.ms.a2c || S.ms.cov2color_en) return 0;
     if (!fs->rf.color_known || fs->rf.may_discard || fs->rf.writes_smask) return 0;
     if (g_fb_tseq == g_draw_seq || g_pso_lmap || g_pso_fsfn || ms_fs_override(fs)) return 0;   // a tile read, a remapped or replaced fragment function
@@ -26654,7 +26714,7 @@ static int pcm_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {   // t
           && (((prim == 4) && (cnt == 3 || cnt == 6)) || (prim == 5 && (cnt == 3 || cnt == 4) && (!di || !S.restart.on)));   // one triangle, or two (a list of 6 or a strip of 4): a quad
       if (!ok) { static int n_; if (n_ < 12) { n_++; MLOG("pass-as-compute: draw not taken: indexed %d count %d instances %d prim %d indirect %d", di != NULL, cnt, dw ? dw->instances : di->instances, prim, dw ? dw->ind != 0 : di->ind != 0); } return 5; } }
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-    if (!fs->rf.color_known || fs->rf.may_discard || fs->rf.writes_smask) return 6;
+    if (!fs->rf.color_known || fs->rf.writes_smask) return 6;   // discard_fragment() is supported by dmsh_pcomp (dm_killed) when the shader has no rw bindings (checked below)
     for (int st = 0; st < 2; st++) for (int i = 0; i < pr->sh[st]->rf.nb; i++) if (pr->sh[st]->rf.b[i].rw) return 7;
     if (pcm_samples_rt(pr)) return 8;
     uint32_t cf[8] = {0};
@@ -26739,7 +26799,19 @@ static int pcm_aspect_ok(id<MTLTexture> c, NSUInteger level) {   // the pass's c
 static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (g_imfit_npend) img_fit_upgrade();   // flush pending image-fit upgrades inline (as rp_begin_ex_ does)
-    if (g_nlc || g_imfit_npend || !vs->has_pull) PCM_NO(1);
+    if (g_nlc || g_imfit_npend || (!vs->has_pull && vs->rf.nv > 0)) PCM_NO(1);
+    if (fs->rf.scmp_implicit) {   // kernel lowers implicit-LOD sample_compare to level(0): require every sampled depth texture to have 1 mip level
+        for (int i = 0; i < fs->rf.nb; i++) {
+            const nvn_rbind *b = &fs->rf.b[i];
+            if (b->kind != NVN_RB_TEX || b->dpf != NVN_DPF_DEPTH) continue;
+            uint64_t h = tex_slot_h(S.tex[1], S.img[1], b->reg);
+            int tid = (int)(h & 0xfffff); if (!tid) continue;
+            rmu_lock(); int ok = tid < g_ntreg && g_treg[tid].ok;
+            unsigned nl = ok ? (g_treg[tid].has_v && g_treg[tid].v.set_levels && g_treg[tid].v.nlevels ? g_treg[tid].v.nlevels : g_treg[tid].t.d.levels) : 0;
+            os_unfair_lock_unlock(&g_rmu);
+            if (nl > 1) PCM_NO(18);
+        }
+    }
     if (dm_game_aspect() > 0 && R.rt.color[0]) {   // Ultrawide: the final picture and its candidates keep their render pass (DM_NVN_PCM_ASPECT), before the pair's kernel is asked for
         MTL4RenderPassDescriptor *tmp = [MTL4RenderPassDescriptor new]; MTLRenderPassColorAttachmentDescriptor *a = tmp.colorAttachments[0];
         attach_kind(a, R.rt.color[0], &R.rt.cview[0], R.rt.has_cview[0], 0);   // as rp_begin_ex_ attaches it, which judges the final picture by it
@@ -26836,7 +26908,7 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         }
     }
     // The draw's bindings, through the usual code into the vertex and fragment tables
-    pull_bind(nil, &vs->rf, dw, di);
+    if (vs->has_pull) pull_bind(nil, &vs->rf, dw, di);
     {   // the blend guard's words for this draw's own targets (bz_bind, through encode_args): no pass is open, so g_pass.cfmt and the last draw's words are another pass's
         g_draw_bz = fs->has_bz ? bz_word(cf) : 0; g_draw_rop = fs->has_bz ? rop_word(cf) : 0; }
     encode_args(nil, vs, 0, 1); encode_args(nil, fs, 1, 0);

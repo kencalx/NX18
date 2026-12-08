@@ -203,12 +203,43 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 _ => srcB,
             };
 
+            Operand u32Sat = null;
+            Operand s16NotNan = null;
+
             if (!isSignedInt)
             {
-                // Negative float to uint cast is undefined, so we clamp the value before conversion.
+                // nxnative: clamp unsigned float->int in float space before ConvertFToU to avoid MSL -ffast-math UB on out-of-range/NaN
+                // (precise::max(NaN, 0) yields 0 -> 0u; for U32 values > 4294967040.0f, i.e. >= 2^32, saturate to UINT32_MAX).
                 Operand c0 = srcType == DstFmt.F64 ? context.PackDouble2x32(0.0) : ConstF(0);
-
-                srcB = context.FPMaximum(srcB, c0, fpType);
+                if (isSmallInt)
+                {
+                    double maxVal = GetIntMax(dstType);
+                    Operand cMax = srcType == DstFmt.F64 ? context.PackDouble2x32(maxVal) : ConstF((float)maxVal);
+                    srcB = context.FPMinimum(context.FPMaximum(srcB, c0, fpType), cMax, fpType);
+                }
+                else
+                {
+                    Operand cLim = srcType == DstFmt.F64 ? context.PackDouble2x32(4294967295.0) : ConstF(4294967040.0f);
+                    if (srcType != DstFmt.F64)
+                    {
+                        u32Sat = context.FPCompareLess(ConstF(4294967040.0f), srcB, fpType);
+                    }
+                    srcB = context.FPMinimum(context.FPMaximum(srcB, c0, fpType), cLim, fpType);
+                }
+            }
+            else if (isSmallInt)
+            {
+                // nxnative: float-clamp signed small-int (S16) before ConvertFToS so overflowing floats never hit UB; NaN maps to 0
+                double minVal = GetIntMin(dstType);
+                double maxVal = GetIntMax(dstType);
+                if (srcType != DstFmt.F64)
+                {
+                    Operand absBits = context.BitwiseAnd(srcB, Const(0x7fffffff));
+                    s16NotNan = context.ICompareLessOrEqualUnsigned(absBits, Const(0x7f800000));
+                }
+                Operand cMin = srcType == DstFmt.F64 ? context.PackDouble2x32(minVal) : ConstF((float)minVal);
+                Operand cMax = srcType == DstFmt.F64 ? context.PackDouble2x32(maxVal) : ConstF((float)maxVal);
+                srcB = context.FPMinimum(context.FPMaximum(srcB, cMin, fpType), cMax, fpType);
             }
 
             if (srcType == DstFmt.F64)
@@ -224,14 +255,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     : context.FP32ConvertToU32(srcB);
             }
 
-            if (isSmallInt)
+            if (u32Sat != null)
+            {
+                srcB = context.ConditionalSelect(u32Sat, Const(-1), srcB);
+            }
+            else if (s16NotNan != null)
+            {
+                srcB = context.ConditionalSelect(s16NotNan, srcB, Const(0));
+            }
+            else if (isSmallInt && srcType == DstFmt.F64 && isSignedInt)
             {
                 int min = (int)GetIntMin(dstType);
                 int max = (int)GetIntMax(dstType);
-
-                srcB = isSignedInt
-                    ? context.IClampS32(srcB, Const(min), Const(max))
-                    : context.IClampU32(srcB, Const(min), Const(max));
+                srcB = context.IClampS32(srcB, Const(min), Const(max));
             }
 
             Operand dest = GetDest(rd);

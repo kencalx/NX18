@@ -403,11 +403,13 @@ namespace Ryujinx.Graphics.Shader.Translation
             Operand index = context.BitwiseAnd(Argument(1), Const(0x1f));
             Operand mask = Argument(2);
 
+            Operand clamp = context.BitwiseAnd(mask, Const(0x1f));
             Operand segMask = context.BitwiseAnd(context.ShiftRightU32(mask, Const(8)), Const(0x1f));
             Operand laneId = GenerateLoadSubgroupLaneId(context, subgroupSize);
             Operand minThreadId = context.BitwiseAnd(laneId, segMask);
+            Operand minLane = context.BitwiseOr(context.BitwiseAnd(clamp, context.BitwiseNot(segMask)), minThreadId);
             Operand srcThreadId = context.ISubtract(laneId, index);
-            Operand valid = context.ICompareGreaterOrEqual(srcThreadId, minThreadId);
+            Operand valid = context.ICompareGreaterOrEqual(srcThreadId, minLane);
 
             context.Copy(Argument(3), valid);
 
@@ -456,14 +458,17 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         private static Operand GenerateSubgroupShuffleIndex(EmitterContext context, Operand srcThreadId, int subgroupSize)
         {
+            // nxnative: mask srcThreadId to 0..31 so out-of-bounds lanes never reach simd_shuffle (MSL UB before the valid select)
+            Operand safeThreadId = context.BitwiseAnd(srcThreadId, Const(0x1f));
+
             if (subgroupSize <= 32)
             {
-                return srcThreadId;
+                return safeThreadId;
             }
 
             return context.BitwiseOr(
                 context.BitwiseAnd(context.Load(StorageKind.Input, IoVariable.SubgroupLaneId), Const(0x60)),
-                srcThreadId);
+                safeThreadId);
         }
 
         private Function GenerateTexelFetchScaleFunction()

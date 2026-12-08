@@ -254,5 +254,73 @@ class DriverReads(unittest.TestCase):
         self.assertEqual(UNFILLABLE(self.SAMPLE_BYTE.replace('int _148', '_146 = 7u;\nint _148')), ['c0 dynamic index'])
 
 
+class RasterFactsWave5(unittest.TestCase):
+    def test_vs_depth_fma_skipped_for_direct_attr(self):
+        src = '''struct main0_in { float4 m_0 [[attribute(0)]]; };
+struct main0_out { float4 gl_Position [[position]]; };
+vertex main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    float _1 = in.m_0.x;
+    float _2 = in.m_0.y;
+    float _3 = in.m_0.z;
+    out.gl_Position.x = _1;
+    out.gl_Position.y = _2;
+    out.gl_Position.z = _3;
+    out.gl_Position.w = 1.0;
+    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);
+    return out;
+}'''
+        r = dmsh_reflect.raster_facts('vs', src)
+        self.assertEqual(r['pos_attr'], 0)
+        self.assertEqual(r['pos_w'], 'one')
+
+    def test_affine_2d_and_ubo_z(self):
+        src = '''struct main0_in { float4 m_22 [[attribute(2)]]; };
+struct main0_out { float4 gl_Position [[position]]; };
+vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    main0_out out = {};
+    float _41 = in.m_22.x;
+    float _43 = in.m_22.y;
+    out.gl_Position.x = _41 * 2.0;
+    out.gl_Position.y = _43 * 2.0;
+    out.gl_Position.z = (*spvDescriptorSet0.vp_c4)._m0[3].x;
+    out.gl_Position.w = 1.0;
+    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);
+    return out;
+}'''
+        r = dmsh_reflect.raster_facts('vs', src)
+        self.assertEqual(r['pos_attr'], 2)
+        self.assertEqual(r['pos_z'], 'ubo')
+        self.assertEqual(r['pos_z_ubo'], [1, 3, 0])
+        self.assertEqual(r['pos_scale'], [2.0, 2.0, 1.0])
+
+    def test_vertex_id_fullscreen_triangle(self):
+        src = '''struct main0_out { float4 gl_Position [[position]]; };
+vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    float _41 = as_type<float>(int(gl_VertexIndex));
+    float _43 = float(as_type<int>(_41) & 2);
+    float _45 = float((as_type<int>(_41) << 1) & 2);
+    float _47 = fma(_43, 2.0, -1.0);
+    float _102 = fma(_45, -2.0, 1.0);
+    out.gl_Position.x = _47;
+    out.gl_Position.y = _102;
+    out.gl_Position.z = 1.0;
+    out.gl_Position.w = 1.0;
+    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);
+    return out;
+}'''
+        r = dmsh_reflect.raster_facts('vs', src)
+        self.assertEqual(r['pos_attr'], -1)
+        self.assertEqual(r['pos_vid'][:3], [[-1.0, 1.0, 1.0, 1.0], [-1.0, -3.0, 1.0, 1.0], [3.0, 1.0, 1.0, 1.0]])
+
+    def test_gptr_ubo_bank_and_fixed(self):
+        got = dmsh_reflect.gptr_sites('cs', {'notes': ['translator: gptr site 0: c4[ubo] +dyn', 'translator: gptr site 1: c5[ubo] +16']})
+        self.assertEqual(got, [[0x81, 0xffff], [0x82, 16]])
+
+
 if __name__ == '__main__':
     unittest.main()
