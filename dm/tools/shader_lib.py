@@ -53,7 +53,7 @@ def exists(lib): return os.path.isdir(folder_of(lib)) or os.path.isfile(image_of
 
 def read_stamp(lib):   # dmsh_chain.py read_stamp, on a folder or an image
     try: return dict(l.split('\t', 1) for l in (view(lib) / STAMP).read_text().splitlines() if '\t' in l and not l.startswith('#'))
-    except OSError: return {}
+    except (OSError, ValueError): return {}
 
 
 def table_head(lib):   # dmsh_chain.py table_head, on a folder or an image: the name is the folder's either way

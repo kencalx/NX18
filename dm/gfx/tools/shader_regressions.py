@@ -33,11 +33,15 @@ def previous(lib_dir, chain):
     game = shader_lib.read_stamp(os.path.join(lib_dir, 'b-' + chain)).get('game')
     found = []
     for name in {shader_lib.name_of(n) for n in os.listdir(lib_dir) if n.startswith('b-') and not n.endswith('.part')}:
+        if name == 'b-' + chain: continue
         path = report(lib_dir, name)
-        if name == 'b-' + chain or not path.is_file(): continue
-        other = shader_lib.read_stamp(os.path.join(lib_dir, name)).get('game')
-        if game and other and other != game: continue
-        found.append((path.stat().st_mtime, name))
+        try:
+            if not path.is_file(): continue
+            other = shader_lib.read_stamp(os.path.join(lib_dir, name)).get('game')
+            if game and other and other != game: continue
+            found.append((path.stat().st_mtime, name))
+        except (ValueError, OSError):
+            continue
     return max(found)[1] if found else None
 
 

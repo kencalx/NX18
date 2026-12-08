@@ -120,16 +120,23 @@ class Cache:
     def fill(self, mac_dir, ios_dir=None, targets=None):
         """Takes the libraries of an earlier build: mac_dir = its Mac b-<chain>/ folder, ios_dir = the iOS folder of the same chain (or None). Returns the lines to print"""
         mac_dir, ios_dir = str(shader_lib.view(mac_dir)), ios_dir and str(shader_lib.view(ios_dir))
-        if not romfs.os.path.isdir(mac_dir): return []   # a stopped pack's .part beside the libraries
+        try:
+            if not romfs.os.path.isdir(mac_dir): return []   # a stopped pack's .part beside the libraries
+            names = set(romfs.os.listdir(mac_dir))
+        except (ValueError, OSError) as e:
+            return [f'Metal cache: skipping unreadable earlier build {mac_dir}: {e}']
         try: stamps = json.loads(self.store.get(STAMPS) or b'{}')
         except ValueError: stamps = {}
-        names = set(romfs.os.listdir(mac_dir))
         stems = sorted(n[:-6] for n in names if OUTPUT.fullmatch(n) and not cut_from_unit(n[:-6], names))   # not an AppleDouble ._<name> (exFAT / FAT drives)
         todo, notes = {}, []
         for target, d in (('mac', mac_dir), ('ios', ios_dir)):
             if targets is not None and target not in targets: continue   # checking an earlier build compiles samples too
-            if target not in self.targets or not d or not romfs.os.path.isdir(d): continue
-            libs = names if d == mac_dir else set(romfs.os.listdir(d))
+            if target not in self.targets or not d: continue
+            try:
+                if not romfs.os.path.isdir(d): continue
+                libs = names if d == mac_dir else set(romfs.os.listdir(d))
+            except (ValueError, OSError) as e:
+                notes.append(f'Metal cache: skipping unreadable earlier build {d}: {e}'); continue
             have = [s for s in stems if s + '.metallib' in libs and not cut_from_unit(s, libs)]; key = self.ident[target].hex() + ':' + os.path.realpath(d)
             if not have or stamps.get(key) == len(have): continue
             eligible, why = self._check(target, d, have, mac_dir)
