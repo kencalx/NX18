@@ -69,7 +69,7 @@ void mav1_free(mav1 *a) { if (a) { mav1_reset(a); free(a); } }
 typedef struct { const uint8_t *p; size_t n, bit; int bad; } av1_bits;
 static uint32_t rb(av1_bits *b, unsigned n) {
     uint32_t v = 0;
-    if (b->bit + n > b->n * 8) { b->bad = 1; return 0; }
+    if (n > 32 || b->n > SIZE_MAX / 8 || b->bit > b->n * 8 || n > b->n * 8 - b->bit) { b->bad = 1; return 0; }
     while (n--) { v = v << 1 | ((b->p[b->bit / 8] >> (7 - b->bit % 8)) & 1); b->bit++; }
     return v;
 }
@@ -230,8 +230,11 @@ static int grow(uint8_t **p, size_t *have, size_t want) {
 }
 // dav1d's planar picture as the NV12 the interface gives: the luma in place for 8 bits, else shifted down into y8; the chroma interleaved into uv (subsampled from 4:2:2 and 4:4:4, grey for 4:0:0)
 static int dav1d_nv12(mav1 *a, const Dav1dPicture *p, mav1_picture *out) {
+    if (!p || !p->seq_hdr || p->p.w <= 0 || p->p.h <= 0 || p->p.bpc < 8 || p->p.bpc > 16 || !p->data[0]) return 0;
     int w = p->p.w, h = p->p.h, sh = p->p.bpc - 8, l = p->p.layout, cw = (w + 1) / 2, ch = (h + 1) / 2;
+    if (l != DAV1D_PIXEL_LAYOUT_I400 && (!p->data[1] || !p->data[2])) return 0;
     int sx = l != DAV1D_PIXEL_LAYOUT_I444, sy = l == DAV1D_PIXEL_LAYOUT_I420;
+    if ((size_t)w > SIZE_MAX / (size_t)h || (size_t)cw > SIZE_MAX / 2 / (size_t)ch) return 0;
     if (!grow(&a->uv, &a->nuv, (size_t)cw * 2 * ch) || (sh && !grow(&a->y8, &a->ny8, (size_t)w * h))) return 0;
     const uint8_t *y = p->data[0]; size_t ys = (size_t)p->stride[0];
     if (sh) {
@@ -295,9 +298,12 @@ static int no_decoder(mav1 *a, const uint8_t *data, size_t n) {
 static int vt_picture(mav1 *a, CVPixelBufferRef pb, mav1_picture *out) {
     a->locked = pb;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    int w = (int)CVPixelBufferGetWidthOfPlane(pb, 0), h = (int)CVPixelBufferGetHeightOfPlane(pb, 0);
+    if (!y || !uv || w <= 0 || h <= 0) { unlock_picture(a); return 0; }
     CFStringRef m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
-    *out = (mav1_picture){CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                          (int)CVPixelBufferGetWidthOfPlane(pb, 0), (int)CVPixelBufferGetHeightOfPlane(pb, 0),
+    *out = (mav1_picture){y, uv, CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                          w, h,
                           !m || CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 2 : CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) ? 5 : 1, 0};
     if (m) CFRelease(m);
     return 1;
@@ -307,6 +313,7 @@ static int vt_picture(mav1 *a, CVPixelBufferRef pb, mav1_picture *out) {
 static int av1_still(mav1 *a, mav1_picture *out) { return a->last ? vt_picture(a, CVPixelBufferRetain(a->last), out) : 0; }
 int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
     unlock_picture(a);
+    if (!data || !n) return 0;
 #ifndef DM_NO_DAV1D
     if (a->soft) return decode_dav1d(a, data, n, out);
 #else
@@ -345,7 +352,7 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
             st = movie_vt_submit(&a->history, a->vs, sb, NULL);   // synchronous, the callback has run when this returns
             // iOS ended the hardware session while the app was in the background (Fire Emblem Fortune's Weave, Ocarina of Time's opening): a new session, waiting for the app to be
             // active, takes the units since the last shown key frame without showing them, then this one, so no picture is lost and each keeps its time (upstream PR #2877)
-            while (st == kVTInvalidSessionErr && a->history.key) {
+            for (int tries = 0; st == kVTInvalidSessionErr && a->history.key && tries < 4; tries++) {
                 int opened = av1_open(a, a->seq, a->nseq, 1);
                 if (opened == -2) st = MOVIE_VT_CANCELLED;
                 else if (opened == 1) {

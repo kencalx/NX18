@@ -161,12 +161,12 @@ static id<MTLComputePipelineState> g_gk_ps; static id<MTL4CommandQueue> g_gk_q; 
 static id<MTL4CommandBuffer> g_gk_cb; static id<MTL4ArgumentTable> g_gk_at; static id<MTLBuffer> g_gk_out, g_gk_n;
 static int gk_spin_make(NSError **err) {
     NSError *e = nil; id<MTLLibrary> lib = host_lib("gpu_keep", &e);
-    id<MTLComputePipelineState> ps = lib ? host_cps(lib, @"dm_keep", nil, &e) : nil;
+    id<MTLComputePipelineState> ps = lib ? host_cps_simd(lib, @"dm_keep", nil, &e) : nil;
     MTL4CommandQueueDescriptor *qd = [MTL4CommandQueueDescriptor new]; qd.label = @"GPU clock keeper";
     id<MTL4CommandQueue> q = ps ? [g_dev newMTL4CommandQueueWithDescriptor:qd error:&e] : nil;
     MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.label = @"GPU clock keeper"; rd.initialCapacity = 2;
     id<MTLResidencySet> res = q ? [g_dev newResidencySetWithDescriptor:rd error:&e] : nil;
-    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 2;
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 2; ad.initializeBindings = YES;
     id<MTL4ArgumentTable> at = res ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
     id<MTLBuffer> o = at ? [g_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate] : nil;
     const uint32_t n = GK_SPIN; id<MTLBuffer> nb = o ? [g_dev newBufferWithBytes:&n length:sizeof n options:MTLResourceStorageModeShared] : nil;

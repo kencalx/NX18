@@ -79,14 +79,15 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
             if (g_present_layer_resident != layer) { [g_q4 addResidencySet:layer.residencySet]; g_present_layer_resident = layer; }
             res_commit();
             [g_rep_alloc[ai] reset];
-            [g_q4 waitForDrawable:dr];
             id<MTL4CommandBuffer> cb = g_rep_cb[ai];
             [cb beginCommandBufferWithAllocator:g_rep_alloc[ai]];
             int kind = present_encode_m4(cb, src, dr.texture, it.crop, g_rep_uv[ai], &g_fx_present, &g_aa_present);
             [cb endCommandBuffer];
             uint64_t seq = ++g_rep_n;
+            int lost = kind && !atomic_load(&g_present_discard) && gpu_gone();
+            if (lost) gpu_gone_skip();
             pthread_mutex_lock(&g_pq_mu);
-            int go = kind && !atomic_load(&g_present_discard);   // a suspend that began meanwhile: nothing more goes to the GPU (its drain counts g_pq_inflight from here)
+            int go = kind && !atomic_load(&g_present_discard) && !lost;   // a suspend or lost GPU that began meanwhile: nothing more goes to the GPU (its drain counts g_pq_inflight from here)
             if (go) {
                 g_pq_inflight++;
                 if (kind & PRESENT_AA) { g_rep_aa_ai = ai; g_rep_aa_seq = seq; }   // present_fx_idle keeps them until this command buffer has completed (rep_effect_busy)
@@ -94,25 +95,31 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
             }
             pthread_mutex_unlock(&g_pq_mu);
             if (go) {
-                MTL4CommitOptions *o = [MTL4CommitOptions new];
-                uint64_t touch_seq = g_touch_seq; uint32_t touch_drew = g_touch_drew;   // as present_now's: the touch controls drawn from the front end's latest frame
-                id<MTLTexture> keep_src = src;   // a Metal 4 command buffer retains nothing
-                [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-                    fb_in("present repeat"); (void)keep_src;
-                    if (touch_seq > atomic_load_explicit(&g_touch_done, memory_order_relaxed)) atomic_store_explicit(&g_touch_done, touch_seq, memory_order_release);
-                    uint32_t want = touch_drew && !f.error ? atomic_load_explicit(&g_touch_ack, memory_order_acquire) : 0;
-                    if (want && touch_seq_since(touch_drew, want) && atomic_compare_exchange_strong(&g_touch_ack, &want, 0)) front_touch_drawn(touch_drew);
-                    gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
-                    if (f.error) { MLOG("[RED] present repeat: command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "present repeat"); }
-                    pthread_mutex_lock(&g_pq_mu); if (seq > g_rep_done[ai]) g_rep_done[ai] = seq; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
-                    fb_out();
-                }];
-                id<MTL4CommandBuffer> buffers[] = {cb};
-                if (gpu_gone()) gpu_gone_skip(); else [g_q4 commit:buffers count:1 options:o];   // nothing more is sent to a GPU taken as lost
-                g_rep_fence[ai] = seq;
+                if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
+                    gpu_gone_skip();
+                    pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
+                } else {
+                    MTL4CommitOptions *o = [MTL4CommitOptions new];
+                    uint64_t touch_seq = g_touch_seq; uint32_t touch_drew = g_touch_drew;   // as present_now's: the touch controls drawn from the front end's latest frame
+                    id<MTLTexture> keep_src = src;   // a Metal 4 command buffer retains nothing
+                    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+                        fb_in("present repeat"); (void)keep_src;
+                        if (touch_seq > atomic_load_explicit(&g_touch_done, memory_order_relaxed)) atomic_store_explicit(&g_touch_done, touch_seq, memory_order_release);
+                        uint32_t want = touch_drew && !f.error ? atomic_load_explicit(&g_touch_ack, memory_order_acquire) : 0;
+                        if (want && touch_seq_since(touch_drew, want) && atomic_compare_exchange_strong(&g_touch_ack, &want, 0)) front_touch_drawn(touch_drew);
+                        gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
+                        if (f.error) { MLOG("[RED] present repeat: command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "present repeat"); }
+                        pthread_mutex_lock(&g_pq_mu); if (seq > g_rep_done[ai]) g_rep_done[ai] = seq; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
+                        fb_out();
+                    }];
+                    id<MTL4CommandBuffer> buffers[] = {cb};
+                    [g_q4 waitForDrawable:dr];
+                    [g_q4 commit:buffers count:1 options:o];
+                    g_rep_fence[ai] = seq;
+                    [g_q4 signalDrawable:dr];
+                    [dr present]; ok = 1;   // on the tick's own target time (the display link's drawable)
+                }
             }
-            [g_q4 signalDrawable:dr];
-            if (go) { [dr present]; ok = 1; }   // on the tick's own target time (the display link's drawable)
         }
     }
     pthread_mutex_lock(&g_pq_mu); g_rep_busy = 0; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);

@@ -50,6 +50,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         public StructuredFunction CurrentFunction { get; set; }
         private readonly Dictionary<AstOperand, Instruction> _locals = new();
+        private readonly HashSet<AstOperand> _ssaLocals = new();
+        private readonly Dictionary<AstOperand, Instruction> _ssaValues = new();
         private readonly Dictionary<int, Instruction> _funcArgs = new();
         private readonly Dictionary<int, (StructuredFunction, Instruction)> _functions = new();
 
@@ -115,6 +117,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             IsMainFunction = isMainFunction;
             MayHaveReturned = false;
             _locals.Clear();
+            _ssaLocals.Clear();
+            _ssaValues.Clear();
             _funcArgs.Clear();
         }
 
@@ -181,6 +185,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public void DeclareLocal(AstOperand local, Instruction spvLocal)
         {
             _locals.Add(local, spvLocal);
+        }
+
+        public void MarkSsaLocal(AstOperand local)
+        {
+            _ssaLocals.Add(local);
+        }
+
+        public bool IsSsaLocal(AstOperand local)
+        {
+            return _ssaLocals.Contains(local);
+        }
+
+        public void SetSsaLocal(AstOperand local, Instruction value)
+        {
+            _ssaValues[local] = value;
         }
 
         public void DeclareArgument(int argIndex, Instruction spvLocal)
@@ -295,6 +314,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public Instruction GetLocal(AggregateType dstType, AstOperand local)
         {
             AggregateType srcType = local.VarType;
+            if (_ssaValues.TryGetValue(local, out Instruction ssaValue))
+            {
+                return BitcastIfNeeded(dstType, srcType, ssaValue);
+            }
+
             return BitcastIfNeeded(dstType, srcType, Load(GetType(srcType), GetLocalPointer(local)));
         }
 

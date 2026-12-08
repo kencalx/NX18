@@ -803,193 +803,206 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        private static void CollectReachablePhis(
-            BasicBlock block,
-            Operand expr,
-            HashSet<Operand> seenOps,
-            int depth,
-            Queue<PhiNode> queue,
-            HashSet<PhiNode> seenPhis)
+        private enum TraceOutcome
         {
-            if (depth > 16 || expr == null || expr.Type != OperandType.LocalVariable || !seenOps.Add(expr))
-            {
-                return;
-            }
-
-            if (expr.AsgOp is PhiNode phi)
-            {
-                if (seenPhis.Add(phi))
-                {
-                    queue.Enqueue(phi);
-                }
-
-                return;
-            }
-
-            if (expr.AsgOp is not Operation op)
-            {
-                return;
-            }
-
-            switch (op.Inst)
-            {
-                case Instruction.Copy:
-                case Instruction.Subtract:
-                    CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
-                    return;
-                case Instruction.BitwiseAnd:
-                    if (op.GetSource(1).Type == OperandType.Constant && (uint)op.GetSource(1).Value >= 0xfffff000u)
-                    {
-                        CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
-                    }
-                    else if (op.GetSource(0).Type == OperandType.Constant && (uint)op.GetSource(0).Value >= 0xfffff000u)
-                    {
-                        CollectReachablePhis(block, op.GetSource(1), seenOps, depth + 1, queue, seenPhis);
-                    }
-                    return;
-                case Instruction.Add:
-                    if (op.GetSource(1).Type == OperandType.Constant)
-                    {
-                        CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
-                    }
-                    else if (op.GetSource(0).Type == OperandType.Constant)
-                    {
-                        CollectReachablePhis(block, op.GetSource(1), seenOps, depth + 1, queue, seenPhis);
-                    }
-                    else
-                    {
-                        CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
-                        CollectReachablePhis(block, op.GetSource(1), seenOps, depth + 1, queue, seenPhis);
-                    }
-                    return;
-            }
+            NoPointer,
+            Traced,
+            Untraced,
         }
 
-        private static bool PhiReachesBaseCb(GtsContext gtsContext, PhiNode rootPhi)
+        private static bool IsTraceableMultiTarget(SearchResult result)
         {
-            HashSet<PhiNode> seenPhis = [rootPhi];
-            Queue<PhiNode> queue = new();
-            queue.Enqueue(rootPhi);
-
-            while (queue.TryDequeue(out PhiNode phi))
-            {
-                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
-                {
-                    BasicBlock phiBlock = phi.GetBlock(srcIndex);
-                    Operand phiSource = phi.GetSource(srcIndex);
-
-                    SearchResult result = FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false);
-                    if (result.Found && (result.Handle || IsAddressCb(result.SbCbSlot)))
-                    {
-                        return true;
-                    }
-
-                    CollectReachablePhis(phiBlock, phiSource, [], 0, queue, seenPhis);
-                }
-            }
-
-            return false;
+            return result.Found && (result.Handle || IsAddressCb(result.SbCbSlot));
         }
 
-        private static bool TryPeelToPointerPhi(
+        // nxnative: cycle-safe address expression tracer for multi-target and loop-induction pointer Phis.
+        // Unwraps pointer-preserving arithmetic (Copy, Add(ptr, offset), Subtract(ptr, offset), pointer-align BitwiseAnd, ConditionalSelect)
+        // while rejecting ambiguous pointer sums (ptrA + ptrB) and non-address UBO words (which return NoPointer so uniform strides do not poison ptr + stride,
+        // while root/Phi-arm UBO pointers still fail closed to untraced raw pool lookup).
+        private static TraceOutcome TraceAddressExpr(
             GtsContext gtsContext,
-            BasicBlock block,
-            Operand expr,
-            HashSet<PhiNode> knownPointerPhis,
-            HashSet<Operand> peelSeen,
+            BasicBlock ctxBlock,
+            Operand op,
             int depth,
-            out PhiNode targetPhi)
+            HashSet<INode> activeExprs,
+            List<PhiNode> outPhis,
+            List<SearchResult> outTargets)
         {
-            if (depth > 16 || expr == null || expr.Type != OperandType.LocalVariable || !peelSeen.Add(expr))
+            if (op == null)
             {
-                targetPhi = null;
-                return false;
+                return TraceOutcome.NoPointer;
             }
 
-            if (expr.AsgOp is PhiNode directPhi)
+            if (depth > 16)
             {
-                if (knownPointerPhis.Contains(directPhi) || PhiReachesBaseCb(gtsContext, directPhi))
+                return TraceOutcome.Untraced;
+            }
+
+            op = PeelCopy(op);
+
+            if (op.AsgOp is PhiNode phi)
+            {
+                outPhis.Add(phi);
+                return TraceOutcome.Traced;
+            }
+
+            SearchResult direct = FindUniqueBaseAddressCb(gtsContext, ctxBlock, op, needsOffset: false);
+            if (IsTraceableMultiTarget(direct))
+            {
+                outTargets.Add(direct);
+                return TraceOutcome.Traced;
+            }
+
+            if (op.Type != OperandType.LocalVariable || op.AsgOp is not Operation astOp)
+            {
+                return TraceOutcome.NoPointer;
+            }
+
+            if (!activeExprs.Add(astOp))
+            {
+                return TraceOutcome.Untraced;
+            }
+
+            try
+            {
+                switch (astOp.Inst)
                 {
-                    targetPhi = directPhi;
-                    return true;
+                    case Instruction.Copy:
+                        return TraceAddressExpr(gtsContext, ctxBlock, astOp.GetSource(0), depth + 1, activeExprs, outPhis, outTargets);
+
+                    case Instruction.ConditionalSelect:
+                    {
+                        List<PhiNode> p1 = [];
+                        List<SearchResult> t1 = [];
+                        List<PhiNode> p2 = [];
+                        List<SearchResult> t2 = [];
+                        TraceOutcome r1 = TraceAddressExpr(gtsContext, ctxBlock, astOp.GetSource(1), depth + 1, activeExprs, p1, t1);
+                        TraceOutcome r2 = TraceAddressExpr(gtsContext, ctxBlock, astOp.GetSource(2), depth + 1, activeExprs, p2, t2);
+
+                        if (r1 == TraceOutcome.Traced && r2 == TraceOutcome.Traced)
+                        {
+                            outPhis.AddRange(p1);
+                            outPhis.AddRange(p2);
+                            outTargets.AddRange(t1);
+                            outTargets.AddRange(t2);
+                            return TraceOutcome.Traced;
+                        }
+
+                        if (r1 == TraceOutcome.NoPointer && r2 == TraceOutcome.NoPointer)
+                        {
+                            return TraceOutcome.NoPointer;
+                        }
+
+                        // Preserve any traced arm targets for partial multi-target + raw fallback.
+                        if (r1 == TraceOutcome.Traced)
+                        {
+                            outPhis.AddRange(p1);
+                            outTargets.AddRange(t1);
+                        }
+                        if (r2 == TraceOutcome.Traced)
+                        {
+                            outPhis.AddRange(p2);
+                            outTargets.AddRange(t2);
+                        }
+                        return TraceOutcome.Untraced;
+                    }
+
+                    case Instruction.Add:
+                    {
+                        List<PhiNode> p0 = [];
+                        List<SearchResult> t0 = [];
+                        List<PhiNode> p1 = [];
+                        List<SearchResult> t1 = [];
+                        TraceOutcome r0 = TraceAddressExpr(gtsContext, ctxBlock, astOp.GetSource(0), depth + 1, activeExprs, p0, t0);
+                        TraceOutcome r1 = TraceAddressExpr(gtsContext, ctxBlock, astOp.GetSource(1), depth + 1, activeExprs, p1, t1);
+
+                        if (r0 == TraceOutcome.Untraced || r1 == TraceOutcome.Untraced)
+                        {
+                            return TraceOutcome.Untraced;
+                        }
+
+                        if (r0 == TraceOutcome.Traced && r1 == TraceOutcome.Traced)
+                        {
+                            // Sum of two pointers: neither is a single base.
+                            return TraceOutcome.Untraced;
+                        }
+
+                        if (r0 == TraceOutcome.Traced)
+                        {
+                            outPhis.AddRange(p0);
+                            outTargets.AddRange(t0);
+                            return TraceOutcome.Traced;
+                        }
+
+                        if (r1 == TraceOutcome.Traced)
+                        {
+                            outPhis.AddRange(p1);
+                            outTargets.AddRange(t1);
+                            return TraceOutcome.Traced;
+                        }
+
+                        return TraceOutcome.NoPointer;
+                    }
+
+                    case Instruction.Subtract:
+                    {
+                        List<PhiNode> p0 = [];
+                        List<SearchResult> t0 = [];
+                        List<PhiNode> p1 = [];
+                        List<SearchResult> t1 = [];
+                        TraceOutcome r0 = TraceAddressExpr(gtsContext, ctxBlock, astOp.GetSource(0), depth + 1, activeExprs, p0, t0);
+                        TraceOutcome r1 = TraceAddressExpr(gtsContext, ctxBlock, astOp.GetSource(1), depth + 1, activeExprs, p1, t1);
+
+                        if (r0 == TraceOutcome.Traced && r1 == TraceOutcome.NoPointer)
+                        {
+                            outPhis.AddRange(p0);
+                            outTargets.AddRange(t0);
+                            return TraceOutcome.Traced;
+                        }
+
+                        if (r0 == TraceOutcome.NoPointer && r1 == TraceOutcome.NoPointer)
+                        {
+                            return TraceOutcome.NoPointer;
+                        }
+
+                        return TraceOutcome.Untraced;
+                    }
+
+                    case Instruction.BitwiseAnd:
+                    {
+                        Operand s0 = astOp.GetSource(0);
+                        Operand s1 = astOp.GetSource(1);
+                        if (s1.Type == OperandType.Constant && s1.Value < 0 && s1.Value >= -4096)
+                        {
+                            return TraceAddressExpr(gtsContext, ctxBlock, s0, depth + 1, activeExprs, outPhis, outTargets);
+                        }
+                        if (s0.Type == OperandType.Constant && s0.Value < 0 && s0.Value >= -4096)
+                        {
+                            return TraceAddressExpr(gtsContext, ctxBlock, s1, depth + 1, activeExprs, outPhis, outTargets);
+                        }
+                        return TraceOutcome.NoPointer;
+                    }
+
+                    default:
+                        return TraceOutcome.NoPointer;
                 }
-
-                targetPhi = null;
-                return false;
             }
-
-            if (expr.AsgOp is not Operation op)
+            finally
             {
-                targetPhi = null;
-                return false;
-            }
-
-            switch (op.Inst)
-            {
-                case Instruction.Copy:
-                case Instruction.Subtract:
-                    return TryPeelToPointerPhi(gtsContext, block, op.GetSource(0), knownPointerPhis, peelSeen, depth + 1, out targetPhi);
-                case Instruction.BitwiseAnd:
-                    if (op.GetSource(1).Type == OperandType.Constant && (uint)op.GetSource(1).Value >= 0xfffff000u)
-                    {
-                        return TryPeelToPointerPhi(gtsContext, block, op.GetSource(0), knownPointerPhis, peelSeen, depth + 1, out targetPhi);
-                    }
-                    if (op.GetSource(0).Type == OperandType.Constant && (uint)op.GetSource(0).Value >= 0xfffff000u)
-                    {
-                        return TryPeelToPointerPhi(gtsContext, block, op.GetSource(1), knownPointerPhis, peelSeen, depth + 1, out targetPhi);
-                    }
-                    targetPhi = null;
-                    return false;
-                case Instruction.Add:
-                    Operand s0 = op.GetSource(0);
-                    Operand s1 = op.GetSource(1);
-
-                    if (s1.Type == OperandType.Constant)
-                    {
-                        return TryPeelToPointerPhi(gtsContext, block, s0, knownPointerPhis, peelSeen, depth + 1, out targetPhi);
-                    }
-                    if (s0.Type == OperandType.Constant)
-                    {
-                        return TryPeelToPointerPhi(gtsContext, block, s1, knownPointerPhis, peelSeen, depth + 1, out targetPhi);
-                    }
-
-                    bool ok0 = TryPeelToPointerPhi(gtsContext, block, s0, knownPointerPhis, [.. peelSeen], depth + 1, out PhiNode phi0);
-                    bool ok1 = TryPeelToPointerPhi(gtsContext, block, s1, knownPointerPhis, [.. peelSeen], depth + 1, out PhiNode phi1);
-
-                    if (ok0 && !ok1)
-                    {
-                        targetPhi = phi0;
-                        return true;
-                    }
-                    if (ok1 && !ok0)
-                    {
-                        targetPhi = phi1;
-                        return true;
-                    }
-                    if (ok0 && ok1 && phi0 == phi1)
-                    {
-                        targetPhi = phi0;
-                        return true;
-                    }
-
-                    targetPhi = null;
-                    return false;
-                default:
-                    targetPhi = null;
-                    return false;
+                activeExprs.Remove(astOp);
             }
         }
 
-        private static void TracePointerTargets(
+        private static void CollectMultiTargetCbs(
             GtsContext gtsContext,
             BasicBlock block,
             Operand globalAddress,
-            Dictionary<Operand, bool> domConstraints,
             List<uint> targetCbs,
             out bool untraced)
         {
             Queue<PhiNode> phis = new();
             HashSet<PhiNode> visited = [];
+            HashSet<INode> activeExprs = [];
             bool hasUntraced = false;
 
             void AddTarget(SearchResult result)
@@ -1009,23 +1022,34 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
             }
 
-            SearchResult direct = FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: false);
-            if (direct.Found)
+            void TraceAndEnqueue(BasicBlock ctxBlock, Operand expr)
             {
-                AddTarget(direct);
-                untraced = hasUntraced;
-                return;
+                List<PhiNode> foundPhis = [];
+                List<SearchResult> foundTargets = [];
+                TraceOutcome outcome = TraceAddressExpr(gtsContext, ctxBlock, expr, 0, activeExprs, foundPhis, foundTargets);
+
+                foreach (SearchResult sr in foundTargets)
+                {
+                    AddTarget(sr);
+                }
+
+                foreach (PhiNode p in foundPhis)
+                {
+                    if (visited.Add(p))
+                    {
+                        phis.Enqueue(p);
+                    }
+                }
+
+                if (outcome != TraceOutcome.Traced)
+                {
+                    hasUntraced = true;
+                }
             }
 
-            if (TryPeelToPointerPhi(gtsContext, block, globalAddress, visited, [], 0, out PhiNode rootPhi) && visited.Add(rootPhi))
-            {
-                phis.Enqueue(rootPhi);
-            }
-            else
-            {
-                untraced = true;
-                return;
-            }
+            TraceAndEnqueue(block, globalAddress);
+
+            Dictionary<Operand, bool> domConstraints = phis.Count > 0 ? CollectDomBranchConstraints(block) : null;
 
             while (phis.TryDequeue(out PhiNode phi))
             {
@@ -1041,41 +1065,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     }
 
                     checkedCount++;
-                    Operand phiSource = phi.GetSource(srcIndex);
-
-                    SearchResult result = FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false);
-
-                    if (result.Found)
-                    {
-                        AddTarget(result);
-                    }
-                    else if (TryPeelToPointerPhi(gtsContext, phiBlock, phiSource, visited, [], 0, out PhiNode phi2))
-                    {
-                        if (visited.Add(phi2))
-                        {
-                            phis.Enqueue(phi2);
-                        }
-                    }
-                    else
-                    {
-                        hasUntraced = true;
-                    }
+                    TraceAndEnqueue(phiBlock, phi.GetSource(srcIndex));
                 }
             }
 
+            targetCbs.Sort();
             untraced = hasUntraced || targetCbs.Count == 0;
-        }
-
-        private static bool NeedsRawLookup(GtsContext gtsContext, BasicBlock block, Operand globalAddress)
-        {
-            if (FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: true).Found)
-            {
-                return false;
-            }
-
-            List<uint> targetCbs = [];
-            TracePointerTargets(gtsContext, block, globalAddress, CollectDomBranchConstraints(block), targetCbs, out bool untraced);
-            return targetCbs.Count == 0 || untraced;
         }
 
         private static bool TryGenerateMultiTargetStorageOp(
@@ -1090,10 +1085,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         {
             List<uint> targetCbs = [];
             raw = false;
-            Dictionary<Operand, bool> domConstraints = CollectDomBranchConstraints(block);
-            TracePointerTargets(gtsContext, block, operation.GetSource(0), domConstraints, targetCbs, out bool untraced);
-
-            targetCbs.Sort();
+            CollectMultiTargetCbs(gtsContext, block, operation.GetSource(0), targetCbs, out bool untraced);
 
             // nxnative: an address that is a storage buffer's on some paths and one the shader loaded from memory on others (PRAGMATA's cluster culling 251426e9d44fd558 reads each
             // instance's mesh header either at an offset of its push+0x170 buffer or at an address from the table at push+0x110, in other pools) misses every traced buffer on the
@@ -1941,7 +1933,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             List<uint> targetCbs = [];
-            TracePointerTargets(gtsContext, block, operation.GetSource(0), null, targetCbs, out _);
+            CollectMultiTargetCbs(gtsContext, block, operation.GetSource(0), targetCbs, out _);
             return targetCbs.Count == 0;
         }
 
@@ -2215,9 +2207,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             continue;
                         }
                     }
-                    if (NeedsRawLookup(gtsContext, block, op.GetSource(0)))
+                    if (!FindUniqueBaseAddressCb(gtsContext, block, op.GetSource(0), needsOffset: false).Found)
                     {
-                        if (++sites >= 2)
+                        List<uint> targetCbs = [];
+                        CollectMultiTargetCbs(gtsContext, block, op.GetSource(0), targetCbs, out bool untraced);
+                        if ((untraced || targetCbs.Count == 0) && ++sites >= 2)
                         {
                             return sites;
                         }

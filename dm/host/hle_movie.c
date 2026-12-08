@@ -332,9 +332,12 @@ vpx_codec_err_t md_vpx_open(vpx_codec_ctx_t *ctx, int vp9, unsigned w, unsigned 
 }
 // I420 (libvpx) or NV12 (VideoToolbox, hle_movie_vp9.c) → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
 void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    if (!im || !dst || w <= 0 || h <= 0 || !im->planes[0] || !im->planes[1] || (im->fmt != VPX_IMG_FMT_NV12 && !im->planes[2])) return;
     int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
+    if (cw < 0) cw = 0;
+    if (ch < 0) ch = 0;
     if (cw < w || ch < h) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }
-    for (int y = 0; y < ch; y++) memcpy(dst + (size_t)y * w, im->planes[0] + (size_t)y * im->stride[0], cw);
+    for (int y = 0; y < ch; y++) memcpy(dst + (size_t)y * w, im->planes[0] + (size_t)y * im->stride[0], (size_t)cw);
     int cw2 = (cw + 1) / 2, ch2 = (ch + 1) / 2;
     if (im->fmt == VPX_IMG_FMT_NV12) {   // the chroma already interleaved: one byte per luma column
         size_t uvb = (size_t)cw2 * 2; if (uvb > (size_t)w) uvb = (size_t)w;
@@ -345,18 +348,21 @@ void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
         const uint8_t *u = im->planes[1] + (size_t)y * im->stride[1], *v = im->planes[2] + (size_t)y * im->stride[2];
         uint8_t *o = dst + (size_t)w * h + (size_t)y * w;
         int x = 0;
-        for (; x + 16 <= cw2; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
+        for (; x + 16 <= cw2 && 2 * (x + 16) <= w; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
         for (; x < cw2 && 2 * x + 1 < w; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
     }
 }
 // I420 or NV12 → RGBA (native texture mode): by the colour space and range the picture declares (VP9 colour config; when undeclared BT.709 from 720 lines up, else BT.601), 16-bit fixed point; a smaller picture is padded with black, a larger one cropped
 void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    if (!im || !dst || w <= 0 || h <= 0 || !im->planes[0] || !im->planes[1] || !im->planes[2]) return;
     int full = im->range == VPX_CR_FULL_RANGE, b709 = im->cs == VPX_CS_BT_709 || (im->cs == VPX_CS_UNKNOWN && h >= 720);
     double ky = full ? 1.0 : 255.0 / 219.0, kc = full ? 1.0 : 255.0 / 224.0;
     double rv = b709 ? 1.5748 : 1.402, gu = b709 ? 0.1873 : 0.3441, gv = b709 ? 0.4681 : 0.7141, bu = b709 ? 1.8556 : 1.772;
     int Y = (int)(ky * 65536), RV = (int)(rv * kc * 65536), GU = (int)(gu * kc * 65536), GV = (int)(gv * kc * 65536), BU = (int)(bu * kc * 65536), y0 = full ? 0 : 16;
     int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
-    if (cw < w || ch < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
+    if (cw < 0) cw = 0;
+    if (ch < 0) ch = 0;
+    if (cw < w || ch < h) { uint32_t blk = 0xff000000u; for (size_t i = 0; i < (size_t)w * h; i++) memcpy(dst + i * 4, &blk, 4); }
     #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
     int cs = im->fmt == VPX_IMG_FMT_NV12 ? 2 : 1;   // bytes from one chroma sample to the next: NV12's U and V interleave (planes[2] = planes[1] + 1)
     for (int y = 0; y < ch; y++) {
@@ -382,9 +388,10 @@ static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
     if (last->fmt != VPX_IMG_FMT_I420 && last->fmt != VPX_IMG_FMT_NV12) { if (!d->red_img++) LOG("[RED] movie: %s picture format %#x is not I420 (4:2:0 8-bit), outputting a black frame", codec, last->fmt); return 0; }
     d->vpx_cs = last->cs; d->vpx_full = last->range == VPX_CR_FULL_RANGE;
     if ((int)last->d_w != d->w || (int)last->d_h != d->h) { if (!d->red_img++) LOG("[RED] movie: %s picture %u×%u does not match the output %d×%d (first case), cropping / padding with black", codec, last->d_w, last->d_h, d->w, d->h); }
+    if (d->w <= 0 || d->h <= 0 || d->w > 8192 || d->h > 8192) return 0;
     int rgba = d->fmt == MD_FMT_ABGR;
     size_t need = (size_t)d->w * d->h * (rgba ? 4 : 3) / (rgba ? 1 : 2);
-    if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }   // a Configure after Reset may change the size
+    if (d->out[slot].cap < need) { uint8_t *nb = malloc(need); if (!nb) return 0; free(d->out[slot].frm); d->out[slot].frm = nb; d->out[slot].cap = need; }   // a Configure after Reset may change the size
     if (rgba) md_rgba(last, d->out[slot].frm, d->w, d->h); else md_nv12(last, d->out[slot].frm, d->w, d->h);
     return 1;
 }
@@ -392,9 +399,14 @@ static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
 // The demuxer hands over raw Vorbis packets (WebM blocks); stb_vorbis reads Ogg pages, so each packet goes in as one page of its own: the three headers first
 // (identification and setup from Configure, a comment header made up here: stb_vorbis only checks its type), then one page per audio packet. The page CRC is filled in:
 // stb_vorbis checks it while resynchronising after an error
+static uint32_t g_ogg_crc_tbl[256];
+static pthread_once_t g_ogg_crc_once = PTHREAD_ONCE_INIT;
+static void ogg_crc_init(void) {
+    for (uint32_t i = 0; i < 256; i++) { uint32_t r = i << 24; for (int k = 0; k < 8; k++) r = r & 0x80000000u ? r << 1 ^ 0x04c11db7u : r << 1; g_ogg_crc_tbl[i] = r; }
+}
 static uint32_t ogg_crc(const uint8_t *p, size_t n) {
-    static uint32_t t[256]; if (!t[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t r = i << 24; for (int k = 0; k < 8; k++) r = r & 0x80000000u ? r << 1 ^ 0x04c11db7u : r << 1; t[i] = r; }
-    uint32_t c = 0; for (size_t i = 0; i < n; i++) c = c << 8 ^ t[(c >> 24 ^ p[i]) & 0xff]; return c;
+    pthread_once(&g_ogg_crc_once, ogg_crc_init);
+    uint32_t c = 0; for (size_t i = 0; i < n; i++) c = c << 8 ^ g_ogg_crc_tbl[(c >> 24 ^ p[i]) & 0xff]; return c;
 }
 static size_t ogg_page(mdec_t *d, uint8_t *out, const uint8_t *pkt, int n, int bos) {   // out needs n + 27 + 255 bytes; n < 65025
     int seg = n / 255 + 1; uint8_t *h = out;
@@ -409,6 +421,7 @@ static size_t ogg_page(mdec_t *d, uint8_t *out, const uint8_t *pkt, int n, int b
 }
 static int md_vorbis_open(mdec_t *d) {
     if (!d->vhdr[0] || !d->vhdr[1]) { if (!d->red_vb++) LOG("[RED] movie: the Vorbis decoder got no headers (csd-0 / csd-1), outputting silence"); return 0; }
+    if (d->vhdr_n[0] <= 0 || d->vhdr_n[0] >= 65025 || d->vhdr_n[1] <= 0 || d->vhdr_n[1] >= 65025) { if (!d->red_vb++) LOG("[RED] movie: Vorbis headers too large (%d / %d bytes), outputting silence", d->vhdr_n[0], d->vhdr_n[1]); return 0; }
     static const uint8_t comment[] = {3, 'v', 'o', 'r', 'b', 'i', 's', 0, 0, 0, 0, 0, 0, 0, 0, 1};
     size_t cap = (size_t)d->vhdr_n[0] + d->vhdr_n[1] + sizeof comment + 3 * (27 + 255); uint8_t *buf = malloc(cap); if (!buf) return 0;
     d->ogg_seq = 0; d->ogg_gran = 0;
@@ -424,7 +437,7 @@ static int md_vorbis_emit(mdec_t *d, int slot, size_t vals) {
     if (vals > d->hold_n) vals = d->hold_n;
     if (!vals) return 0;
     size_t need = vals * sizeof *d->hold;
-    if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
+    if (d->out[slot].cap < need) { uint8_t *nb = malloc(need); if (!nb) return 0; free(d->out[slot].frm); d->out[slot].frm = nb; d->out[slot].cap = need; }
     memcpy(d->out[slot].frm, d->hold, need);
     d->out[slot].bytes = need; d->hold_n -= vals;
     if (d->hold_n) memmove(d->hold, d->hold + vals, d->hold_n * sizeof *d->hold);
@@ -443,7 +456,7 @@ static int md_vorbis_blocksize(const stb_vorbis *f, const uint8_t *p, int n) {
 // Samples still kept after the last packet lie past the centre of its window: the specification has none there, so they are dropped
 static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
     if (!d->vb && !md_vorbis_open(d)) return 0;
-    if (n >= 65025) { if (!d->red_vb++) LOG("[RED] movie: Vorbis packet of %d bytes, larger than a page", n); return 0; }
+    if (n <= 0 || n >= 65025) { if (!d->red_vb++) LOG("[RED] movie: Vorbis packet of %d bytes, out of page bounds", n); return 0; }
     uint8_t *page = malloc((size_t)n + 27 + 255); if (!page) return 0;
     size_t len = ogg_page(d, page, p, n, 0);
     int cur = md_vorbis_blocksize(d->vb, p, n), prev = d->vb_prev;
@@ -455,7 +468,7 @@ static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
     size_t vals = (size_t)ns * ch;
     if (d->hold_cap < d->hold_n + vals) { int16_t *h = realloc(d->hold, (d->hold_n + vals) * sizeof *h); if (!h) return 0; d->hold = h; d->hold_cap = d->hold_n + vals; }
     int16_t *o = d->hold + d->hold_n;
-    for (int i = 0; i < ns; i++) for (int c = 0; c < ch; c++) { float v = pcm[c][i] * 32767.0f; o[i * ch + c] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v); }
+    for (int i = 0; i < ns; i++) for (int c = 0; c < ch; c++) { float v = pcm[c][i] * 32767.0f; if (!(v == v)) v = 0.0f; o[i * ch + c] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v); }
     d->hold_n += vals;
     return md_vorbis_emit(d, slot, (size_t)((prev + cur) / 4) * ch);
 }
@@ -580,8 +593,8 @@ static int md_aac_open(mdec_t *d) {
 // one packet → PCM16 interleaved in the slot; 1 when there are samples (the decoder's start-up delay may give none for the first packet)
 static int md_aac(mdec_t *d, const uint8_t *p, int n, int slot) {
     if (!d->aac && !md_aac_open(d)) return 0;
-    if (n <= 0) return 0;
-    if (d->out[slot].cap < MD_PCM_CAP) { free(d->out[slot].frm); d->out[slot].frm = malloc(MD_PCM_CAP); d->out[slot].cap = MD_PCM_CAP; }
+    if (n <= 0 || d->ch <= 0 || d->ch > 16) return 0;
+    if (d->out[slot].cap < MD_PCM_CAP) { uint8_t *nb = malloc(MD_PCM_CAP); if (!nb) return 0; free(d->out[slot].frm); d->out[slot].frm = nb; d->out[slot].cap = MD_PCM_CAP; }
     d->aac_pkt = p; d->aac_pkt_n = (UInt32)n;
     UInt32 frames = (UInt32)(MD_PCM_CAP / (2 * d->ch));
     AudioBufferList ob = {1, {{(UInt32)d->ch, frames * 2u * d->ch, d->out[slot].frm}}};
@@ -598,9 +611,9 @@ static void md_avc_open(mdec_t *d) { if (!d->avc) { d->avc = mavc_new(&d->vt); i
 static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     md_avc_open(d);
     if (!take_only && n > 0) mavc_decode(d->avc, p, n, d->jpts);
-    if (d->w <= 0 || d->h <= 0) return 0;
+    if (d->w <= 0 || d->h <= 0 || d->w > 8192 || d->h > 8192) return 0;
     size_t need = (size_t)d->w * d->h * (d->fmt == MD_FMT_ABGR ? 4 : 3) / (d->fmt == MD_FMT_ABGR ? 1 : 2);
-    if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
+    if (d->out[slot].cap < need) { uint8_t *nb = malloc(need); if (!nb) return 0; free(d->out[slot].frm); d->out[slot].frm = nb; d->out[slot].cap = need; }
     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
 }
 static void md_close(mdec_t *d) { if (d->vpx) { d->vp9_vt += mvpx_vt_streams(d->vpx); d->vp9_falls += mvpx_fallbacks(d->vpx); mvpx_free(d->vpx); d->vpx = NULL; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
@@ -825,9 +838,9 @@ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configur
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (MD_AUDIO(d)) {   // codec-specific data as Android's MediaCodec takes it: Vorbis csd-0 = identification header, csd-1 = setup header; AAC csd-0 = AudioSpecificConfig
         for (int k = 0; k < 2 && md; k++) { void *b = NULL; char key[8]; snprintf(key, sizeof key, "csd-%d", k);
-            if (G.find_buf(md, key, &b) && b && G.data(b) && G.size(b)) { size_t n = G.size(b); free(d->vhdr[k]); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], G.data(b), n); d->vhdr_n[k] = (int)n; } }
+            if (G.find_buf(md, key, &b) && b && G.data(b) && G.size(b)) { size_t n = G.size(b); if (n < 65025) { uint8_t *nb = malloc(n); if (nb) { free(d->vhdr[k]); d->vhdr[k] = nb; memcpy(d->vhdr[k], G.data(b), n); d->vhdr_n[k] = (int)n; } } } }
         int ch = 0, rate = 0; if (md) { G.find_i32(md, "channel-count", &ch); G.find_i32(md, "sample-rate", &rate); }
-        if (ch > 0) d->ch = ch; if (rate > 0) d->rate = rate;
+        if (ch > 0 && ch <= 16) d->ch = ch; if (rate > 0 && rate <= 384000) d->rate = rate;
         MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1]);
         return 0;
     }
@@ -838,7 +851,7 @@ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configur
         if (G.find_buf(md, "avcc", &b) && b && G.data(b) && G.size(b)) mavc_avcc(d->avc, G.data(b), G.size(b));
     }
     int w = 0, h = 0; if (md) { G.find_i32(md, "width", &w); G.find_i32(md, "height", &h); }
-    dm_host_mutex_lock(&d->mu); if (w > 0 && h > 0 && !d->fmt_sent) { d->w = w; d->h = h; } pthread_mutex_unlock(&d->mu);
+    dm_host_mutex_lock(&d->mu); if (w > 0 && h > 0 && w <= 8192 && h <= 8192 && !d->fmt_sent) { d->w = w; d->h = h; } pthread_mutex_unlock(&d->mu);
     MD_TRACE(d, 0, "Configure: MediaData width %d height %d", w, h);
     return 0;
 }
@@ -1056,13 +1069,14 @@ HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output
         // frame-sized answer for clients such as Mario vs. Donkey Kong that append the
         // entire allocation to AudioOut, irrespective of the decoded byte count.
         *size = MD_PCM_CAP;
-        if (d->type == MD_TYPE_AAC && d->ch > 0)
+        if (d->type == MD_TYPE_AAC && d->ch > 0 && d->ch <= 16)
             *size = (d->aac_sdk_capacity || sbr ? 4096 : 2048) * d->ch;
         *mode = d->out_align ? d->out_align : d->mode;
         MD_TRACE(d, 11, "GetOutputBufferSize → %d (PCM)", *size); return 0;
     }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
-    *size = stride * slice * 3 / 2; *mode = d->out_align ? d->out_align : d->mode;   // the SDK fills the second output with the decoder mode (SDK 3: an alignment)
+    int64_t bytes = (int64_t)stride * slice * 3 / 2;
+    *size = bytes > INT_MAX ? INT_MAX : (int)bytes; *mode = d->out_align ? d->out_align : d->mode;   // the SDK fills the second output with the decoder mode (SDK 3: an alignment)
     MD_TRACE(d, 11, "GetOutputBufferSize → %d (%d×%d)", *size, w, h);
     return 0;
 }
@@ -1096,11 +1110,11 @@ static int md_out_tex(mdec_t *d, int i, void *buf) {
     int w = d->w < tw ? d->w : tw, h = d->h < th ? d->h : th;
     // No picture (an end-of-stream output): nothing is drawn and the texture keeps the last frame, as the SDK's consumer has no frame to draw. A black frame here flashed at the
     // end of every loop of Big Brain Academy: Brain vs. Brain's activity previews, which read the end-of-stream output's buffer
-    if (d->out[i].pic && d->out[i].frm) {
+    if (d->out[i].pic && d->out[i].frm && w > 0 && h > 0 && d->w > 0 && d->out[i].cap >= (size_t)d->w * h * 4) {
         const uint8_t *src = d->out[i].frm;
         if (bgr) {   // into a copy: the slot's picture stays RGBA for another GetOutputBuffer of the same slot
             size_t n = (size_t)d->w * h * 4;
-            if (d->bgra_cap < n) { free(d->bgra); d->bgra = malloc(n); d->bgra_cap = n; }
+            if (d->bgra_cap < n) { uint8_t *nb = malloc(n); if (!nb) return 0x100b; free(d->bgra); d->bgra = nb; d->bgra_cap = n; }
             for (size_t k = 0; k < n; k += 4) { d->bgra[k] = src[k + 2]; d->bgra[k + 1] = src[k + 1]; d->bgra[k + 2] = src[k]; d->bgra[k + 3] = src[k + 3]; }
             src = d->bgra;
         }
@@ -1138,7 +1152,7 @@ HLE_FORCE("_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE", "movie decoder: ge
     size_t need = (size_t)stride * slice * 3 / 2, cap = G.cap(buf);
     uint8_t *p = G.data(buf);
     if (!p || cap < need) { LOG("[RED] movie: client output buffer is %zu bytes, a frame needs %zu", cap, need); G.set_range(buf, 0, 0); return 0x100b; }
-    if (d->out[i].pic && d->out[i].frm) memcpy(p, d->out[i].frm, need);
+    if (d->out[i].pic && d->out[i].frm && d->out[i].cap >= need) memcpy(p, d->out[i].frm, need);
     else { memset(p, 16, (size_t)stride * slice); memset(p + (size_t)stride * slice, 128, need - (size_t)stride * slice); }
     G.set_range(buf, 0, (int)need);
     MD_TRACE(d, 12, "GetOutputBuffer index %d → %zu bytes%s", i, need, d->out[i].pic ? "" : " (black frame)");

@@ -32,6 +32,7 @@ METAL_MAX_VERTICES, METAL_MAX_PRIMITIVES = 256, 512   # a Metal mesh's limits
 METAL_MAX_GRID = abi.MESH_GRID   # mesh threadgroups an object threadgroup may launch
 METAL_MAX_SHARED = 0x8000   # threadgroup memory of a Metal function
 SPILL_MIN = 6000   # bytes of stage memory from which a mesh shader's array is a device slice (to_stage): measured gain 20-46 % from 6.5 KB, none at 5.3 KB
+VSOA_MAX_WORDS = 128   # max per-lane uints promoted to thread-private dm_vsoa[] (keeps register footprint bounded; OOT Model.Product max is 82)
 
 
 def is_stage(ctl):
@@ -267,6 +268,292 @@ def _try_direct_payload(pre, body_rest, mem, words, out_w, inp_w, pay_w):
     return new_pre, ''.join(nb), real_words
 
 
+def _try_private_vertex_soa(pre, body_rest, mem, words, out_w, inp_w, pay_w, v_blocks, v_comps, prim_b, use_direct_pay):
+    """Fail-closed lane-private vertex SoA promotion for 32-thread mesh shaders whose stage_mem would otherwise spill (>= SPILL_MIN).
+    Proves:
+      1. Zero reads from the vertex SoA range [out_w .. p_out_w) (only < out_w payload/wg or >= p_out_w post-vertex reads).
+      2. Every byte-store helper taking stage_mem writes strictly at byte offsets >= p_out_w * 4.
+      3. Every direct store into [out_w .. p_out_w) is provably lane-local: either `v = lid + 32*k` or unconditional
+         `v = min(lid + 32*k, M)` with workgroup-uniform M and full block coverage 0..v_blocks-1 (zero early returns).
+    Promotes [out_w .. p_out_w) (`v_blocks * v_comps * 32` words = 4-16 KB) into a thread-private register array
+    `thread uint dm_vsoa[v_blocks * v_comps] = {0u};` indexed exclusively by compile-time constants, shrinking stage_mem
+    to only [p_out_w .. words) (or [0..out_w) + [p_out_w..words) without direct_pay) below SPILL_MIN.
+    Returns (new_pre, new_body, new_words, new_p_out_w, new_prim_b, vsoa_len) on success, or None (fail-closed)."""
+    vsoa_len = v_blocks * v_comps
+    if v_blocks < 1 or v_comps < 1 or vsoa_len > VSOA_MAX_WORDS: return None
+    vsoa_words = vsoa_len * BLOCK
+    v_stride_b = v_comps * BLOCK * 4
+    p_out_w = out_w + vsoa_words
+    if words <= p_out_w: return None
+    shift_w = p_out_w if use_direct_pay else vsoa_words
+    new_words = words - shift_w
+    if new_words <= 0 or new_words * 4 >= SPILL_MIN: return None
+    # Reject raw address-of stage_mem in body
+    if re.search(r'&\s*%s\b' % re.escape(mem), body_rest): return None
+    # Verify every helper taking stage_mem only performs the known byte-store cast `((threadgroup uchar*)&harg[0])[expr]`
+    helper_pat = re.compile(r'threadgroup\s+spvUnsafeArray<uint,\s*%d>&\s*(\w+)' % words)
+    helper_names = set()
+    for hm in helper_pat.finditer(pre):
+        harg = hm.group(1)
+        # Capture helper function name preceding its parameter list
+        p_open = pre.rfind('(', 0, hm.start())
+        if p_open < 0: return None
+        fn_m = re.search(r'\b(\w+)\s*$', pre[max(0, p_open - 80):p_open])
+        if not fn_m: return None
+        helper_names.add(fn_m.group(1))
+        bo = pre.find('{', hm.end())
+        if bo < 0: return None
+        d, j = 1, bo + 1
+        while j < len(pre) and d:
+            d += (pre[j] == '{') - (pre[j] == '}'); j += 1
+        if d: return None
+        hbody = pre[bo:j]
+        bstore = re.compile(r'\(\(threadgroup\s+uchar\*\)\s*&%s\[0\]\)\[' % re.escape(harg))
+        n_bs = len(bstore.findall(hbody))
+        if n_bs == 0 or len(re.findall(r'\b%s\b' % re.escape(harg), hbody)) != n_bs:
+            return None
+    # Build single-assignment local definition map in body_rest
+    writes = {}
+    for wm in re.finditer(r'(?<![\w.])(_\d+)\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)', body_rest):
+        v = wm.group(1); writes[v] = writes.get(v, 0) + 1
+    addr_v = set(re.findall(r'(?<!&)&(?!&)\s*(_\d+)\b', body_rest))
+    defs = {}
+    for dm in re.finditer(r'^\s*(?:const\s+)?([\w<>]+)\s+(_\d+)\s*=\s*([^;\n]+);', body_rest, re.M):
+        v, rhs = dm.group(2), dm.group(3).strip()
+        if writes.get(v, 0) == 1 and v not in addr_v:
+            defs[v] = rhs
+    # Track brace depth at every char offset (to verify unconditional top-level execution for clamped stores)
+    # Build prefix brace depth per line start for O(log N) lookup
+    import bisect
+    lines = body_rest.split('\n')
+    line_starts, line_depths = [], []
+    cur_d, p0 = 0, 0
+    for ln in lines:
+        line_starts.append(p0); p0 += len(ln) + 1
+        line_depths.append(cur_d)
+        cur_d += ln.count('{') - ln.count('}')
+    has_return = bool(re.search(r'\breturn\b', body_rest))
+    # Workgroup-uniformity prover (fail-closed): rejects any lane-ID, ballot, shuffle, unknown or multi-write dependency
+    memo_u = {}
+    def is_uniform(expr, depth=0, seen=()):
+        if depth > 25: return False
+        if 'gl_SubgroupInvocationID' in expr or 'gl_LocalInvocationID' in expr: return False
+        if 'ballot' in expr or 'Shuffle' in expr or 'simd_' in expr: return False
+        # Any read of mem[...] inside a uniform expression must itself be a verified payload/wg read (< out_w)
+        for rm in re.finditer(r'\b%s\[([^\]]+)\]' % re.escape(mem), expr):
+            if not is_safe_payload_read(rm.group(1).strip()): return False
+        for v in re.findall(r'\b(_\d+)\b', expr):
+            if v == mem: continue
+            if v in seen: return False
+            if v in memo_u:
+                if not memo_u[v]: return False
+                continue
+            if v not in defs: return False
+            u = is_uniform(defs[v], depth + 1, seen + (v,))
+            memo_u[v] = u
+            if not u: return False
+        return True
+    # Verify a read index `ridx` is strictly a workgroup/payload read in [0 .. out_w)
+    def is_safe_payload_read(ridx):
+        s = ridx.strip()
+        if s.isdigit(): return int(s) < out_w
+        if s.endswith('u') and s[:-1].isdigit(): return int(s[:-1]) < out_w
+        if not use_direct_pay: return False
+        # Task-payload indexed read emitted by ISBERD mode 0x38: `int(uint((as_type<int>(_wg) << 2 | * 4) + C) >> uint(2))`
+        m_pr = re.fullmatch(r'int\(uint\(\((?:as_type<int>\()?(_\d+)\)?\s*(?:<<\s*2|\*\s*4)\)\s*\+\s*(\d+)\)\s*>>\s*uint\(2\)\)', s)
+        if m_pr:
+            wg_v, c_b = m_pr.group(1), int(m_pr.group(2))
+            if inp_w * 4 <= c_b < out_w * 4 and wg_v in defs:
+                if re.fullmatch(r'(?:as_type<\w+>\()?%s\[%du?\]\)?' % (re.escape(mem), inp_w), defs[wg_v].strip()):
+                    return True
+        return False
+    # Match `lid + 32*k` (returns block k in 0..v_blocks-1, else None)
+    def match_lid_plus_32k(expr, depth=0):
+        if depth > 6: return None
+        e = expr.strip()
+        for pat in (r'^as_type<\w+>\((.+)\)$', r'^(?:u?int)\((.+)\)$', r'^\((.+)\)$'):
+            mm = re.fullmatch(pat, e)
+            if mm: return match_lid_plus_32k(mm.group(1), depth + 1)
+        if e in ('gl_SubgroupInvocationID', 'gl_LocalInvocationID.x'): return 0
+        m_add = re.fullmatch(r'(.+?)\s*\+\s*(\d+)u?', e)
+        if m_add:
+            sub = match_lid_plus_32k(m_add.group(1), depth + 1)
+            kv = int(m_add.group(2))
+            if sub is not None and kv % BLOCK == 0: return sub + (kv // BLOCK)
+        m_add2 = re.fullmatch(r'(\d+)u?\s*\+\s*(.+)', e)
+        if m_add2:
+            sub = match_lid_plus_32k(m_add2.group(2), depth + 1)
+            kv = int(m_add2.group(1))
+            if sub is not None and kv % BLOCK == 0: return sub + (kv // BLOCK)
+        if re.fullmatch(r'_\d+', e) and e in defs:
+            return match_lid_plus_32k(defs[e], depth + 1)
+        return None
+    # Verify a byte-store helper offset argument is provably >= p_out_w * 4 (never touches vertex SoA)
+    def is_post_vertex_byte_off(off_arg):
+        ov = off_arg.strip()
+        if ov.isdigit(): return int(ov) >= p_out_w * 4
+        if ov.endswith('u') and ov[:-1].isdigit(): return int(ov[:-1]) >= p_out_w * 4
+        if ov not in defs: return False
+        orhs = defs[ov]
+        if orhs.isdigit(): return int(orhs) >= p_out_w * 4
+        m_c = re.fullmatch(r'(.+?)\s*\+\s*(\d+)u?', orhs)
+        if m_c and int(m_c.group(2)) >= p_out_w * 4:
+            # Verify the variable offset term is non-negative (e.g. `prim_idx * 3`, `uint(...)`, `min(...)`, `x & C`, `x << C`)
+            lhs = m_c.group(1).strip()
+            if re.fullmatch(r'_\d+', lhs) and lhs in defs:
+                lrhs = defs[lhs]
+                if any(tok in lrhs for tok in ('min(', 'uint(', '<<', '&', '*')):
+                    return True
+            elif any(tok in lhs for tok in ('min(', 'uint(', '<<', '&')):
+                return True
+        return False
+    # Parse and classify EVERY occurrence of `mem` in body_rest
+    edits = []
+    n_v_stores = 0
+    clamped_blocks_by_bound = {}   # M_expr -> set of blocks k written with min(lid + 32*k, M)
+    bp = 0
+    for m in re.finditer(r'\b%s\b' % re.escape(mem), body_rest):
+        if m.start() < bp: continue
+        after = body_rest[m.end():]
+        if after.startswith('['):
+            k, bd = m.end() + 1, 1
+            while k < len(body_rest) and bd:
+                bd += (body_rest[k] == '[') - (body_rest[k] == ']'); k += 1
+            if bd: return None
+            idx_e = body_rest[m.end() + 1:k - 1].strip()
+            tail = body_rest[k:].lstrip(' \t')
+            if re.match(r'[+\-*/&|^]=|\+\+|--', tail): return None
+            if tail.startswith('=') and not tail.startswith('=='):
+                # Store: classify as either constant post-vertex store (>= p_out_w) OR provably lane-private vertex store
+                if idx_e.isdigit() or (idx_e.endswith('u') and idx_e[:-1].isdigit()):
+                    iv = int(idx_e.rstrip('u'))
+                    if iv < p_out_w: return None
+                    edits.append((m.start(), k, f'{mem}[{iv - shift_w}u]'))
+                    bp = k; continue
+                # Direct word-form lane-local store: `C + lid` or `lid + C` where C = out_w + blk*v_stride_w + comp*32
+                m_dir = (re.fullmatch(r'(\d+)u?\s*\+\s*(gl_LocalInvocationID\.x|gl_SubgroupInvocationID)', idx_e) or
+                         re.fullmatch(r'(gl_LocalInvocationID\.x|gl_SubgroupInvocationID)\s*\+\s*(\d+)u?', idx_e))
+                if m_dir:
+                    g1, g2 = m_dir.group(1), m_dir.group(2)
+                    cw = int(g1.rstrip('u')) if g1[0].isdigit() else int(g2.rstrip('u'))
+                    if cw < out_w or cw >= p_out_w or (cw - out_w) % BLOCK != 0: return None
+                    slot_blk_comp = (cw - out_w) // BLOCK
+                    if not (0 <= slot_blk_comp < vsoa_len): return None
+                    edits.append((m.start(), k, f'dm_vsoa[{slot_blk_comp}u]'))
+                    n_v_stores += 1; bp = k; continue
+                # Ampere translated SoA vertex store: `int(uint(bv + C) >> uint(2))`
+                m_st = re.fullmatch(r'int\(uint\((_\d+)\s*\+\s*(\d+)\)\s*>>\s*uint\(2\)\)', idx_e)
+                if not m_st: return None
+                bv, c_bytes = m_st.group(1), int(m_st.group(2))
+                if bv not in defs or c_bytes < out_w * 4 or (c_bytes - out_w * 4) % (BLOCK * 4) != 0: return None
+                comp = (c_bytes - out_w * 4) // (BLOCK * 4)
+                if not (0 <= comp < v_comps): return None
+                # Expand 1 level of SSA inside bv (handles split block + lane temporaries)
+                br = re.sub(r'\b(_\d+)\b', lambda mm: f'({defs[mm.group(1)]})' if mm.group(1) in defs and ('>> uint(5)' in defs[mm.group(1)] or '124 &' in defs[mm.group(1)] or '& 31' in defs[mm.group(1)]) else mm.group(0), defs[bv])
+                # Verify exact SoA vertex block stride & lane offset using the SAME SSA vertex index `v_var`
+                m_hi = re.search(r'(?:int\(\s*\(?\s*(?:uint\(\s*)?)*int\(uint\((?:int\()?(_\d+)\)?\)\s*>>\s*uint\(5\)\)\)?\s*(?:\)\s*)*\s*(?:\*\s*(\d+)|<<\s*(\d+))', br)
+                if not m_hi: return None
+                v_var = m_hi.group(1)
+                stride_val = int(m_hi.group(2)) if m_hi.group(2) else (1 << int(m_hi.group(3)))
+                if stride_val != v_stride_b: return None
+                lane_ok = (re.search(rf'124\s*&\s*\((?:int\()?{v_var}\)?\s*(?:<<\s*2|\*\s*4)\)', br) or
+                           re.search(rf'\((?:int\()?{v_var}\)?\s*&\s*31\)\s*(?:<<\s*2|\*\s*4)', br))
+                if not lane_ok or v_var not in defs: return None
+                vrhs = defs[v_var]
+                k_blk = match_lid_plus_32k(vrhs)
+                if k_blk is not None:
+                    if not (0 <= k_blk < v_blocks): return None
+                    slot = k_blk * v_comps + comp
+                    edits.append((m.start(), k, f'dm_vsoa[{slot}u]'))
+                    n_v_stores += 1; bp = k; continue
+                # Uniform-clamped lane-local store: `v_var = min(lid + 32*k, uniform_M)`
+                m_min = re.fullmatch(r'min\((.+),\s*(.+)\)', vrhs)
+                if not m_min or has_return: return None
+                a1, a2 = m_min.group(1).strip(), m_min.group(2).strip()
+                k1, k2 = match_lid_plus_32k(a1), match_lid_plus_32k(a2)
+                if k1 is not None and is_uniform(a2):
+                    k_blk, m_bound = k1, a2
+                elif k2 is not None and is_uniform(a1):
+                    k_blk, m_bound = k2, a1
+                else:
+                    return None
+                if not (0 <= k_blk < v_blocks): return None
+                # Must be an unconditional top-level statement (`brace_depth == 0`, line starts with `mem[...] =`)
+                li = bisect.bisect_right(line_starts, m.start()) - 1
+                if li < 0 or line_depths[li] != 0: return None
+                if body_rest[line_starts[li]:m.start()].strip() != '': return None
+                slot = k_blk * v_comps + comp
+                clamped_blocks_by_bound.setdefault(m_bound, set()).add(k_blk)
+                edits.append((m.start(), k, f'if (uint({v_var}) == (dm_vlid + {k_blk * BLOCK}u)) dm_vsoa[{slot}u]'))
+                n_v_stores += 1; bp = k; continue
+            else:
+                # Read: MUST be provably outside [out_w .. p_out_w)
+                if is_safe_payload_read(idx_e):
+                    if use_direct_pay:
+                        edits.append((m.start(), k, f'dm_mrd({mem}, dm_payload, dm_tg, {idx_e})'))
+                    bp = k; continue
+                if idx_e.isdigit() or (idx_e.endswith('u') and idx_e[:-1].isdigit()):
+                    iv = int(idx_e.rstrip('u'))
+                    if iv >= p_out_w:
+                        if use_direct_pay:
+                            edits.append((m.start(), k, f'dm_mrd({mem}, dm_payload, dm_tg, {idx_e})'))
+                        else:
+                            edits.append((m.start(), k, f'{mem}[{iv - shift_w}u]'))
+                        bp = k; continue
+                return None
+        else:
+            # Must be the last argument of a verified byte-store helper call: `helper(off_arg, val_arg, mem)`
+            if not re.match(r'\s*\)', after): return None
+            # Find enclosing call `helper_name(off_arg, val_arg, mem)`
+            line_start = body_rest.rfind('\n', 0, m.start()) + 1
+            call_m = re.search(r'\b(\w+)\s*\(([^,()]+),\s*[^,()]+,\s*%s\s*\)' % re.escape(mem), body_rest[line_start:m.end() + 4])
+            if not call_m or call_m.group(1) not in helper_names: return None
+            if not is_post_vertex_byte_off(call_m.group(2)): return None
+            bp = m.end()
+    if n_v_stores == 0: return None
+    # For clamped `min(lid + 32*k, M)` stores, verify every block 0..v_blocks-1 is covered for each bound M
+    # (guarantees lane M % 32 executes block M // 32 and writes vertex M into its own dm_vsoa)
+    expected_blks = set(range(v_blocks))
+    for m_bound, blks in clamped_blocks_by_bound.items():
+        if blks != expected_blks: return None
+    # Rewrite helpers: shrink array size and subtract shift_w * 4 bytes from byte-store offsets
+    out_p, p0 = [], 0
+    for hm in helper_pat.finditer(pre):
+        harg = hm.group(1)
+        bo = pre.find('{', hm.end())
+        d, j = 1, bo + 1
+        while j < len(pre) and d:
+            d += (pre[j] == '{') - (pre[j] == '}'); j += 1
+        hbody = pre[bo:j]
+        bstore = re.compile(r'(\(\(threadgroup\s+uchar\*\)\s*&%s\[0\]\)\[)' % re.escape(harg))
+        hb_out, hp = [], 0
+        for bm in bstore.finditer(hbody):
+            k, bd = bm.end(), 1
+            while k < len(hbody) and bd:
+                bd += (hbody[k] == '[') - (hbody[k] == ']'); k += 1
+            if bd: return None
+            idx_e = hbody[bm.end():k - 1]
+            hb_out.append(hbody[hp:bm.end()])
+            hb_out.append(f'({idx_e}) - {shift_w * 4}u]')
+            hp = k
+        hb_out.append(hbody[hp:])
+        out_p.append(pre[p0:hm.start()])
+        out_p.append(f'threadgroup spvUnsafeArray<uint, {new_words}>& {harg}')
+        out_p.append(pre[hm.end():bo])
+        out_p.append(''.join(hb_out))
+        p0 = j
+    out_p.append(pre[p0:])
+    new_pre = ''.join(out_p)
+    # Apply body edits
+    nb, bp = [], 0
+    for s, e, rep in edits:
+        nb.append(body_rest[bp:s]); nb.append(rep); bp = e
+    nb.append(body_rest[bp:])
+    new_p_out_w = 0 if use_direct_pay else out_w
+    new_prim_b = prim_b - shift_w * 4
+    return new_pre, ''.join(nb), new_words, new_p_out_w, new_prim_b, vsoa_len
+
+
 def to_stage(msl, i, reads=None):
     """The translated kernel as the object function main0 (kind 'ts'), or the mesh functions main0 and main0_z (kind 'ms': the two depth conventions, as dmsh_entry.py vs_depth gives a
     vertex shader, near = -w and near = 0). reads: {user(locnN) location: component mask} of what a mesh shader's paired pixel shaders read (pixel_reads), None when not known.
@@ -285,7 +572,35 @@ def to_stage(msl, i, reads=None):
     direct_pay = None
     if kind == 'ms' and i['task']:
         direct_pay = _try_direct_payload(msl[:m.start()], msl[m.end():], mem, words, out, inp, pay)
-    if direct_pay is not None:
+    private_vsoa = None
+    if kind == 'ms' and i['threads'] == 32:
+        cur_words = direct_pay[2] if direct_pay is not None else words
+        if cur_words * 4 >= SPILL_MIN:
+            v_blks_try = blocks_of(i['max_v'])
+            private_vsoa = _try_private_vertex_soa(msl[:m.start()], msl[m.end():], mem, words, out, inp, pay,
+                                                   v_blks_try, len(i['vertex']), prim, direct_pay is not None)
+    if private_vsoa is not None:
+        pre_src, body_rest, words, p_out_override, prim_b, vsoa_len = private_vsoa
+        if direct_pay is not None:
+            p_out_orig = out + blocks_of(i['max_v']) * len(i['vertex']) * BLOCK
+            mrd = (f'{head}'
+                   f'static inline __attribute__((always_inline)) uint dm_mrd(threadgroup spvUnsafeArray<uint, {words}>& m, const object_data dm_payload_t& p, uint tg, uint idx)\n{{\n'
+                   f'    if (idx >= {p_out_orig}u) return m[idx - {p_out_orig}u];\n'
+                   f'    if (idx == {wg}u || idx == {inp}u) return tg;\n'
+                   f'    return idx >= {inp}u && idx < {inp + pay}u ? p.w[idx - {inp}u] : 0u;\n}}\n')
+            body_params = plain + [f"threadgroup spvUnsafeArray<uint, {words}>& {mem}", "const object_data dm_payload_t& dm_payload", "uint dm_tg", "thread uint* dm_vsoa", "uint dm_vlid"]
+            src = (pre_src + mrd +
+                   f'static inline __attribute__((always_inline)) void dm_stage_body({", ".join(body_params)})\n{{\n' +
+                   (f'    {local}\n' if local else '') + body_rest)
+            head = ''
+            out_w = 0
+        else:
+            body_params = plain + [f"threadgroup spvUnsafeArray<uint, {words}>& {mem}", "thread uint* dm_vsoa", "uint dm_vlid"]
+            src = (pre_src +
+                   f'static inline __attribute__((always_inline)) void dm_stage_body({", ".join(body_params)})\n{{\n' +
+                   (f'    {local}\n' if local else '') + body_rest)
+            out_w = out
+    elif direct_pay is not None:
         pre_src, body_rest, words = direct_pay
         mrd = (f'{head}'
                f'static inline __attribute__((always_inline)) uint dm_mrd(threadgroup spvUnsafeArray<uint, {words}>& m, const object_data dm_payload_t& p, uint tg, uint idx)\n{{\n'
@@ -313,7 +628,8 @@ def to_stage(msl, i, reads=None):
     own = {t[3]: t[2] + ('.x' if t[1] == 'uint3' else '') for t in map(_THREAD.match, params) if t}
     lid, tg = own.get('thread_position_in_threadgroup', 'dm_lid'), own.get('threadgroup_position_in_grid', 'dm_tg')
     extra = [f'uint {v} [[{a}]]' for a, v in (('thread_position_in_threadgroup', 'dm_lid'), ('threadgroup_position_in_grid', 'dm_tg')) if a not in own]
-    call = f'dm_stage_body({", ".join(names + [mem] + (["dm_payload", tg] if direct_pay is not None else []))});'
+    call_args = names + [mem] + (["dm_payload", tg] if direct_pay is not None else []) + (["dm_vsoa", lid] if private_vsoa is not None else [])
+    call = f'dm_stage_body({", ".join(call_args)});'
     bar = 'mem_flags::mem_device | mem_flags::mem_threadgroup' if spill else 'mem_flags::mem_threadgroup'   # the device slice is ordered by the same barriers
     if spill:
         # The slice (dmsh_abi.h DMSH_MESH_SCRATCH_*): lane 0 takes a ticket and claims the slice at ticket & mask when its flag is free or names a submission that is over, compare-and-swap to
@@ -367,8 +683,9 @@ def to_stage(msl, i, reads=None):
     v_blocks = max(max(max_v, 1) + BLOCK - 1, 0) // BLOCK
     nsys = i.get('primitive_system', 0)   # a primitive block's system values come first
     v_stride, p_stride = max(len(vertex), 1) * BLOCK, max(per_primitive(i), 1) * BLOCK   # words of a vertex or primitive attribute block
-    p_out = out_w + v_blocks * len(vertex) * BLOCK   # per-primitive blocks follow all vertex blocks
+    p_out = p_out_override if private_vsoa is not None else (out_w + v_blocks * len(vertex) * BLOCK)   # per-primitive blocks follow all vertex blocks
     word = lambda comps: [f'{mem}[b + {comps[k] * BLOCK}u]' if comps[k] is not None else None for k in range(4)]
+    vword_priv = lambda base_idx, comps: [f'dm_vsoa[{base_idx + comps[k]}u]' if comps[k] is not None else None for k in range(4)]
     vm, pm = _members(vertex), {n: [c + nsys if c is not None else None for c in v] for n, v in _members(primitive).items()}
     pb = primitive_builtins(i)
     if pm or pb:   # the build writes mesh_stage.prim from it (dmsh_build.py): a Metal 4 mesh base specialized at the draw gives the fragment 0 for per-primitive values now and then, so the host builds this mesh shader's pipelines whole (nvn_geometry.inc mtk_build)
@@ -391,10 +708,12 @@ def to_stage(msl, i, reads=None):
              f'using dm_mesh_t = metal::mesh<dm_vertex_t, {"dm_prim_t" if pm or pb else "void"}, {max_v}, {max_p}, metal::topology::{TOPOLOGY[verts]}>;\n')
     v_block = lambda v: f'{out_w}u + ({v} / {BLOCK}u) * {v_stride}u + {v} % {BLOCK}u'
     p_block = lambda p: f'{p_out}u + ({p} / {BLOCK}u) * {p_stride}u + {p} % {BLOCK}u'
-    sets = ''.join(f'        v.point_size = as_type<float>({word(c)[0]});\n' if n == 'psiz' else
-                   f'        v.position = {_value(4, word(c))};\n' if n is None else
-                   f'        v.a{n} = {_value(vw[n], word(c))};\n' for n, c in vm.items()) + \
-        ''.join(f'        v.dm_pad{n} = {_value(w, [None] * 4)};\n' for n, w in mw.items())
+    def v_sets_for(wfn, ind='        '):
+        return (''.join(f'{ind}v.point_size = as_type<float>({wfn(c)[0]});\n' if n == 'psiz' else
+                        f'{ind}v.position = {_value(4, wfn(c))};\n' if n is None else
+                        f'{ind}v.a{n} = {_value(vw[n], wfn(c))};\n' for n, c in vm.items()) +
+                ''.join(f'{ind}v.dm_pad{n} = {_value(w, [None] * 4)};\n' for n, w in mw.items()))
+    sets = v_sets_for(word)
     psets = ''.join(f'        p.{name} = {mem}[b + {k * BLOCK}u];\n' for name, _, k in pb) + ''.join(f'        p.p{n} = {_value(pw[n], word(c))};\n' for n, c in pm.items())
     if None not in vm: raise ValueError('ms: its SPH enables no position component')
 
@@ -412,14 +731,25 @@ def to_stage(msl, i, reads=None):
         else:
             fill = f'    if ({lid} == 0u) {mem}[{wg}] = dm_block.first + {tg};\n'
             pre_bar = f'    threadgroup_barrier({bar});\n'
+        vsoa_decl = f'    thread uint dm_vsoa[{vsoa_len}] = {{0u}};\n' if private_vsoa is not None else ''
+        if private_vsoa is not None:
+            # Unrolled per-block vertex emit: every dm_vsoa[...] index is a compile-time constant for full SROA register promotion
+            v_emit = ''.join(
+                f'    {{\n        uint n = {blk * BLOCK}u + {lid};\n        if (n < {max_v}u)\n        {{\n            dm_vertex_t v;\n' +
+                v_sets_for(lambda c, _b=blk * len(vertex): vword_priv(_b, c), ind='            ') +
+                ('            v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
+                '            dm_out.set_vertex(n, v);\n        }\n    }\n'
+                for blk in range(v_blocks))
+        else:
+            v_emit = (f'    for (uint n = {lid}; n < {max_v}u; n += {thr}u)\n    {{\n        uint b = {v_block("n")};\n        dm_vertex_t v;\n{sets}' +
+                      ('        v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
+                      '        dm_out.set_vertex(n, v);\n    }\n')
         return (f'[[mesh]] void {name}({sig}, dm_mesh_t dm_out' + (', const object_data dm_payload_t& dm_payload [[payload]]' if i['task'] else ', const object_data dm_block_t& dm_block [[payload]]') +
-                scr + f')\n{{\n{start}{fill}'
+                scr + f')\n{{\n{vsoa_decl}{start}{fill}'
                 f'{pre_bar}    {call}\n    threadgroup_barrier({bar});\n'
                 f'    uint np = min({mem}[{prim_b >> 2}] >> 24, {max_p}u);\n'
-                f'    if ({lid} == 0u) dm_out.set_primitive_count(np);\n'
-                f'    for (uint n = {lid}; n < {max_v}u; n += {thr}u)\n    {{\n        uint b = {v_block("n")};\n        dm_vertex_t v;\n{sets}' +
-                ('        v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
-                '        dm_out.set_vertex(n, v);\n    }\n' +
+                f'    if ({lid} == 0u) dm_out.set_primitive_count(np);\n' +
+                v_emit +
                 (f'    for (uint n = {lid}; n < np; n += {thr}u)\n    {{\n        uint b = {p_block("n")};\n        dm_prim_t p;\n{psets}        dm_out.set_primitive(n, p);\n    }}\n' if pm or pb else '') +
                 f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim_b + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n' + release + '}\n')
     if i['task']: return src + '\n' + head + entry('main0', True) + '\n' + entry('main0_z', False)

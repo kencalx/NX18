@@ -33,6 +33,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         {
             foreach (AstOperand local in function.Locals)
             {
+                if (context.IsSsaLocal(local))
+                {
+                    continue;
+                }
+
                 SpvInstruction localPointerType = context.TypePointer(StorageClass.Function, context.GetType(local.VarType));
                 SpvInstruction spvLocal = context.Variable(localPointerType, StorageClass.Function);
 

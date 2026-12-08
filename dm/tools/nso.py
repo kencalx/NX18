@@ -61,10 +61,12 @@ def load(d, name='module'):
         stored = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]   # (file offset, memory offset, size)
         csz = [c if flags >> i & 1 else sz for i, ((_, _, sz), c) in enumerate(zip(stored, struct.unpack_from('<III', d, 0x60)))]   # bytes in the file
         bss, build_id = struct.unpack_from('<I', d, 0x3c)[0], bytes(d[0x40:0x60])
+        if bss > SIZE_MAX: raise Error(f'{name}: bss claims {bss:#x} bytes, more than Horizon loads')
         for i, ((fo, mo, sz), c) in enumerate(zip(stored, csz)):
             what = f'{name}: {NAMES[i]} segment'
             if mo % PAGE: raise Error(f'{what} is at {mo:#x}, not on a page')
             if sz > SIZE_MAX: raise Error(f'{what} claims {sz:#x} bytes, more than Horizon loads')
+            if c and fo < 0x100: raise Error(f'{what} starts at {fo:#x}, inside the NSO header')
             if fo + c > len(d): raise Error(f'{what} is stored at {fo:#x}..{fo + c:#x}, past the end of the file ({len(d):#x} bytes): the file is cut short or damaged')
             if flags >> i & 1 and c > sz: raise Error(f'{what} is stored compressed in {c:#x} bytes, more than its {sz:#x}')
             if flags >> i & 1 and not flags & NSO_ZSTD and sz > c * LZ4_MAX_RATIO: raise Error(f'{what} claims {sz:#x} bytes from {c:#x} stored, more than LZ4 can produce')
@@ -77,9 +79,11 @@ def load(d, name='module'):
         if len(d) < 0x80: raise Error(f'{name}: the NRO header is cut short ({len(d)} bytes)')
         size, nflags = struct.unpack_from('<II', d, 0x18)
         if nflags & NRO_COMPRESSED: raise Error(f'{name}: a compressed NRO (system 23.0.0+), which this loader does not decode yet')
+        if size < 0x80 or size > SIZE_MAX: raise Error(f'{name}: NRO size {size:#x} is out of range')
         flags, stored = 0, [(o, o, sz) for o, sz in (struct.unpack_from('<II', d, 0x20 + 8 * i) for i in range(3))]
         csz = [sz for _, _, sz in stored]
         bss, build_id = struct.unpack_from('<I', d, 0x38)[0], bytes(d[0x40:0x60])
+        if bss > SIZE_MAX: raise Error(f'{name}: bss claims {bss:#x} bytes, more than Horizon loads')
         at = 0
         for i, (o, _, sz) in enumerate(stored):
             if sz % PAGE or o != at: raise Error(f'{name}: {NAMES[i]} segment {o:#x}..{o + sz:#x} is not whole pages right after the one before it (at {at:#x})')
@@ -89,12 +93,15 @@ def load(d, name='module'):
     else:
         raise Error(f'{name}: not an NSO or NRO (magic {bytes(d[:4])!r})')
     end = stored[2][1] + stored[2][2]
-    if end > len(d) * LZ4_MAX_RATIO: raise Error(f'{name}: the segments span {end:#x} bytes, more than a file of {len(d):#x} bytes can fill (a gap of zeros between them)')
+    if not (flags & NSO_ZSTD) and end > len(d) * LZ4_MAX_RATIO: raise Error(f'{name}: the segments span {end:#x} bytes, more than a file of {len(d):#x} bytes can fill (a gap of zeros between them)')
+    if end > SIZE_MAX: raise Error(f'{name}: the segments span {end:#x} bytes, more than Horizon loads')
     img = bytearray(end)
     for i, ((fo, mo, sz), c) in enumerate(zip(stored, csz)):
         raw = d[fo:fo + c]
         if flags >> i & 1:
-            if flags & NSO_ZSTD:
+            if sz == 0 and c == 0:
+                raw = b''
+            elif flags & NSO_ZSTD:
                 raw = zstd_segment(raw, sz, f'{name}: {NAMES[i]} segment')
             else:
                 import lz4.block

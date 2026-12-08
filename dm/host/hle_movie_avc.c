@@ -187,7 +187,9 @@ static avc_pps avc_read_pps(const uint8_t *nal, size_t n) {
 
 static void keep_ps(mavc *a, const uint8_t *nal, size_t n) {   // a parameter set NAL unit (without start code)
     if (!n) return;
-    int t = nal[0] & 31; uint8_t *dst = t == 7 ? a->sps : a->pps; int *dn = t == 7 ? &a->nsps : &a->npps;
+    int t = nal[0] & 31;
+    if (t != 7 && t != 8) return;
+    uint8_t *dst = t == 7 ? a->sps : a->pps; int *dn = t == 7 ? &a->nsps : &a->npps;
     if (n > sizeof a->sps) { if (!a->red++) LOG("[RED] movie: AVC parameter set of %zu bytes, too long", n); return; }
     if ((size_t)*dn == n && !memcmp(dst, nal, n)) return;
     memcpy(dst, nal, n); *dn = (int)n; a->dirty = 1;
@@ -214,11 +216,12 @@ static int each_nal(const uint8_t *p, size_t n, void (*fn)(void *, const uint8_t
 }
 static void ps_only(void *ctx, const uint8_t *nal, size_t n) { int t = nal[0] & 31; if (t == 7 || t == 8) keep_ps(ctx, nal, n); }
 void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) {
+    if (!a || !p || !n) return;
     if (!each_nal(p, n, ps_only, a) && !a->red++) LOG("[RED] movie: AVC parameter sets without an Annex B start code (%zu bytes), not taken", n);
 }
 // AVCDecoderConfigurationRecord: version, profile, compatibility, level, NAL length size - 1, SPS count (low 5 bits) and 16-bit-length SPS, PPS count and 16-bit-length PPS
 void mavc_avcc(mavc *a, const uint8_t *p, size_t n) {
-    if (n < 7 || p[0] != 1) { if (!a->red++) LOG("[RED] movie: unrecognized avcC record (%zu bytes, version %d)", n, n ? p[0] : -1); return; }
+    if (!a || !p || n < 7 || p[0] != 1) { if (a && !a->red++) LOG("[RED] movie: unrecognized avcC record (%zu bytes, version %d)", n, p && n ? p[0] : -1); return; }
     size_t i = 5;
     for (int set = 0; set < 2 && i < n; set++) {
         int cnt = set ? p[i] : p[i] & 31; i++;
@@ -456,7 +459,12 @@ static void on_frame(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CV
     if (st) { a->history.status = st; return; }   // movie_vt_submit returns it: kVTInvalidSessionErr replays into a new session, any other error is the submission's red line
     if (a->history.replaying || !img) return;
     if (a->nq == QMAX) { if (!a->red++) LOG("[RED] movie: AVC reorder queue full, dropping the oldest frame"); CVPixelBufferRelease(a->q[0].pb); memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]); }
-    int64_t t = pts.timescale ? pts.value * 1000000 / pts.timescale : 0;
+    int64_t t = 0;
+    if (pts.timescale) {
+        if (pts.timescale == 1000000) t = pts.value;
+        else if (pts.value <= INT64_MAX / 1000000 && pts.value >= INT64_MIN / 1000000) t = pts.value * 1000000 / pts.timescale;
+        else { int64_t q = pts.value / pts.timescale, r = pts.value % pts.timescale; t = q >= INT64_MAX / 1000000 - 1 ? INT64_MAX : q <= INT64_MIN / 1000000 + 1 ? INT64_MIN : q * 1000000 + r * 1000000 / pts.timescale; }
+    }
     avc_frame order = src ? *(const avc_frame *)src : (avc_frame){.sequence = a->sequence};
     if (!order.ordered) avc_order_stop(a);
     int k = a->nq;
@@ -502,7 +510,9 @@ static void au_add(void *ctx, const uint8_t *nal, size_t n) {
         c->picture = 1;
     }
     if (t == 5) c->idr = 1;
-    if (c->len + 4 + n > a->aucap) { a->aucap = (c->len + 4 + n) * 2; a->au = realloc(a->au, a->aucap); if (!a->au) die("movie: AVC buffer allocation failed"); }
+    if (n > SIZE_MAX - 4 || c->len > SIZE_MAX - 4 - n) return;
+    size_t need = c->len + 4 + n;
+    if (need > a->aucap) { size_t cap = need <= SIZE_MAX / 2 ? need * 2 : need; uint8_t *nb = realloc(a->au, cap); if (!nb) die("movie: AVC buffer allocation failed"); a->au = nb; a->aucap = cap; }
     uint8_t *o = a->au + c->len; o[0] = (uint8_t)(n >> 24); o[1] = (uint8_t)(n >> 16); o[2] = (uint8_t)(n >> 8); o[3] = (uint8_t)n;
     memcpy(o + 4, nal, n); c->len += 4 + n;
 }
@@ -516,6 +526,7 @@ static void avc_picture_sequence(mavc *a, int idr) {
     a->saw_picture = 1;
 }
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
+    if (!a || (n > 0 && !p)) return -1;
     au_ctx c = {a, 0};
     if (n > 0 && !each_nal(p, (size_t)n, au_add, &c)) { if (!a->red++) LOG("[RED] movie: AVC packet without an Annex B start code (%d bytes), not decoded", n); return -1; }
     if (!c.len) return 0;
@@ -546,7 +557,7 @@ int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
             st = movie_vt_submit(&a->history, a->vs, sb, &order);   // synchronous, the picture is queued before this returns
             // iOS ended the hardware session while the app was in the background. Kept, it failed every later packet, across Flush and loops too (mavc_drop keeps the session).
             // A new session, waiting for the app to be active, takes the pictures since the last IDR without showing them, then this one: no picture lost, each with its time (upstream PR #2877)
-            while (st == kVTInvalidSessionErr && a->history.key) {
+            for (int tries = 0; st == kVTInvalidSessionErr && a->history.key && tries < 4; tries++) {
                 int opened = open_session(a, 1);
                 if (opened == -2) st = MOVIE_VT_CANCELLED;
                 else if (opened == 1) {
@@ -575,9 +586,11 @@ int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
 void mavc_set_rgba(mavc *a) { if (!a->rgba) { a->rgba = 1; a->dirty = 1; } }
 // BGRA picture → RGBA rows of w pixels (stride w * 4); a smaller picture is padded with opaque black, a larger one cropped
 static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
+    if (!dst || w <= 0 || h <= 0) return;
     int pw = (int)CVPixelBufferGetWidth(pb), ph = (int)CVPixelBufferGetHeight(pb), cw = pw < w ? pw : w, chh = ph < h ? ph : h;
     const uint8_t *src = CVPixelBufferGetBaseAddress(pb); size_t ss = CVPixelBufferGetBytesPerRow(pb);
-    if (cw < w || chh < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
+    if (!src || cw < 0 || chh < 0) cw = chh = 0;
+    if (cw < w || chh < h) { uint32_t blk = 0xff000000u; for (size_t i = 0; i < (size_t)w * h; i++) memcpy(dst + i * 4, &blk, 4); }
     for (int r = 0; r < chh; r++) {
         const uint8_t *s = src + r * ss; uint8_t *o = dst + (size_t)r * w * 4; int x = 0;
         for (; x + 16 <= cw; x += 16) { uint8x16x4_t v = vld4q_u8(s + 4 * x); uint8x16_t t = v.val[0]; v.val[0] = v.val[2]; v.val[2] = t; vst4q_u8(o + 4 * x, v); }
@@ -585,7 +598,7 @@ static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
     }
 }
 int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
-    if (!a->nq || (!flush && !mavc_ready(a))) return 0;
+    if (!a || !dst || w <= 0 || h <= 0 || !a->nq || (!flush && !mavc_ready(a))) return 0;
     CVPixelBufferRef pb = a->q[0].pb; if (pts_us) *pts_us = a->q[0].pts;
     if (movie_vt_restart()) { if (a->last) CVPixelBufferRelease(a->last); a->last = CVPixelBufferRetain(pb); if (a->q[0].pts > a->still_pts) a->still_pts = a->q[0].pts; }   // avc_still() shows it again
     memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
@@ -595,9 +608,10 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
     const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
     int cw = pw < w ? pw : w, chh = ph < h ? ph : h;
+    if (!y || !uv || cw < 0 || chh < 0) cw = chh = 0;
     if (cw < w || chh < h) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }
     for (int r = 0; r < chh; r++) memcpy(dst + (size_t)r * w, y + r * ys, (size_t)cw);
-    size_t uvb = (size_t)((cw + 1) & ~1); if (uvb > (size_t)w) uvb = (size_t)w;   // interleaved U V: one byte per luma column
+    size_t uvb = (size_t)((cw + 1) & ~1); if (uvb > (size_t)w) uvb = (size_t)w; if (uvb > uvs) uvb = uvs;   // interleaved U V: one byte per luma column
     for (int r = 0; r < (chh + 1) / 2 && r < h / 2; r++) memcpy(dst + (size_t)w * h + (size_t)r * w, uv + r * uvs, uvb);
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferRelease(pb);

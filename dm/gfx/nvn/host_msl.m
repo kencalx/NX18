@@ -40,12 +40,21 @@ static MTL4FunctionDescriptor *host_fd(id<MTLLibrary> lib, NSString *name, MTLFu
     return sd;
 }
 
-id<MTLComputePipelineState> host_msl_cps(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e) {
+static id<MTLComputePipelineState> host_msl_cps_ex(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, BOOL simd, NSError **e) {
     if (!comp || !lib || !name) return nil;
     MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
     if (!(d.computeFunctionDescriptor = host_fd(lib, name, cv, e))) return nil;
+    if (simd) d.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
     d.label = name;
     return [comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
+}
+
+id<MTLComputePipelineState> host_msl_cps(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e) {
+    return host_msl_cps_ex(comp, lib, name, cv, NO, e);
+}
+
+id<MTLComputePipelineState> host_msl_cps_simd(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e) {
+    return host_msl_cps_ex(comp, lib, name, cv, YES, e);
 }
 
 id<MTLRenderPipelineState> host_msl_rps(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *vs, NSString *fs, int ncol, const MTLPixelFormat *cf, const MTLColorWriteMask *wm,

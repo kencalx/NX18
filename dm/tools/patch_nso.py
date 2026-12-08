@@ -438,7 +438,7 @@ def select_scratch(at, by_address, function_end, rd):
         if not pending or budget == 0 or pc >= function_end or (ins := by_address.get(pc)) is None: return set()
         budget -= 1
         m = ins.mnemonic
-        if m == 'ret' and not ins.op_str: return pending
+        if m in ('ret', 'retaa', 'retab') and not ins.op_str: return pending
         if m == 'b': return dead_after(ins.operands[-1].imm, pending)
         if m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
             pending = pending - regs_in(ins)
@@ -633,7 +633,7 @@ def site_obs(off, oid, word, replay=None):
         The first half of the gate block is word-for-word isomorphic with site_gate; dm_gate saves x0–x28 and the flags in its frame and restores them, so a register keeps its value unless the callback writes it
         (OBS_STDALLOC_INIT's x2, OBS_UE_REGION's size). A cut call can supply its own replay in place of the original instruction."""
     ins = dis(word, off)
-    assert ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') and not ins.mnemonic.startswith('b.') \
+    assert ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'retaa', 'retab', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz', 'cbz', 'cbnz', 'tbz', 'tbnz') and not ins.mnemonic.startswith('b.') \
         and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str) and not has18(ins), f'observation gate original instruction cannot be relocated {off:#x} {ins.mnemonic} {ins.op_str}'
     start = here()
     emit(STP_PRE(29, 30, 31, -16))
@@ -731,7 +731,7 @@ def site_window(seg):
             dd = dis(w, pc); assert dd.operands[-1].imm == newt and dd.mnemonic == m
         elif m == 'adrp': w = window_adrp(x, S, copy0 + 4 * k)
         else:
-            assert m not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret') and not (m == 'ldr' and '[' not in x.op_str), hex(x.address)
+            assert m not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'retaa', 'retab', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz') and not (m == 'ldr' and '[' not in x.op_str), hex(x.address)
         words.append(w)
     for w in words: emit(w)
     for t in [hi] + ex_targets:   # fall-through first
@@ -749,7 +749,7 @@ def retry_block(insl, k, wseg):
     for p in range(k - 1, max(-1, k - 8), -1):
         q = insl[p]
         if q.mnemonic in EXCL_LD: return insl[p:k + 1], tail
-        if q.mnemonic in ('b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') or q.mnemonic.startswith('b.') or q.mnemonic in EXCL_ST: return None
+        if q.mnemonic in ('b', 'bl', 'br', 'blr', 'ret', 'retaa', 'retab', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz', 'cbz', 'cbnz', 'tbz', 'tbnz') or q.mnemonic.startswith('b.') or q.mnemonic in EXCL_ST: return None
     return None
 
 def site_retry_window(parts):
@@ -889,7 +889,7 @@ def in_parallel(fn, jobs):
     start first). So SIGTERM stays blocked across the fork, which keeps it pending in the kernel, until a worker has the default action back and that action can end it.
     In this process it acts only while waiting for the results: the handler's sys.exit raised during the pool's teardown could stop a terminate halfway and leave workers behind, or be discarded
     in a destructor."""
-    if WORKERS < 2 or len(jobs) < 2:
+    if WORKERS < 2 or len(jobs) < 2 or not hasattr(signal, 'pthread_sigmask') or 'fork' not in multiprocessing.get_all_start_methods():
         return [fn(*job) for job in jobs]
     def worker_signals():
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -1594,7 +1594,7 @@ def pieces(fa, fb):
     for k in range(n):
         c += cross[k]
         x = w[k - 1] if k else 0
-        if k and not c and (x & 0xFFFFFC1F in (0xD65F0000, 0xD61F0000) or x >> 26 == 0x05): cand.append(k)   # after ret / br / b, nothing crossing
+        if k and not c and (x & 0xFFFFFC1F in (0xD65F0000, 0xD61F0000, 0xD61F081F, 0xD61F0C1F) or x in (0xD65F0BFF, 0xD65F0FFF) or (x & 0xFFFFFC00) in (0xD71F0800, 0xD71F0C00) or x >> 26 == 0x05): cand.append(k)   # after ret/retaa/retab / br/braa/brab / b, nothing crossing
     cuts, s = [], 0
     while s + PIECE // 4 < n:
         j = bisect.bisect_right(cand, s + PIECE // 4) - 1
@@ -1772,7 +1772,7 @@ for a in sorted(kinds):
         elif m == 'blr': st = site_blr(ins); stat('blr')
         elif re.match(r'(sp|wsp),', ins.op_str): st = site_sp(ins); stat('sp')
         elif a in selects: st = site_select(ins, *selects[a]); stat('select')
-        elif m in ('ret', 'b', 'bl') or (m == 'ldr' and '[' not in ins.op_str): raise RuntimeError(f'{a:x} {m} {ins.op_str}')
+        elif m in ('ret', 'retaa', 'retab', 'b', 'bl', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz') or (m == 'ldr' and '[' not in ins.op_str): raise RuntimeError(f'{a:x} {m} {ins.op_str}')
         else: st = site_plain(ins); stat('plain')
     elif k == 'tpidr_r': st = site_sysreg_read(ins, 'KTLS'); stat(k)
     elif k == 'tpidrro_r': st = site_sysreg_read(ins, 'KTLR'); stat(k)

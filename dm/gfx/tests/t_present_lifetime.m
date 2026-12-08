@@ -62,6 +62,7 @@ static CAMetalLayer *offscreen_layer(void) {
 static id<CAMetalDrawable> next_drawable(void) {
     CAMetalLayer *l = offscreen_layer();
     [g_layers addObject:l];
+    [g_q4 addResidencySet:l.residencySet];
     return [l nextDrawable];
 }
 static id<CAMetalDrawable> tick(void) {

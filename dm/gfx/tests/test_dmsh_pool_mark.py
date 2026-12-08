@@ -92,6 +92,148 @@ class Rewrite(unittest.TestCase):
         self.assertEqual(out.count('dm_pm_0 == 0xffffffffu'), 3)
         self.assertIn('[[early_fragment_tests]] fragment main0_out main0(', out)
 
+    def _ubo_src(self, body, extra_helpers=''):
+        return ('''#include <metal_stdlib>
+using namespace metal;
+struct C4 { float4 _m0[16]; };
+struct spvDescriptorSetBuffer0
+{
+    constant C4* fp_c4 [[id(0)]];
+    array<texture2d<float>, 1048576> fp_t2d_cb0_40000000 [[id(1)]];
+};
+struct VOut { float4 p [[position]]; float2 uv [[user(locn0)]]; };
+struct main0_out { float4 c [[color(0)]]; };
+''' + extra_helpers + '''
+fragment main0_out main0(VOut in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    constexpr sampler s(filter::nearest);
+    main0_out out = {};
+''' + body + '''
+    return out;
+}
+''')
+
+    def test_dedup_float4_ubo_and_packed_wide_load(self):
+        body = '''    float4 _10 = (*spvDescriptorSet0.fp_c4)._m0[12];
+    uint _12 = as_type<uint>(_10.x) & 1048575u;
+    uint _14 = as_type<uint>((*spvDescriptorSet0.fp_c4)._m0[12].x) & 1048575u;
+    packed_uint4 _dmw0 = *(constant packed_uint4*)&(*spvDescriptorSet0.fp_c4)._m0[4];
+    float _20 = as_type<float>(_dmw0.y);
+    uint _22 = as_type<uint>(_20) & 1048575u;
+    uint _24 = as_type<uint>(_dmw0.y) & 1048575u;
+    out.c = spvDescriptorSet0.fp_t2d_cb0_40000000[_12].sample(s, in.uv)
+          + spvDescriptorSet0.fp_t2d_cb0_40000000[_14].sample(s, in.uv + 0.1)
+          + spvDescriptorSet0.fp_t2d_cb0_40000000[_22].sample(s, in.uv + 0.2)
+          + spvDescriptorSet0.fp_t2d_cb0_40000000[_24].sample(s, in.uv + 0.3);
+'''
+        out = dmsh_reflect.pool_arrays(self._ubo_src(body))
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        self.assertIn('uint dm_pm_1 = 0xffffffffu;', out)
+        self.assertNotIn('dm_pm_2', out)
+        self.assertEqual(out.count('dm_pm_0 == 0xffffffffu'), 2)
+        self.assertEqual(out.count('dm_pm_1 == 0xffffffffu'), 2)
+
+    def test_dedup_pre_loop_invariant_hoisted_and_loop_varying_not_cached(self):
+        # Pre-loop float handle read inside a loop MUST hoist to function top; loop-varying counter MUST NOT cache
+        body = '''    float _10 = (*spvDescriptorSet0.fp_c4)._m0[2].x;
+    float4 acc = float4(0.0);
+    for (int i = 0; i < 4; i++)
+    {
+        uint _20 = as_type<uint>(_10) & 1048575u;
+        acc += spvDescriptorSet0.fp_t2d_cb0_40000000[_20].sample(s, in.uv + float(i));
+        acc += spvDescriptorSet0.fp_t2d_cb0_40000000[uint(i)].sample(s, in.uv);
+    }
+    out.c = acc;
+'''
+        out = dmsh_reflect.pool_arrays(self._ubo_src(body))
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        self.assertNotIn('dm_pm_1', out)
+        # Declaration must appear BEFORE the for loop (hoisted to function top)
+        self.assertLess(out.index('uint dm_pm_0 = 0xffffffffu;'), out.index('for (int i = 0;'))
+        # Loop-varying uint(i) call must NOT be wrapped in dm_pm_
+        self.assertIn('dm_pool_mark(spvDescriptorSet0.fp_t2d_cb0_40000000, min(uint(uint(i)),', out)
+        self.assertNotIn('dm_pm_0 = dm_pool_mark(spvDescriptorSet0.fp_t2d_cb0_40000000, min(uint(uint(i)),', out)
+
+    def test_dedup_per_iteration_loop_handle_scoped_inside_loop(self):
+        # Handle loaded from UBO indexed by loop counter varies per iteration, but is reused across taps within each iteration:
+        # dm_pm_0 MUST be declared INSIDE the loop body (fresh every iteration), NEVER hoisted to function top!
+        body = '''    float4 acc = float4(0.0);
+    int _lc = 0;
+    do
+    {
+        int _cur = _lc;
+        int _off = _cur << 1;
+        packed_uint4 _dmw0 = *(constant packed_uint4*)&(*spvDescriptorSet0.fp_c4)._m0[_off];
+        float _h = as_type<float>(_dmw0.x);
+        uint _a = as_type<uint>(_h) & 1048575u;
+        uint _b = as_type<uint>(_h) & 1048575u;
+        acc += spvDescriptorSet0.fp_t2d_cb0_40000000[_a].sample(s, in.uv);
+        acc += spvDescriptorSet0.fp_t2d_cb0_40000000[_b].sample(s, in.uv + 0.1);
+        _lc = _cur + 1;
+    } while (_lc < 4);
+    out.c = acc;
+'''
+        out = dmsh_reflect.pool_arrays(self._ubo_src(body))
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        self.assertEqual(out.count('dm_pm_0 == 0xffffffffu'), 2)
+        # MUST be inside do { ... }, strictly AFTER `do\n    {`
+        self.assertGreater(out.index('uint dm_pm_0 = 0xffffffffu;'), out.index('do\n    {'))
+        self.assertLess(out.index('uint dm_pm_0 = 0xffffffffu;'), out.index('_lc = _cur + 1;'))
+
+    def test_dedup_untaken_branch_keeps_in_scope_idx(self):
+        body = '''    float4 _10 = (*spvDescriptorSet0.fp_c4)._m0[1];
+    float4 acc = float4(0.0);
+    if (in.p.x > 0.5)
+    {
+        uint _20 = as_type<uint>(_10.x) & 1048575u;
+        acc = spvDescriptorSet0.fp_t2d_cb0_40000000[_20].sample(s, in.uv);
+    }
+    else
+    {
+        uint _30 = as_type<uint>(_10.x) & 1048575u;
+        acc = spvDescriptorSet0.fp_t2d_cb0_40000000[_30].sample(s, in.uv);
+    }
+    out.c = acc;
+'''
+        out = dmsh_reflect.pool_arrays(self._ubo_src(body))
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        # Each branch keeps its own in-scope temporary (_20 in if, _30 in else)
+        self.assertIn('dm_pm_0 = dm_pool_mark(spvDescriptorSet0.fp_t2d_cb0_40000000, min(uint(_20),', out)
+        self.assertIn('dm_pm_0 = dm_pool_mark(spvDescriptorSet0.fp_t2d_cb0_40000000, min(uint(_30),', out)
+
+    def test_dedup_thread_ref_helper_scoped_per_arg(self):
+        helper = 'static inline void mutate_arg(thread const int& ro, thread uint& rw) { rw = uint(ro) + 1u; }\n'
+        body = '''    uint _10 = as_type<uint>((*spvDescriptorSet0.fp_c4)._m0[0].x) & 1048575u;
+    uint _11 = as_type<uint>((*spvDescriptorSet0.fp_c4)._m0[0].x) & 1048575u;
+    uint _mut = as_type<uint>((*spvDescriptorSet0.fp_c4)._m0[1].x) & 1048575u;
+    int _ro = 3;
+    float4 c = spvDescriptorSet0.fp_t2d_cb0_40000000[_10].sample(s, in.uv)
+             + spvDescriptorSet0.fp_t2d_cb0_40000000[_11].sample(s, in.uv)
+             + spvDescriptorSet0.fp_t2d_cb0_40000000[_mut].sample(s, in.uv);
+    mutate_arg(_ro, _mut);
+    c += spvDescriptorSet0.fp_t2d_cb0_40000000[_mut].sample(s, in.uv);
+    out.c = c;
+'''
+        out = dmsh_reflect.pool_arrays(self._ubo_src(body, helper))
+        # _10/_11 ARE cached despite unrelated helper having thread uint&
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        self.assertEqual(out.count('dm_pm_0 == 0xffffffffu'), 2)
+        # _mut (passed to mutable thread uint& rw) MUST NOT be cached
+        self.assertNotIn('dm_pm_1', out)
+        self.assertNotIn('dm_pm_0 = dm_pool_mark(spvDescriptorSet0.fp_t2d_cb0_40000000, min(uint(_mut),', out)
+
+    def test_dedup_reassigned_and_shadowed_never_cached(self):
+        body = '''    uint _10 = 1u;
+    float4 c = spvDescriptorSet0.fp_t2d_cb0_40000000[_10].sample(s, in.uv);
+    _10 = 2u;
+    c += spvDescriptorSet0.fp_t2d_cb0_40000000[_10].sample(s, in.uv);
+    { uint _20 = 3u; c += spvDescriptorSet0.fp_t2d_cb0_40000000[_20].sample(s, in.uv); }
+    { uint _20 = 4u; c += spvDescriptorSet0.fp_t2d_cb0_40000000[_20].sample(s, in.uv); }
+    out.c = c;
+'''
+        out = dmsh_reflect.pool_arrays(self._ubo_src(body))
+        self.assertNotIn('dm_pm_', out)
+
 
 RUNNER = r'''#import <Metal/Metal.h>
 #include "t_mtl4.h"

@@ -87,6 +87,7 @@ static cv_dec *cv_of(void *t) { cv_dec *d = t ? *(cv_dec **)t : NULL; return d &
 static cv_pool *pool_of(const void *t) { cv_pool *p = t ? *(cv_pool *const *)t : NULL; return p && p->magic == CV_MAGIC ? p : NULL; }
 
 static vpx_image_t *img_copy(const vpx_image_t *im) {   // an owned I420 copy of a decoded picture, libvpx's I420 or VideoToolbox's NV12 (their buffers are reused by the next decode)
+    if (!im || !im->d_w || !im->d_h || !im->planes[0] || !im->planes[1] || (im->fmt != VPX_IMG_FMT_NV12 && !im->planes[2])) return NULL;
     vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, im->d_w, im->d_h, 1);
     if (!c) return NULL;
     c->cs = im->cs; c->range = im->range;
@@ -126,8 +127,9 @@ static void spt_unarm(void *e) { pthread_mutex_lock(&g_spt_mu); for (int k = 0; 
 static uint32_t native_stride(uint32_t w) { return (w * 4 + 63) & ~63u; }
 static uint64_t native_size(uint32_t w, uint32_t h) { return ((uint64_t)native_stride(w) * h + CV_NATIVE_ALIGN - 1) & ~(CV_NATIVE_ALIGN - 1); }
 static void pool_native_write(cv_pool *p, uint32_t i, const vpx_image_t *im) {
-    if (!p->native || !p->mem || (i + 1) * native_size(p->w, p->h) > p->size) return;
-    uint8_t *dst = p->mem + i * native_size(p->w, p->h);
+    uint64_t ns = native_size(p->w, p->h);
+    if (!p->native || !p->mem || !ns || i >= p->count || (uint64_t)i + 1 > p->size / ns) return;
+    uint8_t *dst = p->mem + (uint64_t)i * ns;
     uint32_t stride = native_stride(p->w);
     if (stride == (uint32_t)p->w * 4) { md_rgba(im, dst, p->w, p->h); return; }
     uint8_t *tmp = malloc((size_t)p->w * p->h * 4);
@@ -146,7 +148,7 @@ static void held_drop(cv_dec *d, int n) {   // the oldest n waiting pictures lea
 // The stream's picture interval from its decoded pictures' times (ns; 0 = not known or not plausible: not between 2 ms and 1 s). From 8 pictures on: WebM's times are whole
 // milliseconds, and the first two of Ocarina of Time's 60 fps movies, 17 ms apart, read as 59 pictures a second
 static uint64_t cv_interval(const cv_dec *d) {
-    uint64_t itv = d->ts_n >= 8 && d->ts_last > d->ts_first ? (uint64_t)(d->ts_last - d->ts_first) / (d->ts_n - 1) : 0;
+    uint64_t itv = d->ts_n >= 8 && d->ts_last > d->ts_first ? ((uint64_t)d->ts_last - (uint64_t)d->ts_first) / (d->ts_n - 1) : 0;
     return itv >= 2000000 && itv <= 1000000000 ? itv : 0;
 }
 // The movie's end (end of stream, a stop or flush, finalize, times that start again): its pace line with the pictures handed out, their rate and those skipped, and the movie
@@ -166,7 +168,7 @@ static void pace_ask(cv_dec *d, int had, int64_t cts) {
     d->pace_t = g;
     int mine = had && cts >= d->pace_first && cts <= d->pace_last;   // a picture of this clock (not one of a stream before a flush or before its times started again)
     if (!d->pace_run) { if (mine) { d->pace_run = 1; d->pace_clock = cts; } return; }
-    if (!d->pace_wait && dt < CV_PACE_GAP) d->pace_clock += (int64_t)dt;
+    if (!d->pace_wait && dt < CV_PACE_GAP && d->pace_clock <= INT64_MAX - (int64_t)dt) d->pace_clock += (int64_t)dt;
     if (mine && cts > d->pace_clock) d->pace_clock = cts;   // the player is ahead of the clock: it follows
 }
 // How many of the waiting pictures are older than the clock's (decoder lock held): the newest whose time is at or before it is handed out. Only while their times rise, never past
@@ -232,7 +234,13 @@ HLE_FORCE("_ZN2nn5codec31CalculateDecoderImagePoolBufferEPmS1_RKNS0_27VideoDecod
 }
 static cv_pool *g_cv_pools[256];   // what a native image handle names (g_cv_mu): (slot + 1) << 8 | picture
 static Result cv_pool_init(void *t, void *mem, uint64_t size, const cv_pref *p, uint32_t n) {
-    cv_pool *o = calloc(1, sizeof *o); o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = n ? n : 1; o->img = calloc(o->count, sizeof *o->img); o->mem = mem; o->size = size;
+    if (!t || !p || n > 65536u) return CV_R(2004);
+    uint32_t cnt = n ? n : 1;
+    cv_pool *o = calloc(1, sizeof *o);
+    if (!o) return CV_R(2004);
+    o->img = calloc(cnt, sizeof *o->img);
+    if (!o->img) { free(o); return CV_R(2004); }
+    o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = cnt; o->mem = mem; o->size = size;
     *(cv_pool **)t = o;
     static int once; if (!once++) LOG("[codec] image pool %ux%u format %u, tiling or mode %u, %u picture(s): the host keeps the decoded pictures", p->w, p->h, p->fmt, p->mode, o->count);
     return 0;
@@ -253,7 +261,7 @@ HLE_FORCE("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTy
 }
 HLE_FORCE("_ZN2nn5codec36GetDecoderImagePoolNativeImageHandleEPKNS0_25VideoDecoderImagePoolTypeEj", "a handle the host's nvnNativeImage knows; the pool keeps its pictures as RGBA from now on",
           uint32_t, h_cv_native, const void *t, uint32_t i) {
-    cv_pool *p = pool_of(t); if (!p || i >= p->count) return 0;
+    cv_pool *p = pool_of(t); if (!p || i >= p->count || i > 0xffu) return 0;
     pthread_mutex_lock(&g_cv_mu);
     if (!p->slot) for (int k = 0; k < 256; k++) if (!g_cv_pools[k]) { g_cv_pools[k] = p; p->slot = k + 1; break; }
     pthread_mutex_unlock(&g_cv_mu);
@@ -265,9 +273,11 @@ HLE_FORCE("_ZN2nn5codec36GetDecoderImagePoolNativeImageHandleEPKNS0_25VideoDecod
 // the decoder pools' (slot << 8 | image). The storage holds any uncompressed format up to 16 bytes a pixel, as the texture's format is known only when the game makes it
 #define BLANK_MAX 32
 static struct { uint32_t w, h; uint8_t *mem; uint64_t size; } g_blank[BLANK_MAX];
-static uint32_t blank_stride(uint32_t w) { return (w * 16 + 63) & ~63u; }
+static uint32_t blank_stride(uint32_t w) { return w > (UINT32_MAX - 63u) / 16u ? 0 : (w * 16u + 63u) & ~63u; }
 uint32_t dm_native_image_blank(uint32_t w, uint32_t h) {   // a blank image's handle; 0 when there is no room
-    uint64_t size = ((uint64_t)blank_stride(w) * h + CV_NATIVE_ALIGN - 1) & ~(CV_NATIVE_ALIGN - 1);
+    uint32_t st = blank_stride(w);
+    if (!w || !h || !st || (uint64_t)h > (UINT64_MAX - CV_NATIVE_ALIGN) / st) return 0;
+    uint64_t size = ((uint64_t)st * h + CV_NATIVE_ALIGN - 1) & ~(CV_NATIVE_ALIGN - 1);
     void *mem = size ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) : MAP_FAILED;
     if (mem == MAP_FAILED) return 0;
     pthread_mutex_lock(&g_cv_mu);
@@ -295,8 +305,9 @@ int dm_native_image(uint32_t handle, uint8_t **mem, uint64_t *size, uint32_t *w,
         pthread_mutex_unlock(&g_cv_mu); return 1;
     }
     cv_pool *p = slot && slot <= 256 ? g_cv_pools[slot - 1] : NULL;
-    if (p && p->mem && i < p->count && (i + 1) * native_size(p->w, p->h) <= p->size) {
-        *mem = p->mem + i * native_size(p->w, p->h); *size = native_size(p->w, p->h); *w = p->w; *h = p->h; *stride = native_stride(p->w); ok = 1;
+    uint64_t ns = p ? native_size(p->w, p->h) : 0;
+    if (p && p->mem && ns && i < p->count && (uint64_t)i + 1 <= p->size / ns) {
+        *mem = p->mem + (uint64_t)i * ns; *size = ns; *w = p->w; *h = p->h; *stride = native_stride(p->w); ok = 1;
     }
     pthread_mutex_unlock(&g_cv_mu);
     return ok;
@@ -305,11 +316,12 @@ HLE_FORCE("_ZN2nn5codec29ReadDecoderOutputImageRgbaHdrEPKNS0_25VideoDecoderImage
           Result, h_cv_rgbahdr, const void *t, uint32_t i, uint64_t x, uint64_t y, uint64_t w, uint64_t h, void *dst, uint64_t stride, uint64_t size) {
     (void)t; (void)i; (void)x; (void)y; (void)w; (void)h; (void)stride;
     static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageRgbaHdr: HDR pictures are not served, black");
-    memset(dst, 0, size); return 0;
+    if (dst && size) memset(dst, 0, size); return 0;
 }
 // The picture of pool image i (the region x, y, w, h; Bananza reads it whole) as RGBA or as NV12
 HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageRgbaEPKNS0_25VideoDecoderImagePoolTypeEjttttPvmm", "converts the host's picture (md_rgba)",
           Result, h_cv_rgba, const void *t, uint32_t i, uint16_t x, uint16_t y, uint16_t w, uint16_t h, void *dst, uint64_t stride, uint64_t size) {
+    if (!dst) return CV_R(2004);
     cv_pool *p = pool_of(t); const vpx_image_t *im = p && i < p->count ? p->img[i] : NULL;
     if (!im) { memset(dst, 0, size); return 0; }
     if (x || y || stride != (uint64_t)w * 4 || size < (uint64_t)w * h * 4) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageRgba: region %u,%u stride %llu: only whole tight pictures are served", x, y, (unsigned long long)stride); return 0; }
@@ -318,11 +330,14 @@ HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageRgbaEPKNS0_25VideoDecoderImagePoo
 }
 HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoolTypeEjttttPvmmS4_mm", "converts the host's picture (md_nv12)",
           Result, h_cv_nv12, const void *t, uint32_t i, uint16_t x, uint16_t y, uint16_t w, uint16_t h, void *ydst, uint64_t ystride, uint64_t ysize, void *uvdst, uint64_t uvstride, uint64_t uvsize) {
+    if (!ydst || !uvdst) return CV_R(2004);
     cv_pool *p = pool_of(t); const vpx_image_t *im = p && i < p->count ? p->img[i] : NULL;
     if (x || y || ystride != w || uvstride != w || ysize < (uint64_t)w * h || uvsize < (uint64_t)w * h / 2) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageNv12: region %u,%u strides %llu / %llu: only whole tight pictures are served", x, y, (unsigned long long)ystride, (unsigned long long)uvstride); return 0; }
     if (!im) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }
     if ((uint8_t *)uvdst == (uint8_t *)ydst + (size_t)w * h) { md_nv12(im, ydst, w, h); return 0; }
-    uint8_t *tmp = malloc((size_t)w * h * 3 / 2); md_nv12(im, tmp, w, h);
+    uint8_t *tmp = malloc((size_t)w * h * 3 / 2);
+    if (!tmp) return CV_R(2004);
+    md_nv12(im, tmp, w, h);
     memcpy(ydst, tmp, (size_t)w * h); memcpy(uvdst, tmp + (size_t)w * h, (size_t)w * h / 2); free(tmp);
     return 0;
 }
@@ -428,15 +443,24 @@ static int cv_hold(cv_dec *d, vpx_image_t *c, int64_t ts) {   // a decoded pictu
     return 1;
 }
 static vpx_image_t *nv12_to_i420(const uint8_t *nv12, unsigned w, unsigned h) {   // VideoToolbox's NV12 as the I420 the pool keeps
+    if (!nv12 || !w || !h) return NULL;
     vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, w, h, 1); if (!c) return NULL;
     for (unsigned y = 0; y < h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], nv12 + (size_t)y * w, w);
     const uint8_t *uv = nv12 + (size_t)w * h;
-    for (unsigned y = 0; y < (h + 1) / 2; y++) for (unsigned x = 0; x < (w + 1) / 2; x++) {
-        c->planes[1][(size_t)y * c->stride[1] + x] = uv[(size_t)y * w + 2 * x];
-        c->planes[2][(size_t)y * c->stride[2] + x] = uv[(size_t)y * w + 2 * x + 1]; }
+    unsigned cw = (w + 1) / 2, ch = (h + 1) / 2, uvh = h / 2;
+    for (unsigned y = 0; y < ch; y++) {
+        uint8_t *u = c->planes[1] + (size_t)y * c->stride[1], *v = c->planes[2] + (size_t)y * c->stride[2];
+        if (y >= uvh) { memset(u, 128, cw); memset(v, 128, cw); continue; }
+        const uint8_t *row = uv + (size_t)y * w;
+        for (unsigned x = 0; x < cw; x++) {
+            if (2 * x + 1 < w) { u[x] = row[2 * x]; v[x] = row[2 * x + 1]; }
+            else { u[x] = 128; v[x] = 128; }
+        }
+    }
     return c;
 }
 static vpx_image_t *av1_to_i420(const mav1_picture *p) {   // the decoder's NV12, rows at its strides, as the I420 the pool keeps
+    if (!p || p->w <= 0 || p->h <= 0 || !p->y || !p->uv) return NULL;
     vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, (unsigned)p->w, (unsigned)p->h, 1); if (!c) return NULL;
     c->cs = p->matrix == 2 ? VPX_CS_BT_709 : p->matrix == 5 ? VPX_CS_BT_2020 : VPX_CS_BT_601; c->range = p->full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
     for (int y = 0; y < p->h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], p->y + (size_t)y * p->ystride, (size_t)p->w);
@@ -451,11 +475,12 @@ static vpx_image_t *av1_to_i420(const mav1_picture *p) {   // the decoder's NV12
 // own retry code 0x7a, which VideoDecoder::DecodeAsync hands back to the player, and aborts on any other failure (Ocarina of Time's subsdk0 +0x10fd20, +0x103840). So it is
 // logged plainly; a picture the host has to drop prints its own [RED] line (cv_hold)
 static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t size, int64_t ts, bool eos) {
-    cv_dec *d = cv_of(t); if (!d) return CV_R(2004);
+    cv_dec *d = cv_of(t); if (!d || !out || (size && !data)) return CV_R(2004);
     pthread_mutex_lock(&d->mu);
     if (d->nheld >= CV_HOLD) { static int n; if (n++ < 4) LOG("nn::codec %s: busy (result 3603), a packet refused with %d pictures waiting for a released buffer",k_cv_name[d->codec], d->nheld); if (d->event) hle_clear_system_event(d->event); pthread_mutex_unlock(&d->mu); return CV_BUSY; }
     int got = 0;
     if (d->codec == CV_H264 && d->avc) {   // VideoToolbox reorders: pictures leave in presentation order, all of them at the end of the stream
+        if (size > (uint64_t)INT_MAX) { pthread_mutex_unlock(&d->mu); return CV_R(2004); }
         if (size && mavc_decode(d->avc, data, (int)size, ts / 1000) < 0) {   // with the packet's first bytes: how its NAL units are framed
             static int n; const uint8_t *b = data;
             if (n++ < 4) LOG("[RED] nn::codec H.264: VideoToolbox could not decode a packet (%llu bytes: %02x %02x %02x %02x %02x %02x %02x %02x)", (unsigned long long)size,
@@ -464,7 +489,10 @@ static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t s
         size_t need = (size_t)d->w * d->h * 3 / 2; int64_t pts = 0;   // one whole picture (3 MB at 1080p): kept from the first packet on, not allocated for each
         if (need > d->nv12_n) { uint8_t *b = realloc(d->nv12, need); if (b) { d->nv12 = b; d->nv12_n = need; } }
         uint8_t *nv12 = d->nv12_n >= need ? d->nv12 : NULL;
-        while (nv12 && d->nheld < CV_HOLD && mavc_take(d->avc, eos, nv12, d->w, d->h, &pts) == 1) { vpx_image_t *c = nv12_to_i420(nv12, d->w, d->h); if (c) got += cv_hold(d, c, pts * 1000); }
+        while (nv12 && d->nheld < CV_HOLD && mavc_take(d->avc, eos, nv12, d->w, d->h, &pts) == 1) {
+            int64_t pts_ns = pts > INT64_MAX / 1000 ? INT64_MAX : pts < INT64_MIN / 1000 ? INT64_MIN : pts * 1000;
+            vpx_image_t *c = nv12_to_i420(nv12, d->w, d->h); if (c) got += cv_hold(d, c, pts_ns);
+        }
     } else if (d->codec == CV_AV1) {
         if (size) {
             mav1_picture pic;

@@ -595,7 +595,6 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     res_commit();
     pthread_mutex_lock(&g_pq_mu); while (g_fg_done[ai] < g_fg_fence[ai] && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
     [g_fg_alloc[ai] reset];
-    [g_q4 waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_fg_cb[ai];
     [cb beginCommandBufferWithAllocator:g_fg_alloc[ai]];
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];   // MetalFX opens encoders of its own, which take no barrier: this one orders it after the frame's work and the presents before
@@ -620,7 +619,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     int kind = present_encode_m4(cb, partial ? g_fg_win : g_fg_out, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present);
     id<MTLTexture> shots[2]; fg_shot_copy(cb, col, shots);
     [cb endCommandBuffer];
-    if (!kind) { os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); [g_q4 signalDrawable:dr]; fg_undo(&g_fg_gate); return 0; }   // nothing was committed: the real frame is presented now on this drawable (present_now waits for it again)
+    if (!kind) { os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0; }   // nothing was waited/committed on dr: present_now uses dr cleanly for the real frame
+    if (gpu_gone()) { gpu_gone_skip(); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0; }
     uint64_t seq = g_fg_n;
     MTL4CommitOptions *op = [MTL4CommitOptions new];
     // A Metal 4 command buffer retains nothing: what it reads and writes lives until it has completed. The interpolator too, which a new key replaces (fg_interp_for drops it)
@@ -639,8 +639,14 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if (kind & PRESENT_AA) { g_fg_aa_ai = ai; g_fg_aa_seq = seq; }   // present_fx_idle keeps them until this command buffer has completed (fg_effect_busy)
     if ((kind & ~PRESENT_AA) == PRESENT_METALFX) { g_fg_fx_ai = ai; g_fg_fx_seq = seq; }
     pthread_mutex_unlock(&g_pq_mu);
+    if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
+        gpu_gone_skip();
+        pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
+        os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0;
+    }
     id<MTL4CommandBuffer> buffers[] = {cb};
-    if (gpu_gone()) gpu_gone_skip(); else [g_q4 commit:buffers count:1 options:op];   // nothing more is sent to a GPU taken as lost
+    [g_q4 waitForDrawable:dr];
+    [g_q4 commit:buffers count:1 options:op];
     os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk);   // committed: a capture into this slot from now on is committed after this command buffer
     g_fg_fence[ai] = seq;
     [g_q4 signalDrawable:dr];

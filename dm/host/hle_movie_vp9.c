@@ -57,7 +57,7 @@ static int vp9_want_vt(const mvpx *v) { return v->vp9 && !vp9_forced_libvpx() &&
 typedef struct { const uint8_t *p; size_t n, bit; int bad; } vp9_bits;
 static unsigned vp9_rb(vp9_bits *b, unsigned k) {
     unsigned v = 0;
-    if (b->bit + k > b->n * 8) { b->bad = 1; return 0; }
+    if (k > 32 || b->n > SIZE_MAX / 8 || b->bit > b->n * 8 || k > b->n * 8 - b->bit) { b->bad = 1; return 0; }
     while (k--) { v = v << 1 | ((b->p[b->bit / 8] >> (7 - b->bit % 8)) & 1); b->bit++; }
     return v;
 }
@@ -110,6 +110,7 @@ static int vp9_key(const uint8_t *p, size_t n, vp9_hdr *f) {
 // a superframe. libvpx shows nothing for it; VideoToolbox still gives its picture, which would be an extra picture in the movie. 1: a frame is shown, or a header is unreadable
 static int vp9_shows(const uint8_t *p, size_t n) {
     size_t off[8], len[8]; int k = vp9_split(p, n, off, len);
+    if (!k) return 1;
     for (int i = 0; i < k; i++) {
         vp9_bits b = {p + off[i], len[i], 0, 0};
         if (vp9_rb(&b, 2) != 2) return 1;   // frame_marker
@@ -125,7 +126,7 @@ int mvpx_vpcc(const uint8_t *p, size_t n, uint8_t box[12], int *w, int *h, int *
     vp9_hdr f; if (!vp9_key(p, n, &f)) return 0;
     // the lowest level (VP9 Annex A) whose picture size the stream's fits; the level is not checked against the rate, which the packets do not give
     static const struct { uint32_t px; uint8_t level; } lv[] = {{36864, 10}, {73728, 11}, {122880, 20}, {245760, 21}, {552960, 30}, {983040, 31}, {2228224, 40}, {8912896, 50}, {35651584, 60}};
-    uint8_t level = 62; for (size_t i = 0; i < sizeof lv / sizeof lv[0]; i++) if ((uint32_t)f.w * (uint32_t)f.h <= lv[i].px) { level = lv[i].level; break; }
+    uint8_t level = 62; for (size_t i = 0; i < sizeof lv / sizeof lv[0]; i++) if ((uint64_t)f.w * (uint64_t)f.h <= lv[i].px) { level = lv[i].level; break; }
     // vpx_color_space_t → ISO/IEC 23091-2 colour primaries, transfer characteristics, matrix coefficients (2 = unspecified)
     uint8_t pri = 2, trc = 2, mtx = 2;
     switch (f.cs) {
@@ -153,7 +154,7 @@ static int vp9_soft_open(mvpx *v) {
 }
 static void vp9_soft_close(mvpx *v) { if (v->vpx_on) { vpx_codec_destroy(&v->vpx); v->vpx_on = 0; } }
 static int vp9_soft_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) {
-    if (!vp9_soft_open(v)) return -1;
+    if (!p || n > UINT32_MAX || !vp9_soft_open(v)) return -1;
     if (vpx_codec_decode(&v->vpx, p, (unsigned)n, NULL, 0)) {
         const char *d = vpx_codec_error_detail(&v->vpx);
         snprintf(v->err, sizeof v->err, "%s %s", vpx_codec_error(&v->vpx), d ? d : "");
@@ -209,16 +210,19 @@ static int vp9_vt_session(mvpx *v) {
     if (st) { v->vs = NULL; v->vt_err = st; return 0; }
     return 1;
 }
-static void vp9_vt_wrap(mvpx *v, CVPixelBufferRef pb, const vpx_image_t **out) {
+static int vp9_vt_wrap(mvpx *v, CVPixelBufferRef pb, const vpx_image_t **out) {
     v->locked = pb;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     vpx_image_t *im = &v->view; memset(im, 0, sizeof *im);
     im->fmt = VPX_IMG_FMT_NV12; im->bit_depth = 8; im->bps = 12; im->x_chroma_shift = im->y_chroma_shift = 1;
     im->w = im->d_w = (unsigned)CVPixelBufferGetWidthOfPlane(pb, 0); im->h = im->d_h = (unsigned)CVPixelBufferGetHeightOfPlane(pb, 0);
-    im->planes[0] = CVPixelBufferGetBaseAddressOfPlane(pb, 0); im->planes[1] = CVPixelBufferGetBaseAddressOfPlane(pb, 1); im->planes[2] = im->planes[1] + 1;
+    im->planes[0] = CVPixelBufferGetBaseAddressOfPlane(pb, 0); im->planes[1] = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    if (!im->planes[0] || !im->planes[1] || !im->w || !im->h) { vp9_unlock_picture(v); return 0; }
+    im->planes[2] = im->planes[1] + 1;
     im->stride[0] = (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 0); im->stride[1] = im->stride[2] = (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
     im->cs = (vpx_color_space_t)v->fcs; im->range = v->ffull ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
     *out = im;
+    return 1;
 }
 // VideoToolbox gives the stream over to libvpx: libvpx takes the packets since the stream's last key frame without showing them, then this one
 static int vp9_fallback(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out, const char *why, OSStatus st) {
@@ -278,7 +282,7 @@ static int vp9_vt_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t 
     if (!v->got) return 0;
     CVPixelBufferRef pb = v->got; v->got = NULL;
     if (!v->vt_pics++) v->vt_streams++;
-    vp9_vt_wrap(v, pb, out);
+    if (!vp9_vt_wrap(v, pb, out)) return 0;
     return 1;
 }
 
@@ -300,7 +304,7 @@ unsigned mvpx_vt_streams(const mvpx *v) { return v->vt_streams; }
 int mvpx_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) {
     *out = NULL;
     vp9_unlock_picture(v);
-    if (!n) return 0;
+    if (!p || !n) return 0;
     if (!v->soft) return vp9_vt_decode(v, p, n, out);
     if (!v->said) {
         v->said = 1;

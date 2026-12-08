@@ -95,7 +95,7 @@ static float moved_board(int net, float mask_value) {
     memset(mk, (int)(mask_value * 255.0f + 0.5f), sizeof mk);
     upload(tex_mtl(&c0), px[0], 8); upload(tex_mtl(&c1), px[1], 8); upload(tex_mtl(&k), mk, 1);
     fill(tex_mtl(&d), MTLClearColorMake(0, 0, 0, 0), 1); fill(tex_mtl(&m), MTLClearColorMake(0, 0, 0, 0), 0);
-    p_dlss c = {.tex = {&c0, &d, &m, &o, &k}, .net = (uint64_t)net, .iw = W, .ih = H, .ow = 2 * W, .oh = 2 * H, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_DEPTH_INVERTED, .reset = 1};
+    p_dlss c = {.tex = {&c0, &d, &m, &o, &k}, .net = (uint64_t)net, .iw = W, .ih = H, .ow = 2 * W, .oh = 2 * H, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_MV_LOW_RES | DLSS_F_DEPTH_INVERTED, .reset = 1};
     for (int frame = 0; frame < 6; frame++) { mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull); c.reset = 0; }
     c.tex[DLSS_COLOR] = &c1; mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull);
     float *moved = readback(tex_mtl(&o));
@@ -145,7 +145,7 @@ int main(void) { @autoreleasepool {
     tex_t col5 = texture(110, 1024, 576, NVN_FORMAT_RGBA16F), dep5 = texture(111, 1024, 576, NVN_FORMAT_DEPTH32F), mot5 = texture(112, 1024, 576, NVN_FORMAT_RG16F), out5 = texture(113, 1536, 864, NVN_FORMAT_RGBA16F);
     mtl_tex_init(&col5); mtl_tex_init(&dep5); mtl_tex_init(&mot5); mtl_tex_init(&out5);
     fill_alpha_rect(tex_mtl(&col5), b, 0, 0, 768, 432); fill(tex_mtl(&dep5), MTLClearColorMake(0, 0, 0, 0), 1); fill(tex_mtl(&mot5), MTLClearColorMake(0, 0, 0, 0), 0);
-    p_dlss c5 = {.tex = {&col5, &dep5, &mot5, &out5}, .net = 5, .iw = 768, .ih = 432, .ow = 1536, .oh = 864, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_DEPTH_INVERTED, .reset = 1};
+    p_dlss c5 = {.tex = {&col5, &dep5, &mot5, &out5}, .net = 5, .iw = 768, .ih = 432, .ow = 1536, .oh = 864, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_MV_LOW_RES | DLSS_F_DEPTH_INVERTED, .reset = 1};
     mtl_sub_begin(); dlss_eval(&c5);
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the padded input's submission completes");
     CHECK(alpha_flat(tex_mtl(&out5), b[3]), "a padded input's alpha clamps to its content at every output edge and corner");
@@ -154,6 +154,22 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin(); dlss_eval(&c5);
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission with the original builder size completes");
     CHECK(alpha_flat(tex_mtl(&out5), b[3]), "alpha follows the scaler's output extent rather than the original builder size");
+    // Input-sized motion vectors passed without MVLowRes: normalized to input-resolution motion vectors so MetalFX does not assert under MTL_DEBUG_LAYER=1
+    tex_t out6 = texture(114, 1920, 1080, NVN_FORMAT_RGBA16F); mtl_tex_init(&out6);
+    p_dlss c6 = {.tex = {&col, &dep, &mot, &out6}, .net = 6, .iw = 960, .ih = 540, .ow = 1920, .oh = 1080, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_DEPTH_INVERTED, .reset = 1};
+    for (int frame = 0; frame < 4; frame++) {
+        mtl_sub_begin(); dlss_eval(&c6);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "input-sized motion without MVLowRes completes cleanly under validation");
+        c6.reset = 0;
+    }
+    CHECK(flat(tex_mtl(&out6), a), "input-sized motion without MVLowRes produces the expected colour and alpha");
+    // Undersized motion texture (< iw x ih): falls back to the bilinear stand-in without tripping MetalFX assertions
+    tex_t tiny_mot = texture(115, 32, 32, NVN_FORMAT_RG16F), out7 = texture(116, 1920, 1080, NVN_FORMAT_RGBA16F);
+    mtl_tex_init(&tiny_mot); mtl_tex_init(&out7); fill(tex_mtl(&tiny_mot), MTLClearColorMake(0, 0, 0, 0), 0);
+    p_dlss c7 = {.tex = {&col2, &dep, &tiny_mot, &out7}, .net = 7, .iw = 960, .ih = 540, .ow = 1920, .oh = 1080, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_MV_LOW_RES | DLSS_F_DEPTH_INVERTED, .reset = 1};
+    mtl_sub_begin(); dlss_eval(&c7);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "undersized motion texture falls back to bilinear without MetalFX assertion");
+    CHECK(flat(tex_mtl(&out7), b) && alpha_flat(tex_mtl(&out7), b[3]), "bilinear fallback preserves colour and alpha");
     // The scaler after the work before it, and the next pass after the scaler (mfx_order). Before: a slow pass writes the colour just before each evaluation and ends with no
     // barrier, as a scaler's own encoders end (the passes the host ends carry barriers of their own); behind an encoder of barriers alone the scaler read the colour before it in
     // most rounds. After: a draw pass copies the output right after the evaluation, which DM_NVN_BARRIER=game (a run of the Makefile's) orders only if the relaxed end is cleared

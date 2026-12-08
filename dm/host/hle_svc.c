@@ -183,8 +183,11 @@ static void guest_file_scan(const char *vec, size_t pg) {
     }
     pthread_mutex_unlock(&g_gf_bss_mu);
     free(buf); clock_gettime(CLOCK_MONOTONIC, &t1);
-    char line[256]; int at = 0;
-    for (int r = 0; r < NR; r++) at += snprintf(line + at, sizeof line - at, "%s%s %.0f (%.0f)", r ? ", " : "", nm[r], dirty[r] / M, zero[r] / M);
+    char line[256]; size_t at = 0; line[0] = 0;
+    for (int r = 0; r < NR && at + 1 < sizeof line; r++) {
+        int w = snprintf(line + at, sizeof line - at, "%s%s %.0f (%.0f)", r ? ", " : "", nm[r], dirty[r] / M, zero[r] / M);
+        if (w > 0) at += (size_t)w < sizeof line - at ? (size_t)w : sizeof line - 1 - at;
+    }
     LOG("[mem] guest file scan: dirty MB (of them all 0): %s; %.0f ms", line, (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
 }
 
@@ -422,6 +425,15 @@ int dm_guest_file_map_bss(const char *name, void *base, size_t len) {
     }
     pthread_mutex_lock(&g_gf_bss_mu);
     int idx = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+    if (idx >= GF_BSS_MAX) {
+        pthread_mutex_unlock(&g_gf_bss_mu);
+        for (int k = 0; k < n; k++) close(fds[k]);
+        free(fds);
+        if (mmap(base, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != base)
+            die("restore anonymous bss range after table limit (errno %d)", errno);
+        LOG("[RED] [mem] guest memory (%s bss): anonymous (DM_GUEST_FILE: more than %d file-backed module bss ranges)", name ? name : "mod", GF_BSS_MAX);
+        return 0;
+    }
     g_gf_bss[idx] = (gf_bss_t){(uint8_t *)base, len, chunk, n, fds};
     atomic_store_explicit(&g_gf_nbss, idx + 1, memory_order_release);
     pthread_mutex_unlock(&g_gf_bss_mu);
@@ -614,8 +626,10 @@ uint64_t dm_guest_file_trim(void) {
 // fwire_advise_run: merged ranges, in batches on a queue of its own with no lock held), so the mlock calls before its commit find the pages in memory or on their way. Any thread,
 // after the guest's memory is made (g_mem_ready); the files stay open for the run. The bytes asked for; 0 while the guest is anonymous or for a range outside the block
 uint64_t dm_guest_file_advise(const void *p, size_t n) {
-    if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire) || !g_gf_n) return 0;
-    uintptr_t b0 = (uintptr_t)g_as, b1 = b0 + g_reserve, lo = (uintptr_t)p < b0 ? b0 : (uintptr_t)p, hi = (uintptr_t)p + n > b1 ? b1 : (uintptr_t)p + n; uint64_t asked = 0;
+    if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire) || !g_gf_n || !n) return 0;
+    uintptr_t b0 = (uintptr_t)g_as, b1 = b0 + g_reserve, a = (uintptr_t)p;
+    uintptr_t end = n > UINTPTR_MAX - a ? UINTPTR_MAX : a + n;
+    uintptr_t lo = a < b0 ? b0 : a, hi = end > b1 ? b1 : end; uint64_t asked = 0;
     while (lo < hi) {
         size_t off = lo - b0, k = off / g_gf_chunk, in = off - k * g_gf_chunk, fsz = (int)k == g_gf_n - 1 ? g_reserve - k * g_gf_chunk : g_gf_chunk;
         size_t len = hi - lo < fsz - in ? hi - lo : fsz - in; if (len > ((size_t)1 << 30)) len = (size_t)1 << 30;   // ra_count is an int
@@ -891,7 +905,9 @@ static void *alias_windows_thread(void *arg) {
         for (uint64_t w = a0 & ~(win - 1); w < a1 && o < sizeof line - 64; w += win) {
             uint64_t n = 0, p0 = (w > a0 ? w - a0 : 0) >> 12, p1 = ((w + win < a1 ? w + win : a1) - a0) >> 12;
             for (uint64_t p = p0; p < p1; p++) n += atomic_load(&g_alias_bits[p >> 6]) >> (p & 63) & 1;
-            if (n) { o += snprintf(line + o, sizeof line - o, " +%#llx:%.1f", (unsigned long long)(w - (a0 & ~(win - 1))), n * 4096 / 1048576.0); tot += n; }
+            if (n) { int nw = snprintf(line + o, sizeof line - o, " +%#llx:%.1f", (unsigned long long)(w - (a0 & ~(win - 1))), n * 4096 / 1048576.0);
+                     if (nw > 0) o += (size_t)nw < sizeof line - o ? (size_t)nw : sizeof line - 1 - o;
+                     tot += n; }
         }
         pthread_mutex_unlock(&g_map_lock);
         LOG("[mem] alias windows of %llu MB (window offset:MB mapped), %.1f MB in all:%s", (unsigned long long)(win >> 20), tot * 4096 / 1048576.0, line);
@@ -931,7 +947,7 @@ static struct { _Atomic uint64_t size; _Atomic uintptr_t thread; char who[40]; }
 static uint64_t alias_free_total(void) {
     uint64_t used = RGN_NODE_AREA;
     pthread_mutex_lock(&g_rgn_lock);
-    for (int i = 0; i < g_nrgn; i++) used += g_rgn[i].size;
+    for (int i = 0; i < g_nrgn; i++) used = g_rgn[i].size > UINT64_MAX - used ? UINT64_MAX : used + g_rgn[i].size;
     pthread_mutex_unlock(&g_rgn_lock);
     return g_alias_cap > used ? g_alias_cap - used : 0;
 }
@@ -944,10 +960,19 @@ static void region_ask(uint64_t *r, int param) {
     (void)param;
     mem_init();
     uintptr_t me = (uintptr_t)pthread_self();
-    uint64_t open = atomic_load(&g_rgn_open.size);
-    if (open && atomic_load(&g_rgn_open.thread) == me) region_unanswered(open, g_rgn_open.who, "the next request on its thread came first");
     t_rgn_size = r[2]; guest_caller(r, t_rgn_who, sizeof t_rgn_who, &t_rgn_via);
-    atomic_store(&g_rgn_open.size, 0); memcpy(g_rgn_open.who, t_rgn_who, sizeof t_rgn_who); atomic_store(&g_rgn_open.thread, me); atomic_store(&g_rgn_open.size, t_rgn_size);
+    uint64_t prev_open = 0; char prev_who[40] = {0};
+    pthread_mutex_lock(&g_rgn_lock);
+    uint64_t open = atomic_load_explicit(&g_rgn_open.size, memory_order_relaxed);
+    if (open && atomic_load_explicit(&g_rgn_open.thread, memory_order_relaxed) == me) {
+        prev_open = open; memcpy(prev_who, g_rgn_open.who, sizeof prev_who);
+    }
+    atomic_store_explicit(&g_rgn_open.size, 0, memory_order_release);
+    memcpy(g_rgn_open.who, t_rgn_who, sizeof t_rgn_who);
+    atomic_store_explicit(&g_rgn_open.thread, me, memory_order_relaxed);
+    atomic_store_explicit(&g_rgn_open.size, t_rgn_size, memory_order_release);
+    pthread_mutex_unlock(&g_rgn_lock);
+    if (prev_open) region_unanswered(prev_open, prev_who, "the next request on its thread came first");
     uint64_t room = alias_free_total();
     if (t_rgn_size > room && atomic_fetch_add(&g_rgn_refused, 1) < 8)
         LOG("[RED] [mem] address region of %.3f GB asked, returning to %s: the alias region (%.3f GB, profile mem_alias on an iPhone; a Switch's is 64 GB) has %.3f GB free in all, so it cannot hold it",
@@ -955,7 +980,7 @@ static void region_ask(uint64_t *r, int param) {
 }
 // For the crash handler (crash.c): the request the crash may come from. Only atomics and fprintf
 void dm_region_crash_note(FILE *f) {
-    uint64_t open = atomic_load(&g_rgn_open.size);
+    uint64_t open = atomic_load_explicit(&g_rgn_open.size, memory_order_acquire);
     if (open) fprintf(f, "[dm] [RED] [mem] the last address region asked, %.3f GB returning to %.40s, got no address before the crash\n", open / 1073741824.0, g_rgn_open.who);
 }
 static void region_got(uint64_t *r, int param) {
@@ -994,9 +1019,12 @@ static uint64_t alias_room(void) {
     mem_init();
     uint64_t reach = 0x3e00000;   // the node area with the SDK-wide cut (sdk_patches.py); a build without it keeps 1 GB, and a 12 GB request fails there as before
     pthread_mutex_lock(&g_rgn_lock);
-    for (int i = 0; i < g_nrgn; i++) if (g_rgn[i].off + g_rgn[i].size > reach) reach = g_rgn[i].off + g_rgn[i].size;
+    for (int i = 0; i < g_nrgn; i++) {
+        uint64_t end = g_rgn[i].size > UINT64_MAX - g_rgn[i].off ? UINT64_MAX : g_rgn[i].off + g_rgn[i].size;
+        if (end > reach) reach = end;
+    }
     pthread_mutex_unlock(&g_rgn_lock);
-    return g_alias_cap > reach + STDALLOC_LATER ? (g_alias_cap - reach - STDALLOC_LATER) & ~0x1ffffffull : 0;
+    return reach <= g_alias_cap && g_alias_cap - reach > STDALLOC_LATER ? (g_alias_cap - reach - STDALLOC_LATER) & ~0x1ffffffull : 0;
 }
 static void stdalloc_init(uint64_t *r, int param) {
     (void)param;
@@ -1128,7 +1156,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     if (svc_thread(num, regs)) return regs[0];
     switch (num) {
     case 0x01: {  // SetHeapSize(out_addr*, size)  → x1 = heap base
-        size_t size = regs[1];
+        size_t size = regs[1], pg = (size_t)getpagesize();
+        if (size & (pg - 1)) { regs[0] = 0xCA01; return 0; }
         // Larger than the heap region: ResultOutOfMemory (0xD001), as Horizon's KPageTable::SetHeapSize returns. nn::os::SetMemoryHeapSize turns only that, 103 and LimitReached into
         // os::ResultOutOfMemory and aborts on anything else; Donkey Kong Country: Tropical Freeze finds its heap size by a binary search between 3 and 6 GB, which needs the error back
         if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD001; return 0; }
@@ -1144,7 +1173,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                                               (unsigned long long)APP_POOL, (unsigned long long)DM_GAME_MEM_USED, big_bss_bytes());
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
-        uint64_t charged = (uint64_t)DM_GAME_MEM_USED + big_bss_bytes() + atomic_load(&g_alias_mapped);
+        int64_t am = atomic_load(&g_alias_mapped);
+        uint64_t charged = (uint64_t)DM_GAME_MEM_USED + big_bss_bytes() + (am > 0 ? (uint64_t)am : 0);
         if (DM_GAME_MEM_MAP_LIMIT && (charged > APP_POOL || size > APP_POOL - charged)) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
@@ -1245,7 +1275,14 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             // Modules with the patch area before the base (patch_off < 0): the patch area is reported alone as CodeData+RX, and data and bss run to the end of the image, or to a back patch area
             // (patch_nso.py TWO), which is reported as CodeData+RX like a patch area after the image
             module_t *mm = module_of(a); uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
-            uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off > 0 ? (uint64_t)mm->patch_off : mm->back_len ? mm->back_off : mm->size;
+            uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end;
+            if (ro > mm->size) ro = mm->size;
+            uint64_t da = mm->data_off ? mm->data_off : ro;
+            if (da < ro) da = ro;
+            if (da > mm->size) da = mm->size;
+            uint64_t pa = mm->patch_off > 0 ? (uint64_t)mm->patch_off : mm->back_len ? mm->back_off : mm->size;
+            if (pa < da) pa = da;
+            if (pa > mm->size) pa = mm->size;
             if (a < mm->base)  { base = mb + mm->patch_off; size = mm->patch_len; state = 4/*CodeData*/; perm = 5; }
             else if (off < ro) { base = mb;      size = ro;            state = 3/*Code*/;     perm = 5; }
             else if (off < da) { base = mb + ro; size = da - ro;       state = 3/*Code*/;     perm = 1; }
@@ -1254,7 +1291,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if (state == 4 && perm == 3) {
                 uint64_t lo = base - mb, hi = lo + size;
                 module_data_query(mm, off, &lo, &hi, &perm);
-                base = mb + lo; size = hi - lo;
+                base = mb + lo; size = hi >= lo ? hi - lo : 0;
             }
         }
         else {
@@ -1262,7 +1299,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             // later nn::os::GetCurrentStackInfo asserts that sp is still inside that range and aborts if not. Previously every address outside the guest address space was reported as "the 4 KiB page containing it",
             // so the main thread stack was recorded as one page. Whether the sp at init and a later sp share a page depends on the absolute position of the host stack top, which moves with the total length of environment variables / launch arguments (a different environment occasionally aborts at startup).
             uint64_t top = (uint64_t)pthread_get_stackaddr_np(pthread_self()), ssz = pthread_get_stacksize_np(pthread_self());
-            if (addr < top && addr >= top - ssz) { base = top - ssz; size = ssz; state = 0xB/*Stack*/; perm = 3; }
+            if (top >= ssz && addr < top && addr >= top - ssz) { base = top - ssz; size = ssz; state = 0xB/*Stack*/; perm = 3; }
             // Other host memory: report "free, no permissions" (the 4 KiB page around it) as Horizon does for unmapped addresses. It used to report Code+RX, and GetExceptionInfo walking back from main merged on through host memory down to 0
             else { base=addr & ~0xFFFull; size=0x1000; state=0/*Free*/; perm=0; } }
         map_source_query(addr, &base, &size, &attr, &perm);
@@ -1344,7 +1381,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         regs[0] = 0; regs[1] = 0xd1000000u | (atomic_fetch_add(&next, 1) & 0xffffu); return 0;
     }
     case 0x26: {  // Break(reason, ptr, size): SDK fatal abort
-        uint32_t res = (regs[1] && regs[2] >= 4) ? *(uint32_t *)regs[1] : 0;
+        uint32_t res = 0;
+        if (regs[1] >= 0x1000 && regs[2] >= 4) {
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)regs[1], sizeof res, (vm_address_t)&res, &got) != KERN_SUCCESS || got != sizeof res)
+                res = 0;
+        }
         module_t *mm = module_of((void *)regs[30]);
         static int nb;
         LOG("Break#%d reason=%#llx Result=%#x svc at %s+%#llx", ++nb, regs[0], res, mm ? mm->name : "?", orig_addr);
@@ -1354,7 +1396,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     }
     case 0x1E: guest_clock_read_wait(); regs[0] = 0; regs[1] = guest_ticks(); return 0;   // GetSystemTick
     case 0x27: {  // OutputDebugString(str, len)
-        if (g_flag.dbg) fprintf(stderr, "[guest] %.*s\n", (int)regs[1], (char *)regs[0]);
+        if (g_flag.dbg && regs[0] >= 0x1000 && regs[1]) {
+            size_t len = regs[1] > 4096 ? 4096 : (size_t)regs[1];
+            char buf[4096]; vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)regs[0], len, (vm_address_t)buf, &got) == KERN_SUCCESS && got > 0)
+                fprintf(stderr, "[guest] %.*s\n", (int)got, buf);
+        }
         regs[0] = 0; return 0;
     }
     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value
@@ -1373,7 +1420,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_UsedMem:  case I_UsedNonSys:  pthread_mutex_lock(&g_map_lock);
                                              v = g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes();   // profile mem_used, 64 MB unless the game needs more (see mem_used in dm/games/README.md)
                                              // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
-                                             if (DM_GAME_MEM_MAP_LIMIT) v += (uint64_t)atomic_load(&g_alias_mapped);
+                                             if (DM_GAME_MEM_MAP_LIMIT) { int64_t am = atomic_load(&g_alias_mapped); if (am > 0) v += (uint64_t)am; }
                                              pthread_mutex_unlock(&g_map_lock); break;
         // the system resource the NPDM declares (profile sys_resource; 32 MB without the key). The SDK's IsVirtualAddressMemoryEnabled is "total != 0": Big Brain Academy's nninitStartup
         // asks StandardAllocator for 60 GB of virtual address memory when it is, and sets a heap only when it is not (its NPDM declares none)

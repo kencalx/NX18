@@ -492,6 +492,115 @@ class Stage(unittest.TestCase):
             self.assertNotIn('spill', i); self.assertNotIn('dm_scr', src); self.assertRegex(src, r'\n    threadgroup spvUnsafeArray<uint, \d+> _23;\n')
             self.assertNotIn('mem_device', src); self.assertNotIn('dm_tag', src)
 
+    def _vsoa_info(self, task=True, prim=False, shared=0, max_v=64, max_p=126):
+        # 22 vertex components (pos xyzw + 18 generic: 2 full bytes=16 + 0x03=2) x 2 blocks = 5632 B vertex SoA + 272 B payload + 388 B prim = 6292 B (>= SPILL_MIN)
+        area = sph(0xf0, b'\xff\xff\x03') + (sph(0x01, b'\x03') if prim else b'')
+        return ms.info(control(7, threads=32, payload=256, task=int(task), max_v=max_v, max_p=max_p,
+                               prim_at=0x80 if prim else 0, shared=shared), area)
+
+    def _vsoa_kernel(self, i, body_extra='', use_clamped=True, bstore_off=None, include_blk0=True):
+        lay, size = ms.memory(i)
+        words, out_b, prim_b = size // 4, lay[2], lay[3]
+        v_stride_b = len(i['vertex']) * 32 * 4
+        if bstore_off is None: bstore_off = prim_b + 3
+        store_helper = (f'static inline __attribute__((always_inline))\n'
+                        f'void dmsh_shared_store8_0(thread const int& _9, thread const int& _10, threadgroup spvUnsafeArray<uint, {words}>& _37)\n'
+                        f'{{\n    ((threadgroup uchar*)&_37[0])[uint(_9)] = uchar(uint(_10));\n}}\n')
+        if use_clamped:
+            blk0 = (f'    uint _119 = min(as_type<uint>(_72), uint(_90));\n'
+                    f'    int _395 = (int(uint(int(_119)) >> uint(5)) * {v_stride_b}) + (124 & (int(_119) << 2));\n'
+                    f'    _37[int(uint(_395 + {out_b}) >> uint(2))] = 0x3f800000u;\n') if include_blk0 else ''
+            blk1 = (f'    int _84 = as_type<int>(_72) + 32;\n'
+                    f'    uint _133 = min(uint(_84), uint(_90));\n'
+                    f'    int _401 = (int(uint(int(_133)) >> uint(5)) * {v_stride_b}) + (124 & (int(_133) << 2));\n'
+                    f'    _37[int(uint(_401 + {out_b}) >> uint(2))] = 0x40000000u;\n')
+        else:
+            blk0 = f'    _37[{out_b // 4}u + gl_SubgroupInvocationID] = 0x3f800000u;\n' if include_blk0 else ''
+            blk1 = f'    _37[{(out_b + v_stride_b) // 4}u + gl_SubgroupInvocationID] = 0x40000000u;\n'
+        return (HEAD + store_helper + f"""
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]])
+{{
+    threadgroup spvUnsafeArray<uint, {words}> _37;
+    float _50 = as_type<float>(_37[4]);
+    float _54 = as_type<float>(_37[int(uint((as_type<int>(_50) << 2) + 32) >> uint(2))]);
+    int _90 = as_type<int>((*spvDescriptorSet0.cp_c3)._m0[0]) + (-1);
+    float _72 = as_type<float>(gl_SubgroupInvocationID);
+    int _407 = {bstore_off};
+    int _409 = 4;
+    dmsh_shared_store8_0(_407, _409, _37);
+{blk0}{blk1}{body_extra}}}
+""")
+
+    def test_private_vsoa_unspills_lane_local_clamped_mesh(self):
+        i = self._vsoa_info(task=True)
+        src = ms.to_stage(self._vsoa_kernel(i), i)
+        self.assertNotIn('spill', i)
+        self.assertNotIn('dm_scr', src)
+        self.assertNotIn('atomic_thread_fence(', src)
+        self.assertIn('thread uint dm_vsoa[44] = {0u};', src)
+        self.assertIn('threadgroup spvUnsafeArray<uint, 97> _37;', src)
+        self.assertIn('if (uint(_119) == (dm_vlid + 0u)) dm_vsoa[0u] = 0x3f800000u;', src)
+        self.assertIn('if (uint(_133) == (dm_vlid + 32u)) dm_vsoa[22u] = 0x40000000u;', src)
+        self.assertIn('((threadgroup uchar*)&_37[0])[(uint(_9)) - 5904u] = uchar(uint(_10));', src)
+        self.assertIn('v.position = float4(as_type<float>(dm_vsoa[0u]), as_type<float>(dm_vsoa[1u]),', src)
+        self.assertIn('v.position = float4(as_type<float>(dm_vsoa[22u]), as_type<float>(dm_vsoa[23u]),', src)
+
+    def test_private_vsoa_direct_lid_and_per_prim_shared_shift(self):
+        # Non-task mesh with per-primitive outputs + non-skew shared memory: shifts p_out and prim_b by -vsoa_words accurately
+        i = self._vsoa_info(task=False, prim=True, shared=256)
+        lay, size = ms.memory(i)
+        vsoa_words = 2 * len(i['vertex']) * 32
+        ksrc = self._vsoa_kernel(i, use_clamped=False)
+        # Non-task kernel reads word 0 (wg), not payload [4] or dynamic payload
+        ksrc = ksrc.replace('    float _50 = as_type<float>(_37[4]);\n    float _54 = as_type<float>(_37[int(uint((as_type<int>(_50) << 2) + 32) >> uint(2))]);\n',
+                            '    uint _50 = _37[0];\n')
+        src = ms.to_stage(ksrc, i)
+        self.assertNotIn('spill', i)
+        self.assertIn('thread uint dm_vsoa[44] = {0u};', src)
+        self.assertIn(f'threadgroup spvUnsafeArray<uint, {size // 4 - vsoa_words}> _37;', src)
+        # p_out shifts to out_w (68u), prim_b shifts by -vsoa_words*4
+        self.assertIn(f'uint b = {lay[2] // 4}u + (n / 32u) * 96u + n % 32u;', src)
+        self.assertIn(f'uint np = min(_37[{(lay[3] - vsoa_words * 4) >> 2}] >> 24, 126u);', src)
+
+    def test_private_vsoa_fails_closed_on_cross_lane_store(self):
+        i = self._vsoa_info(task=True)
+        lay, _ = ms.memory(i)
+        v_stride_b = len(i['vertex']) * 32 * 4
+        # Cross-lane vertex index: (lid * 3) % 32 != lid -> MUST fail closed and spill
+        bad = (f'    int _500 = int(gl_SubgroupInvocationID) * 3;\n'
+               f'    int _501 = (int(uint(_500) >> uint(5)) * {v_stride_b}) + (124 & (_500 << 2));\n'
+               f'    _37[int(uint(_501 + {lay[2]}) >> uint(2))] = 1u;\n')
+        src = ms.to_stage(self._vsoa_kernel(i, body_extra=bad), i)
+        self.assertEqual(i.get('spill'), 1)
+        self.assertNotIn('dm_vsoa', src)
+
+    def test_private_vsoa_fails_closed_on_vertex_readback(self):
+        i = self._vsoa_info(task=True)
+        lay, _ = ms.memory(i)
+        bad = f'    uint _rb = _37[{lay[2] // 4}];\n'
+        src = ms.to_stage(self._vsoa_kernel(i, body_extra=bad), i)
+        self.assertEqual(i.get('spill'), 1)
+        self.assertNotIn('dm_vsoa', src)
+
+    def test_private_vsoa_fails_closed_on_non_uniform_clamp_and_partial_blocks(self):
+        i = self._vsoa_info(task=True)
+        # 1. Missing block 0 when block 1 uses min(lid + 32, M) -> MUST fail closed
+        src1 = ms.to_stage(self._vsoa_kernel(i, include_blk0=False), i)
+        self.assertEqual(i.get('spill'), 1)
+        self.assertNotIn('dm_vsoa', src1)
+        # 2. Lane-dependent upper bound in min(lid, lane_bound) -> MUST fail closed
+        i2 = self._vsoa_info(task=True)
+        k2 = self._vsoa_kernel(i2).replace('int _90 = as_type<int>((*spvDescriptorSet0.cp_c3)._m0[0]) + (-1);',
+                                           'int _90 = int(gl_SubgroupInvocationID) + 10;')
+        src2 = ms.to_stage(k2, i2)
+        self.assertEqual(i2.get('spill'), 1)
+        self.assertNotIn('dm_vsoa', src2)
+        # 3. Byte-store helper targeting offset inside vertex SoA (< p_out_w * 4) -> MUST fail closed
+        i3 = self._vsoa_info(task=True)
+        src3 = ms.to_stage(self._vsoa_kernel(i3, bstore_off=ms.memory(i3)[0][2] + 4), i3)
+        self.assertEqual(i3.get('spill'), 1)
+        self.assertNotIn('dm_vsoa', src3)
+
     @unittest.skipUnless(shutil.which('xcrun') and subprocess.run(['xcrun', '-sdk', 'macosx', '-f', 'metal'], capture_output=True).returncode == 0, 'no Metal compiler')
     def test_compiles(self):
         i = ms.info(control(7, payload=128, max_v=128, max_p=126, prim_at=0x80), sph(0xf0) + sph(0x01, b'\x01'))   # the primitive id and an attribute

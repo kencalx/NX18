@@ -51,20 +51,54 @@ static void tsd_check(void) {
     pthread_setspecific(g_key18, 0);
 }
 
+#ifndef DT_STRSZ
+#define DT_STRSZ 10
+#endif
+static int mod_span_ok(const module_t *m, uint64_t off, uint64_t len) {
+    return m && m->base && off <= m->size && len <= m->size - off;
+}
 static void build_symhash(module_t *m);
 static void parse_dynamic(module_t *m) {
-    uint32_t mod0 = *(uint32_t *)(m->base + 4);
-    if (memcmp(m->base + mod0, "MOD0", 4)) die("%s: no MOD0", m->name);
-    m->dyn = (const Elf64_Dyn *)(m->base + mod0 + *(int32_t *)(m->base + mod0 + 4));
-    for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
-        case DT_SYMTAB: m->symtab = (const Elf64_Sym *)(m->base + d->d_un.d_ptr); break;
-        case DT_STRTAB: m->strtab = (const char *)(m->base + d->d_un.d_ptr); break;
-        case DT_INIT: m->init = d->d_un.d_ptr; break;
-        case DT_FINI: m->fini = d->d_un.d_ptr; break;
-        case DT_INIT_ARRAY: m->init_array = d->d_un.d_ptr; break;
-        case DT_INIT_ARRAYSZ: m->init_arraysz = d->d_un.d_val; break;
+    if (!mod_span_ok(m, 0, 8)) die("%s: module too small for MOD0 header", m->name);
+    uint32_t mod0; memcpy(&mod0, m->base + 4, sizeof mod0);
+    if ((mod0 & 3) || !mod_span_ok(m, mod0, 8) || memcmp(m->base + mod0, "MOD0", 4)) die("%s: no MOD0", m->name);
+    int32_t dyn_rel; memcpy(&dyn_rel, m->base + mod0 + 4, sizeof dyn_rel);
+    int64_t dyn_off = (int64_t)mod0 + (int64_t)dyn_rel;
+    if (dyn_off < 0 || ((uint64_t)dyn_off & 7) || !mod_span_ok(m, (uint64_t)dyn_off, sizeof(Elf64_Dyn)))
+        die("%s: .dynamic out of range", m->name);
+    m->dyn = (const Elf64_Dyn *)(m->base + (uint64_t)dyn_off);
+    size_t dyn_max = (m->size - (uint64_t)dyn_off) / sizeof(Elf64_Dyn);
+    uint64_t sym_off = 0, str_off = 0, str_sz = 0; int has_sym = 0, has_str = 0, has_strsz = 0, term = 0;
+    for (size_t i = 0; i < dyn_max; i++) {
+        const Elf64_Dyn *d = &m->dyn[i];
+        if (!d->d_tag) { term = 1; break; }
+        switch (d->d_tag) {
+            case DT_SYMTAB: sym_off = d->d_un.d_ptr; has_sym = 1; break;
+            case DT_STRTAB: str_off = d->d_un.d_ptr; has_str = 1; break;
+            case DT_STRSZ: str_sz = d->d_un.d_val; has_strsz = 1; break;
+            case DT_INIT: m->init = d->d_un.d_ptr; break;
+            case DT_FINI: m->fini = d->d_un.d_ptr; break;
+            case DT_INIT_ARRAY: m->init_array = d->d_un.d_ptr; break;
+            case DT_INIT_ARRAYSZ: m->init_arraysz = d->d_un.d_val; break;
+        }
     }
-    m->nsym = (unsigned)(((const uint8_t *)m->strtab - (const uint8_t *)m->symtab) / sizeof(Elf64_Sym));
+    if (!term) die("%s: unterminated .dynamic", m->name);
+    if (!has_sym || !has_str || (sym_off & 7) || sym_off > m->size || str_off >= m->size || str_off < sym_off)
+        die("%s: invalid DT_SYMTAB / DT_STRTAB", m->name);
+    uint64_t nsym64 = (str_off - sym_off) / sizeof(Elf64_Sym);
+    if (nsym64 > (1ull << 24)) die("%s: implausible symbol count %llu", m->name, (unsigned long long)nsym64);
+    m->symtab = (const Elf64_Sym *)(m->base + sym_off);
+    m->strtab = (const char *)(m->base + str_off);
+    m->nsym = (unsigned)nsym64;
+    uint64_t str_avail = m->size - str_off;
+    uint64_t str_lim = (has_strsz && str_sz > 0 && str_sz <= str_avail) ? str_sz : str_avail;
+    if (!str_lim) die("%s: empty .dynstr", m->name);
+    int tail_nul = m->strtab[str_lim - 1] == '\0';
+    for (unsigned i = 1; i < m->nsym; i++) {
+        uint32_t noff = m->symtab[i].st_name;
+        if (noff >= str_lim || (!tail_nul && !memchr(m->strtab + noff, '\0', (size_t)(str_lim - noff))))
+            die("%s: symbol %u name offset %u past .dynstr", m->name, i, noff);
+    }
     build_symhash(m);
 }
 
@@ -79,8 +113,11 @@ static void *module_sym_linear(module_t *m, const char *name) {
 // Of the 91–99 ms of ① host loading, relocation + forced take-over took 77–86 ms, mainly because every by-name relocation scanned the symbol tables of two modules linearly
 static uint32_t sym_hash(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
 static void build_symhash(module_t *m) {
+    if (m->nsym > (1u << 24)) die("%s: too many symbols (%u)", m->name, m->nsym);
     unsigned cap = 16; while (cap < m->nsym * 2) cap <<= 1;
-    m->symh = calloc(cap, sizeof *m->symh); m->symh_mask = cap - 1;
+    m->symh = calloc(cap, sizeof *m->symh);
+    if (!m->symh) die("%s: cannot allocate symbol hash (%u)", m->name, cap);
+    m->symh_mask = cap - 1;
     for (unsigned i = 1; i < m->nsym; i++) {
         const Elf64_Sym *s = &m->symtab[i]; if (!s->st_shndx) continue;
         const char *nm = m->strtab + s->st_name;
@@ -163,6 +200,7 @@ int dm_sdk_major(void) {
     major = 0;
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
     for (int i = 0; i < nms && !major; i++) {
+        if (!ms[i]->base || ms[i]->ro_off >= ms[i]->key_page_off || ms[i]->key_page_off > ms[i]->size) continue;
         const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;   // read-only data, data and bss
         for (const char *p = b; (p = memmem(p, (size_t)(e - p), "_nnSdk-", 7)); p += 7) {
             if (p - b < 11 || strncasecmp(p - 11, "NintendoSDK", 11)) continue;
@@ -184,6 +222,7 @@ int dm_sdk_ounce(void) {
     ounce = 0;
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
     for (int i = 0; i < nms && !ounce; i++) {
+        if (!ms[i]->base || ms[i]->ro_off >= ms[i]->key_page_off || ms[i]->key_page_off > ms[i]->size) continue;
         const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;
         if (memmem(b, (size_t)(e - b), "spec: Ounce", 11)) ounce = 1;
     }
@@ -196,11 +235,12 @@ int dm_sdk_ounce(void) {
 // major first, then jumps through a byte table: mov w0, #231 / adr / adrp + add (the table) / ldrb / add, lsl #2 / br, with cmp wN, #<last item> before it. A case that is a constant is mov w0, #v; b.
 // Returns 1 with *out set when item has such a case; 0 for a case that reads something else (most items go through the driver's table lookup or read the GPU's description), or no such switch
 int dm_sdk_nvn2_item(unsigned item, int *out) {
-    static const uint8_t *table; static const uint32_t *cases; static unsigned last; static int found = -1;
+    static const uint8_t *table; static const uint32_t *cases, *cases_hi; static unsigned last; static int found = -1;
     if (found < 0) {
         found = 0;
         module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
         for (int i = 0; i < nms && !found; i++) {
+            if (!ms[i]->base || ms[i]->ro_off > ms[i]->size || ms[i]->key_page_off > ms[i]->size || ms[i]->ro_off >= ms[i]->key_page_off) continue;
             const uint32_t *t = (const uint32_t *)ms[i]->base; size_t n = ms[i]->ro_off / 4;
             for (size_t p = 8; p + 9 < n && !found; p++) if (t[p] == 0x52801CE0) {   // mov w0, #231
                 const uint8_t *tb = NULL; const uint32_t *adr = NULL; int lim = -1, ldrb = 0, br = 0;
@@ -219,13 +259,16 @@ int dm_sdk_nvn2_item(unsigned item, int *out) {
                 if (!tb || !adr || lim <= 1 || !ldrb || !br) continue;
                 const char *ro = (const char *)ms[i]->base + ms[i]->ro_off, *ro_end = (const char *)ms[i]->base + ms[i]->key_page_off;
                 if ((const char *)tb < ro || (const char *)tb + lim >= ro_end) continue;
-                table = tb; cases = adr; last = (unsigned)lim; found = 1;
+                if (adr < t || adr >= t + n || ((uintptr_t)adr & 3)) continue;
+                table = tb; cases = adr; cases_hi = t + n; last = (unsigned)lim; found = 1;
             }
         }
         if (dm_sdk_ounce() && !found) LOG("[RED] sdk: NVN2's nvnDeviceGetInteger switch not found; the device answers the newest versions known");
     }
     if (!found || item > last) return 0;
-    const uint32_t *c = cases + table[item];
+    size_t step = table[item];
+    if (step > (size_t)(cases_hi - cases) || (size_t)(cases_hi - (cases + step)) < 2) return 0;
+    const uint32_t *c = cases + step;
     if ((c[0] & 0xFFE0001F) != 0x52800000 || (c[1] & 0xFC000000) != 0x14000000) return 0;   // mov w0, #imm16; b
     *out = (int)((c[0] >> 5) & 0xFFFF);
     return 1;
@@ -406,7 +449,12 @@ static void read_layout(module_t *m, const char *dir) {
     char line[256], key[96]; unsigned long v; unsigned seen = 0;
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "# %95s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
-        if (!strcmp(key, "PATCH_OFF")) m->patch_off = strtoll(line + 2 + strlen(key), NULL, 16);   // may be negative (patch area before the base)
+        if (!strcmp(key, "PATCH_OFF")) {
+            errno = 0; char *end = NULL;
+            long long po = strtoll(line + 2 + strlen(key), &end, 16);
+            if (errno == ERANGE || end == line + 2 + strlen(key) || po == INT64_MIN) die("%s: bad PATCH_OFF row: %s", path, line);
+            m->patch_off = po;   // may be negative (patch area before the base)
+        }
         else if (!strcmp(key, "IMAGE_SIZE")) m->image_size = v;
         else if (!strcmp(key, "FILE_IMAGE_LEN")) m->file_image_len = v;
         else if (!strcmp(key, "BACK_OFF")) m->back_off = v;
@@ -469,17 +517,23 @@ static void read_layout(module_t *m, const char *dir) {
         else for (int k = 0; k < KEY_N; k++) {
             size_t n = strlen(kn[k]);
             if (!strncmp(key, "KEY_", 4) && !strncmp(key + 4, kn[k], n) && !strcmp(key + 4 + n, "_IDX")) {
-                m->key_idx[k] = (unsigned)strtoul(strrchr(line, '\t') + 1, 0, 10); seen |= 1u << k;
+                const char *sep = strrchr(line, '\t');
+                if (!sep) sep = strrchr(line, ' ');
+                if (!sep) die("%s: bad %s row: %s", path, key, line);
+                char *end = NULL; unsigned long idx = strtoul(sep + 1, &end, 10);
+                if (end == sep + 1 || idx >= 0x4000 / sizeof(uint64_t)) die("%s: bad %s index: %s", path, key, line);
+                m->key_idx[k] = (unsigned)idx; seen |= 1u << k;
             }
         }
     }
     fclose(f);
     if (!m->patch_off || m->key_page_off % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1)
         die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
-    if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
+    if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->file_image_len > m->image_size || m->patch_off % 0x4000 ||
+                             m->key_page_off > m->image_size || m->key_page_size > m->image_size - m->key_page_off))
         die("%s: patch area before the base, but IMAGE_SIZE / FILE_IMAGE_LEN missing or wrong", path);
-    if ((m->back_off || m->back_len) && (m->patch_off >= 0 || !m->back_len || m->back_off % 0x4000 || m->back_len % 0x4000 || m->back_off < m->key_page_off + m->key_page_size
-                                         || m->back_off + m->back_len != m->image_size))
+    if ((m->back_off || m->back_len) && (m->patch_off >= 0 || !m->back_len || m->back_off % 0x4000 || m->back_len % 0x4000 || m->back_off < m->key_page_off + m->key_page_size ||
+                                         m->back_off > m->image_size || m->back_len != m->image_size - m->back_off))
         die("%s: back patch area, but BACK_OFF / BACK_LEN missing or wrong", path);
 }
 
@@ -560,12 +614,15 @@ static void state_env_apply(int how) {
 }
 void dm_state_env_tick(uint64_t presents) { if (g_env_mod && g_env_mod->n_state_env && presents % 60 == 0) state_env_apply(ENV_TICK); }
 static void install_fps_state(module_t *m) {
-    if (m->fps_state_off + 0x40 > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
+    if ((m->fps_state_off & 3) || m->fps_state_off < m->key_page_off + m->key_page_size || !mod_span_ok(m, m->fps_state_off, 0x100))
+        die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max; g_fstep_t120 = m->fstep_t120;
-    for (int k = 0; k < m->n_state_env; k++) if (m->fps_state_off + m->state_env[k].off + 4 > m->size) die("%s: game switch %s past the state page", m->name, m->state_env[k].name);
+    for (int k = 0; k < m->n_state_env; k++)
+        if (m->state_env[k].off > m->size - m->fps_state_off || m->size - m->fps_state_off - m->state_env[k].off < 4)
+            die("%s: game switch %s past the state page", m->name, m->state_env[k].name);
     g_env_page = dm_fps_state; g_env_mod = m; state_env_apply(ENV_INSTALL);
     if (m->camera_aspect && !strcmp(m->name, "main") && (!strcmp(m->build_id, "cd57b23fa4bbad65803d9788c01821ee") || !strcmp(m->build_id, "277178b7dba1b6d4949a84778d4abc58"))) {
-        if (m->fps_state_off + 0x6c > m->size) die("%s: frame step state page too small for the camera aspect", m->name);
+        if (!mod_span_ok(m, m->fps_state_off, 0x6c)) die("%s: frame step state page too small for the camera aspect", m->name);
         atomic_store_explicit(&g_cam_state, dm_fps_state, memory_order_release);
     }
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
@@ -651,16 +708,25 @@ void dm_fps_state_apply(void) {
 // A switch page (SWITCH_STATE_OFF): the ENV rows' words and the interval floor's, nothing a frame step reads. Its switches are written at install, at the start
 // (dm_fps_state_apply) and about once a second (dm_state_env_tick), as a state page's are
 static void install_switch_page(module_t *m) {
-    if (m->switch_state_off + 0x100 > m->size || m->switch_state_off < m->key_page_off + m->key_page_size) die("%s: switch page out of range", m->name);
-    for (int k = 0; k < m->n_state_env; k++) if (m->switch_state_off + m->state_env[k].off + 4 > m->size) die("%s: game switch %s past the switch page", m->name, m->state_env[k].name);
+    if ((m->switch_state_off & 3) || m->switch_state_off < m->key_page_off + m->key_page_size || !mod_span_ok(m, m->switch_state_off, 0x100))
+        die("%s: switch page out of range", m->name);
+    for (int k = 0; k < m->n_state_env; k++)
+        if (m->state_env[k].off > m->size - m->switch_state_off || m->size - m->switch_state_off - m->state_env[k].off < 4)
+            die("%s: game switch %s past the switch page", m->name, m->state_env[k].name);
     g_env_page = m->base + m->switch_state_off; g_fps_mod = m->name; g_env_mod = m; state_env_apply(ENV_INSTALL);
 }
 static void install_interval_floor(module_t *m, uint64_t page_off) {
-    if (!page_off || m->interval_floor < 0x40 || m->interval_floor % 4 || page_off + m->interval_floor + 4 > m->size) die("%s: interval floor outside its page", m->name);
+    if (!page_off || m->interval_floor < 0x40 || m->interval_floor % 4 || page_off > m->size ||
+        m->interval_floor > m->size - page_off || m->size - page_off - m->interval_floor < 4)
+        die("%s: interval floor outside its page", m->name);
     atomic_store_explicit(&dm_interval_floor, (uint32_t *)(void *)(m->base + page_off + m->interval_floor), memory_order_release);
 }
 static void install_key_page(module_t *m) {
-    if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);
+    if ((m->key_page_off & 7) || !m->key_page_size || !mod_span_ok(m, m->key_page_off, m->key_page_size))
+        die("%s: key page out of range", m->name);
+    uint64_t max_idx = m->key_page_size / sizeof(uint64_t);
+    for (unsigned i = 0; i < KEY_N; i++)
+        if (m->key_idx[i] >= max_idx) die("%s: key page index %u out of range", m->name, m->key_idx[i]);
     uint64_t *page = (uint64_t *)(m->base + m->key_page_off);
     memset(page, 0, m->key_page_size);
     for (unsigned i = 0; i < KEY_N; i++) page[m->key_idx[i]] = (uint64_t)key_value(i) * 8;
@@ -672,7 +738,7 @@ static void install_key_page(module_t *m) {
     if (m->liquid_render_period) {   // the rewritten wait reads its period from the page after the key page: the stock 30 fps period until the frame-rate lock writes the target's
         uint64_t off = m->liquid_render_period;
         uint64_t patch = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
-        if (m->fps_state_off || m->switch_state_off || off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off >= m->size)
+        if (m->fps_state_off || m->switch_state_off || off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || !mod_span_ok(m, off, sizeof(float)))
             die("%s: render period out of range", m->name);
         const float stock = 1000.0f / 30;
         memcpy(m->base + off, &stock, sizeof stock);
@@ -696,13 +762,25 @@ static void register_gates(module_t *m, const char *dir) {
 // Each 8-byte entry: even = a new start offset (relocate it, the pointer moves to the next slot); odd = a bitmap whose bits 1-63 stand for the 63 slots after the pointer, which then moves on by 63 slots.
 // Without it main's GOT and vtables hold module offsets (main's RELA keeps only symbol relocations)
 static unsigned relr_apply(module_t *m, uint64_t relr, uint64_t relrsz, uint64_t delta) {
-    const uint64_t *e = (const uint64_t *)(m->base + relr); uint64_t *where = NULL; unsigned n = 0;
+    if ((relr & 7) || !mod_span_ok(m, relr, relrsz)) die("%s: DT_RELR table out of range", m->name);
+    const uint64_t *e = (const uint64_t *)(m->base + relr);
+    uint64_t where_off = 0; int has_where = 0; unsigned n = 0;
     for (uint64_t i = 0; i < relrsz / 8; i++) {
         uint64_t v = e[i];
-        if (!(v & 1)) { where = (uint64_t *)(m->base + v); *where++ += delta; n++; continue; }
-        if (!where) die("%s: DT_RELR bitmap entry with no start before it", m->name);
-        for (unsigned b = 0; (v >>= 1); b++) if (v & 1) { where[b] += delta; n++; }
-        where += 63;
+        if (!(v & 1)) {
+            if ((v & 7) || !mod_span_ok(m, v, 8)) die("%s: DT_RELR offset %#llx out of range", m->name, (unsigned long long)v);
+            *(uint64_t *)(m->base + v) += delta;
+            where_off = v + 8; has_where = 1; n++; continue;
+        }
+        if (!has_where) die("%s: DT_RELR bitmap entry with no start before it", m->name);
+        for (unsigned b = 0; (v >>= 1); b++) if (v & 1) {
+            uint64_t off = where_off + (uint64_t)b * 8;
+            if (where_off > m->size || (uint64_t)b * 8 > m->size - where_off || !mod_span_ok(m, off, 8))
+                die("%s: DT_RELR bitmap target %#llx out of range", m->name, (unsigned long long)off);
+            *(uint64_t *)(m->base + off) += delta; n++;
+        }
+        if (where_off > UINT64_MAX - 63ull * 8) die("%s: DT_RELR offset overflow", m->name);
+        where_off += 63ull * 8;
     }
     return n;
 }
@@ -732,16 +810,29 @@ static uint64_t bind_sym(module_t *m, const Elf64_Sym *s, int *other, int *weak0
 typedef struct { const Elf64_Rela *tab[2]; uint64_t n[2]; uint64_t relr, relrsz; } relocs_t;
 static relocs_t relocs_of(const module_t *m) {
     uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0; relocs_t r = {0};
-    for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
-        case DT_RELA: rela = d->d_un.d_ptr; break;
-        case DT_RELASZ: relasz = d->d_un.d_val; break;
-        case DT_JMPREL: jmprel = d->d_un.d_ptr; break;
-        case DT_PLTRELSZ: pltsz = d->d_un.d_val; break;
-        case DT_RELR: r.relr = d->d_un.d_ptr; break;
-        case DT_RELRSZ: r.relrsz = d->d_un.d_val; break;
+    if (!m || !m->base || !m->dyn || (const uint8_t *)m->dyn < m->base || (const uint8_t *)m->dyn > m->base + m->size)
+        die("%s: invalid .dynamic pointer", m ? m->name : "?");
+    size_t dyn_max = (size_t)((m->base + m->size) - (const uint8_t *)m->dyn) / sizeof(Elf64_Dyn);
+    for (size_t i = 0; i < dyn_max && m->dyn[i].d_tag; i++) switch (m->dyn[i].d_tag) {
+        case DT_RELA: rela = m->dyn[i].d_un.d_ptr; break;
+        case DT_RELASZ: relasz = m->dyn[i].d_un.d_val; break;
+        case DT_JMPREL: jmprel = m->dyn[i].d_un.d_ptr; break;
+        case DT_PLTRELSZ: pltsz = m->dyn[i].d_un.d_val; break;
+        case DT_RELR: r.relr = m->dyn[i].d_un.d_ptr; break;
+        case DT_RELRSZ: r.relrsz = m->dyn[i].d_un.d_val; break;
     }
-    r.tab[0] = (const Elf64_Rela *)(m->base + rela); r.tab[1] = (const Elf64_Rela *)(m->base + jmprel);
-    r.n[0] = relasz / sizeof(Elf64_Rela); r.n[1] = pltsz / sizeof(Elf64_Rela);
+    if (relasz) {
+        if ((rela & 7) || !mod_span_ok(m, rela, relasz)) die("%s: DT_RELA table out of range", m->name);
+        r.tab[0] = (const Elf64_Rela *)(m->base + rela);
+        r.n[0] = relasz / sizeof(Elf64_Rela);
+    }
+    if (pltsz) {
+        if ((jmprel & 7) || !mod_span_ok(m, jmprel, pltsz)) die("%s: DT_JMPREL table out of range", m->name);
+        r.tab[1] = (const Elf64_Rela *)(m->base + jmprel);
+        r.n[1] = pltsz / sizeof(Elf64_Rela);
+    }
+    if (r.relrsz && (!r.relr || (r.relr & 7) || !mod_span_ok(m, r.relr, r.relrsz)))
+        die("%s: DT_RELR table out of range", m->name);
     return r;
 }
 
@@ -752,9 +843,11 @@ static void relocate(module_t *m) {
     for (int t = 0; t < 2; t++)
         for (uint64_t i = 0; i < rl.n[t]; i++) {
             const Elf64_Rela *r = &rl.tab[t][i];
+            if ((r->r_offset & 7) || !mod_span_ok(m, r->r_offset, 8)) die("%s: relocation offset %#llx out of range", m->name, (unsigned long long)r->r_offset);
             uint64_t *where = (uint64_t *)(m->base + r->r_offset);
             unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
             if (type == R_AARCH64_RELATIVE) { *where = (uint64_t)m->base + r->r_addend; cnt[0]++; continue; }
+            if (si >= m->nsym || !m->symtab) die("%s: relocation symbol index %u out of range (nsym=%u)", m->name, si, m->nsym);
             const Elf64_Sym *s = &m->symtab[si]; int other, weak0;
             uint64_t v = bind_sym(m, s, &other, &weak0);
             if (other && nint++ < 8) LOG("%s: %s bound to an earlier module's definition (%s)", m->name, m->strtab + s->st_name, module_of((void *)v) ? module_of((void *)v)->name : "?");
@@ -821,6 +914,7 @@ static void preload_nros(const char *dir, FILE *f) {
         for (int k = 0; k < 32; k++) sscanf(hex + 2 * k, "%2hhx", &m->sha256[k]);
         read_layout(m, dir); map_image(m, dir); parse_dynamic(m); register_gates(m, dir);
         // The NRO header gives initialized data separately from bss. Keep only those bytes: bss is known zero before the first load, even for FFX's 925 MB static heap.
+        if (!mod_span_ok(m, 0, 0x38) || m->key_page_off < m->data_off) die("%s: NRO data layout mismatch", m->name);
         m->pristine_len = *(const uint32_t *)(m->base + 0x34);
         if (*(const uint32_t *)(m->base + 0x30) != m->data_off || m->pristine_len > m->key_page_off - m->data_off) die("%s: NRO data layout mismatch", m->name);
         data += m->pristine_len;
@@ -842,9 +936,11 @@ static unsigned rebind(module_t *k, module_t *nm, int load) {
     for (int t = 0; t < 2; t++)
         for (uint64_t i = 0; i < rl.n[t]; i++) {
             const Elf64_Rela *r = &rl.tab[t][i];
-            unsigned type = ELF64_R_TYPE(r->r_info);
+            unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
             if (type == R_AARCH64_RELATIVE) continue;
-            const Elf64_Sym *s = &k->symtab[ELF64_R_SYM(r->r_info)];
+            if ((r->r_offset & 7) || !mod_span_ok(k, r->r_offset, 8) || si >= k->nsym || !k->symtab)
+                die("%s: invalid relocation in rebind", k->name);
+            const Elf64_Sym *s = &k->symtab[si];
             uint64_t *where = (uint64_t *)(k->base + r->r_offset), add = type == R_AARCH64_JUMP_SLOT ? 0 : (uint64_t)r->r_addend, cur = *where - add;
             if (load ? s->st_shndx || !module_sym(nm, k->strtab + s->st_name) : !(cur >= lo && cur < hi)) continue;
             int other, weak0; uint64_t v = bind_sym(k, s, &other, &weak0);
@@ -889,10 +985,12 @@ void nro_load_alone(module_t *m) {
     for (int t = 0; t < 2; t++)
         for (uint64_t i = 0; i < rl.n[t]; i++) {
             const Elf64_Rela *r = &rl.tab[t][i];
+            if ((r->r_offset & 7) || !mod_span_ok(m, r->r_offset, 8)) die("%s: relocation offset %#llx out of range", m->name, (unsigned long long)r->r_offset);
             uint64_t *where = (uint64_t *)(m->base + r->r_offset);
-            unsigned type = ELF64_R_TYPE(r->r_info);
+            unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
             if (type == R_AARCH64_RELATIVE) { *where = (uint64_t)m->base + r->r_addend; nrel++; continue; }
-            const Elf64_Sym *s = &m->symtab[ELF64_R_SYM(r->r_info)];
+            if (si >= m->nsym || !m->symtab) die("%s: relocation symbol index %u out of range (nsym=%u)", m->name, si, m->nsym);
+            const Elf64_Sym *s = &m->symtab[si];
             if (!s->st_shndx && ELF64_ST_BIND(s->st_info) != STB_WEAK) die("%s: %s is not defined in the module, and a module loaded alone binds nothing outside itself", m->name, m->strtab + s->st_name);
             uint64_t v = s->st_shndx ? (uint64_t)m->base + s->st_value : 0;
             *where = type == R_AARCH64_JUMP_SLOT ? v : v + r->r_addend; nsym++;
@@ -930,33 +1028,36 @@ void loader_hash_log(void) {
     if (!getenv("DM_LOADHASH")) return;
     for (int k = 0; k < g_nmod; k++) {
         module_t *m = &g_mod[k];
-        uint8_t *cp = malloc(m->size); memcpy(cp, m->base, m->size);
-        uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0;
-        for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
-            case DT_RELA: rela = d->d_un.d_ptr; break; case DT_RELASZ: relasz = d->d_un.d_val; break;
-            case DT_JMPREL: jmprel = d->d_un.d_ptr; break; case DT_PLTRELSZ: pltsz = d->d_un.d_val; break;
-            case DT_RELR: relr = d->d_un.d_ptr; break; case DT_RELRSZ: relrsz = d->d_un.d_val; break;
-        }
+        uint8_t *cp = malloc(m->size ? m->size : 1);
+        if (!cp) die("%s: DM_LOADHASH malloc %#zx", m->name, m->size);
+        memcpy(cp, m->base, m->size);
+        relocs_t rl = relocs_of(m);
         // DT_RELR slots: subtracting the base makes them address-independent (done on the copy, reusing relr_apply's walk)
-        if (relr) { uint8_t *b = m->base; m->base = cp; relr_apply(m, relr, relrsz, -(uint64_t)b); m->base = b; }
-        const Elf64_Rela *tabs[2] = {(const Elf64_Rela *)(m->base + rela), (const Elf64_Rela *)(m->base + jmprel)};
-        uint64_t sizes[2] = {relasz, pltsz}; unsigned nslot = 0;
+        if (rl.relr) { uint8_t *b = m->base; m->base = cp; relr_apply(m, rl.relr, rl.relrsz, -(uint64_t)b); m->base = b; }
+        unsigned nslot = 0;
         for (int t = 0; t < 2; t++)
-            for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
-                const Elf64_Rela *r = &tabs[t][i]; uint64_t tok[1] = {0};
+            for (uint64_t i = 0; i < rl.n[t]; i++) {
+                const Elf64_Rela *r = &rl.tab[t][i]; uint64_t tok[1] = {0};
+                if ((r->r_offset & 7) || !mod_span_ok(m, r->r_offset, 8)) die("%s: DM_LOADHASH relocation offset out of range", m->name);
                 if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) {
+                    unsigned si = ELF64_R_SYM(r->r_info);
+                    if (si >= m->nsym || !m->symtab) die("%s: DM_LOADHASH symbol index out of range", m->name);
                     uint64_t v = *(const uint64_t *)(m->base + r->r_offset); int hit = 0;
                     for (int j = 0; j < g_nmod; j++) if (v >= (uint64_t)g_mod[j].base && v < (uint64_t)g_mod[j].base + g_mod[j].size) { tok[0] = 1 + j; hit = 1; break; }
-                    if (!hit) { const char *nm = m->strtab + m->symtab[ELF64_R_SYM(r->r_info)].st_name; uint64_t h = 0xcbf29ce484222325ull;
+                    if (!hit) { const char *nm = m->strtab + m->symtab[si].st_name; uint64_t h = 0xcbf29ce484222325ull;
                                 for (; *nm; nm++) h = (h ^ (uint8_t)*nm) * 0x100000001b3ull; tok[0] = h | 1ull << 63; }
                 }
                 memcpy(cp + r->r_offset, &tok[0], 8);                // The 8 slot bytes are replaced by the token head; the token tail is appended below in slot order
                 nslot++;
             }
-        CC_SHA256_CTX c; CC_SHA256_Init(&c); CC_SHA256_Update(&c, cp, (CC_LONG)m->size);
+        CC_SHA256_CTX c; CC_SHA256_Init(&c);
+        for (size_t off = 0; off < m->size; ) {
+            size_t ch = m->size - off; if (ch > 0x40000000u) ch = 0x40000000u;
+            CC_SHA256_Update(&c, cp + off, (CC_LONG)ch); off += ch;
+        }
         for (int t = 0; t < 2; t++)                                // Token tails (addend / offset) are appended in slot order, and together with the slot head uniquely determine the slot value
-            for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
-                const Elf64_Rela *r = &tabs[t][i]; uint64_t tail = (uint64_t)r->r_addend;
+            for (uint64_t i = 0; i < rl.n[t]; i++) {
+                const Elf64_Rela *r = &rl.tab[t][i]; uint64_t tail = (uint64_t)r->r_addend;
                 if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) {
                     uint64_t v = *(const uint64_t *)(m->base + r->r_offset);
                     for (int j = 0; j < g_nmod; j++) if (v >= (uint64_t)g_mod[j].base && v < (uint64_t)g_mod[j].base + g_mod[j].size) { tail = v - (uint64_t)g_mod[j].base; break; }
@@ -1001,6 +1102,7 @@ static void jit_layout_init(void) {
         char nm[32]; unsigned long long off, size, pre;
         if (sscanf(line, "layout	%llx	%llx	%llx", &rx, &ro, &img) == 3) continue;
         if (sscanf(line, "mod	%31s	%llx	%llx	%llx", nm, &off, &size, &pre) == 4 && g_njit_mod < 256) {
+            if (off > UINT64_MAX - size) die("%s: mod %s span overflow", path, nm);
             strlcpy(g_jit_mod[g_njit_mod].name, nm, 16); g_jit_mod[g_njit_mod].off = off; g_jit_mod[g_njit_mod].size = size; g_jit_mod[g_njit_mod].pre = pre; g_njit_mod++;
             if (off + size > g_jit_span) g_jit_span = off + size;
         }
@@ -1121,8 +1223,9 @@ static void map_image(module_t *m, const char *dir) {
     int front = m->patch_off < 0;
     if (z0 + zw != (front ? m->file_image_len : (uint64_t)m->patch_off) || (z0 & 0x3FFF) || (zw & 0x3FFF) || (z1 & 0x3FFF) || ((uintptr_t)x0 & 0x3FFF) || ((uintptr_t)w & 0x3FFF) || ((uintptr_t)x1 & 0x3FFF))
         die("%s embedded section layout mismatch (x0 %#lx w %#lx x1 %#lx, PATCH_OFF %#llx)", m->name, z0, zw, z1, (unsigned long long)m->patch_off);
-    m->size = front ? m->image_size : m->patch_off + z1;
-    uint64_t pre = front ? (uint64_t)-m->patch_off : 0;
+    m->size = front ? m->image_size : (uint64_t)m->patch_off + z1;
+    uint64_t pre = front ? (uint64_t)(-(m->patch_off + 1)) + 1 : 0;
+    if (pre > UINT64_MAX - m->size) die("%s address space size overflow", m->name);
     if (front) m->patch_len = z1;
     vm_address_t base = 0; uint8_t *slot = jit_slot(m, m->size, pre);
     if (slot) base = (vm_address_t)slot - pre;   // inside the jit layout's reservation
@@ -1146,10 +1249,19 @@ static void map_image(module_t *m, const char *dir) {
 static uint8_t *slurp(const char *path, size_t *n) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) die("open %s", path);
-    struct stat st; fstat(fd, &st);
-    uint8_t *p = malloc(st.st_size);
-    if (read(fd, p, st.st_size) != st.st_size) die("read %s", path);
-    close(fd); *n = st.st_size; return p;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); die("fstat %s", path); }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *p = malloc(sz ? sz : 1);
+    if (!p) { close(fd); die("malloc %s (%zu)", path, sz); }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t r = read(fd, p + got, sz - got);
+        if (r < 0) { if (errno == EINTR) continue; close(fd); free(p); die("read %s", path); }
+        if (r == 0) { close(fd); free(p); die("read %s: unexpected EOF", path); }
+        got += (size_t)r;
+    }
+    close(fd); *n = sz; return p;
 }
 
 // Rewriter cuts marked ALIAS_CUT only exist to fit an iPhone's small alias region (mem_alias). On the Mac, whose alias region is at least the Switch's 64 GB (DM_SWITCH_ALIAS),
@@ -1185,10 +1297,14 @@ static void map_image(module_t *m, const char *dir) {
     if (m->patch_off < 0) {
         // Patch area before the base: file = the first part of the image (text + ro + data) + patch area; bss and the key page are anonymous zero pages. The gap from the patch area's end to the base is left inaccessible (PROT_NONE)
         // With a back patch area (patch_nso.py TWO) the file ends with it, BACK_LEN bytes, copied to BACK_OFF in the image
-        uint64_t pre = (uint64_t)-m->patch_off, fl = m->file_image_len, bl = m->back_len;
-        if (sz < fl + bl) die("%s is shorter than FILE_IMAGE_LEN %#llx + BACK_LEN %#llx", path, (unsigned long long)fl, (unsigned long long)bl);
-        m->size = m->image_size; m->patch_len = (sz - bl - fl + 0x3FFF) & ~0x3FFFull;
+        uint64_t pre = (uint64_t)(-(m->patch_off + 1)) + 1, fl = m->file_image_len, bl = m->back_len;
+        if (fl > m->image_size || bl > m->image_size || fl > UINT64_MAX - bl || sz < fl + bl)
+            die("%s is shorter than FILE_IMAGE_LEN %#llx + BACK_LEN %#llx", path, (unsigned long long)fl, (unsigned long long)bl);
+        m->size = m->image_size;
+        if (pre > UINT64_MAX - m->size) die("%s mmap size overflow", m->name);
+        m->patch_len = (sz - bl - fl + 0x3FFF) & ~0x3FFFull;
         if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
+        if (bl && (m->back_off > m->size || bl > m->size - m->back_off)) die("%s back patch out of range", m->name);
         uint8_t *slot = jit_slot(m, m->size, pre);
         uint8_t *a = mmap(slot ? slot - pre : NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
@@ -1200,20 +1316,21 @@ static void map_image(module_t *m, const char *dir) {
         install_key_page(m); undo_alias_cuts(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
-        if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
+        if (rx > m->size || mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
         if (mprotect(a, m->patch_len, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
         if (pre > m->patch_len && mprotect(a + m->patch_len, pre - m->patch_len, PROT_NONE)) die("%s mprotect gap", m->name);
         return;
     }
+    if (sz > UINT64_MAX - 0x3FFF) die("%s image size overflow", m->name);
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
     uint8_t *slot = jit_slot(m, m->size, 0);
     m->base = mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m); undo_alias_cuts(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
-    if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
-    uint64_t po = m->patch_off & ~0x3FFFull;
-    if (mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
+    if (rx > m->size || mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
+    uint64_t po = (uint64_t)m->patch_off & ~0x3FFFull;
+    if (po > m->size || mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
 }
 #endif
 

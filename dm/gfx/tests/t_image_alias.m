@@ -60,7 +60,7 @@ static void indirect_pixels(id<MTLTexture> t, uint32_t seed) {
     id<MTLBuffer> args=[g_dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
     id<MTLBuffer> out=[g_dev newBufferWithLength:t.width*t.height*4 options:MTLResourceStorageModeShared];
     [ae setArgumentBuffer:args offset:0]; [ae setTexture:t atIndex:0]; res_add(args); res_add(out);
-    MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount=2;
+    MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount=2; ad.initializeBindings=YES;
     id<MTL4ArgumentTable> at=rec_table([g_dev newArgumentTableWithDescriptor:ad error:&error]);
     [at setAddress:args.gpuAddress atIndex:0]; [at setAddress:out.gpuAddress atIndex:1];
     id<MTL4ComputeCommandEncoder> e=enc_c_begin(); [e setArgumentTable:at]; enc_c_pso(e,ps);
@@ -78,7 +78,7 @@ static void atomic_pixel(id<MTLTexture> t, uint32_t seed) {
         "kernel void bump(texture2d<uint,access::read_write> image [[texture(0)]]) { image.atomic_fetch_add(uint2(0,0),5u); }\n", nil, &error);
     id<MTLComputePipelineState> ps=lib?t4_cps(t4_fn(lib, @"bump"), &error):nil;
     CHECK(ps!=nil,"native texture-atomic reader compiles"); if (!ps) return;
-    MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount=1;
+    MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount=1; ad.initializeBindings=YES;
     id<MTL4ArgumentTable> at=rec_table([g_dev newArgumentTableWithDescriptor:ad error:&error]);
     [at setTexture:t.gpuResourceID atIndex:0];
     id<MTL4ComputeCommandEncoder> e=enc_c_begin(); [e setArgumentTable:at]; enc_c_pso(e,ps);
@@ -183,7 +183,7 @@ static int float_view_bits(id<MTLTexture> v, const uint32_t *want, NSUInteger co
     NSUInteger bytes=v.width*v.height*comps*4; uint32_t n=(uint32_t)comps;
     id<MTLBuffer> out=[g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared], nb=[g_dev newBufferWithBytes:&n length:4 options:MTLResourceStorageModeShared];
     res_add(out); res_add(nb);
-    MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount=1; ad.maxBufferBindCount=2;
+    MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount=1; ad.maxBufferBindCount=2; ad.initializeBindings=YES;
     id<MTL4ArgumentTable> at=rec_table([g_dev newArgumentTableWithDescriptor:ad error:&error]);
     [at setTexture:v.gpuResourceID atIndex:0]; [at setAddress:out.gpuAddress atIndex:0]; [at setAddress:nb.gpuAddress atIndex:1];
     id<MTL4ComputeCommandEncoder> e=enc_c_begin(); [e setArgumentTable:at]; enc_c_pso(e,ps);

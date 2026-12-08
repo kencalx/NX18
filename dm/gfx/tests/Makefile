@@ -1379,9 +1379,9 @@ t_dlss_mfx: t_dlss_mfx.m t_mfx_passes.h $(MTL_T_DEP)
 .PHONY: check_t_dlss_mfx
 # With zombie objects: a scaler released under its encoders is then a message to a deallocated instance at the commit, every time (without them it depends on what took its memory)
 check_t_dlss_mfx: t_dlss_mfx
-	NSZombieEnabled=YES DM_NVN_ENC_THREAD=0 ./t_dlss_mfx
-	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 ./t_dlss_mfx
-	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 DM_NVN_BARRIER=game ./t_dlss_mfx
+	MTL_DEBUG_LAYER=1 NSZombieEnabled=YES DM_NVN_ENC_THREAD=0 ./t_dlss_mfx
+	MTL_DEBUG_LAYER=1 NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 ./t_dlss_mfx
+	MTL_DEBUG_LAYER=1 NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 DM_NVN_BARRIER=game ./t_dlss_mfx
 # A multisampled pass's pipeline keeps its base's fixed state (pso_fixed4): bound and drawn under API validation, in both encoding modes (NX 18 builds every pipeline through MTL4Compiler)
 t_pso_msaa: t_pso_msaa.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_msaa.m $(MTL_T_SRC) $(FW)

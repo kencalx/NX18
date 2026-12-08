@@ -9,6 +9,8 @@ id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, const char *name, NSError **e);
 // lib's kernel name as a compute pipeline; cv (may be nil) specializes its function constants through an MTL4SpecializedFunctionDescriptor. The threadgroup size is left to
 // the dispatch, as newComputePipelineStateWithFunction: left it
 id<MTLComputePipelineState> host_msl_cps(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e);
+// Same as host_msl_cps with threadGroupSizeIsMultipleOfThreadExecutionWidth = YES, for 1D host kernels always dispatched as (K * 32, 1, 1)
+id<MTLComputePipelineState> host_msl_cps_simd(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e);
 // A render pipeline of lib's vs and fs. fs nil: the host's empty fragment function (dm/gfx/msl/nop_frag.metal), which Metal 4 needs whenever rasterization is on, as for a
 // depth / stencil only draw. ncol colour attachments with formats cf (0: none) and write masks wm (nil: all channels), no blending; samples 0 counts as 1. A Metal 4
 // pipeline names no depth / stencil format: it serves any

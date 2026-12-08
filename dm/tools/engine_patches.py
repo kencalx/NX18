@@ -27,23 +27,38 @@ def check_redengine_va_reserve(module, start):
         raise MatchError('virtual-address initializer does not target a standard PLT stub')
     got = page[1] + load[2]
     img = module.image
+    if len(img) < 8:
+        raise MatchError('image too small for MOD0 pointer')
     mod0 = struct.unpack_from('<I', img, 4)[0]
-    if img[mod0:mod0 + 4] != b'MOD0':
+    if mod0 + 8 > len(img) or img[mod0:mod0 + 4] != b'MOD0':
         raise MatchError('missing MOD0 header')
     dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]
+    if dyn < 0 or dyn > len(img) - 16:
+        raise MatchError('dynamic section out of bounds')
     tags = {}
     for k in range(4096):
+        if dyn + k * 16 + 16 > len(img):
+            raise MatchError('unterminated dynamic section')
         t, v = struct.unpack_from('<qQ', img, dyn + k * 16)
         if t == 0: break
         tags.setdefault(t, v)
     if not {2, 5, 6, 23} <= tags.keys():
         raise MatchError('missing dynamic relocation tables')
     symtab, strtab, jmprel, pltrelsz = tags[6], tags[5], tags[23], tags[2]
-    for off in range(jmprel, jmprel + pltrelsz, 24):
+    if jmprel + pltrelsz > len(img) or symtab > len(img) or strtab > len(img):
+        raise MatchError('dynamic relocation tables out of bounds')
+    for off in range(jmprel, jmprel + pltrelsz - 23, 24):
         r_off, r_info, _ = struct.unpack_from('<QQq', img, off)
         if r_off == got:
-            name_off = struct.unpack_from('<I', img, symtab + (r_info >> 32) * 24)[0]
-            end = img.index(b'\0', strtab + name_off)
+            sym_off = symtab + (r_info >> 32) * 24
+            if sym_off + 4 > len(img):
+                raise MatchError('dynamic symbol index out of bounds')
+            name_off = struct.unpack_from('<I', img, sym_off)[0]
+            if strtab + name_off >= len(img):
+                raise MatchError('dynamic string offset out of bounds')
+            end = img.find(b'\0', strtab + name_off)
+            if end < 0:
+                raise MatchError('unterminated dynamic symbol name')
             sym = bytes(img[strtab + name_off:end]).decode('latin1')
             if sym != '_ZN2nn2os21AllocateAddressRegionEPmm':
                 raise MatchError(f'virtual-address initializer calls {sym}, not nn::os::AllocateAddressRegion')
@@ -54,6 +69,8 @@ def check_redengine_va_reserve(module, start):
 def check_lets_go_period_table(module, start):
     # Match the relocated table behind the constructor's ADRP/LDR, whose
     # address the fingerprint normalizes across builds.
+    if start < 0 or start + 0xc8 > len(module.image):
+        raise MatchError('the frame-period table load is out of bounds')
     page_word, load_word = struct.unpack_from('<II', module.image, start + 0xc0)
     page = adrp(page_word, start + 0xc0)
     load = ldr64(load_word)

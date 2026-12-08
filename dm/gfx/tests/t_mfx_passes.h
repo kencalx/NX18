@@ -14,7 +14,7 @@ static id<MTLRenderPipelineState> pass_pso(NSString *fs, MTLPixelFormat pf) {
     return ps;
 }
 static id<MTL4ArgumentTable> pass_table(id<MTLBuffer> b, id<MTLTexture> t) {
-    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; ad.maxTextureBindCount = 1;
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; ad.maxTextureBindCount = 1; ad.initializeBindings = YES;
     NSError *err = nil; id<MTL4ArgumentTable> at = [g_dev newArgumentTableWithDescriptor:ad error:&err];
     static NSMutableArray *bufs; if (!bufs) bufs = [NSMutableArray new];   // until the test ends (the table holds only the address)
     if (b) { [bufs addObject:b]; [at setAddress:b.gpuAddress atIndex:0]; res_add(b); res_commit(); }

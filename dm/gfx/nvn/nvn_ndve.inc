@@ -176,7 +176,7 @@ static void ndve_build(void) {
             }
             memcpy((uint8_t *)g_nd.args.contents + 256 * i, &a, sizeof a);
         }
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 6; ad.maxTextureBindCount = 3;
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 6; ad.maxTextureBindCount = 3; ad.initializeBindings = YES;
         g_nd.at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
         if (!g_nd.at) { MLOG("[RED] NDVE engine: no argument table; the game's network runs"); g_nd.state = -1; return; }
         g_nd.state = 2;

@@ -119,15 +119,21 @@ static int mkdirs(const char *path) {   // mkdir -p
     return mkdir(p, 0755) && errno != EEXIST ? -1 : 0;
 }
 
-static int rm_tree(const char *p) {   // rm -rf: 0 when nothing is left
+static int rm_tree_depth(const char *p, int depth) {   // rm -rf: 0 when nothing is left
+    if (depth > 128) { errno = ELOOP; return -1; }
     struct stat st; if (lstat(p, &st)) return errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(st.st_mode)) return unlink(p);
     char **v; size_t n; if (names_of(p, &v, &n)) return -1;
     int r = 0;
-    for (size_t i = 0; i < n; i++) { char c[PATH_MAX]; snprintf(c, sizeof c, "%s/%s", p, v[i]); if (rm_tree(c)) r = -1; }
+    for (size_t i = 0; i < n; i++) {
+        char c[PATH_MAX];
+        if (snprintf(c, sizeof c, "%s/%s", p, v[i]) >= (int)sizeof c) { errno = ENAMETOOLONG; r = -1; continue; }
+        if (rm_tree_depth(c, depth + 1)) r = -1;
+    }
     free_names(v, n);
     return rmdir(p) ? -1 : r;
 }
+static int rm_tree(const char *p) { return rm_tree_depth(p, 0); }
 
 // Anything in it but Finder's .DS_Store: an empty folder is no save (the host makes DM_SAVE at every mount, DM_SAVE_device at the device save's). 1 yes, 0 no (or no
 // such folder), -1 it cannot be listed (opendir: EMFILE, ENOMEM, EACCES): never "no save", or a pull would swap the folder into the staging folder, which is cleared,
@@ -151,14 +157,15 @@ static int has_entries(const char *dir) {
 typedef int (*visit_fn)(void *ctx, const char *abs, const char *rel, const struct stat *st);
 // Every entry under abs, depth first, a folder before what it holds, names in byte order: the order that gives the same save the same hash on every device.
 // Finder's .DS_Store is left out (a save folder someone opened in Finder is still the same save), and so are links, which the host never makes in a save
-static int walk(const char *abs, const char *rel, visit_fn fn, void *ctx) {
+static int walk_depth(const char *abs, const char *rel, visit_fn fn, void *ctx, int depth) {
+    if (depth > 128) { errno = ELOOP; return -1; }
     char **v; size_t n; if (names_of(abs, &v, &n)) return -1;
     int r = 0;
     for (size_t i = 0; i < n && !r; i++) {
         if (!strcmp(v[i], ".DS_Store")) continue;
         char a[PATH_MAX], p[PATH_MAX]; struct stat st;
         if (snprintf(a, sizeof a, "%s/%s", abs, v[i]) >= (int)sizeof a || snprintf(p, sizeof p, "%s/%s", rel, v[i]) >= (int)sizeof p || lstat(a, &st)) r = -1;
-        else if (S_ISDIR(st.st_mode)) { if (!(r = fn(ctx, a, p, &st))) r = walk(a, p, fn, ctx); }
+        else if (S_ISDIR(st.st_mode)) { if (!(r = fn(ctx, a, p, &st))) r = walk_depth(a, p, fn, ctx, depth + 1); }
         else if (S_ISREG(st.st_mode)) r = fn(ctx, a, p, &st);
     }
     int err = r ? errno : 0;   // the failure's errno, not free's
@@ -166,6 +173,7 @@ static int walk(const char *abs, const char *rel, visit_fn fn, void *ctx) {
     if (r) errno = err;
     return r;
 }
+static int walk(const char *abs, const char *rel, visit_fn fn, void *ctx) { return walk_depth(abs, rel, fn, ctx, 0); }
 
 static int write_all(int fd, const void *b, size_t n) {
     for (const char *p = b; n; ) { ssize_t k = write(fd, p, n); if (k < 0 && errno == EINTR) continue; if (k <= 0) return -1; p += k; n -= (size_t)k; }
@@ -291,6 +299,7 @@ done:
 // A path in a packed save: under save/ or save_device/, with no empty, . or .. part (a damaged file must not write outside `into`)
 static int path_ok(const char *p) {
     if (strncmp(p, "save/", 5) && strncmp(p, "save_device/", 12)) return 0;
+    if (strchr(p, '\\')) return 0;
     for (const char *s = p;; ) {
         const char *e = strchr(s, '/'); size_t n = e ? (size_t)(e - s) : strlen(s);
         if (!n || (n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.')) return 0;
@@ -325,7 +334,7 @@ int ss_read(const char *bundle, const char *into, ss_meta *m) {
             goto done;
         }
         memcpy(&pl, h + 2, 2); memcpy(&gl, h + 4, 2); memcpy(&size, h + 8, 8); memcpy(&mt, h + 16, 8);
-        if ((h[0] != 1 && h[0] != 2 && h[0] != 3) || !pl || pl >= sizeof path || gl > sizeof guest || (h[0] == 1 && size)) goto done;
+        if ((h[0] != 1 && h[0] != 2 && h[0] != 3) || !pl || pl >= sizeof path || gl > sizeof guest || (h[0] == 1 && size) || size > (uint64_t)INT64_MAX) goto done;
         if (h[0] == 3 && (gl || !size || size >= 128)) goto done;
         if (fread(path, 1, pl, f) != pl || fread(guest, 1, gl, f) != gl) {
             if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
@@ -333,6 +342,7 @@ int ss_read(const char *bundle, const char *into, ss_meta *m) {
         }
         path[pl] = 0;
         if (strlen(path) != pl) goto done;
+        if (gl && (memchr(guest, 0, gl) || memchr(guest, '/', gl) || memchr(guest, '\\', gl) || (gl == 1 && guest[0] == '.') || (gl == 2 && !memcmp(guest, "..", 2)))) goto done;
         if (h[0] == 3) {   // a size record: one of each name at most, read as the host reads it; unpacked as into/save.size or into/save_device.size
             int si = size_path_index(path);
             char sbuf[128]; int64_t ps = 0, pj = 0;
@@ -380,7 +390,10 @@ int ss_read(const char *bundle, const char *into, ss_meta *m) {
             int bad = close(fd); fd = -1;
             if (bad) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
         }
-        if (h[0] == 2) { m->files++; m->bytes += (int64_t)size; }
+        if (h[0] == 2) {
+            if (m->files == INT_MAX || m->bytes > INT64_MAX - (int64_t)size) goto done;
+            m->files++; m->bytes += (int64_t)size;
+        }
     }
     if (seen_size && !m->files) goto done;   // pack_save writes size records only with a save
     if (fread(end, 1, sizeof end, f) != sizeof end) {
@@ -392,8 +405,11 @@ int ss_read(const char *bundle, const char *into, ss_meta *m) {
     if (extra != EOF) goto done;
     if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
     CC_SHA256_Final(d, &sha); hex(d, m->hash);
-    if (!m->files) m->hash[0] = 0;
-    if (strcmp(m->hash, want)) goto done;
+    if (!m->files) {
+        static const char zero_hash[SS_HASH] = {0};
+        m->hash[0] = 0;
+        if (memcmp(want, zero_hash, SS_HASH)) goto done;
+    } else if (memcmp(m->hash, want, SS_HASH)) goto done;
     r = SS_READ_OK;
 done:
     if (fd >= 0) close(fd);
@@ -451,7 +467,7 @@ static void read_base(const char *save, sync_state *s) {
     for (int at = 1; fgets(ln, sizeof ln, f); ) {   // at: this piece begins a line (a longer line comes in pieces)
         size_t n = strlen(ln); int whole = n && ln[n - 1] == '\n';
         if (whole) ln[--n] = 0;
-        if (at && !strncmp(ln, "base\t", 5) && strspn(ln + 5, "0123456789abcdef") == SS_HASH) { memcpy(s->base, ln + 5, SS_HASH); s->base[SS_HASH] = 0; }
+        if (at && !strncmp(ln, "base\t", 5) && (whole || feof(f)) && n == 5 + SS_HASH && strspn(ln + 5, "0123456789abcdef") == SS_HASH) { memcpy(s->base, ln + 5, SS_HASH); s->base[SS_HASH] = 0; }
         else if (at && !strncmp(ln, "cloud\t", 6)) {   // one longer than any path names no cloud file this build can have
             s->named = 1;
             if (!(whole || feof(f)) || snprintf(s->cloud, sizeof s->cloud, "%s", ln + 6) >= (int)sizeof s->cloud) s->cloud[0] = 0;
@@ -534,8 +550,13 @@ static void prune_backups(const char *save, const char *side, const char *made) 
 // device's save back keeps it, with what is not in place)
 static int backup_dir(const char *save, const char *side, char *out, size_t n) {
     char stamp[32]; time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm); strftime(stamp, sizeof stamp, "%Y-%m-%d %H.%M.%S", &tm);
-    snprintf(out, n, "%s-backups/%s %s", save, stamp, side);
-    for (int k = 2; !access(out, F_OK); k++) snprintf(out, n, "%s-backups/%s %s %d", save, stamp, side, k);
+    int w = snprintf(out, n, "%s-backups/%s %s", save, stamp, side);
+    if (w < 0 || (size_t)w >= n) { errno = ENAMETOOLONG; return -1; }
+    for (int k = 2; !access(out, F_OK); k++) {
+        if (k > 100000) { errno = EEXIST; return -1; }
+        w = snprintf(out, n, "%s-backups/%s %s %d", save, stamp, side, k);
+        if (w < 0 || (size_t)w >= n) { errno = ENAMETOOLONG; return -1; }
+    }
     return mkdirs(out) ? -1 : 0;
 }
 
@@ -593,14 +614,14 @@ static int cloud_path(const char *v, const char *title, char *out, size_t n) {
         SLOG("off: DM_SAVE_SYNC=icloud is the Mac's iCloud Drive folder; on this device, choose the folder in the launcher (Cloud saves)");
         return 0;
 #endif
-    } else snprintf(dir, sizeof dir, "%s", v);
+    } else if (snprintf(dir, sizeof dir, "%s", v) >= (int)sizeof dir) return 0;
     size_t L = strlen(dir); while (L > 1 && dir[L - 1] == '/') dir[--L] = 0;
     upper_title(title, id, sizeof id);
     if (!*id || strchr(id, '/')) return 0;
     // The game's own folder chosen instead of the one above it (a picker shows <folder>/<title ID> once another device has synced): taken as it is, not given a second <title ID>
     const char *last = strrchr(dir, '/');
-    if (!strcasecmp(last ? last + 1 : dir, id)) return snprintf(out, n, "%s/save.dmsync", dir) < (int)n;
-    return snprintf(out, n, "%s/%s/save.dmsync", dir, id) < (int)n;
+    int w = !strcasecmp(last ? last + 1 : dir, id) ? snprintf(out, n, "%s/save.dmsync", dir) : snprintf(out, n, "%s/%s/save.dmsync", dir, id);
+    return w > 0 && (size_t)w < n;
 }
 static int cloud_file(const char *title, char *out, size_t n) { return cloud_path(getenv("DM_SAVE_SYNC"), title, out, n); }
 
@@ -658,10 +679,16 @@ static int journal_write(const char *save, const pull_journal *j) {
     char p[PATH_MAX], t[PATH_MAX + 8], b[PATH_MAX + 768], dir[PATH_MAX]; int e = 0;
     journal_path(save, p, sizeof p); snprintf(t, sizeof t, "%s.tmp", p);
     int L = snprintf(b, sizeof b, "# save sync (dm/host/save_sync.c): a pull of the cloud's save in progress; the next start puts this device's save back\nkept\t%s\n", j->kept);
-    for (int i = 0; i < 2 && L > 0 && L < (int)sizeof b; i++)
-        L += snprintf(b + L, sizeof b - (size_t)L, "folder\t%d\t%d\t%llu\t%llu\n", i, j->had[i], (unsigned long long)j->dev[i], (unsigned long long)j->ino[i]);
-    for (int i = 0; i < 2 && L > 0 && L < (int)sizeof b; i++)
-        L += snprintf(b + L, sizeof b - (size_t)L, "size\t%d\t%d\t%llu\t%llu\n", i, j->had_size[i], (unsigned long long)j->size_dev[i], (unsigned long long)j->size_ino[i]);
+    for (int i = 0; i < 2 && L > 0 && L < (int)sizeof b; i++) {
+        int w = snprintf(b + L, sizeof b - (size_t)L, "folder\t%d\t%d\t%llu\t%llu\n", i, j->had[i], (unsigned long long)j->dev[i], (unsigned long long)j->ino[i]);
+        if (w < 0 || (size_t)w >= sizeof b - (size_t)L) { L = -1; break; }
+        L += w;
+    }
+    for (int i = 0; i < 2 && L > 0 && L < (int)sizeof b; i++) {
+        int w = snprintf(b + L, sizeof b - (size_t)L, "size\t%d\t%d\t%llu\t%llu\n", i, j->had_size[i], (unsigned long long)j->size_dev[i], (unsigned long long)j->size_ino[i]);
+        if (w < 0 || (size_t)w >= sizeof b - (size_t)L) { L = -1; break; }
+        L += w;
+    }
     if (L <= 0 || L >= (int)sizeof b) { errno = ENAMETOOLONG; return -1; }
     int fd = open(t, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
@@ -679,14 +706,19 @@ static int journal_read(const char *save, pull_journal *j) {   // 1: a pull did 
     j->had_size[0] = j->had_size[1] = SIZE_UNTRACKED;
     FILE *f = fopen(p, "r");
     if (!f) return errno == ENOENT ? 0 : -1;
-    while (fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\n")] = 0;
+    for (int at = 1; fgets(line, sizeof line, f); ) {
+        size_t ln = strlen(line); int whole = ln && line[ln - 1] == '\n';
+        if (whole) line[--ln] = 0;
+        if (!at) { at = whole; continue; }
+        at = whole;
         int i, had; unsigned long long dev, ino;
-        if (!strncmp(line, "kept\t", 5)) { snprintf(j->kept, sizeof j->kept, "%s", line + 5); got |= 4; }
-        else if (sscanf(line, "folder\t%d\t%d\t%llu\t%llu", &i, &had, &dev, &ino) == 4 && i >= 0 && i < 2 && had >= HAD_NONE && had <= HAD_SAVE) {
+        if (!strncmp(line, "kept\t", 5)) {
+            if (!(whole || feof(f)) || snprintf(j->kept, sizeof j->kept, "%s", line + 5) >= (int)sizeof j->kept) { bad = 1; continue; }
+            got |= 4;
+        } else if (sscanf(line, "folder\t%d\t%d\t%llu\t%llu", &i, &had, &dev, &ino) == 4 && i >= 0 && i < 2 && had >= HAD_NONE && had <= HAD_SAVE) {
             j->had[i] = had; j->dev[i] = dev; j->ino[i] = ino; got |= 1 << i;
         } else if (!strncmp(line, "size\t", 5)) {
-            if (sscanf(line, "size\t%d\t%d\t%llu\t%llu", &i, &had, &dev, &ino) == 4 && i >= 0 && i < 2 && (had == SIZE_NONE || had == SIZE_PRESENT)) {
+            if ((whole || feof(f)) && sscanf(line, "size\t%d\t%d\t%llu\t%llu", &i, &had, &dev, &ino) == 4 && i >= 0 && i < 2 && (had == SIZE_NONE || had == SIZE_PRESENT)) {
                 j->had_size[i] = had; j->size_dev[i] = dev; j->size_ino[i] = ino; got_size |= 1 << i;
             } else bad = 1;
         }
@@ -704,7 +736,8 @@ static int recover(const char *save, const pull_journal *j) {
     int ok = 1;
     for (int i = 0; i < 2; i++) {
         char here[PATH_MAX], old[PATH_MAX];
-        folder_path(save, i, here, sizeof here); snprintf(old, sizeof old, "%s/%s", j->kept, FOLDERS[i]);
+        if (folder_path_checked(save, i, here, sizeof here)) { ok = 0; continue; }
+        if (*j->kept && snprintf(old, sizeof old, "%s/%s", j->kept, FOLDERS[i]) >= (int)sizeof old) { ok = 0; continue; }
         if (j->had[i] == HAD_SAVE) {
             if (is_folder(here, j->dev[i], j->ino[i])) {   // in place: a folder of this name in the backups is the cloud's, on its way in
                 if (*j->kept && !access(old, F_OK) && rm_tree(old)) ok = 0;
@@ -899,9 +932,9 @@ static int send_save(const char *save, const char *title, const char *cloud, con
         if (!atomic_exchange(&told, 1)) SLOG("not sent: the cloud's save (from %s, saved %s) changed since this device's last sync, and so did this one; the next start decides between the two", other.device, t);
         goto done;
     }
-    snprintf(dir, sizeof dir, "%s", cloud); *strrchr(dir, '/') = 0;
+    snprintf(dir, sizeof dir, "%s", cloud); char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
     own_forget();   // what is there from now on is not known until the store has gone through
-    if (mkdirs(dir) || front_save_sync_store(packed, cloud) != 1) { SRED("sending to %s failed (errno=%d)", cloud, errno); goto done; }
+    if ((sl && mkdirs(dir)) || front_save_sync_store(packed, cloud) != 1) { SRED("sending to %s failed (errno=%d)", cloud, errno); goto done; }
     own_note(cloud, &mine);
     write_base(save, mine.hash, cloud); ok = 1; *stored = 1;
     when(mine.saved, t, sizeof t);
@@ -909,7 +942,7 @@ static int send_save(const char *save, const char *title, const char *cloud, con
          own ? "; the cloud's copy was this device's last send, not read again" : "", why ? "; at once: " : "", why ? why : "");
     front_save_event(2);   // the save icon's cloud tick (front.h)
 done:
-    rm_tree(tmp); *strrchr(tmp, '/') = 0; rmdir(tmp);   // <save>.sync-tmp too, once nothing else is in it (a fetch that came too late may still be)
+    rm_tree(tmp); char *tsl = strrchr(tmp, '/'); if (tsl) { *tsl = 0; rmdir(tmp); }   // <save>.sync-tmp too, once nothing else is in it (a fetch that came too late may still be)
     return ok;
 }
 
@@ -1001,7 +1034,7 @@ static int g_quiet_ms = QUIET_MS, g_gap_ms = GAP_MS;
 static uint64_t g_commit_ns, g_sent_ns;           // the last Commit; the last send that wrote the cloud's file (0: none this session)
 static const char *g_why;                         // what asked for the flush under way (a static string), NULL: none
 static uint64_t mono_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
-void ss_pacing_set(int quiet_ms, int gap_ms) { pthread_mutex_lock(&g_mu); g_quiet_ms = quiet_ms; g_gap_ms = gap_ms; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); }
+void ss_pacing_set(int quiet_ms, int gap_ms) { pthread_mutex_lock(&g_mu); g_quiet_ms = quiet_ms < 0 ? 0 : quiet_ms; g_gap_ms = gap_ms < 0 ? 0 : gap_ms; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); }
 static char g_save[PATH_MAX], g_title[24], g_cloud[PATH_MAX], g_seen[SS_HASH + 1];
 
 // The mount's push of the save its base names (g_force), not gone out yet: <save>.sync-tmp/push holds the cloud as the mount found it (seen: "" for no file). The Mac
@@ -1206,7 +1239,7 @@ int save_sync_report(const char *save, const char *title, const char *folder, in
     pull_journal j; int pending = journal_read(dd, &j) != 0;   // a pull that did not finish: what is in place may be half the cloud's, so no comparison is offered;
     if (got >= 0 && same && !pending)   // the mount puts this device's save back, then compares; another folder's base counts for nothing, as at the mount (base_for)
         ss_decide(mine.hash, base_for(&st, cloud, got > 0 ? other.hash : ""), got > 0 ? other.hash : "", mine.saved, other.saved, 1, &both);
-    snprintf(dev, sizeof dev, "%s", other.device); for (char *s = dev; *s; s++) if (*s == ' ' || *s == '=') *s = '_';
+    snprintf(dev, sizeof dev, "%s", other.device); for (char *s = dev; *s; s++) if ((unsigned char)*s <= ' ' || *s == '=' || *s == 0x7f) *s = '_';
     int w = snprintf(out, n, "sync=%d cloud=%d local=%s saved=%lld files=%d size=%lld chash=%s csaved=%lld cfiles=%d csize=%lld cdevice=%s sametitle=%d conflict=%d pull=%d",
                      on, on ? got : 0, *mine.hash ? mine.hash : "-", (long long)mine.saved, mine.files, (long long)mine.bytes,
                      got > 0 && *other.hash ? other.hash : "-", (long long)other.saved, other.files, (long long)other.bytes, *dev ? dev : "-", same, both, pending);
@@ -1382,7 +1415,8 @@ __attribute__((weak)) int front_save_sync_fetch(const char *cloud, const char *l
 
 // Written beside the cloud file under a .nosync name (iCloud Drive does not upload those) and renamed over it: iCloud sees one whole new file
 __attribute__((weak)) int front_save_sync_store(const char *local, const char *cloud) {
-    char part[PATH_MAX]; snprintf(part, sizeof part, "%s.%d.nosync", cloud, (int)getpid());
+    char part[PATH_MAX];
+    if (snprintf(part, sizeof part, "%s.%d.nosync", cloud, (int)getpid()) >= (int)sizeof part) { errno = ENAMETOOLONG; return 0; }
     int in = open(local, O_RDONLY); if (in < 0) return 0;
     int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (out < 0) { close(in); return 0; }
     int r = copy_fd(in, out);

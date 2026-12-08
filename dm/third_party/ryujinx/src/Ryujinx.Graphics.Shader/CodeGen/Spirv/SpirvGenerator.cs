@@ -201,6 +201,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             context.EnterBlock(function.MainBlock);
 
+            FindSsaLocals(context, function);
+
             Declarations.DeclareLocals(context, function);
 
             if (funcIndex == 0 && context.IndexedFragmentInputs != null)
@@ -451,7 +453,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     if (dest.Type == OperandType.LocalVariable)
                     {
                         SpvInstruction source = context.Get(dest.VarType, assignment.Source);
-                        context.Store(context.GetLocalPointer(dest), source);
+                        if (context.IsSsaLocal(dest))
+                        {
+                            context.SetSsaLocal(dest, source);
+                        }
+                        else
+                        {
+                            context.Store(context.GetLocalPointer(dest), source);
+                        }
                     }
                     else if (dest.Type == OperandType.Argument)
                     {
@@ -466,6 +475,345 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 else if (node is AstOperation operation)
                 {
                     Instructions.Generate(context, operation);
+                }
+            }
+        }
+
+        private sealed class LocalSsaInfo
+        {
+            public int DefCount;
+            public int UseCount;
+            public AstBlock DefBlock;
+            public int DefStmtIndex;
+            public IAstNode DefSource;
+            public bool Pinned;
+        }
+
+        private static bool ContainsInstruction(AstBlock block, Instruction inst, bool recursive)
+        {
+            foreach (IAstNode node in block)
+            {
+                if (node is AstBlock child)
+                {
+                    if (recursive && ContainsInstruction(child, inst, recursive: true))
+                    {
+                        return true;
+                    }
+                }
+                else if (node is AstAssignment asg)
+                {
+                    if (ExprContainsInstruction(asg.Source, inst))
+                    {
+                        return true;
+                    }
+                }
+                else if (node is AstOperation op)
+                {
+                    if (ExprContainsInstruction(op, inst))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ExprContainsInstruction(IAstNode expr, Instruction inst)
+        {
+            if (expr is AstOperation op)
+            {
+                if ((op.Inst & Instruction.Mask) == inst)
+                {
+                    return true;
+                }
+
+                for (int i = 0; i < op.SourcesCount; i++)
+                {
+                    if (ExprContainsInstruction(op.GetSource(i), inst))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsFp32Compare(Instruction inst)
+        {
+            if (!inst.HasFlag(Instruction.FP32))
+            {
+                return false;
+            }
+
+            return (inst & Instruction.Mask) is Instruction.CompareEqual or
+                Instruction.CompareNotEqual or
+                Instruction.CompareLess or
+                Instruction.CompareLessOrEqual or
+                Instruction.CompareGreater or
+                Instruction.CompareGreaterOrEqual;
+        }
+
+        private static void FindSsaLocals(CodeGenContext context, StructuredFunction function)
+        {
+            if (function.Locals.Count == 0)
+            {
+                return;
+            }
+
+            bool isMainFragment = context.IsMainFunction && context.Definitions.Stage == ShaderStage.Fragment;
+            bool fragHasPosition = isMainFragment &&
+                context.Info.IoDefinitions.Contains(new IoDefinition(StorageKind.Input, IoVariable.FragmentCoord));
+            bool fragHasDiscard = isMainFragment &&
+                ContainsInstruction(function.MainBlock, Instruction.Discard, recursive: true);
+
+            Dictionary<AstOperand, LocalSsaInfo> infos = new(function.Locals.Count);
+            foreach (AstOperand local in function.Locals)
+            {
+                infos[local] = new LocalSsaInfo
+                {
+                    Pinned = local.AddressTaken,
+                };
+            }
+
+            void PinOperand(IAstNode node)
+            {
+                if (node is AstOperand op &&
+                    op.Type == OperandType.LocalVariable &&
+                    infos.TryGetValue(op, out LocalSsaInfo info))
+                {
+                    info.Pinned = true;
+                }
+            }
+
+            void PinCondTree(IAstNode node, int depth)
+            {
+                if (depth > 4)
+                {
+                    return;
+                }
+
+                if (node is AstOperand op &&
+                    op.Type == OperandType.LocalVariable &&
+                    infos.TryGetValue(op, out LocalSsaInfo info))
+                {
+                    info.Pinned = true;
+                    if (info.DefSource is AstOperation defOp &&
+                        (defOp.Inst & Instruction.Mask) is Instruction.LogicalNot or Instruction.LogicalAnd)
+                    {
+                        for (int i = 0; i < defOp.SourcesCount; i++)
+                        {
+                            PinCondTree(defOp.GetSource(i), depth + 1);
+                        }
+                    }
+                }
+                else if (node is AstOperation astOp &&
+                    (astOp.Inst & Instruction.Mask) is Instruction.LogicalNot or Instruction.LogicalAnd)
+                {
+                    for (int i = 0; i < astOp.SourcesCount; i++)
+                    {
+                        PinCondTree(astOp.GetSource(i), depth + 1);
+                    }
+                }
+            }
+
+            void PinTexCoordChain(IAstNode node, int depth)
+            {
+                if (depth > 3)
+                {
+                    return;
+                }
+
+                if (node is AstOperand op &&
+                    op.Type == OperandType.LocalVariable &&
+                    infos.TryGetValue(op, out LocalSsaInfo info))
+                {
+                    info.Pinned = true;
+                    if (info.DefSource is AstOperation defOp &&
+                        (defOp.Inst & Instruction.Mask) is Instruction.Divide or Instruction.Multiply or Instruction.FusedMultiplyAdd)
+                    {
+                        for (int i = 0; i < defOp.SourcesCount; i++)
+                        {
+                            PinTexCoordChain(defOp.GetSource(i), depth + 1);
+                        }
+                    }
+                }
+            }
+
+            void MarkRead(AstOperand operand, AstBlock curBlock, int curStmtIndex, bool forcePin)
+            {
+                if (operand.Type != OperandType.LocalVariable || !infos.TryGetValue(operand, out LocalSsaInfo info))
+                {
+                    return;
+                }
+
+                info.UseCount++;
+
+                if (forcePin || info.Pinned || info.DefCount != 1 || info.DefBlock != curBlock || info.DefStmtIndex >= curStmtIndex)
+                {
+                    info.Pinned = true;
+                }
+            }
+
+            void WalkExpr(IAstNode expr, AstBlock curBlock, int curStmtIndex, bool forcePin)
+            {
+                if (expr is AstOperation op)
+                {
+                    Instruction baseInst = op.Inst & Instruction.Mask;
+
+                    if (baseInst == Instruction.Call)
+                    {
+                        for (int i = 1; i < op.SourcesCount; i++)
+                        {
+                            if (op.GetSource(i) is AstOperand argOp)
+                            {
+                                MarkRead(argOp, curBlock, curStmtIndex, forcePin: true);
+                            }
+                        }
+
+                        return;
+                    }
+
+                    if (isMainFragment)
+                    {
+                        if (baseInst == Instruction.TextureSample)
+                        {
+                            for (int i = 0; i < op.SourcesCount; i++)
+                            {
+                                PinTexCoordChain(op.GetSource(i), 0);
+                            }
+                        }
+                        else if (baseInst == Instruction.Divide)
+                        {
+                            if (op.SourcesCount > 1)
+                            {
+                                PinOperand(op.GetSource(1));
+                            }
+                        }
+                        else if (fragHasDiscard && baseInst == Instruction.Store && op.StorageKind == StorageKind.Output)
+                        {
+                            if (op.SourcesCount > 0)
+                            {
+                                PinOperand(op.GetSource(op.SourcesCount - 1));
+                            }
+                        }
+                        else if (fragHasPosition && IsFp32Compare(op.Inst))
+                        {
+                            for (int i = 0; i < op.SourcesCount; i++)
+                            {
+                                PinOperand(op.GetSource(i));
+                            }
+                        }
+                    }
+
+                    for (int i = 0; i < op.SourcesCount; i++)
+                    {
+                        WalkExpr(op.GetSource(i), curBlock, curStmtIndex, forcePin);
+                    }
+                }
+                else if (expr is AstOperand operand)
+                {
+                    MarkRead(operand, curBlock, curStmtIndex, forcePin);
+                }
+            }
+
+            void WalkBlock(AstBlock block, bool unreachable)
+            {
+                // Preserve exact temp layout inside AtomicCompareAndSwap loops for downstream float_add_msl.
+                bool pinAllDefsInBlock = block.Type == AstBlockType.DoWhile &&
+                    ContainsInstruction(block, Instruction.AtomicCompareAndSwap, recursive: false);
+
+                int stmtIndex = 0;
+                bool seenTerminator = unreachable;
+
+                foreach (IAstNode node in block)
+                {
+                    if (node is AstBlock childBlock)
+                    {
+                        if (childBlock.Type == AstBlockType.If && childBlock.Condition != null)
+                        {
+                            if (fragHasDiscard)
+                            {
+                                PinCondTree(childBlock.Condition, 0);
+                            }
+
+                            WalkExpr(childBlock.Condition, block, stmtIndex, forcePin: seenTerminator);
+                        }
+
+                        WalkBlock(childBlock, seenTerminator);
+
+                        if (childBlock.Type == AstBlockType.DoWhile && childBlock.Condition != null)
+                        {
+                            WalkExpr(childBlock.Condition, block, stmtIndex, forcePin: true);
+                        }
+                    }
+                    else if (node is AstAssignment assignment)
+                    {
+                        WalkExpr(assignment.Source, block, stmtIndex, forcePin: seenTerminator);
+
+                        if (assignment.Destination is AstOperand dest &&
+                            dest.Type == OperandType.LocalVariable &&
+                            infos.TryGetValue(dest, out LocalSsaInfo info))
+                        {
+                            info.DefCount++;
+                            info.DefSource = assignment.Source;
+
+                            bool pinDef = seenTerminator || pinAllDefsInBlock || info.DefCount > 1;
+
+                            if (!pinDef && isMainFragment && assignment.Source is AstOperation srcOp)
+                            {
+                                Instruction srcInst = srcOp.Inst & Instruction.Mask;
+
+                                // Preserve named fragment input reads (dmsh_fetch.fold, frag_z_snap) and division results (_screen_uv_vars).
+                                if ((srcInst == Instruction.Load && srcOp.StorageKind == StorageKind.Input) ||
+                                    srcInst == Instruction.Divide)
+                                {
+                                    pinDef = true;
+                                }
+                                else if (fragHasPosition &&
+                                    (srcInst is Instruction.TextureSample or Instruction.ImageLoad or Instruction.VectorExtract ||
+                                     IsFp32Compare(srcOp.Inst)))
+                                {
+                                    pinDef = true;
+                                }
+                            }
+
+                            if (pinDef)
+                            {
+                                info.Pinned = true;
+                            }
+                            else
+                            {
+                                info.DefBlock = block;
+                                info.DefStmtIndex = stmtIndex;
+                            }
+                        }
+                    }
+                    else if (node is AstOperation operation)
+                    {
+                        WalkExpr(operation, block, stmtIndex, forcePin: seenTerminator);
+
+                        if (operation.Inst is Instruction.Discard or
+                            Instruction.Return or
+                            Instruction.LoopBreak or
+                            Instruction.LoopContinue)
+                        {
+                            seenTerminator = true;
+                        }
+                    }
+
+                    stmtIndex++;
+                }
+            }
+
+            WalkBlock(function.MainBlock, unreachable: false);
+
+            foreach ((AstOperand local, LocalSsaInfo info) in infos)
+            {
+                if (!info.Pinned && (info.DefCount == 1 || (info.DefCount == 0 && info.UseCount == 0)))
+                {
+                    context.MarkSsaLocal(local);
                 }
             }
         }
