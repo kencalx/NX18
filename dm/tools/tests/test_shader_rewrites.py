@@ -287,6 +287,62 @@ class PoolMarkDedup(unittest.TestCase):
         self.assertIn('uint _c = dm_pool_mark(', out)
         self.assertIn('uint _e = dm_pool_mark(', out)
 
+    def test_float_handle_outside_and_inside_loop_dedups_at_function_scope(self):
+        src = (self.HDR +
+               'fragment void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+               '    float _404 = as_type<float>((*spvDescriptorSet0.fp_c3)._m0[2].x);\n'
+               '    uint _a = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_404) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    int _10 = 0;\n'
+               '    do\n    {\n'
+               '        uint _b = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_404) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        _10 = _10 + 1;\n'
+               '    } while (_10 < 4);\n}\n')
+        out = dmsh_reflect._dedup_pool_marks(src)
+        self.assertIn('fragment void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n    uint dm_pm_0 = 0xffffffffu;\n', out)
+        self.assertEqual(out.count('dm_pm_0 = dm_pool_mark('), 2)
+
+    def test_per_iteration_loop_ssa_handle_dedups_inside_loop_block_only(self):
+        src = (self.HDR +
+               'fragment void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+               '    int _2250 = 0;\n'
+               '    do\n    {\n'
+               '        int _2268 = _2250;\n'
+               '        float _2314 = as_type<float>((*spvDescriptorSet0.fp_c3)._m0[_2268].x);\n'
+               '        _2250 = _2268 + 1;\n'
+               '        uint _a = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_2314) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        uint _b = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_2314) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '        uint _c = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_2314) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    } while (_2250 < 4);\n}\n')
+        out = dmsh_reflect._dedup_pool_marks(src)
+        self.assertIn('    do\n    {\n        uint dm_pm_0 = 0xffffffffu;\n        int _2268 = _2250;\n', out)
+        self.assertNotIn('{\n    uint dm_pm_0 = 0xffffffffu;\n    int _2250 = 0;\n', out)
+        self.assertEqual(out.count('dm_pm_0 = dm_pool_mark('), 3)
+
+    def test_ref_helper_excludes_only_aliased_argument_and_switch_body_safe(self):
+        src = (self.HDR +
+               'static inline void mut(thread float& x)\n{\n    x = 0.0;\n}\n\n'
+               'fragment void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+               '    float _10 = as_type<float>((*spvDescriptorSet0.fp_c3)._m0[0].x);\n'
+               '    float _20 = as_type<float>((*spvDescriptorSet0.fp_c3)._m0[1].x);\n'
+               '    mut(_10);\n'
+               '    uint _a = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_10) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    uint _b = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_10) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    uint _c = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_20) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    uint _d = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_20) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '    switch (as_type<int>(_20))\n    {\n'
+               '        case 0:\n'
+               '            float _30 = as_type<float>((*spvDescriptorSet0.fp_c3)._m0[3].x);\n'
+               '            uint _e = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_30) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '            uint _f = dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(as_type<int>(_30) & 1048575), spvDescriptorSet0.fp_t2ds_cb0_40000000->n));\n'
+               '            break;\n'
+               '    }\n}\n')
+        out = dmsh_reflect._dedup_pool_marks(src)
+        self.assertIn('uint _a = dm_pool_mark(', out)
+        self.assertIn('uint _b = dm_pool_mark(', out)
+        self.assertIn('dm_pm_0 = dm_pool_mark(', out)
+        self.assertEqual(out.count('dm_pm_0 = dm_pool_mark('), 2)
+        self.assertNotIn('switch (as_type<int>(_20))\n    {\n        uint dm_pm_', out)
+
 
 if __name__ == '__main__':
     unittest.main()

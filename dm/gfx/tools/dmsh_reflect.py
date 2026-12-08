@@ -3,7 +3,7 @@
 # the pool arrays it rewrites, pool_arrays), the driver segment words it reads (drv_reads) and those the replay does not fill (unfillable), and a pixel shader's raster facts
 # (raster_facts). Functions of the MSL text and the library ABI (dmsh_abi.py) only, with no build state, so tests import them. Part of the translation chain (dmsh_chain.FILES)
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
-import ast, collections, re
+import ast, bisect, collections, re
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
 # The NVN driver's constant segments have one layout in every game, which dm/gfx/nvn/dmsh_abi.h holds for the host and this build (through dmsh_abi.py); nvn_mtl.m fills them the same way at run time.
@@ -574,17 +574,29 @@ def reflect(key, stage, msl, res):
 
 _PM_CALL = re.compile(r'dm_pool_mark\(([^,()]+),\s*')
 _PM_FUNC = re.compile(r'^(?:\[\[[^\]]*\]\]\s*)?(?:fragment|vertex|kernel|static\b[^\n]*)\s+[^\n;{}]+\)\s*\n\{\n', re.M)
-_PM_SCALAR_DEF = re.compile(r'^\s*(?:const\s+)?(?:int|uint|short|ushort|uchar|char)\s+(_\d+)\s*=\s*([^;\n]+);', re.M)
+_PM_TYPE = r'(?:int|uint|short|ushort|uchar|char|float|half|bool|(?:int|uint|short|ushort|float|half|bool)[234])'
+_PM_INIT_DECL = re.compile(rf'^\s*(?:const\s+)?{_PM_TYPE}\s+(_\d+)\s*=\s*([^;\n]+);\s*$', re.M)
+_PM_ANY_DECL = re.compile(rf'\b(?:const\s+)?{_PM_TYPE}\s+(_\d+)\b')
 _PM_WRITE = re.compile(r'(?<![\w.])(_\d+)\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)')
-_PM_PURE_CALLS = {'int', 'uint', 'short', 'ushort', 'uchar', 'char', 'as_type', 'min', 'max', 'clamp', 'select', 'abs', 'extract_bits', 'insert_bits'}
+_PM_PURE_CALLS = {
+    'int', 'uint', 'short', 'ushort', 'uchar', 'char', 'float', 'half', 'bool',
+    'int2', 'int3', 'int4', 'uint2', 'uint3', 'uint4', 'short2', 'short3', 'short4',
+    'ushort2', 'ushort3', 'ushort4', 'float2', 'float3', 'float4', 'half2', 'half3', 'half4',
+    'bool2', 'bool3', 'bool4',
+    'as_type', 'min', 'max', 'clamp', 'select', 'abs', 'extract_bits', 'insert_bits',
+}
 
 def _dedup_pool_marks(src):
-    """Deduplicate repeated dm_pool_mark(pool, index) calls within each function using CFG-safe lazy register caching
-    (`uint dm_pm_k = 0xffffffffu; ... ((dm_pm_k == 0xffffffffu) ? (dm_pm_k = dm_pool_mark(...)) : dm_pm_k)`).
-    Canonicalizes single-assignment pure scalar temporaries (e.g. under XLATE_DEBUG=1) reading immutable buffers while keeping
-    each call site's own in-scope index expression, guaranteeing 0 spurious marks on untaken branches and 0 stale marks across loop iterations."""
+    """Deduplicate repeated dm_pool_mark(pool, index) calls within each function using block-scoped CFG-safe lazy register
+    caching (`uint dm_pm_k = 0xffffffffu; ... ((dm_pm_k == 0xffffffffu) ? (dm_pm_k = dm_pool_mark(...)) : dm_pm_k)`).
+    Places each cache slot at the deepest valid compound block declaring its immutable SSA inputs (resetting cleanly on
+    each enclosing loop iteration), canonicalizes single-assignment pure scalar/vector temporaries reading immutable buffers
+    without expanding through mutated variables, and keeps each call site's own in-scope index expression."""
+    if 'dm_pool_mark(' not in src:
+        return src
     ro_bufs = set(re.findall(r'^\s*(?:constant|const device)\s+\S+\s+(\w+)\s*\[\[id\(', src, re.M))
-    has_ref_param = bool(re.search(r'\bthread\s+(?:bool|float|int|uint|half|short|ushort)\s*[&*]', src))
+    ref_helpers = set(re.findall(r'^(?:static\b[^\n]*?)\b(\w+)\s*\([^)]*\bthread\s+[^)]*[&*][^)]*\)', src, re.M))
+    ref_helper_re = re.compile(r'\b(?:' + '|'.join(map(re.escape, ref_helpers)) + r')\s*\(') if ref_helpers else None
     out, pos = [], 0
     for fm in _PM_FUNC.finditer(src):
         if fm.start() < pos: continue
@@ -597,45 +609,91 @@ def _dedup_pool_marks(src):
             i += 1
         if depth: continue
         body = src[fm.end():i - 1]
-        if body.count('dm_pool_mark(') < 2: continue
-        # Collect all dm_pool_mark(base, index) calls with balanced parentheses
+        if body.count('dm_pool_mark(') < 2 or 'goto ' in body: continue
+        # Blank comments while preserving byte offsets and newlines so clean and body share identical offsets
+        clean = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/', lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+        # Build brace-block tree over clean (block 0 = function body)
+        b_parent, b_open, b_indent, b_valid_scope = [-1], [0], ['    '], [True]
+        stack, events = [0], [(0, 0)]
+        for bm in re.finditer(r'[{}]', clean):
+            off = bm.start()
+            if bm.group(0) == '{':
+                bid = len(b_parent)
+                b_parent.append(stack[-1])
+                pre = clean[max(0, off - 200):off].rstrip()
+                is_sw = bool(re.search(r'\bswitch\s*\([^;{}]*\)$', pre))
+                is_init = pre.endswith(('=', ',', '(')) or bool(re.search(r'\breturn$', pre))
+                b_valid_scope.append(not is_sw and not is_init)
+                ins = off + 1
+                if ins < len(body) and body[ins] == '\n':
+                    ins += 1
+                    m_ind = re.match(r'[ \t]*', body[ins:])
+                    ind = (m_ind.group(0) or '    ') if m_ind else '    '
+                else:
+                    ind = '    '
+                b_open.append(ins)
+                b_indent.append(ind)
+                stack.append(bid)
+                events.append((off + 1, bid))
+            else:
+                if len(stack) > 1:
+                    stack.pop()
+                events.append((off + 1, stack[-1]))
+        ev_offs = [e[0] for e in events]
+        def block_at(off):
+            return events[bisect.bisect_right(ev_offs, off) - 1][1]
+        def is_ancestor(anc, desc):
+            while desc != -1:
+                if desc == anc: return True
+                desc = b_parent[desc]
+            return False
+        def depth_of(bid):
+            n = 0
+            while bid != -1:
+                n += 1
+                bid = b_parent[bid]
+            return n
+        # Collect all dm_pool_mark(base, index) calls with balanced parentheses and enclosing block ID
         calls = []
         p = 0
-        for cm in _PM_CALL.finditer(body):
+        for cm in _PM_CALL.finditer(clean):
             if cm.start() < p: continue
             j, d = cm.end(), 1
-            while j < len(body) and d:
-                d += (body[j] == '(') - (body[j] == ')'); j += 1
+            while j < len(clean) and d:
+                d += (clean[j] == '(') - (clean[j] == ')'); j += 1
             if d: continue
-            calls.append((cm.start(), j, cm.group(1).strip(), body[cm.end():j - 1].strip()))
+            calls.append((cm.start(), j, cm.group(1).strip(), body[cm.end():j - 1].strip(), block_at(cm.start())))
             p = j
         if len(calls) < 2: continue
-        # Determine which local temporaries (_N) are loop-invariant & single-assignment inside this function
-        has_loop = bool(re.search(r'\b(for|while|do)\b', body))
-        loop_vars = set()
-        if has_loop:
-            # Mark any _N written or declared inside a loop body as unsafe to cache at function scope
-            cur_d, loop_depths = 0, []
-            for ln in body.split('\n'):
-                is_loop_hdr = bool(re.search(r'\b(for|while|do)\b', ln))
-                if is_loop_hdr: loop_depths.append(cur_d)
-                if loop_depths:
-                    for vm in re.finditer(r'\b(_\d+)\b', ln): loop_vars.add(vm.group(1))
-                cur_d += ln.count('{') - ln.count('}')
-                while loop_depths and cur_d <= loop_depths[-1] and '}' in ln: loop_depths.pop()
-        writes = collections.Counter(m.group(1) for m in _PM_WRITE.finditer(body))
-        addr = set(re.findall(r'&\s*(_\d+)\b', body))
-        ssa_defs = {}
-        if not has_ref_param:
-            for dm in _PM_SCALAR_DEF.finditer(body):
-                v, rhs = dm.group(1), dm.group(2).strip()
-                if writes[v] != 1 or v in addr: continue
-                if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): continue
-                if not all(cm.group(1) in _PM_PURE_CALLS for cm in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(', rhs)): continue
-                if any(bm.group(1) not in ro_bufs for bm in re.finditer(r'\bspvDescriptorSet0\.(\w+)\b', rhs)): continue
-                chk = re.sub(r'\(\*spvDescriptorSet0\.\w+\)|spvDescriptorSet0\.\w+->n\b', '', rhs)
-                if '->' in chk or re.search(r'\*[A-Za-z_]', chk): continue
-                ssa_defs[v] = rhs
+        # Identify immutable SSA locals, address-taken variables, and arguments passed to reference-taking helpers
+        writes = collections.Counter(m.group(1) for m in _PM_WRITE.finditer(clean))
+        decls = collections.Counter(m.group(1) for m in _PM_ANY_DECL.finditer(clean))
+        ref_params = set(re.findall(r'\bthread\s+\w+\s*[&*]\s*(_\d+)\b', fm.group(0)))
+        addr = set(re.findall(r'&\s*(_\d+)\b', clean)) | ref_params
+        if ref_helper_re:
+            for hm in ref_helper_re.finditer(clean):
+                j, d = hm.end(), 1
+                while j < len(clean) and d:
+                    d += (clean[j] == '(') - (clean[j] == ')'); j += 1
+                if not d:
+                    for vm in re.finditer(r'\b(_\d+)\b', clean[hm.end():j - 1]):
+                        addr.add(vm.group(1))
+        init_block, init_off, raw_rhs = {}, {}, {}
+        for dm in _PM_INIT_DECL.finditer(clean):
+            v, rhs = dm.group(1), dm.group(2).strip()
+            if writes[v] != 1 or decls[v] != 1 or v in addr: continue
+            if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): continue
+            init_block[v] = block_at(dm.start())
+            init_off[v] = dm.end()
+            if not all(cm.group(1) in _PM_PURE_CALLS for cm in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(', rhs)): continue
+            if any(bm.group(1) not in ro_bufs for bm in re.finditer(r'\bspvDescriptorSet0\.(\w+)\b', rhs)): continue
+            chk = re.sub(r'\(\*spvDescriptorSet0\.\w+\)|spvDescriptorSet0\.\w+->n\b', '', rhs)
+            if '->' in chk or re.search(r'\*[A-Za-z_]', chk): continue
+            raw_rhs[v] = rhs
+        def is_immut(u):
+            return u not in addr and ((writes[u] == 0 and decls[u] == 0) or (u in init_block and writes[u] == 1 and decls[u] == 1))
+        # Only canonicalize through immutable operands so per-iteration SSA handles never expand into mutated loop Phis
+        ssa_defs = {v: rhs for v, rhs in raw_rhs.items() if all(is_immut(m.group(1)) for m in re.finditer(r'\b(_\d+)\b', rhs))}
         memo = {}
         def canon(v, d=0, seen=()):
             if v in memo: return memo[v]
@@ -645,30 +703,45 @@ def _dedup_pool_marks(src):
             return res
         def canon_idx(idx):
             return re.sub(r'\b(_\d+)\b', lambda m: canon(m.group(1)), idx)
-        call_keys = [(s, e, base, idx, canon_idx(idx)) for s, e, base, idx in calls]
-        counts = {}
-        for _, _, base, _, cidx in call_keys: counts[(base, cidx)] = counts.get((base, cidx), 0) + 1
-        cache_keys = {}
-        for key, cnt in counts.items():
-            if cnt < 2: continue
-            _, cidx = key
+        call_keys = [(s, e, base, idx, canon_idx(idx), bid) for s, e, base, idx, bid in calls]
+        groups = collections.defaultdict(list)
+        for item in call_keys:
+            groups[(item[2], item[4])].append(item)
+        site_var = {}
+        block_decls = collections.defaultdict(list)
+        pm_id = 0
+        for (base, cidx), items in groups.items():
+            if len(items) < 2: continue
+            if any(bm.group(1) not in ro_bufs for bm in re.finditer(r'\bspvDescriptorSet0\.(\w+)\b', cidx)): continue
             cids = set(re.findall(r'\b(_\d+)\b', cidx))
-            if cids & loop_vars: continue
-            if any(writes[v] > 1 or v in addr for v in cids): continue
-            cache_keys[key] = f'dm_pm_{len(cache_keys)}'
-        if not cache_keys: continue
-        # Rewrite body with lazy register cache declarations at top of function
-        decls = ''.join(f'    uint {v} = 0xffffffffu;\n' for v in cache_keys.values())
+            if not all(is_immut(v) for v in cids): continue
+            req_blocks = [0] + [init_block[v] for v in cids if v in init_block]
+            target_b = max(req_blocks, key=depth_of)
+            if not all(is_ancestor(rb, target_b) for rb in req_blocks) or not b_valid_scope[target_b]: continue
+            min_off = max((init_off[v] for v in cids if v in init_off), default=-1)
+            valid_items = [it for it in items if is_ancestor(target_b, it[5]) and it[0] > min_off]
+            if len(valid_items) < 2: continue
+            vname = f'dm_pm_{pm_id}'
+            pm_id += 1
+            block_decls[target_b].append(f'{b_indent[target_b]}uint {vname} = 0xffffffffu;\n')
+            for it in valid_items:
+                site_var[(it[0], it[1])] = vname
+        if not site_var: continue
+        # Apply block-top lazy cache declarations and call-site rewrites in one sorted offset pass
+        edits = [(b_open[bid], b_open[bid], ''.join(dlines)) for bid, dlines in block_decls.items()]
+        for s_off, e_off, base, idx, _, _ in call_keys:
+            vname = site_var.get((s_off, e_off))
+            if vname is not None:
+                edits.append((s_off, e_off, f'(({vname} == 0xffffffffu) ? ({vname} = dm_pool_mark({base}, {idx})) : {vname})'))
+        edits.sort(key=lambda x: (x[0], x[1]))
         nb, bp = [], 0
-        for s, e, base, idx, cidx in call_keys:
-            v = cache_keys.get((base, cidx))
-            if v is None: continue
-            nb.append(body[bp:s])
-            nb.append(f'(({v} == 0xffffffffu) ? ({v} = dm_pool_mark({base}, {idx})) : {v})')
-            bp = e
+        for s_off, e_off, rep in edits:
+            nb.append(body[bp:s_off])
+            nb.append(rep)
+            bp = e_off
         nb.append(body[bp:])
         out.append(src[pos:fm.end()])
-        out.append(decls + ''.join(nb))
+        out.append(''.join(nb))
         pos = i - 1
     out.append(src[pos:])
     return ''.join(out)

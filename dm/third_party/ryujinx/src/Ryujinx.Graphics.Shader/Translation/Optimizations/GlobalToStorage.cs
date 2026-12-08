@@ -803,21 +803,194 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        private static bool TryGenerateMultiTargetStorageOp(
-            GtsContext gtsContext,
-            ResourceManager resourceManager,
-            IGpuAccessor gpuAccessor,
-            TargetLanguage targetLanguage,
+        private static void CollectReachablePhis(
             BasicBlock block,
-            Operation operation,
-            out int functionId,
-            out bool raw)
+            Operand expr,
+            HashSet<Operand> seenOps,
+            int depth,
+            Queue<PhiNode> queue,
+            HashSet<PhiNode> seenPhis)
+        {
+            if (depth > 16 || expr == null || expr.Type != OperandType.LocalVariable || !seenOps.Add(expr))
+            {
+                return;
+            }
+
+            if (expr.AsgOp is PhiNode phi)
+            {
+                if (seenPhis.Add(phi))
+                {
+                    queue.Enqueue(phi);
+                }
+
+                return;
+            }
+
+            if (expr.AsgOp is not Operation op)
+            {
+                return;
+            }
+
+            switch (op.Inst)
+            {
+                case Instruction.Copy:
+                case Instruction.Subtract:
+                    CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
+                    return;
+                case Instruction.BitwiseAnd:
+                    if (op.GetSource(1).Type == OperandType.Constant && (uint)op.GetSource(1).Value >= 0xfffff000u)
+                    {
+                        CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
+                    }
+                    else if (op.GetSource(0).Type == OperandType.Constant && (uint)op.GetSource(0).Value >= 0xfffff000u)
+                    {
+                        CollectReachablePhis(block, op.GetSource(1), seenOps, depth + 1, queue, seenPhis);
+                    }
+                    return;
+                case Instruction.Add:
+                    if (op.GetSource(1).Type == OperandType.Constant)
+                    {
+                        CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
+                    }
+                    else if (op.GetSource(0).Type == OperandType.Constant)
+                    {
+                        CollectReachablePhis(block, op.GetSource(1), seenOps, depth + 1, queue, seenPhis);
+                    }
+                    else
+                    {
+                        CollectReachablePhis(block, op.GetSource(0), seenOps, depth + 1, queue, seenPhis);
+                        CollectReachablePhis(block, op.GetSource(1), seenOps, depth + 1, queue, seenPhis);
+                    }
+                    return;
+            }
+        }
+
+        private static bool PhiReachesBaseCb(GtsContext gtsContext, PhiNode rootPhi)
+        {
+            HashSet<PhiNode> seenPhis = [rootPhi];
+            Queue<PhiNode> queue = new();
+            queue.Enqueue(rootPhi);
+
+            while (queue.TryDequeue(out PhiNode phi))
+            {
+                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
+                {
+                    BasicBlock phiBlock = phi.GetBlock(srcIndex);
+                    Operand phiSource = phi.GetSource(srcIndex);
+
+                    SearchResult result = FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false);
+                    if (result.Found && (result.Handle || IsAddressCb(result.SbCbSlot)))
+                    {
+                        return true;
+                    }
+
+                    CollectReachablePhis(phiBlock, phiSource, [], 0, queue, seenPhis);
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryPeelToPointerPhi(
+            GtsContext gtsContext,
+            BasicBlock block,
+            Operand expr,
+            HashSet<PhiNode> knownPointerPhis,
+            HashSet<Operand> peelSeen,
+            int depth,
+            out PhiNode targetPhi)
+        {
+            if (depth > 16 || expr == null || expr.Type != OperandType.LocalVariable || !peelSeen.Add(expr))
+            {
+                targetPhi = null;
+                return false;
+            }
+
+            if (expr.AsgOp is PhiNode directPhi)
+            {
+                if (knownPointerPhis.Contains(directPhi) || PhiReachesBaseCb(gtsContext, directPhi))
+                {
+                    targetPhi = directPhi;
+                    return true;
+                }
+
+                targetPhi = null;
+                return false;
+            }
+
+            if (expr.AsgOp is not Operation op)
+            {
+                targetPhi = null;
+                return false;
+            }
+
+            switch (op.Inst)
+            {
+                case Instruction.Copy:
+                case Instruction.Subtract:
+                    return TryPeelToPointerPhi(gtsContext, block, op.GetSource(0), knownPointerPhis, peelSeen, depth + 1, out targetPhi);
+                case Instruction.BitwiseAnd:
+                    if (op.GetSource(1).Type == OperandType.Constant && (uint)op.GetSource(1).Value >= 0xfffff000u)
+                    {
+                        return TryPeelToPointerPhi(gtsContext, block, op.GetSource(0), knownPointerPhis, peelSeen, depth + 1, out targetPhi);
+                    }
+                    if (op.GetSource(0).Type == OperandType.Constant && (uint)op.GetSource(0).Value >= 0xfffff000u)
+                    {
+                        return TryPeelToPointerPhi(gtsContext, block, op.GetSource(1), knownPointerPhis, peelSeen, depth + 1, out targetPhi);
+                    }
+                    targetPhi = null;
+                    return false;
+                case Instruction.Add:
+                    Operand s0 = op.GetSource(0);
+                    Operand s1 = op.GetSource(1);
+
+                    if (s1.Type == OperandType.Constant)
+                    {
+                        return TryPeelToPointerPhi(gtsContext, block, s0, knownPointerPhis, peelSeen, depth + 1, out targetPhi);
+                    }
+                    if (s0.Type == OperandType.Constant)
+                    {
+                        return TryPeelToPointerPhi(gtsContext, block, s1, knownPointerPhis, peelSeen, depth + 1, out targetPhi);
+                    }
+
+                    bool ok0 = TryPeelToPointerPhi(gtsContext, block, s0, knownPointerPhis, [.. peelSeen], depth + 1, out PhiNode phi0);
+                    bool ok1 = TryPeelToPointerPhi(gtsContext, block, s1, knownPointerPhis, [.. peelSeen], depth + 1, out PhiNode phi1);
+
+                    if (ok0 && !ok1)
+                    {
+                        targetPhi = phi0;
+                        return true;
+                    }
+                    if (ok1 && !ok0)
+                    {
+                        targetPhi = phi1;
+                        return true;
+                    }
+                    if (ok0 && ok1 && phi0 == phi1)
+                    {
+                        targetPhi = phi0;
+                        return true;
+                    }
+
+                    targetPhi = null;
+                    return false;
+                default:
+                    targetPhi = null;
+                    return false;
+            }
+        }
+
+        private static void TracePointerTargets(
+            GtsContext gtsContext,
+            BasicBlock block,
+            Operand globalAddress,
+            Dictionary<Operand, bool> domConstraints,
+            List<uint> targetCbs,
+            out bool untraced)
         {
             Queue<PhiNode> phis = new();
             HashSet<PhiNode> visited = [];
-            List<uint> targetCbs = [];
-            raw = false;
-            bool untraced = false;   // nxnative: at least one source needs a raw pool lookup
+            bool hasUntraced = false;
 
             void AddTarget(SearchResult result)
             {
@@ -825,7 +998,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 // word as its size can make this range claim an address from a different buffer.
                 if (!result.Handle && !IsAddressCb(result.SbCbSlot))
                 {
-                    untraced = true;
+                    hasUntraced = true;
                     return;
                 }
 
@@ -836,40 +1009,25 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
             }
 
-            Operand globalAddress = operation.GetSource(0);
-
-            if (globalAddress.AsgOp is Operation addOp && addOp.Inst == Instruction.Add)
+            SearchResult direct = FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: false);
+            if (direct.Found)
             {
-                Operand src1 = addOp.GetSource(0);
-                Operand src2 = addOp.GetSource(1);
-
-                if (src1.Type == OperandType.Constant && src2.Type == OperandType.LocalVariable)
-                {
-                    globalAddress = src2;
-                }
-                else if (src1.Type == OperandType.LocalVariable && src2.Type == OperandType.Constant)
-                {
-                    globalAddress = src1;
-                }
+                AddTarget(direct);
+                untraced = hasUntraced;
+                return;
             }
 
-            if (globalAddress.AsgOp is PhiNode phi && visited.Add(phi))
+            if (TryPeelToPointerPhi(gtsContext, block, globalAddress, visited, [], 0, out PhiNode rootPhi) && visited.Add(rootPhi))
             {
-                phis.Enqueue(phi);
+                phis.Enqueue(rootPhi);
             }
             else
             {
-                SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false);
-
-                if (result.Found)
-                {
-                    AddTarget(result);
-                }
+                untraced = true;
+                return;
             }
 
-            Dictionary<Operand, bool> domConstraints = CollectDomBranchConstraints(block);
-
-            while (phis.TryDequeue(out phi))
+            while (phis.TryDequeue(out PhiNode phi))
             {
                 BasicBlock joinBlock = domConstraints != null ? FindPhiBlock(phi) : null;
                 int checkedCount = 0;
@@ -891,7 +1049,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     {
                         AddTarget(result);
                     }
-                    else if (phiSource.AsgOp is PhiNode phi2)
+                    else if (TryPeelToPointerPhi(gtsContext, phiBlock, phiSource, visited, [], 0, out PhiNode phi2))
                     {
                         if (visited.Add(phi2))
                         {
@@ -900,10 +1058,40 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     }
                     else
                     {
-                        untraced = true;
+                        hasUntraced = true;
                     }
                 }
             }
+
+            untraced = hasUntraced || targetCbs.Count == 0;
+        }
+
+        private static bool NeedsRawLookup(GtsContext gtsContext, BasicBlock block, Operand globalAddress)
+        {
+            if (FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: true).Found)
+            {
+                return false;
+            }
+
+            List<uint> targetCbs = [];
+            TracePointerTargets(gtsContext, block, globalAddress, CollectDomBranchConstraints(block), targetCbs, out bool untraced);
+            return targetCbs.Count == 0 || untraced;
+        }
+
+        private static bool TryGenerateMultiTargetStorageOp(
+            GtsContext gtsContext,
+            ResourceManager resourceManager,
+            IGpuAccessor gpuAccessor,
+            TargetLanguage targetLanguage,
+            BasicBlock block,
+            Operation operation,
+            out int functionId,
+            out bool raw)
+        {
+            List<uint> targetCbs = [];
+            raw = false;
+            Dictionary<Operand, bool> domConstraints = CollectDomBranchConstraints(block);
+            TracePointerTargets(gtsContext, block, operation.GetSource(0), domConstraints, targetCbs, out bool untraced);
 
             targetCbs.Sort();
 
@@ -1752,53 +1940,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return false;
             }
 
-            Queue<PhiNode> phis = new();
-            HashSet<PhiNode> visited = [];
-            Operand globalAddress = operation.GetSource(0);
-
-            if (globalAddress.AsgOp is Operation addOp && addOp.Inst == Instruction.Add)
-            {
-                Operand src1 = addOp.GetSource(0);
-                Operand src2 = addOp.GetSource(1);
-
-                if (src1.Type == OperandType.Constant && src2.Type == OperandType.LocalVariable)
-                {
-                    globalAddress = src2;
-                }
-                else if (src1.Type == OperandType.LocalVariable && src2.Type == OperandType.Constant)
-                {
-                    globalAddress = src1;
-                }
-            }
-
-            if (globalAddress.AsgOp is PhiNode phi && visited.Add(phi))
-            {
-                phis.Enqueue(phi);
-            }
-            else if (FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false).Found)
-            {
-                return false;
-            }
-
-            while (phis.TryDequeue(out phi))
-            {
-                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
-                {
-                    BasicBlock phiBlock = phi.GetBlock(srcIndex);
-                    Operand phiSource = phi.GetSource(srcIndex);
-
-                    if (FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false).Found)
-                    {
-                        return false;
-                    }
-                    else if (phiSource.AsgOp is PhiNode phi2 && visited.Add(phi2))
-                    {
-                        phis.Enqueue(phi2);
-                    }
-                }
-            }
-
-            return true;
+            List<uint> targetCbs = [];
+            TracePointerTargets(gtsContext, block, operation.GetSource(0), null, targetCbs, out _);
+            return targetCbs.Count == 0;
         }
 
         private static bool Dominates(BasicBlock a, BasicBlock b, bool hasDom)
@@ -2071,7 +2215,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             continue;
                         }
                     }
-                    if (!FindUniqueBaseAddressCb(gtsContext, block, op.GetSource(0), needsOffset: false).Found)
+                    if (NeedsRawLookup(gtsContext, block, op.GetSource(0)))
                     {
                         if (++sites >= 2)
                         {
