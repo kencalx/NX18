@@ -32,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import romfs_image
 import programs   # the programs of an application: which one a NUP holding several packs, and its DLC numbering
+from decomp import lz4_block
 try: from compression import zstd
 except ImportError:
     try: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
@@ -47,6 +48,9 @@ PKG = struct.Struct('<QIIIIBBHIQI20x')   # 0x40
 DIR = struct.Struct('<IIIIQ')   # 0x18
 FILE = struct.Struct('<IIQQQ32sBBH12x')   # 0x50
 TLV = struct.Struct('<HHI')
+LZ4B = 2
+LZ4B_HEADER = struct.Struct('<4sIII')
+LZ4B_OFFSET = struct.Struct('<Q')
 NO_DIR = 0xFFFFFFFF
 BASE, UPDATE, ADDON = 0, 1, 2
 KINDS = ('base', 'update', 'addon', 'addon_update', 'system')
@@ -156,7 +160,7 @@ class Nup:
         self.files = []   # (name, size, sha256, extent offset, extent size, codec)
         for _ in range(nfiles):
             o, n, size, eoff, esz, sha, codec, cflags, _ = FILE.unpack_from(toc, p); p += FILE.size
-            if codec not in (0, 1) or cflags: raise Error(f'{self.path}: file {name(o, n)!r} uses codec {codec}; this reads raw and zstd')
+            if codec not in (0, 1, LZ4B) or cflags: raise Error(f'{self.path}: file {name(o, n)!r} uses unsupported codec {codec} or codec flags {cflags:#x}')
             if size and (eoff < self.blob or eoff + esz > fsize or eoff % 16 or not esz or codec == 0 and esz != size): raise Error(f'{self.path}: file {name(o, n)!r} out of bounds')
             if not size and (eoff or esz or codec): raise Error(f'{self.path}: empty file {name(o, n)!r} with data')
             self.files.append((name(o, n), size, sha, eoff, esz, codec))
@@ -179,6 +183,20 @@ class Nup:
         for k in self.packages:
             if k.root >= self.ndirs or any(d != NO_DIR and d >= self.ndirs for d in (k.exefs, k.romfs)) or k.meta_size and k.meta_off + k.meta_size > fsize:
                 raise Error(f'{self.path}: package {k.index} out of bounds')
+            if k.romfs == NO_DIR and k.exefs != NO_DIR:
+                k.romfs = self._program_romfs(k)
+
+    def _program_romfs(self, k):
+        """Some packers index ExeFS but omit the RomFS index for program/<index>/romfs."""
+        matches = []
+        for name, isdir, root in self.children(k.root):
+            if name != b'program' or not isdir: continue
+            for _, is_program, program in self.children(root):
+                if not is_program: continue
+                dirs = {name: d for name, isdir, d in self.children(program) if isdir}
+                if dirs.get(b'exefs') == k.exefs:
+                    matches.append(dirs.get(b'romfs', NO_DIR))
+        return matches[0] if len(matches) == 1 else NO_DIR
 
     def _acyclic(self):
         """Refuses a folder that contains itself, at any depth: the bounds checks pass it, and every walk of the tree (tree_bytes, entries) would recurse or loop for ever"""
@@ -217,6 +235,45 @@ class Nup:
     def tree_bytes(self, d):   # the uncompressed size of everything under folder d
         return sum(self.files[i][1] if not isdir else self.tree_bytes(i) for _, isdir, i in self.children(d))
 
+    def _lz4b_blocks(self, i, limit=None):
+        """Decode only the requested blocks of the NUP codec 2 framing proposed in a55uka/nup#43."""
+        name, size, _, start, extent_size, _ = self.files[i]
+        where = f'{self.path}: {os.fsdecode(name)}'
+        if extent_size < LZ4B_HEADER.size:
+            raise Error(f'{where}: truncated LZ4B header')
+        magic, shift, count, flags = LZ4B_HEADER.unpack_from(self.mm, start)
+        if magic != b'LZ4B' or not 12 <= shift <= 16 or flags:
+            raise Error(f'{where}: invalid LZ4B header')
+        block_size = 1 << shift
+        if count != (size + block_size - 1) // block_size:
+            raise Error(f'{where}: invalid LZ4B block count')
+        table = start + LZ4B_HEADER.size
+        table_size = LZ4B_HEADER.size + LZ4B_OFFSET.size * (count + 1)
+        if table_size > extent_size:
+            raise Error(f'{where}: truncated LZ4B offset table')
+        first, = LZ4B_OFFSET.unpack_from(self.mm, table)
+        last, = LZ4B_OFFSET.unpack_from(self.mm, table + LZ4B_OFFSET.size * count)
+        if first != table_size or last != extent_size:
+            raise Error(f'{where}: invalid LZ4B extent bounds')
+        wanted = size if limit is None else min(size, limit)
+        block_start = first
+        for block in range((wanted + block_size - 1) // block_size):
+            block_end, = LZ4B_OFFSET.unpack_from(self.mm, table + LZ4B_OFFSET.size * (block + 1))
+            raw_size = min(block_size, size - block * block_size)
+            stored_size = block_end - block_start
+            if not 0 < stored_size <= raw_size or block_end > extent_size:
+                raise Error(f'{where}: invalid LZ4B block {block} bounds')
+            data = self.mm[start + block_start:start + block_end]
+            if stored_size < raw_size:
+                try:
+                    data = lz4_block(data, raw_size)
+                except ImportError as e:
+                    raise Error('reading LZ4B NUP files needs the lz4 module: pip install lz4') from e
+                except ValueError as e:
+                    raise Error(f'{where}: LZ4B block {block}: {e}') from e
+            yield data
+            block_start = block_end
+
     def copy(self, i, out):
         """File i's content to out (anything with write), streamed and checked against its size and SHA-256; returns its size"""
         name, size, sha, eoff, esz, codec = self.files[i]
@@ -226,6 +283,9 @@ class Nup:
             h.update(b); out.write(b); n += len(b)
         if codec == 0:
             for p in range(eoff, eoff + esz, 8 << 20): put(view[p:min(p + (8 << 20), eoff + esz)])
+        elif size and codec == LZ4B:
+            for block in self._lz4b_blocks(i):
+                put(block)
         elif size:
             if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
             d = zstd.ZstdDecompressor()
@@ -247,6 +307,7 @@ class Nup:
     def head(self, i, n=32):   # file i's first n bytes (fewer for a shorter file), for a survey's RomFS manifest; not checked against the SHA-256, which covers the whole file
         name, size, sha, eoff, esz, codec = self.files[i]
         if codec == 0 or not size: return bytes(self.mm[eoff:eoff + min(n, size)])
+        if codec == LZ4B: return b''.join(self._lz4b_blocks(i, n))[:n]
         if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
         d, out, p = zstd.ZstdDecompressor(), b'', eoff
         try:

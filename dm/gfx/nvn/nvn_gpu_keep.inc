@@ -40,13 +40,25 @@ static uint64_t gk_inflight(void) {   // the game's committed fences the GPU has
     const uint64_t f = atomic_load_explicit(&g_fence, memory_order_relaxed), d = g_ev ? g_ev.signaledValue : atomic_load(&g_done);
     return f > d ? f - d : 0;
 }
+static _Atomic int g_present_cap_fps;   // active host frame-rate cap from hle_nvn.c (0 = uncapped)
+void mtl_set_present_cap_fps(int fps) {
+    int v = fps > 0 ? fps : 0;
+    if (atomic_load_explicit(&g_present_cap_fps, memory_order_relaxed) != v)
+        atomic_store_explicit(&g_present_cap_fps, v, memory_order_relaxed);
+}
+static int mtl_present_cap_fps(void) { return atomic_load_explicit(&g_present_cap_fps, memory_order_relaxed); }
 static void gpu_keep_note(double period) {   // present_now, each present
     if (!atomic_load_explicit(&g_gk_on, memory_order_relaxed)) return;
     uint64_t now = now_ns();
     atomic_store_explicit(&g_gk_present_ns, now, memory_order_relaxed);
+    int cap_fps = mtl_present_cap_fps();
+    double cap_period = cap_fps > 0 ? 1.0 / cap_fps : 0;
     pthread_mutex_lock(&g_gk_mu);
-    int was = nvn_gpu_keep_longer(&g_gk); nvn_gpu_keep_period(&g_gk, period, now); int now_longer = nvn_gpu_keep_longer(&g_gk);
-    int wake = was != now_longer;
+    int was = nvn_gpu_keep_longer(&g_gk);
+    nvn_gpu_keep_cap(&g_gk, cap_period);
+    nvn_gpu_keep_period(&g_gk, period, now);
+    int now_longer = nvn_gpu_keep_longer(&g_gk);
+    int wake = was != now_longer || g_gk.cap_raised;
     if (now_longer && !g_gk_started && !atomic_load(&g_gk_stop)) {
         g_gk_done = dispatch_semaphore_create(0);
         pthread_t th;
@@ -118,12 +130,23 @@ static double gk_gpu_ms(void) {   // a frame's GPU time over the last 30 frames,
     return n >= 4 ? sum / n : -1;
 }
 static void gk_log(int ev, const nvn_gpu_keep *k, double gpu, const char *why, double spun_ms, double probe_s, int pressure) {
-    static unsigned lines;
-    if (ev == GPU_KEEP_EV_NONE || (lines++ >= GK_LINES && (k->probes & (k->probes - 1)))) return;   // the first GK_LINES events, then at probes 64, 128, ...
-    double f = k->period * 1e3, s = k->p_min * 1e3;
+    static unsigned lines, slines;
+    if (ev == GPU_KEEP_EV_NONE) return;
+    double f = k->period * 1e3, s = nvn_gpu_keep_min(k) * 1e3;
+    if (ev == GPU_KEEP_EV_SUSTAIN || ev == GPU_KEEP_EV_SUSTAIN_END) {   // the first GK_LINES, then at sustains 64, 128, ...
+        if (slines++ >= GK_LINES && (k->sustains & (k->sustains - 1))) return;
+        if (ev == GPU_KEEP_EV_SUSTAIN) MLOG("GPU clock keeper: sustain %u: a frame's GPU time %.1f ms at the shortest hold (%.1f ms) after a won probe; keeping the clock up", k->sustains, gpu, s);
+        else if (!why && nvn_gpu_keep_scripted(k)) MLOG("GPU clock keeper: sustain %u ended after %.1f s, %.0f ms of spinning: frames held %.1f ms, %.1f times the shortest, a hold the game chose", k->sustains, probe_s, spun_ms, f, f / s);
+        else if (!why && nvn_gpu_keep_longer(k)) MLOG("GPU clock keeper: sustain %u ended after %.1f s, %.0f ms of spinning: frames held %.1f ms anyway%s", k->sustains, probe_s, spun_ms, f,
+                                              k->armed ? "" : "; it did not hold the shortest hold, so it is disarmed");
+        else MLOG("GPU clock keeper: sustain %u ended after %.1f s, %.0f ms of spinning: %s", k->sustains, probe_s, spun_ms, why ? why : "the GPU stayed light");
+        return;
+    }
+    if (lines++ >= GK_LINES && (k->probes & (k->probes - 1))) return;   // the first GK_LINES events, then at probes 64, 128, ...
     if (ev == GPU_KEEP_EV_START) MLOG("GPU clock keeper: probe %u: frames held %.1f ms against %.1f ms at the shortest, a frame's GPU time %.1f ms, thermal pressure %s; keeping the GPU busy",
                                       k->probes, f, s, gpu, gk_pressure_name(pressure));
-    else if (ev == GPU_KEEP_EV_WON) MLOG("GPU clock keeper: probe %u won: frames back to %.1f ms after %.1f s, %.0f ms of spinning (%u won, %u lost so far)", k->probes, f, probe_s, spun_ms, k->won, k->lost);
+    else if (ev == GPU_KEEP_EV_WON) MLOG("GPU clock keeper: probe %u won: frames back to %.1f ms after %.1f s, %.0f ms of spinning (%u won, %u lost so far)%s", k->probes, f, probe_s, spun_ms, k->won, k->lost,
+                                         k->state == GPU_KEEP_SUSTAIN ? "; sustaining the clock at the shortest hold" : "");
     else if (ev == GPU_KEEP_EV_LOST) MLOG("GPU clock keeper: probe %u lost: frames still held %.1f ms, a frame's GPU time %.1f ms, %.0f ms of spinning; %s (%u won, %u lost so far)", k->probes, f, gpu, spun_ms,
                                           k->state == GPU_KEEP_DONE ? "no more tries until the hold shortens" : "next try after a wait", k->won, k->lost);
     else if (ev == GPU_KEEP_EV_SCRIPTED) MLOG("GPU clock keeper: probe %u stopped: frames held %.1f ms, %.1f times the shortest, a hold the game chose (not probed)", k->probes, f, f / s);
@@ -180,6 +203,8 @@ static void *gpu_keep_main(void *arg) {
         if (now >= next) {
             int pressure = gk_pressure(); const char *why = gk_allowed(now, pressure); double gpu = gk_gpu_ms();
             pthread_mutex_lock(&g_gk_mu);
+            int was_armed = g_gk.armed; uint32_t was_rearms = g_gk.rearms;
+            int cap_raised = g_gk.cap_raised;
             int ev = nvn_gpu_keep_step(&g_gk, now, gpu, !why); nvn_gpu_keep k = g_gk;
             spin = nvn_gpu_keep_spin(&g_gk);
             pthread_mutex_unlock(&g_gk_mu);
@@ -198,7 +223,18 @@ static void *gpu_keep_main(void *arg) {
                 }
                 spun_ns = 0;
             }
-            gk_log(ev, &k, gpu, why, spun_ns / 1e6, now >= probe_t0 ? (now - probe_t0) / 1e9 : 0, pressure);   // before any sleep below: a won probe's line waited for the next longer hold, never written when none came
+            if (k.armed && !was_armed && k.relapses + k.rearms <= GK_LINES) {   // before the probe's line: the lapse or relapse is why the next win sustains
+                if (k.rearms != was_rearms) MLOG("GPU clock keeper: sustain armed again: a won probe after a lapse (re-arm %u)", k.rearms);
+                else MLOG("GPU clock keeper: sustain armed: frames held %.1f ms again %.1f s after a won probe (relapse %u)", k.period * 1e3, k.relapse_s, k.relapses);
+            }
+            gk_log(ev, &k, gpu, why ? why : (cap_raised ? "the frame rate cap changed" : NULL), spun_ns / 1e6, now >= probe_t0 ? (now - probe_t0) / 1e9 : 0, pressure);   // before any sleep below: a won probe's line waited for the next longer hold, never written when none came
+            if (!k.armed && was_armed && k.relapses + k.rearms <= GK_LINES) {
+                if (k.t_block > now) MLOG("GPU clock keeper: sustain disarmed: %d sustains in a row were stepped out of within %.0f s; not armed again for %.0f s",
+                                          GPU_KEEP_SUSTAIN_TRIES, GPU_KEEP_RELAPSE_NS / 1e9, k.block_ns / 1e9);
+                else MLOG("GPU clock keeper: sustain disarmed: %.0f s at the shortest hold with nothing to keep up; the next won probe arms it again", GPU_KEEP_ARMED_NS / 1e9);
+            }
+            if (ev == GPU_KEEP_EV_SUSTAIN || (ev == GPU_KEEP_EV_WON && k.state == GPU_KEEP_SUSTAIN)) { probe_t0 = now; spun_ns = 0; }   // a sustain's own time and spinning
+            else if (ev == GPU_KEEP_EV_SUSTAIN_END) spun_ns = 0;   // its total is logged; a probe that follows sets its own start
             if (nvn_gpu_keep_longer(&k)) {   // only while frames are held longer, where it would act: heat or Low Power Mode holding it back, logged as it starts and ends (the window's reasons come and go with the player, not logged)
                 int h = gk_why_held(why);
                 if (h != held && held_lines++ < GK_LINES * 2) {
@@ -207,10 +243,11 @@ static void *gpu_keep_main(void *arg) {
                 }
                 held = h;
             }
-            if (!spin) {   // no probe: asleep at the shortest hold until a longer one, else until the next check (both looked at again under the lock: gpu_keep_note signals under it)
+            if (!spin) {   // no probe or sustain: asleep at the shortest hold until a longer one, else until the next check (both looked at again under the lock: gpu_keep_note signals under it)
+                if (ev == GPU_KEEP_EV_SUSTAIN_END && nvn_gpu_keep_longer(&k) && !nvn_gpu_keep_scripted(&k)) { next = 0; continue; }   // stepped out of a sustain: let the probe decide right away without a 200 ms idle gap
                 pthread_mutex_lock(&g_gk_mu);
                 if (atomic_load(&g_gk_stop) || nvn_gpu_keep_spin(&g_gk)) {}
-                else if (!nvn_gpu_keep_longer(&g_gk)) pthread_cond_wait(&g_gk_cv, &g_gk_mu);
+                else if (!nvn_gpu_keep_longer(&g_gk) && !g_gk.armed) pthread_cond_wait(&g_gk_cv, &g_gk_mu);   // armed sustain is checked every 4 ticks at the shortest hold, until it starts or lapses (GPU_KEEP_ARMED_NS)
                 else { struct timespec ts = {0, (long)(GK_TICK_NS * 4)}; pthread_cond_timedwait_relative_np(&g_gk_cv, &g_gk_mu, &ts); }
                 pthread_mutex_unlock(&g_gk_mu);
             }
@@ -220,7 +257,7 @@ static void *gpu_keep_main(void *arg) {
         if (!spin) continue;
         if (gk_inflight() > 0) { usleep(500); continue; }   // the game's work keeps the GPU busy itself
         pthread_mutex_lock(&g_gk_mu);   // looked at under the lock mtl_gpu_keep_suspend's drain takes: a suspend that found no spin busy sees none start after it
-        int abort_spin = atomic_load(&g_gk_stop) || atomic_load(&g_gk_susp) || atomic_load(&g_gk_hold) || atomic_load(&g_present_discard) || atomic_load(&g_gpu_lost) || !nvn_gpu_keep_longer(&g_gk);
+        int abort_spin = atomic_load(&g_gk_stop) || atomic_load(&g_gk_susp) || atomic_load(&g_gk_hold) || atomic_load(&g_present_discard) || atomic_load(&g_gpu_lost) || g_gk.cap_raised || (!nvn_gpu_keep_longer(&g_gk) && g_gk.state != GPU_KEEP_SUSTAIN);   // at the shortest hold only a sustain spins
         if (!abort_spin) g_gk_busy = 1;
         pthread_mutex_unlock(&g_gk_mu);
         if (abort_spin) { next = 0; continue; }
@@ -255,8 +292,12 @@ static void gpu_keep_quit(void) {   // atexit and mtl_warm_stop (dm_gfx_quit_beg
 static void gpu_keep_init(void) {   // mtl_init_once, after the device (thread and kernel stay uncreated until a longer hold arrives)
     const char *e = getenv("DM_GPU_KEEP");
     if (e && !strcmp(e, "0")) { MLOG("GPU clock keeper: off (DM_GPU_KEEP=0)"); return; }
+    g_gk.sustain = e && !strcmp(e, "sustain");
     atomic_store(&g_gk_on, 1);
-    MLOG("GPU clock keeper: on; it keeps the GPU busy for a few seconds when frames are held longer than the shortest hold and their GPU time may not fit it at the lowered clock (DM_GPU_KEEP=0 turns it off)");
+    MLOG("GPU clock keeper: on%s; it keeps the GPU busy for a few seconds when frames are held longer than the shortest hold and their GPU time may not fit it at the lowered clock%s (DM_GPU_KEEP=0 turns it off%s)",
+         g_gk.sustain ? " (DM_GPU_KEEP=sustain)" : "",
+         g_gk.sustain ? ", and once the frames step back to the longer hold soon after a won probe, keeps the clock up at the shortest hold while the GPU stays loaded" : "",
+         g_gk.sustain ? "" : ", DM_GPU_KEEP=sustain also keeps the clock up at the shortest hold after a relapse");
 }
 #else
 static void gpu_keep_init(void) {}   // the Mac's only: an iPhone's heat and battery were not measured with it, and NX 18's iPhone has the clock kick, the present repeat and the rescue
@@ -265,4 +306,5 @@ static void gpu_keep_wake(void) {}
 static void gpu_keep_quit(void) {}
 void mtl_gpu_keep_suspend(int on) { (void)on; }
 void mtl_gpu_keep_hold(int bit, int on) { (void)bit; (void)on; }
+void mtl_set_present_cap_fps(int fps) { (void)fps; }
 #endif

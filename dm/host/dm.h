@@ -50,16 +50,20 @@ void dm_pgo_write(const char *why);
 #define die(...) do { LOG("FATAL " __VA_ARGS__); abort(); } while (0)
 #endif
 
-#define DM_SWITCH_ALIAS UINT64_C(0x1000000000)   // a Switch's alias region: 64 GB
-// The alias region this run gets: at least the Switch's 64 GB on the Mac, the profile's mem_alias on an iPhone, or DM_ALIAS_SIZE when set.
+#define DM_SWITCH_ALIAS  UINT64_C(0x1000000000)   // a Switch's alias region: 64 GB
+#define DM_SWITCH2_ALIAS UINT64_C(0x2000000000)   // a Switch 2's alias region on Mac: 128 GB
+#define DM_SWITCH_STACK  UINT64_C(0x80000000)     // a Switch's stack region: 2 GB
+// The alias region this run gets: at least the console's alias region on the Mac (64 GB Switch 1, 128 GB Switch 2 when ounce is set), the profile's mem_alias on an iPhone, or DM_ALIAS_SIZE when set.
 // Shared by mem_init_once (hle_svc.c) and the Mac loader's undo_alias_cuts (loader.c). Not in a test harness whose own game_profile.h names no memory layout (test_glslc_play.py).
 #ifdef DM_GAME_MEM_ALIAS
-static inline size_t dm_alias_size(void) {
+static inline size_t dm_alias_size_for(int ounce) {
     size_t pg = (size_t)getpagesize();
 #if TARGET_OS_IPHONE
+    (void)ounce;
     size_t alias = DM_GAME_MEM_ALIAS;
 #else
-    size_t alias = DM_GAME_MEM_ALIAS > DM_SWITCH_ALIAS ? DM_GAME_MEM_ALIAS : DM_SWITCH_ALIAS;
+    size_t floor = ounce ? DM_SWITCH2_ALIAS : DM_SWITCH_ALIAS;
+    size_t alias = DM_GAME_MEM_ALIAS > floor ? DM_GAME_MEM_ALIAS : floor;
 #endif
     const char *as = getenv("DM_ALIAS_SIZE");
     if (as && *as) {
@@ -67,6 +71,23 @@ static inline size_t dm_alias_size(void) {
         if (alias < 0x10000000 || (alias & (pg - 1))) die("DM_ALIAS_SIZE %s: at least 256 MB, in whole host pages", as);
     }
     return alias;
+}
+static inline size_t dm_alias_size(void) { return dm_alias_size_for(0); }
+#endif
+#ifdef DM_GAME_MEM_STACK
+static inline size_t dm_stack_size(void) {
+    size_t pg = (size_t)getpagesize();
+#if TARGET_OS_IPHONE
+    size_t stack = DM_GAME_MEM_STACK;
+#else
+    size_t stack = DM_GAME_MEM_STACK > DM_SWITCH_STACK ? DM_GAME_MEM_STACK : DM_SWITCH_STACK;
+#endif
+    const char *ss = getenv("DM_STACK_SIZE");
+    if (ss && *ss) {
+        stack = (size_t)strtoull(ss, NULL, 0);
+        if (stack < 0x1000000 || (stack & (pg - 1))) die("DM_STACK_SIZE %s: at least 16 MB, in whole host pages", ss);
+    }
+    return stack;
 }
 #endif
 
@@ -95,6 +116,8 @@ typedef struct {
     struct { char name[40]; uint32_t off, def, lo, hi; } state_env[16];   // a game's own switches its frame step stubs read (patches.py ctx.env; ENV:<name>:<default>:<lo>:<hi>): a u32 at state +off (loader.c)
     int n_state_env;
     uint64_t fps_target_ptr;   // a target frame rate the game steps by, an int32 at [main + fps_target_ptr] + fps_target_field (patch_nso.py, fps_target.py; hle_fpslock.c); 0 = none
+    uint64_t fromsoft_flipper_table;   // FromSoftware CSFlipper target frame-time table in main's rodata (fps_target.py); 0 = none
+    uint32_t fromsoft_flipper_count;
     uint32_t fps_target_field;
     int fps_target_f32;       // the field is a float (RE Engine's MaxFps, Hedgehog Engine 2's frame clock); otherwise an int32 frame rate
     uint64_t liquid_render_period;   // Liquid Engine's rewritten pre-present wait, a float in milliseconds at main + this (the page after the key page); 0 = none
@@ -157,6 +180,8 @@ const char *dm_jit_serve_dir(void); uint8_t *dm_jit_layout_base(void);   // a se
 void nro_unload(module_t *m);   // take an NRO out of the lookups and bind the imports that pointed into it again
 int svc_nro_deactivate(module_t *m);   // mark inactive under the memory map lock, refusing while a stack borrows its data
 void dm_device_share(const void *p, uint64_t size, int share);   // guest memory a device maps (share 1) or no longer maps (0): Horizon's DeviceShared attribute, which refuses unmapping it (hle_svc.c)
+int dm_guest_file_active(void);   // 1 when the guest's memory reservation or giant module bss is file-backed (DM_GUEST_FILE, hle_svc.c)
+int dm_guest_file_map_bss(const char *name, void *base, size_t len);   // map sparse guest files over a front-patch module's bss when DM_GUEST_FILE is active (hle_svc.c); 1 if file-backed, 0 if left anonymous
 void *module_sym(module_t *m, const char *name);
 int dm_sdk_modules(module_t **out, int max);   // modules holding Nintendo's SDK: sdk first, then subsdk0, subsdk1, ... (loader.c)
 int dm_sdk_major(void);   // SDK major version from the SDK modules' version string (loader.c); 0 = unknown
@@ -179,7 +204,9 @@ enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMa
        OBS_FPS_CTL = 27,                                               // a game's frame-rate controller, at the test of its off switch: its measure of the frame, which the callback may change (a game's patches.py, hle_fctl.c)
        OBS_DRS_SCALE = 29,                                             // a game's dynamic resolution update: its state in x0, the scale pair's offset / 16 in the number's upper bits (hle_gamelog.c)
        OBS_DRS_VIEW = 30,                                              // a game's dynamic resolution controller: its state in x0, the views' pointer offset / 8 and view 0's scale offset / 4 in the number's upper bits (hle_gamelog.c)
-       OBS_MAX = 31 };
+       OBS_SNOWDROP_POOLS = 31,                                        // Snowdrop three-pool allocator's 12 GB reservation load (dm/tools/snowdrop_pools.py, hle_svc.c): param packs xs | xb<<5 | (field>>3)<<10
+       OBS_SNOWDROP_PAGES = 32,                                        // Snowdrop large allocator's 64 KB page limit (w5) right before init (dm/tools/snowdrop_pools.py, hle_svc.c)
+       OBS_MAX = 33 };
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns (entry.S restores them from the frame), which OBS_STDALLOC_INIT and OBS_UE_REGION do
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param));

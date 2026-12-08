@@ -150,4 +150,15 @@ MATCH_CUTS = {'main': [
             (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
             (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
     ]},
+
+    # Snowdrop's memory-system startup reserves a pool of 4,194,304 272-byte slots (1.0625 GiB) before Snowdrop's three-pool page allocator runs.
+    # Shrinking it to 65,536 slots (17 MiB) keeps the pool intact while leaving headroom for the three page pools and UI contexts inside an iPhone's 4.375 GiB alias region.
+    # Marked alias_only so 64 GiB Mac hosts restore the original instruction at load.
+    {'name': 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region',
+     'alias_only': True,
+     'size': 0x168,
+     'fingerprints': ['fbdd5e03b2b3efd6558df12bfddad8ec015d50ac92c2e0dd46f27a6285a5fb9d'],
+     'cuts': [
+         (0xf4, '0108a052', '2100a052', 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)'),
+     ]},
 ]}

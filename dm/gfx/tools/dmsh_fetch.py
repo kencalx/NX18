@@ -90,8 +90,8 @@ def _screen_uv_vars(text):
     Xenoblade Chronicles: Definitive Edition's decals project their screen position through emulated round-toward-zero products, which _proj cannot follow. Upstream NXNative
     c52ab2d0f"""
     if 'gl_FragCoord.' not in text and '/' not in text: return set()
-    # depth: text starts with the body's own '{'; taint bits: 1 gl_FragCoord.x, 2 gl_FragCoord.y, 4 over a varying's .w, 8 a 2D screen coordinate, 16 moved by a texture read's value
-    var_w, taint, depth = set(), {}, -1
+    # depth: text starts with the body's own '{'; var_dep: values computed from interpolated varyings (in.m_X); taint bits: 1 gl_FragCoord.x, 2 gl_FragCoord.y, 4 varying reciprocal, 8 a 2D screen coordinate, 16 moved by a texture read's value
+    var_dep, taint, depth = set(), {}, -1
     for raw in text.splitlines():
         s = raw.strip()
         if not s: continue
@@ -102,9 +102,8 @@ def _screen_uv_vars(text):
         if not m: continue
         lhs, rhs = m.group(1), m.group(2)
         refs = _VAR_REF.findall(rhs)
-        if re.fullmatch(r'in\.m_\d+\.w', rhs): var_w.add(lhs)
-        elif var_w and any(v in var_w for v in refs) and not any(op in rhs for op in ('*', '+', '-', '/', 'sqrt', 'rsqrt')): var_w.add(lhs)
-        elif depth == 0: var_w.discard(lhs)
+        if 'in.m_' in rhs or any(v in var_dep for v in refs): var_dep.add(lhs)
+        elif depth == 0: var_dep.discard(lhs)
         t = 0
         f2 = _FLOAT2.match(rhs)
         if f2:
@@ -120,7 +119,7 @@ def _screen_uv_vars(text):
                 elif 'y' in sw: t |= 2
             for dm in _DIV_DEN.finditer(rhs):
                 den = dm.group(1)
-                if den in var_w or den.endswith('.w'): t |= 4
+                if den in var_dep or den.startswith('in.m_'): t |= 4
             # A texture read's value is data, not a coordinate (16): a coordinate it moves is no longer known to be the pixel's (NX 18: a refraction offset read from a normal map at
             # the pixel moves the target's read off it, OffsetSample; upstream's pass takes it as screen-derived)
             if _TEX_READ.search(rhs): t |= 16
@@ -287,7 +286,7 @@ def fold(msl, bindings, om_only_ok=False):
         if member not in tex or member != m.group(3) or member not in reg: continue
         d = re.search(r'float2 %s = float2\((_\d+), (_\d+)\);' % var, text)
         a = d and re.search(r'float %s = in\.(m_\d+)\.x;' % d.group(1), text); b = d and re.search(r'float %s = in\.(m_\d+)\.y;' % d.group(2), text)
-        if a and b and a.group(1) == b.group(1) and a.group(1) in locn: how, prio, sk = {'varying_locn': locn[a.group(1)]}, 1, ('uv', locn[a.group(1)])
+        if a and b and a.group(1) == b.group(1) and a.group(1) in locn: how, prio, sk = {'varying_locn': locn[a.group(1)]}, 2, ('uv', locn[a.group(1)])
         else:
             pa, pb = (_proj(text, d.group(1), 'x', locn), _proj(text, d.group(2), 'y', locn)) if d else (None, None)
             fx, fy = (_frag_pos(text, d.group(1), 'x'), _frag_pos(text, d.group(2), 'y')) if d else (None, None)
@@ -296,11 +295,11 @@ def fold(msl, bindings, om_only_ok=False):
             elif na and na == nb: how, prio, sk = {'varying_locn': locn[na], 'proj': 1, 'ndc': 1}, 0, ('ndc', locn[na])
             elif fx and fy: how, prio, sk = {'frag_pos': [fx, fy]}, 0, ('fpos', tuple(map(tuple, (fx, fy))))
             # A screen-derived coordinate no proof above follows, or any sample of a shader bf_want.tsv lists: read from the tile only after ORDER_FRAGMENTS_TILED (fb_tile_plan)
-            elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 0, ('tiled',)
+            elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 1, ('tiled',)
             else: continue
         raw.append((m, reg[member], how, prio, sk))
     calls, slot_fc = [], {}   # every sample of one slot and kind shares its call (one function constant)
-    for p in (0, 1):
+    for p in (0, 1, 2):
         for _, r, how, prio, sk in raw:
             if prio != p or (r, sk) in slot_fc or len(calls) >= 32: continue
             slot_fc[(r, sk)] = len(calls); calls.append({'fc': len(calls), 'tex_reg': r, **how})

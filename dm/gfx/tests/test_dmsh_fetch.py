@@ -281,7 +281,8 @@ class ProjectiveSample(unittest.TestCase):
 
     def test_not_rewritten(self):   # not proven projective; a coordinate still over a varying's .w is a 'tiled' call (TiledSample)
         for why, src, want in (('a name assigned twice', FS.replace('    float2 _309', '    _69 = 0.5;\n    float2 _309'), 'no rewritable sample'),
-                               ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), 'no rewritable sample'),
+                               # divided by a varying's .z: no proof, but a reciprocal of a value from varyings, so a 'tiled' call as the two below (read from the tile only after ORDER_FRAGMENTS_TILED)
+                               ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), TILED),
                                ('x from another output', FS.replace('float4 m_35 [[user(locn4)]];', 'float4 m_35 [[user(locn4)]];\n    float4 m_36 [[user(locn5)]];').replace('float _59 = in.m_35.x;', 'float _59 = in.m_36.x;'), TILED),
                                ('not divided by w', FS.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;'), TILED)):
             with self.subTest(why=why):

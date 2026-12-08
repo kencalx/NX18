@@ -429,6 +429,8 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_F32")) m->fps_target_f32 = v == 1;
+        else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
+        else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
             char ob[40], nb[40]; size_t n;
@@ -1135,7 +1137,10 @@ static void map_image(module_t *m, const char *dir) {
     // (KERN_INVALID_ARGUMENT), which stopped the app at launch on an iPhone at the first such NRO (found in PR #94)
     if (z1) remap_code(m, base, m->patch_off, x1, z1, t, nv);
     if (z2) remap_code(m, base, m->back_off, x2, z2, t, nv);
-    m->base = (uint8_t *)base; install_key_page(m);
+    m->base = (uint8_t *)base;
+    if (front && !m->nro && m->key_page_off > m->file_image_len)
+        dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
+    install_key_page(m);
 }
 #else
 static uint8_t *slurp(const char *path, size_t *n) {
@@ -1189,7 +1194,10 @@ static void map_image(module_t *m, const char *dir) {
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
-        free(raw); install_key_page(m); undo_alias_cuts(m);
+        free(raw);
+        if (!m->nro && m->key_page_off > m->file_image_len)
+            dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
+        install_key_page(m); undo_alias_cuts(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
@@ -1211,6 +1219,7 @@ static void map_image(module_t *m, const char *dir) {
 
 static char g_module_dir[1024];   // the folder the modules were loaded from (dm_module_dir)
 const char *dm_module_dir(void) { return g_module_dir; }
+__attribute__((weak)) int dm_guest_file_map_bss(const char *name, void *base, size_t len) { (void)name; (void)base; (void)len; return 0; }
 
 void load_modules(const char *dir, const char **names, int n) {
     strlcpy(g_module_dir, dir, sizeof g_module_dir);

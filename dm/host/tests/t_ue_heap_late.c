@@ -27,11 +27,14 @@ int main(void) {
         assert(grown[3].num == 4);
         m_Free(NULL, grown);
     }
-    // A freed small block stays readable until LATE_N later frees have pushed it out (with DM_UE_HEAP_FAST, LATE_T later frees of the same thread)
+    // A freed small block stays readable until LATE_N later frees have pushed it out (with DM_UE_HEAP_FAST, its size class's ring depth of same-class frees on this thread)
     uint8_t *kept = m_Malloc(NULL, 200, 0);
+    size_t kn = sz(kept);
     memset(kept, 0xa5, 200);
     m_Free(NULL, kept);
-    for (int i = 0; i < (g_fast ? LATE_T : LATE_N) - 2; i++) m_Free(NULL, m_Malloc(NULL, 64, 0));
+    int n = g_fast ? (int)k_freed_ring[freed_class(kn)].mask : LATE_N - 2;
+    for (int i = 0; i < n; i++) m_Free(NULL, m_Malloc(NULL, g_fast ? 200 : 64, 0));
+    if (g_fast) for (int i = 0; i < 512; i++) m_Free(NULL, m_Malloc(NULL, 64, 0));   // other size classes do not push out kept's class
     for (int i = 0; i < 200; i++) assert(kept[i] == 0xa5);
     // A block that still holds the new size stays where it is; a large one goes to the zone at once
     uint8_t *same = m_Malloc(NULL, 100, 0);

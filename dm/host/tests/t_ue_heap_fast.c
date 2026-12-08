@@ -30,10 +30,12 @@ static void *worker(void *arg) {
             for (size_t i = 0; i < (len[k] < n ? len[k] : n) && i < 64; i++) if (q[i] != (uint8_t)k) atomic_store(&g_bad, 1);
             live[k] = q; len[k] = n; memset(q, k, n < 64 ? n : 64);
         } else {
-            // a freed small block keeps its contents through LATE_T - 1 more frees of this thread
+            // a freed small block keeps its contents through its size class's ring depth of frees on this thread
             if (len[k] >= 8 && sz(live[k]) <= LATE_MAX && rnd(&x) % 16 == 0) {   // held by its usable size, as release decides
-                uint8_t *kept = live[k]; memset(kept, 0xa5, 8); m_Free(NULL, kept);
-                for (int i = 0; i < LATE_T - 2; i++) m_Free(NULL, m_Malloc(NULL, 16 + rnd(&x) % 512, 0));
+                uint8_t *kept = live[k]; size_t kn = sz(kept); unsigned m = k_freed_ring[freed_class(kn)].mask;
+                if (m > 64) m = 64;
+                memset(kept, 0xa5, 8); m_Free(NULL, kept);
+                for (unsigned i = 0; i < m; i++) m_Free(NULL, m_Malloc(NULL, kn, 0));
                 int lost = 0; for (int i = 0; i < 8; i++) lost |= kept[i] != 0xa5;
                 if (lost) atomic_fetch_add(&g_lost, 1);
             } else m_Free(NULL, live[k]);

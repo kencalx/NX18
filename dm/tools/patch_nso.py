@@ -253,6 +253,11 @@ if NAME == 'main' and not fps_target_why:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
 if FPS_TARGET_PTR is not None: print(f'{NAME}: {fps_target_why} (fps_target.py)')
 elif fps_target_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_target_why[6:]}: the host cannot write it')
+FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
+    fps_target.fromsoft_flipper_table(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
+    if NAME == 'main' else (None, 0, ''))
+if FROMSOFT_FLIPPER_TABLE is not None: print(f'{NAME}: {fromsoft_flipper_why} (fps_target.py)')
+elif fromsoft_flipper_why.startswith('[RED] '): print(f'[RED] {NAME}: {fromsoft_flipper_why[6:]}: the host cannot write it')
 
 # ---- Unreal's fixed frame rate (main: dm/tools/ue_fixed_rate.py finds UEngine::FixedFrameRate and bUseFixedFrameRate by their reflection entries and GEngine where the engine is made, without a build ID) ----
 # The fixups table names GEngine's offset, the property's and the flag's (UE_FIXED_RATE_PTR, UE_FIXED_RATE_FIELD, UE_FIXED_RATE_FLAG); the host writes the profile's fps_target there while the flag is set (hle_fpslock.c)
@@ -289,16 +294,12 @@ if UB_CUT:
 elif ub_why.startswith('[RED] '): print(f'[RED] {NAME}: {ub_why[6:]}: its whole reservation stays')
 
 # ---- Snowdrop's three-pool page allocator (main: dm/tools/snowdrop_pools.py finds its constructor by its structure, without a build ID) ----
-# Its 12 GB of address ranges become the sizes the profile decides on (snowdrop_pools, measured against the game's regions)
+# Observation gates OBS_SNOWDROP_POOLS and OBS_SNOWDROP_PAGES go on its 12 GB load and large-page limit (below): the host keeps the native 12 GB on Mac (64 GB) and entitled iOS (16 GB),
+# and shrinks to the profile's snowdrop_pools (default 2048 512 1280 MB) only when the alias region cannot hold 12 GB (unentitled iOS, DM_ALIAS_SIZE, or DM_KEEP_ALIAS_CUTS=1)
 import snowdrop_pools
-sd_sites, sd_why = snowdrop_pools.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, '')
-if sd_sites is not None:
-    sd_sizes, sd_from = snowdrop_pools.profile_sizes()
-    for off, ob, nb, why in snowdrop_pools.cuts(IMG, sd_sites, sd_sizes):
-        cuts.append((off, ob, nb, why))
-        IMG[off:off + 4] = bytes.fromhex(nb)
-    print(f'{NAME}: {sd_why}: large {sd_sizes[0]} MB, 512 KB pages {sd_sizes[1]} MB, 64 KB pages {sd_sizes[2]} MB ({sd_from})')
-elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB reservation stays and fails on an iPhone')
+SD_SITES, sd_why = snowdrop_pools.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, '')
+if SD_SITES is not None: print(f'{NAME}: {sd_why}')
+elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB reservation stays and fails on an unentitled iPhone')
 
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
@@ -1423,7 +1424,7 @@ def tail_call_padded(insl, j):
     if j + 1 >= len(insl) or any(not (p.mnemonic == 'nop' or p.mnemonic == 'udf' and p.op_str == '#0') for p in insl[j + 1:]): return False
     if any(b.address != a.address + 4 for a, b in zip(insl, insl[1:])): return False
     for p in insl[:j]:
-        if p.mnemonic not in ('mov', 'ldr', 'ldrh', 'ldp', 'add', 'str', 'stp'): return False
+        if p.mnemonic not in ('mov', 'ldr', 'ldrb', 'ldrh', 'ldur', 'ldurb', 'ldurh', 'ldp', 'add', 'str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'stp'): return False
         if {p.reg_name(r) for r in p.regs_access()[1]} & {'sp', 'wsp', 'fp', 'lr', 'x29', 'w29', 'x30', 'w30'}: return False
     for p in reversed(insl[:j]):
         if not {'x18', 'w18'} & {p.reg_name(r) for r in p.regs_access()[1]}: continue
@@ -1798,7 +1799,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION = 21, 22, 23, 24, 25, 26   # dm/host/dm.h (27, OBS_FPS_CTL, is written by a game's patches.py)
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES = 21, 22, 23, 24, 25, 26, 31, 32   # dm/host/dm.h (27=OBS_FPS_CTL, 29/30=OBS_DRS_*)
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -1844,8 +1845,20 @@ if UE_REGION is not None:
     if UE_REGION_X1 is not None:   # the request's size set again after the store (TRIANGLE STRATEGY): mov x1, xS, so it takes what the gate gave S
         assert UE_REGION_X1 not in kinds and not any(lo <= UE_REGION_X1 < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'engine region size conflicts with a rewrite site {UE_REGION_X1:#x}'
         struct.pack_into('<I', IMG, UE_REGION_X1, 0xAA0003E1 | UE_REGION_REG << 16)
+# Snowdrop's three-pool allocator (above): two gates replace mov x0,#12 GB and mov w5,#0x10000 without replaying them; the host keeps 12 GB when alias_room() holds it, else writes the compact layout
+if SD_SITES is not None:
+    sd_param = SD_SITES['xs'] | SD_SITES['xb'] << 5 | (SD_SITES['field'] >> 3) << 10
+    for key, oid, why in (
+        ('total', OBS_SNOWDROP_POOLS | sd_param << 8, f'Snowdrop three-pool allocator: x{SD_SITES["xs"]}+{SD_SITES["field"]:#x}, end x{SD_SITES["xb"]}, size x0 (hle_svc.c)'),
+        ('pages', OBS_SNOWDROP_PAGES, 'Snowdrop three-pool allocator: large-allocator max 64 KB page count in w5 (hle_svc.c)'),
+    ):
+        off = SD_SITES[key]
+        assert off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Snowdrop pool gate conflicts with a rewrite site {off:#x}'
+        region_obs.append((off, oid, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
-    replay = emit_ue_malloc_publication if oid == OBS_UE_MALLOC and UE_PUBLISH else None
+    if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES): replay = lambda: None   # callbacks write x0/xB and w5 directly
+    else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
 
@@ -2379,6 +2392,7 @@ with open(P('fixups.tsv'), 'w') as f:
     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
+    if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')
     if UE_FIXED_PTR is not None: f.write(f'# UE_FIXED_RATE_PTR\t{UE_FIXED_PTR:#x}\n# UE_FIXED_RATE_FIELD\t{UE_FIXED_FIELD:#x}\n# UE_FIXED_RATE_FLAG\t{UE_FIXED_FLAG:#x}\n')   # Unreal's GEngine, UEngine::FixedFrameRate and bUseFixedFrameRate (ue_fixed_rate.py)
     if 'target' in UNITY_FPS: f.write(f"# UNITY_TARGET_FPS\t{UNITY_FPS['target']:#x}\n")   # Unity's Application.targetFrameRate (unity_fps.py)

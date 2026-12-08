@@ -26,6 +26,7 @@
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
+#define RES_MOUNT_NAME_EXISTS 0x7802u  // fs module 2, description 60: ResultMountNameAlreadyExists
 #define RES_TARGET_LOCKED  0xE02u      // fs module 2, description 7: ResultTargetLocked (another process has this save: save_store_acquire, save_sync.h)
 #define RES_RENAME_OTHER_FS 0x2F2402u  // fs module 2, description 6034: ResultRenameToOtherFileSystem
 enum { MODE_READ = 1, MODE_WRITE = 2, MODE_APPEND = 4 };
@@ -243,8 +244,17 @@ static void save_old_names(const char *from, const char *to);
 static Result mount_impl(const char *name, const char *dir, int ro, int txn, int live_ro) {
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nmnt; i++)
-        if (mnt_named(&g_mnt[i], name)) { pthread_mutex_unlock(&g_lock); return RES_OK; }
+    for (int i = 0; i < g_nmnt; i++) {
+        const mount_t *m = &g_mnt[i];
+        const char *backing = m->commit[0] ? m->commit : m->dir;
+        if (mnt_named(m, name)) {
+            // A second save caller does not own the first caller's mount.
+            // Returning success would let either caller unmount the active transaction.
+            Result r = RES_MOUNT_NAME_EXISTS;
+            if (!txn) r = !strcmp(backing, dir) && m->ro == ro && m->immutable == (ro && !txn && !live_ro) ? RES_OK : RES_PATH_EXISTS;
+            pthread_mutex_unlock(&g_lock); return r;
+        }
+    }
     if (g_nmnt >= MAX_MOUNT) die("mount table full");
     strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
     g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].immutable = ro && !txn && !live_ro; g_mnt[g_nmnt].aoc = 0; g_mnt[g_nmnt].released = 0; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0;

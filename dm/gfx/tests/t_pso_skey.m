@@ -13,6 +13,8 @@ static void fill(pso_key *k, unsigned seed) {
     memset(k, 0, sizeof *k);
     for (size_t i = 0; i < sizeof *k; i++) ((unsigned char *)k)[i] = (unsigned char)(seed + i * 13);
     k->vs = (void *)1; k->fs = (void *)2; k->fsfn = (void *)3;
+    k->atest = seed & 1; k->logic = (seed >> 1) & 1; k->border = seed & 1;
+    k->key_spare = 0; k->pool_mark_off = 0; k->pso_pad[0] = k->pso_pad[1] = 0;
 }
 
 int main(void) {
@@ -124,6 +126,16 @@ int main(void) {
         pso_skey_from(&k, ms, nil, 0, NULL, &stable); pso_skey_hex(&stable, hex);
         assert(pso_mesh_skey_parse(hex, &parsed) == 0 && !parsed.fs[0]);
         assert(pso_mesh_skey_parse(hex + 1, &parsed) < 0);
+        // pso_skey_parse rejects non-zero padding and out-of-range flags (upstream 6a3fe5bd1)
+        stable.k.pso_pad[0] = 1; pso_skey_hex(&stable, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        stable.k.pso_pad[0] = 0;
+        stable.k.key_spare = 1; pso_skey_hex(&stable, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        stable.k.key_spare = 0;
+        stable.k.atest = 2; pso_skey_hex(&stable, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        stable.k.atest = 0;
+        // pso_key_norm zeroes blend_st.pad even on enabled targets
+        pso_key kb = k; kb.blend[0].pad = 0x12345u; pso_key_norm(&kb, 0);
+        assert(kb.blend[0].pad == 0);
     }
     // pso_color_valid / pso_formats_valid: every colour format nvn_fmt_to_mtl gives, and no depth, stencil, compressed or unknown one (upstream 92dea66c4)
     {
@@ -137,6 +149,13 @@ int main(void) {
         assert(pso_formats_valid(cf, PSO_D32, 0));
         cf[3] = PSO_D32; assert(!pso_formats_valid(cf, 0, 0));
         cf[3] = 0; assert(!pso_formats_valid(cf, 260, 0));
+        // pso_color_int_kind / pso_fz_valid (upstream 1678ec7ad)
+        assert(pso_color_int_kind(13) == 1 && pso_color_int_kind(24) == 2 && pso_color_int_kind(53) == 1 && pso_color_int_kind(124) == 2 && pso_color_int_kind(70) == 0);
+        pso_skey sk; memset(&sk, 0, sizeof sk); sk.fz = 1; sk.fz_desc.kind = 1; sk.fz_desc.fbmask = 0x3;
+        sk.k.cfmt[0] = 70; sk.k.cfmt[1] = 115; assert(pso_fz_valid(&sk));
+        sk.k.cfmt[1] = 53; assert(!pso_fz_valid(&sk));
+        sk.fz_desc.fbmask = 0x1; assert(pso_fz_valid(&sk));
+        sk.fz_desc.kind = 0; sk.fz_desc.fbmask = 0x3; assert(pso_fz_valid(&sk));
     }
     puts("PSO_SKEY OK render and native mesh keys round-trip; malformed and incompatible rows rejected");
     return 0;

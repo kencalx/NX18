@@ -62,14 +62,32 @@ static void used(int64_t d) {
 // 256 MB steps and the out-of-memory reports stay; a thread's pending change shows within 1 MiB), and the freed-block ring per thread (LATE_T blocks, with their sizes, so the
 // block pushed out needs no size call), which a thread's exit gives back (ue_tls_exit). The SMT V read of a block just freed is the freeing thread's own (release), which other
 // threads' frees no longer push out
-enum { LATE_T = 64, USED_BATCH = 1 << 20 };
-typedef struct { int64_t d; unsigned i; struct { void *p; size_t n; } late[LATE_T]; } ue_tls_t;
+enum { FREED_CLASSES = 12, FREED_SLOTS = 1080, USED_BATCH = 1 << 20 };
+static const struct { uint16_t off, mask; } k_freed_ring[FREED_CLASSES] = {
+    {    0, 511 },   // <= 16 B   (8 KiB)
+    {  512, 255 },   // <= 32 B   (8 KiB)
+    {  768, 127 },   // <= 64 B   (8 KiB)
+    {  896,  63 },   // <= 128 B  (8 KiB)
+    {  960,  31 },   // <= 256 B  (8 KiB)
+    {  992,  15 },   // <= 512 B  (8 KiB)
+    { 1008,  15 },   // <= 1 KiB  (16 KiB)
+    { 1024,  15 },   // <= 2 KiB  (32 KiB)
+    { 1040,  15 },   // <= 4 KiB  (64 KiB)
+    { 1056,   7 },   // <= 8 KiB  (64 KiB)
+    { 1064,   7 },   // <= 16 KiB (128 KiB)
+    { 1072,   7 },   // <= 32 KiB (256 KiB)
+};
+typedef struct { int64_t d; uint32_t next[FREED_CLASSES]; struct { void *p; size_t n; } late[FREED_SLOTS]; } ue_tls_t;
+static unsigned freed_class(size_t n) {
+    if (n <= 16) return 0;
+    return (unsigned)(sizeof(unsigned) * 8 - 4 - (size_t)__builtin_clz((unsigned)(n - 1)));
+}
 DM_LINE(int, g_fast);   // set by zone_ready before guest code runs
 #define g_fast (g_fast_line_.g_fast)
 static pthread_key_t g_ue_key;
 static size_t sz(const void *p) { return g_fast ? g_zone->size(g_zone, p) : malloc_size(p); }
 static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and the pending count to the shared one
-    for (int i = 0; i < LATE_T; i++) if (s->late[i].p) { s->d -= (int64_t)s->late[i].n; malloc_zone_free(g_zone, s->late[i].p); s->late[i].p = NULL; }
+    for (int i = 0; i < FREED_SLOTS; i++) if (s->late[i].p) { s->d -= (int64_t)s->late[i].n; malloc_zone_free(g_zone, s->late[i].p); s->late[i].p = NULL; }
     if (s->d) { used(s->d); s->d = 0; }
 }
 static void ue_tls_exit(void *p) { ue_tls_give_back(p); free(p); }
@@ -122,7 +140,9 @@ static _Atomic unsigned g_late_i;
 static void release_n(void *p, size_t n) {   // n: p's size (sz)
     if (g_fast) {
         if (n <= LATE_MAX) {
-            ue_tls_t *s = ue_tls(); unsigned i = s->i++ % LATE_T;
+            ue_tls_t *s = ue_tls();
+            unsigned c = freed_class(n);
+            unsigned i = k_freed_ring[c].off + (s->next[c]++ & k_freed_ring[c].mask);
             void *q = s->late[i].p; size_t qn = s->late[i].n;
             s->late[i].p = p; s->late[i].n = n;
             if (!q) return;
