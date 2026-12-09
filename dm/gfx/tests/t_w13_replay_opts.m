@@ -207,7 +207,7 @@ int main(void) { @autoreleasepool {
         }
     }
 
-    // 7. W13b-4a: same-frame cross-submission argument-block template patching (PK_XSUB / ab_tpl)
+    // 7. W13b-4a & W14: cross-submission argument-block template patching (PK_XSUB / ab_tpl, 1.0 s g_tu_now window)
     {
         mtl_sub_begin(); state_reset();
         NvShader *fs = [NvShader new];
@@ -216,10 +216,9 @@ int main(void) { @autoreleasepool {
         fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
         fs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SUPPORT, .reg = 0, .aid = 1};
         S.ubo[1][0] = (p_bind_buf){.stage = 1, .index = 0, .addr = A + 0x2000, .size = 0x100};
-        // Simulate clean encode in submission 1 on current frame
+        // Simulate clean encode in submission 1
         sh_lists(fs);
         args_pkind(fs);
-        uint64_t f0 = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
         uint64_t tpl_data[4] = {0x1111, support_gpu(), 0, 0};
         fs->ab_buf = zero_bank();
         fs->ab_tpl = malloc(32); fs->ab_tpl_len = 32; memcpy(fs->ab_tpl, tpl_data, 32);
@@ -227,20 +226,22 @@ int main(void) { @autoreleasepool {
         fs->ab_hgen = g_args_hgen[1]; fs->ab_pkh = g_args_hgen[1]; fs->ab_gen = g_args_gen[1];
         fs->ab_ugen = g_args_ugen[1]; fs->ab_ub_seq = g_args_ugen[1]; fs->ab_ub_pgen = ub_pgen_now();
         fs->ab_tgen = g_args_tex_gen; fs->ab_rck = g_args_seq;
-        fs->ab_frame = f0; fs->ab_alt = g_alt_gen; fs->ab_vg = nvn_sparse_gen();
-        fs->ab_wr = g_wr_epoch; fs->ab_sbw = g_sbw_gen; fs->ab_npend = g_npend;
-        // Advance submission serial (same frame): args_partial_ex must return PK_XSUB | PK_X | PK_UBO (never PK_SAME)
-        g_sub_serial++; g_pass.serial++;
+        fs->ab_tu = g_tu_now; fs->ab_alt = g_alt_gen; fs->ab_vg = nvn_sparse_gen();
+        // Advance submission serial, frame, and buffer write epochs (ab_xok == 1 has no copies / uniform handles): PK_XSUB must still fire within 1.0 s
+        g_sub_serial++; g_pass.serial++; g_wr_epoch++; g_sbw_gen++; g_npend++;
+        atomic_fetch_add(&g_cur_frame, 1);
+        g_tu_now += 5;
         uint64_t tm = 0, sm = 0; uint32_t im = 0;
         int pk1 = args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im);
-        CHECK("same-frame cross-sub returns PK_XSUB + PK_UBO (not 0, not PK_SAME)", (pk1 & (PK_XSUB | PK_X | PK_UBO)) == (PK_XSUB | PK_X | PK_UBO) && !(pk1 & PK_SAME));
+        CHECK("cross-sub within 1.0s with wr/sbw/npend moves still returns PK_XSUB + PK_UBO", (pk1 & (PK_XSUB | PK_X | PK_UBO)) == (PK_XSUB | PK_X | PK_UBO) && !(pk1 & PK_SAME));
         // If g_alt_gen moves across submissions: must safely fall back to 0 (full encode)
         g_alt_gen++;
         CHECK("g_alt_gen move invalidates cross-sub template", args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im) == 0);
         fs->ab_alt = g_alt_gen;
-        // Next frame: must safely fall back to 0 so active shaders refresh treg.used once per frame
-        atomic_fetch_add(&g_cur_frame, 1);
-        CHECK("next frame invalidates cross-sub template to refresh texture used stamps", args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im) == 0);
+        // Past 1.0 s (10 ds): must safely fall back to 0 so active shaders refresh treg.used well before 3 s idle eviction
+        g_tu_now = fs->ab_tu + 10;
+        CHECK("1.0s g_tu_now age invalidates cross-sub template to refresh texture used stamps", args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im) == 0);
+        g_npend--;
         mtl_wait(mtl_sub_commit(), 5000000000ull);
     }
 

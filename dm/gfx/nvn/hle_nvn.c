@@ -2842,7 +2842,7 @@ void dm_thread_promote_display_qos(void);
 void dm_thread_promote_display_qos_below(int max_prio);
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
-    dm_thread_promote_display_qos_below(45);
+    dm_thread_promote_display_qos_below(44);
     ((queue_t *)q)->submits++;
     nvn_queue_submit((queue_t *)q,n,(const uint64_t *)h);
 }

@@ -12931,7 +12931,7 @@ static void shmap_read(void) {
     uint64_t fbd_agen, fbd_fgen, fbd_dser, fbd_vg;   // DM_NVN_FB_SCAN_CACHE: fb_depth_rule found no binding naming depth target fbd_dser at these binding, registration and sparse generations
     uint64_t fbc_agen, fbc_fgen, fbc_vg, fbc_dser, fbc_cser[8]; int fbc_n; uint8_t fbc_ok;   // per-shader colour scan cache (fb_prepare): avoids single-slot thrashing across shader switches
     uint64_t ab_ub_pgen; uint8_t ab_ub_snap, ab_tpl_ok;   // pool/sparse generation and snapshot flag at last encode/CBUF patch; ab_tpl_ok: ab_tpl holds a clean same-frame cross-submission template
-    uint64_t *ab_tpl; size_t ab_tpl_len; uint64_t ab_frame, ab_alt, ab_vg;   // heap-owned CPU template of last clean argument block for same-frame cross-submission partial patching (PK_XSUB)
+    uint64_t *ab_tpl; size_t ab_tpl_len; uint64_t ab_alt, ab_vg; uint32_t ab_tu;   // heap-owned CPU template of last clean argument block for cross-submission partial patching (PK_XSUB; refreshed every 1.0 s of g_tu_now)
     uint64_t cbs_seen; uint32_t cbs_runs;   // the command buffer that listed this shader last, and how many have (cbs_note)
     uint8_t ab_cbuf_only;   // 0 not decided, 1: its only bindings read through a uniform buffer are plain CBUF slots (args_cbuf_only), so a block can be patched when only those changed; 2 not
     // The argument buffer encoded last time, borrowed from its arena: valid only while ab_pass is the current pass (upstream NXNative 3fe574dfe). Kept strongly it pinned the
@@ -22342,8 +22342,15 @@ static inline void args_sync_dirty(void) {
             g_args_dirty_seen = dirty; g_args_ser_seen = ser; g_args_tex_gen = ++g_args_seq; g_args_tex_why = w;
             return;
         }
-        if (g_args_regchk > 0 && dirty == g_args_dirty_seen && ser == g_args_ser_seen) {
-            if (args_reg_notes(g_args_reg_seen, reg)) { g_args_reg_seen = reg; g_stat_rck[0]++; if (__builtin_expect(g_ast_on, 0)) ast_sync_why(1, 0, 0); return; }
+        if (g_args_regchk > 0) {
+            if (args_reg_notes(g_args_reg_seen, reg)) {
+                g_args_reg_seen = reg; g_stat_rck[0]++;
+                if (dirty != g_args_dirty_seen || ser != g_args_ser_seen) {
+                    uint8_t w = __builtin_expect(g_ast_on, 0) ? ast_sync_why(1, dirty != g_args_dirty_seen, ser != g_args_ser_seen) : dirty != g_args_dirty_seen ? AW_GWRITE : AW_SER;
+                    g_args_dirty_seen = dirty; g_args_ser_seen = ser; g_args_tex_gen = ++g_args_seq; g_args_tex_why = w;
+                } else if (__builtin_expect(g_ast_on, 0)) ast_sync_why(1, 0, 0);
+                return;
+            }
             g_stat_rck[1]++;
         }
         uint8_t w = __builtin_expect(g_ast_on, 0) ? ast_sync_why(reg != g_args_reg_seen, dirty != g_args_dirty_seen, ser != g_args_ser_seen) : reg != g_args_reg_seen ? AW_REG_TEX : dirty != g_args_dirty_seen ? AW_GWRITE : AW_SER;
@@ -23367,11 +23374,11 @@ static int args_partial_ex(NvShader *sh, int st, int xpass, int pool, uint64_t *
         x = PK_X;
         if (!xpass || !sh->ab_xok) return 0;
         if (sh->ab_sub != g_sub_serial) {
-            // Same-frame cross-submission template patch: copy heap-owned sh->ab_tpl into a fresh arena slice and re-encode every arena-backed / per-submission binding.
+            // Cross-submission template patch (ab_xok == 1: no copies and no uniform-memory handle reads, so g_wr_epoch/g_sbw_gen/g_npend do not invalidate it):
+            // copy heap-owned sh->ab_tpl into a fresh arena slice and re-encode every arena-backed / per-submission binding. Refresh via full encode every 1.0 s (10 ds) of g_tu_now so treg[].used stays fresh (3x faster than 3 s idle wait).
             if (sh->ab_xok != 1 || !sh->ab_tpl_ok || !sh->ab_tpl || sh->ab_tpl_len != sh->arg_len || g_bl_on
-                || sh->ab_frame != atomic_load_explicit(&g_cur_frame, memory_order_relaxed)
-                || sh->ab_alt != g_alt_gen || sh->ab_vg != nvn_sparse_gen() || sh->ab_ub_pgen != ub_pgen_now()
-                || sh->ab_wr != g_wr_epoch || sh->ab_sbw != g_sbw_gen || sh->ab_npend != g_npend || g_pend_over) return 0;
+                || (uint32_t)(g_tu_now - sh->ab_tu) >= 10u
+                || sh->ab_alt != g_alt_gen || sh->ab_vg != nvn_sparse_gen() || sh->ab_ub_pgen != ub_pgen_now()) return 0;
             xsub = PK_XSUB;
         }
         if (st == 1 && sh->rf.drv_read[0] && sh->ab_samples != g_pass.samples) return 0;
@@ -23667,12 +23674,13 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
     if (!sh->arg_len) return 1;   // no bindings (shader_load sets it with them)
     if (sh->rf.ngptr) gmem_discover(sh, nvn_stage);   // before a reused block too (upstream f15d65850)
     args_sync_dirty(); const uint64_t rck0 = g_args_seq;   // a block written now holds IDs as current as the last registration sync (ab_rck)
+    const int fb_sub = nvn_stage == 1 && g_fb_n > 0;   // same-pass feedback snapshot active for this draw: always encode in full and never reuse/cache the substituted block
     int tex_stale = !(args_pkind(sh) & PKF_NOTEX) && sh->ab_tgen != g_args_tex_gen;
-    int xpass = args_xpass_on(), same = !tex_stale && sh->ab_gen == g_args_gen[nvn_stage] && sh->ab_pass == g_pass.serial;
-    int cross = !tex_stale && !same && xpass && args_xpass_ok(sh, nvn_stage);   // good beyond its pass or program (DM_NVN_ARGS_XPASS)
+    int xpass = args_xpass_on(), same = !fb_sub && !tex_stale && sh->ab_gen == g_args_gen[nvn_stage] && sh->ab_pass == g_pass.serial;
+    int cross = !fb_sub && !tex_stale && !same && xpass && args_xpass_ok(sh, nvn_stage);   // good beyond its pass or program (DM_NVN_ARGS_XPASS)
     // DM_NVN_ARGS_REGCHK: a block from before the last registration sync is taken only with none of its IDs registered since (args_rck: else in full), and a pool shader's with its tables taken again (args_partial)
     int rck_pool = 0; g_rck_fail = 0;
-    if (__builtin_expect(g_args_rck > sh->ab_rck, 0) && sh->ab_buf && !tex_stale && (same || cross || g_args_partial > 0)) { rck_pool = sh->rf.pool != 0; if (!args_rck(sh, nvn_stage)) same = cross = 0; }
+    if (__builtin_expect(g_args_rck > sh->ab_rck, 0) && sh->ab_buf && !fb_sub && !tex_stale && (same || cross || g_args_partial > 0)) { rck_pool = sh->rf.pool != 0; if (!args_rck(sh, nvn_stage)) same = cross = 0; }
     int reusable = !passdump() && (same || cross) && sh->ab_buf && nvn_stage != 5 && !(sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst) && !((sh->rf.pool || sh->rf.htab) && (sh->ab_pgen != g_psnap_gen || rck_pool));
     // A block reused across passes is current as a new one would be: the pass rule takes it from here, and the stage counts as written (ubd_dirty's args_changed: an update over its
     // uniform slots must move g_args_ugen, or the pass rule would keep it)
@@ -23723,7 +23731,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
     // DM_NVN_ARGS_PARTIAL: only some kinds changed since this shader's block (args_partial): the block is copied and the loop below writes only their entries (pk_take), with what a full
     // encode does for them (use stamps, fix-ups, storage write notes); the entries it keeps hold for the block as a reuse's do. pk 0: a full encode; PK_SAME: all changes filtered out -> reuse
     uint64_t pk_tm = 0, pk_sm = 0; uint32_t pk_im = 0;
-    const int pk = g_args_partial > 0 && !g_rck_fail && !tex_stale ? args_partial_ex(sh, nvn_stage, xpass, rck_pool, &pk_tm, &pk_sm, &pk_im) : 0;
+    const int pk = g_args_partial > 0 && !fb_sub && !g_rck_fail && !tex_stale ? args_partial_ex(sh, nvn_stage, xpass, rck_pool, &pk_tm, &pk_sm, &pk_im) : 0;
     if (pk & PK_SAME) {
         bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
         sh->ab_pass = g_pass.serial; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_ub_seq = g_args_ugen[nvn_stage]; sh->ab_pkh = g_args_hgen[nvn_stage];
@@ -24004,17 +24012,17 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             else { sh->ab_hgen = g_args_hgen[nvn_stage]; sh->ab_samples = g_pass.samples; if (g_ab_snap && sh->ab_xok == 1) { sh->ab_xok = 2; args_xpass_stamp(sh); } } }
         if (sh->ab_tpl_ok) {
             if (sh->ab_xok != 1 || g_ab_snap || g_ab_edge || g_ab_nox || bmask || sh->ab_tpl_len != arg_len) sh->ab_tpl_ok = 0;
-            else { memcpy(sh->ab_tpl, slots, arg_len); sh->ab_alt = g_alt_gen; sh->ab_vg = nvn_sparse_gen(); sh->ab_wr = g_wr_epoch; sh->ab_sbw = g_sbw_gen; sh->ab_npend = g_npend; }
+            else { memcpy(sh->ab_tpl, slots, arg_len); sh->ab_alt = g_alt_gen; sh->ab_vg = nvn_sparse_gen(); }
         }
         if (__builtin_expect(g_ast_on, 0)) ast_partial(sh, nvn_stage, pk, pk_n);
         g_pk_last = pk; g_stat_args_partial++; g_stat_args_patch++; g_stat_args_xpass += (pk & PK_X) != 0;
         return 1;
     }
-    sh->ab_buf = ab; sh->ab_cpu = (uint8_t *)slots; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_ub_seq = g_args_ugen[nvn_stage]; sh->ab_ub_pgen = ub_pgen_now(); sh->ab_ub_snap = (uint8_t)g_ab_snap; g_args_wrote[nvn_stage] = g_args_seq;
-    sh->ab_pkh = g_args_hgen[nvn_stage]; sh->ab_rck = rck0; sh->ab_tgen = g_args_tex_gen;
+    sh->ab_buf = ab; sh->ab_cpu = (uint8_t *)slots; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen; sh->ab_gen = (g_ab_nox || fb_sub) ? 0 : g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_ub_seq = g_args_ugen[nvn_stage]; sh->ab_ub_pgen = ub_pgen_now(); sh->ab_ub_snap = (uint8_t)g_ab_snap; g_args_wrote[nvn_stage] = g_args_seq;
+    sh->ab_pkh = (g_ab_nox || fb_sub) ? 0 : g_args_hgen[nvn_stage]; sh->ab_rck = rck0; sh->ab_tgen = g_args_tex_gen;
     // For the cross-pass rule (args_xpass_ok): only a block written for the pass's own encoder (the host's capture and emulation encoders move the hard generation around theirs anyway)
     sh->ab_xok = 0; sh->ab_tpl_ok = 0;
-    if (xpass && (id)en == (id)g_enc && !g_ab_nox && !g_res_check_on) { int xk = args_xkind(sh, nvn_stage);
+    if (xpass && (id)en == (id)g_enc && !g_ab_nox && !fb_sub && !g_res_check_on) { int xk = args_xkind(sh, nvn_stage);
         if (xk != 2) {
             sh->ab_xok = g_ab_snap || xk == 3 ? 2 : 1; sh->ab_sub = g_sub_serial; sh->ab_hgen = g_args_hgen[nvn_stage]; sh->ab_samples = g_pass.samples;
             if (sh->ab_xok == 2) args_xpass_stamp(sh);
@@ -24022,8 +24030,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
                 if (!sh->ab_tpl || sh->ab_tpl_len != arg_len) { free(sh->ab_tpl); sh->ab_tpl = malloc(arg_len); sh->ab_tpl_len = sh->ab_tpl ? arg_len : 0; }
                 if (sh->ab_tpl) {
                     memcpy(sh->ab_tpl, slots, arg_len); sh->ab_tpl_ok = 1;
-                    sh->ab_frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
-                    sh->ab_alt = g_alt_gen; sh->ab_vg = nvn_sparse_gen(); sh->ab_wr = g_wr_epoch; sh->ab_sbw = g_sbw_gen; sh->ab_npend = g_npend;
+                    sh->ab_tu = g_tu_now; sh->ab_alt = g_alt_gen; sh->ab_vg = nvn_sparse_gen();
                 }
             }
         } }
@@ -25783,8 +25790,7 @@ static void fbsc_put(NvShader *fs, uint64_t fgen, uint64_t vg) {
     for (int k = 0; k < R.rt.n && k < 8; k++) fs->fbc_cser[k] = fbsc_ser(R.rt.color[k]);
 }
 static void fb_prepare(NvProg *pr) {
-    g_draw_seq++; g_fb_n = 0;
-    if (g_fb_rebind) { args_dirty_w(1, AW_FB); g_fb_rebind = 0; }   // the previous draw had a substituted fragment binding: re-encode stage 1 with the original bindings this time
+    g_draw_seq++; g_fb_n = 0; g_fb_rebind = 0;   // same-pass feedback substitution is isolated to the substituted shader in encode_args_ (fb_sub / g_ab_nox) without raising g_args_pk[1].floor for unrelated shaders
     if (!pr || (!R.rt.n && !R.rt.depth) || !fb_mode()) return;
     __unsafe_unretained NvShader *fs = pr->sh[1];   // the program holds it
     fb_pass_sync();
@@ -25936,7 +25942,7 @@ static void fb_prepare(NvProg *pr) {
         } }
     if (g_fb_scan_cache > 0 && !fbc_hit) { if (fbc_keep && g_fb_n == 0) fbsc_put(fs, fgen, vg); else fs->fbc_ok = 0; }
     g_fb_wmask |= wm; g_fb_dwrote |= dsw;
-    if (g_fb_n) { g_fb_seq = g_draw_seq; args_dirty_w(1, AW_FB); g_fb_rebind = 1; }
+    if (g_fb_n) { g_fb_seq = g_draw_seq; g_fb_rebind = 1; }
     if (ntile) { g_fb_tseq = g_draw_seq; g_fb_tile_draws++;
         if (g_fb_tile_draws == 1 || g_fb_tile_draws == 1000 || g_fb_tile_draws % 100000 == 0)
             MLOG("same-pass feedback sampling: draw #%llu reads its attachments from the tile, %llu snapshots so far (frame %llu, shader %s, attachments %#x)", (unsigned long long)g_fb_tile_draws, (unsigned long long)g_fb_count,
@@ -31556,9 +31562,9 @@ static int up_mfx_encode(NvShader *cs) {
     });
     atomic_store_explicit(&g_last_end_relaxed, 0, memory_order_relaxed);   // the next pass waits for the scaler whole (enc_r_begin_pass)
     if (!sout && !copy_t2t_draw(drawn, out, 0, 0, 0, 0, &at0o, &orr, 0, 0)) {
-        args_dirty_all_w(AW_HOST_DRAW); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
+        args_dirty_w(5, AW_HOST_DRAW); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
     }
-    args_dirty_all_w(AW_HOST_DRAW);
+    args_dirty_w(5, AW_HOST_DRAW);
     g_up_mfx_straight[0] += sin; g_up_mfx_straight[1] += sout;
     g_up_mfx_n++; atomic_store_explicit(&g_up_mfx_drawn, 1, memory_order_relaxed);
     if (g_up_mfx_n == 1) MLOG("upscaler: first dispatch of %s drawn by MetalFX, %dx%d at %d,%d of %lux%lu (format %lu, %s) → %dx%d at %d,%d of %lux%lu (format %lu, %s)%s", cs->key, ir.width, ir.height, ir.xoffset, ir.yoffset,
