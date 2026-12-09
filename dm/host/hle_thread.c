@@ -107,6 +107,7 @@ typedef struct thr {
     int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
     mach_port_t mport;         // Host thread port (to get CPU time)
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
+    _Atomic int display_qos;   // Set once by dm_thread_promote_display_qos: never demote below USER_INTERACTIVE under DM_QOS_MAP
     uint32_t qos;
     // Same-core handoffs (dm_yield_to_core_peers): hand_gen counts this thread's ends of its part in handoffs (it blocked, exited or was paused), which a waiter spinning on it reads
     // without G; isolated on its own 128-byte line so writes to adjacent fields (nheld, leave_ns, hwait) do not spuriously clear a waiter's WFET exclusive monitor.
@@ -641,12 +642,27 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // audio renderer's real-time thread and the game's audio thread wait on, the vsync event the game paces frames on. DM_HELPER_QOS=0 leaves them the default class (set only
 // under DM_QOS_MAP), as before. Read with DM_QOS_MAP; on until then
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
+static int qos_edges_parse(const char *d, int *e1, int *e2) {
+    if (!d || !*d) return 0;
+    char *p = NULL, *q = NULL;
+    long a = strtol(d, &p, 10);
+    if (p == d || *p != ',') return -1;
+    long b = strtol(p + 1, &q, 10);
+    if (q == p + 1) return -1;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q != '\0' || a < 0 || b > 63 || a > b) return -1;
+    *e1 = (int)a; *e2 = (int)b; return 1;
+}
 static void qos_map_init(void) {
     const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"); g_qos_map = e && atoi(e);
     g_helper_qos = !(h && !strcmp(h, "0"));
     if (!g_helper_qos) LOG("DM_HELPER_QOS=0: host helper threads keep the default class%s", g_qos_map ? " (DM_QOS_MAP sets theirs)" : "");
-    if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
-    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
+    if (d && *d) {
+        int a = g_qos_e1, b = g_qos_e2;
+        if (qos_edges_parse(d, &a, &b) > 0) { g_qos_e1 = a; g_qos_e2 = b; }
+        else LOG("[RED] DM_QOS_EDGES=%s: expected e1,e2 with 0 <= e1 <= e2 <= 63; using %d,%d", d, g_qos_e1, g_qos_e2);
+    }
+    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
 static qos_class_t prio_qos(int prio) {
@@ -654,13 +670,29 @@ static qos_class_t prio_qos(int prio) {
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
 static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio and qos are shared with scheduler readers)
-    qos_class_t q = prio_qos(t->prio);
+    qos_class_t q = atomic_load_explicit(&t->display_qos, memory_order_relaxed) ? QOS_CLASS_USER_INTERACTIVE : prio_qos(t->prio);
     if ((uint32_t)q != t->qos && !pthread_set_qos_class_self_np(q, 0)) t->qos = (uint32_t)q;
+}
+static const char *thr_name(thr_t *t, char *buf, size_t n);
+// Promote a guest thread on the display path (nvnWindowAcquireTexture / nvnQueuePresentTexture) to USER_INTERACTIVE under DM_QOS_MAP
+// so a presentation thread above g_qos_e1 (e.g. Ocarina of Time 'Presentation Thread' at priority 45) never drops to lower QoS.
+void dm_thread_promote_display_qos(void) {
+    if (!g_qos_map) return;
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (!me || atomic_load_explicit(&me->display_qos, memory_order_relaxed)) return;
+    if (atomic_exchange_explicit(&me->display_qos, 1, memory_order_relaxed)) return;
+    char nb[48]; const char *nm = "?";
+    g_lock();
+    uint32_t old = me->qos;
+    qos_apply(me);
+    uint32_t cur_q = me->qos; int prio = me->prio; uint32_t h = me->handle;
+    if (cur_q != old) nm = thr_name(me, nb, sizeof nb);
+    g_unlock();
+    if (cur_q != old) LOG("DM_QOS_MAP: %#x '%s' (priority %d) QoS %#x -> %#x (display path)", h, nm, prio, old, cur_q);
 }
 // A host helper thread (audio notify / silent sink, vsync, movie decode) sets the class it names, on its own thread: it would otherwise run at the default class whoever created it
 // (g_helper_qos above). DM_HELPER_QOS=0: only under DM_QOS_MAP, as before
 void dm_host_helper_qos(qos_class_t q) { if (g_qos_map || g_helper_qos) pthread_set_qos_class_self_np(q, 0); }
-static const char *thr_name(thr_t *t, char *buf, size_t n);
 static void thread_exit(thr_t *t);
 static void *thread_main(void *p) {
     thr_t *t = p;
@@ -949,6 +981,22 @@ uint32_t dm_guest_work_qos(unsigned *count) {
     g_unlock();
     if (count) *count = n;
     return qos;
+}
+void dm_guest_work_qos_counts(unsigned *ui, unsigned *in, unsigned *ut, unsigned *other) {
+    unsigned c_ui = 0, c_in = 0, c_ut = 0, c_oth = 0;
+    g_lock();
+    for (thr_t *t = g_all; t; t = t->all) {
+        if (t->handle == 0x1001) continue;
+        if (t->qos == (uint32_t)QOS_CLASS_USER_INTERACTIVE) c_ui++;
+        else if (t->qos == (uint32_t)QOS_CLASS_USER_INITIATED) c_in++;
+        else if (t->qos == (uint32_t)QOS_CLASS_UTILITY) c_ut++;
+        else c_oth++;
+    }
+    g_unlock();
+    if (ui) *ui = c_ui;
+    if (in) *in = c_in;
+    if (ut) *ut = c_ut;
+    if (other) *other = c_oth;
 }
 
 // ---------- Synchronization objects ----------
@@ -1565,7 +1613,38 @@ static void alloc_retry_note(const uint64_t *regs, int64_t ns) {
 }
 static volatile void *syncpoll_take(thr_t *me, uint64_t *v, uint64_t *goal, uint64_t now);   // DM_NVN_SYNCPOLL_WAKE (below): a yield right after a zero-timeout nvnSyncWait
 static int syncpoll_yield(thr_t *me, uint64_t len, int park, volatile void *w, uint64_t v, uint64_t goal);
-static void thr_yield(thr_t *me, const uint64_t *regs) {
+// Bounded WFET pause for short SleepThread(1..20.1 us) calls in active tight runs on FEAT_WFxT CPUs (Apple M4/A18+).
+// Avoids turning explicit micro-sleeps into 200x faster userspace spin loops before DM_YIELD_PARK starts, while waking
+// immediately (~42 ns) on any park_progress() write to g_pk_word. DM_YIELD_WFET=0 disables for A/B.
+enum { SHORT_WFET_MIN_NS = 1000, SHORT_WFET_CAP_NS = 2000 };
+static _Atomic int g_yield_wfet = -1;
+static _Atomic uint64_t g_short_wfet_n;
+static int yield_wfet_on(void) {
+    int v = atomic_load_explicit(&g_yield_wfet, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_YIELD_WFET");
+    v = !(e && *e && (!strcmp(e, "0") || !strcmp(e, "off")));
+    int was = -1;
+    if (atomic_compare_exchange_strong(&g_yield_wfet, &was, v) && !v)
+        LOG("DM_YIELD_WFET=0: short SleepThread (<=20.1 us) tight runs return immediately without WFET");
+    return atomic_load_explicit(&g_yield_wfet, memory_order_relaxed);
+}
+static inline void short_sleep_wfet(thr_t *me, int64_t short_ns) {
+    if (short_ns < SHORT_WFET_MIN_NS || !me || me->ys_n < 2 || !yield_wfet_on()) return;
+#if defined(__aarch64__)
+    if (!dm_spin_wfet()) return;
+    uint64_t wait_ns = (uint64_t)short_ns < SHORT_WFET_CAP_NS ? (uint64_t)short_ns : SHORT_WFET_CAP_NS;
+    uint64_t ticks = dm_cnt_ticks(wait_ns);
+    if (!ticks) return;
+    uint32_t snap = atomic_load_explicit(&g_pk_word, memory_order_acquire);
+    uint64_t dl = dm_cntvctss() + ticks;
+    (void)dm_wfe_once32(&g_pk_word, snap, dl);
+    atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
+#else
+    (void)short_ns;
+#endif
+}
+static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     if (!me) { sched_yield(); return; }
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
     uint64_t spv = 0, spg = 0; volatile void *spw = me->ep_word && me->ep_kind == 1 ? syncpoll_take(me, &spv, &spg, y0) : NULL;   // the GPU sync it just polled: a back-off or park waits for its fence
@@ -1606,7 +1685,7 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
     }
     if (clock) { THR_STAT_ADD(me->nclkyield, 1); clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
     else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, or a park or storm's sleep
-    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); }
+    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) short_sleep_wfet(me, short_ns); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(&g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
     me->poll_ret = me->ys_ret = now_ns();
@@ -1615,6 +1694,7 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
     if (clock && sig == me->cw_sig) me->cw_last = me->poll_ret;
     if (me->handle == 0x1001) { main_yield_add(&g_main_yield.ns, me->poll_ret - y0); main_yield_add(&g_main_yield.n, 1); }
 }
+static void thr_yield(thr_t *me, const uint64_t *regs) { thr_yield_ns(me, regs, 0); }
 // Clock waits: a run of yields whose passes read the system clock waits for a time, not for another thread's handoff, so it has no 2 ms start of plain yields (yield_backoff_ns).
 // Three Houses' frame limiter (main+0x5be430: yield, read the tick, until 60/fps ticks of 1/59.94 s have passed since the last frame end) made about 9,700 plain yields a frame on a
 // performance core with the start. Backing off from the first yield alone took its CPU energy on the Mac from 0.3-0.8 to 0.2-0.35 W, but its frames still took 16.8 ms instead of 16.68
@@ -2300,7 +2380,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         // Yield (0 / -1 / -2), and sleeps of up to 20.1 µs, which sleep_precise would return from at once: Super Mario Galaxy's Hagi polls with SleepThread(100 ns) (main+0x517c),
         // which kept a core at 100% (1.4 billion calls in 200 s); as yields they get the back-off below.
         // Count and time of the main thread's yields are recorded: a render task graph's "wait for everything to finish" is often pure polling + yield; measure how much of a frame it takes
-        else { if (me && ns > 0) THR_STAT_ADD(me->nshort, 1); thr_yield(me, regs); }   // the short sleeps counted apart from the 0 / -1 / -2 yields (dm_yield_top)
+        else { if (me && ns > 0) THR_STAT_ADD(me->nshort, 1); thr_yield_ns(me, regs, ns > 0 ? ns : 0); }   // the short sleeps counted apart from the 0 / -1 / -2 yields (dm_yield_top)
         return 1;
     }
     case 0x0C: { g_lock(); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);

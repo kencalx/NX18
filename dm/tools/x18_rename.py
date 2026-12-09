@@ -109,7 +109,19 @@ def LDUR(t, n, off): return 0xF8400000 | ((off & 0x1FF) << 12) | (n << 5) | t
 def STP_PRE(t, t2, n, off): return 0xA9800000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
 def LDP_POST(t, t2, n, off): return 0xA8C00000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
 def MRS_TPIDRRO(t): return 0xD53BD060 | t
+MRS_TPIDR_MASK = 0xFFFFFFE0
+MRS_TPIDR_EL0 = 0xD53BD040     # mrs xt, tpidr_el0   (DDI 0487M.d D24.2.203: op0=3 op1=3 CRn=13 CRm=0 op2=2)
+MRS_TPIDRRO_EL0 = 0xD53BD060   # mrs xt, tpidrro_el0 (DDI 0487M.d D24.2.207: op0=3 op1=3 CRn=13 CRm=0 op2=3)
 RET = 0xD65F03C0
+NOP = 0xD503201F
+
+
+def tpidr_read(w):
+    """('tpidr_r' or 'tpidrro_r', Rt) when w is mrs xRt, tpidr_el0 / tpidrro_el0, else (None, None)"""
+    op = w & MRS_TPIDR_MASK
+    if op == MRS_TPIDR_EL0: return 'tpidr_r', w & 31
+    if op == MRS_TPIDRRO_EL0: return 'tpidrro_r', w & 31
+    return None, None
 
 
 def signed(v, bits): return v - (1 << bits) if v & (1 << (bits - 1)) else v
@@ -392,9 +404,9 @@ def sp_effect(ins):
         if a and not re.search(r'\bsp\b', s.replace(a.group(0), '')):
             return 0, (_imm(a.group(1)) if a.group(1) else 0, size), None
         raise Refuse(f'sp at {ins.address:#x} ({m} {s})')
-    a = re.fullmatch(r'([xw]\d+|fp|lr), sp(?:, #' + IMM + r')?', s)
+    a = re.fullmatch(r'([xw]\d+|fp|lr), sp(?:, #' + IMM + r'(?:, lsl #12)?)?', s)
     if a and m in ('add', 'mov', 'sub'):
-        v = _imm(a.group(2)) if a.group(2) else 0
+        v = (_imm(a.group(2)) << (12 if s.endswith('lsl #12') else 0)) if a.group(2) else 0
         return 0, None, (-v if m == 'sub' else v)
     raise Refuse(f'sp at {ins.address:#x} ({m} {s})')
 
@@ -452,56 +464,234 @@ NOTHROW_IMPORTS = frozenset('memcpy memmove memset memcmp bcmp memchr strlen str
 
 class Nothrow:
     """nothrow(target): whether a call to target provably cannot let a C++ exception out: an import of the C memory, string or math routines (NOTHROW_IMPORTS), or a
-    function of the module (an unwind entry starting there) without an LSDA, with no indirect call or branch and whose every call and tail call is again nothrow (at
-    most DEPTH deep). plt(target) names an imported symbol's PLT entry (nso_match.Image._plt_import), else None"""
+    closed finite direct-call subgraph (at most DEPTH deep) of functions of the module without an LSDA, indirect call or indirect branch whose external imports are all in
+    NOTHROW_IMPORTS. plt(target) names an imported symbol's PLT entry (nso_match.Image._plt_import), else None"""
     DEPTH = 6
+    MAX_NODES = 64
 
     def __init__(self, img, fde_ranges, fn_eh, plt, md=None):
         self.img, self.ends, self.eh, self.plt, self.md, self.memo = img, dict(fde_ranges), fn_eh, plt, md or disassembler(), {}
 
+    def _edges(self, t, check_fp=False):
+        cache = self.__dict__.setdefault('_edge_cache', {})
+        if t in cache:
+            has_fp_load, ok, callees = cache[t]
+            return (ok and not (check_fp and has_fp_load)), callees
+        if t not in self.ends: return False, ()
+        e = self.ends[t]
+        insl = list(self.md.disasm(bytes(self.img[t:e]), t))
+        if len(insl) != (e - t) // 4:
+            cache[t] = (True, False, ()); return False, ()
+        has_fp_load = False
+        callees = []
+        for x in insl:
+            w = struct.unpack('<I', x.bytes)[0]; k, d = branch_info(w, x.address)
+            if x.mnemonic in CALLS[1:] + BRS:
+                cache[t] = (True, False, ()); return False, ()
+            if re.search(r'\[(x29|fp)\b', x.op_str) and not x.mnemonic.startswith('st'):
+                has_fp_load = True
+            if k == 'bl' or (k in ('b', 'cond', 'tb') and not t <= d < e):
+                callees.append(d)
+        callees = tuple(dict.fromkeys(callees))
+        cache[t] = (has_fp_load, True, callees)
+        return (not (check_fp and has_fp_load)), callees
+
+    def _prove_closed(self, root, memo, check_lsda, check_fp):
+        if root in memo: return memo[root]
+        seen = {}
+        stack = [(root, 0)]
+        while stack:
+            t, d = stack.pop()
+            if t in seen: continue
+            if t in memo:
+                if not memo[t]:
+                    memo[root] = False; return False
+                continue
+            if d > self.DEPTH or len(seen) >= self.MAX_NODES:
+                memo[root] = False; return False
+            name = self.plt(t)
+            if name is not None:
+                if name not in NOTHROW_IMPORTS:
+                    memo[t] = False; memo[root] = False; return False
+                memo[t] = True; continue
+            if t not in self.ends or (check_lsda and self.eh.get(t, (True,))[0]):
+                memo[t] = False; memo[root] = False; return False
+            ok, callees = self._edges(t, check_fp=check_fp)
+            if not ok:
+                memo[t] = False; memo[root] = False; return False
+            seen[t] = callees
+            for c in callees:
+                if c not in seen: stack.append((c, d + 1))
+        for t in seen: memo[t] = True
+        memo[root] = True
+        return True
+
     def __call__(self, t, depth=0):
-        if t in self.memo: return self.memo[t]
-        if depth > self.DEPTH: return False
-        name = self.plt(t)
-        if name is not None: ok = name in NOTHROW_IMPORTS
-        elif t not in self.ends or self.eh.get(t, (True,))[0]: ok = False
-        else:
-            self.memo[t] = False   # a cycle proves nothing
-            e = self.ends[t]; insl = list(self.md.disasm(bytes(self.img[t:e]), t)); ok = len(insl) == (e - t) // 4
-            for x in insl if ok else ():
-                w = struct.unpack('<I', x.bytes)[0]; k, d = branch_info(w, x.address)
-                if x.mnemonic in CALLS[1:] + BRS: ok = False
-                elif k == 'bl' or (k in ('b', 'cond', 'tb') and not t <= d < e): ok = self(d, depth + 1)
-                if not ok: break
-        self.memo[t] = ok
-        return ok
+        return self._prove_closed(t, self.memo, check_lsda=True, check_fp=False)
 
     def fp_free(self, t, depth=0):
         """Whether code reached by a call or tail call to t provably never reads memory through x29 (a frame walk), so that x29 may hold the guest's x18 there: an import of
-        NOTHROW_IMPORTS, or a function of the module (an unwind entry) with no indirect call or branch, no load through x29 or fp, and every call and tail call again so"""
+        NOTHROW_IMPORTS, or a closed direct-call subgraph with no indirect call or branch and no load through x29 or fp"""
         memo = self.__dict__.setdefault('fp_memo', {})
-        if t in memo: return memo[t]
-        if depth > self.DEPTH: return False
-        name = self.plt(t)
-        if name is not None: ok = name in NOTHROW_IMPORTS
-        elif t not in self.ends: ok = False
+        return self._prove_closed(t, memo, check_lsda=False, check_fp=True)
+
+
+# ---- Frame-record x29 scavenging & fixed-FP x29 -> sp rewriting ----
+FP_STP_RE = re.compile(r'x29, x30, \[sp(?:, #' + IMM + r')?\](!)?')
+FP_LDP_RE = re.compile(r'x29, x30, \[sp(?:, #' + IMM + r')?\](?:, #' + IMM + r')?')
+FP_SET_RE = re.compile(r'x29, sp(?:, #' + IMM + r'(?:, lsl #12)?)?')
+
+
+def _is_fp_stp(ins):
+    return ins.mnemonic == 'stp' and FP_STP_RE.fullmatch(ins.op_str) is not None
+
+
+def _is_fp_ldp(ins):
+    return ins.mnemonic == 'ldp' and FP_LDP_RE.fullmatch(ins.op_str) is not None
+
+
+def _is_fp_set(ins):
+    return ins.mnemonic in ('add', 'mov') and FP_SET_RE.fullmatch(ins.op_str) is not None
+
+
+def _fp_elem_size(w, is_pair=False):
+    v = (w >> 26) & 1
+    if is_pair:
+        opc = (w >> 30) & 3
+        if v:
+            return (4, 8, 16)[opc] if opc < 3 else None
+        return 8 if opc == 2 else (4 if opc in (0, 1) else None)
+    size = (w >> 30) & 3
+    opc = (w >> 22) & 3
+    if v:
+        if size == 0 and (opc & 2): return 16
+        return 1 << size
+    return 1 << size
+
+
+def _rewrite_fp_to_sp(ins, delta, md):
+    """Rewrite a body instruction that reads x29 (where x29 == sp + delta, constant) to use sp directly, 1 word -> 1 word.
+    Verified by capstone round-trip. Refuse if the encoding cannot represent the sp-relative offset."""
+    w = struct.unpack('<I', ins.bytes)[0]
+    m, s = ins.mnemonic, ins.op_str
+    if 29 in writes(ins) or re.search(r'\bw29\b', s):
+        raise Refuse(f'x29 body use at {ins.address:#x} ({m} {s}) writes x29 or uses w29')
+    # 1. Unscaled immediate load/store: [x29, #simm9] -> unsigned scaled [sp, #sp_off] or unscaled [sp, #sp_off]
+    if (w & 0x3B200C00) == 0x38000000 and ((w >> 5) & 31) == 29:
+        v = (w >> 26) & 1
+        rt = w & 31
+        if not v and rt == 29:
+            raise Refuse(f'x29 data register at {ins.address:#x} ({m} {s})')
+        simm9 = signed((w >> 12) & 0x1FF, 9)
+        sp_off = delta + simm9
+        sz = _fp_elem_size(w, is_pair=False)
+        if sp_off >= 0 and sp_off % sz == 0 and (sp_off // sz) < 4096:
+            nw = (w & 0xFFC0001F) | 0x01000000 | ((sp_off // sz) << 10) | (31 << 5)
+        elif -256 <= sp_off <= 255:
+            nw = (w & 0xFFE00C1F) | ((sp_off & 0x1FF) << 12) | (31 << 5)
         else:
-            memo[t] = False
-            e = self.ends[t]; insl = list(self.md.disasm(bytes(self.img[t:e]), t)); ok = len(insl) == (e - t) // 4
-            for x in insl if ok else ():
-                w = struct.unpack('<I', x.bytes)[0]; k, d = branch_info(w, x.address)
-                if x.mnemonic in CALLS[1:] + BRS or re.search(r'\[(x29|fp)\b', x.op_str) and not x.mnemonic.startswith('st'): ok = False
-                elif k == 'bl' or (k in ('b', 'cond', 'tb') and not t <= d < e): ok = self.fp_free(d, depth + 1)
-                if not ok: break
-        memo[t] = ok
-        return ok
+            raise Refuse(f'x29->sp unscaled offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 2. Unsigned scaled offset load/store: [x29, #uimm] -> [sp, #sp_off]
+    elif (w & 0x3B000000) == 0x39000000 and ((w >> 5) & 31) == 29:
+        v = (w >> 26) & 1
+        rt = w & 31
+        if not v and rt == 29:
+            raise Refuse(f'x29 data register at {ins.address:#x} ({m} {s})')
+        sz = _fp_elem_size(w, is_pair=False)
+        if sz is None:
+            raise Refuse(f'x29 unsigned size unknown at {ins.address:#x}')
+        uimm = ((w >> 10) & 0xFFF) * sz
+        sp_off = delta + uimm
+        if sp_off >= 0 and sp_off % sz == 0 and (sp_off // sz) < 4096:
+            nw = (w & 0xFFC0001F) | ((sp_off // sz) << 10) | (31 << 5)
+        else:
+            raise Refuse(f'x29->sp unsigned offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 3. Signed-offset or non-temporal pair load/store (no writeback): [x29, #simm7] -> [sp, #sp_off]
+    elif ((w & 0x3B800000) in (0x29000000, 0x28000000)) and ((w >> 5) & 31) == 29:
+        v = (w >> 26) & 1
+        rt, rt2 = w & 31, (w >> 10) & 31
+        if not v and (rt == 29 or rt2 == 29):
+            raise Refuse(f'x29 pair data register at {ins.address:#x} ({m} {s})')
+        sz = _fp_elem_size(w, is_pair=True)
+        if sz is None:
+            raise Refuse(f'x29 pair size unknown at {ins.address:#x}')
+        simm7 = signed((w >> 15) & 0x7F, 7) * sz
+        sp_off = delta + simm7
+        if sp_off % sz == 0 and -64 <= (sp_off // sz) <= 63:
+            nw = (w & 0xFFC07C1F) | (((sp_off // sz) & 0x7F) << 15) | (31 << 5)
+        else:
+            raise Refuse(f'x29->sp pair offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 4. 64-bit add/sub immediate from x29: add/sub xRd, x29, #imm{, lsl #12} -> add xRd, sp, #sp_off
+    elif m in ('add', 'sub') and (a := re.fullmatch(r'(x\d+|lr), (?:x29|fp), #' + IMM + r'(, lsl #12)?', s)):
+        rd = gpr(a.group(1))
+        if rd is None or rd == 29:
+            raise Refuse(f'x29->sp invalid dest at {ins.address:#x} ({m} {s})')
+        imm = _imm(a.group(2)) << (12 if a.group(3) else 0)
+        sp_off = delta + (imm if m == 'add' else -imm)
+        if 0 <= sp_off < 4096:
+            nw = 0x910003E0 | (sp_off << 10) | rd
+        elif sp_off > 0 and sp_off % 4096 == 0 and (sp_off >> 12) < 4096:
+            nw = 0x914003E0 | ((sp_off >> 12) << 10) | rd
+        else:
+            raise Refuse(f'x29->sp add/sub offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 5. 64-bit mov xRd, x29 -> add xRd, sp, #delta
+    elif m == 'mov' and (a := re.fullmatch(r'(x\d+|lr), (?:x29|fp)', s)):
+        rd = gpr(a.group(1))
+        if rd is None or rd == 29 or not (0 <= delta < 4096):
+            raise Refuse(f'x29->sp mov offset {delta:#x} out of range at {ins.address:#x}')
+        nw = 0x910003E0 | (delta << 10) | rd
+    else:
+        raise Refuse(f'unsupported x29 body use at {ins.address:#x} ({m} {s})')
+    got = list(md.disasm(struct.pack('<I', nw), ins.address))
+    if len(got) != 1 or 29 in used(got[0]) or 'sp' not in got[0].op_str:
+        raise Refuse(f'x29->sp verification failed at {ins.address:#x} ({m} {s})')
+    g0 = got[0]
+    if '[' in g0.op_str:
+        _, acc_g, _ = sp_effect(g0)
+        off_g = acc_g[0] if isinstance(acc_g, tuple) else acc_g
+        if off_g != sp_off:
+            raise Refuse(f'x29->sp offset mismatch at {ins.address:#x}: got {off_g}, want {sp_off}')
+    else:
+        _, _, addr_g = sp_effect(g0)
+        want_off = delta if m == 'mov' else sp_off
+        if addr_g != want_off:
+            raise Refuse(f'x29->sp addr mismatch at {ins.address:#x}: got {addr_g}, want {want_off}')
+    return nw, g0
 
 
-def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh=(False, set(), False), other_sites=(), nothrow=None):
+def _rewrite_fp_record(ins, md):
+    """Rewrite prologue stp x29, x30, [sp, ...] or epilogue ldp x29, x30, [sp, ...] to use xzr instead of x29."""
+    w = struct.unpack('<I', ins.bytes)[0]
+    if (w & 31) != 29 or ((w >> 5) & 31) != 31 or ((w >> 10) & 31) != 30:
+        raise Refuse(f'unexpected frame record encoding at {ins.address:#x} ({ins.mnemonic} {ins.op_str})')
+    nw = (w & ~31) | 31
+    got = list(md.disasm(struct.pack('<I', nw), ins.address))
+    want = re.sub(r'\b(x29|fp)\b', 'xzr', ins.op_str, count=1)
+    if len(got) != 1 or got[0].mnemonic != ins.mnemonic or got[0].op_str != want or 29 in used(got[0]):
+        raise Refuse(f'frame record rewrite failed at {ins.address:#x} ({ins.mnemonic} {ins.op_str})')
+    return nw
+
+
+def _can_scavenge_x29(insl):
+    """Quick pre-check: whether x29 has a standard stp/ldp frame record and every other use is a candidate fixed-FP use."""
+    has_stp = has_ldp = False
+    for x in insl:
+        if 29 not in used(x): continue
+        if _is_fp_stp(x): has_stp = True
+        elif _is_fp_ldp(x): has_ldp = True
+        elif _is_fp_set(x): continue
+        else:
+            if 29 in writes(x) or re.search(r'\bw29\b', x.op_str): return False
+            if '[' not in x.op_str and x.mnemonic not in ('add', 'sub', 'mov'): return False
+    return has_stp and has_ldp
+
+
+def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh=(False, set(), False), other_sites=(), nothrow=None, allow_tpidr=False):
     """The proof for [start, end) of img (see the module docstring): a dict with R, the instructions, each one's kind and the facts build() needs; Refuse with the reason.
     inbound_refs: (source, target) pairs from elsewhere landing inside it (inbound()); fn_starts: the module's function starts (unwind entries): a direct branch to one
     of them is a tail call; eh: (its FDE has an LSDA, the registers its call frame instructions name, the module has a personality routine); other_sites: offsets in it of
-    the rewriter's other sites (svc, system registers, sp alignment); nothrow: Nothrow for the module (needed when it has a personality routine and the function calls)"""
+    the rewriter's other sites (svc, system registers, sp alignment); nothrow: Nothrow for the module (needed when it has a personality routine and the function calls);
+    allow_tpidr: when True, inline mrs xN, tpidr_el0 / tpidrro_el0 via KTLS / KTLR thunks in build()."""
     md = md or disassembler()
     if start < 0 or end > len(img) or start % 4 or end % 4 or end <= start: raise Refuse(f'bounds {start:#x}..{end:#x}')
     n = (end - start) // 4
@@ -520,17 +710,27 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
         use |= used(x)
         m = x.mnemonic
         if m in BAD or m.startswith(BAD_PREFIX): raise Refuse(f'{m} at {x.address:#x}')
-        if m in ('mrs', 'msr') and not any(r in x.op_str for r in SYSREG_OK): raise Refuse(f'system register at {x.address:#x} ({m} {x.op_str})')
+        if m in ('mrs', 'msr') and not any(r in x.op_str for r in SYSREG_OK):
+            w = struct.unpack('<I', x.bytes)[0]
+            if not (allow_tpidr and tpidr_read(w)[0] is not None):
+                raise Refuse(f'system register at {x.address:#x} ({m} {x.op_str})')
     if 18 not in use: raise Refuse('no x18 use')
     free = [r for r in range(19, 29) if r not in use]
+    x29_scavenged = False
     if free: R = free[0]
     elif 29 not in use and 29 not in cfi and not ({'expr', 'unknown'} & cfi): R = 29
+    elif 29 in use and not ({'expr', 'unknown'} & cfi) and _can_scavenge_x29(insl):
+        R = 29; x29_scavenged = True
     else: raise Refuse('no free register: it uses x19..x28 and x29 (or its unwind entry names x29)')
 
     fstart = set(fn_starts)
     kind, tgt = [None] * n, [None] * n
     for i, x in enumerate(insl):
         m, w = x.mnemonic, struct.unpack('<I', x.bytes)[0]
+        tk, trt = tpidr_read(w)
+        if allow_tpidr and tk is not None:
+            kind[i], tgt[i] = tk, trt
+            continue
         k, t = branch_info(w, x.address)
         internal = t is not None and start <= t < end
         if k == 'lit':
@@ -634,12 +834,48 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
         raise Refuse(f'an adr of a label inside it at {insl[min(adrs - {p for d in bradr.values() for p in d})].address:#x} that no indirect branch staying in the copy takes (a jump table, or a label address it keeps)')
     if adrs and any(kind[i] == 'br_out' and depth[i] is not None for i in range(n)):
         raise Refuse(f'an indirect branch at {insl[next(i for i in range(n) if kind[i] == "br_out")].address:#x} in a function with an adr of a label inside it: its target may be in the copy')
-    if R == 29:   # x29 holds the guest's x18 while the copy runs: whatever it calls or branches to on its way out records that as the caller's frame pointer
+    if R == 29 and not x29_scavenged:   # x29 holds the guest's x18 while the copy runs: whatever it calls or branches to on its way out records that as the caller's frame pointer
         for i, k in enumerate(kind):
             if depth[i] is None: continue
             if k in ('callr', 'br_out'): raise Refuse(f'an indirect {"call" if k == "callr" else "branch"} at {insl[i].address:#x} with x29 as the register: its target may walk the frame records')
             if (k.startswith(('call', 'tail', 'cexit'))) and not (nothrow is not None and getattr(nothrow, 'fp_free', None) and nothrow.fp_free(tgt[i])):
                 raise Refuse(f'with x29 as the register, the call or tail call at {insl[i].address:#x} to {tgt[i]:#x} is not proved never to read through x29 (a frame walk would follow the guest\'s x18)')
+    if R == 29 and x29_scavenged:
+        # Verify frame-record slot integrity: every reachable stp/ldp x29, x30 shares one slot, and no other instruction reads that slot
+        fp_slots = set()
+        for i, x in enumerate(insl):
+            if depth[i] is None: continue
+            if _is_fp_stp(x) or _is_fp_ldp(x):
+                _, acc, _ = sp_effect(x)
+                off = acc[0] if isinstance(acc, tuple) else acc
+                fp_slots.add(off - depth[i])
+        if len(fp_slots) != 1:
+            raise Refuse('scavenged x29 frame record slots disagree or are unreachable')
+        fp_slot = next(iter(fp_slots))
+        for i, x in enumerate(insl):
+            if depth[i] is None or _is_fp_stp(x) or _is_fp_ldp(x) or _is_fp_set(x): continue
+            _, acc, addr = sp_effect(x)
+            if acc is not None:
+                off, size = acc if isinstance(acc, tuple) else (acc, mem_size(x))
+                lo_s, hi_s = off - depth[i], off - depth[i] + size
+                if lo_s < fp_slot + 8 and hi_s > fp_slot:
+                    raise Refuse(f'access at {x.address:#x} overlaps scavenged x29 frame-record slot')
+            if addr is not None and fp_slot <= addr - depth[i] < fp_slot + 8:
+                raise Refuse(f'address taken at {x.address:#x} points into scavenged x29 frame-record slot')
+            if '[' in x.op_str and not re.search(r'\[w?sp\b', x.op_str):
+                a_p, b_p = MEM_POST.search(x.op_str), MEM_BASE.search(x.op_str)
+                base_r = gpr(a_p.group(1)) if a_p else (gpr(b_p.group(1)) if b_p else None)
+                off_r = 0 if a_p else (_imm(b_p.group(2)) if (b_p and b_p.group(2)) else 0)
+                if base_r in spr[i] and spr[i][base_r] is not None:
+                    lo_s = spr[i][base_r] + off_r
+                    hi_s = lo_s + mem_size(x)
+                    if lo_s < fp_slot + 8 and hi_s > fp_slot:
+                        raise Refuse(f'stack-reg access at {x.address:#x} overlaps scavenged x29 frame-record slot')
+        # For call/exit thunks that restore caller x29 from [sp, #depth[i]], require 8-byte aligned depth
+        for i, k in enumerate(kind):
+            if depth[i] is None: continue
+            if (k.startswith(('call', 'tail', 'cexit')) or k in ('callr', 'br_out')) and (depth[i] % 8 != 0 or depth[i] >= (4096 << 12)):
+                raise Refuse(f'frame depth {depth[i]:#x} at {insl[i].address:#x} cannot restore caller x29')
     if module_eh:   # a module that unwinds C++ exceptions: no exception may pass through the copy or its stub, which have no unwind entry (the unwinder would stop the game there)
         for i, k in enumerate(kind):
             if depth[i] is None: continue
@@ -650,14 +886,35 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
     # words no path of the copy reaches (no branch, fall-through or internal indirect branch from its entry) are copied as they are: never run there, they may be data
     # an adr of the function reads, which must stay word for word
     words = []
+    fp_rewrites = 0
     for i, x in enumerate(insl):
         w = struct.unpack('<I', x.bytes)[0]
-        if depth[i] is None: kind[i] = 'data'
-        elif 18 in used(x): w = rename(x, R, md)
+        if depth[i] is None:
+            kind[i] = 'data'
+        elif kind[i] in ('tpidr_r', 'tpidrro_r'):
+            if tgt[i] == 31: w = NOP
+        else:
+            cur_x = x
+            if x29_scavenged and 29 in used(cur_x):
+                if _is_fp_stp(cur_x) or _is_fp_ldp(cur_x):
+                    w = _rewrite_fp_record(cur_x, md)
+                    cur_x = next(md.disasm(struct.pack('<I', w), cur_x.address))
+                elif _is_fp_set(cur_x):
+                    w = NOP
+                    cur_x = next(md.disasm(struct.pack('<I', w), cur_x.address))
+                else:
+                    if 29 not in spr[i] or spr[i][29] is None:
+                        raise Refuse(f'x29 at {cur_x.address:#x} ({cur_x.mnemonic} {cur_x.op_str}) does not hold a constant frame offset')
+                    w, cur_x = _rewrite_fp_to_sp(cur_x, depth[i] + spr[i][29], md)
+                    fp_rewrites += 1
+            if 18 in used(cur_x):
+                w = rename(cur_x, R, md)
         words.append(w)
     # R may differ from the slot before each instruction (an exit stores it then); code no path reaches is taken as dirty
     dirty = [True if depth[i] is None else dirty[i] or (18 in writes(insl[i]) and not kind[i].startswith('call')) for i in range(n)]
-    return {'start': start, 'end': end, 'R': R, 'ins': insl, 'kind': kind, 'tgt': tgt, 'words': words, 'dirty': dirty,
+    return {'start': start, 'end': end, 'R': R, 'ins': insl, 'kind': kind, 'tgt': tgt, 'words': words, 'dirty': dirty, 'depth': depth,
+            'x29_scavenged': x29_scavenged, 'fp_rewrites': fp_rewrites,
+            'tpidr': sum(1 for i, k in enumerate(kind) if depth[i] is not None and k in ('tpidr_r', 'tpidrro_r')),
             'sites': sum(1 for i, x in enumerate(insl) if depth[i] is not None and 18 in used(x)), 'unreached': sum(1 for d in depth if d is None), 'calls': sum(1 for k in kind if k.startswith('call')),
             'exits': sum(1 for k in kind if k in ('ret', 'br_out') or k.startswith(('tail', 'cexit'))), 'br_in': sum(1 for k in kind if k == 'br_in'),
             'spills': sum(1 for i, k in enumerate(kind) if dirty[i] and (k in ('ret', 'br_out') or k.startswith(('tail', 'cexit', 'call'))))}
@@ -677,18 +934,30 @@ def reload(R, pc, key_page, key_index, s=16):
 STUB_WORDS = 13
 
 
-def build(p, base, key_page, key_index, state_page, state_word=STATE_WORD):
+def _restore_caller_x29(d):
+    """Load caller's x29 saved by the entry stub at [sp, #d], without touching flags or any scratch register."""
+    if d < 0x8000:
+        return [LDRX(29, 31, d // 8)]
+    hi, lo = d >> 12, d & 0xFFF
+    return [0x914003E0 | (hi << 10) | 29, LDRX(29, 29, lo // 8)]
+
+
+def build(p, base, key_page, key_index, state_page, state_word=STATE_WORD, *, ktls_index=None, ktlr_index=None):
     """(words at base, offsets of the key page adrps in them, index of the off path's word) for the plan p: the entry stub, the copy, its thunks. The off path's word
     (index 11) is a placeholder: patch_nso.py puts the function's first word there, relocated, once every other rewrite of it is done (relocate_entry()).
-    Refuse when a branch cannot reach"""
-    try: return _build(p, base, key_page, key_index, state_page, state_word)
+    ktls_index / ktlr_index default to key_index + 1 / key_index + 2 for backward compatibility with 5-arg callers. Refuse when a branch cannot reach"""
+    if ktls_index is None: ktls_index = key_index + 1
+    if ktlr_index is None: ktlr_index = key_index + 2
+    try: return _build(p, base, key_page, key_index, state_page, state_word, ktls_index, ktlr_index)
     except AssertionError as e: raise Refuse(f'a branch or page of the copy at {base:#x} is out of reach ({e})') from None
 
 
-def _build(p, base, key_page, key_index, state_page, state_word):
+def _build(p, base, key_page, key_index, state_page, state_word, ktls_index, ktlr_index):
     if state_word < 0 or state_word >= 0x4000 or state_word % 4:
         raise Refuse(f'state_word {state_word:#x} does not fit ldr w16, [x16, #imm]')
     R, start, n = p['R'], p['start'], len(p['words'])
+    x29_scav = bool(p.get('x29_scavenged'))
+    depths = p.get('depth')
     copy = base + 4 * STUB_WORDS
     out, keys = [], []
     def at(): return base + 4 * len(out)
@@ -703,12 +972,13 @@ def _build(p, base, key_page, key_index, state_page, state_word):
     put([0, B(at() + 4, start + 4)])
     assert len(out) == STUB_WORDS
     words = [0] * n
-    thunks = []   # (copy index, kind)
+    thunks = []   # (copy index)
     for i, x in enumerate(p['ins']):
         k, w = p['kind'][i], p['words'][i]
         pc = copy + 4 * i
         if k == 'pcrel': words[i] = retarget(w, pc, p['tgt'][i])
         elif k in ('plain', 'trap', 'br_in', 'data'): words[i] = w
+        elif k in ('tpidr_r', 'tpidrro_r') and p['tgt'][i] == 31: words[i] = NOP
         elif k == 'ret' and not p['dirty'][i]: words[i] = w
         else: thunks.append(i)
     out.extend(words)
@@ -717,6 +987,14 @@ def _build(p, base, key_page, key_index, state_page, state_word):
         pc, th = copy + 4 * i, at()
         if k.startswith('cexit'): out[STUB_WORDS + i] = retarget(w, pc, th)
         else: out[STUB_WORDS + i] = B(pc, th)
+        if k in ('tpidr_r', 'tpidrro_r'):
+            dst = R if t == 18 else t
+            slot_idx = ktls_index if k == 'tpidr_r' else ktlr_index
+            tmp = 16 if dst != 16 else 17
+            put([STUR(tmp, 31, -16)])
+            put(reload(dst, at(), key_page, slot_idx, tmp), key_at=(1,))
+            put([LDUR(tmp, 31, -16), B(at() + 4, copy + 4 * i + 4)])
+            continue
         mid = k.endswith('_mid') or k == 'br_out'   # x16 / x17 may be live: kept below sp around the store, as every x18 block of patch_nso.py keeps its scratch
         if k.startswith('call') or k == 'callr':
             rd = reads(p['ins'][i]) - {R}
@@ -725,6 +1003,7 @@ def _build(p, base, key_page, key_index, state_page, state_word):
             if save: put([STUR(r, 31, -8 * (j + 1)) for j, r in enumerate(save)])
             if dirty: put(spill(R, at(), key_page, key_index, sc[0], sc[1]), key_at=(1,))
             if save: put([LDUR(r, 31, -8 * (j + 1)) for j, r in enumerate(save)])
+            if x29_scav and R == 29: put(_restore_caller_x29(depths[i]))
             put([BL(at(), t) if k.startswith('call') and k != 'callr' else w])
             put(reload(R, at(), key_page, key_index), key_at=(1,))
             put([B(at(), copy + 4 * i + 4)])
@@ -733,6 +1012,7 @@ def _build(p, base, key_page, key_index, state_page, state_word):
             if mid: put([STP_PRE(16, 17, 31, -16)])
             put(spill(R, at(), key_page, key_index), key_at=(1,))
             if mid: put([LDP_POST(16, 17, 31, 16)])
+        if x29_scav and R == 29 and k != 'ret': put(_restore_caller_x29(0))
         if k.startswith(('tail', 'cexit')): put([B(at(), t)])
         else: put([w])   # ret, br_out: the instruction itself
     return out, keys, STUB_WORDS - 2

@@ -1753,7 +1753,9 @@ for row in X18_ROWS:
         if function_ends.get(s_) != e_: raise x18_rename.Refuse(f'not the bounds of an unwind entry (the entry at +{s_:#x} ends at {function_ends.get(s_, 0):#x})')
         if digest_ != 'sha256:' + hashlib.sha256(ORIG_TEXT[s_:e_]).hexdigest(): raise x18_rename.Refuse(f'the function\'s bytes do not match the row (SHA-256 {hashlib.sha256(ORIG_TEXT[s_:e_]).hexdigest()})')
         p_ = x18_rename.plan(IMG, s_, e_, md=md, inbound_refs=[x for x in x18_refs if s_ < x[1] < e_], fn_starts=frozenset(function_ends),
-                             eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh), other_sites=[a for a, (k, _) in kinds.items() if s_ <= a < e_ and k != 'x18'], nothrow=x18_nothrow)
+                             eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh),
+                             other_sites=[a for a, (k, _) in kinds.items() if s_ <= a < e_ and k not in ('x18', 'tpidr_r', 'tpidrro_r')],
+                             nothrow=x18_nothrow, allow_tpidr=True)
     except x18_rename.Refuse as r_:
         x18_refuse(row, r_); continue
     x18_ren.append((row, p_, bytes(IMG[s_:e_])))
@@ -2340,7 +2342,7 @@ if os.environ.get('DM_SPIN_LIST'):
 x18_installed = []
 for row, p_, before_ in x18_ren:
     s_, e_ = row[0], row[1]
-    changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] == 'x18' and o not in done)]
+    changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] in ('x18', 'tpidr_r', 'tpidrro_r') and o not in done)]
     spin_ = [g['T'] for g in spin_regions if any(s_ <= a < e_ for a in g['R'])]
     page_ = FS_STATE_OFF or SW_STATE_OFF
     use_area(s_); base_ = here()
@@ -2350,7 +2352,7 @@ for row, p_, before_ in x18_ren:
         if spin_: raise x18_rename.Refuse(f'a spin wait at +{spin_[0]:#x} in it, whose copy has no spin gate')
         if page_ != X18_PAGE: raise x18_rename.Refuse(f'the state page is at {page_:#x}, not {X18_PAGE:#x} (a frame step that wrote no site)')
         if first_ is None: raise x18_rename.Refuse(f'its first word {struct.unpack_from("<I", IMG, s_)[0]:08x} cannot move to the off path')
-        words_, keys_, off_ = x18_rename.build(p_, base_, KEY_PAGE_OFF, KEY_INDEX['K18'], X18_PAGE)
+        words_, keys_, off_ = x18_rename.build(p_, base_, KEY_PAGE_OFF, KEY_INDEX['K18'], X18_PAGE, ktls_index=KEY_INDEX['KTLS'], ktlr_index=KEY_INDEX['KTLR'])
     except x18_rename.Refuse as r_:
         x18_refuse(row, r_); continue
     if not x18_installed: fs_env(x18_rename.ENV, x18_rename.STATE_WORD, 1, 1, 1)

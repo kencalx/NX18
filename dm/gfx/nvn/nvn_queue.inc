@@ -515,6 +515,7 @@ static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
     void mtl_pc_claim(void); mtl_pc_claim();   // its pool lookup table is a plain global (nvn_mtl.m DM_NVN_PC_LAST)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    nvn_frame_wg_join_worker("NVN queue replay");
     uint64_t frame=UINT64_MAX, reported=UINT64_MAX; const int rt=nvn_replay_rt();
     for(;;) {
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL;

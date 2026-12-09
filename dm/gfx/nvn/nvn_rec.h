@@ -723,10 +723,12 @@ static void rec_exec(const rec_t *r) {
     for (uint32_t i = 0; i < r->nobj; i++) if (a[i]) CFRelease((CFTypeRef)(uintptr_t)a[i]);
 }
 // The encode thread's time-constraint policy (nvn_rt.h; profile key replay_rt, DM_REPLAY_RT): ticked after each block at the replay's frame (mtl_set_frame), when that moved on
+extern void nvn_frame_wg_join_worker(const char *who);
 static nvn_rtw g_rec_rtw = {.name = "dm-encode"};
 static void *rec_thread(void *arg) {
     (void)arg; pthread_setname_np("dm-encode");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    nvn_frame_wg_join_worker("dm-encode");
     const int rt = nvn_replay_rt();
     for (;;) {
         rx_set(RX_IDLE);

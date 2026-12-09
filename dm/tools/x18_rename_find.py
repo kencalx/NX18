@@ -86,8 +86,11 @@ def main():
     for wt, inloop, n, s, e, regs in top:
         free = ','.join(f'x{r}' for r in range(19, 30) if r not in regs) or '-'
         try:
-            p = xr.plan(img, s, e, inbound_refs=[x for x in refs if s < x[1] < e], fn_starts=starts, eh=(eh.get(s, (True, set()))[0], eh.get(s, (True, set()))[1], module_eh), nothrow=nothrow)
-            verdict = f'ok x{p["R"]}: {p["calls"]} calls, {p["exits"]} exits, {p["spills"]} store R'
+            p = xr.plan(img, s, e, inbound_refs=[x for x in refs if s < x[1] < e], fn_starts=starts, eh=(eh.get(s, (True, set()))[0], eh.get(s, (True, set()))[1], module_eh), nothrow=nothrow, allow_tpidr=True)
+            extra = []
+            if p.get('x29_scavenged'): extra.append(f'x29-scav({p.get("fp_rewrites", 0)} fp->sp)')
+            if p.get('tpidr'): extra.append(f'{p["tpidr"]} tpidr')
+            verdict = f'ok x{p["R"]}: {p["calls"]} calls, {p["exits"]} exits, {p["spills"]} store R' + (f' [{", ".join(extra)}]' if extra else '')
             rows.append((s, e, 'sha256:' + hashlib.sha256(bytes(img[s:e])).hexdigest()))
         except xr.Refuse as r:
             verdict = 'refused: ' + re.sub(r' \([^)]*\)', '', str(r))   # the reason without instruction text

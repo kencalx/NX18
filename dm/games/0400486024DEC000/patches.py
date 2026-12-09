@@ -2,7 +2,7 @@
 # MATCH_FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import struct
 
-from nso_asm import ADRP, B
+from nso_asm import ADRP, B, LDP_POST, STP_PRE
 
 # The game's frame ratio. Once a frame the function at main+0x6e6be0 (v131072) divides its base rate (60.0, or 30.0 while bit 0 of [x21+0x24f] is set) by the int frame rate at
 # [x21+0x2c8] (fdiv s8,s1,s0 at +0xe4) and hands the result to the time object (main+0x3b4e300: ratio at +0x10, 1 / ratio at +0x14, round(60 / ratio) at +0x1c), which the game
@@ -206,8 +206,191 @@ def ratio_carries(ctx):
         ctx.put(site, [B(site, start)], f'{what}: floor of it plus the fraction carried in state +{off:#x}, instead of truncated (40 fps: a ratio of 1.5)')
 
 
+# Crowd simulation throttlers (DM_OOT_CROWD, a live-switchable bitmask A/B experiment, off by default; state +0x2c0, decimal 0 or 1..31, refreshed ~1/s by dm_state_env_tick).
+# Castle Town (Market_Child) loads dozens of Npc_Hylia_* actors (DisplayRadius=80m, CalcRadius=80m, IsAreaCullingDisable=true), driving BaseProcExecutor0/1 to ~248 ms/s and
+# inflating dynamic draw calls from ~744 to ~2,665/frame (62.21 M replay instructions). Rather than hiding or popping out actors, these 7 stubs expose OOT's own built-in Owl /
+# LODMgr (g_4c823a0, calc at main+0x3b54d30, child list at main+0x369b00) and LocalDepthShadowParam (main+0xadbe0) throttlers, keeping every actor 100% visible (zero pop-in) and
+# keeping Link (Player) and active event/cutscene actors untouched:
+#  - bit 0 (1): staggered 30 Hz CalcSkip + PhysicsSkip (CalcIntervalOnCalcSkipForce >= 2) at main+0x3b565f8 for mid/far crowd actors (w21 >= 2, mArea in 1..4) that already passed
+#    LODMgr's (mStateFlags & 0x200000028f) == 0x80 gate (EnableCalcSkip=true, zero disable/player/event flags). AreaNear (mArea == 5, w21 == 1) and invalid (w21 == 0) stay 60 Hz.
+#    Uses the game's own (actor_id - frame_counter) % interval divider so half the crowd updates on even frames and half on odd frames, also triggering ClothSkip on skipped frames.
+#  - bit 1 (2): Havok Cloth ClothSkipNearest cap (max 1 nearest slot per priority bucket instead of 6, across 3 buckets) at main+0x3b56a34 (main list, x25) and main+0x369d74
+#    (child list, x21), ONLY for crowd actors passing (mStateFlags & 0x200000028f) == 0x80 with bit 38 (ClothSkipDisable) clear. Link's cloth is triple-protected (non-CalcSkip
+#    gate, bit 38 ClothSkipDisable, and slot 0 nearest); skipped NPCs still receive ClothSkipRescue round-robin updates so garments never freeze solid.
+#  - bit 2 (4): force LocalDepthShadowParam::IsHideShadowOnCalcSkip (offset +0x8f, default 0) to 1 at main+0xb0fa0 and main+0xb1218. With bit 4 off, this smoothly fades out
+#    dynamic shadow-caster draws ONLY for actors that are already in CalcSkip (bit 4 of LODComponent+0xc4), off-camera (mViewState == 1), and unprotected (sub_ada80 == 0,
+#    shadow_type != 8) -- zero on-screen visual change.
+#  - bit 3 (8): raise the mid/far CalcSkip interval floor at main+0x3b565f8 from 2 (30 Hz) to 3 (20 Hz, 1-in-3 frames staggered by actor_id). AreaNear and Link stay 60 Hz.
+#  - bit 4 (16): extend IsHideShadowOnCalcSkip smooth shadow fade-out (requires bit 2) at main+0xaf51c and main+0xafa78 to distant on-screen CalcSkipped actors (mArea in 1..3:
+#    Far1/Far0/Mid1), keeping Near (5) and Mid0 (4) on-screen NPCs and Link with full dynamic shadows.
+# Every stub executes the exact original load first, preserves x16/x17 via STP_PRE/LDP_POST, keeps NZCV untouched whenever its control bit is clear, and returns to a site where
+# the immediately following instruction is a CMP that overwrites NZCV (0x3b565fc, 0x3b56a38, 0x369d78, 0xb0fa4, 0xb1220 after mov x27,x25, 0xaf520, 0xafa7c).
+crowd_state = 0x2c0
+crowd_calcskip_site, crowd_calcskip_back = 0x3b565f8, 0x3b565fc
+crowd_calcskip_context = (
+    (0x3b565e4, 0xf9400f28),            # ldr x8, [x25, #0x18]
+    (0x3b565ec, 0xf940a900),            # ldr x0, [x8, #0x150]
+    (0x3b565f4, 0x9400082b),            # bl #0x3b586a0  (&CalcSkipParam->CalcIntervalOnCalcSkipForce)
+    (crowd_calcskip_site, 0xb9400008),  # ldr w8, [x0]
+    (crowd_calcskip_back, 0x7100091f),  # cmp w8, #2
+    (0x3b56600, 0x5400054b),            # b.lt #0x3b566a8
+)
+crowd_cloth_sites = (
+    (0x3b56a34, 0x3b56a38, 25, (
+        (0x3b56a1c, 0x79418b28),        # ldrh w8, [x25, #0xc4]
+        (0x3b56a20, 0x37200528),        # tbnz w8, #4, #0x3b56ac4
+        (0x3b56a30, 0x9a9a3149),        # csel x9, x10, x26, lo
+        (0x3b56a34, 0xb941792a),        # ldr w10, [x9, #0x178]   ClothSkipNearest count (main list)
+        (0x3b56a38, 0x7100055f),        # cmp w10, #1
+        (0x3b56a3c, 0x540003ab),        # b.lt #0x3b56ab0
+    ), 'LODMgr::calc ClothSkipNearest count (main list)'),
+    (0x369d74, 0x369d78, 21, (
+        (0x369d58, 0x79418aa8),         # ldrh w8, [x21, #0xc4]
+        (0x369d60, 0x9102c36a),         # add x10, x27, #0xb0
+        (0x369d70, 0x9a8a3169),         # csel x9, x11, x10, lo
+        (0x369d74, 0xb941792a),         # ldr w10, [x9, #0x178]   ClothSkipNearest count (child list)
+        (0x369d78, 0x7100055f),         # cmp w10, #1
+        (0x369d7c, 0x540000cb),         # b.lt #0x369d94
+    ), 'LODMgr::calcLODList ClothSkipNearest count (child list)'),
+)
+crowd_shadow_hide_sites = (
+    (0xb0fa0, 0xb0fa4, (
+        (0xb0f98, 0xd63f0100),          # blr x8
+        (0xb0f9c, 0xb5fffda0),          # cbnz x0, #0xb0f50
+        (0xb0fa0, 0x39423e88),          # ldrb w8, [x20, #0x8f]   LocalDepthShadowParam::IsHideShadowOnCalcSkip
+        (0xb0fa4, 0x7100051f),          # cmp w8, #1
+        (0xb0fa8, 0x54fe6b01),          # b.ne #0xadd08
+        (0xb0fb0, 0x17fff94a),          # b #0xaf4d8
+    ), 'LocalDepthShadowParam::IsHideShadowOnCalcSkip (path 1)'),
+    (0xb1218, 0xb121c, (
+        (0xb120c, 0xd63f0100),          # blr x8
+        (0xb1214, 0xb5fffd60),          # cbnz x0, #0xb11c0
+        (0xb1218, 0x39423e88),          # ldrb w8, [x20, #0x8f]   LocalDepthShadowParam::IsHideShadowOnCalcSkip
+        (0xb121c, 0xaa1903fb),          # mov x27, x25
+        (0xb1220, 0x7100051f),          # cmp w8, #1
+        (0xb1224, 0x54fe5e61),          # b.ne #0xaddf0
+    ), 'LocalDepthShadowParam::IsHideShadowOnCalcSkip (path 2)'),
+)
+crowd_shadow_far_sites = (
+    (0xaf51c, 0xaf520, (
+        (0xaf504, 0x97fff95f),          # bl #0xada80
+        (0xaf50c, 0x3942eaa8),          # ldrb w8, [x21, #0xba]
+        (0xaf514, 0x79418aa8),          # ldrh w8, [x21, #0xc4]
+        (0xaf518, 0x36205028),          # tbz w8, #4, #0xaff1c
+        (0xaf51c, 0x3942d6a8),          # ldrb w8, [x21, #0xb5]   LODComponent::mViewState
+        (0xaf520, 0x7100051f),          # cmp w8, #1
+        (0xaf524, 0x54005001),          # b.ne #0xaff24
+    ), 'shadow-on-CalcSkip mViewState check (path 1)'),
+    (0xafa78, 0xafa7c, (
+        (0xafa60, 0x97fff808),          # bl #0xada80
+        (0xafa68, 0x3942eaa8),          # ldrb w8, [x21, #0xba]
+        (0xafa70, 0x79418aa8),          # ldrh w8, [x21, #0xc4]
+        (0xafa74, 0x36204548),          # tbz w8, #4, #0xb031c
+        (0xafa78, 0x3942d6a8),          # ldrb w8, [x21, #0xb5]   LODComponent::mViewState
+        (0xafa7c, 0x7100051f),          # cmp w8, #1
+        (0xafa80, 0x54004521),          # b.ne #0xb0324
+    ), 'shadow-on-CalcSkip mViewState check (path 2)'),
+)
+
+
+def crowd_throttlers(ctx):
+    if not getattr(ctx, 'state', 0):
+        print('[RED] crowd throttlers (DM_OOT_CROWD): no frame step state page in this main (its frame-ratio function was not placed); left out'); return
+    # Assert all 7 sites and their surrounding context words before emitting or patching anything.
+    for at, w in crowd_calcskip_context: ctx.site(at, struct.pack('<I', w).hex())
+    for _, _, _, around, _ in crowd_cloth_sites:
+        for at, w in around: ctx.site(at, struct.pack('<I', w).hex())
+    for _, _, around, _ in crowd_shadow_hide_sites:
+        for at, w in around: ctx.site(at, struct.pack('<I', w).hex())
+    for _, _, around, _ in crowd_shadow_far_sites:
+        for at, w in around: ctx.site(at, struct.pack('<I', w).hex())
+    getattr(ctx, 'env', lambda *a: None)('DM_OOT_CROWD', crowd_state, 0, 1, 31)   # bitmask: 0 = stock, 1..31 = live-switchable crowd throttlers
+    ldr_crowd = 0xb9400210 | ((crowd_state // 4) << 10)   # ldr w16, [x16, #0x2c0]
+
+    # 1. Staggered mid/far CalcSkip interval (bit 0 = 30 Hz interval 2; bit 3 = 20 Hz interval 3; w21 < 2 stays stock 60 Hz).
+    start = ctx.here()
+    ctx.emit(0xb9400008)                  # ldr w8, [x0]            (orig)
+    ctx.emit(STP_PRE(16, 17, 31, -16))    # stp x16, x17, [sp, #-16]!
+    ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    for w in (ldr_crowd,                  # ldr w16, [x16, #0x2c0]  DM_OOT_CROWD
+              0x34000170,                 # cbz w16, done (+11)     off: NZCV untouched
+              0x52800131,                 # mov w17, #9             bits 0 | 3
+              0x0a110211,                 # and w17, w16, w17
+              0x34000111,                 # cbz w17, done (+8)      neither bit set: NZCV untouched
+              0x71000abf,                 # cmp w21, #2             0=invalid, 1=AreaNear -> keep 60 Hz
+              0x540000c3,                 # b.lo done (+6)
+              0x52800051,                 # mov w17, #2             bit 0: 30 Hz (1-in-2)
+              0x36180050,                 # tbz w16, #3, +2
+              0x52800071,                 # mov w17, #3             bit 3: 20 Hz (1-in-3)
+              0x6b11011f,                 # cmp w8, w17
+              0x1a88b228,                 # csel w8, w17, w8, lt    w8 = max(w8, interval)
+              LDP_POST(16, 17, 31, 16)):  # done: ldp x16, x17, [sp], #16
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), crowd_calcskip_back))
+    ctx.put(crowd_calcskip_site, [B(crowd_calcskip_site, start)],
+            'LODMgr::calc CalcIntervalOnCalcSkipForce: state +0x2c0 (DM_OOT_CROWD) bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far crowd (w21 >= 2); 0 = as shipped')
+
+    # 2. Crowd Havok Cloth ClothSkipNearest cap (bit 1: max 1 nearest slot per priority bucket for crowd actors; Link / bit 38 / non-CalcSkip untouched).
+    for site, back, lod_reg, _, what in crowd_cloth_sites:
+        start = ctx.here()
+        ctx.emit(0xb941792a)                              # ldr w10, [x9, #0x178]   (orig)
+        ctx.emit(STP_PRE(16, 17, 31, -16))                # stp x16, x17, [sp, #-16]!
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (ldr_crowd,                              # ldr w16, [x16, #0x2c0]  DM_OOT_CROWD
+                  0x36080170,                             # tbz w16, #1, done (+11) bit 1 clear: NZCV untouched
+                  0xf9405c10 | (lod_reg << 5),            # ldr x16, [x<lod>, #0xb8] LODComponent::mStateFlags
+                  0xb7300130,                             # tbnz x16, #38, done (+9) bit 38 ClothSkipDisable: protected
+                  0xb7280110,                             # tbnz x16, #37, done (+8) bit 37 disable: protected
+                  0x528051f1,                             # mov w17, #0x28f
+                  0x0a110211,                             # and w17, w16, w17
+                  0x7102023f,                             # cmp w17, #0x80          only crowd actors (EnableCalcSkip, no disable flags)
+                  0x54000081,                             # b.ne done (+4)          Link / event / cutscene: protected
+                  0x52800031,                             # mov w17, #1
+                  0x7100055f,                             # cmp w10, #1
+                  0x1a8ac22a,                             # csel w10, w17, w10, gt  w10 = min(w10, 1)
+                  LDP_POST(16, 17, 31, 16)):              # done: ldp x16, x17, [sp], #16
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), back))
+        ctx.put(site, [B(site, start)],
+                f'{what}: state +0x2c0 (DM_OOT_CROWD) bit 1 caps crowd nearest cloth slots to 1 (Link/protected untouched); 0 = as shipped')
+
+    # 3. LocalDepthShadowParam::IsHideShadowOnCalcSkip = 1 (bit 2: smoothly fades shadows of off-camera CalcSkipped actors).
+    for site, back, _, what in crowd_shadow_hide_sites:
+        start = ctx.here()
+        ctx.emit(0x39423e88)                  # ldrb w8, [x20, #0x8f]   (orig)
+        ctx.emit(STP_PRE(16, 17, 31, -16))    # stp x16, x17, [sp, #-16]!
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (ldr_crowd,                  # ldr w16, [x16, #0x2c0]  DM_OOT_CROWD
+                  0x36100050,                 # tbz w16, #2, done (+2)  bit 2 clear: NZCV untouched
+                  0x52800028,                 # mov w8, #1              IsHideShadowOnCalcSkip = 1
+                  LDP_POST(16, 17, 31, 16)):  # done: ldp x16, x17, [sp], #16
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), back))
+        ctx.put(site, [B(site, start)],
+                f'{what}: state +0x2c0 (DM_OOT_CROWD) bit 2 forces 1 to smoothly fade off-camera CalcSkipped shadows; 0 = as shipped')
+
+    # 4. Distant on-screen shadow fade on CalcSkip (bit 4, with bit 2: mArea in 1..3 treated as mViewState == 1; Near 5 and Mid0 4 keep shadows).
+    for site, back, _, what in crowd_shadow_far_sites:
+        start = ctx.here()
+        ctx.emit(0x3942d6a8)                  # ldrb w8, [x21, #0xb5]   (orig)
+        ctx.emit(STP_PRE(16, 17, 31, -16))    # stp x16, x17, [sp, #-16]!
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (ldr_crowd,                  # ldr w16, [x16, #0x2c0]  DM_OOT_CROWD
+                  0x362000d0,                 # tbz w16, #4, done (+6)  bit 4 clear: NZCV untouched
+                  0x3942d2b1,                 # ldrb w17, [x21, #0xb4]  LODComponent::mArea (5=Near, 4=Mid0, 3..1=Mid1..Far1)
+                  0x34000091,                 # cbz w17, done (+4)      invalid area 0: untouched
+                  0x71000e3f,                 # cmp w17, #3
+                  0x54000048,                 # b.hi done (+2)          Near (5) / Mid0 (4): keep shadow
+                  0x52800028,                 # mov w8, #1              fade out distant CalcSkipped shadow
+                  LDP_POST(16, 17, 31, 16)):  # done: ldp x16, x17, [sp], #16
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), back))
+        ctx.put(site, [B(site, start)],
+                f'{what}: state +0x2c0 (DM_OOT_CROWD) bit 4 extends smooth CalcSkip shadow fade to distant on-screen areas (mArea <= 3); 0 = as shipped')
+
+
 def v131072_stubs(ctx):
-    water_substeps(ctx); present_nowait(ctx); ratio_carries(ctx)
+    water_substeps(ctx); present_nowait(ctx); ratio_carries(ctx); crowd_throttlers(ctx)
 
 
 STUBS = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': v131072_stubs}   # v131072 main
@@ -224,6 +407,65 @@ STUBS = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': v131072_stubs}   # v131072 main
 X18_RENAME = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': [   # v131072 main
     (0xf02e0, 0xf0844, 'sha256:52dbb652fcd0a4a77e42dd215335a6d001ec2e6732f51b324738f5bfefe75632', 'zstd sequence decode'),
     (0x370a5a0, 0x370af28, 'sha256:44b09269f74a2c95b92f6a93debe7dd44a1da870af8a418c2a147f132785209c', 'aal::LowPrioWorkerThread loop'),
+    (0x3a61ca0, 0x3a63fe8, 'sha256:8fdc87b6f5fa419220dd8f981d9e5c05dfb9bdc9acb8a8f35efad9dcdefae5cb', 'codec_dsp_3a61ca0_free'),
+    (0x177140, 0x178f50, 'sha256:4920536646d809d04ae99d525a56512e49c9370a51525968a655dff3b6435965', 'actor_logic_177140_free'),
+    (0x3729d10, 0x372a718, 'sha256:1602cb7a8d0b1f199ae38bb8d68b6cc12db96adf010d116b11bc026029d55a77', 'aal_dsp_3729d10_free'),
+    (0x372a720, 0x372b0b4, 'sha256:9632742c2e650152d9927960936a82f6d7a4235d366be98af3202735c41d2e55', 'aal_dsp_372a720_free'),
+    (0x20584e0, 0x2058e0c, 'sha256:7fb2e258532c8aaec997e360ddc19f0dbf6ff8f7c370ae8ca320ebb205ba6ec1', 'main_20584e0_x29_fp2sp'),
+    (0x2297b80, 0x229816c, 'sha256:e222d82a74227517fab0d4cf1537de4d4ddb2d2f02dc007d28374929a17e2189', 'havok_crypto_2297b80_free'),
+    (0x36c0860, 0x36c1620, 'sha256:b24feaa12c1131c885276ee2758a49d605662d78df95aeaaa9433e77a98bf460', 'aal_dsp_36c0860_free'),
+    (0x1840ce0, 0x184101c, 'sha256:e3bd211e23398a0daf5a1a91ad575ed201231511ac1be2ce39d7d24a95ec863b', 'havok_1840ce0_free'),
+    (0x6e2fe0, 0x6e3c2c, 'sha256:ff7601f0a77b6d69fef464b7618e3d8633a107da3f7cd298843bb7dcb33f2a98', 'main_6e2fe0_free'),
+    (0x32c860, 0x32cea0, 'sha256:5821feace25946dae8d19f9816ea5240162466e2163c72488faa9a267afebbe1', 'main_32c860_free'),
+    (0x3a5e150, 0x3a5f844, 'sha256:90ba7c795be849217efe86c01dae8b0125902d001e9eceff3e34237d4475ea1f', 'codec_dsp_3a5e150_free'),
+    (0xf3080, 0xf3868, 'sha256:ddf33910aca83f4ba157575a3e0417345299dabc8064b31edf1c91b41c3b6ca9', 'zstd_f3080_free'),
+    (0x2c2220, 0x2c2be8, 'sha256:a913229ef9f5dc27d4ca37c769c7afe3874176a01be71c0067c47bff71b32628', 'main_2c2220_free'),
+    (0x1519300, 0x1519e0c, 'sha256:663cc5a8d9f65efccbfbb05268078ec36d3c5ca054a64a641b634b4dec962a40', 'main_1519300_x29_fp2sp'),
+    (0x22e5600, 0x22e59d0, 'sha256:43a037a2a3de221fdf05ab5c37ff03d903e0a5f2ff54c01fad2f7d72a5934634', 'havok_crypto_22e5600_free'),
+    (0x3a63ff0, 0x3a66e1c, 'sha256:df6976b5f85aa05b0cab305b3a1b6634a1de639f5599fc5e2573e6146dc18d0c', 'codec_dsp_3a63ff0_x29_fp2sp'),
+    (0x15a56e0, 0x15a5998, 'sha256:ab2b4fdbc8996371034031f07d976c5e547bf2af5bc59d84a1b823404a19cf61', 'main_15a56e0_free'),
+    (0x12d4d40, 0x12d5324, 'sha256:194ffa8a7a8a121889fbea901c9172495cf9a44158ff723f693e54618f3dad4d', 'main_12d4d40_free'),
+    (0x21d3ee0, 0x21d4220, 'sha256:0dd51bba66942349f6ac43df986b77af90b022b75ddc192167e8e71858861db9', 'main_21d3ee0_free'),
+    (0x2c3a60, 0x2c4354, 'sha256:0d86434961fc84021a5f074778a29ac8e03f396eb4917be4ac7ae09a41d11163', 'main_2c3a60_free'),
+    (0x3885980, 0x3885cac, 'sha256:0b9921864e190eb2299cd7ebfb989b910c035f4405915becaccf074ae20c1486', 'main_3885980_free'),
+    (0x3a95aa0, 0x3a95d58, 'sha256:ec09db91ab0a93a6dbfb18f7aa9eba5ec37af0b93658a5a06b96c19d450446d1', 'codec_dsp_3a95aa0_free'),
+    (0x1a83840, 0x1a83bd8, 'sha256:be8933d3c61c1f0de33f5c0e9f9d9d1fd2c658de92b14c4a18277b72d1b4c9ed', 'havok_1a83840_free'),
+    (0x21e02c0, 0x21e12d0, 'sha256:3649af76a79da85923d0684446d732f2d2aa0928a8cca628e33b62296571c236', 'main_21e02c0_free'),
+    (0x3a5d150, 0x3a5db68, 'sha256:8866a39ad64b02205582c02711096e72326a4f75fca7130b734e2acdbdcb874a', 'codec_dsp_3a5d150_x29_fp2sp'),
+    (0x83ee90, 0x83f2fc, 'sha256:9919f95ae023e59d67a7531f81b05925d262fc217bb19a70ee34599ee2a30ada', 'main_83ee90_free'),
+    (0x726d00, 0x727628, 'sha256:5b1d1d06f57304a850a0a2a74e93fe9ebd0bd1e68f3133f155f779f44d90d8f6', 'main_726d00_free'),
+    (0x12241c0, 0x1224ae8, 'sha256:7193e8e4b513edb9bd82ed4b0c5afdf4e637a6cea4aa30197c3a8dd79a978d9b', 'main_12241c0_free'),
+    (0x3a6e790, 0x3a700f0, 'sha256:d78843b124030fa19c833853504211639482cac6727ccc7c52013b233da4e705', 'codec_dsp_3a6e790_x29_fp2sp'),
+    (0x15c8ec0, 0x15c91c4, 'sha256:0fcb9d42a0e3e3f52b33be155738b8cb44ca0551ef798413aaf2c37a562f90c1', 'main_15c8ec0_free'),
+    (0x15d14e0, 0x15d17e4, 'sha256:f38ce7728cf31486994b59ce7898d652fad8c7c27bbb6e40e91ec8f5041cab72', 'main_15d14e0_free'),
+    (0x15d1960, 0x15d1c64, 'sha256:416af7b74834ee6f4381d7480e1bdf8650a24e2cdc50da8859e733c948178344', 'main_15d1960_free'),
+    (0x165b320, 0x165bbd4, 'sha256:05433406e1754f9b7a14d68c873b212d1a828f3feb99c0d5ee8f27975cbd1e28', 'havok_165b320_free'),
+    (0x3a6d540, 0x3a6e790, 'sha256:a5383a773a0925a9f21ce2d8a5a7b6cd1f3bce319d94cc1c1a1baff808a4c528', 'codec_dsp_3a6d540_x29_fp2sp'),
+    (0x301e60, 0x3026a4, 'sha256:21c7e167e33ff842eede36e7511488bef13650d1dea0c13ba0e8c296ff786582', 'main_301e60_free'),
+    (0x22e5220, 0x22e55f8, 'sha256:8f0a520b77d0fa8ce0e2fd28dd1afa26df64f48b9f30df3e7529dbd7f5865847', 'havok_crypto_22e5220_free'),
+    (0x19ec6c0, 0x19ecf60, 'sha256:5c36c4f05e65536f47b24710b1db2cc13de0c50f17fe3172b2c53d4131cf31ac', 'havok_19ec6c0_free'),
+    (0x408e00, 0x409508, 'sha256:3f72d6b4c7c253f9c9a11c3ef2a11177e0863d13532e4b7b920027ed766e63bb', 'main_408e00_free'),
+    (0x9c86a0, 0x9c8dfc, 'sha256:9a9de55e4e374d17f87a2f04db4e99b1dc497a40d3dc61520582d76142a65d76', 'main_9c86a0_free'),
+    (0x347a230, 0x347a480, 'sha256:c31d11bafc10a8dcbc5f27b7c7a46c6426f159e81c8254c14f966f64ba8c0e87', 'main_347a230_free'),
+    (0x6e0060, 0x6e0ba8, 'sha256:de3ac4d6b64f85730a33f317be5a3b3efdd4bbc216bd7b1015fec7ca8f4dad30', 'main_6e0060_free'),
+    (0x3a5f850, 0x3a611e8, 'sha256:f55243233981664b89a9178ae66595db69bcdab3ba952fb1a176ee72d6f5103e', 'codec_dsp_3a5f850_x29_fp2sp'),
+    (0x7b8040, 0x7b82d0, 'sha256:84c2bdef15a9db8068125073c5fed77f815dbb991e83d267c076db982b2233b2', 'main_7b8040_free'),
+    (0x1283f40, 0x128440c, 'sha256:f4499dc0a16cdcdafa47be8a61761fde353b192cdf523da42b4f3451b5f4e370', 'main_1283f40_free'),
+    (0x1542100, 0x1542644, 'sha256:d688958e260f87798e144784f1ef2922865911db0480c25b012b61640588611f', 'main_1542100_free'),
+    (0x165ebe0, 0x165f158, 'sha256:4b99fd377531e009cbffcd6045e771a01f6fe761cd6fd1430545a0f83f399468', 'havok_165ebe0_x29_fr'),
+    (0x22a31c0, 0x22a359c, 'sha256:fd80d0d668ee8bda69f5227689b3f0d8f0a0866a90ea31416b444f54a7b69df4', 'havok_crypto_22a31c0_free'),
+    (0x3ada0b0, 0x3ada870, 'sha256:3714dde414801fef9f88c31e2050dc61e56ffb1f52556464b3235f58b9df705a', 'main_3ada0b0_free'),
+    (0x3ba2a30, 0x3ba3118, 'sha256:5b25d709021c5744bec82db03aedafced7673a1622612f82fa731259806ffa24', 'main_3ba2a30_free'),
+    (0x1d40c0, 0x1d4490, 'sha256:b225bb4003ba1730a0bd34b266558ba31a8f119f0d37c5bd13c8036fc4d566eb', 'main_1d40c0_free'),
+    (0x212bde0, 0x212c138, 'sha256:6fba60a3abb03b2b5c4580d41962a56df47c3cca3bf2acb0af0886c6c6380579', 'main_212bde0_free'),
+    (0x22d4240, 0x22d4894, 'sha256:1ad57217bb7ae2d5a11511e18f81f23f75ff3d749d8479c847d0e7035b71e5fa', 'havok_crypto_22d4240_free'),
+    (0x1778720, 0x1778874, 'sha256:6d049ffb5f3e52dfb7690fbdb7b4a1226a93ac7533e52a689daadd1af44a40a0', 'havok_1778720_free'),
+    (0x1778fc0, 0x177912c, 'sha256:ca91823f4d484fa916164e4b42867f420d984793f0e08d0fa0bb3d2c3739cea4', 'havok_1778fc0_free'),
+    (0x22a1b80, 0x22a262c, 'sha256:44c71504426d1b0ae4fbfe4765465979971f1c4b866dc23e531c24b6c51b66aa', 'havok_crypto_22a1b80_free'),
+    (0x36c3080, 0x36c3940, 'sha256:77bd909edbbad6eb77125813e9d5694fe1d1800921c798b6f5d217368aad2245', 'aal_dsp_36c3080_free'),
+    (0xf0860, 0xf1788, 'sha256:c6b299e85507c0a210e4941005b016171cf86a0d545b21bbcbc569bd7ee3e2de', 'zstd_f0860_free'),
+    (0x14e1180, 0x14e13f0, 'sha256:7f588f0c52ccf0fc35074377bf6d5c1f55439b5c1f70f8cb1da4f133cab64810', 'main_14e1180_free'),
+    (0x16034e0, 0x1603758, 'sha256:eed1173191e060229a82b5f9eb1567d47c4da913c7cd5dbbe5276c1936f49091', 'main_16034e0_free'),
 ]}
 
 
@@ -242,10 +484,14 @@ BINDING = [
      'why': "the game's present function at a fixed site in the v131072 main (Zelda Ghidra study 2026-11-28, E9); a fingerprint of the present function would carry it to another build",
      'kept': 'an experiment on a build that may not be updated (v131072), six words asserted around the site; convert if it is ever turned on by default',
      'checked': 'v131072 main: the gate load, the poll loop, the SleepThread call and the free x16 / x17 read by disassembly of main.elf (radare2, 2026-11-28); the rewrite of the real main writes the site'},
-    {'what': 'x18 renamed to a free register in the zstd sequence decoder and the audio worker loop (DM_X18_RENAME, on by default)', 'now': 'build', 'goal': 'game', 'purpose': 'power',
-     'why': "two functions of the v131072 main by offset and SHA-256; the rewriter proves each one (a free register, no reference into it, every call and exit) on the bytes it rewrites",
+    {'what': 'crowd CalcSkip interval, Havok Cloth ClothSkipNearest cap, and IsHideShadowOnCalcSkip shadow fade (a live-switchable bitmask A/B experiment, DM_OOT_CROWD, off by default)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "seven fixed sites in v131072 main (LODMgr::calc main+0x3b565f8 / +0x3b56a34, LODMgr::calcLODList main+0x369d74, and shadow update main+0xb0fa0 / +0xb1218 / +0xaf51c / +0xafa78) exposing the game's built-in CalcSkip interval, ClothSkip nearest-actor cap, and shadow fade for Castle Town crowd CPU/draw A/B",
+     'kept': 'an opt-in experiment (default 0 = as shipped) on a build that may not be updated (v131072), six to seven words asserted around every site; convert to function fingerprints if enabled in a preset',
+     'checked': 'v131072 main: all seven sites and their callers decompiled via zword and verified word-for-word against stock_main.elf (2026-12-09); every stub executed on ARM64 via Unicorn 2.1.4 across off, single-bit, combined, and Link-protection cases (dm/tools/tests/test_w12_oot_crowd_stubs.py)'},
+    {'what': 'x18 renamed to a free or scavenged register in hot v131072 main loops (zstd, aal audio DSP, Havok, and codec kernels; DM_X18_RENAME, on by default)', 'now': 'build', 'goal': 'game', 'purpose': 'power',
+     'why': "61 verified loop-heavy functions of the v131072 main by offset and SHA-256 (2 existing + 59 top loops >= 25 loop x18 sites, 3,076 loop x18 sites total); the rewriter proves each one on the bytes it rewrites (including W12-1 tpidr_el0 and frame-record x29 scavenging)",
      'kept': 'a build that may not be updated (v131072); a function fingerprint (as MATCH_CUTS has) would carry the rows to another build',
-     'checked': 'v131072 main: the rewrite of the real main accepts both, the proof refuses main+0x690e80 (no free register); the copy of main+0xf02e0 run in place on 3,000 of the game\'s .zs files with the same output and x18 slot as the base rewrite; the 12 re-encoded words of main+0xf02e0 equal the feasibility test\'s, which llvm-objdump checked (2026-11-29)'},
+     'checked': 'v131072 main: real patch_nso.py rewrite accepts all 61 rows with 0 refusals (main+0x690e80 still refused for stack arguments); main+0x3a61ca0 and Havok main+0x165ebe0 verified bit-exact via Unicorn 2.1.4 (dm/tools/tests/test_w12_x18_havok.py, 2026-12-09)'},
     {'what': 'dynamic resolution: full size, or a climb on the load measured at each level under the host\'s GPU headroom floor', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the game's own dynamic-resolution level function and update, found by their functions' fingerprints on any build that keeps both; switchable (DM_DYNAMIC_RESOLUTION)",
      'checked': 'v131072 main: one function with each fingerprint (the level function a leaf, x2..x11 / x16 / x17 / s0..s2 free), its callers, the update and the controller fields read by disassembly, the fields read in play (2026-11-08); the climb run natively against a model of the update and in play to full size (2026-11-09); the floor clamp run natively on a Mac (dm/gfx/tests t_drs_gpu, 2026-11-21)'},

@@ -7051,7 +7051,9 @@ static void pkg_share_put_locked(const tex_t *t, uint64_t fs, NvPkgRef *r) { ali
 // size query (textureSize / get_width) or level count of such a texture gets the host texture's, and an explicit level (textureLod) or a sampler's level clamp counts from the host's
 // first level, K levels blurrier than asked; the translated shaders say nothing of which textures they read so (docs/reference/memory.md, "Top mip levels left out on the phone")
 int nvn_sparse_pool(const void *pool);   // hle_nvn.c
-static int g_md_k = -1; static uint32_t g_md_min = 1024;
+static int g_md_k = -1; static uint32_t g_md_min = 1024, g_md_pmin = 0;
+static _Atomic int g_tu_low_flag;   // lock-free mirror of g_tu_low (set in tu_low_turn) for md_min_eff()
+static _Atomic uint64_t g_md_press_n, g_md_press_bytes;   // textures currently held dropped via DM_NVN_MIP_DROP_PRESSURE_MIN
 static __thread int t_md_sample;   // the caller samples through a texture ID's view (treg_tex), which tex_by_id remaps; anything else wants the texture whole
 static __thread int t_md_allow;    // tex_mtl_ → pkg_upload_: this upload may leave the top levels out (1); 2: it may not, the texture was made whole before (md_no); 0: not a texture ID's sample
 static __thread int t_pkg_edge_poll;   // tex_mtl_ → pkg_upload_: protect interior whole pages only while edge_poll is active
@@ -7060,20 +7062,40 @@ static _Atomic uint64_t g_md_live_n, g_md_live_bytes, g_md_uploads, g_md_skip_by
 // per game if logs or the picture show trouble). DM_NVN_MIP_DROP=0 turns it off, =2 drops two
 #if TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
 #define MD_DEFAULT_K 1
+#define MD_DEFAULT_PRESSURE_MIN 576u
 #else
 #define MD_DEFAULT_K 0
+#define MD_DEFAULT_PRESSURE_MIN 0u
 #endif
 static int md_k(void) {
     if (g_md_k < 0) {
-        const char *e = getenv("DM_NVN_MIP_DROP"), *m = getenv("DM_NVN_MIP_DROP_MIN"); int k = e ? atoi(e) : MD_DEFAULT_K;
+        const char *e = getenv("DM_NVN_MIP_DROP"), *m = getenv("DM_NVN_MIP_DROP_MIN"), *pm = getenv("DM_NVN_MIP_DROP_PRESSURE_MIN");
+        int k = e ? atoi(e) : MD_DEFAULT_K;
         if (m && atoi(m) >= 64) g_md_min = (uint32_t)atoi(m);
+        if (pm && *pm) {
+            int pv = atoi(pm);
+            g_md_pmin = pv >= 64 ? (uint32_t)pv : 0u;
+        } else if (!m || !*m) {
+            g_md_pmin = MD_DEFAULT_PRESSURE_MIN;
+        }
+        if (g_md_pmin >= g_md_min) g_md_pmin = 0u;
         if (k < 0) k = 0;
         if (k > 2) k = 2;
-        if (k) MLOG("DM_NVN_MIP_DROP=%d: block-compressed 2D textures uploaded from their storage, %u texels or larger, with a whole mip chain, are made without their top %d level%s while only texture IDs sample them",
-                    k, g_md_min, k, k > 1 ? "s" : "");
+        if (k) {
+            char pnote[96] = "";
+            if (g_md_pmin) snprintf(pnote, sizeof pnote, " (or %u under low headroom, DM_NVN_MIP_DROP_PRESSURE_MIN)", g_md_pmin);
+            MLOG("DM_NVN_MIP_DROP=%d: block-compressed 2D textures uploaded from their storage, %u texels or larger%s, with a whole mip chain, are made without their top %d level%s while only texture IDs sample them",
+                 k, g_md_min, pnote, k, k > 1 ? "s" : "");
+        }
         g_md_k = k;
     }
     return g_md_k;
+}
+static inline uint32_t md_min_eff(void) {
+    return (g_md_pmin && atomic_load_explicit(&g_tu_low_flag, memory_order_relaxed)) ? g_md_pmin : g_md_min;
+}
+static inline uint32_t md_min_lowest(void) {
+    return g_md_pmin ? g_md_pmin : g_md_min;
 }
 static uint64_t md_bytes(const tex_t *t, unsigned k) {   // the bytes of t's levels 0 .. k - 1, every layer
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); uint64_t n = 0;
@@ -7100,10 +7122,14 @@ static const char *const mdr_name[MDR_N] = {"not block-compressed", "not 2D or a
 //    its last level the game's last, so a sample with derivatives reads what it did for a whole chain; but an engine that cuts a chain short often samples it by explicit level
 //    (an atlas, a lookup), where the drop is K levels blurrier (the mip drop's open risk, more likely here). Ocarina's "not a whole mip chain" was 9,862 uploads, 41,733 MB of top
 //    levels in all (re-uploads counted each time); how many stop early and how many have 1-2 levels, this line now says. Off until a device A/B shows the picture is unchanged
-static int g_md_cflag = -1, g_md_partial = -1, g_md_protect = -1;
+static int g_md_cflag = -1, g_md_partial = -1, g_md_protect = -1, g_md_odd = -1;
 static int md_cflag_on(void) { if (g_md_cflag < 0) { const char *e = getenv("DM_NVN_MIP_DROP_COMPRESSIBLE"); g_md_cflag = !e || atoi(e) != 0; } return g_md_cflag; }
 static int md_partial_on(void) { if (g_md_partial < 0) { const char *e = getenv("DM_NVN_MIP_DROP_PARTIAL"); g_md_partial = e && atoi(e) != 0; } return g_md_partial; }
 static int md_protect_on(void) { if (g_md_protect < 0) { const char *e = getenv("DM_NVN_MIP_DROP_PROTECT"); g_md_protect = !e || atoi(e) != 0; } return g_md_protect; }
+// Odd-dimension mip drop (DM_NVN_MIP_DROP_ODD, on by default; =0 requires power-of-2^k even sides):
+// For any positive integer w, max(1, (w >> k) >> l) == max(1, w >> (k + l)) holds bit-exact at every mip level l,
+// unlocking odd-sized BC/ASTC arrays such as Ocarina of Time's 1365x1365x90 MaterialAlb/MaterialCmb (113 MB).
+static int md_odd_on(void) { if (g_md_odd < 0) { const char *e = getenv("DM_NVN_MIP_DROP_ODD"); g_md_odd = !e || !*e || atoi(e) != 0; } return g_md_odd; }
 // Zero-filename Normal-Map & HD 16:9 UI-Card Guard (PC3 H1_V2, validated across 15,747 Switch 1 + Switch 2 eligible textures:
 // 99.78% Precision, 99.90% Normal-Map Recall, 0.08% FPR, O(1) header-only with 0 memory reads).
 static inline int md_is_protected_semantic(const tex_t *t) {
@@ -7123,13 +7149,15 @@ static _Atomic uint64_t g_md_ext_n[3], g_md_ext_bytes[3];
 static unsigned md_ext_of(const tex_t *t) {
     if (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) return 1;
     uint32_t big = MAX(t->d.width, t->d.height), n = t->d.levels;
-    return n && (big >> (n - 1)) > 4 ? 2 : 0;
+    if (n && (big >> (n - 1)) > 4) return 2;
+    if (big < g_md_min) return 3;   // admitted via DM_NVN_MIP_DROP_PRESSURE_MIN
+    return 0;
 }
 static _Atomic uint64_t g_mdr_n[MDR_N], g_mdr_bytes[MDR_N];   // uploads that kept every level, by reason, and the bytes of their top K levels (what leaving them out would have saved)
 static _Atomic uint32_t g_mdr_flags_mask; static _Atomic uint64_t g_mdr_samples_n;   // which disallowed flag bits (past MINIMAL_LAYOUT, IMAGE and COMPRESSIBLE) and multisampled uploads hit MDR_FLAGS
 static _Atomic uint64_t g_mdr_chain_1, g_mdr_chain_2;   // 1-level vs 2-level uploads counted under MDR_CHAIN
 // The reason t itself cannot be made without its top k levels (MDR_*), or -1: every reason md_pick checks of the texture, the floor last
-static int md_shape_why(const tex_t *t, unsigned k) {
+static int md_shape_why_floor(const tex_t *t, unsigned k, uint32_t floor_dim) {
     if (!fmt_compressed(t->d.format)) return MDR_FORMAT;
     if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_ARRAY) return MDR_TARGET;
     if (t->pool && nvn_sparse_pool(t->pool)) return MDR_SPARSE;   // before MDR_FLAGS so a sparse-pool texture carrying NVN_TEXTURE_FLAGS_SPARSE is counted as sparse, not flags
@@ -7143,10 +7171,13 @@ static int md_shape_why(const tex_t *t, unsigned k) {
     if (n > fit || n < k + 2) return MDR_CHAIN;
     if ((big >> (n - 1)) > 4 && !md_partial_on()) return MDR_SHORT;
     int bw, bh; if (!nvn_fmt_bpb(t->d.format, &bw, &bh)) return MDR_FORMAT;
-    if (MIN(w, h) < (16u << k) || ((w | h) & ((1u << k) - 1)) || (w % bw == 0 && (w >> k) % bw) || (h % bh == 0 && (h >> k) % bh)) return MDR_SHAPE;
+    if (MIN(w, h) < (16u << k) || (!md_odd_on() && ((w | h) & ((1u << k) - 1))) || (w % bw == 0 && (w >> k) % bw) || (h % bh == 0 && (h >> k) % bh)) return MDR_SHAPE;
     if (md_protect_on() && md_is_protected_semantic(t)) return MDR_SEMANTIC;
-    if (big < g_md_min) return MDR_FLOOR;
+    if (big < floor_dim) return MDR_FLOOR;
     return -1;
+}
+static int md_shape_why(const tex_t *t, unsigned k) {
+    return md_shape_why_floor(t, k, md_min_eff());
 }
 // The top levels this upload of t leaves out (0: all of them made), and with DM_NVN_MIP_DROP on, why not when none (*why, MDR_*; -1 when it drops them). path: the upload's own
 // reason, MDR_DRAWN or MDR_UNTRACKED, or -1; t_md_allow set by the caller
@@ -7204,6 +7235,10 @@ static void md_ext_text(char *out, size_t n) {
     for (int e = 1; e < 3 && o >= 0 && (size_t)o < n; e++) if (on[e])
         o += snprintf(out + o, n - (size_t)o, "%s through %s %llu (%llu MB)", o ? "," : "; of those held now,", sw[e], (unsigned long long)atomic_load(&g_md_ext_n[e]),
                       (unsigned long long)(atomic_load(&g_md_ext_bytes[e]) >> 20));
+    uint64_t pn = atomic_load_explicit(&g_md_press_n, memory_order_relaxed);
+    if (pn && o >= 0 && (size_t)o < n)
+        o += snprintf(out + o, n - (size_t)o, "%s through DM_NVN_MIP_DROP_PRESSURE_MIN %llu (%llu MB)", o ? "," : "; of those held now,",
+                      (unsigned long long)pn, (unsigned long long)(atomic_load_explicit(&g_md_press_bytes, memory_order_relaxed) >> 20));
 }
 // The top levels t's host texture mt lacks: 0 for every texture md_pick did not shrink (its size is the game's)
 static unsigned md_levels(const tex_t *t, id<MTLTexture> mt) {
@@ -7213,7 +7248,8 @@ static unsigned md_levels(const tex_t *t, id<MTLTexture> mt) {
 }
 static void md_forget(uint64_t bytes, unsigned ext) {
     atomic_fetch_sub(&g_md_live_n, 1); atomic_fetch_sub(&g_md_live_bytes, bytes);
-    if (ext) { atomic_fetch_sub(&g_md_ext_n[ext], 1); atomic_fetch_sub(&g_md_ext_bytes[ext], bytes); }
+    if (ext == 3) { atomic_fetch_sub(&g_md_press_n, 1); atomic_fetch_sub(&g_md_press_bytes, bytes); }
+    else if (ext) { atomic_fetch_sub(&g_md_ext_n[ext], 1); atomic_fetch_sub(&g_md_ext_bytes[ext], bytes); }
 }
 // After pk->tex was made: counts what it lacks (the memory line's mip drop figures)
 static void md_note(NvPkg *pk, const tex_t *t) {
@@ -7222,7 +7258,8 @@ static void md_note(NvPkg *pk, const tex_t *t) {
     unsigned ext = k ? md_ext_of(t) : 0;
     if (k) {
         atomic_fetch_add(&g_md_live_n, 1); atomic_fetch_add(&g_md_live_bytes, saved);
-        if (ext) { atomic_fetch_add(&g_md_ext_n[ext], 1); atomic_fetch_add(&g_md_ext_bytes[ext], saved); }
+        if (ext == 3) { atomic_fetch_add(&g_md_press_n, 1); atomic_fetch_add(&g_md_press_bytes, saved); }
+        else if (ext) { atomic_fetch_add(&g_md_ext_n[ext], 1); atomic_fetch_add(&g_md_ext_bytes[ext], saved); }
         uint64_t u = atomic_fetch_add(&g_md_uploads, 1) + 1; atomic_fetch_add(&g_md_skip_bytes, saved);
         if (u <= 3) MLOG("mip drop: texture ser=%llu %ux%u%s format %#x levels %u made as %lux%lu with %lu levels (%llu KB less)", (unsigned long long)t->serial, t->d.width, t->d.height,
                          t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY ? " array" : "", t->d.format, t->d.levels, (unsigned long)pk->tex.width, (unsigned long)pk->tex.height,
@@ -14222,7 +14259,7 @@ static int tidle_src_why(const tex_t *t) {   // whether t's storage holds its co
     if (!t->L.size) return TW_STORAGE;
     if (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) return TW_DISPLAY;
     int strict = tidle_pkg_on(), k = strict ? md_k() : 0;   // =0: the rules before packaged textures, as they were
-    if (k && md_shape_why(t, (unsigned)k) < 0) return TW_MIPDROP;
+    if (k && md_shape_why_floor(t, (unsigned)k, md_min_lowest()) < 0) return TW_MIPDROP;
     if (tex_storage_ok(t, 0)) return TW_OK;
     if (!t->has_layout || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) ||
         (t->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) return TW_STORAGE;
@@ -21867,6 +21904,7 @@ static void tu_low_trim_ask(void) {
 // with it, for a load burst (tu_burst_read), and a low spell's start asks for the cache trim (tu_low_trim_ask)
 static void tu_low_turn(int low) {   // a low spell's start or end (tu_low_now)
     g_tu_low = low;
+    atomic_store_explicit(&g_tu_low_flag, low, memory_order_relaxed);
     uint64_t f = atomic_load(&g_cur_frame);
     if (low) {
         g_tu_spell.n = g_tu_press_n; g_tu_spell.bytes = g_tu_press_bytes; g_tu_spell.frame = f; g_tu_spell.at = g_tu_now;

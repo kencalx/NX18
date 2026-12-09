@@ -2837,6 +2837,7 @@ typedef struct acq_defer acq_defer_t;
 static void acq_defer_ref(acq_defer_t *aw);
 static void acq_defer_unref_take(acq_defer_t *aw, uint64_t *tk, uint64_t *nx);
 static void acq_defer_snap(acq_defer_t *aw, uint64_t *tk, uint64_t *nx, uint64_t *gf);
+void nvn_frame_wg_join_worker(const char *who);
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     ((queue_t *)q)->submits++;
@@ -2974,6 +2975,7 @@ DM_LINE(pthread_mutex_t, g_rt_mu, PTHREAD_MUTEX_INITIALIZER);
 #define g_rt_mu (g_rt_mu_line_.g_rt_mu)
 static mach_port_t g_rt_port;   // the thread the policy was last set on (g_rt_th), with a send right of our own; 0 = none
 static _Atomic uint64_t g_acq_moves;   // acquires on another thread than the acquire before
+static _Atomic uint64_t g_rt_over;     // main-thread frames whose CPU time exceeded declared g_rt_comp_ms
 static _Atomic uint64_t g_rt_frame_ns;   // the present thread's real-time period (rt_period_ns at the acquire, whether or not DM_RT=0), which the replay threads declare (nvn_rtw_tick); 0 = none yet
 static nvn_rtw *g_rtw[4]; static int g_nrtw;   // the replay threads whose time-constraint policy is set (nvn_rtw_tick), under g_rt_mu: the thread policy line reads each
 static void th_name(pthread_t th, char *out, size_t n) { out[0] = 0; pthread_getname_np(th, out, n); if (!out[0]) snprintf(out, n, "thread %#x", (unsigned)pthread_mach_thread_np(th)); }
@@ -2988,6 +2990,8 @@ static int present_unpaced(const win_t *o);
 static int link_wait(const win_t *o, uint64_t timeout_ns);
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
+__attribute__((weak)) void dm_guest_work_qos_counts(unsigned *ui, unsigned *in, unsigned *ut, unsigned *other) { if (ui) *ui = 0; if (in) *in = 0; if (ut) *ut = 0; if (other) *other = 0; }
+__attribute__((weak)) void dm_thread_promote_display_qos(void) {}
 int mtl_probe_ramp_on(void);   // nvn_mtl.m: DM_FSTEP_PROBE_RAMP (default on; ab with DM_AB)
 int mtl_fstep_gpu_retry_on(void);   // nvn_mtl.m: DM_FSTEP_GPU_RETRY (default on; ab with DM_AB)
 __attribute__((weak)) void dm_yield_top(char *out, size_t n) { if (n) snprintf(out, n, "-"); }   // hle_thread.c: the threads that yielded most since the last call; none in graphics unit tests
@@ -3292,6 +3296,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     uint64_t at = *idx < 4 ? o->avail[*idx] : 0, rtp = 0, rtp_own = 0;
     { static pthread_t acq_th; if (!pthread_equal(acq_th, pthread_self())) { if (acq_th) atomic_fetch_add_explicit(&g_acq_moves, 1, memory_order_relaxed); acq_th = pthread_self(); } }   // rt_policy_line counts them
     dm_thread_acquire_mark();   // every acquire, not only when the pthread changes: a new acquirer can reuse an exited guest thread's pthread_t (a TLS read and a compare)
+    dm_thread_promote_display_qos();
     dm_tcore_sample(DM_TCORE_MAIN, atomic_load_explicit(&g_frame, memory_order_relaxed));   // the threads line's core placement (at most once a frame)
     if (!det) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
         static uint64_t rt_period; uint64_t period = present_period(o); rtp = rt_period_ns(o, period); rtp_own = rtp;
@@ -3967,7 +3972,16 @@ static void rt_policy_line(unsigned wn, uint32_t wq) {
         pchk = chk; pdem = dem;
         if (nvn_replay_rt() && w > 0 && (size_t)w < sizeof who) rtw_states(who + w, sizeof who - (size_t)w);
     }
-    LOG("[nvn] thread policy: main thread real-time computation %.2f ms / period %.2f ms, real-time policy %s, current priority %d (base %d, policy %d); %u worker threads QoS %#x; present QoS %#x%s", g_rt_comp_ms, g_rt_period_ms, st, okx ? xi.pth_curpri : -1, okx ? xi.pth_priority : -1, okx ? xi.pth_policy : -1, wn, wq, mtl_present_qos(), who);
+    char wqs[96];
+    if (wq == UINT32_MAX && wn) {
+        unsigned q_ui = 0, q_in = 0, q_ut = 0, q_oth = 0;
+        dm_guest_work_qos_counts(&q_ui, &q_in, &q_ut, &q_oth);
+        if (q_oth) snprintf(wqs, sizeof wqs, "mixed (UI %u / IN %u / UT %u / other %u)", q_ui, q_in, q_ut, q_oth);
+        else snprintf(wqs, sizeof wqs, "mixed (UI %u / IN %u / UT %u)", q_ui, q_in, q_ut);
+    } else snprintf(wqs, sizeof wqs, "%#x", wq);
+    static uint64_t prt_over; uint64_t rto = atomic_load_explicit(&g_rt_over, memory_order_relaxed), rto_d = rto - prt_over; prt_over = rto;
+    char ovs[64] = ""; if (rto_d) snprintf(ovs, sizeof ovs, ", %llu frames past it", (unsigned long long)rto_d);
+    LOG("[nvn] thread policy: main thread real-time computation %.2f ms / period %.2f ms, real-time policy %s, current priority %d (base %d, policy %d)%s; %u worker threads QoS %s; present QoS %#x%s", g_rt_comp_ms, g_rt_period_ms, st, okx ? xi.pth_curpri : -1, okx ? xi.pth_priority : -1, okx ? xi.pth_policy : -1, ovs, wn, wqs, mtl_present_qos(), who);
 }
 // The translation detail line's split of the submit cost and its waits (DM_FIELD_LOG on; logging only), per frame of the window: the game threads' command copy (nvn_queue_submit) and the
 // rest, the replay's (nq_worker's nodes and presents), in CPU and wall time, which add up to the line's own CPU and wall; then the wall time waited for g_sub_mu by the game's submits
@@ -4111,6 +4125,11 @@ static void slow_emit(uint64_t f) {
 // a real-time thread that exceeds its declared computation gets demoted by the system, and the performance controller also sets frequency from the declaration (this declaration is how the system learns the frame deadline and the workload).
 // DM_RT_COMP=<ms> fixes the declaration; default auto = every 120 frames take the larger of 1.25 × the p90 and 1.1 × the peak of this thread's per-frame CPU time and re-declare if it differs from the declared value by > 15% (capped at 0.9 × period).
 // DM_RT=0 leaves the acquire thread on the standard policy (its QoS only), for power A/B: the real-time declaration is how the performance controller learns the frame deadline, and it may hold the clock up for it
+static __thread int t_fwg_joined;    // per-thread guard: dm_frame_wg_join is called at most once per thread
+// Join the frame workgroup from dedicated NVN worker threads (NVN queue replay, dm-encode) independent of replay_rt.
+void nvn_frame_wg_join_worker(const char *who) {
+    if (!t_fwg_joined && frame_wg_on()) { t_fwg_joined = 1; dm_frame_wg_join(who); }
+}
 static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: the present thread gets no time-constraint policy (QoS only)"); } return v; }
 static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
     if (!rt_on()) return;
@@ -4129,7 +4148,7 @@ static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
             g_rt_port = mach_port_mod_refs(mach_task_self(), p, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS ? p : 0;
             g_rt_th = pthread_self(); th_name(g_rt_th, g_rt_name, sizeof g_rt_name);
             pthread_mutex_unlock(&g_rt_mu);
-            if (frame_wg_on()) { char nm[64]; th_name(pthread_self(), nm, sizeof nm); dm_frame_wg_join(nm); }   // once per thread: frame_wg.c keeps each thread's first answer (a thread the acquire comes back to)
+            if (frame_wg_on() && !t_fwg_joined) { t_fwg_joined = 1; char nm[64]; th_name(pthread_self(), nm, sizeof nm); dm_frame_wg_join(nm); }   // once per thread
         }
     }
     // The first 20 declarations, then each whose count is a power of two: a game that changes its present interval every frame changes the period with it, and this line came with
@@ -4139,19 +4158,37 @@ static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
         LOG("[nvn] present thread time-constraint policy (period %.3f ms, computation %.3f ms) %s%s", period_ns / 1e6, comp_ns / 1e6, kr == KERN_SUCCESS ? "set" : "failed to set",
             n > 20 ? " (declarations past the 20th are written at powers of two)" : "");
 }
-static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // −1 = auto
+static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // -1 = auto
 // The fixed value, or in auto mode the computation declared so far (auto's starting value of 2 ms only the first time): a reset to 2 ms at each period change under-declared the thread until the next p90
 static void set_time_constraint(uint64_t period_ns) { int f = rt_comp_fixed_ms(); set_time_constraint_comp(period_ns, f > 0 ? (uint64_t)f * 1000000ull : g_rt_comp_ms > 0 ? (uint64_t)(g_rt_comp_ms * 1e6) : 2000000ull); }
-// Called every frame at acquire: records this thread's CPU time since the last call; in auto mode re-declares based on p90
+// Immediate overrun boost for the acquiring thread (matches nvn_rtw_tick): returns the raised computation in ms (> cur_ms), or 0 if no immediate raise is needed.
+static double rt_comp_overrun_ms(double frame_ms, double cur_ms, double period_ms) {
+    if (frame_ms <= cur_ms || period_ms <= 0.0) return 0.0;
+    double cap = period_ms * 0.9, c = frame_ms * 1.1;
+    if (c < 1.0) c = 1.0;
+    if (c > cap) c = cap;
+    return c > cur_ms ? c : 0.0;
+}
+// Called every frame at acquire: records this thread's CPU time since the last call; in auto mode raises immediately on overrun and re-declares every 120 frames based on p90/peak
 static void rt_comp_tick(uint64_t period_ns) {
     if (rt_comp_fixed_ms() > 0 || !period_ns || !g_rt_comp_ms) return;
-    static uint64_t last; static double win[120]; static int n;
-    uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); if (!last) { last = c; return; }
-    win[n++] = (double)(c - last) / 1e6; last = c;
+    static pthread_t last_th; static uint64_t last; static double win[120]; static int n;
+    pthread_t self = pthread_self();
+    uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    if (!last || !pthread_equal(last_th, self)) { last_th = self; last = c; n = 0; return; }
+    double frame_ms = c > last ? (double)(c - last) / 1e6 : 0.0;
+    last = c;
+    // Raise immediately when a heavy scene step (e.g. Castle Town entry) exceeds declared RT computation instead of overrunning for up to 119 frames
+    if (frame_ms > g_rt_comp_ms && pthread_equal(g_rt_th, self)) {
+        atomic_fetch_add_explicit(&g_rt_over, 1, memory_order_relaxed);
+        double boost = rt_comp_overrun_ms(frame_ms, g_rt_comp_ms, period_ns / 1e6);
+        if (boost > 0.0) set_time_constraint_comp(period_ns, (uint64_t)(boost * 1e6));
+    }
+    win[n++] = frame_ms;
     if (n < 120) return;
     double v[120]; memcpy(v, win, sizeof v); qsort(v, 120, sizeof *v, dcmp); n = 0;
-    // Also the window's peak: every frame that ran past the declaration stalled the thread for 30–60 ms. Dark Souls Remastered's render thread needs 1.9–2.0 ms a frame with one or
-    // two frames in 120 near 4.4 ms; declared at 2.5 ms (p90 × 1.25) it stalled about once a second, at 30 fps and at 60; declared above the peak it held 60 fps at the same CPU energy
+    // Also the window's peak: every frame that ran past the declaration stalled the thread for 30-60 ms. Dark Souls Remastered's render thread needs 1.9-2.0 ms a frame with one or
+    // two frames in 120 near 4.4 ms; declared at 2.5 ms (p90 x 1.25) it stalled about once a second, at 30 fps and at 60; declared above the peak it held 60 fps at the same CPU energy
     double p90 = v[107], comp = fmax(p90 * 1.25, v[119] * 1.1), cap = period_ns * 0.9 / 1e6; if (comp > cap) comp = cap; if (comp < 1) comp = 1;
     if (comp > g_rt_comp_ms * 1.15 || comp < g_rt_comp_ms * 0.85) set_time_constraint_comp(period_ns, (uint64_t)(comp * 1e6));
 }
@@ -4194,7 +4231,7 @@ static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) {
         if (g_nrtw < (int)(sizeof g_rtw / sizeof *g_rtw)) g_rtw[g_nrtw++] = w;
     }
     pthread_mutex_unlock(&g_rt_mu);
-    if (first && frame_wg_on()) dm_frame_wg_join(w->name);   // the frame workgroup: each replay thread joins at its first declaration
+    if (first && frame_wg_on() && !t_fwg_joined) { t_fwg_joined = 1; dm_frame_wg_join(w->name); }   // the frame workgroup: each replay thread joins at its first declaration if not already joined
     if (w->logged < 16) { w->logged++; LOG("[nvn] replay threads: '%s' time-constraint policy (period %.3f ms, computation %.3f ms) set%s", w->name, period_ns / 1e6, comp_ms, first ? " (the thread's first)" : w->logged == 16 ? "; later changes are not logged" : ""); }
 }
 void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
@@ -5119,6 +5156,7 @@ static const int *present_crop(const int win[4], int tw, int th, int lc[4]) {
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++;
+    dm_thread_promote_display_qos();
     if (atomic_load_explicit(&g_wa_log, memory_order_relaxed) > 0) { int a = window_active(o); atomic_fetch_add_explicit(&g_wa_at[a < 1 ? 1 : a > 4 ? 4 : a], 1, memory_order_relaxed); }   // DM_NVN_WIN_ACTIVE_LOG
     dm_ue_cvar_tick();
     nvn_heat_tick(o->presents);   // the heat ladder's own call site, for every game (nvn_heat.h)
