@@ -111,7 +111,7 @@ static void cross_case(NvShader *fa, NvShader *fb, NvShader *fc, const prog_t *p
     STEP(fa, MAGENTA, 1, 0, 0, 0, "a new memory pool encodes");                                // 9
     xpass_next();
     { void *page; if (posix_memalign(&page, getpagesize(), getpagesize())) abort(); nvn_dirty_add_range(page, getpagesize()); }
-    STEP(fa, MAGENTA, 1, 0, 0, 0, "a guest write stamp encodes");                              // 10
+    STEP(fa, MAGENTA, !P, P, 0, P, P ? "an unrelated guest write stamp reuses the block via args_dirty_ck (DM_NVN_ARGS_PARTIAL)" : "a guest write stamp encodes"); // 10
     xpass_next();
     { p_bind_buf b = {.stage=1, .index=3, .addr=(uint64_t)(uintptr_t)(mem + 0x7000), .size=64}; state_op(OP_BIND_SSBO, &b); }
     STEP(fa, MAGENTA, !P, 0, P, P, P ? "a storage binding of the stage patches the block (it has none: nothing written again)" : "a storage binding of the stage encodes");                   // 11

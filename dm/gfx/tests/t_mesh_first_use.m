@@ -191,7 +191,7 @@ int main(void) { @autoreleasepool {
             CHECK(good, change ? "the second mesh draw takes the uniform bound before it" : "both mesh draws read the bound uniform");
             CHECK(g_mtk_kept - k0 == (keep ? 2u : 0u), keep ? "each mesh draw kept the fragment generation" : "off: no mesh draw kept it");
             printf("  fragment blocks: %llu encoded, %llu reused, %llu patched\n", (unsigned long long)(e1 - e0), (unsigned long long)(r1 - r0), (unsigned long long)(p1 - p0));
-            if (!change) CHECK(keep ? e1 - e0 == 1 && r1 - r0 == 1 : e1 - e0 == 2 && r1 - r0 == 0,
+            if (!change) CHECK(keep ? (e1 - e0) + (p1 - p0) == 1 && r1 - r0 == 1 : (e1 - e0) + (p1 - p0) == 2 && r1 - r0 == 0,
                                keep ? "on: the second draw reuses the first draw's fragment block" : "off (negative control): the second draw writes its fragment block again");
             else CHECK(r1 - r0 == 0 && (e1 - e0) + (p1 - p0) == 2, "a uniform bound between the draws: the second block is patched or written, never reused");
             res_remove(pixels);

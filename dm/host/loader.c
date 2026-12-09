@@ -578,24 +578,30 @@ float dm_game_aspect(void) {
 // comes once). The environment is read under the in-game menu's lock (front.h front_env_copy; hle_fctl.c has the plain getenv one for builds without a front end)
 int front_env_copy(const char *name, char *out, size_t cap);
 static module_t *g_env_mod;
+static uint32_t g_env_warned;
+// Auxiliary switch pages for non-main modules (sdk, subsdk0..9, NROs) that carry SWITCH_STATE_OFF + ENV rows
+// without disturbing main's g_env_mod / g_env_page or dm_fps_state.
+enum { AUX_ENV_MAX = 24 };
+static struct { module_t *mod; uint8_t *page; uint32_t warned; } g_aux_env[AUX_ENV_MAX];
+static _Atomic unsigned g_aux_env_n;
+static pthread_mutex_t g_aux_env_mu = PTHREAD_MUTEX_INITIALIZER;
 enum { ENV_INSTALL, ENV_START, ENV_TICK };
-static void state_env_apply(int how) {
-    if (!g_env_mod || !g_env_page) return;
+static void state_env_apply_one(module_t *mod, uint8_t *page, uint32_t *warned, int how) {
+    if (!mod || !page) return;
     char note[512]; size_t o = 0; note[0] = 0;
-    for (int k = 0; k < g_env_mod->n_state_env; k++) {
-        const __typeof__(g_env_mod->state_env[0]) *r = &g_env_mod->state_env[k];
-        uint32_t *at = (uint32_t *)(void *)(g_env_page + r->off), val = r->def;
+    for (int k = 0; k < mod->n_state_env; k++) {
+        const __typeof__(mod->state_env[0]) *r = &mod->state_env[k];
+        uint32_t *at = (uint32_t *)(void *)(page + r->off), val = r->def;
         char e[24] = ""; int set = how != ENV_INSTALL && front_env_copy(r->name, e, sizeof e) && *e;
         if (set) {
             char *end; unsigned long x = strtoul(e, &end, 10);
             if (end != e && !*end && (!x || (x >= r->lo && x <= r->hi))) val = (uint32_t)x;
             else {   // not 0 or lo..hi: at the start the default, in game the word as it is, with one red line (not one a second)
-                static uint32_t warned;   // in game, the switches already reported (at most 16, dm.h)
                 uint32_t keep = how == ENV_TICK ? __atomic_load_n(at, __ATOMIC_RELAXED) : r->def;
-                if (how != ENV_TICK || !(warned >> k & 1)) {
+                if (how != ENV_TICK || !(*warned >> k & 1)) {
                     if (r->lo == r->hi) LOG("[RED] %s=%s: must be 0 or %u; keeping %u", r->name, e, r->lo, keep);
                     else LOG("[RED] %s=%s: must be 0 or %u to %u; keeping %u", r->name, e, r->lo, r->hi, keep);
-                    if (how == ENV_TICK) warned |= 1u << k;
+                    if (how == ENV_TICK) *warned |= 1u << k;
                 }
                 if (how == ENV_TICK) continue;
                 set = 0;
@@ -604,15 +610,43 @@ static void state_env_apply(int how) {
         if (how == ENV_TICK) {
             if (__atomic_load_n(at, __ATOMIC_RELAXED) == val) continue;
             __atomic_store_n(at, val, __ATOMIC_RELAXED);
-            LOG("%s: game switch %s=%u%s (in game)", g_env_mod->name, r->name, val, set ? "" : " (default)");
+            LOG("%s: game switch %s=%u%s (in game)", mod->name, r->name, val, set ? "" : " (default)");
             continue;
         }
         __atomic_store_n(at, val, __ATOMIC_RELAXED);
         if (how == ENV_START && o < sizeof note - 64) o += (size_t)snprintf(note + o, sizeof note - o, " %s=%u%s", r->name, val, set ? "" : " (default)");
     }
-    if (how == ENV_START && g_env_mod->n_state_env) LOG("%s: game switches%s", g_env_mod->name, note);
+    if (how == ENV_START && mod->n_state_env) LOG("%s: game switches%s", mod->name, note);
 }
-void dm_state_env_tick(uint64_t presents) { if (g_env_mod && g_env_mod->n_state_env && presents % 60 == 0) state_env_apply(ENV_TICK); }
+static void state_env_apply(int how) {
+    state_env_apply_one(g_env_mod, g_env_page, &g_env_warned, how);
+    if (atomic_load_explicit(&g_aux_env_n, memory_order_acquire)) {
+        pthread_mutex_lock(&g_aux_env_mu);
+        unsigned n = atomic_load_explicit(&g_aux_env_n, memory_order_relaxed);
+        for (unsigned i = 0; i < n; i++)
+            state_env_apply_one(g_aux_env[i].mod, g_aux_env[i].page, &g_aux_env[i].warned, how);
+        pthread_mutex_unlock(&g_aux_env_mu);
+    }
+}
+static void aux_env_remove(const module_t *m) {
+    if (!m || !atomic_load_explicit(&g_aux_env_n, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_aux_env_mu);
+    unsigned n = atomic_load_explicit(&g_aux_env_n, memory_order_relaxed);
+    for (unsigned i = 0; i < n; i++) {
+        if (g_aux_env[i].mod == m) {
+            if (i + 1 < n)
+                memmove(&g_aux_env[i], &g_aux_env[i + 1], (size_t)(n - i - 1) * sizeof g_aux_env[0]);
+            atomic_store_explicit(&g_aux_env_n, n - 1, memory_order_release);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_aux_env_mu);
+}
+void dm_state_env_tick(uint64_t presents) {
+    if (presents % 60 != 0) return;
+    if ((g_env_mod && g_env_mod->n_state_env) || atomic_load_explicit(&g_aux_env_n, memory_order_acquire))
+        state_env_apply(ENV_TICK);
+}
 static void install_fps_state(module_t *m) {
     if ((m->fps_state_off & 3) || m->fps_state_off < m->key_page_off + m->key_page_size || !mod_span_ok(m, m->fps_state_off, 0x100))
         die("%s: frame step state page out of range", m->name);
@@ -620,7 +654,7 @@ static void install_fps_state(module_t *m) {
     for (int k = 0; k < m->n_state_env; k++)
         if (m->state_env[k].off > m->size - m->fps_state_off || m->size - m->fps_state_off - m->state_env[k].off < 4)
             die("%s: game switch %s past the state page", m->name, m->state_env[k].name);
-    g_env_page = dm_fps_state; g_env_mod = m; state_env_apply(ENV_INSTALL);
+    g_env_page = dm_fps_state; g_env_mod = m; g_env_warned = 0; state_env_apply_one(m, dm_fps_state, &g_env_warned, ENV_INSTALL);
     if (m->camera_aspect && !strcmp(m->name, "main") && (!strcmp(m->build_id, "cd57b23fa4bbad65803d9788c01821ee") || !strcmp(m->build_id, "277178b7dba1b6d4949a84778d4abc58"))) {
         if (!mod_span_ok(m, m->fps_state_off, 0x6c)) die("%s: frame step state page too small for the camera aspect", m->name);
         atomic_store_explicit(&g_cam_state, dm_fps_state, memory_order_release);
@@ -713,7 +747,32 @@ static void install_switch_page(module_t *m) {
     for (int k = 0; k < m->n_state_env; k++)
         if (m->state_env[k].off > m->size - m->switch_state_off || m->size - m->switch_state_off - m->state_env[k].off < 4)
             die("%s: game switch %s past the switch page", m->name, m->state_env[k].name);
-    g_env_page = m->base + m->switch_state_off; g_fps_mod = m->name; g_env_mod = m; state_env_apply(ENV_INSTALL);
+    uint8_t *p = m->base + m->switch_state_off;
+    if (!strcmp(m->name, "main")) {
+        g_env_page = p; g_fps_mod = m->name; g_env_mod = m; g_env_warned = 0;
+        state_env_apply_one(m, p, &g_env_warned, ENV_INSTALL);
+        return;
+    }
+    pthread_mutex_lock(&g_aux_env_mu);
+    unsigned n = atomic_load_explicit(&g_aux_env_n, memory_order_relaxed);
+    for (unsigned i = 0; i < n; i++) {
+        if (g_aux_env[i].mod == m) {
+            g_aux_env[i].page = p; g_aux_env[i].warned = 0;
+            state_env_apply_one(m, p, &g_aux_env[i].warned, ENV_INSTALL);
+            pthread_mutex_unlock(&g_aux_env_mu);
+            return;
+        }
+    }
+    if (n >= AUX_ENV_MAX) {
+        static int once;
+        if (!once++) LOG("[RED] %s: too many auxiliary switch pages (max %d)", m->name, AUX_ENV_MAX);
+        pthread_mutex_unlock(&g_aux_env_mu);
+        return;
+    }
+    g_aux_env[n].mod = m; g_aux_env[n].page = p; g_aux_env[n].warned = 0;
+    state_env_apply_one(m, p, &g_aux_env[n].warned, ENV_INSTALL);
+    atomic_store_explicit(&g_aux_env_n, n + 1, memory_order_release);
+    pthread_mutex_unlock(&g_aux_env_mu);
 }
 static void install_interval_floor(module_t *m, uint64_t page_off) {
     if (!page_off || m->interval_floor < 0x40 || m->interval_floor % 4 || page_off > m->size ||
@@ -968,6 +1027,7 @@ static void nro_reset_data(module_t *m) {
 void nro_load(module_t *m) {
     pthread_rwlock_wrlock(&g_modules_mu);
     nro_reset_data(m); g_loaded[g_nloaded++] = m;
+    if (m->switch_state_off) install_switch_page(m);
     relocate(m);
     unsigned n = 0;
     for (int i = 0; i < g_nmod; i++) if (g_mod[i].loaded && !g_mod[i].alone && &g_mod[i] != m) n += rebind(&g_mod[i], m, 1);   // a module loaded alone binds nothing outside itself
@@ -980,6 +1040,7 @@ void nro_load(module_t *m) {
 void nro_load_alone(module_t *m) {
     pthread_rwlock_wrlock(&g_modules_mu);
     nro_reset_data(m); m->alone = 1;
+    if (m->switch_state_off) install_switch_page(m);
     relocs_t rl = relocs_of(m);
     unsigned nrel = rl.relr ? relr_apply(m, rl.relr, rl.relrsz, (uint64_t)m->base) : 0, nsym = 0;
     for (int t = 0; t < 2; t++)
@@ -1005,6 +1066,7 @@ void nro_unload_alone(module_t *m) {
     pthread_rwlock_wrlock(&g_modules_mu);
     if (!m->alone) die("NRO %s: unloaded alone but not loaded alone", m->name);
     if (!svc_nro_deactivate(m)) die("NRO %s: cannot unload while a mapped stack borrows its data", m->name);
+    aux_env_remove(m);
     m->alone = 0;
     pthread_rwlock_unlock(&g_modules_mu);
     LOG("NRO %s unloaded (it was loaded alone)", m->name);
@@ -1013,6 +1075,7 @@ void nro_unload_alone(module_t *m) {
 void nro_unload(module_t *m) {
     pthread_rwlock_wrlock(&g_modules_mu);
     if (!svc_nro_deactivate(m)) die("NRO %s: cannot unload while a mapped stack borrows its data", m->name);
+    aux_env_remove(m);
     for (int i = 0; i < g_nloaded; i++) if (g_loaded[i] == m) { memmove(g_loaded + i, g_loaded + i + 1, (size_t)(--g_nloaded - i) * sizeof *g_loaded); break; }
     unsigned n = 0;
     for (int i = 0; i < g_nmod; i++) if (g_mod[i].loaded && !g_mod[i].alone) n += rebind(&g_mod[i], m, 0);

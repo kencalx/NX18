@@ -17,6 +17,8 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 static int fake_file_backed(const void *p, size_t n) { (void)p; (void)n; return 1; }
+static uintptr_t g_fmem_lo, g_fmem_hi;
+static int fmem_file_backed(const void *p, size_t n) { uintptr_t a = (uintptr_t)p; return a >= g_fmem_lo && a < g_fmem_hi && n <= g_fmem_hi - a ? 1 : 0; }
 
 int main(void) { @autoreleasepool {
     mtl_init();
@@ -225,7 +227,7 @@ int main(void) { @autoreleasepool {
         fs->ab_tpl_ok = 1; fs->ab_xok = 1; fs->ab_sub = g_sub_serial; fs->ab_pass = g_pass.serial;
         fs->ab_hgen = g_args_hgen[1]; fs->ab_pkh = g_args_hgen[1]; fs->ab_gen = g_args_gen[1];
         fs->ab_ugen = g_args_ugen[1]; fs->ab_ub_seq = g_args_ugen[1]; fs->ab_ub_pgen = ub_pgen_now();
-        fs->ab_tgen = g_args_tex_gen; fs->ab_rck = g_args_seq;
+        fs->ab_sgen = g_args_ser_gen; fs->ab_dgen = g_args_dirty_gen; fs->ab_rck = g_args_seq;
         fs->ab_tu = g_tu_now; fs->ab_alt = g_alt_gen; fs->ab_vg = nvn_sparse_gen();
         // Advance submission serial, frame, and buffer write epochs (ab_xok == 1 has no copies / uniform handles): PK_XSUB must still fire within 1.0 s
         g_sub_serial++; g_pass.serial++; g_wr_epoch++; g_sbw_gen++; g_npend++;
@@ -284,6 +286,99 @@ int main(void) { @autoreleasepool {
         CHECK("alias_idle_now clamps burst at ALIAS_IDLE_MAX", alias_idle_now() <= ALIAS_IDLE_MAX);
         // Restore fence baseline for clean process exit
         g_fence = f0;
+    }
+
+    // 9. W15 #2: (a) hot in-core file-backed upload copy skips mlock/res_add; (b1) deferred UBO snapshot keeps PK_XSUB; (b2) args_dirty_ck filters unrelated AW_GWRITE
+    {
+        // (b1) ab_xok == 2 from deferred UBO copy still triggers PK_XSUB across submissions with wr/npend moves
+        mtl_sub_begin(); state_reset();
+        NvShader *fs = [NvShader new];
+        fs->stage = 1; fs->arg_len = 32;
+        fs->rf.nb = 2;
+        fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        fs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SUPPORT, .reg = 0, .aid = 1};
+        S.ubo[1][0] = (p_bind_buf){.stage = 1, .index = 0, .addr = A + 0x2000, .size = 0x100};
+        sh_lists(fs); args_pkind(fs);
+        uint64_t tpl_data[4] = {0x2222, support_gpu(), 0, 0};
+        fs->ab_buf = zero_bank();
+        fs->ab_tpl = malloc(32); fs->ab_tpl_len = 32; memcpy(fs->ab_tpl, tpl_data, 32);
+        fs->ab_tpl_ok = 1; fs->ab_xok = 2; args_xpass_stamp(fs);
+        fs->ab_sub = g_sub_serial; fs->ab_pass = g_pass.serial;
+        fs->ab_hgen = g_args_hgen[1]; fs->ab_pkh = g_args_hgen[1]; fs->ab_gen = g_args_gen[1];
+        fs->ab_ugen = g_args_ugen[1]; fs->ab_ub_seq = g_args_ugen[1]; fs->ab_ub_pgen = ub_pgen_now();
+        fs->ab_sgen = g_args_ser_gen; fs->ab_dgen = g_args_dirty_gen; fs->ab_rck = g_args_seq;
+        fs->ab_tu = g_tu_now; fs->ab_alt = g_alt_gen; fs->ab_vg = nvn_sparse_gen();
+        g_sub_serial++; g_pass.serial++; g_wr_epoch++; g_npend++;
+        uint64_t tm = 0, sm = 0; uint32_t im = 0;
+        int pk_ubo_snap = args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im);
+        CHECK("PK_XSUB stays active across deferred UBO copy (ab_xok == 2 with ab_tpl_ok == 1)", (pk_ubo_snap & (PK_XSUB | PK_UBO)) == (PK_XSUB | PK_UBO));
+        g_npend--;
+
+        // (b2) args_dirty_ck: clean non-packaged texture passes after unrelated nvn_dirty_now() tick; dirtied WP-tracked packaged texture fails
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> clean_mt = [g_dev newTextureWithDescriptor:td];
+        tex_t t_clean = {.magic = MAGIC('T', 'E', 'X', 0), .has_layout = 1, .serial = 889901};
+        t_clean.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&t_clean.d, &t_clean.L);
+        res_add(clean_mt); serial_put(t_clean.serial, clean_mt);
+        mtl_reg_tex(301, &t_clean, NULL);
+        // Resolve once so g_treg[301].view is populated (non-packaged: view_pkg == 0)
+        void *tv = NULL; unsigned tt = 0, tpf = 0;
+        rmu_lock(); tex_fast_rid_tp(301, &tv, &tt, &tpf); rmu_unlock();
+        NvShader *f_tex = [NvShader new];
+        f_tex->stage = 1; f_tex->arg_len = 16;
+        f_tex->rf.nb = 1; f_tex->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .aid = 0, .dtt = MTLTextureType2D};
+        S.tex[1][0] = 301;
+        nvn_dirty_tick();
+        uint64_t h0 = g_stat_args_dck_hit, m0 = g_stat_args_dck_miss;
+        CHECK("args_dirty_ck passes for clean non-packaged texture after unrelated dirty tick", args_dirty_ck(f_tex, 1) == 1 && g_stat_args_dck_hit == h0 + 1);
+        // Simulate a dirtied WP-tracked packaged texture (view_pkg == 1, view_dirty stale, view_wp == NULL -> seq mismatch)
+        rmu_lock(); g_treg[301].view_pkg = 1; g_treg[301].view_dirty = 0; g_treg[301].view_wp = NULL; rmu_unlock();
+        CHECK("args_dirty_ck fails when bound packaged texture WP span is not clean", args_dirty_ck(f_tex, 1) == 0 && g_stat_args_dck_miss == m0 + 1);
+        mtl_reg_tex(301, NULL, NULL);
+        mtl_wait(mtl_sub_commit(), 5000000000ull);
+
+        // (a) Hot in-core file-backed up_big_src copies into pooled shared block (0 mlock/fwire) vs cold invalidated file pages using zero-copy + fwire
+        size_t big_sz = BIG_MIN;
+        char fpath[] = "/tmp/t_w15_upsrc.XXXXXX"; int fd = mkstemp(fpath);
+        CHECK("created temp file for up_big_src test", fd >= 0);
+        if (fd >= 0) {
+            unlink(fpath);
+            if (ftruncate(fd, (off_t)big_sz) == 0) {
+                uint8_t *fmem = mmap(NULL, big_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (fmem != MAP_FAILED) {
+                    mtl_pool_add(fmem, big_sz);
+                    g_fmem_lo = (uintptr_t)fmem; g_fmem_hi = g_fmem_lo + big_sz;
+                    g_fwire_backed_hook = fmem_file_backed;
+                    // Touch 1 MiB hot range so every page is MINCORE_INCORE
+                    size_t up_len = 1u << 20;
+                    memset(fmem, 0x5c, up_len);
+                    mtl_sub_begin(); up_begin();
+                    uint64_t copy0 = atomic_load(&g_up_src_copy_n), zc0 = g_up_big_srcs;
+                    res_mu_lock(); size_t fw0 = g_nfwire; res_mu_unlock();
+                    uint64_t mo = 0;
+                    id<MTLBuffer> b_hot = up_big_src((uint64_t)(uintptr_t)fmem, up_len, &mo, 1);
+                    res_mu_lock(); size_t fw1 = g_nfwire; res_mu_unlock();
+                    CHECK("hot in-core file-backed up_big_src copies into shared block with 0 fwire/zero-copy", b_hot != nil && atomic_load(&g_up_src_copy_n) == copy0 + 1 && g_up_big_srcs == zc0 && fw1 == fw0);
+                    CHECK("copied shared block bytes match guest memory", b_hot && ((const uint8_t *)b_hot.contents)[mo] == 0x5c && ((const uint8_t *)b_hot.contents)[mo + up_len - 1] == 0x5c);
+                    // Invalidate a second 1 MiB region so pages are cold (not MINCORE_INCORE) -> must fall back to zero-copy + fwire
+                    uint8_t *cold = fmem + (4u << 20);
+                    memset(cold, 0x3a, up_len); msync(cold, up_len, MS_SYNC); msync(cold, up_len, MS_INVALIDATE);
+                    id<MTLBuffer> b_cold = up_big_src((uint64_t)(uintptr_t)cold, up_len, &mo, 1);
+                    res_mu_lock(); size_t fw2 = g_nfwire; res_mu_unlock();
+                    CHECK("cold file-backed up_big_src falls back to zero-copy + fwire", b_cold != nil && g_up_big_srcs == zc0 + 1 && fw2 > fw1);
+                    up_flush();
+                    mtl_wait(mtl_sub_commit(), 5000000000ull);
+                    mtl_drain();
+                    g_fwire_backed_hook = NULL;
+                    int np = 0; up_src_pool_release(&np); res_commit();
+                    mtl_pool_del(fmem); mtl_drain();
+                    munmap(fmem, big_sz);
+                }
+            }
+            close(fd);
+        }
     }
 
     // 7. Microbenchmark (T_W13_BENCH=1)

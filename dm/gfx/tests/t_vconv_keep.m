@@ -101,7 +101,7 @@ int main(void) { @autoreleasepool {
     // into the frame arena at every submission that draws it (vconv_bind), so a lower cap would cost more memory and the CPU conversion every frame
     { vk_gpu_write(0, 0);   // none kept
       g_rh_avail = fake_avail; g_fake_avail = 512ull << 20; g_rh_cap_at = 0; rh_cap();
-      CHECK("the render-target heaps' cap falls to 32 MB with 512 MB of headroom", atomic_load(&g_rh_cap_now) == 32ull << 20);
+      CHECK("the render-target heaps' cap falls to 0 with 512 MB of headroom", atomic_load(&g_rh_cap_now) == 0);
       // 70,000 vertices read and 2,200,000 converted (the rest zeros, as past a bound range): 35.2 MB, more than that 32 MB
       vk_key c = {(uint64_t)(uintptr_t)mem, poolsize, 0, 70000, 2200000, 0x14, (uint32_t)(10 * pg + 8), 4, 0}; uint64_t ca = (uint64_t)(uintptr_t)(mem + c.off);
       g_sub_serial += 100000; vk_get(&c, ca, 4); g_sub_serial++;

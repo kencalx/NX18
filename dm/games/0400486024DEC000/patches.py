@@ -206,28 +206,32 @@ def ratio_carries(ctx):
         ctx.put(site, [B(site, start)], f'{what}: floor of it plus the fraction carried in state +{off:#x}, instead of truncated (40 fps: a ratio of 1.5)')
 
 
-# Crowd simulation throttlers (DM_OOT_CROWD, a live-switchable bitmask A/B experiment, off by default; state +0x2c0, decimal 0 or 1..31, refreshed ~1/s by dm_state_env_tick).
+# Crowd simulation throttlers (DM_OOT_CROWD, a live-switchable bitmask A/B experiment, off by default; state +0x2c0, decimal 0 or 1..63, refreshed ~1/s by dm_state_env_tick).
 # Castle Town (Market_Child) loads dozens of Npc_Hylia_* actors (DisplayRadius=80m, CalcRadius=80m, IsAreaCullingDisable=true), driving BaseProcExecutor0/1 to ~248 ms/s and
 # inflating dynamic draw calls from ~744 to ~2,665/frame (62.21 M replay instructions). Rather than hiding or popping out actors, these 7 stubs expose OOT's own built-in Owl /
 # LODMgr (g_4c823a0, calc at main+0x3b54d30, child list at main+0x369b00) and LocalDepthShadowParam (main+0xadbe0) throttlers, keeping every actor 100% visible (zero pop-in) and
 # keeping Link (Player) and active event/cutscene actors untouched:
 #  - bit 0 (1): staggered 30 Hz CalcSkip + PhysicsSkip (CalcIntervalOnCalcSkipForce >= 2) at main+0x3b565f8 for mid/far crowd actors (w21 >= 2, mArea in 1..4) that already passed
-#    LODMgr's (mStateFlags & 0x200000028f) == 0x80 gate (EnableCalcSkip=true, zero disable/player/event flags). AreaNear (mArea == 5, w21 == 1) and invalid (w21 == 0) stay 60 Hz.
-#    Uses the game's own (actor_id - frame_counter) % interval divider so half the crowd updates on even frames and half on odd frames, also triggering ClothSkip on skipped frames.
+#    LODMgr's (mStateFlags & 0x200000028f) == 0x80 gate (EnableCalcSkip=true, zero disable/player/event flags). AreaNear (mArea == 5, w21 == 1) and invalid (w21 == 0) stay 60 Hz
+#    unless bit 5 is set. Uses the game's own (actor_id - frame_counter) % interval divider so half the crowd updates on even frames and half on odd frames, also triggering ClothSkip.
 #  - bit 1 (2): Havok Cloth ClothSkipNearest cap (max 1 nearest slot per priority bucket instead of 6, across 3 buckets) at main+0x3b56a34 (main list, x25) and main+0x369d74
 #    (child list, x21), ONLY for crowd actors passing (mStateFlags & 0x200000028f) == 0x80 with bit 38 (ClothSkipDisable) clear. Link's cloth is triple-protected (non-CalcSkip
 #    gate, bit 38 ClothSkipDisable, and slot 0 nearest); skipped NPCs still receive ClothSkipRescue round-robin updates so garments never freeze solid.
 #  - bit 2 (4): force LocalDepthShadowParam::IsHideShadowOnCalcSkip (offset +0x8f, default 0) to 1 at main+0xb0fa0 and main+0xb1218. With bit 4 off, this smoothly fades out
 #    dynamic shadow-caster draws ONLY for actors that are already in CalcSkip (bit 4 of LODComponent+0xc4), off-camera (mViewState == 1), and unprotected (sub_ada80 == 0,
 #    shadow_type != 8) -- zero on-screen visual change.
-#  - bit 3 (8): raise the mid/far CalcSkip interval floor at main+0x3b565f8 from 2 (30 Hz) to 3 (20 Hz, 1-in-3 frames staggered by actor_id). AreaNear and Link stay 60 Hz.
+#  - bit 3 (8): raise the mid/far CalcSkip interval floor at main+0x3b565f8 from 2 (30 Hz) to 3 (20 Hz, 1-in-3 frames staggered by actor_id). AreaNear and Link stay 60 Hz
+#    (or 30 Hz beyond 10 m when bit 5 is set; AreaNear never drops to 20 Hz).
 #  - bit 4 (16): extend IsHideShadowOnCalcSkip smooth shadow fade-out (requires bit 2) at main+0xaf51c and main+0xafa78 to distant on-screen CalcSkipped actors (mArea in 1..3:
 #    Far1/Far0/Mid1), keeping Near (5) and Mid0 (4) on-screen NPCs and Link with full dynamic shadows.
+#  - bit 5 (32): extend staggered 30 Hz CalcSkip (interval = 2, never 20 Hz) at main+0x3b565f8 to distant AreaNear crowd actors (w21 == 1) whose mDistToCameraSq (w20, loaded at
+#    main+0x3b56568 from [x25, #0x94]) exceeds 100.0f ((10.0 m)^2, IEEE-754 bits 0x42c80000, signed int compare w20 > 0x42c80000). All NPCs <= 10.0 m and AreaIn (w21 == 0) stay 60 Hz.
 # Every stub executes the exact original load first, preserves x16/x17 via STP_PRE/LDP_POST, keeps NZCV untouched whenever its control bit is clear, and returns to a site where
 # the immediately following instruction is a CMP that overwrites NZCV (0x3b565fc, 0x3b56a38, 0x369d78, 0xb0fa4, 0xb1220 after mov x27,x25, 0xaf520, 0xafa7c).
 crowd_state = 0x2c0
 crowd_calcskip_site, crowd_calcskip_back = 0x3b565f8, 0x3b565fc
 crowd_calcskip_context = (
+    (0x3b56568, 0xb9409734),            # ldr w20, [x25, #0x94]  LODComponent::mDistToCameraSq
     (0x3b565e4, 0xf9400f28),            # ldr x8, [x25, #0x18]
     (0x3b565ec, 0xf940a900),            # ldr x0, [x8, #0x150]
     (0x3b565f4, 0x9400082b),            # bl #0x3b586a0  (&CalcSkipParam->CalcIntervalOnCalcSkipForce)
@@ -306,7 +310,7 @@ def crowd_throttlers(ctx):
     if isinstance(found, dict) and 'calcskip' in found and 'cloth_main' in found and 'shadow_hide' in found and 'shadow_far' in found:
         cs = found['calcskip']
         cs_site, cs_back, cs_orig = cs['site'], cs['back'], cs['orig_word']
-        cs_dst, cs_zone = cs['regs']['dst'], cs['regs']['zone']
+        cs_dst, cs_zone, cs_dist = cs['regs']['dst'], cs['regs']['zone'], cs['regs'].get('dist')
         ctx.site(cs_site, struct.pack('<I', cs_orig).hex())
         cloth_specs = (
             (found['cloth_main']['site'], found['cloth_main']['back'], found['cloth_main']['orig_word'],
@@ -341,36 +345,66 @@ def crowd_throttlers(ctx):
             for at, w in around: ctx.site(at, struct.pack('<I', w).hex())
         for _, _, around, _ in crowd_shadow_far_sites:
             for at, w in around: ctx.site(at, struct.pack('<I', w).hex())
-        cs_site, cs_back, cs_orig, cs_dst, cs_zone = crowd_calcskip_site, crowd_calcskip_back, 0xb9400008, 8, 21
+        cs_site, cs_back, cs_orig, cs_dst, cs_zone, cs_dist = crowd_calcskip_site, crowd_calcskip_back, 0xb9400008, 8, 21, 20
         cloth_specs = tuple((site, back, 0xb941792a, 10, lod_reg, 0xb8, what) for site, back, lod_reg, _, what in crowd_cloth_sites)
         hide_specs = tuple((site, back, 0x39423e88, 8, what) for site, back, _, what in crowd_shadow_hide_sites)
         far_specs = tuple((site, back, 0x3942d6a8, 8, 21, 0xb4, what) for site, back, _, what in crowd_shadow_far_sites)
 
-    getattr(ctx, 'env', lambda *a: None)('DM_OOT_CROWD', crowd_state, 0, 1, 31)   # bitmask: 0 = stock, 1..31 = live-switchable crowd throttlers
+    crowd_hi = 63 if cs_dist is not None else 31
+    getattr(ctx, 'env', lambda *a: None)('DM_OOT_CROWD', crowd_state, 0, 1, crowd_hi)   # bitmask: 0 = stock, 1..63 (or 1..31 without dist_reg)
     ldr_crowd = 0xb9400210 | ((crowd_state // 4) << 10)   # ldr w16, [x16, #0x2c0]
+    ldr_crowd_w17 = 0xb9400211 | ((crowd_state // 4) << 10)   # ldr w17, [x16, #0x2c0]
 
-    # 1. Staggered mid/far CalcSkip interval (bit 0 = 30 Hz interval 2; bit 3 = 20 Hz interval 3; zone < 2 stays stock 60 Hz).
+    # 1. Staggered CalcSkip interval (bit 0 = 30 Hz mid/far; bit 3 = 20 Hz mid/far; bit 5 = 30 Hz AreaNear > 10.0 m when cs_dist is available).
     start = ctx.here()
     ctx.emit(cs_orig)                                      # ldr w<dst>, [x0]        (orig)
     ctx.emit(STP_PRE(16, 17, 31, -16))                     # stp x16, x17, [sp, #-16]!
     ctx.emit(ADRP(16, ctx.here(), ctx.state))
-    for w in (ldr_crowd,                                   # ldr w16, [x16, #0x2c0]  DM_OOT_CROWD
-              0x34000170,                                  # cbz w16, done (+11)     off: NZCV untouched
-              0x52800131,                                  # mov w17, #9             bits 0 | 3
-              0x0a110211,                                  # and w17, w16, w17
-              0x34000111,                                  # cbz w17, done (+8)      neither bit set: NZCV untouched
-              0x7100081f | (cs_zone << 5),                 # cmp w<zone>, #2         0=invalid, 1=AreaNear -> keep 60 Hz
-              0x540000c3,                                  # b.lo done (+6)
-              0x52800051,                                  # mov w17, #2             bit 0: 30 Hz (1-in-2)
-              0x36180050,                                  # tbz w16, #3, +2
-              0x52800071,                                  # mov w17, #3             bit 3: 20 Hz (1-in-3)
-              0x6b11001f | (cs_dst << 5),                  # cmp w<dst>, w17
-              0x1a80b220 | (cs_dst << 16) | cs_dst,        # csel w<dst>, w17, w<dst>, lt
-              LDP_POST(16, 17, 31, 16)):                   # done: ldp x16, x17, [sp], #16
-        ctx.emit(w)
+    if cs_dist is not None:
+        for w in (ldr_crowd_w17,                           # ldr w17, [x16, #0x2c0]  DM_OOT_CROWD
+                  0x34000251,                              # cbz w17, done (+18)     off: NZCV untouched
+                  0x52800530,                              # mov w16, #0x29          bits 0 | 3 | 5
+                  0x0a100230,                              # and w16, w17, w16
+                  0x340001f0,                              # cbz w16, done (+15)     no calcskip bit set: NZCV untouched
+                  0x7100081f | (cs_zone << 5),             # cmp w<zone>, #2         0=invalid, 1=AreaNear, >=2=Mid/Far
+                  0x540000a3,                              # b.lo near (+5)
+                  0x52800070,                              # mov w16, #3             tentative 20 Hz (bit 3)
+                  0x37180131,                              # tbnz w17, #3, apply (+9)
+                  0x36000151,                              # tbz w17, #0, done (+10) neither bit 0 nor 3 set
+                  0x14000006,                              # b floor2 (+6)           bit 0: 30 Hz
+                  0x34000100 | cs_zone,                    # near: cbz w<zone>, done (+8) zone == 0: always 60 Hz
+                  0x362800f1,                              # tbz w17, #5, done (+7)  zone == 1 requires bit 5 (32)
+                  0x52a85910,                              # movz w16, #0x42c8, lsl #16 (100.0f = (10.0 m)^2)
+                  0x6b10001f | (cs_dist << 5),             # cmp w<dist>, w16        signed > 0x42c80000 iff float > 100.0f
+                  0x5400008d,                              # b.le done (+4)          <= 10.0 m: keep 60 Hz
+                  0x52800050,                              # floor2: mov w16, #2     30 Hz (never 20 Hz for AreaNear)
+                  0x6b10001f | (cs_dst << 5),              # apply: cmp w<dst>, w16
+                  0x1a80b200 | (cs_dst << 16) | cs_dst,    # csel w<dst>, w16, w<dst>, lt
+                  LDP_POST(16, 17, 31, 16)):               # done: ldp x16, x17, [sp], #16
+            ctx.emit(w)
+        cs_why = (
+            'LODMgr::calc CalcIntervalOnCalcSkipForce: state +0x2c0 (DM_OOT_CROWD) '
+            'bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far (zone >= 2), '
+            'bit 5 = 2 (30 Hz) for AreaNear (zone == 1) with dist > 10 m; 0 = as shipped'
+        )
+    else:
+        for w in (ldr_crowd,                               # ldr w16, [x16, #0x2c0]  DM_OOT_CROWD
+                  0x34000170,                              # cbz w16, done (+11)     off: NZCV untouched
+                  0x52800131,                              # mov w17, #9             bits 0 | 3
+                  0x0a110211,                              # and w17, w16, w17
+                  0x34000111,                              # cbz w17, done (+8)      neither bit set: NZCV untouched
+                  0x7100081f | (cs_zone << 5),             # cmp w<zone>, #2         0=invalid, 1=AreaNear -> keep 60 Hz
+                  0x540000c3,                              # b.lo done (+6)
+                  0x52800051,                              # mov w17, #2             bit 0: 30 Hz (1-in-2)
+                  0x36180050,                              # tbz w16, #3, +2
+                  0x52800071,                              # mov w17, #3             bit 3: 20 Hz (1-in-3)
+                  0x6b11001f | (cs_dst << 5),              # cmp w<dst>, w17
+                  0x1a80b220 | (cs_dst << 16) | cs_dst,    # csel w<dst>, w17, w<dst>, lt
+                  LDP_POST(16, 17, 31, 16)):               # done: ldp x16, x17, [sp], #16
+            ctx.emit(w)
+        cs_why = 'LODMgr::calc CalcIntervalOnCalcSkipForce: state +0x2c0 (DM_OOT_CROWD) bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far crowd (w21 >= 2); 0 = as shipped'
     ctx.emit(B(ctx.here(), cs_back))
-    ctx.put(cs_site, [B(cs_site, start)],
-            'LODMgr::calc CalcIntervalOnCalcSkipForce: state +0x2c0 (DM_OOT_CROWD) bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far crowd (w21 >= 2); 0 = as shipped')
+    ctx.put(cs_site, [B(cs_site, start)], cs_why)
 
     # 2. Crowd Havok Cloth ClothSkipNearest cap (bit 1: max 1 nearest slot per priority bucket for crowd actors; Link / bit 38 / non-CalcSkip untouched).
     for site, back, orig, dst, lod_reg, sf_off, what in cloth_specs:

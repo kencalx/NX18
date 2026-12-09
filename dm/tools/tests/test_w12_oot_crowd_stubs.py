@@ -1,7 +1,7 @@
 """Ocarina of Time v131072 crowd simulation throttlers (dm/games/0400486024DEC000/patches.py crowd_throttlers):
-DM_OOT_CROWD (state page +0x2c0, decimal 0 or 1..31, default 0 = as shipped) exposes OOT's built-in Owl LODMgr and
+DM_OOT_CROWD (state page +0x2c0, decimal 0 or 1..63, default 0 = as shipped) exposes OOT's built-in Owl LODMgr and
 LocalDepthShadowParam crowd throttlers across seven verified sites:
-  - 0x3b565f8 (bit 0 = 30 Hz interval 2, bit 3 = 20 Hz interval 3): mid/far CalcSkip interval (w21 >= 2; Near stays 60 Hz)
+  - 0x3b565f8 (bit 0 = 30 Hz interval 2, bit 3 = 20 Hz interval 3, bit 5 = 30 Hz AreaNear > 10 m): CalcSkip interval
   - 0x3b56a34, 0x369d74 (bit 1): Havok Cloth ClothSkipNearest cap (max 1 nearest slot for crowd; Link/protected untouched)
   - 0xb0fa0, 0xb1218 (bit 2): LocalDepthShadowParam::IsHideShadowOnCalcSkip = 1 (fades off-camera CalcSkipped shadows)
   - 0xaf51c, 0xafa78 (bit 4): extends CalcSkip shadow fade to distant on-screen areas (mArea in 1..3; Near/Mid0 kept)
@@ -103,14 +103,14 @@ class Layout(unittest.TestCase):
     def test_sites_env_branches_and_orig_words(self):
         words, puts, sites, env_rows, out = build()
         self.assertEqual(out, '')
-        self.assertEqual(env_rows, [('DM_OOT_CROWD', 0x2c0, 0, 1, 31)])
+        self.assertEqual(env_rows, [('DM_OOT_CROWD', 0x2c0, 0, 1, 63)])
         self.assertEqual(set(puts), set(ALL_SITES))
         # Ensure non-overlapping state offset relative to existing OOT stubs (+0x2a0, +0x2b0, +0x2b4).
         used = {patch.nowait_state} | {v[2] for v in patch.ratio_carry.values()}
         self.assertNotIn(patch.crowd_state, used)
 
-        # Every site must have multiple surrounding context words asserted (6 or 7 each -> 44 total).
-        self.assertGreaterEqual(len(sites), 44)
+        # Every site must have multiple surrounding context words asserted (6 or 7 each -> 45 total).
+        self.assertGreaterEqual(len(sites), 45)
         for site in ALL_SITES:
             self.assertIn(site, sites)
             ws, why = puts[site]
@@ -122,7 +122,7 @@ class Layout(unittest.TestCase):
             self.assertGreaterEqual(start, AREA)
             i = (start - AREA) // 4
             self.assertEqual(struct.pack('<I', words[i]).hex(), sites[site], f'{site:#x}: stub starts with exact original word')
-            self.assertTrue(any(words[j] == B(AREA + 4 * j, site + 4) for j in range(i, min(i + 20, len(words)))),
+            self.assertTrue(any(words[j] == B(AREA + 4 * j, site + 4) for j in range(i, min(i + 28, len(words)))),
                             f'{site:#x}: stub branches back to site + 4')
             self.assertIn('0 = as shipped', why)
 
@@ -155,7 +155,7 @@ class Layout(unittest.TestCase):
         patch.STUBS['e0f3ccfaf50065ae4ea01eb5aeb13b1a'](ctx)
         for site in ALL_SITES:
             self.assertIn(site, puts)
-        self.assertIn(('DM_OOT_CROWD', 0x2c0, 0, 1, 31), env_rows)
+        self.assertIn(('DM_OOT_CROWD', 0x2c0, 0, 1, 63), env_rows)
         self.assertIn(('DM_OOT_PRESENT_NOWAIT', 0x2a0, 0, 1, 1), env_rows)
 
     def test_every_asserted_site_word_matches_stock_main_elf(self):
@@ -239,20 +239,31 @@ class RunARM64(unittest.TestCase):
 
     def test_calcskip_interval_stub(self):
         site = 0x3b565f8
+        dist_close = struct.unpack('<I', struct.pack('<f', 25.0))[0]
+        dist_far = struct.unpack('<I', struct.pack('<f', 400.0))[0]
         for stock_iv in (0, 1, 2, 3, 4):
             mem = bytearray(0x2000)
             struct.pack_into('<I', mem, 0, stock_iv)
             for zone_w21 in (0, 1, 2, 3, 5, 6):
-                for crowd_val in (0, 1, 2, 4, 6, 7, 8, 9, 16, 23, 31):
-                    x, q, nzcv, sp, xi, qi = self.run_site(site, crowd_val, {0: OBJ_A, 21: zone_w21}, bytes(mem))
-                    active = bool(crowd_val & 0x9)
-                    if not active or zone_w21 < 2:
-                        want = stock_iv
-                    else:
-                        floor = 3 if (crowd_val & 0x8) else 2
-                        want = max(stock_iv, floor)
-                    self.assertEqual(x[8], want, f'site {site:#x}: stock={stock_iv} w21={zone_w21} crowd={crowd_val}')
-                    self.assert_preserved(site, 8, x, q, nzcv, sp, xi, qi, expect_nzcv_kept=not active)
+                for dist_bits, is_far in ((dist_close, False), (dist_far, True)):
+                    for crowd_val in (0, 1, 2, 4, 6, 7, 8, 9, 16, 23, 31, 32, 39, 55, 63):
+                        x, q, nzcv, sp, xi, qi = self.run_site(
+                            site, crowd_val, {0: OBJ_A, 20: dist_bits, 21: zone_w21}, bytes(mem)
+                        )
+                        active = bool(crowd_val & 0x29)
+                        if not active or zone_w21 == 0:
+                            want = stock_iv
+                        elif zone_w21 == 1:
+                            want = max(stock_iv, 2) if ((crowd_val & 0x20) and is_far) else stock_iv
+                        else:
+                            if crowd_val & 0x8:
+                                want = max(stock_iv, 3)
+                            elif crowd_val & 0x1:
+                                want = max(stock_iv, 2)
+                            else:
+                                want = stock_iv
+                        self.assertEqual(x[8], want, f'site {site:#x}: stock={stock_iv} w21={zone_w21} far={is_far} crowd={crowd_val}')
+                        self.assert_preserved(site, 8, x, q, nzcv, sp, xi, qi, expect_nzcv_kept=not active)
 
     def test_clothskip_nearest_cap_stubs_and_link_protection(self):
         # (site, lod_reg)

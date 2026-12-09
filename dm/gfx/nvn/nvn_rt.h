@@ -10,11 +10,17 @@
 // below the thread's peaks), hence the peak in the size
 #pragma once
 #include <stdint.h>
+#include <stdlib.h>
+#ifdef __APPLE__
 #include <mach/mach.h>
+#endif
 enum { NVN_RTW_WIN = 120 };
 #define NVN_RTW_FLOOR 0.1   // of the period, and at least 1 ms
 #define NVN_RTW_CAP 0.9     // of the period: matches the acquiring thread's 0.9 cap (hle_nvn.c) so heavy replay frames (13.3-15 ms under CLPC floor) do not overrun and spill to E-cores
 #define NVN_RTW_START 0.5   // of the period, until the first window is measured
+#define NVN_RTW_ENCODE_CAP 0.30   // cap dm-encode to 30% of period (5.0 ms at 60 Hz) under 2-P-core aggregate budget
+#define NVN_RT_BUDGET_PCT_2P 145  // default aggregate RT computation budget (% of frame period) on <=2 P-cores
+enum { NVN_RT_SLOT_MAIN = 0, NVN_RT_SLOT_REPLAY = 1, NVN_RT_SLOT_ENCODE = 2 };
 typedef struct nvn_rtw {
     const char *name;           // the thread's name, for the log
     int started, failed, logged;
@@ -22,8 +28,66 @@ typedef struct nvn_rtw {
     double win[NVN_RTW_WIN]; int n, over_streak;   // CPU ms per frame, this window; consecutive overruns for immediate boost
     double comp_ms, period_ms;  // what is declared (0: nothing yet)
     uint64_t over, over_shown;  // frames whose CPU time ran past comp_ms (the thread itself, atomically), and that count at the last thread policy line (rtw_states, under g_rt_mu)
+#ifdef __APPLE__
     mach_port_t port;           // this thread, a send right of our own: the thread policy line reads it (rt_policy_line)
+#else
+    uint32_t port;
+#endif
 } nvn_rtw;
 int nvn_replay_rt(void);                                     // the profile's replay_rt, DM_REPLAY_RT overriding it; logs once when on
 void nvn_rtw_tick(nvn_rtw *w, uint64_t frame);               // on the thread itself, at each new frame it works on (a frame that goes back is ignored)
 double nvn_rtw_size_ms(const double *v, int n, double period_ms);   // the computation for n per-frame CPU times (ms), sorted or not; floor and cap applied
+
+// Parse DM_RT_BUDGET_PCT: 0 = disabled, 50..400 = explicit % of frame period; unset/empty/invalid uses default (145 on <=2 P-cores, 0 on >2 P-cores).
+static inline int nvn_rt_budget_pct_parse(const char *env, int pcores) {
+    int dflt = pcores <= 2 ? NVN_RT_BUDGET_PCT_2P : 0;
+    if (!env || !*env) return dflt;
+    char *end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end == env) return dflt;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return dflt;
+    if (v == 0) return 0;
+    if (v < 50 || v > 400) return dflt;
+    return (int)v;
+}
+
+// Clamp an RT computation declaration (ms) for slot 0 (main), 1 (replay), or 2 (dm-encode) so total declared RT across all active slots fits budget_pct% of period_ms.
+// Pass budget_pct < 0 to select the default for pcores (145% on <=2 P-cores, 0 = uncapped on >2 P-cores); budget_pct == 0 disables clamping.
+static inline double nvn_rt_budget_clamp_ms(int slot, double period_ms, double want_ms, const double active_ms[3], int pcores, int budget_pct) {
+    if (slot < 0 || slot > 2 || period_ms <= 0.0 || want_ms <= 0.0) return want_ms;
+    if (budget_pct < 0) budget_pct = pcores <= 2 ? NVN_RT_BUDGET_PCT_2P : 0;
+    if (budget_pct == 0) return want_ms;
+    double floor_ms = period_ms * NVN_RTW_FLOOR;
+    if (floor_ms < 1.0) floor_ms = 1.0;
+    double enc_cap = period_ms * NVN_RTW_ENCODE_CAP;
+    if (enc_cap < floor_ms) enc_cap = floor_ms;
+    double act0 = active_ms && active_ms[0] > 0.0 ? active_ms[0] : 0.0;
+    double act1 = active_ms && active_ms[1] > 0.0 ? active_ms[1] : 0.0;
+    double act2 = active_ms && active_ms[2] > 0.0 ? active_ms[2] : 0.0;
+    double c = want_ms;
+    if (slot == NVN_RT_SLOT_ENCODE && c > enc_cap) c = enc_cap;
+    double budget_ms = period_ms * (double)budget_pct / 100.0;
+    if (slot == NVN_RT_SLOT_ENCODE) {
+        double other = act0 + act1;
+        if (other + c > budget_ms) {
+            double lim = budget_ms - other;
+            if (lim < floor_ms) lim = floor_ms;
+            if (c > lim) c = lim;
+        }
+        return c;
+    }
+    double enc_res = act2 > 0.0 ? (act2 < enc_cap ? act2 : enc_cap) : 0.0;
+    double other_mr = (slot == NVN_RT_SLOT_MAIN) ? act1 : act0;
+    if (c + other_mr + enc_res > budget_ms) {
+        double avail_mr = budget_ms - enc_res;
+        if (avail_mr < floor_ms) avail_mr = floor_ms;
+        double rem = avail_mr - other_mr;
+        double share_frac = (slot == NVN_RT_SLOT_MAIN) ? 0.48 : 0.52;
+        double share = avail_mr * share_frac;
+        double lim = other_mr > 0.0 ? (rem > share ? rem : share) : avail_mr;
+        if (lim < floor_ms) lim = floor_ms;
+        if (c > lim) c = lim;
+    }
+    return c;
+}

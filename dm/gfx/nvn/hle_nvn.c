@@ -1562,13 +1562,17 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
     // Accept a record header; cmd_alloc checks whether each full record fits.
     if (!pl || n < sizeof(op_hdr)) { if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.hostseg++; pthread_mutex_unlock(&g_cs_mu); } size_t sz = hostseg_size(CB(c), !pl, n); cmd_new_segment(CB(c), hostseg_take(CB(c), sz, NULL, 0), sz); return; }
     if (pl->magic != MAGIC('P', 'O', 'O', 'L') || !pl->mem) { LOG("[RED] AddCommandMemory: pool has no CPU storage"); return; }
-    if (off < 0 || (uint64_t)off > pl->size || n > pl->size - (uint64_t)off) {
+    if (off < 0 || (uint64_t)off >= pl->size || pl->size - (uint64_t)off < sizeof(op_hdr)) {
         LOG("[RED] AddCommandMemory: range +%#lx length %#zx leaves pool %p (size %#llx)", (long)off, n, (const void *)pl, (unsigned long long)pl->size);
         size_t sz = hostseg_size(CB(c), 1, n); cmd_new_segment(CB(c), hostseg_take(CB(c), sz, NULL, 0), sz); return;
     }
-    if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.grants++; g_cs.grant_bytes += n; if (!g_cs.grant_min || n < g_cs.grant_min) g_cs.grant_min = n; if (n > g_cs.grant_max) g_cs.grant_max = n; pthread_mutex_unlock(&g_cs_mu); }
-    { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ng; if (cblog && (++ng <= 60 || ng % 500 == 0)) LOG("[nvn] AddCommandMemory #%llu cmd=%p pool %p +%#lx length %#zx (recording %d)", (unsigned long long)ng, (void *)c, (const void *)pl, (long)off, n, CB(c)->recording); }
-    cmd_new_segment(CB(c), pl->mem + off, n);
+    // Games such as TotK (agl) pass max(measured_size, 512) at the pool tail (e.g. +0xffe08 length 0x200 in a 0x100000 pool):
+    // keep cmd_size = n for GetCommandMemorySize, clamp the writable segment to bytes left in the pool, emit no [RED], and lend no hostseg.
+    uint64_t rem = pl->size - (uint64_t)off;
+    size_t avail = n > rem ? (size_t)rem : n;
+    if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.grants++; g_cs.grant_bytes += avail; if (!g_cs.grant_min || avail < g_cs.grant_min) g_cs.grant_min = avail; if (avail > g_cs.grant_max) g_cs.grant_max = avail; pthread_mutex_unlock(&g_cs_mu); }
+    { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ng; if (cblog && (++ng <= 60 || ng % 500 == 0)) LOG("[nvn] AddCommandMemory #%llu cmd=%p pool %p +%#lx length %#zx (avail %#zx, recording %d)", (unsigned long long)ng, (void *)c, (const void *)pl, (long)off, n, avail, CB(c)->recording); }
+    cmd_new_segment(CB(c), pl->mem + off, avail);
     CB(c)->used = 0;   // GetCommandMemoryUsed counts from the start of the memory the game last added, across recordings (see there)
 }
 // Control memory: each recording's control list (nvn_obj.h ctl_e). A non-final entry is written only with 8 bytes left after it, so a list cut off by new control memory can always
@@ -4130,21 +4134,97 @@ static void slow_emit(uint64_t f) {
 // DM_RT_COMP=<ms> fixes the declaration; default auto = every 120 frames take the larger of 1.25 × the p90 and 1.1 × the peak of this thread's per-frame CPU time and re-declare if it differs from the declared value by > 15% (capped at 0.9 × period).
 // DM_RT=0 leaves the acquire thread on the standard policy (its QoS only), for power A/B: the real-time declaration is how the performance controller learns the frame deadline, and it may hold the clock up for it
 static __thread int t_fwg_joined;    // per-thread guard: dm_frame_wg_join is called at most once per thread
+static _Atomic uint32_t g_rt_decl_us[3];   // currently declared RT computation (us): 0=main, 1=replay, 2=encode
+static int nvn_host_pcores(void) {
+    static _Atomic int cached = 0;
+    int c = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (c > 0) return c;
+#ifdef __APPLE__
+    uint32_t v = 0; size_t sz = sizeof v;
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &v, &sz, NULL, 0) == 0 && v > 0) c = (int)v;
+    else {
+#if TARGET_OS_IPHONE
+        c = 2;
+#else
+        c = 4;
+#endif
+    }
+#else
+    c = 4;
+#endif
+    atomic_store_explicit(&cached, c, memory_order_relaxed);
+    return c;
+}
+static int nvn_rt_budget_pct(int pcores) {
+    static _Atomic int cached = -1;
+    int c = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (c >= 0) return c;
+    const char *e = getenv("DM_RT_BUDGET_PCT");
+    int v = nvn_rt_budget_pct_parse(e, pcores);
+    int was = -1;
+    if (atomic_compare_exchange_strong(&cached, &was, v) && v > 0)
+        LOG("[nvn] RT aggregate budget: %d%% of frame period across main+replay+encode (%d P-cores, %s)",
+            v, pcores, e && *e ? "DM_RT_BUDGET_PCT" : "2-P-core default");
+    return atomic_load_explicit(&cached, memory_order_relaxed);
+}
+static double nvn_rt_clamp_slot(int slot, uint64_t period_ns, double want_ms) {
+    int pcores = nvn_host_pcores();
+    int pct = nvn_rt_budget_pct(pcores);
+    if (pct <= 0 || !period_ns) return want_ms;
+    double active[3];
+    for (int i = 0; i < 3; i++)
+        active[i] = (double)atomic_load_explicit(&g_rt_decl_us[i], memory_order_relaxed) / 1000.0;
+    double clamped = nvn_rt_budget_clamp_ms(slot, (double)period_ns / 1e6, want_ms, active, pcores, pct);
+    if (clamped < want_ms - 0.05) {
+        static _Atomic int logged;
+        if (!atomic_exchange_explicit(&logged, 1, memory_order_relaxed))
+            LOG("[nvn] RT aggregate budget clamp: slot %d %.2f -> %.2f ms (active main=%.2f replay=%.2f encode=%.2f ms, budget %.2f ms @ %d%%)",
+                slot, want_ms, clamped, active[0], active[1], active[2],
+                ((double)period_ns / 1e6) * (double)pct / 100.0, pct);
+    }
+    return clamped;
+}
+static int nvn_enc_frame_wg_on(void) {
+    static _Atomic int v = -1;
+    int c = atomic_load_explicit(&v, memory_order_relaxed);
+    if (c >= 0) return c;
+    const char *e = getenv("DM_ENC_FRAME_WG");
+    int pcores = nvn_host_pcores();
+    int on = (e && *e) ? atoi(e) != 0 : (pcores > 2);
+    int was = -1;
+    if (atomic_compare_exchange_strong(&v, &was, on) && !on && pcores <= 2)
+        LOG("[nvn] frame workgroup: 'dm-encode' skipped on %d-P-core host (set DM_ENC_FRAME_WG=1 to join)", pcores);
+    return atomic_load_explicit(&v, memory_order_relaxed);
+}
+static int nvn_frame_wg_allow_worker(const char *who) {
+    if (who && !strcmp(who, "dm-encode")) return nvn_enc_frame_wg_on();
+    return 1;
+}
 // Join the frame workgroup from dedicated NVN worker threads (NVN queue replay, dm-encode) independent of replay_rt.
 void nvn_frame_wg_join_worker(const char *who) {
-    if (!t_fwg_joined && frame_wg_on()) { t_fwg_joined = 1; dm_frame_wg_join(who); }
+    if (!t_fwg_joined && frame_wg_on() && nvn_frame_wg_allow_worker(who)) { t_fwg_joined = 1; dm_frame_wg_join(who); }
 }
 static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: the present thread gets no time-constraint policy (QoS only)"); } return v; }
 static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
     if (!rt_on()) return;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     if (comp_ns < 1000000ull) comp_ns = 1000000ull; if (comp_ns > period_ns * 9 / 10) comp_ns = period_ns * 9 / 10;
+    double raw_ms = (double)comp_ns / 1e6;
+    double clamped_ms = nvn_rt_clamp_slot(NVN_RT_SLOT_MAIN, period_ns, raw_ms);
+    if (clamped_ms < raw_ms) {
+        comp_ns = (uint64_t)(clamped_ms * 1e6);
+        if (comp_ns < 1000000ull) comp_ns = 1000000ull;
+        if (pthread_equal(g_rt_th, pthread_self()) && g_rt_comp_ms > 0.0 &&
+            fabs((double)comp_ns / 1e6 - g_rt_comp_ms) < 0.05 &&
+            fabs((double)period_ns / 1e6 - g_rt_period_ms) < 0.05) return;
+    }
     thread_time_constraint_policy_data_t p = {
         .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
         .constraint = (uint32_t)(period_ns * tb.denom / tb.numer), .preemptible = 1};
     kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
     if (kr == KERN_SUCCESS) {
         g_rt_comp_ms = comp_ns / 1e6; g_rt_period_ms = period_ns / 1e6;
+        atomic_store_explicit(&g_rt_decl_us[NVN_RT_SLOT_MAIN], (uint32_t)(comp_ns / 1000ull), memory_order_relaxed);
         if (!pthread_equal(g_rt_th, pthread_self())) {   // another thread: its name, and a send right of our own for rt_policy_line (the old one's given back)
             mach_port_t p = pthread_mach_thread_np(pthread_self());
             pthread_mutex_lock(&g_rt_mu);
@@ -4231,6 +4311,12 @@ double nvn_rtw_size_ms(const double *v, int n, double period_ms) {
 }
 static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) {
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
+    double raw_ms = comp_ms;
+    comp_ms = nvn_rt_clamp_slot(slot, period_ns, comp_ms);
+    if (comp_ms < raw_ms && w->comp_ms > 0.0 &&
+        fabs(comp_ms - w->comp_ms) < 0.05 &&
+        fabs((double)period_ns / 1e6 - w->period_ms) < 0.05) return;
     if (comp_ms > 50.0) comp_ms = 50.0;   // XNU refuses a computation over its largest real-time quantum (50 ms): a present period over 62.5 ms (15 fps) would ask for more
     uint64_t comp_ns = (uint64_t)(comp_ms * 1e6);
     thread_time_constraint_policy_data_t p = {
@@ -4245,12 +4331,13 @@ static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) {
         return; }
     pthread_mutex_lock(&g_rt_mu);   // rtw_states reads these from the thread writing the policy line
     int first = !(w->comp_ms > 0); w->comp_ms = comp_ms; w->period_ms = period_ns / 1e6;
+    atomic_store_explicit(&g_rt_decl_us[slot], (uint32_t)(comp_ms * 1000.0), memory_order_relaxed);
     if (first) {   // a send right of our own, so that the line reads this thread and a thread that ended reads as ended
         w->port = mach_port_mod_refs(mach_task_self(), self, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS ? self : 0;
         if (g_nrtw < (int)(sizeof g_rtw / sizeof *g_rtw)) g_rtw[g_nrtw++] = w;
     }
     pthread_mutex_unlock(&g_rt_mu);
-    if (first && frame_wg_on() && !t_fwg_joined) { t_fwg_joined = 1; dm_frame_wg_join(w->name); }   // the frame workgroup: each replay thread joins at its first declaration if not already joined
+    if (first && frame_wg_on() && !t_fwg_joined && nvn_frame_wg_allow_worker(w->name)) { t_fwg_joined = 1; dm_frame_wg_join(w->name); }   // the frame workgroup: each replay thread joins at its first declaration if not already joined
     if (w->logged < 16) { w->logged++; LOG("[nvn] replay threads: '%s' time-constraint policy (period %.3f ms, computation %.3f ms) set%s", w->name, period_ns / 1e6, comp_ms, first ? " (the thread's first)" : w->logged == 16 ? "; later changes are not logged" : ""); }
 }
 void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {

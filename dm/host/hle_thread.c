@@ -643,9 +643,9 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // audio renderer's real-time thread and the game's audio thread wait on, the vsync event the game paces frames on. DM_HELPER_QOS=0 leaves them the default class (set only
 // under DM_QOS_MAP), as before. Read with DM_QOS_MAP; on until then
 #if TARGET_OS_IPHONE
-// On iOS (2 P-cores + 4 E-cores), default DM_QOS_MAP=1 with edges 43,47: audio/high-prio (<=43), main thread (0x1001, always display_qos=1), and display/present threads stay UI on P-cores;
-// default-priority worker pools (44-47) run IN so E-cores absorb overflow without triggering CLPC's 1.44 GHz dual-P-core floor; streaming/background (>=48) run UT on E-cores.
-static int g_qos_map, g_qos_e1 = 43, g_qos_e2 = 47, g_helper_qos = 1;
+// On iOS (2 P-cores + 4 E-cores), default DM_QOS_MAP=1 with edges 44,47: audio/high-prio (<=43), main thread (0x1001, always display_qos=1), default-priority intra-frame workers (44),
+// and display/present threads stay UI on P-cores; priority 45-47 run IN so E-cores absorb overflow without triggering CLPC's 1.44 GHz dual-P-core floor; streaming/background (>=48) run UT on E-cores.
+static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 47, g_helper_qos = 1;
 #else
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
 #endif

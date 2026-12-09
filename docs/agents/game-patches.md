@@ -972,7 +972,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
   - render scale stub (the launcher offers DM_RENDER_SCALE)
   - launcher capabilities: CAMERA_ASPECT
-  - host [loader.c:624](../../dm/host/loader.c#L624): build check
+  - host [loader.c:658](../../dm/host/loader.c#L658): build check
 
 ### The Legend of Zelda: Link's Awakening
 
@@ -995,7 +995,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `game`**, power, kept: a build that may not be updated (v131072); a function fingerprint (as MATCH_CUTS has) would carry the rows to another build, checked: v131072 main: real patch_nso.py rewrite accepts all 61 rows with 0 refusals (main+0x690e80 still refused for stack arguments); main+0x3a61ca0 and Havok main+0x165ebe0 verified bit-exact via Unicorn 2.1.4 (dm/tools/tests/test_w12_x18_havok.py, 2026-12-09): x18 renamed to a free or scavenged register in hot v131072 main loops (zstd, aal audio DSP, Havok, and codec kernels; DM_X18_RENAME, on by default). 61 verified loop-heavy functions of the v131072 main by offset and SHA-256 (2 existing + 59 top loops >= 25 loop x18 sites, 3,076 loop x18 sites total); the rewriter proves each one on the bytes it rewrites (including W12-1 tpidr_el0 and frame-record x29 scavenging)
 - **`game`**, rendering, at goal, checked: v131072 main: one function with each fingerprint (the level function a leaf, x2..x11 / x16 / x17 / s0..s2 free), its callers, the update and the controller fields read by disassembly, the fields read in play (2026-11-08); the climb run natively against a model of the update and in play to full size (2026-11-09); the floor clamp run natively on a Mac (dm/gfx/tests t_drs_gpu, 2026-11-21): dynamic resolution: full size, or a climb on the load measured at each level under the host's GPU headroom floor. The game's own dynamic-resolution level function and update, found by their functions' fingerprints on any build that keeps both; switchable (DM_DYNAMIC_RESOLUTION)
 
-- **v131072 `main`** `e0f3ccfa…` ([patches.py:438](../../dm/games/0400486024DEC000/patches.py#L438))
+- **v131072 `main`** `e0f3ccfa…` ([patches.py:472](../../dm/games/0400486024DEC000/patches.py#L472))
   - stub `+0x4760c`: water surface: substeps = round(base x frame ratio), at least 1 when positive, instead of base x the ratio truncated (frozen ripples under a ratio of 1)
   - stub `+0xaf51c`: shadow-on-CalcSkip mViewState check (path 1): state +0x2c0 (DM_OOT_CROWD) bit 4 extends smooth CalcSkip shadow fade to distant on-screen areas (mArea <= 3); 0 = as shipped
   - stub `+0xafa78`: shadow-on-CalcSkip mViewState check (path 2): state +0x2c0 (DM_OOT_CROWD) bit 4 extends smooth CalcSkip shadow fade to distant on-screen areas (mArea <= 3); 0 = as shipped
@@ -1005,7 +1005,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - stub `+0x570478`: Presentation Thread: its GPU-completion gate read as 0 with state +0x2a0 (DM_OOT_PRESENT_NOWAIT), so it presents without polling the frame's GPU event; 0 = the game's gate
   - stub `+0xa68300`: item pickup window's count-up step (int)(frame ratio × n): floor of it plus the fraction carried in state +0x2b0, instead of truncated (40 fps: a ratio of 1.5)
   - stub `+0x3293410`: recorded input stream's 60 Hz tick count (unsigned)(frame ratio): floor of it plus the fraction carried in state +0x2b4, instead of truncated (40 fps: a ratio of 1.5)
-  - stub `+0x3b565f8`: LODMgr::calc CalcIntervalOnCalcSkipForce: state +0x2c0 (DM_OOT_CROWD) bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far crowd (w21 >= 2); 0 = as shipped
+  - stub `+0x3b565f8`: LODMgr::calc CalcIntervalOnCalcSkipForce: state +0x2c0 (DM_OOT_CROWD) bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far (zone >= 2), bit 5 = 2 (30 Hz) for AreaNear (zone == 1) with dist > 10 m; 0 = as shipped
   - stub `+0x3b56a34`: LODMgr::calc ClothSkipNearest count (main list): state +0x2c0 (DM_OOT_CROWD) bit 1 caps crowd nearest cloth slots to 1 (Link/protected untouched); 0 = as shipped
   - x18 rename `+0xf02e0..+0xf0844`: zstd sequence decode (DM_X18_RENAME)
   - x18 rename `+0x370a5a0..+0x370af28`: aal::LowPrioWorkerThread loop (DM_X18_RENAME)
@@ -1081,7 +1081,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `host`**, rendering, kept: only the builds whose camera stubs were checked publish the ratio, checked: t_aspect (loader): key, build gate, Ultrawide and screen conditions, acknowledgement, bounds: Ultrawide's camera: the builds whose camera stubs read and acknowledge the host's ratio (loader.c). The fixups table's CAMERA_ASPECT could say it alone; the build check keeps an older rewrite or another build from being handed a ratio
 
 - **1.4.3 `main`** `277178b7…` ([patches.py:438](../../dm/games/0100F2C0115B6000/patches.py#L438))
-  - host [loader.c:624](../../dm/host/loader.c#L624): build check
+  - host [loader.c:658](../../dm/host/loader.c#L658): build check
 - **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`)
 
 ### Tomodachi Life: Living the Dream

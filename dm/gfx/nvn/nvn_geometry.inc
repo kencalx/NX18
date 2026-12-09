@@ -522,6 +522,7 @@ static void geo_mesh_flush_(int why) {
     memcpy((uint8_t *)b.contents + o, g_mrun.r, bytes);
     [en setRenderPipelineState:g_mrun.run_ps];
     [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];
+    g_vt_stage = -1;
     enc_r_vbuf(en, GEO_MESH_DRAW_SLOT, b.gpuAddress + o);
     [en drawMeshThreadgroups:MTLSizeMake(g_mrun.groups, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3 * g_mrun.prims, 1, 1)];
     [en setRenderPipelineState:g_enc_pso ?: g_mrun.ps];   // as the draws left it (or the draw being encoded set it: a fragment table change, geo_mesh_ft_change)
@@ -594,6 +595,7 @@ static void geo_mesh_encode(id<MTL4RenderCommandEncoder> en_) {
     uint32_t tris = g_geo_mesh.a.count / 3;
     id<MTLBuffer> b; size_t o = arena_alloc(64, &b); uint8_t *p = (uint8_t *)b.contents + o;
     uint32_t info[8] = {0, 1, 0, 0, tris, 0, 0, 0}; memcpy(p, info, 32); memcpy(p + 32, &g_geo_mesh.a, sizeof g_geo_mesh.a);
+    g_vt_stage = -1;
     enc_r_vbuf(en, GEO_MESH_DRAW_SLOT, b.gpuAddress + o + 32);
     uint64_t save[5]; memcpy(save, g_geo_bind, sizeof save); memset(g_geo_bind, 0, sizeof g_geo_bind); g_geo_bind[3] = b.gpuAddress + o;
     args_dirty(2); g_args_mesh = GEO_MESH_GS_SLOT; encode_args(en, g_geo_mesh.lean, 2, 0); g_args_mesh = 0; args_dirty(2);
@@ -783,11 +785,21 @@ static void mesh_scratch_bind(id<MTL4RenderCommandEncoder> en) {
 //   compute encoder blit() opened). The draw is then encoded again in a new pass, as for the vertex and pixel stages. Ported from S2Arm e1a06ced1 (Apache-2.0)
 static void mtk_bind(id<MTL4RenderCommandEncoder> en) {
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms;
-    if (g_mtk_tab_en != (id)en) {
+    int new_en = g_mtk_tab_en != (id)en;
+    if (new_en) {
         [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];
         [en setArgumentTable:g_ot atStages:MTLRenderStageObject];
         g_mtk_tab_en = (id)en;
     }
+    if (mtk_args_on()) {
+        if (new_en) { args_dirty_soft_st(3, AW_PASS); args_dirty_soft_st(4, AW_PASS); }
+        else if (g_vt_stage != 4) { args_dirty_soft_st(4, AW_PASS); }
+        g_vt_stage = 4;
+        if (ts) encode_args(en, ts, 3, 0);
+        if (g_enc == en) encode_args(en, ms, 4, 1);
+        return;
+    }
+    g_vt_stage = 4;
     if (ts) { args_dirty(3); encode_args(en, ts, 3, 0); }
     if (g_enc == en) { args_dirty(4); encode_args(en, ms, 4, 1); }
 }
@@ -835,7 +847,14 @@ static void mesh_tasks_draw(const p_draw *dw) {
     // DM_NVN_MTK_KEEP (on by default): the draw bound the task and mesh stages' arguments in the object and vertex tables, so those stages encode again; its pixel stage's block is the one
     // the game program's fragment shader has, from the same bindings, as for a geometry mesh draw (geo_mesh_draw), so the fragment generation it was written at stays. Marked changed,
     // each draw of a run of task / mesh draws (Ocarina of Time's foliage, shadows and enemies) wrote its pixel shader's block again. Only such a run gains: another program's draw of that shader still writes it (a program change, and the hard generation this moves)
-    { uint64_t f = g_args_gen[1]; g_geo_program = nil; g_mtk.on = 0; args_dirty_all(); if (g_mtk_keep > 0 && !g_mtk.miss) { g_args_gen[1] = f; g_mtk_kept++; } }
+    if (mtk_args_on() && g_mtk_keep > 0 && !g_mtk.miss) {
+        g_geo_program = nil; g_mtk.on = 0;
+        args_dirty_soft_st(0, AW_PASS);
+        g_mtk_kept++;
+    } else {
+        uint64_t f = g_args_gen[1]; g_geo_program = nil; g_mtk.on = 0; args_dirty_all();
+        if (g_mtk_keep > 0 && !g_mtk.miss) { g_args_gen[1] = f; g_mtk_kept++; }
+    }
     if (g_mtk.miss) { g_mtk_wait++; return; }
     swrite_note(pr);
     if (!g_mtk_n++) MLOG("task / mesh: first draw, task %s mesh %s fragment %s, %u workgroups from %u%s", ts ? ts->key : "-", ms->key, pr->sh[1] ? pr->sh[1]->key : "-", g_mtk.count, g_mtk.first, ind ? " (indirect)" : "");

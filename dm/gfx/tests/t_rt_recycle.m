@@ -65,14 +65,14 @@ static uint64_t fake_avail(void) { return g_fake_avail; }
 // at most 32 MB of them wait; with 8 GB (an iPhone in the usual case) and on the Mac, all of them, under 256 MB; DM_NVN_RT_RECYCLE_CAP fixes the cap whatever the headroom
 static void cap_cases(pool_t *pool) {
     const char *e = getenv("DM_NVN_RT_RECYCLE_CAP"); int64_t fixed = e && *e ? (int64_t)atoll(e) << 20 : -1;
-    CHECK(rh_cap_for(8ull << 30) == 256u << 20 && rh_cap_for(2ull << 30) == 256u << 20, "2 GB of headroom or more: 256 MB");
-    CHECK(rh_cap_for(1ull << 30) == 32u << 20 && rh_cap_for(200ull << 20) == 32u << 20, "1 GB or less: 32 MB");
-    CHECK(rh_cap_for(1536ull << 20) == 144u << 20, "1.5 GB: half way, 144 MB");
+    CHECK(rh_cap_for(8ull << 30) == 256u << 20 && rh_cap_for(2560ull << 20) == 256u << 20 && rh_cap_for(0) == 256u << 20, "2.5 GB of headroom or more (or 0): 256 MB");
+    CHECK(rh_cap_for(2048ull << 20) == 128u << 20 && rh_cap_for(1536ull << 20) == 64u << 20, "2 GB -> 128 MB, 1.5 GB -> 64 MB");
+    CHECK(rh_cap_for(1024ull << 20) == 32u << 20 && rh_cap_for(512ull << 20) == 0 && rh_cap_for(200ull << 20) == 0, "1 GB -> 32 MB, under 1 GB -> 0");
     int lt0 = g_tu_low_trim; g_tu_low_trim = 0;   // the cap alone: 512 MB of headroom would begin a low spell, whose trim (DM_NVN_LOW_TRIM) lets every heap waiting go
     for (int round = 0; round < 3; round++) {
         uint64_t avail = round == 0 ? 0 : round == 1 ? 512ull << 20 : 8ull << 30;   // 0: no headroom source (the Mac)
         g_rh_avail = round ? fake_avail : NULL; g_fake_avail = avail; g_rh_cap_at = 0;
-        uint64_t want = fixed >= 0 ? (uint64_t)fixed : round == 1 ? 32u << 20 : 256u << 20;
+        uint64_t want = fixed >= 0 ? (uint64_t)fixed : round == 1 ? 0 : 256u << 20;
         tex_t t[8]; uint64_t total = 0; __strong id<MTLTexture> keep[8];
         for (int i = 0; i < 8; i++) { t[i] = target(pool, 96000 + 16 * (uint64_t)round + (uint64_t)i, (uint64_t)i << 21, 1920, 1080); mtl_tex_init(&t[i]); keep[i] = tex_mtl(&t[i]); total += keep[i].heap.size; }
         CHECK(keep[7] && keep[7].heap, "eight targets in heaps of their own");
@@ -92,7 +92,7 @@ static void cap_cases(pool_t *pool) {
     // With no heap waiting the cap still follows the headroom: the memory line's cap reads the headroom of now, not of the last time a heap waited. Round 2 left 256 MB (8 GB of headroom)
     g_rh_avail = fake_avail; g_fake_avail = 512ull << 20; g_rh_cap_at = 0;
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin();   // rh_trim with none waiting
-    CHECK(waiting() == 0 && atomic_load(&g_rh_cap_now) == (fixed >= 0 ? (uint64_t)fixed : 32u << 20), "none waiting: the headroom falling to 512 MB lowers the memory line's cap to 32 MB at the next submission's start");
+    CHECK(waiting() == 0 && atomic_load(&g_rh_cap_now) == (fixed >= 0 ? (uint64_t)fixed : 0), "none waiting: the headroom falling to 512 MB lowers the memory line's cap to 0 at the next submission's start");
     printf("cap with none waiting (headroom 512 MB): %llu MB\n", (unsigned long long)(atomic_load(&g_rh_cap_now) >> 20));
     g_rh_avail = NULL;
 }

@@ -1833,7 +1833,7 @@ def plan_loop(img, lo, hi, *, md=None, inbound_refs=(), other_sites=(), switches
     }
 
 
-def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_sites=(), allow_tpidr=True, min_sites=16):
+def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_sites=(), allow_tpidr=True, min_sites=8):
     """Discover maximal non-overlapping single-entry call-free loop regions inside [fn_start, fn_end)
     passing plan_loop(). Returns a list of accepted loop plans sorted by start address."""
     md = md or disassembler()

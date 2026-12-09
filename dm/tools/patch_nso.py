@@ -31,7 +31,7 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 try: WORKERS = int(os.environ.get('DM_REWRITE_J') or os.cpu_count() or 1)
 except ValueError: sys.exit('[RED] DM_REWRITE_J must be a positive integer')
 if WORKERS < 1: sys.exit('[RED] DM_REWRITE_J must be a positive integer')
-try: X18_AUTO_MIN = int(os.environ.get('DM_X18_AUTO', '24'))
+try: X18_AUTO_MIN = int(os.environ.get('DM_X18_AUTO', '8'))
 except ValueError: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
 if X18_AUTO_MIN < 0: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
 
@@ -218,7 +218,11 @@ if NAME == 'main' and os.environ.get('DM_GAME'):
 # A switch page: the frame step state page's place and layout for a main without a frame step. It holds the game switches of the build's STUBS when the stub function asks
 # for one (switches = True on it: Fire Emblem Fortune's Weave, Pokémon Pokopia, Star Fox), the interval floor's host word (state +0xf8) and the x18 rename's switch (X18_RENAME rows, +0xff0). The fixups table names it SWITCH_STATE_OFF,
 # not FPS_STATE_OFF, so the host never takes the main for one with a frame step (hle_nvn.c reads dm_fps_state for that); the loader writes its ENV rows as for a state page
-SW_WANT = NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False) or PATCHES['X18_RENAME'].get(BUILD_ID))
+X18_MOD_OK = NAME != 'rtld'
+SW_WANT = (
+    (NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False) or PATCHES['X18_RENAME'].get(BUILD_ID)))
+    or (X18_MOD_OK and NAME != 'main' and bool(PATCHES['X18_RENAME'].get(BUILD_ID)))
+)
 # Liquid Engine's pre-present limiter (fps_target.liquid_render_limit): its two waits read one period, a float in milliseconds on that same page (TIMING_PAGE), so the
 # host's frame-rate setting can change it. Only in a main with no frame step and no switch page, which would own the page
 import fps_target
@@ -227,11 +231,11 @@ TIMING_PAGE = KEY_PAGE_OFF + 0x4000 if LIQUID_SITES else 0   # where FS_STATE_OF
 if LIQUID_SITES and TIMING_PAGE >= 1 << 32:
     print(f'[RED] {NAME}: Liquid Engine render period is out of range; keeping the original wait')
     LIQUID_SITES = ()
-if NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT or LIQUID_SITES) and X18_AUTO_MIN > 0:
+if X18_MOD_OK and not ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES)) or SW_WANT) and globals().get('X18_AUTO_MIN', 0) > 0:
     import x18_rename as _x18_pre
     if _x18_pre.has_x18_auto_budget(IMG, TEXT_END, X18_AUTO_MIN):
         SW_WANT = True
-if (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT or LIQUID_SITES) and NAME == 'main' and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x4000 + 0x1000:
+if ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES)) or SW_WANT) and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x8000:
     PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
 assert len(ALIAS_APPLIED) <= 32, f'too many ALIAS_CUTS ({len(ALIAS_APPLIED)} > 32)'
@@ -1742,7 +1746,7 @@ for parts in retries:
 # function's first word becomes the branch to the stub, and only if nothing else changed a word of it (a stub, a gate, a spin wait's back-edge)
 import x18_rename
 X18_ROWS = PATCHES['X18_RENAME'].get(BUILD_ID, [])
-X18_PAGE = KEY_PAGE_OFF + 0x4000 if NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT) else 0   # where FS_STATE_OFF / SW_STATE_OFF will be (below)
+X18_PAGE = KEY_PAGE_OFF + 0x4000 if ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH)) or SW_WANT) else 0   # where FS_STATE_OFF / SW_STATE_OFF will be (below)
 X18_RANGES = sorted((r[0], r[1]) for r in X18_ROWS)
 x18_ren = []        # [(row, plan, the function's words when the proof was made)]
 x18_auto_ren = []   # [(row, plan, the function's words when the proof was made)]
@@ -1751,7 +1755,7 @@ def x18_refuse(row, why): print(f'[RED] {NAME}: x18 rename +{row[0]:#x}..+{row[1
 
 # Fast build-ID-free auto-discovery pre-filter: find FDE functions with >= X18_AUTO_MIN loop x18 sites
 x18_auto_cands = []   # [(in_loop_count, fn_start, fn_end)]
-if NAME == 'main' and X18_AUTO_MIN > 0 and X18_PAGE:
+if X18_MOD_OK and X18_AUTO_MIN > 0 and X18_PAGE:
     _explicit_starts = {r[0] for r in X18_ROWS}
     _fde_list = sorted((s, e) for s, e in function_ends.items() if e <= TEXT_END)
     _fde_starts = [s for s, _ in _fde_list]

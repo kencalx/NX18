@@ -407,17 +407,28 @@ def _find_calcskip_site(
         if lod_info is None:
             continue
         fn_range = _fn_bounds(site, fdes, starts, text_end)
-        matches.append({
+        calc_regs = {
+            'dst': dst,
+            'ptr': 0,
+            'zone': lod_info['zone_reg'],
+            'lod': lod_info['lod_reg'],
+        }
+        if lod_info['dist_reg'] is not None:
+            calc_regs['dist'] = lod_info['dist_reg']
+        hit = {
             'site': site,
             'back': site + 4,
             'orig_word': orig,
-            'regs': {'dst': dst, 'ptr': 0, 'zone': lod_info['zone_reg'], 'lod': lod_info['lod_reg']},
+            'regs': calc_regs,
             'getter': getter,
             'flag_off': getters[getter],
             'field_off': field_off,
             'fn': fn_range,
             'lod_ctx': lod_info,
-        })
+        }
+        if lod_info['dist_off'] is not None:
+            hit['dist_off'] = lod_info['dist_off']
+        matches.append(hit)
     glist = ', '.join(f'{g:#x}' for g in sorted(getters))
     if not matches:
         return None, f'CalcIntervalOnCalcSkipForce getter(s) [{glist}] (+{field_off:#x}) have no LODMgr::calc consumer'
@@ -429,13 +440,51 @@ def _find_calcskip_site(
     return matches[0], ''
 
 
+def _may_write_callee_reg(w: int, reg: int) -> bool:
+    """Conservative AArch64 check: False only when w provably does not modify callee-saved x<reg>/w<reg>."""
+    if not (19 <= reg <= 28):
+        return True
+    # Control flow & AAPCS64 calls (callee-saved x19..x28 preserved across bl/blr)
+    if (w & 0x7C000000) == 0x14000000:  # b / bl
+        return False
+    if (w & 0xFF000010) == 0x54000000:  # b.cond
+        return False
+    if (w & 0x7E000000) in (0x34000000, 0x36000000):  # cbz/cbnz/tbz/tbnz
+        return False
+    if w in RETS or (w & 0xFFFFFC1F) == 0xD63F0000 or w == 0xD503201F:  # ret/blr/nop
+        return False
+    # Unsigned-offset load/store (no writeback): store writes nothing, GPR load writes rt=w&31
+    if (w & 0x3B000000) == 0x39000000:
+        is_load = bool((w >> 22) & 3)
+        is_vec = bool((w >> 26) & 1)
+        return is_load and (not is_vec) and ((w & 31) == reg)
+    # Pair load/store (signed offset / pre / post / non-temporal)
+    if (w & 0x3A000000) == 0x28000000:
+        is_load = bool((w >> 22) & 1)
+        is_vec = bool((w >> 26) & 1)
+        is_wb = bool((w >> 23) & 1)
+        if is_wb and (((w >> 5) & 31) == reg):
+            return True
+        if is_load and not is_vec and ((w & 31) == reg or ((w >> 10) & 31) == reg):
+            return True
+        return False
+    # Data processing (imm & reg): adr/adrp, add/sub(s) imm/reg, logical imm/reg, movz/n/k,
+    # bitfield, cond-select, cond-compare, div/mul/madd/msub -> writes only rd=w&31 (if rd != 31)
+    op0 = (w >> 25) & 0xF
+    if op0 in (0x8, 0x9, 0xA, 0xB, 0x5, 0xD):
+        return (w & 31) == reg
+    return True
+
+
 def _extract_lod_calc_context(img: bytes, site: int) -> dict | None:
     """Inspect [site - 0x90, site) in LODMgr::calc to extract lod_reg, state_flags_off,
-    area_off, view_state_off, and zone_reg without hardcoding any offsets or registers."""
+    area_off, view_state_off, zone_reg, and optional dist_reg (mDistToCameraSq at +0x94)
+    without hardcoding registers."""
     lo = max(0, site - 0x90)
     # Find: ldr xA, [xLod, #sf_off] ... cmp xB, #0x80; b.ne
     lod_reg = None
     sf_off = None
+    sf_ld_pc = None
     sf_pc = None
     for p in range(lo, site - 16, 4):
         ld = _ldr64_imm(_word(img, p))
@@ -447,11 +496,12 @@ def _extract_lod_calc_context(img: bytes, site: int) -> dict | None:
             if c is not None and c[1] == 0x80 and (_word(img, q + 4) & 0xFF00001F) == 0x54000001:
                 lod_reg = ld[1]
                 sf_off = ld[2]
+                sf_ld_pc = p
                 sf_pc = q + 8
                 break
         if lod_reg is not None:
             break
-    if lod_reg is None or sf_off is None or sf_pc is None:
+    if lod_reg is None or sf_off is None or sf_ld_pc is None or sf_pc is None:
         return None
 
     # After cmp #0x80 / b.ne, find consecutive ldrb [xLod, #area_off] + cbz -> zero_lbl
@@ -459,6 +509,8 @@ def _extract_lod_calc_context(img: bytes, site: int) -> dict | None:
     area_off = None
     vs_off = None
     zone_reg = None
+    area_reg = None
+    area_check_pc = None
     for p in range(sf_pc, site - 16, 4):
         ld1 = _ldrb_imm(_word(img, p))
         cb1 = _cbz_cbnz(_word(img, p + 4), p + 4)
@@ -477,15 +529,60 @@ def _extract_lod_calc_context(img: bytes, site: int) -> dict | None:
                 area_off = ld1[2]
                 vs_off = ld2[2]
                 zone_reg = mv[0]
+                area_reg = ld1[0]
+                area_check_pc = p + 16
                 break
     if area_off is None or vs_off is None or zone_reg is None:
         return None
+
+    # Optionally locate ldr wDist, [xLod, #0x94] (mDistToCameraSq) before state_flags check,
+    # and verify dist_reg is not clobbered before site (including along the mArea == 5 path).
+    dist_reg = None
+    dist_off = None
+    dist_lo = max(0, site - 0x100)
+    near_target = None
+    if area_reg is not None and area_check_pc is not None and area_check_pc + 8 <= site:
+        c5 = _cmp32_imm(_word(img, area_check_pc))
+        w_beq = _word(img, area_check_pc + 4)
+        if c5 == (area_reg, 5) and (w_beq & 0xFF00001F) == 0x54000000:
+            near_target = _cond_target(w_beq, area_check_pc + 4)
+    for p in range(sf_ld_pc - 4, dist_lo - 4, -4):
+        ld_d = _ldr32_imm(_word(img, p))
+        if ld_d is None or ld_d[1] != lod_reg or ld_d[2] != 0x94:
+            continue
+        cand = ld_d[0]
+        if not (19 <= cand <= 28) or cand in (lod_reg, zone_reg):
+            continue
+        # Verify cand is untouched across [p + 4, site)
+        clobbered = any(_may_write_callee_reg(_word(img, q), cand) for q in range(p + 4, site, 4))
+        # Also verify the mArea == 5 -> AreaNear block preserves cand before jumping back
+        if not clobbered and near_target is not None and 0 <= near_target <= len(img) - 8 and near_target % 4 == 0:
+            returned = False
+            for q in range(near_target, min(len(img), near_target + 64), 4):
+                wq = _word(img, q)
+                if _may_write_callee_reg(wq, cand):
+                    clobbered = True
+                    break
+                if _is_b(wq):
+                    bt = _b_target(wq, q)
+                    if p < bt <= site:
+                        returned = True
+                    break
+            if not returned:
+                clobbered = True
+        if not clobbered:
+            dist_reg = cand
+            dist_off = 0x94
+        break
+
     return {
         'lod_reg': lod_reg,
         'state_flags_off': sf_off,
         'area_off': area_off,
         'view_state_off': vs_off,
         'zone_reg': zone_reg,
+        'dist_reg': dist_reg,
+        'dist_off': dist_off,
     }
 
 
