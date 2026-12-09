@@ -5308,7 +5308,8 @@ static void gpu_capture_frame(uint64_t f) {
 static void dz_tick(uint64_t f);
 static void lz_tick(uint64_t f);
 static void ls_frame(uint64_t f);
-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); ls_frame(f); dm_tcore_sample(DM_TCORE_REPLAY, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); dz_tick(f); lz_tick(f); }
+static void alias_idle_tick(uint64_t f);
+void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); alias_idle_tick(f); ls_frame(f); dm_tcore_sample(DM_TCORE_REPLAY, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); dz_tick(f); lz_tick(f); }
 // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
 // The Metal 4 main submission backfills in the feedback of mtl_sub_commit (when switching to Metal 4 all the call sites were lost and the GPU column of the timing line became empty)
 static void gpu_tag_begin(uint64_t f) {
@@ -6117,11 +6118,35 @@ static void retire_resume(const void *o) {   // the last serial entry holding a 
 // check (GitHub issue #2125). A retired ID's view goes at the submission's end (treg_finish_submission), and the
 // pool tables take those IDs again at the next one (pool_snap.trans). With no note, every takeover (about 8,400 in six minutes walking through Ocarina of Time's Kokiri Forest) sent
 // every texture ID down the slow path and made the next walk build the 33,025-entry table whole. Caller holds g_smu
-enum { ALIAS_IDLE = 16 };
+enum { ALIAS_IDLE = 16, ALIAS_IDLE_MAX = 128 };
+// Adaptive idle window: games that submit many command buffers per frame (e.g. Ocarina of Time Castle Town at ~18 submissions/frame)
+// exceed the fixed 16-submission floor in under a single frame, causing alias_take_over to evict and recreate live per-frame transient RTs every frame.
+// Scale to 4 frames of submissions clamped to [ALIAS_IDLE, ALIAS_IDLE_MAX], updated from mtl_set_frame; unit tests that never call mtl_set_frame keep ALIAS_IDLE.
+static _Atomic uint64_t g_alias_idle_subs = ALIAS_IDLE;
+static uint64_t g_alias_frame_prev, g_alias_frame_fence, g_alias_subs_ema8;
+static int g_alias_frame_init;
+static inline uint64_t alias_idle_now(void) { return atomic_load_explicit(&g_alias_idle_subs, memory_order_relaxed); }
+static void alias_idle_tick(uint64_t f) {
+    uint64_t fn = g_fence;
+    if (!g_alias_frame_init || f <= g_alias_frame_prev || fn < g_alias_frame_fence) {
+        g_alias_frame_init = 1; g_alias_frame_prev = f; g_alias_frame_fence = fn;
+        return;
+    }
+    uint64_t df = f - g_alias_frame_prev, ds = (fn - g_alias_frame_fence) / df;
+    g_alias_frame_prev = f; g_alias_frame_fence = fn;
+    if (!ds) return;
+    if (ds > 64) ds = 64;   // clamp single loading-screen burst so EMA tracks steady-state frames
+    g_alias_subs_ema8 = g_alias_subs_ema8 ? (g_alias_subs_ema8 * 7 + ds * 8 + 4) / 8 : ds * 8;
+    uint64_t want = (g_alias_subs_ema8 + 1) / 2;   // 4 frames of submissions at the observed rate
+    if (want < ALIAS_IDLE) want = ALIAS_IDLE;
+    if (want > ALIAS_IDLE_MAX) want = ALIAS_IDLE_MAX;
+    atomic_store_explicit(&g_alias_idle_subs, want, memory_order_relaxed);
+}
 static uint64_t g_alias_taken, g_alias_looks;   // shared textures evicted when another texture took over their storage (for the memory report); entries takeovers looked at (t_alias_takeover)
 static void alias_take_over(const alias_key *nk) {
     nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
     if (!L.size) return;
+    const uint64_t idle = alias_idle_now();
     int64_t lo = nk->off, hi = nk->off + (int64_t)L.size;
     uint32_t n = 0, kcap = 16; alias_key ks_buf[16], *ks = ks_buf;
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL; c++) {   // the entries whose storage reaches into this one's cells (alias_index)
@@ -6137,7 +6162,7 @@ static void alias_take_over(const alias_key *nk) {
             g_alias_looks++;
             void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
             uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
-            if ((seen && g_fence + 1 - seen < ALIAS_IDLE) || serial_table_holds(val)) continue;
+            if ((seen && g_fence + 1 - seen < idle) || serial_table_holds(val)) continue;
             if (n == kcap) {
                 kcap *= 2;
                 alias_key *nk_ = realloc_or_die(ks == ks_buf ? NULL : ks, kcap * sizeof *ks, "the alias takeover keys");
@@ -6478,7 +6503,7 @@ static int tu_rec_idle(const tu_rec *r, uint32_t now, uint32_t idle, int kept_ho
 // Whether the entry k (its texture val, its stamps u) is dead by the rules above: 0 not, 1 dead, 2 dead but pinned
 static int alias_dead_one(const alias_key *k, void *val, const tu_rec *u, uint32_t now, uint32_t idle, CFSetRef pinned) {
     if (!u->use || now - u->use < idle) return 0;
-    uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k); if (seen && g_fence + 1 - seen < ALIAS_IDLE) return 0;
+    uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k); if (seen && g_fence + 1 - seen < alias_idle_now()) return 0;
     nvn_texlayout L; nvn_tex_layout(&k->d, &L); if (!L.size) return 0;
     int64_t lo = k->off, hi = k->off + (int64_t)L.size; int over = 0;
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !over; c++) {   // the entries whose bytes reach into its cells (alias_index)
@@ -6738,7 +6763,7 @@ static uint64_t g_so_n, g_so_bytes;
 static int so_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_SHARED_OVERWRITTEN"); v = !e || !*e || atoi(e) != 0; } return v; }
 static uint32_t shared_overwritten_locked(uint32_t max, CFSetRef treg_held) {
     if (!so_on() || !g_alias.n) return 0;
-    const uint64_t now = g_fence + 1;
+    const uint64_t now = g_fence + 1, idle = alias_idle_now();
     alias_key *ks = NULL; uint32_t n = 0, cap = 0; uint64_t bytes = 0;
     for (uint32_t i = 0; i < g_alias.cap && n < max; i++) {
         void *v = g_alias.vals[i]; id o = (__bridge id)v;
@@ -6746,7 +6771,7 @@ static uint32_t shared_overwritten_locked(uint32_t max, CFSetRef treg_held) {
         if (treg_held && CFSetContainsValue(treg_held, v)) continue;
         const alias_key *k = alias_key_at(i);
         uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
-        if (!seen || now <= seen || now - seen < ALIAS_IDLE) continue;
+        if (!seen || now <= seen || now - seen < idle) continue;
         nvn_texlayout L; nvn_tex_layout(&k->d, &L);
         if (!L.size) continue;
         int64_t lo = k->off, hi = k->off + (int64_t)L.size;
@@ -23376,9 +23401,10 @@ static int args_partial_ex(NvShader *sh, int st, int xpass, int pool, uint64_t *
         if (sh->ab_sub != g_sub_serial) {
             // Cross-submission template patch (ab_xok == 1: no copies and no uniform-memory handle reads, so g_wr_epoch/g_sbw_gen/g_npend do not invalidate it):
             // copy heap-owned sh->ab_tpl into a fresh arena slice and re-encode every arena-backed / per-submission binding. Refresh via full encode every 1.0 s (10 ds) of g_tu_now so treg[].used stays fresh (3x faster than 3 s idle wait).
+            // Pool additions/removals (ub_pgen_now()) are handled by forcing PK_UBO (always set on xsub) + PK_SSBO below rather than aborting xsub.
             if (sh->ab_xok != 1 || !sh->ab_tpl_ok || !sh->ab_tpl || sh->ab_tpl_len != sh->arg_len || g_bl_on
                 || (uint32_t)(g_tu_now - sh->ab_tu) >= 10u
-                || sh->ab_alt != g_alt_gen || sh->ab_vg != nvn_sparse_gen() || sh->ab_ub_pgen != ub_pgen_now()) return 0;
+                || sh->ab_alt != g_alt_gen || sh->ab_vg != nvn_sparse_gen()) return 0;
             xsub = PK_XSUB;
         }
         if (st == 1 && sh->rf.drv_read[0] && sh->ab_samples != g_pass.samples) return 0;
@@ -23400,7 +23426,7 @@ static int args_partial_ex(NvShader *sh, int st, int xpass, int pool, uint64_t *
     if ((sh->ab_ugen != g_args_ugen[st] || xsub) && !(pkind & PKF_NOUBO) && (xsub || args_ubo_moved(sh, st))) pk |= PK_UBO;
     if (xsub) {
         if (!(pkind & PKF_NOPUSH)) pk |= PK_PUSH;
-        if (sh->has_rw_ssbo) pk |= PK_SSBO;
+        if (sh->has_rw_ssbo || sh->ab_ub_pgen != ub_pgen_now()) pk |= PK_SSBO;
     }
     *tm = t; *sm = m; if (im) *im = im_;
     if (!xsub && !pk && (had || sh->ab_ugen != g_args_ugen[st])) return PK_SAME | x;
@@ -24003,6 +24029,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
         sh->ab_buf = ab; sh->ab_cpu = (uint8_t *)slots; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_pass = g_pass.serial; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_ub_seq = g_args_ugen[nvn_stage]; sh->ab_pkh = g_args_hgen[nvn_stage];
         if (pk & PK_XSUB) sh->ab_sub = g_sub_serial;
         if (pk & PK_UBO) { sh->ab_ub_pgen = ub_pgen_now(); sh->ab_ub_snap = (pk & PK_XSUB) ? (uint8_t)g_ab_snap : (uint8_t)(sh->ab_ub_snap | g_ab_snap); }
+        else if (pk & PK_XSUB) { sh->ab_ub_pgen = ub_pgen_now(); sh->ab_ub_snap = 0; }
         if (pk & (PK_SSBO | PK_BINST)) sh->ab_binst = g_draw_binst;
         if (pk & PK_POOL) sh->ab_pgen = g_psnap_gen;   // after every pool_gpu of the patch, as a full encode's
         sh->ab_rck = rck0; sh->ab_tgen = g_args_tex_gen;

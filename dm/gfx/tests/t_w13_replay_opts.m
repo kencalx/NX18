@@ -234,6 +234,11 @@ int main(void) { @autoreleasepool {
         uint64_t tm = 0, sm = 0; uint32_t im = 0;
         int pk1 = args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im);
         CHECK("cross-sub within 1.0s with wr/sbw/npend moves still returns PK_XSUB + PK_UBO", (pk1 & (PK_XSUB | PK_X | PK_UBO)) == (PK_XSUB | PK_X | PK_UBO) && !(pk1 & PK_SAME));
+        // W15: pool add/remove (ub_pgen_now move) must keep PK_XSUB alive and force PK_SSBO alongside PK_UBO
+        atomic_fetch_add_explicit(&g_pool_gen, 1, memory_order_release);
+        int pk2 = args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im);
+        CHECK("cross-sub with ub_pgen_now move still returns PK_XSUB + PK_UBO + PK_SSBO", (pk2 & (PK_XSUB | PK_UBO | PK_SSBO)) == (PK_XSUB | PK_UBO | PK_SSBO));
+        fs->ab_ub_pgen = ub_pgen_now();
         // If g_alt_gen moves across submissions: must safely fall back to 0 (full encode)
         g_alt_gen++;
         CHECK("g_alt_gen move invalidates cross-sub template", args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im) == 0);
@@ -243,6 +248,42 @@ int main(void) { @autoreleasepool {
         CHECK("1.0s g_tu_now age invalidates cross-sub template to refresh texture used stamps", args_partial_ex(fs, 1, 1, 0, &tm, &sm, &im) == 0);
         g_npend--;
         mtl_wait(mtl_sub_commit(), 5000000000ull);
+    }
+
+    // 8. W15: adaptive alias_idle_now() spares 1-frame-old transient RTs at 18 submissions/frame while still evicting stale ones
+    {
+        CHECK("alias_idle_now defaults to ALIAS_IDLE before mtl_set_frame", alias_idle_now() == ALIAS_IDLE);
+        uint64_t f0 = g_fence;
+        mtl_set_frame(100);
+        g_fence = f0 + 18;
+        mtl_set_frame(101);
+        CHECK("alias_idle_now scales to 72 (4 frames) at 18 submissions/frame", alias_idle_now() == 72);
+        // Place a shared texture in g_alias at pool A, offset 0, seen at g_fence + 1
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> t_old = [g_dev newTextureWithDescriptor:td];
+        alias_key k_old = {.pool = A, .off = 0, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}};
+        alias_key k_new = {.pool = A, .off = 0, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}};
+        smu_lock();
+        alias_put(&k_old, t_old);
+        uint64_t t_seen = g_fence + 1;
+        nvn_hm_put(&g_alias_seen, &k_old, (void *)(uintptr_t)t_seen);
+        // Advance 18 submissions (1 full OOT frame, > old ALIAS_IDLE=16 but < adaptive 72): must be SPARED
+        g_fence += 18;
+        uint64_t taken0 = g_alias_taken;
+        alias_take_over(&k_new);
+        CHECK("alias_take_over spares 1-frame-old (18 sub) overlapping RT under adaptive window", g_alias_taken == taken0 && nvn_hm_get(&g_alias, &k_old) != NULL);
+        // Advance past 72 submissions (5 frames idle): must be EVICTED
+        g_fence += 60;
+        alias_take_over(&k_new);
+        CHECK("alias_take_over evicts 5-frame-old (78 sub) overlapping RT", g_alias_taken == taken0 + 1 && nvn_hm_get(&g_alias, &k_old) == NULL);
+        smu_unlock();
+        // Huge loading-screen burst must clamp to ALIAS_IDLE_MAX (128)
+        g_fence += 500;
+        mtl_set_frame(102);
+        CHECK("alias_idle_now clamps burst at ALIAS_IDLE_MAX", alias_idle_now() <= ALIAS_IDLE_MAX);
+        // Restore fence baseline for clean process exit
+        g_fence = f0;
     }
 
     // 7. Microbenchmark (T_W13_BENCH=1)

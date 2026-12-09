@@ -114,6 +114,8 @@ draw_barriers	game
 # As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without these keys they stay zero: holes in the ground and the wrong materials
 tex_flush_upload	on
 tex_dirty_upload	on
+# Castle Town submits ~18 command buffers and ~7.2 segment cuts a frame: with the default 3 upload slots and ~9.5 ms GPU frames, tex_zero_fill's up_begin starved on WS_UPALLOC and slept the replay thread for 5.5-9.3 ms inside LFT_TEX (iPhone 18 Pro Max, 85334027). 8 slots (same as Breath of the Wild) keep segment cuts non-blocking; staging blocks allocate lazily only on pkg uploads
+upload_slots	8
 # Presets whose values differ here (settings.py preset_overrides; presets-first §6): Dynamic resolution stays off in Performance. Balanced and Battery Saver take the row's
 # default, on (owner, 2026-11-21: Balanced is 60 fps with dynamic resolution; an iPhone run on 7c56558b1 had the game step down to level 7 in heavy stretches with the GPU
 # still 86% busy, so the levels it takes do lighten the GPU even though the main scene passes are under half of its time)
