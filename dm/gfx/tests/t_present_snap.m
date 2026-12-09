@@ -299,6 +299,51 @@ static void queued_case(void) {
     h_nvnWindowFinalize((NVNwindow *)&win); h_nvnQueueFinish(&fixture_queue);
     h_nvnCommandBufferFinalize(&command); h_nvnEventFinalize(&event); h_nvnMemoryPoolFinalize(&pool); free(memory);
 }
+typedef struct { id<MTLTexture> src; int ok, bad; } once_recycled_job;
+static void *once_recycled_thread(void *arg) {
+    once_recycled_job *j = arg;
+    @autoreleasepool {
+        id<MTLBuffer> dst = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        NvOnce *o = once_new(1);   // ordered one-off CB off the submit thread, as DmCapture screenshot / once_drain
+        once_use(o, j->src); once_use(o, dst);
+        id<MTL4ComputeCommandEncoder> e = once_copy(o);
+        [e copyFromTexture:j->src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1)
+                  toBuffer:dst destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+        once_end(o, e);
+        j->ok = once_wait(o);
+        int bad = 0; for (int i = 0; i < 256; i++) bad += ((uint8_t *)dst.contents)[i] != 73;
+        j->bad = bad;
+    }
+    return NULL;
+}
+static void once_recycled_case(void) {
+    tex_t src = source(0); id<MTLTexture> mt = serial_get(src.serial);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    CHECK("prior submission completed", mtl_wait(mtl_sub_commit(), 2000000000ull));
+    // Exercise RO_COMMIT_UPLOAD_FB end-to-end and leave a recycled block on g_rb_free
+    id<MTL4CommandAllocator> al = [g_dev newCommandAllocator];
+    id<MTL4CommandBuffer> ucb = [g_dev newCommandBuffer];
+    [ucb beginCommandBufferWithAllocator:al]; [ucb endCommandBuffer];
+    DmCommitFB *fb = [DmCommitFB new];
+    dispatch_semaphore_t fb_sem = dispatch_semaphore_create(0); __block int fb_ran = 0;
+    [fb addFeedbackHandler:^(id<MTL4CommitFeedback> f) { fb_ran = !f.error; dispatch_semaphore_signal(fb_sem); }];
+    rec_commit_upload_fb(ucb, fb);
+    if (rec_on() && g_rb_started) { rec_publish(); rec_drain(); }
+    CHECK("upload feedback handler runs via RO_COMMIT_UPLOAD_FB", dispatch_semaphore_wait(fb_sem, dispatch_time(DISPATCH_TIME_NOW, 2000000000ll)) == 0 && fb_ran == 1);
+    if (rec_on() && g_rb_started) {
+        // Poison every recycled block on g_rb_free with stale a[3]==1 (which previously made rec_exec misread once_commit's MTL4CommitOptions* as DmCommitFB*)
+        int nfree = 0;
+        pthread_mutex_lock(&g_rb_mu);
+        for (rec_blk *b = g_rb_free; b; b = b->next) { b->r[0].a[3] = 1; nfree++; }
+        pthread_mutex_unlock(&g_rb_mu);
+        CHECK("recycled block poisoned on g_rb_free", nfree > 0);
+    }
+    once_recycled_job job = {.src = mt, .ok = -1, .bad = -1};
+    pthread_t th; if (pthread_create(&th, NULL, once_recycled_thread, &job)) exit(2);
+    pthread_join(th, NULL);
+    CHECK("off-thread ordered once_commit succeeds on recycled block", job.ok == 1);
+    CHECK("off-thread ordered once_commit copied expected pixels", job.bad == 0);
+}
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(15); setbuf(stdout, NULL);
     if (argc != 2) return 2;
@@ -318,6 +363,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     else if (!strcmp(argv[1], "crop_whole")) crop_case(1);
     else if (!strcmp(argv[1], "queued")) queued_case();
     else if (!strcmp(argv[1], "ticket")) ticket_case();
+    else if (!strcmp(argv[1], "once_recycled")) once_recycled_case();
     else return 2;
     printf("present snapshots: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

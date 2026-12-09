@@ -621,6 +621,8 @@ check_t_present_snap: t_present_snap
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap queued
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_present_snap ticket
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap ticket
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_present_snap once_recycled
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap once_recycled
 # The present repeat (DM_PRESENT_REPEAT=1, nvn_present_repeat.inc): a tick without a new frame shows the last frame's snapshot again; off, nothing changes. Both encode-thread modes,
 # a ring of 3 (a held tick with the next frame waiting), the profile's present_repeat with the Frame generation row off, and off unset and with a value other than 1
 # A present's texture lifetime (nvn_mtl.m present_enqueue, pq_item.src, present_now's feedback; upstream NXNative 7426ef149): a splash swapchain finalized and its pool unmapped right

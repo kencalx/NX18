@@ -134,7 +134,7 @@ static uint64_t ubc_push(void *d, const void *s, size_t n) {
 }
 
 enum {
-    RO_CB_NEW, RO_CB_BEGIN, RO_CB_END, RO_COMMIT, RO_COMMIT_REAL, RO_SIGNAL, RO_CB_BLOCK, RO_Q_BLOCK,
+    RO_CB_NEW, RO_CB_BEGIN, RO_CB_END, RO_COMMIT, RO_COMMIT_REAL, RO_COMMIT_UPLOAD_FB, RO_SIGNAL, RO_CB_BLOCK, RO_Q_BLOCK,
     RO_RE_BEGIN, RO_CE_BEGIN, RO_END,
     RO_BAR_QUEUE, RO_BAR_AFTER_STAGES, RO_BAR_ENCODER,
     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
@@ -596,29 +596,28 @@ static void rec_exec(const rec_t *r) {
             break; }
         rx_commit(1, fb, a[2]);
         break; }
-    case RO_COMMIT_REAL: {   // an upload batch, a snapshot copy, a one-off command buffer in order: a whole command buffer, after everything recorded before it; a[2] res_seq_now as it was put; a[3]==1: upload batch carrying DmCommitFB*
-        if (a[3] == 1) {
-            DmCommitFB *fb = rec_id(a[0]); id<MTL4CommandBuffer> ucb = rec_id(a[1]);
-            if (a[2] > g_rx_res_seq) g_rx_res_seq = a[2];
-            if (fb && g_rx_npend > 0 && g_rx_npend < RX_PEND_MAX - 1 && rx_busy() && !atomic_load(&g_rx_drain) && rx_merge_on() && atomic_load(&g_up_pending) < (int)g_up_nslots - 1) {
-                // Hold the upload batch in queue order behind pending CBs instead of shattering DM_NVN_SUB_MERGE with a busy-GPU double commit
-                g_rx_held_cb[g_rx_npend] = ucb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++;
-                g_rx_want_stamp = 0; atomic_store(&g_rx_held, 1);
-                break;
-            }
-            if (fb && g_rx_npend > 0 && g_rx_npend < RX_PEND_MAX) {
-                // Coalesce pending CBs + this upload batch into ONE single [g_q4 commit:] call
-                g_rx_held_cb[g_rx_npend] = ucb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++;
-                rx_flush();
-                break;
-            }
-            rx_flush();
-            id<MTL4CommandBuffer> buffers[] = {ucb}; MTL4CommitOptions *o = commit_opts(fb);
-            rx_set(RX_RESLOCK); rca_queue_guard(g_rx_res_seq); g_rx_res_seq = 0; res_commit_lock(); rx_set(RX_COMMIT);
-            Q4_COMMIT_TIMED("the encode thread (RO_COMMIT_REAL upload)", if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1]);
-            rx_mark(); res_commit_unlock(); rx_set(RX_BLOCK);
+    case RO_COMMIT_UPLOAD_FB: {   // an upload batch carrying DmCommitFB* in a[0] (distinct opcode from RO_COMMIT_REAL: recycled rec_blk slots retain stale a[] words, so a[0]'s type must never depend on a flag word); a[1] CB, a[2] res_seq_now as it was put
+        DmCommitFB *fb = rec_id(a[0]); id<MTL4CommandBuffer> ucb = rec_id(a[1]);
+        if (a[2] > g_rx_res_seq) g_rx_res_seq = a[2];
+        if (fb && g_rx_npend > 0 && g_rx_npend < RX_PEND_MAX - 1 && rx_busy() && !atomic_load(&g_rx_drain) && rx_merge_on() && atomic_load(&g_up_pending) < (int)g_up_nslots - 1) {
+            // Hold the upload batch in queue order behind pending CBs instead of shattering DM_NVN_SUB_MERGE with a busy-GPU double commit
+            g_rx_held_cb[g_rx_npend] = ucb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++;
+            g_rx_want_stamp = 0; atomic_store(&g_rx_held, 1);
             break;
         }
+        if (fb && g_rx_npend > 0 && g_rx_npend < RX_PEND_MAX) {
+            // Coalesce pending CBs + this upload batch into ONE single [g_q4 commit:] call
+            g_rx_held_cb[g_rx_npend] = ucb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++;
+            rx_flush();
+            break;
+        }
+        rx_flush();
+        id<MTL4CommandBuffer> buffers[] = {ucb}; MTL4CommitOptions *o = commit_opts(fb);
+        rx_set(RX_RESLOCK); rca_queue_guard(g_rx_res_seq); g_rx_res_seq = 0; res_commit_lock(); rx_set(RX_COMMIT);
+        Q4_COMMIT_TIMED("the encode thread (RO_COMMIT_UPLOAD_FB)", if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1]);
+        rx_mark(); res_commit_unlock(); rx_set(RX_BLOCK);
+        break; }
+    case RO_COMMIT_REAL: {   // a snapshot copy, a one-off command buffer in order, or an upload batch with MTL4CommitOptions*: a whole command buffer after everything recorded before it; a[0] MTL4CommitOptions* (or 0), a[1] CB, a[2] res_seq_now as it was put
         rx_flush();
         id<MTL4CommandBuffer> buffers[] = {rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
         rx_set(RX_RESLOCK);
@@ -822,7 +821,7 @@ static rec_blk *rec_own_begin(void) {
     if (!b) b = rec_blk_new();
     b->n = 0; return b;
 }
-static rec_t *rec_own_put(rec_blk *b, uint32_t op, uint32_t nobj) { if (b->n >= rec_blk_n()) MDIE("deferred encoding: an own block is full"); rec_t *r = &b->r[b->n++]; r->op = op; r->nobj = nobj; return r; }
+static rec_t *rec_own_put(rec_blk *b, uint32_t op, uint32_t nobj) { if (b->n >= rec_blk_n()) MDIE("deferred encoding: an own block is full"); rec_t *r = &b->r[b->n++]; r->op = op; r->nobj = nobj; memset(r->a, 0, sizeof r->a); return r; }
 static void rec_own_push(rec_blk *b) {
     pthread_mutex_lock(&g_rb_mu);
     b->next = NULL; if (g_rb_tail) g_rb_tail->next = b; else g_rb_head = b; g_rb_tail = b;
@@ -982,12 +981,12 @@ static void rec_commit(id cb, DmCommitFB *fb, int end) {
 }
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
 static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
-    if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_COMMIT_REAL, 2); r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); r->a[2] = res_seq_now(); r->a[3] = 0; return; }
+    if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_COMMIT_REAL, 2); r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); r->a[2] = res_seq_now(); return; }
     id<MTL4CommandBuffer> buffers[] = {cb};
     Q4_COMMIT_TIMED("rec_commit_upload (an upload batch, no encode thread)", if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1]);
 }
 static void rec_commit_upload_fb(id cb, DmCommitFB *fb) {
-    if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_COMMIT_REAL, 2); r->a[0] = rec_obj(fb); r->a[1] = rec_obj(cb); r->a[2] = res_seq_now(); r->a[3] = 1; return; }
+    if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_COMMIT_UPLOAD_FB, 2); r->a[0] = rec_obj(fb); r->a[1] = rec_obj(cb); r->a[2] = res_seq_now(); return; }
     id<MTL4CommandBuffer> buffers[] = {cb}; MTL4CommitOptions *o = commit_opts(fb);
     Q4_COMMIT_TIMED("rec_commit_upload (an upload batch, no encode thread)", if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1]);
 }
