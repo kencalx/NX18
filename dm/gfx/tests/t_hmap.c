@@ -9,7 +9,7 @@ static int run(uint32_t klen, int ops) {
     static void *ref[KS]; memset(ref, 0, sizeof ref);
     static uint32_t hint[KS]; memset(hint, 0, sizeof hint);   // nvn_hm_get_hint's remembered slots: kept across every put, delete (backward shift), grow and clear, so most go stale
     nvn_hmap m; nvn_hm_init(&m, klen);
-    uint8_t k[32]; int bad = 0, live = 0; uint64_t hinted = 0, hint_hits = 0, stale = 0;
+    uint8_t k[512]; int bad = 0, live = 0; uint64_t hinted = 0, hint_hits = 0, stale = 0;
     for (int t = 0; t < ops && !bad; t++) {
         uint32_t x = (uint32_t)(rnd() % KS); memset(k, 0xab, sizeof k); memcpy(k, &x, 4);
         int op = (int)(rnd() % 10);
@@ -50,7 +50,7 @@ static int run(uint32_t klen, int ops) {
     return bad;
 }
 int main(void) {
-    int fail = run(8, 190000) + run(20, 190000);
-    printf("== 2 checks, %d failed ==\n", fail);
+    int fail = run(8, 190000) + run(20, 190000) + run(424, 190000);
+    printf("== 3 checks, %d failed ==\n", fail);
     return fail != 0;
 }

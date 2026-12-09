@@ -17,25 +17,52 @@ _dm_ssve_copy:
     stp d12, d13, [sp, #32]
     stp d14, d15, [sp, #48]
     smstart sm
-    rdsvl x3, #4                 // bytes per iteration: 4 vectors
+    rdsvl x4, #4                 // 4 vectors (256 B on SVL=64)
+    rdsvl x5, #8                 // 8 vectors (512 B on SVL=64)
     ptrue pn8.b
-    cmp x2, x3
-    b.lo 2f
-1:  ldnt1b {z0.b-z3.b}, pn8/z, [x1]
+    cmp x2, x5
+    b.lo 3f
+    // Align dst (x0) to a 128-byte Shared LL cache line before non-temporal stores (Guide 5.0 Ch. 5.6.9 / Ch. 6.9.3)
+    neg x6, x0
+    and x6, x6, #127
+    cbz x6, 2f
+    mov x7, #0
+1:  whilelo p1.b, x7, x6
+    b.none 10f
+    ld1b {z0.b}, p1/z, [x1, x7]
+    st1b {z0.b}, p1, [x0, x7]
+    incb x7
+    b 1b
+10: add x0, x0, x6
+    add x1, x1, x6
+    sub x2, x2, x6
+    cmp x2, x5
+    b.lo 3f
+    // Main loop: double-buffered 8-vector (512 B) non-temporal stream into aligned 128 B lines
+2:  ldnt1b {z0.b-z3.b}, pn8/z, [x1]
+    ldnt1b {z4.b-z7.b}, pn8/z, [x1, x4]
     stnt1b {z0.b-z3.b}, pn8, [x0]
-    add x1, x1, x3
-    add x0, x0, x3
-    sub x2, x2, x3
-    cmp x2, x3
-    b.hs 1b
-2:  mov x4, #0                   // the tail: fewer than 4 vectors, a predicated vector at a time
-3:  whilelo p1.b, x4, x2
-    b.none 4f
-    ld1b {z0.b}, p1/z, [x1, x4]
-    st1b {z0.b}, p1, [x0, x4]
-    incb x4
-    b 3b
-4:  smstop sm
+    stnt1b {z4.b-z7.b}, pn8, [x0, x4]
+    add x1, x1, x5
+    add x0, x0, x5
+    sub x2, x2, x5
+    cmp x2, x5
+    b.hs 2b
+3:  cmp x2, x4                   // optional 4-vector chunk
+    b.lo 4f
+    ldnt1b {z0.b-z3.b}, pn8/z, [x1]
+    stnt1b {z0.b-z3.b}, pn8, [x0]
+    add x1, x1, x4
+    add x0, x0, x4
+    sub x2, x2, x4
+4:  mov x6, #0                   // tail: fewer than 4 vectors, a predicated vector at a time
+5:  whilelo p1.b, x6, x2
+    b.none 6f
+    ld1b {z0.b}, p1/z, [x1, x6]
+    st1b {z0.b}, p1, [x0, x6]
+    incb x6
+    b 5b
+6:  smstop sm
     ldp d10, d11, [sp, #16]
     ldp d12, d13, [sp, #32]
     ldp d14, d15, [sp, #48]

@@ -9,10 +9,23 @@
 typedef struct { uint8_t *keys; void **vals; uint32_t klen, cap, n; } nvn_hmap;   // vals[i] == NULL means an empty slot
 
 static inline uint64_t nvn_hm_hash(const void *k, uint32_t len) {
-    const uint8_t *p = k; uint64_t h = 0x9e3779b97f4a7c15ull ^ len;
-    for (; len >= 8; p += 8, len -= 8) { uint64_t w; memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
-    if (len) { uint64_t w = 0; memcpy(&w, p, len); h = (h ^ w) * 0xff51afd7ed558ccdull; }
-    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull; h ^= h >> 33;
+    const uint8_t *p = k;
+    const uint64_t M1 = 0xff51afd7ed558ccdull, M2 = 0xc4ceb9fe1a85ec53ull;
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ len;
+    // 4-lane parallel fold for long keys (e.g. 424-byte pso_key) to saturate Apple's integer MUL pipes; eliminated at compile time for 8-byte keys
+    if (len >= 32) {
+        uint64_t h0 = h, h1 = h ^ M1, h2 = h ^ M2, h3 = h ^ 0x94d049bb133111ebull;
+        for (; len >= 32; p += 32, len -= 32) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, p, 8); memcpy(&w1, p + 8, 8); memcpy(&w2, p + 16, 8); memcpy(&w3, p + 24, 8);
+            h0 = (h0 ^ w0) * M1; h1 = (h1 ^ w1) * M2; h2 = (h2 ^ w2) * M1; h3 = (h3 ^ w3) * M2;
+            h0 ^= h0 >> 32; h1 ^= h1 >> 32; h2 ^= h2 >> 32; h3 ^= h3 >> 32;
+        }
+        h = h0 ^ ((h1 << 13) | (h1 >> 51)) ^ ((h2 << 29) | (h2 >> 35)) ^ ((h3 << 47) | (h3 >> 17));
+    }
+    for (; len >= 8; p += 8, len -= 8) { uint64_t w; memcpy(&w, p, 8); h = (h ^ w) * M1; h ^= h >> 32; }
+    if (len) { uint64_t w = 0; memcpy(&w, p, len); h = (h ^ w) * M1; }
+    h ^= h >> 33; h *= M2; h ^= h >> 33;
     return h;
 }
 static inline void nvn_hm_init(nvn_hmap *m, uint32_t klen) { memset(m, 0, sizeof *m); m->klen = klen; }

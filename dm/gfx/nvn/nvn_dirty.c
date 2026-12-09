@@ -35,7 +35,24 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // without a fault. A stamp older than born therefore counts as written (nvn_dirty_since_cached, nvn_dirty_since_except).
 // pins: the lock-free readers (the fault hook, the host pre-write hook, the dirty checks, describe) pin a slot before they read its fields past base and end, and add_range rewrites a
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
-typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state, *tag; uint16_t *ref; _Atomic uint64_t *gen, *pgen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, last, wseq; } range_t;   // tag: NVN_WP_* caller that protected each page; ref: per-page counted hold count under g_slot_mu (REF_STICKY = non-counted protector, never unheld); sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse)
+// Two 64-byte L1D halves inside one 128-byte LL line: read-mostly bounds and lookup pointers in [0..63], hot cross-thread atomics (pins/last/wseq) in [64..127]
+typedef struct {
+    _Alignas(128) _Atomic uintptr_t base;
+    _Atomic uintptr_t end;
+    uintptr_t mem;
+    _Atomic uint8_t *state;
+    _Atomic uint64_t *gen;
+    size_t cap;
+    _Atomic uint64_t born;
+    _Atomic int live;
+    _Alignas(64) _Atomic int pins;
+    _Atomic uint64_t last, wseq;
+    _Atomic uint64_t *pgen;
+    _Atomic uint8_t *tag;
+    uint16_t *ref;
+    _Atomic(_Atomic uint8_t *) sparse;
+} range_t;   // tag: NVN_WP_* caller that protected each page; ref: per-page counted hold count under g_slot_mu (REF_STICKY = non-counted protector, never unheld); sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse)
+_Static_assert(sizeof(range_t) == 128 && offsetof(range_t, pins) == 64, "range_t fills one 128-byte line with hot atomics in the second 64-byte L1D half");
 enum { REF_STICKY = 0xFFFF, PROT_STICKY = 0, PROT_HOLD = 1, PROT_REARM = 2 };
 // last: the largest write generation of any page of the range (raised next to every generation store, stamp_page): a range not written since a stamp answers nvn_dirty_since_last without
 // reading its pages (ported from S2Arm de791716, Apache-2.0)
@@ -98,7 +115,12 @@ static _Atomic int g_busy_red;
 static int busy_wait(range_t *r, uintptr_t p) {
     uint64_t t0 = 0;
     for (unsigned n = 1; atomic_load(&r->state[p]) == PG_BUSY; n++) {
-        if (n & 0x3ff) continue;
+        if (n & 0x3ff) {
+#if defined(__aarch64__)
+            __builtin_arm_yield();
+#endif
+            continue;
+        }
         uint64_t now = mach_absolute_time(); if (!t0) t0 = now;
         if (ticks_to_ns(now - t0, g_tb.numer, g_tb.denom) > (uint64_t)BUSY_WAIT_MS * 1000000ull) {
             if (!atomic_exchange(&g_busy_red, 1)) LOG("[RED] dirty-page tracking: page %p stuck 'busy' for over %d ms (the thread changing its protection has not finished), no longer waiting", (void *)(rb(r) + (p << g_shift)), BUSY_WAIT_MS);
@@ -523,8 +545,10 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
         }
         slot = n;
         if (!atomic_load_explicit(&g_blk[n >> BLK_SHIFT], memory_order_acquire)) {   // published before g_nr counts the slot (the scans read g_nr first)
-            range_t *b = calloc(BLK, sizeof *b); if (!b) die("dirty-page tracking range table allocation failed (block %d)", n >> BLK_SHIFT);
-            atomic_store_explicit(&g_blk[n >> BLK_SHIFT], b, memory_order_release);
+            void *bp = NULL;
+            if (posix_memalign(&bp, 128, BLK * sizeof(range_t)) != 0 || !bp) die("dirty-page tracking range table allocation failed (block %d)", n >> BLK_SHIFT);
+            memset(bp, 0, BLK * sizeof(range_t));
+            atomic_store_explicit(&g_blk[n >> BLK_SHIFT], (range_t *)bp, memory_order_release);
         }
     }
     atomic_fetch_add(&g_range_epoch, 1);

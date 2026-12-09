@@ -1,5 +1,6 @@
 #include "nvn_capture.h"
 #include "nvn_hmap.h"
+#include "../../host/dm_line.h"
 #include <os/lock.h>
 
 void *objc_autoreleasePoolPush(void);
@@ -43,7 +44,8 @@ typedef struct nq_queue {
     struct nq_queue *next; uint64_t serial, physical, present, copy, wait_passed, wait_written; int origin;   // wait_passed: guest ns a wait it held for passed (mtl_sub_ready); wait_written: the dirty-page clock when its last wait was passed (mtl_sub_cpu_limit)
     nq_job *first, *last; nq_receipt *tail;
 } nq_queue;
-static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, nq_mu, PTHREAD_MUTEX_INITIALIZER);
+#define nq_mu (nq_mu_line_.nq_mu)
 static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;

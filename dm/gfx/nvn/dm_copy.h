@@ -1,5 +1,5 @@
 // dm_copy_big: the host's large CPU copies (64 KB and more) through the SME unit in streaming-SVE mode where the CPU has SME2 (the A20, the M4), memcpy elsewhere (M1, M2,
-// M3) and below 64 KB (dm_copy.c). memmove semantics: overlapping ranges are copied by memmove. Switch: DM_SSVE_COPY=0 copies with memcpy everywhere (on by default).
+// M3) and below 64 KB (dm_copy.c). memmove semantics: overlapping ranges are copied by memmove. Switch: DM_SSVE_COPY=1 enables streaming (off by default: memcpy everywhere).
 // site: which caller, for the big-copy line of the power tick (hle_nvn.c power_line, dm_copy_big_text).
 #pragma once
 #include <stddef.h>

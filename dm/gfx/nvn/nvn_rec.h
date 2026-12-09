@@ -177,11 +177,15 @@ static inline int rec_on(void) {
     if (g_rec) MLOG("Metal encoding runs on its own thread (DM_NVN_ENC_THREAD=0 turns it off)");
     return g_rec;
 }
-static pthread_mutex_t g_rb_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_rb_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_rb_mu (g_rb_mu_line_.g_rb_mu)
 static pthread_cond_t g_rb_work = PTHREAD_COND_INITIALIZER, g_rb_idle = PTHREAD_COND_INITIALIZER;
-static rec_blk *g_rb_cur, *g_rb_head, *g_rb_tail, *g_rb_free;   // the submit thread's open block; blocks waiting for the encode thread; empty blocks
+DM_LINE(rec_blk *, g_rb_cur);   // the submit thread's open block (touched on every rec_put: isolated from g_rb_mu / encode-thread queue state)
+#define g_rb_cur (g_rb_cur_line_.g_rb_cur)
+static rec_blk *g_rb_head, *g_rb_tail, *g_rb_free;              // blocks waiting for the encode thread; empty blocks
 static int g_rb_busy, g_rb_started, g_rb_sleeping;              // the encode thread is working through a block; the thread exists; it waits for work
-static _Atomic uint64_t g_rb_wakes;                              // the encode thread's returns from its wait for work (rec_publish / rec_own_push signals, and spurious ones): the threads line (mtl_rec_wakes)
+DM_LINE(_Atomic uint64_t, g_rb_wakes);                          // the encode thread's returns from its wait for work (rec_publish / rec_own_push signals, and spurious ones): the threads line (mtl_rec_wakes)
+#define g_rb_wakes (g_rb_wakes_line_.g_rb_wakes)
 uint64_t mtl_rec_wakes(void) { return atomic_load_explicit(&g_rb_wakes, memory_order_relaxed); }
 
 static inline uint64_t rec_obj(id o) { return o ? (uint64_t)(uintptr_t)CFBridgingRetain(o) : 0; }
@@ -189,7 +193,9 @@ static inline id rec_id(uint64_t v) { return (__bridge id)(void *)(uintptr_t)v; 
 static inline uint64_t rec_f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float rec_fv(uint64_t v) { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return f; }
 
-static pthread_mutex_t g_note_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_note_cv = PTHREAD_COND_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_note_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_note_mu (g_note_mu_line_.g_note_mu)
+static pthread_cond_t g_note_cv = PTHREAD_COND_INITIALIZER;
 
 // What the encode thread is doing, for the freeze detector's dump (nvn_mtl.m mtl_stall_dump): set where it may wait (for work, for the uniform copies, for the residency commit lock)
 // and around its queue calls, with the time it entered the state (mach ticks); not per record, so a block's calls cost nothing more
@@ -263,7 +269,13 @@ static id g_rx_held_cb[RX_PEND_MAX]; static DmCommitFB *g_rx_fb[RX_PEND_MAX]; st
 static int g_rx_after, g_rx_want_stamp;   // the last record was a held commit (or its signal or note); the next boundary stamp is the last held submission's end
 static uint64_t g_rx_ubc;   // the newest uniform shadow the held submissions read (ubc_wait at the commit)
 static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // the signals (an event) and notes that followed held commits: made after the real one, in order
-static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (DM_NVN_SUB_IDLE_FB); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: the GPU counts as busy
+DM_LINE(_Atomic int, g_rx_fly);       // main command buffers committed and not reported back (Metal feedback queue + encode thread)
+#define g_rx_fly (g_rx_fly_line_.g_rx_fly)
+DM_LINE(_Atomic int, g_rx_held);      // commits are held (rec_drain waits for them)
+#define g_rx_held (g_rx_held_line_.g_rx_held)
+DM_LINE(_Atomic int, g_rx_drain);     // rec_drain callers waiting (submit thread + encode thread)
+#define g_rx_drain (g_rx_drain_line_.g_rx_drain)
+static _Atomic int g_rx_busy_hold;    // tests: the GPU counts as busy
 static id<MTLSharedEvent> g_rx_ev; static uint64_t g_rx_seq;   // signalled with ++g_rx_seq after every commit of the encode thread (rx_mark)
 static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions held and committed with a later one; commit calls of main command buffers; command buffers in the last one
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
@@ -278,7 +290,11 @@ static int rx_merge_on(void) {
 }
 // The replay's cut decision (nvn_mtl.m sub_cut, pass_split_try; DM_NVN_CUT_EVENT) reads the same event from its own thread: g_rx_seq_pub is g_rx_seq once its signal is queued,
 // g_rx_made the main command buffers the encode thread has put on the queue (held ones count when they go), g_rec_cmts the ones the replay recorded (the replay thread only)
-static _Atomic uint64_t g_rx_seq_pub, g_rx_made; static uint64_t g_rec_cmts;
+DM_LINE(_Atomic uint64_t, g_rx_seq_pub);
+#define g_rx_seq_pub (g_rx_seq_pub_line_.g_rx_seq_pub)
+DM_LINE(_Atomic uint64_t, g_rx_made);
+#define g_rx_made (g_rx_made_line_.g_rx_made)
+static uint64_t g_rec_cmts;
 static void rx_mark(void) { if (!g_rx_ev) g_rx_ev = [g_dev newSharedEvent]; [g_q4 signalEvent:g_rx_ev value:++g_rx_seq]; atomic_store_explicit(&g_rx_seq_pub, g_rx_seq, memory_order_release); }   // after a commit, under the residency commit lock
 static int rx_busy(void) {   // the GPU still runs work the encode thread committed
     static int fbm = -1; if (fbm < 0) fbm = sw_mode("DM_NVN_SUB_IDLE_FB", 0);
@@ -952,7 +968,7 @@ static inline void rec_end_fast(void) { g_rec_enc_cur = nil; rec_t *r = rec_put(
 - (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return rec_enc_take(); }
 @end
 
-// Render pass begin when the caller hands over ownership of a freshly created descriptor that it will not mutate afterwards (avoids [d copy] per pass)
+// Render pass begin fast path on the current recorded command buffer (copies d for deferred-encode thread safety, PC8 C-02)
 static inline id rec_begin_rp_owned(id cb, MTL4RenderPassDescriptor *d) {
     if (__builtin_expect(rec_on() && g_rec_cb_cur && cb == g_rec_cb_cur, 1)) {
         rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]);

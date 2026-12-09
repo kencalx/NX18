@@ -56,11 +56,18 @@ static inline uint32_t dm_wfe_once32(_Atomic uint32_t *p, uint32_t old, uint64_t
 #endif
 // Wait up to ns for *p to reach at least want (WFET, or the old yield spin with DM_HOST_SPIN=0): 1 if it did. iters: the old spin's count, used only by the yield spin
 static inline int dm_spin_ge64(_Atomic uint64_t *p, uint64_t want, uint64_t ns, int iters) {
+    uint64_t v = atomic_load_explicit(p, memory_order_acquire);
+    if (v >= want) return 1;
 #if defined(__aarch64__)
     if (dm_spin_wfet()) {
-        uint64_t dl = dm_cntvct() + dm_cnt_ticks(ns), v = atomic_load_explicit(p, memory_order_acquire);
-        while (v < want) { if (dm_cntvct() >= dl) return 0; v = dm_wfe_once64(p, v, dl); }
-        return 1;
+        uint64_t ticks = dm_cnt_ticks(ns);
+        if (!ticks) return 0;
+        uint64_t dl = dm_cntvct() + ticks;
+        for (;;) {
+            v = dm_wfe_once64(p, v, dl);
+            if (v >= want) return 1;
+            if (dm_cntvct() >= dl) return 0;
+        }
     }
 #endif
     (void)ns;
@@ -75,11 +82,16 @@ static inline int dm_spin_ge64(_Atomic uint64_t *p, uint64_t want, uint64_t ns, 
 // Wait up to ns for *p to differ from old: its value (old if it did not change). iters: the old poll's count of plain loads, used with DM_HOST_SPIN=0
 static inline uint64_t dm_spin_ne64(_Atomic uint64_t *p, uint64_t old, uint64_t ns, int iters) {
     uint64_t v = atomic_load_explicit(p, memory_order_acquire);
+    if (v != old) return v;
 #if defined(__aarch64__)
     if (dm_spin_wfet()) {
-        uint64_t dl = dm_cntvct() + dm_cnt_ticks(ns);
-        while (v == old && dm_cntvct() < dl) v = dm_wfe_once64(p, v, dl);
-        return v;
+        uint64_t ticks = dm_cnt_ticks(ns);
+        if (!ticks) return v;
+        uint64_t dl = dm_cntvct() + ticks;
+        for (;;) {
+            v = dm_wfe_once64(p, v, dl);
+            if (v != old || dm_cntvct() >= dl) return v;
+        }
     }
 #endif
     (void)ns;

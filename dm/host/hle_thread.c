@@ -109,9 +109,11 @@ typedef struct thr {
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
     uint32_t qos;
     // Same-core handoffs (dm_yield_to_core_peers): hand_gen counts this thread's ends of its part in handoffs (it blocked, exited or was paused), which a waiter spinning on it reads
-    // without G; hcv is the condition variable this thread waits on while it is held (hwait), created at its first such wait; the handoffs it waited in and held others in, with the
+    // without G; isolated on its own 128-byte line so writes to adjacent fields (nheld, leave_ns, hwait) do not spuriously clear a waiter's WFET exclusive monitor.
+    // hcv is the condition variable this thread waits on while it is held (hwait), created at its first such wait; the handoffs it waited in and held others in, with the
     // counts at the last threads line, the SVC of its last wait, and when it last left a handoff (dm_wake_stats)
-    _Atomic uint64_t hand_gen; int hwait, hcv_init; pthread_cond_t hcv;
+    _Alignas(128) union { _Atomic uint64_t hand_gen; char hand_gen_pad_[128]; };
+    int hwait, hcv_init; pthread_cond_t hcv;
     uint64_t nho, nho_seen, nheld, nheld_seen, leave_ns; int ho_svc;
     // Pausing (SetThreadActivity, used by IL2CPP's garbage collector to stop the world): pause_req = requested, paused = stopped for the current request;
     // act_busy / act_waiters serialize SetThreadActivity and GetThreadContext3 on this thread (Horizon's KThread::m_activity_pause_lock) while a pause wait releases G;
@@ -424,16 +426,40 @@ static void hw_init(void) {
 // third to a half of them ending in the spin (Catherine: Full Body about 700 a second). The spin's length is unchanged: half the held threads block within 20 µs, and a blocked waiter's
 // wake takes about 5.5 µs on the M4 Max (t_host_spin). t_handoff_wait's lock storm (the worker blocks after 8 µs): 9.8 µs a handoff with WFET, 10.1-10.7 µs with the yield
 // spin (DM_HOST_SPIN=0). g_hspin_ns: the time spent in it, for the threads line
+static thr_t *thr_alloc(void) {
+    void *p = NULL;
+    if (posix_memalign(&p, 128, sizeof(thr_t)) != 0 || !p) return NULL;
+    memset(p, 0, sizeof(thr_t));
+    return (thr_t *)p;
+}
 static _Atomic uint64_t g_hspin_ns;
 static void hand_spin(thr_t *busy, uint64_t end) {
-    uint64_t gen = atomic_load_explicit(&busy->hand_gen, memory_order_acquire), t0 = now_ns(), t = t0;
+    uint64_t gen = atomic_load_explicit(&busy->hand_gen, memory_order_acquire), t0 = now_ns();
     busy->refs++;   // pinned: thr_free waits for the last reference (thr_put)
     g_unlock();
     const int wfe = dm_spin_wfet();
-    while (atomic_load_explicit(&busy->hand_gen, memory_order_acquire) == gen && !atomic_load_explicit(&busy->sleeping, memory_order_relaxed)
-           && !atomic_load_explicit(&busy->pause_req, memory_order_relaxed) && (t = now_ns()) < end) {
-        if (wfe) { uint64_t left = end - t; dm_wfe_once64(&busy->hand_gen, gen, dm_cntvct() + dm_cnt_ticks(left < 2000 ? left : 2000)); }
-        else for (int i = 0; i < 16; i++) __asm__ volatile("yield");
+#if defined(__aarch64__)
+    if (wfe) {
+        uint64_t rem = end > t0 ? end - t0 : 0;
+        if (rem) {
+            uint64_t now_c = dm_cntvct(), dl = now_c + dm_cnt_ticks(rem), step = dm_cnt_ticks(2000);
+            if (!step) step = 1;
+            while (atomic_load_explicit(&busy->hand_gen, memory_order_acquire) == gen && !atomic_load_explicit(&busy->sleeping, memory_order_relaxed)
+                   && !atomic_load_explicit(&busy->pause_req, memory_order_relaxed) && now_c < dl) {
+                uint64_t cap = now_c + step;
+                if (cap > dl) cap = dl;
+                dm_wfe_once64(&busy->hand_gen, gen, cap);
+                now_c = dm_cntvct();
+            }
+        }
+    } else
+#endif
+    {
+        (void)wfe;
+        while (atomic_load_explicit(&busy->hand_gen, memory_order_acquire) == gen && !atomic_load_explicit(&busy->sleeping, memory_order_relaxed)
+               && !atomic_load_explicit(&busy->pause_req, memory_order_relaxed) && now_ns() < end) {
+            for (int i = 0; i < 16; i++) __asm__ volatile("yield");
+        }
     }
     atomic_fetch_add_explicit(&g_hspin_ns, now_ns() - t0, memory_order_relaxed);
     g_lock();
@@ -882,7 +908,8 @@ uint32_t svc_thread_main_init(void) {
     { const char *e = getenv("DM_WAIT_TRIM"); if (e) g_wait_trim = atoi(e) != 0; }
     pause_install();
     hitch_init();
-    thr_t *t = calloc(1, sizeof *t);
+    thr_t *t = thr_alloc();
+    if (!t) die("main thread alloc");
     pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
     // Its affinity is its ideal core alone, as Horizon creates every thread (Mesosphere KThread::Initialize); it was 7, which a same-core handoff now takes for a thread that can run elsewhere (dm_yield_to_core_peers)
     t->started = t->entered = 1; t->prio = 44; t->core = 0; t->mask = 1; t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt); t->host_work = &dm_host_work;
@@ -2195,7 +2222,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (prio < 0 || prio > 63 || (core_in != -2 && (core_in < 0 || core_in >= 64))) {
             regs[0] = R_OUT_OF_RANGE; regs[1] = 0; return 1;
         }
-        thr_t *t = calloc(1, sizeof *t);
+        thr_t *t = thr_alloc();
         if (!t) { regs[0] = R_OUT_OF_RES; regs[1] = 0; return 1; }
         pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;

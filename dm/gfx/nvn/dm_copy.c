@@ -63,12 +63,13 @@ void dm_copy_big_force(int mode) { g_force = mode < 0 ? -1 : !!mode; }
 
 static void ssve_chunks(uint8_t *d, const uint8_t *s, size_t n) {
 #if defined(__aarch64__)
+    // Pre-touch all pages once up front before entering streaming mode: faults happen outside SM (avoiding costly streaming-mode traps), and core stores are not
+    // interleaved between SME chunks (Guide 5.0 Ch. 6.7.2-6.7.3: core-vs-SME memory ordering operates at 4 KiB granularity). One byte per 16 KiB host page, writing
+    // the source's byte so dst never holds an unrelated value.
+    for (size_t t = 0; t < n; t += g_pg) ((volatile uint8_t *)d)[t] = ((const volatile uint8_t *)s)[t];
+    if (n) ((volatile uint8_t *)d)[n - 1] = ((const volatile uint8_t *)s)[n - 1];
     for (size_t o = 0; o < n;) {
         size_t k = n - o < DMC_CHUNK ? n - o : DMC_CHUNK;
-        // Touch the chunk's pages: a fault, if any, happens here, out of streaming mode. The byte written is the source's, so the destination never holds a value other
-        // than its old one or its new one. One byte per page (16 KB): a byte every 4 KB, both ways, made the copy from DRAM 10-20% slower (each touch a serial miss)
-        for (size_t t = 0; t < k; t += g_pg) ((volatile uint8_t *)d)[o + t] = ((const volatile uint8_t *)s)[o + t];
-        ((volatile uint8_t *)d)[o + k - 1] = ((const volatile uint8_t *)s)[o + k - 1];
         dm_ssve_copy(d + o, s + o, k);
         o += k;
     }

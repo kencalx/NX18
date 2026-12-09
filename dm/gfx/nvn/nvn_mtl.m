@@ -316,15 +316,18 @@ DM_LINE(_Atomic uint64_t, g_res_done, 1);
 #define g_res_done (g_res_done_line_.g_res_done)
 static __thread uint64_t t_res_seq, t_res_add_seq;   // one past the calling thread's latest change / latest add
 static size_t g_res_pend_adds; static uint64_t g_res_pend_rm_bytes;   // pending adds and pending removal bytes in g_res_q; under g_res_mu
-static pthread_mutex_t g_res_drain_mu = PTHREAD_MUTEX_INITIALIZER;    // serializes residency-set committers (drain/unwire/CFRelease) outside g_res_commit_mu so dm-encode [g_q4 commit:] never blocks on munlock/dealloc
-static pthread_mutex_t g_res_commit_mu = PTHREAD_MUTEX_INITIALIZER;   // taken after g_res_drain_mu and before g_res_mu, never inside g_res_mu
+DM_LINE(pthread_mutex_t, g_res_drain_mu, PTHREAD_MUTEX_INITIALIZER);    // serializes residency-set committers (drain/unwire/CFRelease) outside g_res_commit_mu so dm-encode [g_q4 commit:] never blocks on munlock/dealloc
+#define g_res_drain_mu (g_res_drain_mu_line_.g_res_drain_mu)
+DM_LINE(pthread_mutex_t, g_res_commit_mu, PTHREAD_MUTEX_INITIALIZER);   // taken after g_res_drain_mu and before g_res_mu, never inside g_res_mu
+#define g_res_commit_mu (g_res_commit_mu_line_.g_res_commit_mu)
 static id<MTLSharedEvent> g_ev;
 DM_LINE(_Atomic uint64_t, g_fence);                // Highest committed fence value (incremented exclusively by the submit thread)
 #define g_fence (g_fence_line_.g_fence)
 static _Atomic uint64_t g_sub_open;             // the open submission's fence, 0 with none open: from mtl_sub_begin until its commit has taken that fence and encoded everything (pool_gone_release)
 static void (*g_pool_gone_between)(void);       // test hook (t_pool_retire): runs between pool_gone_release's two reads; the host never sets it
 static int g_cut_copy;                          // a buffer → texture copy was encoded since the last commit: the next pass boundary commits the segment (sub_cut)
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_mu (g_mu_line_.g_mu)
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 DM_LINE(_Atomic uint64_t, g_done);                 // GPU complete and all CPU-visible effects through this fence published
 #define g_done (g_done_line_.g_done)
@@ -483,7 +486,8 @@ static NSError *gpu_lost_test_error(void) {
     return [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorTimeout userInfo:@{NSUnderlyingErrorKey: revoked, NSMultipleUnderlyingErrorsKey: @[revoked]}];
 }
 
-static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;   // Dedicated lock for the residency set: res_add is called on paths that hold g_mu (arena_new), so it cannot share g_mu
+DM_LINE(pthread_mutex_t, g_res_mu, PTHREAD_MUTEX_INITIALIZER);   // Dedicated lock for the residency set: res_add is called on paths that hold g_mu (arena_new), so it cannot share g_mu
+#define g_res_mu (g_res_mu_line_.g_res_mu)
 // ---------- What the freeze detector's dump reads (mtl_stall_dump; dm/host/stall.c, DM_STALL_LOG) ----------
 // Ocarina of Time's test 3 froze once on an iPhone 18 Pro Max, 13 s after a save load as Link stepped into water: presents stopped, audio went on, and the log said nothing, no [RED]
 // line and no crash. Every wait that could have held it was silent: a command buffer that never completes logs nothing, the game's SyncWait sleeps on the GPU event for up to an hour
@@ -2175,7 +2179,9 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
 }
 static void defer_obj_release(id obj) { defer_obj_at(obj, 0, g_fence + 1); }
 static void defer_obj_unref(id obj) { defer_obj_at(obj, 1, g_fence + 1); }
-static pthread_mutex_t g_smu; static int entry_holds(const void *o); static void retire_wait(id o);   // defined below (the serial table)
+DM_LINE(pthread_mutex_t, g_smu, PTHREAD_MUTEX_INITIALIZER);   // serial table lock (isolated on its own 128-byte line)
+#define g_smu (g_smu_line_.g_smu)
+static int entry_holds(const void *o); static void retire_wait(id o);   // defined below (the serial table)
 // Its own autorelease pool: mtl_sub_begin drains before it pushes the submission's pool, on the guest submit thread, whose implicit pool is never drained. The weak-table lookups and the residency-set removal
 // autorelease the retired object, so whatever that thread drained (instead of the completion handler, which wins the race only when the CPU is idle) stayed alive for good: in Metroid Dread every
 // re-upload of its map mask kept the old texture and its 32 MB upload staging block, and GPU memory grew by several GB within minutes under CPU load.
@@ -5743,8 +5749,7 @@ static __unsafe_unretained id pso_tab_get(const nvn_hmap *m, const void *k, uint
 }
 static void hm_put_id(nvn_hmap *m, const void *k, id o) { void *old = nvn_hm_put(m, k, (void *)CFBridgingRetain(o)); if (old) CFRelease(old); }
 static void hm_del_id(nvn_hmap *m, const void *k) { void *old = nvn_hm_del(m, k); if (old) CFRelease(old); }
-static nvn_hmap g_by_serial = {.klen = 8};     // Serial → MTLTexture / NvPkg / NvProg
-static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
+static nvn_hmap g_by_serial = {.klen = 8};     // Serial → MTLTexture / NvPkg / NvProg (protected by g_smu, declared above)
 // Serial table generation: +1 when entries are added / removed or a packaged texture is replaced. Downstream caches (texture views, programs) record the generation at fetch time; if it is unchanged they can be used directly without another table lookup
 DM_LINE(_Atomic uint64_t, g_ser_gen, 1);
 #define g_ser_gen (g_ser_gen_line_.g_ser_gen)
@@ -12643,7 +12648,8 @@ static int clear_rect_zero(int i) {
 // ================= Shaders / descriptor pool / pipelines / draws =================
 // Game threads register textures and samplers, the submit thread encodes arguments: lend a waiting submitter's priority to the owner.
 // Measurements: docs/reference/frame-rate.md, Registry lock priority inheritance.
-static os_unfair_lock g_rmu = OS_UNFAIR_LOCK_INIT;
+DM_LINE(os_unfair_lock, g_rmu, OS_UNFAIR_LOCK_INIT);
+#define g_rmu (g_rmu_line_.g_rmu)
 // Time spent waiting for g_rmu (rmu_lock: a try first, so an uncontended lock reads no clock), by the replay thread (on_sub_thread) and by every other thread together: the game's
 // texture and sampler registrations wait behind a replay holding it for a whole argument encode (encode_args_), and the replay behind them. The translation detail line (mtl_wait_stats)
 static _Atomic uint64_t g_rmu_wait_ns[2], g_rmu_waits[2];   // [0] the replay thread, [1] the others

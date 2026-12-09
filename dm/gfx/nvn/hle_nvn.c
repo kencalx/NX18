@@ -29,6 +29,7 @@
 #include "nvn_dirty.h"
 #include "nvn_shkey.h"
 #include "dm_copy.h"   // dm_copy_big: sparse gathers, and the big-copy line of the power tick
+#include "../../host/dm_line.h"   // DM_LINE: isolate contended queue/submit locks on 128-byte lines
 #include <os/lock.h>   // the render pass call site table (site_id)
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -96,7 +97,8 @@ typedef struct { const char *name; void *fn; } nvn_impl;
     static ret h_##name(__VA_ARGS__)
 
 static int g_log;
-static pthread_mutex_t g_sub_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_sub_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_sub_mu (g_sub_mu_line_.g_sub_mu)
 // The replay may lend g_sub_mu to the game's submits between two commands of a node (nvn_queue.inc nq_sub_yield, DM_NVN_SUB_YIELD): g_sub_lent is set, under g_sub_mu, for as long as
 // the replay is in the middle of a node without it. Only a submit's command copy (nq_sub_lock(0)) may run then; program and queue finalization take the lock whole (sub_lock_whole),
 // waiting while it is lent. The replay's own job release (nq_worker's nq_job_free) takes it plainly: it runs on the replay thread between nodes, when it is never lent
