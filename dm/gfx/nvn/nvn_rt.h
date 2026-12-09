@@ -18,8 +18,8 @@ enum { NVN_RTW_WIN = 120 };
 typedef struct nvn_rtw {
     const char *name;           // the thread's name, for the log
     int started, failed, logged;
-    uint64_t frame, cpu;        // the frame and this thread's CPU time (ns) at the last tick
-    double win[NVN_RTW_WIN]; int n;   // CPU ms per frame, this window
+    uint64_t frame, cpu, wall;  // the frame, this thread's CPU time (ns), and wall time (ns) at the last tick
+    double win[NVN_RTW_WIN]; int n, over_streak;   // CPU ms per frame, this window; consecutive overruns for immediate boost
     double comp_ms, period_ms;  // what is declared (0: nothing yet)
     uint64_t over, over_shown;  // frames whose CPU time ran past comp_ms (the thread itself, atomically), and that count at the last thread policy line (rtw_states, under g_rt_mu)
     mach_port_t port;           // this thread, a send right of our own: the thread policy line reads it (rt_policy_line)

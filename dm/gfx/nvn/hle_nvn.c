@@ -2838,8 +2838,10 @@ static void acq_defer_ref(acq_defer_t *aw);
 static void acq_defer_unref_take(acq_defer_t *aw, uint64_t *tk, uint64_t *nx);
 static void acq_defer_snap(acq_defer_t *aw, uint64_t *tk, uint64_t *nx, uint64_t *gf);
 void nvn_frame_wg_join_worker(const char *who);
+void dm_thread_promote_display_qos(void);
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
+    dm_thread_promote_display_qos();
     ((queue_t *)q)->submits++;
     nvn_queue_submit((queue_t *)q,n,(const uint64_t *)h);
 }
@@ -4169,27 +4171,42 @@ static double rt_comp_overrun_ms(double frame_ms, double cur_ms, double period_m
     if (c > cap) c = cap;
     return c > cur_ms ? c : 0.0;
 }
-// Called every frame at acquire: records this thread's CPU time since the last call; in auto mode raises immediately on overrun and re-declares every 120 frames based on p90/peak
+// Called every frame at acquire: records this thread's CPU time since the last call; in auto mode raises on sustained overrun and re-declares based on p90/p99
 static void rt_comp_tick(uint64_t period_ns) {
     if (rt_comp_fixed_ms() > 0 || !period_ns || !g_rt_comp_ms) return;
-    static pthread_t last_th; static uint64_t last; static double win[120]; static int n;
+    static pthread_t last_th; static uint64_t last, last_wall; static double win[120]; static int n, over_streak;
     pthread_t self = pthread_self();
     uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-    if (!last || !pthread_equal(last_th, self)) { last_th = self; last = c; n = 0; return; }
+    uint64_t wnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!last || !pthread_equal(last_th, self)) { last_th = self; last = c; last_wall = wnow; n = 0; over_streak = 0; return; }
     double frame_ms = c > last ? (double)(c - last) / 1e6 : 0.0;
-    last = c;
-    // Raise immediately when a heavy scene step (e.g. Castle Town entry) exceeds declared RT computation instead of overrunning for up to 119 frames
+    double wall_ms = wnow > last_wall ? (double)(wnow - last_wall) / 1e6 : 0.0;
+    last = c; last_wall = wnow;
+    double period_ms = period_ns / 1e6;
+    // Ignore multi-frame stalls (area loads, transitions, background resume): CPU accumulated over a loading pause is not a 60 Hz frame budget and must not latch RT to 15 ms.
+    if (wall_ms > period_ms * 2.5 || frame_ms > period_ms) { over_streak = 0; return; }
+    // Raise on 2 consecutive overruns (rejects 1-frame spikes) capped at 0.6 x period so main never over-commits both P-cores alongside replay RT; full window still covers sustained heavy scenes.
     if (frame_ms > g_rt_comp_ms && pthread_equal(g_rt_th, self)) {
         atomic_fetch_add_explicit(&g_rt_over, 1, memory_order_relaxed);
-        double boost = rt_comp_overrun_ms(frame_ms, g_rt_comp_ms, period_ns / 1e6);
-        if (boost > 0.0) set_time_constraint_comp(period_ns, (uint64_t)(boost * 1e6));
+        if (++over_streak >= 2) {
+            double boost = rt_comp_overrun_ms(frame_ms, g_rt_comp_ms, period_ms);
+            double imm_cap = period_ms * 0.6;
+            if (boost > imm_cap) boost = imm_cap;
+            if (boost > g_rt_comp_ms) set_time_constraint_comp(period_ns, (uint64_t)(boost * 1e6));
+            over_streak = 0;
+        }
+    } else {
+        over_streak = 0;
     }
     win[n++] = frame_ms;
-    if (n < 120) return;
-    double v[120]; memcpy(v, win, sizeof v); qsort(v, 120, sizeof *v, dcmp); n = 0;
-    // Also the window's peak: every frame that ran past the declaration stalled the thread for 30-60 ms. Dark Souls Remastered's render thread needs 1.9-2.0 ms a frame with one or
-    // two frames in 120 near 4.4 ms; declared at 2.5 ms (p90 x 1.25) it stalled about once a second, at 30 fps and at 60; declared above the peak it held 60 fps at the same CPU energy
-    double p90 = v[107], comp = fmax(p90 * 1.25, v[119] * 1.1), cap = period_ns * 0.9 / 1e6; if (comp > cap) comp = cap; if (comp < 1) comp = 1;
+    // Decay down faster (30 frames) when currently declared high (> 0.5 x period) so a transient heavy burst releases RT reservation promptly.
+    int target_n = g_rt_comp_ms > period_ms * 0.5 ? 30 : 120;
+    if (n < target_n) return;
+    double v[120]; memcpy(v, win, (size_t)n * sizeof *v); qsort(v, (size_t)n, sizeof *v, dcmp);
+    int cnt = n; n = 0;
+    // Use p90 x 1.25 and 2nd-highest (p99 on 120 frames, rejecting a single outlier while still covering recurring 2/120 spikes like Dark Souls Remastered's 4.4 ms).
+    double p90 = v[(cnt - 1) * 9 / 10], peak = cnt >= 4 ? v[cnt - 2] : v[cnt - 1];
+    double comp = fmax(p90 * 1.25, peak * 1.1), cap = period_ms * 0.9; if (comp > cap) comp = cap; if (comp < 1) comp = 1;
     if (comp > g_rt_comp_ms * 1.15 || comp < g_rt_comp_ms * 0.85) set_time_constraint_comp(period_ns, (uint64_t)(comp * 1e6));
 }
 // ---------- The replay threads' time-constraint policy (nvn_rt.h; the profile's replay_rt, DM_REPLAY_RT) ----------
@@ -4239,18 +4256,29 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     uint64_t period = atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed);
     if (!period) return;   // no window texture acquired yet
     uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-    if (!w->started) { w->started = 1; w->frame = frame; w->cpu = cpu; rtw_declare(w, period, nvn_rtw_size_ms(NULL, 0, period / 1e6)); return; }
+    uint64_t wnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!w->started) { w->started = 1; w->frame = frame; w->cpu = cpu; w->wall = wnow; w->over_streak = 0; rtw_declare(w, period, nvn_rtw_size_ms(NULL, 0, period / 1e6)); return; }
     if (frame <= w->frame) return;   // the replay's frame goes back when jobs of two queues interleave (nq_report_due)
-    double per = (double)(cpu - w->cpu) / 1e6 / (double)(frame - w->frame); w->frame = frame; w->cpu = cpu;
+    uint64_t df = frame - w->frame;
+    double per = (double)(cpu - w->cpu) / 1e6 / (double)df;
+    double wall_ms = wnow > w->wall ? (double)(wnow - w->wall) / 1e6 : 0.0;
+    w->frame = frame; w->cpu = cpu; w->wall = wnow;
     double pms = period / 1e6;
     if (fabs(pms - w->period_ms) > w->period_ms * 0.01) { double c = w->comp_ms, lo = fmax(1.0, pms * NVN_RTW_FLOOR), hi = pms * NVN_RTW_CAP; rtw_declare(w, period, c < lo ? lo : c > hi ? hi : c); }   // the present period changed: the computation kept, within the new bounds
-    // A frame past the declaration is raised for at once, to 1.1 x that frame (within the cap): the window's peak covers a peak inside a window, not a step between two, and the declaration
-    // waiting for the window's end left up to 119 frames past it, each a 30-60 ms stall on Dark Souls Remastered's render thread (frame-rate.md); a lower size waits for the window
+    // Ignore single-frame area-load / texture-upload burst stalls so one transition frame does not latch replay RT to 15 ms for 120-239 frames.
+    if (df == 1 && wall_ms > pms * 2.5 && per > pms * 0.9) { w->over_streak = 0; return; }
     if (per > w->comp_ms) {
         __atomic_fetch_add(&w->over, 1, __ATOMIC_RELAXED);
-        double c = fmin(pms * NVN_RTW_CAP, per * 1.1); if (c > w->comp_ms) rtw_declare(w, period, c);
+        if (++w->over_streak >= 2) {
+            double c = fmin(pms * NVN_RTW_CAP, per * 1.1); if (c > w->comp_ms) rtw_declare(w, period, c);
+            w->over_streak = 0;
+        }
+    } else {
+        w->over_streak = 0;
     }
-    w->win[w->n++] = per; if (w->n < NVN_RTW_WIN) return;
+    w->win[w->n++] = per;
+    int target_n = w->comp_ms > pms * 0.6 ? 30 : NVN_RTW_WIN;
+    if (w->n < target_n) return;
     double comp = nvn_rtw_size_ms(w->win, w->n, pms); w->n = 0;
     if (comp > w->comp_ms * 1.15 || comp < w->comp_ms * 0.85) rtw_declare(w, period, comp);
 }

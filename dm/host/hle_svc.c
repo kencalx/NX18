@@ -344,7 +344,12 @@ static int guest_file_decide(void) {
     if (want) {
         g_gf_min_free = mf && *mf ? env_size("DM_GUEST_FILE_MIN_FREE", 0, 0x100000) : (uint64_t)2 << 30;
         g_gf_chunk_pref = env_size("DM_GUEST_FILE_CHUNK", (size_t)64 << 20, 0x100000);
+#if TARGET_OS_IPHONE
+        // Default 128 MB chunks on iOS: breaks up XNU's 30 s periodic vnode dirty-page flush lock (72-125 ms stalls with 1 GB chunks -> eliminated with 128 MB chunks).
+        if (!g_gf_chunk_pref) g_gf_chunk_pref = (size_t)128 << 20;
+#else
         if (!g_gf_chunk_pref) g_gf_chunk_pref = (size_t)1 << 30;
+#endif
         { const char *pu = getenv("DM_GUEST_FILE_PUNCH"); if (pu && *pu) g_gf_punch = atoi(pu) > 0; }
         if (d && *d) snprintf(g_gf_dir, sizeof g_gf_dir, "%s", d);
         else if (!confstr(_CS_DARWIN_USER_TEMP_DIR, g_gf_dir, sizeof g_gf_dir)) {
@@ -396,7 +401,14 @@ static int guest_files_map_range(const char *tag, uint8_t *base, size_t total, i
 }
 static size_t guest_file_chunk_for(size_t total, int *n_out) {
     size_t chunk = g_gf_chunk_pref;
-    if ((total + chunk - 1) / chunk > GF_MAX) chunk = ((total + GF_MAX - 1) / GF_MAX + 0xfffff) & ~(size_t)0xfffff;
+    size_t max_files = GF_MAX;
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur != RLIM_INFINITY) {
+        size_t cap = (size_t)(rl.rlim_cur / 4);
+        if (cap < 16) cap = 16;
+        if (cap < max_files) max_files = cap;
+    }
+    if ((total + chunk - 1) / chunk > max_files) chunk = ((total + max_files - 1) / max_files + 0xfffff) & ~(size_t)0xfffff;
     *n_out = (int)((total + chunk - 1) / chunk);
     return chunk;
 }

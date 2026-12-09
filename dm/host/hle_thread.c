@@ -641,7 +641,13 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // user-interactive or a utility thread alike), not its creator's class. So by default each helper sets the class it names: the silent sink and the release notifier the
 // audio renderer's real-time thread and the game's audio thread wait on, the vsync event the game paces frames on. DM_HELPER_QOS=0 leaves them the default class (set only
 // under DM_QOS_MAP), as before. Read with DM_QOS_MAP; on until then
+#if TARGET_OS_IPHONE
+// On iOS (2 P-cores + 4 E-cores), default DM_QOS_MAP=1 with edges 43,47: audio/high-prio (<=43), main thread (0x1001, always display_qos=1), and display/present threads stay UI on P-cores;
+// default-priority worker pools (44-47) run IN so E-cores absorb overflow without triggering CLPC's 1.44 GHz dual-P-core floor; streaming/background (>=48) run UT on E-cores.
+static int g_qos_map, g_qos_e1 = 43, g_qos_e2 = 47, g_helper_qos = 1;
+#else
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
+#endif
 static int qos_edges_parse(const char *d, int *e1, int *e2) {
     if (!d || !*d) return 0;
     char *p = NULL, *q = NULL;
@@ -654,7 +660,12 @@ static int qos_edges_parse(const char *d, int *e1, int *e2) {
     *e1 = (int)a; *e2 = (int)b; return 1;
 }
 static void qos_map_init(void) {
-    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"); g_qos_map = e && atoi(e);
+    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS");
+#if TARGET_OS_IPHONE
+    g_qos_map = e && *e ? atoi(e) != 0 : 1;
+#else
+    g_qos_map = e && atoi(e);
+#endif
     g_helper_qos = !(h && !strcmp(h, "0"));
     if (!g_helper_qos) LOG("DM_HELPER_QOS=0: host helper threads keep the default class%s", g_qos_map ? " (DM_QOS_MAP sets theirs)" : "");
     if (d && *d) {
@@ -950,6 +961,8 @@ uint32_t svc_thread_main_init(void) {
     pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
     // Its affinity is its ideal core alone, as Horizon creates every thread (Mesosphere KThread::Initialize); it was 7, which a same-core handoff now takes for a thread that can run elsewhere (dm_yield_to_core_peers)
     t->started = t->entered = 1; t->prio = 44; t->core = 0; t->mask = 1; t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt); t->host_work = &dm_host_work;
+    // Always keep 0x1001 main thread at USER_INTERACTIVE under DM_QOS_MAP (even with e1=43): protects boot/load and split-render titles where another thread acquires/presents.
+    atomic_store_explicit(&t->display_qos, 1, memory_order_relaxed);
     // The iOS boot pthread inherits default QoS. Apply the guest policy before
     // publishing the main thread, just as workers do before running guest code.
     qos_apply(t);
@@ -1884,6 +1897,7 @@ void dm_yield_top(char *out, size_t n) {
 // For the power line (hle_nvn.c power_line): it shows which threads a priority-to-QoS mapping would move and how much CPU they use. secs = the window length
 void dm_thread_cpu(char *out, size_t n, double secs) {
     thr_t *top[3] = {0}; double d[3] = {0}, band[3] = {0};
+    int e1 = g_qos_map ? g_qos_e1 : 44, e2 = g_qos_map ? g_qos_e2 : 59;
     g_lock();
     for (thr_t *t = g_all; t; t = t->all) {
         if (!t->mport || t->exited) continue;
@@ -1891,10 +1905,10 @@ void dm_thread_cpu(char *out, size_t n, double secs) {
         if (thread_info(t->mport, THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS) continue;
         uint64_t us = (uint64_t)(bi.user_time.seconds + bi.system_time.seconds) * 1000000u + (uint64_t)(bi.user_time.microseconds + bi.system_time.microseconds);
         double ms = t->cpu_seen_us && us > t->cpu_seen_us ? (us - t->cpu_seen_us) / 1e3 / secs : 0; t->cpu_seen_us = us;   // ms per second; a thread's first report only takes its baseline
-        band[t->prio <= 44 ? 0 : t->prio < 60 ? 1 : 2] += ms;
+        band[t->prio <= e1 ? 0 : t->prio <= e2 ? 1 : 2] += ms;
         for (int i = 0; i < 3; i++) if (ms > d[i]) { for (int j = 2; j > i; j--) { top[j] = top[j - 1]; d[j] = d[j - 1]; } top[i] = t; d[i] = ms; break; }
     }
-    size_t o = (size_t)snprintf(out, n, "by guest priority ≤44 %.0f / 45–59 %.0f / ≥60 %.0f ms/s; top: ", band[0], band[1], band[2]); char nb[32];
+    size_t o = (size_t)snprintf(out, n, "by guest priority ≤%d %.0f / %d–%d %.0f / ≥%d %.0f ms/s; top: ", e1, band[0], e1 + 1, e2, band[1], e2 + 1, band[2]); char nb[32];
     for (int i = 0; i < 3 && top[i] && o < n; i++)
         o += (size_t)snprintf(out + o, n - o, "%s%#x '%s' priority %d %.0f ms/s%s", i ? ", " : "", top[i]->handle, thr_name(top[i], nb, sizeof nb), top[i]->prio, d[i], top[i]->host_owned ? " (host-created)" : "");
     if (!top[0] && o < n) snprintf(out + o, n - o, "none");
