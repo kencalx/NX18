@@ -179,6 +179,7 @@ class RunARM64(unittest.TestCase):
     def run_site(self, site, crowd_val, regs, mem_a=b'', mem_b=b''):
         """Execute stub at `site` from site -> site + 4 on real ARM64 via Unicorn.
         Returns (x_after[0..30], q_after[0..31], nzcv_after, sp_after, x_init[0..30], q_init[0..31])."""
+        assert uc is not None and arm is not None
         u = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
         site_page = BASE + (site & ~0xfff)
         regions = (

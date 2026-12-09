@@ -31,7 +31,7 @@ from itertools import combinations
 
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 
-from nso_asm import ADRP, B, BL, LDRX
+from nso_asm import ADRP, B, BL, LDRX, STRX
 
 ENV = 'DM_X18_RENAME'
 STATE_WORD = 0xff0   # the switch's u32 in the frame step state page or the switch page (patch_nso.py fs_env): the rewriter's own word, not a build's
@@ -106,6 +106,7 @@ def STR_REG(t, n, m): return 0xF8206800 | (m << 16) | (n << 5) | t   # str xt, [
 def LDR_REG(t, n, m): return 0xF8606800 | (m << 16) | (n << 5) | t   # ldr xt, [xn, xm]
 def STUR(t, n, off): return 0xF8000000 | ((off & 0x1FF) << 12) | (n << 5) | t
 def LDUR(t, n, off): return 0xF8400000 | ((off & 0x1FF) << 12) | (n << 5) | t
+def LDR_POST(t, n, off): return 0xF8400400 | ((off & 0x1FF) << 12) | (n << 5) | t   # ldr xt, [xn], #simm9
 def STP_PRE(t, t2, n, off): return 0xA9800000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
 def LDP_POST(t, t2, n, off): return 0xA8C00000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
 def MRS_TPIDRRO(t): return 0xD53BD060 | t
@@ -686,6 +687,444 @@ def _can_scavenge_x29(insl):
     return has_stp and has_ldp
 
 
+# ---- CFG-proved adr-anchored internal switch jump tables ----
+_MAX_SW_WINDOW = 128
+_SW_ADD_RE = re.compile(
+    r'^(x\d+|fp|lr), (x\d+|fp|lr), ([xw]\d+|fp|lr)(?:, (lsl|sxtw|uxtw)(?: #([0-4]))?)?$'
+)
+_SW_LDR_SPEC = {
+    'ldrb': (1, False, 'B', 0),
+    'ldrsb': (1, True, 'b', 0),
+    'ldrh': (2, False, 'H', 1),
+    'ldrsh': (2, True, 'h', 1),
+    'ldrsw': (4, True, 'i', 2),
+}
+_SW_LDR_RE = re.compile(
+    r'^([xw]\d+|fp|lr), \[(x\d+|fp|lr), ([xw]\d+|fp|lr)(?:, (lsl|uxtw|sxtw)(?: #([0-2]))?)?\]$'
+)
+_SW_MOV_RE = re.compile(r'^([xw]\d+|fp|lr), ([xw]\d+|fp|lr)$')
+_SW_CMP_IMM_RE = re.compile(r'^([xw]\d+|fp|lr), #((?:0x)?[0-9a-f]+)$')
+_SW_AND_IMM_RE = re.compile(r'^([xw]\d+|fp|lr), ([xw]\d+|fp|lr), #((?:0x)?[0-9a-f]+)$')
+_SW_ADDI_RE = re.compile(r'^(x\d+|fp|lr), (x\d+|fp|lr), #((?:0x)?[0-9a-f]+)(, lsl #12)?$')
+_FLAG_WRITERS = frozenset({
+    'cmp', 'cmn', 'tst', 'ccmp', 'ccmn', 'fcmp', 'fcmpe', 'fccmp', 'fccmpe',
+    'adds', 'subs', 'ands', 'bics', 'adcs', 'sbcs', 'negs', 'ngcs', 'rmif', 'setf8', 'setf16',
+})
+
+
+def _is_cf_ins(ins):
+    m = ins.mnemonic
+    return (m in ('b', 'cbz', 'cbnz', 'tbz', 'tbnz', 'svc', 'hvc', 'smc', 'eret', 'eretaa', 'eretab', 'drps')
+            or m.startswith('b.') or m in CALLS or m in RETS or m in BRS or m in TRAPS)
+
+
+def _sets_flags(ins):
+    m = ins.mnemonic
+    return m in _FLAG_WRITERS or (m == 'msr' and 'nzcv' in ins.op_str)
+
+
+def _find_cmp_guard_before(insl, kb, idx_reg, stop_lo):
+    """Find cmp wIdx/xIdx, #MAX dominating branch at kb with no flag or index clobber between them."""
+    for kc in range(kb - 1, max(-1, stop_lo - 1), -1):
+        p = insl[kc]
+        if p.address + 4 != insl[kc + 1].address:
+            return None
+        if p.mnemonic == 'cmp':
+            mc = _SW_CMP_IMM_RE.fullmatch(p.op_str)
+            if mc and gpr(mc.group(1)) == idx_reg:
+                return kc, int(mc.group(2), 0)
+            return None
+        if _is_cf_ins(p) or _sets_flags(p) or idx_reg in writes(p):
+            return None
+    return None
+
+
+def resolve_adr_switches(img, fn_insl, region_start, region_end):
+    """Prove adr-anchored internal switch jump tables in fn_insl whose base label L and every target
+    lie in [region_start, region_end). Uses forward constant-address CFG dataflow over fn_insl for
+    .rodata table pointers (including hoisted adrp+add and mov copies, respecting call clobbers).
+    Returns {br_addr: {'adr_addr', 'adr_target', 'targets', 'table', 'count', 'elem_sz', 'scale', 'guard_lo'}}."""
+    if not fn_insl:
+        return {}
+    n = len(fn_insl)
+    fn_start = fn_insl[0].address
+    fn_end = fn_insl[-1].address + 4
+    addr_to_idx = {x.address: i for i, x in enumerate(fn_insl)}
+
+    # Precompute direct branch info and direct branch targets for the entire function
+    direct_info = []
+    direct_targets = set()
+    preds_of_addr = {}
+    for i, x in enumerate(fn_insl):
+        w = struct.unpack('<I', x.bytes)[0]
+        k, t = branch_info(w, x.address)
+        direct_info.append((k, t))
+        if k in ('b', 'cond', 'tb') and t is not None:
+            direct_targets.add(t)
+            preds_of_addr.setdefault(t, []).append(i)
+
+    # Step 1: Structural scan for adr-anchored switch candidates
+    cands = []
+    for k_br, x in enumerate(fn_insl):
+        if x.mnemonic != 'br':
+            continue
+        dest_reg = first_reg(x)
+        if dest_reg is None:
+            continue
+        stop_lo = max(0, k_br - _MAX_SW_WINDOW)
+        # Find nearest add xD, xA, xE{, shift} writing dest_reg
+        k_add = None
+        for k in range(k_br - 1, stop_lo - 1, -1):
+            p = fn_insl[k]
+            if p.address + 4 != fn_insl[k + 1].address or _is_cf_ins(p):
+                break
+            if dest_reg in writes(p):
+                if p.mnemonic == 'add' and first_reg(p) == dest_reg:
+                    k_add = k
+                break
+        if k_add is None:
+            continue
+        ma = _SW_ADD_RE.fullmatch(fn_insl[k_add].op_str)
+        if not ma:
+            continue
+        op1, op2, sh_op, sh_amt = ma.group(2), ma.group(3), ma.group(4), ma.group(5)
+        scale = (1 << int(sh_amt)) if sh_amt is not None else 1
+        r1, r2 = gpr(op1), gpr(op2)
+        if r1 is None or r2 is None or r1 == r2:
+            continue
+        # If shifted, op1 is adr base and op2 is entry; if unshifted, try both orders
+        orders = [(r1, r2)] if sh_op is not None else [(r1, r2), (r2, r1)]
+
+        found_cand = None
+        for adr_reg, ent_reg in orders:
+            k_adr = None
+            for k in range(k_add - 1, stop_lo - 1, -1):
+                p = fn_insl[k]
+                if p.address + 4 != fn_insl[k + 1].address or _is_cf_ins(p):
+                    break
+                if adr_reg in writes(p):
+                    if p.mnemonic == 'adr' and first_reg(p) == adr_reg:
+                        k_adr = k
+                    break
+            if k_adr is None:
+                continue
+            adr_t = direct_info[k_adr][1]
+            if adr_t is None or adr_t % 4 or not (fn_start <= adr_t < fn_end):
+                continue
+
+            k_ld = None
+            for k in range(k_add - 1, stop_lo - 1, -1):
+                p = fn_insl[k]
+                if p.address + 4 != fn_insl[k + 1].address or _is_cf_ins(p):
+                    break
+                if ent_reg in writes(p):
+                    if p.mnemonic in _SW_LDR_SPEC and first_reg(p) == ent_reg:
+                        k_ld = k
+                    break
+            if k_ld is None:
+                continue
+            ld_ins = fn_insl[k_ld]
+            elem_sz, is_signed, fmt, req_sh = _SW_LDR_SPEC[ld_ins.mnemonic]
+            if sh_op == 'uxtw' and is_signed:
+                continue
+            ml = _SW_LDR_RE.fullmatch(ld_ins.op_str)
+            if not ml:
+                continue
+            ld_sh_op, ld_sh_amt = ml.group(4), ml.group(5)
+            got_sh = int(ld_sh_amt) if ld_sh_amt is not None else 0
+            if req_sh > 0 and (ld_sh_op is None or got_sh != req_sh):
+                continue
+            if req_sh == 0 and got_sh != 0:
+                continue
+            tab_reg = gpr(ml.group(2))
+            idx_reg = gpr(ml.group(3))
+            if tab_reg is None or idx_reg is None:
+                continue
+
+            # Walk back from k_ld - 1 for unsigned bounds guard on idx_reg
+            cur_idx = idx_reg
+            guard_lo = None
+            count = None
+            g_stop = max(0, k_ld - _MAX_SW_WINDOW)
+            for k in range(k_ld - 1, g_stop - 1, -1):
+                p = fn_insl[k]
+                if p.address + 4 != fn_insl[k + 1].address:
+                    break
+                pm = p.mnemonic
+                if pm in ('b.hi', 'b.hs', 'b.cs'):
+                    bt = direct_info[k][1]
+                    if bt is not None and not (fn_insl[k].address < bt <= fn_insl[k_br].address):
+                        cg = _find_cmp_guard_before(fn_insl, k, cur_idx, g_stop)
+                        if cg is not None:
+                            _, max_val = cg
+                            cnt = (max_val + 1) if pm == 'b.hi' else max_val
+                            if 1 <= cnt <= 0x10000:
+                                guard_lo = k
+                                count = cnt
+                                break
+                    break
+                if _is_cf_ins(p):
+                    # Inverted guard: block k+1 entered only via b.ls / b.lo / b.cc preceded by cmp
+                    if pm in ('b', 'br', 'ret', 'retaa', 'retab', 'udf', 'brk', 'hlt') and k + 1 <= k_ld:
+                        blk_addr = fn_insl[k + 1].address
+                        inc = preds_of_addr.get(blk_addr, ())
+                        if inc:
+                            p_cnts = []
+                            ok_inv = True
+                            for pb in inc:
+                                pbm = fn_insl[pb].mnemonic
+                                if pbm not in ('b.ls', 'b.lo', 'b.cc'):
+                                    ok_inv = False
+                                    break
+                                cg = _find_cmp_guard_before(fn_insl, pb, cur_idx, max(0, pb - 16))
+                                if cg is None:
+                                    ok_inv = False
+                                    break
+                                _, max_val = cg
+                                cnt = (max_val + 1) if pbm == 'b.ls' else max_val
+                                if not (1 <= cnt <= 0x10000):
+                                    ok_inv = False
+                                    break
+                                p_cnts.append(cnt)
+                            if ok_inv and p_cnts:
+                                guard_lo = k + 1
+                                count = max(p_cnts)
+                    break
+                if cur_idx in writes(p):
+                    if pm == 'and' and first_reg(p) == cur_idx:
+                        mand = _SW_AND_IMM_RE.fullmatch(p.op_str)
+                        if mand:
+                            mask = int(mand.group(3), 0)
+                            if mask > 0 and (mask & (mask + 1)) == 0 and mask < 0x10000:
+                                guard_lo = k
+                                count = mask + 1
+                                break
+                    if pm in ('mov', 'uxtw') and first_reg(p) == cur_idx:
+                        mm = _SW_MOV_RE.fullmatch(p.op_str)
+                        if mm:
+                            src_r = gpr(mm.group(2))
+                            if src_r is not None:
+                                cur_idx = src_r
+                                continue
+                    break
+            if guard_lo is None or count is None:
+                continue
+            # Ensure no direct branch in the function lands strictly inside (guard_lo, k_br]
+            g_lo_addr = fn_insl[guard_lo].address
+            br_addr = fn_insl[k_br].address
+            if any(g_lo_addr < t <= br_addr for t in direct_targets):
+                continue
+            found_cand = {
+                'k_br': k_br, 'br_addr': br_addr, 'k_adr': k_adr, 'adr_addr': fn_insl[k_adr].address,
+                'adr_target': adr_t, 'k_ld': k_ld, 'guard_lo': guard_lo, 'guard_lo_addr': g_lo_addr,
+                'tab_reg': tab_reg, 'elem_sz': elem_sz, 'fmt': fmt, 'scale': scale, 'count': count,
+            }
+            break
+        if found_cand is not None:
+            cands.append(found_cand)
+
+    if not cands:
+        return {}
+
+    # Step 2: Precompute compact per-instruction dataflow effects for O(blocks) constant propagation
+    ops: list[tuple | None] = [None] * n
+    for i, x in enumerate(fn_insl):
+        m = x.mnemonic
+        if m in CALLS:
+            ops[i] = (4,)
+            continue
+        wset = writes(x)
+        if not wset:
+            continue
+        k, t = direct_info[i]
+        if k in ('adrp', 'adr') and t is not None:
+            rd = first_reg(x)
+            if rd is not None:
+                ops[i] = (1, rd, t)
+                continue
+        if m in ('add', 'sub') and len(wset) == 1:
+            ma = _SW_ADDI_RE.fullmatch(x.op_str)
+            if ma:
+                rd, rn = gpr(ma.group(1)), gpr(ma.group(2))
+                if rd is not None and rn is not None:
+                    imm = int(ma.group(3), 0) << (12 if ma.group(4) else 0)
+                    ops[i] = (2, rd, rn, imm if m == 'add' else -imm)
+                    continue
+        if m == 'mov' and len(wset) == 1:
+            mm = _SW_MOV_RE.fullmatch(x.op_str)
+            if mm and mm.group(1)[0] != 'w' and mm.group(2)[0] != 'w':
+                rd, rm = gpr(mm.group(1)), gpr(mm.group(2))
+                if rd is not None and rm is not None:
+                    ops[i] = (3, rd, rm)
+                    continue
+        ops[i] = (5, tuple(wset))
+
+    # Build basic blocks
+    leaders = {0}
+    for i, x in enumerate(fn_insl):
+        k, t = direct_info[i]
+        if k in ('b', 'cond', 'tb'):
+            if t in addr_to_idx:
+                leaders.add(addr_to_idx[t])
+            if i + 1 < n:
+                leaders.add(i + 1)
+        elif x.mnemonic in RETS or x.mnemonic in BRS or x.mnemonic in TRAPS:
+            if i + 1 < n:
+                leaders.add(i + 1)
+    for c in cands:
+        leaders.add(c['k_ld'])
+    blk_starts = sorted(leaders)
+    blk_of = {}
+    blocks = []
+    for bi, bs in enumerate(blk_starts):
+        be = blk_starts[bi + 1] if bi + 1 < len(blk_starts) else n
+        blocks.append((bs, be))
+        blk_of[bs] = bi
+
+    # Precompute static direct edges between blocks
+    def _build_base_edges(blocks_, blk_of_):
+        edges_ = [[] for _ in range(len(blocks_))]
+        for bi, (bs, be) in enumerate(blocks_):
+            last = be - 1
+            x = fn_insl[last]
+            k, t = direct_info[last]
+            m = x.mnemonic
+            if m in RETS or m in TRAPS or m in BRS:
+                continue
+            if k == 'b':
+                ti = addr_to_idx.get(t)
+                if ti is not None and ti in blk_of_:
+                    edges_[bi].append(blk_of_[ti])
+            elif k in ('cond', 'tb'):
+                ti = addr_to_idx.get(t)
+                if ti is not None and ti in blk_of_:
+                    edges_[bi].append(blk_of_[ti])
+                if be in blk_of_ and fn_insl[last].address + 4 == fn_insl[be].address:
+                    edges_[bi].append(blk_of_[be])
+            else:
+                if be in blk_of_ and fn_insl[last].address + 4 == fn_insl[be].address:
+                    edges_[bi].append(blk_of_[be])
+        return edges_
+
+    base_edges = _build_base_edges(blocks, blk_of)
+
+    # Step 3: Iterative fixed-point constant propagation + switch edge refinement
+    img_len = len(img)
+    resolved = {}   # k_br -> (tb, targets, cand)
+    for _ in range(len(cands) + 3):
+        need_split = False
+        for _, targets, _ in resolved.values():
+            for t in targets:
+                ti = addr_to_idx.get(t)
+                if ti is not None and ti not in blk_of:
+                    leaders.add(ti)
+                    need_split = True
+        if need_split:
+            blk_starts = sorted(leaders)
+            blk_of = {}
+            blocks = []
+            for bi, bs in enumerate(blk_starts):
+                be = blk_starts[bi + 1] if bi + 1 < len(blk_starts) else n
+                blocks.append((bs, be))
+                blk_of[bs] = bi
+            base_edges = _build_base_edges(blocks, blk_of)
+
+        sw_edges = {}
+        for k_br, (_, targets, _) in resolved.items():
+            # Find block ending at k_br
+            for bi, (bs, be) in enumerate(blocks):
+                if be - 1 == k_br:
+                    sw_edges[bi] = sorted({blk_of[addr_to_idx[t]] for t in targets if t in addr_to_idx and addr_to_idx[t] in blk_of})
+                    break
+
+        in_state = {0: (None,) * 31}
+        work = [0]
+        in_work = {0}
+        while work:
+            bi = work.pop()
+            in_work.discard(bi)
+            bs, be = blocks[bi]
+            st = list(in_state[bi])
+            for i in range(bs, be):
+                op = ops[i]
+                if op is None:
+                    continue
+                tag = op[0]
+                if tag == 1:
+                    st[op[1]] = op[2]
+                elif tag == 2:
+                    v = st[op[2]]
+                    st[op[1]] = None if v is None else ((v + op[3]) & 0xFFFFFFFFFFFFFFFF)
+                elif tag == 3:
+                    st[op[1]] = st[op[2]]
+                elif tag == 4:
+                    for r in range(19):
+                        st[r] = None
+                    st[30] = None
+                else:
+                    for r in op[1]:
+                        st[r] = None
+            out_st = tuple(st)
+            succs = base_edges[bi] if bi not in sw_edges else sw_edges[bi]
+            for nb in succs:
+                old = in_state.get(nb)
+                if old is None:
+                    in_state[nb] = out_st
+                    work.append(nb)
+                    in_work.add(nb)
+                elif old != out_st:
+                    merged = tuple(a if a == b else None for a, b in zip(old, out_st))
+                    if merged != old:
+                        in_state[nb] = merged
+                        if nb not in in_work:
+                            work.append(nb)
+                            in_work.add(nb)
+
+        all_sw_targets = {t for _, targets, _ in resolved.values() for t in targets}
+        new_resolved = {}
+        for c in cands:
+            k_ld = c['k_ld']
+            bi = blk_of.get(k_ld)
+            if bi is None or bi not in in_state:
+                continue
+            tb = in_state[bi][c['tab_reg']]
+            if tb is None or tb < 0 or tb + c['elem_sz'] * c['count'] > img_len:
+                continue
+            if any(c['guard_lo_addr'] < t <= c['br_addr'] for t in all_sw_targets):
+                continue
+            entries = struct.unpack_from(f'<{c["count"]}{c["fmt"]}', img, tb)
+            targets = [c['adr_target'] + c['scale'] * ent for ent in entries]
+            if not all(t % 4 == 0 and fn_start <= t < fn_end and t in addr_to_idx for t in targets):
+                continue
+            new_resolved[c['k_br']] = (tb, targets, c)
+
+        if {k: (v[0], v[1]) for k, v in new_resolved.items()} == {k: (v[0], v[1]) for k, v in resolved.items()}:
+            resolved = new_resolved
+            break
+        resolved = new_resolved
+
+    # Filter to switches completely contained in [region_start, region_end)
+    out = {}
+    for tb, targets, c in resolved.values():
+        if not (region_start <= c['br_addr'] < region_end and region_start <= c['adr_addr'] < region_end):
+            continue
+        if not (region_start <= c['adr_target'] < region_end):
+            continue
+        if not all(region_start <= t < region_end for t in targets):
+            continue
+        out[c['br_addr']] = {
+            'adr_addr': c['adr_addr'],
+            'adr_target': c['adr_target'],
+            'targets': targets,
+            'table': tb,
+            'count': c['count'],
+            'elem_sz': c['elem_sz'],
+            'scale': c['scale'],
+            'guard_lo': c['guard_lo_addr'],
+        }
+    return out
+
+
 def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh=(False, set(), False), other_sites=(), nothrow=None, allow_tpidr=False):
     """The proof for [start, end) of img (see the module docstring): a dict with R, the instructions, each one's kind and the facts build() needs; Refuse with the reason.
     inbound_refs: (source, target) pairs from elsewhere landing inside it (inbound()); fn_starts: the module's function starts (unwind entries): a direct branch to one
@@ -755,14 +1194,19 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
 
     def succ(i, brt):
         k = kind[i]
-        if k in ('ret', 'trap') or k.startswith('tail'): return []
-        if k == 'br': return brt.get(i, [])
+        if k in ('ret', 'trap', 'br_out') or k.startswith('tail'): return []
+        if k in ('br', 'br_in'): return brt.get(i, [])
         out = [i + 1] if i + 1 < n else []
         if k == 'plain' and tgt[i] is not None and insl[i].mnemonic != 'adr':
             j = (tgt[i] - start) // 4
             if insl[i].mnemonic == 'b': return [j]
             out.append(j)
         return out
+
+    # Resolve CFG-proved adr-anchored internal switch jump tables first
+    adr_switches = resolve_adr_switches(img, insl, start, end)
+    sw_brt = {(ba - start) // 4: sorted({(t - start) // 4 for t in sw['targets']}) for ba, sw in adr_switches.items()}
+    sw_bradr = {(ba - start) // 4: [(sw['adr_addr'] - start) // 4] for ba, sw in adr_switches.items()}
 
     # indirect branches whose register only an adr of a label inside the function sets, on every path back to it (the reaching writes): they stay in the copy, where the
     # adr points into the copy too (same layout); any other indirect branch is an exit. The edges of the ones found add paths, so the search runs again until nothing
@@ -783,13 +1227,18 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
             if p == 0: return None   # the caller's value reaches it
             todo.extend(preds[p])
         return sorted(defs) or None
-    brt, bradr = {}, {}   # br index: its targets (indices), and the adr instructions that set its register
+    brt, bradr = dict(sw_brt), dict(sw_bradr)   # br index: its targets (indices), and the adr instructions that set its register
     for _ in range(8):
-        found = {i: d for i in range(n) if kind[i] == 'br' and insl[i].mnemonic == 'br' and (d := internal_br(i, brt))}
-        new = {i: sorted({(tgt[p] - start) // 4 for p in d}) for i, d in found.items()}
-        if new == brt: bradr = found; break
+        found = {i: d for i in range(n) if kind[i] == 'br' and i not in sw_brt and insl[i].mnemonic == 'br' and (d := internal_br(i, brt))}
+        new = dict(sw_brt)
+        new.update({i: sorted({(tgt[p] - start) // 4 for p in d}) for i, d in found.items()})
+        if new == brt:
+            bradr = dict(sw_bradr)
+            bradr.update(found)
+            break
         brt = new
-    else: brt = {}
+    else:
+        brt, bradr = dict(sw_brt), dict(sw_bradr)
     for i in range(n):
         if kind[i] == 'br': kind[i] = 'br_in' if i in brt else 'br_out'
     preds = [[] for _ in range(n)]
@@ -1022,3 +1471,652 @@ def relocate_entry(w, frm, to):
     """The function's first word as the rest of the rewrite left it (an x18 site's branch to its block, or the instruction), for the off path at to; None when it cannot move"""
     try: return relocate(w, frm, to)
     except Refuse: return None
+
+
+# ---- Loop-region x18 renaming: +16 sp-shift rewriting, single-entry proof, and NZCV/x16/x17-preserving codegen ----
+LOOP_STUB_WORDS = 14
+LOOP_REG_ORDER = tuple(range(19, 30)) + tuple(range(16))   # 27 GPR candidates (excludes x16, x17, x18, x30, sp/xzr)
+
+
+def _rewrite_sp_shift(ins, shift, md):
+    """Rewrite a constant-sp instruction (sp_effect(ins)[0] == 0) to adjust its sp-relative offset by +shift bytes
+    (shift=16 while the loop copy holds saved outer xR at [orig_sp - 16]). Verified 1:1 by Capstone round-trip."""
+    w = struct.unpack('<I', ins.bytes)[0]
+    m, s = ins.mnemonic, ins.op_str
+    dd, acc, addr = sp_effect(ins)
+    if dd != 0:
+        raise Refuse(f'sp modified at {ins.address:#x} ({m} {s})')
+    if acc is None and addr is None:
+        return w, ins
+
+    sp_off = None
+    # 1. Unscaled immediate load/store/prefetch: [sp, #simm9]
+    if (w & 0x3B200C00) == 0x38000000 and ((w >> 5) & 31) == 31:
+        simm9 = signed((w >> 12) & 0x1FF, 9)
+        sp_off = simm9 + shift
+        sz = _fp_elem_size(w, is_pair=False)
+        if -256 <= sp_off <= 255:
+            nw = (w & 0xFFE00FFF) | ((sp_off & 0x1FF) << 12)
+        elif sz is not None and sp_off >= 0 and sp_off % sz == 0 and (sp_off // sz) < 4096:
+            nw = (w & 0xFFC0001F) | 0x01000000 | ((sp_off // sz) << 10) | (31 << 5)
+        else:
+            raise Refuse(f'sp-shift unscaled offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 2. Unsigned scaled offset load/store/prefetch: [sp, #uimm]
+    elif (w & 0x3B000000) == 0x39000000 and ((w >> 5) & 31) == 31:
+        sz = _fp_elem_size(w, is_pair=False)
+        if sz is None:
+            raise Refuse(f'sp-shift unsigned size unknown at {ins.address:#x}')
+        uimm = ((w >> 10) & 0xFFF) * sz
+        sp_off = uimm + shift
+        if sp_off >= 0 and sp_off % sz == 0 and (sp_off // sz) < 4096:
+            nw = (w & 0xFFC003FF) | ((sp_off // sz) << 10)
+        else:
+            raise Refuse(f'sp-shift unsigned offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 3. Signed-offset or non-temporal pair load/store (no writeback): [sp, #simm7]
+    elif (w & 0x3B800000) in (0x29000000, 0x28000000) and ((w >> 5) & 31) == 31:
+        sz = _fp_elem_size(w, is_pair=True)
+        if sz is None:
+            raise Refuse(f'sp-shift pair size unknown at {ins.address:#x}')
+        simm7 = signed((w >> 15) & 0x7F, 7) * sz
+        sp_off = simm7 + shift
+        if sp_off % sz == 0 and -64 <= (sp_off // sz) <= 63:
+            nw = (w & 0xFFC07FFF) | (((sp_off // sz) & 0x7F) << 15)
+        else:
+            raise Refuse(f'sp-shift pair offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 4. 64-bit add/sub immediate from sp: add/sub xRd, sp, #imm{, lsl #12}
+    elif m in ('add', 'sub') and (a := re.fullmatch(r'(x\d+|fp|lr), sp, #' + IMM + r'(, lsl #12)?', s)):
+        rd = gpr(a.group(1))
+        if rd is None:
+            raise Refuse(f'sp-shift invalid dest at {ins.address:#x} ({m} {s})')
+        imm = _imm(a.group(2)) << (12 if a.group(3) else 0)
+        sp_off = (imm if m == 'add' else -imm) + shift
+        if 0 <= sp_off < 4096:
+            nw = 0x910003E0 | (sp_off << 10) | rd
+        elif -4096 < sp_off < 0:
+            nw = 0xD10003E0 | ((-sp_off) << 10) | rd
+        elif sp_off > 0 and sp_off % 4096 == 0 and (sp_off >> 12) < 4096:
+            nw = 0x914003E0 | ((sp_off >> 12) << 10) | rd
+        elif sp_off < 0 and (-sp_off) % 4096 == 0 and ((-sp_off) >> 12) < 4096:
+            nw = 0xD14003E0 | (((-sp_off) >> 12) << 10) | rd
+        else:
+            raise Refuse(f'sp-shift add/sub offset {sp_off:#x} out of range at {ins.address:#x}')
+    # 5. 64-bit mov xRd, sp -> add xRd, sp, #shift
+    elif m == 'mov' and (a := re.fullmatch(r'(x\d+|fp|lr), sp', s)):
+        rd = gpr(a.group(1))
+        if rd is None or not (0 <= shift < 4096):
+            raise Refuse(f'sp-shift mov offset {shift:#x} out of range at {ins.address:#x}')
+        sp_off = shift
+        nw = 0x910003E0 | (sp_off << 10) | rd
+    else:
+        raise Refuse(f'unsupported sp instruction at {ins.address:#x} ({m} {s})')
+
+    got = list(md.disasm(struct.pack('<I', nw), ins.address))
+    if len(got) != 1 or 'sp' not in got[0].op_str:
+        raise Refuse(f'sp-shift verification failed at {ins.address:#x} ({m} {s})')
+    g0 = got[0]
+    dd_g, acc_g, addr_g = sp_effect(g0)
+    if dd_g != 0 or used(g0) != used(ins) or writes(g0) != writes(ins) or reads(g0) != reads(ins):
+        raise Refuse(f'sp-shift register or effect mismatch at {ins.address:#x} ({m} {s})')
+    if acc is not None:
+        if acc_g is None:
+            raise Refuse(f'sp-shift access verification failed at {ins.address:#x}')
+        off_g = acc_g[0] if isinstance(acc_g, tuple) else acc_g
+        if off_g != sp_off:
+            raise Refuse(f'sp-shift offset mismatch at {ins.address:#x}: got {off_g}, want {sp_off}')
+    else:
+        if addr_g != sp_off:
+            raise Refuse(f'sp-shift addr mismatch at {ins.address:#x}: got {addr_g}, want {sp_off}')
+    return nw, g0
+
+
+def _fn_fp_delta_at(fn_insl, fn_start, switches):
+    """Forward CFG proof of constant (x29 - sp) at reachable instructions in fn_insl.
+    Returns {addr: delta} where x29 == sp + delta holds on every path from fn_start to addr."""
+    if not fn_insl:
+        return {}
+    n = len(fn_insl)
+    fn_end = fn_insl[-1].address + 4
+    if n * 4 != fn_end - fn_start:
+        return {}
+    sw_map = {(ba - fn_start) // 4: sorted({(t - fn_start) // 4 for t in sw['targets']}) for ba, sw in (switches or {}).items()}
+    # Check if any unresolved br exists (cannot prove global CFG if arbitrary indirect branch exists)
+    for i, x in enumerate(fn_insl):
+        if x.mnemonic in BRS and i not in sw_map:
+            return {}
+    # state[i] = (depth, fp_entry_off) where fp_entry_off is x29 relative to entry sp (or None if unknown/disagree)
+    state: list[tuple[int, int | None] | None] = [None] * n
+    state[0] = (0, None)
+    work = [0]
+    in_work = {0}
+    while work:
+        i = work.pop()
+        in_work.discard(i)
+        cur_st = state[i]
+        assert cur_st is not None
+        d, fp_off = cur_st
+        x = fn_insl[i]
+        try:
+            dd, _, addr = sp_effect(x)
+        except Refuse:
+            return {}
+        nd = d + dd
+        if nd < 0:
+            return {}
+        nfp = fp_off
+        if 29 in writes(x):
+            if addr is not None and first_reg(x) == 29:
+                nfp = addr - d
+            else:
+                nfp = None
+        m = x.mnemonic
+        w = struct.unpack('<I', x.bytes)[0]
+        k, t = branch_info(w, x.address)
+        if m in RETS or m in TRAPS:
+            succs = []
+        elif m in BRS:
+            succs = sw_map.get(i, [])
+        elif k == 'b':
+            succs = [(t - fn_start) // 4] if fn_start <= t < fn_end else []
+        elif k in ('cond', 'tb'):
+            succs = []
+            if i + 1 < n:
+                succs.append(i + 1)
+            if fn_start <= t < fn_end:
+                succs.append((t - fn_start) // 4)
+        else:
+            succs = [i + 1] if i + 1 < n else []
+        nxt = (nd, nfp)
+        for j in succs:
+            old = state[j]
+            if old is None:
+                state[j] = nxt
+                work.append(j)
+                in_work.add(j)
+            else:
+                if old[0] != nd:
+                    return {}
+                merged = (nd, old[1] if old[1] == nfp else None)
+                if merged != old:
+                    state[j] = merged
+                    if j not in in_work:
+                        work.append(j)
+                        in_work.add(j)
+    out = {}
+    for i, st in enumerate(state):
+        if st is not None and st[1] is not None:
+            out[fn_insl[i].address] = st[0] + st[1]   # x29 - sp = (entry_sp + fp_entry_off) - (entry_sp - depth) = depth + fp_entry_off
+    return out
+
+
+def plan_loop(img, lo, hi, *, md=None, inbound_refs=(), other_sites=(), switches=None, allow_tpidr=True, fp_delta=None, min_sites=1, _insl=None):
+    """Prove a single-entry, call-free, constant-sp loop region [lo, hi) can run as a 1:1 copy in the patch area
+    with x18 renamed to a free GPR R (from x19..x29, x0..x15, or scavenged fixed-FP x29), preserving NZCV and x16/x17."""
+    md = md or disassembler()
+    if lo < 0 or hi > len(img) or lo % 4 or hi % 4 or hi <= lo:
+        raise Refuse(f'loop bounds {lo:#x}..{hi:#x}')
+    n = (hi - lo) // 4
+    insl = _insl if _insl is not None else list(md.disasm(bytes(img[lo:hi]), lo))
+    if len(insl) != n:
+        a = insl[-1].address + 4 if insl else lo
+        raise Refuse(f'word at {a:#x} does not decode')
+    if other_sites:
+        raise Refuse(f'other rewrite site at {min(other_sites):#x}')
+    bad_in = [(s, t) for s, t in inbound_refs if lo < t < hi and not (lo <= s < hi)]
+    if bad_in:
+        s, t = min(bad_in, key=lambda p: p[1])
+        raise Refuse(f'{len(bad_in)} external ref(s) into loop body, first to {t:#x} from {s:#x}')
+
+    # Filter proven switches to those completely inside [lo, hi)
+    sw_in = {}
+    for ba, sw in (switches or {}).items():
+        if lo <= ba < hi and lo <= sw['adr_addr'] < hi and lo <= sw['adr_target'] < hi and all(lo <= t < hi for t in sw['targets']):
+            sw_in[(ba - lo) // 4] = sw
+
+    use = set()
+    all_writes = set()
+    has_w29 = False
+    kind, tgt = [None] * n, [None] * n
+    sp_flags = [False] * n
+    for i, x in enumerate(insl):
+        m, w = x.mnemonic, struct.unpack('<I', x.bytes)[0]
+        if m in CALLS:
+            raise Refuse(f'call {m} at {x.address:#x} inside loop')
+        if m in RETS:
+            raise Refuse(f'return {m} at {x.address:#x} inside loop')
+        if m in BAD or m.startswith(BAD_PREFIX):
+            raise Refuse(f'{m} at {x.address:#x} inside loop')
+        tk, trt = tpidr_read(w)
+        if m in ('mrs', 'msr') and not any(r in x.op_str for r in SYSREG_OK):
+            if not (allow_tpidr and tk is not None):
+                raise Refuse(f'system register at {x.address:#x} ({m} {x.op_str})')
+        dd, acc, addr = sp_effect(x)
+        if dd != 0:
+            raise Refuse(f'sp modified at {x.address:#x} ({m} {x.op_str})')
+        if acc is not None or addr is not None:
+            sp_flags[i] = True
+        use |= used(x)
+        all_writes |= writes(x)
+        if re.search(r'\bw29\b', x.op_str):
+            has_w29 = True
+
+        if allow_tpidr and tk is not None:
+            kind[i], tgt[i] = tk, trt
+            continue
+        k, t = branch_info(w, x.address)
+        internal = t is not None and lo <= t < hi
+        if k == 'lit':
+            if internal:
+                raise Refuse(f'internal literal load at {x.address:#x}')
+            kind[i], tgt[i] = 'pcrel', t
+        elif k in ('adr', 'adrp'):
+            kind[i], tgt[i] = ('plain' if internal and k == 'adr' else 'pcrel'), t
+        elif k == 'bl':
+            raise Refuse(f'bl at {x.address:#x} inside loop')
+        elif k in ('b', 'cond', 'tb'):
+            if internal:
+                kind[i], tgt[i] = 'plain', t
+            else:
+                kind[i], tgt[i] = ('exit' if k == 'b' else 'cexit'), t
+        elif m in BRS:
+            if m == 'br' and i in sw_in:
+                kind[i] = 'br_in'
+            else:
+                raise Refuse(f'unproved indirect branch {m} at {x.address:#x} inside loop')
+        elif m in TRAPS:
+            kind[i] = 'trap'
+        else:
+            kind[i] = 'plain'
+
+    if 18 not in use:
+        raise Refuse('no x18 use in loop')
+
+    free = [r for r in LOOP_REG_ORDER if r not in use]
+    x29_scavenged = False
+    if free:
+        R = free[0]
+    elif fp_delta is not None and 29 not in all_writes and not has_w29:
+        R = 29
+        x29_scavenged = True
+    else:
+        raise Refuse('no free GPR in loop region')
+
+    sw_brt = {i: sorted({(t - lo) // 4 for t in sw['targets']}) for i, sw in sw_in.items()}
+    sw_adrs = {(sw['adr_addr'] - lo) // 4 for sw in sw_in.values()}
+
+    # Forward CFG reachability and dirty tracking from entry i=0 (lo)
+    reach = [False] * n
+    dirty = [False] * n
+    reach[0] = True
+    work = [0]
+    while work:
+        i = work.pop()
+        x = insl[i]
+        k = kind[i]
+        ndirty = dirty[i] or (18 in writes(x))
+        if k in ('exit', 'trap'):
+            succs = []
+        elif k == 'br_in':
+            succs = sw_brt[i]
+        elif k == 'cexit':
+            succs = [i + 1] if i + 1 < n else []
+        elif k == 'plain' and tgt[i] is not None and x.mnemonic != 'adr':
+            j = (tgt[i] - lo) // 4
+            if x.mnemonic == 'b':
+                succs = [j]
+            else:
+                succs = [j] + ([i + 1] if i + 1 < n else [])
+        else:
+            succs = [i + 1] if i + 1 < n else []
+        for j in succs:
+            if not reach[j]:
+                reach[j] = True
+                dirty[j] = ndirty
+                work.append(j)
+            elif ndirty and not dirty[j]:
+                dirty[j] = True
+                work.append(j)
+
+    # Check reachable internal adrs are all owned by proven switches
+    adrs = {i for i in range(n) if reach[i] and insl[i].mnemonic == 'adr' and kind[i] == 'plain'}
+    if adrs - sw_adrs:
+        bad_a = insl[min(adrs - sw_adrs)].address
+        raise Refuse(f'internal adr at {bad_a:#x} not owned by a proven loop switch')
+
+    sites = sum(1 for i, x in enumerate(insl) if reach[i] and 18 in used(x))
+    if sites < min_sites:
+        raise Refuse(f'only {sites} reachable x18 sites in loop (< {min_sites})')
+
+    last_k = kind[n - 1]
+    fallthrough = bool(
+        reach[n - 1]
+        and last_k not in ('exit', 'br_in', 'trap')
+        and not (last_k == 'plain' and insl[n - 1].mnemonic == 'b')
+    )
+    fallthrough_dirty = bool(fallthrough and (dirty[n - 1] or (18 in writes(insl[n - 1]))))
+
+    # Rewrite instructions 1:1
+    words = []
+    sp_rewrites = 0
+    fp_rewrites = 0
+    for i, x in enumerate(insl):
+        w = struct.unpack('<I', x.bytes)[0]
+        if not reach[i]:
+            kind[i] = 'data'
+        elif kind[i] in ('tpidr_r', 'tpidrro_r'):
+            if tgt[i] == 31:
+                w = NOP
+        else:
+            cur_x = x
+            if sp_flags[i]:
+                if x29_scavenged and 29 in used(cur_x):
+                    raise Refuse(f'instruction at {cur_x.address:#x} uses both sp and scavenged x29')
+                w, cur_x = _rewrite_sp_shift(cur_x, 16, md)
+                sp_rewrites += 1
+            elif x29_scavenged and 29 in used(cur_x):
+                assert fp_delta is not None
+                w, cur_x = _rewrite_fp_to_sp(cur_x, fp_delta + 16, md)
+                fp_rewrites += 1
+            if 18 in used(cur_x):
+                w = rename(cur_x, R, md)
+        words.append(w)
+
+    exit_dirty = [True if not reach[i] else dirty[i] for i in range(n)]
+    return {
+        'start': lo, 'end': hi, 'R': R, 'ins': insl, 'kind': kind, 'tgt': tgt, 'words': words,
+        'dirty': exit_dirty, 'fallthrough': fallthrough, 'fallthrough_dirty': fallthrough_dirty,
+        'x29_scavenged': x29_scavenged, 'sp_rewrites': sp_rewrites, 'fp_rewrites': fp_rewrites,
+        'tpidr': sum(1 for i, k in enumerate(kind) if reach[i] and k in ('tpidr_r', 'tpidrro_r')),
+        'sites': sites, 'unreached': sum(1 for r in reach if not r),
+        'exits': sum(1 for k in kind if k in ('exit', 'cexit')) + (1 if fallthrough else 0),
+        'br_in': sum(1 for k in kind if k == 'br_in'),
+        'spills': sum(1 for i, k in enumerate(kind) if exit_dirty[i] and k in ('exit', 'cexit')) + (1 if fallthrough_dirty else 0),
+    }
+
+
+def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_sites=(), allow_tpidr=True, min_sites=16):
+    """Discover maximal non-overlapping single-entry call-free loop regions inside [fn_start, fn_end)
+    passing plan_loop(). Returns a list of accepted loop plans sorted by start address."""
+    md = md or disassembler()
+    if fn_start < 0 or fn_end > len(img) or fn_start % 4 or fn_end % 4 or fn_end <= fn_start:
+        return []
+    n = (fn_end - fn_start) // 4
+    fn_insl = list(md.disasm(bytes(img[fn_start:fn_end]), fn_start))
+    if len(fn_insl) != n:
+        return []
+    fn_switches = resolve_adr_switches(img, fn_insl, fn_start, fn_end)
+    other_set = set(other_sites)
+
+    # Precompute O(1) prefix sums for bad instructions and x18 sites
+    bad_ps = [0] * (n + 1)
+    x18_ps = [0] * (n + 1)
+    used_arr = []
+    br_edges = []      # (src_addr, tgt_addr)
+    adr_edges = []     # (src_addr, tgt_addr)
+    back_edges = []    # (tgt_addr, src_addr)
+    b_uncond = {}      # addr -> tgt_addr for unconditional b
+    for i, x in enumerate(fn_insl):
+        u = used(x)
+        used_arr.append(u)
+        m, w = x.mnemonic, struct.unpack('<I', x.bytes)[0]
+        tk, _ = tpidr_read(w)
+        is_bad = False
+        if x.address in other_set or m in CALLS or m in RETS or m in BAD or m.startswith(BAD_PREFIX):
+            is_bad = True
+        elif m in ('mrs', 'msr') and not any(r in x.op_str for r in SYSREG_OK):
+            if not (allow_tpidr and tk is not None):
+                is_bad = True
+        elif m in BRS and (m != 'br' or x.address not in fn_switches):
+            is_bad = True
+        else:
+            try:
+                if sp_effect(x)[0] != 0:
+                    is_bad = True
+            except Refuse:
+                is_bad = True
+        bad_ps[i + 1] = bad_ps[i] + (1 if is_bad else 0)
+        x18_ps[i + 1] = x18_ps[i] + (1 if 18 in u else 0)
+
+        k, t = branch_info(w, x.address)
+        if k in ('b', 'cond', 'tb') and t is not None:
+            br_edges.append((x.address, t))
+            if k == 'b':
+                b_uncond[x.address] = t
+            if fn_start <= t <= x.address:
+                back_edges.append((t, x.address))
+        elif k == 'adr' and t is not None and fn_start <= t < fn_end:
+            adr_edges.append((x.address, t))
+
+    if not back_edges or x18_ps[n] < min_sites:
+        return []
+
+    def is_clean(lo, hi):
+        i0, i1 = (lo - fn_start) // 4, (hi - fn_start) // 4
+        return 0 <= i0 < i1 <= n and (bad_ps[i1] - bad_ps[i0]) == 0
+
+    def x18_cnt(lo, hi):
+        return x18_ps[(hi - fn_start) // 4] - x18_ps[(lo - fn_start) // 4]
+
+    # Build seed intervals from backward branches (individual + max span per loop header)
+    seeds = set()
+    max_end_by_hdr = {}
+    for t, b_addr in back_edges:
+        hi = b_addr + 4
+        if not is_clean(t, hi):
+            continue
+        seeds.add((t, hi))
+        if hi > max_end_by_hdr.get(t, 0):
+            max_end_by_hdr[t] = hi
+    for t, hi in max_end_by_hdr.items():
+        if is_clean(t, hi):
+            seeds.add((t, hi))
+
+    # Expand seeds to absorb internal switch cases, cold tail back-edges, and 1-insn b-preheaders
+    sw_list = list(fn_switches.items())
+    cand_set = set()
+    for s_lo, s_hi in seeds:
+        if x18_cnt(s_lo, s_hi) >= min_sites:
+            cand_set.add((s_lo, s_hi))
+        lo, hi = s_lo, s_hi
+        for _ in range(8):
+            nlo, nhi = lo, hi
+            # Absorb switch base labels and targets for switches inside [lo, hi)
+            for ba, sw in sw_list:
+                if nlo <= ba < nhi:
+                    cand_lo = min(nlo, sw['adr_addr'], sw['adr_target'], *sw['targets'])
+                    cand_hi = max(nhi, max(sw['targets']) + 4)
+                    if is_clean(cand_lo, cand_hi):
+                        nlo, nhi = cand_lo, cand_hi
+            # Absorb cold tail blocks branching back into (lo, hi)
+            for bt, b_addr in back_edges:
+                if nlo < bt < nhi and b_addr >= nhi:
+                    if is_clean(nlo, b_addr + 4):
+                        nhi = b_addr + 4
+            if nlo == lo and nhi == hi:
+                break
+            lo, hi = nlo, nhi
+        if x18_cnt(lo, hi) >= min_sites:
+            cand_set.add((lo, hi))
+        # Try absorbing a 1-instruction unconditional pre-header `b #inner` right before lo
+        pre = lo - 4
+        if pre >= fn_start and pre in b_uncond and lo < b_uncond[pre] < hi and is_clean(pre, hi):
+            if x18_cnt(pre, hi) >= min_sites:
+                cand_set.add((pre, hi))
+
+    if not cand_set:
+        return []
+
+    # Sort candidates: highest x18 site count first, then largest span, then lowest address
+    cands = sorted(cand_set, key=lambda r: (-x18_cnt(r[0], r[1]), -(r[1] - r[0]), r[0]))
+    fp_deltas = None
+    selected = []
+    sel_ranges = []
+
+    for lo, hi in cands:
+        if any(not (hi <= s or lo >= e) for s, e in sel_ranges):
+            continue
+        # Fast external-entry check (module inbound + intra-function direct/adr/switch into (lo, hi))
+        ext_in = [p for p in inbound_refs if lo < p[1] < hi and not (lo <= p[0] < hi)]
+        if ext_in:
+            continue
+        if any(lo < t < hi and not (lo <= s < hi) for s, t in br_edges):
+            continue
+        if any(lo < t < hi and not (lo <= s < hi) for s, t in adr_edges):
+            continue
+        if any(lo < t < hi and not (lo <= ba < hi) for ba, sw in sw_list for t in sw['targets']):
+            continue
+
+        i0, i1 = (lo - fn_start) // 4, (hi - fn_start) // 4
+        use = set()
+        for u in used_arr[i0:i1]:
+            use |= u
+        fp_d = None
+        if not any(r not in use for r in LOOP_REG_ORDER):
+            if fp_deltas is None:
+                fp_deltas = _fn_fp_delta_at(fn_insl, fn_start, fn_switches)
+            fp_d = fp_deltas.get(lo)
+            if fp_d is None:
+                continue
+
+        try:
+            lp = plan_loop(
+                img, lo, hi, md=md, inbound_refs=(), other_sites=[a for a in other_set if lo <= a < hi],
+                switches=fn_switches, allow_tpidr=allow_tpidr, fp_delta=fp_d, min_sites=min_sites,
+                _insl=fn_insl[i0:i1],
+            )
+        except Refuse:
+            continue
+        selected.append(lp)
+        sel_ranges.append((lo, hi))
+
+    selected.sort(key=lambda p: p['start'])
+    return selected
+
+
+plan_loops = find_loop_regions
+
+
+def build_loop(p, base, key_page, key_index, state_page, state_word=STATE_WORD, *, ktls_index=None, ktlr_index=None):
+    """Assemble (words, key_adrp_indices, off_word_index) for a proven loop plan p at base.
+    Preserves NZCV and x16/x17 across entry, off-path, and every exit thunk."""
+    if ktls_index is None:
+        ktls_index = key_index + 1
+    if ktlr_index is None:
+        ktlr_index = key_index + 2
+    try:
+        return _build_loop(p, base, key_page, key_index, state_page, state_word, ktls_index, ktlr_index)
+    except AssertionError as e:
+        raise Refuse(f'a branch or page of the loop copy at {base:#x} is out of reach ({e})') from None
+
+
+def _build_loop(p, base, key_page, key_index, state_page, state_word, ktls_index, ktlr_index):
+    if state_word < 0 or state_word >= 0x4000 or state_word % 4:
+        raise Refuse(f'state_word {state_word:#x} does not fit ldr w16, [x16, #imm]')
+    R, lo, hi, n = p['R'], p['start'], p['end'], len(p['words'])
+    copy = base + 4 * LOOP_STUB_WORDS
+    out, keys = [], []
+
+    def at():
+        return base + 4 * len(out)
+
+    def put(ws, key_at=()):
+        for k in key_at:
+            keys.append(len(out) + k)
+        out.extend(ws)
+
+    # Entry stub: LOOP_STUB_WORDS == 14 (zero NZCV changes; x16/x17 preserved on ON and OFF paths)
+    put([
+        STP_PRE(16, 17, 31, -32),                               # 0: stp x16, x17, [sp, #-32]!
+        ADRP(16, at() + 4, state_page),                         # 1: adrp x16, state_page
+        0xB9400210 | ((state_word // 4) << 10),                 # 2: ldr w16, [x16, #state_word]
+        0x34000010 | ((8 & 0x7FFFF) << 5),                      # 3: cbz w16, off_path (idx 11)
+        STRX(R, 31, 2),                                         # 4: str xR, [sp, #16] ([orig_sp - 16])
+    ])
+    put(reload(R, at(), key_page, key_index), key_at=(1,))      # 5..8: xR = guest x18
+    put([
+        LDP_POST(16, 17, 31, 16),                               # 9: ldp x16, x17, [sp], #16 (sp = orig_sp - 16)
+        B(at() + 4, copy),                                      # 10: b copy_0 (idx 14)
+        LDP_POST(16, 17, 31, 32),                               # 11: off_path: ldp x16, x17, [sp], #32 (sp = orig_sp)
+        0,                                                      # 12: relocated word at L_lo (off_idx)
+        B(at() + 16, lo + 4),                                   # 13: b L_lo + 4
+    ])
+    assert len(out) == LOOP_STUB_WORDS
+
+    words = [0] * n
+    thunks = []
+    for i in range(n):
+        k, w = p['kind'][i], p['words'][i]
+        pc = copy + 4 * i
+        if k == 'pcrel':
+            words[i] = retarget(w, pc, p['tgt'][i])
+        elif k in ('plain', 'trap', 'br_in', 'data'):
+            words[i] = w
+        elif k in ('tpidr_r', 'tpidrro_r') and p['tgt'][i] == 31:
+            words[i] = NOP
+        else:
+            thunks.append(i)
+    out.extend(words)
+
+    exit_cache = {}   # (target_addr, is_dirty) -> thunk_addr
+
+    def emit_exit_thunk(t_out, is_dirty):
+        key = (t_out, is_dirty)
+        if key in exit_cache:
+            return exit_cache[key]
+        th_addr = at()
+        if is_dirty:
+            put([STP_PRE(16, 17, 31, -16)])
+            put(spill(R, at(), key_page, key_index), key_at=(1,))
+            put([LDP_POST(16, 17, 31, 16)])
+        put([LDR_POST(R, 31, 16), B(at() + 4, t_out)])
+        exit_cache[key] = th_addr
+        return th_addr
+
+    # If L_hi - 4 can fall through, place its exit thunk immediately after copy_{n-1}
+    if p.get('fallthrough'):
+        emit_exit_thunk(hi, bool(p.get('fallthrough_dirty')))
+
+    for i in thunks:
+        k, w, t, is_dirty = p['kind'][i], p['words'][i], p['tgt'][i], p['dirty'][i]
+        pc = copy + 4 * i
+        if k in ('tpidr_r', 'tpidrro_r'):
+            th = at()
+            out[LOOP_STUB_WORDS + i] = B(pc, th)
+            dst = R if t == 18 else t
+            slot_idx = ktls_index if k == 'tpidr_r' else ktlr_index
+            tmp = 16 if dst != 16 else 17
+            put([STUR(tmp, 31, -16)])
+            put(reload(dst, at(), key_page, slot_idx, tmp), key_at=(1,))
+            put([LDUR(tmp, 31, -16), B(at() + 4, copy + 4 * i + 4)])
+        elif k in ('exit', 'cexit'):
+            th = emit_exit_thunk(t, is_dirty)
+            if k == 'cexit':
+                out[LOOP_STUB_WORDS + i] = retarget(w, pc, th)
+            else:
+                out[LOOP_STUB_WORDS + i] = B(pc, th)
+        else:
+            raise Refuse(f'unexpected loop instruction kind {k!r} at index {i}')
+
+    return out, keys, LOOP_STUB_WORDS - 2
+
+
+def has_x18_auto_budget(img, text_end, min_sites):
+    """Fast early-exit check: True if img[:text_end] contains at least min_sites instructions naming x18/w18."""
+    if min_sites <= 0 or text_end <= 0:
+        return False
+    lite = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    pat = re.compile(r'\b[xw]18\b')
+    cnt = 0
+    chunk = 0x10000
+    for off in range(0, text_end, chunk):
+        hi = min(off + chunk, text_end)
+        a = off
+        while a < hi:
+            last_a = None
+            for addr, _, _, op in lite.disasm_lite(bytes(img[a:hi]), a):
+                last_a = addr
+                if pat.search(op):
+                    cnt += 1
+                    if cnt >= min_sites:
+                        return True
+            a = (last_a + 4 if last_a is not None else a) + 4
+    return False

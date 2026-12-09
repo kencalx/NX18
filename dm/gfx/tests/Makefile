@@ -730,6 +730,8 @@ check_t_scan_cache: t_scan_cache
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_scan_cache
 t_replay_trim: t_replay_trim.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_replay_trim.m $(MTL_T_SRC) $(FW)
+t_w13_replay_opts: t_w13_replay_opts.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w13_replay_opts.m $(MTL_T_SRC) $(FW)
 check_t_replay_trim: RUN_ENV = MTL_DEBUG_LAYER=1
 t_replay_fast: t_replay_fast.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_replay_fast.m $(MTL_T_SRC) $(FW)

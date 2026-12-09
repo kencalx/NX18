@@ -2839,9 +2839,10 @@ static void acq_defer_unref_take(acq_defer_t *aw, uint64_t *tk, uint64_t *nx);
 static void acq_defer_snap(acq_defer_t *aw, uint64_t *tk, uint64_t *nx, uint64_t *gf);
 void nvn_frame_wg_join_worker(const char *who);
 void dm_thread_promote_display_qos(void);
+void dm_thread_promote_display_qos_below(int max_prio);
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
-    dm_thread_promote_display_qos();
+    dm_thread_promote_display_qos_below(45);
     ((queue_t *)q)->submits++;
     nvn_queue_submit((queue_t *)q,n,(const uint64_t *)h);
 }
@@ -2994,6 +2995,7 @@ __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n =
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
 __attribute__((weak)) void dm_guest_work_qos_counts(unsigned *ui, unsigned *in, unsigned *ut, unsigned *other) { if (ui) *ui = 0; if (in) *in = 0; if (ut) *ut = 0; if (other) *other = 0; }
 __attribute__((weak)) void dm_thread_promote_display_qos(void) {}
+__attribute__((weak)) void dm_thread_promote_display_qos_below(int max_prio) { (void)max_prio; }
 int mtl_probe_ramp_on(void);   // nvn_mtl.m: DM_FSTEP_PROBE_RAMP (default on; ab with DM_AB)
 int mtl_fstep_gpu_retry_on(void);   // nvn_mtl.m: DM_FSTEP_GPU_RETRY (default on; ab with DM_AB)
 __attribute__((weak)) void dm_yield_top(char *out, size_t n) { if (n) snprintf(out, n, "-"); }   // hle_thread.c: the threads that yielded most since the last call; none in graphics unit tests

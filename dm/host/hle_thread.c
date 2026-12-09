@@ -108,6 +108,7 @@ typedef struct thr {
     mach_port_t mport;         // Host thread port (to get CPU time)
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
     _Atomic int display_qos;   // Set once by dm_thread_promote_display_qos: never demote below USER_INTERACTIVE under DM_QOS_MAP
+    _Atomic int submit_qos_seen;   // Last max_prio gate that found prio > max_prio (cleared on SetThreadPriority so repeated submits stay lock-free and TSan-clean)
     uint32_t qos;
     // Same-core handoffs (dm_yield_to_core_peers): hand_gen counts this thread's ends of its part in handoffs (it blocked, exited or was paused), which a waiter spinning on it reads
     // without G; isolated on its own 128-byte line so writes to adjacent fields (nheld, leave_ns, hwait) do not spuriously clear a waiter's WFET exclusive monitor.
@@ -685,15 +686,18 @@ static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio and
     if ((uint32_t)q != t->qos && !pthread_set_qos_class_self_np(q, 0)) t->qos = (uint32_t)q;
 }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
-// Promote a guest thread on the display path (nvnWindowAcquireTexture / nvnQueuePresentTexture) to USER_INTERACTIVE under DM_QOS_MAP
-// so a presentation thread above g_qos_e1 (e.g. Ocarina of Time 'Presentation Thread' at priority 45) never drops to lower QoS.
-void dm_thread_promote_display_qos(void) {
+// Promote a guest thread on the display path (nvnWindowAcquireTexture / nvnQueuePresentTexture, or nvnQueueSubmitCommands with prio <= 45) to USER_INTERACTIVE under DM_QOS_MAP
+// so a presentation/render thread above g_qos_e1 (e.g. Ocarina of Time 'Presentation Thread' at priority 45) never drops to lower QoS, while low-priority background submitters (e.g. 'SceneLowPriority' at priority 56) stay off P-cores.
+void dm_thread_promote_display_qos_below(int max_prio) {
     if (!g_qos_map) return;
     thr_t *me = pthread_getspecific(g_keythr);
     if (!me || atomic_load_explicit(&me->display_qos, memory_order_relaxed)) return;
-    if (atomic_exchange_explicit(&me->display_qos, 1, memory_order_relaxed)) return;
+    if (max_prio < 63 && atomic_load_explicit(&me->submit_qos_seen, memory_order_relaxed) == max_prio) return;
     char nb[48]; const char *nm = "?";
     g_lock();
+    if (atomic_load_explicit(&me->display_qos, memory_order_relaxed)) { g_unlock(); return; }
+    if (me->prio > max_prio) { atomic_store_explicit(&me->submit_qos_seen, max_prio, memory_order_relaxed); g_unlock(); return; }
+    atomic_store_explicit(&me->display_qos, 1, memory_order_relaxed);
     uint32_t old = me->qos;
     qos_apply(me);
     uint32_t cur_q = me->qos; int prio = me->prio; uint32_t h = me->handle;
@@ -701,6 +705,7 @@ void dm_thread_promote_display_qos(void) {
     g_unlock();
     if (cur_q != old) LOG("DM_QOS_MAP: %#x '%s' (priority %d) QoS %#x -> %#x (display path)", h, nm, prio, old, cur_q);
 }
+void dm_thread_promote_display_qos(void) { dm_thread_promote_display_qos_below(63); }
 // A host helper thread (audio notify / silent sink, vsync, movie decode) sets the class it names, on its own thread: it would otherwise run at the default class whoever created it
 // (g_helper_qos above). DM_HELPER_QOS=0: only under DM_QOS_MAP, as before
 void dm_host_helper_qos(qos_class_t q) { if (g_qos_map || g_helper_qos) pthread_set_qos_class_self_np(q, 0); }
@@ -2400,7 +2405,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x0C: { g_lock(); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
         regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)t->prio : 0; g_unlock(); return 1; }
     case 0x0D: { g_lock(); thr_t *t = h_get((uint32_t)regs[0], O_THREAD);   // SetThreadPriority; under DM_QOS_MAP the class follows (now on the calling thread, else at the target's next SVC)
-        if (t) { t->prio = (int)regs[1]; if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
+        if (t) { t->prio = (int)regs[1]; atomic_store_explicit(&t->submit_qos_seen, 0, memory_order_relaxed); if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
         regs[0] = t ? 0 : R_BAD_HANDLE; g_unlock(); return 1; }
     // The handle queries below hold G across lookup and read, as every other thread SVC does: CloseHandle frees an exited thread under G, and a lookup without it could read a freed object
     case 0x0E: { g_lock(); thr_t *t = h_get((uint32_t)regs[2], O_THREAD);

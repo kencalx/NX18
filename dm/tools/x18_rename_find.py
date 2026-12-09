@@ -62,6 +62,7 @@ def census(img, s, e, md):
 def main():
     ap = argparse.ArgumentParser(description=(__doc__ or '').split('\n')[0])
     ap.add_argument('module'); ap.add_argument('--profile'); ap.add_argument('--top', type=int, default=20); ap.add_argument('--rows', action='store_true')
+    ap.add_argument('--min-loop-sites', type=int, default=16, help='minimum x18 sites for call-free loop-region fallback')
     a = ap.parse_args()
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     img, te = load(a.module)
@@ -85,15 +86,22 @@ def main():
     rows = []
     for wt, inloop, n, s, e, regs in top:
         free = ','.join(f'x{r}' for r in range(19, 30) if r not in regs) or '-'
+        fn_refs = [x for x in refs if s < x[1] < e]
         try:
-            p = xr.plan(img, s, e, inbound_refs=[x for x in refs if s < x[1] < e], fn_starts=starts, eh=(eh.get(s, (True, set()))[0], eh.get(s, (True, set()))[1], module_eh), nothrow=nothrow, allow_tpidr=True)
+            p = xr.plan(img, s, e, inbound_refs=fn_refs, fn_starts=starts, eh=(eh.get(s, (True, set()))[0], eh.get(s, (True, set()))[1], module_eh), nothrow=nothrow, allow_tpidr=True)
             extra = []
             if p.get('x29_scavenged'): extra.append(f'x29-scav({p.get("fp_rewrites", 0)} fp->sp)')
+            if p.get('br_in'): extra.append(f'{p["br_in"]} br_in')
             if p.get('tpidr'): extra.append(f'{p["tpidr"]} tpidr')
             verdict = f'ok x{p["R"]}: {p["calls"]} calls, {p["exits"]} exits, {p["spills"]} store R' + (f' [{", ".join(extra)}]' if extra else '')
             rows.append((s, e, 'sha256:' + hashlib.sha256(bytes(img[s:e])).hexdigest()))
         except xr.Refuse as r:
             verdict = 'refused: ' + re.sub(r' \([^)]*\)', '', str(r))   # the reason without instruction text
+            loops = xr.plan_loops(img, s, e, inbound_refs=fn_refs, allow_tpidr=True, min_sites=a.min_loop_sites)
+            if loops:
+                lsites = sum(lp['sites'] for lp in loops)
+                lregs = ','.join(sorted({f'x{lp["R"]}' for lp in loops}))
+                verdict += f' | loops: {len(loops)} ({lsites} sites, {lregs})'
         print(f'{s:#x}\t{e:#x}\t{e - s}\t{wt:g}\t{n}\t{inloop}\t{free}\t{verdict}')
     if a.rows:
         for s, e, d in rows: print(f"    ({s:#x}, {e:#x}, '{d}', ''),")

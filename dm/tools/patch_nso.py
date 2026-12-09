@@ -31,6 +31,9 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 try: WORKERS = int(os.environ.get('DM_REWRITE_J') or os.cpu_count() or 1)
 except ValueError: sys.exit('[RED] DM_REWRITE_J must be a positive integer')
 if WORKERS < 1: sys.exit('[RED] DM_REWRITE_J must be a positive integer')
+try: X18_AUTO_MIN = int(os.environ.get('DM_X18_AUTO', '24'))
+except ValueError: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
+if X18_AUTO_MIN < 0: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
 
 src, outdir, NAME = sys.argv[1], sys.argv[2], sys.argv[3]
 # An NSO, or an NRO (a module the game loads at run time with nn::ro, Super Smash Bros. Ultimate's fighter code), rewritten as an NSO of the same layout would be. nso.py checks the file
@@ -224,6 +227,10 @@ TIMING_PAGE = KEY_PAGE_OFF + 0x4000 if LIQUID_SITES else 0   # where FS_STATE_OF
 if LIQUID_SITES and TIMING_PAGE >= 1 << 32:
     print(f'[RED] {NAME}: Liquid Engine render period is out of range; keeping the original wait')
     LIQUID_SITES = ()
+if NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT or LIQUID_SITES) and X18_AUTO_MIN > 0:
+    import x18_rename as _x18_pre
+    if _x18_pre.has_x18_auto_budget(IMG, TEXT_END, X18_AUTO_MIN):
+        SW_WANT = True
 if (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT or LIQUID_SITES) and NAME == 'main' and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x4000 + 0x1000:
     PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
@@ -1737,28 +1744,119 @@ import x18_rename
 X18_ROWS = PATCHES['X18_RENAME'].get(BUILD_ID, [])
 X18_PAGE = KEY_PAGE_OFF + 0x4000 if NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT) else 0   # where FS_STATE_OFF / SW_STATE_OFF will be (below)
 X18_RANGES = sorted((r[0], r[1]) for r in X18_ROWS)
-x18_ren = []   # [(row, plan, the function's words when the proof was made)]
+x18_ren = []        # [(row, plan, the function's words when the proof was made)]
+x18_auto_ren = []   # [(row, plan, the function's words when the proof was made)]
+x18_loop_ren = []   # [(loop_plan, the loop's words when the proof was made, fn_start)]
 def x18_refuse(row, why): print(f'[RED] {NAME}: x18 rename +{row[0]:#x}..+{row[1]:#x} ({row[3]}): refused: {why}; its x18 sites keep their blocks')
-def x18_inbound(lo, hi): return x18_rename.inbound(IMG, lo, hi, X18_RANGES)
-if X18_ROWS:
+
+# Fast build-ID-free auto-discovery pre-filter: find FDE functions with >= X18_AUTO_MIN loop x18 sites
+x18_auto_cands = []   # [(in_loop_count, fn_start, fn_end)]
+if NAME == 'main' and X18_AUTO_MIN > 0 and X18_PAGE:
+    _explicit_starts = {r[0] for r in X18_ROWS}
+    _fde_list = sorted((s, e) for s, e in function_ends.items() if e <= TEXT_END)
+    _fde_starts = [s for s, _ in _fde_list]
+    _fn_x18 = {}
+    for a_, (k_, _) in kinds.items():
+        if k_ == 'x18' and a_ not in done:
+            idx_ = bisect.bisect_right(_fde_starts, a_) - 1
+            if idx_ >= 0 and a_ < _fde_list[idx_][1]:
+                _fn_x18.setdefault(_fde_list[idx_], []).append(a_)
+    for (s_, e_), addrs_ in _fn_x18.items():
+        if s_ in _explicit_starts or len(addrs_) < X18_AUTO_MIN: continue
+        # Raw 32-bit backward direct branch scan (no Capstone needed for pre-filter)
+        mv_ = memoryview(bytes(IMG[s_:e_]))[:(e_ - s_) // 4 * 4].cast('I')
+        spans_ = []
+        for i_, w_ in enumerate(mv_):
+            top_ = w_ >> 24
+            if top_ & 0x7C == 0x14 and not (top_ & 0x80):
+                d_ = w_ & 0x3FFFFFF; d_ -= (d_ & 0x2000000) << 1
+            elif (top_ == 0x54 and not (w_ & 0x10)) or (top_ & 0x7E == 0x34):
+                d_ = (w_ >> 5) & 0x7FFFF; d_ -= (d_ & 0x40000) << 1
+            elif top_ & 0x7E == 0x36:
+                d_ = (w_ >> 5) & 0x3FFF; d_ -= (d_ & 0x2000) << 1
+            else:
+                continue
+            if d_ <= 0:
+                pc_ = s_ + 4 * i_; tgt_ = pc_ + 4 * d_
+                if s_ <= tgt_ <= pc_: spans_.append((tgt_, pc_))
+        if not spans_: continue
+        spans_.sort()
+        merged_ = []
+        for lo_, hi_ in spans_:
+            if merged_ and lo_ <= merged_[-1][1]: merged_[-1] = (merged_[-1][0], max(merged_[-1][1], hi_))
+            else: merged_.append((lo_, hi_))
+        m_lo_ = [lo_ for lo_, _ in merged_]
+        in_loop_ = 0
+        for a_ in addrs_:
+            mi_ = bisect.bisect_right(m_lo_, a_) - 1
+            if mi_ >= 0 and a_ <= merged_[mi_][1]: in_loop_ += 1
+        if in_loop_ >= X18_AUTO_MIN:
+            x18_auto_cands.append((in_loop_, s_, e_))
+    x18_auto_cands.sort(key=lambda c: (-c[0], c[1]))
+
+X18_ALL_RANGES = sorted(set(X18_RANGES) | {(s_, e_) for _, s_, e_ in x18_auto_cands})
+def x18_inbound(lo, hi): return x18_rename.inbound(IMG, lo, hi, X18_ALL_RANGES)
+if X18_ALL_RANGES:
     import loader_census, nso_match
     x18_refs = [x for found in in_parallel(x18_inbound, [(lo, min(lo + 0x100000, e)) for s, e in CODE_RANGES for lo in range(s, e, 0x100000)]) for x in found]
-    x18_refs += x18_rename.inbound(IMG, 0, 0, X18_RANGES, extra=list(loader_census.got_values(bytes(IMG)).items()))   # pointers the relocations make
+    _extra_refs = list(loader_census.got_values(bytes(IMG)).items()) + [(at_, t_) for at_, tgts_ in tabjumps.items() for t_ in tgts_]
+    x18_refs += x18_rename.inbound(IMG, 0, 0, X18_ALL_RANGES, extra=_extra_refs)   # pointers the relocations and jump tables make
+    x18_refs.sort(key=lambda p: p[1])
+    _x18_ref_tgts = [p[1] for p in x18_refs]
     x18_eh, x18_module_eh = x18_rename.unwind(IMG, nso_code.fde_table(IMG))
     x18_nothrow = x18_rename.Nothrow(IMG, function_ends.items(), x18_eh, nso_match.Image(IMG, TEXT_END)._plt_import)
+    _x18_fn_starts = frozenset(function_ends)
+    _x18_other_sorted = sorted(a_ for a_, (k_, _) in kinds.items() if k_ not in ('x18', 'tpidr_r', 'tpidrro_r'))
+    _x18_done_sorted = sorted(done)
+    def _slice_sorted(arr_, lo_, hi_):
+        return arr_[bisect.bisect_left(arr_, lo_):bisect.bisect_left(arr_, hi_)]
+    def _refs_strictly_inside(lo_, hi_):
+        i0_ = bisect.bisect_right(_x18_ref_tgts, lo_)
+        i1_ = bisect.bisect_left(_x18_ref_tgts, hi_)
+        return [p for p in x18_refs[i0_:i1_] if not (lo_ <= p[0] < hi_)]
+    def _ext_jumps_overlap(lo_, hi_):
+        return any(not (lo_ <= at_ < hi_) and b_ < hi_ and b_ + 4 * w_ > lo_ + 4 for at_, (b_, w_) in jumps.items())
+
 for row in X18_ROWS:
     s_, e_, digest_, what_ = row
     try:
         if not X18_PAGE: raise x18_rename.Refuse('no switch page (a main without a frame step state page or a switch page)')
         if function_ends.get(s_) != e_: raise x18_rename.Refuse(f'not the bounds of an unwind entry (the entry at +{s_:#x} ends at {function_ends.get(s_, 0):#x})')
         if digest_ != 'sha256:' + hashlib.sha256(ORIG_TEXT[s_:e_]).hexdigest(): raise x18_rename.Refuse(f'the function\'s bytes do not match the row (SHA-256 {hashlib.sha256(ORIG_TEXT[s_:e_]).hexdigest()})')
-        p_ = x18_rename.plan(IMG, s_, e_, md=md, inbound_refs=[x for x in x18_refs if s_ < x[1] < e_], fn_starts=frozenset(function_ends),
+        p_ = x18_rename.plan(IMG, s_, e_, md=md, inbound_refs=_refs_strictly_inside(s_, e_), fn_starts=_x18_fn_starts,
                              eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh),
-                             other_sites=[a for a, (k, _) in kinds.items() if s_ <= a < e_ and k not in ('x18', 'tpidr_r', 'tpidrro_r')],
+                             other_sites=_slice_sorted(_x18_other_sorted, s_, e_),
                              nothrow=x18_nothrow, allow_tpidr=True)
     except x18_rename.Refuse as r_:
         x18_refuse(row, r_); continue
     x18_ren.append((row, p_, bytes(IMG[s_:e_])))
+
+# Auto-discover whole functions first, then call-free loop regions in remaining functions
+_auto_loop_fns = []
+for in_loop_, s_, e_ in x18_auto_cands:
+    if s_ not in x18_eh or _ext_jumps_overlap(s_, e_): continue
+    fn_done_ = _slice_sorted(_x18_done_sorted, s_, e_)
+    fn_other_ = _slice_sorted(_x18_other_sorted, s_, e_)
+    fn_refs_ = _refs_strictly_inside(s_, e_)
+    accepted_whole_ = False
+    if not fn_done_:
+        try:
+            p_ = x18_rename.plan(IMG, s_, e_, md=md, inbound_refs=fn_refs_, fn_starts=_x18_fn_starts,
+                                 eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh),
+                                 other_sites=fn_other_, nothrow=x18_nothrow, allow_tpidr=True)
+            if p_['sites'] >= X18_AUTO_MIN:
+                x18_auto_ren.append(((s_, e_, '', f'auto whole-fn ({in_loop_} loop sites)'), p_, bytes(IMG[s_:e_])))
+                accepted_whole_ = True
+        except x18_rename.Refuse:
+            pass
+    if not accepted_whole_:
+        _auto_loop_fns.append((in_loop_, s_, e_, fn_refs_, sorted(set(fn_other_) | set(fn_done_))))
+
+for in_loop_, s_, e_, fn_refs_, fn_other_all_ in _auto_loop_fns:
+    loops_ = x18_rename.plan_loops(IMG, s_, e_, md=md, inbound_refs=fn_refs_, other_sites=fn_other_all_,
+                                   allow_tpidr=True, min_sites=X18_AUTO_MIN)
+    for lp_ in loops_:
+        x18_loop_ren.append((lp_, bytes(IMG[lp_['start']:lp_['end']]), s_))
 
 for a in sorted(kinds):
     if a in done: continue
@@ -2340,6 +2438,15 @@ if os.environ.get('DM_SPIN_LIST'):
 
 # ---- x18 rename: the entry branches (see above), now that every other rewrite is done ----
 x18_installed = []
+x18_loop_installed = []
+def _x18_room_ok(est_words_, site_addr_):
+    need_ = 4 * (est_words_ + 16)
+    if FAR and patch is patch_front:
+        return len(patch_front) + need_ <= FRONT - 0x10000
+    if not FAR or (TWO and patch is patch_back):
+        return (PATCH_BASE + len(patch) + need_) - site_addr_ < 0x7E00000
+    return True
+
 for row, p_, before_ in x18_ren:
     s_, e_ = row[0], row[1]
     changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] in ('x18', 'tpidr_r', 'tpidrro_r') and o not in done)]
@@ -2355,7 +2462,7 @@ for row, p_, before_ in x18_ren:
         words_, keys_, off_ = x18_rename.build(p_, base_, KEY_PAGE_OFF, KEY_INDEX['K18'], X18_PAGE, ktls_index=KEY_INDEX['KTLS'], ktlr_index=KEY_INDEX['KTLR'])
     except x18_rename.Refuse as r_:
         x18_refuse(row, r_); continue
-    if not x18_installed: fs_env(x18_rename.ENV, x18_rename.STATE_WORD, 1, 1, 1)
+    if not x18_installed and not x18_loop_installed: fs_env(x18_rename.ENV, x18_rename.STATE_WORD, 1, 1, 1)
     words_[off_] = first_
     at_ = len(patch)
     for k_ in keys_: fix.append((at_ + 4 * k_, 'K18'))
@@ -2363,6 +2470,61 @@ for row, p_, before_ in x18_ren:
     put_branch(s_, base_); stat('x18_rename'); x18_installed.append((s_, e_))
     print(f'{NAME}: x18 rename +{s_:#x}..+{e_:#x} ({row[3]}): accepted, x18 as x{p_["R"]}: {p_["sites"]} x18 sites, {p_["calls"]} calls, {p_["exits"]} exits '
           f'({p_["spills"]} calls and exits store x{p_["R"]} to the slot), {p_["br_in"]} indirect branches stay in the copy; {x18_rename.ENV}=0 runs the x18 blocks')
+
+_auto_whole_cnt = _auto_whole_sites = _auto_loop_cnt = _auto_loop_sites = 0
+_auto_patch_bytes = 0
+_auto_capped = False
+for row, p_, before_ in sorted(x18_auto_ren, key=lambda it: (-it[1]['sites'], it[0][0])):
+    s_, e_ = row[0], row[1]
+    changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] in ('x18', 'tpidr_r', 'tpidrro_r') and o not in done)]
+    spin_ = [g['T'] for g in spin_regions if any(s_ <= a < e_ for a in g['R'])]
+    page_ = FS_STATE_OFF or SW_STATE_OFF
+    if changed_ or spin_ or page_ != X18_PAGE: continue
+    use_area(s_); base_ = here()
+    first_ = x18_rename.relocate_entry(struct.unpack_from('<I', IMG, s_)[0], s_, base_ + 4 * (x18_rename.STUB_WORDS - 2))
+    if first_ is None: continue
+    try:
+        words_, keys_, off_ = x18_rename.build(p_, base_, KEY_PAGE_OFF, KEY_INDEX['K18'], X18_PAGE, ktls_index=KEY_INDEX['KTLS'], ktlr_index=KEY_INDEX['KTLR'])
+    except x18_rename.Refuse:
+        continue
+    if not _x18_room_ok(len(words_), s_):
+        _auto_capped = True; break
+    if not x18_installed and not x18_loop_installed: fs_env(x18_rename.ENV, x18_rename.STATE_WORD, 1, 1, 1)
+    words_[off_] = first_
+    at_ = len(patch)
+    for k_ in keys_: fix.append((at_ + 4 * k_, 'K18'))
+    for w in words_: emit(w)
+    put_branch(s_, base_); stat('x18_rename'); x18_installed.append((s_, e_))
+    _auto_whole_cnt += 1; _auto_whole_sites += p_['sites']; _auto_patch_bytes += 4 * len(words_)
+
+for lp_, before_, _fn_s in sorted(x18_loop_ren, key=lambda it: (-it[0]['sites'], it[0]['start'])):
+    s_, e_ = lp_['start'], lp_['end']
+    changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] in ('x18', 'tpidr_r', 'tpidrro_r') and o not in done)]
+    spin_ = [g['T'] for g in spin_regions if any(s_ <= a < e_ for a in g['R'])]
+    page_ = FS_STATE_OFF or SW_STATE_OFF
+    if changed_ or spin_ or page_ != X18_PAGE: continue
+    use_area(s_); base_ = here()
+    first_ = x18_rename.relocate_entry(struct.unpack_from('<I', IMG, s_)[0], s_, base_ + 4 * (x18_rename.LOOP_STUB_WORDS - 2))
+    if first_ is None: continue
+    try:
+        words_, keys_, off_ = x18_rename.build_loop(lp_, base_, KEY_PAGE_OFF, KEY_INDEX['K18'], X18_PAGE, ktls_index=KEY_INDEX['KTLS'], ktlr_index=KEY_INDEX['KTLR'])
+    except x18_rename.Refuse:
+        continue
+    if not _x18_room_ok(len(words_), s_):
+        _auto_capped = True; break
+    if not x18_installed and not x18_loop_installed: fs_env(x18_rename.ENV, x18_rename.STATE_WORD, 1, 1, 1)
+    words_[off_] = first_
+    at_ = len(patch)
+    for k_ in keys_: fix.append((at_ + 4 * k_, 'K18'))
+    for w in words_: emit(w)
+    put_branch(s_, base_); stat('x18_loop'); x18_loop_installed.append((s_, e_))
+    _auto_loop_cnt += 1; _auto_loop_sites += lp_['sites']; _auto_patch_bytes += 4 * len(words_)
+
+if _auto_whole_cnt or _auto_loop_cnt:
+    print(f'{NAME}: x18 auto-rename (DM_X18_AUTO={X18_AUTO_MIN}): {_auto_whole_cnt} whole functions ({_auto_whole_sites} sites), '
+          f'{_auto_loop_cnt} loop regions ({_auto_loop_sites} sites), {_auto_patch_bytes:#x} patch bytes'
+          + (' [stopped at patch-area headroom]' if _auto_capped else '')
+          + f'; {x18_rename.ENV}=0 runs the x18 blocks')
 
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
@@ -2448,6 +2610,7 @@ def changed_runs():
                          and not (w in ORDERED and struct.unpack_from('<I', IMG, w)[0] == struct.unpack_from('<I', ORIG_TEXT, w)[0] | 0x8000))   # ordering alone
     for wseg in windows: words.update(range(wseg[0].address, wseg[-1].address + 4, 4))
     for s_, e_ in x18_installed: words.update(range(s_, e_, 4))   # its copy runs instead (x18 rename)
+    for s_, e_ in x18_loop_installed: words.update(range(s_, e_, 4))   # loop-region copy runs instead (x18 rename)
     for g in spin_regions:
         for a in g['R']:
             n = g['nodes'][a]; pre = n.get('pre', 0)
