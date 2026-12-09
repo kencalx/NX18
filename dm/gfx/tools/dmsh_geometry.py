@@ -52,8 +52,9 @@ def reader(src):
     builtin = 'gl_BuiltIn_5253'
     if builtin not in src:
         return src
+    word = r'(?:\w+|\(\*spvDescriptorSet0\.vb_input\)\._m0\[\w+(?:\s*\+\s*\d+u?)?\])'
     store = re.compile(r'\bspvArrayCopyFromStackToStack\(\s*' + builtin
-                       + r'\s*,\s*as_type<int>\((\w+)\)\.elements\s*\);')
+                       + r'\s*,\s*as_type<int>\((' + word + r')\)\.elements\s*\);')
     lowered, n = store.subn(r'dm_gs_viewport_mask = as_type<uint>(\1);', src)
     if not n or builtin in lowered or 'dm_gs_viewport_mask' in src:
         raise ValueError('geometry reader: unsupported viewport-mask expression')
@@ -224,6 +225,38 @@ _DEF = re.compile(r'^\s*(?:int|uint|float|bool) (_\d+) = (.+);$')
 _PURE = re.compile(r'atomic|Subgroup|simd_|\+\+|--|[^=!<>]=[^=]')
 
 
+def _atom(s):
+    """True when s is an identifier or one balanced (...) group, so `s * 144` cannot swallow an outer `+`."""
+    if re.fullmatch(r'\w+', s):
+        return True
+    if not (s.startswith('(') and s.endswith(')')):
+        return False
+    d = 0
+    for i, ch in enumerate(s):
+        d += (ch == '(') - (ch == ')')
+        if not d and i < len(s) - 1:
+            return False
+    return not d
+
+
+def _capture_spans(text, start):
+    """Balanced index spans (at, end, expr) of every vertex_output._m0[...] read in text from start."""
+    prefix = '(*spvDescriptorSet0.vertex_output)._m0['
+    spans = []
+    pos = start
+    while (s := text.find(prefix, pos)) >= 0:
+        at = e = s + len(prefix)
+        depth = 1
+        while depth and e < len(text):
+            depth += (text[e] == '[') - (text[e] == ']')
+            e += 1
+        if depth:
+            raise ValueError('lean geometry: unknown capture read')
+        spans.append((at, e - 1, text[at:e - 1]))
+        pos = e
+    return spans
+
+
 def lean(src, out_stride):
     """A passthrough kernel without its copy of the vertex: only the viewport mask is
     written, one word per output vertex, and only the capture words it still reads are
@@ -234,8 +267,11 @@ def lean(src, out_stride):
     literal offsets; anything else raises ValueError and the full kernel is kept.
     """
     lines = src.split('\n')
+    body = next((i for i, ln in enumerate(lines) if re.match(r'^kernel void main0\(', ln)), None)
+    if body is None: raise ValueError('lean geometry: no kernel entry')
     defs = {}
     for i, ln in enumerate(lines):
+        if i <= body: continue
         m = _DEF.match(ln)
         if m: defs.setdefault(m[1], (i, m[2]))
     def base(var, stride):   # var = _X * stride -> _X
@@ -247,31 +283,38 @@ def lean(src, out_stride):
         if m and base(m[1], stride): return m[1], int(m[2])
         if base(var, stride): return var, 0
         return None, None
-    store = re.compile(r'^\s*\(\*spvDescriptorSet0\.geometry_vb_output\)\._m0\[(_\d+)\] = (_\d+);$')
+    store = re.compile(r'^(\s*)\(\*spvDescriptorSet0\.geometry_vb_output\)\._m0\[(_\d+(?: \+ \d+)?)\] = (_\d+(?:\[\d+\])?);$')
     kept = 0
     for i, ln in enumerate(lines):
-        if 'geometry_vb_output' not in ln or ln.strip().startswith('device '): continue
+        if i <= body or 'geometry_vb_output' not in ln or ln.strip().startswith('device '): continue
         m = store.match(ln)
         if not m: raise ValueError('lean geometry: unknown output store')
-        b, k = offset(m[1], out_stride)
-        if b is None: raise ValueError('lean geometry: unknown output store')
-        if k != MASK_WORD: lines[i] = ''; continue
-        j, _ = defs[m[1]]
-        lines[j] = re.sub(r'= .+;$', f'= {base(b, out_stride)};', lines[j]); kept += 1
+        if re.fullmatch(r'_\d+', m[2]):
+            b, k = offset(m[2], out_stride)
+            if b is None or k is None: raise ValueError('lean geometry: unknown output store')
+            if k != MASK_WORD: lines[i] = ''; continue
+            j, _ = defs[m[2]]
+            lines[j] = re.sub(r'= .+;$', f'= {base(b, out_stride)};', lines[j]); kept += 1
+        else:
+            b, k_s = m[2].split(' + ')
+            k = int(k_s)
+            rb = base(b, out_stride)
+            if rb is None: raise ValueError('lean geometry: unknown output store')
+            if k != MASK_WORD: lines[i] = ''; continue
+            lines[i] = f'{m[1]}(*spvDescriptorSet0.geometry_vb_output)._m0[{rb}] = {m[3]};'; kept += 1
     if not kept: raise ValueError('lean geometry: no viewport mask store')
     # Remove what only fed the removed stores: unused pure definitions, and local array
     # elements written at a literal index and never read.
     decl = re.compile(r'^\s*spvUnsafeArray<\w+, \d+> (_\d+);$')
-    arrays = {m[1] for m in map(decl.match, lines) if m}
+    arrays = {m[1] for m in map(decl.match, lines[body + 1:]) if m}
+    rest = '\n'.join(l for l in lines[body + 1:] if not decl.match(l))
     for a in list(arrays):
-        if re.search(r'\b' + a + r'\b(?!\[\d+\])', '\n'.join(l for l in lines if not decl.match(l))):
+        if re.search(r'\b' + a + r'\b(?!\[\d+\])', rest):
             arrays.discard(a)   # used whole or at a computed index: keep every element
     token = re.compile(r'_\d+(?:\[\d+\])?')
     target: list[str | None] = [None] * len(lines)   # what a removable line defines, else None
     rvalues = [()] * len(lines)
     uses, writers = {}, {}
-    body = next((i for i, ln in enumerate(lines) if re.match(r'^kernel void main0\(', ln)), None)
-    if body is None: raise ValueError('lean geometry: no kernel entry')
     for i, ln in enumerate(lines):
         if i <= body: continue   # type names (struct _22) are not uses of a variable _22
         m = _DEF.match(ln)
@@ -292,22 +335,54 @@ def lean(src, out_stride):
             if not uses[t]: work += writers.get(t, [])
     # The remaining capture reads: literal words of the 144-word record, renumbered.
     text = '\n'.join(lines)
-    if text.count('vertex_output') != len(re.findall(r'= \(\*spvDescriptorSet0\.vertex_output\)\._m0\[_\d+\];', text)) + 1:
+    main_at = text.find('\nkernel void main0(')
+    main_at = main_at + 1 if main_at >= 0 else 0
+    spans = _capture_spans(text, main_at)
+    if text.count('vertex_output') != len(spans) + 1:
         raise ValueError('lean geometry: unknown capture read')
-    found = []
-    for n in re.findall(r'= \(\*spvDescriptorSet0\.vertex_output\)\._m0\[(_\d+)\];', text):
-        b, k = offset(n, WORDS)
-        if b is None: raise ValueError('lean geometry: computed capture read')
-        found.append((n, b, k))
-    reads = sorted({k for _, _, k in found})
+    found_vars: list[tuple[str, str, int]] = []
+    found_base_inline: list[tuple[str, int]] = []
+    inline_words: list[int] = []
+    re_plus = re.compile(r'\((.+?) \* ' + str(WORDS) + r'\) \+ (\d+)')
+    re_zero = re.compile(r'(.+?) \* ' + str(WORDS))
+    for _, _, idx in spans:
+        if re.fullmatch(r'_\d+', idx):
+            b, k = offset(idx, WORDS)
+            if b is None or k is None: raise ValueError('lean geometry: computed capture read')
+            found_vars.append((idx, b, k))
+        elif (mb := re.fullmatch(r'(_\d+) \+ (\d+)', idx)) and base(mb[1], WORDS) and int(mb[2]) < WORDS:
+            found_base_inline.append((mb[1], int(mb[2])))
+        elif (mp := re_plus.fullmatch(idx)) and _atom(mp[1]) and int(mp[2]) < WORDS:
+            inline_words.append(int(mp[2]))
+        elif (mz := re_zero.fullmatch(idx)) and _atom(mz[1]):
+            inline_words.append(0)
+        else:
+            raise ValueError('lean geometry: computed capture read')
+    reads = sorted({k for _, _, k in found_vars} | {k for _, k in found_base_inline} | set(inline_words))
     slot = {k: i for i, k in enumerate(reads)}
-    bases = {b for _, b, _ in found}
+    stride = max(len(reads), 1)
+    bases = {b for _, b, _ in found_vars} | {b for b, _ in found_base_inline}
     for b in bases:   # each record base must serve only these reads
-        if len(re.findall(r'\b' + b + r'\b', text)) - 1 > sum(1 for n, bb, _ in found if bb == b):
+        uses_b = sum(1 for _, bb, _ in found_vars if bb == b) + sum(1 for bb, _ in found_base_inline if bb == b)
+        if len(re.findall(r'\b' + b + r'\b', text)) - 1 > uses_b:
             raise ValueError('lean geometry: record base used elsewhere')
-    for n, b, k in found:
+    for n, b, k in found_vars:
         if n != b:
             j, _ = defs[n]; lines[j] = re.sub(r'\+ \d+;$', f'+ {slot[k]};', lines[j])
     for b in bases:
-        j, _ = defs[b]; lines[j] = re.sub(r'\* 144;$', f'* {max(len(reads), 1)};', lines[j])
-    return '\n'.join(l for l in lines if l != '' or True), reads
+        j, _ = defs[b]; lines[j] = re.sub(r'\* 144;$', f'* {stride};', lines[j])
+    text = '\n'.join(lines)
+    if found_base_inline or inline_words:
+        main_at = text.find('\nkernel void main0(')
+        main_at = main_at + 1 if main_at >= 0 else 0
+        for at, end_idx, idx in reversed(_capture_spans(text, main_at)):
+            if (mb := re.fullmatch(r'(_\d+) \+ (\d+)', idx)) and mb[1] in bases:
+                repl = f'{mb[1]} + {slot[int(mb[2])]}'
+            elif (mp := re_plus.fullmatch(idx)) and _atom(mp[1]):
+                repl = f'({mp[1]} * {stride}) + {slot[int(mp[2])]}'
+            elif (mz := re_zero.fullmatch(idx)) and _atom(mz[1]):
+                repl = f'({mz[1]} * {stride}) + {slot[0]}' if slot[0] else f'{mz[1]} * {stride}'
+            else:
+                continue
+            text = text[:at] + repl + text[end_idx:]
+    return text, reads

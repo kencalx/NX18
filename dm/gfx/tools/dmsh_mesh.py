@@ -116,17 +116,17 @@ def compose(vs_src, gs_src, reads):
     # addressing its capture. Keep that ID draw-wide; only the capture address
     # is relative to this mesh group's records. Replacing GlobalId with the
     # local lane silently repeats guest IDs every PRIMS primitives.
-    body = re.sub(r'\(\*spvDescriptorSet0\.vertex_output\)\._m0\[(\w+)\]',
-                  r'dm_rec[uint(\1) - dm_capture_base]', body)
-    prefix = 'spvDescriptorSet0.trb_data['
-    while prefix in body:
-        s = body.index(prefix); at = e = s + len(prefix); depth = 1
-        while depth:
-            depth += (body[e] == '[') - (body[e] == ']'); e += 1
-        body = body[:s] + 'uint(' + body[at:e - 1] + ')' + body[e:]
-    body, n = re.subn(r'\(\*spvDescriptorSet0\.geometry_vb_output\)\._m0\[\w+\] = (\w+);', r'dm_mask = as_type<uint>(\1);', body)
+    for prefix, wrap in (('(*spvDescriptorSet0.vertex_output)._m0[', lambda e: f'dm_rec[uint({e}) - dm_capture_base]'),
+                         ('spvDescriptorSet0.trb_data[', lambda e: f'uint({e})')):
+        while prefix in body:
+            s = body.index(prefix); at = e = s + len(prefix); depth = 1
+            while depth and e < len(body):
+                depth += (body[e] == '[') - (body[e] == ']'); e += 1
+            if depth: raise ValueError('mesh: kernel output not understood')
+            body = body[:s] + wrap(body[at:e - 1]) + body[e:]
+    body, n = re.subn(r'\(\*spvDescriptorSet0\.geometry_vb_output\)\._m0\[\w+\] = (\w+(?:\[\d+\])?);', r'dm_mask = as_type<uint>(\1);', body)
     if not n: raise ValueError('mesh: no mask store')
-    body = re.sub(r'\n\s*\(\*spvDescriptorSet0\.geometry_ib_output\)\._m0\[\w+\] = [^;]+;', '', body)
+    body = re.sub(r'\n\s*\(\*spvDescriptorSet0\.geometry_ib_output\)\._m0\[[^;\n]+\] = [^;\n]+;', '', body)
     if re.search(r'vertex_output|geometry_vb_output|geometry_ib_output|trb_data\[', body): raise ValueError('mesh: kernel output not understood')
     gfn = gs_src[:k.start()] + '\nstatic inline void dm_gs(' + ', '.join(fparams + ['threadgroup float* dm_rec', 'uint dm_capture_base', 'thread uint& dm_mask']) + ')\n{\n' + body
     # The words the kernel reads, from the vertex's outputs (missing ones as the capture leaves them: 0, w and point size 1)

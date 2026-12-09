@@ -111,10 +111,33 @@ class GeometryReader(unittest.TestCase):
 
     def test_unknown_mask_expression_is_rejected(self):
         for expression in ('gl_BuiltIn_5253[0] = 1;',
-                           'spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits + 1.0).elements);'):
+                           'spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits + 1.0).elements);',
+                           'spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>((*spvDescriptorSet0.vb_input)._m0[_106 + vid]).elements);'):
             with self.subTest(expression=expression), self.assertRaisesRegex(ValueError, 'viewport-mask expression'):
                 dmsh_geometry.reader(mask_reader().replace(
                     'spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits).elements);', expression))
+
+    def test_ssa_vb_input_mask_reader(self):
+        src = (mask_reader()
+               .replace('struct main0_out', 'struct _15 { float _m0[1]; };\nstruct spvDescriptorSetBuffer0 { const device _15* vb_input [[id(0)]]; };\nstruct main0_out', 1)
+               .replace('constant uint& mask [[buffer(0)]]', 'constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]]')
+               .replace('    float bits = as_type<float>(mask);\n'
+                        '    spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits).elements);',
+                        '    int _106 = int(vid) * 134;\n'
+                        '    spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>((*spvDescriptorSet0.vb_input)._m0[_106 + 5]).elements);'))
+        lowered = dmsh_geometry.reader(src)
+        self.assertIn('dm_gs_viewport_mask = as_type<uint>((*spvDescriptorSet0.vb_input)._m0[_106 + 5]);', lowered)
+        self.assertNotIn('gl_BuiltIn_5253', lowered)
+        if shutil.which('xcrun'):
+            with tempfile.TemporaryDirectory(prefix='dmsh_geometry_ssa_reader_') as d:
+                path = Path(d) / 'reader.metal'
+                path.write_text(lowered)
+                for sdk in ('macosx', 'iphoneos'):
+                    with self.subTest(sdk=sdk):
+                        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal',
+                                            '-fmodules-cache-path=' + d + '/modules', '-fsyntax-only', str(path)],
+                                           capture_output=True, text=True)
+                        self.assertEqual(r.returncode, 0, r.stderr)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'requires Metal on macOS')
     def test_mask_controls_viewport_zero_visibility(self):
@@ -301,12 +324,60 @@ class LeanPassthrough(unittest.TestCase):
         self.assertNotIn('_m0[_24]', src)
         self.assertIn('atomic_fetch_add_explicit', src)   # storage writes stay even when unused
 
+    def test_lean_handles_ssa_inlined_stores_and_reads(self):
+        ssa_kernel = '''struct _22 { float _m0[1]; };
+struct _29 { uint _m0[1]; };
+struct spvDescriptorSetBuffer0
+{
+    device _22* vertex_output [[id(1)]];
+    device _22* geometry_vb_output [[id(2)]];
+    device _29* geometry_ib_output [[id(3)]];
+    device const uint* trb_data [[id(4)]];
+};
+static inline int _900(int _901)
+{
+    int _902 = _901 * 134;
+    return _902;
+}
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    spvUnsafeArray<float, 134> _41;
+    spvUnsafeArray<uint, 3> _42;
+    int _10 = int(gl_GlobalInvocationID.x);
+    _42[0] = as_type<uint>(as_type<float>(spvDescriptorSet0.trb_data[uint(_10 * 3)]));
+    float _16 = (*spvDescriptorSet0.vertex_output)._m0[(((as_type<int>(as_type<float>(gl_GlobalInvocationID.y)) * 1) + as_type<int>(as_type<float>(_42[0]))) * 144) + 36];
+    float _17 = (*spvDescriptorSet0.vertex_output)._m0[((as_type<int>(as_type<float>(gl_GlobalInvocationID.y)) * 1) + as_type<int>(as_type<float>(_42[0]))) * 144];
+    _41[0] = (*spvDescriptorSet0.vertex_output)._m0[((as_type<int>(as_type<float>(gl_GlobalInvocationID.y)) * 1) + as_type<int>(as_type<float>(_42[0]))) * 144];
+    _41[17] = (*spvDescriptorSet0.vertex_output)._m0[(((as_type<int>(as_type<float>(gl_GlobalInvocationID.y)) * 1) + as_type<int>(as_type<float>(_42[0]))) * 144) + 17];
+    _41[5] = as_type<float>((as_type<uint>(_16) ^ as_type<uint>(_17)) & 1u);
+    (*spvDescriptorSet0.geometry_ib_output)._m0[(_10 * 6) + 0] = uint(_10);
+    int _30 = _10 * 134;
+    (*spvDescriptorSet0.geometry_vb_output)._m0[_30] = _41[0];
+    (*spvDescriptorSet0.geometry_vb_output)._m0[_30 + 5] = _41[5];
+    (*spvDescriptorSet0.geometry_vb_output)._m0[_30 + 17] = _41[17];
+}
+'''
+        src, reads = dmsh_geometry.lean(ssa_kernel, 134)
+        self.assertEqual(reads, [0, 36])
+        self.assertIn('(*spvDescriptorSet0.geometry_vb_output)._m0[_10] = _41[5];', src)
+        self.assertEqual(src.count('geometry_vb_output)._m0['), 1)
+        self.assertIn('* 2) + 1]', src)
+        self.assertIn('* 2]', src)
+        self.assertNotIn('+ 17]', src)
+        self.assertIn('int _902 = _901 * 134;', src)
+        composed = dmsh_mesh.compose(MESH_VS, MESH_HEAD + '\n' + src, reads)
+        self.assertIn('dm_mask = as_type<uint>(_41[5]);', composed)
+        self.assertNotIn('spvDescriptorSet0.vertex_output', composed)
+        self.assertNotIn('spvDescriptorSet0.geometry_ib_output', composed)
+
     def test_lean_rejects_unknown_shapes(self):
         cases = [('(*spvDescriptorSet0.geometry_vb_output)._m0[_34] = _36;', '(*spvDescriptorSet0.geometry_vb_output)._m0[_10 + 5] = _36;', 'unknown output store'),
                  ('int _14 = _12 + 36;', 'int _14 = _12 + _10;', 'computed capture read'),
+                 ('(*spvDescriptorSet0.vertex_output)._m0[_14];', '(*spvDescriptorSet0.vertex_output)._m0[1 + (_10) * 144];', 'computed capture read'),
+                 ('(*spvDescriptorSet0.vertex_output)._m0[_14];', '(*spvDescriptorSet0.vertex_output)._m0[((_10) * 144) + _10];', 'computed capture read'),
                  ('int _34 = _30 + 5;', 'int _34 = _30 + 6;', 'no viewport mask store')]
         for old, new, message in cases:
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(message=message, new=new), self.assertRaisesRegex(ValueError, message):
                 dmsh_geometry.lean(LEAN_KERNEL.replace(old, new), 134)
 
     def test_capture_writes_each_word_once_through_its_slot(self):
@@ -475,6 +546,18 @@ class MeshPassthrough(unittest.TestCase):
             metadata = json.loads((work / 'pid.res.json').read_text())
             lean, reads = dmsh_geometry.lean(full, metadata['geometry_stride'])
             self.assertEqual(reads, [36])
+            import dmsh_entry
+            rspv = work / 'pid.reader.spv'; dmsh_geometry.flatten_sets(rspv)
+            rr = subprocess.run([str(root / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION,
+                                 '--msl-argument-buffers', '--msl-texture-buffer-native', str(rspv)], check=True, capture_output=True, text=True)
+            reader_src = dmsh_entry.vs_depth(dmsh_entry.vs_init(dmsh_geometry.reader(rr.stdout)))[1]
+            self.assertIn('dm_gs_viewport_mask = as_type<uint>(', reader_src)
+            self.assertNotIn('gl_BuiltIn_5253', reader_src)
+            reader_metal = work / 'pid.reader.metal'; reader_metal.write_text(reader_src)
+            for sdk in ('macosx', 'iphoneos'):
+                r_rdr = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + directory + '/modules',
+                                        str(reader_metal), '-o', str(work / f'reader.{sdk}.air')], capture_output=True, text=True)
+                self.assertEqual(r_rdr.returncode, 0, r_rdr.stderr[-3000:])
             vertex = MESH_VS.replace('out.m_1 = in.m_0;', 'out.m_1 = float4(as_type<float>(uint(in.m_0.z)), 0, 0, 0);')
             vertex = vertex.replace('out.gl_Position = in.m_0', 'out.gl_Position = float4(in.m_0.xy, 0, 1)')
             source = dmsh_mesh.compose(vertex, lean, reads) + '\nfragment float4 mesh_pixel() { return float4(1, 0, 0, 1); }\n'
