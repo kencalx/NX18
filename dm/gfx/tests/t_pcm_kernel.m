@@ -41,7 +41,7 @@ int main(void) { @autoreleasepool {
     NSString *dir = @(tmp);
     static const char VK[] = "00000000000000a1", FC[] = "00000000000000c1", FP[] = "00000000000000d1", FN[] = "00000000000000e1";
     if (!build(dir, "00000000000000a1_00000000000000c1", k_const) || !build(dir, "00000000000000a1_00000000000000d1", k_plain)) { fprintf(stderr, "the kernels did not compile\n"); return 2; }
-    setenv("DM_NVN_PCM_DIR", tmp, 1); unsetenv("DM_NVN_PCM_SKIP");
+    setenv("DM_NVN_PCM_DIR", tmp, 1); setenv("DM_NVN_PCM", "1", 1); unsetenv("DM_NVN_PCM_SKIP");
     mtl_init();
     CHECK(!pcm_kernel(VK, FC, 0), "the first ask gives no pipeline: it is built in the background");
     id<MTLComputePipelineState> pc = kernel_of(VK, FC), pp = kernel_of(VK, FP);
@@ -62,7 +62,28 @@ int main(void) { @autoreleasepool {
             "fn_spec notes a specialized Metal 4 descriptor with the values, on a function object of its own");
       CHECK([f.name isEqualToString:@"dm_pc"] && f.functionConstantsDictionary.count == 2, "which still answers as the library's unspecialized function (its reflection)"); }
     uint64_t nolib = g_pcm_nolib;
-    CHECK(!kernel_of(VK, FN) && g_pcm_nolib == nolib + 1, "a pair without a library gets no pipeline and is counted");
+    pcm_prewarm(VK, FN);
+    CHECK(g_pcm_nolib == nolib + 1, "pcm_prewarm counts a missing library without recording");
+    { os_unfair_lock_lock(&g_pcm_lk); int rec0 = [g_pcm_recorded containsObject:[NSString stringWithFormat:@"%s_%s", VK, FN]]; os_unfair_lock_unlock(&g_pcm_lk);
+      CHECK(!rec0, "pcm_prewarm does not suppress first runtime missing-pair recording"); }
+    { NvProg *pm = [NvProg new]; pm->sh[0] = [NvShader new]; pm->sh[1] = [NvShader new];
+      memcpy(pm->sh[0]->key, VK, 17); memcpy(pm->sh[1]->key, FN, 17);
+      CHECK(!pcm_pso(pm) && pm->pcm_st == -1, "first runtime pcm_pso misses, records and caches negative state on NvProg");
+      os_unfair_lock_lock(&g_pcm_lk); int rec1 = [g_pcm_recorded containsObject:[NSString stringWithFormat:@"%s_%s", VK, FN]]; os_unfair_lock_unlock(&g_pcm_lk);
+      CHECK(rec1, "prewarmed missing pair is recorded on its first runtime draw");
+      CHECK(!pcm_pso(pm) && g_pcm_nolib == nolib + 1, "subsequent pcm_pso hits NvProg negative memo without recounting");
+      NvProg *pok = [NvProg new]; pok->sh[0] = [NvShader new]; pok->sh[1] = [NvShader new];
+      memcpy(pok->sh[0]->key, VK, 17); memcpy(pok->sh[1]->key, FC, 17);
+      CHECK(pcm_pso(pok) == pc && pok->pcm_st == 1 && pok->pcm_ps == pc, "pcm_pso caches ready pipeline on NvProg");
+      CHECK(pcm_pso(pok) == pc, "subsequent pcm_pso returns cached pipeline from NvProg"); }
+    { MTLTextureDescriptor *dm = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:1920 height:1080 mipmapped:YES];
+      dm.mipmapLevelCount = 6;
+      CHECK((pcm_usage_ex(dm, 0, 0) & MTLTextureUsageShaderWrite) != 0, "1920x1080 multi-mip pyramid gets ShaderWrite (level 1 <= pcm_maxpx)");
+      MTLTextureDescriptor *ds = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:1920 height:1080 mipmapped:NO];
+      CHECK(pcm_usage_ex(ds, 0, 0) == 0, "1920x1080 single-level RT stays without ShaderWrite (keeps compression)");
+      MTLTextureDescriptor *db = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:4096 height:4096 mipmapped:YES];
+      db.mipmapLevelCount = 8;
+      CHECK(pcm_usage_ex(db, 0, 0) == 0, "4096x4096 multi-mip pyramid stays without ShaderWrite (level 1 > pcm_maxpx)"); }
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("t_pcm_kernel: %d checks, %d failed\n", checks, failed);
     return failed != 0;

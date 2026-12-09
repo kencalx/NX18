@@ -5286,6 +5286,20 @@ struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's chang
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_nvp_any;   // non-zero while g_nvp > 0: lets nvn_host_readable / nvn_sparse_alias skip g_vp_mu on games without sparse virtual pools
+static _Atomic uintptr_t g_vp_lo, g_vp_hi;   // bounding VA span of all live vpools (valid when g_nvp_any != 0)
+static void vp_bounds_sync(void) {   // caller holds g_vp_mu
+    if (!g_nvp) { atomic_store_explicit(&g_nvp_any, 0, memory_order_release); atomic_store_explicit(&g_vp_lo, 0, memory_order_relaxed); atomic_store_explicit(&g_vp_hi, 0, memory_order_relaxed); return; }
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (int k = 0; k < g_nvp; k++) {
+        uintptr_t a = (uintptr_t)g_vp[k]->base, b = a + (uintptr_t)g_vp[k]->len;
+        if (a < lo) lo = a;
+        if (b > hi) hi = b;
+    }
+    atomic_store_explicit(&g_vp_lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_hi, hi, memory_order_relaxed);
+    atomic_store_explicit(&g_nvp_any, 1, memory_order_release);
+}
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
 static uint64_t g_vp_ids;   // the last vpool id handed out, under g_vp_mu
 static struct vpool *vpool_of(const pool_t *o) { return o->vp; }
@@ -5306,6 +5320,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
     g_vp[g_nvp++] = v; o->vp = v; v->id = ++g_vp_ids;
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
+    vp_bounds_sync();
     pthread_mutex_unlock(&g_vp_mu);
     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
     return a;
@@ -5317,6 +5332,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     munmap(v->base, v->len);
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
     for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; break; }
+    vp_bounds_sync();
     free(v->pt); free(v->log); free(v->run); free(v); o->vp = NULL;
 }
 static void vunmap_run(int all); static int g_nvun;   // the deferred unmaps (below)
@@ -5939,6 +5955,9 @@ NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVN
 }
 // Whether the host can read n bytes at a guest address: outside a sparse virtual pool always; inside one only where pages are mapped (nvn_mtl.m reads multi-draw counts there)
 int nvn_host_readable(uint64_t a, uint64_t n) {
+    if (!atomic_load_explicit(&g_nvp_any, memory_order_acquire)) return 1;
+    uintptr_t vlo = atomic_load_explicit(&g_vp_lo, memory_order_relaxed), vhi = atomic_load_explicit(&g_vp_hi, memory_order_relaxed);
+    if (n && a + n >= a && (a + n <= vlo || a >= vhi)) return 1;
     int ok = 1; pthread_mutex_lock(&g_vp_mu);
     for (int k = 0; k < g_nvp; k++) { struct vpool *v = g_vp[k]; if (a < (uint64_t)(uintptr_t)v->base || a >= (uint64_t)(uintptr_t)v->base + v->len) continue;
         uint64_t o = a - (uint64_t)(uintptr_t)v->base; ok = 0;
@@ -5949,7 +5968,9 @@ int nvn_host_readable(uint64_t a, uint64_t n) {
 // Sparse virtual addresses alias physical pools, so guest ranges alone cannot
 // prove copy independence.
 int nvn_sparse_alias(uint64_t lo, uint64_t hi) {
-    if (hi <= lo) return 0;
+    if (hi <= lo || !atomic_load_explicit(&g_nvp_any, memory_order_acquire)) return 0;
+    uintptr_t vlo = atomic_load_explicit(&g_vp_lo, memory_order_relaxed), vhi = atomic_load_explicit(&g_vp_hi, memory_order_relaxed);
+    if (hi <= vlo || lo >= vhi) return 0;
     int r = 0; pthread_mutex_lock(&g_vp_mu);
     for (int k = 0; k < g_nvp && !r; k++) { const struct vpool *v = g_vp[k];
         uint64_t base = (uint64_t)(uintptr_t)v->base;

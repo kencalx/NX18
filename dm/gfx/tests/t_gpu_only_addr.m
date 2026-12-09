@@ -16,7 +16,7 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
-static int pool_resident(uint64_t a) { pthread_mutex_lock(&g_mu); int i = pool_find(a, 1), r = i >= 0 && g_pools[i].res; pthread_mutex_unlock(&g_mu); return r; }
+static int pool_resident(uint64_t a) { pthread_mutex_lock(&g_mu); int i = pool_find(a, 1), r = i >= 0 && (g_pools[i].res || g_pools[i].gbuf_res); pthread_mutex_unlock(&g_mu); return r; }
 static int in_table(uint64_t b) {
     id<MTLBuffer> t = gmem_map_at(1); const uint8_t *e = (const uint8_t *)t.contents;   // the current table: NX 18 keeps the one built earlier in a submission (DM_NVN_GMEM_KEEP), and this test opens none
     for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) { uint64_t r[2]; memcpy(r, e + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof r); if (r[0] <= b && b < r[1]) return 1; }
@@ -43,7 +43,7 @@ int main(void) { @autoreleasepool {
         CHECK("neither the mapping nor a block-linear target's address puts the physical pool in the raw pool table", !in_table((uint64_t)(uintptr_t)m + 65536));
         CHECK("so nothing makes it resident", !pool_resident((uint64_t)(uintptr_t)m));
         tex_addr(&virt, 131072, NVN_TEXTURE_FLAGS_LINEAR);
-        CHECK("a linear texture's address does: its bytes are its content", in_table((uint64_t)(uintptr_t)m + 65536) && pool_resident((uint64_t)(uintptr_t)m));
+        CHECK("a linear texture's address does: its bytes are its content", in_table((uint64_t)(uintptr_t)m + 131072) && pool_resident((uint64_t)(uintptr_t)m));
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     }
     {   // a buffer texture in a GPU-only virtual pool reads guest buffer bytes, so its address admits the pool
@@ -110,6 +110,48 @@ int main(void) { @autoreleasepool {
         CHECK("U0 census reports addr/cpu_noacc/size breakdown", strstr(cls, "addr ") != NULL && strstr(cls, "cpu_noacc ") != NULL);
         h_nvnBufferFinalize(&buf);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&big);
+        munmap(m, sz);
+    }
+    {   // DM_NVN_GMEM_SPAN: mixed 8 MB (< BIG_MIN) asset pool with BufferGetAddress only on [0, 256 KB) wires a sub-range buffer instead of 8 MB, expands on new BufferGetAddress, and promotes to full buffer on direct mtl_addr
+        const size_t sz = 8u << 20;
+        uint8_t *m = pages(sz); pool_t mix; pool_init_sz(&mix, m, sz, CPU_POOL);
+        uint64_t base = (uint64_t)(uintptr_t)m;
+        CHECK("mtl_addr_known finds non-resident pool and caches in kn_memo", mtl_addr_known(base + 4096, 64) && mtl_addr_known(base + 8192, 64));
+        buf_builder_t bb1 = {.pool = &mix, .off = 0, .size = 256u << 10}; NVNbuffer b1;
+        CHECK("first buffer initializes in 8 MB mixed pool", h_nvnBufferInitialize(&b1, (const NVNbufferBuilder *)&bb1));
+        CHECK("BufferGetAddress enters [0, 256 KB) in raw table (trimmed when DM_NVN_GMEM_SPAN=1)", h_nvnBufferGetAddress(&b1) == (NVNbufferAddress)base && in_table(base + 4096) && (gmem_span_on() ? !in_table(base + (4u << 20)) : in_table(base + (4u << 20))));
+        pthread_mutex_lock(&g_mu);
+        int pi = pool_find(base, 1);
+        int span_ok = pi >= 0 && !g_pools[pi].res && g_pools[pi].gbuf_res && g_pools[pi].gbuf && g_pools[pi].gbuf.length <= (256u << 10) + (uint64_t)getpagesize();
+        pthread_mutex_unlock(&g_mu);
+        if (gmem_span_on()) {
+            CHECK("U0 sub-range pool wires trimmed gbuf instead of whole 8 MB", span_ok);
+            char cls[1200]; pool_res_classes(cls, sizeof cls);
+            CHECK("U0 census reports span-trimmed count and saved MB", strstr(cls, "span-trimmed ") != NULL);
+        }
+        buf_builder_t bb2 = {.pool = &mix, .off = 256u << 10, .size = 768u << 10}; NVNbuffer b2;
+        CHECK("second buffer initializes at [256 KB, 1 MB)", h_nvnBufferInitialize(&b2, (const NVNbufferBuilder *)&bb2));
+        CHECK("expanding BufferGetAddress reaches [256 KB, 1 MB) in raw table", h_nvnBufferGetAddress(&b2) == (NVNbufferAddress)(base + (256u << 10)) && in_table(base + (512u << 10)) && (gmem_span_on() ? !in_table(base + (4u << 20)) : in_table(base + (4u << 20))));
+        if (gmem_span_on()) {
+            pthread_mutex_lock(&g_mu);
+            int pi2 = pool_find(base, 1);
+            int exp_ok = pi2 >= 0 && !g_pools[pi2].res && g_pools[pi2].gbuf_res && g_pools[pi2].gbuf && g_pools[pi2].gbuf.length <= (1u << 20) + (uint64_t)getpagesize();
+            pthread_mutex_unlock(&g_mu);
+            CHECK("expanded U0 sub-range stays trimmed well below 8 MB", exp_ok);
+        }
+        void *mb = NULL; uint64_t mo = 0;
+        CHECK("direct mtl_addr promotes pool to full buffer", mtl_addr(base + (4u << 20), 64, &mb, &mo) && mb && ((__bridge id<MTLBuffer>)mb).length == sz);
+        CHECK("mtl_addr_known hits lock-free pc_get after promotion", mtl_addr_known(base + (4u << 20), 64));
+        pthread_mutex_lock(&g_mu);
+        int pi3 = pool_find(base, 1);
+        int prom_ok = pi3 >= 0 && g_pools[pi3].res && !g_pools[pi3].gbuf_res && !g_pools[pi3].gbuf;
+        pthread_mutex_unlock(&g_mu);
+        CHECK("promoted pool retired gbuf and set full res", prom_ok);
+        CHECK("raw table now covers full promoted pool", in_table(base + (4u << 20)));
+        h_nvnBufferFinalize(&b1); h_nvnBufferFinalize(&b2);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&mix);
+        mtl_pool_del(m);
+        CHECK("mtl_addr_known returns 0 after pool deletion", !mtl_addr_known(base + 4096, 64));
         munmap(m, sz);
     }
     printf("t_gpu_only_addr: %d checks, %d failed\n", checks, failed);

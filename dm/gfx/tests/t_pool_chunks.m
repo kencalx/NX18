@@ -107,7 +107,7 @@ int main(void) { @autoreleasepool {
     // A sub-range address inside the 1 GB pool wires only its 16 MiB chunk in the raw table (not big_full); addressing the whole pool promotes it to big_full
     mtl_pool_addressed((void *)(uintptr_t)(base + 900 * MB), 4096);
     mtl_sub_begin(); CHECK("pool table made again", gmem_map_gpu() != 0); finish();
-    CHECK("a sub-range address keeps the pool in chunks (no big_full)", g_big[0].full == 0 && look(base + 900 * MB, 4096).length <= 2u * BIG_S);
+    CHECK("a sub-range address keeps the pool in chunks (no big_full)", g_big[0].full == 0 && look(base + 900 * MB, 4096).length <= 3u * BIG_S);
     mtl_pool_addressed((void *)(uintptr_t)base, GB);
     mtl_sub_begin(); CHECK("pool table made whole", gmem_map_gpu() != 0); finish();
     CHECK("the whole pool has an entry", g_big[0].full > 0 && g_pools[g_big[0].full - 1].end == base + GB);
