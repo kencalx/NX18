@@ -258,10 +258,10 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         const mount_t *m = &g_mnt[i];
         const char *backing = m->commit[0] ? m->commit : m->dir;
         if (mnt_named(m, name)) {
-            // A second save caller does not own the first caller's mount.
-            // Returning success would let either caller unmount the active transaction.
-            Result r = RES_MOUNT_NAME_EXISTS;
-            if (!txn) r = !strcmp(backing, dir) && m->ro == ro && m->immutable == (ro && !txn && !live_ro) ? RES_OK : RES_PATH_EXISTS;
+            // Host mounts (other than add-on content) are permanent: Unmount is a no-op, so games that
+            // mount, unmount, and remount the same save backing (e.g. Persona 5 Royal savedata0:) reuse it.
+            // Refuse only when a different backing directory tries to claim an active mount name.
+            Result r = !strcmp(backing, dir) ? RES_OK : RES_MOUNT_NAME_EXISTS;
             pthread_mutex_unlock(&g_lock); return r;
         }
     }

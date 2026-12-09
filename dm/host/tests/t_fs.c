@@ -429,6 +429,15 @@ int main(void) {
         g_sdk_cache_mounted = 1; g_sdk_no_is_mounted = 1; h_fs_Unmount("cache");
         CHECK(g_sdk_unmounts == 1 && g_sdk_cache_mounted, "an SDK without an IsMounted symbol: no blind Unmount");
         t_guest_sym = NULL;
+        // Because Unmount leaves host save mounts in g_mnt[], a game that mounts, unmounts, and remounts
+        // the same save name (e.g. Persona 5 Royal's savedata0:) must get RES_OK, while a different backing dir is refused.
+        CHECK(h_fs_MountSave("save", NULL) == RES_OK && read_fs("save:/a", got, sizeof got) && !strcmp(got, "ok3"),
+              "remounting the same save name after Unmount succeeds and keeps reading the save");
+        CHECK(h_fs_MountSaveRO("save", DM_GAME_PROGRAM_ID, NULL) == RES_OK && read_fs("save:/a", got, sizeof got) && !strcmp(got, "ok3"),
+              "read-only remount of the same save name after Unmount succeeds");
+        char other_dir[1100]; snprintf(other_dir, sizeof other_dir, "%s/other_mount", root); mkdir(other_dir, 0755);
+        CHECK(mount_ex("save", other_dir, 0, 1) == RES_MOUNT_NAME_EXISTS,
+              "mounting a different backing directory under an active mount name returns RES_MOUNT_NAME_EXISTS");
     }
 
     printf("⑨ saves named by a host before backslash paths\n");
