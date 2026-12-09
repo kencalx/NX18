@@ -1056,11 +1056,15 @@ NVN(nvnProgramFinalize, void, NVNprogram *p) {
 // outlive the program it was made from, and the host cannot see when the last copy goes. The Metal side finds a program's translation by its serial too (prog_get)
 typedef struct { uint8_t key[6][8]; uint8_t ok; } prog_keys_t;
 static pthread_mutex_t g_pk_mu = PTHREAD_MUTEX_INITIALIZER; static CFMutableDictionaryRef g_pk;   // serial → record
-static prog_keys_t *pk_get(uint64_t serial) {
-    pthread_mutex_lock(&g_pk_mu);
+static prog_keys_t *pk_get_locked(uint64_t serial) {
     if (!g_pk) g_pk = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     prog_keys_t *k = (prog_keys_t *)CFDictionaryGetValue(g_pk, (const void *)(uintptr_t)serial);
     if (!k) { k = calloc(1, sizeof *k); CFDictionarySetValue(g_pk, (const void *)(uintptr_t)serial, k); }
+    return k;
+}
+static prog_keys_t *pk_get(uint64_t serial) {
+    pthread_mutex_lock(&g_pk_mu);
+    prog_keys_t *k = pk_get_locked(serial);
     pthread_mutex_unlock(&g_pk_mu);
     return k;
 }
@@ -1101,10 +1105,30 @@ static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
 int prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
     if (st >= p->nstage) return 0;
     if (!p->serial) return keys_hash(&p->sd[st], 0, key);   // not set by SetShaders (the game wrote the struct itself): no record to keep the key in
-    prog_keys_t *k = pk_get(p->serial);
-    if (!(k->ok >> st & 1)) { if (!keys_hash(&p->sd[st], 0, k->key[st])) return 0; k->ok |= (uint8_t)(1u << st); }
+    pthread_mutex_lock(&g_pk_mu);
+    prog_keys_t *k = pk_get_locked(p->serial);
+    if (!(k->ok >> st & 1)) {
+        uint8_t tmp[8];
+        pthread_mutex_unlock(&g_pk_mu);
+        if (!keys_hash(&p->sd[st], 0, tmp)) return 0;
+        pthread_mutex_lock(&g_pk_mu);
+        if (!(k->ok >> st & 1)) { memcpy(k->key[st], tmp, 8); k->ok |= (uint8_t)(1u << st); }
+    }
     memcpy(key, k->key[st], 8);
+    pthread_mutex_unlock(&g_pk_mu);
     return 1;
+}
+void prog_key_ensure(const prog_t *p) {
+    if (!p || !p->serial || !p->nstage) return;
+    uint8_t want = (uint8_t)((1u << (p->nstage < 6 ? p->nstage : 6)) - 1u);
+    pthread_mutex_lock(&g_pk_mu);
+    prog_keys_t *k = pk_get_locked(p->serial);
+    uint8_t ok = k->ok;
+    pthread_mutex_unlock(&g_pk_mu);
+    if (__builtin_expect((ok & want) == want, 1)) return;
+    uint8_t dummy[8];
+    for (unsigned st = 0; st < (unsigned)p->nstage && st < 6; st++)
+        if (!(ok >> st & 1)) (void)prog_key(p, st, dummy);
 }
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     if (!p || n < 0 || n > 6 || (n > 0 && !sd)) { LOG("[RED] ProgramSetShaders stage count %d (sd=%p)", n, (const void *)sd); return 0; }
@@ -1683,14 +1707,17 @@ static int ctl_handle_ok(NVNcommandHandle h) {
 // submitted yet, so it returns (on the console too: Unity does not submit between events, and a wait that held would stop the game) and the block's 16-byte fence-only recording
 // became the head of a 504-byte SET_RT. The records that fit run and the piece ends at the first that does not, where the GPU would run part of it (docs/reference/nvn-objects.md,
 // "A called recording recorded over before its caller is submitted")
-static int nvn_piece_record(const void *list, uint64_t v, const uint8_t *p, const uint8_t *pe, op_hdr *h) {
-    if (p >= pe) return 0;
-    memcpy(h, p, sizeof *h);
-    if (h->size >= 8 && !(h->size & 7) && h->size <= (size_t)(pe - p)) return 1;
+static __attribute__((noinline, cold)) void nvn_piece_record_bad(const void *list, uint64_t v, const uint8_t *p, const uint8_t *pe, const op_hdr *h) {
     static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
     if (k <= 8 || k % 1000 == 0)
         LOG("[RED] NVN command list %p: record {op %u, size %u} at %p, %zu bytes into its piece of %zu at %p, does not fit: the piece was recorded over after it was called; the rest of the piece is skipped (%llu so far)",
             list, h->op, h->size, (const void *)p, (size_t)(p - ctl_addr(v)), (size_t)(pe - ctl_addr(v)), (const void *)ctl_addr(v), (unsigned long long)k);
+}
+static inline __attribute__((always_inline)) int nvn_piece_record(const void *list, uint64_t v, const uint8_t *p, const uint8_t *pe, op_hdr *h) {
+    if (__builtin_expect(p >= pe, 0)) return 0;
+    memcpy(h, p, sizeof *h);
+    if (__builtin_expect(h->size >= 8 && !(h->size & 7) && h->size <= (size_t)(pe - p), 1)) return 1;
+    nvn_piece_record_bad(list, v, p, pe, h);
     return 0;
 }
 // CallCommands: the called recording's pieces join the caller's list (its records run in place at submit: what its command memory holds then, nvn_piece_record; its control
@@ -1848,13 +1875,22 @@ full:;
     size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw_idx, ind); memcpy(rec(c, OP_DRAW_IDX, n), &d, n);
 }
 // A compact record's canonical records, written to out (at least REC_EXPAND_MAX bytes); returns their bytes
-static uint8_t *xrec(uint8_t *out, size_t *n, uint32_t op, size_t payload) {
+static inline uint8_t *xrec(uint8_t *out, size_t *n, uint32_t op, size_t payload) {
     uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7); uint8_t *p = out + *n;
-    if (*n + sz > REC_EXPAND_MAX) die("NVN compact record: its expansion exceeds REC_EXPAND_MAX");
+    if (__builtin_expect(*n + sz > REC_EXPAND_MAX, 0)) die("NVN compact record: its expansion exceeds REC_EXPAND_MAX");
     op_hdr h = {op, sz}; memcpy(p, &h, 8); memset(p + 8, 0, sz - 8); *n += sz; return p + 8;
 }
-static uint32_t get32(const uint8_t **q) { uint32_t v; memcpy(&v, *q, 4); *q += 4; return v; }
-static uint64_t get64(const uint8_t **q) { uint64_t v; memcpy(&v, *q, 8); *q += 8; return v; }
+// Zeroes only the 8-byte alignment tail (0..7 bytes) when the caller writes every byte of payload
+static inline uint8_t *xrec_raw(uint8_t *out, size_t *n, uint32_t op, size_t payload) {
+    uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7); uint8_t *p = out + *n;
+    if (__builtin_expect(*n + sz > REC_EXPAND_MAX, 0)) die("NVN compact record: its expansion exceeds REC_EXPAND_MAX");
+    op_hdr h = {op, sz}; memcpy(p, &h, 8);
+    size_t pad = (size_t)sz - 8 - payload;
+    if (pad) memset(p + 8 + payload, 0, pad);
+    *n += sz; return p + 8;
+}
+static inline uint32_t get32(const uint8_t **q) { uint32_t v; memcpy(&v, *q, 4); *q += 4; return v; }
+static inline uint64_t get64(const uint8_t **q) { uint64_t v; memcpy(&v, *q, 8); *q += 8; return v; }
 static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
     op_hdr h; memcpy(&h, rec_, 8); uint32_t a = h.op >> 8; const uint8_t *q = rec_ + 8; size_t n = 0;
     size_t avail = h.size >= 8 ? (size_t)h.size - 8 : 0;
@@ -1865,14 +1901,14 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
         p_draw d = { .prim = (int32_t)(a & 0xff), .instances = 1 };
         if ((h.op & 0xff) == OPC_DRAW_IND) d.ind = get64(&q);
         else { d.first = (int32_t)get32(&q); d.count = (int32_t)get32(&q); if ((h.op & 0xff) == OPC_DRAW_INST) { d.base_instance = (int32_t)get32(&q); d.instances = (int32_t)get32(&q); } }
-        size_t k = d.ind ? sizeof d : offsetof(p_draw, ind); memcpy(xrec(out, &n, OP_DRAW, k), &d, k); break; }
+        size_t k = d.ind ? sizeof d : offsetof(p_draw, ind); memcpy(xrec_raw(out, &n, OP_DRAW, k), &d, k); break; }
     case OPC_DRAW_IDX: case OPC_DRAW_IDX_INST: case OPC_DRAW_IDX_IND: {
         size_t need = (h.op & 0xff) == OPC_DRAW_IDX_INST ? 24 : 16;
         if (avail < need) return 0;
         p_draw_idx d = { .prim = (int32_t)(a & 0xff), .itype = (int32_t)(a >> 8 & 0xff), .instances = 1 };
         if ((h.op & 0xff) == OPC_DRAW_IDX_IND) { d.ibuf = get64(&q); d.ind = get64(&q); }
         else { d.count = (int32_t)get32(&q); d.base_vertex = (int32_t)get32(&q); if ((h.op & 0xff) == OPC_DRAW_IDX_INST) { d.base_instance = (int32_t)get32(&q); d.instances = (int32_t)get32(&q); } d.ibuf = get64(&q); }
-        size_t k = d.ind ? sizeof d : offsetof(p_draw_idx, ind); memcpy(xrec(out, &n, OP_DRAW_IDX, k), &d, k); break; }
+        size_t k = d.ind ? sizeof d : offsetof(p_draw_idx, ind); memcpy(xrec_raw(out, &n, OP_DRAW_IDX, k), &d, k); break; }
     case OPC_VIEWPORTS: {
         int cnt = (int)(a >> 8 & 0xff);
         if (cnt > 16 || (size_t)cnt * 16 > avail) return 0;
@@ -1882,12 +1918,12 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
     case OPC_STENCIL: {
         p_stencil s = { .face = (int32_t)(a & 3), .which = (int32_t)(a >> 2 & 3) }; int32_t v = (int32_t)(a >> 4);
         if (s.which == 0) s.value_mask = v; else if (s.which == 1) s.mask = v; else s.ref = v;
-        memcpy(xrec(out, &n, OP_STENCIL, sizeof s), &s, sizeof s); break; }
+        memcpy(xrec_raw(out, &n, OP_STENCIL, sizeof s), &s, sizeof s); break; }
     case OPC_HANDLES: {
         int cnt = (int)(a >> 17 & 0x3f);
         if (cnt > 32 || (size_t)cnt * 4 > avail) return 0;
-        p_bind_handles *r = (p_bind_handles *)xrec(out, &n, a & 0x3f, offsetof(p_bind_handles, h) + 8 * (size_t)cnt);
-        r->stage = (int32_t)(a >> 6 & 7); r->first = (int32_t)(a >> 9 & 0xff); r->n = cnt;
+        p_bind_handles *r = (p_bind_handles *)xrec_raw(out, &n, a & 0x3f, offsetof(p_bind_handles, h) + 8 * (size_t)cnt);
+        r->stage = (int32_t)(a >> 6 & 7); r->first = (int32_t)(a >> 9 & 0xff); r->n = cnt; r->defer = 0; r->src = 0;
         for (int i = 0; i < cnt; i++) r->h[i] = get32(&q);
         break; }
     case OPC_BUFS: {
@@ -1895,40 +1931,40 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
         if (cnt > 16 || (size_t)cnt * 12 > avail) return 0;
         for (uint32_t i = 0; i < cnt; i++) {
             uint64_t addr = get64(&q); uint32_t size = get32(&q);
-            if (op == OP_BIND_UBO_SMALL) *(p_bind_ubo_small *)xrec(out, &n, op, sizeof(p_bind_ubo_small)) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)(first + i), size, addr};
-            else *(p_bind_buf *)xrec(out, &n, op, sizeof(p_bind_buf)) = (p_bind_buf){(int32_t)st, (int32_t)(first + i), addr, size};
+            if (op == OP_BIND_UBO_SMALL) *(p_bind_ubo_small *)xrec_raw(out, &n, op, sizeof(p_bind_ubo_small)) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)(first + i), size, addr};
+            else *(p_bind_buf *)xrec_raw(out, &n, op, sizeof(p_bind_buf)) = (p_bind_buf){(int32_t)st, (int32_t)(first + i), addr, size};
         }
         break; }
     case OPC_VBUFS: {
         int cnt = (int)(a >> 8 & 0xff);
         if (cnt > 16 || (size_t)cnt * 12 > avail) return 0;
-        p_bind_vbuf *r = (p_bind_vbuf *)xrec(out, &n, OP_BIND_VBUF, offsetof(p_bind_vbuf, r) + sizeof(NVNbufferRange) * (size_t)cnt); r->first = (int32_t)(a & 0xff); r->n = cnt;
+        p_bind_vbuf *r = (p_bind_vbuf *)xrec_raw(out, &n, OP_BIND_VBUF, offsetof(p_bind_vbuf, r) + sizeof(NVNbufferRange) * (size_t)cnt); r->first = (int32_t)(a & 0xff); r->n = cnt;
         for (int i = 0; i < cnt; i++) { r->r[i].address = get64(&q); r->r[i].size = get32(&q); }
         break; }
     case OPC_VATTR: {
         int cnt = (int)(a & 0xff);
         if (cnt > 32 || (size_t)cnt * 4 > avail) return 0;
-        p_bind_vattr *r = (p_bind_vattr *)xrec(out, &n, OP_BIND_VATTR, offsetof(p_bind_vattr, st) + 4 * (size_t)cnt); r->n = cnt; memcpy(r->st, q, 4 * (size_t)cnt);
+        p_bind_vattr *r = (p_bind_vattr *)xrec_raw(out, &n, OP_BIND_VATTR, offsetof(p_bind_vattr, st) + 4 * (size_t)cnt); r->first = 0; r->n = cnt; memcpy(r->st, q, 4 * (size_t)cnt);
         break; }
     case OPC_VSTREAM: {
         int cnt = (int)(a & 0xff);
         if (cnt > 16 || (size_t)cnt * 8 > avail) return 0;
-        p_bind_vstream *r = (p_bind_vstream *)xrec(out, &n, OP_BIND_VSTREAM, offsetof(p_bind_vstream, st) + 8 * (size_t)cnt); r->n = cnt; memcpy(r->st, q, 8 * (size_t)cnt);
+        p_bind_vstream *r = (p_bind_vstream *)xrec_raw(out, &n, OP_BIND_VSTREAM, offsetof(p_bind_vstream, st) + 8 * (size_t)cnt); r->first = 0; r->n = cnt; memcpy(r->st, q, 8 * (size_t)cnt);
         break; }
     case OPC_UBO: {
         uint32_t st = a & 7, first = a >> 3 & 0xf, cnt = a >> 7 & 0x1f;
         if (cnt > 16 || (size_t)cnt * 8 > avail) return 0;
-        for (uint32_t i = 0; i < cnt; i++) { uint64_t v = get64(&q); *(p_bind_ubo_small *)xrec(out, &n, OP_BIND_UBO_SMALL, sizeof(p_bind_ubo_small)) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)(first + i), (uint32_t)(v >> 40), (v & ((UINT64_C(1) << 40) - 1)) << 8}; }
+        for (uint32_t i = 0; i < cnt; i++) { uint64_t v = get64(&q); *(p_bind_ubo_small *)xrec_raw(out, &n, OP_BIND_UBO_SMALL, sizeof(p_bind_ubo_small)) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)(first + i), (uint32_t)(v >> 40), (v & ((UINT64_C(1) << 40) - 1)) << 8}; }
         break; }
     case OPC_STATE: case OPC_STATE8: {
         size_t k = (h.op & 0xff) == OPC_STATE ? 4 : 8;
         if (k == 8 && avail < 8) return 0;
-        p_bind_state *r = (p_bind_state *)xrec(out, &n, OP_BIND_STATE, offsetof(p_bind_state, bytes) + k); r->kind = (int32_t)(a & 7);
+        p_bind_state *r = (p_bind_state *)xrec_raw(out, &n, OP_BIND_STATE, offsetof(p_bind_state, bytes) + k); r->kind = (int32_t)(a & 7);
         if (k == 4) { uint32_t v = a >> 3; memcpy(r->bytes, &v, 4); } else memcpy(r->bytes, q, 8);
         break; }
-    case OPC_BARRIER: { int32_t b = (int32_t)a; memcpy(xrec(out, &n, OP_BARRIER, 8), &b, 4); break; }
-    case OPC_PRIM_RESTART: *(p_prim_restart *)xrec(out, &n, OP_PRIM_RESTART, sizeof(p_prim_restart)) = (p_prim_restart){a & 1, a & 2 ? UINT32_MAX : a >> 2}; break;
-    case OPC_SCISSOR: { if (avail < 8) return 0; uint16_t v[4]; memcpy(v, q, 8); *(p_scissor *)xrec(out, &n, OP_SCISSOR, sizeof(p_scissor)) = (p_scissor){v[0], v[1], v[2], v[3]}; break; }
+    case OPC_BARRIER: { int32_t b = (int32_t)a; uint8_t *dst = xrec_raw(out, &n, OP_BARRIER, 4); memcpy(dst, &b, 4); break; }
+    case OPC_PRIM_RESTART: *(p_prim_restart *)xrec_raw(out, &n, OP_PRIM_RESTART, sizeof(p_prim_restart)) = (p_prim_restart){a & 1, a & 2 ? UINT32_MAX : a >> 2}; break;
+    case OPC_SCISSOR: { if (avail < 8) return 0; uint16_t v[4]; memcpy(v, q, 8); *(p_scissor *)xrec_raw(out, &n, OP_SCISSOR, sizeof(p_scissor)) = (p_scissor){v[0], v[1], v[2], v[3]}; break; }
     default: die("NVN command list: unknown compact record %#x", h.op);
     }
     return n;

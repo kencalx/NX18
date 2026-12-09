@@ -552,6 +552,126 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return false;
         }
 
+        private static bool BlockHasMemWriteOrCall(AstBlock block)
+        {
+            foreach (IAstNode node in block)
+            {
+                if (node is AstBlock child)
+                {
+                    if ((child.Condition != null && ExprHasMemWriteOrCall(child.Condition)) ||
+                        BlockHasMemWriteOrCall(child))
+                    {
+                        return true;
+                    }
+                }
+                else if (node is AstAssignment asg)
+                {
+                    if (ExprHasMemWriteOrCall(asg.Source))
+                    {
+                        return true;
+                    }
+                }
+                else if (node is AstOperation op)
+                {
+                    if (ExprHasMemWriteOrCall(op))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ExprHasMemWriteOrCall(IAstNode expr)
+        {
+            if (expr is AstOperation op)
+            {
+                Instruction baseInst = op.Inst & Instruction.Mask;
+                switch (baseInst)
+                {
+                    case Instruction.Call:
+                    case Instruction.Store:
+                    case Instruction.ImageStore:
+                    case Instruction.ImageAtomic:
+                    case Instruction.AtomicAdd:
+                    case Instruction.AtomicAnd:
+                    case Instruction.AtomicCompareAndSwap:
+                    case Instruction.AtomicMinS32:
+                    case Instruction.AtomicMinU32:
+                    case Instruction.AtomicMaxS32:
+                    case Instruction.AtomicMaxU32:
+                    case Instruction.AtomicOr:
+                    case Instruction.AtomicSwap:
+                    case Instruction.AtomicXor:
+                    case Instruction.Barrier:
+                    case Instruction.SubgroupBarrier:
+                    case Instruction.GroupMemoryBarrier:
+                    case Instruction.MemoryBarrier:
+                    case Instruction.FSIBegin:
+                    case Instruction.FSIEnd:
+                        return true;
+                }
+
+                for (int i = 0; i < op.SourcesCount; i++)
+                {
+                    if (ExprHasMemWriteOrCall(op.GetSource(i)))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ExprReadsMutableMemory(IAstNode expr, bool hasMemWriteOrCall)
+        {
+            if (expr is AstOperation op)
+            {
+                Instruction baseInst = op.Inst & Instruction.Mask;
+                if (baseInst == Instruction.Load)
+                {
+                    switch (op.StorageKind)
+                    {
+                        case StorageKind.LocalMemory:
+                        case StorageKind.SharedMemory:
+                        case StorageKind.SharedMemory8:
+                        case StorageKind.SharedMemory16:
+                        case StorageKind.Output:
+                        case StorageKind.OutputPerPatch:
+                            return true;
+                        case StorageKind.StorageBuffer:
+                        case StorageKind.GlobalMemory:
+                        case StorageKind.GlobalMemoryS8:
+                        case StorageKind.GlobalMemoryS16:
+                        case StorageKind.GlobalMemoryU8:
+                        case StorageKind.GlobalMemoryU16:
+                        case StorageKind.GlobalMemoryVector:
+                            if (hasMemWriteOrCall)
+                            {
+                                return true;
+                            }
+                            break;
+                    }
+                }
+                else if (baseInst == Instruction.ImageLoad && hasMemWriteOrCall)
+                {
+                    return true;
+                }
+
+                for (int i = 0; i < op.SourcesCount; i++)
+                {
+                    if (ExprReadsMutableMemory(op.GetSource(i), hasMemWriteOrCall))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
         private static bool BlockReadsFragCoordZ(AstBlock block)
         {
             foreach (IAstNode node in block)
@@ -704,6 +824,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                  ContainsInstruction(function.MainBlock, Instruction.ImageLoad, recursive: true));
             bool fragHasDiscard = isMainFragment &&
                 ContainsInstruction(function.MainBlock, Instruction.Discard, recursive: true);
+            bool funcHasMemWriteOrCall = BlockHasMemWriteOrCall(function.MainBlock);
 
             int vertexOutputBinding = -1;
             if (context.IsMainFunction)
@@ -996,6 +1117,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                             {
                                 MarkRead(argOp, curBlock, curStmtIndex, blockFirstDef, forcePin: true, isCallArg: true);
                             }
+                            else
+                            {
+                                WalkExpr(op.GetSource(i), curBlock, curStmtIndex, blockFirstDef, forcePin: true);
+                            }
                         }
 
                         return;
@@ -1150,6 +1275,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                                 {
                                     info.SingleDefBlockOk = false;
                                 }
+                            }
+
+                            if (!info.PinnedDownstream && ExprReadsMutableMemory(assignment.Source, funcHasMemWriteOrCall))
+                            {
+                                // Keep mutable-memory loads materialized at their assignment site: spirv-cross can
+                                // inline single-use OpLoad expressions from Private/Workgroup/Storage/Image memory
+                                // past intervening OpFunctionCall/OpStore/barriers (e.g. GlobalMemoryVector 128-bit
+                                // raw loads overwriting the shared LocalMemory return array _82[0..2]).
+                                info.PinnedDownstream = true;
                             }
 
                             if (!info.PinnedDownstream && assignment.Source is AstOperation srcOp)

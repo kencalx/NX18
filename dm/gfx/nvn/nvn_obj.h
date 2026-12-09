@@ -373,6 +373,7 @@ int nvn_tex_level_range(const tex_t *t, unsigned level, unsigned layer, uint64_t
 // a stage whose code area was not yet in any memory pool then is computed the first time it is asked for, from the host's copy of its control section. The keys belong to
 // the program's serial, so a copy of the NVNprogram the game made after SetShaders finds them. Returns 0 = no such stage
 int prog_key(const prog_t *p, unsigned stage, uint8_t key[8]);
+void prog_key_ensure(const prog_t *p);   // ensures all stage keys of p are computed (thread-safe, no g_sub_mu)
 void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode);   // a control section's bytes in the shader key and its code area's length (NVN or NVN2), hle_nvn.c
 void mtl_reg_samp(int id, const samp_par *p);
 void mtl_prog_release(prog_t *p);
@@ -381,8 +382,8 @@ void mtl_prog_release_drain(void);   // the replay, under g_sub_mu
 // The replay's safe point between two commands of a node (nvn_mtl.m mtl_exec, nvn_queue.inc nq_sub_yield): g_exec_yield is set by the replay around a node's mtl_exec, with g_sub_mu
 // held; g_exec_yield_want counts the game's submits waiting for g_sub_mu. NULL / 0: mtl_exec runs as before
 extern void (*g_exec_yield)(void); extern _Atomic int g_exec_yield_want;
-void mtl_prog_unpin(prog_t *p); // submit lock held: release a queued descriptor or saved binding
-void mtl_prog_snapshot(prog_t *copy, const prog_t *source); // submit lock held: retain compiled shaders behind owned metadata
+void mtl_prog_unpin(prog_t *p); // thread-safe (g_prog_pin_lk): release a queued descriptor or saved binding
+void mtl_prog_snapshot(prog_t *copy, const prog_t *source); // thread-safe (g_prog_pin_lk): retain program serial & keys behind owned metadata
 void mtl_prog_prefetch(const prog_t *p);   // loads a new program's shader libraries in the background (nvn_mtl.m)
 void mtl_prog_forget(const prog_t *p);   // program finalize, submit lock held: drop it from every queue's bindings
 // New serial (> 0, globally increasing)

@@ -109,7 +109,8 @@ int main(void) { @autoreleasepool {
         ready = warm[0] == 2 * W * H; if (!ready) usleep(20000);
     }
     require(ready, "the test pipelines are ready");
-    int on = nq_yield_on(); printf("DM_NVN_SUB_YIELD: %s\n", on ? "on" : "off (=0)");   // read at the worker's start
+    int on = nq_yield_on(), unlocked = nq_flatten_unlocked_on();
+    printf("DM_NVN_FLATTEN_UNLOCKED: %s, DM_NVN_SUB_YIELD: %s\n", unlocked ? "on" : "off (=0)", on ? "on" : "off (=0)");   // read at the worker's start
 
     // 1. A submit while the long node is replayed
     NVNcommandHandle hl = record_long(rep), hs = record_short();
@@ -126,7 +127,9 @@ int main(void) { @autoreleasepool {
     nq_wait_stats(w1); uint64_t yields = atomic_load(&nq_stat_yields) - y0, yield_ns = atomic_load(&nq_stat_yield_ns) - yn0;
     printf("submit returned after %.3f ms with %llu of the long node's %d draws replayed; %llu lock yields (the replay without the lock %.3f ms), submit waits %llu (%.3f ms)\n", (t1 - t0) / 1e6,
            (unsigned long long)draws_at, LONG, (unsigned long long)yields, yield_ns / 1e6, (unsigned long long)(w1[4] - w0[4]), (w1[3] - w0[3]) / 1e6);
-    if (on) {
+    if (unlocked) {
+        CHECK(mid && yields == 0 && (w1[4] - w0[4]) == 0, "with unlocked flatten, the submit returns mid-node without touching g_sub_mu or triggering any yield");
+    } else if (on) {
         CHECK(mid && yields >= 1, "with the safe point, the submit gets the lock between two commands of the long node and returns before the node ends");
     } else {
         CHECK(!mid && yields == 0, "with DM_NVN_SUB_YIELD=0 the submit waits for the long node's end, as before");

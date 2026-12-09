@@ -21,7 +21,7 @@ typedef struct nq_node {
     tex_t texture; double period; int crop[4];
 } nq_node;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
-typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, submitted, written, seq; } nq_job;   // seq: its place in enqueue order (nq_enqueue)   // submitted: guest ns of its nvnQueueSubmitCommands (mtl_sub_ready); written: the dirty-page clock then (mtl_sub_cpu_limit)
+typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t last_prog_src; nq_owned *last_prog_owned; uint64_t frame, submitted, written, seq; } nq_job;   // seq: its place in enqueue order (nq_enqueue)   // submitted: guest ns of its nvnQueueSubmitCommands (mtl_sub_ready); written: the dirty-page clock then (mtl_sub_cpu_limit)
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     free(j->objects.keys); free(j->objects.vals); free(j);
@@ -29,14 +29,17 @@ static void nq_job_free(nq_job *j) {
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
 static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payload,uint32_t size) {
     (void)payload;(void)size; nq_job *j=ctx; if(!*field || (kind!=CAP_K_PROG && kind!=CAP_K_TEX)) return 1;
-    uint64_t key[2]={*field,(unsigned)kind}; nq_owned *o=nvn_hm_get(&j->objects,key);
+    uint64_t src=*field;
+    if(kind==CAP_K_PROG && src==j->last_prog_src && j->last_prog_owned) { *field=(uintptr_t)j->last_prog_owned->data; return 1; }
+    uint64_t key[2]={src,(unsigned)kind}; nq_owned *o=nvn_hm_get(&j->objects,key);
     if(!o) {
-        size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=calloc(1,sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
-        o->kind=kind; o->next=j->owned; j->owned=o;
-        if(kind==CAP_K_PROG) mtl_prog_snapshot((prog_t *)o->data,(const prog_t *)(uintptr_t)*field);
-        else { memcpy(o->data,(const void *)(uintptr_t)*field,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
+        size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=malloc(sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
+        o->kind=(unsigned)kind; o->next=j->owned; j->owned=o;
+        if(kind==CAP_K_PROG) mtl_prog_snapshot((prog_t *)o->data,(const prog_t *)(uintptr_t)src);
+        else { memcpy(o->data,(const void *)(uintptr_t)src,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
         nvn_hm_put(&j->objects,key,o);
     }
+    if(kind==CAP_K_PROG) { j->last_prog_src=src; j->last_prog_owned=o; }
     *field=(uintptr_t)o->data;return 1;
 }
 static const cap_ops nq_snapshot_ops={nq_snapshot_address,nq_snapshot_object};
@@ -98,12 +101,13 @@ static nq_event_write *nq_event_writes, *nq_event_newest;   // map: in fence ord
 static nvn_hmap nq_event_words;   // word pointer (8-byte key) -> its nq_event_write (map only)
 static nq_event_write *nq_event_spare; static unsigned nq_event_nspare;
 enum { NQ_EVENT_SPARES=4096 };
-static int nq_event_map=-1;   // 1 map, 0 list (a unit test may set it directly while nothing is recorded)
+static _Atomic int nq_event_map=-1;   // 1 map, 0 list (a unit test may set it directly while nothing is recorded)
 static _Atomic uint64_t nq_stat_event_writes, nq_stat_event_ns; static unsigned nq_stat_event_peak;   // the queue line: writes recorded, time in this bookkeeping on the replay thread and in GPU progress, most words in flight
 static unsigned nq_event_nlist;   // entries in the list when the map is off (DM_NVN_EVENT_MAP=0), so the queue line counts the words in flight with either; the map keeps its own count (nq_event_words.n)
 static int nq_event_map_on(void) {
-    if(nq_event_map<0) { const char *e=getenv("DM_NVN_EVENT_MAP"); int on=!(e && !strcmp(e,"0")); if(!on) LOG("[nvn] GPU event writes kept in a list and a node's signals scanned (DM_NVN_EVENT_MAP=0)"); nq_event_map=on; }
-    return nq_event_map;
+    int v=atomic_load_explicit(&nq_event_map,memory_order_relaxed);
+    if(v<0) { const char *e=getenv("DM_NVN_EVENT_MAP"); v=!(e && !strcmp(e,"0")); if(!v) LOG("[nvn] GPU event writes kept in a list and a node's signals scanned (DM_NVN_EVENT_MAP=0)"); atomic_store_explicit(&nq_event_map,v,memory_order_relaxed); }
+    return v;
 }
 static int nq_event_mapped(void) {   // under nq_mu
     int on=nq_event_map_on(); if(on && !nq_event_words.klen) nvn_hm_init(&nq_event_words,8);
@@ -167,12 +171,13 @@ enum { NQ_COMMANDS, NQ_EVENT, NQ_SYNC, NQ_FENCE, NQ_PRESENT };
 static os_unfair_lock nq_pool_mu=OS_UNFAIR_LOCK_INIT;
 enum { NQ_POOL_MAX=1024 };
 static nq_node *nq_node_pool; static nq_receipt *nq_receipt_pool; static unsigned nq_node_npool, nq_receipt_npool;
-static int nq_pool=-1;   // 1 free lists and inline signal, 0 off (a unit test may set it directly)
+static _Atomic int nq_pool=-1;   // 1 free lists and inline signal, 0 off (a unit test may set it directly)
 static _Atomic uint64_t nq_stat_nodes, nq_stat_nodes_pooled, nq_stat_receipts, nq_stat_receipts_pooled, nq_stat_no_spare;
 static _Atomic uint64_t nq_stat_bulk_runs, nq_stat_bulk_recs;   // DM_NVN_NQ_BULK: runs copied whole into a node and the records in them (plain and compact), for the queue line
 static int nq_pooled(void) {
-    if(nq_pool<0) { const char *e=getenv("DM_NVN_NODE_POOL"); int on=!(e && !strcmp(e,"0")); if(!on) LOG("[nvn] queue nodes and receipts allocated one by one (DM_NVN_NODE_POOL=0)"); nq_pool=on; }
-    return nq_pool;
+    int v=atomic_load_explicit(&nq_pool,memory_order_relaxed);
+    if(v<0) { const char *e=getenv("DM_NVN_NODE_POOL"); v=!(e && !strcmp(e,"0")); if(!v) LOG("[nvn] queue nodes and receipts allocated one by one (DM_NVN_NODE_POOL=0)"); atomic_store_explicit(&nq_pool,v,memory_order_relaxed); }
+    return v;
 }
 static nq_node *nq_node_new(void) {
     nq_node *n=NULL; atomic_fetch_add_explicit(&nq_stat_nodes,1,memory_order_relaxed);
@@ -260,10 +265,11 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
 // call on a port kept per thread (hle_nvn.c thr_times) plus thread_selfcounts: about 0.9 us a scope on an M4 Max. DM_NVN_SUBMIT_PROBES=full keeps the earlier reading, clock_gettime for the CPU
 // time and mach_thread_self, thread_info and mach_port_deallocate for the kernel time (thr_sys_ns), about 1.6 us a scope; both feed the same translation lines. The kernel figure there is lower
 // by default, since the earlier reading's own port calls ran inside the scope (in t_wait_event 1.8 against 3.3 ms for 4,000 scopes of about 10 us)
-static int nq_probes_full=-1;
+static _Atomic int nq_probes_full=-1;
 static int nq_probe_full(void) {
-    if(nq_probes_full<0) { const char *e=getenv("DM_NVN_SUBMIT_PROBES"); nq_probes_full=e && !strcmp(e,"full"); if(nq_probes_full) LOG("[nvn] submit-cost probes: full (DM_NVN_SUBMIT_PROBES=full): clock_gettime plus a thread port made and released per reading"); }
-    return nq_probes_full;
+    int v=atomic_load_explicit(&nq_probes_full,memory_order_relaxed);
+    if(v<0) { const char *e=getenv("DM_NVN_SUBMIT_PROBES"); v=e && !strcmp(e,"full"); if(v) LOG("[nvn] submit-cost probes: full (DM_NVN_SUBMIT_PROBES=full): clock_gettime plus a thread port made and released per reading"); atomic_store_explicit(&nq_probes_full,v,memory_order_relaxed); }
+    return v;
 }
 typedef struct { uint64_t wall, cpu, instr, cycles, sys, out, pin, flt; } nq_cost;   // pin / flt: the process's page-ins and faults at the start (nq_task_events)   // a scope's start; nq_cost_end returns its wall and CPU time in the same fields
 // The wall time this thread spent out of its scope (nq_sub_yield: the replay's lends of g_sub_mu, counted as its g_sub_mu waits instead): left out of the scope's wall time
@@ -350,16 +356,16 @@ static void nq_wait_stats(uint64_t v[7]) {   // running totals: submits, their c
     v[0]=atomic_load_explicit(&nq_stat_submits,memory_order_relaxed); v[1]=atomic_load_explicit(&nq_stat_copy_wall_ns,memory_order_relaxed); v[2]=atomic_load_explicit(&nq_stat_copy_cpu_ns,memory_order_relaxed);
     for(int k=0;k<2;k++) { v[3+2*k]=atomic_load_explicit(&nq_stat_sub_wait_ns[k],memory_order_relaxed); v[4+2*k]=atomic_load_explicit(&nq_stat_sub_waits[k],memory_order_relaxed); }
 }
-// The command copies (nq_bytes) of replayed nodes go to the next submissions' nodes instead of free (nq_spare_take / nq_spare_give), so a steady frame allocates none. Both run under g_sub_mu: the
-// submitting thread copies the commands (nq_flatten) and the worker replays them (nq_worker) holding it. At most NQ_SPARES are kept, none over NQ_SPARE_MAX (a load's long stream is freed).
-// Ocarina of Time makes about 20 command nodes a frame (its ~25 event waits each end one), so 4 spares left about 20 a frame to start without a copy and grow theirs from 4 KB under g_sub_mu
-// (the queue line's 'command nodes without a spare copy'). With replay_spares (nvn_replay_spares) NQ_SPARES_MAX are kept, holding at most NQ_SPARE_BYTES in all
+// The command copies (nq_bytes) of replayed nodes go to the next submissions' nodes instead of free (nq_spare_take / nq_spare_give), so a steady frame allocates none.
+// Protected by leaf lock nq_spare_mu so nvn_queue_submit can flatten without taking g_sub_mu, and best-fit selected by chunk-size hint so tiny nodes don't consume multi-MB spares
+// or ratchet every spare up to 4 MB. At most NQ_SPARES (or NQ_SPARES_MAX with replay_spares, holding at most NQ_SPARE_BYTES in all) are kept, none over NQ_SPARE_MAX
 enum { NQ_SPARES=4, NQ_SPARES_MAX=32 };
 #define NQ_SPARE_MAX ((size_t)4<<20)
 #define NQ_SPARE_BYTES ((size_t)16<<20)   // replay_spares: the kept copies in all (4 copies of NQ_SPARE_MAX, the most the 4 spares could hold)
+static os_unfair_lock nq_spare_mu=OS_UNFAIR_LOCK_INIT;
 static struct { uint8_t *bytes; size_t capacity; } nq_spare[NQ_SPARES_MAX]; static int nq_nspare; static size_t nq_spare_bytes;
-static int nq_spares=-1;   // how many are kept: NQ_SPARES, or NQ_SPARES_MAX with replay_spares (a unit test may set it directly)
-static _Atomic uint64_t nq_stat_spares, nq_stat_spare_bytes;   // what is kept, for the queue line (written under g_sub_mu, read without it)
+static _Atomic int nq_spares=-1;   // how many are kept: NQ_SPARES, or NQ_SPARES_MAX with replay_spares (a unit test may set it directly)
+static _Atomic uint64_t nq_stat_spares, nq_stat_spare_bytes;   // what is kept, for the queue line
 static int replay_spares_mode(const char *e,int dflt) { return e && *e ? *e!='0' : dflt; }   // DM_REPLAY_SPARES: 1 on, 0 off; unset or empty, the profile's
 int nvn_replay_spares(void) {
     static _Atomic int v=-1; int c=atomic_load_explicit(&v,memory_order_relaxed); if(c>=0) return c;
@@ -368,13 +374,44 @@ int nvn_replay_spares(void) {
         LOG("[nvn] replay spares: up to %d spare command copies (%zu MB in all) and 64 spare pool tables (24 MB in all), the newest dropped when every spare table is in flight (%s)",NQ_SPARES_MAX,NQ_SPARE_BYTES>>20,e && *e?"DM_REPLAY_SPARES":"game profile replay_spares");
     return on;
 }
-static int nq_spare_n(void) { if(nq_spares<0) nq_spares=nvn_replay_spares()?NQ_SPARES_MAX:NQ_SPARES; return nq_spares; }
+static int nq_spare_n(void) { int v=atomic_load_explicit(&nq_spares,memory_order_relaxed); if(v<0) { v=nvn_replay_spares()?NQ_SPARES_MAX:NQ_SPARES; atomic_store_explicit(&nq_spares,v,memory_order_relaxed); } return v; }
 static void nq_spare_stat(void) { atomic_store_explicit(&nq_stat_spares,(uint64_t)nq_nspare,memory_order_relaxed); atomic_store_explicit(&nq_stat_spare_bytes,nq_spare_bytes,memory_order_relaxed); }
-static void nq_spare_take(nq_node *n) { if(nq_nspare) { nq_nspare--; n->bytes=nq_spare[nq_nspare].bytes; n->capacity=nq_spare[nq_nspare].capacity; nq_spare_bytes-=n->capacity; nq_spare_stat(); } else atomic_fetch_add_explicit(&nq_stat_no_spare,1,memory_order_relaxed); }
+static void nq_spare_take_hint(nq_node *n,size_t hint) {
+    os_unfair_lock_lock(&nq_spare_mu);
+    if(nq_nspare) {
+        int pick=nq_nspare-1;
+        if(hint>0) {
+            int best_ge=-1, best_max=0; size_t ge_cap=SIZE_MAX, max_cap=0;
+            for(int i=0;i<nq_nspare;i++) {
+                size_t c=nq_spare[i].capacity;
+                if(c>=hint && c<ge_cap) { ge_cap=c; best_ge=i; }
+                if(c>max_cap) { max_cap=c; best_max=i; }
+            }
+            pick=best_ge>=0?best_ge:best_max;
+        }
+        n->bytes=nq_spare[pick].bytes; n->capacity=nq_spare[pick].capacity;
+        nq_nspare--; if(pick!=nq_nspare) nq_spare[pick]=nq_spare[nq_nspare];
+        nq_spare_bytes-=n->capacity; nq_spare_stat();
+        os_unfair_lock_unlock(&nq_spare_mu);
+        return;
+    }
+    os_unfair_lock_unlock(&nq_spare_mu);
+    atomic_fetch_add_explicit(&nq_stat_no_spare,1,memory_order_relaxed);
+    if(hint>4096) {
+        size_t target=hint<NQ_SPARE_MAX?hint:NQ_SPARE_MAX, cap=4096;
+        while(cap<target) cap<<=1;
+        n->bytes=malloc(cap); if(!n->bytes) die("queue commands allocation failed");
+        n->capacity=cap;
+    }
+}
+static void nq_spare_take(nq_node *n) { nq_spare_take_hint(n,0); }
 static void nq_spare_give(nq_node *n) {
+    if(!n->bytes || n->capacity>NQ_SPARE_MAX) return;
     int cap=nq_spare_n();
-    if(n->bytes && n->capacity<=NQ_SPARE_MAX && nq_nspare<cap && (cap<=NQ_SPARES || nq_spare_bytes+n->capacity<=NQ_SPARE_BYTES)) {
+    os_unfair_lock_lock(&nq_spare_mu);
+    if(nq_nspare<cap && (cap<=NQ_SPARES || nq_spare_bytes+n->capacity<=NQ_SPARE_BYTES)) {
         nq_spare[nq_nspare].bytes=n->bytes; nq_spare[nq_nspare].capacity=n->capacity; nq_nspare++; nq_spare_bytes+=n->capacity; n->bytes=NULL; n->capacity=0; nq_spare_stat(); }
+    os_unfair_lock_unlock(&nq_spare_mu);
 }
 static void nq_evt_timeout(void) {   // under nq_mu: a 1 ms poll timed out; each queue parked on an event word counts it
     for(nq_queue *q=nq_queues;q;q=q->next) {
@@ -488,7 +525,7 @@ static void *nq_worker(void *unused) {
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue; n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
-                    pthread_mutex_unlock(&nq_mu); pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu); pthread_mutex_lock(&nq_mu); goto scan_again; }
+                    pthread_mutex_unlock(&nq_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_lock(&nq_mu); goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
                     uint64_t predecessor=nq_event_pending(n->event);
                     if(!n->waiting) n->event_predecessor=predecessor;
@@ -597,7 +634,8 @@ static void *nq_worker(void *unused) {
                 // ticket was read at the game's call. One worker presents, under g_sub_mu, so the count is this present's
                 { uint64_t pq,pd; mtl_present_progress(&pq,&pd); dm_vi_frame_ticket(j->frame+1,pq); }
             }
-            mtl_pf_scope(0); nq_cost_end_role(cost,1); gfx_leave(); objc_autoreleasePoolPop(pool); if(n->kind==NQ_COMMANDS) for(int bi=0;bi<nb;bi++) nq_spare_give(batch[bi]); pthread_mutex_unlock(&g_sub_mu);
+            mtl_pf_scope(0); nq_cost_end_role(cost,1); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+            if(n->kind==NQ_COMMANDS) for(int bi=0;bi<nb;bi++) nq_spare_give(batch[bi]);
         }
         pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; q->copy=copy; j->receipt->present=present; j->receipt->copy=copy; }
         if(fence) { q->physical=fence; uint64_t t0=0;
@@ -643,7 +681,7 @@ static void nq_bytes(nq_node *n, const void *bytes, size_t length) {
 // value is released when its own node is encoded. Kept in one node, only the word's last value was recorded at encode (nq_event_issued), and a wait on another queue for an earlier one (EQUAL 1
 // before a WRITE of 2, or a reset to 0 before a count) was left to the release at publish (nq_event_publish), which only latches a wait already looked at: one looked at after the node landed
 // found the last value and parked for good. NieR:Automata signals each word once per command buffer (622 signals on 622 words a frame), so its nodes are not split by this
-static int nq_signal_node=-1;   // 1 node, 0 split (a unit test may set it directly)
+static _Atomic int nq_signal_node=-1;   // 1 node, 0 split (a unit test may set it directly)
 // DM_NVN_SIGNAL_EVENTS's value: 1 node, 0 split; unset or empty, dflt (the profile's). Any other value is logged and dflt taken: before, any value but split meant node (and before the issue
 // #2112 merge, any value but node meant split), so Split, 0 or off silently chose the mode an A/B meant to leave
 static int nq_signal_events_mode(const char *e,int dflt) {
@@ -654,15 +692,17 @@ static int nq_signal_events_mode(const char *e,int dflt) {
     return dflt;
 }
 static int nq_signals_in_node(void) {
-    if(nq_signal_node<0) { nq_signal_node=nq_signal_events_mode(getenv("DM_NVN_SIGNAL_EVENTS"),DM_GAME_SIGNAL_EVENTS_NODE);
-        LOG("[nvn] GPU event signals %s (profile key signal_events; DM_NVN_SIGNAL_EVENTS=node / split)",nq_signal_node?"publish when their command node completes: a signal does not end the node":"end their command node"); }
-    return nq_signal_node;
+    int v=atomic_load_explicit(&nq_signal_node,memory_order_relaxed);
+    if(v<0) { v=nq_signal_events_mode(getenv("DM_NVN_SIGNAL_EVENTS"),DM_GAME_SIGNAL_EVENTS_NODE);
+        atomic_store_explicit(&nq_signal_node,v,memory_order_relaxed);
+        LOG("[nvn] GPU event signals %s (profile key signal_events; DM_NVN_SIGNAL_EVENTS=node / split)",v?"publish when their command node completes: a signal does not end the node":"end their command node"); }
+    return v;
 }
-// Whether a node already holds a signal of a word. A node of up to NQ_SIGNAL_SCAN signals is scanned; past that its words are marked in nq_signal_words (word -> the node's mark, signal_set),
-// under g_sub_mu as nq_flatten is: a scan for every signal was n squared, 0.05 ms a frame on an M4 Max for 622 signals in one node and 0.5 ms for 2,000 (0.006 and 0.02 ms now). A mark is a number never given
-// to another node, so the map is not cleared between nodes; it is emptied when it passes NQ_SIGNAL_WORDS words, and the current node's words are marked again. DM_NVN_EVENT_MAP=0 scans every node
+// Whether a node already holds a signal of a word. A node of up to NQ_SIGNAL_SCAN signals is scanned; past that its words are marked in a thread-local nq_signal_words
+// (word -> the node's mark, signal_set), so concurrent submits flatten without taking g_sub_mu. A mark is a number never given to another node on this thread, so the map is not cleared
+// between nodes; it is emptied when it passes NQ_SIGNAL_WORDS words, and the current node's words are marked again. DM_NVN_EVENT_MAP=0 scans every node
 enum { NQ_SIGNAL_SCAN=16, NQ_SIGNAL_WORDS=16384 };
-static nvn_hmap nq_signal_words; static uint64_t nq_signal_mark;
+static __thread nvn_hmap nq_signal_words; static __thread uint64_t nq_signal_mark;
 static void nq_signal_mark_word(nq_node *n,volatile uint32_t *word) {
     if(!nq_signal_words.klen) nvn_hm_init(&nq_signal_words,8);
     nvn_hm_put(&nq_signal_words,&word,(void *)(uintptr_t)n->signal_set);
@@ -744,34 +784,60 @@ _Static_assert(OP_COUNT_ == 61 && OP_COUNT_ <= 64, "nvn_queue.inc: a record op w
                     (1ull << OP_SET_RT) | (1ull << OP_BIND_PROGRAM) | (1ull << OP_COPY_B2T) | (1ull << OP_COPY_T2B) | (1ull << OP_COPY_T2T) | (1ull << OP_CLEAR_TEX) | (1ull << OP_DLSS) | \
                     (1ull << OP_MULTI_DRAW) | (1ull << OP_BIND_VBUF) | (1ull << OP_PUSH_CONST_PTR))
 static inline int nq_plain_op(uint32_t op) { return op < OP_COUNT_ && !(NQ_SPECIAL >> op & 1); }   // a compact record's op has its arguments above bit 8: never plain
-static int nq_bulk=-1;   // a unit test may set it directly
-static int nq_bulk_on(void) { if(nq_bulk<0) { const char *e=getenv("DM_NVN_NQ_BULK"); nq_bulk=!(e && !strcmp(e,"0")); if(!nq_bulk) LOG("DM_NVN_NQ_BULK=0: every NVN record is copied into the queue one by one, as before"); } return nq_bulk; }
-// The job's open command node, made (with a spare command copy) if there is none, as nq_record_one makes it
-static nq_node *nq_open_commands(nq_job *j) { nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) { n=nq_append(j,NQ_COMMANDS); nq_spare_take(n); } return n; }
+static _Atomic int nq_bulk=-1;   // a unit test may set it directly
+static int nq_bulk_on(void) { int v=atomic_load_explicit(&nq_bulk,memory_order_relaxed); if(v<0) { const char *e=getenv("DM_NVN_NQ_BULK"); v=!(e && !strcmp(e,"0")); if(!v) LOG("DM_NVN_NQ_BULK=0: every NVN record is copied into the queue one by one, as before"); atomic_store_explicit(&nq_bulk,v,memory_order_relaxed); } return v; }
+// The job's open command node, made (with a size-hinted spare command copy) if there is none, as nq_record_one makes it
+static inline nq_node *nq_open_commands_hint(nq_job *j,size_t hint) { nq_node *n=j->last; if(__builtin_expect(!n || n->kind!=NQ_COMMANDS || n->closed,0)) { n=nq_append(j,NQ_COMMANDS); nq_spare_take_hint(n,hint); } return n; }
+static nq_node *nq_open_commands(nq_job *j) { return nq_open_commands_hint(j,0); }
 // A handle is the recording's control list (nvn_obj.h ctl_e): its pieces of records, its links to more control memory. Calls were copied in when they were recorded.
 // A piece runs what its command memory holds at submit, as the GPU runs a command set's bytes: the records that fit in it (nvn_piece_record). A game may record over a called
 // recording before the list that calls it is submitted (docs/reference/nvn-objects.md, "A called recording recorded over before its caller is submitted")
 static void nq_flatten(nq_job *j,const uint8_t *list) {
+    const int bulk=nq_bulk_on(), sig_node=nq_signals_in_node();
+    uint64_t bulk_runs=0, bulk_recs=0;
+    nq_node *cur=j->last; if(cur && (cur->kind!=NQ_COMMANDS || cur->closed)) cur=NULL;
     for(const uint8_t *e=list;;e+=8) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
         if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
         if(k!=CTL_CHUNK) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
         const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v); op_hdr h;
-        if(!nq_bulk_on()) { while(nvn_piece_record(list,v,p,pe,&h)) { nq_record(j,p,h); p+=h.size; } }
+        if(!bulk) { while(nvn_piece_record(list,v,p,pe,&h)) { nq_record(j,p,h); p+=h.size; } cur=NULL; }
         else for(int have=nvn_piece_record(list,v,p,pe,&h);have;) {
             if(nq_plain_op(h.op)) {   // a run of plain records: one copy
-                const uint8_t *run=p; uint64_t k=0;
-                do { p+=h.size; k++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_plain_op(h.op));
-                nq_node *n=nq_open_commands(j); nq_bytes(n,run,(size_t)(p-run));
-                atomic_fetch_add_explicit(&nq_stat_bulk_runs,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_bulk_recs,k,memory_order_relaxed);
+                const uint8_t *run=p; uint64_t rc=0;
+                do { p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_plain_op(h.op));
+                if(!cur) { size_t rem=(size_t)(pe-run); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
+                nq_bytes(cur,run,(size_t)(p-run));
+                bulk_runs++; bulk_recs+=rc;
             } else if(rec_compact(h.op)) {   // a run of compact records: expanded in place (rec_expand writes what it wrote to the stack before)
-                nq_node *n=nq_open_commands(j); uint64_t k=0;
-                do { nq_reserve(n,REC_EXPAND_MAX); n->length+=rec_expand(p,n->bytes+n->length); p+=h.size; k++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && rec_compact(h.op));
-                atomic_fetch_add_explicit(&nq_stat_bulk_runs,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_bulk_recs,k,memory_order_relaxed);
-            } else { nq_record_one(j,p,h); p+=h.size; have=nvn_piece_record(list,v,p,pe,&h); }
+                if(!cur) { size_t rem=(size_t)(pe-p); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
+                uint64_t rc=0;
+                do { nq_reserve(cur,REC_EXPAND_MAX); cur->length+=rec_expand(p,cur->bytes+cur->length); p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && rec_compact(h.op));
+                bulk_runs++; bulk_recs+=rc;
+            } else if(h.op==OP_BIND_PROGRAM) {   // hot special op: inline copy + program snapshot without cap_rec_fields switch
+                if(!cur) { size_t rem=(size_t)(pe-p); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
+                size_t offset=cur->length; nq_bytes(cur,p,h.size);
+                uint64_t field; memcpy(&field,cur->bytes+offset+8,8);
+                nq_snapshot_object(j,CAP_K_PROG,&field,cur->bytes+offset+8,h.size);
+                memcpy(cur->bytes+offset+8,&field,8);
+                p+=h.size; have=nvn_piece_record(list,v,p,pe,&h);
+            } else {
+                nq_record_one(j,p,h); p+=h.size; have=nvn_piece_record(list,v,p,pe,&h);
+                cur=j->last; if(cur && (cur->kind!=NQ_COMMANDS || cur->closed)) cur=NULL;
+            }
         }
-        if(v&CTL_LAST) return;
+        if(v&CTL_LAST) break;
     }
+    if(bulk_runs) { atomic_fetch_add_explicit(&nq_stat_bulk_runs,bulk_runs,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_bulk_recs,bulk_recs,memory_order_relaxed); }
+}
+// Decouple nvn_queue_submit's command-buffer flatten from g_sub_mu (DM_NVN_FLATTEN_UNLOCKED=0 restores the legacy locked flatten + DM_NVN_SUB_YIELD path).
+// mtl_prepare() still runs once under g_sub_mu (nq_prepared); nq_spare[], g_prog_pins, prog_key, and nq_sig_pool each use their own fine-grained locks.
+static _Atomic int nq_prepared;
+static _Atomic int nq_flatten_unlocked=-1;
+static int nq_flatten_unlocked_on(void) {
+    int v=atomic_load_explicit(&nq_flatten_unlocked,memory_order_relaxed);
+    if(v<0) { const char *e=getenv("DM_NVN_FLATTEN_UNLOCKED"); v=!(e && !strcmp(e,"0")); if(!v) LOG("[nvn] command-buffer flatten takes g_sub_mu (DM_NVN_FLATTEN_UNLOCKED=0)"); atomic_store_explicit(&nq_flatten_unlocked,v,memory_order_relaxed); }
+    return v;
 }
 // Submissions enqueued so far, in enqueue order (nq_mu): a job's seq. nvnMemoryPoolFinalize notes the count (nvn_queue_seq); the replay tells nvn_mtl.m the oldest job not done at each
 // submission it begins (mtl_pool_reap), so a finalized pool stays findable until the first submission after its Finalize has been replayed
@@ -781,10 +847,22 @@ static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=atomic_fetch_add_explicit
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
-    // No scheduler lock while copying descriptors or resolving shader libraries.
-    nq_sub_lock(0); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
-    for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
-    nq_cost copy=nq_cost_end(cost); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+    nq_cost copy;
+    if(nq_flatten_unlocked_on()) {
+        if(!atomic_load_explicit(&nq_prepared,memory_order_acquire)) {
+            nq_sub_lock(0);
+            if(!atomic_load_explicit(&nq_prepared,memory_order_relaxed)) { void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; objc_autoreleasePoolPop(pool); atomic_store_explicit(&nq_prepared,1,memory_order_release); }
+            pthread_mutex_unlock(&g_sub_mu);
+        }
+        nq_cost cost=nq_cost_begin();
+        for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
+        copy=nq_cost_end(cost);
+    } else {
+        // Legacy path (DM_NVN_FLATTEN_UNLOCKED=0): holds g_sub_mu during flatten (with mid-node lending via DM_NVN_SUB_YIELD).
+        nq_sub_lock(0); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
+        for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
+        copy=nq_cost_end(cost); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+    }
     atomic_fetch_add_explicit(&nq_stat_submits,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_wall_ns,copy.wall,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_cpu_ns,copy.cpu,memory_order_relaxed);
     int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
     nvn_cap_queue(q->serial,waits);

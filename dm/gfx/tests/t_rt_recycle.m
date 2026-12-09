@@ -65,9 +65,9 @@ static uint64_t fake_avail(void) { return g_fake_avail; }
 // at most 32 MB of them wait; with 8 GB (an iPhone in the usual case) and on the Mac, all of them, under 256 MB; DM_NVN_RT_RECYCLE_CAP fixes the cap whatever the headroom
 static void cap_cases(pool_t *pool) {
     const char *e = getenv("DM_NVN_RT_RECYCLE_CAP"); int64_t fixed = e && *e ? (int64_t)atoll(e) << 20 : -1;
-    CHECK(rh_cap_for(8ull << 30) == 256u << 20 && rh_cap_for(3ull << 30) == 256u << 20, "3 GB of headroom or more: 256 MB");
+    CHECK(rh_cap_for(8ull << 30) == 256u << 20 && rh_cap_for(2ull << 30) == 256u << 20, "2 GB of headroom or more: 256 MB");
     CHECK(rh_cap_for(1ull << 30) == 32u << 20 && rh_cap_for(200ull << 20) == 32u << 20, "1 GB or less: 32 MB");
-    CHECK(rh_cap_for(2ull << 30) == 144u << 20, "2 GB: half way, 144 MB");
+    CHECK(rh_cap_for(1536ull << 20) == 144u << 20, "1.5 GB: half way, 144 MB");
     int lt0 = g_tu_low_trim; g_tu_low_trim = 0;   // the cap alone: 512 MB of headroom would begin a low spell, whose trim (DM_NVN_LOW_TRIM) lets every heap waiting go
     for (int round = 0; round < 3; round++) {
         uint64_t avail = round == 0 ? 0 : round == 1 ? 512ull << 20 : 8ull << 30;   // 0: no headroom source (the Mac)
