@@ -704,9 +704,10 @@ static void nq_end(nq_job *j) { if(j->last && j->last->kind==NQ_COMMANDS && !j->
 static void nq_push_ptr(nq_job *j,const uint8_t *a,op_hdr h) {
     p_push_const_ptr r; if(h.size<8+sizeof r) return; memcpy(&r,a,sizeof r);
     if(!r.src || r.size<4 || r.size>DMSH_PUSH_SIZE || (uint32_t)r.offset+r.size>DMSH_PUSH_BLOCKS*DMSH_PUSH_SIZE) return;
-    _Alignas(8) uint8_t rec[8+sizeof(p_push_const)+DMSH_PUSH_SIZE+8]={0}; uint32_t sz=(uint32_t)((8+sizeof(p_push_const)+r.size+7)&~(size_t)7);
+    _Alignas(8) uint8_t rec[8+sizeof(p_push_const)+DMSH_PUSH_SIZE+8]; uint32_t sz=(uint32_t)((8+sizeof(p_push_const)+r.size+7)&~(size_t)7);
     op_hdr o={OP_PUSH_CONST,sz}; p_push_const pc={.compute=r.compute,.offset=r.offset,.size=r.size}; memcpy(rec,&o,8); memcpy(rec+8,&pc,sizeof pc);
     memcpy(rec+8+sizeof pc,(const void *)(uintptr_t)r.src,r.size);
+    size_t used=8+sizeof pc+r.size; if(used<sz) memset(rec+used,0,sz-used);
     nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) { n=nq_append(j,NQ_COMMANDS); nq_spare_take(n); }
     nq_bytes(n,rec,sz);
 }

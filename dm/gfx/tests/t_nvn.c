@@ -363,7 +363,7 @@ int main(void) {
         for (int i = 0; i < 120; i++) v[i] = i < 12 ? 8.5 : 8;
         EXPECT("  1.25 x p90 over 1.1 x the peak (us)", 10000, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
         for (int i = 0; i < 120; i++) v[i] = 15;
-        EXPECT("  capped at 0.8 of the period (us)", 13333, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
+        EXPECT("  capped at 0.9 of the period (us)", 15000, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
         for (int i = 0; i < 120; i++) v[i] = 0.1;
         EXPECT("  at least 0.1 of the period (us)", 1667, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
         EXPECT("  and 1 ms at a short period (us)", 1000, llround(nvn_rtw_size_ms(v, 120, 8.3333) * 1000));

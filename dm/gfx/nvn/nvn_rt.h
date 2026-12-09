@@ -13,7 +13,7 @@
 #include <mach/mach.h>
 enum { NVN_RTW_WIN = 120 };
 #define NVN_RTW_FLOOR 0.1   // of the period, and at least 1 ms
-#define NVN_RTW_CAP 0.8     // of the period: the acquiring thread may declare 0.9 of it beside these two
+#define NVN_RTW_CAP 0.9     // of the period: matches the acquiring thread's 0.9 cap (hle_nvn.c) so heavy replay frames (13.3-15 ms under CLPC floor) do not overrun and spill to E-cores
 #define NVN_RTW_START 0.5   // of the period, until the first window is measured
 typedef struct nvn_rtw {
     const char *name;           // the thread's name, for the log

@@ -63,17 +63,22 @@ int main(void) { @autoreleasepool {
     pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = mem, .size = POOL_SIZE, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
     mtl_pool_add(mem, POOL_SIZE); nvn_dirty_add_range(mem, POOL_SIZE);
     printf("source budget: %zu MiB\n", up_src_budget() >> 20);
+    int pools0 = g_npool; uint64_t gen0 = atomic_load(&g_pool_gen);
 
     upl small[8]; uint64_t made; unsigned batches;
     for (int i = 0; i < 8; i++) make(&small[i], mem, &pool, (size_t)i << 20, 256, 128 + 16 * i, i);
     upload_all(small, 8, &made, &batches);
     printf("small: %llu source buffers for 8 textures, %u batches\n", (unsigned long long)made, batches);
     CHECK("one zero-copy source buffer per texture in one batch", made == 8 && batches == 1);
+    CHECK("up_big_src creates no big-pool chunks on small uploads", g_nbig == 1 && g_npool == pools0);
+    CHECK("up_big_src does not bump g_pool_gen on small uploads", atomic_load(&g_pool_gen) == gen0);
 
     upl big[3];   // 64 MB each: the third's staging no longer fits the batch's 128 MB, so taking it flushes the batch
     for (int i = 0; i < 3; i++) make(&big[i], mem, &pool, (size_t)(16 + 72 * i) << 20, 4096, 4096, 100 + i);
     upload_all(big, 3, &made, &batches);
     printf("big: %llu source buffers for 3 textures, %u batches\n", (unsigned long long)made, batches);
+    CHECK("up_big_src creates no big-pool chunks on 64 MiB uploads", g_nbig == 1 && g_npool == pools0);
+    CHECK("up_big_src does not bump g_pool_gen on 64 MiB uploads", atomic_load(&g_pool_gen) == gen0);
     if (up_src_budget()) {
         CHECK("the source budget splits before each 64 MiB texture", batches == 3);
         CHECK("each texture needs only the source buffer in its own batch", made == 3);
