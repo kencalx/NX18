@@ -306,6 +306,7 @@ HMMA_BODY = '''{
     const int f = int(%(fl)s), k = ((f >> 8) & 7) * 2, xs = ((f >> 12) & 31) * 2, ys = ((f >> 17) & 31) * 2, ks = ((f >> 22) & 31) * 2;
     const bool areuse = f & 1, cslot = f & 2, dslot = f & 4, czero = f & 8, adirect = %(adirect)s, agather = %(agather)s, afromd = f & 128, dkeep = f & 2048, donly = f & (1 << 27), bmovm = f & (1 << 28);
     const bool btake = bmode >= 0 && (bmode & 1), bfill = bmode >= 0 && !(bmode & 1); const int bk = (bmode >> 1) * 2;
+    const bool uses_scratch = !btake || (!areuse && !adirect && !afromd) || (!cslot && !czero);
     uint g = uint(%(lane)s) >> 2, t = uint(%(lane)s) & 3;
     if (!areuse && agather) {
         // The row of LDSM matrix lane / 8 whose address this lane holds, 16 bytes, to where A's register that holds that matrix lies (q: A0..A3, rows 8 (q & 1), words 4 (q >> 1))
@@ -318,7 +319,7 @@ HMMA_BODY = '''{
     if (!btake && bmovm) { s[128 + g * 8 + t] = uint(%(bx0)s); s[128 + g * 8 + 4 + t] = uint(%(bx1)s); }   // B = the matrices before MOVM.MT88 as they lie (loaded untransposed below)
     else if (!btake) { s[128 + g * 8 + t] = uint(%(b0)s); s[128 + g * 8 + 4 + t] = uint(%(b1)s); }
     if (!cslot && !czero) { s[192 + g * 4 + t] = uint(%(acc0)s); s[192 + (g + 8) * 4 + t] = uint(%(acc1)s); }
-    if (!btake || (!areuse && !adirect && !afromd) || (!cslot && !czero)) simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (uses_scratch) simdgroup_barrier(mem_flags::mem_threadgroup);
     if (!areuse && adirect) {
         threadgroup half* x = %(shm_base)s + (int(simd_broadcast(uint(%(aaddr)s), ushort(0))) >> 1);
         const ulong st = ulong(uint(%(astr)s) >> 1); const bool tr = f & 32;
@@ -353,9 +354,9 @@ HMMA_BODY = '''{
     for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }   // the first block's rounding
     simdgroup_multiply_accumulate(f0, am[1], b1, c0); simdgroup_multiply_accumulate(f1, am[3], b1, c1);
     for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }
-    if (dslot) { acc[k] = c0; acc[k + 1] = c1; simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
+    if (dslot) { acc[k] = c0; acc[k + 1] = c1; if (uses_scratch) simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
     if (dkeep) { dk[ks] = c0; dk[ks + 1] = c1; }   // a later call's A (FlagAFromD)
-    if (donly) { simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
+    if (donly) { if (uses_scratch) simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
     simdgroup_store(c0, h + 384, 8, ulong2(0, 0)); simdgroup_store(c1, h + 384, 8, ulong2(0, 8));
     simdgroup_barrier(mem_flags::mem_threadgroup);
     uint d0 = s[192 + g * 4 + t], d1 = s[192 + (g + 8) * 4 + t];
@@ -366,17 +367,25 @@ HMMA_BODY = '''{
 
 HMMA_ARGS = ['lane', 'blk', 'a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'acc0', 'acc1', 'fl', 'aaddr', 'ao0', 'ao1', 'ao2', 'ao3', 'astr', 'bx0', 'bx1', 'd1']
 
-HMMA_CALL = re.compile(r'\bdmsh_hmma16816_f16\(([^()]*)\)')
+HMMA_CALL_HEAD = re.compile(r'\bdmsh_hmma16816_f16\(')
 
 TG_ARRAY = re.compile(r'^[ \t]+threadgroup (spvUnsafeArray<uint, \d+>) (\w+);[ \t]*$', re.M)
 
-def split_params(text):   # commas inside template arguments (spvUnsafeArray<uint, N>) do not separate parameters
+def split_params(text):   # commas inside template arguments (spvUnsafeArray<uint, N>) or nested calls do not separate parameters
     params, depth, cur = [], 0, ''
     for ch in text + ',':
-        depth += {'<': 1, '>': -1}.get(ch, 0)
+        depth += {'<': 1, '>': -1, '(': 1, ')': -1}.get(ch, 0)
         if ch == ',' and depth == 0: params.append(cur.strip()); cur = ''
         else: cur += ch
     return params
+
+
+def _iter_hmma_calls(msl):
+    """Yield (start, end, args_text) for every balanced dmsh_hmma16816_f16(...) call in msl."""
+    for m in HMMA_CALL_HEAD.finditer(msl):
+        end = dmsh_side._close(msl, m.end(), '(', ')')
+        if end < 0: raise ValueError('dmsh_hmma16816_f16: unclosed call')
+        yield m.start(), end, msl[m.end():end - 1]
 
 BRACE = re.compile(r'[{}]')
 
@@ -537,19 +546,42 @@ static inline __attribute__((always_inline)) bool dm_lg_go(thread uint& n, devic
 # be left out where it repeats. B's trip is a fifth of a chain whose A and C stay in the SIMD-group (1.147 ms with none, 24 threadgroups of 4 SIMD-groups, as these networks run)
 HMMA_COPY = re.compile(r'(?:as_type<\w+>|int|uint|float|half|short|ushort)?\((\w+)\)|(\w+)')
 
+_HMMA_CAST = re.compile(r'^(?:as_type<\w+>|int|uint|float|half|short|ushort)\(')
+_HMMA_IDENT = re.compile(r'^[A-Za-z_]\w*$')
+_HMMA_CBUF_LOAD = re.compile(r'^\(\*spvDescriptorSet0\.[a-z]+_c\d+\)\._m0\[\d+\](?:\.[xyzw]|\[\d+\])$')
+_HMMA_INT_LIT = re.compile(r'^-?(?:0x[0-9a-fA-F]+|\d+)u?$')
+_HMMA_FLAG_EXPR = re.compile(r'^[0-9xXa-fA-FuU \t|&<>()+^-]+$')
+
 HMMA_DECL = re.compile(r'^[ \t]*(?:const[ \t]+)?[A-Za-z_]\w*(?:<[^<>;]*>)?[ \t]+(\w+)[ \t]*=[ \t]*([^;\n]+);', re.M)
 
 HMMA_WRITE = re.compile(r'\b(\w+)[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)|\+\+[ \t]*(\w+)|\b(\w+)[ \t]*\+\+|--[ \t]*(\w+)|\b(\w+)[ \t]*--|&[ \t]*(\w+)')
 
+
+def _unwrap_hmma_casts(expr):
+    """Peel balanced outer parentheses and scalar cast wrappers (as_type<T>(...), int(...), uint(...), float(...), ...)."""
+    s = expr.strip()
+    for _ in range(16):
+        if s.startswith('(') and s.endswith(')') and dmsh_side._close(s, 1, '(', ')') == len(s):
+            s = s[1:-1].strip()
+            continue
+        m = _HMMA_CAST.match(s)
+        if m and s.endswith(')') and dmsh_side._close(s, m.end(), '(', ')') == len(s):
+            s = s[m.end():-1].strip()
+            continue
+        break
+    return s
+
+
 def hmma_bslots(msl, open_at, end, fcalls, writers):
-    """The calls of one function (open_at, end: its braces; fcalls: (match, arguments) in text order) → {call start: slot * 2 (keeps its B) or slot * 2 + 1 (takes it)}.
-    Two calls have the same B when their B arguments are the same variables after following copies (x, as_type<T>(x), int(x) ...) down to a variable written once in the function
-    and declared at its top level, so that its value is the same everywhere after its declaration. A variable a call writes (an out argument: the helper's D1, an argument of a
-    function with a non-const thread reference, one whose address is taken) is written more than once by that count. The first call of a B that stands at the function's top level
-    keeps its two matrices in a slot, and the calls of that B after it in the text take them: a statement at the top level runs before everything written after it"""
+    """The calls of one function (open_at, end: its braces; fcalls: (call_start, arguments) in text order) → {call start: slot * 2 (keeps its B) or slot * 2 + 1 (takes it)}.
+    Two calls have the same B when their B arguments resolve through single-write copies / nested scalar casts down to the same top-level variable, the same
+    dispatch-immutable constant-buffer word read, or the same integer literal. Calls with FlagBMovm (bit 28) key on (bx0, bx1) separately from raw (b0, b1).
+    A variable a call writes (an out argument: the helper's D1, an argument of a function with a non-const thread reference, one whose address is taken) is
+    written more than once by that count. The first call of a B that stands at the function's top level keeps its two matrices in a slot, and the calls of that B
+    after it in the text take them: a statement at the top level runs before everything written after it"""
     body = msl[open_at:end]
     writes = collections.Counter(next(g for g in w.groups() if g) for w in HMMA_WRITE.finditer(body))
-    for c, args in fcalls: writes[args[HMMA_ARGS.index('d1')]] += 1
+    for _, args in fcalls: writes[args[HMMA_ARGS.index('d1')]] += 1
     for name in writers:
         for w in re.finditer(r'\b%s\(' % name, body):
             paren_depth, j = 1, w.end()
@@ -560,19 +592,55 @@ def hmma_bslots(msl, open_at, end, fcalls, writers):
     def depth(pos): k = bisect.bisect_left(at, pos) - 1; return depth_after[k] if k >= 0 else 0   # 1: the function's top level
     decls = {}
     for d in HMMA_DECL.finditer(body): decls.setdefault(d.group(1), (d.group(2).strip(), d.start(1) + open_at))
-    def canon(name):
-        for _ in range(64):
-            if writes[name] != 1 or name not in decls: return None
-            init, pos = decls[name]
-            m = HMMA_COPY.fullmatch(init)
-            inner = m and (m.group(1) or m.group(2))
-            if not inner or inner[0].isdigit(): return name if depth(pos) == 1 else None
-            name = inner
+
+    def resolve_const_int(expr):
+        cur = _unwrap_hmma_casts(expr)
+        for _ in range(32):
+            if _HMMA_INT_LIT.fullmatch(cur):
+                return int(cur.rstrip('uU'), 0)
+            if _HMMA_FLAG_EXPR.fullmatch(cur) and re.search(r'\d', cur):
+                try: return int(eval(re.sub(r'(\d+)[uU]\b', r'\1', cur), {'__builtins__': {}}, {}))
+                except Exception: return None
+            if not _HMMA_IDENT.fullmatch(cur) or writes[cur] != 1 or cur not in decls:
+                return None
+            cur = _unwrap_hmma_casts(decls[cur][0])
         return None
+
+    def canon(expr):
+        cur = expr.strip()
+        for _ in range(64):
+            inner = _unwrap_hmma_casts(cur)
+            if _HMMA_CBUF_LOAD.fullmatch(inner):
+                return ('cbuf', re.sub(r'\s+', '', cur))
+            if _HMMA_INT_LIT.fullmatch(inner):
+                return ('lit', int(inner.rstrip('uU'), 0))
+            if not _HMMA_IDENT.fullmatch(inner):
+                return None
+            name = inner
+            if writes[name] != 1 or name not in decls:
+                return None
+            init, pos = decls[name]
+            next_inner = _unwrap_hmma_casts(init)
+            if _HMMA_CBUF_LOAD.fullmatch(next_inner):
+                return ('cbuf', re.sub(r'\s+', '', init))
+            if _HMMA_INT_LIT.fullmatch(next_inner):
+                return ('lit', int(next_inner.rstrip('uU'), 0))
+            if _HMMA_IDENT.fullmatch(next_inner):
+                cur = next_inner
+                continue
+            return ('var', name) if depth(pos) == 1 else None
+        return None
+
     by_b = collections.defaultdict(list)
-    for c, args in fcalls:
-        k = (canon(args[HMMA_ARGS.index('b0')]), canon(args[HMMA_ARGS.index('b1')]))
-        if None not in k: by_b[k].append(c.start())
+    for c_start, args in fcalls:
+        fl_val = resolve_const_int(args[HMMA_ARGS.index('fl')])
+        if fl_val is None:
+            continue
+        if fl_val & (1 << 28):
+            k = ('movm', canon(args[HMMA_ARGS.index('bx0')]), canon(args[HMMA_ARGS.index('bx1')]))
+        else:
+            k = ('raw', canon(args[HMMA_ARGS.index('b0')]), canon(args[HMMA_ARGS.index('b1')]))
+        if None not in k: by_b[k].append(c_start)
     modes, slot = {}, 0
     for starts in by_b.values():
         first = next((i for i, st in enumerate(starts) if depth(st) == 1), None)
@@ -601,24 +669,24 @@ def hmma_msl(msl):
     # shaders 578 s of one core. A call's function opens at the last line holding only a brace that ends before the call (overlapping ones included, as rfind would find them)
     opens = [o.start() for o in FUNC_OPEN.finditer(msl)]
     calls, callers, ends = [], {}, {}
-    for c in HMMA_CALL.finditer(msl):
-        if m.start() <= c.start() <= body_end: continue
-        k = bisect.bisect_right(opens, c.start() - 3) - 1
+    for c_start, c_end, c_args in _iter_hmma_calls(msl):
+        if m.start() <= c_start <= body_end: continue
+        k = bisect.bisect_right(opens, c_start - 3) - 1
         open_at = opens[k] + 1 if k >= 0 else 0
         if open_at > 0 and open_at not in ends: ends[open_at] = block_end(msl, open_at)
-        if open_at <= 0 or ends[open_at] < c.start(): raise ValueError('dmsh_hmma16816_f16: a call outside a function body')
+        if open_at <= 0 or ends[open_at] < c_start: raise ValueError('dmsh_hmma16816_f16: a call outside a function body')
         if open_at not in callers:
-            scratch = split_params(c.group(1))[-1]
+            scratch = split_params(c_args)[-1]
             arrays = [(t, n) for t, n in TG_ARRAY.findall(msl, open_at, ends[open_at]) if n != scratch]
             callers[open_at] = arrays[0] if len(arrays) == 1 else None
-        calls.append((c, open_at))
+        calls.append((c_start, c_end, c_args, open_at))
     if not calls: return msl
     shared = set(callers.values())
     direct = len(shared) == 1 and None not in shared
     writers = {f.group(1) for f in re.finditer(r'\b(\w+)\(([^()]*)\)\s*\{', msl) if re.search(r'\bthread (?!const\b)[\w<>, ]+&', f.group(2)) and f.group(1) != 'dmsh_hmma16816_f16'}
     modes = {}
     for open_at in callers:
-        modes.update(hmma_bslots(msl, open_at, ends[open_at], [(c, split_params(c.group(1))) for c, o in calls if o == open_at], writers))
+        modes.update(hmma_bslots(msl, open_at, ends[open_at], [(cs, split_params(ca)) for cs, _, ca, o in calls if o == open_at], writers))
     nb = max([2] + [(v // 2 + 1) * 2 for v in modes.values()])
     extra = (', thread simdgroup_half8x8 (&acc)[16], thread simdgroup_half8x8 (&am)[4], thread simdgroup_half8x8 (&bm)[%d], thread simdgroup_half8x8 (&dk)[48], const int bmode' % nb
              + (', threadgroup %s& dm_shm' % next(iter(shared))[0] if direct else ''))
@@ -626,7 +694,7 @@ def hmma_msl(msl):
              shm_base='(threadgroup half*)&dm_shm[0]' if direct else '(threadgroup half*)nullptr', shm_words='(threadgroup uint*)&dm_shm[0]' if direct else '(threadgroup uint*)nullptr')
     # Edits of the original text, applied from its end: the helper itself, each call's added arguments (the caller's matrices and shared memory), each caller's matrices
     edits = [(m.start(), body_end + 1, '\n%s dmsh_hmma16816_f16(%s%s)\n%s' % (m.group(1), m.group(2), extra, HMMA_BODY % v))]   # spirv-cross has it inlined (always_inline, the line before)
-    edits += [(c.end() - 1, c.end() - 1, ', dm_acc, dm_am, dm_bm, dm_dk, %d' % modes.get(c.start(), -1) + (', ' + callers[open_at][1] if direct else '')) for c, open_at in calls]
+    edits += [(c_end - 1, c_end - 1, ', dm_acc, dm_am, dm_bm, dm_dk, %d' % modes.get(c_start, -1) + (', ' + callers[open_at][1] if direct else '')) for c_start, c_end, _, open_at in calls]
     edits += [(open_at + 2, open_at + 2, '    simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[%d], dm_dk[48];\n' % nb) for open_at in callers]
     for a, b, text in sorted(edits, key=lambda e: e[0], reverse=True):
         msl = msl[:a] + text + msl[b:]

@@ -8,6 +8,7 @@
 // The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
 #include <stdatomic.h>
 #include <errno.h>
+#include <math.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
 #if !TARGET_OS_IPHONE
@@ -194,15 +195,17 @@ HLE_FORCE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", "launch parameter: what the 
         return 1;
     }
     uint8_t p[256]; size_t len = 0; char spec[512]; strlcpy(spec, DM_GAME_LAUNCH_PARAM, sizeof spec);
-    for (char *t = strtok(spec, " "); t && len < sizeof p - 8; t = strtok(NULL, " ")) {
+    for (char *save = NULL, *t = strtok_r(spec, " ", &save); t && len < sizeof p - 8; t = strtok_r(NULL, " ", &save)) {
         if (!strcmp(t, "lang8")) { uint64_t v = h_oe_GetLang(); memcpy(p + len, &v, 8); len += 8; }
         else if (!strncmp(t, "f32:", 4)) { float v = strtof(t + 4, NULL); memcpy(p + len, &v, 4); len += 4; }
         else if (!strncmp(t, "u32:", 4)) { uint32_t u = (uint32_t)strtoul(t + 4, NULL, 0); memcpy(p + len, &u, 4); len += 4; }
-        else if (!strncmp(t, "hex:", 4)) for (const char *h = t + 4; h[0] && h[1] && len < sizeof p; h += 2) { unsigned b; sscanf(h, "%2x", &b); p[len++] = (uint8_t)b; }
+        else if (!strncmp(t, "hex:", 4)) for (const char *h = t + 4; h[0] && h[1] && len < sizeof p; h += 2) { unsigned b = 0; if (sscanf(h, "%2x", &b) == 1) p[len++] = (uint8_t)b; }
         else LOG("[RED] launch_param: field %s not understood", t);
     }
+    if (!buf) return 0;
     if (len > n) len = n;
-    memcpy(buf, p, len); if (out) *out = len;
+    if (len) memcpy(buf, p, len);
+    if (out) *out = len;
     LOG("oe::TryPopLaunchParameter: %zu bytes from the profile (%s)", len, DM_GAME_LAUNCH_PARAM);
     return 1;
 }
@@ -270,7 +273,7 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
         char *pp = NULL, *pe = NULL, *pv = NULL;
         if (asprintf(&pp, "%s/launch_param.bin", dir) < 0 || asprintf(&pe, "DM_LAUNCH_PARAM=%s", pp) < 0 || asprintf(&pv, "DM_PREV_PROGRAM=%d", (int)(DM_GAME_PROGRAM_ID & 0xf)) < 0) die("%s: out of memory", call);
         FILE *po = fopen(pp, "wb");
-        if (!po || (n && fwrite(param, n, 1, po) != 1)) LOG("[RED] %s: cannot write %s", call, pp);
+        if (!po || (n && param && fwrite(param, n, 1, po) != 1)) LOG("[RED] %s: cannot write %s", call, pp);
         if (po) fclose(po);
         free(pp); env[k++] = pe; env[k++] = pv;
     }
@@ -287,7 +290,8 @@ static int oe_plan(int index, const void *param, size_t n, int relaunch, prog_pl
         LOG("%s: this program ends and starts again", call);
         return 1;
     }
-    static char *tsv; FILE *fp = fopen(pf, "rb");
+    static char *tsv; free(tsv); tsv = NULL;
+    FILE *fp = fopen(pf, "rb");
     long sz = fp && !fseek(fp, 0, SEEK_END) ? ftell(fp) : -1;   // -1: no file, or one that cannot seek
     if (sz >= 0 && (tsv = calloc(1, (size_t)sz + 1))) { fseek(fp, 0, SEEK_SET); if (fread(tsv, 1, (size_t)sz, fp) != (size_t)sz) tsv[0] = 0; }
     if (fp) fclose(fp);
@@ -326,7 +330,8 @@ __attribute__((weak)) void front_program_handoff(int index, const char *name) { 
 static void oe_start(int index, const void *param, size_t n, int relaunch) {
     if (relaunch) { index = 0; param = NULL; n = 0; }
     const char *what = relaunch ? "oe::RequestToRelaunchApplication" : "oe::ExecuteProgram";
-    char hex[3 * 32 + 1] = "", call[192]; for (size_t i = 0; i < n && i < 32; i++) snprintf(hex + 3 * i, 4, " %02x", ((const uint8_t *)param)[i]);
+    char hex[3 * 32 + 1] = "", call[192];
+    if (param) for (size_t i = 0; i < n && i < 32; i++) snprintf(hex + 3 * i, 4, " %02x", ((const uint8_t *)param)[i]);
     if (relaunch) snprintf(call, sizeof call, "%s", what); else snprintf(call, sizeof call, "%s(%d, %zu bytes of parameters:%s)", what, index, n, hex);
     int cur = (int)(DM_GAME_PROGRAM_ID & 0xf);
     dm_gfx_quit_begin();   // this program ends: the pipeline archive starts writing now, beside the iPhone's notice (front_program_handoff, 1.5-3 s), and the exit waits for the rest
@@ -339,7 +344,7 @@ static void oe_start(int index, const void *param, size_t n, int relaunch) {
         const char *name = prog_name(index); int32_t ix = name ? index : 0;
         if (!name) LOG("[RED] %s: this application has no such program here; its first program starts instead", call);
         FILE *fp = fopen(rec, "wb");
-        if (!fp || fwrite(&ix, 4, 1, fp) != 1 || (name && n && fwrite(param, n, 1, fp) != 1)) LOG("[RED] %s: cannot write DM_EXEC_OUT %s", call, rec);
+        if (!fp || fwrite(&ix, 4, 1, fp) != 1 || (name && n && param && fwrite(param, n, 1, fp) != 1)) LOG("[RED] %s: cannot write DM_EXEC_OUT %s", call, rec);
         if (fp) fclose(fp);
         LOG("%s: program %d recorded, this program ends", call, ix);
         front_program_handoff(ix, prog_name(ix));
@@ -474,10 +479,14 @@ static void script_bg(int on) {
     else { dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); dm_audio_suspend(0); dm_focus_set(2); dm_focus_set(1); }
 }
 static void *oe_script(void *arg) {
-    char *buf = arg; uint64_t t0 = now_ns();
-    for (char *save, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+    char *buf = arg;
+    if (!buf) return NULL;
+    uint64_t t0 = now_ns();
+    for (char *save = NULL, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
         char key[16]; int v; double at;
         if (sscanf(tok, "%15[a-z]=%d@%lf", key, &v, &at) != 3) die("DM_OE_SCRIPT entry '%s' should be key=value@seconds", tok);
+        if (!isfinite(at) || at < 0.0) at = 0.0;
+        if (at > 86400.0) at = 86400.0;
         uint64_t due = t0 + (uint64_t)(at * 1e9), now = now_ns();
         if (due > now) usleep((useconds_t)((due - now) / 1000));
         if (!strcmp(key, "focus")) dm_focus_set(v);
@@ -485,6 +494,7 @@ static void *oe_script(void *arg) {
         else if (!strcmp(key, "bg")) script_bg(v);
         else die("DM_OE_SCRIPT unknown key '%s' (focus / opmode / bg)", key);
     }
+    free(buf);
     return NULL;
 }
 static void oe_script_start(void) {
@@ -504,9 +514,10 @@ HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue;
     pthread_once(&g_oe_once, oe_script_start);
     pthread_mutex_lock(&g_mq_lock);
     int ok = g_mqn > 0;
-    if (ok) { *msg = g_mq[g_mqh]; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
+    uint32_t popped_m = 0;
+    if (ok) { popped_m = g_mq[g_mqh]; if (msg) *msg = popped_m; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
     pthread_mutex_unlock(&g_mq_lock);
-    if (ok) LOG("oe notification popped by the game: %u", *msg);   // state changes are rare, printing each one does not flood the log
+    if (ok) LOG("oe notification popped by the game: %u", popped_m);   // state changes are rare, printing each one does not flood the log
     mq_ev_sync();   // signalled again while notifications remain, cleared when the queue is empty (also a signal left behind by a pop that found it empty)
     return ok;
 }
@@ -560,6 +571,7 @@ HLE_FORCE("_ZN2nn2oe26IsLanguageSelectionLimitedEv", "language selection limit (
 
 // nn::util::Uuid 16 bytes: a fixed local value (only used to tell devices apart locally, networking is cut)
 HLE_FORCE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", "pseudo device ID; a fixed host value", void, h_oe_GetDevId, uint8_t *uuid) {
+    if (!uuid) return;
     static const uint8_t k[16] = {0x78, 0x62, 0x6c, 0x00, 0x53, 0x57, 0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x31, 0x30, 0x30, 0x31};
     memcpy(uuid, k, 16);
 }

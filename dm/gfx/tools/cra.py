@@ -39,7 +39,9 @@ def crc64(tab, c, v):   # the crc32x / crc32cx instruction: no inversion before 
 def stem(path):   # the key's input: the first up to 4 characters of the last path element, up to its first '.' or '_', as a big-endian number
     e = path.rsplit('/', 1)[-1]
     n = min((i for i in (e.find('.'), e.find('_'), 4) if i >= 0), default=4)
-    return int.from_bytes(e[:n].encode('latin1'), 'big')
+    try: raw = e[:n].encode('latin1')
+    except UnicodeEncodeError as ex: raise Error(f'{path}: non-latin1 key stem') from ex
+    return int.from_bytes(raw, 'big')
 
 
 def key(path):
@@ -76,8 +78,10 @@ def unscramble(path, raw):
 
 
 def text_end(nro):
-    if nro[0x10:0x14] != b'NRO0': raise Error('not an NRO')
-    return struct.unpack_from('<I', nro, 0x24)[0] & ~3
+    if len(nro) < 0x28 or nro[0x10:0x14] != b'NRO0': raise Error('not an NRO')
+    end = struct.unpack_from('<I', nro, 0x24)[0] & ~3
+    if end > len(nro): raise Error(f'NRO text end {end:#x} exceeds {len(nro):#x}')
+    return end
 
 
 def adrp_add(w, i, reg):   # the address adrp + add build in reg at instructions i, i + 1, or None
@@ -107,7 +111,7 @@ def index_of(nro):
                 for reg in range(31):
                     if (a := adrp_add(w, k, reg)) is not None: sums = a
     if table is None or sums is None: raise Error('this NRO has no CRA file table (or another layout of it)')
-    for i in range(len(w) - 4):   # ldrsb w, [x, #3]; tbnz; and; adrp; add
+    for i in range(len(w) - 5):   # ldrsb w, [x, #3]; tbnz; and; adrp; add; ldr
         if w[i] & 0xfffffc00 == 0x39c00c00 and w[i + 1] & 0xff000000 == 0x37000000 and (w[i + 2] & 0xfffffc00) == 0x92401c00:
             for reg in range(31):
                 if (a := adrp_add(w, i + 3, reg)) is not None and w[i + 5] & 0xffe0fc00 == 0xf8607800:
@@ -145,17 +149,26 @@ class Index2021:
     def __init__(self, nro):
         self.d = nro
         self.table = index_2021(nro)
+        if not 0 <= self.table <= len(nro) - 4: raise Error('the 2021 file table lies outside the NRO')
         first = struct.unpack_from('<i', nro, self.table)[0]
         if first >= 0 or first % 4: raise Error('the 2021 file table does not start with its records\' distance')
         self.count = -first // 4   # the records follow the table
+        if self.table + self.count * 4 > len(nro): raise Error('the 2021 file table runs past the end of the NRO')
 
     def rec(self, i):
-        return self.table - struct.unpack_from('<i', self.d, self.table + i * 4)[0]
+        if not 0 <= i < self.count: raise Error(f'file {i}: record index out of range')
+        off = self.table + i * 4
+        if not 0 <= off <= len(self.d) - 4: raise Error(f'file {i}: table entry out of bounds')
+        r = self.table - struct.unpack_from('<i', self.d, off)[0]
+        if not 0 <= r <= len(self.d) - 0x12: raise Error(f'file {i}: record at {r:#x} out of bounds')
+        return r
 
     def chars(self, i, r):
         d = self.d; o = r + 0x11; k = (i & 15) + 1; out = bytearray()
-        while d[o]:
+        n = len(d)
+        while o < n and d[o]:
             out.append(REV8[d[o]] ^ k); o += 1
+        if o >= n: raise Error(f'file {i}: unterminated path record')
         return out
 
     def name(self, i):
@@ -163,10 +176,13 @@ class Index2021:
         k = i
         while need:
             back = struct.unpack_from('<H', d, r)[0]
-            if not back: raise Error(f'file {i}: a path prefix with no record behind it')
+            if not back or back > k: raise Error(f'file {i}: a path prefix with no record behind it')
             k -= back; r = self.rec(k)
             have = min(need, d[r + 2])
-            out[have:need] = self.chars(k, r)[:need - have]
+            if have >= need: raise Error(f'file {i}: cyclic or non-decreasing path prefix at record {k}')
+            seg = self.chars(k, r)
+            if len(seg) < need - have: raise Error(f'file {i}: short path prefix at record {k}')
+            out[have:need] = seg[:need - have]
             need = have
         return out.decode('latin1')
 
@@ -185,7 +201,9 @@ def keys_2021(path):   # the 16 key bytes of a file, as they lie over each of it
     st = path.rfind('/') + 1; q = st; kb = bytearray()
     if st >= len(path): raise Error(f'{path}: no last path element to take the key from')
     for _ in range(8):
-        kb.append(REV8[ord(path[q])]); q += 1
+        ch = ord(path[q])
+        if ch >= 256: raise Error(f'{path}: non-latin1 character in key stem')
+        kb.append(REV8[ch]); q += 1
         if q >= len(path) or path[q] == '.': q = st
     k = int.from_bytes(kb, 'big')
     return (k ^ KEY_A).to_bytes(8, 'little') + (k ^ KEY_B).to_bytes(8, 'little')
@@ -206,28 +224,46 @@ class Index:
     def __init__(self, nro):
         self.d = nro
         self.table, self.count, self.sums, self.names = index_of(nro)
+        if self.count < 0 or not 0 <= self.table <= len(nro) - self.count * 2:
+            raise Error('the CRA file table lies outside the NRO')
 
     def rec(self, i):
-        return self.table + struct.unpack_from('<h', self.d, self.table + i * 2)[0] + i * 18 + self.count * 2
+        if not 0 <= i < self.count: raise Error(f'file {i}: record index out of range')
+        off = self.table + i * 2
+        if not 0 <= off <= len(self.d) - 2: raise Error(f'file {i}: table entry out of bounds')
+        r = self.table + struct.unpack_from('<h', self.d, off)[0] + i * 18 + self.count * 2
+        if not 0 <= r <= len(self.d) - 0x10: raise Error(f'file {i}: record at {r:#x} out of bounds')
+        return r
 
     def name(self, i):
-        d = self.d; r = self.rec(i); need = d[r + 2]; out = bytearray(need)
+        d = self.d; n = len(d); r = self.rec(i); need = d[r + 2]; out = bytearray(need)
         if need:
-            k = i - struct.unpack_from('<H', d, r)[0]
+            back = struct.unpack_from('<H', d, r)[0]
+            if not back or back > i: raise Error(f'file {i}: a path prefix with no record behind it')
+            k = i - back
             while True:
                 s = self.rec(k); have = min(need, d[s + 2])
+                if have >= need: raise Error(f'file {i}: cyclic or non-decreasing path prefix at record {k}')
+                if s + 0xd + (need - have) > n: raise Error(f'file {i}: path prefix runs past NRO end')
                 for j in range(need - have): out[have + j] = (k - d[s + 0xd + j]) & 0x7f
                 need = have
                 if not need: break
-                k -= struct.unpack_from('<H', d, s)[0]
+                back = struct.unpack_from('<H', d, s)[0]
+                if not back or back > k: raise Error(f'file {i}: a path prefix with no record behind it')
+                k -= back
         o = r + 0xd
-        while d[o]:
+        while o < n and d[o]:
             out.append((i - d[o]) & 0x7f); o += 1
+        if o >= n: raise Error(f'file {i}: unterminated path record')
         sfx = d[r + 3]
         if sfx < 0x80 and self.names is not None:
-            o = struct.unpack_from('<Q', d, self.names + sfx * 8)[0]
-            while d[o]:
+            so = self.names + sfx * 8
+            if not 0 <= so <= n - 8: raise Error(f'file {i}: suffix pointer out of bounds')
+            o = struct.unpack_from('<Q', d, so)[0]
+            if not 0 <= o < n: raise Error(f'file {i}: suffix string out of bounds')
+            while o < n and d[o]:
                 out.append((sfx - d[o]) & 0x7f); o += 1
+            if o >= n: raise Error(f'file {i}: unterminated suffix string')
         parts = []
         for c in out.decode('latin1').split('/'):
             parts.append(c.replace('$', parts[-1]) if parts else c)
@@ -240,19 +276,25 @@ class Index:
             size = struct.unpack_from('<I', self.d, r + 4)[0] ^ 0xff00ff00
             if not size: continue
             off = (struct.unpack_from('<Q', self.d, r + 8)[0] & 0xffffffffff) ^ 0xff00ff00ff
-            out.append((i, self.name(i), size, off, struct.unpack_from('<I', self.d, self.sums + i * 4)[0], LAYOUT))
+            sum_off = self.sums + i * 4
+            if not 0 <= sum_off <= len(self.d) - 4: raise Error(f'file {i}: checksum entry out of bounds')
+            out.append((i, self.name(i), size, off, struct.unpack_from('<I', self.d, sum_off)[0], LAYOUT))
         return out
 
 
 def read(f, entry):
     """A file's bytes from the open archive, unscrambled and checked (the checksum covers whole blocks; the last block's tail past the size is padding)"""
     i, path, size, off, want, layout = entry
+    if off < 0 or size < 0: raise Error(f'{path}: invalid offset or size')
     f.seek(off)
     if layout == LAYOUT_2021:
         plain = plain_2021(path, f.read(size))
         if len(plain) != size or zlib.crc32(plain) ^ SUM_2021 != want: raise Error(f'{path}: the checksum differs')
         return plain
-    plain, total = unscramble(path, f.read((size + 15) & ~15))
+    need = (size + 15) & ~15
+    raw = f.read(need)
+    if len(raw) < need: raise Error(f'{path}: truncated CRA file')
+    plain, total = unscramble(path, raw)
     if ((total >> 32) ^ total) & 0xffffffff != want: raise Error(f'{path}: the checksum differs')
     return plain[:size]
 
@@ -287,16 +329,26 @@ def narc_members(d, where='NARC'):
     return out
 
 
-def lz_undo(d, at):   # kinds 0x50 and 0x60 (nro0+0x1237f04): flag bytes, each negated and read from its high bit (1 a match, 0 a literal); a flag byte 0 is 8 literals; a distance 0 ends
+LZ4_RATIO = 255   # an LZ4 block expands at most about 255 times (each extra match-length byte adds 255)
+MMMM_DEPTH = 8
+MAX_UNDO = 64 << 20   # 64 MiB ceiling for a single unpacked CRA/NARC member
+
+
+def lz_undo(d, at, limit=None):   # kinds 0x50 and 0x60 (nro0+0x1237f04): flag bytes, each negated and read from its high bit (1 a match, 0 a literal); a flag byte 0 is 8 literals; a distance 0 ends
     out = bytearray(); n = len(d)
+    ratio_cap = max(4 << 20, 512 * max(n - at, 1))
+    cap = min(MAX_UNDO, ratio_cap) if limit is None else min(MAX_UNDO, limit, ratio_cap)
     try:
         while at < n:
             f = d[at]; at += 1
             if not f:
+                if at + 8 > n: raise Error('an LZ stream cut inside a token')
+                if len(out) + 8 > cap: raise Error(f'an LZ member expands beyond {cap} bytes')
                 out += d[at:at + 8]; at += 8; continue
             f = -f & 0xff
             for bit in range(7, -1, -1):
                 if not f >> bit & 1:
+                    if len(out) + 1 > cap: raise Error(f'an LZ member expands beyond {cap} bytes')
                     out.append(d[at]); at += 1; continue
                 lo, hi = d[at], d[at + 1]
                 dist = lo >> 4 | hi << 4
@@ -307,14 +359,11 @@ def lz_undo(d, at):   # kinds 0x50 and 0x60 (nro0+0x1237f04): flag bytes, each n
                 else: ln = d[at + 2] + 0x10; at += 3
                 s = len(out) - dist
                 if s < 0: raise Error('an LZ distance before the start')
+                if len(out) + ln > cap: raise Error(f'an LZ member expands beyond {cap} bytes')
                 for k in range(ln): out.append(out[s + k])
     except IndexError:
         raise Error('an LZ stream cut inside a token') from None
     return bytes(out)
-
-
-LZ4_RATIO = 255   # an LZ4 block expands at most about 255 times (each extra match-length byte adds 255)
-MMMM_DEPTH = 8
 
 
 def zstd_mod():
@@ -323,9 +372,10 @@ def zstd_mod():
     return zstd
 
 
-def undo(d, _depth=0):
+def undo(d, _depth=0, _budget=None):
     """A member, unpacked by the kind in its first byte, as the game does (nro0+0x1237c80). Anything else is the member itself"""
     if not d: return d
+    budget = [MAX_UNDO] if _budget is None else _budget
     k = d[0]
     if k == 0x4d and d[:4] == b'MMMM':   # chunks of any kind: u32 total, u32 count, u32 length of each, 16-aligned
         if _depth >= MMMM_DEPTH: raise Error('MMMM chunks nested too deeply')
@@ -337,25 +387,49 @@ def undo(d, _depth=0):
         for i in range(n):
             s = struct.unpack_from('<I', d, 12 + 4 * i)[0]
             if at + s > len(d): raise Error(f'MMMM chunk {i} past the end')
-            out.append(undo(d[at:at + s], _depth + 1)); at += (s + 15) & ~15
+            part = undo(d[at:at + s], _depth + 1, budget)
+            budget[0] -= len(part)
+            if budget[0] < 0: raise Error('MMMM chunks expand beyond the decode limit')
+            out.append(part); at += (s + 15) & ~15
         return b''.join(out)
     if k == 0x94 and len(d) >= 8:
         size = struct.unpack_from('<I', d, 4)[0]
-        if size > LZ4_RATIO * (len(d) - 8): raise Error(f'an LZ4 member of {len(d) - 8} bytes that would expand to {size}')   # more than LZ4 can encode: not an allocation to make
+        if size > min(budget[0], LZ4_RATIO * (len(d) - 8)): raise Error(f'an LZ4 member of {len(d) - 8} bytes that would expand to {size}')   # more than LZ4 can encode: not an allocation to make
         try: return lz4.block.decompress(d[8:], uncompressed_size=size)
         except lz4.block.LZ4BlockError as e: raise Error(f'an LZ4 member: {e}') from None
     if k == 0x5a and d[:4] == b'Z\0\0\0':
         if len(d) < 8: raise Error(f'a zstd member header cut at {len(d)} of 8 bytes')
         zstd = zstd_mod()
-        try: return zstd.decompress(d[8:])
+        cap = min(budget[0], max(4 << 20, 1024 * (len(d) - 8)))
+        dec = zstd.ZstdDecompressor()
+        try: out = dec.decompress(d[8:], max_length=cap + 1)
         except zstd.ZstdError as e: raise Error(f'a zstd member: {e}') from None
-    if k == 0x50 and len(d) >= 8: return lz_undo(d, 8)
-    if k == 0x60 and len(d) >= 4: return lz_undo(d, 4)
+        if len(out) > cap or not dec.eof: raise Error(f'a zstd member expands beyond {cap} bytes')
+        return out
+    if k == 0x50 and len(d) >= 8: return lz_undo(d, 8, budget[0])
+    if k == 0x60 and len(d) >= 4: return lz_undo(d, 4, budget[0])
     if k in (0x70, 0x80) and len(d) >= 0x10: return d[0x10:]
     if k in (0, 0x10, 0x20, 0x30) and len(d) >= 0x10:
-        try: return zlib.decompress(d[0x10:], -15 if k == 0x30 else 47)
+        cap = min(budget[0], max(4 << 20, 1032 * (len(d) - 0x10)))
+        dec = zlib.decompressobj(-15 if k == 0x30 else 47)
+        try: out = dec.decompress(d[0x10:], cap + 1)
         except zlib.error: return d   # a member that only starts with such a byte
+        if len(out) > cap or not dec.eof: raise Error(f'a zlib member expands beyond {cap} bytes')
+        return out
     return d
+
+
+def _safe_extract_path(root, member_path):
+    """Resolve member_path under root, rejecting absolute paths, NUL bytes, and '..' traversal."""
+    if not member_path or '\0' in member_path: raise Error(f'invalid archive member path: {member_path!r}')
+    norm = member_path.replace('\\', '/')
+    if norm.startswith('/') or (len(norm) >= 2 and norm[1] == ':'): raise Error(f'absolute archive member path: {member_path!r}')
+    parts = [c for c in norm.split('/') if c and c != '.']
+    if not parts or any(c == '..' for c in parts): raise Error(f'path traversal in archive member: {member_path!r}')
+    root_abs = os.path.abspath(root)
+    dst = os.path.abspath(os.path.join(root_abs, *parts))
+    if os.path.commonpath([root_abs, dst]) != root_abs: raise Error(f'path traversal in archive member: {member_path!r}')
+    return dst
 
 
 def main():
@@ -365,7 +439,7 @@ def main():
         for e in idx.files():
             print(f'{e[0]}\t{e[1]}\t{e[2]}\t{e[3]:#x}')
             if len(sys.argv) > 3:
-                p = os.path.join(sys.argv[3], e[1]); os.makedirs(os.path.dirname(p), exist_ok=True)
+                p = _safe_extract_path(sys.argv[3], e[1]); os.makedirs(os.path.dirname(p), exist_ok=True)
                 with open(p, 'wb') as o: o.write(read(f, e))
 
 

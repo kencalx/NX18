@@ -2836,8 +2836,8 @@ static int pool_res(int i) {
         [g_dead_pools addObject:gb];
         g_pools[i].gbuf = nil; g_pools[i].gbuf_a = g_pools[i].gbuf_b = 0;
         if (g_pools[i].gbuf_res) { g_pools[i].gbuf_res = 0; g_pool_res_n--; }
-        pool_gone_release_one(gb);
         if (addr_meets(g_pools[i].lo, g_pools[i].hi)) gmem_pgen_bump(1);
+        pool_gone_release_one(gb);
     }
     pool_res_mark(i, t_tex_upload_lookup ? UNW_RE_UPLOAD : UNW_RE_OTHER);
     res_add(g_pools[i].buf); g_pools[i].res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1);
@@ -27298,6 +27298,8 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         attach_kind(a, R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i], 0);
         id<MTLTexture> t = a.texture; NSUInteger alv = a.level, asl = a.slice; a.texture = nil; a.resolveTexture = nil;
         if (!t || bcrt_is(t) || !(t.usage & MTLTextureUsageShaderWrite) || pcm_srgb(t.pixelFormat)) PCM_NO(6);
+        // Multi-mip pyramids (1440x810..2048x2048) get ShaderWrite for their sub-mips (pcm_usage_ex); keep pcm_maxpx() on the attached mip unless this is an uncompressed resolution family
+        if (mip_extent(t.width, alv) * mip_extent(t.height, alv) > pcm_maxpx()) { NvImageHeap *fo = fam_owner(root, NULL); if (!fo || fo->compressed) PCM_NO(4); }
         if (gsb_target(R.rt.color[i])) { gsb_mask |= (uint8_t)(1u << i); gsb_base[i] = t; gsb_lv[i] = (unsigned)alv; gsb_sl[i] = (unsigned)asl; }
         if (alv || asl || t.textureType != MTLTextureType2D) { t = mtl_view(t, t.pixelFormat, MTLTextureType2D, NSMakeRange(alv, 1), NSMakeRange(asl, 1)); if (t) defer_obj_release(t); }   // held until the GPU is done: an argument table keeps nothing alive, and a view freed early gave its ID to another texture, which the kernel then wrote (Breath of the Wild's hearts)
         if (!t) PCM_NO(7);

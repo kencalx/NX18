@@ -63,7 +63,7 @@ DM_LINE(_Atomic uint64_t, g_preps);
 #define g_preps (g_preps_line_.g_preps)
 static _Atomic uint64_t g_adds_total;
 static _Atomic int g_live, g_live_peak;   // number of registered pools and peak (for the memory readout line)
-void nvn_dirty_stat(int *live, int *peak, int *cap) { *live = atomic_load(&g_live); *peak = atomic_load(&g_live_peak); *cap = MAX_RANGE; }
+void nvn_dirty_stat(int *live, int *peak, int *cap) { if (live) *live = atomic_load(&g_live); if (peak) *peak = atomic_load(&g_live_peak); if (cap) *cap = MAX_RANGE; }
 static _Atomic int g_overflow_logged;
 DM_LINE(pthread_mutex_t, g_slot_mu, PTHREAD_MUTEX_INITIALIZER);   // Pool creation, retirement and protection serialize descriptor lifetime; the page-fault path does not touch this mutex
 #define g_slot_mu (g_slot_mu_line_.g_slot_mu)
@@ -89,6 +89,10 @@ static void mp(uintptr_t a, size_t len, int prot) {
 }
 
 static mach_timebase_info_data_t g_tb;   // obtained when the host loads (dirty_init; the fault path only multiplies and divides)
+static inline uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+    if (!denom) return 0;
+    return (ticks / denom) * numer + ((ticks % denom) * numer) / denom;
+}
 static _Atomic int g_busy_red;
 // Wait for this page to leave BUSY. Returns 1 = it has left; 0 = waited past the limit (reported red once). Usable in a signal handler: only atomic reads, mach_absolute_time and sched_yield
 static int busy_wait(range_t *r, uintptr_t p) {
@@ -96,7 +100,7 @@ static int busy_wait(range_t *r, uintptr_t p) {
     for (unsigned n = 1; atomic_load(&r->state[p]) == PG_BUSY; n++) {
         if (n & 0x3ff) continue;
         uint64_t now = mach_absolute_time(); if (!t0) t0 = now;
-        if ((now - t0) * g_tb.numer / g_tb.denom > (uint64_t)BUSY_WAIT_MS * 1000000ull) {
+        if (ticks_to_ns(now - t0, g_tb.numer, g_tb.denom) > (uint64_t)BUSY_WAIT_MS * 1000000ull) {
             if (!atomic_exchange(&g_busy_red, 1)) LOG("[RED] dirty-page tracking: page %p stuck 'busy' for over %d ms (the thread changing its protection has not finished), no longer waiting", (void *)(rb(r) + (p << g_shift)), BUSY_WAIT_MS);
             return 0; }
         sched_yield();
@@ -144,7 +148,7 @@ static range_t *find_span(uintptr_t start, size_t length) {
     static _Thread_local cached_span_t recent_spans[SPAN_CACHE_SIZE];
     static _Thread_local unsigned next_cache_slot;
     uintptr_t end = start + length;
-    if (end < start) return NULL;
+    if (!length || end < start) return NULL;
     uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
 
     if (!(epoch & 1)) {
@@ -304,6 +308,7 @@ static inline void ist(_Atomic uintptr_t *v, uintptr_t x) { atomic_store_explici
 // Slots whose indexed range overlaps [a, e), at most IDX_HITS of them, in hit[]: how many; -1 when the index cannot answer (off, changing under every try, or too many). Usable in the signal handler
 static int idx_find(uintptr_t a, uintptr_t e, uint32_t *hit) {
     if (!atomic_load_explicit(&g_idx_on, memory_order_acquire)) return -1;
+    if (e <= a) return 0;
     for (int tries = 0; tries < IDX_TRIES; tries++) {
         idx_t *x = &g_idx[atomic_load_explicit(&g_idx_cur, memory_order_acquire) & 1];
         uint64_t s = atomic_load_explicit(&x->seq, memory_order_acquire);
@@ -406,9 +411,15 @@ static int fault_slot_seq(int i, uintptr_t a, uint64_t *rw_seq) {
                     uintptr_t q = p + cnt;
                     if (atomic_load_explicit(&r->tag[q], memory_order_relaxed) != NVN_WP_PKG_UP) break;
                     if (sp && atomic_load_explicit(&sp[q], memory_order_relaxed)) break;
-                    uint8_t qst = PG_NONE;
-                    if (!take_page(r, q, &qst)) break;
+                    uint8_t qst = PG_PROT;
+                    if (!atomic_compare_exchange_strong(&r->state[q], &qst, PG_BUSY)) break;
                     cnt++;
+                }
+                if (atomic_load_explicit(&g_range_epoch, memory_order_acquire) != ep) {
+                    for (uint32_t c = 1; c < cnt; c++) atomic_store(&r->state[p + c], PG_PROT);
+                    atomic_store(&r->state[p], st);
+                    unpin(r);
+                    return -1;
                 }
                 mp(pa, (size_t)cnt << g_shift, PROT_READ | PROT_WRITE);
                 for (uint32_t c = 0; c < cnt; c++) { stamp_page(r, p + c); sparse_note(r, p + c); atomic_store(&r->state[p + c], PG_NONE); }
@@ -431,10 +442,11 @@ DM_LINE(_Atomic uint64_t, g_fault_calls);   // write faults the hook was called 
 DM_LINE(_Atomic uint64_t, g_fault_ticks);
 #define g_fault_ticks (g_fault_ticks_line_.g_fault_ticks)
 static int on_fault_(uintptr_t a) {
+    if (a == UINTPTR_MAX) return 0;
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t done = atomic_load(&g_mp_done), rw_seq = 0; int ours = 0;
         uint32_t hit[IDX_HITS]; int k = idx_find(a, a + 1, hit), n = atomic_load(&g_nr);   // an indexed slot is below g_nr (counted before it is indexed)
-        if (k == 1 && (int)hit[0] < n) ours = fault_slot_seq((int)hit[0], a, &rw_seq);
+        if (k == 1 && (int)hit[0] < n) { int r = fault_slot_seq((int)hit[0], a, &rw_seq); if (r < 0) continue; ours = r; }
         else if (k >= 0) { for (int j = 0; j < k; j++) if ((int)hit[j] < n) ours |= fault_slot((int)hit[j], a, &rw_seq); }
         else for (int i = 0; i < n; i++) ours |= fault_slot(i, a, &rw_seq);   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
         if (ours) return 1;
@@ -630,7 +642,7 @@ void nvn_dirty_close(void) {
     g_nopen = 0;
     pthread_mutex_unlock(&g_slot_mu);
 }
-void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed) { *opened = atomic_load(&g_opened); *changed = atomic_load(&g_open_changed); }
+void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed) { if (opened) *opened = atomic_load(&g_opened); if (changed) *changed = atomic_load(&g_open_changed); }
 // Find a live range containing cur, preferring one that covers all of [cur, end)
 // or otherwise the one extending furthest toward end. Caller holds g_slot_mu.
 static range_t *find_prefix_locked(uintptr_t cur, uintptr_t end) {
@@ -671,9 +683,9 @@ static range_t *pin_prefix(uintptr_t cur, uintptr_t end) {
     return NULL;
 }
 int nvn_dirty_tracked(const void *addr, size_t len) {
+    if (!len) return 0;
     uintptr_t a = (uintptr_t)addr;
     if (find_span(a, len)) return 1;
-    if (!len) return 0;
     uintptr_t end = a + len;
     if (end < a) return 0;
     for (uintptr_t cur = a; cur < end; ) {
@@ -698,7 +710,7 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, int spa
     if (mode == PROT_STICKY) {
         for (uintptr_t i = p; i <= q; i++) r->ref[i] = REF_STICKY;
     } else if (mode == PROT_HOLD) {
-        for (uintptr_t i = p; i <= q; i++) if (r->ref[i] < REF_STICKY - 1) r->ref[i]++;
+        for (uintptr_t i = p; i <= q; i++) if (r->ref[i] < REF_STICKY) r->ref[i]++;
     }
     // Consecutive pages are merged into one mprotect (per-page calls reach thousands per frame on the first upload of large textures; character select page startup frame 5: 4888 calls).
     // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing.
@@ -888,6 +900,8 @@ static int range_dirty(range_t *r, uintptr_t lo, uintptr_t hi, uint64_t stamp) {
 }
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
+    const void *local_span = NULL;
+    if (!span) span = &local_span;
     uintptr_t a = (uintptr_t)addr, end = a + len;
     if (end < a) return 1;
     range_t *r = pin_span((range_t *)*span, a, len);
@@ -917,7 +931,8 @@ int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_
 // every generation store moves it after the store (stamp_page), so a store this look did not see moves it past w for good (each value is a fresh one of the clock), and so do the
 // range's removal and its registration over other memory. A texture ID keeps the pair to skip its next look (nvn_mtl.m tex_by_id, DM_NVN_TEX_SEQ)
 int nvn_dirty_since_seq(const void *span, const void *addr, size_t len, uint64_t stamp, const void **wp, uint64_t *w) {
-    *wp = NULL; *w = 0;
+    if (wp) *wp = NULL;
+    if (w) *w = 0;
     if (!len) return 0;
     uintptr_t a = (uintptr_t)addr;
     if (a + len < a) return 1;
@@ -929,7 +944,7 @@ int nvn_dirty_since_seq(const void *span, const void *addr, size_t len, uint64_t
         uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
         for (uintptr_t i = p; i <= q && !wr; i++) wr = atomic_load(&r->gen[i]) > stamp;
     }
-    if (!wr) { *wp = (const void *)&r->wseq; *w = s; }   // the slot's memory stays for the run (range blocks are never freed)
+    if (!wr) { if (wp) *wp = (const void *)&r->wseq; if (w) *w = s; }   // the slot's memory stays for the run (range blocks are never freed)
     unpin(r);
     return wr;
 }
@@ -937,6 +952,8 @@ int nvn_dirty_since_seq(const void *span, const void *addr, size_t len, uint64_t
 // memory (hle_nvn.c nvn_sparse_since_runs, nvn_mtl.m pkg_sparse_clean) mostly lie in pools the game does not write between two looks, and each run read every page's generation
 int nvn_dirty_since_last(const void **span, const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
+    const void *local_span = NULL;
+    if (!span) span = &local_span;
     uintptr_t a = (uintptr_t)addr;
     if (a + len < a) return 1;
     range_t *r = pin_span((range_t *)*span, a, len); *span = r;
@@ -978,7 +995,7 @@ size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, ui
     for (uintptr_t i = p; i <= q; i++) {
         if (!before && atomic_load(&r->gen[i]) <= stamp) continue;
         uintptr_t lo = rb(r) + (i << g_shift), hi = lo + g_pg; int mine = 0;
-        for (int k = 0; k < nex && !mine; k++) mine = ex[k][0] < hi && ex[k][1] > lo;
+        if (ex && nex > 0) for (int k = 0; k < nex && !mine; k++) mine = ex[k][0] < ex[k][1] && ex[k][0] < hi && ex[k][1] > lo;
         if (mine) continue;
         if (!n++ && first) *first = lo < a ? a : lo;
     }
@@ -988,14 +1005,14 @@ size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, ui
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total) {
     int n = atomic_load(&g_nr), active = 0;
     for (int i = 0; i < n; i++) active += live_at(i) != 0;
-    *live = active; *used_slots = n; *adds_total = atomic_load(&g_adds_total);
+    if (live) *live = active; if (used_slots) *used_slots = n; if (adds_total) *adds_total = atomic_load(&g_adds_total);
 }
 void nvn_dirty_fault_stats(uint64_t *calls, uint64_t *ns) {
-    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    *calls = atomic_load_explicit(&g_fault_calls, memory_order_relaxed); *ns = atomic_load_explicit(&g_fault_ticks, memory_order_relaxed) * tb.numer / tb.denom;
+    if (calls) *calls = atomic_load_explicit(&g_fault_calls, memory_order_relaxed);
+    if (ns) *ns = ticks_to_ns(atomic_load_explicit(&g_fault_ticks, memory_order_relaxed), g_tb.numer, g_tb.denom);
 }
 int nvn_dirty_index_on(void) { return atomic_load(&g_idx_on); }
-void nvn_dirty_stats(uint64_t *faults, uint64_t *preps) { *faults = atomic_load(&g_faults); *preps = atomic_load(&g_preps); }
+void nvn_dirty_stats(uint64_t *faults, uint64_t *preps) { if (faults) *faults = atomic_load(&g_faults); if (preps) *preps = atomic_load(&g_preps); }
 void nvn_dirty_fault_by(uint64_t faults[NVN_WP_N], uint64_t prot_pages[NVN_WP_N]) {
     for (int i = 0; i < NVN_WP_N; i++) {
         if (faults) faults[i] = atomic_load_explicit(&g_fault_by[i], memory_order_relaxed);
@@ -1003,6 +1020,6 @@ void nvn_dirty_fault_by(uint64_t faults[NVN_WP_N], uint64_t prot_pages[NVN_WP_N]
     }
 }
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) {
-    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    *calls = atomic_load(&g_mp_calls); *pages = atomic_load(&g_mp_pages); *ns = atomic_load(&g_mp_ticks) * tb.numer / tb.denom;
+    if (calls) *calls = atomic_load(&g_mp_calls); if (pages) *pages = atomic_load(&g_mp_pages);
+    if (ns) *ns = ticks_to_ns(atomic_load(&g_mp_ticks), g_tb.numer, g_tb.denom);
 }

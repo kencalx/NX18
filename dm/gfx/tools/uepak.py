@@ -43,7 +43,7 @@
 #        uepak.py job <RomFS> <main NSO> <work dir> [<Mac host> <rewritten modules>]   the shader code archives of every pak, and an Oodle job of their Oodle-compressed shaders (LZ4 ones
 #                                                                       decoded at once); IoStore shader libraries (UE 5.6) decoded at once through the game's Oodle in the host (OodleHost)
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
-import json, os, re, struct, sys
+import json, os, posixpath, re, struct, sys
 from typing import cast
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
@@ -280,6 +280,7 @@ def code_keys(img, lo):
     """32-byte keys that main's code stores from two 16-byte literals: stp qA, qB, [x0] after ldr qA / qB, each from an adrp page plus its offset, within 8 instructions before it.
     UE_REGISTER_ENCRYPTION_KEY's callback copies a 32-byte array into its argument, and clang may split the array into two 16-byte constants that do not lie side by side
     (DRAGON QUEST III HD-2D Remake: main+0xa3fd24 is adrp, adrp, ldr q0, ldr q1, stp q0, q1, [x0], ret), so no window of main holds the key"""
+    lo = max(0, min(lo, len(img)))
     w = struct.unpack_from(f'<{lo // 4}I', img)
     out = []
     for i, x in enumerate(w):
@@ -294,7 +295,7 @@ def code_keys(img, lo):
                 half[y & 31] = page[y >> 5 & 31] + (y >> 10 & 0xFFF) * 16
             else: page.pop(y & 31, None); half.pop(y & 31, None)   # anything else that may write the register ends what it held
         a, b = half.get(x & 31), half.get(x >> 10 & 31)
-        if a is not None and b is not None and a + 16 <= len(img) and b + 16 <= len(img): out.append(img[a:a + 16] + img[b:b + 16])
+        if a is not None and b is not None and 0 <= a <= len(img) - 16 and 0 <= b <= len(img) - 16: out.append(img[a:a + 16] + img[b:b + 16])
     return out
 
 def find_key(img, lo, hi, pak, first=()):
@@ -358,11 +359,16 @@ class Pak:
             self.count = len(self.files)
             return
         self.mount = r.fstr(); self.count = r.take('<i')
+        if self.count < 0: raise ValueError(f'{path}: negative pak entry count {self.count}')
         if self.version in LEGACY:   # one FPakEntry per file, kept as parsed
             self.files = {}
             for _ in range(self.count):
                 name = r.fstr(); off, size, raw, meth = r.take('<qqqB' if short else '<qqqi'); r.raw(20)
-                blocks = [r.take('<qq') for _ in range(r.take('<i'))] if meth else []
+                if meth:
+                    nblk = r.take('<i')
+                    if nblk < 0: raise ValueError(f'{path}: negative compression block count {nblk}')
+                    blocks = [r.take('<qq') for _ in range(nblk)]
+                else: blocks = []
                 e, bsz = r.take('<BI'); head = self.stored_header + (4 + 16 * len(blocks) if meth else 0)
                 if self.version < 5: blocks = [(s - off, t - s) for s, t in blocks]
                 else: blocks = [(s, t - s) for s, t in blocks]
@@ -375,9 +381,13 @@ class Pak:
         self.enc = r.raw(r.take('<i'))
         if r.take('<i'): raise ValueError(f'{path}: unencoded entries are not read')
         d = R(self.read_at(doff, dsz, enc), what=f'{path}: the directory index'); self.files = {}
-        for _ in range(d.take('<i')):
+        ndirs = d.take('<i')
+        if ndirs < 0: raise ValueError(f'{path}: negative directory count {ndirs}')
+        for _ in range(ndirs):
             dn = d.fstr()
-            for _ in range(d.take('<i')): fn = d.fstr(); self.files[(dn + fn).lstrip('/')] = d.take('<i')
+            nfiles = d.take('<i')
+            if nfiles < 0: raise ValueError(f'{path}: negative file count {nfiles}')
+            for _ in range(nfiles): fn = d.fstr(); self.files[(dn + fn).lstrip('/')] = d.take('<i')
     def read_at(self, off, n, enc):
         if enc and not self.key: raise ValueError(f'{self.path}: {n:#x} encrypted bytes at {off:#x} and no key was given')
         b = read_range(self.f, off, (n + 15) & ~15 if enc else n, self.path)
@@ -514,6 +524,7 @@ def lz4_shaders(b, a):
     import lz4.block
     out = []
     for off, size, raw, _ in a['shaders']:
+        if off < 0 or a['code'] + off + size > len(b): return None
         c = b[a['code'] + off:a['code'] + off + size]
         if size == raw: out.append(c); continue
         if raw > LZ4_RATIO * len(c): return None   # more than an LZ4 block of this size can hold
@@ -526,8 +537,11 @@ def lz4_shaders(b, a):
 TOC_MAGIC, IO_SHADER_LIBRARY, IO_SHADER_CODE = b'-==--==--==--==-', 8, 9   # EIoChunkType in Unreal Engine 5 (TOC version 4 and later; 4.27 numbers its chunk types otherwise)
 IO_EXPORT_BUNDLE, IO_EXPORT_BUNDLE_427 = 1, 2   # a cooked package's exports: EIoChunkType in Unreal Engine 5 (TOC version 4 and later), in Unreal Engine 4.27 (TOC version 3)
 
+MAX_UCAS_PARTS = 1024
+
 def _ucas_paths(path, parts):
     base = path[:-5] if path.endswith('.utoc') else path
+    if not 0 <= parts <= MAX_UCAS_PARTS: raise ValueError(f'{path}: invalid IoStore partition count {parts}')
     return [base + ('.ucas' if not k else f'_s{k}.ucas') for k in range(max(parts, 1))]
 
 def toc_ucas_paths(path):
@@ -537,7 +551,8 @@ def toc_ucas_paths(path):
             head = f.read(144)
         if len(head) >= 56 and head[:16] == TOC_MAGIC:
             nparts = struct.unpack_from('<I', head, 52)[0]
-            return _ucas_paths(os.fspath(path), nparts)
+            if 1 <= nparts <= MAX_UCAS_PARTS:
+                return _ucas_paths(os.fspath(path), nparts)
     except OSError:
         pass
     return _ucas_paths(os.fspath(path), 1)
@@ -551,15 +566,21 @@ class Toc:
     (5 + 5 bytes, big-endian), the perfect hash seeds and overflow list (u32 each), the blocks (5-byte offset, 3-byte stored size, 3-byte raw size, u8 method; little-endian), the method names"""
     def __init__(self, path, key=None):
         b = open(path, 'rb').read()
-        if b[:16] != TOC_MAGIC: raise ValueError(f'{path}: not an IoStore TOC')
+        if len(b) < 100 or b[:16] != TOC_MAGIC: raise ValueError(f'{path}: not an IoStore TOC')
         self.path, self.key, self.version = path, key, b[16]
         hsz, n, nblk, bsz, nmeth, mlen, self.block_size, dsz, nparts = struct.unpack_from('<9I', b, 20)
         if bsz != 12: raise ValueError(f'{path}: compression block entries of {bsz} bytes')
+        if hsz < 100 or hsz > len(b): raise ValueError(f'{path}: invalid TOC header size {hsz:#x}')
+        if not self.block_size: raise ValueError(f'{path}: zero TOC compression block size')
+        if nparts > MAX_UCAS_PARTS: raise ValueError(f'{path}: invalid TOC partition count {nparts}')
         self.encrypted, self.parts = b[80] >> 1 & 1, nparts
         self.key_guid = b[64:80]
         nseeds = struct.unpack_from('<I', b, 84)[0] if self.version >= 4 else 0
         self.part_size = struct.unpack_from('<Q', b, 88)[0] if self.version >= 3 and nparts > 1 else 1 << 64
+        if not self.part_size: raise ValueError(f'{path}: zero TOC partition size')
         nover = struct.unpack_from('<I', b, 96)[0] if self.version >= 5 else 0
+        need_bytes = 22 * n + 4 * nseeds + 4 * nover + 12 * nblk + mlen * nmeth
+        if need_bytes > len(b) - hsz: raise ValueError(f'{path}: TOC tables ({need_bytes:#x} bytes) exceed file ({len(b) - hsz:#x})')
         o = hsz; self.ids = [b[o + 12 * i:o + 12 * i + 12] for i in range(n)]; o += 12 * n
         self.ranges = [(int.from_bytes(b[o + 10 * i:o + 10 * i + 5], 'big'), int.from_bytes(b[o + 10 * i + 5:o + 10 * i + 10], 'big')) for i in range(n)]; o += 10 * n + 4 * nseeds + 4 * nover
         self.blocks = []
@@ -570,7 +591,10 @@ class Toc:
         self.methods = [b[o + mlen * i:o + mlen * (i + 1)].rstrip(b'\0').decode('latin1') for i in range(nmeth)]
         o += mlen * nmeth
         # the directory index follows unless a signature comes first (flag 4); an encrypted container's (flag 2) is encrypted with the data's key (DRAGON BALL Sparking! ZERO), b'' without it
-        d = b[o:o + dsz] if b[80] & 8 and not b[80] & 4 else b''
+        if b[80] & 8 and not b[80] & 4:
+            if dsz > len(b) - o: raise ValueError(f'{path}: TOC directory index ({dsz:#x} bytes) runs past EOF')
+            d = b[o:o + dsz]
+        else: d = b''
         self.dir_index = (aes_decrypt(key, d + bytes(-len(d) % 16))[:len(d)] if key else b'') if d and self.encrypted else d
         self.index = {c: i for i, c in enumerate(self.ids)}; self.files = {}
     def of_type(self, t):
@@ -588,16 +612,33 @@ class Toc:
         pakchunk2-17 mount at ../../../SparkingZERO/Content/L10N/<language>/…, the others at ../../../); {} when the container has none"""
         if not self.dir_index: return {}
         r = R(self.dir_index, what=f'{self.path}: the directory index'); mount = r.fstr()
-        dirs = [r.take('<4I') for _ in range(r.count())]; files = [r.take('<3I') for _ in range(r.count())]
-        strs = [r.fstr() for _ in range(r.count())]
+        ndirs = r.count()
+        if ndirs < 0: raise ValueError(f'{self.path}: negative directory index dir count {ndirs}')
+        dirs = [r.take('<4I') for _ in range(ndirs)]
+        nfiles = r.count()
+        if nfiles < 0: raise ValueError(f'{self.path}: negative directory index file count {nfiles}')
+        files = [r.take('<3I') for _ in range(nfiles)]
+        nstrs = r.count()
+        if nstrs < 0: raise ValueError(f'{self.path}: negative directory index string count {nstrs}')
+        strs = [r.fstr() for _ in range(nstrs)]
         out, none = {}, 0xffffffff; todo = [(0, '')] if dirs else []
+        seen_dirs, seen_files = set(), set()
         while todo:
-            d, at = todo.pop(); name, child, sib, f = dirs[d]
+            d, at = todo.pop()
+            if d >= len(dirs) or d in seen_dirs: raise ValueError(f'{self.path}: invalid or cyclic directory entry {d}')
+            seen_dirs.add(d)
+            name, child, sib, f = dirs[d]
+            if name != none and name >= len(strs): raise ValueError(f'{self.path}: directory string index {name} out of range')
             here = at + strs[name] + '/' if name != none else at
             if sib != none: todo.append((sib, at))
             if child != none: todo.append((child, here))
-            while f != none: nm, f, chunk = files[f]; out[chunk] = here + strs[nm]
-        return {c: re.sub(r'^(\.\./)+', '', os.path.normpath(mount + v)) for c, v in out.items()}
+            while f != none:
+                if f >= len(files) or f in seen_files: raise ValueError(f'{self.path}: invalid or cyclic file entry {f}')
+                seen_files.add(f)
+                nm, f, chunk = files[f]
+                if nm >= len(strs): raise ValueError(f'{self.path}: file string index {nm} out of range')
+                out[chunk] = here + strs[nm]
+        return {c: re.sub(r'^(\.\./)+', '', posixpath.normpath((mount + v).replace('\\', '/'))).lstrip('/') for c, v in out.items()}
     def ucas(self, part):
         if part not in self.files: self.files[part] = open(self.path[:-5] + ('.ucas' if not part else f'_s{part}.ucas'), 'rb')
         return self.files[part]
@@ -605,18 +646,29 @@ class Toc:
         """Chunk i's bytes; Oodle blocks need decode(block bytes, raw length) → bytes (the game's own decoder, OodleHost)"""
         # TOC metadata is unencrypted. Check the selected chunk here: a patch can replace an encrypted library or refer to an encrypted group-only container.
         if self.encrypted and not self.key: raise ValueError(f'{self.path}: the container is encrypted and no key was given')
+        if not 0 <= i < len(self.ranges): raise ValueError(f'{self.path}: chunk index {i} out of range')
         off, ln = self.ranges[i]; first = off // self.block_size; out = []
-        for k in range(first, (off + ln - 1) // self.block_size + 1 if ln else first):
-            at, size, raw, m = self.blocks[k]; f = self.ucas(at // self.part_size); f.seek(at % self.part_size)
-            d = f.read((size + 15) & ~15 if self.encrypted else size)
+        last = (off + ln - 1) // self.block_size + 1 if ln else first
+        if last > len(self.blocks): raise ValueError(f'{self.path}: chunk {i} blocks {first}..{last} exceed {len(self.blocks)}')
+        for k in range(first, last):
+            at, size, raw, m = self.blocks[k]; f = self.ucas(at // self.part_size)
+            nread = (size + 15) & ~15 if self.encrypted else size
+            d = read_range(f, at % self.part_size, nread, f'{self.path}: chunk {i} block {k}')
             if self.encrypted: d = aes_decrypt(self.key, d)[:size]
+            if m > len(self.methods): raise ValueError(f'{self.path}: block {k} names unknown compression method {m}')
             meth = self.methods[m - 1] if m else ''
             if not meth: out.append(d[:raw])
             elif meth == 'Oodle':
                 if not decode: raise ValueError(f'{self.path}: chunk {i} is Oodle-compressed and no decoder was given')
                 out.append(decode(d, raw))
-            elif meth == 'Zlib': import zlib; out.append(zlib.decompress(d))
-            elif meth == 'LZ4': import lz4.block; out.append(lz4.block.decompress(d, uncompressed_size=raw))
+            elif meth == 'Zlib':
+                import zlib
+                try: out.append(zlib_block(d, raw))
+                except zlib.error as e: raise ValueError(f'{self.path}: chunk {i} block {k} Zlib error ({e})') from None
+            elif meth == 'LZ4':
+                import lz4.block
+                try: out.append(lz4.block.decompress(d, uncompressed_size=lz4_raw(d, raw, self.path)))
+                except lz4.block.LZ4BlockError as e: raise ValueError(f'{self.path}: chunk {i} block {k} LZ4 error ({e})') from None
             else: raise ValueError(f'{self.path}: compression method {meth} is not read')
         s = off - first * self.block_size
         return b''.join(out)[s:s + ln]
@@ -668,9 +720,13 @@ def io_archive(toc, i, decode, chunk=None):
         d = owner[0].read(owner[1], decode)
         if len(d) != stored: raise ValueError(f'{toc.path}: shader group {g} is {len(d)} bytes, its entry says {stored}')
         if stored < raw: d = decode(d, raw)
-        mine = sorted(((ents[s] >> 34, s) for s in idx[first:first + cnt]))
+        if first + cnt > len(idx): raise ValueError(f'{toc.path}: shader group {g} index range {first}..{first + cnt} out of bounds')
+        group_ids = idx[first:first + cnt]
+        if any(s >= n for s in group_ids): raise ValueError(f'{toc.path}: shader group {g} names shader index out of range')
+        mine = sorted(((ents[s] >> 34, s) for s in group_ids))
         for (at, s), (nxt, _) in zip(mine, mine[1:] + [(raw, None)]):
             if (ents[s] >> 4) & 0x3FFFFFFF != g: raise ValueError(f'{toc.path}: shader {s} is listed in group {g} but names another')
+            if not 0 <= at <= nxt <= len(d): raise ValueError(f'{toc.path}: shader {s} slice {at:#x}..{nxt:#x} exceeds group {g}')
             code[s] = d[at:nxt]
     if any(c is None for c in code): raise ValueError(f'{toc.path}: {sum(c is None for c in code)} shaders in no group')
     shaders = cast(list[bytes], code)
@@ -822,7 +878,8 @@ def job(romfs, main_nso, work, decode=None):
     for pak in unreal_paks(romfs, inline=False, mains=[main_nso]):
         p = Pak(pak, keys(pak))
         for path in sorted(x for x in p.files if x.endswith('.ushaderbytecode')):
-            b = p.read(path); what = f'{pak}: {path}'; name = os.path.basename(path)
+            b = p.read(path); what = f'{pak}: {path}'; name = posixpath.basename(path.replace('\\', '/'))
+            if not name or name in ('.', '..') or '\0' in name: raise ValueError(f'{what}: invalid shader archive filename {name!r}')
             v1 = b.startswith(b'\x01\0\0\0')
             if v1: b = archive_v1_decoded(b, what)
             a = archive(b, what)
@@ -846,18 +903,22 @@ def finish(work, out):
     """The decoded archives into out, from <work>/oodle.job.out (the host's results, in job order)"""
     meta = json.load(open(os.path.join(work, 'job.json')))
     b = open(os.path.join(work, 'oodle.job.out'), 'rb').read() if meta['records'] else struct.pack('<II', OUT_MAGIC, 0)   # no Oodle shader: no host run
+    if len(b) < 8: raise ValueError('the job output is truncated')
     magic, n = struct.unpack_from('<II', b)
     if magic != OUT_MAGIC or n != len(meta['records']): raise ValueError('the job output does not match the job')
     o, dec = 8, {}
     for name, i in meta['records']:
+        if o + 4 > len(b): raise ValueError(f'{name}: shader {i} length truncated in job output')
         l = struct.unpack_from('<I', b, o)[0]; o += 4
-        if not l: raise ValueError(f'{name}: shader {i} was not decoded')
+        if not l or o + l > len(b): raise ValueError(f'{name}: shader {i} was not decoded')
         dec[(name, i)] = b[o:o + l]; o += l
     os.makedirs(out, exist_ok=True)
     for x in meta['archives']:
-        src = open(os.path.join(work, 'archives', x['name']), 'rb').read(); a = archive(src, x['name'])
-        raws = [dec.get((x['name'], i)) or src[a['code'] + off:a['code'] + off + size] for i, (off, size, _, _) in enumerate(a['shaders'])]
-        tmp = os.path.join(out, x['name'] + '.partial'); open(tmp, 'wb').write(decoded_archive(src, raws)); os.replace(tmp, os.path.join(out, x['name']))
+        aname = posixpath.basename(str(x['name']).replace('\\', '/'))
+        if not aname or aname in ('.', '..') or aname != x['name']: raise ValueError(f'invalid archive name in job metadata: {x["name"]!r}')
+        src = open(os.path.join(work, 'archives', aname), 'rb').read(); a = archive(src, aname)
+        raws = [dec.get((aname, i)) or src[a['code'] + off:a['code'] + off + size] for i, (off, size, _, _) in enumerate(a['shaders'])]
+        tmp = os.path.join(out, aname + '.partial'); open(tmp, 'wb').write(decoded_archive(src, raws)); os.replace(tmp, os.path.join(out, aname))
     return [x['name'] for x in meta['archives']]
 
 CTL_MAGIC = b'\x34\x12\x76\x98'

@@ -131,13 +131,13 @@ def retarget(w, pc, to):
     kind, _ = branch_info(w, pc)
     d = to - pc
     if kind in ('b', 'bl'):
-        if not -(1 << 27) <= d < (1 << 27): raise Refuse(f'a branch from {pc:#x} cannot reach {to:#x}')
+        if d & 3 or not -(1 << 27) <= d < (1 << 27): raise Refuse(f'a branch from {pc:#x} cannot reach {to:#x}')
         return (w & 0xFC000000) | ((d >> 2) & 0x3FFFFFF)
     if kind in ('cond', 'lit'):
-        if not -(1 << 20) <= d < (1 << 20): raise Refuse(f'a conditional branch or literal load from {pc:#x} cannot reach {to:#x}')
+        if d & 3 or not -(1 << 20) <= d < (1 << 20): raise Refuse(f'a conditional branch or literal load from {pc:#x} cannot reach {to:#x}')
         return (w & 0xFF00001F) | (((d >> 2) & 0x7FFFF) << 5)
     if kind == 'tb':
-        if not -(1 << 15) <= d < (1 << 15): raise Refuse(f'a tbz / tbnz from {pc:#x} cannot reach {to:#x}')
+        if d & 3 or not -(1 << 15) <= d < (1 << 15): raise Refuse(f'a tbz / tbnz from {pc:#x} cannot reach {to:#x}')
         return (w & 0xFFF8001F) | (((d >> 2) & 0x3FFF) << 5)
     if kind == 'adr':
         if not -(1 << 20) <= d < (1 << 20): raise Refuse(f'an adr from {pc:#x} cannot reach {to:#x}')
@@ -187,6 +187,7 @@ def rename(ins, R, md):
 def _uleb(b, o):
     r = sh = 0
     while True:
+        if not 0 <= o < len(b) or sh > 63: raise ValueError('truncated or oversized ULEB128')
         c = b[o]; o += 1; r |= (c & 0x7F) << sh; sh += 7
         if not c & 0x80: return r, o
 
@@ -194,6 +195,7 @@ def _uleb(b, o):
 def _sleb(b, o):
     r = sh = 0
     while True:
+        if not 0 <= o < len(b) or sh > 63: raise ValueError('truncated or oversized SLEB128')
         c = b[o]; o += 1; r |= (c & 0x7F) << sh; sh += 7
         if not c & 0x80: return (r - (1 << sh) if c & 0x40 else r), o
 
@@ -203,6 +205,7 @@ def _ptr(img, o, enc):
     if enc == 0xFF: return 0, o
     size = {0x0: 8, 0x2: 2, 0x3: 4, 0x4: 8, 0xA: 2, 0xB: 4, 0xC: 8}.get(fmt)
     if size is None: raise ValueError(f'pointer encoding {enc:#x}')
+    if not 0 <= o <= len(img) - size: raise ValueError(f'pointer at {o:#x} out of bounds')
     v = int.from_bytes(img[o:o + size], 'little', signed=fmt in (0xA, 0xB, 0xC))
     if enc & 0x70 == 0x10 and v: v += o
     return v, o + size
@@ -211,35 +214,39 @@ def _ptr(img, o, enc):
 def _cfi_regs(b, o, end):
     """The registers the call frame instructions in b[o:end] name"""
     regs = set()
-    while o < end:
-        op = b[o]; o += 1; hi, lo = op & 0xC0, op & 0x3F
-        if hi == 0x40: continue                                     # advance_loc
-        if hi in (0x80, 0xC0):                                      # offset / restore
-            regs.add(lo)
-            if hi == 0x80: _, o = _uleb(b, o)
-            continue
-        if op in (0x00, 0x0A, 0x0B, 0x2D): continue                 # nop, remember / restore state, AArch64 negate_ra_state
-        if op == 0x02: o += 1; continue
-        if op == 0x03: o += 2; continue
-        if op == 0x04: o += 4; continue
-        if op == 0x01: o += 8; continue                             # set_loc (8-byte address)
-        if op in (0x05, 0x14):                                      # offset_extended, val_offset
-            r, o = _uleb(b, o); regs.add(r); _, o = _uleb(b, o); continue
-        if op in (0x11, 0x15, 0x12):                                # offset_extended_sf, val_offset_sf, def_cfa_sf
-            r, o = _uleb(b, o); regs.add(r); _, o = _sleb(b, o); continue
-        if op in (0x06, 0x07, 0x08, 0x0D):                          # restore_extended, undefined, same_value, def_cfa_register
-            r, o = _uleb(b, o); regs.add(r); continue
-        if op == 0x09:                                              # register
-            r, o = _uleb(b, o); r2, o = _uleb(b, o); regs |= {r, r2}; continue
-        if op == 0x0C:                                              # def_cfa
-            r, o = _uleb(b, o); regs.add(r); _, o = _uleb(b, o); continue
-        if op in (0x0E, 0x2E): _, o = _uleb(b, o); continue         # def_cfa_offset, GNU_args_size
-        if op == 0x13: _, o = _sleb(b, o); continue                 # def_cfa_offset_sf
-        if op in (0x0F,):                                           # def_cfa_expression
-            n, o = _uleb(b, o); o += n; regs.add('expr'); continue
-        if op in (0x10, 0x16):                                      # expression, val_expression
-            r, o = _uleb(b, o); regs.add(r); n, o = _uleb(b, o); o += n; continue
-        regs.add('unknown'); break
+    if o < 0 or end > len(b): regs.add('unknown'); return regs
+    try:
+        while o < end:
+            op = b[o]; o += 1; hi, lo = op & 0xC0, op & 0x3F
+            if hi == 0x40: continue                                     # advance_loc
+            if hi in (0x80, 0xC0):                                      # offset / restore
+                regs.add(lo)
+                if hi == 0x80: _, o = _uleb(b, o)
+                continue
+            if op in (0x00, 0x0A, 0x0B, 0x2D): continue                 # nop, remember / restore state, AArch64 negate_ra_state
+            if op == 0x02: o += 1; continue
+            if op == 0x03: o += 2; continue
+            if op == 0x04: o += 4; continue
+            if op == 0x01: o += 8; continue                             # set_loc (8-byte address)
+            if op in (0x05, 0x14):                                      # offset_extended, val_offset
+                r, o = _uleb(b, o); regs.add(r); _, o = _uleb(b, o); continue
+            if op in (0x11, 0x15, 0x12):                                # offset_extended_sf, val_offset_sf, def_cfa_sf
+                r, o = _uleb(b, o); regs.add(r); _, o = _sleb(b, o); continue
+            if op in (0x06, 0x07, 0x08, 0x0D):                          # restore_extended, undefined, same_value, def_cfa_register
+                r, o = _uleb(b, o); regs.add(r); continue
+            if op == 0x09:                                              # register
+                r, o = _uleb(b, o); r2, o = _uleb(b, o); regs |= {r, r2}; continue
+            if op == 0x0C:                                              # def_cfa
+                r, o = _uleb(b, o); regs.add(r); _, o = _uleb(b, o); continue
+            if op in (0x0E, 0x2E): _, o = _uleb(b, o); continue         # def_cfa_offset, GNU_args_size
+            if op == 0x13: _, o = _sleb(b, o); continue                 # def_cfa_offset_sf
+            if op in (0x0F,):                                           # def_cfa_expression
+                n, o = _uleb(b, o); o += n; regs.add('expr'); continue
+            if op in (0x10, 0x16):                                      # expression, val_expression
+                r, o = _uleb(b, o); regs.add(r); n, o = _uleb(b, o); o += n; continue
+            regs.add('unknown'); break
+    except (IndexError, ValueError):
+        regs.add('unknown')
     return regs
 
 
@@ -247,34 +254,55 @@ def unwind(img, fde_table):
     """(fn, module_eh): fn = {function start: (has an LSDA, the registers its CIE's and FDE's call frame instructions name)}; module_eh: some CIE names a personality routine
     (the module unwinds C++ exceptions). fde_table: nso_code.fde_table(img)"""
     cies, fn, module_eh = {}, {}, False
+    img_len = len(img)
 
     def cie(c):
         if c not in cies:
-            ln = struct.unpack_from('<I', img, c)[0]; p = c + 8; ver = img[p]; p += 1
-            aug = bytes(img[p:img.index(b'\0', p)]); p += len(aug) + 1
+            if not 0 <= c <= img_len - 9: raise ValueError(f'CIE at {c:#x} out of bounds')
+            ln = struct.unpack_from('<I', img, c)[0]
+            if ln == 0 or ln == 0xFFFFFFFF or c + 4 + ln > img_len: raise ValueError(f'CIE length {ln:#x} at {c:#x} out of bounds')
+            cend = c + 4 + ln; p = c + 8; ver = img[p]; p += 1
+            nul = img.find(b'\0', p, cend)
+            if nul < 0: raise ValueError(f'unterminated CIE augmentation at {c:#x}')
+            aug = bytes(img[p:nul]); p = nul + 1
             _, p = _uleb(img, p); _, p = _sleb(img, p)
             p = p + 1 if ver == 1 else _uleb(img, p)[1]
+            if p > cend: raise ValueError(f'CIE header at {c:#x} exceeds entry')
             renc, lenc, pers = 0, None, False
             if aug.startswith(b'z'):
                 n, p = _uleb(img, p); q = p; p += n
+                if p > cend: raise ValueError(f'CIE augmentation at {c:#x} exceeds entry')
                 for ch in aug[1:]:
-                    if ch == ord('R'): renc = img[q]; q += 1
-                    elif ch == ord('L'): lenc = img[q]; q += 1
-                    elif ch == ord('P'): pe = img[q]; q += 1; _, q = _ptr(img, q, pe); pers = True
-            cies[c] = (aug, renc, lenc, pers, _cfi_regs(img, p, c + 4 + ln))
+                    if ch == ord('R'):
+                        if q >= p: raise ValueError(f'CIE augmentation truncated at {c:#x}')
+                        renc = img[q]; q += 1
+                    elif ch == ord('L'):
+                        if q >= p: raise ValueError(f'CIE augmentation truncated at {c:#x}')
+                        lenc = img[q]; q += 1
+                    elif ch == ord('P'):
+                        if q >= p: raise ValueError(f'CIE augmentation truncated at {c:#x}')
+                        pe = img[q]; q += 1; _, q = _ptr(img, q, pe); pers = True
+                        if q > p: raise ValueError(f'CIE personality exceeds augmentation at {c:#x}')
+            cies[c] = (aug, renc, lenc, pers, _cfi_regs(img, p, cend))
         return cies[c]
 
     for start, f in fde_table:
+        if not 0 <= f <= img_len - 8: raise ValueError(f'FDE at {f:#x} out of bounds')
         ln = struct.unpack_from('<I', img, f)[0]
-        aug, renc, lenc, pers, cregs = cie(f + 4 - struct.unpack_from('<I', img, f + 4)[0])
+        if ln < 4 or ln == 0xFFFFFFFF or f + 4 + ln > img_len: raise ValueError(f'FDE length {ln:#x} at {f:#x} out of bounds')
+        fend = f + 4 + ln
+        cie_off = struct.unpack_from('<I', img, f + 4)[0]
+        if cie_off == 0 or cie_off > f + 4: raise ValueError(f'invalid CIE pointer {cie_off:#x} in FDE at {f:#x}')
+        aug, renc, lenc, pers, cregs = cie(f + 4 - cie_off)
         module_eh |= pers
         _, p = _ptr(img, f + 8, renc); _, p = _ptr(img, p, renc & 0xF)
         lsda = False
         if aug.startswith(b'z'):
             n, p = _uleb(img, p)
+            if p + n > fend: raise ValueError(f'FDE augmentation at {f:#x} exceeds entry')
             if lenc is not None and lenc != 0xFF: lsda = bool(_ptr(img, p, lenc)[0])
             p += n
-        fn[start] = (lsda, cregs | _cfi_regs(img, p, f + 4 + ln))
+        fn[start] = (lsda, cregs | _cfi_regs(img, p, fend))
     return fn, module_eh
 
 
@@ -373,7 +401,7 @@ def sp_effect(ins):
 
 MEM_BASE = re.compile(r'\[([xw]\d+|fp|lr)(?:, #' + IMM + r')?\](!)?')
 MEM_POST = re.compile(r'\[([xw]\d+|fp|lr)\], #' + IMM)
-MEM_REGOFF = re.compile(r'\[([xw]\d+|fp|lr), [xw]\d+')
+MEM_REGOFF = re.compile(r'\[([xw]\d+|fp|lr), ([xw]\d+|fp|lr)\b')
 REG_IMM = re.compile(r'([xw]\d+|fp|lr), ([xw]\d+|fp|lr), #' + IMM + r'(, lsl #12)?')
 REG_REG = re.compile(r'(x\d+|fp|lr), (x\d+|fp|lr)')
 
@@ -395,15 +423,20 @@ def stack_regs(ins, spr, taken):
             if v is None: raise Refuse(f'an access at {ins.address:#x} ({m} {s}) through a register whose stack address differs between paths')
             if v + off + mem_size(ins) > 0: raise Refuse(f'a stack access at or above its entry sp at {ins.address:#x} ({m} {s}): stack arguments, or its caller\'s frame')
     dest = val = None
-    if taken is not None: dest, val = first_reg(ins), taken
+    has_val = False
+    if taken is not None: dest, val, has_val = first_reg(ins), taken, True
     elif m in ('add', 'sub') and (a := REG_IMM.fullmatch(s)) and a.group(1)[0] != 'w' and gpr(a.group(2)) in spr:
         v, d = spr[gpr(a.group(2))], _imm(a.group(3)) << (12 if a.group(4) else 0)
-        dest, val = gpr(a.group(1)), (None if v is None else v + (d if m == 'add' else -d))
-    elif m == 'mov' and (a := REG_REG.fullmatch(s)) and gpr(a.group(2)) in spr: dest, val = gpr(a.group(1)), spr[gpr(a.group(2))]
+        dest, val, has_val = gpr(a.group(1)), (None if v is None else v + (d if m == 'add' else -d)), True
+    elif m == 'mov' and (a := REG_REG.fullmatch(s)) and gpr(a.group(2)) in spr: dest, val, has_val = gpr(a.group(1)), spr[gpr(a.group(2))], True
+    elif m in ('add', 'sub', 'adds', 'subs') and (reads(ins) & spr.keys()) and (fd := first_reg(ins)) is not None:
+        dest, val, has_val = fd, None, True   # dynamic arithmetic on a stack address: track as unknown stack pointer rather than dropping it
     if val is not None and val >= 0: raise Refuse(f'takes an address at or above its entry sp at {ins.address:#x} ({m} {s}): stack arguments (va_start), or its caller\'s frame')
     out = {r: v for r, v in spr.items() if r not in writes(ins)}
-    if wb is not None and base in spr and spr[base] is not None and base not in (first_reg(ins),): out[base] = spr[base] + wb
-    if dest is not None: out[dest] = val
+    if wb is not None and base in spr and spr[base] is not None and base not in (first_reg(ins),):
+        if spr[base] + wb >= 0: raise Refuse(f'takes an address at or above its entry sp at {ins.address:#x} ({m} {s}): stack arguments (va_start), or its caller\'s frame')
+        out[base] = spr[base] + wb
+    if has_val and dest is not None: out[dest] = val
     return out
 
 
@@ -470,7 +503,7 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
     of them is a tail call; eh: (its FDE has an LSDA, the registers its call frame instructions name, the module has a personality routine); other_sites: offsets in it of
     the rewriter's other sites (svc, system registers, sp alignment); nothrow: Nothrow for the module (needed when it has a personality routine and the function calls)"""
     md = md or disassembler()
-    if start % 4 or end % 4 or end <= start: raise Refuse(f'bounds {start:#x}..{end:#x}')
+    if start < 0 or end > len(img) or start % 4 or end % 4 or end <= start: raise Refuse(f'bounds {start:#x}..{end:#x}')
     n = (end - start) // 4
     insl = list(md.disasm(bytes(img[start:end]), start))
     if len(insl) != n:
@@ -580,7 +613,7 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
         if nd < 0: raise Refuse(f'the frame goes above its entry sp at {x.address:#x}')
         nspr = stack_regs(x, spr[i], None if addr is None else addr - d)
         k = kind[i]
-        if (k == 'ret' or k == 'tail' or k == 'cexit') and nd != 0: raise Refuse(f'an exit at {x.address:#x} with {nd:#x} bytes of its frame still on the stack')
+        if (k in ('ret', 'br_out') or k.startswith(('tail', 'cexit'))) and nd != 0: raise Refuse(f'an exit at {x.address:#x} with {nd:#x} bytes of its frame still on the stack')
         rd, wr = reads(x), writes(x)
         if 30 in rd and ra[i] and x.mnemonic not in RA_OK: raise Refuse(f'reads its return address at {x.address:#x} ({x.mnemonic} {x.op_str})')
         nra = ra[i]
@@ -607,11 +640,12 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
             if k in ('callr', 'br_out'): raise Refuse(f'an indirect {"call" if k == "callr" else "branch"} at {insl[i].address:#x} with x29 as the register: its target may walk the frame records')
             if (k.startswith(('call', 'tail', 'cexit'))) and not (nothrow is not None and getattr(nothrow, 'fp_free', None) and nothrow.fp_free(tgt[i])):
                 raise Refuse(f'with x29 as the register, the call or tail call at {insl[i].address:#x} to {tgt[i]:#x} is not proved never to read through x29 (a frame walk would follow the guest\'s x18)')
-    if module_eh:   # a module that unwinds C++ exceptions: no exception may pass through the copy, which has no unwind entry (the unwinder would stop the game there)
+    if module_eh:   # a module that unwinds C++ exceptions: no exception may pass through the copy or its stub, which have no unwind entry (the unwinder would stop the game there)
         for i, k in enumerate(kind):
-            if k == 'callr': raise Refuse(f'an indirect call at {insl[i].address:#x} in a module with a personality routine: an exception could unwind through the copy')
-            if k.startswith('call') and not (nothrow and nothrow(tgt[i])):
-                raise Refuse(f'the call at {insl[i].address:#x} to {tgt[i]:#x} is not proved free of exceptions (a module with a personality routine)')
+            if depth[i] is None: continue
+            if k in ('callr', 'br_out'): raise Refuse(f'an indirect {"call" if k == "callr" else "branch"} at {insl[i].address:#x} in a module with a personality routine: an exception could unwind through the copy')
+            if k.startswith(('call', 'tail', 'cexit')) and not (nothrow and nothrow(tgt[i])):
+                raise Refuse(f'the call or exit at {insl[i].address:#x} to {tgt[i]:#x} is not proved free of exceptions (a module with a personality routine)')
 
     # words no path of the copy reaches (no branch, fall-through or internal indirect branch from its entry) are copied as they are: never run there, they may be data
     # an adr of the function reads, which must stay word for word
@@ -652,6 +686,8 @@ def build(p, base, key_page, key_index, state_page, state_word=STATE_WORD):
 
 
 def _build(p, base, key_page, key_index, state_page, state_word):
+    if state_word < 0 or state_word >= 0x4000 or state_word % 4:
+        raise Refuse(f'state_word {state_word:#x} does not fit ldr w16, [x16, #imm]')
     R, start, n = p['R'], p['start'], len(p['words'])
     copy = base + 4 * STUB_WORDS
     out, keys = [], []
@@ -685,7 +721,7 @@ def _build(p, base, key_page, key_index, state_page, state_word):
         if k.startswith('call') or k == 'callr':
             rd = reads(p['ins'][i]) - {R}
             sc = [r for r in (16, 17, 15, 14, 13, 12, 11, 10, 9) if r not in rd and r != R][:2]
-            save = [r for r in sc if r not in (16, 17)]
+            save = [r for r in sc if r not in (16, 17)] if dirty else []
             if save: put([STUR(r, 31, -8 * (j + 1)) for j, r in enumerate(save)])
             if dirty: put(spill(R, at(), key_page, key_index, sc[0], sc[1]), key_at=(1,))
             if save: put([LDUR(r, 31, -8 * (j + 1)) for j, r in enumerate(save)])

@@ -568,6 +568,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             bool fragHasDiscard = isMainFragment &&
                 ContainsInstruction(function.MainBlock, Instruction.Discard, recursive: true);
 
+            int vertexOutputBinding = -1;
+            if (context.IsMainFunction)
+            {
+                foreach ((int binding, BufferDefinition buf) in context.Properties.StorageBuffers)
+                {
+                    if (buf.Name == "vertex_output")
+                    {
+                        vertexOutputBinding = binding;
+                        break;
+                    }
+                }
+            }
+
             Dictionary<AstOperand, LocalSsaInfo> infos = new(function.Locals.Count);
             foreach (AstOperand local in function.Locals)
             {
@@ -641,6 +654,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
             }
 
+            Dictionary<AstBlock, (AstBlock Parent, int StmtIndex)> parentMap = new();
+
             void MarkRead(AstOperand operand, AstBlock curBlock, int curStmtIndex, bool forcePin)
             {
                 if (operand.Type != OperandType.LocalVariable || !infos.TryGetValue(operand, out LocalSsaInfo info))
@@ -650,7 +665,27 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                 info.UseCount++;
 
-                if (forcePin || info.Pinned || info.DefCount != 1 || info.DefBlock != curBlock || info.DefStmtIndex >= curStmtIndex)
+                if (forcePin || info.Pinned || info.DefCount != 1)
+                {
+                    info.Pinned = true;
+                    return;
+                }
+
+                AstBlock b = curBlock;
+                int s = curStmtIndex;
+                while (b != null && b != info.DefBlock)
+                {
+                    if (!parentMap.TryGetValue(b, out (AstBlock Parent, int StmtIndex) parentInfo))
+                    {
+                        b = null;
+                        break;
+                    }
+
+                    b = parentInfo.Parent;
+                    s = parentInfo.StmtIndex;
+                }
+
+                if (b != info.DefBlock || info.DefStmtIndex >= s)
                 {
                     info.Pinned = true;
                 }
@@ -718,14 +753,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
             }
 
-            void WalkBlock(AstBlock block, bool unreachable)
+            bool WalkBlock(AstBlock block, AstBlock parentBlock, int parentStmtIndex, bool unreachable)
             {
+                if (parentBlock != null)
+                {
+                    parentMap[block] = (parentBlock, parentStmtIndex);
+                }
+
                 // Preserve exact temp layout inside AtomicCompareAndSwap loops for downstream float_add_msl.
                 bool pinAllDefsInBlock = block.Type == AstBlockType.DoWhile &&
                     ContainsInstruction(block, Instruction.AtomicCompareAndSwap, recursive: false);
 
                 int stmtIndex = 0;
                 bool seenTerminator = unreachable;
+                bool prevIfTerminated = false;
 
                 foreach (IAstNode node in block)
                 {
@@ -741,7 +782,25 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                             WalkExpr(childBlock.Condition, block, stmtIndex, forcePin: seenTerminator);
                         }
 
-                        WalkBlock(childBlock, seenTerminator);
+                        bool childTerminated = WalkBlock(childBlock, block, stmtIndex, seenTerminator);
+
+                        if (childBlock.Type == AstBlockType.If)
+                        {
+                            prevIfTerminated = childTerminated;
+                        }
+                        else if (childBlock.Type == AstBlockType.Else)
+                        {
+                            if (prevIfTerminated && childTerminated)
+                            {
+                                seenTerminator = true;
+                            }
+
+                            prevIfTerminated = false;
+                        }
+                        else
+                        {
+                            prevIfTerminated = false;
+                        }
 
                         if (childBlock.Type == AstBlockType.DoWhile && childBlock.Condition != null)
                         {
@@ -750,6 +809,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     }
                     else if (node is AstAssignment assignment)
                     {
+                        prevIfTerminated = false;
                         WalkExpr(assignment.Source, block, stmtIndex, forcePin: seenTerminator);
 
                         if (assignment.Destination is AstOperand dest &&
@@ -761,21 +821,35 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                             bool pinDef = seenTerminator || pinAllDefsInBlock || info.DefCount > 1;
 
-                            if (!pinDef && isMainFragment && assignment.Source is AstOperation srcOp)
+                            if (!pinDef && assignment.Source is AstOperation srcOp)
                             {
                                 Instruction srcInst = srcOp.Inst & Instruction.Mask;
 
-                                // Preserve named fragment input reads (dmsh_fetch.fold, frag_z_snap) and division results (_screen_uv_vars).
-                                if ((srcInst == Instruction.Load && srcOp.StorageKind == StorageKind.Input) ||
-                                    srcInst == Instruction.Divide)
+                                if (vertexOutputBinding >= 0 &&
+                                    srcInst == Instruction.Load &&
+                                    srcOp.StorageKind == StorageKind.StorageBuffer &&
+                                    srcOp.SourcesCount > 0 &&
+                                    srcOp.GetSource(0) is AstOperand sbIdx &&
+                                    sbIdx.Type == OperandType.Constant &&
+                                    sbIdx.Value == vertexOutputBinding)
                                 {
+                                    // Preserve vertex_output capture loads in place for downstream dmsh_geometry.lean.
                                     pinDef = true;
                                 }
-                                else if (fragHasPosition &&
-                                    (srcInst is Instruction.TextureSample or Instruction.ImageLoad or Instruction.VectorExtract ||
-                                     IsFp32Compare(srcOp.Inst)))
+                                else if (isMainFragment)
                                 {
-                                    pinDef = true;
+                                    // Preserve named fragment input reads (dmsh_fetch.fold, frag_z_snap) and division results (_screen_uv_vars).
+                                    if ((srcInst == Instruction.Load && srcOp.StorageKind == StorageKind.Input) ||
+                                        srcInst == Instruction.Divide)
+                                    {
+                                        pinDef = true;
+                                    }
+                                    else if (fragHasPosition &&
+                                        (srcInst is Instruction.TextureSample or Instruction.ImageLoad or Instruction.VectorExtract ||
+                                         IsFp32Compare(srcOp.Inst)))
+                                    {
+                                        pinDef = true;
+                                    }
                                 }
                             }
 
@@ -792,6 +866,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     }
                     else if (node is AstOperation operation)
                     {
+                        prevIfTerminated = false;
                         WalkExpr(operation, block, stmtIndex, forcePin: seenTerminator);
 
                         if (operation.Inst is Instruction.Discard or
@@ -802,12 +877,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                             seenTerminator = true;
                         }
                     }
+                    else
+                    {
+                        prevIfTerminated = false;
+                    }
 
                     stmtIndex++;
                 }
+
+                return seenTerminator;
             }
 
-            WalkBlock(function.MainBlock, unreachable: false);
+            WalkBlock(function.MainBlock, parentBlock: null, parentStmtIndex: 0, unreachable: false);
 
             foreach ((AstOperand local, LocalSsaInfo info) in infos)
             {

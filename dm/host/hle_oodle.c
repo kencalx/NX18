@@ -16,35 +16,66 @@
 // OodleLZ_Decompress is found in main by the name its profiler scope passes: the one function whose code takes the address of the NUL-terminated string "OodleLZ_Decompress" (adrp + add),
 // with its start from the module's .eh_frame_hdr. The string belongs to the Oodle library itself, so the rule holds whatever the engine: Octopath Traveler 0 1.0.5 (Unreal) main+0x4f77e10,
 // Pokemon Legends: Z-A 2.0.2 main+0x1a9c9e0, each the only function referencing it (twice)
-static uint64_t eh_read(const uint8_t *b, uint64_t *o, int enc, uint64_t ehs) {   // one .eh_frame_hdr value (formats udata4 / sdata4 / udata8, relative to itself or to the table)
-    uint64_t v; int fmt = enc & 0xF, app = enc & 0x70, at = (int)*o;
+static uint64_t eh_read(const uint8_t *b, uint64_t size, uint64_t *o, int enc, uint64_t ehs, int *ok) {   // one .eh_frame_hdr value (formats udata4 / sdata4 / udata8, relative to itself or to the table)
+    uint64_t v = 0, at = *o; int fmt = enc & 0xF, app = enc & 0x70;
+    uint64_t need = (fmt == 0x3 || fmt == 0xB) ? 4 : fmt == 0x4 ? 8 : 0;
+    if (!need) die("DM_OODLE_JOB: .eh_frame_hdr encoding %#x not handled", enc);
+    if (at > size || need > size - at) { if (ok) *ok = 0; return 0; }
     if (fmt == 0x3) { uint32_t x; memcpy(&x, b + at, 4); v = x; *o += 4; }
     else if (fmt == 0xB) { int32_t x; memcpy(&x, b + at, 4); v = (uint64_t)(int64_t)x; *o += 4; }
-    else if (fmt == 0x4) { memcpy(&v, b + at, 8); *o += 8; }
-    else die("DM_OODLE_JOB: .eh_frame_hdr encoding %#x not handled", enc);
-    return app == 0x10 ? v + (uint64_t)at : app == 0x30 ? v + ehs : v;
+    else { memcpy(&v, b + at, 8); *o += 8; }
+    return app == 0x10 ? v + at : app == 0x30 ? v + ehs : v;
+}
+static int eh_hdr_open(const module_t *m, uint64_t *ehs_out, uint64_t *o_out, int *tenc_out, uint64_t *n_out) {
+    const uint8_t *b = m->base; uint64_t sz = m->size;
+    if (!b || sz < 8) return 0;
+    uint32_t m0 = 0; memcpy(&m0, b + 4, 4);
+    if ((uint64_t)m0 > sz || sz - (uint64_t)m0 < 20) return 0;
+    if (memcmp(b + m0, "MOD0", 4)) die("DM_OODLE_JOB: main has no MOD0");
+    int32_t eh = 0; memcpy(&eh, b + m0 + 16, 4);
+    if (eh < 0 && (uint64_t)(-(int64_t)eh) > (uint64_t)m0) return 0;
+    uint64_t ehs = (uint64_t)((int64_t)m0 + (int64_t)eh);
+    if (ehs > sz || sz - ehs < 4) return 0;
+    uint64_t o = ehs + 4; int penc = b[ehs + 1], cenc = b[ehs + 2], tenc = b[ehs + 3], ok = 1;
+    eh_read(b, sz, &o, penc, ehs, &ok);
+    uint64_t n = eh_read(b, sz, &o, cenc, ehs, &ok);
+    if (!ok) return 0;
+    *ehs_out = ehs; *o_out = o; *tenc_out = tenc; *n_out = n;
+    return 1;
 }
 static uint64_t func_start(const module_t *m, uint64_t off) {   // start of the function holding off (the table is sorted by start)
-    const uint8_t *b = m->base; uint32_t m0; int32_t eh; memcpy(&m0, b + 4, 4); memcpy(&eh, b + m0 + 16, 4);
-    if (memcmp(b + m0, "MOD0", 4)) die("DM_OODLE_JOB: main has no MOD0");
-    uint64_t ehs = m0 + (int64_t)eh, o = ehs + 4; int penc = b[ehs + 1], cenc = b[ehs + 2], tenc = b[ehs + 3];
-    eh_read(b, &o, penc, ehs); uint64_t n = eh_read(b, &o, cenc, ehs), best = 0;
-    for (uint64_t i = 0; i < n; i++) { uint64_t s = eh_read(b, &o, tenc, ehs); eh_read(b, &o, tenc, ehs); if (s <= off && s > best) best = s; }
+    uint64_t ehs = 0, o = 0, n = 0, best = 0; int tenc = 0;
+    if (!eh_hdr_open(m, &ehs, &o, &tenc, &n)) return 0;
+    for (uint64_t i = 0; i < n; i++) {
+        int ok = 1;
+        uint64_t s = eh_read(m->base, m->size, &o, tenc, ehs, &ok);
+        eh_read(m->base, m->size, &o, tenc, ehs, &ok);
+        if (!ok) break;
+        if (s <= off && s > best) best = s;
+    }
     return best;
 }
 static uint64_t func_next(const module_t *m, uint64_t off) {   // start of the function after the one holding off (the text end when there is none)
-    const uint8_t *b = m->base; uint32_t m0; int32_t eh; memcpy(&m0, b + 4, 4); memcpy(&eh, b + m0 + 16, 4);
-    uint64_t ehs = m0 + (int64_t)eh, o = ehs + 4, best = m->text_end; int penc = b[ehs + 1], cenc = b[ehs + 2], tenc = b[ehs + 3];
-    eh_read(b, &o, penc, ehs); uint64_t n = eh_read(b, &o, cenc, ehs);
-    for (uint64_t i = 0; i < n; i++) { uint64_t s = eh_read(b, &o, tenc, ehs); eh_read(b, &o, tenc, ehs); if (s > off && s < best) best = s; }
+    uint64_t ehs = 0, o = 0, n = 0, best = m->text_end; int tenc = 0;
+    if (!eh_hdr_open(m, &ehs, &o, &tenc, &n)) return best;
+    for (uint64_t i = 0; i < n; i++) {
+        int ok = 1;
+        uint64_t s = eh_read(m->base, m->size, &o, tenc, ehs, &ok);
+        eh_read(m->base, m->size, &o, tenc, ehs, &ok);
+        if (!ok) break;
+        if (s > off && s < best) best = s;
+    }
     return best;
 }
 static int str_addrs(const module_t *m, const char *needle, int whole, uint64_t *strs, int max) {
+    if (!m || !m->base || !needle || !strs || max <= 0) return 0;
+    if (m->ro_off > m->data_off || m->data_off > m->size) return 0;
     const uint8_t *b = m->base, *ro = b + m->ro_off, *re = b + m->data_off; size_t len = strlen(needle);
+    if (!len || len > (size_t)(re - ro)) return 0;
     int ns = 0;
-    for (const uint8_t *p = ro; ns < max && (p = memmem(p, (size_t)(re - p), needle, len)); p += len) {
+    for (const uint8_t *p = ro; ns < max && p < re && (p = memmem(p, (size_t)(re - p), needle, len)); p += len) {
         const uint8_t *s = p; while (s > ro && s[-1]) s--;
-        if (!whole || (s == p && p[len] == 0)) strs[ns++] = (uint64_t)(s - b);
+        if (!whole || (s == p && p + len < re && p[len] == 0)) strs[ns++] = (uint64_t)(s - b);
     }
     return ns;
 }
@@ -95,14 +126,14 @@ static void **oodle_printf_slot_at(const module_t *m, uint64_t lo, uint64_t cbz_
     void **slot = NULL;
     if (kind == 1 || kind == 2) {
         uint64_t off = page + (kind == 1 ? off1 : add_imm);
-        if (off < m->data_off || off + 8 > data_end || (off & 7)) return NULL;
+        if (off < m->data_off || off > data_end || data_end - off < 8 || (off & 7)) return NULL;
         slot = (void **)(void *)(m->base + off);
     } else {
         uint64_t goff = page + got_off;
-        if (goff < m->ro_off || goff + 8 > data_end || (goff & 7)) return NULL;
+        if (goff < m->ro_off || goff > data_end || data_end - goff < 8 || (goff & 7)) return NULL;
         memcpy(&slot, b + goff, sizeof slot);
         uintptr_t sv = (uintptr_t)slot, lo_d = (uintptr_t)(m->base + m->data_off), hi_d = (uintptr_t)(m->base + data_end);
-        if (sv < lo_d || sv + 8 > hi_d || (sv & 7)) return NULL;
+        if (sv < lo_d || sv > hi_d || hi_d - sv < 8 || (sv & 7)) return NULL;
     }
     uintptr_t cur = 0; memcpy(&cur, slot, sizeof cur);
     if (cur && (cur < (uintptr_t)m->base || cur >= (uintptr_t)(m->base + m->text_end) || (cur & 3))) return NULL;
@@ -218,20 +249,24 @@ static uint64_t lzd_find(const module_t *m) {
 // The compressor an Oodle stream names in its first block header (byte 0: 0x8C or 0xCC; byte 1 low 7 bits: the decoder: 6 Kraken, 10 Mermaid / Selkie, 12 Leviathan) as the API's
 // OodleLZ_Compressor (Kraken 8, Mermaid 9, Leviathan 13), which Create sizes its memory for; -1 when it is none of them
 static int32_t lzd_compressor(const uint8_t *c, int64_t cl) {
-    if (cl < 2 || (c[0] & 0x0F) != 0x0C) return -1;
+    if (!c || cl < 2 || (c[0] & 0x0F) != 0x0C) return -1;
     switch (c[1] & 0x7F) { case 6: return 8; case 10: return 9; case 12: return 13; default: return -1; }
 }
 static int64_t lzd_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n) {
+    if (!c || !r || cl < 0 || rl < 0) return -1;
     int32_t comp = lzd_compressor(c, cl); if (comp < 0) return -1;
     int64_t need = g_lzd.size(comp, rl); void *mem = scratch, *own = NULL;
     if (need <= 0) return -1;
-    if (need + 64 > scratch_n) { if (!(own = malloc((size_t)need + 64))) return -1; mem = own; }
+    if (need + 64 > scratch_n || !scratch) { if (!(own = malloc((size_t)need + 64))) return -1; mem = own; }
     void *dec = g_lzd.create(comp, rl, mem, need + 64);   // Create keeps 16 bytes for its own alignment
     if (!dec) { free(own); return -1; }
     int64_t pos = 0, cpos = 0;
     while (pos < rl) {
         int32_t out[4] = {0};
         if (!g_lzd.some(dec, out, r, pos, rl, rl - pos, (const uint8_t *)c + cpos, cl - cpos, 1, 0, 0, 3) || (out[0] <= 0 && out[1] <= 0)) break;   // fuzz safe, no CRC check, silent, unthreaded
+        if (out[0] < 0 || out[1] < 0 || (int64_t)out[0] > rl - pos || (int64_t)out[1] > cl - cpos) {
+            g_lzd.destroy(dec); free(own); return -1;
+        }
         pos += out[0]; cpos += out[1];
     }
     g_lzd.destroy(dec); free(own);
@@ -258,6 +293,7 @@ static void dec_find(const char *mode) {
 }
 static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n, int legacy_lzna) {
     // LZNA (block decoder 5) predates Oodle's fuzz-safe API. The offline ZIP reader requests this only for an LZNA entry from the extracted game.
+    if (!c || !r || cl < 0 || rl < 0) return -1;
     const uint8_t *header = c;
     if (legacy_lzna && (!g_dec.oodle || cl < 2 || (header[0] & 0x0f) != 0x0c || (header[1] & 0x7f) != 5)) return -1;
     if (g_dec.lz5) return cl > INT32_MAX || rl > INT32_MAX ? -1 : g_dec.lz5(c, r, (int32_t)cl, (int32_t)rl);
@@ -279,10 +315,12 @@ void dm_oodle_job_maybe(void) {
     FILE *out = fopen(outp, "wb"); if (!out) die("DM_OODLE_JOB: cannot write %s", outp);
     uint32_t hdr[2] = {0x524f4d44, n}; fwrite(hdr, 4, 2, out);
     size_t scratch_n = 16u << 20; void *scratch = malloc(scratch_n);   // the decoder's work memory, so Oodle never calls its allocator
+    if (!scratch) die("DM_OODLE_JOB: decoder memory");
     uint32_t bad = 0; uint64_t raw_total = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t cl = rd32(in), rl = rd32(in);
         uint8_t *c = malloc(cl ? cl : 1), *r = malloc(rl ? rl : 1);
+        if (!c || !r) die("DM_OODLE_JOB: record %u out of memory (%u → %u)", i, cl, rl);
         if (fread(c, 1, cl, in) != cl) die("DM_OODLE_JOB: record %u ends early", i);
         int64_t got = dec_run(c, cl, r, rl, scratch, (int64_t)scratch_n, 0);
         uint32_t ol = got == (int64_t)rl ? rl : 0;

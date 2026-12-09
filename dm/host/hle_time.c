@@ -55,6 +55,7 @@ static void device_location_name(char out[LOCATION_NAME_SIZE]) {
     memcpy(out, "UTC", 3);
 }
 HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device time zone name → host time zone (IANA name)", Result, h_time_LocName, char *out) {
+    if (!out) return RES_FAIL;
     device_location_name(out); return RES_OK;
 }
 
@@ -74,12 +75,32 @@ HLE_FORCE("_ZN2nn4time13IsInitializedEv", "the time service is taken over, alway
 static pthread_mutex_t g_steady_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_steady_ready;
 static int64_t g_steady_base_ns;
+static int64_t sat_add_i64(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+static int64_t sat_sub_i64(int64_t a, int64_t b) {
+    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
+    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
+    return a - b;
+}
+static int checked_sub_i64(int64_t a, int64_t b, int64_t *out) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return 0;
+    *out = a - b;
+    return 1;
+}
+static int checked_mul_ns_i64(int64_t s, int64_t *out) {
+    if (s > INT64_MAX / ns_per_second || s < INT64_MIN / ns_per_second) return 0;
+    *out = s * ns_per_second;
+    return 1;
+}
 static int64_t steady_base_init(int64_t wall_ns, int64_t mono_ns) {
     pthread_mutex_lock(&g_steady_mu);
     if (!atomic_load_explicit(&g_steady_ready, memory_order_relaxed)) {
         int64_t epoch_ns = steady_epoch_s * ns_per_second;
-        int64_t steady0 = wall_ns > epoch_ns ? wall_ns - epoch_ns : 0;
-        g_steady_base_ns = steady0 - mono_ns;
+        int64_t steady0 = wall_ns > epoch_ns ? sat_sub_i64(wall_ns, epoch_ns) : 0;
+        g_steady_base_ns = sat_sub_i64(steady0, mono_ns);
         atomic_store_explicit(&g_steady_ready, 1, memory_order_release);
     }
     int64_t base = g_steady_base_ns;
@@ -90,7 +111,7 @@ static int64_t host_steady_from_sample(int64_t wall_ns, int64_t mono_ns, int64_t
     if (fixed >= 0) return mono_ns;
     int64_t base = atomic_load_explicit(&g_steady_ready, memory_order_acquire)
         ? g_steady_base_ns : steady_base_init(wall_ns, mono_ns);
-    int64_t s = mono_ns + base;
+    int64_t s = sat_add_i64(mono_ns, base);
     return s >= 0 ? s : 0;
 }
 static int64_t host_steady_ns(void) {
@@ -110,6 +131,7 @@ static void write_steady_point(uint8_t *out, int64_t seconds) {
     memcpy(out, &seconds, 8); memcpy(out + 8, STEADY_SOURCE_ID, 16);
 }
 HLE_FORCE("_ZN2nn4time19StandardSteadyClock19GetCurrentTimePointEPNS0_20SteadyClockTimePointE", "steady clock → launch-anchored host monotonic clock (seconds), fixed source ID", Result, h_time_SteadyNow, uint8_t *out) {
+    if (!out) return RES_FAIL;
     write_steady_point(out, host_steady_ns() / ns_per_second);
     return RES_OK;
 }
@@ -121,6 +143,7 @@ HLE_FORCE("_ZN2nn4time19StandardSteadyClock3nowEv", "steady clock (std::chrono f
     uint8_t tp[24]; h_time_SteadyNow(tp); int64_t s; memcpy(&s, tp, 8); return s;
 }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", "user clock → host time()", Result, h_time_GetCurrentTime, int64_t *out) {
+    if (!out) return RES_FAIL;
     int64_t ft = fixed_time(); *out = ft >= 0 ? ft : time(NULL); return RES_OK;
 }
 // The adjustable user clock (Animal Crossing: New Horizons 3.0.3, whose days follow it): the SDK keeps it in a MonotonicSystemClock that Adjust sets from the user clock's context, and its
@@ -132,6 +155,7 @@ HLE_FORCE("_ZN2nn4time25AdjustableUserSystemClock14GetCurrentTimeEPNS0_9PosixTim
 // network clock is the user clock, in every reader: GetCurrentTime here, now() below and the clock snapshot's network fields. Games date their saves by it: Divinity: Original Sin 2
 // failed its read here, kept its PosixTime 2, and showed every save as 18:00:02 31/12/1969, so Continue, which takes the newest, loaded an older save (PR #2359)
 HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", "network clock → host time(), as the user clock (the host's clock is network-set)", Result, h_time_NetNow, int64_t *out) {
+    if (!out) return RES_FAIL;
     Result r = h_time_GetCurrentTime(out);
     static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("time: the network clock's first read: %lld (the host's clock)", (long long)*out);
     return r;
@@ -140,6 +164,7 @@ HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTi
 // 2 = the adjustable one; 0, the system tick, before that), and std::chrono::system_clock::now() throws on its failure. The SDK's getters ask the time service: Ace Attorney Investigations
 // Collection called std::terminate at its first real-time read, right after the first-boot language dialog (main+0x3f3f68; found by armyja, GitHub issue #18). The host user clock, to the nanosecond
 static int h_time_timespec(int64_t *ts) {
+    if (!ts) return -1;
     int64_t ft = fixed_time();
     if (ft >= 0) { ts[0] = ft; ts[1] = 0; return 0; }
     struct timespec t; clock_gettime(CLOCK_REALTIME, &t); ts[0] = t.tv_sec; ts[1] = t.tv_nsec; return 0;
@@ -150,6 +175,7 @@ HLE_FORCE("_ZN2nn4time43GetAdjustableUserSystemClockCurrentTimespecEP8timespec",
 // shared memory, which the host never maps. Unbound, the call fails and std::chrono::steady_clock::now() throws std::system_error: Well Dweller reached that at its first frame timer read (sdk+0x5f2e58
 // → std::terminate). Backed by host_steady_ns() (strictly monotonic within the process), so clock_gettime and StandardSteadyClock agree
 static int h_time_mono_timespec(int64_t *ts) {
+    if (!ts) return -1;
     int64_t ns = host_steady_ns();
     ts[0] = ns / ns_per_second; ts[1] = ns % ns_per_second; return 0;
 }
@@ -174,33 +200,35 @@ static TimeSample read_clock_context(uint8_t *out, int64_t fixed) {
     static int made;
     pthread_mutex_lock(&mu);
     TimeSample sample = sample_clocks(fixed);
-    int64_t delta_ns = sample.wall_ns - sample.steady_ns;
+    int64_t delta_ns = sat_sub_i64(sample.wall_ns, sample.steady_ns);
     int64_t steady = sample.steady_ns / ns_per_second;
-    int64_t off = fixed >= 0 ? fixed - steady :
-        (delta_ns + (delta_ns >= 0 ? ns_per_second / 2 : -ns_per_second / 2)) / ns_per_second;
+    int64_t off = fixed >= 0 ? sat_sub_i64(fixed, steady) :
+        sat_add_i64(delta_ns, delta_ns >= 0 ? ns_per_second / 2 : -ns_per_second / 2) / ns_per_second;
     // Preserve the existing whole-second threshold. Use the snapshot's own steady
     // clock so pausing guest ticks cannot look like a wall-clock adjustment.
-    if (!made || (fixed < 0 && llabs(off - anchor_offset) > 1)) {
+    int64_t diff = sat_sub_i64(off, anchor_offset);
+    if (!made || (fixed < 0 && (diff > 1 || diff < -1))) {
         if (made) LOG("time: host clock moved %+lld s against the steady clock, new user clock context",
-                      (long long)(off - anchor_offset));
+                      (long long)diff);
         memcpy(ctx, &off, 8);
         write_steady_point(ctx + 8, (fixed >= 0 || made) ? steady : 0);
         anchor_offset = off;
         made = 1;
     }
-    memcpy(out, ctx, sizeof ctx);
+    if (out) memcpy(out, ctx, sizeof ctx);
     pthread_mutex_unlock(&mu);
     return sample;
 }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock21GetSystemClockContextEPNS0_18SystemClockContextE", "user clock context from the time service; the host's user clock over its steady clock, renewed when the host clock is set",
           Result, h_time_GetContext, uint8_t *out) {
+    if (!out) return RES_FAIL;
     read_clock_context(out, fixed_time());
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock3nowEv", "user clock → host time()", int64_t, h_time_now, void) {
     int64_t ft = fixed_time(); return ft >= 0 ? ft : time(NULL); }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock9to_time_tERKNSt3__16chrono10time_pointINS0_17SystemClockTraitsENS3_8durationIlNS2_5ratioILl1ELl1EEEEEEE",
-          "the SDK implementation pairs with now(), taken over with it", int64_t, h_time_to_time_t, const int64_t *tp) { return *tp; }
+          "the SDK implementation pairs with now(), taken over with it", int64_t, h_time_to_time_t, const int64_t *tp) { return tp ? *tp : 0; }
 // The network clock's now(), as the user clock's: the SDK's never calls GetCurrentTime, it reads the time service once its own initialized flag is set, which the host's Initialize
 // take-over never sets, and returns 0 (1970) otherwise (Ocarina of Time's sdk+0x5d8490; its main imports it). Its to_time_t only reads the time point and needs nothing
 HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock3nowEv", "network clock → host time(), as the user clock", int64_t, h_time_net_now, void) { return h_time_now(); }
@@ -224,10 +252,14 @@ HLE_FORCE("_ZN2nn4time44GetStandardNetworkSystemClockCurrentTimespecEP8timespec"
 HLE_FORCE("_ZN2nn4time46GetAdjustableNetworkSystemClockCurrentTimespecEP8timespec", "real time from the adjustable network clock → host real time, as the user clock", int, h_time_AdjNetTimespec, int64_t *ts) { return h_time_timespec(ts); }
 HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE",
           "time zone rules of the time service; uses the host localtime_r instead", Result, h_time_ToCalendarTime, CalendarTime *ct, CalendarAdditionalInfo *ai, const int64_t *pt) {
-    time_t t = *pt; struct tm tm; localtime_r(&t, &tm);
-    static int once; if (!once++) LOG("ToCalendarTime: first conversion %lld → %04d-%02d-%02d %02d:%02d (time zone %s, offset %ld s)", (long long)t, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_zone ? tm.tm_zone : "?", (long)tm.tm_gmtoff);
-    if (ct) *ct = (CalendarTime){(int16_t)(tm.tm_year + 1900), (int8_t)(tm.tm_mon + 1), (int8_t)tm.tm_mday, (int8_t)tm.tm_hour, (int8_t)tm.tm_min, (int8_t)tm.tm_sec, 0};
-    if (ai) { memset(ai, 0, sizeof *ai); ai->wday = tm.tm_wday; ai->yday = tm.tm_yday; strlcpy(ai->tzname, tm.tm_zone ? tm.tm_zone : "UTC", sizeof ai->tzname);
+    if (!pt) return RES_FAIL;
+    time_t t = (time_t)*pt; struct tm tm; memset(&tm, 0, sizeof tm);
+    if (!localtime_r(&t, &tm)) return RES_FAIL;
+    int64_t yr = (int64_t)tm.tm_year + 1900;
+    if (yr < INT16_MIN || yr > INT16_MAX) return RES_FAIL;
+    static int once; if (!once++) LOG("ToCalendarTime: first conversion %lld → %04lld-%02d-%02d %02d:%02d (time zone %s, offset %ld s)", (long long)t, (long long)yr, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_zone ? tm.tm_zone : "?", (long)tm.tm_gmtoff);
+    if (ct) *ct = (CalendarTime){(int16_t)yr, (int8_t)(tm.tm_mon + 1), (int8_t)tm.tm_mday, (int8_t)tm.tm_hour, (int8_t)tm.tm_min, (int8_t)tm.tm_sec, 0};
+    if (ai) { memset(ai, 0, sizeof *ai); ai->wday = (uint32_t)tm.tm_wday; ai->yday = (uint32_t)tm.tm_yday; strlcpy(ai->tzname, tm.tm_zone ? tm.tm_zone : "UTC", sizeof ai->tzname);
               ai->dst = tm.tm_isdst > 0; ai->offset = (int32_t)tm.tm_gmtoff; }
     return RES_OK;
 }
@@ -251,6 +283,7 @@ HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", "ne
 // The network fields are the user clock's, as the network clock is (h_time_NetNow): a Switch fills them whenever its network clock reads. Two host snapshots share their steady clock's
 // source ID, so CalculateSpanBetween (below) takes their steady time points; one made on a Switch (a save brought over) has another, and the span comes from the network times
 HLE_FORCE("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_", "snapshot from the time service; the host fills it on the spot (network clock = user clock)", Result, h_time_Snapshot, uint8_t *s) {
+    if (!s) return RES_FAIL;
     memset(s, 0, 0xd0);
     int64_t fixed = fixed_time();
     TimeSample sample = read_clock_context(s, fixed);
@@ -266,6 +299,7 @@ HLE_FORCE("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_", "sna
 // The adjustable user clock already reads host time, so both snapshots share the fill path.
 // Its SDK entry otherwise dereferences the time-service session, which the host never opens.
 HLE_FORCE("_ZN2nn4time13ClockSnapshot31CreateWithAdjustableSystemClockEPS1_", "adjustable clock snapshot from host time; the host has no time service session", Result, h_time_AdjSnapshot, uint8_t *s) {
+    if (!s) return RES_FAIL;
     h_time_Snapshot(s);
     s[0xcd] = 2;
     return RES_OK;
@@ -278,18 +312,22 @@ static int64_t snap64(const uint8_t *s, int off) { int64_t v; memcpy(&v, s + off
 static int same_source(const uint8_t *a, const uint8_t *b, int tp) { return !memcmp(a + tp + 8, b + tp + 8, 16); }   // the source IDs of the steady time points at +tp
 HLE_FORCE("_ZN2nn4time20CalculateSpanBetweenEPNS_8TimeSpanERKNS0_13ClockSnapshotES5_", "span between two snapshots (time service): their steady time points, else their network times",
           unsigned, h_time_SpanBetween, int64_t *out, const uint8_t *a, const uint8_t *b) {
-    int64_t s;
-    if (same_source(a, b, 0x90)) s = snap64(b, 0x90) - snap64(a, 0x90);
-    else if (snap64(a, 0x48) && snap64(b, 0x48)) s = snap64(b, 0x48) - snap64(a, 0x48);
+    if (!out || !a || !b) return 0;
+    int64_t s = 0, ns = 0;
+    if (same_source(a, b, 0x90)) { if (!checked_sub_i64(snap64(b, 0x90), snap64(a, 0x90), &s)) return 0; }
+    else if (snap64(a, 0x48) && snap64(b, 0x48)) { if (!checked_sub_i64(snap64(b, 0x48), snap64(a, 0x48), &s)) return 0; }
     else return 0;   // no common clock: the service answers "not found", *out untouched (as the SDK leaves it)
-    *out = s * 1000000000; return 1;
+    if (!checked_mul_ns_i64(s, &ns)) return 0;
+    *out = ns; return 1;
 }
 // How far the user moved the user clock between two snapshots (asked at Pokémon: Let's Go's first save, PR #36): the change of the user clock offset, 0 when the two contexts' steady
 // sources differ or both snapshots have automatic correction on. The snapshots carry h_time_GetContext's context, renewed when the host clock is set, so that shows up here
 HLE_FORCE("_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKNS0_13ClockSnapshotES3_", "user clock change between two snapshots (time service): from their user clock offsets",
           int64_t, h_time_UserDiff, const uint8_t *a, const uint8_t *b) {
-    if (!same_source(a, b, 0x08) || (a[0xcc] && b[0xcc])) return 0;
-    return (snap64(b, 0x00) - snap64(a, 0x00)) * 1000000000;
+    if (!a || !b || !same_source(a, b, 0x08) || (a[0xcc] && b[0xcc])) return 0;
+    int64_t s = sat_sub_i64(snap64(b, 0x00), snap64(a, 0x00)), ns = 0;
+    if (!checked_mul_ns_i64(s, &ns)) return s >= 0 ? INT64_MAX : INT64_MIN;
+    return ns;
 }
 // A periodic benefit (Tetris 99 2.5.0's daily reward, asked right after its first save at the title): the public entry aborts unless g_pStaticService, the time service session that
 // Initialize opens, is set (OnAssertionFailure from sdk+0x375b84 on its SDK 6.4 sdk), and the host's Initialize take-over opens none. Past that check it only tail-calls detail:: with the
@@ -316,16 +354,19 @@ HLE_FORCE("_ZN2nn4time39ClaimPeriodicBenefitWithUserSystemClockEPNS0_27PeriodicB
 // no snapshot's, and the claim then uses only the snapshots (it takes the time point only when its source ID is the current snapshot's steady clock's, SDK 6.5's detail:: +0x2e8 and +0x3b0)
 HLE_FORCE("_ZN2nn4time6detail56GetStandardUserSystemClockAutomaticCorrectionUpdatedTimeEPNS0_20SteadyClockTimePointE",
           "when automatic correction was last switched (time service); not known on the host: a time point of no clock", Result, h_time_AutoCorrUpdated, uint8_t *tp) {
+    if (!tp) return RES_FAIL;
     memset(tp, 0, 0x18); return RES_OK;
 }
 HLE_FORCE("_ZN2nn4time6detail35GetDeviceLocationNameAndUpdatedTimeEPNS0_12LocationNameEPNS0_20SteadyClockTimePointE",
           "device location and when it was set (time service): the host's zone (IANA name), as in its snapshots, and a time point of no clock", Result, h_time_LocUpdated, char *name, uint8_t *tp) {
-    device_location_name(name);
-    memset(tp, 0, 0x18); return RES_OK;
+    if (name) device_location_name(name);
+    if (tp) memset(tp, 0, 0x18);
+    return RES_OK;
 }
 // The reverse: local calendar → absolute seconds (13 Sentinels). Around a daylight-saving switch one local time maps to 0 or 2 absolute seconds; the host's mktime gives one
 HLE_FORCE("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeE",
           "time zone rules of the time service; uses the host mktime instead", Result, h_time_ToPosixTime, int *count, int64_t *out, int n, const CalendarTime *ct) {
+    if (!ct) { if (count) *count = 0; return RES_FAIL; }
     struct tm tm = {.tm_year = ct->year - 1900, .tm_mon = ct->month - 1, .tm_mday = ct->day, .tm_hour = ct->hour, .tm_min = ct->minute, .tm_sec = ct->second, .tm_isdst = -1};
     time_t t = mktime(&tm);
     if (count) *count = n > 0;
@@ -337,6 +378,7 @@ HLE_FORCE("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeERKNS
           Result, h_time_ToPosixTimeRule, int *count, int64_t *out, int n, const CalendarTime *ct, const void *rule) { (void)rule; return h_time_ToPosixTime(count, out, n, ct); }
 // UTC calendar → absolute seconds (Super Mario Odyssey); no time zone involved, the host's timegm
 HLE_FORCE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", "UTC calendar → absolute seconds; host timegm", int64_t, h_time_ToPosixUtc, const CalendarTime *ct) {
+    if (!ct) return 0;
     struct tm tm = {.tm_year = ct->year - 1900, .tm_mon = ct->month - 1, .tm_mday = ct->day, .tm_hour = ct->hour, .tm_min = ct->minute, .tm_sec = ct->second};
     return (int64_t)timegm(&tm);
 }

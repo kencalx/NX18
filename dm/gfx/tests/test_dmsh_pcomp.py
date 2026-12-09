@@ -113,10 +113,15 @@ class PassCompute(unittest.TestCase):
         self.assertEqual(out, 'a = dm_qs(spvDescriptorSet0.t0, s, uv); b = dm_qs((*x.y)[i], s, f(uv, 2), bias(1.0)); c = dm_qs(t, w, a...);')
 
     def test_refusals(self):
-        for body in ('x = dfdx(y);', 'x = fwidth(y);', 'discard_fragment();', 'x = t.sample_compare(s, uv, z);', 'x = simd_sum(y);', 'x = t.calculate_clamped_lod(s, uv);'):
+        for body in ('x = dfdx(y);', 'x = fwidth(y);', 'discard_fragment();', 'x = t.sample_compare(s, uv, z);', 'x = simd_sum(y);', 'x = t.calculate_clamped_lod(s, uv);',
+                     'x = t.sample_compare(s, uv1, z1) + t.sample_compare(s, uv2, z2, level(0));'):
             with self.assertRaises(ValueError, msg=body): dmsh_pcomp.gradient_samples(body)
         self.assertEqual(dmsh_pcomp.gradient_samples('x = t.sample_compare(s, uv, z, level(0));'), 'x = t.sample_compare(s, uv, z, level(0));')
         self.assertEqual(dmsh_pcomp.gradient_samples('x = t.sample_compare(s, uv, z);', allow_scmp_lvl0=True), 'x = t.sample_compare(s, uv, z, level(0));')
+        self.assertEqual(dmsh_pcomp.gradient_samples('x = t.sample_compare(s, uv, z, int2(1, 0));', allow_scmp_lvl0=True),
+                         'x = t.sample_compare(s, uv, z, level(0), int2(1, 0));')
+        self.assertEqual(dmsh_pcomp.gradient_samples('x = t.sample_compare(s, uv1, z1) + t.sample_compare(s, uv2, z2, level(0));', allow_scmp_lvl0=True),
+                         'x = t.sample_compare(s, uv1, z1, level(0)) + t.sample_compare(s, uv2, z2, level(0));')
 
     def test_attrless_vid_discard_and_scmp(self):
         vs_vid = '''#include <metal_stdlib>
@@ -159,6 +164,29 @@ vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])
                        'dm_bp.x * dm_o0.m_1',      # perspective
                        'dm_qs(spvDescriptorSet0.t1, spvDescriptorSet0.s0, uv, 1u)'):
             self.assertIn(needle, msl)
+
+    def test_scmp_multi_and_offset_and_no_blend_compose(self):
+        fs_scmp = (FS
+                   .replace('texture2d_array<float> t1 [[id(2)]];', 'depth2d<float> d0 [[id(2)]];')
+                   .replace('out.m_10 = spvDescriptorSet0.t1.sample(spvDescriptorSet0.s0, uv, 1u) * in.m_8 + float4(float(dm_blend.zero));',
+                            'float sc = spvDescriptorSet0.d0.sample_compare(spvDescriptorSet0.s0, uv, 0.5, int2(1, 0)) + spvDescriptorSet0.d0.sample_compare(spvDescriptorSet0.s0, uv, 0.5, level(0));\n    out.m_10 = float4(sc);'))
+        msl, info = dmsh_pcomp.compose(VS, fs_scmp)
+        self.assertTrue(info.get('scmp_lvl0'))
+        self.assertIn('sample_compare(spvDescriptorSet0.s0, uv, 0.5, level(0), int2(1, 0))', msl)
+        # Pixel shader without dm_blend_state omits dm_fblend parameter
+        fs_noblend = (FS
+                      .replace('struct dm_blend_state { uint zero; };\n', '')
+                      .replace(', constant dm_blend_state& dm_blend', '')
+                      .replace(', constant dm_blend_state& dm_blend [[buffer(28)]]', '')
+                      .replace(', dm_blend)', ')')
+                      .replace(' + float4(float(dm_blend.zero))', ''))
+        msl_nb, _ = dmsh_pcomp.compose(VS, fs_noblend)
+        self.assertNotIn('dm_f::dm_blend_state', msl_nb)
+        # New explicit-gradient / bias dm_qs overloads present
+        for sig in ('dm_qs(texture3d<T> t, sampler s, float3 c, gradient3d g)',
+                    'dm_qs(texture2d_array<T> t, sampler s, float2 c, uint a, gradient2d g)',
+                    'dm_qs(texturecube<T> t, sampler s, float3 c, gradientcube g)'):
+            self.assertIn(sig, msl_nb)
 
     def test_refused_pairs(self):
         with self.assertRaises(ValueError): dmsh_pcomp.compose(VS, FS.replace('float2 uv = ', 'float2 uv = dfdx(in.m_7.xy) + '))

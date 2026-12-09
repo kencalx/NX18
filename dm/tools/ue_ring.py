@@ -30,10 +30,13 @@ def adrp_page(w, pc):
 
 def registered(img, text_end, name):
     """The address of the int registered under the name at offset `name` of the image, or None: adrp + add x1 of the name, then adrp + add x2 within 8 instructions"""
+    text_end = max(0, min(text_end, len(img))) & ~3
     add = struct.pack('<I', 0x91000021 | (name & 0xFFF) << 10)
     found, a = set(), -1
     while (a := img.find(add, a + 1, text_end)) >= 0:
-        if a % 4 or a < 4 or adrp_page(struct.unpack_from('<I', img, a - 4)[0], a - 4) != name & ~0xFFF: continue
+        if a % 4 or a < 4: continue
+        w0 = struct.unpack_from('<I', img, a - 4)[0]
+        if w0 & 31 != 1 or adrp_page(w0, a - 4) != name & ~0xFFF: continue
         for k in range(a + 4, min(a + 36, text_end - 4), 4):
             w, x = struct.unpack_from('<2I', img, k)
             page = adrp_page(w, k)
@@ -85,9 +88,12 @@ def loads(img, text_end, var):
             load, st = a + 8, w3
         elif w2 & 0xFFC00000 == 0xF9400000 and (w2 >> 5) & 31 == n and w2 & 31 == n and w3 & 0xFFFFFC00 == 0xB9400000 and (w3 >> 5) & 31 == n:   # ldr xN, [xN, #got]; ldr wM, [xN]
             if got is None:
-                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-                from loader_census import got_values
-                got = got_values(img)
+                if len(img) < 8: got = {}
+                else:
+                    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                    from loader_census import got_values
+                    try: got = got_values(img)
+                    except (struct.error, IndexError, ValueError): got = {}
             if got.get(page + ((w2 >> 10) & 0xFFF) * 8) != var: continue
             load, st = a + 12, w4
         else: continue
@@ -101,11 +107,17 @@ def loads(img, text_end, var):
 def find(img, text_end, ro_off, data_off):
     """(offset of the load, its word, the word to put there, reason) when the chain holds; (None, None, None, why not) otherwise, with why starting '[RED] ' when the engine's ring of 3 is
     there but this chain does not find its count (the buffers keep 3 copies)"""
-    name = img.find(NAME.encode('utf-16le') + b'\0\0', ro_off, data_off)
+    n = len(img)
+    text_end = max(0, min(text_end, n)) & ~3
+    data_off = max(0, min(data_off, n))
+    ro_off = max(0, min(ro_off, data_off))
+    pat = NAME.encode('utf-16le') + b'\0\0'
+    name = img.find(pat, ro_off, data_off)
+    while name >= 0 and name % 2: name = img.find(pat, name + 1, data_off)
     if name < 0: return None, None, None, f'no {NAME}'
     var = registered(img, text_end, name)
     if var is None: return None, None, None, f'[RED] Unreal\'s {NAME} but not one registration of it'
-    if var + 4 > len(img): return None, None, None, f'[RED] Unreal\'s {NAME} at {var:#x}, outside the image'
+    if var < 0 or var + 4 > len(img): return None, None, None, f'[RED] Unreal\'s {NAME} at {var:#x}, outside the image'
     val = struct.unpack_from('<I', img, var)[0]
     if val != 3: return None, None, None, f'Unreal\'s {NAME} is {val}: no ring of 3'
     rot = rotations(img, text_end)

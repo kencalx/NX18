@@ -19,6 +19,9 @@ NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSi
 # FFrameEndSync::Sync, hle_uecvar.c ue_fence_block_ms)
 REFS = ('g.TimeToBlockOnRenderFence',)
 RET = 0xD65F03C0
+RETS = (RET, 0xD65F0BFF, 0xD65F0FFF)   # ret, retaa, retab
+def _is_br(u): return (u & 0xFFFFFC1F) == 0xD61F0000 or (u & 0xFE1FF800) == 0xD61F0800   # br, braa/brab/braaz/brabz
+def _is_call(u): return (u & 0xFC000000) == 0x94000000 or (u & 0xFFFFFC1F) == 0xD63F0000 or (u & 0xFE1FF800) == 0xD63F0800   # bl, blr, blraa/blrab/blraaz/blrabz
 
 def adrp_page(w, pc):
     imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
@@ -63,14 +66,15 @@ def base_of(word, text_end, r, t):
     static constructors take a page base once and address many variables from it, with if / else blocks between (a forward b over the else block). The search back crosses a forward b
     that lands at or before t, and stops (None) at a ret, a br, any other b, a call that may overwrite xr (x0-x18), any other write to xr or 4,096 instructions. Then no direct branch
     from outside [adrp, t) within 1 MB (a conditional branch's reach) may land in (adrp, t], or there is a path to t that skips the adrp"""
+    text_end &= ~3
     lo = None
     for s in range(t - 4, max(-4, t - 4 * 4096), -4):
         u = word(s)
-        if u == RET or (u & 0xFFFFFC1F) == 0xD61F0000: return None                                        # ret, br
+        if u in RETS or _is_br(u): return None                                                            # ret/retaa/retab, br/braa/brab
         if (u & 0xFC000000) == 0x14000000:                                                           # b, but not over an else block
             target = branch_target(u, s)
             if target is None or not s < target <= t: return None
-        if r < 19 and ((u & 0xFC000000) == 0x94000000 or (u & 0xFFFFFC1F) == 0xD63F0000): return None    # bl, blr: x0-x18 may change
+        if r < 19 and _is_call(u): return None                                                       # bl, blr, blraa/blrab: x0-x18 may change
         if not writes(u, r): continue
         if is_adrp(u) and u & 31 == r: break
         if lo is None and (a := add_imm(u)) and a[0] == a[1] == r: lo = a[2]; continue
@@ -88,13 +92,15 @@ def registered_at(word, text_end, j):
     name (OCTOPATH TRAVELER: str xV, [x22, #k] the vtable, then, after the call that returns the value pointer, str x0, [x22, #k + 0x10]); the object is then base_of(x22) + k.
     Anything else (a lookup by name, a log line) is no registration. Registers are followed from the last call or branch before the name (UE 4.18 loads the object first); those a call
     or a load overwrites are forgotten, and an adrp x1 after the registration (the next variable's name) ends the search"""
+    text_end &= ~3
+    if not 0 <= j <= text_end - 4 or j % 4: return None
     if not (name_add := add_imm(word(j))) or name_add[0] != 1: return None
     val, name, registered = {}, False, False   # val: register → address made by adrp + add (or copied by mov); name: x1 holds the name
     stored, after = set(), 0                   # stored: (xN, offset) of the 64-bit stores since the registration; after: the calls since it
     for t in range(max(0, j - 64), min(text_end, j + 192), 4):
         u = word(t)
-        call = (u & 0xFC000000) == 0x94000000 or (u & 0xFFFFFC1F) == 0xD63F0000                       # bl, blr
-        if t < j and (call or (u & 0xFC000000) == 0x14000000 or u == RET): val.clear(); continue      # before the name: another sequence
+        call = _is_call(u)                                                                           # bl, blr, blraa/blrab
+        if t < j and (call or (u & 0xFC000000) == 0x14000000 or u in RETS): val.clear(); continue    # before the name: another sequence
         if call:
             if not registered:
                 if not name: return None
@@ -104,7 +110,7 @@ def registered_at(word, text_end, j):
             for r in range(19): val.pop(r, None)                                                       # what the call may overwrite
             stored = {(n, k) for n, k in stored if n >= 19}
             name = False; continue
-        if (u & 0xFC000000) == 0x14000000 or u == RET: break                                          # b, ret: the constructor ended
+        if (u & 0xFC000000) == 0x14000000 or u in RETS: break                                          # b, ret/retaa/retab: the constructor ended
         if registered and (u & 0xFFC00000) == 0xF9000000:                                              # str xT, [xN, #k]
             n, k = (u >> 5) & 31, ((u >> 10) & 0xFFF) * 8
             if u & 31 == 0 and k == 0x10 and n in val: return val[n]                                   # str x0, [xN, #0x10]
@@ -128,6 +134,9 @@ def registered_at(word, text_end, j):
 
 def find(img, text_end, ro_off, data_off, name):
     """(main's offset of the TAutoConsoleVariable registered under name, reason), or (None, why not); why starts '[RED] ' when the name is registered at more than one object"""
+    text_end = max(0, min(text_end, len(img))) & ~3
+    data_off = max(0, min(data_off, len(img)))
+    ro_off = max(0, min(ro_off, data_off))
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     objs = set()
     for z in (1, 2, 4):   # TCHAR: UTF-8 (8-bit TCHAR builds such as Hogwarts Legacy's UE 4.27), UTF-16 (UE 4.2x and 5), UTF-32 (older Switch builds)
@@ -141,7 +150,7 @@ def find(img, text_end, ro_off, data_off, name):
                 pat_add = re.compile(rb'(?=[' + b1 + rb']' + re.escape(bytes([lo >> 6])) + rb'\x91)')   # a lookahead: an unaligned match must not hide an aligned one
                 for m in pat_add.finditer(img, 1, text_end):
                     j = m.start() - 1
-                    if j % 4: continue
+                    if j % 4 or j + 4 > text_end: continue
                     a = add_imm(word(j))
                     if not a or a[2] != lo: continue
                     if not any(is_adrp(word(i)) and word(i) & 31 == a[1] and adrp_page(word(i), i) == s & ~0xFFF for i in range(max(0, j - 20), j, 4)): continue
@@ -156,6 +165,9 @@ def find(img, text_end, ro_off, data_off, name):
 def find_ref(img, text_end, ro_off, data_off, name):
     """(main's offset of the int registered by reference under name, reason), or (None, why not): an add x1 of the name after an adrp x1 of its page, then within 8 words an adrp x2
     and add x2, x2 (the int's address), the one int every such registration names"""
+    text_end = max(0, min(text_end, len(img))) & ~3
+    data_off = max(0, min(data_off, len(img)))
+    ro_off = max(0, min(ro_off, data_off))
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     ints = set()
     for z in (2, 4):

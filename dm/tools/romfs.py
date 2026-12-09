@@ -46,7 +46,7 @@ class Image:
             if no + nl > size - self.pool or t > 1 or flags > t or (k == 0 and (t or nl)):   # flags: 1 on a damaged file (romfs_image.py), 0 otherwise
                 raise ValueError(f'invalid RomFS image entry {k}: {path}')
             name = self.name(k)
-            if k and (not nl or nl > 0x300 or b'\0' in name or b'/' in name or name in (b'.', b'..')):
+            if k and (not nl or nl > 0x300 or b'\0' in name or b'/' in name or b'\\' in name or name in (b'.', b'..')):
                 raise ValueError(f'invalid RomFS image name: {path}')
             if t:
                 if a < HEAD.size or a > off or b > off - a: raise ValueError(f'invalid RomFS image file range: {path}')
@@ -119,10 +119,11 @@ def reuse_descriptors(roots):
 
 def _resolve(path):
     p = _os.path.abspath(_os.fsdecode(path))
-    parts = p.split('/')
+    sep = _os.sep
+    parts = p.split(sep)
     for i, part in enumerate(parts):
         if not part.endswith('.img'): continue
-        image = '/'.join(parts[:i + 1])
+        image = sep.join(parts[:i + 1])
         try: st = _os.stat(image)
         except OSError: continue
         if not _stat.S_ISREG(st.st_mode): continue
@@ -139,11 +140,18 @@ def source(extraction):
 _fd_ranges = {}
 
 
+def _pread(fd, n, offset):
+    if hasattr(_os, 'pread'): return _os.pread(fd, n, offset)
+    _os.lseek(fd, offset, _os.SEEK_SET)
+    return _os.read(fd, n)
+
+
 class _File(io.RawIOBase):
     def __init__(self, image, k):
         descriptors = _scan_descriptors.get()
         backing = descriptors.get(image.path) if descriptors is not None else None
-        self.fd = _os.dup(backing[1]) if backing is not None and backing[0] == _identity(image.stat) else _os.open(image.path, _os.O_RDONLY)
+        open_flags = _os.O_RDONLY | getattr(_os, 'O_BINARY', 0)
+        self.fd = _os.dup(backing[1]) if backing is not None and backing[0] == _identity(image.stat) else _os.open(image.path, open_flags)
         self.start, self.length = image.entry(k)[:2]
         self.pos = 0
         _fd_ranges[self.fd] = (self.start, self.length)
@@ -160,12 +168,14 @@ class _File(io.RawIOBase):
         rem = max(0, self.length - self.pos)
         n = rem if size is None or size < 0 else min(size, rem)
         if not n: return b''
-        data = _os.pread(self.fd, n, self.start + self.pos)
+        data = _pread(self.fd, n, self.start + self.pos)
         self.pos += len(data)
         return data
     def readinto(self, buffer):
+        self._checkClosed()
         size = min(len(buffer), max(0, self.length - self.pos))
-        data = _os.pread(self.fd, size, self.start + self.pos)
+        if not size: return 0
+        data = _pread(self.fd, size, self.start + self.pos)
         buffer[:len(data)] = data; self.pos += len(data)
         return len(data)
     def close(self):
@@ -245,18 +255,22 @@ def scandir(path):
 def walk(top, topdown=True, onerror=None, followlinks=False):
     if not _resolve(top):
         yield from _os.walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks); return
-    def visit(path):
+    stack = [(top, False, None, None)]
+    while stack:
+        path, visited, dirs, files = stack.pop()
+        if visited:
+            yield str(path), dirs, files
+            continue
         try:
             dirs, files = [], []
             with scandir(path) as entries:
                 for e in entries: (dirs if e.is_dir() else files).append(e.name)
         except OSError as error:
             if onerror: onerror(error)
-            return
+            continue
         if topdown: yield str(path), dirs, files
-        for name in dirs: yield from visit(_os.path.join(path, name))
-        if not topdown: yield str(path), dirs, files
-    yield from visit(top)
+        else: stack.append((path, True, dirs, files))
+        for name in reversed(dirs): stack.append((_os.path.join(path, name), False, None, None))
 
 
 class Path(type(_Path())):
@@ -309,9 +323,12 @@ class _Map:
     """mmap-compatible bounded buffer. Python 3.12's buffer protocol keeps archive parsing zero-copy."""
     def __init__(self, fd, start, length):
         self.length, self.pos = length, 0
-        self.delta = start % _mmap.ALLOCATIONGRANULARITY
-        self.mapping = _mmap.mmap(fd, length + self.delta, access=_mmap.ACCESS_READ, offset=start - self.delta)
-        self.view = memoryview(self.mapping)[self.delta:self.delta + length]
+        if length == 0:
+            self.delta = 0; self.mapping = None; self.view = memoryview(b'')
+        else:
+            self.delta = start % _mmap.ALLOCATIONGRANULARITY
+            self.mapping = _mmap.mmap(fd, length + self.delta, access=_mmap.ACCESS_READ, offset=start - self.delta)
+            self.view = memoryview(self.mapping)[self.delta:self.delta + length]
     def __buffer__(self, flags): return self.view
     def __len__(self): return self.length
     def __getitem__(self, key):
@@ -320,10 +337,12 @@ class _Map:
     def __contains__(self, value): return self.find(value) >= 0
     def find(self, value, start=0, end=None):
         a, b, _ = slice(start, end).indices(self.length)
+        if self.mapping is None: return 0 if value == b'' and a <= b else -1
         found = self.mapping.find(value, self.delta + a, self.delta + b)
         return found - self.delta if found >= 0 else -1
     def rfind(self, value, start=0, end=None):
         a, b, _ = slice(start, end).indices(self.length)
+        if self.mapping is None: return 0 if value == b'' and a <= b else -1
         found = self.mapping.rfind(value, self.delta + a, self.delta + b)
         return found - self.delta if found >= 0 else -1
     def index(self, value, start=0, end=None):
@@ -339,7 +358,9 @@ class _Map:
     def read(self, size=-1):
         end = self.length if size < 0 else min(self.length, self.pos + size)
         data = self[self.pos:end]; self.pos = end; return data
-    def close(self): self.view.release(); self.mapping.close()
+    def close(self):
+        self.view.release()
+        if self.mapping is not None: self.mapping.close()
     def __enter__(self): return self
     def __exit__(self, *args): self.close()
 

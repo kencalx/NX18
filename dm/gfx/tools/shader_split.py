@@ -978,8 +978,16 @@ def snowdrop_shaders(d, label, wrapped=True):
         nraw, nstored = struct.unpack_from('<II', d, h + 12)
         if not nstored or h + 20 + nstored > len(d): red(f'{label} Snowdrop record @{h:#x}: stored bytes out of bounds')
         stored = d[h + 20:h + 20 + nstored]
-        raw = zstd_mod().decompress(stored) if zstd else zlib.decompress(stored)
-        if len(raw) != nraw: red(f'{label} Snowdrop record @{h:#x}: expected {nraw} raw bytes, got {len(raw)}')
+        if zstd:
+            zm = zstd_mod(); dec = zm.ZstdDecompressor()
+            try: raw = dec.decompress(stored, max_length=nraw + 1)
+            except zm.ZstdError as e: red(f'{label} Snowdrop record @{h:#x}: invalid zstd stream ({e})')
+            if not dec.eof or len(raw) != nraw: red(f'{label} Snowdrop record @{h:#x}: expected {nraw} raw bytes, got {len(raw)}')
+        else:
+            dec = zlib.decompressobj()
+            try: raw = dec.decompress(stored, nraw + 1)
+            except zlib.error as e: red(f'{label} Snowdrop record @{h:#x}: invalid zlib stream ({e})')
+            if not dec.eof or len(raw) != nraw: red(f'{label} Snowdrop record @{h:#x}: expected {nraw} raw bytes, got {len(raw)}')
         out += snowdrop_objects(raw, f'{label}#SNOWDROP@{h:#x}')
     for h, _, raw in chunks:
         out += snowdrop_shaders(raw, f'{label}#SDFZSTD@{h:#x}', wrapped=False)
@@ -1029,6 +1037,7 @@ def pacx4_unchunk(d, at, chunks, n, where):
     for c, u in chunks:
         raw = span(d, at, c, where)
         if c != u:
+            if not c or u > 255 * c: red(f'{where}: impossible LZ4 chunk length {u:#x} from {c:#x} bytes at {at:#x}')
             try: raw = lz4.block.decompress(raw, uncompressed_size=u)
             except lz4.block.LZ4BlockError as e: red(f'{where}: invalid LZ4 chunk at {at:#x}: {e}')
         out += raw
@@ -1080,8 +1089,9 @@ def idrk_entries(d):
     while o + 0x30 <= len(d):
         if d[o:o + 8] != IDRK:
             o = d.find(IDRK, o)
-            if o < 0: return
+            if o < 0 or o + 0x30 > len(d): return
         esz, csz = struct.unpack_from('<QQ', d, o + 8)
+        if esz < 0x30 or csz > esz - 0x30 or o + esz > len(d): return
         yield o + esz - csz, o + esz, struct.unpack_from('<I', d, o + 0x2c)[0]
         o += esz
 
@@ -1094,16 +1104,23 @@ def idrk_data(d, a, b, flags, head=None):
     new, lz4b = flags & 0x400000, flags & 0x500000 == 0x500000
     if not flags & 0x500000: return d[a:min(b, a + head) if head else b]
     out = []
-    while a + 4 <= b:
+    while a + (10 if new else 4) <= b:
         if new: cs = struct.unpack_from('<H', d, a)[0]; a += 10
         else: cs = struct.unpack_from('<I', d, a)[0]; a += 4
-        if not cs: break
+        if not cs or a + cs > b: break
         if lz4b:
             import lz4.block
-            r = lz4.block.decompress(d[a:a + cs], uncompressed_size=0x4000)
+            try: r = lz4.block.decompress(d[a:a + cs], uncompressed_size=0x4000)
+            except lz4.block.LZ4BlockError: return b''
             if head: return r[:head]
-        elif head: return zlib.decompressobj().decompress(d[a:a + min(cs, 1024)], head)
-        else: r = zlib.decompress(d[a:a + cs])
+        elif head:
+            try: return zlib.decompressobj().decompress(d[a:a + min(cs, 1024)], head)
+            except zlib.error: return b''
+        else:
+            dec = zlib.decompressobj()
+            try: r = dec.decompress(d[a:a + cs], 0x4001)
+            except zlib.error: return b''
+            if not dec.eof or len(r) > 0x4000: return b''
         out.append(r); a += cs
     return b''.join(out)
 
@@ -1129,11 +1146,17 @@ def kt_gz(d):
     sizes = struct.unpack_from(f'<{n}I', d, 12); o = (12 + 4 * n + 0x7f) & ~0x7f; out = []
     for i, s in enumerate(sizes):
         if o + s > len(d): return None
-        if s == min(cs, tot - i * cs): out.append(bytes(d[o:o + s]))
+        want = min(cs, tot - i * cs)
+        if s == want: out.append(bytes(d[o:o + s]))
         else:
+            if s < 4: return None
             ln = struct.unpack_from('<I', d, o)[0]
-            try: out.append(zlib.decompress(d[o + 4:o + 4 + ln]))
+            if ln > s - 4: return None
+            z = zlib.decompressobj()
+            try: chunk = z.decompress(d[o + 4:o + 4 + ln], want + 1)
             except zlib.error: return None
+            if not z.eof or len(chunk) > want: return None
+            out.append(chunk)
         o = (o + s + 0x7f) & ~0x7f
     return b''.join(out)
 
@@ -1142,16 +1165,18 @@ def gust_gz(d):
     'CRAE' archives): chunks of a u32 stored length and one zlib stream (16 KB inflated, the last shorter) until a zero length, which ends the file. → the inflated data, or None when d is
     not in that form"""
     import zlib
-    o, out = 0, []
+    o, out, got = 0, [], 0
+    cap = max(16 << 20, min(1032 * len(d), 256 << 20))
     while o + 4 <= len(d):
         n = struct.unpack_from('<I', d, o)[0]; o += 4
         if not n: return b''.join(out) if out and o == len(d) else None
         if o + n > len(d) or d[o] != 0x78: return None
         z = zlib.decompressobj()
-        try: out.append(z.decompress(d[o:o + n]))
+        rem = cap - got
+        try: chunk = z.decompress(d[o:o + n], rem + 1)
         except zlib.error: return None
-        if not z.eof or z.unused_data: return None
-        o += n
+        if not z.eof or z.unused_data or len(chunk) > rem: return None
+        out.append(chunk); got += len(chunk); o += n
     return None
 
 def ktgl_zl(d):
@@ -2120,6 +2145,7 @@ def pgdat_members(d, label):
     """A PlatinumGames DAT archive: 'DAT\\0', u32 file count, then the offsets of five tables: file offsets (u32 each), extensions (4 bytes each), names (u32 name length, then one name of that
     length each), file lengths (u32 each), a name hash map. Members may be DAT archives again. → [(name, data)], or None when the tables do not fit the data (another game's file that only starts
     with the same four bytes is then scanned as before)"""
+    if len(d) < 24: return None
     n, ot, et, nt, st = struct.unpack_from('<5I', d, 4)
     if not n: return []
     if max(ot + 4 * n, st + 4 * n, nt + 4) > len(d): return None
@@ -2295,20 +2321,32 @@ def bea_members(d, label):
     Bezel Engine 2.9 (version 0x60000; Super Mario Party Jamboree's 949 archives, 127,203 entries) keeps the entries themselves at +0x28, back to back, each 0x48 bytes (its size is the u32 at
     'ASST' +4): an 8-byte type tag ('_G3DSHA', '_TEXDATA', …) at +0x1c and a 16-byte hash come before the data and name offsets, which are the last two u64 of the entry in both forms.
     → (path, data) of each entry"""
+    if len(d) < 0x30: red(f'{label}: truncated BEA header')
     n, arr = struct.unpack_from('<QQ', d, 0x20)
+    if arr > len(d): red(f'{label}: BEA entry table at {arr:#x} lies outside the archive')
     inline = d[arr:arr + 4] == b'ASST'
+    if (inline and n > (len(d) - arr) // 0x30) or (not inline and n > (len(d) - arr) // 8):
+        red(f'{label}: BEA entry count {n} exceeds archive size')
     zstd, o = None, arr
     for i in range(n):
         if not inline: o = struct.unpack_from('<Q', d, arr + 8 * i)[0]
-        if d[o:o + 4] != b'ASST': red(f'{label}: entry {i} @{o:#x} is not an ASST entry')
+        if o + 0x30 > len(d) or d[o:o + 4] != b'ASST': red(f'{label}: entry {i} @{o:#x} is not an ASST entry')
         size = struct.unpack_from('<I', d, o + 4)[0] if inline else 0x30
+        if size < 0x30 or o + size > len(d): red(f'{label}: invalid BEA ASST entry size {size:#x} at {o:#x}')
         csz, usz = struct.unpack_from('<II', d, o + 0x14)
         off, nm = struct.unpack_from('<QQ', d, o + size - 0x10)
         if inline: o += size
-        path = d[nm + 2:nm + 2 + struct.unpack_from('<H', d, nm)[0]].decode('utf-8', 'replace')
+        if nm + 2 > len(d): red(f'{label}: BEA entry {i} name offset {nm:#x} out of bounds')
+        nlen = struct.unpack_from('<H', d, nm)[0]
+        if nm + 2 + nlen > len(d): red(f'{label}: BEA entry {i} name runs past EOF')
+        path = d[nm + 2:nm + 2 + nlen].decode('utf-8', 'replace')
+        if off + csz > len(d): red(f'{label}/{path}: data at {off:#x}+{csz:#x} out of bounds')
         data = d[off:off + csz]
         if data[:4] == ZSTD_MAGIC:
-            zstd = zstd or zstd_mod(); data = zstd.decompress(data)
+            zstd = zstd or zstd_mod(); dec = zstd.ZstdDecompressor()
+            try: data = dec.decompress(data, max_length=usz + 1)
+            except zstd.ZstdError as e: red(f'{label}/{path}: invalid zstd frame ({e})')
+            if not dec.eof: red(f'{label}/{path}: zstd stream exceeds declared {usz:#x} bytes')
         if len(data) != usz: red(f'{label}/{path}: {len(data):#x} bytes, the entry says {usz:#x}')
         yield path, data
 
@@ -2483,11 +2521,15 @@ RFRM, SNVN = b'RFRM', b'SNVN'
 SNVN_STREAM = re.compile(b'x|' + re.escape(bytes.fromhex('28b52ffd')))   # where a program record's stream may start: a zlib header, or a zstd frame (snvn_records)
 def rfrm_order(d, o):   # the byte order of the RFRM form or chunk at o, from its u64 length at +4: big-endian in Tropical Freeze (the Wii U engine), little-endian in Metroid Prime
     # Remastered; the reading that is a length is the small one (the other has the length's low bytes at the top)
+    if o < 0 or o + 12 > len(d): red(f'RFRM chunk header at {o:#x} out of bounds')
     return '<' if struct.unpack_from('<Q', d, o + 4)[0] < struct.unpack_from('>Q', d, o + 4)[0] else '>'
 
 def rfrm_chunk(d, o):   # a Retro Studios RFRM chunk at o: fourcc, u64 data length, u32 version, u32 version; its data follows at +0x18. → (fourcc, data start, data end, byte order)
+    if o < 0 or o + 0x18 > len(d): red(f'RFRM chunk header at {o:#x} out of bounds')
     e = rfrm_order(d, o)
-    return d[o:o + 4], o + 0x18, o + 0x18 + struct.unpack_from(e + 'Q', d, o + 4)[0], e
+    ln = struct.unpack_from(e + 'Q', d, o + 4)[0]
+    if ln > len(d) - (o + 0x18): red(f'RFRM chunk at {o:#x} length {ln:#x} exceeds buffer')
+    return d[o:o + 4], o + 0x18, o + 0x18 + ln, e
 
 def snvn_records(d, a, b, label, e='>'):
     """The program records of an SNVN chunk's data d[a:b]: each a u32 code length, u32 control length, a byte (0), u32 stream length (in the chunk's byte order e), then a zlib stream that inflates to
@@ -2497,26 +2539,37 @@ def snvn_records(d, a, b, label, e='>'):
     has the same 13 bytes before a zstd stream instead (the program's frame, then an empty one, both inside the stream length), and control sections of 0x880 bytes still, most with the
     12-byte entries of +0x7e8 after them (nctl 0x1118 for two stages, one with two entries; so nctl is only a multiple of 4); 44 bytes the lengths do not count follow each stream. → [(offset, [(ctl, code), …])]"""
     import zlib
+    b = min(b, len(d))
     out, i = [], a + 12
     while m := SNVN_STREAM.search(d, i + 1, b):
         i = m.start()
         ncode, nctl, _, nz = struct.unpack_from(e + 'IIBI', d, i - 13)
         if not (nctl and not nctl % 4 and nctl < 1 << 20 and ncode < 1 << 24 and 0 < nz <= b - i): continue
+        want = ncode + nctl
         if d[i] == 0x78:
             z = zlib.decompressobj()
-            try: y = z.decompress(d[i:i + nz])
+            try: y = z.decompress(d[i:i + nz], want + 1)
             except zlib.error: continue
             if not z.eof or z.unused_data: continue
         else:
-            try: y = zstd_mod().decompress(d[i:i + nz])
+            zm = zstd_mod(); dec = zm.ZstdDecompressor()
+            try:
+                y = b''; rem_d = d[i:i + nz]
+                while rem_d and len(y) <= want:
+                    part = dec.decompress(rem_d, max_length=want + 1 - len(y))
+                    y += part
+                    if not dec.eof: break
+                    rem_d = dec.unused_data
+                    if rem_d: dec = zm.ZstdDecompressor()
             except Exception: continue   # not a stream of whole frames: the magic's four bytes inside other data
-        if len(y) != ncode + nctl: continue
+        if len(y) != want: continue
         stages, k, c = [], 0, ncode
         while c < len(y):
-            if y[c:c + 4] != CTL_MAGIC: red(f'{label} SNVN record @{i:#x}: no control section at {c:#x}')
+            if c + 0x7f0 > len(y) or y[c:c + 4] != CTL_MAGIC: red(f'{label} SNVN record @{i:#x}: no control section at {c:#x}')
             n, nk = struct.unpack_from('<I', y, c + 0x20)[0], struct.unpack_from('<I', y, c + 0x704)[0]
             x, xn = struct.unpack_from('<II', y, c + 0x7e8)   # data GLSLC put after the section, not in its own length: 4 vertex stages of Metroid Prime Remastered's
             if xn and x >= n: n = x + xn                       # MaterialArchive.arc have 16 12-byte entries at +0x880 (+0x7e8 0x880, +0x7ec 0xc0, +0x7f0 16)
+            if n < 0x760 or c + n > len(y) or k + nk > ncode: red(f'{label} SNVN record @{i:#x}: invalid control or code length at {c:#x}')
             stages.append((y[c:c + n], y[k:k + nk])); k += nk; c += n
             if c < len(y) and y[c:c + 4] != CTL_MAGIC: c = ncode + (c - ncode + 15 & ~15)   # Metroid Prime 4: the next section starts on 16 bytes (one entry after a first stage: 0x890)
         if k != ncode: red(f'{label} SNVN record @{i:#x}: the code areas end at {k:#x}, the control sections start at {ncode:#x}')
@@ -2591,10 +2644,20 @@ def rfrm_shaders(d, label):
         off, ln = struct.unpack_from(o + 'QQ', d, e + (20 if size == 36 else 28))
         stored = ln if size == 36 else struct.unpack_from(o + 'Q', d, e + 44)[0]
         if stored != ln: red(f'{label}: MTRL resource {d[e + 4:e + 20].hex()} is stored compressed ({stored:#x} of {ln:#x} bytes), which this reader does not decode')
+        if off + ln > len(d): red(f'{label}: MTRL resource {d[e + 4:e + 20].hex()} lies outside the archive')
         r = d[off:off + ln]
         if r[:4] != RFRM: red(f'{label}: MTRL resource {d[e + 4:e + 20].hex()} is not an RFRM form')
-        if r[0x20:0x21] == b'\x78': r = zlib.decompress(r[0x20:])
-        elif r[0x20:0x24] == ZSTD_MAGIC: r = zstd_mod().decompress(r[0x20:])
+        cap = min(256 << 20, max(16 << 20, 1032 * len(r)))
+        if r[0x20:0x21] == b'\x78':
+            dec = zlib.decompressobj()
+            try: r = dec.decompress(r[0x20:], cap + 1)
+            except zlib.error as ex: red(f'{label}: MTRL resource zlib error ({ex})')
+            if not dec.eof or len(r) > cap: red(f'{label}: MTRL resource exceeds zlib decode budget')
+        elif r[0x20:0x24] == ZSTD_MAGIC:
+            zm = zstd_mod(); dec = zm.ZstdDecompressor()
+            try: r = dec.decompress(r[0x20:], max_length=cap + 1)
+            except zm.ZstdError as ex: red(f'{label}: MTRL resource zstd error ({ex})')
+            if not dec.eof or len(r) > cap: red(f'{label}: MTRL resource exceeds zstd decode budget')
         out += snvn_shaders(r, f'{label}/{d[e + 4:e + 20].hex()}')
     return out
 
@@ -2606,15 +2669,24 @@ def gfpak_members(d, label):
     0x18 bytes per file {u16 level, u16 compression, u32 length, u32 stored length, u32 0, u64 data offset}: compression 0 stored, 1 zlib, 2 LZ4 (one block), 3 Oodle Kraken (pkNX).
     Every entry of Sword's is LZ4; Pokémon Legends: Arceus's are Oodle Kraken, decoded with the game's own decoder as Trinity's packs are (oodle; profile_guess.py build_sources
     has the NSP script set DM_OODLE_HOST for them). Inside: BNTX textures, BNSH shader archives (the models' and effects'), the models and animations. → (#index, data) of each entry"""
+    if len(d) < 0x20: red(f'{label}: truncated GFPAK header')
     if d[8:12] != b'\0\x10\0\0': red(f'{label}: GFPAK version {d[8:12].hex()}, not 0x1000')
     n, _, files = struct.unpack_from('<IIQ', d, 0x10)
+    if files > len(d) or n > (len(d) - files) // 0x18: red(f'{label}: GFPAK file table ({n} entries at {files:#x}) lies outside archive')
     for i in range(n):
         ct, usz, csz, off = struct.unpack_from('<2xHII4xQ', d, files + 0x18 * i)
+        if off > len(d) or csz > len(d) - off: red(f'{label}#{i}: GFPAK entry data ({csz:#x} bytes at {off:#x}) lies outside archive')
         raw = d[off:off + csz]
         if ct == 2:
+            if usz > 255 * len(raw): red(f'{label}#{i}: impossible LZ4 size {usz:#x} from {len(raw):#x} bytes')
             import lz4.block
-            data = lz4.block.decompress(raw, uncompressed_size=usz)
-        elif ct == 1: data = __import__('zlib').decompress(raw)
+            try: data = lz4.block.decompress(raw, uncompressed_size=usz)
+            except lz4.block.LZ4BlockError as e: red(f'{label}#{i}: invalid LZ4 block ({e})')
+        elif ct == 1:
+            dec = zlib.decompressobj()
+            try: data = dec.decompress(raw, usz + 1)
+            except zlib.error as e: red(f'{label}#{i}: invalid zlib stream ({e})')
+            if not dec.eof: red(f'{label}#{i}: zlib stream exceeds declared {usz:#x} bytes')
         elif ct == 0: data = raw
         elif ct == 3: data = oodle(raw, usz)
         else: red(f'{label}: entry {i} has compression {ct}, which this reader does not decode')
@@ -2725,11 +2797,20 @@ NLG4_GROUP = [(1, 1), (2, 2), (1, 3), (2, 4)]   # (kind, number) of a shader's f
 def zstd_frame_len(d, p):
     """Stored length of the zstd frame at p, from its header and block headers (RFC 8878: frame header descriptor {bits 0-1 dictionary ID size, bit 2 checksum, bit 5 single segment,
     bits 6-7 content size}; 3-byte block headers {bit 0 last, bits 1-2 type (1 = RLE: one stored byte), bits 3-23 size})"""
+    if p + 5 > len(d): red(f'truncated zstd frame header at {p:#x}')
     fhd = d[p + 4]; single = fhd >> 5 & 1
     q = p + 5 + (1 - single) + (0, 1, 2, 4)[fhd & 3] + ((single, 2, 4, 8)[fhd >> 6])
+    if q > len(d): red(f'truncated zstd frame header at {p:#x}')
     while True:
-        h = int.from_bytes(d[q:q + 3], 'little'); q += 3 + (1 if h >> 1 & 3 == 1 else h >> 3)
-        if h & 1: return q + 4 * (fhd >> 2 & 1) - p
+        if q + 3 > len(d): red(f'truncated zstd block header at {q:#x}')
+        h = int.from_bytes(d[q:q + 3], 'little'); btype = h >> 1 & 3
+        if btype == 3: red(f'reserved zstd block type at {q:#x}')
+        q += 3 + (1 if btype == 1 else h >> 3)
+        if q > len(d): red(f'truncated zstd block at {p:#x}')
+        if h & 1:
+            end = q + 4 * (fhd >> 2 & 1)
+            if end > len(d): red(f'truncated zstd checksum at {p:#x}')
+            return end - p
 
 def nlg4_unzs(d):
     """zstd frames, decompressed as one stream in-process (as unzs: no pipe to the zstd command, NX 18). A '.data' pads some
@@ -2842,21 +2923,30 @@ def undcx(d, label):
     """FromSoftware's DCX container (big-endian): 'DCX\\0', +0x18 'DCS\\0' u32 length, u32 stored length, +0x24 'DCP\\0' + the method, +0x44 'DCA\\0' u32 8, then the stream. Dark Souls Remastered
     uses only DFLT (a zlib stream) on all 5,184 of its DCX entries"""
     import zlib
+    if len(d) < 0x4c: red(f'{label}: truncated DCX header')
     n, csz = struct.unpack_from('>II', d, 0x1c)
     if d[0x28:0x2c] != b'DFLT' or d[0x44:0x48] != b'DCA\0': red(f'{label}: DCX method {d[0x28:0x2c]}: only DFLT is known')
-    out = zlib.decompress(d[0x4c:0x4c + csz])
-    if len(out) != n: red(f'{label}: DCX holds {len(out):#x} bytes, its header says {n:#x}')
+    if 0x4c + csz > len(d): red(f'{label}: DCX stored payload ({csz:#x} bytes) runs past EOF')
+    dec = zlib.decompressobj()
+    try: out = dec.decompress(d[0x4c:0x4c + csz], n + 1)
+    except zlib.error as e: red(f'{label}: invalid DCX zlib stream ({e})')
+    if not dec.eof or len(out) != n: red(f'{label}: DCX holds {len(out):#x} bytes, its header says {n:#x}')
     return out
 
 def bnd3_members(d, label):
     """FromSoftware's BND3 archive: 'BND3', 8 bytes of version, u8 format, u8 big-endian, u8 bit-big-endian, u8 0, i32 count, i32 header end, 8 bytes 0, then count 28-byte entries {u8 flags, 3 bytes 0,
     i32 length, u64 offset, i32 ID, u32 name offset, i32 unpacked length} (the formats Dark Souls Remastered uses, 0x5c and 0x7c: 64-bit offsets, IDs, names and the unpacked length). Names are
     Shift JIS paths ('N:\\FRPG\\Source\\Shader\\…') or base names. → (name, data) of each entry"""
+    if len(d) < 0x20: red(f'{label}: truncated BND3 header')
     if d[12] not in (0x5c, 0x7c) or d[13]: red(f'{label}: BND3 format {d[12]:#x}, big-endian {d[13]}: only formats 0x5c and 0x7c, little-endian, are known')
-    for i in range(struct.unpack_from('<i', d, 0x10)[0]):
+    cnt = struct.unpack_from('<i', d, 0x10)[0]
+    if cnt < 0 or 0x20 + 28 * cnt > len(d): red(f'{label}: BND3 count {cnt} exceeds archive size')
+    for i in range(cnt):
         _, n, off, _, nm, usz = struct.unpack_from('<B3xiQiIi', d, 0x20 + 28 * i)
-        if n != usz: red(f'{label}: BND3 entry {i} is compressed ({n:#x} of {usz:#x} bytes)')
-        name = d[nm:d.index(b'\0', nm)].decode('shift-jis', 'replace').replace('\\', '/')
+        if n < 0 or n != usz: red(f'{label}: BND3 entry {i} is compressed ({n:#x} of {usz:#x} bytes)')
+        if off > len(d) or n > len(d) - off: red(f'{label}: BND3 entry {i} data out of bounds')
+        if nm >= len(d) or (nul := d.find(b'\0', nm)) < 0: red(f'{label}: BND3 entry {i} name out of bounds')
+        name = d[nm:nul].decode('shift-jis', 'replace').replace('\\', '/')
         yield name.split('/Source/', 1)[-1], d[off:off + n]
 
 def bdt_shaders(path, rel, ents, out):
@@ -3110,26 +3200,34 @@ def xnb_decompress(d, first_block=False):
     """The decompressed content of a compressed XNB (flags 0x80 LZX, 0x40 LZ4; the u32 at 6 is the file size,
     the u32 at 10 the decompressed size). first_block stops after the first LZX block: the reader names sit
     at the start of the content, so an effect file is recognized there without decompressing the rest"""
+    if len(d) < 14: raise LzxError('truncated XNB header')
     dec_size = struct.unpack_from('<I', d, 10)[0]
     body = d[14:struct.unpack_from('<I', d, 6)[0]]
     if d[5] & 0x80:
+        if dec_size > (256 << 20): raise LzxError(f'XNB LZX decompressed size {dec_size:#x} exceeds limit')
         st = LzxState(16)
         out = bytearray(); p = 0
         while len(out) < dec_size:
+            if p >= len(body): raise LzxError('truncated XNB LZX block header')
             hi = body[p]; p += 1
             if hi == 0xFF:
+                if p + 4 > len(body): raise LzxError('truncated XNB LZX extended header')
                 dst_size = (body[p] << 8) | body[p + 1]; src_size = (body[p + 2] << 8) | body[p + 3]; p += 4
             else:
+                if p >= len(body): raise LzxError('truncated XNB LZX block length')
                 dst_size = 0x8000
                 src_size = (hi << 8) | body[p]; p += 1
             if src_size == 0 or dst_size == 0: break
+            if p + src_size > len(body): raise LzxError('truncated XNB LZX block payload')
             out += st.decompress(body[p:p + src_size], dst_size)
             p += src_size
             if first_block: break
         return bytes(out)
     if d[5] & 0x40:
+        if dec_size > min(256 << 20, 255 * len(body)): raise LzxError(f'XNB LZ4 size {dec_size:#x} impossible for {len(body):#x} bytes')
         import lz4.block
-        return lz4.block.decompress(body, uncompressed_size=dec_size)
+        try: return lz4.block.decompress(body, uncompressed_size=dec_size)
+        except lz4.block.LZ4BlockError as e: raise LzxError(f'invalid XNB LZ4 block: {e}') from None
     return d[14:]
 
 class _Rd:   # a little-endian reader over bytes, with .NET's BinaryReader strings (7-bit encoded length + UTF-8)
@@ -4360,9 +4458,10 @@ def ue_inline_shaders(d, label, out):
                 if len(head) == 4 or probe.eof: break
             if head != b'LSLG': continue
             z = zlib.decompressobj()
-            s = z.decompress(view[i:end])
+            lim = min(64 << 20, max(1 << 20, 1032 * n))
+            s = z.decompress(view[i:end], lim + 1)
         except zlib.error: continue
-        if z.eof and not z.unused_data: take(s, i)
+        if z.eof and not z.unused_data and len(s) <= lim: take(s, i)
     for m in re.finditer(b'LSLG', d):
         i = m.start(); n = int.from_bytes(d[i - 4:i], 'little') if i >= 4 else 0
         if 2 <= n <= len(d) - i and uepak.lslg(d[i:i + n]): take(d[i:i + n], i); continue
@@ -4372,6 +4471,7 @@ def ue_inline_shaders(d, label, out):
             n = int.from_bytes(d[j - 4:j], 'little')
             if not 8 <= n <= len(d) - j - 5: continue
             raw = int.from_bytes(d[j + n:j + n + 4], 'little')
+            if not 0 < raw <= min(64 << 20, 255 * n): continue
             try: s = lz4.block.decompress(d[j:j + n], uncompressed_size=raw)
             except Exception: continue
             if len(s) == raw and s[:4] == b'LSLG': take(s, j); break
@@ -4782,15 +4882,24 @@ def unsized(d, where):
     or an LZ4 frame (its ubin/ map data) → the frame decompressed. Bytes whose frame header records another size are not such a container and are returned as they are (Tears of the
     Kingdom's 1,202 Cave/…/C.crbin.<hash>/*.quad files: the word before the frame is that hash). A frame that records none must decompress to exactly the prefix's size; one that does not,
     or does not decompress, is reported and returned as it is. So is a dictionary ZDICTS does not have, rather than stopping the split as for a zstd file: the ID may be any bytes after a magic at +4"""
+    if len(d) < 8: return d
     n, f = struct.unpack_from('<I', d)[0], d[4:]
     if frame_size(f) not in (None, n): return d
     did = zs_dict_id(f)
     try:
         if f[:4] == LZ4_FRAME_MAGIC:
+            if n > min(512 << 20, max(16 << 20, 255 * len(f))): raise ValueError(f'declared LZ4 frame size {n:#x} exceeds limit')
             import lz4.frame
             dec = lz4.frame.decompress(f)
         elif did and did not in ZDICTS: dec = None
-        else: dec = unzs_dict(f, did, where) if did else zstd_mod().decompress(f)
+        else:
+            zm = zstd_mod()
+            if did:
+                if did not in _ZD: _ZD[did] = zm.ZstdDict(ZDICTS[did])
+                zdec = zm.ZstdDecompressor(zstd_dict=_ZD[did])
+            else: zdec = zm.ZstdDecompressor()
+            dec = zdec.decompress(f, max_length=n + 1)
+            if not zdec.eof: raise ValueError(f'zstd frame exceeds declared {n} bytes')
     except Exception as e: why = str(e) or type(e).__name__
     else:
         if dec is None: why = f'the frame needs zstd dictionary {did}, which Pack/ZsDic.pack.zs does not have'
@@ -5416,7 +5525,7 @@ def heaps_pak_files(f):
         out.append((path, size + int(pos), n))
         return p + 8
     try: end = entry(64 if head[3] else 0, '')
-    except (IndexError, struct.error, UnicodeDecodeError, RecursionError): return None
+    except (IndexError, struct.error, UnicodeDecodeError, RecursionError, ValueError, OverflowError): return None
     return out if h[end:end + 4] == b'DATA' else None
 
 def heaps_shaders(d, label):

@@ -25,9 +25,11 @@ RET, NOP = 0xD65F03C0, 0xD503201F
 
 def relocated(img):
     """{offset: value} of the image's relative relocations (RELA R_AARCH64_RELATIVE and RELR, whose addend is in place); a word not in it holds its value in place"""
+    if len(img) < 8: return {}
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from loader_census import got_values
-    return got_values(img)
+    try: return got_values(img)
+    except (struct.error, IndexError, ValueError): return {}
 
 def adrp_page(w, pc):
     imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
@@ -37,6 +39,7 @@ def is_adrp(w, rd=None): return (w & 0x9F000000) == 0x90000000 and (rd is None o
 
 def publication(word, ctor, text_end, data_off, data_end, rel):
     """Match the constructor's final stores: global = this; **got_slot = &global."""
+    if not 0 <= ctor <= text_end - 4 or ctor % 4: return None
     from loader_census import addimm, adrp, ldr64
     end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) == RET), None)
     if end is None: return None
@@ -62,6 +65,10 @@ def publication(word, ctor, text_end, data_off, data_end, rel):
 def find(img, text_end, ro_off, data_off, data_end=None):
     """(call sites, vtable, the getter's slot, optional publication, reason) when the chain holds; with why starting '[RED] ' when the allocator is there but cannot
     be replaced (its pools would take the address space)"""
+    n = len(img)
+    text_end = max(0, min(text_end, n)) & ~3
+    data_off = max(0, min(data_off, n))
+    ro_off = max(0, min(ro_off, data_off))
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     names = []
     for encoding, width in (('utf-8', 1), ('utf-16-le', 2)):   # each starting a string: at ro's start or after a terminator of its width
@@ -82,8 +89,8 @@ def find(img, text_end, ro_off, data_off, data_end=None):
     if len(getters) != 1: return None, None, None, None, f'[RED] FMallocBinned3 name at {s:#x}: {len(getters)} getters'
     g = getters[0]
     rel = relocated(img)
-    value = lambda a: rel.get(a, struct.unpack_from('<Q', img, a)[0])
-    slots = [o for o, v in rel.items() if v == g and o >= data_off]
+    value = lambda a: rel.get(a, struct.unpack_from('<Q', img, a)[0] if 0 <= a <= len(img) - 8 else 0)
+    slots = [o for o, v in rel.items() if v == g and data_off <= o <= len(img) - 8]
     a = data_off - 8
     while True:   # values in place (a module without relative relocations, or RELR)
         a = img.find(struct.pack('<Q', g), a + 8)

@@ -29,6 +29,8 @@ enum { ARG_HEADER = 0x24, ARG_SUB = 0xa6, ARG_GUIDE = 0x1a8, ARG_MAXLEN = 0x3ac,
 
 // UTF-16 (at most n units, stops at 0) → UTF-8, written to out (cap includes the terminating 0), returns the number of bytes written
 size_t swkbd_u16_to_u8(const uint16_t *s, size_t n, char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    if (!s) { out[0] = 0; return 0; }
     size_t o = 0;
     for (size_t i = 0; i < n && s[i]; i++) {
         uint32_t c = s[i];
@@ -36,26 +38,29 @@ size_t swkbd_u16_to_u8(const uint16_t *s, size_t n, char *out, size_t cap) {
         char b[4]; int k = c < 0x80 ? (b[0] = (char)c, 1) : c < 0x800 ? (b[0] = (char)(0xC0 | c >> 6), b[1] = (char)(0x80 | (c & 63)), 2)
                  : c < 0x10000 ? (b[0] = (char)(0xE0 | c >> 12), b[1] = (char)(0x80 | (c >> 6 & 63)), b[2] = (char)(0x80 | (c & 63)), 3)
                  : (b[0] = (char)(0xF0 | c >> 18), b[1] = (char)(0x80 | (c >> 12 & 63)), b[2] = (char)(0x80 | (c >> 6 & 63)), b[3] = (char)(0x80 | (c & 63)), 4);
-        if (o + k + 1 > cap) break;
-        memcpy(out + o, b, k); o += k;
+        if (o + (size_t)k + 1 > cap) break;
+        memcpy(out + o, b, (size_t)k); o += (size_t)k;
     }
-    if (cap) out[o] = 0;
+    out[o] = 0;
     return o;
 }
 // UTF-8 → UTF-16, at most max_units units (surrogate pairs are not split), written to out (cap units including the terminating 0), returns the unit count
 size_t swkbd_u8_to_u16(const char *s, size_t max_units, uint16_t *out, size_t cap) {
+    if (!out || !cap) return 0;
+    if (!s) { out[0] = 0; return 0; }
     size_t o = 0; const uint8_t *p = (const uint8_t *)s;
     while (*p) {
         uint32_t c; int k = *p < 0x80 ? 1 : *p < 0xE0 ? 2 : *p < 0xF0 ? 3 : 4;
         c = k == 1 ? *p : k == 2 ? *p & 31 : k == 3 ? *p & 15 : *p & 7;
         for (int j = 1; j < k; j++) { if ((p[j] & 0xC0) != 0x80) { k = j; break; } c = c << 6 | (p[j] & 63); }
+        if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD;
         size_t need = c >= 0x10000 ? 2 : 1;
         if (o + need > max_units || o + need + 1 > cap) break;
         if (need == 2) { c -= 0x10000; out[o++] = (uint16_t)(0xD800 | c >> 10); out[o++] = (uint16_t)(0xDC00 | (c & 0x3FF)); }
         else out[o++] = (uint16_t)c;
         p += k;
     }
-    if (cap) out[o] = 0;
+    out[o] = 0;
     return o;
 }
 
@@ -89,17 +94,30 @@ static size_t swkbd_workbuf_offset(void) {
 }
 
 Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {
+    if (!arg_) return SWKBD_RESULT_CANCELED;
     const uint8_t *arg = arg_;
     char title[HEADER_N * 3 + 1], sub[SUB_N * 3 + 1], guide[GUIDE_N * 3 + 1], init[501 * 3 + 1] = "", text[1002 * 3 + 1];
-    swkbd_u16_to_u8((const uint16_t *)(arg + ARG_HEADER), HEADER_N, title, sizeof title);
-    swkbd_u16_to_u8((const uint16_t *)(arg + ARG_SUB), SUB_N, sub, sizeof sub);
-    swkbd_u16_to_u8((const uint16_t *)(arg + ARG_GUIDE), GUIDE_N, guide, sizeof guide);
+    uint16_t tmp_hdr[GUIDE_N];
+    memcpy(tmp_hdr, arg + ARG_HEADER, HEADER_N * 2); swkbd_u16_to_u8(tmp_hdr, HEADER_N, title, sizeof title);
+    memcpy(tmp_hdr, arg + ARG_SUB, SUB_N * 2); swkbd_u16_to_u8(tmp_hdr, SUB_N, sub, sizeof sub);
+    memcpy(tmp_hdr, arg + ARG_GUIDE, GUIDE_N * 2); swkbd_u16_to_u8(tmp_hdr, GUIDE_N, guide, sizeof guide);
     int32_t maxlen, minlen, ilen, ioff; memcpy(&maxlen, arg + ARG_MAXLEN, 4); memcpy(&minlen, arg + ARG_MINLEN, 4); memcpy(&ilen, arg + ARG_INIT_LEN, 4); memcpy(&ioff, arg + ARG_INIT_OFF, 4);
-    if (ilen > 0) {
+    if (ilen > 0 && ioff >= 0) {
         size_t work_offset = swkbd_workbuf_offset();
         if (work_offset) {
-            const uint8_t *work; memcpy(&work, arg + work_offset, sizeof work);
-            if (work) swkbd_u16_to_u8((const uint16_t *)(work + ioff), (size_t)ilen, init, sizeof init);
+            const uint8_t *work = NULL; uint64_t work_size = 0;
+            memcpy(&work, arg + work_offset, sizeof work);
+            memcpy(&work_size, arg + work_offset + 8, sizeof work_size);
+            if (work && (uint64_t)ioff <= work_size) {
+                uint64_t avail = (work_size - (uint64_t)ioff) / 2;
+                size_t take = (uint64_t)ilen < avail ? (size_t)ilen : (size_t)avail;
+                if (take > 501) take = 501;
+                if (take) {
+                    uint16_t init_u16[501];
+                    memcpy(init_u16, work + (size_t)ioff, take * 2);
+                    swkbd_u16_to_u8(init_u16, take, init, sizeof init);
+                }
+            }
         } else {
             LOG("[RED] swkbd: cannot determine ShowKeyboardArg work-buffer offset (SDK %d); skipping initial text", dm_sdk_major());
         }
@@ -122,12 +140,17 @@ Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {
     if (r <= 0) return SWKBD_RESULT_CANCELED;
     if (g_swkbd_name_panel && g_swkbd_unfilter && g_swkbd_unfilter()) LOG("swkbd: naming panel -- turned off the game's ASCII input filter on the returned string (Chinese names allowed, see hle_charname.c)");
 
+    if (!out) return RES_OK;
     uint8_t *buf; uint64_t cap; memcpy(&buf, (uint8_t *)out, 8); memcpy(&cap, (uint8_t *)out + 8, 8);
     if (!buf || !cap) return RES_OK;                         // same as the SDK: if String has no buffer, the text is not read
     memset(buf, 0, cap);
     uint16_t u16[1003]; size_t n = swkbd_u8_to_u16(text, maxlen > 0 ? (size_t)maxlen : 1002, u16, 1003);   // truncate to the character limit (counted in UTF-16 units)
     if (arg[ARG_UTF8]) swkbd_u16_to_u8(u16, n, (char *)buf, cap);   // String's +8 stays the game's capacity: ReadCloseResultAndString only reads it (Pikmin 4's sdk+0x39b81c)
-    else memcpy(buf, u16, (n + 1) * 2 <= cap ? n * 2 : (cap / 2 - 1) * 2);
+    else if (cap >= 2) {
+        size_t max_u = (size_t)(cap / 2) - 1;
+        size_t cp = n <= max_u ? n : max_u;
+        if (cp) memcpy(buf, u16, cp * 2);
+    }
     { const char *lag = getenv("DM_TEST_SWKBD_LAG_MS"); if (lag) usleep((useconds_t)atoi(lag) * 1000); }   // test: slow down "keyboard handed back → the game's thread gets the result" to verify that auto-accept does not jump the gun   // front end path cleanup (dm_cursor.c): auto-accept after the name is typed on the naming page
     return RES_OK;
 }
@@ -158,6 +181,7 @@ enum ikb_request { IKB_IDLE, IKB_SHOW, IKB_ASK };
 static struct { const void *kb; ikb_cb0 cancel, fin_init, released, finished; ikb_cb1 enter, changed; enum ikb_request pending; int fin_init_due, released_due, finished_due, max_len, state; ikb_str_arg input_text; } g_ikb[4];   // finished: called on the Calc after Disappear (the keyboard has closed); input_text: what SetInputText set (cleared on Initialize, Disappear, Finalize and prompt close)
 static pthread_mutex_t g_ikb_mu = PTHREAD_MUTEX_INITIALIZER;
 static int ikb_slot(const void *kb) {   // the caller holds the lock
+    if (!kb) return -1;
     for (int i = 0; i < 4; i++) if (g_ikb[i].kb == kb) return i;
     for (int i = 0; i < 4; i++) if (!g_ikb[i].kb) { g_ikb[i].kb = kb; return i; }
     return -1;
@@ -273,7 +297,10 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard12SetInputTextERKNS0_9InputTextE", "inlin
     if (i >= 0) {
         ikb_str_arg *e = &g_ikb[i].input_text; memset(e, 0, sizeof *e);
         int n = 0;
-        if (t) { const uint16_t *src = (const uint16_t *)t; while (n < 500 && src[n]) { e->str[n] = src[n]; n++; } }
+        if (t) {
+            const uint8_t *src = (const uint8_t *)t;
+            while (n < 500) { uint16_t ch = 0; memcpy(&ch, src + (size_t)n * 2, 2); if (!ch) break; e->str[n++] = ch; }
+        }
         e->length = n; e->cursor = n;
     }
     pthread_mutex_unlock(&g_ikb_mu);

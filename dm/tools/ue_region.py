@@ -28,7 +28,8 @@ def size_store(img, call, start, md):
     """(offset of the size store, its register S, the offset of a later instruction that sets x1 to the same constant, or None) for the bl at call, or a reason it is not the engine region's reservation"""
     a = call
     while a - 4 >= start and a - call > -64:
-        if branch(next(md.disasm(img[a - 4:a], a - 4))): break
+        ins = next(md.disasm(img[a - 4:a], a - 4), None)
+        if ins is None or branch(ins): break
         a -= 4
     vals, stores, last = {}, [], {}   # vals: register → ('c', constant) | ('page',) | ('lo', the low 12 bits of an address); last: register → where it was last written
     for ins in md.disasm(img[a:call], a):
@@ -72,8 +73,10 @@ def plt_stubs(img, text_end, name):
             if t == 0: break
             tags.setdefault(t, v)
         if tags.get(20) != 7: return set()   # DT_PLTREL: RELA
+        jmprel, pltrelsz = tags[23], tags[2]
+        if not (0 <= jmprel <= len(img) and pltrelsz <= len(img) - jmprel): return set()
         slots = set()
-        for r in range(tags[23], tags[23] + tags[2], 24):
+        for r in range(jmprel, jmprel + pltrelsz - (pltrelsz % 24), 24):
             slot, info, _ = struct.unpack_from('<QQq', img, r)
             if info & 0xffffffff != 1026: continue
             n = tags[5] + struct.unpack_from('<I', img, tags[6] + (info >> 32) * 24)[0]
@@ -95,12 +98,17 @@ def plt_stubs(img, text_end, name):
 def find(img, text_end, ro_off, data_off):
     """(gate site, size register, the instruction to make mov x1, xS or None, reason) when the chain holds; (None, None, None, why not) otherwise, with why starting '[RED] ' when the
     option is there but the reservation is not found (the engine would ask for its whole default)"""
+    n = len(img)
+    text_end = max(0, min(text_end, n)) & ~3
+    data_off = max(0, min(data_off, n))
+    ro_off = max(0, min(ro_off, data_off))
     if img.find(OPTION, ro_off, data_off) < 0: return None, None, None, 'no engine region option'
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from nso_syms import defined
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
-    syms = defined(img)
+    try: syms = defined(img)
+    except (struct.error, IndexError, ValueError): return None, None, None, '[RED] Unreal\'s engine region option but unreadable dynamic symbol table'
     sym = syms.get('nninitStartup')
     if not sym: return None, None, None, '[RED] Unreal\'s engine region option but no nninitStartup symbol'
     stubs = plt_stubs(img, text_end, ALLOCATE)
@@ -109,15 +117,20 @@ def find(img, text_end, ro_off, data_off):
     target = lambda a: a + (((word(a) & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
     # Function starts: the targets of every bl and the defined symbols. A function here runs from its start to the next one (many have no FDE: DRAGON QUEST VII Reimagined's
     # nninitStartup is not among the 32,152 functions its FDEs describe)
-    starts = {o for o, n in syms.values() if n and o < text_end}
+    starts = {o for o, s in syms.values() if s and 0 <= o < text_end and o % 4 == 0}
     for m in re.finditer(rb'[\x94-\x97]', img[:text_end]):
         a = m.start() - 3
-        if a % 4 == 0 and word(a) >> 26 == 0x25: starts.add(target(a))
+        if a % 4 == 0 and word(a) >> 26 == 0x25:
+            t = target(a)
+            if 0 <= t < text_end: starts.add(t)
     starts = sorted(starts)
     end = lambda a: starts[bisect.bisect_right(starts, a)] if bisect.bisect_right(starts, a) < len(starts) else text_end
     # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6) or calls it first (DRAGON QUEST XI S, 4.18): the function itself and those it jumps to or calls
     entry = sym[0]
-    fns = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, entry + sym[1], 4) if word(a) >> 26 == 0x25]
+    if not 0 <= entry <= text_end - 4 or entry % 4: return None, None, None, f'[RED] Unreal\'s engine region: nninitStartup at {entry:#x} is outside text'
+    sym_end = min(text_end, entry + max(0, sym[1]))
+    raw_fns = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, sym_end, 4) if word(a) >> 26 == 0x25]
+    fns = [f for f in raw_fns if 0 <= f <= text_end - 4 and f % 4 == 0]
     found, why = [], []
     for start in fns:
         for p in range(start, end(start), 4):

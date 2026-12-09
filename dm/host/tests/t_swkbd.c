@@ -36,7 +36,8 @@ static void mkarg(int utf8, int maxlen, const uint16_t *init, int ilen) {
     memcpy(arg + 0x3ac, &maxlen, 4); arg[0x3bd] = (uint8_t)utf8;
     int off = 0x14; memcpy(arg + 0x3c0, &off, 4); memcpy(arg + 0x3c4, &ilen, 4);   // the way SetInitialTextUtf8 writes it
     memcpy(work + off, init, (size_t)ilen * 2);
-    uint8_t *w = work; memcpy(arg + 0x4d0, &w, 8);
+    uint8_t *w = work; uint64_t wsz = sizeof work;
+    memcpy(arg + 0x4d0, &w, 8); memcpy(arg + 0x4d8, &wsz, 8);
     g_called = 0;
 }
 static int bytes_eq(const uint8_t *want, size_t n) {   // the first n bytes equal the expectation, and everything after to the end of the buffer is 0
@@ -122,8 +123,8 @@ int main(void) {
     printf("10 SDK 4 keyboard: the work buffer pointer is at +0x400; +0x4d0 is past its argument\n");
     sdk_major = 4;
     mkarg(0, 16, hero, 4);
-    memcpy(arg + 0x400, arg + 0x4d0, sizeof(uint8_t *));
-    memset(arg + 0x4d0, 0xEE, sizeof(uint8_t *));   // what lies past SDK 4's argument: an unrelated word, which the host used to follow
+    memcpy(arg + 0x400, arg + 0x4d0, 16);
+    memset(arg + 0x4d0, 0xEE, 16);   // what lies past SDK 4's argument: an unrelated word, which the host used to follow
     g_ret = 1; g_reply = "World";
     r = swkbd_show(&str, arg, stub);
     static const uint8_t wsdk4[] = {'W', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, 0, 0};
@@ -139,9 +140,9 @@ int main(void) {
     printf("9 SDK 1 keyboard uses the work buffer at +0x3e0\n");
     sdk_major = 1;
     mkarg(1, 10, hero, 4);
-    memcpy(arg + 0x3e0, arg + 0x4d0, sizeof(uint8_t *));
-    memset(arg + 0x400, 0x55, sizeof(uint8_t *));   // poison newer slots to ensure they are not read
-    memset(arg + 0x4d0, 0x55, sizeof(uint8_t *));
+    memcpy(arg + 0x3e0, arg + 0x4d0, 16);
+    memset(arg + 0x400, 0x55, 16);   // poison newer slots to ensure they are not read
+    memset(arg + 0x4d0, 0x55, 16);
     g_ret = 1; g_reply = "Ray";
     r = swkbd_show(&str, arg, stub);
     static const uint8_t w9[] = {'R', 'a', 'y', 0};
@@ -151,8 +152,8 @@ int main(void) {
     printf("10 SDK 18+ fallback uses +0x518 (issue #3546)\n");
     sdk_major = 19;   // Pokémon Friends' SDK 19.3.11: MakePreset clears 0x518 bytes, so +0x4d0 stays 0
     mkarg(1, 10, hero, 4);
-    memcpy(arg + 0x518, arg + 0x4d0, sizeof(uint8_t *));
-    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    memcpy(arg + 0x518, arg + 0x4d0, 16);
+    memset(arg + 0x4d0, 0, 16);
     g_ret = 1; g_reply = "Carl";
     r = swkbd_show(&str, arg, stub);
     static const uint8_t w10[] = {'C', 'a', 'r', 'l', 0};
@@ -179,8 +180,8 @@ int main(void) {
     sdk_major = 0;
     sdk_workbuf_offset = 0x560;
     mkarg(1, 10, hero, 4);
-    memcpy(arg + 0x560, arg + 0x4d0, sizeof(uint8_t *));
-    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    memcpy(arg + 0x560, arg + 0x4d0, 16);
+    memset(arg + 0x4d0, 0, 16);
     g_ret = 1; g_reply = "Decoded";
     r = swkbd_show(&str, arg, stub);
     static const uint8_t w12[] = {'D', 'e', 'c', 'o', 'd', 'e', 'd', 0};

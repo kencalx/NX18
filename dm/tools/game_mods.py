@@ -13,7 +13,7 @@ Ryujinx's mods folder or yuzu's load folder can be given as it is; anything else
 program with the folders of its own title ID, the application's + the program's index. A DLC's folder (the application's title ID + 0x1000 + its index) is not the game's, and
 the report says so. A file or folder whose name starts with '.' or '-' is skipped, so renaming a mod's folder to -name turns it off without deleting it.
 Usage on its own (a check, nothing written): game_mods.py <mods folder> <title ID> [ExeFS folder]"""
-import bisect, hashlib, os, re, shutil, struct, sys
+import bisect, hashlib, math, os, re, shutil, struct, sys
 from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -127,11 +127,14 @@ def apply_records(image, recs, header=NSO_HEADER):
 def nso_with_image(d, image):
     """The NSO file d with its text, ro and data taken from image (its memory image, patched), stored uncompressed with fresh hashes: the header and the module name are kept,
     so the build ID and the layout are the module's own (nso.py loads it as Horizon would)"""
+    if len(d) < NSO_HEADER: raise ModError(f'NSO header cut short ({len(d)} of {NSO_HEADER} bytes)')
     stored = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
     first = min(fo for fo, _, _ in stored)
+    if first < NSO_HEADER or first > len(d): raise ModError(f'invalid NSO segment file offset {first:#x}')
     out = bytearray(d[:first])
     flags = struct.unpack_from('<I', out, 0xc)[0] & ~(0x7 | nso.NSO_ZSTD)   # nothing compressed; the check-hash bits stay, with the new hashes
     for i, (_, mo, sz) in enumerate(stored):
+        if mo + sz > len(image): raise ModError(f'NSO segment {i} ({sz:#x} bytes at {mo:#x}) exceeds image ({len(image):#x})')
         seg = bytes(image[mo:mo + sz])
         struct.pack_into('<I', out, 0x10 + i * 0x10, len(out)); struct.pack_into('<I', out, 0x60 + 4 * i, sz)
         out[0xa0 + 0x20 * i:0xc0 + 0x20 * i] = hashlib.sha256(seg).digest()
@@ -231,7 +234,7 @@ def code_patches(found, modules, files=None, adapt=None):
     plan: dict[str, list[Item]] = {}
     report = []
     for p in (found.ips if files is None else files):
-        rel, mod = p.relative_to(found.root), mod_name(p, found.root)
+        rel, mod = p.relative_to(found.root).as_posix(), mod_name(p, found.root)
         if p.suffix.lower() == '.pchtxt':
             try: bid, patches = parse_pchtxt(p.read_text(encoding='utf-8', errors='replace'), str(rel))
             except ModError as e: report.append(f'skipped {rel}: {e}'); continue
@@ -654,7 +657,7 @@ def mod_name(p, root):
     """The mod a patch file belongs to: the folder holding its exefs folder (yuzu, Ryujinx), or the folder it lies in (atmosphere/exefs_patches/<mod>/)"""
     d = Path(p).parent
     if d.name.lower() == 'exefs': d = d.parent
-    return str(d.relative_to(root)) if d != Path(root) else d.name
+    return d.relative_to(root).as_posix() if d != Path(root) else d.name
 
 
 def role_of(name):
@@ -774,6 +777,7 @@ def adapt_aspect(records, what, report, target=DEVICE_ASPECT):
     Each instruction keeps its register and size. A value an FMOV holds, one loaded from data the mod does not write, and an immediate patched without its instruction's other
     bytes (an .ips of the changed bytes alone) are not found and stay: the report says so"""
     out = [(off, bytearray(data)) for off, data in records]
+    if not (math.isfinite(target) and target > 0): raise ModError(f'{what}: invalid target aspect {target!r}')
     counts = {'float value': 0, 'float built by movz / movk': 0, 'scale against 16:9': 0, 'width in pixels as a float': 0}
     pairs = []
 
@@ -802,7 +806,8 @@ def adapt_aspect(records, what, report, target=DEVICE_ASPECT):
         if sf and hws == {0, 2}:   # a width and a height in the two halves of one register
             w, h = imm(halves[0]), imm(halves[2])
             if UW_HEIGHTS[0] <= h <= UW_HEIGHTS[1] and _near_ratio(w / h):
-                nw = round(h * target); put(halves[0], _mov_set(words[halves[0]][3], nw)); pairs.append(f'{w}×{h} to {nw}×{h}')
+                nw = round(h * target)
+                if 0 < nw <= 0xFFFF: put(halves[0], _mov_set(words[halves[0]][3], nw)); pairs.append(f'{w}×{h} to {nw}×{h}')
             continue
         if not hws <= {0, 1} or 1 not in hws: continue   # a float is 32 bits, and its high half holds its sign, exponent and leading mantissa
         bits = sum(imm(j) << 16 * hw for hw, j in halves.items())
@@ -830,6 +835,7 @@ def adapt_aspect(records, what, report, target=DEVICE_ASPECT):
         for err, _, wj, hj, r in sorted(c for c in cands if _uw_class(c[4]) == cls):
             if wj in widths or wj in heights or hj in widths: continue
             vw, vh = imm(wj), imm(hj); nw = round(vh * target)
+            if not 0 < nw <= 0xFFFF: continue
             put(wj, _mov_set(words[wj][3], nw)); widths.add(wj); heights.add(hj); pairs.append((words[wj][0], f'{vw}×{vh} to {nw}×{vh}'))
         pairs = [p if isinstance(p, str) else p[1] for p in sorted(pairs, key=lambda p: (0, 0) if isinstance(p, str) else (1, p[0]))]
     plural = {'float value': 'float values', 'float built by movz / movk': 'floats built by movz / movk', 'scale against 16:9': 'scales against 16:9',
@@ -846,28 +852,35 @@ def adapt_aspect(records, what, report, target=DEVICE_ASPECT):
 def reloc_slots(image):
     """The offsets of the 8-byte words the loader relocates in a module image (DT_RELA, DT_RELR and the PLT's DT_JMPREL): a switchable mod's data bytes are put in place
     after relocation, so they must not touch these"""
+    n = len(image)
+    if n < 8: return set()
     mod0 = struct.unpack_from('<I', image, 4)[0]
-    if image[mod0:mod0 + 4] != b'MOD0': return set()
+    if mod0 + 8 > n or image[mod0:mod0 + 4] != b'MOD0': return set()
     dyn = mod0 + struct.unpack_from('<i', image, mod0 + 4)[0]
+    if dyn < 0: return set()
     tags = {}
     for i in range(4096):
-        if dyn + i * 16 + 16 > len(image): break
+        if dyn + i * 16 + 16 > n: break
         t, v = struct.unpack_from('<qQ', image, dyn + i * 16)
         if t == 0: break
         tags.setdefault(t, v)
     slots = set()
     for at, size in ((7, 8), (23, 2)):   # DT_RELA / DT_RELASZ, DT_JMPREL / DT_PLTRELSZ: 24-byte entries, offset first
         if at in tags and size in tags:
-            for e in range(tags[at], tags[at] + tags[size], 24): slots.add(struct.unpack_from('<Q', image, e)[0])
+            a, sz = tags[at], tags[size]
+            if 0 <= a <= n and sz <= n - a:
+                for e in range(a, a + sz - (sz % 24), 24): slots.add(struct.unpack_from('<Q', image, e)[0])
     if 36 in tags and 35 in tags:   # DT_RELR / DT_RELRSZ: an address, then bitmaps of the next 63 words
-        where = 0
-        for e in range(tags[36], tags[36] + tags[35], 8):
-            w = struct.unpack_from('<Q', image, e)[0]
-            if not w & 1: slots.add(w); where = w + 8
-            else:
-                for b in range(63):
-                    if w >> (b + 1) & 1: slots.add(where + 8 * b)
-                where += 63 * 8
+        a, sz = tags[36], tags[35]
+        if 0 <= a <= n and sz <= n - a:
+            where = 0
+            for e in range(a, a + sz - (sz % 8), 8):
+                w = struct.unpack_from('<Q', image, e)[0]
+                if not w & 1: slots.add(w); where = w + 8
+                else:
+                    for b in range(63):
+                        if w >> (b + 1) & 1: slots.add(where + 8 * b)
+                    where += 63 * 8
     return slots
 
 

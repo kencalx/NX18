@@ -84,6 +84,15 @@ template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_q
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d<T> t, sampler s, float2 c, bias b, int2 o) { float k = exp2(float(b.value)); return t.sample(s, c, gradient2d(dm_ddx(c) * k, dm_ddy(c) * k), o); }
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture3d<T> t, sampler s, float3 c, int3 o) { return t.sample(s, c, gradient3d(dm_ddx(c), dm_ddy(c)), o); }
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture3d<T> t, sampler s, float3 c, level l, int3 o) { return t.sample(s, c, l, o); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture3d<T> t, sampler s, float3 c, bias b) { float k = exp2(float(b.value)); return t.sample(s, c, gradient3d(dm_ddx(c) * k, dm_ddy(c) * k)); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture3d<T> t, sampler s, float3 c, bias b, int3 o) { float k = exp2(float(b.value)); return t.sample(s, c, gradient3d(dm_ddx(c) * k, dm_ddy(c) * k), o); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture3d<T> t, sampler s, float3 c, gradient3d g) { return t.sample(s, c, g); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture3d<T> t, sampler s, float3 c, gradient3d g, int3 o) { return t.sample(s, c, g, o); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d_array<T> t, sampler s, float2 c, uint a, bias b, int2 o) { float k = exp2(float(b.value)); return t.sample(s, c, a, gradient2d(dm_ddx(c) * k, dm_ddy(c) * k), o); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d_array<T> t, sampler s, float2 c, uint a, gradient2d g) { return t.sample(s, c, a, g); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d_array<T> t, sampler s, float2 c, uint a, gradient2d g, int2 o) { return t.sample(s, c, a, g, o); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texturecube<T> t, sampler s, float3 c, gradientcube g) { return t.sample(s, c, g); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texturecube_array<T> t, sampler s, float3 c, uint a, gradientcube g) { return t.sample(s, c, a, g); }
 '''
 
 
@@ -114,23 +123,44 @@ def _receiver(s, end):
     return i
 
 
+def _iter_scmp_calls(src):
+    """Yield (args_start, call_end, arg_list) for each .sample_compare(...) call using balanced parentheses."""
+    pos = 0
+    for m in re.finditer(r'\.sample_compare\s*\(', src):
+        if m.start() < pos: continue
+        end = _close(src, m.end(), '(', ')')
+        yield m.end(), end, dmsh_side_params(src[m.end():end - 1])
+        pos = end
+
+
+def _scmp_has_level(arg_list):
+    return any(re.match(r'^level\s*\(', a) for a in arg_list)
+
+
+def _has_implicit_scmp(src):
+    if '.sample_compare' not in src: return False
+    return any(not _scmp_has_level(args) for _, _, args in _iter_scmp_calls(src))
+
+
 def gradient_samples(src, allow_discard=False, allow_scmp_lvl0=False):
     """every X.sample(args) as dm_qs(X, args); refuses derivatives and the sampling calls a kernel cannot take as they are.
     When allow_discard is True, leaves discard_fragment() for compose() to lower via dm_killed.
-    When allow_scmp_lvl0 is True, rewrites implicit-LOD .sample_compare(args) to .sample_compare(args, level(0))."""
+    When allow_scmp_lvl0 is True, rewrites implicit-LOD .sample_compare(args) to .sample_compare(args, level(0)), placing
+    level(0) before any trailing int2/int3 texel offset argument as Metal requires."""
     ban = r'\b(dfdx|dfdy|fwidth|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\(' if allow_discard else r'\b(dfdx|dfdy|fwidth|discard_fragment|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\('
     if re.search(ban, src):
         raise ValueError('pc: the pixel shader takes derivatives, discards or uses SIMD-group functions')
-    if not allow_scmp_lvl0 and re.search(r'\.sample_compare\s*\((?![^;]*\blevel\()', src):
+    if not allow_scmp_lvl0 and _has_implicit_scmp(src):
         raise ValueError('pc: an implicit-LOD depth compare')
     if allow_scmp_lvl0 and '.sample_compare' in src:
         sc_out, sc_pos = [], 0
-        for m in re.finditer(r'\.sample_compare\s*\(', src):
-            if m.start() < sc_pos: continue
-            end = _close(src, m.end(), '(', ')')
-            args = src[m.end():end - 1]
-            if 'level(' in args: continue
-            sc_out.append(src[sc_pos:end - 1]); sc_out.append(', level(0))'); sc_pos = end
+        for astart, end, args in _iter_scmp_calls(src):
+            if _scmp_has_level(args): continue
+            if args and re.match(r'^int[23]\s*\(', args[-1]):
+                new_args = ', '.join(args[:-1] + ['level(0)', args[-1]])
+            else:
+                new_args = ', '.join(args + ['level(0)'])
+            sc_out.append(src[sc_pos:astart]); sc_out.append(new_args); sc_out.append(')'); sc_pos = end
         src = ''.join(sc_out) + src[sc_pos:]
     out, pos = [], 0
     for m in re.finditer(r'\.sample\s*\(', src):
@@ -242,16 +272,17 @@ def compose(vs_src, fs_src):
         sep = ', ' if bparams else ''
         inner = re.sub(r'\bdiscard_fragment\s*\(\s*\)\s*;', 'dm_killed = true;', fsb[body_open:body_end])
         fsb = fsb[:sig_end] + f'{sep}thread bool& dm_killed' + fsb[sig_end:body_open] + inner + fsb[body_end:]
-    scmp_lvl0 = bool(re.search(r'\.sample_compare\s*\((?![^;]*\blevel\()', fsb))
+    scmp_lvl0 = _has_implicit_scmp(fsb)
     fsb = gradient_samples(fsb, allow_discard=has_discard, allow_scmp_lvl0=True)
     bargs = []
+    has_blend = False
     for p in bparams:
         a = re.fullmatch(r'(.+?)\s*(\w+)', p)
         if a is None: raise ValueError('pc: body parameter ' + p)
         name = a[2]
         if name == 'in': bargs.append('dm_in')
         elif 'spvDescriptorSetBuffer0' in p: bargs.append('dm_fset')
-        elif 'dm_blend_state' in p: bargs.append('dm_fblend')
+        elif 'dm_blend_state' in p: bargs.append('dm_fblend'); has_blend = True
         elif name == 'gl_FragCoord': bargs.append('dm_fc')
         elif name == 'gl_FrontFacing': bargs.append('dm_front')
         else: raise ValueError('pc: body parameter ' + p)
@@ -289,6 +320,7 @@ def compose(vs_src, fs_src):
     tex = ''.join(f', texture2d<float, access::write> dm_t{i} [[texture({i})]], texture2d<float, access::read> dm_s{i} [[texture({8 + i})]]' for i in range(ncol))
     vcall = ', '.join(vargs)
     vlist = (', '.join(vres) + ', ') if vres else ''
+    fblend_param = f'constant dm_f::dm_blend_state& dm_fblend [[buffer({BLEND_SLOT})]], ' if has_blend else ''
     out = ['#include <metal_stdlib>', '#include <simd/simd.h>', '#include <metal_atomic>', 'using namespace metal;',
            *[line for _, (_, line) in sorted(hoist.items(), key=lambda kv: kv[1][0])],
            HELPERS,
@@ -297,7 +329,7 @@ def compose(vs_src, fs_src):
            # zf: the depth test's compare function + 1 (Metal's numbering; 0 none), zq: the depth format's unorm bits to round the pixel's depth to (0: float); bc: the blend constant; bl: each target's blending and write mask (dm_put);
            # base: the dispatch's first pixel; vtx: first vertex, base vertex, base instance, index type (0 none, 1-3: 8, 16, 32 bits) and buffer; count: 3, 4 (strip) or 6; vis: the occlusion query slot the covered pixels are added to (null: none); face: cull mode (0 none, 1 front, 2 back) and front winding (0 clockwise, 1 counter-clockwise)
            BLEND, 'struct dm_pc_draw { float4 vp; float2 dr; uint4 rect; uint2 base; uint first; int base_vertex; uint base_instance; uint itype; device const uchar* ib; uint cull; uint ccw; uint count; uint strip; device atomic_uint* vis; uint zf; uint zq; float4 bc; dm_pc_blend bl[8]; };',
-           f'''kernel void {ENTRY}({vlist}constant dm_f::spvDescriptorSetBuffer0& dm_fset [[buffer({FS_SLOT})]], constant dm_f::dm_blend_state& dm_fblend [[buffer({BLEND_SLOT})]],
+           f'''kernel void {ENTRY}({vlist}constant dm_f::spvDescriptorSetBuffer0& dm_fset [[buffer({FS_SLOT})]], {fblend_param}
     constant dm_pc_draw& dm_d [[buffer({DRAW_SLOT})]]{tex}, depth2d<float, access::read> dm_dz [[texture(16)]], uint dm_l [[thread_index_in_threadgroup]], uint2 dm_tg [[threadgroup_position_in_grid]])
 {{
     uint dm_q = dm_l >> 2, dm_i = dm_l & 3u;

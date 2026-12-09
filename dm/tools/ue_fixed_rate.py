@@ -26,9 +26,11 @@ KEY = 'GameEngine'.encode('utf-16-le') + b'\0\0'   # FEngineLoop::Init's config 
 STORE_REACH, RELOAD_REACH, CALL_REACH, BACK_REACH = 0x100, 8, 6, 0x4000   # bytes after the key's reference; instructions to the reload and from it to the call; bytes back to xR's value
 
 def relocated(img):
+    if len(img) < 8: return {}
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from loader_census import got_values
-    return got_values(img)
+    try: return got_values(img)
+    except (struct.error, IndexError, ValueError): return {}
 
 def adrp_page(w, pc):
     imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
@@ -56,11 +58,13 @@ def fields(img, ro_off, data_off, rel):
 
 def flag(img, text_end, ro_off, data_off, rel):
     """(byte offset, bit mask) of bUseFixedFrameRate in UEngine, from the set-bit function of its reflection entry, or None"""
+    lim = min(text_end, len(img)) & ~3
     s = img.find(b'bUseFixedFrameRate\0', ro_off, data_off)
+    if s < 0: return None
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     for o, v in rel.items():
-        if v != s or o < data_off or img[o + 24] != 0x0C: continue
-        fn = next((rel[k] for k in range(o + 8, o + 0x50, 8) if 0 < rel.get(k, 0) < text_end), None)
+        if v != s or o < data_off or o + 25 > len(img) or img[o + 24] != 0x0C: continue
+        fn = next((rel[k] for k in range(o + 8, o + 0x50, 8) if 0 < rel.get(k, 0) <= lim - 16 and rel[k] % 4 == 0), None)
         if fn is None: continue
         ld, orr, st, ret = (word(fn + 4 * k) for k in range(4))
         if (ld & 0xFFC003E0) != 0x39400000 or st != (ld & ~0x00400000) or ret != 0xD65F03C0: continue   # ldrb wA, [x0, #off] / strb wA, [x0, #off] / ret
@@ -72,6 +76,7 @@ def flag(img, text_end, ro_off, data_off, rel):
 
 def key_refs(img, text_end, ro_off, data_off):
     """Word offsets of the add xD, xN, #lo that make the address of a UTF-16 "GameEngine" (alone or a longer string's tail) after an adrp xN of its page"""
+    text_end = max(0, min(text_end, len(img))) & ~3
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     out = []
     s = img.find(KEY, ro_off, data_off)
@@ -94,11 +99,12 @@ def engine_global(img, text_end, ro_off, data_off, rel):
     candidate is xR's value (resolved back: adrp, adrp + add, a GOT slot's address) plus lo"""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from fps_target import writes
+    text_end = max(0, min(text_end, len(img))) & ~3
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     def value(i, r, depth=0):
         """The address register r holds at word offset i, from the last instruction before it that writes r (up to BACK_REACH bytes back), or None"""
         if depth > 3: return None
-        for k in range(i - 4, max(0, i - BACK_REACH), -4):
+        for k in range(i - 4, max(-4, i - BACK_REACH), -4):
             u = word(k)
             if is_adrp(u) and u & 31 == r: return adrp_page(u, k)
             if writes(u) != r: continue
@@ -129,6 +135,10 @@ def engine_global(img, text_end, ro_off, data_off, rel):
 def find(img, text_end, ro_off, data_off):
     """(GEngine's offset in main, FixedFrameRate's offset in UEngine, bUseFixedFrameRate as byte offset << 8 | bit mask, reason), or (None, None, None, why not); why starts
     '[RED] ' when the property is there and the engine's creation names more than one global, the property has more than one offset or its flag is not found"""
+    n = len(img)
+    text_end = max(0, min(text_end, n)) & ~3
+    data_off = max(0, min(data_off, n))
+    ro_off = max(0, min(ro_off, data_off))
     rel = relocated(img)
     fs = fields(img, ro_off, data_off, rel)
     if not fs: return None, None, None, 'no UEngine::FixedFrameRate'

@@ -16,27 +16,50 @@ import lzma, struct
 
 CLASS_SHADER = 48
 UNITYFS = b'UnityFS\0'
+LZ4_RATIO = 255
+MAX_DECOMP = 512 << 20   # 512 MiB ceiling for a single bundle / block / segment decompression
+MAX_TREE_DEPTH = 128
 
 def _lz4(raw, size):
+    if size < 0 or size > MAX_DECOMP: raise ValueError(f'UnityFS: invalid LZ4 uncompressed size {size:#x}')
+    if not size: return b''
+    if not raw or size > LZ4_RATIO * len(raw): raise ValueError(f'UnityFS: LZ4 block of {len(raw):#x} bytes cannot expand to {size:#x}')
     import lz4.block
-    return lz4.block.decompress(raw, uncompressed_size=size)
+    try: out = lz4.block.decompress(raw, uncompressed_size=size)
+    except lz4.block.LZ4BlockError as e: raise ValueError(f'UnityFS: invalid LZ4 block ({e})') from None
+    if len(out) != size: raise ValueError(f'UnityFS: LZ4 block decoded to {len(out):#x}, expected {size:#x}')
+    return out
 
 def _decomp(raw, size, kind):
-    if kind == 0: return raw
+    if size < 0 or size > MAX_DECOMP: raise ValueError(f'UnityFS: invalid decompressed size {size:#x}')
+    if kind == 0:
+        if len(raw) < size: raise ValueError(f'UnityFS: stored block short ({len(raw):#x} < {size:#x})')
+        return raw[:size]
     if kind == 1:   # Unity's LZMA: 5 property bytes + raw stream
+        if len(raw) < 5: raise ValueError('UnityFS: truncated LZMA properties')
         props = raw[0]; dict_size = struct.unpack_from('<I', raw, 1)[0]
+        if props >= 225: raise ValueError(f'UnityFS: invalid LZMA properties byte {props:#x}')
         lc, lp, pb = props % 9, (props // 9) % 5, props // 45
-        f = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{'id': lzma.FILTER_LZMA1, 'dict_size': dict_size, 'lc': lc, 'lp': lp, 'pb': pb}])
-        return f.decompress(raw[5:], size)[:size]
+        dict_cap = min(dict_size, max(size, 64 << 20))
+        try:
+            f = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{'id': lzma.FILTER_LZMA1, 'dict_size': dict_cap, 'lc': lc, 'lp': lp, 'pb': pb}])
+            out = f.decompress(raw[5:], size)
+        except (lzma.LZMAError, ValueError) as e: raise ValueError(f'UnityFS: invalid LZMA stream ({e})') from None
+        return out[:size]
     if kind in (2, 3): return _lz4(raw, size)
     raise ValueError(f'UnityFS: unknown compression {kind}')
 
 def _cstr(d, p):
-    e = d.index(b'\0', p); return d[p:e].decode('utf-8', 'replace'), e + 1
+    if not 0 <= p <= len(d): raise ValueError('UnityFS: string offset out of bounds')
+    e = d.find(b'\0', p)
+    if e < 0: raise ValueError('UnityFS: unterminated string')
+    return d[p:e].decode('utf-8', 'replace'), e + 1
 
 def _bundle_header(d):
+    if len(d) < 32: raise ValueError('UnityFS: truncated bundle header')
     fmt = struct.unpack_from('>I', d, 8)[0]
     _, p = _cstr(d, 12); _, p = _cstr(d, p)
+    if p + 20 > len(d): raise ValueError('UnityFS: truncated bundle header sizes')
     size, csz, usz, flags = struct.unpack_from('>qIII', d, p); p += 20
     if fmt >= 7: p = (p + 15) & ~15
     return fmt, size, csz, usz, flags, p
@@ -59,23 +82,37 @@ def bundle_files(d):
     """UnityFS bundle → [(path, bytes)]"""
     if d[:8] != UNITYFS: raise ValueError('not UnityFS')
     _, _, csz, usz, flags, p = _bundle_header(d)
-    if flags & 0x80: info_raw = d[len(d) - csz:]
-    else: info_raw = d[p:p + csz]; p += csz
+    if flags & 0x80:
+        if csz > len(d): raise ValueError('UnityFS: trailing block info exceeds bundle')
+        info_raw = d[len(d) - csz:]
+    else:
+        if p + csz > len(d): raise ValueError('UnityFS: block info exceeds bundle')
+        info_raw = d[p:p + csz]; p += csz
     info = _decomp(info_raw, usz, flags & 0x3f)
+    if len(info) < 24: raise ValueError('UnityFS: truncated block info')
     q = 16; nb = struct.unpack_from('>i', info, q)[0]; q += 4
+    if nb < 0 or q + nb * 10 + 4 > len(info): raise ValueError(f'UnityFS: invalid block count {nb}')
     blocks = []
     for _ in range(nb):
         u, c, f = struct.unpack_from('>IIH', info, q); q += 10; blocks.append((u, c, f))
     nn = struct.unpack_from('>i', info, q)[0]; q += 4
+    if nn < 0 or q + nn * 21 > len(info): raise ValueError(f'UnityFS: invalid node count {nn}')
     nodes = []
     for _ in range(nn):
+        if q + 20 > len(info): raise ValueError('UnityFS: truncated node entry')
         off, sz, f = struct.unpack_from('>qqI', info, q); q += 20
         name, q = _cstr(info, q); nodes.append((off, sz, name))
     if flags & 0x200: p = (p + 15) & ~15   # BlockInfoNeedPaddingAtStart
     out = bytearray()
     for u, c, f in blocks:
+        if p + c > len(d): raise ValueError('UnityFS: data block exceeds bundle')
+        if len(out) + u > MAX_DECOMP: raise ValueError('UnityFS: bundle exceeds decode budget')
         out += _decomp(d[p:p + c], u, f & 0x3f); p += c
-    return [(name, bytes(out[off:off + sz])) for off, sz, name in nodes]
+    res = []
+    for off, sz, name in nodes:
+        if off < 0 or sz < 0 or off + sz > len(out): raise ValueError(f'UnityFS: node {name!r} range {off:#x}+{sz:#x} out of bounds')
+        res.append((name, bytes(out[off:off + sz])))
+    return res
 
 def common_strings(image):
     """Unity's common string table in the game's main → {offset: string}"""
@@ -96,33 +133,44 @@ class Node:
 
 class Reader:
     def __init__(s, d, le): s.d, s.p, s.e = d, 0, '<' if le else '>'
+    def need(s, n):
+        if n < 0 or not 0 <= s.p <= len(s.d) - n: raise ValueError(f'UnityFS: read of {n:#x} bytes at {s.p:#x} exceeds {len(s.d):#x}')
     def u(s, fmt):
-        v = struct.unpack_from(s.e + fmt, s.d, s.p); s.p += struct.calcsize(s.e + fmt); return v[0] if len(v) == 1 else v
+        sz = struct.calcsize(s.e + fmt)
+        s.need(sz)
+        v = struct.unpack_from(s.e + fmt, s.d, s.p); s.p += sz; return v[0] if len(v) == 1 else v
+    def raw(s, n):
+        s.need(n); v = s.d[s.p:s.p + n]; s.p += n; return v
     def align(s): s.p = (s.p + 3) & ~3
 
 PRIM = {'SInt8': 'b', 'UInt8': 'B', 'char': 'B', 'bool': '?', 'SInt16': 'h', 'short': 'h', 'UInt16': 'H', 'unsigned short': 'H',
         'SInt32': 'i', 'int': 'i', 'UInt32': 'I', 'unsigned int': 'I', 'Type*': 'i', 'SInt64': 'q', 'long long': 'q', 'UInt64': 'Q',
         'unsigned long long': 'Q', 'FileSize': 'Q', 'float': 'f', 'double': 'd'}
 
-def _read(r, n):
+def _read(r, n, depth=0):
+    if depth > MAX_TREE_DEPTH: raise ValueError('UnityFS: type tree exceeds maximum depth')
     if n.type in PRIM and not n.kids:
         v = r.u(PRIM[n.type])
     elif n.type == 'string':
-        ln = r.u('i'); v = r.d[r.p:r.p + ln]; r.p += ln
+        ln = r.u('i'); v = r.raw(ln)
         try: v = v.decode('utf-8')
         except UnicodeDecodeError: pass
         if n.kids and n.kids[0].flags & 0x4000: r.align()
     elif n.kids and n.kids[0].type == 'Array':
         arr = n.kids[0]; cnt = r.u('i'); el = arr.kids[1]
-        if el.type in ('UInt8', 'char', 'SInt8') and not el.kids: v = r.d[r.p:r.p + cnt]; r.p += cnt
+        if cnt < 0: raise ValueError(f'UnityFS: negative array count {cnt}')
+        if el.type in ('UInt8', 'char', 'SInt8') and not el.kids: v = r.raw(cnt)
         elif el.type in PRIM and not el.kids:
-            f = PRIM[el.type]; w = struct.calcsize(f); v = list(struct.unpack_from(r.e + f * cnt, r.d, r.p)); r.p += w * cnt
-        else: v = [_read(r, el) for _ in range(cnt)]
+            f = PRIM[el.type]; w = struct.calcsize(f); r.need(w * cnt)
+            v = list(struct.unpack_from(f'{r.e}{cnt}{f}', r.d, r.p)); r.p += w * cnt
+        else:
+            if cnt > len(r.d) - r.p + 1: raise ValueError(f'UnityFS: array count {cnt} exceeds remaining bytes')
+            v = [_read(r, el, depth + 1) for _ in range(cnt)]
         if arr.flags & 0x4000: r.align()
     elif n.type == 'TypelessData':
-        cnt = r.u('i'); v = r.d[r.p:r.p + cnt]; r.p += cnt
+        cnt = r.u('i'); v = r.raw(cnt)
     else:
-        v = {k.name: _read(r, k) for k in n.kids}
+        v = {k.name: _read(r, k, depth + 1) for k in n.kids}
     if n.flags & 0x4000: r.align()
     return v
 
@@ -418,9 +466,11 @@ def serialized_objects(d, common, want=None, trees=None):
     trees = {(class ID, type hash): type tree}: files with type trees record theirs, files without (the game's own data.unity3d and so on) borrow one of the same class and hash -- the same hash means the same layout"""
     le, doff, tlist, objs = _tables(d, common, want, trees)
     for pid, start, size, ti in objs:
+        if not 0 <= ti < len(tlist): raise ValueError(f'UnityFS: object type index {ti} out of range')
         cid, h, root = tlist[ti]
         if want and cid not in want: continue
         if root is None: raise NoTree(f'class {cid} (type hash {h.hex()}) has no type tree available')
+        if start < 0 or doff + start < 0 or doff + start + size > len(d): raise ValueError('UnityFS: object data out of bounds')
         o = Reader(d, le); o.d = d[doff + start:doff + start + size]
         yield cid, pid, _read(o, root)
 
@@ -431,7 +481,8 @@ def text_assets(d, common):
     (m_Name, then m_Script: an aligned string each), so it is read without a type tree, also from files that carry none"""
     le, doff, tlist, objs = _tables(d, common, {CLASS_TEXT_ASSET}, None)
     for pid, start, size, ti in objs:
-        if tlist[ti][0] != CLASS_TEXT_ASSET: continue
+        if not 0 <= ti < len(tlist) or tlist[ti][0] != CLASS_TEXT_ASSET: continue
+        if start < 0 or doff + start < 0 or doff + start + size > len(d): continue
         r = Reader(d, le); r.d = d[doff + start:doff + start + size]
         if len(r.d) < 8: continue
         ln = r.u('i')
@@ -446,6 +497,7 @@ def text_assets(d, common):
 
 def _tables(d, common, want, trees):
     """serialized file → (little-endian, data offset, [(class ID, type hash, type tree or None)], [(path ID, start, size, type index)]): its type table and object table"""
+    if len(d) < 48: raise ValueError('UnityFS: truncated serialized file header')
     msz, fsz, ver, doff = struct.unpack_from('>IIII', d, 0)
     if not 17 <= ver <= 22: raise ValueError(f'serialized file format {ver} is not supported')
     p = 16; le = d[p] == 0; p += 4
@@ -453,30 +505,45 @@ def _tables(d, common, want, trees):
     r = Reader(d, le); r.p = p
     _, r.p = _cstr(d, r.p); r.u('i'); tt = r.u('?')
     tlist = []
-    for _ in range(r.u('i')):
+    ntypes = r.u('i')
+    if ntypes < 0 or ntypes > (len(d) - r.p) // 23: raise ValueError(f'UnityFS: invalid type count {ntypes}')
+    for _ in range(ntypes):
         cid = r.u('i'); r.u('B'); r.u('h')
-        if cid == 114: r.p += 16   # script ID
-        h = d[r.p:r.p + 16]; r.p += 16
+        if cid == 114: r.raw(16)   # script ID
+        h = r.raw(16)
         root = None
         if tt:
-            nn, sb = r.u('i'), r.u('i'); raw = [r.u('HBBIIiiiQ' if ver >= 19 else 'HBBIIiii') for _ in range(nn)]   # refTypeHash from format 19
-            buf = d[r.p:r.p + sb]; r.p += sb
+            nn, sb = r.u('i'), r.u('i')
+            nsz = 32 if ver >= 19 else 24
+            if nn < 0 or sb < 0 or nn * nsz > len(d) - r.p: raise ValueError(f'UnityFS: invalid type tree ({nn} nodes, {sb} string bytes)')
+            raw = [r.u('HBBIIiiiQ' if ver >= 19 else 'HBBIIiii') for _ in range(nn)]   # refTypeHash from format 19
+            buf = r.raw(sb)
             def st(o):
                 if o & 0x80000000: return common.get(o & 0x7fffffff, f'?{o & 0x7fffffff}')
-                return buf[o:buf.index(b'\0', o)].decode('utf-8', 'replace')
+                if not 0 <= o < len(buf): raise ValueError(f'UnityFS: type tree string offset {o:#x} out of bounds')
+                e = buf.find(b'\0', o)
+                if e < 0: raise ValueError(f'UnityFS: unterminated type tree string at {o:#x}')
+                return buf[o:e].decode('utf-8', 'replace')
             stack = []
             for _v, lv, _tf, to, no, bs, _ix, mf, *_ in raw:
+                if lv > MAX_TREE_DEPTH: raise ValueError(f'UnityFS: type tree depth {lv} exceeds limit')
                 nd = Node(st(to), st(no), bs, mf)
                 del stack[lv:]
                 if stack: stack[-1].kids.append(nd)
                 else: root = nd
                 stack.append(nd)
-            if ver >= 21: n = r.u('i'); r.p += 4 * n   # type dependencies
+            if ver >= 21:
+                n = r.u('i')
+                if n < 0: raise ValueError(f'UnityFS: negative type dependency count {n}')
+                r.raw(4 * n)   # type dependencies
             if trees is not None and (want is None or cid in want): trees.setdefault((cid, h), root)
         elif trees is not None: root = trees.get((cid, h))
         tlist.append((cid, h, root))
     objs = []
-    for _ in range(r.u('i')):
+    nobjs = r.u('i')
+    esz = 24 if ver >= 22 else 20
+    if nobjs < 0 or nobjs > (len(d) - r.p) // esz: raise ValueError(f'UnityFS: invalid object count {nobjs}')
+    for _ in range(nobjs):
         r.align(); pid = r.u('q'); start = r.u('q') if ver >= 22 else r.u('I'); size = r.u('I'); ti = r.u('i')
         objs.append((pid, start, size, ti))
     return le, doff, tlist, objs
@@ -494,30 +561,46 @@ def shader_programs(sh, only=None):
     """Shader object → yields (platform, subprogram index, subprogram bytes); only = the subprogram indices to yield (None: all)"""
     blob = sh['compressedBlob']
     for i, plat in enumerate(sh['platforms']):
+        if i >= len(sh['offsets']) or i >= len(sh['compressedLengths']) or i >= len(sh['decompressedLengths']):
+            raise ValueError('UnityFS: shader platform arrays have mismatched lengths')
         offs, clen, dlen = sh['offsets'][i], sh['compressedLengths'][i], sh['decompressedLengths'][i]
         if not isinstance(offs, list):   # before 2019.3: one segment per platform, 8-byte entries {offset, length}
-            s0 = _lz4(blob[offs:offs + clen], dlen); n = struct.unpack_from('<I', s0, 0)[0]
+            if offs < 0 or clen < 0 or offs + clen > len(blob): raise ValueError('UnityFS: shader blob slice out of bounds')
+            s0 = _lz4(blob[offs:offs + clen], dlen)
+            if len(s0) < 4: raise ValueError('UnityFS: truncated shader segment table')
+            n = struct.unpack_from('<I', s0, 0)[0]
+            if 4 + 8 * n > len(s0): raise ValueError(f'UnityFS: shader segment count {n} exceeds buffer')
             for k in range(n):
                 off, ln = struct.unpack_from('<II', s0, 4 + 8 * k)
+                if off + ln > len(s0): raise ValueError(f'UnityFS: subprogram {k} exceeds segment')
                 if only is None or k in only: yield plat, k, s0[off:off + ln]
             continue
-        segs = [_lz4(blob[o:o + c], u) for o, c, u in zip(offs, clen, dlen)]
+        segs = []
+        for o, c, u in zip(offs, clen, dlen):
+            if o < 0 or c < 0 or o + c > len(blob): raise ValueError('UnityFS: shader blob segment out of bounds')
+            segs.append(_lz4(blob[o:o + c], u))
         if not segs: continue
-        s0 = segs[0]; n = struct.unpack_from('<I', s0, 0)[0]
+        s0 = segs[0]
+        if len(s0) < 4: raise ValueError('UnityFS: truncated shader segment table')
+        n = struct.unpack_from('<I', s0, 0)[0]
+        if 4 + 12 * n > len(s0): raise ValueError(f'UnityFS: shader segment count {n} exceeds buffer')
         for k in range(n):
             off, ln, seg = struct.unpack_from('<III', s0, 4 + 12 * k)
+            if seg >= len(segs) or off + ln > len(segs[seg]): raise ValueError(f'UnityFS: subprogram {k} segment/range out of bounds')
             if only is None or k in only: yield plat, k, segs[seg][off:off + ln]
 
 def subprogram(b):
     """subprogram header → (version, program type, keywords, local keywords, program code, offset after the code)"""
     r = Reader(b, True)
-    ver, ptype = r.u('i'), r.u('i'); r.p += 12
-    if ver >= 201608170: r.p += 4
+    ver, ptype = r.u('i'), r.u('i'); r.need(12); r.p += 12
+    if ver >= 201608170: r.need(4); r.p += 4
     def strs():
+        cnt = r.u('i')
+        if cnt < 0 or cnt > (len(b) - r.p) // 4: raise ValueError(f'UnityFS: invalid subprogram string count {cnt}')
         out = []
-        for _ in range(r.u('i')):
-            ln = r.u('i'); out.append(b[r.p:r.p + ln].decode('utf-8', 'replace')); r.p += ln; r.align()
+        for _ in range(cnt):
+            ln = r.u('i'); out.append(r.raw(ln).decode('utf-8', 'replace')); r.align()
         return out
     kw = strs(); lkw = strs() if 201806140 <= ver < 202012090 else []   # subprogram version 202012090 (Unity 2021.2 on) has no local keyword list (Ace Attorney Investigations Collection, Unity 2022.3)
-    ln = r.u('i'); code = b[r.p:r.p + ln]; r.p += ln; r.align()
+    ln = r.u('i'); code = r.raw(ln); r.align()
     return ver, ptype, kw, lkw, code, r.p

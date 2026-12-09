@@ -35,6 +35,7 @@ static void aoc_load(void) {
 HLE_FORCE_BIG("_ZN2nn3aoc17CountAddOnContentEv", "add-on content count: length of the owned index list (DM_AOC_DIR)", int, h_aoc_Count, void) { aoc_load(); return g_naoc; }
 // ListAddOnContent(out, start index, max count): writes out from the owned index list starting at the start index, returns the number written
 HLE_FORCE_BIG("_ZN2nn3aoc16ListAddOnContentEPiii", "add-on content list: the owned index list", int, h_aoc_List, int *out, int off, int n) {
+    if (!out || n <= 0) return 0;
     int w = 0; aoc_load();
     for (int i = off < 0 ? 0 : off; i < g_naoc && w < n; i++) out[w++] = g_aoc[i];
     return w;
@@ -145,10 +146,17 @@ static void *ngc_vtable(void) {
     };
     void *addr[sizeof M / sizeof *M]; for (unsigned k = 0; k < sizeof M / sizeof *M; k++) addr[k] = guest_sym(M[k].name);
     module_t *mod = module_of(sdk); int n = 0, named = 0;
+    int max_slots = NV;
+    if (mod && mod->base && (uintptr_t)sdk >= (uintptr_t)mod->base) {
+        size_t off = (size_t)((uintptr_t)sdk - (uintptr_t)mod->base);
+        size_t avail = off <= mod->size ? (mod->size - off) / sizeof(void *) : 0;
+        if (avail < 2) { built = -1; return NULL; }
+        if (avail - 2 < (size_t)max_slots) max_slots = (int)(avail - 2);
+    }
     vt[0] = sdk[0]; vt[1] = sdk[1];   // offset to top, type info
     // A slot holds SDK code, or the host's version where the loader bound the slot by name to a forced take-over (Initialize, GetContentVersion, CheckProfanityWords): those stay.
     // The table ends at the first value that is neither (Monster Hunter Rise's SDK: 9 slots, then a 1)
-    for (; n < NV && (uintptr_t)sdk[2 + n] >= 0x10000; n++) {
+    for (; n < max_slots && (uintptr_t)sdk[2 + n] >= 0x10000; n++) {
         if (module_of(sdk[2 + n]) != mod) { if (module_of(sdk[2 + n])) break; vt[2 + n] = sdk[2 + n]; continue; }   // another guest module: not this class's table
         vt[2 + n] = (void *)ngc_v_zero;
         for (unsigned k = 0; k < sizeof M / sizeof *M; k++) if (addr[k] && sdk[2 + n] == addr[k]) { vt[2 + n] = M[k].fn; named++; break; }
@@ -163,7 +171,7 @@ HLE_FORCE("_ZN2nn3ngc15ProfanityFilterD1Ev", "profanity filter", void, h_ngc_Dto
 HLE_FORCE("_ZN2nn3ngc15ProfanityFilter10InitializeEPvm", "profanity filter init; the host has no word list", Result, h_ngc_Init, void *self, void *work, uint64_t sz) { (void)self; (void)work; (void)sz; return RES_OK; }
 HLE_FORCE("_ZN2nn3ngc15ProfanityFilter19CheckProfanityWordsEPjjPPKcm", "profanity check; never a hit", Result, h_ngc_Check, void *self, uint32_t *masks, uint32_t pat, const char **words, uint64_t n) {
     (void)self; (void)pat; (void)words;
-    for (uint64_t i = 0; i < n; i++) masks[i] = 0;
+    if (masks) for (uint64_t i = 0; i < n; i++) masks[i] = 0;
     return RES_OK;
 }
 // Called by name as well as through the vtable (The Great Ace Attorney Chronicles, SDK 10, imports these three): the SDK's versions read the word list the host never mounted
@@ -214,7 +222,7 @@ HLE_FORCE("_ZN2nn10streamplay21GetNativeWindowHandleENS0_7GuestIdE", "guest wind
 static uint8_t g_stpl_ev[0x80] __attribute__((aligned(16)));
 HLE_FORCE("_ZN2nn10streamplay30GetConnectionStateChangedEventEv", "streamplay connection state event: bound, never signaled", void *, h_stpl_ConnEv, void) {
     hle_bind_system_event(g_stpl_ev, 0); return g_stpl_ev; }
-HLE_FORCE("_ZN2nn10streamplay18GetConnectionStateEPNS0_15ConnectionStateE", "streamplay connection state: not connected (0)", void, h_stpl_ConnState, uint32_t *s) { *s = 0; }
+HLE_FORCE("_ZN2nn10streamplay18GetConnectionStateEPNS0_15ConnectionStateE", "streamplay connection state: not connected (0)", void, h_stpl_ConnState, uint32_t *s) { if (s) *s = 0; }
 static _Atomic uint32_t g_stpl_styles, g_stpl_hold;
 HLE_FORCE("_ZN2nn10streamplay29SetSupportedGuestNpadStyleSetENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", "guest pad styles: kept for the getter", void, h_stpl_SetStyles, uint32_t s) { g_stpl_styles = s; }
 HLE_FORCE("_ZN2nn10streamplay29GetSupportedGuestNpadStyleSetEv", "guest pad styles: what the game set", uint32_t, h_stpl_GetStyles, void) { return g_stpl_styles; }
@@ -235,7 +243,7 @@ HLE_FORCE("_ZN2nn10streamplay27GetGuestSixAxisSensorStatesEPNS0_23GuestSixAxisSe
 HLE_FORCE("_ZN2nn10streamplay30GetGuestVibrationDeviceHandlesEPNS0_26GuestVibrationDeviceHandleEiRKNS0_10GuestPadIdENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", "guest vibration devices: none (no guest)",
           int, h_stpl_VibHandles, void *h, int n, const void *id, uint32_t style) { (void)h; (void)n; (void)id; (void)style; return 0; }
 HLE_FORCE("_ZN2nn10streamplay27GetGuestVibrationDeviceInfoEPNS_3hid19VibrationDeviceInfoERKNS0_26GuestVibrationDeviceHandleE", "guest vibration device info: none (no guest)",
-          void, h_stpl_VibInfo, uint64_t *info, const void *h) { (void)h; *info = 0; }
+          void, h_stpl_VibInfo, uint64_t *info, const void *h) { (void)h; if (info) *info = 0; }
 HLE_FORCE("_ZN2nn10streamplay18GetGuestJcmsHandleERKNS0_10GuestPadIdERKNS_3hid8JcmsTypeE", "guest Joy-Con mouse handle: none (no guest)", uint32_t, h_stpl_JcmsHandle, const void *id, const void *type) { (void)id; (void)type; return 0; }
 HLE_FORCE("_ZN2nn10streamplay18GetGuestJcmsStatesEPNS0_14GuestJcmsStateEiRKNS0_15GuestJcmsHandleE", "guest Joy-Con mouse states: none (no guest)",
           int, h_stpl_JcmsStates, void *out, int n, const void *h) { (void)out; (void)n; (void)h; return 0; }
@@ -260,19 +268,26 @@ typedef struct { uint32_t magic, count, image[4]; } chat_video_t;
 _Static_assert(sizeof(chat_video_t) <= 0xe0, "nn::chat::LocalCameraVideoType / RemoteCameraVideoType");
 #define CHAT_VIDEO_MAGIC 0x6d436d44u   // "DmCm"
 static void chat_video_init(void *type, int w, int h, int n) {
+    if (!type) return;
     chat_video_t *v = type; memset(type, 0, 0xe0);
     if (w < 32 || w > 1920 || h < 32 || h > 1080 || n < 1 || n > 4) { LOG("[RED] chat: camera video storage %dx%d x%d is out of the SDK's range", w, h, n); return; }
     v->magic = CHAT_VIDEO_MAGIC; v->count = (uint32_t)n;
     for (int i = 0; i < n; i++) v->image[i] = dm_native_image_blank((uint32_t)w, (uint32_t)h);
 }
 static void chat_video_fini(void *type) {
+    if (!type) return;
     chat_video_t *v = type;
-    if (v->magic == CHAT_VIDEO_MAGIC) for (uint32_t i = 0; i < v->count; i++) dm_native_image_blank_free(v->image[i]);
+    if (v->magic == CHAT_VIDEO_MAGIC) {
+        uint32_t cnt = v->count > 4 ? 4 : v->count;
+        for (uint32_t i = 0; i < cnt; i++) dm_native_image_blank_free(v->image[i]);
+    }
     memset(type, 0, 0xe0);
 }
 static uint32_t chat_video_image(const void *type, int i) {
+    if (!type) return 0;
     const chat_video_t *v = type;
-    return v->magic == CHAT_VIDEO_MAGIC && i >= 0 && (uint32_t)i < v->count ? v->image[i] : 0;
+    uint32_t cnt = v->count > 4 ? 4 : v->count;
+    return v->magic == CHAT_VIDEO_MAGIC && i >= 0 && (uint32_t)i < cnt ? v->image[i] : 0;
 }
 HLE_FORCE("_ZN2nn4chat35CalculateLocalCameraVideoBufferSizeEiii", "GameChat local camera storage: a page (the host keeps the images)", size_t, h_chat_LocalSize, int w, int h, int n) {
     (void)w; (void)h; (void)n; return 0x1000; }

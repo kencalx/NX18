@@ -51,7 +51,8 @@ enum { NSLOT = 32 };
 static malloc_zone_t *g_zone;
 static _Atomic int64_t g_used, g_peak;   // bytes in use (usable sizes) and their high-water mark, for the [mem] line (one per 256 MB of new peak)
 static void used(int64_t d) {
-    int64_t after = atomic_fetch_add(&g_used, d) + d, peak = atomic_load(&g_peak);
+    int64_t prev = atomic_fetch_add(&g_used, d);
+    int64_t after = (int64_t)((uint64_t)prev + (uint64_t)d), peak = atomic_load(&g_peak);
     while (after > peak && !atomic_compare_exchange_weak(&g_peak, &peak, after)) {}
     if (after > peak && after >> 28 != peak >> 28) LOG("[mem] Unreal heap (host malloc zone) up to %.2f GB in use", after / 1073741824.0);
 }
@@ -119,9 +120,15 @@ static void zone_ready(void) {
 // interior pointer to that boundary to find its header, even though it requests only 4 KiB alignment.
 static size_t align_of(size_t n, uint32_t a) {
     size_t minimum = n >= 0x10000 ? 0x10000 : 16;
-    return a > minimum ? a : minimum;
+    size_t align = a > minimum ? (size_t)a : minimum;
+    if (align & (align - 1)) {
+        if (align > ((size_t)1 << 30)) return (size_t)1 << 30;
+        align = (size_t)1 << (64 - __builtin_clzll((uint64_t)(align - 1)));
+    }
+    return align;
 }
 static void *alloc(size_t n, uint32_t a) {
+    if (!g_zone) return NULL;
     size_t alignment = align_of(n, a);
     void *p = alignment == 16 ? malloc_zone_malloc(g_zone, n ? n : 1) : malloc_zone_memalign(g_zone, alignment, n ? n : 1);
     if (p) count((int64_t)sz(p));
@@ -158,7 +165,7 @@ static void release_n(void *p, size_t n) {   // n: p's size (sz)
     }
     used(-(int64_t)n); malloc_zone_free(g_zone, p);
 }
-static void release(void *p) { if (p) release_n(p, sz(p)); }
+static void release(void *p) { if (!p || !g_zone) return; size_t n = sz(p); if (!n) return; release_n(p, n); }
 static void late_flush(void) {   // tests: give every held block to the zone (with the switch, the calling thread's)
     if (g_fast) { ue_tls_give_back(ue_tls()); return; }
     for (int i = 0; i < LATE_N; i++) { void *p = atomic_exchange(&g_late[i], NULL); if (p) { used(-(int64_t)malloc_size(p)); malloc_zone_free(g_zone, p); } }
@@ -204,11 +211,11 @@ static void *m_Realloc(void *self, void *p, size_t n, uint32_t a) {
 static void *m_TryRealloc(void *self, void *p, size_t n, uint32_t a) { (void)self; return realloc_aligned(p, n, a); }
 static void m_Free(void *self, void *p) { (void)self; release(p); }
 static size_t m_QuantizeSize(void *self, size_t n, uint32_t a) { (void)self; (void)a; return malloc_good_size(n); }
-static bool m_GetAllocationSize(void *self, void *p, size_t *out) { (void)self; if (!p) return false; *out = sz(p); return true; }
+static bool m_GetAllocationSize(void *self, void *p, size_t *out) { (void)self; if (!p || !out || !g_zone) return false; size_t s = sz(p); if (!s) return false; *out = s; return true; }
 static void *m_Malloc32(void *self, uint32_t n, uint32_t a) { return m_Malloc(self, n, a); }
 static void *m_Realloc32(void *self, void *p, uint32_t n, uint32_t a) { return m_Realloc(self, p, n, a); }
 static uint32_t m_QuantizeSize32(void *self, uint32_t n, uint32_t a) { (void)self; (void)a; size_t q = malloc_good_size(n); return q > UINT32_MAX ? n : (uint32_t)q; }
-static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p) return false; *out = (uint32_t)sz(p); return true; }
+static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p || !out || !g_zone) return false; size_t s = sz(p); if (!s) return false; *out = s > UINT32_MAX ? UINT32_MAX : (uint32_t)s; return true; }
 static void m_Nothing(void *self) { (void)self; }   // Trim (its bool argument is ignored), the thread-local cache setup and teardown, DumpAllocatorStats
 // The host's vtable with the two words before its address point: Itanium's offset to top and RTTI, copied from the guest's, so code that reads the allocator's type (a dynamic_cast,
 // typeid) still finds FMallocBinned3's typeinfo; the guest's vtable may carry it (ue_malloc.py), and a bare array put zeros or other data there
@@ -220,6 +227,7 @@ static const char *g_what;
 
 // Observation gate OBS_UE_MALLOC, on the cut constructor call: the object in the register the gate number's upper bits name (x0), before anything calls it
 static void obj_made(uint64_t *regs, int param) {
+    if (!regs || param < 0 || param >= 31 || !regs[param]) return;
     *(void **)(uintptr_t)regs[param] = g_vtable.slots;
     static int once; if (!once++) LOG("%s: Unreal's allocator (FMallocBinned3 at %#llx) runs on a host malloc zone", g_what, (unsigned long long)regs[param]);
 }
@@ -230,12 +238,12 @@ static void obj_made(uint64_t *regs, int param) {
 // nn::os::CreateThread moves such a stack into the stack region with svcMapMemory, whose source must be backed memory (hle_svc.c map_source_backed): this heap lives
 // outside the guest block, so the check refused it and the SDK aborted in MapAliasStack before the game started (the caller has already checked the guest block's own regions)
 int dm_ue_heap_owns(uint64_t a, uint64_t n) {
-    if (!g_zone || !a || !n) return 0;
+    if (!g_zone || !a || !n || n > UINT64_MAX - a) return 0;
     int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
     if (dm_guest_as_contains((uintptr_t)a) || dm_guest_as_contains((uintptr_t)(a + n - 1))) return 0;   // inside the guest block: not this heap
     vm_address_t at = (vm_address_t)a; vm_size_t sz = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
     if (vm_region_64(mach_task_self(), &at, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return 0;   // vm_region_64: iOS has no mach_vm.h
-    return at <= a && a + n <= at + sz && (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+    return at <= a && (a - at) <= sz && n <= sz - (a - at) && (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
 }
 
 // The host's vtable over the guest's (the trivial slots stay the guest's), and the zone behind it
@@ -262,14 +270,23 @@ void dm_ue_malloc_install(void) {
             for (int k = 0; k < (int)(sizeof k_lay / sizeof k_lay[0]); k++) if (k_lay[k].name == (int)m->ue_malloc_slot) L = k;
             if (L < 0) { LOG("[RED] main: Unreal's FMallocBinned3 has its name getter at slot %u, a layout the host does not know: Unreal's own allocator runs on cut code", m->ue_malloc_slot); return; }
             if (!gate_obs_present(OBS_UE_MALLOC)) { LOG("[RED] main: the fixups name Unreal's FMallocBinned3 but main has no allocator gate: the allocator would have no vtable"); return; }
+            if (!b || m->ue_malloc_vt < sizeof g_vtable.header || m->ue_malloc_vt > m->size ||
+                m->size - m->ue_malloc_vt < sizeof(void *) * (size_t)k_lay[L].nslot) {
+                LOG("[RED] main: Unreal's FMallocBinned3 vtable offset %#llx is out of bounds for image size %#zx", (unsigned long long)m->ue_malloc_vt, m->size);
+                return;
+            }
             static char what[64]; snprintf(what, sizeof what, "main %.8s", m->build_id);
             fill(b + m->ue_malloc_vt, L, what);
             gate_obs_set(OBS_UE_MALLOC, obj_made);
             return;
         }
         for (int k = 0; k < (int)(sizeof k_ue / sizeof k_ue[0]); k++) if (!strcmp(m->build_id, k_ue[k].build)) {
+            int L = k_ue[k].layout;
+            if (!b || k_ue[k].cut + 4 > m->size || k_ue[k].obj + sizeof(void *) > m->size ||
+                k_ue[k].vtable < sizeof g_vtable.header || k_ue[k].vtable > m->size ||
+                m->size - k_ue[k].vtable < sizeof(void *) * (size_t)k_lay[L].nslot) return;
             if (*(uint32_t *)(b + k_ue[k].cut) != (k_ue[k].cut_insn ? k_ue[k].cut_insn : 0xd503201f)) { LOG("[RED] %s: main is rewritten without the allocator cut (its patches.py): Unreal's own allocator runs", k_ue[k].what); return; }
-            fill(b + k_ue[k].vtable, k_ue[k].layout, k_ue[k].what);
+            fill(b + k_ue[k].vtable, L, k_ue[k].what);
             *(void **)(b + k_ue[k].obj) = g_vtable.slots;
             LOG("%s: Unreal's allocator (main+%#llx) runs on a host malloc zone", k_ue[k].what, (unsigned long long)k_ue[k].obj);
         }

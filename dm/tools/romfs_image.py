@@ -44,14 +44,25 @@ def children(path):
 
 
 def entries(src):
+    root_st = os.stat(src)
     ents = [[b'', src, True, 0, 0]]   # name, host path, is dir, a, b
+    ancestors = [{(root_st.st_dev, root_st.st_ino)}]
     i = 0
     while i < len(ents):   # breadth-first: each directory's children land as one consecutive run
         name, path, isdir, _, _ = ents[i]
+        anc = ancestors[i]
         if isdir:
             kids = children(path)
             ents[i][3], ents[i][4] = len(ents), len(kids)
-            ents.extend([n, p, d, 0, 0] for n, p, d in kids)
+            for n, p, d in kids:
+                child_anc = anc
+                if d:
+                    st = os.stat(p)
+                    key = (st.st_dev, st.st_ino)
+                    if key in anc: raise ValueError(f'symlink cycle in RomFS source: {p}')
+                    child_anc = anc | {key}
+                ents.append([n, p, d, 0, 0])
+                ancestors.append(child_anc)
         i += 1
     return ents
 
@@ -80,6 +91,8 @@ def layout(ents, end):
     write() writes these bytes and a check of an existing image compares them, so the two cannot disagree on the format."""
     pool, idx = bytearray(), bytearray()
     for name, _, isdir, a, b in ents:
+        if len(name) > 0xFFFF or len(pool) > 0xFFFFFFFF:
+            raise ValueError(f'RomFS entry name or pool exceeds format limits ({len(name)} / {len(pool)})')
         idx += ENT.pack(a, b, len(pool), len(name), 0 if isdir else 1, 0); pool += name
     idx += pool
     return HEAD.pack(MAGIC, end, len(idx), len(ents)), bytes(idx)
@@ -167,19 +180,41 @@ def pack(src, dst, reuse=False):
 
 
 def read_index(img):   # for tests and checks: {guest path: (is dir, offset, size)}
+    fsize = os.path.getsize(img)
     with open(img, 'rb') as f:
-        magic, ioff, isz, n = HEAD.unpack(f.read(HEAD.size))
-        assert magic == MAGIC
+        head = f.read(HEAD.size)
+        if len(head) != HEAD.size: raise ValueError(f'invalid RomFS image header: {img}')
+        magic, ioff, isz, n = HEAD.unpack(head)
+        if magic != MAGIC or not 0 < n <= 0xffffffff or ioff < HEAD.size or ioff > fsize or isz != fsize - ioff or n > isz // ENT.size:
+            raise ValueError(f'invalid RomFS image header: {img}')
         f.seek(ioff); raw = f.read(isz)
+    if len(raw) != isz: raise ValueError(f'incomplete RomFS image: {img}')
     pool = raw[n * ENT.size:]
     e = [ENT.unpack_from(raw, k * ENT.size) for k in range(n)]
-    out, todo = {}, [(0, '')]
+    next_child = 1
+    for k, (a, b, no, nl, t, flags) in enumerate(e):
+        if no + nl > len(pool) or t > 1 or flags > t or (k == 0 and (t or nl)):
+            raise ValueError(f'invalid RomFS image entry {k}: {img}')
+        nm = pool[no:no + nl]
+        if k and (not nl or nl > 0x300 or b'\0' in nm or b'/' in nm or b'\\' in nm or nm in (b'.', b'..')):
+            raise ValueError(f'invalid RomFS image name: {img}')
+        if t:
+            if a < HEAD.size or a > ioff or b > ioff - a: raise ValueError(f'invalid RomFS image file range: {img}')
+        else:
+            if a != next_child or a <= k or a > n or b > n - a: raise ValueError(f'invalid RomFS image tree: {img}')
+            next_child += b
+    if next_child != n: raise ValueError(f'unreachable RomFS image entries: {img}')
+    out, todo, seen = {}, [(0, '')], set()
     while todo:
         k, path = todo.pop()
+        if k in seen: raise ValueError(f'cyclic RomFS image entry {k}: {img}')
+        seen.add(k)
         a, b, no, nl, t, _ = e[k]
         if t == 0:
             if path: out[path] = (True, 0, 0)
-            todo.extend((c, (path + '/' if path else '') + pool[e[c][2]:e[c][2] + e[c][3]].decode()) for c in range(a, a + b))
+            for c in range(a, a + b):
+                part = pool[e[c][2]:e[c][2] + e[c][3]].decode('utf-8', 'strict')
+                todo.append((c, (path + '/' if path else '') + part))
         else: out[path] = (False, a, b)
     return out
 

@@ -50,6 +50,8 @@ def _encode(data):
 
 
 def _decode(codec, payload):
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise TypeError(f'non-bytes shader cache payload ({type(payload).__name__})')
     if codec == RAW: return bytes(payload)
     if codec != ZSTD: raise RuntimeError(f'a shader compile cache blob of codec {codec}, which this checkout does not know')
     if zstd is None: raise RuntimeError('reading a compressed shader compile cache needs Python 3.14+ or backports.zstd (pip install backports.zstd)')
@@ -114,9 +116,12 @@ class _ReadOnly:
                 try: rows = db.execute(_get_sql(v2, True), (name,)).fetchall()
                 except sqlite3.Error as e: self._failed(i, e); continue
                 if rows:
-                    digest, codec, payload = bytes(rows[0][0]), rows[0][1], bytes(rows[0][2])
+                    r0, codec, r2 = rows[0][0], rows[0][1], rows[0][2]
+                    if not isinstance(r0, (bytes, bytearray, memoryview)) or not isinstance(r2, (bytes, bytearray, memoryview)):
+                        self._failed(i, TypeError('non-bytes shader cache row')); continue
+                    digest, payload = bytes(r0), bytes(r2)
                     try: data = _decode(codec, payload)
-                    except (RuntimeError, *_BAD_FRAME) as e: self._failed(i, e); continue
+                    except (RuntimeError, TypeError, *_BAD_FRAME) as e: self._failed(i, e); continue
                     return digest, codec, payload, v2, data
                 i += 1
         return None
@@ -148,8 +153,12 @@ class _Files:   # an entry from or to a file, by get and put
         data = self.get(name)
         if data is None: return False
         tmp = f'{path}.tmp-{os.getpid()}-{threading.get_ident()}'
-        with open(tmp, 'wb') as f: f.write(data)
-        os.replace(tmp, path)
+        try:
+            with open(tmp, 'wb') as f: f.write(data)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError): os.unlink(tmp)
+            raise
         return True
 
 
@@ -178,7 +187,8 @@ class Store(_Files):
                 self.db.execute('PRAGMA synchronous=NORMAL')
             else:
                 # WAL: a reader in another process does not wait for a writer, and a commit needs no fsync. A drive that cannot share its memory file stays on the rollback journal, unsynced: a stop costs the cache at worst
-                if self.db.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal': self.db.execute('PRAGMA synchronous=NORMAL')
+                jm = self.db.execute('PRAGMA journal_mode=WAL').fetchone()
+                if jm and str(jm[0]).lower() == 'wal': self.db.execute('PRAGMA synchronous=NORMAL')
                 else: self.db.execute('PRAGMA synchronous=OFF')
             self.v2 = _compressed(self.db)
             for s in SCHEMA if self.v2 else SCHEMA[1:]: self.db.execute(s)
@@ -215,7 +225,11 @@ class Store(_Files):
     def get_raw(self, name):
         """An entry's (codec, payload), undecoded (Remote decodes in its worker), None when there is none; one an older generation holds is copied in first, as get"""
         rows = self._run(_get_sql(self.v2), name)
-        if rows: return rows[0][0], bytes(rows[0][1])
+        if rows:
+            if not isinstance(rows[0][1], (bytes, bytearray, memoryview)):
+                with self.lock: self._damage(TypeError('non-bytes shader cache payload'), force=True)
+                return None
+            return rows[0][0], bytes(rows[0][1])
         got = self._adopt(name)
         return got[:2] if got else None
 
@@ -224,7 +238,7 @@ class Store(_Files):
         rows = self._run(_get_sql(self.v2), name)
         if rows:
             try: return _decode(rows[0][0], rows[0][1])
-            except _BAD_FRAME as e:
+            except (TypeError, *_BAD_FRAME) as e:
                 with self.lock: self._damage(e, force=True)
                 return None
         got = self._adopt(name)
@@ -307,9 +321,14 @@ class Store(_Files):
             if not name.endswith('.metallib'): size[d] = size.get(d, 0) + n
         gone = [d for d in newest if d not in keep and newest[d] < since]
         if not gone: return 0, 0
-        with self.lock, self.batch():
-            self.db.executemany('DELETE FROM entry WHERE name=?', ((n,) for d in gone for n in names[d]))
-            self.db.execute('DELETE FROM blob WHERE id NOT IN (SELECT blob FROM entry)')
+        with self.lock:
+            try:
+                with self.batch():
+                    self.db.executemany('DELETE FROM entry WHERE name=?', ((n,) for d in gone for n in names[d]))
+                    self.db.execute('DELETE FROM blob WHERE id NOT IN (SELECT blob FROM entry)')
+            except sqlite3.DatabaseError as e:
+                if not self._damage(e): raise
+                return 0, 0
         self._run('PRAGMA incremental_vacuum')
         return len(gone), sum(size.get(d, 0) for d in gone)
 
@@ -332,8 +351,10 @@ class Store(_Files):
         hi, n = prefix + '\U0010ffff', 0
         pick = 'FROM old.entry e JOIN old.blob b ON b.id=e.blob WHERE e.name>=? AND e.name<?'
         with self.lock:
-            self.db.execute('ATTACH DATABASE ? AS old', (os.fspath(path),))
+            attached = False
             try:
+                self.db.execute('ATTACH DATABASE ? AS old', (os.fspath(path),))
+                attached = True
                 old_v2 = _compressed(self.db, 'old')
                 with self.batch():
                     if self.v2 == old_v2:
@@ -351,7 +372,12 @@ class Store(_Files):
                                         'WHERE e.name>=? AND e.name<?', (prefix, hi)).rowcount
             except sqlite3.OperationalError as e:   # a full drive: nothing taken, and the caller keeps the other file
                 self.full = True; self.say(f'[RED] the shader compile cache {self.path} cannot be written: {e}')
-            finally: self.db.execute('DETACH DATABASE old')
+            except (sqlite3.DatabaseError, RuntimeError, TypeError, *_BAD_FRAME) as e:
+                self.say(f'[RED] the older shader compile cache {path} is damaged and cannot be copied: {e}')
+                return 0
+            finally:
+                if attached:
+                    with contextlib.suppress(sqlite3.Error): self.db.execute('DETACH DATABASE old')
         return 0 if self.full else n
 
     def close(self):   # also folds the write-ahead log into the file, so that one file is left
@@ -453,8 +479,9 @@ def _adopted_name(name):
     """What a file of the old folder is called here, None for one not taken. A shader/ or index/ entry's digest covers the chain's code, which the change to this file moved, so none can hit. A variant/ entry from
     before shader compiles read their source from standard input (f2a50f35) holds its source's file name in its function constants, so its bytes differ from a fresh compile's: few, and cheap to compile again.
     The compile results are the ones worth keeping, and their digests cover the MSL and the compiler alone"""
-    m = re.fullmatch(r'metallib/([^/]+)/[0-9a-f]{2}/([^/]+\.metallib)', name)
-    return f'metallib/{m.group(1)}/{m.group(2)}' if m else None
+    m = re.fullmatch(r'metallib/([^/]+)/[0-9a-f]{2}/([^/]+\.metallib)', name.replace('\\', '/'))
+    if not m or m.group(1) in ('.', '..') or m.group(2) in ('.', '..'): return None
+    return f'metallib/{m.group(1)}/{m.group(2)}'
 
 
 def adopt(old, path, say=print):

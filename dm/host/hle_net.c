@@ -57,7 +57,7 @@ typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
 // The numbers are the bsd service's: the lowest free one, from 0, as for its sockets (the host makes no other descriptor). Games size their tables for those small numbers: Minecraft's
 // NetherNet threads put theirs in a 1024-bit fd_set on the stack for Select (FD_SET at main+0x18b2ae8 in 1.21.120), and when the host numbered them from 0x4000 the bit landed 2 KB
 // past the set and the thread crashed (SIGBUS)
-enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4, SK_POLLNVAL = 0x20, SK_EBADF = 9, SK_EAGAIN = 35 };
+enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4, SK_POLLNVAL = 0x20, SK_EBADF = 9, SK_EFAULT = 14, SK_EINVAL = 22, SK_EAGAIN = 35 };
 static struct { uint64_t count; int used, flags; } g_efd[EFD_MAX];
 static pthread_mutex_t g_efd_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_efd_c = PTHREAD_COND_INITIALIZER;
@@ -83,7 +83,7 @@ static int efd_read(int fd, uint64_t *out) {
     for (;;) {
         if (!efd_used(fd)) { t_skerr = SK_EBADF; break; }
         uint64_t *c = &g_efd[fd].count; int f = g_efd[fd].flags;
-        if (*c) { if (f & 1) { *out = 1; *c -= 1; } else { *out = *c; *c = 0; } r = 0; break; }
+        if (*c) { if (f & 1) { if (out) *out = 1; *c -= 1; } else { if (out) *out = *c; *c = 0; } r = 0; break; }
         if (f & 6) { t_skerr = SK_EAGAIN; break; }
         dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() ? 1000000 : 100000000);
     }
@@ -91,11 +91,14 @@ static int efd_read(int fd, uint64_t *out) {
     return r;
 }
 static int efd_write(int fd, uint64_t v) {
+    if (v == UINT64_MAX) { t_skerr = SK_EINVAL; return -1; }
     pthread_mutex_lock(&g_efd_m);
     int ok = efd_used(fd);
-    if (ok) { g_efd[fd].count += v; pthread_cond_broadcast(&g_efd_c); }
+    int ovf = ok && g_efd[fd].count > (UINT64_MAX - 1) - v;
+    if (ok && !ovf) { g_efd[fd].count += v; pthread_cond_broadcast(&g_efd_c); }
     pthread_mutex_unlock(&g_efd_m);
     if (!ok) { t_skerr = SK_EBADF; return -1; }
+    if (ovf) { t_skerr = SK_EAGAIN; return -1; }
     return 0;
 }
 // With g_efd_m held: fills revents, returns how many descriptors have any. open holds the descriptors that were open when the wait began: one of those closed since is POLLNVAL, any other
@@ -116,6 +119,7 @@ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open) {
 // but EINTR as fatal (main+0xbe2efc4). On a console a socket with nothing to say reports no event at the timeout, so that is the answer for every descriptor: nothing ready, the timeout
 // waited out, 0. Failing with ENETDOWN here made the loop abort
 int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain pollfd form
+    if (n && !fds) { t_skerr = SK_EFAULT; return -1; }
     sk_pollfd *p = fds;
     uint64_t open = 0;   // EFD_MAX is 64: one bit per descriptor
     pthread_mutex_lock(&g_efd_m);
@@ -132,8 +136,9 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain 
     pthread_mutex_lock(&g_efd_m);
     int ready;
     while (!(ready = efd_ready(p, n, open))) {
-        int64_t left = limit - (int64_t)(guest_ns() - start);
-        if (left <= 0) break;
+        uint64_t elapsed = guest_ns() - start;
+        if (elapsed >= (uint64_t)limit) break;
+        int64_t left = limit - (int64_t)elapsed;
         dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() && left > 1000000 ? 1000000 : left);
     }
     pthread_mutex_unlock(&g_efd_m);
@@ -143,6 +148,7 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain 
 // set POLLOUT, and the sets come back with the ready ones. A descriptor closed during the wait fails with EBADF, as select does. Only the host's numbers (below EFD_MAX) are passed on:
 // Poll has nothing to say about any other, and the array stays small on the guest thread's stack
 int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t *tv) {   // fd_set: 1024 bits; timeval: {i64 seconds, i64 microseconds}
+    if (nfds < 0 || (tv && (tv[0] < 0 || tv[1] < 0))) { t_skerr = SK_EINVAL; return -1; }
     uint64_t *sets[3] = {r, w, e};
     static const int16_t ask[3] = {SK_POLLIN, SK_POLLOUT, 0};
     sk_pollfd p[EFD_MAX]; int np = 0;
@@ -152,8 +158,15 @@ int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t 
         for (int k = 0; k < 3; k++) if (sets[k] && sets[k][fd >> 6] >> (fd & 63) & 1) { in = 1; ev |= ask[k]; }
         if (in) p[np++] = (sk_pollfd){fd, ev, 0};
     }
-    int64_t ms = tv ? tv[0] * 1000 + tv[1] / 1000 : -1;
-    if (ms > 0x7fffffff) ms = 0x7fffffff;
+    int64_t ms = -1;
+    if (tv) {
+        if (tv[0] >= 0x7fffffff / 1000) ms = 0x7fffffff;
+        else {
+            int64_t us_ms = tv[1] / 1000;
+            ms = tv[0] * 1000 + (us_ms > 0x7fffffff ? 0x7fffffff : us_ms);
+            if (ms > 0x7fffffff) ms = 0x7fffffff;
+        }
+    }
     dm_sk_poll(p, (uint64_t)np, (int)ms);
     for (int k = 0; k < 3; k++) if (sets[k]) for (int fd = 0; fd < nfds; fd++) sets[k][fd >> 6] &= ~(1ull << (fd & 63));
     int n = 0;

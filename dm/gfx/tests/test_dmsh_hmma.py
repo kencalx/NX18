@@ -501,6 +501,67 @@ class HmmaRewrite(unittest.TestCase):
         self.assertIn('simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[4], dm_dk[48];', out)
         self.assertIn('thread simdgroup_half8x8 (&bm)[4], thread simdgroup_half8x8 (&dk)[48], const int bmode', out)
 
+    def test_b_slots_ssa_inlined_cbuf_nested_casts_and_movm(self):
+        # SSA-inlined constant-buffer weight loads, nested scalar casts, FlagBMovm (bit 28) keying on (bx0, bx1),
+        # dynamic flags failing closed, and inline parenthesized call arguments.
+        src = """
+kernel void check_ssa_b(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], device const uint *in [[buffer(1)]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup spvUnsafeArray<uint, 1024> scr;
+    int l = int(lane);
+    int blk = int(sg * 256);
+    int z = 0;
+    int a0 = int(in[0]);
+    int a1 = int(in[1]);
+    int a2 = int(in[2]);
+    int a3 = int(in[3]);
+    float w0 = as_type<float>(in[4]);
+    float w1 = as_type<float>(in[5]);
+    int mx0 = int(in[6]);
+    int mx1 = int(in[7]);
+    int dyn_f = int(in[8]);
+    int f_movm = 1 << 28;
+    int c0 = 0;
+    int c1 = 0;
+    int cb0 = as_type<int>((*spvDescriptorSet0.cp_c3)._m0[0].x);
+    int cb1 = as_type<int>((*spvDescriptorSet0.cp_c3)._m0[0].y);
+    int d1;
+    int d0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, cb0, cb1, c0, c1, z, z, z, z, z, z, z, z, z, d1, scr);
+    for (int i = 0; i < 2; i++)
+    {
+        int cb2 = as_type<int>((*spvDescriptorSet0.cp_c3)._m0[0].x);
+        int cb3 = as_type<int>((*spvDescriptorSet0.cp_c3)._m0[0].y);
+        int e1;
+        d0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, cb2, cb3, d0, d1, z, z, z, z, z, z, z, z, z, e1, scr);
+    }
+    int n0 = as_type<int>(as_type<float>(w0));
+    int n1 = as_type<int>(as_type<float>(w1));
+    int f1;
+    int f0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, n0, n1, d0, d1, z, z, z, z, z, z, z, z, z, f1, scr);
+    int g1;
+    int g0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, as_type<int>(w0), as_type<int>(w1), f0, f1, z, z, z, z, z, z, z, z, z, g1, scr);
+    int m1;
+    int m0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, z, z, g0, g1, f_movm, z, z, z, z, z, z, mx0, mx1, m1, scr);
+    int m3;
+    int m2 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, z, z, m0, m1, f_movm, z, z, z, z, z, z, mx0, mx1, m3, scr);
+    int u1;
+    int u0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, n0, n1, m2, m3, dyn_f, z, z, z, z, z, z, z, z, u1, scr);
+}
+"""
+        out = hmma_msl(HEAD + HELPER + src)
+        modes = [int(x) for x in re.findall(r', scr, dm_acc, dm_am, dm_bm, dm_dk, (-?\d+)\)', out)]
+        self.assertEqual(modes, [0, 1, 2, 3, 4, 5, -1])
+        self.assertIn('simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[6], dm_dk[48];', out)
+
+    def test_uses_scratch_guards_early_return_barriers(self):
+        out = hmma_msl(HEAD + HELPER + KERNEL)
+        body = out[out.index('int dmsh_hmma16816_f16('):out.index('kernel void check')]
+        self.assertIn('const bool uses_scratch = !btake || (!areuse && !adirect && !afromd) || (!cslot && !czero);', body)
+        self.assertIn('if (uses_scratch) simdgroup_barrier(mem_flags::mem_threadgroup);', body)
+        self.assertIn('if (dslot) { acc[k] = c0; acc[k + 1] = c1; if (uses_scratch) simdgroup_barrier(mem_flags::mem_threadgroup);', body)
+        self.assertIn('if (donly) { if (uses_scratch) simdgroup_barrier(mem_flags::mem_threadgroup);', body)
+
     def test_other_shaders_unchanged(self):
         src = HEAD + KERNEL.replace('dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, b0, b1, c0, c1, z, z, z, z, z, z, z, z, z, d1, scr)', 'a0')
         self.assertEqual(hmma_msl(src), src)

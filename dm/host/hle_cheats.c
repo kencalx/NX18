@@ -71,11 +71,15 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <ctype.h>
+#include <float.h>
+#include <limits.h>
+#include <math.h>
 
 // Limits of Atmosphère's own order (0x2000 dwords of program, 256 cheats per file): no shared cheat-site file and no
 // hand-made one can exhaust the arrays
 #define CHEAT_MAX 256          // cheats in one file
 #define INS_MAX  0x2000        // dwords of one cheat's program
+#undef NAME_MAX
 #define NAME_MAX 128           // characters of a [Name] / {Name} header
 #define OTHER_MAX 24           // another build's .txt files listed in the menu
 #define CAND_MAX 64            // .txt files scanned in the cheats folder and its Atmosphère tree
@@ -373,7 +377,10 @@ static int ins_dec(cheat_t *c, const uint32_t *p, int n, ins_t *o) {
             if (o->t == 8) {   // a width-8 value comes in the reference's word order: first dword high, second low
                 if (n < 4) UNSUP(c, "truncated");
                 o->val = ((uint64_t)p[2] << 32) | p[3]; o->len = 4;
-            } else o->val = p[2];
+            } else {
+                if (n < 3) UNSUP(c, "truncated");
+                o->val = p[2];
+            }
         } break;
         case 1: {   // 1TMCXrAA AAAAAAAA VVVVVVVV (VVVVVVVV): compare memory at base + rel (+ reg[x] for X=1) with the value
             if ((t = (w >> 24) & 0xF, !width_ok(t))) UNSUP(c, "width");
@@ -388,7 +395,10 @@ static int ins_dec(cheat_t *c, const uint32_t *p, int n, ins_t *o) {
             if (o->t == 8) {
                 if (n < 4) UNSUP(c, "truncated");
                 o->val = ((uint64_t)p[2] << 32) | p[3]; o->len = 4;
-            } else o->val = p[2];
+            } else {
+                if (n < 3) UNSUP(c, "truncated");
+                o->val = p[2];
+            }
         } break;
         case 2:     // 2X000000: end of a conditional, else for X = 1 (the reference reads it as an else flag)
             o->flags = ((w >> 24) & 0xF) == 1;
@@ -535,7 +545,7 @@ typedef struct { int kind; module_t *mod; uint64_t base; } where_t;
 static int where_get(uint64_t addr, uint64_t len, where_t *w) {
     w->kind = -1; w->mod = NULL; w->base = 0;
     if (!len || addr + len < addr) return -1;
-    if (g_main_mod) {
+    if (g_main_mod && g_main_mod->base && g_main_mod->size) {
         uint64_t b = (uint64_t)(uintptr_t)g_main_mod->base, off = addr - b;
         if (addr >= b && off < g_main_mod->size && len <= g_main_mod->size - off) { w->kind = WH_MAIN; w->mod = g_main_mod; w->base = b; return 0; }
     }
@@ -599,6 +609,7 @@ static void changed_load(void) {
         if (sscanf(line, "# BUILD_ID %39s", bid) == 1) continue;
         if (sscanf(line, "%lx %lx", &off, &len) != 2) continue;
         if (g_nchanged == cap) {
+            if (cap > INT_MAX / 2) { fclose(f); g_nchanged = 0; return; }
             cap = cap ? cap * 2 : 1024;
             uint32_t (*grown)[2] = realloc(g_changed, (size_t)cap * sizeof *g_changed);
             if (!grown) { fclose(f); g_nchanged = 0; return; }   // state -1: code writes stay refused
@@ -607,7 +618,7 @@ static void changed_load(void) {
         g_changed[g_nchanged][0] = (uint32_t)off; g_changed[g_nchanged][1] = (uint32_t)len; g_nchanged++;
     }
     fclose(f);
-    if (strcasecmp(bid, g_main_mod->build_id)) { LOG("[RED] cheats: %s is for build %s, not main's %s: code writes are refused", p, bid, g_main_mod->build_id); g_nchanged = 0; return; }
+    if (!g_main_mod || strcasecmp(bid, g_main_mod->build_id)) { LOG("[RED] cheats: %s is for build %s, not main's %s: code writes are refused", p, bid, g_main_mod ? g_main_mod->build_id : "?"); g_nchanged = 0; return; }
     g_changed_state = 1;
     LOG("cheats: %d runs of text words the rewriter changed or moved (code writes into them are refused)", g_nchanged);
 }
@@ -1130,7 +1141,8 @@ static void *cheat_tick_thread(void *arg) {
         while (!atomic_load(&g_active) || !atomic_load(&g_master)) pthread_cond_wait(&g_tick_cv, &g_tick_mu);   // nothing to apply: wait for a file or the master switch
         pthread_mutex_unlock(&g_tick_mu);
         usleep((useconds_t)tick_sleep_us(now_ns(), atomic_load(&g_present_ns)));
-        if (now_ns() - atomic_load(&g_present_ns) < TICK_IDLE_NS) continue;   // presenting: the hook applies
+        uint64_t tn = now_ns(), tp = atomic_load(&g_present_ns);
+        if (tp > tn || tn - tp < TICK_IDLE_NS) continue;   // presenting: the hook applies
         cheats_pass();
     }
     return NULL;
@@ -1217,7 +1229,10 @@ static void states_save(void) {
         const cheat_t *c = &g_cheat[i];
         if (!c->on || c->master || c->label || c->once || c->restore_once) continue;   // one-pass cheats are never saved as on
         char k[NAME_MAX + 16]; cheat_key(c, k, sizeof k);
-        o += (size_t)snprintf(text + o, cap - o, "%s\n", k);
+        if (o < cap) {
+            int w = snprintf(text + o, cap - o, "%s\n", k);
+            if (w > 0) o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
+        }
     }
     dispatch_async(files_queue(), ^{
         // Written to a temporary beside it and renamed over the old file: fopen("w") truncates first, so an exit (or a
@@ -1330,7 +1345,11 @@ static int value_set_locked(cheat_t *c, const char *text) {
     errno = 0;
     if (c->type[0] == 'f') {
         d = strtod(text, &end);
-        if (w == 4) { float f = (float)d; uint32_t u; memcpy(&u, &f, 4); raw = u; } else memcpy(&raw, &d, 8);
+        if (!isfinite(d)) return -1;
+        if (w == 4) {
+            if (fabs(d) > (double)FLT_MAX) return -1;
+            float f = (float)d; uint32_t u; memcpy(&u, &f, 4); raw = u;
+        } else memcpy(&raw, &d, 8);
     } else if (c->type[0] == 's') {
         long long v = strtoll(text, &end, value_base(text)); d = (double)v;
         if (w < 8 && (v < -(1ll << (8 * w - 1)) || v >= (1ll << (8 * w - 1)))) return -1;
@@ -1565,7 +1584,11 @@ static void parse_file(const char *path) {
                     w = w << 4 | (a >= '0' && a <= '9' ? (unsigned)(a - '0') : (unsigned)(a - 'a' + 10));
                 }
                 if (ngot < INS_MAX) got[ngot++] = w;
-                else { LOG("[RED] cheat \"%s\": line %d has more than %d code words, the rest of the line is ignored", cur->name, ln, INS_MAX); break; }
+                else {
+                    LOG("[RED] cheat \"%s\": line %d has more than %d code words, the cheat stays off", cur->name, ln, INS_MAX);
+                    if (!cur->broken) { cur->broken = 1; snprintf(cur->why, sizeof cur->why, " (over %d code words)", INS_MAX); }
+                    break;
+                }
             }
         }
         if (!ngot && !prose && !oddhex) continue;   // only whitespace
@@ -1586,7 +1609,11 @@ static void parse_file(const char *path) {
             }
             continue;
         }
-        if (cur->nins + ngot > INS_MAX) { LOG("[RED] cheat \"%s\": over %d code words, skipped", cur->name, INS_MAX); continue; }
+        if (cur->nins + ngot > INS_MAX) {
+            LOG("[RED] cheat \"%s\": over %d code words, the cheat stays off", cur->name, INS_MAX);
+            if (!cur->broken) { cur->broken = 1; snprintf(cur->why, sizeof cur->why, " (over %d code words)", INS_MAX); }
+            continue;
+        }
         memcpy(cur->ins + cur->nins, got, sizeof(uint32_t) * (size_t)ngot);
         cur->nins += ngot;
     }
@@ -1628,11 +1655,12 @@ static int tsv_split(char *line, char **f, int max) {
 // The display version a meta file's header names for a build ("# build <BID> <version>"), "" when none
 static void meta_version(const char *meta_path, const char *bid, char *out, size_t n) {
     out[0] = 0;
+    if (!meta_path || !bid || strlen(bid) < 16) return;
     FILE *f = fopen(meta_path, "r");
     if (!f) return;
     char line[512];
     while (fgets(line, sizeof line, f) && line[0] == '#') {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
-        if (strncmp(line, "# build ", 8) || strncasecmp(line + 8, bid, 16) || line[24] != ' ') continue;
+        if (strlen(line) < 25 || strncmp(line, "# build ", 8) || strncasecmp(line + 8, bid, 16) || line[24] != ' ') continue;
         snprintf(out, n, "%s", line + 25); out[strcspn(out, "\r\n")] = 0;
     }
     fclose(f);
@@ -1671,7 +1699,7 @@ static void meta_load(const char *txt_path) {
     char line[4096]; int cursor = 0, head = 0;
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#') {
-            if (!g_version[0] && !strncmp(line, "# build ", 8) && !strncasecmp(line + 8, g_build, 16) && line[24] == ' ') {
+            if (!g_version[0] && strlen(g_build) >= 16 && strlen(line) >= 25 && !strncmp(line, "# build ", 8) && !strncasecmp(line + 8, g_build, 16) && line[24] == ' ') {
                 snprintf(g_version, sizeof g_version, "%s", line + 25); g_version[strcspn(g_version, "\r\n")] = 0;
             }
             continue;
@@ -1719,9 +1747,12 @@ static void meta_load(const char *txt_path) {
         }
         if (!strcmp(COL(ACTION), "never-decrease") && c->nins == 0) {   // "region:0xOFFSET" of a typed address
             const char *a = COL(ADDRESS), *colon = strchr(a, ':');
-            if (colon && type_width(c->type)) {
-                c->nd_region = (uint8_t)atoi(a); c->nd_off = strtoull(colon + 1, NULL, 0);
-                if (c->nd_region <= 1) { c->nd = 1; c->label = 0; }
+            if (colon && colon > a && type_width(c->type)) {
+                char *re = NULL; long reg = strtol(a, &re, 10);
+                if (re == colon && (reg == 0 || reg == 1)) {
+                    c->nd_region = (uint8_t)reg; c->nd_off = strtoull(colon + 1, NULL, 0);
+                    c->nd = 1; c->label = 0;
+                }
             }
         }
         #undef COL
@@ -1840,7 +1871,8 @@ static void load_all(void) {
     int nbuild = 0, lone = -1;  // the candidates named after a build ID, and the last of them: DM_CHEATS_ANY_BUILD takes the
                                 // single such file, never a readme.txt that collect_dir listed beside it
     for (int i = 0; i < g_ncand; i++) {   // the whole list is walked: the build's file may lie after an "another version" one
-        const char *nm = strrchr(g_cand[i], '/') + 1;
+        const char *sl = strrchr(g_cand[i], '/');
+        const char *nm = sl ? sl + 1 : g_cand[i];
         int hex = name_hex16(nm);
         if (!hex) continue;
         nbuild++; lone = i;
@@ -1853,8 +1885,11 @@ static void load_all(void) {
         for (int k = 0; k < g_nothers; k++) if (!strncasecmp(g_others[k], nm, 16)) { dup = 1; break; }
         if (!dup && g_nothers < OTHER_MAX) {
             snprintf(g_others[g_nothers], 17, "%s", nm);
-            char mp[2100]; snprintf(mp, sizeof mp, "%.*s.meta.tsv", (int)(strlen(g_cand[i]) - 4), g_cand[i]);
-            meta_version(mp, g_others[g_nothers], g_other_ver[g_nothers], sizeof g_other_ver[0]);
+            size_t clen = strlen(g_cand[i]);
+            if (clen >= 4) {
+                char mp[2100]; snprintf(mp, sizeof mp, "%.*s.meta.tsv", (int)(clen - 4), g_cand[i]);
+                meta_version(mp, g_others[g_nothers], g_other_ver[g_nothers], sizeof g_other_ver[0]);
+            }
             g_nothers++;
         }
     }
@@ -2032,6 +2067,7 @@ int dm_cheat_on_at(int i) { return entry_listed(i) ? g_cheat[i].on != 0 : 0; }
 void dm_cheat_toggle(int i) {
     if (!entry_listed(i)) return;
     pthread_mutex_lock(&g_lock);
+    if (!entry_listed(i)) { pthread_mutex_unlock(&g_lock); return; }
     cheat_t *c = &g_cheat[i];
     if (!c->master && !c->broken && !c->dead && !c->label) {
         int now = !c->on;
@@ -2069,6 +2105,7 @@ int dm_cheat_preview(int i, char *out, size_t cap) {
     out[0] = 0;
     if (!entry_listed(i)) return 0;
     pthread_mutex_lock(&g_lock);
+    if (!entry_listed(i)) { pthread_mutex_unlock(&g_lock); return 0; }
     cheat_t *c = &g_cheat[i];
     g_dry_out = out; g_dry_cap = cap; g_dry_len = 0; g_dry_writes = 0;
     if (c->label) dry_line("a label, not a cheat");
@@ -2111,8 +2148,9 @@ int dm_cheat_preview(int i, char *out, size_t cap) {
 int dm_cheat_value_get(int i, char *out, size_t cap) {
     if (!out || !cap) return 0;
     out[0] = 0;
-    if (!entry_listed(i) || !g_cheat[i].ask) return 0;
+    if (!entry_listed(i)) return 0;
     pthread_mutex_lock(&g_lock);
+    if (!entry_listed(i) || !g_cheat[i].ask) { pthread_mutex_unlock(&g_lock); return 0; }
     value_get(&g_cheat[i], out, cap);
     pthread_mutex_unlock(&g_lock);
     return 1;
@@ -2122,6 +2160,7 @@ int dm_cheat_value_get(int i, char *out, size_t cap) {
 int dm_cheat_value_set(int i, const char *text) {
     if (!entry_listed(i)) return -1;
     pthread_mutex_lock(&g_lock);
+    if (!entry_listed(i)) { pthread_mutex_unlock(&g_lock); return -1; }
     int r = value_set_locked(&g_cheat[i], text);
     if (!r) values_save();
     pthread_mutex_unlock(&g_lock);

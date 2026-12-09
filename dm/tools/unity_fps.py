@@ -34,9 +34,11 @@ def branch(w, pc):   # the target of b / bl at pc
     return pc + (off - (1 << 28) if off & (1 << 27) else off)
 
 def relocated(img):
+    if len(img) < 8: return {}
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from loader_census import got_values
-    return got_values(img)
+    try: return got_values(img)
+    except (struct.error, IndexError, ValueError): return {}
 
 def _name_at(img, ro_off, data_off, v):
     if not ro_off <= v < data_off: return None
@@ -140,7 +142,7 @@ def icall_code(img, rel, text_end, ro_off, data_off, names):
         word = 0x91000000 | lo << 10   # add x0, x0, #lo (Rd = Rn = 0)
         for m in re.finditer(re.escape(struct.pack('<I', word)), img[:text_end]):
             j = m.start()
-            if j % 4 or j < 16 or not is_adrp(w(j - 4)) or w(j - 4) & 31 or adrp_page(w(j - 4), j - 4) != page: continue
+            if j % 4 or j < 16 or j + 8 > text_end or not is_adrp(w(j - 4)) or w(j - 4) & 31 or adrp_page(w(j - 4), j - 4) != page: continue
             if (w(j + 4) & 0xFC000000) != 0x94000000: continue                                       # bl the register call
             p, l = w(j - 12), w(j - 8)                                                                 # the function into x1, just before
             if not is_adrp(p) or p & 31 != 1: continue
@@ -153,20 +155,25 @@ def icall_code(img, rel, text_end, ro_off, data_off, names):
 
 def follow(img, f, text_end, hops=2):
     """f, or where the unconditional branches it starts with lead (up to hops of them: an internal call may be a thunk), or None outside the text"""
+    lim = min(text_end, len(img))
+    if not 0 <= f <= lim - 4 or f % 4: return None
     for _ in range(hops):
         u = struct.unpack_from('<I', img, f)[0]
         if (u & 0xFC000000) != 0x14000000: break
         f = branch(u, f)
-        if not 0 <= f < text_end: return None
+        if not 0 <= f <= lim - 4 or f % 4: return None
     return f
 
 def target_fps(img, f, text_end):
     """The global int32 the targetFrameRate setter stores w0 into (adrp xN, then str w0, [xN, #lo] among its first instructions), or None"""
-    f = follow(img, f, text_end)
+    lim = min(text_end, len(img))
+    f = follow(img, f, lim)
     if f is None: return None
     page = {}
     for i in range(8):
-        a = f + 4 * i; u = struct.unpack_from('<I', img, a)[0]
+        a = f + 4 * i
+        if a + 4 > lim: return None
+        u = struct.unpack_from('<I', img, a)[0]
         if is_adrp(u): page[u & 31] = adrp_page(u, a); continue
         if (u & 0xFFC00000) == 0xB9000000 and u & 31 == 0:   # str w0, [xN, #imm]
             n = (u >> 5) & 31
@@ -177,15 +184,17 @@ def target_fps(img, f, text_end):
 def context_global(img, f, text_end):
     """The managers-array slot a manager getter reads (mov w0, #K; b H, with H: adrp x8; add x8, x8, #lo; ldr x0, [x8, w0, sxtw #3]), or None. Unity 2019.4 (Pokémon Brilliant
     Diamond) keeps a frame: stp x29, x30, [sp, #-16]!; mov x29, sp; mov w0, #K; bl H; ldp x29, x30, [sp], #16; ret"""
+    lim = min(text_end, len(img))
+    if not 0 <= f <= lim - 8 or f % 4: return None
     w = lambda a: struct.unpack_from('<I', img, a)[0]
-    framed = w(f) == 0xA9BF7BFD and w(f + 4) == 0x910003FD and w(f + 16) == 0xA8C17BFD and w(f + 20) == RET
+    framed = f + 24 <= lim and w(f) == 0xA9BF7BFD and w(f + 4) == 0x910003FD and w(f + 16) == 0xA8C17BFD and w(f + 20) == RET
     if framed: f += 8
     u = w(f)
     if (u & 0xFFE0001F) != 0x52800000: return None   # mov w0, #K
     v = w(f + 4)
     if (v & 0xFC000000) != (0x94000000 if framed else 0x14000000): return None   # b H (bl H in the framed form)
     h = branch(v, f + 4)
-    if not 0 <= h < text_end - 12: return None
+    if not 0 <= h <= lim - 16 or h % 4: return None
     a, b, c, d = w(h), w(h + 4), w(h + 8), w(h + 12)
     if not is_adrp(a) or (b & 0xFFC00000) != 0x91000000 or (b >> 5) & 31 != a & 31: return None
     base, r = adrp_page(a, h) + ((b >> 10) & 0xFFF), b & 31
@@ -197,12 +206,15 @@ def context_global(img, f, text_end):
 
 def vsync_count(img, f, text_end):
     """(QualitySettings global, level index offset, levels offset, level size, count offset) from the vSyncCount getter, read straight-line, or None"""
-    f = follow(img, f, text_end)
+    lim = min(text_end, len(img))
+    f = follow(img, f, lim)
     if f is None: return None
     regs: dict[int, tuple] = {}   # register → ('page', address) / ('q',) / ('idx',) / ('arr',) / ('imm', value) / ('lvl', size)
     q = idx = arr = None
     for i in range(24):
-        a = f + 4 * i; u = struct.unpack_from('<I', img, a)[0]
+        a = f + 4 * i
+        if a + 4 > lim: return None
+        u = struct.unpack_from('<I', img, a)[0]
         d, n, m = u & 31, (u >> 5) & 31, (u >> 16) & 31
         if u == RET: return None   # returned before the count was read
         if is_adrp(u): regs[d] = ('page', adrp_page(u, a))
@@ -347,6 +359,10 @@ def nvn_vblank(img, rel, text_end, ro_off, data_off):
 
 def find(img, text_end, ro_off, data_off):
     """Return the recognized frame-rate settings and a reason. A known internal call with an unread setter or getter gives a red reason."""
+    n = len(img)
+    text_end = max(0, min(text_end, n)) & ~3
+    data_off = max(0, min(data_off, n))
+    ro_off = max(0, min(ro_off, data_off))
     rel = relocated(img)
     calls = icall_table(img, rel, ro_off, data_off) or icall_offset_table(img, rel, text_end, ro_off, data_off, (TFR, VSYNC)) or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC))
     out, why = {}, []
