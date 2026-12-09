@@ -33,7 +33,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         {
             foreach (AstOperand local in function.Locals)
             {
-                if (context.IsSsaLocal(local))
+                if (context.IsSsaLocal(local) || context.IsDeadLocal(local))
                 {
                     continue;
                 }

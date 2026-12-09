@@ -1242,8 +1242,7 @@ def pkz_entries(path):
 
 def pkz_jobs(files, parts=64):
     """Every entry of every PKZ in ranges of about equal stored length (all of Bayonetta 3's shaders are in root_000.pkz, but no file name is relied on). → ([(path, rel, entries), …], the PKZ paths)"""
-    pk = [(p, r, pkz_entries(p)) for p, r in files if p.endswith('.pkz')]
-    pk = [x for x in pk if x[2] is not None]
+    pk = [(p, r, es) for p, r in files if p.endswith('.pkz') and (es := pkz_entries(p)) is not None]
     jobs, step = [], sum(e[3] for _, _, es in pk for e in es) / parts
     for p, r, es in pk:
         cur, size = [], 0
@@ -4035,7 +4034,9 @@ def smash_arc_jobs(files, parts=128):
         if not p.endswith('.arc'): continue   # only .arc files are opened (MT Framework's ARC archives share the extension, not the magic)
         with open(p, 'rb') as f:
             if f.read(8) != smash_arc.MAGIC: continue
-        ents = smash_arc.files(p, regions=True); taken.add(p)   # every region's files: some effects exist only in other regions'
+        ents = smash_arc.files(p, regions=True)
+        if ents is None: continue
+        taken.add(p)   # every region's files: some effects exist only in other regions'
         cur, size, step = [], 0, sum(e[2] for e in ents) / parts
         for e in ents:
             cur.append(e); size += e[2]

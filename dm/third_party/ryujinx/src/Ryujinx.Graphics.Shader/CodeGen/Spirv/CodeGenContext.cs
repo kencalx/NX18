@@ -51,7 +51,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public StructuredFunction CurrentFunction { get; set; }
         private readonly Dictionary<AstOperand, Instruction> _locals = new();
         private readonly HashSet<AstOperand> _ssaLocals = new();
+        private readonly HashSet<AstOperand> _deadLocals = new();
+        private readonly HashSet<AstOperand> _noForwardLocals = new();
         private readonly Dictionary<AstOperand, Instruction> _ssaValues = new();
+        private readonly Dictionary<AstOperand, Instruction> _blockLocalCache = new();
         private readonly Dictionary<int, Instruction> _funcArgs = new();
         private readonly Dictionary<int, (StructuredFunction, Instruction)> _functions = new();
 
@@ -118,8 +121,22 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             MayHaveReturned = false;
             _locals.Clear();
             _ssaLocals.Clear();
+            _deadLocals.Clear();
+            _noForwardLocals.Clear();
             _ssaValues.Clear();
+            _blockLocalCache.Clear();
             _funcArgs.Clear();
+        }
+
+        public new void AddLabel(Instruction label)
+        {
+            _blockLocalCache.Clear();
+            base.AddLabel(label);
+        }
+
+        public void ClearBlockLocalCache()
+        {
+            _blockLocalCache.Clear();
         }
 
         public void EnterBlock(AstBlock block)
@@ -197,9 +214,34 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return _ssaLocals.Contains(local);
         }
 
+        public void MarkDeadLocal(AstOperand local)
+        {
+            _deadLocals.Add(local);
+        }
+
+        public bool IsDeadLocal(AstOperand local)
+        {
+            return _deadLocals.Contains(local);
+        }
+
+        public void MarkNoForwardLocal(AstOperand local)
+        {
+            _noForwardLocals.Add(local);
+        }
+
         public void SetSsaLocal(AstOperand local, Instruction value)
         {
             _ssaValues[local] = value;
+        }
+
+        public void StoreLocal(AstOperand local, Instruction value)
+        {
+            Store(GetLocalPointer(local), value);
+
+            if (!local.AddressTaken && !_noForwardLocals.Contains(local))
+            {
+                _blockLocalCache[local] = value;
+            }
         }
 
         public void DeclareArgument(int argIndex, Instruction spvLocal)
@@ -319,7 +361,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 return BitcastIfNeeded(dstType, srcType, ssaValue);
             }
 
-            return BitcastIfNeeded(dstType, srcType, Load(GetType(srcType), GetLocalPointer(local)));
+            if (!local.AddressTaken && !_noForwardLocals.Contains(local) &&
+                _blockLocalCache.TryGetValue(local, out Instruction cachedValue))
+            {
+                return BitcastIfNeeded(dstType, srcType, cachedValue);
+            }
+
+            Instruction loaded = Load(GetType(srcType), GetLocalPointer(local));
+            if (!local.AddressTaken && !_noForwardLocals.Contains(local))
+            {
+                _blockLocalCache[local] = loaded;
+            }
+
+            return BitcastIfNeeded(dstType, srcType, loaded);
         }
 
         public Instruction GetArgument(AggregateType dstType, AstOperand funcArg)

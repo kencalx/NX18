@@ -446,7 +446,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or '').splitlines()[0] if __doc__ else None)
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     rec = sub.add_parser('record', help='record a new .trace with xctrace and summarize it')

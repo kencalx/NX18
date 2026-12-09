@@ -65,7 +65,7 @@ typedef struct {
     _Atomic uint64_t first_write_ns;
 } mount_t;
 static mount_t g_mnt[MAX_MOUNT];   // commit non-empty = transactional save mount
-static int g_nmnt;
+static _Atomic int g_nmnt;
 // Whether entry m is mounted under the n-byte name s; a released entry (aoc_release) is under none
 static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && strlen(m->name) == n && !strncmp(m->name, s, n); }
 static int mnt_named(const mount_t *m, const char *name) { return mnt_is(m, name, strlen(name)); }
@@ -73,7 +73,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
-static uint8_t g_fmode[65536];              // fd → open mode
+static _Atomic uint8_t g_fmode[65536];      // fd → open mode (atomic: written in Open/CloseFile, read in GetFileOpenMode/commit_mount_locked)
 static _Atomic uint16_t g_ftxn[65536];       // fd → 1-based canonical transaction index, or 0
 static _Atomic uint64_t g_fgen[65536];       // fd → its transaction's work_gen when it was opened
 static _Atomic int g_save_writes;           // number of writes on the save mount (shared by the injection point and the commit log)
@@ -123,7 +123,8 @@ static void fslog_init(void) {   // under the lock: another thread's first open 
 }
 static const img_ent *img_handle_ent(uint64_t h, int *mi_out) {
     int mi = IMG_M(h); uint32_t k = IMG_K(h);
-    if (mi < 0 || mi >= g_nmnt || !g_mnt[mi].img || k >= g_mnt[mi].img->n) return NULL;
+    int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+    if (mi < 0 || mi >= nmnt || !g_mnt[mi].img || k >= g_mnt[mi].img->n) return NULL;
     if (mi_out) *mi_out = mi;
     return &g_mnt[mi].img->e[k];
 }
@@ -156,12 +157,15 @@ static const char *envdir(const char *var, const char *rel, char *buf, size_t n)
 // reclone (reclone after a refused commit), guestname (write the guest name after a rename), renameback (rename rollback) fail with ENOSPC for the first <count> times (default 1),
 // to check "no exit, committed version unchanged, next commit works" (tests/t_fs.c 6). Without the variable it costs one getenv
 static int dm_fs_test_fail(const char *pt) {
+    static pthread_mutex_t fail_mu = PTHREAD_MUTEX_INITIALIZER;
     static char spec[256]; static int cnt[8]; const char *e = getenv("DM_TEST_FS_FAILAT"); if (!e || !e[0]) return 0;
+    pthread_mutex_lock(&fail_mu);
     if (strcmp(spec, e)) { strlcpy(spec, e, sizeof spec); memset(cnt, 0, sizeof cnt); }   // a new set of injections starts counting from zero
     size_t L = strlen(pt); int k = 0;
     for (const char *q = spec; *q && k < 8; k++) { const char *end = strchr(q, ','); size_t n = end ? (size_t)(end - q) : strlen(q);
-        if (n >= L && !strncmp(q, pt, L) && (n == L || q[L] == ':')) { int lim = n > L ? atoi(q + L + 1) : 1; if (cnt[k] < lim) { cnt[k]++; errno = ENOSPC; LOG("DM_TEST_FS_FAILAT: %s fails with ENOSPC (#%d)", pt, cnt[k]); return 1; } return 0; }
+        if (n >= L && !strncmp(q, pt, L) && (n == L || q[L] == ':')) { int lim = n > L ? atoi(q + L + 1) : 1; if (cnt[k] < lim) { int cur = ++cnt[k]; pthread_mutex_unlock(&fail_mu); errno = ENOSPC; LOG("DM_TEST_FS_FAILAT: %s fails with ENOSPC (#%d)", pt, cur); return 1; } pthread_mutex_unlock(&fail_mu); return 0; }
         q = end ? end + 1 : q + n; }
+    pthread_mutex_unlock(&fail_mu);
     return 0;
 }
 static int rm_tree(const char *p);
@@ -309,11 +313,12 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
             die("the game files %s (%s:) are missing: neither a folder nor a RomFS image (the rom mount is DM_ROMFS, or $DM_ROOT/romfs when DM_ROMFS is unset)", dir, name);
         if (S_ISREG(ist.st_mode) && !(g_mnt[g_nmnt].img = img_open(dir))) die("the game files %s are not a complete RomFS image", dir);
     }
-    g_nmnt++;
+    int idx = atomic_load_explicit(&g_nmnt, memory_order_relaxed);
+    atomic_store_explicit(&g_nmnt, idx + 1, memory_order_release);
     pthread_mutex_unlock(&g_lock);
     if (txn_err) front_save_failed(txn_err);
     if (!ro && !txn) mkdir(dir, 0755);
-    LOG("fs mount %s: → %s%s%s", name, txn ? g_mnt[g_nmnt - 1].dir : dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", g_mnt[g_nmnt - 1].overlay[0] ? " (overlay first)" : "");
+    LOG("fs mount %s: → %s%s%s", name, txn ? g_mnt[idx].dir : dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", g_mnt[idx].overlay[0] ? " (overlay first)" : "");
     return RES_OK;
 }
 static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 0); }
@@ -1139,7 +1144,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
     // not checked against the SDK); the host commits anyway. A refused commit below reclones the work directory, and a handle opened before it then points into the
     // discarded tree: what is written through it is lost at the next commit. Named so a game that does this shows itself before the host follows Horizon's rule (open)
     int nopen = 0, nwrite = 0; uint16_t token = (uint16_t)(txn + 1);
-    for (int k = 0; k < 65536; k++) if (atomic_load(&g_ftxn[k]) == token) { nopen++; nwrite += (g_fmode[k] & (MODE_WRITE | MODE_APPEND)) != 0; }
+    for (int k = 0; k < 65536; k++) if (atomic_load(&g_ftxn[k]) == token) { nopen++; nwrite += (atomic_load_explicit(&g_fmode[k], memory_order_relaxed) & (MODE_WRITE | MODE_APPEND)) != 0; }
     if (nwrite) { static int red; if (red++ < 8) LOG("[RED] save commit with %d file(s) open for writing in this transaction (%d open in all); Horizon refuses such a commit, the host goes on", nwrite, nopen); }
     if (perr) {                                                         // a write failed in this transaction: refuse the commit, discard the working directory
         char torn[512] = ""; size_t tl = 0; DIR *d0 = opendir(g_mnt[i].dir); struct dirent *e0;   // record files truncated to 0 bytes (the damage that would enter the save if committed as usual)
@@ -1281,7 +1286,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     struct stat st; fstat(fd, &st);
     if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
     if (fd >= (int)sizeof g_fmode) die("fd beyond the table");
-    g_fmode[fd] = (uint8_t)mode; *out = FH_OUT(fd);
+    atomic_store_explicit(&g_fmode[fd], (uint8_t)mode, memory_order_relaxed); *out = FH_OUT(fd);
     { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; uint16_t token = 0; uint64_t gen = 0;
       for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
           int txn = g_mnt[i].txn_root; token = (uint16_t)(txn + 1); gen = atomic_load(&g_mnt[txn].work_gen); break;
@@ -1325,7 +1330,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         got += r;
     }
     *out = got;
-    if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
+    if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire) && g_fslog) { pthread_mutex_lock(&g_fslog_lock);
         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
         if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf, (unsigned long long)fh);
@@ -1397,9 +1402,9 @@ HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)
 HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request(); (void)h; return RES_OK; }
 HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
     if (!h || IMG_H(h) || h >= sizeof g_fmode) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0; an image entry holds no descriptor
-    g_fmode[(int)h] = 0; atomic_store(&g_ftxn[(int)h], 0); atomic_store(&g_fgen[(int)h], 0);
+    atomic_store_explicit(&g_fmode[(int)h], 0, memory_order_relaxed); atomic_store(&g_ftxn[(int)h], 0); atomic_store(&g_fgen[(int)h], 0);
     close((int)h); }
-HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_IN(h); return IMG_H(h) ? MODE_READ : h < sizeof g_fmode ? g_fmode[(int)h] : 0; }
+HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_IN(h); return IMG_H(h) ? MODE_READ : h < sizeof g_fmode ? atomic_load_explicit(&g_fmode[(int)h], memory_order_relaxed) : 0; }
 
 // ---------- Path operations ----------
 HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftruncate", Result, h_fs_CreateFile, const char *path, int64_t sz) { dm_thread_service_request();

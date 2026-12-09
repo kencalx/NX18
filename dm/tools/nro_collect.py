@@ -28,12 +28,15 @@ def zstd_mod():   # compression.zstd from Python 3.14, its backport before (pip 
 def nrr_hashes(romfs, only=None):
     out = {}
     for dp, _, fs in os.walk(romfs):
-        for f in sorted(fs):
+        for f in sorted(fs or ()):
             if not f.endswith('.nrr') or (only and f != only): continue
-            d = open(os.path.join(dp, f), 'rb').read()
-            if d[:4] != b'NRR0': continue
-            off, cnt = struct.unpack_from('<II', d, 0x4c0 if d[5] == 1 else 0x340)   # version 1, the Switch 2's (Mario Tennis Fever), has a header 0x180 bytes longer
-            for i in range(cnt): out.setdefault(d[off + 32 * i:off + 32 * i + 32], f)
+            with open(os.path.join(dp, f), 'rb') as fh: d = fh.read()
+            if len(d) < 6 or d[:4] != b'NRR0': continue
+            hdr_off = 0x4c0 if d[5] == 1 else 0x340   # version 1, the Switch 2's (Mario Tennis Fever), has a header 0x180 bytes longer
+            if len(d) < hdr_off + 8: continue
+            off, cnt = struct.unpack_from('<II', d, hdr_off)
+            if off > len(d): continue
+            for i in range(min(cnt, (len(d) - off) // 32)): out.setdefault(d[off + 32 * i:off + 32 * i + 32], f)
     return out
 
 
@@ -43,11 +46,12 @@ def nro_size(h):   # an NRO header's total size, or 0 when the bytes are not one
     return n if 0x40 < n < 1 << 30 else 0
 
 
-def frame(mm, p, zstd):
-    dec = zstd.ZstdDecompressor(); parts, q = [], p
-    while not dec.eof and q < len(mm) and q - p < (1 << 30):
-        parts.append(dec.decompress(mm[q:q + (8 << 20)])); q += 8 << 20
-    return b''.join(parts)
+def frame(mm, p, zstd, limit=1 << 30):
+    dec = zstd.ZstdDecompressor(); parts, q, total = [], p, 0
+    while not dec.eof and q < len(mm) and q - p < (1 << 30) and total <= limit:
+        chunk = dec.decompress(mm[q:q + (8 << 20)], max_length=max(0, limit - total + 1))
+        parts.append(chunk); total += len(chunk); q += 8 << 20
+    return b''.join(parts) if total <= limit else b''
 
 
 def scan(job):
@@ -55,6 +59,7 @@ def scan(job):
     path, a, b, want = job
     zstd = zstd_mod(); out = []
     with open(path, 'rb') as f:
+        if os.fstat(f.fileno()).st_size == 0: return out
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         p = mm.find(b'NRO0', a, b)
         while p != -1:
@@ -67,9 +72,12 @@ def scan(job):
         while p != -1:
             try:
                 head = zstd.ZstdDecompressor().decompress(mm[p:p + 0x48000], max_length=0x40)
-                if nro_size(head):
-                    body = frame(mm, p, zstd); h = hashlib.sha256(body).digest()
-                    if h in want: out.append((h, path, p, 'zstd', body))
+                sz = nro_size(head)
+                if sz:
+                    body = frame(mm, p, zstd, limit=sz)
+                    if len(body) == sz:
+                        h = hashlib.sha256(body).digest()
+                        if h in want: out.append((h, path, p, 'zstd', body))
             except Exception:
                 pass
             p = mm.find(ZMAGIC, p + 4, b)
@@ -101,15 +109,19 @@ def main():
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'gfx', 'tools'))
     import smash_arc
     for dp, _, fs in os.walk(romfs):
-        for f in sorted(fs):
+        for f in sorted(fs or ()):
             p = os.path.join(dp, f); sz = os.path.getsize(p)
             if f.endswith('.nrr') or sz < 0x40: continue
             with open(p, 'rb') as fh: head = fh.read(0x40)
             if f.lower().endswith('.nrolz'):   # NERD's Hagi: LZ4 block behind its big-endian uncompressed size
                 import lz4.block
                 raw = open(p, 'rb').read()
-                try: body = lz4.block.decompress(raw[4:], uncompressed_size=struct.unpack('>I', raw[:4])[0])
-                except Exception: body = b''
+                usz = struct.unpack('>I', raw[:4])[0]
+                if 0x40 < usz < (1 << 30) and usz <= (len(raw) - 4) * 255:
+                    try: body = lz4.block.decompress(raw[4:], uncompressed_size=usz)
+                    except Exception: body = b''
+                else:
+                    body = b''
                 if nro_size(body[:0x40]) == len(body):
                     h = hashlib.sha256(body).digest()
                     if h in want: found[h] = (os.path.relpath(p, romfs), 'lz4', body)

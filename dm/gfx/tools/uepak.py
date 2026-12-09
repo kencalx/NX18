@@ -44,7 +44,7 @@
 #                                                                       decoded at once); IoStore shader libraries (UE 5.6) decoded at once through the game's Oodle in the host (OodleHost)
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
 import json, os, posixpath, re, struct, sys
-from typing import cast
+from typing import Any, cast
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
 
@@ -139,7 +139,7 @@ class R:
     def __init__(self, b, o=0, what='table'): self.b, self.o, self.what = b, o, what
     def need(self, n):
         if n < 0 or not 0 <= self.o <= len(self.b) - n: raise ValueError(f'{self.what}: {n:#x} bytes at {self.o:#x} do not fit in its {len(self.b):#x}')
-    def take(self, fmt):
+    def take(self, fmt: str) -> Any:
         self.need(struct.calcsize(fmt))
         v = struct.unpack_from(fmt, self.b, self.o); self.o += struct.calcsize(fmt); return v if len(v) > 1 else v[0]
     def raw(self, n): self.need(n); v = self.b[self.o:self.o + n]; self.o += n; return v

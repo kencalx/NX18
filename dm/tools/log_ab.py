@@ -257,7 +257,7 @@ def print_compare(base_path: str, base: dict, head_path: str, head: dict) -> Non
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or '').splitlines()[0] if __doc__ else None)
     ap.add_argument('logs', nargs='+', help='one log file (summary) or two log files (base head A/B diff)')
     ap.add_argument('--min-frame', type=int, help='ignore windows before this frame (skip startup)')
     ap.add_argument('--max-frame', type=int, help='ignore windows after this frame')

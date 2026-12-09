@@ -255,7 +255,7 @@ def scandir(path):
 def walk(top, topdown=True, onerror=None, followlinks=False):
     if not _resolve(top):
         yield from _os.walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks); return
-    stack = [(top, False, None, None)]
+    stack: list[tuple[str, bool, list[str], list[str]]] = [(str(top), False, [], [])]
     while stack:
         path, visited, dirs, files = stack.pop()
         if visited:
@@ -270,7 +270,7 @@ def walk(top, topdown=True, onerror=None, followlinks=False):
             continue
         if topdown: yield str(path), dirs, files
         else: stack.append((path, True, dirs, files))
-        for name in reversed(dirs): stack.append((_os.path.join(path, name), False, None, None))
+        for name in reversed(dirs): stack.append((_os.path.join(path, name), False, [], []))
 
 
 class Path(type(_Path())):

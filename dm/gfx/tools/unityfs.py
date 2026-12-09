@@ -13,6 +13,7 @@
 #   The pre-2019.3 layouts were found by armyja on Cuphead (Unity 2017.4.9f1, serialized format 17), GitHub pull request #2
 # Only depends on lz4 (the same package shader_split uses for NSOs)
 import lzma, struct
+from typing import Any
 
 CLASS_SHADER = 48
 UNITYFS = b'UnityFS\0'
@@ -129,19 +130,19 @@ def common_strings(image):
 
 class Node:
     __slots__ = ('type', 'name', 'size', 'flags', 'kids')
-    def __init__(s, t, n, z, f): s.type, s.name, s.size, s.flags, s.kids = t, n, z, f, []
+    def __init__(self, t, n, z, f): self.type, self.name, self.size, self.flags, self.kids = t, n, z, f, []
 
 class Reader:
-    def __init__(s, d, le): s.d, s.p, s.e = d, 0, '<' if le else '>'
-    def need(s, n):
-        if n < 0 or not 0 <= s.p <= len(s.d) - n: raise ValueError(f'UnityFS: read of {n:#x} bytes at {s.p:#x} exceeds {len(s.d):#x}')
-    def u(s, fmt):
-        sz = struct.calcsize(s.e + fmt)
-        s.need(sz)
-        v = struct.unpack_from(s.e + fmt, s.d, s.p); s.p += sz; return v[0] if len(v) == 1 else v
-    def raw(s, n):
-        s.need(n); v = s.d[s.p:s.p + n]; s.p += n; return v
-    def align(s): s.p = (s.p + 3) & ~3
+    def __init__(self, d, le): self.d, self.p, self.e = d, 0, '<' if le else '>'
+    def need(self, n):
+        if n < 0 or not 0 <= self.p <= len(self.d) - n: raise ValueError(f'UnityFS: read of {n:#x} bytes at {self.p:#x} exceeds {len(self.d):#x}')
+    def u(self, fmt: str) -> Any:
+        sz = struct.calcsize(self.e + fmt)
+        self.need(sz)
+        v = struct.unpack_from(self.e + fmt, self.d, self.p); self.p += sz; return v[0] if len(v) == 1 else v
+    def raw(self, n):
+        self.need(n); v = self.d[self.p:self.p + n]; self.p += n; return v
+    def align(self): self.p = (self.p + 3) & ~3
 
 PRIM = {'SInt8': 'b', 'UInt8': 'B', 'char': 'B', 'bool': '?', 'SInt16': 'h', 'short': 'h', 'UInt16': 'H', 'unsigned short': 'H',
         'SInt32': 'i', 'int': 'i', 'UInt32': 'I', 'unsigned int': 'I', 'Type*': 'i', 'SInt64': 'q', 'long long': 'q', 'UInt64': 'Q',
@@ -518,12 +519,12 @@ def _tables(d, common, want, trees):
             if nn < 0 or sb < 0 or nn * nsz > len(d) - r.p: raise ValueError(f'UnityFS: invalid type tree ({nn} nodes, {sb} string bytes)')
             raw = [r.u('HBBIIiiiQ' if ver >= 19 else 'HBBIIiii') for _ in range(nn)]   # refTypeHash from format 19
             buf = r.raw(sb)
-            def st(o):
+            def st(o, _buf=buf):
                 if o & 0x80000000: return common.get(o & 0x7fffffff, f'?{o & 0x7fffffff}')
-                if not 0 <= o < len(buf): raise ValueError(f'UnityFS: type tree string offset {o:#x} out of bounds')
-                e = buf.find(b'\0', o)
+                if not 0 <= o < len(_buf): raise ValueError(f'UnityFS: type tree string offset {o:#x} out of bounds')
+                e = _buf.find(b'\0', o)
                 if e < 0: raise ValueError(f'UnityFS: unterminated type tree string at {o:#x}')
-                return buf[o:e].decode('utf-8', 'replace')
+                return _buf[o:e].decode('utf-8', 'replace')
             stack = []
             for _v, lv, _tf, to, no, bs, _ix, mf, *_ in raw:
                 if lv > MAX_TREE_DEPTH: raise ValueError(f'UnityFS: type tree depth {lv} exceeds limit')

@@ -19,6 +19,7 @@ from typing import NamedTuple
 
 PAGE = 0x1000
 LZ4_MAX_RATIO = 255   # an LZ4 block produces at most 255 bytes per stored byte (a match length extension byte)
+ZSTD_SMALL_CAP = 16 << 20   # floor on the span allowed for small ZBIC-compressed NSOs (matches fuzzlib.allowed)
 SIZE_MAX = 0x7FFFFFFF   # Horizon reads segment sizes as s32
 NSO_ZSTD, NRO_COMPRESSED = 1 << 7, 1 << 1
 NAMES = ('text', 'ro', 'data')
@@ -28,9 +29,46 @@ class Error(ValueError):
     pass
 
 
+def _zbic_header_check(raw, size):
+    """Validate a ZBIC (zstd-variant) frame header before calling zbic.decompress: magic, window bound, and declared Frame_Content_Size."""
+    if len(raw) < 5 or bytes(raw[:4]) != b'ZBIC':
+        raise Error('ZBIC header is missing or truncated')
+    fhd = raw[4]
+    fcs_flag, single_seg, dict_id_flag = (fhd >> 6) & 3, (fhd >> 5) & 1, fhd & 3
+    pos = 5
+    if not single_seg:
+        if pos >= len(raw): raise Error('ZBIC header is truncated')
+        wd = raw[pos]; pos += 1
+        win_base = 1 << (10 + (wd >> 3))
+        win_size = win_base + (win_base >> 3) * (wd & 7)
+        if win_size > SIZE_MAX: raise Error(f'ZBIC window {win_size:#x} exceeds Horizon limit')
+    pos += (0, 1, 2, 4)[dict_id_flag]
+    if fcs_flag == 0:
+        if not single_seg: return
+        if pos + 1 > len(raw): raise Error('ZBIC header is truncated')
+        fcs = raw[pos]
+    elif fcs_flag == 1:
+        if pos + 2 > len(raw): raise Error('ZBIC header is truncated')
+        fcs = struct.unpack_from('<H', raw, pos)[0] + 256
+    elif fcs_flag == 2:
+        if pos + 4 > len(raw): raise Error('ZBIC header is truncated')
+        fcs = struct.unpack_from('<I', raw, pos)[0]
+    else:
+        if pos + 8 > len(raw): raise Error('ZBIC header is truncated')
+        fcs = struct.unpack_from('<Q', raw, pos)[0]
+    if fcs != size:
+        raise Error(f'ZBIC frame declares {fcs:#x} bytes, not the {size:#x} of the header: the file is damaged')
+
+
 def zstd_segment(raw, size, what):
     """A ZBIC segment (NSO flag bit 7, system 22.0.0 on) decompressed to size: zbic.decompress decodes Nintendo's zstd variant, and its own
     checks catch a damaged stream, so its messages are passed on; a wrong length still gets this loader's own Error, as a short LZ4 stream does"""
+    if size > SIZE_MAX: raise Error(f'{what}: ZBIC claims {size:#x} bytes, more than Horizon loads')
+    if size and not raw: raise Error(f'{what}: ZBIC claims {size:#x} bytes from 0 stored: the file is damaged')
+    try:
+        _zbic_header_check(raw, size)
+    except Error as e:
+        raise Error(f'{what}: {e}') from None
     try:
         import zbic   # pyright: ignore[reportMissingImports]  # an optional package, only a system 22.0.0+ module's ZBIC segments need it
     except ImportError:
@@ -69,6 +107,7 @@ def load(d, name='module'):
             if c and fo < 0x100: raise Error(f'{what} starts at {fo:#x}, inside the NSO header')
             if fo + c > len(d): raise Error(f'{what} is stored at {fo:#x}..{fo + c:#x}, past the end of the file ({len(d):#x} bytes): the file is cut short or damaged')
             if flags >> i & 1 and c > sz: raise Error(f'{what} is stored compressed in {c:#x} bytes, more than its {sz:#x}')
+            if flags >> i & 1 and sz and not c: raise Error(f'{what} claims {sz:#x} bytes from 0 stored: the file is damaged')
             if flags >> i & 1 and not flags & NSO_ZSTD and sz > c * LZ4_MAX_RATIO: raise Error(f'{what} claims {sz:#x} bytes from {c:#x} stored, more than LZ4 can produce')
         if stored[0][1]: raise Error(f'{name}: text segment is at {stored[0][1]:#x}, not at 0')
         for i in (1, 2):
@@ -93,9 +132,16 @@ def load(d, name='module'):
     else:
         raise Error(f'{name}: not an NSO or NRO (magic {bytes(d[:4])!r})')
     end = stored[2][1] + stored[2][2]
-    if not (flags & NSO_ZSTD) and end > len(d) * LZ4_MAX_RATIO: raise Error(f'{name}: the segments span {end:#x} bytes, more than a file of {len(d):#x} bytes can fill (a gap of zeros between them)')
+    has_zstd = bool((flags & NSO_ZSTD) and (flags & 7))
+    max_file_span = len(d) * LZ4_MAX_RATIO
+    if not has_zstd:
+        if end > max_file_span: raise Error(f'{name}: the segments span {end:#x} bytes, more than a file of {len(d):#x} bytes can fill (a gap of zeros between them)')
+    else:
+        total_gap = end - sum(sz for _, _, sz in stored)
+        if total_gap > max_file_span: raise Error(f'{name}: the segments span {end:#x} bytes with {total_gap:#x} bytes of gaps, more than a file of {len(d):#x} bytes can fill (a gap of zeros between them)')
+        if end > max(ZSTD_SMALL_CAP, max_file_span): raise Error(f'{name}: the segments span {end:#x} bytes, more than a ZBIC file of {len(d):#x} bytes can expand to')
     if end > SIZE_MAX: raise Error(f'{name}: the segments span {end:#x} bytes, more than Horizon loads')
-    img = bytearray(end)
+    segs = []
     for i, ((fo, mo, sz), c) in enumerate(zip(stored, csz)):
         raw = d[fo:fo + c]
         if flags >> i & 1:
@@ -110,7 +156,11 @@ def load(d, name='module'):
         if len(raw) != sz: raise Error(f'{name}: {NAMES[i]} segment decompresses to {len(raw):#x} bytes, not the {sz:#x} of the header: the file is damaged')
         if flags >> (3 + i) & 1 and hashlib.sha256(raw).digest() != d[0xa0 + 0x20 * i:0xc0 + 0x20 * i]:
             raise Error(f'{name}: {NAMES[i]} segment does not match its SHA-256 in the header: the file is damaged')
-        img[mo:mo + sz] = raw
+        segs.append(raw)
+    img = bytearray(end)
+    for i, (_, mo, sz) in enumerate(stored):
+        img[mo:mo + sz] = segs[i]
+        segs[i] = b''
     return Module(img, tuple((mo, sz) for _, mo, sz in stored), bss, build_id)
 
 

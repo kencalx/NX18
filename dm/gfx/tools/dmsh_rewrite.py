@@ -11,7 +11,7 @@ import dmsh_abi as abi, dmsh_side
 # spirv-cross writes the translator's FMin / FMax / FClamp as fast::min / max / clamp, whose result for a NaN operand is the GPU's choice; Maxwell's FMNMX returns the other operand
 # and its saturation gives 0, as Metal's precise:: functions (IEEE fmin / fmax) do on every GPU. The M4 Pro's fast ones happen to agree, an A20 Pro's do not: Super Mario Galaxy 2's
 # GX lighting takes max(0, NaN) from light directions left at zero, and the half of Mario its fill light faces came out white on the iPhone (GitHub issue 72; vk_shaders.py PRECISE)
-def precise(msl): return re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl)
+def precise(msl): return re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl) if 'fast::' in msl else msl
 
 BIT0_AND = re.compile(r'^[ \t]*(u?int) (_\d+) = ([^;\n]+) & 1u?;$', re.M)
 BIT0_LOOSER = re.compile(r'\|\||&&|[|^?,]')   # an operator binding looser than &: `a | b & 1` is a | (b & 1), not bit 0
@@ -213,22 +213,25 @@ def _hoist_cbsize(msl):
     out, pos = [], 0
     for fm in _HOIST_FN.finditer(msl):
         if fm.start() < pos: continue
-        i, depth = fm.end(), 1
-        while i < len(msl) and depth:
-            ch = msl[i]
-            if ch == '{': depth += 1
-            elif ch == '}': depth -= 1
-            i += 1
-        if depth: continue
-        body = msl[fm.end():i - 1]
+        try: end = block_end(msl, fm.end() - 2)
+        except ValueError: continue
+        body = msl[fm.end():end]
         counts = collections.Counter(m.group(0) for m in _GSIZE_RE.finditer(body))
-        hoist = {expr: f'dm_sz_{idx}' for idx, (expr, cnt) in enumerate(counts.items()) if cnt >= 2}
+        used = set(re.findall(r'\bdm_sz_\d+\b', body))
+        hoist, next_idx = {}, 0
+        for expr, cnt in counts.items():
+            if cnt < 2: continue
+            while f'dm_sz_{next_idx}' in used:
+                next_idx += 1
+            hoist[expr] = f'dm_sz_{next_idx}'
+            next_idx += 1
         if not hoist: continue
         decls = ''.join(f'    const uint {var} = {expr};\n' for expr, var in hoist.items())
-        new_body = _GSIZE_RE.sub(lambda m: hoist.get(m.group(0), m.group(0)), body)
+        new_body = _GSIZE_RE.sub(lambda m, h=hoist: h.get(m.group(0), m.group(0)), body)
         out.append(msl[pos:fm.end()])
         out.append(decls + new_body)
-        pos = i - 1
+        pos = end
+    if not out: return msl
     out.append(msl[pos:])
     return ''.join(out)
 
@@ -978,6 +981,7 @@ def border_emu(msl):
     """The samples of the argument buffer's textures through its sampler members, T.sample(S, args) → dm_bs(T.sample(S, args), block, bit, T, S_w, args) (see BORDER_HELPERS);
     the source unchanged when it samples through none. Only samples of float textures: an integer texture is not filtered, and its border colour is Maxwell's integer one, which
     the host does not correct (it keeps Metal's nearest)"""
+    if '.sample(' not in msl: return msl
     body = re.search(r'struct spvDescriptorSetBuffer0\s*\{(.*?)\};', msl, re.S)
     if not body: return msl
     # members with attributes after their id too (see reflect): the twins' ids go after every one of them

@@ -193,7 +193,7 @@ typedef struct opus_req { struct opus_req *next; size_t n; int samples; uint8_t 
 typedef struct opus_mgr opus_mgr;
 typedef struct { opus_mgr *m; void *soft; void *work; int ch; opus_req *wait, *wait_tail, *done, *done_tail; int nwait, ndone; } opus_dec;
 struct opus_mgr { pthread_mutex_t lock; void *event; int io_total, io_used, dec_total, ndec, cap; opus_dec **dec; };
-static opus_mgr *opus_mgr_load(const void *gm) { opus_mgr *m = NULL; if (gm) memcpy(&m, gm, sizeof m); return m; }
+static opus_mgr *opus_mgr_load(const void *gm) { uintptr_t raw = 0; if (gm) memcpy(&raw, gm, sizeof raw); return (opus_mgr *)raw; }
 static opus_mgr *opus_mgr_of(const void *gm) { opus_mgr *m = opus_mgr_load(gm); if (!m) die("Opus decoder manager %p was not initialized by the host", gm); return m; }
 static opus_dec *opus_dec_of(const void *gd) { opus_dec *d = gd ? objmap_get(OPUS_MGR_KEY(gd)) : NULL; if (!d) die("Opus decoder %p was not initialized by the host", gd); return d; }
 static void *opus_mgr_dec_soft(const void *gd) { opus_dec *d = gd ? objmap_get(OPUS_MGR_KEY(gd)) : NULL; return d ? d->soft : NULL; }
@@ -213,13 +213,14 @@ HLE_FORCE("_ZN2nn5codec36InitializeHardwareOpusDecoderManagerEPNS0_30HardwareOpu
     m->cap = m->dec_total > 64 ? 64 : m->dec_total;
     if (!(m->dec = calloc((size_t)m->cap, sizeof *m->dec))) { pthread_mutex_destroy(&m->lock); free(m); return 0x3a6f; }
     hle_bind_system_event(event, 1);   // the SDK creates it; the game destroys it after FinalizeHardwareOpusDecoderManager (main+0xad27c4)
-    memcpy(gm, &m, sizeof m);
+    uintptr_t raw = (uintptr_t)m;
+    memcpy(gm, &raw, sizeof raw);
     return 0;
 }
 HLE_FORCE("_ZN2nn5codec34FinalizeHardwareOpusDecoderManagerEPNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", void, h_codec_HwOpusMgrFini, void *gm) {
     if (!gm) return;
     opus_mgr *m = opus_mgr_load(gm); if (!m) return;
-    opus_mgr *zero = NULL; memcpy(gm, &zero, sizeof zero);
+    uintptr_t zero = 0; memcpy(gm, &zero, sizeof zero);
     pthread_mutex_lock(&m->lock);
     for (int i = 0; i < m->ndec; i++) if (m->dec[i]) m->dec[i]->m = NULL;
     opus_dec **dec = m->dec; m->dec = NULL; m->ndec = 0;

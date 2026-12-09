@@ -1167,11 +1167,11 @@ static void t_imu_noise(void) {
     setenv("DM_IMU_NOISE", "0", 1); imu_env_read();
     CHECK(h_hid_ImuSamples(s, 1, h[0]) == 1 && s[0].gyro[0] == 0 && s[0].acc[2] == 9.80665f, "imu noise: DM_IMU_NOISE=0 leaves it out");
     setenv("DM_IMU_NOISE", "0.5", 1); imu_env_reread();
-    CHECK(g_imu_noise_dps == 0.05 && g_imu_noise_g == IMU_NOISE_G / 2, "imu noise: a single number scales the defaults");
+    CHECK(g_imu_cfg.noise_dps == 0.05 && g_imu_cfg.noise_g == IMU_NOISE_G / 2, "imu noise: a single number scales the defaults");
     setenv("DM_IMU_NOISE", "lots", 1); imu_env_reread();
-    CHECK(g_imu_noise_dps == IMU_NOISE_DPS && g_imu_noise_g == IMU_NOISE_G, "imu noise: a value that is no number keeps the defaults (and logs)");
+    CHECK(g_imu_cfg.noise_dps == IMU_NOISE_DPS && g_imu_cfg.noise_g == IMU_NOISE_G, "imu noise: a value that is no number keeps the defaults (and logs)");
     setenv("DM_IMU_NOISE", "1,-2", 1); imu_env_reread();
-    CHECK(g_imu_noise_dps == IMU_NOISE_DPS && g_imu_noise_g == IMU_NOISE_G, "imu noise: a negative spread keeps the defaults");
+    CHECK(g_imu_cfg.noise_dps == IMU_NOISE_DPS && g_imu_cfg.noise_g == IMU_NOISE_G, "imu noise: a negative spread keeps the defaults");
     setenv("DM_IMU_NOISE", "1,0", 1); imu_env_reread();
     CHECK(h_hid_ImuSamples(s, 1, h[0]) == 1 && s[0].gyro[0] != 0 && s[0].acc[2] == 9.80665f, "imu noise: DM_IMU_NOISE=<deg/s>,<mG> sets each spread (gyro only here), read again on DM_CTL's env");
     setenv("DM_IMU_NOISE", "0,0.2", 1); imu_env_reread();

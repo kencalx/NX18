@@ -534,7 +534,7 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
             const uint8_t *b = c + sink_body();
             uint32_t nin; uintptr_t up_u; int16_t in[6];
             memcpy(&nin, b + (g_sink4 ? 0x120 : 0x130), sizeof nin);
-            if (g_sink4 && !g_sink5) { for (uint32_t j = 0; j < 6; j++) in[j] = (int8_t)b[0x124 + j]; }
+            if (g_sink4 && !g_sink5) { for (uint32_t j = 0; j < 6; j++) { uint8_t u = b[0x124 + j]; in[j] = (int16_t)(u >= 0x80u ? (int)u - 256 : (int)u); } }
             else memcpy(in, b + (g_sink4 ? 0x124 : 0x134), sizeof in);
             memcpy(&up_u, b + (g_sink4 ? 0x118 : 0x128), sizeof up_u);
             const int32_t *up = (const int32_t *)up_u;

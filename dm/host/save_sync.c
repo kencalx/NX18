@@ -39,7 +39,7 @@
 #define FETCH_MS 10000   // the longest the game waits for the cloud's copy (a download); then it plays on with this device's save, which is not sent until the two have been compared
 #define KEEP_BACKUPS 10  // backups kept of each side (local, cloud); older ones are removed when a new one is made
 enum { HDR = 8 + 4 + 4 + SS_HASH + 8 + 24 + 64, ENT = 24, CHUNK = 1 << 16 };   // header bytes, entry header bytes, the copy buffer
-static const char MAGIC[8] __attribute__((nonstring)) = "DMSYNC1\n", END[8] __attribute__((nonstring)) = "DMSYNCE\n";
+static const uint8_t MAGIC[8] = {'D', 'M', 'S', 'Y', 'N', 'C', '1', '\n'}, END[8] = {'D', 'M', 'S', 'Y', 'N', 'C', 'E', '\n'};
 static const char *const FOLDERS[2] = {"save", "save_device"};   // their names in a packed save; on disk DM_SAVE and DM_SAVE_device (hle_fs.c h_fs_MountDeviceSave)
 
 // ---------- files ----------
@@ -377,6 +377,7 @@ int ss_read(const char *bundle, const char *into, ss_meta *m) {
         }
         for (uint64_t left = size; left; ) {
             size_t k = left < CHUNK ? (size_t)left : CHUNK;
+            errno = 0;
             if (fread(buf, 1, k, f) != k) {
                 if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
                 goto done;

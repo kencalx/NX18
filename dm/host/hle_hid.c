@@ -430,7 +430,18 @@ static int32_t pick(int32_t a, int32_t b) {
 // or not) and signalled (the style before and after, bound or not), each style query's answer when it changes, and each npad's state read when its connected attributes change
 // (the first read too), with the buttons held then. At most HT_MAX lines, so a long run stays readable
 enum { HT_MAX = 400 };
-static int ht_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_HID_TRACE"); v = e && *e == '1'; if (v) LOG("hid trace on (DM_HID_TRACE=1): the controller's start as the game sees it, at most %d lines", HT_MAX); } return v; }
+static int ht_on(void) {
+    static _Atomic int v = -1;
+    int cur = atomic_load_explicit(&v, memory_order_relaxed);
+    if (cur >= 0) return cur;
+    const char *e = getenv("DM_HID_TRACE");
+    int want = e && *e == '1', exp = -1;
+    if (atomic_compare_exchange_strong(&v, &exp, want)) {
+        if (want) LOG("hid trace on (DM_HID_TRACE=1): the controller's start as the game sees it, at most %d lines", HT_MAX);
+        return want;
+    }
+    return exp;
+}
 static _Atomic int g_ht_n;
 static pthread_mutex_t g_ht_mu = PTHREAD_MUTEX_INITIALIZER;
 static double ht_t(void) {
@@ -637,7 +648,7 @@ static void *rec_main(void *arg) { (void)arg; for (;;) { usleep(REC_FLUSH_MS * 1
 static int rec_open(const char *path) {   // a new recording (the file starts empty: one file, one run's timeline)
     if (!(g_rec_file = fopen(path, "w"))) { LOG("[RED] DM_REC: cannot write %s", path); return 0; }
     atomic_store(&dm_touch_observer, rec_touch);
-    atomic_store(&g_rec_on, 1);
+    atomic_store_explicit(&g_rec_on, 1, memory_order_release);
     return 1;
 }
 static void rec_start(void) {
@@ -721,7 +732,7 @@ static void fill_(NpadState *s, uint32_t id, uint32_t style) {
         uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i));
     }
     if (!pl) {   // the physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path
-        if (atomic_load_explicit(&g_rec_on, memory_order_relaxed)) rec_read((b & 0xffffull) | ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE), a);
+        if (atomic_load_explicit(&g_rec_on, memory_order_acquire)) rec_read((b & 0xffffull) | ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE), a);
         b |= atomic_load(&g_sc_btn) | atomic_exchange(&g_sc_latch, 0);
         uint64_t c = atomic_load(&g_sc_axes); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
     }
@@ -815,8 +826,8 @@ HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", "dual Joy-Co
 HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", "left Joy-Con states (not connected on the host)", int, h_hid_StatesJoyLeft, NpadState *s, int n, const uint32_t *id) { return id ? states(s, n, *id, STYLE_JOYLEFT) : 0; }
 HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", "right Joy-Con states (not connected on the host)", int, h_hid_StatesJoyRight, NpadState *s, int n, const uint32_t *id) { return id ? states(s, n, *id, STYLE_JOYRIGHT) : 0; }
 HLE_FORCE("_ZN2nn3hid14DisconnectNpadERKj", "disconnect a controller; ignored by the host", void, h_hid_Disconnect, const uint32_t *id) { (void)id; }
-static uint32_t g_hold_type;
-HLE_FORCE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", "Joy-Con hold orientation; the host only records it", void, h_hid_HoldType, int t) { g_hold_type = (uint32_t)t; }
+static _Atomic uint32_t g_hold_type;
+HLE_FORCE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", "Joy-Con hold orientation; the host only records it", void, h_hid_HoldType, int t) { atomic_store_explicit(&g_hold_type, (uint32_t)t, memory_order_relaxed); }
 // The game's choice of how the Joy-Cons of a pad are used (npad_resolve): single, left or right staying on the npad, or dual. NpadJoyDeviceType: Left 0, Right 1; NpadJoyAssignmentMode: Dual 0, Single 1
 static int joy_assign(uint32_t id, int single, int keep) {
     if (id >= DM_PLAYERS) return 0;
@@ -902,7 +913,11 @@ static Result ctrl_support(int32_t *info, const int8_t *arg) {
         if (reported(p)) { atomic_fetch_or(&g_benched, 1u << p); count = dm_players_reported(); }
     // The lowest players stay: one left out before takes the place of a higher player that connected since
     for (int q = 1; arg && q < DM_PLAYERS; q++) if (atomic_load(&g_benched) >> q & 1)
-        for (int p = DM_PLAYERS - 1; p > q; p--) if (reported(p)) { atomic_store(&g_benched, (atomic_load(&g_benched) | 1u << p) & ~(1u << q)); break; }
+        for (int p = DM_PLAYERS - 1; p > q; p--) if (reported(p)) {
+            uint32_t cur = atomic_load(&g_benched);
+            while (!atomic_compare_exchange_weak(&g_benched, &cur, (cur | (1u << p)) & ~(1u << q))) {}
+            break;
+        }
     if (arg) {
         atomic_store(&g_bench_one, arg[1] == 1);
         if (atomic_load(&g_benched) != bench_was) { styles_sync(); note_merged(); }   // their npads connect or disconnect: the style events tell the game
@@ -1024,19 +1039,20 @@ static void pad_map_log(pad_map m, const char *why) {
         m.flags & PAD_MAP_INV_RY ? " ry" : "", m.flags & (PAD_MAP_INV_LX | PAD_MAP_INV_LY | PAD_MAP_INV_RX | PAD_MAP_INV_RY) ? "" : " none", m.dead / 10.0,
         m.flags & PAD_MAP_MOTION_OFF ? "off" : "on", m.motion);
 }
+static pthread_once_t g_pad_map_once = PTHREAD_ONCE_INIT;
+static void pad_map_init_once(void) {
+    const char *bad = NULL;
+    pad_map m = pad_map_parse(getenv("DM_PAD_LAYOUT"), getenv("DM_STICK_SWAP"), getenv("DM_STICK_INVERT"), getenv("DM_STICK_DEAD"), getenv("DM_MOTION"), getenv("DM_MOTION_SCALE"), &bad);
+    atomic_store_explicit(&g_pad_map_motion_off0, (m.flags & PAD_MAP_MOTION_OFF) != 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pad_map, pad_map_pack(m), memory_order_release);
+    if (bad) LOG("[RED] [hid] %s='%s' cannot be read: that part of the controller map keeps its default", bad, getenv(bad));
+    if (m.flags || bad) pad_map_log(m, "at start");
+}
 pad_map dm_pad_map(void) {
     uint64_t v = atomic_load_explicit(&g_pad_map, memory_order_acquire);
     if (__builtin_expect(v != PAD_MAP_UNREAD, 1)) return pad_map_unpack(v);
-    const char *bad = NULL;
-    pad_map m = pad_map_parse(getenv("DM_PAD_LAYOUT"), getenv("DM_STICK_SWAP"), getenv("DM_STICK_INVERT"), getenv("DM_STICK_DEAD"), getenv("DM_MOTION"), getenv("DM_MOTION_SCALE"), &bad);
-    uint64_t want = PAD_MAP_UNREAD;
-    if (atomic_compare_exchange_strong(&g_pad_map, &want, pad_map_pack(m))) {   // the first reader logs; another thread that raced it takes the same values
-        atomic_store(&g_pad_map_motion_off0, (m.flags & PAD_MAP_MOTION_OFF) != 0);
-        if (bad) LOG("[RED] [hid] %s='%s' cannot be read: that part of the controller map keeps its default", bad, getenv(bad));
-        if (m.flags || bad) pad_map_log(m, "at start");
-        return m;
-    }
-    return pad_map_unpack(want);
+    pthread_once(&g_pad_map_once, pad_map_init_once);
+    return pad_map_unpack(atomic_load_explicit(&g_pad_map, memory_order_acquire));
 }
 void dm_pad_map_set(pad_map m) {
     (void)dm_pad_map();   // the start's values are read first, so the motion state at start stays the environment's
@@ -1488,7 +1504,15 @@ static int jcms_target(uint32_t h, int *side) {
     *side = (int)type; return r.pad;
 }
 // DM_JCMS_LOG=1: the game's mouse sensor and pointer calls, at most once a second each kind
-static int jcms_log_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_JCMS_LOG"); on = e && atoi(e); } return on; }
+static int jcms_log_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_JCMS_LOG");
+    v = e && atoi(e);
+    atomic_store_explicit(&on, v, memory_order_relaxed);
+    return v;
+}
 static int jcms_log_due(int kind) {
     static _Atomic uint64_t last[8];
     if (!jcms_log_on() || kind < 0 || kind > 7) return 0;
@@ -1585,12 +1609,12 @@ typedef struct { int64_t sampling, delta_ns; float acc[3], gyro[3]; } NpadImuSam
 _Static_assert(sizeof(NpadImuSample) == 0x28, "NpadImuSample");
 enum { IMU_RING = 16 };
 #define STANDARD_GRAVITY 9.80665
-static float g_imu_acc_sign = 1, g_imu_gyro_sign = 1;
 #define IMU_NOISE_DPS 0.1      // the default noise (see imu_sample)
 #define IMU_NOISE_G 0.00005
 #define IMU_DITHER_SCALE 0.1     // held live ticks: a tenth of the host noise (0.01 deg/s, 0.005 mG), under a real controller's floor; DM_IMU_NOISE scales or removes it too
-static motion_map g_imu_axes = {{0, 1, 2}, {1, 1, 1}, 1, 1};   // DM_IMU_AXES (imu_sample)
-static double g_imu_noise_g = -1, g_imu_noise_dps = -1;   // DM_IMU_NOISE (imu_sample): the spreads in use; set by imu_env_read
+typedef struct { float acc_sign, gyro_sign; double noise_g, noise_dps; motion_map axes; } imu_env_cfg;
+static pthread_mutex_t g_imu_env_mu = PTHREAD_MUTEX_INITIALIZER;
+static imu_env_cfg g_imu_cfg = {.acc_sign = 1, .gyro_sign = 1, .noise_g = -1, .noise_dps = -1, .axes = {{0, 1, 2}, {1, 1, 1}, 1, 1}};
 static pthread_once_t g_imu_once = PTHREAD_ONCE_INIT;
 static int64_t live_delay_env(const char *name, int64_t dflt) {   // a delay switch: -1 auto, else ns; dflt when unset or not valid (with a log line)
     const char *e = getenv(name); double f; char tail;
@@ -1602,8 +1626,9 @@ static int64_t live_delay_env(const char *name, int64_t dflt) {   // a delay swi
 }
 static void imu_env_read(void) {
     const char *e;
-    g_imu_acc_sign = (e = getenv("DM_IMU_ACC_SIGN")) && atof(e) < 0 ? -1 : 1;
-    g_imu_gyro_sign = (e = getenv("DM_IMU_GYRO_SIGN")) && atof(e) < 0 ? -1 : 1;
+    imu_env_cfg c;
+    c.acc_sign = (e = getenv("DM_IMU_ACC_SIGN")) && atof(e) < 0 ? -1 : 1;
+    c.gyro_sign = (e = getenv("DM_IMU_GYRO_SIGN")) && atof(e) < 0 ? -1 : 1;
     // DM_IMU_NOISE: "<deg/s>,<mG>" sets both spreads (for tuning); a single number scales the defaults (0 none, 1 the defaults); anything else keeps the defaults, with a log line
     double nd = IMU_NOISE_DPS, ng = IMU_NOISE_G * 1000, f; char tail;
     if ((e = getenv("DM_IMU_NOISE")) && *e) {
@@ -1612,10 +1637,13 @@ static void imu_env_read(void) {
         else if (!strchr(e, ',') && sscanf(e, "%lf%c", &f, &tail) == 1 && f >= 0 && f < 1000) { nd *= f; ng *= f; }
         else LOG("[RED] DM_IMU_NOISE=%s is neither <deg/s>,<mG> nor a scale (0 to 1000): the default noise (%g deg/s, %g mG)", e, nd, ng);
     }
-    g_imu_noise_dps = nd; g_imu_noise_g = ng / 1000;
+    c.noise_dps = nd; c.noise_g = ng / 1000;
     // DM_IMU_AXES=<map> ("x,-z,y"): a signed permutation of the axes of every IMU sample the game gets, acceleration and rotation alike (rotation times its determinant, so
     // a mirror stays a proper rotation), for trying another frame with a real controller without a rebuild; default x,y,z
-    if (!motion_map_parse(&g_imu_axes, getenv("DM_IMU_AXES"))) LOG("[RED] DM_IMU_AXES=%s is not like \"x,-z,y\": x,y,z", getenv("DM_IMU_AXES"));
+    if (!motion_map_parse(&c.axes, getenv("DM_IMU_AXES"))) LOG("[RED] DM_IMU_AXES=%s is not like \"x,-z,y\": x,y,z", getenv("DM_IMU_AXES"));
+    pthread_mutex_lock(&g_imu_env_mu);
+    g_imu_cfg = c;
+    pthread_mutex_unlock(&g_imu_env_mu);
     // DM_IMU_DELAY (GetNpadImuSamples, default auto) and DM_SIX_DELAY (GetSixAxisSensorStates, default 0): a live stream's playout delay (six_source); "auto" the stream's
     // own (motion_lag), 0 none (ticks past the newest sample hold it), <ms> fixed
     atomic_store(&g_live_delay_cfg[1], live_delay_env("DM_IMU_DELAY", -1));
@@ -1644,8 +1672,8 @@ static double imu_gauss(int64_t tick, uint32_t device, int channel) {   // a sta
     double u1 = ((h >> 11) + 1) * (1.0 / 9007199254740993.0), u2 = (imu_mix(h) >> 11) * (1.0 / 9007199254740992.0);
     return sqrt(-2 * log(u1)) * cos(2 * M_PI * u2);
 }
-void imu_env_reread(void) { pthread_once(&g_imu_once, imu_env_read); imu_env_read(); }   // DM_CTL "env DM_IMU_…" (a race with a sample being made only mixes two settings for one tick)
-static int imu_sample(NpadImuSample *o, int64_t tick, const live_hist *src, int shakes, uint32_t device) {   // returns whether the tick held a live sample
+void imu_env_reread(void) { pthread_once(&g_imu_once, imu_env_read); imu_env_read(); }   // DM_CTL "env DM_IMU_…": published atomically under g_imu_env_mu
+static int imu_sample(NpadImuSample *o, int64_t tick, const live_hist *src, int shakes, uint32_t device, const imu_env_cfg *cfg) {   // returns whether the tick held a live sample
     SixAxisState s; int held = six_at(&s, tick, src, shakes);
     o->sampling = tick + 1; o->delta_ns = SIX_PERIOD_NS;
     for (int i = 0; i < 3; i++) {
@@ -1653,12 +1681,12 @@ static int imu_sample(NpadImuSample *o, int64_t tick, const live_hist *src, int 
         // deg/s) and keep it untouched where they are interpolated; a tick that holds a sample (past the newest: a stalled report, or DM_IMU_DELAY=0, when a 33 Hz Joy-Con 2
         // holds about six ticks; a single-sample history) or lies between two that read alike would repeat the same values, which the fusion is not made for: it gets a dither
         double fg = !src->n ? 1 : held ? IMU_DITHER_SCALE : 0;
-        double na = fg > 0 && g_imu_noise_g > 0 ? fg * g_imu_noise_g * imu_gauss(tick, device, i) : 0, ng = fg > 0 && g_imu_noise_dps > 0 ? fg * g_imu_noise_dps / 360 * imu_gauss(tick, device, 3 + i) : 0;
-        o->acc[i] = (float)(g_imu_acc_sign * (s.acc[i] + na) * STANDARD_GRAVITY);
-        o->gyro[i] = (float)(g_imu_gyro_sign * (s.gyro[i] + ng) * 2 * M_PI);
+        double na = fg > 0 && cfg->noise_g > 0 ? fg * cfg->noise_g * imu_gauss(tick, device, i) : 0, ng = fg > 0 && cfg->noise_dps > 0 ? fg * cfg->noise_dps / 360 * imu_gauss(tick, device, 3 + i) : 0;
+        o->acc[i] = (float)(cfg->acc_sign * (s.acc[i] + na) * STANDARD_GRAVITY);
+        o->gyro[i] = (float)(cfg->gyro_sign * (s.gyro[i] + ng) * 2 * M_PI);
     }
     float a[3] = {o->acc[0], o->acc[1], o->acc[2]}, g[3] = {o->gyro[0], o->gyro[1], o->gyro[2]};
-    motion_map_apply(&g_imu_axes, a, o->acc, 1); motion_map_apply(&g_imu_axes, g, o->gyro, g_imu_axes.det);
+    motion_map_apply(&cfg->axes, a, o->acc, 1); motion_map_apply(&cfg->axes, g, o->gyro, cfg->axes.det);
     return src->n && held;
 }
 // The IMU handle is the SDK's own SixAxisSensorHandle (GetNpadImuHandles → utility::GetSixAxisSensorHandle), in the numbering six_style_bit reads
@@ -1674,8 +1702,11 @@ HLE_FORCE("_ZN2nn3hid17GetNpadImuSamplesEPNS0_13NpadImuSampleEiNS0_13NpadImuHand
     if (now < IMU_RING && k > now + 1) k = now + 1;   // no tick before the guest clock's start
     if (k <= 0) return 0;
     int shakes; unsigned live = six_source(imu_handle, (uint64_t)(now - k + 1) * SIX_PERIOD_NS, &src, &shakes, &g_hwm_imu);
+    pthread_mutex_lock(&g_imu_env_mu);
+    imu_env_cfg cfg = g_imu_cfg;
+    pthread_mutex_unlock(&g_imu_env_mu);
     NpadImuSample *o = out;
-    int held = 0; for (int64_t i = 0; i < k; i++) held += imu_sample(&o[i], now - k + 1 + i, &src, shakes, imu_handle >> 8 & 0xffff);
+    int held = 0; for (int64_t i = 0; i < k; i++) held += imu_sample(&o[i], now - k + 1 + i, &src, shakes, imu_handle >> 8 & 0xffff, &cfg);
     static _Atomic uint64_t out_count;
     if (k > 0 && imu_log_due(&out_count))
         LOG("imu out h=%#x k=%lld s=%lld..%lld acc %+.4f %+.4f %+.4f m/s2 gyro %+.4f %+.4f %+.4f rad/s %s (%d held, delay %.1f ms)", imu_handle, (long long)k, (long long)o[0].sampling, (long long)o[k - 1].sampling,
@@ -1936,13 +1967,13 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", "dual Joy-Con 
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", "left Joy-Con current state (not connected on the host)", void, h_hid_StateJoyLeft, NpadState *s, const uint32_t *id) { if (s && id) fill(s, *id, STYLE_JOYLEFT); }
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", "right Joy-Con current state (not connected on the host)", void, h_hid_StateJoyRight, NpadState *s, const uint32_t *id) { if (s && id) fill(s, *id, STYLE_JOYRIGHT); }
 
-static uint32_t g_comm_mode, g_hh_mode;
-HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { return (int)g_hold_type; }
+static _Atomic uint32_t g_comm_mode, g_hh_mode;
+HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { return (int)atomic_load_explicit(&g_hold_type, memory_order_relaxed); }
 HLE_FORCE("_ZN2nn3hid24GetSupportedNpadStyleSetEv", "supported controller styles: all", uint32_t, h_hid_GetStyles, void) { return atomic_load(&g_styles_supported); }
-HLE_FORCE("_ZN2nn3hid24GetNpadCommunicationModeEv", "wireless communication mode: returns the value that was set", int, h_hid_GetComm, void) { return (int)g_comm_mode; }
-HLE_FORCE("_ZN2nn3hid24SetNpadCommunicationModeENS0_21NpadCommunicationModeE", "wireless communication mode; the host only records it", void, h_hid_SetComm, int m) { g_comm_mode = (uint32_t)m; }
-HLE_FORCE("_ZN2nn3hid29GetNpadHandheldActivationModeEv", "handheld activation mode: returns the value that was set", int, h_hid_GetHh, void) { return (int)g_hh_mode; }
-HLE_FORCE("_ZN2nn3hid29SetNpadHandheldActivationModeENS0_26NpadHandheldActivationModeE", "handheld activation mode; the host only records it", void, h_hid_SetHh, int m) { g_hh_mode = (uint32_t)m; }
+HLE_FORCE("_ZN2nn3hid24GetNpadCommunicationModeEv", "wireless communication mode: returns the value that was set", int, h_hid_GetComm, void) { return (int)atomic_load_explicit(&g_comm_mode, memory_order_relaxed); }
+HLE_FORCE("_ZN2nn3hid24SetNpadCommunicationModeENS0_21NpadCommunicationModeE", "wireless communication mode; the host only records it", void, h_hid_SetComm, int m) { atomic_store_explicit(&g_comm_mode, (uint32_t)m, memory_order_relaxed); }
+HLE_FORCE("_ZN2nn3hid29GetNpadHandheldActivationModeEv", "handheld activation mode: returns the value that was set", int, h_hid_GetHh, void) { return (int)atomic_load_explicit(&g_hh_mode, memory_order_relaxed); }
+HLE_FORCE("_ZN2nn3hid29SetNpadHandheldActivationModeENS0_26NpadHandheldActivationModeE", "handheld activation mode; the host only records it", void, h_hid_SetHh, int m) { atomic_store_explicit(&g_hh_mode, (uint32_t)m, memory_order_relaxed); }
 HLE_FORCE("_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj", "Joy-Con dual assignment: the Joy-Cons of the npad are one controller", void, h_hid_JoyDual, const uint32_t *id) { if (id) joy_assign(*id, 0, 0); }
 HLE_FORCE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKjNS0_17NpadJoyDeviceTypeE", "Joy-Con single assignment (left or right given): that Joy-Con stays on the npad", void, h_hid_JoySingleT, const uint32_t *id, int t) { if (id) joy_assign(*id, 1, t == 1 ? 2 : 1); }
 HLE_FORCE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleEPjRKjNS0_17NpadJoyDeviceTypeE", "Joy-Con single assignment (returning the other half's npad)", int, h_hid_JoySingleOut, uint32_t *out, const uint32_t *id, int t) {

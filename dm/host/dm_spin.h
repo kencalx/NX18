@@ -13,31 +13,76 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#endif
 
 static int dm_spin_v = -1;   // per translation unit: -1 not read yet, 0 yield spins, 1 WFET
+#if defined(__aarch64__)
+static int dm_spin_ecv_v = -1;   // per translation unit: -1 not read yet, 0 M1/A14 (isb + cntvct_el0), 1 M2+/A15+ (FEAT_ECV cntvctss_el0)
+#endif
 static inline int dm_spin_wfet(void) {
     int v = __atomic_load_n(&dm_spin_v, __ATOMIC_RELAXED);
     if (__builtin_expect(v >= 0, 1)) return v;
     const char *e = getenv("DM_HOST_SPIN");
     int on = !(e && (!strcmp(e, "0") || !strcmp(e, "yield") || !strcmp(e, "off")));
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__APPLE__)
     int f = 0; size_t n = sizeof f;
     if (on && (sysctlbyname("hw.optional.arm.FEAT_WFxT", &f, &n, NULL, 0) || !f)) on = 0;
 #else
     on = 0;
 #endif
     __atomic_store_n(&dm_spin_v, on, __ATOMIC_RELAXED);
+#if defined(__aarch64__)
+    if (on) __atomic_store_n(&dm_spin_ecv_v, 1, __ATOMIC_RELAXED);   // FEAT_WFxT (M4/A18+) strictly implies FEAT_ECV
+#endif
     return on;
 }
+// Exact overflow-free conversion from nanoseconds to counter ticks at `freq` Hz (1 GHz on M4+ under macOS 27, 24 MHz on older parts).
+// 64-bit `(ns * f) / 1000000000ull` wrapped uint64_t at ns >= 768,614,336,405 (~768.6 s) on 24 MHz; 128-bit arithmetic is overflow-free for all uint64_t ns (freq <= 1 GHz).
+static inline uint64_t dm_cnt_ticks_for_freq(uint64_t ns, uint64_t freq) {
+    if (freq == 1000000000ull) return ns;
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((unsigned __int128)ns * (unsigned __int128)freq) / 1000000000ull);
+#else
+    return (ns / 1000000000ull) * freq + ((ns % 1000000000ull) * freq) / 1000000000ull;
+#endif
+}
 #if defined(__aarch64__)
-static inline uint64_t dm_cntvct(void) { uint64_t v; __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(v) : : "memory"); return v; }
+static inline int dm_spin_ecv(void) {
+    int v = __atomic_load_n(&dm_spin_ecv_v, __ATOMIC_RELAXED);
+    if (__builtin_expect(v >= 0, 1)) return v;
+    int on = 0;
+#if defined(__APPLE__)
+    int f = 0; size_t n = sizeof f;
+    if (!sysctlbyname("hw.optional.arm.FEAT_ECV", &f, &n, NULL, 0) && f) on = 1;
+#endif
+    __atomic_store_n(&dm_spin_ecv_v, on, __ATOMIC_RELAXED);
+    return on;
+}
+// Self-synchronizing virtual counter (FEAT_ECV CNTVCTSS_EL0 = S3_3_C14_C0_6, encoding 0xd53be0c0; M2/A15+, implied by FEAT_WFxT on M4/A18+).
+// Non-speculative with zero ISB pipeline flush, and assembles cleanly on -mcpu=apple-m1 baseline builds with no .arch overrides.
+static inline uint64_t dm_cntvctss(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, S3_3_C14_C0_6" : "=r"(v) : : "memory");
+    return v;
+}
+static inline uint64_t dm_cntvct(void) {
+    if (__builtin_expect(dm_spin_ecv(), 1)) return dm_cntvctss();
+    uint64_t v;
+    // M1/A14 fallback when FEAT_ECV (CNTVCTSS_EL0) is absent.
+    __asm__ volatile(
+        "isb\n\t"
+        "mrs %0, cntvct_el0"
+        : "=r"(v) : : "memory");
+    return v;
+}
 // CNTVCT ticks for ns nanoseconds (1 GHz on the M4 Max under macOS 27, 24 MHz on older parts)
 static inline uint64_t dm_cnt_ticks(uint64_t ns) {
     static uint64_t frq;
     uint64_t f = __atomic_load_n(&frq, __ATOMIC_RELAXED);
     if (!f) { __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 24000000; __atomic_store_n(&frq, f, __ATOMIC_RELAXED); }
-    return f == 1000000000ull ? ns : (ns * f) / 1000000000ull;
+    return dm_cnt_ticks_for_freq(ns, f);
 }
 static inline void dm_wfet(uint64_t deadline) { register uint64_t x0 __asm__("x0") = deadline; __asm__ volatile(".inst 0xd5031000" : : "r"(x0) : "memory"); }   // wfet x0
 // One WFE-armed look at *p: returns its value now; when that is still old, first waits for a write to its line, an event or the deadline (CNTVCT ticks). Callers loop and check
@@ -62,11 +107,11 @@ static inline int dm_spin_ge64(_Atomic uint64_t *p, uint64_t want, uint64_t ns, 
     if (dm_spin_wfet()) {
         uint64_t ticks = dm_cnt_ticks(ns);
         if (!ticks) return 0;
-        uint64_t dl = dm_cntvct() + ticks;
+        uint64_t dl = dm_cntvctss() + ticks;
         for (;;) {
             v = dm_wfe_once64(p, v, dl);
             if (v >= want) return 1;
-            if (dm_cntvct() >= dl) return 0;
+            if (dm_cntvctss() >= dl) return 0;
         }
     }
 #endif
@@ -87,10 +132,10 @@ static inline uint64_t dm_spin_ne64(_Atomic uint64_t *p, uint64_t old, uint64_t 
     if (dm_spin_wfet()) {
         uint64_t ticks = dm_cnt_ticks(ns);
         if (!ticks) return v;
-        uint64_t dl = dm_cntvct() + ticks;
+        uint64_t dl = dm_cntvctss() + ticks;
         for (;;) {
             v = dm_wfe_once64(p, v, dl);
-            if (v != old || dm_cntvct() >= dl) return v;
+            if (v != old || dm_cntvctss() >= dl) return v;
         }
     }
 #endif

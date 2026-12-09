@@ -1321,6 +1321,7 @@ static void map_image(module_t *m, const char *dir) {
         if (pre > m->patch_len && mprotect(a + m->patch_len, pre - m->patch_len, PROT_NONE)) die("%s mprotect gap", m->name);
         return;
     }
+    if (!sz) die("%s empty image", m->name);
     if (sz > UINT64_MAX - 0x3FFF) die("%s image size overflow", m->name);
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
     uint8_t *slot = jit_slot(m, m->size, 0);

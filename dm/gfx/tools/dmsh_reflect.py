@@ -160,7 +160,7 @@ def _eval_vid_positions(body, last):
             if isinstance(node.op, ast.LShift): return _u32(ai << (bi & 31))
             if isinstance(node.op, ast.RShift): return ai >> (bi & 31)
             raise ValueError('iop')
-        if isinstance(node, ast.Call):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fn = node.func.id
             args = [ev(a, env, depth + 1) for a in node.args]
             if fn == 'fma' and len(args) == 3: return _f32(float(args[0]) * float(args[1]) + float(args[2]))
@@ -290,8 +290,8 @@ def raster_facts(stage, src):
             extra_pos.update(pos_z='attr', pos_scale=[rx[2], ry[2], rz[2]], pos_bias=[rx[3], ry[3], rz[3]])
     elif rz[0] == 'const':
         extra_pos.update(pos_z='const', pos_scale=[rx[2], ry[2], 0.0], pos_bias=[rx[3], ry[3], rz[3]])
-    elif rz[0] == 'ubo':
-        extra_pos.update(pos_z='ubo', pos_scale=[rx[2], ry[2], 1.0], pos_bias=[rx[3], ry[3], 0.0], pos_z_ubo=list(rz[1]))
+    elif rz[0] == 'ubo' and isinstance((ubo := rz[1]), tuple):
+        extra_pos.update(pos_z='ubo', pos_scale=[rx[2], ry[2], 1.0], pos_bias=[rx[3], ry[3], 0.0], pos_z_ubo=list(ubo))
     else:
         return {'pos_attr': -1, **scr}
     # uv pass-through (used for the "this-pixel addressing" proof in merge B step 2): the .x / .y of interpolated output locn K are taken unchanged from the .x / .y of vertex attribute A → uv_from_attr[K] = A
@@ -695,7 +695,7 @@ def _pm_norm_expr(expr):
         while i < len(ns):
             if i + 1 < len(ns) and ns[i] == '(' and ns[i + 1] == '(':
                 # Check if outer '(' matches the char right after inner ')'
-                j, d, inner_end = i + 1, 1, -1
+                j, d = i + 1, 1
                 while j < len(ns) and d:
                     j += 1
                     if j < len(ns):
@@ -912,39 +912,39 @@ def _dedup_pool_marks(src):
             if v not in addr and writes[v] == 1 and decls[v] == 1:
                 raw_defs[v] = rhs
         # Helper: is a variable v a known immutable single-assignment value at decl_loop[v]? (fail-closed if unknown)
-        def is_ssa_atom(v):
-            if v not in decl_loop: return False
-            if v in addr or writes[v] > 1 or decls[v] > 1: return False
-            if writes[v] == 1 and decls[v] == 1 and v not in init_defs: return False
+        def is_ssa_atom(v, _decl_loop=decl_loop, _addr=addr, _writes=writes, _decls=decls, _init_defs=init_defs):
+            if v not in _decl_loop: return False
+            if v in _addr or _writes[v] > 1 or _decls[v] > 1: return False
+            if _writes[v] == 1 and _decls[v] == 1 and v not in _init_defs: return False
             return True
         def is_pure_rhs(rhs):
             if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): return False
             if not all(cm.group(1) in _PM_PURE_CALLS for cm in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(', rhs)): return False
             if any(bm.group(1) not in ro_all for bm in re.finditer(r'\bspvDescriptorSet0\.(\w+)\b', rhs)): return False
-            chk = _PM_WIDE_RO.sub(lambda m: '' if m.group(1) in ro_all else m.group(0), rhs)
+            chk = _PM_WIDE_RO.sub(lambda mm: '' if mm.group(1) in ro_all else mm.group(0), rhs)
             chk = re.sub(r'\(\*spvDescriptorSet0\.\w+\)|spvDescriptorSet0\.\w+->n\b', '', chk)
             if '->' in chk or re.search(r'\*[A-Za-z_(]', chk) or re.search(r'(?<![\w)\]\s])&(?!&)|(?:^|[(,=?:])\s*&(?!&)', chk): return False
             return True
         # Canonicalize v on demand: expand through pure single-assignment defs as long as expansion stays valid
         # (no uncacheable multi-write/addr/unknown vars and does not move to a deeper loop); otherwise stop cleanly at v!
         memo = {}
-        def canon(v, d=0, seen=()):
-            if v in memo: return memo[v]
-            if d >= 20 or v not in raw_defs or v in seen: return v
-            rhs = raw_defs[v]
-            if not is_pure_rhs(rhs):
-                memo[v] = v; return v
-            res = '(' + _PM_IDENT.sub(lambda m: canon(m.group(1), d + 1, seen + (v,)), rhs) + ')'
+        def canon(v, d=0, seen=(), _memo=memo, _raw_defs=raw_defs, _decl_loop=decl_loop, _loops=loops, _is_ssa=is_ssa_atom, _is_pure=is_pure_rhs):
+            if v in _memo: return _memo[v]
+            if d >= 20 or v not in _raw_defs or v in seen: return v
+            rhs = _raw_defs[v]
+            if not _is_pure(rhs):
+                _memo[v] = v; return v
+            res = '(' + _PM_IDENT.sub(lambda mm: canon(mm.group(1), d + 1, seen + (v,)), rhs) + ')'
             if len(res) > 2048:
-                memo[v] = v; return v
-            rids = {m.group(1) for m in _PM_IDENT.finditer(res)} - _PM_KEYWORDS
-            v_lp = decl_loop.get(v, 0)
-            if any(not is_ssa_atom(rv) or loops[decl_loop[rv]]['depth'] > loops[v_lp]['depth'] for rv in rids):
-                memo[v] = v; return v
-            memo[v] = res
+                _memo[v] = v; return v
+            rids = {mm.group(1) for mm in _PM_IDENT.finditer(res)} - _PM_KEYWORDS
+            v_lp = _decl_loop.get(v, 0)
+            if any(not _is_ssa(rv) or _loops[_decl_loop[rv]]['depth'] > _loops[v_lp]['depth'] for rv in rids):
+                _memo[v] = v; return v
+            _memo[v] = res
             return res
-        def canon_idx(idx):
-            expanded = _PM_IDENT.sub(lambda m: canon(m.group(1)), idx)
+        def canon_idx(idx, _canon=canon):
+            expanded = _PM_IDENT.sub(lambda mm: _canon(mm.group(1)), idx)
             return _pm_norm_expr(expanded)
         # Compute canonical key and target dominating loop for each call
         call_info = []

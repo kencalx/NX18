@@ -452,14 +452,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                     if (dest.Type == OperandType.LocalVariable)
                     {
-                        SpvInstruction source = context.Get(dest.VarType, assignment.Source);
-                        if (context.IsSsaLocal(dest))
+                        if (context.IsDeadLocal(dest))
                         {
-                            context.SetSsaLocal(dest, source);
+                            if (ExprMayHaveSideEffects(assignment.Source))
+                            {
+                                context.Get(dest.VarType, assignment.Source);
+                            }
                         }
                         else
                         {
-                            context.Store(context.GetLocalPointer(dest), source);
+                            SpvInstruction source = context.Get(dest.VarType, assignment.Source);
+                            if (context.IsSsaLocal(dest))
+                            {
+                                context.SetSsaLocal(dest, source);
+                            }
+                            else
+                            {
+                                context.StoreLocal(dest, source);
+                            }
                         }
                     }
                     else if (dest.Type == OperandType.Argument)
@@ -484,9 +494,133 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             public int DefCount;
             public int UseCount;
             public AstBlock DefBlock;
-            public int DefStmtIndex;
+            public int FirstDefStmtIndex;
             public IAstNode DefSource;
-            public bool Pinned;
+            public bool PinnedDownstream;
+            public bool PassedToCall;
+            public bool AnyDefAfterTerminator;
+            public bool SingleDefBlockOk = true;
+            public bool AllUsesDominatedBySingleDefBlock = true;
+            public bool AllUsesSameBlock = true;
+        }
+
+        private static bool ExprMayHaveSideEffects(IAstNode expr)
+        {
+            if (expr is AstOperation op)
+            {
+                Instruction baseInst = op.Inst & Instruction.Mask;
+                switch (baseInst)
+                {
+                    case Instruction.Call:
+                    case Instruction.Store:
+                    case Instruction.ImageStore:
+                    case Instruction.ImageAtomic:
+                    case Instruction.AtomicAdd:
+                    case Instruction.AtomicAnd:
+                    case Instruction.AtomicCompareAndSwap:
+                    case Instruction.AtomicMinS32:
+                    case Instruction.AtomicMinU32:
+                    case Instruction.AtomicMaxS32:
+                    case Instruction.AtomicMaxU32:
+                    case Instruction.AtomicOr:
+                    case Instruction.AtomicSwap:
+                    case Instruction.AtomicXor:
+                    case Instruction.Barrier:
+                    case Instruction.SubgroupBarrier:
+                    case Instruction.GroupMemoryBarrier:
+                    case Instruction.MemoryBarrier:
+                    case Instruction.Discard:
+                    case Instruction.Return:
+                    case Instruction.LoopBreak:
+                    case Instruction.LoopContinue:
+                    case Instruction.EmitVertex:
+                    case Instruction.EndPrimitive:
+                    case Instruction.FSIBegin:
+                    case Instruction.FSIEnd:
+                        return true;
+                }
+
+                for (int i = 0; i < op.SourcesCount; i++)
+                {
+                    if (ExprMayHaveSideEffects(op.GetSource(i)))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool BlockReadsFragCoordZ(AstBlock block)
+        {
+            foreach (IAstNode node in block)
+            {
+                if (node is AstBlock child)
+                {
+                    if (child.Condition != null && ExprReadsFragCoordZ(child.Condition))
+                    {
+                        return true;
+                    }
+
+                    if (BlockReadsFragCoordZ(child))
+                    {
+                        return true;
+                    }
+                }
+                else if (node is AstAssignment asg)
+                {
+                    if (ExprReadsFragCoordZ(asg.Source))
+                    {
+                        return true;
+                    }
+                }
+                else if (node is AstOperation op)
+                {
+                    if (ExprReadsFragCoordZ(op))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ExprReadsFragCoordZ(IAstNode expr)
+        {
+            if (expr is AstOperation op)
+            {
+                if ((op.Inst & Instruction.Mask) == Instruction.Load &&
+                    op.StorageKind == StorageKind.Input &&
+                    op.SourcesCount >= 1 &&
+                    op.GetSource(0) is AstOperand varId &&
+                    varId.Type == OperandType.Constant &&
+                    (IoVariable)varId.Value == IoVariable.FragmentCoord)
+                {
+                    if (op.SourcesCount == 1)
+                    {
+                        return true;
+                    }
+
+                    if (op.GetSource(1) is not AstOperand comp ||
+                        comp.Type != OperandType.Constant ||
+                        comp.Value == 2)
+                    {
+                        return true;
+                    }
+                }
+
+                for (int i = 0; i < op.SourcesCount; i++)
+                {
+                    if (ExprReadsFragCoordZ(op.GetSource(i)))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         private static bool ContainsInstruction(AstBlock block, Instruction inst, bool recursive)
@@ -563,8 +697,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
 
             bool isMainFragment = context.IsMainFunction && context.Definitions.Stage == ShaderStage.Fragment;
-            bool fragHasPosition = isMainFragment &&
-                context.Info.IoDefinitions.Contains(new IoDefinition(StorageKind.Input, IoVariable.FragmentCoord));
+            bool fragHasZSnapCandidate = isMainFragment &&
+                context.Info.IoDefinitions.Contains(new IoDefinition(StorageKind.Input, IoVariable.FragmentCoord)) &&
+                BlockReadsFragCoordZ(function.MainBlock) &&
+                (ContainsInstruction(function.MainBlock, Instruction.TextureSample, recursive: true) ||
+                 ContainsInstruction(function.MainBlock, Instruction.ImageLoad, recursive: true));
             bool fragHasDiscard = isMainFragment &&
                 ContainsInstruction(function.MainBlock, Instruction.Discard, recursive: true);
 
@@ -581,12 +718,123 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
             }
 
+            HashSet<AstOperand> zTainted = null;
+            if (fragHasZSnapCandidate)
+            {
+                zTainted = new HashSet<AstOperand>();
+
+                bool ExprTouchesZ(IAstNode expr)
+                {
+                    if (expr is AstOperand operand)
+                    {
+                        return operand.Type == OperandType.LocalVariable && zTainted.Contains(operand);
+                    }
+
+                    if (expr is AstOperation op)
+                    {
+                        if ((op.Inst & Instruction.Mask) == Instruction.Load &&
+                            op.StorageKind == StorageKind.Input &&
+                            op.SourcesCount >= 1 &&
+                            op.GetSource(0) is AstOperand varId &&
+                            varId.Type == OperandType.Constant &&
+                            (IoVariable)varId.Value == IoVariable.FragmentCoord &&
+                            (op.SourcesCount == 1 ||
+                             op.GetSource(1) is not AstOperand comp ||
+                             comp.Type != OperandType.Constant ||
+                             comp.Value == 2))
+                        {
+                            return true;
+                        }
+
+                        for (int i = 0; i < op.SourcesCount; i++)
+                        {
+                            if (ExprTouchesZ(op.GetSource(i)))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+
+                    return false;
+                }
+
+                bool PropagateZ(AstBlock blk)
+                {
+                    bool changed = false;
+                    foreach (IAstNode n in blk)
+                    {
+                        if (n is AstBlock child)
+                        {
+                            if (PropagateZ(child))
+                            {
+                                changed = true;
+                            }
+                        }
+                        else if (n is AstAssignment asg &&
+                            asg.Destination is AstOperand d &&
+                            d.Type == OperandType.LocalVariable &&
+                            !zTainted.Contains(d) &&
+                            ExprTouchesZ(asg.Source))
+                        {
+                            zTainted.Add(d);
+                            changed = true;
+                        }
+                    }
+
+                    return changed;
+                }
+
+                while (PropagateZ(function.MainBlock))
+                {
+                }
+            }
+
+            bool ExprUsesZTaint(IAstNode expr)
+            {
+                if (zTainted == null)
+                {
+                    return false;
+                }
+
+                if (expr is AstOperand operand)
+                {
+                    return operand.Type == OperandType.LocalVariable && zTainted.Contains(operand);
+                }
+
+                if (expr is AstOperation op)
+                {
+                    if ((op.Inst & Instruction.Mask) == Instruction.Load &&
+                        op.StorageKind == StorageKind.Input &&
+                        op.SourcesCount >= 1 &&
+                        op.GetSource(0) is AstOperand varId &&
+                        varId.Type == OperandType.Constant &&
+                        (IoVariable)varId.Value == IoVariable.FragmentCoord &&
+                        (op.SourcesCount == 1 ||
+                         op.GetSource(1) is not AstOperand comp ||
+                         comp.Type != OperandType.Constant ||
+                         comp.Value == 2))
+                    {
+                        return true;
+                    }
+
+                    for (int i = 0; i < op.SourcesCount; i++)
+                    {
+                        if (ExprUsesZTaint(op.GetSource(i)))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            }
+
             Dictionary<AstOperand, LocalSsaInfo> infos = new(function.Locals.Count);
             foreach (AstOperand local in function.Locals)
             {
                 infos[local] = new LocalSsaInfo
                 {
-                    Pinned = local.AddressTaken,
+                    PinnedDownstream = local.AddressTaken,
                 };
             }
 
@@ -596,8 +844,28 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     op.Type == OperandType.LocalVariable &&
                     infos.TryGetValue(op, out LocalSsaInfo info))
                 {
-                    info.Pinned = true;
+                    info.PinnedDownstream = true;
                 }
+            }
+
+            bool IsTexOrImgResult(IAstNode node)
+            {
+                if (node is AstOperation op)
+                {
+                    Instruction b = op.Inst & Instruction.Mask;
+                    return b is Instruction.TextureSample or Instruction.ImageLoad;
+                }
+
+                if (node is AstOperand operand &&
+                    operand.Type == OperandType.LocalVariable &&
+                    infos.TryGetValue(operand, out LocalSsaInfo info) &&
+                    info.DefSource is AstOperation defOp)
+                {
+                    Instruction b = defOp.Inst & Instruction.Mask;
+                    return b is Instruction.TextureSample or Instruction.ImageLoad;
+                }
+
+                return false;
             }
 
             void PinCondTree(IAstNode node, int depth)
@@ -611,7 +879,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     op.Type == OperandType.LocalVariable &&
                     infos.TryGetValue(op, out LocalSsaInfo info))
                 {
-                    info.Pinned = true;
+                    info.PinnedDownstream = true;
                     if (info.DefSource is AstOperation defOp &&
                         (defOp.Inst & Instruction.Mask) is Instruction.LogicalNot or Instruction.LogicalAnd)
                     {
@@ -642,7 +910,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     op.Type == OperandType.LocalVariable &&
                     infos.TryGetValue(op, out LocalSsaInfo info))
                 {
-                    info.Pinned = true;
+                    info.PinnedDownstream = true;
                     if (info.DefSource is AstOperation defOp &&
                         (defOp.Inst & Instruction.Mask) is Instruction.Divide or Instruction.Multiply or Instruction.FusedMultiplyAdd)
                     {
@@ -656,7 +924,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             Dictionary<AstBlock, (AstBlock Parent, int StmtIndex)> parentMap = new();
 
-            void MarkRead(AstOperand operand, AstBlock curBlock, int curStmtIndex, bool forcePin)
+            void MarkRead(AstOperand operand, AstBlock curBlock, int curStmtIndex, Dictionary<AstOperand, int> blockFirstDef, bool forcePin, bool isCallArg)
             {
                 if (operand.Type != OperandType.LocalVariable || !infos.TryGetValue(operand, out LocalSsaInfo info))
                 {
@@ -665,33 +933,56 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                 info.UseCount++;
 
-                if (forcePin || info.Pinned || info.DefCount != 1)
+                if (isCallArg)
                 {
-                    info.Pinned = true;
+                    info.PassedToCall = true;
+                    info.PinnedDownstream = true;
                     return;
                 }
 
-                AstBlock b = curBlock;
-                int s = curStmtIndex;
-                while (b != null && b != info.DefBlock)
+                if (forcePin)
                 {
-                    if (!parentMap.TryGetValue(b, out (AstBlock Parent, int StmtIndex) parentInfo))
-                    {
-                        b = null;
-                        break;
-                    }
-
-                    b = parentInfo.Parent;
-                    s = parentInfo.StmtIndex;
+                    info.AllUsesDominatedBySingleDefBlock = false;
+                    info.AllUsesSameBlock = false;
+                    return;
                 }
 
-                if (b != info.DefBlock || info.DefStmtIndex >= s)
+                if (!blockFirstDef.TryGetValue(operand, out int sameBlockFirstDef) || sameBlockFirstDef >= curStmtIndex)
                 {
-                    info.Pinned = true;
+                    info.AllUsesSameBlock = false;
+                }
+
+                if (info.AllUsesDominatedBySingleDefBlock)
+                {
+                    if (info.DefCount == 0 || !info.SingleDefBlockOk)
+                    {
+                        info.AllUsesDominatedBySingleDefBlock = false;
+                    }
+                    else
+                    {
+                        AstBlock b = curBlock;
+                        int s = curStmtIndex;
+                        while (b != null && b != info.DefBlock)
+                        {
+                            if (!parentMap.TryGetValue(b, out (AstBlock Parent, int StmtIndex) parentInfo))
+                            {
+                                b = null;
+                                break;
+                            }
+
+                            b = parentInfo.Parent;
+                            s = parentInfo.StmtIndex;
+                        }
+
+                        if (b != info.DefBlock || info.FirstDefStmtIndex >= s)
+                        {
+                            info.AllUsesDominatedBySingleDefBlock = false;
+                        }
+                    }
                 }
             }
 
-            void WalkExpr(IAstNode expr, AstBlock curBlock, int curStmtIndex, bool forcePin)
+            void WalkExpr(IAstNode expr, AstBlock curBlock, int curStmtIndex, Dictionary<AstOperand, int> blockFirstDef, bool forcePin)
             {
                 if (expr is AstOperation op)
                 {
@@ -703,7 +994,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                         {
                             if (op.GetSource(i) is AstOperand argOp)
                             {
-                                MarkRead(argOp, curBlock, curStmtIndex, forcePin: true);
+                                MarkRead(argOp, curBlock, curStmtIndex, blockFirstDef, forcePin: true, isCallArg: true);
                             }
                         }
 
@@ -712,7 +1003,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                     if (isMainFragment)
                     {
-                        if (baseInst == Instruction.TextureSample)
+                        if (baseInst == Instruction.TextureSample &&
+                            op is AstTextureOperation texOp &&
+                            (texOp.Type & SamplerType.Mask) == SamplerType.Texture2D &&
+                            (texOp.Type & (SamplerType.Array | SamplerType.Multisample | SamplerType.Shadow)) == 0 &&
+                            (texOp.Flags & (TextureFlags.Gather | TextureFlags.IntCoords | TextureFlags.Derivatives | TextureFlags.LodBias | TextureFlags.LodLevel | TextureFlags.Offset | TextureFlags.Offsets)) == 0)
                         {
                             for (int i = 0; i < op.SourcesCount; i++)
                             {
@@ -733,7 +1028,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                                 PinOperand(op.GetSource(op.SourcesCount - 1));
                             }
                         }
-                        else if (fragHasPosition && IsFp32Compare(op.Inst))
+                        else if (fragHasZSnapCandidate && IsFp32Compare(op.Inst) && ExprUsesZTaint(op))
                         {
                             for (int i = 0; i < op.SourcesCount; i++)
                             {
@@ -744,16 +1039,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                     for (int i = 0; i < op.SourcesCount; i++)
                     {
-                        WalkExpr(op.GetSource(i), curBlock, curStmtIndex, forcePin);
+                        WalkExpr(op.GetSource(i), curBlock, curStmtIndex, blockFirstDef, forcePin);
                     }
                 }
                 else if (expr is AstOperand operand)
                 {
-                    MarkRead(operand, curBlock, curStmtIndex, forcePin);
+                    MarkRead(operand, curBlock, curStmtIndex, blockFirstDef, forcePin, isCallArg: false);
                 }
             }
 
-            bool WalkBlock(AstBlock block, AstBlock parentBlock, int parentStmtIndex, bool unreachable)
+            (bool Terminated, HashSet<AstOperand> Written) WalkBlock(AstBlock block, AstBlock parentBlock, int parentStmtIndex, bool unreachable)
             {
                 if (parentBlock != null)
                 {
@@ -763,6 +1058,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 // Preserve exact temp layout inside AtomicCompareAndSwap loops for downstream float_add_msl.
                 bool pinAllDefsInBlock = block.Type == AstBlockType.DoWhile &&
                     ContainsInstruction(block, Instruction.AtomicCompareAndSwap, recursive: false);
+
+                Dictionary<AstOperand, int> blockFirstDef = new();
+                HashSet<AstOperand> writtenHere = new();
 
                 int stmtIndex = 0;
                 bool seenTerminator = unreachable;
@@ -779,10 +1077,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                                 PinCondTree(childBlock.Condition, 0);
                             }
 
-                            WalkExpr(childBlock.Condition, block, stmtIndex, forcePin: seenTerminator);
+                            WalkExpr(childBlock.Condition, block, stmtIndex, blockFirstDef, forcePin: seenTerminator);
                         }
 
-                        bool childTerminated = WalkBlock(childBlock, block, stmtIndex, seenTerminator);
+                        (bool childTerminated, HashSet<AstOperand> childWritten) = WalkBlock(childBlock, block, stmtIndex, seenTerminator);
+
+                        foreach (AstOperand cw in childWritten)
+                        {
+                            blockFirstDef.Remove(cw);
+                            writtenHere.Add(cw);
+                        }
 
                         if (childBlock.Type == AstBlockType.If)
                         {
@@ -804,13 +1108,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                         if (childBlock.Type == AstBlockType.DoWhile && childBlock.Condition != null)
                         {
-                            WalkExpr(childBlock.Condition, block, stmtIndex, forcePin: true);
+                            WalkExpr(childBlock.Condition, block, stmtIndex, blockFirstDef, forcePin: true);
                         }
                     }
                     else if (node is AstAssignment assignment)
                     {
                         prevIfTerminated = false;
-                        WalkExpr(assignment.Source, block, stmtIndex, forcePin: seenTerminator);
+                        WalkExpr(assignment.Source, block, stmtIndex, blockFirstDef, forcePin: seenTerminator);
 
                         if (assignment.Destination is AstOperand dest &&
                             dest.Type == OperandType.LocalVariable &&
@@ -818,10 +1122,37 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                         {
                             info.DefCount++;
                             info.DefSource = assignment.Source;
+                            writtenHere.Add(dest);
 
-                            bool pinDef = seenTerminator || pinAllDefsInBlock || info.DefCount > 1;
+                            if (seenTerminator)
+                            {
+                                info.AnyDefAfterTerminator = true;
+                                info.SingleDefBlockOk = false;
+                            }
+                            else if (pinAllDefsInBlock)
+                            {
+                                info.PinnedDownstream = true;
+                                info.SingleDefBlockOk = false;
+                            }
+                            else
+                            {
+                                if (!blockFirstDef.ContainsKey(dest))
+                                {
+                                    blockFirstDef[dest] = stmtIndex;
+                                }
 
-                            if (!pinDef && assignment.Source is AstOperation srcOp)
+                                if (info.DefCount == 1)
+                                {
+                                    info.DefBlock = block;
+                                    info.FirstDefStmtIndex = stmtIndex;
+                                }
+                                else if (info.DefBlock != block)
+                                {
+                                    info.SingleDefBlockOk = false;
+                                }
+                            }
+
+                            if (!info.PinnedDownstream && assignment.Source is AstOperation srcOp)
                             {
                                 Instruction srcInst = srcOp.Inst & Instruction.Mask;
 
@@ -834,7 +1165,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                                     sbIdx.Value == vertexOutputBinding)
                                 {
                                     // Preserve vertex_output capture loads in place for downstream dmsh_geometry.lean.
-                                    pinDef = true;
+                                    info.PinnedDownstream = true;
                                 }
                                 else if (isMainFragment)
                                 {
@@ -842,32 +1173,23 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                                     if ((srcInst == Instruction.Load && srcOp.StorageKind == StorageKind.Input) ||
                                         srcInst == Instruction.Divide)
                                     {
-                                        pinDef = true;
+                                        info.PinnedDownstream = true;
                                     }
-                                    else if (fragHasPosition &&
-                                        (srcInst is Instruction.TextureSample or Instruction.ImageLoad or Instruction.VectorExtract ||
-                                         IsFp32Compare(srcOp.Inst)))
+                                    else if (fragHasZSnapCandidate &&
+                                        (srcInst is Instruction.TextureSample or Instruction.ImageLoad ||
+                                         (srcInst == Instruction.VectorExtract && srcOp.SourcesCount > 0 && IsTexOrImgResult(srcOp.GetSource(0))) ||
+                                         (IsFp32Compare(srcOp.Inst) && ExprUsesZTaint(srcOp))))
                                     {
-                                        pinDef = true;
+                                        info.PinnedDownstream = true;
                                     }
                                 }
-                            }
-
-                            if (pinDef)
-                            {
-                                info.Pinned = true;
-                            }
-                            else
-                            {
-                                info.DefBlock = block;
-                                info.DefStmtIndex = stmtIndex;
                             }
                         }
                     }
                     else if (node is AstOperation operation)
                     {
                         prevIfTerminated = false;
-                        WalkExpr(operation, block, stmtIndex, forcePin: seenTerminator);
+                        WalkExpr(operation, block, stmtIndex, blockFirstDef, forcePin: seenTerminator);
 
                         if (operation.Inst is Instruction.Discard or
                             Instruction.Return or
@@ -885,16 +1207,30 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     stmtIndex++;
                 }
 
-                return seenTerminator;
+                return (seenTerminator, writtenHere);
             }
 
             WalkBlock(function.MainBlock, parentBlock: null, parentStmtIndex: 0, unreachable: false);
 
             foreach ((AstOperand local, LocalSsaInfo info) in infos)
             {
-                if (!info.Pinned && (info.DefCount == 1 || (info.DefCount == 0 && info.UseCount == 0)))
+                if (info.UseCount == 0 && !local.AddressTaken && !info.PassedToCall && !info.PinnedDownstream)
                 {
-                    context.MarkSsaLocal(local);
+                    context.MarkDeadLocal(local);
+                }
+                else if (!info.PinnedDownstream && !local.AddressTaken && !info.PassedToCall && !info.AnyDefAfterTerminator)
+                {
+                    bool singleBlockSsa = info.DefCount >= 1 && info.SingleDefBlockOk && info.AllUsesDominatedBySingleDefBlock;
+                    bool blockLocalSsa = info.DefCount >= 1 && info.AllUsesSameBlock;
+
+                    if (singleBlockSsa || blockLocalSsa)
+                    {
+                        context.MarkSsaLocal(local);
+                    }
+                }
+                else if (info.PinnedDownstream)
+                {
+                    context.MarkNoForwardLocal(local);
                 }
             }
         }

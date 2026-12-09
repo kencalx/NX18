@@ -104,7 +104,8 @@ DM_LINE(pthread_mutex_t, g_sub_mu, PTHREAD_MUTEX_INITIALIZER);
 // waiting while it is lent. The replay's own job release (nq_worker's nq_job_free) takes it plainly: it runs on the replay thread between nodes, when it is never lent
 static int g_sub_lent; static pthread_cond_t g_sub_lent_cv = PTHREAD_COND_INITIALIZER;
 static void sub_lock_whole(void) { pthread_mutex_lock(&g_sub_mu); while (g_sub_lent) pthread_cond_wait(&g_sub_lent_cv, &g_sub_mu); }
-static _Atomic uint64_t g_serial;
+DM_LINE(_Atomic uint64_t, g_serial);
+#define g_serial (g_serial_line_.g_serial)
 uint64_t nvn_new_serial(void) { return ++g_serial; }
 void nvn_serial_floor(uint64_t s) { uint64_t c = atomic_load(&g_serial); while (c < s && !atomic_compare_exchange_weak(&g_serial, &c, s)) {} }
 static unsigned g_nsem;                          // Number of semantic implementations (filled by nvn_init_slots)
@@ -407,7 +408,8 @@ NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
 typedef struct { const void *pool; int base, size, used; } dpool_range;
 typedef struct { dpool_range *ranges; size_t count, cap; int next; } dpool_table;   // next: where a new range starts (256-aligned), one past every range handed out
 static dpool_table g_tpb, g_spb;
-static pthread_mutex_t g_dpool_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_dpool_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_dpool_mu (g_dpool_mu_line_.g_dpool_mu)
 enum { DPOOL_ID_LIMIT = (1 << 20) - 1 };   // the all-ones texture ID stays outside the host table
 static void dpool_clear(int base, int n, int tex) {   // a range's registrations go before another pool takes it (NVN: the game has finished with a pool it finalizes)
     for (int id = base; id < base + n; id++) { if (tex) mtl_reg_tex(id, NULL, NULL); else mtl_reg_samp(id, NULL); }
@@ -1480,8 +1482,10 @@ uint64_t dm_nvn_frame_count(void);
 typedef struct { uint8_t *mem; size_t n; uint64_t frame; int busy; uintptr_t org_lo, org_hi; uint32_t rec_id; } hostseg_t;   // org: the guest range of the recording it hangs off (0 = unknown, never reclaimed); rec_id: the recording that took it
 static hostseg_t *g_hostseg; static int g_nhostseg, g_caphostseg; static uint64_t g_hostseg_bytes;
 static _Atomic int g_hostseg_held;   // busy segments with a guest range: 0 lets hostseg_written return without the lock (no game seen so far lends one from its own pool)
-static _Atomic uint32_t g_rec_serial;   // BeginRecording's serials (cmd_t rec_id; one that wraps around to a recording whose segment is still lent only keeps that segment lent)
-static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(_Atomic uint32_t, g_rec_serial);   // BeginRecording's serials (cmd_t rec_id; one that wraps around to a recording whose segment is still lent only keeps that segment lent)
+#define g_rec_serial (g_rec_serial_line_.g_rec_serial)
+DM_LINE(pthread_mutex_t, g_hostseg_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_hostseg_mu (g_hostseg_mu_line_.g_hostseg_mu)
 #define SNAP_OFF(T) ((sizeof(T) + 7) & ~(size_t)7)
 static size_t hostseg_size(const cmd_t *o, int empty_pool, size_t want) {
     if (empty_pool) return want && want <= HOSTSEG_SMALL && !o->recording ? HOSTSEG_SMALL : HOSTSEG_SZ;
@@ -2557,7 +2561,8 @@ static inline void nq_task_events(uint64_t *pin, uint64_t *flt) {
 
 // ---------- Lifecycle: dm_gfx_suspend (called before iOS goes to the background; equivalent to Switch suspend) ----------
 // on=1: subsequent submits / presents block until on=0; before returning, wait for in-progress submit / present calls to exit and for all in-flight GPU work to complete (iOS requires no GPU work in the background).
-static pthread_mutex_t g_susp_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_susp_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_susp_mu (g_susp_mu_line_.g_susp_mu)
 static pthread_cond_t g_susp_cv = PTHREAD_COND_INITIALIZER;
 static int g_susp, g_inflight_api;
 __thread _Atomic int dm_host_work;   // see dm.h (defined here: the graphics unit tests compile this file but not hle_thread.c)
@@ -2614,7 +2619,9 @@ static int susp_wait_until(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t unt
     pthread_cond_timedwait_relative_np(cv, mu, &ts); return 1;
 }
 // The drain's thread: one at a time (g_drain_run), its result in g_drain_what (NULL: drained). A thread still held past its limit (by a lock) makes the next drain wait for it
-static pthread_mutex_t g_drain_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_drain_cv = PTHREAD_COND_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_drain_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_drain_mu (g_drain_mu_line_.g_drain_mu)
+static pthread_cond_t g_drain_cv = PTHREAD_COND_INITIALIZER;
 static int g_drain_run; static uint64_t g_drain_by; static const char *g_drain_what;
 static void *gfx_drain_main(void *arg) {
     (void)arg; pthread_setname_np("nvn suspend drain");
@@ -2927,7 +2934,8 @@ static void rt_comp_tick(uint64_t period_ns);
 static double g_rt_comp_ms;   // Currently declared real-time computation amount (ms; 0 = not declared)
 static double g_rt_period_ms;
 static pthread_t g_rt_th; static char g_rt_name[64];   // the thread the time-constraint policy was last set on, and its name (a guest thread's is its handle and name, hle_thread.c)
-static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_rt_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_rt_mu (g_rt_mu_line_.g_rt_mu)
 static mach_port_t g_rt_port;   // the thread the policy was last set on (g_rt_th), with a send right of our own; 0 = none
 static _Atomic uint64_t g_acq_moves;   // acquires on another thread than the acquire before
 static _Atomic uint64_t g_rt_frame_ns;   // the present thread's real-time period (rt_period_ns at the acquire, whether or not DM_RT=0), which the replay threads declare (nvn_rtw_tick); 0 = none yet
@@ -2974,7 +2982,8 @@ __attribute__((weak)) void dm_wake_stats(char *out, size_t n, double secs) { (vo
 void mtl_res_stats(char *out, size_t n); int mtl_fwire_stats(char *out, size_t n);
 void mtl_barrier_stats(uint64_t *skip, uint64_t *full);
 extern uint32_t mtl_present_qos(void);
-static _Atomic uint64_t g_frame;
+DM_LINE(_Atomic uint64_t, g_frame);
+#define g_frame (g_frame_line_.g_frame)
 static _Atomic uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return the texture inside acquire (with a snapshot present, for its copy to run on the GPU: mtl_present_wait_texture), recorded per frame at present (there can be several acquires within one frame)
 static uint64_t g_fs_start, g_fs_wait, g_fs_away;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), its pacing wait, and away_ns then
 uint64_t dm_nvn_frame_count(void) { return g_frame; }

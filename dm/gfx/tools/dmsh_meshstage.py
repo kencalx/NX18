@@ -734,9 +734,10 @@ def to_stage(msl, i, reads=None):
         vsoa_decl = f'    thread uint dm_vsoa[{vsoa_len}] = {{0u}};\n' if private_vsoa is not None else ''
         if private_vsoa is not None:
             # Unrolled per-block vertex emit: every dm_vsoa[...] index is a compile-time constant for full SROA register promotion
+            n_vert = len(vertex)
             v_emit = ''.join(
                 f'    {{\n        uint n = {blk * BLOCK}u + {lid};\n        if (n < {max_v}u)\n        {{\n            dm_vertex_t v;\n' +
-                v_sets_for(lambda c, _b=blk * len(vertex): vword_priv(_b, c), ind='            ') +
+                v_sets_for(lambda c, _b=blk * n_vert: vword_priv(_b, c), ind='            ') +
                 ('            v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
                 '            dm_out.set_vertex(n, v);\n        }\n    }\n'
                 for blk in range(v_blocks))

@@ -338,6 +338,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             AggregateType retType = function.ReturnType;
             SpvInstruction result = context.FunctionCall(context.GetType(retType), spvFunc, args);
+            context.ClearBlockLocalCache();
             return new OperationResult(retType, result);
         }
 

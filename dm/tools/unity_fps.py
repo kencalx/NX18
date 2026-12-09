@@ -372,7 +372,7 @@ def find(img, text_end, ro_off, data_off):
         else: why.append(f'[RED] targetFrameRate setter at {calls[TFR]:#x} not read')
     if VSYNC in calls:
         v = vsync_count(img, calls[VSYNC], text_end)
-        if v is not None and v[0] >= data_off: out['qs'] = v; why.append(f'vSyncCount at [[{v[0]:#x}]+{v[2]:#x}] + [[{v[0]:#x}]+{v[1]:#x}] * {v[3]:#x} + {v[4]:#x}')
+        if v is not None and v[0] is not None and v[0] >= data_off: out['qs'] = v; why.append(f'vSyncCount at [[{v[0]:#x}]+{v[2]:#x}] + [[{v[0]:#x}]+{v[1]:#x}] * {v[3]:#x} + {v[4]:#x}')
         else: why.append(f'[RED] vSyncCount getter at {calls[VSYNC]:#x} not read')
     nvn = nvn_vblank(img, rel, text_end, ro_off, data_off)
     if nvn:

@@ -10,7 +10,7 @@ typedef struct { int16_t year; int8_t month, day, hour, minute, second; int8_t p
 typedef struct { uint32_t wday, yday; char tzname[8]; uint32_t dst; int32_t offset; } CalendarAdditionalInfo;
 static const int64_t ns_per_second = 1000000000;
 static const int64_t steady_epoch_s = 946684800;   // 2000-01-01 00:00:00 UTC (Switch minimum calendar year; keeps offset non-zero and steady time positive through 2292)
-#define STEADY_SOURCE_ID "dmhost-steady-02"        // bumped from dmhost-steady-01 when the steady clock moved off boot uptime so old saves take network spans with zero user-clock diff
+static const uint8_t STEADY_SOURCE_ID[16] = {'d', 'm', 'h', 'o', 's', 't', '-', 's', 't', 'e', 'a', 'd', 'y', '-', '0', '2'};   // bumped from dmhost-steady-01 when the steady clock moved off boot uptime so old saves take network spans with zero user-clock diff
 enum { LOCATION_NAME_SIZE = 0x24 };   // nn::time::LocationName: char[0x24], NUL-terminated
 
 // Extract a valid Switch LocationName ("UTC" or a known IANA Area/Location name) from a TZ value or zoneinfo path, zero-filling out.
@@ -21,7 +21,7 @@ static int location_name_from_tz(const char *s, char out[LOCATION_NAME_SIZE]) {
     for (const char *z; (z = strstr(s, "zoneinfo/"));) s = z + 9;
     size_t n = strlen(s);
     if (!n || n >= LOCATION_NAME_SIZE || *s == '/' || strstr(s, "..")) return 0;
-    if (!strcmp(s, "UTC")) { memset(out, 0, LOCATION_NAME_SIZE); memcpy(out, "UTC", 3); return 1; }
+    if (!strcmp(s, "UTC")) { memset(out, 0, LOCATION_NAME_SIZE); memcpy(out, "UTC", 4); return 1; }
     if (!strchr(s, '/')) return 0;
     CFStringRef name = CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8);
     if (!name) return 0;
@@ -30,7 +30,7 @@ static int location_name_from_tz(const char *s, char out[LOCATION_NAME_SIZE]) {
     if (!tz) return 0;
     CFRelease(tz);
     memset(out, 0, LOCATION_NAME_SIZE);
-    memcpy(out, s, n);
+    memcpy(out, s, n + 1);
     return 1;
 }
 
@@ -52,7 +52,7 @@ static void device_location_name(char out[LOCATION_NAME_SIZE]) {
         }
         CFRelease(tz);
     }
-    memcpy(out, "UTC", 3);
+    memcpy(out, "UTC", 4);
 }
 HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device time zone name → host time zone (IANA name)", Result, h_time_LocName, char *out) {
     if (!out) return RES_FAIL;

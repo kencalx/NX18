@@ -1,7 +1,4 @@
 """Wave 10-7 regression tests for x18_rename, game_mods, unity_fps, and ue_*.py binary rewriters."""
-import math
-import os
-import re
 import struct
 import sys
 import tempfile

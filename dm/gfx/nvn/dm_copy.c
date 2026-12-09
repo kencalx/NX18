@@ -14,6 +14,7 @@
 // memory above 512 KB, the sparse gather's case, and no game run made a copy this large); read once. Energy per byte on the A20 is the open question: the phone A/B
 // compares two sessions with the switch at 0 and at 1 (the power ticks' CPU energy, and this file's big-copy line in each tick that had copies).
 #include "dm_copy.h"
+#include "../../host/dm_line.h"
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -35,31 +36,48 @@ __attribute__((weak)) void dm_log(const char *fmt, ...) { va_list ap; va_start(a
 void dm_ssve_copy(void *dst, const void *src, size_t n);   // dm_copy_ssve.S
 #endif
 
-static int g_force = -1;
 static size_t g_pg = 16384;   // the VM page size (getpagesize, at the first streamed copy): 16 KB on arm64 macOS and iOS
-static atomic_int g_busy;
-static struct { _Atomic uint64_t calls, bytes, ns, streamed; } g_st[DMC_N];
+// Read-mostly feature/mode switches isolated onto their own 128 B line (also TSan race-free).
+typedef struct { _Atomic int force, hw, on; } dm_copy_cfg_t;
+DM_LINE(dm_copy_cfg_t, g_cfg, { -1, -1, -1 });
+#define g_cfg (g_cfg_line_.g_cfg)
+// Isolate the cluster-wide SME gate and each per-site stat counter onto its own 128 B Shared LL cache line
+// (Apple Silicon CPU Optimization Guide 5.0 Ch. 5) so concurrent threads never false-share g_busy or adjacent sites (~50 ns cross-cluster bounce).
+DM_LINE(atomic_int, g_busy);
+#define g_busy (g_busy_line_.g_busy)
+typedef struct {
+    _Alignas(128) _Atomic uint64_t calls;
+    _Atomic uint64_t bytes, ns, streamed;
+} dm_copy_stat_t;
+_Static_assert(sizeof(dm_copy_stat_t) == 128 && _Alignof(dm_copy_stat_t) == 128,
+               "each dm_copy site stat occupies its own 128-byte Shared LL cache line");
+DM_LINE_ARR(dm_copy_stat_t, g_st, [DMC_N]);
+#define g_st (g_st_line_.g_st)
 
 static int sme2_present(void) {   // read once
 #if defined(__aarch64__)
-    static int hw = -1;
-    if (hw < 0) { int v = 0; size_t len = sizeof v; hw = sysctlbyname("hw.optional.arm.FEAT_SME2", &v, &len, NULL, 0) == 0 && v; }
-    return hw;
+    int cur = atomic_load_explicit(&g_cfg.hw, memory_order_relaxed);
+    if (cur < 0) { int v = 0; size_t len = sizeof v; cur = sysctlbyname("hw.optional.arm.FEAT_SME2", &v, &len, NULL, 0) == 0 && v; atomic_store_explicit(&g_cfg.hw, cur, memory_order_relaxed); }
+    return cur;
 #else
     return 0;
 #endif
 }
 int dm_copy_ssve(void) {
-    static int on = -1;
-    if (on < 0) {   // a race here only makes both threads read the same answer
+    int cur = atomic_load_explicit(&g_cfg.on, memory_order_relaxed);
+    if (cur < 0) {
         const char *e = getenv("DM_SSVE_COPY"); int want = e && !strcmp(e, "1"), hw = sme2_present();
-        on = want && hw;
-        LOG("DM_SSVE_COPY: copies of %u KB and more %s", DMC_MIN >> 10, on ? "through the SME unit in streaming-SVE mode (on)" :
-            !want ? "with memcpy (the default; =1 for streaming)" : "with memcpy: this CPU has no SME2");
+        cur = want && hw;
+        int exp = -1;
+        if (atomic_compare_exchange_strong_explicit(&g_cfg.on, &exp, cur, memory_order_relaxed, memory_order_relaxed)) {
+            LOG("DM_SSVE_COPY: copies of %u KB and more %s", DMC_MIN >> 10, cur ? "through the SME unit in streaming-SVE mode (on)" :
+                !want ? "with memcpy (the default; =1 for streaming)" : "with memcpy: this CPU has no SME2");
+        }
     }
-    return g_force >= 0 ? g_force && sme2_present() : on;
+    int f = atomic_load_explicit(&g_cfg.force, memory_order_relaxed);
+    return f >= 0 ? f && sme2_present() : cur;
 }
-void dm_copy_big_force(int mode) { g_force = mode < 0 ? -1 : !!mode; }
+void dm_copy_big_force(int mode) { atomic_store_explicit(&g_cfg.force, mode < 0 ? -1 : !!mode, memory_order_relaxed); }
 
 static void ssve_chunks(uint8_t *d, const uint8_t *s, size_t n) {
 #if defined(__aarch64__)

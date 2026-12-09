@@ -157,7 +157,7 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
     float vol = rdf(v->p + 0x20), pitch = rdf(v->p + 0x1c), g[6][MIXBUF];
     for (int c = 0; c < nch; c++) {
         uint32_t id = rd32(v->p + 0x140 + 4 * c);
-        const uint8_t *cr = (r->ncr > 0 && id < (uint32_t)r->ncr) ? r->cr + (size_t)id * CR_IN : NULL;
+        const uint8_t *cr = (r->cr && r->ncr > 0 && id < (uint32_t)r->ncr) ? r->cr + (size_t)id * CR_IN : NULL;
         for (int j = 0; j < dn; j++) g[c][j] = cr && cr[0x64] ? rdf(cr + 4 + 4 * j) * vol : 0;
     }
     double step = (double)rd32(v->p + 0xc) * pitch / r->rate;
@@ -364,6 +364,7 @@ static Result sv_update(sv_rnd *r, const uint8_t *in, size_t in_len, uint8_t *ou
 static int sv_out_frames(sv_rnd *r) { return (int)((int64_t)r->samples * OUT_RATE / r->rate); }
 static void sv_to_48k(sv_rnd *r, int16_t *dst) {   // a renderer below 48 kHz (32 kHz: 160 samples per 5 ms) to the output's 240, linearly
     int n = sv_out_frames(r);
+    if (r->samples <= 0 || n <= 0) return;
     if (r->rate == OUT_RATE) { memcpy(dst, r->frame, sizeof(int16_t) * 2 * (size_t)n); return; }
     double base_pos = r->up_pos;
     for (int k = 0; k < n; k++) {
@@ -372,7 +373,7 @@ static void sv_to_48k(sv_rnd *r, int16_t *dst) {   // a renderer below 48 kHz (3
         if (i < 0) i = 0;
         float f = (float)(pos - i);
         for (int c = 0; c < 2; c++) {
-            int i0 = i - 1 < r->samples ? i - 1 : r->samples - 1;
+            int i0 = i > 0 ? (i - 1 < r->samples ? i - 1 : r->samples - 1) : 0;
             int i1 = i < r->samples ? i : r->samples - 1;
             float a = i == 0 ? r->up_last[c] : r->frame[2 * i0 + c], b = r->frame[2 * i1 + c];
             float v = a + (b - a) * f;

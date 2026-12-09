@@ -63,7 +63,8 @@ enum { REF_STICKY = 0xFFFF, PROT_STICKY = 0, PROT_HOLD = 1, PROT_REARM = 2 };
 // written at any time unless its own upload, which read those writes, came after (pnow)
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
-static _Atomic(range_t *) g_blk[NBLK];
+DM_LINE_ARR(_Atomic(range_t *), g_blk, [NBLK]);
+#define g_blk (g_blk_line_.g_blk)
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
 DM_LINE(_Atomic int, g_nr);
 #define g_nr (g_nr_line_.g_nr)
@@ -74,14 +75,23 @@ DM_LINE(_Atomic uint64_t, g_faults);
 #define g_faults (g_faults_line_.g_faults)
 DM_LINE_ARR(_Atomic uint64_t, g_fault_by, [NVN_WP_N]);
 #define g_fault_by (g_fault_by_line_.g_fault_by)
-static _Atomic uint64_t g_prot_by[NVN_WP_N];
-static _Atomic uint64_t g_unhold_calls, g_unhold_pages;
+DM_LINE_ARR(_Atomic uint64_t, g_prot_by, [NVN_WP_N]);
+#define g_prot_by (g_prot_by_line_.g_prot_by)
+DM_LINE(_Atomic uint64_t, g_unhold_calls);
+#define g_unhold_calls (g_unhold_calls_line_.g_unhold_calls)
+DM_LINE(_Atomic uint64_t, g_unhold_pages);
+#define g_unhold_pages (g_unhold_pages_line_.g_unhold_pages)
 DM_LINE(_Atomic uint64_t, g_preps);
 #define g_preps (g_preps_line_.g_preps)
-static _Atomic uint64_t g_adds_total;
-static _Atomic int g_live, g_live_peak;   // number of registered pools and peak (for the memory readout line)
+DM_LINE(_Atomic uint64_t, g_adds_total);
+#define g_adds_total (g_adds_total_line_.g_adds_total)
+DM_LINE(_Atomic int, g_live);   // number of registered pools and peak (for the memory readout line)
+#define g_live (g_live_line_.g_live)
+DM_LINE(_Atomic int, g_live_peak);
+#define g_live_peak (g_live_peak_line_.g_live_peak)
 void nvn_dirty_stat(int *live, int *peak, int *cap) { if (live) *live = atomic_load(&g_live); if (peak) *peak = atomic_load(&g_live_peak); if (cap) *cap = MAX_RANGE; }
-static _Atomic int g_overflow_logged;
+DM_LINE(_Atomic int, g_overflow_logged);
+#define g_overflow_logged (g_overflow_logged_line_.g_overflow_logged)
 DM_LINE(pthread_mutex_t, g_slot_mu, PTHREAD_MUTEX_INITIALIZER);   // Pool creation, retirement and protection serialize descriptor lifetime; the page-fault path does not touch this mutex
 #define g_slot_mu (g_slot_mu_line_.g_slot_mu)
 // Even epochs describe a stable registry. Registration and retirement make the
@@ -110,7 +120,8 @@ static inline uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t deno
     if (!denom) return 0;
     return (ticks / denom) * numer + ((ticks % denom) * numer) / denom;
 }
-static _Atomic int g_busy_red;
+DM_LINE(_Atomic int, g_busy_red);
+#define g_busy_red (g_busy_red_line_.g_busy_red)
 // Wait for this page to leave BUSY. Returns 1 = it has left; 0 = waited past the limit (reported red once). Usable in a signal handler: only atomic reads, mach_absolute_time and sched_yield
 static int busy_wait(range_t *r, uintptr_t p) {
     uint64_t t0 = 0;
@@ -275,7 +286,8 @@ static void stamp_page(range_t *r, uintptr_t p) {
     // must invalidate that cached clock, as the page stays writable until the next upload protects it again. The range's own sequence moves with it (wseq: a value of the clock no other store takes)
     atomic_store(&r->wseq, atomic_fetch_add(&g_now, 1) + 1);
 }
-static _Atomic uint64_t g_sparse_writes;   // writes to pages protected for a placement sparse tile (nvn_dirty_sparse_writes)
+DM_LINE(_Atomic uint64_t, g_sparse_writes);   // writes to pages protected for a placement sparse tile (nvn_dirty_sparse_writes)
+#define g_sparse_writes (g_sparse_writes_line_.g_sparse_writes)
 static void sparse_note(range_t *r, uintptr_t p) { _Atomic uint8_t *sp = atomic_load(&r->sparse); if (sp && atomic_exchange(&sp[p], 0)) atomic_fetch_add(&g_sparse_writes, 1); }
 static void unprotect_page(range_t *r, uintptr_t p, uint64_t *rw_seq, int is_fault) {   // The caller has already changed the state from PROT to BUSY
     uint8_t src = is_fault ? atomic_load_explicit(&r->tag[p], memory_order_relaxed) : 0;
@@ -322,9 +334,13 @@ typedef struct { _Atomic uint64_t seq; _Atomic uint32_t n; ient_t *e; } idx_t;
 static idx_t g_idx[2];
 DM_LINE(_Atomic int, g_idx_cur);     // the buffer readers use
 #define g_idx_cur (g_idx_cur_line_.g_idx_cur)
-static _Atomic int g_idx_on;      // set (release) once both buffers exist and the index lists every live range; read by the hooks (acquire)
+DM_LINE(_Atomic int, g_idx_on);      // set (release) once both buffers exist and the index lists every live range; read by the hooks (acquire)
+#define g_idx_on (g_idx_on_line_.g_idx_on)
 static int g_idx_mode = -1;       // DM_NVN_DIRTY_INDEX, read at the first registration (after env.txt is applied); g_slot_mu held
-static _Atomic uint64_t g_idx_edits, g_idx_ticks;   // index rewrites and their time (mach ticks), for the benchmark
+DM_LINE(_Atomic uint64_t, g_idx_edits);   // index rewrites and their time (mach ticks), for the benchmark
+#define g_idx_edits (g_idx_edits_line_.g_idx_edits)
+DM_LINE(_Atomic uint64_t, g_idx_ticks);
+#define g_idx_ticks (g_idx_ticks_line_.g_idx_ticks)
 static inline uintptr_t ild(_Atomic uintptr_t *v) { return atomic_load_explicit(v, memory_order_relaxed); }
 static inline void ist(_Atomic uintptr_t *v, uintptr_t x) { atomic_store_explicit(v, x, memory_order_relaxed); }
 // Slots whose indexed range overlaps [a, e), at most IDX_HITS of them, in hit[]: how many; -1 when the index cannot answer (off, changing under every try, or too many). Usable in the signal handler
@@ -603,7 +619,10 @@ void nvn_dirty_remove_range(const void *mem) {
 // protection and pool retirement wait meanwhile (g_slot_mu, under which a page cannot become protected); the page-fault path takes no lock and is not held up
 typedef struct { range_t *r; uintptr_t p; uint64_t h; } open_pg;
 static open_pg *g_open; static size_t g_nopen, g_copen;   // the pages nvn_dirty_open opened, by range and then page; g_slot_mu held
-static _Atomic uint64_t g_opened, g_open_changed;
+DM_LINE(_Atomic uint64_t, g_opened);
+#define g_opened (g_opened_line_.g_opened)
+DM_LINE(_Atomic uint64_t, g_open_changed);
+#define g_open_changed (g_open_changed_line_.g_open_changed)
 static uint64_t page_hash(const void *page) {   // xxHash64's rounds over a page's four lanes: a change to any word changes it, and changes to several cancel only by chance (2^-64)
     const uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, *w = page;
     uint64_t a = P1 + P2, b = P2, c = 0, d = -P1;
