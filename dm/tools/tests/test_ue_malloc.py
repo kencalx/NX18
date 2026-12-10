@@ -121,6 +121,30 @@ class FindTest(unittest.TestCase):
         put(img, CTOR + 32, ADDI(8, 8, (allocator & 0xfff) + 8))
         self.assertIsNone(ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)[3])
 
+    def test_direct_tls_calls_detected_and_virtual_callbacks_left_alone(self):
+        def adr(rd, pc, to):
+            imm = to - pc
+            return 0x10000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+        img = image(slot=26, relocated=True)
+        obj = END + 0x6c8
+        cb_alloc, cb_free, set_tls = 0x2080, 0x20c0, 0x3000
+        malloc_ext, free_ext = 0x1800, 0x1900
+        # nninitStartup: load static FMallocBinned3 into x0, bl ctor, then pass (cb_alloc, cb_free) to SetTlsAllocator
+        put(img, CALLER - 8, ADRP(0, CALLER - 8, obj), ADDI(0, 0, obj & 0xfff))
+        put(img, CALLER + 8, adr(0, CALLER + 8, cb_alloc), adr(1, CALLER + 12, cb_free), B(CALLER + 16, set_tls))
+        # Direct tail-branch callbacks (UE 5.5+ devirtualization)
+        put(img, cb_alloc, ADRP(0, cb_alloc, obj), ADDI(0, 0, obj & 0xfff), B(cb_alloc + 8, malloc_ext))
+        put(img, cb_free, ADRP(0, cb_free, obj), ADDI(0, 0, obj & 0xfff), MOVX(1, 8), B(cb_free + 12, free_ext))
+        got = ue_malloc.direct_tls_calls(bytes(img), TEXT, (CALLER + 4,), 26)
+        self.assertEqual(got, ((cb_alloc + 8, 6, 'Malloc'), (cb_free + 12, 10, 'Free')))
+        # UE 4.27 layout maps to slots (3, 7)
+        self.assertEqual(ue_malloc.direct_tls_calls(bytes(img), TEXT, (CALLER + 4,), 19),
+                         ((cb_alloc + 8, 3, 'Malloc'), (cb_free + 12, 7, 'Free')))
+        # Already-virtual callbacks (ldr + ldr + br) are left alone
+        put(img, cb_alloc + 8, LDRX(8, 0, 0), LDRX(8, 8, 6), 0xd61f0100)
+        put(img, cb_free + 12, LDRX(8, 0, 0), LDRX(8, 8, 10), 0xd61f0100)
+        self.assertEqual(ue_malloc.direct_tls_calls(bytes(img), TEXT, (CALLER + 4,), 26), ())
+
 
 if __name__ == '__main__':
     unittest.main()

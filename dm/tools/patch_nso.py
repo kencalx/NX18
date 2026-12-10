@@ -289,10 +289,13 @@ if '[RED] ' in unity_why: print(f'[RED] {NAME}: {unity_why}: the host cannot wri
 # the object its own allocator's vtable there (dm/host/hle_uemalloc.c), whose place and slot layout the fixups table names (UE_MALLOC_VT, UE_MALLOC_SLOT)
 import ue_malloc
 UE_CALLS, UE_VT, UE_SLOT, UE_PUBLISH, ue_why = ue_malloc.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+UE_TLS_CALLS = ue_malloc.direct_tls_calls(bytes(IMG), TEXT_END, UE_CALLS, UE_SLOT) if UE_CALLS else ()
 for _c in UE_CALLS or ():
     cuts.append((_c, bytes(IMG[_c:_c + 4]).hex(), struct.pack('<I', NOP).hex(), f'{ue_why}: the constructor call → nop, gate OBS_UE_MALLOC on it (ue_malloc.py)'))
     struct.pack_into('<I', IMG, _c, NOP)
-if UE_CALLS: print(f'{NAME}: {ue_why}')
+if UE_CALLS:
+    tls_note = f'; virtualized {len(UE_TLS_CALLS)} direct TLS allocator call(s) (' + ', '.join(f'{lbl}@{off:#x}' for off, _, lbl in UE_TLS_CALLS) + ')' if UE_TLS_CALLS else ''
+    print(f'{NAME}: {ue_why}{tls_note}')
 elif ue_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_why[6:]}: Unreal\'s own allocator runs')
 
 # ---- Unity's ALLOC_BUCKET BucketAllocator (main: dm/tools/unity_bucket.py finds its construction by the allocator's name, without a build ID) ----
@@ -1965,6 +1968,11 @@ for off, oid, ow, why in region_obs:
     else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
+for off, slot_idx, label in UE_TLS_CALLS:
+    assert off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'FMallocBinned3 TLS {label} conflicts with a rewrite site {off:#x}'
+    use_area(off); _s = here()
+    emit(LDRX(16, 0, 0)); emit(LDRX(16, 16, slot_idx)); emit(BR(16))
+    put_branch(off, _s)
 
 # ---- Frame step in whole vsyncs (the mains whose patch file has FRAME_STEP: The Legend of Zelda: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0, Hyrule Warriors: Age of Calamity 1.3.0,
 # Paper Mario: The Thousand-Year Door 1.0.1 and ASTRAL CHAIN 1.0.1; host only) ----

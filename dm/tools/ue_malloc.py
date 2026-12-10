@@ -20,6 +20,7 @@ Usage on its own: ue_malloc.py <module>... (what the chain finds in each)"""
 import re, struct, sys, os
 
 LAYOUTS = {19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5', 23: 'Unreal Engine 4.27 with async trim', 26: 'Unreal Engine 5.5 / 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
+LAYOUT_SLOTS = {19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   # getter slot → (Malloc slot, Free slot) in hle_uemalloc.c's k_lay
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
 
@@ -142,6 +143,75 @@ def find(img, text_end, ro_off, data_off, data_end=None):
     publish = publication(word, c, text_end, data_off, len(img) if data_end is None else data_end, rel)
     detail = f', publishes the allocator at {publish[0]:#x} and its address through GOT slot {publish[1]:#x}' if publish else ''
     return tuple(calls), vt, slot, publish, f'FMallocBinned3 ({LAYOUTS[slot]}): its constructor at {c:#x}, called at {", ".join(f"{x:#x}" for x in calls)}; its vtable {vt:#x}, the name getter slot {slot}{detail}'
+
+def _adr_target(w, pc):
+    if (w & 0x9F000000) != 0x10000000: return None
+    imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+    if imm & (1 << 20): imm -= 1 << 21
+    return w & 31, pc + imm
+
+def _pc_addr(word, start, end, reg):
+    """Last PC-relative address formed in `reg` by adr or adrp+add within [start, end)."""
+    page = None
+    val = None
+    for p in range(start, end, 4):
+        w = word(p)
+        adr = _adr_target(w, p)
+        if adr is not None and adr[0] == reg:
+            val = adr[1]; page = None; continue
+        if is_adrp(w, reg):
+            page = adrp_page(w, p); val = None; continue
+        if page is not None and (w & 0xFFC003FF) == (0x91000000 | (reg << 5) | reg):
+            val = page + ((w >> 10) & 0xFFF); page = None; continue
+    return val
+
+def direct_tls_calls(img, text_end, calls, slot):
+    """Devirtualized tail calls in nn::os::SetMemoryAllocatorForThreadLocal's allocate/free callbacks (UE 5.5+ / LTO):
+    right after the static FMallocBinned3 constructor call, nninitStartup passes (cb_alloc, cb_free) in (x0, x1) to a branch/call;
+    when those callbacks load the same static FMallocBinned3 object into x0 and tail-branch directly to MallocExternal/FreeExternal
+    instead of dispatching through [x0]'s vtable, cutting the constructor leaves those direct calls reading an uninitialized struct.
+    → [(branch_site, vtable_slot_index, label), ...] to rewrite into virtual calls through [x0]'s vtable."""
+    if not calls or slot not in LAYOUT_SLOTS: return ()
+    text_end = max(0, min(text_end, len(img))) & ~3
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    malloc_slot, free_slot = LAYOUT_SLOTS[slot]
+    out, seen = [], set()
+    for c in calls:
+        obj = _pc_addr(word, max(0, c - 24), c, 0)
+        if obj is None: continue
+        cb0 = cb1 = None
+        pages = {}
+        for p in range(c + 4, min(text_end, c + 0x80), 4):
+            w = word(p)
+            if w == RET or w == 0: break
+            adr = _adr_target(w, p)
+            if adr is not None and adr[0] in (0, 1):
+                if adr[0] == 0: cb0 = adr[1]
+                else: cb1 = adr[1]
+                pages.pop(adr[0], None); continue
+            if is_adrp(w) and (w & 31) in (0, 1):
+                pages[w & 31] = adrp_page(w, p); continue
+            if (w & 0xFFC00000) == 0x91000000:
+                rd, rn = w & 31, (w >> 5) & 31
+                if rd == rn and rd in pages:
+                    a = pages.pop(rd) + ((w >> 10) & 0xFFF)
+                    if rd == 0: cb0 = a
+                    else: cb1 = a
+                    continue
+            if (w >> 26) in (0x05, 0x25) and cb0 is not None and cb1 is not None:
+                if 0 < cb0 < text_end and cb0 % 4 == 0 and 0 < cb1 < text_end and cb1 % 4 == 0 and cb0 != cb1:
+                    for cb, sidx, label in ((cb0, malloc_slot, 'Malloc'), (cb1, free_slot, 'Free')):
+                        for q in range(cb, min(text_end, cb + 0x80), 4):
+                            wq = word(q)
+                            if wq == RET or wq == 0 or (wq & 0xFFFFFC1F) == 0xD61F0000: break
+                            if (wq >> 26) == 0x05:
+                                imm = (((wq & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
+                                tgt = q + imm
+                                if 0 < tgt < text_end and _pc_addr(word, max(cb, q - 24), q, 0) == obj and q not in seen:
+                                    seen.add(q); out.append((q, sidx, label))
+                                break
+                break
+    return tuple(out)
 
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
