@@ -575,9 +575,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         int press = tu_press_mode() != 0, burst = press && tu_burst_mode() != 0, trim_on = mem_trim_on(), low_trim = press && trim_on && (!getenv("DM_NVN_LOW_TRIM") || atoi(getenv("DM_NVN_LOW_TRIM")));
         // The hysteresis's edges
         CHECK(!tu_burst_next(0, 1ull << 40, 0, 0) && !tu_burst_next(1, 1ull << 40, 0, 0), "burst: with no headroom known (the Mac) never");
-        CHECK(!tu_burst_next(0, 767ull << 20, 3700ull << 20, 0) && tu_burst_next(0, 768ull << 20, 3700ull << 20, 0), "burst: it begins at 768 MB up");
-        CHECK(!tu_burst_next(0, 1149ull << 20, 4096ull << 20, 0) && !tu_burst_next(0, 1149ull << 20, 7089ull << 20, 0) && tu_burst_next(0, 1149ull << 20, 4095ull << 20, 0),
-              "burst: not with 4 GB of headroom or more (issue #2: Splatoon Raiders on an iPad Pro M5 at 7-10 GB)");
+        CHECK(!tu_burst_next(0, 767ull << 20, 2400ull << 20, 0) && tu_burst_next(0, 768ull << 20, 2400ull << 20, 0), "burst: it begins at 768 MB up");
+        CHECK(!tu_burst_next(0, 1149ull << 20, 2560ull << 20, 0) && !tu_burst_next(0, 1149ull << 20, 3500ull << 20, 0) && !tu_burst_next(0, 1149ull << 20, 7089ull << 20, 0) && tu_burst_next(0, 1149ull << 20, 2559ull << 20, 0),
+              "burst: not with 2.5 GB of headroom or more (avoids false bursts in 3.0-3.8 GB steady play)");
         CHECK(tu_burst_next(1, 384ull << 20, 4096ull << 20, 0) && !tu_burst_next(1, 383ull << 20, 4096ull << 20, 0), "burst: it ends under 384 MB up with the headroom over 2,048 MB");
         CHECK(tu_burst_next(1, 0, 2048ull << 20, 9999999999ull) && !tu_burst_next(1, 0, 2048ull << 20, 10000000000ull), "burst: at 2,048 MB or less it ends 10 s after the footprint stopped rising");
         g_tu_fs_n = 0; uint64_t lo = 0;
@@ -604,7 +604,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         captured();
         printf("the 150 s load replayed: the burst from %.1f s to %.1f s, low headroom from %.1f s to %.1f s\n", t_burst, t_burst_end, t_low, t_low_end);
         CHECK(press ? t_low > 3.4 && t_low < 3.8 && t_low_end > 6.0 : t_low < 0, press ? "low headroom from the 1,792 MB crossing, about 2.5 s into the load" : "=0: no low headroom");
-        CHECK(burst ? t_burst > 1.8 && t_burst < 2.2 && t_low - t_burst >= 1.2 : t_burst < 0, burst ? "the burst begins 768 MB into the load, 1.2 s or more before the headroom is low" : "burst off: none begins");
+        CHECK(burst ? t_burst > 2.3 && t_burst < 2.8 && t_low - t_burst >= 0.8 : t_burst < 0, burst ? "the burst begins once headroom crosses 2,560 MB during the load, ~1 s before low headroom" : "burst off: none begins");
         CHECK(!burst || (t_burst_end >= t_low_end && t_burst_end < 7.4), "and ends once the footprint stopped rising and the headroom is over 2,240 MB");
         { char ln[2048];
           const char *b0 = line_with(g_log, "(DM_NVN_RT_DEAD_BURST): a load burst, the footprint up ", ln, sizeof ln);
@@ -653,9 +653,9 @@ int main(int argc, char **argv) { @autoreleasepool {
             at(5004); tex_mtl(&r); at(5005); drawn(tex_mtl(&rn));
         }
         submissions();
-        memory(4100, 4091, 300200); due(5002, 6);
+        memory(3400, 4791, 300200); due(5002, 6);
         CHECK(!g_tu_burst && shared(wo[0]), "steady: no burst, an old target unused 100 ms stays");
-        memory(3200, 4991, 300400); due(5006, 6);   // 1,000 MB up within 0.4 s, the headroom 3,200 MB (not low)
+        memory(2400, 5791, 300400); due(5006, 6);   // 1,000 MB up within 0.4 s, the headroom 2,400 MB (< 2,560 MB, not low)
         CHECK(g_tu_burst == burst && !g_tu_low && g_tu_burst_lines == bl0 + (uint64_t)burst, burst ? "1,000 MB up within 2 s: a burst, its line, the headroom not low" : "burst off: none");
         int ogone = 1; for (int k = 0; k < NOB; k++) ogone &= !shared(wo[k]);
         CHECK(burst ? ogone && g_tu_press_n == pn0 + NOB && (g_tu_pend.why & 4) && !(g_tu_pend.why & 1) : !ogone && g_tu_press_n == pn0,
@@ -664,14 +664,14 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK(shared(wl) && tex_get(l.serial) == wl, "L, which nothing drew over, stays");
         // Q: read at 5010, in the first of four 600 ms frames, then drawn over
         @autoreleasepool { at(5007); q = target(&pool, 107041, (48 << 20) + (10 << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&q)); qn = target(&pool, 107042, (48 << 20) + (10 << 16), NVN_FORMAT_R32F, 64); }
-        memory(3150, 5041, 300600); due(5008, 6);
+        memory(2350, 5841, 300600); due(5008, 6);
         CHECK(shared(tex_get(r.serial)) != burst, burst ? "unused 300 ms, R goes" : "burst off: R stays");
-        memory(3100, 5091, 300800); due(5010, 1); @autoreleasepool { at(5011); tex_mtl(&q); at(5012); drawn(tex_mtl(&qn)); }
-        submissions(); memory(2900, 5300, 301400); due(5016, 1); memory(2700, 5500, 302000); due(5022, 1); memory(2600, 5700, 302600); due(5028, 1);
+        memory(2300, 5891, 300800); due(5010, 1); @autoreleasepool { at(5011); tex_mtl(&q); at(5012); drawn(tex_mtl(&qn)); }
+        submissions(); memory(2100, 6100, 301400); due(5016, 1); memory(1950, 6300, 302000); due(5022, 1); memory(1850, 6500, 302600); due(5028, 1);
         CHECK(!burst || (g_tu_burst && !g_tu_low), "the footprint still rising (659 MB over the last 2 s), the headroom not low: the burst goes on");
         CHECK(shared(tex_get(q.serial)) && shared(wl), "Q, used in the last 4 frames, stays though unused 1.6 s; L stays");
-        // The burst ends: the rise under 384 MB over the last 2 s, with the headroom over 2,560 MB
-        memory(3100, 5091, 303000); due(5032, 6);
+        // The burst ends: the rise under 384 MB over the last 2 s, with the headroom over 2,240 MB
+        memory(2400, 5791, 303000); due(5032, 6);
         CHECK(!g_tu_burst && g_tu_burst_lines == bl0 + 2 * (uint64_t)burst, burst ? "the footprint down again with 3,100 MB of headroom: the burst over, its line" : "burst off: no line");
         CHECK(shared(wl), "L stays through it all");
         @autoreleasepool { at(5033); pp = target(&pool, 107051, (48 << 20) + (11 << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&pp)); at(5034); ppn = target(&pool, 107052, (48 << 20) + (11 << 16), NVN_FORMAT_R32F, 64); drawn(tex_mtl(&ppn)); }
@@ -692,9 +692,9 @@ int main(int argc, char **argv) { @autoreleasepool {
             @autoreleasepool { at(5300); ab = target(&pool, 107061, (48 << 20) + (12 << 16), NVN_FORMAT_RGBA8, 64); drawn(tex_mtl(&ab)); at(5301); abn = target(&pool, 107062, (48 << 20) + (12 << 16), NVN_FORMAT_R32F, 64); drawn(tex_mtl(&abn)); }
             submissions();
             uint64_t pa = g_tu_press_n;
-            atomic_store(&g_ab_phase, 0); g_tu_fs_n = 0; memory(4000, 4191, 500000); due(5302, 6); memory(3100, 5091, 500400); due(5306, 6);
+            atomic_store(&g_ab_phase, 0); g_tu_fs_n = 0; memory(3300, 4891, 500000); due(5302, 6); memory(2400, 5791, 500400); due(5306, 6);
             CHECK(g_tu_burst && shared(tex_get(ab.serial)) && g_tu_press_n == pa, "ab phase 0: the burst is followed, A (unused 500 ms) stays at the usual wait");
-            atomic_store(&g_ab_phase, 1); memory(3100, 5091, 500600); due(5308, 6);
+            atomic_store(&g_ab_phase, 1); memory(2400, 5791, 500600); due(5308, 6);
             CHECK(!shared(tex_get(ab.serial)) && g_tu_press_n == pa + 1, "ab phase 1: it goes at the pressure wait");
             mtl_tex_release(&ab); mtl_tex_release(&abn);
             g_tu_burst_mode = m0; g_ab_len = len0; atomic_store(&g_ab_phase, ph0);
@@ -702,16 +702,16 @@ int main(int argc, char **argv) { @autoreleasepool {
         // Clean burst end outside low headroom steps g_tu_shift back down so burst backoff cannot stay pinned at 2.4 s when headroom stays above TU_LOW_HEADROOM
         if (burst) {
             g_tu_fs_n = 0; g_tu_low = 0; g_tu_burst = 0; g_tu_shift = 3; g_tu_bo_from = 0; g_tu_bo_at = 0;
-            memory(4000, 4191, 600000); due(5400, 6);
-            memory(3100, 5091, 600400); due(5404, 6);
+            memory(3300, 4891, 600000); due(5400, 6);
+            memory(2400, 5791, 600400); due(5404, 6);
             CHECK(g_tu_burst && !g_tu_low && g_tu_shift == 3, "burst backoff recovery: burst starts at step 3 outside low headroom");
-            memory(3600, 4591, 603000); due(5430, 6);
+            memory(2900, 5291, 603000); due(5430, 6);
             CHECK(!g_tu_burst && !g_tu_low && g_tu_shift == 2, "burst backoff recovery: clean burst end steps g_tu_shift down from 3 to 2");
             // A recent backoff step (< 5 s ago) does not immediately step back down on burst end
             g_tu_fs_n = 0; g_tu_shift = 2; g_tu_bo_from = 2; g_tu_bo_at = 5500;
-            memory(4000, 4191, 610000); due(5500, 6);
-            memory(3100, 5091, 610400); due(5504, 6);
-            memory(3600, 4591, 613000); due(5530, 6);
+            memory(3300, 4891, 610000); due(5500, 6);
+            memory(2400, 5791, 610400); due(5504, 6);
+            memory(2900, 5291, 613000); due(5530, 6);
             CHECK(!g_tu_burst && g_tu_shift == 2, "burst backoff recovery: burst ending within 5 s of a backoff step keeps g_tu_shift");
             g_tu_shift = 0; g_tu_bo_from = 0; g_tu_bo_at = 0;
         }

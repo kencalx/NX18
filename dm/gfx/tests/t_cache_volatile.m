@@ -415,6 +415,10 @@ int main(int argc, char **argv) { @autoreleasepool {
         g_rh_avail = fake_cv_hr;
         g_fake_cv_hr = 3500ull * MB; g_cv_hr_at = 0;
         CHECK("hr floor: >= 3 GB headroom raises cv_idle_ns to 2.0 s", cv_idle_ns() == 2000000000ull);
+        os_unfair_lock_lock(&g_cv_bo_lk); g_cv_bo_cnt = 0; g_cv_bo_win_ns = 0; g_cv_bo_last_ns = 0; atomic_store(&g_cv_idle_ns, CV_IDLE_NS); os_unfair_lock_unlock(&g_cv_bo_lk);
+        for (int i = 0; i < CV_BO_EMPTIES; i++) cv_note_empty();
+        CHECK("hr floor + backoff: first purge storm at 2.0 s floor jumps straight to CV_IDLE_MAX_NS (4.0 s)", cv_idle_ns() == CV_IDLE_MAX_NS);
+        os_unfair_lock_lock(&g_cv_bo_lk); g_cv_bo_cnt = 0; g_cv_bo_win_ns = 0; g_cv_bo_last_ns = 0; atomic_store(&g_cv_idle_ns, CV_IDLE_NS); os_unfair_lock_unlock(&g_cv_bo_lk);
         g_fake_cv_hr = 2500ull * MB; g_cv_hr_at = 0;
         CHECK("hr floor: 2..3 GB headroom sets cv_idle_ns to 1.0 s", cv_idle_ns() == 1000000000ull);
         g_fake_cv_hr = 1500ull * MB; g_cv_hr_at = 0;

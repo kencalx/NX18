@@ -1308,7 +1308,7 @@ static void cv_note_empty(void) {
     g_cv_bo_last_ns = now;
     if (++g_cv_bo_cnt >= CV_BO_EMPTIES) {
         g_cv_bo_cnt = 0; g_cv_bo_win_ns = now;
-        prev = atomic_load_explicit(&g_cv_idle_ns, memory_order_relaxed);
+        prev = MAX(atomic_load_explicit(&g_cv_idle_ns, memory_order_relaxed), cv_hr_floor_ns());
         if (prev < CV_IDLE_MAX_NS) {
             next = MIN(prev * 2, CV_IDLE_MAX_NS);
             atomic_store_explicit(&g_cv_idle_ns, next, memory_order_relaxed);
@@ -4571,6 +4571,7 @@ void mtl_sub_begin(void) {
     treg_sampled_pkg_notes();
     reup_limit_set(UINT64_MAX);   // none until the queue gives this submission's (mtl_sub_cpu_limit)
     sub_cut_begin();
+    uint64_t lm0 = lft_begin();
     defer_drain();
     rh_trim();
     sp_vol_sweep();   // DM_NVN_SPARSE_VOLATILE: empty sparse tile heaps go volatile
@@ -4583,6 +4584,7 @@ void mtl_sub_begin(void) {
     fb_trim_idle();
     bcrt_trim_idle();
     { int lv = atomic_exchange(&g_trim_req, 0); if (lv) mtl_trim_at(lv, g_fence + 1); }   // memory pressure: the next submission's fence, after which no present or submission committed so far reads what goes
+    lft_end(LFT_MAINT, lm0);
     mtl_prepare();   // done by then in the submit entry; the replay tool (nvn_replay) reaches it here
     if (atomic_load_explicit(&g_warm_late_state, memory_order_relaxed) == 1) warm_late_tick();   // a run that never presents starts the shader-only lines after a while
     if (atomic_load_explicit(&g_cpass, memory_order_relaxed) == 1) atomic_fetch_add_explicit(&g_cpass_subs, 1, memory_order_relaxed);   // and the compaction's captures (compact_ready)
@@ -4608,7 +4610,7 @@ void mtl_sub_begin(void) {
     if (alloc_i < 0 && g_alloc_n < ALLOC_MAX) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
         g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
         alloc_i = g_alloc_n++; g_alloc_grown++; }
-    if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); }
+    if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; uint64_t lw0 = lft_begin(); mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); lft_end(LFT_WAIT, lw0); }
     if (allocprof_level() == 2) {   // the GPU is done with this allocator (picked free, or waited for): what it holds is the last submission encoded with it
         if (g_alloc4[alloc_i].allocatedSize) { uint64_t z = g_alloc4[alloc_i].allocatedSize; g_cm_sub_n++; g_cm_sub_sum += z; if (z > g_cm_sub_max) g_cm_sub_max = z;
             int hb = 0; while (hb < 6 && z >= (4ull << 20) << hb) hb++; g_cm_hist[hb]++; }
@@ -5898,23 +5900,27 @@ static void cb_commit(DmCommitFB *o, int end) {   // end: the submission ends wi
     rec_commit(g_cb, o, end); g_cbgen++;
 }
 uint64_t mtl_sub_commit(void) {
+    uint64_t lc0 = lft_begin();
     lc_land();   // clears still waiting (the command list ends with them)
     rp_flush(); ubd_land();
     g_ts_pend = -1;   // nothing after it: the last segment's end is the command buffer's own (rep_ticks)
     cb_seal();   // before the fence and the writes it counts
+    lft_end(LFT_COMMIT, lc0);
     g_cut_copy = 0;
+    uint64_t lm0 = lft_begin();
     ghost_commit();   // idle finalized-texture entries above 512, or all of them at low headroom, go behind this submission's fence
     shared_idle_commit();   // shared textures kept by the sharing table alone and long unused go behind this fence too (DM_NVN_SHARED_IDLE)
     tex_idle_commit();   // at low headroom, live textures idle for 3 s whose storage holds their content go behind this fence too (DM_NVN_IDLE_TEX_MB)
     treg_res_check();   // DM_RES_CHECK=1: no gone ID caches a view, and the pool tables this submission validated name only what their IDs hold
     treg_finish_submission();   // Late descriptor views retire behind this submission's fence.
     void dlss_retire_drain(void); dlss_retire_drain();   // finalized DLSS networks' scalers retire behind this submission's fence
+    lft_end(LFT_MAINT, lm0);
     rt_preserve_bound();   // The game may reuse completed command memory; queue bindings must not point into its texture snapshots.
     queue_program_preserve(); // Submitted metadata may retire while these programs remain bound.
     // The post ring holds the completion writes of POST_RING submissions. With a frame's submissions sharing one allocator (and a visibility buffer taken only by a pass that counts
     // samples) nothing else bounds how many are in flight: signal_events split makes one per GPU event signal, and t_wait_event's 400 signals overran the ring ("never ran").
     // So a submission whose slot still holds a fence the GPU has not completed waits for it here (on the wait ledger as the post ring: as the allocator's it disagreed with g_alloc_waits)
-    if (g_fence + 1 > POST_RING && g_done < g_fence + 1 - POST_RING) mtl_wait_at(g_fence + 1 - POST_RING, UINT64_MAX, WS_POST);
+    if (g_fence + 1 > POST_RING && g_done < g_fence + 1 - POST_RING) { uint64_t lw0 = lft_begin(); mtl_wait_at(g_fence + 1 - POST_RING, UINT64_MAX, WS_POST); lft_end(LFT_WAIT, lw0); }
     uint64_t fence = ++g_fence;
     if (vis_pending()) post(vis_op(VIS_FOLD, 0, 0));   // this submission's slots after its last report: read at its completion (Occlusion queries)
     gw_commit(fence); rc_commit(fence);
@@ -5952,6 +5958,7 @@ uint64_t mtl_sub_commit(void) {
     void arena_commit(uint64_t fence); arena_commit(fence);
     if (g_gp_state == 1 && !gp_active()) { int gn = g_gp_n; gp_lab *gl = malloc(sizeof(gp_lab) * (gn ? gn : 1)); memcpy(gl, g_gp_lab, sizeof(gp_lab) * gn); uint64_t gf = g_gp_frame; g_gp_state = 2; atomic_store(&g_gp_busy, 1);
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; fb_in("GPU profile report"); gp_report(gn, gl, gf); fb_out(); }]; }
+    uint64_t lc1 = lft_begin();
     cb_commit(o, 1);   // the stores it holds come before any later upload batch (gsb_held)
     if (!lost_test) rec_signal(g_ev, fence);
     // With the encode thread the records go to it and the replay goes on with the next submission: what comes after it on the queue is a record too (the next submission's commits,
@@ -5969,6 +5976,7 @@ uint64_t mtl_sub_commit(void) {
     defer_idle_commit();   // a feedback handler that drained since this submission's own commit saw it open
     g_commit_blocks = nil;
     objc_autoreleasePoolPop(g_sub_pool); g_sub_pool = NULL;
+    lft_end(LFT_COMMIT, lc1);
     return fence;
 }
 
@@ -8735,8 +8743,7 @@ static void up_begin(void) {
     // The slot's last batch may still be only a commit record in the encode thread's current block (rec_commit_upload), which is handed over when it fills or the submission drains:
     // waiting without handing it over waited for a batch never committed. Little Nightmares II's first render passes zero-filled enough new targets to come round to a slot within one
     // block, and its RHI thread waited for good inside nvnQueueSubmitCommands (the removed classic queue's command buffers drained before they waited for the same reason)
-    if (atomic_load(&g_up_alloc_busy[slot])) rec_publish();
-    up_wait_zero(&g_up_alloc_busy[slot], WS_UPALLOC);
+    if (atomic_load(&g_up_alloc_busy[slot])) { uint64_t lw0 = lft_begin(); rec_publish(); up_wait_zero(&g_up_alloc_busy[slot], WS_UPALLOC); lft_end(LFT_WAIT, lw0); }
     atomic_store(&g_up_alloc_busy[slot], 1); g_up_cur_slot = slot;
     g_up_batch_bytes = g_up_src_bytes = 0; g_up_over_used = 0;
     [g_up_alloc4[slot] reset];
@@ -10542,7 +10549,71 @@ static int mem_any(const uint8_t *p, uint64_t n) {   // whether any byte is non-
     for (; i < n; i++) if (p[i]) return 1;
     return 0;
 }
-static int tex_mem_any(const tex_t *t) { int pf = pf_enter(PF_SCAN); uint8_t *pp; int any = mem_any(tex_src(t, t->L.size, &pp), t->L.size); free(pp); pf_leave(pf); return any; }
+// File-backed guest storage zero-scan (DM_GUEST_FILE): scan resident pages first (mincore) so a texture with any non-zero in-core byte returns 1 with zero disk I/O;
+// if all resident pages are zero and non-resident pages remain, issue chunked F_RDADVISE (dm_guest_file_advise) before reading each cold chunk so APFS clusters the reads
+// instead of faulting 367-610 cold 16 KB pages serially on the replay thread (Ocarina of Time iPhone 18 Pro Max AUWY-2K2L: f1306 29.7 ms, f2961 54.5 ms inside pool_walk).
+static int mem_any_file(const uint8_t *p, uint64_t n) {
+    if (!p || !n) return 0;
+    const uintptr_t pg = (uintptr_t)getpagesize();
+    if (n < 65536 || (g_fwire_backed_hook ? g_fwire_backed_hook(p, (size_t)n) : dm_guest_file_backed(p, (size_t)n)) != 1) return mem_any(p, n);
+    const uintptr_t a = (uintptr_t)p, e = a + (uintptr_t)n;
+    const uintptr_t lo = a & ~(pg - 1), hi = (e + pg - 1) & ~(pg - 1);
+    const size_t chunk_pages = 256;   // 4 MB on iOS (16 KB pages), 1 MB on macOS (4 KB pages)
+    char vec[256];
+    int has_cold = 0; uintptr_t cold_lo = hi, cold_hi = lo;
+    // Pass 1: resident pages only — zero disk I/O when any resident byte is non-zero
+    for (uintptr_t cur = lo; cur < hi;) {
+        size_t np = (size_t)((hi - cur) / pg);
+        if (np > chunk_pages) np = chunk_pages;
+        if (mincore((void *)cur, np * pg, vec) != 0) return mem_any(p, n);
+        for (size_t i = 0; i < np; i++) {
+            uintptr_t pa = cur + i * pg, pb = pa + pg;
+            if (vec[i] & MINCORE_INCORE) {
+                uintptr_t sa = pa < a ? a : pa, sb = pb > e ? e : pb;
+                if (mem_any((const uint8_t *)sa, (uint64_t)(sb - sa))) return 1;
+            } else {
+                if (!has_cold) cold_lo = pa;
+                cold_hi = pb; has_cold = 1;
+            }
+        }
+        cur += np * pg;
+    }
+    if (!has_cold) return 0;
+    // Pass 2: cold file-backed pages remain — advise each chunk with F_RDADVISE, then scan the full chunk (safe even if another thread faulted a cold page in between Pass 1 and Pass 2)
+    for (uintptr_t cur = cold_lo; cur < cold_hi;) {
+        size_t np = (size_t)((cold_hi - cur) / pg);
+        if (np > chunk_pages) np = chunk_pages;
+        if (mincore((void *)cur, np * pg, vec) == 0) {
+            uintptr_t clo = 0, chi = 0;
+            for (size_t i = 0; i < np; i++) {
+                if (!(vec[i] & MINCORE_INCORE)) {
+                    uintptr_t pa = cur + i * pg;
+                    if (!clo) clo = pa;
+                    chi = pa + pg;
+                }
+            }
+            if (chi > clo) {
+                if (g_fwire_advise_hook) g_fwire_advise_hook((const void *)clo, (size_t)(chi - clo));
+                else dm_guest_file_advise((const void *)clo, (size_t)(chi - clo));
+            }
+        }
+        uintptr_t sa = cur < a ? a : cur, sb = cur + np * pg > e ? e : cur + np * pg;
+        if (mem_any((const uint8_t *)sa, (uint64_t)(sb - sa))) return 1;
+        cur += np * pg;
+    }
+    return 0;
+}
+static int tex_mem_any(const tex_t *t) {
+    uint64_t ls0 = lft_begin();
+    int pf = pf_enter(PF_SCAN);
+    uint8_t *pp;
+    const uint8_t *src = tex_src(t, t->L.size, &pp);
+    int any = pp ? mem_any(src, t->L.size) : mem_any_file(src, t->L.size);
+    free(pp);
+    pf_leave(pf);
+    lft_end(LFT_SCAN, ls0);
+    return any;
+}
 // Stale storage read as floating-point texels. A render target placed in CPU_NO_ACCESS memory that held other data (Splatoon 3 12.0.0's environment-probe arrays, RG11B10F, over
 // reused storage) starts as that data on the Switch too; the game renders faces with SRC_ALPHA / ONE_MINUS_SRC_ALPHA blending and alpha 1, and Maxwell's float blender (SET_BLEND_FLOAT_OPTION:
 // zero times anything is zero) drops the old value even where it decodes as NaN. Metal computes NaN x 0 = NaN, so any stale NaN stays and spreads through reflections. Workaround for Metal's
@@ -14904,11 +14975,13 @@ static const char *const g_tw_name[TW_N] = {"could go", "no texture ID", "ID gon
     "storage the GPU wrote"};
 // DM_NVN_IDLE_TEX_POOL (on by default, gated on g_seen_buf != nil): allow idle eviction of read-only CPU/packaged textures named by a pool table (tt1 != 0)
 // once g_seen_buf proves no shader sampled them for TIDLE_POOL_DS (30 s); capped per sweep (< SER_NOTES) so pool_walk stays on the fast O(k) COW patch path.
-// DM_NVN_IDLE_TEX_STANDIN (on by default): synthesize a tiny stand-in at eviction time while storage pages are still warm, preventing 1-frame black pops on reload without area-load page-in stalls.
+// DM_NVN_IDLE_TEX_STANDIN (follows DM_NVN_POOL_STANDIN by default — off; =1 forces on): under DM_GUEST_FILE, textures idle >= 30 s are already evicted to APFS, so synthesizing
+// stand-ins via pool_stand_scan caused 17-24 ms off-CPU replay hitches on cut-down nvn_deswizzle_pick reads (40.6 ms for 14 stand-ins, 0 hits on iPhone 18 Pro Max AUWY-2K2L).
 enum { TIDLE_POOL_DS = 300, TIDLE_MAX_POOL_PER_SWEEP = 256 };
 static int g_tidle_pool = -1, g_tidle_stand = -1;
+static int stand_on(void);
 static int tidle_pool_on(void) { if (g_tidle_pool < 0) { const char *e = getenv("DM_NVN_IDLE_TEX_POOL"); g_tidle_pool = !e || !*e || atoi(e) != 0; } return g_tidle_pool; }
-static int tidle_pool_stand_on(void) { if (g_tidle_stand < 0) { const char *e = getenv("DM_NVN_IDLE_TEX_STANDIN"); g_tidle_stand = !e || !*e || atoi(e) != 0; } return g_tidle_stand; }
+static int tidle_pool_stand_on(void) { if (g_tidle_stand < 0) { const char *e = getenv("DM_NVN_IDLE_TEX_STANDIN"); g_tidle_stand = (e && *e) ? (atoi(e) != 0) : stand_on(); } return g_tidle_stand; }
 static int stand_make(int id_);
 static void stand_enqueue_locked(int id_);
 static uint64_t pool_tex_size(const tex_t *t);
@@ -22405,7 +22478,10 @@ static uint64_t pool_gpu_(int samp, int dtt, int dpf, int base, __unsafe_unretai
             if (m->reg == rg && m->ser == sg && m->sub == g_sub_serial && m->pgen == g_psnap_gen && (!m->left || m->frame == atomic_load(&g_cur_frame))) { g_pw_how = PW_MEMO; *out = m->buf; return m->gpu; }
             break; }
     }
-    g_pool_walk = 1; uint64_t r = pool_walk(samp, dtt, dpf, base, out); g_pool_walk = 0; return r;
+    uint64_t lp0 = lft_begin();
+    g_pool_walk = 1; uint64_t r = pool_walk(samp, dtt, dpf, base, out); g_pool_walk = 0;
+    lft_end(LFT_POOLW, lp0);
+    return r;
 }
 // DM_RES_CHECK=1 (diagnostic), at each submission's commit, before its late views retire (upstream 6c402c401, OoT #1810 GPU page faults): a gone ID (its memory pool finalized,
 // treg_gone) that still caches a view, and, in each texture pool table this submission validated and still current (built or patched at the registration and serial generations
@@ -22798,7 +22874,7 @@ static uint64_t tu_burst_rise(uint64_t t, uint64_t fp, uint64_t *lo) {
 // stretches with 7-10 GB of headroom (the footprint up 828-1,149 MB in 2 s), released up to 5.1 GB of targets drawn over at 0.3 s, 80 of them made again within 10 s, and its
 // frames ran 40-104 ms while that went on (each of the three stutters the player reported began at a burst). Ocarina's load that the burst is for began at about 3.7 GB, and a
 // burst that takes the headroom under 4 GB is caught then (the check runs every TU_HR_EVERY_NS while the rise of the last 2 s lasts)
-static const uint64_t TU_BURST_HEADROOM = 4096ull << 20;
+static const uint64_t TU_BURST_HEADROOM = 2560ull << 20;
 static int tu_burst_next(int on, uint64_t rise, uint64_t avail, uint64_t quiet_ns) {
     if (!avail) return 0;   // no headroom known: never (the Mac, the Simulator)
     if (!on) return rise >= TU_BURST_RISE && avail < TU_BURST_HEADROOM;
@@ -22990,7 +23066,7 @@ static void tu_tick(void) {   // when a submission begins; with DM_NVN_RT_DEAD=a
                                  (unsigned long long)(TU_LOW_HEADROOM >> 20), (unsigned long long)(TU_HEADROOM_OK >> 20), TU_PRESS_EVERY * 100, TU_PRESS_REMADE_DS / 10);
         if (tu_press_mode()) MLOG("DM_NVN_RT_DEAD_PRESSURE: render targets drawn over and unused for %d ms (and the last %d frames) are released at a memory warning%s, and freed, not kept for reuse",
                                   TU_PRESS_IDLE * 100, TU_PRESS_FRAMES, lowh);
-        if (tu_press_mode() && g_rh_avail) MLOG("DM_NVN_RT_DEAD_BURST: %s", tu_burst_mode() ? "the same wait from a load burst on (the footprint up 768 MB or more within 2 s with the headroom under 4,096 MB), until it is over" : "off (=0): no load-burst wait");
+        if (tu_press_mode() && g_rh_avail) MLOG("DM_NVN_RT_DEAD_BURST: %s", tu_burst_mode() ? "the same wait from a load burst on (the footprint up 768 MB or more within 2 s with the headroom under 2,560 MB), until it is over" : "off (=0): no load-burst wait");
     }
     static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
     g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;

@@ -22,6 +22,9 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } else printf("PASS: %s\n", label); } while (0)
+static int g_scan_adv_calls; static size_t g_scan_adv_bytes;
+static int test_scan_backed(const void *p, size_t n) { (void)p; (void)n; return 1; }
+static uint64_t test_scan_advise(const void *p, size_t n) { (void)p; g_scan_adv_calls++; g_scan_adv_bytes += n; return n; }
 
 static NVNmemoryPool tpool, cpool; static uint8_t *tmem, *cmem; static size_t tnext; static NVNcommandBuffer cmd;
 static unsigned K;
@@ -245,6 +248,42 @@ int main(void) { @autoreleasepool {
         int w = nvn_lft_text(line, sizeof line, &z);
         printf("long-frame split: %s\n", line);
         CHECK(w == (int)strlen(line) && !strcmp(line, "; replay split: textures made 3, 120.4 ms (2.1 in uploads); lock waits 4, 210.0 ms; encode-thread waits 1.2 ms"), "the line's part names each part with a count");
+        z.n[LFT_MAINT] = 6; z.ns[LFT_MAINT] = 300000; z.n[LFT_COMMIT] = 6; z.ns[LFT_COMMIT] = 400000; z.n[LFT_SCAN] = 3; z.ns[LFT_SCAN] = 200000;
+        w = nvn_lft_text(line, sizeof line, &z);
+        CHECK(!strstr(line, "sub maint") && !strstr(line, "sub commit") && !strstr(line, "mem scans"), "sub maint / sub commit / mem scans stay silent under 0.5 ms");
+        z.ns[LFT_MAINT] = 12500000; z.n[LFT_POOLW] = 2; z.ns[LFT_POOLW] = 3400000; z.ns[LFT_SCAN] = 4800000;
+        w = nvn_lft_text(line, sizeof line, &z);
+        CHECK(strstr(line, "sub maint 6, 12.5 ms") && strstr(line, "pool walks 2, 3.4 ms") && strstr(line, "mem scans 3, 4.8 ms"), "sub maint, pool walks, and mem scans print when >= 0.5 ms");
+        // Verify tidle_pool_stand_on() follows stand_on() (off by default unless DM_NVN_IDLE_TEX_STANDIN=1 or DM_NVN_POOL_STANDIN=1)
+        g_tidle_stand = -1;
+        CHECK(tidle_pool_stand_on() == stand_on(), "tidle_pool_stand_on defaults to stand_on()");
+        // Verify mem_any_file: resident-first avoids advising cold pages when a resident byte is non-zero, and advises cold pages before scanning all-zero ranges
+        size_t msz = 128 * 1024;
+        uint8_t *mbuf = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(mbuf != MAP_FAILED, "mem_any_file test buffer mapped");
+        if (mbuf != MAP_FAILED) {
+            int (*prev_bk)(const void *, size_t) = g_fwire_backed_hook;
+            uint64_t (*prev_adv)(const void *, size_t) = g_fwire_advise_hook;
+            g_fwire_backed_hook = test_scan_backed;
+            g_fwire_advise_hook = test_scan_advise;
+            // Untouched anonymous pages are non-resident in mincore: Pass 2 must advise them before scanning
+            g_scan_adv_calls = 0; g_scan_adv_bytes = 0;
+            CHECK(mem_any_file(mbuf, msz) == 0 && g_scan_adv_calls >= 1 && g_scan_adv_bytes == msz, "mem_any_file advises cold zero pages and returns 0");
+            // Now all pages are resident (zero): Pass 1 returns 0 without advising
+            g_scan_adv_calls = 0; g_scan_adv_bytes = 0;
+            CHECK(mem_any_file(mbuf, msz) == 0 && g_scan_adv_calls == 0, "mem_any_file scans all-resident zero pages without advising");
+            // Fresh mapping where only the last page is resident and non-zero: Pass 1 finds it with 0 advise calls
+            uint8_t *mbuf2 = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mbuf2 != MAP_FAILED) {
+                mbuf2[msz - 1] = 0x5a;
+                g_scan_adv_calls = 0; g_scan_adv_bytes = 0;
+                CHECK(mem_any_file(mbuf2, msz) == 1 && g_scan_adv_calls == 0, "mem_any_file finds resident non-zero tail byte without advising cold head");
+                munmap(mbuf2, msz);
+            }
+            g_fwire_backed_hook = prev_bk;
+            g_fwire_advise_hook = prev_adv;
+            munmap(mbuf, msz);
+        }
         char tiny[24]; w = nvn_lft_text(tiny, sizeof tiny, &z);
         CHECK(w == (int)sizeof tiny - 1 && strlen(tiny) == sizeof tiny - 1, "a short buffer is cut, not overrun");
     }

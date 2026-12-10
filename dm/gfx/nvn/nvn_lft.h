@@ -6,12 +6,17 @@
 //   LFT_MD    textures left without their top levels (DM_NVN_MIP_DROP) made whole again for a host use (md_whole: an upload each)
 //   LFT_RES   residency adds (res_add); LFT_RESC the residency set's commits on the replay thread (the kernel's part, res_commit)
 //   LFT_LOCK  the replay's waits for the host's locks (g_mu, g_smu, g_rmu, g_res_mu, g_res_commit_mu), read only when a lock is held by another thread (a try first)
+//   LFT_MAINT submission maintenance (defer_drain, rh_trim, tu_tick, res_trickle, mtl_trim_at, ghost/shared/idle-tex sweeps); printed only when >= 0.5 ms
+//   LFT_POOLW bindless pool-table walks/patches on memo miss (pool_walk); printed only when >= 0.5 ms
+//   LFT_COMMIT submission seal/commit/autorelease teardown (cb_seal, cb_commit, autoreleasePoolPop); printed only when >= 0.5 ms
+//   LFT_WAIT  replay GPU/slot waits (WS_ALLOC, WS_POST, WS_UPALLOC); printed only when >= 0.5 ms
+//   LFT_SCAN  CPU storage zero-scans (tex_mem_any); printed only when >= 0.5 ms
 // A part may hold another (a lock wait inside a texture's making counts in both); up[k] is the part of k inside a texture upload (pkg_upload), whose time the line already
 // gives. drain_ns: the replay's waits for the encode thread (rec_drain). Logging only
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
-enum { LFT_TEX, LFT_SWZ, LFT_MD, LFT_RES, LFT_RESC, LFT_LOCK, LFT_N };
+enum { LFT_TEX, LFT_SWZ, LFT_MD, LFT_RES, LFT_RESC, LFT_LOCK, LFT_MAINT, LFT_POOLW, LFT_COMMIT, LFT_WAIT, LFT_SCAN, LFT_N };
 typedef struct { uint64_t ns[LFT_N], n[LFT_N], up[LFT_N], drain_ns; } nvn_lft;
 void mtl_lft_take(nvn_lft *out);
 // The replay's page-ins by the part of its work that was running (nvn_mtl.m pf_*): the process's page-in count (task_info TASK_EVENTS_INFO) read at each change of part while a
@@ -33,14 +38,14 @@ static inline int nvn_pf_text(char *out, size_t n, const uint64_t pf[PF_N]) {
 // The line's part, into out (n bytes): every part with a count, in the order above, when they come to 0.5 ms or more together (with the encode-thread waits); "" otherwise.
 // Returns the characters written
 static inline int nvn_lft_text(char *out, size_t n, const nvn_lft *l) {
-    static const char *const name[LFT_N] = {"textures made", "CPU deswizzle", "mip-dropped textures made whole", "residency adds", "residency commits", "lock waits"};
+    static const char *const name[LFT_N] = {"textures made", "CPU deswizzle", "mip-dropped textures made whole", "residency adds", "residency commits", "lock waits", "sub maint", "pool walks", "sub commit", "slot waits", "mem scans"};
     if (!n) return 0;
     out[0] = 0;
-    uint64_t sum = l->drain_ns; for (int k = 0; k < LFT_N; k++) sum += l->ns[k];
+    uint64_t sum = l->drain_ns; for (int k = 0; k < LFT_N; k++) if (k < LFT_MAINT || l->ns[k] >= 500000) sum += l->ns[k];
     if (sum < 500000) return 0;
     int o = snprintf(out, n, "; replay split:");
     for (int k = 0; k < LFT_N && o > 0 && (size_t)o < n; k++) {
-        if (!l->n[k]) continue;
+        if (!l->n[k] || (k >= LFT_MAINT && l->ns[k] < 500000)) continue;
         o += snprintf(out + o, n - (size_t)o, " %s %llu, %.1f ms", name[k], (unsigned long long)l->n[k], l->ns[k] / 1e6);
         if (l->up[k] >= 50000 && (size_t)o < n) o += snprintf(out + o, n - (size_t)o, " (%.1f in uploads)", l->up[k] / 1e6);
         if ((size_t)o < n) o += snprintf(out + o, n - (size_t)o, ";");
