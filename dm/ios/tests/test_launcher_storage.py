@@ -30,12 +30,10 @@ class LauncherStorageTests(unittest.TestCase):
                 for s in sw2['settings']:
                     if s['env'] == 'DM_RENDER_SCALE': s['base'] = {'docked': [1600, 900], 'handheld': [1280, 720]}   # its profile has no render_base: Breath of the Wild's, for the size shown
                 (tmp / 'launcher_sw2.json').write_text(json.dumps(sw2))
-                # The Frame generation row is a Switch 2 game's (settings.tsv console:switch2); the model's DM_PRESET checks with it run on Breath of the Wild's list and presets,
-                # so that list gets the row as a DLSS game has it (no zero motion), where settings.tsv orders it
-                botw = json.loads((tmp / 'launcher.json').read_text()); names = [r['env'] for r in sw2['settings']]
-                fg = dict(next(r for r in sw2['settings'] if r['env'] == 'DM_FRAMEGEN')); fg.pop('also', None)
-                after = names[names.index('DM_FRAMEGEN') + 1:]; envs = [r['env'] for r in botw['settings']]
-                at = next((envs.index(e) for e in after if e in envs), len(envs)); botw['settings'].insert(at, fg)
+                # Breath of the Wild (Switch 1) now includes DM_FRAMEGEN natively (with also={'DM_FRAMEGEN_MOTION': 'zero'}).
+                # Strip 'also' on launcher.json so the DM_PRESET checks on BOTW exercise a DLSS-style row without zero motion (launcher_sw2.json exercises also).
+                botw = json.loads((tmp / 'launcher.json').read_text())
+                next(r for r in botw['settings'] if r['env'] == 'DM_FRAMEGEN').pop('also', None)
                 (tmp / 'launcher.json').write_text(json.dumps(botw))
                 with patch.dict(os.environ, {'SETTINGS_PLATFORM': 'mac'}):   # the Mac window's list: Display mode, the render scale's base size
                     (tmp / 'launcher_mac.json').write_text(json.dumps(settings.build('01007EF00011E000', tmp / 'patched', tmp / 'control.nacp')))

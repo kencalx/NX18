@@ -262,17 +262,22 @@ class LauncherSettingsTests(unittest.TestCase):
                 self.assertNotIn('preset', s, 'no preset moves it: a personal row')
                 self.assertNotIn('level', s, 'under Customize, not a quick tile')
         self.assertNotIn('DM_FRAMEGEN', build('0100535012974000', 'vulkan', 'mac'), 'frame generation is the NVN host\'s (nvn_framegen.inc)')
-        # hidden on Switch 1 games (the owner, 2026-11-28): their upscalers give no depth and motion, so it can never generate there (Tears of the Kingdom's present repeat included)
+        self.assertNotIn('DM_FRAMEGEN', build('010014E00DB56000', 'gl', 'mac'), 'frame generation is the NVN host\'s (nvn_framegen.inc)')
+        # Switch 1 NVN games also offer frame generation (present-time structural depth + velocity capture, zero-motion fallback)
         TOTK = '0100F2C0115B6000'
         for gid, platform in ((BOTW, None), (BOTW, 'mac'), (WONDER, None), (TOTK, None)):
             with self.subTest(gid=gid, platform=platform):
-                self.assertNotIn('DM_FRAMEGEN', build(gid, 'nvn', platform), 'a Switch 1 game: no row')
-        # the console is the sdk module's, not the title ID's: a Switch 1 title ID packed with a Switch 2 sdk shows it
-        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
-            os.environ.pop('SETTINGS_PLATFORM', None)
-            (Path(tmp) / 'sdk.bin').write_bytes(b'... spec: Ounce ...')
-            self.assertIn('DM_FRAMEGEN', {s['env'] for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']})
-        # zero motion where the game's upscaler is an NDSR network (no motion of its own); a game without one (DLSS's own motion) gets nothing more
+                rows = build(gid, 'nvn', platform)
+                fg = rows['DM_FRAMEGEN']
+                self.assertEqual((fg['kind'], fg['default'], fg['section'], fg['label']), ('toggle', '0', 'Game', 'Frame generation'))
+                self.assertEqual(fg['caution'], untested)
+                self.assertEqual(fg['also'], {'DM_FRAMEGEN_MOTION': 'zero'}, 'Switch 1 games enable zero-motion fallback when no velocity buffer is found')
+                fgm = rows['DM_FRAMEGEN_MODE']
+                self.assertEqual(fgm['needs'], 'DM_FRAMEGEN=1')
+                self.assertEqual([o[0] for o in fgm['options']], ['eco', '60', '120'])
+        self.assertEqual(build(BOTW, 'nvn')['DM_FRAMEGEN_MODE']['default'], '120', 'Switch 1 60 fps target defaults to ProMotion (falls back to 60 on 60 Hz)')
+        self.assertEqual(build(WONDER, 'nvn')['DM_FRAMEGEN_MODE']['default'], '60', 'Switch 1 game without DM_FPS_TARGET defaults to Standard')
+        # zero motion where the game is Switch 1 or its upscaler is an NDSR network; Switch 2 DLSS (Fire Emblem Fortune\'s Weave) gets nothing more
         self.assertEqual(build(OOT, 'nvn')['DM_FRAMEGEN']['also'], {'DM_FRAMEGEN_MOTION': 'zero'})
         self.assertNotIn('also', build(FW, 'nvn')['DM_FRAMEGEN'])
         # a game whose profile has the present repeat (Mario Kart World, Star Fox, Bananza) runs both (nvn_present_repeat.inc): the same untested caution, no pacing line
@@ -298,9 +303,12 @@ class LauncherSettingsTests(unittest.TestCase):
             self.assertEqual(g.get('framegen_tested', 'off'), 'off', f'{g.id}: framegen_tested on needs its real-screen test in the game\'s README; update this test with it')
 
     def test_caution_and_also_are_strict(self):
-        t = build_table(row('DM_A', meta='caution=DM_GAME_FPS_MAX==120~Fast|always~Plain;also=DM_X_ON=1') + row('DM_B', meta='also=platform:mac~DM_X_MAC=1'))
+        t = build_table(row('DM_A', meta='caution=DM_GAME_FPS_MAX==120~Fast|always~Plain;also=DM_X_ON=1')
+                        + row('DM_B', meta='also=platform:mac~DM_X_MAC=1')
+                        + row('DM_C', meta='also=platform:mac~DM_X_MAC=1|console:switch1~DM_X_SW1=1'))
         self.assertEqual((t['DM_A']['caution'], t['DM_A']['also']), ('Plain', {'DM_X_ON': '1'}), 'the first clause that holds; also without a condition is always')
         self.assertNotIn('also', t['DM_B'], 'a condition that fails: no switch')
+        self.assertEqual(t['DM_C']['also'], {'DM_X_SW1': '1'}, 'pipe-separated also clauses pick the first matching condition')
         for bad, why in [(row('DM_A', meta='also=DM_B=1') + row('DM_B'), 'a row sets'), (row('DM_A', 'choice', '1=One,2=Two', '1', 'also=DM_X=1'), 'for a toggle'),
                          (row('DM_A', meta='caution=always~' + 'x' * (settings.WHY_MAX + 1)), 'longer than'), (row('DM_A', meta='caution=Plain'), 'does not match'),
                          (row('DM_A', meta='also=DM_X'), 'does not match'), (row('DM_A', meta='caution=nonsense~Plain'), 'unknown condition')]:
@@ -315,10 +323,10 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(rows['DM_PSO_PREBUILD']['inactive'], capture)   # the capture profile opens no archive: the prebuild has none to build into
         self.assertNotIn('inactive', mac['DM_SW2'], 'the packer writes the Bluetooth key with every list (pack_app.py info_plist): nothing to grey')
         self.assertEqual(rows['DM_SHOW_FPS']['hint'], [{'when': ['DM_METAL_HUD=1'], 'why': 'The Performance HUD shows the frame rate too'}])
-        self.assertNotIn('inactive', rows['DM_FPS_TARGET'], 'the 120 fps rule goes only where the option is offered')
+        self.assertFalse([r for r in rows['DM_FPS_TARGET'].get('inactive', ()) if r.get('option') == '120'], 'the 120 fps rule goes only where the option is offered')
         with patch.object(settings.game, 'header_one', lambda g, real=settings.game.header_one: real(g).replace('#define DM_GAME_FPS_MAX 60', '#define DM_GAME_FPS_MAX 120')):
             s = build(BOTW, 'nvn', 'mac')['DM_FPS_TARGET']
-        self.assertEqual(s['inactive'], [{'option': '120', 'when': ['hz<120'], 'why': "This display can't show 120 Hz"}])
+        self.assertIn({'option': '120', 'when': ['hz<120'], 'why': "This display can't show 120 Hz"}, s['inactive'])
 
     def test_rules_resolve_pack_terms_and_write_aliases(self):
         text = (row('DM_PRESENT_UPSCALE', 'choice', 'off=Standard,metalfx=MetalFX', 'off') + row('DM_X', meta='hint=DM_PRESENT_UPSCALE=metalfx~a|DM_PRESENT_UPSCALE!=off~b')

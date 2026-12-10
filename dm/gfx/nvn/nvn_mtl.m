@@ -34582,6 +34582,7 @@ static uint64_t snap_take(id<MTLTexture> src, const int crop[4], id<MTLTexture> 
     if (g_snap_cropped == 1 && rg.size.width != src.width) MLOG("present snapshots: the copy takes the present's crop alone, %lux%lu at %lu,%lu of the %lux%lu window texture (DM_PRESENT_SNAP_WHOLE=1: the whole texture)",
                                                                (unsigned long)rg.size.width, (unsigned long)rg.size.height, (unsigned long)rg.origin.x, (unsigned long)rg.origin.y, (unsigned long)src.width, (unsigned long)src.height);
     [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:rg.origin sourceSize:rg.size toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:rg.origin];
+    if (fg_on()) fg_capture_present(ce, rg.size.width, rg.size.height);   // Switch 1 / non-DLSS/NDSR structural depth + velocity capture inside the snapshot blit encoder
     [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the game's next writes to its texture come after the copy (kept wide: a relaxed draw pass takes no consumer barrier, and its writes may be any stage)
     [ce endEncoding]; [cb endCommandBuffer];
     uint64_t v = ++g_snap_v;

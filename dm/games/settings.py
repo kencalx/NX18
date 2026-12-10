@@ -23,7 +23,7 @@ META = {
     'shows': r'[^;|~:]+:[^;|~]+(\|[^;|~:]+:[^;|~]+)*',     # <value>:<when>|...: while the row is greyed by a whole-row inactive rule with that <when>, it shows <value> (what the host uses then) in place of its saved choice
     'preset': r'[a-z]+:[^,;:=|~]+(,[a-z]+:[^,;:=|~]+)*',   # <preset>:<value>,...: the value the row takes in a preset (PRESETS), def for its default; a preset it does not name keeps the default
     'caution': r'[^;|~]+~[^;|~]+(\|[^;|~]+~[^;|~]+)*',    # <cond>~<line>|...: a caution drawn under the row's name for this game, the first whose shown-column condition holds (Frame generation's untested game)
-    'also': r'([^;|~]+~)?DM_[A-Z0-9_]+=[^;|~=]+',          # [<cond>~]<VAR>=<value>: a toggle that is on also gives the host this switch no row sets, where the shown-column condition holds (Frame generation's zero motion on NDSR)
+    'also': r'([^;|~]+~)?DM_[A-Z0-9_]+=[^;|~=]+(\|([^;|~]+~)?DM_[A-Z0-9_]+=[^;|~=]+)*',   # [<cond>~]<VAR>=<value>|...: a toggle that is on also gives the host this switch no row sets, the first whose shown-column condition holds (Frame generation's zero motion on Switch 1 / NDSR)
 }
 RULE_KEYS = ('inactive', 'hint', 'hide', 'shows')
 PACKED_KEYS = ('caution', 'also')   # meta keys whose clauses settings.py decides for the game (shown-column conditions) and writes out resolved
@@ -162,11 +162,14 @@ def packed(key, text, n, var, table):
     """caution or also's value as [(condition, payload)]: a caution's clauses <cond>~<line> (the line at most WHY_MAX), also's one [<cond>~]<VAR>=<value> (always without a
     condition), checked against the whole table: also is a toggle's, and its switch is one no row sets (a row's value is the player's)"""
     if key == 'also':
-        cond, _, sw = text.rpartition('~')
-        name, _, v = sw.partition('=')
         if table[var][0] != 'toggle': sys.exit(f'settings.tsv:{n}: also is for a toggle, which gives the switch while it is on: {var} is a {table[var][0]}')
-        if name in table: sys.exit(f'settings.tsv:{n}: also names {name}, which a row sets (its value is the player\'s)')
-        return [(cond or 'always', (name, v))]
+        out = []
+        for part in text.split('|'):
+            cond, _, sw = part.rpartition('~')
+            name, _, v = sw.partition('=')
+            if name in table: sys.exit(f'settings.tsv:{n}: also names {name}, which a row sets (its value is the player\'s)')
+            out.append((cond.strip() or 'always', (name, v)))
+        return out
     out = []
     for part in text.split('|'):
         cond, _, line = part.partition('~')

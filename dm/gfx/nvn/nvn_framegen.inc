@@ -56,10 +56,12 @@ static int fg_120_on(void) {
         if (strcmp(e, "1") && strcmp(e, "0")) MLOG("[RED] DM_FRAMEGEN_120=%s: 1 or 0; off", e);
     } else {
         const char *m = getenv("DM_FRAMEGEN_MODE");
-        v = m && !strcmp(m, "120");
         if (m && *m && strcmp(m, "eco") && strcmp(m, "60") && strcmp(m, "120")) MLOG("[RED] DM_FRAMEGEN_MODE=%s: eco, 60 or 120; 60", m);
+        // On a game with no frame-rate toggle (fixed native 30 or 60 fps), Standard mode (or unset) also doubles 60 -> 120 on 120 Hz screens (30-fps games stay 30 -> 60 via mtl_fps_target()).
+        int fixed_rate = !DM_GAME_FPS_TARGET && !DM_GAME_PRESENT_CHOICE;
+        v = (m && !strcmp(m, "120")) || (fixed_rate && (!m || !*m || !strcmp(m, "60")));
     }
-    if (v && fg_on()) MLOG("frame generation (%s): 60 -> 120 Hz ProMotion frame generation enabled on 120 Hz displays", (e && *e) ? "DM_FRAMEGEN_120=1" : "DM_FRAMEGEN_MODE=120");
+    if (v && fg_on()) MLOG("frame generation (%s): 60 -> 120 Hz ProMotion frame generation enabled on 120 Hz displays", (e && *e) ? "DM_FRAMEGEN_120=1" : "DM_FRAMEGEN_MODE");
     return v;
 }
 static int fg_eco_env(void) {   // -1 unset, 0 explicit off, 1 explicit on
@@ -157,7 +159,7 @@ static int fg_power_why(void) {
 }
 
 // ---- the capture ring (written on the submit thread at the upscale, read on the display link's thread) ----
-enum { FG_RING = 4, FG_PATH_DLSS = 1, FG_PATH_NDSR = 2 };
+enum { FG_RING = 4, FG_PATH_DLSS = 1, FG_PATH_NDSR = 2, FG_PATH_PRESENT = 3 };
 typedef struct {
     id<MTLTexture> dep, mot;      // the copies the interpolator reads (mot: the zero-motion texture on path (b))
     id<MTLTexture> ring_mot;      // the slot's own motion texture (kept while the slot holds zero motion)
@@ -169,7 +171,8 @@ typedef struct {
 } fg_cap;
 static fg_cap g_fg_cap[FG_RING];
 static os_unfair_lock g_fg_lk = OS_UNFAIR_LOCK_INIT;
-static _Atomic uint64_t g_fg_cap_v;   // the newest capture (present_enqueue attaches it to the frame's present)
+static _Atomic uint64_t g_fg_cap_v, g_fg_cap_used;   // the newest capture (present_enqueue attaches it to the frame's present) and the last one consumed by present_enqueue
+static inline int fg_has_new_capture(void) { return atomic_load(&g_fg_cap_v) != atomic_load(&g_fg_cap_used); }
 static uint64_t g_fg_cap_skipped;
 enum { FG_IDLE_FRAMES = 300 };   // frames without a generated frame (the display link's) or without a capture (the submit thread's) before what they use goes: 10 s at 30 fps
 static uint64_t g_fg_idle_frames = FG_IDLE_FRAMES;   // t_framegen_dlss lowers it
@@ -325,8 +328,8 @@ static void fg_capture_ex(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUI
     NSUInteger key[6] = {d.pixelFormat, m.pixelFormat, iw, ih, (NSUInteger)path, 0}; memcpy(s->key, key, sizeof key);
     os_unfair_lock_unlock(&g_fg_lk);
     atomic_store(&g_fg_cap_v, v); atomic_store_explicit(&g_fg_captured, 1, memory_order_relaxed); g_fg_cap_idle_n = 0;
-    static int said[3]; if (!said[path]++) MLOG("frame generation: first capture on the %s path, depth %lux%lu format %lu, motion %lux%lu format %lu%s, content %lux%lu, motion scale %g, %g, depth %s",
-        path == FG_PATH_DLSS ? "DLSS" : "NDSR", (unsigned long)dep.width, (unsigned long)dep.height, (unsigned long)dep.pixelFormat, (unsigned long)m.width, (unsigned long)m.height,
+    static int said[4]; if (!said[path]++) MLOG("frame generation: first capture on the %s path, depth %lux%lu format %lu, motion %lux%lu format %lu%s, content %lux%lu, motion scale %g, %g, depth %s",
+        path == FG_PATH_DLSS ? "DLSS" : path == FG_PATH_NDSR ? "NDSR" : "present", (unsigned long)dep.width, (unsigned long)dep.height, (unsigned long)dep.pixelFormat, (unsigned long)m.width, (unsigned long)m.height,
         (unsigned long)m.pixelFormat, resample ? " (resampled)" : mot ? "" : " (zero motion)", (unsigned long)cw, (unsigned long)ch, mvx, mvy, rev ? "reversed" : "forward");
 }
 static void fg_capture(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger cw, NSUInteger ch, const NSUInteger dofs[2], const NSUInteger mofs[2], float mvx, float mvy, float jx, float jy, int rev, int reset) {
@@ -354,27 +357,36 @@ static int g_fg_dc_n;
 static void fg_dc_drop(int i) { for (; i + 1 < g_fg_dc_n; i++) { g_fg_dc_t[i] = g_fg_dc_t[i + 1]; g_fg_dc_clear[i] = g_fg_dc_clear[i + 1]; g_fg_dc_frame[i] = g_fg_dc_frame[i + 1]; } g_fg_dc_t[--g_fg_dc_n] = nil; }
 static void fg_depth_seen(id<MTLTexture> t, int cleared, double clear) {
     if (!t || t.sampleCount != 1 || t.textureType != MTLTextureType2D) return;
+    os_unfair_lock_lock(&g_fg_lk);
     float cv = -1;
     for (int i = 0; i < g_fg_dc_n; i++) if (g_fg_dc_t[i] == t) { cv = g_fg_dc_clear[i]; fg_dc_drop(i); break; }
     if (cleared) cv = (float)clear;
     if (g_fg_dc_n == FG_DC) fg_dc_drop(0);
     g_fg_dc_t[g_fg_dc_n] = t; g_fg_dc_clear[g_fg_dc_n] = cv; g_fg_dc_frame[g_fg_dc_n++] = atomic_load(&g_cur_frame);
+    os_unfair_lock_unlock(&g_fg_lk);
 }
-static __strong id<MTLTexture> g_fg_vc_t[FG_DC]; static int g_fg_vc_cleared[FG_DC]; static uint64_t g_fg_vc_frame[FG_DC];   // newest last; submit thread only
+static __strong id<MTLTexture> g_fg_vc_t[FG_DC]; static int g_fg_vc_cleared[FG_DC]; static uint64_t g_fg_vc_frame[FG_DC];   // newest last; under g_fg_lk
 static int g_fg_vc_n;
 static void fg_vc_drop(int i) { for (; i + 1 < g_fg_vc_n; i++) { g_fg_vc_t[i] = g_fg_vc_t[i + 1]; g_fg_vc_cleared[i] = g_fg_vc_cleared[i + 1]; g_fg_vc_frame[i] = g_fg_vc_frame[i + 1]; } g_fg_vc_t[--g_fg_vc_n] = nil; }
 static int fg_depth_size_match(NSUInteger w, NSUInteger h) {
-    if (!g_fg_dc_n) return 0;
-    uint64_t f = atomic_load(&g_cur_frame);
-    int last = g_fg_dc_n - 1;
-    return g_fg_dc_frame[last] == f && g_fg_dc_t[last] && g_fg_dc_t[last].width == w && g_fg_dc_t[last].height == h;
+    os_unfair_lock_lock(&g_fg_lk);
+    int ok = 0;
+    if (g_fg_dc_n) {
+        uint64_t f = atomic_load(&g_cur_frame);
+        int last = g_fg_dc_n - 1;
+        ok = g_fg_dc_frame[last] == f && g_fg_dc_t[last] && g_fg_dc_t[last].width == w && g_fg_dc_t[last].height == h;
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+    return ok;
 }
 static void fg_velocity_seen(id<MTLTexture> t, int cleared) {
     if (!t || t.sampleCount != 1 || t.textureType != MTLTextureType2D) return;
+    os_unfair_lock_lock(&g_fg_lk);
     int cl = cleared != 0;
     for (int i = 0; i < g_fg_vc_n; i++) if (g_fg_vc_t[i] == t) { cl |= g_fg_vc_cleared[i]; fg_vc_drop(i); break; }
     if (g_fg_vc_n == FG_DC) fg_vc_drop(0);
     g_fg_vc_t[g_fg_vc_n] = t; g_fg_vc_cleared[g_fg_vc_n] = cl; g_fg_vc_frame[g_fg_vc_n++] = atomic_load(&g_cur_frame);
+    os_unfair_lock_unlock(&g_fg_lk);
 }
 static void fg_capture_ndsr(NvShader *cs) {
     if (!up_mfx_named(cs)) return;
@@ -383,10 +395,12 @@ static void fg_capture_ndsr(NvShader *cs) {
     if (v[0] > 16384 || v[1] > 16384 || v[2] >= 16384 || v[3] >= 16384 || v[4] > 16384 || v[5] > 16384 || v[6] >= 16384 || v[7] >= 16384 || v[6] < v[2] || v[7] < v[3] || (v[6] == v[2] && v[7] == v[3])) return;   // not the upscale
     if (!fg_cap_wanted()) { fg_cap_idle(); return; }
     NSUInteger x = v[0], y = v[1], w = (NSUInteger)v[2] + 1, h = (NSUInteger)v[3] + 1;
+    id<MTLTexture> dep = nil, vel = nil; float dclear = -1;
+    os_unfair_lock_lock(&g_fg_lk);
     for (int i = g_fg_dc_n - 1; i >= 0; i--) {   // the newest depth of this frame that covers the input rectangle in its shape (not a shadow map, not a half-size buffer)
         id<MTLTexture> t = g_fg_dc_t[i]; if (g_fg_dc_frame[i] != f) continue;
         if (!fg_rect_aspect_match(t.width, t.height, x, y, w, h)) continue;
-        id<MTLTexture> vel = nil;
+        dep = t; dclear = g_fg_dc_clear[i];
         for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {   // prefer a real structural engine velocity buffer; fall back to zero motion only when none was captured
             id<MTLTexture> vt = g_fg_vc_t[j];
             if (g_fg_vc_frame[j] == f && vt && vt.width == t.width && vt.height == t.height) vel = vt;
@@ -395,19 +409,71 @@ static void fg_capture_ndsr(NvShader *cs) {
             id<MTLTexture> vt = g_fg_vc_t[j];
             if (g_fg_vc_frame[j] == f && vt && fg_rect_aspect_match(vt.width, vt.height, x, y, w, h)) vel = vt;
         }
+        break;
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+    if (dep) {
         if (vel) {
             float vsx = 1.0f, vsy = 1.0f; fg_vel_scale(&vsx, &vsy);
             NSUInteger o[2] = {x, y};
             static int vel_once; if (!vel_once++) MLOG("frame generation: NDSR %s auto-captured velocity buffer %lux%lu format %lu (scale %g, %g)", cs->key, (unsigned long)vel.width, (unsigned long)vel.height, (unsigned long)vel.pixelFormat, vsx, vsy);
-            fg_capture(FG_PATH_NDSR, t, vel, w, h, o, o, vsx, vsy, 0, 0, g_fg_dc_clear[i] == 0, 0);
+            fg_capture(FG_PATH_NDSR, dep, vel, w, h, o, o, vsx, vsy, 0, 0, dclear == 0, 0);
             return;
         }
-        if (!fg_motion_zero()) { static int once; if (!once++) MLOG("frame generation: NDSR %s found the scene depth %lux%lu, but no motion (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", cs->key, (unsigned long)t.width, (unsigned long)t.height); return; }
+        if (!fg_motion_zero()) { static int once; if (!once++) MLOG("frame generation: NDSR %s found the scene depth %lux%lu, but no motion (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", cs->key, (unsigned long)dep.width, (unsigned long)dep.height); return; }
         NSUInteger o[2] = {x, y}, zo[2] = {0, 0};
-        fg_capture(FG_PATH_NDSR, t, nil, w, h, o, zo, 1, 1, 0, 0, g_fg_dc_clear[i] == 0, 0);
+        fg_capture(FG_PATH_NDSR, dep, nil, w, h, o, zo, 1, 1, 0, 0, dclear == 0, 0);
         return;
     }
     static int once; if (!once++) MLOG("frame generation: NDSR %s: no depth attachment of this frame covers its %lux%lu input; real frames only", cs->key, (unsigned long)w, (unsigned long)h);
+}
+// Path (c): present-time structural depth + velocity capture for Switch 1 titles and any NVN game without DLSS/NDSR.
+// Encodes copies directly inside snap_take's already-open blit encoder (zero extra command buffers or barriers) when neither DLSS nor NDSR captured this frame.
+static void fg_capture_present(id<MTL4ComputeCommandEncoder> ce, NSUInteger pw, NSUInteger ph) {
+    if (!fg_on() || !ce || !pw || !ph || fg_has_new_capture() || !fg_cap_wanted()) return;
+    uint64_t f = atomic_load(&g_cur_frame);
+    id<MTLTexture> dep = nil, vel = nil; float dclear = -1;
+    os_unfair_lock_lock(&g_fg_lk);
+    for (int i = g_fg_dc_n - 1; i >= 0; i--) {
+        id<MTLTexture> t = g_fg_dc_t[i];
+        if (!t || t.sampleCount != 1 || t.textureType != MTLTextureType2D) continue;
+        if (f > g_fg_dc_frame[i] + 1) continue;   // stale depth from an earlier frame
+        if (t.width < 320 || t.height < 180) continue;   // skip tiny utility / shadow targets
+        double da = (double)t.width / (double)t.height, pa = (double)pw / (double)ph;
+        if (fabs(da - pa) > pa * 0.1) continue;   // aspect ratio must match the presented frame within 10%
+        dep = t; dclear = g_fg_dc_clear[i]; uint64_t df = g_fg_dc_frame[i];
+        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+            id<MTLTexture> vt = g_fg_vc_t[j];
+            if (g_fg_vc_frame[j] == df && vt && vt.width == t.width && vt.height == t.height) vel = vt;
+        }
+        break;
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+    if (!dep) return;
+    if (!vel && !fg_motion_zero()) {
+        static int once; if (!once++) MLOG("frame generation: present path found scene depth %lux%lu, but no velocity buffer (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", (unsigned long)dep.width, (unsigned long)dep.height);
+        return;
+    }
+    uint64_t v = atomic_load(&g_fg_cap_v) + 1; fg_cap *s = &g_fg_cap[v % FG_RING];
+    os_unfair_lock_lock(&g_fg_lk); int busy = s->busy; if (!busy) s->v = 0; os_unfair_lock_unlock(&g_fg_lk);
+    if (busy) { g_fg_cap_skipped++; return; }
+    id<MTLTexture> d = fg_ring_tex(s->dep, dep.pixelFormat, dep.width, dep.height, "depth");
+    id<MTLTexture> m = vel ? fg_ring_tex(s->ring_mot, vel.pixelFormat, vel.width, vel.height, "motion") : fg_zero_motion(dep.width, dep.height);
+    s->dep = d; if (vel) s->ring_mot = m;
+    if (!d || !m) return;
+    [ce copyFromTexture:dep sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(dep.width, dep.height, 1) toTexture:d destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (vel) [ce copyFromTexture:vel sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(vel.width, vel.height, 1) toTexture:m destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    float vsx = 1.0f, vsy = 1.0f; if (vel) fg_vel_scale(&vsx, &vsy);
+    NSUInteger iw = MIN(d.width, m.width), ih = MIN(d.height, m.height);
+    os_unfair_lock_lock(&g_fg_lk);
+    s->dep = d; s->mot = m; s->cw = iw; s->ch = ih; s->dox = 0; s->doy = 0; s->mox = 0; s->moy = 0;
+    s->iw = iw; s->ih = ih; s->mvx = vsx; s->mvy = vsy; s->jx = 0; s->jy = 0; s->rev = (dclear == 0.0f); s->reset = 0; s->path = FG_PATH_PRESENT; s->v = v;
+    NSUInteger key[6] = {d.pixelFormat, m.pixelFormat, iw, ih, (NSUInteger)FG_PATH_PRESENT, 0}; memcpy(s->key, key, sizeof key);
+    os_unfair_lock_unlock(&g_fg_lk);
+    atomic_store(&g_fg_cap_v, v); atomic_store_explicit(&g_fg_captured, 1, memory_order_relaxed); g_fg_cap_idle_n = 0;
+    static int said; if (!said++) MLOG("frame generation: first capture on the present path, depth %lux%lu format %lu, motion %lux%lu format %lu%s, motion scale %g, %g, depth %s",
+        (unsigned long)dep.width, (unsigned long)dep.height, (unsigned long)dep.pixelFormat, (unsigned long)m.width, (unsigned long)m.height,
+        (unsigned long)m.pixelFormat, vel ? " (auto velocity)" : " (zero motion)", vsx, vsy, dclear == 0.0f ? "reversed" : "forward");
 }
 // The capture ring's textures, the zero-motion texture and the depth/velocity attachments path (b) remembers, let go: on the submit thread, where captures are made (FG_IDLE_FRAMES frames
 // without one, or a memory trim at a submission's start), or with it stopped (the trim going to the background). A slot the display link is encoding a generated frame from is
@@ -425,10 +491,12 @@ static uint64_t fg_ring_release(uint64_t fence, int *n) {
     os_unfair_lock_unlock(&g_fg_lk);
     if (g_fg_zero && !zero_busy) { drop[k++] = g_fg_zero; g_fg_zero = nil; }
     for (int i = 0; i < k; i++) { b += drop[i].allocatedSize; defer_obj_at(drop[i], 0, fence); }
+    os_unfair_lock_lock(&g_fg_lk);
     for (int i = 0; i < g_fg_dc_n; i++) g_fg_dc_t[i] = nil;   // the game's own depth textures, which a reference here kept alive
     g_fg_dc_n = 0;
     for (int i = 0; i < g_fg_vc_n; i++) g_fg_vc_t[i] = nil;   // the game's own velocity textures
     g_fg_vc_n = 0;
+    os_unfair_lock_unlock(&g_fg_lk);
     *n = k; return b;
 }
 // An upscale not captured (fg_cap_wanted said no; submit thread): after FG_IDLE_FRAMES frames of them in a row the ring goes (a long step-aside: Battery Saver, heat)
@@ -868,7 +936,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     return 1;
 }
 // The frame present_enqueue queues: the newest capture since the last present (this frame's upscale), 0 when none came (present_enqueue's thread)
-static uint64_t fg_frame_capture(void) { static uint64_t last; uint64_t v = atomic_load(&g_fg_cap_v); if (v == last) return 0; last = v; return v; }
+static uint64_t fg_frame_capture(void) { uint64_t v = atomic_load(&g_fg_cap_v); if (v == atomic_load(&g_fg_cap_used)) return 0; atomic_store(&g_fg_cap_used, v); return v; }
 static pq_item g_fg_pend_it;
 static int g_fg_pend_link_mode;
 // A real frame shown after its generated frame reaches the screen one tick after the tick that took it. The per-ticket records follow it: the link's (g_link_ring: its target is
