@@ -1018,6 +1018,19 @@ HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data siz
 HLE_FORCE("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", "fsp-srv; cache storage size: 256 MB data + 256 MB journal", Result, h_fs_CacheSize, int64_t *size, int64_t *journal, int index) {
     (void)index; if (size) *size = 256 << 20; if (journal) *journal = 256 << 20; return RES_OK;
 }
+// Largest cache storage index and data+journal total (Professor Layton and the New World of Steam, SDK 21: UE5 queries this at startup):
+// CacheStorageDataAndJournalSizeMax / CacheStorageMaxIndex in control.nacp (0x3180 s64 / 0x3188 u16), else 16 indices and 512 MB (matching GetCacheStorageSize's 256+256 MB)
+HLE_FORCE("_ZN2nn2fs18GetCacheStorageMaxEPiPl", "fsp-srv; cache storage max index and data+journal size from control.nacp", Result, h_fs_CacheMax, int *index_max, int64_t *size_max) {
+    struct { int64_t sz; uint16_t idx; } c = {0, 0};
+    char p[512] = "";
+    int have = !control_nacp_read(0x3180, &c, 10, p, sizeof p) && (c.sz > 0 || c.idx > 0);
+    int imax = have ? (int)c.idx : 16;
+    int64_t smax = have ? c.sz : (512LL << 20);
+    if (index_max) *index_max = imax;
+    if (size_max) *size_max = smax;
+    LOG("fs cache storage max: index %d, data+journal %lld bytes (%s)", imax, (long long)smax, have ? p : "default");
+    return RES_OK;
+}
 HLE_FORCE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", "fsp-srv; free space of a mount: 256 MB (the host directory has no size limit of its own)", Result, h_fs_FreeSpace, int64_t *out, const char *path) {
     (void)path; if (out) *out = 256 << 20; return RES_OK;
 }
