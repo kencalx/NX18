@@ -321,6 +321,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0;
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
     else if (o->mem) { mtl_pool_add_flags(o->mem, o->size, o->flags); nvn_dirty_add_range(o->mem, o->size); }
+    mtl_pool_obj_init(o, o->vp != NULL);
     if (o->mem && !(o->flags & 0x200)) dm_device_share(o->mem, o->size, 1);   // the GPU maps the storage: the host refuses to unmap it until Finalize, as Horizon does (hle_svc.c)
     if (o->mem && !(o->flags & (0x200 | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS))) mtl_preread(o->mem, o->size);   // a pool is usually made over data a load just put there: read back from the guest files ahead of the GPU (DM_NVN_PREREAD)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
@@ -5702,6 +5703,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; break; }
     vp_bounds_sync();
     free(v->pt); free(v->log); free(v->run); free(v); o->vp = NULL;
+    mtl_pool_obj_sparse(o, 0);
 }
 static void vunmap_run(int all); static int g_nvun;   // the deferred unmaps (below)
 // Pool finalize: the reservation goes (munmap) with its runs' buffers. The GPU finishes the work submitted so far first: the buffers' deferred release keeps them alive for that

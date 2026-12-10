@@ -7457,8 +7457,51 @@ static void rmu_lock(void); static void rmu_unlock(void);
 // the entries still there and cache a view of one in the view cache (vc_put), kept until the object's own Finalize too. A texture object resolved outside g_rmu finds the magic cleared
 // before this (nvnMemoryPoolFinalize), and one that read it just before puts nothing: the Finalize is counted in this hold (pool_fin_note), and each of that resolution's puts finds
 // its pool finalized since the reading it took before the magic (pool_fin_since), whatever has become of the serial meanwhile
+// Pinned host-RAM registry of live NVNmemoryPool objects (+ sparse bit): avoids dereferencing APFS-evicted guest pool_t structs (p->magic / p->vp) inside tex_storage_live() during full pool walks.
+// 1 = live non-sparse pool, 2 = live sparse pool, 0 = not registered (finalized or synthetic test pool_t -> falls back to p->magic)
+static os_unfair_lock g_pool_obj_lk = OS_UNFAIR_LOCK_INIT;
+static nvn_hmap g_live_pool_objs = {.klen = sizeof(const void *)};
+static _Atomic uint64_t g_pool_obj_gen;
+void mtl_pool_obj_init(const void *pool, int sparse) {
+    if (!pool) return;
+    os_unfair_lock_lock(&g_pool_obj_lk);
+    nvn_hm_put(&g_live_pool_objs, &pool, (void *)(uintptr_t)(sparse ? 2 : 1));
+    atomic_fetch_add_explicit(&g_pool_obj_gen, 1, memory_order_release);
+    os_unfair_lock_unlock(&g_pool_obj_lk);
+}
+void mtl_pool_obj_sparse(const void *pool, int sparse) {
+    if (!pool) return;
+    os_unfair_lock_lock(&g_pool_obj_lk);
+    if (nvn_hm_get(&g_live_pool_objs, &pool)) {
+        nvn_hm_put(&g_live_pool_objs, &pool, (void *)(uintptr_t)(sparse ? 2 : 1));
+        atomic_fetch_add_explicit(&g_pool_obj_gen, 1, memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_pool_obj_lk);
+}
+static void mtl_pool_obj_drop(const void *pool) {
+    if (!pool) return;
+    os_unfair_lock_lock(&g_pool_obj_lk);
+    if (nvn_hm_get(&g_live_pool_objs, &pool)) {
+        nvn_hm_del(&g_live_pool_objs, &pool);
+        atomic_fetch_add_explicit(&g_pool_obj_gen, 1, memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_pool_obj_lk);
+}
+static int pool_obj_live_state(const void *pool) {
+    if (!pool) return 0;
+    uint64_t gen = atomic_load_explicit(&g_pool_obj_gen, memory_order_acquire);
+    if (!gen) return 0;   // nothing registered yet (e.g. unit tests that construct stack pool_t without nvnMemoryPoolInitialize)
+    static __thread const void *tl_po; static __thread uint64_t tl_gen; static __thread int tl_st;
+    if (tl_po == pool && tl_gen == gen) return tl_st;
+    os_unfair_lock_lock(&g_pool_obj_lk);
+    int st = (int)(uintptr_t)nvn_hm_get(&g_live_pool_objs, &pool);
+    os_unfair_lock_unlock(&g_pool_obj_lk);
+    tl_po = pool; tl_gen = gen; tl_st = st;
+    return st;
+}
 void mtl_alias_drop_pool(const void *pool) { @autoreleasepool {
     if (!pool) return;
+    mtl_pool_obj_drop(pool);
     rmu_lock();
     uint64_t *gone_sers = NULL; size_t ngone = 0;
     treg_drop_pool_views(pool, &gone_sers, &ngone);
@@ -8311,15 +8354,32 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
         else for (NSUInteger s = 0; s < slices; s++)
             enc_b_copy_texture(b, base, s, l, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), upgraded, s, l, MTLOriginMake(0, 0, 0));
     }
-    if ([holder isKindOfClass:[NvPkg class]]) { id<MTLTexture> old = ((NvPkg *)holder)->tex; ((NvPkg *)holder)->tex = upgraded; ((NvPkg *)holder)->tex_seq = 0; ((NvPkg *)holder)->tex_gen = 0; defer_obj_release(old); ser_bump_bare(EPR_UPGRADE);   // filled by this submission's blit, after its upload batch: no partial re-upload copies from it
-        if (((NvPkg *)holder)->view) { defer_obj_unref(((NvPkg *)holder)->view); ((NvPkg *)holder)->view = nil; ((NvPkg *)holder)->vbase = 0; } }   // a sparse texture's view of the old one: bound whole until its next upload
-    else {
-        // Every name of the old texture moves to the upgraded one (tex_names_move); the old texture is retired once the submissions that used it complete, the view caches follow g_ser_gen (PR #107).
+    if ([holder isKindOfClass:[NvPkg class]]) {
+        id<MTLTexture> old = ((NvPkg *)holder)->tex; ((NvPkg *)holder)->tex = upgraded; ((NvPkg *)holder)->tex_seq = 0; ((NvPkg *)holder)->tex_gen = 0; defer_obj_release(old);   // filled by this submission's blit, after its upload batch: no partial re-upload copies from it
+        if (((NvPkg *)holder)->view) { defer_obj_unref(((NvPkg *)holder)->view); ((NvPkg *)holder)->view = nil; ((NvPkg *)holder)->vbase = 0; }   // a sparse texture's view of the old one: bound whole until its next upload
+        // Note every serial holding this NvPkg so pool_walk patches only its IDs instead of taking a bare epoch bump (full 33k-entry rebuild)
+        smu_lock();
+        int noted_self = 0;
+        nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
+        for (unsigned j = 0; j < 2; j++) for (uint32_t i = 0; i < tables[j]->cap; i++) {
+            if (tables[j]->vals[i] != (__bridge void *)holder) continue;
+            uint64_t s; memcpy(&s, tables[j]->keys + (size_t)i * tables[j]->klen, sizeof s);
+            ser_note(s); if (s == t->serial) noted_self = 1;
+        }
+        for (uint32_t i = 0; i < g_tex_pins.cap; i++) if (g_tex_pins.vals[i]) {
+            tex_pin *pin = g_tex_pins.vals[i];
+            if (pin->object != (__bridge void *)holder) continue;
+            uint64_t s; memcpy(&s, g_tex_pins.keys + (size_t)i * g_tex_pins.klen, sizeof s);
+            ser_note(s); if (s == t->serial) noted_self = 1;
+        }
+        if (!noted_self && t->serial) ser_note(t->serial);
+        pthread_mutex_unlock(&g_smu);
+    } else {
+        // Every name of the old texture moves to the upgraded one (tex_names_move, note=1); the old texture is retired once the submissions that used it complete, and only affected serials are patched in pool tables (no bare epoch bump).
         // Preserve DM_NVN_RT_DEAD coverage when the upgraded texture stays in g_alias so upgraded render targets do not stay leaked in the sharing table forever
         tu_rec old_tu = {0}; int had_tu = tu_use_of(base, &old_tu), shared = 0;
         smu_lock();
-        int named = tex_names_move(base, upgraded, t->serial, 0, &shared);
-        ser_bump_bare(EPR_UPGRADE);
+        int named = tex_names_move(base, upgraded, t->serial, 1, &shared);
         pthread_mutex_unlock(&g_smu);
         if (had_tu && shared) tu_transfer(upgraded, &old_tu);
         if (view) {
@@ -21876,8 +21936,14 @@ static void ids_keep(int k, pool_ids *l, const pool_ids *old) {   // an earlier 
 // and reused memory does not hold it) and an ordinary pool's storage lies in a pool the host maps (mtl_addr; otherwise the upload would read the guest address on the CPU)
 static int tex_storage_live(const tex_t *t) {
     const pool_t *p = t->pool;
-    if (p && p->magic != MAGIC('P', 'O', 'O', 'L')) return 0;
-    if (p && nvn_sparse_pool(p)) return 1;
+    if (p) {
+        int st = pool_obj_live_state(p);
+        if (st == 2) return 1;   // live sparse virtual pool (host-RAM fast path: avoids faulting APFS-evicted guest pool_t pages)
+        if (!st) {
+            if (p->magic != MAGIC('P', 'O', 'O', 'L')) return 0;
+            if (nvn_sparse_pool(p)) return 1;
+        }
+    }
     uint64_t addr = (uint64_t)(uintptr_t)t->mem, sz = t->L.size ? t->L.size : 1;
     if (pc_get(addr, sz)) return 1;   // lock-free TLS pool-cache fast path before taking g_mu
     return mtl_addr_known(addr, sz);
@@ -21980,7 +22046,8 @@ static uint64_t pool_walk_limit(int base, int n) {   // the largest texture this
     return limit;
 }
 static uint64_t pool_seen_gpu(void) {
-    if (!g_seen_buf) { g_seen_buf = [g_dev newBufferWithLength:POOL_SEEN_WORDS * 4 options:MTLResourceStorageModeShared]; res_add(g_seen_buf); res_commit(); }
+    // Only the current command buffer accesses g_seen_buf; cb_commit() commits pending residency (res_commit_soon + rca_queue_guard) before GPU submission, so calling synchronous res_commit() here under g_rmu is unnecessary and stalled 353 ms on OOT f992
+    if (!g_seen_buf) { g_seen_buf = [g_dev newBufferWithLength:POOL_SEEN_WORDS * 4 options:MTLResourceStorageModeShared]; res_add(g_seen_buf); }
     return g_seen_buf.gpuAddress;
 }
 // Newly read IDs also update the existing tables via copy-on-write (pool_snap_set), never mutating a buffer an in-flight submission may read (a newly made texture is not in the residency set
@@ -22185,10 +22252,11 @@ static void pool_first_read(int id_, uint64_t f) {
 }
 static void pool_seen_advise_deferred(unsigned start_word, unsigned words);
 static void pool_seen_scan(void) {
-    if (!g_seen_buf || g_seen_sub == g_sub_serial) return;
+    uint64_t f = atomic_load(&g_cur_frame);
+    if (!g_seen_buf || (g_seen_sub == g_sub_serial && f == g_walk_frame)) return;
     g_seen_sub = g_sub_serial;
     uint32_t forked = 0;
-    uint64_t f = atomic_load(&g_cur_frame); if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; g_walk_req_ns = 0; g_walk_req_n = 0; }
+    if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; g_walk_req_ns = 0; g_walk_req_n = 0; }
     if (g_stand_todo_n) pool_stand_scan(&forked);
     { static uint64_t at, was; uint64_t now = g_stand_made + g_first_stand + g_first_dummy;   // the totals, every 300 frames in which they changed
       if (f >= at + 300 && now != was) { at = f; was = now;
@@ -22361,7 +22429,7 @@ static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone
         if (!pool_seen(id_)) return (r->stand && r->stand_tt1 - 1 == dtt) ? r->stand_rid : 0;   // cold pool-evicted texture: return dummy/stand-in without ++*left until GPU samples it again
         g_treg[id_].idle_evicted = 0;
     }
-    int has_tex = 0, has_pkg = 0;
+    int has_tex = 0, has_pkg = 0, seen_up = 0; uint64_t req_rns = 0, req_t0 = 0;
     if (!r->view) {
         int comp = (r->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && r->t.serial;
         uint64_t sg = comp ? atomic_load_explicit(&g_ser_gen, memory_order_acquire) : 0;
@@ -22369,11 +22437,22 @@ static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone
         if (comp && g_uw_memo[uk].serial == r->t.serial && g_uw_memo[uk].gen == sg) return 0;
         pool_tex_probe(&r->t, &has_tex, &has_pkg);
         if (comp && !has_tex && !has_pkg) { g_uw_memo[uk].serial = r->t.serial; g_uw_memo[uk].gen = sg; return 0; }   // dummy until a pass writes it (its new texture is noted: ser_note)
-        if (pool_tex_size(&r->t) > limit && !has_pkg && !has_tex && !(pool_seen(id_) && g_walk_req < pool_req_bytes(g_walk_frame))) { ++*left; *left_req += pool_seen(id_); return pool_stand(id_, dtt); }   // a texture a shader read is made whatever the budget, so it reads its stand-in or the dummy for a few frames at most
+        int seen = pool_seen(id_);
+        req_rns = seen ? pool_req_ns(g_walk_frame) : 0;
+        int req_ok = seen && g_walk_req < pool_req_bytes(g_walk_frame) && (!req_rns || g_walk_req_ns < req_rns);
+        if (pool_tex_size(&r->t) > limit && !has_pkg && !has_tex && !req_ok) {
+            ++*left;
+            // Re-enqueue a budget-deferred seen ID into g_seen_todo so pool_seen_scan() uploads only that ID on the next frame via O(1) COW patch instead of triggering a walk_on full 33k-entry rebuild
+            if (seen && g_seen_buf && id_ < (int)(POOL_SEEN_WORDS * 32)) g_seen_todo[(unsigned)id_ >> 5] |= 1u << (id_ & 31);
+            else *left_req += seen;
+            return pool_stand(id_, dtt);
+        }
+        seen_up = seen && !has_pkg && !has_tex;
     }
     if (r->tt1 && r->tt1 - 1 != dtt) return 0;   // an ID of another texture type, seen before (the table holds only its own type): nothing to look up or charge (the idea is from PR 1428)
-    if (!r->view && !has_pkg) { g_walk_spent += pool_tex_size(&r->t); if (pool_seen(id_)) g_walk_req += pool_tex_size(&r->t); }
+    if (!r->view && !has_pkg) { g_walk_spent += pool_tex_size(&r->t); if (seen_up) { g_walk_req += pool_tex_size(&r->t); g_walk_req_n++; if (req_rns) req_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); } }
     void *tv = NULL; unsigned tt = 0, tpf = 0; uint64_t tr = g_pool_entry > 0 ? tex_fast_rid_tp(id_, &tv, &tt, &tpf) : tex_fast_rid(id_, &tv);   // DM_NVN_POOL_ENTRY: the type kept with the view
+    if (req_t0) g_walk_req_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - req_t0;
     if (!tv) return 0;
     if (treg_fam_pool_masked(id_, (__bridge id<MTLTexture>)tv, r->t.serial)) return 0;   // a compressed family member whose heap holds another size: the dummy, until a size switch notes its serial (fam_set_valid)
     MTLTextureType got = g_pool_entry > 0 ? (MTLTextureType)tt : ((__bridge id<MTLTexture>)tv).textureType; g_treg[id_].tt1 = (uint8_t)got + 1;
@@ -23749,7 +23828,7 @@ static uint64_t gml_take(id<MTLBuffer> map) {
     if (predict) for (int i = 0; i < g_gml_n; i++) sbw_note(g_gml_lo[i], g_gml_hi[i] - g_gml_lo[i], SBW_GPU);
     pthread_mutex_unlock(&g_gml_mu);
     if (!predict) sbw_note(0, 0, SBW_GPU);
-    if (!b) { b = [g_dev newBufferWithLength:GML_BYTES options:MTLResourceStorageModeShared]; res_add(b); res_commit(); }
+    if (!b) { b = [g_dev newBufferWithLength:GML_BYTES options:MTLResourceStorageModeShared]; res_add(b); }   // current command buffer only; cb_commit() ensures residency before GPU submission (same as zero_bank)
     memset(b.contents, 0, GML_BYTES);
     g_gml_on = 1; uint64_t fence = g_fence + 1;   // this submission's fence (mtl_sub_commit)
     NvGmlLog *log = [NvGmlLog new]; log->b = b; log->map = map; log->slot = map == g_gmem_buf ? g_gmem_slot : -1; gmem_ring_busy(log->slot, 1); g_gml_last = log;

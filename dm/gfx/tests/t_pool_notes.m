@@ -309,5 +309,110 @@ int main(void) { @autoreleasepool {
       CHECK(l.n == POOL_IDS_MAX && l.cap == POOL_IDS_MAX, "8,192 IDs fill it, 32 KB at most");
       ids_push(&l, POOL_IDS_MAX);
       CHECK(l.n == -1 && !l.v, "one more drops the list (the table is built whole)"); free(l.v); }
+    // Fix 1: pool_seen_gpu() and gml_take() queue res_add() without synchronous res_commit() (cb_commit() guarantees residency before GPU use)
+    { mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
+      res_commit();
+      id<MTLBuffer> old_seen = g_seen_buf; g_seen_buf = nil;
+      uint64_t sgpu = pool_seen_gpu();
+      pthread_mutex_lock(&g_res_mu); size_t dirty_seen = g_res_qn; pthread_mutex_unlock(&g_res_mu);
+      CHECK(sgpu != 0 && dirty_seen > 0, "pool_seen_gpu() leaves residency commit deferred to cb_commit()");
+      if (old_seen) { res_remove(old_seen); }
+      res_commit();
+      mtl_sub_begin();
+      pthread_mutex_lock(&g_gml_mu); [g_gml_free removeAllObjects]; pthread_mutex_unlock(&g_gml_mu);
+      uint64_t lgpu = gml_take(nil);
+      pthread_mutex_lock(&g_res_mu); size_t dirty_gml = g_res_qn; pthread_mutex_unlock(&g_res_mu);
+      CHECK(lgpu != 0 && dirty_gml > 0, "gml_take() leaves residency commit deferred to cb_commit()");
+      CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission with deferred g_seen_buf/gml log completed"); }
+
+    // Fix 2: tex_upgrade() notes affected serials (regular texture and NvPkg) instead of taking a bare epoch bump (np=unknown full pool walk)
+    { uint8_t *mu = pages(); pool_t upool = {0}; pool_builder_t pu = {.mem = mu, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+      CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&upool, (const NVNmemoryPoolBuilder *)&pu), "upgrade regular pool initialized");
+      NVNtexture tu_reg = {0}; h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&upool, 0);
+      CHECK(h_nvnTextureInitialize(&tu_reg, &tb), "upgrade regular texture initialized");
+      mtl_reg_tex(11, (const tex_t *)&tu_reg, NULL);
+      id<MTLBuffer> bu0 = table();
+      uint64_t builds0 = g_stat_pool_builds, nopatch0 = g_stat_pool_nopatch[3], ep0 = g_treg_ep;
+      id<MTLTexture> base_reg = tex_get(((const tex_t *)&tu_reg)->serial);
+      CHECK(base_reg != nil, "upgrade regular texture resolved");
+      mtl_sub_begin();
+      id<MTLTexture> up_reg = tex_upgrade((const tex_t *)&tu_reg, base_reg, MTLTextureUsageShaderWrite, base_reg.pixelFormat);
+      CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "regular upgrade commit completed");
+      id<MTLBuffer> bu1 = table();
+      CHECK(up_reg && up_reg != base_reg && g_stat_pool_builds == builds0 && g_stat_pool_nopatch[3] == nopatch0 && g_treg_ep == ep0,
+            "regular tex_upgrade patches pool table without bare epoch bump or full rebuild");
+      CHECK(entry(bu1, 11) != dummy_of(bu1) && entry(bu1, 11) != entry(bu0, 11), "regular tex_upgrade updates ID 11 to the upgraded texture");
+      same_as_whole(bu1, "patched table matches whole build after regular tex_upgrade");
+
+      uint8_t *mp = pages(); memset(mp, 0x55, 4096); pool_t ppool = {0}; pool_builder_t pp = {.mem = mp, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+      CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&ppool, (const NVNmemoryPoolBuilder *)&pp), "upgrade NvPkg pool initialized");
+      NVNtexture tu_pkg = {0}; h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&ppool, 0);
+      CHECK(h_nvnTextureInitialize(&tu_pkg, &tb), "upgrade NvPkg texture initialized");
+      mtl_reg_tex(12, (const tex_t *)&tu_pkg, NULL);
+      id<MTLBuffer> bp0 = table();
+      builds0 = g_stat_pool_builds; nopatch0 = g_stat_pool_nopatch[3]; ep0 = g_treg_ep;
+      id holder_pkg = tex_get(((const tex_t *)&tu_pkg)->serial);
+      int is_pkg = [holder_pkg isKindOfClass:[NvPkg class]];
+      CHECK(is_pkg, "upgrade NvPkg holder is NvPkg");
+      if (is_pkg) {
+          id<MTLTexture> base_pkg = ((NvPkg *)holder_pkg)->tex;
+          mtl_sub_begin();
+          id<MTLTexture> up_pkg = tex_upgrade((const tex_t *)&tu_pkg, base_pkg, MTLTextureUsageShaderWrite, base_pkg.pixelFormat);
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "NvPkg upgrade commit completed");
+          id<MTLBuffer> bp1 = table();
+          CHECK(up_pkg && up_pkg != base_pkg && g_stat_pool_builds == builds0 && g_stat_pool_nopatch[3] == nopatch0 && g_treg_ep == ep0,
+                "NvPkg tex_upgrade patches pool table without bare epoch bump or full rebuild");
+          CHECK(entry(bp1, 12) != dummy_of(bp1) && entry(bp1, 12) != entry(bp0, 12), "NvPkg tex_upgrade updates ID 12 to the upgraded texture");
+          same_as_whole(bp1, "patched table matches whole build after NvPkg tex_upgrade");
+      }
+
+      mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(12, NULL, NULL);
+      h_nvnTextureFinalize(&tu_reg); h_nvnTextureFinalize(&tu_pkg);
+      h_nvnMemoryPoolFinalize((NVNmemoryPool *)&upool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ppool);
+      defer_drain(); munmap(mu, LEN); munmap(mp, LEN); }
+
+    // Fix 3a: tex_storage_live() uses pinned host-RAM pool registry without dereferencing guest pool_t pages (verified with PROT_NONE)
+    { size_t pg = (size_t)getpagesize();
+      pool_t *gp = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+      uint8_t *gm = pages();
+      pool_builder_t pb = {.mem = gm, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+      CHECK(gp != MAP_FAILED && h_nvnMemoryPoolInitialize((NVNmemoryPool *)gp, (const NVNmemoryPoolBuilder *)&pb), "PROT_NONE pool initialized");
+      tex_t tx = {0}; tx.pool = gp; tx.mem = gm; tx.L.size = 4096;
+      CHECK(mprotect(gp, pg, PROT_NONE) == 0, "guest pool_t page protected PROT_NONE");
+      CHECK(tex_storage_live(&tx) == 1, "tex_storage_live() answers live from host-RAM registry without touching PROT_NONE guest pool_t");
+      mtl_pool_obj_sparse(gp, 1);
+      tex_t stx = {0}; stx.pool = gp; stx.mem = (uint8_t *)0x1000; stx.L.size = 4096;
+      CHECK(tex_storage_live(&stx) == 1, "tex_storage_live() answers sparse live without touching PROT_NONE guest pool_t");
+      mtl_pool_obj_sparse(gp, 0);
+      CHECK(tex_storage_live(&stx) == 0, "after clearing sparse bit, unmapped storage returns 0 without touching PROT_NONE guest pool_t");
+      CHECK(mprotect(gp, pg, PROT_READ | PROT_WRITE) == 0, "guest pool_t page restored");
+      h_nvnMemoryPoolFinalize((NVNmemoryPool *)gp);
+      CHECK(tex_storage_live(&tx) == 0, "finalized pool leaves host-RAM registry and reports dead");
+      defer_drain(); munmap(gp, pg); munmap(gm, LEN); }
+
+    // Fix 3b: budget-deferred pool_seen ID re-enqueues into g_seen_todo instead of bumping left_req and triggering walk_on=1 whole rebuild
+    { uint8_t *mr = pages(); pool_t rpool = {0}; pool_builder_t pr = {.mem = mr, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+      CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&rpool, (const NVNmemoryPoolBuilder *)&pr), "seen-defer pool initialized");
+      id<MTLBuffer> hog = [g_dev newBufferWithLength:pool_budget() + (1u << 20) options:MTLResourceStorageModePrivate];
+      CHECK(hog && pool_budget_full(), "over pool budget for seen-defer test");
+      table();
+      NVNtexture tr = {0}; h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&rpool, 0);
+      CHECK(h_nvnTextureInitialize(&tr, &tb), "seen-defer texture initialized");
+      mtl_reg_tex(13, (const tex_t *)&tr, NULL);
+      g_seen_done[13 / 32] |= 1u << (13 % 32);   // simulate already-seen ID whose frame budget is saturated
+      uint64_t f0 = atomic_load(&g_cur_frame);
+      g_walk_frame = f0; g_walk_req = pool_req_bytes(f0);
+      uint64_t builds0 = g_stat_pool_builds;
+      id<MTLBuffer> br0 = table();
+      CHECK(g_stat_pool_builds == builds0 && snap()->left_req == 0 && (g_seen_todo[13 / 32] & (1u << (13 % 32))) != 0,
+            "budget-deferred seen ID re-enqueues into g_seen_todo with left_req=0");
+      CHECK(entry(br0, 13) == dummy_of(br0), "deferred ID stays dummy on the saturated frame");
+      atomic_fetch_add(&g_cur_frame, 1);
+      id<MTLBuffer> br1 = table();
+      CHECK(g_stat_pool_builds == builds0 && entry(br1, 13) != dummy_of(br1),
+            "next frame drains g_seen_todo via O(1) COW patch without walk_on full rebuild");
+      mtl_reg_tex(13, NULL, NULL); h_nvnTextureFinalize(&tr); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&rpool);
+      hog = nil; defer_drain(); munmap(mr, LEN); }
+
     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

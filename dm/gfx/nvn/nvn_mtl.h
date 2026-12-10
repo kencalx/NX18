@@ -36,6 +36,9 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics layer knows of an address (the crash dump, red lines)
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
 void mtl_alias_drop_pool(const void *pool);
+// Pinned host-RAM registry of initialized, non-finalized NVNmemoryPool objects (+ sparse bit) so tex_storage_live() avoids dereferencing APFS-evicted guest pool_t pages during pool walks
+void mtl_pool_obj_init(const void *pool, int sparse);
+void mtl_pool_obj_sparse(const void *pool, int sparse);
 // physical memory pool Finalize: the shared placement sparse tiles of its memory go back once no texture maps them (sp_release)
 void mtl_sp_phys_gone(const void *mem, uint64_t size);
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off);   // 1 on success; buf is a (__bridge) id<MTLBuffer>
