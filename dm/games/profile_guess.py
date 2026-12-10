@@ -214,7 +214,11 @@ def nro_modules(exefs, nros, modules, hooks=None):
     A symbol a loaded module or another NRO defines, or the host supplies, needs nothing; NVIDIA's GPU drivers stay out as in guess()"""
     want, have = set(), set()
     for p in nros.values():
-        for s, defined, bind in nso_syms.dynsyms(Path(p).read_bytes()):
+        p = Path(p)
+        if p.name.startswith('._'): continue
+        b = p.read_bytes()
+        if b[:4] == b'\x00\x05\x16\x07': continue   # AppleDouble sidecar on exFAT
+        for s, defined, bind in nso_syms.dynsyms(b):
             if not defined: want.add(s)
             elif bind in (1, 2): have.add(s)
     return modules_supplying(exefs, want - have, modules, hooks)
@@ -303,7 +307,7 @@ def romfs_nro_imports(romfs):   # the names the loose NROs in a RomFS import (th
     out = set()
     for d, _, names in os.walk(romfs):
         for n in names:
-            if n.endswith('.nro'):
+            if n.endswith('.nro') and not n.startswith('._'):
                 b = Path(d, n).read_bytes()
                 if b[0x10:0x14] == b'NRO0': out |= {s for s, defined, _ in nso_syms.dynsyms(b) if not defined}
     return out
@@ -586,7 +590,7 @@ def find_extraction(root, g):   # (ExeFS, RomFS manifest or folder) for a profil
 def loose_nros(root, g, ex):   # {name: path} of the loose NROs in a profile's RomFS: the extraction's own folder, else an NSP script extraction of the packed version beside its survey
     roms = [Path(ex[1])] if Path(ex[1]).is_dir() else [source(d / f'{g.id}_build/extract' / g.get('package', '')) for d in sorted(Path(root).iterdir())]
     rom = next((r for r in roms if r.is_dir()), None)
-    return {p.name: p for p in sorted(rom.rglob('*.nro')) if p.is_file()} if rom else {}
+    return {p.name: p for p in sorted(rom.rglob('*.nro')) if p.is_file() and not p.name.startswith('._')} if rom else {}
 
 
 def check(root):

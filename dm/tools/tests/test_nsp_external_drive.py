@@ -7,11 +7,13 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'dm/games')); import profile_guess as pg
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
@@ -70,6 +72,15 @@ class ExternalDrive(unittest.TestCase):
         with mock.patch('os.unlink', unlink), mock.patch('os.remove', unlink):
             with self.assertRaises(PermissionError): nsp.rmtree(d)
         self.assertTrue(d.exists())
+
+    def test_nro_helpers_skip_appledouble(self):
+        exefs = self.tmp / 'ExeFS'; exefs.mkdir()
+        romfs = self.tmp / 'romfs_nro'; (romfs / 'nro').mkdir(parents=True)
+        sidecar = romfs / 'nro/._EOSSDK-Switch-Shipping.nro'
+        sidecar.write_bytes(b'\x00\x05\x16\x07\x00\x02\x00\x00' + b'\x00' * 4088)   # AppleDouble: mod0 offset 0x200 has no MOD0
+        self.assertEqual(pg.nro_modules(exefs, {sidecar.name: sidecar}, ['main', 'sdk'], hooks=set()), {})
+        self.assertEqual(pg.romfs_nro_imports(romfs), set())
+        self.assertEqual(pg.loose_nros(self.tmp, mock.MagicMock(), (exefs, romfs)), {})
 
 
 if __name__ == '__main__':
