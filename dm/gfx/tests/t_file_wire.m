@@ -484,6 +484,25 @@ int main(void) { @autoreleasepool {
       CHECK("fwire_kernel runs with g_res_mu unlocked", atomic_load(&fw_kern_calls) == 1 && atomic_load(&fw_kern_unlocked) == 1);
       res_remove(xb); res_commit(); }
 
+    // Lock-free Metal protocol-family helpers (respondsToSelector:) match exact protocol classification for textures, buffers, heaps, samplers, and host objects
+    { MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+      id<MTLTexture> tx = [g_dev newTextureWithDescriptor:td];
+      id<MTLTexture> tv = [tx newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+      id<MTLBuffer> bf = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+      MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.size = 65536; hd.storageMode = MTLStorageModePrivate;
+      id<MTLHeap> hp = [g_dev newHeapWithDescriptor:hd];
+      MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+      id<MTLSamplerState> sp = [g_dev newSamplerStateWithDescriptor:sd];
+      id<MTLFence> fn = [g_dev newFence];
+      NvPkg *pk = [NvPkg new]; NSObject *no = [NSObject new];
+      CHECK("mtl_is_* on MTLTexture",  mtl_is_tex(tx) && !mtl_is_buf(tx) && !mtl_is_heap(tx) &&  mtl_is_res(tx));
+      CHECK("mtl_is_* on MTLTexView",  mtl_is_tex(tv) && !mtl_is_buf(tv) && !mtl_is_heap(tv) &&  mtl_is_res(tv));
+      CHECK("mtl_is_* on MTLBuffer",  !mtl_is_tex(bf) &&  mtl_is_buf(bf) && !mtl_is_heap(bf) &&  mtl_is_res(bf));
+      CHECK("mtl_is_* on MTLHeap",    !mtl_is_tex(hp) && !mtl_is_buf(hp) &&  mtl_is_heap(hp) && !mtl_is_res(hp));
+      CHECK("mtl_is_* on MTLSampler", !mtl_is_tex(sp) && !mtl_is_buf(sp) && !mtl_is_heap(sp) && !mtl_is_res(sp));
+      CHECK("mtl_is_* on MTLFence",   !mtl_is_tex(fn) && !mtl_is_buf(fn) && !mtl_is_heap(fn) && !mtl_is_res(fn));
+      CHECK("mtl_is_* on NvPkg/NSObject/nil", !mtl_is_tex(pk) && !mtl_is_buf(pk) && !mtl_is_heap(pk) && !mtl_is_res(pk) && !mtl_is_res(no) && !mtl_is_tex(nil) && !mtl_is_buf(nil) && !mtl_is_heap(nil) && !mtl_is_res(nil)); }
+
     res_remove(b); res_remove(b2); res_remove(b3); res_remove(b4); res_remove(b5); res_remove(b6); res_remove(b7); res_remove(b8); res_remove(b9); res_remove(b10); res_remove(ab); res_remove(own); res_commit();
     printf("t_file_wire: %d checks, %d failed\n", checks, failed);
     return failed != 0;
