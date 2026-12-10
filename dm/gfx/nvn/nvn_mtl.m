@@ -1254,11 +1254,12 @@ static uint64_t rh_cap_for(uint64_t avail) {
     if (avail >= (768ull << 20)) return RH_CAP_MAX / 4;
     return 0;
 }
+static uint64_t rh_foot_cap_clamp(uint64_t cap);
 static uint64_t rh_cap(void) {   // submit thread (rh_trim)
     int64_t fixed = rh_fixed_cap();
     uint64_t cap = RH_CAP_MAX;
     if (fixed >= 0) cap = (uint64_t)fixed;
-    else if (g_rh_avail) { uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC); if (g_rh_cap_at && now - g_rh_cap_at < RH_CAP_EVERY_NS) return atomic_load(&g_rh_cap_now); g_rh_cap_at = now; uint64_t a = g_rh_avail(); cap = rh_cap_for(a); }
+    else if (g_rh_avail) { uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC); if (g_rh_cap_at && now - g_rh_cap_at < RH_CAP_EVERY_NS) return atomic_load(&g_rh_cap_now); g_rh_cap_at = now; uint64_t a = g_rh_avail(); cap = rh_foot_cap_clamp(rh_cap_for(a)); }
     atomic_store(&g_rh_cap_now, cap); return cap;
 }
 // ---- Idle cache entries volatile (DM_NVN_CACHE_VOLATILE) ----
@@ -7962,7 +7963,8 @@ static int mtl_fmt_depth(MTLPixelFormat f); static int mtl_fmt_block(MTLPixelFor
 static int pcm_enabled(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PCM"); v = e ? strcmp(e, "0") != 0 : DM_GAME_PASS_COMPUTE; } return v; }
 static MTLTextureUsage pcm_usage_ex(MTLTextureDescriptor *d, int packaged, int any_size);
 static MTLTextureUsage pcm_usage(MTLTextureDescriptor *d, int packaged) { return pcm_usage_ex(d, packaged, 0); }
-static NSUInteger pcm_maxpx(void) { static long v = -1; if (v < 0) { const char *m = getenv("DM_NVN_PCM_MAXPX"); v = m ? atol(m) : 1024 * 1024; if (v < 0) v = 0; } return (NSUInteger)v; }   // targets above it are not made shader-writable (their lossless compression)
+enum { PCM_MAXPX_DEF = 1280 * 960 };   // 1,228,800 px: admits 1440x810 (1,166,400 px) non-lossy targets and 1440x810-max families while keeping 1600x900+ lossless/lossy
+static NSUInteger pcm_maxpx(void) { static long v = -1; if (v < 0) { const char *m = getenv("DM_NVN_PCM_MAXPX"); v = m ? atol(m) : PCM_MAXPX_DEF; if (v < 0) v = 0; } return (NSUInteger)v; }   // targets above it are not made shader-writable (their lossless compression)
 // any_size: for a resolution family member (image_texture): the size is the family's to decide, not the member's (fam_usage), since a family shares its heap only among members of one usage.
 // The usage takes lossless compression away, so a compressed family gets it only when its largest member is within DM_NVN_PCM_MAXPX; an uncompressed one (DM_NVN_FAMILY_NOCOMPRESS=1) at any size
 static MTLTextureUsage pcm_usage_ex(MTLTextureDescriptor *d, int packaged, int any_size) {
@@ -8485,9 +8487,23 @@ static size_t up_src_budget(void) {   // bytes; 0 off
 }
 static int up_reuse(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_UPLOAD_REUSE"); on = !e || atoi(e); } return on; }
 // Idle trim (up_trim, at each submission's start): a slot's overflow block goes once UP_TRIM_IDLE submissions (about 10 s at 60 fps) have passed since a batch of that slot used it, and its slot block above UP_SLOT_BLOCK goes, with the demand it was grown to (g_up_slot_want), once as many have passed since a batch of that slot needed more than UP_SLOT_BLOCK. Kept for good they held up to 192 MB after a scene's re-uploads stopped: NieR:Automata's heavy scene left 96 MB of overflow, used by 12 batches in 720 s, and 48-96 MB of slot blocks. A slot whose batch is open or still on the GPU is left for a later submission. The next large batch makes its block again (one allocation and one residency commit). DM_NVN_UPLOAD_TRIM=0 keeps them for the rest of the run, as before
-enum { UP_TRIM_IDLE = 600 };
-static uint64_t g_up_slot_big_at[UP_SLOTS_MAX], g_up_slot_over_at[UP_SLOTS_MAX];   // g_sub_serial at the slot's last batch that needed more than UP_SLOT_BLOCK, and at its last batch that used its overflow block (submit thread)
+enum { UP_TRIM_IDLE = 600, UP_RETAIN_SLOTS_DEF = 3 };
+static uint64_t g_up_slot_big_at[UP_SLOTS_MAX], g_up_slot_over_at[UP_SLOTS_MAX], g_up_slot_used_at[UP_SLOTS_MAX];   // g_sub_serial at the slot's last >UP_SLOT_BLOCK batch, last overflow batch, and last batch overall (submit thread)
 static uint64_t g_up_trimmed, g_up_trim_bytes;   // blocks the idle trim released, and their bytes, in total (the memory line)
+static unsigned up_retain_slots(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("DM_NVN_UP_RETAIN_SLOTS");
+        if (e && *e) {
+            char *end = NULL;
+            long v = strtol(e, &end, 10);
+            n = (end && !*end && v >= 0 && v <= UP_SLOTS_MAX) ? (int)v : UP_RETAIN_SLOTS_DEF;
+        } else {
+            n = UP_RETAIN_SLOTS_DEF;
+        }
+    }
+    return (unsigned)n;
+}
 static int up_trim_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_UPLOAD_TRIM"); on = !e || atoi(e); } return on; }
 static int up_retained(id<MTLBuffer> b, unsigned slot) { return b && (b == g_up_slot_blk[slot] || b == g_up_slot_over[slot]); }
 static size_t up_slot_block_size(size_t demand) { size_t want = UP_SLOT_BLOCK; while (want < demand) want <<= 1; return want; }   // a slot block: the next power of two from UP_SLOT_BLOCK that holds demand
@@ -8787,7 +8803,8 @@ static void up_flush(void) {
     // Outside a submission nothing else hands the encode thread its current block until the next submission, so a batch flushed on the spot stayed a record and every wait for it
     // (nvnQueueFinish on any thread, up_begin on another) waited for that submission: hand it over now (from PR #141, which found the nvnQueueFinish half)
     if (!g_cb) rec_publish();
-    if (up_reuse()) g_up_slot_want[slot] = MAX(g_up_slot_want[slot], g_up_batch_bytes);
+    g_up_slot_used_at[slot] = g_sub_serial;
+    if (up_reuse() && slot < up_retain_slots()) g_up_slot_want[slot] = MAX(g_up_slot_want[slot], g_up_batch_bytes);
     if (g_up_batch_bytes > UP_SLOT_BLOCK) g_up_slot_big_at[slot] = g_sub_serial;   // up_trim's idle counts
     if (g_up_over_used) g_up_slot_over_at[slot] = g_sub_serial;
     if (g_up_batch_bytes && up_idle_period()) {   // up_idle_release's clocks
@@ -9004,9 +9021,10 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
         up_begin();
     }
     g_up_batch_bytes += MIN(need, UP_BLOCK_SIZE - g_up_batch_bytes);   // demand saturates at one retained block
-    if (!g_up_block && need <= UP_BLOCK_SIZE) {   // first allocation of the batch: the slot's own block, grown to the next power of two that holds it (a movie frame re-uploaded every frame, 8 MB in Link's Awakening)
+    int retain_big = g_up_cur_slot < up_retain_slots();
+    if (!g_up_block && need <= (retain_big ? UP_BLOCK_SIZE : UP_SLOT_BLOCK)) {   // first allocation of the batch: the slot's own block, grown to the next power of two that holds it (a movie frame re-uploaded every frame, 8 MB in Link's Awakening); burst slots >= up_retain_slots() cap retained storage at UP_SLOT_BLOCK and pool >4 MB blocks via up_pool_get/put
         __strong id<MTLBuffer> *sb = &g_up_slot_blk[g_up_cur_slot];
-        size_t demand = up_reuse() ? MAX(need, g_up_slot_want[g_up_cur_slot]) : need;
+        size_t demand = (up_reuse() && retain_big) ? MAX(need, g_up_slot_want[g_up_cur_slot]) : need;
         size_t want = up_slot_block_size(demand);
         if (*sb && (*sb).length < want) { defer_obj_release(*sb); *sb = nil; }   // the slot's previous batch has finished (up_begin waited for it)
         if (!*sb) { *sb = [g_dev newBufferWithLength:want options:MTLResourceStorageModePrivate]; if (!*sb) MDIE("failed to create the swizzled-upload staging block %#zx", want); res_add(*sb); g_up_blocks_new++; }
@@ -9019,7 +9037,7 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
         // The old block and the "current block" retired at flush are two objects, so nothing is retired twice
         if (g_up_block) { g_up_swaps++; g_up_swap_bytes += g_up_block_size; if (!up_retained(g_up_block, g_up_cur_slot)) { @autoreleasepool { if (!g_up_old) g_up_old = [NSHashTable weakObjectsHashTable]; [g_up_old addObject:g_up_block]; } }
             if (!up_retained(g_up_block, g_up_cur_slot)) { if (!g_up_keep) g_up_keep = [NSMutableArray array]; [g_up_keep addObject:g_up_block]; } }
-        if (up_reuse() && need <= UP_BLOCK_SIZE && !g_up_over_used) {
+        if (up_reuse() && retain_big && need <= UP_BLOCK_SIZE && !g_up_over_used) {
             __strong id<MTLBuffer> *sb = &g_up_slot_over[g_up_cur_slot];
             if (!*sb) { *sb = [g_dev newBufferWithLength:UP_BLOCK_SIZE options:MTLResourceStorageModePrivate]; if (!*sb) MDIE("failed to create the overflow staging block"); res_add(*sb); g_up_blocks_new++; }
             g_up_block = *sb; g_up_block_size = (*sb).length; g_up_over_used = 1;
@@ -9041,12 +9059,18 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
 // idle: the submissions since the slot's last use that let a block go (0: every idle slot's, mtl_trim); fence: the one the blocks wait for in the deferred-release queue. Returns the bytes; *nout the blocks
 static uint64_t up_trim_idle(uint64_t idle, uint64_t fence, int *nout) {
     uint64_t bytes = 0; int n = 0;
+    unsigned ret = up_retain_slots();
     for (unsigned s = 0; s < g_up_nslots; s++) {
         if ((g_up_cb && g_up_cur_slot == s) || atomic_load(&g_up_alloc_busy[s])) continue;
         if (g_up_slot_over[s] && g_sub_serial - g_up_slot_over_at[s] >= idle) {
             n++; bytes += g_up_slot_over[s].length; defer_obj_at(g_up_slot_over[s], 0, fence); g_up_slot_over[s] = nil;
         }
-        if (g_sub_serial - g_up_slot_big_at[s] >= idle) {
+        if (s >= ret) {
+            if (g_up_slot_blk[s] && (!idle || g_sub_serial - g_up_slot_used_at[s] >= idle)) {
+                n++; bytes += g_up_slot_blk[s].length; defer_obj_at(g_up_slot_blk[s], 0, fence); g_up_slot_blk[s] = nil;
+                g_up_slot_want[s] = 0;
+            }
+        } else if (g_sub_serial - g_up_slot_big_at[s] >= idle) {
             if (g_up_slot_blk[s] && g_up_slot_blk[s].length > UP_SLOT_BLOCK) { n++; bytes += g_up_slot_blk[s].length; defer_obj_at(g_up_slot_blk[s], 0, fence); g_up_slot_blk[s] = nil; }
             g_up_slot_want[s] = 0;
         }
@@ -9056,10 +9080,15 @@ static uint64_t up_trim_idle(uint64_t idle, uint64_t fence, int *nout) {
 }
 static uint64_t up_idle_reclaimable_bytes(uint64_t idle, int include_pools) {
     uint64_t bytes = 0;
+    unsigned ret = up_retain_slots();
     for (unsigned s = 0; s < g_up_nslots; s++) {
         if ((g_up_cb && g_up_cur_slot == s) || atomic_load(&g_up_alloc_busy[s])) continue;
         if (g_up_slot_over[s] && g_sub_serial - g_up_slot_over_at[s] >= idle) bytes += g_up_slot_over[s].length;
-        if (g_sub_serial - g_up_slot_big_at[s] >= idle && g_up_slot_blk[s] && g_up_slot_blk[s].length > UP_SLOT_BLOCK) bytes += g_up_slot_blk[s].length;
+        if (s >= ret) {
+            if (g_up_slot_blk[s] && (!idle || g_sub_serial - g_up_slot_used_at[s] >= idle)) bytes += g_up_slot_blk[s].length;
+        } else if (g_sub_serial - g_up_slot_big_at[s] >= idle && g_up_slot_blk[s] && g_up_slot_blk[s].length > UP_SLOT_BLOCK) {
+            bytes += g_up_slot_blk[s].length;
+        }
     }
     if (include_pools) {
         os_unfair_lock_lock(&g_up_pool_lk); bytes += g_up_pool_bytes; os_unfair_lock_unlock(&g_up_pool_lk);
@@ -15030,6 +15059,14 @@ static uint64_t tidle_foot_cap(void) {
     }
     return (uint64_t)g_tidle_foot_mb << 20;
 }
+static uint64_t rh_foot_cap_clamp(uint64_t cap) {
+    uint64_t fcap = g_tidle_foot ? tidle_foot_cap() : 0;
+    if (!fcap) return cap;
+    uint64_t foot = g_tidle_foot();
+    if (foot > fcap + (fcap >> 2)) return MIN(cap, (uint64_t)(RH_CAP_MAX / 4));
+    if (foot > fcap + (fcap >> 3)) return MIN(cap, (uint64_t)(RH_CAP_MAX / 2));
+    return cap;
+}
 static uint64_t tidle_low(void) {
     if (g_tidle_mb < 0) { const char *e = getenv("DM_NVN_IDLE_TEX_MB"); long long m = e && *e ? atoll(e) : 1536; g_tidle_mb = m < 0 ? 0 : m;
         if (g_rh_avail) MLOG("DM_NVN_IDLE_TEX_MB=%lld: %s", (long long)g_tidle_mb, g_tidle_mb ? "under this headroom to the memory limit, live textures unused for 3 s whose storage holds their content are released" : "idle live textures are kept"); }
@@ -15224,7 +15261,7 @@ static void tex_idle_commit(void) {   // mtl_sub_commit, submit thread, before t
     uint64_t lo = by_head ? tidle_low() : 0, av = by_head ? g_rh_avail() : 0; uint32_t now = g_tu_now;
     uint64_t want = by_head && av && av < lo ? 2 * lo - av : 0, fcap = by_foot ? tidle_foot_cap() : 0, foot = by_foot ? g_tidle_foot() : 0, want_f = 0;
     if (foot > fcap) want_f = foot - (fcap - fcap / 8);
-    else g_tidle_foot_every = TIDLE_EVERY_NS;   // under the cap: the back-off ends
+    else { g_tidle_foot_every = TIDLE_EVERY_NS; g_tidle_trim_every = TIDLE_TRIM_NS; }   // under the cap: the back-off ends
     int backoff = !want && want_f && g_tidle_foot_last && ns - g_tidle_foot_last < g_tidle_foot_every;   // backing off (tidle_foot_backoff)
     int for_press = !want && (!want_f || backoff) && by_press && (!g_tidle_press_at || ns - g_tidle_press_at >= TIDLE_PRESS_NS);
     if (backoff && !for_press) return;

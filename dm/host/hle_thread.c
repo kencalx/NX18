@@ -112,6 +112,10 @@ typedef struct thr {
     uint32_t qos;
     int qos_rel;               // Relative QoS priority within qos (0 or QOS_MIN_RELATIVE_PRIORITY for background UTILITY threads; protected by G)
     uint8_t ui_slot;           // 1 when this thread holds one of DM_QOS_UI_CAP's non-display USER_INTERACTIVE slots (protected by G)
+    pthread_override_t wait_ov;   // Active QoS override lent while waiting on a mutex or same-core handoff (protected by G, DM_LOCK_QOS_SYNC)
+    struct thr *wait_ov_owner;    // Thread currently receiving wait_ov (cleared on wake/timeout/retarget/exit/free)
+    uint32_t wait_ov_qos;         // QoS class lent by wait_ov
+    int wait_ov_rel;              // Relative priority lent by wait_ov
     // Same-core handoffs (dm_yield_to_core_peers): hand_gen counts this thread's ends of its part in handoffs (it blocked, exited or was paused), which a waiter spinning on it reads
     // without G; isolated on its own 128-byte line so writes to adjacent fields (nheld, leave_ns, hwait) do not spuriously clear a waiter's WFET exclusive monitor.
     // hcv is the condition variable this thread waits on while it is held (hwait), created at its first such wait; the handoffs it waited in and held others in, with the
@@ -331,6 +335,8 @@ void dm_thread_service_connect(void) {
 // and a stale non-zero only takes the old path, which looks again under G. (A second StartThread of a running thread, which Horizon refuses, would break that; SleepThread shares it.)
 DM_LINE(int, g_fs_peek, 1);
 #define g_fs_peek (g_fs_peek_line_.g_fs_peek)
+static void thr_free(struct thr *t); static void thr_put(struct thr *t);
+static _Atomic int g_sr_nwait;
 void dm_thread_service_request(void) {
     thr_t *me = pthread_getspecific(g_keythr);
     if (!me) return;
@@ -342,11 +348,22 @@ void dm_thread_service_request(void) {
     me->start_by = by;   // thr_free clears it if the starter goes away during the wait
     me->native_wait++;   // not runnable meanwhile: with core_preempt the starter waits for every runnable peer of its core, not only for this handoff
     uint64_t t0 = by ? now_ns() : 0; int back = 0;
-    while (me->start_by && now_ns() - t0 < SERVICE_START_WAIT_NS) {
-        if (atomic_load(&me->start_by->hand_epoch) != epoch) { back = 1; break; }
+    if (by) {
+        by->refs++;
+        atomic_fetch_add_explicit(&g_sr_nwait, 1, memory_order_seq_cst);
+    }
+    while (me->start_by && !me->start_by->exited && now_ns() - t0 < SERVICE_START_WAIT_NS) {
+        if (atomic_load_explicit(&me->start_by->hand_epoch, memory_order_seq_cst) != epoch) { back = 1; break; }
+        thr_t *sb = me->start_by;
         g_unlock();
-        { struct timespec ts = {0, 50000}; nanosleep(&ts, 0); atomic_fetch_add_explicit(&g_srpoll, 1, memory_order_relaxed); }
+        int wrc = os_sync_wait_on_address_with_timeout((void *)&sb->hand_epoch, epoch, sizeof sb->hand_epoch,
+                                                       OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 50000);
+        if (wrc < 0 && errno == ETIMEDOUT) atomic_fetch_add_explicit(&g_srpoll, 1, memory_order_relaxed);
         g_lock();
+    }
+    if (by) {
+        atomic_fetch_sub_explicit(&g_sr_nwait, 1, memory_order_relaxed);
+        thr_put(by);
     }
     me->start_by = NULL; me->native_wait--;
     g_unlock();
@@ -412,7 +429,9 @@ void dm_thread_gpu_wait(int entering) { host_block_wait(entering, &g_gwait_held,
 // expiries (and poll's sleeps) as "polls of 50 µs", and the spins that ended the wait apart
 #define HANDOFF_SPIN_US 20
 #define HANDOFF_BACKSTOP_NS 50000
-static void thr_free(struct thr *t); static void thr_put(struct thr *t);
+#define HANDOFF_BACKSTOP_MAX_NS 250000
+static void wait_ov_set(thr_t *t, thr_t *owner);
+static void wait_ov_retarget_lock(uint64_t addr, thr_t *owner);
 static int g_hw_mode = -1, g_hw_spin_us = HANDOFF_SPIN_US;   // 0 poll, 1 condition variable (after the spin, if any)
 static pthread_once_t g_hw_once = PTHREAD_ONCE_INIT;   // the first handoffs of several guest threads can come at once: each reads both values only after hw_init has stored them
 static _Atomic uint64_t g_hspin_ok, g_hcv_woken;   // waits a spin ended; condition variable waits a hand_signal ended
@@ -477,29 +496,41 @@ int dm_yield_to_core_peers(int all) {
     uint64_t bit = 1ull << (__atomic_load_n(&self->core, __ATOMIC_RELAXED) & 63); int waited = 0;   // read without G, as GetCurrentProcessorNumber does
     if (__atomic_load_n(&self->mask, __ATOMIC_RELAXED) & ~bit) return 0;
     pthread_once(&g_hw_once, hw_init);
-    uint64_t t0 = now_ns(), spin_end = t0 + (uint64_t)g_hw_spin_us * 1000; thr_t *held = NULL; int spun = 0;
+    uint64_t t0 = now_ns(), spin_end = t0 + (uint64_t)g_hw_spin_us * 1000; thr_t *held = NULL, *last_busy = NULL; int spun = 0;
+    uint64_t backstop_ns = HANDOFF_BACKSTOP_NS;
     g_lock();
     for (;;) {
         thr_t *busy = NULL;
         for (thr_t *t = g_all; t && !busy; t = t->all)
             if (t != self && t->started && !t->exited && !t->host_owned && t->mask == bit && t->prio < self->prio && thr_runnable(t) && (all || thr_in_handoff(t, self))) busy = t;
-        if (!busy) { if (spun) atomic_fetch_add_explicit(&g_hspin_ok, 1, memory_order_relaxed); break; }
+        if (!busy) { wait_ov_set(self, NULL); if (spun) atomic_fetch_add_explicit(&g_hspin_ok, 1, memory_order_relaxed); break; }
         if (!waited) { busy->nheld++; held = busy; held->refs++; }   // held stays pinned for the histogram below
+        if (busy != last_busy) { last_busy = busy; backstop_ns = HANDOFF_BACKSTOP_NS; }
         waited = 1; spun = 0;
         if (g_hw_mode == 0) {
+            wait_ov_set(self, NULL);
             g_unlock();
             { struct timespec ts = {0, HANDOFF_BACKSTOP_NS}; nanosleep(&ts, 0); atomic_fetch_add_explicit(&g_hpoll, 1, memory_order_relaxed); }
             g_lock();
         } else if (now_ns() < spin_end) {
+            wait_ov_set(self, busy);
             hand_spin(busy, spin_end); spun = 1;
             thr_put(busy);
         } else {
-            struct timespec ts = {0, HANDOFF_BACKSTOP_NS}; int rc;
+            wait_ov_set(self, busy);
+            struct timespec ts = {0, (long)backstop_ns}; int rc;
             if (all) { g_hand_waiters++; rc = g_cond_wait_rel(&g_hand_cv, &ts); g_hand_waiters--; }
             else { if (!self->hcv_init) { pthread_cond_init(&self->hcv, NULL); self->hcv_init = 1; } self->hwait = 1; rc = g_cond_wait_rel(&self->hcv, &ts); self->hwait = 0; }
-            atomic_fetch_add_explicit(rc == ETIMEDOUT ? &g_hpoll : &g_hcv_woken, 1, memory_order_relaxed);
+            if (rc == ETIMEDOUT) {
+                atomic_fetch_add_explicit(&g_hpoll, 1, memory_order_relaxed);
+                backstop_ns = backstop_ns * 2 > HANDOFF_BACKSTOP_MAX_NS ? HANDOFF_BACKSTOP_MAX_NS : backstop_ns * 2;
+            } else {
+                atomic_fetch_add_explicit(&g_hcv_woken, 1, memory_order_relaxed);
+                backstop_ns = HANDOFF_BACKSTOP_NS;
+            }
         }
     }
+    wait_ov_set(self, NULL);
     if (held) {
         if (held->leave_ns >= t0) { uint64_t us = (held->leave_ns - t0) / 1000; int b = us < 5 ? 0 : us < 10 ? 1 : us < 20 ? 2 : us < 50 ? 3 : us < 100 ? 4 : us < 1000 ? 5 : 6; atomic_fetch_add_explicit(&g_ho_hist[b], 1, memory_order_relaxed); }   // NOLINT(clang-analyzer-unix.Malloc): held keeps its own reference (held->refs++ above), so the loop's thr_put(busy) never frees it
         thr_put(held);
@@ -579,6 +610,7 @@ extern void dm_test_woken(thr_t *t);   // t_wait_trim: the order of the wakes
 #endif
 static void wake(thr_t *t, int64_t res) {
     WAKE_TEST_HOOK(t);
+    wait_ov_set(t, NULL);
     wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; wake_queue(t);
     note_runnable(t);
 }
@@ -587,7 +619,7 @@ static void wake(thr_t *t, int64_t res) {
 // (Mario Kart World stopped at frame 2 with its workers in SleepThread; upstream PR #2027)
 static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
-    if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+    if (ns == 0) { wait_unlink(t); t->wkind = 0; wait_ov_set(t, NULL); return R_TIMEOUT; }
     hand_leave(t);
     int timed = ns > 0 && ns < BLOCK_MAX_REL_NS;
     struct timespec dl;
@@ -595,7 +627,7 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
                  if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
     while (!t->woke) {
         int rc = g_cond_wait(&t->cv, timed ? &dl : NULL);
-        if (rc == ETIMEDOUT && !t->woke) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+        if (rc == ETIMEDOUT && !t->woke) { wait_unlink(t); t->wkind = 0; wait_ov_set(t, NULL); return R_TIMEOUT; }
         if (rc == EINVAL) timed = 0;
     }
     return t->wres;
@@ -614,6 +646,7 @@ static void lock_handoff(uint64_t addr) {
     if (!g_wait_trim) for (thr_t *t = g_wait; t; t = t->next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
     st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
     wake(w, 0);
+    if (more) wait_ov_retarget_lock(addr, w);
 }
 // Make t take the lock at addr: if free, it gets it directly and is woken, otherwise set the waiters bit and turn into a lock wait (holding G).
 // Returns 0, or the word before the bit was set when its owner handle names no thread: Horizon (KConditionVariable::SignalImpl) sets the bit, then waits only behind
@@ -624,9 +657,11 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
         if (v == 0) { if (cas32(addr, &v, tag)) { wake(t, 0); return 0; } continue; }
         if (cas32(addr, &v, v | WAITERS_BIT)) break;
     }
-    if (!h_peek(v & ~WAITERS_BIT, O_THREAD)) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
+    thr_t *o = h_peek(v & ~WAITERS_BIT, O_THREAD);
+    if (!o) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
     t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
     t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
+    wait_ov_set(t, o);
     return 0;
 }
 
@@ -659,6 +694,33 @@ static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
 #endif
 static _Atomic int g_ui_p44_n;
 static int g_qos_ui_cap;
+static int g_lock_qos_sync = 1;
+static void wait_ov_set(thr_t *t, thr_t *owner) {   // Holding G
+    int need = g_qos_map && g_lock_qos_sync && owner && owner != t && owner->pt && !owner->exited
+            && (t->qos > owner->qos || (t->qos == owner->qos && t->qos_rel > owner->qos_rel));
+    if (need && t->wait_ov && t->wait_ov_owner == owner && t->wait_ov_qos == t->qos && t->wait_ov_rel == t->qos_rel) return;
+    if (t->wait_ov) {
+        pthread_override_qos_class_end_np(t->wait_ov);
+        t->wait_ov = NULL;
+        t->wait_ov_owner = NULL;
+        t->wait_ov_qos = 0;
+        t->wait_ov_rel = 0;
+    }
+    if (need) {
+        pthread_override_t ov = pthread_override_qos_class_start_np(owner->pt, (qos_class_t)t->qos, t->qos_rel);
+        if (ov) {
+            t->wait_ov = ov;
+            t->wait_ov_owner = owner;
+            t->wait_ov_qos = t->qos;
+            t->wait_ov_rel = t->qos_rel;
+        }
+    }
+}
+static void wait_ov_retarget_lock(uint64_t addr, thr_t *owner) {   // Holding G
+    if (!g_qos_map || !g_lock_qos_sync) return;
+    for (thr_t *t = g_wait; t; t = t->next)
+        if (t->wkind == 1 && t->waddr == addr) wait_ov_set(t, owner);
+}
 static int qos_ui_cap_parse(const char *e) {
     if (!e || !*e) return 0;
     char *end = NULL;
@@ -678,13 +740,15 @@ static int qos_edges_parse(const char *d, int *e1, int *e2) {
     *e1 = (int)a; *e2 = (int)b; return 1;
 }
 static void qos_map_init(void) {
-    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"), *u = getenv("DM_QOS_UI_CAP");
+    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"), *u = getenv("DM_QOS_UI_CAP"), *l = getenv("DM_LOCK_QOS_SYNC");
 #if TARGET_OS_IPHONE
     g_qos_map = e && *e ? atoi(e) != 0 : 1;
 #else
     g_qos_map = e && atoi(e);
 #endif
     g_helper_qos = !(h && !strcmp(h, "0"));
+    g_lock_qos_sync = !(l && !strcmp(l, "0"));
+    if (!g_lock_qos_sync) LOG("DM_LOCK_QOS_SYNC=0: mutex handoffs and condition-variable lock waits do not propagate waiter QoS overrides");
     if (!g_helper_qos) LOG("DM_HELPER_QOS=0: host helper threads keep the default class%s", g_qos_map ? " (DM_QOS_MAP sets theirs)" : "");
     if (d && *d) {
         int a = g_qos_e1, b = g_qos_e2;
@@ -809,12 +873,14 @@ static void thr_sig_wait(thr_t *t) {
 static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads chain and free
     for (int i = 0; i < t_nwdef; ) if (t_wdef[i] == t) { atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[i] = t_wdef[--t_nwdef]; } else i++;   // its own list: nothing left to wake
     thr_sig_wait(t);   // another waker's signal after its unlock (it needs no G)
+    wait_ov_set(t, NULL);
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
     { thr_t *e = t; atomic_compare_exchange_strong(&g_ys_acq, &e, NULL); }   // the acquire mark (dm_thread_acquire_mark) never outlives its thread: a new thread at this address is a worker
     for (thr_t *u = g_all; u; u = u->all)   // no handoff entry may point at the freed object (note_runnable reads the waker's epoch)
     {
         for (int i = 0; i < u->nhand; ) if (u->hand[i].by == t) { u->hand[i] = u->hand[u->nhand - 1]; __atomic_store_n(&u->nhand, u->nhand - 1, __ATOMIC_RELAXED); } else i++;   // u may be running: dm_thread_service_request reads it without G
         if (u->start_by == t) u->start_by = NULL;
+        if (u->wait_ov_owner == t) wait_ov_set(u, NULL);
     }
     pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); if (t->hcv_init) pthread_cond_destroy(&t->hcv); free(t->ysites); free(t->ssites); free(t);
 }
@@ -836,9 +902,13 @@ static void thread_exit(thr_t *t) {
     g_lock();
     qos_ui_slot_release(t);
     t->exited = 1;
+    wait_ov_set(t, NULL);
+    for (thr_t *u = g_all; u; u = u->all) if (u->wait_ov_owner == t) wait_ov_set(u, NULL);
     atomic_store(&t->svc_regs, NULL); t->ctx_ok = 0;   // dead thread's pthread stack is about to be reclaimed
     if (atomic_load(&t->pause_req)) pthread_cond_broadcast(&t->pcv);   // wake an in-flight SetThreadActivity wait at once
     hand_signal(t);         // a handoff it held ends here
+    if (atomic_load_explicit(&g_sr_nwait, memory_order_seq_cst) > 0)
+        os_sync_wake_by_address_all((void *)&t->hand_epoch, sizeof t->hand_epoch, OS_SYNC_WAKE_BY_ADDRESS_NONE);
     wake_sync_waiters(t);   // Complete synchronization waits on this thread
     pthread_setspecific(g_keythr, NULL);
     if (t->closed && !t->refs) thr_free(t);
@@ -2386,7 +2456,12 @@ int svc_thread(int num, uint64_t *regs) {
         uint64_t t0 = now_ns(); int w = dm_yield_to_core_peers(g_core_preempt);
         if (w) { g_preempt_n++; g_preempt_ns += now_ns() - t0; THR_STAT_ADD(me->nho, 1); __atomic_store_n(&me->ho_svc, num, __ATOMIC_RELAXED); }
     }
-    if (me) { me->yield_pending = 0; me->hand_epoch++; }   // the handoff is complete: threads this one made runnable no longer hold it
+    if (me) {
+        me->yield_pending = 0;
+        atomic_fetch_add_explicit(&me->hand_epoch, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&g_sr_nwait, memory_order_seq_cst) > 0)
+            os_sync_wake_by_address_all((void *)&me->hand_epoch, sizeof me->hand_epoch, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }   // the handoff is complete: threads this one made runnable no longer hold it
     return r;
 }
 // A lock word whose owner handle names no thread, seen by ArbitrateLock or SignalProcessWideKey: log the first eight
@@ -2578,10 +2653,16 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             else { t->waddr = addr; t->wtag = (uint32_t)regs[2];
                 // Under DM_QOS_MAP the owner runs at least at this thread's class and relative priority until the lock is handed over (the Horizon kernel lends the waiter's priority the same way):
                 // a user-interactive waiter is never held up by a utility-class owner on a slow core, and a rel-0 E-core frame worker boosts a rel-(-15) background owner.
-                int boost = g_qos_map && o->pt && !o->exited && (t->qos > o->qos || (t->qos == o->qos && t->qos_rel > o->qos_rel));
-                pthread_override_t ov = boost ? pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, t->qos_rel) : NULL;
-                r = block(t, 1, -1);
-                if (ov) pthread_override_qos_class_end_np(ov); }
+                if (g_lock_qos_sync) {
+                    wait_ov_set(t, o);
+                    r = block(t, 1, -1);
+                    wait_ov_set(t, NULL);
+                } else {
+                    int boost = g_qos_map && o->pt && !o->exited && (t->qos > o->qos || (t->qos == o->qos && t->qos_rel > o->qos_rel));
+                    pthread_override_t ov = boost ? pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, t->qos_rel) : NULL;
+                    r = block(t, 1, -1);
+                    if (ov) pthread_override_qos_class_end_np(ov);
+                } }
         }
         g_unlock();
         if (no_owner) lock_owner_red("ArbitrateLock", addr, owner | WAITERS_BIT, owner, "thread", t->handle, "called from", regs[30], "InvalidHandle");
@@ -2614,6 +2695,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
 #endif
         int64_t r = block(t, 2, poll_wait_begin((int64_t)regs[3]));   // Timeout: the lock is not re-acquired (user mode takes it itself)
+        wait_ov_set(t, NULL);
         g_unlock();
         uint64_t wsig = !regs[3] && r == R_TIMEOUT ? fnv_mix(fnv_mix(fnv_mix(0x1c, addr), key), regs[30]) : 0;
         poll_wait_end((int64_t)regs[3], r, regs, wsig); tw_count((int64_t)regs[3], r);
