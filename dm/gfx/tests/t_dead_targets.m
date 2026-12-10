@@ -699,6 +699,22 @@ int main(int argc, char **argv) { @autoreleasepool {
             mtl_tex_release(&ab); mtl_tex_release(&abn);
             g_tu_burst_mode = m0; g_ab_len = len0; atomic_store(&g_ab_phase, ph0);
         }
+        // Clean burst end outside low headroom steps g_tu_shift back down so burst backoff cannot stay pinned at 2.4 s when headroom stays above TU_LOW_HEADROOM
+        if (burst) {
+            g_tu_fs_n = 0; g_tu_low = 0; g_tu_burst = 0; g_tu_shift = 3; g_tu_bo_from = 0; g_tu_bo_at = 0;
+            memory(4000, 4191, 600000); due(5400, 6);
+            memory(3100, 5091, 600400); due(5404, 6);
+            CHECK(g_tu_burst && !g_tu_low && g_tu_shift == 3, "burst backoff recovery: burst starts at step 3 outside low headroom");
+            memory(3600, 4591, 603000); due(5430, 6);
+            CHECK(!g_tu_burst && !g_tu_low && g_tu_shift == 2, "burst backoff recovery: clean burst end steps g_tu_shift down from 3 to 2");
+            // A recent backoff step (< 5 s ago) does not immediately step back down on burst end
+            g_tu_fs_n = 0; g_tu_shift = 2; g_tu_bo_from = 2; g_tu_bo_at = 5500;
+            memory(4000, 4191, 610000); due(5500, 6);
+            memory(3100, 5091, 610400); due(5504, 6);
+            memory(3600, 4591, 613000); due(5530, 6);
+            CHECK(!g_tu_burst && g_tu_shift == 2, "burst backoff recovery: burst ending within 5 s of a backoff step keeps g_tu_shift");
+            g_tu_shift = 0; g_tu_bo_from = 0; g_tu_bo_at = 0;
+        }
         for (int k = 0; k < NOB; k++) { mtl_tex_release(&o[k]); mtl_tex_release(&n[k]); }
         mtl_tex_release(&r); mtl_tex_release(&rn); mtl_tex_release(&l); mtl_tex_release(&q); mtl_tex_release(&qn); mtl_tex_release(&pp); mtl_tex_release(&ppn);
         g_rh_avail = NULL; g_tu_foot = mem_footprint; g_tu_test_ns = 0; g_tu_low = 0; g_tu_burst = 0; g_tu_fs_n = 0; g_tu_hr_at = 0; atomic_store(&g_cur_frame, f0);

@@ -648,10 +648,13 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // On iOS (2 P-cores + 4 E-cores), default DM_QOS_MAP=1 with edges 43,43: audio/high-prio (<=43), main thread (0x1001, always display_qos=1),
 // and display/submit/present threads (dm_thread_promote_display_qos_below(44)) stay USER_INTERACTIVE on P-cores; all other prio>=44 workers
 // run at QOS_CLASS_UTILITY on the 4 E-cores (cutting P-core busy ~35% and ~1.2 W to avoid CLPC's 1.44 GHz floor), tiered by relative
-// priority (prio 44-47 intra-frame workers at rel 0 vs prio >= 48 background/streaming loaders at QOS_MIN_RELATIVE_PRIORITY = -15) so
-// frame workers preempt background loaders on E-cores without incurring QOS_CLASS_BACKGROUND disk I/O throttling.
+// priority (prio 44-47 intra-frame workers at rel 0, prio 48-49 streaming/resource-control workers at QOS_MID_RELATIVE_PRIORITY = -7,
+// and prio >= 50 deep background loaders at QOS_MIN_RELATIVE_PRIORITY = -15) so frame workers preempt streaming workers, and streaming
+// workers preempt deep background loaders on E-cores without incurring QOS_CLASS_BACKGROUND disk I/O throttling.
+#define QOS_MID_RELATIVE_PRIORITY (QOS_MIN_RELATIVE_PRIORITY / 2)
 static int g_qos_map, g_qos_e1 = 43, g_qos_e2 = 43, g_helper_qos = 1;
 #else
+#define QOS_MID_RELATIVE_PRIORITY (QOS_MIN_RELATIVE_PRIORITY / 2)
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
 #endif
 static _Atomic int g_ui_p44_n;
@@ -689,7 +692,7 @@ static void qos_map_init(void) {
         else LOG("[RED] DM_QOS_EDGES=%s: expected e1,e2 with 0 <= e1 <= e2 <= 63; using %d,%d", d, g_qos_e1, g_qos_e2);
     }
     g_qos_ui_cap = qos_ui_cap_parse(u);
-    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility; utility >=48 rel %d)", g_qos_e1, g_qos_e2, QOS_MIN_RELATIVE_PRIORITY);
+    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility; utility 48-49 rel %d, >=50 rel %d)", g_qos_e1, g_qos_e2, QOS_MID_RELATIVE_PRIORITY, QOS_MIN_RELATIVE_PRIORITY);
     if (g_qos_map && g_qos_ui_cap > 0) LOG("DM_QOS_UI_CAP=%d: cap concurrent non-display priority-%d USER_INTERACTIVE workers (overflow -> UTILITY)", g_qos_ui_cap, g_qos_e1 >= 44 ? g_qos_e1 : 44);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
@@ -698,7 +701,8 @@ static qos_class_t prio_qos(int prio) {
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
 static int prio_qos_rel(int prio, qos_class_t q) {
-    return (q == QOS_CLASS_UTILITY && prio >= 48) ? QOS_MIN_RELATIVE_PRIORITY : 0;
+    if (q != QOS_CLASS_UTILITY || prio < 48) return 0;
+    return prio < 50 ? QOS_MID_RELATIVE_PRIORITY : QOS_MIN_RELATIVE_PRIORITY;
 }
 static inline void qos_ui_slot_release(thr_t *t) {
     if (t->ui_slot) {

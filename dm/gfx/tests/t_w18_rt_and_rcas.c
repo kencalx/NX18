@@ -40,6 +40,7 @@ typedef struct {
 } mock_heap;
 
 typedef struct mock_rh_owner mock_rh_owner;
+typedef struct mock_img_heap mock_img_heap;
 
 typedef struct {
     int id;
@@ -49,10 +50,21 @@ typedef struct {
     uint32_t dkey;
     mock_heap *heap;
     mock_rh_owner *owner;
+    mock_img_heap *img_owner;
 } mock_tex;
 
 struct mock_rh_owner {
     int alive;
+    mock_heap *heap;
+    mock_tex *stash_tex[RH_TEX_SLOTS - 1];
+    uint32_t stash_dk[RH_TEX_SLOTS - 1];
+    int drop;
+    uint8_t nstash;
+};
+
+struct mock_img_heap {
+    int alive;
+    int refcount;
     mock_heap *heap;
     mock_tex *stash_tex[RH_TEX_SLOTS - 1];
     uint32_t stash_dk[RH_TEX_SLOTS - 1];
@@ -220,15 +232,55 @@ static void mock_tex_retain(mock_tex *t) {
     t->refcount++;
 }
 
+static void mock_img_heap_release(mock_img_heap *ih) {
+    if (!ih) return;
+    CHECK(ih->alive && ih->refcount > 0, "release live NvImageHeap");
+    if (--ih->refcount > 0) return;
+    if (ih->drop == 1 || !ih->heap || !g_rh_mode_on) {
+        mock_rh_release_texs(ih->stash_tex, ih->nstash);
+        memset(ih->stash_tex, 0, sizeof ih->stash_tex);
+        ih->nstash = 0;
+        if (ih->heap) {
+            mock_res_remove_heap(ih->heap);
+            mock_heap_release(ih->heap);
+            ih->heap = NULL;
+        }
+    } else {
+        mock_tex *arr[RH_TEX_SLOTS - 1];
+        uint32_t dks[RH_TEX_SLOTS - 1];
+        unsigned n = ih->nstash;
+        for (unsigned k = 0; k < n; k++) {
+            arr[k] = ih->stash_tex[k];
+            dks[k] = ih->stash_dk[k];
+            ih->stash_tex[k] = NULL;
+            if (arr[k] && !arr[k]->owner) {
+                mock_rh_owner *nr = (mock_rh_owner *)calloc(1, sizeof *nr);
+                nr->alive = 1;
+                arr[k]->owner = nr;
+            }
+        }
+        ih->nstash = 0;
+        mock_heap *hp = ih->heap;
+        ih->heap = NULL;
+        mock_rh_wait_tex_multi(hp, arr, dks, n, ih->drop == 2);
+        mock_heap_release(hp);
+    }
+    ih->alive = 0;
+    free(ih);
+}
+
 static void mock_tex_release(mock_tex *t) {
     if (!t) return;
     CHECK(t->alive && t->refcount > 0, "release live tex");
     if (--t->refcount == 0) {
         CHECK(!t->resident, "freed tex must not remain resident");
         mock_rh_owner *o = t->owner;
+        mock_img_heap *ih = t->img_owner;
         t->owner = NULL;
+        t->img_owner = NULL;
         t->alive = 0;
         if (o) mock_owner_dealloc(o);
+        if (ih) mock_img_heap_release(ih);
     }
 }
 
@@ -575,6 +627,132 @@ static void test_multislot_rh(void) {
     CHECK(g_rh_n == 1 && !tcold->alive && g_rh_trimmed == 1, "cold entry dropped when g_rh is full");
     mock_rh_trim_all();
     check_zero_leaks("Scenario F (cold full drop): zero leaks");
+
+    // Scenario G (W20-3): NvImageHeap multi-size stash adoption, single-sibling !wf2 invariant, and whole-family multi-slot parking
+    mock_reset();
+    // Pre-populate a 3-slot heap in g_rh with resolution keys 700, 701, 702
+    for (uint32_t k = 0; k < 3; k++) {
+        mock_tex *tk = mock_rh_place_ex(8 * MB, 700 + k, &rr);
+        mock_defer_drain_one(tk);
+    }
+    CHECK(g_rh_n == 1 && g_rh[0].ntex == 3, "W20-3 setup: 3 resolution slots parked in g_rh");
+    adds0 = g_res_adds; rems0 = g_res_removes;
+
+    // 1. Fresh image_texture requests 700: hits slot 0 and adopts [701, 702] into NvImageHeap stash with 0 residency ops
+    mock_tex *st_tex[RH_TEX_SLOTS - 1] = {0};
+    uint32_t st_dk[RH_TEX_SLOTS - 1] = {0};
+    uint8_t st_n = 0;
+    uint32_t w700 = 700;
+    mock_tex *f0 = NULL;
+    reused = 0;
+    mock_heap *fam_hp = mock_rh_heap_multi(8 * MB, &w700, &reused, &f0, st_tex, st_dk, &st_n);
+    CHECK(reused && f0 && f0->dkey == 700, "W20-3 fresh family hits slot 700");
+    mock_img_heap *fam = (mock_img_heap *)calloc(1, sizeof *fam);
+    fam->alive = 1; fam->refcount = 1; fam->heap = fam_hp;
+    if (f0->owner) {
+        for (unsigned k = 0; k < f0->owner->nstash && fam->nstash < RH_TEX_SLOTS - 1; k++) {
+            fam->stash_tex[fam->nstash] = f0->owner->stash_tex[k];
+            fam->stash_dk[fam->nstash] = f0->owner->stash_dk[k];
+            f0->owner->stash_tex[k] = NULL;
+            fam->nstash++;
+        }
+        f0->owner->nstash = 0;
+        mock_heap_release(f0->owner->heap);
+        f0->owner->heap = NULL;
+        mock_owner_dealloc(f0->owner);
+        f0->owner = NULL;
+    }
+    f0->img_owner = fam; fam->refcount++;
+    CHECK(fam->nstash == 2 && fam->stash_dk[0] == 701 && fam->stash_dk[1] == 702,
+          "W20-3 fresh family adopts remaining [701, 702] into NvImageHeap stash");
+
+    // 2. Non-fresh sibling image_texture requests 701: pops from fam->stash_tex with 0 residency ops
+    mock_tex *f1 = NULL;
+    for (unsigned k = 0; k < fam->nstash; k++) {
+        if (fam->stash_dk[k] == 701) {
+            f1 = fam->stash_tex[k];
+            for (unsigned j = k + 1; j < fam->nstash; j++) {
+                fam->stash_tex[j - 1] = fam->stash_tex[j];
+                fam->stash_dk[j - 1] = fam->stash_dk[j];
+            }
+            fam->stash_tex[--fam->nstash] = NULL;
+            break;
+        }
+    }
+    CHECK(f1 && f1->dkey == 701 && fam->nstash == 1, "W20-3 sibling 701 popped from NvImageHeap stash");
+    if (f1->owner) { mock_owner_dealloc(f1->owner); f1->owner = NULL; }
+    f1->img_owner = fam; fam->refcount++;
+    CHECK(g_res_adds == adds0 && g_res_removes == rems0, "W20-3 family adoption + sibling hit incur 0 residency ops");
+
+    // 3. Single sibling f1 retires while f0 is STILL LIVE (rem_fam=1, ih->refcount=3 != 1+1): must NOT park (t_rt_recycle !wf2 invariant)
+    mock_img_heap_release(fam);   // drop local creation ref; live refs are now f0 + f1 (refcount == 2)
+    CHECK(fam->refcount == 2, "fam refcount is 2 (f0 + f1)");
+    // Simulate defer_drain seeing only f1 in rh_cands: local ih retain -> refcount == 3, rem_fam == 1 -> 3 != 2 -> NOT parked
+    fam->refcount++;
+    int single_can_park = (fam->refcount == 1 + 1);
+    CHECK(!single_can_park, "W20-3 single retiring sibling with live sibling outside rh_cands does NOT park (!wf2)");
+    mock_res_remove_tex(f1);
+    mock_img_heap_release(fam);
+    mock_tex_release(f1);
+    CHECK(!f1->alive && g_rh_n == 0 && fam->refcount == 1, "W20-3 single retiring sibling freed cleanly while f0 stays live");
+
+    // 4. Create sibling f2 (703) on fam, then retire BOTH f0 and f2 together in rh_cands -> parks [702, 700, 703] (3 slots!) in g_rh
+    mock_tex *f2 = &g_texs[g_ntexs++];
+    f2->id = g_ntexs; f2->alive = 1; f2->refcount = 1; f2->dkey = 703; f2->heap = fam->heap;
+    f2->img_owner = fam; fam->refcount++;
+    mock_res_add_tex(f2);
+    mock_tex *batch[2] = {f0, f2};
+    for (unsigned idx = 0; idx < 2; idx++) {
+        mock_tex *tx = batch[idx];
+        mock_img_heap *ih_cur = tx->img_owner;
+        ih_cur->refcount++;   // local ih ref
+        int rem_fam = 0;
+        for (unsigned j = idx; j < 2; j++) if (batch[j] && batch[j]->img_owner == ih_cur) rem_fam++;
+        CHECK(ih_cur->refcount == 1 + rem_fam, "W20-3 whole-family retire satisfies refcount == 1 + rem_fam");
+        CHECK(tx->refcount == 2 && tx->resident, "W20-3 retiring family member is sole owner + resident");
+        if (rem_fam > 1) {
+            tx->img_owner = NULL;
+            mock_img_heap_release(ih_cur);   // drop tx's ref on ih_cur
+            mock_tex_retain(tx);
+            ih_cur->stash_tex[ih_cur->nstash] = tx;
+            ih_cur->stash_dk[ih_cur->nstash] = tx->dkey;
+            ih_cur->nstash++;
+            mock_img_heap_release(ih_cur);   // drop local ih_cur ref
+            mock_tex_release(tx);            // drop deferred queue ref
+        } else {
+            mock_heap *hp = ih_cur->heap; ih_cur->heap = NULL;
+            mock_tex *arr[RH_TEX_SLOTS]; uint32_t dks[RH_TEX_SLOTS]; unsigned n = 0;
+            for (unsigned k = 0; k < ih_cur->nstash && n < RH_TEX_SLOTS - 1; k++) {
+                arr[n] = ih_cur->stash_tex[k]; dks[n] = ih_cur->stash_dk[k]; ih_cur->stash_tex[k] = NULL;
+                if (!arr[n]->owner) { mock_rh_owner *nr = (mock_rh_owner *)calloc(1, sizeof *nr); nr->alive = 1; arr[n]->owner = nr; }
+                n++;
+            }
+            ih_cur->nstash = 0;
+            tx->img_owner = NULL;
+            mock_img_heap_release(ih_cur);   // drop tx's ref
+            mock_img_heap_release(ih_cur);   // drop local ih_cur ref -> deallocs ih_cur (heap already nil)
+            mock_rh_owner *nr = (mock_rh_owner *)calloc(1, sizeof *nr); nr->alive = 1;
+            tx->owner = nr;
+            mock_tex_retain(tx);
+            arr[n] = tx; dks[n] = tx->dkey; n++;
+            mock_rh_wait_tex_multi(hp, arr, dks, n, 0);
+            mock_heap_release(hp);
+            mock_tex_release(tx);            // drop deferred queue ref
+        }
+    }
+    CHECK(g_rh_n == 1 && g_rh[0].ntex == 3 && g_rh[0].dk[0] == 702 && g_rh[0].dk[1] == 700 && g_rh[0].dk[2] == 703,
+          "W20-3 whole-family retire parks all 3 resolutions [702, 700, 703] in g_rh with NvRecycledHeap owners");
+    for (unsigned s = 0; s < g_rh[0].ntex; s++) {
+        CHECK(g_rh[0].tex[s]->owner != NULL && g_rh[0].tex[s]->resident, "W20-3 parked family slot has owner + resident");
+    }
+    // Verify subsequent rh_place_ex hits 703 with 0 residency ops
+    adds0 = g_res_adds; rems0 = g_res_removes;
+    mock_tex *hit703 = mock_rh_place_ex(8 * MB, 703, &rr);
+    CHECK(rr && hit703 == f2 && g_res_adds == adds0 && g_res_removes == rems0,
+          "W20-3 subsequent rh_place_ex hits parked family texture 703 with 0 residency ops");
+    mock_defer_drain_one(hit703);
+    mock_rh_trim_all();
+    check_zero_leaks("Scenario G (W20-3 NvImageHeap multi-size stash & retire): zero leaks");
 }
 
 // ============================================================================

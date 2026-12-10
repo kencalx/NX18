@@ -866,6 +866,9 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     }
     atomic_fetch_add_explicit(&nq_stat_submits,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_wall_ns,copy.wall,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_cpu_ns,copy.cpu,memory_order_relaxed);
     int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
+    if(__builtin_expect(mtl_tex_advise_pending(),0))
+        for(nq_node *node=j->first;node;node=node->next)
+            if(node->kind==NQ_COMMANDS && node->length) mtl_tex_submit_advise(node->bytes,node->length);
     nvn_cap_queue(q->serial,waits);
     pthread_mutex_lock(&nq_mu);
     for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {

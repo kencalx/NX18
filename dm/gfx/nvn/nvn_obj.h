@@ -355,6 +355,8 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
 // Descriptor pool registration (texture ID / sampler ID → object snapshot), program release
 void mtl_reg_tex(int id, const tex_t *t, const view_t *v);
 void mtl_reg_tex_gone(int id);   // the ID stays registered, its memory pool finalized (dm/gfx/tests/nvn_replay.m: a captured registry entry, as the live run left it)
+int mtl_tex_advise_pending(void);   // DM_NVN_BIND_READAHEAD: non-zero while newly registered unmade textures await first-bind read-ahead
+void mtl_tex_submit_advise(const uint8_t *bytes, size_t len);   // DM_NVN_BIND_READAHEAD: pre-advise newly registered unmade textures bound in a submitted command node
 void mtl_reg_image(int id, const tex_t *t, const view_t *v);   // RegisterImage declares image use even when the builder omitted IMAGE
 // textures written by WriteTexels (recorded by serial): the replay layer treats them like packaged textures, uploaded from guest memory and re-uploaded on dirty pages
 void mtl_tex_cpu_written(const tex_t *t);

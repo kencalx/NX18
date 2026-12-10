@@ -342,6 +342,101 @@ static void test_clock_floor_no_backoff(void) {
     puts("PASS: clock-floor steps do not penalize backoff; recovery completes within 4.5 s while GPU-busy trips keep backoff");
 }
 
+// W20-4: DRS busy-gain accuracy on Castle Town ramp-up, DVFS clock-room gain recognition,
+// and +5% load-jump early release from nogain_hold[0] (while keeping flat +/-1.5% noise held).
+static void test_busy_ramp_and_dvfs_room(void) {
+    const uint64_t WIN = NVN_DRS_WIN_NS;
+    // 1. Ramp-up dilution fix: 76% -> 84% triggers DOWN_BUSY with chk_busy = MAX(760, 840) = 840;
+    //    checking at 81.5% (815 <= 840 - 20 = 820) stands instead of false undo against diluted mean 800.
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, 0.76, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        t += WIN;
+        assert(nvn_drs_gpu_window(&c, t, 0.84, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY);
+        assert(c.floor == 1 && c.chk_busy == 840);
+        // 1 settle window + 4 check windows at 81.5% -> step 0->1 stands (no undo); still > 75% so it advances 1->2 on window 4
+        for (int i = 0; i < 5; i++) {
+            t += WIN;
+            int k = nvn_drs_gpu_window(&c, t, 0.815, 4.4, c.floor, NLEVELS, NULL, 0);
+            assert(k != NVN_DRS_UNDO);
+        }
+        assert(c.floor >= 1 && c.s_undo == 0 && c.nogain_at[0][0] == 0);
+    }
+    // 2. DVFS clock-down gain recognition: busy stays 83.5% (within 2% of 84%) during check window
+    //    because iOS lowered the GPU clock (gpu_room == 1 for >= 2 of 4 check windows) -> step stands.
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, 0.84, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        t += WIN;
+        assert(nvn_drs_gpu_window(&c, t, 0.84, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY);
+        assert(c.floor == 1);
+        for (int i = 0; i < 5; i++) {
+            t += WIN;
+            c.gpu_room = (i >= 2) ? 1 : 0;   // 3 of 4 check windows show GPU clock-down room
+            int k = nvn_drs_gpu_window(&c, t, 0.835, 4.4, c.floor, NLEVELS, NULL, 0);
+            assert(k == NVN_DRS_NONE);
+        }
+        assert(c.floor == 1 && c.chk_level == -1 && c.s_undo == 0);
+    }
+    // 3. Post-undo +5% escape hatch: undone at 84% -> holds while load stays 84-88%,
+    //    then breaks out early when load jumps to 89% (>= 84% + 5%) instead of waiting 20 s.
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, 0.84, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        t += WIN;
+        assert(nvn_drs_gpu_window(&c, t, 0.84, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY);
+        int undone = 0;
+        for (int i = 0; i < 5; i++) {
+            t += WIN;
+            int k = nvn_drs_gpu_window(&c, t, 0.84, 4.4, c.floor, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_UNDO) undone = 1;
+        }
+        assert(undone && c.floor == 0 && c.nogain_bpm[0] == 840);
+        // Load at 86% (+2% < +5%) stays held
+        for (int i = 0; i < 4; i++) {
+            t += WIN;
+            assert(nvn_drs_gpu_window(&c, t, 0.86, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        }
+        assert(c.floor == 0 && c.nogain_at[0][0] != 0);
+        // Load jumps to 89% (+5% >= +5%) -> clears nogain_hold[0] and steps down within 1 s
+        int stepped = 0;
+        for (int i = 0; i < 4 && !stepped; i++) {
+            t += WIN;
+            if (nvn_drs_gpu_window(&c, t, 0.89, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY) stepped = 1;
+        }
+        assert(stepped && c.floor == 1);
+    }
+    // 4. Negative control: flat 80% +/- 1.5% noise stays held for full 20 s nogain_hold[0]
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, 0.80, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        t += WIN;
+        assert(nvn_drs_gpu_window(&c, t, 0.80, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY);
+        int undone = 0;
+        for (int i = 0; i < 5; i++) {
+            t += WIN;
+            if (nvn_drs_gpu_window(&c, t, 0.80, 4.4, c.floor, NLEVELS, NULL, 0) == NVN_DRS_UNDO) undone = 1;
+        }
+        assert(undone && c.floor == 0);
+        uint64_t t_undo = t;
+        for (int i = 0; i < 76; i++) {   // 19 s < 20 s hold
+            t += WIN;
+            double b = (i & 1) ? 0.815 : 0.785;
+            assert(nvn_drs_gpu_window(&c, t, b, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        }
+        assert(c.floor == 0 && (t - t_undo) == 19000000000ull);
+    }
+    puts("PASS: W20-4 busy-gain ramp, DVFS clock-room recognition, +5% escape hatch, and flat noise hold");
+}
+
 int main(void) {
 #if defined(__arm64__)
     g_state = calloc(1, 4096);
@@ -353,6 +448,7 @@ int main(void) {
     puts("PASS: DM_DRS_GPU_TARGET: unset 75, 0 / off off, 50-95 taken, the rest refused");
     test_stub();
     test_clock_floor_no_backoff();
+    test_busy_ramp_and_dvfs_room();
 #if !defined(__arm64__)
     puts("SKIP: the closed loop needs the stub natively (arm64)");
     return 0;

@@ -37,11 +37,11 @@ static int all_resident(const void *p, size_t n) {
 }
 // What the commit had done just before [g_res commit] (g_res_commit_before): the user wiring over [at_p, at_p + at_n), whether it was resident, and the commit's mark; and the
 // largest user wiring over a second range, [at2_p, at2_p + at2_n), when one is set
-static const void *at_p, *at2_p; static size_t at_n, at2_n; static unsigned at_lo, at_hi, at2_hi; static int at_res, at_calls; static char at_mark[300];
+static const void *at_p, *at2_p; static size_t at_n, at2_n; static unsigned at_lo, at_hi, at2_hi, at2_seen; static int at_res, at_calls; static char at_mark[300];
 static void before_commit(void) {
     at_calls++; at_lo = at_hi = at2_hi = 0; at_res = 0; at_mark[0] = 0;
     if (at_p) { wired(at_p, at_n, &at_lo, &at_hi); at_res = all_resident(at_p, at_n); }
-    if (at2_p) { unsigned lo2; wired(at2_p, at2_n, &lo2, &at2_hi); }
+    if (at2_p) { unsigned lo2; wired(at2_p, at2_n, &lo2, &at2_hi); if (at2_hi) at2_seen = 1; }
     mtl_res_commit_stuck(0, at_mark, sizeof at_mark);
 }
 // Each mlock call of a commit's page-in (g_fwire_call_before): how many there were, the mark at the third, whether before each call k exactly the k calls before it had wired their
@@ -89,6 +89,11 @@ static void logged(void (^fn)(void)) {
 int mtl_fwire_stats(char *out, size_t n);
 // The residency line and the page-in's own line together (mtl_fwire_stats has the page-in counts since the split): what the checks below read
 static void res_line(char *out, size_t n) { mtl_res_stats(out, n); size_t o = strlen(out); if (o + 2 < n) { out[o++] = ','; out[o++] = ' '; out[o] = 0; mtl_fwire_stats(out + o, n - o); } }
+static _Atomic int fw_kern_calls, fw_kern_unlocked;
+static void fw_kern_check_unlocked(void) {
+    atomic_fetch_add(&fw_kern_calls, 1);
+    if (!pthread_mutex_trylock(&g_res_mu)) { atomic_fetch_add(&fw_kern_unlocked, 1); pthread_mutex_unlock(&g_res_mu); }
+}
 int main(void) { @autoreleasepool {
     mtl_init();
     g_pw_jobs = 1;   // DM_NVN_PREWIRE_JOBS=1: the cases above follow one call after another (the parallel page-in has its own case at the end)
@@ -323,9 +328,9 @@ int main(void) { @autoreleasepool {
           CHECK("in the guest's block: every buffer of a burst of 256 is noted as file-backed, and none asks the kernel", nf == BURST && looks() == l0);
           CHECK("and the burst takes under 20 ms (the fastest add under 100 us)", t_all < 20000000 && best < 100000);
           if (t_all >= 20000000 || best >= 100000) fprintf(stderr, "  the burst of %d adds took %.1f ms, the fastest %.1f us, the slowest %.1f us\n", BURST, t_all / 1e6, best / 1e3, worst / 1e3);
-          at_p = bb[BURST - 1].contents; at_n = bn; at2_p = bb[0].contents; at2_n = bn;
+          at_p = bb[BURST - 1].contents; at_n = bn; at2_p = bb[0].contents; at2_n = bn; at2_seen = 0;
           res_commit();
-          CHECK("and the commit wires them before [g_res commit]", at_lo == 1 && at_hi == 1 && at_res && at2_hi == 1);
+          CHECK("and the commit wires them before [g_res commit]", at_lo == 1 && at_hi == 1 && at_res && at2_seen == 1);
           wired(gm, G, &lo, &hi);
           CHECK("and gives them back after it", lo == 0 && hi == 0);
           res_line(line, sizeof line);
@@ -469,6 +474,15 @@ int main(void) { @autoreleasepool {
       CHECK("a commit's page-in is marked, between two calls here", at && strstr(t, "a residency commit's page-in (mlock of 512 MB of file pages before [g_res commit], 3 changes; 0 MB wired so far "
                                                                          "in calls of 8 MB, between two calls) in the kernel for"));
       atomic_store(&g_rk[0].at, 0); atomic_store(&g_rk[0].ph, 0); }
+
+    // fwire_kernel (vm_region_recurse_64) must run outside g_res_mu so vm_map_lock contention never stalls other residency ops
+    { id<MTLBuffer> xb = [g_dev newBufferWithLength:4 * pg options:MTLResourceStorageModeShared];
+      atomic_store(&fw_kern_calls, 0); atomic_store(&fw_kern_unlocked, 0);
+      g_fwire_kernel_hook = fw_kern_check_unlocked;
+      res_add(xb);
+      g_fwire_kernel_hook = NULL;
+      CHECK("fwire_kernel runs with g_res_mu unlocked", atomic_load(&fw_kern_calls) == 1 && atomic_load(&fw_kern_unlocked) == 1);
+      res_remove(xb); res_commit(); }
 
     res_remove(b); res_remove(b2); res_remove(b3); res_remove(b4); res_remove(b5); res_remove(b6); res_remove(b7); res_remove(b8); res_remove(b9); res_remove(b10); res_remove(ab); res_remove(own); res_commit();
     printf("t_file_wire: %d checks, %d failed\n", checks, failed);

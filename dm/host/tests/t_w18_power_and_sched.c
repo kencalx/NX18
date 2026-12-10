@@ -223,6 +223,7 @@ enum {
     SIM_QOS_UT = 0x11u,
     SIM_QOS_IN = 0x19u,
     SIM_QOS_UI = 0x21u,
+    SIM_QOS_MID_REL = -7,
     SIM_QOS_MIN_REL = -15
 };
 
@@ -254,7 +255,8 @@ static uint32_t sim_prio_qos(int prio) {
 }
 
 static int sim_prio_qos_rel(int prio, uint32_t q) {
-    return (q == SIM_QOS_UT && prio >= 48) ? SIM_QOS_MIN_REL : 0;
+    if (q != SIM_QOS_UT || prio < 48) return 0;
+    return prio < 50 ? SIM_QOS_MID_REL : SIM_QOS_MIN_REL;
 }
 
 static void sim_qos_ui_slot_release(sim_qos_thr_t *t) {
@@ -334,19 +336,31 @@ static void test_qos_ui_cap(void) {
     sim_qos_thr_t frame_w = {.prio = 44};
     sim_qos_thr_t mid_w = {.prio = 47};
     sim_qos_thr_t bg_res = {.prio = 48};
+    sim_qos_thr_t bg_res49 = {.prio = 49};
+    sim_qos_thr_t bg_load50 = {.prio = 50};
     sim_qos_thr_t bg_load = {.prio = 55};
     sim_qos_apply(&frame_w);
     sim_qos_apply(&mid_w);
     sim_qos_apply(&bg_res);
+    sim_qos_apply(&bg_res49);
+    sim_qos_apply(&bg_load50);
     sim_qos_apply(&bg_load);
     CHECK(frame_w.qos == SIM_QOS_UT && frame_w.qos_rel == 0,
           "iOS default: prio 44 intra-frame worker runs UT rel 0 on E-cores");
     CHECK(mid_w.qos == SIM_QOS_UT && mid_w.qos_rel == 0,
           "iOS default: prio 47 worker runs UT rel 0 on E-cores");
-    CHECK(bg_res.qos == SIM_QOS_UT && bg_res.qos_rel == SIM_QOS_MIN_REL,
-          "iOS default: prio 48 Resource Control runs UT rel -15 on E-cores");
+    CHECK(bg_res.qos == SIM_QOS_UT && bg_res.qos_rel == SIM_QOS_MID_REL,
+          "iOS default: prio 48 Resource Control runs UT rel -7 on E-cores");
+    CHECK(bg_res49.qos == SIM_QOS_UT && bg_res49.qos_rel == SIM_QOS_MID_REL,
+          "iOS default: prio 49 streaming worker runs UT rel -7 on E-cores");
+    CHECK(bg_load50.qos == SIM_QOS_UT && bg_load50.qos_rel == SIM_QOS_MIN_REL,
+          "iOS default: prio 50 deep background worker runs UT rel -15 on E-cores");
     CHECK(bg_load.qos == SIM_QOS_UT && bg_load.qos_rel == SIM_QOS_MIN_REL,
           "iOS default: prio 55 OptimizeChangeBanc runs UT rel -15 on E-cores");
+    CHECK(sim_needs_pi_boost(&frame_w, &bg_res) && !sim_needs_pi_boost(&bg_res, &frame_w),
+          "PI boost elevates UT rel -7 streaming owner when UT rel 0 frame worker waits");
+    CHECK(sim_needs_pi_boost(&bg_res, &bg_load) && !sim_needs_pi_boost(&bg_load, &bg_res),
+          "PI boost elevates UT rel -15 deep loader when UT rel -7 streaming worker waits");
     CHECK(sim_needs_pi_boost(&frame_w, &bg_load) && !sim_needs_pi_boost(&bg_load, &frame_w),
           "PI boost elevates UT rel -15 background owner when UT rel 0 frame worker waits");
     CHECK(sim_needs_pi_boost(&main_t, &frame_w) && !sim_needs_pi_boost(&frame_w, &main_t),
@@ -401,8 +415,8 @@ static void test_qos_ui_cap(void) {
           "raising prio to 43 releases p44 slot while keeping UI");
     w[3].prio = 48;
     sim_qos_apply(&w[3]);
-    CHECK(w[3].qos == SIM_QOS_UT && w[3].qos_rel == SIM_QOS_MIN_REL && w[3].ui_slot == 0 && atomic_load(&s_ui_p44_n) == 4,
-          "lowering prio to 48 releases p44 slot and drops to UTILITY rel -15");
+    CHECK(w[3].qos == SIM_QOS_UT && w[3].qos_rel == SIM_QOS_MID_REL && w[3].ui_slot == 0 && atomic_load(&s_ui_p44_n) == 4,
+          "lowering prio to 48 releases p44 slot and drops to UTILITY rel -7");
 
     // Thread exit releases slot cleanly and is idempotent
     sim_thread_exit_qos(&w[4]);

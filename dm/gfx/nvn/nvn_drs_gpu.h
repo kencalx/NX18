@@ -84,6 +84,7 @@
 #define NVN_DRS_GAIN_N      4   // windows measured at the new level after a step down
 #define NVN_DRS_GAIN_CLOCK_N 12 // after a clock-floor step: windows in which the cores may leave their floor
 #define NVN_DRS_GAIN_PM     20  // the busy must fall at least this much (per mille) for the step to count
+#define NVN_DRS_NOGAIN_RISE_PM 50  // a +5% load jump above an undone busy level clears its no-gain hold early
 #define NVN_DRS_GAIN_WAIT   5000000000ull     // a check whose level the game has not reached by then is dropped
 #define NVN_DRS_NOGAIN0     20000000000ull    // no step down from a level that gained nothing, for this long
 #define NVN_DRS_NOGAIN_MAX  120000000000ull
@@ -102,14 +103,15 @@ typedef struct {
     double clk_max;                 // the session's highest performance-core clock, GHz
     uint64_t trip_at[NVN_DRS_LEVELS], backoff[NVN_DRS_LEVELS];   // the last step down from each level, and the wait before the floor goes back to it
     int prev_bpm;                   // the previous window's busy, per mille
-    int chk_level, chk_origin, chk_busy, chk_n, chk_sum, chk_skip, chk_clock, chk_freed;   // the step down being checked: from level (-1: none), floor before a clock-floor probe started,
-                                                                                           // the busy that called it, windows measured, their sum; a clock-floor step, and whether the cores left their floor since
+    int chk_level, chk_origin, chk_busy, chk_n, chk_sum, chk_skip, chk_clock, chk_freed, chk_room;   // the step down being checked: from level (-1: none), floor before a clock-floor probe started,
+                                                                                           // the busy that called it, windows measured, their sum; a clock-floor step, whether the cores left their floor, and DVFS clock-room windows seen
     uint64_t chk_at;
     int late_n, late_held;          // windows in a row under 95% of the target, and whether the load counts them (nvn_drs_gpu_load)
     int clock_bpm;                  // frame-rate-normalized GPU load (per mille) for the clock-floor rule when set by nvn_drs_gpu_load (-1: unset, use bpm)
     int gpu_room;                   // set by the caller before each window: the GPU runs well under its top clock with the frames on time (above: clock room)
     int settle_n;                   // windows skipped after a step before its check measures (1: the stub's game follows within its first window; the stretch family 4)
     uint64_t nogain_at[2][NVN_DRS_LEVELS], nogain_hold[2][NVN_DRS_LEVELS];   // per kind (0 GPU busy, 1 clock floor): the last no-gain verdict from each level, and its hold
+    int nogain_bpm[NVN_DRS_LEVELS];                                          // kind 0 (GPU busy): mean load when undone, so a +5% load jump ends the hold early
     int hold, held;                 // hold: set by the caller before each window, Battery Saver's lowest-resolution hold (DM_DRS_LOWEST=1); held: the floor sits there now
     // the summary since the last nvn_drs_gpu_summary
     uint32_t s_win, s_room, s_down_busy, s_down_clock, s_up, s_undo, s_floor_lo, s_floor_hi, s_held;
@@ -224,6 +226,7 @@ static inline int nvn_drs_gpu_window(nvn_drs_gpu *c, uint64_t now, double busy, 
             if (c->chk_skip) c->chk_skip--;
             else {
                 c->chk_n++; c->chk_sum += bpm; if (!pinned) c->chk_freed = 1;
+                if (!c->chk_clock && c->gpu_room) c->chk_room++;
                 int k = c->chk_clock, from = c->chk_level, mean = (c->chk_sum + c->chk_n / 2) / c->chk_n;
                 if (k && c->chk_freed) c->chk_level = -1;   // the clock came back: the step stands
                 else if (c->chk_n >= (k ? NVN_DRS_GAIN_CLOCK_N : NVN_DRS_GAIN_N)) {
@@ -233,11 +236,12 @@ static inline int nvn_drs_gpu_window(nvn_drs_gpu *c, uint64_t now, double busy, 
                         escalate = 1; c->clock_steps++; c->floor = level + 1; c->chk_busy = bpm;
                         snprintf(w, sizeof w, "CPU clock floor (performance cores %.2f of %.2f GHz): trying level %d after level %d did not free the clock",
                                  pclk, c->clk_max, c->floor, level);
-                    } else if ((k || mean > c->chk_busy - NVN_DRS_GAIN_PM) && c->floor == from + 1) {
+                    } else if ((k || (mean > c->chk_busy - NVN_DRS_GAIN_PM && c->chk_room < (NVN_DRS_GAIN_N + 1) / 2)) && c->floor == from + 1) {
                         int orig = k ? c->chk_origin : from;
                         uint64_t h = c->nogain_hold[k][orig];
                         c->nogain_hold[k][orig] = c->nogain_at[k][orig] && now - c->nogain_at[k][orig] < NVN_DRS_NOGAIN_MAX && h ? (2 * h < NVN_DRS_NOGAIN_MAX ? 2 * h : NVN_DRS_NOGAIN_MAX) : NVN_DRS_NOGAIN0;
-                        c->nogain_at[k][orig] = now; c->floor = orig; undo = 1;
+                        c->nogain_at[k][orig] = now; if (!k) c->nogain_bpm[orig] = mean;
+                        c->floor = orig; undo = 1;
                         if (k) {
                             c->clock_steps = 0;
                             snprintf(w, sizeof w, "no gain: performance cores still at %.2f GHz %d windows after the step from level %d; no clock step from it or a smaller picture for %.0f s",
@@ -253,14 +257,22 @@ static inline int nvn_drs_gpu_window(nvn_drs_gpu *c, uint64_t now, double busy, 
         } else if (now - c->chk_at >= NVN_DRS_GAIN_WAIT) c->chk_level = -1;
     }
     int checking = c->chk_level >= 0, held[2] = {0, 0};
-    for (int k = 0; k < 2; k++) for (int l = 0; l <= level && l < NVN_DRS_LEVELS; l++) if (c->nogain_at[k][l] && now - c->nogain_at[k][l] < c->nogain_hold[k][l]) held[k] = 1;
+    for (int k = 0; k < 2; k++) for (int l = 0; l <= level && l < NVN_DRS_LEVELS; l++) {
+        if (c->nogain_at[k][l] && now - c->nogain_at[k][l] < c->nogain_hold[k][l]) {
+            if (!k && c->nogain_bpm[l] > 0 && bpm >= c->nogain_bpm[l] + NVN_DRS_NOGAIN_RISE_PM) {
+                c->nogain_at[0][l] = 0; c->nogain_bpm[l] = 0;
+            } else {
+                held[k] = 1;
+            }
+        }
+    }
     if (undo) {
         kind = NVN_DRS_UNDO;
     } else if (escalate) {
         kind = NVN_DRS_DOWN_CLOCK;
     } else if (nlevels > 0 && !checking && !held[0] && followed && level < lowest && c->over_n >= NVN_DRS_OVER_N && since >= NVN_DRS_DOWN_DWELL) {
         kind = NVN_DRS_DOWN_BUSY; nvn_drs_gpu_trip(c, level, now); c->floor = level + 1;
-        c->chk_busy = c->prev_bpm > 0 ? (c->prev_bpm + bpm + 1) / 2 : bpm;
+        c->chk_busy = c->prev_bpm > bpm ? c->prev_bpm : bpm;
         snprintf(w, sizeof w, "GPU load %d%% > %d%%", (bpm + 5) / 10, c->target_pm / 10);
     } else if (nlevels > 0 && !checking && !held[1] && followed && level < lowest && c->clock_n >= NVN_DRS_CLOCK_N && since >= NVN_DRS_CLOCK_DWELL && c->clock_steps < NVN_DRS_CLOCK_MAX) {
         // Do not penalize c->backoff[level] on CPU clock-floor steps: transient CLPC P-core dips should
@@ -278,7 +290,7 @@ static inline int nvn_drs_gpu_window(nvn_drs_gpu *c, uint64_t now, double busy, 
             snprintf(w, sizeof w, "GPU load %d%% < %d%% for %d windows", (bpm + 5) / 10, (c->target_pm - NVN_DRS_BAND_PM) / 10, c->under_n);
         }
     }
-    if (kind == NVN_DRS_DOWN_BUSY || kind == NVN_DRS_DOWN_CLOCK) { c->chk_level = level; c->chk_n = c->chk_sum = c->chk_freed = 0; c->chk_skip = c->settle_n; c->chk_at = now; c->chk_clock = kind == NVN_DRS_DOWN_CLOCK; }
+    if (kind == NVN_DRS_DOWN_BUSY || kind == NVN_DRS_DOWN_CLOCK) { c->chk_level = level; c->chk_n = c->chk_sum = c->chk_freed = c->chk_room = 0; c->chk_skip = c->settle_n; c->chk_at = now; c->chk_clock = kind == NVN_DRS_DOWN_CLOCK; }
     c->prev_bpm = bpm;
     if (kind) {
         c->last_change = now; c->over_n = c->clock_n = c->under_n = 0;

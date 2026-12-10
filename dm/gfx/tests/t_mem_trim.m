@@ -94,12 +94,12 @@ int main(void) { @autoreleasepool {
     CHECK(atomic_load(&g_trim_n) == n0 + (uint64_t)trim_on, trim_on ? "pressure: the submission's start trimmed" : "DM_MEMORY_TRIM=0: no trim");
     CHECK(waiting() == (trim_on ? 0u : 2u) && held_resident(held, nheld) == (trim_on ? 0 : nheld), trim_on ? "pressure: heaps, blocks and snapshots left the residency set" : "DM_MEMORY_TRIM=0: all kept");
     if (!trim_on) { dm_gfx_trim(4); settle(); }
-    // 2b. The headroom to the memory limit going under 2,048 MB (a low spell's start, DM_NVN_LOW_TRIM) asks the same trim at once, without iOS's warning, less the render targets
+    // 2b. The headroom to the memory limit going under 1,792 MB (a low spell's start, DM_NVN_LOW_TRIM) asks the same trim at once, without iOS's warning, less the render targets
     // drawn over (the spell's own passes take those); a second spell within 30 s asks none
     {
         int low_on = trim_on && (!getenv("DM_NVN_LOW_TRIM") || atoi(getenv("DM_NVN_LOW_TRIM")));
         nheld = 0; want = make_idle(held, &nheld); n0 = atomic_load(&g_trim_n);
-        atomic_store(&g_trim_press_at, 0); g_rh_avail = fake_avail; g_fake_avail = 1900ull * MB; g_tu_hr_at = 0;
+        atomic_store(&g_trim_press_at, 0); g_rh_avail = fake_avail; g_fake_avail = 1700ull * MB; g_tu_hr_at = 0;
         mtl_sub_begin();   // tu_tick reads the headroom, the spell begins and asks; the same submission's start runs the trim
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the next submission completes"); mtl_drain(); settle();
         CHECK(g_tu_low && atomic_load(&g_trim_n) == n0 + (uint64_t)low_on && !atomic_load(&g_trim_req), low_on ? "low headroom: the submission's start trimmed" : "DM_NVN_LOW_TRIM=0 or DM_MEMORY_TRIM=0: no trim");
@@ -110,7 +110,7 @@ int main(void) { @autoreleasepool {
         g_fake_avail = 2700ull * MB; g_tu_hr_at = 0; mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
         CHECK(!g_tu_low, "the headroom recovers: the spell ends");
         nheld = 0; want = make_idle(held, &nheld); n0 = atomic_load(&g_trim_n);
-        g_fake_avail = 1900ull * MB; g_tu_hr_at = 0; mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_drain(); settle();
+        g_fake_avail = 1700ull * MB; g_tu_hr_at = 0; mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_drain(); settle();
         CHECK(g_tu_low && atomic_load(&g_trim_n) == n0 && waiting() == 2, "a second spell within 30 s of that trim: none, the heaps still wait");
         g_fake_avail = 2700ull * MB; g_tu_hr_at = 0; mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
         g_rh_avail = NULL; g_tu_low = 0; g_tu_hr_at = 0;
