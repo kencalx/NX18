@@ -262,13 +262,19 @@ class ReplayRt(unittest.TestCase):   # the NVN queue replay and encode threads' 
             rc, out = header(f'replay_rt\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('replay_rt must be on or off', out, v)
 
-    def test_profiles_that_set_it(self):   # Ocarina of Time (X1.0) alone, and it names the key in its note; Persona 4 Golden keeps the default
+    def test_profiles_that_set_it(self):   # all 10 Switch 2 flagship profiles set replay_rt on, each naming the key in its note; Persona 4 Golden keeps the default
+        want = [
+            '040015100B514001', '0400380020056000', '040041E0212AE000', '0400486024DEC000',
+            '040074A01BF12000', '040077201BE50000', '04007EF01F8AE000', '0400C3F00006E000',
+            '0400E88025B1A000', '0400F2C0115B6001',
+        ]
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[:2] == ['replay_rt', 'on'] for l in tsv.read_text(encoding='utf-8').splitlines())]
-        self.assertEqual(on, ['0400486024DEC000'])
-        self.assertEqual(self.macro('', '0400486024DEC000'), ['#define DM_GAME_REPLAY_RT 1'])
+        self.assertEqual(on, want)
+        for gid in want:
+            self.assertEqual(self.macro('', gid), ['#define DM_GAME_REPLAY_RT 1'], gid)
+            self.assertIn('replay_rt', (REPO / 'dm/games' / gid / 'README.md').read_text(encoding='utf-8'), gid)
         self.assertEqual(self.macro('', '010062B01525C000'), ['#define DM_GAME_REPLAY_RT 0'])
-        self.assertIn('replay_rt', (REPO / 'dm/games/0400486024DEC000/README.md').read_text(encoding='utf-8'))
 
 
 class FrameWg(unittest.TestCase):   # the frame deadline told through a work interval (frame_wg.c, hle_nvn.c frame_wg_on; DM_FRAME_WG overrides): a test arm, off for every game
@@ -290,13 +296,21 @@ class FrameWg(unittest.TestCase):   # the frame deadline told through a work int
             rc, out = header(f'frame_wg\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('frame_wg must be on or off', out, v)
 
-    def test_profiles_setting_it(self):   # Ocarina of Time sets frame_wg on after the iPhone 18 Pro Max A/B; every other profile leaves it off
+    def test_profiles_setting_it(self):   # all 10 Switch 2 flagship profiles set frame_wg on after the iPhone 18 Pro Max A/B; Persona 4 Golden leaves it off
+        want = [
+            '040015100B514001', '0400380020056000', '040041E0212AE000', '0400486024DEC000',
+            '040074A01BF12000', '040077201BE50000', '04007EF01F8AE000', '0400C3F00006E000',
+            '0400E88025B1A000', '0400F2C0115B6001',
+        ]
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[0] == 'frame_wg' for l in tsv.read_text(encoding='utf-8').splitlines())]
-        self.assertEqual(on, ['0400486024DEC000'])
-        self.assertEqual(self.macro('', '0400486024DEC000'), ['#define DM_GAME_FRAME_WG 1'])
+        self.assertEqual(on, want)
+        for gid in want:
+            self.assertEqual(self.macro('', gid), ['#define DM_GAME_FRAME_WG 1'], gid)
+            note = (REPO / 'dm/games' / gid / 'README.md').read_text(encoding='utf-8')
+            self.assertIn('DM_FRAME_WG', note, gid)
+            self.assertIn('frame_wg', note, gid)
         self.assertEqual(self.macro('', '010062B01525C000'), ['#define DM_GAME_FRAME_WG 0'])
-        self.assertIn('DM_FRAME_WG', (REPO / 'dm/games/0400486024DEC000/README.md').read_text(encoding='utf-8'))
 
 
 class ReplaySpares(unittest.TestCase):   # 32 spare command copies and 64 spare pool tables (nvn_queue.inc nvn_replay_spares; DM_REPLAY_SPARES overrides)
@@ -458,13 +472,21 @@ class UploadSlots(unittest.TestCase):   # upload batch slots in rotation (nvn_mt
             rc, out = header(f'upload_slots\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('upload_slots must be a number of slots from 3 to 16', out, v)
 
-    def test_profiles_that_set_it(self):   # Breath of the Wild alone, and it names the key in its README; Tears of the Kingdom keeps 3 (no gain measured)
+    def test_profiles_that_set_it(self):   # Breath of the Wild plus the 9 Switch 2 profiles with upload_slots 8, each naming the key in its README; Tears of the Kingdom S1 and Wonder S2 keep 3
+        want = [
+            '01007EF00011E000',
+            '0400380020056000', '040041E0212AE000', '0400486024DEC000', '040074A01BF12000',
+            '040077201BE50000', '04007EF01F8AE000', '0400C3F00006E000', '0400E88025B1A000',
+            '0400F2C0115B6001',
+        ]
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[0] == 'upload_slots' for l in tsv.read_text(encoding='utf-8').splitlines())]
-        self.assertEqual(on, ['01007EF00011E000'])
-        self.assertEqual(self.macro('', '01007EF00011E000'), ['#define DM_GAME_UPLOAD_SLOTS 8'])
+        self.assertEqual(on, want)
+        for gid in want:
+            self.assertEqual(self.macro('', gid), ['#define DM_GAME_UPLOAD_SLOTS 8'], gid)
+            self.assertIn('upload_slots', (REPO / 'dm/games' / gid / 'README.md').read_text(encoding='utf-8'), gid)
         self.assertEqual(self.macro('', '0100F2C0115B6000'), ['#define DM_GAME_UPLOAD_SLOTS 3'])
-        self.assertIn('upload_slots', (REPO / 'dm/games/01007EF00011E000/README.md').read_text(encoding='utf-8'))
+        self.assertEqual(self.macro('', '040015100B514001'), ['#define DM_GAME_UPLOAD_SLOTS 3'])
 
 
 class PostAA(unittest.TestCase):   # the present's edge smoothing by default (settings.tsv DM_POST_AA's values, nvn_upscale_pick.h aa_parse)
@@ -622,6 +644,26 @@ class UpscalerBilinear(unittest.TestCase):   # the game's upscaler, where MetalF
         on = [t.parent.name for t in sorted((REPO / 'dm/games').glob('*/game.tsv')) if 'upscaler_bilinear\ton' in t.read_text(encoding='utf-8').splitlines()]
         self.assertEqual(on, ['040074A01BF12000'])
         self.assertIn('preset\tquality\tDM_NVN_UP_BILINEAR=0', (REPO / 'dm/games/040074A01BF12000/game.tsv').read_text(encoding='utf-8').splitlines())
+
+
+class UpscalerRcas(unittest.TestCase):   # the game's upscaler, where MetalFX would draw it, as a bilinear + FSR1 RCAS sharpen pass (nvn_mtl.m up_rcas_on; DM_NVN_UP_RCAS overrides)
+    def test_values_and_the_default(self):
+        self.assertEqual(profile_macros('', 'UP_RCAS'), ['#define DM_GAME_UP_RCAS 0'])   # without the key: off
+        self.assertEqual(profile_macros('upscaler_rcas\ton\n', 'UP_RCAS'), ['#define DM_GAME_UP_RCAS 1'])
+        self.assertEqual(profile_macros('upscaler_rcas\toff\n', 'UP_RCAS'), ['#define DM_GAME_UP_RCAS 0'])
+
+    def test_rejected_values(self):
+        for v in ('1', 'yes', 'On', ''):
+            rc, out = header(f'upscaler_rcas\t{v}\n')
+            self.assertNotEqual(rc, 0, v); self.assertIn('upscaler_rcas must be on or off', out, v)
+
+    def test_profiles_that_set_it(self):   # Ocarina of Time, Mario Kart World, and Star Fox set upscaler_rcas on, and their Quality preset turns it off
+        want = ['0400486024DEC000', '0400C3F00006E000', '0400E88025B1A000']
+        on = [t.parent.name for t in sorted((REPO / 'dm/games').glob('*/game.tsv')) if 'upscaler_rcas\ton' in t.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(on, want)
+        for gid in want:
+            self.assertIn('preset\tquality\tDM_NVN_UP_RCAS=0', (REPO / 'dm/games' / gid / 'game.tsv').read_text(encoding='utf-8').splitlines(), gid)
+            self.assertIn('upscaler_rcas', (REPO / 'dm/games' / gid / 'README.md').read_text(encoding='utf-8'), gid)
 
 
 class PassAlternate(unittest.TestCase):   # passes drawn every other frame by shape (nvn_pass_alt.h): <W>x<H>:<colour>/<depth> as before, and cube:<colour>, joined by commas

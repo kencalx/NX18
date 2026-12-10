@@ -49,3 +49,7 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 - [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f) (#3696): the FP64 effect shaders.
 - [More deferred writes at once than shadow registers](../../../docs/reference/shaders.md), and the 64-bit integer `I2F` source forms of [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f): the 5 compute shaders of the movie upscaler's archive that failed to translate; all 74 translate.
 - [Translated HMMA network shaders scatter wrong values](../../../docs/reference/shaders.md): the second layer of the prologue's cutscene's upscaler, run offline on a captured frame, is wrong in 12 of 12 runs as translated and in 0 of 154 with both barriers ordering device memory.
+
+## Switch 2 scheduling and upload rollout
+
+- `replay_rt on`, `frame_wg on` (`DM_FRAME_WG`), and `upload_slots 8`: enabled as part of the Switch 2 flagship rollout following iPhone 18 Pro Max verification (`U55M-749Q`), giving the NVN queue replay and encode threads a Mach time-constraint policy, joining the `os_workgroup` frame deadline interval, and rotating 8 upload batch slots (`DM_REPLAY_RT=0` / `DM_FRAME_WG=0` / `DM_NVN_UP_SLOTS=3` override).

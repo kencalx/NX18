@@ -24,6 +24,10 @@ shader_versions	v131072
 # 120 fps on the Mac when chosen (Frame rate): the step 60.0 / target takes 0.5, the present still asks for interval 1, and the host falls back to 60 when frames do not fit (README.md, Frame rate)
 fps_target	60
 fps_max	120
+# Switch 2 scheduling and upload-slot rollout (proven on iPhone 18 Pro Max OOT U55M-749Q): time-constraint replay/encode threads, os_workgroup frame deadline, and 8 rotating upload slots (DM_REPLAY_RT=0 / DM_FRAME_WG=0 / DM_NVN_UP_SLOTS=3 override).
+replay_rt	on
+frame_wg	on
+upload_slots	8
 
 # ---- Graphics ----
 # The game sets the near=0 NVN depth mode (nvnDeviceSetDepthMode): offline pipeline bases take the main0_z vertex entries. Without the key the bundled archive was made for

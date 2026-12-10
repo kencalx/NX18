@@ -259,7 +259,7 @@ int main(void) { @autoreleasepool {
         mtl_set_frame(100);
         g_fence = f0 + 18;
         mtl_set_frame(101);
-        CHECK("alias_idle_now scales to 72 (4 frames) at 18 submissions/frame", alias_idle_now() == 72);
+        CHECK("alias_idle_now scales to 108 (6 frames) at 18 submissions/frame", alias_idle_now() == 108);
         // Place a shared texture in g_alias at pool A, offset 0, seen at g_fence + 1
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
         td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -270,15 +270,15 @@ int main(void) { @autoreleasepool {
         alias_put(&k_old, t_old);
         uint64_t t_seen = g_fence + 1;
         nvn_hm_put(&g_alias_seen, &k_old, (void *)(uintptr_t)t_seen);
-        // Advance 36 submissions (2 OOT frames, < adaptive 72): must be SPARED
+        // Advance 36 submissions (2 OOT frames, < adaptive 108): must be SPARED
         g_fence += 36;
         uint64_t taken0 = g_alias_taken;
         alias_take_over(&k_new);
         CHECK("alias_take_over spares 2-frame-old (36 sub) overlapping RT under adaptive window", g_alias_taken == taken0 && nvn_hm_get(&g_alias, &k_old) != NULL);
-        // Advance past 72 submissions (5 frames idle): must be EVICTED
-        g_fence += 54;
+        // Advance past 108 submissions (7 frames idle, 126 subs): must be EVICTED
+        g_fence += 90;
         alias_take_over(&k_new);
-        CHECK("alias_take_over evicts 5-frame-old (90 sub) overlapping RT", g_alias_taken == taken0 + 1 && nvn_hm_get(&g_alias, &k_old) == NULL);
+        CHECK("alias_take_over evicts 7-frame-old (126 sub) overlapping RT", g_alias_taken == taken0 + 1 && nvn_hm_get(&g_alias, &k_old) == NULL);
         smu_unlock();
         // Huge loading-screen burst must clamp to ALIAS_IDLE_MAX (128)
         g_fence += 500;

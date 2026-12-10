@@ -208,3 +208,8 @@ Grown on 2026-11-19 from the same phone's `Documents/pso_user.tsv` after the X2.
 ## GPU headroom
 
 - Run on the iPhone 18 Pro Max (136433517, Balanced, 2026-11-23): 60 fps in races with the GPU 84-88% busy at a low clock (probe 2.4x); four steps down, each taken back for no gain. Since then a window at a low GPU clock with the frames on time takes no step (clock room). Confirmed on c2bfbce88 (2026-11-23, Balanced, about 4 min): in races 68-77 windows per 20 s left alone, one step at a higher clock (probe 1.2-1.4x) taken back for no gain, then none; 60 fps, 0.52% dropped in races, CPU 2.3 W, the GPU probe at about 3.2x. The GPU headroom controller through the GPU-time stretch (`drs_gpu_scale on`), Balanced and Battery Saver; Quality off (`DM_DRS_GPU_SCALE=0`): [GPU headroom for the games whose dynamic resolution reads the GPU time](../../../docs/reference/frame-rate.md#gpu-headroom-for-the-games-whose-dynamic-resolution-reads-the-gpu-time).
+
+## Switch 2 scheduling, upload, and upscaler rollout
+
+- `replay_rt on`, `frame_wg on` (`DM_FRAME_WG`), and `upload_slots 8`: enabled as part of the Switch 2 flagship rollout following iPhone 18 Pro Max verification (`U55M-749Q`), giving the NVN queue replay and encode threads a Mach time-constraint policy, joining the `os_workgroup` frame deadline interval, and rotating 8 upload batch slots (`DM_REPLAY_RT=0` / `DM_FRAME_WG=0` / `DM_NVN_UP_SLOTS=3` override).
+- `upscaler_rcas on`: replaces MetalFX spatial upscaling with a single bilinear + FSR1 RCAS sharpen pass in Balanced and Battery Saver; Quality sets `DM_NVN_UP_RCAS=0` to restore MetalFX.

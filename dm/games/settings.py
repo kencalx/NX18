@@ -55,6 +55,7 @@ PRESET_ENV.update({'DM_FE_DLSS_3X': {'0'}})   # Fire Emblem Fortune's Weave's Qu
 HOST_PRESET_ENV = {'quality': {'DM_NVN_LOSSY': '0'}}
 PRESET_ENV.update({'DM_NVN_LOSSY': {'0'}})   # a profile may also give another preset the lossless answer (preset battery DM_NVN_LOSSY=0); never on: on is the host's default
 PRESET_ENV.update({'DM_LM3_DRS60': {'0'}})   # Luigi's Mansion 3's Quality: its own dynamic resolution keeps the 30 fps budgets at 60, so the picture stays at full size (its patches.py drs60, a game switch read again about once a second)
+PRESET_ENV.update({'DM_NVN_UP_RCAS': {'0'}, 'DM_OOT_CROWD': {'0', '63'}})   # Quality restores MetalFX over upscaler_rcas (DM_NVN_UP_RCAS=0); Ocarina of Time's crowd throttler preset levels (Balanced default 55, Battery Saver 63, Quality 0)
 # Quick tiles (level=basic) no preset moves (presets-first §5), with the one exception a profile's preset row may make, and only to these values: Console mode to Handheld in
 # Battery Saver (the owner's choice, NX18-X2.0 s1-ghidra-2026-11-29.md P1), for a game whose handheld mode is its own lighter picture (720p, or its handheld device profile).
 # The tile then moves with the chip as a preset row does, live in game too (the operation mode change notification), and Balanced and Quality keep it at the game's default

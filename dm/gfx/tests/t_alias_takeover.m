@@ -219,6 +219,33 @@ int main(void) { @autoreleasepool {
         CHECK(tz1 && tz2 == tz1, "depth textures differing only by Zcull/fast-clear hint flags share one Metal texture");
         mtl_tex_release(&z1); mtl_tex_release(&z2);
     }
+    {   // 6-frame adaptive alias_idle_tick (Wave 18): scales to 6 frames of submissions clamped to [ALIAS_IDLE, ALIAS_IDLE_MAX]
+        uint64_t f0 = g_fence;
+        g_alias_frame_init = 0; g_alias_subs_ema8 = 0; atomic_store(&g_alias_idle_subs, ALIAS_IDLE);
+        alias_idle_tick(100);
+        g_fence = f0 + 18; alias_idle_tick(101);
+        CHECK(alias_idle_now() == 108, "adaptive alias_idle_tick scales to 108 (6 frames) at 18 submissions/frame");
+        // Overlapping unheld RT at 90 submissions idle (5 frames) is spared; at 110 submissions idle (> 6 frames) is evicted
+        static pool_t ap;
+        alias_key ka = akey(&ap, 0, NVN_FORMAT_RGBA8, 64), kb = akey(&ap, 0, NVN_FORMAT_R32F, 64);
+        pthread_mutex_lock(&g_smu);
+        alias_put(&ka, [NSObject new]);
+        uint64_t t_seen = g_fence + 1;
+        nvn_hm_put(&g_alias_seen, &ka, (void *)(uintptr_t)t_seen);
+        g_fence += 90; alias_take_over(&kb);
+        CHECK(has(&ka), "5-frame-old (90 sub) unheld RT is spared under 6-frame (108 sub) adaptive window");
+        g_fence += 20; alias_take_over(&kb);
+        CHECK(!has(&ka), "over-6-frame-old (110 sub) unheld RT is evicted under 6-frame adaptive window");
+        pthread_mutex_unlock(&g_smu);
+        // 25 submissions/frame clamps to ALIAS_IDLE_MAX (128); 1 submission/frame floors at ALIAS_IDLE (16)
+        g_alias_frame_init = 0; g_alias_subs_ema8 = 0; g_fence = f0;
+        alias_idle_tick(200); g_fence = f0 + 25; alias_idle_tick(201);
+        CHECK(alias_idle_now() == ALIAS_IDLE_MAX, "adaptive alias_idle_tick clamps 25 subs/frame at ALIAS_IDLE_MAX (128)");
+        g_alias_frame_init = 0; g_alias_subs_ema8 = 0; g_fence = f0;
+        alias_idle_tick(300); g_fence = f0 + 1; alias_idle_tick(301);
+        CHECK(alias_idle_now() == ALIAS_IDLE, "adaptive alias_idle_tick floors 1 sub/frame at ALIAS_IDLE (16)");
+        g_fence = f0;
+    }
     next_submission(); defer_drain();
     printf("t_alias_takeover: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

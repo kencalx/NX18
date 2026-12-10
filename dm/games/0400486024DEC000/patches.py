@@ -351,7 +351,8 @@ def crowd_throttlers(ctx):
         far_specs = tuple((site, back, 0x3942d6a8, 8, 21, 0xb4, what) for site, back, _, what in crowd_shadow_far_sites)
 
     crowd_hi = 63 if cs_dist is not None else 31
-    getattr(ctx, 'env', lambda *a: None)('DM_OOT_CROWD', crowd_state, 0, 1, crowd_hi)   # bitmask: 0 = stock, 1..63 (or 1..31 without dist_reg)
+    crowd_def = 55 if cs_dist is not None else 23
+    getattr(ctx, 'env', lambda *a: None)('DM_OOT_CROWD', crowd_state, crowd_def, 1, crowd_hi)   # bitmask: default 55 (or 23 without dist_reg), 0 = stock, 1..63
     ldr_crowd = 0xb9400210 | ((crowd_state // 4) << 10)   # ldr w16, [x16, #0x2c0]
     ldr_crowd_w17 = 0xb9400211 | ((crowd_state // 4) << 10)   # ldr w17, [x16, #0x2c0]
 
@@ -560,10 +561,10 @@ BINDING = [
      'why': "the game's present function at a fixed site in the v131072 main (Zelda Ghidra study 2026-11-28, E9); a fingerprint of the present function would carry it to another build",
      'kept': 'an experiment on a build that may not be updated (v131072), six words asserted around the site; convert if it is ever turned on by default',
      'checked': 'v131072 main: the gate load, the poll loop, the SleepThread call and the free x16 / x17 read by disassembly of main.elf (radare2, 2026-11-28); the rewrite of the real main writes the site'},
-    {'what': 'crowd CalcSkip interval, Havok Cloth ClothSkipNearest cap, and IsHideShadowOnCalcSkip shadow fade (a live-switchable bitmask A/B experiment, DM_OOT_CROWD, off by default)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
-     'why': "seven fixed sites in v131072 main (LODMgr::calc main+0x3b565f8 / +0x3b56a34, LODMgr::calcLODList main+0x369d74, and shadow update main+0xb0fa0 / +0xb1218 / +0xaf51c / +0xafa78) exposing the game's built-in CalcSkip interval, ClothSkip nearest-actor cap, and shadow fade for Castle Town crowd CPU/draw A/B",
-     'kept': 'an opt-in experiment (default 0 = as shipped) on a build that may not be updated (v131072), six to seven words asserted around every site; convert to function fingerprints if enabled in a preset',
-     'checked': 'v131072 main: all seven sites and their callers decompiled via zword and verified word-for-word against stock_main.elf (2026-12-09); dm/tools/phive_crowd.py structurally recovers all 7/7 sites with 0 hardcoded offsets and 0 false positives across 32 Switch 1 binaries (dm/tools/tests/test_w13_phive_havok_match.py); every stub executed on ARM64 via Unicorn 2.1.4 across off, single-bit, combined, and Link-protection cases (dm/tools/tests/test_w12_oot_crowd_stubs.py)'},
+    {'what': 'crowd CalcSkip interval, Havok Cloth ClothSkipNearest cap, and IsHideShadowOnCalcSkip shadow fade (a live-switchable bitmask, DM_OOT_CROWD, default 55 in Balanced, 63 in Battery Saver, 0 in Quality)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "seven fixed sites in v131072 main (LODMgr::calc main+0x3b565f8 / +0x3b56a34, LODMgr::calcLODList main+0x369d74, and shadow update main+0xb0fa0 / +0xb1218 / +0xaf51c / +0xafa78) exposing the game's built-in CalcSkip interval, ClothSkip nearest-actor cap, and shadow fade for Castle Town crowd CPU/draw relief",
+     'kept': 'on a build that may not be updated (v131072), six to seven words asserted around every site; structural locator dm/tools/phive_crowd.py (find_crowd_sites + emit_crowd_throttlers) is ready for any other build',
+     'checked': 'v131072 main: all seven sites and their callers decompiled via zword and verified word-for-word against stock_main.elf (2026-12-09); dm/tools/phive_crowd.py structurally recovers all 7/7 sites with 0 hardcoded offsets and 0 false positives across 32 Switch 1 binaries (dm/tools/tests/test_w13_phive_havok_match.py); every stub executed on ARM64 via Unicorn 2.1.4 across off, single-bit, combined, and Link-protection cases (dm/tools/tests/test_w12_oot_crowd_stubs.py); verified on iPhone 18 Pro Max (U55M-749Q, 6,000 frames)'},
     {'what': 'x18 renamed to a free or scavenged register in hot v131072 main loops (zstd, aal audio DSP, Havok, and codec kernels; DM_X18_RENAME, on by default)', 'now': 'build', 'goal': 'game', 'purpose': 'power',
      'why': "61 verified loop-heavy functions of the v131072 main by offset and SHA-256 (2 existing + 59 top loops >= 25 loop x18 sites, 3,076 loop x18 sites total); the rewriter proves each one on the bytes it rewrites (including W12-1 tpidr_el0 and frame-record x29 scavenging)",
      'kept': 'a build that may not be updated (v131072); a function fingerprint (as MATCH_CUTS has) would carry the rows to another build',

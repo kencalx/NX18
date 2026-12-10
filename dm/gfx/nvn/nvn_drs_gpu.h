@@ -249,7 +249,9 @@ static inline int nvn_drs_gpu_window(nvn_drs_gpu *c, uint64_t now, double busy, 
         c->chk_busy = c->prev_bpm > 0 ? (c->prev_bpm + bpm + 1) / 2 : bpm;
         snprintf(w, sizeof w, "GPU load %d%% > %d%%", (bpm + 5) / 10, c->target_pm / 10);
     } else if (nlevels > 0 && !checking && !held[1] && followed && level < lowest && c->clock_n >= NVN_DRS_CLOCK_N && since >= NVN_DRS_CLOCK_DWELL && c->clock_steps < NVN_DRS_CLOCK_MAX) {
-        kind = NVN_DRS_DOWN_CLOCK; c->clock_steps++; nvn_drs_gpu_trip(c, level, now); c->floor = level + 1; c->chk_busy = bpm;
+        // Do not penalize c->backoff[level] on CPU clock-floor steps: transient CLPC P-core dips should
+        // let resolution climb back promptly once P-cores recover above the floor (only GPU-busy trips back off).
+        kind = NVN_DRS_DOWN_CLOCK; c->clock_steps++; c->floor = level + 1; c->chk_busy = bpm;
         if (cbpm > bpm + 10)
             snprintf(w, sizeof w, "CPU clock floor (performance cores %.2f of %.2f GHz) with GPU load %d%% (per-frame %d%%)", pclk, c->clk_max, (bpm + 5) / 10, (cbpm + 5) / 10);
         else

@@ -331,6 +331,8 @@ def header_one(g):
         sys.exit(f'{g.id}: interval_floor names main build {ifm[1]}, which no build row of the profile has')
     ubl = g.get('upscaler_bilinear', 'off')   # the game's upscaler, where MetalFX would draw it, a bilinear stretch instead (nvn_mtl.m up_bil_on; DM_NVN_UP_BILINEAR=0 / =1 overrides): on / off
     if ubl not in ('on', 'off'): sys.exit(f'{g.id}: upscaler_bilinear must be on or off: {ubl}')
+    urc = g.get('upscaler_rcas', 'off')   # the game's upscaler, where MetalFX would draw it, a bilinear + FSR1 RCAS sharpen pass instead (nvn_mtl.m up_rcas_on; DM_NVN_UP_RCAS=0 / =1 overrides): on / off
+    if urc not in ('on', 'off'): sys.exit(f'{g.id}: upscaler_rcas must be on or off: {urc}')
     ck_s = g.get('clock_kick', 'off')   # the GPU clock kick (hle_nvn.c clock_kick_tick; DM_CLOCK_KICK=<ms> or =0 overrides): off, or a hold of 20 to 300 ms at a present once the clock is stuck
     if ck_s != 'off' and not (ck_s.isdigit() and 20 <= int(ck_s) <= 300): sys.exit(f'{g.id}: clock_kick must be off or 20 to 300 (ms): {ck_s}')
     ckm = 0 if ck_s == 'off' else int(ck_s)
@@ -468,6 +470,7 @@ def header_one(g):
          f'#define DM_GAME_ALLOC_WAIT {{{", ".join("%#x" % o for o in alr["alloc_wait_lr"][1]) or "0"}}}',
          f'#define DM_GAME_ALLOC_LR_BUILD "{alr["alloc_retry_lr"][0] or alr["alloc_wait_lr"][0]}"',   # the main build they were found in
          f'#define DM_GAME_UP_BILINEAR {int(ubl == "on")}',
+         f'#define DM_GAME_UP_RCAS {int(urc == "on")}',
          f'#define DM_GAME_CLOCK_KICK {ckm}',   # 0: no GPU clock kick
          f'#define DM_GAME_FPS_FIXED_START {int(ffs == "on")}',
          f'#define DM_GAME_PRESENT_REPEAT {int(prp == "on")}',

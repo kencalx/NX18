@@ -110,6 +110,7 @@ typedef struct thr {
     _Atomic int display_qos;   // Set once by dm_thread_promote_display_qos: never demote below USER_INTERACTIVE under DM_QOS_MAP
     _Atomic int submit_qos_seen;   // Last max_prio gate that found prio > max_prio (cleared on SetThreadPriority so repeated submits stay lock-free and TSan-clean)
     uint32_t qos;
+    uint8_t ui_slot;           // 1 when this thread holds one of DM_QOS_UI_CAP's prio==g_qos_e1 non-display USER_INTERACTIVE slots (protected by G)
     // Same-core handoffs (dm_yield_to_core_peers): hand_gen counts this thread's ends of its part in handoffs (it blocked, exited or was paused), which a waiter spinning on it reads
     // without G; isolated on its own 128-byte line so writes to adjacent fields (nheld, leave_ns, hwait) do not spuriously clear a waiter's WFET exclusive monitor.
     // hcv is the condition variable this thread waits on while it is held (hwait), created at its first such wait; the handoffs it waited in and held others in, with the
@@ -649,6 +650,16 @@ static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 47, g_helper_qos = 1;
 #else
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
 #endif
+static _Atomic int g_ui_p44_n;
+static int g_qos_ui_cap;
+static int qos_ui_cap_parse(const char *e, int is_ios, int has_edges) {
+    int def = (is_ios && !has_edges) ? 6 : 0;
+    if (!e || !*e) return def;
+    char *end = NULL;
+    long v = strtol(e, &end, 10);
+    if (end == e || *end != '\0' || v < 0 || v > 64) return def;
+    return (int)v;
+}
 static int qos_edges_parse(const char *d, int *e1, int *e2) {
     if (!d || !*d) return 0;
     char *p = NULL, *q = NULL;
@@ -661,28 +672,62 @@ static int qos_edges_parse(const char *d, int *e1, int *e2) {
     *e1 = (int)a; *e2 = (int)b; return 1;
 }
 static void qos_map_init(void) {
-    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS");
+    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"), *u = getenv("DM_QOS_UI_CAP");
 #if TARGET_OS_IPHONE
+    const int is_ios = 1;
     g_qos_map = e && *e ? atoi(e) != 0 : 1;
 #else
+    const int is_ios = 0;
     g_qos_map = e && atoi(e);
 #endif
     g_helper_qos = !(h && !strcmp(h, "0"));
     if (!g_helper_qos) LOG("DM_HELPER_QOS=0: host helper threads keep the default class%s", g_qos_map ? " (DM_QOS_MAP sets theirs)" : "");
+    int has_edges = 0;
     if (d && *d) {
         int a = g_qos_e1, b = g_qos_e2;
-        if (qos_edges_parse(d, &a, &b) > 0) { g_qos_e1 = a; g_qos_e2 = b; }
+        if (qos_edges_parse(d, &a, &b) > 0) { g_qos_e1 = a; g_qos_e2 = b; has_edges = 1; }
         else LOG("[RED] DM_QOS_EDGES=%s: expected e1,e2 with 0 <= e1 <= e2 <= 63; using %d,%d", d, g_qos_e1, g_qos_e2);
     }
+    g_qos_ui_cap = qos_ui_cap_parse(u, is_ios, has_edges);
     if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
+    if (g_qos_map && g_qos_ui_cap > 0) LOG("DM_QOS_UI_CAP=%d: cap concurrent non-display priority-%d USER_INTERACTIVE workers (overflow -> USER_INITIATED)", g_qos_ui_cap, g_qos_e1);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
 static qos_class_t prio_qos(int prio) {
     if (!g_qos_map) return QOS_CLASS_USER_INTERACTIVE;
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
-static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio and qos are shared with scheduler readers)
-    qos_class_t q = atomic_load_explicit(&t->display_qos, memory_order_relaxed) ? QOS_CLASS_USER_INTERACTIVE : prio_qos(t->prio);
+static inline void qos_ui_slot_release(thr_t *t) {
+    if (t->ui_slot) {
+        t->ui_slot = 0;
+        atomic_fetch_sub_explicit(&g_ui_p44_n, 1, memory_order_relaxed);
+    }
+}
+static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio, qos, and ui_slot are shared with scheduler readers / exit)
+    qos_class_t q;
+    if (!g_qos_map) {
+        qos_ui_slot_release(t);
+        q = QOS_CLASS_USER_INTERACTIVE;
+    } else if (atomic_load_explicit(&t->display_qos, memory_order_relaxed) || t->prio < g_qos_e1) {
+        qos_ui_slot_release(t);
+        q = QOS_CLASS_USER_INTERACTIVE;
+    } else if (t->prio == g_qos_e1 && g_qos_ui_cap > 0) {
+        if (t->ui_slot) {
+            q = QOS_CLASS_USER_INTERACTIVE;
+        } else {
+            int cur = atomic_load_explicit(&g_ui_p44_n, memory_order_relaxed);
+            while (cur < g_qos_ui_cap) {
+                if (atomic_compare_exchange_weak_explicit(&g_ui_p44_n, &cur, cur + 1, memory_order_relaxed, memory_order_relaxed)) {
+                    t->ui_slot = 1;
+                    break;
+                }
+            }
+            q = t->ui_slot ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+        }
+    } else {
+        qos_ui_slot_release(t);
+        q = prio_qos(t->prio);
+    }
     if ((uint32_t)q != t->qos && !pthread_set_qos_class_self_np(q, 0)) t->qos = (uint32_t)q;
 }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
@@ -715,7 +760,7 @@ static void *thread_main(void *p) {
     pthread_setspecific(g_keythr, t);
     // CreateThread may already have linked t into g_all: readers and SetThreadPriority hold G.
     g_lock();
-    pthread_set_qos_class_self_np(prio_qos(t->prio), 0);
+    qos_apply(t);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     t->mport = pthread_mach_thread_np(pthread_self()); t->host_work = &dm_host_work;
@@ -777,6 +822,7 @@ static void thread_exit(thr_t *t) {
     park_reg(t, 0);         // out of the parked yields' count (DM_YIELD_PARK), on its own thread
     park_progress();        // its exit is progress for a thread that waits for it
     g_lock();
+    qos_ui_slot_release(t);
     t->exited = 1;
     atomic_store(&t->svc_regs, NULL); t->ctx_ok = 0;   // dead thread's pthread stack is about to be reclaimed
     if (atomic_load(&t->pause_req)) pthread_cond_broadcast(&t->pcv);   // wake an in-flight SetThreadActivity wait at once
@@ -1634,9 +1680,10 @@ static int syncpoll_yield(thr_t *me, uint64_t len, int park, volatile void *w, u
 // Bounded WFET pause for short SleepThread(1..20.1 us) calls in active tight runs on FEAT_WFxT CPUs (Apple M4/A18+).
 // Avoids turning explicit micro-sleeps into 200x faster userspace spin loops before DM_YIELD_PARK starts, while waking
 // immediately (~42 ns) on any park_progress() write to g_pk_word. DM_YIELD_WFET=0 disables for A/B.
-enum { SHORT_WFET_MIN_NS = 1000, SHORT_WFET_CAP_NS = 2000 };
+enum { SHORT_WFET_MIN_NS = 1000, SHORT_WFET_CAP_NS = 2000, BARRIER_WFET_NS = 1500 };
 static _Atomic int g_yield_wfet = -1;
 static _Atomic uint64_t g_short_wfet_n;
+static _Atomic uint64_t g_barrier_wfet_n;
 static int yield_wfet_on(void) {
     int v = atomic_load_explicit(&g_yield_wfet, memory_order_relaxed);
     if (v >= 0) return v;
@@ -1644,23 +1691,36 @@ static int yield_wfet_on(void) {
     v = !(e && *e && (!strcmp(e, "0") || !strcmp(e, "off")));
     int was = -1;
     if (atomic_compare_exchange_strong(&g_yield_wfet, &was, v) && !v)
-        LOG("DM_YIELD_WFET=0: short SleepThread (<=20.1 us) tight runs return immediately without WFET");
+        LOG("DM_YIELD_WFET=0: short SleepThread (<=20.1 us) and pre-park barrier spins run without WFET");
     return atomic_load_explicit(&g_yield_wfet, memory_order_relaxed);
+}
+// Progress-armed bounded WFET wait on g_pk_word. Temporarily bumps g_pk_reg (without touching me->pk_reg or g_pk_sleep)
+// so park_progress() increments g_pk_word and wakes WFET in ~42 ns without triggering kernel os_sync_wake syscalls.
+static inline int wfet_wait_progress_ns(uint64_t wait_ns) {
+#if defined(__aarch64__)
+    if (!dm_spin_wfet()) return 0;
+    uint64_t ticks = dm_cnt_ticks(wait_ns);
+    if (!ticks) return 0;
+    atomic_fetch_add_explicit(&g_pk_reg, 1, memory_order_seq_cst);
+    uint32_t snap = atomic_load_explicit(&g_pk_word, memory_order_acquire);
+    (void)dm_wfe_once32(&g_pk_word, snap, dm_cntvctss() + ticks);
+    atomic_fetch_sub_explicit(&g_pk_reg, 1, memory_order_relaxed);
+    return 1;
+#else
+    (void)wait_ns;
+    return 0;
+#endif
 }
 static inline void short_sleep_wfet(thr_t *me, int64_t short_ns) {
     if (short_ns < SHORT_WFET_MIN_NS || !me || me->ys_n < 2 || !yield_wfet_on()) return;
-#if defined(__aarch64__)
-    if (!dm_spin_wfet()) return;
     uint64_t wait_ns = (uint64_t)short_ns < SHORT_WFET_CAP_NS ? (uint64_t)short_ns : SHORT_WFET_CAP_NS;
-    uint64_t ticks = dm_cnt_ticks(wait_ns);
-    if (!ticks) return;
-    uint32_t snap = atomic_load_explicit(&g_pk_word, memory_order_acquire);
-    uint64_t dl = dm_cntvctss() + ticks;
-    (void)dm_wfe_once32(&g_pk_word, snap, dl);
-    atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
-#else
-    (void)short_ns;
-#endif
+    if (wfet_wait_progress_ns(wait_ns)) atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
+}
+static inline int barrier_spin_wfet(thr_t *me) {
+    if (!me || me->ys_n < 3 || !yield_wfet_on()) return 0;
+    if (!wfet_wait_progress_ns(BARRIER_WFET_NS)) return 0;
+    atomic_fetch_add_explicit(&g_barrier_wfet_n, 1, memory_order_relaxed);
+    return 1;
 }
 static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     if (!me) { sched_yield(); return; }
@@ -1702,7 +1762,7 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
         pk = park_check(me, y0, clkread);   // DM_YIELD_PARK: park instead of a storm sleep, a sched_yield or returning at once
     }
     if (clock) { THR_STAT_ADD(me->nclkyield, 1); clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
-    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, or a park or storm's sleep
+    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (!barrier_spin_wfet(me)) { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
     else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) short_sleep_wfet(me, short_ns); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(&g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again

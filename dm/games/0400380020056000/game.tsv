@@ -38,6 +38,10 @@ shader_note	Splatoon Raiders shaders
 # ---- Graphics ----
 # agl wraps its clears in render conditions on Donkey Kong Bananza; the same library here, to be confirmed on this game
 render_cond	on
+# Switch 2 scheduling and upload-slot rollout (proven on iPhone 18 Pro Max OOT U55M-749Q): time-constraint replay/encode threads, os_workgroup frame deadline, and 8 rotating upload slots (DM_REPLAY_RT=0 / DM_FRAME_WG=0 / DM_NVN_UP_SLOTS=3 override).
+replay_rt	on
+frame_wg	on
+upload_slots	8
 
 # ---- Heat ----
 # The heat ladder's resolution rungs (85%, 70%) and the GPU clock rescue lower this game's resolution through its own dynamic resolution, which steers by the GPU time

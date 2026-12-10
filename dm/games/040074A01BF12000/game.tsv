@@ -101,3 +101,7 @@ preset	quality	DM_NVN_UP_BILINEAR=0
 clock_kick	120
 # The present repeat (nvn_present_repeat.inc): the display link presents on every tick, the last frame again when there is no new one, as the pause menu keeps the screen fed. The clock kick needs it: run 13 (with it) lifted the clock, run 14 (without) did not once; no power cost seen at 60 fps. DM_PRESENT_REPEAT=0 turns it off
 present_repeat	on
+# Switch 2 scheduling and upload-slot rollout (proven on iPhone 18 Pro Max OOT U55M-749Q): time-constraint replay/encode threads, os_workgroup frame deadline, and 8 rotating upload slots (DM_REPLAY_RT=0 / DM_FRAME_WG=0 / DM_NVN_UP_SLOTS=3 override).
+replay_rt	on
+frame_wg	on
+upload_slots	8

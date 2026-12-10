@@ -126,3 +126,8 @@ The owner's presets: Battery Saver is 30 fps, the lowest resolution and the cuts
 - Mario Kart World 1.8.0 has not been run with the camera answers changed for this game.
 
 Grown on 2026-11-19 from the same phone's `Documents/pso_user.tsv` after the X2.0 runs of 2026-11-17 to 19 (chain `ae1dd68dc11c`): 133 more rows (61 S, 72 R, 0 C), from the run on 208ac192; the list now holds 1,221 rows, new rows only, none refused. The phone already prepares these rows at every start from its own file; listed here, the next build's archive made offline holds their layout bases, so a fresh install or a first start after a shader-chain change does not compile them on the phone.
+
+## Switch 2 scheduling, upload, and upscaler rollout
+
+- `replay_rt on`, `frame_wg on` (`DM_FRAME_WG`), and `upload_slots 8`: enabled as part of the Switch 2 flagship rollout following iPhone 18 Pro Max verification (`U55M-749Q`), giving the NVN queue replay and encode threads a Mach time-constraint policy, joining the `os_workgroup` frame deadline interval, and rotating 8 upload batch slots (`DM_REPLAY_RT=0` / `DM_FRAME_WG=0` / `DM_NVN_UP_SLOTS=3` override).
+- `upscaler_rcas on`: replaces MetalFX spatial upscaling with a single bilinear + FSR1 RCAS sharpen pass in Balanced and Battery Saver; Quality sets `DM_NVN_UP_RCAS=0` to restore MetalFX.

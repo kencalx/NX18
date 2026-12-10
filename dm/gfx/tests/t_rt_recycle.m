@@ -268,6 +268,46 @@ int main(void) { @autoreleasepool {
         rh_trim_all(&nt); settle();
         CHECK(!wf1 && !wfh, "trimming g_rh frees the parked family texture and heap");
     }
+    {   // Multi-descriptor resident placed-texture slots (Wave 18, RH_TEX_SLOTS = 4): alternating descriptors share one heap
+        // with zero residency adds on repeat hits, a 5th descriptor evicts the LRU slot 0, and rh_trim_all frees all slots.
+        int nt = 0; rh_trim_all(&nt); settle();
+        const unsigned ws[5] = {512, 504, 496, 488, 480};
+        __weak id<MTLTexture> wt[5]; __weak id<MTLHeap> wh;
+        // 1. Create and park D0, then D1 on the same heap
+        tex_t d0 = target(&pool, 95050, 0, ws[0], 512); mtl_tex_init(&d0);
+        @autoreleasepool { id<MTLTexture> t = tex_mtl(&d0); wt[0] = t; wh = t.heap; CHECK(t && t.heap, "multi-slot: D0 gets a recycled heap"); }
+        mtl_tex_release(&d0); mtl_alias_drop_pool(&pool); settle();
+        tex_t d1 = target(&pool, 95051, 4 << 20, ws[1], 512); mtl_tex_init(&d1);
+        @autoreleasepool { id<MTLTexture> t = tex_mtl(&d1); wt[1] = t; CHECK(t && t.heap == wh && wt[0], "multi-slot: D1 reuses D0's heap while stashing D0 resident"); }
+        mtl_tex_release(&d1); mtl_alias_drop_pool(&pool); settle();
+        CHECK(waiting() == 1 && wt[0] && wt[1] && resident(wt[0]) && resident(wt[1]), "multi-slot: both D0 and D1 stay parked resident on one waiting heap");
+        // 2. Alternate back to D0 and then D1: both hit resident with zero residency adds
+        uint64_t tr0 = atomic_load(&g_rh_tex_reused), add0 = atomic_load(&g_res_add_seq);
+        tex_t d0b = target(&pool, 95052, 8 << 20, ws[0], 512); mtl_tex_init(&d0b);
+        @autoreleasepool { id<MTLTexture> t = tex_mtl(&d0b); CHECK(t && t == wt[0] && t.heap == wh, "multi-slot: alternating back to D0 reuses resident wt[0]"); }
+        CHECK(atomic_load(&g_rh_tex_reused) == tr0 + 1 && atomic_load(&g_res_add_seq) == add0, "multi-slot: D0 hit adds nothing to the residency queue");
+        mtl_tex_release(&d0b); mtl_alias_drop_pool(&pool); settle();
+        tex_t d1b = target(&pool, 95053, 12 << 20, ws[1], 512); mtl_tex_init(&d1b);
+        @autoreleasepool { id<MTLTexture> t = tex_mtl(&d1b); CHECK(t && t == wt[1] && t.heap == wh, "multi-slot: alternating back to D1 reuses resident wt[1]"); }
+        CHECK(atomic_load(&g_rh_tex_reused) == tr0 + 2 && atomic_load(&g_res_add_seq) == add0, "multi-slot: D1 hit adds nothing to the residency queue");
+        mtl_tex_release(&d1b); mtl_alias_drop_pool(&pool); settle();
+        // Order on heap is now [D0 (LRU), D1 (MRU)]. Add D2 and D3 to fill all 4 slots.
+        tex_t d2 = target(&pool, 95054, 16 << 20, ws[2], 512); mtl_tex_init(&d2);
+        @autoreleasepool { id<MTLTexture> t = tex_mtl(&d2); wt[2] = t; CHECK(t && t.heap == wh, "multi-slot: D2 reuses the same heap"); }
+        mtl_tex_release(&d2); mtl_alias_drop_pool(&pool); settle();
+        tex_t d3 = target(&pool, 95055, 20 << 20, ws[3], 512); mtl_tex_init(&d3);
+        @autoreleasepool { id<MTLTexture> t = tex_mtl(&d3); wt[3] = t; CHECK(t && t.heap == wh, "multi-slot: D3 reuses the same heap"); }
+        mtl_tex_release(&d3); mtl_alias_drop_pool(&pool); settle();
+        CHECK(waiting() == 1 && wt[0] && wt[1] && wt[2] && wt[3], "multi-slot: all 4 descriptors stay parked resident on one heap");
+        // 3. 5th descriptor D4 evicts LRU slot 0 (D0) while keeping D1, D2, D3, D4
+        tex_t d4 = target(&pool, 95056, 24 << 20, ws[4], 512); mtl_tex_init(&d4);
+        @autoreleasepool { id<MTLTexture> t = tex_mtl(&d4); wt[4] = t; CHECK(t && t.heap == wh, "multi-slot: 5th descriptor D4 reuses the same heap"); }
+        mtl_tex_release(&d4); mtl_alias_drop_pool(&pool); settle();
+        CHECK(waiting() == 1 && !wt[0] && wt[1] && wt[2] && wt[3] && wt[4], "multi-slot: 5th descriptor evicts LRU slot 0 (D0) and keeps D1..D4 resident");
+        // 4. rh_trim_all frees all 4 resident slots and the heap cleanly
+        rh_trim_all(&nt); settle();
+        CHECK(waiting() == 0 && !wt[1] && !wt[2] && !wt[3] && !wt[4] && !wh, "multi-slot: rh_trim_all frees all 4 parked textures and the heap");
+    }
     mtl_sub_commit(); mtl_drain(); free(mem);
     printf("t_rt_recycle: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

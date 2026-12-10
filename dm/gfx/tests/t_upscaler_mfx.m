@@ -196,7 +196,7 @@ int main(void) { @autoreleasepool {
       CHECK(!up_mfx_1tex_1img(two, NULL, NULL), "a shader with two textures (NDVE's resampler 4f41ccf24f163e0d) fails the one-texture, one-image check");
       two->rf.nb = 1; CHECK(!up_mfx_1tex_1img(two, NULL, NULL), "a texture and no image fails it too"); }
     const char *up = getenv("DM_UPSCALER"); int ab = up && !strncmp(up, "ab", 2), on = up && (!strcmp(up, "metalfx") || (ab && getenv("DM_AB") && atol(getenv("DM_AB")) > 0));
-    setenv("DM_NVN_UP_BILINEAR", "0", 1); atomic_fetch_add(&g_cur_frame, 1);   // MetalFX itself first, whatever the profile's upscaler_bilinear (the stretch is checked at the end)
+    setenv("DM_NVN_UP_BILINEAR", "0", 1); setenv("DM_NVN_UP_RCAS", "0", 1); atomic_fetch_add(&g_cur_frame, 1);   // MetalFX itself first, whatever the profile's upscaler_bilinear / upscaler_rcas (checked at the end)
     tex_t in = texture(77, 960, 540, NVN_FORMAT_RGBA16F), out = texture(78, 1920, 1080, NVN_FORMAT_RGBA16F), same = texture(79, 960, 540, NVN_FORMAT_RGBA16F);
     out.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; same.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
     mtl_tex_init(&in); mtl_tex_init(&out); mtl_tex_init(&same);
@@ -440,6 +440,43 @@ int main(void) { @autoreleasepool {
         CHECK(up_bil_on() == DM_GAME_UP_BILINEAR, "unset: the profile's upscaler_bilinear decides");
         setenv("DM_NVN_UP_BILINEAR", "", 1); atomic_fetch_add(&g_cur_frame, 1);
         CHECK(up_bil_on() == DM_GAME_UP_BILINEAR, "empty (a front end clearing a preset's switch): the profile's upscaler_bilinear decides");
+        // Single-pass bilinear + RCAS sharpen (DM_NVN_UP_RCAS=1): linear HDR, packed sub-rectangle R11G11B10F, square-rooted UP_COLOR_ROOT, and sRGB kept on MetalFX
+        setenv("DM_NVN_UP_BILINEAR", "0", 1); setenv("DM_NVN_UP_RCAS", "1", 1); atomic_fetch_add(&g_cur_frame, 1);
+        uint64_t rcas0 = g_up_rcas_n; mfx0 = g_up_mfx_n;
+        named->up_color = UP_COLOR_LINEAR;
+        S.img[5][1] = 702; S.tex[5][0] = 701; { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); }
+        fill(tex_mtl(&in), MTLClearColorMake(colour[0], colour[1], colour[2], colour[3])); fill(written, MTLClearColorMake(0, 0, 0, 1)); mtl_sub_begin();
+        CHECK(up_mfx_encode(named), "single-pass RCAS draws the named shader's dispatch");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "single-pass RCAS linear submission completes");
+        CHECK(g_up_rcas_n == rcas0 + 1 && g_up_mfx_n == mfx0, "drawn by single-pass RCAS, not by MetalFX");
+        CHECK(matches(written, colour, MTLRegionMake2D(0, 0, 1920, 1080), black), "single-pass RCAS fills the whole 1920x1080 image with the flat colour unchanged");
+        CHECK(atomic_load(&g_up_mfx_drawn) == 1, "single-pass RCAS sets g_up_mfx_drawn so present_sharpen does not double-sharpen");
+        fill(tex_mtl(&packed), MTLClearColorMake(hdr[0], hdr[1], hdr[2], hdr[3])); fill(written, MTLClearColorMake(0, 0, 0, 1));
+        { const uint32_t r[8] = {7, 3, 959, 539, 13, 9, 1899, 1059}; memcpy(S.push[1], r, sizeof r); } S.tex[5][0] = 704; mtl_sub_begin();
+        CHECK(up_mfx_encode(named), "single-pass RCAS takes the packed HDR subrectangle");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "single-pass RCAS packed HDR submission completes");
+        CHECK(matches(written, hdr, MTLRegionMake2D(13, 9, 1900, 1060), black), "single-pass RCAS HDR output fills only its destination rectangle, unclamped");
+        named->up_color = UP_COLOR_ROOT;
+        fill(tex_mtl(&r11), MTLClearColorMake(1.0, 0.5, 0.25, 1)); fill(tex_mtl(&r11_out), MTLClearColorMake(0, 0, 0, 1));
+        { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); } S.tex[5][0] = 706; S.img[5][1] = 707; mtl_sub_begin();
+        CHECK(up_mfx_encode(named), "single-pass RCAS takes square-rooted R11G11B10F input");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "single-pass RCAS square-rooted submission completes");
+        CHECK(matches_r11(tex_mtl(&r11_out), hdr_squared), "single-pass RCAS squares UP_COLOR_ROOT input into linear colour");
+        named->up_color = UP_COLOR_SRGB; mfx0 = g_up_mfx_n; rcas0 = g_up_rcas_n;
+        fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 701; S.img[5][1] = 702; mtl_sub_begin();
+        CHECK(up_mfx_encode(named), "sRGB-encoded input with single-pass RCAS on");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "sRGB submission with single-pass RCAS on completes");
+        CHECK(g_up_mfx_n == mfx0 + 1 && g_up_rcas_n == rcas0, "sRGB-encoded input keeps MetalFX even with DM_NVN_UP_RCAS=1");
+        CHECK(matches(written, decoded, MTLRegionMake2D(0, 0, 1920, 1080), black), "sRGB input comes out decoded to linear");
+        named->up_color = UP_COLOR_LINEAR;
+        setenv("DM_NVN_UP_RCAS", "0", 1); atomic_fetch_add(&g_cur_frame, 1); mfx0 = g_up_mfx_n; rcas0 = g_up_rcas_n; mtl_sub_begin();
+        CHECK(up_mfx_encode(named), "DM_NVN_UP_RCAS=0 at the next frame: MetalFX again");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "MetalFX submission after single-pass RCAS completes");
+        CHECK(g_up_mfx_n == mfx0 + 1 && g_up_rcas_n == rcas0, "with DM_NVN_UP_RCAS=0 MetalFX draws the dispatch");
+        unsetenv("DM_NVN_UP_RCAS"); atomic_fetch_add(&g_cur_frame, 1);
+        CHECK(up_rcas_on() == DM_GAME_UP_RCAS, "DM_NVN_UP_RCAS unset: the profile's DM_GAME_UP_RCAS decides");
+        setenv("DM_NVN_UP_RCAS", "", 1); atomic_fetch_add(&g_cur_frame, 1);
+        CHECK(up_rcas_on() == DM_GAME_UP_RCAS, "DM_NVN_UP_RCAS empty: the profile's DM_GAME_UP_RCAS decides");
     }
     printf("t_upscaler_mfx (%s): %d checks, %d failed\n", ab ? (on ? "ab" : "ab without DM_AB") : on ? "metalfx" : "game", checks, failed);
     return failed != 0;

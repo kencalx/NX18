@@ -51,3 +51,7 @@ heat_gpu_stretch	on
 # controller reads one step more (factors 0.9 to 0.5 of the picture side), and takes each step back when the GPU's busy did not fall; Balanced (the game draws no Battery Saver chip: no row or preset line moves it there), Quality off
 drs_gpu_scale	on
 preset	quality	DM_DRS_GPU_SCALE=0
+# Switch 2 scheduling and upload-slot rollout (proven on iPhone 18 Pro Max OOT U55M-749Q): time-constraint replay/encode threads, os_workgroup frame deadline, and 8 rotating upload slots (DM_REPLAY_RT=0 / DM_FRAME_WG=0 / DM_NVN_UP_SLOTS=3 override).
+replay_rt	on
+frame_wg	on
+upload_slots	8

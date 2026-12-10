@@ -45,6 +45,12 @@ depth_mode	zero
 # The GPU clock kick and the present repeat, as Donkey Kong Bananza's (hle_nvn.c clock_kick_tick, nvn_present_repeat.inc): this game's iPhone run showed the same stuck clock (the GPU probe at 3.2x in stretches, fps falling to the 40s-50s; NX18-X2.0 gpu-clock-collapse.md), and on Bananza the pair held 57.4 fps over 22 min (run 16). DM_CLOCK_KICK=0 / DM_PRESENT_REPEAT=0 turn them off
 clock_kick	120
 present_repeat	on
+# Switch 2 scheduling, upload-slot, and upscaler_rcas rollout (proven on iPhone 18 Pro Max OOT U55M-749Q): time-constraint replay/encode threads, os_workgroup frame deadline, 8 rotating upload slots, and bilinear + FSR1 RCAS sharpen in Balanced/Battery Saver (Quality restores MetalFX via DM_NVN_UP_RCAS=0).
+replay_rt	on
+frame_wg	on
+upload_slots	8
+upscaler_rcas	on
+preset	quality	DM_NVN_UP_RCAS=0
 
 # ---- Presets ----
 # The game's own dynamic-resolution target lowered (patches.py drs_margin, v131072 main; NX18-X2.0 s2-ghidra-2026-11-28.md P2 (a)): its handheld controller aims at budget x (1 - n/16)

@@ -129,6 +129,12 @@ preset	battery	DM_DRS_LOWEST=1
 # The environment cube's mip chain and filters at half rate, as Donkey Kong Bananza's (pass_alternate cube:<colour>, nvn_pass_alt.h; since 2026-11-23 per visit: the game redraws two faces a frame over three frames, docs/reference/rendering.md Cubes spread over several frames): gpuprof on the iPhone (8f17ac43, heavy frames) put the RG11B10Float cube chain (64x64 down to 4x4, six faces) at ~1.0 ms of a 16.4 ms GPU frame. Reflections and the cube's ambient light follow the scene a frame later on alternate frames. A picture trade for Balanced and Battery Saver (owner, 2026-11-20); Quality draws it every frame (DM_NVN_CUBE_ALT=0). NX18-X2.0 open-optimizations.md
 pass_alternate	cube:92
 preset	quality	DM_NVN_CUBE_ALT=0
+# Bilinear + FSR1 RCAS sharpen pass for the game's upscaler (nvn_mtl.m up_rcas_on): replaces MetalFX spatial scaler in Balanced and Battery Saver to save GPU time while preserving sharpness; Quality restores MetalFX (DM_NVN_UP_RCAS=0).
+upscaler_rcas	on
+preset	quality	DM_NVN_UP_RCAS=0
+# Crowd simulation throttler presets (patches.py crowd_throttlers, DM_OOT_CROWD; verified on iPhone 18 Pro Max U55M-749Q, 6,000 frames): Balanced defaults to 55 (30 Hz mid/far + AreaNear > 10 m CalcSkip, cloth nearest cap with Link protected, shadow fade), Battery Saver steps to 63 (20 Hz mid/far), Quality sets 0 (as shipped).
+preset	battery	DM_OOT_CROWD=63
+preset	quality	DM_OOT_CROWD=0
 # The bind wrappers a render pass's call site is named past (pass_lr_skip, hle_nvn.c site_pick; a diagnostic, no picture change): the main bind main+0x245760 (its function runs to
 # +0x247200), the render buffer bind wrapper main+0x26f500 that most passes go through (its call main+0x26f608 named about 30 passes a frame, so their owners were unknown), the
 # tail-jumping bind main+0x9cbaf0 and the render target stack pop main+0x23dae0 (each pacibsp and a frame record, checked on e0f3ccfa by disassembly). Each pass is then named by

@@ -459,7 +459,7 @@ class CrowdAreaNearStubTests(unittest.TestCase):
             self.skipTest('unicorn not installed')
         words, puts, _, env_rows, out = self._assemble_crowd(None)
         self.assertEqual(out, '')
-        self.assertEqual(env_rows, [('DM_OOT_CROWD', 0x2C0, 0, 1, 63)])
+        self.assertEqual(env_rows, [('DM_OOT_CROWD', 0x2C0, 55, 1, 63)])
         self._verify_calcskip_matrix(words, puts, 0x3B565F8, 8, 21, 20)
 
     def test_phive_crowd_real_oot_dist_reg_and_unicorn(self):
@@ -478,7 +478,7 @@ class CrowdAreaNearStubTests(unittest.TestCase):
 
         w_dyn, p_dyn, _, e_dyn, _ = self._assemble_crowd(res)
         w_stk, p_stk, _, e_stk, _ = self._assemble_crowd(None)
-        self.assertEqual(e_dyn, [('DM_OOT_CROWD', 0x2C0, 0, 1, 63)])
+        self.assertEqual(e_dyn, [('DM_OOT_CROWD', 0x2C0, 55, 1, 63)])
         self.assertEqual(w_dyn, w_stk)
         self.assertEqual(p_dyn, p_stk)
         if uc is not None:
@@ -495,7 +495,7 @@ class CrowdAreaNearStubTests(unittest.TestCase):
         assert res0 is not None
         self.assertNotIn('dist', res0['calcskip']['regs'])
         w0, p0, _, e0, _ = self._assemble_crowd(res0)
-        self.assertEqual(e0, [('DM_OOT_CROWD', 0x2C0, 0, 1, 31)])
+        self.assertEqual(e0, [('DM_OOT_CROWD', 0x2C0, 23, 1, 31)])
         if uc is not None:
             self._verify_calcskip_matrix(
                 w0, p0, res0['calcskip']['site'],
@@ -516,7 +516,7 @@ class CrowdAreaNearStubTests(unittest.TestCase):
         assert res1 is not None
         self.assertEqual(res1['calcskip']['regs'].get('dist'), 23)
         w1, p1, _, e1, _ = self._assemble_crowd(res1)
-        self.assertEqual(e1, [('DM_OOT_CROWD', 0x2C0, 0, 1, 63)])
+        self.assertEqual(e1, [('DM_OOT_CROWD', 0x2C0, 55, 1, 63)])
         if uc is not None:
             self._verify_calcskip_matrix(
                 w1, p1, res1['calcskip']['site'],
@@ -531,7 +531,7 @@ class CrowdAreaNearStubTests(unittest.TestCase):
         assert res2 is not None
         self.assertNotIn('dist', res2['calcskip']['regs'])
         _, _, _, e2, _ = self._assemble_crowd(res2)
-        self.assertEqual(e2, [('DM_OOT_CROWD', 0x2C0, 0, 1, 31)])
+        self.assertEqual(e2, [('DM_OOT_CROWD', 0x2C0, 23, 1, 31)])
 
 
 class MultiModuleSdkX18Tests(unittest.TestCase):

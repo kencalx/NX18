@@ -3123,9 +3123,10 @@ static int acq_next_on(void) {
 static uint64_t acq_pace(win_t *o, uint64_t at, uint64_t rtp, uint64_t rtp_own) {
     int det = dm_detclock_enabled();
     uint64_t now = det ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0;
+    int wgb = 0; uint64_t period = 0;
     if (!det) {
-        uint64_t period = present_period(o);
-        static uint64_t wg_frame = UINT64_MAX; uint64_t wf = atomic_load_explicit(&g_frame, memory_order_relaxed); int wgb = frame_wg_on() && wf != wg_frame;   // the frame workgroup: one interval a frame (acquire can run more than once in one)
+        period = present_period(o);
+        static uint64_t wg_frame = UINT64_MAX; uint64_t wf = atomic_load_explicit(&g_frame, memory_order_relaxed); wgb = frame_wg_on() && wf != wg_frame;   // the frame workgroup: one interval a frame (acquire can run more than once in one)
         if (wgb) { wg_frame = wf; dm_frame_wg_end(); }   // the frame before ends at its pacing wait
         uint64_t p0 = now_ns(); int snap = mtl_snap_on();
         o->follow = 1;   // the beat paces this frame only where the branches below wait for the slot time (nvn_pace_follow)
@@ -3137,8 +3138,6 @@ static uint64_t acq_pace(win_t *o, uint64_t at, uint64_t rtp, uint64_t rtp_own) 
         else if (mtl_link_active()) { if (!link_wait(o, period ? 2 * period : 33333333ull)) { o->follow = 0; if (wait) sleep_until_ns(at); } }   // DM_PRESENT_LINK: pacing fully follows the display link (wait for the present interval's display-link ticks when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
         else { o->follow = 0; if (wait) sleep_until_ns(at); }
         pace_ns = now_ns() - p0;
-        if (wgb && rtp_own > rtp) atomic_fetch_add_explicit(&g_wg_longer, 1, memory_order_relaxed);
-        if (wgb) dm_frame_wg_begin(rtp ? rtp : period ? period : 16666667ull);   // and this one starts when the wait returns, with the real-time period as its deadline
     } else {   // DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
         static int pace = -1; static uint64_t step, last;
@@ -3146,6 +3145,10 @@ static uint64_t acq_pace(win_t *o, uint64_t at, uint64_t rtp, uint64_t rtp_own) 
         if (pace) { if (last && now_ns() < last + step) sleep_until_ns(last + step); last = now_ns(); }
     }
     pace_ns += mtl_snap_acquire_wait();   // ring capacity is waited for at acquire, where the game does not hold its present lock
+    if (!det && wgb) {
+        if (rtp_own > rtp) atomic_fetch_add_explicit(&g_wg_longer, 1, memory_order_relaxed);
+        dm_frame_wg_begin(rtp ? rtp : period ? period : 16666667ull);   // start the new frame interval after all display pacing and ring waits finish
+    }
     atomic_fetch_add_explicit(&g_acq_wait_ns, wait, memory_order_relaxed);
     uint64_t woke = wait ? now_ns() : at;
     trow(g_frame, "@late_ms", woke > at ? (woke - at) / 1e6 : 0);   // a display-link tick can wake the acquire before the slot

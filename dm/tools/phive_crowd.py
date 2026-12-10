@@ -1038,6 +1038,229 @@ def find_crowd_sites(
 find = find_crowd_sites
 
 
+def emit_crowd_throttlers(
+    ctx,
+    found,
+    env_name: str = 'DM_PHIVE_CROWD',
+    state_off: int = 0x2C0,
+    default_with_dist: int = 55,
+    default_no_dist: int = 23,
+) -> bool:
+    """Emit all seven ARM64 Phive/Owl crowd, cloth, and shadow throttler stubs from a
+    find_crowd_sites() result dict with zero hardcoded offsets.
+
+    Returns True when emitted, or False if ctx.state is absent or found is incomplete."""
+    if not getattr(ctx, 'state', 0) or not isinstance(found, dict):
+        return False
+    required = ('calcskip', 'cloth_main', 'cloth_child', 'shadow_hide', 'shadow_far')
+    if not all(k in found for k in required):
+        return False
+    if len(found['shadow_hide']) != 2 or len(found['shadow_far']) != 2:
+        return False
+    if state_off % 4 != 0 or not (0 <= state_off < 0x4000):
+        return False
+
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from nso_asm import ADRP, B, LDP_POST, STP_PRE
+
+    cs = found['calcskip']
+    cs_site, cs_back, cs_orig = cs['site'], cs['back'], cs['orig_word']
+    cs_dst, cs_zone, cs_dist = cs['regs']['dst'], cs['regs']['zone'], cs['regs'].get('dist')
+
+    cloth_specs = (
+        (
+            found['cloth_main']['site'],
+            found['cloth_main']['back'],
+            found['cloth_main']['orig_word'],
+            found['cloth_main']['regs']['dst'],
+            found['cloth_main']['regs']['lod'],
+            found['cloth_main']['lod_state_flags_off'],
+            'LODMgr::calc ClothSkipNearest count (main list)',
+        ),
+        (
+            found['cloth_child']['site'],
+            found['cloth_child']['back'],
+            found['cloth_child']['orig_word'],
+            found['cloth_child']['regs']['dst'],
+            found['cloth_child']['regs']['lod'],
+            found['cloth_child']['lod_state_flags_off'],
+            'LODMgr::calcLODList ClothSkipNearest count (child list)',
+        ),
+    )
+    hide_specs = tuple(
+        (
+            h['site'],
+            h['back'],
+            h['orig_word'],
+            h['regs']['dst'],
+            f'LocalDepthShadowParam::IsHideShadowOnCalcSkip (path {i})',
+        )
+        for i, h in enumerate(found['shadow_hide'], 1)
+    )
+    far_specs = tuple(
+        (
+            f['site'],
+            f['back'],
+            f['orig_word'],
+            f['regs']['dst'],
+            f['regs']['lod'],
+            f['area_off'],
+            f'shadow-on-CalcSkip mViewState check (path {i})',
+        )
+        for i, f in enumerate(found['shadow_far'], 1)
+    )
+
+    # Assert every original instruction word before emitting or patching any site.
+    ctx.site(cs_site, struct.pack('<I', cs_orig).hex())
+    for site, _, orig, _, _, _, _ in cloth_specs:
+        ctx.site(site, struct.pack('<I', orig).hex())
+    for site, _, orig, _, _ in hide_specs:
+        ctx.site(site, struct.pack('<I', orig).hex())
+    for site, _, orig, _, _, _, _ in far_specs:
+        ctx.site(site, struct.pack('<I', orig).hex())
+
+    crowd_hi = 63 if cs_dist is not None else 31
+    crowd_def = default_with_dist if cs_dist is not None else default_no_dist
+    getattr(ctx, 'env', lambda *a: None)(env_name, state_off, crowd_def, 1, crowd_hi)
+    ldr_crowd = 0xB9400210 | ((state_off // 4) << 10)
+    ldr_crowd_w17 = 0xB9400211 | ((state_off // 4) << 10)
+
+    # 1. Staggered CalcSkip interval (bit 0 = 30 Hz mid/far; bit 3 = 20 Hz mid/far;
+    #    bit 5 = 30 Hz AreaNear > 10.0 m when cs_dist is available).
+    start = ctx.here()
+    ctx.emit(cs_orig)
+    ctx.emit(STP_PRE(16, 17, 31, -16))
+    ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    if cs_dist is not None:
+        for w in (
+            ldr_crowd_w17,
+            0x34000251,
+            0x52800530,
+            0x0A100230,
+            0x340001F0,
+            0x7100081F | (cs_zone << 5),
+            0x540000A3,
+            0x52800070,
+            0x37180131,
+            0x36000151,
+            0x14000006,
+            0x34000100 | cs_zone,
+            0x362800F1,
+            0x52A85910,
+            0x6B10001F | (cs_dist << 5),
+            0x5400008D,
+            0x52800050,
+            0x6B10001F | (cs_dst << 5),
+            0x1A80B200 | (cs_dst << 16) | cs_dst,
+            LDP_POST(16, 17, 31, 16),
+        ):
+            ctx.emit(w)
+        cs_why = (
+            f'LODMgr::calc CalcIntervalOnCalcSkipForce: state +{state_off:#x} ({env_name}) '
+            'bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far (zone >= 2), '
+            'bit 5 = 2 (30 Hz) for AreaNear (zone == 1) with dist > 10 m; 0 = as shipped'
+        )
+    else:
+        for w in (
+            ldr_crowd,
+            0x34000170,
+            0x52800131,
+            0x0A110211,
+            0x34000111,
+            0x7100081F | (cs_zone << 5),
+            0x540000C3,
+            0x52800051,
+            0x36180050,
+            0x52800071,
+            0x6B11001F | (cs_dst << 5),
+            0x1A80B220 | (cs_dst << 16) | cs_dst,
+            LDP_POST(16, 17, 31, 16),
+        ):
+            ctx.emit(w)
+        cs_why = (
+            f'LODMgr::calc CalcIntervalOnCalcSkipForce: state +{state_off:#x} ({env_name}) '
+            'bit 0 = 2 (30 Hz) / bit 3 = 3 (20 Hz) for mid/far crowd (zone >= 2); 0 = as shipped'
+        )
+    ctx.emit(B(ctx.here(), cs_back))
+    ctx.put(cs_site, [B(cs_site, start)], cs_why)
+
+    # 2. Crowd Havok Cloth ClothSkipNearest cap (bit 1; Link / protected untouched).
+    for site, back, orig, dst, lod_reg, sf_off, what in cloth_specs:
+        start = ctx.here()
+        ctx.emit(orig)
+        ctx.emit(STP_PRE(16, 17, 31, -16))
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (
+            ldr_crowd,
+            0x36080170,
+            0xF9400010 | ((sf_off // 8) << 10) | (lod_reg << 5),
+            0xB7300130,
+            0xB7280110,
+            0x528051F1,
+            0x0A110211,
+            0x7102023F,
+            0x54000081,
+            0x52800031,
+            0x7100041F | (dst << 5),
+            0x1A80C220 | (dst << 16) | dst,
+            LDP_POST(16, 17, 31, 16),
+        ):
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), back))
+        ctx.put(
+            site,
+            [B(site, start)],
+            f'{what}: state +{state_off:#x} ({env_name}) bit 1 caps crowd nearest cloth slots to 1 (Link/protected untouched); 0 = as shipped',
+        )
+
+    # 3. LocalDepthShadowParam::IsHideShadowOnCalcSkip = 1 (bit 2).
+    for site, back, orig, dst, what in hide_specs:
+        start = ctx.here()
+        ctx.emit(orig)
+        ctx.emit(STP_PRE(16, 17, 31, -16))
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (
+            ldr_crowd,
+            0x36100050,
+            0x52800020 | dst,
+            LDP_POST(16, 17, 31, 16),
+        ):
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), back))
+        ctx.put(
+            site,
+            [B(site, start)],
+            f'{what}: state +{state_off:#x} ({env_name}) bit 2 forces 1 to smoothly fade off-camera CalcSkipped shadows; 0 = as shipped',
+        )
+
+    # 4. Distant on-screen shadow fade on CalcSkip (bit 4; Near 5 and Mid0 4 kept).
+    for site, back, orig, dst, lod_reg, area_off, what in far_specs:
+        start = ctx.here()
+        ctx.emit(orig)
+        ctx.emit(STP_PRE(16, 17, 31, -16))
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in (
+            ldr_crowd,
+            0x362000D0,
+            0x39400011 | (area_off << 10) | (lod_reg << 5),
+            0x34000091,
+            0x71000E3F,
+            0x54000048,
+            0x52800020 | dst,
+            LDP_POST(16, 17, 31, 16),
+        ):
+            ctx.emit(w)
+        ctx.emit(B(ctx.here(), back))
+        ctx.put(
+            site,
+            [B(site, start)],
+            f'{what}: state +{state_off:#x} ({env_name}) bit 4 extends smooth CalcSkip shadow fade to distant on-screen areas (mArea <= 3); 0 = as shipped',
+        )
+    return True
+
+
 def _extract_havok_strings(img: bytes, ro_off: int, data_off: int) -> dict[int, tuple[str, str]]:
     """O(N) extraction of null-terminated Havok __PRETTY_FUNCTION__, class, and RTTI strings in .rodata."""
     ro = img[ro_off:data_off]

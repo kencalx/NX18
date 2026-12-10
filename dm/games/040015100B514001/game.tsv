@@ -39,6 +39,9 @@ mem_map_limit	on
 # Frame rate row's default; its present interval stays the game's. DM_INTERVAL_FLOOR=0 leaves the game's own range
 fps_target	60
 interval_floor	ec47e6f8846d2a7b6892e2682845c725:0x1bbf54:29402e88
+# Switch 2 scheduling rollout (proven on iPhone 18 Pro Max OOT U55M-749Q): time-constraint policy for NVN queue replay/encode threads and os_workgroup frame deadline (DM_REPLAY_RT=0 / DM_FRAME_WG=0 override).
+replay_rt	on
+frame_wg	on
 
 # ---- Graphics ----
 # The game sets conditional rendering (SetRenderEnableConditional): upstream's host evaluates it for every game and played this one so; NX 18 evaluates it only with this key (without it, a red line and everything drawn)

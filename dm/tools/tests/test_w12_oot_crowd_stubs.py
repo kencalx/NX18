@@ -1,5 +1,5 @@
 """Ocarina of Time v131072 crowd simulation throttlers (dm/games/0400486024DEC000/patches.py crowd_throttlers):
-DM_OOT_CROWD (state page +0x2c0, decimal 0 or 1..63, default 0 = as shipped) exposes OOT's built-in Owl LODMgr and
+DM_OOT_CROWD (state page +0x2c0, decimal 0 or 1..63, default 55 with dist_reg or 23 without; 0 = as shipped) exposes OOT's built-in Owl LODMgr and
 LocalDepthShadowParam crowd throttlers across seven verified sites:
   - 0x3b565f8 (bit 0 = 30 Hz interval 2, bit 3 = 20 Hz interval 3, bit 5 = 30 Hz AreaNear > 10 m): CalcSkip interval
   - 0x3b56a34, 0x369d74 (bit 1): Havok Cloth ClothSkipNearest cap (max 1 nearest slot for crowd; Link/protected untouched)
@@ -103,7 +103,7 @@ class Layout(unittest.TestCase):
     def test_sites_env_branches_and_orig_words(self):
         words, puts, sites, env_rows, out = build()
         self.assertEqual(out, '')
-        self.assertEqual(env_rows, [('DM_OOT_CROWD', 0x2c0, 0, 1, 63)])
+        self.assertEqual(env_rows, [('DM_OOT_CROWD', 0x2c0, 55, 1, 63)])
         self.assertEqual(set(puts), set(ALL_SITES))
         # Ensure non-overlapping state offset relative to existing OOT stubs (+0x2a0, +0x2b0, +0x2b4).
         used = {patch.nowait_state} | {v[2] for v in patch.ratio_carry.values()}
@@ -155,7 +155,7 @@ class Layout(unittest.TestCase):
         patch.STUBS['e0f3ccfaf50065ae4ea01eb5aeb13b1a'](ctx)
         for site in ALL_SITES:
             self.assertIn(site, puts)
-        self.assertIn(('DM_OOT_CROWD', 0x2c0, 0, 1, 63), env_rows)
+        self.assertIn(('DM_OOT_CROWD', 0x2c0, 55, 1, 63), env_rows)
         self.assertIn(('DM_OOT_PRESENT_NOWAIT', 0x2a0, 0, 1, 1), env_rows)
 
     def test_every_asserted_site_word_matches_stock_main_elf(self):

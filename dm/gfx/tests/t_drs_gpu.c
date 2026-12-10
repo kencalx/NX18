@@ -28,6 +28,7 @@
 #endif
 
 #define NLEVELS 10
+#if defined(__arm64__)
 static double pix(int l) { double s = 0.75 - l * (0.75 - 0.333) / 9.0; return (s / 0.75) * (s / 0.75); }
 static int g_flat, g_cpu_cap;   // g_flat: a GPU whose time does not follow the pixel count (Ocarina of Time's scene passes on the iPhone 18 Pro Max, 2026-11-23);
                                 // g_cpu_cap: the cores held at their floor from 5 s on whatever the GPU does (the game's own threads on about 1.9 cores, ea555d697)
@@ -35,7 +36,6 @@ static double cost(double d, int l) { return g_flat ? d : d * (0.3 + 0.7 * pix(l
 
 // ---- the stub, natively ----
 static uint8_t *g_state, g_ctl[0x200];
-#if defined(__arm64__)
 static void *g_fn;
 static void stub_load(void) {
     g_fn = mmap(0, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); assert(g_fn != MAP_FAILED);
@@ -47,7 +47,6 @@ static int stub_call(void) {
     __asm__ volatile("blr %2" : "+r"(x0), "+r"(x16) : "r"(fn) : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x17", "x30", "v0", "v1", "v2", "memory", "cc");
     return (int)x0;
 }
-#endif
 static uint32_t st32(unsigned off) { uint32_t v; memcpy(&v, g_state + off, 4); return v; }
 static void st32w(unsigned off, uint32_t v) { memcpy(g_state + off, &v, 4); }
 static void ctl_set(float load, int level) { float th = 83; memcpy(g_ctl + 8, &load, 4); memcpy(g_ctl + 0x10, &th, 4); int32_t lv = level, n = NLEVELS; memcpy(g_ctl + 0x174, &lv, 4); memcpy(g_ctl + 0x1a0, &n, 4); }
@@ -56,17 +55,14 @@ typedef struct { int level, dn, up; float loads[3]; } game;
 static int game_frame(game *g, float load_now) {
     g->loads[2] = g->loads[1]; g->loads[1] = g->loads[0]; g->loads[0] = load_now;   // the load it reads is 2 frames old
     ctl_set(g->loads[2], g->level);
-#if defined(__arm64__)
     int t = stub_call();
-#else
-    int t = g->level;
-#endif
     if (t > g->level) { g->up = 0; if (++g->dn >= 2) { g->level++; g->dn = 0; } }
     else if (t < g->level) { g->dn = 0; if (++g->up >= 5) { g->level--; g->up = 0; } }
     else g->dn = g->up = 0;
     return t;
 }
 static void state_reset(void) { memset(g_state, 0, 4096); st32w(0x40, 1); }
+#endif
 
 static void test_stub(void) {
 #if defined(__arm64__)
@@ -97,6 +93,7 @@ static void test_stub(void) {
 #endif
 }
 
+#if defined(__arm64__)
 // ---- closed loop ----
 typedef struct { const char *name; double (*demand)(double t); double secs; int target; } trace;
 typedef struct { int changes, downs, ups, undos, floor_hi, capped_win, frames; double first_down, end_floor, mean_busy, busy_hi; int changes_after[4]; double after_t[4]; } result;
@@ -240,10 +237,114 @@ static void report(const char *what, const result *on, const result *off) {
            " without: capped %.1f s, %d frames, GPU busy mean %.0f%%\n",
            what, on->changes, on->downs, on->ups, on->end_floor, on->first_down, on->capped_win * 0.25, on->frames, 100 * on->mean_busy, 100 * on->busy_hi, off->capped_win * 0.25, off->frames, 100 * off->mean_busy);
 }
+#endif
+
+// W18: CPU clock-floor steps (NVN_DRS_DOWN_CLOCK) must NOT penalize c->backoff[level],
+// so resolution recovers promptly when P-cores climb back above the clock floor instead
+// of waiting 10-60 s on exponential backoff (GPU-busy trips keep backoff intact).
+static void test_clock_floor_no_backoff(void) {
+    const uint64_t WIN = NVN_DRS_WIN_NS;
+    // 1. Two NVN_DRS_DOWN_CLOCK steps across levels 0 and 1 during 1.44 GHz dips:
+    //    c.backoff[0] and c.backoff[1] remain 0, and each step back up takes 3.0 s (<= 4.5 s).
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, 0.55, 4.75, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        // Dip 1: 1.44 GHz with 60% GPU load -> NVN_DRS_DOWN_CLOCK (0 -> 1)
+        int step1 = 0;
+        for (int i = 0; i < 8 && !step1; i++) {
+            t += WIN;
+            if (nvn_drs_gpu_window(&c, t, 0.60, 1.44, c.floor, NLEVELS, NULL, 0) == NVN_DRS_DOWN_CLOCK) step1 = 1;
+        }
+        assert(step1 && c.floor == 1 && c.backoff[0] == 0 && c.trip_at[0] == 0);
+        // Brief P-core release (3.57 GHz, 65% in-band load) confirms step 1 stands (chk_freed)
+        for (int i = 0; i < 4; i++) {
+            t += WIN;
+            assert(nvn_drs_gpu_window(&c, t, 0.65, 3.57, c.floor, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        }
+        assert(c.floor == 1 && c.chk_level == -1);
+        // Dip 2: 1.44 GHz with 60% GPU load -> NVN_DRS_DOWN_CLOCK (1 -> 2)
+        int step2 = 0;
+        for (int i = 0; i < 12 && !step2; i++) {
+            t += WIN;
+            if (nvn_drs_gpu_window(&c, t, 0.60, 1.44, c.floor, NLEVELS, NULL, 0) == NVN_DRS_DOWN_CLOCK) step2 = 1;
+        }
+        assert(step2 && c.floor == 2);
+        assert(c.backoff[0] == 0 && c.backoff[1] == 0 && c.trip_at[0] == 0 && c.trip_at[1] == 0);
+        // P-cores recover to 3.57 GHz with 50% GPU load: step 2 -> 1 in <= 4.5 s, then 1 -> 0 in <= 4.5 s
+        uint64_t t_rec = t, t_up1 = 0, t_up2 = 0;
+        for (int i = 0; i < 32 && c.floor > 0; i++) {
+            t += WIN;
+            int k = nvn_drs_gpu_window(&c, t, 0.50, 3.57, c.floor, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_UP) {
+                if (!t_up1) t_up1 = t;
+                else if (!t_up2) t_up2 = t;
+            }
+        }
+        assert(c.floor == 0 && t_up1 > t_rec && t_up2 > t_up1);
+        assert((t_up1 - t_rec) <= 4500000000ull && (t_up2 - t_up1) <= 4500000000ull);
+    }
+    // 2. Repeated 1.44 GHz dip at level 0 within 60 s (previously doubled backoff[0] to 10 s):
+    //    both trips keep backoff[0] == 0 and recover to floor == 0 within 4.5 s.
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, 0.55, 4.75, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        for (int cycle = 0; cycle < 2; cycle++) {
+            int down = 0;
+            for (int i = 0; i < 16 && !down; i++) {
+                t += WIN;
+                if (nvn_drs_gpu_window(&c, t, 0.60, 1.44, c.floor, NLEVELS, NULL, 0) == NVN_DRS_DOWN_CLOCK) down = 1;
+            }
+            assert(down && c.floor == 1 && c.backoff[0] == 0 && c.trip_at[0] == 0);
+            uint64_t t_rec = t;
+            for (int i = 0; i < 20 && c.floor > 0; i++) {
+                t += WIN;
+                nvn_drs_gpu_window(&c, t, 0.50, 3.57, c.floor, NLEVELS, NULL, 0);
+            }
+            assert(c.floor == 0 && (t - t_rec) <= 4500000000ull);
+        }
+    }
+    // 3. Negative control: NVN_DRS_DOWN_BUSY still applies and doubles c.backoff[0] (5 s -> 10 s).
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, 0.55, 4.75, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        int down1 = 0;
+        for (int i = 0; i < 8 && !down1; i++) {
+            t += WIN;
+            if (nvn_drs_gpu_window(&c, t, 0.90, 4.75, c.floor, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY) down1 = 1;
+        }
+        assert(down1 && c.floor == 1 && c.backoff[0] == NVN_DRS_BACKOFF0 && c.trip_at[0] == t);
+        // Confirm gain (70% < 90% - 2%), then recover at 50%: must wait full 5 s backoff
+        for (int i = 0; i < 6; i++) {
+            t += WIN;
+            nvn_drs_gpu_window(&c, t, 0.70, 4.75, c.floor, NLEVELS, NULL, 0);
+        }
+        assert(c.floor == 1 && c.chk_level == -1);
+        uint64_t trip1 = c.trip_at[0];
+        for (int i = 0; i < 40 && c.floor > 0; i++) {
+            t += WIN;
+            nvn_drs_gpu_window(&c, t, 0.50, 4.75, c.floor, NLEVELS, NULL, 0);
+        }
+        assert(c.floor == 0 && (t - trip1) >= NVN_DRS_BACKOFF0);
+        // Second busy trip within 60 s doubles backoff[0] to 10 s
+        int down2 = 0;
+        for (int i = 0; i < 8 && !down2; i++) {
+            t += WIN;
+            if (nvn_drs_gpu_window(&c, t, 0.90, 4.75, c.floor, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY) down2 = 1;
+        }
+        assert(down2 && c.floor == 1 && c.backoff[0] == 2 * NVN_DRS_BACKOFF0);
+    }
+    puts("PASS: clock-floor steps do not penalize backoff; recovery completes within 4.5 s while GPU-busy trips keep backoff");
+}
 
 int main(void) {
-    g_state = calloc(1, 4096);
 #if defined(__arm64__)
+    g_state = calloc(1, 4096);
     stub_load();
 #endif
     // parse
@@ -251,6 +352,7 @@ int main(void) {
     assert(nvn_drs_gpu_parse("49") == -1 && nvn_drs_gpu_parse("96") == -1 && nvn_drs_gpu_parse("8x") == -1);
     puts("PASS: DM_DRS_GPU_TARGET: unset 75, 0 / off off, 50-95 taken, the rest refused");
     test_stub();
+    test_clock_floor_no_backoff();
 #if !defined(__arm64__)
     puts("SKIP: the closed loop needs the stub natively (arm64)");
     return 0;

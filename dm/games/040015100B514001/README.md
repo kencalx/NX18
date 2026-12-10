@@ -194,3 +194,7 @@ gamepad starts in the 2D layout.
   as CPU time, so the game never steps back from interval 2 (30 fps) to 1 (60 fps).
 - [How many window textures a game keeps active as it runs](../../../docs/reference/frame-rate.md#how-many-window-textures-a-game-keeps-active-as-it-runs): it sets 2 of its 3; `DM_NVN_WIN_ACTIVE_LOG=1` shows whether that ever changes. Not run yet.
 - [Which game code makes a thread's yields and short sleeps](../../../docs/reference/threads.md#which-game-code-makes-a-threads-yields-and-short-sleeps): `DM_YIELD_SITES=1` says whether the calc barriers' yields and 20 µs sleeps (driver `main+0xc3c30`) carry the main or calc thread's counts. Not run yet.
+
+## Switch 2 scheduling rollout
+
+- `replay_rt on` and `frame_wg on` (`DM_FRAME_WG`): enabled as part of the Switch 2 flagship rollout following iPhone 18 Pro Max verification (`U55M-749Q`), giving the NVN queue replay and encode threads a Mach time-constraint policy and joining the `os_workgroup` frame deadline interval (`DM_REPLAY_RT=0` / `DM_FRAME_WG=0` override).

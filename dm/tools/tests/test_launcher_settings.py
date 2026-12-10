@@ -603,7 +603,7 @@ class LauncherSettingsTests(unittest.TestCase):
                 (Path(tmp) / 'main.fixups.tsv').write_text(''.join(f'# {k}\t1\n' for k in fixups))
                 return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
         oot = listed('0400486024DEC000', ('DYNAMIC_RESOLUTION',))
-        self.assertEqual(oot['preset_env'], {'battery': {'DM_DRS_LOWEST': '1'}, 'quality': {'DM_NVN_CUBE_ALT': '0', 'DM_NVN_LOSSY': '0'}})   # Battery Saver holds the lowest level; Quality as before, every render target lossless
+        self.assertEqual(oot['preset_env'], {'battery': {'DM_DRS_LOWEST': '1', 'DM_OOT_CROWD': '63'}, 'quality': {'DM_NVN_CUBE_ALT': '0', 'DM_NVN_LOSSY': '0', 'DM_NVN_UP_RCAS': '0', 'DM_OOT_CROWD': '0'}})   # Battery Saver holds the lowest level and max crowd throttle; Quality restores full cube, lossless targets, MetalFX, and stock crowds
         self.assertIn('battery', oot['presets'])
         self.assertIn('DM_DRS_LOWEST', oot['moves']['battery'])
         for p in ('quality', 'performance', 'balanced'): self.assertNotIn('DM_DRS_LOWEST', oot['moves'].get(p, []))
@@ -617,6 +617,42 @@ class LauncherSettingsTests(unittest.TestCase):
         # negative controls: games without the line give no hold; a profile may not ask the hold off (only 1), nor give it to another preset's value set
         for gid in (WONDER, BOTW): self.assertNotIn('DM_DRS_LOWEST', str(listed(gid).get('preset_env', {})))
         self.assertEqual(settings.PRESET_ENV['DM_DRS_LOWEST'], {'1'})
+
+    def test_upscaler_rcas_and_oot_crowd_presets(self):   # DM_NVN_UP_RCAS=0 (Quality restores MetalFX) and DM_OOT_CROWD=63/0 (Battery Saver / Quality)
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        self.assertEqual(settings.PRESET_ENV['DM_NVN_UP_RCAS'], {'0'})
+        self.assertEqual(settings.PRESET_ENV['DM_OOT_CROWD'], {'0', '63'})
+
+        def listed(gid, fixups=(), extra=''):
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp) / gid; d.mkdir()
+                (d / 'game.tsv').write_text((ROOT / 'dm/games' / gid / 'game.tsv').read_text(encoding='utf-8') + extra, encoding='utf-8')
+                with patch.object(settings.game, 'load', return_value=settings.game.Game(d)), patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                        patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                    os.environ.pop('SETTINGS_PLATFORM', None)
+                    (Path(tmp) / 'main.fixups.tsv').write_text(''.join(f'# {k}\t1\n' for k in fixups))
+                    return settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+
+        oot = listed('0400486024DEC000', ('DYNAMIC_RESOLUTION',))
+        self.assertEqual(conforms(oot, schema, schema), [])
+        self.assertEqual(oot['preset_env']['battery'].get('DM_OOT_CROWD'), '63')
+        self.assertEqual(oot['preset_env']['quality'].get('DM_OOT_CROWD'), '0')
+        self.assertEqual(oot['preset_env']['quality'].get('DM_NVN_UP_RCAS'), '0')
+        self.assertNotIn('DM_NVN_UP_RCAS', oot['preset_env'].get('battery', {}))
+        oot_envs = {r['env'] for r in oot['settings']}
+        self.assertNotIn('DM_NVN_UP_RCAS', oot_envs)
+        self.assertNotIn('DM_OOT_CROWD', oot_envs)
+
+        for gid in ('0400C3F00006E000', '0400E88025B1A000'):   # Mario Kart World and Star Fox
+            out = listed(gid)
+            self.assertEqual(conforms(out, schema, schema), [], gid)
+            self.assertEqual(out['preset_env']['quality'].get('DM_NVN_UP_RCAS'), '0', gid)
+            self.assertNotIn('DM_NVN_UP_RCAS', out['preset_env'].get('battery', {}), gid)
+            self.assertNotIn('DM_NVN_UP_RCAS', {r['env'] for r in out['settings']}, gid)
+
+        for bad in ('preset\tquality\tDM_NVN_UP_RCAS=1\n', 'preset\tbattery\tDM_OOT_CROWD=55\n', 'preset\tbattery\tDM_OOT_CROWD=99\n'):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                listed('0400486024DEC000', ('DYNAMIC_RESOLUTION',), bad)
 
     def test_battery_saver_may_draw_call_site_passes_every_other_frame(self):   # DM_NVN_PASS_ALT_LR=1, a preset's switch alone: off unless a profile's preset row sets it (pass_alternate_sites)
         self.assertEqual(settings.PRESET_ENV['DM_NVN_PASS_ALT_LR'], {'1'})
