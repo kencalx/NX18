@@ -106,6 +106,13 @@ int main(void) { @autoreleasepool {
         CHECK("BufferGetAddress inside a 305 MB pool enters the raw table without wiring the whole pool", h_nvnBufferGetAddress(&buf) == (NVNbufferAddress)(base + (128u << 20)) && in_table(base + (128u << 20)) && !in_table(base + (200u << 20)));
         pthread_mutex_lock(&g_mu); int bi = big_of(base); int is_full = bi >= 0 && g_big[bi].full != 0; pthread_mutex_unlock(&g_mu);
         CHECK("big_full was not triggered by a sub-range BufferGetAddress", !is_full);
+        if (gmem_span_on()) {
+            pthread_mutex_lock(&g_mu);
+            int bpi = pool_held(base + (128u << 20), 64u << 10);
+            int bspan_ok = bpi >= 0 && !g_pools[bpi].res && g_pools[bpi].gbuf_res && g_pools[bpi].gbuf && g_pools[bpi].gbuf.length <= (64u << 10) + (uint64_t)getpagesize();
+            pthread_mutex_unlock(&g_mu);
+            CHECK("305 MB g_big sub-range BufferGetAddress trims chunk to gbuf instead of 32 MB", bspan_ok);
+        }
         char cls[1200]; pool_res_classes(cls, sizeof cls);
         CHECK("U0 census reports addr/cpu_noacc/size breakdown", strstr(cls, "addr ") != NULL && strstr(cls, "cpu_noacc ") != NULL);
         h_nvnBufferFinalize(&buf);

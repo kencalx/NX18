@@ -511,6 +511,102 @@ static void test_w21_soft_clock_and_leaky_late(void) {
     puts("PASS: W21 mid-tier P-core power-throttle detection, negative controls, and leaky late_n");
 }
 
+// W22: step-induced GPU DVFS down-shift room credit (1.22 -> 1.44 probe at 60 fps without false no-gain undo),
+// flat sub-1.50 probe negative control, and soft-clock hysteresis (stays soft_pinned on partial P-core bounce while late,
+// clears promptly once frames are on time or P-cores exceed NVN_DRS_CLOCK_SOFT_FREE).
+static void test_w22_dvfs_step_gain_and_soft_hysteresis(void) {
+    const uint64_t WIN = NVN_DRS_WIN_NS;
+    // 1. Step-induced GPU DVFS down-shift: 80% busy at probe 1.22 -> steps 0 -> 1; post-step iOS DVFS lowers GPU clock to probe 1.44 (busy 85%, 60 fps) -> step stands, 0 undos
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        double l1 = nvn_drs_gpu_load(&c, 0.80, 60.0, 60.0, 1.22);
+        assert(nvn_drs_gpu_window(&c, t, l1, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        t += WIN;
+        double l2 = nvn_drs_gpu_load(&c, 0.80, 60.0, 60.0, 1.22);
+        assert(nvn_drs_gpu_window(&c, t, l2, 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY);
+        assert(c.floor == 1 && c.chk_probe > 1.20 && c.chk_probe < 1.24);
+        int undos = 0;
+        for (int w = 0; w < c.settle_n + NVN_DRS_GAIN_N; w++) {
+            t += WIN;
+            double l = nvn_drs_gpu_load(&c, 0.85, 60.0, 60.0, 1.44);
+            int k = nvn_drs_gpu_window(&c, t, l, 4.4, 1, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_UNDO) undos++;
+        }
+        assert(undos == 0 && c.floor == 1 && c.chk_level == -1);
+    }
+    // 2. Flat sub-1.50 probe negative control: 85% busy at probe 1.40 -> steps 0 -> 1; post-step probe barely moves (1.42 < 1.40 * 1.12) -> undoes 1 -> 0 and sets nogain_hold
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.85, 60.0, 60.0, 1.40), 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        t += WIN;
+        assert(nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.85, 60.0, 60.0, 1.40), 4.4, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_BUSY);
+        assert(c.floor == 1);
+        int undos = 0;
+        for (int w = 0; w < c.settle_n + NVN_DRS_GAIN_N; w++) {
+            t += WIN;
+            double l = nvn_drs_gpu_load(&c, 0.85, 60.0, 60.0, 1.42);
+            int k = nvn_drs_gpu_window(&c, t, l, 4.4, 1, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_UNDO) undos++;
+        }
+        assert(undos == 1 && c.floor == 0 && c.nogain_hold[0][0] == NVN_DRS_NOGAIN0);
+    }
+    // 3. Soft-clock hysteresis: 2.84 GHz / 47 fps -> steps 0 -> 1; partial bounce to 3.24 GHz (69% <= 78%) while still 46.2 fps stays soft_pinned and escalates 1 -> 2; recovery to 3.85 GHz / 60 fps clears soft_pinned and stands at floor 2
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.55, 60.0, 60.0, 1.0), 4.70, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        int clk_downs = 0, undos = 0;
+        for (int w = 1; w <= 4; w++) {
+            t += WIN;
+            double l = nvn_drs_gpu_load(&c, 0.80, 47.0, 60.0, 2.0);
+            int k = nvn_drs_gpu_window(&c, t, l, 2.84, c.floor, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_DOWN_CLOCK) clk_downs++;
+        }
+        assert(clk_downs == 1 && c.floor == 1 && c.soft_pinned == 1);
+        // Partial P-core bounce to 3.24 GHz (68.9% of 4.70 GHz, between 65% and 78%) while frames stay late (46.2 fps)
+        for (int w = 0; w < NVN_DRS_GAIN_CLOCK_N + 2; w++) {
+            t += WIN;
+            double l = nvn_drs_gpu_load(&c, 0.80, 46.2, 60.0, 2.0);
+            int k = nvn_drs_gpu_window(&c, t, l, 3.24, c.floor, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_DOWN_CLOCK) clk_downs++;
+            if (k == NVN_DRS_UNDO) undos++;
+        }
+        assert(clk_downs == 2 && undos == 0 && c.floor == 2 && c.soft_pinned == 1);
+        // Full recovery to 3.85 GHz / 60 fps clears soft_pinned and settles at floor 2
+        for (int w = 0; w < 4; w++) {
+            t += WIN;
+            double l = nvn_drs_gpu_load(&c, 0.68, 60.0, 60.0, 1.8);
+            int k = nvn_drs_gpu_window(&c, t, l, 3.85, c.floor, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_UNDO) undos++;
+        }
+        assert(undos == 0 && c.floor == 2 && c.soft_pinned == 0 && c.chk_level == -1);
+    }
+    // 4. On-time recovery exit: 2.84 GHz / 47 fps -> steps 0 -> 1; 3.24 GHz / 60.0 fps immediately clears soft_pinned and stands at floor 1
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        assert(nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.55, 60.0, 60.0, 1.0), 4.70, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        for (int w = 1; w <= 4; w++) {
+            t += WIN;
+            nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.80, 47.0, 60.0, 2.0), 2.84, c.floor, NLEVELS, NULL, 0);
+        }
+        assert(c.floor == 1 && c.soft_pinned == 1);
+        t += WIN;
+        assert(nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.72, 60.0, 60.0, 1.8), 3.24, c.floor, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        assert(c.soft_pinned == 0 && c.floor == 1);
+        t += WIN;
+        assert(nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.72, 60.0, 60.0, 1.8), 3.24, c.floor, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        assert(c.soft_pinned == 0 && c.floor == 1 && c.chk_level == -1);
+    }
+    puts("PASS: W22 DVFS step-induced room credit, flat-probe control, and soft-clock hysteresis");
+}
+
 int main(void) {
 #if defined(__arm64__)
     g_state = calloc(1, 4096);
@@ -524,6 +620,7 @@ int main(void) {
     test_clock_floor_no_backoff();
     test_busy_ramp_and_dvfs_room();
     test_w21_soft_clock_and_leaky_late();
+    test_w22_dvfs_step_gain_and_soft_hysteresis();
 #if !defined(__arm64__)
     puts("SKIP: the closed loop needs the stub natively (arm64)");
     return 0;

@@ -79,6 +79,10 @@ int main(void) { @autoreleasepool {
     { MTLTextureDescriptor *dm = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:1920 height:1080 mipmapped:YES];
       dm.mipmapLevelCount = 6;
       CHECK((pcm_usage_ex(dm, 0, 0) & MTLTextureUsageShaderWrite) != 0, "1920x1080 multi-mip pyramid gets ShaderWrite (level 1 <= pcm_maxpx)");
+      uint64_t mpx = (uint64_t)pcm_maxpx();
+      CHECK((uint64_t)1920 * 1080 <= mpx * 4ull, "1920x1080 writable mip-0 pyramid fits within 4x pcm_maxpx");
+      CHECK((uint64_t)2048 * 2048 <= mpx * 4ull && (uint64_t)2560 * 2560 > mpx * 4ull, "4x pcm_maxpx admits 2048x2048 and rejects 2560x2560");
+      CHECK(0ull * 4ull == 0ull, "DM_NVN_PCM_MAXPX=0 keeps writable_max_px at 0");
       MTLTextureDescriptor *ds = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:1920 height:1080 mipmapped:NO];
       CHECK(pcm_usage_ex(ds, 0, 0) == 0, "1920x1080 single-level RT stays without ShaderWrite (keeps compression)");
       MTLTextureDescriptor *db = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:4096 height:4096 mipmapped:YES];

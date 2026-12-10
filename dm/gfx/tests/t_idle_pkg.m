@@ -134,7 +134,7 @@ int main(void) { @autoreleasepool {
         CHECK(!hm_get_id(&g_pkg_share, &cpu_key), "a released package's sharing entry goes with it");
     } else {
         CHECK(live(P_IDLE) && live(P_ARR) && g_tidle_n - n0 == 1, "DM_NVN_IDLE_TEX_PKG=0: the packaged ones stay");
-        CHECK(hm_get_id(&g_pkg_share, &cpu_key) != nil, "=0: the released CPU-written package's sharing entry stays, as before");
+        CHECK(!hm_get_id(&g_pkg_share, &cpu_key), "=0: the released CPU-written package's sharing entry is evicted on detach");
     }
     CHECK(live(P_POOL) && live(P_GPU) && live(P_BUSY) && live(P_CMP) && live(P_LOST), "the table-named, GPU-written, recently bound, COMPRESSIBLE and lost-write ones stay");
     CHECK(g_tidle_wlines - w0 == 1, "one sweep line logged");
