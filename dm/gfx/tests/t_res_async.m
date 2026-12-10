@@ -28,6 +28,14 @@ static dispatch_semaphore_t hold_lock(int hold_ms, _Atomic uint64_t *rel_at) {
 }
 static id<MTLBuffer> pool_buf_of(uint64_t a) { mu_lock(); int i = pool_peek(a); id<MTLBuffer> b = i >= 0 ? g_pools[i].buf : nil; pthread_mutex_unlock(&g_mu); return b; }
 static int committed(id<MTLBuffer> b) { res_commit_lock(); int r = b && [g_res containsAllocation:b]; res_commit_unlock(); return r; }
+static dispatch_semaphore_t g_test_cb_in, g_test_cb_go;
+static _Atomic int g_test_cb_once;
+static void test_commit_pause(void) {
+    if (atomic_exchange(&g_test_cb_once, 1)) return;
+    dispatch_semaphore_t in = g_test_cb_in, go = g_test_cb_go;
+    if (in) dispatch_semaphore_signal(in);
+    if (go) dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+}
 
 int main(void) { @autoreleasepool {
     alarm(120); setvbuf(stdout, NULL, _IONBF, 0);
@@ -95,6 +103,42 @@ int main(void) { @autoreleasepool {
           CHECK("off: no hand-off, and the line is as before", !soon && !kicks && !strstr(line, "on the commit worker"));
       }
       for (int i = 0; i < NP; i++) { mtl_pool_del(p[i]); munmap(p[i], pl); } }
+
+    // res_commit_for during an in-flight commit: an already-committed resource must not stall on g_res_drain_mu for an unrelated batch,
+    // while a resource that IS in the in-flight batch must still wait until its commit finishes.
+    { id<MTLBuffer> resident = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+      id<MTLBuffer> inflight = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+      res_add(resident); res_commit();
+      CHECK("resident buffer is committed before in-flight check", committed(resident));
+      dispatch_semaphore_t in = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
+      atomic_store(&g_test_cb_once, 0);
+      g_test_cb_in = in; g_test_cb_go = go;
+      g_res_commit_before = test_commit_pause;
+      res_add(inflight);
+      dispatch_semaphore_t bg_done = dispatch_semaphore_create(0);
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          res_commit();
+          dispatch_semaphore_signal(bg_done);
+      });
+      dispatch_semaphore_wait(in, DISPATCH_TIME_FOREVER);
+      uint64_t t0 = bp_now();
+      res_commit_for(resident, LOCK_SITE);
+      double unrelated_ms = ms_since(t0);
+      CHECK("res_commit_for on already-committed resource returns without stalling on unrelated in-flight commit", unrelated_ms < 50.0);
+      // Release the in-flight commit after 120 ms and confirm res_commit_for(inflight) DOES wait for it
+      dispatch_semaphore_t go_done = dispatch_semaphore_create(0);
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120ll * 1000000ll), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          dispatch_semaphore_signal(go);
+          dispatch_semaphore_signal(go_done);
+      });
+      uint64_t t1 = bp_now();
+      res_commit_for(inflight, LOCK_SITE);
+      double match_ms = ms_since(t1);
+      dispatch_semaphore_wait(bg_done, DISPATCH_TIME_FOREVER);
+      dispatch_semaphore_wait(go_done, DISPATCH_TIME_FOREVER);
+      g_res_commit_before = NULL; g_test_cb_in = nil; g_test_cb_go = nil;
+      CHECK("res_commit_for on resource in the in-flight batch waits for commit completion", match_ms >= 80.0 && committed(inflight));
+      res_remove(resident); res_remove(inflight); res_commit(); }
 
     mtl_pool_del(src); mtl_pool_del(dst);
     printf("t_res_async: %d checks, %d failed\n", checks, failed);

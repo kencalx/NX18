@@ -578,7 +578,7 @@ static void test_multislot_rh(void) {
 }
 
 // ============================================================================
-// 2. 4-frame adaptive alias_idle_tick math (mirrors dm/gfx/nvn/nvn_mtl.m)
+// 2. 6-frame adaptive alias_idle_tick math (mirrors dm/gfx/nvn/nvn_mtl.m)
 // ============================================================================
 enum { ALIAS_IDLE = 16, ALIAS_IDLE_MAX = 128 };
 
@@ -598,7 +598,7 @@ static void alias_idle_tick_sim(alias_idle_state *s, uint64_t f) {
     if (!ds) return;
     if (ds > 64) ds = 64;
     s->subs_ema8 = s->subs_ema8 ? (s->subs_ema8 * 7 + ds * 8 + 4) / 8 : ds * 8;
-    uint64_t want = (s->subs_ema8 + 1) / 2;
+    uint64_t want = (s->subs_ema8 * 3 + 2) / 4;
     if (want < ALIAS_IDLE) want = ALIAS_IDLE;
     if (want > ALIAS_IDLE_MAX) want = ALIAS_IDLE_MAX;
     s->idle_subs = want;
@@ -610,38 +610,38 @@ static void test_alias_idle_math(void) {
     CHECK(s.idle_subs == ALIAS_IDLE, "first tick initializes baseline only");
     s.fence = 18;
     alias_idle_tick_sim(&s, 101);
-    CHECK(s.idle_subs == 72, "18 subs/frame -> 4 frames = 72");
+    CHECK(s.idle_subs == 108, "18 subs/frame -> 6 frames = 108");
 
-    // 35 subs/frame -> 140 clamped to ALIAS_IDLE_MAX (128)
+    // 25 subs/frame -> 150 clamped to ALIAS_IDLE_MAX (128)
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
-    s.fence = 35;
+    s.fence = 25;
     alias_idle_tick_sim(&s, 2);
-    CHECK(s.idle_subs == ALIAS_IDLE_MAX, "35 subs/frame -> clamped to ALIAS_IDLE_MAX (128)");
+    CHECK(s.idle_subs == ALIAS_IDLE_MAX, "25 subs/frame -> clamped to ALIAS_IDLE_MAX (128)");
 
-    // 1 sub/frame -> 4 floored to ALIAS_IDLE (16)
+    // 1 sub/frame -> 6 floored to ALIAS_IDLE (16)
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
     s.fence = 1;
     alias_idle_tick_sim(&s, 2);
     CHECK(s.idle_subs == ALIAS_IDLE, "1 sub/frame -> floored to ALIAS_IDLE (16)");
 
-    // 5 subs/frame -> 20 (between floor and cap)
+    // 3 subs/frame -> 18 (between floor and cap)
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
-    s.fence = 5;
+    s.fence = 3;
     alias_idle_tick_sim(&s, 2);
-    CHECK(s.idle_subs == 20, "5 subs/frame -> 4 frames = 20");
+    CHECK(s.idle_subs == 18, "3 subs/frame -> 6 frames = 18");
 
     // Single loading-screen spike of 500 subs clamped to ds=64 before EMA update
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
     s.fence = 10;
     alias_idle_tick_sim(&s, 2);
-    CHECK(s.idle_subs == 40, "10 subs/frame -> 40");
+    CHECK(s.idle_subs == 60, "10 subs/frame -> 60");
     s.fence += 500;
     alias_idle_tick_sim(&s, 3);
-    CHECK(s.subs_ema8 == 134 && s.idle_subs == 67, "500-sub spike clamped to ds=64 in EMA -> 67");
+    CHECK(s.subs_ema8 == 134 && s.idle_subs == 101, "500-sub spike clamped to ds=64 in EMA -> 101");
 }
 
 // ============================================================================

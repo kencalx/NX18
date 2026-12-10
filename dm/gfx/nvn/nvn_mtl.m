@@ -1952,8 +1952,10 @@ static void res_pw_wait_say(uint64_t dt, uint64_t want, uint64_t lo, const char 
 // Applies and commits the changes below want under the lock, the file ranges below it wired already (by a prewire: given back after [g_res commit]). → 0 when a range below want
 // is not wired yet or is being wired (the caller prewires first), else 1
 static uint64_t g_res_inflight_to;   // highest seq popped from g_res_q and committing under g_res_drain_mu (guarded by g_res_mu)
+static const res_op *g_res_inflight_q;   // popped batch currently in [g_res commit], cleared under g_res_mu once [g_res commit] returns (guarded by g_res_mu)
+static size_t g_res_inflight_qn;
 static int res_commit_take(uint64_t want, const char *site) {
-    pthread_mutex_lock(&g_res_drain_mu);
+    lft_lock(&g_res_drain_mu);
     if (atomic_load_explicit(&g_res_done, memory_order_acquire) >= want) { pthread_mutex_unlock(&g_res_drain_mu); return 1; }
     res_commit_lock_at(site);
     res_mu_lock();
@@ -1972,7 +1974,7 @@ static int res_commit_take(uint64_t want, const char *site) {
     fwire_t *fw = fw_take(g_fwired, &g_nfwired, nfw);
     int oom = atomic_load(&g_gpu_lost) == GL_OOM;
     if (oom) [g_res_objects removeAllObjects];   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
-    if (n && want > g_res_inflight_to) g_res_inflight_to = want;
+    if (n && !oom) { if (want > g_res_inflight_to) g_res_inflight_to = want; g_res_inflight_q = q; g_res_inflight_qn = n; }
     res_mu_unlock();
     uint64_t dt = 0;
     if (n && !oom) {
@@ -1984,7 +1986,7 @@ static int res_commit_take(uint64_t want, const char *site) {
         res_kcommit_out(0, mk);
         dt = slow_now() - t0;
         int role = t_rca_role ? t_rca_role : on_sub_thread() ? 0 : -1;
-        res_mu_lock(); g_rs_commits++; g_rs_commit_ns += dt; if (role >= 0) { g_rca_n[role]++; g_rca_ns[role] += dt; } res_mu_unlock();
+        res_mu_lock(); g_res_inflight_q = NULL; g_res_inflight_qn = 0; g_rs_commits++; g_rs_commit_ns += dt; if (role >= 0) { g_rca_n[role]++; g_rca_ns[role] += dt; } res_mu_unlock();
         if (on_sub_thread()) lft_add(LFT_RESC, dt);
     }
     // Release g_res_commit_mu immediately after [g_res commit] so dm-encode [g_q4 commit:] does not wait on munlock/CFRelease; g_res_drain_mu still serializes committers and holds g_res_done until dealloc finishes
@@ -2031,7 +2033,7 @@ static uint64_t res_prewire(uint64_t want) {
 }
 // As before (DM_NVN_RES_PREWIRE=0): the whole queue, its file ranges wired under the lock. A prewire of the other phase (=ab) finishes first, and what it wired is given back here
 static void res_commit_all(const char *site) {
-    pthread_mutex_lock(&g_res_drain_mu);
+    lft_lock(&g_res_drain_mu);
     res_commit_lock_at(site);
     res_mu_lock();
     while (g_pw_busy) pthread_cond_wait(&g_pw_cv, &g_res_mu);
@@ -2040,10 +2042,11 @@ static void res_commit_all(const char *site) {
     fwire_t *fw = g_fwire; size_t nfw = g_nfwire; g_fwire = NULL; g_nfwire = g_cfwire = 0;   // the file pages wired for exactly these changes
     fwire_t *fwd = g_fwired; size_t nfwd = g_nfwired; g_fwired = NULL; g_nfwired = g_cfwired = 0;
     if (nfw) { g_pw_busy = 1; g_pw_lo = 0; }   // its wiring is the one under way (one at a time)
-    if (atomic_load(&g_gpu_lost) == GL_OOM) [g_res_objects removeAllObjects];   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
-    if (n && want > g_res_inflight_to) g_res_inflight_to = want;
+    int oom = atomic_load(&g_gpu_lost) == GL_OOM;
+    if (oom) [g_res_objects removeAllObjects];   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
+    if (n && !oom) { if (want > g_res_inflight_to) g_res_inflight_to = want; g_res_inflight_q = q; g_res_inflight_qn = n; }
     res_mu_unlock();
-    if (atomic_load(&g_gpu_lost) == GL_OOM) {
+    if (oom) {
         if (nfw) { res_mu_lock(); g_pw_busy = 0; pthread_cond_broadcast(&g_pw_cv); res_mu_unlock(); }
         atomic_store_explicit(&g_res_done, want, memory_order_release);
         res_commit_unlock(); pthread_mutex_unlock(&g_res_drain_mu); free(fw); if (fwd) file_unwire(fwd, nfwd); for (size_t i = 0; i < n; i++) CFRelease(q[i].o); free(q); return;
@@ -2063,7 +2066,7 @@ static void res_commit_all(const char *site) {
         res_kcommit_out(0, mk);
         dt = slow_now() - t0;
         int role = t_rca_role ? t_rca_role : on_sub_thread() ? 0 : -1;
-        res_mu_lock(); g_rs_commits++; g_rs_commit_ns += dt; if (role >= 0) { g_rca_n[role]++; g_rca_ns[role] += dt; } res_mu_unlock();
+        res_mu_lock(); g_res_inflight_q = NULL; g_res_inflight_qn = 0; g_rs_commits++; g_rs_commit_ns += dt; if (role >= 0) { g_rca_n[role]++; g_rca_ns[role] += dt; } res_mu_unlock();
         if (on_sub_thread()) lft_add(LFT_RESC, dt);
     } else if (nfw) { res_mu_lock(); g_pw_busy = 0; pthread_cond_broadcast(&g_pw_cv); res_mu_unlock(); }
     res_commit_unlock();
@@ -2122,7 +2125,13 @@ static void res_commit_for(id<MTLResource> r, const char *site) {
         const void *o = g_res_q[i].o;
         if (o == m0 || (m1 && o == m1) || (m2 && o == m2) || (m3 && o == m3) || (m4 && o == m4) || (m5 && o == m5)) { uint64_t s = g_res_q[i].seq + 1; if (s > want) want = s; }
     }
-    if (!want && g_res_inflight_to > atomic_load_explicit(&g_res_done, memory_order_acquire)) want = g_res_inflight_to;
+    if (!want && g_res_inflight_q) {
+        for (size_t i = 0; i < g_res_inflight_qn; i++) {
+            if (!g_res_inflight_q[i].add) continue;
+            const void *o = g_res_inflight_q[i].o;
+            if (o == m0 || (m1 && o == m1) || (m2 && o == m2) || (m3 && o == m3) || (m4 && o == m4) || (m5 && o == m5)) { want = g_res_inflight_to; break; }
+        }
+    }
     res_mu_unlock();
     if (want) res_commit_to(want, site);
 }
@@ -6343,8 +6352,9 @@ static void retire_resume(const void *o) {   // the last serial entry holding a 
 enum { ALIAS_IDLE = 16, ALIAS_IDLE_MAX = 128 };
 // Adaptive idle window: games that submit many command buffers per frame (e.g. Ocarina of Time Castle Town at ~18 submissions/frame)
 // exceed the fixed 16-submission floor in under a single frame, causing alias_take_over to evict active transient RTs every frame.
-// Scale to 4 frames of submissions clamped to [ALIAS_IDLE, ALIAS_IDLE_MAX], updated from mtl_set_frame; unit tests that never call mtl_set_frame keep ALIAS_IDLE.
-// Kept at 4 frames (not 6 or 16): 4 frames (~72 subs in Castle Town) protects active intra-frame/double-buffered transients while reclaiming ~150 MB of dead unheld RTs sooner for iOS headroom.
+// Scale to 6 frames of submissions clamped to [ALIAS_IDLE, ALIAS_IDLE_MAX], updated from mtl_set_frame; unit tests that never call mtl_set_frame keep ALIAS_IDLE.
+// Kept at 6 frames (not 4 or 16): a 16-frame window held ~380 MB of dead unheld RTs in Castle Town without reducing takeovers,
+// while 4 frames (~72 subs) caused 4.5x more Castle Town storage takeovers (+5,181 vs +1,139 / 300 frames) and lower memory headroom (JEH5-DTWJ).
 static _Atomic uint64_t g_alias_idle_subs = ALIAS_IDLE;
 static uint64_t g_alias_frame_prev, g_alias_frame_fence, g_alias_subs_ema8;
 static int g_alias_frame_init;
@@ -6360,7 +6370,7 @@ static void alias_idle_tick(uint64_t f) {
     if (!ds) return;
     if (ds > 64) ds = 64;   // clamp single loading-screen burst so EMA tracks steady-state frames
     g_alias_subs_ema8 = g_alias_subs_ema8 ? (g_alias_subs_ema8 * 7 + ds * 8 + 4) / 8 : ds * 8;
-    uint64_t want = (g_alias_subs_ema8 + 1) / 2;   // 4 frames of submissions at the observed rate
+    uint64_t want = (g_alias_subs_ema8 * 3 + 2) / 4;   // 6 frames of submissions at the observed rate
     if (want < ALIAS_IDLE) want = ALIAS_IDLE;
     if (want > ALIAS_IDLE_MAX) want = ALIAS_IDLE_MAX;
     atomic_store_explicit(&g_alias_idle_subs, want, memory_order_relaxed);
@@ -33561,7 +33571,7 @@ static uint64_t snap_take(id<MTLTexture> src, const int crop[4], id<MTLTexture> 
     // The texture this slot held before it was last replaced: every present that read it had been committed when the replacing copy was (the busy check then), and the queue
     // signals g_snap_ev only after all work committed before the signal, so those presents have run and it can leave the residency set
     if (g_snap[k].old) { [g_snap_res removeAllocation:g_snap[k].old]; [g_snap_res commit]; g_snap[k].old = nil; }
-    res_commit_for(src, LOCK_SITE);
+    if (!(rec_on() && g_rb_started)) res_commit_for(src, LOCK_SITE);   // with deferred encoding RO_COMMIT_REAL guards residency via rca_queue_guard(res_seq_now()) on dm-encode
     if (!g_snap_ev) {
         g_snap_ev = [g_dev newSharedEvent];
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = SNAP_MAX; NSError *e = nil;
