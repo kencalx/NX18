@@ -1382,7 +1382,16 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // the SDK maps pages that are already mapped and unmaps ranges larger than what it mapped (Engage unmaps 0x1000000 and then 0x103f000 at the same address), so counting requested sizes went negative
         { int64_t d = alias_pages(off, size, commit) * 4096, before = atomic_fetch_add(&g_alias_mapped, d), after = before + d;
           pthread_mutex_unlock(&g_map_lock);
-          if (before >> 28 != after >> 28) LOG("[mem] alias region mapped %.2f GB (application pool %.2f GB)", after / 1073741824.0, APP_POOL / 1073741824.0); }
+          if (before >> 28 != after >> 28) {
+              int emit = dm_diag_on();
+              if (!emit && after > 0) {
+                  static _Atomic size_t peak_slot;
+                  size_t slot = (size_t)(after >> 28), prev = atomic_load_explicit(&peak_slot, memory_order_relaxed);
+                  while (slot > prev && !atomic_compare_exchange_weak_explicit(&peak_slot, &prev, slot, memory_order_relaxed, memory_order_relaxed)) {}
+                  emit = slot > prev;
+              }
+              if (emit) LOG("[mem] alias region mapped %.2f GB (application pool %.2f GB)", after / 1073741824.0, APP_POOL / 1073741824.0);
+          } }
         regs[0] = 0; return 0;
     }
     case 0x15: {  // CreateTransferMemory(→w1 handle; x1 address, x2 size, w3 permission): the memory stays where it is in this one address space, and the only receivers are host services

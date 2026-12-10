@@ -100,6 +100,20 @@ class Ring(unittest.TestCase):
         off, _, _, why = ue_ring.find(bytes(img), TEXT, RO, DATA)
         self.assertIsNone(off); self.assertTrue(why.startswith('[RED] '), why)
 
+    def test_ue55_registration_x2_x3(self):   # Unreal Engine 5.5+ (Professor Layton): adrp+add x2 of name, adrp+add x3 of value
+        img = image(value=2, registered=False)
+        put(img, REG, ADRP(2, REG, NAME), ADDI(2, 2, NAME & 0xfff), ADRP(3, REG + 8, VAR), ADDI(3, 3, VAR & 0xfff))
+        direct(img)
+        off, _, _, why = ue_ring.find(bytes(img), TEXT, RO, DATA)
+        self.assertIsNone(off); self.assertFalse(why.startswith('[RED] '), why)
+        self.assertEqual(why, "Unreal's nvn.NumBufferedFrames is 2: no ring of 3")
+
+        img3 = image(value=3, registered=False)
+        put(img3, REG, ADRP(2, REG, NAME), ADDI(2, 2, NAME & 0xfff), ADRP(3, REG + 8, VAR), ADDI(3, 3, VAR & 0xfff))
+        load = direct(img3)
+        off, old, new, why = ue_ring.find(bytes(img3), TEXT, RO, DATA)
+        self.assertEqual((off, old, new), (load, ldr_w(8, 8, VAR), 0x52800088), why)
+
 
 if __name__ == '__main__':
     unittest.main()

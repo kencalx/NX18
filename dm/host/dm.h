@@ -34,6 +34,7 @@ static inline int dm_host_thread_join(pthread_t thread, void **result) {
 // runs on the stack of the game thread that calls it, which can have less left (memory.md, Log lines on small guest stacks). The definition here is a weak one that writes on the
 // caller's stack, for the programs that do not link hle_bigstack.c (unit tests, whose stacks are host stacks); the host's replaces it at link time
 __attribute__((format(printf, 1, 2))) void dm_log(const char *fmt, ...);
+void dm_log_env_ready(void);
 #ifndef DM_LOG_IMPL
 #include <stdarg.h>
 __attribute__((weak)) void dm_log(const char *fmt, ...) {
@@ -41,6 +42,7 @@ __attribute__((weak)) void dm_log(const char *fmt, ...) {
     flockfile(stderr); vfprintf(stderr, fmt, ap); fputc('\n', stderr); funlockfile(stderr);
     va_end(ap);
 }
+__attribute__((weak)) void dm_log_env_ready(void) {}
 #endif
 #define LOG(...) dm_log("[dm] " __VA_ARGS__)
 #ifdef DM_PGO_GEN   // the PGO training build (pgo.c): a run that ends in a FATAL keeps its counts too
@@ -247,6 +249,31 @@ uint64_t dm_focus_in_since(void);   // hle_oe.c: when the front end last entered
 // Diagnostic switches: read once from environment variables when main starts (getenv takes the libc global environment lock, and on a hot path it would make all guest threads queue up)
 extern uint64_t g_t0_ns;   // Host start time (now_ns), used for relative times in the log
 extern struct dm_flags { int thr, svc, fs, dbg, imports, bootprof; } g_flag;
+// Lean native runtime mode (Wave 26): unless DM_DIAG is enabled (any value other than unset, empty, "0", or "off"), default high-volume diagnostic telemetry switches to "0" without overwriting explicit overrides.
+static inline int dm_diag_enabled_str(const char *e) {
+    return e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+}
+static inline int dm_diag_on(void) {
+    static int v = -1;
+    int x = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (x < 0) {
+        x = dm_diag_enabled_str(getenv("DM_DIAG"));
+        __atomic_store_n(&v, x, __ATOMIC_RELAXED);
+    }
+    return x;
+}
+static inline void dm_apply_lean_defaults(void) {
+    if (dm_diag_enabled_str(getenv("DM_DIAG"))) return;
+#if !defined(_WIN32)
+    static const char *const keys[] = {
+        "DM_NVN_SUBMIT_PROBES",
+        "DM_POWER_DETAIL",
+        "DM_LONGFRAME",
+        "DM_AUDIO_STATS",
+    };
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) setenv(keys[i], "0", 0);
+#endif
+}
 void *objmap_get(const void *guest); void objmap_put(const void *guest, void *host); void *objmap_del(const void *guest);
 void hle_signal_system_event(void *g);   // hle_thread.c: signal a service-layer SystemEvent (any thread)
 void hle_bind_system_event(void *g, int autoclear);   // On a guest thread, bind a guest SystemEvent to a kernel event

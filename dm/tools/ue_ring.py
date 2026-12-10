@@ -8,7 +8,7 @@ So only this one reader changes. A buffer has room for 4: its slots run from +0x
 
 The chain, each link unique or nothing changes:
 - the variable's name (UTF-16) in ro: Unreal Engine 4.18 has its names in UTF-32 and another RHI, so a main without it has no such ring;
-- its registration, adrp + add x1 of the name, then adrp + add x2 of the int it refers to, whose value is 3 (Unreal Engine 5 has 2, and no such reader);
+- its registration, adrp + add x1 of the name, then adrp + add x2 of the int it refers to (or Unreal Engine 5.5+'s x2 / x3 with an explicit flags argument), whose value is 3 (Unreal Engine 5 has 2, and no such reader);
 - the lock's rotation: ldr wC, [xB, #0x5c]; cmp wC, #2; b.lo; ldr wI, [xB, #0x60]; add; udiv; msub; str wI, [xB, #0x60]; add xS, xB, wI, uxtw #3; ldr xT, [xS, #8], so +0x5c bounds the slots at +8;
 - the constructor's load of the count on the BUF_Dynamic path: tbz wU, #1; adrp xN; then ldr wM, [xN, #lo], or through the GOT ldr xN, [xN, #got]; ldr wM, [xN] (OCTOPATH TRAVELER II); then
   str wM, [xK, #0x5c], or str wM, [xK] with xK made +0x5c by str xzr, [xK, #0x5c]! (Pikmin 4);
@@ -29,20 +29,23 @@ def adrp_page(w, pc):
     return (pc & ~0xFFF) + (imm << 12)
 
 def registered(img, text_end, name):
-    """The address of the int registered under the name at offset `name` of the image, or None: adrp + add x1 of the name, then adrp + add x2 within 8 instructions"""
+    """The address of the int registered under the name at offset `name` of the image, or None: adrp + add x1/x2 (or UE 5.5+'s x2/x3) within 8 instructions"""
     text_end = max(0, min(text_end, len(img))) & ~3
-    add = struct.pack('<I', 0x91000021 | (name & 0xFFF) << 10)
-    found, a = set(), -1
-    while (a := img.find(add, a + 1, text_end)) >= 0:
-        if a % 4 or a < 4: continue
-        w0 = struct.unpack_from('<I', img, a - 4)[0]
-        if w0 & 31 != 1 or adrp_page(w0, a - 4) != name & ~0xFFF: continue
-        for k in range(a + 4, min(a + 36, text_end - 4), 4):
-            w, x = struct.unpack_from('<2I', img, k)
-            page = adrp_page(w, k)
-            if page is not None and w & 31 == 2 and x & 0xFFC003FF == 0x91000042:
-                found.add(page + ((x >> 10) & 0xFFF))
-                break
+    found = set()
+    for rn, rv in ((1, 2), (2, 3)):
+        add = struct.pack('<I', 0x91000000 | (name & 0xFFF) << 10 | rn << 5 | rn)
+        add_v = 0x91000000 | rv << 5 | rv
+        a = -1
+        while (a := img.find(add, a + 1, text_end)) >= 0:
+            if a % 4 or a < 4: continue
+            w0 = struct.unpack_from('<I', img, a - 4)[0]
+            if w0 & 31 != rn or adrp_page(w0, a - 4) != name & ~0xFFF: continue
+            for k in range(a + 4, min(a + 36, text_end - 4), 4):
+                w, x = struct.unpack_from('<2I', img, k)
+                page = adrp_page(w, k)
+                if page is not None and w & 31 == rv and x & 0xFFC003FF == add_v:
+                    found.add(page + ((x >> 10) & 0xFFF))
+                    break
     return found.pop() if len(found) == 1 else None
 
 def rotations(img, text_end):

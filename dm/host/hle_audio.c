@@ -624,7 +624,18 @@ static int stats_take(aout *a, audio_report *r) {
     atomic_store_explicit(&a->st_pending, 0, memory_order_release);
     return 1;
 }
+static int audio_stats_on(void) {
+    static int v = -1;
+    int x = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (x < 0) {
+        const char *e = getenv("DM_AUDIO_STATS");
+        x = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+        __atomic_store_n(&v, x, __ATOMIC_RELAXED);
+    }
+    return x;
+}
 static void stats_log(const audio_report *r) {
+    if (!audio_stats_on() && !dm_diag_on() && !r->stats.underruns) return;
     const audio_stats *s = &r->stats;
     LOG("audio #%d device callbacks %llu: %u–%u frames each, %.1f blocks queued on average at callback; in these %llu, %llu underruns, %.1f ms zero-padded; "
         "watchdog passes so far (all outputs) %llu on the 50 ms tick, %llu on the healthy one (%llu of them found the last callback over 50 ms old)", r->id,

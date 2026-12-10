@@ -1336,6 +1336,7 @@ public func dmMacPresetEnv() {
         guard model.hasPresets, getenv("DM_PRESET") == nil || switches else { return }   // neither needs the device facts: no preset rows, or an env file's or the launch's value stays
         model.takeList(file)   // the drawn presets and the stored base preset
         model.follow(macDeviceFacts, on: [])   // the rules that decide which preset the values are (a greyed option), on this Mac
+        model.exportForcedFrameRate()
         model.exportPreset()
     }
 }

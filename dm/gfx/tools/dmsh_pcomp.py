@@ -26,6 +26,16 @@ BLEND_SLOT = 28
 ENTRY = 'dm_pc'
 _PARAMS = re.compile(r'(.+?) (\w+) \[\[(\w+)(?:\((\d+)\))?\]\]')
 _BUILTIN_V = {'vertex_id': 'dm_vid', 'instance_id': 'dm_iid', 'base_instance': 'dm_bi', 'base_vertex': 'dm_bv'}
+_DERIV_RE = re.compile(r'(?<![.\w])(dfdx|dfdy|fwidth)\s*\(')
+_VARYING_INFO = {
+    'float': ('float', 1, '0.0'), 'float2': ('float', 2, '0.0'), 'float3': ('float', 3, '0.0'), 'float4': ('float', 4, '0.0'),
+    'int': ('int', 1, '0'), 'int2': ('int', 2, '0'), 'int3': ('int', 3, '0'), 'int4': ('int', 4, '0'),
+    'uint': ('uint', 1, '0u'), 'uint2': ('uint', 2, '0u'), 'uint3': ('uint', 3, '0u'), 'uint4': ('uint', 4, '0u'),
+}
+_VEC_NAME = {('float', 1): 'float', ('float', 2): 'float2', ('float', 3): 'float3', ('float', 4): 'float4',
+             ('int', 1): 'int', ('int', 2): 'int2', ('int', 3): 'int3', ('int', 4): 'int4',
+             ('uint', 1): 'uint', ('uint', 2): 'uint2', ('uint', 3): 'uint3', ('uint', 4): 'uint4'}
+_SWIZ = {1: '.x', 2: '.xy', 3: '.xyz'}
 
 # Gradient sampling for the lanes of a 2x2 quad (see the module comment); one overload per coordinate kind the translator emits
 BLEND = r'''
@@ -61,6 +71,9 @@ static inline void dm_put(texture2d<float, access::write> t, texture2d<float, ac
 HELPERS = r'''
 template<typename C> static inline __attribute__((always_inline)) C dm_ddx(C c) { return quad_shuffle_xor(c, 1u) - c; }
 template<typename C> static inline __attribute__((always_inline)) C dm_ddy(C c) { return quad_shuffle_xor(c, 2u) - c; }
+template<typename C> static inline __attribute__((always_inline)) C dm_dfdx(C v, uint qi) { return quad_shuffle(v, ushort((qi & 2u) | 1u)) - quad_shuffle(v, ushort(qi & 2u)); }
+template<typename C> static inline __attribute__((always_inline)) C dm_dfdy(C v, uint qi) { return quad_shuffle(v, ushort((qi & 1u) | 2u)) - quad_shuffle(v, ushort(qi & 1u)); }
+template<typename C> static inline __attribute__((always_inline)) C dm_fwidth(C v, uint qi) { return abs(dm_dfdx(v, qi)) + abs(dm_dfdy(v, qi)); }
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d<T> t, sampler s, float2 c) { return t.sample(s, c, gradient2d(dm_ddx(c), dm_ddy(c))); }
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d<T> t, sampler s, float2 c, int2 o) { return t.sample(s, c, gradient2d(dm_ddx(c), dm_ddy(c)), o); }
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d<T> t, sampler s, float2 c, bias b) { float k = exp2(float(b.value)); return t.sample(s, c, gradient2d(dm_ddx(c) * k, dm_ddy(c) * k)); }
@@ -93,6 +106,32 @@ template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_q
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture2d_array<T> t, sampler s, float2 c, uint a, gradient2d g, int2 o) { return t.sample(s, c, a, g, o); }
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texturecube<T> t, sampler s, float3 c, gradientcube g) { return t.sample(s, c, g); }
 template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texturecube_array<T> t, sampler s, float3 c, uint a, gradientcube g) { return t.sample(s, c, a, g); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture1d<T> t, sampler s, float c) { return t.sample(s, c); }
+template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_qs(texture1d_array<T> t, sampler s, float c, uint a) { return t.sample(s, c, a); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c) { return t.sample(s, c, gradient2d(dm_ddx(c), dm_ddy(c))); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c, int2 o) { return t.sample(s, c, gradient2d(dm_ddx(c), dm_ddy(c)), o); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c, bias b) { float k = exp2(float(b.value)); return t.sample(s, c, gradient2d(dm_ddx(c) * k, dm_ddy(c) * k)); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c, bias b, int2 o) { float k = exp2(float(b.value)); return t.sample(s, c, gradient2d(dm_ddx(c) * k, dm_ddy(c) * k), o); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c, level l) { return t.sample(s, c, l); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c, level l, int2 o) { return t.sample(s, c, l, o); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c, gradient2d g) { return t.sample(s, c, g); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d<float> t, sampler s, float2 c, gradient2d g, int2 o) { return t.sample(s, c, g, o); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a) { return t.sample(s, c, a, gradient2d(dm_ddx(c), dm_ddy(c))); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a, int2 o) { return t.sample(s, c, a, gradient2d(dm_ddx(c), dm_ddy(c)), o); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a, bias b) { float k = exp2(float(b.value)); return t.sample(s, c, a, gradient2d(dm_ddx(c) * k, dm_ddy(c) * k)); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a, bias b, int2 o) { float k = exp2(float(b.value)); return t.sample(s, c, a, gradient2d(dm_ddx(c) * k, dm_ddy(c) * k), o); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a, level l) { return t.sample(s, c, a, l); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a, level l, int2 o) { return t.sample(s, c, a, l, o); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a, gradient2d g) { return t.sample(s, c, a, g); }
+static inline __attribute__((always_inline)) float dm_qs(depth2d_array<float> t, sampler s, float2 c, uint a, gradient2d g, int2 o) { return t.sample(s, c, a, g, o); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube<float> t, sampler s, float3 c) { return t.sample(s, c, gradientcube(dm_ddx(c), dm_ddy(c))); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube<float> t, sampler s, float3 c, bias b) { float k = exp2(float(b.value)); return t.sample(s, c, gradientcube(dm_ddx(c) * k, dm_ddy(c) * k)); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube<float> t, sampler s, float3 c, level l) { return t.sample(s, c, l); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube<float> t, sampler s, float3 c, gradientcube g) { return t.sample(s, c, g); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> t, sampler s, float3 c, uint a) { return t.sample(s, c, a, gradientcube(dm_ddx(c), dm_ddy(c))); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> t, sampler s, float3 c, uint a, bias b) { float k = exp2(float(b.value)); return t.sample(s, c, a, gradientcube(dm_ddx(c) * k, dm_ddy(c) * k)); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> t, sampler s, float3 c, uint a, level l) { return t.sample(s, c, a, l); }
+static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> t, sampler s, float3 c, uint a, gradientcube g) { return t.sample(s, c, a, g); }
 '''
 
 
@@ -140,6 +179,32 @@ def _scmp_has_level(arg_list):
 def _has_implicit_scmp(src):
     if '.sample_compare' not in src: return False
     return any(not _scmp_has_level(args) for _, _, args in _iter_scmp_calls(src))
+
+
+def _rewrite_derivs(s):
+    """Rewrite dfdx(e) / dfdy(e) / fwidth(e) -> dm_dfdx(e, dm_qi) / dm_dfdy(e, dm_qi) / dm_fwidth(e, dm_qi), including nested calls."""
+    out, pos = [], 0
+    for m in _DERIV_RE.finditer(s):
+        if m.start() < pos: continue
+        end = _close(s, m.end(), '(', ')')
+        inner = _rewrite_derivs(s[m.end():end - 1])
+        out.append(s[pos:m.start()]); out.append(f'dm_{m.group(1)}({inner}, dm_qi)'); pos = end
+    out.append(s[pos:])
+    return ''.join(out)
+
+
+def _adapt_varying(expr, vt, ft, wrap=False):
+    """Adapt a vertex varying expression of type vt to fragment input type ft (same-width, slice, zero-pad, or bitcast)."""
+    ve, vw, _ = _VARYING_INFO[vt]
+    fe, fw, fzero = _VARYING_INFO[ft]
+    if vw > fw:
+        cur = f'({expr}){_SWIZ[fw]}' if wrap else f'{expr}{_SWIZ[fw]}'
+        return f'as_type<{ft}>({cur})' if ve != fe else cur
+    if vw == fw:
+        return f'as_type<{ft}>({expr})' if ve != fe else expr
+    cur = f'as_type<{_VEC_NAME[(fe, vw)]}>({expr})' if ve != fe else expr
+    pad = ', '.join([fzero] * (fw - vw))
+    return f'{ft}({cur}, {pad})'
 
 
 def gradient_samples(src, allow_discard=False, allow_scmp_lvl0=False):
@@ -201,7 +266,7 @@ def _drop_fragment_entries(src):
 
 
 def _strip_head(src):
-    return '\n'.join(l for l in src.split('\n') if not re.match(r'\s*#include\b|\s*using namespace metal;', l))
+    return '\n'.join(l for l in src.split('\n') if not re.match(r'\s*#include\b|\s*using namespace metal;|#pragma clang fp\b', l))
 
 
 def _fconsts(src):
@@ -226,8 +291,8 @@ def compose(vs_src, fs_src):
         for x in at:
             u = re.fullmatch(r'user\(locn(\d+)\)', x)
             if u:
-                if t != 'float4' or a: raise ValueError('pc: a vertex output not a float4: ' + n)
-                vloc[int(u[1])] = n
+                if t not in _VARYING_INFO or a: raise ValueError('pc: a vertex output not supported: ' + n)
+                vloc[int(u[1])] = (n, t)
     m = re.search(r'\nvertex main0_out main0\(([^\n]*)\)\n\{\n', pulled)
     if not m: raise ValueError('pc: no vertex main0')
     vargs, vparams, vres = [], [], []
@@ -238,7 +303,8 @@ def compose(vs_src, fs_src):
         if a[3] in _BUILTIN_V: vargs.append(_BUILTIN_V[a[3]])
         elif a[3] == 'buffer' and int(a[4]) not in (DRAW_SLOT, FS_SLOT, BLEND_SLOT): vargs.append(a[2]); vres.append(re.sub(r'\b(spvDescriptorSetBuffer0|dm_vlayout)\b', r'dm_v::\1', p))
         else: raise ValueError('pc: vertex parameter ' + p)
-    pulled = pulled[:m.start()] + '\nstatic inline main0_out dm_vs(' + ', '.join(vparams) + ')\n{\n' + pulled[m.end():]
+    no_contract = '    #pragma clang fp contract(off)\n' if '#pragma clang fp contract(off)' in vs_src else ''
+    pulled = pulled[:m.start()] + '\nstatic inline main0_out dm_vs(' + ', '.join(vparams) + ')\n{\n' + no_contract + pulled[m.end():]
     pulled = re.sub(r'\nvertex main0_out main0(?:_z)?_wl\([^\n]*\)\n\{\n.*?\n\}\n', '\n', pulled, flags=re.S)   # the wide-line entries (dmsh_pull.py <entry>_wl, upstream 7eaf79116): a kernel draws no lines
     pulled = re.sub(r'\nvertex main0_out main0_z\([^\n]*\)\n\{\n.*?\n\}\n', '\n', pulled, flags=re.S)
     if re.search(r'(?m)^vertex ', pulled): raise ValueError('pc: a vertex entry left over')
@@ -272,6 +338,19 @@ def compose(vs_src, fs_src):
         sep = ', ' if bparams else ''
         inner = re.sub(r'\bdiscard_fragment\s*\(\s*\)\s*;', 'dm_killed = true;', fsb[body_open:body_end])
         fsb = fsb[:sig_end] + f'{sep}thread bool& dm_killed' + fsb[sig_end:body_open] + inner + fsb[body_end:]
+    has_deriv = bool(_DERIV_RE.search(fsb))
+    if has_deriv:
+        # Exact signed 2x2 quad derivatives: only permit dfdx/dfdy/fwidth inside dm_body_main0 and pass dm_i as dm_qi.
+        bm = dmsh_side.body(fsb)
+        if not bm: raise ValueError('pc: no body')
+        body_open = fsb.index('{', bm[1])
+        body_end = _close(fsb, body_open + 1, '{', '}')
+        if _DERIV_RE.search(fsb[:body_open]) or _DERIV_RE.search(fsb[body_end:]):
+            raise ValueError('pc: dfdx/dfdy/fwidth outside dm_body_main0')
+        sig_end = bm[1] - 1
+        sep = ', ' if (bparams or has_discard) else ''
+        inner = _rewrite_derivs(fsb[body_open:body_end])
+        fsb = fsb[:sig_end] + f'{sep}uint dm_qi' + fsb[sig_end:body_open] + inner + fsb[body_end:]
     scmp_lvl0 = _has_implicit_scmp(fsb)
     fsb = gradient_samples(fsb, allow_discard=has_discard, allow_scmp_lvl0=True)
     bargs = []
@@ -287,6 +366,7 @@ def compose(vs_src, fs_src):
         elif name == 'gl_FrontFacing': bargs.append('dm_front')
         else: raise ValueError('pc: body parameter ' + p)
     if has_discard: bargs.append('dm_killed')
+    if has_deriv: bargs.append('dm_i')
 
     # Function constants: one declaration per index across both sides (the host sets each once)
     fc_v, fc_f = _fconsts(pulled), _fconsts(fsb)
@@ -303,15 +383,21 @@ def compose(vs_src, fs_src):
     interp = []
     for t, n, a, at in fins or []:
         u = [re.fullmatch(r'user\(locn(\d+)\)', x) for x in at]; u = [x for x in u if x]
-        if t not in ('float4', 'float3', 'float2', 'float') or a or len(u) != 1: raise ValueError('pc: an input not understood: ' + n)
-        loc = int(u[0][1]); src = f'dm_o{{}}.{vloc[loc]}' if loc in vloc else None
-        comps = {'float4': '', 'float3': '.xyz', 'float2': '.xy', 'float': '.x'}[t]
-        if src is None: interp.append(f'    dm_in.{n} = {t}(0.0);'); continue
+        if t not in _VARYING_INFO or a or len(u) != 1: raise ValueError('pc: an input not understood: ' + n)
+        fe, _, fzero = _VARYING_INFO[t]
         kind = 'flat' if 'flat' in at else 'lin' if any('no_perspective' in x for x in at) else 'persp'
-        if kind == 'flat': interp.append(f'    dm_in.{n} = dm_o0.{vloc[loc]}{comps};')
+        if fe != 'float' and kind != 'flat': raise ValueError('pc: non-flat integer input: ' + n)
+        loc = int(u[0][1])
+        if loc not in vloc: interp.append(f'    dm_in.{n} = {t}({fzero});'); continue
+        vn, vt = vloc[loc]
+        if kind == 'flat': interp.append(f'    dm_in.{n} = {_adapt_varying(f"dm_o0.{vn}", vt, t)};')
         else:
             w = 'dm_bp' if kind == 'persp' else 'dm_bl'
-            interp.append(f'    dm_in.{n} = ({w}.x * dm_o0.{vloc[loc]} + {w}.y * dm_o1.{vloc[loc]} + {w}.z * dm_o2.{vloc[loc]}){comps};')
+            ve, vw, _ = _VARYING_INFO[vt]
+            vflt = _VEC_NAME[('float', vw)]
+            def _vval(k): return f'as_type<{vflt}>(dm_o{k}.{vn})' if ve != 'float' else f'dm_o{k}.{vn}'
+            mix = f'{w}.x * {_vval(0)} + {w}.y * {_vval(1)} + {w}.z * {_vval(2)}'
+            interp.append(f'    dm_in.{n} = {_adapt_varying(mix, vflt, t, wrap=True)};')
     fin_decl = '\n'.join(f'    {t} {n};' for t, n, a, at in fins or [])
     if fins is not None: fsb = re.sub(r'\nstruct main0_in\n\{\n.*?\n\};', '\nstruct main0_in\n{\n' + fin_decl + '\n};', fsb, count=1, flags=re.S)
 
@@ -390,6 +476,7 @@ def compose(vs_src, fs_src):
 }}''']
     meta = {'colors': ncol, 'entry': ENTRY, 'fconsts': sorted(i for i, _ in hoist.values())}
     if scmp_lvl0: meta['scmp_lvl0'] = True
+    if has_deriv: meta['deriv'] = True
     return '\n'.join(out) + '\n', meta
 
 

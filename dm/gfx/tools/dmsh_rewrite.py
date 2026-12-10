@@ -3,7 +3,7 @@
 # arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), NoContraction helpers inline (nocontraction_inline), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), first stores and shared-memory stores (first_store, shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), unfused C-statement arithmetic on invariant-position shaders (position_no_contract) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -12,6 +12,22 @@ import dmsh_abi as abi, dmsh_side
 # and its saturation gives 0, as Metal's precise:: functions (IEEE fmin / fmax) do on every GPU. The M4 Pro's fast ones happen to agree, an A20 Pro's do not: Super Mario Galaxy 2's
 # GX lighting takes max(0, NaN) from light directions left at zero, and the half of Mario its fill light faces came out white on the iPhone (GitHub issue 72; vk_shaders.py PRECISE)
 def precise(msl): return re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl) if 'fast::' in msl else msl
+
+POS_NO_CONTRACT = '#pragma clang fp contract(off)\n'
+def position_no_contract(msl):
+    """Forbid Clang C-statement FMA contraction in shaders with [[position, invariant]].
+    Apple's -fpreserve-invariance strips reassoc and contract on the [[invariant]] slice in LLVM IR,
+    but Clang's front end (-ffp-contract=on by default) fuses `a * b + c` into @llvm.fmuladd.f32 within
+    a single C statement before that pass runs. SPIRV-Cross inlines single-use temporaries and splits
+    multi-use ones differently between a depth/velocity pre-pass and an EQUAL-depth BasePass (Professor
+    Layton and the New World of Steam: f93a08582f430a9b vs 66e50c63246b77f8, dc399401da4d7482 vs
+    7cf3a3723637483f), causing 1-ULP gl_Position.z mismatches that leave black specks on faces and 32x32
+    TBDR tile holes on roofs. Real Maxwell/Ampere FFMA instructions are explicit fma() calls and stay
+    fused; fragment and compute shaders lack [[position, invariant]] and are untouched."""
+    if '[[position, invariant]]' not in msl or POS_NO_CONTRACT in msl: return msl
+    head = re.search(r'^using namespace metal;\n', msl, re.M)
+    if not head: raise ValueError('position_no_contract: no "using namespace metal;" in invariant-position shader')
+    return msl[:head.end()] + POS_NO_CONTRACT + msl[head.end():]
 
 BIT0_AND = re.compile(r'^[ \t]*(u?int) (_\d+) = ([^;\n]+) & 1u?;$', re.M)
 BIT0_LOOSER = re.compile(r'\|\||&&|[|^?,]')   # an operator binding looser than &: `a | b & 1` is a | (b & 1), not bit 0

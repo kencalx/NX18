@@ -1738,6 +1738,14 @@ check_t_ixc_mesh: t_ixc_mesh
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ixc_mesh
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ixc_mesh
 
+# Wave 25 Track 1 NVN replay fast paths (pass_fmt_of, stage-1 fb bitmasks, cbsize szgen, g_ubo_res, ubd_pf_hit, vbuf masks, has_dispatch)
+t_w25_replay_fast: t_w25_replay_fast.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w25_replay_fast.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w25_replay_fast
+check_t_w25_replay_fast: t_w25_replay_fast
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_w25_replay_fast
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_w25_replay_fast
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

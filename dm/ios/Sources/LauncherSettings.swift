@@ -273,6 +273,7 @@ struct SettingsFile: Decodable {
     // The reason the row shows, and whether it is greyed (an inactive rule wins over a hint): the row's own inactive rule, else that of the option chosen now (the player can
     // still pick another), else a hint. The note under the row becomes the reason when the row does nothing, and adds it to the note when the row works only sometimes
     func reason(_ s: Setting) -> (why: String, inactive: Bool)? {
+        if s.shows != nil, let why = inactiveWhy(s) { return (why, true) }
         if locked(s) { return (lockedWhy, true) }
         if let why = inactiveWhy(s) ?? optionInactive(s, values[s.env] ?? s.def) { return (why, true) }
         return hintWhy(s).map { ($0, false) }
@@ -363,6 +364,14 @@ struct SettingsFile: Decodable {
         for s in settings where !fixed.contains(s.env) { store(s, values[s.env] ?? s.def) }
     }
 
+    // The value exported to the host for row s: when a shows rule forces a frame-rate row (Frame generation locking DM_FPS_TARGET / DM_PRESENT_INTERVAL), export the shown value
+    // while keeping the player's underlying choice in values / UserDefaults so turning Frame generation off restores it
+    func exportValue(_ s: Setting) -> String {
+        let v = values[s.env] ?? s.def
+        guard s.env == "DM_FPS_TARGET" || s.env == "DM_PRESENT_INTERVAL" else { return v }
+        return shown(s)
+    }
+
     // Before the game starts: every setting not set by an env file goes into the environment (DM_LANG replaces the packed language main.m set as a default). Only a choice that
     // differs from the game's default is stored: a setting the player left at its default follows the defaults of a later build (the settings it was tested with), and a
     // Controller row left at the controls for all my games follows them (base)
@@ -372,10 +381,24 @@ struct SettingsFile: Decodable {
             let v = values[s.env] ?? s.def
             if fixed.contains(s.env) { fputs("launcher: \(s.env) kept at \(v) (\(fromLaunch.contains(s.env) ? "launch environment" : "env file"))\n", stderr); continue }
             store(s, v)
-            setenv(s.env, v, 1); fputs("launcher: \(s.env)=\(v)\(s.isDefault(v) ? "" : " (changed)")\n", stderr)
+            let out = exportValue(s)
+            setenv(s.env, out, 1); fputs("launcher: \(s.env)=\(out)\(out != v ? " (forced by frame generation)" : s.isDefault(v) ? "" : " (changed)")\n", stderr)
         }
         exportAlso()
         exportPreset()
+    }
+    // For Mac starts without the settings window (dm/mac/Launcher.swift dm_mac_preset_env): export DM_FRAMEGEN_MODE and any frame-rate row forced by DM_FRAMEGEN=1
+    func exportForcedFrameRate() {
+        guard Self.framegenOn else { return }
+        if let m = byEnv["DM_FRAMEGEN_MODE"], !fixed.contains(m.env) {
+            let v = !customOn ? (m.target(basePreset).map { presetValue(m, $0) } ?? (values[m.env] ?? m.def)) : (values[m.env] ?? m.def)
+            values[m.env] = v
+            setenv(m.env, v, 1); fputs("launcher: \(m.env)=\(v) (frame generation)\n", stderr)
+        }
+        for s in settings where !fixed.contains(s.env) && (s.env == "DM_FPS_TARGET" || s.env == "DM_PRESENT_INTERVAL") {
+            let v = values[s.env] ?? s.def, out = exportValue(s)
+            if out != v { setenv(s.env, out, 1); fputs("launcher: \(s.env)=\(out) (forced by frame generation)\n", stderr) }
+        }
     }
     // The switches a toggle that is on also gives the host (settings.tsv also: Frame generation's DM_FRAMEGEN_MOTION=zero where the game's upscaler is an NDSR network, which gives no
     // motion), each unless an env file or the launch set it. Only for the player's own choice: a row an env file or the launch fixed gives none, so an env.txt test runs as written
@@ -648,9 +671,13 @@ struct SettingsFile: Decodable {
         startPreset()
         for s in settings where !fixed.contains(s.env) {
             let v = values[s.env] ?? s.def
+            let out = exportValue(s)
             let saved = !s.isDefault(v)   // a saved choice, or the controls for all my games where they differ from the tested default
-            let why = controlsDefault[s.env].map { s.same($0, v) } == true && defaults.object(forKey: "launcher." + s.env) == nil ? " (all my games)" : " (saved choice)"
-            if saved || s.env == "DM_OPMODE" { setenv(s.env, v, 1); fputs("launcher: \(s.env)=\(v)\(saved ? why : "")\n", stderr) }
+            let forced = out != v
+            let why = forced ? " (forced by frame generation)" : controlsDefault[s.env].map { s.same($0, v) } == true && defaults.object(forKey: "launcher." + s.env) == nil ? " (all my games)" : " (saved choice)"
+            if saved || forced || s.env == "DM_OPMODE" || (s.env == "DM_FRAMEGEN_MODE" && (values["DM_FRAMEGEN"] ?? "0") == "1") {
+                setenv(s.env, out, 1); fputs("launcher: \(s.env)=\(out)\(saved || forced ? why : "")\n", stderr)
+            }
         }
         exportAlso()     // a saved toggle's own switches, as Play gives them
         exportPreset()   // the saved choices' preset, as Play sets it

@@ -100,7 +100,7 @@ int main(void) { @autoreleasepool {
         void *d0 = dss_get_ptr(1, 0), *d1 = dss_get_ptr(1, 0);
         CHECK("dss_get_ptr returns stable non-null borrowed pointer", d0 != NULL && d0 == d1);
 
-        CHECK("pso_fast[4] fits in 128B Apple Silicon cache line", sizeof(pso_fast_ent) == 32 && sizeof(pr->pso_fast) == 128);
+        CHECK("pso_fast[8] fits in two 128B Apple Silicon cache lines", sizeof(pso_fast_ent) == 32 && sizeof(pr->pso_fast) == 256);
         uint64_t hf0 = pso_fixed_hash(), hv0 = pso_vert_hash();
         p_bind_program bp = {.stages = 1, .prog = NULL};
         state_op(OP_BIND_PROGRAM, &bp);

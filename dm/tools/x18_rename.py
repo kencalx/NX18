@@ -66,7 +66,18 @@ def used(ins):
     return s
 
 
+_PURE_DEST_BITFIELD = frozenset({
+    'lsr', 'asr', 'lsl', 'ubfx', 'sbfx', 'ubfiz', 'sbfiz',
+    'uxtb', 'uxth', 'sxtb', 'sxth', 'sxtw', 'ubfm', 'sbfm',
+})
+
+
 def reads(ins):
+    if ins.mnemonic in _PURE_DEST_BITFIELD:
+        src = ins.op_str.split(',', 1)[1] if ',' in ins.op_str else ''
+        s = {int(n) for n in re.findall(r'\b[xw](\d+)\b', src) if int(n) < 31}
+        s |= {ALIAS[n] for n in re.findall(r'\b(fp|lr)\b', src)}
+        return s
     r, _ = ins.regs_access()
     return {g for g in (gpr(ins.reg_name(x)) for x in r) if g is not None}
 
@@ -458,17 +469,28 @@ def merge_stack_regs(a, b):
     return {r: (a[r] if r in a and r in b and a[r] == b[r] else None) for r in set(a) | set(b)}
 
 
-NOTHROW_IMPORTS = frozenset('memcpy memmove memset memcmp bcmp memchr strlen strnlen strcmp strncmp strcpy strncpy strchr strrchr strstr '
-                            'sqrtf sqrt sinf cosf tanf asinf acosf atanf atan2f expf exp2f logf log2f log10f powf floorf ceilf roundf truncf fmodf '
-                            'sin cos tan asin acos atan atan2 exp exp2 log log2 log10 pow floor ceil round trunc fmod'.split())
+NOTHROW_IMPORTS = frozenset(
+    'memcpy memmove memset memcmp bcmp memchr memrchr bzero strlen strnlen strcmp strncmp strcpy strncpy stpcpy stpncpy '
+    'strlcpy strlcat strcat strncat strchr strrchr strstr strspn strcspn strpbrk '
+    'strtol strtoul strtoll strtoull strtof strtod atoi atol atoll atof snprintf vsnprintf sprintf vsprintf sscanf '
+    'malloc calloc realloc free aligned_alloc posix_memalign '
+    'sqrtf sqrt sinf cosf tanf sincosf sincos asinf acosf atanf atan2f expf exp2f expm1f logf log2f log10f log1pf powf '
+    'floorf ceilf roundf truncf fmodf hypotf cbrtf ldexpf frexpf modff sinhf coshf tanhf asinhf acoshf atanhf '
+    'copysignf fmaf remainderf remquof fabsf rintf nearbyintf lrintf llrintf lroundf llroundf scalbnf ilogbf logbf '
+    'nextafterf fdimf fmaxf fminf erff erfcf lgammaf tgammaf '
+    'sin cos tan asin acos atan atan2 exp exp2 expm1 log log2 log10 log1p pow '
+    'floor ceil round trunc fmod hypot cbrt ldexp frexp modf sinh cosh tanh asinh acosh atanh '
+    'copysign fma remainder remquo fabs rint nearbyint lrint llrint lround llround scalbn ilogb logb '
+    'nextafter fdim fmax fmin erf erfc lgamma tgamma'.split()
+)
 
 
 class Nothrow:
     """nothrow(target): whether a call to target provably cannot let a C++ exception out: an import of the C memory, string or math routines (NOTHROW_IMPORTS), or a
     closed finite direct-call subgraph (at most DEPTH deep) of functions of the module without an LSDA, indirect call or indirect branch whose external imports are all in
     NOTHROW_IMPORTS. plt(target) names an imported symbol's PLT entry (nso_match.Image._plt_import), else None"""
-    DEPTH = 6
-    MAX_NODES = 64
+    DEPTH = 10
+    MAX_NODES = 128
 
     def __init__(self, img, fde_ranges, fn_eh, plt, md=None):
         self.img, self.ends, self.eh, self.plt, self.md, self.memo = img, dict(fde_ranges), fn_eh, plt, md or disassembler(), {}
@@ -705,6 +727,7 @@ _SW_LDR_RE = re.compile(
 _SW_MOV_RE = re.compile(r'^([xw]\d+|fp|lr), ([xw]\d+|fp|lr)$')
 _SW_CMP_IMM_RE = re.compile(r'^([xw]\d+|fp|lr), #((?:0x)?[0-9a-f]+)$')
 _SW_AND_IMM_RE = re.compile(r'^([xw]\d+|fp|lr), ([xw]\d+|fp|lr), #((?:0x)?[0-9a-f]+)$')
+_SW_UBFX_RE = re.compile(r'^([xw]\d+|fp|lr), ([xw]\d+|fp|lr), #((?:0x)?[0-9a-f]+), #((?:0x)?[0-9a-f]+)$')
 _SW_ADDI_RE = re.compile(r'^(x\d+|fp|lr), (x\d+|fp|lr), #((?:0x)?[0-9a-f]+)(, lsl #12)?$')
 _FLAG_WRITERS = frozenset({
     'cmp', 'cmn', 'tst', 'ccmp', 'ccmn', 'fcmp', 'fcmpe', 'fccmp', 'fccmpe',
@@ -899,6 +922,14 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
                                 guard_lo = k
                                 count = mask + 1
                                 break
+                    if pm == 'ubfx' and first_reg(p) == cur_idx:
+                        mub = _SW_UBFX_RE.fullmatch(p.op_str)
+                        if mub:
+                            width = int(mub.group(4), 0)
+                            if 1 <= width <= 16:
+                                guard_lo = k
+                                count = 1 << width
+                                break
                     if pm in ('mov', 'uxtw') and first_reg(p) == cur_idx:
                         mm = _SW_MOV_RE.fullmatch(p.op_str)
                         if mm:
@@ -909,11 +940,46 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
                     break
             if guard_lo is None or count is None:
                 continue
-            # Ensure no direct branch in the function lands strictly inside (guard_lo, k_br]
+            # Ensure no direct branch in the function bypasses the guard into (guard_lo, k_br],
+            # except when every incoming target lands at or before min(k_ld, k_adr) and every
+            # predecessor to it is itself a cmp + b.ls / b.lo / b.cc guard on idx_reg (with cur_idx == idx_reg).
             g_lo_addr = fn_insl[guard_lo].address
             br_addr = fn_insl[k_br].address
-            if any(g_lo_addr < t <= br_addr for t in direct_targets):
-                continue
+            mid_tgts = [t for t in direct_targets if g_lo_addr < t <= br_addr]
+            if mid_tgts:
+                merge_lim = min(fn_insl[k_ld].address, fn_insl[k_adr].address)
+                ok_merge = (cur_idx == idx_reg)
+                extra_cnts = []
+                if ok_merge:
+                    for mt in mid_tgts:
+                        if mt > merge_lim:
+                            ok_merge = False
+                            break
+                        inc = preds_of_addr.get(mt, ())
+                        if not inc:
+                            ok_merge = False
+                            break
+                        for pb in inc:
+                            pbm = fn_insl[pb].mnemonic
+                            if pbm not in ('b.ls', 'b.lo', 'b.cc'):
+                                ok_merge = False
+                                break
+                            cg = _find_cmp_guard_before(fn_insl, pb, idx_reg, max(0, pb - 16))
+                            if cg is None:
+                                ok_merge = False
+                                break
+                            _, max_val = cg
+                            cnt = (max_val + 1) if pbm == 'b.ls' else max_val
+                            if not (1 <= cnt <= 0x10000):
+                                ok_merge = False
+                                break
+                            extra_cnts.append(cnt)
+                        if not ok_merge:
+                            break
+                if not ok_merge:
+                    continue
+                if extra_cnts:
+                    count = max(count, max(extra_cnts))
             found_cand = {
                 'k_br': k_br, 'br_addr': br_addr, 'k_adr': k_adr, 'adr_addr': fn_insl[k_adr].address,
                 'adr_target': adr_t, 'k_ld': k_ld, 'guard_lo': guard_lo, 'guard_lo_addr': g_lo_addr,
@@ -1125,6 +1191,49 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
     return out
 
 
+def _x30_stack_interval(ins, d, spr_i):
+    """For a load or store instruction whose data operand(s) include x30/w30, return the entry-sp-relative
+    byte interval (lo, hi) of x30/w30 on the stack, 'nonstack' if the base is not a known stack pointer,
+    'any' if the stack offset is unknown or unparseable, or None if 30 is not a data operand."""
+    s, m = ins.op_str, ins.mnemonic
+    if '[' not in s:
+        return None
+    regs_part = s.split('[', 1)[0]
+    toks = [t.strip() for t in regs_part.split(',') if t.strip()]
+    pos30 = [(idx, tok) for idx, tok in enumerate(toks) if gpr(tok) == 30]
+    if not pos30:
+        return None
+    if re.search(r'\[w?sp\b', s):
+        _, acc, _ = sp_effect(ins)
+        if acc is None:
+            return 'any'
+        base_off = (acc[0] if isinstance(acc, tuple) else acc) - d
+    else:
+        r_m = MEM_REGOFF.search(s)
+        if r_m:
+            base_r = gpr(r_m.group(1))
+            if base_r is None:
+                return 'any'
+            return 'any' if base_r in spr_i else 'nonstack'
+        a_p, b_p = MEM_POST.search(s), MEM_BASE.search(s)
+        base_r = gpr(a_p.group(1)) if a_p else (gpr(b_p.group(1)) if b_p else None)
+        if base_r is None:
+            return 'any'
+        if base_r not in spr_i:
+            return 'nonstack'
+        if spr_i[base_r] is None:
+            return 'any'
+        off_r = 0 if a_p else (_imm(b_p.group(2)) if (b_p and b_p.group(2)) else 0)
+        base_off = spr_i[base_r] + off_r
+    is_pair = m in ('stp', 'ldp', 'stnp', 'ldnp', 'ldpsw')
+    if is_pair:
+        elem_sz = 4 if m == 'ldpsw' or toks[0].startswith('w') else 8
+        lo = base_off + pos30[0][0] * elem_sz
+        hi = base_off + (pos30[-1][0] + 1) * elem_sz
+        return (lo, hi)
+    return (base_off, base_off + mem_size(ins))
+
+
 def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh=(False, set(), False), other_sites=(), nothrow=None, allow_tpidr=False):
     """The proof for [start, end) of img (see the module docstring): a dict with R, the instructions, each one's kind and the facts build() needs; Refuse with the reason.
     inbound_refs: (source, target) pairs from elsewhere landing inside it (inbound()); fn_starts: the module's function starts (unwind entries): a direct branch to one
@@ -1250,6 +1359,8 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
     # frame pointer or another register reaches no stack argument either (the stub's 16 bytes sit between the function and them)
     depth, ra, dirty, spr = [None] * n, [False] * n, [False] * n, [None] * n
     depth[0], ra[0], spr[0] = 0, True, {}
+    ra_slots = set()       # monotone over-approximation of entry-sp-relative (lo, hi) slots (or 'any') where an RA (ra=True) was stored
+    ld30_seen = set()      # visited indices of ld* instructions that write x30/w30
     work, seen_once = [0], set()
     while work:
         i = work.pop(); x = insl[i]; d = depth[i]
@@ -1265,8 +1376,32 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
         if (k in ('ret', 'br_out') or k.startswith(('tail', 'cexit'))) and nd != 0: raise Refuse(f'an exit at {x.address:#x} with {nd:#x} bytes of its frame still on the stack')
         rd, wr = reads(x), writes(x)
         if 30 in rd and ra[i] and x.mnemonic not in RA_OK: raise Refuse(f'reads its return address at {x.address:#x} ({x.mnemonic} {x.op_str})')
+        if ra[i] and 30 in rd and x.mnemonic.startswith('st'):
+            iv = _x30_stack_interval(x, d, spr[i])
+            slot = 'any' if iv in ('any', 'nonstack', None) else iv
+            if slot not in ra_slots:
+                ra_slots.add(slot)
+                for lj in ld30_seen:
+                    work.append(lj)
         nra = ra[i]
-        if 30 in wr: nra = k.startswith('call') or bool(re.match(r'ld', x.mnemonic) and '[sp' in x.op_str)
+        if 30 in wr:
+            if k.startswith('call'):
+                nra = True
+            elif x.mnemonic in RA_OK:
+                nra = ra[i]
+            elif x.mnemonic.startswith('ld'):
+                ld30_seen.add(i)
+                iv = _x30_stack_interval(x, d, spr[i])
+                if iv is None:
+                    nra = False   # writeback base update on x30, not loading into x30
+                elif iv == 'nonstack':
+                    nra = ('any' in ra_slots)
+                elif iv == 'any' or 'any' in ra_slots:
+                    nra = True
+                else:
+                    nra = any(iv[0] < s_hi and iv[1] > s_lo for s_lo, s_hi in ra_slots)
+            else:
+                nra = False
         ndirty = dirty[i] or 18 in wr
         if k.startswith('call'): ndirty = False   # its thunk stores R before the call (when dirty) and loads it after
         for j in succ(i, brt):
@@ -1912,7 +2047,9 @@ def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_
 
     # Expand seeds to absorb internal switch cases, cold tail back-edges, and 1-insn b-preheaders
     sw_list = list(fn_switches.items())
+    has_unres_br = any(x.mnemonic in BRS and (x.mnemonic != 'br' or x.address not in fn_switches) for x in fn_insl)
     cand_set = set()
+    pre_cands = set()
     for s_lo, s_hi in seeds:
         if x18_cnt(s_lo, s_hi) >= min_sites:
             cand_set.add((s_lo, s_hi))
@@ -1941,12 +2078,16 @@ def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_
         if pre >= fn_start and pre in b_uncond and lo < b_uncond[pre] < hi and is_clean(pre, hi):
             if x18_cnt(pre, hi) >= min_sites:
                 cand_set.add((pre, hi))
+                pre_cands.add((pre, hi))
 
     if not cand_set:
         return []
 
     # Sort candidates: highest x18 site count first, then largest span, then lowest address
     cands = sorted(cand_set, key=lambda r: (-x18_cnt(r[0], r[1]), -(r[1] - r[0]), r[0]))
+    back_by_hdr = {}
+    for bt, b_addr in back_edges:
+        back_by_hdr.setdefault(bt, []).append(b_addr)
     fp_deltas = None
     selected = []
     sel_ranges = []
@@ -1954,16 +2095,22 @@ def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_
     for lo, hi in cands:
         if any(not (hi <= s or lo >= e) for s, e in sel_ranges):
             continue
-        # Fast external-entry check (module inbound + intra-function direct/adr/switch into (lo, hi))
+        # External module inbound refs and intra-function adr refs into (lo, hi) remain strictly refused.
+        # Direct intra-function branches/switches into (lo, hi) are sound for header-anchored loop regions:
+        # patch_nso.py only patches lo (B to loop_stub); original code at [lo+4, hi) retains its x18 blocks
+        # and original sp/xR until execution exits or reaches a back-edge to lo, entering the fast copy.
         ext_in = [p for p in inbound_refs if lo < p[1] < hi and not (lo <= p[0] < hi)]
         if ext_in:
             continue
-        if any(lo < t < hi and not (lo <= s < hi) for s, t in br_edges):
-            continue
         if any(lo < t < hi and not (lo <= s < hi) for s, t in adr_edges):
             continue
-        if any(lo < t < hi and not (lo <= ba < hi) for ba, sw in sw_list for t in sw['targets']):
-            continue
+        is_header = any(lo <= b_addr < hi for b_addr in back_by_hdr.get(lo, ()))
+        if (lo, hi) in pre_cands or not is_header:
+            # Non-header pre-header candidates are only useful when strictly single-entry
+            if any(lo < t < hi and not (lo <= s < hi) for s, t in br_edges):
+                continue
+            if any(lo < t < hi and not (lo <= ba < hi) for ba, sw in sw_list for t in sw['targets']):
+                continue
 
         i0, i1 = (lo - fn_start) // 4, (hi - fn_start) // 4
         use = set()
@@ -1971,6 +2118,8 @@ def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_
             use |= u
         fp_d = None
         if not any(r not in use for r in LOOP_REG_ORDER):
+            if has_unres_br:
+                continue
             if fp_deltas is None:
                 fp_deltas = _fn_fp_delta_at(fn_insl, fn_start, fn_switches)
             fp_d = fp_deltas.get(lo)

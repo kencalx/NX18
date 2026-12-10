@@ -1,5 +1,5 @@
 // Networking and peripheral system services (out of scope: online play, local wireless, friends, telemetry, SSL) as seen through newer SDKs: all made "unavailable", the game takes its offline branch.
-// Only entry points that go to a service are hooked; library functions that only read and write the game's own buffers (prepo Add / Array / Struct, err ErrorResultVariant, friends getters, socket byte-order conversion) keep running in the SDK.
+// Only entry points that go to a service (plus PlayReport SetEventId/Add serialization, disabled by DM_PREPO_CUT=0) are hooked; library functions that only manage the game's own buffers (prepo constructors / SetBuffer / Clear / Array / Struct, err ErrorResultVariant, friends getters, socket byte-order conversion) keep running in the SDK.
 // Return convention as in hle_friends.c: Result returns RES_FAIL ("saved / submitted" kinds return RES_OK so the game does not retry); bool returns false; events get a bound SystemEvent that never fires.
 #include "hle.h"
 
@@ -19,6 +19,27 @@ HLE_FORCE("_ZN2nn5prepo10InitializeEv", "telemetry init: the original connects t
 HLE_FORCE("_ZN2nn5prepo12AddSessionIdEPNS0_10PlayReportEPKc", "telemetry session ID: no service connection, nothing added, reports success", Result, h_prepo_AddSess, void *rep, const char *key) { (void)rep; (void)key; return RES_OK; }
 HLE_FORCE("_ZN2nn5prepo27AddInternetConnectionStatusEPNS0_10PlayReportEPKcS4_S4_", "telemetry internet connection status: no service connection, nothing added, reports success", Result, h_prepo_AddNet, void *rep, const char *a, const char *b, const char *c) { (void)rep; (void)a; (void)b; (void)c; return RES_OK; }
 HLE_FORCE("_ZN2nn5prepo28RequestImmediateTransmissionEv", "telemetry immediate upload; nothing is sent, reports success", Result, h_prepo_Tx, void) { return RES_OK; }
+// PlayReport / SystemPlayReport serialization & save short-circuit (constructors, SetBuffer, and Clear stay in guest code so struct state remains valid;
+// set DM_PREPO_CUT=0 to keep guest SetEventId/Add serialization for A/B comparison while Save still returns RES_OK)
+HLE_FORCE("_ZN2nn5prepo10PlayReport10SetEventIdEPKc", "telemetry report event ID (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SetEventId, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcl", "telemetry report add int64 (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddI64, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcS3_", "telemetry report add string (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddStr, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcRKNS0_10Any64BitIdE", "telemetry report add 64-bit ID (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddId, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcd", "telemetry report add double (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddF64, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcb", "telemetry report add bool (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddBool, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcPKvm", "telemetry report add bytes (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddBytes, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcf", "telemetry report add float (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddF32, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcRKNS0_6StructE", "telemetry report add struct (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddStruct, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport3AddEPKcRKNS0_5ArrayE", "telemetry report add array (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_AddArray, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport4SaveEv", "system telemetry report save; nothing is sent, reports success", Result, h_prepo_SysSave, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport4SaveERKNS_7account3UidE", "system telemetry report save (user); nothing is sent, reports success", Result, h_prepo_SysSaveU, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport10SetEventIdEPKc", "system telemetry report event ID (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SysSetEventId, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport3AddEPKcl", "system telemetry report add int64 (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SysAddI64, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport3AddEPKcd", "system telemetry report add double (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SysAddF64, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport3AddEPKcS3_", "system telemetry report add string (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SysAddStr, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport3AddEPKcRKNS0_10Any64BitIdE", "system telemetry report add 64-bit ID (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SysAddId, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport3AddEPKcb", "system telemetry report add bool (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SysAddBool, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo16SystemPlayReport3AddEPKcPKvm", "system telemetry report add bytes (cut: disabled by DM_PREPO_CUT=0)", Result, h_prepo_SysAddBytes, void) { return RES_OK; }
 
 // ---------- ldn: local wireless. Initialization fails, state is always "none" ----------
 HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless (cut): initialization fails", Result, h_ldn_Init, void) { return RES_FAIL; }

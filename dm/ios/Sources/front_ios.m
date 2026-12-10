@@ -517,6 +517,7 @@ bool dm_setting_live(const char *env, const char *value) {
     // Frame generation: off steps aside within a second (nvn_framegen.inc fg_power_why reads DM_FRAMEGEN with the preset, under this lock); on comes back as fast if it started on,
     // else waits for the next start, as its status line says (dm_setting_why)
     if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }
+    if (!strcmp(env, "DM_FRAMEGEN_MODE")) { if (value) LOG("front end: frame generation mode %s (in-game menu)", value); return true; }
     return false;
 }
 // A live setting whose value the front end holds while the game runs, so the in-game menu shows its row disabled, with dm_setting_why's reason as its subtitle (GameMenu.swift),

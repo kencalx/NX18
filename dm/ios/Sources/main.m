@@ -229,6 +229,18 @@ static void log_open(NSString *log) {
     clearerr(stderr); setvbuf(stderr, NULL, _IOLBF, 0);
 }
 
+static void apply_lean_env_defaults(void) {
+    const char *d = getenv("DM_DIAG");
+    if (d && *d && strcmp(d, "0") != 0 && strcmp(d, "off") != 0) return;
+    static const char *const keys[] = {
+        "DM_NVN_SUBMIT_PROBES",
+        "DM_POWER_DETAIL",
+        "DM_LONGFRAME",
+        "DM_AUDIO_STATS",
+    };
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) setenv(keys[i], "0", 0);
+}
+
 static int boot_env(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
@@ -274,6 +286,7 @@ static int boot_env(void) {
             if (!getenv(k.UTF8String)) { setenv(k.UTF8String, v.UTF8String, 0); [from_file addObject:k]; fprintf(stderr, "boot: env %s=%s (%s)\n", k.UTF8String, dm_env_private(k.UTF8String) ? "(set)" : v.UTF8String, ef.lastPathComponent.UTF8String); }
         }
     }
+    apply_lean_env_defaults();
     setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
     dm_ui_font_register(res.fileSystemRepresentation);   // the UI font, before UIApplicationMain: every UIKit and SwiftUI text of NX 18 takes it (an env file's DM_UI_FONT=0 turns it off)

@@ -658,14 +658,38 @@ HLE_FORCE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7Displa
 }
 
 // ---------- diag ----------
-// The text after LogMetaData (NN_LOG) goes straight into the host log; an abort prints the call site and exits with a failure
+// Guest nn::diag / nn::lm logging is silenced by default so LogImpl/VLogImpl skip their 0x1e0 B frame, guest VSNPrintf, and observer chain;
+// setting DM_GAME_LOG=1 or DM_DIAG=1 restores guest formatting (loader.c disables the front-end takeovers) and prints through h_diag_Put.
+// AbortImpl / VAbortImpl / OnAssertionFailure fatal paths are never short-circuited.
+static _Atomic int g_game_log_on = -1;
+static int diag_env_enabled(const char *e) {
+    return e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+}
+int dm_game_log_on(void) {
+    int v = atomic_load_explicit(&g_game_log_on, memory_order_relaxed);
+    if (v >= 0) return v;
+    v = diag_env_enabled(getenv("DM_GAME_LOG")) || diag_env_enabled(getenv("DM_DIAG"));
+    atomic_store_explicit(&g_game_log_on, v, memory_order_relaxed);
+    return v;
+}
+// The text after LogMetaData (NN_LOG) goes straight into the host log when DM_GAME_LOG or DM_DIAG is enabled; an abort prints the call site and exits with a failure
 HLE_FORCE("_ZN2nn4diag6detail7PutImplERKNS0_11LogMetaDataEPKcm", "game log → host log", void, h_diag_Put, const void *meta, const char *s, size_t n) {
     (void)meta;
+    if (!dm_game_log_on()) return;
     if (!s || !n) return;
     if (n > 0x100000) n = 0x100000;
     while (n && (s[n - 1] == '\n' || s[n - 1] == '\0')) n--;
     if (n) LOG("[game] %.*s", (int)n, s);
 }
+HLE_FORCE("_ZN2nn4diag6detail7LogImplERKNS0_11LogMetaDataEPKcz", "game diag log short-circuit (disabled by DM_GAME_LOG / DM_DIAG)", void, h_diag_Log, void) {}
+HLE_FORCE("_ZN2nn4diag6detail8VLogImplERKNS0_11LogMetaDataEPKcSt9__va_list", "game diag vlog short-circuit (disabled by DM_GAME_LOG / DM_DIAG)", void, h_diag_VLog, void) {}
+HLE_FORCE("_ZN2nn4diag6detail8VLogImplERKNS0_11LogMetaDataEPKcRSt9__va_list", "game diag vlog ref short-circuit (disabled by DM_GAME_LOG / DM_DIAG)", void, h_diag_VLogR, void) {}
+HLE_FORCE("_ZN2nn4diag6detail18CallAllLogObserverERKNS0_11LogMetaDataERKNS0_7LogBodyE", "game diag observer dispatch short-circuit (disabled by DM_GAME_LOG / DM_DIAG)", void, h_diag_CallObs, void) {}
+HLE_FORCE("_ZN2nn4diag18IsDebuggerAttachedEv", "Horizon debugger is never attached (skips svcGetInfo(8) gate trap)", int, h_diag_IsDbg, void) { return 0; }
+// ---------- lm: log manager (host has no lm service; short-circuited unless DM_GAME_LOG / DM_DIAG is set) ----------
+HLE_FORCE("_ZN2nn2lm10InitializeEv", "log manager init (cut: host has no lm service)", void, h_lm_Init, void) {}
+HLE_FORCE("_ZN2nn2lm6detail20LogPacketTransmitter11PushTextLogEPKcm", "log manager text push short-circuit (disabled by DM_GAME_LOG / DM_DIAG)", void, h_lm_PushText, void) {}
+HLE_FORCE("_ZN2nn2lm6detail24LogPacketTransmitterBase5FlushEb", "log manager packet flush short-circuit (disabled by DM_GAME_LOG / DM_DIAG)", unsigned, h_lm_Flush, void) { return 1; }
 // Abort: report the call site (module + offset) and the guest backtrace, then exit
 static void diag_abort(uint32_t res, void *lr) {
     module_t *m = module_of(lr);

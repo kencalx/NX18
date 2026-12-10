@@ -420,12 +420,13 @@ def build(gid, patched, control):
         linked = 'DM_RENDER_SCALE' in reads('DM_DYNAMIC_RESOLUTION') or 'DM_DYNAMIC_RESOLUTION' in reads('DM_RENDER_SCALE')
         if not linked: sys.exit(f'{g.id}: the game has both Dynamic resolution and Render scale, and below 100 % the render scale overrides the dynamic resolution: '
                                 'give one of the two rows an inactive or hint rule on the other in settings.tsv')
-    # The presets a front end draws (DRAWN, Balanced with them) and, per preset, the rows it moves in this game: a front end builds its notes from them (presets-first W12)
-    moves = {p: [s['env'] for s in out if 'preset' in s and s['preset'][p] != s['default']] + sorted(penv.get(p, {})) for p in PRESETS}
+    # The presets a front end draws (DRAWN, Balanced with them) and, per preset, the rows it moves in this game: a front end builds its notes from them (presets-first W12).
+    # Sub-settings behind a toggle (needs=, e.g. DM_FRAMEGEN_MODE) follow their preset when the toggle is on, without inventing a preset chip on their own while the toggle defaults off
+    moves = {p: [s['env'] for s in out if 'preset' in s and 'needs' not in s and s['preset'][p] != s['default']] + sorted(penv.get(p, {})) for p in PRESETS}
     drawn = [p for p in ('battery', 'balanced', 'quality', 'performance') if p == 'balanced' or (p in DRAWN and moves[p])]
     for p in drawn:   # every game's preset switches (HOST_PRESET_ENV), only for a preset drawn already, under the profile's own
         for var, v in HOST_PRESET_ENV.get(p, {}).items(): penv.setdefault(p, {}).setdefault(var, v)
-    moves = {p: [s['env'] for s in out if 'preset' in s and s['preset'][p] != s['default']] + sorted(penv.get(p, {})) for p in PRESETS}
+    moves = {p: [s['env'] for s in out if 'preset' in s and 'needs' not in s and s['preset'][p] != s['default']] + sorted(penv.get(p, {})) for p in PRESETS}
     return {'schema': SCHEMA, 'game': g.id, 'console': con, 'presets': drawn, 'moves': {p: moves[p] for p in drawn if p != 'balanced'},
             **({'preset_env': {p: penv[p] for p in drawn if p in penv}} if any(p in penv for p in drawn) else {}), 'settings': out}
 

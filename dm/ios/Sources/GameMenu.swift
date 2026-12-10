@@ -255,7 +255,7 @@ let gameMenuMoreSummary = "Screenshot, Exit, Log, Quit"   // Exit: to the Gate, 
 @MainActor func gameMenuPending(_ m: LauncherModel) -> [String] {
     m.presetRows.filter { m.visible($0) && !m.hidden($0) && !dm_setting_live($0.env, nil) }.compactMap { s in
         let started = getenv(s.env).map { String(cString: $0) } ?? s.def
-        return s.same(started, m.values[s.env] ?? s.def) ? nil : gameMenuWords(m, s)
+        return s.same(started, m.exportValue(s)) ? nil : gameMenuWords(m, s)
     }
 }
 

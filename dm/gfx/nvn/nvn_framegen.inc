@@ -47,12 +47,57 @@ static int fg_on(void) {
 }
 static int fg_motion_zero(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_MOTION"); v = e && !strcmp(e, "zero"); } return v; }
 static int fg_jitter(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_JITTER"); v = e && atoi(e); } return v; }
+static _Atomic int g_fg_mode_eco;   // live-polled DM_FRAMEGEN_MODE=eco (when DM_FRAMEGEN_ECO is unset)
+static int fg_120_on(void) {
+    static int v = -1; if (v >= 0) return v;
+    const char *e = getenv("DM_FRAMEGEN_120");
+    if (e && *e) {
+        v = !strcmp(e, "1");
+        if (strcmp(e, "1") && strcmp(e, "0")) MLOG("[RED] DM_FRAMEGEN_120=%s: 1 or 0; off", e);
+    } else {
+        const char *m = getenv("DM_FRAMEGEN_MODE");
+        v = m && !strcmp(m, "120");
+        if (m && *m && strcmp(m, "eco") && strcmp(m, "60") && strcmp(m, "120")) MLOG("[RED] DM_FRAMEGEN_MODE=%s: eco, 60 or 120; 60", m);
+    }
+    if (v && fg_on()) MLOG("frame generation (%s): 60 -> 120 Hz ProMotion frame generation enabled on 120 Hz displays", (e && *e) ? "DM_FRAMEGEN_120=1" : "DM_FRAMEGEN_MODE=120");
+    return v;
+}
+static int fg_eco_env(void) {   // -1 unset, 0 explicit off, 1 explicit on
+    static int v = -2; if (v >= -1) return v;
+    const char *e = getenv("DM_FRAMEGEN_ECO");
+    if (e && *e) {
+        v = !strcmp(e, "1");
+        if (strcmp(e, "1") && strcmp(e, "0")) MLOG("[RED] DM_FRAMEGEN_ECO=%s: 1 or 0; off", e);
+        if (v && fg_on()) MLOG("frame generation (DM_FRAMEGEN_ECO=1): Eco-60 low-power mode enabled (keeps 30 -> 60 in Battery Saver, Low Power Mode, and mild warmth; steps aside on serious/critical heat or R4)");
+    } else {
+        v = -1;
+        const char *m = getenv("DM_FRAMEGEN_MODE");
+        if (m && !strcmp(m, "eco")) {
+            atomic_store_explicit(&g_fg_mode_eco, 1, memory_order_relaxed);
+            if (fg_on()) MLOG("frame generation (DM_FRAMEGEN_MODE=eco): Eco-60 low-power mode enabled (keeps 30 -> 60 in Battery Saver, Low Power Mode, and mild warmth; steps aside on serious/critical heat or R4)");
+        }
+    }
+    return v;
+}
+static int fg_eco_on(void) { int ev = fg_eco_env(); return ev >= 0 ? ev : atomic_load_explicit(&g_fg_mode_eco, memory_order_relaxed); }
+static void fg_vel_scale(float *sx, float *sy) {
+    static int init; static float vx = 1.0f, vy = 1.0f;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("DM_FRAMEGEN_VEL_SCALE");
+        int rc = fg_vel_scale_parse(e, &vx, &vy);
+        if (rc < 0) MLOG("[RED] DM_FRAMEGEN_VEL_SCALE=%s: expected sx,sy or s; using 1, 1", e);
+        else if (rc > 0) MLOG("frame generation: velocity buffer motion scale %g, %g (DM_FRAMEGEN_VEL_SCALE)", vx, vy);
+    }
+    *sx = vx; *sy = vy;
+}
 static int fg_supported(void) { static int v = -1; if (v < 0) v = g_dev && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g_dev]; return v; }
 static _Atomic int g_fg_hold;   // a hold of the caller's (the tests' stand-in for the in-game menu); the front end's menu is dm_front_menu_now
 void mtl_framegen_hold(int on) { atomic_store(&g_fg_hold, on != 0); }
 int dm_movie_playing(void);   // hle_movie.c: the SDK's movie library or an nn::codec video decoder handed out a picture in the last half second
 int dm_low_power_now(void);     // hle_nvn.c's weak 0 (the Mac), front_ios.m: Low Power Mode on
 int nvn_heat_rung(void);   // hle_nvn.c: the heat ladder's rungs on (0: none), from the ladder (nvn_heat.h); no weak stand-in, as 31 graphics tests compile both files as one
+int front_screen_capable_fps(void);   // nvn_mtl.m weak / front_mac.m: the screen's native refresh rate capability (for DM_FRAMEGEN_120)
 static int g_link_mode;   // defined with the display link below
 // Power first: FG_THERMAL (heat, Low Power Mode, a rung of the heat ladder), FG_BATTERY (the Battery Saver preset), FG_OFF (the player turned it off in game), 0 when generation may run. Asked on the display link's thread
 // at each frame it takes and on the present thread at each link_sync, only while frame generation is on. A reader of its own, with no side effects: the thermal state and Low
@@ -63,7 +108,8 @@ static int g_link_mode;   // defined with the display link below
 // relaxed load of what the ladder's last 1 s sample published), so it stays aside through a rung's restore wait, the heat hold's backed-off calm included
 static _Atomic uint64_t g_fg_preset_at;   // when they were last read (t_framegen_dlss clears it to read them again at once)
 static uint64_t g_fg_calm_ns = 30000000000ull;   // t_framegen_dlss shortens it
-static _Atomic uint64_t g_fg_hot_ns;   // the last read that found heat or Low Power Mode (0: none)
+static _Atomic uint64_t g_fg_hot_ns, g_fg_hot_serious_ns;   // the last read that found heat or Low Power Mode (0: none); serious/critical heat only (Eco-60)
+static _Atomic int g_fg_th, g_fg_lp;
 static _Atomic int g_fg_battery, g_fg_heat_said, g_fg_power;   // the preset's answer; the heat line said; fg_power_why's last answer (no captures while it steps aside: fg_cap_wanted)
 static _Atomic int g_fg_hot_lpm;   // the last read that found heat or Low Power Mode found Low Power Mode alone (the in-game menu's words, mtl_framegen_why)
 // The player's Frame generation row turned off in the in-game menu (GameMenu.swift sets DM_FRAMEGEN=0 under its lock, dm_setting_env): it steps aside as for Battery Saver (FG_OFF),
@@ -75,19 +121,37 @@ static int fg_power_why(void) {
         atomic_store_explicit(&g_fg_preset_at, t, memory_order_relaxed);
         int th = dm_thermal_now(), lp = dm_low_power_now();
         if (th < 0) { NSProcessInfo *pi = NSProcessInfo.processInfo; th = (int)pi.thermalState; lp = lp || pi.lowPowerModeEnabled; }   // the Mac
+        atomic_store_explicit(&g_fg_th, th, memory_order_relaxed);
+        atomic_store_explicit(&g_fg_lp, lp, memory_order_relaxed);
+        if (th >= 2) atomic_store_explicit(&g_fg_hot_serious_ns, t, memory_order_relaxed);
         if (th >= 2 || lp) { atomic_store_explicit(&g_fg_hot_ns, t, memory_order_relaxed); atomic_store_explicit(&g_fg_hot_lpm, th < 2, memory_order_relaxed); }
-        char e[16]; int b = front_env_copy("DM_PRESET", e, sizeof e) && !strcmp(e, "battery");
-        if (atomic_exchange_explicit(&g_fg_battery, b, memory_order_relaxed) != b) MLOG("frame generation: %s (DM_PRESET)", b ? "steps aside for the Battery Saver preset" : "back, the preset is no longer Battery Saver");
+        char e[16];
+        if (fg_eco_env() < 0) {
+            int me = front_env_copy("DM_FRAMEGEN_MODE", e, sizeof e) && !strcmp(e, "eco");
+            atomic_store_explicit(&g_fg_mode_eco, me, memory_order_relaxed);
+        }
+        int eco_now = fg_eco_on();
+        int b = front_env_copy("DM_PRESET", e, sizeof e) && !strcmp(e, "battery");
+        if (atomic_exchange_explicit(&g_fg_battery, b, memory_order_relaxed) != b) {
+            if (!eco_now) MLOG("frame generation: %s (DM_PRESET)", b ? "steps aside for the Battery Saver preset" : "back, the preset is no longer Battery Saver");
+            else if (b) MLOG("frame generation: Battery Saver preset active (Eco-60 stays on)");
+        }
         int off = front_env_copy("DM_FRAMEGEN", e, sizeof e) && strcmp(e, "1");   // unset (a test's stand-in) is not off: fg_on() said on
         if (atomic_exchange_explicit(&g_fg_player_off, off, memory_order_relaxed) != off) MLOG("frame generation: %s (the in-game menu, DM_FRAMEGEN)", off ? "turned off: real frames only" : "back on");
     }
-    uint64_t hot = atomic_load_explicit(&g_fg_hot_ns, memory_order_relaxed);
-    int rung = nvn_heat_rung(), heat = rung > 0 || (hot && (t <= hot || t - hot < g_fg_calm_ns));
+    int player_off = atomic_load_explicit(&g_fg_player_off, memory_order_relaxed);
+    if (player_off) { atomic_store_explicit(&g_fg_power, FG_OFF, memory_order_relaxed); return FG_OFF; }
+    int eco = fg_eco_on();
+    uint64_t hot = atomic_load_explicit(eco ? &g_fg_hot_serious_ns : &g_fg_hot_ns, memory_order_relaxed);
+    int hot_calm = hot && (t <= hot || t - hot < g_fg_calm_ns);
+    int th = atomic_load_explicit(&g_fg_th, memory_order_relaxed), lp = atomic_load_explicit(&g_fg_lp, memory_order_relaxed);
+    int rung = nvn_heat_rung(), battery = atomic_load_explicit(&g_fg_battery, memory_order_relaxed);
+    int why = fg_eco_power_why(0, eco, th, lp, rung, hot_calm, battery);
+    int heat = fg_eco_power_why(0, eco, th, lp, rung, hot_calm, 0) == FG_THERMAL;
     if (atomic_exchange_explicit(&g_fg_heat_said, heat, memory_order_relaxed) != heat) {
-        if (heat) MLOG("frame generation: steps aside for %s", rung > 0 ? "a rung of the heat ladder" : "heat or Low Power Mode");
-        else MLOG("frame generation: back, no rung of the heat ladder and no heat or Low Power Mode for %g s", g_fg_calm_ns / 1e9);
+        if (heat) MLOG("frame generation: steps aside for %s", (eco ? rung >= 4 : rung > 0) ? "a rung of the heat ladder" : eco ? "serious or critical heat" : "heat or Low Power Mode");
+        else MLOG("frame generation: back, no rung of the heat ladder and no %s for %g s", eco ? "serious heat" : "heat or Low Power Mode", g_fg_calm_ns / 1e9);
     }
-    int why = atomic_load_explicit(&g_fg_player_off, memory_order_relaxed) ? FG_OFF : heat ? FG_THERMAL : atomic_load_explicit(&g_fg_battery, memory_order_relaxed) ? FG_BATTERY : 0;
     atomic_store_explicit(&g_fg_power, why, memory_order_relaxed);
     return why;
 }
@@ -118,16 +182,76 @@ static int fg_cap_wanted(void) { return fg_supported() && atomic_load_explicit(&
 static void fg_cap_idle(void);   // an upscale not captured (below)
 static uint64_t g_fg_cap_idle_n, g_fg_cap_idle_frame;   // submit thread: frames in a row whose upscale was not captured, and the last of them
 static id<MTLTexture> g_fg_zero;   // the zero-motion texture (path (b)); submit thread
-// A ring texture shaped like src (2D, its format and level-0 size); the old one goes once the GPU is past the submissions that may still use it
-static id<MTLTexture> fg_ring_tex(id<MTLTexture> old, MTLPixelFormat pf, NSUInteger w, NSUInteger h, const char *what) {
-    if (old && old.pixelFormat == pf && old.width == w && old.height == h) return old;
+// A ring texture shaped like src (2D, its format, usage and level-0 size); the old one goes once the GPU is past the submissions that may still use it
+static id<MTLTexture> fg_ring_tex_ex(id<MTLTexture> old, MTLPixelFormat pf, NSUInteger w, NSUInteger h, MTLTextureUsage usage, const char *what) {
+    if (old && old.pixelFormat == pf && old.width == w && old.height == h && (old.usage & usage) == usage) return old;
     if (old) defer_obj_release(old);
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
-    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate; d.usage = usage;
     id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];
     if (!t) { RED_ONCE(176, "frame generation: no %lux%lu %s texture of format %lu", (unsigned long)w, (unsigned long)h, what, (unsigned long)pf); return nil; }
     t.label = [NSString stringWithFormat:@"framegen %s", what]; res_add(t); res_commit();
     return t;
+}
+static id<MTLTexture> fg_ring_tex(id<MTLTexture> old, MTLPixelFormat pf, NSUInteger w, NSUInteger h, const char *what) {
+    return fg_ring_tex_ex(old, pf, w, h, MTLTextureUsageShaderRead, what);
+}
+// Lazily-compiled compute pass that resamples output-resolution DLSS motion vectors (!(flags & MV_LOW_RES)) down to the input size (iw x ih RG16Float)
+typedef struct {
+    float mox, moy, sx, sy, inv_sw, inv_sh;
+    uint32_t iw, ih;
+    float min_u, min_v, max_u, max_v;
+} fg_rs_params;
+static id<MTLComputePipelineState> g_fg_rs_pso;
+static id<MTL4ArgumentTable> g_fg_rs_at;
+static id<MTLSamplerState> g_fg_rs_samp;
+static int g_fg_rs_failed;
+static int fg_resample_motion_init(void) {
+    if (g_fg_rs_pso) return 1;
+    if (g_fg_rs_failed || !g_dev) return 0;
+    static NSString *const k_src =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "struct FgRsParams { float mox, moy, sx, sy, inv_sw, inv_sh; uint iw, ih; float min_u, min_v, max_u, max_v; };\n"
+         "kernel void fg_resample_motion(\n"
+         "    texture2d<float, access::sample> src [[texture(0)]],\n"
+         "    texture2d<float, access::write> dst [[texture(1)]],\n"
+         "    sampler samp [[sampler(0)]],\n"
+         "    constant FgRsParams &p [[buffer(0)]],\n"
+         "    uint2 gid [[thread_position_in_grid]]) {\n"
+         "  if (gid.x >= p.iw || gid.y >= p.ih) return;\n"
+         "  float2 uv = float2(p.mox + (float(gid.x) + 0.5f) * p.sx, p.moy + (float(gid.y) + 0.5f) * p.sy) * float2(p.inv_sw, p.inv_sh);\n"
+         "  uv = clamp(uv, float2(p.min_u, p.min_v), float2(p.max_u, p.max_v));\n"
+         "  float2 v = src.sample(samp, uv, level(0)).xy;\n"
+         "  dst.write(float4(v.x, v.y, 0.0f, 0.0f), gid);\n"
+         "}\n";
+    NSError *e = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:k_src options:nil error:&e];
+    id<MTL4Compiler> comp = mtl_comp4();
+    id<MTLComputePipelineState> pso = nil;
+    if (lib && comp) {
+        lib.label = @"framegen resample";
+        MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+        fd.library = lib; fd.name = @"fg_resample_motion";
+        MTL4ComputePipelineDescriptor *pd = [MTL4ComputePipelineDescriptor new];
+        pd.computeFunctionDescriptor = fd; pd.label = @"fg_resample_motion";
+        pso = plain_cps(comp, pd, &e);
+    }
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+    ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; ad.initializeBindings = YES;
+    id<MTL4ArgumentTable> at = pso ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+    sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.supportArgumentBuffers = YES;
+    id<MTLSamplerState> samp = at ? [g_dev newSamplerStateWithDescriptor:sd] : nil;
+    if (!pso || !at || !samp) {
+        g_fg_rs_failed = 1;
+        MLOG("[RED] frame generation: cannot create fg_resample_motion compute pipeline: %s", e ? e.localizedDescription.UTF8String : "no error given");
+        return 0;
+    }
+    g_fg_rs_pso = pso; g_fg_rs_at = at; g_fg_rs_samp = samp;
+    return 1;
 }
 // A zero motion texture (RG16F) of at least w x h, made once in shared memory (Apple GPUs) and filled by the CPU
 static id<MTLTexture> fg_zero_motion(NSUInteger w, NSUInteger h) {
@@ -141,40 +265,89 @@ static id<MTLTexture> fg_zero_motion(NSUInteger w, NSUInteger h) {
     z.label = @"framegen zero motion"; res_add(z); res_commit();
     return z;
 }
-// Copy the frame's depth (and motion, nil for zero motion) into the next ring slot, recorded on the submission in stream order (the replay's blit encoder)
-static void fg_capture(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger cw, NSUInteger ch, const NSUInteger dofs[2], const NSUInteger mofs[2], float mvx, float mvy, float jx, float jy, int rev, int reset) {
+// Copy the frame's depth (and motion, nil for zero motion; when rs_ow/rs_oh > 0, resample full-res motion [mofs, rs_ow x rs_oh] into cw x ch RG16F) into the next ring slot
+static void fg_capture_ex(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger cw, NSUInteger ch, const NSUInteger dofs[2], const NSUInteger mofs[2], float mvx, float mvy, float jx, float jy, int rev, int reset, NSUInteger rs_ow, NSUInteger rs_oh) {
     if (!dep || dep.sampleCount != 1 || (dep.textureType != MTLTextureType2D && dep.textureType != MTLTextureType2DArray)) return;
     if (mot && (mot.sampleCount != 1 || (mot.textureType != MTLTextureType2D && mot.textureType != MTLTextureType2DArray))) return;
+    int resample = mot != nil && rs_ow > 0 && rs_oh > 0;
+    if (resample) {
+        if (!cw || !ch || mot.textureType != MTLTextureType2D || !(mot.usage & MTLTextureUsageShaderRead) || mofs[0] + rs_ow > mot.width || mofs[1] + rs_oh > mot.height) return;
+        if (!fg_resample_motion_init()) return;
+    }
     uint64_t v = atomic_load(&g_fg_cap_v) + 1; fg_cap *s = &g_fg_cap[v % FG_RING];
     os_unfair_lock_lock(&g_fg_lk); int busy = s->busy; if (!busy) s->v = 0; os_unfair_lock_unlock(&g_fg_lk);   // emptied while it is refilled: a frame still pointing at it is stale
     if (busy) { g_fg_cap_skipped++; return; }
-    id<MTLTexture> d = fg_ring_tex(s->dep, dep.pixelFormat, dep.width, dep.height, "depth"), m = mot ? fg_ring_tex(s->ring_mot, mot.pixelFormat, mot.width, mot.height, "motion") : fg_zero_motion(dep.width, dep.height);
+    id<MTLTexture> d = fg_ring_tex(s->dep, dep.pixelFormat, dep.width, dep.height, "depth");
+    id<MTLTexture> m = resample ? fg_ring_tex_ex(s->ring_mot, MTLPixelFormatRG16Float, cw, ch, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, "motion")
+                                : mot ? fg_ring_tex(s->ring_mot, mot.pixelFormat, mot.width, mot.height, "motion") : fg_zero_motion(dep.width, dep.height);
     s->dep = d; if (mot) s->ring_mot = m;
     if (!d || !m) return;
     rp_end();
     enc_b_copy_texture(blit(), dep, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(dep.width, dep.height, 1), d, 0, 0, MTLOriginMake(0, 0, 0));
-    if (mot) enc_b_copy_texture(blit(), mot, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(mot.width, mot.height, 1), m, 0, 0, MTLOriginMake(0, 0, 0));
+    if (mot && !resample) enc_b_copy_texture(blit(), mot, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(mot.width, mot.height, 1), m, 0, 0, MTLOriginMake(0, 0, 0));
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    if (resample) {
+        id<MTLBuffer> pb = nil; size_t po = arena_alloc(sizeof(fg_rs_params), &pb);
+        if (!pb) return;
+        fg_rs_params *p = (fg_rs_params *)((uint8_t *)pb.contents + po);
+        float inv_sw = 1.0f / (float)mot.width, inv_sh = 1.0f / (float)mot.height;
+        *p = (fg_rs_params){
+            .mox = (float)mofs[0], .moy = (float)mofs[1],
+            .sx = (float)rs_ow / (float)cw, .sy = (float)rs_oh / (float)ch,
+            .inv_sw = inv_sw, .inv_sh = inv_sh,
+            .iw = (uint32_t)cw, .ih = (uint32_t)ch,
+            .min_u = ((float)mofs[0] + 0.5f) * inv_sw, .min_v = ((float)mofs[1] + 0.5f) * inv_sh,
+            .max_u = ((float)mofs[0] + (float)rs_ow - 0.5f) * inv_sw, .max_v = ((float)mofs[1] + (float)rs_oh - 0.5f) * inv_sh,
+        };
+        MTL4VisibilityOptions vis = resource_vis();
+        id<MTLComputePipelineState> pso = g_fg_rs_pso; id<MTL4ArgumentTable> at = g_fg_rs_at; id<MTLSamplerState> samp = g_fg_rs_samp;
+        NSUInteger rw = cw, rh = ch, tw = 16, th = 16;
+        if (tw * th > pso.maxTotalThreadsPerThreadgroup) { tw = 8; th = 8; }
+        rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
+            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:vis];
+            [ce setComputePipelineState:pso];
+            [ce setArgumentTable:at];
+            [at setTexture:mot.gpuResourceID atIndex:0];
+            [at setTexture:m.gpuResourceID atIndex:1];
+            [at setSamplerState:samp.gpuResourceID atIndex:0];
+            [at setAddress:pb.gpuAddress + po atIndex:0];
+            [ce dispatchThreadgroups:MTLSizeMake((rw + tw - 1) / tw, (rh + th - 1) / th, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+            [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+            [ce endEncoding];
+        });
+        atomic_store_explicit(&g_last_end_relaxed, 0, memory_order_relaxed);
+    }
     NSUInteger iw = MIN(d.width, m.width), ih = MIN(d.height, m.height);
     os_unfair_lock_lock(&g_fg_lk);
-    s->dep = d; s->mot = m; s->cw = MIN(cw, iw); s->ch = MIN(ch, ih); s->dox = dofs[0]; s->doy = dofs[1]; s->mox = mot ? mofs[0] : 0; s->moy = mot ? mofs[1] : 0;
+    s->dep = d; s->mot = m; s->cw = MIN(cw, iw); s->ch = MIN(ch, ih); s->dox = dofs[0]; s->doy = dofs[1]; s->mox = (mot && !resample) ? mofs[0] : 0; s->moy = (mot && !resample) ? mofs[1] : 0;
     s->iw = iw; s->ih = ih; s->mvx = mvx; s->mvy = mvy; s->jx = jx; s->jy = jy; s->rev = rev; s->reset = reset; s->path = path; s->v = v;
     NSUInteger key[6] = {d.pixelFormat, m.pixelFormat, iw, ih, (NSUInteger)path, 0}; memcpy(s->key, key, sizeof key);
     os_unfair_lock_unlock(&g_fg_lk);
     atomic_store(&g_fg_cap_v, v); atomic_store_explicit(&g_fg_captured, 1, memory_order_relaxed); g_fg_cap_idle_n = 0;
     static int said[3]; if (!said[path]++) MLOG("frame generation: first capture on the %s path, depth %lux%lu format %lu, motion %lux%lu format %lu%s, content %lux%lu, motion scale %g, %g, depth %s",
         path == FG_PATH_DLSS ? "DLSS" : "NDSR", (unsigned long)dep.width, (unsigned long)dep.height, (unsigned long)dep.pixelFormat, (unsigned long)m.width, (unsigned long)m.height,
-        (unsigned long)m.pixelFormat, mot ? "" : " (zero motion)", (unsigned long)cw, (unsigned long)ch, mvx, mvy, rev ? "reversed" : "forward");
+        (unsigned long)m.pixelFormat, resample ? " (resampled)" : mot ? "" : " (zero motion)", (unsigned long)cw, (unsigned long)ch, mvx, mvy, rev ? "reversed" : "forward");
 }
-// Path (a): DLSS evaluated through MetalFX's temporal scaler (dlss_eval). Motion at the output's size (no MVLowRes) is not taken (see the top)
-static void fg_capture_dlss(const p_dlss *a, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger iw, NSUInteger ih, int reset) {
+static void fg_capture(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger cw, NSUInteger ch, const NSUInteger dofs[2], const NSUInteger mofs[2], float mvx, float mvy, float jx, float jy, int rev, int reset) {
+    fg_capture_ex(path, dep, mot, cw, ch, dofs, mofs, mvx, mvy, jx, jy, rev, reset, 0, 0);
+}
+// Path (a): DLSS evaluated through MetalFX's temporal scaler (dlss_eval). Full-res motion (!(flags & MV_LOW_RES)) is resampled to iw x ih and scaled into input pixels
+static void fg_capture_dlss(const p_dlss *a, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh, int reset) {
     enum { MV_LOW_RES = 1 << 1, DEPTH_INVERTED = 1 << 3 };
-    if (!(a->flags & MV_LOW_RES)) { static int once; if (!once++) MLOG("frame generation: DLSS motion at the output's size (flags %#x) is not taken; no generated frames on this network", a->flags); return; }
     if (!fg_cap_wanted()) { fg_cap_idle(); return; }
+    int low_res = (a->flags & MV_LOW_RES) != 0;
     NSUInteger dofs[2] = {(NSUInteger)a->base[DLSS_DEPTH][0], (NSUInteger)a->base[DLSS_DEPTH][1]}, mofs[2] = {(NSUInteger)a->base[DLSS_MOTION][0], (NSUInteger)a->base[DLSS_MOTION][1]};
-    fg_capture(FG_PATH_DLSS, dep, mot, iw, ih, dofs, mofs, a->mv[0], a->mv[1], fg_jitter() ? a->jitter[0] : 0, fg_jitter() ? a->jitter[1] : 0, (a->flags & DEPTH_INVERTED) != 0, reset);
+    float mvx = a->mv[0], mvy = a->mv[1];
+    fg_dlss_mv_scale(a->mv[0], a->mv[1], iw, ih, ow, oh, low_res, &mvx, &mvy);
+    if (!low_res) {
+        static int once;
+        if (!once++) MLOG("frame generation: DLSS full-resolution motion (%lux%lu -> %lux%lu, flags %#x) resampled to input size (scale %g, %g -> %g, %g)",
+                          (unsigned long)ow, (unsigned long)oh, (unsigned long)iw, (unsigned long)ih, a->flags, a->mv[0], a->mv[1], mvx, mvy);
+    }
+    fg_capture_ex(FG_PATH_DLSS, dep, mot, iw, ih, dofs, mofs, mvx, mvy, fg_jitter() ? a->jitter[0] : 0, fg_jitter() ? a->jitter[1] : 0, (a->flags & DEPTH_INVERTED) != 0, reset, low_res ? 0 : ow, low_res ? 0 : oh);
 }
-// Path (b): the scene depth, the last depth attachment this frame drew into (rp_begin_ex), kept with its clear value
+// Path (b): the scene depth, the last depth attachment this frame drew into (rp_begin_ex), kept with its clear value, plus structurally-detected 2-channel velocity buffers
 enum { FG_DC = 4 };
 static __strong id<MTLTexture> g_fg_dc_t[FG_DC]; static float g_fg_dc_clear[FG_DC]; static uint64_t g_fg_dc_frame[FG_DC];   // the newest last; submit thread only
 static int g_fg_dc_n;
@@ -187,6 +360,22 @@ static void fg_depth_seen(id<MTLTexture> t, int cleared, double clear) {
     if (g_fg_dc_n == FG_DC) fg_dc_drop(0);
     g_fg_dc_t[g_fg_dc_n] = t; g_fg_dc_clear[g_fg_dc_n] = cv; g_fg_dc_frame[g_fg_dc_n++] = atomic_load(&g_cur_frame);
 }
+static __strong id<MTLTexture> g_fg_vc_t[FG_DC]; static int g_fg_vc_cleared[FG_DC]; static uint64_t g_fg_vc_frame[FG_DC];   // newest last; submit thread only
+static int g_fg_vc_n;
+static void fg_vc_drop(int i) { for (; i + 1 < g_fg_vc_n; i++) { g_fg_vc_t[i] = g_fg_vc_t[i + 1]; g_fg_vc_cleared[i] = g_fg_vc_cleared[i + 1]; g_fg_vc_frame[i] = g_fg_vc_frame[i + 1]; } g_fg_vc_t[--g_fg_vc_n] = nil; }
+static int fg_depth_size_match(NSUInteger w, NSUInteger h) {
+    if (!g_fg_dc_n) return 0;
+    uint64_t f = atomic_load(&g_cur_frame);
+    int last = g_fg_dc_n - 1;
+    return g_fg_dc_frame[last] == f && g_fg_dc_t[last] && g_fg_dc_t[last].width == w && g_fg_dc_t[last].height == h;
+}
+static void fg_velocity_seen(id<MTLTexture> t, int cleared) {
+    if (!t || t.sampleCount != 1 || t.textureType != MTLTextureType2D) return;
+    int cl = cleared != 0;
+    for (int i = 0; i < g_fg_vc_n; i++) if (g_fg_vc_t[i] == t) { cl |= g_fg_vc_cleared[i]; fg_vc_drop(i); break; }
+    if (g_fg_vc_n == FG_DC) fg_vc_drop(0);
+    g_fg_vc_t[g_fg_vc_n] = t; g_fg_vc_cleared[g_fg_vc_n] = cl; g_fg_vc_frame[g_fg_vc_n++] = atomic_load(&g_cur_frame);
+}
 static void fg_capture_ndsr(NvShader *cs) {
     if (!up_mfx_named(cs)) return;
     uint32_t v[8]; memcpy(v, S.push[1], sizeof v);   // the input rectangle (origin, last texel relative to it), then the output's
@@ -196,8 +385,23 @@ static void fg_capture_ndsr(NvShader *cs) {
     NSUInteger x = v[0], y = v[1], w = (NSUInteger)v[2] + 1, h = (NSUInteger)v[3] + 1;
     for (int i = g_fg_dc_n - 1; i >= 0; i--) {   // the newest depth of this frame that covers the input rectangle in its shape (not a shadow map, not a half-size buffer)
         id<MTLTexture> t = g_fg_dc_t[i]; if (g_fg_dc_frame[i] != f) continue;
-        double ra = (double)t.width / t.height, rr = (double)(x + w) / (y + h);
-        if (t.width < x + w || t.height < y + h || fabs(ra / rr - 1) > 0.1) continue;
+        if (!fg_rect_aspect_match(t.width, t.height, x, y, w, h)) continue;
+        id<MTLTexture> vel = nil;
+        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {   // prefer a real structural engine velocity buffer; fall back to zero motion only when none was captured
+            id<MTLTexture> vt = g_fg_vc_t[j];
+            if (g_fg_vc_frame[j] == f && vt && vt.width == t.width && vt.height == t.height) vel = vt;
+        }
+        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+            id<MTLTexture> vt = g_fg_vc_t[j];
+            if (g_fg_vc_frame[j] == f && vt && fg_rect_aspect_match(vt.width, vt.height, x, y, w, h)) vel = vt;
+        }
+        if (vel) {
+            float vsx = 1.0f, vsy = 1.0f; fg_vel_scale(&vsx, &vsy);
+            NSUInteger o[2] = {x, y};
+            static int vel_once; if (!vel_once++) MLOG("frame generation: NDSR %s auto-captured velocity buffer %lux%lu format %lu (scale %g, %g)", cs->key, (unsigned long)vel.width, (unsigned long)vel.height, (unsigned long)vel.pixelFormat, vsx, vsy);
+            fg_capture(FG_PATH_NDSR, t, vel, w, h, o, o, vsx, vsy, 0, 0, g_fg_dc_clear[i] == 0, 0);
+            return;
+        }
         if (!fg_motion_zero()) { static int once; if (!once++) MLOG("frame generation: NDSR %s found the scene depth %lux%lu, but no motion (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", cs->key, (unsigned long)t.width, (unsigned long)t.height); return; }
         NSUInteger o[2] = {x, y}, zo[2] = {0, 0};
         fg_capture(FG_PATH_NDSR, t, nil, w, h, o, zo, 1, 1, 0, 0, g_fg_dc_clear[i] == 0, 0);
@@ -205,7 +409,7 @@ static void fg_capture_ndsr(NvShader *cs) {
     }
     static int once; if (!once++) MLOG("frame generation: NDSR %s: no depth attachment of this frame covers its %lux%lu input; real frames only", cs->key, (unsigned long)w, (unsigned long)h);
 }
-// The capture ring's textures, the zero-motion texture and the depth attachments path (b) remembers, let go: on the submit thread, where captures are made (FG_IDLE_FRAMES frames
+// The capture ring's textures, the zero-motion texture and the depth/velocity attachments path (b) remembers, let go: on the submit thread, where captures are made (FG_IDLE_FRAMES frames
 // without one, or a memory trim at a submission's start), or with it stopped (the trim going to the background). A slot the display link is encoding a generated frame from is
 // kept; the rest wait for fence, which no generated frame committed before outlasts on the queue. The next capture makes them again. Returns the bytes, *n the textures
 static uint64_t fg_ring_release(uint64_t fence, int *n) {
@@ -223,6 +427,8 @@ static uint64_t fg_ring_release(uint64_t fence, int *n) {
     for (int i = 0; i < k; i++) { b += drop[i].allocatedSize; defer_obj_at(drop[i], 0, fence); }
     for (int i = 0; i < g_fg_dc_n; i++) g_fg_dc_t[i] = nil;   // the game's own depth textures, which a reference here kept alive
     g_fg_dc_n = 0;
+    for (int i = 0; i < g_fg_vc_n; i++) g_fg_vc_t[i] = nil;   // the game's own velocity textures
+    g_fg_vc_n = 0;
     *n = k; return b;
 }
 // An upscale not captured (fg_cap_wanted said no; submit thread): after FG_IDLE_FRAMES frames of them in a row the ring goes (a long step-aside: Battery Saver, heat)
@@ -268,6 +474,9 @@ static int fg_keeps_60hz(void) {
     if (!fg_supported() || !atomic_load_explicit(&g_fg_captured, memory_order_relaxed) || fg_power_why()) return 0;
     os_unfair_lock_lock(&g_fg_lk); int failed = g_fg_fi.state == 3; os_unfair_lock_unlock(&g_fg_lk);
     return !failed;
+}
+static int fg_keeps_120hz(void) {
+    return fg_120_on() && front_screen_capable_fps() >= 120 && fg_keeps_60hz();
 }
 // What the display link's side made, let go after FG_IDLE_FRAMES frames it took without a generated frame, at a memory trim while it is not generating, or going to the background
 // (fg_trim): G's output, the crop copy and the window-sized texture, its command allocators, command buffers and uv buffers, and the interpolator (one MetalFX did not make, or
@@ -529,10 +738,12 @@ static int fg_present_gen(const pq_item *it, uint64_t ticket, id<CAMetalDrawable
 static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawable> dr, double target_ts) {
     id<MTLTexture> src = (__bridge id<MTLTexture>)it->src;   // resolved at enqueue (present_enqueue), never on the display link's thread
     int power = fg_power_why();
-    fg_in in = {.enabled = power != FG_OFF, .supported = fg_supported(), .movie = dm_movie_playing(), .menu = atomic_load(&g_fg_hold) || dm_front_menu_now(), .period = (int)lround(it->period * 60.0),
-                .link_mode = g_dm_present_link == 1 ? g_link_mode : 0, .rescue = atomic_load(&g_rescue_mode) != 0, .thermal = power == FG_THERMAL, .battery = power == FG_BATTERY,
+    int link_rate = g_link_mode == 2 ? 120 : 60;
+    fg_in in = {.enabled = power != FG_OFF, .supported = fg_supported(), .movie = dm_movie_playing(), .menu = atomic_load(&g_fg_hold) || dm_front_menu_now(), .period = (int)lround(it->period * (double)link_rate),
+                .link_mode = (g_dm_present_link == 1 || g_dm_present_link == 2) ? g_link_mode : 0, .rescue = atomic_load(&g_rescue_mode) != 0, .thermal = power == FG_THERMAL, .battery = power == FG_BATTERY,
                 .fps30 = mtl_fps_target() == 30,
-                .snap = it->snap_v != 0, .upscale = it->fg_v != 0};
+                .snap = it->snap_v != 0, .upscale = it->fg_v != 0,
+                .fps60 = fg_120_on() && mtl_fps_target() == 60};
     uint64_t prev = atomic_exchange(&g_fg_prev_ticket, ticket); in.history = prev && ticket == prev + 1;
     pthread_mutex_lock(&g_shotq_mu); in.shot = g_nshotq > 0 || g_grab_cb != nil; pthread_mutex_unlock(&g_shotq_mu);
     fg_cap c = {0}; fg_cap *s = it->fg_v ? &g_fg_cap[it->fg_v % FG_RING] : NULL;
@@ -552,7 +763,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     int retry = 0;
     if (src && c.v) { os_unfair_lock_lock(&g_fg_lk); retry = g_fg_fi.state == 3 && memcmp(g_fg_fi.key, key, sizeof key) != 0; os_unfair_lock_unlock(&g_fg_lk); }
     fg_in can = in; can.ready = 1; can.history = 1; can.failed = 0;
-    if (retry) { can.link_mode = 1; can.rescue = 0; can.period = 2; }
+    if (retry) { can.link_mode = (can.fps60 && !can.fps30) ? 2 : 1; can.rescue = 0; can.period = 2; }
     id<MTL4FXFrameInterpolator> fi = src && c.v && fg_why(&can) == FG_GEN ? fg_interp_for(key, &in.failed) : nil;
     in.ready = fi != nil;
     fg_out o = fg_decide(&g_fg_gate, &in);
@@ -659,22 +870,24 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
 // The frame present_enqueue queues: the newest capture since the last present (this frame's upscale), 0 when none came (present_enqueue's thread)
 static uint64_t fg_frame_capture(void) { static uint64_t last; uint64_t v = atomic_load(&g_fg_cap_v); if (v == last) return 0; last = v; return v; }
 static pq_item g_fg_pend_it;
+static int g_fg_pend_link_mode;
 // A real frame shown after its generated frame reaches the screen one tick after the tick that took it. The per-ticket records follow it: the link's (g_link_ring: its target is
 // the tick that shows F, so @pres_at_ms - @link_target_ms stays how late the system showed it), and this shift (under g_pq_mu, read 8 presents later as g_pres is), which
 // hle_nvn.c takes out of the real frames' on-screen intervals (pres_shifted_ms: the frame step's screen verdict, the dropped frames, Vitals' gap, @presented_ms). Without it each
 // switch between generated and real frames read as a late frame (three ticks) and a short one (one tick), though a picture was on screen at every tick
 typedef struct { uint64_t n; double s; } fg_shift_ent;
 static fg_shift_ent g_fg_shift[PRING];
-static void fg_shift_note(uint64_t ticket) { g_fg_shift[ticket % PRING] = (fg_shift_ent){ticket, 1.0 / 60}; }   // one tick of the 60 Hz link, the only one it generates on
+static void fg_shift_note_mode(uint64_t ticket, int link_mode) { g_fg_shift[ticket % PRING] = (fg_shift_ent){ticket, fg_tick_shift_sec(link_mode)}; }   // one tick of the active display link (1/60 s or 1/120 s)
+static void fg_shift_note(uint64_t ticket) { fg_shift_note_mode(ticket, g_link_mode); }
 double mtl_presented_shift(uint64_t n) { if (!fg_on()) return 0; fg_shift_ent e = g_fg_shift[n % PRING]; return e.n == n ? e.s : 0; }   // seconds; 0 for a frame shown on its own tick
 // The display link's tick, under g_pq_mu with a real frame pending behind the generated frame the tick before showed: shows it on this tick (dr, at target_ts; cb the callback's
 // time), before the hold and before a newer frame, and unlocks g_pq_mu. Returns 0 (still locked) when the link is not the one that showed the generated frame (stopped or rescued:
 // the present thread takes the pending frame first, present_main)
 static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) {
     if (!g_dm_present_link || g_rescue_mode || fg_tick(&g_fg_seq, 0, 0, 0) != FG_A_PENDING) return 0;
-    pq_item it = g_fg_pend_it; g_fg_pend_it.src = NULL; uint64_t ticket = g_fg_seq.ticket; g_link_it_tin = it.t_in;   // this copy owns its texture now
+    pq_item it = g_fg_pend_it; g_fg_pend_it.src = NULL; uint64_t ticket = g_fg_seq.ticket; int lm = g_fg_pend_link_mode ? g_fg_pend_link_mode : g_link_mode; g_fg_pend_link_mode = 0; g_link_it_tin = it.t_in;   // this copy owns its texture now
     link_ent *le = &g_link_ring[ticket % PRING]; if (le->n == ticket) { le->target = target_ts; le->lead_ms = (target_ts - cb) * 1e3; }   // ticks and gap stay the take tick's
-    fg_shift_note(ticket);
+    fg_shift_note_mode(ticket, lm);
     pthread_mutex_unlock(&g_pq_mu);
     int submitted; @autoreleasepool { submitted = pq_present(&it, ticket, dr, target_ts); }
     if (rep_on()) rep_note(&it, ticket, submitted);   // the present repeat shows this real frame again on the ticks after it that take no frame (a hitch, a clock kick's hold)
@@ -684,6 +897,7 @@ static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) 
 // Under g_pq_mu: a pending real frame that will not be shown (a suspend, a discard, a stall): counted as dropped, its texture unpinned. Returns its ticket (0: none)
 static uint64_t fg_drop_pending_locked(void) {
     uint64_t t = fg_flush(&g_fg_seq);
+    g_fg_pend_link_mode = 0;
     if (t) { g_pres[t % PRING] = (pres_ent){t, -1}; pq_release(&g_fg_pend_it); g_link_dropped++; if (g_pq_done < t) g_pq_done = t; atomic_store(&g_fg_prev_ticket, 0); pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); }
     return t;
 }

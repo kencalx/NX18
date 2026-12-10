@@ -444,13 +444,14 @@ class GhostTable(unittest.TestCase):   # the finalized-texture table's size (nvn
             rc, out = header(f'ghost_table\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('ghost_table must be a number of textures from 64 to 8192', out, v)
 
-    def test_profiles_that_set_it(self):   # Ocarina of Time alone, and it names the key in its note; Persona 4 Golden keeps the default
+    def test_profiles_that_set_it(self):   # Professor Layton and Ocarina of Time, each naming the key in its note; Persona 4 Golden keeps the default
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[0] == 'ghost_table' for l in tsv.read_text(encoding='utf-8').splitlines())]
-        self.assertEqual(on, ['0400486024DEC000'])
-        self.assertEqual(self.macro('', '0400486024DEC000'), ['#define DM_GAME_GHOST_TABLE 4096'])
+        self.assertEqual(on, ['01007E301AA90000', '0400486024DEC000'])
+        for gid in on:
+            self.assertEqual(self.macro('', gid), ['#define DM_GAME_GHOST_TABLE 4096'], gid)
+            self.assertIn('ghost_table', (REPO / 'dm/games' / gid / 'README.md').read_text(encoding='utf-8'), gid)
         self.assertEqual(self.macro('', '010062B01525C000'), ['#define DM_GAME_GHOST_TABLE 512'])
-        self.assertIn('ghost_table', (REPO / 'dm/games/0400486024DEC000/README.md').read_text(encoding='utf-8'))
 
 
 class UploadSlots(unittest.TestCase):   # upload batch slots in rotation (nvn_mtl.m up_slots_pick; DM_NVN_UP_SLOTS overrides; adapted from MacNativeGames 6ecb27c1)
@@ -483,7 +484,8 @@ class UploadSlots(unittest.TestCase):   # upload batch slots in rotation (nvn_mt
               if any(l.split('\t')[0] == 'upload_slots' for l in tsv.read_text(encoding='utf-8').splitlines())]
         self.assertEqual(on, want)
         for gid in want:
-            self.assertEqual(self.macro('', gid), ['#define DM_GAME_UPLOAD_SLOTS 8'], gid)
+            expected = 16 if gid == '0400486024DEC000' else 8
+            self.assertEqual(self.macro('', gid), [f'#define DM_GAME_UPLOAD_SLOTS {expected}'], gid)
             self.assertIn('upload_slots', (REPO / 'dm/games' / gid / 'README.md').read_text(encoding='utf-8'), gid)
         self.assertEqual(self.macro('', '0100F2C0115B6000'), ['#define DM_GAME_UPLOAD_SLOTS 3'])
         self.assertEqual(self.macro('', '040015100B514001'), ['#define DM_GAME_UPLOAD_SLOTS 3'])

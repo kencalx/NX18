@@ -66,6 +66,18 @@ static int nvn_counting(void) {
     if (v < 0) { const char *e = getenv("DM_NVN_COUNT"), *c = getenv("DM_NVN_TSV_CALLS"), *t = getenv("DM_NVN_TSV"); v = (e && atoi(e)) || (t && *t && !(c && !atoi(c))); }
     return v;
 }
+// Master diagnostic verbosity switch (DM_DIAG): 0 / off / unset = lean runtime; any other non-empty value = full diagnostic logging.
+// Distinct name from nvn_mtl.m's mtl_diag_on() because unit tests (e.g. t_wait_event.m) include both files in one translation unit.
+static int hle_diag_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_DIAG"); on = e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0; }
+    return on;
+}
+static int longframe_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && (!strcmp(e, "0") || !strcmp(e, "off"))); }
+    return on;
+}
 extern const char *nvn_names[NVN_NFUNC];
 extern void nvn_unimpl_entry(void);
 extern void nvn_prof_entry(void);
@@ -2608,7 +2620,7 @@ static pthread_cond_t g_susp_cv = PTHREAD_COND_INITIALIZER;
 static int g_susp, g_inflight_api;
 __thread _Atomic int dm_host_work;   // see dm.h (defined here: the graphics unit tests compile this file but not hle_thread.c)
 static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); dm_host_work++; }
-static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
+static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; if (g_susp && !g_inflight_api) pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
 void dm_gfx_enter(void) { gfx_enter(); }   // the same gate from outside the NVN calls: t_pso_archive's draw under way that never leaves (DM_TEST_STUCK_DRAW)
 void dm_gfx_leave(void) { gfx_leave(); }
 // Time spent suspended (the app in the background; a minimized Mac window): in all before the current stay, and when that stay began (0 = none). A frame across a stay is time
@@ -2761,6 +2773,7 @@ void dm_gfx_inactive(int on) { mtl_pso_guard_away(2, on); }
 // The host's graceful exit begins (hle_lifecycle.c, its first step, before the waits that come before dm_gfx_suspend and before its 1.5 s fallback can end it): only the crash
 // guard takes it, so a start that ends there is no crash of the archive
 void dm_gfx_exiting(void) { mtl_pso_guard_away(4, 1); }
+static void lean_summary(uint64_t frame, int force);
 void dm_gfx_suspend(int on) {
     mtl_pso_guard_away(1, on);   // first, before any wait (the graphics calls, the drain and its 3 s limit, a resume's retry): a start that ends while the app is in the background
                                  // (swiped away, jetsam) or while a stuck drain holds it is no crash of the bundled pipeline archive
@@ -2809,6 +2822,7 @@ void dm_gfx_suspend(int on) {
         return;
     }
     pthread_mutex_lock(&g_susp_mu); g_susp_stuck = 0; pthread_mutex_unlock(&g_susp_mu);
+    if (!hle_diag_on()) { uint64_t f = dm_nvn_frame_count(); if (f > 0) lean_summary(f, 1); }
     mtl_arch_save(0, 0); LOG("[nvn] graphics suspended: in-flight GPU work drained"); if (mtl_bg_trim_on()) dm_gfx_trim(3);
     mtl_bg_purge(1);   // after the trim: what can be made again is marked purgeable, the GPU drained and the gate closed (nvn_mtl.m, DM_NVN_BG_PURGE)
     // The pipeline archive starts writing what it holds: a process in the background may be ended without a word (iOS), and a prewarm's captures wait for a full period. Then, with the gate closed and nothing in flight, the idle caches go
@@ -3395,11 +3409,18 @@ static void dump_frame(void) {
 counts_done:
     // Every 300 frames read resident memory and hand it to the graphics layer to print the memory readout line (mtl_mem_stat, low frequency, capped). Memory watchdog: when resident memory exceeds the cap, log a failure and exit on its own. On by default only on the Mac host (24 GB: runaway host memory
     // drags the whole machine into a kernel panic, which happened twice with other programs on the same machine), or set for tests with DM_MEM_CAP_GB=<integer>; the player's iOS app has no cap (exiting before the system kills it is pointless and only adds another kind of crash)
-    if (g_frame % 300 == 0) { task_vm_info_data_t vi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS) { unsigned long long mb = (unsigned long long)(vi.phys_footprint >> 20); void mtl_mem_stat(unsigned long long, unsigned long long); mtl_mem_stat(g_frame, mb);
-            static long cap = -1; if (cap < 0) { const char *e = getenv("DM_MEM_CAP_GB"); cap = e ? atol(e) : DM_MEM_CAP_DEFAULT_GB; }
-            if (cap > 0 && mb > (unsigned long long)cap * 1024) { LOG("[RED] memory watchdog: resident %llu MB over the limit of %ld GB (frame %llu), exiting", mb, cap, (unsigned long long)g_frame); _exit(86); } }
-        void mtl_ghost_stat(unsigned long long); mtl_ghost_stat(g_frame); }   // the finalized-texture table's line beside it (nvn_mtl.m): puts, thrash, evictions and their cost per frame
+    if (g_frame % 300 == 0) {
+        static long cap = -1; if (cap < 0) { const char *e = getenv("DM_MEM_CAP_GB"); cap = e ? atol(e) : DM_MEM_CAP_DEFAULT_GB; }
+        if (hle_diag_on() || cap > 0) {
+            task_vm_info_data_t vi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS) {
+                unsigned long long mb = (unsigned long long)(vi.phys_footprint >> 20);
+                if (hle_diag_on()) { void mtl_mem_stat(unsigned long long, unsigned long long); mtl_mem_stat(g_frame, mb); }
+                if (cap > 0 && mb > (unsigned long long)cap * 1024) { LOG("[RED] memory watchdog: resident %llu MB over the limit of %ld GB (frame %llu), exiting", mb, cap, (unsigned long long)g_frame); _exit(86); }
+            }
+        }
+        if (hle_diag_on()) { void mtl_ghost_stat(unsigned long long); mtl_ghost_stat(g_frame); }   // the finalized-texture table's line beside it (nvn_mtl.m): puts, thrash, evictions and their cost per frame
+    }
     dm_guest_frame_tick();   // Deterministic guest clock (DM_DETCLOCK, host hle_os.c): each present advances a fixed step; a no-op when not enabled
     dm_cheats_present();   // Atmosphère cheat files (hle_cheats.c): enabled cheats apply once per presented frame; the ~60 Hz idle thread only covers gaps
 }
@@ -3825,11 +3846,41 @@ static void vitals_tick(void) {
     }
     t0 = t; e0 = e; cpu0 = cpu; p0 = p; g0 = g; fg0 = fg; ok0 = ok; g_vit_frames = 0; g_vit_gap_us10 = 0;
 }
+static int drs_gpu_wanted(void);
+static int clock_kick_wanted(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_CLOCK_KICK"); int ms = e ? atoi(e) : DM_GAME_CLOCK_KICK; v = (ms >= 20 && ms <= 300); }
+    return v;
+}
+static int clock_rescue_wanted(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_CLOCK_RESCUE");
+        int l = scale_lever(), on = l != SCALE_NONE && !(e && *e == '0');
+        if (on && l == SCALE_STRETCH && !(e && (!strcmp(e, "cool") || !strcmp(e, "classic")))) on = 0;
+        if (on && !e) { const char *ke = getenv("DM_CLOCK_KICK"); int kick = ke ? atoi(ke) : DM_GAME_CLOCK_KICK; if (kick > 0) on = 0; }
+        v = on;
+    }
+    return v;
+}
+static int gpu_probe_wanted(void) {
+    static int env = -2;   // -2 unread, -1 unset, 0 explicit off, 1 explicit on
+    if (env == -2) {
+        const char *e = getenv("DM_GPU_PROBE");
+        if (!e || !*e) env = -1;
+        else env = (strcmp(e, "0") != 0 && strcmp(e, "off") != 0) ? 1 : 0;
+    }
+    if (env >= 0) return env;
+    return hle_diag_on() || dm_power_detail_on() || clock_kick_wanted() || clock_rescue_wanted() || drs_gpu_wanted();
+}
 static void power_tick(uint64_t frame) {
     vitals_tick();   // its own window and gate (Vitals or the in-game menu), whatever the power detail
+    uint64_t t = now_ns();
+    { static uint64_t pt0;
+      if (!pt0 || t - pt0 >= 1000000000ull) { pt0 = t; if (gpu_probe_wanted()) mtl_gpu_probe_tick(); } }   // decoupled from DM_POWER_DETAIL: feeds active consumers or diagnostics once per second
     if (!dm_power_detail_on()) return;
     static uint64_t t0, f0, c0, d0; static nvn_pd p0; static int ok0;
-    uint64_t t = now_ns(), chk = atomic_load_explicit(&g_acq_chk, memory_order_relaxed), dem = atomic_load_explicit(&g_acq_dem, memory_order_relaxed);
+    uint64_t chk = atomic_load_explicit(&g_acq_chk, memory_order_relaxed), dem = atomic_load_explicit(&g_acq_dem, memory_order_relaxed);
     if (t0 && t - t0 < 1000000000ull) return;
     nvn_pd p; int ok = nvn_pd_read(&p);
     if (!t0) { mtl_perf_profile_watch(); g_tick_span_end = 0; }   // the first tick: the union starts afresh, with no end left from frames before the baseline
@@ -3838,7 +3889,6 @@ static void power_tick(uint64_t frame) {
         char b[640]; nvn_pd_tick_text(b, sizeof b, ok && ok0 ? &p0 : NULL, &p, (t - t0) / 1e9, frame - f0, g_tick_gpu_ms, g_tick_span_ms, chk - c0, dem - d0);
         LOG("[nvn] power tick at %.1f s, frame %llu: %s", (t - g_t0_ns) / 1e9, (unsigned long long)frame, b);
     }
-    mtl_gpu_probe_tick();   // the GPU probe, every other tick (nvn_mtl.m)
     t0 = t; f0 = frame; c0 = chk; d0 = dem; p0 = p; ok0 = ok; g_tick_gpu_ms = g_tick_span_ms = 0;
 }
 static _Atomic uint64_t g_discard_color, g_discard_ds; static _Atomic uint32_t g_discard_cmask;   // nvnCommandBufferDiscard* calls so far, and the colour targets named (bit i: target i; an index out of range in bit 31)
@@ -4095,6 +4145,44 @@ static void tsummary(uint64_t frame) {
         if (w != pw || l != pl) LOG("[nvn] sparse texture checks: page-table walks %llu, from the change log %llu (DM_NVN_SPARSE_LOG %s)", (unsigned long long)(w - pw), (unsigned long long)(l - pl), on ? "on" : "off");
         pw = w; pl = l; }
     memset(g_tn, 0, sizeof g_tn);
+}
+static void lean_summary(uint64_t frame, int force) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t last_ns, last_f;
+    static unsigned win_drop;
+    static double win_p99;
+    pthread_mutex_lock(&mu);
+    if (!force) {
+        unsigned n = g_presn < TWIN ? g_presn : TWIN, k = 0, drop = 0; double v[TWIN];
+        for (unsigned i = 0; i < n; i++) {
+            double x = g_pres_iv[i];
+            if (x < 0) drop++;
+            else if (x > 0) { v[k++] = x; drop += x > g_pres_exp[i] * 1.5; }
+        }
+        double p99 = 0;
+        if (k) { qsort(v, k, sizeof *v, dcmp); p99 = v[(k * 99) / 100 < k ? (k * 99) / 100 : k - 1]; }
+        else {
+            unsigned tn = g_tn[0] < TWIN ? g_tn[0] : TWIN;
+            if (tn) { memcpy(v, g_tw[0], tn * sizeof *v); qsort(v, tn, sizeof *v, dcmp); p99 = v[(tn * 99) / 100 < tn ? (tn * 99) / 100 : tn - 1]; }
+        }
+        win_drop += drop;
+        if (p99 > win_p99) win_p99 = p99;
+        g_presn = 0; memset(g_ui_pw, 0, sizeof g_ui_pw); memset(g_ui_tw, 0, sizeof g_ui_tw); memset(g_tn, 0, sizeof g_tn);
+    }
+    uint64_t now = now_ns();
+    if (!last_ns) last_ns = g_t0_ns ? g_t0_ns : now;
+    uint64_t dt_ns = now > last_ns ? now - last_ns : 0;
+    if ((!force && dt_ns < 60000000000ull) || (force && frame <= last_f)) { pthread_mutex_unlock(&mu); return; }
+    double dt_s = dt_ns > 0 ? dt_ns / 1e9 : 0.0;
+    double fps = dt_s > 0.0 && frame > last_f ? (double)(frame - last_f) / dt_s : 0.0;
+    double elapsed = g_t0_ns && now > g_t0_ns ? (now - g_t0_ns) / 1e9 : 0.0;
+    unsigned drop_out = win_drop; double p99_out = win_p99;
+    last_ns = now; last_f = frame; win_drop = 0; win_p99 = 0;
+    pthread_mutex_unlock(&mu);
+    task_vm_info_data_t vi; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
+    double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : -1;
+    LOG("[nvn] summary at %.0f s, frame %llu: %.1f fps, p99 %.2f ms, dropped %u; footprint %.0f MiB; thermal %d",
+        elapsed, (unsigned long long)frame, fps, p99_out, drop_out, fp, dm_thermal_now());
 }
 // DM_SLOWFRAME=1 (test switch, read over the log port on a real device): per-frame timings are first stored in a ring of the last 16 frames; dropped frames are judged 8 frames late (GPU / on-screen present times are back by then),
 // and only for dropped frames is one line "[slowframe]\t<frame number>\t@<name>=<value>..." written to the log, plus one denominator line every 300 frames. No per-frame file is written: the log tee fsyncs every line, and writing line by line would disturb the readings
@@ -5079,6 +5167,11 @@ static int drs_scale_on(void) {
     const int l = scale_lever(); if (l != SCALE_STRETCH && l != SCALE_LIVE) return 0;
     char e[8]; return !(front_env_copy("DM_DRS_GPU_SCALE", e, sizeof e) && !strcmp(e, "0"));
 }
+static int drs_gpu_wanted(void) {
+    const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
+    if (!stub && !drs_scale_on()) return 0;
+    return drs_gpu_on();
+}
 static double drs_target_fps(void) {
     float page = 0; int fixed = 0;
     if (dm_fps_state) { memcpy(&page, dm_fps_state, sizeof page); fixed = (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED); }
@@ -5439,8 +5532,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
             r->make_ms = ((lns - plns) + (pns - ppns)) / 1e6; r->up = (unsigned)(up - pup); r->rup = (unsigned)(rup - prup); r->up_mb = (ub - pub) / 1048576.0; r->up_ms = up_ms;
             r->hy = (unsigned)(hy - phy); plns = lns; ppns = pns; pup = up; prup = rup; pub = ub; phy = hy; r->bg_ms = bg_ms;
-            { static uint64_t ppin, pflt; uint64_t a, b; nq_task_events(&a, &b); r->fpin = ppin && a >= ppin ? a - ppin : 0; r->fflt = pflt && b >= pflt ? b - pflt : 0; ppin = a; pflt = b;
-              for (int k = 0; k < 2; k++) { r->pin[k] = atomic_exchange(&g_lfs_pin[k], 0); r->flt[k] = atomic_exchange(&g_lfs_flt[k], 0); } }
+            if (longframe_on()) { static uint64_t ppin, pflt; uint64_t a, b; nq_task_events(&a, &b); r->fpin = ppin && a >= ppin ? a - ppin : 0; r->fflt = pflt && b >= pflt ? b - pflt : 0; ppin = a; pflt = b; }
+            else { r->fpin = 0; r->fflt = 0; }
+            for (int k = 0; k < 2; k++) { r->pin[k] = atomic_exchange(&g_lfs_pin[k], 0); r->flt[k] = atomic_exchange(&g_lfs_flt[k], 0); }
             for (int k = 0; k < 2; k++) { r->sw[k] = atomic_exchange(&g_lfs_wall[k], 0) / 1e6; r->sc[k] = atomic_exchange(&g_lfs_cpu[k], 0) / 1e6; r->ss[k] = atomic_exchange(&g_lfs_sys[k], 0) / 1e6; }
             mtl_pf_take(r->pf); mtl_sop_text(r->sop, sizeof r->sop);   // DM_NVN_PF_PARTS: the replay's page-ins by part and its slow commands (nvn_lft.h)
             mtl_lft_take(&r->lft);   // where the replay's time went: textures made, CPU deswizzle, mip drop, residency, lock waits (nvn_lft.h)
@@ -5458,7 +5552,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         uint64_t g0 = 0, g1 = 0; int gsp = mtl_gpu_span(f - 8, &g0, &g1); tick_gpu(g, gsp, g0, g1);   // the power tick's GPU time
         { lf_rec *r = &g_lf[(f - 8) % LFN]; if (g >= 0 && r->f == f - 8) mtl_ab_gpu(f - 8, g, r->fr); }   // DM_AB phases
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, it is clearly above recent conditions, and longer than its hold asked for
-          static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
+          int on = longframe_on();
           // "Long" is relative to recent conditions: when running steadily at 30 fps (menus / windowless host) or under sustained overload, every frame is > 20 ms; those are not long frames and must not flood the log - a frame has to be 40% above the sliding mean of the last 16 frames to count.
           // The mean lags a step of the hold by 8-9 frames, so a frame of two or three vsyncs that the frame step (or the game's own interval) asked for is judged against its hold as well (nvn_fstep.h nvn_lf_long)
           static nvn_lfmean lm = {16.7, 8};
@@ -5493,7 +5587,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     prev_in = t0; prev_pass = ps; prev_draw = dr;
     dump_frame();
     { void dm_vi_frame_queued(uint64_t); dm_vi_frame_queued(g_frame); }   // the layer's frame history (hle_vi.c), numbered as GetLatestFrameNumber
-    if (g_frame % TWIN == 0) tsummary(g_frame);
+    if (g_frame % TWIN == 0) { if (hle_diag_on()) tsummary(g_frame); else lean_summary(g_frame, 0); }
     // GPU replay carries the submitted frame, even when a later CPU frame is already queued.
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
     uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
@@ -6040,7 +6134,12 @@ NVN(nvnDeviceSetIntermediateShaderCache, void, NVNdevice *d, int n) { (void)d; (
 // Window: the number of swap chain textures AcquireTexture hands out (window_active); a count outside 1 to the swap chain's own is a red line and means all of them
 static int active_count(int n, int ntex, const char *who) {
     if (n < 1 || (ntex && n > ntex)) { LOG("[RED] %s %d of %d textures: all of them stay active", who, n, ntex); return 0; }
-    if (!ntex) LOG("[nvn] %s %d", who, n); else if (n != ntex) LOG("[nvn] %s %d of %d textures", who, n, ntex);
+    if (hle_diag_on() || wa_log()) {
+        if (!ntex) LOG("[nvn] %s %d", who, n); else if (n != ntex) LOG("[nvn] %s %d of %d textures", who, n, ntex);
+    } else if (ntex && n != ntex) {
+        static _Atomic int once;
+        if (!atomic_exchange_explicit(&once, 1, memory_order_relaxed)) LOG("[nvn] %s %d of %d textures", who, n, ntex);
+    }
     return n;
 }
 NVN_NOPROTO(nvnWindowBuilderSetNumActiveTextures, void, NVNwindowBuilder *b, int n) { WB(b)->nactive = active_count(n, WB(b)->ntex, "WindowBuilderSetNumActiveTextures"); }   // SetTextures may come after (ntex 0): window_active checks again

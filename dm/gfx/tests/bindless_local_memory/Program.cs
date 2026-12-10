@@ -37,6 +37,14 @@ static TextureOperation ReadBuffer(BasicBlock block, Operand handle)
     return read;
 }
 
+static TextureOperation WriteImageBuffer(BasicBlock block, Operand handle)
+{
+    TextureOperation write = new(Instruction.ImageStore, SamplerType.TextureBuffer, TextureFormat.R32Uint,
+        TextureFlags.Bindless, 0, 0, 0, Array.Empty<Operand>(), [handle, Const(0), Const(1)]);
+    block.Append(write);
+    return write;
+}
+
 static void CheckJoin(string hazard)
 {
     BasicBlock entry = new(0), left = new(1), right = new(2), merge = new(3);
@@ -73,5 +81,77 @@ static void CheckJoin(string hazard)
            "The forwarded handle names the wrong descriptor words");
 }
 
-foreach (string hazard in new[] { "none", "alias", "call", "different", "uninitialized" }) CheckJoin(hazard);
+static void CheckImageJoin(string hazard)
+{
+    BasicBlock entry = new(0), left = new(1), right = new(2), merge = new(3);
+    entry.Next = left;
+    entry.Branch = right;
+    left.Next = merge;
+    right.Next = merge;
+    const int imageWord = 0x120 / 4;
+    StoreSlot(left, Const(9), new Operand(2, imageWord));
+    if (hazard != "uninitialized")
+    {
+        StoreSlot(right, Const(9), new Operand(2, hazard == "different" ? imageWord + 2 : imageWord));
+    }
+    if (hazard == "alias") StoreSlot(right, Local(), Const(0));
+    if (hazard == "call") right.Append(new Operation(Instruction.Call, null, Const(1)));
+
+    Operand spill = LoadSlot(merge, 9);
+    StoreSlot(merge, Const(37), spill);
+    Operand reload = LoadSlot(merge, 37);
+    TextureOperation write = WriteImageBuffer(merge, reload);
+    StoreSlot(merge, Const(37), Const(0));
+    BindlessLocalMemory.RunPass([entry, left, right, merge]);
+
+    if (hazard != "none")
+    {
+        Expect(write.GetSource(0) == reload, $"Replaced an image handle across a {hazard} path");
+        return;
+    }
+
+    Expect(write.GetSource(0).Type == OperandType.ConstantBuffer &&
+           write.GetSource(0).GetCbufSlot() == 2 &&
+           write.GetSource(0).GetCbufOffset() == imageWord,
+           "The forwarded image handle names the wrong descriptor word");
+}
+
+static void CheckPhiImageJoin()
+{
+    BasicBlock entry = new(0), left = new(1), right = new(2), merge = new(3);
+    entry.Next = left;
+    entry.Branch = right;
+    left.Next = merge;
+    right.Next = merge;
+    const int imageWord = 0x120 / 4;
+    StoreSlot(left, Const(9), new Operand(2, imageWord));
+    Operand leftReload = LoadSlot(left, 9);
+    StoreSlot(right, Const(9), new Operand(2, imageWord));
+    Operand rightReload = LoadSlot(right, 9);
+
+    Operand merged = Local();
+    PhiNode phi = new(merged);
+    phi.AddSource(left, leftReload);
+    phi.AddSource(right, rightReload);
+    merge.Append(phi);
+    WriteImageBuffer(merge, merged);
+
+    BindlessLocalMemory.RunPass([entry, left, right, merge]);
+
+    for (int i = 0; i < 2; i++)
+    {
+        Operand src = phi.GetSource(i);
+        Expect(src.Type == OperandType.ConstantBuffer &&
+               src.GetCbufSlot() == 2 &&
+               src.GetCbufOffset() == imageWord,
+               $"Phi source {i} image handle was not recovered");
+    }
+}
+
+foreach (string hazard in new[] { "none", "alias", "call", "different", "uninitialized" })
+{
+    CheckJoin(hazard);
+    CheckImageJoin(hazard);
+}
+CheckPhiImageJoin();
 Console.WriteLine("Bindless local-memory tests passed");

@@ -2240,6 +2240,42 @@ def spin_lock(a):
             and not l[0].operands[1].mem.index and not l[0].writeback and l[1].mnemonic == 'cmp' and r(l[1], 0) == r(l[0], 0) and l[1].operands[1].type == ARM64_OP_IMM
             and l[2].mnemonic in ('b.eq', 'b.ne') and l[2].operands[0].imm == a):
         bn = spin_norm(l[0].reg_name(l[0].operands[1].mem.base)); return ('tst', bn, l[:3], 0, 3, {bn}, {spin_norm(r(l[0], 0)), 'nzcv'})
+    # Failed-CAS spin-wait (ARMv8.1 LSE): cas* rS, rT, [xN] followed by immediate failure branch (only failure edge enters R;
+    # spin_region1 proves rS is initialized to the exact expected value on every path in R, so failed CAS writes zero memory)
+    if m0 in ('cas', 'casa', 'casl', 'casal', 'casb', 'casab', 'caslb', 'casalb', 'cash', 'casah', 'caslh', 'casalh') and len(l[0].operands) == 3 and plain(l[0], 2):
+        rs_raw, rt_raw = r(l[0], 0), r(l[0], 1)
+        rs_n, rt_n = spin_norm(rs_raw), spin_norm(rt_raw)
+        if rs_n is not None and l[1] is not None:
+            bn = spin_norm(l[0].reg_name(l[0].operands[2].mem.base))
+            if l[1].mnemonic in ('cbnz', 'cbz') and r(l[1], 0) == rs_raw:
+                ft = l[1].operands[1].imm if l[1].mnemonic == 'cbnz' else a + 8
+                return ('cas', bn, l[:2], 0, 2, {bn, rs_n} | ({rt_n} - {None}), {rs_n}, (ft, rs_n, ('imm', 0, rs_raw[0])))
+            if (l[2] is not None and l[1].mnemonic == 'cmp' and len(l[1].operands) == 2 and r(l[1], 0) == rs_raw
+                    and 'lsl' not in l[1].op_str and l[2].mnemonic in ('b.ne', 'b.eq')):
+                op1 = l[1].operands[1]
+                exp = None; ex_u = set()
+                if op1.type == ARM64_OP_IMM:
+                    exp = ('imm', op1.imm, rs_raw[0])
+                elif op1.type == ARM64_OP_REG and r(l[1], 1)[0] == rs_raw[0]:
+                    rexp = spin_norm(r(l[1], 1))
+                    exp = ('imm', 0, rs_raw[0]) if rexp is None else ('reg', rexp, rs_raw[0])
+                    if rexp is not None: ex_u = {rexp}
+                if exp is not None:
+                    ft = l[2].operands[0].imm if l[2].mnemonic == 'b.ne' else a + 12
+                    return ('cas', bn, l[:3], 0, 3, {bn, rs_n} | ({rt_n} - {None}) | ex_u, {rs_n, 'nzcv'}, (ft, rs_n, exp))
+    # LL/SC single-bit test-and-set spin-lock: ld(a)xr rA, [xN]; orr rB, rA, #(1<<bit); st(l)xr wS, rB, [xN]; cbnz wS, a; tbnz rA, #bit, fail_tgt
+    # When tbnz branches, bit was already 1, so rB == rA and st(l)xr stored the unchanged word back to [xN].
+    if m0 in ('ldxr', 'ldaxr') and None not in l[:5] and plain(l[0], 1):
+        ra_raw = r(l[0], 0); ra_n = spin_norm(ra_raw)
+        base = l[0].operands[1].mem.base; bn = spin_norm(l[0].reg_name(base))
+        if (ra_n is not None and l[1].mnemonic == 'orr' and len(l[1].operands) == 3 and l[1].operands[2].type == ARM64_OP_IMM
+                and r(l[1], 1) == ra_raw and l[1].operands[2].imm > 0 and (l[1].operands[2].imm & (l[1].operands[2].imm - 1)) == 0):
+            bit = l[1].operands[2].imm.bit_length() - 1
+            rb_raw = r(l[1], 0); rb_n = spin_norm(rb_raw)
+            if (l[2].mnemonic in ('stxr', 'stlxr') and plain(l[2], 2) and l[2].operands[2].mem.base == base and r(l[2], 1) == rb_raw
+                    and spin_norm(r(l[2], 0)) != ra_n and l[3].mnemonic == 'cbnz' and r(l[3], 0) == r(l[2], 0) and l[3].operands[1].imm == a
+                    and l[4].mnemonic == 'tbnz' and spin_norm(r(l[4], 0)) == ra_n and l[4].operands[1].imm == bit):
+                return ('bts', bn, l[:5], 0, 5, {bn}, {ra_n, rb_n, spin_norm(r(l[2], 0))} - {None}, (l[4].operands[2].imm,))
     return None
 def spin_store(ins):
     """str / strb / strh / stur / sturb / sturh of a w register or zr to [xN{,#imm}] (no writeback, no register offset) → (value register or None for zr, base register), or None"""
@@ -2274,7 +2310,7 @@ def spin_quick(T, hi):
         if 0x14 <= t <= 0x17: succ = (a + (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4,)
         elif t == 0x54 or t & 0x7E == 0x34: succ = (a + ((((w >> 5) & 0x7FFFF) ^ 0x40000) - 0x40000) * 4, a + 4)
         elif t & 0x7E == 0x36: succ = (a + ((((w >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4, a + 4)
-        elif any(w & m == v for m, v in SPIN_STOP) and not (w & 0xBFC00000 in (0xB9000000, 0x39000000, 0x79000000) or w & 0xBFE00C00 in (0xB8000000, 0x38000000, 0x78000000)): continue   # str / strb / strh (immediate, unscaled) may store the same on every pass
+        elif any(w & m == v for m, v in SPIN_STOP) and not (w & 0x3FFFFC00 == 0x38BFC000 or w & 0xBFC00000 in (0xB9000000, 0x39000000, 0x79000000) or w & 0xBFE00C00 in (0xB8000000, 0x38000000, 0x78000000)): continue   # ldapr{,b,h} (ARMv8.3-RCPC load-acquire) and str / strb / strh (immediate, unscaled) may store the same on every pass
         else: succ = (a + 4,)
         if T in succ: return True
         todo.extend(succ)
@@ -2312,7 +2348,10 @@ def spin_region1(T, bes, ban, stores, head):
         if rmw:
             n = {'kind': 'rmw', 'base': rmw[0], 'k': rmw[1], 'ins': rmw[3], 'uses': {rmw[0]}, 'defs': rmw[2], 'succ': [a + 16]}
         elif lk:
-            n = {'kind': lk[0], 'base': lk[1], 'k': {'acq': 1, 'rel': -1, 'tst': 0}[lk[0]], 'ins': lk[2], 'pre': lk[3], 'uses': lk[5], 'defs': lk[6], 'succ': [a + 4 * lk[4]]}
+            if lk[0] in ('cas', 'bts'):
+                n = {'kind': lk[0], 'base': lk[1], 'k': 0, 'ins': lk[2], 'pre': lk[3], 'uses': lk[5], 'defs': lk[6], 'succ': [lk[7][0]], 'meta': lk[7]}
+            else:
+                n = {'kind': lk[0], 'base': lk[1], 'k': {'acq': 1, 'rel': -1, 'tst': 0}[lk[0]], 'ins': lk[2], 'pre': lk[3], 'uses': lk[5], 'defs': lk[6], 'succ': [a + 4 * lk[4]]}
         elif stores and spin_store(spin_ins(a)):
             x = spin_ins(a); st = spin_store(x); n = {'kind': 'stc', 'st': st, 'ins': [x], 'uses': {st[1]} | ({st[0]} - {None}), 'defs': set(), 'succ': [a + 4]}
         else:
@@ -2327,7 +2366,7 @@ def spin_region1(T, bes, ban, stores, head):
         if any(a + 4 * (i - pre) in spin_touched for i in range(len(n['ins']))): bad.add(a); continue
         nodes[a] = n
         if n['kind'] == 'rmw': inner |= {a + 4, a + 8, a + 12}
-        if n['kind'] in ('acq', 'rel', 'tst'): inner |= {a + 4 * (i - pre) for i in range(len(n['ins']))} - {a}
+        if n['kind'] in ('acq', 'rel', 'tst', 'cas', 'bts'): inner |= {a + 4 * (i - pre) for i in range(len(n['ins']))} - {a}
         for s in n['succ']:
             if s == T: back.add(a)
             elif T < s <= hi: todo.append(s)
@@ -2377,11 +2416,46 @@ def spin_region1(T, bes, ban, stores, head):
             new = n['uses'] | (out - n['defs'])
             if new != live[a]: live[a] = new; more = True
     defs = set().union(*(nodes[a]['defs'] for a in R))
-    if any(nodes[a]['kind'] == 'stc' for a in R) and not any(nodes[a]['kind'] in ('rmw', 'acq', 'rel', 'tst') or nodes[a]['ins'][0].mnemonic.startswith('ld') for a in R): return None   # stores and nothing polled
+    if any(nodes[a]['kind'] == 'stc' for a in R) and not any(nodes[a]['kind'] in ('rmw', 'acq', 'rel', 'tst', 'cas', 'bts') or nodes[a]['ins'][0].mnemonic.startswith('ld') for a in R): return None   # stores and nothing polled
     vary = {a for a in R if nodes[a]['kind'] == 'stc' and nodes[a]['uses'] & defs}   # a store's value and address must come from registers no pass writes
     if vary: return vary
     if sum(nodes[a]['kind'] == 'stc' for a in R) > SPIN_STORES: return None
     if live[T] & defs: return None
+    # Soundness proof for failed-CAS spin-waits: on every path in R from T to each 'cas' node,
+    # its compare register rs_n must be initialized to the exact expected value checked by its failure branch.
+    cas_nodes = [ca for ca in R if nodes[ca]['kind'] == 'cas']
+    if cas_nodes:
+        preds_r = {a: [] for a in R}
+        for a in R:
+            for s in nodes[a]['succ']:
+                if s in preds_r and s != T: preds_r[s].append(a)
+        def _sets_cas_exp(node, rs_n, exp):
+            if node['kind'] != 'ok' or len(node['ins']) != 1: return False
+            ins_ = node['ins'][0]
+            if ins_.mnemonic not in ('mov', 'movz') or len(ins_.operands) != 2 or 'lsl' in ins_.op_str: return False
+            d_raw = ins_.reg_name(ins_.operands[0].reg)
+            if spin_norm(d_raw) != rs_n: return False
+            ek, ev, ew = exp
+            if ew == 'x' and d_raw[0] != 'x' and not (ek == 'imm' and ev == 0): return False
+            src_ = ins_.operands[1]
+            if ek == 'imm':
+                if ev == 0 and src_.type == ARM64_OP_REG and ins_.reg_name(src_.reg) in ('wzr', 'xzr'): return True
+                return src_.type == ARM64_OP_IMM and src_.imm == ev
+            return src_.type == ARM64_OP_REG and ins_.reg_name(src_.reg)[0] == ew and spin_norm(ins_.reg_name(src_.reg)) == ev and ev not in defs
+        for ca in cas_nodes:
+            _, rs_n, exp = nodes[ca]['meta']
+            if ca == T or not preds_r[ca]: return None
+            seen_p, todo_p = set(), list(preds_r[ca])
+            while todo_p:
+                p_ = todo_p.pop()
+                if p_ in seen_p: continue
+                seen_p.add(p_)
+                pn = nodes[p_]
+                if rs_n in pn['defs']:
+                    if not _sets_cas_exp(pn, rs_n, exp): return None
+                    continue
+                if p_ == T or not preds_r[p_]: return None
+                todo_p.extend(preds_r[p_])
     return {'T': T, 'R': sorted(R), 'nodes': nodes, 'valid': valid}
 def spin_emit(g):
     T, R, nodes, valid = g['T'], g['R'], g['nodes'], g['valid']
@@ -2397,6 +2471,13 @@ def spin_emit(g):
         elif n['kind'] == 'tst':   # its branch back goes to the original loop, which passes its own spin gate when it is a spin wait itself
             for y in n['ins'][:2]: emit(struct.unpack('<I', y.bytes)[0])
             fixes.append((len(patch), n['ins'][2], ('orig', a))); emit(0)
+        elif n['kind'] == 'cas':
+            for y in n['ins'][:-1]: emit(struct.unpack('<I', y.bytes)[0])
+            fixes.append((len(patch), n['ins'][-1], 'back' if a in valid else None)); emit(0)
+        elif n['kind'] == 'bts':
+            for y in n['ins'][:3]: emit(struct.unpack('<I', y.bytes)[0])
+            fixes.append((len(patch), n['ins'][3], a)); emit(0)
+            fixes.append((len(patch), n['ins'][4], 'back' if a in valid else None)); emit(0)
         elif n['kind'] == 'pc':
             rd, tgt = num(spin_norm(x.reg_name(x.operands[0].reg))), x.operands[1].imm
             emit(ADRP(rd, here(), tgt))
@@ -2416,16 +2497,16 @@ def spin_emit(g):
         pc = PATCH_BASE + idx
         if x is None: w = B(pc, cpy.get(info, info))
         elif isinstance(info, tuple): w = spin_rebranch(x, pc, out(info[1]))
-        elif info is not None: w = spin_rebranch(x, pc, cpy[info])
+        elif isinstance(info, int): w = spin_rebranch(x, pc, cpy[info])
         else:
             t, cond = x.operands[-1].imm, x.mnemonic != 'b'
-            d = pause if t == T and x.address in valid else cpy[t] if t in cpy and t != T else out(t) if cond else t
+            d = pause if t == T and (info == 'back' or x.address in valid) else cpy[t] if t in cpy and t != T else out(t) if cond else t
             w = spin_rebranch(x, pc, d)
         struct.pack_into('<I', patch, idx, w)
     for b in sorted(valid):   # the original back-edges enter the copy
-        x = nodes[b]['ins'][0]
-        if x.mnemonic == 'b': put_branch(b, cpy[T])
-        else: st = here(); emit(spin_rebranch(x, here(), cpy[T])); emit(B(here(), b + 4)); put_branch(b, st)
+        x = nodes[b]['ins'][-1]; ba = x.address
+        if x.mnemonic == 'b': put_branch(ba, cpy[T])
+        else: st = here(); emit(spin_rebranch(x, here(), cpy[T])); emit(B(here(), ba + 4)); put_branch(ba, st)
     stat('spin')
 spin_heads = sorted(spin_cand)
 
@@ -2443,7 +2524,7 @@ def find_spin_regions():
     return [spin_region(T, spin_cand[T]) for T in sorted(heads)]
 
 spin_regions = find_spin_regions()   # all found on the unchanged image first: emitting patches back-edges
-spin_sites = [(g['T'], sorted(g['valid']), sum(len(g['nodes'][a]['ins']) for a in g['R'])) for g in spin_regions]
+spin_sites = [(g['T'], sorted(g['nodes'][b]['ins'][-1].address for b in g['valid']), sum(len(g['nodes'][a]['ins']) for a in g['R'])) for g in spin_regions]
 for g in spin_regions: spin_emit(g)
 if os.environ.get('DM_SPIN_LIST'):
     for T, bes, n in spin_sites: print(f'{NAME} spin wait {T:#x} ({n} instructions), back-edges ' + ' '.join(f'{b:#x}' for b in bes))

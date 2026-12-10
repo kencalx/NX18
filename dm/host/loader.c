@@ -371,7 +371,58 @@ static int sdk_has_local_language_list(void) {
 // Forced take-over table (hle.h HLE_FORCE, the __DATA,swforce section): a hit overrides the definition inside the module
 static const hle_force_ent *g_force; static unsigned g_nforce; static unsigned *g_force_hits;
 static unsigned *g_fidx, g_fmask;   // name hash over the table: force_lookup runs for every named relocation, and each lookup used to strcmp its way through all 722 entries (the swhle table's scan is hashed the same way, hle.c)
-static const unsigned k_force_disabled = UINT_MAX;   // g_force_hits: an entry left to the guest's own definition (sdk_has_local_language_list)
+static const unsigned k_force_disabled = UINT_MAX;   // g_force_hits: an entry left to the guest's own definition (sdk_has_local_language_list, DM_GAME_LOG/DM_DIAG, DM_PREPO_CUT=0)
+static int loader_env_on(const char *e) {
+    return e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+}
+static int loader_game_log_on(void) {
+    return loader_env_on(getenv("DM_GAME_LOG")) || loader_env_on(getenv("DM_DIAG"));
+}
+static int loader_prepo_cut_on(void) {
+    const char *e = getenv("DM_PREPO_CUT");
+    if (!e || !*e) return 1;
+    return strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+}
+static int force_skip_entry(const char *name, int native_language_list, int game_log, int prepo_cut) {
+    if (native_language_list && (!strcmp(name, k_language_list) || !strcmp(name, k_language_count)))
+        return 1;
+    if (game_log) {
+        static const char *const k_diag_lm[] = {
+            "_ZN2nn4diag6detail7LogImplERKNS0_11LogMetaDataEPKcz",
+            "_ZN2nn4diag6detail8VLogImplERKNS0_11LogMetaDataEPKcSt9__va_list",
+            "_ZN2nn4diag6detail8VLogImplERKNS0_11LogMetaDataEPKcRSt9__va_list",
+            "_ZN2nn4diag6detail18CallAllLogObserverERKNS0_11LogMetaDataERKNS0_7LogBodyE",
+            "_ZN2nn2lm6detail20LogPacketTransmitter11PushTextLogEPKcm",
+            "_ZN2nn2lm6detail24LogPacketTransmitterBase5FlushEb",
+        };
+        for (size_t k = 0; k < sizeof k_diag_lm / sizeof *k_diag_lm; k++)
+            if (!strcmp(name, k_diag_lm[k])) return 1;
+    }
+    if (!prepo_cut) {
+        static const char *const k_prepo_ser[] = {
+            "_ZN2nn5prepo10PlayReport10SetEventIdEPKc",
+            "_ZN2nn5prepo10PlayReport3AddEPKcl",
+            "_ZN2nn5prepo10PlayReport3AddEPKcS3_",
+            "_ZN2nn5prepo10PlayReport3AddEPKcRKNS0_10Any64BitIdE",
+            "_ZN2nn5prepo10PlayReport3AddEPKcd",
+            "_ZN2nn5prepo10PlayReport3AddEPKcb",
+            "_ZN2nn5prepo10PlayReport3AddEPKcPKvm",
+            "_ZN2nn5prepo10PlayReport3AddEPKcf",
+            "_ZN2nn5prepo10PlayReport3AddEPKcRKNS0_6StructE",
+            "_ZN2nn5prepo10PlayReport3AddEPKcRKNS0_5ArrayE",
+            "_ZN2nn5prepo16SystemPlayReport10SetEventIdEPKc",
+            "_ZN2nn5prepo16SystemPlayReport3AddEPKcl",
+            "_ZN2nn5prepo16SystemPlayReport3AddEPKcd",
+            "_ZN2nn5prepo16SystemPlayReport3AddEPKcS3_",
+            "_ZN2nn5prepo16SystemPlayReport3AddEPKcRKNS0_10Any64BitIdE",
+            "_ZN2nn5prepo16SystemPlayReport3AddEPKcb",
+            "_ZN2nn5prepo16SystemPlayReport3AddEPKcPKvm",
+        };
+        for (size_t k = 0; k < sizeof k_prepo_ser / sizeof *k_prepo_ser; k++)
+            if (!strcmp(name, k_prepo_ser[k])) return 1;
+    }
+    return 0;
+}
 static void force_init(void) {
     unsigned long sz; g_force = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &sz);
     g_nforce = g_force ? (unsigned)(sz / sizeof *g_force) : 0;
@@ -379,8 +430,10 @@ static void force_init(void) {
     unsigned cap = 16; while (cap < g_nforce * 2) cap <<= 1;
     g_fidx = calloc(cap, sizeof *g_fidx); g_fmask = cap - 1;
     int native_language_list = sdk_has_local_language_list();
+    int game_log = loader_game_log_on();
+    int prepo_cut = loader_prepo_cut_on();
     for (unsigned i = 0; i < g_nforce; i++) {   // insertion doubles as the duplicate check (a wrong list must still fail loudly, at once)
-        if (native_language_list && (!strcmp(g_force[i].name, k_language_list) || !strcmp(g_force[i].name, k_language_count)))
+        if (force_skip_entry(g_force[i].name, native_language_list, game_log, prepo_cut))
             g_force_hits[i] = k_force_disabled;
         for (unsigned j = sym_hash(g_force[i].name) & g_fmask;; j = (j + 1) & g_fmask) {
             if (!g_fidx[j]) { g_fidx[j] = i + 1; break; }
@@ -388,6 +441,8 @@ static void force_init(void) {
         }
     }
     if (native_language_list) LOG("force: the sdk's own language list and count are kept (a reviewed Ounce SDK; Polish and Thai included)");
+    if (game_log) LOG("force: guest nn::diag / nn::lm log formatting kept active (DM_GAME_LOG / DM_DIAG)");
+    if (!prepo_cut) LOG("force: guest nn::prepo PlayReport serialization kept active (DM_PREPO_CUT=0)");
     for (unsigned i = 0; i < g_nforce; i++)   // an alias binds to the guest's definition: a target the host takes over would bypass that take-over
         if (g_force[i].to)
             for (unsigned j = sym_hash(g_force[i].to) & g_fmask; g_fidx[j]; j = (j + 1) & g_fmask)

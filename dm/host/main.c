@@ -103,7 +103,9 @@ static void host_preload(int argc, char **argv) {
     dm_now_ns_config();   // DM_NOW_MUL from the env files (hle_os.c), read at load before they were set
     g_host_start_ns = now_ns();
     g_t0_ns = proc_start_mono_ns();
+    dm_apply_lean_defaults();
     flags_init();
+    dm_log_env_ready();
     { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
     // Time zone: a game gets local time from nn::time (ToCalendarTime / ToPosixTime, hle_time.c), which converts with the host's zone, so its screens show this machine's time.
@@ -116,6 +118,7 @@ static void host_preload(int argc, char **argv) {
         if (setrlimit(RLIMIT_NOFILE, &rl)) LOG("open file limit %llu could not be raised", (unsigned long long)was);
     }
     crash_install();
+    LOG("runtime: %s (DM_DIAG=%d)", dm_diag_on() ? "full diagnostic telemetry" : "lean native mode", dm_diag_on());
     {   // Which build this is: the commit the packer stamped into the app (DMCommit; a run outside an app has none), the shader chain the host loads, the profile
         CFBundleRef b = CFBundleGetMainBundle(); CFTypeRef c = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMCommit")) : NULL; char cs[64] = "not recorded";
         if (c && CFGetTypeID(c) == CFStringGetTypeID()) CFStringGetCString((CFStringRef)c, cs, sizeof cs, kCFStringEncodingUTF8);

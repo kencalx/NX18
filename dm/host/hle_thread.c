@@ -102,7 +102,7 @@ typedef struct thr {
     struct ysite *ysites; uint32_t ysite_tick;   // DM_YIELD_SITES: the sampled yield and short-sleep call sites (ysite_note), made at the thread's first sample
     uint64_t ntw[2], ntw_seen[2];             // DM_TIMED_WAIT_STATS: its timed waits of 20 µs or more that timed out [0] and that were signalled [1], and both at the last threads line (tw_count)
     struct ysite *ssites; uint32_t ssite_tick;   // DM_YIELD_SITES: the sampled call sites of its SleepThread calls of 1-5 ms (ysite_note, the threads line's top sleepers)
-    uint64_t npark, npark_seen, npark_woke, npark_woke_seen, park_ns, park_ns_seen; uint32_t pk_v; int pk_reg;   // Parked yields (DM_YIELD_PARK, park_yield): parks, those a progress bump ended, their time, with the counts at the last power report; the progress word when the thread last left a yield, and whether it is counted in g_pk_reg
+    uint64_t npark, npark_seen, npark_woke, npark_woke_seen, park_ns, park_ns_seen; uint32_t pk_v; int pk_reg; uint8_t pk_bg;   // Parked yields (DM_YIELD_PARK, park_yield): parks, those a progress bump ended, their time, with the counts at the last power report; the progress word when the thread last left a yield, whether it is counted in g_pk_reg/g_pk_bg_reg, and which channel (bg = prio >= 48)
     uint64_t cw_sig, cw_run, cw_last, cw_end, cw_per, cw_per2, cw_wake, ncwpred, ncwpred_seen;   // The clock wait followed (clock_wait): its x19–x28, the run it was last seen in, when its last yield returned,
     int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
     mach_port_t mport;         // Host thread port (to get CPU time)
@@ -112,10 +112,14 @@ typedef struct thr {
     uint32_t qos;
     int qos_rel;               // Relative QoS priority within qos (0 or QOS_MIN_RELATIVE_PRIORITY for background UTILITY threads; protected by G)
     uint8_t ui_slot;           // 1 when this thread holds one of DM_QOS_UI_CAP's non-display USER_INTERACTIVE slots (protected by G)
-    pthread_override_t wait_ov;   // Active QoS override lent while waiting on a mutex or same-core handoff (protected by G, DM_LOCK_QOS_SYNC)
+    pthread_override_t wait_ov;   // Active QoS override lent while waiting on a mutex, condvar/address producer hint, or same-core handoff (protected by G, DM_LOCK_QOS_SYNC)
     struct thr *wait_ov_owner;    // Thread currently receiving wait_ov (cleared on wake/timeout/retarget/exit/free)
     uint32_t wait_ov_qos;         // QoS class lent by wait_ov
     int wait_ov_rel;              // Relative priority lent by wait_ov
+    enum { BARRIER_RESCUE_MAX = 2 };
+    pthread_override_t br_ov[BARRIER_RESCUE_MAX];   // Stall-triggered lockless barrier rescue overrides (DM_BARRIER_RESCUE; protected by G)
+    struct thr *br_target[BARRIER_RESCUE_MAX];
+    _Atomic int br_n;
     // Same-core handoffs (dm_yield_to_core_peers): hand_gen counts this thread's ends of its part in handoffs (it blocked, exited or was paused), which a waiter spinning on it reads
     // without G; isolated on its own 128-byte line so writes to adjacent fields (nheld, leave_ns, hwait) do not spuriously clear a waiter's WFET exclusive monitor.
     // hcv is the condition variable this thread waits on while it is held (hwait), created at its first such wait; the handoffs it waited in and held others in, with the
@@ -139,12 +143,13 @@ typedef struct thr {
     _Atomic int sig_pend;   // wakes of this thread signalled after G is let go and not signalled yet (g_unlock): thr_free waits for them
 } thr_t;
 static thr_t *g_all;
+static pthread_key_t g_keythr;
 // Single-writer per-thread telemetry counters: owned by the guest thread and read periodically under G by dm_yield_top / dm_wake_stats.
 // Relaxed load+store compiles to plain load/store (zero RMW overhead on AArch64/x86-64) while remaining free of C11 data races.
 #define THR_STAT_LOAD(f)   __atomic_load_n(&(f), __ATOMIC_RELAXED)
 #define THR_STAT_ADD(f, d) __atomic_store_n(&(f), __atomic_load_n(&(f), __ATOMIC_RELAXED) + (uint64_t)(d), __ATOMIC_RELAXED)
-// Parked yields (DM_YIELD_PARK; park_yield below): the progress word a thread parked in a tight run of yields sleeps on, bumped at other threads' progress (park_progress) only
-// while some thread is in a tight run past the park start (g_pk_reg), and woken only while one sleeps on it (g_pk_sleep)
+// Parked yields (DM_YIELD_PARK; park_yield below): split into foreground (prio <= 47, g_pk_word) and background (prio >= 48, g_pk_bg_word) channels so background loader SVCs
+// do not storm-wake parked foreground / display threads while foreground progress still wakes both channels
 DM_LINE(_Atomic int, g_pk_mode, -1);   // 0 off, 1 on (the default); -1 until the first yield reads DM_YIELD_PARK (no thread parks or registers before)
 #define g_pk_mode (g_pk_mode_line_.g_pk_mode)
 DM_LINE(_Atomic uint32_t, g_pk_word);
@@ -153,17 +158,40 @@ DM_LINE(_Atomic int, g_pk_reg);
 #define g_pk_reg (g_pk_reg_line_.g_pk_reg)
 DM_LINE(_Atomic int, g_pk_sleep);
 #define g_pk_sleep (g_pk_sleep_line_.g_pk_sleep)
+DM_LINE(_Atomic uint32_t, g_pk_bg_word);
+#define g_pk_bg_word (g_pk_bg_word_line_.g_pk_bg_word)
+DM_LINE(_Atomic int, g_pk_bg_reg);
+#define g_pk_bg_reg (g_pk_bg_reg_line_.g_pk_bg_reg)
+DM_LINE(_Atomic int, g_pk_bg_sleep);
+#define g_pk_bg_sleep (g_pk_bg_sleep_line_.g_pk_bg_sleep)
 static _Atomic uint64_t g_pk_wakes;   // wake calls made (os_sync_wake_by_address_all), for the test
+static inline int park_is_bg(const thr_t *t) { return t && __atomic_load_n(&t->prio, __ATOMIC_RELAXED) >= 48; }
 // Another guest thread's progress: it made a thread SVC other than a yield, blocked in a host wait, or yielded after guest work. The fence orders the guest's stores before this
 // point (the flag a parked loop polls) before the look at g_pk_reg: a thread that registers after it takes its snapshot of the word after registering, then reads the guest's state
 static inline void park_progress(void) {
     if (atomic_load_explicit(&g_pk_mode, memory_order_relaxed) <= 0) return;
     atomic_thread_fence(memory_order_seq_cst);
-    if (!atomic_load_explicit(&g_pk_reg, memory_order_relaxed)) return;
-    atomic_fetch_add(&g_pk_word, 1);
-    if (atomic_load(&g_pk_sleep)) { atomic_fetch_add_explicit(&g_pk_wakes, 1, memory_order_relaxed); os_sync_wake_by_address_all((void *)&g_pk_word, sizeof g_pk_word, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (!park_is_bg(me) && atomic_load_explicit(&g_pk_reg, memory_order_relaxed)) {
+        atomic_fetch_add(&g_pk_word, 1);
+        if (atomic_load(&g_pk_sleep)) { atomic_fetch_add_explicit(&g_pk_wakes, 1, memory_order_relaxed); os_sync_wake_by_address_all((void *)&g_pk_word, sizeof g_pk_word, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
+    }
+    if (atomic_load_explicit(&g_pk_bg_reg, memory_order_relaxed)) {
+        atomic_fetch_add(&g_pk_bg_word, 1);
+        if (atomic_load(&g_pk_bg_sleep)) os_sync_wake_by_address_all((void *)&g_pk_bg_word, sizeof g_pk_bg_word, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }
 }
-static inline void park_reg(thr_t *me, int on) { if (me->pk_reg != on) { me->pk_reg = on; atomic_fetch_add(&g_pk_reg, on ? 1 : -1); } }
+static inline void park_reg(thr_t *me, int on) {
+    if (me->pk_reg == on) return;
+    if (on) {
+        me->pk_bg = (uint8_t)park_is_bg(me);
+        me->pk_reg = 1;
+        atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, 1);
+    } else {
+        me->pk_reg = 0;
+        atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, -1);
+    }
+}
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
 DM_LINE(_Atomic uint64_t, g_preempt_n);   // same-core handoffs: count and total wait (svc_thread)
 #define g_preempt_n (g_preempt_n_line_.g_preempt_n)
@@ -185,7 +213,7 @@ DM_LINE_ARR(_Atomic uint64_t, g_sleep_len, [3]);
 #define g_sleep_len (g_sleep_len_line_.g_sleep_len)
 // sleep_precise's ends: the calls that returned more than SP_LATE_NS after their deadline, the time past it summed over every call and its largest, and the calls and steps taken by
 // DM_SLEEP_STEP's one-step sleep (sp_one), with the late wakes that sent a thread back to the loop
-static _Atomic uint64_t g_sp_late, g_sp_late_ns, g_sp_late_max, g_sp_one_calls, g_sp_one_steps, g_sp_fallback;
+static _Atomic uint64_t g_sp_late, g_sp_late_hi, g_sp_late_ns, g_sp_late_max, g_sp_one_calls, g_sp_one_steps, g_sp_fallback;
 // Event polls woken by their event (DM_NVN_EVPOLL_WAKE; evpoll_sleep below)
 #define EP_GAP_NS 50000ull     // the longest gap from the read to the sleep that is still that read's poll
 #define EP_MAX_NS 5000000ll    // the longest sleep taken as a poll (a frame limiter's sleep after a look at an event stays a sleep)
@@ -250,7 +278,6 @@ static inline int g_cond_wait_rel(pthread_cond_t *cv, const struct timespec *rel
 }
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
-static pthread_key_t g_keythr;
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
 
@@ -695,10 +722,27 @@ static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
 static _Atomic int g_ui_p44_n;
 static int g_qos_ui_cap;
 static int g_lock_qos_sync = 1;
-static void wait_ov_set(thr_t *t, thr_t *owner) {   // Holding G
+static int g_barrier_rescue = 1;
+static _Atomic uint64_t g_br_rescues;
+#define BARRIER_RESCUE_NS 1500000ull   // 1.5 ms tight yield stall on a USER_INTERACTIVE thread triggers temporary USER_INITIATED rescue of up to 2 runnable equal-prio UTILITY peers
+// 64-entry direct-mapped producer hint for WaitForAddress (0x34/0x35) and WaitProcessWideKeyAtomic (0x1C/0x1D), protected by G
+enum { PROD_HINT_N = 64 };
+static struct { uint64_t key; thr_t *sig; } g_prod_hint[PROD_HINT_N];
+static inline unsigned prod_hint_slot(uint64_t key) { return (unsigned)(((key >> 2) * 2654435761u) & (PROD_HINT_N - 1)); }
+static inline void prod_hint_record(uint64_t key, thr_t *sig) {   // Holding G
+    if (!g_qos_map || !g_lock_qos_sync || !sig || sig->exited || sig->host_owned) return;
+    unsigned i = prod_hint_slot(key);
+    g_prod_hint[i].key = key;
+    g_prod_hint[i].sig = sig;
+}
+static inline void prod_hint_drop(thr_t *dead) {   // Holding G
+    for (int i = 0; i < PROD_HINT_N; i++) if (g_prod_hint[i].sig == dead) { g_prod_hint[i].sig = NULL; g_prod_hint[i].key = 0; }
+}
+static inline int qos_gt(uint32_t q1, int r1, uint32_t q2, int r2) { return q1 > q2 || (q1 == q2 && r1 > r2); }
+static void wait_ov_set_q(thr_t *t, thr_t *owner, uint32_t q, int rel) {   // Holding G
     int need = g_qos_map && g_lock_qos_sync && owner && owner != t && owner->pt && !owner->exited
-            && (t->qos > owner->qos || (t->qos == owner->qos && t->qos_rel > owner->qos_rel));
-    if (need && t->wait_ov && t->wait_ov_owner == owner && t->wait_ov_qos == t->qos && t->wait_ov_rel == t->qos_rel) return;
+            && qos_gt(q, rel, owner->qos, owner->qos_rel);
+    if (need && t->wait_ov && t->wait_ov_owner == owner && t->wait_ov_qos == q && t->wait_ov_rel == rel) return;
     if (t->wait_ov) {
         pthread_override_qos_class_end_np(t->wait_ov);
         t->wait_ov = NULL;
@@ -707,14 +751,85 @@ static void wait_ov_set(thr_t *t, thr_t *owner) {   // Holding G
         t->wait_ov_rel = 0;
     }
     if (need) {
-        pthread_override_t ov = pthread_override_qos_class_start_np(owner->pt, (qos_class_t)t->qos, t->qos_rel);
+        pthread_override_t ov = pthread_override_qos_class_start_np(owner->pt, (qos_class_t)q, rel);
         if (ov) {
             t->wait_ov = ov;
             t->wait_ov_owner = owner;
-            t->wait_ov_qos = t->qos;
-            t->wait_ov_rel = t->qos_rel;
+            t->wait_ov_qos = q;
+            t->wait_ov_rel = rel;
+            // Transitive mutex priority inheritance (up to depth 4): if owner is itself blocked on a mutex held by next, upgrade owner's override on next
+            thr_t *cur = owner;
+            for (int depth = 0; depth < 4 && cur->wkind == 1 && cur->wait_ov_owner; depth++) {
+                thr_t *next = cur->wait_ov_owner;
+                if (next == t || next == owner || next == cur || !next->pt || next->exited) break;
+                if (!qos_gt(q, rel, next->qos, next->qos_rel)) break;
+                if (cur->wait_ov && !qos_gt(q, rel, cur->wait_ov_qos, cur->wait_ov_rel)) break;
+                pthread_override_t nov = pthread_override_qos_class_start_np(next->pt, (qos_class_t)q, rel);
+                if (!nov) break;
+                if (cur->wait_ov) pthread_override_qos_class_end_np(cur->wait_ov);
+                cur->wait_ov = nov;
+                cur->wait_ov_qos = q;
+                cur->wait_ov_rel = rel;
+                cur = next;
+            }
         }
     }
+}
+static void wait_ov_set(thr_t *t, thr_t *owner) {   // Holding G
+    wait_ov_set_q(t, owner, t->qos, t->qos_rel);
+}
+static void prod_hint_boost(thr_t *t, uint64_t key, int64_t wait_ns) {   // Holding G
+    if (!g_qos_map || !g_lock_qos_sync || wait_ns == 0 || t->qos < (uint32_t)QOS_CLASS_USER_INTERACTIVE) return;
+    unsigned i = prod_hint_slot(key);
+    thr_t *sig = g_prod_hint[i].key == key ? g_prod_hint[i].sig : NULL;
+    if (sig && sig != t && !sig->exited && sig->pt && sig->qos < (uint32_t)QOS_CLASS_USER_INITIATED && thr_runnable(sig))
+        wait_ov_set_q(t, sig, (uint32_t)QOS_CLASS_USER_INITIATED, 0);
+}
+static void barrier_rescue_clear_locked(thr_t *t) {   // Holding G
+    int n = atomic_load_explicit(&t->br_n, memory_order_relaxed);
+    for (int i = 0; i < n && i < BARRIER_RESCUE_MAX; i++) {
+        if (t->br_ov[i]) { pthread_override_qos_class_end_np(t->br_ov[i]); t->br_ov[i] = NULL; }
+        t->br_target[i] = NULL;
+    }
+    atomic_store_explicit(&t->br_n, 0, memory_order_relaxed);
+}
+static inline void barrier_rescue_end(thr_t *me) {
+    if (!me || !atomic_load_explicit(&me->br_n, memory_order_relaxed)) return;
+    g_lock(); barrier_rescue_clear_locked(me); g_unlock();
+}
+static void barrier_rescue_drop_target_locked(thr_t *dead) {   // Holding G
+    for (thr_t *u = g_all; u; u = u->all) {
+        int n = atomic_load_explicit(&u->br_n, memory_order_relaxed);
+        for (int i = 0; i < n; ) {
+            if (u->br_target[i] == dead) {
+                if (u->br_ov[i]) pthread_override_qos_class_end_np(u->br_ov[i]);
+                n--;
+                u->br_ov[i] = u->br_ov[n]; u->br_target[i] = u->br_target[n];
+                u->br_ov[n] = NULL; u->br_target[n] = NULL;
+            } else i++;
+        }
+        atomic_store_explicit(&u->br_n, n, memory_order_relaxed);
+    }
+}
+static void barrier_rescue_try(thr_t *me, uint64_t now) {
+    if (!g_qos_map || !g_barrier_rescue || !me || atomic_load_explicit(&me->br_n, memory_order_relaxed)
+        || !me->ys_t0 || now <= me->ys_t0 || now - me->ys_t0 < BARRIER_RESCUE_NS) return;
+    if (__atomic_load_n(&me->qos, __ATOMIC_RELAXED) < (uint32_t)QOS_CLASS_USER_INTERACTIVE) return;
+    g_lock();
+    if (me->qos >= (uint32_t)QOS_CLASS_USER_INTERACTIVE && !atomic_load_explicit(&me->br_n, memory_order_relaxed)) {
+        int n = 0;
+        for (thr_t *u = g_all; u && n < BARRIER_RESCUE_MAX; u = u->all) {
+            if (u == me || !u->started || u->exited || u->host_owned || !u->pt) continue;
+            if (u->prio != me->prio || u->qos != (uint32_t)QOS_CLASS_UTILITY || !thr_runnable(u)) continue;
+            pthread_override_t ov = pthread_override_qos_class_start_np(u->pt, QOS_CLASS_USER_INITIATED, 0);
+            if (ov) { me->br_ov[n] = ov; me->br_target[n] = u; n++; }
+        }
+        if (n > 0) {
+            atomic_store_explicit(&me->br_n, n, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_br_rescues, (uint64_t)n, memory_order_relaxed);
+        }
+    }
+    g_unlock();
 }
 static void wait_ov_retarget_lock(uint64_t addr, thr_t *owner) {   // Holding G
     if (!g_qos_map || !g_lock_qos_sync) return;
@@ -740,7 +855,7 @@ static int qos_edges_parse(const char *d, int *e1, int *e2) {
     *e1 = (int)a; *e2 = (int)b; return 1;
 }
 static void qos_map_init(void) {
-    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"), *u = getenv("DM_QOS_UI_CAP"), *l = getenv("DM_LOCK_QOS_SYNC");
+    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"), *u = getenv("DM_QOS_UI_CAP"), *l = getenv("DM_LOCK_QOS_SYNC"), *br = getenv("DM_BARRIER_RESCUE");
 #if TARGET_OS_IPHONE
     g_qos_map = e && *e ? atoi(e) != 0 : 1;
 #else
@@ -748,7 +863,9 @@ static void qos_map_init(void) {
 #endif
     g_helper_qos = !(h && !strcmp(h, "0"));
     g_lock_qos_sync = !(l && !strcmp(l, "0"));
+    g_barrier_rescue = !(br && !strcmp(br, "0"));
     if (!g_lock_qos_sync) LOG("DM_LOCK_QOS_SYNC=0: mutex handoffs and condition-variable lock waits do not propagate waiter QoS overrides");
+    if (!g_barrier_rescue) LOG("DM_BARRIER_RESCUE=0: stalled USER_INTERACTIVE barrier waiters do not lend USER_INITIATED overrides to equal-priority UTILITY peers");
     if (!g_helper_qos) LOG("DM_HELPER_QOS=0: host helper threads keep the default class%s", g_qos_map ? " (DM_QOS_MAP sets theirs)" : "");
     if (d && *d) {
         int a = g_qos_e1, b = g_qos_e2;
@@ -756,7 +873,7 @@ static void qos_map_init(void) {
         else LOG("[RED] DM_QOS_EDGES=%s: expected e1,e2 with 0 <= e1 <= e2 <= 63; using %d,%d", d, g_qos_e1, g_qos_e2);
     }
     g_qos_ui_cap = qos_ui_cap_parse(u);
-    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility; utility 48-49 rel %d, >=50 rel %d)", g_qos_e1, g_qos_e2, QOS_MID_RELATIVE_PRIORITY, QOS_MIN_RELATIVE_PRIORITY);
+    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility; monotonic utility rel 44->0 .. >=52->%d; barrier rescue %s)", g_qos_e1, g_qos_e2, QOS_MIN_RELATIVE_PRIORITY, g_barrier_rescue ? "on" : "off");
     if (g_qos_map && g_qos_ui_cap > 0) LOG("DM_QOS_UI_CAP=%d: cap concurrent non-display priority-%d USER_INTERACTIVE workers (overflow -> UTILITY)", g_qos_ui_cap, g_qos_e1 >= 44 ? g_qos_e1 : 44);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
@@ -765,8 +882,9 @@ static qos_class_t prio_qos(int prio) {
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
 static int prio_qos_rel(int prio, qos_class_t q) {
-    if (q != QOS_CLASS_UTILITY || prio < 48) return 0;
-    return prio < 50 ? QOS_MID_RELATIVE_PRIORITY : QOS_MIN_RELATIVE_PRIORITY;
+    if (q != QOS_CLASS_UTILITY || prio <= 44) return 0;
+    int rel = -2 * (prio - 44);
+    return rel < QOS_MIN_RELATIVE_PRIORITY ? QOS_MIN_RELATIVE_PRIORITY : rel;
 }
 static inline void qos_ui_slot_release(thr_t *t) {
     if (t->ui_slot) {
@@ -802,8 +920,8 @@ static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio, qo
     }
     int rel = prio_qos_rel(t->prio, q);
     if (((uint32_t)q != t->qos || rel != t->qos_rel) && !pthread_set_qos_class_self_np(q, rel)) {
-        t->qos = (uint32_t)q;
-        t->qos_rel = rel;
+        __atomic_store_n(&t->qos, (uint32_t)q, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->qos_rel, rel, __ATOMIC_RELAXED);
     }
 }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
@@ -838,7 +956,7 @@ static void *thread_main(void *p) {
     g_lock();
     qos_apply(t);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
-    pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc; t->qos_rel = rp;
+    pthread_get_qos_class_np(pthread_self(), &qc, &rp); __atomic_store_n(&t->qos, (uint32_t)qc, __ATOMIC_RELAXED); __atomic_store_n(&t->qos_rel, rp, __ATOMIC_RELAXED);
     t->mport = pthread_mach_thread_np(pthread_self()); t->host_work = &dm_host_work;
     g_unlock();
     crash_thread_init();
@@ -874,7 +992,10 @@ static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads cha
     for (int i = 0; i < t_nwdef; ) if (t_wdef[i] == t) { atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[i] = t_wdef[--t_nwdef]; } else i++;   // its own list: nothing left to wake
     thr_sig_wait(t);   // another waker's signal after its unlock (it needs no G)
     wait_ov_set(t, NULL);
+    barrier_rescue_clear_locked(t);
+    prod_hint_drop(t);
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
+    barrier_rescue_drop_target_locked(t);
     { thr_t *e = t; atomic_compare_exchange_strong(&g_ys_acq, &e, NULL); }   // the acquire mark (dm_thread_acquire_mark) never outlives its thread: a new thread at this address is a worker
     for (thr_t *u = g_all; u; u = u->all)   // no handoff entry may point at the freed object (note_runnable reads the waker's epoch)
     {
@@ -903,7 +1024,10 @@ static void thread_exit(thr_t *t) {
     qos_ui_slot_release(t);
     t->exited = 1;
     wait_ov_set(t, NULL);
+    barrier_rescue_clear_locked(t);
+    prod_hint_drop(t);
     for (thr_t *u = g_all; u; u = u->all) if (u->wait_ov_owner == t) wait_ov_set(u, NULL);
+    barrier_rescue_drop_target_locked(t);
     atomic_store(&t->svc_regs, NULL); t->ctx_ok = 0;   // dead thread's pthread stack is about to be reclaimed
     if (atomic_load(&t->pause_req)) pthread_cond_broadcast(&t->pcv);   // wake an in-flight SetThreadActivity wait at once
     hand_signal(t);         // a handoff it held ends here
@@ -1100,7 +1224,7 @@ uint32_t svc_thread_main_init(void) {
     // publishing the main thread, just as workers do before running guest code.
     qos_apply(t);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
-    pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc; t->qos_rel = rp;
+    pthread_get_qos_class_np(pthread_self(), &qc, &rp); __atomic_store_n(&t->qos, (uint32_t)qc, __ATOMIC_RELAXED); __atomic_store_n(&t->qos_rel, rp, __ATOMIC_RELAXED);
     g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();
     pthread_setspecific(g_keythr, t);
     guest_thread_set_handle(t->handle);   // main.c ran guest_thread_init before this, and no guest code has run yet
@@ -1545,6 +1669,7 @@ void dm_thread_acquire_mark(void) {
 // The thread's tight run ended (its last yield returned at ys_ret): its last yield's host time, and the run by length when it had two yields or more. Counted when the thread's next
 // yield finds the run over, so a run is in the power window of that yield, and the last run of a thread that blocks for long or exits is never in the lengths
 static void ystorm_close(thr_t *me) {
+    barrier_rescue_end(me);
     if (me->ys_n < 2) return;
     THR_STAT_ADD(me->tight_ns, me->ys_d);
     uint64_t len = me->ys_ret - me->ys_t0; int b = 0;
@@ -1573,8 +1698,9 @@ static uint64_t ystorm_note(thr_t *me, uint64_t y0, int moved) {
 }
 static void ystorm_sleep(thr_t *me, uint64_t ns) {
     THR_STAT_ADD(me->nstsleep, 1); me->sleeping = 1;
-    if (ns > SP_NEAR_NS) sleep_precise(now_ns() + ns);
-    else { struct timespec ts = {0, (long)ns}; nanosleep(&ts, 0); }   // sleep_precise takes no nanosleep this near its deadline
+    int ut = g_qos_map && __atomic_load_n(&me->qos, __ATOMIC_RELAXED) <= (uint32_t)QOS_CLASS_UTILITY;
+    if (ns > SP_NEAR_NS && !ut) sleep_precise(now_ns() + ns);
+    else { struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)}; nanosleep(&ts, 0); }   // sleep_precise takes no nanosleep this near its deadline, and UTILITY threads suffer timer coalescing on multi-step loops
     me->sleeping = 0;
 }
 // Parked yields (DM_YIELD_PARK; on by default since Ocarina of Time's phone A/B, =0 restores the old path). A tight run whose x19–x28 move at each pass (a spin counter) makes no host call at all: each such yield returns at
@@ -1626,12 +1752,15 @@ static int park_check(thr_t *me, uint64_t y0, int clock) {
 static int park_wait(_Atomic uint32_t *w, uint32_t v, uint64_t ns) { return os_sync_wait_on_address_with_timeout((void *)w, v, sizeof *w, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, ns); }
 static void park_yield(thr_t *me) {
     uint64_t t0 = now_ns();
+    barrier_rescue_try(me, t0);
+    _Atomic uint32_t *pw = me->pk_bg ? &g_pk_bg_word : &g_pk_word;
+    _Atomic int *ps = me->pk_bg ? &g_pk_bg_sleep : &g_pk_sleep;
     THR_STAT_ADD(me->npark, 1); me->sleeping = 1;
-    atomic_fetch_add(&g_pk_sleep, 1);
-    park_wait(&g_pk_word, me->pk_v, atomic_load_explicit(&g_pk_cap, memory_order_relaxed));   // returns at once if the word moved since the snapshot; EINTR and a spurious return are a shorter park
-    atomic_fetch_sub(&g_pk_sleep, 1);
+    atomic_fetch_add(ps, 1);
+    park_wait(pw, me->pk_v, atomic_load_explicit(&g_pk_cap, memory_order_relaxed));   // returns at once if the word moved since the snapshot; EINTR and a spurious return are a shorter park
+    atomic_fetch_sub(ps, 1);
     me->sleeping = 0;
-    if (atomic_load_explicit(&g_pk_word, memory_order_relaxed) != me->pk_v) THR_STAT_ADD(me->npark_woke, 1);
+    if (atomic_load_explicit(pw, memory_order_relaxed) != me->pk_v) THR_STAT_ADD(me->npark_woke, 1);
     THR_STAT_ADD(me->park_ns, now_ns() - t0);
 }
 // The yield and short-sleep call sites (DM_YIELD_SITES=1, a diagnostic, off by default; NX18-X2.0 s2-ghidra-2026-11-28.md, E5): which game code makes a thread's yields, the
@@ -1799,7 +1928,7 @@ static inline void short_sleep_wfet(thr_t *me, int64_t short_ns) {
     if (wfet_wait_progress_ns(wait_ns)) atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
 }
 static inline int barrier_spin_wfet(thr_t *me) {
-    if (!me || me->ys_n < 3 || !yield_wfet_on()) return 0;
+    if (!me || !ystorm_mode() || me->ys_n < 3 || !yield_wfet_on()) return 0;
     if (!wfet_wait_progress_ns(BARRIER_WFET_NS)) return 0;
     atomic_fetch_add_explicit(&g_barrier_wfet_n, 1, memory_order_relaxed);
     return 1;
@@ -1847,7 +1976,7 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (!barrier_spin_wfet(me)) { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
     else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) short_sleep_wfet(me, short_ns); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
-    if (me->pk_reg) me->pk_v = atomic_load(&g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
+    if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
     me->poll_ret = me->ys_ret = now_ns();
     me->ys_d = THR_STAT_LOAD(me->nbackoff) + THR_STAT_LOAD(me->nstsleep) + THR_STAT_LOAD(me->npark) != sl0 ? 0 : me->poll_ret - y0;   // the yield's host time, for the tight run's CPU time; none of a yield that slept
     if (me->ys_d > YS_GAP_NS) me->ys_d = YS_GAP_NS;   // at most 2 µs: a sched_yield returns in about 0.1 µs on its core, so the rest is time off the core (busy cores), not CPU time
@@ -2089,15 +2218,19 @@ void dm_wake_stats(char *out, size_t n, double secs) {
     g_unlock();
     if (!top[0] && o < n) o += (size_t)snprintf(out + o, n - o, "none");
     if (o < n) o += (size_t)snprintf(out + o, n - o, "); precise sleeps %.0f in %.0f nanosleep steps", (sc - psc) / secs, (ss - pss) / secs);
-    {   // how late they ended (all calls), and the one-step sleep's share under DM_SLEEP_STEP
-        static uint64_t plt, pltn, poc, pos, pfb;
-        uint64_t lt = atomic_load_explicit(&g_sp_late, memory_order_relaxed), ltn = atomic_load_explicit(&g_sp_late_ns, memory_order_relaxed), mx = atomic_exchange_explicit(&g_sp_late_max, 0, memory_order_relaxed),
-                 oc = atomic_load_explicit(&g_sp_one_calls, memory_order_relaxed), os_ = atomic_load_explicit(&g_sp_one_steps, memory_order_relaxed), fb = atomic_load_explicit(&g_sp_fallback, memory_order_relaxed);
+    {   // how late they ended (all calls, plus UI/IN split when DM_QOS_MAP is on), and the one-step sleep's share under DM_SLEEP_STEP
+        static uint64_t plt, plth, pltn, poc, pos, pfb, pbr;
+        uint64_t lt = atomic_load_explicit(&g_sp_late, memory_order_relaxed), lth = atomic_load_explicit(&g_sp_late_hi, memory_order_relaxed),
+                 ltn = atomic_load_explicit(&g_sp_late_ns, memory_order_relaxed), mx = atomic_exchange_explicit(&g_sp_late_max, 0, memory_order_relaxed),
+                 oc = atomic_load_explicit(&g_sp_one_calls, memory_order_relaxed), os_ = atomic_load_explicit(&g_sp_one_steps, memory_order_relaxed),
+                 fb = atomic_load_explicit(&g_sp_fallback, memory_order_relaxed), br = atomic_load_explicit(&g_br_rescues, memory_order_relaxed);
         if (o < n) o += (size_t)snprintf(out + o, n - o, ", %.0f late by over %d µs, %.1f µs past the deadline on average, at most %.0f µs", (lt - plt) / secs, SP_LATE_NS / 1000,
                                          sc > psc ? (ltn - pltn) / 1e3 / (double)(sc - psc) : 0.0, mx / 1e3);
+        if (g_qos_map && o < n) o += (size_t)snprintf(out + o, n - o, " (UI/IN %.0f)", (lth - plth) / secs);
+        if (br != pbr && o < n) o += (size_t)snprintf(out + o, n - o, "; barrier rescues %.0f", (double)(br - pbr));
         if (sp_mode() && o < n) o += (size_t)snprintf(out + o, n - o, " (DM_SLEEP_STEP=%s: one-step %.0f in %.0f steps, %.0f late wakes sent a thread back to the loop)", sp_mode() == 1 ? "one" : "ab",
                                                       (oc - poc) / secs, (os_ - pos) / secs, (fb - pfb) / secs);
-        plt = lt; pltn = ltn; poc = oc; pos = os_; pfb = fb;
+        plt = lt; plth = lth; pltn = ltn; poc = oc; pos = os_; pfb = fb; pbr = br;
     }
     {   // the acquire's display waits and the game's GPU waits that ended a handoff in progress (dm_thread_display_wait, dm_thread_gpu_wait)
         static uint64_t pdw, pgw; uint64_t dw = atomic_load_explicit(&g_dwait_held, memory_order_relaxed), gw = atomic_load_explicit(&g_gwait_held, memory_order_relaxed);
@@ -2196,15 +2329,24 @@ static int sp_one(uint64_t dl, uint64_t now) {
 }
 static void sleep_precise(uint64_t dl) {
     atomic_fetch_add_explicit(&g_sp_calls, 1, memory_order_relaxed);
+    thr_t *me = pthread_getspecific(g_keythr);
+    int hi_qos = !me || !g_qos_map || __atomic_load_n(&me->qos, __ATOMIC_RELAXED) > (uint32_t)QOS_CLASS_UTILITY;
+    int low_ut = !hi_qos && __atomic_load_n(&me->qos_rel, __ATOMIC_RELAXED) < 0;
     int one = 0;
-    if (sp_mode() && sp_on()) {
-        if (t_sp_loop) t_sp_loop--;
-        else { uint64_t now = now_ns(); if (now + SP_NEAR_NS < dl && (one = sp_one(dl, now))) atomic_fetch_add_explicit(&g_sp_one_calls, 1, memory_order_relaxed); }
-    }
-    for (int i = 0; i < 16; i++) {
-        uint64_t now = now_ns(); if (now + SP_NEAR_NS >= dl) break;
-        uint64_t rem = dl - now, s = rem < 100000 ? rem : rem - rem / 4;
-        sp_step(s);
+    if (low_ut) {
+        // Low-priority background UTILITY threads get XNU Utility timer coalescing (10-25 ms leeway); a single nanosleep avoids spinning through multi-step loops
+        uint64_t now = now_ns();
+        if (now + SP_NEAR_NS < dl) sp_step(dl - now);
+    } else {
+        if (sp_mode() && sp_on()) {
+            if (t_sp_loop) t_sp_loop--;
+            else { uint64_t now = now_ns(); if (now + SP_NEAR_NS < dl && (one = sp_one(dl, now))) atomic_fetch_add_explicit(&g_sp_one_calls, 1, memory_order_relaxed); }
+        }
+        for (int i = 0; i < 16; i++) {
+            uint64_t now = now_ns(); if (now + SP_NEAR_NS >= dl) break;
+            uint64_t rem = dl - now, s = rem < 100000 ? rem : rem - rem / 4;
+            sp_step(s);
+        }
     }
     uint64_t end = now_ns();
     if (end > dl) {
@@ -2213,6 +2355,7 @@ static void sleep_precise(uint64_t dl) {
         while (late > mx && !atomic_compare_exchange_weak_explicit(&g_sp_late_max, &mx, late, memory_order_relaxed, memory_order_relaxed)) {}
         if (late > SP_LATE_NS) {
             atomic_fetch_add_explicit(&g_sp_late, 1, memory_order_relaxed);
+            if (hi_qos) atomic_fetch_add_explicit(&g_sp_late_hi, 1, memory_order_relaxed);
             if (one) { t_sp_loop = SP_FALLBACK; atomic_fetch_add_explicit(&g_sp_fallback, 1, memory_order_relaxed); }
         }
     }
@@ -2479,7 +2622,7 @@ static void lock_owner_red(const char *svc, uint64_t addr, uint32_t word, uint32
 static int svc_thread_impl(int num, uint64_t *regs) {
     { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; }
       // any thread SVC but a yield (SleepThread up to 20.1 µs, case 0x0B) ends the caller's tight run and is progress for a parked thread (DM_YIELD_PARK)
-      if (num != 0x0B || (int64_t)regs[0] > SP_NEAR_NS + 100) { if (me) { if (me->pk_reg) park_reg(me, 0); me->ys_parked = 0; me->ys_bridged = 0; } park_progress(); } }
+      if (num != 0x0B || (int64_t)regs[0] > SP_NEAR_NS + 100) { if (me) { if (me->pk_reg) park_reg(me, 0); if (atomic_load_explicit(&me->br_n, memory_order_relaxed)) barrier_rescue_end(me); me->ys_parked = 0; me->ys_bridged = 0; } park_progress(); } }
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
@@ -2553,7 +2696,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x0C: { g_lock(); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
         regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)t->prio : 0; g_unlock(); return 1; }
     case 0x0D: { g_lock(); thr_t *t = h_get((uint32_t)regs[0], O_THREAD);   // SetThreadPriority; under DM_QOS_MAP the class follows (now on the calling thread, else at the target's next SVC)
-        if (t) { t->prio = (int)regs[1]; atomic_store_explicit(&t->submit_qos_seen, 0, memory_order_relaxed); if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
+        if (t) { __atomic_store_n(&t->prio, (int)regs[1], __ATOMIC_RELAXED); atomic_store_explicit(&t->submit_qos_seen, 0, memory_order_relaxed); if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
         regs[0] = t ? 0 : R_BAD_HANDLE; g_unlock(); return 1; }
     // The handle queries below hold G across lookup and read, as every other thread SVC does: CloseHandle frees an exited thread under G, and a lookup without it could read a freed object
     case 0x0E: { g_lock(); thr_t *t = h_get((uint32_t)regs[2], O_THREAD);
@@ -2694,7 +2837,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         st32(key, 1);
         t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
 #endif
-        int64_t r = block(t, 2, poll_wait_begin((int64_t)regs[3]));   // Timeout: the lock is not re-acquired (user mode takes it itself)
+        int64_t wait_ns = poll_wait_begin((int64_t)regs[3]);
+        prod_hint_boost(t, key, wait_ns);
+        int64_t r = block(t, 2, wait_ns);   // Timeout: the lock is not re-acquired (user mode takes it itself)
         wait_ov_set(t, NULL);
         g_unlock();
         uint64_t wsig = !regs[3] && r == R_TIMEOUT ? fnv_mix(fnv_mix(fnv_mix(0x1c, addr), key), regs[30]) : 0;
@@ -2716,6 +2861,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         }
         #undef SIGNAL_TAKE
         if (!left) st32(key, 0);
+        if (n > 0) prod_hint_record(key, pthread_getspecific(g_keythr));
         g_unlock();
         if (bad) lock_owner_red("SignalProcessWideKey", bad_addr, bad, bad & ~WAITERS_BIT, "waiter", bad_thread, "signalled from", regs[30], "InvalidState to the waiter");
         regs[0] = 0; return 1;
@@ -2731,7 +2877,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         int ok = type == 3 ? ld64(addr) == regs[2] : type == 2 ? (int32_t)v == val : (int32_t)v < val;
         if (ok && type == 1) { while (!cas32(addr, &v, v - 1)) if (!((int32_t)v < val)) { ok = 0; break; } }
         if (!ok) r = R_BAD_STATE;
-        else { t->waddr = addr; r = block(t, 3, poll_wait_begin((int64_t)regs[3])); }
+        else { int64_t wait_ns = poll_wait_begin((int64_t)regs[3]); t->waddr = addr; prod_hint_boost(t, addr, wait_ns); r = block(t, 3, wait_ns); wait_ov_set(t, NULL); }
         g_unlock();
         if (ok) {
             uint64_t wsig = !regs[3] && r == R_TIMEOUT ? fnv_mix(fnv_mix(fnv_mix(fnv_mix(0x34, addr), (uint64_t)type), regs[2]), regs[30]) : 0;
@@ -2758,9 +2904,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (!cas32(addr, &e, nv)) r = R_BAD_STATE;
         }
         if (!r && g_wait_trim) { int n = 0, more = 1;   // type 2 with no waiter picks nothing; the last pick says when none is left
-            if (type != 2 || nw) for (thr_t *w; more && (cnt <= 0 || n < cnt) && (w = pick_more(3, addr, &more)); n++) wake(w, 0); }
+            if (type != 2 || nw) for (thr_t *w; more && (cnt <= 0 || n < cnt) && (w = pick_more(3, addr, &more)); n++) wake(w, 0);
+            if (n > 0) prod_hint_record(addr, pthread_getspecific(g_keythr)); }
         else if (!r) { int n = 0;
-            for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(3, addr)); n++) wake(w, 0); }
+            for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(3, addr)); n++) wake(w, 0);
+            if (n > 0) prod_hint_record(addr, pthread_getspecific(g_keythr)); }
         g_unlock();
         regs[0] = (uint64_t)r; return 1;
     }

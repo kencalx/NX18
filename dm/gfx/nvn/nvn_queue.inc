@@ -19,6 +19,7 @@ typedef struct nq_node {
     uint64_t wait_fence, event_predecessor, wait_since; unsigned wait_kind, wait_said, wait_present; const sync_t *sync_source; nq_receipt *receipt, *next_receipt;   // wait_since, wait_said: a wait that holds the queue past 5 s is logged once
     // wait_present, next_receipt: a wait on a deferred acquire's sync (fenced 4, nq_snapshot_sync): receipt is the image's own last present, whose texture comes back first, next_receipt the present after it
     tex_t texture; double period; int crop[4];
+    uint8_t has_dispatch;   // 1 if this NQ_COMMANDS node contains at least one OP_DISPATCH (skips csh_dispatch_ahead scan on dispatch-free batches)
 } nq_node;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t last_prog_src; nq_owned *last_prog_owned; uint64_t frame, submitted, written, seq; } nq_job;   // seq: its place in enqueue order (nq_enqueue)   // submitted: guest ns of its nvnQueueSubmitCommands (mtl_sub_ready); written: the dirty-page clock then (mtl_sub_cpu_limit)
@@ -261,37 +262,51 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
         if(nx) { n->next_receipt=(nq_receipt *)(uintptr_t)nx; n->next_receipt->refs++; }
     }
 }
-// The submit-cost probes run once per nvn_queue_submit and once per replayed COMMANDS or PRESENT node, so in split mode once per GPU event signal. By default a reading is one THREAD_BASIC_INFO
-// call on a port kept per thread (hle_nvn.c thr_times) plus thread_selfcounts: about 0.9 us a scope on an M4 Max. DM_NVN_SUBMIT_PROBES=full keeps the earlier reading, clock_gettime for the CPU
-// time and mach_thread_self, thread_info and mach_port_deallocate for the kernel time (thr_sys_ns), about 1.6 us a scope; both feed the same translation lines. The kernel figure there is lower
-// by default, since the earlier reading's own port calls ran inside the scope (in t_wait_event 1.8 against 3.3 ms for 4,000 scopes of about 10 us)
-static _Atomic int nq_probes_full=-1;
-static int nq_probe_full(void) {
-    int v=atomic_load_explicit(&nq_probes_full,memory_order_relaxed);
-    if(v<0) { const char *e=getenv("DM_NVN_SUBMIT_PROBES"); v=e && !strcmp(e,"full"); if(v) LOG("[nvn] submit-cost probes: full (DM_NVN_SUBMIT_PROBES=full): clock_gettime plus a thread port made and released per reading"); atomic_store_explicit(&nq_probes_full,v,memory_order_relaxed); }
+// The submit-cost probes run once per nvn_queue_submit and once per replayed COMMANDS or PRESENT node, so in split mode once per GPU event signal.
+// DM_NVN_SUBMIT_PROBES:
+//   0 / off / lean: wall-clock only (now_ns), zero Mach kernel traps (skips nq_task_events, thr_times, thr_counts).
+//   1 / default / unset: one THREAD_BASIC_INFO call on a port kept per thread (hle_nvn.c thr_times) plus thread_selfcounts and nq_task_events (~0.9 us/scope on M4 Max).
+//   full: clock_gettime for CPU time and mach_thread_self, thread_info and mach_port_deallocate for kernel time (thr_sys_ns), ~1.6 us/scope.
+static _Atomic int nq_probes_mode=-1;
+static int nq_probe_mode(void) {
+    int v=atomic_load_explicit(&nq_probes_mode,memory_order_relaxed);
+    if(v<0) {
+        const char *e=getenv("DM_NVN_SUBMIT_PROBES");
+        if(e && !strcmp(e,"full")) { v=2; LOG("[nvn] submit-cost probes: full (DM_NVN_SUBMIT_PROBES=full): clock_gettime plus a thread port made and released per reading"); }
+        else if(e && (!strcmp(e,"0") || !strcmp(e,"off") || !strcmp(e,"lean"))) v=0;
+        else v=1;
+        atomic_store_explicit(&nq_probes_mode,v,memory_order_relaxed);
+    }
     return v;
 }
 typedef struct { uint64_t wall, cpu, instr, cycles, sys, out, pin, flt; } nq_cost;   // pin / flt: the process's page-ins and faults at the start (nq_task_events)   // a scope's start; nq_cost_end returns its wall and CPU time in the same fields
 // The wall time this thread spent out of its scope (nq_sub_yield: the replay's lends of g_sub_mu, counted as its g_sub_mu waits instead): left out of the scope's wall time
 static __thread uint64_t nq_cost_out_ns;
 static nq_cost nq_cost_begin(void) {
-    nq_cost c={.wall=now_ns(),.out=nq_cost_out_ns}; nq_task_events(&c.pin,&c.flt);
-    if(nq_probe_full()) { c.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); c.sys=thr_sys_ns(); } else thr_times(&c.cpu,&c.sys);
+    nq_cost c={.wall=now_ns(),.out=nq_cost_out_ns};
+    int mode=nq_probe_mode();
+    if(!mode) return c;
+    nq_task_events(&c.pin,&c.flt);
+    if(mode==2) { c.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); c.sys=thr_sys_ns(); } else thr_times(&c.cpu,&c.sys);
     thr_counts(&c.instr,&c.cycles); return c;
 }
 static nq_cost nq_cost_end_role(nq_cost c, int replay);
 static nq_cost nq_cost_end(nq_cost c) { return nq_cost_end_role(c, 0); }
 // replay: the scope is a replayed node's (the replay's own work), else a submit on the game's thread; the long-frame line splits them (g_lfs, hle_nvn.c)
 static nq_cost nq_cost_end_role(nq_cost c, int replay) {
-    int full=nq_probe_full(); uint64_t dw=now_ns()-c.wall, cpu=0, sys=0, ins, cyc, out=nq_cost_out_ns-c.out; dw=dw>out?dw-out:0;
-    if(full) cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); else thr_times(&cpu,&sys);
-    thr_counts(&ins,&cyc); if(full) sys=thr_sys_ns();
-    uint64_t dc=cpu-c.cpu;
+    int mode=nq_probe_mode(); uint64_t dw=now_ns()-c.wall, out=nq_cost_out_ns-c.out; dw=dw>out?dw-out:0;
     atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
+    const int k=replay ? 0 : 1;
+    atomic_fetch_add_explicit(&g_lfs_wall[k],dw,memory_order_relaxed);
+    if(!mode) return (nq_cost){.wall=dw};
+    uint64_t cpu=0, sys=0, ins, cyc;
+    if(mode==2) cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); else thr_times(&cpu,&sys);
+    thr_counts(&ins,&cyc); if(mode==2) sys=thr_sys_ns();
+    uint64_t dc=cpu-c.cpu;
     atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
-    { uint64_t pin=0,flt=0; nq_task_events(&pin,&flt); const int k0=replay ? 0 : 1;
-      if(c.pin|c.flt) { atomic_fetch_add_explicit(&g_lfs_pin[k0],pin-c.pin,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_flt[k0],flt-c.flt,memory_order_relaxed); } }
-    { const int k=replay ? 0 : 1; atomic_fetch_add_explicit(&g_lfs_wall[k],dw,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_cpu[k],dc,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_sys[k],sys-c.sys,memory_order_relaxed); }
+    { uint64_t pin=0,flt=0; nq_task_events(&pin,&flt);
+      if(c.pin|c.flt) { atomic_fetch_add_explicit(&g_lfs_pin[k],pin-c.pin,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_flt[k],flt-c.flt,memory_order_relaxed); } }
+    atomic_fetch_add_explicit(&g_lfs_cpu[k],dc,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_sys[k],sys-c.sys,memory_order_relaxed);
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,sys-c.sys);
     return (nq_cost){.wall=dw,.cpu=dc};
@@ -621,10 +636,13 @@ static void *nq_worker(void *unused) {
                 mtl_sub_begin(); mtl_pool_reap(oldest); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); mtl_sub_cpu_limit(j->written>q->wait_written?j->written:q->wait_written); nvn_ft_poll();
                 g_exec_yield=nq_yield_on()?nq_sub_yield:NULL; nq_yield_last=0; nq_yield_skip=0;
                 for(int bi=0;bi<nb;bi++) {
+                    int rem_disp=0;
+                    for(int bk=bi;bk<nb;bk++) if(batch[bk]->has_dispatch) { rem_disp=1; break; }
+                    mtl_exec_has_dispatch(rem_disp);
                     mtl_exec_rest(bi+1<nb ? handles+bi+1 : NULL, nb-bi-1);
                     mtl_exec(batch[bi]->bytes);
                 }
-                g_exec_yield=NULL; mtl_exec_rest(NULL,0);   // a waiting submit may take g_sub_mu between its commands (nq_sub_yield)
+                g_exec_yield=NULL; mtl_exec_has_dispatch(-1); mtl_exec_rest(NULL,0);   // a waiting submit may take g_sub_mu between its commands (nq_sub_yield)
                 fence=mtl_sub_commit(); mtl_sub_cpu_limit(UINT64_MAX);
             } else {
                 nvn_cap_present(&n->texture,n->crop);
@@ -765,6 +783,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
         if(h.op==OP_SIGNAL_EVENT && n && n->kind==NQ_COMMANDS && !n->closed && nq_signal_on(n,a)) { nq_end(j); nq_append(j,NQ_FENCE)->receipt=nq_new(); n=j->last; }   // one signal of a word per node (nq_signals_in_node)
         if(!n || n->kind!=NQ_COMMANDS || n->closed) { n=nq_append(j,NQ_COMMANDS); nq_spare_take(n); }
         size_t offset=n->length; nq_bytes(n,p,h.size); if(!n->bytes) die("queue commands: a record of %u bytes",h.size);
+        if(h.op==OP_DISPATCH) n->has_dispatch=1;
         if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
         if(h.op==OP_SIGNAL_EVENT) { nq_signal_add(n,a); if(!nq_signals_in_node()) { nq_end(j); nq_append(j,NQ_FENCE)->receipt=nq_new(); } }   // see nq_signals_in_node
     }
@@ -805,10 +824,11 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         if(!bulk) { while(nvn_piece_record(list,v,p,pe,&h)) { nq_record(j,p,h); p+=h.size; } cur=NULL; }
         else for(int have=nvn_piece_record(list,v,p,pe,&h);have;) {
             if(nq_plain_op(h.op)) {   // a run of plain records: one copy
-                const uint8_t *run=p; uint64_t rc=0;
-                do { p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_plain_op(h.op));
+                const uint8_t *run=p; uint64_t rc=0; uint8_t has_disp=0;
+                do { if(h.op==OP_DISPATCH) has_disp=1; p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_plain_op(h.op));
                 if(!cur) { size_t rem=(size_t)(pe-run); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
                 nq_bytes(cur,run,(size_t)(p-run));
+                if(has_disp) cur->has_dispatch=1;
                 bulk_runs++; bulk_recs+=rc;
             } else if(rec_compact(h.op)) {   // a run of compact records: expanded in place (rec_expand writes what it wrote to the stack before)
                 if(!cur) { size_t rem=(size_t)(pe-p); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }

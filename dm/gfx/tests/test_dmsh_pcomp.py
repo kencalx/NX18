@@ -189,7 +189,7 @@ vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])
             self.assertIn(sig, msl_nb)
 
     def test_refused_pairs(self):
-        with self.assertRaises(ValueError): dmsh_pcomp.compose(VS, FS.replace('float2 uv = ', 'float2 uv = dfdx(in.m_7.xy) + '))
+        with self.assertRaises(ValueError): dmsh_pcomp.compose(VS, FS.replace('float2 uv = ', 'float2 uv = simd_sum(in.m_7.xy) + '))
         with self.assertRaises(ValueError): dmsh_pcomp.compose(VS.replace('struct main0_in\n{\n    float4 m_0 [[attribute(0)]];\n};\n', ''), FS)   # no stage input: no pulling entry
 
     @unittest.skipUnless(shutil.which('xcrun'), 'needs Xcode and Metal')

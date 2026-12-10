@@ -894,6 +894,7 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }   // the Controller rows: the host's map replaced at once (pad_map.h)
     if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }   // as on the iPhone (front_ios.m): nvn_framegen.inc reads it once a second
+    if (!strcmp(env, "DM_FRAMEGEN_MODE")) { if (value) LOG("front end: frame generation mode %s (in-game menu)", value); return true; }
     if (!strcmp(env, "DM_FULLSCREEN")) {
         if (value) {
             int want = strcmp(value, "0") != 0, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;

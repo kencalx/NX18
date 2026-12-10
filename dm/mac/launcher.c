@@ -312,6 +312,18 @@ static void reopen_at_gate(const char *contents) {
     fprintf(stderr, "launcher: the app opens again at the settings window (Exit and return to Gate)\n");
 }
 
+static void apply_lean_env_defaults(void) {
+    const char *d = getenv("DM_DIAG");
+    if (d && *d && strcmp(d, "0") != 0 && strcmp(d, "off") != 0) return;
+    static const char *const keys[] = {
+        "DM_NVN_SUBMIT_PROBES",
+        "DM_POWER_DETAIL",
+        "DM_LONGFRAME",
+        "DM_AUDIO_STATS",
+    };
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) setenv(keys[i], "0", 0);
+}
+
 int main(int argc, char **argv) {
     struct timespec opened; clock_gettime(CLOCK_REALTIME, &opened);   // with no settings window the app's opening is its Play (DM_PLAY_AT, below)
     char self[PATH_MAX], exe[PATH_MAX]; uint32_t n = sizeof self;
@@ -381,6 +393,7 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/pso", res); if (!stat(p, &st)) setenv("DM_PSO_BUNDLE", p, 0);   // the bases of the listed shader pairs: the first start builds none of those (a game listed through cover pairs still compiles its real pairs' bases as the draws meet them)
     if (*lang) setenv("DM_LANG", lang, 0);
     setenv("DM_WINDOW", "1", 0); setenv("DM_AUDIO", "1", 0);
+    apply_lean_env_defaults();
     programs_table(contents, res, sup);
     if (chdir(sup)) { fprintf(stderr, "[RED] launcher: cannot enter %s\n", logged_path(sup)); return 1; }
     struct sigaction sa = {.sa_handler = forward};   // no SA_RESTART: waitpid below sees EINTR and waits again

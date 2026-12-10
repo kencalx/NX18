@@ -659,12 +659,49 @@ import SwiftUI
     let test = LauncherModel(sw2, defaults: d); test.apply()
     expect(env("DM_FRAMEGEN") == "1" && env("DM_FRAMEGEN_MOTION") == nil && test.fixed.contains("DM_FRAMEGEN"), "an env file's DM_FRAMEGEN=1 fixes the row and gives no zero motion: the test runs as written")
     unsetenv("DM_FRAMEGEN"); unsetenv("DM_FRAMEGEN_MOTION"); setenv("DM_ENV_FILE_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_FRAMEGEN")
-    // VoiceOver reads what the Gate draws: the note under the name whole, the hint the strip shows in its place at 60 fps, then the caution, each a sentence
+    // VoiceOver reads what the Gate draws: the note under the name whole, then the caution, each a sentence
     let spoken = LauncherModel(sw2, defaults: d)
-    spoken.values["DM_FPS_TARGET"] = "60"
-    expect(spoken.gateToggleHint(fg) == "\(fg.note) Works at 30 fps: set Frame rate to 30. Not tested on this game yet: moving scenes may ghost.", "VoiceOver at 60 fps: the note, the hint, the caution (\(spoken.gateToggleHint(fg)))")
-    spoken.values["DM_FPS_TARGET"] = "30"
-    expect(spoken.gateToggleHint(fg) == "\(fg.note) Not tested on this game yet: moving scenes may ghost.", "VoiceOver at 30 fps: the note and the caution")
+    expect(spoken.gateToggleHint(fg) == "\(fg.note) Not tested on this game yet: moving scenes may ghost.", "VoiceOver: the note and the caution (\(spoken.gateToggleHint(fg)))")
+    // One-toggle preset Frame Generation (DM_FRAMEGEN + DM_FRAMEGEN_MODE + automatic DM_FPS_TARGET lock/export across presets and Custom)
+    do {
+        let hz120 = DeviceFacts(kind: .iphone, screen: 19.5 / 9, window: 19.5 / 9, hz: 120, haptics: true, controller: false, nintendo: false, tv: false, metalFX: true, gpuCapture: false)
+        let hz60 = DeviceFacts(kind: .iphone, screen: 19.5 / 9, window: 19.5 / 9, hz: 60, haptics: true, controller: false, nintendo: false, tv: false, metalFX: true, gpuCapture: false)
+        let fgm = sw2.first { $0.env == "DM_FRAMEGEN_MODE" }!
+        let fps = sw2.first { $0.env == "DM_FPS_TARGET" }!
+        let pm = LauncherModel(sw2, defaults: d); pm.facts = hz120
+        pm.takeList(SettingsFile(settings: sw2, console: "switch2", presets: ["battery", "balanced", "quality"], moves: nil))
+        expect(!pm.visible(fgm), "Frame generation mode stays hidden while Frame generation is off")
+        // Quality + single toggle ON -> Standard (30 -> 60), locks and exports 30 fps while keeping saved 60 fps intact
+        pm.applyPreset(.quality)
+        pm.values["DM_FRAMEGEN"] = "1"
+        expect(pm.visible(fgm) && pm.values["DM_FRAMEGEN_MODE"] == "60" && pm.locked(fgm), "Quality selects and locks Standard (30 to 60)")
+        expect(pm.inactiveWhy(fps) == "Frame generation sets 30 fps" && pm.shown(fps) == "30" && !pm.editable(fps), "Quality + Frame generation ON locks Frame rate at 30 fps")
+        expect(pm.reason(fps)?.why == "Frame generation sets 30 fps", "reason explains Frame generation locked Frame rate even inside a fixed preset")
+        pm.apply()
+        expect(env("DM_FPS_TARGET") == "30" && env("DM_FRAMEGEN_MODE") == "60" && pm.values["DM_FPS_TARGET"] == "60", "Play exports forced 30 fps without clobbering underlying 60 fps")
+        // Single toggle OFF -> Frame rate immediately returns to 60 fps without flipping a second toggle
+        pm.values["DM_FRAMEGEN"] = "0"; pm.apply()
+        expect(!pm.visible(fgm) && pm.inactiveWhy(fps) == nil && pm.shown(fps) == "60" && env("DM_FPS_TARGET") == "60", "toggling Frame generation OFF immediately restores 60 fps")
+        // Battery Saver + single toggle ON -> Eco (30 -> 60), locks and exports 30 fps
+        pm.applyPreset(.battery); pm.values["DM_FRAMEGEN"] = "1"; pm.apply()
+        expect(pm.values["DM_FRAMEGEN_MODE"] == "eco" && pm.shown(fps) == "30" && env("DM_FPS_TARGET") == "30" && env("DM_FRAMEGEN_MODE") == "eco", "Battery Saver + Frame generation ON activates Eco-60 at 30 fps")
+        // Balanced + single toggle ON on 120 Hz -> ProMotion (60 -> 120), locks and exports 60 fps
+        pm.applyPreset(.balanced); pm.apply()
+        expect(pm.values["DM_FRAMEGEN_MODE"] == "120" && pm.shown(fps) == "60" && env("DM_FPS_TARGET") == "60" && env("DM_FRAMEGEN_MODE") == "120", "Balanced on 120 Hz + Frame generation ON activates ProMotion 60 -> 120 at 60 fps")
+        // Balanced + single toggle ON on 60 Hz -> falls back to 30 fps
+        pm.facts = hz60; pm.applyPreset(.balanced); pm.apply()
+        expect(pm.values["DM_FRAMEGEN_MODE"] == "60" && pm.shown(fps) == "30" && env("DM_FPS_TARGET") == "30", "Balanced on 60 Hz + Frame generation ON falls back to 30 -> 60 at 30 fps")
+        // Custom + single toggle ON -> user can pick any of the 3 modes (ProMotion greyed on 60 Hz), Frame rate follows automatically
+        pm.facts = hz120; pm.applyPreset(.custom)
+        expect(!pm.locked(fgm) && pm.canPick(fgm, "eco") && pm.canPick(fgm, "60") && pm.canPick(fgm, "120"), "Custom unlocks all 3 Frame generation modes on 120 Hz")
+        expect(pm.pick(fgm, "120") && pm.shown(fps) == "60", "Custom ProMotion locks Frame rate to 60 fps")
+        expect(pm.pick(fgm, "eco") && pm.shown(fps) == "30", "Custom Eco locks Frame rate to 30 fps")
+        pm.facts = hz60
+        expect(pm.optionInactive(fgm, "120") != nil && !pm.canPick(fgm, "120"), "Custom greys ProMotion on 60 Hz displays")
+        // Clean up prefs & env
+        for k in ["DM_FRAMEGEN", "DM_FRAMEGEN_MODE", "DM_FRAMEGEN_MOTION", "DM_FPS_TARGET", "DM_PRESET"] { unsetenv(k); d.removeObject(forKey: "launcher." + k) }
+        for k in [LauncherModel.presetKey, LauncherModel.tappedKey, LauncherModel.presetValuesKey, LauncherModel.customKey, LauncherModel.customValuesKey] { d.removeObject(forKey: k) }
+    }
     if let rumble = sw2.first(where: { $0.kind == "toggle" && $0.caution == nil && $0.env != "DM_FRAMEGEN" }) {
         expect(spoken.gateToggleHint(rumble) == spoken.gateBrief(rumble), "another toggle reads the strip's line, as before")
     }

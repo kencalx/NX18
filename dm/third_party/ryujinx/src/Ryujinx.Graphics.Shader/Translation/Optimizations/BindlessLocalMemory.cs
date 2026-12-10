@@ -10,11 +10,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         private readonly record struct Scan(BasicBlock Block, LinkedListNode<INode> Start, Word Word);
         private readonly record struct Handle(int Word, int? Other);
 
-        // A buffer-texture handle can be spilled to thread-local memory, sometimes more than once.
-        // Recover fixed descriptor words before bindless lowering, keeping the original stores and other load uses.
+        // A buffer-texture or image handle can be spilled to thread-local memory, sometimes more than once
+        // or forwarded across SSA phis. Recover fixed descriptor words before bindless lowering, keeping
+        // the original stores and other load uses.
         public static void RunPass(BasicBlock[] blocks)
         {
             Dictionary<Operation, Scan> loads = new();
+            Dictionary<Operation, LinkedListNode<INode>> loadNodes = new();
             List<LinkedListNode<INode>> reads = new();
             foreach (BasicBlock block in blocks)
             {
@@ -24,38 +26,88 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         load.GetSource(0) is { Type: OperandType.Constant } bank && load.GetSource(1) is { Type: OperandType.Constant } offset)
                     {
                         loads.Add(load, new(block, node.Previous, new(bank.Value, offset.Value)));
+                        loadNodes.Add(load, node);
                     }
                     else if (node.Value is TextureOperation tex && (tex.Flags & TextureFlags.Bindless) != 0 &&
-                        !tex.Inst.IsImage() && (tex.Type & SamplerType.Mask) == SamplerType.TextureBuffer &&
-                        tex.GetSource(0).AsgOp is Operation { Inst: Instruction.Load, StorageKind: StorageKind.LocalMemory })
+                        (tex.Inst.IsImage() || (tex.Type & SamplerType.Mask) == SamplerType.TextureBuffer))
                     {
-                        reads.Add(node);
+                        INode asg = tex.GetSource(0).AsgOp;
+                        if (asg is Operation { Inst: Instruction.Load, StorageKind: StorageKind.LocalMemory } ||
+                            asg is PhiNode ||
+                            (!tex.Inst.IsImage() && asg is Operation { Inst: Instruction.BitwiseOr }))
+                        {
+                            reads.Add(node);
+                        }
                     }
                 }
             }
 
             Dictionary<Operation, Handle?> resolved = new();
+            HashSet<PhiNode> visitedPhis = new();
             foreach (LinkedListNode<INode> node in reads)
             {
                 TextureOperation tex = (TextureOperation)node.Value;
-                Operation load = (Operation)tex.GetSource(0).AsgOp;
-                if (!loads.TryGetValue(load, out Scan start)) continue;
-                if (!resolved.TryGetValue(load, out Handle? handle))
+                INode asg = tex.GetSource(0).AsgOp;
+                if (asg is Operation { Inst: Instruction.Load, StorageKind: StorageKind.LocalMemory } load)
                 {
-                    handle = FindHandle(start, loads);
-                    resolved.Add(load, handle);
+                    Operand source = ResolveOperand(load, node, loads, resolved);
+                    if (source != null) tex.SetSource(0, source);
+                    continue;
                 }
-                if (handle is not Handle fixedHandle) continue;
 
-                Operand source = new(OperandType.ConstantBuffer, fixedHandle.Word);
-                if (fixedHandle.Other is int other)
+                Stack<PhiNode> pendingPhis = new();
+                if (asg is PhiNode rootPhi)
                 {
-                    Operand combined = OperandHelper.Local();
-                    node.List.AddBefore(node, new Operation(Instruction.BitwiseOr, combined, source, new Operand(OperandType.ConstantBuffer, other)));
-                    source = combined;
+                    pendingPhis.Push(rootPhi);
                 }
-                tex.SetSource(0, source);
+                else if (!tex.Inst.IsImage() && asg is Operation { Inst: Instruction.BitwiseOr } bow)
+                {
+                    if (bow.GetSource(0).AsgOp is PhiNode leftPhi) pendingPhis.Push(leftPhi);
+                    if (bow.GetSource(1).AsgOp is PhiNode rightPhi) pendingPhis.Push(rightPhi);
+                }
+
+                while (pendingPhis.TryPop(out PhiNode phi))
+                {
+                    if (!visitedPhis.Add(phi)) continue;
+                    for (int i = 0; i < phi.SourcesCount; i++)
+                    {
+                        Operand src = phi.GetSource(i);
+                        if (src.AsgOp is PhiNode nested)
+                        {
+                            pendingPhis.Push(nested);
+                        }
+                        else if (src.AsgOp is Operation phiLoad && loadNodes.TryGetValue(phiLoad, out LinkedListNode<INode> loadNode))
+                        {
+                            Operand replacement = ResolveOperand(phiLoad, loadNode, loads, resolved);
+                            if (replacement != null) phi.SetSource(i, replacement);
+                        }
+                    }
+                }
             }
+        }
+
+        private static Operand ResolveOperand(
+            Operation load,
+            LinkedListNode<INode> insertBefore,
+            Dictionary<Operation, Scan> loads,
+            Dictionary<Operation, Handle?> resolved)
+        {
+            if (!loads.TryGetValue(load, out Scan start)) return null;
+            if (!resolved.TryGetValue(load, out Handle? handle))
+            {
+                handle = FindHandle(start, loads);
+                resolved.Add(load, handle);
+            }
+            if (handle is not Handle fixedHandle) return null;
+
+            Operand source = new(OperandType.ConstantBuffer, fixedHandle.Word);
+            if (fixedHandle.Other is int other)
+            {
+                Operand combined = OperandHelper.Local();
+                insertBefore.List.AddBefore(insertBefore, new Operation(Instruction.BitwiseOr, combined, source, new Operand(OperandType.ConstantBuffer, other)));
+                source = combined;
+            }
+            return source;
         }
 
         private static Handle? FindHandle(Scan start, Dictionary<Operation, Scan> loads)

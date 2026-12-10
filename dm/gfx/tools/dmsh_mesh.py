@@ -65,7 +65,7 @@ def _params(s):
 
 
 def _strip_head(src):
-    keep = [l for l in src.split('\n') if not re.match(r'\s*#include\b|\s*using namespace metal;', l)]
+    keep = [l for l in src.split('\n') if not re.match(r'\s*#include\b|\s*using namespace metal;|\s*#pragma clang fp\b', l)]
     return '\n'.join(keep)
 
 
@@ -136,6 +136,7 @@ def compose(vs_src, gs_src, reads):
     n = len(reads)
     stores = ' '.join(f'dm_rec[dm_t * {n}u + {i}u] = as_type<float>({word(w)});' for i, w in enumerate(reads))
     out = ['#include <metal_stdlib>', '#include <simd/simd.h>', '#include <metal_atomic>', 'using namespace metal;',
+           '#pragma clang fp contract(off)',
            'namespace dm_v {', _strip_head(pulled), '}', 'namespace dm_g {', _strip_head(gfn), '}', 'using namespace dm_v;',
            'struct dm_mesh_draw { device const uchar* ib; uint itype; uint first; uint count; int base_vertex; uint base_instance; };',
            'struct dm_mesh_prim { bool culled [[primitive_culled]]; };',

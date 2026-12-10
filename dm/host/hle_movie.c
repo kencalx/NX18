@@ -286,10 +286,20 @@ static void md_defer_body(void *arg) {
 // A VideoToolbox session iOS invalidated while the app was in the background (kVTInvalidSessionErr, -12903) is dropped and a fresh one starts at the stream's next key frame
 // (hle_movie_av1.c, hle_movie_avc.c): the profile's movie_restart, DM_MOVIE_RESTART (1 on, 0 off) overriding it. Read only when that error comes, so not cached
 int movie_vt_restart(void) { const char *e = getenv("DM_MOVIE_RESTART"); return e && *e ? *e != '0' : DM_GAME_MOVIE_RESTART; }
-// log the first 12 calls one by one, then every 2^k-th (DM_MOVIE_TRACE=1: every call, with the calling thread and the decoder: Unity drives a movie's audio and video decoders from one thread)
-static int md_trace_all(void) { static int on = -1; if (on < 0) on = getenv("DM_MOVIE_TRACE") != NULL; return on; }
-#define MD_TRACE(d, slot, fmt, ...) do { unsigned long n_ = ++(d)->ncall[slot]; if (md_trace_all()) LOG("[movie] [%p] [%p] " fmt, (void *)pthread_self(), (void *)(d), ##__VA_ARGS__); \
-                                         else if (n_ <= 12 || !(n_ & (n_ - 1))) LOG("[movie] " fmt, ##__VA_ARGS__); } while (0)
+// Lean default: count calls silently; DM_DIAG=1 restores the legacy first-12 + 2^k cadence; DM_MOVIE_TRACE=1 logs every call with the calling thread and decoder (Unity drives audio and video decoders from one thread)
+static int md_trace_all(void) {
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("DM_MOVIE_TRACE");
+        v = e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+#define MD_TRACE(d, slot, fmt, ...) do { unsigned long n_ = ++(d)->ncall[slot]; \
+    if (md_trace_all()) LOG("[movie] [%p] [%p] " fmt, (void *)pthread_self(), (void *)(d), ##__VA_ARGS__); \
+    else if (dm_diag_on() && (n_ <= 12 || !(n_ & (n_ - 1)))) LOG("[movie] " fmt, ##__VA_ARGS__); } while (0)
 
 // VP9 key frame uncompressed header → width and height (VP9 spec 6.2: frame_marker, profile, show_existing_frame, frame_type, show_frame, error_resilient_mode, sync code, color config, frame_size)
 static int vp9_size(const uint8_t *p, int n, int *w, int *h) {

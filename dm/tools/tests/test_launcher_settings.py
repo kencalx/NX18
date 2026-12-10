@@ -257,7 +257,7 @@ class LauncherSettingsTests(unittest.TestCase):
             with self.subTest(gid=gid, platform=platform):
                 s = build(gid, 'nvn', platform)['DM_FRAMEGEN']
                 self.assertEqual((s['kind'], s['default'], s['on'], s['off'], s['section'], s['label']), ('toggle', '0', '1', '0', 'Game', 'Frame generation'))
-                self.assertEqual(s['note'], 'Shows 60 pictures a second when the game runs at 30. Adds a little input delay and uses more battery.')
+                self.assertEqual(s['note'], 'Doubles the frame rate with MetalFX and sets the matching frame rate automatically.')
                 self.assertEqual(s['caution'], untested, 'no profile has framegen_tested yet')
                 self.assertNotIn('preset', s, 'no preset moves it: a personal row')
                 self.assertNotIn('level', s, 'under Customize, not a quick tile')
@@ -279,8 +279,14 @@ class LauncherSettingsTests(unittest.TestCase):
         for gid in (MKW, STARFOX, '040074A01BF12000'):
             with self.subTest(gid=gid):
                 self.assertEqual(build(gid, 'nvn')['DM_FRAMEGEN']['caution'], untested)
-        # Frame rate at 60 or 120: a hint, the row stays selectable
-        self.assertEqual(build(OOT, 'nvn')['DM_FRAMEGEN']['hint'], [{'when': ['DM_FPS_TARGET=60/120'], 'why': 'Works at 30 fps: set Frame rate to 30'}])
+        # Frame generation mode sub-setting (preset-linked) and automatic Frame rate lock/shows rules on DM_FPS_TARGET
+        oot = build(OOT, 'nvn')
+        self.assertEqual(oot['DM_FRAMEGEN_MODE']['needs'], 'DM_FRAMEGEN=1')
+        self.assertEqual(oot['DM_FRAMEGEN_MODE']['preset'], {'battery': 'eco', 'quality': '60', 'performance': '120'})
+        self.assertEqual(oot['DM_FRAMEGEN_MODE']['default'], '120')
+        self.assertIn({'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=eco/60'], 'why': 'Frame generation sets 30 fps'}, oot['DM_FPS_TARGET']['inactive'])
+        self.assertIn({'option': '30', 'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=eco/60']}, oot['DM_FPS_TARGET']['shows'])
+        self.assertIn({'option': '60', 'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=120', 'hz>=120']}, oot['DM_FPS_TARGET']['shows'])
         # a profile that says it was tested drops the caution; its value is checked
         tested = lambda g, real=settings.game.header_one: real(g).replace('#define DM_GAME_FRAMEGEN_TESTED 0', '#define DM_GAME_FRAMEGEN_TESTED 1')
         with patch.object(settings.game, 'header_one', tested):

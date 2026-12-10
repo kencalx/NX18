@@ -765,6 +765,11 @@ $(B)/t_switch2: t_switch2.c ../switch2_proto.h ../dm_input.h | $(B)
 run: $(B)/t_oodle
 $(B)/t_oodle: t_oodle.c ../hle_oodle.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -I.. -o $@ t_oodle.c
+$(B)/t_w25_sched_barrier: t_w25_sched_barrier.c t_condvar_stub.c ../hle_thread.c ../dm_line.h ../dm_spin.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w25_sched_barrier.c t_condvar_stub.c
+w25-sched-barrier: $(B)/t_w25_sched_barrier
+	$(B)/t_w25_sched_barrier
+run: w25-sched-barrier
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

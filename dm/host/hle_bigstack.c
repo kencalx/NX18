@@ -147,12 +147,24 @@ __asm__(".text\n.p2align 2\n.globl _log_emit_bs\n.private_extern _log_emit_bs\n_
 // DM_LOG_COST=1 (diagnostic): what the log itself costs, for a run with many logging switches on (the owner's all-data runs of 2026-11-18): every 5 s one line with the lines
 // written, the time spent writing them (formatting, the lock, the write) per second of the run, the slowest single line and how many lines took over 1 ms, all threads together.
 // Two clock reads a line while on, one relaxed load while off
-// read again every 256th line while off: the first lines come before the app applies env.txt (DM_LOG_COST=1 there printed nothing in the run of 12147a05)
+// Read again every 256th line only until host_preload() calls dm_log_env_ready() (the first lines come before the app applies env.txt); once frozen, every call is one relaxed atomic load with zero getenv calls.
+static _Atomic int g_lc_state = -1;   // -1 unread, 0 off (pre-env), 1 on, 2 frozen off
+void dm_log_env_ready(void) {
+    const char *e = getenv("DM_LOG_COST");
+    atomic_store_explicit(&g_lc_state, (e && *e == '1') ? 1 : 2, memory_order_relaxed);
+}
 static int log_cost_on(void) {
-    static _Atomic int v = -1; static _Atomic uint32_t n; int x = atomic_load_explicit(&v, memory_order_relaxed);
-    if (x == 1) return 1;
-    if (x < 0 || !(atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) & 255)) { const char *e = getenv("DM_LOG_COST"); x = e && *e == '1'; atomic_store_explicit(&v, x, memory_order_relaxed); }
-    return x;
+    int x = atomic_load_explicit(&g_lc_state, memory_order_relaxed);
+    if (x > 0) return x == 1;
+    static _Atomic uint32_t n;
+    if (x < 0 || !(atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) & 255)) {
+        const char *e = getenv("DM_LOG_COST");
+        x = (e && *e == '1') ? 1 : 0;
+        int cur = atomic_load_explicit(&g_lc_state, memory_order_relaxed);
+        if (cur <= 0) atomic_compare_exchange_strong_explicit(&g_lc_state, &cur, x, memory_order_relaxed, memory_order_relaxed);
+        else return cur == 1;
+    }
+    return x == 1;
 }
 static _Atomic uint64_t g_lc_ns, g_lc_lines, g_lc_max, g_lc_slow, g_lc_t0;
 static void log_cost_line(const char *fmt, ...) { va_list ap; va_start(ap, fmt); log_emit_bs(fmt, &ap); va_end(ap); }

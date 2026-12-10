@@ -11,7 +11,9 @@
 // ladder (generation doubles the present work exactly when a phone is hot), the Battery Saver preset (the player chose battery over smoothness), a screenshot, no upscale event in this frame or no history of the last one, a change of sizes or formats, missing depth or motion.
 // The first frame generated after any of those resets the interpolator's history (reset_history), as do a reset the game's upscaler asked for and the end of a movie.
 #pragma once
+#include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 enum {   // why a frame is shown without a generated frame before it (FG_GEN: it gets one)
     FG_GEN, FG_OFF, FG_UNSUPPORTED, FG_MAKING, FG_MOVIE, FG_MENU, FG_PERIOD, FG_LINK, FG_THERMAL, FG_BATTERY, FG_SHOT, FG_FPS, FG_NO_SNAP, FG_NO_UPSCALE,
@@ -43,6 +45,7 @@ typedef struct {
     int crop_full;      // the window crop is valid (a crop that is part of the window texture is copied out for the interpolator)
     int stale;          // the capture's ring slot was taken by a later frame before this one's tick
     int reset;          // the game's upscaler asked for a history reset (DLSS reset, a new scaler)
+    int fps60;          // the 60 fps cap with DM_FRAMEGEN_120=1 (60 -> 120 Hz on a 120 Hz link)
 } fg_in;
 typedef struct { int gen, why, reset_history; } fg_out;
 typedef struct {
@@ -59,8 +62,9 @@ static inline int fg_why(const fg_in *in) {
     if (in->shot) return FG_SHOT;
     if (in->thermal) return FG_THERMAL;
     if (in->battery) return FG_BATTERY;
-    if (!in->fps30) return FG_FPS;
-    if (in->link_mode != 1 || in->rescue) return FG_LINK;
+    if (!in->fps30 && !in->fps60) return FG_FPS;
+    int want_link = (in->fps60 && !in->fps30) ? 2 : 1;
+    if (in->link_mode != want_link || in->rescue) return FG_LINK;
     if (in->period != 2) return FG_PERIOD;
     if (!in->snap) return FG_NO_SNAP;
     if (!in->upscale) return FG_NO_UPSCALE;
@@ -100,3 +104,74 @@ static inline int fg_tick(fg_seq *s, int queued, int held, int gen) {
 static inline void fg_pend(fg_seq *s, uint64_t ticket) { s->ticket = ticket; s->has = 1; }   // after FG_A_GEN presented the generated frame of ticket
 // Suspend, a discard or a rescue: the pending real frame is not shown; returns its ticket (0 = none) for the caller's accounting
 static inline uint64_t fg_flush(fg_seq *s) { uint64_t t = s->has ? s->ticket : 0; s->has = 0; return t; }
+
+// One display-link tick shift in seconds for the generated-frame pair (1/120 s on the 120 Hz link, 1/60 s on the 60 Hz link)
+static inline double fg_tick_shift_sec(int link_mode) { return link_mode == 2 ? (1.0 / 120.0) : (1.0 / 60.0); }
+
+// Scale DLSS motion vectors into the interpolator's input pixel space (iw x ih).
+// When mv_low_res is 0 (full-resolution output motion vectors at ow x oh, resampled down to iw x ih), scale by (iw/ow, ih/oh).
+static inline void fg_dlss_mv_scale(float mvx, float mvy, uint64_t iw, uint64_t ih, uint64_t ow, uint64_t oh, int mv_low_res, float *out_x, float *out_y) {
+    float sx = mvx, sy = mvy;
+    if (!mv_low_res && iw > 0 && ih > 0 && ow > 0 && oh > 0) {
+        sx = mvx * ((float)iw / (float)ow);
+        sy = mvy * ((float)ih / (float)oh);
+    }
+    if (out_x) *out_x = sx;
+    if (out_y) *out_y = sy;
+}
+
+// Parse DM_FRAMEGEN_VEL_SCALE ("sx,sy" or single "s"). Returns 0 when unset/empty, 1 when valid, -1 when malformed (falling back to 1.0f, 1.0f).
+static inline int fg_vel_scale_parse(const char *env, float *sx, float *sy) {
+    float x = 1.0f, y = 1.0f;
+    int rc = 0;
+    if (env && *env) {
+        char *e1 = NULL;
+        float a = strtof(env, &e1);
+        if (e1 == env || !isfinite(a)) {
+            rc = -1;
+        } else {
+            while (*e1 == ' ' || *e1 == '\t') e1++;
+            if (*e1 == '\0') {
+                x = a; y = a; rc = 1;
+            } else if (*e1 == ',') {
+                const char *p2 = e1 + 1;
+                char *e2 = NULL;
+                float b = strtof(p2, &e2);
+                if (e2 == p2 || !isfinite(b)) {
+                    rc = -1;
+                } else {
+                    while (*e2 == ' ' || *e2 == '\t') e2++;
+                    if (*e2 == '\0') { x = a; y = b; rc = 1; }
+                    else rc = -1;
+                }
+            } else {
+                rc = -1;
+            }
+        }
+    }
+    if (sx) *sx = x;
+    if (sy) *sy = y;
+    return rc;
+}
+
+// Whether a texture of dimensions (tw, th) covers the content rect (x, y, w, h) with aspect ratio matching (x+w)/(y+h) within 10%.
+static inline int fg_rect_aspect_match(uint64_t tw, uint64_t th, uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
+    if (!tw || !th || !w || !h) return 0;
+    if (tw < x + w || th < y + h) return 0;
+    double ra = (double)tw / (double)th, rr = (double)(x + w) / (double)(y + h);
+    return fabs(ra / rr - 1.0) <= 0.1;
+}
+
+// Power/thermal step-aside decision (default vs Eco-60 low-power mode DM_FRAMEGEN_ECO=1).
+// eco == 0: exact default behaviour (player off -> FG_OFF; any rung, hot/LPM calm, serious/critical heat or LPM -> FG_THERMAL; Battery Saver -> FG_BATTERY).
+// eco == 1: keeps 30->60 active in Battery Saver, Low Power Mode (while th < 2), and mild warmth (th <= 1, rung < 4); steps aside at serious/critical heat, serious calm, or heat ladder R4 (rung >= 4).
+static inline int fg_eco_power_why(int player_off, int eco, int th, int lp, int rung, int hot_calm, int battery) {
+    if (player_off) return FG_OFF;
+    if (!eco) {
+        if (rung > 0 || hot_calm || th >= 2 || lp) return FG_THERMAL;
+        if (battery) return FG_BATTERY;
+        return 0;
+    }
+    if (th >= 2 || hot_calm || rung >= 4) return FG_THERMAL;
+    return 0;
+}
