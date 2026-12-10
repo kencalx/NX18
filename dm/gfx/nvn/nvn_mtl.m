@@ -2335,14 +2335,14 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
         pthread_mutex_lock(&g_deferred_mu); [g_deferred addObjectsFromArray:res_ready]; pthread_mutex_unlock(&g_deferred_mu);
     }
     // Two-pass drain: pass 1 releases views, keep_resident unrefs, and non-recycled objects so same-fence subviews / duplicate defer_obj_unref entries drop their
-    // references to an NvRecycledHeap root texture before pass 2 checks CFGetRetainCount(tx) == 1 + rh_res_rc() for resident parking
+    // references to an NvRecycledHeap or NvImageHeap root texture before pass 2 checks sole ownership for resident parking
     NSMutableArray<NvDeferredRelease *> *rh_cands = nil;
     @autoreleasepool {
         for (NvDeferredRelease *d in ready) {
             id obj = d->object;
             if (!d->keep_resident && !g_res_check_on && sw_on(rh_mode()) && [obj conformsToProtocol:@protocol(MTLTexture)]) {
                 __unsafe_unretained id<MTLTexture> tx = (id<MTLTexture>)obj;
-                if (!tx.parentTexture && objc_getAssociatedObject(tx, &g_rh_owner_key)) {
+                if (!tx.parentTexture && (objc_getAssociatedObject(tx, &g_rh_owner_key) || objc_getAssociatedObject(tx, &g_image_heap_owner_key))) {
                     if (!rh_cands) rh_cands = [NSMutableArray array];
                     [rh_cands addObject:d];
                     continue;
@@ -2369,6 +2369,7 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
         int parked = 0;
         __unsafe_unretained id<MTLTexture> tx = (id<MTLTexture>)obj;
         NvRecycledHeap *rh = objc_getAssociatedObject(tx, &g_rh_owner_key);
+        NvImageHeap *ih = nil;
         if (rh && rh->drop != 1 && rh->heap && !tx.parentTexture) {
             d->object = nil;
             // Sole remaining owner (local `obj` + g_res residency set): no live subview or other deferred release holds tx -> park (heap, tx) resident in g_rh with zero residency churn
@@ -2381,6 +2382,25 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
                     parked = 1;
                 }
             }
+        } else if (!rh) {
+            // Drain any autorelease from objc_getAssociatedObject immediately so CFGetRetainCount(ih) == 2 proves tx is the sole remaining member of this resolution family
+            @autoreleasepool { ih = objc_getAssociatedObject(tx, &g_image_heap_owner_key); }
+            if (ih && ih->drop != 1 && ih->heap && !tx.parentTexture) {
+                d->object = nil;
+                if (CFGetRetainCount((__bridge CFTypeRef)tx) == 1 + rh_res_rc() && CFGetRetainCount((__bridge CFTypeRef)ih) == 2) {
+                    res_mu_lock(); int reg = [g_res_objects containsObject:tx]; res_mu_unlock();
+                    if (reg) {
+                        id<MTLHeap> hp = ih->heap; ih->heap = nil; int cold = ih->drop == 2;
+                        objc_setAssociatedObject(tx, &g_image_heap_owner_key, nil, OBJC_ASSOCIATION_ASSIGN);
+                        ih = nil;
+                        NvRecycledHeap *nr = [NvRecycledHeap new];
+                        objc_setAssociatedObject(tx, &g_rh_owner_key, nr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        sc_forget(tx); tu_forget(tx);
+                        rh_wait_tex_ex(hp, tx, cold);
+                        parked = 1;
+                    }
+                }
+            }
         }
         if (!parked) {
             res_mu_lock();
@@ -2388,6 +2408,7 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
             res_mu_unlock();
             if (registered) res_remove((id<MTLResource>)obj);
             if (rh && rh->drop == 1 && rh->heap) { res_remove(rh->heap); rh->heap = nil; }   // co-queue drop=1 heap removal in the same commit batch (avoids a second commit when CFRelease runs dealloc)
+            if (ih && ih->drop == 1 && ih->heap && CFGetRetainCount((__bridge CFTypeRef)ih) == 2) { res_remove(ih->heap); ih->heap = nil; }
         }
         d->object = nil;
     }
@@ -5913,6 +5934,17 @@ static void ser_note(uint64_t serial) {
     uint64_t g = atomic_fetch_add(&g_ser_gen, 1) + 1; g_ser_log[g % SER_LOG] = (ser_lnote){g, serial};
     os_unfair_lock_unlock(&g_snote_lk);
 }
+static void ser_note_many(const uint64_t *sers, uint32_t n) {
+    if (!n) return;
+    os_unfair_lock_lock(&g_snote_lk);
+    uint32_t room = g_nsnote < SER_NOTES ? SER_NOTES - g_nsnote : 0;
+    uint32_t copy = n < room ? n : room;
+    if (copy) { memcpy(g_snote + g_nsnote, sers, copy * sizeof *sers); g_nsnote += copy; }
+    g_nsnote_tot += n;
+    uint64_t g0 = atomic_fetch_add(&g_ser_gen, n);
+    for (uint32_t i = 0; i < n; i++) { uint64_t g = g0 + i + 1; g_ser_log[g % SER_LOG] = (ser_lnote){g, sers[i]}; }
+    os_unfair_lock_unlock(&g_snote_lk);
+}
 // What started each texture ID epoch (ser_sync), counted for the finalized-texture table's line (mtl_ghost_stat): one cause per epoch, the first in this order that applies.
 // Mario Kart World's logs showed 14-19 epochs a frame with no resolution family behind them. EPR_SPARSE_ANY is the old rule (DM_NVN_SPARSE_EPOCH=0): once any sparse mapping
 // existed, every change started one
@@ -5967,7 +5999,7 @@ static inline int fam_is_valid(id<MTLTexture> t) {
 }
 // pool_sers is an open-addressed table by serial (0: an empty slot; serials start at 1), cappool_sers slots, a power of two, at most half full: the pool walks ask about
 // every entry they patch (Ocarina of Time: each ID in its 2D and its 2D-array table), and the list it was scanned in full under the lock on each, growing with every member made
-static int ls_in_pool(uint64_t ser);   // a texture ID is registered with ser (1 while g_rmu is busy: kept)
+static int ls_in_pool_prune(fam_pool_ser *sers, uint32_t cap, uint32_t *live_out);   // prune dead serials under one g_rmu trylock (0 while g_rmu is busy: kept)
 static inline uint32_t fam_ser_slot(uint64_t serial, uint32_t cap) { uint64_t h = serial * 0x9e3779b97f4a7c15ull; return (uint32_t)(h >> 32) & (cap - 1); }
 static void fam_track_pool_serial(NvImageHeap *o, uint64_t serial, uint64_t wh) {
     if (!o || !serial) return;
@@ -5997,13 +6029,14 @@ static void fam_set_valid(NvImageHeap *o, uint64_t wh) {
     // Serials no texture ID is registered with any more are dropped here, not noted: the table only grew, and a switch that noted more serials than the notes hold
     // (SER_NOTES) started a new texture ID epoch, every ID resolved again (Ocarina of Time: 4.5 epochs a frame with compression on, 0.01 without, the replay thread +55%).
     // ls_in_pool only tries g_rmu (the pool walks take pool_lk under it), and keeps a serial while it is busy
-    uint32_t live = 0;
-    for (uint32_t i = 0; i < o->cappool_sers; i++) { if (!o->pool_sers[i].serial) continue; if (ls_in_pool(o->pool_sers[i].serial)) live++; else o->pool_sers[i].serial = 0; }
-    if (live != o->npool_sers) {   // rehash the survivors (open addressing has no deletion)
-        fam_pool_ser *nt = calloc(o->cappool_sers, sizeof *nt);
+    uint32_t live = o->npool_sers;
+    if (o->npool_sers && ls_in_pool_prune(o->pool_sers, o->cappool_sers, &live) && live != o->npool_sers) {   // rehash the survivors (open addressing has no deletion)
+        uint32_t ncap = o->cappool_sers;
+        while (ncap > 16 && (live + 1) * 4 < ncap) ncap /= 2;
+        fam_pool_ser *nt = calloc(ncap, sizeof *nt);
         if (nt) { for (uint32_t i = 0; i < o->cappool_sers; i++) if (o->pool_sers[i].serial) {
-                      uint32_t j = fam_ser_slot(o->pool_sers[i].serial, o->cappool_sers); while (nt[j].serial) j = (j + 1) & (o->cappool_sers - 1); nt[j] = o->pool_sers[i]; }
-                  free(o->pool_sers); o->pool_sers = nt; o->npool_sers = live; }
+                      uint32_t j = fam_ser_slot(o->pool_sers[i].serial, ncap); while (nt[j].serial) j = (j + 1) & (ncap - 1); nt[j] = o->pool_sers[i]; }
+                  free(o->pool_sers); o->pool_sers = nt; o->cappool_sers = ncap; o->npool_sers = live; }
         else o->npool_sers = live;   // the cleared slots stay empty; a probe may stop early at one and add a serial again, which a later switch notes twice at most
     }
     for (uint32_t i = 0; i < o->cappool_sers; i++) {
@@ -6020,7 +6053,7 @@ static void fam_set_valid(NvImageHeap *o, uint64_t wh) {
         sers[ns++] = o->pool_sers[i].serial;
     }
     os_unfair_lock_unlock(&o->pool_lk);
-    for (uint32_t i = 0; i < ns; i++) ser_note(sers[i]);
+    ser_note_many(sers, ns);
     {   // how many serials the switches note (against SER_NOTES: past it the next ser_sync starts a texture ID epoch), each 2000 switches
         static _Atomic uint64_t nsw, nnoted, nmax; uint64_t k = atomic_fetch_add_explicit(&nsw, 1, memory_order_relaxed) + 1; atomic_fetch_add_explicit(&nnoted, ns, memory_order_relaxed);
         uint64_t m = atomic_load_explicit(&nmax, memory_order_relaxed); while (ns > m && !atomic_compare_exchange_weak(&nmax, &m, ns)) {}
@@ -14074,6 +14107,19 @@ static CFMutableSetRef treg_held_set(void) {
 static nvn_hmap g_treg_serial = {.klen = 8};   // serial → first registered descriptor index + 1, under g_rmu
 // DM_NVN_LS_STATS: whether texture serial ser has a descriptor in the texture pool (a shader may sample it); 1 when g_rmu is busy (the caller may hold it, or another thread)
 static int ls_in_pool(uint64_t ser) { if (!os_unfair_lock_trylock(&g_rmu)) return 1; int in = nvn_hm_get(&g_treg_serial, &ser) != NULL; os_unfair_lock_unlock(&g_rmu); return in; }
+static int ls_in_pool_prune(fam_pool_ser *sers, uint32_t cap, uint32_t *live_out) {
+    if (!os_unfair_lock_trylock(&g_rmu)) return 0;
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < cap; i++) {
+        uint64_t ser = sers[i].serial;
+        if (!ser) continue;
+        if (nvn_hm_get(&g_treg_serial, &ser) != NULL) live++;
+        else sers[i].serial = 0;
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    *live_out = live;
+    return 1;
+}
 // Texture ID views are valid for an epoch (view_ser), not for every serial table change: ser_sync takes the notes (ser_note) and sends only the IDs registered with a noted serial
 // down the slow path; a change without a note starts a new epoch, which sends them all (what every g_ser_gen bump did before). A battle map in Fire Emblem: Fortune's Weave changes a
 // few serials a frame (the per-stage program ring in bind_stages among them), and each change made the next pool walk (pool_gpu) resolve all ~5,000 IDs again, 2 ms a frame.

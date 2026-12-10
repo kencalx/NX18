@@ -401,6 +401,38 @@ int main(void) {
       printf("  CPU-bound at 50 fps with the GPU 57%% busy for 30 s: %d downs, late windows counted %d\n", downs, c.late_n);
       assert(downs == 0 && c.late_n == 0); }
     puts("PASS: late frames with the GPU idle a quarter of the time or more are the CPU's: no step");
+    // CPU clock-floor catch-22 (Ocarina of Time Castle Town U55M-749Q): when CLPC pins P-cores to 1.44 of 4.75 GHz, CPU-limited fps drops to ~48 of 60 and pulls merged
+    // GPU busy to 45% (just under 50%), even while per-frame GPU load is 56% (45% * 60 / 48). Normalized by target/fps when raw busy >= 25%, the clock-floor rule steps
+    // within ~1 s instead of staying stuck; once P-cores recover, the step stands. A slow loading screen (10 fps, raw GPU busy 8% < 25%) does not trigger.
+    { nvn_drs_gpu c; nvn_drs_gpu_init(&c, 75);
+      // prime session peak clock at 4.75 GHz
+      double l0 = nvn_drs_gpu_load(&c, 0.55, 60, 60, 1.0);
+      assert(nvn_drs_gpu_window(&c, 1000000000ull, l0, 4.75, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+      int clk_downs = 0, undos = 0, got_pf = 0; double first = -1;
+      for (int w = 1; w <= 40; w++) {
+          uint64_t now = 1000000000ull + (uint64_t)w * 250000000ull;
+          int level = c.floor;
+          // once floor steps to 1, CLPC releases P-cores back to 3.20 GHz two windows later
+          double pclk = (level >= 1 && w >= 8) ? 3.20 : 1.44;
+          double fps = pclk < 2.0 ? 48.0 : 60.0;
+          double share = pclk < 2.0 ? 0.45 : 0.65;
+          double load = nvn_drs_gpu_load(&c, share, fps, 60, 1.0);
+          char why[160]; int k = nvn_drs_gpu_window(&c, now, load, pclk, level, NLEVELS, why, sizeof why);
+          if (k == NVN_DRS_DOWN_CLOCK) { clk_downs++; if (first < 0) first = w * 0.25; if (strstr(why, "per-frame")) got_pf = 1; }
+          if (k == NVN_DRS_UNDO) undos++;
+      }
+      printf("  clock-floor catch-22 (1.44 GHz, 48 fps, 45%% raw / 56%% per-frame): %d clock step at %.2f s, %d undo, end floor %d\n", clk_downs, first, undos, c.floor);
+      assert(clk_downs == 1 && first <= 1.25 && got_pf && undos == 0 && c.floor == 1);
+      // loading screen negative control: pinned at 1.44 GHz, 10 fps, 8% raw GPU busy (< 25%) -> no clock-floor step
+      nvn_drs_gpu d; nvn_drs_gpu_init(&d, 75);
+      nvn_drs_gpu_window(&d, 1000000000ull, nvn_drs_gpu_load(&d, 0.50, 60, 60, 1.0), 4.75, 0, NLEVELS, NULL, 0);
+      int load_downs = 0;
+      for (int w = 1; w <= 40; w++) {
+          double load = nvn_drs_gpu_load(&d, 0.08, 10.0, 60, 1.0);
+          if (nvn_drs_gpu_window(&d, 1000000000ull + (uint64_t)w * 250000000ull, load, 1.44, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_CLOCK) load_downs++;
+      }
+      assert(load_downs == 0 && d.clock_n == 0 && d.floor == 0); }
+    puts("PASS: clock-floor catch-22: per-frame normalized load triggers at 45% raw / 48 fps when pinned, ignores 8% loading stalls");
     test_hold();
     char s[400]; nvn_drs_gpu c; nvn_drs_gpu_init(&c, 75); nvn_drs_gpu_window(&c, 1000000000ull, 0.9, 4.4, 0, NLEVELS, 0, 0); nvn_drs_gpu_window(&c, 1250000000ull, 0.9, 4.4, 0, NLEVELS, 0, 0);
     nvn_drs_gpu_summary(&c, s, sizeof s); printf("  summary: %s\n", s); assert(strstr(s, "floor 1") && strstr(s, "GPU load 90% > 75%"));

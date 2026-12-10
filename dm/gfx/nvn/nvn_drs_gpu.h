@@ -75,6 +75,7 @@
 #define NVN_DRS_BACKOFF_MAX 60000000000ull
 #define NVN_DRS_BAND_PM     150   // the step up's threshold: the target less 15 points
 #define NVN_DRS_CLOCK_BUSY_PM 500
+#define NVN_DRS_CLOCK_RAW_MIN 0.25 // raw GPU busy floor below which clock-floor load is not scaled by target/fps (avoids 2 fps loading stalls)
 #define NVN_DRS_CLOCK_FLOOR 0.45  // of the session's highest performance-core clock
 #define NVN_DRS_CLOCK_MIN_MAX 2.0 // GHz: a session that never ran its performance cores above this knows no floor
 #define NVN_DRS_LEVELS      16
@@ -104,6 +105,7 @@ typedef struct {
                                                                                // their sum; a clock-floor step, and whether the cores left their floor since
     uint64_t chk_at;
     int late_n, late_held;          // windows in a row under 95% of the target, and whether the load counts them (nvn_drs_gpu_load)
+    int clock_bpm;                  // frame-rate-normalized GPU load (per mille) for the clock-floor rule when set by nvn_drs_gpu_load (-1: unset, use bpm)
     int gpu_room;                   // set by the caller before each window: the GPU runs well under its top clock with the frames on time (above: clock room)
     int settle_n;                   // windows skipped after a step before its check measures (1: the stub's game follows within its first window; the stretch family 4)
     uint64_t nogain_at[2][NVN_DRS_LEVELS], nogain_hold[2][NVN_DRS_LEVELS];   // per kind (0 GPU busy, 1 clock floor): the last no-gain verdict from each level, and its hold
@@ -130,7 +132,7 @@ static inline int nvn_drs_lowest_parse(const char *e) {
 }
 static inline void nvn_drs_gpu_init(nvn_drs_gpu *c, int target_pct) {
     memset(c, 0, sizeof *c);
-    c->target_pm = target_pct * 10; c->s_floor_lo = ~0u; c->s_clk_min = 1e9; c->chk_level = -1; c->settle_n = 1;
+    c->target_pm = target_pct * 10; c->s_floor_lo = ~0u; c->s_clk_min = 1e9; c->chk_level = -1; c->clock_bpm = -1; c->settle_n = 1;
 }
 static inline void nvn_drs_gpu_trip(nvn_drs_gpu *c, int level, uint64_t now) {
     if (level < 0 || level >= NVN_DRS_LEVELS) return;
@@ -147,12 +149,19 @@ static inline double nvn_drs_gpu_load(nvn_drs_gpu *c, double share, double fps, 
     if (held != c->late_held) { c->late_held = held; c->chk_level = -1; c->prev_bpm = 0; c->over_n = 0; }   // the measure changed: a check across it would compare the two
     double load = share;
     if (held && fps > 0) load = share * tgt / (fps < tgt ? fps : tgt);
+    // When CLPC pins the performance cores to their floor, CPU-limited fps falls (e.g. 44-50 of 60) and drags raw merged GPU busy under 50%
+    // (44-47%) even while per-frame GPU load stays 54-60% and keeps the SoC power cap engaged. Scale the clock-floor rule's busy check by
+    // target/fps whenever raw GPU busy is at least NVN_DRS_CLOCK_RAW_MIN (leaving loading stalls and non-pinned CPU-bound games untouched).
+    double cl = tgt > 0 && fps > 0 && share >= NVN_DRS_CLOCK_RAW_MIN ? share * tgt / (fps < tgt ? fps : tgt) : share;
+    if (cl > 2) cl = 2;
+    c->clock_bpm = (int)(cl * 1000 + 0.5);
     c->gpu_room = !held && probe_ratio >= NVN_DRS_ROOM_RATIO;
     return load > 2 ? 2 : load;
 }
 // The hold's window (nvn_drs_gpu_window while hold or held): the summary's figures, then the floor to the lowest level (NVN_DRS_HOLD, once) or, the hold cleared, back to
 // full size (NVN_DRS_RELEASE); every rule's count and running check dropped either way, so the rules start fresh when the hold ends
 static inline int nvn_drs_gpu_hold_window(nvn_drs_gpu *c, uint64_t now, double busy, double pclk, int nlevels, char *w, size_t n) {
+    c->clock_bpm = -1;
     c->s_win++; c->s_busy_sum += busy; if (busy > c->s_busy_max) c->s_busy_max = busy;
     if (pclk > 0 && pclk < c->s_clk_min) c->s_clk_min = pclk;
     if (pclk > c->clk_max) c->clk_max = pclk;
@@ -188,13 +197,15 @@ static inline int nvn_drs_gpu_window(nvn_drs_gpu *c, uint64_t now, double busy, 
         if (k && why && n) snprintf(why, n, "%s", hw);
         return k;
     }
-    if (!c->target_pm) return NVN_DRS_NONE;
+    if (!c->target_pm) { c->clock_bpm = -1; return NVN_DRS_NONE; }
     int bpm = (int)(busy * 1000 + 0.5);
+    int cbpm = c->clock_bpm >= 0 ? c->clock_bpm : bpm;
+    c->clock_bpm = -1;
     if (pclk > c->clk_max) c->clk_max = pclk;
     int pinned = pclk > 0 && c->clk_max >= NVN_DRS_CLOCK_MIN_MAX && pclk <= NVN_DRS_CLOCK_FLOOR * c->clk_max;
     if (bpm > c->target_pm && c->gpu_room) c->s_room++;
     c->over_n = bpm > c->target_pm && !c->gpu_room ? c->over_n + 1 : 0;
-    c->clock_n = pinned && bpm >= NVN_DRS_CLOCK_BUSY_PM ? c->clock_n + 1 : 0;
+    c->clock_n = pinned && cbpm >= NVN_DRS_CLOCK_BUSY_PM ? c->clock_n + 1 : 0;
     c->under_n = bpm < c->target_pm - NVN_DRS_BAND_PM && !pinned ? c->under_n + 1 : 0;
     if (!pinned) c->clock_steps = 0;
     c->s_win++; c->s_busy_sum += busy; if (busy > c->s_busy_max) c->s_busy_max = busy;
@@ -239,7 +250,10 @@ static inline int nvn_drs_gpu_window(nvn_drs_gpu *c, uint64_t now, double busy, 
         snprintf(w, sizeof w, "GPU load %d%% > %d%%", (bpm + 5) / 10, c->target_pm / 10);
     } else if (nlevels > 0 && !checking && !held[1] && followed && level < lowest && c->clock_n >= NVN_DRS_CLOCK_N && since >= NVN_DRS_CLOCK_DWELL && c->clock_steps < NVN_DRS_CLOCK_MAX) {
         kind = NVN_DRS_DOWN_CLOCK; c->clock_steps++; nvn_drs_gpu_trip(c, level, now); c->floor = level + 1; c->chk_busy = bpm;
-        snprintf(w, sizeof w, "CPU clock floor (performance cores %.2f of %.2f GHz) with GPU load %d%%", pclk, c->clk_max, (bpm + 5) / 10);
+        if (cbpm > bpm + 10)
+            snprintf(w, sizeof w, "CPU clock floor (performance cores %.2f of %.2f GHz) with GPU load %d%% (per-frame %d%%)", pclk, c->clk_max, (bpm + 5) / 10, (cbpm + 5) / 10);
+        else
+            snprintf(w, sizeof w, "CPU clock floor (performance cores %.2f of %.2f GHz) with GPU load %d%%", pclk, c->clk_max, (bpm + 5) / 10);
     } else if (c->floor > 0 && c->under_n >= NVN_DRS_UNDER_N && since >= NVN_DRS_UP_DWELL) {
         int to = c->floor - 1;
         if (!c->trip_at[to] || now - c->trip_at[to] >= c->backoff[to]) {

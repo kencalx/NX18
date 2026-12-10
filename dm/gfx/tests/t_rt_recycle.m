@@ -220,6 +220,54 @@ int main(void) { @autoreleasepool {
         CHECK(tbig && tbig.heap && tbig.heap.size >= nb.size && tbig.heap.size <= nb.size + RH_SLACK + 65536, "a large target's new heap is at most RH_SLACK larger than it");
         tbig = nil; mtl_tex_release(&big); mtl_alias_drop_pool(&pool); settle();
     }
+    {   // Sole-owner NvImageHeap resident parking (Wave 17): when the last live member of a resolution family retires through defer_drain,
+        // its placed texture is converted to a parked NvRecycledHeap entry in g_rh so the next matching image_texture() reuses it resident
+        // with zero residency adds/removes; while a sibling is still live, the first retiring member does not steal the family heap.
+        int nt = 0; rh_trim_all(&nt); settle();
+        tex_t f1 = target(&pool, 95040, 4 << 20, 512, 512), f2 = target(&pool, 95041, 4 << 20, 384, 384);
+        mtl_tex_init(&f1); mtl_tex_init(&f2);   // two sizes at one offset -> resolution family
+        __weak id<MTLTexture> wf1, wf2; __weak id<MTLHeap> wfh;
+        {
+            id<MTLTexture> t1 = tex_mtl(&f1), t2 = tex_mtl(&f2);
+            wf1 = t1; wf2 = t2; wfh = t1.heap;
+            CHECK(t1 && t2 && t1.heap && t1.heap == t2.heap && objc_getAssociatedObject(t1, &g_image_heap_owner_key) == objc_getAssociatedObject(t2, &g_image_heap_owner_key),
+                  "two sizes at one offset share one NvImageHeap");
+            fill(t1, 0x3c);
+            t1 = nil; t2 = nil;
+        }
+        // Release f2 first while f1 is still live: f2 must NOT park or steal the heap while f1 holds NvImageHeap
+        uint64_t hn0 = atomic_load(&g_image_heap_n);
+        mtl_tex_release(&f2);
+        {   // evict f2 alone from g_alias so defer_drain actually runs on f2 while f1 remains live
+            pthread_mutex_lock(&g_smu);
+            alias_key k2 = tex_alias_key(&f2);
+            alias_del(&k2);
+            pthread_mutex_unlock(&g_smu);
+        }
+        settle();
+        CHECK(wf1 && !wf2 && wfh && waiting() == 0 && atomic_load(&g_image_heap_n) == hn0,
+              "retiring one family member while its sibling is live keeps the family heap alive and parks nothing");
+        // Now release the last member f1: sole-owner NvImageHeap parks (heap, wf1) resident in g_rh
+        mtl_tex_release(&f1); mtl_alias_drop_pool(&pool); settle();
+        CHECK(wf1 && wfh && waiting() == 1 && resident(wf1) && atomic_load(&g_image_heap_n) == hn0 - 1,
+              "retiring the sole remaining family member parks its texture resident in g_rh and releases NvImageHeap");
+        // Next matching resolution family reuses wf1 directly with zero residency adds
+        uint64_t tr0 = atomic_load(&g_rh_tex_reused), add0 = atomic_load(&g_res_add_seq);
+        tex_t f3 = target(&pool, 95042, 12 << 20, 512, 512), f4 = target(&pool, 95043, 12 << 20, 384, 384);
+        mtl_tex_init(&f3); mtl_tex_init(&f4);
+        {
+            id<MTLTexture> t3 = tex_mtl(&f3);
+            CHECK(t3 && t3 == wf1 && t3.heap == wfh && objc_getAssociatedObject(t3, &g_image_heap_owner_key) != nil && objc_getAssociatedObject(t3, &g_rh_owner_key) == nil,
+                  "next matching resolution family reuses the parked resident texture directly");
+            CHECK(atomic_load(&g_rh_tex_reused) == tr0 + 1 && atomic_load(&g_res_add_seq) == add0,
+                  "resident family reuse increments g_rh_tex_reused and adds nothing to the residency queue");
+            CHECK(all_zero(t3), "reused resident family texture is cleared before use");
+            t3 = nil;
+        }
+        mtl_tex_release(&f3); mtl_tex_release(&f4); mtl_alias_drop_pool(&pool); settle();
+        rh_trim_all(&nt); settle();
+        CHECK(!wf1 && !wfh, "trimming g_rh frees the parked family texture and heap");
+    }
     mtl_sub_commit(); mtl_drain(); free(mem);
     printf("t_rt_recycle: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
