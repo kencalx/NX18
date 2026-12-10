@@ -924,31 +924,32 @@ def finish(work, out):
 CTL_MAGIC = b'\x34\x12\x76\x98'
 CTL_NVN2 = CTL_MAGIC + b'\xc9\0\0\0'
 
-def _maxwell_sections(s, k, control_size=None):
+def _maxwell_sections(s, k, check_ctl_len=False):
     if k < 8 or k + 0x708 > len(s): return None
     nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x704)[0]
-    if control_size is not None and nctl != control_size: return None
+    if check_ctl_len and (nctl < 0x880 or struct.unpack_from('<I', s, k + 0x20)[0] != nctl): return None
     c = k - 4 - ncode
     if c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
     return s[k:k + nctl], s[c:c + ncode]
 
 def lslg(s):
     """A decoded Switch shader (LSLG): 'LSLG', a stage tag (SV vertex, SP pixel, SC compute, ...), a header with the shader's source name, then u32 code length, the code area,
-    u32 control length and the control section (0x880 bytes), and a short tail (24 or 29 bytes). → (tag, control section, code area), or None if the layout differs"""
+    u32 control length and the control section (0x880 bytes or larger with embedded constant data), and a short tail (24 or 29 bytes). → (tag, control section, code area), or None if the layout differs"""
     if s[:4] != b'LSLG': return None
     sections = _maxwell_sections(s, s.find(CTL_MAGIC))
     if sections is None: return None
     return s[4:6].decode('latin1'), *sections
 
 def raw_record(s):
-    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries). Code and control use the same length fields as LSLG, with 0x880 control bytes before the tail.
+    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries; Professor Layton's Unreal compute shaders with embedded constant data past 0x880).
+    Code and control use the same length fields as LSLG, with control length >= 0x880 matching the control header's declared size at +0x20.
     The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
     if s[:4] == b'LSLG': return None
     found = None
     for marker in re.finditer(CTL_MAGIC, s):
         k = marker.start()
         if s[k:k + 8] == CTL_NVN2: continue
-        sections = _maxwell_sections(s, k, control_size=0x880)
+        sections = _maxwell_sections(s, k, check_ctl_len=True)
         if sections is None: continue
         if found is not None: return None
         found = sections

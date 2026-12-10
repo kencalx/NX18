@@ -320,16 +320,18 @@ class IoStore(unittest.TestCase):
             self.assertEqual(ss.ue_shaders(self.decoded_archive([(rec, 1)]), 'A')[0][1], 'ms')   # UE 5's 1 is mesh, UE 4's hull
         with self.assertRaises(SystemExit): ss.ue_shaders(self.decoded_archive([(b'neither' * 20, 3)]), 'A')
 
-    def untagged(self, code=ss.GFX_MAGIC + bytes(0x3c)):
-        """Unreal 4.27 Switch shaders without the 'LSLG' + stage tag: the same layout from its header on (code length, code, control length, control, tail)"""
-        ctl = ss.CTL_MAGIC + bytes(0x20 - 4) + struct.pack('<I', 0x880)
-        ctl += bytes(0x704 - 0x24) + struct.pack('<I', len(code)) + bytes(0x880 - 0x708)
+    def untagged(self, code=ss.GFX_MAGIC + bytes(0x3c), ctl_size=0x880):
+        """Unreal Switch shaders without the 'LSLG' + stage tag: the same layout from its header on (code length, code, control length, control, tail)"""
+        ctl = ss.CTL_MAGIC + bytes(0x20 - 4) + struct.pack('<I', ctl_size)
+        ctl += bytes(0x704 - 0x24) + struct.pack('<I', len(code)) + bytes(ctl_size - 0x708)
         return bytes(16) + struct.pack('<I', len(code)) + code + struct.pack('<I', len(ctl)) + ctl + bytes(24), ctl, code
 
     def test_an_untagged_record_gives_its_control_and_code(self):
         rec, ctl, code = self.untagged()
         self.assertEqual(uepak.raw_record(rec), (ctl, code))
         self.assertIsNone(uepak.lslg(rec))   # no tag: the LSLG reader leaves it alone
+        big_rec, big_ctl, big_code = self.untagged(ctl_size=0x8188)   # compute shader with embedded constant data past 0x880
+        self.assertEqual(uepak.raw_record(big_rec), (big_ctl, big_code))
 
     def test_magic_in_the_shader_code_does_not_hide_the_control_section(self):
         rec, ctl, code = self.untagged(ss.GFX_MAGIC + bytes(12) + ss.CTL_MAGIC + bytes(44))
