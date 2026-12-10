@@ -407,11 +407,11 @@ int main(void) {
       printf("  80%% at every level for 120 s: %d downs, %d back for no gain, end floor %.0f, highest floor %d\n", a.downs, a.undos, a.end_floor, a.floor_hi);
       assert(a.downs >= 1 && a.undos == a.downs && a.end_floor == 0 && a.floor_hi <= 1 && a.downs <= 4);
       puts("PASS: no gain: a step down that does not lower the GPU's busy is taken back, and the floor never goes past one level"); }
-    // a clock cap the GPU does not cause: each clock-floor step is taken back after 3 s with the cores still at their floor, and the hold keeps the floor from creeping down
+    // a clock cap the GPU does not cause: each clock-floor probe escalates up to NVN_DRS_CLOCK_PROBE (2) levels, then reverts all the way to 0 with the hold keeping it from creeping down
     { g_cpu_cap = 1; trace on = {"cpucap", d_band, 120, 75}; g_verbose = 1; result a = run(&on, 0, NULL, 0); g_verbose = getenv("T_DRS_VERBOSE") != NULL; g_cpu_cap = 0;
       printf("  cores held at their floor for 120 s (72%% at full size): %d downs, %d back for no gain, end floor %.0f, highest floor %d\n", a.downs, a.undos, a.end_floor, a.floor_hi);
-      assert(a.downs >= 1 && a.undos == a.downs && a.end_floor == 0 && a.floor_hi <= 1 && a.downs <= 4);
-      puts("PASS: a clock step that does not bring the cores back is taken back, and no smaller picture is tried while its hold lasts"); }
+      assert(a.downs >= 2 && a.undos >= 1 && a.undos * NVN_DRS_CLOCK_PROBE == a.downs && a.end_floor == 0 && a.floor_hi <= NVN_DRS_CLOCK_PROBE && a.undos <= 4);
+      puts("PASS: a clock probe that does not bring the cores back reverts cleanly to 0, and no smaller picture is tried while its hold lasts"); }
     // the stretch family (hle_nvn.c drs_gpu_tick, DRS_SCALE_LEVELS 6, factor 1 - 0.1 L, each check 4 windows after its step): the game's own dynamic resolution follows the
     // stretched time 0.5 s late; a GPU whose time follows the pixels settles a step or two down and stays, one that does not gets each step taken back
     for (int flat = 0; flat < 2; flat++) {

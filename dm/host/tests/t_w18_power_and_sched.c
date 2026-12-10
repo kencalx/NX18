@@ -215,41 +215,46 @@ static void test_wfet_progress_and_barrier(void) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. 2-P-core USER_INTERACTIVE overcrowding relief (DM_QOS_UI_CAP)
-//    (mirrors dm/host/hle_thread.c qos_ui_cap_parse / qos_apply / thread_exit)
+// 2. 2-P-core E-core worker QoS tiering + optional DM_QOS_UI_CAP
+//    (mirrors dm/host/hle_thread.c qos_ui_cap_parse / prio_qos_rel / qos_apply / thread_exit)
 // ---------------------------------------------------------------------------
 enum {
     SIM_QOS_UNSPEC = 0x00u,
     SIM_QOS_UT = 0x11u,
     SIM_QOS_IN = 0x19u,
-    SIM_QOS_UI = 0x21u
+    SIM_QOS_UI = 0x21u,
+    SIM_QOS_MIN_REL = -15
 };
 
 typedef struct {
     int prio;
     _Atomic int display_qos;
     uint32_t qos;
+    int qos_rel;
     uint8_t ui_slot;
 } sim_qos_thr_t;
 
 static int s_qos_map = 1;
-static int s_qos_e1 = 44;
-static int s_qos_e2 = 47;
-static int s_qos_ui_cap = 6;
+static int s_qos_e1 = 43;
+static int s_qos_e2 = 43;
+static int s_qos_ui_cap = 0;
 static _Atomic int s_ui_p44_n = 0;
 
-static int sim_qos_ui_cap_parse(const char *e, int is_ios, int has_edges) {
-    int def = (is_ios && !has_edges) ? 6 : 0;
-    if (!e || !*e) return def;
+static int sim_qos_ui_cap_parse(const char *e) {
+    if (!e || !*e) return 0;
     char *end = NULL;
     long v = strtol(e, &end, 10);
-    if (end == e || *end != '\0' || v < 0 || v > 64) return def;
+    if (end == e || *end != '\0' || v < 0 || v > 64) return 0;
     return (int)v;
 }
 
 static uint32_t sim_prio_qos(int prio) {
     if (!s_qos_map) return SIM_QOS_UI;
     return prio <= s_qos_e1 ? SIM_QOS_UI : prio <= s_qos_e2 ? SIM_QOS_IN : SIM_QOS_UT;
+}
+
+static int sim_prio_qos_rel(int prio, uint32_t q) {
+    return (q == SIM_QOS_UT && prio >= 48) ? SIM_QOS_MIN_REL : 0;
 }
 
 static void sim_qos_ui_slot_release(sim_qos_thr_t *t) {
@@ -261,13 +266,14 @@ static void sim_qos_ui_slot_release(sim_qos_thr_t *t) {
 
 static void sim_qos_apply(sim_qos_thr_t *t) {
     uint32_t q;
+    int cap_prio = s_qos_e1 >= 44 ? s_qos_e1 : 44;
     if (!s_qos_map) {
         sim_qos_ui_slot_release(t);
         q = SIM_QOS_UI;
-    } else if (atomic_load_explicit(&t->display_qos, memory_order_relaxed) || t->prio < s_qos_e1) {
+    } else if (atomic_load_explicit(&t->display_qos, memory_order_relaxed)) {
         sim_qos_ui_slot_release(t);
         q = SIM_QOS_UI;
-    } else if (t->prio == s_qos_e1 && s_qos_ui_cap > 0) {
+    } else if (s_qos_ui_cap > 0 && t->prio == cap_prio) {
         if (t->ui_slot) {
             q = SIM_QOS_UI;
         } else {
@@ -278,13 +284,18 @@ static void sim_qos_apply(sim_qos_thr_t *t) {
                     break;
                 }
             }
-            q = t->ui_slot ? SIM_QOS_UI : SIM_QOS_IN;
+            q = t->ui_slot ? SIM_QOS_UI : SIM_QOS_UT;
         }
     } else {
         sim_qos_ui_slot_release(t);
         q = sim_prio_qos(t->prio);
     }
     t->qos = q;
+    t->qos_rel = sim_prio_qos_rel(t->prio, q);
+}
+
+static int sim_needs_pi_boost(const sim_qos_thr_t *waiter, const sim_qos_thr_t *owner) {
+    return s_qos_map && (waiter->qos > owner->qos || (waiter->qos == owner->qos && waiter->qos_rel > owner->qos_rel));
 }
 
 static void sim_thread_exit_qos(sim_qos_thr_t *t) {
@@ -292,52 +303,82 @@ static void sim_thread_exit_qos(sim_qos_thr_t *t) {
 }
 
 static void test_qos_ui_cap(void) {
-    // 1. Parser checks
-    CHECK(sim_qos_ui_cap_parse(NULL, 1, 0) == 6, "iOS default without DM_QOS_EDGES is 6");
-    CHECK(sim_qos_ui_cap_parse("", 1, 0) == 6, "iOS empty env without DM_QOS_EDGES is 6");
-    CHECK(sim_qos_ui_cap_parse(NULL, 1, 1) == 0, "iOS with explicit DM_QOS_EDGES defaults to 0 (uncapped)");
-    CHECK(sim_qos_ui_cap_parse(NULL, 0, 0) == 0, "Mac defaults to 0 (uncapped)");
-    CHECK(sim_qos_ui_cap_parse("0", 1, 0) == 0, "DM_QOS_UI_CAP=0 disables cap on iOS");
-    CHECK(sim_qos_ui_cap_parse("4", 1, 1) == 4, "explicit DM_QOS_UI_CAP overrides edges-unset default");
-    CHECK(sim_qos_ui_cap_parse("8", 0, 0) == 8, "explicit DM_QOS_UI_CAP works on Mac");
-    CHECK(sim_qos_ui_cap_parse("64", 1, 0) == 64, "DM_QOS_UI_CAP=64 upper bound accepted");
-    CHECK(sim_qos_ui_cap_parse("-1", 1, 0) == 6, "negative DM_QOS_UI_CAP rejected -> default");
-    CHECK(sim_qos_ui_cap_parse("65", 1, 0) == 6, "DM_QOS_UI_CAP > 64 rejected -> default");
-    CHECK(sim_qos_ui_cap_parse("6x", 1, 0) == 6, "trailing junk rejected -> default");
-    CHECK(sim_qos_ui_cap_parse("abc", 0, 0) == 0, "non-numeric rejected -> Mac default 0");
+    // 1. Parser checks (default is 0 on both iOS and Mac; explicit 1..64 accepted)
+    CHECK(sim_qos_ui_cap_parse(NULL) == 0, "default without DM_QOS_UI_CAP is 0");
+    CHECK(sim_qos_ui_cap_parse("") == 0, "empty DM_QOS_UI_CAP is 0");
+    CHECK(sim_qos_ui_cap_parse("0") == 0, "DM_QOS_UI_CAP=0 disables cap");
+    CHECK(sim_qos_ui_cap_parse("4") == 4, "explicit DM_QOS_UI_CAP=4 accepted");
+    CHECK(sim_qos_ui_cap_parse("64") == 64, "DM_QOS_UI_CAP=64 upper bound accepted");
+    CHECK(sim_qos_ui_cap_parse("-1") == 0, "negative DM_QOS_UI_CAP rejected -> 0");
+    CHECK(sim_qos_ui_cap_parse("65") == 0, "DM_QOS_UI_CAP > 64 rejected -> 0");
+    CHECK(sim_qos_ui_cap_parse("6x") == 0, "trailing junk rejected -> 0");
+    CHECK(sim_qos_ui_cap_parse("abc") == 0, "non-numeric rejected -> 0");
 
-    // 2. Slot claim, overflow, display promotion, priority change, exit release
-    s_qos_map = 1; s_qos_e1 = 44; s_qos_e2 = 47; s_qos_ui_cap = 6;
+    // 2. W19 iOS default (edges 43,43, cap=0): E-core worker placement + rel-prio tiering + PI boost
+    s_qos_map = 1; s_qos_e1 = 43; s_qos_e2 = 43; s_qos_ui_cap = 0;
     atomic_store(&s_ui_p44_n, 0);
 
     sim_qos_thr_t main_t = {.prio = 44};
     atomic_store(&main_t.display_qos, 1);
     sim_qos_apply(&main_t);
-    CHECK(main_t.qos == SIM_QOS_UI && main_t.ui_slot == 0 && atomic_load(&s_ui_p44_n) == 0,
-          "main thread (display_qos=1) gets UI without consuming a p44 slot");
+    CHECK(main_t.qos == SIM_QOS_UI && main_t.qos_rel == 0 && main_t.ui_slot == 0,
+          "iOS default: main thread (display_qos=1) stays UI rel 0 on P-cores");
 
     sim_qos_thr_t audio_t = {.prio = 32};
     sim_qos_thr_t hi_t = {.prio = 43};
     sim_qos_apply(&audio_t);
     sim_qos_apply(&hi_t);
-    CHECK(audio_t.qos == SIM_QOS_UI && audio_t.ui_slot == 0 && hi_t.qos == SIM_QOS_UI && hi_t.ui_slot == 0 && atomic_load(&s_ui_p44_n) == 0,
-          "audio/high-prio (< 44) threads get UI without consuming a p44 slot");
+    CHECK(audio_t.qos == SIM_QOS_UI && audio_t.qos_rel == 0 && hi_t.qos == SIM_QOS_UI && hi_t.qos_rel == 0,
+          "iOS default: audio/high-prio (<= 43) stay UI rel 0 on P-cores");
 
-    // Spawn 14 prio-44 workers (like OOT / TotK / MHRise worker pools)
+    sim_qos_thr_t frame_w = {.prio = 44};
+    sim_qos_thr_t mid_w = {.prio = 47};
+    sim_qos_thr_t bg_res = {.prio = 48};
+    sim_qos_thr_t bg_load = {.prio = 55};
+    sim_qos_apply(&frame_w);
+    sim_qos_apply(&mid_w);
+    sim_qos_apply(&bg_res);
+    sim_qos_apply(&bg_load);
+    CHECK(frame_w.qos == SIM_QOS_UT && frame_w.qos_rel == 0,
+          "iOS default: prio 44 intra-frame worker runs UT rel 0 on E-cores");
+    CHECK(mid_w.qos == SIM_QOS_UT && mid_w.qos_rel == 0,
+          "iOS default: prio 47 worker runs UT rel 0 on E-cores");
+    CHECK(bg_res.qos == SIM_QOS_UT && bg_res.qos_rel == SIM_QOS_MIN_REL,
+          "iOS default: prio 48 Resource Control runs UT rel -15 on E-cores");
+    CHECK(bg_load.qos == SIM_QOS_UT && bg_load.qos_rel == SIM_QOS_MIN_REL,
+          "iOS default: prio 55 OptimizeChangeBanc runs UT rel -15 on E-cores");
+    CHECK(sim_needs_pi_boost(&frame_w, &bg_load) && !sim_needs_pi_boost(&bg_load, &frame_w),
+          "PI boost elevates UT rel -15 background owner when UT rel 0 frame worker waits");
+    CHECK(sim_needs_pi_boost(&main_t, &frame_w) && !sim_needs_pi_boost(&frame_w, &main_t),
+          "PI boost elevates UT frame worker owner when UI main thread waits");
+
+    // 3. Explicit DM_QOS_UI_CAP=6 override (under 43,43): first 6 claim UI, overflow goes to UT (E-cores, NOT IN)
+    s_qos_map = 1; s_qos_e1 = 43; s_qos_e2 = 43; s_qos_ui_cap = 6;
+    atomic_store(&s_ui_p44_n, 0);
+
+    sim_qos_apply(&main_t);
+    CHECK(main_t.qos == SIM_QOS_UI && main_t.ui_slot == 0 && atomic_load(&s_ui_p44_n) == 0,
+          "main thread (display_qos=1) gets UI without consuming a p44 slot");
+    sim_qos_apply(&audio_t);
+    sim_qos_apply(&hi_t);
+    CHECK(audio_t.qos == SIM_QOS_UI && audio_t.ui_slot == 0 && hi_t.qos == SIM_QOS_UI && hi_t.ui_slot == 0 && atomic_load(&s_ui_p44_n) == 0,
+          "audio/high-prio (<= 43) threads get UI without consuming a p44 slot");
+
+    // Spawn 14 prio-44 workers
     sim_qos_thr_t w[14];
     memset(w, 0, sizeof w);
     for (int i = 0; i < 14; i++) {
         w[i].prio = 44;
         sim_qos_apply(&w[i]);
     }
-    int n_ui = 0, n_in = 0, n_slot = 0;
+    int n_ui = 0, n_ut = 0, n_slot = 0;
     for (int i = 0; i < 14; i++) {
         if (w[i].qos == SIM_QOS_UI) n_ui++;
-        if (w[i].qos == SIM_QOS_IN) n_in++;
+        if (w[i].qos == SIM_QOS_UT && w[i].qos_rel == 0) n_ut++;
         if (w[i].ui_slot) n_slot++;
     }
-    CHECK(n_ui == 6 && n_in == 8 && n_slot == 6 && atomic_load(&s_ui_p44_n) == 6,
-          "first 6 prio-44 workers claim UI slots; remaining 8 overflow to USER_INITIATED");
+    CHECK(n_ui == 6 && n_ut == 8 && n_slot == 6 && atomic_load(&s_ui_p44_n) == 6,
+          "first 6 prio-44 workers claim UI slots; remaining 8 overflow to UTILITY rel 0 (E-cores)");
 
     // Re-applying qos_apply to an existing slot holder is idempotent
     sim_qos_apply(&w[0]);
@@ -356,12 +397,12 @@ static void test_qos_ui_cap(void) {
     // Priority change away from 44 (both higher 43 and lower 48) releases slot
     w[2].prio = 43;
     sim_qos_apply(&w[2]);
-    CHECK(w[2].qos == SIM_QOS_UI && w[2].ui_slot == 0 && atomic_load(&s_ui_p44_n) == 5,
-          "raising prio to 43 (< 44) releases p44 slot while keeping UI");
+    CHECK(w[2].qos == SIM_QOS_UI && w[2].qos_rel == 0 && w[2].ui_slot == 0 && atomic_load(&s_ui_p44_n) == 5,
+          "raising prio to 43 releases p44 slot while keeping UI");
     w[3].prio = 48;
     sim_qos_apply(&w[3]);
-    CHECK(w[3].qos == SIM_QOS_UT && w[3].ui_slot == 0 && atomic_load(&s_ui_p44_n) == 4,
-          "lowering prio to 48 releases p44 slot and drops to UTILITY");
+    CHECK(w[3].qos == SIM_QOS_UT && w[3].qos_rel == SIM_QOS_MIN_REL && w[3].ui_slot == 0 && atomic_load(&s_ui_p44_n) == 4,
+          "lowering prio to 48 releases p44 slot and drops to UTILITY rel -15");
 
     // Thread exit releases slot cleanly and is idempotent
     sim_thread_exit_qos(&w[4]);
@@ -375,24 +416,24 @@ static void test_qos_ui_cap(void) {
     sim_thread_exit_qos(&w[6]);
     CHECK(atomic_load(&s_ui_p44_n) == 0, "all p44 slots returned to 0 after exits");
 
-    // Uncapped mode (cap == 0) grants UI to all prio-44 workers with 0 slot usage
-    s_qos_ui_cap = 0;
-    for (int i = 0; i < 10; i++) {
+    // Explicit DM_QOS_EDGES=44,47 with cap=0 restores classic UI for prio 44
+    s_qos_e1 = 44; s_qos_e2 = 47; s_qos_ui_cap = 0;
+    for (int i = 0; i < 4; i++) {
         sim_qos_thr_t u = {.prio = 44};
         sim_qos_apply(&u);
-        CHECK(u.qos == SIM_QOS_UI && u.ui_slot == 0, "uncapped mode (cap=0) gives prio-44 UI without slots");
+        CHECK(u.qos == SIM_QOS_UI && u.ui_slot == 0, "explicit edges 44,47 with cap=0 gives prio-44 UI without slots");
     }
     CHECK(atomic_load(&s_ui_p44_n) == 0, "uncapped mode keeps g_ui_p44_n == 0");
 
-    // DM_QOS_MAP=0 releases any held slot and forces UI
-    s_qos_ui_cap = 6;
+    // DM_QOS_MAP=0 releases any held slot and forces UI rel 0
+    s_qos_e1 = 43; s_qos_e2 = 43; s_qos_ui_cap = 6;
     sim_qos_thr_t m0 = {.prio = 44};
     sim_qos_apply(&m0);
     CHECK(m0.ui_slot == 1 && atomic_load(&s_ui_p44_n) == 1, "slot acquired before map disable");
     s_qos_map = 0;
     sim_qos_apply(&m0);
-    CHECK(m0.qos == SIM_QOS_UI && m0.ui_slot == 0 && atomic_load(&s_ui_p44_n) == 0,
-          "DM_QOS_MAP=0 releases ui_slot and sets UI");
+    CHECK(m0.qos == SIM_QOS_UI && m0.qos_rel == 0 && m0.ui_slot == 0 && atomic_load(&s_ui_p44_n) == 0,
+          "DM_QOS_MAP=0 releases ui_slot and sets UI rel 0");
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +603,60 @@ static void test_drs_gpu_clock_recovery(void) {
         }
         CHECK(d1 && c.backoff[0] == NVN_DRS_BACKOFF0 && c.trip_at[0] == t,
               "NVN_DRS_DOWN_BUSY still trips 5 s backoff[0]");
+    }
+
+    // 4. W19-2: 2-step clock-floor probe escalation breaks CLPC hysteresis at level 2 without no-gain revert,
+    //    and a pure CPU cap still reverts cleanly all the way back to chk_origin (0).
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        nvn_drs_gpu_window(&c, t, 0.55, 4.75, 0, 10, NULL, 0);
+        int steps = 0, undos = 0, reached_l2 = 0, freed_at_l2 = 0;
+        for (int i = 0; i < 60; i++) {
+            t += WIN;
+            // Level 1 does NOT break CLPC hysteresis; level 2 breaks it 3 windows after arrival
+            if (c.floor == 2) reached_l2++;
+            double pclk = (reached_l2 >= 4) ? 2.80 : 1.44;
+            int k = nvn_drs_gpu_window(&c, t, 0.60, pclk, c.floor, 10, NULL, 0);
+            if (k == NVN_DRS_DOWN_CLOCK) steps++;
+            if (k == NVN_DRS_UNDO) undos++;
+            if (reached_l2 >= 4 && c.chk_level == -1) { freed_at_l2 = 1; break; }
+        }
+        CHECK(steps == 2 && undos == 0 && c.floor == 2 && freed_at_l2,
+              "W19-2: 1-level stall escalates 0 -> 1 -> 2 and stands once level 2 frees CLPC");
+
+        // Pure CPU cap: escalates 0 -> 1 -> 2, still pinned after 12 windows -> reverts 2 -> 0 in one UNDO
+        nvn_drs_gpu d;
+        nvn_drs_gpu_init(&d, 75);
+        t = 1000000000ull;
+        nvn_drs_gpu_window(&d, t, 0.55, 4.75, 0, 10, NULL, 0);
+        int d_steps = 0, d_undos = 0, d_hi = 0;
+        for (int i = 0; i < 40; i++) {
+            t += WIN;
+            int k = nvn_drs_gpu_window(&d, t, 0.60, 1.44, d.floor, 10, NULL, 0);
+            if (k == NVN_DRS_DOWN_CLOCK) d_steps++;
+            if (k == NVN_DRS_UNDO) d_undos++;
+            if (d.floor > d_hi) d_hi = d.floor;
+        }
+        CHECK(d_steps == 2 && d_undos == 1 && d_hi == 2 && d.floor == 0 && d.clock_steps == 0,
+              "W19-2: pure CPU cap probes 0 -> 1 -> 2 then reverts cleanly to 0 with nogain hold");
+
+        // Idle GPU during level-1 check (cbpm < 50%) does NOT escalate to level 2
+        nvn_drs_gpu e;
+        nvn_drs_gpu_init(&e, 75);
+        t = 1000000000ull;
+        nvn_drs_gpu_window(&e, t, 0.55, 4.75, 0, 10, NULL, 0);
+        int e_steps = 0, e_undos = 0;
+        for (int i = 0; i < 30; i++) {
+            t += WIN;
+            double busy = (e.floor == 0) ? 0.60 : 0.20;   // GPU goes idle once at level 1
+            int k = nvn_drs_gpu_window(&e, t, busy, 1.44, e.floor, 10, NULL, 0);
+            if (k == NVN_DRS_DOWN_CLOCK) e_steps++;
+            if (k == NVN_DRS_UNDO) e_undos++;
+        }
+        CHECK(e_steps == 1 && e_undos == 1 && e.floor == 0,
+              "W19-2: idle GPU during level-1 check reverts to 0 without escalating to level 2");
     }
 }
 

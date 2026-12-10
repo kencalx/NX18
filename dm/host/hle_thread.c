@@ -110,7 +110,8 @@ typedef struct thr {
     _Atomic int display_qos;   // Set once by dm_thread_promote_display_qos: never demote below USER_INTERACTIVE under DM_QOS_MAP
     _Atomic int submit_qos_seen;   // Last max_prio gate that found prio > max_prio (cleared on SetThreadPriority so repeated submits stay lock-free and TSan-clean)
     uint32_t qos;
-    uint8_t ui_slot;           // 1 when this thread holds one of DM_QOS_UI_CAP's prio==g_qos_e1 non-display USER_INTERACTIVE slots (protected by G)
+    int qos_rel;               // Relative QoS priority within qos (0 or QOS_MIN_RELATIVE_PRIORITY for background UTILITY threads; protected by G)
+    uint8_t ui_slot;           // 1 when this thread holds one of DM_QOS_UI_CAP's non-display USER_INTERACTIVE slots (protected by G)
     // Same-core handoffs (dm_yield_to_core_peers): hand_gen counts this thread's ends of its part in handoffs (it blocked, exited or was paused), which a waiter spinning on it reads
     // without G; isolated on its own 128-byte line so writes to adjacent fields (nheld, leave_ns, hwait) do not spuriously clear a waiter's WFET exclusive monitor.
     // hcv is the condition variable this thread waits on while it is held (hwait), created at its first such wait; the handoffs it waited in and held others in, with the
@@ -644,20 +645,22 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // audio renderer's real-time thread and the game's audio thread wait on, the vsync event the game paces frames on. DM_HELPER_QOS=0 leaves them the default class (set only
 // under DM_QOS_MAP), as before. Read with DM_QOS_MAP; on until then
 #if TARGET_OS_IPHONE
-// On iOS (2 P-cores + 4 E-cores), default DM_QOS_MAP=1 with edges 44,47: audio/high-prio (<=43), main thread (0x1001, always display_qos=1), default-priority intra-frame workers (44),
-// and display/present threads stay UI on P-cores; priority 45-47 run IN so E-cores absorb overflow without triggering CLPC's 1.44 GHz dual-P-core floor; streaming/background (>=48) run UT on E-cores.
-static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 47, g_helper_qos = 1;
+// On iOS (2 P-cores + 4 E-cores), default DM_QOS_MAP=1 with edges 43,43: audio/high-prio (<=43), main thread (0x1001, always display_qos=1),
+// and display/submit/present threads (dm_thread_promote_display_qos_below(44)) stay USER_INTERACTIVE on P-cores; all other prio>=44 workers
+// run at QOS_CLASS_UTILITY on the 4 E-cores (cutting P-core busy ~35% and ~1.2 W to avoid CLPC's 1.44 GHz floor), tiered by relative
+// priority (prio 44-47 intra-frame workers at rel 0 vs prio >= 48 background/streaming loaders at QOS_MIN_RELATIVE_PRIORITY = -15) so
+// frame workers preempt background loaders on E-cores without incurring QOS_CLASS_BACKGROUND disk I/O throttling.
+static int g_qos_map, g_qos_e1 = 43, g_qos_e2 = 43, g_helper_qos = 1;
 #else
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
 #endif
 static _Atomic int g_ui_p44_n;
 static int g_qos_ui_cap;
-static int qos_ui_cap_parse(const char *e, int is_ios, int has_edges) {
-    int def = (is_ios && !has_edges) ? 6 : 0;
-    if (!e || !*e) return def;
+static int qos_ui_cap_parse(const char *e) {
+    if (!e || !*e) return 0;
     char *end = NULL;
     long v = strtol(e, &end, 10);
-    if (end == e || *end != '\0' || v < 0 || v > 64) return def;
+    if (end == e || *end != '\0' || v < 0 || v > 64) return 0;
     return (int)v;
 }
 static int qos_edges_parse(const char *d, int *e1, int *e2) {
@@ -674,28 +677,28 @@ static int qos_edges_parse(const char *d, int *e1, int *e2) {
 static void qos_map_init(void) {
     const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"), *h = getenv("DM_HELPER_QOS"), *u = getenv("DM_QOS_UI_CAP");
 #if TARGET_OS_IPHONE
-    const int is_ios = 1;
     g_qos_map = e && *e ? atoi(e) != 0 : 1;
 #else
-    const int is_ios = 0;
     g_qos_map = e && atoi(e);
 #endif
     g_helper_qos = !(h && !strcmp(h, "0"));
     if (!g_helper_qos) LOG("DM_HELPER_QOS=0: host helper threads keep the default class%s", g_qos_map ? " (DM_QOS_MAP sets theirs)" : "");
-    int has_edges = 0;
     if (d && *d) {
         int a = g_qos_e1, b = g_qos_e2;
-        if (qos_edges_parse(d, &a, &b) > 0) { g_qos_e1 = a; g_qos_e2 = b; has_edges = 1; }
+        if (qos_edges_parse(d, &a, &b) > 0) { g_qos_e1 = a; g_qos_e2 = b; }
         else LOG("[RED] DM_QOS_EDGES=%s: expected e1,e2 with 0 <= e1 <= e2 <= 63; using %d,%d", d, g_qos_e1, g_qos_e2);
     }
-    g_qos_ui_cap = qos_ui_cap_parse(u, is_ios, has_edges);
-    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
-    if (g_qos_map && g_qos_ui_cap > 0) LOG("DM_QOS_UI_CAP=%d: cap concurrent non-display priority-%d USER_INTERACTIVE workers (overflow -> USER_INITIATED)", g_qos_ui_cap, g_qos_e1);
+    g_qos_ui_cap = qos_ui_cap_parse(u);
+    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (<=%d interactive, <=%d user-initiated, the rest utility; utility >=48 rel %d)", g_qos_e1, g_qos_e2, QOS_MIN_RELATIVE_PRIORITY);
+    if (g_qos_map && g_qos_ui_cap > 0) LOG("DM_QOS_UI_CAP=%d: cap concurrent non-display priority-%d USER_INTERACTIVE workers (overflow -> UTILITY)", g_qos_ui_cap, g_qos_e1 >= 44 ? g_qos_e1 : 44);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
 static qos_class_t prio_qos(int prio) {
     if (!g_qos_map) return QOS_CLASS_USER_INTERACTIVE;
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
+}
+static int prio_qos_rel(int prio, qos_class_t q) {
+    return (q == QOS_CLASS_UTILITY && prio >= 48) ? QOS_MIN_RELATIVE_PRIORITY : 0;
 }
 static inline void qos_ui_slot_release(thr_t *t) {
     if (t->ui_slot) {
@@ -703,15 +706,16 @@ static inline void qos_ui_slot_release(thr_t *t) {
         atomic_fetch_sub_explicit(&g_ui_p44_n, 1, memory_order_relaxed);
     }
 }
-static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio, qos, and ui_slot are shared with scheduler readers / exit)
+static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio, qos, qos_rel, and ui_slot are shared with scheduler readers / exit)
     qos_class_t q;
+    int cap_prio = g_qos_e1 >= 44 ? g_qos_e1 : 44;
     if (!g_qos_map) {
         qos_ui_slot_release(t);
         q = QOS_CLASS_USER_INTERACTIVE;
-    } else if (atomic_load_explicit(&t->display_qos, memory_order_relaxed) || t->prio < g_qos_e1) {
+    } else if (atomic_load_explicit(&t->display_qos, memory_order_relaxed)) {
         qos_ui_slot_release(t);
         q = QOS_CLASS_USER_INTERACTIVE;
-    } else if (t->prio == g_qos_e1 && g_qos_ui_cap > 0) {
+    } else if (g_qos_ui_cap > 0 && t->prio == cap_prio) {
         if (t->ui_slot) {
             q = QOS_CLASS_USER_INTERACTIVE;
         } else {
@@ -722,13 +726,17 @@ static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio, qo
                     break;
                 }
             }
-            q = t->ui_slot ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+            q = t->ui_slot ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_UTILITY;
         }
     } else {
         qos_ui_slot_release(t);
         q = prio_qos(t->prio);
     }
-    if ((uint32_t)q != t->qos && !pthread_set_qos_class_self_np(q, 0)) t->qos = (uint32_t)q;
+    int rel = prio_qos_rel(t->prio, q);
+    if (((uint32_t)q != t->qos || rel != t->qos_rel) && !pthread_set_qos_class_self_np(q, rel)) {
+        t->qos = (uint32_t)q;
+        t->qos_rel = rel;
+    }
 }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
 // Promote a guest thread on the display path (nvnWindowAcquireTexture / nvnQueuePresentTexture, or nvnQueueSubmitCommands with prio <= 45) to USER_INTERACTIVE under DM_QOS_MAP
@@ -762,7 +770,7 @@ static void *thread_main(void *p) {
     g_lock();
     qos_apply(t);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
-    pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
+    pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc; t->qos_rel = rp;
     t->mport = pthread_mach_thread_np(pthread_self()); t->host_work = &dm_host_work;
     g_unlock();
     crash_thread_init();
@@ -1018,7 +1026,7 @@ uint32_t svc_thread_main_init(void) {
     // publishing the main thread, just as workers do before running guest code.
     qos_apply(t);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
-    pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
+    pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc; t->qos_rel = rp;
     g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();
     pthread_setspecific(g_keythr, t);
     guest_thread_set_handle(t->handle);   // main.c ran guest_thread_init before this, and no guest code has run yet
@@ -1963,6 +1971,7 @@ void dm_yield_top(char *out, size_t n) {
 void dm_thread_cpu(char *out, size_t n, double secs) {
     thr_t *top[3] = {0}; double d[3] = {0}, band[3] = {0};
     int e1 = g_qos_map ? g_qos_e1 : 44, e2 = g_qos_map ? g_qos_e2 : 59;
+    int b2 = (e1 == e2 && e1 < 47) ? 47 : e2;   // when e1==e2 (e.g. iOS 43,43), split E-core utility into 44-47 (rel 0) and >=48 (rel -15)
     g_lock();
     for (thr_t *t = g_all; t; t = t->all) {
         if (!t->mport || t->exited) continue;
@@ -1970,10 +1979,10 @@ void dm_thread_cpu(char *out, size_t n, double secs) {
         if (thread_info(t->mport, THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS) continue;
         uint64_t us = (uint64_t)(bi.user_time.seconds + bi.system_time.seconds) * 1000000u + (uint64_t)(bi.user_time.microseconds + bi.system_time.microseconds);
         double ms = t->cpu_seen_us && us > t->cpu_seen_us ? (us - t->cpu_seen_us) / 1e3 / secs : 0; t->cpu_seen_us = us;   // ms per second; a thread's first report only takes its baseline
-        band[t->prio <= e1 ? 0 : t->prio <= e2 ? 1 : 2] += ms;
+        band[t->prio <= e1 ? 0 : t->prio <= b2 ? 1 : 2] += ms;
         for (int i = 0; i < 3; i++) if (ms > d[i]) { for (int j = 2; j > i; j--) { top[j] = top[j - 1]; d[j] = d[j - 1]; } top[i] = t; d[i] = ms; break; }
     }
-    size_t o = (size_t)snprintf(out, n, "by guest priority ≤%d %.0f / %d–%d %.0f / ≥%d %.0f ms/s; top: ", e1, band[0], e1 + 1, e2, band[1], e2 + 1, band[2]); char nb[32];
+    size_t o = (size_t)snprintf(out, n, "by guest priority ≤%d %.0f / %d–%d %.0f / ≥%d %.0f ms/s; top: ", e1, band[0], e1 + 1, b2, band[1], b2 + 1, band[2]); char nb[32];
     for (int i = 0; i < 3 && top[i] && o < n; i++)
         o += (size_t)snprintf(out + o, n - o, "%s%#x '%s' priority %d %.0f ms/s%s", i ? ", " : "", top[i]->handle, thr_name(top[i], nb, sizeof nb), top[i]->prio, d[i], top[i]->host_owned ? " (host-created)" : "");
     if (!top[0] && o < n) snprintf(out + o, n - o, "none");
@@ -2563,9 +2572,10 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             thr_t *o = owner == H_CUR_THREAD ? NULL : h_peek(owner, O_THREAD);
             if (!o) { r = R_BAD_HANDLE; no_owner = 1; }
             else { t->waddr = addr; t->wtag = (uint32_t)regs[2];
-                // Under DM_QOS_MAP the owner runs at least at this thread's class until the lock is handed over (the Horizon kernel lends the waiter's priority the same way): a user-interactive
-                // waiter is never held up by a utility-class owner on a slow core
-                pthread_override_t ov = g_qos_map && o->pt && !o->exited && t->qos > o->qos ? pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, 0) : NULL;
+                // Under DM_QOS_MAP the owner runs at least at this thread's class and relative priority until the lock is handed over (the Horizon kernel lends the waiter's priority the same way):
+                // a user-interactive waiter is never held up by a utility-class owner on a slow core, and a rel-0 E-core frame worker boosts a rel-(-15) background owner.
+                int boost = g_qos_map && o->pt && !o->exited && (t->qos > o->qos || (t->qos == o->qos && t->qos_rel > o->qos_rel));
+                pthread_override_t ov = boost ? pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, t->qos_rel) : NULL;
                 r = block(t, 1, -1);
                 if (ov) pthread_override_qos_class_end_np(ov); }
         }

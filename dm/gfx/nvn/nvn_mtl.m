@@ -6343,9 +6343,8 @@ static void retire_resume(const void *o) {   // the last serial entry holding a 
 enum { ALIAS_IDLE = 16, ALIAS_IDLE_MAX = 128 };
 // Adaptive idle window: games that submit many command buffers per frame (e.g. Ocarina of Time Castle Town at ~18 submissions/frame)
 // exceed the fixed 16-submission floor in under a single frame, causing alias_take_over to evict active transient RTs every frame.
-// Scale to 6 frames of submissions clamped to [ALIAS_IDLE, ALIAS_IDLE_MAX], updated from mtl_set_frame; unit tests that never call mtl_set_frame keep ALIAS_IDLE.
-// Kept at 6 frames (not 16): a 16-frame window held ~380 MB of dead unheld RTs in Castle Town without reducing takeovers (offset-shifting / non-repeating keys),
-// while 4 frames (~72 subs) still evicted 4-5 frame alternating transients in Castle Town.
+// Scale to 4 frames of submissions clamped to [ALIAS_IDLE, ALIAS_IDLE_MAX], updated from mtl_set_frame; unit tests that never call mtl_set_frame keep ALIAS_IDLE.
+// Kept at 4 frames (not 6 or 16): 4 frames (~72 subs in Castle Town) protects active intra-frame/double-buffered transients while reclaiming ~150 MB of dead unheld RTs sooner for iOS headroom.
 static _Atomic uint64_t g_alias_idle_subs = ALIAS_IDLE;
 static uint64_t g_alias_frame_prev, g_alias_frame_fence, g_alias_subs_ema8;
 static int g_alias_frame_init;
@@ -6361,7 +6360,7 @@ static void alias_idle_tick(uint64_t f) {
     if (!ds) return;
     if (ds > 64) ds = 64;   // clamp single loading-screen burst so EMA tracks steady-state frames
     g_alias_subs_ema8 = g_alias_subs_ema8 ? (g_alias_subs_ema8 * 7 + ds * 8 + 4) / 8 : ds * 8;
-    uint64_t want = (g_alias_subs_ema8 * 3 + 2) / 4;   // 6 frames of submissions at the observed rate
+    uint64_t want = (g_alias_subs_ema8 + 1) / 2;   // 4 frames of submissions at the observed rate
     if (want < ALIAS_IDLE) want = ALIAS_IDLE;
     if (want > ALIAS_IDLE_MAX) want = ALIAS_IDLE_MAX;
     atomic_store_explicit(&g_alias_idle_subs, want, memory_order_relaxed);
@@ -21436,8 +21435,8 @@ static int tex_storage_live(const tex_t *t) {
 // was also the black scenery: a budget without this left out exactly the large textures those shaders read. A walk still makes the smallest textures up front, POOL_FRAME_BYTES a frame up to a twentieth of
 // the working set, as a pass that runs once (a bake) has no second frame to find its texture in. Each upload reads pages the system may have swapped out and wires them: one 300-frame window spent 8.6 s
 // in residency commits. A read of the rest finds the dummy for a few frames
-enum { POOL_FRAME_BYTES = 32u << 20, POOL_REQ_BYTES = 128u << 20, POOL_REQ_BYTES_IOS = 32u << 20, POOL_REQ_WARMUP_FRAMES = 180, POOL_SUB_MS = 2 };
-static const uint64_t POOL_REQ_NS_IOS __attribute__((unused)) = 4000000ull;
+enum { POOL_FRAME_BYTES = 32u << 20, POOL_REQ_BYTES = 128u << 20, POOL_REQ_BYTES_IOS = 8u << 20, POOL_REQ_WARMUP_FRAMES = 180, POOL_SUB_MS = 2 };
+static const uint64_t POOL_REQ_NS_IOS __attribute__((unused)) = 2000000ull;
 static uint64_t g_walk_frame = ~0ull, g_walk_spent, g_walk_sub = ~0ull; static double g_walk_ms; static int g_walk_over;
 static uint64_t pool_tex_size(const tex_t *t) { return t->L.size ? t->L.size : 1; }
 static int pool_size_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }

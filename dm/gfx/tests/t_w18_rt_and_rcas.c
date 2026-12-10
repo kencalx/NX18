@@ -578,7 +578,7 @@ static void test_multislot_rh(void) {
 }
 
 // ============================================================================
-// 2. 6-frame adaptive alias_idle_tick math (mirrors dm/gfx/nvn/nvn_mtl.m)
+// 2. 4-frame adaptive alias_idle_tick math (mirrors dm/gfx/nvn/nvn_mtl.m)
 // ============================================================================
 enum { ALIAS_IDLE = 16, ALIAS_IDLE_MAX = 128 };
 
@@ -598,7 +598,7 @@ static void alias_idle_tick_sim(alias_idle_state *s, uint64_t f) {
     if (!ds) return;
     if (ds > 64) ds = 64;
     s->subs_ema8 = s->subs_ema8 ? (s->subs_ema8 * 7 + ds * 8 + 4) / 8 : ds * 8;
-    uint64_t want = (s->subs_ema8 * 3 + 2) / 4;
+    uint64_t want = (s->subs_ema8 + 1) / 2;
     if (want < ALIAS_IDLE) want = ALIAS_IDLE;
     if (want > ALIAS_IDLE_MAX) want = ALIAS_IDLE_MAX;
     s->idle_subs = want;
@@ -610,38 +610,38 @@ static void test_alias_idle_math(void) {
     CHECK(s.idle_subs == ALIAS_IDLE, "first tick initializes baseline only");
     s.fence = 18;
     alias_idle_tick_sim(&s, 101);
-    CHECK(s.idle_subs == 108, "18 subs/frame -> 6 frames = 108");
+    CHECK(s.idle_subs == 72, "18 subs/frame -> 4 frames = 72");
 
-    // 25 subs/frame -> 150 clamped to ALIAS_IDLE_MAX (128)
+    // 35 subs/frame -> 140 clamped to ALIAS_IDLE_MAX (128)
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
-    s.fence = 25;
+    s.fence = 35;
     alias_idle_tick_sim(&s, 2);
-    CHECK(s.idle_subs == ALIAS_IDLE_MAX, "25 subs/frame -> clamped to ALIAS_IDLE_MAX (128)");
+    CHECK(s.idle_subs == ALIAS_IDLE_MAX, "35 subs/frame -> clamped to ALIAS_IDLE_MAX (128)");
 
-    // 1 sub/frame -> 6 floored to ALIAS_IDLE (16)
+    // 1 sub/frame -> 4 floored to ALIAS_IDLE (16)
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
     s.fence = 1;
     alias_idle_tick_sim(&s, 2);
     CHECK(s.idle_subs == ALIAS_IDLE, "1 sub/frame -> floored to ALIAS_IDLE (16)");
 
-    // 3 subs/frame -> 18 (between floor and cap)
+    // 5 subs/frame -> 20 (between floor and cap)
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
-    s.fence = 3;
+    s.fence = 5;
     alias_idle_tick_sim(&s, 2);
-    CHECK(s.idle_subs == 18, "3 subs/frame -> 6 frames = 18");
+    CHECK(s.idle_subs == 20, "5 subs/frame -> 4 frames = 20");
 
     // Single loading-screen spike of 500 subs clamped to ds=64 before EMA update
     s = (alias_idle_state){.idle_subs = ALIAS_IDLE};
     alias_idle_tick_sim(&s, 1);
     s.fence = 10;
     alias_idle_tick_sim(&s, 2);
-    CHECK(s.idle_subs == 60, "10 subs/frame -> 60");
+    CHECK(s.idle_subs == 40, "10 subs/frame -> 40");
     s.fence += 500;
     alias_idle_tick_sim(&s, 3);
-    CHECK(s.subs_ema8 == 134 && s.idle_subs == 101, "500-sub spike clamped to ds=64 in EMA -> 101");
+    CHECK(s.subs_ema8 == 134 && s.idle_subs == 67, "500-sub spike clamped to ds=64 in EMA -> 67");
 }
 
 // ============================================================================
@@ -649,10 +649,10 @@ static void test_alias_idle_math(void) {
 // ============================================================================
 enum {
     POOL_REQ_BYTES = 128u << 20,
-    POOL_REQ_BYTES_IOS = 32u << 20,
+    POOL_REQ_BYTES_IOS = 8u << 20,
     POOL_REQ_WARMUP_FRAMES = 180
 };
-static const uint64_t POOL_REQ_NS_IOS = 4000000ull;
+static const uint64_t POOL_REQ_NS_IOS = 2000000ull;
 
 static uint64_t pool_req_bytes_sim(uint64_t f, int is_ios, int has_env, long long env_mb) {
     if (has_env) return env_mb <= 0 ? UINT64_MAX : (uint64_t)env_mb << 20;
@@ -706,13 +706,13 @@ static void test_pool_upload_budget(void) {
     CHECK(pool_req_bytes_sim(180, 1, 0, 0) == POOL_REQ_BYTES && pool_req_ns_sim(180, 1, 0, 0) == 0,
           "iOS warmup (frame <= 180) keeps 128 MB and uncapped ms");
     CHECK(pool_req_bytes_sim(181, 1, 0, 0) == POOL_REQ_BYTES_IOS && pool_req_ns_sim(181, 1, 0, 0) == POOL_REQ_NS_IOS,
-          "iOS gameplay (frame > 180) caps at 32 MB and 4 ms");
+          "iOS gameplay (frame > 180) caps at 8 MB and 2 ms");
     CHECK(pool_req_bytes_sim(500, 1, 1, 0) == UINT64_MAX && pool_req_bytes_sim(500, 1, 1, 16) == 16 * MB,
           "DM_NVN_POOL_REQ_MB=0 uncapped, =16 -> 16 MB");
     CHECK(pool_req_ns_sim(500, 1, 1, 0) == 0 && pool_req_ns_sim(500, 1, 1, 2) == 2000000ull,
           "DM_NVN_POOL_REQ_MS=0 uncapped, =2 -> 2 ms");
 
-    // Always >= 1 texture/frame forward progress even if texture > 32 MB cap
+    // Always >= 1 texture/frame forward progress even if texture > 8 MB cap
     pool_scan_state st;
     memset(&st, 0, sizeof st);
     st.walk_frame = ~0ull;
@@ -724,24 +724,24 @@ static void test_pool_upload_budget(void) {
     unsigned u1 = pool_seen_scan_sim(&st, 201, 1, 0, 0, 0, 0);
     CHECK(u1 == 1 && st.todo_mask == 0x0u, "2nd 64 MB texture completes on next frame");
 
-    // Byte cap spreads 6 x 12 MB burst across 2 iOS gameplay frames (3 per frame: 36 MB >= 32 MB)
+    // Byte cap spreads 6 x 3 MB burst across 2 iOS gameplay frames (3 per frame: 9 MB >= 8 MB)
     memset(&st, 0, sizeof st);
     st.walk_frame = ~0ull;
     st.todo_mask = 0x3fu;
-    for (int i = 0; i < 6; i++) { st.tex_bytes[i] = 12 * MB; st.tex_cost_ns[i] = 200000ull; }
+    for (int i = 0; i < 6; i++) { st.tex_bytes[i] = 3 * MB; st.tex_cost_ns[i] = 200000ull; }
     unsigned b0 = pool_seen_scan_sim(&st, 300, 1, 0, 0, 0, 0);
     unsigned b1 = pool_seen_scan_sim(&st, 301, 1, 0, 0, 0, 0);
-    CHECK(b0 == 3 && b1 == 3 && st.todo_mask == 0, "6x12 MB burst spreads cleanly 3 + 3 across 2 frames under 32 MB cap");
+    CHECK(b0 == 3 && b1 == 3 && st.todo_mask == 0, "6x3 MB burst spreads cleanly 3 + 3 across 2 frames under 8 MB cap");
 
-    // Wall-clock cap spreads 6 x 1 MB (2.5 ms each) across 3 iOS gameplay frames (2 per frame: 5 ms >= 4 ms)
+    // Wall-clock cap spreads 6 x 1 MB (1.2 ms each) across 3 iOS gameplay frames (2 per frame: 2.4 ms >= 2 ms)
     memset(&st, 0, sizeof st);
     st.walk_frame = ~0ull;
     st.todo_mask = 0x3fu;
-    for (int i = 0; i < 6; i++) { st.tex_bytes[i] = 1 * MB; st.tex_cost_ns[i] = 2500000ull; }
+    for (int i = 0; i < 6; i++) { st.tex_bytes[i] = 1 * MB; st.tex_cost_ns[i] = 1200000ull; }
     unsigned m0 = pool_seen_scan_sim(&st, 400, 1, 0, 0, 0, 0);
     unsigned m1 = pool_seen_scan_sim(&st, 401, 1, 0, 0, 0, 0);
     unsigned m2 = pool_seen_scan_sim(&st, 402, 1, 0, 0, 0, 0);
-    CHECK(m0 == 2 && m1 == 2 && m2 == 2 && st.todo_mask == 0, "6x2.5 ms burst spreads cleanly 2 + 2 + 2 across 3 frames under 4 ms cap");
+    CHECK(m0 == 2 && m1 == 2 && m2 == 2 && st.todo_mask == 0, "6x1.2 ms burst spreads cleanly 2 + 2 + 2 across 3 frames under 2 ms cap");
 
     // Mac / warmup uncapped: same 6 x 12 MB (2.5 ms each) completes in 1 frame
     memset(&st, 0, sizeof st);
