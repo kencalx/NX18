@@ -163,6 +163,11 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); e = fb_snap(92000, 0, 0, MTLPixelFormatRGBA16Float, 640, 360, 1, &fresh);
         CHECK(e && e->keep == keep_on, keep_on ? "after the background trim: made again and kept at once" : "DM_NVN_FB_SNAP_KEEP=0: after the background trim, not kept");
         mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_drain();
+        // W21: soft footprint-cap trim (TRIM_FOOT) preserves kept snapshots while headroom is healthy; pressure trim (level 1) still frees them
+        if (keep_on) {
+            mtl_trim_at(TRIM_FOOT, g_fence + 1); settle();
+            CHECK(snaps() == 1 && atomic_load(&g_fbc_keep_n) == 1, "footprint-cap trim: kept snapshot is preserved when headroom is healthy");
+        }
         mtl_trim(1); settle();
         CHECK(snaps() == 0, "pressure trim: the kept snapshot is released");
         mtl_sub_begin(); e = fb_snap(92000, 0, 0, MTLPixelFormatRGBA16Float, 640, 360, 1, &fresh);
@@ -200,7 +205,7 @@ int main(void) { @autoreleasepool {
         mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_drain(); settle();
         { id k = kk; int same = 0; for (int i = 0; i < 8; i++) same += k && g_fbc[i].snap == k && g_fbc[i].keep;
           printf("free entries first: %d entries hold a texture, the kept 4096x3072 one %s\n", snaps(), k ? "still there" : "released");
-          CHECK(keep_on ? same == 1 && resident(((id<MTLTexture>)k).heap ?: k) && snaps() == 2 : !k && snaps() == 1,
+          CHECK(keep_on ? same == 1 && resident(((id<MTLTexture>)k).heap ?: k) && snaps() == 2 : (!k || rh_parked(k)) && snaps() == 1,
                 keep_on ? "free entries first: the kept texture is the same object, still kept and resident" : "DM_NVN_FB_SNAP_KEEP=0: only the new shape's texture is left"); }
         dm_gfx_trim(4); settle();
         CHECK(snaps() == 0, "free entries first: the full trim releases every snapshot");

@@ -77,6 +77,8 @@ static unsigned burst(__strong id<MTLBuffer> temps[2]) {   // one batch of four 
 static int round_ok(unsigned r) { size_t at = r * PER * 2 * EDGE; return !memcmp((char *)g_in.contents + at, (char *)g_out.contents + at, PER * 2 * EDGE); }
 static void up_settle(void) { @autoreleasepool { CHECK("uploads complete", uploads_done()); res_commit(); } }
 static void sub(void) { @autoreleasepool { mtl_sub_begin(); CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull)); res_commit(); } }
+static uint64_t g_fake_cv_hr;
+static uint64_t fake_cv_hr(void) { return g_fake_cv_hr; }
 int main(int argc, char **argv) { @autoreleasepool {
     int off = argc > 1 && !strcmp(argv[1], "--off");
     mtl_init();
@@ -409,6 +411,15 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK("backoff: halves after CV_BO_CALM_NS without empties", cv_idle_ns() == CV_IDLE_MAX_NS / 2);
         os_unfair_lock_lock(&g_cv_bo_lk); g_cv_bo_cnt = 0; g_cv_bo_win_ns = 0; g_cv_bo_last_ns = 0; atomic_store(&g_cv_idle_ns, CV_IDLE_NS); os_unfair_lock_unlock(&g_cv_bo_lk);
         CHECK("backoff: nothing counted volatile after cleanup", atomic_load(&g_cv_n) == 0 && atomic_load(&g_cv_bytes) == 0);
+        // W21: headroom-aware volatile floor (>= 3 GB -> 2.0 s, 2..3 GB -> 1.0 s, < 2 GB -> CV_IDLE_NS)
+        g_rh_avail = fake_cv_hr;
+        g_fake_cv_hr = 3500ull * MB; g_cv_hr_at = 0;
+        CHECK("hr floor: >= 3 GB headroom raises cv_idle_ns to 2.0 s", cv_idle_ns() == 2000000000ull);
+        g_fake_cv_hr = 2500ull * MB; g_cv_hr_at = 0;
+        CHECK("hr floor: 2..3 GB headroom sets cv_idle_ns to 1.0 s", cv_idle_ns() == 1000000000ull);
+        g_fake_cv_hr = 1500ull * MB; g_cv_hr_at = 0;
+        CHECK("hr floor: < 2 GB headroom keeps cv_idle_ns at CV_IDLE_NS", cv_idle_ns() == CV_IDLE_NS);
+        g_rh_avail = NULL; g_cv_hr_at = 0;
     }
     CHECK("no GPU error", !mtl_last_commit_error());
     printf("t_cache_volatile%s: %d checks, %d failed; %llu marked, %llu emptied and made again\n", off ? " (off)" : "", checks, failed,

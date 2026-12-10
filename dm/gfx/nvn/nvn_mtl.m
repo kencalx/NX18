@@ -798,7 +798,8 @@ static uint64_t g_rca_n[3], g_rca_ns[3]; static __thread int t_rca_role;
 // The render-target shadows of depth and compressed textures (bcrt_attach), for the same line: passes that drew into one, shadows made and reused, retired (idle, over the cache's byte cap
 // or trimmed), and the bytes the cache holds. Written by the submit thread, read and reset by mtl_res_stats on another, so atomic
 static _Atomic uint64_t g_bcrt_passes, g_bcrt_made, g_bcrt_reused, g_bcrt_retired, g_bcrt_bytes;
-#define res_add(r) res_add_at((r), __LINE__)
+#define res_add(r) res_add_at((r), __LINE__, 1)
+#define res_add_noheap(r) res_add_at((r), __LINE__, 0)
 // Both run on guest threads too (pool_res from mtl_addr, uploads), whose implicit autorelease pools never drain; containsObject: / removeObject: on a weak NSHashTable leave the object
 // autoreleased in the calling thread's pool (measured in a standalone test: the object outlived its last strong reference until the thread ended), so each has a pool of its own
 static void res_q_put(id<MTLAllocation> r, int add) {   // Caller holds g_res_mu
@@ -1093,13 +1094,13 @@ static void fwire_advise(fwire_t w) {   // res_add_at: a moment under g_fadv_lk,
     if (go) dispatch_async(fwire_adv_q(), ^{ fwire_advise_run(); });
 }
 static void file_unwire(fwire_t *fw, size_t n) { for (size_t i = 0; i < n; i++) munlock(fw[i].p, fw[i].n); free(fw); }   // a range the game has mapped anew meanwhile fails, harmlessly
-typedef struct { uint64_t heap_ns, meta_ns, lock_ns, look_ns, fw_ns, put_ns, unlk_ns, pool_ns, rsz; int has_heap; } res_add_prof;
+typedef struct { uint64_t heap_ns, meta_ns, lock_ns, look_ns, fw_ns, put_ns, unlk_ns, pool_ns, rsz, h_lock_ns, h_fw_ns; int has_heap; } res_add_prof;
 static void (*g_fwire_kernel_hook)(void);   // test hook (t_file_wire): runs right before fwire_kernel to assert g_res_mu is not held
-static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *prof);
-static void res_add_at(id<MTLAllocation> allocation, int line) {
+static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *prof, int check_heap);
+static void res_add_at(id<MTLAllocation> allocation, int line, int check_heap) {
     uint64_t t0 = allocation ? lft_begin() : 0;
     res_add_prof prof = {0};
-    res_add_at_(allocation, line, t0 ? &prof : NULL);
+    res_add_at_(allocation, line, t0 ? &prof : NULL, check_heap);
     if (t0) {
         uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
         lft_add(LFT_RES, dt);
@@ -1107,26 +1108,33 @@ static void res_add_at(id<MTLAllocation> allocation, int line) {
             static _Atomic int nlog;
             int k = atomic_fetch_add_explicit(&nlog, 1, memory_order_relaxed);
             if (k < 16) {
-                const char *kind = [(id)allocation conformsToProtocol:@protocol(MTLTexture)] ? "tex" : [(id)allocation conformsToProtocol:@protocol(MTLHeap)] ? "heap" : "buf";
-                MLOG("slow res_add: %.1f ms at line %d (%s, %llu KB, heap=%d): heap_rec %.2f, meta %.2f, lock %.2f, lookup %.2f, fwire %.2f, put %.2f, unlock %.2f, pool %.2f ms (#%d)",
+                const char *kind = [(id)allocation respondsToSelector:@selector(pixelFormat)] ? "tex" : [(id)allocation respondsToSelector:@selector(maxAvailableSizeWithAlignment:)] ? "heap" : "buf";
+                MLOG("slow res_add: %.1f ms at line %d (%s, %llu KB, heap=%d): heap_rec %.2f (h_lock %.2f, h_fwire %.2f), meta %.2f, lock %.2f, lookup %.2f, fwire %.2f, put %.2f, unlock %.2f, pool %.2f ms (#%d)",
                      dt / 1e6, line, kind, (unsigned long long)(prof.rsz >> 10), prof.has_heap,
-                     prof.heap_ns / 1e6, prof.meta_ns / 1e6, prof.lock_ns / 1e6, prof.look_ns / 1e6,
+                     prof.heap_ns / 1e6, prof.h_lock_ns / 1e6, prof.h_fw_ns / 1e6, prof.meta_ns / 1e6, prof.lock_ns / 1e6, prof.look_ns / 1e6,
                      prof.fw_ns / 1e6, prof.put_ns / 1e6, prof.unlk_ns / 1e6, prof.pool_ns / 1e6, k + 1);
             }
         }
     }
 }
-static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *prof) {
+static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *prof, int check_heap) {
     uint64_t t_end = 0;
     @autoreleasepool {
     if (!allocation) return;
     // A placed texture's heap covers its storage, but sampling through its views (a fragment copy, copy_t2t_draw) also needs the parent texture itself in the set: shader validation
     // reports "Texture is not resident" and reads zeros without it (upstream bbacc45c4, PR #1696). Both are registered; the texture retires through the usual paths (defer_drain's
-    // res_remove, the heap owners and recycled heaps for the heap), not a second heap queue
+    // res_remove, the heap owners and recycled heaps for the heap), not a second heap queue.
+    // Use respondsToSelector:@selector(heap) (lock-free ObjC method cache) instead of conformsToProtocol:@protocol(MTLResource), which acquires libobjc's global runtimeLock and caused
+    // 12-25 ms off-CPU replay stalls on iPhone 18 Pro Max (DFC4-EAVS f1619) when Metal/dyld held runtimeLock concurrently; buffers and heaps pass check_heap=0 to skip even that check.
     uint64_t t0 = prof ? slow_now() : 0;
-    if ([(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap) {
-        if (prof) prof->has_heap = 1;
-        res_add_at_(((id<MTLResource>)allocation).heap, line, NULL);
+    if (check_heap && [(id)allocation respondsToSelector:@selector(heap)]) {
+        id<MTLHeap> h = ((id<MTLResource>)allocation).heap;
+        if (h) {
+            if (prof) prof->has_heap = 1;
+            res_add_prof hprof = {0};
+            res_add_at_(h, line, prof ? &hprof : NULL, 0);
+            if (prof) { prof->h_lock_ns = hprof.lock_ns; prof->h_fw_ns = hprof.fw_ns; }
+        }
     }
     uint64_t t1 = prof ? slow_now() : 0;
     id<MTLAllocation> r = allocation;
@@ -1276,8 +1284,21 @@ static int cv_on(void) { if (g_cv_on < 0) { const char *e = getenv("DM_NVN_CACHE
 static _Atomic uint64_t g_cv_bytes, g_cv_n, g_cv_marked, g_cv_emptied, g_cv_emptied_bytes;   // volatile now (bytes, entries); marked, and found emptied and made again, in total
 static _Atomic uint64_t g_cv_idle_ns = CV_IDLE_NS;   // adaptive idle wait before marking entries volatile (doubles on purge storms, halves after calm)
 static os_unfair_lock g_cv_bo_lk = OS_UNFAIR_LOCK_INIT;
-static uint64_t g_cv_bo_win_ns, g_cv_bo_last_ns; static unsigned g_cv_bo_cnt, g_cv_bo_logs;
+static uint64_t g_cv_bo_win_ns, g_cv_bo_last_ns, g_cv_hr_at; static unsigned g_cv_bo_cnt, g_cv_bo_logs;
+static _Atomic uint64_t g_cv_hr_floor_ns = CV_IDLE_NS;
 static _Atomic int g_cv_test_empty;   // test hook: the next n takes (cv_back) report their entry emptied
+// Headroom-aware volatile wait floor (iOS): when ample memory headroom is available (>= 3 GB), wait 2 s before marking reuse caches volatile (1 s at 2-3 GB, CV_IDLE_NS below 2 GB)
+// so iOS does not purge warm RT heaps and upload blocks during brief area transitions or fades (DFC4-EAVS f6016: 191 entries / 313 MB purged at once). On macOS (g_rh_avail == NULL) keeps CV_IDLE_NS.
+static uint64_t cv_hr_floor_ns(void) {
+    if (!g_rh_avail) return CV_IDLE_NS;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (g_cv_hr_at && now - g_cv_hr_at < RH_CAP_EVERY_NS) return atomic_load_explicit(&g_cv_hr_floor_ns, memory_order_relaxed);
+    g_cv_hr_at = now;
+    uint64_t a = g_rh_avail();
+    uint64_t f = (!a || a < (2048ull << 20)) ? CV_IDLE_NS : (a < (3072ull << 20) ? 1000000000ull : 2000000000ull);
+    atomic_store_explicit(&g_cv_hr_floor_ns, f, memory_order_relaxed);
+    return f;
+}
 // When iOS actively purges volatile reuse-cache entries right after marking (observed on iPhone 18 Pro Max: 682 empties / 1,596 MB in 10 s, driving 899 residency commits),
 // double the idle wait up to CV_IDLE_MAX_NS so hot caches stop churning into new heap allocations + residency commits; halve it back after CV_BO_CALM_NS without empties.
 static void cv_note_empty(void) {
@@ -1299,8 +1320,9 @@ static void cv_note_empty(void) {
                   (unsigned)CV_BO_EMPTIES, CV_BO_WIN_NS / 1e9, prev / 1e9, next / 1e9);
 }
 static uint64_t cv_idle_ns(void) {
+    uint64_t floor_ns = cv_hr_floor_ns();
     uint64_t cur = atomic_load_explicit(&g_cv_idle_ns, memory_order_relaxed);
-    if (cur <= CV_IDLE_NS) return cur;
+    if (cur <= CV_IDLE_NS) return MAX(cur, floor_ns);
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     os_unfair_lock_lock(&g_cv_bo_lk);
     cur = atomic_load_explicit(&g_cv_idle_ns, memory_order_relaxed);
@@ -1310,7 +1332,7 @@ static uint64_t cv_idle_ns(void) {
         g_cv_bo_last_ns = now;
     }
     os_unfair_lock_unlock(&g_cv_bo_lk);
-    return cur;
+    return MAX(cur, floor_ns);
 }
 // Mark o (a heap, buffer or texture) volatile; bytes is what it holds. 1 when it was non-volatile and is volatile now
 static int cv_mark(id o, uint64_t bytes) {
@@ -22584,7 +22606,7 @@ static uint32_t g_tu_checked; static uint64_t g_tu_skipped;   // g_tu_now at the
 // before and after; passes within a second share one), a back-off step.
 // DM_NVN_RT_DEAD_PRESSURE=0 turns both off; ab alternates them with the DM_AB phases
 enum { TU_PRESS_IDLE = 3, TU_PRESS_EVERY = 2, TU_PRESS_FRAMES = 4, TU_BACKOFF_MIN = 8, TU_BACKOFF_MAX = 4 };   // deciseconds, deciseconds, frames, remakes, steps (300 ms << 4 is past the 3 s default)
-static const uint64_t TU_LOW_HEADROOM = 1792ull << 20, TU_DROP_HEADROOM = 1024ull << 20, TU_HEADROOM_OK = 2240ull << 20, TU_HR_EVERY_NS = 200000000ull;
+static const uint64_t TU_LOW_HEADROOM = 1792ull << 20, TU_DROP_HEADROOM = 1024ull << 20, TU_FOOT_HEADROOM = 2048ull << 20, TU_HEADROOM_OK = 2240ull << 20, TU_HR_EVERY_NS = 200000000ull;
 static int g_tu_press_mode = -1;   // DM_NVN_RT_DEAD_PRESSURE (sw_mode; the tests set it)
 static int tu_press_mode(void) { if (g_tu_press_mode < 0) g_tu_press_mode = sw_mode("DM_NVN_RT_DEAD_PRESSURE", 1); return g_tu_press_mode; }
 static int g_tu_low, g_tu_shift;   // the headroom is low (tu_low_next); the back-off's steps
@@ -22907,7 +22929,9 @@ static void tu_due(void) {
     if (!sw_on(tu_mode())) return;
     int low = tu_low_now() && sw_on(tu_press_mode()), burst = g_tu_burst && sw_on(tu_burst_mode()) && sw_on(tu_press_mode());   // a load burst: the same wait (DM_NVN_RT_DEAD_BURST)
     uint64_t fcap_tu = sw_on(tu_press_mode()) ? tidle_foot_cap() : 0;
-    int foot_over = fcap_tu && g_tu_hr && g_tu_hr < TU_HEADROOM_OK && g_tu_foot && g_tu_foot() > fcap_tu + (fcap_tu >> 3);
+    // Footprint-excess guard activates only under TU_FOOT_HEADROOM (2,048 MB), leaving 2,048-2,240 MB steady gameplay calm (DFC4-EAVS f8953-f9781 saw 6 sweeps / 2,655 RTs evicted at 2,118-2,226 MB);
+    // between TU_LOW_HEADROOM and TU_FOOT_HEADROOM cap wait at 1.2 s every 500 ms so multi-level DRS targets stay hot while still preventing runaway growth, tightening to 0.6 s every 200 ms below TU_LOW_HEADROOM.
+    int foot_over = fcap_tu && g_tu_hr && g_tu_hr < TU_FOOT_HEADROOM && g_tu_foot && g_tu_foot() > fcap_tu + (fcap_tu >> 3);
     int foot_hi = !low && foot_over;
     if (low && g_tu_hr > 0 && g_tu_hr < TU_LOW_HEADROOM) rh_trim_pressure(g_tu_hr);
     if (g_tu_pend.n) tu_press_line();
@@ -22915,8 +22939,13 @@ static void tu_due(void) {
     uint32_t idle = g_tu_idle, every = g_tu_every;
     if (low || burst || foot_hi) {
         idle = tu_press_wait(g_tu_now, 0);
-        if (foot_over) { uint32_t cap_w = MAX(tu_frames_wait(g_tu_now), 6u); if (idle > cap_w) idle = cap_w; }
-        if (every > TU_PRESS_EVERY) every = TU_PRESS_EVERY;
+        if (foot_over) {
+            uint32_t foot_max = (g_tu_hr < TU_LOW_HEADROOM) ? 6u : 12u;
+            uint32_t cap_w = MAX(tu_frames_wait(g_tu_now), foot_max);
+            if (idle > cap_w) idle = cap_w;
+        }
+        uint32_t pe = (low || burst) ? TU_PRESS_EVERY : 5u;
+        if (every > pe) every = pe;
     }
     if (g_tu_now - g_tu_checked >= every) tu_check_at(idle, (low || foot_hi ? 1 : 0) | (burst ? 4 : 0));
 }
@@ -23330,7 +23359,7 @@ static id<MTLBuffer> gmem_map_at(int current) {
         }
         uint64_t lo, hi, delta;
         if (use_span) {
-            if (!p->gbuf_res) { pool_res_mark(g_pidx[k], UNW_RE_RAW); res_add(p->gbuf); p->gbuf_res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; }
+            if (!p->gbuf_res) { pool_res_mark(g_pidx[k], UNW_RE_RAW); res_add_noheap(p->gbuf); p->gbuf_res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; }
             lo = MAX((uint64_t)MAX(p->lo, p->gbuf_a), end); hi = (uint64_t)MIN(p->hi, p->gbuf_b); delta = p->gbuf.gpuAddress - p->gbuf_a;
         } else {
             if (p->gbuf) {
@@ -23341,7 +23370,7 @@ static id<MTLBuffer> gmem_map_at(int current) {
                 if (p->gbuf_res) { p->gbuf_res = 0; g_pool_res_n--; }
                 p->gbuf = nil; p->gbuf_a = p->gbuf_b = 0;
             }
-            if (!p->res) { pool_res_mark(g_pidx[k], UNW_RE_RAW); res_add(p->buf); p->res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; }   // committed below, after g_mu (pool_res)
+            if (!p->res) { pool_res_mark(g_pidx[k], UNW_RE_RAW); res_add_noheap(p->buf); p->res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; }   // committed below, after g_mu (pool_res)
             lo = MAX((uint64_t)p->lo, end); hi = p->hi; delta = p->gpu - p->base;
         }
         if (lo >= hi) continue;
@@ -33199,7 +33228,8 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     if (foot && (!avail_now || avail_now >= TU_LOW_HEADROOM)) brh = rh_trim_keep(128ull << 20, 32ull << 20, 2000000000ull, &nrh);
     else if (level == 1 || level == 2 || level == TRIM_LOW || foot) brh = rh_trim_keep(32ull << 20, 16ull << 20, 250000000ull, &nrh);
     else brh = rh_trim_all(&nrh);
-    uint64_t bup = up_trim_idle(foot ? subs_for_frames(120) : 0, fence, &nup), bsp = pkg_spare_release(0, fence, &nsp), bfb = fb_trim(0, fence, &nfb), bar = g_arenas ? arena_trim(0, &nar) : 0, bbc = bcrt_trim(0, fence, &nbc);
+    uint64_t fb_idle = (foot && (!avail_now || avail_now >= TU_LOW_HEADROOM)) ? 1 : 0;   // soft footprint trims preserve DM_NVN_FB_SNAP_KEEP snapshots when headroom is healthy; warnings/low/bg still free all
+    uint64_t bup = up_trim_idle(foot ? subs_for_frames(120) : 0, fence, &nup), bsp = pkg_spare_release(0, fence, &nsp), bfb = fb_trim(fb_idle, fence, &nfb), bar = g_arenas ? arena_trim(0, &nar) : 0, bbc = bcrt_trim(0, fence, &nbc);
     if (!foot || (avail_now && avail_now < TU_HEADROOM_OK)) { int npl, nspl = 0; bup += up_pool_release(&npl) + up_src_pool_release(&nspl); nup += npl + nspl; }   // the upload staging pools whole: none of it is in use (up_pool_put / up_src_pool_put), and the res_commit below takes it out of the set
     uint64_t bvk = level == 3 ? vk_trim_all(fence, &nvk) : 0;   // going to the background only: under a pressure warning the game still draws them, and they would be made again at once
     unsigned ngh = level >= 1 && !foot ? ghost_trim() : 0;   // a finalized-texture table above the default's 512 back down to it (the profile's ghost_table); its textures wait for the fence

@@ -437,6 +437,80 @@ static void test_busy_ramp_and_dvfs_room(void) {
     puts("PASS: W20-4 busy-gain ramp, DVFS clock-room recognition, +5% escape hatch, and flat noise hold");
 }
 
+// W21: mid-tier CLPC P-core power-throttle (2.74-2.86 GHz of 4.70 GHz while fps < 92% of target under GPU load >= 65%)
+// triggers NVN_DRS_DOWN_CLOCK without affecting on-time DVFS or CPU-bound idle-GPU games, and leaky late_n survives single on-time blips.
+static void test_w21_soft_clock_and_leaky_late(void) {
+    const uint64_t WIN = NVN_DRS_WIN_NS;
+    // 1. Mid-tier CLPC throttle (2.84 of 4.70 GHz = 60% <= 65%, 47 fps, 80% GPU busy) -> NVN_DRS_DOWN_CLOCK and stands when P-cores recover
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        double l0 = nvn_drs_gpu_load(&c, 0.55, 60.0, 60.0, 1.0);
+        assert(nvn_drs_gpu_window(&c, t, l0, 4.70, 0, NLEVELS, NULL, 0) == NVN_DRS_NONE);
+        int clk_downs = 0, undos = 0;
+        for (int w = 1; w <= 24; w++) {
+            t += WIN;
+            int lv = c.floor;
+            double pclk = (lv >= 1 && w >= 8) ? 3.80 : 2.84;
+            double fps = pclk < 3.0 ? 47.0 : 60.0;
+            double share = pclk < 3.0 ? 0.80 : 0.68;
+            double load = nvn_drs_gpu_load(&c, share, fps, 60.0, 2.0);
+            int k = nvn_drs_gpu_window(&c, t, load, pclk, lv, NLEVELS, NULL, 0);
+            if (k == NVN_DRS_DOWN_CLOCK) clk_downs++;
+            if (k == NVN_DRS_UNDO) undos++;
+        }
+        assert(clk_downs == 1 && undos == 0 && c.floor == 1);
+    }
+    // 2. Negative control: normal DVFS at 2.84 GHz with frames ON TIME (60 fps) -> zero clock steps
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.55, 60.0, 60.0, 1.0), 4.70, 0, NLEVELS, NULL, 0);
+        int clk_downs = 0;
+        for (int w = 1; w <= 20; w++) {
+            t += WIN;
+            double load = nvn_drs_gpu_load(&c, 0.80, 60.0, 60.0, 2.0);
+            if (nvn_drs_gpu_window(&c, t, load, 2.84, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_CLOCK) clk_downs++;
+        }
+        assert(clk_downs == 0 && c.floor == 0);
+    }
+    // 3. Negative control: CPU-bound late frames (50 fps, 57% GPU busy < 65%) at 2.84 GHz -> zero clock steps
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        uint64_t t = 1000000000ull;
+        nvn_drs_gpu_window(&c, t, nvn_drs_gpu_load(&c, 0.55, 60.0, 60.0, 1.0), 4.70, 0, NLEVELS, NULL, 0);
+        int clk_downs = 0;
+        for (int w = 1; w <= 20; w++) {
+            t += WIN;
+            double load = nvn_drs_gpu_load(&c, 0.57, 50.0, 60.0, 1.3);
+            if (nvn_drs_gpu_window(&c, t, load, 2.84, 0, NLEVELS, NULL, 0) == NVN_DRS_DOWN_CLOCK) clk_downs++;
+        }
+        assert(clk_downs == 0 && c.floor == 0);
+    }
+    // 4. Leaky late_n: 11 late windows + 1 on-time blip + 2 late windows reaches late_held == 1,
+    //    and recovers within 3 consecutive on-time windows
+    {
+        nvn_drs_gpu c;
+        nvn_drs_gpu_init(&c, 75);
+        for (int i = 0; i < 11; i++) nvn_drs_gpu_load(&c, 0.82, 48.0, 60.0, 2.0);
+        assert(c.late_n == 11 && !c.late_held);
+        nvn_drs_gpu_load(&c, 0.82, 58.5, 60.0, 2.0);   // single on-time blip: decays 11 -> 10 instead of 0
+        assert(c.late_n == 10 && !c.late_held);
+        nvn_drs_gpu_load(&c, 0.82, 48.0, 60.0, 2.0);
+        nvn_drs_gpu_load(&c, 0.82, 48.0, 60.0, 2.0);
+        assert(c.late_n == 12 && c.late_held == 1 && !c.gpu_room);
+        // Saturate at cap (NVN_DRS_LATE_N + 2 = 14) then verify recovery within 3 on-time windows
+        for (int i = 0; i < 10; i++) nvn_drs_gpu_load(&c, 0.82, 48.0, 60.0, 2.0);
+        assert(c.late_n == NVN_DRS_LATE_N + 2);
+        for (int i = 0; i < 3; i++) nvn_drs_gpu_load(&c, 0.82, 60.0, 60.0, 2.0);
+        assert(c.late_n < NVN_DRS_LATE_N && !c.late_held && c.gpu_room == 1);
+    }
+    puts("PASS: W21 mid-tier P-core power-throttle detection, negative controls, and leaky late_n");
+}
+
 int main(void) {
 #if defined(__arm64__)
     g_state = calloc(1, 4096);
@@ -449,6 +523,7 @@ int main(void) {
     test_stub();
     test_clock_floor_no_backoff();
     test_busy_ramp_and_dvfs_room();
+    test_w21_soft_clock_and_leaky_late();
 #if !defined(__arm64__)
     puts("SKIP: the closed loop needs the stub natively (arm64)");
     return 0;

@@ -1,7 +1,7 @@
 // Standalone verification test for Wave 20-1 iOS footprint guard and pressure-gated shared-idle eviction:
 //   1. si_mode / si_press_on / shared_idle_commit gating (macOS default off, iOS explicit =0 off, iOS pressure mode-2 eviction at 8,192 subs)
 //   2. tidle_trim_ask backoff & >= 128 MB cache-bloat re-arm (clamps 120-600 s lockout back to 30 s when waiting RT + >=2 s idle staging grows)
-//   3. tu_due foot_over <= 0.6 s clamp when footprint > 1.125 * fcap and headroom < 2,240 MB (while keeping TU_LOW_HEADROOM = 1,792 MB / TU_HEADROOM_OK = 2,240 MB intact)
+//   3. tu_due foot_over tiered clamp: < 1,792 MB -> 0.6 s every 200 ms, 1,792..2,048 MB -> 1.2 s every 500 ms, >= 2,048 MB -> calm usual 3.0 s every 700 ms (while keeping TU_LOW_HEADROOM = 1,792 MB / TU_HEADROOM_OK = 2,240 MB intact)
 //   4. TRIM_FOOT up_trim_idle(subs_for_frames(120)) selective >=2 s idle staging trim + < 2,240 MB staging pool release
 //
 // Compiles cleanly on Windows, Linux, and macOS without Metal headers:
@@ -218,10 +218,11 @@ static void test_tidle_trim_rearm(void) {
 }
 
 // ============================================================================
-// 3. tu_due footprint-excess <= 0.6 s clamp & intact 1792/2240 MB hysteresis
+// 3. tu_due footprint-excess tiered clamp & intact 1792/2240 MB hysteresis
 // ============================================================================
 enum { TU_PRESS_IDLE = 3, TU_PRESS_EVERY = 2 };
 static const uint64_t TU_LOW_HEADROOM = 1792ull << 20;
+static const uint64_t TU_FOOT_HEADROOM = 2048ull << 20;
 static const uint64_t TU_HEADROOM_OK = 2240ull << 20;
 
 static int sim_tu_low_next(int low, uint64_t avail) {
@@ -231,7 +232,7 @@ static int sim_tu_low_next(int low, uint64_t avail) {
 static void sim_tu_pick_wait(int low, int burst, uint64_t fcap, uint64_t foot, uint64_t hr,
                              int shift, uint32_t fr_wait, uint32_t usual_idle, uint32_t usual_every,
                              uint32_t *idle_out, uint32_t *every_out, int *why_out) {
-    int foot_over = fcap && hr && hr < TU_HEADROOM_OK && foot > fcap + (fcap >> 3);
+    int foot_over = fcap && hr && hr < TU_FOOT_HEADROOM && foot > fcap + (fcap >> 3);
     int foot_hi = !low && foot_over;
     uint32_t idle = usual_idle, every = usual_every;
     if (low || burst || foot_hi) {
@@ -239,10 +240,12 @@ static void sim_tu_pick_wait(int low, int burst, uint64_t fcap, uint64_t foot, u
         if (w < fr_wait) w = fr_wait;
         idle = w < usual_idle ? w : usual_idle;
         if (foot_over) {
-            uint32_t cap_w = fr_wait > 6u ? fr_wait : 6u;
+            uint32_t foot_max = (hr < TU_LOW_HEADROOM) ? 6u : 12u;
+            uint32_t cap_w = fr_wait > foot_max ? fr_wait : foot_max;
             if (idle > cap_w) idle = cap_w;
         }
-        if (every > TU_PRESS_EVERY) every = TU_PRESS_EVERY;
+        uint32_t pe = (low || burst) ? TU_PRESS_EVERY : 5u;
+        if (every > pe) every = pe;
     }
     *idle_out = idle;
     *every_out = every;
@@ -261,21 +264,26 @@ static void test_tu_due_foot_clamp(void) {
     CHECK(idle == 30 && every == 7 && why == 0, "fcap == 0 keeps 2,023 MB steady headroom at usual 3.0 s");
 
     // 3. FZF6-2B7N Castle Town pre-warning state (f4444): fcap 4,632 MB, foot 6,095 MB (> 5,211 MB),
-    //    headroom 1,962 MB (< 2,240 MB, >= 1,792 MB), shift == 3 (2.4 s burst backoff):
-    //    clamped to 0.6 s (6 ds) every 200 ms instead of waiting 3.0 s or 2.4 s!
+    //    headroom 1,962 MB (< 2,048 MB, >= 1,792 MB), shift == 3 (2.4 s burst backoff):
+    //    clamped to 1.2 s (12 ds) every 500 ms so multi-level DRS targets stay hot while curbing growth
     sim_tu_pick_wait(0, 0, 4632 * MB, 6095 * MB, 1962 * MB, 3, 2, 30, 7, &idle, &every, &why);
+    CHECK(idle == 12 && every == 5 && why == 1,
+          "footprint > 1.125*fcap with headroom 1,792..2,048 MB clamps shift=3 backoff to 1.2 s every 500 ms");
+
+    // 3b. Below TU_LOW_HEADROOM (1,700 MB < 1,792 MB) with foot_over: tightens to 0.6 s every 200 ms
+    sim_tu_pick_wait(1, 0, 4632 * MB, 6095 * MB, 1700 * MB, 3, 2, 30, 7, &idle, &every, &why);
     CHECK(idle == 6 && every == 2 && why == 1,
-          "footprint > 1.125*fcap with headroom < 2,240 MB clamps shift=3 backoff to 0.6 s every 200 ms");
+          "footprint > 1.125*fcap with headroom < 1,792 MB clamps shift=3 backoff to 0.6 s every 200 ms");
 
-    // 4. Slow load frames (4 frames took 1.0 s = 10 ds): frames guard still wins over 0.6 s clamp
-    sim_tu_pick_wait(0, 0, 4632 * MB, 6095 * MB, 1962 * MB, 3, 10, 30, 7, &idle, &every, &why);
-    CHECK(idle == 10 && every == 2 && why == 1,
-          "tu_frames_wait (1.0 s) still protects targets used in the last 4 slow frames");
+    // 4. Slow load frames (4 frames took 1.5 s = 15 ds): frames guard still wins over clamp
+    sim_tu_pick_wait(0, 0, 4632 * MB, 6095 * MB, 1962 * MB, 3, 15, 30, 7, &idle, &every, &why);
+    CHECK(idle == 15 && every == 5 && why == 1,
+          "tu_frames_wait (1.5 s) still protects targets used in the last 4 slow frames");
 
-    // 5. Healthy headroom (2,500 MB >= 2,240 MB): no clamp even if foot > 1.125*fcap
-    sim_tu_pick_wait(0, 0, 4632 * MB, 5400 * MB, 2500 * MB, 3, 2, 30, 7, &idle, &every, &why);
+    // 5. DFC4-EAVS Castle Town steady headroom (2,150 MB >= 2,048 MB, < 2,240 MB): stays calm at 3.0 s (no RT thrash!)
+    sim_tu_pick_wait(0, 0, 4632 * MB, 5800 * MB, 2150 * MB, 3, 2, 30, 7, &idle, &every, &why);
     CHECK(idle == 30 && every == 7 && why == 0,
-          "headroom >= 2,240 MB does not trigger foot_hi pressure pass");
+          "headroom >= 2,048 MB does not trigger foot_hi pressure pass");
 }
 
 // ============================================================================
