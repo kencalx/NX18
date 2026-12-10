@@ -24,13 +24,12 @@ static int g_checks, g_failed;
 
 // ---- 1. rh_cap_for curve and pressure trim (mirrors dm/gfx/nvn/nvn_mtl.m) ----
 enum { RH_CAP_MAX = 256u << 20 };
-static const uint64_t TU_LOW_HEADROOM = 2048ull << 20;
+static const uint64_t TU_LOW_HEADROOM = 1792ull << 20;
 
 static uint64_t rh_cap_for(uint64_t avail) {
-    if (!avail || avail >= (2560ull << 20)) return RH_CAP_MAX;
-    if (avail >= (2048ull << 20)) return RH_CAP_MAX / 2;
-    if (avail >= (1536ull << 20)) return RH_CAP_MAX / 4;
-    if (avail >= (1024ull << 20)) return RH_CAP_MAX / 8;
+    if (!avail || avail >= (1792ull << 20)) return RH_CAP_MAX;
+    if (avail >= (1024ull << 20)) return RH_CAP_MAX / 2;
+    if (avail >= (768ull << 20)) return RH_CAP_MAX / 4;
     return 0;
 }
 
@@ -72,17 +71,17 @@ static void test_rh_cap_and_pressure_trim(void) {
     CHECK(rh_cap_for(0) == 256 * MB, "rh_cap_for(0) keeps full 256 MB (unknown/Simulator)");
     CHECK(rh_cap_for(4096 * MB) == 256 * MB, "rh_cap_for(4096 MB) == 256 MB");
     CHECK(rh_cap_for(2560 * MB) == 256 * MB, "rh_cap_for(2560 MB) == 256 MB");
-    CHECK(rh_cap_for(2559 * MB) == 128 * MB, "rh_cap_for(2559 MB) == 128 MB");
-    CHECK(rh_cap_for(2048 * MB) == 128 * MB, "rh_cap_for(2048 MB) == 128 MB");
-    CHECK(rh_cap_for(2047 * MB) == 64 * MB, "rh_cap_for(2047 MB) == 64 MB");
-    CHECK(rh_cap_for(1536 * MB) == 64 * MB, "rh_cap_for(1536 MB) == 64 MB");
-    CHECK(rh_cap_for(1535 * MB) == 32 * MB, "rh_cap_for(1535 MB) == 32 MB");
-    CHECK(rh_cap_for(1024 * MB) == 32 * MB, "rh_cap_for(1024 MB) == 32 MB");
-    CHECK(rh_cap_for(1023 * MB) == 0, "rh_cap_for(1023 MB) == 0");
+    CHECK(rh_cap_for(2048 * MB) == 256 * MB, "rh_cap_for(2048 MB) == 256 MB");
+    CHECK(rh_cap_for(1792 * MB) == 256 * MB, "rh_cap_for(1792 MB) == 256 MB");
+    CHECK(rh_cap_for(1791 * MB) == 128 * MB, "rh_cap_for(1791 MB) == 128 MB");
+    CHECK(rh_cap_for(1024 * MB) == 128 * MB, "rh_cap_for(1024 MB) == 128 MB");
+    CHECK(rh_cap_for(1023 * MB) == 64 * MB, "rh_cap_for(1023 MB) == 64 MB");
+    CHECK(rh_cap_for(768 * MB) == 64 * MB, "rh_cap_for(768 MB) == 64 MB");
+    CHECK(rh_cap_for(767 * MB) == 0, "rh_cap_for(767 MB) == 0");
     CHECK(rh_cap_for(512 * MB) == 0, "rh_cap_for(512 MB) == 0");
     CHECK(rh_cap_for(1) == 0, "rh_cap_for(1 B) == 0");
 
-    // Simulate 254 MB of waiting heaps across all 4 eviction priority buckets when headroom dips to 1900 MB (< 2048 MB).
+    // Simulate 254 MB of waiting heaps across all 4 eviction priority buckets when headroom dips to 1000 MB (< 1536 MB, cap = 64 MB).
     mock_rh_ent pool[8] = {
         {1, 32 * MB, 100, 0, 0, 1},  // hot resident oldest (prio 3)
         {2, 32 * MB, 200, 0, 0, 1},  // hot resident newest (prio 3)
@@ -93,19 +92,19 @@ static void test_rh_cap_and_pressure_trim(void) {
     };
     unsigned n = 6;
     uint64_t bytes = 254 * MB;
-    uint64_t head = 1900 * MB;
-    CHECK(head > 0 && head < TU_LOW_HEADROOM, "1900 MB triggers pressure trim");
+    uint64_t head = 1000 * MB;
+    CHECK(head > 0 && head < TU_LOW_HEADROOM, "1000 MB triggers pressure trim");
     uint64_t ev[8] = {0};
     unsigned nev = rh_trim_to_cap_sim(pool, &n, &bytes, rh_cap_for(head), ev, 8);
-    CHECK(bytes <= 64 * MB && n == 2, "1900 MB headroom trims 254 MB waiting heaps down to 64 MB");
+    CHECK(bytes <= 64 * MB && n == 2, "1000 MB headroom trims 254 MB waiting heaps down to 64 MB");
     CHECK(nev == 4 && ev[0] == 6 && ev[1] == 5 && ev[2] == 4 && ev[3] == 3,
           "eviction order: volatile(6) -> cold largest(5) -> cold smaller(4) -> heap-only(3), keeping hot resident(1,2)");
 
-    // Drop below 1024 MB -> trims down to 0
+    // Drop below 768 MB -> trims down to 0
     uint64_t ev2[8] = {0};
-    unsigned nev2 = rh_trim_to_cap_sim(pool, &n, &bytes, rh_cap_for(900 * MB), ev2, 8);
+    unsigned nev2 = rh_trim_to_cap_sim(pool, &n, &bytes, rh_cap_for(700 * MB), ev2, 8);
     CHECK(n == 0 && bytes == 0 && nev2 == 2 && ev2[0] == 1 && ev2[1] == 2,
-          "900 MB headroom trims remaining hot heaps oldest-first down to 0");
+          "700 MB headroom trims remaining hot heaps oldest-first down to 0");
 }
 
 // ---- 2. rh_place_ex reused_resident residency-add skip logic ----

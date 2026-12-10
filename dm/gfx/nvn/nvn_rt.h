@@ -91,3 +91,12 @@ static inline double nvn_rt_budget_clamp_ms(int slot, double period_ms, double w
     }
     return c;
 }
+
+// Return 1 when dm-encode is active (decl_enc_ms > 0) and clamped meaningfully below its desired computation (capped at enc_cap).
+// Lets main and replay re-clamp promptly against dm-encode's actual demand so an early clamp cannot starve dm-encode permanently.
+static inline int nvn_rt_enc_starved(double period_ms, double decl_enc_ms, double want_enc_ms) {
+    if (period_ms <= 0.0 || decl_enc_ms <= 0.0 || want_enc_ms <= 0.0) return 0;
+    double enc_cap = period_ms * NVN_RTW_ENCODE_CAP;
+    double need = want_enc_ms < enc_cap ? want_enc_ms : enc_cap;
+    return need > decl_enc_ms + 0.20;
+}

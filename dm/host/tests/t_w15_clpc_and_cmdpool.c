@@ -92,6 +92,19 @@ static void test_rt_budget_and_wg(void) {
     double ef = nvn_rt_budget_clamp_ms(NVN_RT_SLOT_ENCODE, P60, 14.60, act_enc_first, 2, 145);
     CHECK(fabs(ef - P60 * NVN_RTW_FLOOR) < 1e-5, "encode trims to floor_ms when main+replay already near budget");
 
+    // Starvation recovery (Wave 16): main=6.91, replay=15.00, dm-encode was clamped to 2.25 ms and now needs 4.50 ms.
+    // Once replay sees dm-encode's unclamped demand (max(decl, want) = 4.50 ms), replay yields 15.00 -> 12.76 ms and dm-encode recovers to 4.50 ms.
+    CHECK(nvn_rt_enc_starved(P60, 2.25, 4.50), "dm-encode at 2.25 ms wanting 4.50 ms is detected as starved");
+    CHECK(!nvn_rt_enc_starved(P60, 5.00, 14.60), "dm-encode already at enc_cap (5.00 ms) is not flagged as starved");
+    CHECK(!nvn_rt_enc_starved(P60, 0.0, 4.50), "inactive dm-encode (decl 0) is not flagged as starved");
+    double st_act[3] = {6.91, 15.00, 4.50};   // active[2] = max(decl 2.25, want 4.50)
+    double sr = nvn_rt_budget_clamp_ms(NVN_RT_SLOT_REPLAY, P60, 15.00, st_act, 2, 145);
+    st_act[1] = sr;
+    double se = nvn_rt_budget_clamp_ms(NVN_RT_SLOT_ENCODE, P60, 4.50, st_act, 2, 145);
+    CHECK(fabs(sr - (B2P - 6.91 - 4.50)) < 1e-4, "replay yields from 15.00 to ~12.76 ms to unstarve dm-encode");
+    CHECK(fabs(se - 4.50) < 1e-4, "dm-encode recovers full 4.50 ms once replay yields");
+    CHECK(6.91 + sr + se <= B2P + 1e-5, "starvation recovery keeps aggregate within 145% budget");
+
     // Both main and replay want 15.00 ms with encode active: neither starves and sum <= 24.17 ms
     double heavy[3] = {15.00, 15.00, 14.60};
     double hm = nvn_rt_budget_clamp_ms(NVN_RT_SLOT_MAIN, P60, 15.00, heavy, 2, 145);

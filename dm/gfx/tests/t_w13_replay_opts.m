@@ -270,15 +270,15 @@ int main(void) { @autoreleasepool {
         alias_put(&k_old, t_old);
         uint64_t t_seen = g_fence + 1;
         nvn_hm_put(&g_alias_seen, &k_old, (void *)(uintptr_t)t_seen);
-        // Advance 18 submissions (1 full OOT frame, > old ALIAS_IDLE=16 but < adaptive 72): must be SPARED
-        g_fence += 18;
+        // Advance 36 submissions (2 OOT frames, < adaptive 72): must be SPARED
+        g_fence += 36;
         uint64_t taken0 = g_alias_taken;
         alias_take_over(&k_new);
-        CHECK("alias_take_over spares 1-frame-old (18 sub) overlapping RT under adaptive window", g_alias_taken == taken0 && nvn_hm_get(&g_alias, &k_old) != NULL);
+        CHECK("alias_take_over spares 2-frame-old (36 sub) overlapping RT under adaptive window", g_alias_taken == taken0 && nvn_hm_get(&g_alias, &k_old) != NULL);
         // Advance past 72 submissions (5 frames idle): must be EVICTED
-        g_fence += 60;
+        g_fence += 54;
         alias_take_over(&k_new);
-        CHECK("alias_take_over evicts 5-frame-old (78 sub) overlapping RT", g_alias_taken == taken0 + 1 && nvn_hm_get(&g_alias, &k_old) == NULL);
+        CHECK("alias_take_over evicts 5-frame-old (90 sub) overlapping RT", g_alias_taken == taken0 + 1 && nvn_hm_get(&g_alias, &k_old) == NULL);
         smu_unlock();
         // Huge loading-screen burst must clamp to ALIAS_IDLE_MAX (128)
         g_fence += 500;

@@ -57,5 +57,57 @@ int main(void){@autoreleasepool{
     nvn_texdesc d={.target=4,.format=NVN_FORMAT_RGBA16F,.width=16,.height=16,.depth=32,.levels=5};
     d.format=NVN_FORMAT_RGBA8;CHECK("other formats stay on the bit-copy path",!nvn_deswz_gpu_direct_supported(&d));d.format=NVN_FORMAT_RGBA16F;d.width=65;CHECK("large images retain compression policy",!nvn_deswz_gpu_direct_supported(&d));d.width=16;d.flags=NVN_TEXTURE_FLAGS_LINEAR;CHECK("linear images are excluded",!nvn_deswz_gpu_direct_supported(&d));
     for(int direct=0;direct<2;direct++){run(4,17,9,37,5,direct);run(9,16,16,768,5,direct);run(4,65,3,32,4,direct);run(4,19,9,37,5,direct);}
+    {   // Sparse single-layer re-upload of a direct-eligible RGBA16F cubemap array takes partial re-upload (preserving clean layers & direct_pkg)
+        g_direct_upload_on = 1;
+        tex_t t = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 99990};
+        t.d = (nvn_texdesc){.target = 9, .format = NVN_FORMAT_RGBA16F, .width = 16, .height = 16, .depth = 60, .levels = 5, .samples = 1};
+        nvn_tex_layout(&t.d, &t.L);
+        size_t pg = (size_t)getpagesize(), poolsize = (t.L.size + 4096 + pg - 1) & ~(pg - 1);
+        void *mem = NULL; if (posix_memalign(&mem, pg, poolsize)) abort(); memset(mem, 0, poolsize);
+        pool_t pool = {.magic = MAGIC('P','O','O','L'), .mem = mem, .size = poolsize, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        t.pool = &pool; t.mem = (uint8_t *)mem + 4096;
+        mtl_pool_add(mem, poolsize); nvn_dirty_add_range(mem, poolsize);
+        size_t l0_bytes = 16 * 16 * 8;
+        uint16_t *buf = malloc(l0_bytes);
+        dm_guest_write_prepare(mem, poolsize);
+        for (unsigned a = 0; a < 60; a++) {
+            for (unsigned i = 0; i < l0_bytes / 2; i++) buf[i] = (uint16_t)(a * 31u + i + 1u);
+            CHECK("partial-direct initial swizzle succeeds", !nvn_swizzle(&t.d, 0, a, buf, 16 * 8, t.mem));
+        }
+        uint64_t d0 = g_direct_uploads, p0 = g_part_reuploads;
+        mtl_sub_begin(); id<MTLTexture> img0 = tex_mtl(&t); CHECK("partial-direct first upload succeeds", img0 != nil); finish();
+        up_wait_zero(&g_up_pending, WS_DIAG);
+        CHECK("partial-direct first upload uses direct path", g_direct_uploads == d0 + 1);
+        // Dirty only layer 0 (level 0): subsequent re-upload should take partial path instead of full-array direct deswizzle
+        uint64_t layer0_off = nvn_tex_level_offset(&t.d, 0);
+        dm_guest_write_prepare(t.mem + layer0_off, t.L.layer_size);
+        for (unsigned i = 0; i < l0_bytes / 2; i++) buf[i] = (uint16_t)(0x5500u + i);
+        CHECK("partial-direct layer-0 swizzle succeeds", !nvn_swizzle(&t.d, 0, 0, buf, 16 * 8, t.mem));
+        uint64_t d1 = g_direct_uploads, p1 = g_part_reuploads;
+        mtl_sub_begin(); id<MTLTexture> img1 = tex_mtl(&t); CHECK("partial-direct sparse re-upload succeeds", img1 != nil && img1 != img0); finish();
+        up_wait_zero(&g_up_pending, WS_DIAG);
+        if (part_reupload_on()) {
+            CHECK("sparse re-upload on direct-eligible array uses partial path", g_part_reuploads == p1 + 1 && g_direct_uploads == d1);
+        }
+        id h = tex_get(t.serial); NvPkg *pk = [h isKindOfClass:[NvPkg class]] ? h : nil;
+        CHECK("direct_pkg preserved across re-upload", pk && pk->direct_pkg == 1);
+        // Verify layer 0 updated and layer 59 preserved
+        id<MTLBuffer> rb = [g_dev newBufferWithLength:l0_bytes * 2 options:MTLResourceStorageModeShared];
+        T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> ce = t4_copy(cb);
+        t4_use(cb, img1); t4_use(cb, rb);
+        [ce copyFromTexture:img1 sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(16,16,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:16*8 destinationBytesPerImage:l0_bytes];
+        [ce copyFromTexture:img1 sourceSlice:59 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(16,16,1) toBuffer:rb destinationOffset:l0_bytes destinationBytesPerRow:16*8 destinationBytesPerImage:l0_bytes];
+        t4_end(cb, ce); t4_wait(cb);
+        uint16_t *got0 = (uint16_t *)rb.contents, *got59 = (uint16_t *)((uint8_t *)rb.contents + l0_bytes);
+        int ok0 = 1, ok59 = 1;
+        for (unsigned i = 0; i < l0_bytes / 2; i++) {
+            if (got0[i] != (uint16_t)(0x5500u + i)) ok0 = 0;
+            if (got59[i] != (uint16_t)(59u * 31u + i + 1u)) ok59 = 0;
+        }
+        CHECK("partial-direct layer 0 updated accurately", ok0);
+        CHECK("partial-direct untouched layer 59 preserved accurately", ok59);
+        (void)p0;
+        free(buf); mtl_tex_release(&t); mtl_drain(); mtl_alias_drop_pool(&pool); nvn_dirty_remove_range(mem); mtl_pool_del(mem); mtl_drain(); free(mem);
+    }
     printf("t_direct_upload: %d checks, %d failed\n",checks,failed);return failed!=0;
 }}

@@ -1101,20 +1101,22 @@ static void res_add_at_(id<MTLAllocation> allocation, int line) { @autoreleasepo
     if ([(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap)
         res_add_at_(((id<MTLResource>)allocation).heap, line);
     id<MTLAllocation> r = allocation;
+    uint64_t rsz = r.allocatedSize;
+    fwire_t w = {0}; int adv = 0;
     res_mu_lock();
     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
     if ([g_res_objects containsObject:r]) { res_mu_unlock(); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
-    fwire_t w;
     if (fwire_range(r, &w)) {   // file pages: noted with the change; the commit that takes it wires them first (res_commit), never here, where the caller may hold g_mu
         if (g_nfwire == g_cfwire) { g_cfwire = g_cfwire ? 2 * g_cfwire : 64; g_fwire = realloc_or_die(g_fwire, g_cfwire * sizeof *g_fwire, "the wired file ranges"); }
         w.seq = atomic_load_explicit(&g_res_seq, memory_order_relaxed);   // the number res_q_put gives this add below (both under g_res_mu)
         g_fwire[g_nfwire++] = w;
-        fwire_advise(w);   // its pages asked for ahead, in a batch on a queue of its own
+        adv = 1;   // pages asked for ahead after dropping g_res_mu (avoids nesting g_fadv_lk / dispatch_async under g_res_mu)
     }
-    { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += r.allocatedSize; }
+    { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += rsz; }
     res_q_put(r, 1);
     [g_res_objects addObject:r];
     res_mu_unlock();
+    if (adv) fwire_advise(w);
 } }
 static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     if (!r) return;
@@ -1161,10 +1163,9 @@ static int64_t rh_fixed_cap(void) {
     return fixed;
 }
 static uint64_t rh_cap_for(uint64_t avail) {
-    if (!avail || avail >= (2560ull << 20)) return RH_CAP_MAX;
-    if (avail >= (2048ull << 20)) return RH_CAP_MAX / 2;
-    if (avail >= (1536ull << 20)) return RH_CAP_MAX / 4;
-    if (avail >= (1024ull << 20)) return RH_CAP_MAX / 8;
+    if (!avail || avail >= (1792ull << 20)) return RH_CAP_MAX;
+    if (avail >= (1024ull << 20)) return RH_CAP_MAX / 2;
+    if (avail >= (768ull << 20)) return RH_CAP_MAX / 4;
     return 0;
 }
 static uint64_t rh_cap(void) {   // submit thread (rh_trim)
@@ -6203,8 +6204,9 @@ static void retire_resume(const void *o) {   // the last serial entry holding a 
 // every texture ID down the slow path and made the next walk build the 33,025-entry table whole. Caller holds g_smu
 enum { ALIAS_IDLE = 16, ALIAS_IDLE_MAX = 128 };
 // Adaptive idle window: games that submit many command buffers per frame (e.g. Ocarina of Time Castle Town at ~18 submissions/frame)
-// exceed the fixed 16-submission floor in under a single frame, causing alias_take_over to evict and recreate live per-frame transient RTs every frame.
+// exceed the fixed 16-submission floor in under a single frame, causing alias_take_over to evict active transient RTs every frame.
 // Scale to 4 frames of submissions clamped to [ALIAS_IDLE, ALIAS_IDLE_MAX], updated from mtl_set_frame; unit tests that never call mtl_set_frame keep ALIAS_IDLE.
+// Kept at 4 frames (not 16): a 16-frame window held ~380 MB of dead unheld RTs in Castle Town without reducing takeovers (offset-shifting / non-repeating keys).
 static _Atomic uint64_t g_alias_idle_subs = ALIAS_IDLE;
 static uint64_t g_alias_frame_prev, g_alias_frame_fence, g_alias_subs_ema8;
 static int g_alias_frame_init;
@@ -6220,18 +6222,21 @@ static void alias_idle_tick(uint64_t f) {
     if (!ds) return;
     if (ds > 64) ds = 64;   // clamp single loading-screen burst so EMA tracks steady-state frames
     g_alias_subs_ema8 = g_alias_subs_ema8 ? (g_alias_subs_ema8 * 7 + ds * 8 + 4) / 8 : ds * 8;
-    uint64_t want = (g_alias_subs_ema8 + 1) / 2;   // 4 frames of submissions at the observed rate
+    uint64_t want = g_alias_subs_ema8 / 2;   // 4 frames of submissions at the observed rate
     if (want < ALIAS_IDLE) want = ALIAS_IDLE;
     if (want > ALIAS_IDLE_MAX) want = ALIAS_IDLE_MAX;
     atomic_store_explicit(&g_alias_idle_subs, want, memory_order_relaxed);
 }
 static uint64_t g_alias_taken, g_alias_looks;   // shared textures evicted when another texture took over their storage (for the memory report); entries takeovers looked at (t_alias_takeover)
+static uint32_t g_alias_diag_logged;
+static int alias_diag_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ALIAS_DIAG"); v = e && atoi(e) > 0; } return v; }
 static void alias_take_over(const alias_key *nk) {
     nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
     if (!L.size) return;
     const uint64_t idle = alias_idle_now();
     int64_t lo = nk->off, hi = nk->off + (int64_t)L.size;
     uint32_t n = 0, kcap = 16; alias_key ks_buf[16], *ks = ks_buf;
+    int diag = g_alias_diag_logged < 24 && alias_diag_on();
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL; c++) {   // the entries whose storage reaches into this one's cells (alias_index)
         uint64_t ck[2] = {nk->pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
         for (uint32_t i = 0; v && i < v->n; i++) {
@@ -6246,6 +6251,16 @@ static void alias_take_over(const alias_key *nk) {
             void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
             uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
             if ((seen && g_fence + 1 - seen < idle) || serial_table_holds(val)) continue;
+            if (diag && g_alias_diag_logged < 24) {
+                uint64_t age = seen && g_fence + 1 >= seen ? g_fence + 1 - seen : 0;
+                int same_d = !memcmp(&k->d, &nk->d, sizeof k->d), same_o = k->off == nk->off;
+                MLOG("alias takeover #%u (f%llu): new pool=%#llx off=%#llx %ux%ux%u l%u s%u t%d fmt=%#x fl=%#x pl=%d sz=%llu -> evict off=%#llx %ux%ux%u l%u s%u t%d fmt=%#x fl=%#x pl=%d age=%llu/%llu same_desc=%d same_off=%d",
+                     ++g_alias_diag_logged, (unsigned long long)atomic_load_explicit(&g_cur_frame, memory_order_relaxed),
+                     (unsigned long long)nk->pool, (unsigned long long)nk->off, nk->d.width, nk->d.height, nk->d.depth, nk->d.levels, nk->d.samples, nk->d.target, nk->d.format, nk->d.flags, nk->d.pkg_layout, (unsigned long long)L.size,
+                     (unsigned long long)k->off, k->d.width, k->d.height, k->d.depth, k->d.levels, k->d.samples, k->d.target, k->d.format, k->d.flags, k->d.pkg_layout,
+                     (unsigned long long)age, (unsigned long long)idle, same_d, same_o);
+                if (g_alias_diag_logged >= 24) diag = 0;
+            }
             if (n == kcap) {
                 kcap *= 2;
                 alias_key *nk_ = realloc_or_die(ks == ks_buf ? NULL : ks, kcap * sizeof *ks, "the alias takeover keys");
@@ -7118,9 +7133,10 @@ void mtl_alias_drop_pool(const void *pool) { @autoreleasepool {
 } }
 static alias_key tex_alias_key(const tex_t *t) {
     alias_key k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
-    // IMAGE permits shader writes; it does not change storage. Xenoblade Chronicles 3's depth and stencil-sampling objects differ only by this flag. Separate Metal textures
-    // made the stencil read zero and rejected every deferred-lighting pass. Actual image writes add Metal usage before opening their encoder (image_prepare).
-    k.d.flags &= ~NVN_TEXTURE_FLAGS_IMAGE;
+    // IMAGE permits shader writes, and ADAPTIVE_ZCULL / DEPTH16_PREFER_FAST_CLEAR / ZCULL_SUPPORT_STENCIL are Tegra Zcull hardware hints;
+    // none of them changes block-linear storage layout or Metal descriptor. Xenoblade Chronicles 3's depth and stencil-sampling objects differ only by IMAGE.
+    // Separate Metal textures made the stencil read zero and rejected every deferred-lighting pass. Actual image writes add Metal usage before opening their encoder (image_prepare).
+    k.d.flags &= ~(NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_ADAPTIVE_ZCULL | NVN_TEXTURE_FLAGS_DEPTH16_PREFER_FAST_CLEAR | NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL);
     // Sample count 0 and 1 both mean single-sampled (nvn_tex.h) and lay the storage out the same, so the key takes 1 for both. S2Arm found a game whose compute pass writes an
     // image object and whose render pass samples another over the same storage, differing only so: two Metal textures, the reads saw one nothing wrote, a black 3D scene on iOS
     // (ported from S2Arm 5863a69c, Apache-2.0)
@@ -8985,18 +9001,21 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     MTLTextureDescriptor *d = tex_desc(t, 1);
     if (!d) return nil;
     MTLTextureUsage own = d.usage;   // what the storage's description gives
-    d.usage |= keep & (MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
+    // Re-uploads of read-only direct-deswizzle textures carry ShaderWrite|PixelFormatView solely for the host's direct compute upload, not game GPU writes.
+    int direct_ro_prev = wp_pk && wp_pk->direct_pkg && !wp_pk->gw_lost && !wp_pk->stored;
+    MTLTextureUsage keep_eff = direct_ro_prev ? (keep & ~(MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) : keep;
+    d.usage |= keep_eff & (MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
     int rb_shift = rb_packed_shift(t->d.format);   // the RGB565 family is repacked into Metal's order on the CPU (rb_packed_shift)
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;   // linear storage no view could take (linear_fit): its rows are copied on the CPU
     // Mip drop (md_pick): the host texture's level l is the game's level l + md; only a tracked upload (stamp) of a texture never drawn into, with every level made by the loops below
-    int md_path = (keep & ~own) || (keep & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) ? MDR_DRAWN : !stamp ? MDR_UNTRACKED : -1, md_why;   // linear and repacked formats are md_pick's own
+    int md_path = (keep_eff & ~own) || (keep_eff & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) ? MDR_DRAWN : !stamp ? MDR_UNTRACKED : -1, md_why;   // linear and repacked formats are md_pick's own
     unsigned md = md_pick(t, md_path, &md_why);
     if (!md) md_tally(t, md_why);
     if (md) { d.width = t->d.width >> md; d.height = t->d.height >> md; d.mipmapLevelCount -= md; }
     int direct = !md && !linear && !rb_shift && stamp && direct_upload_on() && g_nvn_deswz_gpu && !(t->pool && nvn_sparse_pool(t->pool)) && nvn_deswz_gpu_direct_supported(&t->d);
     // Partial re-upload: drawn or written on the GPU, or upgraded: the texture it replaces has usage its description does not give (tex_upgrade's render-target, format-view or image use, which
     // copies the content into its new texture in the submission, after the upload batch that would read it; only render-target and format-view use carry over into d, so an image use was missed)
-    int gpu_written = (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) || (keep & ~own);   // before the direct path's own usage
+    int gpu_written = (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) || (keep_eff & ~own);   // before the direct path's own usage
     t_pkg_direct_ro = direct && !gpu_written;
     if (wp_pk) wp_pk->direct_pkg = (uint8_t)t_pkg_direct_ro;
     if (direct) d.usage |= MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
@@ -9018,7 +9037,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     unsigned nsub = (unsigned)d.mipmapLevelCount * layers; uint8_t *kept = NULL; id<MTLTexture> kept_from = nil; uint64_t since = 0, since_gen = 0, src_len = t->L.size;
     band_run *runs = NULL; unsigned nruns = 0, runcap = 0, nbanded = 0;   // banded images' written runs, in image order (reup_coalesce_on)
     uint64_t st[GSB_NEAR][2]; int nst = 0;   // the GPU stores into the storage since the content it builds on was read (gsb_log_since)
-    int partial = !md && base && stamp && part_reupload_on() && !linear && !rb_shift && !sparse && !direct && !gpu_written && g_nvn_deswz_gpu && t->mem && base->span && nsub && nsub <= 4096
+    int partial = !md && base && stamp && part_reupload_on() && !linear && !rb_shift && !sparse && !gpu_written && g_nvn_deswz_gpu && t->mem && base->span && nsub && nsub <= 4096
                && d.mipmapLevelCount == t->d.levels && (uint64_t)layers * t->L.layer_size <= t->L.size;
     if (partial) {
         // It builds on the spare it is made into (which holds the storage as read at its own upload) or, for a new texture, copies the rest from the one it replaces. Either only once that texture's
@@ -9084,7 +9103,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     if (use_gpu) {
         // The GPU reads the memory pool at execution time, which is closer to a real Switch than a snapshot at CPU upload time; the dirty-page stamp is still taken before encoding, and later writes still trigger a re-upload.
         up_begin();
-        if (direct && !(mo & 7)) {
+        if (direct && !kept && !(mo & 7)) {
             id<MTLTexture> view = mtl_view(mt, MTLPixelFormatRGBA16Uint, MTLTextureType2DArray, NSMakeRange(0,mt.mipmapLevelCount), NSMakeRange(0,mt.arrayLength));
             if (view) {
                 if (!g_up_views) g_up_views=[NSMutableArray array];[g_up_views addObject:view];
@@ -10923,11 +10942,11 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     }
     pthread_mutex_unlock(&g_smu);
     int fresh = !owner;
-    id<MTLTexture> mt = nil;
+    id<MTLTexture> mt = nil, cached = nil;
     if (fresh) {
         if (!family) return nil;
         rh_dkey want = rh_key_desc(d);
-        int reused = 0; id<MTLTexture> cached = nil;
+        int reused = 0;
         id<MTLHeap> heap = rh_heap_ex(capacity, d.storageMode, d.cpuCacheMode, d.hazardTrackingMode, &want, &reused, &cached); if (!heap) return nil;   // from the recycled heaps (reuses parked resident texture on exact match)
         owner = [NvImageHeap new]; owner->heap = heap; owner->compressed = (uint8_t)!nocomp; owner->lossy = fam_lossy; owner->pool_lk = OS_UNFAIR_LOCK_INIT; atomic_store_explicit(&owner->valid_wh, 0, memory_order_relaxed); atomic_fetch_add(&g_image_heap_n, 1); if (owner->compressed) atomic_fetch_add(&g_image_heap_comp_n, 1);
         if (cached) {
@@ -10940,7 +10959,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     if (!mt) { mt = [owner->heap newTextureWithDescriptor:d offset:0]; if (!mt) return nil; }
     if (lw >= 0) lossy_note(t, mt, lw);
     objc_setAssociatedObject(mt, &g_image_heap_owner_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    res_add(mt);
+    if (!cached) res_add(mt);
     if (fresh) {
         // Initialize the whole family, including storage outside a first-used small resolution. Only a new heap is zeroed; later descriptors alias its existing bytes.
         id<MTLTexture> zero = largest == d ? mt : [owner->heap newTextureWithDescriptor:largest offset:0];
@@ -11099,6 +11118,31 @@ static id<MTLTexture> tex_buffer(const tex_t *t) {
     return mt;
 }
 
+// Refresh g_alias_seen for a texture's sharing-table entry (or its sRGB/linear twin parent). Caller holds g_smu.
+// Used when a finalized texture is actively resolved via g_ghost (tex_get_for) and when a live texture leaves g_by_serial (mtl_tex_release),
+// so textures used for > alias_idle_now() submissions get their full post-finalize grace window instead of immediate eviction by alias_take_over.
+static void alias_touch_locked(const tex_t *t, id o) {
+    if (!t || !o || !g_alias.n || [o isKindOfClass:[NvPkg class]]) return;
+    alias_key ak = tex_alias_key(t);
+    if (nvn_hm_get(&g_alias, &ak)) {
+        nvn_hm_put(&g_alias_seen, &ak, (void *)(uintptr_t)(g_fence + 1));
+    } else if (obj_is_tex(o) && ((id<MTLTexture>)o).parentTexture) {
+        const uint8_t *tw = srgb_twins(ak.d.format);
+        for (int j = 0; j < 4 && tw[j]; j++) {
+            alias_key tk; memcpy(&tk, &ak, sizeof tk); tk.d.format = tw[j];
+            if (nvn_hm_get(&g_alias, &tk)) { nvn_hm_put(&g_alias_seen, &tk, (void *)(uintptr_t)(g_fence + 1)); break; }
+        }
+    }
+}
+static __unsafe_unretained id tex_get_for(const tex_t *t) {
+    uint64_t k = t->serial;
+    smu_lock(); __unsafe_unretained id o = hm_get_id(&g_by_serial, &k);
+    if (!o && g_ghost.n && (o = hm_get_id(&g_ghost, &k))) { ghost_used(k); alias_touch_locked(t, o); }
+    if (!o) { tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) o = (__bridge id)pin->object; }
+    pthread_mutex_unlock(&g_smu);
+    return o;
+}
+
 static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial) return nil;
@@ -11137,7 +11181,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
                      t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.stride, t->d.pkg_layout, (unsigned long long)t->L.size, (unsigned long long)nz); }
         }
     }
-    id have = tex_get(t->serial);
+    id have = tex_get_for(t);
     if (!have && !tl_ghost_miss_t0) tl_ghost_miss_t0 = mach_absolute_time();   // a miss: timed by tex_mtl if it puts into the ghost table
     if (!packaged && !have && DM_GAME_TEX_DIRTY_UPLOAD && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
     if (!packaged && !have && on_sub_thread() && tex_cpu_content(t)) { mtl_tex_cpu_written(t); nvn_ft_del(t->serial); packaged = 1; if (!tex_unc(t) && !fmt_compressed(t->d.format)) cpu_key_add(t); }   // storage the CPU wrote before its first use (tex_cpu_content); a 3D one by its storage (cpu_key_join)
@@ -11602,6 +11646,10 @@ int mtl_tex_release(tex_t *t) {   // 0: the texture lives on (a copy's Finalize)
     pool_tex_del(t->serial);   // its pool's Finalize, if it came first, found it in the index and ended its entries: here there is nothing left of them to end
     if (g_pool_ended.n) nvn_hm_del(&g_pool_ended, &t->serial);
     int was_live = nvn_hm_del(&g_tex_live, &t->serial) != NULL; free(nvn_hm_del(&g_image_desc, &t->serial));
+    if (!pool_ended(t->serial)) {
+        id old = hm_get_id(&g_by_serial, &t->serial);
+        if (old) alias_touch_locked(t, old);
+    }
     pthread_mutex_lock(&g_cpu_tex_mu);
     void *pool = nvn_hm_del(&g_cpu_tex, &t->serial);
     if (pool && t->pool && t->mem) nvn_hm_put(&g_cpu_tex_retired, &t->serial, pool);
@@ -21968,7 +22016,7 @@ static uint32_t g_tu_checked; static uint64_t g_tu_skipped;   // g_tu_now at the
 // before and after; passes within a second share one), a back-off step.
 // DM_NVN_RT_DEAD_PRESSURE=0 turns both off; ab alternates them with the DM_AB phases
 enum { TU_PRESS_IDLE = 3, TU_PRESS_EVERY = 2, TU_PRESS_FRAMES = 4, TU_BACKOFF_MIN = 8, TU_BACKOFF_MAX = 4 };   // deciseconds, deciseconds, frames, remakes, steps (300 ms << 4 is past the 3 s default)
-static const uint64_t TU_LOW_HEADROOM = 2048ull << 20, TU_DROP_HEADROOM = 1024ull << 20, TU_HEADROOM_OK = 2560ull << 20, TU_HR_EVERY_NS = 200000000ull;
+static const uint64_t TU_LOW_HEADROOM = 1792ull << 20, TU_DROP_HEADROOM = 1024ull << 20, TU_HEADROOM_OK = 2240ull << 20, TU_HR_EVERY_NS = 200000000ull;
 static int g_tu_press_mode = -1;   // DM_NVN_RT_DEAD_PRESSURE (sw_mode; the tests set it)
 static int tu_press_mode(void) { if (g_tu_press_mode < 0) g_tu_press_mode = sw_mode("DM_NVN_RT_DEAD_PRESSURE", 1); return g_tu_press_mode; }
 static int g_tu_low, g_tu_shift;   // the headroom is low (tu_low_next); the back-off's steps
@@ -22211,13 +22259,16 @@ static void tu_low_turn(int low) {   // a low spell's start or end (tu_low_now)
              tu_press_wait(g_tu_now, 0) / 10.0, TU_PRESS_FRAMES, TU_PRESS_EVERY * 100, (unsigned long long)(TU_HEADROOM_OK >> 20));
         tu_low_trim_ask();
     } else {
-        int step = g_tu_shift > 0; if (step) g_tu_shift--;
-        char bo[96] = ""; if (step) snprintf(bo, sizeof bo, "; the back-off down a step: %.1f s at the next low headroom", (TU_PRESS_IDLE << g_tu_shift) / 10.0);
         os_unfair_lock_lock(&g_tu_lk); uint64_t q = g_tu_spell_q; os_unfair_lock_unlock(&g_tu_lk);
         uint64_t n = g_tu_press_n - g_tu_spell.n; if (q > n) q = n;   // (a texture released under two serials and made again as two textures would count twice)
+        uint32_t dur = g_tu_now - g_tu_spell.at;
+        // Brief sawtooth bounces (< 5 s with releases) or spells that just stepped backoff (< 5 s ago) keep g_tu_shift so rapid oscillations do not reset back to 0.3 s.
+        int sawtooth = (n > 0 && dur < 50) || (g_tu_bo_from == 2 && g_tu_now - g_tu_bo_at < 50);
+        int step = g_tu_shift > 0 && !sawtooth; if (step) g_tu_shift--;
+        char bo[96] = ""; if (step) snprintf(bo, sizeof bo, "; the back-off down a step: %.1f s at the next low headroom", (TU_PRESS_IDLE << g_tu_shift) / 10.0);
         MLOG("render targets drawn over (DM_NVN_RT_DEAD_PRESSURE): headroom back to %llu MB, over %llu MB, at frame %llu after %.1f s low: %llu textures, %llu MB released sooner in it, "
              "%llu of them made again within %d s; the wait is %.1f s again%s%s", (unsigned long long)(g_tu_hr >> 20), (unsigned long long)(TU_HEADROOM_OK >> 20), (unsigned long long)f,
-             (g_tu_now - g_tu_spell.at) / 10.0, (unsigned long long)n, (unsigned long long)((g_tu_press_bytes - g_tu_spell.bytes) >> 20), (unsigned long long)q, TU_PRESS_REMADE_DS / 10, g_tu_idle / 10.0, bo,
+             dur / 10.0, (unsigned long long)n, (unsigned long long)((g_tu_press_bytes - g_tu_spell.bytes) >> 20), (unsigned long long)q, TU_PRESS_REMADE_DS / 10, g_tu_idle / 10.0, bo,
              g_tu_burst ? " once the load burst is over (DM_NVN_RT_DEAD_BURST)" : "");
     }
 }

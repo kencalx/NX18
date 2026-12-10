@@ -179,6 +179,46 @@ int main(void) { @autoreleasepool {
         CHECK(u.entries == u0.entries && u.bytes == u0.bytes, "the entries gone, the count is what it was");
     }
     mtl_tex_release(&b); mtl_tex_release(&c);
+    {   // Live texture held past ALIAS_IDLE submissions gets a fresh grace window at mtl_tex_release (no immediate eviction on the same frame)
+        tex_t d1 = tex(91020, NVN_FORMAT_RGBA8, 64), d2 = tex(91021, NVN_FORMAT_R32F, 64), d3 = tex(91022, NVN_FORMAT_RG16F, 64);
+        d1.off = d2.off = d3.off = 2 << 20;
+        mtl_tex_init(&d1); mtl_tex_init(&d2); mtl_tex_init(&d3);
+        id<MTLTexture> td1 = tex_mtl(&d1);
+        CHECK(td1 && shared(td1) && held(td1), "d1 live and shared");
+        for (int i = 0; i <= ALIAS_IDLE; i++) next_submission();
+        mtl_tex_release(&d1);   // refreshes g_alias_seen to current g_fence + 1 before dropping g_by_serial
+        id<MTLTexture> td2 = tex_mtl(&d2);
+        CHECK(td2 && shared(td1), "d1 finalized after >ALIAS_IDLE live submissions is spared on same submission");
+        for (int i = 0; i <= ALIAS_IDLE; i++) next_submission();
+        id<MTLTexture> td3 = tex_mtl(&d3);
+        CHECK(td3 && !shared(td1), "d1 is evicted once ALIAS_IDLE submissions pass after its release");
+        mtl_tex_release(&d2); mtl_tex_release(&d3);
+    }
+    {   // Finalized texture actively resolved through g_ghost refreshes g_alias_seen and is spared by alias_take_over
+        tex_t g1 = tex(91030, NVN_FORMAT_RGBA8, 64), g2 = tex(91031, NVN_FORMAT_R32F, 64);
+        g1.off = g2.off = 3 << 20;
+        mtl_tex_init(&g1); mtl_tex_init(&g2);
+        id<MTLTexture> tg1 = tex_mtl(&g1);
+        mtl_tex_release(&g1);
+        // Resolve finalized g1 -> puts g1 into g_ghost
+        id<MTLTexture> tg1_gh = tex_mtl(&g1);
+        CHECK(tg1_gh == tg1, "finalized g1 resolves from g_alias into g_ghost");
+        for (int i = 0; i <= ALIAS_IDLE; i++) next_submission();
+        // Active lookup via g_ghost refreshes g_alias_seen
+        CHECK(tex_mtl(&g1) == tg1, "g1 hits g_ghost and refreshes g_alias_seen");
+        id<MTLTexture> tg2 = tex_mtl(&g2);
+        CHECK(tg2 && shared(tg1), "actively-used g_ghost texture is spared by alias_take_over");
+        mtl_tex_release(&g2);
+    }
+    {   // Tegra hardware-only depth/zcull hint flags do not split tex_alias_key or duplicate storage
+        tex_t z1 = tex(91040, NVN_FORMAT_DEPTH32F, 64), z2 = tex(91041, NVN_FORMAT_DEPTH32F, 64);
+        z1.off = z2.off = 4 << 20;
+        z1.d.flags |= NVN_TEXTURE_FLAGS_ADAPTIVE_ZCULL | NVN_TEXTURE_FLAGS_DEPTH16_PREFER_FAST_CLEAR | NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL;
+        mtl_tex_init(&z1); mtl_tex_init(&z2);
+        id<MTLTexture> tz1 = tex_mtl(&z1), tz2 = tex_mtl(&z2);
+        CHECK(tz1 && tz2 == tz1, "depth textures differing only by Zcull/fast-clear hint flags share one Metal texture");
+        mtl_tex_release(&z1); mtl_tex_release(&z2);
+    }
     next_submission(); defer_drain();
     printf("t_alias_takeover: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

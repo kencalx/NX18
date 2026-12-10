@@ -4135,6 +4135,7 @@ static void slow_emit(uint64_t f) {
 // DM_RT=0 leaves the acquire thread on the standard policy (its QoS only), for power A/B: the real-time declaration is how the performance controller learns the frame deadline, and it may hold the clock up for it
 static __thread int t_fwg_joined;    // per-thread guard: dm_frame_wg_join is called at most once per thread
 static _Atomic uint32_t g_rt_decl_us[3];   // currently declared RT computation (us): 0=main, 1=replay, 2=encode
+static _Atomic uint32_t g_rt_want_us[3];   // latest unclamped RT computation demand (us): 0=main, 1=replay, 2=encode
 static int nvn_host_pcores(void) {
     static _Atomic int cached = 0;
     int c = atomic_load_explicit(&cached, memory_order_relaxed);
@@ -4167,15 +4168,26 @@ static int nvn_rt_budget_pct(int pcores) {
             v, pcores, e && *e ? "DM_RT_BUDGET_PCT" : "2-P-core default");
     return atomic_load_explicit(&cached, memory_order_relaxed);
 }
-static double nvn_rt_clamp_slot(int slot, uint64_t period_ns, double want_ms) {
+static void nvn_rt_load_active(int slot, double active[3]) {
+    for (int i = 0; i < 3; i++)
+        active[i] = (double)atomic_load_explicit(&g_rt_decl_us[i], memory_order_relaxed) / 1000.0;
+    // When main or replay computes its budget clamp, reserve dm-encode's unclamped demand (bounded to enc_cap inside
+    // nvn_rt_budget_clamp_ms) whenever dm-encode is active, so a low prior clamp on dm-encode cannot starve it permanently.
+    if (slot != NVN_RT_SLOT_ENCODE && active[NVN_RT_SLOT_ENCODE] > 0.0) {
+        double w = (double)atomic_load_explicit(&g_rt_want_us[NVN_RT_SLOT_ENCODE], memory_order_relaxed) / 1000.0;
+        if (w > active[NVN_RT_SLOT_ENCODE]) active[NVN_RT_SLOT_ENCODE] = w;
+    }
+}
+static double nvn_rt_clamp_slot_ex(int slot, uint64_t period_ns, double want_ms, int record_want) {
+    if (record_want && slot >= 0 && slot <= 2 && want_ms > 0.0)
+        atomic_store_explicit(&g_rt_want_us[slot], (uint32_t)(want_ms * 1000.0), memory_order_relaxed);
     int pcores = nvn_host_pcores();
     int pct = nvn_rt_budget_pct(pcores);
     if (pct <= 0 || !period_ns) return want_ms;
     double active[3];
-    for (int i = 0; i < 3; i++)
-        active[i] = (double)atomic_load_explicit(&g_rt_decl_us[i], memory_order_relaxed) / 1000.0;
+    nvn_rt_load_active(slot, active);
     double clamped = nvn_rt_budget_clamp_ms(slot, (double)period_ns / 1e6, want_ms, active, pcores, pct);
-    if (clamped < want_ms - 0.05) {
+    if (record_want && clamped < want_ms - 0.05) {
         static _Atomic int logged;
         if (!atomic_exchange_explicit(&logged, 1, memory_order_relaxed))
             LOG("[nvn] RT aggregate budget clamp: slot %d %.2f -> %.2f ms (active main=%.2f replay=%.2f encode=%.2f ms, budget %.2f ms @ %d%%)",
@@ -4183,6 +4195,15 @@ static double nvn_rt_clamp_slot(int slot, uint64_t period_ns, double want_ms) {
                 ((double)period_ns / 1e6) * (double)pct / 100.0, pct);
     }
     return clamped;
+}
+static double nvn_rt_clamp_slot(int slot, uint64_t period_ns, double want_ms) {
+    return nvn_rt_clamp_slot_ex(slot, period_ns, want_ms, 1);
+}
+static int nvn_rt_enc_needs_room(uint64_t period_ns) {
+    if (!period_ns || nvn_rt_budget_pct(nvn_host_pcores()) <= 0) return 0;
+    double decl = (double)atomic_load_explicit(&g_rt_decl_us[NVN_RT_SLOT_ENCODE], memory_order_relaxed) / 1000.0;
+    double want = (double)atomic_load_explicit(&g_rt_want_us[NVN_RT_SLOT_ENCODE], memory_order_relaxed) / 1000.0;
+    return nvn_rt_enc_starved((double)period_ns / 1e6, decl, want);
 }
 static int nvn_enc_frame_wg_on(void) {
     static _Atomic int v = -1;
@@ -4280,6 +4301,10 @@ static void rt_comp_tick(uint64_t period_ns) {
     } else {
         over_streak = 0;
     }
+    if (pthread_equal(g_rt_th, self) && nvn_rt_enc_needs_room(period_ns)) {
+        double lim = nvn_rt_clamp_slot_ex(NVN_RT_SLOT_MAIN, period_ns, g_rt_comp_ms, 0);
+        if (lim < g_rt_comp_ms - 0.15) set_time_constraint_comp(period_ns, (uint64_t)(g_rt_comp_ms * 1e6));
+    }
     win[n++] = frame_ms;
     // Decay down faster (30 frames) when currently declared high (> 0.5 x period) so a transient heavy burst releases RT reservation promptly.
     int target_n = g_rt_comp_ms > period_ms * 0.5 ? 30 : 120;
@@ -4289,7 +4314,10 @@ static void rt_comp_tick(uint64_t period_ns) {
     // Use p90 x 1.25 and 2nd-highest (p99 on 120 frames, rejecting a single outlier while still covering recurring 2/120 spikes like Dark Souls Remastered's 4.4 ms).
     double p90 = v[(cnt - 1) * 9 / 10], peak = cnt >= 4 ? v[cnt - 2] : v[cnt - 1];
     double comp = fmax(p90 * 1.25, peak * 1.1), cap = period_ms * 0.9; if (comp > cap) comp = cap; if (comp < 1) comp = 1;
-    if (comp > g_rt_comp_ms * 1.15 || comp < g_rt_comp_ms * 0.85) set_time_constraint_comp(period_ns, (uint64_t)(comp * 1e6));
+    atomic_store_explicit(&g_rt_want_us[NVN_RT_SLOT_MAIN], (uint32_t)(comp * 1000.0), memory_order_relaxed);
+    double eff = nvn_rt_clamp_slot_ex(NVN_RT_SLOT_MAIN, period_ns, comp, 0);
+    if (comp > g_rt_comp_ms * 1.15 || comp < g_rt_comp_ms * 0.85 || (eff < comp - 0.05 && eff < g_rt_comp_ms - 0.15))
+        set_time_constraint_comp(period_ns, (uint64_t)(comp * 1e6));
 }
 // ---------- The replay threads' time-constraint policy (nvn_rt.h; the profile's replay_rt, DM_REPLAY_RT) ----------
 // In Ocarina of Time's slow windows on an iPhone 18 Pro Max (X1.0) the 'NVN queue replay' thread ran the same ~60 M instructions a frame at 1.6-2.0 GHz (12-13 ms of CPU) that took 5-6 ms
@@ -4365,11 +4393,19 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     } else {
         w->over_streak = 0;
     }
+    int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
+    if (slot != NVN_RT_SLOT_ENCODE && nvn_rt_enc_needs_room(period)) {
+        double lim = nvn_rt_clamp_slot_ex(slot, period, w->comp_ms, 0);
+        if (lim < w->comp_ms - 0.15) rtw_declare(w, period, w->comp_ms);
+    }
     w->win[w->n++] = per;
     int target_n = w->comp_ms > pms * 0.6 ? 30 : NVN_RTW_WIN;
     if (w->n < target_n) return;
     double comp = nvn_rtw_size_ms(w->win, w->n, pms); w->n = 0;
-    if (comp > w->comp_ms * 1.15 || comp < w->comp_ms * 0.85) rtw_declare(w, period, comp);
+    atomic_store_explicit(&g_rt_want_us[slot], (uint32_t)(comp * 1000.0), memory_order_relaxed);
+    double eff = nvn_rt_clamp_slot_ex(slot, period, comp, 0);
+    if (comp > w->comp_ms * 1.15 || comp < w->comp_ms * 0.85 || (eff < comp - 0.05 && eff < w->comp_ms - 0.15))
+        rtw_declare(w, period, comp);
 }
 // For the thread policy line (rt_policy_line, DM_FIELD_LOG on): each replay thread's declaration, read on that thread's own port: in effect (policy 2), demoted (still set, run as a
 // standard thread), not in effect, or ended
