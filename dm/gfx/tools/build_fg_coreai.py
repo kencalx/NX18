@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-"""Train, export, and embed the Wave 34 Core AI quarter-res optical flow refiner (FgCoreAINet).
+"""Train, explore compression, export, and embed the Core AI + MPP optical flow refiner (FgCoreAINet).
 
 Pipeline:
   1. Train FgCoreAINet (FP16 I/O, 6 -> 16 -> 16 (d=2) -> 3 residual flow + confidence CNN)
      deterministically on CUDA (RTX 5080) or CPU:
-       python -B dm/gfx/tools/build_fg_coreai.py --train-pt weights.pt --steps 1800
-  2. Convert on macOS 27.3 with Core AI (coreai-torch + optional coreai-opt W8):
+       python -B dm/gfx/tools/build_fg_coreai.py --train-pt weights.pt --steps 2000
+  2. Explore weight compression frontier on macOS 27.3 with coreai-opt:
        uv run --no-project --python /opt/homebrew/bin/python3.13 \\
          --with torch --with coreai-torch --with coreai-opt \\
-         dm/gfx/tools/build_fg_coreai.py --export-aimodel model.aimodel --weights weights.pt --quantize w8
-  3. Compile .aimodel -> .mtlpackage with Apple's Metal package builder:
+         python -B dm/gfx/tools/build_fg_coreai.py --explore --weights weights.pt
+  3. Convert on macOS 27.3 with Core AI (coreai-torch + coreai-opt):
+       uv run --no-project --python /opt/homebrew/bin/python3.13 \\
+         --with torch --with coreai-torch --with coreai-opt \\
+         python -B dm/gfx/tools/build_fg_coreai.py --export-aimodel model.aimodel --weights weights.pt --quantize w6_pal
+  4. Compile .aimodel -> .mtlpackage with Apple's Metal package builder:
        xcrun metal-package-builder -ml -a model.aimodel -o model.mtlpackage --mtargetos ios27.2
-  4. Embed the .mtlpackage directory bundle into dm/gfx/nvn/nvn_fg_coreai_pkg.h:
-       python -B dm/gfx/tools/build_fg_coreai.py --emit-header model.mtlpackage dm/gfx/nvn/nvn_fg_coreai_pkg.h
+  5. Embed both the .mtlpackage directory bundle and FP16 HWIO weights into dm/gfx/nvn/nvn_fg_coreai_pkg.h:
+       python -B dm/gfx/tools/build_fg_coreai.py --emit-header model.mtlpackage dm/gfx/nvn/nvn_fg_coreai_pkg.h \\
+         --weights weights.pt --compression-tag w6_pal
 """
 
 import argparse
+from dataclasses import dataclass
+import gc
 import hashlib
 import json
 import math
-import os
+import re
 from pathlib import Path
+from typing import Optional
 
 
 def make_model_class():
@@ -83,7 +91,7 @@ def _synth_batch(batch_size, h, w, device, gen):
     # Global sub-pixel pan in L1 space ([-8, 8] px)
     pan_x = (torch.rand((batch_size, 1, 1), device=device, generator=gen) * 16.0 - 8.0)
     pan_y = (torch.rand((batch_size, 1, 1), device=device, generator=gen) * 10.0 - 5.0)
-    # 15% of batch is tiny sub-pixel motion ([-1.5, 1.5])
+    # 25% of batch is tiny sub-pixel motion ([-1.5, 1.5])
     small_mask = (torch.rand((batch_size, 1, 1), device=device, generator=gen) < 0.25)
     pan_x = torch.where(small_mask, pan_x * 0.18, pan_x)
     pan_y = torch.where(small_mask, pan_y * 0.18, pan_y)
@@ -154,8 +162,6 @@ def _synth_batch(batch_size, h, w, device, gen):
     gt_vy = torch.where(hud_mask, torch.zeros_like(gt_vy), gt_vy)
 
     # Realistic block-matcher L1 output m1:
-    #   - quantized to integer or coarse sub-pixel with residual error in [-1.25, 1.25]
-    #   - inside flat cel-shaded interiors, block matcher often drops toward 0 or drifts slightly
     q_err_x = (torch.rand((batch_size, h, w), device=device, generator=gen) * 1.4 - 0.7)
     q_err_y = (torch.rand((batch_size, h, w), device=device, generator=gen) * 1.4 - 0.7)
     m1_x = torch.round(gt_vx) + q_err_x * 0.5
@@ -164,7 +170,7 @@ def _synth_batch(batch_size, h, w, device, gen):
     cel_drop = cel_interior & (torch.rand((batch_size, h, w), device=device, generator=gen) < 0.75)
     m1_x = torch.where(cel_drop, gt_vx - torch.clamp(gt_vx, -1.2, 1.2) * 0.65, m1_x)
     m1_y = torch.where(cel_drop, gt_vy - torch.clamp(gt_vy, -1.2, 1.2) * 0.65, m1_y)
-    # Clamp error between m1 and gt to realistic refinement window ([-1.4, 1.4])
+    # Clamp error between m1 and gt to realistic refinement window ([-1.35, 1.35])
     m1_x = gt_vx + torch.clamp(m1_x - gt_vx, -1.35, 1.35)
     m1_y = gt_vy + torch.clamp(m1_y - gt_vy, -1.35, 1.35)
     # On static HUD, occasionally leak slight background flow into m1 so model learns low conf / zeroing
@@ -172,13 +178,7 @@ def _synth_batch(batch_size, h, w, device, gen):
     m1_x = torch.where(hud_leak, torch.clamp(pan_x.expand_as(m1_x), -1.2, 1.2), m1_x)
     m1_y = torch.where(hud_leak, torch.clamp(pan_y.expand_as(m1_y), -1.2, 1.2), m1_y)
 
-    # Build 6-channel input matching fg_ml_pack_l1 exactly:
-    #   ch0: cur
-    #   ch1: warped_prev(p + m1) - cur
-    #   ch2: gx = 0.5 * (cur(x+1) - cur(x-1))
-    #   ch3: gy = 0.5 * (cur(y+1) - cur(y-1))
-    #   ch4: m1_x / 16.0
-    #   ch5: m1_y / 16.0
+    # Build 6-channel input matching fg_ml_pack_l1 exactly
     cur_4 = cur.unsqueeze(1)
     prev_4 = prev.unsqueeze(1)
     warped = _sample_bilinear(prev_4, (xx + m1_x).clamp(0.0, float(w - 1)), (yy + m1_y).clamp(0.0, float(h - 1)))[:, 0]
@@ -216,12 +216,10 @@ def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_js
         conf = torch.sigmoid(torch.clamp(out[:, 2:3], -8.0, 8.0))
         pred_mv = m1_in + dv * conf
 
-        # Higher weight on cel interiors and static HUD so outline propagation + HUD pinning are sharp
         w_map = torch.ones_like(conf)
         w_map = w_map + 1.5 * cel_int.unsqueeze(1).float() + 2.0 * hud_mask.unsqueeze(1).float()
         loss_mv = (w_map * F.smooth_l1_loss(pred_mv, gt_mv, beta=0.15, reduction="none")).mean()
         loss_mse = (w_map * (pred_mv - gt_mv).pow(2)).mean()
-        # Mild confidence regularization toward high confidence when error is small, low when HUD leaks
         loss = loss_mv + 0.5 * loss_mse
 
         opt.zero_grad(set_to_none=True)
@@ -294,6 +292,316 @@ def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_js
         raise SystemExit(f"Validation MSE reduction {mse_drop_pct:.2f}% < 40.0% target")
 
 
+@dataclass(frozen=True)
+class _LayerSpec:
+    name: str
+    weight_shape: tuple
+    n_bits: int
+    granularity: str = "per_channel"
+    axis: int = 0
+    block_size: Optional[int] = None
+    group_size: Optional[int] = None
+    has_zero_point: bool = False
+    has_lut: bool = False
+    has_per_channel_scales: bool = False
+
+
+def _bits_from_dtype(dtype) -> int:
+    m = re.search(r"(\d+)", str(dtype))
+    if not m:
+        raise ValueError(f"Cannot extract bitwidth from dtype {dtype!r}")
+    return int(m.group(1))
+
+
+def _granularity_fields(granularity) -> dict:
+    name = type(granularity).__name__
+    axis = getattr(granularity, "axis", 0) or 0
+    if name == "PerTensorGranularity":
+        return {"granularity": "per_tensor"}
+    if name == "PerChannelGranularity":
+        return {"granularity": "per_channel", "axis": axis}
+    if name == "PerBlockGranularity":
+        return {"granularity": "per_block", "axis": axis, "block_size": granularity.block_size}
+    if name == "PerGroupedChannelGranularity":
+        return {"granularity": "per_grouped_channel", "axis": axis, "group_size": granularity.group_size}
+    raise ValueError(f"Unknown granularity {name!r}")
+
+
+def _scale_groups(weight_shape: tuple, spec: _LayerSpec) -> int:
+    if spec.granularity == "per_tensor":
+        return 1
+    if spec.granularity == "per_channel":
+        return weight_shape[spec.axis]
+    if spec.granularity == "per_block":
+        ndim = len(weight_shape)
+        axis = spec.axis % ndim
+        groups_along = math.ceil(weight_shape[axis] / spec.block_size)
+        other = math.prod(d for i, d in enumerate(weight_shape[:2]) if i != axis)
+        return groups_along * other
+    if spec.granularity == "per_grouped_channel":
+        return math.ceil(weight_shape[spec.axis] / spec.group_size)
+    raise ValueError(f"Unknown granularity {spec.granularity!r}")
+
+
+def _extract_layer_specs(prepared, compressor=None) -> list[_LayerSpec]:
+    import torch
+    import torch.nn.utils.parametrize as P
+
+    if compressor is not None and hasattr(compressor, "_get_fake_quantize_modules"):
+        fq_dict = compressor._get_fake_quantize_modules()
+        weight_fq = {}
+        for module_name, fqs in fq_dict.items():
+            for fq in fqs:
+                target = getattr(fq, "quantization_target", None)
+                if target is None or str(getattr(target, "value", target)) != "weight":
+                    continue
+                if hasattr(fq, "is_disabled") and fq.is_disabled():
+                    continue
+                weight_fq[module_name] = fq
+        shapes = {}
+        for name, mod in prepared.named_modules():
+            w = getattr(mod, "weight", None)
+            if isinstance(w, torch.Tensor):
+                shapes[name] = tuple(w.shape)
+        missing = [n for n in weight_fq if n not in shapes]
+        if missing:
+            plookup = dict(prepared.named_parameters())
+            for name in missing:
+                for suf in (".weight", ""):
+                    key = f"{name}{suf}"
+                    if key in plookup:
+                        shapes[name] = tuple(plookup[key].shape)
+                        break
+        specs = []
+        for name, shape in shapes.items():
+            if name in weight_fq:
+                fq = weight_fq[name]
+                n_bits = getattr(fq, "n_bits", None) or _bits_from_dtype(fq.dtype)
+                specs.append(
+                    _LayerSpec(
+                        name=name,
+                        weight_shape=shape,
+                        n_bits=n_bits,
+                        has_zero_point=str(getattr(fq, "qscheme", "")).lower().endswith("asymmetric"),
+                        **_granularity_fields(fq.granularity),
+                    )
+                )
+            else:
+                specs.append(_LayerSpec(name=name, weight_shape=shape, n_bits=16))
+        return specs
+
+    specs = []
+    for name, mod in prepared.named_modules():
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, torch.Tensor):
+            continue
+        if not P.is_parametrized(mod, "weight"):
+            specs.append(_LayerSpec(name=name, weight_shape=tuple(w.shape), n_bits=16))
+            continue
+        param = next(iter(mod.parametrizations.weight))
+        if hasattr(param, "qparams_calculator"):
+            calc = param.qparams_calculator
+            specs.append(
+                _LayerSpec(
+                    name=name,
+                    weight_shape=tuple(w.shape),
+                    n_bits=_bits_from_dtype(calc.dtype),
+                    has_zero_point=str(getattr(calc, "qscheme", "")).lower().endswith("asymmetric"),
+                    **_granularity_fields(calc.granularity),
+                )
+            )
+        elif hasattr(param, "n_bits"):
+            specs.append(
+                _LayerSpec(
+                    name=name,
+                    weight_shape=tuple(w.shape),
+                    n_bits=param.n_bits,
+                    has_lut=True,
+                    has_per_channel_scales=bool(getattr(param, "enable_per_channel_scale", False)),
+                    **_granularity_fields(param.granularity),
+                )
+            )
+        else:
+            specs.append(_LayerSpec(name=name, weight_shape=tuple(w.shape), n_bits=16))
+    return specs
+
+
+def _compression_stats(specs: list[_LayerSpec], extra_fp16_params: int, total_params: int) -> tuple[float, float]:
+    total_bits = 0
+    total_weighted = 0
+    total_weight_numel = 0
+    for spec in specs:
+        numel = math.prod(spec.weight_shape)
+        total_bits += numel * spec.n_bits
+        total_weighted += numel * spec.n_bits
+        total_weight_numel += numel
+        if spec.n_bits == 16:
+            continue
+        n_groups = _scale_groups(spec.weight_shape, spec)
+        total_bits += n_groups * 16
+        if spec.has_zero_point:
+            total_bits += n_groups * spec.n_bits
+        if spec.has_lut:
+            total_bits += n_groups * (2**spec.n_bits) * 16
+        if spec.has_per_channel_scales:
+            total_bits += spec.weight_shape[spec.axis] * 16
+    total_bits += extra_fp16_params * 16
+    avg_bw = (total_weighted / total_weight_numel) if total_weight_numel else 16.0
+    fp16_bits = total_params * 16
+    ratio = (fp16_bits / total_bits) if total_bits > 0 else 1.0
+    return avg_bw, ratio
+
+
+def _psnr_db(data, ref) -> float:
+    import torch
+
+    d = data.float().flatten()
+    r = ref.float().flatten()
+    noise_var = torch.sum((d - r) ** 2) / d.numel()
+    max_sig = torch.amax(r**2)
+    return float(10.0 * torch.log10((max_sig + 1e-10) / (noise_var + 1e-7)))
+
+
+def _apply_compression(model, example_input, quantize: str, finalize: bool):
+    """Apply a coreai-opt weight compression mode to FgCoreAINet.
+
+    Supported modes:
+      - none:    uncompressed FP16 baseline
+      - w8:      QuantizerConfig.presets.w8() (INT8 symmetric per-channel)
+      - w6_pal:  KMeansPalettizerConfig.presets.w6() with Pattern 7 divisibility check
+                 (c1 per-channel / group_size=1 when in_channels=6 is indivisible by 16)
+                 and Pattern 3 boundary output head skip (c3 -> None)
+      - w4_pal:  KMeansPalettizerConfig.presets.w4() with Pattern 7 c1 override + c3 skip
+      - w4_clip: Pattern 4b INT4 symmetric_with_clipping per-channel with c3 skip
+    """
+    import torch
+
+    if quantize == "none":
+        return model, None
+
+    if quantize == "w8":
+        import coreai_opt.quantization as cq
+
+        qcfg = cq.QuantizerConfig.presets.w8()
+        compressor = cq.Quantizer(model, qcfg)
+        prepared = compressor.prepare((example_input,))
+        return (compressor.finalize() if finalize else prepared), compressor
+
+    if quantize == "w4_clip":
+        import coreai_opt.quantization as cq
+        from coreai_opt.quantization.spec.granularity import PerChannelGranularity
+        from coreai_opt.quantization.spec.qscheme import QuantizationScheme
+
+        w4_spec = cq.QuantizationSpec(
+            dtype=torch.int4,
+            qscheme=QuantizationScheme.SYMMETRIC_WITH_CLIPPING,
+            granularity=PerChannelGranularity(),
+        )
+        mcfg = cq.ModuleQuantizerConfig(op_state_spec={"weight": w4_spec})
+        qcfg = cq.QuantizerConfig(global_config=mcfg)
+        # Pattern 3: leave boundary output head c3 (3x16x1x1) uncompressed in FP16
+        qcfg.set_module_name("c3", None)
+        compressor = cq.Quantizer(model, qcfg)
+        prepared = compressor.prepare((example_input,))
+        return (compressor.finalize() if finalize else prepared), compressor
+
+    if quantize in ("w6_pal", "w4_pal"):
+        import coreai_opt.palettization as cp
+        from coreai_opt.palettization.spec.granularity import PerGroupedChannelGranularity
+
+        n_bits = 6 if quantize == "w6_pal" else 4
+        pcfg = cp.KMeansPalettizerConfig.presets.w6() if n_bits == 6 else cp.KMeansPalettizerConfig.presets.w4()
+        # Pattern 7: pre-check divisibility on c1 (in_channels=6 is indivisible by group_size=16).
+        # Use per-channel (group_size=1) when c1's per-channel element count supports 2^n_bits centroids,
+        # otherwise use the largest group_size dividing out_channels=16 with enough weights per group.
+        c1_mod = getattr(model, "c1", None)
+        if c1_mod is not None and hasattr(c1_mod, "weight"):
+            out_ch, in_ch = int(c1_mod.weight.shape[0]), int(c1_mod.weight.shape[1])
+            per_ch_elems = int(c1_mod.weight.numel() // max(1, out_ch))
+            if (in_ch % 16 != 0) or (out_ch % 16 != 0):
+                gs = 1
+                while gs < out_ch and (per_ch_elems * gs) < (2**n_bits):
+                    gs *= 2
+                c1_spec = cp.PalettizationSpec(
+                    n_bits=n_bits,
+                    granularity=PerGroupedChannelGranularity(axis=0, group_size=gs),
+                )
+                pcfg.set_module_name("c1", cp.ModuleKMeansPalettizerConfig(op_state_spec={"weight": c1_spec}))
+        # Pattern 3: skip boundary output head c3 (3x16x1x1)
+        pcfg.set_module_name("c3", None)
+        compressor = cp.KMeansPalettizer(model, pcfg)
+        prepared = compressor.prepare((example_input,))
+        return (compressor.finalize() if finalize else prepared), compressor
+
+    raise ValueError(f"Unsupported quantize mode: {quantize}")
+
+
+def explore_compression(weights_pt: Path, seed: int) -> None:
+    """Evaluate {w8, w6_pal, w4_pal, w4_clip} against FP16 baseline on deterministic _synth_batch data."""
+    import torch
+
+    FgCoreAINet = make_model_class()
+    sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
+
+    def load_fresh():
+        m = FgCoreAINet().eval()
+        m.load_state_dict({k: v.float() for k, v in sd.items()})
+        return m.eval().half()
+
+    val_gen = torch.Generator(device="cpu")
+    val_gen.manual_seed(seed + 99991)
+    x_in, m1_in, gt_mv, _, _ = _synth_batch(8, 64, 96, torch.device("cpu"), val_gen)
+    x_fp16 = x_in.half()
+    ex = x_fp16[:1]
+
+    def eval_epe(out_t):
+        out_f = out_t.float()
+        dv = torch.clamp(out_f[:, 0:2], -1.5, 1.5)
+        conf = torch.sigmoid(torch.clamp(out_f[:, 2:3], -8.0, 8.0))
+        pred_mv = m1_in + dv * conf
+        diff = pred_mv - gt_mv
+        return float(torch.sqrt(diff[:, 0].pow(2) + diff[:, 1].pow(2) + 1e-12).mean().item())
+
+    base_model = load_fresh()
+    total_params = sum(p.numel() for p in base_model.parameters())
+    weight_params = sum(
+        m.weight.numel() for m in base_model.modules() if isinstance(getattr(m, "weight", None), torch.Tensor)
+    )
+    extra_fp16 = total_params - weight_params
+    with torch.no_grad():
+        base_out = base_model(x_fp16).detach().clone()
+    base_epe = eval_epe(base_out)
+    del base_model
+    gc.collect()
+
+    print(f"FP16 baseline: params={total_params} ({total_params * 2} B), val EPE={base_epe:.5f} L1 px")
+    print(f"{'Config':<10} | {'PSNR (dB)':>10} | {'Avg Bitwidth':>12} | {'Compression Ratio':>17} | {'EPE Delta':>10}")
+    print("-" * 71)
+    print(f"{'fp16':<10} | {'inf':>10} | {'16.00':>12} | {'1.00x':>17} | {'+0.00000':>10}")
+
+    modes = ["w8", "w6_pal", "w4_pal", "w4_clip"]
+    for mode in modes:
+        model = prepared = compressor = None
+        try:
+            model = load_fresh()
+            prepared, compressor = _apply_compression(model, ex, mode, finalize=False)
+            prepared.eval()
+            with torch.no_grad():
+                out = prepared(x_fp16)
+            specs = _extract_layer_specs(prepared, compressor=compressor)
+            avg_bw, ratio = _compression_stats(specs, extra_fp16, total_params)
+            psnr_val = _psnr_db(out, base_out)
+            epe_delta = eval_epe(out) - base_epe
+            print(
+                f"{mode:<10} | {psnr_val:>10.2f} | {avg_bw:>12.2f} | {ratio:>16.2f}x | {epe_delta:>+10.5f}"
+            )
+        except Exception as exc:
+            print(f"{mode:<10} | {'ERROR':>10} | {'-':>12} | {'-':>17} | {type(exc).__name__}: {exc}")
+        finally:
+            model = prepared = compressor = None
+            gc.collect()
+
+
 def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str) -> None:
     import torch
     import coreai_torch
@@ -308,15 +616,8 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str) -> None:
     model = model.eval().half()
 
     ex = torch.zeros((1, 6, 32, 32), dtype=torch.float16)
-    final_model = model
-    quant_mode = "fp16"
-    if quantize == "w8":
-        import coreai_opt.quantization as cq
-
-        q = cq.Quantizer(model, cq.QuantizerConfig.presets.w8())
-        q.prepare((ex,))
-        final_model = q.finalize()
-        quant_mode = "w8"
+    final_model, _ = _apply_compression(model, ex, quantize, finalize=True)
+    quant_mode = "fp16" if quantize == "none" else quantize
 
     h_dim = torch.export.Dim("H", min=8, max=1024)
     w_dim = torch.export.Dim("W", min=8, max=1024)
@@ -336,13 +637,62 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str) -> None:
     print(f"Exported {out_aimodel} (quant={quant_mode})")
 
 
-def emit_header(pkg_dir: Path, out_h: Path, quant_note: str) -> None:
+def _pack_mpp_weights_fp16(weights_pt: Path) -> list[int]:
+    """Pack trained FgCoreAINet weights into the exact 3251-half FP16 HWIO layout for MPPTensorOpsConvolution2d.
+
+    Layout (uint16_t raw IEEE-754 binary16):
+      [0..863]:     c1.weight [16, 6, 3, 3] transposed to [KH=3, KW=3, I=6, O=16]
+                    element (co, ci, kw, kh) at co + 16 * (ci + 6 * (kw + 3 * kh))
+      [864..879]:   c1.bias   [16]
+      [880..3183]:  c2.weight [16, 16, 3, 3] transposed to [KH=3, KW=3, I=16, O=16]
+                    element (co, ci, kw, kh) at co + 16 * (ci + 16 * (kw + 3 * kh))
+      [3184..3199]: c2.bias   [16]
+      [3200..3247]: c3.weight [3, 16, 1, 1] laid out as co * 16 + ci
+      [3248..3250]: c3.bias   [3]
+    """
+    import torch
+
+    sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
+    c1w = sd["c1.weight"].detach().cpu().to(torch.float16).permute(2, 3, 1, 0).contiguous()
+    c1b = sd["c1.bias"].detach().cpu().to(torch.float16).contiguous()
+    c2w = sd["c2.weight"].detach().cpu().to(torch.float16).permute(2, 3, 1, 0).contiguous()
+    c2b = sd["c2.bias"].detach().cpu().to(torch.float16).contiguous()
+    c3w = sd["c3.weight"].detach().cpu().to(torch.float16).reshape(3, 16).contiguous()
+    c3b = sd["c3.bias"].detach().cpu().to(torch.float16).contiguous()
+
+    assert tuple(c1w.shape) == (3, 3, 6, 16), f"Unexpected c1.weight shape {tuple(c1w.shape)}"
+    assert tuple(c1b.shape) == (16,), f"Unexpected c1.bias shape {tuple(c1b.shape)}"
+    assert tuple(c2w.shape) == (3, 3, 16, 16), f"Unexpected c2.weight shape {tuple(c2w.shape)}"
+    assert tuple(c2b.shape) == (16,), f"Unexpected c2.bias shape {tuple(c2b.shape)}"
+    assert tuple(c3w.shape) == (3, 16), f"Unexpected c3.weight shape {tuple(c3w.shape)}"
+    assert tuple(c3b.shape) == (3,), f"Unexpected c3.bias shape {tuple(c3b.shape)}"
+
+    flat = torch.cat(
+        [
+            c1w.reshape(-1),
+            c1b.reshape(-1),
+            c2w.reshape(-1),
+            c2b.reshape(-1),
+            c3w.reshape(-1),
+            c3b.reshape(-1),
+        ],
+        dim=0,
+    ).contiguous()
+    assert flat.numel() == 3251, f"Expected 3251 halfs, got {flat.numel()}"
+    return [int(v) for v in flat.view(torch.uint16).tolist()]
+
+
+def emit_header(
+    pkg_dir: Path,
+    out_h: Path,
+    quant_note: str,
+    weights_pt: Path | None = None,
+    compression_tag: str | None = None,
+) -> None:
     if not pkg_dir.is_dir():
         raise SystemExit(f"--emit-header expects an .mtlpackage directory, got: {pkg_dir}")
 
-    files = sorted(
-        p for p in pkg_dir.rglob("*") if p.is_file()
-    )
+    files = sorted(p for p in pkg_dir.rglob("*") if p.is_file())
     if not files:
         raise SystemExit(f"No files found inside {pkg_dir}")
 
@@ -359,13 +709,16 @@ def emit_header(pkg_dir: Path, out_h: Path, quant_note: str) -> None:
         entries.append((idx, rel, data))
 
     pkg_hash = hasher.hexdigest()[:16]
+    comp_tag = compression_tag or "w8"
     lines = [
         "// Generated by dm/gfx/tools/build_fg_coreai.py from Core AI .mtlpackage: do not edit",
         f"// Model: FgCoreAINet (6->16 3x3 + SiLU -> 16->16 3x3 d=2 + SiLU -> 16->3 1x1, {quant_note})",
-        f"// Bundle: {len(entries)} files, {total_bytes} bytes, sha256[:16]={pkg_hash}",
+        f"// Bundle: {len(entries)} files, {total_bytes} bytes, sha256[:16]={pkg_hash}, compression={comp_tag}",
         "#pragma once",
+        "#include <stdint.h>",
         f'#define FG_COREAI_PKG_HASH "{pkg_hash}"',
         f"#define FG_COREAI_PKG_TOTAL_BYTES {total_bytes}u",
+        f'#define FG_COREAI_COMPRESSION "{comp_tag}"',
         "",
     ]
 
@@ -392,30 +745,58 @@ def emit_header(pkg_dir: Path, out_h: Path, quant_note: str) -> None:
     lines.append(f"#define FG_COREAI_PKG_FILE_COUNT {len(entries)}u")
     lines.append("")
 
+    if weights_pt is not None:
+        w_u16 = _pack_mpp_weights_fp16(weights_pt)
+        lines.append("// Exact trained FP16 HWIO weights + biases for inline MPPTensorOpsConvolution2d (fg_mpp_flow_l1)")
+        lines.append("// Layout: [0..863] c1.weight [3,3,6,16], [864..879] c1.bias [16],")
+        lines.append("//         [880..3183] c2.weight [3,3,16,16], [3184..3199] c2.bias [16],")
+        lines.append("//         [3200..3247] c3.weight [3,16], [3248..3250] c3.bias [3]")
+        lines.append(f"#define FG_MPP_WEIGHT_HALFS {len(w_u16)}u")
+        lines.append("static const uint16_t k_fg_mpp_weights_fp16[FG_MPP_WEIGHT_HALFS] = {")
+        for off in range(0, len(w_u16), 12):
+            chunk = w_u16[off : off + 12]
+            hex_row = ", ".join(f"0x{v:04x}" for v in chunk)
+            lines.append(f"    {hex_row},")
+        lines.append("};")
+        lines.append("")
+
     out_h.parent.mkdir(parents=True, exist_ok=True)
     out_h.write_bytes(("\n".join(lines)).encode("utf-8"))
-    print(f"Wrote {out_h}: {len(entries)} files, {total_bytes} payload bytes, hash={pkg_hash}")
+    extra = f", mpp_weights={len(w_u16)} halfs" if weights_pt is not None else ""
+    print(f"Wrote {out_h}: {len(entries)} files, {total_bytes} payload bytes, hash={pkg_hash}, compression={comp_tag}{extra}")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Wave 34 Core AI FrameGen optical flow refiner builder")
+    ap = argparse.ArgumentParser(description="Core AI + MPP FrameGen optical flow refiner builder")
     ap.add_argument("--train-pt", type=Path, help="Train FgCoreAINet and save FP16 state_dict (.pt)")
     ap.add_argument("--steps", type=int, default=1800, help="Training optimizer steps (default: 1800)")
     ap.add_argument("--batch-size", type=int, default=24, help="Training batch size (default: 24)")
     ap.add_argument("--seed", type=int, default=3401, help="Deterministic RNG seed (default: 3401)")
     ap.add_argument("--metrics-json", type=Path, help="Optional JSON path for training metrics")
 
+    ap.add_argument("--explore", action="store_true", help="Explore coreai-opt compression frontier vs FP16 baseline")
     ap.add_argument("--export-aimodel", type=Path, help="Export trained weights to Core AI .aimodel")
-    ap.add_argument("--weights", type=Path, help="Trained weights .pt path for --export-aimodel")
-    ap.add_argument("--quantize", choices=["w8", "none"], default="w8", help="coreai-opt quantization preset")
+    ap.add_argument("--weights", type=Path, help="Trained weights .pt path for --explore / --export-aimodel / --emit-header")
+    ap.add_argument(
+        "--quantize",
+        choices=["none", "w8", "w6_pal", "w4_pal", "w4_clip"],
+        default="w8",
+        help="coreai-opt compression preset",
+    )
 
-    ap.add_argument("--emit-header", nargs=2, metavar=("PKG_DIR", "OUT_H"), help="Embed .mtlpackage into C header")
-    ap.add_argument("--quant-note", default="FP16 I/O", help="Header comment note for quantization mode")
+    ap.add_argument("--emit-header", nargs=2, metavar=("PKG_DIR", "OUT_H"), help="Embed .mtlpackage (+ optional FP16 weights) into C header")
+    ap.add_argument("--quant-note", default="FP16 I/O", help="Header comment note for compression mode")
+    ap.add_argument("--compression-tag", default=None, help="Short compression identifier emitted as FG_COREAI_COMPRESSION")
 
     args = ap.parse_args()
     ran = False
     if args.train_pt:
         train_model(args.train_pt, args.steps, args.batch_size, args.seed, args.metrics_json)
+        ran = True
+    if args.explore:
+        if not args.weights:
+            raise SystemExit("--explore requires --weights <weights.pt>")
+        explore_compression(args.weights, args.seed)
         ran = True
     if args.export_aimodel:
         if not args.weights:
@@ -423,7 +804,13 @@ def main() -> None:
         export_aimodel(args.weights, args.export_aimodel, args.quantize)
         ran = True
     if args.emit_header:
-        emit_header(Path(args.emit_header[0]), Path(args.emit_header[1]), args.quant_note)
+        emit_header(
+            Path(args.emit_header[0]),
+            Path(args.emit_header[1]),
+            args.quant_note,
+            weights_pt=args.weights,
+            compression_tag=args.compression_tag,
+        )
         ran = True
     if not ran:
         ap.print_help()

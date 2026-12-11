@@ -266,17 +266,17 @@ class Plan(unittest.TestCase):
         real = po.real_libraries(self.d, [('v_bp', 'main0_z', 'v_bp', 'main0')], work)
         self.assertEqual(real, work / 'libraries')
         self.assertEqual(po.constants(real / 'v_bp@main0_z.metallib'), {'main0_z': ('dm_border_off',)})
-        self.assertEqual((real / 'v_bp.metallib').read_bytes(), (self.d / 'v_bp.metallib').read_bytes())
-        self.assertTrue((real / 'v_bp.metallib').is_symlink(), 'a library of a folder is linked, not copied')
-        j = po.script(real, [('v_bp', 'main0_z', 'v_bp', 'main0')])
-        self.assertEqual({l['label']: l['path'] for l in j['libraries']}, {'v_bp@main0_z': str((real / 'v_bp@main0_z.metallib').resolve()), 'v_bp': str((self.d / 'v_bp.metallib').resolve())})
+        self.assertEqual(po.constants(real / 'v_bp.metallib'), {'main0': ('dm_border_off',)})
+        self.assertFalse((real / 'v_bp.metallib').is_symlink(), 'a pruned multi-entry library is written out, not linked')
+        j = po.rebind_libraries(po.script(self.d, [('v_bp', 'main0_z', 'v_bp', 'main0')]), real)
+        self.assertEqual({l['label']: l['path'] for l in j['libraries']}, {'v_bp@main0_z': str((real / 'v_bp@main0_z.metallib').resolve()), 'v_bp': str((real / 'v_bp.metallib').resolve())})
         po.clear_real_libraries(work)
-        self.assertEqual(po.real_libraries(self.d, [('v_bp', 'main0', 'v_bp', 'main0')], work), self.d, 'nothing to cut: the folder as it is')
-        whole = (self.d / 'v_bp.metallib').read_bytes()
+        (self.d / 'one_b.metallib').write_bytes(po.dmsh_side.cut((self.d / 'v_bp.metallib').read_bytes(), {'main0'})[1])
+        self.assertEqual(po.real_libraries(self.d, [('one_b', 'main0', 'one_b', 'main0')], work), self.d, 'nothing to cut or prune: the folder as it is')
         for f in self.d.glob('v.*'): f.unlink()
-        self.assertTrue(po.shader_lib.pack(str(self.d), say=lambda m: None))   # one-file libraries (shader_lib.py): copied, and the cut made from the copy
+        self.assertTrue(po.shader_lib.pack(str(self.d), say=lambda m: None))   # one-file libraries (shader_lib.py): pruned and cut directly from the image
         real = po.real_libraries(po.shader_lib.view(str(self.d)), [('v_bp', 'main0_z', 'v_bp', 'main0')], work)
-        self.assertEqual(((real / 'v_bp.metallib').read_bytes(), (real / 'v_bp.metallib').is_symlink()), (whole, False))
+        self.assertEqual((po.constants(real / 'v_bp.metallib'), (real / 'v_bp.metallib').is_symlink()), ({'main0': ('dm_border_off',)}, False))
         self.assertEqual(po.constants(real / 'v_bp@main0_z.metallib'), {'main0_z': ('dm_border_off',)})
         po.clear_real_libraries(work)
 
@@ -1605,6 +1605,205 @@ class LibraryDigestMemo(unittest.TestCase):   # library_digest reads each librar
         again, reads = self.digest([('v_b', 'main0', 'p_b', 'main0')])
         self.assertEqual(reads, 1); self.assertNotEqual(again, first)
         po._LIB_DIGESTS.clear(); self.assertEqual(self.digest([('v_b', 'main0', 'p_b', 'main0')]), (again, 2))   # the memo gives what a fresh read gives
+
+
+def cuttable_metallib(funcs):
+    """A whole .metallib accepted by both pso_offline.functions/constants and dmsh_side.cut (header size, OFFT/MDSZ, public/private metadata, per-function bitcode)."""
+    entries, pm, qm, code = [], b'', b'', b''
+    for name, const in funcs:
+        names = const if isinstance(const, tuple) else ('spvLinearTextureAlignmentOverride',) if const else ()
+        cnst = struct.pack('<H', len(names)) + b''.join(n.encode() + b'\0\x35' + struct.pack('<H', 216 if n == 'dm_border_off' else 0xffff) + b'\0' for n in names)
+        pbody = (tag(b'CNST', cnst) if names else b'') + b'ENDT'
+        qbody = b'ENDT'
+        bc = b'BC\xc0\xde' + f'<{name}>'.encode() + b'\0' * 32
+        body = (tag(b'NAME', name.encode() + b'\0') + tag(b'TYPE', b'\0')
+                + tag(b'OFFT', struct.pack('<QQQ', len(pm), len(qm), len(code)))
+                + tag(b'MDSZ', struct.pack('<Q', len(bc))) + b'ENDT')
+        entries.append(struct.pack('<I', 4 + len(body)) + body)
+        pm += struct.pack('<I', len(pbody)) + pbody
+        qm += struct.pack('<I', len(qbody)) + qbody
+        code += bc
+    fl = struct.pack('<I', len(funcs)) + b''.join(entries)
+    fo = 0x58; fs = len(fl)
+    po_, ps = fo + fs, len(pm)
+    qo, qs = po_ + ps, len(qm)
+    bo, bs = qo + qs, len(code)
+    head = b'MTLB' + b'\0' * 12 + struct.pack('<Q', bo + bs) + struct.pack('<QQQQQQQQ', fo, fs, po_, ps, qo, qs, bo, bs)
+    return head + fl + pm + qm + code
+
+
+class ArchiveDiet(unittest.TestCase):
+    """W37-1: per-batch dmsh_side.cut pruning in real_libraries, SDK 27.3 metal-tt/metal-pack flags, and first-seen vlib batch clustering in groups_of."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.t)
+        self.d = self.t / f'b-{CHAIN}'; self.d.mkdir()
+        self.work = self.t / 'work'
+
+    def test_real_libraries_prunes_multi_entry_vertex_and_fragment_libraries(self):
+        v_raw = cuttable_metallib([('main0', False), ('main0_z', False)])
+        f_raw = cuttable_metallib([('main0', False), ('main0_early', False), ('main0_u', False)])
+        s_raw = cuttable_metallib([('main0', False)])
+        (self.d / 'v_bp.metallib').write_bytes(v_raw)
+        (self.d / 'f_b.metallib').write_bytes(f_raw)
+        (self.d / 's_b.metallib').write_bytes(s_raw)
+        # Prune vertex main0+main0_z -> main0_z and fragment main0+main0_early+main0_u -> main0
+        real = po.real_libraries(self.d, [('v_bp', 'main0_z', 'f_b', 'main0')], self.work)
+        self.assertEqual(real, self.work / 'libraries')
+        self.assertEqual(po.functions(real / 'v_bp.metallib'), {'main0_z': False})
+        self.assertEqual(po.functions(real / 'f_b.metallib'), {'main0': False})
+        self.assertLess((real / 'v_bp.metallib').stat().st_size, len(v_raw))
+        self.assertLess((real / 'f_b.metallib').stat().st_size, len(f_raw))
+        self.assertNotIn(b'<main0>', (real / 'v_bp.metallib').read_bytes())
+        self.assertIn(b'<main0_z>', (real / 'v_bp.metallib').read_bytes())
+        self.assertNotIn(b'<main0_early>', (real / 'f_b.metallib').read_bytes())
+        self.assertNotIn(b'<main0_u>', (real / 'f_b.metallib').read_bytes())
+        po.clear_real_libraries(self.work)
+        # Keep 2 of 3 entries in f_b -> drops only main0_u; s_b (1 of 1) stays unpruned
+        real = po.real_libraries(self.d, [('s_b', 'main0', 'f_b', 'main0'), ('s_b', 'main0', 'f_b', 'main0_early')], self.work)
+        self.assertEqual(po.functions(real / 'f_b.metallib'), {'main0': False, 'main0_early': False})
+        self.assertEqual((real / 's_b.metallib').read_bytes(), s_raw)
+        po.clear_real_libraries(self.work)
+        # When all entries of every referenced library are used and no cuts exist, folder returns lib_dir directly
+        self.assertEqual(po.real_libraries(self.d, [('s_b', 'main0', 's_b', 'main0')], self.work), self.d)
+        self.assertEqual(po.real_libraries(self.d, [('v_bp', 'main0', 's_b', 'main0'), ('v_bp', 'main0_z', 's_b', 'main0')], self.work), self.d)
+
+    def test_real_libraries_pruning_coexists_with_needs_cut_and_romfs(self):
+        # v_bp has 3 entries: main0 (border_off, direct), main0_z (border_off, needs_cut), main0_wl (unused)
+        v_raw = cuttable_metallib([('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',)), ('main0_wl', False)])
+        # w_bp has 2 entries: main0 (unused), main0_z (border_off, needs_cut ONLY -> w_bp.metallib not needed at all)
+        w_raw = cuttable_metallib([('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))])
+        f_raw = cuttable_metallib([('main0', False), ('main0_early', False)])
+        (self.d / 'v_bp.metallib').write_bytes(v_raw)
+        (self.d / 'w_bp.metallib').write_bytes(w_raw)
+        (self.d / 'f_b.metallib').write_bytes(f_raw)
+        bases = [('v_bp', 'main0', 'f_b', 'main0'), ('v_bp', 'main0_z', 'f_b', 'main0'), ('w_bp', 'main0_z', 'f_b', 'main0')]
+        self.assertEqual(po.cut_entries(self.d, bases), {('v_bp', 'main0_z'), ('w_bp', 'main0_z')})
+        real = po.real_libraries(self.d, bases, self.work)
+        self.assertEqual(real, self.work / 'libraries')
+        self.assertEqual(po.constants(real / 'v_bp.metallib'), {'main0': ('dm_border_off',)})
+        self.assertEqual(po.constants(real / 'v_bp@main0_z.metallib'), {'main0_z': ('dm_border_off',)})
+        self.assertFalse((real / 'w_bp.metallib').exists(), 'cut-only library must not be materialized as an unused base library')
+        self.assertEqual(po.constants(real / 'w_bp@main0_z.metallib'), {'main0_z': ('dm_border_off',)})
+        self.assertEqual(po.functions(real / 'f_b.metallib'), {'main0': False})
+        # Rebinding script(self.d, bases) preserves all specialized descriptors and points to real's files
+        bound = po.rebind_libraries(po.script(self.d, bases), real)
+        self.assertEqual({l['label']: l['path'] for l in bound['libraries']}, {
+            'v_bp': str((real / 'v_bp.metallib').resolve()),
+            'v_bp@main0_z': str((real / 'v_bp@main0_z.metallib').resolve()),
+            'w_bp@main0_z': str((real / 'w_bp@main0_z.metallib').resolve()),
+            'f_b': str((real / 'f_b.metallib').resolve()),
+        })
+        self.assertEqual({s['label'] for s in bound['function_descriptors']['specialized_function_descriptors']},
+                         {'v_bp.main0.host', 'v_bp.main0_z.host', 'w_bp.main0_z.host'})
+        po.clear_real_libraries(self.work)
+        # Same check over a packed one-file shader_lib romfs image
+        self.assertTrue(po.shader_lib.pack(str(self.d), say=lambda m: None))
+        real = po.real_libraries(po.shader_lib.view(str(self.d)), bases, self.work)
+        self.assertEqual(po.constants(real / 'v_bp.metallib'), {'main0': ('dm_border_off',)})
+        self.assertEqual(po.constants(real / 'v_bp@main0_z.metallib'), {'main0_z': ('dm_border_off',)})
+        self.assertFalse((real / 'w_bp.metallib').exists())
+        self.assertEqual(po.constants(real / 'w_bp@main0_z.metallib'), {'main0_z': ('dm_border_off',)})
+        self.assertEqual(po.functions(real / 'f_b.metallib'), {'main0': False})
+        po.clear_real_libraries(self.work)
+
+    def test_real_libraries_graceful_fallback_on_non_mtlb_and_host_libs(self):
+        (self.d / 'bad_b.metallib').write_bytes(b'not-a-metallib-payload')
+        (self.d / 'v_bp.metallib').write_bytes(cuttable_metallib([('main0', False), ('main0_z', False)]))
+        # Non-MTLB alone in a folder: functions() fails cleanly, returns lib_dir untouched
+        self.assertEqual(po.real_libraries(self.d, [('bad_b', 'main0', po.NOP_LIB, po.NOP_ENTRY)], self.work), self.d)
+        # Non-MTLB alongside a pruned library: non-MTLB is kept intact while the other is pruned
+        real = po.real_libraries(self.d, [('v_bp', 'main0_z', 'bad_b', 'main0')], self.work)
+        self.assertEqual(real, self.work / 'libraries')
+        self.assertEqual(po.functions(real / 'v_bp.metallib'), {'main0_z': False})
+        self.assertEqual((real / 'bad_b.metallib').read_bytes(), b'not-a-metallib-payload')
+        po.clear_real_libraries(self.work)
+        # Stub MTLB (header-only, no OFFT/MDSZ) falls back cleanly when dmsh_side.cut raises ValueError
+        stub = metallib([('main0', False), ('main0_z', False)])
+        (self.d / 'stub_bp.metallib').write_bytes(stub)
+        real = po.real_libraries(self.d, [('stub_bp', 'main0_z', 'bad_b', 'main0')], self.work)
+        self.assertEqual((real / 'stub_bp.metallib').read_bytes(), stub)
+        po.clear_real_libraries(self.work)
+
+    def test_compile_archive_and_compile_batches_pass_sdk_27_3_flags(self):
+        (self.d / 'v_bp.metallib').write_bytes(cuttable_metallib([('main0', False), ('main0_z', False)]))
+        (self.d / 'f_b.metallib').write_bytes(cuttable_metallib([('main0', False)]))
+        cmds = []
+        def fake_run(cmd, **kw):
+            cmd = [str(c) for c in cmd]
+            cmds.append(cmd)
+            Path(cmd[cmd.index('-o') + 1]).write_bytes(b'archive')
+            return subprocess.CompletedProcess(cmd, 0)
+        self.work.mkdir(parents=True)
+        js = self.work / 'bases.mtl4-json'; js.write_text('{}')
+        part = self.work / 'applegpu_g19p.mtl4a.partial'
+        with mock.patch.object(po.subprocess, 'run', fake_run):
+            po.compile_archive(js, part, self.work, 'applegpu_g19p', 'ios', '27.2', 1)
+        tt = cmds[-1]
+        self.assertEqual(tt[:8], ['xcrun', '-sdk', 'iphoneos', 'metal-tt', '-arch', 'applegpu_g19p', '-ios-version-min', '27.2'])
+        self.assertTrue(tt[8].endswith('.mtl4-json'))
+        self.assertEqual(tt[9:12], ['-no-pack-sources', '-no-embed-unused-generated-libraries', '-compress-resources'])
+        self.assertEqual(tt[12:], ['-o', str(part)])
+        self.assertNotIn('-no-pack-reflections', tt)
+        self.assertNotIn('-no-keep-packing-symbols', tt)
+        # compile_batches passes -compress-resources to metal-pack as well
+        cmds.clear()
+        bases = [('v_bp', 'main0', 'f_b', 'main0'), ('v_bp', 'main0_z', 'f_b', 'main0')]
+        out_part = self.work / 'merged.mtl4a.partial'
+        with mock.patch.object(po.subprocess, 'run', fake_run), contextlib.redirect_stdout(io.StringIO()):
+            po.compile_batches(self.d, bases, self.work, out_part, 'applegpu_g19p', 'ios', '27.2', 'AIR-TT 1.0', 1)
+        tt_cmds = [c for c in cmds if 'metal-tt' in c]
+        pack_cmds = [c for c in cmds if 'metal-pack' in c]
+        self.assertEqual(len(tt_cmds), 2)
+        for c in tt_cmds:
+            self.assertTrue(c[8].endswith('.mtl4-json'))
+            self.assertEqual(c[9:12], ['-no-pack-sources', '-no-embed-unused-generated-libraries', '-compress-resources'])
+            self.assertNotIn('-no-pack-reflections', c)
+            self.assertNotIn('-no-keep-packing-symbols', c)
+        self.assertEqual(len(pack_cmds), 1)
+        pk = pack_cmds[0]
+        self.assertEqual(pk[:7], ['xcrun', '-sdk', 'iphoneos', 'metal-pack', '-nthreads', '1', '-compress-resources'])
+        self.assertEqual(pk[-2:], ['-o', str(out_part)])
+
+    def test_groups_of_clusters_by_first_seen_vlib_only_when_splitting(self):
+        # cluster_by_vlib preserves first-seen key order and relative order within each bucket
+        self.assertEqual(po.cluster_by_vlib([('b', 1), ('a', 2), ('b', 3), ('c', 4), ('a', 5)], lambda x: x[0]),
+                         [('b', 1), ('b', 3), ('a', 2), ('a', 5), ('c', 4)])
+        # Interleaved bases across multiple batches -> clustered by b[0]
+        interleaved = [
+            ('v2_bp', 'main0', 'f1_b', 'main0'),
+            ('v1_bp', 'main0', 'f2_b', 'main0'),
+            ('v2_bp', 'main0', 'f3_b', 'main0'),
+            ('v1_bp', 'main0', 'f4_b', 'main0'),
+        ]
+        g = po.groups_of(interleaved, [], 2)
+        self.assertEqual([(n, b) for n, b, _ in g], [
+            ('00001', [('v2_bp', 'main0', 'f1_b', 'main0'), ('v2_bp', 'main0', 'f3_b', 'main0')]),
+            ('00002', [('v1_bp', 'main0', 'f2_b', 'main0'), ('v1_bp', 'main0', 'f4_b', 'main0')]),
+        ])
+        # Single batch (batch_size == 0 or len <= batch_size): interleaved order untouched
+        self.assertEqual(po.groups_of(interleaved, [], 0), [('00001', interleaved, [])])
+        self.assertEqual(po.groups_of(interleaved, [], 4), [('00001', interleaved, [])])
+        # Single vlib across multiple batches: exact original order preserved
+        single_vlib = [('v1_bp', f'e{i}', f'f{i}_b', 'main0') for i in range(4)]
+        self.assertEqual([b for _, b, _ in po.groups_of(single_vlib, [], 2)], [single_vlib[:2], single_vlib[2:]])
+        # Layouts and standins clustered by p.vert[0] when split; computes & meshes untouched
+        lb = lambda v, stride: po.LayoutBase((v, 'main0'), ('p_b', 'main0'), ((0, 'Float4', 0, 16),), ((16, stride, 'PerVertex', 1),), 1, False)
+        si = lambda v, samples: po.StandIn((v, 'main0'), ('p_b', 'main0'), (), (), samples, False)
+        layouts = [lb('lv2_b', 16), lb('lv1_b', 20), lb('lv2_b', 24), lb('lv1_b', 28)]
+        standins = [si('sv2_bp', 1), si('sv1_bp', 2), si('sv2_bp', 4), si('sv1_bp', 8)]
+        computes = [('c2_b', 'main0'), ('c1_b', 'main0'), ('c2_b', 'main1'), ('c1_b', 'main1')]
+        g2 = po.groups_of([], [*computes, *layouts, *standins], 5, compute_size=2, mesh_size=2, layout_size=2, standin_size=2)
+        by_name = {n: c for n, _, c in g2}
+        self.assertEqual(by_name['c00001'], computes[:2])   # computes not clustered
+        self.assertEqual(by_name['c00002'], computes[2:])
+        self.assertEqual(by_name['l00001'], [layouts[0], layouts[2]])
+        self.assertEqual(by_name['l00002'], [layouts[1], layouts[3]])
+        self.assertEqual(by_name['s00001'], [standins[0], standins[2]])
+        self.assertEqual(by_name['s00002'], [standins[1], standins[3]])
+        # Single layout/standin batch leaves order untouched
+        g3 = po.groups_of([], [*layouts, *standins], 5, layout_size=4, standin_size=0)
+        self.assertEqual({n: c for n, _, c in g3}, {'l00001': layouts, 's00001': standins})
 
 
 if __name__ == '__main__':

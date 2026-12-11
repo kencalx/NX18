@@ -690,10 +690,14 @@ typedef struct {
     uint32_t ml_in_stride, ml_out_stride, w1, h1;
 } fg_me_params;
 static id<MTLComputePipelineState> g_fg_me_pso_pyr, g_fg_me_pso_coarse, g_fg_me_pso_refine, g_fg_me_pso_up, g_fg_me_pso_guard;
-static id<MTLComputePipelineState> g_fg_me_pso_ml_pack, g_fg_me_pso_ml_apply;
+static id<MTLComputePipelineState> g_fg_me_pso_ml_pack, g_fg_me_pso_ml_apply, g_fg_me_pso_mpp_flow;
 static id<MTL4ArgumentTable> g_fg_me_at;
 static id<MTLSamplerState> g_fg_me_samp;
 static int g_fg_me_init_state;   // 0 uninit, 1 ok, 2 failed
+static id<MTLBuffer> g_fg_mpp_wbuf;
+static int g_fg_mpp_init_state;   // 0 uninit, 1 ok, 2 failed
+static _Atomic uint64_t g_fg_mpp_runs;
+static int g_fg_force_ml_enc;     // 0: default inline MPPTensorOpsConvolution2d; 1: force MTL4MachineLearningCommandEncoder
 static id<MTLLibrary> g_fg_ml_lib;
 static id<MTL4ArgumentTable> g_fg_ml_at;
 static id<MTL4MachineLearningPipelineState> g_fg_ml_pso;
@@ -800,6 +804,40 @@ static int fg_me_ensure_res(NSUInteger w0, NSUInteger h0, NSUInteger w1, NSUInte
     return g_fg_me_l0[0] && g_fg_me_l0[1] && g_fg_me_l1[0] && g_fg_me_l1[1] && g_fg_me_l2[0] && g_fg_me_l2[1]
         && g_fg_me_m2[0] && g_fg_me_m2[1] && g_fg_me_m1 && g_fg_me_mot && g_fg_me_stat[ai] && g_fg_me_u[ai];
 }
+// Initialize inline Metal 4.1 MPPTensorOpsConvolution2d L1 flow refiner PSO + resident 8 KB FP16 HWIO weights buffer
+static int fg_mpp_init(void) {
+    if (g_fg_mpp_init_state) return g_fg_mpp_init_state == 1;
+    if (!g_dev) return 0;
+    NSError *e = nil;
+    id<MTLLibrary> lib = host_msl_lib(g_dev, "framegen", &e);
+    id<MTL4Compiler> comp = lib ? mtl_comp4() : nil;
+    id<MTLComputePipelineState> pso = comp ? host_msl_cps_simd(comp, lib, @"fg_mpp_flow_l1", nil, &e) : nil;
+    if (!pso || pso.maxTotalThreadsPerThreadgroup < 128) {
+        g_fg_mpp_init_state = 2;
+        MLOG("frame generation: inline MPPTensorOpsConvolution2d L1 flow refiner unavailable (%s); falling back to Core AI ML encoder",
+             e ? e.localizedDescription.UTF8String : "threadgroup capacity < 128");
+        return 0;
+    }
+    NSUInteger wbytes = (FG_MPP_WEIGHT_HALFS * sizeof(uint16_t) + 255ul) & ~255ul;
+    if (wbytes < 8192ul) wbytes = 8192ul;
+    id<MTLBuffer> wbuf = [g_dev newBufferWithLength:wbytes options:MTLResourceStorageModeShared];
+    if (!wbuf) {
+        g_fg_mpp_init_state = 2;
+        MLOG("frame generation: cannot allocate %lu B inline MPP flow weight buffer", (unsigned long)wbytes);
+        return 0;
+    }
+    memset(wbuf.contents, 0, wbytes);
+    memcpy(wbuf.contents, k_fg_mpp_weights_fp16, sizeof(k_fg_mpp_weights_fp16));
+    wbuf.label = @"framegen mpp flow weights";
+    res_add(wbuf);
+    res_commit();
+    g_fg_me_pso_mpp_flow = pso;
+    g_fg_mpp_wbuf = wbuf;
+    g_fg_mpp_init_state = 1;
+    MLOG("frame generation: inline Metal 4.1 MPPTensorOpsConvolution2d L1 flow refiner initialized (%u FP16 weights, %lu B resident)",
+         FG_MPP_WEIGHT_HALFS, (unsigned long)wbytes);
+    return 1;
+}
 // Unpack embedded Core AI .mtlpackage once atomically into NSTemporaryDirectory and compile pack/apply shaders
 static int fg_ml_init(void) {
     if (g_fg_ml_init_state) return g_fg_ml_init_state == 1;
@@ -850,7 +888,7 @@ static int fg_ml_init(void) {
     }
     g_fg_ml_lib = mllib; g_fg_me_pso_ml_pack = p_pack; g_fg_me_pso_ml_apply = p_apply; g_fg_ml_at = mlat;
     g_fg_ml_init_state = 1;
-    MLOG("frame generation: Core AI Metal 4 L1 optical-flow refiner initialized (pkg %s, %u B)", FG_COREAI_PKG_HASH, FG_COREAI_PKG_TOTAL_BYTES);
+    MLOG("frame generation: Core AI Metal 4 L1 optical-flow refiner initialized (pkg %s, %s, %u B)", FG_COREAI_PKG_HASH, FG_COREAI_COMPRESSION, FG_COREAI_PKG_TOTAL_BYTES);
     return 1;
 }
 static int fg_ml_make_tensor_slot(NSUInteger w1, NSUInteger h1, NSUInteger s1, NSUInteger ch,
@@ -1315,7 +1353,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
     if (!g_fg_out || !g_fg_out_raw || !col || (partial && !g_fg_win) || !g_fg_alloc[ai] || !g_fg_cb[ai] || !g_fg_uv[ai] || !layer) { fg_undo(&g_fg_gate); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); return 0; }
     uint64_t me_w[3] = {0}, me_h[3] = {0};
-    int use_host_me = 0, me_have_prev = 0, me_have_prev_m2 = 0, me_cur_slot = 0, me_prev_slot = 0, use_ml = 0;
+    int use_host_me = 0, me_have_prev = 0, me_have_prev_m2 = 0, me_cur_slot = 0, me_prev_slot = 0, use_ml = 0, use_mpp = 0;
     if (want_host_me && fg_me_init()) {
         fg_me_pyramid_dims(r[2], r[3], me_w, me_h);
         if (fg_me_ensure_res((NSUInteger)me_w[0], (NSUInteger)me_h[0], (NSUInteger)me_w[1], (NSUInteger)me_h[1], (NSUInteger)me_w[2], (NSUInteger)me_h[2], c.iw, c.ih, fi.motionTextureUsage, ai)) {
@@ -1333,6 +1371,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                     atomic_fetch_add_explicit(&g_fg_ml_still_skips, 1, memory_order_relaxed);
                 } else if (tight_120) {
                     atomic_fetch_add_explicit(&g_fg_ml_deadline_skips, 1, memory_order_relaxed);
+                } else if (!g_fg_force_ml_enc && fg_mpp_init()) {
+                    MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                    g_fg_me_m1_ml = fg_me_tex(g_fg_me_m1_ml, MTLPixelFormatRG16Float, (NSUInteger)me_w[1], (NSUInteger)me_h[1], rw, @"framegen me m1 ml");
+                    if (g_fg_me_m1_ml) use_mpp = 1;
                 } else if (fg_ml_init() && fg_ml_ensure_res((NSUInteger)me_w[1], (NSUInteger)me_h[1], ai)) {
                     use_ml = 1;
                 }
@@ -1439,7 +1481,20 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [ce setComputePipelineState:g_fg_me_pso_refine];
             [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             id<MTLTexture> m1_src = g_fg_me_m1;
-            if (use_ml) {
+            if (use_mpp) {
+                [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:0];
+                [at setTexture:g_fg_me_l1[me_prev_slot].gpuResourceID atIndex:1];
+                [at setTexture:g_fg_me_m1.gpuResourceID atIndex:2];
+                [at setTexture:g_fg_me_m1_ml.gpuResourceID atIndex:3];
+                [at setSamplerState:g_fg_me_samp.gpuResourceID atIndex:0];
+                [at setAddress:g_fg_mpp_wbuf.gpuAddress atIndex:0];
+                [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:1];
+                [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:2];
+                [ce setComputePipelineState:g_fg_me_pso_mpp_flow];
+                [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 7) / 8, ((NSUInteger)me_h[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                m1_src = g_fg_me_m1_ml;
+            } else if (use_ml) {
                 [ce barrierAfterStages:(MTLStageBlit | MTLStageDispatch) beforeQueueStages:MTLStageMachineLearning visibilityOptions:MTL4VisibilityOptionDevice];
                 [ce endEncoding];
                 id<MTL4MachineLearningCommandEncoder> mle = [cb machineLearningCommandEncoder];
@@ -1498,7 +1553,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [at setTexture:g_fg_out_raw.gpuResourceID atIndex:1];
             [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:2];
             [at setTexture:g_fg_me_l0[me_prev_slot].gpuResourceID atIndex:3];
-            [at setTexture:(use_ml ? g_fg_me_m1_ml : g_fg_me_m1).gpuResourceID atIndex:4];
+            [at setTexture:((use_ml || use_mpp) ? g_fg_me_m1_ml : g_fg_me_m1).gpuResourceID atIndex:4];
             [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:0];
             fg_me_dispatch_2d(ce, g_fg_me_pso_guard, r[2], r[3]);
             if (partial) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1519,8 +1574,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTLTextureViewPool> keep_fg_tvp = have_col_raw ? g_fg_tvp : nil;
     id<MTLTexture> keep_l0c = use_host_me ? g_fg_me_l0[me_cur_slot] : nil, keep_l1c = use_host_me ? g_fg_me_l1[me_cur_slot] : nil, keep_l2c = use_host_me ? g_fg_me_l2[me_cur_slot] : nil;
     id<MTLTexture> keep_l0p = use_me_mot ? g_fg_me_l0[me_prev_slot] : nil, keep_l1p = use_me_mot ? g_fg_me_l1[me_prev_slot] : nil, keep_l2p = use_me_mot ? g_fg_me_l2[me_prev_slot] : nil;
-    id<MTLTexture> keep_m2c = use_me_mot ? g_fg_me_m2[me_cur_slot] : nil, keep_m2p = (use_me_mot && me_have_prev_m2) ? g_fg_me_m2[me_prev_slot] : nil, keep_m1 = use_me_mot ? g_fg_me_m1 : nil, keep_m1_ml = use_ml ? g_fg_me_m1_ml : nil;
-    id<MTLBuffer> keep_me_stat = use_me_mot ? g_fg_me_stat[ai] : nil, keep_me_u = use_host_me ? g_fg_me_u[ai] : nil;
+    id<MTLTexture> keep_m2c = use_me_mot ? g_fg_me_m2[me_cur_slot] : nil, keep_m2p = (use_me_mot && me_have_prev_m2) ? g_fg_me_m2[me_prev_slot] : nil, keep_m1 = use_me_mot ? g_fg_me_m1 : nil, keep_m1_ml = (use_ml || use_mpp) ? g_fg_me_m1_ml : nil;
+    id<MTLBuffer> keep_me_stat = use_me_mot ? g_fg_me_stat[ai] : nil, keep_me_u = use_host_me ? g_fg_me_u[ai] : nil, keep_mpp_wbuf = use_mpp ? g_fg_mpp_wbuf : nil;
     id<MTL4MachineLearningPipelineState> keep_ml_pso = use_ml ? g_fg_ml_pso : nil;
     id<MTLHeap> keep_ml_heap = use_ml ? g_fg_ml_heap : nil;
     id<MTLBuffer> keep_ml_in_buf = use_ml ? g_fg_ml_in_buf[ai] : nil, keep_ml_out_buf = use_ml ? g_fg_ml_out_buf[ai] : nil;
@@ -1529,7 +1584,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     [op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         fb_in("generated frame");
         (void)keep_dep; (void)keep_mot; (void)keep_src; (void)keep_col; (void)keep_col_raw; (void)keep_fg_tvp; (void)keep_out; (void)keep_out_raw; (void)keep_win; (void)keep_fi;
-        (void)keep_l0c; (void)keep_l1c; (void)keep_l2c; (void)keep_l0p; (void)keep_l1p; (void)keep_l2p; (void)keep_m2c; (void)keep_m2p; (void)keep_m1; (void)keep_m1_ml; (void)keep_me_u;
+        (void)keep_l0c; (void)keep_l1c; (void)keep_l2c; (void)keep_l0p; (void)keep_l1p; (void)keep_l2p; (void)keep_m2c; (void)keep_m2p; (void)keep_m1; (void)keep_m1_ml; (void)keep_me_u; (void)keep_mpp_wbuf;
         (void)keep_ml_pso; (void)keep_ml_heap; (void)keep_ml_in_buf; (void)keep_ml_out_buf; (void)keep_ml_in_ten; (void)keep_ml_out_ten;
         if (keep_me_stat) {
             const fg_me_stat *st = (const fg_me_stat *)keep_me_stat.contents;
@@ -1563,7 +1618,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if (use_host_me) {
         g_fg_me_prev_valid = 1; g_fg_me_prev_slot = me_cur_slot; g_fg_me_prev_ticket = ticket; g_fg_me_m2_valid = use_me_mot;
         if (use_me_mot) atomic_fetch_add_explicit(&g_fg_me_runs, 1, memory_order_relaxed);
-        if (use_ml) atomic_fetch_add_explicit(&g_fg_ml_runs, 1, memory_order_relaxed);
+        if (use_ml || use_mpp) atomic_fetch_add_explicit(&g_fg_ml_runs, 1, memory_order_relaxed);
+        if (use_mpp) atomic_fetch_add_explicit(&g_fg_mpp_runs, 1, memory_order_relaxed);
     }
     os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk);   // committed: a capture into this slot from now on is committed after this command buffer
     g_fg_fence[ai] = seq;

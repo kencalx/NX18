@@ -1118,7 +1118,7 @@ def compile_archive(js, part, work, arch, platform, osmin, count):
     clear_temporaries(work)
     need, free = space_needed(count), vol_space.free_bytes(work)
     if free < need: sys.exit(f'[RED] pso_offline: {free / 2**30:.1f} GB free on the volume of {work}, metal-tt needs about {need / 2**30:.0f} GB for {count} bases: free some space and run again')
-    cmd = ['xcrun', '-sdk', sdk(platform), 'metal-tt', '-arch', arch, f'-{platform}-version-min', osmin, str(js), '-o', str(part)]
+    cmd = ['xcrun', '-sdk', sdk(platform), 'metal-tt', '-arch', arch, f'-{platform}-version-min', osmin, str(js), '-no-pack-sources', '-no-embed-unused-generated-libraries', '-compress-resources', '-o', str(part)]
     log_path = work / f'metal-tt.{arch}.log'
     with log_path.open('w') as log:
         r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
@@ -1131,20 +1131,42 @@ def compile_archive(js, part, work, arch, platform, osmin, count):
 
 
 def real_libraries(lib_dir, bases, work, computes=()):
-    """Where metal-tt finds the bases' libraries: it takes file paths, so the libraries of one file, and the functions specialized from a library of their own (needs_cut), get a
-    temporary folder of what this compile reads, which clear_real_libraries removes after it: a library of a folder is linked there, one of a single file copied.
-    An archive whose key still holds compiles nothing and gets none"""
+    """Where metal-tt finds the bases' libraries: it takes file paths, so the libraries of one file, multi-entry libraries pruned to the functions this batch uses, and the functions
+    specialized from a library of their own (needs_cut), get a temporary folder of what this compile reads, which clear_real_libraries removes after it: an unpruned library of a
+    folder is linked there, one of a single file copied. An archive whose key still holds compiles nothing and gets none"""
     cuts = cut_entries(lib_dir, bases, computes)
+    direct_used: dict[str, set[str]] = {}
+    for lib, entry in (*(f for vl, ve, fl, fe in bases for f in ((vl, ve), (fl, fe))), *(f for p in computes for f in pipe_functions(p))):
+        if lib in HOST_LIBS or lib in HOST_MSL or (lib, entry) in cuts: continue
+        direct_used.setdefault(lib, set()).add(entry)
+    pruned: dict[str, set[str]] = {}
+    for name, used_set in direct_used.items():
+        try: all_fns = set(functions(os.path.join(lib_dir, f'{name}.metallib')))
+        except (OSError, ValueError): all_fns = set()
+        if all_fns and 0 < len(used_set) < len(all_fns) and used_set <= all_fns:
+            pruned[name] = used_set
     folder = os.path.isdir(lib_dir)
-    if folder and not cuts: return lib_dir
+    if folder and not cuts and not pruned: return lib_dir
     real = Path(work) / 'libraries'; shutil.rmtree(real, ignore_errors=True); real.mkdir(parents=True)
-    for name in sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {lib for p in computes for lib in pipe_libs(p)}):
-        if name in HOST_LIBS: continue   # in its own folder (lib_path)
-        if folder: (real / f'{name}.metallib').symlink_to(Path(lib_dir).resolve() / f'{name}.metallib'); continue
-        with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f, open(real / f'{name}.metallib', 'wb') as o: shutil.copyfileobj(f, o)
+    for name in sorted(direct_used):
+        src = os.path.join(lib_dir, f'{name}.metallib')
+        if name in pruned:
+            with romfs.open(src, 'rb') as f: raw = f.read()
+            try: (real / f'{name}.metallib').write_bytes(dmsh_side.cut(raw, pruned[name])[1]); continue
+            except ValueError: pass
+        if folder:
+            try: (real / f'{name}.metallib').symlink_to(Path(lib_dir).resolve() / f'{name}.metallib'); continue
+            except OSError: pass
+        with romfs.open(src, 'rb') as f, open(real / f'{name}.metallib', 'wb') as o: shutil.copyfileobj(f, o)
     for lib, entry in sorted(cuts):   # a function specialized from a library of its own (needs_cut)
-        (real / f'{cut_name(lib, entry)}.metallib').write_bytes(dmsh_side.cut((real / f'{lib}.metallib').read_bytes(), {entry})[1])
+        with romfs.open(os.path.join(lib_dir, f'{lib}.metallib'), 'rb') as f: raw = f.read()
+        (real / f'{cut_name(lib, entry)}.metallib').write_bytes(dmsh_side.cut(raw, {entry})[1])
     return real
+
+
+def rebind_libraries(configuration, lib_dir):
+    """Point a script's library entries at lib_dir (real_libraries) without re-reading pruned or cut libraries."""
+    return dict(configuration, libraries=[dict(lib, path=str(Path(lib_path(lib_dir, lib['label'])).resolve())) for lib in configuration['libraries']])
 
 
 def clear_real_libraries(work): shutil.rmtree(Path(work) / 'libraries', ignore_errors=True)
@@ -1165,7 +1187,8 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
     if keep_refusal and rf.is_file() and rf.read_text().strip() == key: raise Refused(f'metal-tt refused it before with the same inputs (remove {rf} to try again)')
     rf.unlink(missing_ok=True)
     part = work / f'{arch}.mtl4a.partial'
-    write_script(js, script(real_libraries(lib_dir, bases, work, computes), bases, computes))
+    real = real_libraries(lib_dir, bases, work, computes)
+    if str(real) != str(lib_dir): write_script(js, rebind_libraries(script(lib_dir, bases, computes), real))
     try: compile_archive(js, part, work, arch, platform, osmin, len(bases) + len(computes))
     except Refused:
         if keep_refusal: rf.write_text(key + '\n')
@@ -1175,6 +1198,14 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
     return dst, False
 
 
+def cluster_by_vlib(items, key_fn):
+    """Group items by key_fn(item) in first-seen key order while preserving relative order within each bucket."""
+    buckets = {}
+    for item in items:
+        buckets.setdefault(key_fn(item), []).append(item)
+    return [item for bucket in buckets.values() for item in bucket]
+
+
 def groups_of(bases, computes, batch_size, compute_size=COMPUTE_BATCH, mesh_size=MESH_BATCH, layout_size=LAYOUT_BATCH, standin_size=STANDIN_BATCH):
     """The groups compile_batches compiles, [(folder name, bases, other pipelines)]: the bases in groups of batch_size (00001, ...), then the compute pipelines in groups of compute_size
     of their own (c00001, ...), then the task / mesh pipelines (the MeshPipe among computes) in groups of mesh_size (m00001, ...), then the layout bases (the LayoutBase among
@@ -1182,8 +1213,15 @@ def groups_of(bases, computes, batch_size, compute_size=COMPUTE_BATCH, mesh_size
     the others' groups as they are. 0: one group of each"""
     groups, meshes = [], [p for p in computes if isinstance(p, MeshPipe)]
     layouts, standins = [p for p in computes if isinstance(p, LayoutBase) and not isinstance(p, StandIn)], [p for p in computes if isinstance(p, StandIn)]
-    for prefix, items, size in (('', bases, batch_size), ('c', [p for p in computes if not isinstance(p, (MeshPipe, LayoutBase))], compute_size), ('m', meshes, mesh_size),
-                                ('l', layouts, layout_size), ('s', standins, standin_size)):
+    for prefix, items, size, key_fn in (
+        ('', bases, batch_size, lambda b: b[0]),
+        ('c', [p for p in computes if not isinstance(p, (MeshPipe, LayoutBase))], compute_size, None),
+        ('m', meshes, mesh_size, None),
+        ('l', layouts, layout_size, lambda p: p.vert[0]),
+        ('s', standins, standin_size, lambda p: p.vert[0]),
+    ):
+        if key_fn and size and len(items) > size:
+            items = cluster_by_vlib(items, key_fn)
         size = size or len(items) or 1
         for index, start in enumerate(range(0, len(items), size), 1):
             group = items[start:start + size]
@@ -1251,7 +1289,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     need, free = max(2 << 30, sum(p.stat().st_size for p in pieces)), vol_space.free_bytes(work)
     if free < need: sys.exit(f'[RED] pso_offline: {free / 2**30:.1f} GB free before merging; need at least {need / 2**30:.1f} GB')
     print(f'pso_offline: {arch}: merging {len(pieces)} batches', flush=True)
-    cmd = ['xcrun', '-sdk', sdk(platform), 'metal-pack', '-nthreads', '1', *map(str, pieces), '-o', str(part)]
+    cmd = ['xcrun', '-sdk', sdk(platform), 'metal-pack', '-nthreads', '1', '-compress-resources', *map(str, pieces), '-o', str(part)]
     log_path = work / f'metal-pack.{arch}.log'
     with log_path.open('w') as log:
         r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
@@ -1365,9 +1403,10 @@ def main(argv=None):
         if meshes or layouts or standins or (a.batch_size and len(groups_of(bases, pipes, a.batch_size)) > 1):   # task / mesh pipelines, layout bases and stand-ins always in groups: one metal-tt refuses must not cost the archive
             skipped = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, pipes, a.jobs, bjobs=a.base_jobs)
         else:
-            write_script(js, script(real_libraries(lib_dir, bases, work, pipes), bases, pipes))
-            compile_archive(js, part, work, arch, a.platform, osmin, len(bases) + len(pipes))
-            clear_real_libraries(work)
+            real = real_libraries(lib_dir, bases, work, pipes)
+            if str(real) != str(lib_dir): write_script(js, rebind_libraries(script(lib_dir, bases, pipes), real))
+            try: compile_archive(js, part, work, arch, a.platform, osmin, len(bases) + len(pipes))
+            finally: clear_real_libraries(work)
         os.replace(part, dst); left_out[arch] = sorted(skipped)
         if all((work / f'batches.{arch}' / name / f'refused.{arch}').is_file() for name in skipped):   # refusals only: kept by their own inputs, and named under the key
             kf.write_text(key + '\n' + ''.join(f'refused\t{name}\n' for name in sorted(skipped)))

@@ -18849,9 +18849,23 @@ static NSString *pso_user_path(void);
 static NSString *g_bundle_dir;   // and g_arch_bundle, before arch_lookup_in
 // The ranges of an archive file that Metal reads when it opens it (arch_read_ahead): rd collects them while the container is checked, rd == NULL only checks
 // coff / clen / cn: the GPU code, the rest of each GPU image's __TEXT, which Metal reads only when a pipeline is taken (the read-ahead's ranges, DM_PSO_READAHEAD: ra_note)
-typedef struct { uint64_t off[64], len[64]; int n; uint64_t coff[64], clen[64]; int cn; } arch_reads;
-static void arch_reads_add(arch_reads *rd, uint64_t off, uint64_t len) { if (rd && len && rd->n < 64) { rd->off[rd->n] = off; rd->len[rd->n++] = len; } }
-static void arch_reads_code(arch_reads *rd, uint64_t off, uint64_t len) { if (rd && len && rd->cn < 64) { rd->coff[rd->cn] = off; rd->clen[rd->cn++] = len; } }
+typedef struct { uint64_t off[64], len[64]; int n; uint64_t coff[64], clen[64]; int cn; uint64_t moff[64], mlen[64]; int mn; } arch_reads;
+static void arch_reads_push(uint64_t *offs, uint64_t *lens, int *cnt, uint64_t off, uint64_t len) {
+    if (!len) return;
+    if (*cnt > 0) {
+        uint64_t po = offs[*cnt - 1], pe = po + lens[*cnt - 1];
+        const uint64_t pg_mask = 16383ull;
+        if (off >= po && (off & ~pg_mask) <= ((pe + pg_mask) & ~pg_mask)) {
+            uint64_t ne = off + len;
+            if (ne > pe) lens[*cnt - 1] = ne - po;
+            return;
+        }
+    }
+    if (*cnt < 64) { offs[*cnt] = off; lens[*cnt] = len; (*cnt)++; }
+}
+static void arch_reads_add(arch_reads *rd, uint64_t off, uint64_t len) { if (rd) arch_reads_push(rd->off, rd->len, &rd->n, off, len); }
+static void arch_reads_code(arch_reads *rd, uint64_t off, uint64_t len) { if (rd) arch_reads_push(rd->coff, rd->clen, &rd->cn, off, len); }
+static void arch_reads_mlib(arch_reads *rd, uint64_t off, uint64_t len) { if (rd) arch_reads_push(rd->moff, rd->mlen, &rd->mn, off, len); }
 // Metal's loader crashes on malformed containers rather than returning an error. Check the GPU image's load commands and referenced file ranges, including every slice of a
 // universal archive, before giving it to Metal. This checks the container, not the compiler's private payload: Metal still decides whether this system can use its binaries.
 static int arch_macho_ok(int fd, uint64_t off, uint64_t size, arch_reads *rd) {
@@ -18872,7 +18886,7 @@ static int arch_macho_ok(int fd, uint64_t off, uint64_t size, arch_reads *rd) {
                 struct section_64 sc;
                 if (pread(fd, &sc, sizeof sc, (off_t)(off + pos + sizeof s + j * sizeof sc)) != sizeof sc) return 0;
                 if (sc.offset > size || sc.size > size - sc.offset) continue;
-                if (!strncmp(sc.sectname, "__metallib", sizeof sc.sectname)) arch_reads_add(rd, off + sc.offset, sc.size);
+                if (!strncmp(sc.sectname, "__metallib", sizeof sc.sectname)) { arch_reads_add(rd, off + sc.offset, sc.size); arch_reads_mlib(rd, off + sc.offset, sc.size); }
                 else arch_reads_code(rd, off + sc.offset, sc.size);   // the GPU code: read when a pipeline is first taken, from flash on a phone (the read-ahead's)
             }
         } else if (lc.cmd == LC_NOTE) {
@@ -18910,6 +18924,8 @@ static int arch_container_ok(int fd, uint64_t size, arch_reads *rd) {
             uint64_t lib[11];
             if (len < sizeof lib || pread(fd, lib, sizeof lib, (off_t)off) != sizeof lib || lib[2] != len) return 0;
             for (int j = 3; j < 11; j += 2) if (lib[j] > len || lib[j + 1] > len - lib[j]) return 0;
+            arch_reads_add(rd, off, len);
+            arch_reads_mlib(rd, off, len);
         } else {
             if (!arch_macho_ok(fd, off, len, rd)) return 0;
             gpu = 1;
@@ -18933,21 +18949,39 @@ static int arch_file_ok(NSString *path) { return arch_file_state(path) == 1; }
 // is mapped on its own, given MADV_WILLNEED and unmapped: the kernel reads it into the file cache, which Metal's mapping shares, with no buffer of ours (a heap buffer per piece
 // kept +99 MB of footprint) and no copy when the pages are already in memory. Only a piece at a time is mapped, as Metal maps the whole file too (a second whole mapping of a
 // 4.4 GB file does not fit an iPhone's address space). If the system ignores the advice, Metal reads as before (upstream PR #2657)
+static _Atomic uint64_t g_arch_mlib_cooled_bytes;
 static id<MTL4Archive> arch_open_read_on(id<MTLDevice> dev, NSString *path, const arch_reads *r, NSError **err) {   // dev: the bundled archive opened early (mtl_pso_bundle_preopen)
     int fd = open(path.fileSystemRepresentation, O_RDONLY);
     if (fd >= 0) {
-        enum { CH = 8 << 20 }; size_t first[65] = {0}, *fp = first;   // first[i]: the first 8 MB piece of range i
-        for (int i = 0; i < r->n; i++) first[i + 1] = first[i] + (r->len[i] + CH - 1) / CH;
-        dispatch_apply(first[r->n], dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
-            int i = 0; while (k >= fp[i + 1]) i++;
-            uint64_t at = r->off[i] + (uint64_t)(k - fp[i]) * CH, len = MIN((uint64_t)CH, r->len[i] - (uint64_t)(k - fp[i]) * CH);
-            uint64_t pg = (uint64_t)getpagesize(), a0 = at / pg * pg; size_t ml = (size_t)(len + (at - a0));   // a mapping starts on a page
-            void *w = mmap(NULL, ml, PROT_READ, MAP_SHARED, fd, (off_t)a0);
-            if (w != MAP_FAILED) { (void)madvise(w, ml, MADV_WILLNEED); munmap(w, ml); }
-        });
-        close(fd);
+        (void)fcntl(fd, F_RDAHEAD, 1);
+        if (r && r->n > 0) {
+            enum { CH = 8 << 20 }; size_t first[65] = {0}, *fp = first;   // first[i]: the first 8 MB piece of range i
+            for (int i = 0; i < r->n; i++) first[i + 1] = first[i] + (r->len[i] + CH - 1) / CH;
+            dispatch_apply(first[r->n], dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+                int i = 0; while (k >= fp[i + 1]) i++;
+                uint64_t at = r->off[i] + (uint64_t)(k - fp[i]) * CH, len = MIN((uint64_t)CH, r->len[i] - (uint64_t)(k - fp[i]) * CH);
+                uint64_t pg = (uint64_t)getpagesize(), a0 = at / pg * pg; size_t ml = (size_t)(len + (at - a0));   // a mapping starts on a page
+                void *w = mmap(NULL, ml, PROT_READ, MAP_SHARED, fd, (off_t)a0);
+                if (w != MAP_FAILED) { (void)madvise(w, ml, MADV_WILLNEED); munmap(w, ml); }
+            });
+        }
     }
-    return [dev newArchiveWithURL:[NSURL fileURLWithPath:path] error:err];
+    id<MTL4Archive> a = [dev newArchiveWithURL:[NSURL fileURLWithPath:path] error:err];
+    if (a && fd >= 0 && r && r->mn > 0) {
+        enum { CH = 8 << 20 };
+        uint64_t pg = (uint64_t)getpagesize(), cooled = 0;
+        for (int i = 0; i < r->mn; i++) {
+            for (uint64_t done = 0; done < r->mlen[i]; done += CH) {
+                uint64_t at = r->moff[i] + done, len = MIN((uint64_t)CH, r->mlen[i] - done);
+                uint64_t a0 = at / pg * pg; size_t ml = (size_t)(len + (at - a0));
+                void *w = mmap(NULL, ml, PROT_READ, MAP_SHARED, fd, (off_t)a0);
+                if (w != MAP_FAILED) { (void)madvise(w, ml, MADV_DONTNEED); munmap(w, ml); cooled += ml; }
+            }
+        }
+        if (cooled) atomic_fetch_add_explicit(&g_arch_mlib_cooled_bytes, cooled, memory_order_relaxed);
+    }
+    if (fd >= 0) close(fd);
+    return a;
 }
 static id<MTL4Archive> arch_open_read(NSString *path, const arch_reads *r, NSError **err) { return arch_open_read_on(g_dev, path, r, err); }
 // The crash guard (nvn_pso_guard.h, which says how it decides and why). A bundled archive that is well formed (arch_file_ok above passes it) but makes Metal crash as it loads
@@ -33016,6 +33050,61 @@ static id<MTLTexture> present_raw_src(id<MTLTexture> src) {
     if (!v) { RED_ONCE(69, "present: cannot create a non-sRGB view of the sRGB swapchain texture (format %lu); presenting the decoded values", (unsigned long)src.pixelFormat); return src; }
     return v;
 }
+// Fence-safe 16-slot live present MTLTextureViewPool for direct sRGB swapchains (no AA / MetalFX):
+// each live caller (3 real present_now + 3 framegen + 3 present_repeat = 9 max) passes a GPU-fenced uvb buffer,
+// so keying the 16 pool slots by uvb guarantees no in-flight GPU work reads an overwritten slot.
+static id<MTLTextureViewPool> g_present_tvp;
+static MTLTextureViewDescriptor *g_present_tvp_desc;
+static os_unfair_lock g_present_tvp_lk = OS_UNFAIR_LOCK_INIT;
+typedef struct { const void *uvb; const void *src; uint64_t src_rid; MTLPixelFormat pf; uint64_t view_rid; } present_tvp_slot;
+static present_tvp_slot g_present_tvp_slot[16];
+static int g_present_tvp_n;
+static _Atomic uint64_t g_present_tvp_hits, g_present_tvp_sets;
+static int present_direct_srgb_rid(id<MTLTexture> src, id<MTLBuffer> uvb, MTLPixelFormat *out_pf, MTLResourceID *out_rid) {
+    MTLPixelFormat pf = src.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ? MTLPixelFormatRGBA8Unorm
+                      : src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ? MTLPixelFormatBGRA8Unorm
+                      : MTLPixelFormatInvalid;
+    if (pf == MTLPixelFormatInvalid) { *out_pf = src.pixelFormat; *out_rid = src.gpuResourceID; return 1; }
+    if (!uvb) return 0;
+    const void *ukey = (__bridge const void *)uvb, *skey = (__bridge const void *)src;
+    uint64_t srid = src.gpuResourceID._impl;
+    os_unfair_lock_lock(&g_present_tvp_lk);
+    if (!g_present_tvp && g_dev) {
+        MTLResourceViewPoolDescriptor *vpd = [MTLResourceViewPoolDescriptor new];
+        vpd.resourceViewCount = 16;
+        vpd.label = @"present srgb tvp";
+        NSError *e = nil;
+        g_present_tvp = [g_dev newTextureViewPoolWithDescriptor:vpd error:&e];
+    }
+    if (!g_present_tvp) { os_unfair_lock_unlock(&g_present_tvp_lk); return 0; }
+    if (!g_present_tvp_desc) g_present_tvp_desc = [MTLTextureViewDescriptor new];
+    int idx = -1;
+    for (int i = 0; i < g_present_tvp_n; i++) if (g_present_tvp_slot[i].uvb == ukey) { idx = i; break; }
+    if (idx < 0) {
+        if (g_present_tvp_n >= 16) { os_unfair_lock_unlock(&g_present_tvp_lk); return 0; }
+        idx = g_present_tvp_n++;
+        g_present_tvp_slot[idx] = (present_tvp_slot){ .uvb = ukey };
+    }
+    present_tvp_slot *sl = &g_present_tvp_slot[idx];
+    if (sl->src == skey && sl->src_rid == srid && sl->pf == pf && sl->view_rid != 0) {
+        *out_pf = pf;
+        *out_rid = (MTLResourceID){sl->view_rid};
+        atomic_fetch_add_explicit(&g_present_tvp_hits, 1, memory_order_relaxed);
+        os_unfair_lock_unlock(&g_present_tvp_lk);
+        return 1;
+    }
+    g_present_tvp_desc.pixelFormat = pf;
+    g_present_tvp_desc.textureType = src.textureType;
+    g_present_tvp_desc.levelRange = NSMakeRange(0, src.mipmapLevelCount);
+    g_present_tvp_desc.sliceRange = NSMakeRange(0, src.arrayLength);
+    g_present_tvp_desc.swizzle = MTLTextureSwizzleChannelsDefault;
+    MTLResourceID rid = [g_present_tvp setTextureView:src descriptor:g_present_tvp_desc atIndex:(NSUInteger)idx];
+    sl->src = skey; sl->src_rid = srid; sl->pf = pf; sl->view_rid = rid._impl;
+    atomic_fetch_add_explicit(&g_present_tvp_sets, 1, memory_order_relaxed);
+    *out_pf = pf; *out_rid = rid;
+    os_unfair_lock_unlock(&g_present_tvp_lk);
+    return 1;
+}
 // Picture Stretch (the iOS front end's DM_PICTURE_FIT=stretch, front_ios.m): the front end makes the canvas the whole screen and asks the present to draw the picture over all of it,
 // its shape not kept. Set by the front end on every layout (off on a TV, in a portrait split and in Fit or Fill), read on the present thread
 static _Atomic int g_present_stretch;
@@ -34104,11 +34193,37 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     if (touch && touch_picture_px(&tf, dw, dh, pic)) vp = (MTLViewport){pic[0], pic[1], pic[2], pic[3], 0, 1};   // the picture where the front end laid it out on the canvas
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     if (live) present_crop_note(src, r);
-    id<MTLTexture> tex = present_raw_src(src), smooth = aa ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
-    if (smooth) { tex = smooth; r[0] = r[1] = 0; }   // the smoothed crop, at the origin of a texture of the window texture's size
-    id<MTLTexture> up = fx ? fx_encode(fx, cb, tex, r, vp, dst.pixelFormat, live, smooth != nil) : nil;
-    if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
-    float sharp = present_sharpen(live, up != nil, tex.pixelFormat);
+    id<MTLTexture> tex = nil, smooth = nil, up = nil;
+    NSUInteger tw = 0, th = 0;
+    MTLPixelFormat tex_pf = src.pixelFormat;
+    MTLResourceID trid = {0};
+    int direct_live = 0;
+    if (live) {
+        int want_aa = aa && aa_mode(live) != AA_OFF;
+        int fxm = fx ? fx_mode(live) : UP_OFF;
+        int fxw = fx ? (fxm != UP_METALFX ? DM_FX_OFF : fx_why(vp, r[2], r[3])) : DM_FX_OFF;
+        int want_fx = fx && fxw == DM_FX_UPSCALED;
+        if (!want_aa && !want_fx) {
+            if (aa) aa_outcome(live, DM_AA_OFF);
+            if (fx) atomic_store_explicit(&g_fx_why, fxw, memory_order_relaxed);
+            if (present_direct_srgb_rid(src, uvb, &tex_pf, &trid)) {
+                tw = src.width; th = src.height;
+            } else {
+                tex = present_raw_src(src);
+                tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;
+            }
+            direct_live = 1;
+        }
+    }
+    if (!direct_live) {
+        tex = present_raw_src(src);
+        smooth = aa ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
+        if (smooth) { tex = smooth; r[0] = r[1] = 0; }   // the smoothed crop, at the origin of a texture of the window texture's size
+        up = fx ? fx_encode(fx, cb, tex, r, vp, dst.pixelFormat, live, smooth != nil) : nil;
+        if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
+        tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;
+    }
+    float sharp = present_sharpen(live, up != nil, tex_pf);
     static MTL4RenderPassDescriptor *g_present_rp;
     static MTLRenderPassColorAttachmentDescriptor *g_present_ca0;
     MTL4RenderPassDescriptor *off_rp = nil;
@@ -34148,12 +34263,12 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     // the vertex stages here read only the vertex ID (present.metal vs) and quads the CPU wrote into uvb (vs_touch), so only the fragments' texture reads and drawable writes wait (see hb_on)
     [en barrierAfterQueueStages:MTLStageAll beforeStages:hb_on() ? MTLStageFragment : MTLStageAll visibilityOptions:resource_vis()];   // not hb_frag: its count is the submit thread's
     [en setArgumentTable:pat atStages:MTLRenderStageFragment];
-    float *uv = uvb.contents; NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
+    float *uv = uvb.contents; NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     uv[0] = (float)cx / tw; uv[1] = (float)cy / th; uv[2] = (float)cw / tw; uv[3] = (float)ch / th;
     uv[4] = (cx + 0.5f) / tw; uv[5] = (cy + 0.5f) / th; uv[6] = (cx + cw - 0.5f) / tw; uv[7] = (cy + ch - 0.5f) / th;
     uv[8] = sharp; uv[9] = 1.0f / tw; uv[10] = 1.0f / th; uv[11] = 0;   // fs_rcas: its strength and the step to its neighbours, one source texel (fs reads the first 8)
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
-    MTLResourceID trid = tex.gpuResourceID, srid = g_blit_samp.gpuResourceID;
+    MTLResourceID srid = g_blit_samp.gpuResourceID;
     uint64_t uaddr = uvb.gpuAddress;
     if (live) {
         if (!g_vbuf_cache || !(g_present_bvalid & 1u) || g_present_trid != trid._impl) { [pat setTexture:trid atIndex:0]; g_present_trid = trid._impl; g_present_bvalid |= 1u; }

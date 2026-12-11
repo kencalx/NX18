@@ -10,9 +10,13 @@
 //   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting (border-dedup m1 taps + lazy prev_l0 3x3)
 //   fg_ml_pack_l1       -- standalone 6-channel 128B-strided FP16 MTLTensor packer (kept for library entrypoint compatibility; runtime fuses packing into fg_me_refine_l1)
 //   fg_ml_apply_l1      -- fixed 16x16 Core AI residual blend with 18x18 TG cur_l1 tile cache, negligible-residual fast skip, static-HUD guard, and 3x3 SAD non-degradation guard
+//   fg_mpp_flow_l1      -- fused 8x8-tile (128-thread, 4-simdgroup) inline MPPTensorOpsConvolution2d optical-flow CNN (pack + c1 + c2 + c3 + apply in threadgroup SRAM, zero DRAM tensor round-trips)
 //   fg_mpp_matmul16x16  -- Metal 4.1 MetalPerformancePrimitives matmul2d (16x16x16) kernel targeting Apple GPU Neural Accelerators / SIMD groups
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#if __METAL_VERSION__ >= 400 && __has_include(<MetalPerformancePrimitives/MPPTensorOpsConvolution2d.h>)
+#include <MetalPerformancePrimitives/MPPTensorOpsConvolution2d.h>
+#endif
 using namespace metal;
 
 struct FgRsParams {
@@ -719,6 +723,192 @@ kernel void fg_ml_apply_l1(
   float2 v_final = (err_ml <= err_bm + tol) ? v_ml : v_bm;
   m1_out.write(half4(half(v_final.x), half(v_final.y), 0.0h, 0.0h), gid);
 }
+
+#if __METAL_VERSION__ >= 400 && __has_include(<MetalPerformancePrimitives/MPPTensorOpsConvolution2d.h>)
+kernel void fg_mpp_flow_l1(
+    texture2d<half, access::read> cur_l1 [[texture(0)]],
+    texture2d<half, access::sample> prev_l1 [[texture(1)]],
+    texture2d<half, access::read> m1_in [[texture(2)]],
+    texture2d<half, access::write> m1_out [[texture(3)]],
+    sampler samp [[sampler(0)]],
+    device half *w_buf [[buffer(0)]],
+    constant FgMeParams &p [[buffer(1)]],
+    device const FgMeStatRo *stat [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint li [[thread_index_in_threadgroup]]) {
+  int iw1 = int(p.w1), ih1 = int(p.h1);
+  int tx0 = int(tg.x) * 8, ty0 = int(tg.y) * 8;
+  if (fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt) ||
+      fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) {
+    if (li < 64u) {
+      int gx = tx0 + int(li & 7u);
+      int gy = ty0 + int(li >> 3u);
+      if (gx < iw1 && gy < ih1) m1_out.write(half4(0.0h), uint2(uint(gx), uint(gy)));
+    }
+    return;
+  }
+
+  // Threadgroup SRAM receptive-field pyramid (~11.1 KB; X width padded to 16 so execution_simdgroups<4>
+  // MPPTensorOpsConvolution2d dest width is a multiple of 8 on Apple Silicon Metal 4.1).
+  threadgroup half tg_luma[16][16];
+  threadgroup half in_tg[14 * 16 * 6];
+  threadgroup half h1_tg[12 * 16 * 16];
+  threadgroup half h2_tg[8 * 8 * 16];
+
+  // 1. Load clamped 16x16 cur_l1 neighborhood [tx0-4..tx0+11] x [ty0-4..ty0+11]
+  for (uint idx = li; idx < 256u; idx += 128u) {
+    uint ly = idx >> 4u;
+    uint lx = idx & 15u;
+    uint sx = uint(clamp(tx0 - 4 + int(lx), 0, iw1 - 1));
+    uint sy = uint(clamp(ty0 - 4 + int(ly), 0, ih1 - 1));
+    tg_luma[ly][lx] = cur_l1.read(uint2(sx, sy)).x;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 2. Pack exact 6-channel NHWC input [14x16x6] (valid cols 0..13 cover [tx0-3..tx0+10] x [ty0-3..ty0+10])
+  //    with exact 0.0h zero-padding outside [0, w1) x [0, h1) and in cols 14..15
+  float2 inv_sz = float2(1.0f / float(p.w1), 1.0f / float(p.h1));
+  for (uint idx = li; idx < 14u * 16u; idx += 128u) {
+    uint ly = idx >> 4u;
+    uint lx = idx & 15u;
+    int gx = tx0 - 3 + int(lx);
+    int gy = ty0 - 3 + int(ly);
+    uint base = idx * 6u;
+    if (lx < 14u && gx >= 0 && gx < iw1 && gy >= 0 && gy < ih1) {
+      half cur = tg_luma[ly + 1u][lx + 1u];
+      float2 mv = float2(m1_in.read(uint2(uint(gx), uint(gy))).xy);
+      float2 uv_warp = clamp((float2(float(gx), float(gy)) + 0.5f + mv) * inv_sz, float2(0.0f), float2(1.0f));
+      half warp_diff = half(float(prev_l1.sample(samp, uv_warp, level(0)).x) - float(cur));
+      half gx_v = half(0.5f * (float(tg_luma[ly + 1u][lx + 2u]) - float(tg_luma[ly + 1u][lx])));
+      half gy_v = half(0.5f * (float(tg_luma[ly + 2u][lx + 1u]) - float(tg_luma[ly][lx + 1u])));
+      in_tg[base + 0u] = cur;
+      in_tg[base + 1u] = warp_diff;
+      in_tg[base + 2u] = gx_v;
+      in_tg[base + 3u] = gy_v;
+      in_tg[base + 4u] = half(mv.x * (1.0f / 16.0f));
+      in_tg[base + 5u] = half(mv.y * (1.0f / 16.0f));
+    } else {
+      in_tg[base + 0u] = 0.0h;
+      in_tg[base + 1u] = 0.0h;
+      in_tg[base + 2u] = 0.0h;
+      in_tg[base + 3u] = 0.0h;
+      in_tg[base + 4u] = 0.0h;
+      in_tg[base + 5u] = 0.0h;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 3. MPP Layer 1: Conv2d 6->16, 3x3, dilation=1, [14x16x6] -> [12x16x16] (valid cols 0..11)
+  auto t_in = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
+      in_tg, dextents<int, 4>(6, 16, 14, 1));
+  auto t_w1 = tensor<device half, dextents<int, 4>, tensor_inline>(
+      w_buf, dextents<int, 4>(16, 6, 3, 3));
+  auto t_h1 = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
+      h1_tg, dextents<int, 4>(16, 16, 12, 1));
+  constexpr auto desc1 = mpp::tensor_ops::convolution2d_descriptor(
+      int4(16, 16, 12, 1),
+      int4(6, 16, 14, 1),
+      int2(3, 3),
+      mpp::tensor_ops::convolution2d_activation_layout::nhwc,
+      mpp::tensor_ops::convolution2d_weights_layout::hwio,
+      int2(1, 1),
+      int2(1, 1),
+      1,
+      true,
+      mpp::tensor_ops::convolution2d_descriptor::mode::multiply);
+  mpp::tensor_ops::convolution2d<desc1, execution_simdgroups<4>> op1;
+  op1.set_offsets(int2(1, 1));
+  op1.run(t_in, t_w1, t_h1);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Add c1.bias + SiLU and zero out-of-image pixels [tx0-2..tx0+9] x [ty0-2..ty0+9] (and cols 12..15)
+  for (uint idx = li; idx < 12u * 16u * 16u; idx += 128u) {
+    uint p_idx = idx >> 4u;
+    uint ch = idx & 15u;
+    uint ly = p_idx >> 4u;
+    uint lx = p_idx & 15u;
+    int gx = tx0 - 2 + int(lx);
+    int gy = ty0 - 2 + int(ly);
+    if (lx < 12u && gx >= 0 && gx < iw1 && gy >= 0 && gy < ih1) {
+      float v = float(h1_tg[idx]) + float(w_buf[864u + ch]);
+      h1_tg[idx] = half(v / (1.0f + exp(-v)));
+    } else {
+      h1_tg[idx] = 0.0h;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 4. MPP Layer 2: Conv2d 16->16, 3x3, dilation=2, [12x16x16] -> [8x8x16]
+  auto t_w2 = tensor<device half, dextents<int, 4>, tensor_inline>(
+      w_buf + 880u, dextents<int, 4>(16, 16, 3, 3));
+  auto t_h2 = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
+      h2_tg, dextents<int, 4>(16, 8, 8, 1));
+  constexpr auto desc2 = mpp::tensor_ops::convolution2d_descriptor(
+      int4(16, 8, 8, 1),
+      int4(16, 16, 12, 1),
+      int2(3, 3),
+      mpp::tensor_ops::convolution2d_activation_layout::nhwc,
+      mpp::tensor_ops::convolution2d_weights_layout::hwio,
+      int2(1, 1),
+      int2(2, 2),
+      1,
+      true,
+      mpp::tensor_ops::convolution2d_descriptor::mode::multiply);
+  mpp::tensor_ops::convolution2d<desc2, execution_simdgroups<4>> op2;
+  op2.set_offsets(int2(2, 2));
+  op2.run(t_h1, t_w2, t_h2);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 5. Fused c2.bias + SiLU + 1x1 c3 + static-HUD/negligible/3x3-SAD validation
+  if (li >= 64u) return;
+  uint lx = li & 7u;
+  uint ly = li >> 3u;
+  int gx = tx0 + int(lx);
+  int gy = ty0 + int(ly);
+  if (gx >= iw1 || gy >= ih1) return;
+  uint2 gp = uint2(uint(gx), uint(gy));
+  float2 v_bm = float2(m1_in.read(gp).xy);
+  half3 r0 = half3(tg_luma[ly + 3u][lx + 3u], tg_luma[ly + 3u][lx + 4u], tg_luma[ly + 3u][lx + 5u]);
+  half3 r1 = half3(tg_luma[ly + 4u][lx + 3u], tg_luma[ly + 4u][lx + 4u], tg_luma[ly + 4u][lx + 5u]);
+  half3 r2 = half3(tg_luma[ly + 5u][lx + 3u], tg_luma[ly + 5u][lx + 4u], tg_luma[ly + 5u][lx + 5u]);
+  half pc = prev_l1.read(gp).x;
+  float dc0 = fabs(float(r1.y - pc));
+  half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
+  half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
+  float contrast = float(rmax - rmin);
+  if (dc0 <= 0.006f && contrast >= 0.18f) {
+    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gp);
+    return;
+  }
+  uint hbase = li * 16u;
+  float dvx = float(w_buf[3248u]);
+  float dvy = float(w_buf[3249u]);
+  float raw_conf = float(w_buf[3250u]);
+  for (uint ci = 0u; ci < 16u; ci++) {
+    float h = float(h2_tg[hbase + ci]) + float(w_buf[3184u + ci]);
+    float a = h / (1.0f + exp(-h));
+    dvx      += a * float(w_buf[3200u + ci]);
+    dvy      += a * float(w_buf[3216u + ci]);
+    raw_conf += a * float(w_buf[3232u + ci]);
+  }
+  if (!isfinite(dvx) || !isfinite(dvy) || !isfinite(raw_conf)) {
+    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gp);
+    return;
+  }
+  float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
+  float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
+  if (fabs(dv.x) + fabs(dv.y) < 0.03f) {
+    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gp);
+    return;
+  }
+  float2 v_ml = v_bm + dv;
+  float err_bm = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(float(gx), float(gy)) + v_bm, inv_sz);
+  float err_ml = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(float(gx), float(gy)) + v_ml, inv_sz);
+  float tol = (contrast < 0.03f) ? 0.004f : 0.0f;
+  float2 v_final = (err_ml <= err_bm + tol) ? v_ml : v_bm;
+  m1_out.write(half4(half(v_final.x), half(v_final.y), 0.0h, 0.0h), gp);
+}
+#endif
 
 kernel void fg_mpp_matmul16x16(
     device half *a [[buffer(0)]],
