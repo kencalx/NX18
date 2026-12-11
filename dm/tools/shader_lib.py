@@ -20,16 +20,21 @@
 #        shader_lib.py cat <lib> <name>                one file's bytes on standard output
 #        shader_lib.py subset <lib> <out.img> [--skip-suffix S]...  a new image without .metal sources and build reports, as an app carries it
 # <lib> is the path b-<chain>, with or without .img.
-import argparse, builtins, os, shutil, sys
+import argparse, builtins, os, shutil, struct, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import romfs
 
-ALIGN = 16   # of each file's data: the file is mapped by pages, so its first byte's alignment is its offset's in the image
+ALIGN = 16   # of each raw file's data: the file is mapped by pages, so its first byte's alignment is its offset's in the image
 STAMP = 'inputs.tsv'   # dmsh_chain.py STAMP
 APP_SUFFIXES = ('.metallib', '.json', '.tsv')   # what the host reads (not the Mac build's .metal sources)
 APP_LEAVE_OUT = ('_b_build.json',)   # dmsh_build.py's report, for the tools
 PULLING, PULLING_LEFT_OUT = '_bp.metallib', '_bp_left_out'   # dmsh_pull.py's libraries (build_ipa.sh decides who wants them), and the marker of an image without them
+ZSTD_MIN = 64        # smaller files stay raw (mmap zero-copy)
+ZDICT_MIN_FILES = 32 # train a shared 64 KiB .metallib dictionary when at least this many unique .metallib entries are packed
+ZDICT_MAX_SAMPLES = 256
+ZDICT_MAX_SAMPLE_BYTES = 8 << 20
+ZDICT_SIZE = 65536
 
 
 def folder_of(lib):
@@ -71,11 +76,36 @@ def _names(folder):
     return out
 
 
-def write(files, dst, on_progress=None, share=None):
+def _read_source(name_str, source):
+    if callable(source): source = source()
+    if source is None: raise OSError(f'{name_str}: no bytes to write')
+    if isinstance(source, bytes): return source
+    if not isinstance(source, (str, os.PathLike)): raise TypeError(f'{name_str}: {type(source).__name__} is not a path, bytes or a function')
+    with romfs.open(source, 'rb') as f: return f.read()
+
+
+def _train_metallib_dict(samples):
+    """Train a 64 KiB Zstandard dictionary over sample .metallib payloads using the zstd CLI when available; None on fallback."""
+    if not samples or not shutil.which('zstd'): return None
+    with tempfile.TemporaryDirectory(prefix='nx18-zdict-') as td:
+        paths = []
+        for idx, data in enumerate(samples):
+            p = os.path.join(td, f's{idx}.metallib')
+            with builtins.open(p, 'wb') as f: f.write(data)
+            paths.append(p)
+        out_path = os.path.join(td, 'dict.bin')
+        r = subprocess.run(['zstd', '--train', f'--maxdict={ZDICT_SIZE}', '-q', '-o', out_path, *paths], capture_output=True)
+        if r.returncode != 0 or not os.path.isfile(out_path): return None
+        with builtins.open(out_path, 'rb') as f: d = f.read()
+        return d if 0 < len(d) <= romfs.ZDICT_MAX else None
+
+
+def write(files, dst, on_progress=None, share=None, compress=None, level=3):
     """files: {name: path to read (a romfs path may name a file inside an image), the bytes, or a function returning them (read only when its file is written: dmsh_build.py's outputs staged in the
     shader cache, so that no library is held in memory whole)} → the image dst, by way of dst.part. A stopped write leaves only the .part, and an image is whole or absent.
-    share: optional {name: key}; entries sharing a non-None key reuse the first sorted entry's written (offset, size) range, without calling their loader or writing the bytes again
+    share: optional {name: key}; entries sharing a non-None key reuse the first sorted entry's written (offset, size, flags) range, without calling their loader or writing the bytes again
     (dmsh_build.py: outputs whose staged cache entries are one blob, or one range of the image a partial build builds on; pack and subset: ranges their source image shares).
+    compress: True/False/None (default: enabled unless DM_SHLIB_ZSTD=0 or zstd module unavailable). When enabled, writes DMROMFS2 with optional trained 64 KiB .metallib dictionary.
     on_progress(files done, files, bytes written): at the start and after each file, for dmsh_build.py's progress (upstream NXNative d2939c1eb)"""
     part = dst + '.part'
     names = sorted((n.encode() for n in files))
@@ -86,36 +116,74 @@ def write(files, dst, on_progress=None, share=None):
         if key is None: continue
         if key in first: alias[name] = key
         else: first.add(key)
-    ents, off, placed = [], romfs.HEAD.size, {}
+    zmod = romfs._zstd() if (os.environ.get('DM_SHLIB_ZSTD', '1') != '0' if compress is None else compress) else None
+    use_v2 = zmod is not None
+    # Train a shared 64 KiB dictionary from up to ZDICT_MAX_SAMPLES evenly-spaced unique .metallib entries (loaded once and reused below).
+    preloaded, zdict_bytes, zdict_obj = {}, b'', None
+    if use_v2:
+        mlibs = [n for n in names if n not in alias and n.endswith(b'.metallib')]
+        if len(mlibs) >= ZDICT_MIN_FILES:
+            step = max(1, len(mlibs) // ZDICT_MAX_SAMPLES)
+            picked = mlibs[::step][:ZDICT_MAX_SAMPLES]
+            samples, total_s = [], 0
+            for n in picked:
+                ns = n.decode()
+                data = _read_source(ns, files[ns])
+                preloaded[n] = data
+                if len(data) >= 256 and total_s + len(data) <= ZDICT_MAX_SAMPLE_BYTES:
+                    samples.append(data); total_s += len(data)
+            if len(samples) >= ZDICT_MIN_FILES:
+                d = _train_metallib_dict(samples)
+                if d: zdict_bytes = d; zdict_obj = zmod.ZstdDict(d)
+    comp_plain = zmod.ZstdCompressor(level=level) if use_v2 else None
+    comp_dict = zmod.ZstdCompressor(level=level, zstd_dict=zdict_obj) if (use_v2 and zdict_obj is not None) else None
+    hdr_size = romfs.HEAD2.size if use_v2 else romfs.HEAD.size
+    ents, off, placed = [], hdr_size, {}
+    dict_off, dict_size = 0, 0
     if on_progress: on_progress(0, len(names), 0)
     with builtins.open(part, 'wb') as out:
-        out.write(b'\0' * off)
+        out.write(b'\0' * hdr_size)
+        if zdict_bytes:
+            dict_off, dict_size = off, len(zdict_bytes)
+            out.write(zdict_bytes)
+            off += dict_size
         for i, name in enumerate(names, 1):
             if name in alias:   # the bytes are already in the image: this name points at them
-                at, n = placed[alias[name]]
-                ents.append((name, at, n))
+                at, n, fl = placed[alias[name]]
+                ents.append((name, at, n, fl))
                 if on_progress: on_progress(i, len(names), off)
                 continue
-            off += -off % ALIGN
-            out.seek(off)
-            n, source = 0, files[name.decode()]
-            if callable(source): source = source()
-            if source is None: raise OSError(f'{name.decode()}: no bytes to write')
-            if isinstance(source, bytes): out.write(source); n = len(source)
-            elif not isinstance(source, (str, os.PathLike)): raise TypeError(f'{name.decode()}: {type(source).__name__} is not a path, bytes or a function')
+            ns = name.decode()
+            data = preloaded.pop(name) if name in preloaded else _read_source(ns, files[ns])
+            n, fl = len(data), 0
+            stored = None
+            if use_v2 and n >= ZSTD_MIN:
+                use_d = comp_dict is not None and name.endswith(b'.metallib')
+                c = comp_dict if use_d else comp_plain
+                packed = c.compress(data, mode=zmod.ZstdCompressor.FLUSH_FRAME)
+                if len(packed) + 4 <= (n * 9) // 10:
+                    stored = struct.pack('<I', len(packed)) + packed
+                    fl = romfs.IMG_ENT_ZSTD_DICT if use_d else romfs.IMG_ENT_ZSTD
+            if stored is not None:
+                out.seek(off); out.write(stored)
+                at = off; off += len(stored)
             else:
-                with romfs.open(source, 'rb') as f:
-                    while b := f.read(8 << 20): out.write(b); n += len(b)
-            ents.append((name, off, n))
-            if (key := share.get(name.decode())) is not None: placed[key] = (off, n)
-            off += n
+                off += -off % ALIGN
+                out.seek(off); out.write(data)
+                at = off; off += n
+            ents.append((name, at, n, fl))
+            if (key := share.get(ns)) is not None: placed[key] = (at, n, fl)
             if on_progress: on_progress(i, len(names), off)
         out.seek(off)
         pool, idx = bytearray(), bytearray(romfs.ENT.pack(1, len(names), 0, 0, 0, 0))   # entry 0, the root: its children are every other entry
-        for name, a, b in ents:
-            idx += romfs.ENT.pack(a, b, len(pool), len(name), 1, 0); pool += name
+        for name, a, b, fl in ents:
+            idx += romfs.ENT.pack(a, b, len(pool), len(name), 1, fl); pool += name
         out.write(idx); out.write(pool)
-        out.seek(0); out.write(romfs.HEAD.pack(romfs.MAGIC, off, len(idx) + len(pool), len(names) + 1))
+        out.seek(0)
+        if use_v2:
+            out.write(romfs.HEAD2.pack(romfs.MAGIC2, off, len(idx) + len(pool), len(names) + 1, dict_off, dict_size))
+        else:
+            out.write(romfs.HEAD.pack(romfs.MAGIC, off, len(idx) + len(pool), len(names) + 1))
     romfs.Image(part)   # a read of it, as the host's check: nothing is published that a reader refuses
     os.replace(part, dst)
 

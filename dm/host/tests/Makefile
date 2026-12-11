@@ -770,6 +770,11 @@ $(B)/t_w25_sched_barrier: t_w25_sched_barrier.c t_condvar_stub.c ../hle_thread.c
 w25-sched-barrier: $(B)/t_w25_sched_barrier
 	$(B)/t_w25_sched_barrier
 run: w25-sched-barrier
+$(B)/t_w27_host_diet: t_w27_host_diet.c ../romfs_image.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -I.. -o $@ t_w27_host_diet.c
+w27-host-diet: $(B)/t_w27_host_diet
+	$(B)/t_w27_host_diet
+run: w27-host-diet
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

@@ -2928,9 +2928,12 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 // (reported by the S2Arm project), which keeps one frame fewer queued than rotating through all three
 static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
 static int wa_log(void);   // DM_NVN_WIN_ACTIVE_LOG, read when the first window is made (below)
+static _Atomic int g_last_win_itv = 1;   // last window present interval seen (nvn_game_present_itv, read by nvn_mtl.m link_sync / frame generation)
+int nvn_game_present_itv(void) { return atomic_load_explicit(&g_last_win_itv, memory_order_relaxed); }
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w; wa_log();
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->native = s->native; o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
+    atomic_store_explicit(&g_last_win_itv, o->interval > 0 ? o->interval : 1, memory_order_relaxed);
     memcpy(o->tex, s->tex, sizeof o->tex);
     LOG("[nvn] WindowInitialize swap chain %d textures (%d active), interval %d, first %dx%d format %#x", o->ntex, window_active(o), o->interval,
         o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.width : 0, o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.height : 0, o->ntex && o->tex[0] ? CTX(o->tex[0])->d.format : 0);
@@ -2976,6 +2979,7 @@ NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
         if (itv_log(n)) { module_t *m = module_of((void *)(uintptr_t)ra); char nth[48] = ""; if (n > 8) snprintf(nth, sizeof nth, ", change %llu", (unsigned long long)n);
             LOG("[nvn] the game sets present interval %d → %d (from %s+%#llx%s)", ((win_t *)w)->interval, v, m ? m->name : "?", m ? (unsigned long long)(ra - (uint64_t)m->base) : 0ULL, nth); } }
     ((win_t *)w)->interval = v;
+    atomic_store_explicit(&g_last_win_itv, v > 0 ? v : 1, memory_order_relaxed);
 }
 NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
     win_t *o = (win_t *)w; int v[4] = {x, y, ww, hh};
@@ -5021,6 +5025,8 @@ static uint64_t present_period(const win_t *o) {
         else if (was < 2 || was % 2) atomic_store(&g_itv2_since, now_ns() | 1);   // | 1: the start is never 0
     }
     int itv = present_itv(o), hz = g_hz;
+    int eff_itv = (g_display_mode || fps_present_cap()) ? itv : want;
+    atomic_store_explicit(&g_last_win_itv, eff_itv > 0 ? eff_itv : 1, memory_order_relaxed);
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
 // The period the acquire thread declares to the scheduler (set_time_constraint): the present period, except that a hold the frame step raised for late frames keeps the cap's deadline.

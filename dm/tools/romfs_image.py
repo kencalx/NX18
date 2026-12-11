@@ -14,12 +14,22 @@
 # Names are the guest names: a host name chosen on a case collision (.dm-case-N) is replaced by the one in its xattr, as hle_fs.c's guest_name does.
 # Usage: romfs_image.py [--reuse] <RomFS folder> <out image>   (written to <out>.part, renamed at the end)
 # --reuse checks the source tree's names and file metadata, the packer's version and the image's identity before keeping a previous image.
-import argparse, hashlib, json, os, struct, subprocess
+import argparse, concurrent.futures, hashlib, json, os, struct, subprocess
 from pathlib import Path
 
 MAGIC = b'DMROMFS1'
+MAGIC2 = b'DMROMFS2'
 HEAD = struct.Struct('<8sQQQ')
+HEAD2 = struct.Struct('<8sQQQQQ')
 ENT = struct.Struct('<QQIHBB')
+IMG_ENT_DAMAGED = 0x01
+IMG_ENT_ZSTD = 0x10
+IMG_ENT_ZSTD_DICT = 0x20
+IMG_ENT_ZSTD_BLK = 0x40
+IMG_ENT_COMP_MASK = IMG_ENT_ZSTD | IMG_ENT_ZSTD_DICT | IMG_ENT_ZSTD_BLK
+IMG_ZBLK_RAW_BIT = 1 << 63
+ZBLK_SIZE = 131072   # 128 KiB independent seekable blocks
+ZSTD_SKIP_EXTS = frozenset({'.zs', '.zst', '.webm', '.mp4', '.m4a', '.aac', '.opus', '.ogg', '.binka', '.png', '.jpg', '.jpeg', '.webp', '.zip', '.gz', '.bz2', '.xz', '.7z'})
 GUEST_NAME = 'org.d2rmobile.guest-name'
 # Files a dump tool leaves in every folder of the game's tree, which are not game files: an FTP dump keeps the server's listing as .listing (as the NUP spec's §6.3 says a producer
 # may). Packed, a game that lists a folder sees one more entry: Nintendo Switch Sports Resort cuts each name at its first '.', loaded "Parameter/<folder>/" with an empty name, got
@@ -160,16 +170,118 @@ def copy_file(path, out):
     return n
 
 
-def pack(src, dst, reuse=False):
+def _zstd():
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        try:
+            from backports import zstd   # type: ignore[import-not-found]
+            return zstd
+        except ImportError:
+            return None
+
+
+def _compress_block(args):
+    block, level = args
+    z = _zstd()
+    c = z.ZstdCompressor(level=level)
+    packed = c.compress(block, mode=z.ZstdCompressor.FLUSH_FRAME)
+    if len(packed) * 100 <= len(block) * 88:   # require >= 12% savings to compress
+        return False, packed
+    return True, block
+
+
+def write_zstd(ents, dst, level=3, block_size=ZBLK_SIZE):
+    """Pack ents into a seekable DMROMFS2 image: small compressible files use IMG_ENT_ZSTD, larger compressible files use
+    IMG_ENT_ZSTD_BLK (128 KiB blocks with O(1) seek table, raw bit 63 for incompressible blocks), and already-compressed files stay raw (flags=0)."""
+    z = _zstd()
+    if z is None: raise RuntimeError('DMROMFS2 zstd packing needs Python 3.14+ compression.zstd or backports.zstd')
+    part = dst + '.part'
+    comp_single = z.ZstdCompressor(level=level)
+    workers = min(8, os.cpu_count() or 1)
+    flags_list = [0] * len(ents)
+    with open(part, 'wb') as out, concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        out.write(b'\0' * HEAD2.size)
+        off = HEAD2.size
+        for idx_i, e in enumerate(ents):
+            if e[2]: continue
+            name_b, path = e[0], e[1]
+            ext = os.path.splitext(name_b.decode('utf-8', 'replace'))[1].lower()
+            st_size = os.path.getsize(path)
+            e[3], e[4] = off, st_size
+            if st_size == 0 or st_size < 256 or ext in ZSTD_SKIP_EXTS:
+                copy_file(path, out); off += st_size
+                continue
+            if st_size <= block_size:
+                with open(path, 'rb') as f: raw = f.read()
+                packed = comp_single.compress(raw, mode=z.ZstdCompressor.FLUSH_FRAME)
+                if len(packed) + 4 <= (st_size * 88) // 100:
+                    out.write(struct.pack('<I', len(packed))); out.write(packed)
+                    off += 4 + len(packed); flags_list[idx_i] = IMG_ENT_ZSTD
+                else:
+                    out.write(raw); off += st_size
+                continue
+            # Large file (> block_size): probe first block; if it fails to shrink by >= 12% and file is <= 4 MiB, store whole file raw; otherwise block-compress in parallel.
+            with open(path, 'rb') as f:
+                first_blk = f.read(block_size)
+                first_raw, first_out = _compress_block((first_blk, level))
+                if first_raw and st_size <= 4 << 20:
+                    out.write(first_blk)
+                    while b := f.read(8 << 20): out.write(b)
+                    off += st_size
+                    continue
+                nblk = (st_size + block_size - 1) // block_size
+                tbl_off = off + 8
+                data_start = tbl_off + nblk * 8
+                out.write(struct.pack('<II', block_size, nblk))
+                out.write(b'\0' * (nblk * 8))
+                ends, rel = [], 0
+                def emit_block(is_raw, payload):
+                    nonlocal rel
+                    out.write(payload); rel += len(payload)
+                    ends.append(rel | (IMG_ZBLK_RAW_BIT if is_raw else 0))
+                emit_block(first_raw, first_out)
+                batch = []
+                while True:
+                    blk = f.read(block_size)
+                    if not blk: break
+                    batch.append((blk, level))
+                    if len(batch) >= workers * 2:
+                        for ir, pl in pool.map(_compress_block, batch): emit_block(ir, pl)
+                        batch.clear()
+                if batch:
+                    for ir, pl in pool.map(_compress_block, batch): emit_block(ir, pl)
+                assert len(ends) == nblk
+                if all(w & IMG_ZBLK_RAW_BIT for w in ends):   # every block stayed raw: rewrite as raw file so no table overhead stays
+                    out.seek(off); copy_file(path, out); out.truncate(off + st_size)
+                    off += st_size
+                else:
+                    end_pos = data_start + rel
+                    out.seek(tbl_off); out.write(struct.pack(f'<{nblk}Q', *ends))
+                    out.seek(end_pos); off = end_pos; flags_list[idx_i] = IMG_ENT_ZSTD_BLK
+        pool_b, idx_b = bytearray(), bytearray()
+        for (name, _, isdir, a, b), fl in zip(ents, flags_list):
+            if len(name) > 0xFFFF or len(pool_b) > 0xFFFFFFFF:
+                raise ValueError(f'RomFS entry name or pool exceeds format limits ({len(name)} / {len(pool_b)})')
+            idx_b += ENT.pack(a, b, len(pool_b), len(name), 0 if isdir else 1, 0 if isdir else fl); pool_b += name
+        idx_b += pool_b
+        out.write(idx_b)
+        out.seek(0); out.write(HEAD2.pack(MAGIC2, off, len(idx_b), len(ents), 0, 0))
+    return part
+
+
+def pack(src, dst, reuse=False, zstd=False, level=3):
     src, dst = os.fspath(src), os.fspath(dst)
     ents = entries(src)
-    digest = source_digest(src, ents)
+    digest = source_digest(src, ents) + (f':zstd:{level}' if zstd else '')
     if reuse and reusable(dst, digest): return len(ents)
     part = dst + '.part'
     try:
-        write(ents, dst, copy_file)
+        if zstd: write_zstd(ents, dst, level=level)
+        else: write(ents, dst, copy_file)
         # A changing source must not publish a mixed image or a reuse stamp for stale data.
-        if source_digest(src, entries(src)) != digest:
+        if (source_digest(src, entries(src)) + (f':zstd:{level}' if zstd else '')) != digest:
             raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
         publish(part, dst, digest)
     except BaseException:
@@ -185,7 +297,14 @@ def read_index(img):   # for tests and checks: {guest path: (is dir, offset, siz
         head = f.read(HEAD.size)
         if len(head) != HEAD.size: raise ValueError(f'invalid RomFS image header: {img}')
         magic, ioff, isz, n = HEAD.unpack(head)
-        if magic != MAGIC or not 0 < n <= 0xffffffff or ioff < HEAD.size or ioff > fsize or isz != fsize - ioff or n > isz // ENT.size:
+        if magic == MAGIC: hdr_sz = HEAD.size; ver = 1
+        elif magic == MAGIC2:
+            extra = f.read(HEAD2.size - HEAD.size)
+            if len(extra) != HEAD2.size - HEAD.size: raise ValueError(f'invalid RomFS image header: {img}')
+            hdr_sz = HEAD2.size; ver = 2
+        else:
+            raise ValueError(f'invalid RomFS image header: {img}')
+        if not 0 < n <= 0xffffffff or ioff < hdr_sz or ioff > fsize or isz != fsize - ioff or n > isz // ENT.size:
             raise ValueError(f'invalid RomFS image header: {img}')
         f.seek(ioff); raw = f.read(isz)
     if len(raw) != isz: raise ValueError(f'incomplete RomFS image: {img}')
@@ -193,13 +312,25 @@ def read_index(img):   # for tests and checks: {guest path: (is dir, offset, siz
     e = [ENT.unpack_from(raw, k * ENT.size) for k in range(n)]
     next_child = 1
     for k, (a, b, no, nl, t, flags) in enumerate(e):
-        if no + nl > len(pool) or t > 1 or flags > t or (k == 0 and (t or nl)):
+        if no + nl > len(pool) or t > 1 or (k == 0 and (t or nl)):
             raise ValueError(f'invalid RomFS image entry {k}: {img}')
+        if not t:
+            if flags: raise ValueError(f'invalid RomFS image entry {k}: {img}')
+        elif ver == 1:
+            if flags > IMG_ENT_DAMAGED: raise ValueError(f'invalid RomFS image entry {k}: {img}')
+        else:
+            comp = flags & IMG_ENT_COMP_MASK
+            if (flags & ~(IMG_ENT_DAMAGED | IMG_ENT_COMP_MASK)) or (comp and (comp & (comp - 1))):
+                raise ValueError(f'invalid RomFS image entry {k}: {img}')
         nm = pool[no:no + nl]
         if k and (not nl or nl > 0x300 or b'\0' in nm or b'/' in nm or b'\\' in nm or nm in (b'.', b'..')):
             raise ValueError(f'invalid RomFS image name: {img}')
         if t:
-            if a < HEAD.size or a > ioff or b > ioff - a: raise ValueError(f'invalid RomFS image file range: {img}')
+            comp = flags & IMG_ENT_COMP_MASK
+            if not comp:
+                if a < hdr_sz or a > ioff or b > ioff - a: raise ValueError(f'invalid RomFS image file range: {img}')
+            elif a < hdr_sz or a > ioff:
+                raise ValueError(f'invalid RomFS image file range: {img}')
         else:
             if a != next_child or a <= k or a > n or b > n - a: raise ValueError(f'invalid RomFS image tree: {img}')
             next_child += b
@@ -254,7 +385,13 @@ def identity(img, title='', version='', build=''):
         head = f.read(HEAD.size)
         if len(head) != HEAD.size: raise ValueError(f'not a RomFS image: {img}')
         magic, ioff, isz, _ = HEAD.unpack(head)
-        if magic != MAGIC or ioff < HEAD.size or ioff > size or isz != size - ioff: raise ValueError(f'incomplete or invalid RomFS image: {img}')
+        if magic == MAGIC: hdr_sz = HEAD.size
+        elif magic == MAGIC2:
+            extra = f.read(HEAD2.size - HEAD.size)
+            if len(extra) != HEAD2.size - HEAD.size: raise ValueError(f'not a RomFS image: {img}')
+            head += extra; hdr_sz = HEAD2.size
+        else: raise ValueError(f'incomplete or invalid RomFS image: {img}')
+        if ioff < hdr_sz or ioff > size or isz != size - ioff: raise ValueError(f'incomplete or invalid RomFS image: {img}')
         h, rest = _FNV_OFFSET, b''
         f.seek(ioff)
         def mix(h, data):
@@ -295,7 +432,9 @@ if __name__ == '__main__':
         sys.exit(0)
     ap = argparse.ArgumentParser(description='Pack a RomFS folder into an indexed image')
     ap.add_argument('--reuse', action='store_true', help='keep the image only while its source tree, packer and image are unchanged')
+    ap.add_argument('--zstd', action='store_true', help='pack as seekable DMROMFS2 with Zstd compression on compressible files/blocks')
+    ap.add_argument('--level', type=int, default=3, help='Zstd compression level (with --zstd, default 3)')
     ap.add_argument('source'); ap.add_argument('image')
     args = ap.parse_args()
-    n = pack(args.source, args.image, reuse=args.reuse)
+    n = pack(args.source, args.image, reuse=args.reuse, zstd=args.zstd, level=args.level)
     print(f'{args.image}: {n} entries, {os.path.getsize(args.image)} bytes')

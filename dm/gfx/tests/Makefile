@@ -1746,6 +1746,16 @@ check_t_w25_replay_fast: t_w25_replay_fast
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_w25_replay_fast
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_w25_replay_fast
 
+# Wave 27 Track A Switch 1 & NDSR Frame Gen + Host Metal 4 GPU Motion Estimator & Scene-Cut Guard
+t_w27_framegen_host: t_w27_framegen_host.c ../nvn/nvn_framegen.h
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w27_framegen_host.c
+t_w27_framegen_sw1: t_w27_framegen_sw1.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w27_framegen_sw1.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w27_framegen_sw1
+check_t_w27_framegen_sw1: t_w27_framegen_sw1
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w27_framegen_sw1
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w27_framegen_sw1
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

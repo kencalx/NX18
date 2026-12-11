@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # A game's shader libraries as one file (dm/tools/shader_lib.py): the folder and image states, and a read by the host's C reader (dm/gfx/nvn/msl_image.h, dm/host/romfs_image.h).
-import errno, os, subprocess, sys, tempfile, unittest
+import errno, os, shutil, subprocess, sys, tempfile, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
         if (!msl_image_map(m, x, &f)) { printf("unmapped %d\n", errno); continue; }
         if ((uintptr_t)f.data % 16) puts("misaligned");
         fwrite(f.data, 1, f.size, stdout); putchar('\n');
-        munmap(f.base, f.base_len);
+        msl_map_free(&f);
     }
     romfs_image_close(m);
     return 0;
@@ -247,8 +247,28 @@ class SharedPayloads(Base):
 class HostReader(Base):
     def reader(self):
         exe = self.root / 'msl_read'; src = self.root / 'msl_read.c'; src.write_text(READER)
-        subprocess.run(['clang', '-Wall', '-Werror', '-Wno-unused-function', '-I', str(REPO / 'dm/gfx/nvn'), '-o', exe, src], check=True)
+        subprocess.run(['clang', '-O1', '-Wall', '-Werror', '-Wno-unused-function', '-DDM_ZSTD=1',
+                        '-I', str(REPO / 'dm/gfx/nvn'), '-I', str(REPO / 'dm/host'), '-I', str(REPO / 'dm/third_party/zstd'),
+                        '-o', exe, src, str(REPO / 'dm/third_party/zstd/zstddeclib.c')], check=True)
         return exe
+
+    def test_dictionary_compressed_metallib_image_roundtrips_and_shrinks(self):
+        # 48 realistic shader-like .metallib blobs sharing common AIR/ABI headers -> trains .zdict and compresses >60%
+        hdr = b'MTLB\x02\x00\x00\x00' + (b'dmsh_abi_tlab_header_struct_vertex_fragment_main0_' * 40)
+        names = {f'{i:016x}_b.metallib': hdr + f'shader_body_{i:04d}_'.encode() * 80 + bytes((i + j) % 251 for j in range(128)) for i in range(48)}
+        names['inputs.tsv'] = b'# head\ngame\t0100\ninputs\tabc\n'
+        raw_total = sum(len(v) for v in names.values())
+        shader_lib.write(names, str(self.image))
+        img = romfs.Image(self.image)
+        self.assertEqual(img.version, 2)
+        self.assertLess(self.image.stat().st_size, raw_total // 3, 'DMROMFS2 shader image should shrink by >65%')
+        if shutil.which('zstd'):
+            self.assertGreater(img.dict_size, 0, 'trained Zstd dictionary must be embedded in DMROMFS2 header')
+            self.assertTrue(any(img.entry(k)[5] & romfs.IMG_ENT_ZSTD_DICT for _, k in img.children(0)))
+        asked = sorted(names)
+        got = subprocess.run([self.reader(), self.image, *asked], capture_output=True, check=True).stdout
+        want = b''.join(names[n] + b'\n' for n in asked)
+        self.assertEqual(got, want)
 
     def test_the_host_finds_every_file_in_place(self):
         names = {f'{i:016x}_b.metallib': bytes([i % 251]) * (i * 37 + 1) for i in range(300)}

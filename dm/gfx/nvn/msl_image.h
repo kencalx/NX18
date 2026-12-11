@@ -1,5 +1,7 @@
-// A file inside a game's shader library image, <DM_MSL_DIR>/b-<chain>.img (dm/tools/shader_lib.py). The image is one flat folder in the RomFS image's format, read in place: one descriptor for the
-// whole library, a binary search by name, and a mapping of only the pages a shader's file lies on, since an iPhone without extended addressing has about 6 GB of address space to share with the game.
+// A file inside a game's shader library image, <DM_MSL_DIR>/b-<chain>.img (dm/tools/shader_lib.py).
+// The image is one flat folder in DMROMFS1 (raw mmap) or DMROMFS2 (optional Zstd + trained dictionary) format:
+// one descriptor for the whole library, binary search by name, and either page-aligned MAP_SHARED mmap (raw entries)
+// or direct pread + thread-local ZSTD_DCtx/ZSTD_DDict decompression (compressed entries, zero kernel VM-map lock contention).
 #pragma once
 #include "../../host/romfs_image.h"
 #include <sys/mman.h>
@@ -18,14 +20,31 @@ static const img_ent *msl_image_find(const romfs_img *m, const char *name) {
     return NULL;
 }
 
-// The file's bytes mapped read only: data and size are the file's, base and base_len what munmap takes. 0 on failure, with errno set (an empty file maps nothing: EINVAL)
-// MAP_SHARED: nothing writes through a read-only mapping, an image never changes in place (shader_lib.py publishes a new one by rename), and on a file this size a private mapping costs about 80 µs against 0.9 µs (Skyward Sword HD's 127 MB image)
-typedef struct { const void *data; size_t size; void *base; size_t base_len; } msl_map;
-static int msl_image_map(const romfs_img *m, const img_ent *x, msl_map *out) {
-    if (!x->b) { errno = EINVAL; return 0; }
+// The file's bytes in memory: data and size are the file's; msl_map_free() releases them (munmap when owned==0, free when owned==1).
+// 0 on failure, with errno set (an empty file maps nothing: EINVAL).
+typedef struct { const void *data; size_t size; void *base; size_t base_len; int owned; } msl_map;
+
+static inline void msl_map_free(msl_map *m) {
+    if (!m || !m->base) return;
+    if (m->owned) free(m->base);
+    else munmap(m->base, m->base_len);
+    m->base = NULL; m->data = NULL; m->size = 0; m->base_len = 0; m->owned = 0;
+}
+
+static int msl_image_map(romfs_img *m, const img_ent *x, msl_map *out) {
+    if (!m || !x || !x->b) { errno = EINVAL; return 0; }
+    if (x->flags & IMG_ENT_COMP_MASK) {
+        if (x->b > SIZE_MAX) { errno = ENOMEM; return 0; }
+        void *p = malloc((size_t)x->b);
+        if (!p) { errno = ENOMEM; return 0; }
+        ssize_t got = romfs_image_read_ent(m, x, p, (size_t)x->b, 0);
+        if (got != (ssize_t)x->b) { int e = errno ? errno : EIO; free(p); errno = e; return 0; }
+        out->base = p; out->base_len = (size_t)x->b; out->data = p; out->size = (size_t)x->b; out->owned = 1;
+        return 1;
+    }
     uint64_t delta = x->a % (uint64_t)getpagesize();
     void *p = mmap(NULL, (size_t)(x->b + delta), PROT_READ, MAP_SHARED, m->fd, (off_t)(x->a - delta));
     if (p == MAP_FAILED) return 0;
-    out->base = p; out->base_len = (size_t)(x->b + delta); out->data = (const char *)p + delta; out->size = (size_t)x->b;
+    out->base = p; out->base_len = (size_t)(x->b + delta); out->data = (const char *)p + delta; out->size = (size_t)x->b; out->owned = 0;
     return 1;
 }

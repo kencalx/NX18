@@ -4652,7 +4652,7 @@ void mtl_sub_begin(void) {
 
 static void rp_end_at(const char *fn, int line);
 static int rep_on(void);   // the present repeat (nvn_present_repeat.inc); DM_PRESENT_REPEAT=1 from an env file or the launch turns frame generation off
-static int fg_on(void); static void fg_shown(double t, int gen); static void fg_paced(double target, double end, int gen); static void fg_depth_seen(id<MTLTexture> t, int cleared, double clear); static void fg_velocity_seen(id<MTLTexture> t, int cleared); static int fg_depth_size_match(NSUInteger w, NSUInteger h);   // frame generation (nvn_framegen.inc)
+static int fg_on(void); static void fg_shown(double t, int gen); static void fg_paced(double target, double end, int gen); static void fg_depth_seen(id<MTLTexture> t, int cleared, double clear); static void fg_depth_pass_end(id<MTLTexture> t, uint32_t draws, const NSUInteger rect[4]); static void fg_velocity_seen(id<MTLTexture> t, int cleared); static int fg_depth_size_match(NSUInteger w, NSUInteger h);   // frame generation (nvn_framegen.inc)
 // Every render pass end names its call site in a pass dump (E <pass> pass ends in <function>:<line>): a pass that ends with no record of its own was found only by reading the code (Splatoon Raiders'
 // third boss stage, about 1,500 one-draw passes a frame on its ink map, dm/games/0400380020056000/README.md). The line is in the file that holds the function (this one or an .inc it includes), at the build the log came from
 #define rp_end() rp_end_at(__func__, __LINE__)
@@ -12877,9 +12877,11 @@ static void rt_mirror_flush(void) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
 }
 static __unsafe_unretained id g_mtk_tab_en;
+static id<MTLTexture> g_rp_fg_depth; static uint32_t g_rp_fg_draws; static NSUInteger g_rp_fg_rect[4];   // active depth attachment's draws & clamped viewport rect for frame generation
 static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_flush_pass(); { char st[96], pk[96]; PD("E %llu pass ends in %s:%d%s%s", g_stat_pass, fn, line, passdump() ? pass_site_text(g_pass_site, st, sizeof st) : "", passdump() ? pass_key_text(pk, sizeof pk) : ""); g_pk_vk[0] = g_pk_fk[0] = 0; g_pk_w = g_pk_h = g_pk_cf = g_pk_df = 0; }
     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
         [(id)g_enc setLabel:[NSString stringWithFormat:@"p%02llu %dx%d %s d%d", (unsigned long long)(g_stat_pass - base), g_el_w, g_el_h, g_el_key[0] ? g_el_key : "-", g_el_draws]]; }
+    if (g_rp_fg_depth) { fg_depth_pass_end(g_rp_fg_depth, g_rp_fg_draws, g_rp_fg_rect); g_rp_fg_depth = nil; g_rp_fg_draws = 0; }
     sd_finish(); g_ldc_mask = g_lfc_mask = g_lcv_mask = 0; g_ldc_ds_mask = 0; enc_r_end_pass(g_enc); g_gp_bw_l0 = g_bw_load; g_gp_bw_s0 = g_bw_store;   // the profile's per-pass ledger counts from the previous pass end, profiled or not
     g_enc = nil; g_mtk_tab_en = nil; g_vt_stage = -1; g_ad_pd = nil; g_ad_relaxed = 0; g_enc_geo_nocolor = 0; g_rt_merged = 0; g_rt_sub = 0; g_sm_pass = 0; g_fsp_pass = 0; ts_after(); ms_after();
     if (g_nubd && g_nubd >= ubd_lazy()) ubd_flush();   // the inline updates deferred in this pass, in order (see mtl_sub_update); across passes they wait for the next copy or dispatch (blit_raw)
@@ -13562,6 +13564,27 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     if (g_enc && ds_clear) fb_ds_note_write(ds_clear);
     args_dirty_soft_w(AW_PASS);   // the pass rule's blocks go; a block of this submission whose bindings hold is still good (args_xpass_ok)
     if (enc_label_on()) { id<MTLTexture> lt = pd.colorAttachments[0].texture ?: pd.depthAttachment.texture ?: pd.stencilAttachment.texture; g_el_w = (int)lt.width; g_el_h = (int)lt.height; g_el_draws = 0; g_el_key[0] = 0; }
+    g_rp_fg_depth = nil; g_rp_fg_draws = 0; memset(g_rp_fg_rect, 0, sizeof g_rp_fg_rect);
+    if (g_enc && fg_on() && pd.depthAttachment.texture && !pd.depthAttachment.level && !pd.depthAttachment.slice) {
+        id<MTLTexture> dt = pd.depthAttachment.texture;
+        if (dt.sampleCount == 1 && dt.textureType == MTLTextureType2D) {
+            g_rp_fg_depth = dt;
+            NSUInteger dtw = dt.width, dth = dt.height;
+            long rx0 = 0, ry0 = 0, rx1 = (long)dtw, ry1 = (long)dth;
+            if (R.has_sc) {
+                long sx0 = R.sc.x, sy0 = R.sc.y, sx1 = (long)R.sc.x + R.sc.w, sy1 = (long)R.sc.y + R.sc.h;
+                if (sx0 > rx0) rx0 = sx0;
+                if (sy0 > ry0) ry0 = sy0;
+                if (sx1 < rx1) rx1 = sx1;
+                if (sy1 < ry1) ry1 = sy1;
+            }
+            if (rx0 < 0) rx0 = 0;
+            if (ry0 < 0) ry0 = 0;
+            if (rx1 > (long)dtw) rx1 = (long)dtw;
+            if (ry1 > (long)dth) ry1 = (long)dth;
+            if (rx1 > rx0 && ry1 > ry0) { g_rp_fg_rect[0] = (NSUInteger)rx0; g_rp_fg_rect[1] = (NSUInteger)ry0; g_rp_fg_rect[2] = (NSUInteger)(rx1 - rx0); g_rp_fg_rect[3] = (NSUInteger)(ry1 - ry0); }
+        }
+    }
     if (g_enc && passdump() && pass_key_on()) {   // DM_NVN_PASS_KEY: the pass's targets; its first draw's shaders below (draw_)
         id<MTLTexture> ct = pd.colorAttachments[0].texture, dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture, lt = ct ?: dt;
         g_pk_w = lt ? (uint32_t)lt.width : 0; g_pk_h = lt ? (uint32_t)lt.height : 0; g_pk_cf = ct ? (uint32_t)ct.pixelFormat : 0; g_pk_df = dt ? (uint32_t)dt.pixelFormat : 0; g_pk_vk[0] = g_pk_fk[0] = 0;
@@ -13690,7 +13713,7 @@ static NSData *msl_data(NSString *path) {   // a file of the library, nil when i
     romfs_img *m; const img_ent *x = msl_image_file(path, &m);
     if (!x) return nil;
     NSMutableData *o = [NSMutableData dataWithLength:(NSUInteger)x->b];
-    return romfs_image_read(m->fd, o.mutableBytes, (size_t)x->b, (off_t)x->a) ? o : nil;
+    return romfs_image_read_ent(m, x, o.mutableBytes, (size_t)x->b, 0) == (ssize_t)x->b ? o : nil;
 }
 static NSString *exe_rel(const char *rel) {
     char buf[4096]; uint32_t n = sizeof buf;
@@ -14071,12 +14094,17 @@ static int lib_map(NSString *path, msl_map *m, NSError **err) {   // 1: *m maps 
     if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}]; return 0; }
     size_t len = (size_t)st.st_size; void *b = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
     if (b == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return 0; }
-    *m = (msl_map){b, len, b, len}; return 1;
+    *m = (msl_map){b, len, b, len, 0}; return 1;
 }
 static id<MTLLibrary> lib_from_file_(NSString *path, NSError **err) {
     msl_map m; if (!lib_map(path, &m, err)) return nil;
-    void *base = m.base; size_t base_len = m.base_len;
-    dispatch_data_t d = dispatch_data_create(m.data, m.size, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ munmap(base, base_len); });
+    dispatch_data_t d;
+    if (m.owned) {
+        d = dispatch_data_create(m.data, m.size, nil, DISPATCH_DATA_DESTRUCTOR_FREE);
+    } else {
+        void *base = m.base; size_t base_len = m.base_len;
+        d = dispatch_data_create(m.data, m.size, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ munmap(base, base_len); });
+    }
     return [g_dev newLibraryWithData:d error:err];
 }
 static char g_lib_path;
@@ -14093,7 +14121,7 @@ static uint64_t lib_sum(id<MTLLibrary> lib) {
     os_unfair_lock_lock(&g_lib_sum_lock); NSNumber *v = g_lib_sums[path]; os_unfair_lock_unlock(&g_lib_sum_lock);
     if (v) return v.unsignedLongLongValue;
     msl_map m; if (!lib_map(path, &m, NULL)) return 0;
-    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(m.data, (CC_LONG)m.size, h); munmap(m.base, m.base_len);
+    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(m.data, (CC_LONG)m.size, h); msl_map_free(&m);
     uint64_t sum; memcpy(&sum, h, sizeof sum); if (!sum) sum = 1;
     os_unfair_lock_lock(&g_lib_sum_lock); if (!g_lib_sums) g_lib_sums = [NSMutableDictionary dictionary]; g_lib_sums[path] = @(sum); os_unfair_lock_unlock(&g_lib_sum_lock);
     return sum;
@@ -27825,6 +27853,32 @@ static void fsm_attach(MTL4RenderPassDescriptor *pd) {
     static int once; if (!once++) MLOG("face-split draws merged by level: %d later face-split draws of the same level size joined the pass (first case pass %llu; DM_NVN_FACE_MERGE)", g_fsm_na, g_stat_pass + 1);
     PD("L %llu face-split draws of %d later targets joined this pass as attachments 1-%d", g_stat_pass + 1, g_fsm_na, g_fsm_na);
 }
+static inline void fg_rp_note_draw(void) {
+    if (!g_rp_fg_depth) return;
+    if (g_rp_fg_draws++ == 0) {
+        NSUInteger dtw = g_rp_fg_depth.width, dth = g_rp_fg_depth.height;
+        long rx0 = 0, ry0 = 0, rx1 = (long)dtw, ry1 = (long)dth;
+        if (S.has_vp) {
+            double vx0 = MIN((double)S.vp[0][0], (double)S.vp[0][0] + (double)S.vp[0][2]);
+            double vy0 = MIN((double)S.vp[0][1], (double)S.vp[0][1] + (double)S.vp[0][3]);
+            double vx1 = MAX((double)S.vp[0][0], (double)S.vp[0][0] + (double)S.vp[0][2]);
+            double vy1 = MAX((double)S.vp[0][1], (double)S.vp[0][1] + (double)S.vp[0][3]);
+            if (vx1 > vx0 && vy1 > vy0) { rx0 = (long)floor(vx0); ry0 = (long)floor(vy0); rx1 = (long)ceil(vx1); ry1 = (long)ceil(vy1); }
+        }
+        if (R.has_sc) {
+            long sx0 = R.sc.x, sy0 = R.sc.y, sx1 = (long)R.sc.x + R.sc.w, sy1 = (long)R.sc.y + R.sc.h;
+            if (sx0 > rx0) rx0 = sx0;
+            if (sy0 > ry0) ry0 = sy0;
+            if (sx1 < rx1) rx1 = sx1;
+            if (sy1 < ry1) ry1 = sy1;
+        }
+        if (rx0 < 0) rx0 = 0;
+        if (ry0 < 0) ry0 = 0;
+        if (rx1 > (long)dtw) rx1 = (long)dtw;
+        if (ry1 > (long)dth) ry1 = (long)dth;
+        if (rx1 > rx0 && ry1 > ry0) { g_rp_fg_rect[0] = (NSUInteger)rx0; g_rp_fg_rect[1] = (NSUInteger)ry0; g_rp_fg_rect[2] = (NSUInteger)(rx1 - rx0); g_rp_fg_rect[3] = (NSUInteger)(ry1 - ry0); }
+    }
+}
 // A joined draw on the open face-split pass, with the state the ops before it set: what draw_ does for a face-split draw (fsp_plan admits only a vertex and a fragment shader, no depth or
 // stencil target, no blending, logic operation, alpha test or storage writes). 1 drawn, 0 not (the replay draws it where it is), -1 the pass ended
 static int fsm_encode(id<MTL4RenderCommandEncoder> en, NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
@@ -27854,7 +27908,7 @@ static int fsm_encode(id<MTL4RenderCommandEncoder> en, NvProg *pr, const p_draw 
     encode_args((id<MTL4CommandEncoder>)(id)en, pr->sh[1], 1, 0);
     if ((id)g_enc != (id)en) return -1;   // binding upgraded a texture, which ended the pass (draw_)
     if (pr->sh[1]->has_bz) { g_draw_bz = bz_word(g_pass.cfmt); g_draw_rop = rop_word(g_pass.cfmt); bz_bind((id<MTL4CommandEncoder>)(id)en); }   // this draw's words, not the last draw_'s (g_pso_lmap is unset here: fsp_plan)
-    g_stat_draw++;
+    g_stat_draw++; fg_rp_note_draw();
     fsp_encode(en, (dw ? dw->prim : di->prim) == 5 ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle, dw, di);
     return 1;
 }
@@ -28173,7 +28227,7 @@ static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
     if (!g_mdxc.next || g_mdxc.next != g_exec_cur || !g_enc || g_mdxc.enc != (__bridge const void *)g_enc || g_mdxc.pass != g_stat_pass || g_mdxc.cnt != cnt || g_mdxc.i + 1 != i
         || passdump() || !mdx_find(dw ? dw->ind : di->ind, cnt, &out) || !out) return 0;
     if (dw) enc_r_draw_indirect(g_enc, g_mdxc.mp, out); else enc_r_draw_indexed_indirect(g_enc, g_mdxc.mp, g_mdxc.it, g_mdxc.ig, g_mdxc.il, out);
-    g_stat_draw++; g_mdx_fast++; g_mdxc.next = g_mdx_range ? g_exec_cur : g_exec_next; g_mdxc.i = i;
+    g_stat_draw++; fg_rp_note_draw(); g_mdx_fast++; g_mdxc.next = g_mdx_range ? g_exec_cur : g_exec_next; g_mdxc.i = i;
     return 1;
 }
 #include "nvn_feedback.inc"
@@ -29789,7 +29843,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
             if (g_vis_cur >= 0 && g_enc_vis != g_vis_cur + 1) { enc_r_visibility(en, MTLVisibilityResultModeCounting, (NSUInteger)g_vis_cur * 8); g_enc_vis = g_vis_cur + 1; }
         }
     }
-    g_stat_draw++;
+    g_stat_draw++; fg_rp_note_draw();
     if (g_gp_cur >= 0 && !g_gp_lab[g_gp_cur].vk[0]) {   // DM_NVN_GPUPROF: the pass's first draw's shaders, to tell passes of one shape apart
         if (pr->sh[0]) snprintf(g_gp_lab[g_gp_cur].vk, sizeof g_gp_lab[g_gp_cur].vk, "%.16s", pr->sh[0]->key); else strcpy(g_gp_lab[g_gp_cur].vk, "?");
         if (pr->sh[1]) snprintf(g_gp_lab[g_gp_cur].fk, sizeof g_gp_lab[g_gp_cur].fk, "%.16s", pr->sh[1]->key); }
@@ -31448,6 +31502,7 @@ static const char *cctx_fmt(const cctx_t *c, char *b, size_t n) {
 static const char *cctx_snap(void) { static char b[320]; cctx_t c = cctx_take(); return cctx_fmt(&c, b, sizeof b); }
 // When the game itself asks for 30 fps (pacing by the game's present interval, interval 2, hle_nvn.c) the display link runs at 30 Hz too: games whose logic counts frames, such as Engage, are not pulled up to 60 fps by the display link on iOS
 __attribute__((weak)) int nvn_game_fps(void) { return 60; }   // hle_nvn.c provides the strong definition
+__attribute__((weak)) int nvn_game_present_itv(void) { return 1; }   // hle_nvn.c provides the strong definition (last presented window interval)
 int mtl_fps_target(void) { static int env = -2; if (env == -2) { const char *e = getenv("DM_FPS"); env = e ? atoi(e) : -1; if (env != 30 && env != 60) env = -1; else MLOG("DM_FPS=%d: frame rate pinned by the test switch", env); }
     int g = nvn_game_fps(); return env > 0 ? env : g == 30 || g == 40 || g == 120 ? g : 60; }   // 40: a frame step in ticks of 1/120 s (hle_nvn.c fps_step_cap)
 // Hand a submission to the GPU in segments (DM_NVN_CUT=draw count, 0 = off; default 64): when the game holds back the next frame's submit until this frame's GPU work is done (The Legend of Zelda: Breath of the Wild: the main thread's nvnSyncWait on the fence of the frame just submitted),
@@ -34359,7 +34414,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     if (g_rescue_mode) want = 0;
     pthread_mutex_unlock(&g_pq_mu);
     int fps30 = want && mtl_fps_target() == 30, fg_keep = 0;
-    int fps60 = want && fg_on() && fg_120_on() && mtl_fps_target() == 60 && front_screen_capable_fps() >= 120 && (!g_present_link_env || want == 2);
+    int fps60 = want && fg_on() && fg_120_on() && mtl_fps_target() == 60 && nvn_game_present_itv() <= 1 && front_screen_capable_fps() >= 120 && (!g_present_link_env || want == 2);
     int fg_keep_120 = 0;
     if (fg_on()) {
         fg_keep = fps30 && link_30hz() && fg_keeps_60hz();   // frame generation (nvn_framegen.inc)
@@ -34582,19 +34637,26 @@ static uint64_t snap_take(id<MTLTexture> src, const int crop[4], id<MTLTexture> 
     if (g_snap_cropped == 1 && rg.size.width != src.width) MLOG("present snapshots: the copy takes the present's crop alone, %lux%lu at %lu,%lu of the %lux%lu window texture (DM_PRESENT_SNAP_WHOLE=1: the whole texture)",
                                                                (unsigned long)rg.size.width, (unsigned long)rg.size.height, (unsigned long)rg.origin.x, (unsigned long)rg.origin.y, (unsigned long)src.width, (unsigned long)src.height);
     [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:rg.origin sourceSize:rg.size toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:rg.origin];
-    if (fg_on()) fg_capture_present(ce, rg.size.width, rg.size.height);   // Switch 1 / non-DLSS/NDSR structural depth + velocity capture inside the snapshot blit encoder
+    id fg_keep[4] = {nil, nil, nil, nil};
+    int fg_captured = fg_on() ? fg_capture_present(ce, rg.size.width, rg.size.height, fg_keep) : 0;   // Switch 1 / non-DLSS/NDSR structural depth + velocity capture inside the snapshot blit encoder
     [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the game's next writes to its texture come after the copy (kept wide: a relaxed draw pass takes no consumer barrier, and its writes may be any stage)
     [ce endEncoding]; [cb endCommandBuffer];
     uint64_t v = ++g_snap_v;
+    MTL4CommitOptions *fg_opt = nil;
+    if (fg_captured) {   // Metal 4 command buffers retain nothing: keep captured game & ring textures alive until the snapshot command buffer completes
+        fg_opt = [MTL4CommitOptions new];
+        id k0 = fg_keep[0], k1 = fg_keep[1], k2 = fg_keep[2], k3 = fg_keep[3];
+        [fg_opt addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; (void)k0; (void)k1; (void)k2; (void)k3; }];
+    }
     if (rec_on() && g_rb_started) {   // a block of the encode thread's queue, behind the frame's work (see above)
         if (on_sub_thread()) rec_publish();   // what the submitting thread recorded outside a submission goes first
         rec_blk *b = rec_own_begin();
-        rec_t *r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = 0; r->a[1] = rec_obj(cb); r->a[2] = res_seq_now();
+        rec_t *r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = fg_opt ? rec_obj(fg_opt) : 0; r->a[1] = rec_obj(cb); r->a[2] = res_seq_now();
         r = rec_own_put(b, RO_SIGNAL, 1); r->a[0] = rec_obj(g_snap_ev); r->a[1] = v;
         r = rec_own_put(b, RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&g_snap_cmt; r->a[1] = v;
         rec_own_push(b);
     } else {
-        res_commit_lock(); Q4_COMMIT_TIMED("snap_take (the present snapshot's copy)", [g_q4 commit:&cb count:1]); [g_q4 signalEvent:g_snap_ev value:v]; res_commit_unlock();
+        res_commit_lock(); Q4_COMMIT_TIMED("snap_take (the present snapshot's copy)", if (fg_opt) [g_q4 commit:&cb count:1 options:fg_opt]; else [g_q4 commit:&cb count:1]); [g_q4 signalEvent:g_snap_ev value:v]; res_commit_unlock();
         atomic_store(&g_snap_cmt, v);
     }
     g_snap[k].ev = v;

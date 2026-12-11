@@ -30,11 +30,17 @@ static uint64_t romfs_id_mix(uint64_t h, const uint8_t *p, size_t n) {   // n mu
 static int romfs_id_of_image(const char *path, romfs_id *out) {
     memset(out, 0, sizeof *out);
     int fd = open(path, O_RDONLY); if (fd < 0) return 0;
-    struct stat st; uint8_t h[32]; uint64_t ioff, isz, hash = 0xcbf29ce484222325ull;
-    if (fstat(fd, &st) || pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h) { int e = errno ? errno : EINVAL; close(fd); errno = e; return 0; }
+    struct stat st; uint8_t h[48]; uint64_t ioff, isz, hash = 0xcbf29ce484222325ull;
+    if (fstat(fd, &st) || st.st_size < 32 || pread(fd, h, 32, 0) != 32) { int e = errno ? errno : EINVAL; close(fd); errno = e; return 0; }
+    size_t hdr_sz = 32;
+    if (!memcmp(h, "DMROMFS1", 8)) hdr_sz = 32;
+    else if (!memcmp(h, "DMROMFS2", 8)) {
+        hdr_sz = 48;
+        if (st.st_size < 48 || pread(fd, h + 32, 16, 32) != 16) { int e = errno ? errno : EINVAL; close(fd); errno = e; return 0; }
+    } else { close(fd); errno = EINVAL; return 0; }
     memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8);
-    if (memcmp(h, "DMROMFS1", 8) || ioff < sizeof h || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff) { close(fd); errno = EINVAL; return 0; }
-    hash = romfs_id_mix(hash, h, sizeof h);
+    if (ioff < hdr_sz || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff) { close(fd); errno = EINVAL; return 0; }
+    hash = romfs_id_mix(hash, h, hdr_sz);
     enum { CHUNK = 1 << 20 };
     uint8_t *buf = malloc(CHUNK + 8); if (!buf) { close(fd); errno = ENOMEM; return 0; }
     for (uint64_t at = 0; at < isz;) {

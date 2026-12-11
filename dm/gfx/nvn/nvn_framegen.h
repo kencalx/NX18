@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum {   // why a frame is shown without a generated frame before it (FG_GEN: it gets one)
     FG_GEN, FG_OFF, FG_UNSUPPORTED, FG_MAKING, FG_MOVIE, FG_MENU, FG_PERIOD, FG_LINK, FG_THERMAL, FG_BATTERY, FG_SHOT, FG_FPS, FG_NO_SNAP, FG_NO_UPSCALE,
@@ -174,4 +175,99 @@ static inline int fg_eco_power_why(int player_off, int eco, int th, int lp, int 
     }
     if (th >= 2 || hot_calm || rung >= 4) return FG_THERMAL;
     return 0;
+}
+
+// Switch 1 / non-upscaler present-time depth candidate (tracked per depth attachment across render passes).
+typedef struct {
+    uint64_t frame;
+    uint32_t draws;
+    uint64_t tw, th;
+    uint64_t rx, ry, rw, rh;
+} fg_depth_cand;
+
+// Select the scene depth candidate for fg_capture_present:
+// - Not stale: cur_frame <= c.frame + 1 (or c.frame >= cur_frame).
+// - Effective active rect (ex, ey, ew, eh) = (c.rw && c.rh) ? clamped (c.rx, c.ry, c.rw, c.rh) : (0, 0, c.tw, c.th).
+// - Size >= 320x180 and aspect ratio matches pw/ph within 10% (fabs(da - pa) <= pa * 0.1).
+// - Among eligible candidates from the newest eligible frame, picks the highest draw count (tie-breaking to newest slot index).
+// Returns the winning index in [0, n) or -1 if none qualify; writes (ex, ey, ew, eh) to out_rect[4] when non-NULL.
+static inline int fg_pick_present_depth(const fg_depth_cand *cands, int n, uint64_t cur_frame, uint64_t pw, uint64_t ph, uint64_t *out_rect) {
+    if (!cands || n <= 0 || !pw || !ph) return -1;
+    int best = -1;
+    uint64_t best_frame = 0;
+    uint32_t best_draws = 0;
+    uint64_t best_rect[4] = {0, 0, 0, 0};
+    double pa = (double)pw / (double)ph;
+    for (int i = 0; i < n; i++) {
+        const fg_depth_cand *c = &cands[i];
+        if (!c->tw || !c->th) continue;
+        if (cur_frame > c->frame && cur_frame - c->frame > 1) continue;
+        uint64_t ex = 0, ey = 0, ew = c->tw, eh = c->th;
+        if (c->rw && c->rh && c->rx < c->tw && c->ry < c->th) {
+            ex = c->rx; ey = c->ry;
+            ew = (c->rx + c->rw <= c->tw) ? c->rw : (c->tw - c->rx);
+            eh = (c->ry + c->rh <= c->th) ? c->rh : (c->th - c->ry);
+        }
+        if (ew < 320 || eh < 180) continue;
+        double da = (double)ew / (double)eh;
+        if (fabs(da - pa) > pa * 0.1) continue;
+        if (best < 0 || c->frame > best_frame ||
+            (c->frame == best_frame && c->draws >= best_draws)) {
+            best = i;
+            best_frame = c->frame;
+            best_draws = c->draws;
+            best_rect[0] = ex; best_rect[1] = ey;
+            best_rect[2] = ew; best_rect[3] = eh;
+        }
+    }
+    if (best >= 0 && out_rect) {
+        out_rect[0] = best_rect[0]; out_rect[1] = best_rect[1];
+        out_rect[2] = best_rect[2]; out_rect[3] = best_rect[3];
+    }
+    return best;
+}
+
+// Whether 60 -> 120 Hz ProMotion frame generation is allowed by env switches and fixed-rate game policy.
+// Actual 120 Hz link promotion in link_sync() additionally requires nvn_game_present_itv() <= 1 and mtl_fps_target() == 60.
+static inline int fg_120_allowed(const char *env_120, const char *env_mode, int fixed_rate) {
+    if (env_120 && *env_120) return !strcmp(env_120, "1");
+    if (env_mode && !strcmp(env_mode, "120")) return 1;
+    if (env_mode && !strcmp(env_mode, "eco")) return 0;
+    if (!env_mode || !*env_mode || !strcmp(env_mode, "60")) return fixed_rate ? 1 : 0;
+    return fixed_rate ? 1 : 0;
+}
+
+// Parse DM_FRAMEGEN_HOST_MOTION: returns 1 when unset/empty/"1"/"on"/"auto", 0 when "0"/"off", -1 when malformed.
+static inline int fg_host_motion_parse(const char *env) {
+    if (!env || !*env || !strcmp(env, "1") || !strcmp(env, "on") || !strcmp(env, "auto")) return 1;
+    if (!strcmp(env, "0") || !strcmp(env, "off")) return 0;
+    return -1;
+}
+
+// Compute 3-level luma pyramid dimensions for the host Metal 4 GPU motion estimator:
+// L0: aspect-preserving, capped at <= 480x270, minimum 32x18, even dimensions.
+// L1: max(16, (L0+1)/2), L2: max(8, (L1+1)/2).
+static inline void fg_me_pyramid_dims(uint64_t cw, uint64_t ch, uint64_t out_w[3], uint64_t out_h[3]) {
+    if (!cw || !ch) {
+        if (out_w) { out_w[0] = 32; out_w[1] = 16; out_w[2] = 8; }
+        if (out_h) { out_h[0] = 18; out_h[1] = 16; out_h[2] = 8; }
+        return;
+    }
+    double s = 1.0;
+    if (cw > 480) { double sx = 480.0 / (double)cw; if (sx < s) s = sx; }
+    if (ch > 270) { double sy = 270.0 / (double)ch; if (sy < s) s = sy; }
+    uint64_t w0 = (uint64_t)llround((double)cw * s) & ~1ull;
+    uint64_t h0 = (uint64_t)llround((double)ch * s) & ~1ull;
+    if (w0 < 32) w0 = 32;
+    if (h0 < 18) h0 = 18;
+    if (w0 > 480) w0 = 480;
+    if (h0 > 270) h0 = 270;
+    uint64_t w1 = (w0 + 1) / 2, h1 = (h0 + 1) / 2;
+    if (w1 < 16) w1 = 16;
+    if (h1 < 16) h1 = 16;
+    uint64_t w2 = (w1 + 1) / 2, h2 = (h1 + 1) / 2;
+    if (w2 < 8) w2 = 8;
+    if (h2 < 8) h2 = 8;
+    if (out_w) { out_w[0] = w0; out_w[1] = w1; out_w[2] = w2; }
+    if (out_h) { out_h[0] = h0; out_h[1] = h1; out_h[2] = h2; }
 }

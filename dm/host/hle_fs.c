@@ -20,7 +20,18 @@
 #include "game_cvar.h"
 #include "save_sync.h"
 
-// Every take-over in this file runs on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury)
+// Path-based take-overs in this file run on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury).
+// Pure handle-only / no-op hooks with tiny (< 256 B) stack frames use HLE_FORCE_DIRECT to avoid dm_bigstack_enter overhead.
+#ifndef HLE_FORCE_DIRECT
+#ifdef __APPLE__
+#define HLE_FORCE_DIRECT(mangled, why, ret, cname, ...)                                            \
+    static ret cname(__VA_ARGS__);                                                                 \
+    __attribute__((used, section("__DATA,swforce"))) static const hle_force_ent hle_force_##cname = {mangled, (void *)cname, why}; \
+    static ret cname(__VA_ARGS__)
+#else
+#define HLE_FORCE_DIRECT(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
+#endif
+#endif
 #undef HLE_FORCE
 #define HLE_FORCE HLE_FORCE_BIG
 
@@ -157,8 +168,16 @@ static const char *envdir(const char *var, const char *rel, char *buf, size_t n)
 // reclone (reclone after a refused commit), guestname (write the guest name after a rename), renameback (rename rollback) fail with ENOSPC for the first <count> times (default 1),
 // to check "no exit, committed version unchanged, next commit works" (tests/t_fs.c 6). Without the variable it costs one getenv
 static int dm_fs_test_fail(const char *pt) {
+    static int none_frozen = 0;
+    if (__atomic_load_n(&none_frozen, __ATOMIC_RELAXED)) return 0;
     static pthread_mutex_t fail_mu = PTHREAD_MUTEX_INITIALIZER;
-    static char spec[256]; static int cnt[8]; const char *e = getenv("DM_TEST_FS_FAILAT"); if (!e || !e[0]) return 0;
+    static char spec[256]; static int cnt[8];
+    const char *e = getenv("DM_TEST_FS_FAILAT");
+    if (!e || !e[0]) {
+        // Once host_preload() has initialized the process (g_t0_ns != 0, after env.txt is applied), freeze the absent state so gameplay never polls getenv; standalone unit tests keep g_t0_ns == 0 so dynamic setenv("DM_TEST_FS_FAILAT", ...) still works.
+        if (g_t0_ns != 0) __atomic_store_n(&none_frozen, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
     pthread_mutex_lock(&fail_mu);
     if (strcmp(spec, e)) { strlcpy(spec, e, sizeof spec); memset(cnt, 0, sizeof cnt); }   // a new set of injections starts counting from zero
     size_t L = strlen(pt); int k = 0;
@@ -207,11 +226,11 @@ static int64_t img_find(const romfs_img *m, const char *rest) {
 // 'ParallelDecompThread' busy all session on an iPhone (about 1.7 cores, CPU 2-7 W against 1 W) with no red line in the log to say why. The file is still served as it is.
 // Returns 2 for such a file whose bytes do not start as its name promises (a file shorter than the head included), 1 for one whose bytes do; 0 for a file whose name promises
 // no format, an empty one (the NSP script's check leaves those out too), or one whose bytes cannot be read (an I/O error is not damage: the game's own read reports it)
-static int img_head_check(const romfs_img *m, const img_ent *x, uint32_t *head) {
+static int img_head_check(romfs_img *m, const img_ent *x, uint32_t *head) {
     const char *nm = m->names + x->name; uint8_t h[4] = {0};
     if (!x->type || !x->b || x->nlen < 3 || strncasecmp(nm + x->nlen - 3, ".zs", 3)) return 0;
     size_t n = x->b < sizeof h ? (size_t)x->b : sizeof h;
-    if (!romfs_image_read(m->fd, h, n, (off_t)x->a)) return 0;
+    if (romfs_image_read_ent(m, x, h, n, 0) != (ssize_t)n) return 0;
     *head = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];   // in file order, as the log prints it
     return n == sizeof h && (*head == 0x28b52ffdu || (*head & 0xf0ffffffu) == 0x502a4d18u) ? 1 : 2;
 }
@@ -688,7 +707,7 @@ static void game_cvar_mount(const char *name) {
     else if (g_mnt[i].img) { int64_t k = img_find(g_mnt[i].img, file); const img_ent *x = k >= 0 ? &g_mnt[i].img->e[k] : NULL;
         if (!x) absent = 1;
         else if (x->type && x->b >= sizeof orig) on = (ssize_t)sizeof orig;
-        else if (x->type && romfs_image_read(g_mnt[i].img->fd, orig, (size_t)x->b, (off_t)x->a)) on = (ssize_t)x->b;
+        else if (x->type && romfs_image_read_ent(g_mnt[i].img, x, orig, (size_t)x->b, 0) == (ssize_t)x->b) on = (ssize_t)x->b;
         else err = x->type ? errno : EISDIR; }
     if (on == (ssize_t)sizeof orig) { LOG("[RED] fs rom:%s: larger than %zu bytes; the game reads its own cvars", file, sizeof orig); return; }
     if (on < 0 && !absent) { LOG("[RED] fs rom:%s: cannot read the game's own file (errno %d); the game reads its own cvars", file, err); return; }
@@ -1123,7 +1142,7 @@ HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → t
 HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size from the ExtendDeviceSaveData record or control.nacp", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return save_size_get(size, journal, 1); }
 HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: record the new size beside DM_SAVE", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { return save_size_extend(1, size, journal); }
 // The restore flag marks save data the system restored from a backup (cloud save data backup), which a game may check once and then clear with the commit option below; the host never restores
-HLE_FORCE("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", "fsp-srv; save data restored from a backup: never", Result, h_fs_RestoreFlag, uint8_t *out, const char *name) { (void)name; *out = 0; return RES_OK; }
+HLE_FORCE_DIRECT("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", "fsp-srv; save data restored from a backup: never", Result, h_fs_RestoreFlag, uint8_t *out, const char *name) { (void)name; *out = 0; return RES_OK; }
 static _Atomic uint64_t g_save_commits;   // number of successful commits (used by the front end when going to background to wait for "the game's current save has been committed")
 uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
 // The last successful commit, on CLOCK_MONOTONIC (it keeps counting while the device sleeps); 0 before the first. The in-game menu's header says "Saved 2 min ago" from it
@@ -1271,7 +1290,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
         if (k < 0) return err_res("open", path);
         if (!g_mnt[mi].img->e[k].type) return RES_PATH_NOT_FOUND;
         if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
-        const romfs_img *im = g_mnt[mi].img; img_ent *ent = &im->e[k];   // a damaged file is named once, at its first open, and its opens are counted (img_damaged_open)
+        romfs_img *im = g_mnt[mi].img; img_ent *ent = &im->e[k];   // a damaged file is named once, at its first open, and its opens are counted (img_damaged_open)
         uint8_t fl = __atomic_load_n(&ent->flags, __ATOMIC_RELAXED); uint32_t head = 0;
         if (!(fl & IMG_ENT_HEAD_READ)) { int c = img_head_check(im, ent, &head); if (c) fl = __atomic_or_fetch(&ent->flags, IMG_ENT_HEAD_READ | (c == 2 ? IMG_ENT_BAD_HEAD : 0), __ATOMIC_RELAXED); }
         if (fl & (IMG_ENT_DAMAGED | IMG_ENT_BAD_HEAD)) {
@@ -1309,20 +1328,82 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request(); h = FH_IN(h);
+// Cold diagnostics extracted out-of-line so h_fs_ReadFile keeps a tiny (< 160 B) stack frame and runs directly without dm_bigstack_enter.
+__attribute__((noinline)) static ssize_t fs_read_img_cached(romfs_img *im, void *buf, size_t sz, uint64_t off) {
+    return romfs_image_pread_cached(im, buf, sz, off);
+}
+__attribute__((noinline)) static ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
+    return romfs_image_read_ent(im, x, buf, sz, off);
+}
+__attribute__((noinline)) static void fs_read_log_reprep(void *buf, size_t sz, size_t got) {
+    static _Atomic int once;
+    if (!once++) LOG("[fs] ReadFile into %p+%#zx: the destination was write-protected again during the read, prepared again at +%#zx (first case)", buf, sz, got);
+}
+__attribute__((noinline)) static void fs_read_log_efault(void *buf, size_t sz, size_t got) {
+    int e = errno;
+    vm_address_t ra = (vm_address_t)((uint8_t *)buf + got);
+    vm_size_t rs = 0;
+    vm_region_basic_info_data_64_t vi;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj);
+    LOG("[RED] fs ReadFile into %p+%#zx failed at +%#zx (EFAULT): VM region %#lx+%#lx protection %d%s", buf, sz, got, (unsigned long)ra, (unsigned long)rs, kr == KERN_SUCCESS ? vi.protection : -1, kr == KERN_SUCCESS ? "" : " (none)");
+    errno = e;
+}
+__attribute__((noinline)) static void fs_read_log_fslog(uint64_t h, int64_t off, const void *buf, size_t got) {
+    pthread_mutex_lock(&g_fslog_lock);
+    static int hash_on = -1;
+    if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
+    uint64_t fh = 0xcbf29ce484222325ull;
+    if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((const uint8_t *)buf)[i]) * 0x100000001b3ull;
+    if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf, (unsigned long long)fh);
+    else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf);
+    pthread_mutex_unlock(&g_fslog_lock);
+}
+__attribute__((noinline)) static void fs_read_log_meter(uint64_t h, int64_t off, size_t got) {
+    static uint64_t n, bytes, next_b = 64 << 20;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&m);
+    n++; bytes += got;
+    if (bytes >= next_b || n % 1000 == 0) {
+        LOG("fs read total: %llu reads %.1f MiB (this one: fd %d offset %#llx length %#zx)", n, bytes / 1048576.0, (int)h, off, got);
+        if (bytes >= next_b) next_b += 64 << 20;
+    }
+    pthread_mutex_unlock(&m);
+}
+HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request(); h = FH_IN(h);
     if (!out) return RES_FAIL;
     if (!h || (sz && !buf)) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
     size_t got = 0; int reprep = 0, fd = -1; int64_t base = 0;
+    romfs_img *im = NULL;
+    const img_ent *ent = NULL;
     if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
         int mi = 0; const img_ent *x = img_handle_ent(h, &mi);
         if (!x || !x->type) { *out = 0; return RES_FAIL; }
-        fd = g_mnt[mi].img->fd; base = (int64_t)x->a;
+        im = g_mnt[mi].img; ent = x; fd = im->fd; base = (int64_t)x->a;
         sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - (uint64_t)off) < sz ? (size_t)(x->b - (uint64_t)off) : sz;
     } else {
         if (h >= sizeof g_fmode || off < 0) { *out = 0; return RES_FAIL; }
         fd = (int)h;
     }
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
+    if (__builtin_expect(ent && (ent->flags & IMG_ENT_COMP_MASK), 0)) {
+        if (sz > 0) {
+            ssize_t zr;
+            while ((zr = fs_read_img_zstd(im, ent, buf, sz, (uint64_t)off)) < 0 && errno == EFAULT && reprep++ < 8) {
+                fs_read_log_reprep(buf, sz, 0);
+                dm_guest_write_prepare(buf, sz);
+            }
+            if (zr < 0) return err_res("pread", "fd");
+            got = (size_t)zr;
+        }
+        goto read_done;
+    }
+    if (im && sz > 0 && sz <= ROMFS_CACHE_MAX_READ) {
+        ssize_t cr = fs_read_img_cached(im, buf, sz, (uint64_t)base + (uint64_t)off);
+        if (cr >= 0) { got = (size_t)cr; goto read_done; }
+        if (cr == -1) return err_res("pread", "fd");
+    }
     while (got < sz) {
         if ((uint64_t)base + (uint64_t)off > (uint64_t)INT64_MAX || got > (size_t)(INT64_MAX - (base + off))) { *out = got; return RES_FAIL; }
         ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, base + off + (int64_t)got);
@@ -1331,30 +1412,17 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
             // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2
             // at 60 fps lost one read this way in two of three runs on the Mac (0x2c000 bytes of pool pages, protection read-only), never at 30 fps, where uploads come half as often
             if (errno == EFAULT && reprep++ < 8) {
-                static _Atomic int once; if (!once++) LOG("[fs] ReadFile into %p+%#zx: the destination was write-protected again during the read, prepared again at +%#zx (first case)", buf, sz, got);
+                fs_read_log_reprep(buf, sz, got);
                 dm_guest_write_prepare((uint8_t *)buf + got, sz - got); continue; }
-            if (errno == EFAULT) {   // the destination is not writable host memory: say where, with the protection of its VM region
-                int e = errno; vm_address_t ra = (vm_address_t)((uint8_t *)buf + got); vm_size_t rs = 0; vm_region_basic_info_data_64_t vi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
-                kern_return_t kr = vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj);
-                LOG("[RED] fs ReadFile into %p+%#zx failed at +%#zx (EFAULT): VM region %#lx+%#lx protection %d%s", buf, sz, got, (unsigned long)ra, (unsigned long)rs, kr == KERN_SUCCESS ? vi.protection : -1, kr == KERN_SUCCESS ? "" : " (none)");
-                errno = e; }
+            if (errno == EFAULT) fs_read_log_efault(buf, sz, got);   // the destination is not writable host memory: say where, with the protection of its VM region
             return err_res("pread", "fd"); }
         if (r == 0) break;
         got += r;
     }
+read_done:
     *out = got;
-    if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire) && g_fslog) { pthread_mutex_lock(&g_fslog_lock);
-        static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
-        uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
-        if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf, (unsigned long long)fh);
-        else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf);
-        pthread_mutex_unlock(&g_fslog_lock); }
-    if (g_flag.fs) {   // Read metering: print a line every 64 MiB accumulated or every 1000 reads
-        static uint64_t n, bytes, next_b = 64 << 20; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-        pthread_mutex_lock(&m); n++; bytes += got;
-        if (bytes >= next_b || n % 1000 == 0) { LOG("fs read total: %llu reads %.1f MiB (this one: fd %d offset %#llx length %#zx)", n, bytes / 1048576.0, (int)h, off, got); if (bytes >= next_b) next_b += 64 << 20; }
-        pthread_mutex_unlock(&m);
-    }
+    if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire) && g_fslog) fs_read_log_fslog(h, off, buf, got);
+    if (g_flag.fs) fs_read_log_meter(h, off, got);
     return RES_OK;
 }
 // A save fd's transaction read lock, taken; *stale: the fd was opened before a rollback swapped out its work tree (commit_mount_locked), so what it writes would land in the
@@ -1394,7 +1462,7 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
     }
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", Result, h_fs_GetFileSize, int64_t *out, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
+HLE_FORCE_DIRECT("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", Result, h_fs_GetFileSize, int64_t *out, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
     if (!h || !out) return RES_FAIL;
     if (IMG_H(h)) { const img_ent *x = img_handle_ent(h, NULL); if (!x || !x->type) return RES_FAIL; *out = (int64_t)x->b; return RES_OK; }
     if (h >= sizeof g_fmode) return RES_FAIL;
@@ -1412,12 +1480,12 @@ HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)
     errno = e;
     return err_res("ftruncate", "fd");
 }
-HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request(); (void)h; return RES_OK; }
-HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
+HLE_FORCE_DIRECT("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request(); (void)h; return RES_OK; }
+HLE_FORCE_DIRECT("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
     if (!h || IMG_H(h) || h >= sizeof g_fmode) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0; an image entry holds no descriptor
     atomic_store_explicit(&g_fmode[(int)h], 0, memory_order_relaxed); atomic_store(&g_ftxn[(int)h], 0); atomic_store(&g_fgen[(int)h], 0);
     close((int)h); }
-HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_IN(h); return IMG_H(h) ? MODE_READ : h < sizeof g_fmode ? atomic_load_explicit(&g_fmode[(int)h], memory_order_relaxed) : 0; }
+HLE_FORCE_DIRECT("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_IN(h); return IMG_H(h) ? MODE_READ : h < sizeof g_fmode ? atomic_load_explicit(&g_fmode[(int)h], memory_order_relaxed) : 0; }
 
 // ---------- Path operations ----------
 HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftruncate", Result, h_fs_CreateFile, const char *path, int64_t sz) { dm_thread_service_request();
@@ -1489,14 +1557,14 @@ HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively d
     return RES_OK;
 }
 // file data cache (a global read cache in the fs process): the host reads through the page cache and leaves the buffer unused
-HLE_FORCE("_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", "fsp-srv global read cache; unused by the host", void, h_fs_EnableGlobalCache, void *buf, size_t sz) { (void)buf; (void)sz; }
-HLE_FORCE("_ZN2nn2fs32EnableDefaultGlobalFileDataCacheEPvm", "fsp-srv default global read cache; unused by the host", void, h_fs_EnableDefGlobalCache, void *buf, size_t sz) { (void)buf; (void)sz; }
+HLE_FORCE_DIRECT("_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", "fsp-srv global read cache; unused by the host", void, h_fs_EnableGlobalCache, void *buf, size_t sz) { (void)buf; (void)sz; }
+HLE_FORCE_DIRECT("_ZN2nn2fs32EnableDefaultGlobalFileDataCacheEPvm", "fsp-srv default global read cache; unused by the host", void, h_fs_EnableDefGlobalCache, void *buf, size_t sz) { (void)buf; (void)sz; }
 // the same cache for one file (SDK 11, Big Brain Academy: Brain vs. Brain; the game does not read the result)
-HLE_FORCE("_ZN2nn2fs29EnableIndividualFileDataCacheEPKcPvm", "fsp-srv read cache for one file; unused by the host", Result, h_fs_EnableFileCache, const char *path, void *buf, size_t sz) {
+HLE_FORCE_DIRECT("_ZN2nn2fs29EnableIndividualFileDataCacheEPKcPvm", "fsp-srv read cache for one file; unused by the host", Result, h_fs_EnableFileCache, const char *path, void *buf, size_t sz) {
     (void)path; (void)buf; (void)sz; return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs30DisableIndividualFileDataCacheEPKc", "fsp-srv read cache for one file; unused by the host", void, h_fs_DisableFileCache, const char *path) { (void)path; }
-HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache; unused by the host (DRAGON QUEST XI S's nninitStartup turns it off again after its start-up thread)", void, h_fs_DisableGlobalCache, void) {}
+HLE_FORCE_DIRECT("_ZN2nn2fs30DisableIndividualFileDataCacheEPKc", "fsp-srv read cache for one file; unused by the host", void, h_fs_DisableFileCache, const char *path) { (void)path; }
+HLE_FORCE_DIRECT("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache; unused by the host (DRAGON QUEST XI S's nninitStartup turns it off again after its start-up thread)", void, h_fs_DisableGlobalCache, void) {}
 // SDK 11 (Metroid Dread): delete an empty directory
 HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
     HP_ACCESS(path, 0, 1); RW();
@@ -1671,16 +1739,16 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom → host RomFS directory (
 }
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (SDK 19 overload with an index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
 // ReadFile without the bytes-read output: the read must be complete; a short read (past the end of file) is returned as a failure
-HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), must read in full", Result, h_fs_ReadFileExact, uint64_t h, int64_t off, void *buf, size_t sz) {
+HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), must read in full", Result, h_fs_ReadFileExact, uint64_t h, int64_t off, void *buf, size_t sz) {
     size_t got = 0; Result r = h_fs_ReadFile(&got, h, off, buf, sz);
     if (r != RES_OK) return r;
     if (got != sz) { LOG("fs ReadFile short read: fd %d offset %lld wanted %zu got %zu", (int)FH_IN(h), (long long)off, sz, got); return RES_FAIL; }
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE", "fsp-srv → pread(2) (overload with read options, which the host ignores)", Result, h_fs_ReadFileOpt,
+HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE", "fsp-srv → pread(2) (overload with read options, which the host ignores)", Result, h_fs_ReadFileOpt,
           size_t *out, uint64_t h, int64_t off, void *buf, size_t sz, const void *opt) { (void)opt; return h_fs_ReadFile(out, h, off, buf, sz); }
 // With read options and no bytes-read output: must read in full, like h_fs_ReadFileExact. Unhooked, the SDK's own reads the host's handle as a FileAccessor* (SD GUNDAM G GENERATION CROSS RAYS)
-HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE", "fsp-srv → pread(2), must read in full (overload with read options, which the host ignores)", Result, h_fs_ReadFileExactOpt,
+HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE", "fsp-srv → pread(2), must read in full (overload with read options, which the host ignores)", Result, h_fs_ReadFileExactOpt,
           uint64_t h, int64_t off, void *buf, size_t sz, const void *opt) { (void)opt; return h_fs_ReadFileExact(h, off, buf, sz); }
 HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count (filtered by the mode given at open, read position untouched)", Result, h_fs_DirCount, int64_t *out, uint64_t hh) { dm_thread_service_request();
     if (!hh || !out) { if (out) *out = 0; return RES_FAIL; }
@@ -1704,6 +1772,6 @@ HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv
     *out = n; return RES_OK;
 }
 // File system access log and thread priority: on the real device both ask fsp-srv (the access log switch lives in the service); the host has no access log and priority does not affect pread
-HLE_FORCE("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-srv; file read priority, ignored by the host", void, h_fs_SetPrio, int prio) { (void)prio; }
-HLE_FORCE("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }
-HLE_FORCE("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLog, void) { return 0; }
+HLE_FORCE_DIRECT("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-srv; file read priority, ignored by the host", void, h_fs_SetPrio, int prio) { (void)prio; }
+HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }
+HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLog, void) { return 0; }

@@ -9,15 +9,16 @@ Contents
   4. dav1d
   5. libvpx
   6. stb_vorbis
-  7. nvn.h
-  8. deko3d
-  9. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
-  10. MiniEngine pixel packing
-  11. FidelityFX FSR 1.0
-  12. AstralChain-Dynamic-FPS v1.1.1
-  13. Ryujinx shader translator 1.3.2
-  14. SPIRV-Cross
-  15. Switch Button Icons and Controls
+  7. Zstandard (zstd) v1.5.7
+  8. nvn.h
+  9. deko3d
+  10. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
+  11. MiniEngine pixel packing
+  12. FidelityFX FSR 1.0
+  13. AstralChain-Dynamic-FPS v1.1.1
+  14. Ryujinx shader translator 1.3.2
+  15. SPIRV-Cross
+  16. Switch Button Icons and Controls
 
 ==============================================================================
 1. nxnative
@@ -253,7 +254,46 @@ ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-7. nvn.h
+7. Zstandard (zstd) v1.5.7
+By Meta Platforms, Inc. and affiliates. License: BSD-3-Clause.
+https://github.com/meta/zstd
+
+Decompresses Zstandard-packed shader libraries (including trained dictionaries) and seekable block-Zstandard RomFS images at load time.
+------------------------------------------------------------------------------
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+8. nvn.h
 By h1k421. License: MIT.
 
 The NVN type definitions the graphics layer is built on (dm/gfx/nvn/include/nvn.h).
@@ -280,7 +320,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-8. deko3d
+9. deko3d
 By fincs. License: zlib.
 https://github.com/devkitPro/deko3d
 
@@ -309,7 +349,7 @@ redistribute it freely, subject to the following restrictions:
    distribution.
 
 ==============================================================================
-9. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
+10. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
 By Intel Corporation. License: Apache-2.0.
 https://github.com/GameTechDev/CMAA2
 
@@ -539,7 +579,7 @@ More info:       https://github.com/GameTechDev/CMAA2
    limitations under the License.
 
 ==============================================================================
-10. MiniEngine pixel packing
+11. MiniEngine pixel packing
 By Microsoft. License: MIT.
 https://github.com/Microsoft/DirectX-Graphics-Samples
 
@@ -573,7 +613,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-11. FidelityFX FSR 1.0
+12. FidelityFX FSR 1.0
 By Advanced Micro Devices, Inc. License: MIT.
 https://github.com/GPUOpen-Effects/FidelityFX-FSR
 
@@ -598,7 +638,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-12. AstralChain-Dynamic-FPS v1.1.1
+13. AstralChain-Dynamic-FPS v1.1.1
 By yogesh1239. License: MIT.
 https://github.com/yogesh1239/AstralChain-Dynamic-FPS
 
@@ -624,7 +664,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-13. Ryujinx shader translator 1.3.2
+14. Ryujinx shader translator 1.3.2
 By Ryujinx Team and Contributors. License: MIT.
 https://github.com/Ryubing
 
@@ -642,17 +682,17 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-14. SPIRV-Cross
+15. SPIRV-Cross
 By The Khronos Group Inc. License: Apache-2.0.
 https://github.com/KhronosGroup/SPIRV-Cross
 
 Converts the translated shaders to the Metal Shading Language on the Mac. The code it writes, with its helper functions, is compiled into the app's shader libraries.
 ------------------------------------------------------------------------------
 
-The same license text as under 9. CMAA2 (Conservative Morphological Anti-Aliasing 2.3) above.
+The same license text as under 10. CMAA2 (Conservative Morphological Anti-Aliasing 2.3) above.
 
 ==============================================================================
-15. Switch Button Icons and Controls
+16. Switch Button Icons and Controls
 By Zacksly. License: CC BY 3.0.
 https://zacksly.itch.io
 

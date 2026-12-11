@@ -23,8 +23,31 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 HEAD = struct.Struct('<8sQQQ')
+HEAD2 = struct.Struct('<8sQQQQQ')
 ENT = struct.Struct('<QQIHBB')
 MAGIC = b'DMROMFS1'
+MAGIC2 = b'DMROMFS2'
+IMG_ENT_DAMAGED = 0x01
+IMG_ENT_ZSTD = 0x10
+IMG_ENT_ZSTD_DICT = 0x20
+IMG_ENT_ZSTD_BLK = 0x40
+IMG_ENT_COMP_MASK = IMG_ENT_ZSTD | IMG_ENT_ZSTD_DICT | IMG_ENT_ZSTD_BLK
+IMG_ZBLK_RAW_BIT = 1 << 63
+ZDICT_MAX = 4 << 20
+ZBLK_MIN = 4096
+ZBLK_MAX = 1 << 20
+
+
+def _zstd():
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        try:
+            from backports import zstd   # type: ignore[import-not-found]
+            return zstd
+        except ImportError:
+            return None
 
 
 class Image:
@@ -35,21 +58,54 @@ class Image:
             head = f.read(HEAD.size)
             if len(head) < HEAD.size: raise ValueError(f'invalid RomFS image header: {path}')
             magic, off, size, count = HEAD.unpack(head)
-            if magic != MAGIC or not 0 < count <= 0xffffffff or off < HEAD.size or off > self.stat.st_size or size != self.stat.st_size - off or count > size // ENT.size:
+            if magic == MAGIC:
+                self.version, hdr_sz, self.dict_off, self.dict_size = 1, HEAD.size, 0, 0
+            elif magic == MAGIC2:
+                extra = f.read(HEAD2.size - HEAD.size)
+                if len(extra) < HEAD2.size - HEAD.size: raise ValueError(f'invalid RomFS image header: {path}')
+                self.version, hdr_sz = 2, HEAD2.size
+                self.dict_off, self.dict_size = struct.unpack('<QQ', extra)
+            else:
                 raise ValueError(f'invalid RomFS image header: {path}')
+            if not 0 < count <= 0xffffffff or off < hdr_sz or off > self.stat.st_size or size != self.stat.st_size - off or count > size // ENT.size:
+                raise ValueError(f'invalid RomFS image header: {path}')
+            if self.dict_size:
+                if self.dict_size > ZDICT_MAX or self.dict_off < hdr_sz or self.dict_off > off or self.dict_size > off - self.dict_off:
+                    raise ValueError(f'invalid RomFS image dictionary range: {path}')
+            elif self.dict_off:
+                raise ValueError(f'invalid RomFS image dictionary range: {path}')
+            self.data_end = off
+            self._dict_bytes = None
+            self._zstd_dict = None
             f.seek(off); self.index = f.read(size)
         if len(self.index) != size: raise ValueError(f'incomplete RomFS image: {path}')
         self.count, self.pool = count, count * ENT.size
         next_child = 1
         for k in range(count):
             a, b, no, nl, t, flags = self.entry(k)
-            if no + nl > size - self.pool or t > 1 or flags > t or (k == 0 and (t or nl)):   # flags: 1 on a damaged file (romfs_image.py), 0 otherwise
+            if no + nl > size - self.pool or t > 1 or (k == 0 and (t or nl)):
                 raise ValueError(f'invalid RomFS image entry {k}: {path}')
+            if not t:
+                if flags: raise ValueError(f'invalid RomFS image entry {k}: {path}')
+            elif self.version == 1:
+                if flags > IMG_ENT_DAMAGED: raise ValueError(f'invalid RomFS image entry {k}: {path}')
+            else:
+                comp = flags & IMG_ENT_COMP_MASK
+                if (flags & ~(IMG_ENT_DAMAGED | IMG_ENT_COMP_MASK)) or (comp and (comp & (comp - 1))):
+                    raise ValueError(f'invalid RomFS image entry {k}: {path}')
+                if comp == IMG_ENT_ZSTD_DICT and not self.dict_size:
+                    raise ValueError(f'invalid RomFS image entry {k}: {path}')
             name = self.name(k)
             if k and (not nl or nl > 0x300 or b'\0' in name or b'/' in name or b'\\' in name or name in (b'.', b'..')):
                 raise ValueError(f'invalid RomFS image name: {path}')
             if t:
-                if a < HEAD.size or a > off or b > off - a: raise ValueError(f'invalid RomFS image file range: {path}')
+                comp = flags & IMG_ENT_COMP_MASK
+                if not comp:
+                    if a < hdr_sz or a > off or b > off - a: raise ValueError(f'invalid RomFS image file range: {path}')
+                elif comp in (IMG_ENT_ZSTD, IMG_ENT_ZSTD_DICT):
+                    if not b or a < hdr_sz or a > off or off - a < 4: raise ValueError(f'invalid RomFS image file range: {path}')
+                else:
+                    if not b or a < hdr_sz or a > off or off - a < 8: raise ValueError(f'invalid RomFS image file range: {path}')
             else:
                 if a != next_child or a <= k or a > count or b > count - a: raise ValueError(f'invalid RomFS image tree: {path}')
                 next_child += b
@@ -58,6 +114,52 @@ class Image:
             a, b, _, _, t, _ = self.entry(k)
             if not t and any(self.name(j - 1) >= self.name(j) for j in range(a + 1, a + b)):
                 raise ValueError(f'unsorted or duplicate RomFS image names: {path}')
+
+    def zstd_dict(self):
+        if not self.dict_size: return None
+        if self._zstd_dict is None:
+            z = _zstd()
+            if z is None: raise RuntimeError('reading a DMROMFS2 image needs Python 3.14+ compression.zstd or backports.zstd')
+            with builtins.open(self.path, 'rb') as f:
+                f.seek(self.dict_off); self._dict_bytes = f.read(self.dict_size)
+            self._zstd_dict = z.ZstdDict(self._dict_bytes)
+        return self._zstd_dict
+
+    def decode_entry(self, fd, k):
+        a, b, _, _, t, flags = self.entry(k)
+        if not t: raise IsADirectoryError(self.path)
+        comp = flags & IMG_ENT_COMP_MASK
+        if not comp:
+            return _pread(fd, b, a) if b else b''
+        z = _zstd()
+        if z is None: raise RuntimeError('reading a DMROMFS2 image needs Python 3.14+ compression.zstd or backports.zstd')
+        if comp in (IMG_ENT_ZSTD, IMG_ENT_ZSTD_DICT):
+            slen, = struct.unpack('<I', _pread(fd, 4, a))
+            if not slen or a + 4 + slen > self.data_end: raise ValueError(f'corrupt zstd entry in {self.path}')
+            raw = _pread(fd, slen, a + 4)
+            dd = self.zstd_dict() if comp == IMG_ENT_ZSTD_DICT else None
+            out = z.decompress(raw, zstd_dict=dd) if dd is not None else z.decompress(raw)
+            if len(out) != b: raise ValueError(f'zstd size mismatch in {self.path}: got {len(out)}, want {b}')
+            return out
+        if comp == IMG_ENT_ZSTD_BLK:
+            bsz, nblk = struct.unpack('<II', _pread(fd, 8, a))
+            if bsz < ZBLK_MIN or bsz > ZBLK_MAX or (bsz & (bsz - 1)) or nblk != (b + bsz - 1) // bsz:
+                raise ValueError(f'corrupt block-zstd entry in {self.path}')
+            tbl = struct.unpack(f'<{nblk}Q', _pread(fd, nblk * 8, a + 8))
+            data_start = a + 8 + nblk * 8
+            out = bytearray()
+            prev = 0
+            for bi, word in enumerate(tbl):
+                is_raw = bool(word & IMG_ZBLK_RAW_BIT)
+                end = word & ~IMG_ZBLK_RAW_BIT
+                if end < prev or data_start + end > self.data_end: raise ValueError(f'corrupt block table in {self.path}')
+                chunk = _pread(fd, end - prev, data_start + prev)
+                expect = min(bsz, b - bi * bsz)
+                dec = chunk if is_raw else z.decompress(chunk)
+                if len(dec) != expect: raise ValueError(f'block-zstd size mismatch in {self.path}')
+                out += dec; prev = end
+            return bytes(out)
+        raise ValueError(f'unknown compression flags {flags:#x} in {self.path}')
 
     def entry(self, k): return ENT.unpack_from(self.index, k * ENT.size)
     def name(self, k):
@@ -91,7 +193,7 @@ def _image(path, identity): return Image(path) if is_image(path) else None
 
 def is_image(path):
     try:
-        with builtins.open(path, 'rb') as f: return f.read(8) == MAGIC
+        with builtins.open(path, 'rb') as f: return f.read(8) in (MAGIC, MAGIC2)
     except (OSError, TypeError): return False
 
 
@@ -152,9 +254,14 @@ class _File(io.RawIOBase):
         backing = descriptors.get(image.path) if descriptors is not None else None
         open_flags = _os.O_RDONLY | getattr(_os, 'O_BINARY', 0)
         self.fd = _os.dup(backing[1]) if backing is not None and backing[0] == _identity(image.stat) else _os.open(image.path, open_flags)
-        self.start, self.length = image.entry(k)[:2]
+        self.image, self.k = image, k
+        self.start, self.length, _, _, _, self.flags = image.entry(k)
+        self.comp = self.flags & IMG_ENT_COMP_MASK
+        self._buf = None
+        self._blk_hdr = None
+        self._blk_cache = (-1, b'')
         self.pos = 0
-        _fd_ranges[self.fd] = (self.start, self.length)
+        _fd_ranges[self.fd] = (self.start, self.length, self.comp, image, k)
     def readable(self): return True
     def seekable(self): return True
     def fileno(self): return self.fd
@@ -163,19 +270,51 @@ class _File(io.RawIOBase):
         pos = offset + (self.pos if whence == 1 else self.length if whence == 2 else 0)
         if whence not in (0, 1, 2) or pos < 0: raise ValueError('invalid seek')
         self.pos = pos; return pos
+    def _read_comp(self, n):
+        if self.comp == IMG_ENT_ZSTD_BLK:
+            if self._blk_hdr is None:
+                bsz, nblk = struct.unpack('<II', _pread(self.fd, 8, self.start))
+                if bsz < ZBLK_MIN or bsz > ZBLK_MAX or (bsz & (bsz - 1)) or nblk != (self.length + bsz - 1) // bsz:
+                    raise ValueError(f'corrupt block-zstd entry in {self.image.path}')
+                tbl = struct.unpack(f'<{nblk}Q', _pread(self.fd, nblk * 8, self.start + 8))
+                self._blk_hdr = (bsz, nblk, tbl, self.start + 8 + nblk * 8)
+            bsz, nblk, tbl, data_start = self._blk_hdr
+            z = _zstd()
+            if z is None: raise RuntimeError('reading a DMROMFS2 image needs Python 3.14+ compression.zstd or backports.zstd')
+            out = bytearray()
+            rem, cur = n, self.pos
+            while rem > 0:
+                bi, in_blk = divmod(cur, bsz)
+                blk_len = min(bsz, self.length - bi * bsz)
+                take = min(rem, blk_len - in_blk)
+                if self._blk_cache[0] == bi:
+                    block = self._blk_cache[1]
+                else:
+                    prev = 0 if bi == 0 else (tbl[bi - 1] & ~IMG_ZBLK_RAW_BIT)
+                    word = tbl[bi]; is_raw = bool(word & IMG_ZBLK_RAW_BIT); end = word & ~IMG_ZBLK_RAW_BIT
+                    if end < prev or data_start + end > self.image.data_end: raise ValueError(f'corrupt block table in {self.image.path}')
+                    raw = _pread(self.fd, end - prev, data_start + prev)
+                    block = raw if is_raw else z.decompress(raw)
+                    if len(block) != blk_len: raise ValueError(f'block-zstd size mismatch in {self.image.path}')
+                    self._blk_cache = (bi, block)
+                out += block[in_blk:in_blk + take]
+                cur += take; rem -= take
+            return bytes(out)
+        if self._buf is None: self._buf = self.image.decode_entry(self.fd, self.k)
+        return self._buf[self.pos:self.pos + n]
     def read(self, size=-1):
         self._checkClosed()
         rem = max(0, self.length - self.pos)
         n = rem if size is None or size < 0 else min(size, rem)
         if not n: return b''
-        data = _pread(self.fd, n, self.start + self.pos)
+        data = self._read_comp(n) if self.comp else _pread(self.fd, n, self.start + self.pos)
         self.pos += len(data)
         return data
     def readinto(self, buffer):
         self._checkClosed()
         size = min(len(buffer), max(0, self.length - self.pos))
         if not size: return 0
-        data = _pread(self.fd, size, self.start + self.pos)
+        data = self._read_comp(size) if self.comp else _pread(self.fd, size, self.start + self.pos)
         buffer[:len(data)] = data; self.pos += len(data)
         return len(data)
     def close(self):
@@ -365,14 +504,45 @@ class _Map:
     def __exit__(self, *args): self.close()
 
 
+class _BytesMap:
+    """Read-only mmap-compatible buffer over decompressed DMROMFS2 entry bytes."""
+    def __init__(self, data):
+        self._data = data; self.length = len(data); self.pos = 0; self.view = memoryview(data)
+    def __buffer__(self, flags): return self.view
+    def __len__(self): return self.length
+    def __getitem__(self, key):
+        value = self.view[key]
+        return value.tobytes() if isinstance(key, slice) else value
+    def __contains__(self, value): return self._data.find(value) >= 0
+    def find(self, value, start=0, end=None): return self._data.find(value, start, end)
+    def rfind(self, value, start=0, end=None): return self._data.rfind(value, start, end)
+    def index(self, value, start=0, end=None): return self._data.index(value, start, end)
+    def size(self): return self.length
+    def tell(self): return self.pos
+    def seek(self, offset, whence=0):
+        pos = offset + (self.pos if whence == 1 else self.length if whence == 2 else 0)
+        if whence not in (0, 1, 2) or not 0 <= pos <= self.length: raise ValueError('invalid mmap seek')
+        self.pos = pos
+    def read(self, size=-1):
+        end = self.length if size < 0 else min(self.length, self.pos + size)
+        data = self[self.pos:end]; self.pos = end; return data
+    def close(self): self.view.release()
+    def __enter__(self): return self
+    def __exit__(self, *args): self.close()
+
+
 class _Mmap:
     @staticmethod
     def mmap(fd, length, *args, **kwargs):
         if fd not in _fd_ranges: return _mmap.mmap(fd, length, *args, **kwargs)
         if sys.version_info < (3, 12): raise RuntimeError('RomFS image archive scans require Python 3.12 or newer')
         if args or kwargs.get('access', _mmap.ACCESS_READ) != _mmap.ACCESS_READ: raise ValueError('RomFS mappings are read-only')
-        start, size = _fd_ranges[fd]; offset = kwargs.get('offset', 0)
+        start, size, comp, image, k = _fd_ranges[fd]; offset = kwargs.get('offset', 0)
         if offset < 0 or offset > size or (length and length > size - offset): raise ValueError('mapping exceeds RomFS file')
+        if comp:
+            full = image.decode_entry(fd, k)
+            end = offset + (length or size - offset)
+            return _BytesMap(full[offset:end])
         return _Map(fd, start + offset, length or size - offset)
     def __getattr__(self, name): return getattr(_mmap, name)
 mmap = _Mmap()

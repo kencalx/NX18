@@ -50,6 +50,15 @@ gen/dav1d/%.o: $(DAV1D)/% $(DAV1D_H) ../mac/min_os.mk
 	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) -fvisibility=hidden -fomit-frame-pointer -fno-align-functions -I$(DAV1D) -I$(DAV1D)/include -I$(DAV1D)/config -c $< -o $@
 $(DAV1D_LIB): $(DAV1D_OBJ)
 	rm -f $@; ar rcs $@ $^
+# Third party: Meta's Zstandard single-file decoder (zstddeclib.c + zstd.h, v1.5.7) for DMROMFS2 shader library and seekable RomFS decompression on macOS and iOS.
+ZSTD=../third_party/zstd
+ZSTD_OBJ=gen/zstd/zstddeclib.o
+ZSTD_LIB=gen/zstd/libzstd.a
+$(ZSTD_OBJ): $(ZSTD)/zstddeclib.c $(ZSTD)/zstd.h $(ZSTD)/zstd_errors.h ../mac/min_os.mk
+	@mkdir -p $(dir $@)
+	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) -I$(ZSTD) -c $< -o $@
+$(ZSTD_LIB): $(ZSTD_OBJ)
+	rm -f $@; ar rcs $@ $^
 # NO_DAV1D=1 (the iOS build: dm/ios/tools/gen_build.py and compile_check.py) leaves dav1d out of the host: every supported iPhone and iPad (iPhone 18 on, iPad with M3 on) decodes
 # AV1 in hardware, so hle_movie_av1.c (DM_NO_DAV1D) has VideoToolbox only. Every Mac build keeps it: an M1 or M2 Mac has no AV1 decoder
 ifeq ($(NO_DAV1D),1)
@@ -83,7 +92,7 @@ FORCE:
 # the same flags (as clang's one-step compile and link gives each of its jobs the whole line) and its dSYM made from the objects, as clang does after its own link. Each object
 # lists the headers its source read (-MMD; -MP: a removed header is no error), so an edit rebuilds the objects that include it and the link; the Makefile (CFLAGS, these lines)
 # rebuilds them all. The generated headers come first (order-only: the dependency files name them for the sources that read them). The NSP script builds gen/<id>/dmhost and takes it
-HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
+HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) -DDM_ZSTD=1 -I$(ZSTD) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
 # Profile-guided optimization of the host's C / ObjC (docs/development.md, PGO): the committed profile dm/pgo/host.profdata (dm/tools/pgo.py trains and merges it), the one
 # build option NX18_PGO (environment or make variable): unset or 1 = use the profile when it is there and this toolchain reads it; 0 = off; gen = the training build, instrumented
 # (-fprofile-instr-generate; pgo.c writes the counts). Only the host's own objects take it, not libvpx or dav1d. A stale profile only warns (-Wprofile-instr-out-of-date: the functions
@@ -135,8 +144,8 @@ $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
-$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(PGO_STAMP) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(HOST_FRAMEWORKS) $(MENU_LIBS)
+$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(PGO_STAMP) Makefile ../mac/min_os.mk
+	clang $(HOST_CFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(HOST_FRAMEWORKS) $(MENU_LIBS)
 	dsymutil $@
 ifneq ($(strip $(GAME)),)
 -include $(HOST_OBJ:.o=.d)

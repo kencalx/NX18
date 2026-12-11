@@ -11,6 +11,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         private readonly Dictionary<SetBindingPair, TextureDefinition> _images;
         private readonly Dictionary<int, MemoryDefinition> _localMemories;
         private readonly Dictionary<int, MemoryDefinition> _sharedMemories;
+        private int _nextLocalMemoryId;
 
         public IReadOnlyDictionary<int, BufferDefinition> ConstantBuffers => _constantBuffers;
         public IReadOnlyDictionary<int, BufferDefinition> StorageBuffers => _storageBuffers;
@@ -85,10 +86,24 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
         public int AddLocalMemory(MemoryDefinition definition)
         {
-            int id = _localMemories.Count;
+            int id = _nextLocalMemoryId++;
             _localMemories.Add(id, definition);
 
             return id;
+        }
+
+        // nxnative: LocalMemoryTrim removes an unused local_memory array or shrinks its declared length to the highest live word.
+        public bool RemoveLocalMemory(int id)
+        {
+            return _localMemories.Remove(id);
+        }
+
+        public void ResizeLocalMemory(int id, int arrayLength)
+        {
+            if (_localMemories.TryGetValue(id, out MemoryDefinition existing))
+            {
+                _localMemories[id] = new MemoryDefinition(existing.Name, existing.Type, arrayLength, existing.ZeroInit);
+            }
         }
 
         public int AddSharedMemory(MemoryDefinition definition)

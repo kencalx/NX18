@@ -37,22 +37,36 @@ static int location_name_from_tz(const char *s, char out[LOCATION_NAME_SIZE]) {
 // Device location name (char[0x24], NUL-terminated, zero-filled): an IANA name ("Asia/Tokyo", "UTC"), as a Switch reports it.
 // Honors a valid TZ override first (main.c sets TZ=UTC for DM_FIXED_TIME, and unit tests set TZ); otherwise queries CoreFoundation
 // (CFTimeZoneCopySystem, sandbox-safe on both macOS and iOS) and falls back to "UTC".
+static pthread_mutex_t g_sys_loc_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_sys_loc_ready;
+static char g_sys_loc[LOCATION_NAME_SIZE];
+
 static void device_location_name(char out[LOCATION_NAME_SIZE]) {
     if (location_name_from_tz(getenv("TZ"), out)) return;
-    memset(out, 0, LOCATION_NAME_SIZE);
-    CFTimeZoneRef tz = CFTimeZoneCopySystem();
-    if (tz) {
-        CFStringRef name = CFTimeZoneGetName(tz);
-        char buf[LOCATION_NAME_SIZE];
-        if (name && CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8) &&
-            buf[0] && (strchr(buf, '/') || !strcmp(buf, "UTC") || !strcmp(buf, "GMT"))) {
-            strlcpy(out, !strcmp(buf, "GMT") ? "UTC" : buf, LOCATION_NAME_SIZE);
-            CFRelease(tz);
-            return;
+    if (!atomic_load_explicit(&g_sys_loc_ready, memory_order_acquire)) {
+        pthread_mutex_lock(&g_sys_loc_mu);
+        if (!atomic_load_explicit(&g_sys_loc_ready, memory_order_relaxed)) {
+            char cached[LOCATION_NAME_SIZE];
+            memset(cached, 0, sizeof cached);
+            int found = 0;
+            CFTimeZoneRef tz = CFTimeZoneCopySystem();
+            if (tz) {
+                CFStringRef name = CFTimeZoneGetName(tz);
+                char buf[LOCATION_NAME_SIZE];
+                if (name && CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8) &&
+                    buf[0] && (strchr(buf, '/') || !strcmp(buf, "UTC") || !strcmp(buf, "GMT"))) {
+                    strlcpy(cached, !strcmp(buf, "GMT") ? "UTC" : buf, sizeof cached);
+                    found = 1;
+                }
+                CFRelease(tz);
+            }
+            if (!found) memcpy(cached, "UTC", 4);
+            memcpy(g_sys_loc, cached, sizeof g_sys_loc);
+            atomic_store_explicit(&g_sys_loc_ready, 1, memory_order_release);
         }
-        CFRelease(tz);
+        pthread_mutex_unlock(&g_sys_loc_mu);
     }
-    memcpy(out, "UTC", 4);
+    memcpy(out, g_sys_loc, LOCATION_NAME_SIZE);
 }
 HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device time zone name → host time zone (IANA name)", Result, h_time_LocName, char *out) {
     if (!out) return RES_FAIL;

@@ -15,7 +15,7 @@ cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=i
 # The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the library it depends on (libvpx: its objects go to gen/vpx):
 # header paths keep this order, so the host's headers are found first
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
-lines.sort(key=lambda t: any(a.startswith('gen/vpx/') for a in t))
+lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/zstd/')) for a in t))
 if any('third_party/dav1d' in a for t in lines for a in t): sys.exit('gen_build: dav1d in the iOS compile commands (dm/host/Makefile NO_DAV1D=1 should leave it out)')
 srcs, incs, defs, fws = [], [], [], []
 pgo_gen, pgo_use = False, None   # the Makefile's PGO choice (NX18_PGO): the training build's instrumentation, or the profile its host objects use

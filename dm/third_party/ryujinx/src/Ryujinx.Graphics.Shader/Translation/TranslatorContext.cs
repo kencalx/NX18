@@ -324,6 +324,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                 funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
             }
 
+            // nxnative: drop dead local_memory stores and shrink/remove unused local_memory arrays before codegen
+            LocalMemoryTrim.RunPass(cfgs, resourceManager);
+
             // nxnative: after the lowering passes, on the shared memory accesses the code generator will see, with every function translated (a call follows its callee)
             SharedMemoryFence.RunPass(funcs, functions.Length, hfm, Definitions.Stage, usedFeatures);
 

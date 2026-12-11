@@ -296,7 +296,12 @@ def main():
     print(f'pack: {len(es)} entries, {total} bytes', flush=True)
     apfs = {root: fs_type(root) == b'apfs' for root in {src for _, src in maps}}
     disabled = '; '.join(f'reuse off for {arc}: not APFS' for arc, src in maps if not apfs[src])
-    flags = [not e.name.lower().endswith(store) if store else True for e in es]   # each file's deflate flag
+    def _is_zstd_img(src):
+        if not src or not src.lower().endswith('.img'): return False
+        try:
+            with open(src, 'rb') as f: return f.read(8) == b'DMROMFS2'
+        except OSError: return False
+    flags = [False if _is_zstd_img(e.path) else (not e.name.lower().endswith(store) if store else True) for e in es]   # each file's deflate flag (DMROMFS2 .img files are already Zstd-compressed)
     files = {e.name: fingerprint(e, f) for e, f in zip(es, flags) if e.st and stat.S_ISREG(e.st.st_mode)}
     part, tmp, ipart = a.out + '.partial', a.out + '.clone', a.out + '.idx.partial'
     for path in (part, tmp, ipart):

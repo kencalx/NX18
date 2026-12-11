@@ -132,6 +132,16 @@ static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> 
 static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> t, sampler s, float3 c, uint a, bias b) { float k = exp2(float(b.value)); return t.sample(s, c, a, gradientcube(dm_ddx(c) * k, dm_ddy(c) * k)); }
 static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> t, sampler s, float3 c, uint a, level l) { return t.sample(s, c, a, l); }
 static inline __attribute__((always_inline)) float dm_qs(depthcube_array<float> t, sampler s, float3 c, uint a, gradientcube g) { return t.sample(s, c, a, g); }
+template<typename T> static inline __attribute__((always_inline)) float dm_calc_unclamped_lod(texture2d<T> t, sampler s, float2 c) { (void)s; float2 dims = float2(float(t.get_width()), float(t.get_height())); float2 gx = dm_ddx(c) * dims, gy = dm_ddy(c) * dims; return 0.5f * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20f)); }
+template<typename T> static inline __attribute__((always_inline)) float dm_calc_clamped_lod(texture2d<T> t, sampler s, float2 c) { return clamp(dm_calc_unclamped_lod(t, s, c), 0.0f, float(max(t.get_num_mip_levels(), 1u) - 1u)); }
+template<typename T> static inline __attribute__((always_inline)) float dm_calc_unclamped_lod(texture2d_array<T> t, sampler s, float2 c) { (void)s; float2 dims = float2(float(t.get_width()), float(t.get_height())); float2 gx = dm_ddx(c) * dims, gy = dm_ddy(c) * dims; return 0.5f * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20f)); }
+template<typename T> static inline __attribute__((always_inline)) float dm_calc_clamped_lod(texture2d_array<T> t, sampler s, float2 c) { return clamp(dm_calc_unclamped_lod(t, s, c), 0.0f, float(max(t.get_num_mip_levels(), 1u) - 1u)); }
+static inline __attribute__((always_inline)) float dm_calc_unclamped_lod(depth2d<float> t, sampler s, float2 c) { (void)s; float2 dims = float2(float(t.get_width()), float(t.get_height())); float2 gx = dm_ddx(c) * dims, gy = dm_ddy(c) * dims; return 0.5f * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20f)); }
+static inline __attribute__((always_inline)) float dm_calc_clamped_lod(depth2d<float> t, sampler s, float2 c) { return clamp(dm_calc_unclamped_lod(t, s, c), 0.0f, float(max(t.get_num_mip_levels(), 1u) - 1u)); }
+static inline __attribute__((always_inline)) float dm_calc_unclamped_lod(depth2d_array<float> t, sampler s, float2 c) { (void)s; float2 dims = float2(float(t.get_width()), float(t.get_height())); float2 gx = dm_ddx(c) * dims, gy = dm_ddy(c) * dims; return 0.5f * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20f)); }
+static inline __attribute__((always_inline)) float dm_calc_clamped_lod(depth2d_array<float> t, sampler s, float2 c) { return clamp(dm_calc_unclamped_lod(t, s, c), 0.0f, float(max(t.get_num_mip_levels(), 1u) - 1u)); }
+template<typename T> static inline __attribute__((always_inline)) float dm_calc_unclamped_lod(texture3d<T> t, sampler s, float3 c) { (void)s; float3 dims = float3(float(t.get_width()), float(t.get_height()), float(t.get_depth())); float3 gx = dm_ddx(c) * dims, gy = dm_ddy(c) * dims; return 0.5f * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20f)); }
+template<typename T> static inline __attribute__((always_inline)) float dm_calc_clamped_lod(texture3d<T> t, sampler s, float3 c) { return clamp(dm_calc_unclamped_lod(t, s, c), 0.0f, float(max(t.get_num_mip_levels(), 1u) - 1u)); }
 '''
 
 
@@ -207,11 +217,21 @@ def _adapt_varying(expr, vt, ft, wrap=False):
     return f'{ft}({cur}, {pad})'
 
 
-def gradient_samples(src, allow_discard=False, allow_scmp_lvl0=False):
+def gradient_samples(src, allow_discard=False, allow_scmp_lvl0=False, allow_calc_lod=False):
     """every X.sample(args) as dm_qs(X, args); refuses derivatives and the sampling calls a kernel cannot take as they are.
     When allow_discard is True, leaves discard_fragment() for compose() to lower via dm_killed.
     When allow_scmp_lvl0 is True, rewrites implicit-LOD .sample_compare(args) to .sample_compare(args, level(0)), placing
-    level(0) before any trailing int2/int3 texel offset argument as Metal requires."""
+    level(0) before any trailing int2/int3 texel offset argument as Metal requires.
+    When allow_calc_lod is True, rewrites X.calculate_clamped_lod(args) / X.calculate_unclamped_lod(args) to
+    dm_calc_clamped_lod(X, args) / dm_calc_unclamped_lod(X, args) using 2x2 quad gradients."""
+    if allow_calc_lod and ('calculate_clamped_lod' in src or 'calculate_unclamped_lod' in src):
+        lod_out, lod_pos = [], 0
+        for m in re.finditer(r'\.(calculate_(?:un)?clamped_lod)\s*\(', src):
+            if m.start() < lod_pos: continue
+            r = _receiver(src, m.start())
+            fn = 'dm_calc_clamped_lod' if m.group(1) == 'calculate_clamped_lod' else 'dm_calc_unclamped_lod'
+            lod_out.append(src[lod_pos:r]); lod_out.append(f'{fn}({src[r:m.start()]}, '); lod_pos = m.end()
+        src = ''.join(lod_out) + src[lod_pos:]
     ban = r'\b(dfdx|dfdy|fwidth|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\(' if allow_discard else r'\b(dfdx|dfdy|fwidth|discard_fragment|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\('
     if re.search(ban, src):
         raise ValueError('pc: the pixel shader takes derivatives, discards or uses SIMD-group functions')
@@ -243,15 +263,60 @@ def _colour_slot(attr):
     if m is None: raise ValueError('pc: a colour output not understood: ' + attr)
     return m[1]
 
+_STRUCT_MEMBER_RE = re.compile(r'\s*(\w+) (\w+)(?: ?\[(\d+)\])? \[\[([^\]]*)\]\](?: ?\[(\d+)\])?;')
+
+
 def _struct(src, name):
     m = re.search(r'\nstruct %s\n\{\n(.*?)\n\};' % name, src, re.S)
     if not m: raise ValueError('pc: no struct ' + name)
     rows = []
     for ln in m.group(1).split('\n'):
-        a = re.fullmatch(r'\s*(\w+) (\w+)(?: \[(\d+)\])? \[\[([^\]]*)\]\];', ln)
-        if not a: raise ValueError('pc: a member not understood: ' + ln.strip()[:60])
-        rows.append((a[1], a[2], a[3], [x.strip() for x in a[4].split(',')]))
+        a = _STRUCT_MEMBER_RE.fullmatch(ln)
+        if not a or (a[3] and a[5]): raise ValueError('pc: a member not understood: ' + ln.strip()[:60])
+        rows.append((a[1], a[2], a[3] or a[5], [x.strip() for x in a[4].split(',')]))
     return rows
+
+
+def _strip_struct_attrs(src, name, drop_attrs):
+    """Remove attributes in drop_attrs from members of struct <name> in src, leaving other lines untouched."""
+    m = re.search(r'\nstruct %s\n\{\n(.*?)\n\};' % name, src, re.S)
+    if not m: return src
+    lines = []
+    for ln in m.group(1).split('\n'):
+        a = _STRUCT_MEMBER_RE.fullmatch(ln)
+        if a:
+            attrs = [x.strip() for x in a[4].split(',')]
+            if any(x in drop_attrs for x in attrs):
+                kept = [x for x in attrs if x not in drop_attrs]
+                arr = a[3] or a[5]
+                if kept:
+                    arr_s = f' [{arr}]' if arr else ''
+                    lines.append(f'    {a[1]} {a[2]} [[{", ".join(kept)}]]{arr_s};')
+                else:
+                    arr_s = f' [{arr}]' if arr else ''
+                    lines.append(f'    {a[1]} {a[2]}{arr_s};')
+                continue
+        lines.append(ln)
+    return src[:m.start(1)] + '\n'.join(lines) + src[m.end(1):]
+
+
+def _is_const_zero_member(src, name):
+    """Return True iff every write to .<name> in src assigns literal 0 / 0u (or none exist) and main0_out is never non-empty brace-initialized."""
+    body = re.sub(r'\nstruct main0_out\n\{\n.*?\n\};', '', src, flags=re.S)
+    if re.search(r'\bmain0_out\s*(?:\w+\s*=\s*)?\{(?!\s*\})', body):
+        return False
+    for m in re.finditer(rf'\.{re.escape(name)}\b', body):
+        rstart = _receiver(body, m.start())
+        pre = body[:rstart].rstrip()
+        if pre.endswith(('++', '--', '&')):
+            return False
+        after = body[m.end():]
+        if re.match(r'\s*(?:\+\+|--|[+\-*/%&|^]=|<<=|>>=)', after):
+            return False
+        if re.match(r'\s*=(?!=)', after):
+            if not re.match(r'\s*=\s*(?:0u?|uint\(\s*0u?\s*\)|int\(\s*0\s*\))\s*;', after):
+                return False
+    return True
 
 
 def _drop_fragment_entries(src):
@@ -282,12 +347,22 @@ def compose(vs_src, fs_src):
             pulled = dmsh_pull._drop_entries(vs_src, ('main0',))
         else:
             raise ValueError(f'pc: no pulling entry: {info}')
-    if re.search(r'\[\[(clip_distance|render_target_array_index|viewport_array_index)\]\]', pulled): raise ValueError('pc: the vertex shader writes clip distances or a layer')
     vouts = _struct(pulled, 'main0_out')
     pos = [n for t, n, a, at in vouts if 'position' in at]
     if len(pos) != 1: raise ValueError('pc: no position')
+    clip_members = []
+    zero_vout_members = []
+    drop_vout_attrs = set()
     vloc = {}
     for t, n, a, at in vouts:
+        if 'clip_distance' in at:
+            if t != 'float': raise ValueError('pc: the vertex shader writes clip distances or a layer')
+            clip_members.append((n, int(a) if a else None))
+            drop_vout_attrs.add('clip_distance')
+        for la in ('viewport_array_index', 'render_target_array_index'):
+            if la in at:
+                if a: raise ValueError('pc: the vertex shader writes clip distances or a layer')
+                zero_vout_members.append((n, la))
         for x in at:
             u = re.fullmatch(r'user\(locn(\d+)\)', x)
             if u:
@@ -308,6 +383,14 @@ def compose(vs_src, fs_src):
     pulled = re.sub(r'\nvertex main0_out main0(?:_z)?_wl\([^\n]*\)\n\{\n.*?\n\}\n', '\n', pulled, flags=re.S)   # the wide-line entries (dmsh_pull.py <entry>_wl, upstream 7eaf79116): a kernel draws no lines
     pulled = re.sub(r'\nvertex main0_out main0_z\([^\n]*\)\n\{\n.*?\n\}\n', '\n', pulled, flags=re.S)
     if re.search(r'(?m)^vertex ', pulled): raise ValueError('pc: a vertex entry left over')
+    for n, la in zero_vout_members:
+        if not _is_const_zero_member(pulled, n):
+            raise ValueError('pc: the vertex shader writes clip distances or a layer')
+        drop_vout_attrs.add(la)
+    if drop_vout_attrs:
+        pulled = _strip_struct_attrs(pulled, 'main0_out', drop_vout_attrs)
+    if re.search(r'\[\[(clip_distance|render_target_array_index|viewport_array_index)\]\]', pulled):
+        raise ValueError('pc: the vertex shader writes clip distances or a layer')
 
     # The pixel side: dm_body_main0 with its samples through dm_qs
     fsb = dmsh_side.shared_body(fs_src)
@@ -352,7 +435,8 @@ def compose(vs_src, fs_src):
         inner = _rewrite_derivs(fsb[body_open:body_end])
         fsb = fsb[:sig_end] + f'{sep}uint dm_qi' + fsb[sig_end:body_open] + inner + fsb[body_end:]
     scmp_lvl0 = _has_implicit_scmp(fsb)
-    fsb = gradient_samples(fsb, allow_discard=has_discard, allow_scmp_lvl0=True)
+    has_calc_lod = bool(re.search(r'\.calculate_(?:un)?clamped_lod\s*\(', fsb))
+    fsb = gradient_samples(fsb, allow_discard=has_discard, allow_scmp_lvl0=True, allow_calc_lod=True)
     bargs = []
     has_blend = False
     for p in bparams:
@@ -401,6 +485,13 @@ def compose(vs_src, fs_src):
     fin_decl = '\n'.join(f'    {t} {n};' for t, n, a, at in fins or [])
     if fins is not None: fsb = re.sub(r'\nstruct main0_in\n\{\n.*?\n\};', '\nstruct main0_in\n{\n' + fin_decl + '\n};', fsb, count=1, flags=re.S)
 
+    clip_checks = []
+    for cname, clen in clip_members:
+        if clen is None:
+            clip_checks.append(f'    dm_cov = dm_cov && ((dm_bp.x * dm_o0.{cname} + dm_bp.y * dm_o1.{cname} + dm_bp.z * dm_o2.{cname}) >= 0.0f);')
+        else:
+            clip_checks.append(f'    for (uint dm_ci = 0u; dm_ci < {clen}u; dm_ci++) dm_cov = dm_cov && ((dm_bp.x * dm_o0.{cname}[dm_ci] + dm_bp.y * dm_o1.{cname}[dm_ci] + dm_bp.z * dm_o2.{cname}[dm_ci]) >= 0.0f);')
+    clip_block = ('\n' + '\n'.join(clip_checks)) if clip_checks else ''
     ncol = max(int(_colour_slot(at[0])) for t, n, a, at in fouts) + 1
     writes = '\n'.join(f'        dm_put(dm_t{c}, dm_s{c}, dm_d.bl[{c}], dm_d.bc, dm_r.{n}, dm_px);' for t, n, a, at in fouts for c in (_colour_slot(at[0]),))
     tex = ''.join(f', texture2d<float, access::write> dm_t{i} [[texture({i})]], texture2d<float, access::read> dm_s{i} [[texture({8 + i})]]' for i in range(ncol))
@@ -455,7 +546,7 @@ def compose(vs_src, fs_src):
     bool dm_front = (dm_area < 0.0) == (dm_d.ccw != 0u);
     bool dm_cov = dm_hit && !(dm_d.cull == 1u && dm_front) && !(dm_d.cull == 2u && !dm_front) && all(dm_px >= dm_d.rect.xy) && all(dm_px < dm_d.rect.zw);
     float3 dm_bw = dm_bl * dm_iw; float dm_sw = dm_bw.x + dm_bw.y + dm_bw.z;
-    float3 dm_bp = dm_bw / dm_sw;
+    float3 dm_bp = dm_bw / dm_sw;{clip_block}
     float dm_z = dot(dm_bl, float3(dm_c0.z * dm_iw.x, dm_c1.z * dm_iw.y, dm_c2.z * dm_iw.z));
     float4 dm_fc = float4(dm_p, dm_d.dr.x + dm_z * (dm_d.dr.y - dm_d.dr.x), dm_sw);
 {'    dm_f::main0_in dm_in;' if fins is not None else ''}
@@ -477,6 +568,9 @@ def compose(vs_src, fs_src):
     meta = {'colors': ncol, 'entry': ENTRY, 'fconsts': sorted(i for i, _ in hoist.values())}
     if scmp_lvl0: meta['scmp_lvl0'] = True
     if has_deriv: meta['deriv'] = True
+    if clip_members: meta['clip_distance'] = True
+    if zero_vout_members: meta['const_zero_layer'] = True
+    if has_calc_lod: meta['calc_lod'] = True
     return '\n'.join(out) + '\n', meta
 
 
