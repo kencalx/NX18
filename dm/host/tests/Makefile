@@ -775,6 +775,13 @@ $(B)/t_w27_host_diet: t_w27_host_diet.c ../romfs_image.h | $(B)
 w27-host-diet: $(B)/t_w27_host_diet
 	$(B)/t_w27_host_diet
 run: w27-host-diet
+$(B)/zstddeclib.o: ../../third_party/zstd/zstddeclib.c ../../third_party/zstd/zstd.h ../../third_party/zstd/zstd_errors.h | $(B)
+	$(CLANG) -O2 -g -I../../third_party/zstd -c $< -o $@
+$(B)/t_w28_dmromfs2_fast: t_w28_dmromfs2_fast.c ../romfs_image.h ../dm_zstd.h $(B)/zstddeclib.o | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -DDM_ZSTD=1 -I.. -I../../third_party/zstd -o $@ t_w28_dmromfs2_fast.c $(B)/zstddeclib.o -lpthread
+w28-dmromfs2-fast: $(B)/t_w28_dmromfs2_fast
+	$(B)/t_w28_dmromfs2_fast
+run: w28-dmromfs2-fast
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

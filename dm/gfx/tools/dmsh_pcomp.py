@@ -27,6 +27,19 @@ ENTRY = 'dm_pc'
 _PARAMS = re.compile(r'(.+?) (\w+) \[\[(\w+)(?:\((\d+)\))?\]\]')
 _BUILTIN_V = {'vertex_id': 'dm_vid', 'instance_id': 'dm_iid', 'base_instance': 'dm_bi', 'base_vertex': 'dm_bv'}
 _DERIV_RE = re.compile(r'(?<![.\w])(dfdx|dfdy|fwidth)\s*\(')
+_SAMPLE_POS_RE = re.compile(r'(?<![.\w])get_sample_position\s*\(')
+_POOL_MARK_RE = re.compile(
+    r'^template<typename P> static inline __attribute__\(\(always_inline\)\) uint dm_pool_mark\(constant P\* p, uint i\)\n'
+    r'\{\n'
+    r'    if \(dm_pool_mark_live\) \{\n'
+    r'        device uint\* w = reinterpret_cast<device uint\*>\(p->seen\) \+ \(i >> 5\);\n'
+    r'        uint b = 1u << \(i & 31u\);\n'
+    r'        if \(!\(\*w & b\)\) atomic_fetch_or_explicit\(reinterpret_cast<device atomic_uint\*>\(w\), b, memory_order_relaxed\);\n'
+    r'    \}\n'
+    r'    return i;\n'
+    r'\}',
+    re.M,
+)
 _VARYING_INFO = {
     'float': ('float', 1, '0.0'), 'float2': ('float', 2, '0.0'), 'float3': ('float', 3, '0.0'), 'float4': ('float', 4, '0.0'),
     'int': ('int', 1, '0'), 'int2': ('int', 2, '0'), 'int3': ('int', 3, '0'), 'int4': ('int', 4, '0'),
@@ -199,6 +212,17 @@ def _rewrite_derivs(s):
         end = _close(s, m.end(), '(', ')')
         inner = _rewrite_derivs(s[m.end():end - 1])
         out.append(s[pos:m.start()]); out.append(f'dm_{m.group(1)}({inner}, dm_qi)'); pos = end
+    out.append(s[pos:])
+    return ''.join(out)
+
+
+def _rewrite_sample_pos(s):
+    """Rewrite balanced get_sample_position(<arg>) calls to float2(0.5f, 0.5f) (sampleCount == 1)."""
+    out, pos = [], 0
+    for m in _SAMPLE_POS_RE.finditer(s):
+        if m.start() < pos: continue
+        end = _close(s, m.end(), '(', ')')
+        out.append(s[pos:m.start()]); out.append('float2(0.5f, 0.5f)'); pos = end
     out.append(s[pos:])
     return ''.join(out)
 
@@ -413,6 +437,7 @@ def compose(vs_src, fs_src):
         if 'discard_fragment' in fsb[:body_open] or 'discard_fragment' in fsb[body_end:]:
             raise ValueError('pc: discard_fragment outside dm_body_main0')
         own = re.sub(r'^ +device T& operator \[\] \(size_t pos\) device\n *\{\n *return elements\[pos\];\n *\}', '', fsb, flags=re.M)
+        own = _POOL_MARK_RE.sub('', own)
         if re.search(r'\.write\(|\batomic_\w+_explicit\b|\.atomic_\w+\(|^\s*device\s', own, re.M):
             raise ValueError('pc: discard_fragment with memory writes')
         # Add `thread bool& dm_killed` parameter to dm_body_main0 and rewrite `discard_fragment();` -> `dm_killed = true;`
@@ -434,11 +459,21 @@ def compose(vs_src, fs_src):
         sep = ', ' if (bparams or has_discard) else ''
         inner = _rewrite_derivs(fsb[body_open:body_end])
         fsb = fsb[:sig_end] + f'{sep}uint dm_qi' + fsb[sig_end:body_open] + inner + fsb[body_end:]
+    if _SAMPLE_POS_RE.search(fsb):
+        bm = dmsh_side.body(fsb)
+        if not bm: raise ValueError('pc: no body')
+        body_open = fsb.index('{', bm[1])
+        body_end = _close(fsb, body_open + 1, '{', '}')
+        if _SAMPLE_POS_RE.search(fsb[:body_open]) or _SAMPLE_POS_RE.search(fsb[body_end:]):
+            raise ValueError('pc: get_sample_position outside dm_body_main0')
+        inner = _rewrite_sample_pos(fsb[body_open:body_end])
+        fsb = fsb[:body_open] + inner + fsb[body_end:]
     scmp_lvl0 = _has_implicit_scmp(fsb)
     has_calc_lod = bool(re.search(r'\.calculate_(?:un)?clamped_lod\s*\(', fsb))
     fsb = gradient_samples(fsb, allow_discard=has_discard, allow_scmp_lvl0=True, allow_calc_lod=True)
     bargs = []
     has_blend = False
+    has_sample_id = False
     for p in bparams:
         a = re.fullmatch(r'(.+?)\s*(\w+)', p)
         if a is None: raise ValueError('pc: body parameter ' + p)
@@ -448,6 +483,7 @@ def compose(vs_src, fs_src):
         elif 'dm_blend_state' in p: bargs.append('dm_fblend'); has_blend = True
         elif name == 'gl_FragCoord': bargs.append('dm_fc')
         elif name == 'gl_FrontFacing': bargs.append('dm_front')
+        elif name == 'gl_SampleID': bargs.append('0u'); has_sample_id = True
         else: raise ValueError('pc: body parameter ' + p)
     if has_discard: bargs.append('dm_killed')
     if has_deriv: bargs.append('dm_i')
@@ -571,6 +607,7 @@ def compose(vs_src, fs_src):
     if clip_members: meta['clip_distance'] = True
     if zero_vout_members: meta['const_zero_layer'] = True
     if has_calc_lod: meta['calc_lod'] = True
+    if has_sample_id: meta['sample_id'] = True
     return '\n'.join(out) + '\n', meta
 
 

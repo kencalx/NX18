@@ -20,6 +20,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             RunOptimizationPasses(context.Blocks, context.ResourceManager);
 
+            if (FtzOptimizer.RunPass(context.Blocks))
+            {
+                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            }
+
             // nxnative: zero-gradient cube compares between SAM and RAM take explicit LOD 0 (upstream NXNative fb7c1a308)
             if (context.UsedFeatures.HasFlag(FeatureFlags.SampleMask))
             {
@@ -74,6 +79,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // Run optimizations one last time to remove any code that is now optimizable after above passes.
             RunOptimizationPasses(context.Blocks, context.ResourceManager);
+
+            if (FtzOptimizer.RunPass(context.Blocks))
+            {
+                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            }
         }
 
         private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager)

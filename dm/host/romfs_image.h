@@ -193,6 +193,17 @@ static inline ssize_t romfs_image_pread_cached(romfs_img *m, void *buf, size_t s
     return (ssize_t)done;
 }
 
+// Read immutable image metadata or small payloads through the 4 x 64 KiB cache when eligible, falling back to pread.
+static inline int romfs_image_meta_read(romfs_img *m, void *buf, size_t sz, uint64_t off) {
+    if (sz > 0 && sz <= ROMFS_CACHE_MAX_READ) {
+        ssize_t cr = romfs_image_pread_cached(m, buf, sz, off);
+        if (cr == (ssize_t)sz) return 1;
+        if (cr >= 0) { errno = EINVAL; return 0; }
+        if (cr == -1) return 0;
+    }
+    return romfs_image_read(m->fd, buf, sz, (off_t)off);
+}
+
 #ifdef DM_ZSTD
 static const ZSTD_DDict *romfs_image_ddict(romfs_img *m) {
     if (!m || !m->dict_size) return NULL;
@@ -250,7 +261,8 @@ static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, u
         if (b->ways[victim].data && s->lru < b->ways[victim].lru) victim = w;
     }
     romfs_zslot *v = &b->ways[victim];
-    free(v->data);
+    uint8_t *evicted = v->data;
+    uint32_t evicted_cap = v->cap;
     v->data = *data_io;
     v->cap = cap;
     v->len = len;
@@ -259,19 +271,21 @@ static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, u
     v->lru = ++b->tick;
     *data_io = NULL;
     pthread_mutex_unlock(&b->mu);
+    if (evicted) dm_zstd_give_blk(evicted, evicted_cap);
 }
 
 static int romfs_zstd_decode_frame(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, size_t dst_len, const ZSTD_DDict *ddict) {
     if (!stored_len || file_off > m->data_end || (uint64_t)stored_len > m->data_end - file_off) { errno = EINVAL; return 0; }
     uint8_t sbuf[512];
-    uint8_t *cbuf = stored_len <= sizeof sbuf ? sbuf : (uint8_t *)malloc(stored_len);
+    int owned = 0;
+    uint8_t *cbuf = stored_len <= sizeof sbuf ? sbuf : dm_zstd_scratch(stored_len, &owned);
     if (!cbuf) { errno = ENOMEM; return 0; }
-    int ok = romfs_image_read(m->fd, cbuf, stored_len, (off_t)file_off);
+    int ok = romfs_image_meta_read(m, cbuf, stored_len, file_off);
     if (ok) {
         size_t got = dm_zstd_decompress(dst, dst_len, cbuf, stored_len, ddict);
         if (got != dst_len) { errno = EIO; ok = 0; }
     }
-    if (cbuf != sbuf) free(cbuf);
+    if (owned) free(cbuf);
     return ok;
 }
 #endif
@@ -296,32 +310,43 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
     return -1;
 #else
     if (comp == IMG_ENT_ZSTD || comp == IMG_ENT_ZSTD_DICT) {
+        if (x->b <= (uint64_t)ROMFS_ZBLK_MAX && romfs_zcache_get(m, x->a, 0, (size_t)off, want, buf)) return (ssize_t)want;
         const ZSTD_DDict *dd = (comp == IMG_ENT_ZSTD_DICT) ? romfs_image_ddict(m) : NULL;
         if (comp == IMG_ENT_ZSTD_DICT && !dd) { errno = EIO; return -1; }
+        uint32_t slen = 0;
+        if (x->a > m->data_end || m->data_end - x->a < 4) { errno = EINVAL; return -1; }
+        if (!romfs_image_meta_read(m, &slen, 4, x->a)) return -1;
         if (off == 0 && want == x->b) {
-            uint32_t slen = 0;
-            if (x->a + 4 > m->data_end || !romfs_image_read(m->fd, &slen, 4, (off_t)x->a)) return -1;
             return romfs_zstd_decode_frame(m, x->a + 4, slen, buf, want, dd) ? (ssize_t)want : -1;
         }
         // Partial read of a single-frame compressed file: serve through the 8-way lock-striped block cache.
-        if (x->b <= (uint64_t)ROMFS_ZBLK_MAX && romfs_zcache_get(m, x->a, 0, (size_t)off, want, buf)) return (ssize_t)want;
-        uint32_t slen = 0;
-        if (x->a + 4 > m->data_end || !romfs_image_read(m->fd, &slen, 4, (off_t)x->a)) return -1;
         if (x->b > SIZE_MAX) { errno = ENOMEM; return -1; }
-        uint8_t *tmp = (uint8_t *)malloc((size_t)x->b);
+        int cacheable = x->b <= (uint64_t)ROMFS_ZBLK_MAX;
+        uint32_t tmp_cap = 0;
+        uint8_t *tmp = cacheable ? dm_zstd_take_blk((uint32_t)x->b, &tmp_cap) : (uint8_t *)malloc((size_t)x->b);
         if (!tmp) { errno = ENOMEM; return -1; }
-        if (!romfs_zstd_decode_frame(m, x->a + 4, slen, tmp, (size_t)x->b, dd)) { int e = errno; free(tmp); errno = e; return -1; }
+        if (!romfs_zstd_decode_frame(m, x->a + 4, slen, tmp, (size_t)x->b, dd)) {
+            int e = errno;
+            if (cacheable) dm_zstd_give_blk(tmp, tmp_cap); else free(tmp);
+            errno = e;
+            return -1;
+        }
         memcpy(buf, tmp + off, want);
-        if (x->b <= (uint64_t)ROMFS_ZBLK_MAX) romfs_zcache_put(m, x->a, 0, &tmp, (uint32_t)x->b, (uint32_t)x->b);
-        free(tmp);
+        if (cacheable) {
+            romfs_zcache_put(m, x->a, 0, &tmp, (uint32_t)x->b, tmp_cap);
+            if (tmp) dm_zstd_give_blk(tmp, tmp_cap);
+        } else {
+            free(tmp);
+        }
         return (ssize_t)want;
     }
     if (comp == IMG_ENT_ZSTD_BLK) {
         uint32_t hdr[2] = {0, 0};
-        if (x->a + 8 > m->data_end || !romfs_image_read(m->fd, hdr, 8, (off_t)x->a)) return -1;
+        if (x->a > m->data_end || m->data_end - x->a < 8) { errno = EINVAL; return -1; }
+        if (!romfs_image_meta_read(m, hdr, 8, x->a)) return -1;
         uint32_t bsz = hdr[0], nblk = hdr[1];
         if (bsz < ROMFS_ZBLK_MIN || bsz > ROMFS_ZBLK_MAX || (bsz & (bsz - 1)) != 0 || !nblk) { errno = EINVAL; return -1; }
-        uint64_t expect_nblk = (x->b + (uint64_t)bsz - 1) / (uint64_t)bsz;
+        uint64_t expect_nblk = (x->b - 1) / (uint64_t)bsz + 1;
         if ((uint64_t)nblk != expect_nblk) { errno = EINVAL; return -1; }
         uint64_t tbl_off = x->a + 8;
         uint64_t tbl_bytes = (uint64_t)nblk * 8;
@@ -343,15 +368,15 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
             uint64_t ends[2] = {0, 0};
             uint64_t prev_end = 0, raw_word = 0;
             if (bi == 0) {
-                if (!romfs_image_read(m->fd, &raw_word, 8, (off_t)tbl_off)) return -1;
+                if (!romfs_image_meta_read(m, &raw_word, 8, tbl_off)) return -1;
             } else {
-                if (!romfs_image_read(m->fd, ends, 16, (off_t)(tbl_off + (uint64_t)(bi - 1) * 8))) return -1;
+                if (!romfs_image_meta_read(m, ends, 16, tbl_off + (uint64_t)(bi - 1) * 8)) return -1;
                 prev_end = ends[0] & ~IMG_ZBLK_RAW_BIT;
                 raw_word = ends[1];
             }
             uint64_t cur_end = raw_word & ~IMG_ZBLK_RAW_BIT;
             int is_raw = (raw_word & IMG_ZBLK_RAW_BIT) != 0;
-            if (cur_end < prev_end || data_start + cur_end > m->data_end) { errno = EINVAL; return -1; }
+            if (cur_end < prev_end || data_start > m->data_end || cur_end > m->data_end - data_start) { errno = EINVAL; return -1; }
             uint64_t b_stored = cur_end - prev_end;
             if (is_raw) {
                 if (b_stored != (uint64_t)blk_len) { errno = EINVAL; return -1; }
@@ -366,14 +391,18 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                 continue;
             }
             if (b_stored == 0 || b_stored > UINT32_MAX) { errno = EINVAL; return -1; }
-            uint8_t *dec = (uint8_t *)malloc(blk_len);
+            uint32_t dec_cap = 0;
+            uint8_t *dec = dm_zstd_take_blk(blk_len, &dec_cap);
             if (!dec) { errno = ENOMEM; return -1; }
             if (!romfs_zstd_decode_frame(m, data_start + prev_end, (uint32_t)b_stored, dec, blk_len, NULL)) {
-                int e = errno; free(dec); errno = e; return -1;
+                int e = errno;
+                dm_zstd_give_blk(dec, dec_cap);
+                errno = e;
+                return -1;
             }
             memcpy((uint8_t *)buf + done, dec + in_blk, copy);
-            romfs_zcache_put(m, x->a, bi, &dec, blk_len, blk_len);
-            free(dec);
+            romfs_zcache_put(m, x->a, bi, &dec, blk_len, dec_cap);
+            if (dec) dm_zstd_give_blk(dec, dec_cap);
             done += copy;
         }
         return (ssize_t)done;

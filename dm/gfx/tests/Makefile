@@ -1756,6 +1756,14 @@ check_t_w27_framegen_sw1: t_w27_framegen_sw1
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w27_framegen_sw1
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w27_framegen_sw1
 
+# Wave 28 Track A Precompiled FrameGen Host MSL & Fast Apple Silicon GPU Motion Estimator
+t_w28_framegen_perf: t_w28_framegen_perf.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w28_framegen_perf.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w28_framegen_perf
+check_t_w28_framegen_perf: t_w28_framegen_perf
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w28_framegen_perf
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w28_framegen_perf
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

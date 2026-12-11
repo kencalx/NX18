@@ -32,6 +32,15 @@ int main(void) { @autoreleasepool {
     const char *ty[3] = {"float", "uint", "int"};
     for (int s = 0; s < 8; s++) for (int k = 0; k < 3; k++) CHECK(([fn containsObject:[NSString stringWithFormat:@"clr_fs_%d_%s", s, ty[k]]]), "clear: no clr_fs_%d_%s", s, ty[k]);
     CHECK(host_msl_lib(dev, "no_such_library", &e) == nil, "an unknown name gave a library");
+    id<MTLLibrary> fg = host_msl_lib(dev, "framegen", &e);
+    CHECK(fg != nil, "framegen: no library (%s)", e ? e.localizedDescription.UTF8String : "no error given");
+    NSSet *fg_fn = [NSSet setWithArray:fg.functionNames];
+    static NSString *const fg_names[7] = {
+        @"fg_resample_motion", @"fg_me_pyramid", @"fg_me_coarse", @"fg_me_finalize_cut",
+        @"fg_me_refine_l1", @"fg_me_upsample_mot", @"fg_me_cut_guard"
+    };
+    for (int i = 0; i < 7; i++) CHECK([fg_fn containsObject:fg_names[i]], "framegen: no %s", fg_names[i].UTF8String);
+    CHECK(g_src_compiles == 0, "%d libraries compiled from source after framegen", g_src_compiles);
     printf("t_host_msl: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 } }

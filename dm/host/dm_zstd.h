@@ -1,29 +1,106 @@
-// Thread-local reusable ZSTD_DCtx pool and shared read-only ZSTD_DDict helpers (Meta zstd v1.5.7, dm/third_party/zstd/).
+// Thread-local reusable ZSTD_DCtx, compressed scratch buffer, and decompressed block-spare pool,
+// plus shared read-only ZSTD_DDict helpers (Meta zstd v1.5.7, dm/third_party/zstd/).
 // Included by romfs_image.h and msl_image.h when compiled with -DDM_ZSTD=1.
 #pragma once
 #ifdef DM_ZSTD
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "zstd.h"
+
+enum {
+    DM_ZSTD_SCRATCH_MAX = 1024u * 1024u + 65536u,
+    DM_ZSTD_SPARE_BLK_MAX = 1024u * 1024u
+};
+
+typedef struct {
+    ZSTD_DCtx *dctx;
+    uint8_t *cbuf;
+    size_t cbuf_cap;
+    uint8_t *spare_blk;
+    uint32_t spare_cap;
+} dm_zstd_tls;
 
 static pthread_key_t g_dm_zstd_key;
 static pthread_once_t g_dm_zstd_once = PTHREAD_ONCE_INIT;
+static int g_dm_zstd_key_ok = 0;
 
-static void dm_zstd_dctx_dtor(void *p) {
-    if (p) ZSTD_freeDCtx((ZSTD_DCtx *)p);
+static void dm_zstd_tls_dtor(void *p) {
+    dm_zstd_tls *t = (dm_zstd_tls *)p;
+    if (!t) return;
+    if (t->dctx) ZSTD_freeDCtx(t->dctx);
+    free(t->cbuf);
+    free(t->spare_blk);
+    free(t);
 }
 static void dm_zstd_key_init(void) {
-    pthread_key_create(&g_dm_zstd_key, dm_zstd_dctx_dtor);
+    g_dm_zstd_key_ok = (pthread_key_create(&g_dm_zstd_key, dm_zstd_tls_dtor) == 0);
+}
+static inline dm_zstd_tls *dm_zstd_tls_get(void) {
+    pthread_once(&g_dm_zstd_once, dm_zstd_key_init);
+    if (!g_dm_zstd_key_ok) return NULL;
+    dm_zstd_tls *t = (dm_zstd_tls *)pthread_getspecific(g_dm_zstd_key);
+    if (!t) {
+        t = (dm_zstd_tls *)calloc(1, sizeof *t);
+        if (t && pthread_setspecific(g_dm_zstd_key, t) != 0) {
+            free(t);
+            return NULL;
+        }
+    }
+    return t;
 }
 static inline ZSTD_DCtx *dm_zstd_dctx(void) {
-    pthread_once(&g_dm_zstd_once, dm_zstd_key_init);
-    ZSTD_DCtx *ctx = (ZSTD_DCtx *)pthread_getspecific(g_dm_zstd_key);
-    if (!ctx) {
-        ctx = ZSTD_createDCtx();
-        if (ctx) pthread_setspecific(g_dm_zstd_key, ctx);
+    dm_zstd_tls *t = dm_zstd_tls_get();
+    if (!t) return NULL;
+    if (!t->dctx) t->dctx = ZSTD_createDCtx();
+    return t->dctx;
+}
+static inline uint8_t *dm_zstd_scratch(size_t need, int *owned_out) {
+    size_t req = need ? need : 1;
+    if (req <= (size_t)DM_ZSTD_SCRATCH_MAX) {
+        dm_zstd_tls *t = dm_zstd_tls_get();
+        if (t) {
+            if (t->cbuf_cap < req) {
+                uint8_t *nb = (uint8_t *)realloc(t->cbuf, req);
+                if (!nb) {
+                    if (owned_out) *owned_out = 1;
+                    return (uint8_t *)malloc(req);
+                }
+                t->cbuf = nb;
+                t->cbuf_cap = req;
+            }
+            if (owned_out) *owned_out = 0;
+            return t->cbuf;
+        }
     }
-    return ctx;
+    if (owned_out) *owned_out = 1;
+    return (uint8_t *)malloc(req);
+}
+static inline uint8_t *dm_zstd_take_blk(uint32_t need, uint32_t *cap_out) {
+    uint32_t req = need ? need : 1;
+    dm_zstd_tls *t = dm_zstd_tls_get();
+    if (t && t->spare_blk && t->spare_cap >= req) {
+        uint8_t *p = t->spare_blk;
+        if (cap_out) *cap_out = t->spare_cap;
+        t->spare_blk = NULL;
+        t->spare_cap = 0;
+        return p;
+    }
+    uint8_t *p = (uint8_t *)malloc(req);
+    if (cap_out) *cap_out = p ? req : 0;
+    return p;
+}
+static inline void dm_zstd_give_blk(uint8_t *p, uint32_t cap) {
+    if (!p) return;
+    dm_zstd_tls *t = dm_zstd_tls_get();
+    if (t && cap > 0 && cap <= (uint32_t)DM_ZSTD_SPARE_BLK_MAX && (!t->spare_blk || cap > t->spare_cap)) {
+        free(t->spare_blk);
+        t->spare_blk = p;
+        t->spare_cap = cap;
+        return;
+    }
+    free(p);
 }
 static inline size_t dm_zstd_decompress(void *dst, size_t dst_cap, const void *src, size_t src_sz, const ZSTD_DDict *ddict) {
     ZSTD_DCtx *ctx = dm_zstd_dctx();

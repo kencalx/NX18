@@ -225,34 +225,10 @@ static int fg_resample_motion_init(void) {
     pthread_mutex_lock(&g_fg_rs_mu);
     st = atomic_load_explicit(&g_fg_rs_state, memory_order_relaxed);
     if (st) { pthread_mutex_unlock(&g_fg_rs_mu); return st == 1; }
-    static NSString *const k_src =
-        @"#include <metal_stdlib>\n"
-         "using namespace metal;\n"
-         "struct FgRsParams { float mox, moy, sx, sy, inv_sw, inv_sh; uint iw, ih; float min_u, min_v, max_u, max_v; };\n"
-         "kernel void fg_resample_motion(\n"
-         "    texture2d<float, access::sample> src [[texture(0)]],\n"
-         "    texture2d<float, access::write> dst [[texture(1)]],\n"
-         "    sampler samp [[sampler(0)]],\n"
-         "    constant FgRsParams &p [[buffer(0)]],\n"
-         "    uint2 gid [[thread_position_in_grid]]) {\n"
-         "  if (gid.x >= p.iw || gid.y >= p.ih) return;\n"
-         "  float2 uv = float2(p.mox + (float(gid.x) + 0.5f) * p.sx, p.moy + (float(gid.y) + 0.5f) * p.sy) * float2(p.inv_sw, p.inv_sh);\n"
-         "  uv = clamp(uv, float2(p.min_u, p.min_v), float2(p.max_u, p.max_v));\n"
-         "  float2 v = src.sample(samp, uv, level(0)).xy;\n"
-         "  dst.write(float4(v.x, v.y, 0.0f, 0.0f), gid);\n"
-         "}\n";
     NSError *e = nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:k_src options:nil error:&e];
+    id<MTLLibrary> lib = host_msl_lib(g_dev, "framegen", &e);
     id<MTL4Compiler> comp = mtl_comp4();
-    id<MTLComputePipelineState> pso = nil;
-    if (lib && comp) {
-        lib.label = @"framegen resample";
-        MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
-        fd.library = lib; fd.name = @"fg_resample_motion";
-        MTL4ComputePipelineDescriptor *pd = [MTL4ComputePipelineDescriptor new];
-        pd.computeFunctionDescriptor = fd; pd.label = @"fg_resample_motion";
-        pso = plain_cps(comp, pd, &e);
-    }
+    id<MTLComputePipelineState> pso = (lib && comp) ? host_msl_cps(comp, lib, @"fg_resample_motion", nil, &e) : nil;
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
     ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; ad.initializeBindings = YES;
     id<MTL4ArgumentTable> at = pso ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
@@ -681,7 +657,7 @@ typedef struct { uint32_t sum_sad, hi_cnt, total_cnt, cut; } fg_me_stat;
 typedef struct {
     uint32_t w0, h0, iw, ih, cw, ch, dox, doy, dep_w, dep_h, rev, pad;
 } fg_me_params;
-static id<MTLComputePipelineState> g_fg_me_pso_l0, g_fg_me_pso_mip, g_fg_me_pso_coarse, g_fg_me_pso_cut, g_fg_me_pso_refine, g_fg_me_pso_up, g_fg_me_pso_guard;
+static id<MTLComputePipelineState> g_fg_me_pso_pyr, g_fg_me_pso_coarse, g_fg_me_pso_cut, g_fg_me_pso_refine, g_fg_me_pso_up, g_fg_me_pso_guard;
 static id<MTL4ArgumentTable> g_fg_me_at;
 static id<MTLSamplerState> g_fg_me_samp;
 static int g_fg_me_init_state;   // 0 uninit, 1 ok, 2 failed
@@ -695,250 +671,23 @@ static _Atomic uint64_t g_fg_me_runs, g_fg_me_cuts;
 static int fg_me_init(void) {
     if (g_fg_me_init_state) return g_fg_me_init_state == 1;
     if (!g_dev) return 0;
-    static NSString *const k_me_src =
-        @"#include <metal_stdlib>\n"
-         "using namespace metal;\n"
-         "struct FgMeParams {\n"
-         "  uint w0, h0, iw, ih, cw, ch, dox, doy, dep_w, dep_h, rev, pad;\n"
-         "};\n"
-         "struct FgMeStatMut {\n"
-         "  atomic_uint sum_sad;\n"
-         "  atomic_uint hi_cnt;\n"
-         "  atomic_uint total_cnt;\n"
-         "  uint cut;\n"
-         "};\n"
-         "struct FgMeStatRo {\n"
-         "  uint sum_sad;\n"
-         "  uint hi_cnt;\n"
-         "  uint total_cnt;\n"
-         "  uint cut;\n"
-         "};\n"
-         "static inline float fg_sad3x3(texture2d<float, access::read> cur, texture2d<float, access::read> prev, int2 c, int2 d, int w, int h) {\n"
-         "  float s = 0.0f;\n"
-         "  for (int oy = -1; oy <= 1; oy++) {\n"
-         "    int cy = clamp(c.y + oy, 0, h - 1);\n"
-         "    int py = clamp(c.y + oy + d.y, 0, h - 1);\n"
-         "    for (int ox = -1; ox <= 1; ox++) {\n"
-         "      int cx = clamp(c.x + ox, 0, w - 1);\n"
-         "      int px = clamp(c.x + ox + d.x, 0, w - 1);\n"
-         "      s += fabs(cur.read(uint2(cx, cy)).x - prev.read(uint2(px, py)).x);\n"
-         "    }\n"
-         "  }\n"
-         "  return s * (1.0f / 9.0f);\n"
-         "}\n"
-         "kernel void fg_me_luma_l0(\n"
-         "    texture2d<float, access::sample> col [[texture(0)]],\n"
-         "    texture2d<float, access::write> l0 [[texture(1)]],\n"
-         "    sampler samp [[sampler(0)]],\n"
-         "    constant FgMeParams &p [[buffer(0)]],\n"
-         "    uint2 gid [[thread_position_in_grid]]) {\n"
-         "  if (gid.x >= p.w0 || gid.y >= p.h0) return;\n"
-         "  float2 uv = (float2(gid) + 0.5f) / float2(p.w0, p.h0);\n"
-         "  float3 rgb = col.sample(samp, uv, level(0)).rgb;\n"
-         "  float y = saturate(dot(rgb, float3(0.299f, 0.587f, 0.114f)));\n"
-         "  l0.write(float4(y, 0.0f, 0.0f, 0.0f), gid);\n"
-         "}\n"
-         "kernel void fg_me_mip(\n"
-         "    texture2d<float, access::read> src [[texture(0)]],\n"
-         "    texture2d<float, access::write> dst [[texture(1)]],\n"
-         "    uint2 gid [[thread_position_in_grid]]) {\n"
-         "  uint dw = dst.get_width(), dh = dst.get_height();\n"
-         "  if (gid.x >= dw || gid.y >= dh) return;\n"
-         "  uint sw = src.get_width(), sh = src.get_height();\n"
-         "  uint x0 = min(gid.x * 2u, sw - 1u), x1 = min(x0 + 1u, sw - 1u);\n"
-         "  uint y0 = min(gid.y * 2u, sh - 1u), y1 = min(y0 + 1u, sh - 1u);\n"
-         "  float s = src.read(uint2(x0, y0)).x + src.read(uint2(x1, y0)).x\n"
-         "          + src.read(uint2(x0, y1)).x + src.read(uint2(x1, y1)).x;\n"
-         "  dst.write(float4(s * 0.25f, 0.0f, 0.0f, 0.0f), gid);\n"
-         "}\n"
-         "kernel void fg_me_coarse(\n"
-         "    texture2d<float, access::read> cur_l2 [[texture(0)]],\n"
-         "    texture2d<float, access::read> prev_l2 [[texture(1)]],\n"
-         "    texture2d<float, access::write> m2 [[texture(2)]],\n"
-         "    device FgMeStatMut *stat [[buffer(0)]],\n"
-         "    uint2 gid [[thread_position_in_grid]],\n"
-         "    uint2 tid [[thread_position_in_threadgroup]]) {\n"
-         "  threadgroup uint tg_sad[64];\n"
-         "  threadgroup uint tg_hi[64];\n"
-         "  threadgroup uint tg_tot[64];\n"
-         "  uint w = cur_l2.get_width(), h = cur_l2.get_height();\n"
-         "  uint lid = tid.y * 8u + tid.x;\n"
-         "  uint my_sad = 0u, my_hi = 0u, my_tot = 0u;\n"
-         "  if (gid.x < w && gid.y < h) {\n"
-         "    int iw = int(w), ih = int(h);\n"
-         "    int2 c = int2(gid);\n"
-         "    int2 best_d = int2(0, 0);\n"
-         "    float best_raw = fg_sad3x3(cur_l2, prev_l2, c, best_d, iw, ih);\n"
-         "    float best_cost = best_raw;\n"
-         "    for (int dy = -12; dy <= 12; dy += 3) {\n"
-         "      for (int dx = -12; dx <= 12; dx += 3) {\n"
-         "        if (dx == 0 && dy == 0) continue;\n"
-         "        int2 d = int2(dx, dy);\n"
-         "        float raw = fg_sad3x3(cur_l2, prev_l2, c, d, iw, ih);\n"
-         "        float cost = raw + 0.003f * float(abs(dx) + abs(dy));\n"
-         "        if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }\n"
-         "      }\n"
-         "    }\n"
-         "    int2 base_d = best_d;\n"
-         "    for (int oy = -2; oy <= 2; oy++) {\n"
-         "      for (int ox = -2; ox <= 2; ox++) {\n"
-         "        if (ox == 0 && oy == 0) continue;\n"
-         "        int2 d = clamp(base_d + int2(ox, oy), int2(-12), int2(12));\n"
-         "        float raw = fg_sad3x3(cur_l2, prev_l2, c, d, iw, ih);\n"
-         "        float cost = raw + 0.003f * float(abs(d.x) + abs(d.y));\n"
-         "        if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }\n"
-         "      }\n"
-         "    }\n"
-         "    m2.write(float4(float(best_d.x), float(best_d.y), 0.0f, 0.0f), gid);\n"
-         "    my_sad = uint(clamp(best_raw, 0.0f, 1.0f) * 256.0f + 0.5f);\n"
-         "    my_hi = (best_raw > 0.18f) ? 1u : 0u;\n"
-         "    my_tot = 1u;\n"
-         "  }\n"
-         "  tg_sad[lid] = my_sad; tg_hi[lid] = my_hi; tg_tot[lid] = my_tot;\n"
-         "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-         "  for (uint stride = 32u; stride > 0u; stride >>= 1u) {\n"
-         "    if (lid < stride) {\n"
-         "      tg_sad[lid] += tg_sad[lid + stride];\n"
-         "      tg_hi[lid] += tg_hi[lid + stride];\n"
-         "      tg_tot[lid] += tg_tot[lid + stride];\n"
-         "    }\n"
-         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-         "  }\n"
-         "  if (lid == 0u && tg_tot[0] > 0u) {\n"
-         "    atomic_fetch_add_explicit(&stat->sum_sad, tg_sad[0], memory_order_relaxed);\n"
-         "    atomic_fetch_add_explicit(&stat->hi_cnt, tg_hi[0], memory_order_relaxed);\n"
-         "    atomic_fetch_add_explicit(&stat->total_cnt, tg_tot[0], memory_order_relaxed);\n"
-         "  }\n"
-         "}\n"
-         "kernel void fg_me_finalize_cut(\n"
-         "    device FgMeStatMut *stat [[buffer(0)]],\n"
-         "    uint gid [[thread_position_in_grid]]) {\n"
-         "  if (gid != 0u) return;\n"
-         "  uint tot = atomic_load_explicit(&stat->total_cnt, memory_order_relaxed);\n"
-         "  uint sum = atomic_load_explicit(&stat->sum_sad, memory_order_relaxed);\n"
-         "  uint hi = atomic_load_explicit(&stat->hi_cnt, memory_order_relaxed);\n"
-         "  float mean_sad = tot > 0u ? (float(sum) / (256.0f * float(tot))) : 0.0f;\n"
-         "  float hi_frac = tot > 0u ? (float(hi) / float(tot)) : 0.0f;\n"
-         "  stat->cut = (tot > 0u && mean_sad > 0.18f && hi_frac > 0.55f) ? 1u : 0u;\n"
-         "}\n"
-         "kernel void fg_me_refine_l1(\n"
-         "    texture2d<float, access::read> cur_l1 [[texture(0)]],\n"
-         "    texture2d<float, access::read> prev_l1 [[texture(1)]],\n"
-         "    texture2d<float, access::read> m2 [[texture(2)]],\n"
-         "    texture2d<float, access::write> m1 [[texture(3)]],\n"
-         "    device const FgMeStatRo *stat [[buffer(0)]],\n"
-         "    uint2 gid [[thread_position_in_grid]]) {\n"
-         "  uint w1 = cur_l1.get_width(), h1 = cur_l1.get_height();\n"
-         "  if (gid.x >= w1 || gid.y >= h1) return;\n"
-         "  if (stat->cut != 0u) { m1.write(float4(0.0f), gid); return; }\n"
-         "  int iw1 = int(w1), ih1 = int(h1);\n"
-         "  int w2 = int(m2.get_width()), h2 = int(m2.get_height());\n"
-         "  float2 s21 = float2(float(iw1) / float(w2), float(ih1) / float(h2));\n"
-         "  int2 p2 = int2(min(int(gid.x >> 1u), w2 - 1), min(int(gid.y >> 1u), h2 - 1));\n"
-         "  int2 c = int2(gid);\n"
-         "  int2 best_d = int2(0, 0);\n"
-         "  float best_cost = fg_sad3x3(cur_l1, prev_l1, c, best_d, iw1, ih1);\n"
-         "  const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };\n"
-         "  for (int k = 0; k < 5; k++) {\n"
-         "    int2 q = clamp(p2 + nbs[k], int2(0), int2(w2 - 1, h2 - 1));\n"
-         "    int2 d = int2(round(m2.read(uint2(q)).xy * s21));\n"
-         "    float cost = fg_sad3x3(cur_l1, prev_l1, c, d, iw1, ih1) + 0.0015f * float(abs(d.x) + abs(d.y));\n"
-         "    if (cost < best_cost) { best_cost = cost; best_d = d; }\n"
-         "  }\n"
-         "  int2 base_d = best_d;\n"
-         "  for (int oy = -2; oy <= 2; oy++) {\n"
-         "    for (int ox = -2; ox <= 2; ox++) {\n"
-         "      if (ox == 0 && oy == 0) continue;\n"
-         "      int2 d = base_d + int2(ox, oy);\n"
-         "      float cost = fg_sad3x3(cur_l1, prev_l1, c, d, iw1, ih1) + 0.0015f * float(abs(d.x) + abs(d.y));\n"
-         "      if (cost < best_cost) { best_cost = cost; best_d = d; }\n"
-         "    }\n"
-         "  }\n"
-         "  float c0 = fg_sad3x3(cur_l1, prev_l1, c, best_d, iw1, ih1);\n"
-         "  float dx_sub = 0.0f, dy_sub = 0.0f;\n"
-         "  if (!(best_d.x == 0 && best_d.y == 0 && c0 < 0.002f)) {\n"
-         "    float cxm = fg_sad3x3(cur_l1, prev_l1, c, best_d + int2(-1, 0), iw1, ih1);\n"
-         "    float cxp = fg_sad3x3(cur_l1, prev_l1, c, best_d + int2(1, 0), iw1, ih1);\n"
-         "    float denx = cxm - 2.0f * c0 + cxp;\n"
-         "    if (denx > 1e-4f) dx_sub = clamp(0.5f * (cxm - cxp) / denx, -0.5f, 0.5f);\n"
-         "    float cym = fg_sad3x3(cur_l1, prev_l1, c, best_d + int2(0, -1), iw1, ih1);\n"
-         "    float cyp = fg_sad3x3(cur_l1, prev_l1, c, best_d + int2(0, 1), iw1, ih1);\n"
-         "    float deny = cym - 2.0f * c0 + cyp;\n"
-         "    if (deny > 1e-4f) dy_sub = clamp(0.5f * (cym - cyp) / deny, -0.5f, 0.5f);\n"
-         "  }\n"
-         "  m1.write(float4(float(best_d.x) + dx_sub, float(best_d.y) + dy_sub, 0.0f, 0.0f), gid);\n"
-         "}\n"
-         "kernel void fg_me_upsample_mot(\n"
-         "    texture2d<float, access::read> cur_l0 [[texture(0)]],\n"
-         "    texture2d<float, access::read> prev_l0 [[texture(1)]],\n"
-         "    texture2d<float, access::read> m1 [[texture(2)]],\n"
-         "    depth2d<float, access::read> dep [[texture(3)]],\n"
-         "    texture2d<float, access::write> mot [[texture(4)]],\n"
-         "    constant FgMeParams &p [[buffer(0)]],\n"
-         "    device const FgMeStatRo *stat [[buffer(1)]],\n"
-         "    uint2 gid [[thread_position_in_grid]]) {\n"
-         "  if (gid.x >= p.iw || gid.y >= p.ih) return;\n"
-         "  if (stat->cut != 0u || gid.x >= p.cw || gid.y >= p.ch) { mot.write(float4(0.0f), gid); return; }\n"
-         "  float u = (float(gid.x) + 0.5f) / float(p.cw);\n"
-         "  float v = (float(gid.y) + 0.5f) / float(p.ch);\n"
-         "  int w0 = int(p.w0), h0 = int(p.h0);\n"
-         "  int w1 = int(m1.get_width()), h1 = int(m1.get_height());\n"
-         "  int2 c0 = int2(clamp(int(u * float(w0)), 0, w0 - 1), clamp(int(v * float(h0)), 0, h0 - 1));\n"
-         "  int2 c1 = int2(clamp(int(u * float(w1)), 0, w1 - 1), clamp(int(v * float(h1)), 0, h1 - 1));\n"
-         "  int dx_here = int(min(p.dox + gid.x, p.dep_w - 1u));\n"
-         "  int dy_here = int(min(p.doy + gid.y, p.dep_h - 1u));\n"
-         "  float z_here = dep.read(uint2(dx_here, dy_here));\n"
-         "  float2 s10 = float2(float(w0) / float(w1), float(h0) / float(h1));\n"
-         "  int dstep_x = max(1, int(p.cw / max(1u, uint(w1))));\n"
-         "  int dstep_y = max(1, int(p.ch / max(1u, uint(h1))));\n"
-         "  float2 best_v = float2(0.0f);\n"
-         "  float best_cost = fg_sad3x3(cur_l0, prev_l0, c0, int2(0, 0), w0, h0);\n"
-         "  const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };\n"
-         "  for (int k = 0; k < 5; k++) {\n"
-         "    int2 q1 = clamp(c1 + nbs[k], int2(0), int2(w1 - 1, h1 - 1));\n"
-         "    float2 cand = m1.read(uint2(q1)).xy;\n"
-         "    int dpx = clamp(dx_here + nbs[k].x * dstep_x, 0, int(p.dep_w) - 1);\n"
-         "    int dpy = clamp(dy_here + nbs[k].y * dstep_y, 0, int(p.dep_h) - 1);\n"
-         "    float dz = fabs(z_here - dep.read(uint2(dpx, dpy)));\n"
-         "    float z_pen = (dz > 0.015f) ? (0.35f + dz * 2.0f) : 0.0f;\n"
-         "    int2 d0 = int2(round(cand * s10));\n"
-         "    float cost = fg_sad3x3(cur_l0, prev_l0, c0, d0, w0, h0) + z_pen + 0.001f * (fabs(cand.x) + fabs(cand.y));\n"
-         "    if (cost < best_cost) { best_cost = cost; best_v = cand; }\n"
-         "  }\n"
-         "  float sx = float(p.cw) / float(w1), sy = float(p.ch) / float(h1);\n"
-         "  float vx = clamp(best_v.x * sx, -float(p.cw) * 0.25f, float(p.cw) * 0.25f);\n"
-         "  float vy = clamp(best_v.y * sy, -float(p.ch) * 0.25f, float(p.ch) * 0.25f);\n"
-         "  mot.write(float4(vx, vy, 0.0f, 0.0f), gid);\n"
-         "}\n"
-         "kernel void fg_me_cut_guard(\n"
-         "    texture2d<float, access::read> col_raw [[texture(0)]],\n"
-         "    texture2d<float, access::write> out_raw [[texture(1)]],\n"
-         "    device const FgMeStatRo *stat [[buffer(0)]],\n"
-         "    uint2 gid [[thread_position_in_grid]]) {\n"
-         "  if (stat->cut == 0u) return;\n"
-         "  if (gid.x >= out_raw.get_width() || gid.y >= out_raw.get_height()) return;\n"
-         "  out_raw.write(col_raw.read(gid), gid);\n"
-         "}\n";
     NSError *e = nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:k_me_src options:nil error:&e];
+    id<MTLLibrary> lib = host_msl_lib(g_dev, "framegen", &e);
     id<MTL4Compiler> comp = mtl_comp4();
     if (!lib || !comp) {
         g_fg_me_init_state = 2;
-        MLOG("[RED] frame generation: cannot compile host GPU motion estimator library: %s", e ? e.localizedDescription.UTF8String : "no error given");
+        MLOG("[RED] frame generation: cannot load precompiled host GPU motion estimator library: %s", e ? e.localizedDescription.UTF8String : "no error given");
         return 0;
     }
-    lib.label = @"framegen host motion";
-    static NSString *const names[7] = {
-        @"fg_me_luma_l0", @"fg_me_mip", @"fg_me_coarse", @"fg_me_finalize_cut",
+    static NSString *const names[6] = {
+        @"fg_me_pyramid", @"fg_me_coarse", @"fg_me_finalize_cut",
         @"fg_me_refine_l1", @"fg_me_upsample_mot", @"fg_me_cut_guard"
     };
-    id<MTLComputePipelineState> psos[7] = {nil};
-    for (int i = 0; i < 7; i++) {
-        MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
-        fd.library = lib; fd.name = names[i];
-        MTL4ComputePipelineDescriptor *pd = [MTL4ComputePipelineDescriptor new];
-        pd.computeFunctionDescriptor = fd; pd.label = names[i];
-        psos[i] = plain_cps(comp, pd, &e);
+    static const int use_simd[6] = { 1, 1, 0, 0, 0, 0 };
+    id<MTLComputePipelineState> psos[6] = {nil};
+    for (int i = 0; i < 6; i++) {
+        psos[i] = use_simd[i] ? host_msl_cps_simd(comp, lib, names[i], nil, &e)
+                              : host_msl_cps(comp, lib, names[i], nil, &e);
         if (!psos[i]) {
             g_fg_me_init_state = 2;
             MLOG("[RED] frame generation: cannot create %s compute pipeline: %s", names[i].UTF8String, e ? e.localizedDescription.UTF8String : "no error given");
@@ -958,8 +707,8 @@ static int fg_me_init(void) {
         MLOG("[RED] frame generation: cannot create host GPU motion estimator table/sampler: %s", e ? e.localizedDescription.UTF8String : "no error given");
         return 0;
     }
-    g_fg_me_pso_l0 = psos[0]; g_fg_me_pso_mip = psos[1]; g_fg_me_pso_coarse = psos[2];
-    g_fg_me_pso_cut = psos[3]; g_fg_me_pso_refine = psos[4]; g_fg_me_pso_up = psos[5]; g_fg_me_pso_guard = psos[6];
+    g_fg_me_pso_pyr = psos[0]; g_fg_me_pso_coarse = psos[1]; g_fg_me_pso_cut = psos[2];
+    g_fg_me_pso_refine = psos[3]; g_fg_me_pso_up = psos[4]; g_fg_me_pso_guard = psos[5];
     g_fg_me_at = at; g_fg_me_samp = samp; g_fg_me_init_state = 1;
     MLOG("frame generation: host Metal 4 GPU hierarchical luma+depth motion estimator & scene-cut guard initialized (DM_FRAMEGEN_HOST_MOTION=1)");
     return 1;
@@ -1416,20 +1165,20 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if (use_host_me) {
         id<MTL4ArgumentTable> at = g_fg_me_at;
         [ce setArgumentTable:at];
-        // Build 3-level luma pyramid L0 -> L1 -> L2 of current frame col
+        // Build 3-level luma pyramid (L0, L1, L2) of current frame col in a single fused 16x16 pass
         [at setTexture:col.gpuResourceID atIndex:0];
         [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:1];
+        [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:2];
+        [at setTexture:g_fg_me_l2[me_cur_slot].gpuResourceID atIndex:3];
         [at setSamplerState:g_fg_me_samp.gpuResourceID atIndex:0];
         [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:0];
-        fg_me_dispatch_2d(ce, g_fg_me_pso_l0, (NSUInteger)me_w[0], (NSUInteger)me_h[0]);
-        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-        [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:0];
-        [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:1];
-        fg_me_dispatch_2d(ce, g_fg_me_pso_mip, (NSUInteger)me_w[1], (NSUInteger)me_h[1]);
-        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-        [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:0];
-        [at setTexture:g_fg_me_l2[me_cur_slot].gpuResourceID atIndex:1];
-        fg_me_dispatch_2d(ce, g_fg_me_pso_mip, (NSUInteger)me_w[2], (NSUInteger)me_h[2]);
+        NSUInteger pw = (NSUInteger)me_w[0], ph = (NSUInteger)me_h[0];
+        if ((NSUInteger)me_w[1] * 2 > pw) pw = (NSUInteger)me_w[1] * 2;
+        if ((NSUInteger)me_w[2] * 4 > pw) pw = (NSUInteger)me_w[2] * 4;
+        if ((NSUInteger)me_h[1] * 2 > ph) ph = (NSUInteger)me_h[1] * 2;
+        if ((NSUInteger)me_h[2] * 4 > ph) ph = (NSUInteger)me_h[2] * 4;
+        [ce setComputePipelineState:g_fg_me_pso_pyr];
+        [ce dispatchThreadgroups:MTLSizeMake((pw + 15) / 16, (ph + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         if (me_have_prev) {
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             // Coarse block match on L2 + scene-cut stats reduction (fixed 8x8 threadgroup)
