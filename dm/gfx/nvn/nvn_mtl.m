@@ -252,9 +252,12 @@ static int g_vt_stage = -1;   // stage that last populated g_vt argument slot: 0
 static int g_ft_cache = 1;
 static uint64_t g_ft_addr[31]; static uint32_t g_ft_valid;   // also: a waiting run of mesh draws is drawn before an address changes (enc_r_args)
 static uint64_t g_ft_set, g_ft_skip;
+static uint64_t g_ct_addr[31]; static uint32_t g_ct_valid; static uint64_t g_ct_set, g_ct_skip;
+static uint64_t g_ot_addr[31]; static uint32_t g_ot_valid; static uint64_t g_ot_set, g_ot_skip;
 static void geo_mesh_ft_change(void);   // nvn_geometry.inc
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
 static id<MTL4ArgumentTable> g_present_args;
+static uint64_t g_present_trid, g_present_srid, g_present_uaddr; static uint32_t g_present_bvalid;   // bit 0 tex, bit 1 samp, bit 2 addr
 static id<MTLBuffer> g_present_uv[3];
 #define TOUCH_UV 24   // the present's constants buffer from this float on: the touch controls' quads (touch_draw, present.metal TouchQuad), 8 floats each
 #define PRESENT_UV_FLOATS (TOUCH_UV + TOUCH_QUADS * 8)   // the present pass's constants (present_encode_m4): the crop's rectangle and edges, then Sharpening's strength and tap step (present.metal Sharp), then edge smoothing's (AA_UV, cmaa2.metal Aa), then the touch controls' quads (TOUCH_UV)
@@ -2988,12 +2991,15 @@ static void mtl_init_once(void) {
     g_ft = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ft) MDIE("failed to create the fragment argument table: %s", ate.localizedDescription.UTF8String);
     g_ft_valid = 0;
     g_ct = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ct) MDIE("failed to create the compute argument table: %s", ate.localizedDescription.UTF8String);
+    g_ct_valid = 0;
     g_ot = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
+    g_ot_valid = 0;
     g_up_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
     MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
     pad.maxTextureBindCount = 1; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1; pad.initializeBindings = YES;
     g_present_args = [g_dev newArgumentTableWithDescriptor:pad error:&ate];
     if (!g_present_args) MDIE("failed to create the present argument table: %s", ate.localizedDescription.UTF8String);
+    g_present_bvalid = 0;
     for (int i = 0; i < 3; i++) {
         g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UV_FLOATS options:MTLResourceStorageModeShared];
         if (!g_present_uv[i]) MDIE("failed to create present UV buffer[%d]", i);
@@ -5002,7 +5008,25 @@ static void ubd_land_compute(void);
 static inline id<MTL4ComputeCommandEncoder> enc_c_begin(void) { g_cm_enc++; ubd_land_compute(); cm_enc_mark(3); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; cm_enc_mark(1); [e barrierAfterQueueStages:MTLStageAll beforeStages:hb_compute() visibilityOptions:resource_vis()]; [e setArgumentTable:g_ct]; gp_begin(e, 'C', nil); return e; }
 static inline void enc_c_end(id<MTL4ComputeCommandEncoder> e) { m4_end(e); }
 static inline void enc_c_pso(id<MTL4ComputeCommandEncoder> e, id<MTLComputePipelineState> p) { if (REC_FAST_ENC(e)) { rec_put(RO_C_PSO, 1)->a[0] = rec_obj(p); return; } [e setComputePipelineState:p]; }
-static inline void enc_c_args(id<MTL4ComputeCommandEncoder> e, uint64_t gpu, NSUInteger i) { (void)e; if (rec_on()) rec_table_op(RO_T_ADDR, g_ct, gpu, i); else [g_ct setAddress:gpu atIndex:i]; }
+static inline void enc_c_args(id<MTL4ComputeCommandEncoder> e, uint64_t gpu, NSUInteger i) {
+    (void)e;
+    if (i < 31) {
+        uint32_t bit = 1u << i;
+        if (g_vbuf_cache && (g_ct_valid & bit) && g_ct_addr[i] == gpu) { g_ct_skip++; return; }
+        g_ct_addr[i] = gpu; g_ct_valid |= bit;
+    }
+    if (rec_on()) rec_table_op(RO_T_ADDR, g_ct, gpu, i); else [g_ct setAddress:gpu atIndex:i];
+    g_ct_set++;
+}
+static inline void enc_o_args(uint64_t gpu, NSUInteger i) {
+    if (i < 31) {
+        uint32_t bit = 1u << i;
+        if (g_vbuf_cache && (g_ot_valid & bit) && g_ot_addr[i] == gpu) { g_ot_skip++; return; }
+        g_ot_addr[i] = gpu; g_ot_valid |= bit;
+    }
+    if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, gpu, i); else [g_ot setAddress:gpu atIndex:i];
+    g_ot_set++;
+}
 static inline void enc_c_dispatch(id<MTL4ComputeCommandEncoder> e, MTLSize n, MTLSize t) { [e dispatchThreadgroups:n threadsPerThreadgroup:t]; }
 static inline void enc_c_dispatch_indirect(id<MTL4ComputeCommandEncoder> e, uint64_t ind, MTLSize t) { [e dispatchThreadgroupsWithIndirectBuffer:ind threadsPerThreadgroup:t]; }
 static inline id<MTL4ComputeCommandEncoder> enc_b_begin(id<MTL4CommandBuffer> cb) {   // copies go to a compute encoder in Metal 4
@@ -23959,7 +23983,7 @@ static inline void args_sync_dirty(void) {
 static NSUInteger g_args_mesh;   // nonzero: geometry-stage arguments go to this slot of the vertex table, which the mesh stage shares (geo_mesh_draw)
 static void bind_args(id<MTL4CommandEncoder> en, int nvn_stage, int metal_vertex, id<MTLBuffer> ab, uint64_t gpu, size_t off, NSUInteger ai) {
     if (g_args_mesh && nvn_stage == 2) { enc_r_vbuf((id<MTL4RenderCommandEncoder>)en, g_args_mesh, gpu); return; }
-    if (nvn_stage == 3) { if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, gpu, ai); else [g_ot setAddress:gpu atIndex:ai]; return; }   // a task shader: the object stage's table (mesh_tasks_draw)
+    if (nvn_stage == 3) { enc_o_args(gpu, ai); return; }   // a task shader: the object stage's table (mesh_tasks_draw)
     if (nvn_stage == 5 || nvn_stage == 2) enc_c_args((id<MTL4ComputeCommandEncoder>)en, gpu, ai);
     else {
         if (metal_vertex && (nvn_stage == 0 || nvn_stage == 4)) g_vt_stage = nvn_stage;
@@ -29525,6 +29549,8 @@ static uint64_t g_pcm_buf[31];
 static uint32_t g_pcm_bvalid;
 static uint64_t g_pcm_zrid;
 static int g_pcm_zvalid;
+static uint64_t g_pcm_crid[8];
+static uint32_t g_pcm_cvalid;
 static id<MTL4ComputeCommandEncoder> dispatch_enc_nobind(void);
 static inline void pcm_set_buf(NSUInteger idx, uint64_t addr) {
     if (!g_vbuf_cache || !(g_pcm_bvalid >> idx & 1u) || g_pcm_buf[idx] != addr) {
@@ -29769,7 +29795,7 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     encode_args(nil, vs, 0, 1); encode_args(nil, fs, 1, 0);
     if (!g_pcm_at) { MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new]; atd.maxBufferBindCount = 31; atd.maxTextureBindCount = 17; atd.initializeBindings = YES; NSError *ate = nil;
         g_pcm_at = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_pcm_at) { MLOG("[RED] pass-as-compute: no argument table: %s", ate.localizedDescription.UTF8String); PCM_NO(12); }
-        g_pcm_bvalid = 0; g_pcm_zvalid = 0; }
+        g_pcm_bvalid = 0; g_pcm_zvalid = 0; g_pcm_cvalid = 0; }
     if (!(g_ft_valid >> fs->rf.abi & 1)) PCM_NO(13);
     // All validation checks have passed: allocate lightweight MTLTextureViewPool descriptors only for committed passes.
     MTLResourceID out_rid[8]; memset(out_rid, 0, sizeof out_rid);
@@ -29838,11 +29864,21 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     blit_raw(); id<MTL4ComputeCommandEncoder> ce = dispatch_enc_nobind();
     if (pcm_only) { g_blit_pcm_only = 1; if (barrier_game()) { int w = 0; for (int i = 0; i < n; i++) w |= ad_note_tex(out_base[i]); g_ad_wr += w; } }
     if (g_blit_ct != 2) { [ce setArgumentTable:g_pcm_at]; g_blit_ct = 2; }   // 2 = g_pcm_at bound; game dispatches check != 1
-    for (NSUInteger i = 0; i < 31; i++) if (i != 12 && i != 13 && i != 28 && (g_vt_valid >> i & 1)) pcm_set_buf(i, g_vt_addr[i]);
+    for (uint32_t m = g_vt_valid & ~((1u << 12) | (1u << 13) | (1u << 28)) & 0x7fffffffu; m; m &= m - 1) {
+        NSUInteger i = (NSUInteger)__builtin_ctz(m);
+        pcm_set_buf(i, g_vt_addr[i]);
+    }
     pcm_set_buf(13, g_ft_addr[fs->rf.abi]);
     pcm_set_buf(28, (g_ft_valid >> 28 & 1) ? g_ft_addr[28] : support_gpu());   // a pixel shader without the blend state reads nothing there
     pcm_set_buf(12, rb.gpuAddress + ro);
-    for (int i = 0; i < n; i++) { [g_pcm_at setTexture:out_rid[i] atIndex:(NSUInteger)i]; [g_pcm_at setTexture:out_rid[i] atIndex:(NSUInteger)(8 + i)]; }   // written, and read for blending and masks
+    for (int i = 0; i < n; i++) {   // written, and read for blending and masks
+        uint64_t crid = out_rid[i]._impl; uint32_t cbit = 1u << i;
+        if (!g_vbuf_cache || !(g_pcm_cvalid & cbit) || g_pcm_crid[i] != crid) {
+            [g_pcm_at setTexture:out_rid[i] atIndex:(NSUInteger)i];
+            [g_pcm_at setTexture:out_rid[i] atIndex:(NSUInteger)(8 + i)];
+            g_pcm_crid[i] = crid; g_pcm_cvalid |= cbit;
+        }
+    }
     if (!dep_base) {   // a pass without a depth test, or read-only depth on a fresh/cross-size family heap: 1x1 zero-cleared depth texture returns 0.0f everywhere via dm_dz.read()
         static id<MTLTexture> dz0;
         if (!dz0) { MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:1 height:1 mipmapped:NO];
@@ -30855,7 +30891,7 @@ static int rb_swap_gpu(uint64_t src, size_t row, size_t img, uint64_t dst, size_
     struct { uint64_t s, d; uint32_t w, h, row, img, drow, dimg, shift; } *p = (void *)((uint8_t *)pb.contents + po);
     *p = (typeof(*p)){src, dst, (uint32_t)(wb / 2), (uint32_t)rows, (uint32_t)row, (uint32_t)img, (uint32_t)drow, (uint32_t)dimg, (uint32_t)shift};
     id<MTL4ComputeCommandEncoder> e = dispatch_enc();
-    [g_ct setAddress:pb.gpuAddress + po atIndex:0]; enc_c_pso(e, ps);
+    enc_c_args(e, pb.gpuAddress + po, 0); enc_c_pso(e, ps);
     enc_c_dispatch(e, MTLSizeMake((wb / 2 + 63) / 64, rows, nz), MTLSizeMake(64, 1, 1));
     static int once; if (!once++) MLOG("RGB565-family copy between guest memory and a host texture: red and blue exchanged on the GPU (first case %zux%zux%zu texels)", wb / 2, rows, nz);
     return 1;
@@ -33959,6 +33995,7 @@ static uint64_t g_touch_seq; static _Atomic uint64_t g_touch_done;
 static touch_frame g_touch_last; static uint32_t g_touch_last_seq, g_touch_dead, g_touch_unfit;   // the last frame read and its sequence; touch_frame_places's and touch_unfit_step's
 static uint32_t g_touch_drew;   // the frame sequence the live present being encoded drew the controls from (touch_draw), 0: none; present_now hands it to its completion
 static id<MTLRenderPipelineState> g_touch_pso[2]; static MTLPixelFormat g_touch_fmt; static id<MTL4ArgumentTable> g_touch_args; static int g_touch_failed;   // [1]: a grey and alpha atlas (fs_touch_grey)
+static uint64_t g_touch_trid, g_touch_srid, g_touch_uaddr; static uint32_t g_touch_bvalid;   // bit 0 tex, bit 1 samp, bit 2 addr
 static _Atomic int g_touch_said;   // the first present that drew the controls says so
 __attribute__((weak)) void front_touch_draw_failed(void) {}   // front_ios.m: the controls go back to their layers; the Mac and the graphics unit tests have none
 __attribute__((weak)) void front_touch_drawn(uint32_t seq) { (void)seq; }   // DmGamepad.m: the layers can hide
@@ -34007,6 +34044,7 @@ static int touch_pipeline(MTLPixelFormat pf) {
     if (!g_touch_args) {
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; ad.initializeBindings = YES;
         g_touch_args = [g_dev newArgumentTableWithDescriptor:ad error:&e];
+        g_touch_bvalid = 0;
     }
     if (!g_touch_pso[0] || !g_touch_pso[1] || !g_touch_args) {
         g_touch_pso[0] = g_touch_pso[1] = nil;
@@ -34040,9 +34078,12 @@ static void touch_draw(id<MTL4RenderCommandEncoder> en, const touch_frame *f, id
     [en setViewport:(MTLViewport){0, 0, dw, dh, 0, 1}];
     [en setRenderPipelineState:g_touch_pso[g_touch_tex.pixelFormat == MTLPixelFormatRG8Unorm]];
     [en setArgumentTable:g_touch_args atStages:MTLRenderStageVertex | MTLRenderStageFragment];
-    [g_touch_args setAddress:uvb.gpuAddress + TOUCH_UV * sizeof(float) atIndex:0];
-    [g_touch_args setTexture:g_touch_tex.gpuResourceID atIndex:0];
-    [g_touch_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
+    uint64_t uaddr = uvb.gpuAddress + TOUCH_UV * sizeof(float);
+    if (!g_vbuf_cache || !(g_touch_bvalid & 4u) || g_touch_uaddr != uaddr) { [g_touch_args setAddress:uaddr atIndex:0]; g_touch_uaddr = uaddr; g_touch_bvalid |= 4u; }
+    MTLResourceID trid = g_touch_tex.gpuResourceID;
+    if (!g_vbuf_cache || !(g_touch_bvalid & 1u) || g_touch_trid != trid._impl) { [g_touch_args setTexture:trid atIndex:0]; g_touch_trid = trid._impl; g_touch_bvalid |= 1u; }
+    MTLResourceID srid = g_blit_samp.gpuResourceID;
+    if (!g_vbuf_cache || !(g_touch_bvalid & 2u) || g_touch_srid != srid._impl) { [g_touch_args setSamplerState:srid atIndex:0]; g_touch_srid = srid._impl; g_touch_bvalid |= 2u; }
     [en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:n];
     g_touch_drew = g_touch_last_seq;
     if (!atomic_exchange_explicit(&g_touch_said, 1, memory_order_relaxed))
@@ -34068,25 +34109,61 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     id<MTLTexture> up = fx ? fx_encode(fx, cb, tex, r, vp, dst.pixelFormat, live, smooth != nil) : nil;
     if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
     float sharp = present_sharpen(live, up != nil, tex.pixelFormat);
-    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
-    rp.colorAttachments[0].texture = dst;
-    rp.colorAttachments[0].loadAction = full ? MTLLoadActionDontCare : MTLLoadActionClear;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    static MTL4RenderPassDescriptor *g_present_rp;
+    static MTLRenderPassColorAttachmentDescriptor *g_present_ca0;
+    MTL4RenderPassDescriptor *off_rp = nil;
+    id<MTL4ArgumentTable> off_pat = nil;
+    __unsafe_unretained MTL4RenderPassDescriptor *rp;
+    __unsafe_unretained id<MTL4ArgumentTable> pat;
+    if (live) {
+        if (!g_present_rp) {
+            g_present_rp = [MTL4RenderPassDescriptor new];
+            g_present_ca0 = g_present_rp.colorAttachments[0];
+            g_present_ca0.storeAction = MTLStoreActionStore;
+            g_present_ca0.clearColor = MTLClearColorMake(0, 0, 0, 1);
+        }
+        g_present_ca0.texture = dst;
+        g_present_ca0.loadAction = full ? MTLLoadActionDontCare : MTLLoadActionClear;
+        rp = g_present_rp;
+        pat = g_present_args;
+    } else {
+        off_rp = [MTL4RenderPassDescriptor new];
+        MTLRenderPassColorAttachmentDescriptor *ca0 = off_rp.colorAttachments[0];
+        ca0.texture = dst;
+        ca0.loadAction = full ? MTLLoadActionDontCare : MTLLoadActionClear;
+        ca0.storeAction = MTLStoreActionStore;
+        ca0.clearColor = MTLClearColorMake(0, 0, 0, 1);
+        MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
+        pad.maxTextureBindCount = 1; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1; pad.initializeBindings = YES;
+        NSError *pe = nil;
+        off_pat = [g_dev newArgumentTableWithDescriptor:pad error:&pe];
+        if (!off_pat) { MLOG("[RED] offscreen present: failed to create argument table: %s", pe ? pe.localizedDescription.UTF8String : "no error given"); return 0; }
+        rp = off_rp;
+        pat = off_pat;
+    }
     id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+    if (live) g_present_ca0.texture = nil;
     if (!en) { MLOG("[RED] failed to create the M4 present render encoder"); return 0; }
     // After every stage of earlier work (the picture's last writer, MetalFX's or the frame interpolator's encoders included, may be any stage), before the fragment stage alone:
     // the vertex stages here read only the vertex ID (present.metal vs) and quads the CPU wrote into uvb (vs_touch), so only the fragments' texture reads and drawable writes wait (see hb_on)
     [en barrierAfterQueueStages:MTLStageAll beforeStages:hb_on() ? MTLStageFragment : MTLStageAll visibilityOptions:resource_vis()];   // not hb_frag: its count is the submit thread's
-    [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
-    [g_present_args setTexture:tex.gpuResourceID atIndex:0];
-    [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
+    [en setArgumentTable:pat atStages:MTLRenderStageFragment];
     float *uv = uvb.contents; NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     uv[0] = (float)cx / tw; uv[1] = (float)cy / th; uv[2] = (float)cw / tw; uv[3] = (float)ch / th;
     uv[4] = (cx + 0.5f) / tw; uv[5] = (cy + 0.5f) / th; uv[6] = (cx + cw - 0.5f) / tw; uv[7] = (cy + ch - 0.5f) / th;
     uv[8] = sharp; uv[9] = 1.0f / tw; uv[10] = 1.0f / th; uv[11] = 0;   // fs_rcas: its strength and the step to its neighbours, one source texel (fs reads the first 8)
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
-    [g_present_args setAddress:uvb.gpuAddress atIndex:0];
+    MTLResourceID trid = tex.gpuResourceID, srid = g_blit_samp.gpuResourceID;
+    uint64_t uaddr = uvb.gpuAddress;
+    if (live) {
+        if (!g_vbuf_cache || !(g_present_bvalid & 1u) || g_present_trid != trid._impl) { [pat setTexture:trid atIndex:0]; g_present_trid = trid._impl; g_present_bvalid |= 1u; }
+        if (!g_vbuf_cache || !(g_present_bvalid & 2u) || g_present_srid != srid._impl) { [pat setSamplerState:srid atIndex:0]; g_present_srid = srid._impl; g_present_bvalid |= 2u; }
+        if (!g_vbuf_cache || !(g_present_bvalid & 4u) || g_present_uaddr != uaddr) { [pat setAddress:uaddr atIndex:0]; g_present_uaddr = uaddr; g_present_bvalid |= 4u; }
+    } else {
+        [pat setTexture:trid atIndex:0];
+        [pat setSamplerState:srid atIndex:0];
+        [pat setAddress:uaddr atIndex:0];
+    }
     [en setViewport:vp]; [en setRenderPipelineState:sharp > 0 ? g_rcas_pso : g_blit_pso];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     if (touch) touch_draw(en, &tf, uvb, dst.pixelFormat, dw, dh);

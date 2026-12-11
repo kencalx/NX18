@@ -57,20 +57,44 @@ static int fg_host_motion_on(void) {
     return v;
 }
 static int fg_jitter(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_JITTER"); v = e && atoi(e); } return v; }
-static _Atomic int g_fg_mode_eco;   // live-polled DM_FRAMEGEN_MODE=eco (when DM_FRAMEGEN_ECO is unset)
-static int fg_120_on(void) {
-    static int v = -1; if (v >= 0) return v;
+static _Atomic int g_fg_mode_eco;       // live-polled DM_FRAMEGEN_MODE=eco (when DM_FRAMEGEN_ECO is unset)
+static _Atomic int g_fg_mode_120 = -1;  // live-polled DM_FRAMEGEN_MODE 60->120 (-1 uninit, 0 off, 1 on; when DM_FRAMEGEN_120 is unset)
+static _Atomic uint64_t g_fg_preset_at; // when power / mode env was last read (t_framegen_dlss clears it to read them again at once)
+static int fg_power_why(void);
+static inline int fg_mode_default_120(void) { return (!DM_GAME_FPS_TARGET && !DM_GAME_PRESENT_CHOICE) || DM_GAME_FPS_TARGET == 60 || DM_GAME_PRESENT_CHOICE == 2; }
+static inline int fg_mode_is_120(const char *m) {
+    if (!m || !*m) return fg_mode_default_120();
+    return fg_120_allowed(NULL, m, !DM_GAME_FPS_TARGET && !DM_GAME_PRESENT_CHOICE);
+}
+static int fg_120_env(void) {   // -1 unset, 0 explicit off, 1 explicit on
+    static int v = -2; if (v >= -1) return v;
     const char *e = getenv("DM_FRAMEGEN_120");
-    const char *m = getenv("DM_FRAMEGEN_MODE");
     if (e && *e) {
+        v = !strcmp(e, "1");
         if (strcmp(e, "1") && strcmp(e, "0")) MLOG("[RED] DM_FRAMEGEN_120=%s: 1 or 0; off", e);
-    } else if (m && *m && strcmp(m, "eco") && strcmp(m, "60") && strcmp(m, "120")) {
-        MLOG("[RED] DM_FRAMEGEN_MODE=%s: eco, 60 or 120; 60", m);
+        if (v && fg_on()) MLOG("frame generation (DM_FRAMEGEN_120=1): 60 -> 120 Hz ProMotion frame generation enabled on 120 Hz displays");
+    } else {
+        v = -1;
+        const char *m = getenv("DM_FRAMEGEN_MODE");
+        if (m && *m && strcmp(m, "eco") && strcmp(m, "60") && strcmp(m, "120")) {
+            MLOG("[RED] DM_FRAMEGEN_MODE=%s: eco, 60 or 120; 60", m);
+        }
+        int init120 = fg_mode_is_120(m);
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(&g_fg_mode_120, &expected, init120, memory_order_relaxed, memory_order_relaxed) && init120 && fg_on()) {
+            MLOG("frame generation (DM_FRAMEGEN_MODE): 60 -> 120 Hz ProMotion frame generation enabled on 120 Hz displays");
+        }
     }
-    int fixed_rate = !DM_GAME_FPS_TARGET && !DM_GAME_PRESENT_CHOICE;
-    v = fg_120_allowed(e, m, fixed_rate);
-    if (v && fg_on()) MLOG("frame generation (%s): 60 -> 120 Hz ProMotion frame generation enabled on 120 Hz displays", (e && *e) ? "DM_FRAMEGEN_120=1" : "DM_FRAMEGEN_MODE");
     return v;
+}
+static int fg_120_on(void) {
+    int ev = fg_120_env();
+    if (ev >= 0) return ev;
+    uint64_t t = now_ns(), at = atomic_load_explicit(&g_fg_preset_at, memory_order_relaxed);
+    if (atomic_load_explicit(&g_fg_mode_120, memory_order_relaxed) < 0 || !at || (t >= at && t - at >= 1000000000ull)) {
+        (void)fg_power_why();
+    }
+    return atomic_load_explicit(&g_fg_mode_120, memory_order_relaxed) > 0;
 }
 static int fg_eco_env(void) {   // -1 unset, 0 explicit off, 1 explicit on
     static int v = -2; if (v >= -1) return v;
@@ -116,7 +140,6 @@ static int g_link_mode;   // defined with the display link below
 // aside until both have been gone g_fg_calm_ns, the thermal cap's own 30 s, so a thermal state at the edge does not turn it on and off. The thermal cap's hold itself is not
 // sampled (hle_nvn.c thermal_capped logs and reports a hold, also for a game the host does not pace); the heat ladder's rungs are read at each call (nvn_heat_rung, one
 // relaxed load of what the ladder's last 1 s sample published), so it stays aside through a rung's restore wait, the heat hold's backed-off calm included
-static _Atomic uint64_t g_fg_preset_at;   // when they were last read (t_framegen_dlss clears it to read them again at once)
 static uint64_t g_fg_calm_ns = 30000000000ull;   // t_framegen_dlss shortens it
 static _Atomic uint64_t g_fg_hot_ns, g_fg_hot_serious_ns;   // the last read that found heat or Low Power Mode (0: none); serious/critical heat only (Eco-60)
 static _Atomic int g_fg_th, g_fg_lp;
@@ -135,10 +158,17 @@ static int fg_power_why(void) {
         atomic_store_explicit(&g_fg_lp, lp, memory_order_relaxed);
         if (th >= 2) atomic_store_explicit(&g_fg_hot_serious_ns, t, memory_order_relaxed);
         if (th >= 2 || lp) { atomic_store_explicit(&g_fg_hot_ns, t, memory_order_relaxed); atomic_store_explicit(&g_fg_hot_lpm, th < 2, memory_order_relaxed); }
-        char e[16];
+        char e[16], me_buf[16];
+        int has_m = front_env_copy("DM_FRAMEGEN_MODE", me_buf, sizeof me_buf);
         if (fg_eco_env() < 0) {
-            int me = front_env_copy("DM_FRAMEGEN_MODE", e, sizeof e) && !strcmp(e, "eco");
+            int me = has_m && !strcmp(me_buf, "eco");
             atomic_store_explicit(&g_fg_mode_eco, me, memory_order_relaxed);
+        }
+        if (fg_120_env() < 0) {
+            int m120 = fg_mode_is_120(has_m ? me_buf : NULL);
+            if (atomic_exchange_explicit(&g_fg_mode_120, m120, memory_order_relaxed) != m120 && fg_on()) {
+                MLOG("frame generation (DM_FRAMEGEN_MODE): 60 -> 120 Hz ProMotion %s", m120 ? "enabled" : "disabled");
+            }
         }
         int eco_now = fg_eco_on();
         int b = front_env_copy("DM_PRESET", e, sizeof e) && !strcmp(e, "battery");
@@ -484,7 +514,7 @@ static void fg_capture_ndsr(NvShader *cs) {
                 fg_capture_ex(FG_PATH_NDSR, dep, vel, w, h, o, zo, vsx, vsy, 0, 0, dclear == 0, 0, vel.width, vel.height);
             return;
         }
-        if (!fg_motion_zero()) { static int once; if (!once++) MLOG("frame generation: NDSR %s found the scene depth %lux%lu, but no motion (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", cs->key, (unsigned long)dep.width, (unsigned long)dep.height); return; }
+        if (!fg_motion_zero() && !fg_host_motion_on()) { static int once; if (!once++) MLOG("frame generation: NDSR %s found the scene depth %lux%lu, but no motion (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", cs->key, (unsigned long)dep.width, (unsigned long)dep.height); return; }
         NSUInteger o[2] = {x, y}, zo[2] = {0, 0};
         fg_capture(FG_PATH_NDSR, dep, nil, w, h, o, zo, 1, 1, 0, 0, dclear == 0, 0);
         return;
@@ -546,7 +576,7 @@ static int fg_capture_present(id<MTL4ComputeCommandEncoder> ce, NSUInteger pw, N
             vel = nil; resample = 0;
         }
     }
-    if (!vel && !fg_motion_zero()) {
+    if (!vel && !fg_motion_zero() && !fg_host_motion_on()) {
         static int once; if (!once++) MLOG("frame generation: present path found scene depth %lux%lu (active %lux%lu), but no velocity buffer (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", (unsigned long)dep.width, (unsigned long)dep.height, (unsigned long)rw, (unsigned long)rh);
         return 0;
     }
@@ -673,7 +703,7 @@ static id<MTLTensor> g_fg_ml_in_ten[3], g_fg_ml_out_ten[3];
 static id<MTLTexture> g_fg_me_m1_ml;
 static NSUInteger g_fg_ml_w1, g_fg_ml_h1, g_fg_ml_in_stride, g_fg_ml_out_stride;
 static int g_fg_ml_init_state;   // 0 uninit, 1 ok, 2 failed
-static _Atomic uint64_t g_fg_ml_runs, g_fg_ml_still_skips;
+static _Atomic uint64_t g_fg_ml_runs, g_fg_ml_still_skips, g_fg_ml_deadline_skips;
 static id<MTLTextureViewPool> g_fg_tvp;   // dedicated 3-slot display-link view pool for sRGB col_raw (indexed by ai)
 static MTLTextureViewDescriptor *g_fg_tvp_desc;
 static _Atomic uint64_t g_fg_tvp_hits;
@@ -913,7 +943,8 @@ static int fg_effect_busy(int aa) {   // aa: edge smoothing, else MetalFX
 // DM_FRAMEGEN_MOTION=zero, never does), not without MetalFX's frame interpolator, and not while MetalFX made none for the capture's sizes and formats. There the 30 fps cap keeps its
 // 30 Hz power-saving link. A movie, the menu or frames without an upscale keep the 60 Hz link once captures came: generation comes back on the next frame, without a change of rate
 static int fg_keeps_60hz(void) {
-    if (!fg_supported() || !atomic_load_explicit(&g_fg_captured, memory_order_relaxed) || fg_power_why()) return 0;
+    if (!fg_supported()) return 0;
+    if (fg_power_why() || !atomic_load_explicit(&g_fg_captured, memory_order_relaxed)) return 0;
     os_unfair_lock_lock(&g_fg_lk); int failed = g_fg_fi.state == 3; os_unfair_lock_unlock(&g_fg_lk);
     return !failed;
 }
@@ -1067,17 +1098,18 @@ static int fg_dbl_cmp(const void *a, const void *b) { double x = *(const double 
 // The intervals between consecutive pictures of the last 600 shown (ms, nearest-rank p50 / p95 / p99), how many lasted two ticks or more (> 25 ms) and less than half a tick (< 8 ms)
 static void fg_shown_line(char *out, size_t cap) {
     static double t[FG_SHOWN], d[FG_SHOWN]; int m = 0, g = 0, nd = 0, longer = 0, shorter = 0; uint64_t lost[2];
+    int hz120 = g_link_mode == 2; double hi_ms = hz120 ? 12.5 : 25.0, lo_ms = hz120 ? 4.0 : 8.0;
     os_unfair_lock_lock(&g_fg_shown_lk);
     uint64_t n = g_fg_shown_n, from = n > 600 ? n - 600 : 0;
     for (uint64_t i = from; i < n; i++) { t[m++] = g_fg_shown[i % FG_SHOWN].t; g += g_fg_shown[i % FG_SHOWN].gen; }
     memcpy(lost, g_fg_shown_lost, sizeof lost);
     os_unfair_lock_unlock(&g_fg_shown_lk);
     qsort(t, m, sizeof *t, fg_dbl_cmp);
-    for (int i = 1; i < m; i++) { double x = (t[i] - t[i - 1]) * 1e3; if (x <= 0 || x > 1000) continue; d[nd++] = x; longer += x > 25; shorter += x < 8; }
+    for (int i = 1; i < m; i++) { double x = (t[i] - t[i - 1]) * 1e3; if (x <= 0 || x > 1000) continue; d[nd++] = x; longer += x > hi_ms; shorter += x < lo_ms; }
     qsort(d, nd, sizeof *d, fg_dbl_cmp);
     #define FG_P(p) (nd ? d[MIN(nd - 1, MAX(0, (int)ceil((p) / 100.0 * nd) - 1))] : 0)
-    snprintf(out, cap, "on screen: the last %d pictures (%d generated), interval p50 %.2f / p95 %.2f / p99 %.2f / max %.2f ms, %d over 25 ms, %d under 8 ms; not shown by the system: generated %llu, real %llu",
-             m, g, FG_P(50), FG_P(95), FG_P(99), nd ? d[nd - 1] : 0, longer, shorter, (unsigned long long)lost[1], (unsigned long long)lost[0]);
+    snprintf(out, cap, "on screen: the last %d pictures (%d generated), interval p50 %.2f / p95 %.2f / p99 %.2f / max %.2f ms, %d over %.3g ms, %d under %.3g ms; not shown by the system: generated %llu, real %llu",
+             m, g, FG_P(50), FG_P(95), FG_P(99), nd ? d[nd - 1] : 0, longer, hi_ms, shorter, lo_ms, (unsigned long long)lost[1], (unsigned long long)lost[0]);
     #undef FG_P
 }
 // Each picture's display-link target time and its present command buffer's GPU end (the commit feedback): the target intervals show whether every tick got a picture, and a GPU
@@ -1092,16 +1124,17 @@ static void fg_paced(double target, double end, int gen) {
 }
 static void fg_paced_line(char *out, size_t cap) {
     static double t[FG_SHOWN], d[FG_SHOWN], mg[FG_SHOWN]; int m = 0, nd = 0, longer = 0, late = 0;
+    int hz120 = g_link_mode == 2; double hi_ms = hz120 ? 12.5 : 25.0;
     os_unfair_lock_lock(&g_fg_shown_lk);
     uint64_t n = g_fg_paced_n, from = n > 600 ? n - 600 : 0;
     for (uint64_t i = from; i < n; i++) { t[m] = g_fg_paced[i % FG_SHOWN].target; mg[m] = (g_fg_paced[i % FG_SHOWN].target - g_fg_paced[i % FG_SHOWN].end) * 1e3; late += mg[m] < 0; m++; }
     os_unfair_lock_unlock(&g_fg_shown_lk);
     qsort(t, m, sizeof *t, fg_dbl_cmp); qsort(mg, m, sizeof *mg, fg_dbl_cmp);
-    for (int i = 1; i < m; i++) { double x = (t[i] - t[i - 1]) * 1e3; if (x <= 0 || x > 1000) continue; d[nd++] = x; longer += x > 25; }
+    for (int i = 1; i < m; i++) { double x = (t[i] - t[i - 1]) * 1e3; if (x <= 0 || x > 1000) continue; d[nd++] = x; longer += x > hi_ms; }
     qsort(d, nd, sizeof *d, fg_dbl_cmp);
     #define FG_Q(a, k, p) ((k) ? (a)[MIN((k) - 1, MAX(0, (int)ceil((p) / 100.0 * (k)) - 1))] : 0)
-    snprintf(out, cap, "targets: the last %d pictures, target interval p50 %.2f / p95 %.2f / p99 %.2f / max %.2f ms, %d over 25 ms; GPU done before its target p50 %.2f / p5 %.2f / min %.2f ms, %d after it",
-             m, FG_Q(d, nd, 50), FG_Q(d, nd, 95), FG_Q(d, nd, 99), nd ? d[nd - 1] : 0, longer, FG_Q(mg, m, 50), FG_Q(mg, m, 5), m ? mg[0] : 0, late);
+    snprintf(out, cap, "targets: the last %d pictures, target interval p50 %.2f / p95 %.2f / p99 %.2f / max %.2f ms, %d over %.3g ms; GPU done before its target p50 %.2f / p5 %.2f / min %.2f ms, %d after it",
+             m, FG_Q(d, nd, 50), FG_Q(d, nd, 95), FG_Q(d, nd, 99), nd ? d[nd - 1] : 0, longer, hi_ms, FG_Q(mg, m, 50), FG_Q(mg, m, 5), m ? mg[0] : 0, late);
     #undef FG_Q
 }
 // The in-game menu's status of the Frame generation row (mtl_framegen_why, front.h DM_FG_*; front_setting.h has the words): the reason that held for most frames the link took
@@ -1125,18 +1158,21 @@ static void fg_now_note(int why) {
 int mtl_framegen_why(void) {
     if (!fg_on()) { const char *e = getenv("DM_FRAMEGEN"); return e && !strcmp(e, "1") && rep_forced() ? DM_FG_REPEAT : DM_FG_NONE; }
     int why = atomic_load_explicit(&g_fg_now, memory_order_relaxed), captured = atomic_load_explicit(&g_fg_captured, memory_order_relaxed);
+    int want_120 = fg_120_on() && mtl_fps_target() == 60;
     switch (why) {
     case -1: case FG_OFF: return DM_FG_STARTING;   // nothing published yet; turned off in game (the row says Off, and on again it is back within a second)
-    case FG_GEN: return DM_FG_WORKING;
+    case FG_GEN: return g_link_mode == 2 ? DM_FG_WORKING_120 : DM_FG_WORKING;
     case FG_UNSUPPORTED: return DM_FG_UNSUPPORTED;
     case FG_THERMAL: return !nvn_heat_rung() && atomic_load_explicit(&g_fg_hot_lpm, memory_order_relaxed) ? DM_FG_LOW_POWER : DM_FG_HEAT;
     case FG_BATTERY: return DM_FG_BATTERY;
-    case FG_FPS: return mtl_fps_target() == 60 ? DM_FG_AT_60 : DM_FG_NOT_30;
+    case FG_FPS: return mtl_fps_target() == 60 ? (want_120 ? DM_FG_UNEVEN_120 : DM_FG_AT_60) : DM_FG_NOT_30;
     case FG_MOVIE: return DM_FG_MENUS;
     case FG_NO_DEPTH: case FG_NO_MOTION: return DM_FG_NO_MOTION;
     case FG_NO_UPSCALE: return captured ? DM_FG_MENUS : DM_FG_NO_MOTION;   // the game's own menus and loading draw no upscale; a game whose upscaler never gave one has no motion data
-    case FG_LINK: return captured ? DM_FG_SCREEN : DM_FG_NO_MOTION;   // before a capture the 30 fps cap keeps its 30 Hz link (fg_keeps_60hz)
-    case FG_PERIOD: return captured ? DM_FG_UNEVEN : DM_FG_NO_MOTION;
+    case FG_LINK:
+        if (want_120) return (captured || front_screen_capable_fps() < 120) ? DM_FG_SCREEN_120 : DM_FG_NO_MOTION;
+        return captured ? DM_FG_SCREEN : DM_FG_NO_MOTION;   // before a capture the 30 fps cap keeps its 30 Hz link (fg_keeps_60hz)
+    case FG_PERIOD: return !captured ? DM_FG_NO_MOTION : (want_120 ? DM_FG_UNEVEN_120 : DM_FG_UNEVEN);
     default: return DM_FG_STARTING;   // the interpolator being made, a history reset, a change of sizes: a frame or two
     }
 }
@@ -1292,8 +1328,11 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 atomic_store_explicit(&g_fg_me_prev_still, 0, memory_order_relaxed);
             }
             if (me_have_prev && !fg_eco_on()) {
+                int tight_120 = g_link_mode == 2 && g_lk_deadline > 0 && (g_lk_deadline - CACurrentMediaTime()) < 0.002;
                 if (atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed)) {
                     atomic_fetch_add_explicit(&g_fg_ml_still_skips, 1, memory_order_relaxed);
+                } else if (tight_120) {
+                    atomic_fetch_add_explicit(&g_fg_ml_deadline_skips, 1, memory_order_relaxed);
                 } else if (fg_ml_init() && fg_ml_ensure_res((NSUInteger)me_w[1], (NSUInteger)me_h[1], ai)) {
                     use_ml = 1;
                 }

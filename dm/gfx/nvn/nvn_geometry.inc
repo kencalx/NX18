@@ -808,7 +808,7 @@ static void mtk_encode(id<MTL4RenderCommandEncoder> en_) {
     if (ms->rf.mesh_spill) mesh_scratch_bind(en);
     uint64_t draw_gpu = g_mtk.ind_rec;
     if (!g_mtk.ind) { __unsafe_unretained id<MTLBuffer> b; arena_at at = arena_take_u(16, &b); uint32_t rec[2] = {g_mtk.count, g_mtk.first}; memcpy(at.cpu, rec, 8); draw_gpu = at.gpu; }
-    if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, draw_gpu, DMSH_MESH_DRAW_SLOT); else [g_ot setAddress:draw_gpu atIndex:DMSH_MESH_DRAW_SLOT];
+    enc_o_args(draw_gpu, DMSH_MESH_DRAW_SLOT);
     // A task shader's threadgroups are the draw's workgroups; with no task, the object function's are blocks of DMSH_MESH_GRID of them (mdx_mask writes their count at +16)
     MTLSize to = MTLSizeMake(ts ? ts->mesh_threads : 1, 1, 1), tm = MTLSizeMake(ms->mesh_threads, 1, 1);
     if (g_mtk.ind) [en drawMeshThreadgroupsWithIndirectBuffer:g_mtk.ind + (ts ? 0 : 16) threadsPerObjectThreadgroup:to threadsPerMeshThreadgroup:tm];

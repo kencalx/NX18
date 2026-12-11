@@ -1814,6 +1814,14 @@ check_t_w35_framegen_ml_fused: t_w35_framegen_ml_fused
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w35_framegen_ml_fused
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w35_framegen_ml_fused
 
+# Wave 36 Track 1 60->120 ProMotion & End-to-End Frame Generation Hardening
+t_w36_framegen_120hz: t_w36_framegen_120hz.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../nvn/nvn_fg_coreai_pkg.h ../nvn/hle_nvn.c ../../host/front.h ../../host/front_setting.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w36_framegen_120hz.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w36_framegen_120hz
+check_t_w36_framegen_120hz: t_w36_framegen_120hz
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w36_framegen_120hz
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w36_framegen_120hz
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

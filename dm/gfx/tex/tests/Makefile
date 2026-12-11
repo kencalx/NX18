@@ -12,8 +12,10 @@ $(O)t_w34_view_pool_apple11: t_w34_view_pool_apple11.m
 	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_w34_view_pool_apple11.m -framework Metal -framework Foundation
 $(O)t_w35_view_pool_pcm_fb: t_w35_view_pool_pcm_fb.m
 	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_w35_view_pool_pcm_fb.m -framework Metal -framework Foundation
-run: t_tex t_fmt_mtl t_w34_view_pool_apple11 t_w35_view_pool_pcm_fb
-	./t_fmt_mtl && ./t_tex && ./t_w34_view_pool_apple11 && ./t_w35_view_pool_pcm_fb
+$(O)t_w36_argtable_present_cache: t_w36_argtable_present_cache.m
+	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_w36_argtable_present_cache.m -framework Metal -framework Foundation
+run: t_tex t_fmt_mtl t_w34_view_pool_apple11 t_w35_view_pool_pcm_fb t_w36_argtable_present_cache
+	./t_fmt_mtl && ./t_tex && ./t_w34_view_pool_apple11 && ./t_w35_view_pool_pcm_fb && ./t_w36_argtable_present_cache
 .PHONY: run
 # ASan and UBSan (../../../sanitizers/sanitizers.mk): the CPU test t_tex, built into asan/ (t_fmt_mtl creates Metal textures and stays local)
 include ../../../sanitizers/sanitizers.mk

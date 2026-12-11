@@ -2951,10 +2951,11 @@ static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive <
 static int wa_log(void);   // DM_NVN_WIN_ACTIVE_LOG, read when the first window is made (below)
 static _Atomic int g_last_win_itv = 1;   // last window present interval seen (nvn_game_present_itv, read by nvn_mtl.m link_sync / frame generation)
 int nvn_game_present_itv(void) { return atomic_load_explicit(&g_last_win_itv, memory_order_relaxed); }
+static int effective_win_itv_60hz(const win_t *o);
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w; wa_log();
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->native = s->native; o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
-    atomic_store_explicit(&g_last_win_itv, o->interval > 0 ? o->interval : 1, memory_order_relaxed);
+    atomic_store_explicit(&g_last_win_itv, effective_win_itv_60hz(o), memory_order_relaxed);
     memcpy(o->tex, s->tex, sizeof o->tex);
     LOG("[nvn] WindowInitialize swap chain %d textures (%d active), interval %d, first %dx%d format %#x", o->ntex, window_active(o), o->interval,
         o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.width : 0, o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.height : 0, o->ntex && o->tex[0] ? CTX(o->tex[0])->d.format : 0);
@@ -3000,7 +3001,7 @@ NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
         if (itv_log(n)) { module_t *m = module_of((void *)(uintptr_t)ra); char nth[48] = ""; if (n > 8) snprintf(nth, sizeof nth, ", change %llu", (unsigned long long)n);
             LOG("[nvn] the game sets present interval %d → %d (from %s+%#llx%s)", ((win_t *)w)->interval, v, m ? m->name : "?", m ? (unsigned long long)(ra - (uint64_t)m->base) : 0ULL, nth); } }
     ((win_t *)w)->interval = v;
-    atomic_store_explicit(&g_last_win_itv, v > 0 ? v : 1, memory_order_relaxed);
+    atomic_store_explicit(&g_last_win_itv, effective_win_itv_60hz((const win_t *)w), memory_order_relaxed);
 }
 NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
     win_t *o = (win_t *)w; int v[4] = {x, y, ww, hh};
@@ -5058,6 +5059,14 @@ static int link_wait(const win_t *o, uint64_t timeout_ns) {
         return mtl_link_wait_ticks(ticks, timeout_ns);
     }
     return mtl_link_wait_tick(present_itv(o), timeout_ns);
+}
+static int effective_win_itv_60hz(const win_t *o) {
+    present_cfg(o);
+    int want = o && o->interval > 0 ? o->interval : 1;
+    if (!g_display_mode && !fps_present_cap()) return want;
+    int itv = present_itv(o), hz = g_hz;
+    int eff = hz > 60 ? (itv * 60 + hz - 1) / hz : itv;
+    return eff > 0 ? eff : 1;
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);

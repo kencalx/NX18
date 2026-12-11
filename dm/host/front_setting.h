@@ -42,6 +42,7 @@ static inline const char *front_setting_framegen_why(int fg, int want, const cha
     if (!want) return NULL;   // turned off in game: real frames within a second
     switch (fg) {
     case DM_FG_WORKING: return "On: 60 pictures a second";
+    case DM_FG_WORKING_120: return "On: 120 pictures a second";
     case DM_FG_AT_60: return "Waiting: the game is at 60 fps";
     case DM_FG_NOT_30: return "Waiting: works when the game runs at 30 fps";
     case DM_FG_HEAT: return device && !strcmp(device, "Mac") ? "Paused: the Mac is warm" : device && !strcmp(device, "iPad") ? "Paused: the iPad is warm" : "Paused: the phone is warm";
@@ -50,7 +51,9 @@ static inline const char *front_setting_framegen_why(int fg, int want, const cha
     case DM_FG_MENUS: return "Off in menus and movies";
     case DM_FG_NO_MOTION: return "This game gives no motion data yet";
     case DM_FG_SCREEN: return "Waiting: needs a 60 Hz screen";
+    case DM_FG_SCREEN_120: return "Waiting: needs a 120 Hz screen";
     case DM_FG_UNEVEN: return "Waiting: the game isn't steady at 30 fps";
+    case DM_FG_UNEVEN_120: return "Waiting: the game isn't steady at 60 fps";
     case DM_FG_UNSUPPORTED: return "Not supported on this device";
     case DM_FG_STARTING: return "Getting ready";
     default: return NULL;

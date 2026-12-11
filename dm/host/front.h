@@ -58,7 +58,7 @@ int mtl_present_aa_why(void);
 // menus and movies (the game's own, which draw no upscale), no depth or motion from the game, a screen mode other than 60 Hz, a frame rate uneven at 30, no MetalFX frame
 // interpolator, or getting ready (its first second, the interpolator being made, a history reset)
 enum { DM_FG_NONE, DM_FG_REPEAT, DM_FG_WORKING, DM_FG_AT_60, DM_FG_NOT_30, DM_FG_HEAT, DM_FG_LOW_POWER, DM_FG_BATTERY, DM_FG_MENUS, DM_FG_NO_MOTION, DM_FG_SCREEN, DM_FG_UNEVEN,
-       DM_FG_UNSUPPORTED, DM_FG_STARTING };
+       DM_FG_UNSUPPORTED, DM_FG_STARTING, DM_FG_WORKING_120, DM_FG_SCREEN_120, DM_FG_UNEVEN_120 };
 int mtl_framegen_why(void);
 // DM_POWER_DETAIL (hle_nvn.c): whether the power detail line is on (unless =0); front_ios.m turns battery monitoring on only then
 int dm_power_detail_on(void);
