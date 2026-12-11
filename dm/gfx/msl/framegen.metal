@@ -5,11 +5,11 @@
 //   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2, half writes) with threadgroup memory reduction
 //   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 TG tile cache + ping-ponged temporal predictor + exact L1 branch-and-bound + clamped 5x5 dedup + simd_sum stats incl. nz_cnt)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
-//   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 dedup, cardinal SAD reuse, and parabolic sub-texel fit
+//   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 dedup, cardinal SAD reuse, parabolic sub-texel fit, and fused 6-ch Core AI tensor pack
 //   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with stationary-frame bypass, static-HUD ghosting guard, and integer d0 SAD reuse
 //   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting (border-dedup m1 taps + lazy prev_l0 3x3)
-//   fg_ml_pack_l1       -- packs L1 luma, warped residual, gradients, and normalized flow into a 6-channel 128B-strided FP16 MTLTensor for Core AI
-//   fg_ml_apply_l1      -- blends Core AI residual flow + confidence with static-HUD and 3x3 SAD non-degradation guards
+//   fg_ml_pack_l1       -- standalone 6-channel 128B-strided FP16 MTLTensor packer (kept for library entrypoint compatibility; runtime fuses packing into fg_me_refine_l1)
+//   fg_ml_apply_l1      -- fixed 16x16 Core AI residual blend with 18x18 TG cur_l1 tile cache, negligible-residual fast skip, static-HUD guard, and 3x3 SAD non-degradation guard
 //   fg_mpp_matmul16x16  -- Metal 4.1 MetalPerformancePrimitives matmul2d (16x16x16) kernel targeting Apple GPU Neural Accelerators / SIMD groups
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -48,8 +48,9 @@ struct FgMeStatRo {
   uint pad2;
 };
 
+template <access A>
 static inline void fg_load3x3(
-    texture2d<half, access::read> tex, int2 p, int w, int h,
+    texture2d<half, A> tex, int2 p, int w, int h,
     thread half3 &r0, thread half3 &r1, thread half3 &r2) {
   uint x0 = uint(clamp(p.x - 1, 0, w - 1));
   uint x1 = uint(clamp(p.x,     0, w - 1));
@@ -84,9 +85,10 @@ static inline void fg_cut_tap(
   if (mag > best_mag) { best_mag = mag; bg_v = mv; }
 }
 
+template <access A>
 static inline float fg_sad3x3_cached(
     half3 r0, half3 r1, half3 r2,
-    texture2d<half, access::read> prev, int2 p, int w, int h) {
+    texture2d<half, A> prev, int2 p, int w, int h) {
   half3 p0, p1, p2;
   fg_load3x3(prev, p, w, h, p0, p1, p2);
   half3 d = abs(r0 - p0) + abs(r1 - p1) + abs(r2 - p2);
@@ -313,10 +315,13 @@ kernel void fg_me_finalize_cut(
 
 kernel void fg_me_refine_l1(
     texture2d<half, access::read> cur_l1 [[texture(0)]],
-    texture2d<half, access::read> prev_l1 [[texture(1)]],
+    texture2d<half, access::sample> prev_l1 [[texture(1)]],
     texture2d<half, access::read> m2 [[texture(2)]],
     texture2d<half, access::write> m1 [[texture(3)]],
+    sampler samp [[sampler(0)]],
     device FgMeStatRo *stat [[buffer(0)]],
+    constant FgMeParams &p [[buffer(1)]],
+    device half *ml_in_ten [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]],
@@ -416,7 +421,25 @@ kernel void fg_me_refine_l1(
   }
   float vx = float(best_d.x) + dx_sub;
   float vy = float(best_d.y) + dy_sub;
-  m1.write(half4(half(vx), half(vy), 0.0h, 0.0h), gid);
+  half hvx = half(vx), hvy = half(vy);
+  m1.write(half4(hvx, hvy, 0.0h, 0.0h), gid);
+  if (p.ml_in_stride != 0u) {
+    half cur = r1.y;
+    float2 mv = float2(float(hvx), float(hvy));
+    float2 inv_sz = float2(1.0f / float(w1), 1.0f / float(h1));
+    float2 uv_warp = clamp((float2(gid) + 0.5f + mv) * inv_sz, float2(0.0f), float2(1.0f));
+    half warp_diff = half(float(prev_l1.sample(samp, uv_warp, level(0)).x) - float(cur));
+    half gx = half(0.5f * (float(r1.z) - float(r1.x)));
+    half gy = half(0.5f * (float(r2.y) - float(r0.y)));
+    uint plane = p.ml_in_stride * h1;
+    uint off = gid.y * p.ml_in_stride + gid.x;
+    ml_in_ten[0u * plane + off] = cur;
+    ml_in_ten[1u * plane + off] = warp_diff;
+    ml_in_ten[2u * plane + off] = gx;
+    ml_in_ten[3u * plane + off] = gy;
+    ml_in_ten[4u * plane + off] = half(mv.x * (1.0f / 16.0f));
+    ml_in_ten[5u * plane + off] = half(mv.y * (1.0f / 16.0f));
+  }
 }
 
 kernel void fg_me_upsample_mot(
@@ -639,16 +662,31 @@ kernel void fg_ml_apply_l1(
     device const half *ml_out [[buffer(0)]],
     constant FgMeParams &p [[buffer(1)]],
     device const FgMeStatRo *stat [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= p.w1 || gid.y >= p.h1) return;
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint li [[thread_index_in_threadgroup]]) {
   if (fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt) ||
       fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) {
-    m1_out.write(half4(0.0h), gid);
+    if (gid.x < p.w1 && gid.y < p.h1) m1_out.write(half4(0.0h), gid);
     return;
   }
+  threadgroup half tg_cur[18][18];
+  int iw1 = int(p.w1), ih1 = int(p.h1);
+  int bx = int(tg.x * 16u) - 1, by = int(tg.y * 16u) - 1;
+  for (uint idx = li; idx < 324u; idx += 256u) {
+    uint ty = idx / 18u;
+    uint tx = idx - ty * 18u;
+    uint sx = uint(clamp(bx + int(tx), 0, iw1 - 1));
+    uint sy = uint(clamp(by + int(ty), 0, ih1 - 1));
+    tg_cur[ty][tx] = cur_l1.read(uint2(sx, sy)).x;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (gid.x >= p.w1 || gid.y >= p.h1) return;
   float2 v_bm = float2(m1_in.read(gid).xy);
-  half3 r0, r1, r2;
-  fg_load3x3(cur_l1, int2(gid), int(p.w1), int(p.h1), r0, r1, r2);
+  half3 r0 = half3(tg_cur[tid.y][tid.x],      tg_cur[tid.y][tid.x + 1u],      tg_cur[tid.y][tid.x + 2u]);
+  half3 r1 = half3(tg_cur[tid.y + 1u][tid.x], tg_cur[tid.y + 1u][tid.x + 1u], tg_cur[tid.y + 1u][tid.x + 2u]);
+  half3 r2 = half3(tg_cur[tid.y + 2u][tid.x], tg_cur[tid.y + 2u][tid.x + 1u], tg_cur[tid.y + 2u][tid.x + 2u]);
   half pc = prev_l1.read(gid).x;
   float dc0 = fabs(float(r1.y - pc));
   half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
@@ -669,6 +707,10 @@ kernel void fg_ml_apply_l1(
   }
   float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
   float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
+  if (fabs(dv.x) + fabs(dv.y) < 0.03f) {
+    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gid);
+    return;
+  }
   float2 v_ml = v_bm + dv;
   float2 inv_sz = float2(1.0f / float(p.w1), 1.0f / float(p.h1));
   float err_bm = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid) + v_bm, inv_sz);

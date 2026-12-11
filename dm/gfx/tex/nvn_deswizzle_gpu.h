@@ -9,6 +9,10 @@ int nvn_deswz_gpu_init(id<MTLDevice> dev, id<MTL4Compiler> comp);   // the kerne
 // view, across all layers in one dispatch per mip (no per-face staging/copies).
 enum { NVN_DESWZ_BOUND_NONE = 0, NVN_DESWZ_BOUND_STAGE = 1, NVN_DESWZ_BOUND_DIRECT = 2 };
 int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d);
+int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
+                                id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
+                                const nvn_texdesc *d, unsigned level, MTLResourceID uint_view_rid,
+                                NSUInteger view_levels, NSUInteger view_layers);
 int nvn_deswz_gpu_direct_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
                               id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                               const nvn_texdesc *d, unsigned level, id<MTLTexture> uint_view);

@@ -1806,6 +1806,14 @@ check_t_w34_framegen_coreai_ml: t_w34_framegen_coreai_ml
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w34_framegen_coreai_ml
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w34_framegen_coreai_ml
 
+# Wave 35 Track 1 Fused Core AI L1 Pack, 18x18 TG Apply Cache, Still Power Gate & sRGB View Pool
+t_w35_framegen_ml_fused: t_w35_framegen_ml_fused.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../nvn/nvn_fg_coreai_pkg.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w35_framegen_ml_fused.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w35_framegen_ml_fused
+check_t_w35_framegen_ml_fused: t_w35_framegen_ml_fused
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w35_framegen_ml_fused
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w35_framegen_ml_fused
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

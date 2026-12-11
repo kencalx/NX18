@@ -590,13 +590,15 @@ class SpirvCseAndBitwiseTranslatorTests(unittest.TestCase):
     # --- 2. 32-bit Scalar OpBitcast CSE & Chained Collapse ---
 
     def test_sm53_bitcast_cse_on_ssa_local(self):
-        # R4 = R1 + R2 (S32), then FADD R5, R4, R4 and FADD R3, R4, R4 use R4 four times as FP32
-        # in the same block: per-block OpBitcast CSE emits exactly 1 OpBitcast of the OpIAdd result!
+        # R4 = R1 + R2 (S32), then distinct FADDs (R4+R4, R4+R1, R4+R6) use R4 four times as FP32
+        # in the same block (distinct so DominatorCseOptimizer keeps all 4 uses live):
+        # per-block OpBitcast CSE emits exactly 1 OpBitcast of the OpIAdd result!
         info, msl = self.translate_sm53(
             m_iadd_r(4, 1, 2),
             m_fadd_r(5, 4, 4),
             m_sts(5, 16),
-            m_fadd_r(3, 4, 4),
+            m_fadd_r(6, 4, 1),
+            m_fadd_r(3, 4, 6),
         )
         iadd_bcs = [dst for dst, src in info['bitcasts'] if src in info['iadd_ids']]
         self.assertEqual(len(info['iadd_ids']), 1, msl)
@@ -608,7 +610,8 @@ class SpirvCseAndBitwiseTranslatorTests(unittest.TestCase):
             a_iadd3_r(4, 1, 2),
             a_fadd_r(5, 4, 4),
             a_sts(5, 16),
-            a_fadd_r(3, 4, 4),
+            a_fadd_r(6, 4, 1),
+            a_fadd_r(3, 4, 6),
         )
         iadd_bcs = [dst for dst, src in info['bitcasts'] if src in info['iadd_ids']]
         self.assertEqual(len(info['iadd_ids']), 1, msl)
