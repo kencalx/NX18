@@ -14,6 +14,9 @@
 #include <stdatomic.h>
 #include <mach/mach.h>
 #include <TargetConditionals.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <CoreFoundation/CoreFoundation.h>   // the volume's free space with what the system can purge (guest_file_free_important)
 #if TARGET_OS_IPHONE
 #include <os/proc.h>   // os_proc_available_memory
@@ -97,6 +100,7 @@ static size_t g_gf_chunk_pref;     // DM_GUEST_FILE_CHUNK (default 1G)
 static uint64_t g_gf_min_free;     // DM_GUEST_FILE_MIN_FREE in bytes: the free space on the files' disk, less what the dirty pages may still take, under which the game is stopped; 0 = never
 static int g_gf_punch = 1;         // DM_GUEST_FILE_PUNCH=0: what the game gives back keeps its disk blocks (only PROT_NONE), as before
 static _Atomic uint64_t g_gf_punched;   // bytes given back as holes (guest_file_punch)
+static _Atomic uint64_t g_gf_punch_calls, g_gf_sweep_yields;
 
 // Give the files' blocks under [lo, hi) (whole host pages, inside the block) back to the disk with F_PUNCHHOLE. Over a mapped range it also drops the pages, written out or still dirty, and they read 0
 // again (measured on the Mac: a 64 MB shared mapping, half written out: blocks 32 MB → 16 MB after punching a written and a dirty quarter, both read 0, and a later msync writes nothing for them). A
@@ -108,6 +112,7 @@ static void guest_file_punch(uintptr_t lo, uintptr_t hi) {
         size_t off = lo - (uintptr_t)g_as, k = off / g_gf_chunk, in = off - k * g_gf_chunk, fsz = (int)k == g_gf_n - 1 ? g_reserve - k * g_gf_chunk : g_gf_chunk;
         size_t len = hi - lo < fsz - in ? hi - lo : fsz - in;
         fpunchhole_t ph = {0}; ph.fp_offset = (off_t)in; ph.fp_length = (off_t)len;
+        atomic_fetch_add_explicit(&g_gf_punch_calls, 1, memory_order_relaxed);
         if (!fcntl(g_gf_tab[k], F_PUNCHHOLE, &ph)) atomic_fetch_add(&g_gf_punched, len);
         else { static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 4) LOG("[RED] [mem] guest file: F_PUNCHHOLE file %zu +%#zx+%#zx failed (errno %d): the range keeps its disk blocks", k, in, len, errno); }
         lo += len;
@@ -607,23 +612,66 @@ static uint8_t g_seen[256];
 static struct { uint64_t base, size, src; uint32_t state; } g_map[MAX_MAP];
 static int g_nmap;
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
-// Punch the alias region's host pages that the game gave back before the last sweep and has not mapped again since (g_alias_aged), then age the ones given back since. Under g_map_lock,
-// so no MapPhysicalMemory opens a page while it is punched. Called by guest_file_thread every 10 s
+static pthread_mutex_t g_gf_sweep_mu = PTHREAD_MUTEX_INITIALIZER;
+// Punch the alias region's host pages that the game gave back before the last sweep and has not mapped again since (g_alias_aged), then age the ones given back since.
+// Coalesces contiguous runs across 64-page bitmap words (capped at 64 MiB per lock window) and yields g_map_lock between runs so guest memory SVCs are not stalled.
+// Serialized by g_gf_sweep_mu (always taken before g_map_lock); temporarily boosts Utility/Background callers to User-Initiated to prevent priority inversion on g_map_lock.
 static void guest_file_sweep(void) {
     if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire) || !g_gf_punch || !g_alias_rel) return;
     size_t pg = (size_t)getpagesize(), nw = g_alias_cap / pg / 64 + 1;
+    size_t max_pages = (64ull << 20) / pg;
+    if (max_pages < 64) max_pages = 64;
+#ifdef __APPLE__
+    qos_class_t prev_qos = QOS_CLASS_DEFAULT;
+    int prev_rel = 0;
+    int boost_qos = (pthread_get_qos_class_np(pthread_self(), &prev_qos, &prev_rel) == 0 &&
+                     (prev_qos == QOS_CLASS_UTILITY || prev_qos == QOS_CLASS_BACKGROUND));
+    if (boost_qos) (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    pthread_mutex_lock(&g_gf_sweep_mu);
     pthread_mutex_lock(&g_map_lock);
-    for (size_t w = 0; w < nw; w++) {
+    size_t w = 0;
+    while (w < nw) {
         uint64_t a = g_alias_aged[w];
-        while (a) {   // runs of set bits in the word, each punched as one range
-            unsigned b = (unsigned)__builtin_ctzll(a), e = b; while (e < 64 && (a >> e & 1)) e++;
-            guest_file_punch((uintptr_t)g_alias + (w * 64 + b) * pg, (uintptr_t)g_alias + (w * 64 + e) * pg);
-            a &= e == 64 ? 0 : ~UINT64_C(0) << e;
+        if (!a) { g_alias_aged[w] = g_alias_rel[w]; w++; continue; }
+        unsigned b = (unsigned)__builtin_ctzll(a), e = b;
+        while (e < 64 && ((a >> e) & 1)) e++;
+        uint64_t mask = (e == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << e) - 1)) & (~UINT64_C(0) << b);
+        g_alias_aged[w] &= ~mask;
+        g_alias_rel[w] &= ~mask;
+        size_t p0 = w * 64 + b, p1 = w * 64 + e;
+        if (!g_alias_aged[w]) { g_alias_aged[w] = g_alias_rel[w]; w++; }
+        if (e == 64) {
+            while (w < nw && (p1 - p0) < max_pages && (g_alias_aged[w] & 1)) {
+                size_t rem = max_pages - (p1 - p0);
+                if (rem >= 64 && g_alias_aged[w] == ~UINT64_C(0)) {
+                    g_alias_aged[w] = 0; g_alias_rel[w] = 0; p1 += 64; w++;
+                    continue;
+                }
+                unsigned e2 = g_alias_aged[w] == ~UINT64_C(0) ? 64u : (unsigned)__builtin_ctzll(~g_alias_aged[w]);
+                if ((size_t)e2 > rem) e2 = (unsigned)rem;
+                uint64_t m2 = e2 == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << e2) - 1);
+                g_alias_aged[w] &= ~m2;
+                g_alias_rel[w] &= ~m2;
+                p1 += e2;
+                if (!g_alias_aged[w]) { g_alias_aged[w] = g_alias_rel[w]; w++; }
+                break;
+            }
         }
-        g_alias_rel[w] &= ~g_alias_aged[w];
-        g_alias_aged[w] = g_alias_rel[w];
+        size_t lo_off = p0 * pg, hi_off = p1 * pg;
+        if (hi_off > g_alias_cap) hi_off = g_alias_cap;
+        if (hi_off > lo_off) guest_file_punch((uintptr_t)g_alias + lo_off, (uintptr_t)g_alias + hi_off);
+        if (w < nw) {
+            pthread_mutex_unlock(&g_map_lock);
+            atomic_fetch_add_explicit(&g_gf_sweep_yields, 1, memory_order_relaxed);
+            pthread_mutex_lock(&g_map_lock);
+        }
     }
     pthread_mutex_unlock(&g_map_lock);
+    pthread_mutex_unlock(&g_gf_sweep_mu);
+#ifdef __APPLE__
+    if (boost_qos) (void)pthread_set_qos_class_self_np(prev_qos, prev_rel);
+#endif
 }
 // One sweep now, for memory pressure or going to the background (hle_nvn.c dm_gfx_pressure, dm_gfx_trim): the same step as guest_file_thread's every 10 s, so the pages given back since the
 // last sweep only age and are punched at the next. The bytes punched; 0 while the guest is anonymous

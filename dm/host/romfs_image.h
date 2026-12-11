@@ -17,6 +17,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/mman.h>
+#endif
 #ifdef DM_ZSTD
 #include "dm_zstd.h"
 #endif
@@ -29,7 +32,8 @@ enum {
     ROMFS_ZCACHE_WAYS = 4,
     ROMFS_ZBLK_MIN = 4096,
     ROMFS_ZBLK_MAX = 1048576,
-    ROMFS_ZDICT_MAX = 4 * 1024 * 1024
+    ROMFS_ZDICT_MAX = 4 * 1024 * 1024,
+    ROMFS_MSL_MAX_SLABS = 512
 };
 
 typedef struct { uint64_t a, b; uint32_t name; uint16_t nlen; uint8_t type, flags; } __attribute__((packed)) img_ent;   // directory: a = first child, b = children; file: a = offset, b = size
@@ -86,10 +90,29 @@ typedef struct {
     int zcache_used;                          // atomic: 0 = no zcache slot populated yet (skip zcache lock), 1 = populated
     romfs_zbucket zcache[ROMFS_ZCACHE_BUCKETS];
 #endif
+#ifdef __APPLE__
+    pthread_mutex_t msl_slab_mu;
+    int msl_slab_mu_init;
+    int msl_slab_fd;                          // open fd ONLY for currently-filling slab (-1 when none; closed on rollover)
+    uint32_t msl_slab_n;
+    size_t msl_slab_cur_off;
+    size_t msl_slab_unit;                     // 0 => default 64 MiB; unit tests may set before first load
+    void *msl_slab_maps[ROMFS_MSL_MAX_SLABS]; // fixed inline array: zero realloc, TSan-safe for lock-free readers
+    size_t msl_slab_lens[ROMFS_MSL_MAX_SLABS];
+    _Atomic(void *) msl_slots_ptr;            // lazily allocated calloc(m->n, sizeof(_Atomic uint64_t)), release-published
+#endif
 } romfs_img;
 
 static void romfs_image_close(romfs_img *m) {
     if (m) {
+#ifdef __APPLE__
+        if (m->msl_slab_fd >= 0) close(m->msl_slab_fd);
+        for (uint32_t s = 0; s < m->msl_slab_n; s++) {
+            if (m->msl_slab_maps[s] && m->msl_slab_lens[s]) munmap(m->msl_slab_maps[s], m->msl_slab_lens[s]);
+        }
+        free(atomic_load_explicit(&m->msl_slots_ptr, memory_order_relaxed));
+        if (m->msl_slab_mu_init) pthread_mutex_destroy(&m->msl_slab_mu);
+#endif
 #ifdef DM_ZSTD
         for (int b = 0; b < ROMFS_ZCACHE_BUCKETS; b++) {
             for (int w = 0; w < ROMFS_ZCACHE_WAYS; w++) free(m->zcache[b].ways[w].data);
@@ -499,6 +522,9 @@ static romfs_img *romfs_image_open(const char *path) {
     } else if (dict_off) goto bad;
     if (!(m = calloc(1, sizeof *m))) goto bad;
     m->fd = fd;
+#ifdef __APPLE__
+    m->msl_slab_fd = -1;
+#endif
     m->version = ver;
     m->data_end = ioff;
     m->dict_off = dict_off;
@@ -506,6 +532,10 @@ static romfs_img *romfs_image_open(const char *path) {
     for (int w = 0; w < ROMFS_CACHE_WAYS; w++) m->cache_blk_off[w] = UINT64_MAX;
     if (pthread_mutex_init(&m->cache_mu, NULL) != 0) goto bad;
     m->cache_mu_init = 1;
+#ifdef __APPLE__
+    if (pthread_mutex_init(&m->msl_slab_mu, NULL) != 0) goto bad;
+    m->msl_slab_mu_init = 1;
+#endif
 #ifdef DM_ZSTD
     if (pthread_mutex_init(&m->ddict_mu, NULL) != 0) goto bad;
     m->ddict_mu_init = 1;

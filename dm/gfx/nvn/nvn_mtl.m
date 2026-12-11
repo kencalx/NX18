@@ -14293,7 +14293,11 @@ static int lib_map(NSString *path, msl_map *m, NSError **err) {   // 1: *m maps 
     else errno = ENOENT;
     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared, and only this file's pages are mapped
         int open_errno = errno; romfs_img *img; const img_ent *x = msl_image_file(path, &img);
+#ifdef MSL_IMAGE_FILE_SLAB
+        if (x && msl_image_map_file(img, x, m)) return 1;
+#else
         if (x && msl_image_map(img, x, m)) return 1;
+#endif
         if (!x) errno = open_errno;
     }
     if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}]; return 0; }
@@ -14306,6 +14310,8 @@ static id<MTLLibrary> lib_from_file_(NSString *path, NSError **err) {
     dispatch_data_t d;
     if (m.owned) {
         d = dispatch_data_create(m.data, m.size, nil, DISPATCH_DATA_DESTRUCTOR_FREE);
+    } else if (!m.base_len) {
+        d = dispatch_data_create(m.data, m.size, nil, ^{});
     } else {
         void *base = m.base; size_t base_len = m.base_len;
         d = dispatch_data_create(m.data, m.size, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ munmap(base, base_len); });
@@ -23388,6 +23394,16 @@ static uint64_t g_tu_bo_n0, g_tu_bo_u0, g_tu_bo_pr; static uint32_t g_tu_bo_at; 
 static struct { uint64_t n, bytes, fam, fam_n, fam_bytes, hr0, fp0, fence, frame, passes; uint32_t at, wait; int why, dropped; } g_tu_pend;   // releases whose line waits for the GPU (tu_press_line)
 static struct { uint64_t n, bytes, frame; uint32_t at; } g_tu_spell;   // the counts when the low spell began
 static uint64_t mem_footprint(void);
+static uint64_t g_press_trim_gap_ns = 5000000000ull;   // 5 s cooldown on repeated same-level mtl_pressure trims (escalation 1->2 is immediate; level 0 resets)
+static _Atomic uint64_t g_mp_crit_at;   // CLOCK_UPTIME_RAW ns of the most recent critical memory pressure event (mtl_pressure >= 2; 0 when back to normal)
+static const uint64_t TU_CRIT_DROP_HEADROOM = 1536ull << 20;
+static int tu_crit_cooldown_drop(uint64_t avail) {
+    if (!avail || avail >= TU_CRIT_DROP_HEADROOM) return 0;
+    uint64_t cat = atomic_load_explicit(&g_mp_crit_at, memory_order_relaxed);
+    if (!cat) return 0;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return now >= cat && now - cat <= g_press_trim_gap_ns;
+}
 // The hysteresis: under TU_LOW_HEADROOM the headroom is low, and stays so until it is over TU_HEADROOM_OK. 0 (none known: the Simulator) is never low
 static int tu_low_next(int low, uint64_t avail) { return avail && (low ? avail <= TU_HEADROOM_OK : avail < TU_LOW_HEADROOM); }
 static void tu_frame_note(uint64_t f, uint32_t now) { if (f != g_tu_fr_last) { g_tu_fr_last = f; g_tu_fr_at[g_tu_fr_n++ % TU_PRESS_FRAMES] = now; } }   // a submission's start in frame f
@@ -23426,13 +23442,19 @@ static tu_dead_stats tu_pass_at(uint32_t idle, int why) { @autoreleasepool {
     if (!g_tu.n) return st;
     uint64_t *sers = NULL; uint32_t nser = 0; alias_key *aks = NULL; uint32_t nak = 0;
     smu_lock();
-    // Drop heaps instead of recycling only on a real memory warning (why == 2) or when headroom is genuinely below TU_DROP_HEADROOM (1 GB);
-    // otherwise tag released dead-RT heaps as cold (drop = 2) so they are dropped immediately when g_rh is full and evicted before hot per-frame resident textures
-    int dropped = (why == 2) || (why != 0 && (!g_tu_hr || g_tu_hr < TU_DROP_HEADROOM));
+    // Drop heaps instead of recycling on a real memory warning (why == 2), during a critical-pressure cooldown below TU_CRIT_DROP_HEADROOM (1.5 GB),
+    // or when headroom is genuinely below TU_DROP_HEADROOM (1 GB); otherwise tag released dead-RT heaps as cold (drop = 2)
+    int crit_drop = why != 0 && tu_crit_cooldown_drop(g_tu_hr);
+    int dropped = (why == 2) || crit_drop || (why != 0 && (!g_tu_hr || g_tu_hr < TU_DROP_HEADROOM));
     g_tu_drop = dropped ? 1 : 2;
     st = alias_dead_locked_ex(now, idle, TU_MAX, &sers, &nser, &aks, &nak); g_tu_drop = 0;
     pthread_mutex_unlock(&g_smu);
-    if (g_tu_hr > 0 && g_tu_hr < TU_LOW_HEADROOM) rh_trim_pressure(g_tu_hr);
+    if (crit_drop || (why != 0 && g_tu_hr > 0 && g_tu_hr < TU_DROP_HEADROOM)) {
+        int nrh_c = 0; (void)rh_trim_keep(32ull << 20, 16ull << 20, 250000000ull, &nrh_c);
+        if (nrh_c > 0) res_commit();
+    } else if (g_tu_hr > 0 && g_tu_hr < TU_LOW_HEADROOM) {
+        rh_trim_pressure(g_tu_hr);
+    }
     if (nser) {
         rmu_lock();
         for (uint32_t i = 0; i < nser; i++) {
@@ -23706,7 +23728,14 @@ static void tu_due(void) {
     // between TU_LOW_HEADROOM and TU_FOOT_HEADROOM cap wait at 1.2 s every 500 ms so multi-level DRS targets stay hot while still preventing runaway growth, tightening to 0.6 s every 200 ms below TU_LOW_HEADROOM.
     int foot_over = fcap_tu && g_tu_hr && g_tu_hr < TU_FOOT_HEADROOM && g_tu_foot && g_tu_foot() > fcap_tu + (fcap_tu >> 3);
     int foot_hi = !low && foot_over;
-    if (low && g_tu_hr > 0 && g_tu_hr < TU_LOW_HEADROOM) rh_trim_pressure(g_tu_hr);
+    if (low && g_tu_hr > 0 && g_tu_hr < TU_LOW_HEADROOM) {
+        if (tu_crit_cooldown_drop(g_tu_hr) || g_tu_hr < TU_DROP_HEADROOM) {
+            int nrh_c = 0; (void)rh_trim_keep(32ull << 20, 16ull << 20, 250000000ull, &nrh_c);
+            if (nrh_c > 0) res_commit();
+        } else {
+            rh_trim_pressure(g_tu_hr);
+        }
+    }
     if (g_tu_pend.n) tu_press_line();
     if (g_tu_press_units != g_tu_bo_u0 || g_tu_bo_pr) tu_backoff();
     uint32_t idle = g_tu_idle, every = g_tu_every;
@@ -34522,9 +34551,10 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
 uint64_t mtl_trim(int level) { mtl_init(); return mtl_trim_at(level, g_fence); }
 // The system's memory pressure changed (any thread; the front ends' dispatch source): the footprint and the room left, and a trim asked for the next submission's start. level: 0
 // back to normal, 1 warning, 2 critical. Returns whether a trim was asked
-static uint64_t g_press_trim_gap_ns = 5000000000ull;   // 5 s cooldown on repeated same-level mtl_pressure trims (escalation 1->2 is immediate; level 0 resets)
 int mtl_pressure(int level) {
     atomic_store_explicit(&g_mp_cur, level < 0 ? 0 : level > 2 ? 2 : level, memory_order_relaxed);   // until the next event: the idle textures' pressure sweep (tex_idle_commit)
+    if (level >= 2) atomic_store_explicit(&g_mp_crit_at, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
+    else if (level <= 0) atomic_store_explicit(&g_mp_crit_at, 0, memory_order_relaxed);
     uint64_t fp = mem_footprint(); const double M = 1048576.0;
 #if TARGET_OS_IPHONE
     uint64_t left = (uint64_t)os_proc_available_memory();

@@ -805,6 +805,12 @@ $(B)/t_w33_dirty_audio_neon: t_w33_dirty_audio_neon.c ../hle_audio.c ../../gfx/n
 w33-dirty-audio-neon: $(B)/t_w33_dirty_audio_neon
 	$(B)/t_w33_dirty_audio_neon $(QUIET)
 run: w33-dirty-audio-neon
+$(B)/t_w38_guest_file_sweep: t_w38_guest_file_sweep.c memory_profile/game_profile.h ../hle_svc.c ../hle.h ../dm.h | $(B)
+	$(CLANG) $(MEM_FLAGS) -g -o $@ t_w38_guest_file_sweep.c
+.PHONY: w38-guest-file-sweep
+w38-guest-file-sweep: $(B)/t_w38_guest_file_sweep
+	$(GUEST_FILE_ENV) DM_ALIAS_SIZE=0x10000000 TMPDIR="$(abspath $(B))" $(B)/t_w38_guest_file_sweep
+run: w38-guest-file-sweep
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

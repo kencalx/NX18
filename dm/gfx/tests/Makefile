@@ -1830,6 +1830,14 @@ check_t_w37_mpp_conv2d_coreai: t_w37_mpp_conv2d_coreai
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w37_mpp_conv2d_coreai
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w37_mpp_conv2d_coreai
 
+# Wave 38 Track 3 Critical-Pressure Cooldown Heap Drop & Metallib File-Slab Dispatch Wire
+t_w38_rt_pressure_slab: t_w38_rt_pressure_slab.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w38_rt_pressure_slab.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w38_rt_pressure_slab
+check_t_w38_rt_pressure_slab: t_w38_rt_pressure_slab
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w38_rt_pressure_slab
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w38_rt_pressure_slab
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c
