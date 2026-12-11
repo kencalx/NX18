@@ -45,11 +45,11 @@ static int sk_fail(void) { t_skerr = SK_ENETDOWN; return -1; }
 #define SKF(m, cname, ...) HLE_FORCE(m, "bsd socket service (cut): returns -1/ENETDOWN", int, cname, __VA_ARGS__)
 // Poll / Select with nothing to wait on: the host creates no socket, so a game's descriptors are all -1, or it passes none. POSIX and Horizon's bsd service ignore negative
 // descriptors and wait out the timeout, returning 0. Failing at once made Dark Souls Remastered's network thread ("NexusRevolution Socket", main+0x92c7c4) spin a core at 100%
-// on Poll(fds, 0, 33 ms), 11,000 calls a second. An endless wait on nothing never returns on hardware; here it returns 0 after 100 ms: a thread in a host hook pauses for a garbage
-// collector (IL2CPP's, hle_thread.c) only once the hook returns, and the caller can still see a shutdown
+// on Poll(fds, 0, 33 ms), 11,000 calls a second. An endless wait on nothing never returns on hardware; here it returns 0 after SK_ENDLESS_MS (500 ms) — or immediately on a
+// SetThreadActivity pause request (hle_thread.c) — so a garbage collector's pause never stalls on it and the caller can still see a shutdown
 void dm_guest_sleep_ns(int64_t ns);
-void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns);   // hle_thread.c
-static int sk_idle(int64_t ms) { dm_guest_sleep_ns((ms < 0 ? 100 : ms) * 1000000); return 0; }
+int dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns);   // hle_thread.c
+enum { SK_ENDLESS_MS = 500, SK_FAST_SLEEP_MS = 50 };
 typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
 // EventFd is a local descriptor of the bsd service and works with no network, so it is real here: gRPC (nn::npln, Ocarina of Time at startup) wakes its pollers with one, and with no
 // wakeup descriptor its poll engine's factory (main+0x21f1280) returns null and grpc_init calls abort (main+0x21f0c7c). The descriptors are the host's only ones: Socket still fails.
@@ -61,6 +61,24 @@ enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POL
 static struct { uint64_t count; int used, flags; } g_efd[EFD_MAX];
 static pthread_mutex_t g_efd_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_efd_c = PTHREAD_COND_INITIALIZER;
+static int sk_idle(int64_t ms) {
+    if (ms == 0) return 0;
+    if (ms > 0 && (ms <= SK_FAST_SLEEP_MS || dm_detclock_enabled())) {
+        dm_guest_sleep_ns(ms * 1000000);
+        return 0;
+    }
+    int64_t limit = (ms < 0 ? (int64_t)SK_ENDLESS_MS : ms) * 1000000;
+    uint64_t start = guest_ns();
+    pthread_mutex_lock(&g_efd_m);
+    for (;;) {
+        uint64_t elapsed = guest_ns() - start;
+        if (elapsed >= (uint64_t)limit) break;
+        int64_t left = limit - (int64_t)elapsed;
+        if (dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left)) break;
+    }
+    pthread_mutex_unlock(&g_efd_m);
+    return 0;
+}
 static int efd_used(int fd) { return fd >= 0 && fd < EFD_MAX && g_efd[fd].used; }   // with g_efd_m held
 static int efd_create(uint64_t v, int flags) {
     pthread_mutex_lock(&g_efd_m);
@@ -85,7 +103,7 @@ static int efd_read(int fd, uint64_t *out) {
         uint64_t *c = &g_efd[fd].count; int f = g_efd[fd].flags;
         if (*c) { if (f & 1) { if (out) *out = 1; *c -= 1; } else { if (out) *out = *c; *c = 0; } r = 0; break; }
         if (f & 6) { t_skerr = SK_EAGAIN; break; }
-        dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() ? 1000000 : 100000000);
+        dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() ? 1000000 : 2000000000);
     }
     pthread_mutex_unlock(&g_efd_m);
     return r;
@@ -130,8 +148,8 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain 
     pthread_mutex_unlock(&g_efd_m);
     for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
     if (!open) return sk_idle(ms);
-    // As sk_idle: an endless wait comes back with 0 after 100 ms, so the hook returns to a garbage collector's pause and the caller can see a shutdown
-    int64_t limit = (ms < 0 ? 100 : (int64_t)ms) * 1000000;
+    // As sk_idle: an endless wait comes back with 0 after SK_ENDLESS_MS (or immediately on a SetThreadActivity pause request), so the hook returns to a garbage collector's pause and the caller can see a shutdown
+    int64_t limit = (ms < 0 ? (int64_t)SK_ENDLESS_MS : (int64_t)ms) * 1000000;
     uint64_t start = guest_ns();
     pthread_mutex_lock(&g_efd_m);
     int ready;
@@ -139,7 +157,7 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain 
         uint64_t elapsed = guest_ns() - start;
         if (elapsed >= (uint64_t)limit) break;
         int64_t left = limit - (int64_t)elapsed;
-        dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() && left > 1000000 ? 1000000 : left);
+        if (dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() && left > 1000000 ? 1000000 : left)) break;
     }
     pthread_mutex_unlock(&g_efd_m);
     return ready;

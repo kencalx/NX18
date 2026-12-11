@@ -13,6 +13,7 @@
 //      then finds the DeviceSink command in the command list (a no-op for the CPU processor) and queues its six channels and a stereo fold, each clamped after mixing, for AudioOut to select for the current route (hle_audio.c).
 // Command list format (SDK 16): header +0x04 command count, +0x08 mix buffer address, +0x10 buffer count, +0x14 samples per frame, +0x18 sample rate, commands from +0x20;
 //   each command +0x00 magic 0xcafebabe, +0x04 enabled, +0x05 command ID (DeviceSink = 0x13), +0x06 size; DeviceSink +0x128 upsampler buffer, +0x130 input count, +0x134 input indices (s16).
+#ifndef DM_TEST_AUDREN_SIMD
 #include "hle.h"
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -24,7 +25,29 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#else
+#include <limits.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#ifndef DM_AUDIO_SINK_CHANNELS
+#define DM_AUDIO_SINK_CHANNELS 8
+#endif
+enum { FRAME_MAX = 1024 };
+typedef struct {
+    _Alignas(16) int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)];
+    uint32_t up_pos;
+} ar_t;
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
+#ifndef DM_TEST_AUDREN_SIMD
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size);
 void dm_guest_thread_join(void *tt);
 void *dm_pcmout_open(int ch);
@@ -124,7 +147,7 @@ typedef struct {
     os_unfair_lock upd_lk;                   // DM_AUDREN_UPDATER_RT: held by an update while the SDK's Update runs (and holds the update lock); the render thread takes it around its own
     const void *wired; size_t wired_n;       // DM_AUDREN_WIRE: the work buffer's pages wired at the open, unwired at Close
     int sink_logged;
-    int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)]; uint32_t up_pos;   // up_3_2's last samples and position
+    _Alignas(16) int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)]; uint32_t up_pos;   // up_3_2's last samples and position
     int16_t pcm[NBUF][FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; aout_buf bufs[NBUF];   // the blocks its output plays from (six channels plus their stereo fold): AudioOut queues only the pointer and copies the samples when the sound card asks (issue #1336)
 } ar_t;
 static ar_t g_ar[AR_MAX];
@@ -444,9 +467,138 @@ HLE_FORCE("_ZN2nn5audio6server16UpsamplerManager8AllocateEv", "upsampler for a D
     static void *(*orig)(void *); if (!orig) orig = gsym("_ZN2nn5audio6server16UpsamplerManager8AllocateEv");
     return mgr ? orig(mgr) : NULL;
 }
-enum { RS_T = 16 };
-static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int nch) {   // nch interleaved channels
-    static float h[3][RS_T]; int32_t *buf = a->up_buf; uint32_t pos = a->up_pos;   // pos: the next output's position in thirds of an input sample, from the frame start
+#endif /* !DM_TEST_AUDREN_SIMD */
+
+// Channel order front-left front-right center LFE back-left back-right; 6 -> 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
+enum { RS_T = 16, AUDREN_CF = 32768, AUDREN_CC = 23167, AUDREN_CL = 8224, AUDREN_CB = 23167 };
+
+#if defined(DM_TEST_AUDREN_SIMD) || !defined(__aarch64__)
+static void audren_mix_frame_scalar(int32_t *st, const int32_t *const ch[6], uint32_t k, uint32_t samples) {
+    for (uint32_t s = 0; s < samples; s++) {
+        int32_t *f = st + DM_AUDIO_SINK_CHANNELS * s;
+        if (k >= 6) {
+            int32_t c0 = ch[0][s], c1 = ch[1][s], c2 = ch[2][s], c3 = ch[3][s], c4 = ch[4][s], c5 = ch[5][s];
+            f[0] = c0; f[1] = c1; f[2] = c2; f[3] = c3; f[4] = c4; f[5] = c5;
+            // Keep the existing stereo operation order, including the 32 kHz resampler: mix before resampling and clamp last.
+            // Folding the clamped surround samples after an HDMI -> stereo switch loses cancellation between channels.
+            int64_t c = (int64_t)c2 * AUDREN_CC + (int64_t)c3 * AUDREN_CL;
+            f[6] = (int32_t)(((int64_t)c0 * AUDREN_CF + c + (int64_t)c4 * AUDREN_CB) >> 15);
+            f[7] = (int32_t)(((int64_t)c1 * AUDREN_CF + c + (int64_t)c5 * AUDREN_CB) >> 15);
+        } else {
+            int32_t l = ch[0][s], r = k > 1 ? ch[1][s] : l;
+            f[0] = l; f[1] = r; f[2] = 0; f[3] = 0; f[4] = 0; f[5] = 0; f[6] = l; f[7] = r;
+        }
+    }
+}
+static uint64_t audren_clamp_s16_scalar(int16_t *dst, const int32_t *st, uint32_t n_elems) {
+    uint64_t loud = 0;
+    for (uint32_t s = 0; s < n_elems; s++) {
+        int32_t v = st[s];
+        v = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+        dst[s] = (int16_t)v;
+        loud |= (uint64_t)(uint16_t)(int16_t)v;
+    }
+    return loud;
+}
+#endif
+
+#if defined(__aarch64__)
+static inline void audren_transpose_store4(int32_t *dst, int32x4_t a, int32x4_t b, int32x4_t c, int32x4_t d) {
+    int32x4_t ab_lo = vzip1q_s32(a, b), cd_lo = vzip1q_s32(c, d);
+    int32x4_t ab_hi = vzip2q_s32(a, b), cd_hi = vzip2q_s32(c, d);
+    vst1q_s32(dst + 0,  vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(ab_lo), vreinterpretq_s64_s32(cd_lo))));
+    vst1q_s32(dst + 8,  vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(ab_lo), vreinterpretq_s64_s32(cd_lo))));
+    vst1q_s32(dst + 16, vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(ab_hi), vreinterpretq_s64_s32(cd_hi))));
+    vst1q_s32(dst + 24, vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(ab_hi), vreinterpretq_s64_s32(cd_hi))));
+}
+static void audren_mix_frame(int32_t *st, const int32_t *const ch[6], uint32_t k, uint32_t samples) {
+    uint32_t s = 0;
+    if (k >= 6) {
+        const int32_t *p0 = ch[0], *p1 = ch[1], *p2 = ch[2], *p3 = ch[3], *p4 = ch[4], *p5 = ch[5];
+        for (; s + 4 <= samples; s += 4) {
+            int32x4_t v0 = vld1q_s32(p0 + s), v1 = vld1q_s32(p1 + s);
+            int32x4_t v2 = vld1q_s32(p2 + s), v3 = vld1q_s32(p3 + s);
+            int32x4_t v4 = vld1q_s32(p4 + s), v5 = vld1q_s32(p5 + s);
+            int64x2_t c_lo = vmlal_n_s32(vmull_n_s32(vget_low_s32(v2), AUDREN_CC), vget_low_s32(v3), AUDREN_CL);
+            int64x2_t c_hi = vmlal_high_n_s32(vmull_high_n_s32(v2, AUDREN_CC), v3, AUDREN_CL);
+            int64x2_t l_lo = vmlal_n_s32(vmlal_n_s32(c_lo, vget_low_s32(v0), AUDREN_CF), vget_low_s32(v4), AUDREN_CB);
+            int64x2_t l_hi = vmlal_high_n_s32(vmlal_high_n_s32(c_hi, v0, AUDREN_CF), v4, AUDREN_CB);
+            int64x2_t r_lo = vmlal_n_s32(vmlal_n_s32(c_lo, vget_low_s32(v1), AUDREN_CF), vget_low_s32(v5), AUDREN_CB);
+            int64x2_t r_hi = vmlal_high_n_s32(vmlal_high_n_s32(c_hi, v1, AUDREN_CF), v5, AUDREN_CB);
+            int32x4_t v6 = vshrn_high_n_s64(vshrn_n_s64(l_lo, 15), l_hi, 15);
+            int32x4_t v7 = vshrn_high_n_s64(vshrn_n_s64(r_lo, 15), r_hi, 15);
+            int32_t *dst = st + DM_AUDIO_SINK_CHANNELS * s;
+            audren_transpose_store4(dst + 0, v0, v1, v2, v3);
+            audren_transpose_store4(dst + 4, v4, v5, v6, v7);
+        }
+        for (; s < samples; s++) {
+            int32_t *f = st + DM_AUDIO_SINK_CHANNELS * s;
+            int32_t c0 = p0[s], c1 = p1[s], c2 = p2[s], c3 = p3[s], c4 = p4[s], c5 = p5[s];
+            f[0] = c0; f[1] = c1; f[2] = c2; f[3] = c3; f[4] = c4; f[5] = c5;
+            int64_t c = (int64_t)c2 * AUDREN_CC + (int64_t)c3 * AUDREN_CL;
+            f[6] = (int32_t)(((int64_t)c0 * AUDREN_CF + c + (int64_t)c4 * AUDREN_CB) >> 15);
+            f[7] = (int32_t)(((int64_t)c1 * AUDREN_CF + c + (int64_t)c5 * AUDREN_CB) >> 15);
+        }
+    } else {
+        const int32_t *p0 = ch[0], *p1 = k > 1 ? ch[1] : ch[0];
+        const int64x2_t z = vdupq_n_s64(0);
+        for (; s + 4 <= samples; s += 4) {
+            int32x4_t vl = vld1q_s32(p0 + s);
+            int32x4_t vr = (k > 1) ? vld1q_s32(p1 + s) : vl;
+            int64x2_t lr_lo = vreinterpretq_s64_s32(vzip1q_s32(vl, vr));
+            int64x2_t lr_hi = vreinterpretq_s64_s32(vzip2q_s32(vl, vr));
+            int32_t *dst = st + DM_AUDIO_SINK_CHANNELS * s;
+            vst1q_s32(dst + 0,  vreinterpretq_s32_s64(vzip1q_s64(lr_lo, z)));
+            vst1q_s32(dst + 4,  vreinterpretq_s32_s64(vzip1q_s64(z, lr_lo)));
+            vst1q_s32(dst + 8,  vreinterpretq_s32_s64(vzip2q_s64(lr_lo, z)));
+            vst1q_s32(dst + 12, vreinterpretq_s32_s64(vzip2q_s64(z, lr_lo)));
+            vst1q_s32(dst + 16, vreinterpretq_s32_s64(vzip1q_s64(lr_hi, z)));
+            vst1q_s32(dst + 20, vreinterpretq_s32_s64(vzip1q_s64(z, lr_hi)));
+            vst1q_s32(dst + 24, vreinterpretq_s32_s64(vzip2q_s64(lr_hi, z)));
+            vst1q_s32(dst + 28, vreinterpretq_s32_s64(vzip2q_s64(z, lr_hi)));
+        }
+        for (; s < samples; s++) {
+            int32_t *f = st + DM_AUDIO_SINK_CHANNELS * s;
+            int32_t l = p0[s], r = p1[s];
+            f[0] = l; f[1] = r; f[2] = 0; f[3] = 0; f[4] = 0; f[5] = 0; f[6] = l; f[7] = r;
+        }
+    }
+}
+static uint64_t audren_clamp_s16(int16_t *dst, const int32_t *st, uint32_t n_elems) {
+    uint32_t s = 0;
+    uint16x8_t loud_v = vdupq_n_u16(0);
+    for (; s + 8 <= n_elems; s += 8) {
+        int16x8_t v16 = vqmovn_high_s32(vqmovn_s32(vld1q_s32(st + s)), vld1q_s32(st + s + 4));
+        vst1q_s16(dst + s, v16);
+        loud_v = vorrq_u16(loud_v, vreinterpretq_u16_s16(v16));
+    }
+    uint64_t loud = vmaxvq_u32(vreinterpretq_u32_u16(loud_v));
+    for (; s < n_elems; s++) {
+        int32_t v = st[s];
+        v = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+        dst[s] = (int16_t)v;
+        loud |= (uint64_t)(uint16_t)(int16_t)v;
+    }
+    return loud;
+}
+static inline int32x4_t audren_f32_to_s32_sat(float32x4_t v) {
+    const float32x4_t hi_lim = vdupq_n_f32(2147483520.f);
+    const float32x4_t lo_lim = vdupq_n_f32(-2147483520.f);
+    int32x4_t r = vcvtnq_s32_f32(v);
+    r = vbslq_s32(vcgeq_f32(v, hi_lim), vdupq_n_s32(INT32_MAX), r);
+    r = vbslq_s32(vcleq_f32(v, lo_lim), vdupq_n_s32(INT32_MIN), r);
+    return r;
+}
+#else
+static void audren_mix_frame(int32_t *st, const int32_t *const ch[6], uint32_t k, uint32_t samples) {
+    audren_mix_frame_scalar(st, ch, k, samples);
+}
+static uint64_t audren_clamp_s16(int16_t *dst, const int32_t *st, uint32_t n_elems) {
+    return audren_clamp_s16_scalar(dst, st, n_elems);
+}
+#endif
+
+static void up_3_2_init(float h[3][RS_T]) {
     if (!h[0][RS_T / 2 - 1]) {
         for (int p = 0; p < 3; p++) {
             double sum = 0, w[RS_T];
@@ -458,21 +610,74 @@ static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int
             for (int k = 0; k < RS_T; k++) h[p][k] = (float)(w[k] / sum);
         }
     }
-    memcpy(buf + nch * (RS_T - 1), in, (size_t)n * nch * 4);   // the frame after the last RS_T - 1 samples of the one before (copied first: out may be in)
+}
+static float g_up_3_2_h[3][RS_T];
+#if defined(DM_TEST_AUDREN_SIMD) || !defined(__aarch64__)
+static uint32_t up_3_2_scalar(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int nch) {
+    up_3_2_init(g_up_3_2_h);
+    int32_t *buf = a->up_buf; uint32_t pos = a->up_pos;
+    memcpy(buf + (size_t)nch * (RS_T - 1), in, (size_t)n * (size_t)nch * 4);
     uint32_t m = 0;
     for (; pos < 3 * n; pos += 2, m++) {
-        const int32_t *x = buf + nch * (pos / 3); const float *c = h[pos % 3];
+        const int32_t *x = buf + (size_t)nch * (pos / 3); const float *c = g_up_3_2_h[pos % 3];
         for (int j = 0; j < nch; j++) {
-            float v = 0;
-            for (int k = 0; k < RS_T; k++) v += c[k] * (float)x[nch * k + j];
+            float v = 0.f;
+            for (int k = 0; k < RS_T; k++) v = fmaf(c[k], (float)x[(size_t)nch * k + j], v);
             if (isnan(v)) v = 0.f;
-            out[nch * m + j] = v >= 2147483520.f ? INT32_MAX : v <= -2147483520.f ? INT32_MIN : (int32_t)lrintf(v);
+            out[(size_t)nch * m + j] = v >= 2147483520.f ? INT32_MAX : v <= -2147483520.f ? INT32_MIN : (int32_t)lrintf(v);
         }
     }
     a->up_pos = pos - 3 * n;
-    memmove(buf, buf + nch * n, (RS_T - 1) * nch * 4);
+    memmove(buf, buf + (size_t)nch * n, (size_t)(RS_T - 1) * (size_t)nch * 4);
     return m;
 }
+#endif
+static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int nch) {   // nch interleaved channels
+#if defined(__aarch64__)
+    up_3_2_init(g_up_3_2_h);
+    int32_t *buf = a->up_buf; uint32_t pos = a->up_pos;   // pos: the next output's position in thirds of an input sample, from the frame start
+    memcpy(buf + (size_t)nch * (RS_T - 1), in, (size_t)n * (size_t)nch * 4);   // the frame after the last RS_T - 1 samples of the one before (copied first: out may be in)
+    uint32_t m = 0;
+    if (nch == DM_AUDIO_SINK_CHANNELS) {
+        for (; pos < 3 * n; pos += 2, m++) {
+            const int32_t *x = buf + (size_t)DM_AUDIO_SINK_CHANNELS * (pos / 3);
+            const float *c = g_up_3_2_h[pos % 3];
+            float32x4_t c0 = vld1q_f32(c + 0), c1 = vld1q_f32(c + 4);
+            float32x4_t c2 = vld1q_f32(c + 8), c3 = vld1q_f32(c + 12);
+            float32x4_t v0 = vdupq_n_f32(0.f), v1 = vdupq_n_f32(0.f);
+            #define AUDREN_TAP(k, cv, lane) do { \
+                v0 = vfmaq_laneq_f32(v0, vcvtq_f32_s32(vld1q_s32(x + 8 * (k) + 0)), (cv), (lane)); \
+                v1 = vfmaq_laneq_f32(v1, vcvtq_f32_s32(vld1q_s32(x + 8 * (k) + 4)), (cv), (lane)); \
+            } while (0)
+            AUDREN_TAP(0,  c0, 0); AUDREN_TAP(1,  c0, 1); AUDREN_TAP(2,  c0, 2); AUDREN_TAP(3,  c0, 3);
+            AUDREN_TAP(4,  c1, 0); AUDREN_TAP(5,  c1, 1); AUDREN_TAP(6,  c1, 2); AUDREN_TAP(7,  c1, 3);
+            AUDREN_TAP(8,  c2, 0); AUDREN_TAP(9,  c2, 1); AUDREN_TAP(10, c2, 2); AUDREN_TAP(11, c2, 3);
+            AUDREN_TAP(12, c3, 0); AUDREN_TAP(13, c3, 1); AUDREN_TAP(14, c3, 2); AUDREN_TAP(15, c3, 3);
+            #undef AUDREN_TAP
+            int32_t *dst = out + (size_t)DM_AUDIO_SINK_CHANNELS * m;
+            vst1q_s32(dst + 0, audren_f32_to_s32_sat(v0));
+            vst1q_s32(dst + 4, audren_f32_to_s32_sat(v1));
+        }
+    } else {
+        for (; pos < 3 * n; pos += 2, m++) {
+            const int32_t *x = buf + (size_t)nch * (pos / 3); const float *c = g_up_3_2_h[pos % 3];
+            for (int j = 0; j < nch; j++) {
+                float v = 0.f;
+                for (int k = 0; k < RS_T; k++) v = fmaf(c[k], (float)x[(size_t)nch * k + j], v);
+                if (isnan(v)) v = 0.f;
+                out[(size_t)nch * m + j] = v >= 2147483520.f ? INT32_MAX : v <= -2147483520.f ? INT32_MIN : (int32_t)lrintf(v);
+            }
+        }
+    }
+    a->up_pos = pos - 3 * n;
+    memmove(buf, buf + (size_t)nch * n, (size_t)(RS_T - 1) * (size_t)nch * 4);
+    return m;
+#else
+    return up_3_2_scalar(a, in, n, out, nch);
+#endif
+}
+
+#ifndef DM_TEST_AUDREN_SIMD
 static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // six sink channels, then the stereo fold, per sample
     if (len < 0x20) return 0;
     uint32_t ncmd, samples, rate; int16_t buf_cnt; uintptr_t mix_u;
@@ -548,26 +753,10 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
                 if (in[j] < 0 || (buf_cnt > 0 && in[j] >= buf_cnt)) return 0;
                 ch[j] = mix + (size_t)in[j] * samples;
             }
-            // Channel order front-left front-right center LFE back-left back-right; 6 → 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
-            enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
-            static int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];   // capture runs under g_render_mu
-            for (uint32_t s = 0; s < samples; s++) {
-                int32_t *f = st + DM_AUDIO_SINK_CHANNELS * s;
-                if (k >= 6) for (uint32_t j = 0; j < 6; j++) f[j] = ch[j][s];
-                else { f[0] = ch[0][s]; f[1] = k > 1 ? ch[1][s] : ch[0][s]; for (uint32_t j = 2; j < 6; j++) f[j] = 0; }
-                // Keep the existing stereo operation order, including the 32 kHz resampler: mix before resampling and clamp last.
-                // Folding the clamped surround samples after an HDMI -> stereo switch loses cancellation between channels.
-                if (k >= 6) { int64_t c = (int64_t)ch[2][s] * CC + (int64_t)ch[3][s] * CL;
-                              f[6] = (int32_t)(((int64_t)ch[0][s] * CF + c + (int64_t)ch[4][s] * CB) >> 15);
-                              f[7] = (int32_t)(((int64_t)ch[1][s] * CF + c + (int64_t)ch[5][s] * CB) >> 15); }
-                else { f[6] = f[0]; f[7] = f[1]; }
-            }
+            static _Alignas(16) int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];   // capture runs under g_render_mu
+            audren_mix_frame(st, ch, k, samples);
             uint32_t nout = rate == 48000 ? samples : up_3_2(a, st, samples, st, DM_AUDIO_SINK_CHANNELS);
-            uint64_t loud = 0;
-            for (uint32_t s = 0; s < nout * DM_AUDIO_SINK_CHANNELS; s++) {
-                int32_t v = st[s]; v = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
-                dst[s] = (int16_t)v; loud |= (uint64_t)v;
-            }
+            uint64_t loud = audren_clamp_s16(dst, st, nout * DM_AUDIO_SINK_CHANNELS);
             atomic_fetch_add(&a->frames, 1); if (loud) atomic_fetch_add(&a->nonsilent, 1);
             uint64_t f = atomic_load(&a->frames); if (f == 200 || f % 12000 == 0) LOG("audren: renderer %d rendered %llu frames, %llu of them not silent", ar_index(a), (unsigned long long)f, (unsigned long long)atomic_load(&a->nonsilent));
             return (int)nout;
@@ -830,3 +1019,4 @@ HLE_FORCE("_ZN2nn5audio36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEve
     atomic_store(&g_ad_switch_binding, hle_system_event_binding(ev));
 }
 HLE_FORCE("_ZN2nn5audio21GetActiveChannelCountEv", "output channel count (SDK 7 name): the route's", int, h_ad_Channels7, void) { return dm_audio_route(); }
+#endif /* !DM_TEST_AUDREN_SIMD */

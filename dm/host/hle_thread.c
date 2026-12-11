@@ -133,6 +133,7 @@ typedef struct thr {
     // when stopped in guest code the signal handler saves it into ctx_*; pcv lets the requester wait for "stopped", the paused thread wait for "resume",
     // and concurrent activity/context callers wait out an in-flight pause
     _Atomic int pause_req; int paused, act_busy, act_waiters;
+    pthread_cond_t *host_cv;   // host hook CV waited on by dm_guest_cond_wait_ns (protected by g_host_cv_lock, never taken under G)
     uint64_t *_Atomic svc_regs; uint64_t svc_pc, svc_x18;   // svc_x18: the guest's x18 at SVC entry (its thread slot; the gate frame holds the Apple platform register)
     // SVC exit without G: bit 0 = inside an SVC, bit 1 = a pause was requested. The exit clears bit 0 with one compare-and-swap when bit 1 is clear, and takes G only otherwise;
     // the requester sets bit 1 and treats the thread as stopped only if bit 0 was set, so a thread it counts as stopped in an SVC cannot leave the SVC without G (svc_regs stays valid for GetThreadContext3)
@@ -144,6 +145,9 @@ typedef struct thr {
 } thr_t;
 static thr_t *g_all;
 static pthread_key_t g_keythr;
+// Leaf lock protecting thr_t::host_cv between dm_guest_cond_wait_ns and SVC 0x32 (SetThreadActivity).
+// NEVER acquired while holding G — zero lock-inversion risk with caller mutexes (e.g. hle_net.c g_efd_m).
+static pthread_mutex_t g_host_cv_lock = PTHREAD_MUTEX_INITIALIZER;
 // Single-writer per-thread telemetry counters: owned by the guest thread and read periodically under G by dm_yield_top / dm_wake_stats.
 // Relaxed load+store compiles to plain load/store (zero RMW overhead on AArch64/x86-64) while remaining free of C11 data races.
 #define THR_STAT_LOAD(f)   __atomic_load_n(&(f), __ATOMIC_RELAXED)
@@ -2369,14 +2373,32 @@ void dm_guest_sleep_ns(int64_t ns) {
     sleep_precise(dl);
     if (me) me->sleeping = 0;
 }
-// A host hook's bounded wait on a host condition variable (m held), a sleep to a garbage collector's pause like dm_guest_sleep_ns; the caller checks its condition and the clock
-void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) {
-    if (ns <= 0) return;
+// A host hook's bounded wait on a host condition variable (m held), a sleep to a garbage collector's pause like dm_guest_sleep_ns;
+// returns 1 if a SetThreadActivity pause was requested so the hook can return promptly to guest code, 0 otherwise
+int dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) {
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (me && atomic_load_explicit(&me->pause_req, memory_order_acquire)) return 1;
+    if (ns <= 0) return 0;
     if (ns > BLOCK_MAX_REL_NS) ns = BLOCK_MAX_REL_NS;
-    thr_t *me = pthread_getspecific(g_keythr); if (me) me->sleeping = 1;
-    struct timespec ts = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
-    pthread_cond_timedwait_relative_np(c, m, &ts);
-    if (me) me->sleeping = 0;
+    if (me) {
+        me->sleeping = 1;
+        pthread_mutex_lock(&g_host_cv_lock);
+        me->host_cv = c;
+        pthread_mutex_unlock(&g_host_cv_lock);
+    }
+    int paused = me && atomic_load_explicit(&me->pause_req, memory_order_acquire);
+    if (!paused) {
+        struct timespec ts = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
+        pthread_cond_timedwait_relative_np(c, m, &ts);
+        paused = me && atomic_load_explicit(&me->pause_req, memory_order_acquire);
+    }
+    if (me) {
+        pthread_mutex_lock(&g_host_cv_lock);
+        me->host_cv = NULL;
+        pthread_mutex_unlock(&g_host_cv_lock);
+        me->sleeping = 0;
+    }
+    return paused;
 }
 // Event polls woken by the event (DM_NVN_EVPOLL_WAKE; docs/reference/threads.md "A thread polling an NVN event slept out each poll"). Ocarina of Time's Presentation Thread waits for
 // its frame's GPU work by polling the frame's event: nvnEventGetValue, then nn::os::SleepThread(1 ms), again until the value is 1 (main+0x570500..0x570538, build e0f3ccfa): 5 to 6.5
@@ -2743,7 +2765,13 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                     t->act_busy = 1;
                     uint64_t t0 = now_ns(); int warned = 0;
                     while (!t->paused && !t->exited) {
-                        g_unlock(); pthread_kill(t->pt, SIGUSR2); g_lock();
+                        g_unlock();
+                        pthread_kill(t->pt, SIGUSR2);
+                        pthread_mutex_lock(&g_host_cv_lock);
+                        pthread_cond_t *hcv = t->host_cv;
+                        if (hcv) pthread_cond_broadcast(hcv);
+                        pthread_mutex_unlock(&g_host_cv_lock);
+                        g_lock();
                         if (t->paused || t->exited) break;
                         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 100000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
                         g_cond_wait(&t->pcv, &dl);

@@ -787,6 +787,12 @@ $(B)/t_w29_msl_image_fast: t_w29_msl_image_fast.c ../../gfx/nvn/msl_image.h ../r
 w29-msl-image-fast: $(B)/t_w29_msl_image_fast
 	$(B)/t_w29_msl_image_fast
 run: w29-msl-image-fast
+$(B)/t_w31_switch_hw_diet: t_w31_switch_hw_diet.c ../hle_oe.c ../hle_net.c ../hle_misc.c ../hle.h ../front.h ../save_sync.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w31_switch_hw_diet.c
+.PHONY: w31-switch-hw-diet
+w31-switch-hw-diet: $(B)/t_w31_switch_hw_diet
+	$(B)/t_w31_switch_hw_diet $(QUIET)
+run: w31-switch-hw-diet
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

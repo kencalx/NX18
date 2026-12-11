@@ -51,6 +51,7 @@
 #include <mach/thread_policy.h>
 #include <assert.h>
 #include <stdatomic.h>
+#include <strings.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 
@@ -611,7 +612,9 @@ static flush_tex *g_ft; static size_t g_nft, g_cft, g_ft_edge_poll_n; static pth
 static void ft_erase_locked(size_t i) {
     nvn_dirty_hold wp = g_ft[i].wp;
     if (g_ft[i].edge_poll && g_ft_edge_poll_n) g_ft_edge_poll_n--;
-    g_ft[i] = g_ft[--g_nft];
+    size_t next = g_nft - 1;
+    g_ft[i] = g_ft[next];
+    __atomic_store_n(&g_nft, next, __ATOMIC_RELEASE);
     if (wp.span) nvn_dirty_unhold(&wp);
 }
 // Serializes nvn_ft_poll's out-of-lock rewrite pass with nvnMemoryPoolFinalize (ft_drop_pool), so a poll never reads freed pool memory or resurrects g_cpu_pools after finalize. Lock order: g_ft_poll_mu → g_ft_mu / g_smu
@@ -692,7 +695,8 @@ static void ft_add(const tex_t *t) {
     if (DM_GAME_TEX_DIRTY_UPLOAD) ft_edges_take(&f);
     pthread_mutex_lock(&g_ft_mu);
     if (g_nft == g_cft && !(g_ft = realloc(g_ft, (g_cft = g_cft ? 2 * g_cft : 1024) * sizeof *g_ft))) die("flush_tex allocation failed");
-    g_ft[g_nft++] = f;
+    g_ft[g_nft] = f;
+    __atomic_store_n(&g_nft, g_nft + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_ft_mu);
 }
 static void ft_del(uint64_t serial) {
@@ -812,6 +816,7 @@ void nvn_ft_poll(void) {
 }
 static void ft_flush(const uint8_t *a, uint64_t n) {
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !a || !n || n > UINTPTR_MAX - (uintptr_t)a) return;
+    if (__builtin_expect(__atomic_load_n(&g_nft, __ATOMIC_ACQUIRE) == 0, 1)) return;
     pthread_mutex_lock(&g_ft_mu);
     for (size_t i = 0; i < g_nft;)
         if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) { mtl_tex_cpu_written(&g_ft[i].t); ft_erase_locked(i); } else i++;
@@ -824,6 +829,10 @@ static void ft_flush(const uint8_t *a, uint64_t n) {
 // brownish grey instead of blue (GitHub issue #52). Textures the CPU keeps writing after their first use still need the profile's tex_flush_upload / tex_dirty_upload
 typedef struct { const uint8_t *lo, *hi; } fl_span;
 static fl_span *g_fl; static size_t g_nfl, g_cfl; static pthread_mutex_t g_fl_mu = PTHREAD_MUTEX_INITIALIZER;
+// Per-thread covered-span seqlock cache: g_fl only grows between fl_drop calls, so a thread re-flushing inside a span it already saw at the current even drop generation skips g_fl_mu.
+static _Atomic uint64_t g_fl_drop_gen;   // even when idle, odd while fl_drop mutates g_fl
+static __thread const uint8_t *t_fl_lo, *t_fl_hi;
+static __thread uint64_t t_fl_gen;
 static size_t fl_find(const uint8_t *a, int touch) {   // the first span that ends after a (touch: or at a); g_fl_mu held
     size_t l = 0, h = g_nfl;
     while (l < h) { size_t m = (l + h) / 2; if (g_fl[m].hi < a || (!touch && g_fl[m].hi == a)) l = m + 1; else h = m; }
@@ -832,21 +841,31 @@ static size_t fl_find(const uint8_t *a, int touch) {   // the first span that en
 static void fl_add(const uint8_t *a, uint64_t n) {
     if (!a || !n || n > UINTPTR_MAX - (uintptr_t)a) return;
     const uint8_t *b = a + n;
+    uint64_t gen = atomic_load_explicit(&g_fl_drop_gen, memory_order_acquire);
+    if (__builtin_expect(!(gen & 1) && t_fl_lo && gen == t_fl_gen && t_fl_lo <= a && b <= t_fl_hi, 1)) return;
     pthread_mutex_lock(&g_fl_mu);
     size_t i = fl_find(a, 1), j = i;
-    if (i < g_nfl && g_fl[i].lo <= a && b <= g_fl[i].hi) { pthread_mutex_unlock(&g_fl_mu); return; }   // already covered (a buffer flushed every frame)
+    if (i < g_nfl && g_fl[i].lo <= a && b <= g_fl[i].hi) {
+        t_fl_lo = g_fl[i].lo; t_fl_hi = g_fl[i].hi;
+        t_fl_gen = atomic_load_explicit(&g_fl_drop_gen, memory_order_relaxed);
+        pthread_mutex_unlock(&g_fl_mu);
+        return;   // already covered (a buffer flushed every frame)
+    }
     while (j < g_nfl && g_fl[j].lo <= b) { if (g_fl[j].lo < a) a = g_fl[j].lo; if (g_fl[j].hi > b) b = g_fl[j].hi; j++; }   // spans i .. j-1 overlap or touch [a, b): merged into one
     if (i == j) {
         if (g_nfl == g_cfl && !(g_fl = realloc(g_fl, (g_cfl = g_cfl ? 2 * g_cfl : 256) * sizeof *g_fl))) die("flushed range allocation failed");
         memmove(g_fl + i + 1, g_fl + i, (g_nfl - i) * sizeof *g_fl); g_nfl++;
     } else if (j > i + 1) { memmove(g_fl + i + 1, g_fl + j, (g_nfl - j) * sizeof *g_fl); g_nfl -= j - i - 1; }
     g_fl[i] = (fl_span){a, b};
+    t_fl_lo = g_fl[i].lo; t_fl_hi = g_fl[i].hi;
+    t_fl_gen = atomic_load_explicit(&g_fl_drop_gen, memory_order_relaxed);
     pthread_mutex_unlock(&g_fl_mu);
 }
 static void fl_drop(const uint8_t *a, uint64_t n) {   // a pool goes: its part of every span (spans of neighbouring pools may have merged with it)
     if (!a || !n || n > UINTPTR_MAX - (uintptr_t)a) return;
     const uint8_t *b = a + n;
     pthread_mutex_lock(&g_fl_mu);
+    atomic_fetch_add_explicit(&g_fl_drop_gen, 1, memory_order_release);
     for (size_t i = fl_find(a, 0); i < g_nfl && g_fl[i].lo < b;) {
         fl_span s = g_fl[i];
         if (s.lo < a && s.hi > b) {   // the pool lies inside the span: split it
@@ -858,6 +877,8 @@ static void fl_drop(const uint8_t *a, uint64_t n) {   // a pool goes: its part o
         else if (s.hi > b) { g_fl[i].lo = b; break; }
         else { memmove(g_fl + i, g_fl + i + 1, (g_nfl - i - 1) * sizeof *g_fl); g_nfl--; }
     }
+    atomic_fetch_add_explicit(&g_fl_drop_gen, 1, memory_order_release);
+    t_fl_lo = t_fl_hi = NULL;
     pthread_mutex_unlock(&g_fl_mu);
 }
 int nvn_flushed(const void *p, uint64_t n) {   // whether the CPU flushed any of [p, p + n)
@@ -4237,14 +4258,37 @@ static int nvn_host_pcores(void) {
     int c = atomic_load_explicit(&cached, memory_order_relaxed);
     if (c > 0) return c;
 #ifdef __APPLE__
-    uint32_t v = 0; size_t sz = sizeof v;
-    if (sysctlbyname("hw.perflevel0.logicalcpu", &v, &sz, NULL, 0) == 0 && v > 0) c = (int)v;
+    int sum = 0;
+    int levels = 0; size_t lsz = sizeof levels;
+    if (sysctlbyname("hw.nperflevels", &levels, &lsz, NULL, 0) == 0 && levels > 0) {
+        if (levels > 8) levels = 8;
+        for (int i = 0; i < levels; i++) {
+            if (i > 0) {
+                char key[48], name[64];
+                snprintf(key, sizeof key, "hw.perflevel%d.name", i);
+                size_t nsz = sizeof name;
+                if (sysctlbyname(key, name, &nsz, NULL, 0) != 0 || nsz == 0) continue;
+                name[nsz < sizeof name ? nsz : sizeof name - 1] = '\0';
+                if (strcasecmp(name, "Efficiency") == 0) continue;
+            }
+            char key[48];
+            snprintf(key, sizeof key, "hw.perflevel%d.logicalcpu", i);
+            uint32_t v = 0; size_t sz = sizeof v;
+            if (sysctlbyname(key, &v, &sz, NULL, 0) == 0 && v > 0) sum += (int)v;
+        }
+    }
+    if (sum > 0) c = sum;
     else {
+        uint32_t v = 0; size_t sz = sizeof v;
+        if (sysctlbyname("hw.perflevel0.logicalcpu", &v, &sz, NULL, 0) == 0 && v > 0) c = (int)v;
+        else if ((sz = sizeof v, sysctlbyname("hw.logicalcpu", &v, &sz, NULL, 0) == 0) && v > 0) c = (int)v;
+        else {
 #if TARGET_OS_IPHONE
-        c = 2;
+            c = 2;
 #else
-        c = 4;
+            c = 4;
 #endif
+        }
     }
 #else
     c = 4;

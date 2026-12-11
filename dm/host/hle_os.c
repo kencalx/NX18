@@ -60,18 +60,28 @@ uint64_t now_cont_ns(void) {
 // the client's per-frame dt and the server tick catch-up snapshots are both determined by the present count, so frame N in a run is byte-for-byte comparable between two passes of the same replay (the foundation of byte-for-byte picture proof).
 // Before the first frame the wall clock is still used (the boot period has waits that poll by time, freezing would hang them); at the switch it continues from the guest clock value at that time, no jump. It does not advance while frozen.
 static _Atomic uint64_t g_gfrozen, g_glag, g_gdet, g_guest_frame; static _Atomic int g_gfz, g_gdet_on; static uint64_t g_gdet_step = 1;
-uint64_t dm_guest_frame(void) { return atomic_load(&g_guest_frame); }
+uint64_t dm_guest_frame(void) { return atomic_load_explicit(&g_guest_frame, memory_order_relaxed); }
 static int detclock_cfg(void) {
     static int c = -1; if (c < 0) { const char *e = getenv("DM_DETCLOCK"); g_gdet_step = e ? strtoull(e, 0, 0) : 0; c = g_gdet_step > 0; }
     return c;
 }
-static uint64_t wall_guest_ns(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
-uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
-int guest_clock_pinned(void) { return atomic_load(&g_gdet_on) || atomic_load(&g_gfz); }
+static uint64_t wall_guest_ns(void) {
+    return atomic_load_explicit(&g_gfz, memory_order_acquire)
+               ? atomic_load_explicit(&g_gfrozen, memory_order_relaxed)
+               : now_ns() - atomic_load_explicit(&g_glag, memory_order_relaxed);
+}
+uint64_t guest_ns(void) {
+    return atomic_load_explicit(&g_gdet_on, memory_order_acquire)
+               ? atomic_load_explicit(&g_gdet, memory_order_relaxed)
+               : wall_guest_ns();
+}
+int guest_clock_pinned(void) {
+    return atomic_load_explicit(&g_gdet_on, memory_order_acquire) || atomic_load_explicit(&g_gfz, memory_order_acquire);
+}
 uint64_t guest_ns_at_host_time(uint64_t host_ns) {
-    if (atomic_load(&g_gdet_on)) return atomic_load(&g_gdet);
-    if (atomic_load(&g_gfz)) return atomic_load(&g_gfrozen);
-    uint64_t lag = atomic_load(&g_glag);
+    if (atomic_load_explicit(&g_gdet_on, memory_order_acquire)) return atomic_load_explicit(&g_gdet, memory_order_relaxed);
+    if (atomic_load_explicit(&g_gfz, memory_order_acquire)) return atomic_load_explicit(&g_gfrozen, memory_order_relaxed);
+    uint64_t lag = atomic_load_explicit(&g_glag, memory_order_relaxed);
     return host_ns >= lag ? host_ns - lag : 0;
 }
 // The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
@@ -79,26 +89,38 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) {
 // same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
 uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
 uint64_t guest_tick_hz(void) { return dm_sdk_ounce() ? 31250000 : 19200000; }   // that counter's rate
-int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
+int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load_explicit(&g_gdet_on, memory_order_acquire); }
 void dm_guest_frame_tick(void) {
     crash_watch_frame();
-    atomic_fetch_add(&g_guest_frame, 1);
+    atomic_fetch_add_explicit(&g_guest_frame, 1, memory_order_relaxed);
     if (!detclock_cfg()) return;
-    if (!atomic_load(&g_gdet_on)) {
-        atomic_store(&g_gdet, wall_guest_ns()); atomic_store(&g_gdet_on, 1);
+    if (!atomic_load_explicit(&g_gdet_on, memory_order_relaxed)) {
+        atomic_store_explicit(&g_gdet, wall_guest_ns(), memory_order_relaxed);
+        atomic_store_explicit(&g_gdet_on, 1, memory_order_release);
         LOG("DM_DETCLOCK: from the first present on, the guest clock advances by presents, step %llu ns", (unsigned long long)g_gdet_step); return;
     }
-    if (!atomic_load(&g_gfz)) atomic_fetch_add(&g_gdet, g_gdet_step);
+    if (!atomic_load_explicit(&g_gfz, memory_order_acquire)) atomic_fetch_add_explicit(&g_gdet, g_gdet_step, memory_order_relaxed);
 }
 static _Atomic uint64_t g_gfz_thawed;   // when the guest clock last started again after a freeze (now_ns), for the freeze detector
 static void guest_clock_freeze_apply(int on) {
-    if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
-    else if (!on && atomic_load(&g_gfz)) { atomic_store(&g_gfz_thawed, now_ns()); atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
+    if (on && !atomic_load_explicit(&g_gfz, memory_order_relaxed)) {
+        atomic_store_explicit(&g_gfrozen, now_ns() - atomic_load_explicit(&g_glag, memory_order_relaxed), memory_order_relaxed);
+        atomic_store_explicit(&g_gfz, 1, memory_order_release);
+    } else if (!on && atomic_load_explicit(&g_gfz, memory_order_relaxed)) {
+        uint64_t now = now_ns();
+        atomic_store_explicit(&g_gfz_thawed, now, memory_order_relaxed);
+        atomic_store_explicit(&g_glag, now - atomic_load_explicit(&g_gfrozen, memory_order_relaxed), memory_order_relaxed);
+        atomic_store_explicit(&g_gfz, 0, memory_order_release);
+    }
 }
 // The freeze detector (stall.c) holds off while the guest clock stands still for any reason: the game is held on purpose there. The inline keyboard's text box (hle_swkbd.c
 // h_ikb_Calc, Monster Hunter Rise's hunter name) blocks the game's thread in front_text_input with the clock frozen (reason 2) but no library applet open, so the game still
 // sees focus 1 and presents nothing while the player types. Returns whether it is frozen now; *thawed: when it last started again (0: never frozen)
-int guest_clock_frozen(uint64_t *thawed) { *thawed = atomic_load(&g_gfz_thawed); return atomic_load(&g_gfz); }
+int guest_clock_frozen(uint64_t *thawed) {
+    int fz = atomic_load_explicit(&g_gfz, memory_order_acquire);
+    *thawed = atomic_load_explicit(&g_gfz_thawed, memory_order_relaxed);
+    return fz;
+}
 // Freezing has several unrelated reasons (0 freeze tick for testing / loading screen, 1 App in background, 2 system keyboard up, 3 NVN prepare step, 4 NVN pipeline archive init):
 // freeze if any holds, release only when all are lifted -- otherwise "switch to background and back while the keyboard is up" or "archive init finishes inside the prepare step"
 // would release the clock early
@@ -115,17 +137,25 @@ static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic int g_
 __thread uint64_t dm_clock_reads;
 void guest_clock_read_wait(void) {
     dm_clock_reads++;
-    if (!atomic_load(&g_gfz_wait) || atomic_load(&dm_host_work)) return;
+    if (__builtin_expect(!atomic_load_explicit(&g_gfz_wait, memory_order_acquire), 1) ||
+        atomic_load_explicit(&dm_host_work, memory_order_relaxed)) return;
     pthread_mutex_lock(&g_gfz_mu);
     while (g_gfz_reasons & GFZ_WAIT_MASK) pthread_cond_wait(&g_gfz_cv, &g_gfz_mu);
     pthread_mutex_unlock(&g_gfz_mu);
+}
+HLE_FORCE("_ZN2nn2os13GetSystemTickEv", "system counter tick at the guest rate without _dm_gate", uint64_t, h_os_GetSystemTick, void) {
+    guest_clock_read_wait();
+    return guest_ticks();
+}
+HLE_FORCE("_ZN2nn2os26GetSystemTickFrequencyEv", "system counter rate (31.25 MHz Switch 2 / 19.2 MHz Switch 1)", uint64_t, h_os_GetSystemTickFrequency, void) {
+    return guest_tick_hz();
 }
 void guest_clock_freeze_for(int reason, int on) {
     pthread_mutex_lock(&g_gfz_mu);
     if (on) g_gfz_reasons |= 1u << reason; else g_gfz_reasons &= ~(1u << reason);
     guest_clock_freeze_apply(g_gfz_reasons != 0);
     int wait = (g_gfz_reasons & GFZ_WAIT_MASK) != 0;
-    atomic_store(&g_gfz_wait, wait);
+    atomic_store_explicit(&g_gfz_wait, wait, memory_order_release);
     if (!wait) pthread_cond_broadcast(&g_gfz_cv);   // after the clock is running again: a released read sees it continue
     pthread_mutex_unlock(&g_gfz_mu);
 }

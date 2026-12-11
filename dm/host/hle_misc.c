@@ -337,3 +337,8 @@ HLE_FORCE("_ZN2nn4chat28RequestNextRemoteCameraImageEPNS_2gs16NativeSyncHandleEP
           Result, h_chat_RemoteNext, void *sync, void *type, int i, void *sync2, const void *id) { (void)sync; (void)type; (void)i; (void)sync2; (void)id; return RES_FAIL; }
 HLE_FORCE("_ZN2nn4chat46BeginFullScreenWithLocalCameraAvailableSectionEb", "GameChat full-screen section begun: no chat to tell", Result, h_chat_FullBegin, unsigned on) { (void)on; return RES_OK; }
 HLE_FORCE("_ZN2nn4chat44EndFullScreenWithLocalCameraAvailableSectionEv", "GameChat full-screen section ended", void, h_chat_FullEnd, void) {}
+
+// ---------- os data cache maintenance: Apple Silicon unified memory is hardware-coherent ----------
+// Switch's Tegra CPU/GPU caches are non-coherent, so games sweep cache lines with nn::os::FlushDataCache (dc civac loop) / FlushEntireDataCache; on Apple Silicon those sweeps are no-ops.
+HLE_FORCE("_ZN2nn2os14FlushDataCacheEPKvm", "CPU data cache flush: hardware-coherent on Apple unified memory", void, h_os_FlushDataCache, const void *p, size_t n) { (void)p; (void)n; }
+HLE_FORCE("_ZN2nn2os20FlushEntireDataCacheEv", "entire CPU data cache flush: hardware-coherent on Apple unified memory", void, h_os_FlushEntireDataCache, void) {}

@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "game_profile.h"   // game profile constants (the RomFS marker path)
@@ -135,6 +136,32 @@ bool front_ios_hud_enabled_from_saved_choice(void) { return g_hud_enabled_from_s
 // aborting at start or at the game's first BC texture. NULL on a supported device. Called by startGame (front_ios.m) once the launcher has set its switches: this makes the process's
 // first Metal device, and Metal reads MTL_HUD_ENABLED then; checked at launch, it kept the launcher's Performance HUD off (GitHub issue #840). On an M4 iPad Air even that was too
 // late (upstream PR #1966): boot_env applies the saved HUD choice before UIApplicationMain
+// Non-Efficiency physical cores across Apple Silicon performance levels (Super + Performance): a 3-tier iPad (e.g. 2S+4P+4E) reports 6 >= 3 while A17 Pro (2P+4E) reports 2 < 3.
+static int ios_perf_physical_cpus(void) {
+    int levels = 0, sum = 0; size_t lsz = sizeof levels;
+    if (sysctlbyname("hw.nperflevels", &levels, &lsz, NULL, 0) == 0 && levels > 0) {
+        if (levels > 8) levels = 8;
+        for (int i = 0; i < levels; i++) {
+            if (i > 0) {
+                char key[48], name[64];
+                snprintf(key, sizeof key, "hw.perflevel%d.name", i);
+                size_t nsz = sizeof name;
+                if (sysctlbyname(key, name, &nsz, NULL, 0) != 0 || nsz == 0) continue;
+                name[nsz < sizeof name ? nsz : sizeof name - 1] = '\0';
+                if (strcasecmp(name, "Efficiency") == 0) continue;
+            }
+            char key[48];
+            snprintf(key, sizeof key, "hw.perflevel%d.physicalcpu", i);
+            int n = 0; size_t csz = sizeof n;
+            if (sysctlbyname(key, &n, &csz, NULL, 0) == 0 && n > 0) sum += n;
+        }
+    }
+    if (sum <= 0) {
+        int n = 0; size_t csz = sizeof n;
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &csz, NULL, 0) == 0 && n > 0) sum = n;
+    }
+    return sum;
+}
 const char *front_ios_device_check(void) {
     static char msg[320]; static int done;
     if (done++) return msg[0] ? msg : NULL;
@@ -148,9 +175,8 @@ const char *front_ios_device_check(void) {
     // The supported devices, strictly (owner, 2026-12-02: NX 18 as a whole does not run on older devices, even when a build is retargeted): the iPhone build needs the A20's GPU
     // family (Apple10) and its CPU's CSSC instructions (hw.optional.arm.FEAT_CSSC: the A20 has them, the M4 and older chips do not); the iPad build an M3-class chip: the Apple9 GPU
     // family (M1 / M2 iPads are Apple7 / 8) with 3 or more performance cores (the A17 Pro iPad mini, also Apple9, has 2). Not in the Simulator, whose GPU and CPU are the Mac's
-    int cssc = 0, pcores = 0; size_t cl = sizeof cssc, pl = sizeof pcores;
+    int cssc = 0, pcores = ios_perf_physical_cpus(); size_t cl = sizeof cssc;
     if (sysctlbyname("hw.optional.arm.FEAT_CSSC", &cssc, &cl, NULL, 0) != 0) cssc = 0;
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &pl, NULL, 0) != 0) pcores = 0;
     int model_ok = TARGET_OS_SIMULATOR || (ipad ? (gpu && [gpu supportsFamily:MTLGPUFamilyApple9] && pcores >= 3)
                                                 : (gpu && [gpu supportsFamily:MTLGPUFamilyApple10] && cssc));
     if (metal4 && gpu.supportsBCTextureCompression && model_ok) return NULL;

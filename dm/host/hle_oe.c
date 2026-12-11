@@ -26,7 +26,7 @@ int dm_opmode(void) {
 enum { MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
 #define MQ 32
 static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_mq_cond = PTHREAD_COND_INITIALIZER;   // cond: wakes the blocking PopNotificationMessage
-static uint32_t g_mq[MQ]; static int g_mqh, g_mqn;
+static uint32_t g_mq[MQ]; static int g_mqh; static _Atomic int g_mqn;
 static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after the game turns it on with Set*NotificationEnabled
 // Notification event (Hades main+0x3ed18c polls it every frame and pops one message each time it fires): the SDK's version returns the event oe::Initialize would have
 // created, and the host's oe::Initialize is a no-op, so TryWaitSystemEvent asserted on it. A host-owned auto-clear SystemEvent instead, which follows the queue as the am service's
@@ -37,9 +37,10 @@ static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after t
 static uint8_t g_mq_ev[0x80] __attribute__((aligned(16)));
 static _Atomic int g_mq_ev_on;
 static void mq_ev_sync(void) {
-    if (!atomic_load(&g_mq_ev_on)) return;
+    if (!atomic_load_explicit(&g_mq_ev_on, memory_order_acquire)) return;
     pthread_mutex_lock(&g_mq_lock);
-    if (g_mqn) hle_signal_system_event(g_mq_ev); else hle_clear_system_event(g_mq_ev);
+    if (atomic_load_explicit(&g_mqn, memory_order_relaxed)) hle_signal_system_event(g_mq_ev);
+    else hle_clear_system_event(g_mq_ev);
     pthread_mutex_unlock(&g_mq_lock);
 }
 static void mq_push_(uint32_t m);
@@ -51,11 +52,13 @@ static void mq_push_(uint32_t m) {
     // Only these three state notifications are merged; future per-occurrence events (such as Resume/Exit) must not use this rule.
     // Legitimate state producers only send these three, so at most three of them are pending, and any number of focus losses/restores no longer hits the 32-slot limit; after a pop, new changes are enqueued as usual.
     // Per-occurrence messages (95, startup logo disappeared) keep a position each.
+    int n = atomic_load_explicit(&g_mqn, memory_order_relaxed);
     if (m == MSG_FOCUS || m == MSG_OPMODE || m == MSG_PERFMODE)
-        for (int i = 0; i < g_mqn; i++)
+        for (int i = 0; i < n; i++)
             if (g_mq[(g_mqh + i) % MQ] == m) { pthread_mutex_unlock(&g_mq_lock); return; }
-    if (g_mqn == MQ) die("oe notification queue overflow (is the game not popping?)");
-    g_mq[(g_mqh + g_mqn++) % MQ] = m;
+    if (n == MQ) die("oe notification queue overflow (is the game not popping?)");
+    g_mq[(g_mqh + n) % MQ] = m;
+    atomic_store_explicit(&g_mqn, n + 1, memory_order_release);
     pthread_cond_broadcast(&g_mq_cond);
     pthread_mutex_unlock(&g_mq_lock);
 }
@@ -503,6 +506,13 @@ static void oe_script_start(void) {
     pthread_detach(th);
 }
 static pthread_once_t g_oe_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_oe_inited;
+static inline void oe_ensure_init(void) {
+    if (__builtin_expect(!atomic_load_explicit(&g_oe_inited, memory_order_acquire), 0)) {
+        pthread_once(&g_oe_once, oe_script_start);
+        atomic_store_explicit(&g_oe_inited, 1, memory_order_release);
+    }
+}
 
 HLE_FORCE("_ZN2nn2oe20GetCurrentFocusStateEv", "foreground / background state; the front end's dm_focus_set, out of focus while a library applet is open", int, h_oe_GetFocus, void) { return atomic_load(&g_seen); }
 HLE_FORCE("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", "focus handling mode; 1 and 2 get focus notifications, 0 and 3 none (see g_focus_mode)", void, h_oe_SetFocusMode, int m) {
@@ -511,11 +521,17 @@ HLE_FORCE("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", "focus han
 
 // Notification: returns bool (w0), the host has no system notifications
 HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue; front end state changes are queued", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
-    pthread_once(&g_oe_once, oe_script_start);
+    oe_ensure_init();
+    // Lock-free empty-queue fast path for per-frame pollers without a bound notification event;
+    // when g_mq_ev_on is set, fall through so mq_ev_sync() clears any signal left behind.
+    if (__builtin_expect(!atomic_load_explicit(&g_mqn, memory_order_acquire) &&
+                         !atomic_load_explicit(&g_mq_ev_on, memory_order_acquire), 1))
+        return 0;
     pthread_mutex_lock(&g_mq_lock);
-    int ok = g_mqn > 0;
+    int n = atomic_load_explicit(&g_mqn, memory_order_relaxed);
+    int ok = n > 0;
     uint32_t popped_m = 0;
-    if (ok) { popped_m = g_mq[g_mqh]; if (msg) *msg = popped_m; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
+    if (ok) { popped_m = g_mq[g_mqh]; if (msg) *msg = popped_m; g_mqh = (g_mqh + 1) % MQ; atomic_store_explicit(&g_mqn, n - 1, memory_order_release); }
     pthread_mutex_unlock(&g_mq_lock);
     if (ok) LOG("oe notification popped by the game: %u", popped_m);   // state changes are rare, printing each one does not flood the log
     mq_ev_sync();   // signalled again while notifications remain, cleared when the queue is empty (also a signal left behind by a pop that found it empty)
@@ -524,11 +540,11 @@ HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue;
 // The blocking form (Link's Awakening pops on a thread of its own, main+0xfa1ff8): the SDK's version waits on the system event oe::Initialize would have created,
 // and the host's oe::Initialize is a no-op, so it aborted on an uninitialized event. Wait for the host queue instead, then take the message the Try path's way
 HLE_FORCE("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue (blocking); waits on the host queue", uint32_t, h_oe_PopMsg, void) {
-    pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that only pop this way (Mario Kart 8 Deluxe): the wait below reaches the Try path only once a notification is queued
+    oe_ensure_init();   // DM_OE_SCRIPT also for games that only pop this way (Mario Kart 8 Deluxe): the wait below reaches the Try path only once a notification is queued
     uint32_t m = 0;
     for (;;) {
         pthread_mutex_lock(&g_mq_lock);
-        while (!g_mqn) {
+        while (!atomic_load_explicit(&g_mqn, memory_order_relaxed)) {
             dm_thread_native_wait(1);
             pthread_cond_wait(&g_mq_cond, &g_mq_lock);
             dm_thread_native_wait(0);
@@ -538,8 +554,12 @@ HLE_FORCE("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue (blo
     }
 }
 HLE_FORCE("_ZN2nn2oe27GetNotificationMessageEventEv", "notification event: the host's auto-clear SystemEvent, signalled while the queue holds notifications", void *, h_oe_GetMsgEv, void) {
-    pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that wait on the event and pop only once it fires (Monster Hunter Rise)
-    if (!atomic_load(&g_mq_ev_on)) { hle_bind_system_event(g_mq_ev, 1); atomic_store(&g_mq_ev_on, 1); mq_ev_sync(); }   // bound on the game's thread (it runs SDK code)
+    oe_ensure_init();   // DM_OE_SCRIPT also for games that wait on the event and pop only once it fires (Monster Hunter Rise)
+    if (__builtin_expect(!atomic_load_explicit(&g_mq_ev_on, memory_order_acquire), 0)) {
+        hle_bind_system_event(g_mq_ev, 1);
+        atomic_store_explicit(&g_mq_ev_on, 1, memory_order_release);
+        mq_ev_sync();
+    }   // bound on the game's thread (it runs SDK code)
     return g_mq_ev;
 }
 // bool arguments: Switch callers do not extend them, declared as unsigned and only the low 8 bits are looked at

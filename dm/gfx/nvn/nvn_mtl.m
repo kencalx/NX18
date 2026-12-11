@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>   // RLIMIT_MEMLOCK, for a refused mlock (fwire_lock)
 #include <sys/sysctl.h>
+#include <strings.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <sched.h>   // sched_yield (defer_drain_wait)
@@ -20230,10 +20231,41 @@ static int hybrid_on(void);
 // builds in Super Mario Odyssey ran one at a time, about 20 s with stand-ins drawn meanwhile, and the M6's prebuild of 2,125 pairs took 45.1 s on 1 worker against 28.0 s on 3
 // (docs/reference/shaders.md, A prebuild pool sized from the Super cores). The cap of 3 keeps these utility queues a share of the compiler, beside the game's threads; a Mac whose
 // level 0 already gives more (an M2 Max: 4) keeps its count. DM_PSO_BG_QUEUES=<n> sets the count (1-8)
+// Non-Efficiency physical cores across Apple Silicon performance levels (Super + Performance): M5 Pro/Max ship 2 levels (Super + Performance, no Efficiency)
+// and M6 / 3-tier chips ship 3 levels (Super + Performance + Efficiency), so perflevel0 alone undercounts them.
+static int mtl_perf_physical_cpus(void) {
+    static int pc; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int levels = 0, sum = 0; size_t lsz = sizeof levels;
+        if (sysctlbyname("hw.nperflevels", &levels, &lsz, NULL, 0) == 0 && levels > 0) {
+            if (levels > 8) levels = 8;
+            for (int i = 0; i < levels; i++) {
+                if (i > 0) {
+                    char key[48], name[64];
+                    snprintf(key, sizeof key, "hw.perflevel%d.name", i);
+                    size_t nsz = sizeof name;
+                    if (sysctlbyname(key, name, &nsz, NULL, 0) != 0 || nsz == 0) continue;
+                    name[nsz < sizeof name ? nsz : sizeof name - 1] = '\0';
+                    if (strcasecmp(name, "Efficiency") == 0) continue;
+                }
+                char key[48];
+                snprintf(key, sizeof key, "hw.perflevel%d.physicalcpu", i);
+                int n = 0; size_t csz = sizeof n;
+                if (sysctlbyname(key, &n, &csz, NULL, 0) == 0 && n > 0) sum += n;
+            }
+        }
+        if (sum <= 0) {
+            int n = 0; size_t csz = sizeof n;
+            if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &csz, NULL, 0) == 0 && n > 0) sum = n;
+        }
+        pc = sum;
+    });
+    return pc;
+}
 static int pp_bg_count(void) {
     static int n; static dispatch_once_t once;
     dispatch_once(&once, ^{
-        int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2;
+        int pc = mtl_perf_physical_cpus(); if (pc < 2) pc = 2;
         NSUInteger mc = g_dev.maximumConcurrentCompilationTaskCount;   // every device of macOS 27.2 / iOS 27.2 has it (macOS 13.3, iOS 26; as compile_tasks)
         int share = (int)(mc / 2 > 3 ? 3 : mc / 2);
         n = pc / 2 > share ? pc / 2 : share;
@@ -20241,7 +20273,7 @@ static int pp_bg_count(void) {
         if (e && (v < 1 || v > 8)) MLOG("[RED] DM_PSO_BG_QUEUES=%s is not a count of 1-8: %s", e, v < 1 ? "ignored" : "taking 8");
         if (v >= 1) n = v;
         if (n > 8) n = 8;
-        MLOG("pipeline builds in the background: %d serial queues (%d performance-level-0 cores, Metal runs %lu compiles at once; %s)",
+        MLOG("pipeline builds in the background: %d serial queues (%d performance cores, Metal runs %lu compiles at once; %s)",
              n, pc, (unsigned long)mc, v >= 1 ? "set by DM_PSO_BG_QUEUES" : "DM_PSO_BG_QUEUES=<n> sets them");
     });
     return n;
@@ -21074,7 +21106,7 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
     if (prepare_on()) return;
     const char *e = getenv("DM_PSO_PREBUILD");
     if ((e && !strcmp(e, "0")) || !hybrid_on()) { pso_guard_mark("the prewarm ended, no prebuild"); return; }   // the crash guard's window: no prebuild comes
-    int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc <= 1) pc = 4;
+    int pc = mtl_perf_physical_cpus(); if (pc <= 1) pc = 4;
     if (pso_prebuild(pc > 4 ? pc / 2 : 2, 0, QOS_CLASS_UTILITY) < 0) pso_guard_mark("the prewarm ended, nothing to prebuild");   // else its end marks it (pso_prebuild)
 }
 // The pipeline lookups return a borrowed pointer (ported from S2Arm 89ab9704, after NXNative e82aedb8d), as prog_get_ptr: every pipeline pso_get_ptr returns is held by g_pso
@@ -21841,7 +21873,7 @@ static void warm_later_mark(NSString *stamp, int lost0) {
 }
 static _Atomic int g_warm_later;   // this start handed its lists to the background (the tests read it)
 static int later_workers(void) {   // half the performance cores, 2 at least, as the background prebuild (pso_prebuild_bg)
-    int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc <= 1) pc = 4;
+    int pc = mtl_perf_physical_cpus(); if (pc <= 1) pc = 4;
     return pc > 4 ? pc / 2 : 2;
 }
 static void warm_later_bg(NSArray<WarmTask *> *tasks, long lines, long left) {   // left: the shader-only lines after the first frame (warm_split_late)
@@ -25904,7 +25936,7 @@ static nvn_hmap g_pp_looked = {.klen = sizeof(pbase_key)};
 static int bg_look_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_BG_LOOK", 1); return m; }
 static dispatch_queue_t bgl_queue(void) {
     static dispatch_queue_t q[4]; static int n; static _Atomic unsigned rr; static dispatch_once_t once;
-    dispatch_once(&once, ^{ int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2;
+    dispatch_once(&once, ^{ int pc = mtl_perf_physical_cpus(); if (pc < 2) pc = 2;
         n = pc > 4 ? 4 : pc;
         for (int i = 0; i < n; i++) q[i] = dispatch_queue_create("dm.nvn.pso-look", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
     return q[atomic_fetch_add(&rr, 1) % (unsigned)n];
@@ -30244,7 +30276,7 @@ static _Atomic uint64_t g_progpf_loaded;
 static int prefetch_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PREFETCH"); v = !(e && !strcmp(e, "0")); } return v; }
 static dispatch_queue_t progpf_queue(void) {
     static dispatch_queue_t q[8]; static int n; static _Atomic unsigned rr; static dispatch_once_t once;
-    dispatch_once(&once, ^{ int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2;
+    dispatch_once(&once, ^{ int pc = mtl_perf_physical_cpus(); if (pc < 2) pc = 2;
         n = pc / 2 > 8 ? 8 : pc / 2;
         for (int i = 0; i < n; i++) q[i] = dispatch_queue_create("dm.nvn.lib-prefetch", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, -10)); });
     return q[atomic_fetch_add(&rr, 1) % (unsigned)n];

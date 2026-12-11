@@ -853,6 +853,126 @@ ORDERED = set(exclusive_order_sites(IMG, CODE_RANGES))   # changed_runs leaves t
 for o in ORDERED:
     struct.pack_into('<I', IMG, o, struct.unpack_from('<I', IMG, o)[0] | 0x8000)   # ldxr → ldaxr, stxr → stlxr, ldxp → ldaxp, stxp → stlxp
 if ORDERED: stats['exclusive_ordered'] = len(ORDERED)
+def lse_atomic_sites(img, ranges, starts_set=()):
+    """Offsets and exact-state-preserving ARMv8.1+ LSE replacements for 3-word (SWPAL) and 4-word (LDADDAL/LDSETAL/LDCLRAL/LDEORAL) acquire-release exclusive loops.
+    Runs after ORDERED has upgraded ldxr*/stxr* to ldaxr*/stlxr*. Preserves every GPR, SP, NZCV, and [Rn] bit-for-bit on exit; skips any site naming x18/w18,
+    violating register hygiene, or having an FDE start or PC-relative branch/ADR target at an interior word (o+4, o+8, or o+12)."""
+    NOP = 0xD503201F
+    starts_s = starts_set if isinstance(starts_set, (set, frozenset)) else set(starts_set)
+    cands = []
+    for s, e in ranges:
+        last_end = s
+        for m in re.finditer(rb'[\x08\x48\x88\xC8]', img[s:e]):
+            o = s + m.start() - 3
+            if (o & 3) or o < last_end or o + 12 > e: continue
+            w0 = struct.unpack_from('<I', img, o)[0]
+            if (w0 & 0x3FFFFC00) != 0x085FFC00: continue   # ldaxr{,b,h} Rt, [Rn]
+            sz = (w0 >> 30) & 3
+            sf = 1 if sz == 3 else 0
+            rn = (w0 >> 5) & 31
+            rt = w0 & 31
+            if rn == 18 or rt == 18 or rt == 31 or rn == rt: continue
+            w1, w2 = struct.unpack_from('<2I', img, o + 4)
+            # Pattern 1: 3-word atomic swap: ldaxr* Rt,[Rn]; stlxr* Ws,Rm,[Rn]; cbnz Ws, #-8
+            if (w1 & 0x3FE0FC00) == 0x0800FC00 and (w1 >> 30) == sz and ((w1 >> 5) & 31) == rn:
+                ws = (w1 >> 16) & 31
+                rm = w1 & 31
+                if (w2 == (0x35FFFFC0 | ws)
+                        and ws != 18 and rm != 18 and ws != 31 and rm != 31
+                        and ws != rt and ws != rm and rm != rt
+                        and (rn == 31 or (ws != rn and rm != rn))
+                        and (o + 4) not in starts_s and (o + 8) not in starts_s):
+                    r0 = (sz << 30) | 0x38E08000 | (rm << 16) | (rn << 5) | rt   # swpal{,b,h} Rm, Rt, [Rn]
+                    r1 = 0x52800000 | ws                                         # movz Ws, #0
+                    cands.append((o, 'swpal', (r0, r1, NOP)))
+                    last_end = o + 12
+                continue
+            if o + 16 > e: continue
+            # 4-word patterns require [o+8] stlxr* Ws, Tmp, [Rn] and [o+12] cbnz Ws, #-12
+            if (w2 & 0x3FE0FC00) != 0x0800FC00 or (w2 >> 30) != sz or ((w2 >> 5) & 31) != rn: continue
+            ws = (w2 >> 16) & 31
+            tmp = w2 & 31
+            w3 = struct.unpack_from('<I', img, o + 12)[0]
+            if (w3 != (0x35FFFFA0 | ws)
+                    or ws == 18 or tmp == 18 or ws == 31 or tmp == 31
+                    or ws == rt or ws == tmp
+                    or (rn != 31 and (ws == rn or tmp == rn))
+                    or (o + 4) in starts_s or (o + 8) in starts_s or (o + 12) in starts_s):
+                continue
+            # Pattern 2: 4-word immediate ADD/SUB (sh==0, 1<=imm12<=4095, non-flag-setting) -> LDADDAL
+            if (w1 & 0xBFC00000) == ((sf << 31) | 0x11000000):
+                imm12 = (w1 >> 10) & 0xFFF
+                if imm12 >= 1 and ((w1 >> 5) & 31) == rt and (w1 & 31) == tmp:
+                    is_sub = bool(w1 & 0x40000000)
+                    r0 = ((sf << 31) | 0x12800000 | ((imm12 - 1) << 5) | ws) if is_sub else ((sf << 31) | 0x52800000 | (imm12 << 5) | ws)
+                    r1 = (sz << 30) | 0x38E00000 | (ws << 16) | (rn << 5) | rt   # ldaddal{,b,h} Ws/Xs, Rt, [Rn]
+                    r3 = 0x52800000 | ws                                         # movz Ws, #0
+                    cands.append((o, 'sub_imm' if is_sub else 'add_imm', (r0, r1, w1, r3)))
+                    last_end = o + 16
+                continue
+            # Pattern 3: 4-word shifted-register (shift==0, imm6==0, non-flag-setting) ADD/ORR/BIC/EOR -> LDADDAL/LDSETAL/LDCLRAL/LDEORAL
+            if (w1 & 31) != tmp: continue
+            top = w1 & 0xFFE0FC00
+            base = sf << 31
+            opc = -1; kind = ''; comm = True
+            if top == (base | 0x0B000000): opc, kind = 0x0000, 'add_reg'
+            elif top == (base | 0x2A000000): opc, kind = 0x3000, 'orr_reg'
+            elif top == (base | 0x0A200000): opc, kind, comm = 0x1000, 'bic_reg', False
+            elif top == (base | 0x4A000000): opc, kind = 0x2000, 'eor_reg'
+            else: continue
+            rn_alu = (w1 >> 5) & 31
+            rm_alu = (w1 >> 16) & 31
+            if rn_alu == rt: rm = rm_alu
+            elif comm and rm_alu == rt: rm = rn_alu
+            else: continue
+            if rm == 18 or rm == 31 or rm == rt or ws == rm or (rn != 31 and rm == rn): continue
+            r0 = (sz << 30) | 0x38E00000 | opc | (rm << 16) | (rn << 5) | rt     # ld<op>al{,b,h} Rm, Rt, [Rn]
+            r2 = 0x52800000 | ws                                                 # movz Ws, #0
+            cands.append((o, kind, (r0, w1, r2, NOP)))
+            last_end = o + 16
+    if not cands: return []
+    # Single linear pass over ranges for all PC-relative branches (B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ) and ADR
+    interior = {o + off for o, _, words in cands for off in range(4, 4 * len(words), 4)}
+    blocked = set()
+    mv = memoryview(img)
+    for s, e in ranges:
+        s4 = (s + 3) & ~3
+        end4 = e & ~3
+        if end4 <= s4: continue
+        o = s4
+        for (w,) in struct.iter_unpack('<I', mv[s4:end4]):
+            t = w >> 24
+            if (t & 0x7C) == 0x14:                                               # B / BL
+                d = w & 0x03FFFFFF
+                if d & 0x02000000: d -= 0x04000000
+                tgt = o + (d << 2)
+                if tgt in interior: blocked.add(tgt)
+            elif t == 0x54 or (t & 0x7E) == 0x34:                                # B.cond / CBZ / CBNZ
+                d = (w >> 5) & 0x7FFFF
+                if d & 0x40000: d -= 0x80000
+                tgt = o + (d << 2)
+                if tgt in interior: blocked.add(tgt)
+            elif (t & 0x7E) == 0x36:                                             # TBZ / TBNZ
+                d = (w >> 5) & 0x3FFF
+                if d & 0x2000: d -= 0x4000
+                tgt = o + (d << 2)
+                if tgt in interior: blocked.add(tgt)
+            elif (t & 0x9F) == 0x10:                                             # ADR
+                d = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+                if d & 0x100000: d -= 0x200000
+                tgt = o + d
+                if tgt in interior: blocked.add(tgt)
+            o += 4
+    if not blocked: return cands
+    return [c for c in cands if all((c[0] + off) not in blocked for off in range(4, 4 * len(c[2]), 4))]
+def apply_lse_atomics(img, sites):
+    """Apply the in-place LSE replacements returned by lse_atomic_sites."""
+    for o, _kind, words in sites:
+        struct.pack_into(f'<{len(words)}I', img, o, *words)
+lse_sites = lse_atomic_sites(IMG, CODE_RANGES, set(starts))
+if lse_sites:
+    apply_lse_atomics(IMG, lse_sites)
+    stats['lse_atomics'] = len(lse_sites)
 def trinity_completer_sites(img, ranges):
     """Offsets of the completer of Trinity's per-frame rendezvous (Game Freak; Pokémon Scarlet 1.0.0 main+0x28f872c, 4.0.0 main+0x2d0010c):
       stp x29,x30,[sp,#-0x20]!; stp x20,x19,[sp,#0x10]; mov x29,sp; ldr x8,[x0,#imm]; mov w9,#1; strb w9,[x8,#A]; ldrb w9,[x8,#A+1]; cbz w9,..;
