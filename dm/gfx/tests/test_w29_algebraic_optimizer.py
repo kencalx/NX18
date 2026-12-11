@@ -385,10 +385,11 @@ class AlgebraicOptimizerTranslatorTests(unittest.TestCase):
             return count_spv_fn_opcodes(spv_bytes), r.stdout
 
     def test_negated_predicate_sel_removes_logical_not(self):
-        # ISETP.LT P0, R1, R2; SEL R3, R1, R2, !P0 -> Rule 2 swaps arms and eliminates OpLogicalNot!
+        # ISETP.LT P0, R1, R2; SEL R3, R3, 7, !P0 -> Rule 2 swaps arms and eliminates OpLogicalNot!
+        # (Unrelated arms R3/7 keep 1 surviving OpSelect without triggering W32 SMin/SMax folding.)
         ops, msl = self.translate(
             isetp_r(1, 2, LT, p_dst=0),
-            sel_r(3, 1, 2, p_src=0, p_inv=True),
+            sel_i(3, 3, 7, p_src=0, p_inv=True),
         )
         self.assertEqual(ops.get(OP_LOGICAL_NOT, 0), 0, msl)
         self.assertEqual(ops.get(OP_SELECT, 0), 1, msl)
@@ -402,14 +403,14 @@ class AlgebraicOptimizerTranslatorTests(unittest.TestCase):
         self.assertEqual(ops.get(OP_SELECT, 0), 0, msl)
 
     def test_native_bool_select_minus1_0_removes_select_and_inequal(self):
-        # ISETP.LT P0, R1, R2; SEL R4, -1, 0, P0 (via SEL R4, RZ, -1, !P0); ISETP.NE P1, R4, RZ; SEL R3, R1, R2, P1
+        # ISETP.LT P0, R1, R2; SEL R4, -1, 0, P0 (via SEL R4, RZ, -1, !P0); ISETP.NE P1, R4, RZ; SEL R3, R3, 7, P1
         # Rule 2 flips SEL(not P0, 0, -1) -> SEL(P0, -1, 0); Rule 4 folds SEL(P0, -1, 0) -> P0;
-        # Rule 5 folds P0 != 0 -> P0 -> only 1 OpSelect remains (the final R1/R2 select), 0 OpLogicalNot, 0 OpINotEqual!
+        # Rule 5 folds P0 != 0 -> P0 -> only 1 OpSelect remains (the final R3/7 select), 0 OpLogicalNot, 0 OpINotEqual!
         ops, msl = self.translate(
             isetp_r(1, 2, LT, p_dst=0),
             sel_i(4, RZ, -1, p_src=0, p_inv=True),
             isetp_r(4, RZ, NE, p_dst=1),
-            sel_r(3, 1, 2, p_src=1),
+            sel_i(3, 3, 7, p_src=1),
         )
         self.assertEqual(ops.get(OP_LOGICAL_NOT, 0), 0, msl)
         self.assertEqual(ops.get(OP_I_NOT_EQUAL, 0), 0, msl)

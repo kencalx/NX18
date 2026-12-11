@@ -793,6 +793,12 @@ $(B)/t_w31_switch_hw_diet: t_w31_switch_hw_diet.c ../hle_oe.c ../hle_net.c ../hl
 w31-switch-hw-diet: $(B)/t_w31_switch_hw_diet
 	$(B)/t_w31_switch_hw_diet $(QUIET)
 run: w31-switch-hw-diet
+$(B)/t_w32_hid_vi_diet: t_w32_hid_vi_diet.c ../hle_hid.c ../../gfx/hle_vi.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_map.h ../dm_input.h ../hle_bigstack.c ../hle.h ../front.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w32_hid_vi_diet.c ../hle_haptics.c ../hle_bigstack.c
+.PHONY: w32-hid-vi-diet
+w32-hid-vi-diet: $(B)/t_w32_hid_vi_diet
+	$(B)/t_w32_hid_vi_diet $(QUIET)
+run: w32-hid-vi-diet
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

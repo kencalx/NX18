@@ -228,7 +228,7 @@ static int fg_resample_motion_init(void) {
     NSError *e = nil;
     id<MTLLibrary> lib = host_msl_lib(g_dev, "framegen", &e);
     id<MTL4Compiler> comp = mtl_comp4();
-    id<MTLComputePipelineState> pso = (lib && comp) ? host_msl_cps(comp, lib, @"fg_resample_motion", nil, &e) : nil;
+    id<MTLComputePipelineState> pso = (lib && comp) ? host_msl_cps_simd(comp, lib, @"fg_resample_motion", nil, &e) : nil;
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
     ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; ad.initializeBindings = YES;
     id<MTL4ArgumentTable> at = pso ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
@@ -684,7 +684,7 @@ static int fg_me_init(void) {
         @"fg_me_pyramid", @"fg_me_coarse",
         @"fg_me_refine_l1", @"fg_me_upsample_mot", @"fg_me_cut_guard"
     };
-    static const int use_simd[5] = { 1, 1, 0, 0, 0 };
+    static const int use_simd[5] = { 1, 1, 1, 1, 1 };
     id<MTLComputePipelineState> psos[5] = {nil};
     for (int i = 0; i < 5; i++) {
         psos[i] = use_simd[i] ? host_msl_cps_simd(comp, lib, names[i], nil, &e)
@@ -1194,13 +1194,14 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [ce setComputePipelineState:g_fg_me_pso_coarse];
             [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[2] + 7) / 8, ((NSUInteger)me_h[2] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Refine on L1 with inline scene-cut & stationary-frame verdict and parabolic sub-texel fit
+            // Refine on L1 with inline scene-cut & stationary-frame verdict, 18x18 TG tile cache, and parabolic sub-texel fit (fixed 16x16 threadgroup)
             [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:0];
             [at setTexture:g_fg_me_l1[me_prev_slot].gpuResourceID atIndex:1];
             [at setTexture:g_fg_me_m2[me_cur_slot].gpuResourceID atIndex:2];
             [at setTexture:g_fg_me_m1.gpuResourceID atIndex:3];
             [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:0];
-            fg_me_dispatch_2d(ce, g_fg_me_pso_refine, (NSUInteger)me_w[1], (NSUInteger)me_h[1]);
+            [ce setComputePipelineState:g_fg_me_pso_refine];
+            [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             // Depth-guided bilateral upsample into c.iw x c.ih RG16F motion texture
             [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:0];

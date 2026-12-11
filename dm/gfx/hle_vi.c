@@ -43,7 +43,7 @@ HLE_FORCE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", "native window handle, p
 // draws 1280x720 into its 1920x1080 window textures in handheld mode and crops the layer to that. It only picks texels: the present stretches them to the layer's shape, as the
 // Switch's compositor does (nvn_mtl.m present_shape). Logged only when it changes
 static _Atomic uint64_t g_crop;   // x | y << 16 | w << 32 | h << 48, 0 = none
-void dm_vi_layer_crop(int c[4]) { uint64_t v = g_crop; c[0] = (int)(v & 0xffff); c[1] = (int)(v >> 16 & 0xffff); c[2] = (int)(v >> 32 & 0xffff); c[3] = (int)(v >> 48); }
+void dm_vi_layer_crop(int c[4]) { uint64_t v = atomic_load_explicit(&g_crop, memory_order_relaxed); c[0] = (int)(v & 0xffff); c[1] = (int)(v >> 16 & 0xffff); c[2] = (int)(v >> 32 & 0xffff); c[3] = (int)(v >> 48); }
 HLE_FORCE("_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii", "layer crop; the host records it and the present crops by it", Result, h_vi_SetCrop, void *layer, int x, int y, int w, int h) {
     (void)layer;
     uint64_t v = x < 0 || y < 0 || w <= 0 || h <= 0 || x > 0xffff || y > 0xffff || w > 0xffff || h > 0xffff ? 0 : (uint64_t)x | (uint64_t)y << 16 | (uint64_t)w << 32 | (uint64_t)h << 48;
@@ -81,7 +81,17 @@ HLE_FORCE("_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE", "the layer's latest
 // DM_VI_FRAME_TICKET=0 takes the ticket at the game's call again, the history as before this fix, for an A/B of the games above on a device (logged once at the first present)
 #define VFH 8
 typedef struct { uint64_t frame, ticket, queued_ns, seen_ns; } vfh_ent;
-static vfh_ent g_vfh[VFH]; static pthread_mutex_t g_vfh_mu = PTHREAD_MUTEX_INITIALIZER;
+static vfh_ent g_vfh[VFH];
+#ifdef __APPLE__
+#include <os/lock.h>
+static os_unfair_lock g_vfh_lk = OS_UNFAIR_LOCK_INIT;
+static inline void vfh_lock(void) { os_unfair_lock_lock(&g_vfh_lk); }
+static inline void vfh_unlock(void) { os_unfair_lock_unlock(&g_vfh_lk); }
+#else
+static pthread_mutex_t g_vfh_lk = PTHREAD_MUTEX_INITIALIZER;
+static inline void vfh_lock(void) { pthread_mutex_lock(&g_vfh_lk); }
+static inline void vfh_unlock(void) { pthread_mutex_unlock(&g_vfh_lk); }
+#endif
 void mtl_present_progress(uint64_t *queued, uint64_t *done);   // nvn_mtl.m
 double mtl_presented_time(uint64_t n);                         // nvn_mtl.m: CACurrentMediaTime seconds (the now_ns clock), 0 not yet, -1 dropped by the system
 const volatile uint64_t *mtl_pq_done_word(void);                 // nvn_mtl.m: the present queue's handed-on count (g_pq_done)
@@ -89,32 +99,31 @@ void dm_vihist_note(const volatile uint64_t *done, uint64_t ticket);   // hle_th
 #define VFH_UNSENT UINT64_MAX   // an entry's ticket until its present is in the present queue: above every handed-on count, so it reads as queued
 static _Atomic int g_vfh_worker = -1;   // 1: the queue worker gives each frame its ticket (the default); 0: DM_VI_FRAME_TICKET=0, the ticket is read at the game's call; -1 not read yet
 static int vfh_worker_ticket(void) {
-    int v = atomic_load(&g_vfh_worker);
-    if (v < 0) {
-        const char *e = getenv("DM_VI_FRAME_TICKET"); v = !(e && !strcmp(e, "0"));
-        if (atomic_exchange(&g_vfh_worker, v) < 0 && !v) LOG("vi::ListFrameHistory: DM_VI_FRAME_TICKET=0: a frame takes the present queue's count at the game's present call, as before the fix (shown about a frame early)");
-    }
+    int v = atomic_load_explicit(&g_vfh_worker, memory_order_acquire);
+    if (__builtin_expect(v >= 0, 1)) return v;
+    const char *e = getenv("DM_VI_FRAME_TICKET"); v = !(e && !strcmp(e, "0"));
+    if (atomic_exchange_explicit(&g_vfh_worker, v, memory_order_acq_rel) < 0 && !v) LOG("vi::ListFrameHistory: DM_VI_FRAME_TICKET=0: a frame takes the present queue's count at the game's present call, as before the fix (shown about a frame early)");
     return v;
 }
 void dm_vi_frame_queued(uint64_t frame) {   // hle_nvn.c, at each present the game queues: frame = GetLatestFrameNumber's count with it
     uint64_t tk = VFH_UNSENT;
     if (!vfh_worker_ticket()) { uint64_t q, d; mtl_present_progress(&q, &d); tk = q; }   // DM_VI_FRAME_TICKET=0: the count at the call
-    pthread_mutex_lock(&g_vfh_mu);
+    vfh_lock();
     vfh_ent *e = &g_vfh[frame % VFH];
     if (tk == VFH_UNSENT && e->frame == frame) tk = e->ticket;   // the worker has put this frame's present in the queue already: keep its ticket
     *e = (vfh_ent){frame, tk, guest_ns(), 0};
-    pthread_mutex_unlock(&g_vfh_mu);
+    vfh_unlock();
 }
 void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket) {   // nvn_queue.inc, once the worker has put that frame's present in the present queue: its ticket there (g_pq_in)
     if (!vfh_worker_ticket()) return;
-    pthread_mutex_lock(&g_vfh_mu);
+    vfh_lock();
     vfh_ent *e = &g_vfh[frame % VFH];
     // Before the game's call recorded the frame (the worker can be that quick): the entry is made here, with a queue time of now so that it never reads as 0; the call keeps the
     // ticket and sets its own queue time. A slot that holds a newer frame already (the worker 8 or more frames behind the game) is left alone: this frame has dropped out of the
     // last 8, which the history lists, and writing it there would drop the newer frame from the history until the worker reached that one
-    if (e->frame > frame) { pthread_mutex_unlock(&g_vfh_mu); return; }
+    if (e->frame > frame) { vfh_unlock(); return; }
     if (e->frame != frame) *e = (vfh_ent){frame, ticket, guest_ns(), 0}; else e->ticket = ticket;
-    pthread_mutex_unlock(&g_vfh_mu);
+    vfh_unlock();
 }
 static uint64_t vfh_ticks(uint64_t ns) { return dm_sdk_ounce() ? ns / 32 : ns * 12 / 625; }   // as guest_ticks (hle_os.c)
 HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the layer's frame history: the last 8 presents, newest first, shown once the present queue handed them on", int, h_vi_FrameHist, void *out, int n, const void *layer) {
@@ -122,23 +131,40 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
     if (!out || n <= 0) return VFH;
     uint64_t q, d; mtl_present_progress(&q, &d); (void)q;
     uint64_t gnow = guest_ns(), hnow = now_ns(), latest = dm_nvn_frame_count();
-    int k = 0; uint64_t queued_tk = 0;   // the newest entry's ticket when it is listed queued with one (DM_VI_HISTORY_WAKE)
-    pthread_mutex_lock(&g_vfh_mu);
-    for (uint64_t f = latest; f > 0 && latest - f < VFH && k < n; f--) {
-        vfh_ent *e = &g_vfh[f % VFH]; if (e->frame != f) continue;
-        uint64_t *o = (uint64_t *)out + 5 * k++, shown = 0;
-        double pt = e->ticket <= d ? mtl_presented_time(e->ticket) : 0;
-        if (pt > 0) { uint64_t ago = hnow > (uint64_t)(pt * 1e9) ? hnow - (uint64_t)(pt * 1e9) : 0; shown = gnow > ago ? gnow - ago : 1; }
-        else if (e->ticket <= d) { if (!e->seen_ns) e->seen_ns = gnow; shown = e->seen_ns; }
-        o[0] = shown ? 2 : 1; o[1] = f; o[2] = vfh_ticks(e->queued_ns); o[3] = o[4] = shown ? vfh_ticks(shown) : 0;
-        if (k == 1 && !shown && e->ticket != VFH_UNSENT) queued_tk = e->ticket;
+    vfh_ent snap[VFH]; int m = 0;
+    if (latest) {
+        vfh_lock();
+        for (uint64_t f = latest; f > 0 && latest - f < VFH && m < n; f--) {
+            vfh_ent *e = &g_vfh[f % VFH]; if (e->frame != f) continue;
+            snap[m++] = *e;
+        }
+        vfh_unlock();
     }
-    pthread_mutex_unlock(&g_vfh_mu);
+    uint64_t queued_tk = 0;   // the newest entry's ticket when it is listed queued with one (DM_VI_HISTORY_WAKE)
+    for (int i = 0; i < m; i++) {
+        uint64_t *o = (uint64_t *)out + 5 * i, shown = 0;
+        double pt = snap[i].ticket <= d ? mtl_presented_time(snap[i].ticket) : 0;
+        if (pt > 0) { uint64_t ago = hnow > (uint64_t)(pt * 1e9) ? hnow - (uint64_t)(pt * 1e9) : 0; shown = gnow > ago ? gnow - ago : 1; }
+        else if (snap[i].ticket <= d) {
+            if (snap[i].seen_ns) shown = snap[i].seen_ns;
+            else {
+                vfh_lock();
+                vfh_ent *e = &g_vfh[snap[i].frame % VFH];
+                if (e->frame == snap[i].frame) { if (!e->seen_ns) e->seen_ns = gnow; shown = e->seen_ns; }
+                else shown = gnow;
+                vfh_unlock();
+            }
+        }
+        o[0] = shown ? 2 : 1; o[1] = snap[i].frame; o[2] = vfh_ticks(snap[i].queued_ns); o[3] = o[4] = shown ? vfh_ticks(shown) : 0;
+        if (i == 0 && !shown && snap[i].ticket != VFH_UNSENT) queued_tk = snap[i].ticket;
+    }
     // The newest frame queued: a SleepThread right after this read ends once the present queue hands it on (hle_thread.c dm_vihist_note, DM_VI_HISTORY_WAKE; Luigi's Mansion 3's render
     // thread sleeps a vsync for it before its present, main+0xb7a534). A frame whose present the worker has not put in the queue yet has no ticket to wait for: its sleep is as before
     if (queued_tk) dm_vihist_note(mtl_pq_done_word(), queued_tk);
-    static int once; if (k && !once++) LOG("vi::ListFrameHistory: %d of the last %d presents returned (up to frame %llu, the present queue at %llu)", k, VFH, (unsigned long long)latest, (unsigned long long)d);
-    return k;
+    static _Atomic int once;
+    if (m && __builtin_expect(!atomic_load_explicit(&once, memory_order_relaxed), 0) && !atomic_exchange_explicit(&once, 1, memory_order_relaxed))
+        LOG("vi::ListFrameHistory: %d of the last %d presents returned (up to frame %llu, the present queue at %llu)", m, VFH, (unsigned long long)latest, (unsigned long long)d);
+    return m;
 }
 // Rhythm Heaven Groove (SDK 21) asks for the built-in panel's identity at start (main+0xa9a4); the SDK's version calls through the vi service object the host never made (SIGSEGV at +0x20).
 //   The game reads a u32 kind and, when it is 2 or more, 0x14 more bytes that it hands on; any other answer makes it hand on zeros. The host has no panel: an all-zero identifier, kind 0
@@ -184,10 +210,13 @@ static uint32_t buf_max_cap(uint32_t r) {
     int v = atomic_load_explicit(&env, memory_order_relaxed), docked = dm_opmode() == 1;
     int cap = v != -2 ? v : docked ? DM_GAME_VI_BUFMAX_DOCKED : DM_GAME_VI_BUFMAX_HANDHELD;
     int key = cap * 2 + docked;   // a line when the cap or the mode changes
-    int was = atomic_exchange(&logged, key);   // -9 at first; a key of 0 or more had a cap
-    if (was != key && (cap >= 0 || v == -1 || was >= 0))
-        LOG("vi: display buffer tier %s (%s, %s)", cap >= 0 ? (const char *[]){"at most 1280x720", "at most 1920x1080", "at most 2560x1440", "at most 3840x2160"}[cap] : "not capped",
-            docked ? "docked" : "handheld", v != -2 ? "DM_VI_BUFMAX" : "the profile's vi_bufmax");
+    int was = atomic_load_explicit(&logged, memory_order_relaxed);   // -9 at first; a key of 0 or more had a cap
+    if (__builtin_expect(was != key, 0)) {
+        was = atomic_exchange_explicit(&logged, key, memory_order_relaxed);
+        if (was != key && (cap >= 0 || v == -1 || was >= 0))
+            LOG("vi: display buffer tier %s (%s, %s)", cap >= 0 ? (const char *[]){"at most 1280x720", "at most 1920x1080", "at most 2560x1440", "at most 3840x2160"}[cap] : "not capped",
+                docked ? "docked" : "handheld", v != -2 ? "DM_VI_BUFMAX" : "the profile's vi_bufmax");
+    }
     return cap >= 0 && (uint32_t)cap < r ? (uint32_t)cap : r;
 }
 // The Great Ace Attorney Chronicles (SDK 10) lists up to 10 displays before opening the default one (main+0x808f08) and does not read the list. DisplayInfo is 0x60 bytes:
@@ -227,7 +256,9 @@ HLE_FORCE("_ZN2nn2vi36SetDisplay120HzRefreshRateCapabilityEPNS0_7DisplayEb", "di
 HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE", "largest display buffer: the Switch 2's screen handheld, the host display's docked",
           Result, h_vi_BufMaxRes, uint32_t *out, const void *disp) {
     (void)disp; int w, h; uint32_t r = buf_max_res(&w, &h);
-    static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
+    static atomic_int once;
+    if (__builtin_expect(!atomic_load_explicit(&once, memory_order_relaxed), 0) && !atomic_exchange_explicit(&once, 1, memory_order_relaxed))
+        LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
     if (out) *out = r; return RES_OK;
 }
 // The display's current refresh rate (vi2 through the SDK, which the host does not serve: every call was a failing round trip, the output left as the game set it). RefreshRate's
@@ -237,14 +268,15 @@ HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolution
 // failure path clears) false. DM_VI_REFRESH_RATE=0 answers a failure as the unserved call did, for an A/B
 static atomic_int g_vi_rate = -1;   // 1 answered, 0 failed (DM_VI_REFRESH_RATE=0); -1 until the first call reads the switch (t_vi_history sets it back)
 static int vi_rate_on(void) {
-    int r = atomic_load(&g_vi_rate);
-    if (r < 0) { const char *e = getenv("DM_VI_REFRESH_RATE"); r = !(e && !strcmp(e, "0")); atomic_store(&g_vi_rate, r); }
+    int r = atomic_load_explicit(&g_vi_rate, memory_order_relaxed);
+    if (__builtin_expect(r >= 0, 1)) return r;
+    const char *e = getenv("DM_VI_REFRESH_RATE"); r = !(e && !strcmp(e, "0")); atomic_store_explicit(&g_vi_rate, r, memory_order_relaxed);
     return r;
 }
 static Result vi_rate(uint32_t *hz, uint8_t *flag, const char *who) {
     int on = vi_rate_on();
     static atomic_int once;
-    if (!atomic_exchange(&once, 1)) { if (on) LOG("vi::%s: 60 Hz (DM_VI_REFRESH_RATE=0: the call fails as unserved)", who); else LOG("vi::%s: DM_VI_REFRESH_RATE=0, the call fails as unserved and the game's own value stays", who); }
+    if (__builtin_expect(!atomic_load_explicit(&once, memory_order_relaxed), 0) && !atomic_exchange_explicit(&once, 1, memory_order_relaxed)) { if (on) LOG("vi::%s: 60 Hz (DM_VI_REFRESH_RATE=0: the call fails as unserved)", who); else LOG("vi::%s: DM_VI_REFRESH_RATE=0, the call fails as unserved and the game's own value stays", who); }
     if (!on) return 0x272;
     if (hz) *hz = 60;
     if (flag) *flag = 0;

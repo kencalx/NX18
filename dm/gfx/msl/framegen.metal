@@ -5,8 +5,8 @@
 //   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2, half writes) with threadgroup memory reduction
 //   fg_me_coarse        -- fixed 8x8 coarse L2 block match (register-cached half3 3x3 patch + ping-ponged temporal predictor + exact L1 branch-and-bound + simd_sum stats incl. nz_cnt)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
-//   fg_me_refine_l1     -- L1 candidate + local refinement with inline scene-cut & stationary-frame bypass, half3 patch cache, branch-and-bound pruning, and parabolic sub-texel fit
-//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with stationary-frame bypass, static-HUD ghosting guard, half3 patch cache, and branch-and-bound pruning
+//   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 dedup, cardinal SAD reuse, and parabolic sub-texel fit
+//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with stationary-frame bypass, static-HUD ghosting guard, and integer d0 SAD reuse
 //   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting
 #include <metal_stdlib>
 using namespace metal;
@@ -274,27 +274,53 @@ kernel void fg_me_refine_l1(
     texture2d<half, access::read> m2 [[texture(2)]],
     texture2d<half, access::write> m1 [[texture(3)]],
     device FgMeStatRo *stat [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint li [[thread_index_in_threadgroup]]) {
   uint w1 = cur_l1.get_width(), h1 = cur_l1.get_height();
-  if (gid.x >= w1 || gid.y >= h1) return;
   bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
   if (gid.x == 0u && gid.y == 0u) stat->cut = is_cut ? 1u : 0u;
-  if (is_cut || fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) { m1.write(half4(0.0h), gid); return; }
+  if (is_cut || fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) {
+    if (gid.x < w1 && gid.y < h1) m1.write(half4(0.0h), gid);
+    return;
+  }
+  threadgroup half tg_cur[18][18];
   int iw1 = int(w1), ih1 = int(h1);
+  int bx = int(tg.x * 16u) - 1, by = int(tg.y * 16u) - 1;
+  for (uint idx = li; idx < 324u; idx += 256u) {
+    uint ty = idx / 18u;
+    uint tx = idx - ty * 18u;
+    uint sx = uint(clamp(bx + int(tx), 0, iw1 - 1));
+    uint sy = uint(clamp(by + int(ty), 0, ih1 - 1));
+    tg_cur[ty][tx] = cur_l1.read(uint2(sx, sy)).x;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (gid.x >= w1 || gid.y >= h1) return;
   int w2 = int(m2.get_width()), h2 = int(m2.get_height());
   float2 s21 = float2(float(iw1) / float(w2), float(ih1) / float(h2));
   int2 p2 = int2(min(int(gid.x >> 1u), w2 - 1), min(int(gid.y >> 1u), h2 - 1));
   int2 c = int2(gid);
-  half3 r0, r1, r2;
-  fg_load3x3(cur_l1, c, iw1, ih1, r0, r1, r2);
+  half3 r0 = half3(tg_cur[tid.y][tid.x],      tg_cur[tid.y][tid.x + 1u],      tg_cur[tid.y][tid.x + 2u]);
+  half3 r1 = half3(tg_cur[tid.y + 1u][tid.x], tg_cur[tid.y + 1u][tid.x + 1u], tg_cur[tid.y + 1u][tid.x + 2u]);
+  half3 r2 = half3(tg_cur[tid.y + 2u][tid.x], tg_cur[tid.y + 2u][tid.x + 1u], tg_cur[tid.y + 2u][tid.x + 2u]);
   int2 best_d = int2(0, 0);
-  float best_raw = fg_sad3x3_cached(r0, r1, r2, prev_l1, c, iw1, ih1);
+  float raw_zero = fg_sad3x3_cached(r0, r1, r2, prev_l1, c, iw1, ih1);
+  float best_raw = raw_zero;
   float best_cost = best_raw;
   const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+  int2 seen_d[5];
+  int n_seen = 0;
   for (int k = 0; k < 5; k++) {
     int2 q = clamp(p2 + nbs[k], int2(0), int2(w2 - 1, h2 - 1));
     int2 d = int2(round(float2(m2.read(uint2(q)).xy) * s21));
     if (d.x == 0 && d.y == 0) continue;
+    bool dup = false;
+    for (int m = 0; m < n_seen; m++) {
+      if (seen_d[m].x == d.x && seen_d[m].y == d.y) { dup = true; break; }
+    }
+    if (dup) continue;
+    seen_d[n_seen++] = d;
     float pen = 0.0015f * float(abs(d.x) + abs(d.y));
     if (pen >= best_cost) continue;
     float raw = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + d, iw1, ih1);
@@ -302,6 +328,7 @@ kernel void fg_me_refine_l1(
     if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }
   }
   int2 base_d = best_d;
+  float card_raw[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
   if (!(base_d.x == 0 && base_d.y == 0 && best_cost < 0.0015f)) {
     for (int oy = -2; oy <= 2; oy++) {
       for (int ox = -2; ox <= 2; ox++) {
@@ -309,7 +336,11 @@ kernel void fg_me_refine_l1(
         int2 d = base_d + int2(ox, oy);
         float pen = 0.0015f * float(abs(d.x) + abs(d.y));
         if (pen >= best_cost) continue;
-        float raw = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + d, iw1, ih1);
+        float raw = (d.x == 0 && d.y == 0) ? raw_zero : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + d, iw1, ih1);
+        if (oy == 0 && ox == -1) card_raw[0] = raw;
+        else if (oy == 0 && ox == 1) card_raw[1] = raw;
+        else if (ox == 0 && oy == -1) card_raw[2] = raw;
+        else if (ox == 0 && oy == 1) card_raw[3] = raw;
         float cost = raw + pen;
         if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }
       }
@@ -318,12 +349,25 @@ kernel void fg_me_refine_l1(
   float c0 = best_raw;
   float dx_sub = 0.0f, dy_sub = 0.0f;
   if (!(best_d.x == 0 && best_d.y == 0 && c0 < 0.002f)) {
-    float cxm = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + best_d + int2(-1, 0), iw1, ih1);
-    float cxp = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + best_d + int2(1, 0), iw1, ih1);
+    bool at_base = (best_d.x == base_d.x && best_d.y == base_d.y);
+    int2 dm_x = best_d + int2(-1, 0);
+    int2 dp_x = best_d + int2(1, 0);
+    int2 dm_y = best_d + int2(0, -1);
+    int2 dp_y = best_d + int2(0, 1);
+    float cxm = (at_base && card_raw[0] >= 0.0f) ? card_raw[0]
+              : (dm_x.x == 0 && dm_x.y == 0)     ? raw_zero
+              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dm_x, iw1, ih1);
+    float cxp = (at_base && card_raw[1] >= 0.0f) ? card_raw[1]
+              : (dp_x.x == 0 && dp_x.y == 0)     ? raw_zero
+              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dp_x, iw1, ih1);
     float denx = cxm - 2.0f * c0 + cxp;
     if (denx > 1e-4f) dx_sub = clamp(0.5f * (cxm - cxp) / denx, -0.5f, 0.5f);
-    float cym = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + best_d + int2(0, -1), iw1, ih1);
-    float cyp = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + best_d + int2(0, 1), iw1, ih1);
+    float cym = (at_base && card_raw[2] >= 0.0f) ? card_raw[2]
+              : (dm_y.x == 0 && dm_y.y == 0)     ? raw_zero
+              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dm_y, iw1, ih1);
+    float cyp = (at_base && card_raw[3] >= 0.0f) ? card_raw[3]
+              : (dp_y.x == 0 && dp_y.y == 0)     ? raw_zero
+              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dp_y, iw1, ih1);
     float deny = cym - 2.0f * c0 + cyp;
     if (deny > 1e-4f) dy_sub = clamp(0.5f * (cym - cyp) / deny, -0.5f, 0.5f);
   }
@@ -365,6 +409,7 @@ kernel void fg_me_upsample_mot(
   half3 d0_sum = a0 + a1 + a2;
   float2 best_v = float2(0.0f);
   float best_cost = float(d0_sum.x + d0_sum.y + d0_sum.z) * (1.0f / 9.0f);
+  float raw_zero = best_cost;
   float dc0 = float(a1.y);
   half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
   half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
@@ -374,6 +419,9 @@ kernel void fg_me_upsample_mot(
                   + uint(a1.x <= thr) + uint(a1.y <= thr) + uint(a1.z <= thr)
                   + uint(a2.x <= thr) + uint(a2.y <= thr) + uint(a2.z <= thr);
   const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+  int2 seen_d0[5];
+  float seen_raw[5];
+  int n_d0 = 0;
   for (int k = 0; k < 5; k++) {
     int2 q1 = clamp(c1 + nbs[k], int2(0), int2(w1 - 1, h1 - 1));
     float2 cand = float2(m1.read(uint2(q1)).xy);
@@ -389,7 +437,22 @@ kernel void fg_me_upsample_mot(
     float pen = z_pen + m_pen;
     if (pen >= best_cost) continue;
     int2 d0 = int2(round(cand * s10));
-    float cost = fg_sad3x3_cached(r0, r1, r2, prev_l0, c0 + d0, w0, h0) + pen;
+    float raw;
+    if (d0.x == 0 && d0.y == 0) {
+      raw = raw_zero;
+    } else {
+      bool hit = false;
+      for (int m = 0; m < n_d0; m++) {
+        if (seen_d0[m].x == d0.x && seen_d0[m].y == d0.y) { raw = seen_raw[m]; hit = true; break; }
+      }
+      if (!hit) {
+        raw = fg_sad3x3_cached(r0, r1, r2, prev_l0, c0 + d0, w0, h0);
+        seen_d0[n_d0] = d0;
+        seen_raw[n_d0] = raw;
+        n_d0++;
+      }
+    }
+    float cost = raw + pen;
     if (cost < best_cost) { best_cost = cost; best_v = cand; }
   }
   if ((best_v.x != 0.0f || best_v.y != 0.0f) && dc0 <= 0.006f && contrast >= 0.18f && static_cnt >= 4u) {
