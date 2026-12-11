@@ -695,6 +695,14 @@ static int fg_me_init(void) {
             return 0;
         }
     }
+    if (psos[0].maxTotalThreadsPerThreadgroup < 256 || psos[1].maxTotalThreadsPerThreadgroup < 64 || psos[2].maxTotalThreadsPerThreadgroup < 256) {
+        g_fg_me_init_state = 2;
+        MLOG("[RED] frame generation: host GPU motion estimator threadgroup capacity too small (pyr=%lu coarse=%lu refine=%lu)",
+             (unsigned long)psos[0].maxTotalThreadsPerThreadgroup,
+             (unsigned long)psos[1].maxTotalThreadsPerThreadgroup,
+             (unsigned long)psos[2].maxTotalThreadsPerThreadgroup);
+        return 0;
+    }
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
     ad.maxTextureBindCount = 5; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 2; ad.initializeBindings = YES;
     id<MTL4ArgumentTable> at = [g_dev newArgumentTableWithDescriptor:ad error:&e];
@@ -1184,7 +1192,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         [ce dispatchThreadgroups:MTLSizeMake((pw + 15) / 16, (ph + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         if (me_have_prev) {
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Coarse block match on L2 + temporal predictor + scene-cut/still stats reduction (fixed 8x8 threadgroup)
+            // Coarse block match on L2 with 10x10 TG tile cache + temporal predictor + scene-cut/still stats reduction (fixed 8x8 threadgroup)
             [at setTexture:g_fg_me_l2[me_cur_slot].gpuResourceID atIndex:0];
             [at setTexture:g_fg_me_l2[me_prev_slot].gpuResourceID atIndex:1];
             [at setTexture:g_fg_me_m2[me_cur_slot].gpuResourceID atIndex:2];

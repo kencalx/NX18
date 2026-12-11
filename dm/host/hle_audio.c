@@ -5,6 +5,9 @@
 #include "hle.h"
 #include "audio_io.h"   // DM_AUDIO_IO_MS
 #include <math.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <AudioToolbox/AudioToolbox.h>
 #include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
@@ -130,6 +133,76 @@ static void *event_notify(void *p) {
     return NULL;
 }
 
+// Scale PCM16 samples in-place by SetAudioOutVolume gain bits (vb), saturating to int16.
+static void dm_audio_scale_vol_s16(int16_t *s16, uint64_t ns, uint32_t vb) {
+    if (vb == 0x3f800000u || !ns) return;
+    float v; memcpy(&v, &vb, 4);
+    if (!isfinite(v) || v <= 0.f) {
+        memset(s16, 0, (size_t)ns * sizeof(int16_t));
+        return;
+    }
+    uint64_t i = 0;
+#if defined(__aarch64__)
+    float32x4_t vf = vdupq_n_f32(v);
+    float32x4_t vlo = vdupq_n_f32(-32768.f);
+    float32x4_t vhi = vdupq_n_f32(32767.f);
+    for (; i + 8 <= ns; i += 8) {
+        int16x8_t s = vld1q_s16(s16 + i);
+        float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s)));
+        float32x4_t f1 = vcvtq_f32_s32(vmovl_high_s16(s));
+        f0 = vminq_f32(vmaxq_f32(vmulq_f32(f0, vf), vlo), vhi);
+        f1 = vminq_f32(vmaxq_f32(vmulq_f32(f1, vf), vlo), vhi);
+        int16x4_t r0 = vqmovn_s32(vcvtq_s32_f32(f0));
+        int16x8_t r = vqmovn_high_s32(r0, vcvtq_s32_f32(f1));
+        vst1q_s16(s16 + i, r);
+    }
+#endif
+    for (; i < ns; i++) {
+        float x = (float)s16[i] * v;
+        s16[i] = (int16_t)(x > 32767.f ? 32767.f : x < -32768.f ? -32768.f : x);
+    }
+}
+
+// Downmix interleaved 5.1 PCM16 (FL, FR, C, LFE, BL, BR) to stereo using the audio renderer's default Q15 weights.
+// Uses the exact overflow-free identity ((p0*32768 + p2*23167 + p3*8224 + p4*23167) >> 15) == p0 + ((p2*23167 + p3*8224 + p4*23167) >> 15)
+// (|p2*23167 + p3*8224 + p4*23167| <= 32768 * 54558 = 1,787,756,544 < INT32_MAX).
+static void dm_audio_downmix_6to2_s16(int16_t *out, const int16_t *src, uint64_t frames) {
+    enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
+    uint64_t i = 0;
+#if defined(__aarch64__)
+    if ((((uintptr_t)src) & 3u) == 0) {
+        for (; i + 8 <= frames; i += 8) {
+            int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + 6 * i));
+            int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + 6 * (i + 4)));
+            int16x8_t a0 = vreinterpretq_s16_s32(qa.val[0]), b0 = vreinterpretq_s16_s32(qb.val[0]);
+            int16x8_t a1 = vreinterpretq_s16_s32(qa.val[1]), b1 = vreinterpretq_s16_s32(qb.val[1]);
+            int16x8_t a2 = vreinterpretq_s16_s32(qa.val[2]), b2 = vreinterpretq_s16_s32(qb.val[2]);
+            int16x8_t fl = vuzp1q_s16(a0, b0), fr = vuzp2q_s16(a0, b0);
+            int16x8_t c  = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
+            int16x8_t bl = vuzp1q_s16(a2, b2), br = vuzp2q_s16(a2, b2);
+            int32x4_t c_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(c), (int16_t)CC), vget_low_s16(lfe), (int16_t)CL);
+            int32x4_t c_hi = vmlal_high_n_s16(vmull_high_n_s16(c, (int16_t)CC), lfe, (int16_t)CL);
+            int32x4_t l_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(bl), (int16_t)CB), 15), vget_low_s16(fl));
+            int32x4_t l_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, bl, (int16_t)CB), 15), fl);
+            int32x4_t r_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(br), (int16_t)CB), 15), vget_low_s16(fr));
+            int32x4_t r_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, br, (int16_t)CB), 15), fr);
+            int16x8_t lo_l = vqmovn_high_s32(vqmovn_s32(l_lo), l_hi);
+            int16x8_t lo_r = vqmovn_high_s32(vqmovn_s32(r_lo), r_hi);
+            int16x8x2_t st = {{ lo_l, lo_r }};
+            vst2q_s16(out + 2 * i, st);
+        }
+    }
+#endif
+    for (; i < frames; i++) {
+        const int16_t *p = src + 6 * i;
+        int64_t c = (int64_t)p[2] * CC + (int64_t)p[3] * CL;
+        int64_t l = ((int64_t)p[0] * CF + c + (int64_t)p[4] * CB) >> 15;
+        int64_t r = ((int64_t)p[1] * CF + c + (int64_t)p[5] * CB) >> 15;
+        out[2 * i]     = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+        out[2 * i + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
+}
+
 // Copy PCM to the active consumer and return buffers once the host no longer needs their memory.
 static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     int released = 0;
@@ -181,15 +254,7 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     if (requested != n)
         atomic_fetch_add_explicit(&a->played_bytes, requested - n, memory_order_relaxed);
     uint32_t vb = atomic_load_explicit(&a->vol, memory_order_relaxed);
-    if (vb != 0x3f800000u) {   // the output's volume (SetAudioOutVolume), as the audout session applies it to the PCM16 it plays; saturating
-        float v; memcpy(&v, &vb, 4);
-        if (!isfinite(v) || v < 0.f) v = 0.f;
-        for (uint64_t i = 0; i < ns; i++) {
-            float x = s16[i] * v;
-            if (isnan(x)) x = 0.f;
-            s16[i] = (int16_t)(x > 32767.f ? 32767.f : x < -32768.f ? -32768.f : x);
-        }
-    }
+    dm_audio_scale_vol_s16(s16, ns, vb);   // the output's volume (SetAudioOutVolume), as the audout session applies it to the PCM16 it plays; saturating
     if (released) {
         if (a->event) notify_release(a);   // the notify thread only signals the guest's event: outputs without one (the host's renderer output, games that poll) need no wake-up
         if (a->rel_sem) dispatch_semaphore_signal(a->rel_sem);
@@ -225,21 +290,16 @@ static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
         pull_pcm(a, dst, bytes, stage_tail);
         return;
     }
-    enum { BLOCK = 128, CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
-    int16_t scratch[BLOCK * 6], *out = (int16_t *)dst;
+    enum { BLOCK = 128 };
+    _Alignas(16) int16_t scratch[BLOCK * 6];
+    int16_t *out = (int16_t *)dst;
     uint64_t frames = bytes / (2 * sizeof *out);
     int stage_tail = a->allow_early_release && frames > RATE / 200;
     while (frames) {
         uint64_t n = frames < BLOCK ? frames : BLOCK;
         pull_pcm(a, (uint8_t *)scratch, n * 6 * sizeof *scratch, stage_tail && n == frames);
-        for (uint64_t i = 0; i < n; i++) {
-            const int16_t *p = scratch + 6 * i;
-            int64_t c = (int64_t)p[2] * CC + (int64_t)p[3] * CL;
-            int64_t l = ((int64_t)p[0] * CF + c + (int64_t)p[4] * CB) >> 15;
-            int64_t r = ((int64_t)p[1] * CF + c + (int64_t)p[5] * CB) >> 15;
-            *out++ = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
-            *out++ = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
-        }
+        dm_audio_downmix_6to2_s16(out, scratch, n);
+        out += 2 * n;
         frames -= n;
     }
 }

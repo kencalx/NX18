@@ -799,6 +799,12 @@ $(B)/t_w32_hid_vi_diet: t_w32_hid_vi_diet.c ../hle_hid.c ../../gfx/hle_vi.c ../m
 w32-hid-vi-diet: $(B)/t_w32_hid_vi_diet
 	$(B)/t_w32_hid_vi_diet $(QUIET)
 run: w32-hid-vi-diet
+$(B)/t_w33_dirty_audio_neon: t_w33_dirty_audio_neon.c ../hle_audio.c ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn_dirty.h ../hle_bigstack.c ../hle.h ../dm.h ../dm_line.h $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w33_dirty_audio_neon.c ../hle_bigstack.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+.PHONY: w33-dirty-audio-neon
+w33-dirty-audio-neon: $(B)/t_w33_dirty_audio_neon
+	$(B)/t_w33_dirty_audio_neon $(QUIET)
+run: w33-dirty-audio-neon
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

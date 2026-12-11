@@ -3,11 +3,11 @@
 // Kernels:
 //   fg_resample_motion  -- resamples full-resolution DLSS or aspect-matched engine velocity buffers into input-size RG16F motion
 //   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2, half writes) with threadgroup memory reduction
-//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (register-cached half3 3x3 patch + ping-ponged temporal predictor + exact L1 branch-and-bound + simd_sum stats incl. nz_cnt)
+//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 TG tile cache + ping-ponged temporal predictor + exact L1 branch-and-bound + clamped 5x5 dedup + simd_sum stats incl. nz_cnt)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
 //   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 dedup, cardinal SAD reuse, and parabolic sub-texel fit
 //   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with stationary-frame bypass, static-HUD ghosting guard, and integer d0 SAD reuse
-//   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting
+//   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting (border-dedup m1 taps + lazy prev_l0 3x3)
 #include <metal_stdlib>
 using namespace metal;
 
@@ -55,6 +55,28 @@ static inline void fg_load3x3(
   r0 = half3(tex.read(uint2(x0, y0)).x, tex.read(uint2(x1, y0)).x, tex.read(uint2(x2, y0)).x);
   r1 = half3(tex.read(uint2(x0, y1)).x, tex.read(uint2(x1, y1)).x, tex.read(uint2(x2, y1)).x);
   r2 = half3(tex.read(uint2(x0, y2)).x, tex.read(uint2(x1, y2)).x, tex.read(uint2(x2, y2)).x);
+}
+
+static inline void fg_load3x3_reuse_center(
+    texture2d<half, access::read> tex, int2 p, int w, int h, half center,
+    thread half3 &r0, thread half3 &r1, thread half3 &r2) {
+  uint x0 = uint(clamp(p.x - 1, 0, w - 1));
+  uint x1 = uint(clamp(p.x,     0, w - 1));
+  uint x2 = uint(clamp(p.x + 1, 0, w - 1));
+  uint y0 = uint(clamp(p.y - 1, 0, h - 1));
+  uint y1 = uint(clamp(p.y,     0, h - 1));
+  uint y2 = uint(clamp(p.y + 1, 0, h - 1));
+  r0 = half3(tex.read(uint2(x0, y0)).x, tex.read(uint2(x1, y0)).x, tex.read(uint2(x2, y0)).x);
+  r1 = half3(tex.read(uint2(x0, y1)).x, center,                    tex.read(uint2(x2, y1)).x);
+  r2 = half3(tex.read(uint2(x0, y2)).x, tex.read(uint2(x1, y2)).x, tex.read(uint2(x2, y2)).x);
+}
+
+static inline void fg_cut_tap(
+    texture2d<half, access::read> m1, int qx, int qy,
+    thread float &best_mag, thread float2 &bg_v) {
+  float2 mv = float2(m1.read(uint2(uint(qx), uint(qy))).xy);
+  float mag = fabs(mv.x) + fabs(mv.y);
+  if (mag > best_mag) { best_mag = mag; bg_v = mv; }
 }
 
 static inline float fg_sad3x3_cached(
@@ -147,19 +169,34 @@ kernel void fg_me_coarse(
     device FgMeStatMut *stat [[buffer(0)]],
     constant FgMeParams &p [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
     uint li [[thread_index_in_threadgroup]],
     uint si [[simdgroup_index_in_threadgroup]],
     uint sl [[thread_index_in_simdgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
   uint w = cur_l2.get_width(), h = cur_l2.get_height();
+  if (w == 0u || h == 0u) return;
+  threadgroup half tg_cur2[10][10];
+  int iw = int(w), ih = int(h);
+  int bx = int(tg.x * 8u) - 1, by = int(tg.y * 8u) - 1;
+  for (uint idx = li; idx < 100u; idx += 64u) {
+    uint ty = idx / 10u;
+    uint tx = idx - ty * 10u;
+    uint sx = uint(clamp(bx + int(tx), 0, iw - 1));
+    uint sy = uint(clamp(by + int(ty), 0, ih - 1));
+    tg_cur2[ty][tx] = cur_l2.read(uint2(sx, sy)).x;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   uint my_sad = 0u, my_hi = 0u, my_tot = 0u, my_nz = 0u;
   if (gid.x < w && gid.y < h) {
-    int iw = int(w), ih = int(h);
     int2 c = int2(gid);
-    half3 r0, r1, r2;
-    fg_load3x3(cur_l2, c, iw, ih, r0, r1, r2);
+    half3 r0 = half3(tg_cur2[tid.y][tid.x],      tg_cur2[tid.y][tid.x + 1u],      tg_cur2[tid.y][tid.x + 2u]);
+    half3 r1 = half3(tg_cur2[tid.y + 1u][tid.x], tg_cur2[tid.y + 1u][tid.x + 1u], tg_cur2[tid.y + 1u][tid.x + 2u]);
+    half3 r2 = half3(tg_cur2[tid.y + 2u][tid.x], tg_cur2[tid.y + 2u][tid.x + 1u], tg_cur2[tid.y + 2u][tid.x + 2u]);
     int2 best_d = int2(0, 0);
-    float best_raw = fg_sad3x3_cached(r0, r1, r2, prev_l2, c, iw, ih);
+    float raw_zero = fg_sad3x3_cached(r0, r1, r2, prev_l2, c, iw, ih);
+    float best_raw = raw_zero;
     float best_cost = best_raw;
     if (p.has_prev_m2 != 0u && best_cost > 0.003f) {
       int2 td0 = clamp(int2(round(float2(prev_m2.read(gid).xy))), int2(-12), int2(12));
@@ -211,15 +248,16 @@ kernel void fg_me_coarse(
     }
     int2 base_d = best_d;
     if (!(base_d.x == 0 && base_d.y == 0 && best_cost <= 0.003f)) {
-      for (int oy = -2; oy <= 2; oy++) {
-        for (int ox = -2; ox <= 2; ox++) {
-          if (ox == 0 && oy == 0) continue;
-          int2 d = clamp(base_d + int2(ox, oy), int2(-12), int2(12));
-          float pen = 0.003f * float(abs(d.x) + abs(d.y));
+      int dx_lo = max(-12, base_d.x - 2), dx_hi = min(12, base_d.x + 2);
+      int dy_lo = max(-12, base_d.y - 2), dy_hi = min(12, base_d.y + 2);
+      for (int dy2 = dy_lo; dy2 <= dy_hi; dy2++) {
+        for (int dx2 = dx_lo; dx2 <= dx_hi; dx2++) {
+          if (dx2 == base_d.x && dy2 == base_d.y) continue;
+          float pen = 0.003f * float(abs(dx2) + abs(dy2));
           if (pen >= best_cost) continue;
-          float raw = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + d, iw, ih);
+          float raw = (dx2 == 0 && dy2 == 0) ? raw_zero : fg_sad3x3_cached(r0, r1, r2, prev_l2, c + int2(dx2, dy2), iw, ih);
           float cost = raw + pen;
-          if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }
+          if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = int2(dx2, dy2); }
         }
       }
     }
@@ -458,7 +496,8 @@ kernel void fg_me_upsample_mot(
   if ((best_v.x != 0.0f || best_v.y != 0.0f) && dc0 <= 0.006f && contrast >= 0.18f && static_cnt >= 4u) {
     int2 d_best = int2(round(best_v * s10));
     int2 sp = clamp(c0 + d_best, int2(0), int2(w0 - 1, h0 - 1));
-    float dc_shift = fabs(float(r1.y - prev_l0.read(uint2(sp)).x));
+    half p_sp = (sp.x == c0.x && sp.y == c0.y) ? p1.y : prev_l0.read(uint2(sp)).x;
+    float dc_shift = fabs(float(r1.y - p_sp));
     if (dc_shift > dc0 + 0.04f) best_v = float2(0.0f);
   }
   float sx = float(p.cw) / float(w1), sy = float(p.ch) / float(h1);
@@ -492,25 +531,29 @@ kernel void fg_me_cut_guard(
   float dc0 = fabs(float(rc - pc));
   if (dc0 > 0.006f) return;
   int2 c1 = int2(clamp(int(u * float(w1)), 0, w1 - 1), clamp(int(v * float(h1)), 0, h1 - 1));
-  const int2 taps[9] = {
-    int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
-    int2(-3, 0), int2(3, 0), int2(0, -3), int2(0, 3)
-  };
   float best_mag = 0.0f;
   float2 bg_v = float2(0.0f);
-  for (int k = 0; k < 9; k++) {
-    int2 q1 = clamp(c1 + taps[k], int2(0), int2(w1 - 1, h1 - 1));
-    float2 mv = float2(m1.read(uint2(q1)).xy);
-    float mag = fabs(mv.x) + fabs(mv.y);
-    if (mag > best_mag) { best_mag = mag; bg_v = mv; }
-  }
+  int xm1 = max(0, c1.x - 1), xp1 = min(w1 - 1, c1.x + 1);
+  int ym1 = max(0, c1.y - 1), yp1 = min(h1 - 1, c1.y + 1);
+  int xm3 = max(0, c1.x - 3), xp3 = min(w1 - 1, c1.x + 3);
+  int ym3 = max(0, c1.y - 3), yp3 = min(h1 - 1, c1.y + 3);
+  fg_cut_tap(m1, c1.x, c1.y, best_mag, bg_v);
+  if (c1.x > 0)      fg_cut_tap(m1, xm1,  c1.y, best_mag, bg_v);
+  if (c1.x < w1 - 1) fg_cut_tap(m1, xp1,  c1.y, best_mag, bg_v);
+  if (c1.y > 0)      fg_cut_tap(m1, c1.x, ym1,  best_mag, bg_v);
+  if (c1.y < h1 - 1) fg_cut_tap(m1, c1.x, yp1,  best_mag, bg_v);
+  if (xm3 != xm1)    fg_cut_tap(m1, xm3,  c1.y, best_mag, bg_v);
+  if (xp3 != xp1)    fg_cut_tap(m1, xp3,  c1.y, best_mag, bg_v);
+  if (ym3 != ym1)    fg_cut_tap(m1, c1.x, ym3,  best_mag, bg_v);
+  if (yp3 != yp1)    fg_cut_tap(m1, c1.x, yp3,  best_mag, bg_v);
   if (best_mag < 0.75f) return;
-  half3 r0, r1, r2, p0, p1, p2;
-  fg_load3x3(cur_l0, c0, w0, h0, r0, r1, r2);
-  fg_load3x3(prev_l0, c0, w0, h0, p0, p1, p2);
+  half3 r0, r1, r2;
+  fg_load3x3_reuse_center(cur_l0, c0, w0, h0, rc, r0, r1, r2);
   half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
   half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
   if (float(rmax - rmin) < 0.18f) return;
+  half3 p0, p1, p2;
+  fg_load3x3_reuse_center(prev_l0, c0, w0, h0, pc, p0, p1, p2);
   half3 a0 = abs(r0 - p0), a1 = abs(r1 - p1), a2 = abs(r2 - p2);
   const half thr = half(0.008f);
   uint static_cnt = uint(a0.x <= thr) + uint(a0.y <= thr) + uint(a0.z <= thr)
@@ -520,7 +563,8 @@ kernel void fg_me_cut_guard(
   float2 s10 = float2(float(w0) / float(w1), float(h0) / float(h1));
   int2 d_bg = int2(round(bg_v * s10));
   int2 sp = clamp(c0 + d_bg, int2(0), int2(w0 - 1, h0 - 1));
-  float dc_shift = fabs(float(rc - prev_l0.read(uint2(sp)).x));
+  half p_sp = (sp.x == c0.x && sp.y == c0.y) ? pc : prev_l0.read(uint2(sp)).x;
+  float dc_shift = fabs(float(rc - p_sp));
   if (dc_shift > dc0 + 0.04f) {
     out_raw.write(col_raw.read(gid), gid);
   }

@@ -641,6 +641,37 @@ static void open_add(range_t *r, uintptr_t p, uint64_t h) {
     }
     g_open[g_nopen++] = (open_pg){r, p, h};
 }
+// Sort idx_find slot candidates in ascending slot order and drop any duplicates (small k <= IDX_HITS).
+static int sort_hits(uint32_t *hit, int k) {
+    if (k <= 1) return k;
+    for (int i = 1; i < k; i++) {
+        uint32_t v = hit[i];
+        int j = i;
+        while (j > 0 && hit[j - 1] > v) {
+            hit[j] = hit[j - 1];
+            j--;
+        }
+        hit[j] = v;
+    }
+    int u = 1;
+    for (int i = 1; i < k; i++) {
+        if (hit[i] != hit[u - 1]) hit[u++] = hit[i];
+    }
+    return u;
+}
+static void open_slot_locked(int sl, uintptr_t a, uintptr_t e) {
+    range_t *r = rg(sl);
+    if (!live_at(sl) || e <= rb(r) || a >= re(r)) return;
+    uintptr_t lo = a > rb(r) ? a : rb(r), hi = e < re(r) ? e : re(r), p = (lo - rb(r)) >> g_shift, q = (hi - 1 - rb(r)) >> g_shift;
+    for (uintptr_t i = p; i <= q; i++) {
+        uint8_t st = atomic_load(&r->state[i]);
+        if (st == PG_PROT) {
+            uint64_t h = page_hash((const void *)(rb(r) + (i << g_shift)));
+            if (atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY)) open_add(r, i, h);
+        }
+        if (st == PG_BUSY) busy_wait(r, i);   // another thread's unprotect: it finishes without taking g_slot_mu or waiting for another page
+    }
+}
 void nvn_dirty_open(const void *addr, size_t len) {
     pthread_mutex_lock(&g_slot_mu);
     g_nopen = 0;
@@ -648,17 +679,17 @@ void nvn_dirty_open(const void *addr, size_t len) {
     // Every range's protected pages are hashed and taken before any page is opened, so each hash is of a read-only page: adjacent pools share their first / last host page, and opening one
     // range's pages before hashing the next let a write to the shared page into that range's first hash, which then matched at the close (the write missed; t_dirty_race open_shared_page).
     // The taken pages stay BUSY meanwhile: a fault or host write on one waits for the open below, and neither holds a BUSY page of its own while it waits
-    for (int k = 0; len && e >= a && k < n; k++) {
-        range_t *r = rg(k);
-        if (!live_at(k) || e <= rb(r) || a >= re(r)) continue;
-        uintptr_t lo = a > rb(r) ? a : rb(r), hi = e < re(r) ? e : re(r), p = (lo - rb(r)) >> g_shift, q = (hi - 1 - rb(r)) >> g_shift;
-        for (uintptr_t i = p; i <= q; i++) {
-            uint8_t st = atomic_load(&r->state[i]);
-            if (st == PG_PROT) {
-                uint64_t h = page_hash((const void *)(rb(r) + (i << g_shift)));
-                if (atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY)) open_add(r, i, h);
+    if (len && e > a) {
+        uint32_t hit[IDX_HITS];
+        int k = idx_find(a, e, hit);
+        if (k >= 0) {
+            k = sort_hits(hit, k);
+            for (int j = 0; j < k; j++) {
+                int sl = (int)hit[j];
+                if (sl < n) open_slot_locked(sl, a, e);
             }
-            if (st == PG_BUSY) busy_wait(r, i);   // another thread's unprotect: it finishes without taking g_slot_mu or waiting for another page
+        } else {
+            for (int sl = 0; sl < n; sl++) open_slot_locked(sl, a, e);
         }
     }
     for (size_t j = 0; j < g_nopen; ) {
@@ -692,6 +723,23 @@ static range_t *find_prefix_locked(uintptr_t cur, uintptr_t end) {
     range_t *best = NULL;
     uintptr_t best_end = 0;
     int n = atomic_load(&g_nr);
+    if (cur + 1 > cur) {
+        uint32_t hit[IDX_HITS];
+        int k = idx_find(cur, cur + 1, hit);
+        if (k >= 0) {
+            k = sort_hits(hit, k);
+            for (int j = 0; j < k; j++) {
+                int sl = (int)hit[j];
+                if (sl >= n || !live_at(sl)) continue;
+                range_t *r = rg(sl);
+                uintptr_t b = rb(r), e = re(r);
+                if (cur < b || cur >= e) continue;
+                if (e >= end) return r;
+                if (e > best_end) { best = r; best_end = e; }
+            }
+            return best;
+        }
+    }
     for (int i = 0; i < n; i++) {
         range_t *r = rg(i);
         if (!live_at(i)) continue;
@@ -702,10 +750,66 @@ static range_t *find_prefix_locked(uintptr_t cur, uintptr_t end) {
     }
     return best;
 }
+// Smallest live range base in (cur, end), or end if none. Caller holds g_slot_mu.
+static uintptr_t next_range_start_locked(uintptr_t cur, uintptr_t end) {
+    uintptr_t next = end;
+    int n = atomic_load(&g_nr);
+    if (atomic_load_explicit(&g_idx_on, memory_order_relaxed)) {
+        idx_t *x = &g_idx[atomic_load_explicit(&g_idx_cur, memory_order_relaxed) & 1];
+        uint32_t xn = atomic_load_explicit(&x->n, memory_order_relaxed);
+        uint32_t lo = 0, hi = xn;
+        while (lo < hi) {
+            uint32_t m = lo + (hi - lo) / 2;
+            if (ild(&x->e[m].base) <= cur) lo = m + 1;
+            else hi = m;
+        }
+        for (uint32_t j = lo; j < xn && ild(&x->e[j].base) < next; j++) {
+            int sl = (int)atomic_load_explicit(&x->e[j].slot, memory_order_relaxed);
+            if (sl >= n || !live_at(sl)) continue;
+            uintptr_t b = rb(rg(sl));
+            if (b > cur && b < next) { next = b; break; }
+        }
+        return next;
+    }
+    for (int i = 0; i < n; i++) {
+        range_t *c = rg(i);
+        if (!live_at(i)) continue;
+        uintptr_t b = rb(c);
+        if (b > cur && b < next) next = b;
+    }
+    return next;
+}
 // Lock-free counterpart to find_prefix_locked: pin the live range containing cur
 // that extends furthest toward end (or immediately covers all of [cur, end)).
 static range_t *pin_prefix(uintptr_t cur, uintptr_t end) {
     for (int tries = 0; tries < 4; tries++) {
+        uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
+        if (!(epoch & 1) && cur + 1 > cur) {
+            uint32_t hit[IDX_HITS];
+            int k = idx_find(cur, cur + 1, hit), n = atomic_load(&g_nr);
+            if (k >= 0) {
+                k = sort_hits(hit, k);
+                range_t *best = NULL;
+                uintptr_t best_end = 0;
+                for (int j = 0; j < k; j++) {
+                    int sl = (int)hit[j];
+                    if (sl >= n || !live_at(sl)) continue;
+                    range_t *r = rg(sl);
+                    uintptr_t b = rb(r), e = re(r);
+                    if (cur < b || cur >= e) continue;
+                    if (e >= end) { best = r; break; }
+                    if (e > best_end) { best = r; best_end = e; }
+                }
+                if (atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
+                    if (!best) return NULL;
+                    if (pin(best)) {
+                        if (cur >= rb(best) && cur < re(best)) return best;
+                        unpin(best);
+                    }
+                    continue;
+                }
+            }
+        }
         range_t *best = NULL;
         uintptr_t best_end = 0;
         int n = atomic_load(&g_nr);
@@ -787,15 +891,7 @@ static void protect_span(const void *addr, size_t len, int sparse, int src) {
         for (uintptr_t cur = a; cur < end; ) {
             r = find_prefix_locked(cur, end);
             if (!r) {
-                uintptr_t next = end;
-                int n = atomic_load(&g_nr);
-                for (int i = 0; i < n; i++) {
-                    range_t *c = rg(i);
-                    if (!live_at(i)) continue;
-                    uintptr_t b = rb(c);
-                    if (b > cur && b < next) next = b;
-                }
-                cur = next;
+                cur = next_range_start_locked(cur, end);
                 continue;
             }
             uintptr_t next = re(r);

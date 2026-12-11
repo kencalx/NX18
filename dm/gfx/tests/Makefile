@@ -1790,6 +1790,14 @@ check_t_w32_framegen_me_fast: t_w32_framegen_me_fast
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w32_framegen_me_fast
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w32_framegen_me_fast
 
+# Wave 33 Track 1 FrameGen Coarse 10x10 TG Tile Cache, Clamped 5x5 Dedup, and Cut-Guard Fetch Diet
+t_w33_framegen_coarse_guard: t_w33_framegen_coarse_guard.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w33_framegen_coarse_guard.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w33_framegen_coarse_guard
+check_t_w33_framegen_coarse_guard: t_w33_framegen_coarse_guard
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w33_framegen_coarse_guard
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w33_framegen_coarse_guard
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c
