@@ -3,11 +3,11 @@
 // Kernels:
 //   fg_resample_motion  -- resamples full-resolution DLSS or aspect-matched engine velocity buffers into input-size RG16F motion
 //   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2, half writes) with threadgroup memory reduction
-//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (register-cached half3 3x3 patch + exact L1 branch-and-bound + simd_sum stats)
+//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (register-cached half3 3x3 patch + ping-ponged temporal predictor + exact L1 branch-and-bound + simd_sum stats incl. nz_cnt)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
-//   fg_me_refine_l1     -- L1 candidate + local refinement with inline scene-cut verdict, half3 patch cache, branch-and-bound pruning, and parabolic sub-texel fit
-//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with static-HUD ghosting guard, half3 patch cache, and branch-and-bound pruning
-//   fg_me_cut_guard     -- replaces ghosted MetalFX output with clean F(n) when inline GPU scene-cut detector triggers
+//   fg_me_refine_l1     -- L1 candidate + local refinement with inline scene-cut & stationary-frame bypass, half3 patch cache, branch-and-bound pruning, and parabolic sub-texel fit
+//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with stationary-frame bypass, static-HUD ghosting guard, half3 patch cache, and branch-and-bound pruning
+//   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting
 #include <metal_stdlib>
 using namespace metal;
 
@@ -18,7 +18,7 @@ struct FgRsParams {
 };
 
 struct FgMeParams {
-  uint w0, h0, iw, ih, cw, ch, dox, doy, dep_w, dep_h, rev, pad;
+  uint w0, h0, iw, ih, cw, ch, dox, doy, dep_w, dep_h, rev, has_prev_m2;
 };
 
 struct FgMeStatMut {
@@ -26,6 +26,10 @@ struct FgMeStatMut {
   atomic_uint hi_cnt;
   atomic_uint total_cnt;
   uint cut;
+  atomic_uint nz_cnt;
+  uint pad0;
+  uint pad1;
+  uint pad2;
 };
 
 struct FgMeStatRo {
@@ -33,6 +37,10 @@ struct FgMeStatRo {
   uint hi_cnt;
   uint total_cnt;
   uint cut;
+  uint nz_cnt;
+  uint pad0;
+  uint pad1;
+  uint pad2;
 };
 
 static inline void fg_load3x3(
@@ -64,6 +72,10 @@ static inline bool fg_stat_is_cut(uint tot, uint sum, uint hi) {
   float mean_sad = float(sum) * (inv_tot * (1.0f / 256.0f));
   float hi_frac = float(hi) * inv_tot;
   return mean_sad > 0.18f && hi_frac > 0.55f;
+}
+
+static inline bool fg_stat_is_still(uint tot, uint sum, uint hi, uint nz) {
+  return tot > 0u && hi == 0u && nz == 0u && (float(sum) <= float(tot) * (0.003f * 256.0f));
 }
 
 kernel void fg_resample_motion(
@@ -131,14 +143,16 @@ kernel void fg_me_coarse(
     texture2d<half, access::read> cur_l2 [[texture(0)]],
     texture2d<half, access::read> prev_l2 [[texture(1)]],
     texture2d<half, access::write> m2 [[texture(2)]],
+    texture2d<half, access::read> prev_m2 [[texture(3)]],
     device FgMeStatMut *stat [[buffer(0)]],
+    constant FgMeParams &p [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]],
     uint li [[thread_index_in_threadgroup]],
     uint si [[simdgroup_index_in_threadgroup]],
     uint sl [[thread_index_in_simdgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
   uint w = cur_l2.get_width(), h = cur_l2.get_height();
-  uint my_sad = 0u, my_hi = 0u, my_tot = 0u;
+  uint my_sad = 0u, my_hi = 0u, my_tot = 0u, my_nz = 0u;
   if (gid.x < w && gid.y < h) {
     int iw = int(w), ih = int(h);
     int2 c = int2(gid);
@@ -147,6 +161,41 @@ kernel void fg_me_coarse(
     int2 best_d = int2(0, 0);
     float best_raw = fg_sad3x3_cached(r0, r1, r2, prev_l2, c, iw, ih);
     float best_cost = best_raw;
+    if (p.has_prev_m2 != 0u && best_cost > 0.003f) {
+      int2 td0 = clamp(int2(round(float2(prev_m2.read(gid).xy))), int2(-12), int2(12));
+      if (td0.x != 0 || td0.y != 0) {
+        float pen0 = 0.003f * float(abs(td0.x) + abs(td0.y));
+        if (pen0 < best_cost) {
+          float raw0 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td0, iw, ih);
+          float cost0 = raw0 + pen0;
+          if (cost0 < best_cost) { best_cost = cost0; best_raw = raw0; best_d = td0; }
+        }
+        int2 q_prev = clamp(c + td0, int2(0), int2(iw - 1, ih - 1));
+        int2 td1 = clamp(int2(round(float2(prev_m2.read(uint2(q_prev)).xy))), int2(-12), int2(12));
+        if ((td1.x != 0 || td1.y != 0) && (td1.x != td0.x || td1.y != td0.y)) {
+          float pen1 = 0.003f * float(abs(td1.x) + abs(td1.y));
+          if (pen1 < best_cost) {
+            float raw1 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td1, iw, ih);
+            float cost1 = raw1 + pen1;
+            if (cost1 < best_cost) { best_cost = cost1; best_raw = raw1; best_d = td1; }
+          }
+        }
+      } else {
+        int2 ql = clamp(c + int2(-2, 0), int2(0), int2(iw - 1, ih - 1));
+        int2 qr = clamp(c + int2(2, 0), int2(0), int2(iw - 1, ih - 1));
+        int2 tl = clamp(int2(round(float2(prev_m2.read(uint2(ql)).xy))), int2(-12), int2(12));
+        int2 tr = clamp(int2(round(float2(prev_m2.read(uint2(qr)).xy))), int2(-12), int2(12));
+        int2 td2 = ((abs(tr.x) + abs(tr.y)) > (abs(tl.x) + abs(tl.y))) ? tr : tl;
+        if (td2.x != 0 || td2.y != 0) {
+          float pen2 = 0.003f * float(abs(td2.x) + abs(td2.y));
+          if (pen2 < best_cost) {
+            float raw2 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td2, iw, ih);
+            float cost2 = raw2 + pen2;
+            if (cost2 < best_cost) { best_cost = cost2; best_raw = raw2; best_d = td2; }
+          }
+        }
+      }
+    }
     for (int ring = 3; ring <= 12; ring += 3) {
       if (0.003f * float(ring) >= best_cost) break;
       for (int dy = -ring; dy <= ring; dy += 3) {
@@ -178,28 +227,33 @@ kernel void fg_me_coarse(
     my_sad = uint(clamp(best_raw, 0.0f, 1.0f) * 256.0f + 0.5f);
     my_hi = (best_raw > 0.18f) ? 1u : 0u;
     my_tot = 1u;
+    my_nz = (best_d.x != 0 || best_d.y != 0 || best_raw > 0.004f) ? 1u : 0u;
   }
   uint s_sad = simd_sum(my_sad);
   uint s_hi  = simd_sum(my_hi);
   uint s_tot = simd_sum(my_tot);
-  threadgroup uint sh[8][3];
+  uint s_nz  = simd_sum(my_nz);
+  threadgroup uint sh[8][4];
   if (sl == 0u) {
     sh[si][0] = s_sad;
     sh[si][1] = s_hi;
     sh[si][2] = s_tot;
+    sh[si][3] = s_nz;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (li == 0u) {
-    uint sum_sad = sh[0][0], sum_hi = sh[0][1], sum_tot = sh[0][2];
+    uint sum_sad = sh[0][0], sum_hi = sh[0][1], sum_tot = sh[0][2], sum_nz = sh[0][3];
     for (uint s = 1u; s < nsg; s++) {
       sum_sad += sh[s][0];
       sum_hi  += sh[s][1];
       sum_tot += sh[s][2];
+      sum_nz  += sh[s][3];
     }
     if (sum_tot > 0u) {
       atomic_fetch_add_explicit(&stat->sum_sad, sum_sad, memory_order_relaxed);
       atomic_fetch_add_explicit(&stat->hi_cnt, sum_hi, memory_order_relaxed);
       atomic_fetch_add_explicit(&stat->total_cnt, sum_tot, memory_order_relaxed);
+      if (sum_nz > 0u) atomic_fetch_add_explicit(&stat->nz_cnt, sum_nz, memory_order_relaxed);
     }
   }
 }
@@ -225,7 +279,7 @@ kernel void fg_me_refine_l1(
   if (gid.x >= w1 || gid.y >= h1) return;
   bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
   if (gid.x == 0u && gid.y == 0u) stat->cut = is_cut ? 1u : 0u;
-  if (is_cut) { m1.write(half4(0.0h), gid); return; }
+  if (is_cut || fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) { m1.write(half4(0.0h), gid); return; }
   int iw1 = int(w1), ih1 = int(h1);
   int w2 = int(m2.get_width()), h2 = int(m2.get_height());
   float2 s21 = float2(float(iw1) / float(w2), float(ih1) / float(h2));
@@ -289,7 +343,8 @@ kernel void fg_me_upsample_mot(
     uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.iw || gid.y >= p.ih) return;
   bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
-  if (is_cut || gid.x >= p.cw || gid.y >= p.ch) { mot.write(half4(0.0h), gid); return; }
+  bool is_still = fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt);
+  if (is_cut || is_still || gid.x >= p.cw || gid.y >= p.ch) { mot.write(half4(0.0h), gid); return; }
   float u = (float(gid.x) + 0.5f) / float(p.cw);
   float v = (float(gid.y) + 0.5f) / float(p.ch);
   int w0 = int(p.w0), h0 = int(p.h0);
@@ -359,7 +414,8 @@ kernel void fg_me_cut_guard(
     uint2 gid [[thread_position_in_grid]]) {
   uint ow = out_raw.get_width(), oh = out_raw.get_height();
   if (gid.x >= ow || gid.y >= oh) return;
-  if (fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt)) {
+  if (fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt) ||
+      fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) {
     out_raw.write(col_raw.read(gid), gid);
     return;
   }

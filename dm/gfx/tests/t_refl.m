@@ -88,6 +88,49 @@ static void layout_cases(nvn_refl *r) {
     nvn_refl_free(&g); nvn_refl_free(&h);
     printf("%-60s %s\n", "reflection tail block: real length, tables only when used, fixed layout behind DM_NVN_REFL_FIXED=1", fail == f1 ? "✓" : "✗");
 }
+// Fast hex decoder for the constant bank c1: absent/empty, mixed case, 4 KiB round-trip, and rejection of odd, over-limit, invalid, non-ASCII, embedded-NUL and non-string inputs
+static void c1_hex_cases(nvn_refl *r) {
+    char err[160] = ""; int f1 = fail;
+    check("c1: absent converts", 0, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[]}, r, err, sizeof err));
+    check("c1: absent leaves empty fields", 1, r->has_c1 == 0 && r->c1 == NULL && r->c1_len == 0);
+    check("c1: empty string converts", 0, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[], @"c1": @""}, r, err, sizeof err));
+    check("c1: empty string leaves empty fields", 1, r->has_c1 == 0 && r->c1 == NULL && r->c1_len == 0);
+    static const uint8_t want_mix[7] = { 0x00, 0xff, 0x7a, 0xbc, 0xde, 0x01, 0x99 };
+    check("c1: mixed-case hex converts", 0, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[], @"c1": @"00ff7abcDE0199"}, r, err, sizeof err));
+    check("c1: mixed-case flags and length", 1, r->has_c1 == 1 && r->c1 != NULL && r->c1_len == 7);
+    check("c1: mixed-case exact bytes", 1, r->c1 != NULL && r->c1_len == 7 && memcmp(r->c1, want_mix, sizeof want_mix) == 0);
+    uint8_t want4k[4096];
+    char hex4k[8193];
+    static const char hd[] = "0123456789abcdef0123456789ABCDEF";
+    for (int i = 0; i < 4096; i++) {
+        uint8_t b = (uint8_t)((i * 73 + 19) & 0xff);
+        want4k[i] = b;
+        int up = (i & 1) ? 16 : 0;
+        hex4k[2 * i] = hd[up + (b >> 4)];
+        hex4k[2 * i + 1] = hd[up + (b & 0xf)];
+    }
+    hex4k[8192] = '\0';
+    check("c1: 4096-byte bank converts", 0, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[], @"c1": [NSString stringWithUTF8String:hex4k]}, r, err, sizeof err));
+    check("c1: 4096-byte flags and length", 1, r->has_c1 == 1 && r->c1 != NULL && r->c1_len == 4096);
+    check("c1: 4096-byte exact bytes", 1, r->c1 != NULL && r->c1_len == 4096 && memcmp(r->c1, want4k, sizeof want4k) == 0);
+    check("c1: odd hex length rejected", 1, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[], @"c1": @"abc"}, r, err, sizeof err) != 0);
+    check("c1: odd hex leaves clean state", 1, r->c1 == NULL && r->has_c1 == 0 && r->c1_len == 0);
+    NSString *over = [@"" stringByPaddingToLength:131072 withString:@"a" startingAtIndex:0];
+    check("c1: over-limit (65536 bytes) rejected", 1, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[], @"c1": over}, r, err, sizeof err) != 0);
+    check("c1: over-limit leaves clean state", 1, r->c1 == NULL && r->has_c1 == 0 && r->c1_len == 0);
+    const unichar nul_u[4] = { 'a', 0, 'b', 'c' };
+    NSString *nul_s = [NSString stringWithCharacters:nul_u length:4];
+    for (NSString *bad in @[@"0g", @"zz", @"0 12", @"\u00e9a", nul_s]) {
+        check("c1: invalid hex rejected", 1, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[], @"c1": bad}, r, err, sizeof err) != 0);
+        check("c1: invalid hex leaves clean state", 1, r->c1 == NULL && r->has_c1 == 0 && r->c1_len == 0);
+    }
+    for (id bad in @[@123, @[]]) {
+        check("c1: non-string rejected", 1, nvn_refl_from_json(@{@"route": @"B", @"bindings": @[], @"c1": bad}, r, err, sizeof err) != 0);
+        check("c1: non-string leaves clean state", 1, r->c1 == NULL && r->has_c1 == 0 && r->c1_len == 0);
+    }
+    nvn_refl_free(r);
+    printf("%-60s %s\n", "c1 fast hex decoder: valid banks and malformed/non-string rejection", fail == f1 ? "✓" : "✗");
+}
 // Every reflection json of a game's shader library image (DM_REFL_IMG=<build>/shader/<platform>/b-<chain>.img), converted in the fixed layout and in the tail layout: the same reflection
 // each time, and the tail's bytes against the fixed block's
 static void roundtrip_image(const char *path) {
@@ -333,6 +376,7 @@ int main(void) { @autoreleasepool {
         printf("%-60s %s\n", "B negative control: unknown kind / missing slot", fail == f1 ? "✓" : "✗");
     }
     layout_cases(&r);
+    c1_hex_cases(&r);
     roundtrip_synthetic_dmromfs2();
     roundtrip_image(getenv("DM_REFL_IMG"));
     nvn_refl_free(&r);

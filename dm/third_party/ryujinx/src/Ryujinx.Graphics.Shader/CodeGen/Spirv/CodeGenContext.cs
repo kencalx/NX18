@@ -55,6 +55,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private readonly HashSet<AstOperand> _noForwardLocals = new();
         private readonly Dictionary<AstOperand, Instruction> _ssaValues = new();
         private readonly Dictionary<AstOperand, Instruction> _blockLocalCache = new();
+        private readonly Dictionary<(uint BaseId, AggregateType VarType, byte Count, uint I0, uint I1, uint I2), Instruction> _blockRoAccessChainCache = new();
+        private readonly Dictionary<uint, (AggregateType SrcType, Instruction SrcVal)> _bitcastOrigin = new();
+        private readonly Dictionary<(uint ValId, AggregateType DstType), Instruction> _blockBitcastCache = new();
         private readonly Dictionary<int, Instruction> _funcArgs = new();
         private readonly Dictionary<int, (StructuredFunction, Instruction)> _functions = new();
 
@@ -125,18 +128,109 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             _noForwardLocals.Clear();
             _ssaValues.Clear();
             _blockLocalCache.Clear();
+            _blockRoAccessChainCache.Clear();
+            _bitcastOrigin.Clear();
+            _blockBitcastCache.Clear();
             _funcArgs.Clear();
         }
 
         public new void AddLabel(Instruction label)
         {
             _blockLocalCache.Clear();
+            _blockRoAccessChainCache.Clear();
+            _blockBitcastCache.Clear();
             base.AddLabel(label);
         }
 
         public void ClearBlockLocalCache()
         {
             _blockLocalCache.Clear();
+            _blockRoAccessChainCache.Clear();
+            _blockBitcastCache.Clear();
+        }
+
+        public Instruction GetOrAddRoAccessChain(
+            Spv.Specification.StorageClass storageClass,
+            AggregateType varType,
+            Instruction baseObj,
+            Instruction e0)
+        {
+            if (baseObj != null && e0 != null &&
+                baseObj.Id != Instruction.InvalidId && e0.Id != Instruction.InvalidId)
+            {
+                var key = (baseObj.Id, varType, (byte)1, e0.Id, 0u, 0u);
+                if (_blockRoAccessChainCache.TryGetValue(key, out Instruction cached))
+                {
+                    return cached;
+                }
+
+                Instruction ptr = AccessChain(TypePointer(storageClass, GetType(varType)), baseObj, e0);
+                if (ptr.Id != Instruction.InvalidId)
+                {
+                    _blockRoAccessChainCache[key] = ptr;
+                }
+
+                return ptr;
+            }
+
+            return AccessChain(TypePointer(storageClass, GetType(varType)), baseObj, e0);
+        }
+
+        public Instruction GetOrAddRoAccessChain(
+            Spv.Specification.StorageClass storageClass,
+            AggregateType varType,
+            Instruction baseObj,
+            Instruction e0,
+            Instruction e1)
+        {
+            if (baseObj != null && e0 != null && e1 != null &&
+                baseObj.Id != Instruction.InvalidId && e0.Id != Instruction.InvalidId && e1.Id != Instruction.InvalidId)
+            {
+                var key = (baseObj.Id, varType, (byte)2, e0.Id, e1.Id, 0u);
+                if (_blockRoAccessChainCache.TryGetValue(key, out Instruction cached))
+                {
+                    return cached;
+                }
+
+                Instruction ptr = AccessChain(TypePointer(storageClass, GetType(varType)), baseObj, e0, e1);
+                if (ptr.Id != Instruction.InvalidId)
+                {
+                    _blockRoAccessChainCache[key] = ptr;
+                }
+
+                return ptr;
+            }
+
+            return AccessChain(TypePointer(storageClass, GetType(varType)), baseObj, e0, e1);
+        }
+
+        public Instruction GetOrAddRoAccessChain(
+            Spv.Specification.StorageClass storageClass,
+            AggregateType varType,
+            Instruction baseObj,
+            Instruction e0,
+            Instruction e1,
+            Instruction e2)
+        {
+            if (baseObj != null && e0 != null && e1 != null && e2 != null &&
+                baseObj.Id != Instruction.InvalidId && e0.Id != Instruction.InvalidId && e1.Id != Instruction.InvalidId && e2.Id != Instruction.InvalidId)
+            {
+                var key = (baseObj.Id, varType, (byte)3, e0.Id, e1.Id, e2.Id);
+                if (_blockRoAccessChainCache.TryGetValue(key, out Instruction cached))
+                {
+                    return cached;
+                }
+
+                Instruction ptr = AccessChain(TypePointer(storageClass, GetType(varType)), baseObj, e0, e1, e2);
+                if (ptr.Id != Instruction.InvalidId)
+                {
+                    _blockRoAccessChainCache[key] = ptr;
+                }
+
+                return ptr;
+            }
+
+            return AccessChain(TypePointer(storageClass, GetType(varType)), baseObj, e0, e1, e2);
         }
 
         public void EnterBlock(AstBlock block)
@@ -425,6 +519,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             };
         }
 
+        private static bool IsScalar32(AggregateType type)
+        {
+            return type is AggregateType.FP32 or AggregateType.S32 or AggregateType.U32;
+        }
+
         public Instruction BitcastIfNeeded(AggregateType dstType, AggregateType srcType, Instruction value)
         {
             if (dstType == srcType)
@@ -442,6 +541,40 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 Instruction intFalse = Constant(TypeS32(), IrConsts.False);
 
                 return BitcastIfNeeded(dstType, AggregateType.S32, Select(TypeS32(), value, intTrue, intFalse));
+            }
+            else if (IsScalar32(dstType) &&
+                     IsScalar32(srcType) &&
+                     value != null &&
+                     value.Id != Instruction.InvalidId &&
+                     value.Opcode != Spv.Specification.Op.OpLoad &&
+                     value.Opcode != Spv.Specification.Op.OpSelect)
+            {
+                if (_bitcastOrigin.TryGetValue(value.Id, out var orig) &&
+                    orig.SrcVal.Opcode != Spv.Specification.Op.OpLoad &&
+                    orig.SrcVal.Opcode != Spv.Specification.Op.OpSelect)
+                {
+                    if (orig.SrcType == dstType)
+                    {
+                        return orig.SrcVal;
+                    }
+
+                    srcType = orig.SrcType;
+                    value = orig.SrcVal;
+                }
+
+                if (_blockBitcastCache.TryGetValue((value.Id, dstType), out Instruction cached))
+                {
+                    return cached;
+                }
+
+                Instruction bc = Bitcast(GetType(dstType, 1), value);
+                if (bc.Id != Instruction.InvalidId)
+                {
+                    _bitcastOrigin[bc.Id] = (srcType, value);
+                    _blockBitcastCache[(value.Id, dstType)] = bc;
+                }
+
+                return bc;
             }
             else
             {

@@ -15,7 +15,7 @@ GAME_DEP = $(GAME_H) .last_game
 
 # The host's shaders compiled for the Mac (host_msl_gen.h, made by the host Makefile from dm/gfx/msl; nvn/host_msl.m loads them)
 MSL_H = ../../host/gen/msl-macosx/host_msl_gen.h
-CFLAGS=-O1 -g -Wall -Wno-unused-function -I../nvn/include -I$(dir $(GAME_H)) -I$(dir $(MSL_H))
+CFLAGS=-O1 -g -Wall -Wno-unused-function -DDM_ZSTD=1 -I../../third_party/zstd -I../nvn/include -I$(dir $(GAME_H)) -I$(dir $(MSL_H))
 GFX=$(filter-out ../nvn/hle_nvn.c,$(sort $(wildcard ../nvn/*.c ../nvn/*.m ../nvn/*.S ../tex/*.c ../tex/*.m)))
 GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) $(GAME_DEP) $(MSL_H)
 .DEFAULT_GOAL := t_nvn   # the profile header rule comes first, so keep the default goal as before
@@ -32,8 +32,10 @@ FW=-framework Metal -framework MetalFX -framework Foundation -framework IOKit -f
 # Host crash.c is linked in as well: the write-protect unit tests go through the same page-fault hook as production
 # t_mtl4.h: the fixtures' Metal 4 command buffers and pipelines (the host's one-off command buffers when nvn_mtl.m is included, a queue of their own otherwise)
 # Tests that #include nvn_mtl.m link the rest of the NVN layer beside it (hle_nvn.c: memory pools, sparse pools, serials) and the host's large stack, with weak stubs of what they need of the host (t_host_stubs.c)
-MTL_T_DEP=../nvn/hle_nvn.c ../../host/dm_spin.h ../../host/dm_line.h ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H) t_mtl4.h
-MTL_T_SRC=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX))
+zstddeclib.o: ../../third_party/zstd/zstddeclib.c
+	clang -O2 -g -Wno-unused-function -Wno-unused-const-variable -I../../third_party/zstd -c $< -o $@
+MTL_T_DEP=../nvn/hle_nvn.c ../../host/dm_spin.h ../../host/dm_line.h ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H) t_mtl4.h zstddeclib.o
+MTL_T_SRC=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) zstddeclib.o
 # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
 # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
 # runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_link_ticks_screen, t_gpu_lost_front, t_framewg_count, t_acq_pace_hold,
@@ -1771,6 +1773,14 @@ t_w29_framegen_hud: t_w29_framegen_hud.m t_present_rescue_focus.c ../nvn/nvn_fra
 check_t_w29_framegen_hud: t_w29_framegen_hud
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w29_framegen_hud
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w29_framegen_hud
+
+# Wave 30 Track 2 FrameGen Ping-Ponged Temporal ME Predictor and Stationary-Frame GPU Bypass
+t_w30_framegen_temporal: t_w30_framegen_temporal.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w30_framegen_temporal.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w30_framegen_temporal
+check_t_w30_framegen_temporal: t_w30_framegen_temporal
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w30_framegen_temporal
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w30_framegen_temporal
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

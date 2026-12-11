@@ -37,6 +37,12 @@ static int arr_len(NSString *ty, NSString **el) {
 
 // Whether a storage buffer binding may be written: current B reflection carries the translator's write flag ("rw"); old samples without it fall back to SPIRV-Cross's const device qualifier.
 static int sbuf_rw(NSDictionary *b) { id rw = b[@"rw"]; if (rw) return [rw boolValue]; id ty = b[@"msl_type"]; return !([ty isKindOfClass:[NSString class]] && [ty hasPrefix:@"const "]); }
+static inline int hex_nib(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
 
 const nvn_refl_fc nvn_refl_fc_none;
 const nvn_refl_uv nvn_refl_uv_none = { .uv_attr = { [0 ... 31] = -1 }, .uv_aff_attr = { [0 ... 31] = -1 } };
@@ -208,10 +214,21 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         for (int i = 0; i < o->nb; i++) { if (o->b[i].kind == NVN_RB_DRV0) o->drv_read[0] = 1; else if (o->b[i].kind == NVN_RB_DRV2) o->drv_read[2] = 1; }
         NSArray *uf = j[@"drv_unfillable"];
         if ([uf isKindOfClass:[NSArray class]] && uf.count) FAIL("reads driver-bank locations at run time that the replay layer cannot fill: %s", [[uf componentsJoinedByString:@" "] UTF8String]);
-        NSString *c1 = j[@"c1"];
+        id c1_obj = j[@"c1"];
+        if (c1_obj && ![c1_obj isKindOfClass:[NSString class]]) FAIL("c1 is not a hex string");
+        NSString *c1 = c1_obj;
         if (c1.length % 2 || c1.length / 2 > 0xffff) FAIL("c1 is %lu bytes: over the limit or an odd hex length", (unsigned long)c1.length / 2);
-        if (c1.length && !(o->c1 = malloc(c1.length / 2))) FAIL("c1 allocation of %lu bytes failed", (unsigned long)c1.length / 2);
-        if (c1.length) { o->has_c1 = 1; o->c1_len = (uint16_t)(c1.length / 2); for (unsigned i = 0; i < o->c1_len; i++) o->c1[i] = (uint8_t)strtoul([[c1 substringWithRange:NSMakeRange(2 * i, 2)] UTF8String], NULL, 16); }
+        if (c1.length) {
+            const char *hex = c1.UTF8String;
+            if (!hex || strlen(hex) != c1.length) FAIL("c1 has non-ASCII or embedded NUL byte");
+            if (!(o->c1 = malloc(c1.length / 2))) FAIL("c1 allocation of %lu bytes failed", (unsigned long)c1.length / 2);
+            o->has_c1 = 1; o->c1_len = (uint16_t)(c1.length / 2);
+            for (unsigned i = 0; i < o->c1_len; i++) {
+                int hi = hex_nib((unsigned char)hex[2 * i]), lo = hex_nib((unsigned char)hex[2 * i + 1]);
+                if ((hi | lo) < 0) FAIL("c1 has invalid hex digit at byte %u", i);
+                o->c1[i] = (uint8_t)((hi << 4) | lo);
+            }
+        }
         for (NSDictionary *v in j[@"vertex_inputs"]) {   // [[attribute(n)]]: n is the NVN vertex attribute number
             int loc = [v[@"location"] intValue]; NSString *t = v[@"msl_type"];
             if (loc < 0 || loc >= NVN_REFL_MAXV || o->nv >= NVN_REFL_MAXV) FAIL("B vertex input %d out of range", loc);

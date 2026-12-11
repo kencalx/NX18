@@ -2354,6 +2354,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 inputsCount--;
             }
 
+            bool cacheRoAccessChain = !isStoreOrAtomic &&
+                storageKind is StorageKind.ConstantBuffer or StorageKind.Input or StorageKind.InputPerPatch &&
+                baseObj != context.IndexedFragmentInputArray;
+
             SpvInstruction e0, e1, e2;
             SpvInstruction pointer;
 
@@ -2364,18 +2368,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     break;
                 case 1:
                     e0 = context.Get(AggregateType.S32, operation.GetSource(srcIndex++));
-                    pointer = context.AccessChain(context.TypePointer(storageClass, context.GetType(varType)), baseObj, e0);
+                    pointer = cacheRoAccessChain
+                        ? context.GetOrAddRoAccessChain(storageClass, varType, baseObj, e0)
+                        : context.AccessChain(context.TypePointer(storageClass, context.GetType(varType)), baseObj, e0);
                     break;
                 case 2:
                     e0 = context.Get(AggregateType.S32, operation.GetSource(srcIndex++));
                     e1 = context.Get(AggregateType.S32, operation.GetSource(srcIndex++));
-                    pointer = context.AccessChain(context.TypePointer(storageClass, context.GetType(varType)), baseObj, e0, e1);
+                    pointer = cacheRoAccessChain
+                        ? context.GetOrAddRoAccessChain(storageClass, varType, baseObj, e0, e1)
+                        : context.AccessChain(context.TypePointer(storageClass, context.GetType(varType)), baseObj, e0, e1);
                     break;
                 case 3:
                     e0 = context.Get(AggregateType.S32, operation.GetSource(srcIndex++));
                     e1 = context.Get(AggregateType.S32, operation.GetSource(srcIndex++));
                     e2 = context.Get(AggregateType.S32, operation.GetSource(srcIndex++));
-                    pointer = context.AccessChain(context.TypePointer(storageClass, context.GetType(varType)), baseObj, e0, e1, e2);
+                    pointer = cacheRoAccessChain
+                        ? context.GetOrAddRoAccessChain(storageClass, varType, baseObj, e0, e1, e2)
+                        : context.AccessChain(context.TypePointer(storageClass, context.GetType(varType)), baseObj, e0, e1, e2);
                     break;
                 default:
                     SpvInstruction[] indexes = new SpvInstruction[inputsCount];

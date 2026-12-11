@@ -20598,28 +20598,148 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     if (f.functionConstantsDictionary[@"dm_border_off"]) { BOOL yes = YES; [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_BORDER_FC]; }
     MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv; return sd;
 }
+// Scoped metadata and bounded library cache shared across a single prebuild or bundle probe (DmPreCache): holds only the ~48 B of fields pre_desc_ex reads instead of
+// retaining full reflection dictionaries, and keeps at most PRE_LIB_CACHE decoded MTLLibrary objects in a FIFO ring. Negative lookups (missing files) are never cached so
+// pre_lib_absent counts every pair referencing an absent file identically to uncached runs; the cache dies when its enclosing call finishes (zero steady-state RAM)
+enum { PRE_LIB_CACHE = 256 };
+@interface DmPreMeta : NSObject {
+@public
+    BOOL chain_ok, mesh_stage, pull, has_vinputs, layer_out, prim_id;
+    NSString *ventry_gl, *ventry_zero, *fentry_default;
+}
+@end
+@implementation DmPreMeta @end
+@interface DmPreCache : NSObject {
+@public
+    os_unfair_lock lk;
+    NSMutableDictionary<NSString *, DmPreMeta *> *meta;
+    NSMutableDictionary<NSString *, id<MTLLibrary>> *libs;
+    NSString *ring[PRE_LIB_CACHE];
+    int ring_at;
+    uint64_t meta_hits, meta_misses, lib_hits, lib_misses;
+}
+@end
+@implementation DmPreCache
+- (instancetype)init {
+    if (!(self = [super init])) return nil;
+    lk = OS_UNFAIR_LOCK_INIT;
+    meta = [NSMutableDictionary dictionary];
+    libs = [NSMutableDictionary dictionaryWithCapacity:PRE_LIB_CACHE];
+    return self;
+}
+@end
 static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
+static DmPreMeta *pre_meta_parse(NSDictionary *j) {
+    if (![j isKindOfClass:[NSDictionary class]]) return nil;
+    DmPreMeta *m = [DmPreMeta new];
+    m->chain_ok = [j[@"chain"] isEqual:@DMSH_CHAIN];
+    m->mesh_stage = (j[@"mesh_stage"] != nil);
+    m->pull = [j[@"pull"] isKindOfClass:[NSDictionary class]];
+    NSString *e0 = j[@"entry"];
+    m->ventry_gl = m->pull ? side_entry(j[@"pull"], @"entry", e0) : e0;
+    NSString *ez = j[@"entry_z"];
+    m->ventry_zero = ez ? (m->pull ? side_entry(j[@"pull"], @"entry_z", ez) : ez) : m->ventry_gl;
+    m->fentry_default = e0 ?: @"main0";
+    m->has_vinputs = ([j[@"vertex_inputs"] count] != 0);
+    m->layer_out = [j[@"layer_out"] boolValue];
+    NSDictionary *fr = j[@"raster"];
+    m->prim_id = [fr isKindOfClass:[NSDictionary class]] && [fr[@"primitive_id"] intValue] != 0;
+    return m;
+}
+static DmPreMeta *pre_meta(NSString *key, DmPreCache *cache) {
+    if (!key) return nil;
+    if (cache) {
+        os_unfair_lock_lock(&cache->lk);
+        DmPreMeta *m = cache->meta[key];
+        if (m) {
+            cache->meta_hits++;
+            os_unfair_lock_unlock(&cache->lk);
+            return m;
+        }
+        cache->meta_misses++;
+        os_unfair_lock_unlock(&cache->lk);
+    }
+    DmPreMeta *m = nil;
+    @autoreleasepool {
+        NSDictionary *j = pre_json(key);
+        if (j) m = pre_meta_parse(j);
+    }
+    if (m && cache) {
+        __attribute__((objc_precise_lifetime)) DmPreMeta *stale = nil;
+        os_unfair_lock_lock(&cache->lk);
+        DmPreMeta *existing = cache->meta[key];
+        if (existing) { stale = m; m = existing; }
+        else cache->meta[key] = m;
+        os_unfair_lock_unlock(&cache->lk);
+        (void)stale;
+    }
+    return m;
+}
+static id<MTLLibrary> pre_lib_get(DmPreCache *cache, NSString *name) {
+    if (!cache || !name) return nil;
+    os_unfair_lock_lock(&cache->lk);
+    id<MTLLibrary> lib = cache->libs[name];
+    if (lib) cache->lib_hits++;
+    else cache->lib_misses++;
+    os_unfair_lock_unlock(&cache->lk);
+    return lib;
+}
+static id<MTLLibrary> pre_lib_put(DmPreCache *cache, NSString *name, id<MTLLibrary> lib) {
+    if (!cache || !name || !lib) return lib;
+    __attribute__((objc_precise_lifetime)) id<MTLLibrary> dropped = nil;
+    __attribute__((objc_precise_lifetime)) NSString *evict = nil;
+    os_unfair_lock_lock(&cache->lk);
+    id<MTLLibrary> existing = cache->libs[name];
+    if (existing) {
+        os_unfair_lock_unlock(&cache->lk);
+        return existing;
+    }
+    evict = cache->ring[cache->ring_at];
+    if (evict) {
+        dropped = cache->libs[evict];
+        [cache->libs removeObjectForKey:evict];
+    }
+    cache->ring[cache->ring_at] = name;
+    cache->ring_at = (cache->ring_at + 1) % PRE_LIB_CACHE;
+    cache->libs[name] = lib;
+    os_unfair_lock_unlock(&cache->lk);
+    (void)dropped; (void)evict;
+    return lib;
+}
 // The base of one pair as the draws make it (pso_desc_pull / pso_desc), or nil when the pair is left to the draws. Call inside an autorelease pool. A pair with no pixel key
 // (a line "<vertex key><TAB>" in a pair list) is a depth-only program's: its base takes the host's empty fragment (nop_fragment), as pso_desc4 gives such a draw. fe, samples and
 // a2c: a stand-in of the bundle's standins.tsv (pso_offline.py plan_standins), the pulling base of a pair a prewarm row draws with: the fragment entry its targets call for (nil:
 // the shader's own), its sample count and alpha to coverage, as pso_desc_pull describes such a draw's pipeline
-static MTL4RenderPipelineDescriptor *pre_desc_ex(NSString *vk, NSString *fk, int zero, NSString *fe, NSUInteger samples, int a2c) {
+static MTL4RenderPipelineDescriptor *pre_desc_ex_c(NSString *vk, NSString *fk, int zero, NSString *fe, NSUInteger samples, int a2c, DmPreCache *cache) {
     int depth = !fk.length;
-    NSDictionary *vj = pre_json(vk), *fj = depth ? @{} : pre_json(fk);
-    if ((!vj && pre_lib_absent(vk, @"_b.json")) || (!fj && pre_lib_absent(fk, @"_b.json"))) return nil;
-    if (!vj || !fj || ![vj[@"chain"] isEqual:@DMSH_CHAIN] || (!depth && ![fj[@"chain"] isEqual:@DMSH_CHAIN])) return nil;
-    if (vj[@"mesh_stage"]) return nil;   // a mesh shader's pair (shader_pairs.tsv holds them for its padding): mesh pipelines are built at the draw (nvn_geometry.inc mtk_pso), no base
-    NSString *ventry = zero && vj[@"entry_z"] ? vj[@"entry_z"] : vj[@"entry"], *fentry = fe.length ? fe : fj[@"entry"] ?: @"main0";
-    int pull = [vj[@"pull"] isKindOfClass:[NSDictionary class]];
-    if (pull) ventry = side_entry(vj[@"pull"], zero && vj[@"entry_z"] ? @"entry_z" : @"entry", ventry);   // its name in the pulling library, as shader_load gives pull_load
-    if (!pull && [vj[@"vertex_inputs"] count]) return nil;   // stage inputs and no pulling library: its pipelines need the draw's layout
-    if ([vj[@"layer_out"] boolValue]) return nil;   // writes the layer (as shader_load takes it): its pipelines take an input primitive class (pso_desc), no pulling pipeline
-    NSDictionary *fr = fj[@"raster"]; if ([fr isKindOfClass:[NSDictionary class]] && [fr[@"primitive_id"] intValue]) return nil;   // reads the primitive ID: its pipelines are built whole (pso_build_ex), no base
+    DmPreMeta *vm = pre_meta(vk, cache);
+    if (!vm && pre_lib_absent(vk, @"_b.json")) return nil;
+    DmPreMeta *fm = depth ? nil : pre_meta(fk, cache);
+    if (!depth && !fm && pre_lib_absent(fk, @"_b.json")) return nil;
+    if (!vm || (!depth && !fm) || !vm->chain_ok || (!depth && !fm->chain_ok)) return nil;
+    if (vm->mesh_stage) return nil;   // a mesh shader's pair (shader_pairs.tsv holds them for its padding): mesh pipelines are built at the draw (nvn_geometry.inc mtk_pso), no base
+    NSString *ventry = zero ? vm->ventry_zero : vm->ventry_gl, *fentry = fe.length ? fe : (fm ? fm->fentry_default : @"main0");
+    int pull = vm->pull;
+    if (!pull && vm->has_vinputs) return nil;   // stage inputs and no pulling library: its pipelines need the draw's layout
+    if (vm->layer_out) return nil;   // writes the layer (as shader_load takes it): its pipelines take an input primitive class (pso_desc), no pulling pipeline
+    if (!depth && fm->prim_id) return nil;   // reads the primitive ID: its pipelines are built whole (pso_build_ex), no base
+    NSString *vsuf = pull ? @"_bp.metallib" : @"_b.metallib";
+    NSString *vname = [vk stringByAppendingString:vsuf];
+    id<MTLLibrary> vl = cache ? pre_lib_get(cache, vname) : nil;
+    if (!vl && pre_lib_absent(vk, vsuf)) return nil;
+    NSString *fname = depth ? nil : [fk stringByAppendingString:@"_b.metallib"];
+    id<MTLLibrary> fl = (!depth && cache) ? pre_lib_get(cache, fname) : nil;
+    if (!depth && !fl && pre_lib_absent(fk, @"_b.metallib")) return nil;
     NSError *e = nil;
-    if (pre_lib_absent(vk, pull ? @"_bp.metallib" : @"_b.metallib") || (!depth && pre_lib_absent(fk, @"_b.metallib"))) return nil;
-    id<MTLLibrary> vl = lib_from_file([NSString stringWithFormat:@"%@/%@%@.metallib", g_msl_dir, vk, pull ? @"_bp" : @"_b"], &e);
-    if (!vl) return nil;
-    id<MTLLibrary> fl = depth ? nil : lib_from_file([NSString stringWithFormat:@"%@/%@_b.metallib", g_msl_dir, fk], &e);
+    if (!vl) {
+        vl = lib_from_file([NSString stringWithFormat:@"%@/%@", g_msl_dir, vname], &e);
+        if (!vl) return nil;
+        if (cache) vl = pre_lib_put(cache, vname, vl);
+    }
+    if (!depth && !fl) {
+        fl = lib_from_file([NSString stringWithFormat:@"%@/%@", g_msl_dir, fname], &e);
+        if (fl && cache) fl = pre_lib_put(cache, fname, fl);
+    }
     MTL4FunctionDescriptor *vf = pre_fn(vl, ventry), *ff = depth ? fn4_of(nop_fragment()) : fl ? pre_fn(fl, fentry) : nil;
     if (!vf || !ff) return nil;
     MTL4RenderPipelineDescriptor *m = [MTL4RenderPipelineDescriptor new];
@@ -20631,12 +20751,16 @@ static MTL4RenderPipelineDescriptor *pre_desc_ex(NSString *vk, NSString *fk, int
         a.rgbBlendOperation = a.alphaBlendOperation = MTLBlendOperationUnspecialized; }
     return m;
 }
-static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) { return pre_desc_ex(vk, fk, zero, nil, 1, 0); }
+static MTL4RenderPipelineDescriptor *pre_desc_ex(NSString *vk, NSString *fk, int zero, NSString *fe, NSUInteger samples, int a2c) {
+    return pre_desc_ex_c(vk, fk, zero, fe, samples, a2c, nil);
+}
+static MTL4RenderPipelineDescriptor *pre_desc_c(NSString *vk, NSString *fk, int zero, DmPreCache *cache) { return pre_desc_ex_c(vk, fk, zero, nil, 1, 0, cache); }
+static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) { return pre_desc_ex_c(vk, fk, zero, nil, 1, 0, nil); }
 // → 1 when another capture has one of its shader functions (fn_claim; never waited for here): the pair is not built, l->k and l->n name its functions (the prebuild puts it back)
-static int pre_pair(NSString *vk, NSString *fk, int zero, PreLater *l) {
+static int pre_pair_c(NSString *vk, NSString *fk, int zero, PreLater *l, DmPreCache *cache) {
     @autoreleasepool {
         if (g_pre_known.count && g_pre_known[[NSString stringWithFormat:@"%@\t%@", vk, fk]]) { g_pre_skipped++; g_pre_known_n++; return 0; }
-        MTL4RenderPipelineDescriptor *m = pre_desc(vk, fk, zero);
+        MTL4RenderPipelineDescriptor *m = pre_desc_c(vk, fk, zero, cache);
         if (!m) { g_pre_skipped++; return 0; }
         id<MTL4Archive> from = nil;
         if (arch_lookup_in(m, 0, NULL, &from)) { g_pre_archived++; pre_credit(from); return 0; }
@@ -20652,6 +20776,7 @@ static int pre_pair(NSString *vk, NSString *fk, int zero, PreLater *l) {
     }
     return 0;
 }
+static int pre_pair(NSString *vk, NSString *fk, int zero, PreLater *l) { return pre_pair_c(vk, fk, zero, l, nil); }
 // What a prebuild covers (prebuilt.tsv): the chain version, the depth mode, and the pair lists' length in bytes and SHA-256 (first 16 hex digits). dm/gfx/tools/pso_offline.py writes
 // the same for the archive it makes offline, from the same files
 static NSString *pre_stamp(NSString *txt, int zero) {
@@ -20738,9 +20863,10 @@ enum { STANDIN_PROBE = PRE_PROBE / 2 };
 static int standin_probe_in(id<MTL4Archive> arch, NSArray<NSArray<NSString *> *> *rows, int zero, int *probed, int *found) {
     *probed = *found = 0;
     NSUInteger n = rows.count;
+    DmPreCache *cache = [DmPreCache new];
     for (NSUInteger k = 0; k < STANDIN_PROBE && k < n; k++) @autoreleasepool {
         NSArray<NSString *> *c = rows[k * n / MIN(n, (NSUInteger)STANDIN_PROBE)];
-        MTL4RenderPipelineDescriptor *m = pre_desc_ex(c[0], c[1], zero, c[2], (NSUInteger)MAX(1, c[3].intValue), c[4].intValue != 0);
+        MTL4RenderPipelineDescriptor *m = pre_desc_ex_c(c[0], c[1], zero, c[2], (NSUInteger)MAX(1, c[3].intValue), c[4].intValue != 0, cache);
         if (!m) continue;
         (*probed)++; *found += [arch newRenderPipelineStateWithDescriptor:m error:nil] != nil;
     }
@@ -20772,12 +20898,14 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
     NSMutableArray<NSArray<NSString *> *> *cand = [NSMutableArray array];
     for (NSArray<NSString *> *p in pairs) if (![left containsObject:pre_key(@[p[0], p[1]])]) [cand addObject:p];
     uint64_t t0 = bp_now(); int probed = 0, found = 0; NSUInteger n = cand.count;
+    DmPreCache *cache = [DmPreCache new];
     for (NSUInteger k = 0; k < PRE_PROBE && k < n; k++) @autoreleasepool {
         NSArray<NSString *> *p = cand[k * n / MIN(n, (NSUInteger)PRE_PROBE)];
-        MTL4RenderPipelineDescriptor *m = pre_desc(p[0], p[1], zero);
+        MTL4RenderPipelineDescriptor *m = pre_desc_c(p[0], p[1], zero, cache);
         if (!m) continue;
         probed++; found += [g_arch_bundle newRenderPipelineStateWithDescriptor:m error:nil] != nil;
     }
+    cache = nil;
     int ok = probed > 0 && found == probed;   // skipped samples give no evidence that this system can take a base from the archive
     int cover = ok && pre_cover_only(pairs);
     atomic_store(&g_bundle_cover_only, cover);
@@ -20837,6 +20965,7 @@ static NSArray<NSNumber *> *pre_order(NSArray<NSArray<NSString *> *> *pairs) {
 static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
     shmap_load(); pso4_init();
     if ((!g_arch_bundle && !g_arch_cap) || atomic_exchange(&g_pre_running, 1)) return -1;
+    atomic_store_explicit(&g_msl_dir_state, 0, memory_order_release);   // refresh loose-folder presence once per prebuild (e.g. partial rebuilds over b-<chain>.img)
     // The pairs: shader_pairs.tsv (BNSH variations and the other readers' pairs) and pso_pairs.tsv (agl BAHS program variations, also read by vs_pad; DM_PSO_PAIRS: another path),
     // both beside the shader map
     NSString *pp = [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"shader_pairs.tsv"];
@@ -20881,8 +21010,9 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
             if (atomic_load(&g_arch_new) >= 1000) arch_flush();   // the serializer holds what it captured until written
         }
     };
+    DmPreCache *cache = [DmPreCache new];
     // a pair: built (or archived, left to the draws, failed), or put back while another capture has one of its shader functions
-    void (^one)(int) = ^(int p) { PreLater l = {.p = p}; if (pre_pair(pairs[(NSUInteger)p][0], pairs[(NSUInteger)p][1], zero, &l)) pre_later_put(&l); else pre_done(); };
+    void (^one)(int) = ^(int p) { PreLater l = {.p = p}; if (pre_pair_c(pairs[(NSUInteger)p][0], pairs[(NSUInteger)p][1], zero, &l, cache)) pre_later_put(&l); else pre_done(); };
     dispatch_group_t g = dispatch_group_create();
     for (int t = 0; t < threads; t++) dispatch_group_async(g, dispatch_get_global_queue(qos, 0), ^{
         PreLater l;
