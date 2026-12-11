@@ -20,7 +20,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             RunOptimizationPasses(context.Blocks, context.ResourceManager);
 
-            if (FtzOptimizer.RunPass(context.Blocks))
+            if (FtzOptimizer.RunPass(context.Blocks) | AlgebraicOptimizer.RunPass(context.Blocks))
             {
                 RunOptimizationPasses(context.Blocks, context.ResourceManager);
             }
@@ -80,7 +80,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // Run optimizations one last time to remove any code that is now optimizable after above passes.
             RunOptimizationPasses(context.Blocks, context.ResourceManager);
 
-            if (FtzOptimizer.RunPass(context.Blocks))
+            if (FtzOptimizer.RunPass(context.Blocks) | AlgebraicOptimizer.RunPass(context.Blocks))
             {
                 RunOptimizationPasses(context.Blocks, context.ResourceManager);
             }

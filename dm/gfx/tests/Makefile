@@ -1764,6 +1764,14 @@ check_t_w28_framegen_perf: t_w28_framegen_perf
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w28_framegen_perf
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w28_framegen_perf
 
+# Wave 29 Track B FrameGen Static-HUD Ghosting Guard, FP16 Texture Diet, and Inline Scene-Cut Verdict
+t_w29_framegen_hud: t_w29_framegen_hud.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w29_framegen_hud.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w29_framegen_hud
+check_t_w29_framegen_hud: t_w29_framegen_hud
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w29_framegen_hud
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w29_framegen_hud
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

@@ -2,12 +2,12 @@
 // Compiled offline at build time via host_msl.py (-std=metal4.1) so frame generation never calls newLibraryWithSource: at run time.
 // Kernels:
 //   fg_resample_motion  -- resamples full-resolution DLSS or aspect-matched engine velocity buffers into input-size RG16F motion
-//   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2) with threadgroup memory reduction
+//   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2, half writes) with threadgroup memory reduction
 //   fg_me_coarse        -- fixed 8x8 coarse L2 block match (register-cached half3 3x3 patch + exact L1 branch-and-bound + simd_sum stats)
-//   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics
-//   fg_me_refine_l1     -- L1 candidate + local refinement with half3 patch cache, branch-and-bound pruning, and parabolic sub-texel fit
-//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with half3 patch cache and branch-and-bound pruning
-//   fg_me_cut_guard     -- replaces ghosted MetalFX output with clean F(n) when GPU scene-cut detector triggers
+//   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
+//   fg_me_refine_l1     -- L1 candidate + local refinement with inline scene-cut verdict, half3 patch cache, branch-and-bound pruning, and parabolic sub-texel fit
+//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with static-HUD ghosting guard, half3 patch cache, and branch-and-bound pruning
+//   fg_me_cut_guard     -- replaces ghosted MetalFX output with clean F(n) when inline GPU scene-cut detector triggers
 #include <metal_stdlib>
 using namespace metal;
 
@@ -58,9 +58,17 @@ static inline float fg_sad3x3_cached(
   return float(d.x + d.y + d.z) * (1.0f / 9.0f);
 }
 
+static inline bool fg_stat_is_cut(uint tot, uint sum, uint hi) {
+  if (tot == 0u) return false;
+  float inv_tot = 1.0f / float(tot);
+  float mean_sad = float(sum) * (inv_tot * (1.0f / 256.0f));
+  float hi_frac = float(hi) * inv_tot;
+  return mean_sad > 0.18f && hi_frac > 0.55f;
+}
+
 kernel void fg_resample_motion(
     texture2d<float, access::sample> src [[texture(0)]],
-    texture2d<float, access::write> dst [[texture(1)]],
+    texture2d<half, access::write> dst [[texture(1)]],
     sampler samp [[sampler(0)]],
     constant FgRsParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]) {
@@ -68,14 +76,14 @@ kernel void fg_resample_motion(
   float2 uv = float2(p.mox + (float(gid.x) + 0.5f) * p.sx, p.moy + (float(gid.y) + 0.5f) * p.sy) * float2(p.inv_sw, p.inv_sh);
   uv = clamp(uv, float2(p.min_u, p.min_v), float2(p.max_u, p.max_v));
   float2 v = src.sample(samp, uv, level(0)).xy;
-  dst.write(float4(v.x, v.y, 0.0f, 0.0f), gid);
+  dst.write(half4(half(v.x), half(v.y), 0.0h, 0.0h), gid);
 }
 
 kernel void fg_me_pyramid(
     texture2d<float, access::sample> col [[texture(0)]],
-    texture2d<float, access::write> l0 [[texture(1)]],
-    texture2d<float, access::write> l1 [[texture(2)]],
-    texture2d<float, access::write> l2 [[texture(3)]],
+    texture2d<half, access::write> l0 [[texture(1)]],
+    texture2d<half, access::write> l1 [[texture(2)]],
+    texture2d<half, access::write> l2 [[texture(3)]],
     sampler samp [[sampler(0)]],
     constant FgMeParams &p [[buffer(0)]],
     uint2 tg [[threadgroup_position_in_grid]],
@@ -89,7 +97,7 @@ kernel void fg_me_pyramid(
   half y = half(saturate(dot(rgb, float3(0.299f, 0.587f, 0.114f))));
   tg_l0[tid.y][tid.x] = y;
   if (gx < p.w0 && gy < p.h0) {
-    l0.write(float4(float(y), 0.0f, 0.0f, 0.0f), uint2(gx, gy));
+    l0.write(half4(y, 0.0h, 0.0h, 0.0h), uint2(gx, gy));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint l1_w = l1.get_width(), l1_h = l1.get_height();
@@ -101,7 +109,7 @@ kernel void fg_me_pyramid(
                            + tg_l0[tid.y * 2u + 1u][tid.x * 2u + 1u]);
     tg_l1[tid.y][tid.x] = v1;
     if (g1.x < l1_w && g1.y < l1_h) {
-      l1.write(float4(float(v1), 0.0f, 0.0f, 0.0f), g1);
+      l1.write(half4(v1, 0.0h, 0.0h, 0.0h), g1);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -114,7 +122,7 @@ kernel void fg_me_pyramid(
       uint r0 = min(g2.y * 2u, l1_h - 1u) - tg.y * 8u;
       uint r1 = min(g2.y * 2u + 1u, l1_h - 1u) - tg.y * 8u;
       half v2 = half(0.25f) * (tg_l1[r0][c0] + tg_l1[r0][c1] + tg_l1[r1][c0] + tg_l1[r1][c1]);
-      l2.write(float4(float(v2), 0.0f, 0.0f, 0.0f), g2);
+      l2.write(half4(v2, 0.0h, 0.0h, 0.0h), g2);
     }
   }
 }
@@ -122,7 +130,7 @@ kernel void fg_me_pyramid(
 kernel void fg_me_coarse(
     texture2d<half, access::read> cur_l2 [[texture(0)]],
     texture2d<half, access::read> prev_l2 [[texture(1)]],
-    texture2d<float, access::write> m2 [[texture(2)]],
+    texture2d<half, access::write> m2 [[texture(2)]],
     device FgMeStatMut *stat [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]],
     uint li [[thread_index_in_threadgroup]],
@@ -166,7 +174,7 @@ kernel void fg_me_coarse(
         }
       }
     }
-    m2.write(float4(float(best_d.x), float(best_d.y), 0.0f, 0.0f), gid);
+    m2.write(half4(half(best_d.x), half(best_d.y), 0.0h, 0.0h), gid);
     my_sad = uint(clamp(best_raw, 0.0f, 1.0f) * 256.0f + 0.5f);
     my_hi = (best_raw > 0.18f) ? 1u : 0u;
     my_tot = 1u;
@@ -203,21 +211,21 @@ kernel void fg_me_finalize_cut(
   uint tot = atomic_load_explicit(&stat->total_cnt, memory_order_relaxed);
   uint sum = atomic_load_explicit(&stat->sum_sad, memory_order_relaxed);
   uint hi = atomic_load_explicit(&stat->hi_cnt, memory_order_relaxed);
-  float mean_sad = tot > 0u ? (float(sum) / (256.0f * float(tot))) : 0.0f;
-  float hi_frac = tot > 0u ? (float(hi) / float(tot)) : 0.0f;
-  stat->cut = (tot > 0u && mean_sad > 0.18f && hi_frac > 0.55f) ? 1u : 0u;
+  stat->cut = fg_stat_is_cut(tot, sum, hi) ? 1u : 0u;
 }
 
 kernel void fg_me_refine_l1(
     texture2d<half, access::read> cur_l1 [[texture(0)]],
     texture2d<half, access::read> prev_l1 [[texture(1)]],
-    texture2d<float, access::read> m2 [[texture(2)]],
-    texture2d<float, access::write> m1 [[texture(3)]],
-    device const FgMeStatRo *stat [[buffer(0)]],
+    texture2d<half, access::read> m2 [[texture(2)]],
+    texture2d<half, access::write> m1 [[texture(3)]],
+    device FgMeStatRo *stat [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]) {
   uint w1 = cur_l1.get_width(), h1 = cur_l1.get_height();
   if (gid.x >= w1 || gid.y >= h1) return;
-  if (stat->cut != 0u) { m1.write(float4(0.0f), gid); return; }
+  bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
+  if (gid.x == 0u && gid.y == 0u) stat->cut = is_cut ? 1u : 0u;
+  if (is_cut) { m1.write(half4(0.0h), gid); return; }
   int iw1 = int(w1), ih1 = int(h1);
   int w2 = int(m2.get_width()), h2 = int(m2.get_height());
   float2 s21 = float2(float(iw1) / float(w2), float(ih1) / float(h2));
@@ -231,7 +239,7 @@ kernel void fg_me_refine_l1(
   const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
   for (int k = 0; k < 5; k++) {
     int2 q = clamp(p2 + nbs[k], int2(0), int2(w2 - 1, h2 - 1));
-    int2 d = int2(round(m2.read(uint2(q)).xy * s21));
+    int2 d = int2(round(float2(m2.read(uint2(q)).xy) * s21));
     if (d.x == 0 && d.y == 0) continue;
     float pen = 0.0015f * float(abs(d.x) + abs(d.y));
     if (pen >= best_cost) continue;
@@ -265,20 +273,23 @@ kernel void fg_me_refine_l1(
     float deny = cym - 2.0f * c0 + cyp;
     if (deny > 1e-4f) dy_sub = clamp(0.5f * (cym - cyp) / deny, -0.5f, 0.5f);
   }
-  m1.write(float4(float(best_d.x) + dx_sub, float(best_d.y) + dy_sub, 0.0f, 0.0f), gid);
+  float vx = float(best_d.x) + dx_sub;
+  float vy = float(best_d.y) + dy_sub;
+  m1.write(half4(half(vx), half(vy), 0.0h, 0.0h), gid);
 }
 
 kernel void fg_me_upsample_mot(
     texture2d<half, access::read> cur_l0 [[texture(0)]],
     texture2d<half, access::read> prev_l0 [[texture(1)]],
-    texture2d<float, access::read> m1 [[texture(2)]],
+    texture2d<half, access::read> m1 [[texture(2)]],
     depth2d<float, access::read> dep [[texture(3)]],
-    texture2d<float, access::write> mot [[texture(4)]],
+    texture2d<half, access::write> mot [[texture(4)]],
     constant FgMeParams &p [[buffer(0)]],
     device const FgMeStatRo *stat [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.iw || gid.y >= p.ih) return;
-  if (stat->cut != 0u || gid.x >= p.cw || gid.y >= p.ch) { mot.write(float4(0.0f), gid); return; }
+  bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
+  if (is_cut || gid.x >= p.cw || gid.y >= p.ch) { mot.write(half4(0.0h), gid); return; }
   float u = (float(gid.x) + 0.5f) / float(p.cw);
   float v = (float(gid.y) + 0.5f) / float(p.ch);
   int w0 = int(p.w0), h0 = int(p.h0);
@@ -293,12 +304,24 @@ kernel void fg_me_upsample_mot(
   int dstep_y = max(1, int(p.ch / max(1u, uint(h1))));
   half3 r0, r1, r2;
   fg_load3x3(cur_l0, c0, w0, h0, r0, r1, r2);
+  half3 p0, p1, p2;
+  fg_load3x3(prev_l0, c0, w0, h0, p0, p1, p2);
+  half3 a0 = abs(r0 - p0), a1 = abs(r1 - p1), a2 = abs(r2 - p2);
+  half3 d0_sum = a0 + a1 + a2;
   float2 best_v = float2(0.0f);
-  float best_cost = fg_sad3x3_cached(r0, r1, r2, prev_l0, c0, w0, h0);
+  float best_cost = float(d0_sum.x + d0_sum.y + d0_sum.z) * (1.0f / 9.0f);
+  float dc0 = float(a1.y);
+  half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
+  half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
+  float contrast = float(rmax - rmin);
+  const half thr = half(0.008f);
+  uint static_cnt = uint(a0.x <= thr) + uint(a0.y <= thr) + uint(a0.z <= thr)
+                  + uint(a1.x <= thr) + uint(a1.y <= thr) + uint(a1.z <= thr)
+                  + uint(a2.x <= thr) + uint(a2.y <= thr) + uint(a2.z <= thr);
   const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
   for (int k = 0; k < 5; k++) {
     int2 q1 = clamp(c1 + nbs[k], int2(0), int2(w1 - 1, h1 - 1));
-    float2 cand = m1.read(uint2(q1)).xy;
+    float2 cand = float2(m1.read(uint2(q1)).xy);
     float m_pen = 0.001f * (fabs(cand.x) + fabs(cand.y));
     if ((cand.x == 0.0f && cand.y == 0.0f) || m_pen >= best_cost) continue;
     float dz = 0.0f;
@@ -314,18 +337,72 @@ kernel void fg_me_upsample_mot(
     float cost = fg_sad3x3_cached(r0, r1, r2, prev_l0, c0 + d0, w0, h0) + pen;
     if (cost < best_cost) { best_cost = cost; best_v = cand; }
   }
+  if ((best_v.x != 0.0f || best_v.y != 0.0f) && dc0 <= 0.006f && contrast >= 0.18f && static_cnt >= 4u) {
+    int2 d_best = int2(round(best_v * s10));
+    int2 sp = clamp(c0 + d_best, int2(0), int2(w0 - 1, h0 - 1));
+    float dc_shift = fabs(float(r1.y - prev_l0.read(uint2(sp)).x));
+    if (dc_shift > dc0 + 0.04f) best_v = float2(0.0f);
+  }
   float sx = float(p.cw) / float(w1), sy = float(p.ch) / float(h1);
   float vx = clamp(best_v.x * sx, -float(p.cw) * 0.25f, float(p.cw) * 0.25f);
   float vy = clamp(best_v.y * sy, -float(p.ch) * 0.25f, float(p.ch) * 0.25f);
-  mot.write(float4(vx, vy, 0.0f, 0.0f), gid);
+  mot.write(half4(half(vx), half(vy), 0.0h, 0.0h), gid);
 }
 
 kernel void fg_me_cut_guard(
     texture2d<float, access::read> col_raw [[texture(0)]],
     texture2d<float, access::write> out_raw [[texture(1)]],
+    texture2d<half, access::read> cur_l0 [[texture(2)]],
+    texture2d<half, access::read> prev_l0 [[texture(3)]],
+    texture2d<half, access::read> m1 [[texture(4)]],
     device const FgMeStatRo *stat [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]) {
-  if (stat->cut == 0u) return;
-  if (gid.x >= out_raw.get_width() || gid.y >= out_raw.get_height()) return;
-  out_raw.write(col_raw.read(gid), gid);
+  uint ow = out_raw.get_width(), oh = out_raw.get_height();
+  if (gid.x >= ow || gid.y >= oh) return;
+  if (fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt)) {
+    out_raw.write(col_raw.read(gid), gid);
+    return;
+  }
+  float u = (float(gid.x) + 0.5f) / float(ow);
+  float v = (float(gid.y) + 0.5f) / float(oh);
+  int w0 = int(cur_l0.get_width()), h0 = int(cur_l0.get_height());
+  int w1 = int(m1.get_width()), h1 = int(m1.get_height());
+  int2 c0 = int2(clamp(int(u * float(w0)), 0, w0 - 1), clamp(int(v * float(h0)), 0, h0 - 1));
+  half rc = cur_l0.read(uint2(c0)).x;
+  half pc = prev_l0.read(uint2(c0)).x;
+  float dc0 = fabs(float(rc - pc));
+  if (dc0 > 0.006f) return;
+  int2 c1 = int2(clamp(int(u * float(w1)), 0, w1 - 1), clamp(int(v * float(h1)), 0, h1 - 1));
+  const int2 taps[9] = {
+    int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+    int2(-3, 0), int2(3, 0), int2(0, -3), int2(0, 3)
+  };
+  float best_mag = 0.0f;
+  float2 bg_v = float2(0.0f);
+  for (int k = 0; k < 9; k++) {
+    int2 q1 = clamp(c1 + taps[k], int2(0), int2(w1 - 1, h1 - 1));
+    float2 mv = float2(m1.read(uint2(q1)).xy);
+    float mag = fabs(mv.x) + fabs(mv.y);
+    if (mag > best_mag) { best_mag = mag; bg_v = mv; }
+  }
+  if (best_mag < 0.75f) return;
+  half3 r0, r1, r2, p0, p1, p2;
+  fg_load3x3(cur_l0, c0, w0, h0, r0, r1, r2);
+  fg_load3x3(prev_l0, c0, w0, h0, p0, p1, p2);
+  half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
+  half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
+  if (float(rmax - rmin) < 0.18f) return;
+  half3 a0 = abs(r0 - p0), a1 = abs(r1 - p1), a2 = abs(r2 - p2);
+  const half thr = half(0.008f);
+  uint static_cnt = uint(a0.x <= thr) + uint(a0.y <= thr) + uint(a0.z <= thr)
+                  + uint(a1.x <= thr) + uint(a1.y <= thr) + uint(a1.z <= thr)
+                  + uint(a2.x <= thr) + uint(a2.y <= thr) + uint(a2.z <= thr);
+  if (static_cnt < 3u) return;
+  float2 s10 = float2(float(w0) / float(w1), float(h0) / float(h1));
+  int2 d_bg = int2(round(bg_v * s10));
+  int2 sp = clamp(c0 + d_bg, int2(0), int2(w0 - 1, h0 - 1));
+  float dc_shift = fabs(float(rc - prev_l0.read(uint2(sp)).x));
+  if (dc_shift > dc0 + 0.04f) {
+    out_raw.write(col_raw.read(gid), gid);
+  }
 }

@@ -100,7 +100,7 @@ static void roundtrip_image(const char *path) {
         const img_ent *x = &m->e[k]; const char *nm = m->names + x->name;
         if (!x->type || x->nlen < 5 || memcmp(nm + x->nlen - 5, ".json", 5)) continue;
         NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)x->b];
-        if (!romfs_image_read(m->fd, d.mutableBytes, (size_t)x->b, (off_t)x->a)) continue;
+        if (romfs_image_read_ent(m, x, d.mutableBytes, (size_t)x->b, 0) != (ssize_t)x->b) continue;
         NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
         if (![j isKindOfClass:[NSDictionary class]] || ![j[@"route"] isEqual:@"B"]) continue;
         nvn_refl a = {0}, b = {0}; char ea[160] = "", eb[160] = "", why[64] = ""; uint64_t t0, b0, t1, b1;
@@ -123,6 +123,62 @@ static void roundtrip_image(const char *path) {
            "%.1f bindings on average; blocks %.1f KB fixed against %.1f KB in tails (%.0f bytes a shader against %.0f)\n", shaders, path, ok, refused, diff, own_fc, own_uv, le8, ok ? (double)nb_sum / ok : 0.0,
            fixed_bytes / 1024.0, tail_bytes / 1024.0, ok ? (double)fixed_bytes / ok : 0.0, ok ? (double)tail_bytes / ok : 0.0);
     printf("%-60s %s\n", "round trip over a real library: fixed and tail layouts agree", fail == f1 ? "✓" : "✗");
+}
+
+// Self-contained synthetic DMROMFS2 raw reflection image roundtrip: exercises romfs_image_read_ent on DMROMFS2 even without DM_REFL_IMG.
+static void roundtrip_synthetic_dmromfs2(void) {
+    int f1 = fail;
+    static const char *const names[2] = { "a_vs_b.json", "b_ps_b.json" };
+    static const char *const payloads[2] = {
+        "{\"route\":\"B\",\"stage\":\"vs\",\"bindings\":[{\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0,\"msl_name\":\"vp_c3\",\"msl_type\":\"constant vp_c3_t*\"},"
+        "{\"kind\":\"tex\",\"reg\":1,\"arg_id\":1,\"msl_name\":\"vp_t_1\",\"msl_type\":\"texture2d<float>\"}],\"raster\":{\"pos_attr\":0,\"uv_from_attr\":{\"5\":2}}}",
+        "{\"route\":\"B\",\"stage\":\"ps\",\"bindings\":[{\"kind\":\"tex\",\"reg\":1,\"arg_id\":0,\"msl_name\":\"fp_t_1\",\"msl_type\":\"texture2d<float>\"}],"
+        "\"fetch\":{\"calls\":[{\"fc\":0,\"tex_reg\":1,\"varying_locn\":3}],\"mixed_regs\":[200]}}"
+    };
+    size_t l0 = strlen(payloads[0]), l1 = strlen(payloads[1]);
+    size_t nl0 = strlen(names[0]), nl1 = strlen(names[1]);
+    uint64_t ioff = 48u + (uint64_t)l0 + (uint64_t)l1;
+    uint64_t nent = 3u;
+    uint64_t isz = nent * sizeof(img_ent) + (uint64_t)nl0 + (uint64_t)nl1;
+    NSMutableData *img = [NSMutableData dataWithLength:(NSUInteger)(ioff + isz)];
+    uint8_t *p = img.mutableBytes;
+    memcpy(p, "DMROMFS2", 8);
+    memcpy(p + 8, &ioff, 8);
+    memcpy(p + 16, &isz, 8);
+    memcpy(p + 24, &nent, 8);
+    memcpy(p + 48, payloads[0], l0);
+    memcpy(p + 48 + l0, payloads[1], l1);
+    img_ent ents[3] = {
+        { .a = 1, .b = 2, .name = 0, .nlen = 0, .type = 0, .flags = 0 },
+        { .a = 48, .b = (uint64_t)l0, .name = 0, .nlen = (uint16_t)nl0, .type = 1, .flags = 0 },
+        { .a = 48 + (uint64_t)l0, .b = (uint64_t)l1, .name = (uint32_t)nl0, .nlen = (uint16_t)nl1, .type = 1, .flags = 0 }
+    };
+    memcpy(p + ioff, ents, sizeof ents);
+    memcpy(p + ioff + sizeof ents, names[0], nl0);
+    memcpy(p + ioff + sizeof ents + nl0, names[1], nl1);
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"t_refl_dmromfs2_%d.img", (int)getpid()]];
+    BOOL wrote = [img writeToFile:path atomically:NO];
+    check("synthetic DMROMFS2: image written", 1, wrote ? 1 : 0);
+    if (wrote) {
+        romfs_img *m = romfs_image_open(path.fileSystemRepresentation);
+        check("synthetic DMROMFS2: romfs_image_open v2", 1, m != NULL && m->version == 2 && m->n == 3);
+        if (m) {
+            const img_ent *e0 = msl_image_find(m, names[0]);
+            const img_ent *e1 = msl_image_find(m, names[1]);
+            check("synthetic DMROMFS2: msl_image_find both entries", 1, e0 != NULL && e1 != NULL);
+            if (e0 && e1) {
+                char buf0[512] = {0}, buf1[512] = {0};
+                check("synthetic DMROMFS2: read_ent vs json", 1,
+                      romfs_image_read_ent(m, e0, buf0, l0, 0) == (ssize_t)l0 && memcmp(buf0, payloads[0], l0) == 0);
+                check("synthetic DMROMFS2: read_ent ps json", 1,
+                      romfs_image_read_ent(m, e1, buf1, l1, 0) == (ssize_t)l1 && memcmp(buf1, payloads[1], l1) == 0);
+            }
+            romfs_image_close(m);
+        }
+        roundtrip_image(path.fileSystemRepresentation);
+        unlink(path.fileSystemRepresentation);
+    }
+    printf("%-60s %s\n", "synthetic DMROMFS2 raw reflection image roundtrip", fail == f1 ? "✓" : "✗");
 }
 
 int main(void) { @autoreleasepool {
@@ -277,6 +333,7 @@ int main(void) { @autoreleasepool {
         printf("%-60s %s\n", "B negative control: unknown kind / missing slot", fail == f1 ? "✓" : "✗");
     }
     layout_cases(&r);
+    roundtrip_synthetic_dmromfs2();
     roundtrip_image(getenv("DM_REFL_IMG"));
     nvn_refl_free(&r);
     printf("== %d checks, %d failed, %d sample files missing (those checks skipped) ==\n", n, fail, skipped);

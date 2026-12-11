@@ -18,7 +18,7 @@ Buffers: the vertex entry's own (its argument buffer at 0, the layout block at d
 FS_SLOT, its blend state at 28 (dmsh_abi.h DMSH_BLEND_BUFFER) and the draw record at DRAW_SLOT. Usage: compose(vs_src, fs_src) -> MSL,
 raises ValueError with the reason a pair is refused.
 """
-import re
+import collections, re
 import dmsh_pull, dmsh_side
 
 DRAW_SLOT, FS_SLOT = 12, 13   # argument-table slots a pulling vertex entry leaves free (dmsh_mesh.py takes the same two)
@@ -324,11 +324,221 @@ def _strip_struct_attrs(src, name, drop_attrs):
     return src[:m.start(1)] + '\n'.join(lines) + src[m.end(1):]
 
 
+_LOCAL_WRITE_RE = re.compile(r'\b(_\d+)\b\s*(?:<<|>>|[-+*/%&|^])?=(?!=)')
+_LOCAL_MUT_RE = re.compile(r'(?:\+\+|--)\s*(_\d+)\b|\b(_\d+)\s*(?:\+\+|--)|&(_\d+)\b')
+_BI_MUT_RE = re.compile(
+    r'\bgl_(?:InstanceIndex|BaseInstance)\b\s*(?:<<|>>|[-+*/%&|^])?=(?!=)'
+    r'|(?:\+\+|--)\s*gl_(?:InstanceIndex|BaseInstance)\b'
+    r'|\bgl_(?:InstanceIndex|BaseInstance)\s*(?:\+\+|--)'
+    r'|&gl_(?:InstanceIndex|BaseInstance)\b'
+)
+_LOCAL_DECL_RE = re.compile(r'(?m)^\s*(?:const\s+)?(int|uint|float)\s+(_\d+)\s*=\s*([^;\n]+);')
+_AS_TYPE_RE = re.compile(r'as_type<\w+>')
+
+
+def _strip_parens(e):
+    e = e.strip()
+    while len(e) >= 2 and e[0] == '(':
+        try:
+            end = _close(e, 1, '(', ')')
+        except ValueError:
+            break
+        if end != len(e):
+            break
+        e = e[1:-1].strip()
+    return e
+
+
+def _match_unary_call(e):
+    """If e is `<fn>(<arg>)` with balanced parens spanning the whole expression, return (fn, arg); else (None, None)."""
+    e = _strip_parens(e)
+    m = re.match(r'^(int|uint|as_type<int>|as_type<uint>|as_type<float>)\s*\(', e)
+    if not m:
+        return None, None
+    try:
+        end = _close(e, m.end(), '(', ')')
+    except ValueError:
+        return None, None
+    if end != len(e):
+        return None, None
+    return m.group(1), e[m.end():end - 1].strip()
+
+
+def _top_level_tokens(e):
+    """Yield (idx, ch) for characters in e at depth 0 outside (), [], and as_type<...>."""
+    depth, i, n = 0, 0, len(e)
+    while i < n:
+        ch = e[i]
+        if ch in '([':
+            depth += 1
+        elif ch in ')]':
+            depth -= 1
+            if depth < 0:
+                return
+        elif depth == 0:
+            if ch == 'a':
+                m = _AS_TYPE_RE.match(e, i)
+                if m:
+                    i = m.end()
+                    continue
+            yield i, ch
+        i += 1
+
+
+def _split_top_sub(e):
+    """Split binary `lhs - rhs` at depth 0 only when `-` is the sole top-level operator of equal or looser precedence."""
+    e = _strip_parens(e)
+    sub_idx = -1
+    for i, ch in _top_level_tokens(e):
+        if ch in '+&|^?:,<>=':
+            return None
+        if ch == '-':
+            if i + 1 < len(e) and e[i + 1] in '>-=':
+                return None
+            pre = e[:i].rstrip()
+            if not pre or not (pre[-1].isalnum() or pre[-1] in '_)]'):
+                continue
+            if sub_idx >= 0:
+                return None
+            sub_idx = i
+    if sub_idx < 0:
+        return None
+    return e[:sub_idx].strip(), e[sub_idx + 1:].strip()
+
+
+def _split_top_bitand(e):
+    """Split binary `lhs & rhs` at depth 0 only when no looser operator (|, ^, &&, ||, ?:, =, ,) appears at depth 0."""
+    e = _strip_parens(e)
+    and_idx = -1
+    for i, ch in _top_level_tokens(e):
+        if ch in '|^?:,=':
+            return None
+        if ch == '&':
+            if (i + 1 < len(e) and e[i + 1] in '&=') or (i > 0 and e[i - 1] == '&'):
+                return None
+            pre = e[:i].rstrip()
+            if not pre or not (pre[-1].isalnum() or pre[-1] in '_)]'):
+                continue
+            and_idx = i
+    if and_idx < 0:
+        return None
+    return e[:and_idx].strip(), e[and_idx + 1:].strip()
+
+
+def _prove_zero_locals(fn_body, allow_bi=True):
+    """Per-function single-assignment SSA prover for locals equal to 0 under gl_InstanceIndex == gl_BaseInstance."""
+    writes = collections.Counter(m.group(1) for m in _LOCAL_WRITE_RE.finditer(fn_body))
+    mut = {m.group(1) or m.group(2) or m.group(3) for m in _LOCAL_MUT_RE.finditer(fn_body)}
+    if allow_bi and _BI_MUT_RE.search(fn_body):
+        allow_bi = False
+    decls = [
+        (m.group(1), m.group(2), m.group(3).strip())
+        for m in _LOCAL_DECL_RE.finditer(fn_body)
+        if writes[m.group(2)] == 1 and m.group(2) not in mut
+    ]
+    iid_int, bi_int, iid_fbit, bi_fbit, zero_int = set(), set(), set(), set(), set()
+
+    def is_iid_int(e, d=0):
+        if d > 8: return False
+        e = _strip_parens(e)
+        if allow_bi and e == 'gl_InstanceIndex': return True
+        if e in iid_int: return True
+        fn, arg = _match_unary_call(e)
+        if fn in ('int', 'uint'): return is_iid_int(arg, d + 1)
+        if fn in ('as_type<int>', 'as_type<uint>'): return is_iid_int(arg, d + 1) or is_iid_fbit(arg, d + 1)
+        return False
+
+    def is_bi_int(e, d=0):
+        if d > 8: return False
+        e = _strip_parens(e)
+        if allow_bi and e == 'gl_BaseInstance': return True
+        if e in bi_int: return True
+        fn, arg = _match_unary_call(e)
+        if fn in ('int', 'uint'): return is_bi_int(arg, d + 1)
+        if fn in ('as_type<int>', 'as_type<uint>'): return is_bi_int(arg, d + 1) or is_bi_fbit(arg, d + 1)
+        return False
+
+    def is_iid_fbit(e, d=0):
+        if d > 8: return False
+        e = _strip_parens(e)
+        if e in iid_fbit: return True
+        fn, arg = _match_unary_call(e)
+        if fn == 'as_type<float>': return is_iid_int(arg, d + 1) or is_iid_fbit(arg, d + 1)
+        return False
+
+    def is_bi_fbit(e, d=0):
+        if d > 8: return False
+        e = _strip_parens(e)
+        if e in bi_fbit: return True
+        fn, arg = _match_unary_call(e)
+        if fn == 'as_type<float>': return is_bi_int(arg, d + 1) or is_bi_fbit(arg, d + 1)
+        return False
+
+    def is_zero_int(e, d=0):
+        if d > 8: return False
+        e = _strip_parens(e)
+        if re.fullmatch(r'0[uU]?', e): return True
+        if e in zero_int: return True
+        fn, arg = _match_unary_call(e)
+        if fn in ('int', 'uint', 'as_type<int>', 'as_type<uint>'): return is_zero_int(arg, d + 1)
+        sub = _split_top_sub(e)
+        if sub is not None:
+            lhs, rhs = sub
+            if ((is_iid_int(lhs, d + 1) and is_bi_int(rhs, d + 1)) or
+                (is_bi_int(lhs, d + 1) and is_iid_int(rhs, d + 1)) or
+                (is_zero_int(lhs, d + 1) and is_zero_int(rhs, d + 1))):
+                return True
+        band = _split_top_bitand(e)
+        if band is not None:
+            lhs, rhs = band
+            if is_zero_int(lhs, d + 1) or is_zero_int(rhs, d + 1):
+                return True
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for ty, var, rhs in decls:
+            if ty in ('int', 'uint'):
+                if var not in zero_int and is_zero_int(rhs):
+                    zero_int.add(var); changed = True
+                elif var not in iid_int and is_iid_int(rhs):
+                    iid_int.add(var); changed = True
+                elif var not in bi_int and is_bi_int(rhs):
+                    bi_int.add(var); changed = True
+            elif ty == 'float':
+                if var not in iid_fbit and is_iid_fbit(rhs):
+                    iid_fbit.add(var); changed = True
+                elif var not in bi_fbit and is_bi_fbit(rhs):
+                    bi_fbit.add(var); changed = True
+
+    return is_zero_int
+
+
+def _iter_top_level_functions(src):
+    """Yield (start, end, body) for top-level function `{ ... }` bodies (ignoring `struct ... { ... };`)."""
+    pos, n = 0, len(src)
+    while pos < n:
+        i = src.find('{', pos)
+        if i < 0:
+            break
+        try:
+            end = _close(src, i + 1, '{', '}')
+        except ValueError:
+            break
+        after = src[end:].lstrip()
+        if not after.startswith(';'):
+            yield i, end, src[i:end]
+        pos = end
+
+
 def _is_const_zero_member(src, name):
-    """Return True iff every write to .<name> in src assigns literal 0 / 0u (or none exist) and main0_out is never non-empty brace-initialized."""
+    """Return True iff every write to .<name> in src assigns a value proven to be 0 (literal 0/0u or gl_InstanceIndex - gl_BaseInstance under instances == 1) and main0_out is never non-empty brace-initialized."""
     body = re.sub(r'\nstruct main0_out\n\{\n.*?\n\};', '', src, flags=re.S)
     if re.search(r'\bmain0_out\s*(?:\w+\s*=\s*)?\{(?!\s*\})', body):
         return False
+    fn_provers = [(s, e, _prove_zero_locals(fb)) for s, e, fb in _iter_top_level_functions(body)]
+    fallback_prover = _prove_zero_locals('', allow_bi=False)
     for m in re.finditer(rf'\.{re.escape(name)}\b', body):
         rstart = _receiver(body, m.start())
         pre = body[:rstart].rstrip()
@@ -338,7 +548,15 @@ def _is_const_zero_member(src, name):
         if re.match(r'\s*(?:\+\+|--|[+\-*/%&|^]=|<<=|>>=)', after):
             return False
         if re.match(r'\s*=(?!=)', after):
-            if not re.match(r'\s*=\s*(?:0u?|uint\(\s*0u?\s*\)|int\(\s*0\s*\))\s*;', after):
+            rhs_m = re.match(r'\s*=\s*([^;\n]+);', after)
+            if not rhs_m:
+                return False
+            prover = fallback_prover
+            for s, e, p in fn_provers:
+                if s <= m.start() < e:
+                    prover = p
+                    break
+            if not prover(rhs_m.group(1)):
                 return False
     return True
 

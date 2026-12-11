@@ -657,7 +657,7 @@ typedef struct { uint32_t sum_sad, hi_cnt, total_cnt, cut; } fg_me_stat;
 typedef struct {
     uint32_t w0, h0, iw, ih, cw, ch, dox, doy, dep_w, dep_h, rev, pad;
 } fg_me_params;
-static id<MTLComputePipelineState> g_fg_me_pso_pyr, g_fg_me_pso_coarse, g_fg_me_pso_cut, g_fg_me_pso_refine, g_fg_me_pso_up, g_fg_me_pso_guard;
+static id<MTLComputePipelineState> g_fg_me_pso_pyr, g_fg_me_pso_coarse, g_fg_me_pso_refine, g_fg_me_pso_up, g_fg_me_pso_guard;
 static id<MTL4ArgumentTable> g_fg_me_at;
 static id<MTLSamplerState> g_fg_me_samp;
 static int g_fg_me_init_state;   // 0 uninit, 1 ok, 2 failed
@@ -679,13 +679,13 @@ static int fg_me_init(void) {
         MLOG("[RED] frame generation: cannot load precompiled host GPU motion estimator library: %s", e ? e.localizedDescription.UTF8String : "no error given");
         return 0;
     }
-    static NSString *const names[6] = {
-        @"fg_me_pyramid", @"fg_me_coarse", @"fg_me_finalize_cut",
+    static NSString *const names[5] = {
+        @"fg_me_pyramid", @"fg_me_coarse",
         @"fg_me_refine_l1", @"fg_me_upsample_mot", @"fg_me_cut_guard"
     };
-    static const int use_simd[6] = { 1, 1, 0, 0, 0, 0 };
-    id<MTLComputePipelineState> psos[6] = {nil};
-    for (int i = 0; i < 6; i++) {
+    static const int use_simd[5] = { 1, 1, 0, 0, 0 };
+    id<MTLComputePipelineState> psos[5] = {nil};
+    for (int i = 0; i < 5; i++) {
         psos[i] = use_simd[i] ? host_msl_cps_simd(comp, lib, names[i], nil, &e)
                               : host_msl_cps(comp, lib, names[i], nil, &e);
         if (!psos[i]) {
@@ -707,8 +707,8 @@ static int fg_me_init(void) {
         MLOG("[RED] frame generation: cannot create host GPU motion estimator table/sampler: %s", e ? e.localizedDescription.UTF8String : "no error given");
         return 0;
     }
-    g_fg_me_pso_pyr = psos[0]; g_fg_me_pso_coarse = psos[1]; g_fg_me_pso_cut = psos[2];
-    g_fg_me_pso_refine = psos[3]; g_fg_me_pso_up = psos[4]; g_fg_me_pso_guard = psos[5];
+    g_fg_me_pso_pyr = psos[0]; g_fg_me_pso_coarse = psos[1];
+    g_fg_me_pso_refine = psos[2]; g_fg_me_pso_up = psos[3]; g_fg_me_pso_guard = psos[4];
     g_fg_me_at = at; g_fg_me_samp = samp; g_fg_me_init_state = 1;
     MLOG("frame generation: host Metal 4 GPU hierarchical luma+depth motion estimator & scene-cut guard initialized (DM_FRAMEGEN_HOST_MOTION=1)");
     return 1;
@@ -1189,12 +1189,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [ce setComputePipelineState:g_fg_me_pso_coarse];
             [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[2] + 7) / 8, ((NSUInteger)me_h[2] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Finalize scene-cut verdict (1 thread)
-            [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:0];
-            [ce setComputePipelineState:g_fg_me_pso_cut];
-            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Refine on L1 with parabolic sub-texel fit
+            // Refine on L1 with inline scene-cut verdict and parabolic sub-texel fit
             [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:0];
             [at setTexture:g_fg_me_l1[me_prev_slot].gpuResourceID atIndex:1];
             [at setTexture:g_fg_me_m2.gpuResourceID atIndex:2];
@@ -1233,6 +1228,9 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [ce setArgumentTable:at];
             [at setTexture:col_raw.gpuResourceID atIndex:0];
             [at setTexture:g_fg_out_raw.gpuResourceID atIndex:1];
+            [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:2];
+            [at setTexture:g_fg_me_l0[me_prev_slot].gpuResourceID atIndex:3];
+            [at setTexture:g_fg_me_m1.gpuResourceID atIndex:4];
             [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:0];
             fg_me_dispatch_2d(ce, g_fg_me_pso_guard, r[2], r[3]);
             if (partial) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];

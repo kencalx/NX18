@@ -1,7 +1,8 @@
 // A file inside a game's shader library image, <DM_MSL_DIR>/b-<chain>.img (dm/tools/shader_lib.py).
 // The image is one flat folder in DMROMFS1 (raw mmap) or DMROMFS2 (optional Zstd + trained dictionary) format:
 // one descriptor for the whole library, binary search by name, and either page-aligned MAP_SHARED mmap (raw entries)
-// or direct pread + thread-local ZSTD_DCtx/ZSTD_DDict decompression (compressed entries, zero kernel VM-map lock contention).
+// or single-lock 4x64 KiB slab-cached full-entry Zstd decode via romfs_image_read_ent (romfs_zstd_decode_ent_full,
+// zero zcache mutex contention and zero kernel VM-map lock contention).
 #pragma once
 #include "../../host/romfs_image.h"
 #include <sys/mman.h>
@@ -32,17 +33,25 @@ static inline void msl_map_free(msl_map *m) {
 }
 
 static int msl_image_map(romfs_img *m, const img_ent *x, msl_map *out) {
-    if (!m || !x || !x->b) { errno = EINVAL; return 0; }
+    if (!m || !x || !x->b || !out) { errno = EINVAL; return 0; }
     if (x->flags & IMG_ENT_COMP_MASK) {
-        if (x->b > SIZE_MAX) { errno = ENOMEM; return 0; }
-        void *p = malloc((size_t)x->b);
+        if (x->b > (uint64_t)SIZE_MAX) { errno = ENOMEM; return 0; }
+        size_t alloc_sz = (size_t)x->b < 16 ? 16 : (size_t)x->b;   // keep >= 16-byte malloc alignment even for tiny payloads
+        void *p = malloc(alloc_sz);
         if (!p) { errno = ENOMEM; return 0; }
         ssize_t got = romfs_image_read_ent(m, x, p, (size_t)x->b, 0);
         if (got != (ssize_t)x->b) { int e = errno ? errno : EIO; free(p); errno = e; return 0; }
         out->base = p; out->base_len = (size_t)x->b; out->data = p; out->size = (size_t)x->b; out->owned = 1;
         return 1;
     }
-    uint64_t delta = x->a % (uint64_t)getpagesize();
+#ifdef _WIN32
+    uint64_t pg = (uint64_t)getpagesize();
+#else
+    long pg_s = sysconf(_SC_PAGESIZE);
+    uint64_t pg = pg_s > 0 ? (uint64_t)pg_s : 4096u;
+#endif
+    uint64_t delta = pg ? (x->a % pg) : 0;
+    if (x->b > (uint64_t)SIZE_MAX - delta) { errno = ENOMEM; return 0; }
     void *p = mmap(NULL, (size_t)(x->b + delta), PROT_READ, MAP_SHARED, m->fd, (off_t)(x->a - delta));
     if (p == MAP_FAILED) return 0;
     out->base = p; out->base_len = (size_t)(x->b + delta); out->data = (const char *)p + delta; out->size = (size_t)x->b; out->owned = 0;

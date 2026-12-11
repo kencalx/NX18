@@ -13693,8 +13693,32 @@ static NSString *g_shmap_path, *g_msl_dir;
 // opened at the first file the folder lacks, and tried again each time while it is not there. img: the image the entry is in
 static _Atomic(romfs_img *) g_msl_img;
 static pthread_mutex_t g_msl_img_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_msl_dir_state;          // 0 = unknown, 1 = loose folder exists, -1 = loose folder absent
+static _Atomic uint64_t g_msl_dir_check_ns;
+static int msl_is_in_dir(NSString *path) {
+    return g_msl_dir && path.length > g_msl_dir.length && [path hasPrefix:g_msl_dir] && [path characterAtIndex:g_msl_dir.length] == '/';
+}
+static int msl_dir_has_folder(NSString *path) {
+    if (!msl_is_in_dir(path)) return 1;   // external paths outside g_msl_dir (e.g. unit tests' lib_from_file) always probe the filesystem directly
+    int st = atomic_load_explicit(&g_msl_dir_state, memory_order_acquire);
+#if TARGET_OS_IPHONE
+    if (st == -1 && atomic_load_explicit(&g_msl_img, memory_order_acquire) != NULL) return 0;
+#endif
+    uint64_t now = now_ns();
+    uint64_t last = atomic_load_explicit(&g_msl_dir_check_ns, memory_order_relaxed);
+    if (st == 0 || (now >= last && now - last >= 250000000ull)) {
+        if (st == 0 || atomic_compare_exchange_strong_explicit(&g_msl_dir_check_ns, &last, now, memory_order_relaxed, memory_order_relaxed)) {
+            struct stat sb;
+            int present = stat(g_msl_dir.fileSystemRepresentation, &sb) == 0 && S_ISDIR(sb.st_mode);
+            atomic_store_explicit(&g_msl_dir_check_ns, now, memory_order_relaxed);
+            atomic_store_explicit(&g_msl_dir_state, present ? 1 : -1, memory_order_release);
+            return present;
+        }
+    }
+    return st > 0;
+}
 static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
-    if (!g_msl_dir || path.length <= g_msl_dir.length || ![path hasPrefix:g_msl_dir]) return NULL;   // a .metallib from elsewhere (the tests' lib_from_file)
+    if (!msl_is_in_dir(path)) return NULL;   // a .metallib from elsewhere (the tests' lib_from_file)
     romfs_img *m = atomic_load_explicit(&g_msl_img, memory_order_acquire);
     if (!m) {
         pthread_mutex_lock(&g_msl_img_lock);
@@ -13708,11 +13732,33 @@ static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
     return m ? msl_image_find(m, path.lastPathComponent.UTF8String) : NULL;
 }
 static NSData *msl_data(NSString *path) {   // a file of the library, nil when it has none
-    NSData *d = [NSData dataWithContentsOfFile:path];
-    if (d) return d;
+    if (!path) return nil;
+    if (msl_dir_has_folder(path)) {
+        const char *p = path.fileSystemRepresentation;
+        int fd = p ? open(p, O_RDONLY) : -1;
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                if (st.st_size == 0) { close(fd); return [NSData data]; }
+                if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
+                    size_t len = (size_t)st.st_size;
+                    void *buf = malloc(len);
+                    if (buf) {
+                        if (romfs_image_read(fd, buf, len, 0)) {
+                            close(fd);
+                            return [NSData dataWithBytesNoCopy:buf length:len freeWhenDone:YES];
+                        }
+                        free(buf);
+                    }
+                }
+            }
+            close(fd);
+        }
+    }
     romfs_img *m; const img_ent *x = msl_image_file(path, &m);
-    if (!x) return nil;
+    if (!x || x->b > (uint64_t)SIZE_MAX) return nil;
     NSMutableData *o = [NSMutableData dataWithLength:(NSUInteger)x->b];
+    if (!o) return nil;
     return romfs_image_read_ent(m, x, o.mutableBytes, (size_t)x->b, 0) == (ssize_t)x->b ? o : nil;
 }
 static NSString *exe_rel(const char *rel) {
@@ -13763,6 +13809,8 @@ static void shmap_read(void) {
     const char *m = getenv("DM_MSL_DIR");
     // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from dm/gfx/nvn/dmsh_chain.h (tools/dmsh_chain.py), one for every game; a host built from an old source tree only accepts libraries of the old version
     g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
+    atomic_store_explicit(&g_msl_dir_state, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_msl_dir_check_ns, 0, memory_order_relaxed);
     if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) {
         NSString *image = [g_msl_dir stringByAppendingString:@".img"];
         if ([NSFileManager.defaultManager fileExistsAtPath:image]) MLOG("shader libraries: one file, %s", log_tail(image));
@@ -14085,7 +14133,9 @@ static NSString *lib_name(NSString *path) {
 // Every library loaded here is named (lib_tag): shader_load's every stage, pre_desc, the side libraries, so that the pipelines made from them have index keys. It also keeps
 // the file it came from (g_lib_path), for the digest of its bytes that a capture's claim takes (lib_sum)
 static int lib_map(NSString *path, msl_map *m, NSError **err) {   // 1: *m maps the file's bytes, from the folder or the library's image (munmap(m->base, m->base_len) lets them go)
-    int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
+    int fd = -1; struct stat st;
+    if (msl_dir_has_folder(path)) fd = open(path.fileSystemRepresentation, O_RDONLY);
+    else errno = ENOENT;
     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared, and only this file's pages are mapped
         int open_errno = errno; romfs_img *img; const img_ent *x = msl_image_file(path, &img);
         if (x && msl_image_map(img, x, m)) return 1;
@@ -20480,7 +20530,7 @@ static int pre_later_count(void) { pthread_mutex_lock(&g_fn_mu); int n = g_pre_l
 // run, a name in the library, under g_pre_fail_lock
 static _Atomic int g_pre_nolib; static NSString *g_pre_nolib_file;
 // Whether the library has the file: in its folder or in its image (msl_image_file), as msl_data and lib_from_file read it
-static int msl_has(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL; }
+static int msl_has(NSString *path) { romfs_img *m; return (msl_dir_has_folder(path) && !access(path.fileSystemRepresentation, F_OK)) || msl_image_file(path, &m) != NULL; }
 // 1 (and the file noted) when the library lacks <key><suffix>
 static int pre_lib_absent(NSString *key, NSString *suffix) {
     NSString *name = [key stringByAppendingString:suffix];
