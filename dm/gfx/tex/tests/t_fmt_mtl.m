@@ -6,7 +6,12 @@
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        printf("device %s\n", dev.name.UTF8String);
+        enum { DM_MTLGPUFamilyApple11 = 1011 };
+        BOOL apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
+        BOOL apple10 = [dev supportsFamily:MTLGPUFamilyApple10];
+        BOOL apple11 = [dev supportsFamily:(MTLGPUFamily)DM_MTLGPUFamilyApple11];
+        BOOL metal4 = [dev supportsFamily:MTLGPUFamilyMetal4];
+        printf("device %s (Apple9=%d Apple10=%d Apple11=%d Metal4=%d)\n", dev.name.UTF8String, (int)apple9, (int)apple10, (int)apple11, (int)metal4);
         int mapped = 0, ok = 0, exact = 0, sub = 0, none = 0, bad_srgb = 0;
         static const int srgb[] = {0x37, 0x38, 0x45, 0x46, 0x47, 0x48, 0x4E, 0x9B, 0x9C};
         for (int f = 0x01; f <= 0x9C; f++) {
@@ -31,7 +36,7 @@ int main(void) {
         // Buffer textures (nvn_fmt_to_mtl_tbuf): the three-component formats 0x19-0x24 and 0x5D-0x62 map, each made as a texture buffer with read usage alone (no shader write:
         // nvn_mtl_pf_rgb3), and an ordinary texture still gets none
         int tb_bad = 0, tb_made = 0;
-        BOOL rgb3 = [dev supportsFamily:MTLGPUFamilyApple10];   // the three-component formats need an Apple10 GPU (A19 / A20, M5 and later): elsewhere only the mapping is checked
+        BOOL rgb3 = apple10 || apple11;   // the three-component formats need an Apple10/Apple11 GPU (A19 / A20, M5 and later): elsewhere only the mapping is checked
         id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
         for (int f = 0x19; f <= 0x62; f++) {
             if (!(f <= 0x24 || f >= 0x5D)) continue;
@@ -53,7 +58,7 @@ int main(void) {
         id<MTLComputePipelineState> ps = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&e] : nil;
         id<MTLBuffer> out = [dev newBufferWithLength:16 * 16 options:MTLResourceStorageModeShared];
         int read_bad = 0;
-        if (!rgb3) printf("this GPU is not Apple10: the three-component buffer textures are not made here (the host maps them as before on it); the mapping was checked\n");
+        if (!rgb3) printf("this GPU is not Apple10/Apple11: the three-component buffer textures are not made here (the host maps them as before on it); the mapping was checked\n");
         else if (!ps || !t32) { printf("RGB32F read check could not run: %s\n", e.localizedDescription.UTF8String ?: "no texture"); read_bad = 1; }
         else {
             id<MTLCommandQueue> q = [dev newCommandQueue]; id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
@@ -63,7 +68,7 @@ int main(void) {
             for (int i = 0; i < 16; i++) if (o[4 * i] != v[3 * i] || o[4 * i + 1] != v[3 * i + 1] || o[4 * i + 2] != v[3 * i + 2] || o[4 * i + 3] != 1.0f) {
                 if (read_bad++ < 3) printf("RGB32F element %d read %g %g %g %g, want %g %g %g 1\n", i, o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3], v[3 * i], v[3 * i + 1], v[3 * i + 2]); }
         }
-        printf("buffer textures: %d three-component formats made, %d wrong; RGB32F read %s\n", tb_made, tb_bad, !rgb3 ? "not run (no Apple10 GPU)" : read_bad ? "WRONG" : "right, a = 1");
+        printf("buffer textures: %d three-component formats made, %d wrong; RGB32F read %s\n", tb_made, tb_bad, !rgb3 ? "not run (no Apple10/Apple11 GPU)" : read_bad ? "WRONG" : "right, a = 1");
         return (ok == mapped && !bad_srgb && !tb_bad && !read_bad) ? 0 : 1;
     }
 }

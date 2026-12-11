@@ -8,7 +8,11 @@
 //   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 dedup, cardinal SAD reuse, and parabolic sub-texel fit
 //   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with stationary-frame bypass, static-HUD ghosting guard, and integer d0 SAD reuse
 //   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting (border-dedup m1 taps + lazy prev_l0 3x3)
+//   fg_ml_pack_l1       -- packs L1 luma, warped residual, gradients, and normalized flow into a 6-channel 128B-strided FP16 MTLTensor for Core AI
+//   fg_ml_apply_l1      -- blends Core AI residual flow + confidence with static-HUD and 3x3 SAD non-degradation guards
+//   fg_mpp_matmul16x16  -- Metal 4.1 MetalPerformancePrimitives matmul2d (16x16x16) kernel targeting Apple GPU Neural Accelerators / SIMD groups
 #include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
 struct FgRsParams {
@@ -19,6 +23,7 @@ struct FgRsParams {
 
 struct FgMeParams {
   uint w0, h0, iw, ih, cw, ch, dox, doy, dep_w, dep_h, rev, has_prev_m2;
+  uint ml_in_stride, ml_out_stride, w1, h1;
 };
 
 struct FgMeStatMut {
@@ -568,4 +573,119 @@ kernel void fg_me_cut_guard(
   if (dc_shift > dc0 + 0.04f) {
     out_raw.write(col_raw.read(gid), gid);
   }
+}
+
+static inline float fg_sad3x3_sample(
+    half3 r0, half3 r1, half3 r2,
+    texture2d<half, access::sample> prev, sampler samp,
+    float2 p, float2 inv_sz) {
+  float2 uv00 = clamp((p + float2(-1.0f, -1.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv10 = clamp((p + float2( 0.0f, -1.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv20 = clamp((p + float2( 1.0f, -1.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv01 = clamp((p + float2(-1.0f,  0.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv11 = clamp((p + float2( 0.0f,  0.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv21 = clamp((p + float2( 1.0f,  0.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv02 = clamp((p + float2(-1.0f,  1.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv12 = clamp((p + float2( 0.0f,  1.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  float2 uv22 = clamp((p + float2( 1.0f,  1.0f) + 0.5f) * inv_sz, float2(0.0f), float2(1.0f));
+  half3 p0 = half3(prev.sample(samp, uv00, level(0)).x, prev.sample(samp, uv10, level(0)).x, prev.sample(samp, uv20, level(0)).x);
+  half3 p1 = half3(prev.sample(samp, uv01, level(0)).x, prev.sample(samp, uv11, level(0)).x, prev.sample(samp, uv21, level(0)).x);
+  half3 p2 = half3(prev.sample(samp, uv02, level(0)).x, prev.sample(samp, uv12, level(0)).x, prev.sample(samp, uv22, level(0)).x);
+  half3 d = abs(r0 - p0) + abs(r1 - p1) + abs(r2 - p2);
+  return float(d.x + d.y + d.z) * (1.0f / 9.0f);
+}
+
+kernel void fg_ml_pack_l1(
+    texture2d<half, access::read> cur_l1 [[texture(0)]],
+    texture2d<half, access::sample> prev_l1 [[texture(1)]],
+    texture2d<half, access::read> m1 [[texture(2)]],
+    sampler samp [[sampler(0)]],
+    device half *out_ten [[buffer(0)]],
+    constant FgMeParams &p [[buffer(1)]],
+    device const FgMeStatRo *stat [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w1 || gid.y >= p.h1) return;
+  if (fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt) ||
+      fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) {
+    return;
+  }
+  half cur = cur_l1.read(gid).x;
+  float2 mv = float2(m1.read(gid).xy);
+  float2 inv_sz = float2(1.0f / float(p.w1), 1.0f / float(p.h1));
+  float2 uv_warp = clamp((float2(gid) + 0.5f + mv) * inv_sz, float2(0.0f), float2(1.0f));
+  half warp_diff = half(float(prev_l1.sample(samp, uv_warp, level(0)).x) - float(cur));
+  uint xm = (gid.x > 0u) ? (gid.x - 1u) : 0u;
+  uint xp = min(gid.x + 1u, p.w1 - 1u);
+  uint ym = (gid.y > 0u) ? (gid.y - 1u) : 0u;
+  uint yp = min(gid.y + 1u, p.h1 - 1u);
+  half gx = half(0.5f * (float(cur_l1.read(uint2(xp, gid.y)).x) - float(cur_l1.read(uint2(xm, gid.y)).x)));
+  half gy = half(0.5f * (float(cur_l1.read(uint2(gid.x, yp)).x) - float(cur_l1.read(uint2(gid.x, ym)).x)));
+  uint plane = p.ml_in_stride * p.h1;
+  uint off = gid.y * p.ml_in_stride + gid.x;
+  out_ten[0u * plane + off] = cur;
+  out_ten[1u * plane + off] = warp_diff;
+  out_ten[2u * plane + off] = gx;
+  out_ten[3u * plane + off] = gy;
+  out_ten[4u * plane + off] = half(mv.x * (1.0f / 16.0f));
+  out_ten[5u * plane + off] = half(mv.y * (1.0f / 16.0f));
+}
+
+kernel void fg_ml_apply_l1(
+    texture2d<half, access::read> cur_l1 [[texture(0)]],
+    texture2d<half, access::sample> prev_l1 [[texture(1)]],
+    texture2d<half, access::read> m1_in [[texture(2)]],
+    texture2d<half, access::write> m1_out [[texture(3)]],
+    sampler samp [[sampler(0)]],
+    device const half *ml_out [[buffer(0)]],
+    constant FgMeParams &p [[buffer(1)]],
+    device const FgMeStatRo *stat [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w1 || gid.y >= p.h1) return;
+  if (fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt) ||
+      fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt)) {
+    m1_out.write(half4(0.0h), gid);
+    return;
+  }
+  float2 v_bm = float2(m1_in.read(gid).xy);
+  half3 r0, r1, r2;
+  fg_load3x3(cur_l1, int2(gid), int(p.w1), int(p.h1), r0, r1, r2);
+  half pc = prev_l1.read(gid).x;
+  float dc0 = fabs(float(r1.y - pc));
+  half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
+  half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
+  float contrast = float(rmax - rmin);
+  if (dc0 <= 0.006f && contrast >= 0.18f) {
+    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gid);
+    return;
+  }
+  uint plane = p.ml_out_stride * p.h1;
+  uint off = gid.y * p.ml_out_stride + gid.x;
+  float dvx = float(ml_out[0u * plane + off]);
+  float dvy = float(ml_out[1u * plane + off]);
+  float raw_conf = float(ml_out[2u * plane + off]);
+  if (!isfinite(dvx) || !isfinite(dvy) || !isfinite(raw_conf)) {
+    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gid);
+    return;
+  }
+  float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
+  float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
+  float2 v_ml = v_bm + dv;
+  float2 inv_sz = float2(1.0f / float(p.w1), 1.0f / float(p.h1));
+  float err_bm = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid) + v_bm, inv_sz);
+  float err_ml = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid) + v_ml, inv_sz);
+  float tol = (contrast < 0.03f) ? 0.004f : 0.0f;
+  float2 v_final = (err_ml <= err_bm + tol) ? v_ml : v_bm;
+  m1_out.write(half4(half(v_final.x), half(v_final.y), 0.0h, 0.0h), gid);
+}
+
+kernel void fg_mpp_matmul16x16(
+    device half *a [[buffer(0)]],
+    device half *b [[buffer(1)]],
+    device float *c [[buffer(2)]]) {
+  auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(a, dextents<int, 2>(16, 16));
+  auto tB = tensor<device half, dextents<int, 2>, tensor_inline>(b, dextents<int, 2>(16, 16));
+  auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(c, dextents<int, 2>(16, 16));
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 16, 16);
+  mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+  op.run(tA, tB, tC);
 }

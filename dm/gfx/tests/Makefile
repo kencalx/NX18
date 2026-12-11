@@ -1798,6 +1798,14 @@ check_t_w33_framegen_coarse_guard: t_w33_framegen_coarse_guard
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w33_framegen_coarse_guard
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w33_framegen_coarse_guard
 
+# Wave 34 Track 1 Core AI Metal 4 Inline L1 Flow Refiner & MetalPerformancePrimitives matmul2d
+t_w34_framegen_coreai_ml: t_w34_framegen_coreai_ml.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../nvn/nvn_fg_coreai_pkg.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w34_framegen_coreai_ml.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w34_framegen_coreai_ml
+check_t_w34_framegen_coreai_ml: t_w34_framegen_coreai_ml
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w34_framegen_coreai_ml
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w34_framegen_coreai_ml
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

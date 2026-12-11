@@ -175,17 +175,20 @@ const char *front_ios_device_check(void) {
     // The supported devices, strictly (owner, 2026-12-02: NX 18 as a whole does not run on older devices, even when a build is retargeted): the iPhone build needs the A20's GPU
     // family (Apple10) and its CPU's CSSC instructions (hw.optional.arm.FEAT_CSSC: the A20 has them, the M4 and older chips do not); the iPad build an M3-class chip: the Apple9 GPU
     // family (M1 / M2 iPads are Apple7 / 8) with 3 or more performance cores (the A17 Pro iPad mini, also Apple9, has 2). Not in the Simulator, whose GPU and CPU are the Mac's
+    enum { DM_MTLGPUFamilyApple11 = 1011 };
     int cssc = 0, pcores = ios_perf_physical_cpus(); size_t cl = sizeof cssc;
     if (sysctlbyname("hw.optional.arm.FEAT_CSSC", &cssc, &cl, NULL, 0) != 0) cssc = 0;
+    int apple10 = gpu ? (int)[gpu supportsFamily:MTLGPUFamilyApple10] : 0;
+    int apple11 = gpu ? (int)[gpu supportsFamily:(MTLGPUFamily)DM_MTLGPUFamilyApple11] : 0;
     int model_ok = TARGET_OS_SIMULATOR || (ipad ? (gpu && [gpu supportsFamily:MTLGPUFamilyApple9] && pcores >= 3)
-                                                : (gpu && [gpu supportsFamily:MTLGPUFamilyApple10] && cssc));
+                                                : ((apple10 || apple11) && cssc));
     if (metal4 && gpu.supportsBCTextureCompression && model_ok) return NULL;
     if (metal4 && gpu.supportsBCTextureCompression)
         snprintf(msg, sizeof msg, "This version of NX 18 is made for %s, and this device (%s) is not one of them.", needs, gpu ? gpu.name.UTF8String : "no Metal device");
     else
         snprintf(msg, sizeof msg, "This device's GPU (%s) %s. This version of the game needs %s.",
                  gpu ? gpu.name.UTF8String : "no Metal device", metal4 ? "cannot read BC-compressed textures, which the games use" : "does not support Metal 4, which the games are drawn with", needs);
-    fprintf(stderr, "[RED] boot: %s (Apple10 GPU %d, CSSC %d, performance cores %d)\n", msg, gpu ? (int)[gpu supportsFamily:MTLGPUFamilyApple10] : 0, cssc, pcores);
+    fprintf(stderr, "[RED] boot: %s (Apple10 GPU %d, Apple11 GPU %d, CSSC %d, performance cores %d)\n", msg, apple10, apple11, cssc, pcores);
     return msg;
 }
 static void romfs_identity_report(NSString *doc) {

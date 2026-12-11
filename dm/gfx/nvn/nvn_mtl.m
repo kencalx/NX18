@@ -140,6 +140,15 @@ static uint64_t g_present_n;   // presents so far (present_now)
 static int victim_note(NSError *e, const char *where, uint64_t fence);   // the run's first innocent-victim GPU error: what was in flight (logging only)
 
 static id<MTLDevice> g_dev;
+enum { DM_MTLGPUFamilyApple11 = 1011 };
+static int g_gpu_apple10, g_gpu_apple11;
+static int gpu_is_apple10_plus(void) {
+    if (!g_gpu_apple10 && !g_gpu_apple11 && g_dev) {
+        g_gpu_apple10 = [g_dev supportsFamily:MTLGPUFamilyApple10];
+        g_gpu_apple11 = [g_dev supportsFamily:(MTLGPUFamily)DM_MTLGPUFamilyApple11];
+    }
+    return g_gpu_apple10 || g_gpu_apple11;
+}
 static void gpu_keep_init(void), gpu_keep_note(double period), gpu_keep_wake(void), gpu_keep_quit(void);   // the GPU clock keeper (after mtl_present_discard)
 // g_comp4: the host's one MTL4Compiler, made in mtl_init before any pipeline (mtl_comp4): every pipeline is built through it, the host's own (host_cps, host_rps), MetalFX's
 // scalers and the game's (pso_build, cps_new, mtk_build); there is no MTLDevice pipeline path. Made only when it is nil, so a test can put a compiler of its own in first
@@ -2942,6 +2951,8 @@ static void mtl_init_once(void) {
     // BC textures are created and uploaded as BC, with no decompression path (dm/gfx/tex/README.md); without BC the first one aborts in Metal's descriptor validation mid-game
     // (GitHub issue #704: an iPhone 15, A16). The iOS front end refuses such a device before the launcher (main.m); this stops every other route at the device, with the reason
     if (!g_dev.supportsBCTextureCompression) MDIE("the Metal device %s has no BC texture formats, which the games' textures use and the host does not decompress: the iPhone build needs an iPhone 18 or later, the iPhone Duo or the iPad mini 8 (A20 Pro), the iPad build an iPad with an M3 or later", g_dev.name.UTF8String);
+    g_gpu_apple10 = [g_dev supportsFamily:MTLGPUFamilyApple10];
+    g_gpu_apple11 = [g_dev supportsFamily:(MTLGPUFamily)DM_MTLGPUFamilyApple11];
     if (!mtl_comp4()) MDIE("the Metal device %s made no Metal 4 compiler, which the host's pipelines are built through", g_dev.name.UTF8String);   // before any host library or pipeline
     [g_q4 addResidencySet:g_res];
     rca_mode();   // read once here, before the replay and the encode thread ask (DM_NVN_RES_ASYNC)
@@ -6199,6 +6210,87 @@ static id<MTLTexture> mtl_view_sw_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextu
 }
 #define mtl_view(b, pf, tt, lv, sl) mtl_view_((b), (pf), (tt), (lv), (sl), __func__)
 #define mtl_view_sw(b, pf, tt, lv, sl, sw) mtl_view_sw_((b), (pf), (tt), (lv), (sl), (sw), __func__)
+// Fence-safe chained MTLTextureViewPool slab ring: lightweight MTLResourceID views for argument-table consumers (copy_t2t_draw, ms_after)
+// without per-slice ObjC MTLTexture view allocations or per-slice defer_obj_unref entries.
+enum { TVP_SLOTS = 1024 };
+typedef struct { CFTypeRef pool; uint64_t fence; NSUInteger used; } tvp_slab;
+static tvp_slab *g_tvp; static size_t g_tvp_n, g_tvp_cap;
+static MTLTextureViewDescriptor *g_tvp_desc;
+static uint64_t g_tvp_hits, g_tvp_slots;
+static os_unfair_lock g_tvp_lk = OS_UNFAIR_LOCK_INIT;
+static int mtl_swz_is_ident(MTLTextureSwizzleChannels sw) {
+    return sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
+}
+static int mtl_tvp_rid_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, MTLTextureSwizzleChannels sw, int has_sw, MTLResourceID *out_rid, const char *fn) {
+    if (!mtl_view_range_ok(b, lv, sl, fn)) return 0;
+    if (b.pixelFormat == pf && b.textureType == tt && lv.location == 0 && lv.length == b.mipmapLevelCount && sl.location == 0 && sl.length == mtl_view_slices(b) && (!has_sw || mtl_swz_is_ident(sw))) {
+        os_unfair_lock_lock(&g_tvp_lk);
+        g_tvp_hits++;
+        os_unfair_lock_unlock(&g_tvp_lk);
+        *out_rid = b.gpuResourceID;
+        return 1;
+    }
+    os_unfair_lock_lock(&g_tvp_lk);
+    uint64_t cur_fence = atomic_load(&g_fence) + 1;
+    uint64_t done = g_ev ? g_ev.signaledValue : 0;
+    uint64_t gdone = atomic_load(&g_done);
+    if (gdone > done) done = gdone;
+    tvp_slab *slab = NULL;
+    for (size_t i = 0; i < g_tvp_n; i++) {
+        if (g_tvp[i].used < TVP_SLOTS) { slab = &g_tvp[i]; break; }
+    }
+    if (!slab) {
+        for (size_t i = 0; i < g_tvp_n; i++) {
+            if (g_tvp[i].fence <= done) { g_tvp[i].used = 0; slab = &g_tvp[i]; break; }
+        }
+    }
+    if (!slab) {
+        MTLResourceViewPoolDescriptor *vpd = [MTLResourceViewPoolDescriptor new];
+        vpd.resourceViewCount = TVP_SLOTS;
+        vpd.label = [NSString stringWithFormat:@"nvn-mtl tvp %zu", g_tvp_n];
+        NSError *e = nil;
+        id<MTLTextureViewPool> p = g_dev ? [g_dev newTextureViewPoolWithDescriptor:vpd error:&e] : nil;
+        if (!p) {
+            os_unfair_lock_unlock(&g_tvp_lk);
+            id<MTLTexture> fb = has_sw ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl swizzle:sw]
+                                       : [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl];
+            if (!fb) return 0;
+            *out_rid = fb.gpuResourceID;
+            defer_obj_unref(fb);
+            return 1;
+        }
+        if (g_tvp_n == g_tvp_cap) {
+            g_tvp_cap = g_tvp_cap ? g_tvp_cap * 2 : 4;
+            g_tvp = realloc_or_die(g_tvp, g_tvp_cap * sizeof *g_tvp, "texture view pool slabs");
+        }
+        slab = &g_tvp[g_tvp_n++];
+        slab->pool = CFBridgingRetain(p);
+        slab->fence = 0;
+        slab->used = 0;
+    }
+    if (!g_tvp_desc) g_tvp_desc = [MTLTextureViewDescriptor new];
+    g_tvp_desc.pixelFormat = pf;
+    g_tvp_desc.textureType = tt;
+    g_tvp_desc.levelRange = lv;
+    g_tvp_desc.sliceRange = sl;
+    g_tvp_desc.swizzle = has_sw ? sw : MTLTextureSwizzleChannelsDefault;
+    id<MTLTextureViewPool> pool = (__bridge id<MTLTextureViewPool>)slab->pool;
+    MTLResourceID rid = [pool setTextureView:b descriptor:g_tvp_desc atIndex:slab->used++];
+    if (cur_fence > slab->fence) slab->fence = cur_fence;
+    g_tvp_slots++;
+    os_unfair_lock_unlock(&g_tvp_lk);
+    *out_rid = rid;
+    return 1;
+}
+void mtl_tvp_stats(size_t *slabs, uint64_t *hits, uint64_t *slots) {
+    os_unfair_lock_lock(&g_tvp_lk);
+    if (slabs) *slabs = g_tvp_n;
+    if (hits) *hits = g_tvp_hits;
+    if (slots) *slots = g_tvp_slots;
+    os_unfair_lock_unlock(&g_tvp_lk);
+}
+#define mtl_tvp_rid(b, pf, tt, lv, sl, out) mtl_tvp_rid_((b), (pf), (tt), (lv), (sl), MTLTextureSwizzleChannelsDefault, 0, (out), __func__)
+#define mtl_tvp_rid_sw(b, pf, tt, lv, sl, sw, out) mtl_tvp_rid_((b), (pf), (tt), (lv), (sl), (sw), 1, (out), __func__)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
 #define VB_SLOT(st) ((st) < 14 ? 16 + (st) : (st))
@@ -11660,8 +11752,8 @@ static int tbuf_fmt(int f, uint32_t *pf, uint8_t swz[4]) {
     uint32_t m = 0; int k = nvn_fmt_to_mtl_tbuf(f, &m, swz);
     if (!k || !nvn_mtl_pf_rgb3(m)) { if (pf) *pf = m; return k; }
     if (g_tbuf_rgb3 < 0) {
-        g_tbuf_rgb3 = [g_dev supportsFamily:MTLGPUFamilyApple10];
-        if (g_tbuf_rgb3) MLOG("buffer textures: three-component formats (RGB8 / RGB16 / RGB32) made as Metal's three-component texture buffers (an Apple10 GPU; first format %#x)", f);
+        g_tbuf_rgb3 = gpu_is_apple10_plus();
+        if (g_tbuf_rgb3) MLOG("buffer textures: three-component formats (RGB8 / RGB16 / RGB32) made as Metal's three-component texture buffers (%s; first format %#x)", g_gpu_apple11 ? "Apple11 GPU" : "an Apple10 GPU", f);
         else RED_ONCE(36, "buffer texture format %#x (three-component) not mapped: this GPU lacks Metal's three-component formats (Apple10 GPUs and later); the slot reads 0", f);
     }
     if (!g_tbuf_rgb3) return nvn_fmt_to_mtl(f, pf, swz);
@@ -12356,8 +12448,8 @@ static inline int dbnd_on(void) { if (__builtin_expect(g_dbnd_env < 0, 0)) { con
 // Asked at the first draw with bounds to test, with one line saying whether they are applied
 static int dbnd_hw(void) {
     if (__builtin_expect(g_dbnd_hw >= 0, 1)) return g_dbnd_hw;
-    g_dbnd_hw = [g_dev supportsFamily:MTLGPUFamilyApple10];
-    if (g_dbnd_hw) MLOG("depth bounds test: applied through Metal's depth bounds test (an Apple10 GPU; DM_DEPTH_BOUNDS=0 ignores it)");
+    g_dbnd_hw = gpu_is_apple10_plus();
+    if (g_dbnd_hw) MLOG("depth bounds test: applied through Metal's depth bounds test (%s; DM_DEPTH_BOUNDS=0 ignores it)", g_gpu_apple11 ? "Apple11 GPU" : "an Apple10 GPU");
     else RED_ONCE(168, "depth bounds test: turned on, but this GPU lacks Metal's depth bounds test (Apple10 GPUs and later); ignored, every draw as if it were off, those whose bounds pass nothing too");
     return g_dbnd_hw;
 }
@@ -12372,7 +12464,7 @@ static void enc_dbnd(id<MTL4RenderCommandEncoder> en, const float b[2]) {
 static int dbnd_live(void) {
     if (!dbnd_on()) return 0;
     if (g_dbnd_hw >= 0) return g_dbnd_hw;
-    static int can = -1; if (can < 0) can = [g_dev supportsFamily:MTLGPUFamilyApple10];
+    static int can = -1; if (can < 0) can = gpu_is_apple10_plus();
     return can;
 }
 static int g_enc_vis, g_enc_has_vis;   // This encoder's current visibility count mode (0 off / slot number + 1), and whether a visibility buffer is attached
@@ -26668,17 +26760,24 @@ void ms_after(void) {
                                              (unsigned long)t.width, (unsigned long)t.height, (unsigned long)g_ms_lv[i], (unsigned long)g_ms_sl[i], (unsigned long)t.storageMode, (unsigned long)t.usage, (long)t.compressionType, (int)t.allowGPUOptimizedContents);
         uint32_t w = (uint32_t)MAX(t.width >> g_ms_lv[i], 1ul), h = (uint32_t)MAX(t.height >> g_ms_lv[i], 1ul), tw = (w + 15) / 16, th = (h + 15) / 16, need = 16 + tw * th * 16;
         if (s->n >= MS_MAXE || s->used + need > MS_BUF) { s->full = 1; continue; }
-        id<MTLTexture> v = t;
-        if (t.textureType != MTLTextureType2D || g_ms_lv[i] || g_ms_sl[i]) v = mtl_view(t, pf, MTLTextureType2D, NSMakeRange(g_ms_lv[i], 1), NSMakeRange(g_ms_sl[i], 1));
-        if (!v) continue;
+        MTLResourceID vrid = t.gpuResourceID;
+        int need_v = t.textureType != MTLTextureType2D || g_ms_lv[i] || g_ms_sl[i];
+        id<MTLTexture> troot = t;
+        if (need_v) {
+            NSUInteger rlv = g_ms_lv[i], rsl = g_ms_sl[i];
+            while (troot.parentTexture) { rlv += troot.parentRelativeLevel; rsl += troot.parentRelativeSlice; troot = troot.parentTexture; }
+            int vok = troot != t ? mtl_tvp_rid_sw(troot, pf, MTLTextureType2D, NSMakeRange(rlv, 1), NSMakeRange(rsl, 1), t.swizzle, &vrid)
+                                 : mtl_tvp_rid(troot, pf, MTLTextureType2D, NSMakeRange(rlv, 1), NSMakeRange(rsl, 1), &vrid);
+            if (!vok) continue;
+        }
         uint32_t *o = (uint32_t *)((uint8_t *)s->b.contents + s->used); o[0] = w; o[1] = h; o[2] = tw; o[3] = 0;
         ms_ent *e = &s->e[s->n++]; e->pass_idx = g_stat_pass - g_ms_first; e->ser = g_ms_aser[i]; e->att = i; e->pdist = pdist; e->fmt = (int)pf; e->w = w; e->h = h; e->off = s->used; s->used += need;
         if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
         id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:at];
-        [at setTexture:v.gpuResourceID atIndex:0]; [at setAddress:s->b.gpuAddress + e->off atIndex:0];
+        [at setTexture:vrid atIndex:0]; [at setAddress:s->b.gpuAddress + e->off atIndex:0];
         enc_c_pso(ce, ps); enc_c_dispatch(ce, MTLSizeMake(tw, th, 1), MTLSizeMake(16, 16, 1)); enc_c_end(ce);
         args_dirty_all_w(AW_HOST_CS); s->fence = g_fence + 1;
-        if (v != t) defer_obj_unref(v);
+        if (need_v) defer_obj_unref(troot);
     }
 }
 // Same-pass feedback sampling: a texture view this draw's fragment stage samples includes the level and layer of a color attachment of the current render pass, and the pass writes that attachment
@@ -30942,8 +31041,10 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
     // A registered source can be a view already: the copy's views are made from the resident root, level and slice offsets composed and the source's swizzle kept (upstream 81e22cca1)
     id<MTLTexture> root = s; NSUInteger rl = sl, rs = ss;
     while (root.parentTexture) { rl += root.parentRelativeLevel; rs += root.parentRelativeSlice; root = root.parentTexture; }
-    id<MTLTexture> stv0 = stencil && s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? mtl_view(root, MTLPixelFormatX32_Stencil8, MTLTextureType2D, NSMakeRange(rl, 1), NSMakeRange(rs + sr->zoffset, 1)) : nil;
-    int scopy = stv0 != nil, square = (flags & COPY_T2T_SQUARE) && kind == T2T_F, rcas = (flags & COPY_T2T_RCAS) && kind == T2T_F;
+    MTLResourceID stv0_rid = {0};
+    int scopy = stencil && s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                && mtl_tvp_rid(root, MTLPixelFormatX32_Stencil8, MTLTextureType2D, NSMakeRange(rl, 1), NSMakeRange(rs + sr->zoffset, 1), &stv0_rid);
+    int square = (flags & COPY_T2T_SQUARE) && kind == T2T_F, rcas = (flags & COPY_T2T_RCAS) && kind == T2T_F;
     // a Metal 4 pipeline names no depth / stencil format: one depth copy pipeline (one with stencil, one from a colour) serves every depth format
     NSNumber *pk = depth ? @(kind == T2T_CD ? -3 : -1 - scopy) : @((d.pixelFormat * 8 + kind) * 4 + rcas * 2 + square);
     id<MTLRenderPipelineState> ps = pso[pk];
@@ -30962,10 +31063,12 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
     int nz = sr->depth ? sr->depth : 1;
     if (d3 && (unsigned)(dr->zoffset + nz) > MAX((unsigned)(d.depth >> dl), 1u)) return 0;   // a 2D source into slices of a 3D destination: every slice inside it
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    int root_used = 0;
     for (int z = 0; z < nz; z++) {
-        id<MTLTexture> sv = mtl_view_sw(root, s.pixelFormat, MTLTextureType2D, NSMakeRange(rl, 1), NSMakeRange(rs + sr->zoffset + z, 1), s.swizzle);
+        MTLResourceID sv_rid = {0};
+        int sv_ok = mtl_tvp_rid_sw(root, s.pixelFormat, MTLTextureType2D, NSMakeRange(rl, 1), NSMakeRange(rs + sr->zoffset + z, 1), s.swizzle, &sv_rid);
         id<MTLBuffer> pb; size_t po = arena_alloc(rcas ? 64 : 32, &pb);   // parameters in the frame arena (resident already): a fresh 32-byte buffer per copy was a residency add, a commit and a release (Link's Awakening, about 11 a frame)
-        if (!sv || !pb) { RED_ONCE(84, "format-converting / scaling texture copy: cannot create the source view / argument block"); return z > 0; }
+        if (!sv_ok || !pb) { RED_ONCE(84, "format-converting / scaling texture copy: cannot create the source view / argument block"); if (root_used) defer_obj_unref(root); return z > 0; }
         float *p = (float *)((uint8_t *)pb.contents + po); p[0] = sr->xoffset; p[1] = sr->yoffset; p[2] = (float)sr->width / dr->width; p[3] = (float)sr->height / dr->height;
         if (flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { p[0] += sr->width; p[2] = -p[2]; }   // mirrored: walk the source region from its far edge
         if (flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { p[1] += sr->height; p[3] = -p[3]; }
@@ -30981,18 +31084,24 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
         MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
         int whole = !cx0 && !cy0 && (unsigned)cx1 == dw && (unsigned)cy1 == dh;   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)
         a.texture = d; a.level = dl; if (d3) a.depthPlane = dr->zoffset + z; else a.slice = ds + dr->zoffset + z; a.loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
-        id<MTLTexture> stv = scopy ? (z ? mtl_view(root, MTLPixelFormatX32_Stencil8, MTLTextureType2D, NSMakeRange(rl, 1), NSMakeRange(rs + sr->zoffset + z, 1)) : stv0) : nil;
-        if (scopy && !stv) { RED_ONCE(84, "format-converting / scaling texture copy: cannot create the source view / argument block"); return z > 0; }   // its stencil would read nothing
+        MTLResourceID stv_rid = {0};
+        int has_stv = 0;
+        if (scopy) {
+            if (z) has_stv = mtl_tvp_rid(root, MTLPixelFormatX32_Stencil8, MTLTextureType2D, NSMakeRange(rl, 1), NSMakeRange(rs + sr->zoffset + z, 1), &stv_rid);
+            else { stv_rid = stv0_rid; has_stv = 1; }
+            if (!has_stv) { RED_ONCE(84, "format-converting / scaling texture copy: cannot create the source view / argument block"); if (root_used) defer_obj_unref(root); return z > 0; }   // its stencil would read nothing
+        }
         if (stencil) { MTLRenderPassStencilAttachmentDescriptor *st = rp.stencilAttachment; st.texture = d; st.level = dl; st.slice = a.slice; st.loadAction = scopy ? (whole ? MTLLoadActionDontCare : MTLLoadActionLoad) : MTLLoadActionClear; st.clearStencil = 0; st.storeAction = MTLStoreActionStore; }
         id<MTL4RenderCommandEncoder> en = enc_r_begin_frag(rp);
         if (depth) [en setDepthStencilState:scopy ? dss_s : dss];
         [en setArgumentTable:at atStages:MTLRenderStageFragment];
-        [at setTexture:sv.gpuResourceID atIndex:0]; if (stv) [at setTexture:stv.gpuResourceID atIndex:1]; [at setSamplerState:samp[!!linear && kind == T2T_F].gpuResourceID atIndex:0]; [at setAddress:pb.gpuAddress + po atIndex:0];
+        [at setTexture:sv_rid atIndex:0]; if (has_stv) [at setTexture:stv_rid atIndex:1]; [at setSamplerState:samp[!!linear && kind == T2T_F].gpuResourceID atIndex:0]; [at setAddress:pb.gpuAddress + po atIndex:0];
         [en setViewport:(MTLViewport){(double)cx0, (double)cy0, (double)(cx1 - cx0), (double)(cy1 - cy0), 0, 1}];
         [en setScissorRect:(MTLScissorRect){(NSUInteger)cx0, (NSUInteger)cy0, (NSUInteger)(cx1 - cx0), (NSUInteger)(cy1 - cy0)}];
         [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
-        defer_obj_unref(sv); if (stv) defer_obj_unref(stv);   // released after this submission has run
+        root_used = 1;
     }
+    if (root_used) defer_obj_unref(root);   // resident parent outlives this submission (pool/identity views do not retain root)
     g_pso_dirty = g_dss_dirty = 1;   // private argument table in a closed host pass: game tables (g_vt/g_ft) and bindings stay intact
     { static int once[6]; if (!once[kind]++) MLOG("format-converting / scaling texture copy: first case %dx%d format %lu → %dx%d format %lu%s%s", sr->width, sr->height, (unsigned long)s.pixelFormat, dr->width, dr->height, (unsigned long)d.pixelFormat,
                                                     linear && kind == T2T_F ? " (bilinear)" : "", stencil ? (scopy ? " (depth + stencil)" : " (no stencil view possible, cleared to 0)") : ""); }
