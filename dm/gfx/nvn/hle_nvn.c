@@ -5069,7 +5069,8 @@ static uint64_t present_period(const win_t *o) {
         else if (was < 2 || was % 2) atomic_store(&g_itv2_since, now_ns() | 1);   // | 1: the start is never 0
     }
     int itv = present_itv(o), hz = g_hz;
-    int eff_itv = (g_display_mode || fps_present_cap()) ? itv : want;
+    // nvn_game_present_itv() reports 60 Hz vsync units (1 = 60 fps, 2 = 30 fps); convert 120 Hz FRAME_STEP_120 ticks (itv=2 at 60 fps) back to 60 Hz vsyncs.
+    int eff_itv = (g_display_mode || fps_present_cap()) ? (hz > 60 ? (itv * 60 + hz - 1) / hz : itv) : want;
     atomic_store_explicit(&g_last_win_itv, eff_itv > 0 ? eff_itv : 1, memory_order_relaxed);
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
