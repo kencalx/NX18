@@ -50,7 +50,7 @@ gen/dav1d/%.o: $(DAV1D)/% $(DAV1D_H) ../mac/min_os.mk
 	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) -fvisibility=hidden -fomit-frame-pointer -fno-align-functions -I$(DAV1D) -I$(DAV1D)/include -I$(DAV1D)/config -c $< -o $@
 $(DAV1D_LIB): $(DAV1D_OBJ)
 	rm -f $@; ar rcs $@ $^
-# Third party: Meta's Zstandard single-file decoder (zstddeclib.c + zstd.h, v1.5.7) for DMROMFS2 shader library and seekable RomFS decompression on macOS and iOS.
+# Third party: Meta's Zstandard single-file decoder (zstddeclib.c + zstd.h, v1.6.0) for DMROMFS2 shader library and seekable RomFS decompression on macOS and iOS.
 ZSTD=../third_party/zstd
 ZSTD_OBJ=gen/zstd/zstddeclib.o
 ZSTD_LIB=gen/zstd/libzstd.a

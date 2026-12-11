@@ -9,7 +9,7 @@ Contents
   4. dav1d
   5. libvpx
   6. stb_vorbis
-  7. Zstandard (zstd) v1.5.7
+  7. Zstandard (zstd) v1.6.0
   8. nvn.h
   9. deko3d
   10. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
@@ -254,7 +254,7 @@ ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-7. Zstandard (zstd) v1.5.7
+7. Zstandard (zstd) v1.6.0
 By Meta Platforms, Inc. and affiliates. License: BSD-3-Clause.
 https://github.com/meta/zstd
 

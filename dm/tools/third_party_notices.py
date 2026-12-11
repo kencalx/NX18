@@ -122,7 +122,7 @@ def components():
         ('stb_vorbis', 'Sean Barrett', 'MIT or public domain', 'https://github.com/nothings/stb',
          'Decodes the Vorbis sound of the games\' WebM movies.',
          [file('dm/third_party/stb_vorbis/LICENSE')]),
-        ('Zstandard (zstd) v1.5.7', 'Meta Platforms, Inc. and affiliates', 'BSD-3-Clause', 'https://github.com/meta/zstd',
+        ('Zstandard (zstd) v1.6.0', 'Meta Platforms, Inc. and affiliates', 'BSD-3-Clause', 'https://github.com/meta/zstd',
          'Decompresses Zstandard-packed shader libraries (including trained dictionaries) and seekable block-Zstandard RomFS images at load time.',
          [file('dm/third_party/zstd/LICENSE')]),
         ('nvn.h', 'h1k421', 'MIT', None,
