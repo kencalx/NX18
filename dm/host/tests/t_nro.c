@@ -210,6 +210,43 @@ int main(void) {
 
     for (int i = 0; i < g_nmod; i++) { free(g_mod[i].symh); free(g_mod[i].pristine); }
     free(g_mod); free(g_loaded);
-    puts("NRO relocation, load order, lifecycle, weak symbols, refusal and loading alone (reload, isolation from linked loads, no second load, no initialized data): OK");
+
+    // Unaligned relocation slots (Xenoblade Chronicles / Xenoblade Chronicles X: 4-byte-aligned R_AARCH64_RELATIVE in packed tables;
+    // Star Fox: 4-byte-aligned DT_RELR entries): must relocate cleanly without UB while still rejecting out-of-range offsets.
+    {
+        typedef struct __attribute__((aligned(8))) {
+            Elf64_Dyn dyn[8];
+            Elf64_Rela rela[2];
+            uint64_t relr[2];
+            uint8_t packed[40];
+        } unaligned_img;
+        unaligned_img u;
+        memset(&u, 0, sizeof u);
+        uint64_t rela_off0 = offsetof(unaligned_img, packed) + 4;   // offset % 8 == 4
+        uint64_t rela_off1 = offsetof(unaligned_img, packed) + 16;  // offset % 8 == 0
+        uint64_t relr_off0 = offsetof(unaligned_img, packed) + 28;  // offset % 8 == 4 (even, non-8B aligned)
+        uint64_t init_relr = 0x12345678ULL;
+        memcpy((uint8_t *)&u + relr_off0, &init_relr, sizeof init_relr);
+        u.rela[0] = (Elf64_Rela){.r_offset = rela_off0, .r_info = R_AARCH64_RELATIVE, .r_addend = 0x188435b};
+        u.rela[1] = (Elf64_Rela){.r_offset = rela_off1, .r_info = R_AARCH64_RELATIVE, .r_addend = 0x1856292};
+        u.relr[0] = relr_off0;
+        u.relr[1] = 1;  // empty bitmap
+        u.dyn[0] = (Elf64_Dyn){DT_RELA, {offsetof(unaligned_img, rela)}};
+        u.dyn[1] = (Elf64_Dyn){DT_RELASZ, {sizeof u.rela}};
+        u.dyn[2] = (Elf64_Dyn){DT_RELR, {offsetof(unaligned_img, relr)}};
+        u.dyn[3] = (Elf64_Dyn){DT_RELRSZ, {sizeof u.relr}};
+        u.dyn[4] = (Elf64_Dyn){0, {0}};
+        module_t um = {.name = "unaligned", .base = (uint8_t *)&u, .size = sizeof u, .dyn = u.dyn};
+        relocate(&um);
+        uint64_t got0, got1, gotr;
+        memcpy(&got0, (uint8_t *)&u + rela_off0, sizeof got0);
+        memcpy(&got1, (uint8_t *)&u + rela_off1, sizeof got1);
+        memcpy(&gotr, (uint8_t *)&u + relr_off0, sizeof gotr);
+        assert(got0 == (uint64_t)&u + 0x188435b);
+        assert(got1 == (uint64_t)&u + 0x1856292);
+        assert(gotr == (uint64_t)&u + init_relr);
+    }
+
+    puts("NRO relocation, load order, lifecycle, weak symbols, refusal, unaligned RELA/RELR and loading alone: OK");
     return 0;
 }

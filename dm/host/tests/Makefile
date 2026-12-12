@@ -844,6 +844,14 @@ $(B)/t_w41_sched_power_evpoll_tsan: t_w41_sched_power_evpoll.c t_condvar_stub.c 
 .PHONY: w41-sched-power-evpoll-tsan
 w41-sched-power-evpoll-tsan: $(B)/t_w41_sched_power_evpoll_tsan
 	$(B)/t_w41_sched_power_evpoll_tsan
+$(B)/t_w42_rewriter_fastgate: t_w42_rewriter_fastgate.c ../entry.S ../hle.c ../hle_os.c ../thread.c ../dm_tbconv.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w42_rewriter_fastgate.c ../entry.S ../hle.c ../hle_os.c ../thread.c -lpthread
+.PHONY: w42-rewriter-fastgate w42-rewriter-fastgate-bench
+w42-rewriter-fastgate: $(B)/t_w42_rewriter_fastgate
+	$(B)/t_w42_rewriter_fastgate
+w42-rewriter-fastgate-bench: $(B)/t_w42_rewriter_fastgate
+	$(B)/t_w42_rewriter_fastgate --bench
+run: w42-rewriter-fastgate
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

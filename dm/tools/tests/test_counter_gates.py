@@ -117,6 +117,15 @@ class Rewrite(unittest.TestCase):
         entered, pc = [], a
         for _ in range(200):
             if pc == a + 4: break
+            if pc in (GATE + 0x8000, GATE + 0x8004):
+                ret = x[30]
+                self.assertIn(ret, self.gates, 'the fast timer gate is entered from a return point gates.tsv names')
+                kind, arg, orig = self.gates[ret]
+                self.assertEqual(orig, a)
+                self.assertEqual(sp % 16, 0)
+                self.assertEqual(pc == GATE + 0x8000, kind == 'cntfrq')
+                x[16] = FREQ if pc == GATE + 0x8000 else TICKS
+                entered.append((kind, arg)); pc = ret; continue
             if pc == GATE:
                 ret = x[30]
                 self.assertIn(ret, self.gates, 'the gate is entered from a return point gates.tsv names')
@@ -152,6 +161,11 @@ class Rewrite(unittest.TestCase):
             elif w & 0x9F000000 == 0x90000000:                     # adrp
                 x[t] = (pc & ~0xFFF) + (sx((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3), 21) << 12)
             elif w & 0xFFE0FC00 == 0x8B000000: x[t] = x[n] + x[(w >> 16) & 31]   # add xT, xN, xM
+            elif w & 0xFFFFFC00 == 0x9272C400: x[t] = x[n] & ~0x3FFF             # and xT, xN, #~0x3fff
+            elif w & 0xFF800000 == 0x91000000:                                   # add xT, xN, #imm12{, lsl #12}
+                imm = ((w >> 10) & 0xFFF) << (12 if (w >> 22) & 1 else 0)
+                x[t] = (sp if n == 31 else x[n]) + imm
+            elif w & 0xFFE0FFE0 == 0xAA0003E0: x[t] = x[(w >> 16) & 31]          # mov xT, xM (orr xT, xzr, xM)
             elif w & 0xFFFFFC1F == 0xD63F0000: x[30], pc = pc + 4, x[n]; continue   # blr
             elif w & 0xFC000000 == 0x14000000: pc += sx(w & 0x3FFFFFF, 26) * 4; continue   # b
             else: self.fail(f'{w:08x} at {pc:#x}: an instruction this model does not run')

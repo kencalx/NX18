@@ -408,11 +408,129 @@ class SoundnessTests(unittest.TestCase):
         w_br = [ADDI(18, 18, 1), br_reg(2), cbnz_w(0, at + 8, at)]
         with self.assertRaisesRegex(xr.Refuse, 'unproved indirect branch'):
             xr.plan_loop(self._build_img(w_br, at), at, at + 12)
+        # Below-sp red-zone access inside loop -> refused
+        w_redzone = [ADDI(18, 18, 1), 0xF85F83E0, cbnz_w(0, at + 8, at)]  # ldur x0, [sp, #-8]
+        with self.assertRaisesRegex(xr.Refuse, 'below sp'):
+            xr.plan_loop(self._build_img(w_redzone, at), at, at + 12)
         # Back-edge directly to L_lo is ALLOWED and succeeds!
         p = xr.plan_loop(img, at, at + 12)
         self.assertEqual(p['R'], 19)
         self.assertTrue(p['fallthrough'])
         self.assertTrue(p['fallthrough_dirty'])
+
+    def test_early_epilogue_and_below_sp_refusals(self):
+        """Regression for Luigi's Mansion 3 main+0x81d220 / 0xd6bf10 and BotW 0x1700e4:
+        Clang AArch64 shrink-wrapping can restore sp (mov sp, x29 or add sp, sp, #N) before a leaf loop
+        that still reads/writes VLA or local stack arrays below sp."""
+        at = 0x200
+        MOV_FP_SP = 0x910003FD      # mov x29, sp
+        MOV_SP_FP = 0x910003BF      # mov sp, x29
+        MOV_X12_SP = 0x910003EC     # mov x12, sp
+        SUB_X12_X12_X1 = 0xCB01018C # sub x12, x12, x1
+        MOV_SP_X12 = 0x9100019F     # mov sp, x12
+        MOV_X20_SP = 0x910003F4     # mov x20, sp
+        MOV_SP_X20 = 0x9100029F     # mov sp, x20
+
+        # 1. VLA + early epilogue (LM3 main+0x81d220 shape): mov sp, x29; ldp x29, x30, [sp], #16 before loop -> refused
+        w_vla_early = [
+            STP_PRE(29, 30, 31, -16),
+            MOV_FP_SP,
+            MOV_X12_SP,
+            SUB_X12_X12_X1,
+            MOV_SP_X12,
+            MOV_SP_FP,
+            LDP_POST(29, 30, 31, 16),
+            ADDI(18, 18, 1),                # loop header at at+0x1c
+            sub_w_imm(0, 0, 1),
+            cbnz_w(0, at + 0x24, at + 0x1C),
+            RET,
+        ]
+        img1 = self._build_img(w_vla_early, at)
+        self.assertEqual(xr.find_loop_regions(img1, at, at + 4 * len(w_vla_early), min_sites=1), [])
+
+        # 2. Fixed-frame early epilogue (LM3 0xd6bf10 / BotW 0x1700e4 shape): add sp, sp, #0x400 before loop -> refused
+        w_fixed_early = [
+            SUBI(31, 31, 0x400),
+            MOV_X12_SP,
+            ADDI(31, 31, 0x400),
+            ADDI(18, 18, 1),                # loop header at at+0xc
+            sub_w_imm(0, 0, 1),
+            cbnz_w(0, at + 0x14, at + 0x0C),
+            RET,
+        ]
+        img2 = self._build_img(w_fixed_early, at)
+        self.assertEqual(xr.find_loop_regions(img2, at, at + 4 * len(w_fixed_early), min_sites=1), [])
+
+        # 3. Non-alloca dynamic sp restore (llvm.stackrestore mov sp, x20) before loop -> refused
+        w_stackrestore = [
+            MOV_X20_SP,
+            MOV_X12_SP,
+            SUB_X12_X12_X1,
+            MOV_SP_X12,
+            MOV_SP_X20,
+            ADDI(18, 18, 1),                # loop header at at+0x14
+            sub_w_imm(0, 0, 1),
+            cbnz_w(0, at + 0x1C, at + 0x14),
+            RET,
+        ]
+        img3 = self._build_img(w_stackrestore, at)
+        self.assertEqual(xr.find_loop_regions(img3, at, at + 4 * len(w_stackrestore), min_sites=1), [])
+
+        # 4. Normal VLA function where mov sp, x29 is ONLY in the epilogue AFTER the loop -> STILL ACCEPTED
+        w_vla_normal = [
+            STP_PRE(29, 30, 31, -16),
+            MOV_FP_SP,
+            MOV_X12_SP,
+            SUB_X12_X12_X1,
+            MOV_SP_X12,
+            ADDI(18, 18, 1),                # loop header at at+0x14 (sp is below VLA!)
+            sub_w_imm(0, 0, 1),
+            cbnz_w(0, at + 0x1C, at + 0x14),
+            MOV_SP_FP,
+            LDP_POST(29, 30, 31, 16),
+            RET,
+        ]
+        img4 = self._build_img(w_vla_normal, at)
+        lps4 = xr.find_loop_regions(img4, at, at + 4 * len(w_vla_normal), min_sites=1)
+        self.assertEqual(len(lps4), 1)
+        self.assertEqual(lps4[0]['start'], at + 0x14)
+
+        # 5. Tail-recursive function (Bayonetta 3 0x7d0d3c shape): add sp; b fn_start opens a fresh frame -> STILL ACCEPTED
+        w_tailrec = [
+            SUBI(31, 31, 0x40),
+            ADDI(18, 18, 1),                # loop header at at+0x4
+            sub_w_imm(0, 0, 1),
+            cbnz_w(0, at + 0x0C, at + 0x04),
+            ADDI(31, 31, 0x40),
+            B(at + 0x14, at),               # tail-recursive branch to fn_start
+        ]
+        img5 = self._build_img(w_tailrec, at)
+        lps5 = xr.find_loop_regions(img5, at, at + 4 * len(w_tailrec), min_sites=1)
+        self.assertEqual(len(lps5), 1)
+        self.assertEqual(lps5[0]['start'], at + 0x04)
+
+        # 6. Whole-function plan() refuses access through a stack-derived register after sp is popped above it
+        w_whole_freed = [
+            SUBI(31, 31, 0x40),
+            MOV_X12_SP,
+            ADDI(18, 18, 1),
+            ADDI(31, 31, 0x40),
+            LDRX(0, 12, 6),                 # ldr x0, [x12, #0x30] -> [entry_sp - 0x10] < current sp!
+            RET,
+        ]
+        img6 = self._build_img(w_whole_freed, at)
+        with self.assertRaisesRegex(xr.Refuse, 'below current sp'):
+            xr.plan(img6, at, at + 4 * len(w_whole_freed))
+
+        # 7. Whole-function plan() refuses direct below-sp access (ldur x0, [sp, #-8])
+        w_whole_redzone = [
+            ADDI(18, 18, 1),
+            0xF85F83E0,                     # ldur x0, [sp, #-8]
+            RET,
+        ]
+        img7 = self._build_img(w_whole_redzone, at)
+        with self.assertRaisesRegex(xr.Refuse, 'below sp'):
+            xr.plan(img7, at, at + 4 * len(w_whole_redzone))
 
 
 # ---- Unicorn 2.1.4 Live ARM64 Execution Verification (>= 1,600 trials) ----

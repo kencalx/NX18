@@ -10,6 +10,9 @@
 #include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include "hle.h"
@@ -882,8 +885,8 @@ static unsigned relr_apply(module_t *m, uint64_t relr, uint64_t relrsz, uint64_t
     for (uint64_t i = 0; i < relrsz / 8; i++) {
         uint64_t v = e[i];
         if (!(v & 1)) {
-            if ((v & 7) || !mod_span_ok(m, v, 8)) die("%s: DT_RELR offset %#llx out of range", m->name, (unsigned long long)v);
-            *(uint64_t *)(m->base + v) += delta;
+            if (!mod_span_ok(m, v, 8)) die("%s: DT_RELR offset %#llx out of range", m->name, (unsigned long long)v);
+            uint64_t cur; memcpy(&cur, m->base + v, sizeof cur); cur += delta; memcpy(m->base + v, &cur, sizeof cur);
             where_off = v + 8; has_where = 1; n++; continue;
         }
         if (!has_where) die("%s: DT_RELR bitmap entry with no start before it", m->name);
@@ -891,7 +894,8 @@ static unsigned relr_apply(module_t *m, uint64_t relr, uint64_t relrsz, uint64_t
             uint64_t off = where_off + (uint64_t)b * 8;
             if (where_off > m->size || (uint64_t)b * 8 > m->size - where_off || !mod_span_ok(m, off, 8))
                 die("%s: DT_RELR bitmap target %#llx out of range", m->name, (unsigned long long)off);
-            *(uint64_t *)(m->base + off) += delta; n++;
+            uint64_t cur; memcpy(&cur, m->base + off, sizeof cur); cur += delta; memcpy(m->base + off, &cur, sizeof cur);
+            n++;
         }
         if (where_off > UINT64_MAX - 63ull * 8) die("%s: DT_RELR offset overflow", m->name);
         where_off += 63ull * 8;
@@ -950,24 +954,73 @@ static relocs_t relocs_of(const module_t *m) {
     return r;
 }
 
+#ifdef __APPLE__
+typedef struct {
+    const Elf64_Rela *tab;
+    uint8_t *base;
+    uint64_t mod_size;
+    uint64_t nrel;
+    size_t nchunks;
+    _Atomic int bad_idx;
+} reloc_rel_ctx_t;
+
+static void reloc_rel_chunk(void *vctx, size_t chunk) {
+    reloc_rel_ctx_t *c = (reloc_rel_ctx_t *)vctx;
+    uint64_t lo = (c->nrel * (uint64_t)chunk) / (uint64_t)c->nchunks;
+    uint64_t hi = (c->nrel * (uint64_t)(chunk + 1u)) / (uint64_t)c->nchunks;
+    uint64_t base_u = (uint64_t)c->base;
+    uint64_t msz = c->mod_size;
+    const Elf64_Rela *tab = c->tab;
+    for (uint64_t i = lo; i < hi; i++) {
+        uint64_t off = tab[i].r_offset;
+        if (off > msz || 8u > msz - off) {
+            int prev = atomic_load_explicit(&c->bad_idx, memory_order_relaxed);
+            int cur = i > (uint64_t)INT_MAX ? INT_MAX : (int)i;
+            while ((prev < 0 || cur < prev) &&
+                   !atomic_compare_exchange_weak_explicit(&c->bad_idx, &prev, cur, memory_order_relaxed, memory_order_relaxed)) {}
+            return;
+        }
+        uint64_t val = base_u + (uint64_t)tab[i].r_addend;
+        memcpy(c->base + off, &val, sizeof val);
+    }
+}
+#endif
+
 static void relocate(module_t *m) {
     relocs_t rl = relocs_of(m);
     int cnt[3] = {0}, nint = 0, nweak0 = 0;
     unsigned nrelr = rl.relr ? relr_apply(m, rl.relr, rl.relrsz, (uint64_t)m->base) : 0;
+    uint64_t t0_start = 0;
+#ifdef __APPLE__
+    if (rl.n[0] >= 65536u) {
+        uint64_t nrel = 0;
+        while (nrel < rl.n[0] && ELF64_R_TYPE(rl.tab[0][nrel].r_info) == R_AARCH64_RELATIVE) nrel++;
+        if (nrel >= 65536u) {
+            size_t nchunks = nrel >= 262144u ? 8u : 4u;
+            reloc_rel_ctx_t ctx = { rl.tab[0], m->base, m->size, nrel, nchunks, 0 };
+            atomic_init(&ctx.bad_idx, -1);
+            dispatch_apply_f(nchunks, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), &ctx, reloc_rel_chunk);
+            int bad = atomic_load_explicit(&ctx.bad_idx, memory_order_relaxed);
+            if (bad >= 0) die("%s: relocation offset %#llx out of range", m->name, (unsigned long long)rl.tab[0][bad].r_offset);
+            cnt[0] += (int)nrel;
+            t0_start = nrel;
+        }
+    }
+#endif
     for (int t = 0; t < 2; t++)
-        for (uint64_t i = 0; i < rl.n[t]; i++) {
+        for (uint64_t i = (t == 0 ? t0_start : 0); i < rl.n[t]; i++) {
             const Elf64_Rela *r = &rl.tab[t][i];
-            if ((r->r_offset & 7) || !mod_span_ok(m, r->r_offset, 8)) die("%s: relocation offset %#llx out of range", m->name, (unsigned long long)r->r_offset);
-            uint64_t *where = (uint64_t *)(m->base + r->r_offset);
+            if (!mod_span_ok(m, r->r_offset, 8)) die("%s: relocation offset %#llx out of range", m->name, (unsigned long long)r->r_offset);
+            uint8_t *where = m->base + r->r_offset;
             unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
-            if (type == R_AARCH64_RELATIVE) { *where = (uint64_t)m->base + r->r_addend; cnt[0]++; continue; }
+            if (type == R_AARCH64_RELATIVE) { uint64_t val = (uint64_t)m->base + r->r_addend; memcpy(where, &val, sizeof val); cnt[0]++; continue; }
             if (si >= m->nsym || !m->symtab) die("%s: relocation symbol index %u out of range (nsym=%u)", m->name, si, m->nsym);
             const Elf64_Sym *s = &m->symtab[si]; int other, weak0;
             uint64_t v = bind_sym(m, s, &other, &weak0);
             if (other && nint++ < 8) LOG("%s: %s bound to an earlier module's definition (%s)", m->name, m->strtab + s->st_name, module_of((void *)v) ? module_of((void *)v)->name : "?");
             if (weak0 && nweak0++ < 8) LOG("%s: undefined weak %s bound to 0", m->name, m->strtab + s->st_name);
-            if (type == R_AARCH64_JUMP_SLOT) { *where = v; cnt[2]++; }
-            else { *where = v + r->r_addend; cnt[1]++; }       // ABS64 / GLOB_DAT
+            if (type == R_AARCH64_JUMP_SLOT) { memcpy(where, &v, sizeof v); cnt[2]++; }
+            else { uint64_t val = v + r->r_addend; memcpy(where, &val, sizeof val); cnt[1]++; }       // ABS64 / GLOB_DAT
         }
     if (!m->nro || m->loads <= 1)
         LOG("%s: reloc relative=%d relr=%u abs/glob=%d jump=%d%s", m->name, cnt[0], nrelr, cnt[1], cnt[2], nint ? " (some bound to an earlier module's definition)" : "");
@@ -1052,13 +1105,15 @@ static unsigned rebind(module_t *k, module_t *nm, int load) {
             const Elf64_Rela *r = &rl.tab[t][i];
             unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
             if (type == R_AARCH64_RELATIVE) continue;
-            if ((r->r_offset & 7) || !mod_span_ok(k, r->r_offset, 8) || si >= k->nsym || !k->symtab)
+            if (!mod_span_ok(k, r->r_offset, 8) || si >= k->nsym || !k->symtab)
                 die("%s: invalid relocation in rebind", k->name);
             const Elf64_Sym *s = &k->symtab[si];
-            uint64_t *where = (uint64_t *)(k->base + r->r_offset), add = type == R_AARCH64_JUMP_SLOT ? 0 : (uint64_t)r->r_addend, cur = *where - add;
+            uint8_t *where = k->base + r->r_offset;
+            uint64_t raw; memcpy(&raw, where, sizeof raw);
+            uint64_t add = type == R_AARCH64_JUMP_SLOT ? 0 : (uint64_t)r->r_addend, cur = raw - add;
             if (load ? s->st_shndx || !module_sym(nm, k->strtab + s->st_name) : !(cur >= lo && cur < hi)) continue;
             int other, weak0; uint64_t v = bind_sym(k, s, &other, &weak0);
-            if (v != cur) { *where = v + add; n++; }
+            if (v != cur) { uint64_t nv = v + add; memcpy(where, &nv, sizeof nv); n++; }
         }
     return n;
 }
@@ -1101,15 +1156,16 @@ void nro_load_alone(module_t *m) {
     for (int t = 0; t < 2; t++)
         for (uint64_t i = 0; i < rl.n[t]; i++) {
             const Elf64_Rela *r = &rl.tab[t][i];
-            if ((r->r_offset & 7) || !mod_span_ok(m, r->r_offset, 8)) die("%s: relocation offset %#llx out of range", m->name, (unsigned long long)r->r_offset);
-            uint64_t *where = (uint64_t *)(m->base + r->r_offset);
+            if (!mod_span_ok(m, r->r_offset, 8)) die("%s: relocation offset %#llx out of range", m->name, (unsigned long long)r->r_offset);
+            uint8_t *where = m->base + r->r_offset;
             unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
-            if (type == R_AARCH64_RELATIVE) { *where = (uint64_t)m->base + r->r_addend; nrel++; continue; }
+            if (type == R_AARCH64_RELATIVE) { uint64_t val = (uint64_t)m->base + r->r_addend; memcpy(where, &val, sizeof val); nrel++; continue; }
             if (si >= m->nsym || !m->symtab) die("%s: relocation symbol index %u out of range (nsym=%u)", m->name, si, m->nsym);
             const Elf64_Sym *s = &m->symtab[si];
             if (!s->st_shndx && ELF64_ST_BIND(s->st_info) != STB_WEAK) die("%s: %s is not defined in the module, and a module loaded alone binds nothing outside itself", m->name, m->strtab + s->st_name);
             uint64_t v = s->st_shndx ? (uint64_t)m->base + s->st_value : 0;
-            *where = type == R_AARCH64_JUMP_SLOT ? v : v + r->r_addend; nsym++;
+            uint64_t val = type == R_AARCH64_JUMP_SLOT ? v : v + r->r_addend;
+            memcpy(where, &val, sizeof val); nsym++;
         }
     pthread_rwlock_unlock(&g_modules_mu);
     LOG("NRO %s loaded alone (load %u, base %p): %u relative relocations, %u to its own or undefined weak symbols", m->name, m->loads, m->base, nrel, nsym);
@@ -1156,11 +1212,11 @@ void loader_hash_log(void) {
         for (int t = 0; t < 2; t++)
             for (uint64_t i = 0; i < rl.n[t]; i++) {
                 const Elf64_Rela *r = &rl.tab[t][i]; uint64_t tok[1] = {0};
-                if ((r->r_offset & 7) || !mod_span_ok(m, r->r_offset, 8)) die("%s: DM_LOADHASH relocation offset out of range", m->name);
+                if (!mod_span_ok(m, r->r_offset, 8)) die("%s: DM_LOADHASH relocation offset out of range", m->name);
                 if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) {
                     unsigned si = ELF64_R_SYM(r->r_info);
                     if (si >= m->nsym || !m->symtab) die("%s: DM_LOADHASH symbol index out of range", m->name);
-                    uint64_t v = *(const uint64_t *)(m->base + r->r_offset); int hit = 0;
+                    uint64_t v; memcpy(&v, m->base + r->r_offset, sizeof v); int hit = 0;
                     for (int j = 0; j < g_nmod; j++) if (v >= (uint64_t)g_mod[j].base && v < (uint64_t)g_mod[j].base + g_mod[j].size) { tok[0] = 1 + j; hit = 1; break; }
                     if (!hit) { const char *nm = m->strtab + m->symtab[si].st_name; uint64_t h = 0xcbf29ce484222325ull;
                                 for (; *nm; nm++) h = (h ^ (uint8_t)*nm) * 0x100000001b3ull; tok[0] = h | 1ull << 63; }

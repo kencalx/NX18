@@ -430,10 +430,10 @@ REG_IMM = re.compile(r'([xw]\d+|fp|lr), ([xw]\d+|fp|lr), #' + IMM + r'(, lsl #12
 REG_REG = re.compile(r'(x\d+|fp|lr), (x\d+|fp|lr)')
 
 
-def stack_regs(ins, spr, taken):
+def stack_regs(ins, spr, taken, depth=None):
     """The registers holding a stack address after ins ({register: its offset from the entry sp, or None}), from those before it (spr) and the entry-relative address
     ins takes from sp (taken, sp_effect()). Refuse for an access through one of them at or above the entry sp (a stack argument: the stub's 16 bytes sit above the
-    function), through a register offset, or through one whose place differs between paths. Not followed: such an address stored to memory and loaded again"""
+    function), below the current sp (a freed / shrink-wrapped frame), through a register offset, or through one whose place differs between paths. Not followed: such an address stored to memory and loaded again"""
     s, m = ins.op_str, ins.mnemonic
     wb = base = None
     if '[' in s and not re.search(r'\[w?sp\b', s):
@@ -446,6 +446,7 @@ def stack_regs(ins, spr, taken):
             v = spr[base]
             if v is None: raise Refuse(f'an access at {ins.address:#x} ({m} {s}) through a register whose stack address differs between paths')
             if v + off + mem_size(ins) > 0: raise Refuse(f'a stack access at or above its entry sp at {ins.address:#x} ({m} {s}): stack arguments, or its caller\'s frame')
+            if depth is not None and v + off < -depth: raise Refuse(f'a stack access below current sp at {ins.address:#x} ({m} {s}): freed frame or shrink-wrapped epilogue')
     dest = val = None
     has_val = False
     if taken is not None: dest, val, has_val = first_reg(ins), taken, True
@@ -1368,10 +1369,13 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
         if acc is not None:
             off, size = acc if isinstance(acc, tuple) else (acc, mem_size(x))
             if off - d + size > 0: raise Refuse(f'a stack access at or above its entry sp at {x.address:#x} ({x.mnemonic} {x.op_str}): stack arguments, or its caller\'s frame')
-        if addr is not None and addr - d >= 0: raise Refuse(f'takes an address at or above its entry sp at {x.address:#x} ({x.mnemonic} {x.op_str})')
+            if off + max(dd, 0) < 0: raise Refuse(f'a stack access below sp at {x.address:#x} ({x.mnemonic} {x.op_str})')
+        if addr is not None:
+            if addr - d >= 0: raise Refuse(f'takes an address at or above its entry sp at {x.address:#x} ({x.mnemonic} {x.op_str})')
+            if addr < 0: raise Refuse(f'takes an address below sp at {x.address:#x} ({x.mnemonic} {x.op_str})')
         nd = d + dd
         if nd < 0: raise Refuse(f'the frame goes above its entry sp at {x.address:#x}')
-        nspr = stack_regs(x, spr[i], None if addr is None else addr - d)
+        nspr = stack_regs(x, spr[i], None if addr is None else addr - d, depth=d)
         k = kind[i]
         if (k in ('ret', 'br_out') or k.startswith(('tail', 'cexit'))) and nd != 0: raise Refuse(f'an exit at {x.address:#x} with {nd:#x} bytes of its frame still on the stack')
         rd, wr = reads(x), writes(x)
@@ -1783,6 +1787,95 @@ def _fn_fp_delta_at(fn_insl, fn_start, switches):
     return out
 
 
+def _is_alloca_sp_lower(fn_insl, i, branch_targets):
+    """True when fn_insl[i] is a dynamic sp write that provably only lowers sp (e.g., sub sp, sp, ... or
+    sub/and xR, ...; mov sp, xR from a VLA / aligned stack allocation), not a frame/sp restore."""
+    x = fn_insl[i]
+    m, s = x.mnemonic, x.op_str
+    if m == 'sub' and re.match(r'sp, sp,', s):
+        return True
+    a = re.fullmatch(r'sp, (x\d+|fp|lr)', s)
+    if m == 'mov' and a:
+        src = gpr(a.group(1))
+        if src is None or src == 29:
+            return False
+        for j in range(i - 1, max(-1, i - 9), -1):
+            if fn_insl[j + 1].address in branch_targets:
+                break
+            pj = fn_insl[j]
+            if pj.mnemonic in CALLS + RETS + BRS + TRAPS or pj.mnemonic == 'b' or pj.mnemonic.startswith(('b.', 'cb', 'tb')):
+                break
+            if src in writes(pj):
+                return pj.mnemonic in ('sub', 'subs', 'and', 'ands')
+    return False
+
+
+def _sp_release_reached(fn_insl, fn_start, fn_end, switches):
+    """Instruction indices in fn_insl reachable along the function's CFG from any stack-frame release
+    (raising sp via add/post-index pop, restoring sp from x29/fp, or any non-alloca dynamic sp write),
+    excluding tail-recursive branches back to fn_start (which open a fresh frame).
+    Clang's AArch64 shrink-wrapping / early-epilogue pass can hoist mov sp, x29 or add sp, sp, #N above
+    a leaf loop that still reads/writes VLA or local stack arrays below sp; _build_loop() pushes 32 bytes
+    below sp on entry and exit, so any loop reachable after an sp-release must be refused."""
+    n = len(fn_insl)
+    if not n:
+        return set()
+    sw_map = {(ba - fn_start) // 4: sorted({(t - fn_start) // 4 for t in sw['targets']}) for ba, sw in (switches or {}).items()}
+    succs = [[] for _ in range(n)]
+    branch_targets = set()
+    for i, x in enumerate(fn_insl):
+        m = x.mnemonic
+        w = struct.unpack('<I', x.bytes)[0]
+        k, t = branch_info(w, x.address)
+        if m in RETS or m in TRAPS:
+            continue
+        if m in BRS:
+            if i in sw_map:
+                succs[i] = sw_map[i]
+                for j in sw_map[i]:
+                    branch_targets.add(fn_start + 4 * j)
+            continue
+        if k == 'b':
+            if fn_start < t < fn_end:
+                succs[i].append((t - fn_start) // 4)
+                branch_targets.add(t)
+        elif k in ('cond', 'tb'):
+            if i + 1 < n:
+                succs[i].append(i + 1)
+            if fn_start < t < fn_end:
+                succs[i].append((t - fn_start) // 4)
+                branch_targets.add(t)
+        elif i + 1 < n:
+            succs[i].append(i + 1)
+
+    sp_releases = []
+    for i, x in enumerate(fn_insl):
+        try:
+            dd, _, _ = sp_effect(x)
+            if dd < 0:
+                sp_releases.append(i)
+        except Refuse:
+            if re.match(r'w?sp\b', x.op_str) and not _is_alloca_sp_lower(fn_insl, i, branch_targets):
+                sp_releases.append(i)
+
+    if not sp_releases:
+        return set()
+    reached = set()
+    work = []
+    for ri in sp_releases:
+        for v in succs[ri]:
+            if v not in reached:
+                reached.add(v)
+                work.append(v)
+    while work:
+        u = work.pop()
+        for v in succs[u]:
+            if v not in reached:
+                reached.add(v)
+                work.append(v)
+    return reached
+
+
 def plan_loop(img, lo, hi, *, md=None, inbound_refs=(), other_sites=(), switches=None, allow_tpidr=True, fp_delta=None, min_sites=1, _insl=None):
     """Prove a single-entry, call-free, constant-sp loop region [lo, hi) can run as a 1:1 copy in the patch area
     with x18 renamed to a free GPR R (from x19..x29, x0..x15, or scavenged fixed-FP x29), preserving NZCV and x16/x17."""
@@ -1827,6 +1920,12 @@ def plan_loop(img, lo, hi, *, md=None, inbound_refs=(), other_sites=(), switches
         dd, acc, addr = sp_effect(x)
         if dd != 0:
             raise Refuse(f'sp modified at {x.address:#x} ({m} {x.op_str})')
+        if acc is not None:
+            off = acc[0] if isinstance(acc, tuple) else acc
+            if off < 0:
+                raise Refuse(f'stack access below sp at {x.address:#x} ({m} {x.op_str})')
+        if addr is not None and addr < 0:
+            raise Refuse(f'stack address below sp at {x.address:#x} ({m} {x.op_str})')
         if acc is not None or addr is not None:
             sp_flags[i] = True
         use |= used(x)
@@ -2083,6 +2182,8 @@ def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_
     if not cand_set:
         return []
 
+    sp_released = _sp_release_reached(fn_insl, fn_start, fn_end, fn_switches)
+
     # Sort candidates: highest x18 site count first, then largest span, then lowest address
     cands = sorted(cand_set, key=lambda r: (-x18_cnt(r[0], r[1]), -(r[1] - r[0]), r[0]))
     back_by_hdr = {}
@@ -2094,6 +2195,8 @@ def find_loop_regions(img, fn_start, fn_end, *, md=None, inbound_refs=(), other_
 
     for lo, hi in cands:
         if any(not (hi <= s or lo >= e) for s, e in sel_ranges):
+            continue
+        if (lo - fn_start) // 4 in sp_released:
             continue
         # External module inbound refs and intra-function adr refs into (lo, hi) remain strictly refused.
         # Direct intra-function branches/switches into (lo, hi) are sound for header-anchored loop regions:

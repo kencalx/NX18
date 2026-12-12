@@ -1862,6 +1862,14 @@ check_t_w41_queue_idle_probes: t_w41_queue_idle_probes
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_w41_queue_idle_probes
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_w41_queue_idle_probes
 
+# Wave 42 Track W42-1 FrameGen 120 Hz GPU Overhaul (fg_me_solve_l0, 4-tap bilateral upsample, active-tile render cut-guard, lossless g_fg_out, optimized fg_mpp_flow_l1)
+t_w42_framegen_120hz: t_w42_framegen_120hz.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../nvn/nvn_fg_coreai_pkg.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w42_framegen_120hz.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w42_framegen_120hz
+check_t_w42_framegen_120hz: t_w42_framegen_120hz
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w42_framegen_120hz
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w42_framegen_120hz
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

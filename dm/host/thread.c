@@ -40,11 +40,17 @@ void guest_thread_set_handle(uint32_t handle) { *(uint32_t *)((uint8_t *)pthread
 #define GATE_STACK_SIZE (1 << 20)       // = entry.S nesting check
 extern uint64_t dm_gate_top[GATE_SLOTS];
 extern const uint8_t dm_gate_stubs[];
+// Per-slot pointer to the owning thread's __thread dm_clock_reads (hle_os.c), read by entry.S _dm_fast_cntpct_impl without touching TLS.
+// Weak default returns NULL for standalone host tests that link thread.c without hle_os.c (t_thread_leak, t_arbitrate_lock).
+_Alignas(4096) uint64_t *dm_gate_clk_ptr[GATE_SLOTS];
+__attribute__((weak)) uint64_t *dm_clock_reads_ptr(void) { return NULL; }
 static pthread_mutex_t g_gate_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint16_t g_gate_free[GATE_SLOTS]; static int g_gate_nfree = -1;
 static pthread_key_t g_keygslot; static pthread_once_t g_gslot_once = PTHREAD_ONCE_INIT;
 static void gslot_release(void *p) {   // key destructor (pthread_exit): slot + 1
-    pthread_mutex_lock(&g_gate_lock); g_gate_free[g_gate_nfree++] = (uint16_t)((uintptr_t)p - 1); pthread_mutex_unlock(&g_gate_lock);
+    uint16_t slot = (uint16_t)((uintptr_t)p - 1);
+    dm_gate_clk_ptr[slot] = NULL;
+    pthread_mutex_lock(&g_gate_lock); g_gate_free[g_gate_nfree++] = slot; pthread_mutex_unlock(&g_gate_lock);
 }
 static void gslot_key_init(void) {
     if (pthread_key_create(&g_keygslot, gslot_release)) die("cannot create the gate slot key");
@@ -72,5 +78,6 @@ __attribute__((noinline)) void guest_gate_stack(int own_stack) {
         pthread_setspecific(g_keygslot, (void *)(uintptr_t)(k + 1));
     }
     dm_gate_top[k] = (uint64_t)(uintptr_t)top & ~15ull;
+    dm_gate_clk_ptr[k] = dm_clock_reads_ptr();
     pthread_setspecific(g_keygate, (void *)(dm_gate_stubs + 16 * k));
 }

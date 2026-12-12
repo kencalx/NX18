@@ -35,18 +35,42 @@ _unimpl_entry:
     .globl _dm_gate_top
     .zerofill __DATA,__bss,_dm_gate_top,8192,12      // 8 × 1024 (= thread.c GATE_SLOTS)
 
-// Stub k (16 bytes) serves gate slot k: x29 = the return point (the gate block holds the guest's x29 at [sp] and reloads it after the gate), x30 = the slot's gate stack top
+// Stub k (16 bytes) serves gate slot k: x29 = the return point (the gate block holds the guest's x29 at [sp] and reloads it after the gate), x30 = the slot's gate stack top.
+// Page-aligned to 16 KiB (0x4000) so KGATE = _dm_gate_stubs + 16*k lets fast stubs reach:
+//   +0x0000..+0x3fff: _dm_gate_stubs[k]       (classic full gate)
+//   +0x4000..+0x7fff: _dm_fast_gate_stubs[k]  (KGATE + 0x4000 -> _dm_fast_gate)
+//   +0x8000:          _dm_fast_cntfrq         ((KGATE & ~0x3fff) + 0x8000 -> b _dm_fast_cntfrq_impl)
+//   +0x8004:          _dm_fast_cntpct         ((KGATE & ~0x3fff) + 0x8004 -> b _dm_fast_cntpct_impl)
     .globl _dm_gate_stubs
-    .p2align 4
+    .p2align 14
 _dm_gate_stubs:
     .set k, 0
-    .rept 1024                // = thread.c GATE_SLOTS
+    .rept 1024                // = thread.c GATE_SLOTS (1024 × 16 B = 0x4000)
     mov x29, x30
     adrp x30, _dm_gate_top@PAGE
     ldr x30, [x30, #(8 * k)]
     b _dm_gate
     .set k, k + 1
     .endr
+
+    .globl _dm_fast_gate_stubs
+_dm_fast_gate_stubs:
+    .set k, 0
+    .rept 1024                // exact offset _dm_gate_stubs + 0x4000 (1024 × 16 B = 0x4000)
+    mov x29, x30
+    adrp x30, _dm_gate_top@PAGE
+    ldr x30, [x30, #(8 * k)]
+    b _dm_fast_gate
+    .set k, k + 1
+    .endr
+
+    .globl _dm_fast_cntfrq
+_dm_fast_cntfrq:              // exact offset _dm_gate_stubs + 0x8000
+    b _dm_fast_cntfrq_impl
+
+    .globl _dm_fast_cntpct
+_dm_fast_cntpct:              // exact offset _dm_gate_stubs + 0x8004
+    b _dm_fast_cntpct_impl
 
     .globl _dm_gate
     .p2align 2
@@ -147,6 +171,375 @@ _dm_gate:
     ldp x12, x13, [sp, #96]
     ldp x14, x15, [sp, #112]
     ldp x16, x17, [sp, #128]
+    ldr x19, [sp, #152]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldr x28, [sp, #224]
+    ldr x30, [sp, #240]
+    ldr x29, [sp, #792]
+    mov sp, x29
+    ret
+
+// 2b) Zero-NEON fast cntfrq_el0 reader (reached via _dm_fast_cntfrq at _dm_gate_stubs + 0x8000).
+//     Contract: x16 = KGATE (&_dm_gate_stubs + 16*k), x17 = scratch, x30 = return address in patch stub,
+//     patch stub saved guest x16/x17 at [sp+0..15] and guest x29/x30 at [sp+16..31].
+//     Returns guest counter frequency in x16; preserves x0..x15, x18..x29, q0..q31, nzcv, fpcr, fpsr, sp.
+    .globl _dm_fast_cntfrq_impl
+    .p2align 2
+_dm_fast_cntfrq_impl:
+    adrp x17, _dm_cntfrq_cached@PAGE
+    add x17, x17, _dm_cntfrq_cached@PAGEOFF
+    ldar x17, [x17]
+    cbz x17, Lcntfrq_slow
+    mov x16, x17
+    ret
+Lcntfrq_slow:
+    ubfx x17, x16, #4, #10
+    adrp x16, _dm_gate_top@PAGE
+    add x16, x16, _dm_gate_top@PAGEOFF
+    ldr x16, [x16, x17, lsl #3]
+    sub x16, x16, #720
+    stp x0, x1, [x16, #0]
+    stp x2, x3, [x16, #16]
+    stp x4, x5, [x16, #32]
+    stp x6, x7, [x16, #48]
+    stp x8, x9, [x16, #64]
+    stp x10, x11, [x16, #80]
+    stp x12, x13, [x16, #96]
+    stp x14, x15, [x16, #112]
+    stp x29, x30, [x16, #128]
+    mrs x0, nzcv
+    mov x1, sp
+    stp x0, x1, [x16, #144]
+    mrs x0, fpsr
+    mrs x2, fpcr
+    stp x0, x2, [x16, #160]
+    stp q0, q1, [x16, #176]
+    stp q2, q3, [x16, #208]
+    stp q4, q5, [x16, #240]
+    stp q6, q7, [x16, #272]
+    stp q8, q9, [x16, #304]
+    stp q10, q11, [x16, #336]
+    stp q12, q13, [x16, #368]
+    stp q14, q15, [x16, #400]
+    stp q16, q17, [x16, #432]
+    stp q18, q19, [x16, #464]
+    stp q20, q21, [x16, #496]
+    stp q22, q23, [x16, #528]
+    stp q24, q25, [x16, #560]
+    stp q26, q27, [x16, #592]
+    stp q28, q29, [x16, #624]
+    stp q30, q31, [x16, #656]
+    add x2, x16, #720
+    cmp x1, x2
+    b.hs 1f
+    sub x2, x2, #0x100000
+    cmp x1, x2
+    b.lo 1f
+    mov sp, x16
+    mov x0, x1
+    bl _dm_gate_nested
+1:  mov sp, x16
+    ldr x29, [x1, #16]
+    bl _dm_cntfrq_init_fast
+    mov x16, x0
+    ldp q0, q1, [sp, #176]
+    ldp q2, q3, [sp, #208]
+    ldp q4, q5, [sp, #240]
+    ldp q6, q7, [sp, #272]
+    ldp q8, q9, [sp, #304]
+    ldp q10, q11, [sp, #336]
+    ldp q12, q13, [sp, #368]
+    ldp q14, q15, [sp, #400]
+    ldp q16, q17, [sp, #432]
+    ldp q18, q19, [sp, #464]
+    ldp q20, q21, [sp, #496]
+    ldp q22, q23, [sp, #528]
+    ldp q24, q25, [sp, #560]
+    ldp q26, q27, [sp, #592]
+    ldp q28, q29, [sp, #624]
+    ldp q30, q31, [sp, #656]
+    ldp x0, x2, [sp, #160]
+    msr fpsr, x0
+    msr fpcr, x2
+    ldr x0, [sp, #144]
+    msr nzcv, x0
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x29, x30, [sp, #128]
+    ldr x17, [sp, #152]
+    mov sp, x17
+    ret
+
+// 2c) Zero-NEON fast cntpct_el0 / cntvct_el0 reader (reached via _dm_fast_cntpct at _dm_gate_stubs + 0x8004).
+//     Contract: same as _dm_fast_cntfrq_impl. Switches to dm_gate_top[k] (never writes below guest sp), saves only GPRs + nzcv
+//     on the fast path (zero q0..q31, zero fpcr/fpsr), calls Darwin commpage _mach_absolute_time, converts bit-identically to
+//     guest_ticks() (Switch 2: guest_ns >> 5; Switch 1: exact (guest_ns * 12) / 625 via umulh 0x346dc5d63886594b >> 7), and
+//     increments *dm_gate_clk_ptr[k] (dm_clock_reads). Falls back to full-context _dm_cntpct_slow_full when slow_flag != 0,
+//     clk_ptr == NULL, or ticks > tbc_lim.
+    .globl _dm_fast_cntpct_impl
+    .p2align 2
+_dm_fast_cntpct_impl:
+    ubfx x17, x16, #4, #10
+    adrp x16, _dm_gate_top@PAGE
+    add x16, x16, _dm_gate_top@PAGEOFF
+    ldr x16, [x16, x17, lsl #3]
+    sub x16, x16, #176
+    stp x0, x1, [x16, #0]
+    stp x2, x3, [x16, #16]
+    stp x4, x5, [x16, #32]
+    stp x6, x7, [x16, #48]
+    stp x8, x9, [x16, #64]
+    stp x10, x11, [x16, #80]
+    stp x12, x13, [x16, #96]
+    stp x14, x15, [x16, #112]
+    stp x29, x30, [x16, #128]
+    mrs x0, nzcv
+    mov x1, sp
+    stp x0, x1, [x16, #144]
+    add x2, x16, #176
+    cmp x1, x2
+    b.hs 1f
+    sub x2, x2, #0x100000
+    cmp x1, x2
+    b.lo 1f
+    mov sp, x16
+    mov x0, x1
+    bl _dm_gate_nested
+1:  mov sp, x16
+    ldr x29, [x1, #16]
+    adrp x2, _dm_clock_fast@PAGE
+    add x2, x2, _dm_clock_fast@PAGEOFF
+    add x3, x2, #32
+    ldar w4, [x3]
+    cbnz w4, Lcntpct_slow
+    adrp x3, _dm_gate_clk_ptr@PAGE
+    add x3, x3, _dm_gate_clk_ptr@PAGEOFF
+    ldr x3, [x3, x17, lsl #3]
+    cbz x3, Lcntpct_slow
+    stp x2, x3, [sp, #160]
+    bl _mach_absolute_time
+    ldp x2, x3, [sp, #160]
+    ldp x4, x5, [x2, #0]                // tbc_hi, tbc_lo
+    ldp x6, x7, [x2, #16]               // tbc_lim, lag
+    ldr w8, [x2, #36]                   // is_ounce
+    cmp x0, x6
+    b.hi Lcntpct_slow
+    mul x9, x0, x4
+    umulh x10, x0, x5
+    add x0, x9, x10
+    sub x0, x0, x7                      // guest_ns = host_ns - lag
+    cbnz w8, Lcntpct_ounce
+    add x0, x0, x0, lsl #1              // guest_ns * 3
+    lsl x0, x0, #2                      // guest_ns * 12 (mod 2^64, bit-identical to C)
+    movz x1, #0x594b
+    movk x1, #0x3886, lsl #16
+    movk x1, #0xc5d6, lsl #32
+    movk x1, #0x346d, lsl #48
+    umulh x16, x0, x1
+    lsr x16, x16, #7                    // exact floor((guest_ns * 12) / 625) for all uint64_t
+    b Lcntpct_inc
+Lcntpct_ounce:
+    lsr x16, x0, #5
+Lcntpct_inc:
+    ldr x1, [x3]
+    add x1, x1, #1
+    str x1, [x3]
+Lcntpct_done:
+    ldr x0, [sp, #144]
+    msr nzcv, x0
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x29, x30, [sp, #128]
+    ldr x17, [sp, #152]
+    mov sp, x17
+    ret
+Lcntpct_slow:
+    sub sp, sp, #544
+    stp q0, q1, [sp, #0]
+    stp q2, q3, [sp, #32]
+    stp q4, q5, [sp, #64]
+    stp q6, q7, [sp, #96]
+    stp q8, q9, [sp, #128]
+    stp q10, q11, [sp, #160]
+    stp q12, q13, [sp, #192]
+    stp q14, q15, [sp, #224]
+    stp q16, q17, [sp, #256]
+    stp q18, q19, [sp, #288]
+    stp q20, q21, [sp, #320]
+    stp q22, q23, [sp, #352]
+    stp q24, q25, [sp, #384]
+    stp q26, q27, [sp, #416]
+    stp q28, q29, [sp, #448]
+    stp q30, q31, [sp, #480]
+    mrs x0, fpsr
+    mrs x1, fpcr
+    str x0, [sp, #512]
+    str x1, [sp, #520]
+    bl _dm_cntpct_slow_full
+    mov x16, x0
+    ldr x0, [sp, #512]
+    ldr x1, [sp, #520]
+    msr fpsr, x0
+    msr fpcr, x1
+    ldp q0, q1, [sp, #0]
+    ldp q2, q3, [sp, #32]
+    ldp q4, q5, [sp, #64]
+    ldp q6, q7, [sp, #96]
+    ldp q8, q9, [sp, #128]
+    ldp q10, q11, [sp, #160]
+    ldp q12, q13, [sp, #192]
+    ldp q14, q15, [sp, #224]
+    ldp q16, q17, [sp, #256]
+    ldp q18, q19, [sp, #288]
+    ldp q20, q21, [sp, #320]
+    ldp q22, q23, [sp, #352]
+    ldp q24, q25, [sp, #384]
+    ldp q26, q27, [sp, #416]
+    ldp q28, q29, [sp, #448]
+    ldp q30, q31, [sp, #480]
+    add sp, sp, #544
+    b Lcntpct_done
+
+// 2d) Fast-gate leaf dispatch (_dm_fast_gate_stubs[k] -> _dm_fast_gate) and static-packed full gate (_dm_gate_static).
+//     Entry: x29 = ret_addr, x30 = dm_gate_top[k], x16 = packed ((kind << 24) | (arg & 0xffffff)),
+//            [sp+0]=guest_x16, [sp+8]=guest_x17, [sp+16]=guest_x29, [sp+24]=guest_x30.
+//     Pure flag-preserving GPR assembly: checks inactive G_OBS (kind == 3, 1 <= id < 33, dm_obs_fn[id] == NULL)
+//     with zero stack switch, zero guest register spills, zero NZCV clobber, zero C call, and zero NEON touch.
+//     Any active G_OBS or non-leaf gate reloads x16 from the private gate stack and tail-jumps to _dm_gate_static.
+    .globl _dm_fast_gate
+    .p2align 2
+_dm_fast_gate:
+    str x16, [x30, #-8]
+    lsr x17, x16, #24
+    eor x17, x17, #3
+    cbnz x17, Lfast_gate_slow
+    and x17, x16, #0xff
+    cbz x17, Lfast_gate_slow
+    lsr x16, x17, #5
+    cbz x16, Lfast_gate_obs_lookup
+    eor x16, x17, #32
+    cbnz x16, Lfast_gate_slow
+Lfast_gate_obs_lookup:
+    adrp x16, _dm_obs_fn@PAGE
+    add x16, x16, _dm_obs_fn@PAGEOFF
+    ldr x17, [x16, x17, lsl #3]
+    cbnz x17, Lfast_gate_slow
+    mov x30, x29
+    ret
+Lfast_gate_slow:
+    ldr x16, [x30, #-8]
+    b _dm_gate_static
+
+    .globl _dm_gate_static
+    .p2align 2
+_dm_gate_static:
+    sub x30, x30, #816
+    stp x0, x1, [x30, #0]
+    stp x2, x3, [x30, #16]
+    stp x4, x5, [x30, #32]
+    stp x6, x7, [x30, #48]
+    stp x8, x9, [x30, #64]
+    stp x10, x11, [x30, #80]
+    stp x12, x13, [x30, #96]
+    stp x14, x15, [x30, #112]
+    ldp x9, x10, [sp, #0]
+    stp x9, x10, [x30, #128]
+    stp x18, x19, [x30, #144]
+    stp x20, x21, [x30, #160]
+    stp x22, x23, [x30, #176]
+    stp x24, x25, [x30, #192]
+    stp x26, x27, [x30, #208]
+    str x28, [x30, #224]
+    stp q0, q1, [x30, #256]
+    stp q2, q3, [x30, #288]
+    stp q4, q5, [x30, #320]
+    stp q6, q7, [x30, #352]
+    stp q8, q9, [x30, #384]
+    stp q10, q11, [x30, #416]
+    stp q12, q13, [x30, #448]
+    stp q14, q15, [x30, #480]
+    stp q16, q17, [x30, #512]
+    stp q18, q19, [x30, #544]
+    stp q20, q21, [x30, #576]
+    stp q22, q23, [x30, #608]
+    stp q24, q25, [x30, #640]
+    stp q26, q27, [x30, #672]
+    stp q28, q29, [x30, #704]
+    stp q30, q31, [x30, #736]
+    mrs x9, nzcv
+    str x9, [x30, #768]
+    mrs x9, fpsr
+    str x9, [x30, #776]
+    mrs x9, fpcr
+    str x9, [x30, #784]
+    ldr x9, [sp, #16]
+    stp x9, x29, [x30, #232]
+    mov x9, sp
+    str x9, [x30, #792]
+    str x16, [x30, #800]
+    add x10, x30, #816
+    cmp x9, x10
+    b.hs 1f
+    sub x10, x10, #0x100000
+    cmp x9, x10
+    b.lo 1f
+    mov sp, x30
+    mov x0, x9
+    bl _dm_gate_nested
+1:  mov sp, x30
+    ldr x29, [sp, #232]
+    ldr x0, [sp, #240]
+    mov x1, sp
+    ldr x2, [sp, #800]
+    bl _gate_dispatch_static
+    ldr x9, [sp, #792]
+    ldp x10, x11, [sp, #128]
+    stp x10, x11, [x9, #0]
+    ldr x9, [sp, #784]
+    msr fpcr, x9
+    ldr x9, [sp, #776]
+    msr fpsr, x9
+    ldr x9, [sp, #768]
+    msr nzcv, x9
+    ldp q0, q1, [sp, #256]
+    ldp q2, q3, [sp, #288]
+    ldp q4, q5, [sp, #320]
+    ldp q6, q7, [sp, #352]
+    ldp q8, q9, [sp, #384]
+    ldp q10, q11, [sp, #416]
+    ldp q12, q13, [sp, #448]
+    ldp q14, q15, [sp, #480]
+    ldp q16, q17, [sp, #512]
+    ldp q18, q19, [sp, #544]
+    ldp q20, q21, [sp, #576]
+    ldp q22, q23, [sp, #608]
+    ldp q24, q25, [sp, #640]
+    ldp q26, q27, [sp, #672]
+    ldp q28, q29, [sp, #704]
+    ldp q30, q31, [sp, #736]
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
     ldr x19, [sp, #152]
     ldp x20, x21, [sp, #160]
     ldp x22, x23, [sp, #176]

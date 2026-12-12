@@ -24,8 +24,10 @@ $(O)t_w40_metal4_zero_objc_views: t_w40_metal4_zero_objc_views.m
 	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_w40_metal4_zero_objc_views.m -framework Metal -framework Foundation
 $(O)t_w41_draw_vbuf_rec_diet: t_w41_draw_vbuf_rec_diet.m
 	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_w41_draw_vbuf_rec_diet.m -framework Metal -framework Foundation
-run: t_tex t_fmt_mtl t_w34_view_pool_apple11 t_w35_view_pool_pcm_fb t_w36_argtable_present_cache t_w37_archive_and_viewpool t_w38_msl_file_slab t_w39_metal4_rt_clear_and_fit_views t_w40_metal4_zero_objc_views t_w41_draw_vbuf_rec_diet
-	./t_fmt_mtl && ./t_tex && ./t_w34_view_pool_apple11 && ./t_w35_view_pool_pcm_fb && ./t_w36_argtable_present_cache && ./t_w37_archive_and_viewpool && ./t_w38_msl_file_slab && ./t_w39_metal4_rt_clear_and_fit_views && ./t_w40_metal4_zero_objc_views && ./t_w41_draw_vbuf_rec_diet
+$(O)t_w42_metal4_deswz_alias_u0: t_w42_metal4_deswz_alias_u0.m ../nvn_deswizzle.c ../nvn_deswizzle.h ../../nvn/nvn_tex.c ../../nvn/nvn_tex.h ../../nvn/nvn_hmap.h ../../msl/deswz.metal
+	$(CLANG) $(CFLAGS) -Wno-unused-function -I.. -I../../nvn -I../../nvn/include -fobjc-arc -o $@ t_w42_metal4_deswz_alias_u0.m ../nvn_deswizzle.c ../../nvn/nvn_tex.c -framework Metal -framework Foundation
+run: t_tex t_fmt_mtl t_w34_view_pool_apple11 t_w35_view_pool_pcm_fb t_w36_argtable_present_cache t_w37_archive_and_viewpool t_w38_msl_file_slab t_w39_metal4_rt_clear_and_fit_views t_w40_metal4_zero_objc_views t_w41_draw_vbuf_rec_diet t_w42_metal4_deswz_alias_u0
+	./t_fmt_mtl && ./t_tex && ./t_w34_view_pool_apple11 && ./t_w35_view_pool_pcm_fb && ./t_w36_argtable_present_cache && ./t_w37_archive_and_viewpool && ./t_w38_msl_file_slab && ./t_w39_metal4_rt_clear_and_fit_views && ./t_w40_metal4_zero_objc_views && ./t_w41_draw_vbuf_rec_diet && ./t_w42_metal4_deswz_alias_u0
 .PHONY: run
 # ASan and UBSan (../../../sanitizers/sanitizers.mk): the CPU test t_tex, built into asan/ (t_fmt_mtl creates Metal textures and stays local)
 include ../../../sanitizers/sanitizers.mk

@@ -415,15 +415,87 @@ def sp_delta(ins):
     assert not re.match(r'(sp|wsp),', ins.op_str), f'writes sp: {ins.address:x} {ins.op_str}'
     return 0
 
+def insn_readonly_x18(w):
+    """Pure 32-bit ARM64 instruction bitfield verifier: returns True ONLY for provably non-writing x18/w18 encodings.
+    Conservative by design (false negatives keep the K18 store-back; false positives are forbidden)."""
+    w &= 0xFFFFFFFF
+    rd = w & 31
+    rn = (w >> 5) & 31
+    rt2 = (w >> 10) & 31
+    rm = (w >> 16) & 31
+    # 1. Unsigned-offset load/store: [Rn, #uimm] (no writeback)
+    if (w & 0x3F000000) == 0x39000000:
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if opc == 0:                                         # STRB/STRH/STR W/STR X: never writes any GPR
+            return rn == 18 or rd == 18
+        if size >= 2 and opc == 3:                           # unallocated
+            return False
+        return rn == 18 and rd != 18                         # LDR*/PRFM: never writes Rn
+    if (w & 0x3F000000) == 0x3D000000:                       # SIMD/FP unsigned-offset LDR/STR: never writes GPR
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if size != 0 and opc >= 2:                           # unallocated
+            return False
+        return rn == 18
+    # 2. Unscaled immediate load/store: LDUR*/STUR* [Rn, #simm9] (bits [11:10] == 00 => no writeback)
+    if (w & 0x3F200C00) == 0x38000000:
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if opc == 0:                                         # STURB/STURH/STUR W/STUR X: never writes any GPR
+            return rn == 18 or rd == 18
+        if size >= 2 and opc == 3:                           # unallocated
+            return False
+        return rn == 18 and rd != 18                         # LDUR*/PRFUM: never writes Rn
+    if (w & 0x3F200C00) == 0x3C000000:                       # SIMD/FP unscaled LDUR/STUR: never writes GPR
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if size != 0 and opc >= 2:
+            return False
+        return rn == 18
+    # 3. Signed-offset (non-writeback) LDP / STP / LDPSW (bits [24:23] == 10; rejects pre/post-index)
+    if (w & 0x3F800000) == 0x29000000:
+        opc = (w >> 30) & 3
+        is_load = (w >> 22) & 1
+        if opc == 3:                                         # unallocated
+            return False
+        if not is_load:                                      # STP (opc 0 or 2; reject opc 1 STGP MTE)
+            if opc == 1:
+                return False
+            return rn == 18 or rd == 18 or rt2 == 18
+        return rn == 18 and rd != 18 and rt2 != 18           # LDP / LDPSW
+    if (w & 0x3F800000) == 0x2D000000:                       # SIMD/FP signed-offset LDP/STP: never writes GPR
+        opc = (w >> 30) & 3
+        if opc == 3:
+            return False
+        return rn == 18
+    # 4. Immediate ADD/SUB (non-flag-setting) with Rn == 18, Rd != 18; and ADDS/SUBS with Rd == 31 (CMP/CMN)
+    if (w & 0x1F800000) == 0x11000000:
+        is_setflags = (w >> 29) & 1
+        if not is_setflags:
+            return rn == 18 and rd != 18
+        return rn == 18 and rd == 31
+    # 5. ORR Rd, xzr, x18 (mov Rd, x18 / mov Wd, w18) with Rd != 18
+    if (w & 0x7FE0FFE0) == 0x2A0003E0:
+        return rm == 18 and rd != 18
+    # 6. CBZ / CBNZ / TBZ / TBNZ on x18 / w18
+    if (w & 0x7E000000) == 0x34000000 or (w & 0x7E000000) == 0x36000000:
+        return rd == 18
+    return False
+
 def site_plain(ins):
     S, T = pick(regs_in(ins))
     dlt = sp_delta(ins)
     save = -16 if dlt == 0 else -112          # Instructions that modify sp write below sp, so the scratch save is placed deep in the reserved area
     assert dlt == 0 or dlt >= -96, f'sp delta {dlt} at {ins.address:x}'
+    w = struct.unpack('<I', ins.bytes)[0]
+    writes18 = ins.mnemonic not in ('cmp', 'cmn', 'tst') and 18 in x18_rename.writes(ins)
+    readonly = insn_readonly_x18(w) and not writes18
     start = here()
     emit(STP(S, T, 31, save)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
     emit(subst(ins, S))
-    emit(STRX(S, T))                 # Always write back: capstone can miss reporting a write (the adds w18 instance)
+    if readonly: stat('plain_ro')
+    else: emit(STRX(S, T))           # Write back unless both raw bitfield and x18_rename.writes prove read-only
     emit(LDP(S, T, 31, save - dlt)); emit(B(here(), ins.address + 4))
     return start
 
@@ -622,16 +694,77 @@ def site_tpidr_write(ins):
     emit(B(here(), ins.address + 4))
     return start
 
+GATE_KIND_ID = {'svc': 0, 'cntpct': 1, 'cntvct': 2, 'obs': 3, 'spin': 4, 'cntfrq': 5}   # matches hle.c enum G_*
+
+def AND_ALIGN16K(d, n): return 0x9272C600 | (n << 5) | d           # and xd, xn, #0xffffffffffffc000
+def MOVZ64(d, imm16, hw=0): return 0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | d
+def MOVK64(d, imm16, hw=1): return 0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | d
+
 def emit_gate_call():
     """Common section of a gate block (right after stp x29,x30,[sp,#-16]! and before blr x30): x30 = the gate address in thread slot KGATE.
         Fetching the slot through the key page needs a second register to be borrowed; x29 is borrowed and then immediately restored from the stack: the x29 saved by _dm_gate must be
         the guest's original value, since the crash backtrace walks the x29 chain."""
     emit(MRS_TPIDRRO(30)); emit_slot_addr(30, 29, 'KGATE'); emit(LDRX(30, 30)); emit(LDRX(29, 31))
 
+def emit_fast_gate_call(kind_id, arg):
+    """Call _dm_fast_gate_stubs[k] (KGATE + 0x4000) with static packed (kind_id << 24 | (arg & 0xffffff)) in x16.
+    Caller must have saved [sp+0]=x16, [sp+8]=x17, [sp+16]=x29, [sp+24]=x30."""
+    packed = ((kind_id & 0xFF) << 24) | (arg & 0xFFFFFF)
+    emit(MRS_TPIDRRO(30)); emit_slot_addr(30, 16, 'KGATE'); emit(LDRX(30, 30))
+    emit(ADDI(30, 30, 4, sh=1))                                    # x30 = &_dm_fast_gate_stubs + 16*k
+    emit(MOVZ64(16, packed & 0xFFFF, 0))
+    if packed >> 16:
+        emit(MOVK64(16, (packed >> 16) & 0xFFFF, 1))
+    emit(BLR(30))
+
+def site_fast_timer(ins, kind, arg):
+    """Zero-NEON fast timer stub for mrs xN, cntfrq_el0 / cntpct_el0 / cntvct_el0.
+    Reaches _dm_fast_cntfrq (_dm_gate_stubs + 0x8000) or _dm_fast_cntpct (+0x8004) from KGATE without touching the 4 TLS keys,
+    preserving every guest register (including x16/x17/x29/x30, q0..q31, nzcv, fpcr, fpsr) and recording gates.tsv for audit parity."""
+    start = here()
+    emit(STP_PRE(16, 17, 31, -32))
+    emit(STP(29, 30, 31, 16))
+    emit(MRS_TPIDRRO(16)); emit_slot_addr(16, 17, 'KGATE'); emit(LDRX(16, 16))
+    emit(AND_ALIGN16K(17, 16))                                     # x17 = &_dm_gate_stubs
+    emit(ADDI(17, 17, 8, sh=1))                                    # x17 = &_dm_fast_cntfrq (+0x8000)
+    if kind != 'cntfrq':
+        emit(ADDI(17, 17, 4))                                      # x17 = &_dm_fast_cntpct (+0x8004)
+    emit(BLR(17))                                                  # returns frequency or ticks in x16
+    ret = here()
+    if arg == 18:
+        emit(MRS_TPIDRRO(17)); emit_slot_addr(17, 30, 'K18'); emit(STRX(16, 17))
+    elif arg == 16:
+        emit(STRX(16, 31, 0))
+    elif arg == 17:
+        emit(STRX(16, 31, 1))
+    elif arg == 29:
+        emit(STRX(16, 31, 2))
+    elif arg == 30:
+        emit(STRX(16, 31, 3))
+    elif arg != 31:
+        emit(MOVX(arg, 16))
+    emit(LDP(29, 30, 31, 16))
+    emit(LDP_POST(16, 17, 31, 32))
+    emit(B(here(), ins.address + 4))
+    gates.append((ret, kind, arg, ins.address))
+    return start
+
 def site_gate(ins, kind, arg):
-    """svc / mrs cntpct_el0 / cntvct_el0 / cntfrq_el0 → host gate. The gate address is taken from thread slot KGATE; the gate looks up gates.tsv by return point (the address of this
-    block's ldp). A counter read into x18 keeps this block: dm_gate does not write x18 back (Apple's platform register), so the host writes the value into thread slot K18, the guest's
-    x18 (hle.c gate_dispatch, arg 18). An svc's arg is its number, not a register"""
+    """svc / mrs cntpct_el0 / cntvct_el0 / cntfrq_el0 → host gate. Counter reads use the zero-NEON fast timer entries at _dm_gate_stubs + 0x8000/+0x8004;
+    svc 0x10 (GetCurrentProcessorNumber) uses _dm_fast_gate_stubs[k] (KGATE + 0x4000) with static packed (kind, arg) to bypass g_gate; all other SVCs keep classic _dm_gate."""
+    if kind in ('cntpct', 'cntvct', 'cntfrq'):
+        return site_fast_timer(ins, kind, arg)
+    if kind == 'svc' and arg == 0x10:
+        start = here()
+        emit(STP_PRE(16, 17, 31, -32))
+        emit(STP(29, 30, 31, 16))
+        emit_fast_gate_call(GATE_KIND_ID['svc'], arg)
+        ret = here()
+        emit(LDP(29, 30, 31, 16))
+        emit(LDP_POST(16, 17, 31, 32))
+        emit(B(here(), ins.address + 4))
+        gates.append((ret, kind, arg, ins.address))
+        return start
     start = here()
     emit(STP_PRE(29, 30, 31, -16))
     emit_gate_call()
@@ -643,12 +776,24 @@ def site_gate(ins, kind, arg):
     return start
 
 def site_obs(off, oid, word, replay=None):
-    """Observation gate: original entry instruction → enter the host gate (arg = observation number) → restore x29/x30 → execute the original instruction → jump back to off+4.
-        The first half of the gate block is word-for-word isomorphic with site_gate; dm_gate saves x0–x28 and the flags in its frame and restores them, so a register keeps its value unless the callback writes it
-        (OBS_STDALLOC_INIT's x2, OBS_UE_REGION's size). A cut call can supply its own replay in place of the original instruction."""
+    """Observation gate: original entry instruction → enter _dm_fast_gate_stubs[k] (zero-NEON no-op leaf when no callback is attached, else static-packed full gate without g_gate probe)
+        → restore x16/x17/x29/x30 → execute the original instruction → jump back to off+4. A cut call can supply its own replay in place of the original instruction."""
     ins = dis(word, off)
     assert ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'retaa', 'retab', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz', 'cbz', 'cbnz', 'tbz', 'tbnz') and not ins.mnemonic.startswith('b.') \
         and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str) and not has18(ins), f'observation gate original instruction cannot be relocated {off:#x} {ins.mnemonic} {ins.op_str}'
+    if 0 <= oid <= 0xFFFFFF:
+        start = here()
+        emit(STP_PRE(16, 17, 31, -32))
+        emit(STP(29, 30, 31, 16))
+        emit_fast_gate_call(GATE_KIND_ID['obs'], oid)
+        ret = here()
+        emit(LDP(29, 30, 31, 16))
+        emit(LDP_POST(16, 17, 31, 32))
+        if replay is None: emit(word)
+        else: replay()
+        emit(B(here(), off + 4))
+        gates.append((ret, 'obs', oid, off))
+        return start
     start = here()
     emit(STP_PRE(29, 30, 31, -16))
     emit_gate_call()
@@ -854,9 +999,9 @@ for o in ORDERED:
     struct.pack_into('<I', IMG, o, struct.unpack_from('<I', IMG, o)[0] | 0x8000)   # ldxr → ldaxr, stxr → stlxr, ldxp → ldaxp, stxp → stlxp
 if ORDERED: stats['exclusive_ordered'] = len(ORDERED)
 def lse_atomic_sites(img, ranges, starts_set=()):
-    """Offsets and exact-state-preserving ARMv8.1+ LSE replacements for 3-word (SWPAL) and 4-word (LDADDAL/LDSETAL/LDCLRAL/LDEORAL) acquire-release exclusive loops.
-    Runs after ORDERED has upgraded ldxr*/stxr* to ldaxr*/stlxr*. Preserves every GPR, SP, NZCV, and [Rn] bit-for-bit on exit; skips any site naming x18/w18,
-    violating register hygiene, or having an FDE start or PC-relative branch/ADR target at an interior word (o+4, o+8, or o+12)."""
+    """Offsets and exact-state-preserving ARMv8.1+ LSE replacements for 3-word (SWPAL), 4-word (LDADDAL/LDSETAL/LDCLRAL/LDEORAL) acquire-release exclusive loops,
+    and 5-word 32/64-bit LL/SC CAS loops (CAS/CASA/CASL/CASAL). Runs after ORDERED has upgraded ldxr*/stxr* to ldaxr*/stlxr*. Preserves every GPR, SP, NZCV, and [Rn]
+    bit-for-bit on exit; skips any site naming x18/w18, violating register hygiene, or having an FDE start or PC-relative branch/ADR target at an interior word."""
     NOP = 0xD503201F
     starts_s = starts_set if isinstance(starts_set, (set, frozenset)) else set(starts_set)
     cands = []
@@ -866,13 +1011,42 @@ def lse_atomic_sites(img, ranges, starts_set=()):
             o = s + m.start() - 3
             if (o & 3) or o < last_end or o + 12 > e: continue
             w0 = struct.unpack_from('<I', img, o)[0]
-            if (w0 & 0x3FFFFC00) != 0x085FFC00: continue   # ldaxr{,b,h} Rt, [Rn]
+            if (w0 & 0x3FFF7C00) != 0x085F7C00: continue   # ld(a)xr{,b,h} Rt, [Rn]
+            a_bit = (w0 >> 15) & 1
             sz = (w0 >> 30) & 3
             sf = 1 if sz == 3 else 0
             rn = (w0 >> 5) & 31
             rt = w0 & 31
             if rn == 18 or rt == 18 or rt == 31 or rn == rt: continue
             w1, w2 = struct.unpack_from('<2I', img, o + 4)
+            # Pattern 4: 5-word 32/64-bit LL/SC CAS loop -> ARMv8.1 CAS[A][L]:
+            #   loop: ld(a)xr Rt,[Rn]; cmp Rt,Rm; b.ne loop+20; st(l)xr Ws,Rnew,[Rn]; cbnz Ws,loop
+            if (sz >= 2 and o + 20 <= e
+                    and (w1 & 0xFFE0FC1F) == ((sf << 31) | 0x6B00001F) and ((w1 >> 5) & 31) == rt
+                    and w2 == 0x54000061):
+                rm = (w1 >> 16) & 31
+                w3, w4 = struct.unpack_from('<2I', img, o + 12)
+                if (w3 & 0x3FE07C00) == 0x08007C00 and (w3 >> 30) == sz and ((w3 >> 5) & 31) == rn:
+                    l_bit = (w3 >> 15) & 1
+                    ws = (w3 >> 16) & 31
+                    rnew = w3 & 31
+                    if (w4 == (0x35FFFF80 | ws)
+                            and rm != 18 and rm != rt
+                            and rnew != 18 and rnew != 31 and rnew != rt
+                            and ws != 18 and ws != 31 and ws != rt and ws != rm and ws != rnew
+                            and (rn == 31 or ws != rn)
+                            and (o + 4) not in starts_s and (o + 8) not in starts_s
+                            and (o + 12) not in starts_s and (o + 16) not in starts_s):
+                        r0 = (sf << 31) | 0x2A0003E0 | (rm << 16) | rt
+                        r1 = (sz << 30) | 0x08A07C00 | (a_bit << 22) | (rt << 16) | (l_bit << 15) | (rn << 5) | rnew
+                        r2 = w1
+                        r3 = 0x54000041                                          # b.ne +8 (loop+20, leaves Ws untouched)
+                        r4 = 0x2A1F03E0 | ws                                     # mov Ws, wzr (preserves NZCV)
+                        cas_kind = ('cas', 'casl', 'casa', 'casal')[(a_bit << 1) | l_bit]
+                        cands.append((o, cas_kind, (r0, r1, r2, r3, r4)))
+                        last_end = o + 20
+                continue
+            if not a_bit: continue                         # Patterns 1-3 require acquire-release (ldaxr* + stlxr*)
             # Pattern 1: 3-word atomic swap: ldaxr* Rt,[Rn]; stlxr* Ws,Rm,[Rn]; cbnz Ws, #-8
             if (w1 & 0x3FE0FC00) == 0x0800FC00 and (w1 >> 30) == sz and ((w1 >> 5) & 31) == rn:
                 ws = (w1 >> 16) & 31

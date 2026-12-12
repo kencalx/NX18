@@ -10,13 +10,70 @@ kernel void deswz(device const uchar *src [[buffer(0)]], device uchar *dst [[buf
  if (n == 16u && ((so | doff) & 15ul) == 0ul) *(device uint4 *)(dst + doff) = *(device const uint4 *)(src + so);
  else for (uint i = 0; i < n; i++) dst[doff + i] = src[so + i];
 }
-struct D { ulong src_off, base, layer_stride; uint width,height,layers,level,th,gobs_x,gob2; };
+struct D { ulong src_off, base, layer_stride; uint width, height, layers, level, th, td, blocks_y, gobs_x, gob2; };
+static inline ulong deswz_direct_off(constant D& p, uint x, uint y, uint z, bool is3d) {
+ uint bh = 1u << p.th, gy = y >> 3;
+ ulong off;
+ if (is3d) {
+  uint bd = 1u << p.td; ulong block = 512ul * bh * bd;
+  off = p.src_off + p.base + ((ulong)(z >> p.td) * p.gobs_x * p.blocks_y + (ulong)(gy >> p.th) * p.gobs_x + (x >> 6)) * block + (((ulong)(z & (bd - 1u)) << p.th) + (ulong)(gy & (bh - 1u))) * 512ul;
+ } else {
+  off = p.src_off + p.base + ulong(z) * p.layer_stride + ((ulong)(gy >> p.th) * p.gobs_x + (x >> 6)) * (512ul * bh) + (ulong)(gy & (bh - 1u)) * 512ul;
+ }
+ return off + (p.gob2 ? ((x & 63u) >> 5) * 256u + ((y & 7u) >> 2) * 128u + ((x & 31u) >> 4) * 64u + ((y & 3u) >> 1) * 32u + (y & 1u) * 16u + (x & 15u)
+                      : ((x & 63u) >> 5) * 256u + ((y & 7u) >> 1) * 64u + ((x & 31u) >> 4) * 32u + (y & 1u) * 16u + (x & 15u));
+}
+kernel void deswz_direct_1(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture2d_array<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x, id.y, id.z, false);
+ dst.write(uint4(uint(src[off]), 0u, 0u, 0u), id.xy, id.z, p.level);
+}
+kernel void deswz_direct_2(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture2d_array<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 2u, id.y, id.z, false);
+ dst.write(uint4(uint(*(device const ushort *)(src + off)), 0u, 0u, 0u), id.xy, id.z, p.level);
+}
 kernel void deswz_direct(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture2d_array<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
- if(id.x>=p.width||id.y>=p.height||id.z>=p.layers)return;
- uint x=id.x*8u,y=id.y,bh=1u<<p.th,gy=y>>3;
- ulong off=p.src_off+p.base+ulong(id.z)*p.layer_stride+((ulong)(gy>>p.th)*p.gobs_x+(x>>6))*(512ul*bh)+(ulong)(gy&(bh-1u))*512ul;
- off+=p.gob2?((x&63u)>>5)*256u+((y&7u)>>2)*128u+((x&31u)>>4)*64u+((y&3u)>>1)*32u+(y&1u)*16u+(x&15u):((x&63u)>>5)*256u+((y&7u)>>1)*64u+((x&31u)>>4)*32u+(y&1u)*16u+(x&15u);
- dst.write(uint4(*(device const ushort4*)(src+off)),id.xy,id.z,p.level);
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 4u, id.y, id.z, false);
+ dst.write(uint4(*(device const uint *)(src + off), 0u, 0u, 0u), id.xy, id.z, p.level);
+}
+kernel void deswz_direct_8(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture2d_array<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 8u, id.y, id.z, false);
+ uint2 v = *(device const uint2 *)(src + off);
+ dst.write(uint4(v.x, v.y, 0u, 0u), id.xy, id.z, p.level);
+}
+kernel void deswz_direct_16(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture2d_array<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 16u, id.y, id.z, false);
+ dst.write(*(device const uint4 *)(src + off), id.xy, id.z, p.level);
+}
+kernel void deswz_direct_3d_1(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture3d<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x, id.y, id.z, true);
+ dst.write(uint4(uint(src[off]), 0u, 0u, 0u), id, p.level);
+}
+kernel void deswz_direct_3d_2(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture3d<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 2u, id.y, id.z, true);
+ dst.write(uint4(uint(*(device const ushort *)(src + off)), 0u, 0u, 0u), id, p.level);
+}
+kernel void deswz_direct_3d_4(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture3d<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 4u, id.y, id.z, true);
+ dst.write(uint4(*(device const uint *)(src + off), 0u, 0u, 0u), id, p.level);
+}
+kernel void deswz_direct_3d_8(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture3d<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 8u, id.y, id.z, true);
+ uint2 v = *(device const uint2 *)(src + off);
+ dst.write(uint4(v.x, v.y, 0u, 0u), id, p.level);
+}
+kernel void deswz_direct_3d_16(device const uchar *src [[buffer(0)]], constant D& p [[buffer(2)]], texture3d<uint, access::write> dst [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.x >= p.width || id.y >= p.height || id.z >= p.layers) return;
+ ulong off = deswz_direct_off(p, id.x * 16u, id.y, id.z, true);
+ dst.write(*(device const uint4 *)(src + off), id, p.level);
 }
 // The other way: a region of one level of a texture, linear in src (pitch apart, images img apart, from column x0 & ~15), written into its storage in dst (nvn_mtl.m gsb_store, what
 // the GPU wrote into a texture into the storage the game may read or upload from). One thread per 16 bytes of a row: within a GOB they are contiguous, so a whole segment is one 16-byte

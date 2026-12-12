@@ -1382,13 +1382,30 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
         if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
         romfs_img *im = g_mnt[mi].img; img_ent *ent = &im->e[k];   // a damaged file is named once, at its first open, and its opens are counted (img_damaged_open)
         uint8_t fl = __atomic_load_n(&ent->flags, __ATOMIC_RELAXED); uint32_t head = 0;
-        if (!(fl & IMG_ENT_HEAD_READ)) { int c = img_head_check(im, ent, &head); if (c) fl = __atomic_or_fetch(&ent->flags, IMG_ENT_HEAD_READ | (c == 2 ? IMG_ENT_BAD_HEAD : 0), __ATOMIC_RELAXED); }
+        if (!(fl & (IMG_ENT_HEAD_READ | IMG_ENT_PLAIN_HEAD))) {
+            uint8_t memo = im->head_memo ? atomic_load_explicit(&im->head_memo[k], memory_order_relaxed) : 0;
+            if (memo == 0) {
+                const char *nm = im->names + ent->name;
+                if (!ent->b || ent->nlen < 3 || strncasecmp(nm + ent->nlen - 3, ".zs", 3)) {
+                    if (im->head_memo) atomic_store_explicit(&im->head_memo[k], 1, memory_order_relaxed);
+                } else {
+                    int c = img_head_check(im, ent, &head);
+                    if (c) {
+                        fl = __atomic_or_fetch(&ent->flags, IMG_ENT_HEAD_READ | (c == 2 ? IMG_ENT_BAD_HEAD : 0), __ATOMIC_RELAXED);
+                        if (c == 1 && im->head_memo) atomic_store_explicit(&im->head_memo[k], 1, memory_order_relaxed);
+                    }
+                }
+            } else if (memo == 2) {
+                fl |= IMG_ENT_BAD_HEAD;
+            }
+        }
         if (fl & (IMG_ENT_DAMAGED | IMG_ENT_BAD_HEAD)) {
             if (!(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED)) {
                 if (fl & IMG_ENT_DAMAGED) LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
                 else LOG("[RED] fs %s does not start as a zstd stream (first bytes %08x, %llu bytes): the game files are damaged (a NUP, an NX or a dump packed with --allow-damaged) and the game "
                          "cannot decompress it; a loader that asks for it again keeps a thread busy. Pack again from a good copy of the game", path, head, (unsigned long long)ent->b);
             }
+            if ((fl & IMG_ENT_BAD_HEAD) && im->head_memo) atomic_store_explicit(&im->head_memo[k], 2, memory_order_relaxed);
             uint64_t n = img_damaged_open(im, (uint64_t)k);
             // Only a bad head shows a file the game cannot read, so only its count names a retry. A file that failed only the NCA's hash check may be one the game
             // streams and reopens by design (audio, a movie, a pack) and reads with no trouble: its first open was named in red, and its count states the number alone.
@@ -1489,10 +1506,18 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         }
         goto read_done;
     }
-    if (im && sz > 0 && sz <= ROMFS_CACHE_MAX_READ) {
-        ssize_t cr = fs_read_img_cached(im, buf, sz, (uint64_t)base + (uint64_t)off);
-        if (cr >= 0) { got = (size_t)cr; goto read_done; }
-        if (cr == -1) return err_res("pread", "fd");
+    if (im && sz > 0) {
+        const uint8_t *mp = romfs_image_mapped(im, (uint64_t)base + (uint64_t)off, sz);
+        if (mp) {
+            memcpy(buf, mp, sz);
+            got = sz;
+            goto read_done;
+        }
+        if (sz <= ROMFS_CACHE_MAX_READ) {
+            ssize_t cr = fs_read_img_cached(im, buf, sz, (uint64_t)base + (uint64_t)off);
+            if (cr >= 0) { got = (size_t)cr; goto read_done; }
+            if (cr == -1) return err_res("pread", "fd");
+        }
     }
     while (got < sz) {
         if ((uint64_t)base + (uint64_t)off > (uint64_t)INT64_MAX || got > (size_t)(INT64_MAX - (base + off))) { *out = got; return RES_FAIL; }
@@ -1867,3 +1892,16 @@ HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv
 HLE_FORCE_DIRECT("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-srv; file read priority, ignored by the host", void, h_fs_SetPrio, int prio) { (void)prio; }
 HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }
 HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLog, void) { return 0; }
+
+#ifdef DM_ZSTD
+// Native host libzstd one-shot decompression take-over (runs on big host stack via HLE_FORCE_BIG).
+// Only stateless ZSTD_decompress is intercepted; ZSTD_decompressDCtx is intentionally NOT intercepted
+// because an opaque guest ZSTD_DCtx* may hold a raw prefix dictionary whose frame header has dictID == 0.
+HLE_FORCE("ZSTD_decompress", "native host libzstd one-shot decompress", size_t, h_zstd_decompress,
+          void *dst, size_t dstCapacity, const void *src, size_t srcSize) {
+    if (dst && dstCapacity) dm_guest_write_prepare(dst, dstCapacity);
+    ZSTD_DCtx *ctx = dm_zstd_dctx();
+    return ctx ? ZSTD_decompressDCtx(ctx, dst, dstCapacity, src, srcSize)
+               : ZSTD_decompress(dst, dstCapacity, src, srcSize);
+}
+#endif

@@ -3,6 +3,7 @@
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <time.h>
 
 // ---------- Unimplemented imports: named stubs (the statically assembled stub table in entry.S, the k-th = movz x9,#k; b unimpl_entry) ----------
@@ -96,8 +97,11 @@ void stubs_report(void) { LOG("stubs=%u", g_nstub); }
 // The rewriter replaces every svc #n / mrs cntpct / cntvct / cntfrq with a call to dm_gate; here we remember, by gate block return point (absolute address), what it originally was.
 // Lookup: open-addressing hash, one hit (it used to do module_of + a linear compare over 110 entries on every gate call, keyed by in-module offset, which would collide across modules).
 enum { G_SVC, G_CNTPCT, G_CNTVCT, G_OBS, G_SPIN, G_CNTFRQ };
+_Static_assert(G_SVC == 0 && G_CNTPCT == 1 && G_CNTVCT == 2 && G_OBS == 3 && G_SPIN == 4 && G_CNTFRQ == 5,
+               "gate kind IDs must match patch_nso.py packed fast-gate values");
 // Observation gates (inserted offline from the rewriter's OBS table): number → read-only callback; with no callback attached the gate returns after one pass in and out
-static void (*g_obs_fn[OBS_MAX])(uint64_t *regs, int param); static int g_obs_have[OBS_MAX];
+void (*dm_obs_fn[OBS_MAX])(uint64_t *regs, int param); static int g_obs_have[OBS_MAX];
+#define g_obs_fn dm_obs_fn
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param)) { if (id <= 0 || id >= OBS_MAX) die("observation gate number out of range %d", id); g_obs_fn[id] = fn; }
 int gate_obs_present(int id) { return id > 0 && id < OBS_MAX && g_obs_have[id]; }
 typedef struct { uint64_t ret; int kind, arg; uint64_t orig; } gate_t;
@@ -143,6 +147,46 @@ static uint64_t cntfrq_value(void) {
     if (g_cntfrq_host) { uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); return f; }
 #endif
     return dm_sdk_ounce() ? 31250000 : 19200000;
+}
+
+// Cached cntfrq_el0 value read by entry.S _dm_fast_cntfrq_impl (0 until initialized on first guest read, after modules load).
+_Atomic uint64_t dm_cntfrq_cached;
+uint64_t dm_cntfrq_init_fast(void) {
+    uint64_t f = cntfrq_value();
+    atomic_store_explicit(&dm_cntfrq_cached, f, memory_order_release);
+    return f;
+}
+
+// Direct static-packed gate dispatch called by entry.S _dm_gate_static: bypasses the 768 KB g_gate hash table lookup while preserving full 800 B context.
+uint64_t gate_dispatch_static(uint64_t ret_addr, uint64_t *regs, uint64_t packed) {
+    int kind = (int)(packed >> 24);
+    int arg = (int)(packed & 0xffffffu);
+    switch (kind) {
+        case G_OBS:
+            if ((arg & 0xff) > 0 && (arg & 0xff) < OBS_MAX && g_obs_fn[arg & 0xff])
+                g_obs_fn[arg & 0xff](regs, arg >> 8);
+            return 0;
+        case G_SVC: {
+            void thr_svc_enter(uint64_t *, uint64_t), thr_svc_leave(void);
+            thr_svc_enter(regs, ret_addr);
+            uint64_t r = svc_dispatch(arg, regs, ret_addr);
+            thr_svc_leave();
+            return r;
+        }
+        case G_CNTPCT: case G_CNTVCT: {
+            guest_clock_read_wait();
+            uint64_t t = guest_ticks();
+            if (arg == 18) pthread_setspecific(g_key18, (void *)(uintptr_t)t); else regs[arg] = t;
+            return t;
+        }
+        case G_CNTFRQ: {
+            uint64_t f = cntfrq_value();
+            if (arg == 18) pthread_setspecific(g_key18, (void *)(uintptr_t)f); else regs[arg] = f;
+            return f;
+        }
+        default:
+            return gate_dispatch(ret_addr, regs);
+    }
 }
 
 uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {

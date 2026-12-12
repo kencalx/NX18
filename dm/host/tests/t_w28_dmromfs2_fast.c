@@ -707,8 +707,13 @@ static void test_dmromfs2_fast_paths(void) {
                   "full 36-block (4.4 MiB) sequential stream matches reference byte-for-byte");
             free(stream_buf);
         }
-        CHECK(tls != NULL && tls->cbuf != NULL && tls->cbuf_cap >= FIX_BLK_SIZE,
-              "TLS cbuf scratch buffer grew for raw Zstd frame and stayed resident");
+        if (!m->map) {
+            CHECK(tls != NULL && tls->cbuf != NULL && tls->cbuf_cap >= FIX_BLK_SIZE,
+                  "TLS cbuf scratch buffer grew for raw Zstd frame and stayed resident");
+        } else {
+            CHECK(tls != NULL,
+                  "zero-copy mmap RomFS completed 4.4 MiB stream without requiring full-block cbuf");
+        }
     }
 
     // --- Test 5: cache_disabled = 1 bypass ---

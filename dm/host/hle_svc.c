@@ -36,7 +36,7 @@
 static uint8_t *g_as;              // ASLR region base = the whole block
 static size_t g_reserve;           // its size: RESERVE less the profile's alias region plus the one in use (mem_init_once)
 static uint8_t *g_heap; static _Atomic size_t g_heap_cur; static size_t g_heap_cap;
-static size_t g_heap_seen;        // the largest heap opened so far: with the guest in files, SetHeapSize zeroes a heap that grows back below it
+static _Atomic size_t g_heap_seen; // the largest heap opened so far: with the guest in files, SetHeapSize zeroes a heap that grows back below it
 // The address range lies entirely within the currently opened (readable and writable) part of the guest heap: such reads need no kernel trap to check, memcpy directly (used where guest memory is read every tick, such as diag.c tk_rd)
 int dm_guest_heap_readable(uint64_t a, size_t n) { uint64_t b = (uint64_t)(uintptr_t)g_heap; size_t cur = g_heap_cur; return g_heap && a >= b && n <= cur && a - b <= cur - n; }
 // The opened heap span for callers that address guest memory by region (hle_cheats.c region 1, like dmnt's heap extents): the
@@ -52,7 +52,26 @@ static _Atomic uint64_t *g_alias_bits;   // alias region page bitmap (alias_page
 static uint64_t *g_alias_exposed;   // one bit per host page ever opened; protected by g_map_lock
 static uint64_t *g_alias_rel, *g_alias_aged;   // guest files: host pages of the alias region given back and not punched yet, and those of them already given back at the last sweep (g_map_lock)
 static uint8_t *g_stack; static size_t g_stack_cap;
-static _Atomic uint64_t g_alias_hw;   // how far into the alias region the game has mapped (its end's offset)
+static _Atomic uint64_t g_stack_hw;  // how far into the stack region MapMemory has mapped (its end's offset)
+static _Atomic uint64_t g_alias_hw;  // how far into the alias region the game has mapped (its end's offset)
+#define GF_SLICE_SHIFT 26u           // 64 MiB slices for bounded guest_file_dirty mincore skipping
+#define GF_SLICE_BYTES (UINT64_C(1) << GF_SLICE_SHIFT)
+static _Atomic uint64_t *g_as_slices; // atomic bitmap: 1 bit per 64 MiB slice of [g_as, g_as + g_reserve) ever mapped writable
+static size_t g_as_nslices;
+
+static void as_slices_mark(uintptr_t lo, uintptr_t hi) {
+    if (!g_as_slices || hi <= lo) return;
+    uintptr_t b0 = (uintptr_t)g_as, b1 = b0 + g_reserve;
+    if (lo < b0) lo = b0;
+    if (hi > b1) hi = b1;
+    if (hi <= lo) return;
+    size_t s0 = (size_t)((lo - b0) >> GF_SLICE_SHIFT);
+    size_t s1 = (size_t)(((hi - 1u) - b0) >> GF_SLICE_SHIFT);
+    if (s1 >= g_as_nslices) s1 = g_as_nslices - 1u;
+    for (size_t s = s0; s <= s1; s++) {
+        atomic_fetch_or_explicit(&g_as_slices[s >> 6], UINT64_C(1) << (s & 63u), memory_order_release);
+    }
+}
 // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
 int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve; }
 
@@ -121,19 +140,52 @@ static void guest_file_punch(uintptr_t lo, uintptr_t hi) {
 // What the dirty pages of the files may still take on disk: the bytes of the block's resident pages that are modified (mincore), each counted whole, though one written out before and
 // dirtied again takes no new block (SEEK_DATA cannot tell them apart: once a file has dirty mapped pages, APFS reports all of it as data). On the Mac the kernel writes nothing back unless
 // it needs the room (0 GB allocated after 30 minutes of Zelda), so there this is what the files hold in effect; the iPad wrote 4 GB out within 10 s of the game touching them.
-// mincore costs about 20 ms a gigabyte of address space on an M4 Mac, touched or not (259 ms for 12.5 GB), so only what the game has opened is asked: the block up to the largest heap
-// so far, the stack region and the alias region up to its high-water mark; the rest of vec reads 0. vec: one byte per host page of the block. -1 when mincore fails
+// mincore costs about 20 ms a gigabyte of address space on an M4 Mac, touched or not (259 ms for 12.5 GB), so only what the game has opened is asked: the heap up to g_heap_seen,
+// the stack up to g_stack_hw and the alias region up to g_alias_hw, skipping 64 MiB slices in g_as_slices that were never mapped writable (never relying on st_blocks == 0, which on
+// APFS is still 0 for dirty MAP_SHARED pages before writeback); the rest of vec reads 0. vec: one byte per host page of the block. -1 when mincore fails
 static double guest_file_dirty(char *vec, size_t pg) {
     size_t all = 0;
     if (g_gf_n && vec) {
         size_t np = g_reserve / pg;
-        struct { uint8_t *a; size_t n; } r[3] = {{g_as, (size_t)(g_heap - g_as) + g_heap_seen}, {g_stack, g_stack_cap}, {g_alias, (size_t)atomic_load(&g_alias_hw)}};
+        size_t heap_seen = atomic_load_explicit(&g_heap_seen, memory_order_acquire);
+        size_t stack_hw = (size_t)atomic_load_explicit(&g_stack_hw, memory_order_acquire);
+        size_t alias_hw = (size_t)atomic_load_explicit(&g_alias_hw, memory_order_acquire);
+        if (heap_seen > g_heap_cap) heap_seen = g_heap_cap;
+        if (stack_hw > g_stack_cap) stack_hw = g_stack_cap;
+        if (alias_hw > g_alias_cap) alias_hw = g_alias_cap;
+        struct { uint8_t *a; size_t n; } r[3] = {{g_heap, heap_seen}, {g_stack, stack_hw}, {g_alias, alias_hw}};
         memset(vec, 0, np);
+        size_t spg = (size_t)(GF_SLICE_BYTES / pg);
         for (int i = 0; i < 3; i++) {
-            size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg; if (hi > np) hi = np;
-            if (hi > lo && mincore(g_as + lo * pg, (hi - lo) * pg, vec + lo)) return -1;
+            size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg;
+            if (hi > np) hi = np;
+            if (hi <= lo) continue;
+            if (!g_as_slices || !spg) {
+                if (mincore(g_as + lo * pg, (hi - lo) * pg, vec + lo)) return -1;
+                for (size_t p = lo; p < hi; p++) all += (vec[p] & MINCORE_MODIFIED) != 0;
+                continue;
+            }
+            size_t s = (lo * pg) >> GF_SLICE_SHIFT;
+            size_t s_end = ((hi * pg - 1u) >> GF_SLICE_SHIFT) + 1u;
+            if (s_end > g_as_nslices) s_end = g_as_nslices;
+            while (s < s_end) {
+                uint64_t w = atomic_load_explicit(&g_as_slices[s >> 6], memory_order_acquire);
+                if (!(w & (UINT64_C(1) << (s & 63u)))) { s++; continue; }
+                size_t s0 = s++;
+                while (s < s_end) {
+                    uint64_t w2 = atomic_load_explicit(&g_as_slices[s >> 6], memory_order_acquire);
+                    if (!(w2 & (UINT64_C(1) << (s & 63u)))) break;
+                    s++;
+                }
+                size_t run_lo = s0 * spg, run_hi = s * spg;
+                if (run_lo < lo) run_lo = lo;
+                if (run_hi > hi) run_hi = hi;
+                if (run_hi > run_lo) {
+                    if (mincore(g_as + run_lo * pg, (run_hi - run_lo) * pg, vec + run_lo)) return -1;
+                    for (size_t p = run_lo; p < run_hi; p++) all += (vec[p] & MINCORE_MODIFIED) != 0;
+                }
+            }
         }
-        for (size_t i = 0; i < np; i++) all += (vec[i] & MINCORE_MODIFIED) != 0;
     }
     pthread_mutex_lock(&g_gf_bss_mu);
     int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
@@ -547,6 +599,8 @@ static void mem_init_once(void) {
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
     if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
+    g_as_nslices = (size_t)((g_reserve + GF_SLICE_BYTES - 1u) >> GF_SLICE_SHIFT);
+    if (!(g_as_slices = calloc((g_as_nslices + 63u) / 64u + 1u, sizeof *g_as_slices))) die("AS slice bitmap calloc");
     atomic_store_explicit(&g_mem_ready, 1, memory_order_release);
     if (dm_guest_file_active()) {
         pthread_t th; int rc = pthread_create(&th, NULL, guest_file_thread, NULL);
@@ -1242,9 +1296,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
         else if (size < g_heap_cur) (void)guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + g_heap_cur, 0);
         if (rc) die("SetHeapSize mprotect failed: req=%#zx errno=%d", size, errno);
+        if (size > g_heap_cur) as_slices_mark((uintptr_t)g_heap + g_heap_cur, (uintptr_t)g_heap + size);
         // With the guest in files a heap given back kept its old bytes (guest_release): one that grows back over them reads 0 there, as the fresh mapping reads without the files
-        if (size > g_heap_cur && g_heap_seen > g_heap_cur && g_gf_n) guest_zero(g_heap + g_heap_cur, (size < g_heap_seen ? size : g_heap_seen) - g_heap_cur);
-        if (size > g_heap_seen) g_heap_seen = size;
+        size_t seen = atomic_load_explicit(&g_heap_seen, memory_order_relaxed);
+        if (size > g_heap_cur && seen > g_heap_cur && g_gf_n) guest_zero(g_heap + g_heap_cur, (size < seen ? size : seen) - g_heap_cur);
+        if (size > seen) atomic_store_explicit(&g_heap_seen, size, memory_order_release);
         if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
         else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
         g_heap_cur = size;
@@ -1270,6 +1326,10 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t mask = (size_t)getpagesize() - 1;
         uint64_t lo = dst & ~mask, hi = (dst + size + mask) & ~mask;
         if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) die("MapMemory mprotect errno=%d", errno);
+        as_slices_mark((uintptr_t)lo, (uintptr_t)hi);
+        { uint64_t send = (uint64_t)(hi - (uintptr_t)g_stack); if (send > g_stack_cap) send = g_stack_cap;
+          uint64_t sold = atomic_load_explicit(&g_stack_hw, memory_order_relaxed);
+          while (send > sold && !atomic_compare_exchange_weak_explicit(&g_stack_hw, &sold, send, memory_order_release, memory_order_relaxed)) {} }
         dm_guest_write_prepare((void *)lo, hi - lo);
         memcpy((void *)dst, (void *)src, size);   // move semantics: the source region is not accessed while mapped (Horizon makes it inaccessible)
         map_add(dst, size, src, 0x0B /*MappedMemory*/);
@@ -1412,6 +1472,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if (commit) {
                 if (mprotect((void *)mlo, mhi - mlo, PROT_READ | PROT_WRITE))
                     die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
+                as_slices_mark(mlo, mhi);
                 dm_guest_write_prepare((void *)mlo, mhi - mlo);
                 if (g_gf_n) for (uint64_t h = (mlo - (uintptr_t)g_alias) / pg, e = (mhi - (uintptr_t)g_alias) / pg; h < e; h++) {   // in use again: not to be punched
                     uint64_t m = ~(UINT64_C(1) << (h & 63)); g_alias_rel[h >> 6] &= m; g_alias_aged[h >> 6] &= m; }

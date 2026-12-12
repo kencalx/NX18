@@ -41,7 +41,8 @@ void *objmap_del(const void *k) {
 // either way the result is the same
 #include "dm_tbconv.h"
 static dm_tbconv_t g_tbc;
-static void tbc_fill(int mul) { mach_timebase_info_data_t tb; mach_timebase_info(&tb); dm_tbconv_t c; dm_tbconv_init(&c, tb.numer, tb.denom, mul); g_tbc = c; }
+static void clock_fast_sync(int query_ounce);
+static void tbc_fill(int mul) { mach_timebase_info_data_t tb; mach_timebase_info(&tb); dm_tbconv_t c; dm_tbconv_init(&c, tb.numer, tb.denom, mul); g_tbc = c; clock_fast_sync(0); }
 __attribute__((constructor)) static void tbc_load(void) { const char *e = getenv("DM_NOW_MUL"); tbc_fill(!e || atoi(e) != 0); }
 void dm_now_ns_config(void) { tbc_load(); }
 uint64_t now_ns(void) {
@@ -97,6 +98,7 @@ void dm_guest_frame_tick(void) {
     if (!atomic_load_explicit(&g_gdet_on, memory_order_relaxed)) {
         atomic_store_explicit(&g_gdet, wall_guest_ns(), memory_order_relaxed);
         atomic_store_explicit(&g_gdet_on, 1, memory_order_release);
+        clock_fast_sync(0);
         LOG("DM_DETCLOCK: from the first present on, the guest clock advances by presents, step %llu ns", (unsigned long long)g_gdet_step); return;
     }
     if (!atomic_load_explicit(&g_gfz, memory_order_acquire)) atomic_fetch_add_explicit(&g_gdet, g_gdet_step, memory_order_relaxed);
@@ -135,6 +137,51 @@ enum { GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) };
 static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic int g_gfz_wait;
 // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
 __thread uint64_t dm_clock_reads;
+uint64_t *dm_clock_reads_ptr(void) { return &dm_clock_reads; }
+
+// Cache-line-aligned fast clock state read by entry.S _dm_fast_cntpct_impl (zero-NEON fast path).
+// slow_flag starts at 1 until the first guest counter read lazily queries dm_sdk_ounce() (after modules have loaded) and confirms wall-clock multiply mode is active.
+typedef struct {
+    uint64_t tbc_hi;             // +0:  g_tbc.hi
+    uint64_t tbc_lo;             // +8:  g_tbc.lo
+    uint64_t tbc_lim;            // +16: g_tbc.lim
+    uint64_t lag;                // +24: g_glag
+    _Atomic uint32_t slow_flag;  // +32: 1 = slow path required, 0 = fast path valid
+    uint32_t is_ounce;           // +36: dm_sdk_ounce()
+    uint32_t init_done;          // +40: 1 once dm_sdk_ounce() has been latched
+    uint32_t pad[5];             // +44..+63
+} dm_clock_fast_t;
+_Static_assert(sizeof(dm_clock_fast_t) == 64 && offsetof(dm_clock_fast_t, tbc_hi) == 0 &&
+               offsetof(dm_clock_fast_t, tbc_lo) == 8 && offsetof(dm_clock_fast_t, tbc_lim) == 16 &&
+               offsetof(dm_clock_fast_t, lag) == 24 && offsetof(dm_clock_fast_t, slow_flag) == 32 &&
+               offsetof(dm_clock_fast_t, is_ounce) == 36,
+               "dm_clock_fast_t layout must match entry.S");
+_Alignas(64) dm_clock_fast_t dm_clock_fast = { .slow_flag = 1 };
+
+static void clock_fast_sync_locked(int ounce_val) {
+    atomic_store_explicit(&dm_clock_fast.slow_flag, 1u, memory_order_release);
+    if (ounce_val >= 0) {
+        dm_clock_fast.is_ounce = (uint32_t)(ounce_val != 0);
+        dm_clock_fast.init_done = 1u;
+    }
+    dm_clock_fast.tbc_hi = g_tbc.hi;
+    dm_clock_fast.tbc_lo = g_tbc.lo;
+    dm_clock_fast.tbc_lim = g_tbc.lim;
+    dm_clock_fast.lag = atomic_load_explicit(&g_glag, memory_order_relaxed);
+    int slow = !dm_clock_fast.init_done || !g_tbc.mul || !g_tbc.numer ||
+               atomic_load_explicit(&g_gfz, memory_order_acquire) ||
+               atomic_load_explicit(&g_gdet_on, memory_order_acquire) ||
+               atomic_load_explicit(&g_gfz_wait, memory_order_acquire);
+    atomic_store_explicit(&dm_clock_fast.slow_flag, slow ? 1u : 0u, memory_order_release);
+}
+static void clock_fast_sync(int query_ounce) {
+    int ounce_val = query_ounce ? (dm_sdk_ounce() ? 1 : 0) : -1;
+    pthread_mutex_lock(&g_gfz_mu);
+    clock_fast_sync_locked(ounce_val);
+    pthread_mutex_unlock(&g_gfz_mu);
+}
+void dm_clock_fast_refresh(void) { clock_fast_sync(1); }
+
 void guest_clock_read_wait(void) {
     dm_clock_reads++;
     if (__builtin_expect(!atomic_load_explicit(&g_gfz_wait, memory_order_acquire), 1) ||
@@ -142,6 +189,12 @@ void guest_clock_read_wait(void) {
     pthread_mutex_lock(&g_gfz_mu);
     while (g_gfz_reasons & GFZ_WAIT_MASK) pthread_cond_wait(&g_gfz_cv, &g_gfz_mu);
     pthread_mutex_unlock(&g_gfz_mu);
+}
+uint64_t dm_cntpct_slow_full(void) {
+    guest_clock_read_wait();
+    if (__builtin_expect(!g_tbc.numer, 0)) tbc_fill(1);
+    clock_fast_sync(1);
+    return guest_ticks();
 }
 HLE_FORCE("_ZN2nn2os13GetSystemTickEv", "system counter tick at the guest rate without _dm_gate", uint64_t, h_os_GetSystemTick, void) {
     guest_clock_read_wait();
@@ -152,10 +205,12 @@ HLE_FORCE("_ZN2nn2os26GetSystemTickFrequencyEv", "system counter rate (31.25 MHz
 }
 void guest_clock_freeze_for(int reason, int on) {
     pthread_mutex_lock(&g_gfz_mu);
+    atomic_store_explicit(&dm_clock_fast.slow_flag, 1u, memory_order_release);
     if (on) g_gfz_reasons |= 1u << reason; else g_gfz_reasons &= ~(1u << reason);
     guest_clock_freeze_apply(g_gfz_reasons != 0);
     int wait = (g_gfz_reasons & GFZ_WAIT_MASK) != 0;
     atomic_store_explicit(&g_gfz_wait, wait, memory_order_release);
+    clock_fast_sync_locked(-1);
     if (!wait) pthread_cond_broadcast(&g_gfz_cv);   // after the clock is running again: a released read sees it continue
     pthread_mutex_unlock(&g_gfz_mu);
 }

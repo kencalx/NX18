@@ -1,9 +1,45 @@
 #import "nvn_deswizzle_gpu.h"
 #import "../nvn/host_msl.h"
 
-static id<MTLComputePipelineState> g_nvn_deswz_pipeline, g_nvn_deswz_direct;
+static id<MTLComputePipelineState> g_nvn_deswz_pipeline, g_nvn_deswz_direct[5], g_nvn_deswz_direct_3d[5];
 
-// The kernels deswz and deswz_direct: dm/gfx/msl/deswz.metal
+// The kernels deswz and deswz_direct[_1|_2|_8|_16|_3d_*]: dm/gfx/msl/deswz.metal
+
+static inline int deswz_direct_bpp_idx(uint32_t bpb) {
+    switch (bpb) {
+        case 1: return 0;
+        case 2: return 1;
+        case 4: return 2;
+        case 8: return 3;
+        case 16: return 4;
+        default: return -1;
+    }
+}
+
+static inline MTLPixelFormat deswz_direct_view_pf(uint32_t bpb) {
+    switch (bpb) {
+        case 1: return MTLPixelFormatR8Uint;
+        case 2: return MTLPixelFormatR16Uint;
+        case 4: return MTLPixelFormatR32Uint;
+        case 8: return MTLPixelFormatRG32Uint;
+        case 16: return MTLPixelFormatRGBA32Uint;
+        default: return MTLPixelFormatInvalid;
+    }
+}
+
+// Uncompressed ordinary color formats whose bits can be written through an integer view (R8/R16/R32/RG32/RGBA32Uint).
+// Excludes depth/stencil, packed 16-bit (RGB565/RGBA4/BGR5A1 — distinct Metal view class), 3-component, and block-compressed formats.
+static int deswz_direct_fmt_ok(int fmt, uint32_t *out_bpb) {
+    if (fmt < 0x01 || fmt > 0x9C) return 0;
+    if ((fmt >= 0x31 && fmt <= 0x36) || (fmt >= 0x19 && fmt <= 0x24) || (fmt >= 0x5D && fmt <= 0x62) ||
+        (fmt >= 0x39 && fmt <= 0x3C) || (fmt >= 0x95 && fmt <= 0x98) ||
+        fmt == 0x69 || fmt == 0x6A || fmt == 0x6C) return 0;
+    int bw = 0, bh = 0;
+    int bpb = nvn_fmt_bpb(fmt, &bw, &bh);
+    if (bw != 1 || bh != 1 || deswz_direct_bpp_idx((uint32_t)bpb) < 0) return 0;
+    if (out_bpb) *out_bpb = (uint32_t)bpb;
+    return 1;
+}
 
 int nvn_deswz_gpu_init(id<MTLDevice> dev, id<MTL4Compiler> comp) {
     if (g_nvn_deswz_pipeline) return 0;
@@ -12,39 +48,85 @@ int nvn_deswz_gpu_init(id<MTLDevice> dev, id<MTL4Compiler> comp) {
     id<MTLLibrary> library = host_msl_lib(dev, "deswz", &error);   // compiled when the host is built (dm/gfx/msl/deswz.metal)
     if (!library) return -1;
     g_nvn_deswz_pipeline = host_msl_cps_simd(comp, library, @"deswz", nil, &error);   // 1D (32,1,1) kernel through the Metal 4 compiler
-    NSError *de = nil; g_nvn_deswz_direct = host_msl_cps(comp, library, @"deswz_direct", nil, &de);   // 2D (8,4,1), optional: nil when the library has none
+    static NSString *const kDirectNames[5] = {
+        @"deswz_direct_1", @"deswz_direct_2", @"deswz_direct", @"deswz_direct_8", @"deswz_direct_16"
+    };
+    static NSString *const kDirect3DNames[5] = {
+        @"deswz_direct_3d_1", @"deswz_direct_3d_2", @"deswz_direct_3d_4", @"deswz_direct_3d_8", @"deswz_direct_3d_16"
+    };
+    for (int i = 0; i < 5; i++) {
+        NSError *de = nil;
+        g_nvn_deswz_direct[i] = host_msl_cps(comp, library, kDirectNames[i], nil, &de);       // 2D/2D-array (8,4,1), optional
+        de = nil;
+        g_nvn_deswz_direct_3d[i] = host_msl_cps(comp, library, kDirect3DNames[i], nil, &de);  // 3D (8,4,1), optional
+    }
     return g_nvn_deswz_pipeline ? 0 : -1;
 }
 
 int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d) {
-    // Prefer retained compression for large images. This path targets many
-    // small array layers where per-face dispatch/copy overhead dominates.
-    return g_nvn_deswz_direct && d && d->format == 0x29 && (d->target == 4 || d->target == 9) &&
-        !(d->flags & 0x78) && d->samples <= 1 && d->width && d->height && d->width <= 64 && d->height <= 64 && d->depth >= 32;
+    if (!d || (d->flags & 0x78) || d->samples > 1 || !d->width || !d->height) return 0;
+    uint32_t bpb = 0;
+    if (!deswz_direct_fmt_ok(d->format, &bpb)) return 0;
+    int idx = deswz_direct_bpp_idx(bpb);
+    if (idx < 0) return 0;
+    // Policy 1: Small RGBA16F arrays where per-face staging/copy overhead dominates over retained compression.
+    int small_rgba16f = d->format == 0x29 && (d->target == 4 || d->target == 9) &&
+                        d->width <= 64 && d->height <= 64 && d->depth >= 32;
+    // Policy 2: Non-compressible image-usage textures (NVN_TEXTURE_FLAGS_IMAGE = 0x4) that already carry
+    // MTLTextureUsageShaderWrite across all uncompressed 1/2/4/8/16-byte block-linear 2D/2D-array/3D formats.
+    // COMPRESSIBLE (0x08), LINEAR (0x10), SPARSE (0x20), LINEAR_RENDER_TARGET (0x40) are excluded above via (d->flags & 0x78).
+    int target_ok = d->target == 0 || d->target == 1 || d->target == 2 || d->target == 3 ||
+                    d->target == 4 || d->target == 7 || d->target == 8 || d->target == 9;
+    int gen_img = (d->flags & 0x4) && target_ok && (d->target != 2 || d->depth > 0);
+    if (!small_rgba16f && !gen_img) return 0;
+    id<MTLComputePipelineState> ps = (d->target == 2) ? g_nvn_deswz_direct_3d[idx] : g_nvn_deswz_direct[idx];
+    return ps != nil;
 }
 int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
                                 id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                                 const nvn_texdesc *d, unsigned level, MTLResourceID uint_view_rid,
                                 NSUInteger view_levels, NSUInteger view_layers) {
     if (!nvn_deswz_gpu_direct_supported(d) || !enc || !table || !params || !src || !uint_view_rid._impl ||
-        level >= view_levels || (src_off & 7) || params_off + 64 > params.length) return -1;
+        level >= view_levels || params_off + 64 > params.length) return -1;
     nvn_texlayout layout; nvn_tex_layout(d, &layout);
-    uint32_t row,rows,slices,bpb;uint64_t base;unsigned th,td;
-    if (nvn_deswizzle_geom(d,level,0,&row,&rows,&slices,&base,&th,&td,&bpb) || bpb != 8 || slices != 1 || td ||
-        layout.size > src.length || src_off > src.length-layout.size || layout.layers != view_layers) return -1;
-    struct {uint64_t src_off,base,layer_stride;uint32_t width,height,layers,level,th,gobs_x,gob2;} p = {
-        src_off,base,layout.layer_size,MAX(d->width>>level,1u),MAX(d->height>>level,1u),layout.layers,level,th,MAX(nvn_tex_level_gobs(d,level),(row+63u)/64u),(uint32_t)nvn_gob_switch2};
-    memcpy((uint8_t*)params.contents+params_off,&p,sizeof p);
-    if (!bound) { [enc setArgumentTable:table]; [enc setComputePipelineState:g_nvn_deswz_direct]; }
-    else if (*bound != NVN_DESWZ_BOUND_DIRECT) { [enc setComputePipelineState:g_nvn_deswz_direct]; *bound = NVN_DESWZ_BOUND_DIRECT; }
-    [table setAddress:src.gpuAddress atIndex:0];[table setAddress:params.gpuAddress+params_off atIndex:2];[table setTexture:uint_view_rid atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake((p.width+7)/8,(p.height+3)/4,p.layers) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+    uint32_t row, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, 0, &row, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    int idx = deswz_direct_bpp_idx(bpb);
+    if (idx < 0 || (src_off & (uint64_t)(bpb - 1u)) || layout.size > src.length || src_off > src.length - layout.size) return -1;
+    int is3d = d->target == 2;
+    uint32_t z_count = 0, blocks_y = 0;
+    if (is3d) {
+        if (!slices || view_layers != 1) return -1;
+        z_count = slices;
+        blocks_y = (rows + (8u << th) - 1u) >> (3u + th);
+    } else {
+        if (slices != 1 || td || layout.layers != view_layers) return -1;
+        z_count = layout.layers;
+    }
+    id<MTLComputePipelineState> ps = is3d ? g_nvn_deswz_direct_3d[idx] : g_nvn_deswz_direct[idx];
+    if (!ps) return -1;
+    uint32_t w = row / bpb, h = rows;
+    if (!w || !h) return -1;
+    struct { uint64_t src_off, base, layer_stride; uint32_t width, height, layers, level, th, td, blocks_y, gobs_x, gob2; } p = {
+        src_off, base, layout.layer_size, w, h, z_count, level, th, td, blocks_y,
+        MAX(nvn_tex_level_gobs(d, level), (row + 63u) / 64u), (uint32_t)nvn_gob_switch2
+    };
+    _Static_assert(sizeof p <= 64, "deswz_direct param struct must fit in 64-byte cell");
+    memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
+    int bstate = NVN_DESWZ_BOUND_DIRECT + (is3d ? 5 : 0) + idx;
+    if (!bound) { [enc setArgumentTable:table]; [enc setComputePipelineState:ps]; }
+    else if (*bound != bstate) { [enc setComputePipelineState:ps]; *bound = bstate; }
+    [table setAddress:src.gpuAddress atIndex:0]; [table setAddress:params.gpuAddress + params_off atIndex:2]; [table setTexture:uint_view_rid atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake((w + 7u) / 8u, (h + 3u) / 4u, z_count) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
     return 0;
 }
 int nvn_deswz_gpu_direct_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
                               id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                               const nvn_texdesc *d, unsigned level, id<MTLTexture> view) {
-    if (!view || view.pixelFormat != MTLPixelFormatRGBA16Uint || view.textureType != MTLTextureType2DArray) return -1;
+    uint32_t bpb = 0;
+    if (!d || !view || !deswz_direct_fmt_ok(d->format, &bpb)) return -1;
+    MTLTextureType want_tt = (d->target == 2) ? MTLTextureType3D : MTLTextureType2DArray;
+    if (view.pixelFormat != deswz_direct_view_pf(bpb) || view.textureType != want_tt) return -1;
     return nvn_deswz_gpu_direct_rid_m4(enc, table, bound, params, params_off, src, src_off, d, level,
                                        view.gpuResourceID, view.mipmapLevelCount, view.arrayLength);
 }
