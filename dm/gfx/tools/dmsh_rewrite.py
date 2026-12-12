@@ -902,9 +902,64 @@ def gather_quad(off):
 RAW_FIND_MESH = ('#ifdef __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__\nstatic inline __attribute__((always_inline))\n'
                  '#else\nstatic __attribute__((noinline))\n#endif')
 RAW_FIND = re.compile(r'\n(?:' + re.escape(RAW_FIND_MESH) + r'|static inline __attribute__\(\(always_inline\)\)|static __attribute__\(\(noinline\)\))\n(\w+ dmsh_raw_find\w*\()')
+GMEM_LOG_FC_DECL = (
+    f'constant bool dm_gmem_log_off [[function_constant({abi.GMEM_LOG_FC})]];\n'
+    'constant bool dm_gmem_log_live = is_function_constant_defined(dm_gmem_log_off) ? !dm_gmem_log_off : true;\n'
+)
+_GMEM_LOG_OR = re.compile(
+    r'(?m)^(?P<ind>[ \t]*)'
+    r'(?:(?:float|u?int) (?P<ld>_\d+) = [^\n]*\b(?P<buf0>\w+)\._m0\[(?P<w0>_\d+)\][^\n]*;\n(?P=ind))?'
+    r'if \(!\(\((?:(?:as_type<u?int>|u?int)\((?P<ld2>_\d+)\)|(?P<ld3>_\d+)|[^\n]*\b(?P<buf1>\w+)\._m0\[(?P<w1>_\d+)\][^\n]*) & (?:uint\()?(?P<b>_\d+)\)?\) != 0u?\)\)\n'
+    r'(?P=ind)\{\n'
+    r'(?P=ind)    uint _\d+ = atomic_fetch_or_explicit\(\(device atomic_uint\*\)&(?P<buf2>\w+)\._m0\[(?P<w2>_\d+)\], (?:uint\()?(?P=b)\)?, memory_order_relaxed\);\n'
+    r'(?P=ind)\}\n'
+)
+def gmem_log_fc(msl):
+    """Wrap raw global memory write-log bitmap checks and atomic ORs with function constant DMSH_GMEM_LOG_FC (219)
+    so steady-state non-sampled frames compile out the write-log traffic completely."""
+    if 'dmsh_raw_find(' not in msl or 'atomic_fetch_or_explicit' not in msl or 'dm_gmem_log_off' in msl:
+        return msl
+    changed = False
+    def wrap_match(m):
+        nonlocal changed
+        ld = m.group('ld')
+        ld_ref = m.group('ld2') or m.group('ld3')
+        if ld is not None:
+            if ld_ref != ld: return m.group(0)
+            buf, w = m.group('buf0'), m.group('w0')
+        else:
+            if ld_ref is not None: return m.group(0)
+            buf, w = m.group('buf1'), m.group('w1')
+        if buf != m.group('buf2') or w != m.group('w2'): return m.group(0)
+        changed = True
+        ind = m.group('ind')
+        inner = ''.join(('    ' + ln) if ln.strip() else ln for ln in m.group(0).splitlines(True))
+        return f'{ind}if (dm_gmem_log_live)\n{ind}{{\n{inner}{ind}}}\n'
+    out, pos = [], 0
+    for fm in FUNC_OPEN.finditer(msl):
+        b = fm.start() + 1
+        if b < pos: continue
+        try: e = block_end(msl, b) + 1
+        except ValueError: continue
+        body = msl[b:e]
+        if 'dmsh_raw_find(' not in body or 'atomic_fetch_or_explicit' not in body: continue
+        new_body = _GMEM_LOG_OR.sub(wrap_match, body)
+        if new_body != body:
+            out.append(msl[pos:b])
+            out.append(new_body)
+            pos = e
+    if not changed: return msl
+    out.append(msl[pos:])
+    res = ''.join(out)
+    head = re.search(r'^using namespace metal;\n', res, re.M)
+    if not head: raise ValueError('gmem_log_fc: no "using namespace metal;" to put dm_gmem_log_off after')
+    return res[:head.end()] + GMEM_LOG_FC_DECL + res[head.end():]
 def raw_noinline(msl, stage='cs'):
     attr = RAW_FIND_MESH if stage == 'ms' else 'static __attribute__((noinline))'
-    return RAW_FIND.sub(lambda m: '\n' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
+    if 'dmsh_raw_find' in msl:
+        msl = RAW_FIND.sub(lambda m: '\n' + attr + '\n' + m.group(1), msl)
+        msl = gmem_log_fc(msl)
+    return msl
 
 # Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
 # directly through thread uint& parameters renders wrong addresses once inlined on G13/G14. Copying the cache references to local uints on helper entry and writing

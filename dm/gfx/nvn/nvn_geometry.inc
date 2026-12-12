@@ -376,7 +376,7 @@ static int geo_mesh_on(void) {
 }
 enum { GEO_MESH_PRIMS = 32, GEO_MESH_DRAW_SLOT = 12, GEO_MESH_GS_SLOT = 13 };   // = dmsh_mesh.py PRIMS, DRAW_SLOT, GS_SLOT
 typedef struct { uint64_t ib; uint32_t itype, first, count; int32_t base_vertex; uint32_t base_instance, pad; } geo_mesh_args;   // dmsh_mesh.py dm_mesh_draw
-static struct { int on, miss; uint32_t prims; __unsafe_unretained id<MTLFunction> fn; __unsafe_unretained NvShader *lean; __unsafe_unretained id<MTLRenderPipelineState> ps; geo_mesh_args a; } g_geo_mesh;
+static struct { int on, miss, amp; uint32_t prims, in_v; __unsafe_unretained id<MTLFunction> fn; __unsafe_unretained NvShader *lean; __unsafe_unretained id<MTLRenderPipelineState> ps; geo_mesh_args a; } g_geo_mesh;
 // Triangles a threadgroup of this mesh entry takes: GEO_MESH_PRIMS, or the count its name gives (dm_mesh_p16: dmsh_mesh.py prims_for, when the vertices of 32 exceed the mesh output limit)
 static uint32_t geo_mesh_prims(id<MTLFunction> f) {
     static __unsafe_unretained id<MTLFunction> last; static uint32_t prims;
@@ -384,7 +384,7 @@ static uint32_t geo_mesh_prims(id<MTLFunction> f) {
         if (!prims || prims > GEO_MESH_PRIMS) prims = GEO_MESH_PRIMS; last = f; }
     return prims;
 }
-static struct { NvShader *vs, *lean; id<MTLFunction> f; } g_geo_mesh_last;
+static struct { NvShader *vs, *lean; id<MTLFunction> f; int amp; uint32_t in_v; } g_geo_mesh_last;
 // Why a geometry draw took the compute path (geo_mesh_fn, geo_mesh_draw, geo_draw_), counted per pair for the log's "geometry compute path" line (mtl_geocomp_stats)
 enum { GCP_OFF, GCP_PRIM, GCP_INST, GCP_IND, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
 static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "instanced", "indirect", "restart or index type", "rasterizer discard or transform feedback",
@@ -415,29 +415,63 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     if (!geo_mesh_on()) { g_geo_why = GCP_OFF; return nil; }
     int prim = dw ? dw->prim : di->prim, instances = dw ? dw->instances : di->instances, count = dw ? dw->count : di->count;
     NvShader *vs = pr->sh[0];
-    int why = prim != 4 || count < 3 ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (S.restart.on || di->itype < 0 || di->itype > 2) ? GCP_INDEX :
+    int t = prim == 0 ? 0 : prim == 1 ? 1 : prim == 4 ? 3 : -1;
+    uint32_t in_v = t == 0 ? 1u : t == 1 ? 2u : t == 3 ? 3u : 0u;
+    int why = !in_v || count < (int)in_v ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (S.restart.on || di->itype < 0 || di->itype > 2) ? GCP_INDEX :
               S.rast_discard || S.tf_on ? GCP_RAST : !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
     if (why >= 0) { g_geo_why = why; return nil; }
-    NvShader *lean = geo_lean_pick(pr, NULL, 3, instances); if (!lean) { g_geo_why = GCP_LEAN; return nil; }
-    // the last pair's answer, without a key string and a dictionary lookup a draw (strong references: a pair cannot be freed and another take its addresses)
-    if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean) { if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB; return g_geo_mesh_last.f; }
+    NvShader *lean = t == 3 ? geo_lean_pick(pr, NULL, 3, instances) : nil;
+    if (lean) {
+        // the last pair's answer, without a key string and a dictionary lookup a draw (strong references: a pair cannot be freed and another take its addresses)
+        if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean) { if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB; return g_geo_mesh_last.f; }
+        if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
+        NSString *k = @(lean->key); id f = vs->geo_mesh[k];
+        if (!f) {
+            NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", g_msl_dir, vs->key, lean->key];
+            id<MTLLibrary> lib = lib_from_file(path, NULL);
+            NSString *want = [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_mesh_z" : @"dm_mesh";
+            f = lib ? geo_mesh_entry(lib, want) : nil;
+            if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry(lib, nm); break; }   // fewer triangles a group (dm_mesh_p16)
+            if (f) { if (!g_geo_mesh_runfn) g_geo_mesh_runfn = [NSMutableDictionary dictionary];   // its run twin: dm_mesh_z_p16 → dm_mesh_run_z_p16
+                g_geo_mesh_runfn_gen++; g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)f]] = geo_mesh_entry(lib, [@"dm_mesh_run" stringByAppendingString:[((id<MTLFunction>)f).name substringFromIndex:7]]) ?: NSNull.null; }
+            static int n; if (f || n++ < 16) MLOG("geometry mesh: vertex %s kernel %s %s", vs->key, lean->key, f ? "has a mesh library" : "has no mesh library: the compute path draws it, and the pipeline record lists the pair (G row)");
+            // A lean pair the game draws: the pipeline record's G row asks dmsh_build.py for its mesh library (mesh_pairs), so the libraries follow the pairs a game really draws, recorded as its
+            // pipelines are, with no list per game. Once per pair a process (this branch), and the user list keeps each line once
+            if (!lib) { pso_record("G\t%.16s\t%.16s\n", vs->key, lean->key); pso_user_record("G\t%.16s\t%.16s\n", vs->key, lean->key); }
+            vs->geo_mesh[k] = f = f ?: NSNull.null;
+        }
+        g_geo_mesh_last.vs = vs; g_geo_mesh_last.lean = lean; g_geo_mesh_last.f = f == NSNull.null ? nil : f; g_geo_mesh_last.amp = 0; g_geo_mesh_last.in_v = 3u;
+        if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB;
+        return g_geo_mesh_last.f;
+    }
+    // Bounded-amplification single-invocation GS as a single-pass Metal mesh shader (<vk>_<gk>_ma<t>.metallib, dmsh_mesh.py compose_amplifying)
+    NvShader *base = pr->sh[2];
+    if (!base || base->geo_invocations != 1 || !base->geo_vertices || base->geo_vertices > 64 || !pr->sh[1]) { g_geo_why = GCP_LEAN; return nil; }
+    if (!(base->geo_bg_tried & 0x80)) {
+        base->geo_bg_tried |= 0x80;
+        base->geo_bgv_v = shader_get([[[NSString stringWithUTF8String:base->key] substringToIndex:16] stringByAppendingString:@"_bgv"], 0);
+    }
+    if (base->geo_bgv_v && base->geo_bgv_v->layer_out) { g_geo_why = GCP_LEAN; return nil; }
+    if (!(base->geo_bg_tried >> t & 1)) {
+        base->geo_bg_tried |= 1 << t;
+        base->geo_bg_v[t] = shader_get([[[NSString stringWithUTF8String:base->key] substringToIndex:16] stringByAppendingFormat:@"_bg%d", t], 2);
+    }
+    NvShader *gs_t = base->geo_bg_v[t];
+    if (!gs_t || gs_t->geo_invocations != 1 || !gs_t->geo_vertices || gs_t->geo_vertices > 64) { g_geo_why = GCP_LEAN; return nil; }
+    if (vs == g_geo_mesh_last.vs && gs_t == g_geo_mesh_last.lean) { if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB; return g_geo_mesh_last.f; }
     if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
-    NSString *k = @(lean->key); id f = vs->geo_mesh[k];
+    NSString *k = @(gs_t->key); id f = vs->geo_mesh[k];
     if (!f) {
-        NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", g_msl_dir, vs->key, lean->key];
+        NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_ma%d.metallib", g_msl_dir, vs->key, gs_t->key, t];
         id<MTLLibrary> lib = lib_from_file(path, NULL);
         NSString *want = [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_mesh_z" : @"dm_mesh";
         f = lib ? geo_mesh_entry(lib, want) : nil;
-        if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry(lib, nm); break; }   // fewer triangles a group (dm_mesh_p16)
-        if (f) { if (!g_geo_mesh_runfn) g_geo_mesh_runfn = [NSMutableDictionary dictionary];   // its run twin: dm_mesh_z_p16 → dm_mesh_run_z_p16
-            g_geo_mesh_runfn_gen++; g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)f]] = geo_mesh_entry(lib, [@"dm_mesh_run" stringByAppendingString:[((id<MTLFunction>)f).name substringFromIndex:7]]) ?: NSNull.null; }
-        static int n; if (f || n++ < 16) MLOG("geometry mesh: vertex %s kernel %s %s", vs->key, lean->key, f ? "has a mesh library" : "has no mesh library: the compute path draws it, and the pipeline record lists the pair (G row)");
-        // A lean pair the game draws: the pipeline record's G row asks dmsh_build.py for its mesh library (mesh_pairs), so the libraries follow the pairs a game really draws, recorded as its
-        // pipelines are, with no list per game. Once per pair a process (this branch), and the user list keeps each line once
-        if (!lib) { pso_record("G\t%.16s\t%.16s\n", vs->key, lean->key); pso_user_record("G\t%.16s\t%.16s\n", vs->key, lean->key); }
+        if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry(lib, nm); break; }
+        static int na; if (f || na++ < 16) MLOG("geometry mesh amp: vertex %s kernel %s (t=%d) %s", vs->key, gs_t->key, t, f ? "has a mesh library" : "has no mesh library: the compute path draws it, and the pipeline record lists the pair (G row)");
+        if (!lib) { pso_record("G\t%.16s\t%.16s\n", vs->key, gs_t->key); pso_user_record("G\t%.16s\t%.16s\n", vs->key, gs_t->key); }
         vs->geo_mesh[k] = f = f ?: NSNull.null;
     }
-    g_geo_mesh_last.vs = vs; g_geo_mesh_last.lean = lean; g_geo_mesh_last.f = f == NSNull.null ? nil : f;
+    g_geo_mesh_last.vs = vs; g_geo_mesh_last.lean = gs_t; g_geo_mesh_last.f = f == NSNull.null ? nil : f; g_geo_mesh_last.amp = 1; g_geo_mesh_last.in_v = in_v;
     if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB;
     return g_geo_mesh_last.f;
 }
@@ -561,7 +595,7 @@ static int geo_mesh_run_fits(NvProg *pr) {
 }
 // The draw about to be dispatched (geo_mesh_encode, with its arguments bound): 1 when it joined the run instead
 static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
-    if (!geo_mesh_run_on()) return 0;
+    if (!geo_mesh_run_on() || g_geo_mesh.amp) return 0;
     __unsafe_unretained NvProg *pr = g_geo_program;   // geo_mesh_draw's raster program, held by the draw's own
     if (g_mrun.n && ((__bridge void *)en != (__bridge void *)g_mrun.en || g_geo_mesh.ps != g_mrun.ps || g_geo_mesh.fn != g_mrun.fn || pr->sh[0] != g_mrun.vs || pr->sh[1] != g_mrun.fs)) {
         static int once; if (!once++) MLOG("[RED] geometry mesh run: a draw reached the encoder changed from the run's (first case pass %llu); the run is drawn first", g_stat_pass);
@@ -592,9 +626,10 @@ static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
 // m0 = (0, 1 instance) and m1.x = the draw's triangles, and the draw's index source
 static void geo_mesh_encode(id<MTL4RenderCommandEncoder> en_) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
-    uint32_t tris = g_geo_mesh.a.count / 3;
+    uint32_t in_v = g_geo_mesh.in_v ? g_geo_mesh.in_v : 3u;
+    uint32_t np = g_geo_mesh.a.count / in_v;
     id<MTLBuffer> b; size_t o = arena_alloc(64, &b); uint8_t *p = (uint8_t *)b.contents + o;
-    uint32_t info[8] = {0, 1, 0, 0, tris, 0, 0, 0}; memcpy(p, info, 32); memcpy(p + 32, &g_geo_mesh.a, sizeof g_geo_mesh.a);
+    uint32_t info[8] = {0, 1, 0, 0, np, 0, 0, 0}; memcpy(p, info, 32); memcpy(p + 32, &g_geo_mesh.a, sizeof g_geo_mesh.a);
     g_vt_stage = -1;
     enc_r_vbuf(en, GEO_MESH_DRAW_SLOT, b.gpuAddress + o + 32);
     uint64_t save[5]; memcpy(save, g_geo_bind, sizeof save); memset(g_geo_bind, 0, sizeof g_geo_bind); g_geo_bind[3] = b.gpuAddress + o;
@@ -603,7 +638,8 @@ static void geo_mesh_encode(id<MTL4RenderCommandEncoder> en_) {
     if (geo_mesh_take(en)) return;   // drawn with its run, which sets the mesh stage's table itself (geo_mesh_flush_)
     [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];   // only a draw that draws alone needs it here: set at every mesh draw, it was one more recorded call a draw for the encode thread
     uint32_t pg = g_geo_mesh.prims;
-    [en drawMeshThreadgroups:MTLSizeMake((tris + pg - 1) / pg, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3 * pg, 1, 1)];
+    uint32_t tpm = g_geo_mesh.amp ? MAX(32u, in_v * pg) : 3u * pg;
+    [en drawMeshThreadgroups:MTLSizeMake((np + pg - 1) / pg, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(tpm, 1, 1)];
 }
 // ---------- NVN2 task and mesh shaders: nvnCommandBufferDrawMeshTasks ----------
 // A program's task and mesh shaders are Metal object and mesh functions (dmsh_meshstage.py), kept in the tessellation stages' places (sh[3], sh[4]). The draw goes through draw() with its
@@ -870,7 +906,7 @@ static int geo_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     NvProg *raster = pr->geo_lean_raster;
     if (!raster || raster->sh[0] != pr->sh[0] || raster->sh[1] != pr->sh[1]) { raster = [NvProg new]; raster->sh[0] = pr->sh[0]; raster->sh[1] = pr->sh[1]; pr->geo_lean_raster = raster; }
     if (g_mrun.n && (pr->sh[0] != g_mrun.vs || pr->sh[1] != g_mrun.fs || fn != g_mrun.fn || (__bridge void *)g_enc != (__bridge void *)g_mrun.en)) geo_mesh_flush_draw();
-    g_geo_mesh.on = 1; g_geo_mesh.miss = 0; g_geo_mesh.fn = fn; g_geo_mesh.prims = geo_mesh_prims(fn); g_geo_mesh.lean = pr->sh[2]->geo_lean_v[3];
+    g_geo_mesh.on = 1; g_geo_mesh.miss = 0; g_geo_mesh.amp = g_geo_mesh_last.amp; g_geo_mesh.in_v = g_geo_mesh_last.in_v; g_geo_mesh.fn = fn; g_geo_mesh.prims = geo_mesh_prims(fn); g_geo_mesh.lean = g_geo_mesh_last.lean;
     g_geo_mesh.a = (geo_mesh_args){ib, di ? 1u << di->itype : 0, dw ? (uint32_t)dw->first : 0, (uint32_t)(dw ? dw->count : di->count), di ? di->base_vertex : 0, bi, 0};
     g_geo_program = raster;
     p_draw synthetic = {.prim = 4, .count = 3, .instances = 1, .base_instance = (int32_t)bi};
@@ -883,7 +919,7 @@ static int geo_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     if (g_geo_mesh.miss) { g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
     // the kernel's storage writes, noted as its arguments were encoded (always: geo_mesh_encode), so a drain's list of later writes holds them (g_wr_geo, drw_valid)
     swrite_note(pr); udc_note_draw(pr, 0); g_wr_epoch++; g_wr_geo++; g_mdx_epoch++;
-    if (!g_geo_mesh_n++) MLOG("geometry mesh: first mesh draw, vertex %s kernel %s, %u triangles", pr->sh[0]->key, g_geo_mesh.lean->key, g_geo_mesh.a.count / 3);
+    if (!g_geo_mesh_n++) MLOG("geometry mesh: first mesh draw, vertex %s kernel %s, %u primitives", pr->sh[0]->key, g_geo_mesh.lean->key, g_geo_mesh.a.count / (g_geo_mesh.in_v ? g_geo_mesh.in_v : 3u));
     return 1;
 }
 typedef struct {

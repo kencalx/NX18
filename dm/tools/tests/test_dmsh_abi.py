@@ -21,19 +21,21 @@ import dmsh_abi as abi   # noqa: E402
 # where it is not the push constant block's size (DMSH_PUSH_SIZE): a viewport swizzle value in nvn_mtl.m, the start of compute code in a package record in dmsh_build.py,
 # a single texture bind record's flag bit in nvn_obj.h (BIND_TEX1_NOBASE).
 # 0x1000 where it is not the pool table's entry count (DMSH_GMEM_MAP_ENTRIES): the 4 KB page step of nvn_mtl.m's sparse residency map.
-# In nvn_mtl.m also: 'tex', 'samp' and 'img' as log names of why a stage's argument blocks changed (g_aw_name), and 0x100 / 0x110 as the compute run-ahead's stop reasons
+# In nvn_mtl.m also: 'tex', 'samp' and 'img' as log names of why a stage's argument blocks changed (g_aw_name), 'tex' as a residency-allocation kind label ("tex"/"heap"/"buf"), and 0x100 / 0x110 as the compute run-ahead's stop reasons
 # (scan reasons from 0x100, the g_csh_why_n table of 0x110), none of them the ABI's values. Since the pass-as-compute work (daf1b24be, 0228d821f, 038d4ecdf) nvn_mtl.m has two more
 # viewport swizzle checks (sw == 0x100 where a pass's viewport is taken for compute and in lcv_area), 4 in all beside the run-ahead's 4, and "geometry" once more as the log name of a
 # reason a pass is not run as compute (g_pcm_whyn), beside the encoder profile's op name, the facts json key and the stage name.
+# In dmsh_build.py, 'geometry' appears four times as the reflection JSON key (including the W43 amplifying-GS mesh composition).
+# In dmsh_rewrite.py, 'cbuf' appears twice as an internal base-expression classifier tag inside the W43 gmem_log_fc rewrite, not the ABI binding kind.
 # A count may only go down; when it does, lower it here.
 BASELINE = {
-    'dm/gfx/nvn/nvn_mtl.m': {"'?'": 3, "'geometry'": 4, "'tex'": 1, "'samp'": 1, "'img'": 1, '0x100': 8, '0x110': 4, '0x1000': 2},
+    'dm/gfx/nvn/nvn_mtl.m': {"'?'": 3, "'geometry'": 4, "'tex'": 2, "'samp'": 1, "'img'": 1, '0x100': 8, '0x110': 4, '0x1000': 2},
     'dm/gfx/nvn/nvn_refl.m': {"'c1'": 1},
     'dm/gfx/nvn/nvn_refl.h': {},
     'dm/gfx/nvn/nvn_obj.h': {'0x100': 1},
-    'dm/gfx/tools/dmsh_build.py': {"'c1'": 4, "'geometry'": 3, "'img'": 1, "'tex'": 1, '0x100': 2},
+    'dm/gfx/tools/dmsh_build.py': {"'c1'": 4, "'geometry'": 4, "'img'": 1, "'tex'": 1, '0x100': 2},
     'dm/gfx/tools/dmsh_fetch.py': {},
-    'dm/gfx/tools/dmsh_rewrite.py': {},
+    'dm/gfx/tools/dmsh_rewrite.py': {"'cbuf'": 2},
     'dm/gfx/tools/dmsh_reflect.py': {},
     'dm/gfx/tools/dmsh_entry.py': {},
     'dm/gfx/tools/cb_extent.py': {},

@@ -265,8 +265,10 @@ class HalfFmaAlias(Alu):
                     normal = self.kept(self.R2UR, (hi, lo), srcs=(19, 20, 21))
                     if modifier == 1 << (78 - 64):
                         self.assertNotIn('fma(half(', normal)
+                        self.assertNotIn('fma(as_type<half2>(', normal)
                     else:
-                        self.assertIn('fma(half(', normal)
+                        self.assertIn('fma(as_type<half2>(', normal)
+                        self.assertNotIn('fma(half(', normal)
                     normal_info = self.res
                     mma = self.kept(self.R2UR, (hi, lo | 4), srcs=(19, 20, 21))
                     self.assertEqual(mma, normal)
@@ -282,6 +284,7 @@ class HalfFmaAlias(Alu):
                 msl = self.kept(words, srcs=(19, 20, 21))
                 self.assertIn('fma(', msl)
                 self.assertNotIn('fma(half(', msl)
+                self.assertNotIn('fma(as_type<half2>(', msl)
 
 
 class GlobalMemory(Alu):
@@ -343,12 +346,18 @@ class HalfSwizzle(Alu):
         return msl, set(self.LANE.findall(msl))
 
     def test_constant_low_half_in_both_lanes(self):
-        msl, read = self.lanes(self.C_H0)
-        self.assertEqual(read, {'x'}, msl)   # A and the constant: their low halves only
+        msl = self.kept(self.C_H0, srcs=(19,))
+        self.assertIn('spvFMul(as_type<half2>(', msl)
+        self.assertEqual(msl.count('& 65535'), 2, msl)   # A and the constant: their low halves only
+        self.assertEqual(msl.count('<< 16'), 2, msl)
+        self.assertNotIn('>> uint(16)', msl)
 
     def test_constant_high_half_in_both_lanes(self):
-        msl, read = self.lanes(self.C_H1)
-        self.assertEqual(read, {'y'}, msl)
+        msl = self.kept(self.C_H1, srcs=(19,))
+        self.assertIn('spvFMul(as_type<half2>(', msl)
+        self.assertEqual(msl.count('& (-65536)'), 2, msl)   # A and the constant: their high halves only
+        self.assertEqual(msl.count('>> uint(16)'), 2, msl)
+        self.assertNotIn('& 65535', msl)
 
     def test_f32_operand_is_the_float(self):
         msl, read = self.lanes(self.F32, srcs=(19, 20))

@@ -258,37 +258,72 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             context.SubgroupBarrier();
 
-            Operand[] d = new Operand[2];
+            Operand[,] acc = new Operand[2, 2];
+            Operand[] rowBase = new Operand[2];
+            Operand[] colBase = new Operand[2];
 
             for (int q = 0; q < 2; q++)
             {
                 Operand row = q == 0 ? g : g8;
                 Operand cw = Argument(8 + q);
-                Operand[] acc = [context.UnpackHalf2x16Low(cw), context.UnpackHalf2x16High(cw)];
-                Operand rowBase = context.IAdd(bse, context.ShiftLeft(row, Const(3)));
+                acc[q, 0] = context.UnpackHalf2x16Low(cw);
+                acc[q, 1] = context.UnpackHalf2x16High(cw);
+                rowBase[q] = context.IAdd(bse, context.ShiftLeft(row, Const(3)));
+            }
+
+            for (int j = 0; j < 2; j++)
+            {
+                Operand col = context.IAdd(context.ShiftLeft(t, Const(1)), Const(j));
+                colBase[j] = context.IAdd(bse, context.IAdd(Const(128), context.ShiftLeft(col, Const(3))));
+            }
+
+            // Share A-row and B-column loads/unpacks across the 2x2 output tile while keeping Ampere's exact
+            // k=0..7 FP32 FMA accumulation order, rounding once to f16 after kw == 3 (8 products) and at kw == 7.
+            Operand[] aLo = new Operand[2];
+            Operand[] aHi = new Operand[2];
+            Operand[] bLo = new Operand[2];
+            Operand[] bHi = new Operand[2];
+
+            for (int kw = 0; kw < 8; kw++)
+            {
+                for (int q = 0; q < 2; q++)
+                {
+                    Operand aw = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase[q], Const(kw)));
+                    aLo[q] = context.UnpackHalf2x16Low(aw);
+                    aHi[q] = context.UnpackHalf2x16High(aw);
+                }
 
                 for (int j = 0; j < 2; j++)
                 {
-                    Operand col = context.IAdd(context.ShiftLeft(t, Const(1)), Const(j));
-                    Operand colBase = context.IAdd(bse, context.IAdd(Const(128), context.ShiftLeft(col, Const(3))));
-
-                    for (int kw = 0; kw < 8; kw++)
-                    {
-                        Operand aw = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, Const(kw)));
-                        Operand bw = context.Load(StorageKind.SharedMemory, id, context.IAdd(colBase, Const(kw)));
-                        acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16Low(aw), context.UnpackHalf2x16Low(bw), acc[j]);
-                        acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16High(aw), context.UnpackHalf2x16High(bw), acc[j]);
-
-                        // nxnative: Ampere's f16-accumulator HMMA rounds after each block of 8 products (kw 0..3, then 4..7); mask stops Optimizer.PropagatePack from folding the round away
-                        if (kw == 3)
-                        {
-                            acc[j] = context.UnpackHalf2x16Low(context.BitwiseAnd(context.PackHalf2x16(acc[j], ConstF(0f)), Const(0xffff)));
-                        }
-                    }
+                    Operand bw = context.Load(StorageKind.SharedMemory, id, context.IAdd(colBase[j], Const(kw)));
+                    bLo[j] = context.UnpackHalf2x16Low(bw);
+                    bHi[j] = context.UnpackHalf2x16High(bw);
                 }
 
-                d[q] = context.PackHalf2x16(acc[0], acc[1]);
+                for (int q = 0; q < 2; q++)
+                {
+                    for (int j = 0; j < 2; j++)
+                    {
+                        acc[q, j] = context.FPFusedMultiplyAdd(aLo[q], bLo[j], acc[q, j]);
+                        acc[q, j] = context.FPFusedMultiplyAdd(aHi[q], bHi[j], acc[q, j]);
+                    }
+
+                    // nxnative: Ampere's f16-accumulator HMMA rounds after each block of 8 products (kw 0..3, then 4..7);
+                    // pack both columns together and mask each half so Optimizer.PropagatePack cannot fold the round away.
+                    if (kw == 3)
+                    {
+                        Operand mid = context.PackHalf2x16(acc[q, 0], acc[q, 1]);
+                        acc[q, 0] = context.UnpackHalf2x16Low(context.BitwiseAnd(mid, Const(0xffff)));
+                        acc[q, 1] = context.UnpackHalf2x16High(context.BitwiseAnd(mid, Const(unchecked((int)0xffff0000))));
+                    }
+                }
             }
+
+            Operand[] d =
+            [
+                context.PackHalf2x16(acc[0, 0], acc[0, 1]),
+                context.PackHalf2x16(acc[1, 0], acc[1, 1]),
+            ];
 
             // The next HMMA of this subgroup overwrites the block: every lane has read it by then
             context.SubgroupBarrier();

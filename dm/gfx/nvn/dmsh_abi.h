@@ -130,6 +130,10 @@
 #define DMSH_GMEM_MAP_ENTRIES 8192       // entries of the table (GlobalToStorage.GmemMapLog2 = 13), sorted by start: entry 0 is empty (start 0, end 0) and unused entries start at ~0
 #define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then a 32-bit lookup hint and the byte span if the range fits in one 4 GiB window (0 otherwise: a load takes the full lookup; upstream 736a2ecbb)
 #define DMSH_GMEM_HINT_SHIFT 21          // the hint in entry (chunk & (entries - 1)) names the entry that holds all of this 2 MiB guest chunk: chunk in the high bits, entry index in the low 13, 0 = none. Tagged, so a colliding chunk searches
+#define DMSH_GMEM_L1_SHIFT 27            // bit shift of a 128 MiB L1 super-chunk in the raw global memory radix directory (4096 entries covering 512 GiB after the sorted table)
+#define DMSH_GMEM_L1_BITS 12             // log2 of the L1 super-chunk directory's 4096 uint32 entries
+#define DMSH_GMEM_L2_SHIFT 16            // bit shift of a 64 KiB L2 page inside a 128 MiB super-chunk (2048 uint16 entries per L2 subtable)
+#define DMSH_GMEM_L2_TABLES 64           // 2048-entry uint16 L2 subtables appended after the L1 directory (64 * 4096 B = 256 KiB)
 // Where such a store or atomic lands is known only when the GPU runs it, so each one also sets the bit of its table entry in a write log, reserved under the same slot at offset 1
 // (Ryujinx GlobalToStorage.GmemLogCbOffset): a bitmap of the entries of the table bound beside it, bit i in 32-bit word i / 32. The host learns the pools from it
 #define DMSH_KIND_GMEM_LOG "gmem_log"    // that write log: the host gives each draw or dispatch its own, cleared (nvn_mtl.m gml_take)
@@ -171,6 +175,7 @@
 // and its atomic OR), for a pipeline of a frame whose reads the host does not need (nvn_mtl.m pm_frame, FN_OFF_POOL_MARK, pso_key.pool_mark_off). A fragment shader that stores
 // nothing then keeps hidden surface removal, and one that discards its early depth test. Undefined (every pipeline built before the switch, and the frames that keep marks) marks as before
 #define DMSH_POOL_MARK_FC 218
+#define DMSH_GMEM_LOG_FC 219             // bool function constant: true compiles out gmem_log atomic write marks on steady-state non-sampled frames (dmsh_rewrite.py, nvn_mtl.m)
 // The logic operation's state (dm/gfx/tools/dmsh_logic.py, the _l entry points of the <key>_bx libraries): uint operation (NVN_LOGIC_OP_*), 12 bytes of padding, a uint4 channel mask per colour target, at this fragment buffer index (nvn_mtl.m lo_bind)
 #define DMSH_LOGIC_BUFFER 29
 // Its function constants: bool, colour target n is attached (the variant reads it only then), at this index + n (nvn_mtl.m lo_fn specializes the entry point per pass's targets)

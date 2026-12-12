@@ -1203,9 +1203,228 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
+        // Packed U32 half2 helpers shared by Ampere (HADD2/HMUL2/HFMA2) and Maxwell (Hadd2/Hmul2/Hfma2).
+        // GPRs stay AggregateType.U32 so all SSA/PHI/PRMT invariants are preserved while SPIR-V emits native v2float16 ALU.
+        private static Operand Half2SwizzleAndMod(EmitterContext context, Operand word, int swizzle, bool abs, bool neg)
+        {
+            if (word.Type == OperandType.Constant)
+            {
+                uint u = (uint)word.Value;
+
+                if (swizzle == 2)
+                {
+                    u = (u & 0xffffu) | ((u & 0xffffu) << 16);
+                }
+                else if (swizzle == 3)
+                {
+                    u = (u & 0xffff0000u) | (u >> 16);
+                }
+
+                if (abs && neg)
+                {
+                    u |= 0x80008000u;
+                }
+                else if (abs)
+                {
+                    u &= 0x7fff7fffu;
+                }
+                else if (neg)
+                {
+                    u ^= 0x80008000u;
+                }
+
+                return Const(unchecked((int)u));
+            }
+
+            if (swizzle == 2)
+            {
+                word = context.BitwiseOr(context.BitwiseAnd(word, Const(0xffff)), context.ShiftLeft(word, Const(16)));
+            }
+            else if (swizzle == 3)
+            {
+                word = context.BitwiseOr(context.BitwiseAnd(word, Const(unchecked((int)0xffff0000))), context.ShiftRightU32(word, Const(16)));
+            }
+
+            if (abs && neg)
+            {
+                word = context.BitwiseOr(word, Const(unchecked((int)0x80008000)));
+            }
+            else if (abs)
+            {
+                word = context.BitwiseAnd(word, Const(0x7fff7fff));
+            }
+            else if (neg)
+            {
+                word = context.BitwiseExclusiveOr(word, Const(unchecked((int)0x80008000)));
+            }
+
+            return word;
+        }
+
+        private static Operand Half2Flush(EmitterContext context, Operand word)
+        {
+            if (word.Type == OperandType.Constant)
+            {
+                uint u = (uint)word.Value;
+
+                if ((u & 0x7c00u) == 0)
+                {
+                    u &= 0xfffffc00u;
+                }
+
+                if ((u & 0x7c000000u) == 0)
+                {
+                    u &= 0xfc00ffffu;
+                }
+
+                return Const(unchecked((int)u));
+            }
+
+            // A lane whose exponent field is zero keeps only its sign bit.
+            Operand loSub = context.ICompareEqual(context.BitwiseAnd(word, Const(0x7c00)), Const(0));
+            Operand hiSub = context.ICompareEqual(context.BitwiseAnd(word, Const(0x7c000000)), Const(0));
+            Operand keep = context.BitwiseAnd(
+                context.ConditionalSelect(loSub, Const(unchecked((int)0xfffffc00)), Const(-1)),
+                context.ConditionalSelect(hiSub, Const(unchecked((int)0xfc00ffff)), Const(-1)));
+            return context.BitwiseAnd(word, keep);
+        }
+
+        private static Operand Half2Relu(EmitterContext context, Operand word)
+        {
+            // Clamp negative non-NaN lanes ([0x8000..0xfc00], including -0.0h and -Inf) to +0.0h; preserve NaN and >= +0.0h.
+            if (word.Type == OperandType.Constant)
+            {
+                uint u = (uint)word.Value;
+                uint loConst = u & 0xffffu;
+                uint hiConst = u >> 16;
+
+                if (loConst >= 0x8000u && loConst <= 0xfc00u)
+                {
+                    u &= 0xffff0000u;
+                }
+
+                if (hiConst >= 0x8000u && hiConst <= 0xfc00u)
+                {
+                    u &= 0x0000ffffu;
+                }
+
+                return Const(unchecked((int)u));
+            }
+
+            Operand lo = context.BitwiseAnd(word, Const(0xffff));
+            Operand loClamp = context.ICompareLessOrEqualUnsigned(context.ISubtract(lo, Const(0x8000)), Const(0x7c00));
+            Operand hiClamp = context.ICompareLessOrEqualUnsigned(context.BitwiseExclusiveOr(word, Const(unchecked((int)0x80000000))), Const(0x7c00ffff));
+            Operand keep = context.BitwiseAnd(
+                context.ConditionalSelect(loClamp, Const(unchecked((int)0xffff0000)), Const(-1)),
+                context.ConditionalSelect(hiClamp, Const(0x0000ffff), Const(-1)));
+            return context.BitwiseAnd(word, keep);
+        }
+
+        private static Operand Half2Saturate(EmitterContext context, Operand word)
+        {
+            // Clamp each lane to [+0.0h, +1.0h]: NaN, -0.0h, and negatives (> 0x7c00 unsigned) -> +0.0h; (1.0h..+Inf] -> 1.0h (0x3c00).
+            if (word.Type == OperandType.Constant)
+            {
+                static uint SatLaneConst(uint h) => h > 0x7c00u ? 0u : (h > 0x3c00u ? 0x3c00u : h);
+                uint u = (uint)word.Value;
+                uint satVal = SatLaneConst(u & 0xffffu) | (SatLaneConst(u >> 16) << 16);
+                return Const(unchecked((int)satVal));
+            }
+
+            Operand SatLane(Operand h)
+            {
+                Operand clamped = context.IMinimumU32(h, Const(0x3c00));
+                return context.ConditionalSelect(context.ICompareGreaterUnsigned(h, Const(0x7c00)), Const(0), clamped);
+            }
+
+            Operand lo = SatLane(context.BitwiseAnd(word, Const(0xffff)));
+            Operand hi = SatLane(context.ShiftRightU32(word, Const(16)));
+            return context.BitwiseOr(lo, context.ShiftLeft(hi, Const(16)));
+        }
+
+        private static Operand Half2RotateNegLow(EmitterContext context, Operand word)
+        {
+            // HFMA2 .H0_NH1 (bit 86): low lane = -old_hi, high lane = old_lo.
+            if (word.Type == OperandType.Constant)
+            {
+                uint u = (uint)word.Value;
+                uint rot = ((u << 16) | (u >> 16)) ^ 0x00008000u;
+                return Const(unchecked((int)rot));
+            }
+
+            Operand swapped = context.BitwiseOr(context.ShiftLeft(word, Const(16)), context.ShiftRightU32(word, Const(16)));
+            return context.BitwiseExclusiveOr(swapped, Const(0x00008000));
+        }
+
+        private static void AHalf2Result(EmitterContext context, AmpereOp x, Operand res)
+        {
+            bool sat = x.Bit(77);
+            bool relu = x.Bit(79) && (x.Opcode & 0x1ff) is 0x031 or 0x032 or 0x035;
+
+            if (sat)
+            {
+                res = Half2Saturate(context, res);
+            }
+            else if (relu)
+            {
+                res = Half2Relu(context, res);
+            }
+
+            if (x.Bit(80))
+            {
+                res = Half2Flush(context, res);
+            }
+
+            ASet(context, x, res);
+        }
+
+        private static bool TryEmitAmpereHalf2Binary(EmitterContext context, AmpereOp x, Instruction inst)
+        {
+            if (x.Bit(78))
+            {
+                return false;
+            }
+
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
+            a = a.WithMods(x.Bit(72), x.Bit(73));
+            ASrc slot32 = x.Form is 1 or 4 or 5 or 6 ? b : c;
+            slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+
+            int swzA = x.Bits(74, 76);
+            int swzB = slot32.Kind == AKind.Imm ? 0 : x.Bits(60, 62);
+
+            if (swzA == 1 || swzB == 1)
+            {
+                return false;
+            }
+
+            Operand pa = Half2SwizzleAndMod(context, AGet(context, a), swzA, a.Abs, a.Neg);
+            Operand pb = Half2SwizzleAndMod(context, AGet(context, slot32), swzB, slot32.Abs, slot32.Neg);
+
+            if (x.Bit(80))
+            {
+                pa = Half2Flush(context, pa);
+                pb = Half2Flush(context, pb);
+            }
+
+            AHalf2Result(context, x, context.Add(inst, Local(), pa, pb));
+            return true;
+        }
+
         public static void AHadd2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+
+            if (x.Bit(85))
+            {
+                throw AFail(context, "BF16 half pair");
+            }
+
+            if (TryEmitAmpereHalf2Binary(context, x, Instruction.Half2Add))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPAdd(a[0], b[0]), context.FPAdd(a[1], b[1]));
@@ -1214,6 +1433,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHmul2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+
+            if (x.Bit(85))
+            {
+                throw AFail(context, "BF16 half pair");
+            }
+
+            if (TryEmitAmpereHalf2Binary(context, x, Instruction.Half2Multiply))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPMultiply(a[0], b[0]), context.FPMultiply(a[1], b[1]));
@@ -1222,6 +1452,51 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHfma2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+
+            if (x.Bit(85))
+            {
+                throw AFail(context, "BF16 half pair");
+            }
+
+            if (!x.Bit(78))
+            {
+                (ASrc aSrc, ASrc bSrc, ASrc cSrc) = AAluSrcs(context, x, abs: false, neg: false);
+                aSrc = aSrc.WithMods(x.Bit(72), x.Bit(73));
+                bool bIn32 = x.Form is 1 or 4 or 5 or 6;
+                ASrc slot32 = bIn32 ? bSrc : cSrc;
+                ASrc slot64 = bIn32 ? cSrc : bSrc;
+                slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+                slot64 = slot64.WithMods(x.Bit(84), x.Bit(83));
+
+                int swzA = x.Bits(74, 76);
+                int swz32 = slot32.Kind == AKind.Imm ? 0 : x.Bits(60, 62);
+                int swz64 = x.Bits(81, 83);
+
+                if (swzA != 1 && swz32 != 1 && swz64 != 1)
+                {
+                    Operand pa = Half2SwizzleAndMod(context, AGet(context, aSrc), swzA, aSrc.Abs, aSrc.Neg);
+                    Operand p32 = Half2SwizzleAndMod(context, AGet(context, slot32), swz32, slot32.Abs, slot32.Neg);
+                    Operand p64 = Half2SwizzleAndMod(context, AGet(context, slot64), swz64, slot64.Abs, slot64.Neg);
+                    Operand pb = bIn32 ? p32 : p64;
+                    Operand pc = bIn32 ? p64 : p32;
+
+                    if (x.Bit(80))
+                    {
+                        pa = Half2Flush(context, pa);
+                        pb = Half2Flush(context, pb);
+                        pc = Half2Flush(context, pc);
+                    }
+
+                    if (x.Bit(86))
+                    {
+                        pb = Half2RotateNegLow(context, pb);
+                    }
+
+                    AHalf2Result(context, x, context.Add(Instruction.Half2Fma, Local(), pa, pb, pc));
+                    return;
+                }
+            }
+
             (Operand[] a, Operand[] b, Operand[] c, bool allHalf) = AHalfSrcs(context, x);
 
             if (x.Bit(80))

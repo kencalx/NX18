@@ -95,6 +95,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.Floor,                    GenerateFloor);
             Add(Instruction.FusedMultiplyAdd,         GenerateFusedMultiplyAdd);
             Add(Instruction.HalfFusedMultiplyAdd,     GenerateHalfFusedMultiplyAdd);
+            Add(Instruction.Half2Add,                 GenerateHalf2Add);
+            Add(Instruction.Half2Multiply,            GenerateHalf2Multiply);
+            Add(Instruction.Half2Fma,                 GenerateHalf2Fma);
             Add(Instruction.GroupMemoryBarrier,       GenerateGroupMemoryBarrier);
             Add(Instruction.ImageAtomic,              GenerateImageAtomic);
             Add(Instruction.ImageLoad,                GenerateImageLoad);
@@ -608,6 +611,84 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             // Widen the already rounded result exactly for the existing half-pair modifiers and packing.
             return new OperationResult(AggregateType.FP32, context.FConvert(context.TypeFP32(), result));
+        }
+
+        private static bool IsSafeHalfConstantBits(ushort bits)
+        {
+            // Keep +0.0h and finite normal halfs as OpConstant; keep -0.0h, subnormals, Inf, and NaN
+            // as OpBitcast from U32 so sign bits, subnormals, and NaN payloads are never perturbed.
+            int exp = bits & 0x7c00;
+            return bits == 0 || (exp != 0 && exp != 0x7c00);
+        }
+
+        private static SpvInstruction GetHalf2Operand(CodeGenContext context, SpvInstruction halfType, SpvInstruction half2Type, IAstNode node)
+        {
+            if (node is AstOperand { Type: OperandType.Constant } constant)
+            {
+                ushort lo = (ushort)constant.Value;
+                ushort hi = (ushort)(constant.Value >> 16);
+
+                if (IsSafeHalfConstantBits(lo) && IsSafeHalfConstantBits(hi))
+                {
+                    SpvInstruction cLo = context.Constant(halfType, (SpvLiteralInteger)(uint)lo);
+                    SpvInstruction cHi = context.Constant(halfType, (SpvLiteralInteger)(uint)hi);
+                    return context.ConstantComposite(half2Type, cLo, cHi);
+                }
+            }
+
+            return context.Bitcast(half2Type, context.GetU32(node));
+        }
+
+        private static OperationResult GenerateHalf2Add(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction half2 = context.TypeVector(half, 2);
+            SpvInstruction a = GetHalf2Operand(context, half, half2, operation.GetSource(0));
+            SpvInstruction b = GetHalf2Operand(context, half, half2, operation.GetSource(1));
+            SpvInstruction result = context.FAdd(half2, a, b);
+
+            if (!context.HostCapabilities.ReducedPrecision || operation.ForcePrecise)
+            {
+                context.Decorate(result, Decoration.NoContraction);
+            }
+
+            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), result));
+        }
+
+        private static OperationResult GenerateHalf2Multiply(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction half2 = context.TypeVector(half, 2);
+            SpvInstruction a = GetHalf2Operand(context, half, half2, operation.GetSource(0));
+            SpvInstruction b = GetHalf2Operand(context, half, half2, operation.GetSource(1));
+            SpvInstruction result = context.FMul(half2, a, b);
+
+            if (!context.HostCapabilities.ReducedPrecision || operation.ForcePrecise)
+            {
+                context.Decorate(result, Decoration.NoContraction);
+            }
+
+            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), result));
+        }
+
+        private static OperationResult GenerateHalf2Fma(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction half2 = context.TypeVector(half, 2);
+            SpvInstruction a = GetHalf2Operand(context, half, half2, operation.GetSource(0));
+            SpvInstruction b = GetHalf2Operand(context, half, half2, operation.GetSource(1));
+            SpvInstruction c = GetHalf2Operand(context, half, half2, operation.GetSource(2));
+            SpvInstruction result = context.GlslFma(half2, a, b, c);
+
+            if (!context.HostCapabilities.ReducedPrecision || operation.ForcePrecise)
+            {
+                context.Decorate(result, Decoration.NoContraction);
+            }
+
+            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), result));
         }
 
         private static OperationResult GenerateGroupMemoryBarrier(CodeGenContext context, AstOperation operation)

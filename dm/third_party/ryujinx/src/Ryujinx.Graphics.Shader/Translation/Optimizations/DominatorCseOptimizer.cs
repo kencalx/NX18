@@ -255,8 +255,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         continue;
                     }
 
-                    // 2. IEEE-754 RNE PackHalf2x16 constant folding (non-NaN FP32 inputs only).
-                    if (TryFoldPackHalf2x16Const(op))
+                    // 2. IEEE-754 RNE PackHalf2x16 & Half2 ALU constant folding (non-NaN inputs only).
+                    if (TryFoldPackHalf2x16Const(op) || TryFoldHalf2Const(op))
                     {
                         modified = true;
                         node = next;
@@ -393,6 +393,116 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             ushort h1 = BitConverter.HalfToUInt16Bits((Half)BitConverter.Int32BitsToSingle(b1));
             int packed = unchecked((int)((uint)h0 | ((uint)h1 << 16)));
             op.TurnIntoCopy(Const(packed));
+            return true;
+        }
+
+        private static bool IsNonNanF16Bits(ushort bits)
+        {
+            return (bits & 0x7fff) <= 0x7c00;
+        }
+
+        private static bool TryEvalHalfLane(Instruction inst, ushort aBits, ushort bBits, ushort cBits, out ushort resBits)
+        {
+            resBits = 0;
+
+            if (!IsNonNanF16Bits(aBits) || !IsNonNanF16Bits(bBits) || (inst == Instruction.Half2Fma && !IsNonNanF16Bits(cBits)))
+            {
+                return false;
+            }
+
+            Half ha = BitConverter.UInt16BitsToHalf(aBits);
+            Half hb = BitConverter.UInt16BitsToHalf(bBits);
+
+            if (inst == Instruction.Half2Add)
+            {
+                float r = (float)ha + (float)hb;
+                if (float.IsNaN(r))
+                {
+                    return false;
+                }
+
+                resBits = BitConverter.HalfToUInt16Bits((Half)r);
+                return true;
+            }
+
+            if (inst == Instruction.Half2Multiply)
+            {
+                float r = (float)ha * (float)hb;
+                if (float.IsNaN(r))
+                {
+                    return false;
+                }
+
+                resBits = BitConverter.HalfToUInt16Bits((Half)r);
+                return true;
+            }
+
+            double da = (double)ha;
+            double db = (double)hb;
+            double dc = (double)BitConverter.UInt16BitsToHalf(cBits);
+            double d = Math.FusedMultiplyAdd(da, db, dc);
+
+            if (double.IsNaN(d))
+            {
+                return false;
+            }
+
+            // Skip potential double-rounding midpoints when all three operands are non-zero.
+            if (da != 0.0 && db != 0.0 && dc != 0.0)
+            {
+                ulong dBits = BitConverter.DoubleToUInt64Bits(d);
+                if (Math.Abs(d) < 6.103515625e-5 || (dBits & 0x000003ffffffffffUL) == 0x0000020000000000UL)
+                {
+                    return false;
+                }
+            }
+
+            resBits = BitConverter.HalfToUInt16Bits((Half)d);
+            return true;
+        }
+
+        // Exact IEEE-754 RNE constant folding for Half2Add / Half2Multiply / Half2Fma (e.g. HADD2 -RZ, imm or HFMA2 -RZ, RZ, imm).
+        private static bool TryFoldHalf2Const(Operation op)
+        {
+            if (op.ForcePrecise)
+            {
+                return false;
+            }
+
+            Instruction inst = op.Inst;
+            if (inst is not (Instruction.Half2Add or Instruction.Half2Multiply or Instruction.Half2Fma))
+            {
+                return false;
+            }
+
+            int expectedSrcs = inst == Instruction.Half2Fma ? 3 : 2;
+            if (op.SourcesCount != expectedSrcs)
+            {
+                return false;
+            }
+
+            Operand s0 = UnwrapCopy(op.GetSource(0));
+            Operand s1 = UnwrapCopy(op.GetSource(1));
+            Operand s2 = expectedSrcs == 3 ? UnwrapCopy(op.GetSource(2)) : null;
+
+            if (s0 is not { Type: OperandType.Constant } ||
+                s1 is not { Type: OperandType.Constant } ||
+                (expectedSrcs == 3 && s2 is not { Type: OperandType.Constant }))
+            {
+                return false;
+            }
+
+            uint u0 = (uint)s0.Value;
+            uint u1 = (uint)s1.Value;
+            uint u2 = expectedSrcs == 3 ? (uint)s2.Value : 0u;
+
+            if (!TryEvalHalfLane(inst, (ushort)u0, (ushort)u1, (ushort)u2, out ushort rLo) ||
+                !TryEvalHalfLane(inst, (ushort)(u0 >> 16), (ushort)(u1 >> 16), (ushort)(u2 >> 16), out ushort rHi))
+            {
+                return false;
+            }
+
+            op.TurnIntoCopy(Const(unchecked((int)((uint)rLo | ((uint)rHi << 16)))));
             return true;
         }
 
@@ -705,6 +815,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     Instruction.CompareLessU32 or
                     Instruction.CompareNotEqual or
                     Instruction.Divide or
+                    Instruction.Half2Add or
+                    Instruction.Half2Multiply or
                     Instruction.LogicalAnd or
                     Instruction.LogicalExclusiveOr or
                     Instruction.LogicalOr or
@@ -727,7 +839,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     Instruction.Clamp or
                     Instruction.ClampU32 or
                     Instruction.ConditionalSelect or
-                    Instruction.HalfFusedMultiplyAdd => sourcesCount == 3,
+                    Instruction.HalfFusedMultiplyAdd or
+                    Instruction.Half2Fma => sourcesCount == 3,
 
                     Instruction.BitfieldInsert => sourcesCount == 4,
 

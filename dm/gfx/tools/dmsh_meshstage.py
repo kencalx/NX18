@@ -554,6 +554,108 @@ def _try_private_vertex_soa(pre, body_rest, mem, words, out_w, inp_w, pay_w, v_b
     return new_pre, ''.join(nb), new_words, new_p_out_w, new_prim_b, vsoa_len
 
 
+def _vsoa_region_unread(pre, body_rest, mem, words, out_w, inp_w, prim_w, shared, v_comps, is_task):
+    """Conservative write-only vertex SoA zeroing diet check (fail-closed).
+    Returns True ONLY when:
+      1. shared == 0 and [out_w .. prim_w) is a pure vertex SoA (no per-primitive outputs).
+      2. No raw address-of `&mem` and every helper taking `mem` is a verified write-only byte-store helper.
+      3. No read of `mem[idx]` in `body_rest` can alias [out_w .. prim_w).
+      4. Every vertex attribute component 0..v_comps-1 read by v_emit is written via a lane/vertex SoA store.
+    When True, startup zeroing can safely skip [out_w .. prim_w) and zero only [0 .. out_w) and [prim_w .. words)."""
+    if shared != 0 or v_comps <= 0 or prim_w <= out_w or prim_w > words:
+        return False
+    if re.search(r'&\s*%s\b' % re.escape(mem), body_rest):
+        return False
+    # Verify every helper taking stage_mem only performs the known write-only byte-store cast
+    helper_pat = re.compile(r'threadgroup\s+spvUnsafeArray<uint,\s*%d>&\s*(\w+)' % words)
+    helper_names = set()
+    for hm in helper_pat.finditer(pre):
+        harg = hm.group(1)
+        p_open = pre.rfind('(', 0, hm.start())
+        if p_open < 0: return False
+        fn_m = re.search(r'\b(\w+)\s*$', pre[max(0, p_open - 80):p_open])
+        if not fn_m: return False
+        helper_names.add(fn_m.group(1))
+        bo = pre.find('{', hm.end())
+        if bo < 0: return False
+        d, j = 1, bo + 1
+        while j < len(pre) and d:
+            d += (pre[j] == '{') - (pre[j] == '}'); j += 1
+        if d: return False
+        hbody = pre[bo:j]
+        # Every use of harg must be an LHS byte store `((threadgroup uchar*)&harg[0])[expr] =`
+        bstore = re.compile(r'\(\(threadgroup\s+uchar\*\)\s*&%s\[0\]\)\[[^\]]+\]\s*=(?!=)' % re.escape(harg))
+        n_bs = len(bstore.findall(hbody))
+        if n_bs == 0 or len(re.findall(r'\b%s\b' % re.escape(harg), hbody)) != n_bs:
+            return False
+    # Collect single-assignment defs for task-payload index verification
+    defs = {}
+    if is_task:
+        for dm in re.finditer(r'^\s*(?:const\s+)?(?:u?int|float)\s+(_\d+)\s*=\s*([^;\n]+);', body_rest, re.M):
+            defs.setdefault(dm.group(1), dm.group(2).strip())
+
+    def is_safe_task_payload_read(idx_s):
+        if not is_task: return False
+        m_pr = re.fullmatch(r'int\(uint\((.+?)\s*\+\s*(\d+)\)\s*>>\s*uint\(2\)\)', idx_s)
+        if not m_pr: return False
+        term, c_b = m_pr.group(1).strip(), int(m_pr.group(2))
+        if not (inp_w * 4 <= c_b < out_w * 4): return False
+        # Form 1: `(as_type<int>(_v) << 2)` or `(as_type<int>(_v) * 4)` or `(_v << 2)`
+        if re.fullmatch(r'\((?:as_type<int>\()?_\d+\)?\s*(?:<<\s*2|\*\s*4)\)', term):
+            return True
+        # Form 2: single-assignment `_v` defined as `int(...) << 2` or `... * 4`
+        if re.fullmatch(r'_\d+', term) and term in defs:
+            rhs = defs[term]
+            if re.search(r'(?:<<\s*2|\*\s*4)$', rhs):
+                return True
+        return False
+
+    written_comps = set()
+    bp = 0
+    for m in re.finditer(r'\b%s\b' % re.escape(mem), body_rest):
+        if m.start() < bp: continue
+        after = body_rest[m.end():]
+        if after.startswith('['):
+            k, bd = m.end() + 1, 1
+            while k < len(body_rest) and bd:
+                bd += (body_rest[k] == '[') - (body_rest[k] == ']'); k += 1
+            if bd: return False
+            idx_e = body_rest[m.end() + 1:k - 1].strip()
+            tail = body_rest[k:].lstrip(' \t')
+            if re.match(r'[+\-*/&|^]=|\+\+|--', tail): return False
+            if tail.startswith('=') and not tail.startswith('=='):
+                # Store into stage_mem: record vertex SoA component coverage
+                m_st = re.fullmatch(r'int\(uint\(.+?\s*\+\s*(\d+)\)\s*>>\s*uint\(2\)\)', idx_e)
+                if m_st:
+                    c_bytes = int(m_st.group(1))
+                    if c_bytes >= out_w * 4 and (c_bytes - out_w * 4) % (BLOCK * 4) == 0:
+                        comp = ((c_bytes - out_w * 4) // (BLOCK * 4)) % v_comps
+                        written_comps.add(comp)
+                else:
+                    m_dir = (re.fullmatch(r'(\d+)u?\s*\+\s*(gl_LocalInvocationID\.x|gl_SubgroupInvocationID)', idx_e) or
+                             re.fullmatch(r'(gl_LocalInvocationID\.x|gl_SubgroupInvocationID)\s*\+\s*(\d+)u?', idx_e))
+                    if m_dir:
+                        g1, g2 = m_dir.group(1), m_dir.group(2)
+                        cw = int(g1.rstrip('u')) if g1[0].isdigit() else int(g2.rstrip('u'))
+                        if out_w <= cw < prim_w and (cw - out_w) % BLOCK == 0:
+                            written_comps.add(((cw - out_w) // BLOCK) % v_comps)
+            else:
+                # Read from stage_mem: MUST provably lie outside [out_w .. prim_w)
+                if idx_e.isdigit() or (idx_e.endswith('u') and idx_e[:-1].isdigit()):
+                    iv = int(idx_e.rstrip('u'))
+                    if out_w <= iv < prim_w: return False
+                elif not is_safe_task_payload_read(idx_e):
+                    return False
+            bp = k
+        else:
+            if not re.match(r'\s*\)', after): return False
+            line_start = body_rest.rfind('\n', 0, m.start()) + 1
+            call_m = re.search(r'\b(\w+)\s*\([^()]*,\s*%s\s*\)' % re.escape(mem), body_rest[line_start:m.end() + 4])
+            if not call_m or call_m.group(1) not in helper_names: return False
+            bp = m.end()
+    return len(written_comps) == v_comps
+
+
 def to_stage(msl, i, reads=None):
     """The translated kernel as the object function main0 (kind 'ts'), or the mesh functions main0 and main0_z (kind 'ms': the two depth conventions, as dmsh_entry.py vs_depth gives a
     vertex shader, near = -w and near = 0). reads: {user(locnN) location: component mask} of what a mesh shader's paired pixel shaders read (pixel_reads), None when not known.
@@ -624,6 +726,13 @@ def to_stage(msl, i, reads=None):
     if spill:
         i['spill'] = 1   # the build writes the reflection's mesh_spill from it: the host binds the scratch buffer at abi.MESH_SCRATCH_SLOT
         src = _device(src)
+    # Conservative write-only vertex SoA zeroing diet: when shared == 0, per_primitive == 0, private_vsoa did not already remove [out_w..prim_w),
+    # and body never reads [out_w..prim_w) while writing all vertex components, skip zeroing the vertex SoA region [out_w..prim_w).
+    vsoa_unread = False
+    if kind == 'ms' and private_vsoa is None and i.get('shared', 0) == 0 and per_primitive(i) == 0:
+        v_blks_chk = blocks_of(i['max_v'])
+        if out + v_blks_chk * len(i['vertex']) * BLOCK == (prim >> 2):
+            vsoa_unread = _vsoa_region_unread(msl[:m.start()], msl[m.end():], mem, int(m[3]), out, inp, prim >> 2, i.get('shared', 0), len(i['vertex']), i['task'])
     # The thread's and the threadgroup's numbers: the kernel's parameters where it has them (an attribute may appear once in a function), else parameters of the wrapper's own
     own = {t[3]: t[2] + ('.x' if t[1] == 'uint3' else '') for t in map(_THREAD.match, params) if t}
     lid, tg = own.get('thread_position_in_threadgroup', 'dm_lid'), own.get('threadgroup_position_in_grid', 'dm_tg')
@@ -631,16 +740,37 @@ def to_stage(msl, i, reads=None):
     call_args = names + [mem] + (["dm_payload", tg] if direct_pay is not None else []) + (["dm_vsoa", lid] if private_vsoa is not None else [])
     call = f'dm_stage_body({", ".join(call_args)});'
     bar = 'mem_flags::mem_device | mem_flags::mem_threadgroup' if spill else 'mem_flags::mem_threadgroup'   # the device slice is ordered by the same barriers
+
+    def _zero_range_dev(lo, hi):
+        if lo >= hi: return ''
+        code = ''
+        if lo % 4 == 0:
+            v0, v1 = lo // 4, hi // 4
+            if v1 > v0:
+                iv = f'{v0}u + {lid}' if v0 else lid
+                code += f'    for (uint i = {iv}; i < {v1}u; i += {thr}u) ((device uint4*)&{mem}[0])[i] = uint4(0u);\n'
+            if hi % 4:
+                code += f'    for (uint i = {v1 * 4}u + {lid}; i < {hi}u; i += {thr}u) {mem}[i] = 0u;\n'
+        else:
+            code += f'    for (uint i = {lo}u + {lid}; i < {hi}u; i += {thr}u) {mem}[i] = 0u;\n'
+        return code
+
+    def _zero_range_tg(lo, hi):
+        if lo >= hi: return ''
+        iv = f'{lo}u + {lid}' if lo else lid
+        return f'    for (uint i = {iv}; i < {hi}u; i += {thr}u) {mem}[i] = 0u;\n'
+
+    z_prim_w = prim_b >> 2
     if spill:
         # The slice (dmsh_abi.h DMSH_MESH_SCRATCH_*): lane 0 takes a ticket and claims the slice at ticket & mask when its flag is free or names a submission that is over, compare-and-swap to
         # this group's tag (a 32-thread group is one SIMD-group on Apple GPUs: lane 0's atomics, broadcast); a slice another group owns costs a new ticket. The entry clears the flag after its
         # last read, so a slice is handed out again only once its group finished (GitHub pull request #2308). A group that claims none in MESH_SCRATCH_TRIES tickets counts itself in the
         # overflow word and draws nothing: it never uses a slice it does not own. The device-scope fences order the previous owner's accesses before this group's and this group's before the
-        # next owner's. The slice starts zero as the threadgroup array did: uint4 stores, then the words the vectors do not cover
-        w4 = words // 4
+        # next owner's (MSL <metal_atomic> only defines memory_order_relaxed and memory_order_seq_cst). The slice starts zero as the threadgroup array did: uint4 stores, then the words the vectors do not cover
         h = '(device atomic_uint*)dm_scr'
         flag = f'{h} + {abi.MESH_SCRATCH_FLAGS // 4}u + dm_t'
         fence = '    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n'
+        zero_code = (_zero_range_dev(0, out_w) + _zero_range_dev(z_prim_w, words)) if vsoa_unread else _zero_range_dev(0, words)
         start = ('    uint dm_t = ~0u;\n'
                  f'    if ({lid} == 0u)\n    {{\n'
                  f'        uint dm_m = atomic_load_explicit({h} + {abi.MESH_SCRATCH_MASK}, memory_order_relaxed), dm_tag = atomic_load_explicit({h} + {abi.MESH_SCRATCH_TAG}, memory_order_relaxed);\n'
@@ -654,15 +784,15 @@ def to_stage(msl, i, reads=None):
                  f'        if (dm_t == ~0u) atomic_fetch_add_explicit({h} + {abi.MESH_SCRATCH_OVER}, 1u, memory_order_relaxed);\n    }}\n'
                  '    dm_t = simd_broadcast_first(dm_t);\n'
                  f'    if (dm_t == ~0u)\n    {{\n        if ({lid} == 0u) dm_out.set_primitive_count(0u);\n        return;\n    }}\n' + fence +
-                 f'    device spvUnsafeArray<uint, {words}>& {mem} = *(device spvUnsafeArray<uint, {words}>*)(dm_scr + {abi.MESH_SCRATCH_HEAD}ul + ulong(dm_t) * {abi.MESH_SCRATCH_STRIDE}ul);\n'
-                 f'    for (uint i = {lid}; i < {w4}u; i += {thr}u) ((device uint4*)&{mem}[0])[i] = uint4(0u);\n' +
-                 (f'    for (uint i = {w4 * 4}u + {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n' if words % 4 else '') +
+                 f'    device spvUnsafeArray<uint, {words}>& {mem} = *(device spvUnsafeArray<uint, {words}>*)(dm_scr + {abi.MESH_SCRATCH_HEAD}ul + ulong(dm_t) * {abi.MESH_SCRATCH_STRIDE}ul);\n' +
+                 zero_code +
                  f'    threadgroup_barrier({bar});\n')
         release = (f'    threadgroup_barrier({bar});\n' + fence +   # every lane has read its outputs
                    f'    if ({lid} == 0u) atomic_store_explicit({flag}, 0u, memory_order_relaxed);\n')
     else:
-        start = (f'    threadgroup spvUnsafeArray<uint, {words}> {mem};\n'
-                 f'    for (uint i = {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n'
+        zero_code = (_zero_range_tg(0, out_w) + _zero_range_tg(z_prim_w, words)) if vsoa_unread else _zero_range_tg(0, words)
+        start = (f'    threadgroup spvUnsafeArray<uint, {words}> {mem};\n' +
+                 zero_code +
                  f'    threadgroup_barrier({bar});\n')
         release = ''
     sig = ', '.join(params + extra)
@@ -745,14 +875,15 @@ def to_stage(msl, i, reads=None):
             v_emit = (f'    for (uint n = {lid}; n < {max_v}u; n += {thr}u)\n    {{\n        uint b = {v_block("n")};\n        dm_vertex_t v;\n{sets}' +
                       ('        v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
                       '        dm_out.set_vertex(n, v);\n    }\n')
+        p_emit = (f'    for (uint n = {lid}; n < np; n += {thr}u)\n    {{\n        uint b = {p_block("n")};\n        dm_prim_t p;\n{psets}        dm_out.set_primitive(n, p);\n    }}\n' if pm or pb else '')
+        idx_emit = (f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim_b + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n')
+        export_body = ''.join(('    ' + ln + '\n') if ln else '\n' for ln in (v_emit + p_emit + idx_emit).splitlines())
         return (f'[[mesh]] void {name}({sig}, dm_mesh_t dm_out' + (', const object_data dm_payload_t& dm_payload [[payload]]' if i['task'] else ', const object_data dm_block_t& dm_block [[payload]]') +
                 scr + f')\n{{\n{vsoa_decl}{start}{fill}'
                 f'{pre_bar}    {call}\n    threadgroup_barrier({bar});\n'
                 f'    uint np = min({mem}[{prim_b >> 2}] >> 24, {max_p}u);\n'
-                f'    if ({lid} == 0u) dm_out.set_primitive_count(np);\n' +
-                v_emit +
-                (f'    for (uint n = {lid}; n < np; n += {thr}u)\n    {{\n        uint b = {p_block("n")};\n        dm_prim_t p;\n{psets}        dm_out.set_primitive(n, p);\n    }}\n' if pm or pb else '') +
-                f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim_b + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n' + release + '}\n')
+                f'    if ({lid} == 0u) dm_out.set_primitive_count(np);\n'
+                f'    if (np > 0u)\n    {{\n{export_body}    }}\n' + release + '}\n')
     if i['task']: return src + '\n' + head + entry('main0', True) + '\n' + entry('main0_z', False)
     # The object function of a mesh shader with no task: one thread a block of METAL_MAX_GRID workgroups
     head += 'struct dm_block_t { uint first; };\n'

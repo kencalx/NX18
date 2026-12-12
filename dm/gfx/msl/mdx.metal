@@ -22,3 +22,82 @@ kernel void mdx_mask(device const mjob *j [[buffer(0)]], uint t [[thread_positio
   if (!bad) return;
   m.out[0] = c; uint k = atomic_fetch_add_explicit(&m.st[0], 1u, memory_order_relaxed);
   atomic_store_explicit(&m.st[1 + (k & 63u)], m.id, memory_order_relaxed); }
+
+// Metal 4 ICB multi-draw GPU compaction (nvn_mtl.m mdx_icb_draw): compacts active non-empty sub-draws (i < *cnt, count > 0, instances > 0, with DM_NVN_IND_CLAMP clamping)
+// into a resident MTLIndirectCommandBuffer in strict NVN draw order, writing MTLIndirectCommandBufferExecutionRange {0, out_count} for [re executeCommandsInBuffer:icb indirectBuffer:range].
+struct mdx_icb_arg {
+  command_buffer icb [[id(0)]];
+};
+struct mdx_icb_job {
+  device const uchar *rec;
+  device const uint *cnt;
+  device const uchar *ib;
+  device uint *range;
+  device atomic_uint *st;
+  ulong lim;
+  uint max_draws, stride, prim, itype, id_base, pad;
+};
+static inline primitive_type mdx_prim(uint p) {
+  switch (p) {
+    case 0u: return primitive_type::point;
+    case 1u: return primitive_type::line;
+    case 2u: return primitive_type::line_strip;
+    case 4u: return primitive_type::triangle_strip;
+    default: return primitive_type::triangle;
+  }
+}
+kernel void mdx_icb_fill(device const mdx_icb_job &p [[buffer(0)]], constant mdx_icb_arg &arg [[buffer(1)]],
+                         uint lid [[thread_index_in_threadgroup]], uint sid [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+  threadgroup uint sg_tot[16];
+  threadgroup uint sg_off[16];
+  uint lim_draws = p.cnt ? min(p.max_draws, *p.cnt) : p.max_draws;
+  uint base = 0u;
+  primitive_type pt = mdx_prim(p.prim);
+  for (uint chunk = 0u; chunk < p.max_draws; chunk += 256u) {
+    uint i = chunk + lid;
+    bool keep = false;
+    uint c = 0u, n = 0u, w2 = 0u, w3 = 0u, w4 = 0u;
+    if (i < lim_draws) {
+      device const uint *r = (device const uint *)(p.rec + (ulong)i * (ulong)p.stride);
+      c = r[0]; n = r[1]; w2 = r[2]; w3 = r[3];
+      if (p.itype) w4 = r[4];
+      if (c && n) {
+        if (p.st) {
+          bool bad = false;
+          if (p.itype && p.lim) { ulong f = (ulong)w2; ulong room = f < p.lim ? p.lim - f : 0ul; if ((ulong)c > room) { c = (uint)room; bad = true; } }
+          if ((ulong)c * (ulong)n > (1ul << 28)) { c = 0u; bad = true; }
+          if (bad) {
+            uint k = atomic_fetch_add_explicit(&p.st[0], 1u, memory_order_relaxed);
+            atomic_store_explicit(&p.st[1 + (k & 63u)], p.id_base + i, memory_order_relaxed);
+          }
+        }
+        keep = (c != 0u);
+      }
+    }
+    uint excl = simd_prefix_exclusive_sum(keep ? 1u : 0u);
+    uint tot = simd_sum(keep ? 1u : 0u);
+    if (lane == 0u) sg_tot[sid] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+      uint acc = 0u;
+      for (uint s = 0u; s < nsg; s++) { sg_off[s] = acc; acc += sg_tot[s]; }
+      sg_tot[0] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (keep) {
+      uint slot = base + sg_off[sid] + excl;
+      render_command cmd(arg.icb, slot);
+      if (p.itype == 1u) {
+        cmd.draw_indexed_primitives(pt, c, ((device const ushort *)p.ib) + w2, n, w3, w4);
+      } else if (p.itype == 2u) {
+        cmd.draw_indexed_primitives(pt, c, ((device const uint *)p.ib) + w2, n, w3, w4);
+      } else {
+        cmd.draw_primitives(pt, w2, c, n, w3);
+      }
+    }
+    base += sg_tot[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (lid == 0u) { p.range[0] = 0u; p.range[1] = base; }
+}

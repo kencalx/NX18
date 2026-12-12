@@ -1284,22 +1284,48 @@ MESH_STATS = collections.Counter()
 def mesh_finish(pair):
     vk, gk = pair
     vs, gs, gj = (output('mac', n) for n in (vk + '_b.metal', gk + '_bl3.metal', gk + '_bl3.json'))   # staged by now
-    name = f'{vk}_{gk}_m3.metallib'
-    libs = [os.path.join(stage_dir('mac'), name)] + ([os.path.join(stage_dir('ios'), name)] if IOSOUT else [])
-    if vs is None or gs is None or gj is None: MESH_STATS['missing a library'] += 1; return
-    try: msl = dmsh_mesh.compose(vs.decode(), gs.decode(), json.loads(gj)['geometry']['capture_reads'])
-    except ValueError as e: MESH_STATS['not composed'] += 1; print(f'[RED] mesh {vk} {gk}: {e}', flush=True); return
-    msl = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(msl, 'ms'))   # final mesh code: the search inline in the Mac library again, after the vertex / geometry libraries' noinline (see raw_noinline, raw_cache_by_value)
-    path = os.path.join(w, f'{vk}_{gk}_m3.metal'); open(path, 'w').write(msl)
-    try:
-        if 'mac' in TARGETS: MTL.compile('mac', path, libs[0])
-        if IOSOUT: MTL.compile('ios', path, libs[1])
-        MESH_STATS['built'] += 1
-    except subprocess.CalledProcessError as e: MESH_STATS['failed to compile'] += 1; print(f'[RED] mesh {vk} {gk}: does not compile ({str(e)[:120]})', flush=True)
-    finally:
-        try: os.unlink(path)
-        except FileNotFoundError: pass
-        commit(names=[name])
+    if vs is not None and gs is not None and gj is not None:
+        name = f'{vk}_{gk}_m3.metallib'
+        libs = [os.path.join(stage_dir('mac'), name)] + ([os.path.join(stage_dir('ios'), name)] if IOSOUT else [])
+        try: msl = dmsh_mesh.compose(vs.decode(), gs.decode(), json.loads(gj)['geometry']['capture_reads'])
+        except ValueError as e: MESH_STATS['not composed'] += 1; print(f'[RED] mesh {vk} {gk}: {e}', flush=True); return
+        msl = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(msl, 'ms'))   # final mesh code: the search inline in the Mac library again, after the vertex / geometry libraries' noinline (see raw_noinline, raw_cache_by_value)
+        path = os.path.join(w, f'{vk}_{gk}_m3.metal'); open(path, 'w').write(msl)
+        try:
+            if 'mac' in TARGETS: MTL.compile('mac', path, libs[0])
+            if IOSOUT: MTL.compile('ios', path, libs[1])
+            MESH_STATS['built'] += 1
+        except subprocess.CalledProcessError as e: MESH_STATS['failed to compile'] += 1; print(f'[RED] mesh {vk} {gk}: does not compile ({str(e)[:120]})', flush=True)
+        finally:
+            try: os.unlink(path)
+            except FileNotFoundError: pass
+            commit(names=[name])
+        return
+    gv = output('mac', gk + '_bgv.metal') if vs is not None else None
+    if vs is None or gv is None: MESH_STATS['missing a library'] += 1; return
+    found = False
+    for t in (0, 1, 3):
+        ag, aj = output('mac', f'{gk}_bg{t}.metal'), output('mac', f'{gk}_bg{t}.json')
+        if ag is None or aj is None: continue
+        found = True
+        aname = f'{vk}_{gk}_ma{t}.metallib'
+        alibs = [os.path.join(stage_dir('mac'), aname)] + ([os.path.join(stage_dir('ios'), aname)] if IOSOUT else [])
+        try:
+            geo = dict(json.loads(aj)['geometry'], input_topology=t)
+            msl = dmsh_mesh.compose_amplifying(vs.decode(), ag.decode(), gv.decode(), geo)
+        except ValueError as e: MESH_STATS['not composed'] += 1; print(f'[RED] mesh amp {vk} {gk} t={t}: {e}', flush=True); continue
+        msl = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(msl, 'ms'))
+        path = os.path.join(w, f'{vk}_{gk}_ma{t}.metal'); open(path, 'w').write(msl)
+        try:
+            if 'mac' in TARGETS: MTL.compile('mac', path, alibs[0])
+            if IOSOUT: MTL.compile('ios', path, alibs[1])
+            MESH_STATS['built'] += 1
+        except subprocess.CalledProcessError as e: MESH_STATS['failed to compile'] += 1; print(f'[RED] mesh amp {vk} {gk} t={t}: does not compile ({str(e)[:120]})', flush=True)
+        finally:
+            try: os.unlink(path)
+            except FileNotFoundError: pass
+            commit(names=[aname])
+    if not found: MESH_STATS['missing a library'] += 1
 _mesh = sorted(dmsh_chain.mesh_pairs(GAME))
 if _mesh:
     progress('compiling mesh libraries', 0, len(_mesh), force=True, unit='pairs')

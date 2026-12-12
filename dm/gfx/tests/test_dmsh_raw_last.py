@@ -55,14 +55,27 @@ static int expect(uint64_t a, int64_t *pool) { for (int p = 0; p < POOLS; p++) i
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 1; }
-    id<MTLComputePipelineState> ps = t4_cps(t4_fn(l, @"k"), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
-    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:8192 * 32 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, 8192 * 32); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
+    id<MTLComputePipelineState> ps = t4_cps(t4_fn_cv(l, @"k", nil, &e), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
+    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:540672 options:MTLResourceStorageModeShared];
+    uint32_t *t = map.contents; memset(t, 0, 540672); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
+    uint32_t *l1 = t + 65536; uint16_t *l2_base = (uint16_t *)(t + 69632); uint32_t l2_used = 0;
     for (int p = 0; p < POOLS; p++) {
         pool[p] = [d newBufferWithLength:WORDS * 4 options:MTLResourceStorageModeShared]; uint32_t *w = pool[p].contents; for (int i = 0; i < WORDS; i++) w[i] = value(p, i * 4);
         uint64_t s = GUEST[p], end = s + WORDS * 4, delta = pool[p].gpuAddress - s, *ent = (uint64_t *)(t + (p + 1) * 8); ent[0] = s; ent[1] = end; ent[2] = delta;
         if ((s >> 32) == ((end - 1) >> 32)) t[(p + 1) * 8 + 7] = WORDS * 4;
+        for (uint64_t c = s >> 27; c <= ((end - 1) >> 27); c++) {
+            uint64_t clo = c << 27, chi = clo + (1ull << 27);
+            uint32_t cur = l1[c], slot = (cur & 0xC0000000u) == 0x40000000u ? (cur & 0x3FFFFFFFu) : l2_used++;
+            l1[c] = 0x40000000u | slot;
+            uint16_t *l2 = l2_base + (size_t)slot * 2048;
+            uint64_t plo = s > clo ? s : clo, phi = end < chi ? end : chi;
+            for (uint64_t pg = (plo - clo) >> 16; pg <= ((phi - 1) - clo) >> 16; pg++) {
+                uint64_t pg_lo = clo + (pg << 16), pg_hi = pg_lo + 65536ull;
+                l2[pg] = (s <= pg_lo && end >= pg_hi && l2[pg] == 0) ? (uint16_t)(p + 1) : 0xFFFFu;
+            }
+        }
     }
+    t[7] = 1u;
     uint32_t chunk = (uint32_t)(GUEST[2] >> 32) << 11 | (uint32_t)GUEST[2] >> 21; t[(chunk & 8191) * 8 + 6] = 3 | chunk << 13;   // C's chunk: entry 3 (starts at +0x40000 inside chunk, leaving unmapped gaps both before and after)
     // D straddles a 4 GiB boundary, so its repeated loads must use the full range. Also exercise A<->B ping-pong (Slot B hits),
     // eviction by C, unmapped gaps both before (0x200000000, 0x20003fffc) and after (0x200041000) C in its hinted 2 MiB chunk, and same low word as A in a different window.
@@ -107,10 +120,14 @@ class RawLast(Translated):
         for w in (cw[0], cw[1], cw[2], cw[5], cw[6], cw[7]):
             self.assertIn(w, fast)
         self.assertNotIn('._m0[', fast)
-        # dmsh_raw_find is pure (no thread uint& cache refs) and tries the 2 MiB chunk hint first
+        # dmsh_raw_find is pure (no thread uint& cache refs), probes the 2-level radix directory (L1 128 MiB / L2 64 KiB) first, and falls back to the 2 MiB hint + search
         find_sig = re.search(r'(?m)^int dmsh_raw_find\(([^)]+)\)', msl)
         self.assertTrue(find_sig and 'thread uint&' not in find_sig.group(1), msl[:1500])
         find = msl[msl.index('dmsh_raw_find('):msl.index(name + '(')]
+        self.assertIn('>> uint(27)', find)
+        self.assertIn('>> uint(16)', find)
+        self.assertIn('65536', find)
+        self.assertIn('69632', find)
         self.assertIn('>> uint(21)', find)
         # Miss path shifts Slot A -> Slot B and refreshes Slot A; all 10 register cache words are written
         for w in cw:
@@ -175,7 +192,7 @@ class RawLast(Translated):
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 1; }
-    id<MTLComputePipelineState> ps = t4_cps(t4_fn(l, @"k"), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
+    id<MTLComputePipelineState> ps = t4_cps(t4_fn_cv(l, @"k", nil, &e), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
     id<MTLBuffer> pool[3], map = [d newBufferWithLength:8192 * 32 options:MTLResourceStorageModeShared], log = [d newBufferWithLength:1024 options:MTLResourceStorageModeShared];
     uint32_t *t = map.contents; memset(t, 0, 8192 * 32); memset(log.contents, 0, 1024); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
     // Entry 1: pool A (span != 0). Entry 2: pool B (span != 0). Entry 3: 4 GiB-straddling pool C (span == 0).
@@ -334,14 +351,27 @@ static int expect(uint64_t a) { for (int p = 0; p < POOLS; p++) if (a >= GUEST[p
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 1; }
-    id<MTLComputePipelineState> ps = t4_cps(t4_fn(l, @"k"), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
-    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:8192 * 32 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, 8192 * 32); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
+    id<MTLComputePipelineState> ps = t4_cps(t4_fn_cv(l, @"k", nil, &e), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
+    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:540672 options:MTLResourceStorageModeShared];
+    uint32_t *t = map.contents; memset(t, 0, 540672); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
+    uint32_t *l1 = t + 65536; uint16_t *l2_base = (uint16_t *)(t + 69632); uint32_t l2_used = 0;
     for (int p = 0; p < POOLS; p++) {
         pool[p] = [d newBufferWithLength:WORDS * 4 options:MTLResourceStorageModeShared]; uint32_t *w = pool[p].contents; for (int i = 0; i < WORDS; i++) w[i] = value(p, i * 4);
         uint64_t s = GUEST[p], end = s + WORDS * 4, delta = pool[p].gpuAddress - s, *ent = (uint64_t *)(t + (p + 1) * 8); ent[0] = s; ent[1] = end; ent[2] = delta;
         if ((s >> 32) == ((end - 1) >> 32)) t[(p + 1) * 8 + 7] = WORDS * 4;
+        for (uint64_t c = s >> 27; c <= ((end - 1) >> 27); c++) {
+            uint64_t clo = c << 27, chi = clo + (1ull << 27);
+            uint32_t cur = l1[c], slot = (cur & 0xC0000000u) == 0x40000000u ? (cur & 0x3FFFFFFFu) : l2_used++;
+            l1[c] = 0x40000000u | slot;
+            uint16_t *l2 = l2_base + (size_t)slot * 2048;
+            uint64_t plo = s > clo ? s : clo, phi = end < chi ? end : chi;
+            for (uint64_t pg = (plo - clo) >> 16; pg <= ((phi - 1) - clo) >> 16; pg++) {
+                uint64_t pg_lo = clo + (pg << 16), pg_hi = pg_lo + 65536ull;
+                l2[pg] = (s <= pg_lo && end >= pg_hi && l2[pg] == 0) ? (uint16_t)(p + 1) : 0xFFFFu;
+            }
+        }
     }
+    t[7] = 1u;
     // 0: normal hit inside pool A
     // 1: second normal hit inside pool A (cache hit fast path!)
     // 2: adjacent pool straddle: start at A end - 16 (0x10000ff0) -> +0,+4 in A, +16,+32 in adjacent pool B
@@ -390,7 +420,7 @@ class RawCoalesced(Translated):
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'dmsh_raw_base\(', main)), 1, main)
         # Coalesced load helper takes no gmem_map buffer and makes no dmsh_raw_find call
-        off_fn = re.search(r'(?m)^int (_\d+)\(([^)]+)\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = re.search(r'(?m)^int (_\d+)\(([^)]+)\)\n\{\n    (?:int|uint) _\d+ = (?:uint\()?_\d+ \+ 4\)?;\n    bool ', msl)
         self.assertTrue(off_fn, msl[:4000])
         body = msl[off_fn.end():msl.index('\n}\n', off_fn.end())]
         self.assertNotIn('dmsh_raw_find(', body)
@@ -401,7 +431,7 @@ class RawCoalesced(Translated):
         msl = self.msl()
         bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, const device (_\d+)& \w+' + CACHE5 + r', thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+\)', msl)
         self.assertTrue(bm, msl[:4000])
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    (?:int|uint) _\d+ = (?:uint\()?_\d+ \+ 4\)?;\n    bool ', msl)
         self.assertTrue(off_fn, msl[:4000])
         kernel = (msl[:msl.index('kernel void main0')] +
                   f'kernel void k(const device {bm.group(1)}& map [[buffer(0)]], const device uint2* bases [[buffer(1)]], device int* out [[buffer(2)]])\n'
@@ -441,7 +471,7 @@ class RawCoalesced(Translated):
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
         bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, const device (_\d+)& \w+' + CACHE10 + r', thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+\)', msl)
         self.assertTrue(bm, msl[:4000])
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    (?:int|uint) _\d+ = (?:uint\()?_\d+ \+ 4\)?;\n    bool ', msl)
         self.assertTrue(off_fn, msl[:4000])
         kernel = (msl[:msl.index('kernel void main0')] +
                   f'kernel void k(const device {bm.group(1)}& map [[buffer(0)]], const device uint2* bases [[buffer(1)]], device int* out [[buffer(2)]])\n'
@@ -545,7 +575,7 @@ class RawAcrossFunctions(Translated):
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 1; }
-    id<MTLComputePipelineState> ps = t4_cps(t4_fn(l, @"k"), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
+    id<MTLComputePipelineState> ps = t4_cps(t4_fn_cv(l, @"k", nil, &e), &e); if (!ps) { puts(e.description.UTF8String); return 1; }
     id<MTLBuffer> pool[2], map = [d newBufferWithLength:8192 * 32 options:MTLResourceStorageModeShared], log = [d newBufferWithLength:1024 options:MTLResourceStorageModeShared];
     uint32_t *t = map.contents; memset(t, 0, 8192 * 32); memset(log.contents, 0, 1024); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
     uint64_t guest[2] = {0x10000000ull, 0x20000000ull};

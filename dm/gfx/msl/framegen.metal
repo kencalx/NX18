@@ -3,9 +3,9 @@
 // Kernels:
 //   fg_resample_motion  -- resamples full-resolution DLSS or aspect-matched engine velocity buffers into input-size RG16F motion
 //   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2, half writes) with threadgroup memory reduction
-//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 TG tile cache + ping-ponged temporal predictor with early exit + exact L1 branch-and-bound + clamped 5x5 dedup + simd_sum stats incl. nz_cnt)
+//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 cur + motion-anchored 20x20 prev TG-SRAM + temporal dedup + early exit + 2-step +/-2/+/-1 diamond + SAD-reusing parabolic fit + simd_sum stats)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
-//   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 early exit & dedup, cardinal SAD reuse, parabolic sub-texel fit, and fused 6-ch Core AI tensor pack
+//   fg_me_refine_l1     -- fixed 8x8 L1 refinement with inline scene-cut/still bypass, 10x10 cur + motion-anchored 24x24 prev TG-SRAM, L2 seed dedup + early exit, 2-step +/-2/+/-1 diamond + SAD-reusing parabolic sub-texel fit, and fused 6-ch Core AI tensor pack
 //   fg_me_solve_l0      -- fixed 8x8 L0 motion solve (10x10 TG cur_l0 cache, 5-cand L1 SAD + zero-motion + static-HUD guard) + L0 cut-guard alpha map + active-tile indirect compaction
 //   fg_me_upsample_mot  -- fast 4-tap depth-guided bilateral gather of L0 motion (0 L0 SAD reads, uniform 2x2 fast path, stationary-frame/cut bypass, crisp zero-motion HUD preservation)
 //   fg_cut_guard_vs/fs  -- active-tile indirect hardware-blended render pass over g_fg_out (1-L0-texel margin, bilinear cut_l0 discard, preserves lossless compression on g_fg_out)
@@ -106,6 +106,208 @@ static inline float fg_sad3x3_cached(
   fg_load3x3(prev, p, w, h, p0, p1, p2);
   half3 d = abs(r0 - p0) + abs(r1 - p1) + abs(r2 - p2);
   return float(d.x + d.y + d.z) * (1.0f / 9.0f);
+}
+
+template <uint W, uint H, access A>
+static inline half fg_prev_l1_at(
+    int2 q, int2 win0,
+    threadgroup const half *tg_prev,
+    texture2d<half, A> prev, int w, int h) {
+  int2 rel = q - win0;
+  if (uint(rel.x) < W && uint(rel.y) < H) {
+    return tg_prev[uint(rel.y) * W + uint(rel.x)];
+  }
+  return prev.read(uint2(uint(clamp(q.x, 0, w - 1)), uint(clamp(q.y, 0, h - 1)))).x;
+}
+
+template <uint W, uint H, access A>
+static inline float fg_sad3x3_tg(
+    half3 r0, half3 r1, half3 r2,
+    int2 p, int2 win0,
+    threadgroup const half *tg_prev,
+    texture2d<half, A> prev, int w, int h) {
+  int2 rel = p - win0;
+  half3 p0, p1, p2;
+  if (uint(rel.x - 1) < (W - 2u) && uint(rel.y - 1) < (H - 2u)) {
+    uint rx = uint(rel.x);
+    uint row1 = uint(rel.y) * W;
+    uint row0 = row1 - W;
+    uint row2 = row1 + W;
+    p0 = half3(tg_prev[row0 + rx - 1u], tg_prev[row0 + rx], tg_prev[row0 + rx + 1u]);
+    p1 = half3(tg_prev[row1 + rx - 1u], tg_prev[row1 + rx], tg_prev[row1 + rx + 1u]);
+    p2 = half3(tg_prev[row2 + rx - 1u], tg_prev[row2 + rx], tg_prev[row2 + rx + 1u]);
+  } else {
+    fg_load3x3(prev, p, w, h, p0, p1, p2);
+  }
+  half3 d = abs(r0 - p0) + abs(r1 - p1) + abs(r2 - p2);
+  return float(d.x + d.y + d.z) * (1.0f / 9.0f);
+}
+
+constant int2 k_fg_card_offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+constant int2 k_fg_r2_offs[8] = {
+  int2(-2,  0), int2( 2,  0), int2( 0, -2), int2( 0,  2),
+  int2(-2, -2), int2( 2, -2), int2(-2,  2), int2( 2,  2)
+};
+// Isotropic 8-pt ring at Euclidean radius ~3.0 (cardinals +/-3 at r=3.00, diagonals +/-2 at r=2.83)
+// used for stage-0 coarse acquisition; 100% TG-SRAM hit inside tg_prev2[20][20] at anchor=0.
+constant int2 k_fg_r3_ring[8] = {
+  int2(-3,  0), int2( 3,  0), int2( 0, -3), int2( 0,  3),
+  int2(-2, -2), int2( 2, -2), int2(-2,  2), int2( 2,  2)
+};
+constant int2 k_fg_r3_offs[8] = {
+  int2(-3,  0), int2( 3,  0), int2( 0, -3), int2( 0,  3),
+  int2(-3, -3), int2( 3, -3), int2(-3,  3), int2( 3,  3)
+};
+constant int2 k_fg_r6_offs[16] = {
+  int2(-6, -6), int2(-3, -6), int2( 0, -6), int2( 3, -6), int2( 6, -6),
+  int2(-6, -3),                                           int2( 6, -3),
+  int2(-6,  0),                                           int2( 6,  0),
+  int2(-6,  3),                                           int2( 6,  3),
+  int2(-6,  6), int2(-3,  6), int2( 0,  6), int2( 3,  6), int2( 6,  6)
+};
+constant int2 k_fg_all_diags[4] = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
+constant uchar k_fg_diag_ord[4][4] = {
+  { 0u, 2u, 1u, 3u }, // card_win==0 (-1,0): (-1,-1), (-1,+1), (+1,-1), (+1,+1)
+  { 1u, 3u, 0u, 2u }, // card_win==1 (+1,0): (+1,-1), (+1,+1), (-1,-1), (-1,+1)
+  { 0u, 1u, 2u, 3u }, // card_win==2 (0,-1): (-1,-1), (+1,-1), (-1,+1), (+1,+1)
+  { 2u, 3u, 0u, 1u }, // card_win==3 (0,+1): (-1,+1), (+1,+1), (-1,-1), (+1,-1)
+};
+
+// Adaptive 2-step +/-1 / +/-2 diamond search over motion-anchored TG-SRAM with
+// SAD-reusing parabolic sub-texel fit. Compact 4-call-site loop keeps Apple GPU
+// register pressure minimal (zero spill):
+//   - Pass 0 probes the 4 unit cardinals (+ directional/full unit diagonals) around c0.
+//     If c0 remains winner with best_raw < early_thr, skips diagonals & radius-2 completely
+//     and reuses (sx0, sx1, sy0, sy1) directly in the parabolic fit (4 SADs total, 0 extra!).
+//     If best_raw >= early_thr, probes the 8 radius-2 offsets ((+-2,0),(0,+-2),(+-2,+-2))
+//     around c0 and, if best_d shifted beyond unit range, runs Pass 1 unit polish around c1.
+template <uint W, uint H, int LIM, access A>
+static inline void fg_diamond_refine(
+    half3 r0, half3 r1, half3 r2,
+    int2 c, int2 win0,
+    threadgroup const half *tg_prev,
+    texture2d<half, A> prev, int iw, int ih,
+    float raw_zero, float pen_w, float early_thr,
+    thread int2 &best_d, thread float &best_raw, thread float &best_cost,
+    thread float &dx_sub, thread float &dy_sub) {
+  dx_sub = 0.0f;
+  dy_sub = 0.0f;
+  if (best_d.x == 0 && best_d.y == 0 && best_raw < 0.001f) return;
+
+  int2 c_base = best_d;
+  float c_base_raw = best_raw;
+  float card_sad[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  float diag_sad[2] = { 0.0f, 0.0f };
+  int card_win = -1;
+  int diag_win = -1;
+  bool diag_is_adj2 = false;
+
+  for (int pass = 0; pass < 2; pass++) {
+    c_base = best_d;
+    c_base_raw = best_raw;
+    card_win = -1;
+    diag_win = -1;
+    diag_is_adj2 = false;
+
+    // Unit Diamond: probe 4 cardinal neighbors around c_base, recording (sx0, sx1, sy0, sy1)
+    for (int k = 0; k < 4; k++) {
+      int2 d = c_base + k_fg_card_offs[k];
+      float raw = (d.x == 0 && d.y == 0) ? raw_zero
+                : fg_sad3x3_tg<W, H>(r0, r1, r2, c + d, win0, tg_prev, prev, iw, ih);
+      card_sad[k] = raw;
+      if (LIM == 0 || (abs(d.x) <= LIM && abs(d.y) <= LIM)) {
+        float cost = raw + pen_w * float(abs(d.x) + abs(d.y));
+        if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; card_win = k; }
+      }
+    }
+
+    // Fast exit: c_base stayed winner with low SAD -> reuse card_sad[4] directly (0 extra SADs!)
+    if (card_win < 0 && best_raw < early_thr) break;
+
+    // Directional / full unit diagonals around c_base (indices 0,1 are always adjacent to card_win)
+    int n_diag = (card_win >= 0) ? 2 : ((pass == 0) ? 4 : 0);
+    diag_is_adj2 = (card_win >= 0);
+    int ord_row = (card_win >= 0) ? card_win : 2;
+
+    for (int k = 0; k < n_diag; k++) {
+      int2 d = c_base + k_fg_all_diags[k_fg_diag_ord[ord_row][k]];
+      float raw = (d.x == 0 && d.y == 0) ? raw_zero
+                : fg_sad3x3_tg<W, H>(r0, r1, r2, c + d, win0, tg_prev, prev, iw, ih);
+      if (k < 2) diag_sad[k] = raw;
+      if (LIM == 0 || (abs(d.x) <= LIM && abs(d.y) <= LIM)) {
+        float cost = raw + pen_w * float(abs(d.x) + abs(d.y));
+        if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; diag_win = k; }
+      }
+      // If cardinal won and its 2 adjacent diagonals didn't drop below early_thr on pass 0,
+      // extend to the remaining 2 unit diagonals before expanding to radius-2.
+      if (pass == 0 && k == 1 && n_diag == 2 && best_raw >= early_thr) {
+        n_diag = 4;
+      }
+    }
+
+    if (pass == 1 || best_raw < early_thr) break;
+
+    // Radius-2 Large Diamond + Diagonals around c_base (only when unit step didn't hit early_thr)
+    int2 pre_r2 = best_d;
+    bool r2_moved = false;
+    for (int k = 0; k < 8; k++) {
+      int2 d = c_base + k_fg_r2_offs[k];
+      if (LIM > 0 && (abs(d.x) > LIM || abs(d.y) > LIM)) continue;
+      float pen = pen_w * float(abs(d.x) + abs(d.y));
+      if (pen >= best_cost) continue;
+      float raw = (d.x == 0 && d.y == 0) ? raw_zero
+                : fg_sad3x3_tg<W, H>(r0, r1, r2, c + d, win0, tg_prev, prev, iw, ih);
+      float cost = raw + pen;
+      if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; r2_moved = true; }
+    }
+    // If best_d stayed at c_base, we already have card_sad[4] around best_d; otherwise run Pass 1 polish around best_d
+    if (!r2_moved && pre_r2.x == c_base.x && pre_r2.y == c_base.y) break;
+  }
+
+  // Parabolic sub-texel fit around best_d, reusing card_sad / diag_sad / c_base_raw whenever available
+  float cxm, cxp, cym, cyp;
+  if (best_d.x == c_base.x && best_d.y == c_base.y) {
+    cxm = card_sad[0]; cxp = card_sad[1]; cym = card_sad[2]; cyp = card_sad[3];
+  } else {
+    int2 miss_d[2];
+    float miss_s[2] = { 0.0f, 0.0f };
+    int n_miss = 1;
+    if (diag_win < 0 && card_win >= 0 && diag_is_adj2) {
+      miss_d[0] = best_d + k_fg_card_offs[card_win];
+    } else {
+      int2 delta = best_d - c_base;
+      miss_d[0] = best_d + int2(delta.x, 0);
+      miss_d[1] = best_d + int2(0, delta.y);
+      n_miss = 2;
+    }
+    for (int k = 0; k < n_miss; k++) {
+      int2 d = miss_d[k];
+      miss_s[k] = (d.x == 0 && d.y == 0) ? raw_zero
+                : fg_sad3x3_tg<W, H>(r0, r1, r2, c + d, win0, tg_prev, prev, iw, ih);
+    }
+    if (diag_win < 0 && card_win >= 0 && diag_is_adj2) {
+      if (card_win == 0)      { cxm = miss_s[0]; cxp = c_base_raw; cym = diag_sad[0]; cyp = diag_sad[1]; }
+      else if (card_win == 1) { cxm = c_base_raw; cxp = miss_s[0]; cym = diag_sad[0]; cyp = diag_sad[1]; }
+      else if (card_win == 2) { cxm = diag_sad[0]; cxp = diag_sad[1]; cym = miss_s[0]; cyp = c_base_raw; }
+      else                    { cxm = diag_sad[0]; cxp = diag_sad[1]; cym = c_base_raw; cyp = miss_s[0]; }
+    } else {
+      int2 delta = best_d - c_base;
+      float s_xin = (delta.y < 0) ? card_sad[2] : card_sad[3];
+      float s_yin = (delta.x < 0) ? card_sad[0] : card_sad[1];
+      cxm = (delta.x < 0) ? miss_s[0] : s_xin;
+      cxp = (delta.x < 0) ? s_xin     : miss_s[0];
+      cym = (delta.y < 0) ? miss_s[1] : s_yin;
+      cyp = (delta.y < 0) ? s_yin     : miss_s[1];
+    }
+  }
+
+  float c0 = best_raw;
+  if (!(best_d.x == 0 && best_d.y == 0 && c0 < 0.001f)) {
+    float denx = cxm - 2.0f * c0 + cxp;
+    if (denx > 1e-4f) dx_sub = clamp(0.5f * (cxm - cxp) / denx, -0.5f, 0.5f);
+    float deny = cym - 2.0f * c0 + cyp;
+    if (deny > 1e-4f) dy_sub = clamp(0.5f * (cym - cyp) / deny, -0.5f, 0.5f);
+  }
 }
 
 static inline half fg_sad3x3_sample_sum(
@@ -225,14 +427,34 @@ kernel void fg_me_coarse(
   uint w = cur_l2.get_width(), h = cur_l2.get_height();
   if (w == 0u || h == 0u) return;
   threadgroup half tg_cur2[10][10];
+  threadgroup half tg_prev2[20][20];
+  threadgroup int2 tg_anchor2[1];
   int iw = int(w), ih = int(h);
   int bx = int(tg.x * 8u) - 1, by = int(tg.y * 8u) - 1;
   for (uint idx = li; idx < 100u; idx += 64u) {
-    uint ty = idx / 10u;
+    uint ty = (idx * 6554u) >> 16u;
     uint tx = idx - ty * 10u;
     uint sx = uint(clamp(bx + int(tx), 0, iw - 1));
     uint sy = uint(clamp(by + int(ty), 0, ih - 1));
     tg_cur2[ty][tx] = cur_l2.read(uint2(sx, sy)).x;
+  }
+  if (li == 0u) {
+    int2 a = int2(0, 0);
+    if (p.has_prev_m2 != 0u) {
+      int2 ctr = min(int2(int(tg.x * 8u) + 4, int(tg.y * 8u) + 4), int2(iw - 1, ih - 1));
+      a = clamp(int2(round(float2(prev_m2.read(uint2(ctr)).xy))), int2(-12), int2(12));
+    }
+    tg_anchor2[0] = a;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int2 anchor_mv = tg_anchor2[0];
+  int2 win0 = int2(int(tg.x * 8u), int(tg.y * 8u)) + anchor_mv - int2(6, 6);
+  for (uint idx = li; idx < 400u; idx += 64u) {
+    uint ty = (idx * 3277u) >> 16u;
+    uint tx = idx - ty * 20u;
+    uint sx = uint(clamp(win0.x + int(tx), 0, iw - 1));
+    uint sy = uint(clamp(win0.y + int(ty), 0, ih - 1));
+    tg_prev2[ty][tx] = prev_l2.read(uint2(sx, sy)).x;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint my_sad = 0u, my_hi = 0u, my_tot = 0u, my_nz = 0u;
@@ -241,76 +463,93 @@ kernel void fg_me_coarse(
     half3 r0 = half3(tg_cur2[tid.y][tid.x],      tg_cur2[tid.y][tid.x + 1u],      tg_cur2[tid.y][tid.x + 2u]);
     half3 r1 = half3(tg_cur2[tid.y + 1u][tid.x], tg_cur2[tid.y + 1u][tid.x + 1u], tg_cur2[tid.y + 1u][tid.x + 2u]);
     half3 r2 = half3(tg_cur2[tid.y + 2u][tid.x], tg_cur2[tid.y + 2u][tid.x + 1u], tg_cur2[tid.y + 2u][tid.x + 2u]);
+    threadgroup const half *prev_sram = &tg_prev2[0][0];
     int2 best_d = int2(0, 0);
-    float raw_zero = fg_sad3x3_cached(r0, r1, r2, prev_l2, c, iw, ih);
+    float raw_zero = fg_sad3x3_tg<20u, 20u>(r0, r1, r2, c, win0, prev_sram, prev_l2, iw, ih);
     float best_raw = raw_zero;
     float best_cost = best_raw;
-    if (p.has_prev_m2 != 0u && best_cost > 0.003f) {
+    if (p.has_prev_m2 != 0u && best_raw >= 0.002f) {
       int2 td0 = clamp(int2(round(float2(prev_m2.read(gid).xy))), int2(-12), int2(12));
+      int2 seen0 = int2(0, 0);
       if (td0.x != 0 || td0.y != 0) {
+        seen0 = td0;
         float pen0 = 0.003f * float(abs(td0.x) + abs(td0.y));
         if (pen0 < best_cost) {
-          float raw0 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td0, iw, ih);
+          float raw0 = fg_sad3x3_tg<20u, 20u>(r0, r1, r2, c + td0, win0, prev_sram, prev_l2, iw, ih);
           float cost0 = raw0 + pen0;
           if (cost0 < best_cost) { best_cost = cost0; best_raw = raw0; best_d = td0; }
         }
-        if (best_cost > 0.003f) {
+      }
+      if (!((best_d.x != 0 || best_d.y != 0) && best_raw < 0.010f)) {
+        int2 extra[2];
+        int n_extra = 0;
+        if (td0.x != 0 || td0.y != 0) {
           int2 q_prev = clamp(c + td0, int2(0), int2(iw - 1, ih - 1));
           int2 td1 = clamp(int2(round(float2(prev_m2.read(uint2(q_prev)).xy))), int2(-12), int2(12));
-          if ((td1.x != 0 || td1.y != 0) && (td1.x != td0.x || td1.y != td0.y)) {
-            float pen1 = 0.003f * float(abs(td1.x) + abs(td1.y));
-            if (pen1 < best_cost) {
-              float raw1 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td1, iw, ih);
-              float cost1 = raw1 + pen1;
-              if (cost1 < best_cost) { best_cost = cost1; best_raw = raw1; best_d = td1; }
-            }
-          }
+          if ((td1.x != 0 || td1.y != 0) && (td1.x != td0.x || td1.y != td0.y)) extra[n_extra++] = td1;
+        } else {
+          int2 ql = clamp(c + int2(-2, 0), int2(0), int2(iw - 1, ih - 1));
+          int2 qr = clamp(c + int2(2, 0), int2(0), int2(iw - 1, ih - 1));
+          int2 tl = clamp(int2(round(float2(prev_m2.read(uint2(ql)).xy))), int2(-12), int2(12));
+          int2 tr = clamp(int2(round(float2(prev_m2.read(uint2(qr)).xy))), int2(-12), int2(12));
+          int2 td2 = ((abs(tr.x) + abs(tr.y)) > (abs(tl.x) + abs(tl.y))) ? tr : tl;
+          if (td2.x != 0 || td2.y != 0) extra[n_extra++] = td2;
         }
-      } else {
-        int2 ql = clamp(c + int2(-2, 0), int2(0), int2(iw - 1, ih - 1));
-        int2 qr = clamp(c + int2(2, 0), int2(0), int2(iw - 1, ih - 1));
-        int2 tl = clamp(int2(round(float2(prev_m2.read(uint2(ql)).xy))), int2(-12), int2(12));
-        int2 tr = clamp(int2(round(float2(prev_m2.read(uint2(qr)).xy))), int2(-12), int2(12));
-        int2 td2 = ((abs(tr.x) + abs(tr.y)) > (abs(tl.x) + abs(tl.y))) ? tr : tl;
-        if (td2.x != 0 || td2.y != 0) {
-          float pen2 = 0.003f * float(abs(td2.x) + abs(td2.y));
-          if (pen2 < best_cost) {
-            float raw2 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td2, iw, ih);
-            float cost2 = raw2 + pen2;
-            if (cost2 < best_cost) { best_cost = cost2; best_raw = raw2; best_d = td2; }
-          }
+        if ((anchor_mv.x != 0 || anchor_mv.y != 0) &&
+            (anchor_mv.x != seen0.x || anchor_mv.y != seen0.y) &&
+            (n_extra == 0 || anchor_mv.x != extra[0].x || anchor_mv.y != extra[0].y)) {
+          extra[n_extra++] = anchor_mv;
         }
-      }
-    }
-    for (int ring = 3; ring <= 12; ring += 3) {
-      if (0.003f * float(ring) >= best_cost) break;
-      for (int dy = -ring; dy <= ring; dy += 3) {
-        int step_x = (abs(dy) == ring) ? 3 : (2 * ring);
-        for (int dx = -ring; dx <= ring; dx += step_x) {
-          float pen = 0.003f * float(abs(dx) + abs(dy));
+        for (int k = 0; k < n_extra; k++) {
+          int2 td = extra[k];
+          float pen = 0.003f * float(abs(td.x) + abs(td.y));
           if (pen >= best_cost) continue;
-          float raw = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + int2(dx, dy), iw, ih);
+          float raw = fg_sad3x3_tg<20u, 20u>(r0, r1, r2, c + td, win0, prev_sram, prev_l2, iw, ih);
           float cost = raw + pen;
-          if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = int2(dx, dy); }
+          if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = td; }
+          if (best_raw < 0.010f) break;
         }
       }
     }
-    int2 base_d = best_d;
-    if (!(base_d.x == 0 && base_d.y == 0 && best_cost <= 0.003f)) {
-      int dx_lo = max(-12, base_d.x - 2), dx_hi = min(12, base_d.x + 2);
-      int dy_lo = max(-12, base_d.y - 2), dy_hi = min(12, base_d.y + 2);
-      for (int dy2 = dy_lo; dy2 <= dy_hi; dy2++) {
-        for (int dx2 = dx_lo; dx2 <= dx_hi; dx2++) {
-          if (dx2 == base_d.x && dy2 == base_d.y) continue;
-          float pen = 0.003f * float(abs(dx2) + abs(dy2));
+    bool coarse_hit = (best_raw < 0.003f) ||
+                      ((best_d.x != 0 || best_d.y != 0) && best_raw < ((p.has_prev_m2 != 0u) ? 0.025f : 0.010f));
+    if (!coarse_hit) {
+      // Single-call-site hierarchical coarse acquisition:
+      //   stage 0: if temporal prior active (best_d != 0), 4 unit cardinals around temporal prior (catches +/-1 L2 acceleration);
+      //            else 8-pt isotropic r~3 ring ((+-3,0),(0,+-3),(+-2,+-2)) around (0,0) (100% SRAM hit at anchor=0)
+      //   stage 1: 16-pt ring-6 around (0,0) when stage 0 raw >= 0.025 (covers mid-edges like (-6,+3) for fast outliers)
+      //   stage 2: 8-pt radius-3 around stage-1 winner (reaches +/-12 after +/-1/+/-2 diamond)
+      bool use_t1 = (p.has_prev_m2 != 0u && (best_d.x != 0 || best_d.y != 0));
+      int2 base = use_t1 ? best_d : int2(0, 0);
+      for (int stage = 0; stage < 3; stage++) {
+        int npts = (stage == 0) ? (use_t1 ? 4 : 8) : ((stage == 1) ? 16 : 8);
+        bool improved = false;
+        for (int k = 0; k < npts; k++) {
+          int2 d = (stage == 0) ? (use_t1 ? (base + k_fg_card_offs[k]) : k_fg_r3_ring[k])
+                                : ((stage == 1) ? k_fg_r6_offs[k] : (base + k_fg_r3_offs[k]));
+          if (abs(d.x) > 12 || abs(d.y) > 12) continue;
+          float pen = 0.003f * float(abs(d.x) + abs(d.y));
           if (pen >= best_cost) continue;
-          float raw = (dx2 == 0 && dy2 == 0) ? raw_zero : fg_sad3x3_cached(r0, r1, r2, prev_l2, c + int2(dx2, dy2), iw, ih);
+          float raw = (d.x == 0 && d.y == 0) ? raw_zero
+                    : fg_sad3x3_tg<20u, 20u>(r0, r1, r2, c + d, win0, prev_sram, prev_l2, iw, ih);
           float cost = raw + pen;
-          if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = int2(dx2, dy2); }
+          if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; improved = true; }
+        }
+        if (stage == 0) {
+          if (best_raw < 0.025f || 0.018f >= best_cost) break;
+        } else if (stage == 1) {
+          if (!improved || best_raw < 0.015f) break;
+          base = best_d;
         }
       }
     }
-    m2.write(half4(half(best_d.x), half(best_d.y), 0.0h, 0.0h), gid);
+    float dx_sub = 0.0f, dy_sub = 0.0f;
+    fg_diamond_refine<20u, 20u, 12>(r0, r1, r2, c, win0, prev_sram, prev_l2, iw, ih,
+                                    raw_zero, 0.003f, 0.010f,
+                                    best_d, best_raw, best_cost, dx_sub, dy_sub);
+    float vx = clamp(float(best_d.x) + dx_sub, -12.0f, 12.0f);
+    float vy = clamp(float(best_d.y) + dy_sub, -12.0f, 12.0f);
+    m2.write(half4(half(vx), half(vy), 0.0h, 0.0h), gid);
     my_sad = uint(clamp(best_raw, 0.0f, 1.0f) * 256.0f + 0.5f);
     my_hi = (best_raw > 0.18f) ? 1u : 0u;
     my_tot = 1u;
@@ -375,35 +614,54 @@ kernel void fg_me_refine_l1(
     if (gid.x < w1 && gid.y < h1) m1.write(half4(0.0h), gid);
     return;
   }
-  threadgroup half tg_cur[18][18];
+  threadgroup half tg_cur[10][10];
+  threadgroup half tg_prev[24][24];
+  threadgroup int2 tg_anchor[1];
   int iw1 = int(w1), ih1 = int(h1);
-  int bx = int(tg.x * 16u) - 1, by = int(tg.y * 16u) - 1;
-  for (uint idx = li; idx < 324u; idx += 256u) {
-    uint ty = idx / 18u;
-    uint tx = idx - ty * 18u;
+  int w2 = int(m2.get_width()), h2 = int(m2.get_height());
+  float2 s21 = float2(float(iw1) / float(w2), float(ih1) / float(h2));
+  int bx = int(tg.x * 8u) - 1, by = int(tg.y * 8u) - 1;
+  for (uint idx = li; idx < 100u; idx += 64u) {
+    uint ty = (idx * 6554u) >> 16u;
+    uint tx = idx - ty * 10u;
     uint sx = uint(clamp(bx + int(tx), 0, iw1 - 1));
     uint sy = uint(clamp(by + int(ty), 0, ih1 - 1));
     tg_cur[ty][tx] = cur_l1.read(uint2(sx, sy)).x;
   }
+  if (li == 0u) {
+    int2 ctr1 = min(int2(int(tg.x * 8u) + 4, int(tg.y * 8u) + 4), int2(iw1 - 1, ih1 - 1));
+    int2 p2_ctr = int2(min(ctr1.x >> 1, w2 - 1), min(ctr1.y >> 1, h2 - 1));
+    tg_anchor[0] = int2(round(float2(m2.read(uint2(p2_ctr)).xy) * s21));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int2 anchor_mv = tg_anchor[0];
+  int2 win0 = int2(int(tg.x * 8u), int(tg.y * 8u)) + anchor_mv - int2(8, 8);
+  for (uint k = 0u; k < 9u; k++) {
+    uint idx = li + k * 64u;
+    uint ty = (idx * 2731u) >> 16u;
+    uint tx = idx - ty * 24u;
+    uint sx = uint(clamp(win0.x + int(tx), 0, iw1 - 1));
+    uint sy = uint(clamp(win0.y + int(ty), 0, ih1 - 1));
+    tg_prev[ty][tx] = prev_l1.read(uint2(sx, sy)).x;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (gid.x >= w1 || gid.y >= h1) return;
-  int w2 = int(m2.get_width()), h2 = int(m2.get_height());
-  float2 s21 = float2(float(iw1) / float(w2), float(ih1) / float(h2));
   int2 p2 = int2(min(int(gid.x >> 1u), w2 - 1), min(int(gid.y >> 1u), h2 - 1));
   int2 c = int2(gid);
   half3 r0 = half3(tg_cur[tid.y][tid.x],      tg_cur[tid.y][tid.x + 1u],      tg_cur[tid.y][tid.x + 2u]);
   half3 r1 = half3(tg_cur[tid.y + 1u][tid.x], tg_cur[tid.y + 1u][tid.x + 1u], tg_cur[tid.y + 1u][tid.x + 2u]);
   half3 r2 = half3(tg_cur[tid.y + 2u][tid.x], tg_cur[tid.y + 2u][tid.x + 1u], tg_cur[tid.y + 2u][tid.x + 2u]);
+  threadgroup const half *prev_sram = &tg_prev[0][0];
   int2 best_d = int2(0, 0);
-  float raw_zero = fg_sad3x3_cached(r0, r1, r2, prev_l1, c, iw1, ih1);
+  float raw_zero = fg_sad3x3_tg<24u, 24u>(r0, r1, r2, c, win0, prev_sram, prev_l1, iw1, ih1);
   float best_raw = raw_zero;
   float best_cost = best_raw;
-  if (best_cost > 0.0015f) {
+  if (best_raw >= 0.002f) {
     const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
     int2 seen_d[5];
     int n_seen = 0;
     for (int k = 0; k < 5; k++) {
-      if (k > 0 && best_cost <= 0.0015f) break;
+      if (k > 0 && ((best_raw < 0.003f) || ((best_d.x != 0 || best_d.y != 0) && best_raw < 0.012f))) break;
       int2 q = clamp(p2 + nbs[k], int2(0), int2(w2 - 1, h2 - 1));
       int2 d = int2(round(float2(m2.read(uint2(q)).xy) * s21));
       if (d.x == 0 && d.y == 0) continue;
@@ -415,55 +673,15 @@ kernel void fg_me_refine_l1(
       seen_d[n_seen++] = d;
       float pen = 0.0015f * float(abs(d.x) + abs(d.y));
       if (pen >= best_cost) continue;
-      float raw = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + d, iw1, ih1);
+      float raw = fg_sad3x3_tg<24u, 24u>(r0, r1, r2, c + d, win0, prev_sram, prev_l1, iw1, ih1);
       float cost = raw + pen;
       if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }
     }
   }
-  int2 base_d = best_d;
-  float card_raw[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
-  if (!(base_d.x == 0 && base_d.y == 0 && best_cost < 0.0015f)) {
-    for (int oy = -2; oy <= 2; oy++) {
-      for (int ox = -2; ox <= 2; ox++) {
-        if (ox == 0 && oy == 0) continue;
-        int2 d = base_d + int2(ox, oy);
-        float pen = 0.0015f * float(abs(d.x) + abs(d.y));
-        if (pen >= best_cost) continue;
-        float raw = (d.x == 0 && d.y == 0) ? raw_zero : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + d, iw1, ih1);
-        if (oy == 0 && ox == -1) card_raw[0] = raw;
-        else if (oy == 0 && ox == 1) card_raw[1] = raw;
-        else if (ox == 0 && oy == -1) card_raw[2] = raw;
-        else if (ox == 0 && oy == 1) card_raw[3] = raw;
-        float cost = raw + pen;
-        if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }
-      }
-    }
-  }
-  float c0 = best_raw;
   float dx_sub = 0.0f, dy_sub = 0.0f;
-  if (!(best_d.x == 0 && best_d.y == 0 && c0 < 0.002f)) {
-    bool at_base = (best_d.x == base_d.x && best_d.y == base_d.y);
-    int2 dm_x = best_d + int2(-1, 0);
-    int2 dp_x = best_d + int2(1, 0);
-    int2 dm_y = best_d + int2(0, -1);
-    int2 dp_y = best_d + int2(0, 1);
-    float cxm = (at_base && card_raw[0] >= 0.0f) ? card_raw[0]
-              : (dm_x.x == 0 && dm_x.y == 0)     ? raw_zero
-              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dm_x, iw1, ih1);
-    float cxp = (at_base && card_raw[1] >= 0.0f) ? card_raw[1]
-              : (dp_x.x == 0 && dp_x.y == 0)     ? raw_zero
-              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dp_x, iw1, ih1);
-    float denx = cxm - 2.0f * c0 + cxp;
-    if (denx > 1e-4f) dx_sub = clamp(0.5f * (cxm - cxp) / denx, -0.5f, 0.5f);
-    float cym = (at_base && card_raw[2] >= 0.0f) ? card_raw[2]
-              : (dm_y.x == 0 && dm_y.y == 0)     ? raw_zero
-              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dm_y, iw1, ih1);
-    float cyp = (at_base && card_raw[3] >= 0.0f) ? card_raw[3]
-              : (dp_y.x == 0 && dp_y.y == 0)     ? raw_zero
-              : fg_sad3x3_cached(r0, r1, r2, prev_l1, c + dp_y, iw1, ih1);
-    float deny = cym - 2.0f * c0 + cyp;
-    if (deny > 1e-4f) dy_sub = clamp(0.5f * (cym - cyp) / deny, -0.5f, 0.5f);
-  }
+  fg_diamond_refine<24u, 24u, 0>(r0, r1, r2, c, win0, prev_sram, prev_l1, iw1, ih1,
+                                 raw_zero, 0.0015f, 0.012f,
+                                 best_d, best_raw, best_cost, dx_sub, dy_sub);
   float vx = float(best_d.x) + dx_sub;
   float vy = float(best_d.y) + dy_sub;
   half hvx = half(vx), hvy = half(vy);

@@ -138,7 +138,7 @@ enum {
     RO_RE_BEGIN, RO_CE_BEGIN, RO_END,
     RO_BAR_QUEUE, RO_BAR_AFTER_STAGES, RO_BAR_ENCODER,
     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
-    RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S,
+    RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_EXEC_ICB, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S,
     RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL,
     RO_T_ADDR, RO_T_ADDR_BATCH, RO_T_TEX, RO_T_TEX_BATCH, RO_T_SAMP, RO_T_SAMP_BATCH,
     RO_LABEL, RO_R_TS, RO_C_TS,   // diagnostics: DM_NVN_ENC_LABEL, DM_NVN_GPUPROF
@@ -420,7 +420,7 @@ static void pr_init(void) {
         {RO_BAR_QUEUE, 3, 0}, {RO_BAR_AFTER_STAGES, 3, 0}, {RO_BAR_ENCODER, 3, 0},
         {RO_R_TABLE, 2, 1}, {RO_R_PSO, 1, 0}, {RO_R_DSS, 1, 0}, {RO_R_VIEWPORT, 6, 0}, {RO_R_SCISSOR, 4, 0}, {RO_R_CULL, 1, 0}, {RO_R_WINDING, 1, 0}, {RO_R_FILL, 1, 0}, {RO_R_BIAS, 3, 0}, {RO_R_CLIP, 1, 0},
         {RO_R_DBND, 2, 0}, {RO_R_SREF, 2, 0}, {RO_R_BLEND, 4, 0}, {RO_R_VIS, 2, 0}, {RO_R_AMP, 3, 0}, {RO_R_CMAP, 1, 0},
-        {RO_R_DRAW, 3, 0}, {RO_R_DRAW_INST, 5, 0}, {RO_R_DRAW_IND, 2, 2}, {RO_R_DRAW_IDX, 8, 8}, {RO_R_DRAW_IDX_IND, 5, 4 | 16}, {RO_R_MESH, 3, 0}, {RO_R_MESH_IND, 3, 1},
+        {RO_R_DRAW, 3, 0}, {RO_R_DRAW_INST, 5, 0}, {RO_R_DRAW_IND, 2, 2}, {RO_R_DRAW_IDX, 8, 8}, {RO_R_DRAW_IDX_IND, 5, 4 | 16}, {RO_R_MESH, 3, 0}, {RO_R_MESH_IND, 3, 1}, {RO_R_EXEC_ICB, 2, 2},
         {RO_R_STORE_C, 2, 0}, {RO_R_STORE_D, 1, 0}, {RO_R_STORE_S, 1, 0}, {RO_T_ADDR, 3, 3}, {RO_T_TEX, 3, 3}, {RO_T_SAMP, 3, 3}};
     for (size_t i = 0; i < sizeof na / sizeof *na; i++) { g_pr_nargs[na[i].op] = na[i].n; g_pr_skip[na[i].op] = na[i].skip; }
     if (g_pr) MLOG("DM_NVN_PASS_REPEAT=1: render passes recorded byte for byte as one of the previous frame are counted, and as the same structure (L1) and bindings (L2) at new addresses (the [pass repeat] line every 300 frames)");
@@ -499,16 +499,16 @@ static void pr_note(const rec_t *r) {
         x2 = x1; break; }
     case RO_T_ADDR: x2 = x1 + pr_mix(r->a[3]); break;
     case RO_T_TEX: case RO_T_SAMP: x2 = x1 + pr_mix(r->a[1]); break;
-    case RO_R_DRAW_IND: case RO_R_DRAW_IDX: case RO_R_MESH_IND: x2 = x1 + pr_mix(r->a[13]); break;
+    case RO_R_DRAW_IND: case RO_R_DRAW_IDX: case RO_R_MESH_IND: case RO_R_EXEC_ICB: x2 = x1 + pr_mix(r->a[13]); break;
     case RO_R_DRAW_IDX_IND: x2 = x1 + pr_mix(r->a[13]) + pr_mix(r->a[14] ^ 1); break;
     default: x2 = x1;
     }
-    if (g_pr_npend && op >= RO_R_DRAW && op <= RO_R_MESH_IND) {   // the tables bound since the last draw: which slots they hold (L1), and what (L2)
+    if (g_pr_npend && op >= RO_R_DRAW && op <= RO_R_EXEC_ICB) {   // the tables bound since the last draw: which slots they hold (L1), and what (L2)
         for (int k = 0; k < g_pr_npend; k++) { const pr_tab *p = pr_tab_of(g_pr_pend[k].t); uint64_t m = pr_mix(p->mb | (uint64_t)p->mx << 32) ^ pr_mix(p->ms + g_pr_pend[k].s); x1 += m; x2 += m + pr_tab_l2(p); }
         g_pr_npend = 0;
     }
     g_pr_h1 = pr_fold(g_pr_h1, x1); g_pr_h2 = pr_fold(g_pr_h2, x2);
-    if (op >= RO_R_DRAW && op <= RO_R_MESH_IND) g_pr_draws++;
+    if (op >= RO_R_DRAW && op <= RO_R_EXEC_ICB) g_pr_draws++;
 }
 // Cached IMP dispatch tables for dm-encode hot paths (render encoder + argument table): eliminates ~1M/s objc_msgSend on P-cores.
 // Guarded by e != nil && g_rx_re_imp.ok && g_rx_is_render so nil-encoder unit tests (t_rec_align.m) and compute encoders fall back safely.
@@ -685,6 +685,7 @@ static void rec_exec(const rec_t *r) {
     case RO_R_DRAW_IDX_IND: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawIdxInd(e, g_rx_re_imp.s_drawIdxInd, a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
     case RO_R_MESH: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:MTLSizeMake(a[0], 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;
     case RO_R_MESH_IND: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;   // PR #1312's indirect task / mesh draws: the encode thread (iOS) aborted on the selector
+    case RO_R_EXEC_ICB: [(id<MTL4RenderCommandEncoder>)e executeCommandsInBuffer:rec_id(a[0]) indirectBuffer:a[1]]; break;
     case RO_R_STORE_C: [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:a[0] atIndex:a[1]]; break;
     case RO_R_STORE_D: [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:a[0]]; break;
     case RO_R_STORE_S: [(id<MTL4RenderCommandEncoder>)e setStencilStoreAction:a[0]]; break;
@@ -960,6 +961,7 @@ static inline void rec_end_fast(void) { g_rec_enc_cur = nil; rec_t *r = rec_put(
     rec_t *r = rec_put(RO_R_DRAW_IDX_IND, 0); r->a[0] = p; r->a[1] = t; r->a[2] = g; r->a[3] = len; r->a[4] = ind; if (__builtin_expect(g_pr_rp > 0, 0)) { r->a[13] = pr_addr_id(g); r->a[14] = pr_addr_id(ind); } }
 - (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH, 0); r->a[0] = g.width; r->a[1] = m.width; r->a[2] = o.width; }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)ib threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH_IND, 0); r->a[0] = ib; r->a[1] = m.width; r->a[2] = o.width; if (__builtin_expect(g_pr_rp > 0, 0)) r->a[13] = pr_addr_id(ib); }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(MTLGPUAddress)g { rec_t *r = rec_put(RO_R_EXEC_ICB, 1); r->a[0] = rec_obj(icb); r->a[1] = g; if (__builtin_expect(g_pr_rp > 0, 0)) r->a[13] = pr_addr_id(g); }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_R_STORE_C, 0); r->a[0] = a; r->a[1] = i; }
 - (void)setDepthStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_D, 0)->a[0] = a; }
 - (void)setStencilStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_S, 0)->a[0] = a; }

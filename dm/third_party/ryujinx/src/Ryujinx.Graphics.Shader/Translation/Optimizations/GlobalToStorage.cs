@@ -1283,6 +1283,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         private const int GmemMapLog2 = 13;
         private const int GmemMapEntryWords = 8;
         private const int GmemHintShift = 21;
+        // nxnative: O(1) 2-level GPU radix directory appended after the 256 KiB sorted table (dmsh_abi.h DMSH_GMEM_L1_* / DMSH_GMEM_L2_*).
+        // L1: 4096 uint32 entries at word 65536 covering [0, 512 GiB) in 128 MiB chunks; L2: 64 * 2048 uint16 entries at word 69632 covering 64 KiB pages.
+        private const int GmemL1Shift = 27;
+        private const int GmemL1Bits = 12;
+        private const int GmemL2Shift = 16;
+        private const int GmemL1WordBase = (1 << GmemMapLog2) * GmemMapEntryWords;
+        private const int GmemL2WordBase = GmemL1WordBase + (1 << GmemL1Bits);
 
         // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: a bitmap of the table entries the stores and atomics wrote through. The host
         // cannot know where a store through a loaded pointer lands before the GPU runs it, and it only wants the pools. Read first: a bit is set once, so nearly every store of a shader
@@ -1572,6 +1579,46 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
+
+            // O(1) 2-level radix lookup for [0, 512 GiB) when word 7 of empty entry 0 signals the 528 KiB layout (0 in legacy 256 KiB tables).
+            Operand radixOn = context.ICompareNotEqual(MapWord(Const(0), 7), Const(0));
+            Operand inRadix = context.BitwiseAnd(radixOn, context.ICompareLessUnsigned(addrHigh, Const(1 << (GmemL1Bits - (32 - GmemL1Shift)))));
+            Operand lblFallback = Label();
+            context.BranchIfFalse(lblFallback, inRadix);
+
+            Operand l1Idx = context.BitwiseOr(context.ShiftLeft(addrHigh, Const(32 - GmemL1Shift)), context.ShiftRightU32(addrLow, Const(GmemL1Shift)));
+            Operand l1Val = context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(Const(GmemL1WordBase), l1Idx));
+
+            // 0: unmapped 128 MiB super-chunk -> return 0 in 1 load
+            Operand lblL1NonZero = Label();
+            context.BranchIfTrue(lblL1NonZero, context.ICompareNotEqual(l1Val, Const(0)));
+            context.Return(Const(0));
+            context.MarkLabel(lblL1NonZero);
+
+            // 0xFFFFFFFFu: L2 capacity exceeded -> fall back to hint + 13-step binary search
+            context.BranchIfTrue(lblFallback, context.ICompareEqual(l1Val, Const(-1)));
+
+            // 0x80000000u | entry_i: single pool covers the entire 128 MiB chunk -> return entry_i in 1 load
+            Operand lblCheckL2 = Label();
+            context.BranchIfFalse(lblCheckL2, context.ICompareNotEqual(context.BitwiseAnd(l1Val, Const(unchecked((int)0x80000000u))), Const(0)));
+            context.Return(context.BitwiseAnd(l1Val, Const((1 << GmemMapLog2) - 1)));
+            context.MarkLabel(lblCheckL2);
+
+            // 0x40000000u | l2_slot: probe 64 KiB page inside the 2048-entry uint16 L2 subtable (2 loads)
+            Operand l2Slot = context.BitwiseAnd(l1Val, Const(0x3FFFFFFF));
+            Operand l2Page = context.BitwiseAnd(context.ShiftRightU32(addrLow, Const(GmemL2Shift)), Const((1 << (GmemL1Shift - GmemL2Shift)) - 1));
+            Operand l2WordIdx = context.IAdd(
+                Const(GmemL2WordBase),
+                context.IAdd(context.ShiftLeft(l2Slot, Const(GmemL1Shift - GmemL2Shift - 1)), context.ShiftRightU32(l2Page, Const(1))));
+            Operand l2Word = context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), l2WordIdx);
+            Operand l2Shift = context.ShiftLeft(context.BitwiseAnd(l2Page, Const(1)), Const(4));
+            Operand l2Val = context.BitwiseAnd(context.ShiftRightU32(l2Word, l2Shift), Const(0xFFFF));
+
+            // 0xFFFFu: sub-64 KiB partial page or multi-pool straddle -> fall back to hint + 13-step binary search
+            context.BranchIfTrue(lblFallback, context.ICompareEqual(l2Val, Const(0xFFFF)));
+            context.Return(l2Val);
+
+            context.MarkLabel(lblFallback);
 
             // The hint of the address's 2 MiB chunk names an entry holding the whole chunk (dmsh_abi.h DMSH_GMEM_HINT_SHIFT). An address too high for the tag searches
             Operand chunk = context.BitwiseOr(context.ShiftLeft(addrHigh, Const(32 - GmemHintShift)), context.ShiftRightU32(addrLow, Const(GmemHintShift)));

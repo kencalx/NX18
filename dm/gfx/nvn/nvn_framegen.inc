@@ -688,7 +688,7 @@ static fg_fi_ent g_fg_fi_cache[FG_FI_CACHE];
 static uint64_t g_fg_fi_use_seq;
 static _Atomic uint64_t g_fg_fi_created, g_fg_fi_cache_hits, g_fg_fi_cover_hits;
 static id<MTLTexture> g_fg_out, g_fg_out_raw, g_fg_in, g_fg_win;   // the generated frame (and its linear backing when sRGB); the crop of the presented frame; G put back at that crop
-static id<MTL4CommandAllocator> g_fg_alloc[3]; static id<MTL4CommandBuffer> g_fg_cb[3]; static id<MTLBuffer> g_fg_uv[3];
+static id<MTL4CommandAllocator> g_fg_alloc[3], g_fg_pres_alloc[3]; static id<MTL4CommandBuffer> g_fg_cb[3], g_fg_pres_cb[3]; static id<MTLBuffer> g_fg_uv[3];
 // Host Metal 4 GPU hierarchical luma+depth motion estimator & scene-cut guard (DM_FRAMEGEN_HOST_MOTION, default 1; display-link thread under g_fg_res_mu)
 typedef struct { uint32_t sum_sad, hi_cnt, total_cnt, cut, nz_cnt, pad0, pad1, pad2; } fg_me_stat;
 typedef struct { uint32_t vertexCount, instanceCount, vertexStart, baseInstance; } fg_me_indirect;
@@ -860,7 +860,7 @@ static int fg_me_init(void) {
             return 0;
         }
     }
-    if (psos[0].maxTotalThreadsPerThreadgroup < 256 || psos[1].maxTotalThreadsPerThreadgroup < 64 || psos[2].maxTotalThreadsPerThreadgroup < 256 ||
+    if (psos[0].maxTotalThreadsPerThreadgroup < 256 || psos[1].maxTotalThreadsPerThreadgroup < 64 || psos[2].maxTotalThreadsPerThreadgroup < 64 ||
         psos[3].maxTotalThreadsPerThreadgroup < 64 || psos[4].maxTotalThreadsPerThreadgroup < 64 || psos[5].maxTotalThreadsPerThreadgroup < 64 ||
         psos[6].maxTotalThreadsPerThreadgroup < 64) {
         g_fg_me_init_state = 2;
@@ -1214,7 +1214,9 @@ static inline void fg_me_dispatch_2d(id<MTL4ComputeCommandEncoder> ce, id<MTLCom
     [ce setComputePipelineState:pso];
     [ce dispatchThreadgroups:MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
 }
-static uint64_t g_fg_fence[3], g_fg_done[3], g_fg_n;   // g_fg_done: under g_pq_mu
+static uint64_t g_fg_fence[3], g_fg_done[3], g_fg_early_fence[3], g_fg_early_done[3], g_fg_early_ms_seq[3], g_fg_n;   // g_fg_done / g_fg_early_*: under g_pq_mu
+static double g_fg_early_ms[3];   // under g_pq_mu
+static _Atomic uint64_t g_fg_early_cb_commits;
 static double g_fg_gpu[600]; static int g_fg_gpu_n;   // under g_pq_mu
 // The last generated frame whose present pass ran the live present's MetalFX scaler or edge smoothing (g_fx_present, g_aa_present; under g_pq_mu): present_fx_idle releases
 // neither while that frame is still on the GPU, as it waits for the last real present that ran them
@@ -1248,7 +1250,9 @@ static _Atomic uint64_t g_fg_idle;   // frames the display link took in a row wi
 // none. A generated frame takes it back (fg_present_gen), and one made from a g_fg_idle read before a generated frame lapses (fg_idle_tick): generation runs again, all of it in use
 static _Atomic uint64_t g_fg_trim_req, g_fg_gen_n;
 static int fg_link_held(void) {
-    if (g_fg_out || g_fg_out_raw || g_fg_in || g_fg_win || g_fg_alloc[0] || g_fg_alloc[1] || g_fg_alloc[2]
+    if (g_fg_out || g_fg_out_raw || g_fg_in || g_fg_win
+        || g_fg_alloc[0] || g_fg_alloc[1] || g_fg_alloc[2]
+        || g_fg_pres_alloc[0] || g_fg_pres_alloc[1] || g_fg_pres_alloc[2]
         || g_fg_me_mot || g_fg_me_l0[0] || g_fg_me_m0 || g_fg_me_cut_l0 || g_fg_me_stat[0]
         || g_fg_me_indirect[0] || g_fg_me_tiles[0] || g_fg_tvp
         || g_fg_ml_pso || g_fg_ml_heap || g_fg_me_m1_ml || g_fg_ml_in_buf[0] || g_fg_ml_out_buf[0]) return 1;
@@ -1261,7 +1265,7 @@ static int fg_gen_in_flight(uint64_t wait_ns) {
     uint64_t until = now_ns() + wait_ns; int busy;
     pthread_mutex_lock(&g_pq_mu);
     for (;;) {
-        busy = 0; for (int i = 0; i < 3; i++) busy |= g_fg_done[i] < g_fg_fence[i];
+        busy = 0; for (int i = 0; i < 3; i++) busy |= (g_fg_early_done[i] < g_fg_early_fence[i]) || (g_fg_done[i] < g_fg_fence[i]);
         uint64_t t = now_ns(); if (!busy || t >= until) break;
         struct timespec ts = {(time_t)((until - t) / 1000000000ull), (long)((until - t) % 1000000000ull)};
         pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &ts);
@@ -1304,7 +1308,7 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
         if (g_fg_ml_out_ten[i]) res_remove(g_fg_ml_out_ten[i]);
         if (g_fg_ml_in_buf[i]) { b += (int64_t)g_fg_ml_in_buf[i].allocatedSize; res_remove(g_fg_ml_in_buf[i]); }
         if (g_fg_ml_out_buf[i]) { b += (int64_t)g_fg_ml_out_buf[i].allocatedSize; res_remove(g_fg_ml_out_buf[i]); }
-        g_fg_alloc[i] = nil; g_fg_cb[i] = nil; g_fg_uv[i] = nil; g_fg_me_stat[i] = nil; g_fg_me_u[i] = nil;
+        g_fg_alloc[i] = nil; g_fg_cb[i] = nil; g_fg_pres_alloc[i] = nil; g_fg_pres_cb[i] = nil; g_fg_uv[i] = nil; g_fg_me_stat[i] = nil; g_fg_me_u[i] = nil;
         g_fg_me_indirect[i] = nil; g_fg_me_tiles[i] = nil;
         g_fg_ml_in_ten[i] = nil; g_fg_ml_out_ten[i] = nil; g_fg_ml_in_buf[i] = nil; g_fg_ml_out_buf[i] = nil;
     }
@@ -1617,7 +1621,7 @@ static void fg_shot_write(int ai, uint64_t seq, __strong id<MTLTexture> t[2]) {
     g_fg_shot.k++; g_fg_shot.left--;
     id<MTLTexture> g = t[0], f = t[1]; NSString *sg = @(pg), *sf = @(pf);
     dispatch_async(q, ^{
-        pthread_mutex_lock(&g_pq_mu); while (g_fg_done[ai] < seq && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
+        pthread_mutex_lock(&g_pq_mu); while (g_fg_early_done[ai] < seq && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
         shot(g, sg.UTF8String, 0, NULL); shot(f, sf.UTF8String, 0, NULL);
         res_remove(g); res_remove(f);
     });
@@ -1675,12 +1679,15 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     fg_now_note(o.why);
     fg_status();
     if (!o.gen) { if (s) { os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); } return 0; }
-    // G's own command allocators (three, used in turn), so the real frames keep theirs by ticket (present_now)
+    // G's own command allocators (three, used in turn), split into early_cb (ME + MetalFX + cut-guard + history, committed before waitForDrawable) and pres_cb (drawable blit)
     int ai = (int)(g_fg_n++ % FG_OUT_RING);
     uint64_t fg_tseq0 = t_res_add_seq;
     if (!g_fg_alloc[ai]) {
         g_fg_alloc[ai] = [g_dev newCommandAllocator]; g_fg_cb[ai] = [g_dev newCommandBuffer];
         g_fg_uv[ai] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UV_FLOATS options:MTLResourceStorageModeShared]; res_add(g_fg_uv[ai]);
+    }
+    if (!g_fg_pres_alloc[ai]) {
+        g_fg_pres_alloc[ai] = [g_dev newCommandAllocator]; g_fg_pres_cb[ai] = [g_dev newCommandBuffer];
     }
     // The interpolator works on the crop: a crop that is part of the window texture (Ocarina of Time's 2048x1152 of 2560x1440) is copied out first, and G is the crop's size
     // (the interpolator maps its content rectangle onto the whole of its colour and output). G is then copied back to the crop's place in a texture of the window texture's
@@ -1744,7 +1751,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     }
     id<MTLTexture> col = partial ? g_fg_in : src;
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
-    if (!g_fg_out || !g_fg_out_raw || !col || (partial && !g_fg_win) || !g_fg_alloc[ai] || !g_fg_cb[ai] || !g_fg_uv[ai] || !layer) {
+    if (!g_fg_out || !g_fg_out_raw || !col || (partial && !g_fg_win) || !g_fg_alloc[ai] || !g_fg_cb[ai] || !g_fg_pres_alloc[ai] || !g_fg_pres_cb[ai] || !g_fg_uv[ai] || !layer) {
         if (t_res_add_seq > fg_tseq0 && t_res_add_seq > g_fg_res_need) g_fg_res_need = t_res_add_seq;
         fg_undo(&g_fg_gate); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); return 0;
     }
@@ -1786,7 +1793,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         res_commit_for(c.dep, LOCK_SITE);
         if (!use_me_mot && c.mot) res_commit_for(c.mot, LOCK_SITE);
     }
-    pthread_mutex_lock(&g_pq_mu); while (g_fg_done[ai] < g_fg_fence[ai] && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu); while ((g_fg_early_done[ai] < g_fg_early_fence[ai] || g_fg_done[ai] < g_fg_fence[ai]) && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
+    if (gpu_gone()) { gpu_gone_skip(); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0; }
     if (use_host_me) {
         memset(g_fg_me_tag.stat_ptr[ai], 0, sizeof(fg_me_stat));
         *(fg_me_indirect *)g_fg_me_tag.ind_ptr[ai] = (fg_me_indirect){
@@ -1807,9 +1815,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     }
     MTLResourceID col_rid = partial ? g_fg_in_tag.rid : src_rid;
     [g_fg_alloc[ai] reset];
-    id<MTL4CommandBuffer> cb = g_fg_cb[ai];
-    [cb beginCommandBufferWithAllocator:g_fg_alloc[ai]];
-    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];   // MetalFX opens encoders of its own, which take no barrier: this one orders it after the frame's work and the presents before
+    [g_fg_pres_alloc[ai] reset];
+    id<MTL4CommandBuffer> early_cb = g_fg_cb[ai];
+    [early_cb beginCommandBufferWithAllocator:g_fg_alloc[ai]];
+    id<MTL4ComputeCommandEncoder> ce = [early_cb computeCommandEncoder];   // MetalFX opens encoders of its own, which take no barrier: this one orders it after the frame's work and the presents before
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:(use_host_me ? (MTLStageBlit | MTLStageDispatch) : MTLStageBlit) visibilityOptions:resource_vis()];
     if (partial) {
         [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:col destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -1834,7 +1843,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         [ce dispatchThreadgroups:MTLSizeMake((pw + 15) / 16, (ph + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         if (me_have_prev) {
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Coarse block match on L2 with 10x10 TG tile cache + temporal predictor + scene-cut/still stats reduction (fixed 8x8 threadgroup)
+            // Coarse block match on L2 with 10x10 cur + 20x20 motion-anchored prev TG-SRAM + 2-step diamond + parabolic fit (fixed 8x8 threadgroup)
             [at setTexture:g_fg_me_tag.l2_rid[me_cur_slot] atIndex:0];
             [at setTexture:g_fg_me_tag.l2_rid[me_prev_slot] atIndex:1];
             [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
@@ -1844,7 +1853,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [ce setComputePipelineState:g_fg_me_pso_coarse];
             [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[2] + 7) / 8, ((NSUInteger)me_h[2] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Refine on L1 with inline scene-cut & stationary-frame verdict, 18x18 TG tile cache, parabolic sub-texel fit, and fused 6-ch Core AI tensor pack (fixed 16x16 threadgroup)
+            // Refine on L1 with inline scene-cut & still verdict, 10x10 cur + 24x24 motion-anchored prev TG-SRAM, 2-step diamond, parabolic fit, and fused 6-ch Core AI tensor pack (fixed 8x8 threadgroup)
             [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
             [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
             [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
@@ -1854,7 +1863,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
             [at setAddress:(use_ml ? g_fg_ml_in_buf[ai].gpuAddress : g_fg_me_tag.stat_gpu[ai]) atIndex:2];
             [ce setComputePipelineState:g_fg_me_pso_refine];
-            [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 7) / 8, ((NSUInteger)me_h[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             MTLResourceID m1_src_rid = g_fg_me_tag.m1_rid;
             if (use_mpp) {
                 [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1872,7 +1881,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             } else if (use_ml) {
                 [ce barrierAfterStages:(MTLStageBlit | MTLStageDispatch) beforeQueueStages:MTLStageMachineLearning visibilityOptions:MTL4VisibilityOptionDevice];
                 [ce endEncoding];
-                id<MTL4MachineLearningCommandEncoder> mle = [cb machineLearningCommandEncoder];
+                id<MTL4MachineLearningCommandEncoder> mle = [early_cb machineLearningCommandEncoder];
                 [mle setPipelineState:g_fg_ml_pso];
                 [mle setArgumentTable:g_fg_ml_at];
                 [g_fg_ml_at setResource:g_fg_ml_in_ten[ai].gpuResourceID atBufferIndex:0];
@@ -1880,7 +1889,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 [mle dispatchNetworkWithIntermediatesHeap:g_fg_ml_heap];
                 [mle barrierAfterStages:MTLStageMachineLearning beforeQueueStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
                 [mle endEncoding];
-                ce = [cb computeCommandEncoder];
+                ce = [early_cb computeCommandEncoder];
                 [ce setArgumentTable:at];
                 [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
                 [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
@@ -1928,7 +1937,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     fi.motionVectorScaleX = use_me_mot ? 1.0f : c.mvx; fi.motionVectorScaleY = use_me_mot ? 1.0f : c.mvy; fi.jitterOffsetX = c.jx; fi.jitterOffsetY = c.jy;
     fi.deltaTime = (float)it->period; fi.depthReversed = c.rev; fi.shouldResetHistory = o.reset_history;
     fi.nearPlane = 0.1f; fi.farPlane = 1000.0f; fi.fieldOfView = 60.0f; fi.aspectRatio = c.ch ? (float)c.cw / (float)c.ch : 16.0f / 9.0f;   // not known generically (no matrices: "not supplied")
-    [fi encodeToCommandBuffer:cb];
+    [fi encodeToCommandBuffer:early_cb];
     id<MTLRenderPipelineState> cut_pso = use_me_mot ? fg_cut_pso_for(src_pf) : nil;
     int run_cut_guard = use_me_mot && cut_pso != nil && g_fg_cut_at != nil;
     if (run_cut_guard) {
@@ -1939,7 +1948,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             g_fg_cut_ca0.storeAction = MTLStoreActionStore;
         }
         g_fg_cut_ca0.texture = g_fg_out;
-        id<MTL4RenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:g_fg_cut_rp];
+        id<MTL4RenderCommandEncoder> re = [early_cb renderCommandEncoderWithDescriptor:g_fg_cut_rp];
         g_fg_cut_ca0.texture = nil;
         if (re) {
             [re barrierAfterQueueStages:MTLStageAll beforeStages:(MTLStageVertex | MTLStageFragment) visibilityOptions:resource_vis()];
@@ -1957,20 +1966,17 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         }
     }
     if (partial) {   // G to the crop's place in g_fg_win (after MetalFX / cut-guard render pass)
-        ce = [cb computeCommandEncoder];
+        ce = [early_cb computeCommandEncoder];
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
         [ce copyFromTexture:g_fg_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:g_fg_win destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(r[0], r[1], 0)];
         [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
         [ce endEncoding];
     }
-    int kind = present_encode_m4(cb, partial ? g_fg_win : g_fg_out, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present);
-    id<MTLTexture> shots[2]; fg_shot_copy(cb, col, shots);
-    [cb endCommandBuffer];
-    if (!kind) { os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0; }   // nothing was waited/committed on dr: present_now uses dr cleanly for the real frame
-    if (gpu_gone()) { gpu_gone_skip(); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0; }
+    id<MTLTexture> shots[2]; fg_shot_copy(early_cb, col, shots);
+    [early_cb endCommandBuffer];
     uint64_t seq = g_fg_n;
-    MTL4CommitOptions *op = [MTL4CommitOptions new];
-    // A Metal 4 command buffer retains nothing: what it reads and writes lives until it has completed. The interpolator too, which a new key replaces (fg_interp_for drops it)
+    MTL4CommitOptions *early_op = [MTL4CommitOptions new];
+    // A Metal 4 command buffer retains nothing: what early_cb reads and writes lives until early_cb completes.
     id<MTLTexture> keep_dep = c.dep, keep_mot = use_me_mot ? g_fg_me_mot : c.mot, keep_src = src, keep_col = col, keep_out = g_fg_out, keep_win = partial ? g_fg_win : nil;
     id<MTLTexture> keep_l0c = use_host_me ? g_fg_me_l0[me_cur_slot] : nil, keep_l1c = use_host_me ? g_fg_me_l1[me_cur_slot] : nil, keep_l2c = use_host_me ? g_fg_me_l2[me_cur_slot] : nil;
     id<MTLTexture> keep_l0p = use_me_mot ? g_fg_me_l0[me_prev_slot] : nil, keep_l1p = use_me_mot ? g_fg_me_l1[me_prev_slot] : nil, keep_l2p = use_me_mot ? g_fg_me_l2[me_prev_slot] : nil;
@@ -1984,12 +1990,14 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTLBuffer> keep_ml_in_buf = use_ml ? g_fg_ml_in_buf[ai] : nil, keep_ml_out_buf = use_ml ? g_fg_ml_out_buf[ai] : nil;
     id<MTLTensor> keep_ml_in_ten = use_ml ? g_fg_ml_in_ten[ai] : nil, keep_ml_out_ten = use_ml ? g_fg_ml_out_ten[ai] : nil;
     id<MTL4FXFrameInterpolator> keep_fi = fi;
-    [op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-        fb_in("generated frame");
+    id<MTLTexture> keep_shot0 = shots[0], keep_shot1 = shots[1];
+    [early_op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        fb_in("generated frame early");
         (void)keep_dep; (void)keep_mot; (void)keep_src; (void)keep_col; (void)keep_out; (void)keep_win; (void)keep_fi;
         (void)keep_l0c; (void)keep_l1c; (void)keep_l2c; (void)keep_l0p; (void)keep_l1p; (void)keep_l2p; (void)keep_m2c; (void)keep_m2p; (void)keep_m1; (void)keep_m1_ml; (void)keep_m0; (void)keep_cut_l0;
         (void)keep_me_u; (void)keep_me_ind; (void)keep_me_tiles; (void)keep_cut_pso; (void)keep_mpp_wbuf;
         (void)keep_ml_pso; (void)keep_ml_heap; (void)keep_ml_in_buf; (void)keep_ml_out_buf; (void)keep_ml_in_ten; (void)keep_ml_out_ten;
+        (void)keep_shot0; (void)keep_shot1;
         if (keep_me_stat) {
             const fg_me_stat *st = (const fg_me_stat *)keep_me_stat.contents;
             int is_still = st->total_cnt > 0u && st->hi_cnt == 0u && st->nz_cnt == 0u &&
@@ -2000,10 +2008,67 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 atomic_fetch_add_explicit(&g_fg_me_cuts, 1, memory_order_relaxed);
             }
         }
+        gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
+        if (f.error) { MLOG("[RED] frame generation: generated frame early command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "generated frame early"); }
+        double ems = (f.GPUEndTime - f.GPUStartTime) * 1e3;
+        pthread_mutex_lock(&g_pq_mu);
+        if (seq > g_fg_early_done[ai]) g_fg_early_done[ai] = seq;
+        if (ems > 0 && ems < 1000) { g_fg_early_ms[ai] = ems; g_fg_early_ms_seq[ai] = seq; }
+        g_pq_inflight--;
+        pthread_cond_broadcast(&g_pq_cv);
+        pthread_mutex_unlock(&g_pq_mu);
+        fb_out();
+    }];
+    pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
+    if (gpu_gone()) {
+        gpu_gone_skip();
+        pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
+        os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0;
+    }
+    // Commit all drawable-independent work (ME + MetalFX + cut-guard + window/shot copy) BEFORE waiting on the display drawable
+    id<MTL4CommandBuffer> early_bufs[] = {early_cb};
+    [g_q4 commit:early_bufs count:1 options:early_op];
+    atomic_fetch_add_explicit(&g_fg_early_cb_commits, 1, memory_order_relaxed);
+    g_fg_early_fence[ai] = seq;
+    if (use_host_me) {
+        g_fg_me_prev_valid = 1; g_fg_me_prev_slot = me_cur_slot; g_fg_me_prev_ticket = ticket; g_fg_me_m2_valid = use_me_mot;
+        if (use_me_mot) atomic_fetch_add_explicit(&g_fg_me_runs, 1, memory_order_relaxed);
+        if (use_ml || use_mpp) atomic_fetch_add_explicit(&g_fg_ml_runs, 1, memory_order_relaxed);
+        if (use_mpp) atomic_fetch_add_explicit(&g_fg_mpp_runs, 1, memory_order_relaxed);
+    }
+    os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk);   // early_cb committed: capture slot can now be safely reused after early_cb on g_q4
+    fg_shot_write(ai, seq, shots);
+
+    // Headless / no-drawable or GPU-lost guard: never touch dr; early_cb still drains cleanly via g_fg_early_fence/done
+    if (!dr || !dr.texture || gpu_gone()) {
+        if (gpu_gone()) gpu_gone_skip();
+        fg_undo(&g_fg_gate);
+        return 0;
+    }
+    id<MTL4CommandBuffer> pres_cb = g_fg_pres_cb[ai];
+    [pres_cb beginCommandBufferWithAllocator:g_fg_pres_alloc[ai]];
+    id<MTLTexture> pres_src = partial ? g_fg_win : g_fg_out;
+    int kind = present_encode_m4(pres_cb, pres_src, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present);
+    [pres_cb endCommandBuffer];
+    if (!kind || gpu_gone()) {
+        if (gpu_gone()) gpu_gone_skip();
+        fg_undo(&g_fg_gate);
+        return 0;
+    }
+    MTL4CommitOptions *pres_op = [MTL4CommitOptions new];
+    id<MTLTexture> keep_pres_src = pres_src;
+    id<MTLBuffer> keep_uv = g_fg_uv[ai];
+    [pres_op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        fb_in("generated frame");
+        (void)keep_pres_src; (void)keep_uv;
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);   // Vitals' GPU busy counts the generated frames' work too
         if (f.error) { MLOG("[RED] frame generation: generated frame command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "generated frame"); }
         pthread_mutex_lock(&g_pq_mu); if (seq > g_fg_done[ai]) g_fg_done[ai] = seq; g_pq_inflight--;
-        double ms = (f.GPUEndTime - f.GPUStartTime) * 1e3; if (ms > 0 && ms < 1000) g_fg_gpu[g_fg_gpu_n++ % 600] = ms; fg_paced(target_ts, f.GPUEndTime, 1);
+        double pms = (f.GPUEndTime - f.GPUStartTime) * 1e3;
+        double ems = (g_fg_early_ms_seq[ai] == seq) ? g_fg_early_ms[ai] : 0.0;
+        double ms = (pms > 0 && pms < 1000) ? (pms + ems) : ems;
+        if (ms > 0 && ms < 1000) g_fg_gpu[g_fg_gpu_n++ % 600] = ms;
+        fg_paced(target_ts, f.GPUEndTime, 1);
         pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
         fb_out();
     }];
@@ -2014,23 +2079,15 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
         gpu_gone_skip();
         pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
-        os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0;
+        fg_undo(&g_fg_gate); return 0;
     }
-    id<MTL4CommandBuffer> buffers[] = {cb};
+    id<MTL4CommandBuffer> pres_bufs[] = {pres_cb};
     [g_q4 waitForDrawable:dr];
-    [g_q4 commit:buffers count:1 options:op];
-    if (use_host_me) {
-        g_fg_me_prev_valid = 1; g_fg_me_prev_slot = me_cur_slot; g_fg_me_prev_ticket = ticket; g_fg_me_m2_valid = use_me_mot;
-        if (use_me_mot) atomic_fetch_add_explicit(&g_fg_me_runs, 1, memory_order_relaxed);
-        if (use_ml || use_mpp) atomic_fetch_add_explicit(&g_fg_ml_runs, 1, memory_order_relaxed);
-        if (use_mpp) atomic_fetch_add_explicit(&g_fg_mpp_runs, 1, memory_order_relaxed);
-    }
-    os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk);   // committed: a capture into this slot from now on is committed after this command buffer
+    [g_q4 commit:pres_bufs count:1 options:pres_op];
     g_fg_fence[ai] = seq;
     [g_q4 signalDrawable:dr];
     [dr addPresentedHandler:^(id<MTLDrawable> d) { fg_shown(d.presentedTime, 1); }];
     [dr present];   // on the tick's own target time (the display link's drawable); no presented-time record: g_pres follows the real frames
-    fg_shot_write(ai, seq, shots);
     static int said; if (!said++) MLOG("frame generation: first generated frame shown (frame %llu, ticket %llu)", (unsigned long long)it->frame, (unsigned long long)ticket);
     return 1;
 }
