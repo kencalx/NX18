@@ -1,7 +1,45 @@
 #import "nvn_deswizzle_gpu.h"
 #import "../nvn/host_msl.h"
 
-static id<MTLComputePipelineState> g_nvn_deswz_pipeline, g_nvn_deswz_direct[5], g_nvn_deswz_direct_3d[5];
+static id<MTLComputePipelineState> g_nvn_deswz_pipeline, g_nvn_deswz_layers, g_nvn_deswz_sparse;
+static id<MTLComputePipelineState> g_nvn_deswz_direct[5], g_nvn_deswz_direct_3d[5];
+
+// Per-encoder/table buffer-address cache for deduplicating redundant [table setAddress:... atIndex:0/1] calls
+// across consecutive dispatches on the same upload encoder. Invalidated whenever !bound, *bound == NVN_DESWZ_BOUND_NONE,
+// or enc/table pointer changes.
+static __thread const void *t_deswz_enc, *t_deswz_table;
+static __thread uint64_t t_deswz_a0, t_deswz_a1;
+static __thread uint8_t t_deswz_v0, t_deswz_v1;
+
+static inline void deswz_bind_begin(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
+                                    int bstate, id<MTLComputePipelineState> ps) {
+    const void *ep = (__bridge const void *)enc, *tp = (__bridge const void *)table;
+    if (!bound) {
+        [enc setArgumentTable:table];
+        [enc setComputePipelineState:ps];
+        t_deswz_enc = NULL; t_deswz_table = NULL; t_deswz_v0 = t_deswz_v1 = 0;
+        return;
+    }
+    if (*bound == NVN_DESWZ_BOUND_NONE || t_deswz_enc != ep || t_deswz_table != tp) {
+        t_deswz_enc = ep; t_deswz_table = tp; t_deswz_v0 = t_deswz_v1 = 0;
+    }
+    if (*bound != bstate) {
+        [enc setComputePipelineState:ps];
+        *bound = bstate;
+    }
+}
+static inline void deswz_set_addr0(id<MTL4ArgumentTable> table, int *bound, uint64_t addr) {
+    if (!bound || !t_deswz_v0 || t_deswz_a0 != addr) {
+        [table setAddress:addr atIndex:0];
+        if (bound) { t_deswz_a0 = addr; t_deswz_v0 = 1; }
+    }
+}
+static inline void deswz_set_addr1(id<MTL4ArgumentTable> table, int *bound, uint64_t addr) {
+    if (!bound || !t_deswz_v1 || t_deswz_a1 != addr) {
+        [table setAddress:addr atIndex:1];
+        if (bound) { t_deswz_a1 = addr; t_deswz_v1 = 1; }
+    }
+}
 
 // The kernels deswz and deswz_direct[_1|_2|_8|_16|_3d_*]: dm/gfx/msl/deswz.metal
 
@@ -48,6 +86,10 @@ int nvn_deswz_gpu_init(id<MTLDevice> dev, id<MTL4Compiler> comp) {
     id<MTLLibrary> library = host_msl_lib(dev, "deswz", &error);   // compiled when the host is built (dm/gfx/msl/deswz.metal)
     if (!library) return -1;
     g_nvn_deswz_pipeline = host_msl_cps_simd(comp, library, @"deswz", nil, &error);   // 1D (32,1,1) kernel through the Metal 4 compiler
+    NSError *le = nil;
+    g_nvn_deswz_layers = host_msl_cps_simd(comp, library, @"deswz_layers", nil, &le);
+    NSError *se = nil;
+    g_nvn_deswz_sparse = host_msl_cps_simd(comp, library, @"deswz_sparse_tiles", nil, &se);
     static NSString *const kDirectNames[5] = {
         @"deswz_direct_1", @"deswz_direct_2", @"deswz_direct", @"deswz_direct_8", @"deswz_direct_16"
     };
@@ -82,6 +124,8 @@ int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d) {
     id<MTLComputePipelineState> ps = (d->target == 2) ? g_nvn_deswz_direct_3d[idx] : g_nvn_deswz_direct[idx];
     return ps != nil;
 }
+int nvn_deswz_gpu_layers_supported(void) { return g_nvn_deswz_layers != nil; }
+int nvn_deswz_gpu_sparse_supported(void) { return g_nvn_deswz_sparse != nil; }
 int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
                                 id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                                 const nvn_texdesc *d, unsigned level, MTLResourceID uint_view_rid,
@@ -114,9 +158,10 @@ int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4Argume
     _Static_assert(sizeof p <= 64, "deswz_direct param struct must fit in 64-byte cell");
     memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
     int bstate = NVN_DESWZ_BOUND_DIRECT + (is3d ? 5 : 0) + idx;
-    if (!bound) { [enc setArgumentTable:table]; [enc setComputePipelineState:ps]; }
-    else if (*bound != bstate) { [enc setComputePipelineState:ps]; *bound = bstate; }
-    [table setAddress:src.gpuAddress atIndex:0]; [table setAddress:params.gpuAddress + params_off atIndex:2]; [table setTexture:uint_view_rid atIndex:0];
+    deswz_bind_begin(enc, table, bound, bstate, ps);
+    deswz_set_addr0(table, bound, src.gpuAddress);
+    [table setAddress:params.gpuAddress + params_off atIndex:2];
+    [table setTexture:uint_view_rid atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake((w + 7u) / 8u, (h + 3u) / 4u, z_count) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
     return 0;
 }
@@ -164,15 +209,9 @@ static int deswz_encode(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable>
         if (total_rows > 1 && total_rows - 1 > (dst.length - dst_off - row_bytes) / dst_pitch) return -1;
     }
     memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
-    if (!bound) {
-        [enc setArgumentTable:table];
-        [enc setComputePipelineState:g_nvn_deswz_pipeline];
-    } else if (*bound != NVN_DESWZ_BOUND_STAGE) {
-        [enc setComputePipelineState:g_nvn_deswz_pipeline];
-        *bound = NVN_DESWZ_BOUND_STAGE;
-    }
-    [table setAddress:src.gpuAddress atIndex:0];
-    [table setAddress:dst.gpuAddress atIndex:1];
+    deswz_bind_begin(enc, table, bound, NVN_DESWZ_BOUND_STAGE, g_nvn_deswz_pipeline);
+    deswz_set_addr0(table, bound, src.gpuAddress);
+    deswz_set_addr1(table, bound, dst.gpuAddress);
     [table setAddress:params.gpuAddress + params_off atIndex:2];
     NSUInteger gobs_x = (row_bytes + 63u) >> 6;
     NSUInteger gobs_y = (rows + 7u) >> 3;
@@ -204,4 +243,117 @@ int nvn_deswz_gpu_encode_rows_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4Argum
                                  id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch) {
     if (!nrows || nrows == UINT32_MAX) return -1;
     return deswz_encode(enc, table, NULL, params, params_off, src, src_off, d, level, layer, row0, nrows, dst, dst_off, dst_pitch);
+}
+
+int nvn_deswz_gpu_encode_layers_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
+                                     id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
+                                     const nvn_texdesc *d, unsigned level, unsigned layer0, unsigned nlayers,
+                                     id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch, size_t dst_layer_stride) {
+    if (!g_nvn_deswz_layers || !enc || !table || !params || !src || !dst || !d || !nlayers) return -1;
+    nvn_texlayout layout; nvn_tex_layout(d, &layout);
+    if (layer0 >= layout.layers || nlayers > layout.layers - layer0) return -1;
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, layer0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    if (slices != 1 || td != 0 || th > 15 || dst_pitch < row_bytes || dst_pitch > UINT32_MAX) return -1;
+    if (nlayers > 1 && rows && dst_layer_stride < (uint64_t)(rows - 1u) * dst_pitch + row_bytes) return -1;
+    uint32_t gobs_x = MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6);
+    uint32_t flags = (th & 15u) | ((td & 15u) << 4) | (((uint32_t)(nvn_gob_switch2 != 0)) << 8) | 512u;
+    struct {
+        uint64_t src_off, dst_off, base, src_layer_stride, dst_layer_stride;
+        uint32_t pitch, row_bytes, rows, layers, gobs_x, flags;
+    } p = {
+        src_off, dst_off, base, layout.layer_size, (uint64_t)dst_layer_stride,
+        (uint32_t)dst_pitch, row_bytes, rows, nlayers, gobs_x, flags
+    };
+    _Static_assert(sizeof p <= 64, "deswz_layers param struct must fit in 64-byte cell");
+    if (params_off > params.length || sizeof p > params.length - params_off) return -1;
+    if (src_off > src.length || base > src.length - src_off) return -1;
+    if (nlayers > 1 && layout.layer_size && (uint64_t)(nlayers - 1u) > (src.length - src_off - base) / layout.layer_size) return -1;
+    if (dst_off > dst.length || row_bytes > dst.length - dst_off) return -1;
+    if (rows) {
+        uint64_t dst_avail = dst.length - dst_off;
+        uint64_t one_end = (uint64_t)(rows - 1u) * dst_pitch + row_bytes;
+        if (one_end > dst_avail) return -1;
+        if (nlayers > 1 && dst_layer_stride && (uint64_t)(nlayers - 1u) > (dst_avail - one_end) / dst_layer_stride) return -1;
+    }
+    memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
+    deswz_bind_begin(enc, table, bound, NVN_DESWZ_BOUND_LAYERS, g_nvn_deswz_layers);
+    deswz_set_addr0(table, bound, src.gpuAddress);
+    deswz_set_addr1(table, bound, dst.gpuAddress);
+    [table setAddress:params.gpuAddress + params_off atIndex:2];
+    NSUInteger gx = (row_bytes + 63u) >> 6;
+    NSUInteger gy = (rows + 7u) >> 3;
+    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, nlayers) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    return 0;
+}
+int nvn_deswz_gpu_encode_layers_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
+                                   id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
+                                   const nvn_texdesc *d, unsigned level, unsigned layer0, unsigned nlayers,
+                                   id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch, size_t dst_layer_stride) {
+    return nvn_deswz_gpu_encode_layers_b_m4(enc, table, NULL, params, params_off, src, src_off, d, level, layer0, nlayers, dst, dst_off, dst_pitch, dst_layer_stride);
+}
+
+int nvn_deswz_gpu_tile_desc(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32_t ty,
+                            uint32_t raw_off, uint32_t dst_off, size_t dst_pitch,
+                            nvn_deswz_sparse_tile *out) {
+    if (!d || !out) return -1;
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, 0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || td || slices != 1 || th > 7) return -1;
+    uint32_t trb = (128u >> th) * 64u, trows = 8u << th;
+    uint64_t x0 = (uint64_t)tx * trb, y0 = (uint64_t)ty * trows;
+    if (x0 >= row_bytes || y0 >= rows) return 0;
+    uint32_t w = row_bytes - (uint32_t)x0 < trb ? row_bytes - (uint32_t)x0 : trb;
+    uint32_t h = rows - (uint32_t)y0 < trows ? rows - (uint32_t)y0 : trows;
+    if (dst_pitch < w || dst_pitch > UINT16_MAX || w > UINT16_MAX || h > UINT16_MAX) return -1;
+    uint32_t gx = (w + 63u) >> 6;
+    if (!gx || gx > UINT8_MAX) return -1;
+    *out = (nvn_deswz_sparse_tile){raw_off, dst_off, (uint16_t)w, (uint16_t)h, (uint16_t)dst_pitch, (uint8_t)th, (uint8_t)gx};
+    return 1;
+}
+
+int nvn_deswz_gpu_tiles_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
+                             id<MTLBuffer> params, size_t params_off,
+                             id<MTLBuffer> raw, uint64_t raw_base,
+                             id<MTLBuffer> dst, uint64_t dst_base,
+                             id<MTLBuffer> tiles_buf, uint64_t tiles_off,
+                             const nvn_deswz_sparse_tile *tiles_cpu, uint32_t ntiles) {
+    if (!g_nvn_deswz_sparse || !enc || !table || !params || !raw || !dst || !tiles_buf || !tiles_cpu || !ntiles) return -1;
+    if (raw_base > raw.length || dst_base > dst.length) return -1;
+    if ((tiles_off & 3u) || tiles_off > tiles_buf.length || (uint64_t)ntiles * sizeof(nvn_deswz_sparse_tile) > tiles_buf.length - tiles_off) return -1;
+    uint64_t raw_avail = raw.length - raw_base, dst_avail = dst.length - dst_base;
+    uint32_t max_gx = 0, max_gy = 0;
+    for (uint32_t i = 0; i < ntiles; i++) {
+        const nvn_deswz_sparse_tile *t = &tiles_cpu[i];
+        if (t->th > 7 || !t->row_bytes || !t->rows || t->tpitch < t->row_bytes) return -1;
+        uint32_t trb = (128u >> t->th) * 64u, trows = 8u << t->th;
+        if (t->row_bytes > trb || t->rows > trows) return -1;
+        uint32_t gx = (t->row_bytes + 63u) >> 6, gy = (t->rows + 7u) >> 3;
+        if (t->gobs_x != gx) return -1;
+        if ((uint64_t)t->raw_off + 65536ull > raw_avail) return -1;
+        uint64_t dst_end = (uint64_t)t->dst_off + (uint64_t)(t->rows - 1u) * t->tpitch + t->row_bytes;
+        if (dst_end > dst_avail) return -1;
+        if (gx > max_gx) max_gx = gx;
+        if (gy > max_gy) max_gy = gy;
+    }
+    struct { uint64_t raw_base, dst_base; uint32_t ntiles, gob2; } p = {
+        raw_base, dst_base, ntiles, (uint32_t)(nvn_gob_switch2 != 0)
+    };
+    _Static_assert(sizeof p <= 64, "deswz_sparse_tiles param struct must fit in 64-byte cell");
+    if (params_off > params.length || sizeof p > params.length - params_off) return -1;
+    memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
+    deswz_bind_begin(enc, table, bound, NVN_DESWZ_BOUND_SPARSE, g_nvn_deswz_sparse);
+    deswz_set_addr0(table, bound, raw.gpuAddress);
+    deswz_set_addr1(table, bound, dst.gpuAddress);
+    [table setAddress:params.gpuAddress + params_off atIndex:2];
+    [table setAddress:tiles_buf.gpuAddress + tiles_off atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(max_gx, max_gy, ntiles) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    return 0;
+}
+int nvn_deswz_gpu_tiles_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
+                           id<MTLBuffer> params, size_t params_off,
+                           id<MTLBuffer> raw, uint64_t raw_base,
+                           id<MTLBuffer> dst, uint64_t dst_base,
+                           id<MTLBuffer> tiles_buf, uint64_t tiles_off,
+                           const nvn_deswz_sparse_tile *tiles_cpu, uint32_t ntiles) {
+    return nvn_deswz_gpu_tiles_b_m4(enc, table, NULL, params, params_off, raw, raw_base, dst, dst_base, tiles_buf, tiles_off, tiles_cpu, ntiles);
 }

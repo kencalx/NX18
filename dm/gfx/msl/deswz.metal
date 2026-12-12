@@ -10,6 +10,48 @@ kernel void deswz(device const uchar *src [[buffer(0)]], device uchar *dst [[buf
  if (n == 16u && ((so | doff) & 15ul) == 0ul) *(device uint4 *)(dst + doff) = *(device const uint4 *)(src + so);
  else for (uint i = 0; i < n; i++) dst[doff + i] = src[so + i];
 }
+// Multi-layer 2D array / cube / 1D array single-dispatch deswizzle (64-byte param cell): flags = (th & 15) | ((td & 15) << 4) | ((gob2 & 1) << 8) | ((is_array & 1) << 9)
+struct PL { ulong src_off, dst_off, base, src_layer_stride, dst_layer_stride; uint pitch, row_bytes, rows, layers, gobs_x, flags; };
+kernel void deswz_layers(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant PL& p [[buffer(2)]], uint3 id [[thread_position_in_grid]]) {
+ uint th = p.flags & 15u, gob2 = (p.flags >> 8) & 1u, bh = 1u << th;
+ uint tid = id.x & 31u, gob_x = id.x >> 5, gob_y = id.y, z = id.z;
+ uint xseg = gob2 ? ((tid >> 4) << 1) | ((tid >> 2) & 1u) : ((tid >> 4) << 1) | ((tid >> 1) & 1u);
+ uint y = (gob_y << 3) | (gob2 ? (((tid >> 3) & 1u) << 2) | (tid & 3u) : (((tid >> 2) & 3u) << 1) | (tid & 1u));
+ uint x = (gob_x << 6) | (xseg << 4);
+ if (x >= p.row_bytes || y >= p.rows || z >= p.layers) return;
+ uint n = min(16u, p.row_bytes - x);
+ ulong so, doff;
+ if (p.flags & 512u) {
+  so = p.src_off + p.base + (ulong)z * p.src_layer_stride + ((ulong)(gob_y >> th) * p.gobs_x + gob_x) * (512ul * bh) + (ulong)(gob_y & (bh - 1u)) * 512ul + (ulong)tid * 16ul;
+  doff = p.dst_off + (ulong)z * p.dst_layer_stride + (ulong)y * p.pitch + x;
+ } else {
+  uint td = (p.flags >> 4) & 15u, bd = 1u << td, blocks_y = (p.rows + (8u * bh) - 1u) >> (3u + th);
+  ulong block = 512ul * bh * bd, gob_in_block = ((ulong)(z & (bd - 1u)) << th) + (gob_y & (bh - 1u));
+  so = p.src_off + p.base + ((ulong)(z >> td) * p.gobs_x * blocks_y + (gob_y >> th) * p.gobs_x + gob_x) * block + gob_in_block * 512ul + (ulong)tid * 16ul;
+  doff = p.dst_off + ((ulong)z * p.rows + y) * p.pitch + x;
+ }
+ if (n == 16u && ((so | doff) & 15ul) == 0ul) *(device uint4 *)(dst + doff) = *(device const uint4 *)(src + so);
+ else for (uint i = 0; i < n; i++) dst[doff + i] = src[so + i];
+}
+// Batched 64 KB sparse-tile deswizzle (1 compute dispatch for ntiles tiles, including interior and partial edge tiles)
+struct ST { uint raw_off, dst_off; ushort row_bytes, rows, tpitch; uchar th, gobs_x; };
+struct S { ulong raw_base, dst_base; uint ntiles, gob2; };
+kernel void deswz_sparse_tiles(device const uchar *raw [[buffer(0)]], device uchar *dst [[buffer(1)]], constant S& p [[buffer(2)]], device const ST *tiles [[buffer(3)]], uint3 id [[thread_position_in_grid]]) {
+ if (id.z >= p.ntiles) return;
+ ST t = tiles[id.z];
+ uint gob_x = id.x >> 5, gob_y = id.y;
+ if (gob_x >= t.gobs_x) return;
+ uint tid = id.x & 31u;
+ uint xseg = p.gob2 ? ((tid >> 4) << 1) | ((tid >> 2) & 1u) : ((tid >> 4) << 1) | ((tid >> 1) & 1u);
+ uint y = (gob_y << 3) | (p.gob2 ? (((tid >> 3) & 1u) << 2) | (tid & 3u) : (((tid >> 2) & 3u) << 1) | (tid & 1u));
+ uint x = (gob_x << 6) | (xseg << 4);
+ if (x >= t.row_bytes || y >= t.rows) return;
+ uint n = min(16u, (uint)t.row_bytes - x);
+ ulong so = p.raw_base + (ulong)t.raw_off + ((ulong)gob_x << (9u + t.th)) + ((ulong)gob_y << 9) + ((ulong)tid << 4);
+ ulong doff = p.dst_base + (ulong)t.dst_off + (ulong)y * t.tpitch + x;
+ if (n == 16u && ((so | doff) & 15ul) == 0ul) *(device uint4 *)(dst + doff) = *(device const uint4 *)(raw + so);
+ else for (uint i = 0; i < n; i++) dst[doff + i] = raw[so + i];
+}
 struct D { ulong src_off, base, layer_stride; uint width, height, layers, level, th, td, blocks_y, gobs_x, gob2; };
 static inline ulong deswz_direct_off(constant D& p, uint x, uint y, uint z, bool is3d) {
  uint bh = 1u << p.th, gy = y >> 3;

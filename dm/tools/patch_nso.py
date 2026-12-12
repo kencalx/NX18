@@ -34,6 +34,7 @@ if WORKERS < 1: sys.exit('[RED] DM_REWRITE_J must be a positive integer')
 try: X18_AUTO_MIN = int(os.environ.get('DM_X18_AUTO', '8'))
 except ValueError: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
 if X18_AUTO_MIN < 0: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
+X18_AUTO_LOOP_MIN = min(X18_AUTO_MIN, 3) if X18_AUTO_MIN > 0 else 0
 
 src, outdir, NAME = sys.argv[1], sys.argv[2], sys.argv[3]
 # An NSO, or an NRO (a module the game loads at run time with nn::ro, Super Smash Bros. Ultimate's fighter code), rewritten as an NSO of the same layout would be. nso.py checks the file
@@ -2050,7 +2051,7 @@ x18_auto_ren = []   # [(row, plan, the function's words when the proof was made)
 x18_loop_ren = []   # [(loop_plan, the loop's words when the proof was made, fn_start)]
 def x18_refuse(row, why): print(f'[RED] {NAME}: x18 rename +{row[0]:#x}..+{row[1]:#x} ({row[3]}): refused: {why}; its x18 sites keep their blocks')
 
-# Fast build-ID-free auto-discovery pre-filter: find FDE functions with >= X18_AUTO_MIN loop x18 sites
+# Fast build-ID-free auto-discovery pre-filter: find FDE functions with >= X18_AUTO_LOOP_MIN loop x18 sites
 x18_auto_cands = []   # [(in_loop_count, fn_start, fn_end)]
 if X18_MOD_OK and X18_AUTO_MIN > 0 and X18_PAGE:
     _explicit_starts = {r[0] for r in X18_ROWS}
@@ -2063,7 +2064,7 @@ if X18_MOD_OK and X18_AUTO_MIN > 0 and X18_PAGE:
             if idx_ >= 0 and a_ < _fde_list[idx_][1]:
                 _fn_x18.setdefault(_fde_list[idx_], []).append(a_)
     for (s_, e_), addrs_ in _fn_x18.items():
-        if s_ in _explicit_starts or len(addrs_) < X18_AUTO_MIN: continue
+        if s_ in _explicit_starts or len(addrs_) < X18_AUTO_LOOP_MIN: continue
         # Raw 32-bit backward direct branch scan (no Capstone needed for pre-filter)
         mv_ = memoryview(bytes(IMG[s_:e_]))[:(e_ - s_) // 4 * 4].cast('I')
         spans_ = []
@@ -2091,7 +2092,7 @@ if X18_MOD_OK and X18_AUTO_MIN > 0 and X18_PAGE:
         for a_ in addrs_:
             mi_ = bisect.bisect_right(m_lo_, a_) - 1
             if mi_ >= 0 and a_ <= merged_[mi_][1]: in_loop_ += 1
-        if in_loop_ >= X18_AUTO_MIN:
+        if in_loop_ >= X18_AUTO_LOOP_MIN:
             x18_auto_cands.append((in_loop_, s_, e_))
     x18_auto_cands.sort(key=lambda c: (-c[0], c[1]))
 
@@ -2155,7 +2156,7 @@ for in_loop_, s_, e_ in x18_auto_cands:
 
 for in_loop_, s_, e_, fn_refs_, fn_other_all_ in _auto_loop_fns:
     loops_ = x18_rename.plan_loops(IMG, s_, e_, md=md, inbound_refs=fn_refs_, other_sites=fn_other_all_,
-                                   allow_tpidr=True, min_sites=X18_AUTO_MIN)
+                                   allow_tpidr=True, min_sites=X18_AUTO_LOOP_MIN)
     for lp_ in loops_:
         x18_loop_ren.append((lp_, bytes(IMG[lp_['start']:lp_['end']]), s_))
 
@@ -2975,6 +2976,31 @@ with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# BUILD_ID\t{BUILD_ID}\n')   # the host identifies the build by it: features with hard-coded addresses only run on the build they belong to
 with open(P('gates.tsv'), 'w') as f:
     for ret, k, arg, orig in gates: f.write(f'{ret:#x}\t{k}\t{arg}\t{orig:#x}\n')
+_gates_bin_path = P('gates.bin')
+_gates_bin_recs = []
+_gates_bin_ok = len(gates) <= 0xFFFFFFFF
+if _gates_bin_ok:
+    for ret, k, arg, orig in gates:
+        try:
+            kb = k.encode('ascii')
+        except UnicodeEncodeError:
+            _gates_bin_ok = False
+            break
+        if len(kb) >= 8 or b'\x00' in kb or not (-0x80000000 <= arg <= 0x7FFFFFFF) or not (0 <= orig <= 0xFFFFFFFF):
+            _gates_bin_ok = False
+            break
+        _gates_bin_recs.append((ret & 0xFFFFFFFFFFFFFFFF, orig, arg, kb))
+if _gates_bin_ok:
+    _gb = bytearray(16 + len(_gates_bin_recs) * 24)
+    struct.pack_into('<4sIII', _gb, 0, b'DMG1', 1, len(_gates_bin_recs), 0)
+    _off = 16
+    for _ret, _orig, _arg, _kb in _gates_bin_recs:
+        struct.pack_into('<QIi8s', _gb, _off, _ret, _orig, _arg, _kb)
+        _off += 24
+    with open(_gates_bin_path, 'wb') as f:
+        f.write(_gb)
+elif os.path.exists(_gates_bin_path):
+    os.unlink(_gates_bin_path)
 with open(P('sites.tsv'), 'w') as f:
     for a in sorted(kinds):
         if a not in done: f.write(f'{a:#x}\t{kinds[a][0]}\n')

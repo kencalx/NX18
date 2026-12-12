@@ -218,6 +218,30 @@ static void nq_put(nq_receipt *r) {
     if(nq_pooled()) { os_unfair_lock_lock(&nq_pool_mu); if(nq_receipt_npool<NQ_POOL_MAX) { r->spare_next=nq_receipt_pool; nq_receipt_pool=r; nq_receipt_npool++; r=NULL; } os_unfair_lock_unlock(&nq_pool_mu); }
     free(r);
 }
+static inline void nq_put_collect(nq_receipt *r,nq_receipt **dead) {
+    if(!r || --r->refs) return;
+    r->spare_next=*dead; *dead=r;
+}
+// Return a batch of nodes and zero-ref receipts to the free lists with one nq_pool_mu acquisition (outside nq_mu); overflow and DM_NVN_NODE_POOL=0 are freed without holding locks.
+static void nq_batch_release(nq_node **nodes,int nn,nq_receipt *rhead) {
+    for(int i=0;i<nn;i++) {
+        nq_node *n=nodes[i];
+        if(n->signals!=&n->signal0) free(n->signals);
+        free(n->bytes);
+    }
+    if(nq_pooled()) {
+        os_unfair_lock_lock(&nq_pool_mu);
+        for(int i=0;i<nn && nq_node_npool<NQ_POOL_MAX;i++) {
+            nq_node *n=nodes[i]; n->next=nq_node_pool; nq_node_pool=n; nq_node_npool++; nodes[i]=NULL;
+        }
+        while(rhead && nq_receipt_npool<NQ_POOL_MAX) {
+            nq_receipt *next=rhead->spare_next; rhead->spare_next=nq_receipt_pool; nq_receipt_pool=rhead; nq_receipt_npool++; rhead=next;
+        }
+        os_unfair_lock_unlock(&nq_pool_mu);
+    }
+    for(int i=0;i<nn;i++) free(nodes[i]);
+    while(rhead) { nq_receipt *next=rhead->spare_next; free(rhead); rhead=next; }
+}
 // What a sync holds goes before it is set again (nq_mu held): its receipt (fenced 3), or its reference to a deferred acquire (fenced 4, hle_nvn.c acq_defer_t), whose last reference gives
 // back the receipts the acquire still held
 static void nq_sync_drop(sync_t *s) {
@@ -496,6 +520,21 @@ static void nq_spare_give(nq_node *n) {
         nq_spare[nq_nspare].bytes=n->bytes; nq_spare[nq_nspare].capacity=n->capacity; nq_nspare++; nq_spare_bytes+=n->capacity; n->bytes=NULL; n->capacity=0; nq_spare_stat(); }
     os_unfair_lock_unlock(&nq_spare_mu);
 }
+static void nq_spare_give_batch(nq_node **batch,int nb) {
+    int any=0;
+    for(int bi=0;bi<nb;bi++) if(batch[bi]->bytes && batch[bi]->capacity<=NQ_SPARE_MAX) { any=1; break; }
+    if(!any) return;
+    int cap=nq_spare_n(), took=0;
+    os_unfair_lock_lock(&nq_spare_mu);
+    for(int bi=0;bi<nb && nq_nspare<cap;bi++) {
+        nq_node *n=batch[bi];
+        if(!n->bytes || n->capacity>NQ_SPARE_MAX) continue;
+        if(cap>NQ_SPARES && nq_spare_bytes+n->capacity>NQ_SPARE_BYTES) continue;
+        nq_spare[nq_nspare].bytes=n->bytes; nq_spare[nq_nspare].capacity=n->capacity; nq_nspare++; nq_spare_bytes+=n->capacity; n->bytes=NULL; n->capacity=0; took=1;
+    }
+    if(took) nq_spare_stat();
+    os_unfair_lock_unlock(&nq_spare_mu);
+}
 static void nq_evt_timeout(void) {   // under nq_mu: a 1 ms poll timed out; each queue parked on an event word counts it
     for(nq_queue *q=nq_queues;q;q=q->next) {
         nq_node *n=q->first ? q->first->first : NULL;
@@ -614,9 +653,14 @@ static void *nq_worker(void *unused) {
             int cur_nparked=0;
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue; n=j->first;
-                if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
+                if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL;
+                    nq_receipt *jr=NULL; nq_put_collect(j->receipt,&jr);
                     idle_polls=0; nparked=0; prev_gpu_backed=0;
-                    pthread_mutex_unlock(&nq_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_lock(&nq_mu);
+                    pthread_mutex_unlock(&nq_mu);
+                    if(j->owned) { void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); }
+                    else nq_job_free(j);
+                    if(jr) nq_batch_release(NULL,0,jr);
+                    pthread_mutex_lock(&nq_mu);
                     sleep_pub_gen=nq_event_pub_gen; goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
                     uint64_t predecessor=nq_event_pending(n->event);
@@ -698,7 +742,7 @@ static void *nq_worker(void *unused) {
             }
         }
         j->first=n->next; if(!j->first) j->last=NULL;
-        nq_node *batch[NQ_COALESCE_MAX]; int nb=1; batch[0]=n;
+        nq_node *batch[NQ_COALESCE_MAX], *coal_free[NQ_COALESCE_MAX]; int nb=1, ncoal_free=0; nq_receipt *coal_rcpts=NULL; batch[0]=n;
         if(n->kind==NQ_COMMANDS && !n->nsignals && !nq_test_held && nq_coalesce_on()) {
             uint64_t coal_nodes=0, coal_waits=0;
             while(nb<NQ_COALESCE_MAX) {
@@ -714,9 +758,10 @@ static void *nq_worker(void *unused) {
                     if(wf>q->physical) q->physical=wf;
                     if(w->wait_since) q->wait_passed=guest_ns();
                     q->wait_written=nvn_dirty_now();
-                    if(w->receipt) nq_put(w->receipt);
-                    if(w->next_receipt) nq_put(w->next_receipt);
-                    nq_node_free(w); coal_waits++;
+                    nq_put_collect(w->receipt,&coal_rcpts);
+                    nq_put_collect(w->next_receipt,&coal_rcpts);
+                    if(ncoal_free<NQ_COALESCE_MAX) coal_free[ncoal_free++]=w; else nq_node_free(w);
+                    coal_waits++;
                 }
                 j->first=scan->next; if(!j->first) j->last=NULL;
                 batch[nb++]=scan; coal_nodes++;
@@ -738,6 +783,7 @@ static void *nq_worker(void *unused) {
         if(n->kind==NQ_FENCE) nq_publish(n->receipt,q->physical);
         uint64_t oldest=nq_oldest();   // this job is still at its queue's head
         pthread_mutex_unlock(&nq_mu);
+        if(ncoal_free || coal_rcpts) nq_batch_release(coal_free,ncoal_free,coal_rcpts);
         if(wait_phys) mtl_present_wait_texture(wait_phys,wait_copy);   // as nvn_queue_present_wait: the present thread has taken it (a snapshot: its copy has run)
         uint64_t fence=0, present=0, copy=0;
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
@@ -773,14 +819,16 @@ static void *nq_worker(void *unused) {
                 { uint64_t pq,pd; mtl_present_progress(&pq,&pd); dm_vi_frame_ticket(j->frame+1,pq); }
             }
             mtl_pf_scope(0); nq_cost_end_role(cost,1); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
-            if(n->kind==NQ_COMMANDS) for(int bi=0;bi<nb;bi++) nq_spare_give(batch[bi]);
+            if(n->kind==NQ_COMMANDS) nq_spare_give_batch(batch,nb);
         }
         pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; q->copy=copy; j->receipt->present=present; j->receipt->copy=copy; }
         if(fence) { q->physical=fence; uint64_t t0=0;
             for(int bi=0;bi<nb;bi++) if(batch[bi]->nsignals) { if(!t0) t0=now_ns(); for(unsigned i=0;i<batch[bi]->nsignals;i++) nq_event_issued(batch[bi]->signals[i].word,fence,batch[bi]->signals[i].mode,batch[bi]->signals[i].value); }
             if(t0) atomic_fetch_add_explicit(&nq_stat_event_ns,now_ns()-t0,memory_order_relaxed); }
-        for(int bi=0;bi<nb;bi++) { if(batch[bi]->receipt) nq_put(batch[bi]->receipt); if(batch[bi]->next_receipt) nq_put(batch[bi]->next_receipt); nq_node_free(batch[bi]); }
+        nq_receipt *done_rcpts=NULL;
+        for(int bi=0;bi<nb;bi++) { nq_put_collect(batch[bi]->receipt,&done_rcpts); nq_put_collect(batch[bi]->next_receipt,&done_rcpts); }
         pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        nq_batch_release(batch,nb,done_rcpts);
         uint64_t frames=nq_report_due(frame,&reported); if(frames) nq_report(frame,frames);
     }
     return NULL;
@@ -923,6 +971,28 @@ _Static_assert(OP_COUNT_ == 61 && OP_COUNT_ <= 64, "nvn_queue.inc: a record op w
                     (1ull << OP_SET_RT) | (1ull << OP_BIND_PROGRAM) | (1ull << OP_COPY_B2T) | (1ull << OP_COPY_T2B) | (1ull << OP_COPY_T2T) | (1ull << OP_CLEAR_TEX) | (1ull << OP_DLSS) | \
                     (1ull << OP_MULTI_DRAW) | (1ull << OP_BIND_VBUF) | (1ull << OP_PUSH_CONST_PTR))
 static inline int nq_plain_op(uint32_t op) { return op < OP_COUNT_ && !(NQ_SPECIAL >> op & 1); }   // a compact record's op has its arguments above bit 8: never plain
+// Plain ops need no per-record check; OP_BIND_VBUF and OP_MULTI_DRAW carry no queue-snapshotted objects and stay in the contiguous bulk-copy run when their payload passes cap_rec_fields's bounds checks (malformed records fall through to nq_record_one and die identically).
+static inline int nq_bulk_copy_ok(uint32_t op, const uint8_t *p, uint32_t size) {
+    if (__builtin_expect(nq_plain_op(op), 1)) return 1;
+    if (op == OP_BIND_VBUF) {
+        uint64_t plen = size >= 8 ? (uint64_t)(size - 8) : 0;
+        if (__builtin_expect(plen < 8, 0)) return 0;
+        int32_t n; memcpy(&n, p + 12, 4);
+        return (uint32_t)n <= 16u && (uint64_t)offsetof(p_bind_vbuf, r) + 16ull * (uint64_t)n <= plen;
+    }
+    if (op == OP_MULTI_DRAW) {
+        uint64_t plen = size >= 8 ? (uint64_t)(size - 8) : 0;
+        if (__builtin_expect(plen < sizeof(p_multi_draw), 0)) return 0;
+        p_multi_draw m; memcpy(&m, p + 8, sizeof m);
+        if (m.max <= 0 || m.itype < -1 || m.itype > 2) return 0;
+        uint64_t width = m.itype < 0 ? 16 : 20;
+        uint64_t stride = m.stride < 0 ? 0ull - (uint64_t)m.stride : (uint64_t)m.stride, span;
+        if (__builtin_mul_overflow((uint64_t)(m.max - 1), stride, &span) || span > UINT64_MAX - width) return 0;
+        uint64_t back = m.stride < 0 ? span : 0;
+        return m.ind >= back;
+    }
+    return 0;
+}
 static _Atomic int nq_bulk=-1;   // a unit test may set it directly
 static int nq_bulk_on(void) { int v=atomic_load_explicit(&nq_bulk,memory_order_relaxed); if(v<0) { const char *e=getenv("DM_NVN_NQ_BULK"); v=!(e && !strcmp(e,"0")); if(!v) LOG("DM_NVN_NQ_BULK=0: every NVN record is copied into the queue one by one, as before"); atomic_store_explicit(&nq_bulk,v,memory_order_relaxed); } return v; }
 // The job's open command node, made (with a size-hinted spare command copy) if there is none, as nq_record_one makes it
@@ -942,25 +1012,47 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v); op_hdr h;
         if(!bulk) { while(nvn_piece_record(list,v,p,pe,&h)) { nq_record(j,p,h); p+=h.size; } cur=NULL; }
         else for(int have=nvn_piece_record(list,v,p,pe,&h);have;) {
-            if(nq_plain_op(h.op)) {   // a run of plain records: one copy
+            if(nq_bulk_copy_ok(h.op,p,h.size)) {   // a run of plain (and validated bulk-safe) records: one copy
                 const uint8_t *run=p; uint64_t rc=0; uint8_t has_disp=0;
-                do { if(h.op==OP_DISPATCH) has_disp=1; p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_plain_op(h.op));
+                do { if(h.op==OP_DISPATCH) has_disp=1; p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_bulk_copy_ok(h.op,p,h.size));
                 if(!cur) { size_t rem=(size_t)(pe-run); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
                 nq_bytes(cur,run,(size_t)(p-run));
                 if(has_disp) cur->has_dispatch=1;
                 bulk_runs++; bulk_recs+=rc;
             } else if(rec_compact(h.op)) {   // a run of compact records: expanded in place (rec_expand writes what it wrote to the stack before)
                 if(!cur) { size_t rem=(size_t)(pe-p); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
+                size_t len=cur->length, cap=cur->capacity; uint8_t *bytes=cur->bytes;
                 uint64_t rc=0;
-                do { nq_reserve(cur,REC_EXPAND_MAX); cur->length+=rec_expand(p,cur->bytes+cur->length); p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && rec_compact(h.op));
+                do {
+                    if(__builtin_expect(cap-len<REC_EXPAND_MAX,0)) { cur->length=len; nq_reserve(cur,REC_EXPAND_MAX); bytes=cur->bytes; cap=cur->capacity; }
+                    len+=rec_expand(p,bytes+len); p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h);
+                } while(have && rec_compact(h.op));
+                cur->length=len;
                 bulk_runs++; bulk_recs+=rc;
-            } else if(h.op==OP_BIND_PROGRAM) {   // hot special op: inline copy + program snapshot without cap_rec_fields switch
+            } else if(h.op==OP_BIND_PROGRAM && h.size>=16) {   // hot special op: inline copy + program snapshot without cap_rec_fields switch
                 if(!cur) { size_t rem=(size_t)(pe-p); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
                 size_t offset=cur->length; nq_bytes(cur,p,h.size);
                 uint64_t field; memcpy(&field,cur->bytes+offset+8,8);
-                nq_snapshot_object(j,CAP_K_PROG,&field,cur->bytes+offset+8,h.size);
-                memcpy(cur->bytes+offset+8,&field,8);
+                if(field) { nq_snapshot_object(j,CAP_K_PROG,&field,cur->bytes+offset+8,h.size-8); memcpy(cur->bytes+offset+8,&field,8); }
                 p+=h.size; have=nvn_piece_record(list,v,p,pe,&h);
+            } else if(h.op==OP_SET_RT && h.size>=8+offsetof(p_set_rt,depth)+8) {   // hot special op: inline copy + active render-target texture snapshots
+                int32_t nc; memcpy(&nc,p+8,4);
+                if(__builtin_expect((uint32_t)nc<=8u,1)) {
+                    if(!cur) { size_t rem=(size_t)(pe-p); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
+                    size_t offset=cur->length; nq_bytes(cur,p,h.size);
+                    uint8_t *pl=cur->bytes+offset+8; uint32_t plen=h.size-8;
+                    for(int i=0;i<nc;i++) {
+                        size_t co=offsetof(p_set_rt,color)+8*(size_t)i;
+                        uint64_t field; memcpy(&field,pl+co,8);
+                        if(field) { nq_snapshot_object(j,CAP_K_TEX,&field,pl,plen); memcpy(pl+co,&field,8); }
+                    }
+                    uint64_t dfield; memcpy(&dfield,pl+offsetof(p_set_rt,depth),8);
+                    if(dfield) { nq_snapshot_object(j,CAP_K_TEX,&dfield,pl,plen); memcpy(pl+offsetof(p_set_rt,depth),&dfield,8); }
+                    p+=h.size; have=nvn_piece_record(list,v,p,pe,&h);
+                } else {
+                    nq_record_one(j,p,h); p+=h.size; have=nvn_piece_record(list,v,p,pe,&h);
+                    cur=j->last; if(cur && (cur->kind!=NQ_COMMANDS || cur->closed)) cur=NULL;
+                }
             } else {
                 nq_record_one(j,p,h); p+=h.size; have=nvn_piece_record(list,v,p,pe,&h);
                 cur=j->last; if(cur && (cur->kind!=NQ_COMMANDS || cur->closed)) cur=NULL;

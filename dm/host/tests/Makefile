@@ -852,6 +852,16 @@ w42-rewriter-fastgate: $(B)/t_w42_rewriter_fastgate
 w42-rewriter-fastgate-bench: $(B)/t_w42_rewriter_fastgate
 	$(B)/t_w42_rewriter_fastgate --bench
 run: w42-rewriter-fastgate
+$(B)/t_w44_loader_romfs: t_w44_loader_romfs.c ../loader.c ../hle_fs.c ../romfs_image.h ../dm_zstd.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../../gfx/nvn/nvn_fstep.h $(B)/zstddeclib.o $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -DDM_ZSTD=1 -I.. -I../../third_party/zstd $(GINC) -o $@ t_w44_loader_romfs.c ../hle_bigstack.c ../save_sync.c $(B)/zstddeclib.o -lpthread
+.PHONY: w44-loader-romfs w44-loader-romfs-tsan
+w44-loader-romfs: $(B)/t_w44_loader_romfs
+	TMPDIR="$(abspath $(B))" $(B)/t_w44_loader_romfs
+run: w44-loader-romfs
+$(B)/t_w44_loader_romfs_tsan: t_w44_loader_romfs.c ../loader.c ../hle_fs.c ../romfs_image.h ../dm_zstd.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../../gfx/nvn/nvn_fstep.h $(B)/zstddeclib.o $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -DDM_ZSTD=1 -I.. -I../../third_party/zstd $(GINC) -o $@ t_w44_loader_romfs.c ../hle_bigstack.c ../save_sync.c $(B)/zstddeclib.o -lpthread
+w44-loader-romfs-tsan: $(B)/t_w44_loader_romfs_tsan
+	TMPDIR="$(abspath $(B))" $(B)/t_w44_loader_romfs_tsan
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

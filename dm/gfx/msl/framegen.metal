@@ -6,13 +6,14 @@
 //   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 cur + motion-anchored 20x20 prev TG-SRAM + temporal dedup + early exit + 2-step +/-2/+/-1 diamond + SAD-reusing parabolic fit + simd_sum stats)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
 //   fg_me_refine_l1     -- fixed 8x8 L1 refinement with inline scene-cut/still bypass, 10x10 cur + motion-anchored 24x24 prev TG-SRAM, L2 seed dedup + early exit, 2-step +/-2/+/-1 diamond + SAD-reusing parabolic sub-texel fit, and fused 6-ch Core AI tensor pack
-//   fg_me_solve_l0      -- fixed 8x8 L0 motion solve (10x10 TG cur_l0 cache, 5-cand L1 SAD + zero-motion + static-HUD guard) + L0 cut-guard alpha map + active-tile indirect compaction
-//   fg_me_upsample_mot  -- fast 4-tap depth-guided bilateral gather of L0 motion (0 L0 SAD reads, uniform 2x2 fast path, stationary-frame/cut bypass, crisp zero-motion HUD preservation)
+//   fg_me_solve_l0      -- fixed 8x8 L0 motion solve (10x10 TG cur_l0/zprev0/dep0 + 6x6 TG m1/dep1 cache, 5-cand L1 TMU bilinear SAD + zero-motion + static-HUD guard) + L0 cut-guard alpha map + active-tile indirect compaction
+//   fg_me_upsample_m0   -- 2x2 pixel-per-thread register-cached depth-guided bilateral gather of L0 motion (0 TG SRAM, 0 barriers, 4-pixel uniform fast-out skipping depth, stationary/cut bypass)
+//   fg_me_upsample_mot  -- legacy full-res upsample (kept for library entrypoint compatibility; runtime uses fg_me_solve_l0 + fg_me_upsample_m0)
 //   fg_cut_guard_vs/fs  -- active-tile indirect hardware-blended render pass over g_fg_out (1-L0-texel margin, bilinear cut_l0 discard, preserves lossless compression on g_fg_out)
 //   fg_me_cut_guard     -- legacy full-res compute cut-guard (kept for library entrypoint compatibility; runtime uses fg_cut_guard_vs/fs active-tile render pass)
 //   fg_ml_pack_l1       -- standalone 6-channel 128B-strided FP16 MTLTensor packer (kept for library entrypoint compatibility; runtime fuses packing into fg_me_refine_l1)
 //   fg_ml_apply_l1      -- fixed 16x16 Core AI residual blend with 18x18 TG cur_l1 tile cache, hoisted negligible-residual/NaN fast skip ahead of prev_l1/contrast reads, static-HUD guard, and 3x3 SAD non-degradation guard
-//   fg_mpp_flow_l1      -- fused 8x8-tile (128-thread, 4-simdgroup) inline MPPTensorOpsConvolution2d optical-flow CNN (all-tile static early-out before conv1/conv2 + 128-thread parallel 3x3 SAD arbitration reusing in_tg)
+//   fg_mpp_flow_l1      -- fused 8x8-tile (128-thread, 4-simdgroup) inline MPPTensorOpsConvolution2d optical-flow CNN (TG-SRAM cached biases/c3 head, all-tile static early-out, 64-lane head + 128-thread parallel 3x3 SAD arbitration)
 //   fg_mpp_matmul16x16  -- Metal 4.1 MetalPerformancePrimitives matmul2d (16x16x16) kernel targeting Apple GPU Neural Accelerators / SIMD groups
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -727,6 +728,10 @@ kernel void fg_me_solve_l0(
   uint w0 = cur_l0.get_width(), h0 = cur_l0.get_height();
   if (w0 == 0u || h0 == 0u) return;
   threadgroup half tg_cur0[10][10];
+  threadgroup half tg_zprev0[10][10];
+  threadgroup float tg_dep0[10][10];
+  threadgroup half2 tg_m1[6][6];
+  threadgroup float tg_dep1[6][6];
   threadgroup uint tg_any[8];
   bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
   bool is_still = fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt);
@@ -742,74 +747,128 @@ kernel void fg_me_solve_l0(
     }
   } else {
     int iw0 = int(w0), ih0 = int(h0);
+    int w1 = int(m1.get_width()), h1 = int(m1.get_height());
+    int dep_wm1 = int(p.dep_w) - 1, dep_hm1 = int(p.dep_h) - 1;
+    float sx_d = float(p.cw) / float(w0), sy_d = float(p.ch) / float(h0);
+    float sx1_d = float(p.cw) / float(w1), sy1_d = float(p.ch) / float(h1);
+    bool exact2x = (w0 == uint(w1) * 2u && h0 == uint(h1) * 2u);
     int bx = int(tg.x * 8u) - 1, by = int(tg.y * 8u) - 1;
     for (uint idx = li; idx < 100u; idx += 64u) {
-      uint ty = idx / 10u;
+      uint ty = (idx * 6554u) >> 16u;
       uint tx = idx - ty * 10u;
-      uint sx = uint(clamp(bx + int(tx), 0, iw0 - 1));
-      uint sy = uint(clamp(by + int(ty), 0, ih0 - 1));
-      tg_cur0[ty][tx] = cur_l0.read(uint2(sx, sy)).x;
+      int sx = clamp(bx + int(tx), 0, iw0 - 1);
+      int sy = clamp(by + int(ty), 0, ih0 - 1);
+      uint2 sp0 = uint2(uint(sx), uint(sy));
+      tg_cur0[ty][tx]   = cur_l0.read(sp0).x;
+      tg_zprev0[ty][tx] = prev_l0.read(sp0).x;
+      int dcx = clamp(int(p.dox) + int((float(sx) + 0.5f) * sx_d), 0, dep_wm1);
+      int dcy = clamp(int(p.doy) + int((float(sy) + 0.5f) * sy_d), 0, dep_hm1);
+      tg_dep0[ty][tx]   = dep.read(uint2(uint(dcx), uint(dcy)));
+    }
+    if (exact2x && li < 36u) {
+      uint ty = (li * 10923u) >> 16u;
+      uint tx = li - ty * 6u;
+      int qx = clamp(int(tg.x * 4u) - 1 + int(tx), 0, w1 - 1);
+      int qy = clamp(int(tg.y * 4u) - 1 + int(ty), 0, h1 - 1);
+      tg_m1[ty][tx] = m1.read(uint2(uint(qx), uint(qy))).xy;
+      int dcx = clamp(int(p.dox) + int((float(qx) + 0.5f) * sx1_d), 0, dep_wm1);
+      int dcy = clamp(int(p.doy) + int((float(qy) + 0.5f) * sy1_d), 0, dep_hm1);
+      tg_dep1[ty][tx] = dep.read(uint2(uint(dcx), uint(dcy)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (in_bounds) {
-      int w1 = int(m1.get_width()), h1 = int(m1.get_height());
       int2 c0 = int2(gid);
-      float u = (float(gid.x) + 0.5f) / float(w0);
-      float v = (float(gid.y) + 0.5f) / float(h0);
-      int2 c1 = int2(clamp(int(u * float(w1)), 0, w1 - 1), clamp(int(v * float(h1)), 0, h1 - 1));
+      int2 c1;
+      if (exact2x) {
+        c1 = int2(int(gid.x >> 1u), int(gid.y >> 1u));
+      } else {
+        float u = (float(gid.x) + 0.5f) / float(w0);
+        float v = (float(gid.y) + 0.5f) / float(h0);
+        c1 = int2(clamp(int(u * float(w1)), 0, w1 - 1), clamp(int(v * float(h1)), 0, h1 - 1));
+      }
 
-      int dep_wm1 = int(p.dep_w) - 1, dep_hm1 = int(p.dep_h) - 1;
-      float sx_d = float(p.cw) / float(w0), sy_d = float(p.ch) / float(h0);
-      int dx_c0 = clamp(int(p.dox) + int((float(c0.x) + 0.5f) * sx_d), 0, dep_wm1);
-      int dy_c0 = clamp(int(p.doy) + int((float(c0.y) + 0.5f) * sy_d), 0, dep_hm1);
-      float d_c0 = dep.read(uint2(uint(dx_c0), uint(dy_c0)));
-      float d_xm = dep.read(uint2(uint(clamp(int(p.dox) + int((float(max(0, c0.x - 1)) + 0.5f) * sx_d), 0, dep_wm1)), uint(dy_c0)));
-      float d_xp = dep.read(uint2(uint(clamp(int(p.dox) + int((float(min(iw0 - 1, c0.x + 1)) + 0.5f) * sx_d), 0, dep_wm1)), uint(dy_c0)));
-      float d_ym = dep.read(uint2(uint(dx_c0), uint(clamp(int(p.doy) + int((float(max(0, c0.y - 1)) + 0.5f) * sy_d), 0, dep_hm1))));
-      float d_yp = dep.read(uint2(uint(dx_c0), uint(clamp(int(p.doy) + int((float(min(ih0 - 1, c0.y + 1)) + 0.5f) * sy_d), 0, dep_hm1))));
+      float d_c0 = tg_dep0[tid.y + 1u][tid.x + 1u];
+      float d_xm = tg_dep0[tid.y + 1u][tid.x];
+      float d_xp = tg_dep0[tid.y + 1u][tid.x + 2u];
+      float d_ym = tg_dep0[tid.y][tid.x + 1u];
+      float d_yp = tg_dep0[tid.y + 2u][tid.x + 1u];
       bool depth_edge = max(max(fabs(d_c0 - d_xm), fabs(d_c0 - d_xp)), max(fabs(d_c0 - d_ym), fabs(d_c0 - d_yp))) > 0.025f;
 
-      float sx1_d = float(p.cw) / float(w1), sy1_d = float(p.ch) / float(h1);
-      float2 cand0 = float2(m1.read(uint2(c1)).xy);
-      float best_mag = fabs(cand0.x) + fabs(cand0.y);
-      float2 bg_v = cand0;
+      float2 cand0;
+      float best_mag;
+      float2 bg_v;
       float2 nb_v[4];
       int n_nb = 0;
-      if (c1.x > 0) {
-        float2 v1 = float2(m1.read(uint2(uint(c1.x - 1), uint(c1.y))).xy);
-        float mag = fabs(v1.x) + fabs(v1.y);
-        if (mag > best_mag) { best_mag = mag; bg_v = v1; }
-        float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x - 1) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y) + 0.5f) * sy1_d), 0, dep_hm1))));
-        if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb++] = v1; }
-      }
-      if (c1.x + 1 < w1) {
-        float2 v1 = float2(m1.read(uint2(uint(c1.x + 1), uint(c1.y))).xy);
-        float mag = fabs(v1.x) + fabs(v1.y);
-        if (mag > best_mag) { best_mag = mag; bg_v = v1; }
-        float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x + 1) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y) + 0.5f) * sy1_d), 0, dep_hm1))));
-        if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb++] = v1; }
-      }
-      if (c1.y > 0) {
-        float2 v1 = float2(m1.read(uint2(uint(c1.x), uint(c1.y - 1))).xy);
-        float mag = fabs(v1.x) + fabs(v1.y);
-        if (mag > best_mag) { best_mag = mag; bg_v = v1; }
-        float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y - 1) + 0.5f) * sy1_d), 0, dep_hm1))));
-        if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb++] = v1; }
-      }
-      if (c1.y + 1 < h1) {
-        float2 v1 = float2(m1.read(uint2(uint(c1.x), uint(c1.y + 1))).xy);
-        float mag = fabs(v1.x) + fabs(v1.y);
-        if (mag > best_mag) { best_mag = mag; bg_v = v1; }
-        float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y + 1) + 0.5f) * sy1_d), 0, dep_hm1))));
-        if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb++] = v1; }
+      if (exact2x) {
+        uint m1x = (tid.x >> 1u) + 1u, m1y = (tid.y >> 1u) + 1u;
+        cand0 = float2(tg_m1[m1y][m1x]);
+        best_mag = fabs(cand0.x) + fabs(cand0.y);
+        bg_v = cand0;
+        if (c1.x > 0) {
+          float2 v1 = float2(tg_m1[m1y][m1x - 1u]);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          if (fabs(d_c0 - tg_dep1[m1y][m1x - 1u]) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
+        if (c1.x + 1 < w1) {
+          float2 v1 = float2(tg_m1[m1y][m1x + 1u]);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          if (fabs(d_c0 - tg_dep1[m1y][m1x + 1u]) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
+        if (c1.y > 0) {
+          float2 v1 = float2(tg_m1[m1y - 1u][m1x]);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          if (fabs(d_c0 - tg_dep1[m1y - 1u][m1x]) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
+        if (c1.y + 1 < h1) {
+          float2 v1 = float2(tg_m1[m1y + 1u][m1x]);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          if (fabs(d_c0 - tg_dep1[m1y + 1u][m1x]) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
+      } else {
+        cand0 = float2(m1.read(uint2(c1)).xy);
+        best_mag = fabs(cand0.x) + fabs(cand0.y);
+        bg_v = cand0;
+        if (c1.x > 0) {
+          float2 v1 = float2(m1.read(uint2(uint(c1.x - 1), uint(c1.y))).xy);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x - 1) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y) + 0.5f) * sy1_d), 0, dep_hm1))));
+          if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
+        if (c1.x + 1 < w1) {
+          float2 v1 = float2(m1.read(uint2(uint(c1.x + 1), uint(c1.y))).xy);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x + 1) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y) + 0.5f) * sy1_d), 0, dep_hm1))));
+          if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
+        if (c1.y > 0) {
+          float2 v1 = float2(m1.read(uint2(uint(c1.x), uint(c1.y - 1))).xy);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y - 1) + 0.5f) * sy1_d), 0, dep_hm1))));
+          if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
+        if (c1.y + 1 < h1) {
+          float2 v1 = float2(m1.read(uint2(uint(c1.x), uint(c1.y + 1))).xy);
+          float mag = fabs(v1.x) + fabs(v1.y);
+          if (mag > best_mag) { best_mag = mag; bg_v = v1; }
+          float d1 = dep.read(uint2(uint(clamp(int(p.dox) + int((float(c1.x) + 0.5f) * sx1_d), 0, dep_wm1)), uint(clamp(int(p.doy) + int((float(c1.y + 1) + 0.5f) * sy1_d), 0, dep_hm1))));
+          if (fabs(d_c0 - d1) <= 0.025f && (v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) nb_v[n_nb++] = v1;
+        }
       }
 
       half3 r0 = half3(tg_cur0[tid.y][tid.x],      tg_cur0[tid.y][tid.x + 1u],      tg_cur0[tid.y][tid.x + 2u]);
       half3 r1 = half3(tg_cur0[tid.y + 1u][tid.x], tg_cur0[tid.y + 1u][tid.x + 1u], tg_cur0[tid.y + 1u][tid.x + 2u]);
       half3 r2 = half3(tg_cur0[tid.y + 2u][tid.x], tg_cur0[tid.y + 2u][tid.x + 1u], tg_cur0[tid.y + 2u][tid.x + 2u]);
-      half3 p0, p1, p2;
-      fg_load3x3(prev_l0, c0, iw0, ih0, p0, p1, p2);
+      half3 p0 = half3(tg_zprev0[tid.y][tid.x],      tg_zprev0[tid.y][tid.x + 1u],      tg_zprev0[tid.y][tid.x + 2u]);
+      half3 p1 = half3(tg_zprev0[tid.y + 1u][tid.x], tg_zprev0[tid.y + 1u][tid.x + 1u], tg_zprev0[tid.y + 1u][tid.x + 2u]);
+      half3 p2 = half3(tg_zprev0[tid.y + 2u][tid.x], tg_zprev0[tid.y + 2u][tid.x + 1u], tg_zprev0[tid.y + 2u][tid.x + 2u]);
       half3 a0 = abs(r0 - p0), a1 = abs(r1 - p1), a2 = abs(r2 - p2);
       half3 d0_sum = a0 + a1 + a2;
       float raw_zero = float(d0_sum.x + d0_sum.y + d0_sum.z) * (1.0f / 9.0f);
@@ -828,20 +887,9 @@ kernel void fg_me_solve_l0(
       float2 s10 = float2(float(iw0) / float(w1), float(ih0) / float(h1));
       float2 inv_l0 = float2(1.0f / float(iw0), 1.0f / float(ih0));
       float2 fc0 = float2(float(c0.x), float(c0.y));
-      bool has_c0 = (cand0.x != 0.0f || cand0.y != 0.0f);
-      if (has_c0) {
-        float m_pen0 = 0.001f * (fabs(cand0.x) + fabs(cand0.y));
-        if (m_pen0 < best_cost) {
-          float2 p_c = fc0 + cand0 * s10;
-          float raw = depth_edge
-              ? fabs(float(r1.y) - float(prev_l0.sample(samp, clamp((p_c + 0.5f) * inv_l0, float2(0.0f), float2(1.0f)), level(0)).x))
-              : fg_sad3x3_sample(r0, r1, r2, prev_l0, samp, p_c, inv_l0);
-          float cost = raw + m_pen0;
-          if (cost < best_cost) { best_cost = cost; best_raw = raw; best_v = cand0; }
-        }
-      }
-      for (int i = 0; i < n_nb; i++) {
-        float2 cand = nb_v[i];
+      int c_start = (cand0.x != 0.0f || cand0.y != 0.0f) ? -1 : 0;
+      for (int ci = c_start; ci < n_nb; ci++) {
+        float2 cand = (ci < 0) ? cand0 : nb_v[ci];
         float m_pen = 0.001f * (fabs(cand.x) + fabs(cand.y));
         if (m_pen >= best_cost) continue;
         float2 p_c = fc0 + cand * s10;
@@ -921,68 +969,19 @@ kernel void fg_me_solve_l0(
   }
 }
 
-kernel void fg_me_upsample_m0(
-    texture2d<half, access::read> m0 [[texture(0)]],
-    depth2d<float, access::read> dep [[texture(1)]],
-    texture2d<half, access::write> mot [[texture(2)]],
-    constant FgMeParams &p [[buffer(0)]],
-    device const FgMeStatRo *stat [[buffer(1)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= p.iw || gid.y >= p.ih) return;
-  bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
-  bool is_still = fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt);
-  uint st_flags = (is_cut ? 1u : 0u) | (is_still ? 2u : 0u);
-  if ((st_flags & 3u) != 0u || gid.x >= p.cw || gid.y >= p.ch) {
-    mot.write(half4(0.0h), gid);
-    return;
-  }
-  int w0 = int(p.w0), h0 = int(p.h0);
-  float fx = ((float(gid.x) + 0.5f) / float(p.cw)) * float(w0) - 0.5f;
-  float fy = ((float(gid.y) + 0.5f) / float(p.ch)) * float(h0) - 0.5f;
-  int x0 = int(floor(fx));
-  int y0 = int(floor(fy));
-  float tx = fx - float(x0);
-  float ty = fy - float(y0);
-  int ix0 = clamp(x0, 0, w0 - 1);
-  int ix1 = clamp(x0 + 1, 0, w0 - 1);
-  int iy0 = clamp(y0, 0, h0 - 1);
-  int iy1 = clamp(y0 + 1, 0, h0 - 1);
-
-  half2 h00 = m0.read(uint2(uint(ix0), uint(iy0))).xy;
-  half2 h10 = m0.read(uint2(uint(ix1), uint(iy0))).xy;
-  half2 h01 = m0.read(uint2(uint(ix0), uint(iy1))).xy;
-  half2 h11 = m0.read(uint2(uint(ix1), uint(iy1))).xy;
-  if (all(h00 == h10) && all(h00 == h01) && all(h00 == h11)) {
-    mot.write(half4(h00.x, h00.y, 0.0h, 0.0h), gid);
-    return;
-  }
-
-  int dep_wm1 = int(p.dep_w) - 1;
-  int dep_hm1 = int(p.dep_h) - 1;
-  int dx_c = clamp(int(p.dox + gid.x), 0, dep_wm1);
-  int dy_c = clamp(int(p.doy + gid.y), 0, dep_hm1);
-  float d_center = dep.read(uint2(uint(dx_c), uint(dy_c)));
-
-  float sx_d = float(p.cw) / float(w0);
-  float sy_d = float(p.ch) / float(h0);
-  int dx0 = clamp(int(p.dox) + int((float(ix0) + 0.5f) * sx_d), 0, dep_wm1);
-  int dx1 = clamp(int(p.dox) + int((float(ix1) + 0.5f) * sx_d), 0, dep_wm1);
-  int dy0 = clamp(int(p.doy) + int((float(iy0) + 0.5f) * sy_d), 0, dep_hm1);
-  int dy1 = clamp(int(p.doy) + int((float(iy1) + 0.5f) * sy_d), 0, dep_hm1);
-
-  float dz00 = fabs(d_center - dep.read(uint2(uint(dx0), uint(dy0))));
-  float dz10 = fabs(d_center - dep.read(uint2(uint(dx1), uint(dy0))));
-  float dz01 = fabs(d_center - dep.read(uint2(uint(dx0), uint(dy1))));
-  float dz11 = fabs(d_center - dep.read(uint2(uint(dx1), uint(dy1))));
-
-  float2 mv00 = float2(h00), mv10 = float2(h10), mv01 = float2(h01), mv11 = float2(h11);
+static inline half4 fg_bilateral_m0_px(
+    float tx, float ty, float d_center,
+    float d00, float d10, float d01, float d11,
+    float2 mv00, float2 mv10, float2 mv01, float2 mv11) {
+  float dz00 = fabs(d_center - d00);
+  float dz10 = fabs(d_center - d10);
+  float dz01 = fabs(d_center - d01);
+  float dz11 = fabs(d_center - d11);
   float dz_near = (tx < 0.5f) ? ((ty < 0.5f) ? dz00 : dz01) : ((ty < 0.5f) ? dz10 : dz11);
   float2 mv_near = (tx < 0.5f) ? ((ty < 0.5f) ? mv00 : mv01) : ((ty < 0.5f) ? mv10 : mv11);
   if (dz_near <= 0.015f && fabs(mv_near.x) + fabs(mv_near.y) < 1e-3f) {
-    mot.write(half4(0.0h), gid);
-    return;
+    return half4(0.0h);
   }
-
   const float inv_z2 = 1.0f / (0.006f * 0.006f);
   float w00 = (1.0f - tx) * (1.0f - ty) / (1.0f + dz00 * dz00 * inv_z2);
   float w10 = tx * (1.0f - ty)          / (1.0f + dz10 * dz10 * inv_z2);
@@ -998,7 +997,115 @@ kernel void fg_me_upsample_m0(
     if (dz01 < dmin) { dmin = dz01; out_v = mv01; }
     if (dz11 < dmin) { out_v = mv11; }
   }
-  mot.write(half4(half(out_v.x), half(out_v.y), 0.0h, 0.0h), gid);
+  return half4(half(out_v.x), half(out_v.y), 0.0h, 0.0h);
+}
+
+kernel void fg_me_upsample_m0(
+    texture2d<half, access::read> m0 [[texture(0)]],
+    depth2d<float, access::read> dep [[texture(1)]],
+    texture2d<half, access::write> mot [[texture(2)]],
+    constant FgMeParams &p [[buffer(0)]],
+    device const FgMeStatRo *stat [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  uint2 base = gid * 2u;
+  if (base.x >= p.iw || base.y >= p.ih) return;
+  bool is_cut = fg_stat_is_cut(stat->total_cnt, stat->sum_sad, stat->hi_cnt);
+  bool is_still = fg_stat_is_still(stat->total_cnt, stat->sum_sad, stat->hi_cnt, stat->nz_cnt);
+  if (is_cut || is_still || base.x >= p.cw || base.y >= p.ch) {
+    mot.write(half4(0.0h), base);
+    if (base.x + 1u < p.iw) mot.write(half4(0.0h), base + uint2(1u, 0u));
+    if (base.y + 1u < p.ih) mot.write(half4(0.0h), base + uint2(0u, 1u));
+    if (base.x + 1u < p.iw && base.y + 1u < p.ih) mot.write(half4(0.0h), base + uint2(1u, 1u));
+    return;
+  }
+
+  int w0 = int(p.w0), h0 = int(p.h0);
+  int dep_wm1 = int(p.dep_w) - 1, dep_hm1 = int(p.dep_h) - 1;
+  float sx_d = float(p.cw) / float(w0), sy_d = float(p.ch) / float(h0);
+  float fx0 = ((float(base.x) + 0.5f) / float(p.cw)) * float(w0) - 0.5f;
+  float fy0 = ((float(base.y) + 0.5f) / float(p.ch)) * float(h0) - 0.5f;
+  float fx1 = ((float(base.x + 1u) + 0.5f) / float(p.cw)) * float(w0) - 0.5f;
+  float fy1 = ((float(base.y + 1u) + 0.5f) / float(p.ch)) * float(h0) - 0.5f;
+  int x0_a = int(floor(fx0)), x0_b = int(floor(fx1));
+  int y0_a = int(floor(fy0)), y0_b = int(floor(fy1));
+
+  // Register-cached 2x2 quad fast path (0 TG SRAM, 0 barriers; 100% hit rate at 4:1 1080p->L0!)
+  if (x0_a == x0_b && y0_a == y0_b && base.x + 1u < p.cw && base.y + 1u < p.ch) {
+    int ix0 = clamp(x0_a, 0, w0 - 1), ix1 = clamp(x0_a + 1, 0, w0 - 1);
+    int iy0 = clamp(y0_a, 0, h0 - 1), iy1 = clamp(y0_a + 1, 0, h0 - 1);
+    half2 h00 = m0.read(uint2(uint(ix0), uint(iy0))).xy;
+    half2 h10 = m0.read(uint2(uint(ix1), uint(iy0))).xy;
+    half2 h01 = m0.read(uint2(uint(ix0), uint(iy1))).xy;
+    half2 h11 = m0.read(uint2(uint(ix1), uint(iy1))).xy;
+    if (all(h00 == h10) && all(h00 == h01) && all(h00 == h11)) {
+      half4 out4 = half4(h00.x, h00.y, 0.0h, 0.0h);
+      mot.write(out4, base);
+      mot.write(out4, base + uint2(1u, 0u));
+      mot.write(out4, base + uint2(0u, 1u));
+      mot.write(out4, base + uint2(1u, 1u));
+      return;
+    }
+    int dx0 = clamp(int(p.dox) + int((float(ix0) + 0.5f) * sx_d), 0, dep_wm1);
+    int dx1 = clamp(int(p.dox) + int((float(ix1) + 0.5f) * sx_d), 0, dep_wm1);
+    int dy0 = clamp(int(p.doy) + int((float(iy0) + 0.5f) * sy_d), 0, dep_hm1);
+    int dy1 = clamp(int(p.doy) + int((float(iy1) + 0.5f) * sy_d), 0, dep_hm1);
+    float d00 = dep.read(uint2(uint(dx0), uint(dy0)));
+    float d10 = dep.read(uint2(uint(dx1), uint(dy0)));
+    float d01 = dep.read(uint2(uint(dx0), uint(dy1)));
+    float d11 = dep.read(uint2(uint(dx1), uint(dy1)));
+    float2 mv00 = float2(h00), mv10 = float2(h10), mv01 = float2(h01), mv11 = float2(h11);
+    float tx0 = fx0 - float(x0_a), tx1 = fx1 - float(x0_a);
+    float ty0 = fy0 - float(y0_a), ty1 = fy1 - float(y0_a);
+    uint dcx0 = uint(clamp(int(p.dox + base.x),      0, dep_wm1));
+    uint dcx1 = uint(clamp(int(p.dox + base.x + 1u), 0, dep_wm1));
+    uint dcy0 = uint(clamp(int(p.doy + base.y),      0, dep_hm1));
+    uint dcy1 = uint(clamp(int(p.doy + base.y + 1u), 0, dep_hm1));
+    mot.write(fg_bilateral_m0_px(tx0, ty0, dep.read(uint2(dcx0, dcy0)), d00, d10, d01, d11, mv00, mv10, mv01, mv11), base);
+    mot.write(fg_bilateral_m0_px(tx1, ty0, dep.read(uint2(dcx1, dcy0)), d00, d10, d01, d11, mv00, mv10, mv01, mv11), base + uint2(1u, 0u));
+    mot.write(fg_bilateral_m0_px(tx0, ty1, dep.read(uint2(dcx0, dcy1)), d00, d10, d01, d11, mv00, mv10, mv01, mv11), base + uint2(0u, 1u));
+    mot.write(fg_bilateral_m0_px(tx1, ty1, dep.read(uint2(dcx1, dcy1)), d00, d10, d01, d11, mv00, mv10, mv01, mv11), base + uint2(1u, 1u));
+    return;
+  }
+
+  // Exact per-pixel fallback for non-aligned ratios or crop/image edges
+  for (uint oy = 0u; oy < 2u; oy++) {
+    uint gy = base.y + oy;
+    if (gy >= p.ih) continue;
+    for (uint ox = 0u; ox < 2u; ox++) {
+      uint gx = base.x + ox;
+      if (gx >= p.iw) continue;
+      uint2 gp = uint2(gx, gy);
+      if (gx >= p.cw || gy >= p.ch) {
+        mot.write(half4(0.0h), gp);
+        continue;
+      }
+      float fx = (ox == 0u) ? fx0 : fx1;
+      float fy = (oy == 0u) ? fy0 : fy1;
+      int x0 = (ox == 0u) ? x0_a : x0_b;
+      int y0 = (oy == 0u) ? y0_a : y0_b;
+      float tx = fx - float(x0), ty = fy - float(y0);
+      int ix0 = clamp(x0, 0, w0 - 1), ix1 = clamp(x0 + 1, 0, w0 - 1);
+      int iy0 = clamp(y0, 0, h0 - 1), iy1 = clamp(y0 + 1, 0, h0 - 1);
+      half2 h00 = m0.read(uint2(uint(ix0), uint(iy0))).xy;
+      half2 h10 = m0.read(uint2(uint(ix1), uint(iy0))).xy;
+      half2 h01 = m0.read(uint2(uint(ix0), uint(iy1))).xy;
+      half2 h11 = m0.read(uint2(uint(ix1), uint(iy1))).xy;
+      if (all(h00 == h10) && all(h00 == h01) && all(h00 == h11)) {
+        mot.write(half4(h00.x, h00.y, 0.0h, 0.0h), gp);
+        continue;
+      }
+      float d_center = dep.read(uint2(uint(clamp(int(p.dox + gx), 0, dep_wm1)), uint(clamp(int(p.doy + gy), 0, dep_hm1))));
+      int dx0 = clamp(int(p.dox) + int((float(ix0) + 0.5f) * sx_d), 0, dep_wm1);
+      int dx1 = clamp(int(p.dox) + int((float(ix1) + 0.5f) * sx_d), 0, dep_wm1);
+      int dy0 = clamp(int(p.doy) + int((float(iy0) + 0.5f) * sy_d), 0, dep_hm1);
+      int dy1 = clamp(int(p.doy) + int((float(iy1) + 0.5f) * sy_d), 0, dep_hm1);
+      float d00 = dep.read(uint2(uint(dx0), uint(dy0)));
+      float d10 = dep.read(uint2(uint(dx1), uint(dy0)));
+      float d01 = dep.read(uint2(uint(dx0), uint(dy1)));
+      float d11 = dep.read(uint2(uint(dx1), uint(dy1)));
+      mot.write(fg_bilateral_m0_px(tx, ty, d_center, d00, d10, d01, d11, float2(h00), float2(h10), float2(h01), float2(h11)), gp);
+    }
+  }
 }
 
 kernel void fg_me_upsample_mot(
@@ -1366,16 +1473,21 @@ kernel void fg_mpp_flow_l1(
     return;
   }
 
-  // Threadgroup SRAM receptive-field pyramid (~11.1 KB; X width padded to 16 so execution_simdgroups<4>
+  // Threadgroup SRAM receptive-field pyramid (~12.3 KB; X width padded to 16 so execution_simdgroups<4>
   // MPPTensorOpsConvolution2d dest width is a multiple of 8 on Apple Silicon Metal 4.1).
   threadgroup half tg_luma[16][16];
   threadgroup half in_tg[15 * 16 * 6];
   threadgroup half h1_tg[12 * 16 * 16];
   threadgroup half h2_tg[8 * 8 * 16];
+  threadgroup half tg_c1b[16];
+  threadgroup half tg_head_w[67];
+  threadgroup float2 tg_vml[64];
+  threadgroup uchar tg_need_sad[64];
   threadgroup uint tg_dyn[8];
   threadgroup float tg_err[64];
 
   // 1. Load clamped 16x16 cur_l1 neighborhood [tx0-4..tx0+11] x [ty0-4..ty0+11]
+  //    and preload c1.bias (16 halfs) + c2.bias/c3.{weight,bias} (67 halfs) into TG SRAM once per tile.
   for (uint idx = li; idx < 256u; idx += 128u) {
     uint ly = idx >> 4u;
     uint lx = idx & 15u;
@@ -1383,6 +1495,8 @@ kernel void fg_mpp_flow_l1(
     uint sy = uint(clamp(ty0 - 4 + int(ly), 0, ih1 - 1));
     tg_luma[ly][lx] = cur_l1.read(uint2(sx, sy)).x;
   }
+  if (li < 16u) tg_c1b[li] = w_buf[864u + li];
+  if (li < 67u) tg_head_w[li] = w_buf[3184u + li];
   if (li < 8u) tg_dyn[li] = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1481,7 +1595,7 @@ kernel void fg_mpp_flow_l1(
     int gx = tx0 - 2 + int(lx);
     int gy = ty0 - 2 + int(ly);
     if (lx < 12u && gx >= 0 && gx < iw1 && gy >= 0 && gy < ih1) {
-      float v = float(h1_tg[idx]) + float(w_buf[864u + ch]);
+      float v = float(h1_tg[idx]) + float(tg_c1b[ch]);
       h1_tg[idx] = half(v / (1.0f + exp(-v)));
     } else {
       h1_tg[idx] = 0.0h;
@@ -1510,58 +1624,63 @@ kernel void fg_mpp_flow_l1(
   op2.run(t_h1, t_w2, t_h2);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 5. Fused c2.bias + SiLU + 1x1 c3 + static-HUD/negligible check + 128-thread parallel 3x3 SAD arbitration
-  //    Threads 0..63 compute err_bm while threads 64..127 simultaneously compute err_ml into dedicated tg_err[64].
-  bool need_sad = false;
-  float2 v_bm = float2(0.0f);
+  // 5. Fused c2.bias + SiLU + 1x1 c3 + static-HUD/negligible check on lanes 0..63 ONLY (zero duplicate reads/MLP on 64..127),
+  //    then 128-thread parallel 3x3 SAD arbitration (lanes 0..63 compute err_bm while lanes 64..127 compute err_ml via tg_vml).
+  float2 v_bm = float2(bm_reg);
   float2 v_ml = float2(0.0f);
   float contrast = 0.0f;
   half3 r0 = half3(0.0h), r1 = half3(0.0h), r2 = half3(0.0h);
   if (tile_valid) {
-    v_bm = (li < 64u) ? float2(bm_reg) : float2(m1_in.read(tile_gp).xy);
     r0 = half3(tg_luma[tile_ly + 3u][tile_lx + 3u], tg_luma[tile_ly + 3u][tile_lx + 4u], tg_luma[tile_ly + 3u][tile_lx + 5u]);
     r1 = half3(tg_luma[tile_ly + 4u][tile_lx + 3u], tg_luma[tile_ly + 4u][tile_lx + 4u], tg_luma[tile_ly + 4u][tile_lx + 5u]);
     r2 = half3(tg_luma[tile_ly + 5u][tile_lx + 3u], tg_luma[tile_ly + 5u][tile_lx + 4u], tg_luma[tile_ly + 5u][tile_lx + 5u]);
-    half pc = (li < 64u) ? pl_reg : prev_l1.read(tile_gp).x;
-    float dc0 = fabs(float(r1.y - pc));
-    half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
-    half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
-    contrast = float(rmax - rmin);
-    if (dc0 <= 0.006f && contrast >= 0.18f) {
-      if (li < 64u) m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), tile_gp);
-    } else {
-      uint hbase = p_id * 16u;
-      float dvx = float(w_buf[3248u]);
-      float dvy = float(w_buf[3249u]);
-      float raw_conf = float(w_buf[3250u]);
-      for (uint ci = 0u; ci < 16u; ci++) {
-        float h = float(h2_tg[hbase + ci]) + float(w_buf[3184u + ci]);
-        float a = h / (1.0f + exp(-h));
-        dvx      += a * float(w_buf[3200u + ci]);
-        dvy      += a * float(w_buf[3216u + ci]);
-        raw_conf += a * float(w_buf[3232u + ci]);
-      }
-      if (!isfinite(dvx) || !isfinite(dvy) || !isfinite(raw_conf)) {
-        if (li < 64u) m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), tile_gp);
+  }
+  if (li < 64u) {
+    uchar need = 0u;
+    if (tile_valid) {
+      float dc0 = fabs(float(r1.y - pl_reg));
+      half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
+      half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
+      contrast = float(rmax - rmin);
+      if (dc0 <= 0.006f && contrast >= 0.18f) {
+        m1_out.write(half4(bm_reg.x, bm_reg.y, 0.0h, 0.0h), tile_gp);
       } else {
-        float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
-        float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
-        if (fabs(dv.x) + fabs(dv.y) < 0.03f) {
-          if (li < 64u) m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), tile_gp);
+        uint hbase = p_id * 16u;
+        float dvx = float(tg_head_w[64u]);
+        float dvy = float(tg_head_w[65u]);
+        float raw_conf = float(tg_head_w[66u]);
+        for (uint ci = 0u; ci < 16u; ci++) {
+          float h = float(h2_tg[hbase + ci]) + float(tg_head_w[ci]);
+          float a = h / (1.0f + exp(-h));
+          dvx      += a * float(tg_head_w[16u + ci]);
+          dvy      += a * float(tg_head_w[32u + ci]);
+          raw_conf += a * float(tg_head_w[48u + ci]);
+        }
+        if (!isfinite(dvx) || !isfinite(dvy) || !isfinite(raw_conf)) {
+          m1_out.write(half4(bm_reg.x, bm_reg.y, 0.0h, 0.0h), tile_gp);
         } else {
-          v_ml = v_bm + dv;
-          need_sad = true;
+          float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
+          float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
+          if (fabs(dv.x) + fabs(dv.y) < 0.03f) {
+            m1_out.write(half4(bm_reg.x, bm_reg.y, 0.0h, 0.0h), tile_gp);
+          } else {
+            v_ml = v_bm + dv;
+            tg_vml[p_id] = v_ml;
+            need = 1u;
+          }
         }
       }
     }
+    tg_need_sad[p_id] = need;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  bool need_sad = (tg_need_sad[p_id] != 0u);
   float err_bm = 0.0f;
   if (need_sad) {
     if (li < 64u) {
       err_bm = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(float(tile_gx), float(tile_gy)) + v_bm, inv_sz);
     } else {
-      tg_err[p_id] = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(float(tile_gx), float(tile_gy)) + v_ml, inv_sz);
+      tg_err[p_id] = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(float(tile_gx), float(tile_gy)) + tg_vml[p_id], inv_sz);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

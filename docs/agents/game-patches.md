@@ -972,7 +972,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
   - render scale stub (the launcher offers DM_RENDER_SCALE)
   - launcher capabilities: CAMERA_ASPECT
-  - host [loader.c:658](../../dm/host/loader.c#L658): build check
+  - host [loader.c:716](../../dm/host/loader.c#L716): build check
 
 ### The Legend of Zelda: Link's Awakening
 
@@ -1081,7 +1081,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `host`**, rendering, kept: only the builds whose camera stubs were checked publish the ratio, checked: t_aspect (loader): key, build gate, Ultrawide and screen conditions, acknowledgement, bounds: Ultrawide's camera: the builds whose camera stubs read and acknowledge the host's ratio (loader.c). The fixups table's CAMERA_ASPECT could say it alone; the build check keeps an older rewrite or another build from being handed a ratio
 
 - **1.4.3 `main`** `277178b7…` ([patches.py:438](../../dm/games/0100F2C0115B6000/patches.py#L438))
-  - host [loader.c:658](../../dm/host/loader.c#L658): build check
+  - host [loader.c:716](../../dm/host/loader.c#L716): build check
 - **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`)
 
 ### Tomodachi Life: Living the Dream

@@ -1395,6 +1395,8 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
                         if (c == 1 && im->head_memo) atomic_store_explicit(&im->head_memo[k], 1, memory_order_relaxed);
                     }
                 }
+            } else if (memo == 1) {
+                fl = __atomic_or_fetch(&ent->flags, IMG_ENT_PLAIN_HEAD, __ATOMIC_RELAXED);
             } else if (memo == 2) {
                 fl |= IMG_ENT_BAD_HEAD;
             }

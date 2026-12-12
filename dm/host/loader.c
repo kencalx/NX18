@@ -862,15 +862,72 @@ static void install_key_page(module_t *m) {
     }
 }
 
+typedef struct {
+    char magic[4];
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+} dmg1_hdr_t;
+_Static_assert(sizeof(dmg1_hdr_t) == 16, "DMG1 header size");
+
+typedef struct {
+    uint64_t ret;
+    uint32_t orig;
+    int32_t arg;
+    char kind[8];
+} dmg1_rec_t;
+_Static_assert(sizeof(dmg1_rec_t) == 24, "DMG1 record size");
+
+static int timespec_newer(struct timespec a, struct timespec b) {
+    return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
+}
+
+static int register_gates_bin(module_t *m, const char *bin_path, const char *tsv_path, int *out_ng) {
+    int fd = open(bin_path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat bst, tst;
+    if (fstat(fd, &bst) != 0 || bst.st_size < (off_t)sizeof(dmg1_hdr_t)) { close(fd); return 0; }
+    if (stat(tsv_path, &tst) == 0 && timespec_newer(tst.st_mtimespec, bst.st_mtimespec)) { close(fd); return 0; }
+    size_t sz = (size_t)bst.st_size;
+    void *mp = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mp == MAP_FAILED) return 0;
+    const dmg1_hdr_t *h = (const dmg1_hdr_t *)mp;
+    if (memcmp(h->magic, "DMG1", 4) != 0 || h->version != 1u || h->reserved != 0u ||
+        (uint64_t)sz != (uint64_t)sizeof(dmg1_hdr_t) + (uint64_t)h->count * sizeof(dmg1_rec_t)) {
+        munmap(mp, sz);
+        return 0;
+    }
+    const dmg1_rec_t *recs = (const dmg1_rec_t *)((const uint8_t *)mp + sizeof(dmg1_hdr_t));
+    for (uint32_t i = 0; i < h->count; i++) {
+        if (recs[i].kind[7] != '\0' || recs[i].kind[0] == '\0') {
+            munmap(mp, sz);
+            return 0;
+        }
+    }
+    uint64_t base_u = (uint64_t)m->base;
+    for (uint32_t i = 0; i < h->count; i++) {
+        gate_register(base_u + recs[i].ret, recs[i].kind, recs[i].arg, recs[i].orig);
+    }
+    int ng = (int)h->count;
+    munmap(mp, sz);
+    *out_ng = ng;
+    return 1;
+}
+
 static void register_gates(module_t *m, const char *dir) {
-    char path[1024], line[256]; snprintf(path, sizeof path, "%s/%s.gates.tsv", dir, m->name);
-    FILE *f = fopen(path, "r");
+    char tsv_path[1024], bin_path[1024], line[256];
+    snprintf(tsv_path, sizeof tsv_path, "%s/%s.gates.tsv", dir, m->name);
+    snprintf(bin_path, sizeof bin_path, "%s/%s.gates.bin", dir, m->name);
     int ng = 0;
-    if (f) {
-        unsigned long ret, orig; char kind[16]; int arg;
-        while (fgets(line, sizeof line, f))
-            if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) { gate_register((uint64_t)m->base + ret, kind, arg, orig); ng++; }
-        fclose(f);
+    if (!register_gates_bin(m, bin_path, tsv_path, &ng)) {
+        FILE *f = fopen(tsv_path, "r");
+        if (f) {
+            unsigned long ret, orig; char kind[16]; int arg;
+            while (fgets(line, sizeof line, f))
+                if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) { gate_register((uint64_t)m->base + ret, kind, arg, orig); ng++; }
+            fclose(f);
+        }
     }
     LOG("%s: gates %d patch_off %#llx keys %lu/%lu/%lu/%lu", m->name, ng, m->patch_off, g_key18, g_keytls, g_keytlr, g_keygate);
 }
@@ -1420,22 +1477,14 @@ static void map_image(module_t *m, const char *dir) {
     install_key_page(m);
 }
 #else
-static uint8_t *slurp(const char *path, size_t *n) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) die("open %s", path);
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); die("fstat %s", path); }
-    size_t sz = (size_t)st.st_size;
-    uint8_t *p = malloc(sz ? sz : 1);
-    if (!p) { close(fd); die("malloc %s (%zu)", path, sz); }
+static void pread_full(int fd, void *dst, size_t n, off_t off, const char *path) {
     size_t got = 0;
-    while (got < sz) {
-        ssize_t r = read(fd, p + got, sz - got);
-        if (r < 0) { if (errno == EINTR) continue; close(fd); free(p); die("read %s", path); }
-        if (r == 0) { close(fd); free(p); die("read %s: unexpected EOF", path); }
+    while (got < n) {
+        ssize_t r = pread(fd, (uint8_t *)dst + got, n - got, off + (off_t)got);
+        if (r < 0) { if (errno == EINTR) continue; die("pread %s", path); }
+        if (r == 0) die("pread %s: unexpected EOF", path);
         got += (size_t)r;
     }
-    close(fd); *n = sz; return p;
 }
 
 // Rewriter cuts marked ALIAS_CUT only exist to fit an iPhone's small alias region (mem_alias). On the Mac, whose alias region is at least the Switch's 64 GB (DM_SWITCH_ALIAS),
@@ -1463,46 +1512,83 @@ static void undo_alias_cuts(module_t *m) {
     LOG("%s: %d cuts for a small alias region undone (alias region %#zx)", m->name, m->n_alias_cut, a);
 }
 
-// Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
-// what lies between (ro and data on the same page can only go together) is writable
+// Map the module image file-backed (MAP_PRIVATE | MAP_FIXED, 16 KB pages) over a contiguous reservation, reading only partial <16 KB tail pages with pread_full,
+// then seal [0, text_end) and the patch area(s) to read-only+execute via mprotect (macOS ARM64 rejects direct file-backed PROT_EXEC in mmap with EPERM, while
+// mmap(PROT_READ|PROT_WRITE) + mprotect(PROT_READ|PROT_EXEC) executes cleanly and keeps untouched pages as clean zero-dirty file pages).
 static void map_image(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
-    size_t sz; uint8_t *raw = slurp(path, &sz);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die("open %s", path);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); die("fstat %s", path); }
+    size_t sz = (size_t)st.st_size;
     if (m->patch_off < 0) {
         // Patch area before the base: file = the first part of the image (text + ro + data) + patch area; bss and the key page are anonymous zero pages. The gap from the patch area's end to the base is left inaccessible (PROT_NONE)
-        // With a back patch area (patch_nso.py TWO) the file ends with it, BACK_LEN bytes, copied to BACK_OFF in the image
+        // With a back patch area (patch_nso.py TWO) the file ends with it, BACK_LEN bytes, mapped at BACK_OFF in the image
         uint64_t pre = (uint64_t)(-(m->patch_off + 1)) + 1, fl = m->file_image_len, bl = m->back_len;
-        if (fl > m->image_size || bl > m->image_size || fl > UINT64_MAX - bl || sz < fl + bl)
+        if (fl > m->image_size || bl > m->image_size || fl > UINT64_MAX - bl || sz < fl + bl) {
+            close(fd);
             die("%s is shorter than FILE_IMAGE_LEN %#llx + BACK_LEN %#llx", path, (unsigned long long)fl, (unsigned long long)bl);
+        }
         m->size = m->image_size;
-        if (pre > UINT64_MAX - m->size) die("%s mmap size overflow", m->name);
-        m->patch_len = (sz - bl - fl + 0x3FFF) & ~0x3FFFull;
-        if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
-        if (bl && (m->back_off > m->size || bl > m->size - m->back_off)) die("%s back patch out of range", m->name);
+        if (pre > UINT64_MAX - m->size) { close(fd); die("%s mmap size overflow", m->name); }
+        uint64_t plen_raw = (uint64_t)sz - bl - fl;
+        if (plen_raw > UINT64_MAX - 0x3FFFull) { close(fd); die("%s patch size overflow", m->name); }
+        m->patch_len = (plen_raw + 0x3FFFull) & ~0x3FFFull;
+        if (m->patch_len > pre) {
+            close(fd);
+            die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
+        }
+        if (bl && (m->back_off > m->size || bl > m->size - m->back_off)) { close(fd); die("%s back patch out of range", m->name); }
         uint8_t *slot = jit_slot(m, m->size, pre);
         uint8_t *a = mmap(slot ? slot - pre : NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
-        if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
+        if (a == MAP_FAILED) { close(fd); die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size)); }
         m->base = a + pre;
-        memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
-        free(raw);
+        if (fl > 0 && mmap(m->base, fl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
+            close(fd); die("%s mmap image %#llx", m->name, (unsigned long long)fl);
+        }
+        uint64_t plen_map = plen_raw & ~0x3FFFull;
+        if (plen_map > 0 && mmap(a, plen_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)fl) == MAP_FAILED) {
+            close(fd); die("%s mmap patch %#llx", m->name, (unsigned long long)plen_map);
+        }
+        if (plen_raw > plen_map)
+            pread_full(fd, a + plen_map, (size_t)(plen_raw - plen_map), (off_t)(fl + plen_map), path);
+        if (bl > 0) {
+            uint64_t back_file_off = (uint64_t)sz - bl;
+            if ((back_file_off & 0x3FFFull) == 0) {
+                if (mmap(m->base + m->back_off, bl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)back_file_off) == MAP_FAILED) {
+                    close(fd); die("%s mmap back patch %#llx", m->name, (unsigned long long)bl);
+                }
+            } else {
+                pread_full(fd, m->base + m->back_off, (size_t)bl, (off_t)back_file_off, path);
+            }
+        }
+        close(fd);
         if (!m->nro && m->key_page_off > m->file_image_len)
             dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
         install_key_page(m); undo_alias_cuts(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
-        uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
+        uint64_t rx = (m->text_end + 0x3FFFull) & ~0x3FFFull;
         if (rx > m->size || mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
-        if (mprotect(a, m->patch_len, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
+        if (m->patch_len && mprotect(a, m->patch_len, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
         if (pre > m->patch_len && mprotect(a + m->patch_len, pre - m->patch_len, PROT_NONE)) die("%s mprotect gap", m->name);
         return;
     }
-    if (!sz) die("%s empty image", m->name);
-    if (sz > UINT64_MAX - 0x3FFF) die("%s image size overflow", m->name);
-    m->size = (sz + 0x3FFF) & ~0x3FFFull;
+    if (!sz) { close(fd); die("%s empty image", m->name); }
+    if (sz > UINT64_MAX - 0x3FFFull) { close(fd); die("%s image size overflow", m->name); }
+    m->size = (sz + 0x3FFFull) & ~0x3FFFull;
     uint8_t *slot = jit_slot(m, m->size, 0);
     m->base = mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
-    if (m->base == MAP_FAILED) die("%s mmap", m->name);
-    memcpy(m->base, raw, sz); free(raw); install_key_page(m); undo_alias_cuts(m);
-    uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
+    if (m->base == MAP_FAILED) { close(fd); die("%s mmap", m->name); }
+    size_t sz_map = sz & ~(size_t)0x3FFFull;
+    if (sz_map > 0 && mmap(m->base, sz_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
+        close(fd); die("%s mmap image %#zx", m->name, sz_map);
+    }
+    if (sz > sz_map)
+        pread_full(fd, m->base + sz_map, sz - sz_map, (off_t)sz_map, path);
+    close(fd);
+    install_key_page(m); undo_alias_cuts(m);
+    uint64_t rx = (m->text_end + 0x3FFFull) & ~0x3FFFull;
     if (rx > m->size || mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     uint64_t po = (uint64_t)m->patch_off & ~0x3FFFull;
     if (po > m->size || mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);

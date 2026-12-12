@@ -1940,12 +1940,29 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
         if ((h.op & 0xff) == OPC_DRAW_IND) d.ind = get64(&q);
         else { d.first = (int32_t)get32(&q); d.count = (int32_t)get32(&q); if ((h.op & 0xff) == OPC_DRAW_INST) { d.base_instance = (int32_t)get32(&q); d.instances = (int32_t)get32(&q); } }
         size_t k = d.ind ? sizeof d : offsetof(p_draw, ind); memcpy(xrec_raw(out, &n, OP_DRAW, k), &d, k); break; }
-    case OPC_DRAW_IDX: case OPC_DRAW_IDX_INST: case OPC_DRAW_IDX_IND: {
-        size_t need = (h.op & 0xff) == OPC_DRAW_IDX_INST ? 24 : 16;
-        if (avail < need) return 0;
+    case OPC_DRAW_IDX: {
+        if (avail < 16) return 0;
+        const op_hdr dh = {OP_DRAW_IDX, (uint32_t)(8 + offsetof(p_draw_idx, ind))};
+        memcpy(out, &dh, 8);
+        p_draw_idx *d = (p_draw_idx *)(out + 8);
+        d->prim = (int32_t)(a & 0xff); d->itype = (int32_t)(a >> 8 & 0xff);
+        d->count = (int32_t)get32(&q); d->base_vertex = (int32_t)get32(&q);
+        d->base_instance = 0; d->instances = 1; d->ibuf = get64(&q);
+        return 8 + offsetof(p_draw_idx, ind); }
+    case OPC_DRAW_IDX_INST: {
+        if (avail < 24) return 0;
+        const op_hdr dh = {OP_DRAW_IDX, (uint32_t)(8 + offsetof(p_draw_idx, ind))};
+        memcpy(out, &dh, 8);
+        p_draw_idx *d = (p_draw_idx *)(out + 8);
+        d->prim = (int32_t)(a & 0xff); d->itype = (int32_t)(a >> 8 & 0xff);
+        d->count = (int32_t)get32(&q); d->base_vertex = (int32_t)get32(&q);
+        d->base_instance = (int32_t)get32(&q); d->instances = (int32_t)get32(&q);
+        d->ibuf = get64(&q);
+        return 8 + offsetof(p_draw_idx, ind); }
+    case OPC_DRAW_IDX_IND: {
+        if (avail < 16) return 0;
         p_draw_idx d = { .prim = (int32_t)(a & 0xff), .itype = (int32_t)(a >> 8 & 0xff), .instances = 1 };
-        if ((h.op & 0xff) == OPC_DRAW_IDX_IND) { d.ibuf = get64(&q); d.ind = get64(&q); }
-        else { d.count = (int32_t)get32(&q); d.base_vertex = (int32_t)get32(&q); if ((h.op & 0xff) == OPC_DRAW_IDX_INST) { d.base_instance = (int32_t)get32(&q); d.instances = (int32_t)get32(&q); } d.ibuf = get64(&q); }
+        d.ibuf = get64(&q); d.ind = get64(&q);
         size_t k = d.ind ? sizeof d : offsetof(p_draw_idx, ind); memcpy(xrec_raw(out, &n, OP_DRAW_IDX, k), &d, k); break; }
     case OPC_VIEWPORTS: {
         int cnt = (int)(a >> 8 & 0xff);
@@ -1967,12 +1984,23 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
     case OPC_BUFS: {
         uint32_t op = a & 0x3f, st = a >> 6 & 7, first = a >> 9 & 0xff, cnt = a >> 17 & 0x3f;
         if (cnt > 16 || (size_t)cnt * 12 > avail) return 0;
-        for (uint32_t i = 0; i < cnt; i++) {
-            uint64_t addr = get64(&q); uint32_t size = get32(&q);
-            if (op == OP_BIND_UBO_SMALL) *(p_bind_ubo_small *)xrec_raw(out, &n, op, sizeof(p_bind_ubo_small)) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)(first + i), size, addr};
-            else *(p_bind_buf *)xrec_raw(out, &n, op, sizeof(p_bind_buf)) = (p_bind_buf){(int32_t)st, (int32_t)(first + i), addr, size};
+        uint8_t *dst = out;
+        if (op == OP_BIND_UBO_SMALL) {
+            const op_hdr uh = {OP_BIND_UBO_SMALL, (uint32_t)(8 + sizeof(p_bind_ubo_small))};
+            for (uint32_t i = 0; i < cnt; i++, dst += 8 + sizeof(p_bind_ubo_small)) {
+                uint64_t addr = get64(&q); uint32_t size = get32(&q);
+                p_bind_ubo_small u = {(uint16_t)st, (uint16_t)(first + i), size, addr};
+                memcpy(dst, &uh, 8); memcpy(dst + 8, &u, sizeof u);
+            }
+        } else {
+            const op_hdr bh = {op, (uint32_t)(8 + sizeof(p_bind_buf))};
+            for (uint32_t i = 0; i < cnt; i++, dst += 8 + sizeof(p_bind_buf)) {
+                uint64_t addr = get64(&q); uint32_t size = get32(&q);
+                p_bind_buf b = {(int32_t)st, (int32_t)(first + i), addr, size};
+                memcpy(dst, &bh, 8); memcpy(dst + 8, &b, sizeof b);
+            }
         }
-        break; }
+        return (size_t)(dst - out); }
     case OPC_VBUFS: {
         int cnt = (int)(a >> 8 & 0xff);
         if (cnt > 16 || (size_t)cnt * 12 > avail) return 0;
@@ -1992,8 +2020,14 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
     case OPC_UBO: {
         uint32_t st = a & 7, first = a >> 3 & 0xf, cnt = a >> 7 & 0x1f;
         if (cnt > 16 || (size_t)cnt * 8 > avail) return 0;
-        for (uint32_t i = 0; i < cnt; i++) { uint64_t v = get64(&q); *(p_bind_ubo_small *)xrec_raw(out, &n, OP_BIND_UBO_SMALL, sizeof(p_bind_ubo_small)) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)(first + i), (uint32_t)(v >> 40), (v & ((UINT64_C(1) << 40) - 1)) << 8}; }
-        break; }
+        const op_hdr uh = {OP_BIND_UBO_SMALL, (uint32_t)(8 + sizeof(p_bind_ubo_small))};
+        uint8_t *dst = out;
+        for (uint32_t i = 0; i < cnt; i++, dst += 8 + sizeof(p_bind_ubo_small)) {
+            uint64_t v = get64(&q);
+            p_bind_ubo_small u = {(uint16_t)st, (uint16_t)(first + i), (uint32_t)(v >> 40), (v & ((UINT64_C(1) << 40) - 1)) << 8};
+            memcpy(dst, &uh, 8); memcpy(dst + 8, &u, sizeof u);
+        }
+        return (size_t)(dst - out); }
     case OPC_STATE: case OPC_STATE8: {
         size_t k = (h.op & 0xff) == OPC_STATE ? 4 : 8;
         if (k == 8 && avail < 8) return 0;

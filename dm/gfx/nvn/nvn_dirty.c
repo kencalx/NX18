@@ -192,30 +192,42 @@ static int idx_find(uintptr_t a, uintptr_t e, uint32_t *hit);   // the address i
 // Find the first registered range containing [start, start + length).
 // Cache descriptors, never page generations or dirty/clean results.
 static range_t *find_span(uintptr_t start, size_t length) {
+    static _Thread_local _Alignas(64) cached_span_t mru_span;
     static _Thread_local cached_span_t recent_spans[SPAN_CACHE_SIZE];
     static _Thread_local unsigned next_cache_slot;
     uintptr_t end = start + length;
     if (!length || end < start) return NULL;
     uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
 
-    if (!(epoch & 1)) {
-        // Search newest entries first; recent sparse-texture runs often share a pool.
-        for (unsigned offset = 0; offset < SPAN_CACHE_SIZE; offset++) {
-            unsigned slot = (next_cache_slot - 1 - offset) & SPAN_CACHE_MASK;
-            const cached_span_t *entry = &recent_spans[slot];
-            if (!entry->range || entry->epoch != epoch) {
-                continue;
+    if (__builtin_expect(!(epoch & 1), 1)) {
+        // 1-entry MRU fast check (single 64-byte L1D cache line) before scanning all 8 slots.
+        if (__builtin_expect(mru_span.epoch == epoch && mru_span.range &&
+                             start >= mru_span.base && end <= mru_span.end &&
+                             start < mru_span.start_upper_bound && end > mru_span.end_lower_bound, 1)) {
+            if (__builtin_expect(atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch, 1)) {
+                return mru_span.range;
             }
-            if (start < entry->base || end > entry->end) {
-                continue;
-            }
-            // A containing range is not enough: every earlier slot must still
-            // fail to contain this span, or we could read the wrong generation.
-            if (start >= entry->start_upper_bound || end <= entry->end_lower_bound) {
-                continue;
-            }
-            if (atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
-                return entry->range;
+        } else {
+            // Search newest entries first; promote any hit into mru_span so repeated lookups take the 1-entry fast path.
+            for (unsigned offset = 0; offset < SPAN_CACHE_SIZE; offset++) {
+                unsigned slot = (next_cache_slot - 1 - offset) & SPAN_CACHE_MASK;
+                const cached_span_t *entry = &recent_spans[slot];
+                if (!entry->range || entry->epoch != epoch) {
+                    continue;
+                }
+                if (start < entry->base || end > entry->end) {
+                    continue;
+                }
+                // A containing range is not enough: every earlier slot must still
+                // fail to contain this span, or we could read the wrong generation.
+                if (start >= entry->start_upper_bound || end <= entry->end_lower_bound) {
+                    continue;
+                }
+                if (atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
+                    mru_span = *entry;
+                    return entry->range;
+                }
+                break;
             }
         }
     }
@@ -236,8 +248,10 @@ static range_t *find_span(uintptr_t start, size_t length) {
                 range_t *range = rg(best);
                 // Cached for spans that hold this one: a lower slot holding such a span would hold this one too, and the index found none
                 if (length > 0) {
-                    recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){ .range = range, .base = rb(range), .end = re(range),
+                    cached_span_t cached = { .range = range, .base = rb(range), .end = re(range),
                         .start_upper_bound = start + 1, .end_lower_bound = end - 1, .epoch = epoch };
+                    mru_span = cached;
+                    recent_spans[next_cache_slot & SPAN_CACHE_MASK] = cached;
                     next_cache_slot++;
                 }
                 return range;
@@ -272,7 +286,7 @@ static range_t *find_span(uintptr_t start, size_t length) {
 
         // Only cache a selection made against one unchanged, stable registry.
         if (length > 0 && !(epoch & 1) && atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
-            recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){
+            cached_span_t cached = {
                 .range = range,
                 .base = base,
                 .end = limit,
@@ -280,6 +294,8 @@ static range_t *find_span(uintptr_t start, size_t length) {
                 .end_lower_bound = end_lower_bound,
                 .epoch = epoch,
             };
+            mru_span = cached;
+            recent_spans[next_cache_slot & SPAN_CACHE_MASK] = cached;
             next_cache_slot++;
         }
         return range;
@@ -1068,26 +1084,44 @@ static inline int clean_seqlock_try(range_t *r, uintptr_t a, uintptr_t end, uint
     return 1;
 }
 // Vectorized / relaxed-batch scan of page generations r->gen[p..q] for any page > stamp.
-// On non-TSan ARM64, compares 4 x uint64_t (32 B) per iteration via sign-bit flip (0x8000000000000000ull)
-// into signed int64_t (order-preserving across all [0..UINT64_MAX]), ending with an acquire fence.
+// On non-TSan ARM64, scans 8 x uint64_t (64 B = one Apple Silicon L1D cache line) per iteration using
+// native unsigned vcgtq_u64 (CMHI.2D) + vorrq_u64 tree with early exit and explicit pointer increments,
+// followed by a 4-page NEON step and scalar tail, ending with an acquire fence.
 static inline int gen_span_dirty(const _Atomic uint64_t *gen, uintptr_t p, uintptr_t q, uint64_t stamp) {
     _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t) && _Alignof(_Atomic uint64_t) == _Alignof(uint64_t),
                    "gen[] must have plain uint64_t layout for ARM64 single-copy atomic NEON loads");
     uintptr_t i = p;
 #if defined(__aarch64__) && !DM_DIRTY_TSAN
-    if (q >= p + 3) {
-        const uint64x2_t sign = vdupq_n_u64(0x8000000000000000ull);
-        const int64x2_t vstamp = vreinterpretq_s64_u64(veorq_u64(vdupq_n_u64(stamp), sign));
-        for (; i + 3 <= q; i += 4) {
-            uint64x2_t a0 = vld1q_u64((const uint64_t *)&gen[i]);
-            uint64x2_t a1 = vld1q_u64((const uint64_t *)&gen[i + 2]);
-            uint64x2_t c0 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a0, sign)), vstamp);
-            uint64x2_t c1 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a1, sign)), vstamp);
-            if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(c0, c1))) != 0) {
+    size_t n = (size_t)(q - p) + 1;
+    if (n >= 4) {
+        const uint64_t *gp = (const uint64_t *)&gen[p];
+        const uint64x2_t vstamp = vdupq_n_u64(stamp);
+        for (; n >= 8; n -= 8, gp += 8) {
+            uint64x2_t a0 = vld1q_u64(gp);
+            uint64x2_t a1 = vld1q_u64(gp + 2);
+            uint64x2_t a2 = vld1q_u64(gp + 4);
+            uint64x2_t a3 = vld1q_u64(gp + 6);
+            uint64x2_t c01 = vorrq_u64(vcgtq_u64(a0, vstamp), vcgtq_u64(a1, vstamp));
+            uint64x2_t c23 = vorrq_u64(vcgtq_u64(a2, vstamp), vcgtq_u64(a3, vstamp));
+            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(c01, c23))) != 0, 0)) {
                 atomic_thread_fence(memory_order_acquire);
                 return 1;
             }
         }
+        if (n >= 4) {
+            const uint64x2_t sign = vdupq_n_u64(0x8000000000000000ull);
+            const int64x2_t vsstamp = vreinterpretq_s64_u64(veorq_u64(vstamp, sign));
+            uint64x2_t a0 = vld1q_u64(gp);
+            uint64x2_t a1 = vld1q_u64(gp + 2);
+            uint64x2_t c0 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a0, sign)), vsstamp);
+            uint64x2_t c1 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a1, sign)), vsstamp);
+            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(c0, c1))) != 0, 0)) {
+                atomic_thread_fence(memory_order_acquire);
+                return 1;
+            }
+            gp += 4;
+        }
+        i = (uintptr_t)(gp - (const uint64_t *)gen);
     }
 #else
     for (; i + 3 <= q; i += 4) {
@@ -1127,7 +1161,7 @@ int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint
         *span = cand;
         return 0;
     }
-    range_t *r = pin_span((range_t *)*span, a, len);
+    range_t *r = pin_span(cand, a, len);
     if (r) {
         *span = r;
         int w = range_dirty(r, a, end, stamp);
@@ -1166,7 +1200,7 @@ int nvn_dirty_since_seq(const void *span, const void *addr, size_t len, uint64_t
         if (w) *w = s;
         return 0;
     }
-    range_t *r = pin_span((range_t *)span, a, len);
+    range_t *r = pin_span(cand, a, len);
     if (!r) return 1;   // untracked: dirty, as nvn_dirty_since_cached
     s = atomic_load(&r->wseq);   // before the pages are read: a store they miss moves it after
     int wr = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // (born, as nvn_dirty_since_cached)
@@ -1191,7 +1225,7 @@ int nvn_dirty_since_last(const void **span, const void *addr, size_t len, uint64
         *span = cand;
         return 0;
     }
-    range_t *r = pin_span((range_t *)*span, a, len); *span = r;
+    range_t *r = pin_span(cand, a, len); *span = r;
     if (!r) return 1;   // untracked: dirty, as nvn_dirty_since_cached
     int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // (born, as there)
     if (!w && atomic_load(&r->last) > stamp) {
@@ -1213,8 +1247,14 @@ int nvn_dirty_needed(const void *span, const void *addr, size_t len, uint64_t st
     range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return 1;
     int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed) || !pnow;
-    uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
-    for (uintptr_t i = p; i <= q && !w; i++) { uint64_t g = atomic_load(&r->gen[i]); w = g > stamp && (g <= limit || atomic_load(&r->pgen[i]) > pnow); }
+    if (!w && atomic_load_explicit(&r->last, memory_order_acquire) > stamp) {
+        uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
+        for (uintptr_t i = p; i <= q && !w; i++) {
+            uint64_t g = atomic_load_explicit(&r->gen[i], memory_order_relaxed);
+            w = g > stamp && (g <= limit || atomic_load_explicit(&r->pgen[i], memory_order_relaxed) > pnow);
+        }
+        atomic_thread_fence(memory_order_acquire);
+    }
     unpin(r);
     return w;
 }

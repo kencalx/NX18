@@ -9860,6 +9860,23 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                     if (!enc_ok) break;
                     continue;
                 }
+                if (z == 1 && y + 1 < layers && pitch <= UINT32_MAX && nvn_deswz_gpu_layers_supported()) {
+                    unsigned y_end = y + 1;
+                    while (y_end < layers && !(kept && kept[l * layers + y_end]) && !(ri < nruns && runs[ri].img == l * layers + y_end)) y_end++;
+                    unsigned nrun = y_end - y;
+                    if (nrun > 1) {
+                        size_t layer_bytes = pitch * rows;
+                        size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);
+                        if (!nvn_deswz_gpu_encode_layers_b_m4(g_up_ce, g_up_ct, &g_up_deswz_bound, params, poff, (__bridge id<MTLBuffer>)mb, mo, &t->d, l + md, y, nrun, stg, stg_off + off, pitch, layer_bytes)) {
+                            for (unsigned s = 0; s < nrun; s++)
+                                up_blit_add(stg, stg_off + off + (size_t)s * layer_bytes, pitch, layer_bytes, MTLSizeMake(w, h, 1), mt, y + s, l);
+                            off += (size_t)nrun * layer_bytes;
+                            y = y_end - 1;
+                            continue;
+                        }
+                        enc_ok = 0; break;
+                    }
+                }
                 size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);   // Metal 4 has no setBytes: the parameter block of each deswizzle is cut from a shared block (no new GPU buffer each time)
                 if (nvn_deswz_gpu_encode_b_m4(g_up_ce, g_up_ct, &g_up_deswz_bound, params, poff, (__bridge id<MTLBuffer>)mb, mo, &t->d, l + md, y, stg, stg_off + off, pitch)) { enc_ok = 0; break; }
                 up_blit_add(stg, stg_off + off, pitch, pitch * rows, MTLSizeMake(w, h, z), mt, y, l);
@@ -10204,12 +10221,46 @@ static void sp_op(sp_ops *o, MTL4UpdateSparseTextureMappingOperation x) {
     if (o->n == o->cap) { o->cap = o->cap ? 2 * o->cap : 64; o->op = realloc_or_die(o->op, o->cap * sizeof *o->op, "the sparse mapping operations"); }
     o->op[o->n++] = x;
 }
+// Batched GPU sparse-tile deswizzle: each 8 MB raw staging block holds up to 128 x 64 KB raw guest tiles in [0 .. SP_RAW_DATA)
+// and their 16-byte GPU tile descriptors in the trailing 4 KB [SP_RAW_DATA .. SP_RAW_BUF), avoiding extra buffer/residency allocations.
+enum {
+    SP_RAW_TILES = 128u,
+    SP_RAW_DATA  = SP_RAW_TILES * SP_TILE,
+    SP_RAW_BUF   = SP_RAW_DATA + ((SP_RAW_TILES * sizeof(nvn_deswz_sparse_tile) + 4095u) & ~4095u)
+};
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> raw, dst;   // both retained in g_up_keep for the open upload batch
+    uint32_t desc_off, n;                         // first descriptor byte offset inside raw (at SP_RAW_DATA + ...), and tile count
+} sp_gpu_batch;
 // One look at a texture's tiles: the mapping operations by heap (unmaps, with no heap, last) and the staging of what is uploaded
-typedef struct { NvSparse *s; const tex_t *t; id<MTLTexture> tex; sp_ops *ops; uint32_t nheaps; uint8_t *tile, *tail; id<MTLBuffer> stg; size_t stg_off; uint64_t up, unmapped, stamp; int bw, bh, bpb, force; } sp_look;
+typedef struct {
+    NvSparse *s; const tex_t *t; id<MTLTexture> tex; sp_ops *ops; uint32_t nheaps;
+    uint8_t *tile, *tail; id<MTLBuffer> stg, raw_stg; size_t stg_off; uint32_t raw_idx;
+    sp_gpu_batch *batches; uint32_t nbatches, batch_cap;
+    uint64_t up, unmapped, stamp; int bw, bh, bpb, force, gpu_tiles;
+} sp_look;
 static void sp_stg(sp_look *c, size_t n) {
     if (c->stg && c->stg_off + n <= c->stg.length) return;
     c->stg = [g_dev newBufferWithLength:MAX((size_t)8 << 20, n) options:MTLResourceStorageModeShared]; if (!c->stg) MDIE("sparse upload staging");
     up_begin(); res_add(c->stg); [g_up_keep addObject:c->stg]; c->stg_off = 0;
+}
+static void sp_raw_stg(sp_look *c) {
+    if (c->raw_stg && c->raw_idx < SP_RAW_TILES) return;
+    c->raw_stg = [g_dev newBufferWithLength:SP_RAW_BUF options:MTLResourceStorageModeShared]; if (!c->raw_stg) MDIE("sparse raw upload staging");
+    up_begin(); res_add(c->raw_stg); [g_up_keep addObject:c->raw_stg]; c->raw_idx = 0;
+}
+static void sp_gpu_batch_push(sp_look *c, nvn_deswz_sparse_tile desc) {
+    uint32_t desc_off = SP_RAW_DATA + c->raw_idx * (uint32_t)sizeof(nvn_deswz_sparse_tile);
+    memcpy((uint8_t *)c->raw_stg.contents + desc_off, &desc, sizeof desc);
+    if (c->nbatches) {
+        sp_gpu_batch *cur = &c->batches[c->nbatches - 1];
+        if (cur->raw == c->raw_stg && cur->dst == c->stg) { cur->n++; return; }
+    }
+    if (c->nbatches == c->batch_cap) {
+        c->batch_cap = c->batch_cap ? c->batch_cap * 2 : 8;
+        c->batches = realloc_or_die(c->batches, c->batch_cap * sizeof *c->batches, "the sparse GPU deswizzle batches");
+    }
+    c->batches[c->nbatches++] = (sp_gpu_batch){c->raw_stg, c->stg, desc_off, 1};
 }
 // Tile i of layer y (the tail at s->tail_at): the game has mapped all its pages or not, and the Metal tile follows; its content is uploaded when it is newly mapped or its pages were written. Caller holds g_sp_mu
 static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
@@ -10260,9 +10311,34 @@ static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
             up_blit_add_at(c->stg, c->stg_off, pitch, pitch * rows, MTLSizeMake(w, h, 1), c->tex, y, tl, MTLOriginMake(0, 0, 0)); c->stg_off += (pitch * rows + 255) & ~(size_t)255;
         }
     } else {
+        size_t tpitch = (size_t)(s->tw / bw) * bpb;   // a tile's row of blocks: 64 KB / its block rows
+        nvn_deswz_sparse_tile gdesc;
+        int gok = c->gpu_tiles ? nvn_deswz_gpu_tile_desc(&t->d, l, tx, ty, 0, 0, tpitch, &gdesc) : -1;
+        if (gok == 1) {
+            sp_stg(c, SP_TILE);
+            sp_raw_stg(c);
+            uint32_t raw_off = c->raw_idx * SP_TILE;
+            if (c->stg_off <= UINT32_MAX - SP_TILE) {
+                uint8_t *raw_dst = (uint8_t *)c->raw_stg.contents + raw_off;
+                if (p) dm_copy_big(raw_dst, p, SP_TILE, DMC_SPARSE); else nvn_sparse_copy(t->pool, raw_dst, a, SP_TILE);   // 64 KB: through the SME unit (dm_copy.c), under g_sp_mu
+                gdesc.raw_off = raw_off;
+                gdesc.dst_off = (uint32_t)c->stg_off;
+                sp_gpu_batch_push(c, gdesc);
+                up_blit_add_at(c->stg, c->stg_off, tpitch, tpitch * gdesc.rows, MTLSizeMake(MIN(s->tw, lw - x0), MIN(s->th, lh - y0), 1), c->tex, y, l, MTLOriginMake(x0, y0, 0));
+                c->raw_idx++; c->stg_off += SP_TILE;
+                if (p) sp_tl_of(*sl - 1)->stamp = c->stamp;   // taken before the protection above
+                c->up++;
+                return;
+            }
+        } else if (gok == 0) {
+            if (p) sp_tl_of(*sl - 1)->stamp = c->stamp;
+            c->up++;
+            return;
+        }
+        if (!c->tile) { c->tile = malloc(SP_TILE); if (!c->tile) MDIE("sparse tile buffer"); }
         if (p) dm_copy_big(c->tile, p, SP_TILE, DMC_SPARSE); else nvn_sparse_copy(t->pool, c->tile, a, SP_TILE);   // 64 KB: through the SME unit (dm_copy.c)
         sp_stg(c, SP_TILE);
-        uint32_t wb, rows; size_t tpitch = (size_t)(s->tw / bw) * bpb;   // a tile's row of blocks: 64 KB / its block rows
+        uint32_t wb, rows;
         if (nvn_deswizzle_tile(&t->d, l, tx, ty, c->tile, (uint8_t *)c->stg.contents + c->stg_off, tpitch, &wb, &rows)) { RED_ONCE(148, "sparse tile of format %#x not decoded", t->d.format); return; }
         if (wb && rows) up_blit_add_at(c->stg, c->stg_off, tpitch, tpitch * rows, MTLSizeMake(MIN(s->tw, lw - x0), MIN(s->th, lh - y0), 1), c->tex, y, l, MTLOriginMake(x0, y0, 0));
         c->stg_off += SP_TILE;
@@ -10295,8 +10371,10 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
     else if (whole >= 2) { s->wseen = nvn_dirty_sparse_writes(); s->wframe = atomic_load(&g_cur_frame); }
     else { if (!(ranges = malloc(RANGES * sizeof *ranges))) MDIE("sparse mapping ranges"); nr = nvn_sparse_log_read(t->pool, &s->seq, ranges, RANGES); if (!nr) { free(ranges); return; } }
     // room for the heaps one look may make: 16 GB of them (64 of 256 MB, 256 of 64 MB)
-    sp_look c = {.s = s, .t = t, .tex = stex, .nheaps = (uint32_t)g_sp_heaps.count + MAX(64u, 262144u / sp_ht()), .force = whole == 3, .stamp = stamp}; c.bpb = nvn_fmt_bpb(t->d.format, &c.bw, &c.bh);
-    if (!(c.ops = calloc(c.nheaps + 1, sizeof *c.ops)) || !(c.tile = malloc(SP_TILE))) MDIE("sparse mapping operations");
+    int gpu_tiles = (!atomic_load(&g_sub_thread_set) || on_sub_thread()) && g_nvn_deswz_gpu && nvn_deswz_gpu_sparse_supported()
+                    && !rb_packed_shift(t->d.format) && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == 4);
+    sp_look c = {.s = s, .t = t, .tex = stex, .nheaps = (uint32_t)g_sp_heaps.count + MAX(64u, 262144u / sp_ht()), .force = whole == 3, .stamp = stamp, .gpu_tiles = gpu_tiles}; c.bpb = nvn_fmt_bpb(t->d.format, &c.bw, &c.bh);
+    if (!(c.ops = calloc(c.nheaps + 1, sizeof *c.ops))) MDIE("sparse mapping operations");
     pthread_mutex_lock(&g_sp_mu);
     if (nr < 0) for (uint32_t y = 0; y < s->layers; y++) for (uint32_t i = 0; i < s->per_layer; i++) { if (whole < 2 || s->slot[(size_t)y * s->per_layer + i]) sp_tile(&c, y, i); }
     else {
@@ -10306,6 +10384,17 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
         sp_range(&c, lo, hi);
     }
     pthread_mutex_unlock(&g_sp_mu);
+    if (c.nbatches) {
+        up_begin();
+        for (uint32_t bi = 0; bi < c.nbatches; bi++) {
+            sp_gpu_batch *b = &c.batches[bi];
+            size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);
+            const nvn_deswz_sparse_tile *tdesc = (const nvn_deswz_sparse_tile *)((const uint8_t *)b->raw.contents + b->desc_off);
+            if (nvn_deswz_gpu_tiles_b_m4(g_up_ce, g_up_ct, &g_up_deswz_bound, params, poff, b->raw, 0, b->dst, 0, b->raw, b->desc_off, tdesc, b->n))
+                RED_ONCE(148, "GPU sparse tile batch of format %#x failed (%u tiles)", t->d.format, b->n);
+        }
+    }
+    free(c.batches);
     free(c.tile); free(c.tail); free(ranges);
     s->gen = gen; s->stamp = stamp;
     for (uint32_t k = 0; k <= c.nheaps; k++) {   // the unmaps first: a tile moving to another shared slot is unmapped, then mapped again
@@ -32728,7 +32817,11 @@ static const char *cctx_fmt(const cctx_t *c, char *b, size_t n) {
 static const char *cctx_snap(void) { static char b[320]; cctx_t c = cctx_take(); return cctx_fmt(&c, b, sizeof b); }
 // When the game itself asks for 30 fps (pacing by the game's present interval, interval 2, hle_nvn.c) the display link runs at 30 Hz too: games whose logic counts frames, such as Engage, are not pulled up to 60 fps by the display link on iOS
 __attribute__((weak)) int nvn_game_fps(void) { return 60; }   // hle_nvn.c provides the strong definition
+#if defined(nvn_game_fps) && !defined(nvn_game_present_itv)
+int nvn_game_present_itv(void);   // single-TU tests #include hle_nvn.c below #undef nvn_game_fps
+#else
 __attribute__((weak)) int nvn_game_present_itv(void) { return 1; }   // hle_nvn.c provides the strong definition (last presented window interval)
+#endif
 int mtl_fps_target(void) { static int env = -2; if (env == -2) { const char *e = getenv("DM_FPS"); env = e ? atoi(e) : -1; if (env != 30 && env != 60) env = -1; else MLOG("DM_FPS=%d: frame rate pinned by the test switch", env); }
     int g = nvn_game_fps(); return env > 0 ? env : g == 30 || g == 40 || g == 120 ? g : 60; }   // 40: a frame step in ticks of 1/120 s (hle_nvn.c fps_step_cap)
 // Hand a submission to the GPU in segments (DM_NVN_CUT=draw count, 0 = off; default 64): when the game holds back the next frame's submit until this frame's GPU work is done (The Legend of Zelda: Breath of the Wild: the main thread's nvnSyncWait on the fence of the frame just submitted),
