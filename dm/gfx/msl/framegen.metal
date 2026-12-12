@@ -3,13 +3,13 @@
 // Kernels:
 //   fg_resample_motion  -- resamples full-resolution DLSS or aspect-matched engine velocity buffers into input-size RG16F motion
 //   fg_me_pyramid       -- fused single-pass 16x16 threadgroup 3-level luma pyramid (L0, L1, L2, half writes) with threadgroup memory reduction
-//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 TG tile cache + ping-ponged temporal predictor + exact L1 branch-and-bound + clamped 5x5 dedup + simd_sum stats incl. nz_cnt)
+//   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 TG tile cache + ping-ponged temporal predictor with early exit + exact L1 branch-and-bound + clamped 5x5 dedup + simd_sum stats incl. nz_cnt)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
-//   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 dedup, cardinal SAD reuse, parabolic sub-texel fit, and fused 6-ch Core AI tensor pack
+//   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 early exit & dedup, cardinal SAD reuse, parabolic sub-texel fit, and fused 6-ch Core AI tensor pack
 //   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with m1 pre-screen zero-motion exit, candidate dedup, lazy depth read, stationary-frame bypass, static-HUD guard, and integer d0 SAD reuse
 //   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting (border-dedup m1 taps + cur_l0 contrast gate + early 1-read dc_shift reject before prev_l0 3x3)
 //   fg_ml_pack_l1       -- standalone 6-channel 128B-strided FP16 MTLTensor packer (kept for library entrypoint compatibility; runtime fuses packing into fg_me_refine_l1)
-//   fg_ml_apply_l1      -- fixed 16x16 Core AI residual blend with 18x18 TG cur_l1 tile cache, negligible-residual fast skip, static-HUD guard, and 3x3 SAD non-degradation guard
+//   fg_ml_apply_l1      -- fixed 16x16 Core AI residual blend with 18x18 TG cur_l1 tile cache, hoisted negligible-residual/NaN fast skip ahead of prev_l1/contrast reads, static-HUD guard, and 3x3 SAD non-degradation guard
 //   fg_mpp_flow_l1      -- fused 8x8-tile (128-thread, 4-simdgroup) inline MPPTensorOpsConvolution2d optical-flow CNN (pack + c1 + c2 + c3 + apply in threadgroup SRAM, zero DRAM tensor round-trips)
 //   fg_mpp_matmul16x16  -- Metal 4.1 MetalPerformancePrimitives matmul2d (16x16x16) kernel targeting Apple GPU Neural Accelerators / SIMD groups
 #include <metal_stdlib>
@@ -218,14 +218,16 @@ kernel void fg_me_coarse(
           float cost0 = raw0 + pen0;
           if (cost0 < best_cost) { best_cost = cost0; best_raw = raw0; best_d = td0; }
         }
-        int2 q_prev = clamp(c + td0, int2(0), int2(iw - 1, ih - 1));
-        int2 td1 = clamp(int2(round(float2(prev_m2.read(uint2(q_prev)).xy))), int2(-12), int2(12));
-        if ((td1.x != 0 || td1.y != 0) && (td1.x != td0.x || td1.y != td0.y)) {
-          float pen1 = 0.003f * float(abs(td1.x) + abs(td1.y));
-          if (pen1 < best_cost) {
-            float raw1 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td1, iw, ih);
-            float cost1 = raw1 + pen1;
-            if (cost1 < best_cost) { best_cost = cost1; best_raw = raw1; best_d = td1; }
+        if (best_cost > 0.003f) {
+          int2 q_prev = clamp(c + td0, int2(0), int2(iw - 1, ih - 1));
+          int2 td1 = clamp(int2(round(float2(prev_m2.read(uint2(q_prev)).xy))), int2(-12), int2(12));
+          if ((td1.x != 0 || td1.y != 0) && (td1.x != td0.x || td1.y != td0.y)) {
+            float pen1 = 0.003f * float(abs(td1.x) + abs(td1.y));
+            if (pen1 < best_cost) {
+              float raw1 = fg_sad3x3_cached(r0, r1, r2, prev_l2, c + td1, iw, ih);
+              float cost1 = raw1 + pen1;
+              if (cost1 < best_cost) { best_cost = cost1; best_raw = raw1; best_d = td1; }
+            }
           }
         }
       } else {
@@ -360,24 +362,27 @@ kernel void fg_me_refine_l1(
   float raw_zero = fg_sad3x3_cached(r0, r1, r2, prev_l1, c, iw1, ih1);
   float best_raw = raw_zero;
   float best_cost = best_raw;
-  const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-  int2 seen_d[5];
-  int n_seen = 0;
-  for (int k = 0; k < 5; k++) {
-    int2 q = clamp(p2 + nbs[k], int2(0), int2(w2 - 1, h2 - 1));
-    int2 d = int2(round(float2(m2.read(uint2(q)).xy) * s21));
-    if (d.x == 0 && d.y == 0) continue;
-    bool dup = false;
-    for (int m = 0; m < n_seen; m++) {
-      if (seen_d[m].x == d.x && seen_d[m].y == d.y) { dup = true; break; }
+  if (best_cost > 0.0015f) {
+    const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    int2 seen_d[5];
+    int n_seen = 0;
+    for (int k = 0; k < 5; k++) {
+      if (k > 0 && best_cost <= 0.0015f) break;
+      int2 q = clamp(p2 + nbs[k], int2(0), int2(w2 - 1, h2 - 1));
+      int2 d = int2(round(float2(m2.read(uint2(q)).xy) * s21));
+      if (d.x == 0 && d.y == 0) continue;
+      bool dup = false;
+      for (int m = 0; m < n_seen; m++) {
+        if (seen_d[m].x == d.x && seen_d[m].y == d.y) { dup = true; break; }
+      }
+      if (dup) continue;
+      seen_d[n_seen++] = d;
+      float pen = 0.0015f * float(abs(d.x) + abs(d.y));
+      if (pen >= best_cost) continue;
+      float raw = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + d, iw1, ih1);
+      float cost = raw + pen;
+      if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }
     }
-    if (dup) continue;
-    seen_d[n_seen++] = d;
-    float pen = 0.0015f * float(abs(d.x) + abs(d.y));
-    if (pen >= best_cost) continue;
-    float raw = fg_sad3x3_cached(r0, r1, r2, prev_l1, c + d, iw1, ih1);
-    float cost = raw + pen;
-    if (cost < best_cost) { best_cost = cost; best_raw = raw; best_d = d; }
   }
   int2 base_d = best_d;
   float card_raw[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
@@ -728,7 +733,23 @@ kernel void fg_ml_apply_l1(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (gid.x >= p.w1 || gid.y >= p.h1) return;
-  float2 v_bm = float2(m1_in.read(gid).xy);
+  half2 hv_bm = m1_in.read(gid).xy;
+  uint plane = p.ml_out_stride * p.h1;
+  uint off = gid.y * p.ml_out_stride + gid.x;
+  float dvx = float(ml_out[0u * plane + off]);
+  float dvy = float(ml_out[1u * plane + off]);
+  float raw_conf = float(ml_out[2u * plane + off]);
+  if (!isfinite(dvx) || !isfinite(dvy) || !isfinite(raw_conf) || (fabs(dvx) + fabs(dvy) < 0.03f)) {
+    m1_out.write(half4(hv_bm.x, hv_bm.y, 0.0h, 0.0h), gid);
+    return;
+  }
+  float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
+  float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
+  if (fabs(dv.x) + fabs(dv.y) < 0.03f) {
+    m1_out.write(half4(hv_bm.x, hv_bm.y, 0.0h, 0.0h), gid);
+    return;
+  }
+  float2 v_bm = float2(hv_bm);
   half3 r0 = half3(tg_cur[tid.y][tid.x],      tg_cur[tid.y][tid.x + 1u],      tg_cur[tid.y][tid.x + 2u]);
   half3 r1 = half3(tg_cur[tid.y + 1u][tid.x], tg_cur[tid.y + 1u][tid.x + 1u], tg_cur[tid.y + 1u][tid.x + 2u]);
   half3 r2 = half3(tg_cur[tid.y + 2u][tid.x], tg_cur[tid.y + 2u][tid.x + 1u], tg_cur[tid.y + 2u][tid.x + 2u]);
@@ -738,22 +759,7 @@ kernel void fg_ml_apply_l1(
   half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
   float contrast = float(rmax - rmin);
   if (dc0 <= 0.006f && contrast >= 0.18f) {
-    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gid);
-    return;
-  }
-  uint plane = p.ml_out_stride * p.h1;
-  uint off = gid.y * p.ml_out_stride + gid.x;
-  float dvx = float(ml_out[0u * plane + off]);
-  float dvy = float(ml_out[1u * plane + off]);
-  float raw_conf = float(ml_out[2u * plane + off]);
-  if (!isfinite(dvx) || !isfinite(dvy) || !isfinite(raw_conf)) {
-    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gid);
-    return;
-  }
-  float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
-  float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
-  if (fabs(dv.x) + fabs(dv.y) < 0.03f) {
-    m1_out.write(half4(half(v_bm.x), half(v_bm.y), 0.0h, 0.0h), gid);
+    m1_out.write(half4(hv_bm.x, hv_bm.y, 0.0h, 0.0h), gid);
     return;
   }
   float2 v_ml = v_bm + dv;

@@ -28,13 +28,20 @@ int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
 #define BS_GUARD 16384u
 static pthread_key_t g_bs_key;
 static pthread_once_t g_bs_once = PTHREAD_ONCE_INIT;
-static void bs_free(void *top) { if (top) munmap((uint8_t *)top - BS_SIZE - BS_GUARD, BS_SIZE + BS_GUARD); }
+static _Thread_local uintptr_t t_bs_top;
+static void bs_free(void *top) {
+    t_bs_top = 0;
+    if (top) munmap((uint8_t *)top - BS_SIZE - BS_GUARD, BS_SIZE + BS_GUARD);
+}
 static void bs_init(void) { if (pthread_key_create(&g_bs_key, bs_free)) die("big stack pthread_key_create"); }
 
 // sp inside the guest address block -> the top of this thread's host stack (16-byte aligned); otherwise 0 (no switch)
 uintptr_t dm_bigstack_top(uintptr_t sp);
 uintptr_t dm_bigstack_top(uintptr_t sp) {
+    uintptr_t cached = t_bs_top;
+    if (cached && sp - (cached - BS_SIZE) <= BS_SIZE) return 0;
     if (!dm_guest_as_contains(sp)) return 0;
+    if (cached) return cached;
     pthread_once(&g_bs_once, bs_init);
     uint8_t *top = pthread_getspecific(g_bs_key);
     if (!top) {
@@ -44,6 +51,7 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
         top = m + BS_GUARD + BS_SIZE;
         pthread_setspecific(g_bs_key, top);
     }
+    t_bs_top = (uintptr_t)top;
     return (uintptr_t)top;
 }
 
@@ -101,7 +109,9 @@ __asm__(
 // take-over of a thread switches (a nested one already runs off the guest block and is jumped to directly), so that slot belongs to the call in progress
 void *dm_bigstack_caller(void *ra) {
     extern const char dm_bigstack_ret[];
-    void **top = ra == (void *)dm_bigstack_ret ? pthread_getspecific(g_bs_key) : NULL;   // set: a switch happened on this thread
+    if (ra != (void *)dm_bigstack_ret) return ra;
+    void **top = (void **)t_bs_top;
+    if (!top) top = pthread_getspecific(g_bs_key);
     return top ? top[-1] : ra;
 }
 

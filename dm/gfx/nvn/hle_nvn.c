@@ -2901,6 +2901,47 @@ static const char *const g_nops[] = {
     "nvnCommandBufferPopDebugGroupId",
     "nvnCommandBufferInsertDebugMarkerStatic",
 };
+// Audited pure-C leaf NVN functions that bypass nvn_big_entry and run directly on the caller's guest stack:
+// tiny stack frame (< 128 B), zero Metal/ObjC/CoreGraphics calls, zero pool_null / dm_bigstack_caller,
+// zero locks/waits/malloc/snprintf/sscanf (LOG already switches to the 512 KiB host stack via log_emit_bs).
+// Excluded from direct bypass: nvnWindowGetPresentInterval (window_interval -> present_cfg / present_itv calls
+// mtl_display_hz -> CGDisplayCopyDisplayMode and fps_step_cap -> mtl_has_window / thermal_capped).
+static const char *const g_nvn_direct_prefixes[] = {
+    "nvnBlendState", "nvnColorState", "nvnChannelMaskState", "nvnMultisampleState",
+    "nvnPolygonState", "nvnDepthStencilState", "nvnVertexAttribState", "nvnVertexStreamState",
+    "nvnTextureView",
+    "nvnDeviceBuilder", "nvnMemoryPoolBuilder", "nvnBufferBuilder", "nvnTextureBuilder",
+    "nvnSamplerBuilder", "nvnWindowBuilder", "nvnQueueBuilder", "nvnEventBuilder",
+    "nvnProgramBuilder", "nvnDlssNetworkBuilder", "nvnDlssParameters",
+    "nvnTexturePoolGet", "nvnSamplerPoolGet", "nvnSamplerGet",
+};
+static const char *const g_nvn_direct_exact[] = {
+    "nvnDeviceGetTextureHandle", "nvnDeviceGetTexelFetchHandle", "nvnDeviceGetImageHandle",
+    "nvnDeviceGetSeparateTextureHandle", "nvnDeviceGetSeparateSamplerHandle",
+    "nvnDeviceGetTimestampInNanoseconds", "nvnDeviceGetCurrentTimestampInNanoseconds",
+    "nvnDeviceGetWindowOriginMode", "nvnDeviceGetDepthMode",
+    "nvnDeviceRegisterFastClearColor", "nvnDeviceRegisterFastClearDepth",
+    "nvnDeviceSetIntermediateShaderCache",
+    "nvnEventGetValue", "nvnEventGetMemoryPool", "nvnEventGetMemoryOffset",
+    "nvnBufferGetSize", "nvnBufferGetMemoryPool", "nvnBufferGetMemoryOffset",
+    "nvnTextureGetFlags", "nvnTextureGetTarget", "nvnTextureGetWidth", "nvnTextureGetHeight",
+    "nvnTextureGetDepth", "nvnTextureGetLevels", "nvnTextureGetFormat", "nvnTextureGetSamples",
+    "nvnTextureGetStride", "nvnTextureGetMemoryPool", "nvnTextureGetMemoryOffset",
+    "nvnTextureGetStorageSize", "nvnTextureGetZCullStorageSize", "nvnTextureGetRawStorageClass",
+    "nvnTextureGetSparseTileLayout", "nvnTextureGetDepthStencilMode", "nvnTextureCompare",
+    "nvnSamplerCompare",
+    "nvnWindowGetNativeWindow", "nvnWindowGetNumActiveTextures",
+    "nvnWindowGetCrop",
+};
+static int nvn_is_direct_leaf(const char *name) {
+    for (unsigned k = 0; k < sizeof g_nvn_direct_prefixes / sizeof *g_nvn_direct_prefixes; k++) {
+        size_t len = strlen(g_nvn_direct_prefixes[k]);
+        if (!strncmp(name, g_nvn_direct_prefixes[k], len)) return 1;
+    }
+    for (unsigned k = 0; k < sizeof g_nvn_direct_exact / sizeof *g_nvn_direct_exact; k++)
+        if (!strcmp(name, g_nvn_direct_exact[k])) return 1;
+    return 0;
+}
 __attribute__((constructor)) static void nvn_nops_register(void) {
     // Empty implementations overwrite the unimplemented stubs after the slot table is initialized; a misspelled name (not in main's name table) reports a failure and aborts at startup
     nvn_init_slots();
@@ -2912,16 +2953,18 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
         nvn_slot[i].fn = (void *)nvn_nop;
     }
     unsigned nnop = sizeof g_nops / sizeof *g_nops;
-    // Implemented functions other than command recording (nvnCommandBuffer*, tens of thousands per frame, where the host only appends records) run on the big host stack: submit / present / object creation do Metal work, and a game thread's stack may be too small (see nvn_entry.S nvn_big_entry)
-    unsigned nbig = 0;
+    // Implemented functions other than command recording (nvnCommandBuffer*, tens of thousands per frame, where the host only appends records) and audited pure-C leaf functions
+    // (nvn_is_direct_leaf) run on the big host stack: submit / present / object creation do Metal work, and a game thread's stack may be too small (see nvn_entry.S nvn_big_entry)
+    unsigned nbig = 0, ndirect = 0;
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && nvn_slot[i].fn != (void *)nvn_nop && strncmp(nvn_names[i], "nvnCommandBuffer", 16)) {
+            if (nvn_is_direct_leaf(nvn_names[i])) { ndirect++; continue; }
             nvn_big_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_big_entry; nbig++;
         }
     // DM_NVN_PROF=1: implemented functions (except unimplemented stubs and present: present includes the display-link wait and is counted separately) get a timing wrapper, used to break down the time spent in the "translation layer recording phase"
     // (installed at the game's first NVN lookup, nvn_prof_install: this constructor runs at load, before the app applies env.txt, so a switch set there was never seen)
-    LOG("[nvn] null device: %u names, %u implemented (%u semantic + %u empty, %u of them on the large host stack), the other %u go to the red-reporting stub",
-        NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, nbig, NVN_NFUNC - g_nsem - nnop);
+    LOG("[nvn] null device: %u names, %u implemented (%u semantic + %u empty, %u of them on the large host stack, %u direct leaf), the other %u go to the red-reporting stub",
+        NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, nbig, ndirect, NVN_NFUNC - g_nsem - nnop);
 }
 
 // ---------- Window / present ----------

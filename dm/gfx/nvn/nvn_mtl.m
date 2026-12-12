@@ -14885,13 +14885,14 @@ void mtl_prog_snapshot(prog_t *copy,const prog_t *source) {
 static uint64_t g_alt_gen = 1;
 // At registration the whole texture object is snapshotted (NVN semantics: the descriptor has been written into the pool); view: the MTLTexture for that ID (a view or the base texture, held via CFBridgingRetain) and the serial-table / guest-write generations at the time it was obtained
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view, *view_fam; uint64_t view_id, view_rid, view_fam_wh, view_ser, view_dirty, view_stamp, view_edge_sub; const void *view_span; int view_pkg; const void *view_wp; uint64_t view_w;   // view_pkg: 0 non-pkg, 1 WP-tracked pkg, 2 edge-polled pkg (checked once per submission via view_edge_sub)
-                 uint16_t view_pf; uint8_t view_tt;   // view's pixel format and texture type, kept with view_rid so a binding asks the view nothing (tex_fast_rid_tp)
+                 uint16_t view_pf; uint8_t view_tt, view_img_fl;   // view_pf / view_tt: view's pixel format and texture type (tex_fast_rid_tp); view_img_fl: bit 0 = ShaderWrite on view, bit 1 = swz_only (parent ShaderWrite)
                  // view_wp / view_w: a packaged view's tracked range found clean at its write sequence view_w (nvn_dirty_since_seq; DM_NVN_TEX_SEQ): while it reads so, a guest write elsewhere leaves the view current
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *alt2, *alt2_of; uint64_t alt2_rid; uint8_t alt2_type;   // the alt view before it (DM_NVN_TEX_ALT2): an ID read as two types, or from two views, keeps both
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
-                 void *im2, *im2_of; uint64_t im2_rid; uint16_t im_pf, im2_pf; uint8_t im_tt, im2_tt;   // 2-way MRU image class/type view cache (img_fit) with cached (pf, tt)
+                 void *im2, *im2_of; uint64_t im2_rid; uint16_t im_pf, im2_pf; uint8_t im_tt, im2_tt, im_dpf, im2_dpf;   // 2-way MRU image class/type view cache (img_fit) with cached (pf, tt, dpf)
                  void *ffit, *ffit_of; uint64_t ffit_rid; uint16_t ffit_pf; uint8_t ffit_tt;            // dedicated float view of a 32-bit integer texture (tex_float_fit), decoupled from img_fit
+                 void *tb2, *tb2_of; uint64_t tb2_of_rid, tb2_rid, tb2_gen; uint16_t tb2_pf; uint8_t tb2_dpf;   // direct per-ID 2D-row texture-buffer cache (tbuf_as_2d; retained, validated by tb2_of_rid & g_tb2_gen)
                  int prev, next, po_prev, po_next, retired, gone; uint64_t transient_sub; uint8_t tt1, static_tt1, tlisted, sampled_pkg, sampled_edge, idle_evicted;   // prev / next: descriptor index + 1, by texture serial; po_prev / po_next: descriptor index + 1, by (pool, offset) in g_treg_po; gone: its memory pool was finalized (treg_drop_pool_views); transient_sub: the last submission a retired registration's view lives in (treg_keep_until), tt1: texture type + 1 once resolved into a pool table, static_tt1: statically known target type + 1 from registration, tlisted: on g_treg_transient, sampled_pkg: on g_sampled_pkg_ids, sampled_edge: on g_sampled_edge_ids, idle_evicted: released by DM_NVN_IDLE_TEX_POOL (pool_entry returns stand-in/dummy until pool_seen marks it again)
                  void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no; uint32_t used, reg_tu; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none; reg_frame: the frame of the registration; reg_tu: g_tu_now at registration
 static treg_t *g_treg; static int g_ntreg;
@@ -14922,7 +14923,7 @@ static CFMutableSetRef treg_held_set(void) {
     CFMutableSetRef s = CFSetCreateMutable(NULL, 0, NULL);
     for (int i = 0; i < g_ntreg; i++) { const treg_t *r = &g_treg[i]; if (!r->ok || r->gone) continue;
         if (r->view) treg_held_add(s, r->view); if (r->alt) treg_held_add(s, r->alt); if (r->alt2) treg_held_add(s, r->alt2);
-        if (r->im) treg_held_add(s, r->im); if (r->im2) treg_held_add(s, r->im2); if (r->ffit) treg_held_add(s, r->ffit); }
+        if (r->im) treg_held_add(s, r->im); if (r->im2) treg_held_add(s, r->im2); if (r->ffit) treg_held_add(s, r->ffit); if (r->tb2) treg_held_add(s, r->tb2); }
     return s;
 }
 static nvn_hmap g_treg_serial = {.klen = 8};   // serial → first registered descriptor index + 1, under g_rmu
@@ -15144,14 +15145,15 @@ static int border_need(NvShader *sh, int nvn_stage);
 // Memory pool Finalize: for texture IDs whose registered texture lives on this pool, drop the cached MTLTexture (view or base texture). The cache used to be released only when the ID was registered again,
 // so a linear texture built directly on a pool kept the whole pool buffer alive (6 to 17 finalized 16 MB pool buffers stayed alive in Engage's title demo). If the ID is still used, the next lookup rebuilds it on the slow path
 static void treg_drop_im(treg_t *r) {   // the image class views (img_fit) and float-sampled view (tex_float_fit)
-    if (r->im) { defer_obj_unref((__bridge id)r->im); CFRelease(r->im); r->im = r->im_of = NULL; r->im_rid = 0; r->im_pf = 0; r->im_tt = 0; g_alt_gen++; }
-    if (r->im2) { defer_obj_unref((__bridge id)r->im2); CFRelease(r->im2); r->im2 = r->im2_of = NULL; r->im2_rid = 0; r->im2_pf = 0; r->im2_tt = 0; g_alt_gen++; }
+    if (r->im) { defer_obj_unref((__bridge id)r->im); CFRelease(r->im); r->im = r->im_of = NULL; r->im_rid = 0; r->im_pf = 0; r->im_tt = 0; r->im_dpf = 0; g_alt_gen++; }
+    if (r->im2) { defer_obj_unref((__bridge id)r->im2); CFRelease(r->im2); r->im2 = r->im2_of = NULL; r->im2_rid = 0; r->im2_pf = 0; r->im2_tt = 0; r->im2_dpf = 0; g_alt_gen++; }
     if (r->ffit) { defer_obj_unref((__bridge id)r->ffit); CFRelease(r->ffit); r->ffit = r->ffit_of = NULL; r->ffit_rid = 0; r->ffit_pf = 0; r->ffit_tt = 0; g_alt_gen++; }
 }
 static void treg_drop_views(treg_t *r) {
-    if (r->view) { defer_obj_unref((__bridge id)r->view); CFRelease(r->view); r->view = NULL; r->view_fam = NULL; r->view_id = r->view_rid = r->view_fam_wh = 0; }
+    if (r->view) { defer_obj_unref((__bridge id)r->view); CFRelease(r->view); r->view = NULL; r->view_fam = NULL; r->view_id = r->view_rid = r->view_fam_wh = 0; r->view_pf = 0; r->view_tt = 0; r->view_img_fl = 0; }
     if (r->alt) { defer_obj_unref((__bridge id)r->alt); CFRelease(r->alt); r->alt = r->alt_of = NULL; r->alt_rid = 0; g_alt_gen++; }
     if (r->alt2) { defer_obj_unref((__bridge id)r->alt2); CFRelease(r->alt2); r->alt2 = r->alt2_of = NULL; r->alt2_rid = 0; g_alt_gen++; }
+    if (r->tb2) { defer_obj_unref((__bridge id)r->tb2); CFRelease(r->tb2); r->tb2 = r->tb2_of = NULL; r->tb2_of_rid = r->tb2_rid = r->tb2_gen = 0; r->tb2_pf = 0; r->tb2_dpf = 0; g_alt_gen++; }
     treg_drop_im(r);
 }
 // The stand-in goes with the registration, or when the ID's texture is made (tex_by_id): tables that still name it are read by submissions up to the open one at most (defer_obj_unref)
@@ -15213,7 +15215,7 @@ typedef struct { uint32_t pf, l0, nl, s0, ns; uint8_t tt, sw[4], pad[3]; } vc_ke
 // ways that took turns, a texture's views kept evicting each other. DM_NVN_VC_WAYS=0: 8 ways in turn, as before; =<n> (8-64): at most n
 enum { VC_WAYS = 8, VC_WAYS_MAX = 64, VC_MAX = 16384 };   // 8 inline ways; 4 took turns
 typedef struct { const void *pool; unsigned n, cap, next; vc_key *k; void **view;   // view: retained; n: ways in use (an emptied one stays counted), cap: ways allocated (k0 / v0, or grown)
-                 void *rows, *rows_of; uint64_t rows_rid, rows_n;   // rows: a texture buffer as 2D rows (tbuf_as_2d; retained, resident), rows_of / rows_n: the buffer texture it was made from and its element count
+                 void *rows, *rows_of; const void *rows_buf; uint64_t rows_off, rows_rid, rows_n; uint16_t rows_pf;   // rows: a texture buffer as 2D rows (tbuf_as_2d; retained, resident), plain-C backing tags (buf, off, pf, n) avoid ObjC messages on hit
                  vc_key k0[VC_WAYS]; void *v0[VC_WAYS]; } vc_set;
 static int g_vc_ways = -1;   // DM_NVN_VC_WAYS: 0 (as before) or the most ways a set may grow to (a unit test may set it)
 static int vc_ways(void) {
@@ -15225,7 +15227,8 @@ static int vc_ways(void) {
 }
 static nvn_hmap g_vc = {.klen = 8};   // texture serial → vc_set
 static uint64_t g_vc_hit, g_vc_new, g_vc_grown, g_vc_evicted;   // grown: sets that took more ways; evicted: live views a full set let go
-static void vc_rows_drop(vc_set *s) { if (s->rows) { defer_obj_release((__bridge id)s->rows); CFRelease(s->rows); s->rows = s->rows_of = NULL; s->rows_rid = s->rows_n = 0; } }
+static uint64_t g_tb2_gen = 1;   // bumped whenever a 2D-row texture-buffer view is dropped from g_vc or g_tb2_gone so treg_t.tb2 never returns a non-resident view
+static void vc_rows_drop(vc_set *s) { if (s->rows) { defer_obj_release((__bridge id)s->rows); CFRelease(s->rows); s->rows = s->rows_of = NULL; s->rows_buf = NULL; s->rows_off = s->rows_rid = s->rows_n = 0; s->rows_pf = 0; g_tb2_gen++; } }
 static void vc_set_free(void *p) {
     vc_set *s = p;
     for (unsigned i = 0; i < s->n; i++) if (s->view[i]) { defer_obj_unref((__bridge id)s->view[i]); CFRelease(s->view[i]); }
@@ -15806,48 +15809,70 @@ static MTLPixelFormat tbuf_view_format(MTLPixelFormat pf, int dpf) {
 // what they view. A view retains its buffer: emptied with the pools, so that a finalized pool's memory goes. Yoshi and the Mysterious Book made a new view for nearly every bind before this, 30,000 a second
 enum { TB2_WAYS = 1024 };
 static struct { void *buf; uint64_t off, n, vf, rid; void *v; } g_tb2_gone[TB2_WAYS];
-static void tb2_gone_clear(void) { for (int i = 0; i < TB2_WAYS; i++) if (g_tb2_gone[i].v) { defer_obj_release((__bridge id)g_tb2_gone[i].v); CFRelease(g_tb2_gone[i].v); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); } }
-static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, int dpf, uint64_t *rid) {
-    if (tid <= 0 || tid >= g_ntreg || !g_treg[tid].ok) return nil;
-    const tex_t *tt = &g_treg[tid].t; uint64_t ser = tt->serial; MTLPixelFormat vf = tbuf_view_format(t.pixelFormat, dpf);
+static void tb2_gone_clear(void) {
+    int any = 0;
+    for (int i = 0; i < TB2_WAYS; i++) if (g_tb2_gone[i].v) { defer_obj_release((__bridge id)g_tb2_gone[i].v); CFRelease(g_tb2_gone[i].v); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); any = 1; }
+    if (any) g_tb2_gen++;
+}
+static inline void tb2_cache_put(treg_t *r, __unsafe_unretained id<MTLTexture> t, uint64_t trid, __unsafe_unretained id<MTLTexture> v, uint64_t vrid, int dpf, MTLPixelFormat vf) {
+    if (r->tb2 != (__bridge void *)v) {
+        if (r->tb2) { defer_obj_unref((__bridge id)r->tb2); CFRelease(r->tb2); g_alt_gen++; }
+        r->tb2 = (void *)CFBridgingRetain(v);
+    }
+    r->tb2_of = (__bridge void *)t; r->tb2_of_rid = trid; r->tb2_rid = vrid; r->tb2_pf = (uint16_t)vf; r->tb2_dpf = (uint8_t)dpf; r->tb2_gen = g_tb2_gen;
+}
+static void *tbuf_as_2d(int tid, __unsafe_unretained id<MTLTexture> t, uint64_t trid, int dpf, uint64_t *rid, unsigned *out_pf) {
+    if (!t || tid <= 0 || tid >= g_ntreg || !g_treg[tid].ok) return NULL;
+    treg_t *r = &g_treg[tid];
+    if (r->tb2 && r->tb2_of == (__bridge void *)t && r->tb2_of_rid == trid && r->tb2_dpf == (uint8_t)dpf && r->tb2_gen == g_tb2_gen) {
+        g_tb2_binds++; *rid = r->tb2_rid; if (out_pf) *out_pf = r->tb2_pf;
+        return r->tb2;
+    }
+    const tex_t *tt = &r->t; uint64_t ser = tt->serial; MTLPixelFormat tpf = t.pixelFormat; MTLPixelFormat vf = tbuf_view_format(tpf, dpf);
     // the texture's own offset and width: its view starts the elements of tbuf_lead before them
     id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
     int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), lead = tbuf_lead(tid, t), w, h, row;
     id<MTLBuffer> buf = root.buffer;
     uint64_t goff = root.bufferOffset + (uint64_t)lead * bpb, gn = t.width - lead, gvf = vf; void *gbuf = (__bridge void *)buf;
     unsigned gi = (unsigned)((((uintptr_t)gbuf >> 4) ^ goff * 0x9E3779B97F4A7C15ull ^ gn * 31 ^ gvf) >> 7) % TB2_WAYS;
-    if (g_tb2_gone[gi].v && g_tb2_gone[gi].buf == gbuf && g_tb2_gone[gi].off == goff && g_tb2_gone[gi].n == gn && g_tb2_gone[gi].vf == gvf) { g_tb2_binds++; *rid = g_tb2_gone[gi].rid; return (__bridge id<MTLTexture>)g_tb2_gone[gi].v; }
-    vc_set *s = nvn_hm_get(&g_vc, &ser);
-    if (s && s->rows) {   // the rows hold what the buffer they view holds, whichever descriptor asks: Unreal Engine 5.4's vertex factories register new ones over the same memory, and comparing the texture as well made a new view per bind (Yoshi and the Mysterious Book: 14.7 million over 14.8 million binds)
-        id<MTLTexture> rv = (__bridge id<MTLTexture>)s->rows;
-        if (rv.buffer == buf && rv.bufferOffset == goff && rv.pixelFormat == vf && s->rows_n == gn) { g_tb2_binds++; *rid = s->rows_rid; return rv; }
+    if (g_tb2_gone[gi].v && g_tb2_gone[gi].buf == gbuf && g_tb2_gone[gi].off == goff && g_tb2_gone[gi].n == gn && g_tb2_gone[gi].vf == gvf) {
+        g_tb2_binds++; *rid = g_tb2_gone[gi].rid; if (out_pf) *out_pf = (unsigned)vf;
+        tb2_cache_put(r, t, trid, (__bridge id<MTLTexture>)g_tb2_gone[gi].v, g_tb2_gone[gi].rid, dpf, vf);
+        return g_tb2_gone[gi].v;
     }
-    NSUInteger al = tbuf_al(t.pixelFormat);
+    vc_set *s = nvn_hm_get(&g_vc, &ser);
+    if (s && s->rows && s->rows_buf == gbuf && s->rows_off == goff && s->rows_pf == (uint16_t)vf && s->rows_n == gn) {   // plain-C backing tags avoid ObjC messages on hit; Unreal Engine 5.4's vertex factories register new descriptors over the same memory
+        g_tb2_binds++; *rid = s->rows_rid; if (out_pf) *out_pf = s->rows_pf;
+        tb2_cache_put(r, t, trid, (__bridge id<MTLTexture>)s->rows, s->rows_rid, dpf, vf);
+        return s->rows;
+    }
+    NSUInteger al = tbuf_al(tpf);
     int rows = buf && bw == 1 && bh == 1 && nvn_tbuf_rows((uint32_t)gn, bpb, (uint32_t)al, &w, &h, &row);
     if (rows && goff % al) {   // the rows are fine, the pool offset is not: read them from an aligned copy, made on the GPU before this draw (tba_prepare), else on the CPU (tbuf_rows_copy)
         id<MTLTexture> sv = tba_view(t, vf, w, h, row, rid);
-        if (sv) { g_tb2_binds++; return sv; }
+        if (sv) { g_tb2_binds++; if (out_pf) *out_pf = (unsigned)vf; return (__bridge void *)sv; }
         sv = tbuf_rows_copy(t, buf, goff, vf, w, h, row, al, rid); if (sv) g_tba_cpu++;
-        if (sv) { g_tb2_binds++; return sv; }
+        if (sv) { g_tb2_binds++; if (out_pf) *out_pf = (unsigned)vf; return (__bridge void *)sv; }
     }
     if (!rows || goff % al) {
         if (!g_tb2_fail++) MLOG("[RED] texture buffer (texture ID %d, %llu elements of format %#x at pool offset %llu) has no 2D-row form for a wrapped 1D fetch: the slot reads 0", tid, (unsigned long long)gn, tt->d.format, (unsigned long long)goff);
-        return nil;
+        return NULL;
     }
     while (h > 1 && goff + (uint64_t)row * h > buf.length) h--;   // a last row running past the pool buffer: reads beyond it are undefined anyway
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:vf width:w height:h mipmapped:NO];
     d.resourceOptions = buf.resourceOptions; d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> v = [buf newTextureWithDescriptor:d offset:goff bytesPerRow:row];
-    if (!v) { if (!g_tb2_fail++) MLOG("[RED] cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %llu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long long)goff); return nil; }
+    if (!v) { if (!g_tb2_fail++) MLOG("[RED] cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %llu", w, h, (unsigned long)tpf, row, (unsigned long long)goff); return NULL; }
     if (!g_tb2_made++) MLOG("texture buffer read by wrapped 1D fetches: bound as %ux%u rows of %u bytes (texture ID %d, %llu elements; first case)", w, h, row, tid, (unsigned long long)gn);
     res_add(v);
-    *rid = v.gpuResourceID._impl; g_tb2_binds++;
-    if ((s = vc_set_for(ser, tt->pool))) { vc_rows_drop(s); s->rows = (void *)CFBridgingRetain(v); s->rows_of = (__bridge void *)t; s->rows_rid = *rid; s->rows_n = gn; }
+    *rid = v.gpuResourceID._impl; g_tb2_binds++; if (out_pf) *out_pf = (unsigned)vf;
+    if ((s = vc_set_for(ser, tt->pool))) { vc_rows_drop(s); s->rows = (void *)CFBridgingRetain(v); s->rows_of = (__bridge void *)t; s->rows_buf = gbuf; s->rows_off = goff; s->rows_pf = (uint16_t)vf; s->rows_rid = *rid; s->rows_n = gn; }
     else {   // a finalized texture's reads: kept by what they view
-        if (g_tb2_gone[gi].v) { defer_obj_release((__bridge id)g_tb2_gone[gi].v); CFRelease(g_tb2_gone[gi].v); }
+        if (g_tb2_gone[gi].v) { defer_obj_release((__bridge id)g_tb2_gone[gi].v); CFRelease(g_tb2_gone[gi].v); g_tb2_gen++; }
         g_tb2_gone[gi].buf = gbuf; g_tb2_gone[gi].off = goff; g_tb2_gone[gi].n = gn; g_tb2_gone[gi].vf = gvf; g_tb2_gone[gi].rid = *rid; g_tb2_gone[gi].v = (void *)CFBridgingRetain(v);
     }
-    return v;
+    tb2_cache_put(r, t, trid, v, *rid, dpf, vf);
+    return r->tb2;
 }
 void mtl_tb2_stats(uint64_t *binds, uint64_t *made, uint64_t *fail, uint64_t *copy, uint64_t *copy_bytes) { *binds = g_tb2_binds; *made = g_tb2_made; *fail = g_tb2_fail; *copy = g_tb2_copy; *copy_bytes = g_tb2_copy_bytes; }
 // The ID stays registered, as in the game's texture pool, but its storage is gone: nothing may make its texture until the game registers the ID again. A descriptor costs nothing
@@ -16262,7 +16287,14 @@ static void *tex_by_id_ptr_(int tid) {
         // used to keep the cached texture and mark it valid again, and the fast paths (tex_fast_rid) gave the pool tables its resource ID after the host had released it and dropped
         // its residency: GPU page faults in the shaders that sample it (docs/reference/rendering.md, "A texture ID with no texture kept its cached view")
         if (cur && (cur == v || v.parentTexture == cur)) { rp->view_ser = sg; rp->view_dirty = dg; treg_pkg_stamp(rp, cur); return (__bridge void *)v; }
-        defer_obj_unref(v); CFRelease(rp->view); rp->view = NULL; rp->view_fam = NULL; rp->view_rid = rp->view_fam_wh = 0; v = nil; tl_ts_out = TS_REPL;
+        void *old_v = rp->view;
+        defer_obj_unref(v); CFRelease(rp->view); rp->view = NULL; rp->view_fam = NULL; rp->view_rid = rp->view_fam_wh = 0; rp->view_pf = 0; rp->view_tt = 0; rp->view_img_fl = 0; v = nil; tl_ts_out = TS_REPL;
+        if (rp->alt && rp->alt_of == old_v) { defer_obj_unref((__bridge id)rp->alt); CFRelease(rp->alt); rp->alt = rp->alt_of = NULL; rp->alt_rid = 0; g_alt_gen++; }
+        if (rp->alt2 && rp->alt2_of == old_v) { defer_obj_unref((__bridge id)rp->alt2); CFRelease(rp->alt2); rp->alt2 = rp->alt2_of = NULL; rp->alt2_rid = 0; g_alt_gen++; }
+        if (rp->im && rp->im_of == old_v) { defer_obj_unref((__bridge id)rp->im); CFRelease(rp->im); rp->im = rp->im_of = NULL; rp->im_rid = 0; rp->im_pf = 0; rp->im_tt = 0; rp->im_dpf = 0; g_alt_gen++; }
+        if (rp->im2 && rp->im2_of == old_v) { defer_obj_unref((__bridge id)rp->im2); CFRelease(rp->im2); rp->im2 = rp->im2_of = NULL; rp->im2_rid = 0; rp->im2_pf = 0; rp->im2_tt = 0; rp->im2_dpf = 0; g_alt_gen++; }
+        if (rp->ffit && rp->ffit_of == old_v) { defer_obj_unref((__bridge id)rp->ffit); CFRelease(rp->ffit); rp->ffit = rp->ffit_of = NULL; rp->ffit_rid = 0; rp->ffit_pf = 0; rp->ffit_tt = 0; g_alt_gen++; }
+        if (rp->tb2 && rp->tb2_of == old_v) { defer_obj_unref((__bridge id)rp->tb2); CFRelease(rp->tb2); rp->tb2 = rp->tb2_of = NULL; rp->tb2_of_rid = rp->tb2_rid = rp->tb2_gen = 0; rp->tb2_pf = 0; rp->tb2_dpf = 0; g_alt_gen++; }
     }
     treg_t r = *rp;
     id<MTLTexture> base = treg_tex(rp);
@@ -16359,6 +16391,7 @@ static void *tex_by_id_ptr_(int tid) {
     { uint64_t fwh = 0; NvImageHeap *fo = fam_owner(v, &fwh); rp->view_fam = fo && fo->compressed ? (__bridge void *)fo : NULL; rp->view_fam_wh = rp->view_fam ? fwh : 0; }
     rp->view_ser = sg; rp->view_dirty = dg; treg_pkg_stamp(rp, base);
     rp->view_pf = (uint16_t)v.pixelFormat; rp->view_tt = (uint8_t)v.textureType;
+    { int v_sw = (v.usage & MTLTextureUsageShaderWrite) != 0; int p_sw = !v_sw && (v.parentTexture.usage & MTLTextureUsageShaderWrite) != 0; rp->view_img_fl = (uint8_t)(v_sw | (p_sw << 1)); }
     rp->idle_evicted = 0;
     if (rp->stand) { treg_drop_stand(rp); g_stand_done++; }   // the tables take the ID again (ser_note), or are updated by pool_seen_scan
     return (__bridge void *)v;
@@ -16392,13 +16425,15 @@ static NSUInteger fit_layers(id<MTLTexture> t, MTLTextureType want) {
 }
 // Pure type-compatible view of t when fit_layers bridges have -> want, else nil. Handle-array callers (htab_gpu, TEXU arrays, TEXD, TEXA) call this directly, so an unbridgeable
 // element falls back to the caller's own typed zero texture without being counted as a real binding (upstream bde2e1a5c). Caller holds g_rmu
-static id<MTLTexture> tex_fit_view(int tid, id<MTLTexture> t, MTLTextureType want, uint64_t *rid) {
-    NSUInteger ns = fit_layers(t, want);
-    if (!ns || tid <= 0 || tid >= g_ntreg) return nil;
+static void *tex_fit_view_ptr(int tid, __unsafe_unretained id<MTLTexture> t, MTLTextureType want, uint64_t *rid) {
+    if (!t || tid <= 0 || tid >= g_ntreg) return NULL;
     treg_t *r = &g_treg[tid];
-    if (r->alt && r->alt_of == (__bridge void *)t && r->alt_type == (uint8_t)want) { if (__builtin_expect(g_ast_on, 0)) g_tsl.fn[TF_HIT]++; *rid = r->alt_rid; return (__bridge id<MTLTexture>)r->alt; }
+    void *tp = (__bridge void *)t;
+    if (r->alt && r->alt_of == tp && r->alt_type == (uint8_t)want) { if (__builtin_expect(g_ast_on, 0)) g_tsl.fn[TF_HIT]++; *rid = r->alt_rid; return r->alt; }
     // DM_NVN_TEX_ALT2: the one before is kept too. An ID read as two types (or from two views) made one of them again at each change of the two, and moved g_alt_gen with it
-    if (r->alt2 && r->alt2_of == (__bridge void *)t && r->alt2_type == (uint8_t)want) { if (__builtin_expect(g_ast_on, 0)) g_tsl.fn[TF_KEPT2]++; *rid = r->alt2_rid; return (__bridge id<MTLTexture>)r->alt2; }
+    if (r->alt2 && r->alt2_of == tp && r->alt2_type == (uint8_t)want) { if (__builtin_expect(g_ast_on, 0)) g_tsl.fn[TF_KEPT2]++; *rid = r->alt2_rid; return r->alt2; }
+    NSUInteger ns = fit_layers(t, want);
+    if (!ns) return NULL;
     int tf = !r->alt ? TF_NEW : r->alt_type != (uint8_t)want ? TF_TYPE : TF_VIEW; uint64_t tf0 = g_ast_on ? mach_absolute_time() : 0;   // (DM_NVN_ARGS_STATS) why it is made
     if (r->alt && g_tex_alt2 > 0) {   // the current one becomes the one before; the one before goes as the single view went
         if (r->alt2) { defer_obj_unref((__bridge id)r->alt2); CFRelease(r->alt2); g_alt_gen++; }
@@ -16411,18 +16446,19 @@ static id<MTLTexture> tex_fit_view(int tid, id<MTLTexture> t, MTLTextureType wan
     id<MTLTexture> base = t; NSUInteger l0 = 0, s0 = 0;
     while (base.parentTexture) { l0 += base.parentRelativeLevel; s0 += base.parentRelativeSlice; base = base.parentTexture; }
     id<MTLTexture> v = mtl_view_sw(base, t.pixelFormat, want, NSMakeRange(l0, t.mipmapLevelCount), NSMakeRange(s0, ns), t.swizzle);
-    if (!v) { RED_ONCE(77, "cannot create a type-compatible texture view: %lu → %lu (texture ID %d)", (unsigned long)t.textureType, (unsigned long)want, tid); return nil; }
-    r->alt = (void *)CFBridgingRetain(v); r->alt_of = (__bridge void *)t; r->alt_type = (uint8_t)want; r->alt_rid = v.gpuResourceID._impl;
+    if (!v) { RED_ONCE(77, "cannot create a type-compatible texture view: %lu → %lu (texture ID %d)", (unsigned long)t.textureType, (unsigned long)want, tid); return NULL; }
+    r->alt = (void *)CFBridgingRetain(v); r->alt_of = tp; r->alt_type = (uint8_t)want; r->alt_rid = v.gpuResourceID._impl;
     if (tf0) { g_tsl.fn[tf]++; g_tsl.ft[tf] += mach_absolute_time() - tf0; }
-    *rid = r->alt_rid; return v;
+    *rid = r->alt_rid; return r->alt;
+}
+static inline id<MTLTexture> tex_fit_view(int tid, id<MTLTexture> t, MTLTextureType want, uint64_t *rid) {
+    return (__bridge id<MTLTexture>)tex_fit_view_ptr(tid, t, want, rid);
 }
 // Single-slot texture fitting: a compatible view when one exists (tex_fit_view), else the zero texture of the declared type and pixel class for the mismatches below, else nil so
 // the caller reports it (tex_mis_note). The zero texture takes the shader's declared pixel class (dpf; upstream bde2e1a5c): an integer slot given the float zero was a Metal type
 // mismatch of its own. Caller holds g_rmu
 static id<MTLTexture> tex_fit_zero(MTLTextureType want, int dpf, uint64_t *rid) { id<MTLTexture> z = dummy_tex((int)want, dpf); *rid = z ? g_dummy_tex_rid[want % DMY_NT][dpf & 3] : 0; return z; }
-static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, int dpf, uint64_t *rid) {
-    id<MTLTexture> v = tex_fit_view(tid, t, want, rid);
-    if (v) return v;
+static id<MTLTexture> tex_fit_fallback(int tid, id<MTLTexture> t, MTLTextureType want, int dpf, uint64_t *rid) {
     MTLTextureType have = t.textureType;
     // A one-layer 2D texture in a cube slot has no cube view (Pokémon Legends: Z-A binds one to a cube sampler on its character creation screen, a placeholder for an environment map): the zero cube,
     // a defined read, instead of a type mismatch whose reads are undefined. The same for a 2D array of fewer than 6 layers, which is how the host holds some 2D textures (Mario Kart 8 Deluxe binds
@@ -16450,6 +16486,10 @@ static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, in
                                              tid, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth, (unsigned long)t.pixelFormat, (unsigned long)want);
         return tex_fit_zero(want, dpf, rid); }
     return nil;
+}
+static inline id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, int dpf, uint64_t *rid) {
+    void *vp = tex_fit_view_ptr(tid, t, want, rid);
+    return vp ? (__bridge id<MTLTexture>)vp : tex_fit_fallback(tid, t, want, dpf, rid);
 }
 // A texture type mismatch no view bridges, reported once per shader and texture slot with what is bound: one report per run used to hide that Hyrule Warriors: Age of Calamity has
 // thousands of shaders reading its light and decal lists, buffer textures, through slots translated as 2D. For a buffer texture: its element count and how far its offset in the
@@ -16487,10 +16527,12 @@ static int mtl_pf_dpf(MTLPixelFormat pf) {
 }
 // An image slot that needs a view of another class (img_fit): an integer declaration over a texture of another class, or a float declaration over a 32-bit integer buffer image
 // (tbuf_view_format), which Metal leaves undefined otherwise (upstream d43a37905)
-static int img_needs_class_view(id<MTLTexture> t, int dpf) {
-    if (dpf == NVN_DPF_FLOAT && t.textureType != MTLTextureTypeTextureBuffer) return 0;
-    MTLPixelFormat pf = t.pixelFormat;
+static inline int img_needs_class_view_tp(MTLTextureType tt, MTLPixelFormat pf, int dpf) {
+    if (dpf == NVN_DPF_FLOAT && tt != MTLTextureTypeTextureBuffer) return 0;
     return dpf == NVN_DPF_FLOAT ? tbuf_view_format(pf, dpf) != pf : mtl_pf_dpf(pf) != dpf;
+}
+static int img_needs_class_view(id<MTLTexture> t, int dpf) {
+    return img_needs_class_view_tp(t.textureType, t.pixelFormat, dpf);
 }
 // An image slot the shader declares as uint / int holding a texture of another class: on the Switch the shader's image format decides how the texel's bits are read. FINAL FANTASY TACTICS -
 // The Ivalice Chronicles' UI composite blends into the RGBA8 window texture in software, loading it as r32ui and unpacking the four bytes (uirender.tec, fragment 4cf1975ed1e36590); bound as
@@ -16523,59 +16565,80 @@ static void img_fit_upgrade(void) {
 // pale and washed out, its dark parts lifted (median 0.16 → 0.46) and with them the bloom's haze and the fur's grain
 // A 32-bit integer buffer image can also be read or written through a float declaration, as in LEGO Star Wars' exposure histogram (upstream d43a37905): integer atomics in one
 // shader, float loads and stores of the same buffer in others. The float slot gets the float view of the same size over the same buffer (tbuf_view_format), so both see the same bits
-static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, MTLTextureType want, uint64_t *rid) {
-    size_t n = mtl_pf_bytes(t.pixelFormat); int u = dpf == NVN_DPF_UINT, cls = img_needs_class_view(t, dpf);
+static void *img_fit_ptr(int tid, __unsafe_unretained id<MTLTexture> t, int dpf, MTLTextureType want, uint64_t *rid) {
+    if (!t || tid <= 0 || tid >= g_ntreg) {
+        if (t) {
+            int u = dpf == NVN_DPF_UINT;
+            const char *class_name = dpf == NVN_DPF_FLOAT ? "float" : u ? "uint" : "int";
+            RED_ONCE(106, "image read as %s in the shader, texture of Metal format %lu (texture ID %d): no view of that class, bound as is (reads undefined)", class_name, (unsigned long)t.pixelFormat, tid);
+        }
+        return NULL;
+    }
+    treg_t *r = &g_treg[tid];
+    void *tp = (__bridge void *)t;
+    if (r->im && r->im_of == tp && r->im_dpf == (uint8_t)dpf && r->im_tt == (uint8_t)want) { *rid = r->im_rid; return r->im; }
+    if (r->im2 && r->im2_of == tp && r->im2_dpf == (uint8_t)dpf && r->im2_tt == (uint8_t)want) { *rid = r->im2_rid; return r->im2; }
+    MTLPixelFormat tpf = t.pixelFormat; MTLTextureType ttt = t.textureType;
+    size_t n = mtl_pf_bytes(tpf); int u = dpf == NVN_DPF_UINT, cls = img_needs_class_view_tp(ttt, tpf, dpf);
     const char *class_name = dpf == NVN_DPF_FLOAT ? "float" : u ? "uint" : "int";
-    MTLPixelFormat lin = pf_srgb_linear(t.pixelFormat);
-    MTLPixelFormat pf = !cls ? (lin != MTLPixelFormatInvalid ? lin : t.pixelFormat) : dpf == NVN_DPF_FLOAT ? tbuf_view_format(t.pixelFormat, dpf) : n == 1 ? (u ? MTLPixelFormatR8Uint : MTLPixelFormatR8Sint) : n == 2 ? (u ? MTLPixelFormatR16Uint : MTLPixelFormatR16Sint) : n == 4 ? (u ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint)
+    MTLPixelFormat lin = pf_srgb_linear(tpf);
+    MTLPixelFormat pf = !cls ? (lin != MTLPixelFormatInvalid ? lin : tpf) : dpf == NVN_DPF_FLOAT ? tbuf_view_format(tpf, dpf) : n == 1 ? (u ? MTLPixelFormatR8Uint : MTLPixelFormatR8Sint) : n == 2 ? (u ? MTLPixelFormatR16Uint : MTLPixelFormatR16Sint) : n == 4 ? (u ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint)
                       : n == 8 ? (u ? MTLPixelFormatRG32Uint : MTLPixelFormatRG32Sint) : n == 16 ? (u ? MTLPixelFormatRGBA32Uint : MTLPixelFormatRGBA32Sint) : MTLPixelFormatInvalid;
     id<MTLTexture> base = t; NSUInteger l0 = 0, s0 = 0;
     while (base.parentTexture) { l0 += base.parentRelativeLevel; s0 += base.parentRelativeSlice; base = base.parentTexture; }
-    if (pf == MTLPixelFormatInvalid || tid <= 0 || tid >= g_ntreg) {
-        RED_ONCE(106, "image read as %s in the shader, texture of Metal format %lu (texture ID %d): no view of that class, bound as is (reads undefined)", class_name, (unsigned long)t.pixelFormat, tid); return nil; }
-    NSUInteger ns = t.textureType != want ? fit_layers(t, want) : t.textureType == MTLTextureType3D ? 1 : t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+    if (pf == MTLPixelFormatInvalid) {
+        RED_ONCE(106, "image read as %s in the shader, texture of Metal format %lu (texture ID %d): no view of that class, bound as is (reads undefined)", class_name, (unsigned long)tpf, tid); return NULL; }
+    NSUInteger ns = ttt != want ? fit_layers(t, want) : ttt == MTLTextureType3D ? 1 : t.arrayLength * (ttt == MTLTextureTypeCube || ttt == MTLTextureTypeCubeArray ? 6 : 1);
     if (!ns) {
         RED_ONCE(157, "image slot declared as Metal type %lu holds texture ID %d of type %lu (Metal format %lu, %lux%lu): no view bridges them, bound as is (its accesses are undefined, its stores lost)",
-                 (unsigned long)want, tid, (unsigned long)t.textureType, (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height); return nil; }
+                 (unsigned long)want, tid, (unsigned long)ttt, (unsigned long)tpf, (unsigned long)t.width, (unsigned long)t.height); return NULL; }
     if (cls && !(base.usage & MTLTextureUsagePixelFormatView)) {   // made without the format-view usage (it costs lossless compression, so textures get it only when needed): upgraded before the next
         imfit_queue(tid, pf);                                       // draw pass opens, as an upgrade copies the texture and so cannot run inside this draw's pass; until then the slot is bound as is
-        return nil; }
-    treg_t *r = &g_treg[tid];
-    if (r->im && r->im_of == (__bridge void *)t && r->im_pf == (uint16_t)pf && r->im_tt == (uint8_t)want) { *rid = r->im_rid; return (__bridge id<MTLTexture>)r->im; }
-    if (r->im2 && r->im2_of == (__bridge void *)t && r->im2_pf == (uint16_t)pf && r->im2_tt == (uint8_t)want) { *rid = r->im2_rid; return (__bridge id<MTLTexture>)r->im2; }
+        return NULL; }
+    if (r->im && r->im_of == tp && r->im_pf == (uint16_t)pf && r->im_tt == (uint8_t)want) { *rid = r->im_rid; return r->im; }
+    if (r->im2 && r->im2_of == tp && r->im2_pf == (uint16_t)pf && r->im2_tt == (uint8_t)want) { *rid = r->im2_rid; return r->im2; }
     id<MTLTexture> v = mtl_view(base, pf, want, NSMakeRange(l0, t.mipmapLevelCount), NSMakeRange(s0, ns));
-    if (!v) { RED_ONCE(107, "cannot create the image view of class %s, Metal type %lu (texture ID %d, Metal format %lu, type %lu)", !cls ? "unchanged" : class_name, (unsigned long)want, tid, (unsigned long)t.pixelFormat, (unsigned long)t.textureType); return nil; }
+    if (!v) { RED_ONCE(107, "cannot create the image view of class %s, Metal type %lu (texture ID %d, Metal format %lu, type %lu)", !cls ? "unchanged" : class_name, (unsigned long)want, tid, (unsigned long)tpf, (unsigned long)ttt); return NULL; }
     if (r->im) {
         if (r->im2) { defer_obj_unref((__bridge id)r->im2); CFRelease(r->im2); g_alt_gen++; }
-        r->im2 = r->im; r->im2_of = r->im_of; r->im2_rid = r->im_rid; r->im2_pf = r->im_pf; r->im2_tt = r->im_tt;
+        r->im2 = r->im; r->im2_of = r->im_of; r->im2_rid = r->im_rid; r->im2_pf = r->im_pf; r->im2_tt = r->im_tt; r->im2_dpf = r->im_dpf;
     }
-    { static int once; if (cls && !once++) MLOG("image read in another class than its texture: first case texture ID %d Metal format %lu → %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
-    { static int once; if (t.textureType != want && !once++) MLOG("image slot of another type than its texture: first case texture ID %d, Metal type %lu → %lu, %lu layers", tid, (unsigned long)t.textureType, (unsigned long)want, (unsigned long)ns); }
-    { static int once; if (!cls && pf != t.pixelFormat && !once++) MLOG("sRGB texture bound as an image: loaded and stored raw through a view of its linear format, first case texture ID %d Metal format %lu → %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
-    r->im = (void *)CFBridgingRetain(v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl; r->im_pf = (uint16_t)pf; r->im_tt = (uint8_t)want;
-    *rid = r->im_rid; return v;
+    { static int once; if (cls && !once++) MLOG("image read in another class than its texture: first case texture ID %d Metal format %lu → %lu", tid, (unsigned long)tpf, (unsigned long)pf); }
+    { static int once; if (ttt != want && !once++) MLOG("image slot of another type than its texture: first case texture ID %d, Metal type %lu → %lu, %lu layers", tid, (unsigned long)ttt, (unsigned long)want, (unsigned long)ns); }
+    { static int once; if (!cls && pf != tpf && !once++) MLOG("sRGB texture bound as an image: loaded and stored raw through a view of its linear format, first case texture ID %d Metal format %lu → %lu", tid, (unsigned long)tpf, (unsigned long)pf); }
+    r->im = (void *)CFBridgingRetain(v); r->im_of = tp; r->im_rid = v.gpuResourceID._impl; r->im_pf = (uint16_t)pf; r->im_tt = (uint8_t)want; r->im_dpf = (uint8_t)dpf;
+    *rid = r->im_rid; return r->im;
+}
+static inline id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, MTLTextureType want, uint64_t *rid) {
+    return (__bridge id<MTLTexture>)img_fit_ptr(tid, t, dpf, want, rid);
 }
 // A 32-bit integer texture in a slot the shader declares float: a shader with no type answer declares float (the answer table cannot say: the texture's format is known only here), and Metroid Prime
 // Remastered's clustered lighting (fde1a3e769219a77 and the other world materials) fetches its R32Uint light grid through it and takes the bits back with as_type<int>. Reading an integer texture through
 // a float declaration is undefined in Metal: an M6 happens to hand the bits over (no visible change), an M2 was reported to read wrong light offsets (GitHub issue #783). The slot gets the float view of
 // the same size, whose read hands the stored bits over unchanged, as texture buffers do (tbuf_view_format). A texture made without the format-view usage is upgraded before the next draw pass
 // (img_fit_upgrade); until then it is bound as is. Caller holds g_rmu
-static id<MTLTexture> tex_float_fit(int tid, id<MTLTexture> t, uint64_t *rid) {
-    MTLPixelFormat pf = tbuf_view_format(t.pixelFormat, NVN_DPF_FLOAT);
+static void *tex_float_fit_ptr(int tid, __unsafe_unretained id<MTLTexture> t, uint64_t *rid) {
+    if (!t || tid <= 0 || tid >= g_ntreg) return NULL;
+    treg_t *r = &g_treg[tid];
+    void *tp = (__bridge void *)t;
+    if (r->ffit && r->ffit_of == tp) { *rid = r->ffit_rid; return r->ffit; }
+    MTLPixelFormat tpf = t.pixelFormat;
+    MTLPixelFormat pf = tbuf_view_format(tpf, NVN_DPF_FLOAT);
     MTLTextureType tt = t.textureType;
-    if (pf == t.pixelFormat || tid <= 0 || tid >= g_ntreg || tt == MTLTextureTypeTextureBuffer) return nil;
+    if (pf == tpf || tt == MTLTextureTypeTextureBuffer) return NULL;
     id<MTLTexture> base = t; NSUInteger l0 = 0, s0 = 0;
     while (base.parentTexture) { l0 += base.parentRelativeLevel; s0 += base.parentRelativeSlice; base = base.parentTexture; }
-    if (!(base.usage & MTLTextureUsagePixelFormatView)) { imfit_queue(tid, pf); return nil; }   // a resolution family's 32-bit integer sizes have the usage from the start (family_pfv)
-    treg_t *r = &g_treg[tid];
-    if (r->ffit && r->ffit_of == (__bridge void *)t && r->ffit_pf == (uint16_t)pf && r->ffit_tt == (uint8_t)tt) { *rid = r->ffit_rid; return (__bridge id<MTLTexture>)r->ffit; }
+    if (!(base.usage & MTLTextureUsagePixelFormatView)) { imfit_queue(tid, pf); return NULL; }   // a resolution family's 32-bit integer sizes have the usage from the start (family_pfv)
     NSUInteger ns = tt == MTLTextureType3D ? 1 : t.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
     id<MTLTexture> v = mtl_view_sw(base, pf, tt, NSMakeRange(l0, t.mipmapLevelCount), NSMakeRange(s0, ns), t.swizzle);
-    if (!v) { RED_ONCE(100, "cannot create the float view of an integer texture (texture ID %d, Metal format %lu)", tid, (unsigned long)t.pixelFormat); return nil; }
+    if (!v) { RED_ONCE(100, "cannot create the float view of an integer texture (texture ID %d, Metal format %lu)", tid, (unsigned long)tpf); return NULL; }
     if (r->ffit) { defer_obj_unref((__bridge id)r->ffit); CFRelease(r->ffit); r->ffit = r->ffit_of = NULL; r->ffit_rid = 0; r->ffit_pf = 0; r->ffit_tt = 0; g_alt_gen++; }
-    { static int once; if (!once++) MLOG("integer texture sampled as float: first case texture ID %d Metal format %lu read through format %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
-    r->ffit = (void *)CFBridgingRetain(v); r->ffit_of = (__bridge void *)t; r->ffit_rid = v.gpuResourceID._impl; r->ffit_pf = (uint16_t)pf; r->ffit_tt = (uint8_t)tt;
-    *rid = r->ffit_rid; return v;
+    { static int once; if (!once++) MLOG("integer texture sampled as float: first case texture ID %d Metal format %lu read through format %lu", tid, (unsigned long)tpf, (unsigned long)pf); }
+    r->ffit = (void *)CFBridgingRetain(v); r->ffit_of = tp; r->ffit_rid = v.gpuResourceID._impl; r->ffit_pf = (uint16_t)pf; r->ffit_tt = (uint8_t)tt;
+    *rid = r->ffit_rid; return r->ffit;
+}
+static inline id<MTLTexture> tex_float_fit(int tid, id<MTLTexture> t, uint64_t *rid) {
+    return (__bridge id<MTLTexture>)tex_float_fit_ptr(tid, t, rid);
 }
 static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
     uint64_t ep = treg_ep();   // first, as in tex_fast
@@ -23186,6 +23249,7 @@ static void treg_res_check(void) {
                 else if (r->im && r->im_rid == rid) matched = (__bridge id)r->im;
                 else if (r->im2 && r->im2_rid == rid) matched = (__bridge id)r->im2;
                 else if (r->ffit && r->ffit_rid == rid) matched = (__bridge id)r->ffit;
+                else if (r->tb2 && r->tb2_rid == rid) matched = (__bridge id)r->tb2;
             }
             if (matched) { res_check(matched, "pool_snap", tid); continue; }
             if (g_res_missing >= 40) break;
@@ -23876,19 +23940,30 @@ static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_
 static uint64_t dummy_buf_gpu(void) { static uint64_t gpu; if (!gpu) gpu = dummy_buf().gpuAddress; return gpu; }
 // The texture of an image slot (a view of the shader's class and type when the texture's differ, img_fit), else the write sink. Caller holds g_rmu
 static id<MTLTexture> img_binding(int tid, const nvn_rbind *b, uint64_t *rid, int *real) {
-    void *tv = NULL; *rid = tid ? tex_fast_rid(tid, &tv) : 0;
-    id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
-    int swz_only = t && !(t.usage & MTLTextureUsageShaderWrite) && (t.parentTexture.usage & MTLTextureUsageShaderWrite);
-    if (t && (b->rw || b->atom) && !(t.usage & MTLTextureUsageShaderWrite) && !swz_only) {
-        const tex_t *tt = tid > 0 && tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid].t : NULL;
+    void *tv = NULL; unsigned tt = 0, tpf = 0;
+    *rid = tid ? tex_fast_rid_tp(tid, &tv, &tt, &tpf) : 0;
+    __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+    int has_sw = 0, swz_only = 0;
+    if (t) {
+        if (tid > 0 && tid < g_ntreg && g_treg[tid].view == tv) {
+            uint8_t fl = g_treg[tid].view_img_fl;
+            has_sw = fl & 1;
+            swz_only = (fl >> 1) & 1;
+        } else {
+            has_sw = (t.usage & MTLTextureUsageShaderWrite) != 0;
+            swz_only = !has_sw && (t.parentTexture.usage & MTLTextureUsageShaderWrite) != 0;
+        }
+    }
+    if (t && (b->rw || b->atom) && !has_sw && !swz_only) {
+        const tex_t *tr = tid > 0 && tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid].t : NULL;
         RED_ONCE(32, "texture bound to an image slot lacks the shader-write usage (texture ID %d, serial %llu, target %d, format %#x, flags %#x, Metal usage %#lx, parent usage %#lx, slot %u, writes %u)",
-                 tid, tt ? (unsigned long long)tt->serial : 0ull, tt ? (int)tt->d.target : -1, tt ? (unsigned)tt->d.format : 0u, tt ? (unsigned)tt->d.flags : 0u,
+                 tid, tr ? (unsigned long long)tr->serial : 0ull, tr ? (int)tr->d.target : -1, tr ? (unsigned)tr->d.format : 0u, tr ? (unsigned)tr->d.flags : 0u,
                  (unsigned long)t.usage, (unsigned long)t.parentTexture.usage, (unsigned)b->reg, (unsigned)b->rw);
         t = nil;
     }
-    if (t && (swz_only || t.textureType != (MTLTextureType)b->dtt || img_needs_class_view(t, b->dpf) || (pf_srgb_linear(t.pixelFormat) != MTLPixelFormatInvalid && t.textureType != MTLTextureTypeTextureBuffer))) {   // img_fit: a view of the shader's class, type, or of an sRGB's linear twin
-        uint64_t r2 = 0; id<MTLTexture> v = img_fit(tid, t, b->dpf, (MTLTextureType)b->dtt, &r2);
-        if (v) { t = v; *rid = r2; } else if (swz_only) t = nil;
+    if (t && (swz_only || tt != (unsigned)b->dtt || img_needs_class_view_tp((MTLTextureType)tt, (MTLPixelFormat)tpf, b->dpf) || (pf_srgb_linear((MTLPixelFormat)tpf) != MTLPixelFormatInvalid && tt != (unsigned)MTLTextureTypeTextureBuffer))) {   // img_fit: a view of the shader's class, type, or of an sRGB's linear twin
+        uint64_t r2 = 0; void *vp = img_fit_ptr(tid, t, b->dpf, (MTLTextureType)b->dtt, &r2);
+        if (vp) { t = (__bridge id<MTLTexture>)vp; *rid = r2; } else if (swz_only) t = nil;
     }
     *real = t != nil;
     if (!t) { t = dummy_img(b->dtt, b->dpf); *rid = g_dummy_img_rid[b->dtt & 7][b->dpf & 3]; }
@@ -24595,9 +24670,9 @@ static uint64_t htab_gpu(int stage, const nvn_rbind *b, __unsafe_unretained id<M
     for (uint32_t k = 0; k < n; k++) { uint64_t r = 0; p->ser[k] = 0;
         if (samp) { int sid = c2s >= 0 ? c2s : ubo_samp_id(w[k * 2]); if (samp_reg(sid) && samp_fast(sid)) r = g_srid[sid]; }
         else { int tid = ubo_tex_id(w[k * 2]); if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone && (g_treg[tid].view || tex_storage_live(&g_treg[tid].t))) {   // as for the samplers: other data, not a handle; a gone ID never, even with a view (upstream 6c402c401)
-                void *tv = NULL; uint64_t tr = tex_fast_rid(tid, &tv); __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+                void *tv = NULL; unsigned tt = 0, tpf = 0; uint64_t tr = tex_fast_rid_tp(tid, &tv, &tt, &tpf); (void)tpf; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
                 if (t && !treg_fam_valid(tid, t)) { t = nil; tr = 0; }   // a compressed family member whose heap holds another size: the dummy
-                if (t && t.textureType != (MTLTextureType)b->dtt) { uint64_t r2 = 0; t = tex_fit_view(tid, t, (MTLTextureType)b->dtt, &r2); tr = t ? r2 : 0; }   // a handle the shader does not pick here may be another kind
+                if (t && tt != (unsigned)b->dtt) { uint64_t r2 = 0; void *vp = tex_fit_view_ptr(tid, t, (MTLTextureType)b->dtt, &r2); t = (__bridge id<MTLTexture>)vp; tr = vp ? r2 : 0; }   // a handle the shader does not pick here may be another kind
                 if (t && b->dtt == (uint8_t)MTLTextureTypeTextureBuffer && !g_red_once[182]) { uint32_t lead = tbuf_lead(tid, t);   // see pool_entry
                     if (lead) RED_ONCE(182, "buffer texture (texture ID %d) whose view starts %u elements before it (below Metal's view alignment), read through a texture pool or handle table: read %u elements early", tid, lead, lead); }
                 if (t) { r = tr; p->ser[k] = g_treg[tid].t.serial; uint64_t te = g_treg[tid].transient_sub; if (g_treg[tid].retired && te >= g_sub_serial) sub_trans = sub_trans ? MIN(sub_trans, te) : te; } } }
@@ -25355,12 +25430,15 @@ static inline __attribute__((always_inline)) uint64_t tex_resolve(NvShader *sh, 
                (unsigned long)(t.parentTexture ? t.parentRelativeLevel : 0), (unsigned long)t.mipmapLevelCount,
                (unsigned long)(t.parentTexture ? t.parentRelativeSlice : 0), (unsigned long)t.arrayLength, (unsigned long)(t ? tt : 0), t ? (int)t.swizzle.red : 0, t ? (int)t.swizzle.green : 0, t ? (int)t.swizzle.blue : 0, t ? (int)t.swizzle.alpha : 0, (__bridge void *)(t.parentTexture ? t.parentTexture : t));
     // A handle in a uniform buffer has no descriptor at build time, so a buffer texture there is declared 2D and read in rows like any 1D integer fetch (Unreal Engine 5.4's vertex factories on the Switch 2: UVs and colours)
-    if (t && (b->f1d || b->kind == NVN_RB_TEXU) && tt == MTLTextureTypeTextureBuffer && (MTLTextureType)b->dtt == MTLTextureType2D) { uint64_t r2 = 0; id<MTLTexture> v = tbuf_as_2d(tid, t, b->dpf, &r2); if (v) { t = v; trid = r2; fx[FX_TB2D]++; tt = (unsigned)v.textureType; tpf = (unsigned)v.pixelFormat; } }   // see tbuf_as_2d
-    if (t && tt != b->dtt) { uint64_t r2 = 0; id<MTLTexture> v = tex_fit(tid, t, (MTLTextureType)b->dtt, b->dpf, &r2); if (v) { t = v; trid = r2; fx[FX_FIT]++; tpf = (unsigned)v.pixelFormat; }
-        // no view fits, and one side is a buffer texture (Octopath Traveler 0: a buffer texture left in a slot a shader reads as a cube): reads of it are undefined, so the slot reads 0
-        else if (tt == MTLTextureTypeTextureBuffer || (MTLTextureType)b->dtt == MTLTextureTypeTextureBuffer) { tex_mis_note(sh, st, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "a buffer texture: the slot reads 0 (dummy)"); t = nil; }
-        else tex_mis_note(sh, st, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "bound as is"); }
-    if (t && b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)tpf) != NVN_DPF_FLOAT) { uint64_t r2 = 0; id<MTLTexture> v = tex_float_fit(tid, t, &r2); if (v) { t = v; trid = r2; fx[FX_FFIT]++; } }   // see tex_float_fit
+    if (t && (b->f1d || b->kind == NVN_RB_TEXU) && tt == MTLTextureTypeTextureBuffer && (MTLTextureType)b->dtt == MTLTextureType2D) { uint64_t r2 = 0; unsigned pf2 = 0; void *vp = tbuf_as_2d(tid, t, trid, b->dpf, &r2, &pf2); if (vp) { t = (__bridge id<MTLTexture>)vp; trid = r2; fx[FX_TB2D]++; tt = (unsigned)MTLTextureType2D; tpf = pf2; } }   // see tbuf_as_2d
+    if (t && tt != b->dtt) { uint64_t r2 = 0; void *vp = tex_fit_view_ptr(tid, t, (MTLTextureType)b->dtt, &r2);
+        if (vp) { t = (__bridge id<MTLTexture>)vp; trid = r2; fx[FX_FIT]++; }   // tex_fit_view preserves t.pixelFormat (tpf) with 0 ObjC messages on hit
+        else { id<MTLTexture> v = tex_fit_fallback(tid, t, (MTLTextureType)b->dtt, b->dpf, &r2);
+            if (v) { t = v; trid = r2; fx[FX_FIT]++; tpf = (unsigned)v.pixelFormat; }
+            // no view fits, and one side is a buffer texture (Octopath Traveler 0: a buffer texture left in a slot a shader reads as a cube): reads of it are undefined, so the slot reads 0
+            else if (tt == MTLTextureTypeTextureBuffer || (MTLTextureType)b->dtt == MTLTextureTypeTextureBuffer) { tex_mis_note(sh, st, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "a buffer texture: the slot reads 0 (dummy)"); t = nil; }
+            else tex_mis_note(sh, st, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "bound as is"); } }
+    if (t && b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)tpf) != NVN_DPF_FLOAT) { uint64_t r2 = 0; void *vp = tex_float_fit_ptr(tid, t, &r2); if (vp) { t = (__bridge id<MTLTexture>)vp; trid = r2; fx[FX_FFIT]++; } }   // see tex_float_fit
     if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; fx[FX_DUMMY]++; }
     else if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) { t = tbuf_shadow(tid, t, &trid); fx[FX_TBUF]++; }   // see tbuf_shadow
     *out = t;
@@ -25607,9 +25685,9 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             uint64_t real = 0;                         // at the array's base + 8k (BindlessToArray: 0, or a table's constant offset), the index the shader computes from the handle's offset (an NVN handle is 64-bit)
             for (int k = 0; k < b->n; k++) {
                 int tid = ubo_tex_id(ubo_handle(nvn_stage, reg, b->off + 8 * k)); if (tid >= g_ntreg || !g_treg[tid].ok) tid = 0;   // as for the samplers: other data, not a handle
-                void *tv = NULL; uint64_t trid = tid ? tex_fast_rid(tid, &tv) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+                void *tv = NULL; unsigned tt = 0, tpf = 0; uint64_t trid = tid ? tex_fast_rid_tp(tid, &tv, &tt, &tpf) : 0; (void)tpf; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
                 if (t && !treg_fam_valid(tid, t)) { t = nil; trid = 0; }
-                if (t && t.textureType != (MTLTextureType)b->dtt) { uint64_t r2 = 0; id<MTLTexture> v = tex_fit_view(tid, t, (MTLTextureType)b->dtt, &r2); t = v; trid = v ? r2 : 0; }   // a handle the shader does not pick here may be another kind
+                if (t && tt != (unsigned)b->dtt) { uint64_t r2 = 0; void *vp = tex_fit_view_ptr(tid, t, (MTLTextureType)b->dtt, &r2); t = (__bridge id<MTLTexture>)vp; trid = vp ? r2 : 0; }   // a handle the shader does not pick here may be another kind
                 if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; } else real |= 1ull << k;
                 if (bl && tid) PD("B %llu st%d texu [%d] tid=%d %s", g_stat_pass, nvn_stage, k, tid, tv ? "real" : "dummy");
                 if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow
@@ -25668,15 +25746,15 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             uint64_t real = 0;   // the elements that got a texture of the declared kind (logged on the shader's first encode: logged bit 0)
             for (int k = 0; k < b->n; k++) {
                 uint64_t hk = k < 128 ? (S.tex[nvn_stage][k] ? S.tex[nvn_stage][k] : S.tex[nvn_stage][NVN_SEPTEX_SLOT0 + k]) : 0; int tid = (int)(hk & 0xfffff);
-                void *tv = NULL; uint64_t trid = tid ? tex_fast_rid(tid, &tv) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+                void *tv = NULL; unsigned tt = 0, tpf = 0; uint64_t trid = tid ? tex_fast_rid_tp(tid, &tv, &tt, &tpf) : 0; (void)tpf; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
                 if (t && !treg_fam_valid(tid, t)) { t = nil; trid = 0; }
                 if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) {
-                    if (t && t.textureType != MTLTextureTypeTextureBuffer) t = nil;   // a slot the shader does not pick here may hold another kind of texture
+                    if (t && tt != (unsigned)MTLTextureTypeTextureBuffer) t = nil;   // a slot the shader does not pick here may hold another kind of texture
                     if (!t) { t = dummy_tbuf(b->dpf); trid = g_dummy_tbuf_rid[b->dpf & 3]; }
                     else if (b->tbx) { if (tbias) tbias[b->tbx - 1 + k] = tbuf_lead(tid, t); }   // in place, element k's entry (tbuf_lead)
                     else t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow
                 } else {
-                    if (t && t.textureType != (MTLTextureType)b->dtt) { uint64_t r2 = 0; id<MTLTexture> v = tex_fit_view(tid, t, (MTLTextureType)b->dtt, &r2); t = v; trid = v ? r2 : 0; }
+                    if (t && tt != (unsigned)b->dtt) { uint64_t r2 = 0; void *vp = tex_fit_view_ptr(tid, t, (MTLTextureType)b->dtt, &r2); t = (__bridge id<MTLTexture>)vp; trid = vp ? r2 : 0; }
                     if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; }
                 }
                 if (bl && tid) PD("B %llu st%d texd [%d] tid=%d %s", g_stat_pass, nvn_stage, k, tid, tv ? "real" : "dummy");
@@ -25702,9 +25780,9 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             uint64_t real = 0;                  // (elements past 63 are not in the log's mask)
             for (int k = 0; k < b->n; k++) {
                 int tid = (int)(c2_handle(nvn_stage, b->off + 8u * k) & 0xfffff);   // a separate sampler word ORed in (soff) holds only a sampler ID
-                void *tv = NULL; uint64_t trid = tid ? tex_fast_rid(tid, &tv) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+                void *tv = NULL; unsigned tt = 0, tpf = 0; uint64_t trid = tid ? tex_fast_rid_tp(tid, &tv, &tt, &tpf) : 0; (void)tpf; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
                 if (t && !treg_fam_valid(tid, t)) { t = nil; trid = 0; }
-                if (t && t.textureType != (MTLTextureType)b->dtt) { uint64_t r2 = 0; id<MTLTexture> v = tex_fit_view(tid, t, (MTLTextureType)b->dtt, &r2); t = v; trid = v ? r2 : 0; }   // an element the shader does not pick here may be another kind
+                if (t && tt != (unsigned)b->dtt) { uint64_t r2 = 0; void *vp = tex_fit_view_ptr(tid, t, (MTLTextureType)b->dtt, &r2); t = (__bridge id<MTLTexture>)vp; trid = vp ? r2 : 0; }   // an element the shader does not pick here may be another kind
                 if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; } else if (k < 64) real |= 1ull << k;
                 if (bl && tid) PD("B %llu st%d texa [%d] tid=%d %s", g_stat_pass, nvn_stage, k, tid, tv ? "real" : "dummy");
                 if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) {
@@ -33117,17 +33195,30 @@ static void present_pipeline(MTLPixelFormat format) {
 // Present samples only the valid source rectangle declared by NVN; kept separate from the raw swapchain readback screenshot. Edges are clamped to the texel centers of the valid area, so bilinear does not read the black texels outside.
 // Present samples the raw bytes stored in the swapchain texture (the Switch's scan-out sends the stored bytes as they are): an sRGB source is replaced by a non-sRGB view of the same storage,
 // otherwise sampling decodes to linear first, the BGRA8Unorm layer does not encode again, and the whole picture comes out dark. Other formats are returned as they are (Mario's swapchain is RGBA8 and does not come here).
-// View cache of 4 entries: swapchain textures live long and are few; a view holds its parent, so an equal parent pointer means the same object. A replaced view is released after the submissions that used it complete (Metal 4 does not retain resources)
+// View cache of 8 entries: swapchain textures live long and are few; a view holds its parent, so an equal parent pointer means the same live object (0 ObjC messages on hit under os_unfair_lock). A replaced view is released after the submissions that used it complete (Metal 4 does not retain resources)
+typedef struct { const void *parent; uint64_t parent_rid; MTLPixelFormat pf; } present_raw_tag;
 static id<MTLTexture> present_raw_src(id<MTLTexture> src) {
-    MTLPixelFormat pf = src.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ? MTLPixelFormatRGBA8Unorm : src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatInvalid;
+    if (!src) return nil;
+    static __strong id<MTLTexture> views[8]; static present_raw_tag tags[8]; static int next; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    const void *skey = (__bridge const void *)src;
+    os_unfair_lock_lock(&lk);
+    for (int i = 0; i < 8; i++) if (views[i] && tags[i].parent == skey) { id<MTLTexture> hit = views[i]; os_unfair_lock_unlock(&lk); return hit; }
+    os_unfair_lock_unlock(&lk);
+    MTLPixelFormat spf = src.pixelFormat;
+    MTLPixelFormat pf = spf == MTLPixelFormatRGBA8Unorm_sRGB ? MTLPixelFormatRGBA8Unorm : spf == MTLPixelFormatBGRA8Unorm_sRGB ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatInvalid;
     if (pf == MTLPixelFormatInvalid) return src;
-    static __strong id<MTLTexture> views[4]; static int next; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mu);
+    uint64_t srid = src.gpuResourceID._impl;
+    os_unfair_lock_lock(&lk);
     id<MTLTexture> v = nil;
-    for (int i = 0; i < 4 && !v; i++) if (views[i] && views[i].parentTexture == src) v = views[i];
-    if (!v && (v = [src newTextureViewWithPixelFormat:pf])) { if (views[next]) defer_obj_unref(views[next]); views[next] = v; next = (next + 1) & 3; }
-    pthread_mutex_unlock(&mu);
-    if (!v) { RED_ONCE(69, "present: cannot create a non-sRGB view of the sRGB swapchain texture (format %lu); presenting the decoded values", (unsigned long)src.pixelFormat); return src; }
+    for (int i = 0; i < 8 && !v; i++) if (views[i] && tags[i].parent == skey && tags[i].parent_rid == srid && tags[i].pf == pf) v = views[i];
+    if (!v && (v = [src newTextureViewWithPixelFormat:pf])) {
+        if (views[next]) defer_obj_unref(views[next]);
+        views[next] = v;
+        tags[next] = (present_raw_tag){skey, srid, pf};
+        next = (next + 1) & 7;
+    }
+    os_unfair_lock_unlock(&lk);
+    if (!v) { RED_ONCE(69, "present: cannot create a non-sRGB view of the sRGB swapchain texture (format %lu); presenting the decoded values", (unsigned long)spf); return src; }
     return v;
 }
 // Fence-safe 16-slot live present MTLTextureViewPool for direct sRGB swapchains (no AA / MetalFX):
@@ -36006,8 +36097,8 @@ void mem_census(const char *why) { @autoreleasepool {
     rmu_lock();
     uint64_t nreg = 0, nretired = 0;
     for (int i = 1; i < g_ntreg; i++) { treg_t *r = &g_treg[i]; if (!r->ok) continue; nreg++; nretired += r->retired;
-        void *vs[6] = {r->view, r->alt, r->im, r->alt2, r->im2, r->ffit};
-        for (int k = 0; k < 6; k++) if (vs[k]) { id<MTLTexture> b = census_base((__bridge id)vs[k]); if (!b) continue; [r->retired ? named_ret : named addObject:(__bridge id)(__bridge void *)b]; [keep addObject:b];
+        void *vs[7] = {r->view, r->alt, r->im, r->alt2, r->im2, r->ffit, r->tb2};
+        for (int k = 0; k < 7; k++) if (vs[k]) { id<MTLTexture> b = census_base((__bridge id)vs[k]); if (!b) continue; [r->retired ? named_ret : named addObject:(__bridge id)(__bridge void *)b]; [keep addObject:b];
             if (k == 0 && r->t.mem) { const void *key = r->t.mem; NSHashTable *set = [by_mem objectForKey:(__bridge id)key];
                 if (!set) { set = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality]; [by_mem setObject:set forKey:(__bridge id)key]; }
                 [set addObject:(__bridge id)(__bridge void *)b];

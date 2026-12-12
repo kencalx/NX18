@@ -18,6 +18,9 @@
 #include "hle.h"
 #include <math.h>
 #include <stdatomic.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size);
 void dm_guest_thread_join(void *tt);
@@ -171,19 +174,74 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
 }
 
 // ---------- effects, mixes, sink ----------
+static inline void sv_mix_add(float *o, const float *src, float g, int S) {
+#pragma STDC FP_CONTRACT OFF
+    int s = 0;
+#if defined(__aarch64__)
+    const float32x4_t vg = vdupq_n_f32(g);
+    for (; s + 8 <= S; s += 8) {
+        float32x4_t o0 = vld1q_f32(o + s), s0 = vld1q_f32(src + s);
+        float32x4_t o1 = vld1q_f32(o + s + 4), s1 = vld1q_f32(src + s + 4);
+        vst1q_f32(o + s, vaddq_f32(o0, vmulq_f32(s0, vg)));
+        vst1q_f32(o + s + 4, vaddq_f32(o1, vmulq_f32(s1, vg)));
+    }
+    for (; s + 4 <= S; s += 4)
+        vst1q_f32(o + s, vaddq_f32(vld1q_f32(o + s), vmulq_f32(vld1q_f32(src + s), vg)));
+#endif
+    for (; s < S; s++) o[s] += src[s] * g;
+}
 // The DSP side of an Aux buffer: its own read and write offsets at +0x40 / +0x44 of the info (the game's at +0 / +4: nn::audio::ReadAuxBuffer, sdk+0x1595bc), samples as int32
 static void aux_write(uint8_t *info, int32_t *ring, uint32_t cap, const float *src, int n, uint32_t at, uint32_t advance) {
     uint32_t w = (rd32(info + 0x44) + at) % cap;
-    for (int i = 0; i < n; i++, w = (w + 1) % cap) {
-        float x = src[i];
-        if (isnan(x)) x = 0.f;
-        ring[w] = x >= 2147483520.f ? INT32_MAX : x <= -2147483520.f ? INT32_MIN : (int32_t)lrintf(x);
+    int rem = n;
+    while (rem > 0) {
+        uint32_t avail = cap - w;
+        int span = (uint32_t)rem < avail ? rem : (int)avail;
+        int32_t *dst = ring + w;
+        int i = 0;
+#if defined(__aarch64__)
+        const float32x4_t vhi = vdupq_n_f32(2147483520.f);
+        const float32x4_t vlo = vdupq_n_f32(-2147483520.f);
+        const int32x4_t vimax = vdupq_n_s32(INT32_MAX);
+        const int32x4_t vimin = vdupq_n_s32(INT32_MIN);
+        for (; i + 4 <= span; i += 4) {
+            float32x4_t vx = vld1q_f32(src + i);
+            int32x4_t vi = vcvtnq_s32_f32(vx);
+            vi = vbslq_s32(vcgeq_f32(vx, vhi), vimax, vi);
+            vi = vbslq_s32(vcleq_f32(vx, vlo), vimin, vi);
+            vst1q_s32(dst + i, vi);
+        }
+#endif
+        for (; i < span; i++) {
+            float x = src[i];
+            if (isnan(x)) x = 0.f;
+            dst[i] = x >= 2147483520.f ? INT32_MAX : x <= -2147483520.f ? INT32_MIN : (int32_t)lrintf(x);
+        }
+        src += span;
+        rem -= span;
+        w += (uint32_t)span;
+        if (w == cap) w = 0;
     }
     if (advance) wr32(info + 0x44, (rd32(info + 0x44) + advance) % cap);
 }
 static void aux_read(uint8_t *info, const int32_t *ring, uint32_t cap, float *dst, int n, uint32_t at, uint32_t advance) {
     uint32_t rpos = (rd32(info + 0x40) + at) % cap;
-    for (int i = 0; i < n; i++, rpos = (rpos + 1) % cap) dst[i] = (float)ring[rpos];
+    int rem = n;
+    while (rem > 0) {
+        uint32_t avail = cap - rpos;
+        int span = (uint32_t)rem < avail ? rem : (int)avail;
+        const int32_t *src = ring + rpos;
+        int i = 0;
+#if defined(__aarch64__)
+        for (; i + 4 <= span; i += 4)
+            vst1q_f32(dst + i, vcvtq_f32_s32(vld1q_s32(src + i)));
+#endif
+        for (; i < span; i++) dst[i] = (float)src[i];
+        dst += span;
+        rem -= span;
+        rpos += (uint32_t)span;
+        if (rpos == cap) rpos = 0;
+    }
     if (advance) wr32(info + 0x40, (rd32(info + 0x40) + advance) % cap);
 }
 static void sv_effects(sv_rnd *r, int m, uint32_t id) {
@@ -216,7 +274,7 @@ static void sv_effects(sv_rnd *r, int m, uint32_t id) {
                 int in = d[c], out = d[0x18 + c]; float g = rdf(d + 0x30 + 4 * c);
                 if (in >= nb || out >= nb) continue;
                 float *o = mb_of(r, m, out); const float *i0 = mb_of(r, m, in);
-                for (int s = 0; s < S; s++) o[s] += i0[s] * g;
+                sv_mix_add(o, i0, g, S);
             }
         } else if (type >= 3 && type <= 6) {   // delay, reverb, I3DL2 reverb, biquad: the dry signal
             if (!on) continue;
@@ -230,6 +288,7 @@ static void sv_effects(sv_rnd *r, int m, uint32_t id) {
 // 2 circular buffer), +1 in use, +4 node ID, the device's from +0x20 (SinkManager::UpdateSinkInParameter, sdk+0x15d6e0): its name, +0x120 input count, +0x124 six input buffers,
 // +0x12b down-mix parameters set, +0x12c the four (front, centre, LFE, back)
 static void sv_render(sv_rnd *r, int16_t *dst) {
+#pragma STDC FP_CONTRACT OFF
     int S = r->samples;
     memset(dst, 0, sizeof(int16_t) * 2 * (size_t)S);
     if (!r->mb || r->nmix <= 0) return;
@@ -260,7 +319,7 @@ static void sv_render(sv_rnd *r, int16_t *dst) {
             for (int a = 0; a < nb; a++) for (int b = 0; b < tb; b++) {
                 float g = vol * rdf(m + 0x24 + 4 * (a * MIXBUF + b)); if (g == 0) continue;
                 const float *src = mb_of(r, i, a); float *o = mb_of(r, t, b);
-                for (int s = 0; s < S; s++) o[s] += src[s] * g;
+                sv_mix_add(o, src, g, S);
             }
         }
     if (fin < 0) return;
@@ -272,14 +331,52 @@ static void sv_render(sv_rnd *r, int16_t *dst) {
         const uint8_t *sk = r->sink + (size_t)k * SINK_IN;
         if (!sk[1]) continue;
         if (sk[0] != 1) { sv_red(r, 13, "a circular buffer sink is not filled", sk[0]); continue; }
-        int n = (int)rd32(sk + 0x120), in[6];
+        int n = (int)rd32(sk + 0x120);
         if (n < 1 || n > 6) continue;
-        for (int c = 0; c < n; c++) in[c] = sk[0x124 + c] < fb ? sk[0x124 + c] : -1;
+        const float *chp[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+        for (int c = 0; c < n; c++) chp[c] = sk[0x124 + c] < fb ? mb_of(r, fin, sk[0x124 + c]) : NULL;
         float co[4] = {1.f, 0.707f, 0.251f, 0.707f};   // front, centre, LFE, back
         if (sk[0x12b]) for (int c = 0; c < 4; c++) co[c] = rdf(sk + 0x12c + 4 * c);
-        for (int s = 0; s < S; s++) {
+        int s = 0;
+#if defined(__aarch64__)
+        const float32x4_t vfv = vdupq_n_f32(fv);
+        const float32x4_t vzero = vdupq_n_f32(0.f);
+        const float32x4_t vmin = vdupq_n_f32(-32768.f);
+        const float32x4_t vmax = vdupq_n_f32(32767.f);
+        const float32x4_t vc0 = vdupq_n_f32(co[0]), vc1 = vdupq_n_f32(co[1]), vc2 = vdupq_n_f32(co[2]), vc3 = vdupq_n_f32(co[3]);
+        for (; s + 4 <= S; s += 4) {
+            float32x4_t vL, vR;
+            if (n == 1) {
+                vL = chp[0] ? vmulq_f32(vld1q_f32(chp[0] + s), vfv) : vzero;
+                vR = vL;
+            } else if (n < 6) {
+                vL = chp[0] ? vmulq_f32(vld1q_f32(chp[0] + s), vfv) : vzero;
+                vR = chp[1] ? vmulq_f32(vld1q_f32(chp[1] + s), vfv) : vzero;
+            } else {
+                float32x4_t c0 = chp[0] ? vmulq_f32(vld1q_f32(chp[0] + s), vfv) : vzero;
+                float32x4_t c1 = chp[1] ? vmulq_f32(vld1q_f32(chp[1] + s), vfv) : vzero;
+                float32x4_t c2 = chp[2] ? vmulq_f32(vld1q_f32(chp[2] + s), vfv) : vzero;
+                float32x4_t c3 = chp[3] ? vmulq_f32(vld1q_f32(chp[3] + s), vfv) : vzero;
+                float32x4_t c4 = chp[4] ? vmulq_f32(vld1q_f32(chp[4] + s), vfv) : vzero;
+                float32x4_t c5 = chp[5] ? vmulq_f32(vld1q_f32(chp[5] + s), vfv) : vzero;
+                float32x4_t mid2 = vmulq_f32(c2, vc1);
+                float32x4_t mid3 = vmulq_f32(c3, vc2);
+                vL = vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(c0, vc0), mid2), mid3), vmulq_f32(c4, vc3));
+                vR = vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(c1, vc0), mid2), mid3), vmulq_f32(c5, vc3));
+            }
+            vL = vbslq_f32(vceqq_f32(vL, vL), vL, vzero);
+            vR = vbslq_f32(vceqq_f32(vR, vR), vR, vzero);
+            vL = vminq_f32(vmaxq_f32(vL, vmin), vmax);
+            vR = vminq_f32(vmaxq_f32(vR, vmin), vmax);
+            int16x4x2_t pair;
+            pair.val[0] = vqmovn_s32(vcvtnq_s32_f32(vL));
+            pair.val[1] = vqmovn_s32(vcvtnq_s32_f32(vR));
+            vst2_s16(dst + 2 * s, pair);
+        }
+#endif
+        for (; s < S; s++) {
             float ch[6] = {0};
-            for (int c = 0; c < n; c++) if (in[c] >= 0) ch[c] = mb_of(r, fin, in[c])[s] * fv;
+            for (int c = 0; c < n; c++) if (chp[c]) ch[c] = chp[c][s] * fv;
             float L, R;
             if (n == 1) L = R = ch[0];
             else if (n < 6) { L = ch[0]; R = ch[1]; }
@@ -386,6 +483,18 @@ static void sv_to_48k(sv_rnd *r, int16_t *dst) {   // a renderer below 48 kHz (3
     r->up_pos = next_pos < 1e-12 ? 0.0 : next_pos;
     r->up_last[0] = r->frame[2 * (r->samples - 1)]; r->up_last[1] = r->frame[2 * (r->samples - 1) + 1];
 }
+static int sv_frame_loud(const int16_t *frame, int n) {
+    int k = 0;
+    uint16_t loud = 0;
+#if defined(__aarch64__)
+    uint16x8_t acc = vdupq_n_u16(0);
+    for (; k + 8 <= n; k += 8)
+        acc = vorrq_u16(acc, vreinterpretq_u16_s16(vld1q_s16(frame + k)));
+    loud = vmaxvq_u16(acc);
+#endif
+    for (; k < n; k++) loud |= (uint16_t)frame[k];
+    return loud != 0;
+}
 static void sv_render_main(void *arg) {
     sv_rnd *r = arg;
     void *out = dm_pcmout_open(2);
@@ -407,7 +516,7 @@ static void sv_render_main(void *arg) {
         if (started) sv_render(r, r->frame); else memset(r->frame, 0, sizeof(int16_t) * 2 * (size_t)r->samples);
         pthread_mutex_unlock(&r->mu);
         sv_to_48k(r, (int16_t *)b->ptr);
-        uint64_t loud = 0; for (int k = 0; k < 2 * r->samples; k++) loud |= (uint16_t)r->frame[k];
+        int loud = sv_frame_loud(r->frame, 2 * r->samples);
         uint64_t f = atomic_fetch_add(&r->frames, 1) + 1; if (loud) atomic_fetch_add(&r->loud, 1);
         if (f == 200 || f == 2000 || f % 12000 == 0) LOG("audren:u: %llu frames rendered, %llu of them not silent", (unsigned long long)f, (unsigned long long)atomic_load(&r->loud));
         b->size = (uint64_t)n * 4;

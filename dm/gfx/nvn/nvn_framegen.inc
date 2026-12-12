@@ -714,9 +714,110 @@ static id<MTLTexture> g_fg_me_m1_ml;
 static NSUInteger g_fg_ml_w1, g_fg_ml_h1, g_fg_ml_in_stride, g_fg_ml_out_stride;
 static int g_fg_ml_init_state;   // 0 uninit, 1 ok, 2 failed
 static _Atomic uint64_t g_fg_ml_runs, g_fg_ml_still_skips, g_fg_ml_deadline_skips;
-static id<MTLTextureViewPool> g_fg_tvp;   // dedicated 3-slot display-link view pool for sRGB col_raw (indexed by ai)
+enum { FG_OUT_RING = 3, FG_TVP_WAYS = 4, FG_TVP_SLOTS = 16, FG_TEX_TAG_N = 4 };
+_Static_assert(FG_OUT_RING * FG_TVP_WAYS <= FG_TVP_SLOTS, "g_fg_tvp slots must fit FG_OUT_RING * FG_TVP_WAYS");
+typedef struct { const void *tex; uint64_t tex_rid; MTLPixelFormat pf; MTLResourceID view_rid; uint32_t stamp; } fg_tvp_tag_t;
+typedef struct { uint32_t w, h; MTLPixelFormat pf, raw_pf; MTLTextureUsage usage; MTLResourceID rid, raw_rid; } fg_owned_tag_t;
+typedef struct { const void *ptr; uint64_t rid; uint32_t w, h; MTLPixelFormat pf; MTLTextureType tt; MTLTextureUsage usage; } fg_tex_tag_t;
+typedef struct {
+    uint32_t l0w, l0h, l1w, l1h, l2w, l2h, iw, ih;
+    MTLTextureUsage mot_use;
+    MTLResourceID l0_rid[2], l1_rid[2], l2_rid[2], m2_rid[2], m1_rid, mot_rid;
+    uint32_t m1_ml_w, m1_ml_h;
+    MTLResourceID m1_ml_rid;
+    uint64_t stat_gpu[FG_OUT_RING], u_gpu[FG_OUT_RING];
+    void *stat_ptr[FG_OUT_RING], *u_ptr[FG_OUT_RING];
+} fg_me_tag_t;
+static id<MTLTextureViewPool> g_fg_tvp;   // dedicated 16-slot (3x4 partitioned) display-link view pool for sRGB col_raw (indexed by ai * 4 + way)
 static MTLTextureViewDescriptor *g_fg_tvp_desc;
-static _Atomic uint64_t g_fg_tvp_hits;
+static fg_tvp_tag_t g_fg_tvp_tag[FG_OUT_RING][FG_TVP_WAYS];
+static uint32_t g_fg_tvp_clock;
+static _Atomic uint64_t g_fg_tvp_hits, g_fg_tvp_cache_hits, g_fg_tvp_cache_misses;
+static fg_owned_tag_t g_fg_out_tag, g_fg_in_tag, g_fg_win_tag;
+static fg_tex_tag_t g_fg_src_tag[FG_TEX_TAG_N], g_fg_dep_tag[FG_TEX_TAG_N];
+static uint32_t g_fg_src_tag_next, g_fg_dep_tag_next;
+static fg_me_tag_t g_fg_me_tag;
+static struct { const void *fi; MTLTextureUsage out_u, col_u, mot_u; } g_fg_fi_usage_tag;
+static MTLResourceID g_fg_me_samp_rid;
+static uint64_t g_fg_mpp_wbuf_gpu;
+static uint64_t g_fg_res_need;
+static inline const fg_tex_tag_t *fg_tex_tag_get(fg_tex_tag_t cache[FG_TEX_TAG_N], uint32_t *next_slot, id<MTLTexture> t) {
+    if (!t) return NULL;
+    const void *p = (__bridge const void *)t;
+    uint64_t rid = t.gpuResourceID._impl;
+    if (rid != 0) {
+        for (int i = 0; i < FG_TEX_TAG_N; i++) {
+            if (cache[i].ptr == p && cache[i].rid == rid) return &cache[i];
+        }
+    }
+    uint32_t slot = (*next_slot)++ & (FG_TEX_TAG_N - 1u);
+    cache[slot] = (fg_tex_tag_t){
+        .ptr = p, .rid = rid,
+        .w = (uint32_t)t.width, .h = (uint32_t)t.height,
+        .pf = t.pixelFormat, .tt = t.textureType, .usage = t.usage,
+    };
+    return &cache[slot];
+}
+static inline int fg_crop_rect(uint32_t sw, uint32_t sh, const int crop[4], NSUInteger r[4]) {
+    r[0] = 0; r[1] = 0; r[2] = sw; r[3] = sh;
+    if (!crop || !(crop[2] || crop[3])) return 1;
+    if (crop[0] < 0 || crop[1] < 0 || crop[2] <= 0 || crop[3] <= 0 ||
+        (uint64_t)crop[0] + (uint64_t)crop[2] > sw || (uint64_t)crop[1] + (uint64_t)crop[3] > sh) {
+        MLOG("[RED] present crop out of bounds: %d,%d %dx%d / source texture %ux%u", crop[0], crop[1], crop[2], crop[3], sw, sh);
+        return 0;
+    }
+    r[0] = (NSUInteger)crop[0]; r[1] = (NSUInteger)crop[1]; r[2] = (NSUInteger)crop[2]; r[3] = (NSUInteger)crop[3];
+    return 1;
+}
+static inline MTLResourceID fg_tvp_cached_view_rid(int ai, id<MTLTexture> tex, uint64_t trid, MTLPixelFormat pf) {
+    if (ai < 0 || ai >= FG_OUT_RING || !tex) return (MTLResourceID){0};
+    if (!g_fg_tvp) {
+        MTLResourceViewPoolDescriptor *vpd = [MTLResourceViewPoolDescriptor new];
+        vpd.resourceViewCount = FG_TVP_SLOTS;
+        vpd.label = @"framegen col_raw tvp";
+        NSError *ve = nil;
+        g_fg_tvp = [g_dev newTextureViewPoolWithDescriptor:vpd error:&ve];
+        memset(g_fg_tvp_tag, 0, sizeof g_fg_tvp_tag);
+        g_fg_tvp_clock = 0;
+        if (!g_fg_tvp) return (MTLResourceID){0};
+    }
+    const void *tp = (__bridge const void *)tex;
+    fg_tvp_tag_t *row = g_fg_tvp_tag[ai];
+    int empty = -1, victim = 0;
+    uint32_t oldest = UINT32_MAX;
+    for (int way = 0; way < FG_TVP_WAYS; way++) {
+        if (row[way].tex == tp && row[way].tex_rid == trid && trid != 0 && row[way].pf == pf && row[way].view_rid._impl != 0) {
+            if (++g_fg_tvp_clock == 0) g_fg_tvp_clock = 1;
+            row[way].stamp = g_fg_tvp_clock;
+            atomic_fetch_add_explicit(&g_fg_tvp_hits, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_fg_tvp_cache_hits, 1, memory_order_relaxed);
+            return row[way].view_rid;
+        }
+        if (row[way].view_rid._impl == 0) {
+            if (empty < 0) empty = way;
+        } else if (row[way].stamp < oldest) {
+            oldest = row[way].stamp;
+            victim = way;
+        }
+    }
+    int way = empty >= 0 ? empty : victim;
+    if (!g_fg_tvp_desc) g_fg_tvp_desc = [MTLTextureViewDescriptor new];
+    g_fg_tvp_desc.pixelFormat = pf;
+    g_fg_tvp_desc.textureType = tex.textureType;
+    g_fg_tvp_desc.levelRange = NSMakeRange(0, tex.mipmapLevelCount);
+    g_fg_tvp_desc.sliceRange = NSMakeRange(0, tex.arrayLength);
+    g_fg_tvp_desc.swizzle = MTLTextureSwizzleChannelsDefault;
+    MTLResourceID rid = [g_fg_tvp setTextureView:tex descriptor:g_fg_tvp_desc atIndex:(NSUInteger)(ai * FG_TVP_WAYS + way)];
+    if (++g_fg_tvp_clock == 0) g_fg_tvp_clock = 1;
+    row[way] = (fg_tvp_tag_t){ .tex = tp, .tex_rid = trid, .pf = pf, .view_rid = rid, .stamp = g_fg_tvp_clock };
+    atomic_fetch_add_explicit(&g_fg_tvp_hits, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fg_tvp_cache_misses, 1, memory_order_relaxed);
+    return rid;
+}
+static inline MTLResourceID fg_tvp_cached_view(int ai, id<MTLTexture> tex, MTLPixelFormat pf) {
+    if (!tex) return (MTLResourceID){0};
+    return fg_tvp_cached_view_rid(ai, tex, tex.gpuResourceID._impl, pf);
+}
 static id<MTLTexture> g_fg_me_l0[2], g_fg_me_l1[2], g_fg_me_l2[2];
 static id<MTLTexture> g_fg_me_m2[2], g_fg_me_m1, g_fg_me_mot;
 static id<MTLBuffer> g_fg_me_stat[3], g_fg_me_u[3];
@@ -777,7 +878,7 @@ static int fg_me_init(void) {
     }
     g_fg_me_pso_pyr = psos[0]; g_fg_me_pso_coarse = psos[1];
     g_fg_me_pso_refine = psos[2]; g_fg_me_pso_up = psos[3]; g_fg_me_pso_guard = psos[4];
-    g_fg_me_at = at; g_fg_me_samp = samp; g_fg_me_init_state = 1;
+    g_fg_me_at = at; g_fg_me_samp = samp; g_fg_me_samp_rid = samp.gpuResourceID; g_fg_me_init_state = 1;
     MLOG("frame generation: host Metal 4 GPU hierarchical luma+depth motion estimator & scene-cut guard initialized (DM_FRAMEGEN_HOST_MOTION=1)");
     return 1;
 }
@@ -790,28 +891,79 @@ static id<MTLTexture> fg_me_tex(id<MTLTexture> old, MTLPixelFormat pf, NSUIntege
     if (t) { t.label = label; res_add(t); }
     return t;
 }
+static inline int fg_me_ensure_m1_ml(NSUInteger w1, NSUInteger h1) {
+    if (g_fg_me_m1_ml && g_fg_me_tag.m1_ml_w == w1 && g_fg_me_tag.m1_ml_h == h1) return 1;
+    MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    g_fg_me_m1_ml = fg_me_tex(g_fg_me_m1_ml, MTLPixelFormatRG16Float, w1, h1, rw, @"framegen me m1 ml");
+    if (g_fg_me_m1_ml) {
+        g_fg_me_tag.m1_ml_w = (uint32_t)w1;
+        g_fg_me_tag.m1_ml_h = (uint32_t)h1;
+        g_fg_me_tag.m1_ml_rid = g_fg_me_m1_ml.gpuResourceID;
+        return 1;
+    }
+    g_fg_me_tag.m1_ml_w = 0; g_fg_me_tag.m1_ml_h = 0; g_fg_me_tag.m1_ml_rid = (MTLResourceID){0};
+    return 0;
+}
 static int fg_me_ensure_res(NSUInteger w0, NSUInteger h0, NSUInteger w1, NSUInteger h1, NSUInteger w2, NSUInteger h2, NSUInteger iw, NSUInteger ih, MTLTextureUsage mot_use, int ai) {
     MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    if (!g_fg_me_l0[0] || g_fg_me_l0[0].width != w0 || g_fg_me_l0[0].height != h0) g_fg_me_prev_valid = 0;
-    if (!g_fg_me_m2[0] || g_fg_me_m2[0].width != w2 || g_fg_me_m2[0].height != h2) g_fg_me_m2_valid = 0;
-    for (int i = 0; i < 2; i++) {
-        g_fg_me_l0[i] = fg_me_tex(g_fg_me_l0[i], MTLPixelFormatR8Unorm, w0, h0, rw, @"framegen me l0");
-        g_fg_me_l1[i] = fg_me_tex(g_fg_me_l1[i], MTLPixelFormatR8Unorm, w1, h1, rw, @"framegen me l1");
-        g_fg_me_l2[i] = fg_me_tex(g_fg_me_l2[i], MTLPixelFormatR8Unorm, w2, h2, rw, @"framegen me l2");
-        g_fg_me_m2[i] = fg_me_tex(g_fg_me_m2[i], MTLPixelFormatRG16Float, w2, h2, rw, @"framegen me m2");
+    MTLTextureUsage want_mot_use = mot_use | rw;
+    int pyr_ok = g_fg_me_l0[0] && g_fg_me_l0[1] && g_fg_me_l1[0] && g_fg_me_l1[1] && g_fg_me_l2[0] && g_fg_me_l2[1]
+              && g_fg_me_m2[0] && g_fg_me_m2[1] && g_fg_me_m1 && g_fg_me_mot
+              && g_fg_me_tag.l0w == w0 && g_fg_me_tag.l0h == h0
+              && g_fg_me_tag.l1w == w1 && g_fg_me_tag.l1h == h1
+              && g_fg_me_tag.l2w == w2 && g_fg_me_tag.l2h == h2
+              && g_fg_me_tag.iw == iw && g_fg_me_tag.ih == ih
+              && (g_fg_me_tag.mot_use & want_mot_use) == want_mot_use;
+    if (!pyr_ok) {
+        if (!g_fg_me_l0[0] || g_fg_me_tag.l0w != w0 || g_fg_me_tag.l0h != h0) g_fg_me_prev_valid = 0;
+        if (!g_fg_me_m2[0] || g_fg_me_tag.l2w != w2 || g_fg_me_tag.l2h != h2) g_fg_me_m2_valid = 0;
+        for (int i = 0; i < 2; i++) {
+            g_fg_me_l0[i] = fg_me_tex(g_fg_me_l0[i], MTLPixelFormatR8Unorm, w0, h0, rw, @"framegen me l0");
+            g_fg_me_l1[i] = fg_me_tex(g_fg_me_l1[i], MTLPixelFormatR8Unorm, w1, h1, rw, @"framegen me l1");
+            g_fg_me_l2[i] = fg_me_tex(g_fg_me_l2[i], MTLPixelFormatR8Unorm, w2, h2, rw, @"framegen me l2");
+            g_fg_me_m2[i] = fg_me_tex(g_fg_me_m2[i], MTLPixelFormatRG16Float, w2, h2, rw, @"framegen me m2");
+        }
+        g_fg_me_m1 = fg_me_tex(g_fg_me_m1, MTLPixelFormatRG16Float, w1, h1, rw, @"framegen me m1");
+        g_fg_me_mot = fg_me_tex(g_fg_me_mot, MTLPixelFormatRG16Float, iw, ih, want_mot_use, @"framegen me mot");
+        if (g_fg_me_l0[0] && g_fg_me_l0[1] && g_fg_me_l1[0] && g_fg_me_l1[1] && g_fg_me_l2[0] && g_fg_me_l2[1]
+            && g_fg_me_m2[0] && g_fg_me_m2[1] && g_fg_me_m1 && g_fg_me_mot) {
+            g_fg_me_tag.l0w = (uint32_t)w0; g_fg_me_tag.l0h = (uint32_t)h0;
+            g_fg_me_tag.l1w = (uint32_t)w1; g_fg_me_tag.l1h = (uint32_t)h1;
+            g_fg_me_tag.l2w = (uint32_t)w2; g_fg_me_tag.l2h = (uint32_t)h2;
+            g_fg_me_tag.iw = (uint32_t)iw; g_fg_me_tag.ih = (uint32_t)ih;
+            g_fg_me_tag.mot_use = g_fg_me_mot.usage;
+            for (int i = 0; i < 2; i++) {
+                g_fg_me_tag.l0_rid[i] = g_fg_me_l0[i].gpuResourceID;
+                g_fg_me_tag.l1_rid[i] = g_fg_me_l1[i].gpuResourceID;
+                g_fg_me_tag.l2_rid[i] = g_fg_me_l2[i].gpuResourceID;
+                g_fg_me_tag.m2_rid[i] = g_fg_me_m2[i].gpuResourceID;
+            }
+            g_fg_me_tag.m1_rid = g_fg_me_m1.gpuResourceID;
+            g_fg_me_tag.mot_rid = g_fg_me_mot.gpuResourceID;
+            pyr_ok = 1;
+        } else {
+            g_fg_me_tag.l0w = g_fg_me_tag.l0h = g_fg_me_tag.l2w = g_fg_me_tag.l2h = 0;
+        }
     }
-    g_fg_me_m1 = fg_me_tex(g_fg_me_m1, MTLPixelFormatRG16Float, w1, h1, rw, @"framegen me m1");
-    g_fg_me_mot = fg_me_tex(g_fg_me_mot, MTLPixelFormatRG16Float, iw, ih, mot_use | rw, @"framegen me mot");
     if (!g_fg_me_stat[ai]) {
         g_fg_me_stat[ai] = [g_dev newBufferWithLength:sizeof(fg_me_stat) options:MTLResourceStorageModeShared];
-        if (g_fg_me_stat[ai]) { g_fg_me_stat[ai].label = @"framegen me stat"; res_add(g_fg_me_stat[ai]); }
+        if (g_fg_me_stat[ai]) {
+            g_fg_me_stat[ai].label = @"framegen me stat";
+            res_add(g_fg_me_stat[ai]);
+            g_fg_me_tag.stat_gpu[ai] = g_fg_me_stat[ai].gpuAddress;
+            g_fg_me_tag.stat_ptr[ai] = g_fg_me_stat[ai].contents;
+        }
     }
     if (!g_fg_me_u[ai]) {
         g_fg_me_u[ai] = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
-        if (g_fg_me_u[ai]) { g_fg_me_u[ai].label = @"framegen me params"; res_add(g_fg_me_u[ai]); }
+        if (g_fg_me_u[ai]) {
+            g_fg_me_u[ai].label = @"framegen me params";
+            res_add(g_fg_me_u[ai]);
+            g_fg_me_tag.u_gpu[ai] = g_fg_me_u[ai].gpuAddress;
+            g_fg_me_tag.u_ptr[ai] = g_fg_me_u[ai].contents;
+        }
     }
-    return g_fg_me_l0[0] && g_fg_me_l0[1] && g_fg_me_l1[0] && g_fg_me_l1[1] && g_fg_me_l2[0] && g_fg_me_l2[1]
-        && g_fg_me_m2[0] && g_fg_me_m2[1] && g_fg_me_m1 && g_fg_me_mot && g_fg_me_stat[ai] && g_fg_me_u[ai];
+    return pyr_ok && g_fg_me_stat[ai] && g_fg_me_u[ai];
 }
 // Initialize inline Metal 4.1 MPPTensorOpsConvolution2d L1 flow refiner PSO + resident 8 KB FP16 HWIO weights buffer
 static int fg_mpp_init(void) {
@@ -842,6 +994,7 @@ static int fg_mpp_init(void) {
     res_commit();
     g_fg_me_pso_mpp_flow = pso;
     g_fg_mpp_wbuf = wbuf;
+    g_fg_mpp_wbuf_gpu = wbuf.gpuAddress;
     g_fg_mpp_init_state = 1;
     MLOG("frame generation: inline Metal 4.1 MPPTensorOpsConvolution2d L1 flow refiner initialized (%u FP16 weights, %lu B resident)",
          FG_MPP_WEIGHT_HALFS, (unsigned long)wbytes);
@@ -961,8 +1114,7 @@ static int fg_ml_ensure_res(NSUInteger w1, NSUInteger h1, int ai) {
         g_fg_ml_pso = pso; g_fg_ml_heap = heap;
         g_fg_ml_w1 = w1; g_fg_ml_h1 = h1; g_fg_ml_in_stride = s1; g_fg_ml_out_stride = s1;
     }
-    MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    g_fg_me_m1_ml = fg_me_tex(g_fg_me_m1_ml, MTLPixelFormatRG16Float, w1, h1, rw, @"framegen me m1 ml");
+    if (!fg_me_ensure_m1_ml(w1, h1)) return 0;
     if (!g_fg_ml_in_ten[ai] && !fg_ml_make_tensor_slot(w1, h1, s1, 6, &g_fg_ml_in_buf[ai], &g_fg_ml_in_ten[ai], @"framegen coreai in")) return 0;
     if (!g_fg_ml_out_ten[ai] && !fg_ml_make_tensor_slot(w1, h1, s1, 3, &g_fg_ml_out_buf[ai], &g_fg_ml_out_ten[ai], @"framegen coreai out")) return 0;
     return g_fg_ml_pso && g_fg_ml_heap && g_fg_me_m1_ml && g_fg_ml_in_buf[ai] && g_fg_ml_in_ten[ai] && g_fg_ml_out_buf[ai] && g_fg_ml_out_ten[ai];
@@ -1042,6 +1194,13 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
     if (g_fg_ml_heap) { b += (int64_t)g_fg_ml_heap.currentAllocatedSize; res_remove(g_fg_ml_heap); g_fg_ml_heap = nil; }
     g_fg_ml_pso = nil; g_fg_ml_w1 = g_fg_ml_h1 = g_fg_ml_in_stride = g_fg_ml_out_stride = 0;
     g_fg_tvp = nil; g_fg_tvp_desc = nil;
+    memset(g_fg_tvp_tag, 0, sizeof g_fg_tvp_tag); g_fg_tvp_clock = 0;
+    g_fg_out_tag = (fg_owned_tag_t){0}; g_fg_in_tag = (fg_owned_tag_t){0}; g_fg_win_tag = (fg_owned_tag_t){0};
+    memset(g_fg_src_tag, 0, sizeof g_fg_src_tag); g_fg_src_tag_next = 0;
+    memset(g_fg_dep_tag, 0, sizeof g_fg_dep_tag); g_fg_dep_tag_next = 0;
+    g_fg_me_tag = (fg_me_tag_t){0};
+    g_fg_fi_usage_tag.fi = NULL;
+    g_fg_res_need = 0;
     g_fg_me_prev_valid = 0; g_fg_me_prev_slot = 0; g_fg_me_m2_valid = 0; g_fg_me_prev_ticket = 0;
     atomic_store_explicit(&g_fg_cut_reset, 0, memory_order_relaxed);
     atomic_store_explicit(&g_fg_me_prev_still, 0, memory_order_relaxed);
@@ -1395,11 +1554,13 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     fg_cap c = {0}; fg_cap *s = it->fg_v ? &g_fg_cap[it->fg_v % FG_RING] : NULL;
     if (s) { os_unfair_lock_lock(&g_fg_lk); if (s->v == it->fg_v) { c = *s; s->busy = 1; } else in.stale = 1; os_unfair_lock_unlock(&g_fg_lk); }
     NSUInteger r[4] = {0}, key[8] = {0}, eff_key[8] = {0};
+    const fg_tex_tag_t *src_t = NULL, *dep_t = NULL;
     if (src && c.v) {
         in.depth = c.dep != nil; in.motion = c.mot != nil; in.reset = c.reset;
         if (atomic_exchange_explicit(&g_fg_cut_reset, 0, memory_order_relaxed)) in.reset = 1;
-        in.crop_full = present_crop_rect(src, it->crop, r);   // a valid crop (a partial one is copied out first, below)
-        NSUInteger k[8] = {src.pixelFormat, r[2], r[3], c.key[0], c.key[1], c.key[2], c.key[3], c.key[4]}; memcpy(key, k, sizeof key);
+        src_t = fg_tex_tag_get(g_fg_src_tag, &g_fg_src_tag_next, src);
+        in.crop_full = fg_crop_rect(src_t->w, src_t->h, it->crop, r);   // a valid crop (a partial one is copied out first, below)
+        NSUInteger k[8] = {src_t->pf, r[2], r[3], c.key[0], c.key[1], c.key[2], c.key[3], c.key[4]}; memcpy(key, k, sizeof key);
         os_unfair_lock_lock(&g_fg_lk);
         fg_fi_target_key_locked(key, eff_key);
         os_unfair_lock_unlock(&g_fg_lk);
@@ -1422,7 +1583,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     fg_status();
     if (!o.gen) { if (s) { os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); } return 0; }
     // G's own command allocators (three, used in turn), so the real frames keep theirs by ticket (present_now)
-    int ai = (int)(g_fg_n++ % 3);
+    int ai = (int)(g_fg_n++ % FG_OUT_RING);
+    uint64_t fg_tseq0 = t_res_add_seq;
     if (!g_fg_alloc[ai]) {
         g_fg_alloc[ai] = [g_dev newCommandAllocator]; g_fg_cb[ai] = [g_dev newCommandBuffer];
         g_fg_uv[ai] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UV_FLOATS options:MTLResourceStorageModeShared]; res_add(g_fg_uv[ai]);
@@ -1431,42 +1593,73 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     // (the interpolator maps its content rectangle onto the whole of its colour and output). G is then copied back to the crop's place in a texture of the window texture's
     // size and presented with the frame's own crop, so the present pass sees G as it sees the real frames: the MetalFX present scaler, whose input is the window texture's
     // size (fx_input_size), and the crop's statistics are not made over at every generated frame
-    int partial = r[0] || r[1] || r[2] != src.width || r[3] != src.height;
-    int want_host_me = c.is_zero_mot && fg_host_motion_on() && c.dep && c.dep.textureType == MTLTextureType2D && mtl_fmt_depth(c.dep.pixelFormat);
-    MTLPixelFormat out_lin = pf_srgb_linear(src.pixelFormat);
+    uint32_t src_w = src_t->w, src_h = src_t->h;
+    MTLPixelFormat src_pf = src_t->pf;
+    MTLResourceID src_rid = (MTLResourceID){src_t->rid};
+    int partial = r[0] || r[1] || r[2] != src_w || r[3] != src_h;
+    dep_t = c.dep ? fg_tex_tag_get(g_fg_dep_tag, &g_fg_dep_tag_next, c.dep) : NULL;
+    int want_host_me = c.is_zero_mot && fg_host_motion_on() && dep_t && dep_t->tt == MTLTextureType2D && mtl_fmt_depth(dep_t->pf);
+    MTLPixelFormat out_lin = pf_srgb_linear(src_pf);
     int out_need_view = want_host_me && out_lin != MTLPixelFormatInvalid;
-    MTLTextureUsage out_use = fi.outputTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | (want_host_me ? MTLTextureUsageShaderWrite : 0);
-    if (!g_fg_out || !g_fg_out_raw || g_fg_out.width != r[2] || g_fg_out.height != r[3] || g_fg_out.pixelFormat != src.pixelFormat || (g_fg_out_raw.usage & out_use) != out_use) {
+    MTLPixelFormat out_raw_pf = out_need_view ? out_lin : src_pf;
+    if (g_fg_fi_usage_tag.fi != (__bridge const void *)fi) {
+        g_fg_fi_usage_tag.fi = (__bridge const void *)fi;
+        g_fg_fi_usage_tag.out_u = fi.outputTextureUsage;
+        g_fg_fi_usage_tag.col_u = fi.colorTextureUsage;
+        g_fg_fi_usage_tag.mot_u = fi.motionTextureUsage;
+    }
+    MTLTextureUsage out_use = g_fg_fi_usage_tag.out_u | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | (want_host_me ? MTLTextureUsageShaderWrite : 0);
+    if (!g_fg_out || !g_fg_out_raw || g_fg_out_tag.w != r[2] || g_fg_out_tag.h != r[3] || g_fg_out_tag.pf != src_pf || g_fg_out_tag.raw_pf != out_raw_pf || (g_fg_out_tag.usage & out_use) != out_use) {
         if (g_fg_out_raw) defer_obj_release(g_fg_out_raw);
-        g_fg_out = nil; g_fg_out_raw = nil;
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_need_view ? out_lin : src.pixelFormat width:r[2] height:r[3] mipmapped:NO];
+        g_fg_out = nil; g_fg_out_raw = nil; g_fg_out_tag = (fg_owned_tag_t){0};
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_raw_pf width:r[2] height:r[3] mipmapped:NO];
         d.storageMode = MTLStorageModePrivate; d.usage = out_use;
         g_fg_out_raw = [g_dev newTextureWithDescriptor:d];
         if (g_fg_out_raw) {
             g_fg_out_raw.label = @"framegen output"; res_add(g_fg_out_raw);
-            g_fg_out = out_need_view ? [g_fg_out_raw newTextureViewWithPixelFormat:src.pixelFormat] : g_fg_out_raw;
+            g_fg_out = out_need_view ? [g_fg_out_raw newTextureViewWithPixelFormat:src_pf] : g_fg_out_raw;
+            if (g_fg_out) {
+                g_fg_out_tag = (fg_owned_tag_t){
+                    .w = (uint32_t)r[2], .h = (uint32_t)r[3],
+                    .pf = src_pf, .raw_pf = out_raw_pf, .usage = g_fg_out_raw.usage,
+                    .rid = g_fg_out.gpuResourceID, .raw_rid = g_fg_out_raw.gpuResourceID,
+                };
+            }
         }
     }
-    if (partial && (!g_fg_in || g_fg_in.width != r[2] || g_fg_in.height != r[3] || g_fg_in.pixelFormat != src.pixelFormat)) {
+    if (partial && (!g_fg_in || g_fg_in_tag.w != r[2] || g_fg_in_tag.h != r[3] || g_fg_in_tag.pf != src_pf)) {
         if (g_fg_in) defer_obj_release(g_fg_in);
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:r[2] height:r[3] mipmapped:NO];
-        d.storageMode = MTLStorageModePrivate; d.usage = fi.colorTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-        g_fg_in = [g_dev newTextureWithDescriptor:d]; g_fg_in.label = @"framegen crop"; res_add(g_fg_in);
+        g_fg_in = nil; g_fg_in_tag = (fg_owned_tag_t){0};
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src_pf width:r[2] height:r[3] mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate; d.usage = g_fg_fi_usage_tag.col_u | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        g_fg_in = [g_dev newTextureWithDescriptor:d];
+        if (g_fg_in) {
+            g_fg_in.label = @"framegen crop"; res_add(g_fg_in);
+            g_fg_in_tag = (fg_owned_tag_t){ .w = (uint32_t)r[2], .h = (uint32_t)r[3], .pf = src_pf, .raw_pf = src_pf, .usage = g_fg_in.usage, .rid = g_fg_in.gpuResourceID };
+        }
     }
-    if (partial && (!g_fg_win || g_fg_win.width != src.width || g_fg_win.height != src.height || g_fg_win.pixelFormat != src.pixelFormat)) {
+    if (partial && (!g_fg_win || g_fg_win_tag.w != src_w || g_fg_win_tag.h != src_h || g_fg_win_tag.pf != src_pf)) {
         if (g_fg_win) defer_obj_release(g_fg_win);
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
+        g_fg_win = nil; g_fg_win_tag = (fg_owned_tag_t){0};
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src_pf width:src_w height:src_h mipmapped:NO];
         d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-        g_fg_win = [g_dev newTextureWithDescriptor:d]; g_fg_win.label = @"framegen window"; res_add(g_fg_win);
+        g_fg_win = [g_dev newTextureWithDescriptor:d];
+        if (g_fg_win) {
+            g_fg_win.label = @"framegen window"; res_add(g_fg_win);
+            g_fg_win_tag = (fg_owned_tag_t){ .w = src_w, .h = src_h, .pf = src_pf, .raw_pf = src_pf, .usage = g_fg_win.usage, .rid = g_fg_win.gpuResourceID };
+        }
     }
     id<MTLTexture> col = partial ? g_fg_in : src;
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
-    if (!g_fg_out || !g_fg_out_raw || !col || (partial && !g_fg_win) || !g_fg_alloc[ai] || !g_fg_cb[ai] || !g_fg_uv[ai] || !layer) { fg_undo(&g_fg_gate); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); return 0; }
+    if (!g_fg_out || !g_fg_out_raw || !col || (partial && !g_fg_win) || !g_fg_alloc[ai] || !g_fg_cb[ai] || !g_fg_uv[ai] || !layer) {
+        if (t_res_add_seq > fg_tseq0 && t_res_add_seq > g_fg_res_need) g_fg_res_need = t_res_add_seq;
+        fg_undo(&g_fg_gate); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); return 0;
+    }
     uint64_t me_w[3] = {0}, me_h[3] = {0};
     int use_host_me = 0, me_have_prev = 0, me_have_prev_m2 = 0, me_cur_slot = 0, me_prev_slot = 0, use_ml = 0, use_mpp = 0;
     if (want_host_me && fg_me_init()) {
         fg_me_pyramid_dims(r[2], r[3], me_w, me_h);
-        if (fg_me_ensure_res((NSUInteger)me_w[0], (NSUInteger)me_h[0], (NSUInteger)me_w[1], (NSUInteger)me_h[1], (NSUInteger)me_w[2], (NSUInteger)me_h[2], c.iw, c.ih, fi.motionTextureUsage, ai)) {
+        if (fg_me_ensure_res((NSUInteger)me_w[0], (NSUInteger)me_h[0], (NSUInteger)me_w[1], (NSUInteger)me_h[1], (NSUInteger)me_w[2], (NSUInteger)me_h[2], c.iw, c.ih, g_fg_fi_usage_tag.mot_u, ai)) {
             use_host_me = 1;
             me_prev_slot = g_fg_me_prev_slot;
             me_cur_slot = g_fg_me_prev_valid ? (me_prev_slot ^ 1) : 0;
@@ -1482,62 +1675,57 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 } else if (tight_120) {
                     atomic_fetch_add_explicit(&g_fg_ml_deadline_skips, 1, memory_order_relaxed);
                 } else if (!g_fg_force_ml_enc && fg_mpp_init()) {
-                    MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-                    g_fg_me_m1_ml = fg_me_tex(g_fg_me_m1_ml, MTLPixelFormatRG16Float, (NSUInteger)me_w[1], (NSUInteger)me_h[1], rw, @"framegen me m1 ml");
-                    if (g_fg_me_m1_ml) use_mpp = 1;
+                    if (fg_me_ensure_m1_ml((NSUInteger)me_w[1], (NSUInteger)me_h[1])) use_mpp = 1;
                 } else if (fg_ml_init() && fg_ml_ensure_res((NSUInteger)me_w[1], (NSUInteger)me_h[1], ai)) {
                     use_ml = 1;
                 }
             }
         }
     }
+    int use_me_mot = use_host_me && me_have_prev;
     if (g_present_layer_resident != layer) { [g_q4 addResidencySet:layer.residencySet]; g_present_layer_resident = layer; }
-    res_commit();
+    uint64_t fg_tseq1 = t_res_add_seq;
+    if (fg_tseq1 > fg_tseq0 && fg_tseq1 > g_fg_res_need) g_fg_res_need = fg_tseq1;
+    if (g_fg_res_need && atomic_load_explicit(&g_res_done, memory_order_acquire) < g_fg_res_need)
+        res_commit_to(g_fg_res_need, LOCK_SITE);
+    if (atomic_load_explicit(&g_res_done, memory_order_acquire) < res_seq_now()) {
+        res_commit_for(src, LOCK_SITE);
+        res_commit_for(c.dep, LOCK_SITE);
+        if (!use_me_mot && c.mot) res_commit_for(c.mot, LOCK_SITE);
+    }
     pthread_mutex_lock(&g_pq_mu); while (g_fg_done[ai] < g_fg_fence[ai] && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
     if (use_host_me) {
-        memset(g_fg_me_stat[ai].contents, 0, sizeof(fg_me_stat));
-        fg_me_params *mp = (fg_me_params *)g_fg_me_u[ai].contents;
+        memset(g_fg_me_tag.stat_ptr[ai], 0, sizeof(fg_me_stat));
+        fg_me_params *mp = (fg_me_params *)g_fg_me_tag.u_ptr[ai];
         *mp = (fg_me_params){
             .w0 = (uint32_t)me_w[0], .h0 = (uint32_t)me_h[0],
             .iw = (uint32_t)c.iw, .ih = (uint32_t)c.ih,
             .cw = (uint32_t)c.cw, .ch = (uint32_t)c.ch,
             .dox = (uint32_t)c.dox, .doy = (uint32_t)c.doy,
-            .dep_w = (uint32_t)c.dep.width, .dep_h = (uint32_t)c.dep.height,
+            .dep_w = dep_t->w, .dep_h = dep_t->h,
             .rev = (uint32_t)c.rev, .has_prev_m2 = (uint32_t)me_have_prev_m2,
             .ml_in_stride = use_ml ? (uint32_t)g_fg_ml_in_stride : 0u,
             .ml_out_stride = use_ml ? (uint32_t)g_fg_ml_out_stride : 0u,
             .w1 = (uint32_t)me_w[1], .h1 = (uint32_t)me_h[1],
         };
     }
+    MTLResourceID col_rid = partial ? g_fg_in_tag.rid : src_rid;
+    MTLPixelFormat col_pf = partial ? g_fg_in_tag.pf : src_pf;
     id<MTLTexture> col_raw_fb = nil;
     MTLResourceID col_raw_rid = {0};
     int have_col_raw = 0;
-    if (use_host_me && me_have_prev) {
-        MTLPixelFormat col_lin = pf_srgb_linear(col.pixelFormat);
+    if (use_me_mot) {
+        MTLPixelFormat col_lin = pf_srgb_linear(col_pf);
         if (col_lin != MTLPixelFormatInvalid) {
-            if (!g_fg_tvp) {
-                MTLResourceViewPoolDescriptor *vpd = [MTLResourceViewPoolDescriptor new];
-                vpd.resourceViewCount = 3;
-                vpd.label = @"framegen col_raw tvp";
-                NSError *ve = nil;
-                g_fg_tvp = [g_dev newTextureViewPoolWithDescriptor:vpd error:&ve];
-            }
-            if (g_fg_tvp) {
-                if (!g_fg_tvp_desc) g_fg_tvp_desc = [MTLTextureViewDescriptor new];
-                g_fg_tvp_desc.pixelFormat = col_lin;
-                g_fg_tvp_desc.textureType = col.textureType;
-                g_fg_tvp_desc.levelRange = NSMakeRange(0, col.mipmapLevelCount);
-                g_fg_tvp_desc.sliceRange = NSMakeRange(0, col.arrayLength);
-                g_fg_tvp_desc.swizzle = MTLTextureSwizzleChannelsDefault;
-                col_raw_rid = [g_fg_tvp setTextureView:col descriptor:g_fg_tvp_desc atIndex:(NSUInteger)ai];
+            col_raw_rid = fg_tvp_cached_view_rid(ai, col, col_rid._impl, col_lin);
+            if (col_raw_rid._impl != 0) {
                 have_col_raw = 1;
-                atomic_fetch_add_explicit(&g_fg_tvp_hits, 1, memory_order_relaxed);
             } else {
                 col_raw_fb = [col newTextureViewWithPixelFormat:col_lin];
                 if (col_raw_fb) { col_raw_rid = col_raw_fb.gpuResourceID; have_col_raw = 1; }
             }
         } else {
-            col_raw_rid = col.gpuResourceID;
+            col_raw_rid = col_rid;
             have_col_raw = 1;
         }
     }
@@ -1554,12 +1742,12 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         id<MTL4ArgumentTable> at = g_fg_me_at;
         [ce setArgumentTable:at];
         // Build 3-level luma pyramid (L0, L1, L2) of current frame col in a single fused 16x16 pass
-        [at setTexture:col.gpuResourceID atIndex:0];
-        [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:1];
-        [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:2];
-        [at setTexture:g_fg_me_l2[me_cur_slot].gpuResourceID atIndex:3];
-        [at setSamplerState:g_fg_me_samp.gpuResourceID atIndex:0];
-        [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:0];
+        [at setTexture:col_rid atIndex:0];
+        [at setTexture:g_fg_me_tag.l0_rid[me_cur_slot] atIndex:1];
+        [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:2];
+        [at setTexture:g_fg_me_tag.l2_rid[me_cur_slot] atIndex:3];
+        [at setSamplerState:g_fg_me_samp_rid atIndex:0];
+        [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:0];
         NSUInteger pw = (NSUInteger)me_w[0], ph = (NSUInteger)me_h[0];
         if ((NSUInteger)me_w[1] * 2 > pw) pw = (NSUInteger)me_w[1] * 2;
         if ((NSUInteger)me_w[2] * 4 > pw) pw = (NSUInteger)me_w[2] * 4;
@@ -1570,40 +1758,40 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         if (me_have_prev) {
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             // Coarse block match on L2 with 10x10 TG tile cache + temporal predictor + scene-cut/still stats reduction (fixed 8x8 threadgroup)
-            [at setTexture:g_fg_me_l2[me_cur_slot].gpuResourceID atIndex:0];
-            [at setTexture:g_fg_me_l2[me_prev_slot].gpuResourceID atIndex:1];
-            [at setTexture:g_fg_me_m2[me_cur_slot].gpuResourceID atIndex:2];
-            [at setTexture:g_fg_me_m2[me_have_prev_m2 ? me_prev_slot : me_cur_slot].gpuResourceID atIndex:3];
-            [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:0];
-            [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:1];
+            [at setTexture:g_fg_me_tag.l2_rid[me_cur_slot] atIndex:0];
+            [at setTexture:g_fg_me_tag.l2_rid[me_prev_slot] atIndex:1];
+            [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
+            [at setTexture:g_fg_me_tag.m2_rid[me_have_prev_m2 ? me_prev_slot : me_cur_slot] atIndex:3];
+            [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
+            [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
             [ce setComputePipelineState:g_fg_me_pso_coarse];
             [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[2] + 7) / 8, ((NSUInteger)me_h[2] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             // Refine on L1 with inline scene-cut & stationary-frame verdict, 18x18 TG tile cache, parabolic sub-texel fit, and fused 6-ch Core AI tensor pack (fixed 16x16 threadgroup)
-            [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:0];
-            [at setTexture:g_fg_me_l1[me_prev_slot].gpuResourceID atIndex:1];
-            [at setTexture:g_fg_me_m2[me_cur_slot].gpuResourceID atIndex:2];
-            [at setTexture:g_fg_me_m1.gpuResourceID atIndex:3];
-            [at setSamplerState:g_fg_me_samp.gpuResourceID atIndex:0];
-            [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:0];
-            [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:1];
-            [at setAddress:(use_ml ? g_fg_ml_in_buf[ai].gpuAddress : g_fg_me_stat[ai].gpuAddress) atIndex:2];
+            [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
+            [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
+            [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
+            [at setTexture:g_fg_me_tag.m1_rid atIndex:3];
+            [at setSamplerState:g_fg_me_samp_rid atIndex:0];
+            [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
+            [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+            [at setAddress:(use_ml ? g_fg_ml_in_buf[ai].gpuAddress : g_fg_me_tag.stat_gpu[ai]) atIndex:2];
             [ce setComputePipelineState:g_fg_me_pso_refine];
             [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            id<MTLTexture> m1_src = g_fg_me_m1;
+            MTLResourceID m1_src_rid = g_fg_me_tag.m1_rid;
             if (use_mpp) {
                 [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-                [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:0];
-                [at setTexture:g_fg_me_l1[me_prev_slot].gpuResourceID atIndex:1];
-                [at setTexture:g_fg_me_m1.gpuResourceID atIndex:2];
-                [at setTexture:g_fg_me_m1_ml.gpuResourceID atIndex:3];
-                [at setSamplerState:g_fg_me_samp.gpuResourceID atIndex:0];
-                [at setAddress:g_fg_mpp_wbuf.gpuAddress atIndex:0];
-                [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:1];
-                [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:2];
+                [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
+                [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
+                [at setTexture:g_fg_me_tag.m1_rid atIndex:2];
+                [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:3];
+                [at setSamplerState:g_fg_me_samp_rid atIndex:0];
+                [at setAddress:g_fg_mpp_wbuf_gpu atIndex:0];
+                [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+                [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
                 [ce setComputePipelineState:g_fg_me_pso_mpp_flow];
                 [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 7) / 8, ((NSUInteger)me_h[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                m1_src = g_fg_me_m1_ml;
+                m1_src_rid = g_fg_me_tag.m1_ml_rid;
             } else if (use_ml) {
                 [ce barrierAfterStages:(MTLStageBlit | MTLStageDispatch) beforeQueueStages:MTLStageMachineLearning visibilityOptions:MTL4VisibilityOptionDevice];
                 [ce endEncoding];
@@ -1617,33 +1805,32 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 [mle endEncoding];
                 ce = [cb computeCommandEncoder];
                 [ce setArgumentTable:at];
-                [at setTexture:g_fg_me_l1[me_cur_slot].gpuResourceID atIndex:0];
-                [at setTexture:g_fg_me_l1[me_prev_slot].gpuResourceID atIndex:1];
-                [at setTexture:g_fg_me_m1.gpuResourceID atIndex:2];
-                [at setTexture:g_fg_me_m1_ml.gpuResourceID atIndex:3];
-                [at setSamplerState:g_fg_me_samp.gpuResourceID atIndex:0];
+                [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
+                [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
+                [at setTexture:g_fg_me_tag.m1_rid atIndex:2];
+                [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:3];
+                [at setSamplerState:g_fg_me_samp_rid atIndex:0];
                 [at setAddress:g_fg_ml_out_buf[ai].gpuAddress atIndex:0];
-                [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:1];
-                [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:2];
+                [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+                [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
                 [ce setComputePipelineState:g_fg_me_pso_ml_apply];
                 [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                m1_src = g_fg_me_m1_ml;
+                m1_src_rid = g_fg_me_tag.m1_ml_rid;
             }
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             // Depth-guided bilateral upsample into c.iw x c.ih RG16F motion texture
-            [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:0];
-            [at setTexture:g_fg_me_l0[me_prev_slot].gpuResourceID atIndex:1];
-            [at setTexture:m1_src.gpuResourceID atIndex:2];
-            [at setTexture:c.dep.gpuResourceID atIndex:3];
-            [at setTexture:g_fg_me_mot.gpuResourceID atIndex:4];
-            [at setAddress:g_fg_me_u[ai].gpuAddress atIndex:0];
-            [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:1];
+            [at setTexture:g_fg_me_tag.l0_rid[me_cur_slot] atIndex:0];
+            [at setTexture:g_fg_me_tag.l0_rid[me_prev_slot] atIndex:1];
+            [at setTexture:m1_src_rid atIndex:2];
+            [at setTexture:(MTLResourceID){dep_t->rid} atIndex:3];
+            [at setTexture:g_fg_me_tag.mot_rid atIndex:4];
+            [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:0];
+            [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:1];
             fg_me_dispatch_2d(ce, g_fg_me_pso_up, c.iw, c.ih);
         }
     }
     [ce barrierAfterStages:(use_host_me ? (MTLStageBlit | MTLStageDispatch) : MTLStageBlit) beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): MetalFX's encoders take no barrier and their stages are not ours to know
     [ce endEncoding];
-    int use_me_mot = use_host_me && me_have_prev;
     fi.colorTexture = col; fi.prevColorTexture = nil; fi.depthTexture = c.dep; fi.motionTexture = use_me_mot ? g_fg_me_mot : c.mot; fi.outputTexture = g_fg_out; fi.uiTexture = nil;
     fi.contentWidth = c.cw; fi.contentHeight = c.ch; fi.depthContentOffsetX = c.dox; fi.depthContentOffsetY = c.doy;
     fi.motionContentOffsetX = use_me_mot ? 0 : c.mox; fi.motionContentOffsetY = use_me_mot ? 0 : c.moy;
@@ -1660,11 +1847,11 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             id<MTL4ArgumentTable> at = g_fg_me_at;
             [ce setArgumentTable:at];
             [at setTexture:col_raw_rid atIndex:0];
-            [at setTexture:g_fg_out_raw.gpuResourceID atIndex:1];
-            [at setTexture:g_fg_me_l0[me_cur_slot].gpuResourceID atIndex:2];
-            [at setTexture:g_fg_me_l0[me_prev_slot].gpuResourceID atIndex:3];
-            [at setTexture:((use_ml || use_mpp) ? g_fg_me_m1_ml : g_fg_me_m1).gpuResourceID atIndex:4];
-            [at setAddress:g_fg_me_stat[ai].gpuAddress atIndex:0];
+            [at setTexture:g_fg_out_tag.raw_rid atIndex:1];
+            [at setTexture:g_fg_me_tag.l0_rid[me_cur_slot] atIndex:2];
+            [at setTexture:g_fg_me_tag.l0_rid[me_prev_slot] atIndex:3];
+            [at setTexture:((use_ml || use_mpp) ? g_fg_me_tag.m1_ml_rid : g_fg_me_tag.m1_rid) atIndex:4];
+            [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
             fg_me_dispatch_2d(ce, g_fg_me_pso_guard, r[2], r[3]);
             if (partial) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         }

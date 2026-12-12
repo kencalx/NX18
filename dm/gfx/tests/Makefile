@@ -74,8 +74,8 @@ t_ds_planes: t_ds_planes.m $(MTL_T_DEP)
 check_t_ds_planes: t_ds_planes
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ds_planes
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ds_planes
-t_nvn: t_nvn.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
-	clang $(CFLAGS) -fobjc-arc -o $@ t_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+t_nvn: t_nvn.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H) zstddeclib.o
+	clang $(CFLAGS) -fobjc-arc -o $@ t_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) zstddeclib.o $(FW)
 # Render passes tagged with their guest call site (../nvn/hle_nvn.c site_id, DM_NVN_PASS_LR): SetRenderTargets through its real thunk from a bind function two callers use
 t_pass_site: t_pass_site.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pass_site.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
@@ -1845,6 +1845,14 @@ t_w39_framegen_l0_tile_mpp: t_w39_framegen_l0_tile_mpp.m t_present_rescue_focus.
 check_t_w39_framegen_l0_tile_mpp: t_w39_framegen_l0_tile_mpp
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w39_framegen_l0_tile_mpp
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w39_framegen_l0_tile_mpp
+
+# Wave 40 Track 1 120 Hz FrameGen Targeted Residency Commit, 12-Slot Fence-Safe TVP/Shape Cache & Zero-TG-Bloat ME Early Exits
+t_w40_framegen_tvp_res_me: t_w40_framegen_tvp_res_me.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../nvn/nvn_fg_coreai_pkg.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w40_framegen_tvp_res_me.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w40_framegen_tvp_res_me
+check_t_w40_framegen_tvp_res_me: t_w40_framegen_tvp_res_me
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w40_framegen_tvp_res_me
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w40_framegen_tvp_res_me
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
