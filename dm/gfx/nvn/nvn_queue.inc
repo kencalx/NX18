@@ -54,7 +54,20 @@ static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
-static _Atomic uint64_t nq_event_polls;   // the replay's 1 ms polls for a mapped event word that ended by their timeout (the threads line, power_line): one host wakeup each
+static _Atomic uint64_t nq_event_polls;   // the replay's timed-out polls for a mapped event word (the threads line, power_line): one host wakeup each
+static uint64_t nq_event_pub_gen;   // under nq_mu: incremented on every nq_event_publish
+enum { NQ_RAW_MAX=16 };
+static const volatile uint32_t *nq_raw_words[NQ_RAW_MAX];   // under nq_mu: event words observed updated via raw CPU stores without nq_event_publish
+static unsigned nq_raw_n, nq_raw_next;
+static int nq_raw_is_known(const volatile uint32_t *w) {
+    for(unsigned i=0;i<nq_raw_n;i++) if(nq_raw_words[i]==w) return 1;
+    return 0;
+}
+static void nq_raw_learn(const volatile uint32_t *w) {
+    if(!w || nq_raw_is_known(w)) return;
+    nq_raw_words[nq_raw_next++ % NQ_RAW_MAX]=w;
+    if(nq_raw_n<NQ_RAW_MAX) nq_raw_n++;
+}
 // DM_NVN_EVWAIT_TRACE (diagnostic, off by default): what the replay's 1 ms polls wait for (docs/reference/frame-rate.md "The replay's 1 ms event polls"). A queue parked on an
 // event word with no GPU write of it queued polls every 1 ms until the word holds the value (mapped_event_wait in nq_worker): Ocarina of Time's time out 224-327 times a second.
 // The game's nvnEventSignal and the GPU's signals publish the word (nq_event_publish) and wake the replay, so a word that times out is written some other way. With the switch on, each
@@ -235,6 +248,7 @@ void nvn_queue_gpu_progress(void) {
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
+    nq_event_pub_gen++;
     if(nq_evt_set()) nq_evt_publish(word,gpu_fence);   // DM_NVN_EVWAIT_TRACE: who wrote it (the switch is read when the first event is made, nq_evt_register)
     if(mode==1) atomic_fetch_add_explicit((_Atomic uint32_t *)word,value,memory_order_release);
     else atomic_store_explicit((_Atomic uint32_t *)word,value,memory_order_release);
@@ -265,8 +279,8 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
 // The submit-cost probes run once per nvn_queue_submit and once per replayed COMMANDS or PRESENT node, so in split mode once per GPU event signal.
 // DM_NVN_SUBMIT_PROBES:
 //   0 / off / lean: wall-clock only (now_ns), zero Mach kernel traps (skips nq_task_events, thr_times, thr_counts).
-//   1 / default / unset: one THREAD_BASIC_INFO call on a port kept per thread (hle_nvn.c thr_times) plus thread_selfcounts and nq_task_events (~0.9 us/scope on M4 Max).
-//   full: clock_gettime for CPU time and mach_thread_self, thread_info and mach_port_deallocate for kernel time (thr_sys_ns), ~1.6 us/scope.
+//   1 / default / unset: fast clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) + thread_selfcounts per scope; coalesces Mach MIG traps (nq_task_events + thr_times) to slow scopes (>= 250 us) or every 4 ms per thread.
+//   full: clock_gettime for CPU time and mach_thread_self, thread_info and mach_port_deallocate for kernel time (thr_sys_ns) plus nq_task_events per scope, ~1.6 us/scope.
 static _Atomic int nq_probes_mode=-1;
 static int nq_probe_mode(void) {
     int v=atomic_load_explicit(&nq_probes_mode,memory_order_relaxed);
@@ -282,33 +296,87 @@ static int nq_probe_mode(void) {
 typedef struct { uint64_t wall, cpu, instr, cycles, sys, out, pin, flt; } nq_cost;   // pin / flt: the process's page-ins and faults at the start (nq_task_events)   // a scope's start; nq_cost_end returns its wall and CPU time in the same fields
 // The wall time this thread spent out of its scope (nq_sub_yield: the replay's lends of g_sub_mu, counted as its g_sub_mu waits instead): left out of the scope's wall time
 static __thread uint64_t nq_cost_out_ns;
+// Process-wide TASK_EVENTS_INFO baseline (deduplicated across threads so each page-in/fault delta is attributed at most once) and per-thread coalesced MIG trap state (mode 1).
+static os_unfair_lock nq_ev_mu=OS_UNFAIR_LOCK_INIT;
+static uint64_t nq_ev_pin, nq_ev_flt;
+static int nq_ev_inited;
+static void nq_ev_prime(void) {
+    os_unfair_lock_lock(&nq_ev_mu); int need=!nq_ev_inited; os_unfair_lock_unlock(&nq_ev_mu);
+    if(!need) return;
+    uint64_t pin=0, flt=0; nq_task_events(&pin,&flt);
+    os_unfair_lock_lock(&nq_ev_mu);
+    if(!nq_ev_inited) { nq_ev_pin=pin; nq_ev_flt=flt; nq_ev_inited=1; }
+    os_unfair_lock_unlock(&nq_ev_mu);
+}
+static void nq_ev_sample_delta(uint64_t *dpin, uint64_t *dflt) {
+    uint64_t pin=0, flt=0; nq_task_events(&pin,&flt);
+    os_unfair_lock_lock(&nq_ev_mu);
+    if(!nq_ev_inited) { nq_ev_pin=pin; nq_ev_flt=flt; nq_ev_inited=1; *dpin=0; *dflt=0; }
+    else {
+        *dpin=pin>=nq_ev_pin?pin-nq_ev_pin:0; *dflt=flt>=nq_ev_flt?flt-nq_ev_flt:0;
+        if(pin>nq_ev_pin) nq_ev_pin=pin;
+        if(flt>nq_ev_flt) nq_ev_flt=flt;
+    }
+    os_unfair_lock_unlock(&nq_ev_mu);
+}
+static __thread struct { uint64_t last_wall, sys, acc_cpu; int valid; } nq_mig_tls;
 static nq_cost nq_cost_begin(void) {
     nq_cost c={.wall=now_ns(),.out=nq_cost_out_ns};
     int mode=nq_probe_mode();
     if(!mode) return c;
-    nq_task_events(&c.pin,&c.flt);
-    if(mode==2) { c.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); c.sys=thr_sys_ns(); } else thr_times(&c.cpu,&c.sys);
+    if(mode==2) {
+        nq_task_events(&c.pin,&c.flt);
+        c.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); c.sys=thr_sys_ns();
+        thr_counts(&c.instr,&c.cycles); return c;
+    }
+    if(__builtin_expect(!nq_mig_tls.valid,0)) {
+        nq_ev_prime();
+        uint64_t tmp_cpu=0; thr_times(&tmp_cpu,&nq_mig_tls.sys);
+        nq_mig_tls.last_wall=c.wall; nq_mig_tls.acc_cpu=0; nq_mig_tls.valid=1;
+    }
+    c.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); c.sys=nq_mig_tls.sys;
     thr_counts(&c.instr,&c.cycles); return c;
 }
 static nq_cost nq_cost_end_role(nq_cost c, int replay);
 static nq_cost nq_cost_end(nq_cost c) { return nq_cost_end_role(c, 0); }
 // replay: the scope is a replayed node's (the replay's own work), else a submit on the game's thread; the long-frame line splits them (g_lfs, hle_nvn.c)
 static nq_cost nq_cost_end_role(nq_cost c, int replay) {
-    int mode=nq_probe_mode(); uint64_t dw=now_ns()-c.wall, out=nq_cost_out_ns-c.out; dw=dw>out?dw-out:0;
+    int mode=nq_probe_mode(); uint64_t now_end=now_ns();
+    uint64_t dw=now_end-c.wall, out=nq_cost_out_ns-c.out; dw=dw>out?dw-out:0;
     atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
     const int k=replay ? 0 : 1;
     atomic_fetch_add_explicit(&g_lfs_wall[k],dw,memory_order_relaxed);
     if(!mode) return (nq_cost){.wall=dw};
-    uint64_t cpu=0, sys=0, ins, cyc;
-    if(mode==2) cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); else thr_times(&cpu,&sys);
-    thr_counts(&ins,&cyc); if(mode==2) sys=thr_sys_ns();
-    uint64_t dc=cpu-c.cpu;
+    uint64_t cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), ins, cyc;
+    thr_counts(&ins,&cyc);
+    uint64_t dc=cpu>=c.cpu?cpu-c.cpu:0;
     atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
-    { uint64_t pin=0,flt=0; nq_task_events(&pin,&flt);
-      if(c.pin|c.flt) { atomic_fetch_add_explicit(&g_lfs_pin[k],pin-c.pin,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_flt[k],flt-c.flt,memory_order_relaxed); } }
-    atomic_fetch_add_explicit(&g_lfs_cpu[k],dc,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_sys[k],sys-c.sys,memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_lfs_cpu[k],dc,memory_order_relaxed);
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
-    atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,sys-c.sys);
+    atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles);
+    if(mode==2) {
+        uint64_t sys=thr_sys_ns(), pin=0, flt=0;
+        nq_task_events(&pin,&flt);
+        uint64_t dsys=sys>=c.sys?sys-c.sys:0;
+        if(c.pin|c.flt) { atomic_fetch_add_explicit(&g_lfs_pin[k],pin-c.pin,memory_order_relaxed); atomic_fetch_add_explicit(&g_lfs_flt[k],flt-c.flt,memory_order_relaxed); }
+        atomic_fetch_add_explicit(&g_lfs_sys[k],dsys,memory_order_relaxed);
+        atomic_fetch_add(&g_cum_sub_sys_ns,dsys);
+    } else {
+        nq_mig_tls.acc_cpu+=dc;
+        if(__builtin_expect(!nq_mig_tls.valid || dw>=250000ull || (now_end>=nq_mig_tls.last_wall && now_end-nq_mig_tls.last_wall>=4000000ull),0)) {
+            uint64_t dpin=0, dflt=0, tmp_cpu=0, sys=0;
+            nq_ev_sample_delta(&dpin,&dflt);
+            thr_times(&tmp_cpu,&sys);
+            if(nq_mig_tls.valid) {
+                uint64_t dsys=sys>=nq_mig_tls.sys?sys-nq_mig_tls.sys:0;
+                if(dsys>nq_mig_tls.acc_cpu) dsys=nq_mig_tls.acc_cpu;
+                if(dpin) atomic_fetch_add_explicit(&g_lfs_pin[k],dpin,memory_order_relaxed);
+                if(dflt) atomic_fetch_add_explicit(&g_lfs_flt[k],dflt,memory_order_relaxed);
+                if(dsys) { atomic_fetch_add_explicit(&g_lfs_sys[k],dsys,memory_order_relaxed); atomic_fetch_add(&g_cum_sub_sys_ns,dsys); }
+            }
+            nq_mig_tls.sys=sys; nq_mig_tls.last_wall=now_end; nq_mig_tls.acc_cpu=0; nq_mig_tls.valid=1;
+        }
+    }
     return (nq_cost){.wall=dw,.cpu=dc};
 }
 // What the translation detail line splits out of the submit cost (nq_wait_stats; DM_FIELD_LOG on): the game threads' command copy (nvn_queue_submit's scope; the rest is the replay's), and
@@ -534,30 +602,47 @@ static void *nq_worker(void *unused) {
     uint64_t frame=UINT64_MAX, reported=UINT64_MAX; const int rt=nvn_replay_rt();
     for(;;) {
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL;
+        unsigned idle_polls=0;
+        struct nq_parked { const volatile uint32_t *w; uint32_t v; } parked[8];
+        int nparked=0, prev_gpu_backed=0;
+        uint64_t sleep_pub_gen=nq_event_pub_gen;
         for(;;) {
         scan_again:;
-            if(nq_test_held) { pthread_cond_wait(&nq_cv,&nq_mu); continue; }
-            int mapped_event_wait=0;
+            if(nq_test_held) { idle_polls=0; nparked=0; prev_gpu_backed=0; sleep_pub_gen=nq_event_pub_gen; pthread_cond_wait(&nq_cv,&nq_mu); continue; }
+            int mapped_event_wait=0, any_raw_known=0, all_gpu_backed=1, saw_new_wait=0;
+            struct nq_parked cur_parked[8];
+            int cur_nparked=0;
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue; n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
-                    pthread_mutex_unlock(&nq_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_lock(&nq_mu); goto scan_again; }
+                    idle_polls=0; nparked=0; prev_gpu_backed=0;
+                    pthread_mutex_unlock(&nq_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_lock(&nq_mu);
+                    sleep_pub_gen=nq_event_pub_gen; goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
                     uint64_t predecessor=nq_event_pending(n->event);
                     if(!n->waiting) n->event_predecessor=predecessor;
+                    uint64_t done=mtl_completed_fence();
                     // The queued GPU write satisfies the wait: the GPU runs this continuation after it (nq_event_write). Ocarina of Time waits on about 25 events a frame; each wait
                     // for the writer's completion left the GPU idle while the host encoded the next submission, 2 ms of its 14.5 ms frame, which its dynamic resolution read as work
-                    nq_event_write *queued=predecessor>mtl_completed_fence() ? nq_event_write_of(n->event) : NULL;
+                    nq_event_write *queued=predecessor>done ? nq_event_write_of(n->event) : NULL;
                     // The writer's fence goes with the wait (q->physical below): a fence right behind it waits for the writer
                     if(queued && queued->exact && nq_predicate(queued->value,n->mode,n->value)) { n->wait_fence=queued->fence; break; }
+                    uint32_t cur=atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire);
                     // A GPU taken as lost (mtl_gpu_gone) writes nothing more: the wait gives way, as every wait on the GPU then does
-                    if(!mtl_gpu_gone() && (predecessor>mtl_completed_fence() || !nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value))) {
+                    if(!mtl_gpu_gone() && (predecessor>done || !nq_predicate(cur,n->mode,n->value))) {
                         // A queue held more than 5 s by one event wait: what it waits for, since the game's own GPU watchdog acts on the fences behind it (PRAGMATA aborts after 15 s)
                         uint64_t t=now_ns(); if(!n->wait_since) n->wait_since=t;
                         else if(t-n->wait_since>5000000000ull && !n->wait_said) { static _Atomic int said; n->wait_said=1; if(atomic_fetch_add(&said,1)<8)
                             LOG("[RED] queue %llu: an event wait has held it %.1f s: word %p is %#x, waiting for %s %#x; a GPU write of it is %s",(unsigned long long)q->serial,(t-n->wait_since)/1e9,(void *)n->event,
-                                atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode==0?"equal to":"at least",n->value,predecessor>mtl_completed_fence()?"queued, not completed":"not queued"); }
+                                cur,n->mode==0?"equal to":"at least",n->value,predecessor>done?"queued, not completed":"not queued"); }
+                        if(!n->waiting) saw_new_wait=1;
+                        int gpu_backed=(predecessor>done);
+                        if(!gpu_backed) all_gpu_backed=0;
+                        if(nq_raw_is_known(n->event)) any_raw_known=1;
+                        if(cur_nparked<8) { cur_parked[cur_nparked].w=n->event; cur_parked[cur_nparked].v=cur; cur_nparked++; }
                         n->waiting=1; mapped_event_wait=1; continue; }
+                    // Passed via raw word predicate without nq_event_publish: learn this word so future waits keep 1 ms polling.
+                    if(!mtl_gpu_gone() && n->waiting && nq_event_pub_gen==sleep_pub_gen) nq_raw_learn(n->event);
                 }
                 if(n->kind==NQ_SYNC) {
                     nq_receipt *pending=n->receipt && !n->receipt->published ? n->receipt : n->next_receipt && !n->next_receipt->published ? n->next_receipt : NULL;
@@ -574,9 +659,43 @@ static void *nq_worker(void *unused) {
             }
             if(q) break;
             // NVN events can also be changed by plain stores through mapped pool memory.
-            // A bounded notification poll only while such a word is awaited complements API/callback wakes.
-            if(mapped_event_wait) { struct timespec tick={0,1000000}; if(pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick)==ETIMEDOUT) { atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed); if(nq_evt_set()) nq_evt_timeout(); } }
-            else pthread_cond_wait(&nq_cv,&nq_mu);
+            // Adaptive backoff cuts idle wakeups on parked queues while keeping 1 ms latency for learned raw-store words and EVWAIT_TRACE.
+            if(mapped_event_wait) {
+                if(saw_new_wait || (prev_gpu_backed && !all_gpu_backed)) idle_polls=0;
+                else {
+                    for(int i=0;i<cur_nparked;i++) {
+                        int found=0;
+                        for(int k=0;k<nparked;k++) if(parked[k].w==cur_parked[i].w) {
+                            found=1;
+                            if(parked[k].v!=cur_parked[i].v) {
+                                idle_polls=0;
+                                if(nq_event_pub_gen==sleep_pub_gen) { nq_raw_learn(cur_parked[i].w); any_raw_known=1; }
+                            }
+                            break;
+                        }
+                        if(!found) { idle_polls=0; break; }
+                    }
+                }
+                if(cur_nparked) memcpy(parked,cur_parked,(size_t)cur_nparked*sizeof *parked);
+                nparked=cur_nparked; prev_gpu_backed=all_gpu_backed;
+                long poll_ns;
+                if(nq_evt_on()>0 || any_raw_known) poll_ns=1000000L;
+                else if(all_gpu_backed) { static const long gpu_ns[3]={10000000L,25000000L,50000000L}; poll_ns=gpu_ns[idle_polls<2?idle_polls:2]; }
+                else { static const long idle_ns[8]={1000000L,1000000L,2000000L,4000000L,8000000L,16000000L,32000000L,50000000L}; poll_ns=idle_ns[idle_polls<7?idle_polls:7]; }
+                struct timespec tick={0,poll_ns};
+                sleep_pub_gen=nq_event_pub_gen;
+                if(pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick)==ETIMEDOUT) {
+                    atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed);
+                    if(nq_evt_set()) nq_evt_timeout();
+                    if(idle_polls<16) idle_polls++;
+                } else if(nq_event_pub_gen!=sleep_pub_gen) {
+                    idle_polls=0;
+                }
+            } else {
+                idle_polls=0; nparked=0; prev_gpu_backed=0;
+                sleep_pub_gen=nq_event_pub_gen;
+                pthread_cond_wait(&nq_cv,&nq_mu);
+            }
         }
         j->first=n->next; if(!j->first) j->last=NULL;
         nq_node *batch[NQ_COALESCE_MAX]; int nb=1; batch[0]=n;

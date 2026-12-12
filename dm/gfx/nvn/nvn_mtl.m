@@ -246,6 +246,7 @@ static id<MTL4CommandBuffer> g_present_cb[3];
 static id<MTL4ArgumentTable> g_vt, g_ft, g_ct, g_up_ct, g_ot;   // g_ot: the object stage of a task / mesh draw (mesh_tasks_draw)
 static int g_vbuf_cache = 1;   // DM_NVN_VBUF_CACHE=0 restores the uncached path for A/B measurements
 static uint64_t g_vt_addr[31]; static uint32_t g_vt_valid;
+static struct { const nvn_refl *rf; uint64_t vlayout_gen, vbuf_gen, pgen, dgen; uint32_t vt_slots; unsigned nstreams; } g_vb_fast;
 static int g_vt_stage = -1;   // stage that last populated g_vt argument slot: 0 vertex, 4 mesh, -1 unknown/reset
 // The fragment table's addresses, cached as the vertex table's are (enc_r_args): a shader's argument block reused within a pass (encode_args), the alpha-test and logic-operation
 // blocks (at_bind, lo_bind) are set again at each draw with the address the slot already holds. DM_NVN_FT_CACHE=0 writes every one, for A/B measurements
@@ -2987,7 +2988,7 @@ static void mtl_init_once(void) {
     atd.maxBufferBindCount = 31; atd.maxTextureBindCount = 1; atd.initializeBindings = YES;
     NSError *ate = nil;
     g_vt = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_vt) MDIE("failed to create the vertex argument table: %s", ate.localizedDescription.UTF8String);
-    g_vt_valid = 0;
+    g_vt_valid = 0; g_vb_fast.rf = NULL;
     g_ft = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ft) MDIE("failed to create the fragment argument table: %s", ate.localizedDescription.UTF8String);
     g_ft_valid = 0;
     g_ct = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ct) MDIE("failed to create the compute argument table: %s", ate.localizedDescription.UTF8String);
@@ -4987,7 +4988,7 @@ static inline void enc_r_vbuf(id<MTL4RenderCommandEncoder> e, NSUInteger i, uint
     (void)e; uint32_t bit = 1u << i;
     if (g_vbuf_cache && (g_vt_valid & bit) && g_vt_addr[i] == gpu) { g_vbuf_skip++; return; }
     if (rec_on()) rec_table_op(RO_T_ADDR, g_vt, gpu, i); else [g_vt setAddress:gpu atIndex:i];
-    g_vt_addr[i] = gpu; g_vt_valid |= bit; g_vbuf_set++;
+    g_vt_addr[i] = gpu; g_vt_valid |= bit; if (g_vb_fast.vt_slots & bit) g_vb_fast.rf = NULL; g_vbuf_set++;
 }
 static inline void enc_r_args(id<MTL4RenderCommandEncoder> e, MTLRenderStages s, uint64_t gpu, NSUInteger i) {
     if (s == MTLRenderStageVertex) { enc_r_vbuf(e, i, gpu); return; }
@@ -12533,9 +12534,11 @@ static int g_enc_vis, g_enc_has_vis;   // This encoder's current visibility coun
 static int g_pso_dirty = 1, g_dss_dirty = 1;   // Pipeline / depth-stencil related state was changed during replay
 static uint64_t g_pso_hfix, g_pso_hvert;   // Lazy 128-bit non-program pipeline state digest (blend/color/chmask/ms/rast_discard/pm_off + vattr/vstream): lets NvProg::pso_fast[4] hit across alternating materials
 static uint8_t g_pso_hfix_dirty = 1, g_pso_hvert_dirty = 1;
+static uint64_t g_vlayout_gen = 1;
+static uint64_t g_vbuf_state_gen = 1;
 static inline void pso_fix_dirty(void) { g_pso_dirty = 1; g_pso_hfix_dirty = 1; }
-static inline void pso_vert_dirty(void) { g_pso_dirty = 1; g_pso_hvert_dirty = 1; }
-static inline void pso_state_dirty(void) { g_pso_dirty = 1; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; }
+static inline void pso_vert_dirty(void) { g_pso_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; }
+static inline void pso_state_dirty(void) { g_pso_dirty = 1; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; }
 enum { RDIRTY_SREF = 1u << 0, RDIRTY_VP = 1u << 1, RDIRTY_SC = 1u << 2, RDIRTY_POLY = 1u << 3, RDIRTY_BLEND = 1u << 4, RDIRTY_ALL = 31u };
 static uint32_t g_rast_dirty = RDIRTY_ALL;   // Raster state dirty bits set by state_op / rp_begin_ex_ / state_reset so draw_ skips unchanged state checks
 static uint64_t g_rt_gen = 1;   // Bumped whenever R.rt changes so fb_rt_alias_mask skips 27-field per-draw comparison
@@ -14048,7 +14051,7 @@ static void shmap_read(void) {
     id<MTLLibrary> bflib; int bflib_state; NSMutableArray *bffn;   // bflib: the readable-tile version <key>_bf (state as afn_state), bffn: its functions specialized by their numbers (NvBfFn, bf_fn)
     uint64_t mis[4];   // mis: texture slots 0-255 already reported for a type mismatch (tex_mis_note)
     NSString *ventry; id<MTLFunction> vfn; int vfn_state;
-    uint8_t vcm_fmt[NVN_REFL_MAXV], vcm_n, vcm_tf, vcm_state;   // DM_NVN_VCONV_MEMO: the attribute formats its inputs read at the last draw that asked vconv_any (vcm_n inputs), its tf, the answer + 1 (0 none yet)
+    uint8_t vcm_fmt[NVN_REFL_MAXV], vcm_n, vcm_tf, vcm_state; uint64_t vcm_gen;   // DM_NVN_VCONV_MEMO: the attribute formats its inputs read at the last draw that asked vconv_any (vcm_n inputs), its tf, the answer + 1 (0 none yet), and g_vlayout_gen when last checked
     NSString *pentry, *wlentry, *vinentry;   // a vertex shader's entry point in its pulling library, that library's wide-line one, and its entry point in the shadow-input library, as the reflection names them (side_entry); nil: ventry's name (a layer entry point)
     id<MTLFunction> pfn, wlfn; int pfn_state, has_pull;   // wlfn: the wide-line entry of the pulling library (wlentry, dmsh_pull.py; nvn_wline.inc), nil when it has none
     id<MTLFunction> afn[2]; int afn_state, has_alpha, has_bz, pmark;   // has_bz: its entry points read the blend weight word (bz_bind); pmark: its function declares the pool marks' constant (dm_pool_mark_off, pm_frame)
@@ -17098,8 +17101,13 @@ static void vbuf_prepare_(const nvn_refl *rf, const p_draw *dw, const p_draw_idx
 // Resolved guest streams are separate from the table cache: vconv_bind may overwrite a stream's table slot.
 // Take the pool generation before resolving, so a concurrent pool change forces a fresh lookup next time.
 static unsigned vs_streams(const nvn_refl *rf) {   // the streams the vertex shader's inputs read (bit per stream)
+    if (!rf) return 0;
+    static struct { const nvn_refl *rf; uint64_t gen; unsigned mask; } vs_c[4];
+    unsigned idx = ((uintptr_t)rf >> 6) & 3u;
+    if (__builtin_expect(vs_c[idx].rf == rf && vs_c[idx].gen == g_vlayout_gen, 1)) return vs_c[idx].mask;
     unsigned m = 0;
-    for (int v = 0; rf && v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 32 && a < S.nattr && S.attr[a].fmt && S.attr[a].stream < 16) m |= 1u << S.attr[a].stream; }
+    for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 32 && a < S.nattr && S.attr[a].fmt && S.attr[a].stream < 16) m |= 1u << S.attr[a].stream; }
+    vs_c[idx].rf = rf; vs_c[idx].gen = g_vlayout_gen; vs_c[idx].mask = m;
     return m;
 }
 static void ix_minmax(const void *p, int isz, int32_t count, uint32_t *mn, uint32_t *mx);
@@ -17158,7 +17166,14 @@ static int bind_vbufs(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const
     uint64_t pgen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
     uint64_t dgen = (atomic_load_explicit(&g_pool_drop_gen, memory_order_acquire) + 1) ^ (atomic_load_explicit(&g_addr_rem_gen, memory_order_acquire) << 32);
     if (!dgen) dgen = 1;
+    if (__builtin_expect(rf != NULL && g_vbuf_cache && g_vb_fast.rf == rf && g_vb_fast.vlayout_gen == g_vlayout_gen && g_vb_fast.vbuf_gen == g_vbuf_state_gen && g_vb_fast.pgen == pgen && g_vb_fast.dgen == dgen && !g_vbuf_need_mask && !vbuf_misalign_now() && (g_vt_valid & g_vb_fast.vt_slots) == g_vb_fast.vt_slots, 1)) {
+        g_vbuf_prefix_mask = 0;
+        g_vbuf_reuse += g_vb_fast.nstreams;
+        g_vbuf_skip += g_vb_fast.nstreams + 1;
+        return -1;
+    }
     unsigned used = vs_streams(rf); int bad = -1;
+    int unaligned_used = 0; uint32_t bound_slots = 1u << 30; unsigned bound_n = 0;
     // Only the streams the vertex shader's inputs read are bound: the pipeline's vertex descriptor names no other (pso_desc takes the same inputs), and a game leaves the streams
     // of earlier meshes bound, each looked up and compared draw after draw (docs/reference/frame-rate.md, "Vertex streams the shader does not read looked up every draw").
     // With no vertex shader (a draw without one, or a unit test) every bound stream is, as before. Unread streams still count in ubd_conflict and vbuf_prepare, and their table
@@ -17169,7 +17184,7 @@ static int bind_vbufs(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const
         int s = __builtin_ctz(m);
         uint64_t addr = S.vbuf[s].address, gpu;
         if (!addr) continue;
-        if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { cache[s][0].gen = cache[s][1].gen = cache[s][2].gen = cache[s][3].gen = 0; enc_r_vbuf(en, VB_SLOT(s), c); continue; } }   // not cached: the copy is per submission
+        if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { cache[s][0].gen = cache[s][1].gen = cache[s][2].gen = cache[s][3].gen = 0; unaligned_used = 1; enc_r_vbuf(en, VB_SLOT(s), c); continue; } }   // not cached: the copy is per submission
         uint64_t size = S.vbuf[s].size ? S.vbuf[s].size : 1;
         vb_c_ent *cs = cache[s];
         int hit = -1;
@@ -17205,10 +17220,17 @@ static int bind_vbufs(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const
             }
         }
         enc_r_vbuf(en, VB_SLOT(s), gpu);
+        bound_slots |= 1u << VB_SLOT(s); bound_n++;
     }
     static uint64_t zero_gpu;
     if (!zero_gpu) zero_gpu = vertex_constants().gpuAddress;
     enc_r_vbuf(en, 30, zero_gpu);
+    if (rf != NULL && g_vbuf_cache && bad < 0 && !g_vbuf_prefix_mask && !g_vbuf_need_mask && !unaligned_used) {
+        g_vb_fast.rf = rf; g_vb_fast.vlayout_gen = g_vlayout_gen; g_vb_fast.vbuf_gen = g_vbuf_state_gen;
+        g_vb_fast.pgen = pgen; g_vb_fast.dgen = dgen; g_vb_fast.vt_slots = bound_slots; g_vb_fast.nstreams = bound_n;
+    } else {
+        g_vb_fast.rf = NULL;
+    }
     return bad;
 }
 // The per-draw layout block of a pulling pipeline (dm/gfx/tools/dmsh_pull.metal dm_vlayout, at buffer 16): per stream the base address, stride and divisor, per NVN attribute (all 32)
@@ -17418,7 +17440,7 @@ static void state_reset(void) {
     g_rc_skip=0; g_fb_tiled_bar = 0;
     g_state_inited = 1;
     memset(&S, 0, sizeof S); ubo_szgen_bump_all(); fbc_gen_bump(); args_dirty_all_w(AW_OTHER);
-    pso_state_dirty(); g_dss_dirty = 1; g_rast_dirty = RDIRTY_ALL; g_rt_gen++;
+    pso_state_dirty(); g_vbuf_state_gen++; g_dss_dirty = 1; g_rast_dirty = RDIRTY_ALL; g_rt_gen++;
     for (int i = 0; i < 8; i++) S.blend[i] = (blend_st){i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
     S.color = (color_st){0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; S.chmask.mask = 0xffffffffu;
     S.poly = (poly_st){NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0};
@@ -17489,7 +17511,7 @@ void mtl_queue_activate(uint64_t serial) {   // caller holds the submission lock
         q->serial = serial; q->next = g_queue_states; g_queue_states = q;
         state_reset(); memset(&R, 0, sizeof R);
     }
-    g_active_queue = q; ubo_szgen_bump_all(); pso_state_dirty(); g_dss_dirty = 1; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; args_dirty_all_w(AW_QUEUE); fbc_gen_bump();
+    g_active_queue = q; ubo_szgen_bump_all(); pso_state_dirty(); g_vbuf_state_gen++; g_dss_dirty = 1; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; args_dirty_all_w(AW_QUEUE); fbc_gen_bump();
 }
 void mtl_queue_forget(uint64_t serial) {   // caller holds the submission lock
     queue_state **p = &g_queue_states;
@@ -18010,10 +18032,16 @@ static int vconv_any(NvShader *vs, int tf) {
 // sweep), which also run at every draw on the old path. A pipeline with a converted input runs vconv_bind as before
 static void vconv_bind_memo(id<MTL4RenderCommandEncoder> en, NvShader *vs, int tf, const p_draw *dw, const p_draw_idx *di) {
     if (!vc_memo_on()) { vconv_bind(en, vs, tf, dw, di); return; }
+    if (__builtin_expect(vs->vcm_state && vs->vcm_tf == (uint8_t)tf && vs->vcm_gen == g_vlayout_gen, 1)) {
+        if (vs->vcm_state == 2) { vconv_bind(en, vs, tf, dw, di); return; }
+        g_vc_skip++;
+        return;
+    }
     const nvn_refl *rf = &vs->rf; int n = rf->nv, same = vs->vcm_state && vs->vcm_tf == (uint8_t)tf && vs->vcm_n == n;
     #define VCM_FMT(v) (rf->v[v].nvn < S.nattr && rf->v[v].nvn < 32 ? (uint8_t)S.attr[rf->v[v].nvn].fmt : 0)
     for (int v = 0; v < n && same; v++) same = VCM_FMT(v) == vs->vcm_fmt[v];
     if (!same) { for (int v = 0; v < n; v++) vs->vcm_fmt[v] = VCM_FMT(v); vs->vcm_n = (uint8_t)n; vs->vcm_tf = (uint8_t)tf; vs->vcm_state = (uint8_t)(1 + vconv_any(vs, tf)); (void)vc_on(); }   // vc_on: its setting's line at the first draw, as vconv_bind logs it
+    vs->vcm_gen = g_vlayout_gen;
     #undef VCM_FMT
     if (vs->vcm_state == 2) { vconv_bind(en, vs, tf, dw, di); return; }
     g_vc_skip++;
@@ -26109,7 +26137,10 @@ static inline void state_op_ubo(uint32_t op, const void *a) {
 }
 static inline void state_op_vbuf(uint32_t op, const void *a) {
     p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(op, a, &tmp);
-    memcpy(&S.vbuf[b->first], b->r, sizeof *b->r * b->n);
+    if (memcmp(&S.vbuf[b->first], b->r, sizeof *b->r * b->n)) {
+        memcpy(&S.vbuf[b->first], b->r, sizeof *b->r * b->n);
+        g_vbuf_state_gen++;
+    }
 }
 static inline void state_op_tex(uint32_t op, const void *a) {
     p_bind_handles t1; const p_bind_handles *b = bind_rec(op, a, &t1);
@@ -26389,7 +26420,7 @@ static void pso_predict_rest_(void) {
         if (!a && nx && i < na) next += pso_pend_kick_next(qk, qv, qf);   // past the budget, or refused while PSO_PEND_ACTIVE builds run
     }
     g_pp_admit += (uint64_t)(admitted + next);
-    memcpy(&S, &Ssave, sizeof S); fbc_gen_bump(); R.sc = sc0; R.has_sc = has_sc0; args_dirty_all_w(AW_RESTORE); g_pso_dirty = pso_dirty; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_dss_dirty = dss_dirty; g_rast_dirty = RDIRTY_ALL; prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); fbc_gen_bump(); R.sc = sc0; R.has_sc = has_sc0; args_dirty_all_w(AW_RESTORE); g_pso_dirty = pso_dirty; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; g_vbuf_state_gen++; g_dss_dirty = dss_dirty; g_rast_dirty = RDIRTY_ALL; prog_resolve();
     static int logged; if (g_pp_kicked > (uint64_t)kicked0 && logged++ < 20) MLOG("parallel precompile: %d draws left in this submission, %d pipelines handed to the background", draws, (int)g_pp_kicked - kicked0);
 }
 // SetRenderTargets naming the targets of the open pass goes on in that pass. On a tile-based GPU a new pass loads and stores its whole attachments however little it draws; on the Switch the call costs nothing.
@@ -28436,7 +28467,7 @@ static void fsm_plan(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
         if (state_op(h.op, a)) continue;
         break;
     }
-    memcpy(&S, &Ssave, sizeof S); fbc_gen_bump(); args_dirty_all_w(AW_RESTORE); R = Rsave; g_pso_dirty = pso_dirty; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_dss_dirty = dss_dirty; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); fbc_gen_bump(); args_dirty_all_w(AW_RESTORE); R = Rsave; g_pso_dirty = pso_dirty; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; g_vbuf_state_gen++; g_dss_dirty = dss_dirty; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; prog_resolve();
     g_fsp_plan = fp; for (int i = 0; i < 8; i++) g_fsp_ps[i] = fps[i];
 }
 static void fsm_attach(MTL4RenderPassDescriptor *pd) {
@@ -28544,7 +28575,7 @@ static void fsm_run(id<MTL4RenderCommandEncoder> en) {
         if (h.op == OP_BARRIER || state_op(h.op, a)) continue;
         break;   // fsm_plan passed only state, targets, barriers and draws
     }
-    memcpy(&S, &Ssave, sizeof S); fbc_gen_bump(); args_dirty_all_w(AW_RESTORE); R = Rsave; g_pso_dirty = 1 | pso_dirty; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_dss_dirty = 1 | dss_dirty; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); fbc_gen_bump(); args_dirty_all_w(AW_RESTORE); R = Rsave; g_pso_dirty = 1 | pso_dirty; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; g_vbuf_state_gen++; g_dss_dirty = 1 | dss_dirty; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; prog_resolve();
     g_fsp_n = fn; memcpy(g_fsp_layer, fl, sizeof fl); for (int i = 0; i < 8; i++) g_fsp_ps[i] = fps[i];
 }
 static void wide_run(const p_draw_idx *di) {
@@ -29524,7 +29555,7 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
         g_csh_stop[5]++; g_csh_why = hq.op; break;   // anything else may end the pass, write memory or depend on the order (copies, updates, clears, targets, queries)
     }
     if (cur.bad) g_csh_stop[6]++;
-    memcpy(&S, &Ssave, sizeof S); R = Rsave; ubo_szgen_bump_all(); fb_s1_reset(); g_pso_dirty = pso_dirty || moved; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_dss_dirty = dss_dirty || moved; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); R = Rsave; ubo_szgen_bump_all(); fb_s1_reset(); g_pso_dirty = pso_dirty || moved; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; g_vbuf_state_gen++; g_dss_dirty = dss_dirty || moved; g_rast_dirty = RDIRTY_ALL; g_rt_gen++; prog_resolve();
     if (moved) { fbc_gen_bump(); args_dirty_all_w(AW_RESTORE); }
     else {
         memcpy(g_args_gen, ag_gen, sizeof ag_gen); memcpy(g_args_hgen, ag_hgen, sizeof ag_hgen); memcpy(g_args_ugen, ag_ugen, sizeof ag_ugen);

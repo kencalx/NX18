@@ -2608,7 +2608,10 @@ static uint64_t thr_sys_ns(void) {
     if (thread_info(me, THREAD_BASIC_INFO, (thread_info_t)&bi, &n) == KERN_SUCCESS) r = (uint64_t)bi.system_time.seconds * 1000000000ull + (uint64_t)bi.system_time.microseconds * 1000ull;
     mach_port_deallocate(mach_task_self(), me); return r;
 }
-// The submit-cost probes' default reading (nvn_queue.inc nq_cost_begin / nq_cost_end; DM_NVN_SUBMIT_PROBES=full keeps clock_gettime plus thr_sys_ns above): one THREAD_BASIC_INFO call gives this thread's CPU time (user plus kernel) and its kernel time, on a port kept per thread. pthread_mach_thread_np returns the port pthread already holds, so no send right is made and released per reading as mach_thread_self does. The times come in whole microseconds, but each scope takes the difference of two running totals, so the sums the stats lines print lose nothing on average (on an M4 Max, 20,000 scopes of 5 to 10 us summed to within 0.1% of clock_gettime's). A reading was clock_gettime, mach_thread_self, thread_info and mach_port_deallocate, about 0.73 us; it is now about 0.37 us
+// Thread CPU/kernel time helper using a cached pthread Mach port (avoids mach_thread_self + mach_port_deallocate per call).
+// In default DM_NVN_SUBMIT_PROBES mode 1 (nvn_queue.inc nq_cost_begin / nq_cost_end_role), per-scope CPU time uses clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+// plus thr_counts, while thr_times (THREAD_BASIC_INFO) and nq_task_events (TASK_EVENTS_INFO) are coalesced to slow scopes (>= 250 us) or every 4 ms per thread.
+// DM_NVN_SUBMIT_PROBES=full keeps per-scope clock_gettime + thr_sys_ns + nq_task_events.
 static __thread mach_port_t thr_port;
 static void thr_times(uint64_t *cpu, uint64_t *sys) {
     if (!thr_port) thr_port = pthread_mach_thread_np(pthread_self());

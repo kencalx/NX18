@@ -80,8 +80,8 @@ t_nvn: t_nvn.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_h
 t_pass_site: t_pass_site.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pass_site.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
 # The replay's timed-out event polls traced (../nvn/nvn_queue.inc nq_evt_*, DM_NVN_EVWAIT_TRACE): three events, two parked queues, the trace line's text
-t_evwait_trace: t_evwait_trace.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
-	clang $(CFLAGS) -fobjc-arc -o $@ t_evwait_trace.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+t_evwait_trace: t_evwait_trace.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H) zstddeclib.o
+	clang $(CFLAGS) -fobjc-arc -o $@ t_evwait_trace.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) zstddeclib.o $(FW)
 t_power_detail: t_power_detail.c ../nvn/nvn_power.h
 	clang $(CFLAGS) -o $@ t_power_detail.c
 # GPU headroom under the game's dynamic resolution (../nvn/nvn_drs_gpu.h), with Ocarina of Time's level stub run natively (its words from patches.py, into the host's gen folder)
@@ -1853,6 +1853,14 @@ t_w40_framegen_tvp_res_me: t_w40_framegen_tvp_res_me.m t_present_rescue_focus.c 
 check_t_w40_framegen_tvp_res_me: t_w40_framegen_tvp_res_me
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w40_framegen_tvp_res_me
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w40_framegen_tvp_res_me
+
+# Wave 41 Track 2 Adaptive mapped_event_wait Backoff with Raw-Store Self-Learning & Coalesced Mach MIG Probes
+t_w41_queue_idle_probes: t_w41_queue_idle_probes.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w41_queue_idle_probes.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_w41_queue_idle_probes
+check_t_w41_queue_idle_probes: t_w41_queue_idle_probes
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_w41_queue_idle_probes
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_w41_queue_idle_probes
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

@@ -140,7 +140,7 @@ enum {
     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
     RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S,
     RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL,
-    RO_T_ADDR, RO_T_ADDR_BATCH, RO_T_TEX, RO_T_SAMP,
+    RO_T_ADDR, RO_T_ADDR_BATCH, RO_T_TEX, RO_T_TEX_BATCH, RO_T_SAMP, RO_T_SAMP_BATCH,
     RO_LABEL, RO_R_TS, RO_C_TS,   // diagnostics: DM_NVN_ENC_LABEL, DM_NVN_GPUPROF
     RO_NOTE,   // a[0] an _Atomic uint64_t, a[1] a value: the encode thread has made every call before this one (rec_note_wait)
     RO_FLUSH,   // the held submissions go to the queue here (rec_flush_held: a present of the game's own texture)
@@ -459,6 +459,10 @@ static void pr_note(const rec_t *r) {
     if (op == RO_T_ADDR_BATCH) {
         pr_tab *p = pr_tab_of(r->a[0]); uint64_t hdr = r->a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
         for (unsigned k = 0; k < cnt; k++) { uint64_t idx = (hdr >> (4 + 5 * k)) & 0x1f; if (idx < PR_TSLOTS) { p->b[idx] = 0; p->mb |= 1u << idx; } }
+    } else if (op == RO_T_TEX_BATCH || op == RO_T_SAMP_BATCH) {
+        pr_tab *p = pr_tab_of(r->a[0]); uint64_t hdr = r->a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        for (unsigned k = 0; k < cnt; k++) { uint64_t idx = (hdr >> (4 + 7 * k)) & 0x7f; if (idx < PR_TSLOTS) {
+            if (op == RO_T_TEX_BATCH) { p->x[idx] = r->a[2 + k]; p->mx |= 1u << idx; } else { p->s[idx] = r->a[2 + k]; p->ms |= 1u << idx; } } }
     } else if (op == RO_T_ADDR || op == RO_T_TEX || op == RO_T_SAMP) {   // a table's slot, by identity: kept whether a pass is open or not (the tables persist across encoders)
         uint64_t i = r->a[2];
         if (i < PR_TSLOTS) { pr_tab *p = pr_tab_of(r->a[0]); uint32_t bit = 1u << i;
@@ -707,7 +711,17 @@ static void rec_exec(const rec_t *r) {
             else { for (unsigned k = 0; k < cnt; k++) [(id<MTL4ArgumentTable>)t setAddress:a[2 + k] atIndex:(NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)]; } }
         break; }
     case RO_T_TEX: { id t = rec_id(a[0]); if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){a[1]}, a[2]); else [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){a[1]} atIndex:a[2]]; } break; }
+    case RO_T_TEX_BATCH: { id t = rec_id(a[0]); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t);
+            if (__builtin_expect(g_rx_at_imp.ok, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+            else { for (unsigned k = 0; k < cnt; k++) [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){a[2 + k]} atIndex:(NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)]; } }
+        break; }
     case RO_T_SAMP: { id t = rec_id(a[0]); if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[1]}, a[2]); else [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]]; } break; }
+    case RO_T_SAMP_BATCH: { id t = rec_id(a[0]); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t);
+            if (__builtin_expect(g_rx_at_imp.ok, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+            else { for (unsigned k = 0; k < cnt; k++) [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[2 + k]} atIndex:(NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)]; } }
+        break; }
     case RO_LABEL: [(id<MTL4CommandEncoder>)e setLabel:rec_id(a[0])]; break;
     case RO_R_TS: [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:a[1] afterStage:a[2] intoHeap:rec_id(a[0]) atIndex:a[3]];
         if (g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[3]; g_rx_want_stamp = 0; }   // the submission's begin stamp: where the held one before it ends
@@ -734,8 +748,9 @@ static void *rec_thread(void *arg) {
         rx_set(RX_IDLE);
         pthread_mutex_lock(&g_rb_mu);
         while (!g_rb_head) {
-            if (g_rx_npend) {   // held commits and nothing more to encode: a short wait for the next submission while the GPU still has work (looked at every 50 us), then they go
-                for (int k = 0; k < 10 && !g_rb_head && !atomic_load(&g_rx_drain) && rx_busy(); k++) { struct timespec ts = {0, k < 2 ? 20000 : 50000}; g_rb_sleeping = 1; pthread_cond_timedwait_relative_np(&g_rb_work, &g_rb_mu, &ts); g_rb_sleeping = 0; }
+            if (g_rx_npend) {   // held commits and nothing more to encode: 4-step geometric wait (25+75+150+250 = 500 us) while the GPU still has work, then they go
+                static const long hold_ns[4] = {25000, 75000, 150000, 250000};
+                for (int k = 0; k < 4 && !g_rb_head && !atomic_load(&g_rx_drain) && rx_busy(); k++) { struct timespec ts = {0, hold_ns[k]}; g_rb_sleeping = 1; pthread_cond_timedwait_relative_np(&g_rb_work, &g_rb_mu, &ts); g_rb_sleeping = 0; }
                 if (g_rb_head) break;
                 g_rb_busy = 1; pthread_mutex_unlock(&g_rb_mu);
                 rx_set(RX_BLOCK);
@@ -865,6 +880,24 @@ static inline void rec_table_op(uint32_t op, id t, uint64_t v, NSUInteger i) {
             unsigned cnt = (unsigned)(prev->a[1] & 0xf);
             if (cnt < 12) {
                 prev->a[1] = (prev->a[1] & ~0xfull) | (uint64_t)(cnt + 1) | ((uint64_t)i << (4 + 5 * cnt));
+                prev->a[2 + cnt] = v;
+                return;
+            }
+        }
+    } else if ((op == RO_T_TEX || op == RO_T_SAMP) && i < 128 && __builtin_expect(g_pr_rp <= 0 && g_pr <= 0, 1) && g_rb_cur && g_rb_cur->n > 0) {
+        uint32_t bop = (op == RO_T_TEX) ? RO_T_TEX_BATCH : RO_T_SAMP_BATCH;
+        rec_t *prev = &g_rb_cur->r[g_rb_cur->n - 1];
+        if (prev->op == op && prev->a[0] == tp && prev->a[2] < 128) {
+            uint64_t v0 = prev->a[1], i0 = prev->a[2];
+            prev->op = bop;
+            prev->a[1] = 2ull | (i0 << 4) | ((uint64_t)i << 11);
+            prev->a[2] = v0; prev->a[3] = v;
+            return;
+        }
+        if (prev->op == bop && prev->a[0] == tp) {
+            unsigned cnt = (unsigned)(prev->a[1] & 0xf);
+            if (cnt < 8) {
+                prev->a[1] = (prev->a[1] & ~0xfull) | (uint64_t)(cnt + 1) | ((uint64_t)i << (4 + 7 * cnt));
                 prev->a[2 + cnt] = v;
                 return;
             }

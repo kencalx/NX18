@@ -12,6 +12,20 @@
 #include <mach/mach_time.h>
 #include <mach/mach.h>   // vm_region_64: a fault no range claims (page_writable)
 #include <sched.h>
+#if defined(__SANITIZE_THREAD__)
+#define DM_DIRTY_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define DM_DIRTY_TSAN 1
+#else
+#define DM_DIRTY_TSAN 0
+#endif
+#else
+#define DM_DIRTY_TSAN 0
+#endif
+#if defined(__aarch64__) && !DM_DIRTY_TSAN
+#include <arm_neon.h>
+#endif
 
 // Order of page state and mprotect: the side changing protection first sets the state to BUSY and sets the final state only after mprotect has landed; other threads wait when they see BUSY.
 //   set read-only: NONE -> BUSY -> mprotect(read-only) -> PROT; unprotect: PROT -> BUSY -> mprotect(writable) -> NONE.
@@ -1030,12 +1044,77 @@ void nvn_dirty_tick(void) { atomic_fetch_add(&g_now, 1); }   // no page is stamp
 // As nvn_dirty_since, with the caller's last range kept in *span (rechecked, scanned again only if it no longer holds the span; a slot reused by another pool over the same memory
 // holds it too, and a stamp older than that pool's registration then counts as written: born): a packaged texture keeps its handle (the scan over every range ran twice per texture lookup), and a sparse texture's page-table walk (hle_nvn.c vpt_walk) asks once per run of
 // physical pages, which mostly lie in one pool, where find_span scans every registered range (about 4,300 in a Mario Kart World race)
+// Zero-RMW pin-free seqlock clean-range fast path: range blocks (g_blk) are never freed and
+// add_range / remove_range bracket all metadata changes inside g_range_epoch (odd while mutating,
+// even when stable), while every gen[i] write goes through stamp_page (gen -> last_max -> wseq).
+// Only _Atomic fields embedded directly in range_t are read (never dereferencing r->gen/state/etc.),
+// so concurrent slot reuse or page-array reallocation is both memory-safe and TSan-clean.
+static inline int clean_seqlock_try(range_t *r, uintptr_t a, uintptr_t end, uint64_t stamp, uint64_t *wseq_out) {
+    if (!r) return 0;
+    uint64_t ep0 = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
+    if (ep0 & 1u) return 0;
+    if (!atomic_load_explicit(&r->live, memory_order_acquire)) return 0;
+    uintptr_t base = rb(r), hi = re(r);
+    if (a < base || end > hi) return 0;
+    uint64_t s0 = atomic_load_explicit(&r->wseq, memory_order_acquire);
+    uint64_t born = atomic_load_explicit(&r->born, memory_order_relaxed);
+    uint64_t last = atomic_load_explicit(&r->last, memory_order_acquire);
+    if (stamp < born || last > stamp) return 0;
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&r->wseq, memory_order_relaxed) != s0) return 0;
+    if (!atomic_load_explicit(&r->live, memory_order_relaxed)) return 0;
+    if (atomic_load_explicit(&g_range_epoch, memory_order_relaxed) != ep0) return 0;
+    if (wseq_out) *wseq_out = s0;
+    return 1;
+}
+// Vectorized / relaxed-batch scan of page generations r->gen[p..q] for any page > stamp.
+// On non-TSan ARM64, compares 4 x uint64_t (32 B) per iteration via sign-bit flip (0x8000000000000000ull)
+// into signed int64_t (order-preserving across all [0..UINT64_MAX]), ending with an acquire fence.
+static inline int gen_span_dirty(const _Atomic uint64_t *gen, uintptr_t p, uintptr_t q, uint64_t stamp) {
+    _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t) && _Alignof(_Atomic uint64_t) == _Alignof(uint64_t),
+                   "gen[] must have plain uint64_t layout for ARM64 single-copy atomic NEON loads");
+    uintptr_t i = p;
+#if defined(__aarch64__) && !DM_DIRTY_TSAN
+    if (q >= p + 3) {
+        const uint64x2_t sign = vdupq_n_u64(0x8000000000000000ull);
+        const int64x2_t vstamp = vreinterpretq_s64_u64(veorq_u64(vdupq_n_u64(stamp), sign));
+        for (; i + 3 <= q; i += 4) {
+            uint64x2_t a0 = vld1q_u64((const uint64_t *)&gen[i]);
+            uint64x2_t a1 = vld1q_u64((const uint64_t *)&gen[i + 2]);
+            uint64x2_t c0 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a0, sign)), vstamp);
+            uint64x2_t c1 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a1, sign)), vstamp);
+            if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(c0, c1))) != 0) {
+                atomic_thread_fence(memory_order_acquire);
+                return 1;
+            }
+        }
+    }
+#else
+    for (; i + 3 <= q; i += 4) {
+        uint64_t g0 = atomic_load_explicit(&gen[i], memory_order_relaxed);
+        uint64_t g1 = atomic_load_explicit(&gen[i + 1], memory_order_relaxed);
+        uint64_t g2 = atomic_load_explicit(&gen[i + 2], memory_order_relaxed);
+        uint64_t g3 = atomic_load_explicit(&gen[i + 3], memory_order_relaxed);
+        if (g0 > stamp || g1 > stamp || g2 > stamp || g3 > stamp) {
+            atomic_thread_fence(memory_order_acquire);
+            return 1;
+        }
+    }
+#endif
+    for (; i <= q; i++) {
+        if (atomic_load_explicit(&gen[i], memory_order_relaxed) > stamp) {
+            atomic_thread_fence(memory_order_acquire);
+            return 1;
+        }
+    }
+    atomic_thread_fence(memory_order_acquire);
+    return 0;
+}
 static int range_dirty(range_t *r, uintptr_t lo, uintptr_t hi, uint64_t stamp) {
     if (stamp < atomic_load_explicit(&r->born, memory_order_relaxed)) return 1;   // checked before this pool was registered over the memory: what was written there in between left no generation (born)
+    if (atomic_load_explicit(&r->last, memory_order_acquire) <= stamp) return 0;   // every gen[i] writer goes through stamp_page -> last_max
     uintptr_t base = rb(r), p = (lo - base) >> g_shift, q = (hi - 1 - base) >> g_shift;
-    for (uintptr_t i = p; i <= q; i++)
-        if (atomic_load(&r->gen[i]) > stamp) return 1;   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
-    return 0;
+    return gen_span_dirty(r->gen, p, q, stamp);   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
 }
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
@@ -1043,6 +1122,11 @@ int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint
     if (!span) span = &local_span;
     uintptr_t a = (uintptr_t)addr, end = a + len;
     if (end < a) return 1;
+    range_t *cand = *span ? (range_t *)*span : find_span(a, len);
+    if (clean_seqlock_try(cand, a, end, stamp, NULL)) {
+        *span = cand;
+        return 0;
+    }
     range_t *r = pin_span((range_t *)*span, a, len);
     if (r) {
         *span = r;
@@ -1073,15 +1157,22 @@ int nvn_dirty_since_seq(const void *span, const void *addr, size_t len, uint64_t
     if (wp) *wp = NULL;
     if (w) *w = 0;
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr;
-    if (a + len < a) return 1;
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return 1;
+    range_t *cand = span ? (range_t *)span : find_span(a, len);
+    uint64_t s = 0;
+    if (clean_seqlock_try(cand, a, end, stamp, &s)) {
+        if (wp) *wp = (const void *)&cand->wseq;
+        if (w) *w = s;
+        return 0;
+    }
     range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return 1;   // untracked: dirty, as nvn_dirty_since_cached
-    uint64_t s = atomic_load(&r->wseq);   // before the pages are read: a store they miss moves it after
+    s = atomic_load(&r->wseq);   // before the pages are read: a store they miss moves it after
     int wr = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // (born, as nvn_dirty_since_cached)
     if (!wr && atomic_load(&r->last) > stamp) {
-        uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
-        for (uintptr_t i = p; i <= q && !wr; i++) wr = atomic_load(&r->gen[i]) > stamp;
+        uintptr_t p = (a - rb(r)) >> g_shift, q = (end - 1 - rb(r)) >> g_shift;
+        wr = gen_span_dirty(r->gen, p, q, stamp);
     }
     if (!wr) { if (wp) *wp = (const void *)&r->wseq; if (w) *w = s; }   // the slot's memory stays for the run (range blocks are never freed)
     unpin(r);
@@ -1093,14 +1184,19 @@ int nvn_dirty_since_last(const void **span, const void *addr, size_t len, uint64
     if (!len) return 0;
     const void *local_span = NULL;
     if (!span) span = &local_span;
-    uintptr_t a = (uintptr_t)addr;
-    if (a + len < a) return 1;
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return 1;
+    range_t *cand = *span ? (range_t *)*span : find_span(a, len);
+    if (clean_seqlock_try(cand, a, end, stamp, NULL)) {
+        *span = cand;
+        return 0;
+    }
     range_t *r = pin_span((range_t *)*span, a, len); *span = r;
     if (!r) return 1;   // untracked: dirty, as nvn_dirty_since_cached
     int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // (born, as there)
     if (!w && atomic_load(&r->last) > stamp) {
-        uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
-        for (uintptr_t i = p; i <= q && !w; i++) w = atomic_load(&r->gen[i]) > stamp;
+        uintptr_t p = (a - rb(r)) >> g_shift, q = (end - 1 - rb(r)) >> g_shift;
+        w = gen_span_dirty(r->gen, p, q, stamp);
     }
     unpin(r);
     return w;

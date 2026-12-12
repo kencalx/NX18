@@ -19,9 +19,11 @@ static kern_return_t t_thread_info_fn(thread_inspect_t t,thread_flavor_t f,threa
 #define mach_thread_self() t_mach_thread_self()
 #define thread_info(t,f,i,n) t_thread_info_fn(t,f,i,n)
 #define nvn_game_fps nvn_game_fps_mtl_default
+#define nvn_game_present_itv nvn_game_present_itv_mtl_default
 #define nvn_event_publish_gpu event_test_publish
 #include "../nvn/nvn_mtl.m"
 #undef nvn_event_publish_gpu
+#undef nvn_game_present_itv
 #undef nvn_game_fps
 #define g_ft g_ft_hle
 #include "../nvn/hle_nvn.c"
@@ -669,8 +671,8 @@ static int queue_idle(uint64_t timeout) {
     }
     pthread_mutex_unlock(&nq_mu); return idle;
 }
-// The submit-cost probes (nq_cost_begin / nq_cost_end) read the thread's times with one thread_info call each and make no thread port (DM_NVN_SUBMIT_PROBES=full: clock_gettime plus
-// mach_thread_self, thread_info and the port's release, as before), and the CPU time they add up matches the thread's own clock
+// The submit-cost probes (nq_cost_begin / nq_cost_end) read CPU time via CLOCK_THREAD_CPUTIME_ID with coalesced thread_info calls and make no thread port
+// (DM_NVN_SUBMIT_PROBES=full: clock_gettime plus mach_thread_self, thread_info and the port's release, as before), and the CPU time they add up matches the thread's own clock
 static void probe_cost(void) {
     int full=env_is("DM_NVN_SUBMIT_PROBES","full");
     printf("CASE submit-cost probes (%s)\n",full?"full":"default");
@@ -684,7 +686,7 @@ static void probe_cost(void) {
     printf("probes: %u thread port calls and %u thread_info calls for %d scopes; %.0f ns a scope with nothing in it; CPU %.3f ms counted of %.3f ms on the thread's clock, kernel %.3f ms\n",
            self,info,N,per,(c1-c0)/1e6,(k1-k0)/1e6,(s1-s0)/1e6);
     if(full) CHECK(self==2u*N && info==2u*N,"DM_NVN_SUBMIT_PROBES=full: a thread port and a thread_info call per reading, as before");
-    else CHECK(self==0 && info==2u*N,"one thread_info call per reading and no thread port made");
+    else CHECK(self==0 && info<N/4,"coalesced thread_info calls and no thread port made");
     double ratio=k1>k0?(double)(c1-c0)/(double)(k1-k0):0;
     CHECK(ratio>0.85 && ratio<1.02,"the probes' CPU time matches the thread's clock");
     CHECK(s1-s0<=c1-c0,"the kernel time is part of the CPU time");

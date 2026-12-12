@@ -86,6 +86,7 @@ typedef struct thr {
     uint64_t nsvc;             // SVC count (for the state dump)
     uint64_t nsvc_any;         // every SVC that entered through the gate (thr_svc_enter), thread SVCs or not: "no other SVC between" for an event poll (dm_evpoll_note)
     volatile void *ep_word; uint64_t ep_val, ep_goal, ep_svc, ep_t; int ep_how, ep_kind;   // the last poll of this thread: nvnEventGetValue's word and the value it read (ep_kind 0, DM_NVN_EVPOLL_WAKE), or a zero-timeout
+    volatile void *ep_word2; uint32_t ep_val2;   // prior event word polled in the same SVC epoch (2-event poll ring for dm_evpoll_note / evpoll_sleep)
                                // nvnSyncWait's unreached fence, the host's completed-fence word, its value then and the fence (ep_goal; ep_kind 1, DM_NVN_SYNCPOLL_WAKE), or a frame history that listed
                                // its newest frame queued, the present queue's handed-on count and that frame's ticket (ep_kind 2, DM_VI_HISTORY_WAKE); nsvc_any and the time then; how its last poll's sleep ended
     uint64_t nyield, nyield_seen, nbackoff, nbackoff_seen;   // Yields (SleepThread 0/-1/-2) and those the back-off turned into short sleeps, with both counts at the last power report (dm_yield_top)
@@ -191,16 +192,22 @@ static inline void park_progress(void) {
         if (atomic_load(&g_pk_bg_sleep)) os_sync_wake_by_address_all((void *)&g_pk_bg_word, sizeof g_pk_bg_word, OS_SYNC_WAKE_BY_ADDRESS_NONE);
     }
 }
-static inline void park_reg(thr_t *me, int on) {
-    if (me->pk_reg == on) return;
+static inline int park_reg(thr_t *me, int on) {
     if (on) {
-        me->pk_bg = (uint8_t)park_is_bg(me);
+        uint8_t bg = (uint8_t)park_is_bg(me);
+        if (me->pk_reg) {
+            if (me->pk_bg == bg) return 0;
+            atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, -1);
+        }
+        me->pk_bg = bg;
         me->pk_reg = 1;
-        atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, 1);
-    } else {
-        me->pk_reg = 0;
-        atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, -1);
+        atomic_fetch_add(bg ? &g_pk_bg_reg : &g_pk_reg, 1);
+        return 1;
     }
+    if (!me->pk_reg) return 0;
+    me->pk_reg = 0;
+    atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, -1);
+    return 1;
 }
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
 DM_LINE(_Atomic uint64_t, g_preempt_n);   // same-core handoffs: count and total wait (svc_thread)
@@ -1660,7 +1667,7 @@ static void sp_mode_init(void) {
 static int sp_mode(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sp_mode_init); return g_sp_mode; }
 static int sp_on(void) { return g_sp_mode == 1 || mtl_sw_on(g_sp_mode); }
 // One back-off sleep of bo ns, counted for the power line
-static void backoff_sleep(thr_t *me, uint64_t bo) { THR_STAT_ADD(me->nbackoff, 1); me->sleeping = 1; struct timespec ts = {(time_t)(bo / 1000000000ull), (long)(bo % 1000000000ull)}; nanosleep(&ts, 0); me->sleeping = 0; }
+static void backoff_sleep(thr_t *me, uint64_t bo) { if (me->pk_reg) park_reg(me, 0); THR_STAT_ADD(me->nbackoff, 1); me->sleeping = 1; struct timespec ts = {(time_t)(bo / 1000000000ull), (long)(bo % 1000000000ull)}; nanosleep(&ts, 0); me->sleeping = 0; }
 // sched_yield, or a short sleep once the wait has lasted run_ns past the back-off's start
 static void yield_for(thr_t *me, uint64_t run_ns, int clock) {
     uint64_t bo = yield_backoff_ns(run_ns, clock);
@@ -1759,6 +1766,7 @@ void dm_thread_acquire_mark(void) {
 // yield finds the run over, so a run is in the power window of that yield, and the last run of a thread that blocks for long or exits is never in the lengths
 static void ystorm_close(thr_t *me) {
     barrier_rescue_end(me);
+    if (me->pk_reg) park_reg(me, 0);
     if (me->ys_n < 2) return;
     THR_STAT_ADD(me->tight_ns, me->ys_d);
     uint64_t len = me->ys_ret - me->ys_t0; int b = 0;
@@ -1834,8 +1842,10 @@ static int park_mode(void) {
 }
 // Whether the yield starting at y0 parks: a tight run (ystorm_note continued it) past the park start, not a clock wait; the first such yield only registers the thread
 static int park_check(thr_t *me, uint64_t y0, int clock) {
-    int want = park_mode() && !clock && ystorm_mode() && me->ys_n > 1 && y0 - me->ys_t0 >= atomic_load_explicit(&g_pk_start, memory_order_relaxed);
-    if (!want || !me->pk_reg) { park_reg(me, want); return 0; }
+    int in_run = park_mode() && !clock && ystorm_mode() && me->ys_n > 1;
+    if (!in_run) { if (me->pk_reg) park_reg(me, 0); return 0; }
+    if (y0 - me->ys_t0 < atomic_load_explicit(&g_pk_start, memory_order_relaxed)) return 0;
+    if (park_reg(me, 1)) return 0;
     return 1;
 }
 static int park_wait(_Atomic uint32_t *w, uint32_t v, uint64_t ns) { return os_sync_wait_on_address_with_timeout((void *)w, v, sizeof *w, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, ns); }
@@ -1980,7 +1990,7 @@ static int syncpoll_yield(thr_t *me, uint64_t len, int park, volatile void *w, u
 // Bounded WFET pause for short SleepThread(1..20.1 us) calls in active tight runs on FEAT_WFxT CPUs (Apple M4/A18+).
 // Avoids turning explicit micro-sleeps into 200x faster userspace spin loops before DM_YIELD_PARK starts, while waking
 // immediately (~42 ns) on any park_progress() write to g_pk_word. DM_YIELD_WFET=0 disables for A/B.
-enum { SHORT_WFET_MIN_NS = 1000, SHORT_WFET_CAP_NS = 2000, BARRIER_WFET_NS = 1500 };
+enum { SHORT_WFET_MIN_NS = 1000, SHORT_WFET_CAP_NS = 10000, BARRIER_WFET_NS = 1500 };
 static _Atomic int g_yield_wfet = -1;
 static _Atomic uint64_t g_short_wfet_n;
 static _Atomic uint64_t g_barrier_wfet_n;
@@ -1994,19 +2004,33 @@ static int yield_wfet_on(void) {
         LOG("DM_YIELD_WFET=0: short SleepThread (<=20.1 us) and pre-park barrier spins run without WFET");
     return atomic_load_explicit(&g_yield_wfet, memory_order_relaxed);
 }
-// Progress-armed bounded WFET wait on g_pk_word. Temporarily bumps g_pk_reg (without touching me->pk_reg or g_pk_sleep)
-// so park_progress() increments g_pk_word and wakes WFET in ~42 ns without triggering kernel os_sync_wake syscalls.
-static inline int wfet_wait_progress_ns(uint64_t wait_ns) {
+// Progress-armed bounded WFET wait on the caller's foreground (g_pk_word) or background (g_pk_bg_word) channel.
+// Uses sticky registration via park_reg(me, 1) (without touching g_pk_sleep / g_pk_bg_sleep) so repeated
+// short_sleep_wfet / barrier_spin_wfet calls in a tight run avoid per-call global seq_cst RMWs and wake in < 80 ns
+// on matching park_progress() without issuing os_sync_wake_by_address_all syscalls.
+static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
 #if defined(__aarch64__)
     if (!dm_spin_wfet()) return 0;
     uint64_t ticks = dm_cnt_ticks(wait_ns);
     if (!ticks) return 0;
-    atomic_fetch_add_explicit(&g_pk_reg, 1, memory_order_seq_cst);
-    uint32_t snap = atomic_load_explicit(&g_pk_word, memory_order_acquire);
-    (void)dm_wfe_once32(&g_pk_word, snap, dm_cntvctss() + ticks);
-    atomic_fetch_sub_explicit(&g_pk_reg, 1, memory_order_relaxed);
+    int bg = me ? park_is_bg(me) : 0;
+    if (me) {
+        if (park_mode()) park_reg(me, 1);
+        bg = me->pk_reg ? (int)me->pk_bg : bg;
+    } else {
+        atomic_fetch_add_explicit(&g_pk_reg, 1, memory_order_seq_cst);
+    }
+    _Atomic uint32_t *pword = bg ? &g_pk_bg_word : &g_pk_word;
+    uint64_t dl = dm_cntvctss() + ticks;
+    uint32_t snap = atomic_load_explicit(pword, memory_order_acquire);
+    for (;;) {
+        uint32_t wcur = dm_wfe_once32(pword, snap, dl);
+        if (wcur != snap || dm_cntvctss() >= dl) break;
+    }
+    if (!me) atomic_fetch_sub_explicit(&g_pk_reg, 1, memory_order_relaxed);
     return 1;
 #else
+    (void)me;
     (void)wait_ns;
     return 0;
 #endif
@@ -2014,11 +2038,11 @@ static inline int wfet_wait_progress_ns(uint64_t wait_ns) {
 static inline void short_sleep_wfet(thr_t *me, int64_t short_ns) {
     if (short_ns < SHORT_WFET_MIN_NS || !me || me->ys_n < 2 || !yield_wfet_on()) return;
     uint64_t wait_ns = (uint64_t)short_ns < SHORT_WFET_CAP_NS ? (uint64_t)short_ns : SHORT_WFET_CAP_NS;
-    if (wfet_wait_progress_ns(wait_ns)) atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
+    if (wfet_wait_progress_ns(me, wait_ns)) atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
 }
 static inline int barrier_spin_wfet(thr_t *me) {
     if (!me || !ystorm_mode() || me->ys_n < 3 || !yield_wfet_on()) return 0;
-    if (!wfet_wait_progress_ns(BARRIER_WFET_NS)) return 0;
+    if (!wfet_wait_progress_ns(me, BARRIER_WFET_NS)) return 0;
     atomic_fetch_add_explicit(&g_barrier_wfet_n, 1, memory_order_relaxed);
     return 1;
 }
@@ -2193,6 +2217,7 @@ static void poll_wait_end(int64_t ns, int64_t r, const uint64_t *regs, uint64_t 
 // guest's own sleep. Not a clock wait (clock_wait): a loop that sleeps until a time it reads is lengthened the same way, up to the cap late (no such game is known)
 void dm_guest_sleep_ns(int64_t ns);
 static void poll_sleep(thr_t *me, int64_t ns) {
+    if (me->pk_reg) park_reg(me, 0);
     uint64_t now = now_ns();
     if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;   // a new run
     me->yrun_svc = me->nsvc;
@@ -2453,7 +2478,7 @@ static void sleep_precise(uint64_t dl) {
 // which advances that clock, waits for. Also for host hooks that stand for a call which blocks on hardware (hle_net.c: Poll / Select with nothing to wait on)
 void dm_guest_sleep_ns(int64_t ns) {
     if (ns <= 0) return;
-    thr_t *me = thr_self(); if (me) me->sleeping = 1;
+    thr_t *me = thr_self(); if (me) { if (me->pk_reg) park_reg(me, 0); me->sleeping = 1; }
     uint64_t now = now_ns(), dl = (uint64_t)ns > UINT64_MAX - now ? UINT64_MAX : now + (uint64_t)ns;
     sleep_precise(dl);
     if (me) me->sleeping = 0;
@@ -2466,6 +2491,7 @@ int dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) {
     if (ns <= 0) return 0;
     if (ns > BLOCK_MAX_REL_NS) ns = BLOCK_MAX_REL_NS;
     if (me) {
+        if (me->pk_reg) park_reg(me, 0);
         me->sleeping = 1;
         pthread_mutex_lock(&g_host_cv_lock);
         me->host_cv = c;
@@ -2508,6 +2534,11 @@ static int ep_mode(void) {
 void dm_evpoll_note(volatile uint32_t *word, uint32_t v) {
     if (atomic_load_explicit(&g_ep_mode, memory_order_relaxed) == 0 || ep_mode() <= 0) return;
     thr_t *me = thr_self(); if (!me) return;
+    if (me->ep_word && me->ep_kind == 0 && me->ep_svc == me->nsvc_any && me->ep_word != (volatile void *)word) {
+        me->ep_word2 = me->ep_word; me->ep_val2 = (uint32_t)me->ep_val;
+    } else {
+        me->ep_word2 = NULL;
+    }
     me->ep_word = word; me->ep_val = v; me->ep_goal = 0; me->ep_kind = 0; me->ep_svc = me->nsvc_any; me->ep_t = now_ns();
 }
 // An event word was just written (nvn_queue.inc nq_event_publish, after its store): wake a poll's sleep on it. With nobody waiting, a fence and one load
@@ -2541,7 +2572,7 @@ void dm_syncpoll_note(const volatile uint64_t *done, uint64_t fence) {
     if (atomic_load_explicit(&g_spw_mode, memory_order_relaxed) == 0 || spw_mode() <= 0 || ((uintptr_t)done & 7)) return;
     thr_t *me = thr_self(); if (!me) return;
     uint64_t seen = atomic_load((const _Atomic uint64_t *)done); if (seen >= fence) return;
-    me->ep_word = (volatile void *)done; me->ep_val = seen; me->ep_goal = fence; me->ep_kind = 1; me->ep_svc = me->nsvc_any; me->ep_t = now_ns();
+    me->ep_word = (volatile void *)done; me->ep_word2 = NULL; me->ep_val = seen; me->ep_goal = fence; me->ep_kind = 1; me->ep_svc = me->nsvc_any; me->ep_t = now_ns();
 }
 // The calling guest thread's SVC count (nsvc_any), for hle_nvn.c's bare poll loops (DM_NVN_SYNCSPIN_WAKE): two polls with the same count had no SVC between them. 0 on a host thread
 uint64_t dm_thread_svc_seq(void) { thr_t *me = thr_self(); return me ? me->nsvc_any : 0; }
@@ -2574,7 +2605,7 @@ void dm_vihist_note(const volatile uint64_t *done, uint64_t ticket) {
     if (atomic_load_explicit(&g_vh_mode, memory_order_relaxed) == 0 || vh_mode() <= 0 || ((uintptr_t)done & 7)) return;
     thr_t *me = thr_self(); if (!me) return;
     uint64_t seen = atomic_load((const _Atomic uint64_t *)done); if (seen >= ticket) return;
-    me->ep_word = (volatile void *)done; me->ep_val = seen; me->ep_goal = ticket; me->ep_kind = 2; me->ep_svc = me->nsvc_any; me->ep_t = now_ns();
+    me->ep_word = (volatile void *)done; me->ep_word2 = NULL; me->ep_val = seen; me->ep_goal = ticket; me->ep_kind = 2; me->ep_svc = me->nsvc_any; me->ep_t = now_ns();
 }
 // The handed-on count moved (nvn_mtl.m, after each write, with g_pq_cv's broadcast): wake the frame history sleeps on it. With nobody waiting, a fence and one load
 void dm_vihist_publish(const volatile uint64_t *done) {
@@ -2592,14 +2623,16 @@ static uint64_t ep_load(volatile void *w, int wide) { return wide ? atomic_load(
 // least once however short (a nanosleep of 10 µs sleeps; sleep_precise returns within SP_NEAR_NS of its deadline, a step it would not take, so a sleep's own length need not). No lost wakeup: the waiter puts the word in a slot and
 // counts itself (both sequentially consistent) before it compares the word, and the kernel compares it again as it queues the waiter; the publisher stores the word, fences, then
 // looks at the count and the slots, so either it sees the waiter and wakes it, or the waiter sees the new value
+static _Thread_local uint32_t g_ep_over_ns = 60000;
 static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t goal, uint64_t t0, uint64_t ns, int one, int *how_out) {
     int slot = -1;
     for (int i = 0; i < EP_SLOTS && slot < 0; i++) { uintptr_t z = 0; if (atomic_compare_exchange_strong(&g_ep_slot[i], &z, (uintptr_t)w)) slot = i; }
     if (slot < 0) return 0;
     atomic_fetch_add(&g_ep_nwait, 1);
     me->sleeping = 1;
-    // The steps of sleep_precise (3/4 of what is left, the rest under 100 µs, done within SP_NEAR_NS of the deadline), each a wait on the word: the kernel's timer for the
-    // wait carries the same slack as nanosleep's, so one wait for the whole time ended 15-65 % late (a 1 ms poll on an M-series Mac: 1.16-1.64 ms)
+    // Calibrated single-shot step using a per-thread timer-overshoot EMA (g_ep_over_ns, clamped to [10, 250] us) plus
+    // a <= 25 us WFET tail for 32-bit event words on FEAT_WFxT CPUs: cuts timed-out 1 ms polls from 3-4 kernel timer
+    // syscalls down to ~1 while preserving deadline accuracy and exact EP_READY/EP_WOKEN/EP_TIMER/EP_SLEPT classification.
     uint64_t dl = t0 + ns; int how = EP_SLEPT, timer = 0;
     for (int i = 0;; i++) {
         uint64_t c = ep_load(w, wide);
@@ -2607,12 +2640,43 @@ static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t
         v = c;   // a fence short of the goal: wait on the word's new value (an event's word is unchanged here)
         uint64_t now = now_ns(); if (now + SP_NEAR_NS >= dl && (i || !one || now >= dl)) break;
         if (i == 64) { sleep_precise(dl); break; }   // 64 looks with the goal not met (a publish of the same value, or fences short of the goal, wake it too): the rest as a plain sleep
-        uint64_t rem = dl - now, step = rem < 100000 ? rem : rem - rem / 4;
+        uint64_t rem = dl - now, step;
+        if (rem <= 80000) {
+            step = rem;
+        } else {
+            uint64_t margin = (uint64_t)g_ep_over_ns + 15000;
+            step = rem > margin + 40000 ? rem - margin : rem - rem / 4;
+            if (step > rem) step = rem;
+            if (step < rem / 2) step = rem / 2;
+        }
         // returns at once if the word no longer holds v; EINTR or a wake that finds it unchanged is a look again
         timer = 0; EP_TEST_WAIT(now, step);
         if (os_sync_wait_on_address_with_timeout((void *)w, v, wide ? sizeof(uint64_t) : sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, step) < 0) {
-            if (errno == ETIMEDOUT) timer = 1;
-            else if (errno != EINTR) { atomic_fetch_add_explicit(&g_ep_nowait, 1, memory_order_relaxed); sleep_precise(dl); break; } }   // a word the kernel will not wait on: the rest as a plain sleep
+            if (errno == ETIMEDOUT) {
+                timer = 1;
+                uint64_t after = now_ns();
+                uint64_t took = after > now ? after - now : step;
+                uint64_t ov = took > step ? took - step : 0;
+                if (ov < 500000) {
+                    uint32_t ema = (g_ep_over_ns * 3u + (uint32_t)ov) / 4u;
+                    g_ep_over_ns = ema < 10000u ? 10000u : ema > 250000u ? 250000u : ema;
+                }
+#if defined(__aarch64__)
+                if (after + SP_NEAR_NS < dl && dl - after <= 25000ull && !wide && dm_spin_wfet()) {
+                    if (ep_load(w, 0) != v) { how = EP_TIMER; break; }
+                    uint64_t ticks = dm_cnt_ticks(dl - after);
+                    if (ticks) {
+                        uint64_t wdl = dm_cntvctss() + ticks;
+                        for (;;) {
+                            uint32_t wcur = dm_wfe_once32((_Atomic uint32_t *)(uintptr_t)w, (uint32_t)v, wdl);
+                            if (wcur != (uint32_t)v) { timer = 0; break; }
+                            if (dm_cntvctss() >= wdl) break;
+                        }
+                    }
+                }
+#endif
+            } else if (errno != EINTR) { atomic_fetch_add_explicit(&g_ep_nowait, 1, memory_order_relaxed); sleep_precise(dl); break; }
+        }   // a word the kernel will not wait on: the rest as a plain sleep
     }
     atomic_fetch_sub(&g_ep_nwait, 1); atomic_store(&g_ep_slot[slot], 0);
     me->sleeping = 0; me->ep_how = how; *how_out = how;
@@ -2622,9 +2686,17 @@ static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t
 // A sleep shorter than the back-off's longest (yield_backoff_cap, 250 µs) stays poll_sleep's: past 2 ms of polling the back-off stretches it to up to 250 µs, which a wait on
 // the word cut to the guest's own length (a 100 µs poll of a GPU frame woke 2.5 times as often); its early wake would gain at most 250 µs
 static int evpoll_sleep(thr_t *me, int64_t ns) {
-    volatile void *w = me->ep_word; uint64_t v = me->ep_val; me->ep_word = NULL;
+    volatile void *w = me->ep_word, *w2 = me->ep_word2;
+    uint64_t v = me->ep_val; uint32_t v2 = me->ep_val2;
+    me->ep_word = NULL; me->ep_word2 = NULL;
     if (!w || me->ep_svc + 1 != me->nsvc_any || ns > EP_MAX_NS || (uint64_t)ns < yield_backoff_cap() || ((uintptr_t)w & 3)) return 0;   // another SVC came between (this SleepThread is the one after the note)
     uint64_t t0 = now_ns(); if (t0 - me->ep_t > EP_GAP_NS) return 0;
+    if (me->pk_reg) park_reg(me, 0);
+    if (w2 && !((uintptr_t)w2 & 3) && ep_load(w2, 0) != v2) {
+        me->ep_how = EP_READY;
+        atomic_fetch_add_explicit(&g_ep_n[EP_READY], 1, memory_order_relaxed);
+        return 1;
+    }
     int how; if (!word_wait(me, w, 0, v, 0, t0, (uint64_t)ns, 0, &how)) return 0;
     atomic_fetch_add_explicit(&g_ep_n[how], 1, memory_order_relaxed);
     return 1;
@@ -2633,7 +2705,7 @@ static int evpoll_sleep(thr_t *me, int64_t ns) {
 static volatile void *syncpoll_take(thr_t *me, uint64_t *v, uint64_t *goal, uint64_t now) {
     volatile void *w = me->ep_word;
     if (!w || me->ep_kind != 1) return NULL;
-    me->ep_word = NULL;
+    me->ep_word = NULL; me->ep_word2 = NULL;
     if (me->ep_svc + 1 != me->nsvc_any || now - me->ep_t > EP_GAP_NS) return NULL;
     *v = me->ep_val; *goal = me->ep_goal; return w;
 }
@@ -2642,6 +2714,7 @@ static volatile void *syncpoll_take(thr_t *me, uint64_t *v, uint64_t *goal, uint
 static int syncpoll_sleep(thr_t *me, int64_t ns) {
     uint64_t t0 = now_ns(), v, goal; volatile void *w = syncpoll_take(me, &v, &goal, t0);
     if (!w || ns > SPW_MAX_NS) return 0;
+    if (me->pk_reg) park_reg(me, 0);
     uint64_t len = (uint64_t)ns; int poll = len < yield_backoff_cap(), bo = 0;
     if (poll) {   // poll_sleep's run of yields: its back-off once the run has lasted 2 ms
         if (me->yrun_svc + 1 != me->nsvc || t0 - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = t0;
@@ -2659,9 +2732,10 @@ static int syncpoll_sleep(thr_t *me, int64_t ns) {
 // SleepThread(ns) after a frame history read that listed its newest frame queued (DM_VI_HISTORY_WAKE): 1 when it slept here, on the handed-on count, until the frame was handed on or
 // its own time was out; 0 when it is no such sleep (the caller sleeps as before). The note is used once
 static int vihist_sleep(thr_t *me, int64_t ns) {
-    volatile void *w = me->ep_word; uint64_t v = me->ep_val, goal = me->ep_goal; me->ep_word = NULL;
+    volatile void *w = me->ep_word; uint64_t v = me->ep_val, goal = me->ep_goal; me->ep_word = NULL; me->ep_word2 = NULL;
     if (!w || me->ep_kind != 2 || me->ep_svc + 1 != me->nsvc_any || ns < VH_MIN_NS || ns > VH_MAX_NS) return 0;   // another SVC came between, or not a vsync's sleep
     uint64_t t0 = now_ns(); if (t0 - me->ep_t > VH_GAP_NS) return 0;
+    if (me->pk_reg) park_reg(me, 0);
     int how; if (!word_wait(me, w, 1, v, goal, t0, (uint64_t)ns, 0, &how)) return 0;
     atomic_fetch_add_explicit(&g_vh_n[how], 1, memory_order_relaxed);
     return 1;
