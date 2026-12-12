@@ -893,11 +893,30 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, int spa
     // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing.
     // A BUSY page is waited out (the run so far is protected first, so none of ours is BUSY meanwhile) and looked at again: an unprotect in progress leaves the page writable
     // with a generation the caller's stamp may cover, so skipped, its later writes never faulted and the texture stayed stale (MacNativeGames a166602)
+    _Static_assert(sizeof(_Atomic uint8_t) == 1 && _Alignof(_Atomic uint8_t) == 1,
+                   "state[] must have plain uint8_t layout for ARM64 NEON PG_PROT skip");
     uintptr_t run = 0; int open = 0;
+#if defined(__aarch64__) && !DM_DIRTY_TSAN
+    const uint8x16_t vprot = vdupq_n_u8(PG_PROT);
+#endif
     for (uintptr_t i = p; i <= q + 1; i++) {
+#if defined(__aarch64__) && !DM_DIRTY_TSAN
+        if (!open && mode != PROT_REARM) {
+            while (i + 15 <= q &&
+                   vminvq_u8(vceqq_u8(vld1q_u8((const uint8_t *)&r->state[i]), vprot)) != 0) {
+                i += 16;
+            }
+            if (i > q) break;
+        }
+#endif
         uint8_t st = PG_NONE;
         int want = i <= q && (mode != PROT_REARM || r->ref[i] > 0);
-        int took = want && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
+        int took = 0;
+        if (want) {
+            uint8_t cur = atomic_load_explicit(&r->state[i], memory_order_acquire);
+            if (cur == PG_NONE) took = atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
+            else st = cur;
+        }
         if (took && !open) { run = i; open = 1; }
         if (!took && open) { mp(rb(r) + (run << g_shift), (i - run) << g_shift, PROT_READ); uint64_t now = atomic_load(&g_now);
             atomic_fetch_add_explicit(&g_prot_by[src], i - run, memory_order_relaxed);
@@ -1240,20 +1259,55 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { return nvn_d
 // A page counts if its first write since the protect came at or before limit, or if a write to it may have been hidden since pnow (pgen: protected again after a write by another upload,
 // or changed while open), or if the span is untracked or the range was registered after the stamp (born). A page whose first write since is past limit, with nothing hidden, had no write
 // up to limit: the writes made later in it reach a later reader. The packaged textures' coalesced re-uploads (nvn_mtl.m reup_needed)
+static inline int gen_span_needed(const _Atomic uint64_t *gen, const _Atomic uint64_t *pgen,
+                                  uintptr_t p, uintptr_t q, uint64_t stamp, uint64_t pnow, uint64_t limit) {
+    uintptr_t i = p;
+#if defined(__aarch64__) && !DM_DIRTY_TSAN
+    size_t n = (size_t)(q - p) + 1;
+    if (n >= 8) {
+        const uint64_t *gp = (const uint64_t *)&gen[p];
+        const uint64x2_t vstamp = vdupq_n_u64(stamp);
+        for (; n >= 8; n -= 8, gp += 8, i += 8) {
+            uint64x2_t a0 = vld1q_u64(gp);
+            uint64x2_t a1 = vld1q_u64(gp + 2);
+            uint64x2_t a2 = vld1q_u64(gp + 4);
+            uint64x2_t a3 = vld1q_u64(gp + 6);
+            uint64x2_t c01 = vorrq_u64(vcgtq_u64(a0, vstamp), vcgtq_u64(a1, vstamp));
+            uint64x2_t c23 = vorrq_u64(vcgtq_u64(a2, vstamp), vcgtq_u64(a3, vstamp));
+            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(c01, c23))) != 0, 0)) {
+                for (uintptr_t k = 0; k < 8; k++) {
+                    uint64_t g = atomic_load_explicit(&gen[i + k], memory_order_relaxed);
+                    if (g > stamp && (g <= limit || atomic_load_explicit(&pgen[i + k], memory_order_relaxed) > pnow)) {
+                        atomic_thread_fence(memory_order_acquire);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    for (; i <= q; i++) {
+        uint64_t g = atomic_load_explicit(&gen[i], memory_order_relaxed);
+        if (g > stamp && (g <= limit || atomic_load_explicit(&pgen[i], memory_order_relaxed) > pnow)) {
+            atomic_thread_fence(memory_order_acquire);
+            return 1;
+        }
+    }
+    atomic_thread_fence(memory_order_acquire);
+    return 0;
+}
 int nvn_dirty_needed(const void *span, const void *addr, size_t len, uint64_t stamp, uint64_t pnow, uint64_t limit) {
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr;
-    if (a + len < a) return 1;
-    range_t *r = pin_span((range_t *)span, a, len);
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a || !pnow) return 1;
+    range_t *cand = span ? (range_t *)span : find_span(a, len);
+    if (clean_seqlock_try(cand, a, end, stamp, NULL)) return 0;
+    range_t *r = pin_span(cand, a, len);
     if (!r) return 1;
-    int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed) || !pnow;
+    int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);
     if (!w && atomic_load_explicit(&r->last, memory_order_acquire) > stamp) {
-        uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
-        for (uintptr_t i = p; i <= q && !w; i++) {
-            uint64_t g = atomic_load_explicit(&r->gen[i], memory_order_relaxed);
-            w = g > stamp && (g <= limit || atomic_load_explicit(&r->pgen[i], memory_order_relaxed) > pnow);
-        }
-        atomic_thread_fence(memory_order_acquire);
+        uintptr_t base = rb(r), p = (a - base) >> g_shift, q = (end - 1 - base) >> g_shift;
+        w = gen_span_needed(r->gen, r->pgen, p, q, stamp, pnow, limit);
     }
     unpin(r);
     return w;

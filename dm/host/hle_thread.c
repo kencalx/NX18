@@ -75,13 +75,15 @@ typedef struct {
     uint32_t fast_core;     // +40
     int32_t  last_svc;      // +44
     _Atomic uint32_t slow;  // +48
-    uint32_t pad_;          // +52
+    int32_t  core;          // +52
+    uint64_t mask;          // +56
 } dm_fast_thr_t;
 _Static_assert(offsetof(dm_fast_thr_t, nsvc_any) == 0 && offsetof(dm_fast_thr_t, nsvc) == 8 &&
                offsetof(dm_fast_thr_t, id) == 16 && offsetof(dm_fast_thr_t, last_lr) == 24 &&
                offsetof(dm_fast_thr_t, handle) == 32 && offsetof(dm_fast_thr_t, prio) == 36 &&
                offsetof(dm_fast_thr_t, fast_core) == 40 && offsetof(dm_fast_thr_t, last_svc) == 44 &&
-               offsetof(dm_fast_thr_t, slow) == 48 && sizeof(dm_fast_thr_t) == 56,
+               offsetof(dm_fast_thr_t, slow) == 48 && offsetof(dm_fast_thr_t, core) == 52 &&
+               offsetof(dm_fast_thr_t, mask) == 56 && sizeof(dm_fast_thr_t) == 64,
                "dm_fast_thr_t layout must match entry.S");
 typedef struct thr {
     union {
@@ -96,10 +98,11 @@ typedef struct thr {
             uint32_t fast_core;     // effective core for GetCurrentProcessorNumber (0x10)
             int last_svc;
             _Atomic uint32_t fast_slow;
-            uint32_t fast_pad_;
+            int32_t core;
+            uint64_t mask;
         };
     };
-    uint64_t entry, arg, stack_top; int core; uint64_t mask;
+    uint64_t entry, arg, stack_top;
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, entered, exited, cancel;   // entered: its pthread has been dispatched and goes on to guest code
     pthread_t pt; pthread_cond_t cv;
@@ -186,7 +189,8 @@ _Static_assert(offsetof(thr_t, fast) == 0 && offsetof(thr_t, nsvc_any) == 0 &&
                offsetof(thr_t, nsvc) == 8 && offsetof(thr_t, id) == 16 &&
                offsetof(thr_t, last_lr) == 24 && offsetof(thr_t, handle) == 32 &&
                offsetof(thr_t, prio) == 36 && offsetof(thr_t, fast_core) == 40 &&
-               offsetof(thr_t, last_svc) == 44 && offsetof(thr_t, fast_slow) == 48,
+               offsetof(thr_t, last_svc) == 44 && offsetof(thr_t, fast_slow) == 48 &&
+               offsetof(thr_t, core) == 52 && offsetof(thr_t, mask) == 56,
                "thr_t fast-field union must match dm_fast_thr_t");
 static thr_t *g_all;
 static pthread_key_t g_keythr;
@@ -2522,7 +2526,22 @@ static void sleep_precise(uint64_t dl) {
         }
         for (int i = 0; i < 16; i++) {
             uint64_t now = now_ns(); if (now + SP_NEAR_NS >= dl) break;
-            uint64_t rem = dl - now, s = rem < 100000 ? rem : rem - rem / 4;
+            uint64_t rem = dl - now;
+#if defined(__aarch64__) && !defined(now_ns)
+            if ((i > 0 || one) && rem <= 35000ull && dm_spin_wfet()) {
+                static _Thread_local _Atomic uint64_t t_sp_wfe;
+                uint64_t ticks = dm_cnt_ticks(rem - SP_NEAR_NS / 2);
+                if (ticks) {
+                    uint64_t wdl = dm_cntvctss() + ticks;
+                    for (;;) {
+                        (void)dm_wfe_once64(&t_sp_wfe, 0, wdl);
+                        if (dm_cntvctss() >= wdl) break;
+                    }
+                }
+                break;
+            }
+#endif
+            uint64_t s = rem < 100000 ? rem : rem - rem / 4;
             sp_step(s);
         }
     }
@@ -2695,7 +2714,7 @@ static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t
     atomic_fetch_add(&g_ep_nwait, 1);
     me->sleeping = 1;
     // Calibrated single-shot step using a per-thread timer-overshoot EMA (g_ep_over_ns, clamped to [10, 250] us) plus
-    // a <= 25 us WFET tail for 32-bit event words on FEAT_WFxT CPUs: cuts timed-out 1 ms polls from 3-4 kernel timer
+    // a <= 25 us WFET tail for 32-bit and 64-bit event/sync/history words on FEAT_WFxT CPUs: cuts timed-out 1 ms polls from 3-4 kernel timer
     // syscalls down to ~1 while preserving deadline accuracy and exact EP_READY/EP_WOKEN/EP_TIMER/EP_SLEPT classification.
     uint64_t dl = t0 + ns; int how = EP_SLEPT, timer = 0;
     for (int i = 0;; i++) {
@@ -2726,14 +2745,23 @@ static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t
                     g_ep_over_ns = ema < 10000u ? 10000u : ema > 250000u ? 250000u : ema;
                 }
 #if defined(__aarch64__)
-                if (after + SP_NEAR_NS < dl && dl - after <= 25000ull && !wide && dm_spin_wfet()) {
-                    if (ep_load(w, 0) != v) { how = EP_TIMER; break; }
+                if (after + SP_NEAR_NS < dl && dl - after <= 25000ull && dm_spin_wfet()) {
+                    uint64_t c = ep_load(w, wide);
+                    if (goal ? c >= goal : c != v) { how = EP_TIMER; break; }
+                    v = c;
                     uint64_t ticks = dm_cnt_ticks(dl - after);
                     if (ticks) {
                         uint64_t wdl = dm_cntvctss() + ticks;
                         for (;;) {
-                            uint32_t wcur = dm_wfe_once32((_Atomic uint32_t *)(uintptr_t)w, (uint32_t)v, wdl);
-                            if (wcur != (uint32_t)v) { timer = 0; break; }
+                            if (wide) {
+                                uint64_t wcur = dm_wfe_once64((_Atomic uint64_t *)(uintptr_t)w, v, wdl);
+                                if (goal ? wcur >= goal : wcur != v) { timer = 0; break; }
+                                v = wcur;
+                            } else {
+                                uint32_t wcur = dm_wfe_once32((_Atomic uint32_t *)(uintptr_t)w, (uint32_t)v, wdl);
+                                if (goal ? (uint64_t)wcur >= goal : wcur != (uint32_t)v) { timer = 0; break; }
+                                v = wcur;
+                            }
                             if (dm_cntvctss() >= wdl) break;
                         }
                     }
@@ -2948,18 +2976,21 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         regs[0] = t ? 0 : R_BAD_HANDLE; g_unlock(); return 1; }
     // The handle queries below hold G across lookup and read, as every other thread SVC does: CloseHandle frees an exited thread under G, and a lookup without it could read a freed object
     case 0x0E: { g_lock(); thr_t *t = h_get((uint32_t)regs[2], O_THREAD);
-                 regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)(uint32_t)t->core : 0; regs[2] = t ? t->mask : 0; g_unlock(); return 1; }
+                 regs[0] = t ? 0 : R_BAD_HANDLE;
+                 regs[1] = t ? (uint64_t)(uint32_t)__atomic_load_n(&t->core, __ATOMIC_RELAXED) : 0;
+                 regs[2] = t ? __atomic_load_n(&t->mask, __ATOMIC_RELAXED) : 0;
+                 g_unlock(); return 1; }
     case 0x0F: {  // SetThreadCoreMask(w0, w1 ideal core, x2 mask): -2 = use the process default (ideal core 0, mask of just that core), -1 = don't care, -3 = leave the ideal core unchanged (as in the Horizon kernel); the host only keeps the bookkeeping
         int c = (int)regs[1];
         if (c < -3 || c >= 64) { regs[0] = R_OUT_OF_RANGE; return 1; }
         g_lock();
         thr_t *t = h_get((uint32_t)regs[0], O_THREAD);
-        if (t) { int core = t->core; uint64_t mask = t->mask;
+        if (t) { int core = __atomic_load_n(&t->core, __ATOMIC_RELAXED); uint64_t mask = __atomic_load_n(&t->mask, __ATOMIC_RELAXED);
             if (c >= 0) core = c; if (c == -2) { core = 0; mask = 1; } else if (regs[2]) mask = regs[2];
             // The ideal core is not in the new mask (-2/-3 keep the ideal core but pin the thread to other cores): as in Horizon, move the ideal core to the lowest core in the mask.
             // Otherwise GetCurrentProcessorNumber reports core 0 even for threads pinned to cores 1 / 2, and a job system with per-core queues (SMBW's BaseProcExecutor) takes core 0's work while nobody drains the queues of cores 1 / 2
             if (mask && (core < 0 || core >= 64 || !(mask >> core & 1))) core = __builtin_ctzll(mask);
-            // The final values only, each in one store: GetCurrentProcessorNumber on the target reads them without G
+            // The final values only, each in one store: GetCurrentProcessorNumber and fast-gate GetThreadCoreMask on the target read them without G
             __atomic_store_n(&t->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&t->core, core, __ATOMIC_RELAXED);
             __atomic_store_n(&t->fast_core, (uint32_t)(core >= 0 ? core : mask ? __builtin_ctzll(mask) : 0), __ATOMIC_RELAXED); }
         g_unlock();

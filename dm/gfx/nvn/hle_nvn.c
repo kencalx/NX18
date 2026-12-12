@@ -54,6 +54,9 @@
 #include <strings.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // ---------- Slot table, thunks, unimplemented stubs ----------
 typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
@@ -1933,12 +1936,25 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
     op_hdr h; memcpy(&h, rec_, 8); uint32_t a = h.op >> 8; const uint8_t *q = rec_ + 8; size_t n = 0;
     size_t avail = h.size >= 8 ? (size_t)h.size - 8 : 0;
     switch (h.op & 0xff) {
-    case OPC_DRAW: case OPC_DRAW_INST: case OPC_DRAW_IND: {
+    case OPC_DRAW: {
+        if (avail < 8) return 0;
+        _Static_assert(offsetof(p_draw, ind) == 24 && offsetof(p_draw, base_instance) == 16, "OP_DRAW direct layout");
+        const op_hdr dh = {OP_DRAW, (uint32_t)(8 + offsetof(p_draw, ind))};
+        memcpy(out, &dh, 8);
+        p_draw *d = (p_draw *)(out + 8);
+        d->prim = (int32_t)(a & 0xff);
+        d->first = (int32_t)get32(&q);
+        d->count = (int32_t)get32(&q);
+        d->instances = 1;
+        d->base_instance = 0;
+        memset(out + 8 + offsetof(p_draw, base_instance) + 4, 0, offsetof(p_draw, ind) - (offsetof(p_draw, base_instance) + 4));
+        return 8 + offsetof(p_draw, ind); }
+    case OPC_DRAW_INST: case OPC_DRAW_IND: {
         size_t need = (h.op & 0xff) == OPC_DRAW_INST ? 16 : 8;
         if (avail < need) return 0;
         p_draw d = { .prim = (int32_t)(a & 0xff), .instances = 1 };
         if ((h.op & 0xff) == OPC_DRAW_IND) d.ind = get64(&q);
-        else { d.first = (int32_t)get32(&q); d.count = (int32_t)get32(&q); if ((h.op & 0xff) == OPC_DRAW_INST) { d.base_instance = (int32_t)get32(&q); d.instances = (int32_t)get32(&q); } }
+        else { d.first = (int32_t)get32(&q); d.count = (int32_t)get32(&q); d.base_instance = (int32_t)get32(&q); d.instances = (int32_t)get32(&q); }
         size_t k = d.ind ? sizeof d : offsetof(p_draw, ind); memcpy(xrec_raw(out, &n, OP_DRAW, k), &d, k); break; }
     case OPC_DRAW_IDX: {
         if (avail < 16) return 0;
@@ -1979,7 +1995,15 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
         if (cnt > 32 || (size_t)cnt * 4 > avail) return 0;
         p_bind_handles *r = (p_bind_handles *)xrec_raw(out, &n, a & 0x3f, offsetof(p_bind_handles, h) + 8 * (size_t)cnt);
         r->stage = (int32_t)(a >> 6 & 7); r->first = (int32_t)(a >> 9 & 0xff); r->n = cnt; r->defer = 0; r->src = 0;
-        for (int i = 0; i < cnt; i++) r->h[i] = get32(&q);
+        int i = 0;
+#if defined(__aarch64__)
+        for (; i + 4 <= cnt; i += 4, q += 16) {
+            uint32x4_t v = vld1q_u32((const uint32_t *)q);
+            vst1q_u64(&r->h[i], vmovl_u32(vget_low_u32(v)));
+            vst1q_u64(&r->h[i + 2], vmovl_high_u32(v));
+        }
+#endif
+        for (; i < cnt; i++) r->h[i] = get32(&q);
         break; }
     case OPC_BUFS: {
         uint32_t op = a & 0x3f, st = a >> 6 & 7, first = a >> 9 & 0xff, cnt = a >> 17 & 0x3f;
@@ -2020,20 +2044,37 @@ static size_t rec_expand(const uint8_t *rec_, uint8_t *out) {
     case OPC_UBO: {
         uint32_t st = a & 7, first = a >> 3 & 0xf, cnt = a >> 7 & 0x1f;
         if (cnt > 16 || (size_t)cnt * 8 > avail) return 0;
-        const op_hdr uh = {OP_BIND_UBO_SMALL, (uint32_t)(8 + sizeof(p_bind_ubo_small))};
+        _Static_assert(sizeof(p_bind_ubo_small) == 16 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "OP_BIND_UBO_SMALL direct layout");
+        const uint64_t uh64 = (uint64_t)OP_BIND_UBO_SMALL | ((uint64_t)(8 + sizeof(p_bind_ubo_small)) << 32);
         uint8_t *dst = out;
         for (uint32_t i = 0; i < cnt; i++, dst += 8 + sizeof(p_bind_ubo_small)) {
             uint64_t v = get64(&q);
-            p_bind_ubo_small u = {(uint16_t)st, (uint16_t)(first + i), (uint32_t)(v >> 40), (v & ((UINT64_C(1) << 40) - 1)) << 8};
-            memcpy(dst, &uh, 8); memcpy(dst + 8, &u, sizeof u);
+            uint64_t meta = (uint64_t)(uint16_t)st | ((uint64_t)(uint16_t)(first + i) << 16) | ((v >> 40) << 32);
+            uint64_t addr = (v & ((UINT64_C(1) << 40) - 1)) << 8;
+            memcpy(dst, &uh64, 8);
+            memcpy(dst + 8, &meta, 8);
+            memcpy(dst + 16, &addr, 8);
         }
         return (size_t)(dst - out); }
-    case OPC_STATE: case OPC_STATE8: {
-        size_t k = (h.op & 0xff) == OPC_STATE ? 4 : 8;
-        if (k == 8 && avail < 8) return 0;
-        p_bind_state *r = (p_bind_state *)xrec_raw(out, &n, OP_BIND_STATE, offsetof(p_bind_state, bytes) + k); r->kind = (int32_t)(a & 7);
-        if (k == 4) { uint32_t v = a >> 3; memcpy(r->bytes, &v, 4); } else memcpy(r->bytes, q, 8);
-        break; }
+    case OPC_STATE: {
+        _Static_assert(offsetof(p_bind_state, bytes) == 4, "OP_BIND_STATE direct layout");
+        const op_hdr sh = {OP_BIND_STATE, 16};
+        memcpy(out, &sh, 8);
+        int32_t kind = (int32_t)(a & 7);
+        uint32_t v = a >> 3;
+        memcpy(out + 8, &kind, 4);
+        memcpy(out + 12, &v, 4);
+        return 16; }
+    case OPC_STATE8: {
+        if (avail < 8) return 0;
+        const op_hdr sh = {OP_BIND_STATE, 24};
+        memcpy(out, &sh, 8);
+        int32_t kind = (int32_t)(a & 7);
+        uint32_t pad = 0;
+        memcpy(out + 8, &kind, 4);
+        memcpy(out + 12, q, 8);
+        memcpy(out + 20, &pad, 4);
+        return 24; }
     case OPC_BARRIER: { int32_t b = (int32_t)a; uint8_t *dst = xrec_raw(out, &n, OP_BARRIER, 4); memcpy(dst, &b, 4); break; }
     case OPC_PRIM_RESTART: *(p_prim_restart *)xrec_raw(out, &n, OP_PRIM_RESTART, sizeof(p_prim_restart)) = (p_prim_restart){a & 1, a & 2 ? UINT32_MAX : a >> 2}; break;
     case OPC_SCISSOR: { if (avail < 8) return 0; uint16_t v[4]; memcpy(v, q, 8); *(p_scissor *)xrec_raw(out, &n, OP_SCISSOR, sizeof(p_scissor)) = (p_scissor){v[0], v[1], v[2], v[3]}; break; }

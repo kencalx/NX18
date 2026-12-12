@@ -421,7 +421,7 @@ Lcntpct_slow:
 //     Pure flag-preserving GPR assembly (ZERO NEON q0..q31, ZERO fpcr/fpsr, ZERO NZCV clobber, ZERO writes below guest sp):
 //       - kind == 3 (G_OBS): inactive OBS no-op leaf when dm_obs_fn[id] == NULL (zero stack writes).
 //       - kind == 0 (G_SVC): non-blocking leaf SVCs 0x10 (GetCurrentProcessorNumber), 0x25 (GetThreadId),
-//         0x0C (GetThreadPriority), 0x27 (OutputDebugString), 0x29 (static GetInfo), 0x1E (GetSystemTick).
+//         0x0C (GetThreadPriority), 0x0E (GetThreadCoreMask), 0x27 (OutputDebugString), 0x29 (static GetInfo), 0x1E (GetSystemTick).
 //     Any active G_OBS, slow flag, dynamic GetInfo, non-self handle, or non-leaf gate loads dm_gate_top[k] into x30 and tail-jumps to _dm_gate_static.
     .globl _dm_fast_gate
     .p2align 2
@@ -478,6 +478,8 @@ Lfast_gate_svc:
     cbz w30, Lfast_svc_27
     sub w30, w16, #0x0c
     cbz w30, Lfast_svc_0c
+    sub w30, w16, #0x0e
+    cbz w30, Lfast_svc_0e
     sub w30, w16, #0x1e
     cbz w30, Lfast_svc_1e
     b Lfast_gate_slow
@@ -525,6 +527,26 @@ Lfast_svc_0c_ok:
     add x30, x30, _dm_gate_fast_thr@PAGEOFF
     ldr x17, [x30, x17, lsl #3]
     ldrsw x1, [x17, #36]
+    mov x0, #0
+    b Lfast_svc_ret
+
+Lfast_svc_0e:
+    // SVC 0x0E: GetThreadCoreMask(out_core*, out_mask*, w2 handle) -> x0 = 0, x1 = (uint64_t)(uint32_t)tf->core, x2 = tf->mask
+    mov w30, #0xffff8000
+    eor w30, w2, w30
+    cbz w30, Lfast_svc_0e_ok
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x30, [x30, x17, lsl #3]
+    ldr w30, [x30, #32]
+    eor w30, w2, w30
+    cbnz w30, Lfast_gate_slow
+Lfast_svc_0e_ok:
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x17, [x30, x17, lsl #3]
+    ldr w1, [x17, #52]
+    ldr x2, [x17, #56]
     mov x0, #0
     b Lfast_svc_ret
 

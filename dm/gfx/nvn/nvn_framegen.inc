@@ -735,6 +735,7 @@ static MTLRenderPassColorAttachmentDescriptor *g_fg_cut_ca0;
 static MTL4RenderPassDescriptor *g_fg_pres_rp;
 static MTLRenderPassColorAttachmentDescriptor *g_fg_pres_ca0;
 static int g_fg_me_init_state;   // 0 uninit, 1 ok, 2 failed
+static int g_fg_me_up_256;       // cached (g_fg_me_pso_up_m0.maxTotalThreadsPerThreadgroup >= 256)
 static id<MTLBuffer> g_fg_mpp_wbuf;
 static int g_fg_mpp_init_state;   // 0 uninit, 1 ok, 2 failed
 static _Atomic uint64_t g_fg_mpp_runs;
@@ -921,6 +922,7 @@ static int fg_me_init(void) {
     g_fg_me_pso_pyr = psos[0]; g_fg_me_pso_coarse = psos[1];
     g_fg_me_pso_refine = psos[2]; g_fg_me_pso_solve = psos[3];
     g_fg_me_pso_up_m0 = psos[4]; g_fg_me_pso_up = psos[5]; g_fg_me_pso_guard = psos[6];
+    g_fg_me_up_256 = psos[4].maxTotalThreadsPerThreadgroup >= 256;
     g_fg_me_at = at; g_fg_cut_at = cut_at; g_fg_me_samp = samp; g_fg_me_samp_rid = samp.gpuResourceID; g_fg_me_init_state = 1;
     MLOG("frame generation: host Metal 4 GPU hierarchical luma+depth motion estimator & active-tile render cut-guard initialized (DM_FRAMEGEN_HOST_MOTION=1)");
     return 1;
@@ -2060,7 +2062,6 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
             [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
             [at setTexture:g_fg_me_tag.m1_rid atIndex:3];
-            [at setSamplerState:g_fg_me_samp_rid atIndex:0];
             [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
             [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
             [at setAddress:(use_ml ? g_fg_ml_in_buf[ai].gpuAddress : g_fg_me_tag.stat_gpu[ai]) atIndex:2];
@@ -2073,7 +2074,6 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
                 [at setTexture:g_fg_me_tag.m1_rid atIndex:2];
                 [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:3];
-                [at setSamplerState:g_fg_me_samp_rid atIndex:0];
                 [at setAddress:g_fg_mpp_wbuf_gpu atIndex:0];
                 [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
                 [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
@@ -2113,7 +2113,6 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [at setTexture:g_fg_me_tag.m0_rid atIndex:3];
             [at setTexture:g_fg_me_tag.cut_l0_rid atIndex:4];
             [at setTexture:(MTLResourceID){dep_t->rid} atIndex:5];
-            [at setSamplerState:g_fg_me_samp_rid atIndex:0];
             [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:0];
             [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:1];
             [at setAddress:g_fg_me_tag.ind_gpu[ai] atIndex:2];
@@ -2121,14 +2120,14 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [ce setComputePipelineState:g_fg_me_pso_solve];
             [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[0] + 7) / 8, ((NSUInteger)me_h[0] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // 2x2 pixel-per-thread register-cached depth-guided bilateral gather of L0 motion into c.iw x c.ih RG16F motion texture
+            // 2x2 pixel-per-thread zero-TG-SRAM, zero-barrier exact4x/register-cached depth-guided bilateral gather of L0 motion into c.iw x c.ih RG16F motion texture
             [at setTexture:g_fg_me_tag.m0_rid atIndex:0];
             [at setTexture:(MTLResourceID){dep_t->rid} atIndex:1];
             [at setTexture:g_fg_me_tag.mot_rid atIndex:2];
             [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:0];
             [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:1];
             [ce setComputePipelineState:g_fg_me_pso_up_m0];
-            if (g_fg_me_pso_up_m0.maxTotalThreadsPerThreadgroup >= 256) {
+            if (g_fg_me_up_256) {
                 [ce dispatchThreadgroups:MTLSizeMake((c.iw + 31) / 32, (c.ih + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             } else {
                 fg_me_dispatch_2d(ce, g_fg_me_pso_up_m0, (c.iw + 1) / 2, (c.ih + 1) / 2);

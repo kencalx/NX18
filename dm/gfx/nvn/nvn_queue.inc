@@ -23,9 +23,35 @@ typedef struct nq_node {
 } nq_node;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t last_prog_src; nq_owned *last_prog_owned; uint64_t frame, submitted, written, seq; } nq_job;   // seq: its place in enqueue order (nq_enqueue)   // submitted: guest ns of its nvnQueueSubmitCommands (mtl_sub_ready); written: the dirty-page clock then (mtl_sub_cpu_limit)
+DM_LINE(os_unfair_lock, nq_job_pool_lk, OS_UNFAIR_LOCK_INIT);
+#define nq_job_pool_lk (nq_job_pool_lk_line_.nq_job_pool_lk)
+enum { NQ_JOB_POOL_MAX = 32 };
+static nq_job *nq_job_pool[NQ_JOB_POOL_MAX];
+static unsigned nq_job_npool;
+static nq_job *nq_job_alloc(void) {
+    nq_job *j = NULL;
+    os_unfair_lock_lock(&nq_job_pool_lk);
+    if (nq_job_npool) j = nq_job_pool[--nq_job_npool];
+    os_unfair_lock_unlock(&nq_job_pool_lk);
+    if (j) return j;
+    j = calloc(1, sizeof *j);
+    if (!j) die("queue job allocation failed");
+    return j;
+}
+static void nq_job_recycle(nq_job *j) {
+    if (!j) return;
+    memset(j, 0, sizeof *j);
+    os_unfair_lock_lock(&nq_job_pool_lk);
+    if (nq_job_npool < NQ_JOB_POOL_MAX) {
+        nq_job_pool[nq_job_npool++] = j;
+        j = NULL;
+    }
+    os_unfair_lock_unlock(&nq_job_pool_lk);
+    free(j);
+}
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
-    free(j->objects.keys); free(j->objects.vals); free(j);
+    free(j->objects.keys); free(j->objects.vals); nq_job_recycle(j);
 }
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
 static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payload,uint32_t size) {
@@ -1077,7 +1103,7 @@ static _Atomic uint64_t nq_seq;
 uint64_t nvn_queue_seq(void) { return atomic_load_explicit(&nq_seq,memory_order_acquire); }
 static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=atomic_fetch_add_explicit(&nq_seq,1,memory_order_acq_rel)+1; if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
-    pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
+    pthread_once(&nq_once,nq_start); nq_job *j=nq_job_alloc(); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
     nq_cost copy;
     if(nq_flatten_unlocked_on()) {
@@ -1113,7 +1139,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 // Only replay turns it into a physical display ticket; present never waits on the guest thread.
 uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4]) {
     nvn_cap_queue(q->serial,0);
-    pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue present allocation failed");
+    pthread_once(&nq_once,nq_start); nq_job *j=nq_job_alloc();
     j->receipt=nq_new(); j->frame=dm_nvn_frame_count(); nq_node *n=nq_append(j,NQ_PRESENT);
     n->texture=*t; mtl_tex_pin(t->serial); n->period=period; if(crop) memcpy(n->crop,crop,sizeof n->crop);
     pthread_mutex_lock(&nq_mu); j->receipt->refs++; uint64_t ticket=(uintptr_t)j->receipt;
@@ -1163,7 +1189,7 @@ int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
 }
 void nvn_queue_wait_sync(queue_t *q,const sync_t *s) {
     nvn_cap_queue(q->serial,1);
-    pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue wait allocation failed"); j->receipt=nq_new();
+    pthread_once(&nq_once,nq_start); nq_job *j=nq_job_alloc(); j->receipt=nq_new();
     pthread_mutex_lock(&nq_mu); nq_snapshot_sync(nq_append(j,NQ_SYNC),s); nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
 }
 void nvn_queue_finish(queue_t *q) { sync_t s={0}; nvn_queue_fence(q,&s); nvn_sync_wait(&s,UINT64_MAX); nvn_sync_release(&s);

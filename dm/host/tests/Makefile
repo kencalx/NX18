@@ -874,6 +874,16 @@ $(B)/t_w45_a20_fastgate_guestfile_romfs_tsan: t_w45_a20_fastgate_guestfile_romfs
 	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -DDM_ZSTD=1 -I.. -I../../third_party/zstd $(GINC) -o $@ t_w45_a20_fastgate_guestfile_romfs.c ../entry.S ../hle.c ../hle_os.c ../thread.c ../hle_bigstack.c ../save_sync.c $(B)/zstddeclib.o -lpthread -framework CoreFoundation
 w45-a20-fastgate-guestfile-romfs-tsan: $(B)/t_w45_a20_fastgate_guestfile_romfs_tsan
 	TMPDIR="$(abspath $(B))" $(B)/t_w45_a20_fastgate_guestfile_romfs_tsan
+$(B)/t_w46_a20_sleep_fastgate: t_w46_a20_sleep_fastgate.c ../entry.S ../hle.c ../hle_os.c ../thread.c ../hle_thread.c ../dm_tbconv.h ../dm_line.h ../dm_spin.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w46_a20_sleep_fastgate.c ../entry.S ../hle.c ../hle_os.c ../thread.c -lpthread
+.PHONY: w46-a20-sleep-fastgate w46-a20-sleep-fastgate-tsan
+w46-a20-sleep-fastgate: $(B)/t_w46_a20_sleep_fastgate
+	$(B)/t_w46_a20_sleep_fastgate
+run: w46-a20-sleep-fastgate
+$(B)/t_w46_a20_sleep_fastgate_tsan: t_w46_a20_sleep_fastgate.c ../entry.S ../hle.c ../hle_os.c ../thread.c ../hle_thread.c ../dm_tbconv.h ../dm_line.h ../dm_spin.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w46_a20_sleep_fastgate.c ../entry.S ../hle.c ../hle_os.c ../thread.c -lpthread
+w46-a20-sleep-fastgate-tsan: $(B)/t_w46_a20_sleep_fastgate_tsan
+	$(B)/t_w46_a20_sleep_fastgate_tsan
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

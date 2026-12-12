@@ -813,6 +813,8 @@ static id<MTL4CounterHeap> g_ts_heap;   // tentative: defined with the segment t
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 static NSHashTable *g_res_objects;
 static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n;   // g_image_heap_comp_n: the family heaps whose members keep compression (NXNative cde54c161); g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN)
+DM_LINE(_Atomic uint64_t, g_fam_valid_gen, 1);   // bumped on compressed family valid_wh switches and compressed family heap alloc/dealloc (bl_live_sync)
+#define g_fam_valid_gen (g_fam_valid_gen_line_.g_fam_valid_gen)
 static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n ? MTL4VisibilityOptionResourceAlias : 0); }
 // Residency churn by call site (the power line every 300 frames, mtl_res_stats): each commit with changes is a kernel call whose cost grows with what was added or removed
 enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site[RS_SITES]; static uint64_t g_rs_rm, g_rs_commits, g_rs_commit_ns;
@@ -1506,7 +1508,7 @@ typedef struct { uint64_t serial, wh; } fam_pool_ser;   // a family member's ser
         nstash = 0;
         rh_wait_tex_multi(heap, arr, dks, n, drop == 2);
     }
-    if (compressed) atomic_fetch_sub(&g_image_heap_comp_n, 1);
+    if (compressed) { atomic_fetch_sub(&g_image_heap_comp_n, 1); atomic_fetch_add_explicit(&g_fam_valid_gen, 1, memory_order_release); }
     atomic_fetch_sub(&g_image_heap_n, 1);
 }
 @end
@@ -4573,6 +4575,33 @@ static void gpu_gone_alloc(__strong id<MTL4CommandAllocator> *al) {
 // draw, so each submission here puts up to this many MB of them into the set (pool_res's way: marked under g_mu, committed after it); the table then finds them resident and adds what is
 // left. The same pools the table would add (addr_meets), so memory ends where it would, only sooner, and no lookup changes. Pools over 64 MB and large pools' chunks are left to the table,
 // which gives a large pool one whole buffer (big_full). Runs after the unwire sweep, so a pool it takes out is not put back in the same submission
+// Trim raw-table-only (U0) pool residency to the page-aligned bounding span of g_addr inside each non-full pool/chunk when it saves at least 16 KB (unaddressed packaged textures sharing a mixed asset pool stay unwired)
+static int gmem_span_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_GMEM_SPAN"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_GMEM_SPAN=0: raw-table-only pools wire their whole buffer even when only a sub-range is addressed, as before"); } return v; }
+enum { GMEM_SPAN_MIN_SAVE = 16u << 10 };
+// Caller holds g_mu: tries to create/reuse a page-aligned trimmed sub-range buffer p->gbuf covering [alo, ahi) when it saves >= GMEM_SPAN_MIN_SAVE.
+// Returns 1 when p->gbuf covers [alo, ahi) and should be wired instead of p->buf; 0 otherwise. Any replaced p->gbuf is appended to *span_gone_io for pool_gone_release.
+static int pool_try_gmem_span_locked(int idx, uintptr_t alo, uintptr_t ahi, uintptr_t pg, NSMutableArray<id<MTLBuffer>> **span_gone_io) {
+    pool_ent *p = &g_pools[idx];
+    int bi_ = g_nbig ? big_of(p->lo) : -1;
+    if (p->res || p->reach == REACH_WHOLE || (bi_ >= 0 && g_big[bi_].full)) return 0;
+    uintptr_t aa = MAX(p->base, alo & ~(pg - 1)), ab = MIN(p->base + (uintptr_t)p->blen, (ahi + pg - 1) & ~(pg - 1));
+    if (p->gbuf) { aa = MIN(aa, p->gbuf_a); ab = MAX(ab, p->gbuf_b); }
+    if (ab <= aa || p->blen <= (uint64_t)(ab - aa) || p->blen - (uint64_t)(ab - aa) < GMEM_SPAN_MIN_SAVE) return 0;
+    if (!p->gbuf || aa < p->gbuf_a || ab > p->gbuf_b) {
+        id<MTLBuffer> gb = pool_buf_made_(p->key, (uint64_t)(ab - aa), aa, ab, 0);
+        if (gb) {
+            if (p->gbuf) {
+                if (!*span_gone_io) *span_gone_io = [NSMutableArray array];
+                [g_keep removeObject:p->gbuf]; [*span_gone_io addObject:p->gbuf];
+                if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+                [g_dead_pools addObject:p->gbuf];
+                if (p->gbuf_res) { p->gbuf_res = 0; g_pool_res_n--; }
+            }
+            [g_keep addObject:gb]; p->gbuf = gb; p->gbuf_a = aa; p->gbuf_b = ab;
+        }
+    }
+    return p->gbuf && aa >= p->gbuf_a && ab <= p->gbuf_b;
+}
 static int g_gmem_seen;   // gmem_map_at built a pool table: res_trickle may start
 static _Atomic uint64_t g_trickle_n, g_trickle_bytes;   // res_trickle's pools and bytes (the [trickle] line)
 static void res_trickle(void) {
@@ -4582,15 +4611,35 @@ static void res_trickle(void) {
     uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed); if (f != frame) { frame = f; used = 0; }
     uint64_t budget = (uint64_t)mb << 20, gen = atomic_load(&g_pool_gen);
     if (gen == gen_done || used >= budget) return;
-    int done = 1, added = 0;
+    int done = 1, added = 0, span_on = gmem_span_on();
+    uintptr_t pg = (uintptr_t)getpagesize();
+    NSMutableArray<id<MTLBuffer>> *span_gone = nil;
     mu_lock();
     for (int k = 0; k < g_npool; k++) {
         pool_ent *p = &g_pools[k];
-        if (p->res || p->gbuf_res || !p->buf || p->buf.length > (64u << 20) || big_of(p->lo) >= 0 || !addr_meets(p->lo, p->hi)) continue;
-        if (used + p->buf.length > budget && used) { done = 0; break; }
-        pool_res_mark(k, UNW_RE_RAW); res_add_noheap(p->buf); p->res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; used += p->buf.length;
-        atomic_fetch_add_explicit(&g_trickle_n, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_trickle_bytes, p->buf.length, memory_order_relaxed);
+        if (p->res || p->gbuf_res || !p->buf || p->buf.length > (64u << 20) || big_of(p->lo) >= 0) continue;
+        if ((p->pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !p->n_other) continue;
+        uintptr_t alo = 0, ahi = 0;
+        if (!addr_span_in(p->lo, p->hi, &alo, &ahi)) continue;
+        int use_span = span_on && pool_try_gmem_span_locked(k, alo, ahi, pg, &span_gone);
+        uint64_t len = use_span ? (uint64_t)p->gbuf.length : (uint64_t)p->buf.length;
+        if (used + len > budget && used) { done = 0; break; }
+        if (use_span) {
+            pool_res_mark(k, UNW_RE_RAW); res_add_noheap(p->gbuf); p->gbuf_res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; used += len;
+        } else {
+            if (p->gbuf) {
+                if (!span_gone) span_gone = [NSMutableArray array];
+                [g_keep removeObject:p->gbuf]; [span_gone addObject:p->gbuf];
+                if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+                [g_dead_pools addObject:p->gbuf];
+                if (p->gbuf_res) { p->gbuf_res = 0; g_pool_res_n--; }
+                p->gbuf = nil; p->gbuf_a = p->gbuf_b = 0;
+            }
+            pool_res_mark(k, UNW_RE_RAW); res_add_noheap(p->buf); p->res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; used += len;
+        }
+        atomic_fetch_add_explicit(&g_trickle_n, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_trickle_bytes, len, memory_order_relaxed);
     }
+    if (span_gone.count) pool_gone_release(span_gone);
     pthread_mutex_unlock(&g_mu);
     if (added) pool_res_commit(added);
     if (done) gen_done = gen;
@@ -6588,6 +6637,7 @@ static void fam_set_valid(NvImageHeap *o, uint64_t wh) {
     uint64_t prev = atomic_load_explicit(&o->valid_wh, memory_order_acquire);
     if (prev == wh) return;
     atomic_store_explicit(&o->valid_wh, wh, memory_order_release);
+    atomic_fetch_add_explicit(&g_fam_valid_gen, 1, memory_order_release);
     args_dirty_all();
     uint64_t stack_s[32], *sers = stack_s; uint32_t ns = 0, cap = 32;
     os_unfair_lock_lock(&o->pool_lk);
@@ -11869,7 +11919,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         void *stash_tex[RH_TEX_SLOTS - 1] = {0}; rh_dkey stash_dk[RH_TEX_SLOTS - 1] = {0}; uint8_t stash_n = 0;
         id<MTLHeap> heap = rh_heap_multi(capacity, d.storageMode, d.cpuCacheMode, d.hazardTrackingMode, &want, &reused, &cached, stash_tex, stash_dk, &stash_n);
         if (!heap) { rh_release_texs(stash_tex, stash_n); return nil; }   // from the recycled heaps (reuses parked resident texture and adopts sibling resolution slots)
-        owner = [NvImageHeap new]; owner->heap = heap; owner->compressed = (uint8_t)!nocomp; owner->lossy = fam_lossy; owner->pool_lk = OS_UNFAIR_LOCK_INIT; atomic_store_explicit(&owner->valid_wh, 0, memory_order_relaxed); atomic_fetch_add(&g_image_heap_n, 1); if (owner->compressed) atomic_fetch_add(&g_image_heap_comp_n, 1);
+        owner = [NvImageHeap new]; owner->heap = heap; owner->compressed = (uint8_t)!nocomp; owner->lossy = fam_lossy; owner->pool_lk = OS_UNFAIR_LOCK_INIT; atomic_store_explicit(&owner->valid_wh, 0, memory_order_relaxed); atomic_fetch_add(&g_image_heap_n, 1); if (owner->compressed) { atomic_fetch_add(&g_image_heap_comp_n, 1); atomic_fetch_add_explicit(&g_fam_valid_gen, 1, memory_order_release); }
         if (cached) {
             NvRecycledHeap *rh_old = objc_getAssociatedObject(cached, &g_rh_owner_key);
             if (rh_old) {
@@ -13399,19 +13449,23 @@ static void bcrt_flush(void) {
         enc_b_copy_buffer_texture(blit(), e.buf, 0, row, img, MTLSizeMake(e.w, e.h, 1), e.base, e.slice, e.level, MTLOriginMake(0, 0, e.z));
     }
 }
-// a holds the BC texture with its level and layer / plane already set; returns 1 when a now holds the shadow
-static int bcrt_attach(MTLRenderPassAttachmentDescriptor *a, id<MTLTexture> base, const view_t *v, int has_v) {
+typedef struct {
+    __unsafe_unretained id<MTLTexture> texture, resolveTexture;
+    NSUInteger level, slice, depthPlane, resolveLevel, resolveSlice, resolveDepthPlane;
+} attach_raw_t;
+// ar holds the BC texture with its level and layer / plane already set; returns 1 when ar now holds the shadow
+static int bcrt_attach_raw(attach_raw_t *ar, id<MTLTexture> base, const view_t *v, int has_v) {
     MTLPixelFormat spf; if (g_nbcrt >= 8 || !bcrt_view(base, v, has_v, &spf)) return 0;
     int is3d = base.textureType == MTLTextureType3D, side = 1;
     NSUInteger bpb = (NSUInteger)shrt_block(base.pixelFormat, &side);
-    NSUInteger lv = a.level, sl = is3d ? 0 : a.slice, z = is3d ? a.depthPlane : 0, w = mip_extent(base.width, lv), h = mip_extent(base.height, lv), bw = (w + side - 1) / side, bh = (h + side - 1) / side;
+    NSUInteger lv = ar->level, sl = is3d ? 0 : ar->slice, z = is3d ? ar->depthPlane : 0, w = mip_extent(base.width, lv), h = mip_extent(base.height, lv), bw = (w + side - 1) / side, bh = (h + side - 1) / side;
     NSUInteger row = bw * bpb, img = row * bh;
     int k = bcrt_slot(spf, bw, bh, img); if (k < 0) return 0;
     id<MTLTexture> sh = g_bcrtc[k].sh; id<MTLBuffer> buf = g_bcrtc[k].buf;
     enc_b_copy_texture_buffer(blit(), base, sl, lv, MTLOriginMake(0, 0, z), MTLSizeMake(w, h, 1), buf, 0, row, img);
     enc_b_copy_buffer_texture(blit(), buf, 0, row, img, MTLSizeMake(bw, bh, 1), sh, 0, 0, MTLOriginMake(0, 0, 0));
     g_bcrt[g_nbcrt++] = (bcrt_t){base, sh, buf, lv, sl, z, w, h, bw, bh, bpb};
-    a.texture = sh; a.level = 0; a.slice = 0; a.depthPlane = 0;
+    ar->texture = sh; ar->level = 0; ar->slice = 0; ar->depthPlane = 0;
     static int once[2]; if (!once[side == 1]++) MLOG("render target in a %s texture: view format %#x drawn into a %lux%lu-block shadow (Metal format %lu) and copied back after the pass (first case pass %llu)",
                                        side == 1 ? "depth" : "compressed", v->format, (unsigned long)bw, (unsigned long)bh, (unsigned long)spf, g_stat_pass + 1);
     return 1;
@@ -13463,7 +13517,8 @@ static NSUInteger att_layers(MTLRenderPassAttachmentDescriptor *a, const view_t 
 // validation, the MTLDevice path, a whole pipeline), and a Metal 4 specialization took it and put the key in the prewarm lists (upstream NXNative 92dea66c4, issue #3462). Its
 // draws to that slot are lost, with one red line, as for a compressed texture with no shadow
 static id<MTLTexture> pfv_cached_view(const tex_t *tex, id<MTLTexture> base, MTLPixelFormat pf);
-static void attach_kind(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v, int att_kind) {
+static void attach_kind_raw(attach_raw_t *ar, const tex_t *t, const view_t *v, int has_v, int att_kind) {
+    *ar = (attach_raw_t){0};
     id<MTLTexture> base = tex_mtl(t); sparse_gpu_wrote(t); tu_wrote(base);
     int is_color = att_kind == 0;
     // A lazy depth texture as a depth attachment maps what each draw writes (lz_draw); as anything else (a colour view, a shadow copied back) every tile
@@ -13471,15 +13526,15 @@ static void attach_kind(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, co
     // A texture made without render-target use (packaged or CPU-written, uploaded from its storage) drawn into: give it that use, as a clear of one does (clear_tex). Metal's validation
     // stops at such an attachment; without it Tears of the Kingdom drew its terrain normal maps into textures made for reading only
     if (base && !(base.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(base.pixelFormat) && base.sampleCount == 1) base = tex_upgrade(t, base, MTLTextureUsageRenderTarget, base.pixelFormat);
-    a.texture = base;
-    if (has_v && v->set_levels) a.level = v->base_level;
-    if (has_v && v->set_layers) { if (t->d.target == 2) a.depthPlane = v->min_layer; else a.slice = v->min_layer; }
-    if (base && mtl_fmt_block(base.pixelFormat)) { if (!bcrt_attach(a, base, v, has_v)) { rt_view_fmt(base, v, has_v); a.texture = nil; } return; }   // compressed formats: a shadow or nothing (see rt_view_fmt)
-    if (base && mtl_fmt_depth(base.pixelFormat) && bcrt_attach(a, base, v, has_v)) return;   // a depth texture through a colour view: a shadow (see shrt_block)
+    ar->texture = base;
+    if (has_v && v->set_levels) ar->level = v->base_level;
+    if (has_v && v->set_layers) { if (t->d.target == 2) ar->depthPlane = v->min_layer; else ar->slice = v->min_layer; }
+    if (base && mtl_fmt_block(base.pixelFormat)) { if (!bcrt_attach_raw(ar, base, v, has_v)) { rt_view_fmt(base, v, has_v); ar->texture = nil; } return; }   // compressed formats: a shadow or nothing (see rt_view_fmt)
+    if (base && mtl_fmt_depth(base.pixelFormat) && bcrt_attach_raw(ar, base, v, has_v)) return;   // a depth texture through a colour view: a shadow (see shrt_block)
     if (base && is_color && mtl_fmt_depth(base.pixelFormat)) {   // with no shadow: never a depth format on a colour slot
         RED_ONCE(184, "colour render target is a depth / stencil texture (Metal format %lu %lux%lu layers %lu, view format change %d → NVN %#x) with no colour shadow: not attached; draws to this attachment are lost",
                  (unsigned long)base.pixelFormat, (unsigned long)base.width, (unsigned long)base.height, (unsigned long)base.arrayLength, has_v ? v->set_format : 0, has_v ? v->format : 0);
-        a.texture = nil; return;
+        ar->texture = nil; return;
     }
     // A view that changes the format is attached as a Metal view of that format (pipeline formats follow the attachment). SMBW's last pass writes the RGBA8 swapchain texture through an RGBA8_SRGB view, so the hardware encodes sRGB on write;
     // attaching the base texture instead stored the linear values as they were and the whole picture came out dark (every value decoded from sRGB once more, on the Mac and the iPhone). The view lives until this submission completes
@@ -13487,16 +13542,30 @@ static void attach_kind(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, co
         MTLPixelFormat pf = rt_view_fmt(base, v, has_v);
         if (pf != base.pixelFormat && (!is_color || pso_color_valid((uint32_t)pf))) {   // a colour slot takes no view of a depth or stencil format: the base's format
             id<MTLTexture> vw = pfv_cached_view(t, base, pf);
-            if (vw) a.texture = vw;
+            if (vw) ar->texture = vw;
             else RED_ONCE(67, "cannot create the render target view: format %#x (base texture Metal format %lu)", v->format, (unsigned long)base.pixelFormat);
         } else { uint32_t want = 0; uint8_t swz[4];
             if (nvn_fmt_to_mtl(v->format, &want, swz) && want && want != (uint32_t)base.pixelFormat)
                 RED_ONCE(68, "render target view format %#x cannot be attached (base texture Metal format %lu was created without the format-view usage): drawing in the base format", v->format, (unsigned long)base.pixelFormat); }
     }
-    if (is_color && a.texture && !pso_color_valid((uint32_t)a.texture.pixelFormat)) {   // any other format a colour slot cannot take (a stencil texture, say): not attached
+    if (is_color && ar->texture && !pso_color_valid((uint32_t)ar->texture.pixelFormat)) {   // any other format a colour slot cannot take (a stencil texture, say): not attached
         RED_ONCE(184, "colour render target in Metal format %lu (%lux%lu layers %lu, view format change %d → NVN %#x), which no colour attachment takes: not attached; draws to this attachment are lost",
-                 (unsigned long)a.texture.pixelFormat, (unsigned long)a.texture.width, (unsigned long)a.texture.height, (unsigned long)a.texture.arrayLength, has_v ? v->set_format : 0, has_v ? v->format : 0);
-        a.texture = nil;
+                 (unsigned long)ar->texture.pixelFormat, (unsigned long)ar->texture.width, (unsigned long)ar->texture.height, (unsigned long)ar->texture.arrayLength, has_v ? v->set_format : 0, has_v ? v->format : 0);
+        ar->texture = nil;
+    }
+}
+static void attach_kind(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v, int att_kind) {
+    attach_raw_t ar;
+    attach_kind_raw(&ar, t, v, has_v, att_kind);
+    a.texture = ar.texture;
+    a.level = ar.level;
+    a.slice = ar.slice;
+    a.depthPlane = ar.depthPlane;
+    if (ar.resolveTexture) {
+        a.resolveTexture = ar.resolveTexture;
+        a.resolveLevel = ar.resolveLevel;
+        a.resolveSlice = ar.resolveSlice;
+        a.resolveDepthPlane = ar.resolveDepthPlane;
     }
 }
 static inline void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v) {
@@ -24634,9 +24703,6 @@ static inline void gmem_ring_busy(int slot, int d) { if (slot >= 0) atomic_fetch
 // chunks wholly inside an entry only, as before
 static int gmem_split_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_GMEM_SPLIT"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_GMEM_SPLIT=0: raw pool table ranges whole, 2 MiB hints only for chunks inside one range, as before"); } return v; }
 static int gmem_keep_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_GMEM_KEEP"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_GMEM_KEEP=0: the raw pool table is built again at every change of the pool set, as before"); } return v; }
-// Trim raw-table-only (U0) pool residency to the page-aligned bounding span of g_addr inside each non-full pool/chunk when it saves at least 16 KB (unaddressed packaged textures sharing a mixed asset pool stay unwired)
-static int gmem_span_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_GMEM_SPAN"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_GMEM_SPAN=0: raw-table-only pools wire their whole buffer even when only a sub-range is addressed, as before"); } return v; }
-enum { GMEM_SPAN_MIN_SAVE = 16u << 10 };
 void mtl_gmem_builds(uint64_t *builds, uint64_t *kept) { *builds = g_gmem_builds; *kept = g_gmem_kept; }
 uint64_t mtl_gmem_reused(void) { return g_gmem_reused; }
 static id<MTLBuffer> gmem_map_at(int current);
@@ -24695,28 +24761,7 @@ static id<MTLBuffer> gmem_map_at(int current) {
         uintptr_t alo = 0, ahi = 0;
         if (!addr_span_in(p->lo, p->hi, &alo, &ahi)) continue;
         if (!pool_materialize(g_pidx[k])) continue;   // a lazy sparse run gets its buffer here, as at any lookup; one that cannot have one is in no pool
-        int use_span = 0;
-        int bi_ = g_nbig ? big_of(p->lo) : -1;
-        if (span_on && !p->res && p->reach != REACH_WHOLE && (bi_ < 0 || !g_big[bi_].full)) {
-            uintptr_t aa = MAX(p->base, alo & ~(pg - 1)), ab = MIN(p->base + (uintptr_t)p->blen, (ahi + pg - 1) & ~(pg - 1));
-            if (p->gbuf) { aa = MIN(aa, p->gbuf_a); ab = MAX(ab, p->gbuf_b); }
-            if (ab > aa && p->blen > (uint64_t)(ab - aa) && p->blen - (uint64_t)(ab - aa) >= GMEM_SPAN_MIN_SAVE) {
-                if (!p->gbuf || aa < p->gbuf_a || ab > p->gbuf_b) {
-                    id<MTLBuffer> gb = pool_buf_made_(p->key, (uint64_t)(ab - aa), aa, ab, 0);
-                    if (gb) {
-                        if (p->gbuf) {
-                            if (!span_gone) span_gone = [NSMutableArray array];
-                            [g_keep removeObject:p->gbuf]; [span_gone addObject:p->gbuf];
-                            if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
-                            [g_dead_pools addObject:p->gbuf];
-                            if (p->gbuf_res) { p->gbuf_res = 0; g_pool_res_n--; }
-                        }
-                        [g_keep addObject:gb]; p->gbuf = gb; p->gbuf_a = aa; p->gbuf_b = ab;
-                    }
-                }
-                if (p->gbuf && aa >= p->gbuf_a && ab <= p->gbuf_b) use_span = 1;
-            }
-        }
+        int use_span = span_on && pool_try_gmem_span_locked(g_pidx[k], alo, ahi, pg, &span_gone);
         uint64_t lo, hi, delta;
         if (use_span) {
             if (!p->gbuf_res) { pool_res_mark(g_pidx[k], UNW_RE_RAW); res_add_noheap(p->gbuf); p->gbuf_res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; }
@@ -26035,21 +26080,22 @@ static __attribute__((noinline)) void bl_note_ex(NvShader *sh, int st, const uin
 }
 static inline void bl_note(NvShader *sh, int st, const uint64_t *slots, int pk, uint64_t tm, uint64_t sm) { bl_note_ex(sh, st, slots, pk, tm, sm, 0); }
 // Live multi-stage epoch-validated bindless slot cache (stages 0..5): resolves NVN_RB_TEX and NVN_RB_SAMP / NVN_RB_SAMPT in O(1)
-// directly inside encode_args_ without redundant tex_resolve / samp_resolve calls while the 6-word epoch holds.
+// directly inside encode_args_ without redundant tex_resolve / samp_resolve calls while the 7-word epoch holds.
 typedef struct { uint64_t rid, ep; uint32_t h; uint8_t dtt, dpf, kind, edge; } bl_live_ent;
 static struct {
     bl_live_ent t[6][BL_TEX], s[6][BL_SAMP];
-    uint64_t ep, g[6];   // reg_gen, dirty_now, ser_gen, alt_gen, sub_serial, sparse_gen
+    uint64_t ep, g[7];   // reg_gen, dirty_now, ser_gen, alt_gen, sub_serial, sparse_gen, fam_valid_gen
     uint64_t hits, misses;
 } g_bl_live;
 static inline uint64_t bl_live_sync(void) {
-    const uint64_t g[6] = {
+    const uint64_t g[7] = {
         atomic_load_explicit(&g_reg_gen, memory_order_relaxed),
         nvn_dirty_now(),
         atomic_load_explicit(&g_ser_gen, memory_order_relaxed),
         g_alt_gen,
         g_sub_serial,
-        nvn_sparse_gen()
+        nvn_sparse_gen(),
+        atomic_load_explicit(&g_fam_valid_gen, memory_order_acquire)
     };
     if (__builtin_expect(memcmp(g, g_bl_live.g, sizeof g) != 0, 0)) {
         memcpy(g_bl_live.g, g, sizeof g);
@@ -26177,7 +26223,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
     const int need_rmu = pk ? ((pk & (PK_TEX | PK_SAMP | PK_IMG | PK_POOL)) != 0) : (sh->has_reg || g_bl_on);
     if (need_rmu) rmu_lock();   // The texture / sampler registration tables may be being grown or rewritten by the game thread
     const int bl_live = need_rmu && !bl && !passdump() && !g_res_check_on && !ast && (unsigned)nvn_stage < 6u;
-    const int bl_live_tex = bl_live && !g_fb_n && !atomic_load_explicit(&g_image_heap_comp_n, memory_order_relaxed);
+    const int bl_live_tex = bl_live && !g_fb_n;
     const uint64_t bl_ep = bl_live ? bl_live_sync() : 0;
     const int loop_nb = (!pk || (pk & ~(PK_X | PK_XSUB))) ? sh->rf.nb : 0;
     for (int i = 0; i < loop_nb; i++) {
@@ -30520,11 +30566,6 @@ static id<MTLComputePipelineState> pcm_pso(NvProg *pr) {
     if (st) { pr->pcm_ps = ps; pr->pcm_st = (int8_t)st; pr->pcm_gen = atomic_load_explicit(&g_pcm_gen, memory_order_acquire); }
     return ps;
 }
-static MTL4RenderPassDescriptor *pcm_scratch_rp(void) {
-    static MTL4RenderPassDescriptor *rp;
-    if (!rp) rp = [MTL4RenderPassDescriptor new];
-    return rp;
-}
 void pcm_prewarm(const char *vk, const char *fk) { if (pcm_enabled()) (void)pcm_kernel(vk, fk, 0); }   // a K row of the prewarm lists: its pipeline built ahead of its first pass
 static uint64_t g_pcm_no[48];
 #define PCM_NO(k) do { g_pcm_no[k]++; return 0; } while (0)
@@ -30563,12 +30604,12 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             if (nl > 1) PCM_NO(18);
         }
     }
+    attach_raw_t ar0 = {0};
+    int have_ar0 = 0;
     if (dm_game_aspect() > 0 && R.rt.color[0]) {   // Ultrawide: the final picture and its candidates keep their render pass (DM_NVN_PCM_ASPECT), before the pair's kernel is asked for
-        MTLRenderPassColorAttachmentDescriptor *a = pcm_scratch_rp().colorAttachments[0];
-        a.texture = nil; a.level = 0; a.slice = 0; a.depthPlane = 0; a.resolveTexture = nil;
-        attach_kind(a, R.rt.color[0], &R.rt.cview[0], R.rt.has_cview[0], 0);   // as rp_begin_ex_ attaches it, which judges the final picture by it
-        id<MTLTexture> atex = a.texture; NSUInteger alv = a.level; a.texture = nil; a.resolveTexture = nil;
-        if (!pcm_aspect_ok(atex, alv)) PCM_NO(17); }
+        attach_kind_raw(&ar0, R.rt.color[0], &R.rt.cview[0], R.rt.has_cview[0], 0);   // as rp_begin_ex_ attaches it, which judges the final picture by it
+        have_ar0 = 1;
+        if (!pcm_aspect_ok(ar0.texture, ar0.level)) PCM_NO(17); }
     id<MTLComputePipelineState> ps = pcm_pso(pr); if (!ps) PCM_NO(2);
     int n = 0; while (n < R.rt.n && n < 8 && R.rt.color[n]) n++;
     id<MTLTexture> out_tex[8] = {nil}, out_base[8] = {nil}, fam_roots[8] = {nil}, gsb_base[8] = {nil}, dep_tex = nil, dep_base = nil;
@@ -30586,10 +30627,10 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             PCM_NO(5);
         }
         int fam_ok = fam_is_valid(root);
-        MTLRenderPassColorAttachmentDescriptor *a = pcm_scratch_rp().colorAttachments[0];
-        a.texture = nil; a.level = 0; a.slice = 0; a.depthPlane = 0; a.resolveTexture = nil;
-        attach_kind(a, R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i], 0);
-        id<MTLTexture> t = a.texture; NSUInteger alv = a.level, asl = a.slice; a.texture = nil; a.resolveTexture = nil;
+        attach_raw_t ar;
+        if (i == 0 && have_ar0) ar = ar0;
+        else attach_kind_raw(&ar, R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i], 0);
+        id<MTLTexture> t = ar.texture; NSUInteger alv = ar.level, asl = ar.slice;
         if (!t || bcrt_is(t) || !(t.usage & MTLTextureUsageShaderWrite) || pcm_srgb(t.pixelFormat)) PCM_NO(6);
         // Multi-mip pyramids (1440x810..2048x2048) and image-upgraded targets already paid for ShaderWrite at creation; allow up to 4x pcm_maxpx() (still 0 when DM_NVN_PCM_MAXPX=0)
         NSUInteger aw = mip_extent(t.width, alv), ah = mip_extent(t.height, alv);
@@ -30610,10 +30651,9 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     pcm_draw_rec d; memset(&d, 0, sizeof d);
     int ztex_active = 0;
     if (R.rt.depth && S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) {   // the depth test reads the attachment as the pass would attach it (ALWAYS with !dw is a hardware no-op)
-        MTLRenderPassDepthAttachmentDescriptor *a = pcm_scratch_rp().depthAttachment;
-        a.texture = nil; a.level = 0; a.slice = 0; a.depthPlane = 0; a.resolveTexture = nil;
-        attach_kind(a, R.rt.depth, &R.rt.dview, R.rt.has_dview, 1);
-        id<MTLTexture> t = a.texture; NSUInteger alv = a.level, asl = a.slice; a.texture = nil; a.resolveTexture = nil;
+        attach_raw_t dar;
+        attach_kind_raw(&dar, R.rt.depth, &R.rt.dview, R.rt.has_dview, 1);
+        id<MTLTexture> t = dar.texture; NSUInteger alv = dar.level, asl = dar.slice;
         MTLPixelFormat pf = t ? t.pixelFormat : MTLPixelFormatInvalid;
         int hd = pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float_Stencil8;
         if (hd) {

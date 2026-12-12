@@ -139,6 +139,106 @@ def tpidr_read(w):
 def signed(v, bits): return v - (1 << bits) if v & (1 << (bits - 1)) else v
 
 
+def _lit_info(w):
+    """(tag, rt, byte_size) for an AArch64 PC-relative literal load / prefetch word, else None."""
+    if (w & 0x3B000000) != 0x18000000:
+        return None
+    opc = (w >> 30) & 3
+    v = (w >> 26) & 1
+    rt = w & 31
+    if v == 0:
+        if opc == 0: return ('gpr_w', rt, 4)
+        if opc == 1: return ('gpr_x', rt, 8)
+        if opc == 2: return ('gpr_sw', rt, 4)
+        return ('prfm', rt, 4)
+    if opc == 0: return ('fp_s', rt, 4)
+    if opc == 1: return ('fp_d', rt, 8)
+    if opc == 2: return ('fp_q', rt, 16)
+    return None
+
+
+_LIT_LOAD_OP = {
+    'gpr_w':  0xB9400000,   # ldr wt, [xn, #uimm12*4]
+    'gpr_sw': 0xB9800000,   # ldrsw xt, [xn, #uimm12*4]
+    'gpr_x':  0xF9400000,   # ldr xt, [xn, #uimm12*8]
+    'fp_s':   0xBD400000,   # ldr st, [xn, #uimm12*4]
+    'fp_d':   0xFD400000,   # ldr dt, [xn, #uimm12*8]
+    'fp_q':   0x3DC00000,   # ldr qt, [xn, #uimm12*16]
+}
+_FAR_PCREL_MD = None
+
+
+def _far_pcrel_thunk(w, th, t, ret_pc):
+    """Assemble a thunk at th implementing a far external (> +-1 MiB, within +-4 GiB) adr or literal load w
+    whose target is t, then branching back to ret_pc. Preserves NZCV and all non-destination registers."""
+    global _FAR_PCREL_MD
+    pk, _ = branch_info(w, 0)
+
+    def _adrp_checked(rd, pc_adrp):
+        imm = ((t & ~0xFFF) - (pc_adrp & ~0xFFF)) >> 12
+        if not -(1 << 20) <= imm < (1 << 20):
+            raise Refuse(f'far {pk} at {pc_adrp:#x} cannot reach {t:#x} (beyond +-4 GiB)')
+        return ADRP(rd, pc_adrp, t)
+
+    off = t & 0xFFF
+    if pk == 'adr':
+        rd = w & 31
+        if rd == 31:
+            raise Refuse(f'unexpected adr xzr thunk at {th:#x}')
+        ws = [
+            _adrp_checked(rd, th),
+            0x91000000 | (off << 10) | (rd << 5) | rd,
+            B(th + 8, ret_pc),
+        ]
+    elif pk == 'lit':
+        li = _lit_info(w)
+        if li is None or li[0] == 'prfm':
+            raise Refuse(f'unsupported far literal {w:08x} at {th:#x}')
+        tag, rt, sz = li
+        op = _LIT_LOAD_OP[tag]
+        if tag.startswith('gpr_') and rt != 31:
+            if off % sz == 0:
+                ws = [
+                    _adrp_checked(rt, th),
+                    op | ((off // sz) << 10) | (rt << 5) | rt,
+                    B(th + 8, ret_pc),
+                ]
+            else:
+                ws = [
+                    _adrp_checked(rt, th),
+                    0x91000000 | (off << 10) | (rt << 5) | rt,
+                    op | (rt << 5) | rt,
+                    B(th + 12, ret_pc),
+                ]
+        else:
+            if off % sz == 0:
+                ws = [
+                    STUR(16, 31, -16),
+                    _adrp_checked(16, th + 4),
+                    op | ((off // sz) << 10) | (16 << 5) | rt,
+                    LDUR(16, 31, -16),
+                    B(th + 16, ret_pc),
+                ]
+            else:
+                ws = [
+                    STUR(16, 31, -16),
+                    _adrp_checked(16, th + 4),
+                    0x91000000 | (off << 10) | (16 << 5) | 16,
+                    op | (16 << 5) | rt,
+                    LDUR(16, 31, -16),
+                    B(th + 20, ret_pc),
+                ]
+    else:
+        raise Refuse(f'unsupported far pcrel {w:08x} at {th:#x}')
+
+    if _FAR_PCREL_MD is None:
+        _FAR_PCREL_MD = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    got = list(_FAR_PCREL_MD.disasm(struct.pack(f'<{len(ws)}I', *ws), th))
+    if len(got) != len(ws):
+        raise Refuse(f'far {pk} thunk at {th:#x} failed disassembly verification')
+    return ws
+
+
 def branch_info(w, pc):
     """(kind, target) of a direct PC-relative word: 'b', 'bl', 'cond' (b.cond / cbz / cbnz: imm19), 'tb' (tbz / tbnz: imm14), 'adr', 'adrp', 'lit' (a literal load), else (None, None)"""
     if w & 0x7C000000 == 0x14000000: return ('bl' if w >> 31 else 'b'), pc + signed(w & 0x3FFFFFF, 26) * 4
@@ -1283,8 +1383,13 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
         k, t = branch_info(w, x.address)
         internal = t is not None and start <= t < end
         if k == 'lit':
-            if internal: raise Refuse(f'a literal load from inside it at {x.address:#x}')
-            kind[i], tgt[i] = 'pcrel', t
+            if internal:
+                li = _lit_info(w)
+                if li is None or t <= start or t % 4 != 0 or t + li[2] > end:
+                    raise Refuse(f'a literal load from inside it at {x.address:#x}')
+                kind[i], tgt[i] = 'lit_in', t
+            else:
+                kind[i], tgt[i] = 'pcrel', t
         elif k in ('adr', 'adrp'):
             if k == 'adr' and t == start: raise Refuse(f'adr of its own start at {x.address:#x}')
             kind[i], tgt[i] = ('plain' if internal and k == 'adr' else 'pcrel'), t
@@ -1415,6 +1520,11 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
             elif (nra and not ra[j]) or (ndirty and not dirty[j]) or merge_stack_regs(spr[j], nspr) != spr[j]:
                 ra[j] |= nra; dirty[j] |= ndirty; spr[j] = merge_stack_regs(spr[j], nspr); work.append(j)
     if depth[-1] is not None and insl[-1].mnemonic not in RETS + BRS + TRAPS + ('b',): raise Refuse('its last instruction falls through past its end')
+    for i, k in enumerate(kind):
+        if k == 'lit_in' and depth[i] is not None:
+            li = _lit_info(struct.unpack('<I', insl[i].bytes)[0])
+            if li is None or any(depth[j] is not None for j in range((tgt[i] - start) // 4, (tgt[i] + li[2] - start) // 4)):
+                raise Refuse(f'a literal load from inside it at {insl[i].address:#x}')
     # an adr of a label inside the function gives an address in the copy (same layout): only an indirect branch that stays in the copy may use it. Through any other
     # (a jump table: adr of the table's base, add of an entry, br) the copy would go on at words its flow never reached, which are copied as they are (x18 not renamed)
     adrs = {i for i in range(n) if depth[i] is not None and insl[i].mnemonic == 'adr' and kind[i] == 'plain'}
@@ -1564,8 +1674,20 @@ def _build(p, base, key_page, key_index, state_page, state_word, ktls_index, ktl
     for i, x in enumerate(p['ins']):
         k, w = p['kind'][i], p['words'][i]
         pc = copy + 4 * i
-        if k == 'pcrel': words[i] = retarget(w, pc, p['tgt'][i])
-        elif k in ('plain', 'trap', 'br_in', 'data'): words[i] = w
+        if k == 'pcrel':
+            try:
+                words[i] = retarget(w, pc, p['tgt'][i])
+            except Refuse:
+                pk, _ = branch_info(w, 0)
+                if pk == 'adr' and (w & 31) == 31:
+                    words[i] = NOP
+                elif pk == 'lit' and (_lit_info(w) or (None,))[0] == 'prfm':
+                    words[i] = NOP
+                elif pk in ('adr', 'lit'):
+                    thunks.append(i)
+                else:
+                    raise
+        elif k in ('plain', 'trap', 'br_in', 'data', 'lit_in'): words[i] = w
         elif k in ('tpidr_r', 'tpidrro_r') and p['tgt'][i] == 31: words[i] = NOP
         elif k == 'ret' and not p['dirty'][i]: words[i] = w
         else: thunks.append(i)
@@ -1575,6 +1697,9 @@ def _build(p, base, key_page, key_index, state_page, state_word, ktls_index, ktl
         pc, th = copy + 4 * i, at()
         if k.startswith('cexit'): out[STUB_WORDS + i] = retarget(w, pc, th)
         else: out[STUB_WORDS + i] = B(pc, th)
+        if k == 'pcrel':
+            put(_far_pcrel_thunk(w, th, t, copy + 4 * i + 4))
+            continue
         if k in ('tpidr_r', 'tpidrro_r'):
             dst = R if t == 18 else t
             slot_idx = ktls_index if k == 'tpidr_r' else ktlr_index
@@ -1940,8 +2065,12 @@ def plan_loop(img, lo, hi, *, md=None, inbound_refs=(), other_sites=(), switches
         internal = t is not None and lo <= t < hi
         if k == 'lit':
             if internal:
-                raise Refuse(f'internal literal load at {x.address:#x}')
-            kind[i], tgt[i] = 'pcrel', t
+                li = _lit_info(w)
+                if li is None or t <= lo or t % 4 != 0 or t + li[2] > hi:
+                    raise Refuse(f'a literal load from inside it at {x.address:#x}')
+                kind[i], tgt[i] = 'lit_in', t
+            else:
+                kind[i], tgt[i] = 'pcrel', t
         elif k in ('adr', 'adrp'):
             kind[i], tgt[i] = ('plain' if internal and k == 'adr' else 'pcrel'), t
         elif k == 'bl':
@@ -2009,6 +2138,13 @@ def plan_loop(img, lo, hi, *, md=None, inbound_refs=(), other_sites=(), switches
             elif ndirty and not dirty[j]:
                 dirty[j] = True
                 work.append(j)
+
+    # Check reachable internal literal loads only target unreached constant-pool words
+    for i, k in enumerate(kind):
+        if k == 'lit_in' and reach[i]:
+            li = _lit_info(struct.unpack('<I', insl[i].bytes)[0])
+            if li is None or any(reach[j] for j in range((tgt[i] - lo) // 4, (tgt[i] + li[2] - lo) // 4)):
+                raise Refuse(f'a literal load from inside it at {insl[i].address:#x}')
 
     # Check reachable internal adrs are all owned by proven switches
     adrs = {i for i in range(n) if reach[i] and insl[i].mnemonic == 'adr' and kind[i] == 'plain'}
@@ -2299,8 +2435,19 @@ def _build_loop(p, base, key_page, key_index, state_page, state_word, ktls_index
         k, w = p['kind'][i], p['words'][i]
         pc = copy + 4 * i
         if k == 'pcrel':
-            words[i] = retarget(w, pc, p['tgt'][i])
-        elif k in ('plain', 'trap', 'br_in', 'data'):
+            try:
+                words[i] = retarget(w, pc, p['tgt'][i])
+            except Refuse:
+                pk, _ = branch_info(w, 0)
+                if pk == 'adr' and (w & 31) == 31:
+                    words[i] = NOP
+                elif pk == 'lit' and (_lit_info(w) or (None,))[0] == 'prfm':
+                    words[i] = NOP
+                elif pk in ('adr', 'lit'):
+                    thunks.append(i)
+                else:
+                    raise
+        elif k in ('plain', 'trap', 'br_in', 'data', 'lit_in'):
             words[i] = w
         elif k in ('tpidr_r', 'tpidrro_r') and p['tgt'][i] == 31:
             words[i] = NOP
@@ -2330,7 +2477,11 @@ def _build_loop(p, base, key_page, key_index, state_page, state_word, ktls_index
     for i in thunks:
         k, w, t, is_dirty = p['kind'][i], p['words'][i], p['tgt'][i], p['dirty'][i]
         pc = copy + 4 * i
-        if k in ('tpidr_r', 'tpidrro_r'):
+        if k == 'pcrel':
+            th = at()
+            out[LOOP_STUB_WORDS + i] = B(pc, th)
+            put(_far_pcrel_thunk(w, th, t, copy + 4 * i + 4))
+        elif k in ('tpidr_r', 'tpidrro_r'):
             th = at()
             out[LOOP_STUB_WORDS + i] = B(pc, th)
             dst = R if t == 18 else t
