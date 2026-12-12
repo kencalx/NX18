@@ -1306,11 +1306,11 @@ t_dead_targets: t_dead_targets.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_dead_targets.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_dead_targets
 check_t_dead_targets: t_dead_targets
-	MTL_DEBUG_LAYER=1 ./t_dead_targets
-	MTL_DEBUG_LAYER=1 ./t_dead_targets --off
-	DM_NVN_RT_DEAD_PRESSURE=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
-	DM_NVN_RT_DEAD_BURST=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
-	DM_NVN_LOW_TRIM=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
+	DM_DIAG=1 MTL_DEBUG_LAYER=1 ./t_dead_targets
+	DM_DIAG=1 MTL_DEBUG_LAYER=1 ./t_dead_targets --off
+	DM_DIAG=1 DM_NVN_RT_DEAD_PRESSURE=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
+	DM_DIAG=1 DM_NVN_RT_DEAD_BURST=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
+	DM_DIAG=1 DM_NVN_LOW_TRIM=0 MTL_DEBUG_LAYER=1 ./t_dead_targets
 t_srgb_alias: t_srgb_alias.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_srgb_alias.m $(MTL_T_SRC) $(FW)
 check_t_srgb_alias: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -1837,6 +1837,14 @@ t_w38_rt_pressure_slab: t_w38_rt_pressure_slab.m $(MTL_T_DEP)
 check_t_w38_rt_pressure_slab: t_w38_rt_pressure_slab
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w38_rt_pressure_slab
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w38_rt_pressure_slab
+
+# Wave 39 Track 1 FrameGen L0/M1 Threadgroup Tile Cache (upsample_mot, cut_guard) & 128-Thread MPP Epilogue
+t_w39_framegen_l0_tile_mpp: t_w39_framegen_l0_tile_mpp.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../nvn/nvn_fg_coreai_pkg.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w39_framegen_l0_tile_mpp.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w39_framegen_l0_tile_mpp
+check_t_w39_framegen_l0_tile_mpp: t_w39_framegen_l0_tile_mpp
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w39_framegen_l0_tile_mpp
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w39_framegen_l0_tile_mpp
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

@@ -16,9 +16,18 @@
 #include "../nvn/nvn_fstep.h"
 #include "../../host/front_setting.h"
 #include "t_mtl4.h"
+#include <mach/mach.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <objc/runtime.h>
+
+static double phys_footprint_mb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS)
+        return (double)info.phys_footprint / (1024.0 * 1024.0);
+    return -1.0;
+}
 
 int test_focus = 1, test_fullscreen, test_variable_refresh, test_game_fps = 60, test_screen_hz = 120, test_match_fps;
 uint64_t test_focus_since;
@@ -69,11 +78,17 @@ static tex_t make_tex(uint64_t serial, unsigned w, unsigned h, int format) {
 
 static void upload_tex(id<MTLTexture> t, const void *p, NSUInteger bpp) {
     NSUInteger row = t.width * bpp, n = row * t.height;
-    id<MTLBuffer> b = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
-    memcpy(b.contents, p, n);
-    T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> e = t4_copy(cb); t4_use(cb, b); t4_use(cb, t);
-    [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:n sourceSize:MTLSizeMake(t.width, t.height, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    t4_end(cb, e); t4_wait(cb);
+    static id<MTLBuffer> sb;
+    if (!sb || sb.length < n) {
+        if (sb) { res_remove(sb); res_commit(); }
+        sb = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    }
+    memcpy(sb.contents, p, n);
+    @autoreleasepool {
+        T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> e = t4_copy(cb); t4_use(cb, sb); t4_use(cb, t);
+        [e copyFromBuffer:sb sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:n sourceSize:MTLSizeMake(t.width, t.height, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        t4_end(cb, e); t4_wait(cb);
+    }
 }
 
 static inline uint8_t srgb_u8(float lin) {
@@ -470,6 +485,111 @@ int main(void) { @autoreleasepool {
               "Group 4c: 120 Hz fg_shown_line / fg_paced_line use 12.5 ms / 4 ms outlier thresholds");
         CHECK(strstr(shown60, "0 over 25 ms, 2 under 8 ms") != NULL && strstr(paced60, "0 over 25 ms") != NULL,
               "Group 4d: 60 Hz fg_shown_line / fg_paced_line preserve exact 25 ms / 8 ms outlier thresholds");
+    }
+
+    // ---- Group 5: DRS covering interpolator cache, trim/resume cache reuse, and upward DRS staircase cap ----
+    {
+        g_link_mode = 2;
+        g_link_hold_until = 0;
+
+        id<CAMetalDrawable> (^submit_drs)(NSUInteger, NSUInteger, float, float, id<CAMetalDrawable> *) =
+            ^id<CAMetalDrawable>(NSUInteger rw, NSUInteger rh, float sx, float sy, id<CAMetalDrawable> *second) {
+            id<CAMetalDrawable> a = nil, b = nil;
+            @autoreleasepool {
+                NSUInteger rect[4] = {0, 0, rw, rh};
+                atomic_fetch_add(&g_cur_frame, 1);
+                draw_moving_scene(sx, sy, tex_mtl(&win), tex_mtl(&dep));
+                mtl_sub_begin();
+                mtl_wait(mtl_sub_commit(), 5000000000ull);
+                id<MTLTexture> dt = tex_mtl(&dep);
+                fg_depth_seen(dt, 1, 0.0);
+                fg_depth_pass_end(dt, 140, rect);
+                uint64_t copy_ev = 0;
+                present_enqueue(&win, per60, NULL, &copy_ev);
+                if (copy_ev) snap_commit_wait(copy_ev);
+                a = step_tick_ex(120.0, 0.008);
+                b = step_tick_ex(120.0, 0.008);
+                settle();
+            }
+            if (second) *second = b;
+            return a;
+        };
+
+        uint64_t cr0 = atomic_load(&g_fg_fi_created);
+        // Step up once from 640x360 -> 704x396 (creates 1 covering interpolator for <= 704x396)
+        cur_x = 120.0f; cur_y = 110.0f;
+        for (int i = 0; i < 4; i++) {
+            cur_x += dx; cur_y += dy;
+            d0 = submit_drs(704, 396, cur_x, cur_y, &d1);
+            for (int w = 0; w < 200 && interp_state() == 1; w++) usleep(10000);
+        }
+        uint64_t cr1 = atomic_load(&g_fg_fi_created);
+        uint64_t key1 = g_fg_gate.why[FG_KEY];
+        uint64_t cov1 = atomic_load(&g_fg_fi_cover_hits);
+        uint64_t gen1 = g_fg_gate.gen;
+        double fp1 = phys_footprint_mb();
+
+        // Oscillate 24 frames across 6 Bananza-style DRS sizes <= 704x396 without recreating fi or dropping frames
+        static const NSUInteger drs_seq[6][2] = {
+            {704, 396}, {640, 360}, {576, 324}, {544, 306}, {512, 288}, {480, 270}
+        };
+        cur_x = 120.0f; cur_y = 100.0f;
+        for (int i = 0; i < 24; i++) {
+            NSUInteger rw = drs_seq[i % 6][0], rh = drs_seq[i % 6][1];
+            cur_x += 12.0f; cur_y += 6.0f;
+            if (cur_x > 740.0f) { cur_x = 140.0f; cur_y = 110.0f; }
+            d0 = submit_drs(rw, rh, cur_x, cur_y, &d1);
+        }
+        uint64_t cr2 = atomic_load(&g_fg_fi_created);
+        uint64_t key2 = g_fg_gate.why[FG_KEY];
+        uint64_t cov2 = atomic_load(&g_fg_fi_cover_hits);
+        uint64_t gen2 = g_fg_gate.gen;
+        double fp2 = phys_footprint_mb();
+        printf("Group 5a (DRS 6-size oscillation x24): created=%llu->%llu->%llu cover_hits=+%llu fg_key=+%llu gen=+%llu phys=%.1f->%.1f MB (delta=%.1f MB)\n",
+               (unsigned long long)cr0, (unsigned long long)cr1, (unsigned long long)cr2,
+               (unsigned long long)(cov2 - cov1), (unsigned long long)(key2 - key1),
+               (unsigned long long)(gen2 - gen1), fp1, fp2, fp2 - fp1);
+        CHECK(cr1 == cr0 + 1 && cr2 == cr1 && (cov2 - cov1) >= 18 && key2 == key1 && (gen2 - gen1) >= 22 && (fp2 - fp1) < 32.0,
+              "Group 5a: 24-frame 6-size DRS oscillation creates 0 extra interpolators, 0 FG_KEY drops, and flat footprint (< 32 MB)");
+
+        // Trim/resume cycles reuse cached interpolator with 0 creations and flat footprint
+        uint64_t hits0 = atomic_load(&g_fg_fi_cache_hits);
+        double fp_trim0 = phys_footprint_mb();
+        for (int c = 0; c < 3; c++) {
+            settle();
+            fg_trim(3, g_fence);
+            for (int f = 0; f < 3; f++) {
+                cur_x += 10.0f; cur_y += 4.0f;
+                if (cur_x > 740.0f) { cur_x = 140.0f; cur_y = 110.0f; }
+                d0 = submit_drs(576, 324, cur_x, cur_y, &d1);
+            }
+        }
+        uint64_t cr3 = atomic_load(&g_fg_fi_created);
+        uint64_t hits1 = atomic_load(&g_fg_fi_cache_hits);
+        double fp_trim1 = phys_footprint_mb();
+        printf("Group 5b (3x fg_trim(3) + resume): created=+%llu cache_hits=+%llu phys=%.1f->%.1f MB (delta=%.1f MB)\n",
+               (unsigned long long)(cr3 - cr2), (unsigned long long)(hits1 - hits0), fp_trim0, fp_trim1, fp_trim1 - fp_trim0);
+        CHECK(cr3 == cr2 && (hits1 - hits0) >= 3 && (fp_trim1 - fp_trim0) < 24.0,
+              "Group 5b: fg_trim(3) + resume reuses cached interpolator (0 recreations, flat footprint)");
+
+        // Upward DRS staircase cap: 3rd upward DRS step (768x432) caps at output size (960x540) so 832x468 & 960x540 need 0 more builds
+        static const NSUInteger ramp[3][2] = { {768, 432}, {832, 468}, {960, 540} };
+        for (int r = 0; r < 3; r++) {
+            for (int f = 0; f < 3; f++) {
+                cur_x += 10.0f; cur_y += 4.0f;
+                if (cur_x > 740.0f) { cur_x = 140.0f; cur_y = 110.0f; }
+                d0 = submit_drs(ramp[r][0], ramp[r][1], cur_x, cur_y, &d1);
+                for (int w = 0; w < 200 && interp_state() == 1; w++) usleep(10000);
+            }
+        }
+        uint64_t cr4 = atomic_load(&g_fg_fi_created);
+        os_unfair_lock_lock(&g_fg_lk);
+        NSUInteger cap_w = g_fg_fi.key[5], cap_h = g_fg_fi.key[6];
+        os_unfair_lock_unlock(&g_fg_lk);
+        printf("Group 5c (upward DRS staircase 768->832->960): created=+%llu active_in=%lux%lu\n",
+               (unsigned long long)(cr4 - cr3), (unsigned long)cap_w, (unsigned long)cap_h);
+        CHECK((cr4 - cr3) == 1 && cap_w == OW && cap_h == OH,
+              "Group 5c: 3rd upward DRS step caps descriptor at output size (960x540) with 0 further builds");
     }
 
     settle();

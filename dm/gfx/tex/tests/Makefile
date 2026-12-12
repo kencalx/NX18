@@ -18,8 +18,10 @@ $(O)t_w37_archive_and_viewpool: t_w37_archive_and_viewpool.m
 	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_w37_archive_and_viewpool.m -framework Metal -framework Foundation
 $(O)t_w38_msl_file_slab: t_w38_msl_file_slab.m ../../nvn/msl_image.h ../../../host/romfs_image.h ../../../host/dm_zstd.h ../../../third_party/zstd/zstddeclib.c
 	$(CLANG) $(CFLAGS) -Wno-unused-function -DDM_ZSTD=1 -I../../nvn -I../../../host -I../../../third_party/zstd -fobjc-arc -o $@ t_w38_msl_file_slab.m ../../../third_party/zstd/zstddeclib.c -framework Metal -framework Foundation -lpthread
-run: t_tex t_fmt_mtl t_w34_view_pool_apple11 t_w35_view_pool_pcm_fb t_w36_argtable_present_cache t_w37_archive_and_viewpool t_w38_msl_file_slab
-	./t_fmt_mtl && ./t_tex && ./t_w34_view_pool_apple11 && ./t_w35_view_pool_pcm_fb && ./t_w36_argtable_present_cache && ./t_w37_archive_and_viewpool && ./t_w38_msl_file_slab
+$(O)t_w39_metal4_rt_clear_and_fit_views: t_w39_metal4_rt_clear_and_fit_views.m
+	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_w39_metal4_rt_clear_and_fit_views.m -framework Metal -framework Foundation
+run: t_tex t_fmt_mtl t_w34_view_pool_apple11 t_w35_view_pool_pcm_fb t_w36_argtable_present_cache t_w37_archive_and_viewpool t_w38_msl_file_slab t_w39_metal4_rt_clear_and_fit_views
+	./t_fmt_mtl && ./t_tex && ./t_w34_view_pool_apple11 && ./t_w35_view_pool_pcm_fb && ./t_w36_argtable_present_cache && ./t_w37_archive_and_viewpool && ./t_w38_msl_file_slab && ./t_w39_metal4_rt_clear_and_fit_views
 .PHONY: run
 # ASan and UBSan (../../../sanitizers/sanitizers.mk): the CPU test t_tex, built into asan/ (t_fmt_mtl creates Metal textures and stays local)
 include ../../../sanitizers/sanitizers.mk

@@ -66,10 +66,12 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 #define FH_IN(h) ((uint64_t)(h) >> 4)
 typedef struct {
     char name[32]; char dir[1024]; char overlay[4096]; char commit[1024];
+    char cvar_rel[256];              // canonical "/..." path of the sole cvar overlay file when overlay == g_cvar_root ("" = none)
     romfs_img *img;                  // non-NULL: dir is a RomFS image file
     int ro, immutable;               // immutable: game files, add-on content, system data (a read-only save that fell back from its transaction is not: it is scanned live)
     int aoc;                         // add-on content: Unmount releases the name (mount_aoc)
     int released;                    // an add-on content entry after its Unmount: kept for open handles and a later mount of its image, matched by no name (mnt_is)
+    _Atomic int fast_img;            // 1 once immutable non-AOC image mount fields (name, img, cvar_rel) are published for lock-free lookups
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
     _Atomic int poison;              // failure state belongs to this backing, not to the process
     _Atomic uint64_t work_gen;       // bumped when a rollback swaps out the working tree: writable handles opened before it are refused (txn_write_enter)
@@ -257,10 +259,44 @@ static const char *fwd_slashes(const char *p, char *buf, size_t n) {
 }
 static int norm_rest(const char *rest, char *out, size_t n);
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n);
+// Normalize a relative guest path into canonical "/a/b/c" (or "/" for root). Returns 0 on invalid/overlong path (errno set).
+static int cvar_norm_rel(const char *p, char *out, size_t cap) {
+    if (!p || cap < 2) { errno = EINVAL; return 0; }
+    char fwd[1024];
+    if (strlen(p) >= sizeof fwd) { errno = ENAMETOOLONG; return 0; }
+    p = fwd_slashes(p, fwd, sizeof fwd);
+    if (!norm_rest(p, out, cap)) return 0;
+    if (!out[0]) { out[0] = '/'; out[1] = 0; }
+    return 1;
+}
+// Returns 1 when canonical norm_p could observe the sole cvar overlay file cvar_rel (exact file, root dir, or any parent dir of cvar_rel).
+static int cvar_rel_conflicts(const char *cvar_rel, const char *norm_p) {
+    if (!cvar_rel || !cvar_rel[0] || !norm_p || !norm_p[0]) return 0;
+    if (!strcmp(norm_p, cvar_rel)) return 1;
+    if (norm_p[0] == '/' && norm_p[1] == 0) return 1;
+    size_t L = strlen(norm_p);
+    return strncmp(cvar_rel, norm_p, L) == 0 && cvar_rel[L] == '/';
+}
 // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
 static int img_path(const char *p, int *mi, int64_t *k) {
-    PATH_LOCK(); char fwd[1024]; if (!p || strlen(p) >= sizeof fwd) return 0; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = strchr(p, ':'); if (!c) return 0;
-    size_t ln = c - p;
+    char fwd[1024]; if (!p || strlen(p) >= sizeof fwd) return 0;
+    p = fwd_slashes(p, fwd, sizeof fwd); const char *c = strchr(p, ':'); if (!c) return 0;
+    size_t ln = (size_t)(c - p);
+    // Lock-free fast pass for immutable non-AOC RomFS image mounts published via fast_img.
+    int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+    for (int i = 0; i < nmnt; i++) {
+        if (!atomic_load_explicit(&g_mnt[i].fast_img, memory_order_acquire)) continue;
+        if (strlen(g_mnt[i].name) != ln || strncmp(g_mnt[i].name, p, ln) != 0) continue;
+        char normed[1024]; const char *rest = c + 1;
+        if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) { *mi = i; *k = -1; return 1; } rest = normed; }
+        if (g_mnt[i].cvar_rel[0]) {
+            char canon[1024];
+            if (!cvar_norm_rel(rest, canon, sizeof canon)) { *mi = i; *k = -1; return 1; }
+            if (cvar_rel_conflicts(g_mnt[i].cvar_rel, canon)) break;   // fall through to PATH_LOCK() overlay handling
+        }
+        *mi = i; *k = img_find(g_mnt[i].img, rest); return 1;
+    }
+    PATH_LOCK();
     for (int i = 0; i < g_nmnt; i++) {
         if (!mnt_is(&g_mnt[i], p, ln)) continue;
         if (!g_mnt[i].img) return 0;
@@ -290,7 +326,8 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     }
     if (g_nmnt >= MAX_MOUNT) die("mount table full");
     strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
-    g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].immutable = ro && !txn && !live_ro; g_mnt[g_nmnt].aoc = 0; g_mnt[g_nmnt].released = 0; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0;
+    g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].immutable = ro && !txn && !live_ro; g_mnt[g_nmnt].aoc = 0; g_mnt[g_nmnt].released = 0; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].cvar_rel[0] = 0; g_mnt[g_nmnt].commit[0] = 0;
+    atomic_store_explicit(&g_mnt[g_nmnt].fast_img, 0, memory_order_relaxed);
     g_mnt[g_nmnt].txn_root = -1;
     atomic_store(&g_mnt[g_nmnt].poison, 0);
     atomic_store(&g_mnt[g_nmnt].work_gen, 0);
@@ -357,6 +394,7 @@ static Result mount_aoc(const char *name, const char *dir) {
         }
         if (back >= 0) {
             strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name); g_mnt[back].released = 0;
+            atomic_store_explicit(&g_mnt[back].fast_img, 0, memory_order_release);
             pthread_mutex_unlock(&g_lock);
             LOG("fs mount %s: → %s (read-only, the entry it had before its unmount)", name, dir);
             return RES_OK;
@@ -366,7 +404,11 @@ static Result mount_aoc(const char *name, const char *dir) {
     Result r = mount(name, dir, 1);   // mount_ex logs it
     if (r == RES_OK) {
         PATH_LOCK(); pthread_mutex_lock(&g_lock);
-        for (int i = g_nmnt - 1; i >= 0; i--) if (mnt_named(&g_mnt[i], name)) { g_mnt[i].aoc = 1; break; }
+        for (int i = g_nmnt - 1; i >= 0; i--) if (mnt_named(&g_mnt[i], name)) {
+            g_mnt[i].aoc = 1;
+            atomic_store_explicit(&g_mnt[i].fast_img, 0, memory_order_release);
+            break;
+        }
         pthread_mutex_unlock(&g_lock);
     }
     return r;
@@ -680,7 +722,7 @@ static void log_ro_write(const char *path) {
 #define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; log_ro_write(hp); return RES_FAIL; }
 
 // ---------- Mount ----------
-HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
+HLE_FORCE_DIRECT("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
 // The game's own cvar overlay served from the profile (game.py cvar_file / cvar rows, game_cvar.h; Star Fox's rom:/veclipse_build.cvar, which it reads at start, the first file to
 // set a variable winning over its data cvars): when the game mounts its RomFS, the file is read as the game would (an overlay folder first, then the image or folder), the set's
 // variables are put in it (DM_GAME_CVAR_SET: unset or empty balanced, battery, off none; DM_GAME_CVARS=<name>=<value>,... on top, for tests), and the result is written to a
@@ -742,6 +784,23 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", 
         }
     }
     if (r == RES_OK && !strcmp(name, "rom") && !atomic_exchange(&g_cvar_once, 1)) game_cvar_mount(name);
+    if (r == RES_OK) {
+        PATH_LOCK();
+        for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
+            if (g_mnt[i].img && !g_mnt[i].aoc && !g_mnt[i].released &&
+                !atomic_load_explicit(&g_mnt[i].fast_img, memory_order_relaxed)) {
+                const char *cf = DM_GAME_CVAR_FILE;
+                if (!g_mnt[i].overlay[0]) {
+                    g_mnt[i].cvar_rel[0] = 0;
+                    atomic_store_explicit(&g_mnt[i].fast_img, 1, memory_order_release);
+                } else if (g_cvar_root[0] && !strcmp(g_mnt[i].overlay, g_cvar_root) &&
+                           cf[0] && cvar_norm_rel(cf, g_mnt[i].cvar_rel, sizeof g_mnt[i].cvar_rel)) {
+                    atomic_store_explicit(&g_mnt[i].fast_img, 1, memory_order_release);
+                }
+            }
+            break;
+        }
+    }
     return r;
 }
 // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
@@ -820,36 +879,67 @@ HLE_FORCE("_ZN2nn2fs29QueryMountSystemDataCacheSizeEPmNS_3ncm12SystemDataIdE", "
 HLE_FORCE("_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm", "fsp-srv; system data: the host's MiiModel stand-in, nothing else", Result, h_fs_MountSysData, const char *name, uint64_t id, void *cache, size_t sz) {
     (void)cache; (void)sz; char dir[1024];
     if (!sysdata_dir(dir, sizeof dir, id)) { LOG("[RED] fs mount system data %s: the host has no %016llx", name, (unsigned long long)id); return RES_TARGET_NOT_FOUND; }
-    return mount(name, dir, 1);
+    Result r = mount(name, dir, 1);
+    if (r == RES_OK) {
+        PATH_LOCK();
+        for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
+            if (g_mnt[i].img && !g_mnt[i].aoc && !g_mnt[i].released && !g_mnt[i].overlay[0] &&
+                !atomic_load_explicit(&g_mnt[i].fast_img, memory_order_relaxed)) {
+                g_mnt[i].cvar_rel[0] = 0;
+                atomic_store_explicit(&g_mnt[i].fast_img, 1, memory_order_release);
+            }
+            break;
+        }
+    }
+    return r;
 }
 static int host_mounted(const char *name) {
+    if (!name) return 0;
+    size_t ln = strlen(name);
+    int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+    for (int i = 0; i < nmnt; i++) {
+        if (atomic_load_explicit(&g_mnt[i].fast_img, memory_order_acquire) &&
+            strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, name, ln))
+            return 1;
+    }
     PATH_LOCK();
-    for (int i = 0; name && i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) return 1;
+    for (int i = 0; i < g_nmnt; i++) if (mnt_is(&g_mnt[i], name, ln)) return 1;
     return 0;
 }
 // IsMounted: the original SDK checks its own mount table, which the host's mounts never enter. Engage (IL2CPP) uses it to check whether "rom:" is mounted before opening a file; a "no" fails with an invalid-parameter error (0x57) and global-metadata.dat cannot be opened
-HLE_FORCE("_ZN2nn2fs9IsMountedEPKc", "fsp-srv; looks up the host mount table", int, h_fs_IsMounted, const char *name) { return host_mounted(name); }   // bool in w0: 1 / 0
+HLE_FORCE_DIRECT("_ZN2nn2fs9IsMountedEPKc", "fsp-srv; looks up the host mount table", int, h_fs_IsMounted, const char *name) { return host_mounted(name); }   // bool in w0: 1 / 0
 // IsPathMounted / GetPathLengthMax: the SDK's C library (nnmusl) checks every path with them before it calls nn::fs (sdk+0x8ef50, under open / stat / opendir), and the original SDK answers from
 // its own empty mount table. Ace Attorney Investigations Collection (Unity 2022 IL2CPP): File.Exists → SystemNative_Stat → stat → open failed with no nn::fs call at all, so Addressables
 // never found StreamingAssets/aa/settings.json and the game crashed on a null asset (main+0x31100ec; found by armyja, GitHub issue #18). The mount name is the part before ':', as in FindFileSystem
-HLE_FORCE("_ZN2nn2fs13IsPathMountedEPKc", "fsp-srv; looks up the host mount table", int, h_fs_IsPathMounted, const char *path) {   // bool in w0: 1 / 0
+HLE_FORCE_DIRECT("_ZN2nn2fs13IsPathMountedEPKc", "fsp-srv; looks up the host mount table", int, h_fs_IsPathMounted, const char *path) {   // bool in w0: 1 / 0
     const char *c = path ? strchr(path, ':') : NULL;
+    if (!c) {
+        if (g_flag.fs) LOG("fs path not mounted: %s", path ? path : "(null)");
+        return 0;
+    }
+    size_t ln = (size_t)(c - path);
+    int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+    for (int i = 0; i < nmnt; i++) {
+        if (atomic_load_explicit(&g_mnt[i].fast_img, memory_order_acquire) &&
+            strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln))
+            return 1;
+    }
     PATH_LOCK();
-    for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, (size_t)(c - path))) return 1;
-    if (g_flag.fs) LOG("fs path not mounted: %s", path ? path : "(null)");
+    for (int i = 0; i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln)) return 1;
+    if (g_flag.fs) LOG("fs path not mounted: %s", path);
     return 0;
 }
 // The length limits nnmusl checks next (sdk+0x8f17c..0x8f254): Horizon's 0x300 bytes for paths and entry names, and no separate UTF-16 limit (false skips that check)
-HLE_FORCE("_ZN2nn2fs16GetPathLengthMaxEPmPKc", "fsp-srv; every host mount takes Horizon's 0x300-byte paths", Result, h_fs_GetPathLengthMax, uint64_t *out, const char *path) {
+HLE_FORCE_DIRECT("_ZN2nn2fs16GetPathLengthMaxEPmPKc", "fsp-srv; every host mount takes Horizon's 0x300-byte paths", Result, h_fs_GetPathLengthMax, uint64_t *out, const char *path) {
     (void)path; *out = 0x300; return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs21GetEntryNameLengthMaxEPmPKc", "fsp-srv; every host mount takes Horizon's 0x300-byte entry names", Result, h_fs_GetEntryNameLengthMax, uint64_t *out, const char *path) {
+HLE_FORCE_DIRECT("_ZN2nn2fs21GetEntryNameLengthMaxEPmPKc", "fsp-srv; every host mount takes Horizon's 0x300-byte entry names", Result, h_fs_GetEntryNameLengthMax, uint64_t *out, const char *path) {
     (void)path; *out = 0x300; return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs21GetUtf16PathLengthMaxEPbPmPKc", "fsp-srv; host mounts have no UTF-16 path limit", Result, h_fs_GetUtf16PathLengthMax, uint8_t *limited, uint64_t *out, const char *path) {
+HLE_FORCE_DIRECT("_ZN2nn2fs21GetUtf16PathLengthMaxEPbPmPKc", "fsp-srv; host mounts have no UTF-16 path limit", Result, h_fs_GetUtf16PathLengthMax, uint8_t *limited, uint64_t *out, const char *path) {
     (void)path; *limited = 0; *out = 0x300; return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs26GetUtf16EntryNameLengthMaxEPbPmPKc", "fsp-srv; host mounts have no UTF-16 entry name limit", Result, h_fs_GetUtf16EntryNameLengthMax, uint8_t *limited, uint64_t *out, const char *path) {
+HLE_FORCE_DIRECT("_ZN2nn2fs26GetUtf16EntryNameLengthMaxEPbPmPKc", "fsp-srv; host mounts have no UTF-16 entry name limit", Result, h_fs_GetUtf16EntryNameLengthMax, uint8_t *limited, uint64_t *out, const char *path) {
     (void)path; *limited = 0; *out = 0x300; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs21MountTemporaryStorageEPKc", "fsp-srv; temporary storage → host directory", Result, h_fs_MountTemp, const char *name) {
@@ -858,10 +948,10 @@ HLE_FORCE("_ZN2nn2fs21MountTemporaryStorageEPKc", "fsp-srv; temporary storage �
 // Cache storage (Tears of the Kingdom; its first list call opened fsp-srv and aborted in sm::Initialize): storage <index> is the host folder <temporary storage>_cache<index>,
 // created when it is created or mounted. The list reports none (a fresh console), so the game creates its storage at every boot; creating an existing one succeeds
 static const char *cache_dir(int index, char *b, size_t n) { char t[1024]; snprintf(b, n, "%s_cache%d", envdir("DM_TEMP", "run/platform/temp", t, sizeof t), index); return b; }
-HLE_FORCE("_ZN2nn2fs20OpenCacheStorageListEPNS0_22CacheStorageListHandleE", "fsp-srv; cache storage list: reports none", Result, h_fs_OpenCacheList, void *h) { (void)h; return RES_OK; }
-HLE_FORCE("_ZN2nn2fs20ReadCacheStorageListEPiPNS0_16CacheStorageInfoENS0_22CacheStorageListHandleEi", "fsp-srv; cache storage list: reports none", Result, h_fs_ReadCacheList,
+HLE_FORCE_DIRECT("_ZN2nn2fs20OpenCacheStorageListEPNS0_22CacheStorageListHandleE", "fsp-srv; cache storage list: reports none", Result, h_fs_OpenCacheList, void *h) { (void)h; return RES_OK; }
+HLE_FORCE_DIRECT("_ZN2nn2fs20ReadCacheStorageListEPiPNS0_16CacheStorageInfoENS0_22CacheStorageListHandleEi", "fsp-srv; cache storage list: reports none", Result, h_fs_ReadCacheList,
           int *n, void *info, uint64_t h, int max) { (void)info; (void)h; (void)max; *n = 0; return RES_OK; }
-HLE_FORCE("_ZN2nn2fs21CloseCacheStorageListENS0_22CacheStorageListHandleE", "fsp-srv; cache storage list", void, h_fs_CloseCacheList, uint64_t h) { (void)h; }
+HLE_FORCE_DIRECT("_ZN2nn2fs21CloseCacheStorageListENS0_22CacheStorageListHandleE", "fsp-srv; cache storage list", void, h_fs_CloseCacheList, uint64_t h) { (void)h; }
 HLE_FORCE("_ZN2nn2fs18CreateCacheStorageEill", "fsp-srv; cache storage → host directory", Result, h_fs_CreateCache, int index, int64_t size, int64_t journal) {
     char b[1100]; LOG("fs create cache storage %d (%lld bytes, journal %lld) → %s", index, (long long)size, (long long)journal, cache_dir(index, b, sizeof b)); mkdir(b, 0755); return RES_OK;
 }
@@ -1034,7 +1124,7 @@ HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data siz
     return RES_OK;
 }
 // The size of a cache storage and the free space of a mount (Octopath Traveler 0 asks for both with the save size max): 256 MB, more than a game asks for
-HLE_FORCE("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", "fsp-srv; cache storage size: 256 MB data + 256 MB journal", Result, h_fs_CacheSize, int64_t *size, int64_t *journal, int index) {
+HLE_FORCE_DIRECT("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", "fsp-srv; cache storage size: 256 MB data + 256 MB journal", Result, h_fs_CacheSize, int64_t *size, int64_t *journal, int index) {
     (void)index; if (size) *size = 256 << 20; if (journal) *journal = 256 << 20; return RES_OK;
 }
 // Largest cache storage index and data+journal total (Professor Layton and the New World of Steam, SDK 21: UE5 queries this at startup):
@@ -1050,13 +1140,13 @@ HLE_FORCE("_ZN2nn2fs18GetCacheStorageMaxEPiPl", "fsp-srv; cache storage max inde
     LOG("fs cache storage max: index %d, data+journal %lld bytes (%s)", imax, (long long)smax, have ? p : "default");
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", "fsp-srv; free space of a mount: 256 MB (the host directory has no size limit of its own)", Result, h_fs_FreeSpace, int64_t *out, const char *path) {
+HLE_FORCE_DIRECT("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", "fsp-srv; free space of a mount: 256 MB (the host directory has no size limit of its own)", Result, h_fs_FreeSpace, int64_t *out, const char *path) {
     (void)path; if (out) *out = 256 << 20; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", "fsp-srv; extend save data: record the new size beside DM_SAVE", Result, h_fs_ExtendSave, const void *uid, int64_t size, int64_t journal) {
     (void)uid; return save_size_extend(0, size, journal);
 }
-HLE_FORCE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", "fsp-srv; the save directory is created at mount time", Result, h_fs_EnsureSave, const void *uid) { (void)uid; return RES_OK; }
+HLE_FORCE_DIRECT("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", "fsp-srv; the save directory is created at mount time", Result, h_fs_EnsureSave, const void *uid) { (void)uid; return RES_OK; }
 // Another application's save data (Tears of the Kingdom asks by application ID and would mount it read-only): the host keeps only this game's own save, which exists once mounted
 // An ApplicationId of 0 names the calling application (Horizon's fsp-srv), not another program: both save calls that take an ApplicationId read 0 as this game.
 // Any other ID still names another program's save data, which the host does not have
@@ -1387,7 +1477,7 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         fd = (int)h;
     }
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
-    if (__builtin_expect(ent && (ent->flags & IMG_ENT_COMP_MASK), 0)) {
+    if (__builtin_expect(ent && (__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
         if (sz > 0) {
             ssize_t zr;
             while ((zr = fs_read_img_zstd(im, ent, buf, sz, (uint64_t)off)) < 0 && errno == EFAULT && reprep++ < 8) {
@@ -1696,7 +1786,7 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
 HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", "fsp-srv → readdir(3)", Result, h_fs_ReadDirectory, int64_t *count, DirectoryEntry *ents, uint64_t hh, int64_t max) { dm_thread_service_request();
     if (!count) return RES_FAIL;
     if (!hh || max < 0 || (max > 0 && !ents)) { *count = 0; return RES_FAIL; }
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
+    dirh_t *h = (dirh_t *)hh; int64_t n = 0;
     if (h->img) {
         while (n < max && h->img_pos < h->img_count) {
             const img_ent *c = &h->img->e[h->img_first + h->img_pos++];
@@ -1708,6 +1798,7 @@ HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandl
         }
         *count = n; return RES_OK;
     }
+    PATH_LOCK(); struct dirent *e;
     if (h->snap) { while (n < max && h->psnap < h->nsnap) { DirectoryEntry *src = &h->snap[h->psnap++]; if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue; ents[n++] = *src; } *count = n; return RES_OK; }
     int dfd = dirfd(h->d);
     while (n < max) {
@@ -1737,7 +1828,7 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom → host RomFS directory (
     if (idx != (int)(DM_GAME_PROGRAM_ID & 0xfff)) LOG("[RED] fs::MountRom(%s, program index %d): the host has one RomFS, this program's", name, idx);
     return h_fs_MountRom(name, cache, sz);
 }
-HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (SDK 19 overload with an index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
+HLE_FORCE_DIRECT("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (SDK 19 overload with an index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
 // ReadFile without the bytes-read output: the read must be complete; a short read (past the end of file) is returned as a failure
 HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), must read in full", Result, h_fs_ReadFileExact, uint64_t h, int64_t off, void *buf, size_t sz) {
     size_t got = 0; Result r = h_fs_ReadFile(&got, h, off, buf, sz);
@@ -1752,13 +1843,14 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE", 
           uint64_t h, int64_t off, void *buf, size_t sz, const void *opt) { (void)opt; return h_fs_ReadFileExact(h, off, buf, sz); }
 HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count (filtered by the mode given at open, read position untouched)", Result, h_fs_DirCount, int64_t *out, uint64_t hh) { dm_thread_service_request();
     if (!hh || !out) { if (out) *out = 0; return RES_FAIL; }
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0;
+    dirh_t *h = (dirh_t *)hh; int64_t n = 0;
     if (h->img) {
         int want = h->mode & (DIRMODE_DIR | DIRMODE_FILE);
         if (want == (DIRMODE_DIR | DIRMODE_FILE)) n = (int64_t)h->img_count;
         else if (want) for (uint64_t i = 0; i < h->img_count; i++) if (want & (h->img->e[h->img_first + i].type ? DIRMODE_FILE : DIRMODE_DIR)) n++;
         *out = n; return RES_OK;
     }
+    PATH_LOCK();
     if (h->snap) { for (int64_t i = 0; i < h->nsnap; i++) if (h->mode & (h->snap[i].type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE)) n++; *out = n; return RES_OK; }
     DIR *d = opendir(h->path); if (!d) return err_res("opendir", h->path);
     struct dirent *e;

@@ -114,6 +114,18 @@ static inline size_t dm_zstd_decompress(void *dst, size_t dst_cap, const void *s
     }
     return ZSTD_isError(r) ? (size_t)-1 : r;
 }
+static inline void dm_zstd_dctx_reset(ZSTD_DCtx *ctx) {
+    if (ctx) (void)ZSTD_DCtx_reset(ctx, ZSTD_reset_session_and_parameters);
+}
+static inline int dm_zstd_stream_begin(ZSTD_DCtx *ctx, const ZSTD_DDict *ddict) {
+    if (!ctx) return 0;
+    if (ZSTD_isError(ZSTD_DCtx_reset(ctx, ZSTD_reset_session_and_parameters))) return 0;
+    if (ddict && ZSTD_isError(ZSTD_DCtx_refDDict(ctx, ddict))) {
+        (void)ZSTD_DCtx_reset(ctx, ZSTD_reset_session_and_parameters);
+        return 0;
+    }
+    return 1;
+}
 static inline ZSTD_DDict *dm_zstd_ddict_create(const void *buf, size_t sz) {
     return (buf && sz) ? ZSTD_createDDict(buf, sz) : NULL;
 }

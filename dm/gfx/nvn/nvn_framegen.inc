@@ -681,6 +681,12 @@ static _Atomic uint64_t g_fg_prev_ticket;
 static NSUInteger g_fg_last_key[8];
 typedef struct { id<MTL4FXFrameInterpolator> fi; NSUInteger key[8]; int state; } fg_interp;   // state 1 being made, 2 made, 3 MetalFX made none
 static fg_interp g_fg_fi;   // under g_fg_lk
+enum { FG_FI_CACHE = 16 };
+typedef struct { id<MTL4FXFrameInterpolator> fi; NSUInteger key[8]; uint64_t used; } fg_fi_ent;
+// Persistent cache of created MTL4FXFrameInterpolator objects (under g_fg_lk). Releasing an encoded MTL4FXFrameInterpolator frees 0 MB of IOGPU memory on macOS/iOS 27.3 and recreating it leaks ~50-80 MB permanently; retaining and reusing covering instances across DRS oscillations and idle/trim cycles prevents unbounded IOGPU growth and Jetsam kills.
+static fg_fi_ent g_fg_fi_cache[FG_FI_CACHE];
+static uint64_t g_fg_fi_use_seq;
+static _Atomic uint64_t g_fg_fi_created, g_fg_fi_cache_hits, g_fg_fi_cover_hits;
 static id<MTLTexture> g_fg_out, g_fg_out_raw, g_fg_in, g_fg_win;   // the generated frame (and its linear backing when sRGB); the crop of the presented frame; G put back at that crop
 static id<MTL4CommandAllocator> g_fg_alloc[3]; static id<MTL4CommandBuffer> g_fg_cb[3]; static id<MTLBuffer> g_fg_uv[3];
 // Host Metal 4 GPU hierarchical luma+depth motion estimator & scene-cut guard (DM_FRAMEGEN_HOST_MOTION, default 1; display-link thread under g_fg_res_mu)
@@ -745,12 +751,15 @@ static int fg_me_init(void) {
             return 0;
         }
     }
-    if (psos[0].maxTotalThreadsPerThreadgroup < 256 || psos[1].maxTotalThreadsPerThreadgroup < 64 || psos[2].maxTotalThreadsPerThreadgroup < 256) {
+    if (psos[0].maxTotalThreadsPerThreadgroup < 256 || psos[1].maxTotalThreadsPerThreadgroup < 64 || psos[2].maxTotalThreadsPerThreadgroup < 256 ||
+        psos[3].maxTotalThreadsPerThreadgroup < 64 || psos[4].maxTotalThreadsPerThreadgroup < 64) {
         g_fg_me_init_state = 2;
-        MLOG("[RED] frame generation: host GPU motion estimator threadgroup capacity too small (pyr=%lu coarse=%lu refine=%lu)",
+        MLOG("[RED] frame generation: host GPU motion estimator threadgroup capacity too small (pyr=%lu coarse=%lu refine=%lu up=%lu guard=%lu)",
              (unsigned long)psos[0].maxTotalThreadsPerThreadgroup,
              (unsigned long)psos[1].maxTotalThreadsPerThreadgroup,
-             (unsigned long)psos[2].maxTotalThreadsPerThreadgroup);
+             (unsigned long)psos[2].maxTotalThreadsPerThreadgroup,
+             (unsigned long)psos[3].maxTotalThreadsPerThreadgroup,
+             (unsigned long)psos[4].maxTotalThreadsPerThreadgroup);
         return 0;
     }
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
@@ -1090,18 +1099,111 @@ static void fg_trim(int level, uint64_t fence) {
     else if (n) MLOG("frame generation: memory trim (%s): the capture ring's %d textures released (%.1f MB)%s%s", why, n, b / 1048576.0, busy ? " once a generated frame still on the GPU is done" : "",
                      lb < 0 ? "; the display link's side at its next frame without a generated one" : "");
 }
+// Descriptor-level key match (key[0..6] = colorFmt, outW, outH, depthFmt, motFmt, inW, inH; key[7] = capture path, not a MetalFX descriptor field).
+// An interpolator created with inW <= outW && inH <= outH covers any smaller DRS input via fi.contentWidth/contentHeight without recreation or history reset.
+static inline int fg_key_same_desc(const NSUInteger a[8], const NSUInteger b[8]) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4];
+}
+static inline int fg_key_covers(const NSUInteger held[8], const NSUInteger req[8]) {
+    if (!fg_key_same_desc(held, req)) return 0;
+    if (held[5] == req[5] && held[6] == req[6]) return 1;
+    return req[5] <= held[5] && req[6] <= held[6] && held[5] <= held[1] && held[6] <= held[2];
+}
+static int fg_fi_cache_find_locked(const NSUInteger req[8]) {
+    int best = -1;
+    uint64_t best_area = 0;
+    for (int i = 0; i < FG_FI_CACHE; i++) {
+        if (!g_fg_fi_cache[i].fi || !fg_key_covers(g_fg_fi_cache[i].key, req)) continue;
+        uint64_t area = (uint64_t)g_fg_fi_cache[i].key[5] * (uint64_t)g_fg_fi_cache[i].key[6];
+        if (best < 0 || area > best_area) { best = i; best_area = area; }
+    }
+    return best;
+}
+static void fg_fi_cache_put_locked(const NSUInteger k[8], id<MTL4FXFrameInterpolator> fi) {
+    if (!fi) return;
+    int slot = -1;
+    for (int i = 0; i < FG_FI_CACHE; i++) {
+        if (g_fg_fi_cache[i].fi && !memcmp(g_fg_fi_cache[i].key, k, 7 * sizeof(NSUInteger))) { slot = i; break; }
+        if (!g_fg_fi_cache[i].fi && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < FG_FI_CACHE; i++) {
+            if (g_fg_fi_cache[i].fi == g_fg_fi.fi) continue;
+            if (g_fg_fi_cache[i].used < oldest) { oldest = g_fg_fi_cache[i].used; slot = i; }
+        }
+        if (slot < 0) slot = 0;
+    }
+    g_fg_fi_cache[slot].fi = fi;
+    memcpy(g_fg_fi_cache[slot].key, k, 7 * sizeof(NSUInteger));
+    g_fg_fi_cache[slot].key[7] = 0;
+    g_fg_fi_cache[slot].used = ++g_fg_fi_use_seq;
+}
+static void fg_fi_target_key_locked(const NSUInteger req[8], NSUInteger out[8]) {
+    memcpy(out, req, 8 * sizeof(NSUInteger));
+    if (g_fg_fi.state == 2 && g_fg_fi.fi && fg_key_covers(g_fg_fi.key, req)) {
+        out[5] = g_fg_fi.key[5]; out[6] = g_fg_fi.key[6];
+        return;
+    }
+    if (g_fg_fi.state == 1 && fg_key_covers(g_fg_fi.key, req)) {
+        out[5] = g_fg_fi.key[5]; out[6] = g_fg_fi.key[6];
+        return;
+    }
+    int ci = fg_fi_cache_find_locked(req);
+    if (ci >= 0) {
+        out[5] = g_fg_fi_cache[ci].key[5]; out[6] = g_fg_fi_cache[ci].key[6];
+        return;
+    }
+    // Upward DRS staircase cap: exact input size for the first two DRS levels (optimal GPU time for fixed-res and 2-step DRS games);
+    // on a 3rd upward DRS step within outW x outH, allocate at outW x outH so no further DRS step can ever miss.
+    if (req[5] <= req[1] && req[6] <= req[2]) {
+        int drs_n = 0;
+        for (int i = 0; i < FG_FI_CACHE; i++) {
+            if (g_fg_fi_cache[i].fi && fg_key_same_desc(g_fg_fi_cache[i].key, req)
+                && g_fg_fi_cache[i].key[5] <= g_fg_fi_cache[i].key[1] && g_fg_fi_cache[i].key[6] <= g_fg_fi_cache[i].key[2]) {
+                drs_n++;
+            }
+        }
+        if (drs_n >= 2) { out[5] = req[1]; out[6] = req[2]; }
+    }
+}
 // The interpolator for key, made on a queue of its own the first time (its pipelines take 0.1-0.5 s): until then the frames are real (FG_MAKING)
 static id<MTL4FXFrameInterpolator> fg_interp_for(const NSUInteger key[8], int *failed) {
     static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("nx18.framegen.make", DISPATCH_QUEUE_SERIAL); });
     os_unfair_lock_lock(&g_fg_lk);
-    if (!memcmp(g_fg_fi.key, key, sizeof g_fg_fi.key) && g_fg_fi.state) {
-        id<MTL4FXFrameInterpolator> fi = g_fg_fi.state == 2 ? g_fg_fi.fi : nil; *failed = g_fg_fi.state == 3;
+    if (g_fg_fi.state == 2 && g_fg_fi.fi && fg_key_covers(g_fg_fi.key, key)) {
+        if (g_fg_fi.key[5] != key[5] || g_fg_fi.key[6] != key[6])
+            atomic_fetch_add_explicit(&g_fg_fi_cover_hits, 1, memory_order_relaxed);
+        id<MTL4FXFrameInterpolator> fi = g_fg_fi.fi; *failed = 0;
         os_unfair_lock_unlock(&g_fg_lk); return fi;
     }
+    if (g_fg_fi.state == 3 && !memcmp(g_fg_fi.key, key, 7 * sizeof(NSUInteger))) {
+        os_unfair_lock_unlock(&g_fg_lk); *failed = 1; return nil;
+    }
     if (g_fg_fi.state == 1) { os_unfair_lock_unlock(&g_fg_lk); *failed = 0; return nil; }   // another key being made: this one after it
-    memcpy(g_fg_fi.key, key, sizeof g_fg_fi.key); g_fg_fi.state = 1; g_fg_fi.fi = nil;
+    int ci = fg_fi_cache_find_locked(key);
+    if (ci >= 0) {
+        g_fg_fi_cache[ci].used = ++g_fg_fi_use_seq;
+        memcpy(g_fg_fi.key, g_fg_fi_cache[ci].key, 7 * sizeof(NSUInteger));
+        g_fg_fi.key[7] = key[7];
+        g_fg_fi.fi = g_fg_fi_cache[ci].fi;
+        g_fg_fi.state = 2;
+        NSUInteger rk[8]; memcpy(rk, g_fg_fi.key, sizeof rk);
+        atomic_fetch_add_explicit(&g_fg_fi_cache_hits, 1, memory_order_relaxed);
+        if (rk[5] != key[5] || rk[6] != key[6])
+            atomic_fetch_add_explicit(&g_fg_fi_cover_hits, 1, memory_order_relaxed);
+        id<MTL4FXFrameInterpolator> fi = g_fg_fi.fi; *failed = 0;
+        os_unfair_lock_unlock(&g_fg_lk);
+        MLOG("frame generation: MetalFX frame interpolator %lux%lu → %lux%lu reused from cache (colour format %lu, depth %lu, motion %lu)",
+             (unsigned long)rk[5], (unsigned long)rk[6], (unsigned long)rk[1], (unsigned long)rk[2],
+             (unsigned long)rk[0], (unsigned long)rk[3], (unsigned long)rk[4]);
+        return fi;
+    }
+    NSUInteger build_key[8];
+    fg_fi_target_key_locked(key, build_key);
+    memcpy(g_fg_fi.key, build_key, sizeof g_fg_fi.key); g_fg_fi.state = 1; g_fg_fi.fi = nil;
     os_unfair_lock_unlock(&g_fg_lk);
-    struct { NSUInteger v[8]; } kb; memcpy(kb.v, key, sizeof kb.v);
+    struct { NSUInteger v[8]; } kb; memcpy(kb.v, build_key, sizeof kb.v);
     dispatch_async(q, ^{ @autoreleasepool {
         const NSUInteger *k = kb.v;
         uint64_t t0 = now_ns();
@@ -1113,7 +1215,11 @@ static id<MTL4FXFrameInterpolator> fg_interp_for(const NSUInteger key[8], int *f
         MLOG("%sframe generation: MetalFX frame interpolator %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu%s, %.0f ms", fi ? "" : "[RED] ", (unsigned long)k[5], (unsigned long)k[6],
              (unsigned long)k[1], (unsigned long)k[2], (unsigned long)k[0], (unsigned long)k[3], (unsigned long)k[4], fi ? "" : ": MetalFX made none; real frames only", (now_ns() - t0) / 1e6);
         os_unfair_lock_lock(&g_fg_lk);
-        if (!memcmp(g_fg_fi.key, k, sizeof kb.v)) { g_fg_fi.fi = fi; g_fg_fi.state = fi ? 2 : 3; }
+        if (fi) {
+            fg_fi_cache_put_locked(k, fi);
+            atomic_fetch_add_explicit(&g_fg_fi_created, 1, memory_order_relaxed);
+        }
+        if (!memcmp(g_fg_fi.key, k, 7 * sizeof(NSUInteger))) { g_fg_fi.fi = fi; g_fg_fi.state = fi ? 2 : 3; }
         os_unfair_lock_unlock(&g_fg_lk);
     } });
     *failed = 0; return nil;
@@ -1288,13 +1394,17 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     pthread_mutex_lock(&g_shotq_mu); in.shot = g_nshotq > 0 || g_grab_cb != nil; pthread_mutex_unlock(&g_shotq_mu);
     fg_cap c = {0}; fg_cap *s = it->fg_v ? &g_fg_cap[it->fg_v % FG_RING] : NULL;
     if (s) { os_unfair_lock_lock(&g_fg_lk); if (s->v == it->fg_v) { c = *s; s->busy = 1; } else in.stale = 1; os_unfair_lock_unlock(&g_fg_lk); }
-    NSUInteger r[4] = {0}, key[8] = {0};
+    NSUInteger r[4] = {0}, key[8] = {0}, eff_key[8] = {0};
     if (src && c.v) {
         in.depth = c.dep != nil; in.motion = c.mot != nil; in.reset = c.reset;
         if (atomic_exchange_explicit(&g_fg_cut_reset, 0, memory_order_relaxed)) in.reset = 1;
         in.crop_full = present_crop_rect(src, it->crop, r);   // a valid crop (a partial one is copied out first, below)
         NSUInteger k[8] = {src.pixelFormat, r[2], r[3], c.key[0], c.key[1], c.key[2], c.key[3], c.key[4]}; memcpy(key, k, sizeof key);
-        in.key_changed = g_fg_last_key[0] && memcmp(key, g_fg_last_key, sizeof key); memcpy(g_fg_last_key, key, sizeof key);
+        os_unfair_lock_lock(&g_fg_lk);
+        fg_fi_target_key_locked(key, eff_key);
+        os_unfair_lock_unlock(&g_fg_lk);
+        in.key_changed = g_fg_last_key[0] && memcmp(eff_key, g_fg_last_key, sizeof eff_key) != 0;
+        memcpy(g_fg_last_key, eff_key, sizeof eff_key);
     }
     // The interpolator is asked for (and made, the first time) only for a frame that would be generated once it is there: everything but its being made, its history and
     // MetalFX's answer says FG_GEN. Under the menu, a movie, a screenshot, power, another link or period, a stale capture or a change of sizes none is made, so what a long
@@ -1302,7 +1412,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     // An interpolator MetalFX would not make for another key (sizes or formats since changed: the menu's docked/handheld, another render size) is tried for this one: that
     // refusal is what gave the 30 fps cap its 30 Hz link (fg_keeps_60hz), so the link and period are not held against it; a key it refused is not tried again
     int retry = 0;
-    if (src && c.v) { os_unfair_lock_lock(&g_fg_lk); retry = g_fg_fi.state == 3 && memcmp(g_fg_fi.key, key, sizeof key) != 0; os_unfair_lock_unlock(&g_fg_lk); }
+    if (src && c.v) { os_unfair_lock_lock(&g_fg_lk); retry = g_fg_fi.state == 3 && memcmp(g_fg_fi.key, eff_key, 7 * sizeof(NSUInteger)) != 0; os_unfair_lock_unlock(&g_fg_lk); }
     fg_in can = in; can.ready = 1; can.history = 1; can.failed = 0;
     if (retry) { can.link_mode = (can.fps60 && !can.fps30) ? 2 : 1; can.rescue = 0; can.period = 2; }
     id<MTL4FXFrameInterpolator> fi = src && c.v && fg_why(&can) == FG_GEN ? fg_interp_for(key, &in.failed) : nil;

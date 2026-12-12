@@ -6,8 +6,8 @@
 //   fg_me_coarse        -- fixed 8x8 coarse L2 block match (10x10 TG tile cache + ping-ponged temporal predictor + exact L1 branch-and-bound + clamped 5x5 dedup + simd_sum stats incl. nz_cnt)
 //   fg_me_finalize_cut  -- 1-thread GPU scene-cut verdict from coarse SAD statistics (kept for library entrypoint compatibility; runtime uses inline fg_stat_is_cut)
 //   fg_me_refine_l1     -- fixed 16x16 L1 refinement with inline scene-cut/still bypass, 18x18 TG tile cache, m2 dedup, cardinal SAD reuse, parabolic sub-texel fit, and fused 6-ch Core AI tensor pack
-//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with stationary-frame bypass, static-HUD ghosting guard, and integer d0 SAD reuse
-//   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting (border-dedup m1 taps + lazy prev_l0 3x3)
+//   fg_me_upsample_mot  -- depth-guided bilateral L1 -> input-size RG16F motion upsample with m1 pre-screen zero-motion exit, candidate dedup, lazy depth read, stationary-frame bypass, static-HUD guard, and integer d0 SAD reuse
+//   fg_me_cut_guard     -- replaces MetalFX output with bit-exact F(n) on scene cut or stationary frame, and guards static HUD edges against ghosting (border-dedup m1 taps + cur_l0 contrast gate + early 1-read dc_shift reject before prev_l0 3x3)
 //   fg_ml_pack_l1       -- standalone 6-channel 128B-strided FP16 MTLTensor packer (kept for library entrypoint compatibility; runtime fuses packing into fg_me_refine_l1)
 //   fg_ml_apply_l1      -- fixed 16x16 Core AI residual blend with 18x18 TG cur_l1 tile cache, negligible-residual fast skip, static-HUD guard, and 3x3 SAD non-degradation guard
 //   fg_mpp_flow_l1      -- fused 8x8-tile (128-thread, 4-simdgroup) inline MPPTensorOpsConvolution2d optical-flow CNN (pack + c1 + c2 + c3 + apply in threadgroup SRAM, zero DRAM tensor round-trips)
@@ -465,12 +465,29 @@ kernel void fg_me_upsample_mot(
   int w1 = int(m1.get_width()), h1 = int(m1.get_height());
   int2 c0 = int2(clamp(int(u * float(w0)), 0, w0 - 1), clamp(int(v * float(h0)), 0, h0 - 1));
   int2 c1 = int2(clamp(int(u * float(w1)), 0, w1 - 1), clamp(int(v * float(h1)), 0, h1 - 1));
-  int dx_here = int(min(p.dox + gid.x, p.dep_w - 1u));
-  int dy_here = int(min(p.doy + gid.y, p.dep_h - 1u));
-  float z_here = dep.read(uint2(dx_here, dy_here));
+  float2 cand0 = float2(m1.read(uint2(c1)).xy);
+  float2 nb_v[4];
+  int2 nb_off[4];
+  int n_nb = 0;
+  if (c1.x > 0) {
+    float2 v1 = float2(m1.read(uint2(uint(c1.x - 1), uint(c1.y))).xy);
+    if ((v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb] = v1; nb_off[n_nb] = int2(-1, 0); n_nb++; }
+  }
+  if (c1.x + 1 < w1) {
+    float2 v1 = float2(m1.read(uint2(uint(c1.x + 1), uint(c1.y))).xy);
+    if ((v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb] = v1; nb_off[n_nb] = int2(1, 0); n_nb++; }
+  }
+  if (c1.y > 0) {
+    float2 v1 = float2(m1.read(uint2(uint(c1.x), uint(c1.y - 1))).xy);
+    if ((v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb] = v1; nb_off[n_nb] = int2(0, -1); n_nb++; }
+  }
+  if (c1.y + 1 < h1) {
+    float2 v1 = float2(m1.read(uint2(uint(c1.x), uint(c1.y + 1))).xy);
+    if ((v1.x != 0.0f || v1.y != 0.0f) && (v1.x != cand0.x || v1.y != cand0.y)) { nb_v[n_nb] = v1; nb_off[n_nb] = int2(0, 1); n_nb++; }
+  }
+  bool has_c0 = (cand0.x != 0.0f || cand0.y != 0.0f);
+  if (!has_c0 && n_nb == 0) { mot.write(half4(0.0h), gid); return; }
   float2 s10 = float2(float(w0) / float(w1), float(h0) / float(h1));
-  int dstep_x = max(1, int(p.cw / max(1u, uint(w1))));
-  int dstep_y = max(1, int(p.ch / max(1u, uint(h1))));
   half3 r0, r1, r2;
   fg_load3x3(cur_l0, c0, w0, h0, r0, r1, r2);
   half3 p0, p1, p2;
@@ -488,42 +505,66 @@ kernel void fg_me_upsample_mot(
   uint static_cnt = uint(a0.x <= thr) + uint(a0.y <= thr) + uint(a0.z <= thr)
                   + uint(a1.x <= thr) + uint(a1.y <= thr) + uint(a1.z <= thr)
                   + uint(a2.x <= thr) + uint(a2.y <= thr) + uint(a2.z <= thr);
-  const int2 nbs[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
   int2 seen_d0[5];
   float seen_raw[5];
   int n_d0 = 0;
-  for (int k = 0; k < 5; k++) {
-    int2 q1 = clamp(c1 + nbs[k], int2(0), int2(w1 - 1, h1 - 1));
-    float2 cand = float2(m1.read(uint2(q1)).xy);
-    float m_pen = 0.001f * (fabs(cand.x) + fabs(cand.y));
-    if ((cand.x == 0.0f && cand.y == 0.0f) || m_pen >= best_cost) continue;
-    float dz = 0.0f;
-    if (k != 0) {
-      int dpx = clamp(dx_here + nbs[k].x * dstep_x, 0, int(p.dep_w) - 1);
-      int dpy = clamp(dy_here + nbs[k].y * dstep_y, 0, int(p.dep_h) - 1);
-      dz = fabs(z_here - dep.read(uint2(dpx, dpy)));
-    }
-    float z_pen = (dz > 0.015f) ? (0.35f + dz * 2.0f) : 0.0f;
-    float pen = z_pen + m_pen;
-    if (pen >= best_cost) continue;
-    int2 d0 = int2(round(cand * s10));
-    float raw;
-    if (d0.x == 0 && d0.y == 0) {
-      raw = raw_zero;
-    } else {
-      bool hit = false;
-      for (int m = 0; m < n_d0; m++) {
-        if (seen_d0[m].x == d0.x && seen_d0[m].y == d0.y) { raw = seen_raw[m]; hit = true; break; }
-      }
-      if (!hit) {
+  if (has_c0) {
+    float m_pen0 = 0.001f * (fabs(cand0.x) + fabs(cand0.y));
+    if (m_pen0 < best_cost) {
+      int2 d0 = int2(round(cand0 * s10));
+      float raw;
+      if (d0.x == 0 && d0.y == 0) {
+        raw = raw_zero;
+      } else {
         raw = fg_sad3x3_cached(r0, r1, r2, prev_l0, c0 + d0, w0, h0);
         seen_d0[n_d0] = d0;
         seen_raw[n_d0] = raw;
         n_d0++;
       }
+      float cost = raw + m_pen0;
+      if (cost < best_cost) { best_cost = cost; best_v = cand0; }
     }
-    float cost = raw + pen;
-    if (cost < best_cost) { best_cost = cost; best_v = cand; }
+  }
+  if (n_nb > 0) {
+    int dx_here = int(min(p.dox + gid.x, p.dep_w - 1u));
+    int dy_here = int(min(p.doy + gid.y, p.dep_h - 1u));
+    int dstep_x = max(1, int(p.cw / max(1u, uint(w1))));
+    int dstep_y = max(1, int(p.ch / max(1u, uint(h1))));
+    bool have_z = false;
+    float z_here = 0.0f;
+    for (int i = 0; i < n_nb; i++) {
+      float2 cand = nb_v[i];
+      float m_pen = 0.001f * (fabs(cand.x) + fabs(cand.y));
+      if (m_pen >= best_cost) continue;
+      if (!have_z) {
+        z_here = dep.read(uint2(dx_here, dy_here));
+        have_z = true;
+      }
+      int dpx = clamp(dx_here + nb_off[i].x * dstep_x, 0, int(p.dep_w) - 1);
+      int dpy = clamp(dy_here + nb_off[i].y * dstep_y, 0, int(p.dep_h) - 1);
+      float dz = fabs(z_here - dep.read(uint2(dpx, dpy)));
+      float z_pen = (dz > 0.015f) ? (0.35f + dz * 2.0f) : 0.0f;
+      float pen = z_pen + m_pen;
+      if (pen >= best_cost) continue;
+      int2 d0 = int2(round(cand * s10));
+      float raw;
+      if (d0.x == 0 && d0.y == 0) {
+        raw = raw_zero;
+      } else {
+        bool hit = false;
+        for (int m = 0; m < n_d0; m++) {
+          if (seen_d0[m].x == d0.x && seen_d0[m].y == d0.y) { raw = seen_raw[m]; hit = true; break; }
+        }
+        if (!hit) {
+          raw = fg_sad3x3_cached(r0, r1, r2, prev_l0, c0 + d0, w0, h0);
+          seen_d0[n_d0] = d0;
+          seen_raw[n_d0] = raw;
+          n_d0++;
+        }
+      }
+      float cost = raw + pen;
+      if (cost < best_cost) { best_cost = cost; best_v = cand; }
+    }
   }
   if ((best_v.x != 0.0f || best_v.y != 0.0f) && dc0 <= 0.006f && contrast >= 0.18f && static_cnt >= 4u) {
     int2 d_best = int2(round(best_v * s10));
@@ -584,6 +625,13 @@ kernel void fg_me_cut_guard(
   half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
   half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
   if (float(rmax - rmin) < 0.18f) return;
+  float2 s10 = float2(float(w0) / float(w1), float(h0) / float(h1));
+  int2 d_bg = int2(round(bg_v * s10));
+  int2 sp = clamp(c0 + d_bg, int2(0), int2(w0 - 1, h0 - 1));
+  if (sp.x == c0.x && sp.y == c0.y) return;
+  half p_sp = prev_l0.read(uint2(sp)).x;
+  float dc_shift = fabs(float(rc - p_sp));
+  if (!(dc_shift > dc0 + 0.04f)) return;
   half3 p0, p1, p2;
   fg_load3x3_reuse_center(prev_l0, c0, w0, h0, pc, p0, p1, p2);
   half3 a0 = abs(r0 - p0), a1 = abs(r1 - p1), a2 = abs(r2 - p2);
@@ -592,14 +640,7 @@ kernel void fg_me_cut_guard(
                   + uint(a1.x <= thr) + uint(a1.y <= thr) + uint(a1.z <= thr)
                   + uint(a2.x <= thr) + uint(a2.y <= thr) + uint(a2.z <= thr);
   if (static_cnt < 3u) return;
-  float2 s10 = float2(float(w0) / float(w1), float(h0) / float(h1));
-  int2 d_bg = int2(round(bg_v * s10));
-  int2 sp = clamp(c0 + d_bg, int2(0), int2(w0 - 1, h0 - 1));
-  half p_sp = (sp.x == c0.x && sp.y == c0.y) ? pc : prev_l0.read(uint2(sp)).x;
-  float dc_shift = fabs(float(rc - p_sp));
-  if (dc_shift > dc0 + 0.04f) {
-    out_raw.write(col_raw.read(gid), gid);
-  }
+  out_raw.write(col_raw.read(gid), gid);
 }
 
 static inline float fg_sad3x3_sample(

@@ -811,6 +811,17 @@ $(B)/t_w38_guest_file_sweep: t_w38_guest_file_sweep.c memory_profile/game_profil
 w38-guest-file-sweep: $(B)/t_w38_guest_file_sweep
 	$(GUEST_FILE_ENV) DM_ALIAS_SIZE=0x10000000 TMPDIR="$(abspath $(B))" $(B)/t_w38_guest_file_sweep
 run: w38-guest-file-sweep
+$(B)/t_w39_fs_lockfree_and_zstd_prefix: t_w39_fs_lockfree_and_zstd_prefix.c t_fs_stub.c ../hle_fs.c ../romfs_image.h ../dm_zstd.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(B)/zstddeclib.o $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_ZSTD=1 -I.. -I../../third_party/zstd $(GINC) -o $@ t_w39_fs_lockfree_and_zstd_prefix.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(B)/zstddeclib.o -lpthread
+.PHONY: w39-fs-lockfree-zstd
+w39-fs-lockfree-zstd: $(B)/t_w39_fs_lockfree_and_zstd_prefix
+	TMPDIR="$(abspath $(B))" $(B)/t_w39_fs_lockfree_and_zstd_prefix
+run: w39-fs-lockfree-zstd
+$(B)/t_w39_fs_lockfree_and_zstd_prefix_tsan: t_w39_fs_lockfree_and_zstd_prefix.c t_fs_stub.c ../hle_fs.c ../romfs_image.h ../dm_zstd.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(B)/zstddeclib.o $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -DDM_ZSTD=1 -I.. -I../../third_party/zstd $(GINC) -o $@ t_w39_fs_lockfree_and_zstd_prefix.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(B)/zstddeclib.o -lpthread
+.PHONY: w39-fs-lockfree-zstd-tsan
+w39-fs-lockfree-zstd-tsan: $(B)/t_w39_fs_lockfree_and_zstd_prefix_tsan
+	TMPDIR="$(abspath $(B))" $(B)/t_w39_fs_lockfree_and_zstd_prefix_tsan
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

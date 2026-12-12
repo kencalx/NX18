@@ -32,6 +32,7 @@ enum {
     ROMFS_ZCACHE_WAYS = 4,
     ROMFS_ZBLK_MIN = 4096,
     ROMFS_ZBLK_MAX = 1048576,
+    ROMFS_ZPREFIX_MAX = 65536,
     ROMFS_ZDICT_MAX = 4 * 1024 * 1024,
     ROMFS_MSL_MAX_SLABS = 512
 };
@@ -378,6 +379,83 @@ static int romfs_zstd_decode_ent_full(romfs_img *m, uint64_t ent_off, void *dst,
     if (!romfs_image_meta_read(m, &slen, 4, ent_off)) return 0;
     return romfs_zstd_decode_frame(m, ent_off + 4, slen, dst, dst_len, ddict);
 }
+
+// Streaming prefix decode for large (> ROMFS_ZBLK_MAX) single-frame Zstd / dictionary-Zstd entries.
+// Reads compressed input in chunks (starting with a 4 KiB cached read) and stops as soon as
+// [off .. off + want) is produced, without allocating or decompressing the full multi-MB frame.
+// Always resets the TLS ZSTD_DCtx session and parameters on exit so subsequent one-shot decodes see a clean context.
+static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, uint64_t off, size_t want, const ZSTD_DDict *ddict) {
+    if (!m || !dst || !want ||
+        off > (uint64_t)ROMFS_ZPREFIX_MAX || want > (size_t)ROMFS_ZPREFIX_MAX - (size_t)off ||
+        !stored_len || file_off > m->data_end || (uint64_t)stored_len > m->data_end - file_off) {
+        errno = EINVAL;
+        return 0;
+    }
+    ZSTD_DCtx *ctx = dm_zstd_dctx();
+    int own_ctx = 0;
+    if (!ctx) {
+        ctx = ZSTD_createDCtx();
+        own_ctx = 1;
+    }
+    if (!ctx) { errno = ENOMEM; return 0; }
+    if (!dm_zstd_stream_begin(ctx, ddict)) {
+        if (own_ctx) ZSTD_freeDCtx(ctx);
+        errno = EIO;
+        return 0;
+    }
+    size_t target = (size_t)off + want;
+    uint32_t out_cap = 0;
+    uint8_t *out_buf = dm_zstd_take_blk((uint32_t)target, &out_cap);
+    if (!out_buf) {
+        if (own_ctx) ZSTD_freeDCtx(ctx);
+        else dm_zstd_dctx_reset(ctx);
+        errno = ENOMEM;
+        return 0;
+    }
+    size_t in_cap = stored_len < 16384u ? (size_t)stored_len : 16384u;
+    int in_owned = 0;
+    uint8_t *in_buf = dm_zstd_scratch(in_cap, &in_owned);
+    if (!in_buf) {
+        dm_zstd_give_blk(out_buf, out_cap);
+        if (own_ctx) ZSTD_freeDCtx(ctx);
+        else dm_zstd_dctx_reset(ctx);
+        errno = ENOMEM;
+        return 0;
+    }
+    ZSTD_outBuffer out = { out_buf, target, 0 };
+    ZSTD_inBuffer in = { in_buf, 0, 0 };
+    uint32_t pos_in = 0;
+    int ok = 0, err = 0;
+    while (out.pos < target) {
+        if (in.pos == in.size) {
+            if (pos_in >= stored_len) { err = EIO; break; }
+            uint32_t rem = stored_len - pos_in;
+            size_t chunk = (pos_in == 0 && rem > (uint32_t)ROMFS_CACHE_MAX_READ)
+                ? (size_t)ROMFS_CACHE_MAX_READ
+                : (rem < in_cap ? (size_t)rem : in_cap);
+            int rd = (chunk <= (size_t)ROMFS_CACHE_MAX_READ)
+                ? romfs_image_meta_read(m, in_buf, chunk, file_off + (uint64_t)pos_in)
+                : romfs_image_read(m->fd, in_buf, chunk, (off_t)(file_off + (uint64_t)pos_in));
+            if (!rd) { err = errno ? errno : EIO; break; }
+            in.src = in_buf;
+            in.size = chunk;
+            in.pos = 0;
+            pos_in += (uint32_t)chunk;
+        }
+        size_t prev_in = in.pos, prev_out = out.pos;
+        size_t ret = ZSTD_decompressStream(ctx, &out, &in);
+        if (ZSTD_isError(ret)) { err = EIO; break; }
+        if (out.pos >= target) { ok = 1; break; }
+        if (ret == 0 || (in.pos == prev_in && out.pos == prev_out)) { err = EIO; break; }
+    }
+    if (own_ctx) ZSTD_freeDCtx(ctx);
+    else dm_zstd_dctx_reset(ctx);
+    if (in_owned) free(in_buf);
+    if (ok) memcpy(dst, out_buf + off, want);
+    dm_zstd_give_blk(out_buf, out_cap);
+    if (!ok) errno = err ? err : EIO;
+    return ok;
+}
 #endif
 
 // Read [off .. off+sz) of file entry x (raw or DMROMFS2 Zstd single-frame / dictionary / seekable-block).
@@ -386,7 +464,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
     if (!m || !x || !x->type || (sz && !buf)) { errno = EINVAL; return -1; }
     if (off >= x->b || !sz) return 0;
     size_t want = (uint64_t)sz < (x->b - off) ? sz : (size_t)(x->b - off);
-    uint8_t comp = x->flags & IMG_ENT_COMP_MASK;
+    uint8_t comp = __atomic_load_n(&x->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK;
     if (!comp) {
         if (want <= ROMFS_CACHE_MAX_READ) {
             ssize_t cr = romfs_image_pread_cached(m, buf, want, x->a + off);
@@ -409,6 +487,11 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
         uint32_t slen = 0;
         if (x->a > m->data_end || m->data_end - x->a < 4) { errno = EINVAL; return -1; }
         if (!romfs_image_meta_read(m, &slen, 4, x->a)) return -1;
+        if (x->b > (uint64_t)ROMFS_ZBLK_MAX &&
+            off <= (uint64_t)ROMFS_ZPREFIX_MAX &&
+            want <= (size_t)ROMFS_ZPREFIX_MAX - (size_t)off) {
+            return romfs_zstd_decode_prefix(m, x->a + 4, slen, buf, off, want, dd) ? (ssize_t)want : -1;
+        }
         // Partial read of a single-frame compressed file: serve through the 8-way lock-striped block cache.
         if (x->b > SIZE_MAX) { errno = ENOMEM; return -1; }
         int cacheable = x->b <= (uint64_t)ROMFS_ZBLK_MAX;
