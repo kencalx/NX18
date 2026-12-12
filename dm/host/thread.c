@@ -40,21 +40,30 @@ void guest_thread_set_handle(uint32_t handle) { *(uint32_t *)((uint8_t *)pthread
 #define GATE_STACK_SIZE (1 << 20)       // = entry.S nesting check
 extern uint64_t dm_gate_top[GATE_SLOTS];
 extern const uint8_t dm_gate_stubs[];
-// Per-slot pointer to the owning thread's __thread dm_clock_reads (hle_os.c), read by entry.S _dm_fast_cntpct_impl without touching TLS.
+// Per-slot pointer to the owning thread's __thread dm_clock_reads (hle_os.c), read by entry.S _dm_fast_cntpct_impl and _dm_fast_gate (SVC 0x1E) without touching TLS.
+// Per-slot pointer to the owning thread's dm_fast_thr_t (hle_thread.c), read by entry.S _dm_fast_gate for zero-NEON pure-GPR leaf SVCs (NULL in standalone tests without hle_thread.c).
 // Weak default returns NULL for standalone host tests that link thread.c without hle_os.c (t_thread_leak, t_arbitrate_lock).
 _Alignas(4096) uint64_t *dm_gate_clk_ptr[GATE_SLOTS];
+_Alignas(4096) void *dm_gate_fast_thr[GATE_SLOTS];
 __attribute__((weak)) uint64_t *dm_clock_reads_ptr(void) { return NULL; }
 static pthread_mutex_t g_gate_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint16_t g_gate_free[GATE_SLOTS]; static int g_gate_nfree = -1;
 static pthread_key_t g_keygslot; static pthread_once_t g_gslot_once = PTHREAD_ONCE_INIT;
 static void gslot_release(void *p) {   // key destructor (pthread_exit): slot + 1
     uint16_t slot = (uint16_t)((uintptr_t)p - 1);
+    dm_gate_fast_thr[slot] = NULL;
     dm_gate_clk_ptr[slot] = NULL;
     pthread_mutex_lock(&g_gate_lock); g_gate_free[g_gate_nfree++] = slot; pthread_mutex_unlock(&g_gate_lock);
 }
 static void gslot_key_init(void) {
     if (pthread_key_create(&g_keygslot, gslot_release)) die("cannot create the gate slot key");
     if ((uintptr_t)dm_gate_top & 0xfff) die("gate stack table %p is not page-aligned (entry.S stubs address it with adrp alone)", (void *)dm_gate_top);
+}
+// Publish (or clear) the calling thread's dm_fast_thr_t pointer in dm_gate_fast_thr[slot] for entry.S _dm_fast_gate.
+void dm_gate_set_fast_thr(void *p) {
+    pthread_once(&g_gslot_once, gslot_key_init);
+    uintptr_t slot = (uintptr_t)pthread_getspecific(g_keygslot);
+    if (slot > 0 && slot <= GATE_SLOTS) dm_gate_fast_thr[slot - 1] = p;
 }
 void dm_gate_nested(uint64_t sp) { die("SVC gate entered on its own gate stack (sp %#llx): a gate handler ran guest code", (unsigned long long)sp); }
 __attribute__((noinline)) void guest_gate_stack(int own_stack) {
@@ -78,6 +87,7 @@ __attribute__((noinline)) void guest_gate_stack(int own_stack) {
         pthread_setspecific(g_keygslot, (void *)(uintptr_t)(k + 1));
     }
     dm_gate_top[k] = (uint64_t)(uintptr_t)top & ~15ull;
+    dm_gate_fast_thr[k] = NULL;
     dm_gate_clk_ptr[k] = dm_clock_reads_ptr();
     pthread_setspecific(g_keygate, (void *)(dm_gate_stubs + 16 * k));
 }

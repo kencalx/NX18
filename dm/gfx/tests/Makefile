@@ -1886,6 +1886,14 @@ check_t_w44_framegen_l0_sram_mpp: t_w44_framegen_l0_sram_mpp
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w44_framegen_l0_sram_mpp
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w44_framegen_l0_sram_mpp
 
+# Wave 45 Track W45-1 A20 Pro 120 Hz FrameGen LPDDR5X Bandwidth, Wired-VRAM & Neural Accelerator Diet
+t_w45_framegen_a20_diet: t_w45_framegen_a20_diet.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen.h ../nvn/nvn_fg_coreai_pkg.h ../msl/framegen.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w45_framegen_a20_diet.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w45_framegen_a20_diet
+check_t_w45_framegen_a20_diet: t_w45_framegen_a20_diet
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w45_framegen_a20_diet
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w45_framegen_a20_diet
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

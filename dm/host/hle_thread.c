@@ -59,9 +59,47 @@ static void se_unbind(uint32_t wh) {   // caller holds G
     pthread_mutex_unlock(&g_se_lock);
 }
 typedef struct event { int signaled; int refs; } event_t;
+// Compact fixed-offset per-thread fast state read/updated directly by entry.S _dm_fast_gate (zero NEON, pure GPR).
+// Embedded via common-initial-sequence union at offset 0 of thr_t so every field is unified with thr_t and sits in one 128-byte line.
+enum { FAST_SLOW_PAUSE = 1u, FAST_SLOW_QOS = 2u, FAST_SLOW_YIELD = 4u, FAST_SLOW_BR = 8u };
+enum { DM_FAST_SVC_SLOW_HLECOUNT = 1u << 16, DM_FAST_SVC_SLOW_PREEMPT = 1u << 17 };
+__attribute__((weak)) _Alignas(128) _Atomic uint32_t dm_fast_svc_slow;
+__attribute__((weak)) void dm_gate_set_fast_thr(void *p) { (void)p; }
+typedef struct {
+    uint64_t nsvc_any;      // +0
+    uint64_t nsvc;          // +8
+    uint64_t id;            // +16
+    uint64_t last_lr;       // +24
+    uint32_t handle;        // +32
+    int32_t  prio;          // +36
+    uint32_t fast_core;     // +40
+    int32_t  last_svc;      // +44
+    _Atomic uint32_t slow;  // +48
+    uint32_t pad_;          // +52
+} dm_fast_thr_t;
+_Static_assert(offsetof(dm_fast_thr_t, nsvc_any) == 0 && offsetof(dm_fast_thr_t, nsvc) == 8 &&
+               offsetof(dm_fast_thr_t, id) == 16 && offsetof(dm_fast_thr_t, last_lr) == 24 &&
+               offsetof(dm_fast_thr_t, handle) == 32 && offsetof(dm_fast_thr_t, prio) == 36 &&
+               offsetof(dm_fast_thr_t, fast_core) == 40 && offsetof(dm_fast_thr_t, last_svc) == 44 &&
+               offsetof(dm_fast_thr_t, slow) == 48 && sizeof(dm_fast_thr_t) == 56,
+               "dm_fast_thr_t layout must match entry.S");
 typedef struct thr {
-    uint32_t handle; uint64_t id;
-    uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
+    union {
+        dm_fast_thr_t fast;
+        struct {
+            uint64_t nsvc_any;      // every SVC that entered through the gate (thr_svc_enter / _dm_fast_gate): "no other SVC between" for an event poll (dm_evpoll_note)
+            uint64_t nsvc;          // SVC count (for the state dump)
+            uint64_t id;
+            uint64_t last_lr;
+            uint32_t handle;
+            int prio;
+            uint32_t fast_core;     // effective core for GetCurrentProcessorNumber (0x10)
+            int last_svc;
+            _Atomic uint32_t fast_slow;
+            uint32_t fast_pad_;
+        };
+    };
+    uint64_t entry, arg, stack_top; int core; uint64_t mask;
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, entered, exited, cancel;   // entered: its pthread has been dispatched and goes on to guest code
     pthread_t pt; pthread_cond_t cv;
@@ -81,10 +119,7 @@ typedef struct thr {
     struct thr *bnext, **bprev;// O(1) unlink from g_wbkt[slot] (wkind 1..3) or g_wsync (wkind 4)
     uint64_t wbkt_gen;         // == g_wbkt_gen while indexed
     struct thr *all;           // All-threads chain (for the state dump)
-    int last_svc; uint64_t last_lr;
     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
-    uint64_t nsvc;             // SVC count (for the state dump)
-    uint64_t nsvc_any;         // every SVC that entered through the gate (thr_svc_enter), thread SVCs or not: "no other SVC between" for an event poll (dm_evpoll_note)
     volatile void *ep_word; uint64_t ep_val, ep_goal, ep_svc, ep_t; int ep_how, ep_kind;   // the last poll of this thread: nvnEventGetValue's word and the value it read (ep_kind 0, DM_NVN_EVPOLL_WAKE), or a zero-timeout
     volatile void *ep_word2; uint32_t ep_val2;   // prior event word polled in the same SVC epoch (2-event poll ring for dm_evpoll_note / evpoll_sleep)
                                // nvnSyncWait's unreached fence, the host's completed-fence word, its value then and the fence (ep_goal; ep_kind 1, DM_NVN_SYNCPOLL_WAKE), or a frame history that listed
@@ -147,6 +182,12 @@ typedef struct thr {
     pthread_cond_t pcv;
     _Atomic int sig_pend;   // wakes of this thread signalled after G is let go and not signalled yet (g_unlock): thr_free waits for them
 } thr_t;
+_Static_assert(offsetof(thr_t, fast) == 0 && offsetof(thr_t, nsvc_any) == 0 &&
+               offsetof(thr_t, nsvc) == 8 && offsetof(thr_t, id) == 16 &&
+               offsetof(thr_t, last_lr) == 24 && offsetof(thr_t, handle) == 32 &&
+               offsetof(thr_t, prio) == 36 && offsetof(thr_t, fast_core) == 40 &&
+               offsetof(thr_t, last_svc) == 44 && offsetof(thr_t, fast_slow) == 48,
+               "thr_t fast-field union must match dm_fast_thr_t");
 static thr_t *g_all;
 static pthread_key_t g_keythr;
 static __thread thr_t *t_cur_thr;
@@ -198,15 +239,20 @@ static inline int park_reg(thr_t *me, int on) {
         if (me->pk_reg) {
             if (me->pk_bg == bg) return 0;
             atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, -1);
+            me->pk_bg = bg;
+            atomic_fetch_add(bg ? &g_pk_bg_reg : &g_pk_reg, 1);
+            return 1;
         }
         me->pk_bg = bg;
         me->pk_reg = 1;
         atomic_fetch_add(bg ? &g_pk_bg_reg : &g_pk_reg, 1);
+        atomic_fetch_add_explicit(&dm_fast_svc_slow, 1u, memory_order_seq_cst);
         return 1;
     }
     if (!me->pk_reg) return 0;
     me->pk_reg = 0;
     atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, -1);
+    atomic_fetch_sub_explicit(&dm_fast_svc_slow, 1u, memory_order_release);
     return 1;
 }
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
@@ -705,7 +751,10 @@ static void note_runnable(thr_t *t) {
     for (int i = 0; i < self->nhand && nh < 4; i++)
         if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[nh++] = self->hand[i];   // only handoffs still in progress
     __atomic_store_n(&t->nhand, nh, __ATOMIC_RELAXED);
-    if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
+    if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) {
+        self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
+        atomic_fetch_or_explicit(&self->fast.slow, FAST_SLOW_YIELD, memory_order_release);
+    }
 }
 // Holding G: signal t's condition once this hold of G ends (g_unlock / g_cond_wait), or now when the list is full
 static void wake_queue(thr_t *t) {
@@ -885,6 +934,7 @@ static void barrier_rescue_clear_locked(thr_t *t) {   // Holding G
         t->br_target[i] = NULL;
     }
     atomic_store_explicit(&t->br_n, 0, memory_order_relaxed);
+    atomic_fetch_and_explicit(&t->fast.slow, ~FAST_SLOW_BR, memory_order_release);
 }
 static inline void barrier_rescue_end(thr_t *me) {
     if (!me || !atomic_load_explicit(&me->br_n, memory_order_relaxed)) return;
@@ -902,6 +952,7 @@ static void barrier_rescue_drop_target_locked(thr_t *dead) {   // Holding G
             } else i++;
         }
         atomic_store_explicit(&u->br_n, n, memory_order_relaxed);
+        if (!n) atomic_fetch_and_explicit(&u->fast.slow, ~FAST_SLOW_BR, memory_order_release);
     }
 }
 static void barrier_rescue_try(thr_t *me, uint64_t now) {
@@ -919,6 +970,7 @@ static void barrier_rescue_try(thr_t *me, uint64_t now) {
         }
         if (n > 0) {
             atomic_store_explicit(&me->br_n, n, memory_order_relaxed);
+            atomic_fetch_or_explicit(&me->fast.slow, FAST_SLOW_BR, memory_order_release);
             atomic_fetch_add_explicit(&g_br_rescues, (uint64_t)n, memory_order_relaxed);
         }
     }
@@ -1056,6 +1108,7 @@ static void *thread_main(void *p) {
     crash_thread_init();
     guest_thread_init(); guest_thread_set_handle(t->handle);
     guest_gate_stack(1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
+    dm_gate_set_fast_thr(&t->fast);
     // CloseHandle before StartThread ends the thread here (closed_unstarted): as on Horizon, closing the last handle of a thread that never ran destroys it.
     // Without this the pthread and its 1 MB stack waited for ever, and the object kept a slot of the thread limit (thr_limit_used counts it as not exited)
     g_lock(); while (!t->started && !t->closed) g_cond_wait(&t->cv, NULL);
@@ -1128,6 +1181,7 @@ static void thread_exit(thr_t *t) {
     if (atomic_load_explicit(&g_sr_nwait, memory_order_seq_cst) > 0)
         os_sync_wake_by_address_all((void *)&t->hand_epoch, sizeof t->hand_epoch, OS_SYNC_WAKE_BY_ADDRESS_NONE);
     wake_sync_waiters(t);   // Complete synchronization waits on this thread
+    dm_gate_set_fast_thr(NULL);
     thr_tls_set(NULL);
     if (t->closed && !t->refs) thr_free(t);
     g_unlock();
@@ -1173,7 +1227,10 @@ void thr_svc_enter(uint64_t *regs, uint64_t pc) {
     t->nsvc_any++;
     t->svc_pc = pc; t->svc_x18 = (uint64_t)(uintptr_t)pthread_getspecific(g_key18); atomic_store(&t->svc_regs, regs); atomic_fetch_or(&t->svc_state, 1);
     if (atomic_load_explicit(&t->qos_pending, memory_order_relaxed) && atomic_exchange(&t->qos_pending, 0)) {
-        g_lock(); qos_apply(t); g_unlock();
+        g_lock(); qos_apply(t);
+        if (!atomic_load_explicit(&t->qos_pending, memory_order_relaxed))
+            atomic_fetch_and_explicit(&t->fast.slow, ~FAST_SLOW_QOS, memory_order_release);
+        g_unlock();
     }
     if (atomic_load(&t->pause_req)) { g_lock(); if (t->pause_req && !t->paused) { t->paused = 1; pthread_cond_broadcast(&t->pcv); } g_unlock(); }
 }
@@ -1303,6 +1360,8 @@ uint32_t svc_thread_main_init(void) {
     qos_map_init();
     yield_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }
+    if (g_core_preempt) atomic_fetch_or_explicit(&dm_fast_svc_slow, DM_FAST_SVC_SLOW_PREEMPT, memory_order_release);
+    else atomic_fetch_and_explicit(&dm_fast_svc_slow, ~DM_FAST_SVC_SLOW_PREEMPT, memory_order_release);
     { const char *e = getenv("DM_WAKE_UNLOCKED"); if (e) g_wake_unlocked = atoi(e) != 0; }
     { const char *e = getenv("DM_FS_HAND_PEEK"); if (e) g_fs_peek = atoi(e) != 0; }
     { const char *e = getenv("DM_WAIT_TRIM"); if (e) g_wait_trim = atoi(e) != 0; }
@@ -1312,7 +1371,7 @@ uint32_t svc_thread_main_init(void) {
     if (!t) die("main thread alloc");
     pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
     // Its affinity is its ideal core alone, as Horizon creates every thread (Mesosphere KThread::Initialize); it was 7, which a same-core handoff now takes for a thread that can run elsewhere (dm_yield_to_core_peers)
-    t->started = t->entered = 1; t->prio = 44; t->core = 0; t->mask = 1; t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt); t->host_work = &dm_host_work;
+    t->started = t->entered = 1; t->prio = 44; t->core = 0; t->fast_core = 0; t->mask = 1; t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt); t->host_work = &dm_host_work;
     // Always keep 0x1001 main thread at USER_INTERACTIVE under DM_QOS_MAP (even with e1=43): protects boot/load and split-render titles where another thread acquires/presents.
     atomic_store_explicit(&t->display_qos, 1, memory_order_relaxed);
     // The iOS boot pthread inherits default QoS. Apply the guest policy before
@@ -1323,6 +1382,7 @@ uint32_t svc_thread_main_init(void) {
     g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();
     thr_tls_set(t);
     guest_thread_set_handle(t->handle);   // main.c ran guest_thread_init before this, and no guest code has run yet
+    dm_gate_set_fast_thr(&t->fast);
     pthread_setname_np("0x1001 main thread");
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
     return t->handle;
@@ -2019,6 +2079,7 @@ static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
         bg = me->pk_reg ? (int)me->pk_bg : bg;
     } else {
         atomic_fetch_add_explicit(&g_pk_reg, 1, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&dm_fast_svc_slow, 1u, memory_order_seq_cst);
     }
     _Atomic uint32_t *pword = bg ? &g_pk_bg_word : &g_pk_word;
     uint64_t dl = dm_cntvctss() + ticks;
@@ -2027,7 +2088,10 @@ static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
         uint32_t wcur = dm_wfe_once32(pword, snap, dl);
         if (wcur != snap || dm_cntvctss() >= dl) break;
     }
-    if (!me) atomic_fetch_sub_explicit(&g_pk_reg, 1, memory_order_relaxed);
+    if (!me) {
+        atomic_fetch_sub_explicit(&g_pk_reg, 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&dm_fast_svc_slow, 1u, memory_order_release);
+    }
     return 1;
 #else
     (void)me;
@@ -2781,7 +2845,10 @@ int svc_thread(int num, uint64_t *regs) {
         if (w) { g_preempt_n++; g_preempt_ns += now_ns() - t0; THR_STAT_ADD(me->nho, 1); __atomic_store_n(&me->ho_svc, num, __ATOMIC_RELAXED); }
     }
     if (me) {
-        me->yield_pending = 0;
+        if (me->yield_pending) {
+            me->yield_pending = 0;
+            atomic_fetch_and_explicit(&me->fast.slow, ~FAST_SLOW_YIELD, memory_order_release);
+        }
         atomic_fetch_add_explicit(&me->hand_epoch, 1, memory_order_seq_cst);
         if (atomic_load_explicit(&g_sr_nwait, memory_order_seq_cst) > 0)
             os_sync_wake_by_address_all((void *)&me->hand_epoch, sizeof me->hand_epoch, OS_SYNC_WAKE_BY_ADDRESS_NONE);
@@ -2817,7 +2884,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
         // Core -2 (IdealCoreUseProcessValue) = the process's default ideal core (0 for this game), with an affinity mask of just that core - as in the Horizon kernel. It used to be recorded as -2 and GetCurrentProcessorNumber answered -2;
         //   SMBW's font engine picks its per-core engine slot by the current core number and crashed indexing with -2 (main +0x107dbc0, SequenceBackgroundWorker thread)
-        t->prio = prio; t->core = core_in >= 0 ? core_in : 0; t->mask = 1ull << t->core;
+        t->prio = prio; t->core = core_in >= 0 ? core_in : 0; t->fast_core = (uint32_t)t->core; t->mask = 1ull << t->core;
         t->born_ns = now_ns(); t->born_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
         g_lock(); uint32_t handle = t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->refs++; g_unlock();   // pin t across pthread_create against a racing CloseHandle
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
@@ -2877,7 +2944,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x0C: { g_lock(); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
         regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)t->prio : 0; g_unlock(); return 1; }
     case 0x0D: { g_lock(); thr_t *t = h_get((uint32_t)regs[0], O_THREAD);   // SetThreadPriority; under DM_QOS_MAP the class follows (now on the calling thread, else at the target's next SVC)
-        if (t) { __atomic_store_n(&t->prio, (int)regs[1], __ATOMIC_RELAXED); atomic_store_explicit(&t->submit_qos_seen, 0, memory_order_relaxed); if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
+        if (t) { __atomic_store_n(&t->prio, (int)regs[1], __ATOMIC_RELAXED); atomic_store_explicit(&t->submit_qos_seen, 0, memory_order_relaxed); if (g_qos_map) { if (t == cur()) qos_apply(t); else { atomic_store(&t->qos_pending, 1); atomic_fetch_or_explicit(&t->fast.slow, FAST_SLOW_QOS, memory_order_release); } } }
         regs[0] = t ? 0 : R_BAD_HANDLE; g_unlock(); return 1; }
     // The handle queries below hold G across lookup and read, as every other thread SVC does: CloseHandle frees an exited thread under G, and a lookup without it could read a freed object
     case 0x0E: { g_lock(); thr_t *t = h_get((uint32_t)regs[2], O_THREAD);
@@ -2893,7 +2960,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             // Otherwise GetCurrentProcessorNumber reports core 0 even for threads pinned to cores 1 / 2, and a job system with per-core queues (SMBW's BaseProcExecutor) takes core 0's work while nobody drains the queues of cores 1 / 2
             if (mask && (core < 0 || core >= 64 || !(mask >> core & 1))) core = __builtin_ctzll(mask);
             // The final values only, each in one store: GetCurrentProcessorNumber on the target reads them without G
-            __atomic_store_n(&t->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&t->core, core, __ATOMIC_RELAXED); }
+            __atomic_store_n(&t->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&t->core, core, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->fast_core, (uint32_t)(core >= 0 ? core : mask ? __builtin_ctzll(mask) : 0), __ATOMIC_RELAXED); }
         g_unlock();
         regs[0] = t ? 0 : R_BAD_HANDLE; return 1;
     }
@@ -2918,7 +2986,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             else if (act == 1) {
                 if (atomic_load(&t->pause_req)) r = R_BAD_STATE;
                 else {
-                    atomic_store(&t->pause_req, 1); hand_signal(t);   // a paused thread holds no handoff
+                    atomic_store(&t->pause_req, 1); atomic_fetch_or_explicit(&t->fast.slow, FAST_SLOW_PAUSE, memory_order_release); hand_signal(t);   // a paused thread holds no handoff
                     int st = atomic_fetch_or(&t->svc_state, 2);
                     if (st & 1) t->paused = 1;
                     t->act_busy = 1;
@@ -2940,7 +3008,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                     if (t->act_waiters) pthread_cond_broadcast(&t->pcv);
                 }
             } else if (!atomic_load(&t->pause_req)) r = R_BAD_STATE;
-            else { atomic_store(&t->pause_req, 0); atomic_fetch_and(&t->svc_state, ~2); t->paused = 0; pthread_cond_broadcast(&t->pcv); }
+            else { atomic_store(&t->pause_req, 0); atomic_fetch_and_explicit(&t->fast.slow, ~FAST_SLOW_PAUSE, memory_order_release); atomic_fetch_and(&t->svc_state, ~2); t->paused = 0; pthread_cond_broadcast(&t->pcv); }
             thr_put(t);
         }
         g_unlock();

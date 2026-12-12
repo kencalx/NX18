@@ -752,10 +752,10 @@ def site_fast_timer(ins, kind, arg):
 
 def site_gate(ins, kind, arg):
     """svc / mrs cntpct_el0 / cntvct_el0 / cntfrq_el0 → host gate. Counter reads use the zero-NEON fast timer entries at _dm_gate_stubs + 0x8000/+0x8004;
-    svc 0x10 (GetCurrentProcessorNumber) uses _dm_fast_gate_stubs[k] (KGATE + 0x4000) with static packed (kind, arg) to bypass g_gate; all other SVCs keep classic _dm_gate."""
+    non-blocking leaf SVCs (0x0C, 0x10, 0x1E, 0x25, 0x27, 0x29) use _dm_fast_gate_stubs[k] (KGATE + 0x4000) with static packed (kind, arg) for pure-GPR fast dispatch; all other SVCs keep classic _dm_gate."""
     if kind in ('cntpct', 'cntvct', 'cntfrq'):
         return site_fast_timer(ins, kind, arg)
-    if kind == 'svc' and arg == 0x10:
+    if kind == 'svc' and arg in (0x0C, 0x10, 0x1E, 0x25, 0x27, 0x29):
         start = here()
         emit(STP_PRE(16, 17, 31, -32))
         emit(STP(29, 30, 31, 16))

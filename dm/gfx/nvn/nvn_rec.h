@@ -184,6 +184,9 @@ DM_LINE(rec_blk *, g_rb_cur);   // the submit thread's open block (touched on ev
 #define g_rb_cur (g_rb_cur_line_.g_rb_cur)
 static rec_blk *g_rb_head, *g_rb_tail, *g_rb_free;              // blocks waiting for the encode thread; empty blocks
 static int g_rb_busy, g_rb_started, g_rb_sleeping;              // the encode thread is working through a block; the thread exists; it waits for work
+enum { REC_POLL = 2000, REC_POLL_NS = 2000 };                   // 2 us WFET burst poll before sleeping on g_rb_work
+DM_LINE(_Atomic uint64_t, g_rb_has_work);                       // 1 while a block is queued or drain requested (isolated line for WFET poll)
+#define g_rb_has_work (g_rb_has_work_line_.g_rb_has_work)
 DM_LINE(_Atomic uint64_t, g_rb_wakes);                          // the encode thread's returns from its wait for work (rec_publish / rec_own_push signals, and spurious ones): the threads line (mtl_rec_wakes)
 #define g_rb_wakes (g_rb_wakes_line_.g_rb_wakes)
 uint64_t mtl_rec_wakes(void) { return atomic_load_explicit(&g_rb_wakes, memory_order_relaxed); }
@@ -193,9 +196,23 @@ static inline id rec_id(uint64_t v) { return (__bridge id)(void *)(uintptr_t)v; 
 static inline uint64_t rec_f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float rec_fv(uint64_t v) { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return f; }
 
+// Kept for nvn_mtl.m gpu_gone_release and legacy gfx tests; RO_NOTE and rec_note_wait_* are lock-free (WFET + os_sync_wait_on_address)
 DM_LINE(pthread_mutex_t, g_note_mu, PTHREAD_MUTEX_INITIALIZER);
 #define g_note_mu (g_note_mu_line_.g_note_mu)
 static pthread_cond_t g_note_cv = PTHREAD_COND_INITIALIZER;
+enum { REC_NOTE_SPIN = 4096, REC_NOTE_SPIN_NS = 4000, REC_NOTE_SLICE_NS = 50000000ull };
+DM_LINE(_Atomic uint32_t, g_note_waiting);                      // waiters asleep or entering os_sync_wait_on_address on a RO_NOTE word
+#define g_note_waiting (g_note_waiting_line_.g_note_waiting)
+static inline void rec_note_publish(_Atomic uint64_t *p, uint64_t v) {
+    uint64_t cur = atomic_load_explicit(p, memory_order_relaxed);
+    if (v > cur) {
+        while (v > cur && !atomic_compare_exchange_weak_explicit(p, &cur, v, memory_order_seq_cst, memory_order_relaxed)) {}
+    } else {
+        atomic_thread_fence(memory_order_seq_cst);
+    }
+    if (__builtin_expect(atomic_load_explicit(&g_note_waiting, memory_order_seq_cst) != 0, 0))
+        os_sync_wake_by_address_all((void *)p, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+}
 
 // What the encode thread is doing, for the freeze detector's dump (nvn_mtl.m mtl_stall_dump): set where it may wait (for work, for the uniform copies, for the residency commit lock)
 // and around its queue calls, with the time it entered the state (mach ticks); not per record, so a block's calls cost nothing more
@@ -213,34 +230,57 @@ static void rx_now(char *out, size_t size) {
 // with the caller's site and what the encode thread is doing (nvn_mtl.m wait_say), and waits on. Under the suspend's limit (nvn_mtl.m t_drain_by: snap_drain in mtl_drain_by) it
 // ends there; the caller reads the note again
 static void rec_note_wait_at(_Atomic uint64_t *p, uint64_t v, const char *site) {
-    if (atomic_load(p) >= v) return;
+    if (atomic_load_explicit(p, memory_order_acquire) >= v) return;
     wn_in(WN_NOTE, v);
-    wait_mark m; wait_mark_set(&m);   // the 10 s line, once; the wait is as long as before
-    pthread_mutex_lock(&g_note_mu);
-    while (atomic_load(p) < v && !drain_over()) {
-        wait_mark_sleep(&g_note_cv, &g_note_mu, &m);
-        if (atomic_load(p) < v && wait_mark_due(&m)) { static _Atomic int n; char rx[160]; rx_now(rx, sizeof rx); wait_say(&n, "the encode thread's note", site, "value %llu, the note at %llu; %s", (unsigned long long)v, (unsigned long long)atomic_load(p), rx); }
+    if (dm_spin_ge64(p, v, REC_NOTE_SPIN_NS, REC_NOTE_SPIN)) {
+        (void)atomic_load_explicit(p, memory_order_acquire);
+    } else {
+        wait_mark m; wait_mark_set(&m);   // the 10 s line, once; the wait is as long as before
+        atomic_fetch_add_explicit(&g_note_waiting, 1, memory_order_seq_cst);
+        for (;;) {
+            uint64_t cur = atomic_load_explicit(p, memory_order_seq_cst);
+            if (cur >= v || drain_over()) break;
+            uint64_t step = REC_NOTE_SLICE_NS;   // <= 50 ms slice so gpu_gone() / external wakes never stall
+            uint64_t dl = drain_left();
+            if (dl < step) step = dl;
+            if (!m.told) {
+                uint64_t wl = wait_mark_left(&m);
+                if (wl < step) step = wl;
+            }
+            if (step) os_sync_wait_on_address_with_timeout((void *)p, cur, sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, step);
+            cur = atomic_load_explicit(p, memory_order_acquire);
+            if (cur >= v || drain_over()) break;
+            if (wait_mark_due(&m)) { static _Atomic int n; char rx[160]; rx_now(rx, sizeof rx); wait_say(&n, "the encode thread's note", site, "value %llu, the note at %llu; %s", (unsigned long long)v, (unsigned long long)cur, rx); }
+        }
+        atomic_fetch_sub_explicit(&g_note_waiting, 1, memory_order_relaxed);
     }
-    pthread_mutex_unlock(&g_note_mu);
     wn_out(WN_NOTE);
 }
 #define rec_note_wait(p, v) rec_note_wait_at(p, v, LOCK_SITE)
 // Bounded wait for the display link callback (DM_NVN_LINK_NOWAIT): wait until p >= v or CACurrentMediaTime() reaches deadline. Returns 1 if p >= v, 0 if the deadline arrived first
 static int rec_note_wait_until(_Atomic uint64_t *p, uint64_t v, double deadline) {
-    if (!v || atomic_load(p) >= v) return 1;
+    if (!v || atomic_load_explicit(p, memory_order_acquire) >= v) return 1;
     if (deadline <= 0) { rec_note_wait(p, v); return 1; }
     wn_in(WN_NOTE, v);
-    pthread_mutex_lock(&g_note_mu);
-    while (atomic_load(p) < v && !drain_over()) {
-        double rem = deadline - CACurrentMediaTime();
-        if (rem <= 0) break;
-        if (rem > 0.05) rem = 0.05;
-        struct timespec ts = {0, (long)(rem * 1e9)};
-        if (ts.tv_nsec < 1000) ts.tv_nsec = 1000;
-        pthread_cond_timedwait_relative_np(&g_note_cv, &g_note_mu, &ts);
+    double rem = deadline - CACurrentMediaTime();
+    if (rem > 0) {
+        uint64_t spin_ns = rem * 1e9 < (double)REC_NOTE_SPIN_NS ? (uint64_t)(rem * 1e9) : (uint64_t)REC_NOTE_SPIN_NS;
+        if (!dm_spin_ge64(p, v, spin_ns, REC_NOTE_SPIN)) {
+            atomic_fetch_add_explicit(&g_note_waiting, 1, memory_order_seq_cst);
+            for (;;) {
+                uint64_t cur = atomic_load_explicit(p, memory_order_seq_cst);
+                if (cur >= v || drain_over()) break;
+                rem = deadline - CACurrentMediaTime();
+                if (rem <= 0) break;
+                if (rem > 0.01) rem = 0.01;
+                uint64_t step_ns = (uint64_t)(rem * 1e9);
+                if (step_ns < 1000) step_ns = 1000;
+                os_sync_wait_on_address_with_timeout((void *)p, cur, sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, step_ns);
+            }
+            atomic_fetch_sub_explicit(&g_note_waiting, 1, memory_order_relaxed);
+        }
     }
-    int ok = atomic_load(p) >= v;
-    pthread_mutex_unlock(&g_note_mu);
+    int ok = atomic_load_explicit(p, memory_order_acquire) >= v;
     wn_out(WN_NOTE);
     return ok;
 }
@@ -358,7 +398,7 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     g_rx_cbs++; g_rx_merged += (uint64_t)n; g_rx_last_nb = nb;
     for (int i = 0; i < g_rx_npost; i++) {   // what followed the held commits
         if (g_rx_post_ev[i]) { rx_set(RX_SIGNAL); [g_q4 signalEvent:g_rx_post_ev[i] value:g_rx_post[i].v]; g_rx_post_ev[i] = nil; rx_set(RX_BLOCK); }
-        else { _Atomic uint64_t *np = g_rx_post[i].p; rx_set(RX_NOTE); pthread_mutex_lock(&g_note_mu); if (g_rx_post[i].v > atomic_load(np)) atomic_store(np, g_rx_post[i].v); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); rx_set(RX_BLOCK); }
+        else rec_note_publish(g_rx_post[i].p, g_rx_post[i].v);
     }
     g_rx_npost = 0;
     if (g_rx_cbs % 20000 == 0) MLOG("held submissions: %llu commits of main command buffers so far, %llu submissions committed with a later one (DM_NVN_SUB_MERGE)", (unsigned long long)g_rx_cbs, (unsigned long long)g_rx_merged);
@@ -510,15 +550,16 @@ static void pr_note(const rec_t *r) {
     g_pr_h1 = pr_fold(g_pr_h1, x1); g_pr_h2 = pr_fold(g_pr_h2, x2);
     if (op >= RO_R_DRAW && op <= RO_R_EXEC_ICB) g_pr_draws++;
 }
-// Cached IMP dispatch tables for dm-encode hot paths (render encoder + argument table): eliminates ~1M/s objc_msgSend on P-cores.
-// Guarded by e != nil && g_rx_re_imp.ok && g_rx_is_render so nil-encoder unit tests (t_rec_align.m) and compute encoders fall back safely.
+// Cached IMP dispatch tables for dm-encode hot paths (render encoder + compute/copy encoder + argument table): eliminates objc_msgSend on E/P-cores.
+// Guarded by e != nil, encoder-kind flags, and object_getClass(e) == cls so nil-encoder unit tests (t_rec_align.m) and mock encoders fall back safely.
 static struct {
     Class cls; int ok;
-    SEL s_end, s_barQ, s_barA, s_tbl, s_pso, s_dss, s_vp, s_sc, s_cull, s_wind, s_fill, s_bias, s_clip, s_dbnd, s_sref, s_blend, s_vis;
+    SEL s_end, s_barQ, s_barA, s_barE, s_tbl, s_pso, s_dss, s_vp, s_sc, s_cull, s_wind, s_fill, s_bias, s_clip, s_dbnd, s_sref, s_blend, s_vis;
     SEL s_draw, s_drawI, s_drawInd, s_drawIdx, s_drawIdxInd;
     void (*end)(id, SEL);
     void (*barQ)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
     void (*barA)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+    void (*barE)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
     void (*tbl)(id, SEL, id, MTLRenderStages);
     void (*pso)(id, SEL, id);
     void (*dss)(id, SEL, id);
@@ -548,6 +589,7 @@ static inline void rx_re_imp_ensure(id e) {
     g_rx_re_imp.s_end = @selector(endEncoding);
     g_rx_re_imp.s_barQ = @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:);
     g_rx_re_imp.s_barA = @selector(barrierAfterStages:beforeQueueStages:visibilityOptions:);
+    g_rx_re_imp.s_barE = @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:);
     g_rx_re_imp.s_tbl = @selector(setArgumentTable:atStages:);
     g_rx_re_imp.s_pso = @selector(setRenderPipelineState:);
     g_rx_re_imp.s_dss = @selector(setDepthStencilState:);
@@ -567,17 +609,70 @@ static inline void rx_re_imp_ensure(id e) {
     g_rx_re_imp.s_drawInd = @selector(drawPrimitives:indirectBuffer:);
     g_rx_re_imp.s_drawIdx = @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:);
     g_rx_re_imp.s_drawIdxInd = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:);
-    #define RX_IMP(f, sel) (g_rx_re_imp.f = (__typeof__(g_rx_re_imp.f))class_getMethodImplementation(c, g_rx_re_imp.sel))
+    #define RX_IMP(f, sel) (g_rx_re_imp.f = [c instancesRespondToSelector:g_rx_re_imp.sel] ? (__typeof__(g_rx_re_imp.f))class_getMethodImplementation(c, g_rx_re_imp.sel) : NULL)
     int ok = RX_IMP(end, s_end) && RX_IMP(barQ, s_barQ) && RX_IMP(barA, s_barA) && RX_IMP(tbl, s_tbl)
         && RX_IMP(pso, s_pso) && RX_IMP(dss, s_dss) && RX_IMP(vp, s_vp) && RX_IMP(sc, s_sc)
         && RX_IMP(cull, s_cull) && RX_IMP(wind, s_wind) && RX_IMP(fill, s_fill) && RX_IMP(bias, s_bias)
         && RX_IMP(clip, s_clip) && RX_IMP(sref, s_sref) && RX_IMP(blend, s_blend) && RX_IMP(vis, s_vis)
         && RX_IMP(draw, s_draw) && RX_IMP(drawI, s_drawI) && RX_IMP(drawInd, s_drawInd)
         && RX_IMP(drawIdx, s_drawIdx) && RX_IMP(drawIdxInd, s_drawIdxInd);
-    g_rx_re_imp.dbnd = [c instancesRespondToSelector:g_rx_re_imp.s_dbnd] ? (__typeof__(g_rx_re_imp.dbnd))class_getMethodImplementation(c, g_rx_re_imp.s_dbnd) : NULL;
+    RX_IMP(barE, s_barE);
+    RX_IMP(dbnd, s_dbnd);
     #undef RX_IMP
     g_rx_re_imp.ok = ok;
 }
+static struct {
+    Class cls; int ok;
+    SEL s_end, s_barQ, s_barA, s_barE, s_tbl, s_pso, s_disp, s_dispInd;
+    SEL s_copyBB, s_copyBT, s_copyBTOpt, s_copyTB, s_copyTBOpt, s_copyTT, s_fill;
+    void (*end)(id, SEL);
+    void (*barQ)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+    void (*barA)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+    void (*barE)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+    void (*tbl)(id, SEL, id);
+    void (*pso)(id, SEL, id);
+    void (*disp)(id, SEL, MTLSize, MTLSize);
+    void (*dispInd)(id, SEL, MTLGPUAddress, MTLSize);
+    void (*copyBB)(id, SEL, id, NSUInteger, id, NSUInteger, NSUInteger);
+    void (*copyBT)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
+    void (*copyBTOpt)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin, MTLBlitOption);
+    void (*copyTB)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger);
+    void (*copyTBOpt)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger, MTLBlitOption);
+    void (*copyTT)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
+    void (*fill)(id, SEL, id, NSRange, uint8_t);
+} g_rx_ce_imp;
+static int g_rx_is_compute;
+static inline void rx_ce_imp_ensure(id e) {
+    if (!e) return;
+    Class c = object_getClass(e);
+    if (__builtin_expect(c == g_rx_ce_imp.cls, 1)) return;
+    g_rx_ce_imp.cls = c;
+    g_rx_ce_imp.s_end = @selector(endEncoding);
+    g_rx_ce_imp.s_barQ = @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:);
+    g_rx_ce_imp.s_barA = @selector(barrierAfterStages:beforeQueueStages:visibilityOptions:);
+    g_rx_ce_imp.s_barE = @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:);
+    g_rx_ce_imp.s_tbl = @selector(setArgumentTable:);
+    g_rx_ce_imp.s_pso = @selector(setComputePipelineState:);
+    g_rx_ce_imp.s_disp = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
+    g_rx_ce_imp.s_dispInd = @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:);
+    g_rx_ce_imp.s_copyBB = @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:);
+    g_rx_ce_imp.s_copyBT = @selector(copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:);
+    g_rx_ce_imp.s_copyBTOpt = @selector(copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:);
+    g_rx_ce_imp.s_copyTB = @selector(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:);
+    g_rx_ce_imp.s_copyTBOpt = @selector(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:);
+    g_rx_ce_imp.s_copyTT = @selector(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:);
+    g_rx_ce_imp.s_fill = @selector(fillBuffer:range:value:);
+    #define RX_CIMP(f, sel) (g_rx_ce_imp.f = [c instancesRespondToSelector:g_rx_ce_imp.sel] ? (__typeof__(g_rx_ce_imp.f))class_getMethodImplementation(c, g_rx_ce_imp.sel) : NULL)
+    int ok = RX_CIMP(end, s_end) && RX_CIMP(barQ, s_barQ) && RX_CIMP(barA, s_barA) && RX_CIMP(barE, s_barE)
+        && RX_CIMP(tbl, s_tbl) && RX_CIMP(pso, s_pso) && RX_CIMP(disp, s_disp) && RX_CIMP(dispInd, s_dispInd)
+        && RX_CIMP(copyBB, s_copyBB) && RX_CIMP(copyBT, s_copyBT) && RX_CIMP(copyBTOpt, s_copyBTOpt)
+        && RX_CIMP(copyTB, s_copyTB) && RX_CIMP(copyTBOpt, s_copyTBOpt) && RX_CIMP(copyTT, s_copyTT)
+        && RX_CIMP(fill, s_fill);
+    #undef RX_CIMP
+    g_rx_ce_imp.ok = ok;
+}
+#define RX_RE_OK(e) (__builtin_expect((e) != nil && g_rx_re_imp.ok && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1))
+#define RX_CE_OK(e) (__builtin_expect((e) != nil && g_rx_ce_imp.ok && g_rx_is_compute && object_getClass(e) == g_rx_ce_imp.cls, 1))
 static struct {
     Class cls; int ok;
     SEL s_addr, s_tex, s_samp;
@@ -603,7 +698,7 @@ static void rec_exec(const rec_t *r) {
     const uint64_t *a = r->a; id e = g_rx_enc;
     int after = g_rx_after; if (r->op != RO_SIGNAL && r->op != RO_NOTE) g_rx_after = 0;
     switch (r->op) {
-    case RO_CB_NEW: g_rx_cb = [g_dev newCommandBuffer]; break;
+    case RO_CB_NEW: g_rx_cb = [g_dev newCommandBuffer]; g_rx_is_render = 0; g_rx_is_compute = 0; break;
     case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;
     case RO_CB_END: [(id<MTL4CommandBuffer>)g_rx_cb endCommandBuffer]; break;
     case RO_CB_BLOCK: rx_set(RX_CB_BLOCK); ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(g_rx_cb); rx_set(RX_BLOCK); break;
@@ -653,15 +748,30 @@ static void rec_exec(const rec_t *r) {
         rx_flush(); rx_set(RX_SIGNAL); [g_q4 signalEvent:rec_id(a[0]) value:a[1]]; rx_set(RX_BLOCK); break;
     case RO_FLUSH: rx_flush(); break;
     case RO_Q_BLOCK: rx_flush(); rx_set(RX_RESLOCK); rca_queue_guard(a[1]); rx_set(RX_Q_BLOCK); ((void (^)(void))rec_id(a[0]))(); rx_set(RX_BLOCK); break;   // rca_queue_guard: a sparse mapping update's heap in the set first, as before a queue commit
-    case RO_RE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])]; g_rx_is_render = g_rx_enc != nil; if (g_rx_enc) rx_re_imp_ensure(g_rx_enc); break;
-    case RO_CE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder]; g_rx_is_render = 0; break;
-    case RO_END: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.end(e, g_rx_re_imp.s_end); else [(id<MTL4CommandEncoder>)e endEncoding];
-        g_rx_enc = nil; g_rx_is_render = 0; g_rx_want_stamp = 0;
+    case RO_RE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])]; g_rx_is_render = g_rx_enc != nil; g_rx_is_compute = 0; if (g_rx_enc) rx_re_imp_ensure(g_rx_enc); break;
+    case RO_CE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder]; g_rx_is_render = 0; g_rx_is_compute = g_rx_enc != nil; if (g_rx_enc) rx_ce_imp_ensure(g_rx_enc); break;
+    case RO_END:
+        if (RX_RE_OK(e)) g_rx_re_imp.end(e, g_rx_re_imp.s_end);
+        else if (RX_CE_OK(e)) g_rx_ce_imp.end(e, g_rx_ce_imp.s_end);
+        else [(id<MTL4CommandEncoder>)e endEncoding];
+        g_rx_enc = nil; g_rx_is_render = 0; g_rx_is_compute = 0; g_rx_want_stamp = 0;
         if (g_rx_npend && (atomic_load(&g_rx_drain) || !rx_busy())) rx_flush();   // the GPU has run out of work (or the submit thread waits): the held ones go to it
         break;
-    case RO_BAR_QUEUE: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.barQ(e, g_rx_re_imp.s_barQ, a[0], a[1], a[2]); else [(id<MTL4CommandEncoder>)e barrierAfterQueueStages:a[0] beforeStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_BAR_AFTER_STAGES: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.barA(e, g_rx_re_imp.s_barA, a[0], a[1], a[2]); else [(id<MTL4CommandEncoder>)e barrierAfterStages:a[0] beforeQueueStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_BAR_ENCODER: [(id<MTL4CommandEncoder>)e barrierAfterEncoderStages:a[0] beforeEncoderStages:a[1] visibilityOptions:a[2]]; break;
+    case RO_BAR_QUEUE:
+        if (RX_RE_OK(e)) g_rx_re_imp.barQ(e, g_rx_re_imp.s_barQ, a[0], a[1], a[2]);
+        else if (RX_CE_OK(e)) g_rx_ce_imp.barQ(e, g_rx_ce_imp.s_barQ, a[0], a[1], a[2]);
+        else [(id<MTL4CommandEncoder>)e barrierAfterQueueStages:a[0] beforeStages:a[1] visibilityOptions:a[2]];
+        break;
+    case RO_BAR_AFTER_STAGES:
+        if (RX_RE_OK(e)) g_rx_re_imp.barA(e, g_rx_re_imp.s_barA, a[0], a[1], a[2]);
+        else if (RX_CE_OK(e)) g_rx_ce_imp.barA(e, g_rx_ce_imp.s_barA, a[0], a[1], a[2]);
+        else [(id<MTL4CommandEncoder>)e barrierAfterStages:a[0] beforeQueueStages:a[1] visibilityOptions:a[2]];
+        break;
+    case RO_BAR_ENCODER:
+        if (__builtin_expect(e != nil && !g_rx_is_compute && g_rx_re_imp.barE && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.barE(e, g_rx_re_imp.s_barE, a[0], a[1], a[2]);
+        else if (RX_CE_OK(e)) g_rx_ce_imp.barE(e, g_rx_ce_imp.s_barE, a[0], a[1], a[2]);
+        else [(id<MTL4CommandEncoder>)e barrierAfterEncoderStages:a[0] beforeEncoderStages:a[1] visibilityOptions:a[2]];
+        break;
     case RO_R_TABLE: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.tbl(e, g_rx_re_imp.s_tbl, rec_id(a[0]), a[1]); else [(id<MTL4RenderCommandEncoder>)e setArgumentTable:rec_id(a[0]) atStages:a[1]]; break;
     case RO_R_PSO: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.pso(e, g_rx_re_imp.s_pso, rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])]; break;
     case RO_R_DSS: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.dss(e, g_rx_re_imp.s_dss, rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
@@ -689,22 +799,37 @@ static void rec_exec(const rec_t *r) {
     case RO_R_STORE_C: [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:a[0] atIndex:a[1]]; break;
     case RO_R_STORE_D: [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:a[0]]; break;
     case RO_R_STORE_S: [(id<MTL4RenderCommandEncoder>)e setStencilStoreAction:a[0]]; break;
-    case RO_C_TABLE: [(id<MTL4ComputeCommandEncoder>)e setArgumentTable:rec_id(a[0])]; break;
-    case RO_C_PSO: [(id<MTL4ComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
-    case RO_C_DISPATCH: [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
-    case RO_C_DISPATCH_IND: [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; break;
-    case RO_C_COPY_BB: [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]]; break;
-    case RO_C_COPY_BT: [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
-                           toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12])]; break;
-    case RO_C_COPY_BT_OPT: [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
-                           toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12]) options:(MTLBlitOption)a[13]]; break;
-    case RO_C_COPY_TB: [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
-                           toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12]]; break;
-    case RO_C_COPY_TB_OPT: [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
-                           toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12] options:(MTLBlitOption)a[13]]; break;
-    case RO_C_COPY_TT: [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
-                           toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])]; break;
-    case RO_C_FILL: [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
+    case RO_C_TABLE: if (RX_CE_OK(e)) g_rx_ce_imp.tbl(e, g_rx_ce_imp.s_tbl, rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setArgumentTable:rec_id(a[0])]; break;
+    case RO_C_PSO: if (RX_CE_OK(e)) g_rx_ce_imp.pso(e, g_rx_ce_imp.s_pso, rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
+    case RO_C_DISPATCH: if (RX_CE_OK(e)) g_rx_ce_imp.disp(e, g_rx_ce_imp.s_disp, MTLSizeMake(a[0], a[1], a[2]), MTLSizeMake(a[3], a[4], a[5])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
+    case RO_C_DISPATCH_IND: if (RX_CE_OK(e)) g_rx_ce_imp.dispInd(e, g_rx_ce_imp.s_dispInd, a[0], MTLSizeMake(a[1], a[2], a[3])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; break;
+    case RO_C_COPY_BB: if (RX_CE_OK(e)) g_rx_ce_imp.copyBB(e, g_rx_ce_imp.s_copyBB, rec_id(a[0]), a[2], rec_id(a[1]), a[3], a[4]); else [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]]; break;
+    case RO_C_COPY_BT:
+        if (RX_CE_OK(e)) g_rx_ce_imp.copyBT(e, g_rx_ce_imp.s_copyBT, rec_id(a[0]), a[2], a[3], a[4], MTLSizeMake(a[5], a[6], a[7]), rec_id(a[1]), a[8], a[9], MTLOriginMake(a[10], a[11], a[12]));
+        else [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
+              toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12])];
+        break;
+    case RO_C_COPY_BT_OPT:
+        if (RX_CE_OK(e)) g_rx_ce_imp.copyBTOpt(e, g_rx_ce_imp.s_copyBTOpt, rec_id(a[0]), a[2], a[3], a[4], MTLSizeMake(a[5], a[6], a[7]), rec_id(a[1]), a[8], a[9], MTLOriginMake(a[10], a[11], a[12]), (MTLBlitOption)a[13]);
+        else [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
+              toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12]) options:(MTLBlitOption)a[13]];
+        break;
+    case RO_C_COPY_TB:
+        if (RX_CE_OK(e)) g_rx_ce_imp.copyTB(e, g_rx_ce_imp.s_copyTB, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], a[12]);
+        else [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+              toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12]];
+        break;
+    case RO_C_COPY_TB_OPT:
+        if (RX_CE_OK(e)) g_rx_ce_imp.copyTBOpt(e, g_rx_ce_imp.s_copyTBOpt, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], a[12], (MTLBlitOption)a[13]);
+        else [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+              toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12] options:(MTLBlitOption)a[13]];
+        break;
+    case RO_C_COPY_TT:
+        if (RX_CE_OK(e)) g_rx_ce_imp.copyTT(e, g_rx_ce_imp.s_copyTT, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], MTLOriginMake(a[12], a[13], a[14]));
+        else [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+              toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])];
+        break;
+    case RO_C_FILL: if (RX_CE_OK(e)) g_rx_ce_imp.fill(e, g_rx_ce_imp.s_fill, rec_id(a[0]), NSMakeRange(a[1], a[2]), (uint8_t)a[3]); else [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
     case RO_T_ADDR: { id t = rec_id(a[0]); if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[1], a[2]); else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]]; } break; }
     case RO_T_ADDR_BATCH: { id t = rec_id(a[0]); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
         if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t);
@@ -732,7 +857,7 @@ static void rec_exec(const rec_t *r) {
         break;
     case RO_NOTE: { _Atomic uint64_t *p = (_Atomic uint64_t *)(uintptr_t)a[0];
         if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = nil; g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = p; g_rx_after = 1; break; }   // noted once its command buffer is committed
-        rx_set(RX_NOTE); pthread_mutex_lock(&g_note_mu); if (a[1] > atomic_load(p)) atomic_store(p, a[1]); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); rx_set(RX_BLOCK); break; }
+        rec_note_publish(p, a[1]); break; }
     default: MDIE("deferred encoding: unknown record %u", r->op);
     }
     for (uint32_t i = 0; i < r->nobj; i++) if (a[i]) CFRelease((CFTypeRef)(uintptr_t)a[i]);
@@ -745,36 +870,56 @@ static void *rec_thread(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     nvn_frame_wg_join_worker("dm-encode");
     const int rt = nvn_replay_rt();
+    rec_blk *b = NULL;
     for (;;) {
-        rx_set(RX_IDLE);
-        pthread_mutex_lock(&g_rb_mu);
-        while (!g_rb_head) {
-            if (g_rx_npend) {   // held commits and nothing more to encode: 4-step geometric wait (25+75+150+250 = 500 us) while the GPU still has work, then they go
-                static const long hold_ns[4] = {25000, 75000, 150000, 250000};
-                for (int k = 0; k < 4 && !g_rb_head && !atomic_load(&g_rx_drain) && rx_busy(); k++) { struct timespec ts = {0, hold_ns[k]}; g_rb_sleeping = 1; pthread_cond_timedwait_relative_np(&g_rb_work, &g_rb_mu, &ts); g_rb_sleeping = 0; }
-                if (g_rb_head) break;
-                g_rb_busy = 1; pthread_mutex_unlock(&g_rb_mu);
-                rx_set(RX_BLOCK);
-                @autoreleasepool { rx_flush(); }
-                rx_set(RX_IDLE);
-                pthread_mutex_lock(&g_rb_mu); g_rb_busy = 0; if (!g_rb_head) pthread_cond_broadcast(&g_rb_idle);
-                continue;
+        if (!b) {
+            rx_set(RX_IDLE);
+            pthread_mutex_lock(&g_rb_mu);
+            int polled = 0;
+            while (!g_rb_head) {
+                if (g_rx_npend) {   // held commits and nothing more to encode: 4-step geometric wait (25+75+150+250 = 500 us) while the GPU still has work, then they go
+                    static const long hold_ns[4] = {25000, 75000, 150000, 250000};
+                    for (int k = 0; k < 4 && !g_rb_head && !atomic_load(&g_rx_drain) && rx_busy(); k++) { struct timespec ts = {0, hold_ns[k]}; g_rb_sleeping = 1; pthread_cond_timedwait_relative_np(&g_rb_work, &g_rb_mu, &ts); g_rb_sleeping = 0; }
+                    if (g_rb_head) break;
+                    g_rb_busy = 1; pthread_mutex_unlock(&g_rb_mu);
+                    rx_set(RX_BLOCK);
+                    @autoreleasepool { rx_flush(); }
+                    rx_set(RX_IDLE);
+                    pthread_mutex_lock(&g_rb_mu); g_rb_busy = 0;
+                    if (!g_rb_head && atomic_load_explicit(&g_rx_drain, memory_order_relaxed) > 0) pthread_cond_broadcast(&g_rb_idle);
+                    polled = 0;
+                    continue;
+                }
+                if (!polled && !atomic_load_explicit(&g_rx_drain, memory_order_relaxed)) {
+                    polled = 1;
+                    atomic_store_explicit(&g_rb_has_work, 0, memory_order_relaxed);
+                    pthread_mutex_unlock(&g_rb_mu);
+                    dm_spin_ne64(&g_rb_has_work, 0, REC_POLL_NS, REC_POLL);   // 2 us WFET burst poll before kernel sleep
+                    pthread_mutex_lock(&g_rb_mu);
+                    continue;
+                }
+                g_rb_sleeping = 1; pthread_cond_wait(&g_rb_work, &g_rb_mu); g_rb_sleeping = 0; atomic_fetch_add_explicit(&g_rb_wakes, 1, memory_order_relaxed);
             }
-            g_rb_sleeping = 1; pthread_cond_wait(&g_rb_work, &g_rb_mu); g_rb_sleeping = 0; atomic_fetch_add_explicit(&g_rb_wakes, 1, memory_order_relaxed);
+            b = g_rb_head; g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL; g_rb_busy = 1;
+            pthread_mutex_unlock(&g_rb_mu);
+            rx_set(RX_BLOCK);
         }
-        rec_blk *b = g_rb_head; g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL; g_rb_busy = 1;
-        pthread_mutex_unlock(&g_rb_mu);
-        rx_set(RX_BLOCK);
         @autoreleasepool {
             if (g_rx_npend && !rx_busy() && rx_cut_hold_flush()) rx_flush();   // a long pass's records: the held ones go once the GPU has run out, without waiting for the encoder's end (DM_NVN_CUT_HOLD)
             for (int i = 0; i < b->n; i++) rec_exec(&b->r[i]); }
-        pthread_mutex_lock(&g_rb_mu);
-        b->n = 0; b->next = g_rb_free; g_rb_free = b; g_rb_busy = 0;
-        if (!g_rb_head) pthread_cond_broadcast(&g_rb_idle);
-        pthread_mutex_unlock(&g_rb_mu);
         { uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
           if (rt && (!g_rec_rtw.started || f > g_rec_rtw.frame)) nvn_rtw_tick(&g_rec_rtw, f);
           dm_tcore_sample(DM_TCORE_ENCODE, f); }   // the threads line's core placement (at most once a frame)
+        pthread_mutex_lock(&g_rb_mu);
+        b->n = 0; b->next = g_rb_free; g_rb_free = b;
+        b = g_rb_head;
+        if (b) {
+            g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL;
+        } else {
+            g_rb_busy = 0;
+            if (atomic_load_explicit(&g_rx_drain, memory_order_relaxed) > 0) pthread_cond_broadcast(&g_rb_idle);
+        }
+        pthread_mutex_unlock(&g_rb_mu);
     }
     return NULL;
 }
@@ -784,6 +929,7 @@ static void rec_publish(void) {
     if (!g_rb_cur || !g_rb_cur->n) return;
     pthread_mutex_lock(&g_rb_mu);
     g_rb_cur->next = NULL; if (g_rb_tail) g_rb_tail->next = g_rb_cur; else g_rb_head = g_rb_cur; g_rb_tail = g_rb_cur; g_rb_cur = NULL;
+    atomic_store_explicit(&g_rb_has_work, 1, memory_order_release);
     if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);
     pthread_mutex_unlock(&g_rb_mu);
 }
@@ -794,11 +940,17 @@ static inline rec_t *rec_put(uint32_t op, uint32_t nobj) {
     return rec_put_slow(op, nobj);
 }
 static __attribute__((noinline)) rec_t *rec_put_slow(uint32_t op, uint32_t nobj) {
-    if (g_rb_cur && g_rb_cur->n >= rec_blk_n()) rec_publish();
-    if (!g_rb_cur) {
+    rec_blk *pub = (g_rb_cur && g_rb_cur->n >= rec_blk_n()) ? g_rb_cur : NULL;
+    if (pub || !g_rb_cur) {
+        (void)rec_blk_n();
         pthread_mutex_lock(&g_rb_mu);
         if (!g_rb_started) { pthread_t th; pr_rp_init(); pthread_attr_t at; if (!g_rx_ev) g_rx_ev = [g_dev newSharedEvent]; /* made before the thread: the replay reads it too (rec_gpu_busy) */ pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
             if (pthread_create(&th, &at, rec_thread, NULL)) MDIE("deferred encoding: cannot start the encode thread"); pthread_attr_destroy(&at); g_rb_started = 1; }
+        if (pub) {
+            pub->next = NULL; if (g_rb_tail) g_rb_tail->next = pub; else g_rb_head = pub; g_rb_tail = pub;
+            atomic_store_explicit(&g_rb_has_work, 1, memory_order_release);
+            if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);
+        }
         g_rb_cur = g_rb_free; if (g_rb_cur) g_rb_free = g_rb_cur->next;
         pthread_mutex_unlock(&g_rb_mu);
         if (!g_rb_cur) g_rb_cur = rec_blk_new();
@@ -814,7 +966,7 @@ static void rec_drain_at(const char *site) {
     rec_publish();
     uint64_t w0 = ws_t0(), b0 = 0; int blocked = 0; wait_mark m = {0, 1};
     pthread_mutex_lock(&g_rb_mu);
-    atomic_fetch_add(&g_rx_drain, 1); if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);   // held commits go now (DM_NVN_SUB_MERGE)
+    atomic_fetch_add(&g_rx_drain, 1); atomic_store_explicit(&g_rb_has_work, 1, memory_order_release); if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);   // held commits go now (DM_NVN_SUB_MERGE)
     while (g_rb_head || g_rb_busy || atomic_load(&g_rx_held)) {
         if (!blocked) { b0 = now_ns(); wn_in(WN_DRAIN, 0); wait_mark_set(&m); }   // the 10 s line, once; the wait is as long as before
         blocked = 1;
@@ -859,6 +1011,7 @@ static rec_t *rec_own_put(rec_blk *b, uint32_t op, uint32_t nobj) { if (b->n >= 
 static void rec_own_push(rec_blk *b) {
     pthread_mutex_lock(&g_rb_mu);
     b->next = NULL; if (g_rb_tail) g_rb_tail->next = b; else g_rb_head = b; g_rb_tail = b;
+    atomic_store_explicit(&g_rb_has_work, 1, memory_order_release);
     if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);
     pthread_mutex_unlock(&g_rb_mu);
 }

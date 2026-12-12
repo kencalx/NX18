@@ -60,6 +60,7 @@ static const hle_ent *hle_find(const char *name) {
 
 uint64_t resolve_import(module_t *m, const char *name) {
     const hle_ent *e = hle_find(name);
+    { static int hc_checked; if (!hc_checked) { hc_checked = 1; if (getenv("DM_HLECOUNT")) { extern _Atomic uint32_t dm_fast_svc_slow; atomic_fetch_or_explicit(&dm_fast_svc_slow, 1u << 16, memory_order_release); } } }
     if (e) {
         if (g_flag.imports) { Dl_info di; dladdr(e->fn, &di); LOG("import %s -> %s", name, di.dli_sname); }
         void *hlecount_wrap(const char *, const char *, void *); return (uint64_t)hlecount_wrap("HLE", name, e->fn);   // With DM_HLECOUNT it is a counting stub (including the libc passthrough table)
@@ -155,6 +156,21 @@ uint64_t dm_cntfrq_init_fast(void) {
     uint64_t f = cntfrq_value();
     atomic_store_explicit(&dm_cntfrq_cached, f, memory_order_release);
     return f;
+}
+
+// Global fast-gate leaf SVC slow-path gate (read by entry.S _dm_fast_gate):
+//   bits  0..15: registered parked-yield thread count (g_pk_reg + g_pk_bg_reg, hle_thread.c)
+//   bit  16:     DM_HLECOUNT enabled
+//   bit  17:     g_core_preempt != 0 (hle_thread.c)
+// Isolated on its own 128-byte aligned cache line (non-static for entry.S; keeps DM_LINE count unchanged).
+_Alignas(128) _Atomic uint32_t dm_fast_svc_slow;
+// Weak fallbacks for constant GetInfo (0x29) fast table (strong definitions live in hle_svc.c; keeps standalone entry.S+hle.c tests linking cleanly).
+__attribute__((weak)) _Alignas(64) uint64_t dm_fast_info_val[32];
+__attribute__((weak)) _Atomic uint32_t dm_fast_info_mask;
+_Static_assert(offsetof(struct dm_flags, thr) == 0 && offsetof(struct dm_flags, dbg) == 12,
+               "g_flag.thr / g_flag.dbg offsets must match entry.S _dm_fast_gate");
+__attribute__((constructor)) static void dm_fast_svc_init(void) {
+    if (getenv("DM_HLECOUNT")) atomic_fetch_or_explicit(&dm_fast_svc_slow, 1u << 16, memory_order_release);
 }
 
 // Direct static-packed gate dispatch called by entry.S _dm_gate_static: bypasses the 768 KB g_gate hash table lookup while preserving full 800 B context.

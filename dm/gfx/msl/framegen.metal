@@ -31,6 +31,7 @@ struct FgRsParams {
 struct FgMeParams {
   uint w0, h0, iw, ih, cw, ch, dox, doy, dep_w, dep_h, rev, has_prev_m2;
   uint ml_in_stride, ml_out_stride, w1, h1;
+  float pyr_u0, pyr_v0, pyr_du, pyr_dv, pyr_umin, pyr_vmin, pyr_umax, pyr_vmax;
 };
 
 struct FgMeStatMut {
@@ -376,7 +377,11 @@ kernel void fg_me_pyramid(
   threadgroup half tg_l1[8][8];
   uint gx = tg.x * 16u + tid.x;
   uint gy = tg.y * 16u + tid.y;
-  float2 uv = (float2(min(gx, p.w0 - 1u), min(gy, p.h0 - 1u)) + 0.5f) / float2(p.w0, p.h0);
+  float2 uv01 = (float2(min(gx, p.w0 - 1u), min(gy, p.h0 - 1u)) + 0.5f) / float2(p.w0, p.h0);
+  float2 uv = (p.pyr_du > 0.0f)
+      ? clamp(float2(p.pyr_u0, p.pyr_v0) + uv01 * float2(p.pyr_du, p.pyr_dv),
+              float2(p.pyr_umin, p.pyr_vmin), float2(p.pyr_umax, p.pyr_vmax))
+      : uv01;
   float3 rgb = col.sample(samp, uv, level(0)).rgb;
   half y = half(saturate(dot(rgb, float3(0.299f, 0.587f, 0.114f))));
   tg_l0[tid.y][tid.x] = y;
@@ -1486,22 +1491,8 @@ kernel void fg_mpp_flow_l1(
   threadgroup uint tg_dyn[8];
   threadgroup float tg_err[64];
 
-  // 1. Load clamped 16x16 cur_l1 neighborhood [tx0-4..tx0+11] x [ty0-4..ty0+11]
-  //    and preload c1.bias (16 halfs) + c2.bias/c3.{weight,bias} (67 halfs) into TG SRAM once per tile.
-  for (uint idx = li; idx < 256u; idx += 128u) {
-    uint ly = idx >> 4u;
-    uint lx = idx & 15u;
-    uint sx = uint(clamp(tx0 - 4 + int(lx), 0, iw1 - 1));
-    uint sy = uint(clamp(ty0 - 4 + int(ly), 0, ih1 - 1));
-    tg_luma[ly][lx] = cur_l1.read(uint2(sx, sy)).x;
-  }
-  if (li < 16u) tg_c1b[li] = w_buf[864u + li];
-  if (li < 67u) tg_head_w[li] = w_buf[3184u + li];
-  if (li < 8u) tg_dyn[li] = 0u;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // 1b. All-tile static-HUD early-out: check 8x8 tile cur_l1/prev_l1 delta and m1_in magnitude
-  //     before packing in_tg or running conv1/conv2.
+  // 1a. Pre-halo 8x8 interior check: load ONLY the 8x8 interior cur_l1/prev_l1/m1_in
+  //     (64 texels instead of 256 + 83 weights) and exit after 1 barrier on static tiles.
   uint p_id = li & 63u;
   uint tile_lx = p_id & 7u;
   uint tile_ly = p_id >> 3u;
@@ -1512,11 +1503,14 @@ kernel void fg_mpp_flow_l1(
   half2 bm_reg = half2(0.0h);
   half pl_reg = 0.0h;
   bool my_dyn = false;
-  if (li < 64u && tile_valid) {
-    half cl = tg_luma[tile_ly + 4u][tile_lx + 4u];
-    pl_reg = prev_l1.read(tile_gp).x;
-    bm_reg = m1_in.read(tile_gp).xy;
-    my_dyn = !(abs(cl - pl_reg) < 0.008h && length(float2(bm_reg)) < 0.15f);
+  if (li < 64u) {
+    half cl = cur_l1.read(tile_gp).x;
+    tg_luma[tile_ly + 4u][tile_lx + 4u] = cl;
+    if (tile_valid) {
+      pl_reg = prev_l1.read(tile_gp).x;
+      bm_reg = m1_in.read(tile_gp).xy;
+      my_dyn = !(abs(cl - pl_reg) < 0.008h && length(float2(bm_reg)) < 0.15f);
+    }
   }
   bool sg_dyn = simd_any(my_dyn);
   if (sl == 0u && si < 8u) tg_dyn[si] = sg_dyn ? 1u : 0u;
@@ -1529,6 +1523,31 @@ kernel void fg_mpp_flow_l1(
     }
     return;
   }
+
+  // 1b. Dynamic tile: load the remaining 192 outer halo pixels of tg_luma[16][16]
+  //     (top/bottom 4 rows on all 128 lanes; left/right 4 cols on lanes 0..63)
+  //     in parallel with c1.bias (16 halfs) + c2.bias/c3.{weight,bias} (67 halfs) on lanes 64..127.
+  {
+    uint ly0 = (li < 64u) ? (li >> 4u) : (8u + (li >> 4u));
+    uint lx0 = li & 15u;
+    uint sx0 = uint(clamp(tx0 - 4 + int(lx0), 0, iw1 - 1));
+    uint sy0 = uint(clamp(ty0 - 4 + int(ly0), 0, ih1 - 1));
+    tg_luma[ly0][lx0] = cur_l1.read(uint2(sx0, sy0)).x;
+  }
+  if (li < 64u) {
+    uint ly1 = 4u + (li >> 3u);
+    uint c3 = li & 7u;
+    uint lx1 = (c3 < 4u) ? c3 : (c3 + 8u);
+    uint sx1 = uint(clamp(tx0 - 4 + int(lx1), 0, iw1 - 1));
+    uint sy1 = uint(clamp(ty0 - 4 + int(ly1), 0, ih1 - 1));
+    tg_luma[ly1][lx1] = cur_l1.read(uint2(sx1, sy1)).x;
+  } else {
+    uint wi = li - 64u;
+    tg_head_w[wi] = w_buf[3184u + wi];
+    if (wi < 16u) tg_c1b[wi] = w_buf[864u + wi];
+    if (wi < 3u) tg_head_w[64u + wi] = w_buf[3184u + 64u + wi];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // 2. Pack exact 6-channel NHWC input [14x16x6] (valid cols 0..13 cover [tx0-3..tx0+10] x [ty0-3..ty0+10])
   //    with exact 0.0h zero-padding outside [0, w1) x [0, h1), cols 14..15, and guard row 14

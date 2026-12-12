@@ -71,7 +71,8 @@ typedef struct {
     int ro, immutable;               // immutable: game files, add-on content, system data (a read-only save that fell back from its transaction is not: it is scanned live)
     int aoc;                         // add-on content: Unmount releases the name (mount_aoc)
     int released;                    // an add-on content entry after its Unmount: kept for open handles and a later mount of its image, matched by no name (mnt_is)
-    _Atomic int fast_img;            // 1 once immutable non-AOC image mount fields (name, img, cvar_rel) are published for lock-free lookups
+    _Atomic int fast_img;            // 1 once immutable non-AOC image mount fields (name, img, img_gen, cvar_rel) are published for lock-free lookups
+    uint64_t img_gen;                // unique monotonic mount generation (prevents ABA in per-thread TLS path memo if an image is reused in tests)
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
     _Atomic int poison;              // failure state belongs to this backing, not to the process
     _Atomic uint64_t work_gen;       // bumped when a rollback swaps out the working tree: writable handles opened before it are refused (txn_write_enter)
@@ -88,7 +89,9 @@ static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
 static _Atomic uint8_t g_fmode[65536];      // fd → open mode (atomic: written in Open/CloseFile, read in GetFileOpenMode/commit_mount_locked)
 static _Atomic uint16_t g_ftxn[65536];       // fd → 1-based canonical transaction index, or 0
+static _Atomic int g_ftxn_hw = -1;           // highest fd ever assigned a non-zero g_ftxn token (-1 = none; bounds commit_mount_locked scan)
 static _Atomic uint64_t g_fgen[65536];       // fd → its transaction's work_gen when it was opened
+static _Atomic uint64_t g_img_gen_seq;       // monotonic generation counter assigned when publishing fast_img mounts
 static _Atomic int g_save_writes;           // number of writes on the save mount (shared by the injection point and the commit log)
 static pthread_once_t g_save_test_once = PTHREAD_ONCE_INIT;
 static int g_save_kill_n, g_save_fail_n, g_save_fail_e;
@@ -277,6 +280,44 @@ static int cvar_rel_conflicts(const char *cvar_rel, const char *norm_p) {
     size_t L = strlen(norm_p);
     return strncmp(cvar_rel, norm_p, L) == 0 && cvar_rel[L] == '/';
 }
+// Lock-free per-thread 16-entry direct-mapped path memo for immutable fast_img RomFS mounts (caches both hits and ENOENT/ENOTDIR misses for paths < 112 B).
+enum { IMG_MEMO_SLOTS = 16, IMG_MEMO_MAX = 112 };
+typedef struct {
+    const romfs_img *img;
+    uint64_t img_gen;
+    uint64_t hash;
+    int64_t k;
+    uint16_t len;
+    int16_t err;
+    char path[IMG_MEMO_MAX];
+} img_memo_ent_t;
+static __thread img_memo_ent_t t_img_memo[IMG_MEMO_SLOTS];
+static int64_t img_find_memo(const romfs_img *img, uint64_t img_gen, const char *rest) {
+    uint64_t h = 14695981039346656037ull;
+    size_t len = 0;
+    for (; rest[len]; len++) {
+        if (__builtin_expect(len >= IMG_MEMO_MAX, 0)) return img_find(img, rest);
+        h = (h ^ (uint8_t)rest[len]) * 1099511628211ull;
+    }
+    uint64_t mix = h ^ (h >> 33);
+    mix *= 0xff51afd7ed558ccdull;
+    unsigned slot = (unsigned)(((mix >> 32) ^ ((uint64_t)(uintptr_t)img >> 4)) & (IMG_MEMO_SLOTS - 1));
+    img_memo_ent_t *e = &t_img_memo[slot];
+    if (e->img == img && e->img_gen == img_gen && e->hash == h && e->len == (uint16_t)len &&
+        memcmp(e->path, rest, len) == 0) {
+        if (e->k < 0) errno = (int)e->err;
+        return e->k;
+    }
+    int64_t k = img_find(img, rest);
+    e->img = img;
+    e->img_gen = img_gen;
+    e->hash = h;
+    e->k = k;
+    e->len = (uint16_t)len;
+    e->err = k < 0 ? (int16_t)errno : 0;
+    memcpy(e->path, rest, len);
+    return k;
+}
 // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
 static int img_path(const char *p, int *mi, int64_t *k) {
     char fwd[1024]; if (!p || strlen(p) >= sizeof fwd) return 0;
@@ -294,7 +335,7 @@ static int img_path(const char *p, int *mi, int64_t *k) {
             if (!cvar_norm_rel(rest, canon, sizeof canon)) { *mi = i; *k = -1; return 1; }
             if (cvar_rel_conflicts(g_mnt[i].cvar_rel, canon)) break;   // fall through to PATH_LOCK() overlay handling
         }
-        *mi = i; *k = img_find(g_mnt[i].img, rest); return 1;
+        *mi = i; *k = img_find_memo(g_mnt[i].img, g_mnt[i].img_gen, rest); return 1;
     }
     PATH_LOCK();
     for (int i = 0; i < g_nmnt; i++) {
@@ -792,9 +833,11 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", 
                 const char *cf = DM_GAME_CVAR_FILE;
                 if (!g_mnt[i].overlay[0]) {
                     g_mnt[i].cvar_rel[0] = 0;
+                    g_mnt[i].img_gen = atomic_fetch_add_explicit(&g_img_gen_seq, 1, memory_order_relaxed) + 1;
                     atomic_store_explicit(&g_mnt[i].fast_img, 1, memory_order_release);
                 } else if (g_cvar_root[0] && !strcmp(g_mnt[i].overlay, g_cvar_root) &&
                            cf[0] && cvar_norm_rel(cf, g_mnt[i].cvar_rel, sizeof g_mnt[i].cvar_rel)) {
+                    g_mnt[i].img_gen = atomic_fetch_add_explicit(&g_img_gen_seq, 1, memory_order_relaxed) + 1;
                     atomic_store_explicit(&g_mnt[i].fast_img, 1, memory_order_release);
                 }
             }
@@ -886,6 +929,7 @@ HLE_FORCE("_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm", "fsp-srv; s
             if (g_mnt[i].img && !g_mnt[i].aoc && !g_mnt[i].released && !g_mnt[i].overlay[0] &&
                 !atomic_load_explicit(&g_mnt[i].fast_img, memory_order_relaxed)) {
                 g_mnt[i].cvar_rel[0] = 0;
+                g_mnt[i].img_gen = atomic_fetch_add_explicit(&g_img_gen_seq, 1, memory_order_relaxed) + 1;
                 atomic_store_explicit(&g_mnt[i].fast_img, 1, memory_order_release);
             }
             break;
@@ -1266,7 +1310,9 @@ static Result commit_mount_locked(int i, int *notify_error) {
     // not checked against the SDK); the host commits anyway. A refused commit below reclones the work directory, and a handle opened before it then points into the
     // discarded tree: what is written through it is lost at the next commit. Named so a game that does this shows itself before the host follows Horizon's rule (open)
     int nopen = 0, nwrite = 0; uint16_t token = (uint16_t)(txn + 1);
-    for (int k = 0; k < 65536; k++) if (atomic_load(&g_ftxn[k]) == token) { nopen++; nwrite += (atomic_load_explicit(&g_fmode[k], memory_order_relaxed) & (MODE_WRITE | MODE_APPEND)) != 0; }
+    int hw = atomic_load_explicit(&g_ftxn_hw, memory_order_acquire);
+    if (hw >= 65536) hw = 65535;
+    for (int k = 0; k <= hw; k++) if (atomic_load(&g_ftxn[k]) == token) { nopen++; nwrite += (atomic_load_explicit(&g_fmode[k], memory_order_relaxed) & (MODE_WRITE | MODE_APPEND)) != 0; }
     if (nwrite) { static int red; if (red++ < 8) LOG("[RED] save commit with %d file(s) open for writing in this transaction (%d open in all); Horizon refuses such a commit, the host goes on", nwrite, nopen); }
     if (perr) {                                                         // a write failed in this transaction: refuse the commit, discard the working directory
         char torn[512] = ""; size_t tl = 0; DIR *d0 = opendir(g_mnt[i].dir); struct dirent *e0;   // record files truncated to 0 bytes (the damage that would enter the save if committed as usual)
@@ -1432,7 +1478,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
       for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
           int txn = g_mnt[i].txn_root; token = (uint16_t)(txn + 1); gen = atomic_load(&g_mnt[txn].work_gen); break;
       }
-      atomic_store(&g_fgen[fd], gen); atomic_store(&g_ftxn[fd], token); }
+      atomic_store(&g_fgen[fd], gen); atomic_store(&g_ftxn[fd], token);
+      if (token) {
+          int hw = atomic_load_explicit(&g_ftxn_hw, memory_order_relaxed);
+          while (fd > hw && !atomic_compare_exchange_weak_explicit(&g_ftxn_hw, &hw, fd, memory_order_release, memory_order_relaxed)) {}
+      } }
     fslog_open((uint64_t)fd, path);
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;

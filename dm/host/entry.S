@@ -58,9 +58,9 @@ _dm_fast_gate_stubs:
     .set k, 0
     .rept 1024                // exact offset _dm_gate_stubs + 0x4000 (1024 × 16 B = 0x4000)
     mov x29, x30
-    adrp x30, _dm_gate_top@PAGE
-    ldr x30, [x30, #(8 * k)]
+    movz x17, #k
     b _dm_fast_gate
+    nop
     .set k, k + 1
     .endr
 
@@ -416,33 +416,279 @@ Lcntpct_slow:
     b Lcntpct_done
 
 // 2d) Fast-gate leaf dispatch (_dm_fast_gate_stubs[k] -> _dm_fast_gate) and static-packed full gate (_dm_gate_static).
-//     Entry: x29 = ret_addr, x30 = dm_gate_top[k], x16 = packed ((kind << 24) | (arg & 0xffffff)),
+//     Entry: x29 = ret_addr, x17 = gate slot k (0..1023), x16 = packed ((kind << 24) | (arg & 0xffffff)), x30 = scratch,
 //            [sp+0]=guest_x16, [sp+8]=guest_x17, [sp+16]=guest_x29, [sp+24]=guest_x30.
-//     Pure flag-preserving GPR assembly: checks inactive G_OBS (kind == 3, 1 <= id < 33, dm_obs_fn[id] == NULL)
-//     with zero stack switch, zero guest register spills, zero NZCV clobber, zero C call, and zero NEON touch.
-//     Any active G_OBS or non-leaf gate reloads x16 from the private gate stack and tail-jumps to _dm_gate_static.
+//     Pure flag-preserving GPR assembly (ZERO NEON q0..q31, ZERO fpcr/fpsr, ZERO NZCV clobber, ZERO writes below guest sp):
+//       - kind == 3 (G_OBS): inactive OBS no-op leaf when dm_obs_fn[id] == NULL (zero stack writes).
+//       - kind == 0 (G_SVC): non-blocking leaf SVCs 0x10 (GetCurrentProcessorNumber), 0x25 (GetThreadId),
+//         0x0C (GetThreadPriority), 0x27 (OutputDebugString), 0x29 (static GetInfo), 0x1E (GetSystemTick).
+//     Any active G_OBS, slow flag, dynamic GetInfo, non-self handle, or non-leaf gate loads dm_gate_top[k] into x30 and tail-jumps to _dm_gate_static.
     .globl _dm_fast_gate
     .p2align 2
 _dm_fast_gate:
-    str x16, [x30, #-8]
-    lsr x17, x16, #24
-    eor x17, x17, #3
-    cbnz x17, Lfast_gate_slow
-    and x17, x16, #0xff
-    cbz x17, Lfast_gate_slow
-    lsr x16, x17, #5
-    cbz x16, Lfast_gate_obs_lookup
-    eor x16, x17, #32
-    cbnz x16, Lfast_gate_slow
-Lfast_gate_obs_lookup:
-    adrp x16, _dm_obs_fn@PAGE
-    add x16, x16, _dm_obs_fn@PAGEOFF
-    ldr x17, [x16, x17, lsl #3]
-    cbnz x17, Lfast_gate_slow
+    lsr x30, x16, #24
+    cbz x30, Lfast_gate_svc
+    eor x30, x30, #3
+    cbnz x30, Lfast_gate_slow
+    // kind == 3 (G_OBS): inactive OBS no-op leaf when 1 <= id <= 32 and dm_obs_fn[id] == NULL
+    and x30, x16, #0xffffff
+    cbz x30, Lfast_gate_slow
+    sub x30, x30, #1
+    lsr x30, x30, #5
+    cbnz x30, Lfast_gate_slow
+    and x16, x16, #0x3f
+    adrp x30, _dm_obs_fn@PAGE
+    add x30, x30, _dm_obs_fn@PAGEOFF
+    ldr x30, [x30, x16, lsl #3]
+    cbnz x30, Lfast_gate_obs_slow
     mov x30, x29
     ret
+Lfast_gate_obs_slow:
+    orr x16, x16, #0x03000000
+    b Lfast_gate_slow
+
+Lfast_gate_svc:
+    // Global slow path check (DM_HLECOUNT | g_core_preempt | g_pk_reg + g_pk_bg_reg > 0)
+    adrp x30, _dm_fast_svc_slow@PAGE
+    add x30, x30, _dm_fast_svc_slow@PAGEOFF
+    ldar w30, [x30]
+    cbnz w30, Lfast_gate_slow
+    // DM_THR trace logging check (g_flag.thr at offset +0)
+    adrp x30, _g_flag@PAGE
+    add x30, x30, _g_flag@PAGEOFF
+    ldr w30, [x30]
+    cbnz w30, Lfast_gate_slow
+    // Per-slot dm_fast_thr_t *tf (NULL in standalone tests without hle_thread.c)
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x30, [x30, x17, lsl #3]
+    cbz x30, Lfast_gate_slow
+    // Per-thread slow bitmask (pause_req | qos_pending | yield_pending | br_n) at tf+48
+    add x30, x30, #48
+    ldar w30, [x30]
+    cbnz w30, Lfast_gate_slow
+    // Dispatch w16 = svc_num (kind == 0) without touching NZCV
+    sub w30, w16, #0x10
+    cbz w30, Lfast_svc_10
+    sub w30, w16, #0x25
+    cbz w30, Lfast_svc_25
+    sub w30, w16, #0x29
+    cbz w30, Lfast_svc_29
+    sub w30, w16, #0x27
+    cbz w30, Lfast_svc_27
+    sub w30, w16, #0x0c
+    cbz w30, Lfast_svc_0c
+    sub w30, w16, #0x1e
+    cbz w30, Lfast_svc_1e
+    b Lfast_gate_slow
+
+Lfast_svc_10:
+    // SVC 0x10: GetCurrentProcessorNumber() -> w0 = tf->fast_core (zero-extended into x0)
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x17, [x30, x17, lsl #3]
+    ldr w0, [x17, #40]
+    b Lfast_svc_ret
+
+Lfast_svc_25:
+    // SVC 0x25: GetThreadId(out*, w1 handle) -> x0 = 0, x1 = tf->id (self handle or H_CUR_THREAD)
+    mov w30, #0xffff8000
+    eor w30, w1, w30
+    cbz w30, Lfast_svc_25_ok
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x30, [x30, x17, lsl #3]
+    ldr w30, [x30, #32]
+    eor w30, w1, w30
+    cbnz w30, Lfast_gate_slow
+Lfast_svc_25_ok:
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x17, [x30, x17, lsl #3]
+    ldr x1, [x17, #16]
+    mov x0, #0
+    b Lfast_svc_ret
+
+Lfast_svc_0c:
+    // SVC 0x0C: GetThreadPriority(out*, w1 handle) -> x0 = 0, x1 = (int64_t)(int32_t)tf->prio
+    mov w30, #0xffff8000
+    eor w30, w1, w30
+    cbz w30, Lfast_svc_0c_ok
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x30, [x30, x17, lsl #3]
+    ldr w30, [x30, #32]
+    eor w30, w1, w30
+    cbnz w30, Lfast_gate_slow
+Lfast_svc_0c_ok:
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x17, [x30, x17, lsl #3]
+    ldrsw x1, [x17, #36]
+    mov x0, #0
+    b Lfast_svc_ret
+
+Lfast_svc_27:
+    // SVC 0x27: OutputDebugString(x0 str, x1 len) -> x0 = 0 when g_flag.dbg == 0
+    adrp x30, _g_flag@PAGE
+    add x30, x30, _g_flag@PAGEOFF
+    ldr w30, [x30, #12]
+    cbnz w30, Lfast_gate_slow
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x17, [x30, x17, lsl #3]
+    mov x0, #0
+    b Lfast_svc_ret
+
+Lfast_svc_29:
+    // SVC 0x29: GetInfo(out*, w1 id, handle, subid) -> x0 = 0, x1 = dm_fast_info_val[w1] for immutable id < 32
+    lsr w30, w1, #5
+    cbnz w30, Lfast_gate_slow
+    adrp x30, _dm_fast_info_mask@PAGE
+    add x30, x30, _dm_fast_info_mask@PAGEOFF
+    ldar w30, [x30]
+    lsr w30, w30, w1
+    tbz w30, #0, Lfast_gate_slow
+    adrp x30, _dm_fast_info_val@PAGE
+    add x30, x30, _dm_fast_info_val@PAGEOFF
+    and x16, x1, #31
+    ldr x1, [x30, x16, lsl #3]
+    mov x0, #0
+    mov w16, #0x29
+    adrp x30, _dm_gate_fast_thr@PAGE
+    add x30, x30, _dm_gate_fast_thr@PAGEOFF
+    ldr x17, [x30, x17, lsl #3]
+    b Lfast_svc_ret
+
+Lfast_svc_ret:
+    // Shared flag-preserving epilogue: x17 = tf, w16 = svc_num, x29 = ret_addr (guest regs[30])
+    str w16, [x17, #44]                 // tf->last_svc = svc_num
+    str x29, [x17, #24]                 // tf->last_lr = ret_addr
+    ldr x30, [x17, #0]                  // tf->nsvc_any++
+    add x30, x30, #1
+    str x30, [x17, #0]
+    ldr x30, [x17, #8]                  // tf->nsvc++
+    add x30, x30, #1
+    str x30, [x17, #8]
+    mov x30, x29
+    ret
+
+Lfast_svc_1e:
+    // SVC 0x1E: GetSystemTick() -> x0 = 0, x1 = guest_ticks(), dm_clock_reads++ (zero NEON, private gate stack)
+    adrp x30, _dm_clock_fast@PAGE
+    add x30, x30, _dm_clock_fast@PAGEOFF
+    add x30, x30, #32
+    ldar w30, [x30]                     // dm_clock_fast.slow_flag
+    cbnz w30, Lfast_gate_slow
+    adrp x30, _dm_gate_clk_ptr@PAGE
+    add x30, x30, _dm_gate_clk_ptr@PAGEOFF
+    ldr x30, [x30, x17, lsl #3]         // clk_ptr (&dm_clock_reads)
+    cbz x30, Lfast_gate_slow
+    adrp x16, _dm_gate_top@PAGE
+    add x16, x16, _dm_gate_top@PAGEOFF
+    ldr x16, [x16, x17, lsl #3]         // dm_gate_top[k]
+    sub x16, x16, #192
+    stp x0, x1, [x16, #0]
+    stp x2, x3, [x16, #16]
+    stp x4, x5, [x16, #32]
+    stp x6, x7, [x16, #48]
+    stp x8, x9, [x16, #64]
+    stp x10, x11, [x16, #80]
+    stp x12, x13, [x16, #96]
+    stp x14, x15, [x16, #112]
+    stp x29, x17, [x16, #128]           // [sp+128]=ret_addr, [sp+136]=slot k
+    mrs x0, nzcv
+    mov x1, sp
+    stp x0, x1, [x16, #144]             // [sp+144]=nzcv, [sp+152]=guest_sp
+    adrp x2, _dm_clock_fast@PAGE
+    add x2, x2, _dm_clock_fast@PAGEOFF
+    stp x2, x30, [x16, #160]            // [sp+160]=&dm_clock_fast, [sp+168]=clk_ptr
+    adrp x3, _dm_gate_fast_thr@PAGE
+    add x3, x3, _dm_gate_fast_thr@PAGEOFF
+    ldr x3, [x3, x17, lsl #3]
+    str x3, [x16, #176]                 // [sp+176]=tf
+    add x2, x16, #192
+    cmp x1, x2
+    b.hs 1f
+    sub x2, x2, #0x100000
+    cmp x1, x2
+    b.lo 1f
+    mov sp, x16
+    mov x0, x1
+    bl _dm_gate_nested
+1:  mov sp, x16
+    ldr x29, [x1, #16]
+    bl _mach_absolute_time
+    ldp x2, x3, [sp, #160]              // x2=&dm_clock_fast, x3=clk_ptr
+    ldp x4, x5, [x2, #0]                // tbc_hi, tbc_lo
+    ldp x6, x7, [x2, #16]               // tbc_lim, lag
+    ldr w8, [x2, #36]                   // is_ounce
+    cmp x0, x6
+    b.hi Lfast_svc_1e_slow_restore
+    mul x9, x0, x4
+    umulh x10, x0, x5
+    add x0, x9, x10
+    sub x0, x0, x7                      // guest_ns = host_ns - lag
+    cbnz w8, Lfast_svc_1e_ounce
+    add x0, x0, x0, lsl #1              // guest_ns * 3
+    lsl x0, x0, #2                      // guest_ns * 12 (mod 2^64, bit-identical to C)
+    movz x1, #0x594b
+    movk x1, #0x3886, lsl #16
+    movk x1, #0xc5d6, lsl #32
+    movk x1, #0x346d, lsl #48
+    umulh x1, x0, x1
+    lsr x1, x1, #7                      // exact floor((guest_ns * 12) / 625)
+    b Lfast_svc_1e_done
+Lfast_svc_1e_ounce:
+    lsr x1, x0, #5
+Lfast_svc_1e_done:
+    ldr x4, [x3]
+    add x4, x4, #1
+    str x4, [x3]
+    ldr x17, [sp, #176]                 // tf
+    ldr x29, [sp, #128]                 // ret_addr
+    mov w16, #0x1e
+    str w16, [x17, #44]                 // tf->last_svc = 0x1E
+    str x29, [x17, #24]                 // tf->last_lr = ret_addr
+    ldr x4, [x17, #0]
+    add x4, x4, #1
+    str x4, [x17, #0]                   // tf->nsvc_any++
+    ldr x4, [x17, #8]
+    add x4, x4, #1
+    str x4, [x17, #8]                   // tf->nsvc++
+    ldr x4, [sp, #144]
+    msr nzcv, x4
+    mov x0, #0
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    mov x30, x29
+    ldr x17, [sp, #152]
+    mov sp, x17
+    ret
+Lfast_svc_1e_slow_restore:
+    ldr x4, [sp, #144]
+    msr nzcv, x4
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x29, x17, [sp, #128]            // restore ret_addr + slot k
+    mov x16, #0x1e                      // restore packed(0, 0x1e)
+    ldr x30, [sp, #152]
+    mov sp, x30
 Lfast_gate_slow:
-    ldr x16, [x30, #-8]
+    adrp x30, _dm_gate_top@PAGE
+    add x30, x30, _dm_gate_top@PAGEOFF
+    ldr x30, [x30, x17, lsl #3]
     b _dm_gate_static
 
     .globl _dm_gate_static

@@ -1550,8 +1550,8 @@ int main(void) { @autoreleasepool {
         enqueue_frame(&win_lin, px, py, 0, partial_crop);
         (void)step_tick_hz(120.0); (void)step_tick_hz(120.0); settle();
     }
-    CHECK(g_fg_in != nil && g_fg_win != nil && !gpu_gone(),
-          "Test (f4): partial crop (partial == 1) works cleanly with active-tile render cut-guard");
+    CHECK(g_fg_in != nil && g_fg_win == nil && !gpu_gone(),
+          "Test (f4): partial crop (partial == 1) works cleanly with active-tile render cut-guard and zero g_fg_win");
 
     // Clean fg_trim(3) teardown releases all W42-1 resources
     settle();

@@ -1411,7 +1411,7 @@ int main(void) { @autoreleasepool {
           runs1 == runs0 && runs2 == runs0 + 1 && m2_after_g1 == 1 && g_pq_inflight == 0 && !gpu_gone(),
           "Test 4a: FG_NO_HISTORY pre-warms fg_me_pyramid into slot 0 so G(1) runs host ME immediately (g_fg_me_runs +1)");
 
-    // Case 4b: Post-cut + partial-crop FG_NO_HISTORY pre-warm -> verify partial copy + pyramid pre-warm + G(1) host ME + fg_trim(3)
+    // Case 4b: Post-cut + partial-crop FG_NO_HISTORY pre-warm -> verify zero-g_fg_in sub-crop pyramid pre-warm + G(1) host ME + fg_trim(3)
     int partial_crop[4] = {16, 12, OW - 32, OH - 24};
     // Warm interpolator for partial crop size
     for (int k = 0; k < 2; k++) {
@@ -1428,17 +1428,18 @@ int main(void) { @autoreleasepool {
     px += 14.0f; py += 6.0f;
     enqueue_frame(px, py, partial_crop);
     (void)step_tick_hz(120.0); (void)step_tick_hz(120.0); settle();
-    int ppw_ok = (g_fg_gate.why[FG_NO_HISTORY] == nh2 + 1 && g_fg_me_prev_valid == 1 && g_fg_me_prev_slot == 0 && g_fg_me_prewarmed == 1 && g_fg_in != nil);
+    int ppw_ok = (g_fg_gate.why[FG_NO_HISTORY] == nh2 + 1 && g_fg_me_prev_valid == 1 && g_fg_me_prev_slot == 0 && g_fg_me_prewarmed == 1 && g_fg_in == nil);
     px += 14.0f; py += 6.0f;
     enqueue_frame(px, py, partial_crop);
     (void)step_tick_hz(120.0); (void)step_tick_hz(120.0); settle();
     uint64_t runs_p1 = atomic_load(&g_fg_me_runs);
+    int g1_in_ok = (g_fg_in != nil);
     fg_trim(3, g_fence);
     int trim_ok = (g_fg_me_prewarmed == 0 && g_fg_me_prev_valid == 0 && g_fg_in == nil && g_pq_inflight == 0 && !gpu_gone());
-    printf("Test (4b) post-cut partial-crop pre-warm: ppw_ok=%d runs=%llu->%llu trim_ok=%d\n",
-           ppw_ok, (unsigned long long)runs_p0, (unsigned long long)runs_p1, trim_ok);
-    CHECK(ppw_ok && runs_p1 == runs_p0 + 1 && trim_ok,
-          "Test 4b: post-cut partial-crop pre-warm populates g_fg_in + slot 0 so G(1) runs host ME and fg_trim(3) cleans up");
+    printf("Test (4b) post-cut partial-crop pre-warm: ppw_ok=%d g1_in_ok=%d runs=%llu->%llu trim_ok=%d\n",
+           ppw_ok, g1_in_ok, (unsigned long long)runs_p0, (unsigned long long)runs_p1, trim_ok);
+    CHECK(ppw_ok && g1_in_ok && runs_p1 == runs_p0 + 1 && trim_ok,
+          "Test 4b: post-cut partial-crop pre-warm populates slot 0 with zero g_fg_in so G(1) runs host ME and fg_trim(3) cleans up");
 
     // Test 5: M4 Max 1080p GPU microbenchmarks (32-iter median before vs after)
     if (pso_solve_ref && pso_mpp_ref && pso_up_ref && at) {

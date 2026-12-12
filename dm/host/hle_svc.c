@@ -21,6 +21,9 @@
 #if TARGET_OS_IPHONE
 #include <os/proc.h>   // os_proc_available_memory
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #ifndef DM_GAME_APP_CORES
 #define DM_GAME_APP_CORES 0   // the profile's app_cores (game.py), 0 = by the SDK; fixtures with their own profile header lack it
 #endif
@@ -143,9 +146,41 @@ static void guest_file_punch(uintptr_t lo, uintptr_t hi) {
 // mincore costs about 20 ms a gigabyte of address space on an M4 Mac, touched or not (259 ms for 12.5 GB), so only what the game has opened is asked: the heap up to g_heap_seen,
 // the stack up to g_stack_hw and the alias region up to g_alias_hw, skipping 64 MiB slices in g_as_slices that were never mapped writable (never relying on st_blocks == 0, which on
 // APFS is still 0 for dirty MAP_SHARED pages before writeback); the rest of vec reads 0. vec: one byte per host page of the block. -1 when mincore fails
-static double guest_file_dirty(char *vec, size_t pg) {
+// Count pages with MINCORE_MODIFIED set using 4-way unrolled ARM64 NEON (64 bytes/iter) with scalar tail.
+static size_t count_mincore_modified(const char *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t total = 0, i = 0;
+#if defined(__aarch64__)
+    const uint8x16_t mask_v = vdupq_n_u8((uint8_t)MINCORE_MODIFIED);
+    const uint8x16_t zero_v = vdupq_n_u8(0);
+    while (i + 64 <= n) {
+        uint8x16_t acc0 = zero_v, acc1 = zero_v, acc2 = zero_v, acc3 = zero_v;
+        size_t iters = (n - i) >> 6;
+        if (iters > 255) iters = 255;
+        for (size_t k = 0; k < iters; k++, i += 64) {
+            uint8x16_t v0 = vld1q_u8(p + i);
+            uint8x16_t v1 = vld1q_u8(p + i + 16);
+            uint8x16_t v2 = vld1q_u8(p + i + 32);
+            uint8x16_t v3 = vld1q_u8(p + i + 48);
+            acc0 = vsubq_u8(acc0, vcgtq_u8(vandq_u8(v0, mask_v), zero_v));
+            acc1 = vsubq_u8(acc1, vcgtq_u8(vandq_u8(v1, mask_v), zero_v));
+            acc2 = vsubq_u8(acc2, vcgtq_u8(vandq_u8(v2, mask_v), zero_v));
+            acc3 = vsubq_u8(acc3, vcgtq_u8(vandq_u8(v3, mask_v), zero_v));
+        }
+        uint16x8_t s01 = vaddq_u16(vpaddlq_u8(acc0), vpaddlq_u8(acc1));
+        uint16x8_t s23 = vaddq_u16(vpaddlq_u8(acc2), vpaddlq_u8(acc3));
+        total += (size_t)vaddlvq_u16(vaddq_u16(s01, s23));
+    }
+#endif
+    for (; i < n; i++) total += (p[i] & MINCORE_MODIFIED) != 0;
+    return total;
+}
+
+static double guest_file_dirty(char *vec, size_t pg, int want_vec) {
     size_t all = 0;
-    if (g_gf_n && vec) {
+    char svec[4096];
+    int fill_vec = want_vec && vec != NULL;
+    if (g_gf_n && (!want_vec || vec)) {
         size_t np = g_reserve / pg;
         size_t heap_seen = atomic_load_explicit(&g_heap_seen, memory_order_acquire);
         size_t stack_hw = (size_t)atomic_load_explicit(&g_stack_hw, memory_order_acquire);
@@ -154,15 +189,23 @@ static double guest_file_dirty(char *vec, size_t pg) {
         if (stack_hw > g_stack_cap) stack_hw = g_stack_cap;
         if (alias_hw > g_alias_cap) alias_hw = g_alias_cap;
         struct { uint8_t *a; size_t n; } r[3] = {{g_heap, heap_seen}, {g_stack, stack_hw}, {g_alias, alias_hw}};
-        memset(vec, 0, np);
+        if (fill_vec) memset(vec, 0, np);
         size_t spg = (size_t)(GF_SLICE_BYTES / pg);
+        size_t chunk_pg = spg ? spg : sizeof svec;
+        if (chunk_pg > sizeof svec) chunk_pg = sizeof svec;
         for (int i = 0; i < 3; i++) {
             size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg;
             if (hi > np) hi = np;
             if (hi <= lo) continue;
             if (!g_as_slices || !spg) {
-                if (mincore(g_as + lo * pg, (hi - lo) * pg, vec + lo)) return -1;
-                for (size_t p = lo; p < hi; p++) all += (vec[p] & MINCORE_MODIFIED) != 0;
+                for (size_t pos = lo; pos < hi; ) {
+                    size_t step = hi - pos;
+                    if (step > chunk_pg) step = chunk_pg;
+                    char *dst = fill_vec ? vec + pos : svec;
+                    if (mincore(g_as + pos * pg, step * pg, dst)) return -1;
+                    all += count_mincore_modified(dst, step);
+                    pos += step;
+                }
                 continue;
             }
             size_t s = (lo * pg) >> GF_SLICE_SHIFT;
@@ -180,9 +223,13 @@ static double guest_file_dirty(char *vec, size_t pg) {
                 size_t run_lo = s0 * spg, run_hi = s * spg;
                 if (run_lo < lo) run_lo = lo;
                 if (run_hi > hi) run_hi = hi;
-                if (run_hi > run_lo) {
-                    if (mincore(g_as + run_lo * pg, (run_hi - run_lo) * pg, vec + run_lo)) return -1;
-                    for (size_t p = run_lo; p < run_hi; p++) all += (vec[p] & MINCORE_MODIFIED) != 0;
+                for (size_t pos = run_lo; pos < run_hi; ) {
+                    size_t step = run_hi - pos;
+                    if (step > chunk_pg) step = chunk_pg;
+                    char *dst = fill_vec ? vec + pos : svec;
+                    if (mincore(g_as + pos * pg, step * pg, dst)) return -1;
+                    all += count_mincore_modified(dst, step);
+                    pos += step;
                 }
             }
         }
@@ -195,7 +242,7 @@ static double guest_file_dirty(char *vec, size_t pg) {
             size_t pages = (g_gf_bss[b].size - off) / pg;
             if (pages > sizeof bvec) pages = sizeof bvec;
             if (mincore(g_gf_bss[b].base + off, pages * pg, bvec)) { pthread_mutex_unlock(&g_gf_bss_mu); return -1; }
-            for (size_t i = 0; i < pages; i++) all += (bvec[i] & MINCORE_MODIFIED) != 0;
+            all += count_mincore_modified(bvec, pages);
             off += pages * pg;
         }
     }
@@ -281,8 +328,9 @@ static unsigned guest_file_count_every(double avail, double reserve, uint64_t mi
 }
 __attribute__((weak)) void mtl_unwire_report(void) {}   // nvn_mtl.m's takes its place; this one for builds without the graphics layer (the host tests)
 static void *guest_file_thread(void *arg) {
-    (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = g_gf_n ? malloc(g_reserve / pg + 1) : NULL;
+    (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize();
     const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
+    char *vec = (g_gf_n && scan) ? malloc(g_reserve / pg + 1) : NULL;
     double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0, count_at = 0, every = GF_COUNT_NEAR, counts = 0;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
@@ -302,8 +350,9 @@ static void *guest_file_thread(void *arg) {
         // From the first second; then every `every` seconds, at once when the disk comes near the minimum (a burst of new dirty pages between two counts is what the margin's other
         // half is for), and before each DM_GUEST_FILE_SCAN scan, which reads the pages this count marks
         if (!count_at || sec - count_at >= every || every < was || (scan && sec % 30 == 0)) {
+            int want_vec = scan && sec % 30 == 0;
             clock_gettime(CLOCK_MONOTONIC, &t0);
-            dirty = (!g_gf_n || vec) ? guest_file_dirty(vec, pg) : -1; count_at = sec; counts++;
+            dirty = (!want_vec || !g_gf_n || vec) ? guest_file_dirty(vec, pg, want_vec) : -1; count_at = sec; counts++;
             clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         }
         double need = dirty > 0 ? dirty : 0, held = 0, room = avail - need;
@@ -319,7 +368,7 @@ static void *guest_file_thread(void *arg) {
         }
         if (sec % 10) continue;
         if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-        if (scan && dirty >= 0 && sec % 30 == 0) guest_file_scan(vec, pg);
+        if (scan && dirty >= 0 && sec % 30 == 0 && vec) guest_file_scan(vec, pg);
         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
         pthread_mutex_lock(&g_gf_bss_mu);
         int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
@@ -572,6 +621,9 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
     return mmap(NULL, stack_offset + base_stack + base_alias, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
 }
 
+static void fast_info_populate(void);
+__attribute__((weak)) void dm_clock_fast_refresh(void) {}
+
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
@@ -601,6 +653,8 @@ static void mem_init_once(void) {
     if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
     g_as_nslices = (size_t)((g_reserve + GF_SLICE_BYTES - 1u) >> GF_SLICE_SHIFT);
     if (!(g_as_slices = calloc((g_as_nslices + 63u) / 64u + 1u, sizeof *g_as_slices))) die("AS slice bitmap calloc");
+    fast_info_populate();
+    dm_clock_fast_refresh();
     atomic_store_explicit(&g_mem_ready, 1, memory_order_release);
     if (dm_guest_file_active()) {
         pthread_t th; int rc = pthread_create(&th, NULL, guest_file_thread, NULL);
@@ -654,6 +708,53 @@ enum { I_CoreMask=0, I_PriorityMask=1, I_AliasAddr=2, I_AliasSize=3, I_HeapAddr=
        I_ThreadTickCount=25, I_IsSvcPermitted=26, I_IoRegionHint=27, I_AliasExtraSize=28,
        I_RemoteAddr=29, I_RemoteSize=30, I_RemoteUsage0=31, I_RemoteUsage1=32, I_PageSize=33, I_TransferMemoryHint=34,
        I_AddressSpaceSize=36, I_ShadowStackAddr=37, I_ShadowStackSize=38, I_ThreadTickCountDeprecated=0xf0000002u };
+
+// Constant GetInfo (0x29) fast table read by entry.S _dm_fast_gate for immutable id < 32.
+// Populated once at the end of mem_init_once() before publishing dm_fast_info_mask with release semantics.
+_Alignas(64) uint64_t dm_fast_info_val[32];
+_Atomic uint32_t dm_fast_info_mask;
+static _Alignas(0x1000) uint8_t g_user_exc_ctx[0x1000];
+static uint64_t svc_program_id(void) {
+    static _Atomic uint64_t pid;
+    uint64_t v = atomic_load_explicit(&pid, memory_order_relaxed);
+    if (!v) {
+        const char *e = getenv("DM_PROGRAM_ID");
+        v = e ? strtoull(e, NULL, 16) : DM_GAME_PROGRAM_ID;
+        atomic_store_explicit(&pid, v, memory_order_relaxed);
+    }
+    return v;
+}
+static void fast_info_populate(void) {
+    uint32_t m = 0;
+    #define FI_SET(id, val) do { dm_fast_info_val[(id)] = (uint64_t)(val); m |= 1u << (id); } while (0)
+    FI_SET(I_CoreMask, DM_GAME_APP_CORES > 0 && DM_GAME_APP_CORES <= 6 ? (1ull << DM_GAME_APP_CORES) - 1 : dm_sdk_ounce() ? 0x3f : 0x7);
+    FI_SET(I_PriorityMask, 0);
+    FI_SET(I_AliasAddr, (uintptr_t)g_alias);
+    FI_SET(I_AliasSize, g_alias_cap);
+    FI_SET(I_HeapAddr, (uintptr_t)g_heap);
+    FI_SET(I_HeapSize, g_heap_cap);
+    FI_SET(I_TotalMem, APP_POOL);
+    FI_SET(I_DebuggerAttached, 0);
+    FI_SET(I_AslrAddr, (uintptr_t)g_as);
+    FI_SET(I_AslrSize, g_reserve);
+    FI_SET(I_StackAddr, (uintptr_t)g_stack);
+    FI_SET(I_StackSize, g_stack_cap);
+    FI_SET(I_SysResTotal, DM_GAME_SYS_RESOURCE);
+    FI_SET(I_SysResUsed, DM_GAME_SYS_RESOURCE ? 0x400000 : 0);
+    FI_SET(I_ProgramId, svc_program_id());
+    FI_SET(I_UserExcAddr, (uintptr_t)g_user_exc_ctx);
+    FI_SET(I_TotalNonSys, APP_POOL);
+    FI_SET(I_IsApplication, 1);
+    FI_SET(I_ThreadTickCount, 0);
+    FI_SET(I_IsSvcPermitted, 0);
+    FI_SET(I_IoRegionHint, 0);
+    FI_SET(I_AliasExtraSize, 0);
+    FI_SET(I_RemoteAddr, 0);
+    FI_SET(I_RemoteSize, 0);
+    FI_SET(I_RemoteUsage0, 0);
+    #undef FI_SET
+    atomic_store_explicit(&dm_fast_info_mask, m, memory_order_release);
+}
 
 static uint8_t g_seen[256];
 
@@ -1557,13 +1658,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_SysResTotal: v = DM_GAME_SYS_RESOURCE; break; case I_SysResUsed: v = DM_GAME_SYS_RESOURCE ? 0x400000 : 0; break;
         case I_DebuggerAttached: v = 0; break;
         case I_RandomEntropy: { uint64_t dm_entropy64(void); v = dm_entropy64(); break; }   // a deterministic stream when DM_DETCLOCK is on (hle_os.c)
-        case I_ProgramId: { static uint64_t pid; if (!pid) { const char *e = getenv("DM_PROGRAM_ID"); pid = e ? strtoull(e, NULL, 16) : DM_GAME_PROGRAM_ID; } v = pid; break; }   // default from the game profile's program_id; DM_PROGRAM_ID=hex overrides
+        case I_ProgramId: v = svc_program_id(); break;   // default from the game profile's program_id; DM_PROGRAM_ID=hex overrides
         case I_IsApplication: v = 1; break;
         // nn::os::GetFreeThreadCount (SDK 11+): the thread resource limit less the threads alive, as the kernel answers it (Atmosphère kern_svc_info.cpp). pm gives an application a limit of
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
-        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
+        case I_UserExcAddr: v = (uint64_t)(uintptr_t)g_user_exc_ctx; break;   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)
         case I_PageSize: v = 0x1000; break;
