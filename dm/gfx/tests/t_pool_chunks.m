@@ -331,5 +331,25 @@ int main(void) { @autoreleasepool {
         mtl_pool_del(rp); mtl_drain();
         munmap(rp, 16 * MB);
     }
+    // Size-0 storage buffer conflict probe (ubd_conflict_sh / ubd_sbuf_addr_hit, upstream a5995bced): checks deferred inline updates across the remaining pool span without promoting a chunked large pool.
+    {
+        uint8_t *sp = mmap(NULL, BIG_MIN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (sp == MAP_FAILED) abort();
+        uint64_t sb = (uint64_t)(uintptr_t)sp;
+        mtl_pool_add(sp, BIG_MIN);
+        int bi = big_of(sb);
+        CHECK("size-0 sbuf probe: large pool starts unpromoted", bi >= 0 && !g_big[bi].full);
+        uint64_t plo = 0, phi = 0;
+        CHECK("mtl_pool_span returns full large-pool range without promoting", mtl_pool_span(sb + 4096, &plo, &phi) && plo == sb && phi == sb + BIG_MIN && !g_big[bi].full);
+        NvShader *sh = [NvShader new];
+        sh->rf.nb = 1; sh->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
+        S.ssbo[5][0] = (p_bind_buf){.addr = sb + 4096, .size = 0};
+        g_nubd = 1; g_ubd_ver++; g_ubd[0] = (ubd_ent){.lo = sb + 8192, .hi = sb + 8256}; ubd_pf_add(g_ubd[0].lo, g_ubd[0].hi);
+        CHECK("ubd_conflict_sh detects deferred update past +0 in size-0 SBUFP without promoting", ubd_conflict_sh(sh, 5) == 1 && !g_big[bi].full);
+        g_ubd_ver++; g_ubd[0] = (ubd_ent){.lo = sb, .hi = sb + 64}; memset(g_ubd_pf, 0, sizeof g_ubd_pf); ubd_pf_add(g_ubd[0].lo, g_ubd[0].hi);
+        CHECK("ubd_conflict_sh ignores deferred update before size-0 SBUFP start", ubd_conflict_sh(sh, 5) == 0 && !g_big[bi].full);
+        g_nubd = 0; memset(g_ubd_pf, 0, sizeof g_ubd_pf); S.ssbo[5][0] = (p_bind_buf){0};
+        mtl_pool_del(sp); mtl_drain();
+        munmap(sp, BIG_MIN);
+    }
     printf("t_pool_chunks: %d checks, %d failed\n", checks, failed); return failed != 0;
 }}

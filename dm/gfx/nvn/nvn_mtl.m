@@ -3709,6 +3709,16 @@ static int pool_peek(uint64_t addr) {
     if (g_nbig) { int b = big_of(addr); if (b >= 0) { const big_pool *bp = &g_big[b]; return bp->full ? bp->full - 1 : bp->chunk[(addr - bp->a) >> 24] - 1; } }
     return pool_held(addr, 1);
 }
+// Full [lo, hi) span of the memory pool holding addr, without promoting a chunked large pool or making it resident (for ubd_sbuf_addr_hit, upstream a5995bced).
+static int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
+    mu_lock();
+    int b = g_nbig ? big_of(addr) : -1;
+    if (b >= 0) { if (lo) *lo = g_big[b].lo; if (hi) *hi = g_big[b].hi; pthread_mutex_unlock(&g_mu); return 1; }
+    int i = pool_held(addr, 1);
+    if (i >= 0) { if (lo) *lo = g_pools[i].lo; if (hi) *hi = g_pools[i].hi; pthread_mutex_unlock(&g_mu); return 1; }
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
 // Whether [addr, addr + len) lies in a pool, with no side effect: mtl_addr makes the pool resident, for a GPU use to follow. A large pool is answered from its range, since its lookup
 // (big_lookup) makes the chunk that holds the range. hle_nvn.c keys_hash asks this whether a shader's code is mapped: through mtl_addr every pool holding shader code went into the
 // residency set, though the GPU never reads it (the shaders run translated): The Great Ace Attorney Chronicles' three chunks, about 5 MB
@@ -5431,6 +5441,13 @@ static int ubd_gmem_hits(void) {   // raw global-memory reads (NVN_RB_GMEM) can 
     pthread_mutex_unlock(&g_mu);
     m_uver = g_ubd_ver; m_pgen = pg; m_ggen = gg; m_ans = hit;
     return hit;
+}
+// Unbounded storage buffer (size == 0): check deferred inline updates across the remaining pool span without promoting chunked pools (upstream a5995bced).
+static int ubd_sbuf_addr_hit(uint64_t addr) {
+    if (!g_nubd || !addr) return 0;
+    uint64_t plo = 0, phi = 0;
+    if (mtl_pool_span(addr, &plo, &phi) && phi > addr) return ubd_hits(addr, phi);
+    return ubd_hits(addr, addr + 1);
 }
 static int ubd_covers(uint64_t lo, uint64_t hi) {
     if (hi <= lo) return 1;
@@ -29278,7 +29295,8 @@ static int ubd_conflict_sh(NvShader *sh, int st) {   // one stage's bindings (en
         else if (b->kind == NVN_RB_TEXU || b->kind == NVN_RB_SAMPU || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU) { uint64_t h = u->addr + (b->n ? 0 : b->off), n = b->n ? 8ull * b->n : b->kind == NVN_RB_SBUFU ? 8 : 4; uint64_t g; const uint8_t *c;   // an array: its handles at 8k
             if (ubd_hits(h, h + n) && !ubd_covers(h, h + n) && !ubp_get(h, h + n, &g, &c)) { g_ubp_refused++; return 1; }
             if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u); if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4) && !ubp_get(h2, h2 + 4, &g, &c)) { g_ubp_refused++; return 1; } } }
-        else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) { uint64_t n = b->kind == NVN_RB_UBOP ? ub_bound(u->size) : u->size; if (ubd_hits(u->addr, u->addr + (n ? n : 1))) return 1; } }
+        else if (b->kind == NVN_RB_SBUFP) { if (u->size ? ubd_hits(u->addr, u->addr + u->size) : ubd_sbuf_addr_hit(u->addr)) return 1; }
+        else if (b->kind == NVN_RB_UBOP) { uint64_t n = ub_bound(u->size); if (n && ubd_hits(u->addr, u->addr + n)) return 1; } }
     return 0;
 }
 static int mtk_drawing(void);
