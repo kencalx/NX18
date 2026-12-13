@@ -211,6 +211,15 @@ static fg_cap g_fg_cap[FG_RING];
 static os_unfair_lock g_fg_lk = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t g_fg_cap_v, g_fg_cap_used;   // the newest capture (present_enqueue attaches it to the frame's present) and the last one consumed by present_enqueue
 static inline int fg_has_new_capture(void) { return atomic_load(&g_fg_cap_v) != atomic_load(&g_fg_cap_used); }
+static inline int fg_has_dlss_capture(void) {
+    uint64_t v = atomic_load(&g_fg_cap_v);
+    if (v == atomic_load(&g_fg_cap_used)) return 0;
+    os_unfair_lock_lock(&g_fg_lk);
+    fg_cap *s = &g_fg_cap[v % FG_RING];
+    int ok = s->v == v && s->path == FG_PATH_DLSS;
+    os_unfair_lock_unlock(&g_fg_lk);
+    return ok;
+}
 static uint64_t g_fg_cap_skipped;
 enum { FG_IDLE_FRAMES = 300 };   // frames without a generated frame (the display link's) or without a capture (the submit thread's) before what they use goes: 10 s at 30 fps
 static uint64_t g_fg_idle_frames = FG_IDLE_FRAMES;   // t_framegen_dlss lowers it
@@ -477,8 +486,13 @@ static void fg_velocity_seen(id<MTLTexture> t, int cleared) {
     g_fg_vc_t[g_fg_vc_n] = t; g_fg_vc_cleared[g_fg_vc_n] = cl; g_fg_vc_frame[g_fg_vc_n++] = atomic_load(&g_cur_frame);
     os_unfair_lock_unlock(&g_fg_lk);
 }
+static inline int fg_vc_is_float(id<MTLTexture> t) {
+    MTLPixelFormat pf = t.pixelFormat;
+    return pf == MTLPixelFormatRG16Float || pf == MTLPixelFormatRG32Float;
+}
 static void fg_capture_ndsr(NvShader *cs) {
     if (!up_mfx_named(cs)) return;
+    if (fg_has_dlss_capture()) return;   // DLSS already captured this frame's exact depth, motion vectors, scale, and reset flag; do not clobber it with NDSR's heuristic capture
     uint32_t v[8]; memcpy(v, S.push[1], sizeof v);   // the input rectangle (origin, last texel relative to it), then the output's
     uint64_t f = atomic_load(&g_cur_frame);
     if (v[0] > 16384 || v[1] > 16384 || v[2] >= 16384 || v[3] >= 16384 || v[4] > 16384 || v[5] > 16384 || v[6] >= 16384 || v[7] >= 16384 || v[6] < v[2] || v[7] < v[3] || (v[6] == v[2] && v[7] == v[3])) return;   // not the upscale
@@ -490,13 +504,18 @@ static void fg_capture_ndsr(NvShader *cs) {
         id<MTLTexture> t = g_fg_dc_t[i]; if (g_fg_dc_frame[i] != f) continue;
         if (!fg_rect_aspect_match(t.width, t.height, x, y, w, h)) continue;
         dep = t; dclear = g_fg_dc_clear[i];
-        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {   // prefer a real structural engine velocity buffer; fall back to zero motion only when none was captured
-            id<MTLTexture> vt = g_fg_vc_t[j];
-            if (g_fg_vc_frame[j] == f && vt && vt.width == t.width && vt.height == t.height) vel = vt;
+        // Prefer floating-point velocity targets (RG16F/RG32F) over RG16Snorm at each size tier so trailing RG16Snorm G-buffer/normal passes cannot hijack a float velocity buffer
+        for (int want_f = 1; want_f >= 0 && !vel; want_f--) {
+            for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+                id<MTLTexture> vt = g_fg_vc_t[j];
+                if (g_fg_vc_frame[j] == f && vt && fg_vc_is_float(vt) == want_f && vt.width == t.width && vt.height == t.height) vel = vt;
+            }
         }
-        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
-            id<MTLTexture> vt = g_fg_vc_t[j];
-            if (g_fg_vc_frame[j] == f && vt && fg_rect_aspect_match(vt.width, vt.height, x, y, w, h)) vel = vt;
+        for (int want_f = 1; want_f >= 0 && !vel; want_f--) {
+            for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+                id<MTLTexture> vt = g_fg_vc_t[j];
+                if (g_fg_vc_frame[j] == f && vt && fg_vc_is_float(vt) == want_f && fg_rect_aspect_match(vt.width, vt.height, x, y, w, h)) vel = vt;
+            }
         }
         break;
     }
@@ -548,20 +567,26 @@ static int fg_capture_present(id<MTL4ComputeCommandEncoder> ce, NSUInteger pw, N
     if (pick >= 0) {
         int di = idx_map[pick];
         dep = g_fg_dc_t[di]; dclear = g_fg_dc_clear[di]; uint64_t df = g_fg_dc_frame[di];
-        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
-            id<MTLTexture> vt = g_fg_vc_t[j];
-            if (g_fg_vc_frame[j] == df && vt && vt.width == rect[2] && vt.height == rect[3]) vel = vt;
+        for (int want_f = 1; want_f >= 0 && !vel; want_f--) {
+            for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+                id<MTLTexture> vt = g_fg_vc_t[j];
+                if (g_fg_vc_frame[j] == df && vt && fg_vc_is_float(vt) == want_f && vt.width == rect[2] && vt.height == rect[3]) vel = vt;
+            }
         }
-        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
-            id<MTLTexture> vt = g_fg_vc_t[j];
-            if (g_fg_vc_frame[j] == df && vt && vt.width == dep.width && vt.height == dep.height) vel = vt;
+        for (int want_f = 1; want_f >= 0 && !vel; want_f--) {
+            for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+                id<MTLTexture> vt = g_fg_vc_t[j];
+                if (g_fg_vc_frame[j] == df && vt && fg_vc_is_float(vt) == want_f && vt.width == dep.width && vt.height == dep.height) vel = vt;
+            }
         }
-        for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
-            id<MTLTexture> vt = g_fg_vc_t[j];
-            if (g_fg_vc_frame[j] == df && vt && vt.sampleCount == 1 && vt.textureType == MTLTextureType2D) {
-                double ra = (double)rect[2] / (double)rect[3], va = (double)vt.width / (double)vt.height;
-                if (fg_rect_aspect_match(vt.width, vt.height, 0, 0, rect[2], rect[3]) ||
-                    (vt.width >= 320 && vt.height >= 180 && fabs(va - ra) <= ra * 0.1)) vel = vt;
+        for (int want_f = 1; want_f >= 0 && !vel; want_f--) {
+            for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+                id<MTLTexture> vt = g_fg_vc_t[j];
+                if (g_fg_vc_frame[j] == df && vt && fg_vc_is_float(vt) == want_f && vt.sampleCount == 1 && vt.textureType == MTLTextureType2D) {
+                    double ra = (double)rect[2] / (double)rect[3], va = (double)vt.width / (double)vt.height;
+                    if (fg_rect_aspect_match(vt.width, vt.height, 0, 0, rect[2], rect[3]) ||
+                        (vt.width >= 320 && vt.height >= 180 && fabs(va - ra) <= ra * 0.1)) vel = vt;
+                }
             }
         }
     }
