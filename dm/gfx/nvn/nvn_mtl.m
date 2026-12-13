@@ -32936,7 +32936,12 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
 // seconds, and each synchronous build stalls the replay about 80 ms (Xenoblade Chronicles DE, 0400FF500E34A001: 1280x720 to 960x540, 191 builds and 190 frames of
 // about 88 ms in 5 minutes of play). A kept scaler that becomes the network's current one again starts with a reset, as a new one does: its history is from another size.
 // Finalized networks (mtl_dlss_forget) drop all their cached scalers via deferred release on the replay thread so dead networks do not pin GPU memory across slots.
-typedef struct { uint64_t net, used; id<MTL4FXTemporalScaler> sc; NSUInteger key[10]; int fresh, mask, cur; } dlss_scaler;
+// A scaler is keyed by the textures' common size (the input box), not by the input's content size: NVN2 reports a range of inputs (hle_nvn.c nvnDlssNetworkBuilderGetOptimalSettings), and a
+// game with a dynamic resolution renders a new size into the same textures as often as each frame (Xenoblade Chronicles DE on the iPhone: 708x400 to 848x480 into 1397x786). MetalFX's input
+// content properties take that: the scaler's input is the box, its content scale runs from the box's (no less than the device's least) up to the device's most, and each evaluation sets
+// its content size, so the scaler and its temporal history carry across the steps. Keyed by the content size, each step changed scalers and reset the history (and the first time a
+// size came, a synchronous build stalled the replay). A scale outside the kept range makes a scaler for its own range, as before. Ported from upstream NXNative 0534d04f0 (PR #1256)
+typedef struct { uint64_t net, used; id<MTL4FXTemporalScaler> sc; NSUInteger key[10]; float lo, hi; int fresh, mask, cur; } dlss_scaler;
 // 12 kept on the Mac, as upstream; 6 on an iPhone, where each kept scaler's history textures stay resident (upstream e9bcc5f35's 12 were measured on a Mac only)
 #if TARGET_OS_IPHONE
 #define DLSS_KEEP 6
@@ -32987,24 +32992,32 @@ void dlss_retire_drain(void) {
 }
 static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, id<MTLTexture> bias, NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh) {
     dlss_retire_drain();
-    NSUInteger key[10] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, bias ? bias.pixelFormat : 0, iw, ih, ow, oh, c->flags};
+    NSUInteger bw = MIN(col.width, dep.width), bh = MIN(col.height, dep.height);   // the input box every input-size texture holds
+    if (c->flags & DLSS_F_MV_LOW_RES) { bw = MIN(bw, mot.width); bh = MIN(bh, mot.height); }   // output-size motion vectors are not in the box
+    if (bias) { bw = MIN(bw, bias.width); bh = MIN(bh, bias.height); }
+    NSUInteger key[10] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, bias ? bias.pixelFormat : 0, bw, bh, ow, oh, c->flags};
+    const float s_lo = MIN((float)ow / (float)iw, (float)oh / (float)ih), s_hi = MAX((float)ow / (float)iw, (float)oh / (float)ih);   // this evaluation's scale
     dlss_scaler *e = NULL, *spare = NULL, *prev = NULL;
     for (int i = 0; i < DLSS_KEEP; i++) {
         dlss_scaler *s = &g_dlss[i];
         if (s->net == c->net && s->net && s->cur) prev = s;
-        if (!e && s->net == c->net && s->net && !memcmp(s->key, key, sizeof key)) e = s;
+        if (!e && s->net == c->net && s->net && !memcmp(s->key, key, sizeof key) && (!s->sc || (s_lo >= s->lo && s_hi <= s->hi))) e = s;
         else if (!spare || (spare->net && (!s->net || s->used < spare->used))) spare = s;
     }
     if (!e) { e = spare; if (e == prev) prev = NULL; e->net = c->net; dlss_scaler_drop(e); memset(e->key, 0, sizeof e->key); e->cur = 0; }
     if (e != prev) { if (prev) prev->cur = 0; e->cur = 1; e->fresh = 1; }   // back to a kept scaler: its history is another size's
     e->used = ++g_dlss_use;
-    if (!memcmp(e->key, key, sizeof key)) return e->sc ? e : NULL;
+    if (!memcmp(e->key, key, sizeof key) && (!e->sc || (s_lo >= e->lo && s_hi <= e->hi))) return e->sc ? e : NULL;
     memcpy(e->key, key, sizeof key); dlss_scaler_drop(e); e->fresh = 1;
     id<MTL4Compiler> comp = mtl_comp4();   // the host's one compiler (g_comp4)
-    float scale = (float)ow / (float)iw;
+    static float min_scale, max_scale;
+    if (min_scale <= 0) min_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:g_dev];
+    if (max_scale <= 0) max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];
+    e->lo = MIN(s_lo, MAX(MIN((float)ow / (float)bw, (float)oh / (float)bh), min_scale));
+    e->hi = MAX(s_hi, max_scale);
     MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
     d.colorTextureFormat = col.pixelFormat; d.depthTextureFormat = dep.pixelFormat; d.motionTextureFormat = mot.pixelFormat; d.outputTextureFormat = out.pixelFormat;
-    d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
+    d.inputWidth = bw; d.inputHeight = bh; d.outputWidth = ow; d.outputHeight = oh;
     d.autoExposureEnabled = (c->flags & DLSS_F_AUTO_EXPOSURE) != 0;
     // Build the final upscaler now, not in the background. With the default (NO), MetalFX hands back an interim upscaler and swaps in the one it compiles behind it; on
     // Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition (0400FF500E34A001, 2.0.0; M2 Pro, macOS 27.3 26C5035r) that swap failed every run on the 97th
@@ -33013,7 +33026,7 @@ static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<M
     // access. Built synchronously, the same boot ran 2,697 evaluations to its time limit, and the frames that make the scalers took no longer
     d.requiresSynchronousInitialization = YES;
     d.outputResolutionMotionVectorsEnabled = !(c->flags & DLSS_F_MV_LOW_RES); d.jitteredMotionVectorsEnabled = (c->flags & DLSS_F_MV_JITTERED) != 0;
-    d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = scale; d.inputContentMaxScale = scale;
+    d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = e->lo; d.inputContentMaxScale = e->hi;
     const int fx = comp && [MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev];
     e->mask = bias != nil;
     if (bias) { d.reactiveMaskTextureEnabled = YES; d.reactiveMaskTextureFormat = bias.pixelFormat; }
@@ -33023,9 +33036,10 @@ static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<M
         d.reactiveMaskTextureEnabled = NO; e->mask = 0;
         e->sc = [d newTemporalScalerWithDevice:g_dev compiler:comp];
     }
-    if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat,
-                     (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh);
-    else MLOG("DLSS: MetalFX temporal scaler %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu, reactive mask %lu", (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
+    if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu (scale %.2f-%.2f) → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat,
+                     (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)bw, (unsigned long)bh, (double)e->lo, (double)e->hi, (unsigned long)ow, (unsigned long)oh);
+    else MLOG("DLSS: MetalFX temporal scaler %lux%lu (scale %.2f-%.2f, first content %lux%lu) → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu, reactive mask %lu", (unsigned long)bw, (unsigned long)bh,
+              (double)e->lo, (double)e->hi, (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
               (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, e->mask ? (unsigned long)bias.pixelFormat : 0ul);
     return e->sc ? e : NULL;
 }
@@ -33062,7 +33076,15 @@ static void dlss_eval(const p_dlss *c) {
                                            (unsigned long)out.width, (unsigned long)out.height, c->base[DLSS_OUTPUT][0], c->base[DLSS_OUTPUT][1]);
         return;
     }
+    // The output rectangle's size is the network's output resolution (SetOutputResolution / NetworkResize, the record's ow/oh), not the rest of the texture: ELDEN RING Tarnished Edition
+    // in handheld evaluates its 1536x864 network into 1920x1080 textures, and sized to the texture the 3D view came out zoomed 1.25x from the top-left (upstream NXNative dc7767481).
+    // A network size that does not fit the texture at its corner falls back to the rest of the texture
     NSUInteger ow = out.width - (NSUInteger)c->base[DLSS_OUTPUT][0], oh = out.height - (NSUInteger)c->base[DLSS_OUTPUT][1];
+    if (c->ow > 0 && c->oh > 0) {
+        if ((NSUInteger)c->ow <= ow && (NSUInteger)c->oh <= oh) { ow = (NSUInteger)c->ow; oh = (NSUInteger)c->oh; }
+        else { static int once; if (!once++) MLOG("[RED] DLSS: the network's %dx%d output at %d,%d does not fit the %lux%lu output texture; the rest of the texture is used",
+                                                  c->ow, c->oh, c->base[DLSS_OUTPUT][0], c->base[DLSS_OUTPUT][1], (unsigned long)out.width, (unsigned long)out.height); }
+    }
     if (bias && (c->base[DLSS_BIAS][0] < 0 || c->base[DLSS_BIAS][1] < 0 || (NSUInteger)c->base[DLSS_BIAS][0] + iw > bias.width || (NSUInteger)c->base[DLSS_BIAS][1] + ih > bias.height)) {
         static int once; if (!once++) MLOG("[RED] DLSS: the bias mask's %lux%lu texture does not hold the %lux%lu input at %d,%d; the mask is not used", (unsigned long)bias.width, (unsigned long)bias.height,
                                       (unsigned long)iw, (unsigned long)ih, c->base[DLSS_BIAS][0], c->base[DLSS_BIAS][1]);
@@ -33118,7 +33140,7 @@ static void dlss_eval(const p_dlss *c) {
     ubd_land_compute();
     mfx_order();   // the scaler after the frame's work so far: MetalFX opens encoders of its own, which take no barrier
     const int reset = a.reset || e->fresh; e->fresh = 0;
-    // The scaler's RGB extent: the record's ow/oh keep the builder's original size after NetworkResize (upstream: Star Fox, a 1920x1080 builder, a 960x540 output texture)
+    // The scaler's RGB extent: the network's output size (the record's ow/oh, kept current by NetworkResize), which can be less than the output texture
     id<MTLBuffer> alpha_pb = nil; size_t alpha_po = 0; const NSUInteger sow = sc.outputWidth, soh = sc.outputHeight;
     if (keep_alpha) {
         int sx = a.base[DLSS_COLOR][0], sy = a.base[DLSS_COLOR][1], dx = a.base[DLSS_OUTPUT][0], dy = a.base[DLSS_OUTPUT][1];

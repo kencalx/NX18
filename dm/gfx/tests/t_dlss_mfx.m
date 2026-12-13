@@ -187,6 +187,38 @@ int main(void) { @autoreleasepool {
     printf("moved board, mean distance to a reset: mask 0 %.4f, mask 1 %.4f\n", kept, dropped);
     CHECK(kept > 0.02f, "with the reactive mask at 0 the scaler keeps history the motion vectors do not carry");
     CHECK(dropped < kept * 0.5f, "with the reactive mask at 1 the scaler takes the current frame, as DLSS's bias mask asks");   // M4 Max: 0.171 at 0, 0.054 at 1 (upstream's Mac: 0.164, 0.021); 0.17 at 1 with the mask dropped
+    // A dynamic resolution (upstream NXNative 0534d04f0): 1024x576 into a 1536x864 network, then 768x432 in the same textures, goes through the same scaler (keyed by the textures'
+    // box, with a content-scale range), without a history reset from the scaler's side, and fills the output both times
+    tex_t col8 = texture(120, 1024, 576, NVN_FORMAT_RGBA16F), dep8 = texture(121, 1024, 576, NVN_FORMAT_DEPTH32F), mot8 = texture(122, 1024, 576, NVN_FORMAT_RG16F), out8 = texture(123, 1536, 864, NVN_FORMAT_RGBA16F);
+    mtl_tex_init(&col8); mtl_tex_init(&dep8); mtl_tex_init(&mot8); mtl_tex_init(&out8);
+    fill(tex_mtl(&col8), MTLClearColorMake(a[0], a[1], a[2], a[3]), 0); fill(tex_mtl(&dep8), MTLClearColorMake(0, 0, 0, 0), 1); fill(tex_mtl(&mot8), MTLClearColorMake(0, 0, 0, 0), 0);
+    p_dlss c8 = {.tex = {&col8, &dep8, &mot8, &out8}, .net = 8, .iw = 1024, .ih = 576, .ow = 1536, .oh = 864, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_MV_LOW_RES | DLSS_F_DEPTH_INVERTED, .reset = 1};
+    for (int frame = 0; frame < 4; frame++) { mtl_sub_begin(); dlss_eval(&c8); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the 1.5x submission completes"); c8.reset = 0; }
+    dlss_scaler *s8 = NULL; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].net == 8 && g_dlss[i].cur) s8 = &g_dlss[i];
+    CHECK(s8 && s8->sc && s8->sc.inputWidth == 1024 && s8->sc.inputHeight == 576, "the scaler's input is the textures' box");
+    CHECK(flat(tex_mtl(&out8), a), "the 1.5x evaluation fills its output");
+    const void *sc8 = s8 ? (__bridge void *)s8->sc : NULL;
+    fill(tex_mtl(&col8), MTLClearColorMake(b[0], b[1], b[2], b[3]), 0);
+    c8.iw = 768; c8.ih = 432; c8.reset = 1;   // the game resets on a content change of this size: the test's colour change needs it
+    for (int frame = 0; frame < 4; frame++) { mtl_sub_begin(); dlss_eval(&c8); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the 2x submission in the same textures completes"); c8.reset = 0; }
+    s8 = NULL; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].net == 8 && g_dlss[i].cur) s8 = &g_dlss[i];
+    CHECK(s8 && sc8 && (__bridge void *)s8->sc == sc8 && !s8->fresh, "a smaller input in the same textures keeps the network's scaler");
+    CHECK(flat(tex_mtl(&out8), b), "the 2x evaluation in the same textures fills its output");
+    // The network's output resolution inside a larger output texture (upstream NXNative dc7767481: ELDEN RING handheld, a 1536x864 network into 1920x1080 textures): MetalFX writes
+    // 1536x864 at the corner, and the rest of the texture keeps what it held
+    tex_t out9 = texture(124, 1920, 1080, NVN_FORMAT_RGBA16F); mtl_tex_init(&out9);
+    const float z[4] = {0.0625f, 0.0625f, 0.0625f, 1};
+    fill(tex_mtl(&out9), MTLClearColorMake(z[0], z[1], z[2], z[3]), 0); fill(tex_mtl(&col8), MTLClearColorMake(a[0], a[1], a[2], a[3]), 0);
+    p_dlss c9 = c8; c9.net = 9; c9.tex[DLSS_OUTPUT] = &out9; c9.iw = 1024; c9.ih = 576; c9.ow = 1536; c9.oh = 864; c9.reset = 1;
+    for (int frame = 0; frame < 4; frame++) { mtl_sub_begin(); dlss_eval(&c9); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the evaluation into a larger texture completes"); c9.reset = 0; }
+    dlss_scaler *s9 = NULL; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].net == 9 && g_dlss[i].cur) s9 = &g_dlss[i];
+    CHECK(s9 && s9->sc && s9->sc.outputWidth == 1536 && s9->sc.outputHeight == 864, "the scaler's output is the network's 1536x864, not the 1920x1080 texture");
+    float *px9 = readback(tex_mtl(&out9));
+    const float *in9 = px9 + 4 * (432 * 1920 + 768), *past9 = px9 + 4 * (1000 * 1920 + 1800);
+    int in_ok = 1, past_ok = 1; for (int ch = 0; ch < 4; ch++) { in_ok &= fabsf(in9[ch] - a[ch]) <= 0.03f; past_ok &= fabsf(past9[ch] - z[ch]) <= 0.03f; }
+    free(px9);
+    CHECK(in_ok, "the network's rectangle holds the scaled colour");
+    CHECK(past_ok, "the texture past the network's rectangle keeps what it held");
     printf("t_dlss_mfx (encoding thread %s): %d checks, %d failed\n", rec_on() ? "on" : "off", checks, failed);
     return failed != 0;
 }}
