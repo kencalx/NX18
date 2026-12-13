@@ -237,12 +237,27 @@ HLE_FORCE("_ZN2nn2vi8FinalizeEv", "display service shutdown; the host has no vi 
 
 // ---------- Switch 2 SDKs: HDR, VRR and extended swap intervals ----------
 // The SDK's versions check the display against its own default display object and forward the layer to vi2, whose layer object the host never made (Donkey Kong Bananza: a call
-// through null from SetLayerNextHdrContentGamutMetadata, main+0x2036f4). The host's output is SDR at a fixed refresh rate: no HDR output, no VRR, and the layer metadata has
-// nothing to apply to. HdrOutputFormat 0 is SDR; paper white is the BT.2408 reference, 203 nits, read only when HDR is on
-HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: SDR output (the host presents SDR)", Result, h_vi_HdrStatus,
+// through null from SetLayerNextHdrContentGamutMetadata, main+0x2036f4). HdrOutputFormat 0 = SDR, 1 = HDR10 PQ/BT.2020 (verified from SDK 22 DefaultDisplay::QueryHdrStatus);
+// paper white is the BT.2408 reference, 203 nits (= 1.0 in Apple EDR). When DM_AUTO_HDR=1 (Ounce +), report native HDR10 so Switch 2 games render wide-gamut HDR directly.
+__attribute__((weak)) float mtl_present_edr_headroom_get(void) { return 1.0f; }
+HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: HDR10 when DM_AUTO_HDR=1, else SDR", Result, h_vi_HdrStatus,
           uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
-    (void)disp; if (on) *on = 0; if (fmt) *fmt = 0; if (peak) *peak = 0; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: 203 nits (BT.2408); HDR is off", Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
+    (void)disp;
+    const char *e = getenv("DM_AUTO_HDR");
+    int hdr = e && atoi(e) != 0;
+    if (hdr) {
+        float hr = mtl_present_edr_headroom_get();
+        uint16_t nits = hr > 1.2f ? (uint16_t)(hr * 203.0f < 400.0f ? 400.0f : hr * 203.0f > 1000.0f ? 1000.0f : hr * 203.0f) : 1000;
+        if (on) *on = 1;
+        if (fmt) *fmt = 1;
+        if (peak) *peak = nits;
+        static atomic_int once;
+        if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayHdrStatus: native HDR10 on (peak %u nits, paper white 203 nits, DM_AUTO_HDR=1)", (unsigned)nits);
+        return RES_OK;
+    }
+    if (on) *on = 0; if (fmt) *fmt = 0; if (peak) *peak = 0; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: 203 nits (BT.2408)", Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
     (void)disp; if (nits) *nits = 203; return RES_OK; }
 HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: not supported (fixed refresh rate)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
     (void)disp; if (on) *on = 0; return RES_OK; }

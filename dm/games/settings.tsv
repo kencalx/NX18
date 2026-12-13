@@ -42,7 +42,7 @@ DM_POST_AA	choice	off=Off,edge=Edge smoothing,edge-sharp=Edge smoothing (sharp)	
 DM_UPSCALER	choice	game=Game's own,metalfx=MetalFX	metalfx|game	DM_GAME_UPSCALER_N!=0	Game	Game's upscaler		preset=battery:def,quality:def,performance:def
 DM_FRAMEGEN	toggle	-	0	gfxapi:nvn	Game	Frame generation	Doubles the frame rate with MetalFX and sets the matching frame rate automatically.	caution=DM_GAME_FRAMEGEN_TESTED==0~Not tested on this game yet: moving scenes may ghost.;also=console:switch1~DM_FRAMEGEN_MOTION=zero|DM_GAME_UPSCALER_N!=0~DM_FRAMEGEN_MOTION=zero
 DM_FRAMEGEN_MODE	choice	eco=Eco (30 to 60),60=Standard (30 to 60),120=ProMotion (60 to 120)	120?DM_GAME_FPS_TARGET==60,120?DM_GAME_PRESENT_CHOICE==2,60	gfxapi:nvn	Game	Frame generation mode	Eco stays on in Battery Saver and Low Power Mode. ProMotion needs a 120 Hz display.	needs=DM_FRAMEGEN=1;inactive=120:hz<120~This display can't show 120 Hz;preset=battery:eco,quality:60,performance:120
-DM_AUTO_HDR	toggle	-	0	gfxapi:nvn	Game	Auto-HDR & Display P3	Expands highlights into Apple EDR and maps colour into Display P3 (P3-D65).	
+DM_AUTO_HDR	toggle	-	0	gfxapi:nvn	Game	HDR & Display P3	Enables native HDR10 on Switch 2 games and expands Switch 1 highlights into Apple EDR with Display P3 (P3-D65) colour.	
 DM_NVN_NATIVE_SCALE	toggle	-	0	gfxapi:nvn	Game	Native resolution	Renders eligible 3D targets at a higher internal resolution (1.5x on iPhone/iPad, 2x on Mac) to match native display detail.	
 DM_LANG	choice	languages	build:DM_LANG	languages>1	Game	Game language		level=basic
 DM_FULLSCREEN	choice	0=Window,1=Fullscreen	0	platform:mac	Game	Display mode		level=basic

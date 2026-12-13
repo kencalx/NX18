@@ -1723,7 +1723,7 @@ static int fg_present_direct_crop_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> wi
     uv[0] = 0.0f; uv[1] = 0.0f; uv[2] = 1.0f; uv[3] = 1.0f;
     uv[4] = 0.5f / (float)tw; uv[5] = 0.5f / (float)th;
     uv[6] = ((float)tw - 0.5f) / (float)tw; uv[7] = ((float)th - 0.5f) / (float)th;
-    uv[8] = sharp; uv[9] = 1.0f / (float)tw; uv[10] = 1.0f / (float)th; uv[11] = (dst.pixelFormat == MTLPixelFormatRGBA16Float) ? present_edr_headroom() : 0.0f;
+    uv[8] = sharp; uv[9] = 1.0f / (float)tw; uv[10] = 1.0f / (float)th; uv[11] = present_edr_param(tex_pf, dst.pixelFormat);
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }
     MTLResourceID srid = g_blit_samp.gpuResourceID;
     uint64_t uaddr = uvb.gpuAddress;

@@ -133,10 +133,54 @@ static float3 rec709_to_p3(float3 c) {
         0.0170827f * c.r + 0.0723974f * c.g + 0.9105199f * c.b
     );
 }
-static float3 auto_hdr_p3(float3 srgb, float headroom) {
-    float3 lin = srgb_to_linear(srgb);
+// Exact CIE 1931 BT.2020 (D65) -> Display P3 (P3-D65) conversion matrix (rows sum to 1.0, D65 invariant).
+static float3 bt2020_to_p3(float3 c) {
+    return float3(
+         1.3435783f * c.r - 0.2821797f * c.g - 0.0613986f * c.b,
+        -0.0652975f * c.r + 1.0757879f * c.g - 0.0104905f * c.b,
+         0.0028218f * c.r - 0.0195985f * c.g + 1.0167767f * c.b
+    );
+}
+// SMPTE ST.2084 PQ EOTF -> linear luminance normalized to BT.2408 paper white (203 nits = 1.0 EDR).
+static float3 pq_to_edr(float3 v) {
+    v = saturate(v);
+    constexpr float m1_inv = 16384.0f / 2610.0f;
+    constexpr float m2_inv = 32.0f / 2523.0f;
+    constexpr float c1 = 3424.0f / 4096.0f;
+    constexpr float c2 = 2413.0f / 128.0f;
+    constexpr float c3 = 2392.0f / 128.0f;
+    float3 vp = pow(v, m2_inv);
+    float3 num = max(vp - c1, 0.0f);
+    float3 den = max(c2 - c3 * vp, 1e-6f);
+    return pow(num / den, m1_inv) * (10000.0f / 203.0f);
+}
+// Smooth luminance-preserving shoulder into Apple EDR headroom so native HDR highlights above peak roll off cleanly.
+static float3 edr_soft_clip(float3 p3, float headroom) {
+    float peak = max(headroom, 1.0f);
+    float Y = dot(p3, float3(0.2289746f, 0.6917385f, 0.0792869f));
+    float knee = 0.80f * peak;
+    if (Y <= knee || Y <= 1e-6f) return p3;
+    float excess = Y - knee;
+    float span = max(peak - knee, 1e-4f);
+    float Y_out = knee + span * (excess / (excess + span));
+    return p3 * (Y_out / Y);
+}
+// mode_hr encoding in Sharp.k.w:
+//   > 0        : SDR swapchain -> Auto-HDR & Display P3-D65 (headroom = mode_hr)
+//   [-100, 0)  : Native Switch 2 HDR10 (PQ ST.2084 + BT.2020) -> Linear P3-D65 EDR (headroom = -mode_hr)
+//   < -100     : Native linear scRGB HDR -> Linear P3-D65 EDR (headroom = -mode_hr - 100)
+static float3 auto_hdr_p3(float3 rgb, float mode_hr) {
+    if (mode_hr < -100.0f) {
+        float3 p3 = rec709_to_p3(rgb);
+        return edr_soft_clip(p3, -mode_hr - 100.0f);
+    }
+    if (mode_hr < 0.0f) {
+        float3 p3 = bt2020_to_p3(pq_to_edr(rgb));
+        return edr_soft_clip(p3, -mode_hr);
+    }
+    float3 lin = srgb_to_linear(rgb);
     float3 p3 = max(mix(rec709_to_p3(lin), lin, 0.20f), 0.0f);
-    float peak = clamp(headroom, 1.0f, 3.0f);
+    float peak = clamp(mode_hr, 1.0f, 3.0f);
     float Y = dot(p3, float3(0.2289746f, 0.6917385f, 0.0792869f));
     float t = saturate((Y - 0.65f) / 0.35f);
     float boost = 1.0f + (peak - 1.0f) * (t * t);

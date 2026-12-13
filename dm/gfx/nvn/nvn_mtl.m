@@ -34339,6 +34339,26 @@ static float present_edr_headroom(void) {
     float h; memcpy(&h, &bits, sizeof h);
     return h >= 1.0f ? h : 1.0f;
 }
+float mtl_present_edr_headroom_get(void) { return present_edr_headroom(); }
+// Native Switch 2 HDR swapchain detection: 1 = HDR10 (PQ ST.2084 + BT.2020 in RGB10A2/BGR10A2), 2 = linear scRGB (RGBA16Float), 0 = SDR (Auto-HDR + P3-D65).
+static inline int present_src_hdr_kind(MTLPixelFormat pf) {
+    if (pf == MTLPixelFormatRGB10A2Unorm || pf == MTLPixelFormatBGR10A2Unorm) return 1;
+    if (pf == MTLPixelFormatRGBA16Float) return 2;
+    return 0;
+}
+static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
+    if (dst_pf != MTLPixelFormatRGBA16Float) return 0.0f;
+    float hr = present_edr_headroom();
+    int kind = present_src_hdr_kind(src_pf);
+    if (kind > 0) {
+        static _Atomic int logged;
+        if (!atomic_exchange_explicit(&logged, 1, memory_order_relaxed))
+            MLOG("present: native Switch 2 %s swapchain (format %lu) -> Linear Display P3 (P3-D65) EDR (headroom %.2fx)",
+                 kind == 2 ? "scRGB float" : "HDR10 PQ/BT.2020", (unsigned long)src_pf, (double)hr);
+        return kind == 2 ? -(100.0f + hr) : -hr;
+    }
+    return hr;
+}
 static void present_pipeline(MTLPixelFormat format) {
     if (!g_blit_pso || g_blit_fmt != format) {
         NSError *e = nil;
@@ -35530,12 +35550,13 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     NSUInteger tw = 0, th = 0;
     MTLPixelFormat tex_pf = src.pixelFormat;
     MTLResourceID trid = {0};
+    int native_hdr = (dst.pixelFormat == MTLPixelFormatRGBA16Float) && present_src_hdr_kind(src.pixelFormat) > 0;
     int direct_live = 0;
     if (live) {
-        int want_aa = aa && aa_mode(live) != AA_OFF;
-        int fxm = fx ? fx_mode(live) : UP_OFF;
-        int fxw = fx ? (fxm != UP_METALFX ? DM_FX_OFF : fx_why(vp, r[2], r[3])) : DM_FX_OFF;
-        int want_fx = fx && fxw == DM_FX_UPSCALED;
+        int want_aa = !native_hdr && aa && aa_mode(live) != AA_OFF;
+        int fxm = !native_hdr && fx ? fx_mode(live) : UP_OFF;
+        int fxw = !native_hdr && fx ? (fxm != UP_METALFX ? DM_FX_OFF : fx_why(vp, r[2], r[3])) : DM_FX_OFF;
+        int want_fx = !native_hdr && fx && fxw == DM_FX_UPSCALED;
         if (!want_aa && !want_fx) {
             if (aa) aa_outcome(live, DM_AA_OFF);
             if (fx) atomic_store_explicit(&g_fx_why, fxw, memory_order_relaxed);
@@ -35550,10 +35571,10 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     }
     if (!direct_live) {
         tex = present_raw_src(src);
-        smooth = aa ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
+        smooth = (!native_hdr && aa) ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
         if (smooth) { tex = smooth; r[0] = r[1] = 0; }   // the smoothed crop, at the origin of a texture of the window texture's size
         MTLPixelFormat fx_pf = (dst.pixelFormat == MTLPixelFormatRGBA16Float) ? MTLPixelFormatBGRA8Unorm : dst.pixelFormat;
-        up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, live, smooth != nil) : nil;
+        up = (!native_hdr && fx) ? fx_encode(fx, cb, tex, r, vp, fx_pf, live, smooth != nil) : nil;
         if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
         tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;
     }
@@ -35600,7 +35621,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     float *uv = uvb.contents; NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     uv[0] = (float)cx / tw; uv[1] = (float)cy / th; uv[2] = (float)cw / tw; uv[3] = (float)ch / th;
     uv[4] = (cx + 0.5f) / tw; uv[5] = (cy + 0.5f) / th; uv[6] = (cx + cw - 0.5f) / tw; uv[7] = (cy + ch - 0.5f) / th;
-    uv[8] = sharp; uv[9] = 1.0f / tw; uv[10] = 1.0f / th; uv[11] = (dst.pixelFormat == MTLPixelFormatRGBA16Float) ? present_edr_headroom() : 0.0f;   // fs_rcas / fs_edr: strength, texel step, and EDR headroom
+    uv[8] = sharp; uv[9] = 1.0f / tw; uv[10] = 1.0f / th; uv[11] = present_edr_param(tex_pf, dst.pixelFormat);   // fs_rcas / fs_edr: strength, texel step, and EDR mode/headroom
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
     MTLResourceID srid = g_blit_samp.gpuResourceID;
     uint64_t uaddr = uvb.gpuAddress;
