@@ -95,12 +95,15 @@ int front_display_pixels(int *w, int *h) {
 }
 static _Atomic int g_screen_variable_refresh;
 int front_screen_variable_refresh(void) { return g_screen_variable_refresh; }
+void mtl_present_edr_headroom(float h);   // nvn_mtl.m: live display EDR headroom for Auto-HDR & Display P3 (DM_AUTO_HDR=1)
 static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabilities of the current screen and mode, including a mode change without moving the window
     if (!screen) return;
     g_screen_fps = (int)screen.maximumFramesPerSecond;
     if (!g_match_orig) g_screen_native_fps = g_screen_fps;
     g_screen_id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
     g_screen_variable_refresh = screen.minimumRefreshInterval > 0 && screen.maximumRefreshInterval > screen.minimumRefreshInterval;
+    CGFloat edr = screen.maximumExtendedDynamicRangeColorComponentValue;
+    if (edr > 0) mtl_present_edr_headroom((float)edr);
 }
 static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
 // The software keyboard input box is up (front_text_input). The game window is not key then, which is not a focus change the game should see: on hardware the inline keyboard is drawn inside
@@ -1909,7 +1912,16 @@ void front_run(void (*guest)(void)) {
         v.wantsLayer = YES;
         g_layer = [CAMetalLayer layer];
         g_layer.device = MTLCreateSystemDefaultDevice();
-        g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        const char *ah = getenv("DM_AUTO_HDR"); BOOL autoHdr = ah && atoi(ah) != 0;
+        if (autoHdr) {
+            g_layer.pixelFormat = MTLPixelFormatRGBA16Float;
+            g_layer.wantsExtendedDynamicRangeContent = YES;
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+            if (cs) { g_layer.colorspace = cs; CGColorSpaceRelease(cs); }
+            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=1)");
+        } else {
+            g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        }
         g_layer.contentsScale = win.backingScaleFactor;
         { const char *dc = getenv("DM_DRAWABLE_COUNT"); int n = front_drawable_count(g_layer, dc);   // front_drawable.h: unset keeps Metal's 3
           if (n > 0) LOG("front end: %d drawables (DM_DRAWABLE_COUNT)", n); else if (n < 0) LOG("[RED] front end: DM_DRAWABLE_COUNT=%s is not 2 or 3: Metal's 3 drawables", dc); }

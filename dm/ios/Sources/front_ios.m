@@ -55,12 +55,14 @@ static UIScreen *g_own_screen;   // main thread
 static __weak UIWindowScene *g_own_scene;   // main thread: the app's scene, whose activation state the brightness lines give
 static _Atomic int g_screen_px_w, g_screen_px_h, g_screen_fps;
 static _Atomic double g_brightness = -1;
+void mtl_present_edr_headroom(float h);   // nvn_mtl.m: live display EDR headroom for Auto-HDR & Display P3 (DM_AUTO_HDR=1)
 static void screen_cache(UIScreen *s) {
     if (!s) return;
     g_screen = s;
     CGRect b = s.nativeBounds; g_screen_px_w = (int)b.size.width; g_screen_px_h = (int)b.size.height;
     g_screen_fps = (int)(g_own_screen ?: s).maximumFramesPerSecond;   // the device's own screen, as UIScreen.mainScreen gave: a rate that is a multiple of 60 (front.h), not an external display's under Stage Manager
     if (s == g_own_screen) g_brightness = s.brightness;
+    if (@available(iOS 16.0, *)) { CGFloat edr = s.currentEDRHeadroom; if (edr > 0) mtl_present_edr_headroom((float)edr); }
 }
 void front_ios_scene(UIWindowScene *scene) {   // main.m SceneDelegate: the app's scene connects, before its window and views exist
     if (!g_own_screen) g_own_screen = scene.screen;
@@ -92,7 +94,17 @@ static void front_ios_audio_watch(void);
             [(UIView *)environment setNeedsLayout];
         }];
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
-        l.device = MTLCreateSystemDefaultDevice(); l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        l.device = MTLCreateSystemDefaultDevice();
+        const char *ah = getenv("DM_AUTO_HDR"); BOOL autoHdr = ah && atoi(ah) != 0;
+        if (autoHdr) {
+            l.pixelFormat = MTLPixelFormatRGBA16Float;
+            l.wantsExtendedDynamicRangeContent = YES;
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+            if (cs) { l.colorspace = cs; CGColorSpaceRelease(cs); }
+            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=1)");
+        } else {
+            l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        }
         l.contentsScale = MAX(self.traitCollection.displayScale, 1); l.opaque = YES;
         // A drawable is only ever the present pass's colour attachment (nvn_mtl.m present_encode_m4; MetalFX writes a texture of its own): screenshots, the window grab and
         // DM_NVN_REGLUM read the game's picture or an offscreen texture. So the drawables are render targets only (framebufferOnly, the default, as on the Mac), which lets Core
@@ -138,6 +150,7 @@ static void front_ios_audio_watch(void);
         else LOG("front end: drawable %.0fx%.0f, the picture's %.0fx%.0f, scaled by Core Animation to the view's %.0fx%.0f pixels", d.width, d.height, self.picturePixels.width, self.picturePixels.height, view.width, view.height);
     }
     l.drawableSize = d;
+    if (@available(iOS 16.0, *)) { UIScreen *sc = self.window.windowScene.screen; if (sc && sc.currentEDRHeadroom > 0) mtl_present_edr_headroom((float)sc.currentEDRHeadroom); }
 }
 @end
 static void tv_attach(void);
@@ -693,7 +706,10 @@ static void front_ios_power_watch(void) {
         for (NSNotificationName nm in @[UIDeviceBatteryLevelDidChangeNotification, UIDeviceBatteryStateDidChangeNotification])
             [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; battery_cache(); }];
     }
-    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { bright_changed(n); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        bright_changed(n);
+        if (@available(iOS 16.0, *)) { UIScreen *sc = g_screen ?: g_own_screen; if (sc && sc.currentEDRHeadroom > 0) mtl_present_edr_headroom((float)sc.currentEDRHeadroom); }
+    }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); dm_heat_poke(); }];   // the heat ladder samples at once
     // The heat ladder's 1 s timer (hle_nvn.c dm_heat_timer_tick; heat-ladder.md §7.1): it samples while no frames come (loads, the progress screen), and nothing while the app is away

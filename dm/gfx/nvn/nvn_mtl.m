@@ -34133,14 +34133,28 @@ static void present_unpin_done(uint64_t serial) {
 }
 // The present's two pipelines, made together at the first present (and again for a new drawable format): fs, and fs_rcas for Sharpening. Both are made whole through the Metal 4
 // compiler (host_rps) on the present thread, outside the pipeline archive, so a Sharpening picked in the in-game menu later finds its pipeline made and never compiles one inside a present
+static _Atomic uint32_t g_edr_headroom_bits;   // live display EDR headroom (float bits) from front_ios.m / front_mac.m for Auto-HDR & Display P3 (DM_AUTO_HDR=1)
+void mtl_present_edr_headroom(float h) {
+    if (h < 1.0f) h = 1.0f;
+    if (h > 8.0f) h = 8.0f;
+    uint32_t bits; memcpy(&bits, &h, sizeof bits);
+    atomic_store_explicit(&g_edr_headroom_bits, bits, memory_order_relaxed);
+}
+static float present_edr_headroom(void) {
+    uint32_t bits = atomic_load_explicit(&g_edr_headroom_bits, memory_order_relaxed);
+    if (!bits) return 2.0f;
+    float h; memcpy(&h, &bits, sizeof h);
+    return h >= 1.0f ? h : 1.0f;
+}
 static void present_pipeline(MTLPixelFormat format) {
     if (!g_blit_pso || g_blit_fmt != format) {
         NSError *e = nil;
         id<MTLLibrary> lib = host_lib("present", &e);
         if (!lib) MDIE("present shader library did not load %s", e.localizedDescription.UTF8String);
-        g_blit_pso = host_rps(lib, @"vs", @"fs", 1, &format, nil, 1, &e);
+        int edr = format == MTLPixelFormatRGBA16Float;
+        g_blit_pso = host_rps(lib, @"vs", edr ? @"fs_edr" : @"fs", 1, &format, nil, 1, &e);
         if (!g_blit_pso) MDIE("present pipeline failed %s", e.localizedDescription.UTF8String);
-        e = nil; g_rcas_pso = host_rps(lib, @"vs", @"fs_rcas", 1, &format, nil, 1, &e);   // an error when present.metal has no fs_rcas
+        e = nil; g_rcas_pso = host_rps(lib, @"vs", edr ? @"fs_rcas_edr" : @"fs_rcas", 1, &format, nil, 1, &e);   // an error when present.metal has no fs_rcas
         if (!g_rcas_pso) MLOG("[RED] present: no Sharpening pipeline (%s); the present draws without sharpening", e ? e.localizedDescription.UTF8String : "no error given");
         g_blit_fmt = format;
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.supportArgumentBuffers = YES;
@@ -35345,7 +35359,8 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
         tex = present_raw_src(src);
         smooth = aa ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
         if (smooth) { tex = smooth; r[0] = r[1] = 0; }   // the smoothed crop, at the origin of a texture of the window texture's size
-        up = fx ? fx_encode(fx, cb, tex, r, vp, dst.pixelFormat, live, smooth != nil) : nil;
+        MTLPixelFormat fx_pf = (dst.pixelFormat == MTLPixelFormatRGBA16Float) ? MTLPixelFormatBGRA8Unorm : dst.pixelFormat;
+        up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, live, smooth != nil) : nil;
         if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
         tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;
     }
@@ -35392,7 +35407,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     float *uv = uvb.contents; NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     uv[0] = (float)cx / tw; uv[1] = (float)cy / th; uv[2] = (float)cw / tw; uv[3] = (float)ch / th;
     uv[4] = (cx + 0.5f) / tw; uv[5] = (cy + 0.5f) / th; uv[6] = (cx + cw - 0.5f) / tw; uv[7] = (cy + ch - 0.5f) / th;
-    uv[8] = sharp; uv[9] = 1.0f / tw; uv[10] = 1.0f / th; uv[11] = 0;   // fs_rcas: its strength and the step to its neighbours, one source texel (fs reads the first 8)
+    uv[8] = sharp; uv[9] = 1.0f / tw; uv[10] = 1.0f / th; uv[11] = (dst.pixelFormat == MTLPixelFormatRGBA16Float) ? present_edr_headroom() : 0.0f;   // fs_rcas / fs_edr: strength, texel step, and EDR headroom
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
     MTLResourceID srid = g_blit_samp.gpuResourceID;
     uint64_t uaddr = uvb.gpuAddress;

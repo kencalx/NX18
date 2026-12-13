@@ -117,3 +117,61 @@ fragment float4 fs_rcas(V in [[stage_in]], texture2d<float> t [[texture(0)]], sa
     // Resolve
     return float4((lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f), ee.a);
 }
+
+// Auto-HDR (EDR) & Display P3 output (Ounce + mode, DM_AUTO_HDR=1): linearize perceptual sRGB, map Rec.709 -> Display P3
+// with a subtle wide-gamut expansion (white point invariant), and smoothly lift bright highlights above 0.65 linear up to min(headroom, 3.0).
+static float3 srgb_to_linear(float3 c) {
+    c = max(c, 0.0f);
+    float3 lo = c / 12.92f;
+    float3 hi = pow((c + 0.055f) / 1.055f, 2.4f);
+    return select(hi, lo, c <= 0.04045f);
+}
+static float3 rec709_to_p3(float3 c) {
+    return float3(
+        0.8224621f * c.r + 0.1775380f * c.g,
+        0.0331941f * c.r + 0.9668058f * c.g,
+        0.0170827f * c.r + 0.0723974f * c.g + 0.9105199f * c.b
+    );
+}
+static float3 auto_hdr_p3(float3 srgb, float headroom) {
+    float3 lin = srgb_to_linear(srgb);
+    float3 p3 = max(mix(rec709_to_p3(lin), lin, 0.20f), 0.0f);
+    float peak = clamp(headroom, 1.0f, 3.0f);
+    float Y = dot(p3, float3(0.2289746f, 0.6917385f, 0.0792869f));
+    float t = saturate((Y - 0.65f) / 0.35f);
+    float boost = 1.0f + (peak - 1.0f) * (t * t);
+    return p3 * boost;
+}
+fragment float4 fs_edr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
+    float2 uv = in.uv * c.rect.zw + c.rect.xy;
+    float2 size = float2(t.get_width(), t.get_height());
+    float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;
+    float4 col;
+    if (step.x < 1.001 && step.y < 1.001) {
+        col = t.sample(s, clamp(uv, c.edge.xy, c.edge.zw));
+    } else {
+        float2 inv_size = 1.0 / size, p = uv * size;
+        float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;
+        float3 px, wx, py, wy;
+        minify_axis(step.x, p.x, lo.x, hi.x, inv_size.x, px, wx);
+        minify_axis(step.y, p.y, lo.y, hi.y, inv_size.y, py, wy);
+        col = wy.x * sample_row(t, s, px, wx, py.x);
+        if (wy.y > 0.0) col += wy.y * sample_row(t, s, px, wx, py.y);
+        if (wy.z > 0.0) col += wy.z * sample_row(t, s, px, wx, py.z);
+    }
+    return float4(auto_hdr_p3(col.rgb, c.k.w), col.a);
+}
+fragment float4 fs_rcas_edr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
+    float2 u = clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw), dx = float2(c.k.y, 0), dy = float2(0, c.k.z);
+    float4 ee = t.sample(s, u);
+    float3 e = ee.rgb;
+    float3 b = t.sample(s, clamp(u - dy, c.edge.xy, c.edge.zw)).rgb, h = t.sample(s, clamp(u + dy, c.edge.xy, c.edge.zw)).rgb;
+    float3 d = t.sample(s, clamp(u - dx, c.edge.xy, c.edge.zw)).rgb, f = t.sample(s, clamp(u + dx, c.edge.xy, c.edge.zw)).rgb;
+    float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    float3 hitMin = min(mn4, e) / (4.0f * mx4 + 1e-5f);
+    float3 hitMax = (1.0f - max(mx4, e)) / (4.0f * mn4 - 4.0f - 1e-5f);
+    float3 lobe3 = max(-hitMin, hitMax);
+    float lobe = max(-FSR_RCAS_LIMIT, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0f)) * c.k.x;
+    float3 rgb = (lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f);
+    return float4(auto_hdr_p3(rgb, c.k.w), ee.a);
+}

@@ -50,14 +50,18 @@ extension LauncherModel {
     // Customize's groups: the rows a preset sets, the other choices, and the Troubleshooting section's rows, drawn only while one of them differs from its default so a saved
     // workaround stays visible (presets-first P6; "Performance" is the section's name in an older list). Rows on the main page or the Controls page are not repeated
     static func isTrouble(_ s: Setting) -> Bool { s.sectionTitle == "Troubleshooting" || s.sectionTitle == "Performance" }
+    static let gateOuncePlus: Set<String> = ["DM_AUTO_HDR", "DM_NVN_NATIVE_SCALE"]
     var gateCustomizeGroups: [(title: String, note: String, rows: [Setting])] {
         let onMain = Set(Self.gateQuickFirst + Self.gateQuickSecond + Self.gateMods + Self.gateTouch + Self.gateController)
         let rest = gateRows.filter { !onMain.contains($0.env) }
-        let preset = rest.filter { $0.preset != nil }
-        let troubleAll = rest.filter { $0.preset == nil && Self.isTrouble($0) }
+        let ounce = rest.filter { Self.gateOuncePlus.contains($0.env) }
+        let preset = rest.filter { !Self.gateOuncePlus.contains($0.env) && $0.preset != nil }
+        let troubleAll = rest.filter { !Self.gateOuncePlus.contains($0.env) && $0.preset == nil && Self.isTrouble($0) }
         let trouble = troubleAll.contains { !$0.isDefault(values[$0.env] ?? $0.def) } ? troubleAll : []
-        let other = rest.filter { $0.preset == nil && !Self.isTrouble($0) }
-        return [("Picture and performance", customOn ? "Your own, in Custom" : "Change these in Custom", preset), ("Other choices", "Additional settings", other),
+        let other = rest.filter { !Self.gateOuncePlus.contains($0.env) && $0.preset == nil && !Self.isTrouble($0) }
+        return [("Picture and performance", customOn ? "Your own, in Custom" : "Change these in Custom", preset),
+                ("Ounce +", "Display enhancements", ounce),
+                ("Other choices", "Additional settings", other),
                 ("Troubleshooting", "You changed one of these. Choose it to go back", trouble)].filter { !$0.rows.isEmpty }
     }
     func optionLabel(_ s: Setting, _ v: String) -> String { s.options?.first { $0[0] == v }?[1] ?? v }
