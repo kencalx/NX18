@@ -218,8 +218,15 @@ static int sw2_mode(void) {
     int m = atomic_load_explicit(&g_sw2_mode, memory_order_relaxed);
     if (m >= 0) return m;
     const char *e = getenv("DM_SW2_MODE"); int unread = -1;
+#ifdef DM_GAME_SW2_MODE
+    m = (e && *e) ? sw2_mode_value(e) : DM_GAME_SW2_MODE;
+#else
     m = sw2_mode_value(e);
-    if (atomic_compare_exchange_strong(&g_sw2_mode, &unread, m) && m) LOG("pl::IsRunningOnOunce: yes, a Switch 2 (DM_SW2_MODE=%s, experimental)", e);
+#endif
+    if (atomic_compare_exchange_strong(&g_sw2_mode, &unread, m) && m) {
+        if (e && *e) LOG("pl::IsRunningOnOunce: yes, a Switch 2 (DM_SW2_MODE=%s, experimental)", e);
+        else LOG("pl::IsRunningOnOunce: yes, a Switch 2 (profile sw2_mode)");
+    }
     return m;
 }
 HLE_FORCE("_ZN2nn2pl16IsRunningOnOunceEv", "running on Switch 2: no (DM_SW2_MODE: yes)", unsigned, h_pl_IsOunce, void) { return (unsigned)sw2_mode(); }

@@ -338,6 +338,8 @@ def header_one(g):
     ckm = 0 if ck_s == 'off' else int(ck_s)
     ffs = g.get('fps_fixed_at_start', 'off')   # the game takes its frame rate once at start (a patch chooses it from the target then): no cap can lower it mid-game, so the Low Power Mode row is not offered (settings.tsv)
     if ffs not in ('on', 'off'): sys.exit(f'{g.id}: fps_fixed_at_start must be on or off: {ffs}')
+    sw2m = g.get('sw2_mode', 'off')   # answer nn::pl::IsRunningOnOunce as true (Switch 2) by default (hle_sdk16.c sw2_mode; DM_SW2_MODE=0 / =1 overrides): on / off
+    if sw2m not in ('on', 'off'): sys.exit(f'{g.id}: sw2_mode must be on or off: {sw2m}')
     fgt = g.get('framegen_tested', 'off')   # frame generation checked on a real screen for this game (the launcher's Frame generation row drops its caution, settings.py): on / off
     if fgt not in ('on', 'off'): sys.exit(f'{g.id}: framegen_tested must be on or off: {fgt}')
     prp = g.get('present_repeat', 'off')   # the present repeat on by default (nvn_present_repeat.inc rep_on; DM_PRESENT_REPEAT=1 / =0 overrides): on / off
@@ -448,6 +450,7 @@ def header_one(g):
          *([f'#define DM_GAME_SHARED_FONT_TTF {int(sf == "ttf")}'] if g.get('shared_font', '') else []),   # without the key the host decides by the SDK version (hle_sdk16.c)
          f'#define DM_GAME_PAD_LAYOUT {("simple", "full", "touch").index(pl)}',
          f'#define DM_GAME_OPMODE {int(om == "console")}',
+         f'#define DM_GAME_SW2_MODE {int(sw2m == "on")}',
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
          f'#define DM_GAME_TEX_FLUSH_UPLOAD {int(tfu == "on")}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
