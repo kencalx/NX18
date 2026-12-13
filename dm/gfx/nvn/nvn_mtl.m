@@ -8504,6 +8504,58 @@ static void lossy_note(const tex_t *t, id<MTLTexture> mt, int why) {
 // Ounce + Phase 2: host-side NVN native-resolution scaling (DM_NVN_NATIVE_SCALE).
 // Scales eligible 2D render targets by a uniform factor S > 1.0 (default 1.5x on iOS to match ~1320p native display height safely within jetsam RT budgets, 2.0x on macOS;
 // or an explicit float in [1.0, 3.0]), scales viewports/scissors/blits/presents, populates Ryujinx support_buf render_scale[], and downsamples CPU readbacks.
+// Sizes written as storage images by shaders (e.g. Unreal Engine 5 compute lighting/post passes, which compute integer imageStore coordinates at 1x) are kept at 1x across all
+// render targets of that size (avoiding mixed-scale passes) and persisted per game to ounce_img_1x.tsv beside the save directory.
+#define NS_IMG_1X_MAX 64
+static struct { uint32_t w, h; } g_ns_img_1x[NS_IMG_1X_MAX];
+static _Atomic int g_ns_img_1x_n;
+static pthread_mutex_t g_ns_img_1x_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString *ns_img_1x_path(void) {
+    const char *save = getenv("DM_SAVE");
+    return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"ounce_img_1x.tsv"] : nil;
+}
+static inline int ns_img_1x_has(uint32_t w, uint32_t h) {
+    int n = atomic_load_explicit(&g_ns_img_1x_n, memory_order_acquire);
+    for (int i = 0; i < n; i++) if (g_ns_img_1x[i].w == w && g_ns_img_1x[i].h == h) return 1;
+    return 0;
+}
+static void ns_img_1x_load(void) {
+    NSString *path = ns_img_1x_path();
+    if (!path) return;
+    FILE *f = fopen(path.fileSystemRepresentation, "r");
+    if (!f) return;
+    uint32_t w = 0, h = 0; int loaded = 0;
+    pthread_mutex_lock(&g_ns_img_1x_mu);
+    while (fscanf(f, "%u %u", &w, &h) == 2) {
+        int n = atomic_load_explicit(&g_ns_img_1x_n, memory_order_relaxed);
+        int dup = 0; for (int i = 0; i < n; i++) if (g_ns_img_1x[i].w == w && g_ns_img_1x[i].h == h) { dup = 1; break; }
+        if (!dup && w && h && n < NS_IMG_1X_MAX) {
+            g_ns_img_1x[n].w = w; g_ns_img_1x[n].h = h;
+            atomic_store_explicit(&g_ns_img_1x_n, n + 1, memory_order_release);
+            loaded++;
+        }
+    }
+    pthread_mutex_unlock(&g_ns_img_1x_mu);
+    fclose(f);
+    if (loaded) MLOG("Ounce +: loaded %d 1x storage-image size(s) from ounce_img_1x.tsv", loaded);
+}
+static void ns_img_1x_add(uint32_t w, uint32_t h, const char *sh_key, int stage) {
+    if (!w || !h || ns_img_1x_has(w, h)) return;
+    pthread_mutex_lock(&g_ns_img_1x_mu);
+    int n = atomic_load_explicit(&g_ns_img_1x_n, memory_order_relaxed);
+    for (int i = 0; i < n; i++) if (g_ns_img_1x[i].w == w && g_ns_img_1x[i].h == h) { pthread_mutex_unlock(&g_ns_img_1x_mu); return; }
+    if (n < NS_IMG_1X_MAX) {
+        g_ns_img_1x[n].w = w; g_ns_img_1x[n].h = h;
+        atomic_store_explicit(&g_ns_img_1x_n, n + 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_ns_img_1x_mu);
+    NSString *path = ns_img_1x_path();
+    if (path) {
+        FILE *f = fopen(path.fileSystemRepresentation, "a");
+        if (f) { fprintf(f, "%u\t%u\n", w, h); fclose(f); }
+    }
+    MLOG("Ounce +: keeping %ux%u render targets at 1x (shader %s stage %d writes storage image; saved to ounce_img_1x.tsv)", w, h, sh_key ? sh_key : "?", stage);
+}
 static float g_native_scale = 1.0f;
 static int g_native_scale_init = 0;
 static inline float nvn_native_scale_val(void) {
@@ -8523,7 +8575,10 @@ static inline float nvn_native_scale_val(void) {
         if (end && end != e && v > 1.0f) s = v > 3.0f ? 3.0f : v;
     }
     g_native_scale = s;
-    if (s > 1.0f) MLOG("Ounce + native resolution scaling: %.2fx (DM_NVN_NATIVE_SCALE=%s)", (double)s, e);
+    if (s > 1.0f) {
+        MLOG("Ounce + native resolution scaling: %.2fx (DM_NVN_NATIVE_SCALE=%s)", (double)s, e);
+        ns_img_1x_load();
+    }
     return s;
 }
 static inline float tex_native_scale(const tex_t *t, int packaged) {
@@ -8546,6 +8601,7 @@ static inline float tex_native_scale(const tex_t *t, int packaged) {
     uint32_t w = t->d.width, h = t->d.height;
     if (w < 160 || h < 90 || w > 3840 || h > 2160) return 1.0f;
     if (w == h && (w & (w - 1)) == 0) return 1.0f;   // keep square power-of-two shadow maps and reflection probes at 1x
+    if (ns_img_1x_has(w, h)) return 1.0f;            // keep sizes written via storage imageStore at 1x (e.g. UE5 compute scene targets)
     return s;
 }
 static inline double tex_scale_x(const tex_t *t, id<MTLTexture> mt) {
@@ -26496,8 +26552,11 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             if (ns_on && ns_nimg < 16) {
                 float sc = (real && t && tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.d.width && t.width != g_treg[tid].t.d.width) ? (float)t.width / (float)g_treg[tid].t.d.width : 1.0f;
                 ns_img_sc[ns_nimg++] = sc;
-                // Ounce + diagnostic: a scaled texture bound as a storage image. A shader's image coordinates and its dispatch are the game's (1x), so it reaches only part of the
-                // scaled texture (Ryujinx keeps such textures at 1x, TextureBindingsManager's blacklist). Quiet while no scaled texture is bound so; at most 8 lines
+                // Ounce + storage-image blacklist: a shader writing a scaled texture via imageStore uses 1x integer coordinates and dispatch bounds, filling only the top-left 1/S
+                // corner (e.g. UE5 compute passes in FFR). Record that (w, h) to keep all render targets of that size at 1x and persist it to ounce_img_1x.tsv for future runs.
+                if (sc > 1.01f && (b->rw || b->atom)) {
+                    ns_img_1x_add(g_treg[tid].t.d.width, g_treg[tid].t.d.height, sh->key, nvn_stage);
+                }
                 if (sc > 1.01f) { static int n_simg; if (n_simg++ < 8) MLOG("Ounce + scaled image #%d: shader %s stage %d slot %d %s ser=%llu %ux%u->%lux%lu (fmt=%#x flags=%#x tgt=%d)", n_simg, sh->key, nvn_stage, reg,
                     b->rw || b->atom ? "written" : "read", (unsigned long long)g_treg[tid].t.serial, g_treg[tid].t.d.width, g_treg[tid].t.d.height, (unsigned long)t.width, (unsigned long)t.height,
                     g_treg[tid].t.d.format, g_treg[tid].t.d.flags, g_treg[tid].t.d.target); }
