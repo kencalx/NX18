@@ -1703,3 +1703,18 @@ How to credit upstream work in a commit:
 | `8340413c` | `cb58c93e5` | seedds, with Denis Golovachev | `regress.py` counts a route's seconds from the first presented frame, startup bounded on its own; smoke baselines are version 3 and recorded again |
 | `f64ae03e` | `5df3dbe88` (PR #2943), with the maps of `c075ab26d`, `54e57a7c8` and `db970cc09` | seedds, with gino8080, Aleksei Iatsiuk, kleo-silva and rmsa5 | A BAHS entry counts only in a slot of the archive's binary record array: descriptor-shaped payload gives no shader. Held at the 12-02 sync, on since the owner's files showed all six rows false; the maps of Donkey Kong Bananza, Mario Kart World, Ocarina of Time and Splatoon Raiders refreshed |
 | `50225c51` | `1a54371cf` (its cover reading) | seedds, with anotherchy and Corvux | The single-stage cover reads an NVN2 pixel shader's input map at its SPH, the code area's start (`pixel_input_cover`); Pokémon Pokopia's and Star Fox's pair tables split again |
+| `a29dac502` | `be018e4..20f78df93` (81 profiles) | seedds | 81 compatible NVN/NVN2 game profiles (79 top-level titles plus 2 LUNAR Remastered Collection sub-programs) with unpacked `pso_manifest.tsv` and `tables_from split`; upstream's results only, not run on NX 18 |
+| `a29dac502` | `4d4db1582` | seedds, with FifteenPen | `nn::oe::IsTensorRtSupported` hooked in `hle_oe.c` and answered 0 (no TensorRT) |
+| `a29dac502` | `79c22ce40` (`svcExitProcess` half) | seedds, with Stephen Schloesser | `svcExitProcess` (`0x07`) routes through `dm_host_shutdown("svcExitProcess")` for clean archive/save teardown (the `sa_len` half not taken: NX 18 has no offline socket layer) |
+| `a29dac502` | `b9be94f7b` | seedds | `CreateThread` (`svc 0x08`) inherits the creator's `FPCR` and `FPSR` into the new thread |
+| `a29dac502` | `be3c24bff` | seedds | Host backtrace symbolization looks up return addresses with `ra - 1` so noreturn calls attribute to their caller (`crash.c`, `hle_thread.c`, `t_crash_bt`) |
+| `a29dac502` | `551a60fd7` | seedds, with FifteenPen | `StartOutputStream`/`StartOutputStreams` signal the bound event on start when the queue has room (`os_start_one`) |
+| `a29dac502` | `8db1a3f01` | seedds | `pull_device` returns AudioOut guest buffers with short leftover tails at any callback cadence (both direct and 6-to-2 downmix paths) |
+| `a29dac502` | `fd1c065f0` (test only) | seedds | Live AudioOut notifier QoS check in `t_audio_stats.c` (NX 18's `event_notify` already set `QOS_CLASS_USER_INTERACTIVE` by default) |
+| `a29dac502` | `42fe51ed3` | seedds, with Butterbot | Packed `D24S8` texture-to-buffer readbacks split depth/stencil copies and repack via `pack_d24s8.metal` (`copy_d24s8_to_buffer`, `t_nvn_d24s8_copy`) |
+| `a29dac502` | `f1600c814` | seedds | Three-component `RGB8`/`RGB16`/`RGB32` textures widened on CPU upload and GPU-converted via `rgb3_conv.metal` while keeping NX 18's native 3-component buffer-texture path |
+| `a29dac502` | `70058828b` | seedds | `ue_fixed_rate.py` resolves `GEngine` through the `adrp` using the same slot |
+| `a29dac502` | `4ed125099` | seedds | `ue_region.py` follows linker `b` veneers and `ue_malloc.py` widens its constructor scan |
+| `a29dac502` | `a961e7760` | seedds, with ggarcia0 | `ue_region.py` recognizes Switch 2 `SageVirtualAddressSpaceSize` |
+| `a29dac502` | `b7714b5b9` | seedds | `ue_cvar.py` matches UE 5.5/5.6 cvar constructors (name in `x2`) and enables 60 fps in Professor Layton (`01007E301AA90000`) |
+| `a29dac502` | `ea1391a76` | seedds | Unity 6 NVN single-vblank pacing (`unity_fps.py`, `hle_fpslock.c`) and precise `vsync_sleep_until` fallback timer (`hle_sdk16.c`) |
