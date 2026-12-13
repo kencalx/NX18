@@ -31,3 +31,7 @@ sys_resource	0x1000000
 shader_groups	/Data/=data
 shader_note	040013C00E930000 shaders
 depth_mode	zero
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

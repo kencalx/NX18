@@ -16,8 +16,13 @@ On 2026-12-10, iPhone 18 Pro Max (`Apple A20 Pro`, developer build `RE26-K385`, 
 
 The values and exact build IDs are in [game.tsv](game.tsv).
 
+## Frame rate
+
+The profile defaults to 60 fps (`fps_target 60`, ported from upstream seedds/nxnative b7714b5b9). The shared Unreal matcher (`ue_cvar.py`) finds `t.MaxFPS` (`main+0x9fd7ac0`), `rhi.SyncInterval` (`main+0xa021fb8`) and `r.Streaming.PoolSize` (`main+0x9ffa1b0`) by their registered names, without build IDs; `hle_fpslock.c` then raises `t.MaxFPS` from 30 to 60 on the game and render threads (`DM_FPS_TARGET=0` gives the stock 30 fps). The game already sets present interval 1 and steps by elapsed time. Upstream measured this on 2026-12-10 on an Apple M6 Mac: 59.8–60.0 fps (16.7 / 17.0–17.3 ms frame time p50 / p95) on setup, the title screen and file select, the opening movie, and the Chapter 1 Steam Bison scene, with the game at normal speed (subtitle cues at the same wall-clock times as at 30 fps) across 30,000+ frames. Not yet checked in NX 18 on the Mac or the iPhone (current: the iPhone note above is at stock 30 fps). [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+
 ## Found on this game
 
+- Resolved: `ue_cvar.py` missed UE 5.5/5.6 out-of-line `TAutoConsoleVariable<T>` constructors. The static initializers pass `(this=x0, flags=w1, name=x2, &default=x3, help=x4)` to `bl` constructors (`main+0x881e0` for `float`, `main+0x5b050` for `int32`), with the name in `x2` rather than `x1` and `x0` sometimes an offset from a callee-saved base (`x19`). [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
 - Unreal Engine 5.5+ registers `nvn.NumBufferedFrames` (`2`) with `adrp + add x2` for the name and `adrp + add x3` for the integer (`main+0x34c99ac`), rather than `(x1, x2)`. `dm/tools/ue_ring.py` now recognizes both register pairs so `rewrite_main` reports `no ring of 3` without a false `[RED]` line.
 - Nineteen compute shaders spilled their `c[2]` `imageBuffer` descriptor words to thread-local memory (`22` accesses total), and `dmsh_xlate` previously classified `c[2]` image offsets `0x120..0x158` as texture slots `32..39` instead of image slots `0..7` (producing 68,031 unanswered `Texture2D` fallback notes). `BindlessLocalMemory.cs` and `dmsh_xlate/Program.cs` now recover all 22 `imageBuffer` accesses and resolve `c[2]` image-handle type queries from the shader's image instructions.
 

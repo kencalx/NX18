@@ -27,3 +27,7 @@ stdalloc_cap	0x40000000
 depth_mode	zero
 shader_groups	/Data/=data /.nrr/=nrr /nro/=nro /.nrs/=nrs
 shader_note	LEGO® Voyagers shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Unreal Engine 4 / 5's engine address region in main, found by the engine's own code, without a build ID: patch_nso.py puts observation gate OBS_UE_REGION on the store of the
 region's size right before nninitStartup reserves it, and the host gives the region what the alias region has room for there (dm/host/hle_svc.c "Unreal's engine region"). The
-engine reserves 62 GB by default (16 GB in Unreal Engine 4.18), sized for the Switch's 64 GB alias region. -SwitchVirtualAddressSpaceSize= sets the size, but it is no general way
-to give it: UE 4.26's nninitStartup reserves the region only when the option is absent (its size variable is also its "reserved" flag; Pikmin 4), so the base stays 0 with it.
+engine reserves 62 GB by default (16 GB in Unreal Engine 4.18), sized for the Switch's 64 GB alias region. -SwitchVirtualAddressSpaceSize= (or -SageVirtualAddressSpaceSize= on Switch 2 Sage
+builds) sets the size, but it is no general way to give it: UE 4.26's nninitStartup reserves the region only when the option is absent (its size variable is also its "reserved" flag; Pikmin 4), so the base stays 0 with it.
 
 The chain, each link unique or nothing is gated:
-- the option's name, "SwitchVirtualAddressSpaceSize" (ASCII), in ro: a main without it has no engine region of this kind;
-- nninitStartup, the defined symbol: a b to the engine's function, or that function itself, whose bounds the FDEs give;
-- in that function, the one bl to the PLT stub of nn::os::AllocateAddressRegion(uintptr_t *, size_t) whose straight-line code (back to the branch before it) sets x0 to the region's
+- the option's name, "SwitchVirtualAddressSpaceSize" or "SageVirtualAddressSpaceSize" (ASCII), in ro: a main without either has no engine region of this kind;
+- nninitStartup, the defined symbol: a b to the engine's function (through chained b linker range-extension thunks in >128 MB .text mains: Stellar Blade), or that function
+  itself, whose bounds the FDEs give;
+- in that function, the one bl to the PLT stub (directly or through a b veneer) of nn::os::AllocateAddressRegion(uintptr_t *, size_t) whose straight-line code (back to the branch before it) sets x0 to the region's
   base variable (adrp + add, or a mov of one) and stores the size in the word after it, the region's size variable: the last str xS, [xB, #lo + 8] before the call. x1 at the call
   is that size (S = 1, or x1 and xS set from one constant), and nothing after the store writes x1. The gate goes on the store, the register S passed in the gate number's upper bits.
 The forms found: a csel of the default and the option's size rounded up to 4 KB, then str x1 (Unreal Engine 4.27 and 5: DRAGON QUEST VII Reimagined, OCTOPATH TRAVELER 0,
@@ -18,7 +19,7 @@ Usage on its own: ue_region.py <module>... (what the chain finds in each)"""
 import bisect, re, struct, sys, os
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
 
-OPTION = b'SwitchVirtualAddressSpaceSize'
+OPTIONS = (b'SwitchVirtualAddressSpaceSize', b'SageVirtualAddressSpaceSize')   # Sage: Switch 2 builds (Persona 3 Reload, Stellar Blade)
 ALLOCATE = '_ZN2nn2os21AllocateAddressRegionEPmm'
 
 def branch(ins):
@@ -102,7 +103,7 @@ def find(img, text_end, ro_off, data_off):
     text_end = max(0, min(text_end, n)) & ~3
     data_off = max(0, min(data_off, n))
     ro_off = max(0, min(ro_off, data_off))
-    if img.find(OPTION, ro_off, data_off) < 0: return None, None, None, 'no engine region option'
+    if not any(img.find(o, ro_off, data_off) >= 0 for o in OPTIONS): return None, None, None, 'no engine region option'
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from nso_syms import defined
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
@@ -115,6 +116,12 @@ def find(img, text_end, ro_off, data_off):
     if not stubs: return None, None, None, '[RED] Unreal\'s engine region option but no nn::os::AllocateAddressRegion import'
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     target = lambda a: a + (((word(a) & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
+    def follow_b(a):
+        """a, or where the chain of unconditional b at a ends: the linker's range-extension thunks (Stellar Blade's 198.5 MB .text: nninitStartup b 0x7faac5c, b 0x87cade0)"""
+        trail = set()
+        while 0 <= a <= text_end - 4 and a % 4 == 0 and a not in trail and word(a) >> 26 == 0x05:
+            trail.add(a); a = target(a)
+        return a
     # Function starts: the targets of every bl and the defined symbols. A function here runs from its start to the next one (many have no FDE: DRAGON QUEST VII Reimagined's
     # nninitStartup is not among the 32,152 functions its FDEs describe)
     starts = {o for o, s in syms.values() if s and 0 <= o < text_end and o % 4 == 0}
@@ -125,16 +132,16 @@ def find(img, text_end, ro_off, data_off):
             if 0 <= t < text_end: starts.add(t)
     starts = sorted(starts)
     end = lambda a: starts[bisect.bisect_right(starts, a)] if bisect.bisect_right(starts, a) < len(starts) else text_end
-    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6) or calls it first (DRAGON QUEST XI S, 4.18): the function itself and those it jumps to or calls
+    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6; through a linker range-extension thunk in >128 MB mains such as Stellar Blade) or calls it first (DRAGON QUEST XI S, 4.18): the function itself and those it jumps to or calls
     entry = sym[0]
     if not 0 <= entry <= text_end - 4 or entry % 4: return None, None, None, f'[RED] Unreal\'s engine region: nninitStartup at {entry:#x} is outside text'
     sym_end = min(text_end, entry + max(0, sym[1]))
-    raw_fns = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, sym_end, 4) if word(a) >> 26 == 0x25]
+    raw_fns = [follow_b(entry)] if word(entry) >> 26 == 0x05 else [entry] + [follow_b(target(a)) for a in range(entry, sym_end, 4) if word(a) >> 26 == 0x25]
     fns = [f for f in raw_fns if 0 <= f <= text_end - 4 and f % 4 == 0]
     found, why = [], []
     for start in fns:
         for p in range(start, end(start), 4):
-            if word(p) >> 26 != 0x25 or target(p) not in stubs: continue
+            if word(p) >> 26 != 0x25 or follow_b(target(p)) not in stubs: continue
             got, no = size_store(img, p, start, md)
             if got: found.append((p, start, *got))
             else: why.append(f'{p:#x}: {no}')

@@ -10,8 +10,10 @@
 
 static void *(*jobs[32])(void *);
 static void *args[32];
-static int njobs, sleeps, observed_signal;
-static uint64_t clock_ns;
+static int njobs, sleeps, observed_signal, sleep_slack_pct;
+static uint64_t clock_ns, job_t0_ns;
+static uint64_t tick_times[8];
+static int nticks;
 typedef struct { uint32_t wh, rh; } test_event;
 static test_event *observe;
 static void destroy_event(test_event *ev);
@@ -23,13 +25,16 @@ static int test_detach(pthread_t th) { (void)th; return 0; }
 static int test_sleep(const struct timespec *ts, struct timespec *left) {
     (void)left;
     // Bound an old worker that incorrectly follows a replacement event: inspect
-    // its first tick, then destroy the replacement so even that worker can exit.
-    if (sleeps++ && observe && observe->wh) {
+    // it on the second tick's sleep (once tick 1's 16.67 ms deadline converged and
+    // ticked), then destroy the replacement so even that worker can exit.
+    if (clock_ns >= job_t0_ns + 16646666ull && observe && observe->wh) {
         g_lock(); observed_signal |= ((event_t *)h_get(observe->wh, O_EVENT_W))->signaled; g_unlock();
         destroy_event(observe);
     }
-    assert(sleeps < 4);
-    clock_ns += (uint64_t)ts->tv_sec * 1000000000ull + ts->tv_nsec;
+    sleeps++;
+    assert(sleeps < 48);   // vsync_sleep_until converges on each deadline in several steps
+    uint64_t req = (uint64_t)ts->tv_sec * 1000000000ull + ts->tv_nsec;
+    clock_ns += req + (sleep_slack_pct ? req * (uint64_t)sleep_slack_pct / 100 : 0);   // macOS-like timer slack when set
     return 0;
 }
 #define pthread_create test_create
@@ -87,7 +92,7 @@ static int signalled(test_event *ev) {
 }
 static void run_job(int i) {
     void *guest = pthread_getspecific(g_keythr); pthread_setspecific(g_keythr, NULL);
-    sleeps = 0; jobs[i](args[i]);
+    sleeps = 0; job_t0_ns = clock_ns; jobs[i](args[i]);
     pthread_setspecific(g_keythr, guest);
 }
 static void duplicate(void) {
@@ -179,11 +184,34 @@ static void purchased_event(void) {
     finish(); init_all(); finish(); init_app(&marker);
     assert(get() && g_nse == 1 && !signalled(get())); finish();
 }
+static void vsync_precise_pacing(void) {
+    // Under macOS-like +25% nanosleep slack, vsync_sleep_until still lands within 20 us of each 60 Hz deadline
+    // (never past it, so the next interval does not shrink below 15 ms), and a stall past next fires no back-to-back ticks.
+    sleep_slack_pct = 25;
+    clock_ns = 1000000000ull;
+    uint64_t period = 1000000000ull / 60, next = clock_ns + period;
+    nticks = 0;
+    for (int i = 0; i < 6; i++) {
+        sleeps = 0;
+        vsync_sleep_until(next);
+        tick_times[nticks++] = clock_ns;
+        if (i == 3) clock_ns += 30000000ull;   // a 30 ms stall after tick 3
+        next += period; uint64_t after = clock_ns; if (after >= next) next = after + period;   // as vsync_thread
+    }
+    for (int i = 1; i <= 3; i++) {
+        uint64_t dt = tick_times[i] - tick_times[i - 1];
+        assert(dt >= period - 40000ull && dt <= period + 40000ull);
+    }
+    assert(tick_times[4] - (tick_times[3] + 30000000ull) >= period - 40000ull);   // a full period after the stall
+    uint64_t dt5 = tick_times[5] - tick_times[4];
+    assert(dt5 >= period - 40000ull && dt5 <= period + 40000ull);
+    sleep_slack_pct = 0;
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     struct rlimit lim = {0, 0}; setrlimit(RLIMIT_CORE, &lim);
-    void (*tests[])(void) = {duplicate, capacity, reuse, rebind, host_signal, copied_read_end, purchased_event};
-    const char *names[] = {"duplicate vi registration", "rapid vi event replacement", "storage and handle reuse by another service", "vi rebind at reused storage", "host skip and guest lazy binding", "copied read end of a bound event", "offline purchased-item watcher"};
+    void (*tests[])(void) = {duplicate, capacity, reuse, rebind, host_signal, copied_read_end, purchased_event, vsync_precise_pacing};
+    const char *names[] = {"duplicate vi registration", "rapid vi event replacement", "storage and handle reuse by another service", "vi rebind at reused storage", "host skip and guest lazy binding", "copied read end of a bound event", "offline purchased-item watcher", "vsync timer pacing under timer slack"};
     int failed = 0;
     for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) {
         pid_t pid = fork(); assert(pid >= 0);

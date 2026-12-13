@@ -27,3 +27,7 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 # The NPDM declares no virtual-address memory resource.
 sys_resource	0x0
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

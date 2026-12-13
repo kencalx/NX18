@@ -30,3 +30,7 @@ sys_resource	0x0
 # ---- Shader split ----
 shader_groups	/023/=023 /097/=097 /095/=095 /096/=096 /nro/=nro /system/=system /.nrr/=nrr
 shader_note	Castlevania Dominus Collection shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

@@ -46,3 +46,7 @@ sys_resource	0x4800000
 # ---- Shader split ----
 shader_groups	/Banc/=banc /TexToGo/=textogo /Sound/=sound /UI/=ui /Pack/=pack /Model/=model /Voice/=voice /Phive/=phive /Bake/=bake /TerrainArc/=terrainarc /Cave/=cave /Effect/=effect /Logic/=logic /GrassStats/=grassstats /Event/=event /VolumeStats/=volumestats /AS/=as /Component/=component /AnimationEvent/=animationevent /Cull/=cull /Game/=game /CaveBounding/=cavebounding /Sequence/=sequence /CameraAnimation/=cameraanimation
 shader_note	The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

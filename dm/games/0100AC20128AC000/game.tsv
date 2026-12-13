@@ -33,3 +33,7 @@ sys_resource	0x0
 # ---- Shader split ----
 shader_groups	/data/=data /glslc/=glslc
 shader_note	CHRONO CROSS: THE RADICAL DREAMERS EDITION shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

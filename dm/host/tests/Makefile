@@ -374,6 +374,13 @@ stall: $(B)/t_stall
 	$(B)/t_stall $(QUIET)
 $(B)/t_stall: t_stall.c ../stall.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_stall.c t_altstack_stub.c ../crash.c
+# Host return addresses in crash.c's backtrace are named by ra - 1 (a noreturn call that ends a function names its caller, not the next symbol)
+run: crash-bt
+.PHONY: crash-bt
+crash-bt: $(B)/t_crash_bt
+	$(B)/t_crash_bt
+$(B)/t_crash_bt: t_crash_bt.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_crash_bt.c t_altstack_stub.c ../crash.c
 $(B)/t_altstack: t_altstack.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_altstack.c t_altstack_stub.c ../crash.c
 $(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle.h ../dm.h $(GAME_DEP) | $(B)

@@ -30,3 +30,7 @@ shader_note	Risk of Rain 2 shaders
 
 # The right stick aims.
 pad_layout	full
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

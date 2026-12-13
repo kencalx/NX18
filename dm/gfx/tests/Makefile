@@ -1232,6 +1232,11 @@ t_clear_tex: t_clear_tex.m $(MTL_T_DEP)
 .PHONY: check_t_clear_tex
 check_t_clear_tex: t_clear_tex
 	MTL_DEBUG_LAYER=1 ./t_clear_tex
+t_nvn_d24s8_copy: t_nvn_d24s8_copy.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_nvn_d24s8_copy.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_nvn_d24s8_copy
+check_t_nvn_d24s8_copy: t_nvn_d24s8_copy
+	@for enc in 0 1; do DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 ./t_nvn_d24s8_copy || exit $$?; done
 # Consecutive full colour clears in one render pass (clear_tex_batch, DM_NVN_CLEAR_BATCH), on and off, with and without the encoding thread, under Metal validation
 # A texture-pool shader's early-test entry point in pso_desc (DM_NVN_POOL_EARLY), on and off
 t_pool_early: t_pool_early.m $(MTL_T_DEP)

@@ -42,3 +42,7 @@ depth_mode	zero
 # Display pacing applies the cap without changing Unity or the game's code.
 fps_target	60
 present_interval	display
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

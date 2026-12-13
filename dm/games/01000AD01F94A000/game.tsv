@@ -38,3 +38,7 @@ fps_target	60
 # GlobalShaderCache and shaders inline in the cooked exports. The paks use Oodle.
 shader_groups	GlobalShaderCache=global #Engine/=engine #Base/=game
 shader_note	Tony Hawk's™ Pro Skater™ 3 + 4 shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

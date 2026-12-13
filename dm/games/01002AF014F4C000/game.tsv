@@ -34,3 +34,7 @@ depth_mode	zero
 # ---- Shader split ----
 shader_groups	/databin/=databin /patchbin/=patchbin
 shader_note	NINJA GAIDEN 3: Razor's Edge shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

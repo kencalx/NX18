@@ -24,6 +24,8 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+// hle_lifecycle.c's graceful exit; a fixture that includes this file alone still ends the process cleanly on svcExitProcess
+__attribute__((weak)) void dm_host_shutdown(const char *why) { (void)why; _exit(0); }
 #ifndef DM_GAME_APP_CORES
 #define DM_GAME_APP_CORES 0   // the profile's app_cores (game.py), 0 = by the SDK; fixtures with their own profile header lack it
 #endif
@@ -1706,9 +1708,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         regs[0] = 0; regs[1] = v; return 0;
     }
-    case 0x07: // ExitProcess: terminate cleanly rather than returning 0 into post-Finalize code
-        LOG("svc ExitProcess");
-        _exit(0);
+    case 0x07: // ExitProcess(): no arguments; the SDK's exit/_exit path ends with it. Returning 0 would run on into post-Finalize code (nn::diag::Abort, Portal 2's LAN exit)
+        // The graceful exit (dm_host_shutdown) rather than a bare _exit(0): the pipeline archive, the cloud save and DM_HLECOUNT are written as on a quit (upstream 79c22ce40)
+        LOG("svcExitProcess: the guest ended the process");
+        dm_host_shutdown("svcExitProcess");
+        for (;;) pause();   // dm_host_shutdown returns only to a second caller while the first one ends the process
     case 0x21: case 0x22: { // SendSyncRequest / SendSyncRequestWithUserBuffer: raw HIPC is unserved; fail explicitly instead of leaving an empty TLS response
         if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("[RED] SVC %#x (SendSyncRequest*) on unhooked handle %#llx: returning ResultInvalidHandle (0xe401)", num, (unsigned long long)regs[0]); }
         regs[0] = 0xe401; return 0;

@@ -37,3 +37,7 @@ shader_note	ELDEN RING Tarnished Edition shaders
 depth_mode	zero
 # CSFlipper hardcodes a 40 fps spin-wait cap (30 fps handheld) while stepping by real elapsed time (Game.IsVFRMode = 1)
 fps_target	60
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

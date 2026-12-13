@@ -713,6 +713,12 @@ int main(int argc, char **argv) {
         layout_order();
         return 0;
     }
+    // SVC 0x07 ExitProcess: the SDK's exit/_exit path ends with it, and it must end the process rather than return into nn::diag::Abort
+    // (Portal 2's LAN exit, upstream 79c22ce40). A child process checks the exit status: here the weak dm_host_shutdown, _exit(0)
+    { pid_t p = fork(); assert(p >= 0);
+      if (!p) { uint64_t regs[31] = {0}; svc_dispatch(0x07, regs, 0); _exit(99); }
+      int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
     pthread_t threads[8]; uint64_t addresses[8];
     { int x = 0; assert(dm_guest_file_backed(&x, sizeof x) == -1); }   // before the guest's memory is made: not known
     atomic_store(&sweep_in_init, 1);

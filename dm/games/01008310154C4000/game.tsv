@@ -30,3 +30,7 @@ depth_mode	zero
 fps_target	60
 shader_groups	/Data/=data
 shader_note	Shadowrun: Dragonfall - Director's Cut shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

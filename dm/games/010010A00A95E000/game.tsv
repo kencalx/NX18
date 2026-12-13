@@ -38,3 +38,7 @@ shader_note	Sayonara Wild Hearts shaders
 # ---- Graphics ----
 # The game sets near=0 when it initializes NVN. Offline pipeline prebuild uses the same depth convention.
 depth_mode	zero
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

@@ -33,9 +33,13 @@ static const ent T[0x9D] = {
     [0x0D] = E(RG8Unorm), E(RG8Snorm), E(RG8Uint), E(RG8Sint),
     [0x11] = E(RG16Float), E(RG16Unorm), E(RG16Snorm), E(RG16Uint), E(RG16Sint),
     [0x16] = E(RG32Float), E(RG32Uint), E(RG32Sint),
-    // 0x19–0x24 RGB8 / RGB16 / RGB32 three-component: no counterpart for an ordinary texture → 0 (invalid on the Switch too: NVN takes them for buffer textures and vertex
-    // attributes). Buffer textures map them to the three-component formats of the 27 SDKs (nvn_fmt_to_mtl_tbuf below)
-    [0x19] = N, N, N, N, N, N, N, N, N, N, N, N,
+    // 0x19–0x24 RGB8 / RGB16 / RGB32 three-component: Metal has no three-component pixel format for an ordinary texture, so they are substituted with the four-component format of the
+    // same kind (noalpha: a reads as 1). Games do make 2D textures of them (Unrailed 2's RGB32F curve textures, filled by buffer-to-texture copies); the host widens 3 → 4 where bytes
+    // cross into the host texture and packs 4 → 3 where they come back (nvn_mtl.m rgb3_comp_bytes). Buffer textures map them to the three-component formats of the 27 SDKs
+    // (nvn_fmt_to_mtl_tbuf below), and never to these: a widened view would read 12-byte elements 16 bytes apart (nvn_mtl.m tbuf_fmt)
+    [0x19] = SX(RGBA8Unorm), SX(RGBA8Snorm), SX(RGBA8Uint), SX(RGBA8Sint),
+    [0x1D] = SX(RGBA16Float), SX(RGBA16Unorm), SX(RGBA16Snorm), SX(RGBA16Uint), SX(RGBA16Sint),
+    [0x22] = SX(RGBA32Float), SX(RGBA32Uint), SX(RGBA32Sint),
     [0x25] = E(RGBA8Unorm), E(RGBA8Snorm), E(RGBA8Uint), E(RGBA8Sint),
     [0x29] = E(RGBA16Float), E(RGBA16Unorm), E(RGBA16Snorm), E(RGBA16Uint), E(RGBA16Sint),
     [0x2E] = E(RGBA32Float), E(RGBA32Uint), E(RGBA32Sint),

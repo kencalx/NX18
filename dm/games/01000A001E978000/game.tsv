@@ -39,3 +39,7 @@ fps_target	60
 # ---- Shader split ----
 shader_groups	/flamby/=flamby /tonic/=tonic
 shader_note	MIO: Memories in Orbit shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

@@ -48,9 +48,11 @@ void objmap_put(const void *k, void *v) { key = (void *)k; value = v; }
 void *objmap_del(const void *k) { void *v = objmap_get(k); key = value = NULL; return v; }
 static _Atomic int signals;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add(&signals, 1); dispatch_semaphore_signal(released_event); }
+int hle_signal_bound_system_event(void *g) { (void)g; return 1; }   // GetReleasedAudioOutBuffer's re-signal and OutputStream start; release events are counted above
 void hle_bind_system_event(void *g, int c) { (void)g; (void)c; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
-void dm_host_helper_qos(qos_class_t q) { (void)q; }
+// As hle_thread.c's default (DM_HELPER_QOS on, DM_QOS_MAP off): the helper requests its own class, so the release notifier's live class is checked below
+void dm_host_helper_qos(qos_class_t q) { pthread_set_qos_class_self_np(q, 0); }
 static int checks, failures;
 #define CHECK(v, why) do { checks++; if (!(v)) { failures++; printf("FAIL: %s\n", why); } } while (0)
 static int wait_for(dispatch_semaphore_t s) { return !dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 2000000000)); }
@@ -179,10 +181,60 @@ static void check_staging_limit(unsigned channels) {
     CHECK(h_au_Released(out) == &buffer && !h_au_BufCount(out), "stop returns the unstaged block and clears the count");
     h_au_Close(out);
 }
+// A 320-frame guest block against nominal 240-frame (5 ms) callbacks: the partly played block is returned once its tail is copied, so a producer that
+// refills each released descriptor one callback later still keeps the queue fed (upstream found it on Taiko no Tatsujin: Rhythm Festival's two-block queue)
+static void refill_nominal_block(aout_buf *buffer, uint64_t start) {
+    int16_t *pcm = buffer->ptr;
+    for (unsigned i = 0; i < buffer->size / 4; i++) {
+        pcm[i * 2] = replay_sample(start + i);
+        pcm[i * 2 + 1] = -pcm[i * 2];
+    }
+}
+static void check_nominal_callback_refill(void) {
+    enum { CALLBACK_FRAMES = 240, BLOCK_FRAMES = 320 };
+    uint32_t out[16] = {0};
+    uint8_t prm[8] = {0};
+    CHECK(!h_au_OpenDef0(out, prm), "open stereo guest AudioOut");
+    aout *a = ao(out);
+    atomic_store(&a->state, STATE_STARTED);
+    int16_t pcm[2][BLOCK_FRAMES * 2], played[CALLBACK_FRAMES * 2];
+    aout_buf buffers[2] = {
+        {.ptr = pcm[0], .cap = sizeof pcm[0], .size = sizeof pcm[0]},
+        {.ptr = pcm[1], .cap = sizeof pcm[1], .size = sizeof pcm[1]},
+    };
+    uint64_t submitted = 0, consumed = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        refill_nominal_block(&buffers[i], submitted);
+        submitted += BLOCK_FRAMES;
+        CHECK(h_au_Append(out, &buffers[i]), "queue the game's two blocks");
+    }
+    // The producer returns each released descriptor after the following device callback.
+    aout_buf *refill = NULL;
+    unsigned mismatches = 0;
+    for (unsigned i = 0; i < 12; i++) {
+        render_frames(a, CALLBACK_FRAMES, played);
+        atomic_store(&a->st_pending, 0);
+        for (unsigned j = 0; j < CALLBACK_FRAMES; j++, consumed++) {
+            int16_t expected = replay_sample(consumed);
+            mismatches += played[j * 2] != expected || played[j * 2 + 1] != -expected;
+        }
+        if (refill) {
+            refill_nominal_block(refill, submitted);
+            submitted += BLOCK_FRAMES;
+            CHECK(h_au_Append(out, refill), "reuse the released descriptor while its tail is host-owned");
+        }
+        refill = h_au_Released(out);
+    }
+    CHECK(!atomic_load(&a->under_n), "nominal callbacks have enough queued PCM during a one-callback refill delay");
+    CHECK(!mismatches, "nominal callbacks preserve every original PCM sample in order");
+    CHECK(h_au_Played(out) == consumed, "the played count follows PCM consumed, independent of early releases");
+    h_au_Close(out);
+}
 int main(void) {
     setenv("DM_AUDIO", "0", 1); setenv("DM_AUDIO_MUTE", "0", 1);
     check_staging_limit(1);
     check_staging_limit(2);
+    check_nominal_callback_refill();
     replay_device_callbacks(0);
     replay_device_callbacks(1);
     report_entered = dispatch_semaphore_create(0); report_allow = dispatch_semaphore_create(0);
@@ -193,6 +245,10 @@ int main(void) {
     CHECK(render(out, 2000, 1), "PCM and release order at first statistics boundary");
     CHECK(!atomic_load(&callback_io), "callback never enters stdio or its stream lock");
     if (atomic_load(&callback_io)) { h_au_Close(out); return 1; } // old code fails here, without waiting for a helper that never logs
+    // The release above ran the notifier, so it has requested its class: the requested class stays observable even when a launch policy caps the effective priority
+    qos_class_t qos = QOS_CLASS_UNSPECIFIED; int relative_priority = 0;
+    CHECK(!pthread_get_qos_class_np(ao(out)->notify_th, &qos, &relative_priority) && qos == QOS_CLASS_USER_INTERACTIVE,
+          "the release notifier requests interactive QoS (the guest audio thread waiting on it runs interactive)");
     pthread_t logger; CHECK(!pthread_create(&logger, NULL, drain_stats, NULL), "run the watchdog's actual statistics drain");
     CHECK(wait_for(report_entered), "hold the diagnostic writer outside the callback");
     CHECK(render(out, 6000, 1), "a blocked diagnostic writer never stops PCM or guest release events");

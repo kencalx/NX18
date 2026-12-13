@@ -33,3 +33,7 @@ sys_resource	0x6000000
 # ---- Shader split ----
 shader_groups	/=romfs
 shader_note	Xenoblade Chronicles 3 – Nintendo Switch 2 Edition shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

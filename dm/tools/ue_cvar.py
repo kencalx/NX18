@@ -84,9 +84,28 @@ def base_of(word, text_end, r, t):
         if not s <= b < t and (x := branch_target(word(b), b)) is not None and s < x <= t: return None
     return adrp_page(u, s) + (lo or 0)
 
+def _is_cvar_ctor(word, text_end, fn):
+    """True when fn is an out-of-line TAutoConsoleVariable<T> constructor (UE 5.5/5.6: this=x0, flags=w1, name=x2, &default=x3, help=x4): it saves x0 into a callee-saved
+    register xR, makes two blr calls (RegisterConsoleVariable and AsVariable*), then stores x0, the value pointer, into [xR, #0x10]"""
+    if fn is None or not (0 <= fn <= text_end - 4 and fn % 4 == 0): return False
+    saved, blrs = set(), 0
+    for p in range(fn, min(text_end, fn + 0x100), 4):
+        u = word(p)
+        if u in RETS: break
+        if (u & 0xFFE0FFE0) == 0xAA0003E0:   # mov xD, xS
+            d, s = u & 31, (u >> 16) & 31
+            if s == 0 and 19 <= d <= 28 and blrs == 0: saved.add(d)
+        elif (u & 0xFFFFFC1F) == 0xD63F0000 or (u & 0xFE1FF800) == 0xD63F0800:   # blr, blraa/blrab
+            blrs += 1
+        elif blrs >= 2 and (u & 0xFFFFFC1F) == 0xF9000800 and ((u >> 5) & 31) in saved:   # str x0, [xR, #0x10]
+            return True
+    return False
+
 def registered_at(word, text_end, j):
-    """The object registered under the name whose reference ends at byte offset j (add x1, the name, of the registration's call), or None. The first call after it, with the name still in
-    x1, decides: a bl with x0 an address made by adrp + add is the variable's constructor (UE 4.18: TAutoConsoleVariable's, which registers it), and x0 is the object; a blr is
+    """The object registered under the name whose reference ends at byte offset j (add x1 or x2, the name, of the registration's call), or None. The first call after it, with the name
+    still in its register, decides: a bl with x0 an address made by adrp + add is the variable's constructor (UE 4.18: TAutoConsoleVariable's, which registers it, the name in x1; UE
+    5.5/5.6: an out-of-line constructor with the flags in w1 and the name in x2, checked by _is_cvar_ctor, x0 possibly an offset from a callee-saved base made before an earlier call),
+    and x0 is the object; a blr with the name in x1 is
     IConsoleManager's register call (UE 4.2x and 5), and the object is the address made by adrp + add that the value pointer it returns is then stored into, str x0, [xN, #0x10] (UE 5
     calls a base constructor between the two). UE 4.18 also inlines that constructor into a long static initializer, addressing every object from one page base made far before the
     name (OCTOPATH TRAVELER: str xV, [x22, #k] the vtable, then, after the call that returns the value pointer, str x0, [x22, #k + 0x10]); the object is then base_of(x22) + k.
@@ -94,8 +113,9 @@ def registered_at(word, text_end, j):
     or a load overwrites are forgotten, and an adrp x1 after the registration (the next variable's name) ends the search"""
     text_end &= ~3
     if not 0 <= j <= text_end - 4 or j % 4: return None
-    if not (name_add := add_imm(word(j))) or name_add[0] != 1: return None
-    val, name, registered = {}, False, False   # val: register → address made by adrp + add (or copied by mov); name: x1 holds the name
+    if not (name_add := add_imm(word(j))) or name_add[0] not in (1, 2): return None
+    name_reg = name_add[0]
+    val, name, registered = {}, False, False   # val: register → address made by adrp + add (or copied by mov); name: name_reg holds the name
     stored, after = set(), 0                   # stored: (xN, offset) of the 64-bit stores since the registration; after: the calls since it
     for t in range(max(0, j - 64), min(text_end, j + 192), 4):
         u = word(t)
@@ -104,7 +124,10 @@ def registered_at(word, text_end, j):
         if call:
             if not registered:
                 if not name: return None
-                if u >> 26 == 0x25: return val.get(0)                                                  # the variable's constructor
+                if u >> 26 == 0x25:                                                                    # the variable's constructor
+                    if name_reg == 2 and not _is_cvar_ctor(word, text_end, branch_target(u, t)): return None
+                    return val.get(0)
+                if name_reg != 1: return None
                 registered = True
             else: after += 1
             for r in range(19): val.pop(r, None)                                                       # what the call may overwrite
@@ -121,13 +144,15 @@ def registered_at(word, text_end, j):
         if is_adrp(u):
             if registered and d == 1: break                                                            # the next variable's name
             v = adrp_page(u, t)
-        elif a: v = val[a[1]] + a[2] if a[1] in val else None
+        elif a:
+            if a[1] in val: v = val[a[1]] + a[2]
+            elif not registered and a[0] == 0 and 19 <= a[1] <= 28 and (b := base_of(word, text_end, a[1], t)) is not None: v = b + a[2]   # x0 from a callee-saved base (UE 5.5/5.6)
         elif (u & 0xFFE0FFE0) == 0xAA0003E0: v = val.get((u >> 16) & 31)                               # mov xD, xS
         elif (u & 0x0A000000) == 0x08000000:                                                          # loads and stores
             if not (u >> 22) & 1: continue                                                             # a store writes no register
             if (u & 0x3A000000) == 0x28000000: val.pop((u >> 10) & 31, None)                          # ldp: its second register too
         elif (u & 0x1C000000) == 0x14000000: continue                                                 # branches, system instructions
-        if d == 1: name = t == j
+        if d == name_reg: name = t == j
         if v is None: val.pop(d, None)
         else: val[d] = v
     return None

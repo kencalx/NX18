@@ -37,3 +37,7 @@ depth_mode	zero
 # ---- Frame rate ----
 # The shared Unity matcher finds the engine's frame settings and NVN vblank wait.
 fps_target	60
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

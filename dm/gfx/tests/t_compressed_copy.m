@@ -182,8 +182,165 @@ static void unaligned_copy_cases(void) {
     munmap(dst, blen); munmap(buf, blen); munmap(mem, plen);
 }
 
+// Three-component RGB8 / RGB16 / RGB32 textures, held widened in the four-component Metal format with a = 1 (rgb3_comp_bytes; ported from upstream NXNative f1600c814)
+static void rgb3_cases(void) {
+    size_t plen = 4u << 20, blen = 256u << 10;
+    uint8_t *mem = mmap(NULL, plen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *buf = mmap(NULL, blen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *dst = mmap(NULL, blen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(mem != MAP_FAILED && buf != MAP_FAILED && dst != MAP_FAILED, "rgb3 fixture allocation");
+    pool_t pool; pool_builder_t pb = {.mem = mem, .size = plen, .flags = 0x22};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (NVNmemoryPoolBuilder *)&pb), "rgb3 pool initialized");
+    mtl_pool_add(buf, blen); mtl_pool_add(dst, blen);
+
+    // 1. RGB32F 256x1 uploaded in four 64x1 buffer-to-texture copies (Unrailed 2's curve textures): RGB exact and a = 1.0f; texture-to-buffer at an odd offset, ReadTexels,
+    //    the sampled view's swizzle and the store into storage from the copy's source (gsb_store_buf)
+    {
+        float *srcf = (float *)(buf + 16);
+        for (int i = 0; i < 256 * 3; i++) srcf[i] = (float)(i + 1) * 0.25f;
+        tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .pool = &pool, .mem = mem + (64 << 10), .off = 64 << 10, .serial = 99200};
+        t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGB32F, .width = 256, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&t.d, &t.L); mtl_tex_init(&t);
+        mtl_sub_begin();
+        for (int c = 0; c < 4; c++) {
+            p_copy_b2t cp = {.src = (uint64_t)(buf + 16 + c * 64 * 12), .tex = &t, .r = {.xoffset = c * 64, .width = 64, .height = 1, .depth = 1}};
+            copy_b2t(&cp, COPY_STRIDES_OFF);
+        }
+        finish();
+        id<MTLTexture> mt = tex_mtl(&t);
+        CHECK(mt && mt.pixelFormat == MTLPixelFormatRGBA32Float, "RGB32F held in RGBA32Float");
+        if (mt) {
+            id<MTLBuffer> raw = [g_dev newBufferWithLength:256 * 16 options:MTLResourceStorageModeShared]; res_add(raw);
+            mtl_sub_begin(); enc_b_copy_texture_buffer(blit(), mt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(256, 1, 1), raw, 0, 256 * 16, 0); finish();
+            const float *got = (const float *)raw.contents; int ok = 1;
+            for (int x = 0; x < 256; x++) if (got[4 * x] != srcf[3 * x] || got[4 * x + 1] != srcf[3 * x + 1] || got[4 * x + 2] != srcf[3 * x + 2] || got[4 * x + 3] != 1.0f) ok = 0;
+            CHECK(ok, "RGB32F 4 x 64x1 buffer-to-texture copies: RGB exact, a = 1.0f");
+            res_remove(raw);
+        }
+        memset(dst, 0x5A, blen);
+        p_copy_b2t rd = {.src = (uint64_t)(dst + 3), .tex = &t, .r = {.width = 256, .height = 1, .depth = 1}};
+        mtl_sub_begin(); copy_t2b(&rd, COPY_STRIDES_OFF); finish();
+        CHECK(!memcmp(dst + 3, buf + 16, 256 * 12) && dst[2] == 0x5A && dst[3 + 256 * 12] == 0x5A, "RGB32F texture-to-buffer at an odd offset exact, the bytes around it kept");
+        memset(dst, 0xA5, blen);
+        NVNcopyRegion full = {.width = 256, .height = 1, .depth = 1};
+        mtl_read_texels(&t, 0, 0, &full, dst, 256 * 12, 256 * 12);
+        CHECK(!memcmp(dst, buf + 16, 256 * 12), "RGB32F ReadTexels from the host texture exact");
+        mtl_reg_tex(401, &t, NULL);
+        os_unfair_lock_lock(&g_rmu); id<MTLTexture> sv = tex_by_id(401); MTLTextureSwizzleChannels sc = sv ? sv.swizzle : MTLTextureSwizzleChannelsDefault; os_unfair_lock_unlock(&g_rmu);
+        CHECK(sv && sc.red == MTLTextureSwizzleRed && sc.green == MTLTextureSwizzleGreen && sc.blue == MTLTextureSwizzleBlue && sc.alpha == MTLTextureSwizzleOne, "RGB32F sampled with a = 1");
+        mtl_reg_tex_gone(401);
+        // The store into storage takes the copy's three-component source bytes
+        tex_t tm = {.magic = MAGIC('T', 'E', 'X', 0), .pool = &pool, .mem = mem + (128 << 10), .off = 128 << 10, .serial = 99201, .has_layout = 1};
+        tm.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGB32F, .width = 256, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&tm.d, &tm.L); memset(tm.mem, 0, tm.L.size); mtl_tex_init(&tm);
+        p_copy_b2t cpm = {.src = (uint64_t)srcf, .tex = &tm, .r = {.width = 256, .height = 1, .depth = 1}};
+        mtl_sub_begin(); copy_b2t(&cpm, COPY_STRIDES_OFF); finish();
+        uint8_t *lin = malloc(256 * 12);
+        CHECK(!nvn_deswizzle(&tm.d, 0, 0, tm.mem, lin, 256 * 12) && !memcmp(lin, buf + 16, 256 * 12), "RGB32F buffer-to-texture copy stored its three-component bytes into storage");
+        free(lin);
+        mtl_tex_release(&tm); mtl_tex_release(&t);
+    }
+
+    // 2. RGB8, RGB16F, RGB32UI: strided buffer-to-texture and texture-to-buffer copies at odd offsets, a = 1 in each format's bits, row padding kept
+    {
+        typedef struct { int fmt, comp; uint32_t one; MTLPixelFormat pf; } rgb3_case;
+        static const rgb3_case cases[] = {
+            {NVN_FORMAT_RGB8, 1, 0xFFu, MTLPixelFormatRGBA8Unorm}, {NVN_FORMAT_RGB16F, 2, 0x3C00u, MTLPixelFormatRGBA16Float}, {NVN_FORMAT_RGB32UI, 4, 1u, MTLPixelFormatRGBA32Uint},
+        };
+        for (size_t ci = 0; ci < sizeof cases / sizeof *cases; ci++) {
+            int comp = cases[ci].comp, bpb = comp * 3, mbpb = comp * 4;
+            size_t w = 13, h = 7, srow = w * (size_t)bpb + 5, drow = w * (size_t)bpb + 7;
+            for (size_t i = 0; i < srow * h + 16; i++) buf[i] = (uint8_t)((i * 37 + ci * 19 + 3) & 0xFF);
+            tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .pool = &pool, .mem = mem + ((256 + ci * 64) << 10), .off = (256 + ci * 64) << 10, .serial = 99210 + ci};
+            t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = cases[ci].fmt, .width = (uint32_t)w, .height = (uint32_t)h, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&t.d, &t.L); mtl_tex_init(&t);
+            copy_rec_st up = {0};
+            up.cp = (p_copy_b2t){.src = (uint64_t)(buf + 1), .tex = &t, .r = {.width = (int)w, .height = (int)h, .depth = 1}};
+            up.st = (p_copy_strides){.row = (int64_t)srow, .image = 0};
+            mtl_sub_begin(); copy_b2t(&up.cp, (uint32_t)(8 + sizeof up)); finish();
+            id<MTLTexture> mt = tex_mtl(&t);
+            CHECK(mt && mt.pixelFormat == cases[ci].pf, "three-component format held in the matching four-component Metal format");
+            if (mt) {
+                id<MTLBuffer> raw = [g_dev newBufferWithLength:w * h * (size_t)mbpb options:MTLResourceStorageModeShared]; res_add(raw);
+                mtl_sub_begin(); enc_b_copy_texture_buffer(blit(), mt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), raw, 0, w * (size_t)mbpb, 0); finish();
+                int ok = 1; const uint8_t *rp = (const uint8_t *)raw.contents;
+                for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) {
+                    const uint8_t *sp = buf + 1 + y * srow + x * (size_t)bpb, *mp = rp + (y * w + x) * (size_t)mbpb;
+                    uint32_t a = 0; memcpy(&a, mp + bpb, (size_t)comp);
+                    if (memcmp(mp, sp, (size_t)bpb) || a != cases[ci].one) ok = 0;
+                }
+                CHECK(ok, "three-component strided buffer-to-texture copy at an odd offset: RGB exact, a = 1");
+                res_remove(raw);
+            }
+            memset(dst, 0x6C, blen);
+            copy_rec_st dn = {0};
+            dn.cp = (p_copy_b2t){.src = (uint64_t)(dst + 3), .tex = &t, .r = {.width = (int)w, .height = (int)h, .depth = 1}};
+            dn.st = (p_copy_strides){.row = (int64_t)drow, .image = 0};
+            mtl_sub_begin(); copy_t2b(&dn.cp, (uint32_t)(8 + sizeof dn)); finish();
+            int rt_ok = 1, pad_ok = dst[2] == 0x6C;
+            for (size_t y = 0; y < h; y++) {
+                if (memcmp(dst + 3 + y * drow, buf + 1 + y * srow, w * (size_t)bpb)) rt_ok = 0;
+                for (size_t k = w * (size_t)bpb; k < drow; k++) if (dst[3 + y * drow + k] != 0x6C) pad_ok = 0;
+            }
+            CHECK(rt_ok && pad_ok, "three-component strided texture-to-buffer copy at an odd offset exact, row padding kept");
+            mtl_tex_release(&t);
+        }
+    }
+
+    // 3. Packaged (block-linear) and LINEAR uploads of RGB32F widened on the CPU; a buffer texture never takes the widened format
+    {
+        float lin_src[8 * 4 * 3];
+        for (int i = 0; i < 8 * 4 * 3; i++) lin_src[i] = (float)(i - 10) * 0.5f;
+        tex_t pk = {.magic = MAGIC('T', 'E', 'X', 0), .pool = &pool, .mem = mem + (512 << 10), .off = 512 << 10, .serial = 99220, .has_layout = 1};
+        pk.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGB32F, .width = 8, .height = 4, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&pk.d, &pk.L);
+        CHECK(!nvn_swizzle(&pk.d, 0, 0, lin_src, 8 * 12, pk.mem), "RGB32F packaged storage swizzled");
+        mtl_tex_init(&pk);
+        mtl_sub_begin(); id<MTLTexture> mt = tex_mtl(&pk); finish();
+        CHECK(mt && mt.pixelFormat == MTLPixelFormatRGBA32Float, "RGB32F packaged upload made RGBA32Float");
+        if (mt) {
+            id<MTLBuffer> raw = [g_dev newBufferWithLength:8 * 4 * 16 options:MTLResourceStorageModeShared]; res_add(raw);
+            mtl_sub_begin(); enc_b_copy_texture_buffer(blit(), mt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 4, 1), raw, 0, 8 * 16, 0); finish();
+            const float *got = (const float *)raw.contents; int ok = 1;
+            for (int i = 0; i < 32; i++) if (got[4 * i] != lin_src[3 * i] || got[4 * i + 1] != lin_src[3 * i + 1] || got[4 * i + 2] != lin_src[3 * i + 2] || got[4 * i + 3] != 1.0f) ok = 0;
+            CHECK(ok, "RGB32F packaged upload widened: RGB exact, a = 1.0f");
+            res_remove(raw);
+        }
+        mtl_tex_release(&pk);
+
+        tex_t lt = {.magic = MAGIC('T', 'E', 'X', 0), .pool = &pool, .mem = mem + (640 << 10), .off = 640 << 10, .serial = 99221};
+        lt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGB32F, .width = 8, .height = 4, .depth = 1, .levels = 1, .samples = 1, .flags = NVN_TEXTURE_FLAGS_LINEAR, .stride = 128};
+        nvn_tex_layout(&lt.d, &lt.L);
+        for (int y = 0; y < 4; y++) memcpy((uint8_t *)lt.mem + y * 128, lin_src + y * 8 * 3, 8 * 12);
+        mtl_tex_init(&lt);
+        mtl_sub_begin(); id<MTLTexture> lmt = tex_mtl(&lt); finish();
+        CHECK(lmt && !lmt.buffer && lmt.pixelFormat == MTLPixelFormatRGBA32Float, "RGB32F LINEAR uploaded widened, not a view on its rows");
+        if (lmt) {
+            id<MTLBuffer> lraw = [g_dev newBufferWithLength:8 * 4 * 16 options:MTLResourceStorageModeShared]; res_add(lraw);
+            mtl_sub_begin(); enc_b_copy_texture_buffer(blit(), lmt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 4, 1), lraw, 0, 8 * 16, 0); finish();
+            const float *lgot = (const float *)lraw.contents; int ok = 1;
+            for (int i = 0; i < 32; i++) if (lgot[4 * i] != lin_src[3 * i] || lgot[4 * i + 1] != lin_src[3 * i + 1] || lgot[4 * i + 2] != lin_src[3 * i + 2] || lgot[4 * i + 3] != 1.0f) ok = 0;
+            CHECK(ok, "RGB32F LINEAR upload widened: RGB exact, a = 1.0f");
+            res_remove(lraw);
+        }
+        mtl_tex_release(&lt);
+
+        tex_t bt = {.magic = MAGIC('T', 'E', 'X', 0), .pool = &pool, .mem = mem + (768 << 10), .off = 768 << 10, .serial = 99222};
+        bt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGB32F, .width = 16, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&bt.d, &bt.L); mtl_tex_init(&bt);
+        id<MTLTexture> btx = tex_buffer(&bt);   // Metal's three-component texture buffer on an Apple10 GPU, else none (tbuf_fmt)
+        CHECK(!btx || nvn_mtl_pf_rgb3((uint32_t)btx.pixelFormat), "RGB32F buffer texture: a three-component texture buffer or none, never the widened format");
+        btx = nil;
+        mtl_tex_release(&bt);
+    }
+
+    mtl_pool_del(dst); mtl_pool_del(buf);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain();
+    munmap(dst, blen); munmap(buf, blen); munmap(mem, plen);
+}
+
 int main(void) { @autoreleasepool {
-    mtl_init(); compressed_copy_chunk_case(0); compressed_copy_chunk_case(1); unaligned_copy_cases();
+    mtl_init(); compressed_copy_chunk_case(0); compressed_copy_chunk_case(1); unaligned_copy_cases(); rgb3_cases();
     printf("t_compressed_copy: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

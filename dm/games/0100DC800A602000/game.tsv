@@ -28,3 +28,7 @@ shader_note	GRID Autosport shaders
 
 # Start the game and enter both first-run names to capture the menu shaders.
 glslc_capture_route	75	18:L+R~0.35*9/3,21:A~0.18*13/3	Racer
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

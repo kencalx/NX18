@@ -44,6 +44,7 @@ No `render_cond`: see [Rendering](#rendering).
 - [No audio input devices](../../../docs/reference/audio.md#no-audio-input-devices): `audio::AcquireAudioDeviceNotificationForInput` on the audio thread at start reached the `audren:u` service and aborted.
 - [NVN in NROs under an SDL main that names GL](../../../docs/reference/rendering.md#nvn-in-nros-under-an-sdl-main-that-names-gl): the survey now reads the NROs as the build does.
 - [Conditional rendering evaluated at replay](../../../docs/reference/rendering.md#conditional-rendering-evaluated-at-replay): NVIDIA's occlusion culling, and why the profile has no `render_cond`.
+- [`svcExitProcess` ends the process through the graceful exit](../../../docs/reference/services.md#svcexitprocess-ends-the-process-through-the-graceful-exit): upstream found the game's own exit (`Plat_ExitProcess` after its LAN sockets failed) running on into `nn::diag::Abort`.
 
 ## Open
 

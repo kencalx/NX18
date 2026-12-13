@@ -29,6 +29,10 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x1400000
 
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by name (ue_cvar.py, the UE 5.5/5.6 constructor form).
+fps_target	60
+
 # ---- NVN ----
 depth_mode	zero
 ghost_table	4096

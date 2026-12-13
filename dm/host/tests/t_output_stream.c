@@ -10,9 +10,9 @@ static struct { const void *k; void *v; } om[8];
 void *objmap_get(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) return om[i].v; return NULL; }
 void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i].k) { om[i].k = k; om[i].v = v; return; } }
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
-static _Atomic int g_sig;
+static _Atomic int g_sig, g_bound;   // release events (the notifier) and synchronous bound signals
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
-int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
+int hle_signal_bound_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_bound, 1, memory_order_seq_cst); return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
@@ -43,6 +43,18 @@ int main(void) {
     int32_t bad[3] = {OS_FLOAT, 2, 44100};
     char other[0x350] = {0};
     if (!h_os_Open(other, NULL, NULL, 0, name, bad, CAP, 0, 0) || h_os_State(other) != OS_NONE) FAIL("a 44.1 kHz stream opened");
+    // Starting a stream with free room fires its event synchronously (eFootball Kick-Off! waits on its three empty 6-channel streams before writing)
+    if (h_os_Open(nf, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_Start(nf)) FAIL("open and start an empty stream");   // NOLINT(clang-analyzer-core.StackAddressEscape): closed below
+    if (atomic_load(&g_bound) != 1) FAIL("empty stream start fired %d synchronous events (expected 1)", atomic_load(&g_bound));
+    if (h_os_Start(nf) || atomic_load(&g_bound) != 1) FAIL("redundant start fired an extra event (%d)", atomic_load(&g_bound));
+    h_os_Stop(nf); h_os_Close(nf);
+    char m0[0x350] = {0}, m1[0x350] = {0};
+    void *const pair[2] = {m0, m1};
+    if (h_os_Open(m0, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_Open(m1, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_StartN(pair, 2))   // NOLINT(clang-analyzer-core.StackAddressEscape): closed below
+        FAIL("open and start two empty streams");
+    if (atomic_load(&g_bound) != 3) FAIL("StartOutputStreams on two empty streams fired %d events (expected 3 in all)", atomic_load(&g_bound));
+    h_os_Stop(m0); h_os_Close(m0); h_os_Stop(m1); h_os_Close(m1);
+    atomic_store(&g_bound, 0); atomic_store(&g_sig, 0);
 
     // interleaved float, as the game writes it (Xenoblade Chronicles 2's Switch 2 program; read as planar, all its sound came out an octave low): the block keeps the order, scaled to 16 bits and clamped
     static float pcm[2 * FRAMES];
@@ -56,8 +68,9 @@ int main(void) {
     for (int i = 1; i < CAP / FRAMES; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write %d", i);
     if (h_os_Free(stream) != 0 || h_os_Write(stream, pcm, FRAMES) != 0) FAIL("a full stream took more frames");
 
-    // started, the silent sink plays the 100 ms in real time: the frames come back and the event fired
+    // started, the silent sink plays the 100 ms in real time: a full stream does not fire at start, then the frames come back and the event fires
     if (h_os_Start(stream) || h_os_State(stream) != OS_STARTED) FAIL("start");
+    if (atomic_load(&g_bound)) FAIL("starting a full stream fired its event (%d)", atomic_load(&g_bound));
     uint64_t t0 = now_ns();
     while (h_os_Free(stream) != CAP && now_ns() - t0 < 5000000000ull) usleep(2000);
     uint64_t ms = (now_ns() - t0) / 1000000;

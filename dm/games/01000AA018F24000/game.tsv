@@ -37,3 +37,7 @@ shader_note	SANABI shaders
 # ---- Graphics ----
 # Match the game's near-zero NVN depth mode when prebuilding pipelines.
 depth_mode	zero
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

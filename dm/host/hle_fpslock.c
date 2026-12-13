@@ -316,6 +316,21 @@ static void lock_find(void) {
 // Without one, and without a frame step state page, nothing makes the game follow the cap, so the graphics layer keeps the game's own present interval (hle_nvn.c fps_present_cap):
 // presenting at a cap the game does not step by runs a fixed-step game fast or slow (Tears of the Kingdom 1.4.2 at 2x with DM_FPS_TARGET=60)
 int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base || fs_flip.base; }
+// With no fps_target (0), a verified Unity NVN fresh-stamp waiter (unity_fps.py nvn_single_vblank) already waits for a new vblank before it tests its elapsed-time threshold
+// (0.9 * the period). At the game's own vSyncCount 1, display-link or timer jitter that puts two vblanks under 15 ms apart makes it reject fresh ticks and drop toward 49 fps
+// (SONIC PICO PARK 1.0.1a, upstream ea1391a76). Clearing the period at count 1 leaves the pacing to the fresh vblanks, as fps_target 60 does; other counts are left as they are
+static void unity_nvn_native_single_vblank_tick(void) {
+    static int nlog_sv;
+    uint32_t cnt = 0, cur = 0;
+    if (!rd((uint64_t)(uintptr_t)(base + unity_nvn[0].field), &cnt, sizeof cnt) || cnt != 1) return;
+    uint64_t a = (uint64_t)(uintptr_t)(base + unity_nvn[1].field);
+    if ((a & 3) || !rd(a, &cur, sizeof cur)) return;
+    float f; memcpy(&f, &cur, sizeof f);
+    if (!(f >= 1.0f / 120 && f <= 0.1f)) return;   // already cleared, or not set yet
+    uint32_t *p = (uint32_t *)(uintptr_t)a;
+    dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, 0u, __ATOMIC_RELAXED);
+    if (nlog_sv < 8) { nlog_sv++; LOG("main: Unity NVN vblank wait %.5f s → one vblank (the game's vSyncCount 1)", f); }
+}
 int nvn_fps_high_now(void);   // hle_nvn.c
 const char *nvn_fps_hold_why(void);   // hle_nvn.c: why the graphics layer holds a 60 fps target at 30 now (heat, Low Power Mode), or NULL
 void dm_fps_lock_tick(void) {
@@ -331,11 +346,19 @@ void dm_fps_lock_tick(void) {
         high = t == 120;
         if (t && ue_missing) LOG("[RED] main: Unreal %s not found by the rewriter (ue_cvar.py NAMES; game profile ue_fps_cvar): the game's own frame limit stays", DM_GAME_UE_FPS_CVAR);
         if (!nrow && !nier && !fb.n && !uq.base && !fs_flip.base) return;
-        if (!t) { for (int r = 0; r < nrow; r++) LOG("main: %s left as the game sets it (%s)", rows[r]->what, src); if (nier) LOG("main: NieR frame interval left as the game sets it (%s)", src);
-                  if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src);
-                  if (fs_flip.base) LOG("main: FromSoftware CSFlipper frame time left as the game sets it (%s)", src); return; }
-        chosen = target = t; src0 = src; state = 0;
+        if (!t) {
+            int native_sv = unity_nvn[1].field && unity_nvn[1].kind == SINGLE_VBLANK_SECS_F32;   // state 1: only that wait is kept to one vblank
+            for (int r = 0; r < nrow; r++)
+                if (native_sv && rows[r] == &unity_nvn[1]) LOG("main: %s cleared at the game's vSyncCount 1 (%s)", rows[r]->what, src);
+                else LOG("main: %s left as the game sets it (%s)", rows[r]->what, src);
+            if (nier) LOG("main: NieR frame interval left as the game sets it (%s)", src);
+            if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src);
+            if (fs_flip.base) LOG("main: FromSoftware CSFlipper frame time left as the game sets it (%s)", src);
+            if (!native_sv) return;
+            state = 1;
+        } else { chosen = target = t; src0 = src; state = 0; }
     }
+    if (state == 1) { unity_nvn_native_single_vblank_tick(); return; }
     if (high) { target = nvn_fps_high_now(); if (target <= 0) target = 60; }   // 120 while frames fit, else 60: the game's step stays what the screen shows (hle_nvn.c fps_high)
     else if (chosen == 60) {   // heat or Low Power Mode: 30, together with the present cap (hle_nvn.c nvn_engine_hold_tick, decided just before this call), the values a 30 fps target writes
         const char *why = nvn_fps_hold_why(); target = why ? 30 : 60; src = why ? why : src0;

@@ -164,6 +164,20 @@ class FindTest(unittest.TestCase):
         self.assertLessEqual(len(ue_cvar.NAMES) + len(ue_cvar.REFS), 8, 'dm.h module_t ue_cvar[8]')
         self.assertTrue(all(len(n) + 1 < 32 for n in ue_cvar.REFS), 'dm.h ue_cvar name[32] with the &')
 
+    def test_ue56_ctor_form_with_name_in_x2(self):
+        # UE 5.5/5.6 (Professor Layton and the New World of Steam): TAutoConsoleVariable(this=x0, flags=w1, name=x2, &default=x3, help=x4), out of line
+        ctor_fn, non_ctor_fn = 0x6200, 0x6300
+        def seq(at):
+            # a shared base in x19 made before an earlier bl, then add x0, x19, #imm; then an unrelated call with the name in x2, which must be ignored
+            return [ADRP(19, at, BASE), ADDI(19, 19, BASE & 0xfff), bl(at + 8, CTOR),
+                    ADRP(2, at + 12, NAME), ADDI(2, 2, NAME & 0xfff), ADDI(0, 19, OBJ - BASE), bl(at + 24, ctor_fn),
+                    ADRP(0, at + 28, OBJ2), ADDI(0, 0, OBJ2 & 0xfff), ADRP(2, at + 36, NAME), ADDI(2, 2, NAME & 0xfff), bl(at + 44, non_ctor_fn), RET]
+        img = image(seq)
+        struct.pack_into('<6I', img, ctor_fn, mov(23, 0), BLR(8), BLR(8), STRX(0, 23, 2), RET, RET)   # saves x0, two blr, the value pointer into [x23, #0x10]
+        struct.pack_into('<2I', img, non_ctor_fn, mov(19, 0), RET)
+        o, why = find(img)
+        self.assertEqual(o, OBJ, why)
+
 
 class ProfileTest(unittest.TestCase):
     def test_profiles_name_known_variables(self):

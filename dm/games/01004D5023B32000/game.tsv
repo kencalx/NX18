@@ -38,3 +38,7 @@ fps_target	60
 # ---- Shaders ----
 shader_groups	/Event/=event /Data/=data /Saves/=saves /Script/=script /DLC/=dlc
 shader_note	Atelier Ryza 2: Lost Legends & the Secret Fairy DX shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

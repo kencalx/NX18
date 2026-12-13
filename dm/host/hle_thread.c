@@ -103,6 +103,7 @@ typedef struct thr {
         };
     };
     uint64_t entry, arg, stack_top;
+    uint32_t init_fpcr, init_fpsr;   // the creator's FPU status at CreateThread (Horizon's KThreadContext::CloneFpuStatus), set in thread_main before dm_thread_enter
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, entered, exited, cancel;   // entered: its pthread has been dispatched and goes on to guest code
     pthread_t pt; pthread_cond_t cv;
@@ -1119,6 +1120,9 @@ static void *thread_main(void *p) {
     int run = t->started; if (run) t->entered = 1; g_unlock();
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
+#if defined(__aarch64__)
+    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");   // the creator's, captured in CreateThread
+#endif
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
 }
@@ -1321,7 +1325,7 @@ static void hitch_log(const hitch_t *h) {
             uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di;
             if (m) { q = sn_adv(q, n, snprintf(w + q, n - q, " %s+%#llx", m->name, (unsigned long long)(a - (uint64_t)m->base))); g++; }
             else if (k > 5) continue;
-            else if (dladdr((void *)a, &di) && di.dli_sname) q = sn_adv(q, n, snprintf(w + q, n - q, " %s", di.dli_sname));
+            else if (dladdr((void *)(k && a ? a - 1 : a), &di) && di.dli_sname) q = sn_adv(q, n, snprintf(w + q, n - q, " %s", di.dli_sname));   // pc[1..] are return addresses: a - 1 keeps a noreturn call's frame in its caller
             else q = sn_adv(q, n, snprintf(w + q, n - q, " %#llx", (unsigned long long)a));
         }
     }
@@ -1617,7 +1621,7 @@ void svc_thread_dump(void) {
                     for (int k = 0; k < npc && p < (int)sizeof line - 80; k++) {
                         uint64_t pc = pcs[k]; Dl_info di; module_t *m = module_of((void *)pc);
                         if (m) p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, pc - (uint64_t)m->base);
-                        else if (dladdr((void *)pc, &di) && di.dli_sname) p += snprintf(line + p, sizeof line - p, " %s+%#lx", di.dli_sname, (unsigned long)(pc - (uint64_t)di.dli_saddr));
+                        else if (dladdr((void *)(k && pc ? pc - 1 : pc), &di) && di.dli_sname) p += snprintf(line + p, sizeof line - p, " %s+%#lx", di.dli_sname, (unsigned long)(pc - (uint64_t)di.dli_saddr));   // frames past the first are return addresses (see crash_off_to)
                         else p += snprintf(line + p, sizeof line - p, " %#llx", pc);
                     }
                     fprintf(stderr, "%s\n", line);
@@ -2910,6 +2914,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (!t) { regs[0] = R_OUT_OF_RES; regs[1] = 0; return 1; }
         pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
+#if defined(__aarch64__)
+        // Horizon's svcCreateThread clones the creator's FPCR and FPSR onto the new thread (KThreadContext::CloneFpuStatus); Darwin's pthread_create starts every thread
+        //   with FPCR = 0, which dropped flush-to-zero (FPCR.FZ) on workers spawned after the main thread set it. The SVC gate leaves both as the guest had them, so they are read here
+        { uint64_t fpcr, fpsr; __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(fpcr), "=r"(fpsr)); t->init_fpcr = (uint32_t)fpcr; t->init_fpsr = (uint32_t)fpsr; }
+#endif
         // Core -2 (IdealCoreUseProcessValue) = the process's default ideal core (0 for this game), with an affinity mask of just that core - as in the Horizon kernel. It used to be recorded as -2 and GetCurrentProcessorNumber answered -2;
         //   SMBW's font engine picks its per-core engine slot by the current core number and crashed indexing with -2 (main +0x107dbc0, SequenceBackgroundWorker thread)
         t->prio = prio; t->core = core_in >= 0 ? core_in : 0; t->fast_core = (uint32_t)t->core; t->mask = 1ull << t->core;

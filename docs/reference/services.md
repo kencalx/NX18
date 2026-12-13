@@ -1730,6 +1730,21 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** hooked: no limit; the host's language is `DM_LANG` alone (`hle_oe.c`).
 - **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md).
 
+### Whether TensorRT is supported
+
+- **Symptom:** `CRASH sig=11 addr=0 pc=sdk+0x51882c` (SDK 20), a null call in `nn::oe::IsTensorRtSupported` early in the boot.
+- **Cause:** as for the language selection above, the SDK asks the `am` session the host never opens.
+- **Fix:** hooked: not supported (`hle_oe.c`). The host has no TensorRT runtime, so a game takes its path without it. `t_oe` checks the answer.
+- **Found on:** Super Mario Party Jamboree – Nintendo Switch 2 Edition (`0400965017338001`, 2.3.0 and 2.4.0, SDK 20; upstream nxnative 4d4db1582, no profile here).
+
+### `svcExitProcess` ends the process through the graceful exit
+
+- **Symptom:** a game that ends itself (the SDK's `exit` / `_exit`, `__nnmusl_ProcessExit` → `nnosExitProcess`) leaves no pipeline archive written, no cloud save sent and no `DM_HLECOUNT` copy, as after a crash; before SVC 0x07 had a case at all, the log's last lines were `SVC 0x7 … (placeholder returns success)` and then `game called nn::diag abort: Result 0` (Portal 2's LAN session start, upstream).
+- **Cause:** SVC 0x07 must not return. Returning success runs the SDK's exit path on into `nn::diag::Abort`; the bare `_exit(0)` that replaced it skipped what `dm_host_shutdown` does on a quit.
+- **Fix:** `svc_dispatch`'s `case 0x07` (`hle_svc.c`) logs `svcExitProcess: the guest ended the process` and calls `dm_host_shutdown("svcExitProcess")`; a weak `_exit(0)` fallback serves the fixtures that include `hle_svc.c` alone.
+- **Check:** `t_svc_memory` forks and checks SVC 7 exits 0.
+- **Found on:** [Portal 2](../../dm/games/0100ABD01785C000/README.md) (upstream nxnative 79c22ce40, 1.0.3, `DM_NETWORK=lan`; here sockets stay cut, so its LAN path does not reach it).
+
 ### Application GPU scheduling time
 
 - **Symptom:** a null read in `nn::os::SdkMutexType::Lock`, at `sdk+0x151fb0`, called from `nn::gs::sdk::QueryApplicationGpuTimeSpan` after the first rendered frame.

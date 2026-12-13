@@ -35,9 +35,9 @@ def flag():
             MOV_X1_62GB, STRX(8, 22, (VAR + 8 & 0xfff) // 8), lambda a: bl(a, PLT), RET]
 
 
-def image(engine, option=True, called=False):
+def image(engine, option=ue_region.OPTIONS[0], called=False):
     img = bytearray(END)
-    if option: img[0x8400:0x8400 + 30] = b'SwitchVirtualAddressSpaceSize\0'
+    if option: img[0x8400:0x8400 + len(option) + 1] = option + b'\0'
     # MOD0, the dynamic table: one JUMP_SLOT relocation of AllocateAddressRegion, and nninitStartup defined
     struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'; struct.pack_into('<i', img, 0x24, 0xb800 - 0x20)
     for k, (tag, v) in enumerate(((20, 7), (23, 0x9000), (2, 24), (6, 0x9100), (5, 0x9200), (0, 0))): struct.pack_into('<qQ', img, 0xb800 + 16 * k, tag, v)
@@ -75,7 +75,7 @@ class FindTest(unittest.TestCase):
         self.assertEqual((off, reg), (ENGINE + 16, 1), why)
 
     def test_no_option_is_not_red(self):
-        off, _, why = find(image(csel(), option=False))
+        off, _, why = find(image(csel(), option=b''))
         self.assertIsNone(off)
         self.assertFalse(why.startswith('[RED] '), why)
 
@@ -110,6 +110,28 @@ class FindTest(unittest.TestCase):
         off, _, why = find(image(words))
         self.assertIsNone(off)
         self.assertTrue(why.startswith('[RED] ') and 'no store of the size' in why, why)
+
+    def test_sage_option_form(self):
+        # Switch 2 (Sage) Unreal builds (Persona 3 Reload, UE 4.27): -SageVirtualAddressSpaceSize= instead of -SwitchVirtualAddressSpaceSize=
+        off, reg, why = find(image(csel(), option=b'SageVirtualAddressSpaceSize'))
+        self.assertEqual((off, reg), (ENGINE + 36, 1), why)
+
+    def test_sage_option_broken_chain_is_red(self):
+        words = csel()
+        words[9] = STRX(1, 10, (VAR + 16 & 0xfff) // 8)
+        off, _, why = find(image(words, option=b'SageVirtualAddressSpaceSize'))
+        self.assertIsNone(off)
+        self.assertTrue(why.startswith('[RED] ') and 'no store of the size' in why, why)
+
+    def test_chained_b_veneer_from_nninit(self):
+        # Stellar Blade Complete Edition (>128 MB .text): nninitStartup branches through a linker range-extension thunk (b -> b) to the engine function, and bl may target a PLT veneer
+        veneer, plt_veneer = 0x1040, 0x6f80
+        img = image(csel(call_at=plt_veneer), option=b'SageVirtualAddressSpaceSize')
+        put(img, NNINIT, B(NNINIT, veneer))
+        put(img, veneer, B(veneer, ENGINE))
+        put(img, plt_veneer, B(plt_veneer, PLT))
+        off, reg, why = find(img)
+        self.assertEqual((off, reg), (ENGINE + 36, 1), why)
 
     def test_two_reservations_are_red(self):
         off, _, why = find(image(csel()[:-1] + csel()))

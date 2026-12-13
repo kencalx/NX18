@@ -26,3 +26,7 @@ depth_mode	zero
 
 shader_groups	/Media/=media
 shader_note	The Wolf Among Us Remastered shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

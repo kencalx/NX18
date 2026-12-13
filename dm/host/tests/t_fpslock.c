@@ -65,6 +65,29 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 42) {
+        // 42: DM_FPS_TARGET=0 with the fresh-stamp waiter verified (SONIC PICO PARK 1.0.1a, upstream ea1391a76 case 67): the period is cleared at the game's vSyncCount 1, left
+        // at its vSyncCount 2, and cleared again when the game returns to 1. 43: without the verified waiter the period stays at vSyncCount 1 (upstream case 68)
+        sync = (int32_t *)(base + 0x6000);
+        f = (float *)(base + 0x6010);
+        g_mod[0].unity_nvn_count = 0x6000; g_mod[0].unity_nvn_period = 0x6010;
+        g_mod[0].unity_nvn_single_vblank = which == 42;
+        setenv("DM_FPS_TARGET", "0", 1);
+        *sync = 1; *f = 1.0f / 60.0f;
+        assert(dm_fps_lock_engine() == 1);
+        dm_fps_lock_tick();
+        if (which == 42) {
+            assert(*sync == 1 && *f == 0.0f && writes == 1);
+            dm_fps_lock_tick(); assert(writes == 1);
+            *sync = 2; *f = 2.0f / 60.0f;
+            dm_fps_lock_tick(); assert(*sync == 2 && *f == 2.0f / 60.0f && writes == 1);
+            *sync = 1; *f = 1.0f / 60.0f;
+            dm_fps_lock_tick(); assert(*sync == 1 && *f == 0.0f && writes == 2);
+        } else {
+            assert(*sync == 1 && *f == 1.0f / 60.0f && writes == 0);
+        }
+        munmap(base, len); return;
+    }
     if (which == 6 || which == 31) {   // 31: DM_FPSLOCK_MARGIN=0
         strcpy(g_mod[0].build_id, "c9a3dd7702075ecd90101f4555389582");
         *(uintptr_t *)(base + 0x1295b3f0) = (uintptr_t)object;
@@ -294,7 +317,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 42; i++) {
+    for (int i = 0; i < 44; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

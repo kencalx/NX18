@@ -24,3 +24,7 @@ sys_resource	0x0
 
 shader_groups	/ACB_PATCH/=acbpatch
 shader_note	Assassin’s Creed Brotherhood shaders
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

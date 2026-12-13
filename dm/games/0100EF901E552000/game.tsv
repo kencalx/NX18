@@ -40,3 +40,7 @@ depth_mode	zero
 # All 350 vertex shaders that select buffer textures at runtime read
 # separate texture slots 0–10 and sampler slots 0–3 from c2.
 tex_dyn_slots	on
+
+# No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
+# (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)
+tables_from	split

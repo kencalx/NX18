@@ -589,6 +589,10 @@ HLE_FORCE("_ZN2nn2oe13GetRegionCodeEv", "console region (set:sys); from DM_LANG"
 // Age of Imprisonment asks at boot (main+0x1af4504), after picking its language from GetDesiredLanguage. The host's language is DM_LANG alone and limits nothing
 HLE_FORCE("_ZN2nn2oe26IsLanguageSelectionLimitedEv", "language selection limit (through am): none", unsigned, h_oe_LangLimited, void) { return 0; }
 
+// Whether the console supports TensorRT: the SDK asks the am application proxy, which the host does not open (oe::Initialize), and calls through a null.
+// Super Mario Party Jamboree's Switch 2 program (SDK 20) asks early in its boot. The host has no TensorRT runtime (upstream 4d4db1582)
+HLE_FORCE("_ZN2nn2oe19IsTensorRtSupportedEv", "TensorRT support: none on the host", unsigned, h_oe_TensorRt, void) { return 0; }
+
 // nn::util::Uuid 16 bytes: a fixed local value (only used to tell devices apart locally, networking is cut)
 HLE_FORCE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", "pseudo device ID; a fixed host value", void, h_oe_GetDevId, uint8_t *uuid) {
     if (!uuid) return;

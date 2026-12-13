@@ -6,6 +6,8 @@
 //   one whose word names a thread becomes a lock waiter behind it.
 // - TLR[0x110] (CurrentThreadHandle, Horizon/SDK 22+): svc_thread_main_init and CreateThread/thread_main store the thread's handle (not its svcGetThreadId ID) at TLR+0x110,
 //   so a mutex owner word taken from TLR+0x110 is accepted by ArbitrateLock.
+// - CreateThread FPU status (Horizon's KThreadContext::CloneFpuStatus): a created thread starts with the FPCR and FPSR its creator had at CreateThread (not StartThread),
+//   flush-to-zero (FPCR.FZ, bit 24) included.
 // The host used to wait on the word alone in both, so a word of 0x40000000 (owner 0 with the waiters bit) held its caller until some thread released that address.
 // Each call runs on a guest thread of its own, so a call that blocks shows as a failed check rather than a hang.
 #include "../hle_thread.c"
@@ -35,6 +37,36 @@ static void tlr_worker(uint64_t unused) {
     atomic_store_explicit(&g_worker_tlr, tlr_current_handle(), memory_order_release);
     while (!atomic_load_explicit(&g_worker_release, memory_order_acquire)) usleep(1000);
 }
+#if defined(__aarch64__)
+static uint64_t fpu_read_fpcr(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static uint64_t fpu_read_fpsr(void) { uint64_t v; __asm__ volatile("mrs %0, fpsr" : "=r"(v)); return v; }
+static void fpu_write_fpcr(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v) : "memory"); }
+static void fpu_write_fpsr(uint64_t v) { __asm__ volatile("msr fpsr, %0" :: "r"(v) : "memory"); }
+typedef struct { _Atomic uint32_t fpcr, fpsr, sq_bits; _Atomic int done; } fpu_obs_t;
+static void fpu_worker(uint64_t arg) {
+    fpu_obs_t *o = (fpu_obs_t *)(uintptr_t)arg;
+    uint32_t fpcr = (uint32_t)fpu_read_fpcr(), fpsr = (uint32_t)fpu_read_fpsr();
+    // -2.117e-22f (0x9b800000) squared: +0.0f under FZ = 1, the subnormal 0x00000020 under FZ = 0
+    volatile uint32_t in_bits = 0x9b800000u;
+    uint32_t b = in_bits; float f; memcpy(&f, &b, 4);
+    float sq = f * f; uint32_t sq_bits; memcpy(&sq_bits, &sq, 4);
+    atomic_store_explicit(&o->fpcr, fpcr, memory_order_relaxed);
+    atomic_store_explicit(&o->fpsr, fpsr, memory_order_relaxed);
+    atomic_store_explicit(&o->sq_bits, sq_bits, memory_order_relaxed);
+    atomic_store_explicit(&o->done, 1, memory_order_release);
+}
+// Create (with the given FPCR / FPSR), then set the creator's to start_fpcr / start_fpsr before StartThread; run the worker to its exit
+static void fpu_run(fpu_obs_t *o, uint8_t *stack_top, uint64_t fpcr, uint64_t fpsr, uint64_t start_fpcr, uint64_t start_fpsr) {
+    fpu_write_fpcr(fpcr); fpu_write_fpsr(fpsr);
+    uint64_t cr[31] = {0, (uint64_t)fpu_worker, (uint64_t)(uintptr_t)o, (uint64_t)(uintptr_t)stack_top, 44, 0};
+    assert(svc_thread(0x08, cr) && !cr[0]);
+    uint32_t h = (uint32_t)cr[1];
+    fpu_write_fpcr(start_fpcr); fpu_write_fpsr(start_fpsr);
+    uint64_t st[31] = {h}; assert(svc_thread(0x09, st) && !st[0]);
+    uint64_t w[31] = {0, (uint64_t)&h, 1, (uint64_t)-1}; assert(svc_thread(0x18, w) && !w[0]);
+    uint64_t cl[31] = {h}; assert(svc_thread(0x16, cl) && !cl[0]);
+}
+#endif
 
 static int g_fails, g_checks;
 #define CHECK(c, ...) do { g_checks++; int ok_ = (c); if (!ok_) g_fails++; printf("%s ", ok_ ? "✓" : "✗"); printf(__VA_ARGS__); printf("\n"); } while (0)
@@ -150,6 +182,23 @@ int main(void) {
         uint64_t wr[31] = {0, (uint64_t)&wh, 1, (uint64_t)-1}; assert(svc_thread(0x18, wr) && !wr[0]);
         uint64_t cl[31] = {wh}; assert(svc_thread(0x16, cl) && !cl[0]);
     }
+
+#if defined(__aarch64__)
+    // CreateThread FPU status (KThreadContext::CloneFpuStatus): FPCR (FZ, bit 24) and FPSR as the creator had them at CreateThread, not at StartThread
+    {
+        static uint8_t fpu_stack[2][4096] __attribute__((aligned(16)));
+        uint64_t fpcr0 = fpu_read_fpcr(), fpsr0 = fpu_read_fpsr();
+        const uint64_t fz = 1u << 24, ixc = 1u << 4;
+        fpu_obs_t a = {0}, b = {0};
+        fpu_run(&a, fpu_stack[0] + sizeof fpu_stack[0], fpcr0 | fz, fpsr0 | ixc, fpcr0 & ~fz, fpsr0 & ~ixc);   // FZ and IXC set at CreateThread, cleared before StartThread
+        uint32_t c1 = atomic_load_explicit(&a.fpcr, memory_order_acquire), s1 = atomic_load_explicit(&a.fpsr, memory_order_acquire), q1 = atomic_load_explicit(&a.sq_bits, memory_order_acquire);
+        CHECK(atomic_load_explicit(&a.done, memory_order_acquire) && (c1 & fz) && (s1 & ixc) && q1 == 0, "CreateThread passes on FPCR.FZ and FPSR from CreateThread time: fpcr=%#x fpsr=%#x sq=%#x", c1, s1, q1);
+        fpu_run(&b, fpu_stack[1] + sizeof fpu_stack[1], fpcr0 & ~fz, fpsr0 & ~ixc, fpcr0 & ~fz, fpsr0 & ~ixc);   // FZ = 0: the square stays subnormal
+        uint32_t c2 = atomic_load_explicit(&b.fpcr, memory_order_acquire), q2 = atomic_load_explicit(&b.sq_bits, memory_order_acquire);
+        CHECK(atomic_load_explicit(&b.done, memory_order_acquire) && !(c2 & fz) && q2 == 0x20u, "CreateThread with FZ = 0 keeps FZ = 0: fpcr=%#x sq=%#x", c2, q2);
+        fpu_write_fpcr(fpcr0); fpu_write_fpsr(fpsr0);
+    }
+#endif
 
     // SignalProcessWideKey: a condition waiter W holds its lock and waits on the key (svc 0x1C lets the lock go); then the lock word is set to name `owner` and the key is signalled
     for (int named = 0; named < 2; named++) {

@@ -6368,7 +6368,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[187];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[190];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // Every texture view with a level / layer range goes through mtl_view / mtl_view_sw (after S2Arm a6ba2b665). A range past its source makes newTextureView abort the whole process in
 // Metal's validation, with or without the debug layer ("newSliceRange.location + length (3) must be <= (2)": S2Arm's iPhone reports; copy_t2t_draw had its own check, f36edf8c6). Out of
@@ -9674,6 +9674,49 @@ static void rb_swap_rows(uint8_t *p, size_t wb, size_t rows, size_t nz, size_t r
         else for (size_t i = 0; i < wb / 2; i++) q[i] = (uint16_t)((q[i] & ~m) | (q[i] & 31u) << shift | (q[i] >> shift & 31u));
     }
 }
+// Three-component uncompressed formats (0x19–0x24: RGB8 / RGB16 / RGB32). Metal has no three-component pixel format for an ordinary texture, so the host holds them in the
+// four-component format of the same kind (RGBA8 / RGBA16 / RGBA32, sampled with a = 1: nvn_fmt_to_mtl) and converts where bytes cross between guest memory and the host
+// texture: uploads (pkg_upload_, rgb3_expand_rows), buffer ↔ texture copies (rgb3_conv_gpu) and ReadTexels (rgb3_pack_rows). Stores into storage take the copy's own
+// three-component source (gsb_store_buf); a store from the host texture is refused (gsb_host_ok: another texel size). Buffer textures use Metal's three-component texture
+// buffers instead (tbuf_fmt). Unrailed 2 fills 2D RGB32F textures with buffer-to-texture copies (upstream f1600c814). The bytes per component (1, 2 or 4), else 0
+static int rgb3_comp_bytes(int f) {
+    if (f >= NVN_FORMAT_RGB8 && f <= NVN_FORMAT_RGB8I) return 1;
+    if (f >= NVN_FORMAT_RGB16F && f <= NVN_FORMAT_RGB16I) return 2;
+    if (f >= NVN_FORMAT_RGB32F && f <= NVN_FORMAT_RGB32I) return 4;
+    return 0;
+}
+// The fourth component's bits for a = 1 in the four-component host format
+static uint32_t rgb3_alpha_bits(int f) {
+    switch (f) {
+        case NVN_FORMAT_RGB8: return 0xFFu;
+        case NVN_FORMAT_RGB8SN: return 0x7Fu;
+        case NVN_FORMAT_RGB16F: return 0x3C00u;
+        case NVN_FORMAT_RGB16: return 0xFFFFu;
+        case NVN_FORMAT_RGB16SN: return 0x7FFFu;
+        case NVN_FORMAT_RGB32F: return 0x3F800000u;
+        default: return 1u;   // the integer kinds: 1
+    }
+}
+// Widens w three-component texels to four in place in each of rows rows of nz images (rows row apart, images img apart; row >= w * 4 * comp), a = one. Backwards, so a row
+// whose three-component bytes start where its four-component ones do is not overwritten before it is read
+static void rgb3_expand_rows(uint8_t *p, size_t w, size_t rows, size_t nz, size_t row, size_t img, int comp, uint32_t one) {
+    for (size_t z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
+        uint8_t *r = p + z * img + y * row;
+        if (comp == 4) { uint32_t *q = (uint32_t *)r;
+            for (size_t x = w; x-- > 0; ) { uint32_t c0 = q[3 * x], c1 = q[3 * x + 1], c2 = q[3 * x + 2]; q[4 * x] = c0; q[4 * x + 1] = c1; q[4 * x + 2] = c2; q[4 * x + 3] = one; } }
+        else if (comp == 2) { uint16_t *q = (uint16_t *)r;
+            for (size_t x = w; x-- > 0; ) { uint16_t c0 = q[3 * x], c1 = q[3 * x + 1], c2 = q[3 * x + 2]; q[4 * x] = c0; q[4 * x + 1] = c1; q[4 * x + 2] = c2; q[4 * x + 3] = (uint16_t)one; } }
+        else for (size_t x = w; x-- > 0; ) { uint8_t c0 = r[3 * x], c1 = r[3 * x + 1], c2 = r[3 * x + 2]; r[4 * x] = c0; r[4 * x + 1] = c1; r[4 * x + 2] = c2; r[4 * x + 3] = (uint8_t)one; }
+    }
+}
+// Packs four-component host texels back into the guest's three-component rows
+static void rgb3_pack_rows(uint8_t *dst, size_t drow, size_t dimg, const uint8_t *src, size_t srow, size_t simg, size_t w, size_t rows, size_t nz, int comp) {
+    size_t sb = (size_t)comp * 4u, db = (size_t)comp * 3u;
+    for (size_t z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
+        const uint8_t *s = src + z * simg + y * srow; uint8_t *d = dst + z * dimg + y * drow;
+        for (size_t x = 0; x < w; x++) memcpy(d + x * db, s + x * sb, db);
+    }
+}
 // A zero-copy buffer over [addr, addr + len) for the open upload batch, which retires it with its staging, for a large pool, or a pool no address was given out in and that is not resident: a
 // one-time read must not leave that memory wired. In Ocarina of Time's first scene, pools that hold only textures took 4.6 GB of the working set against 1.6 GB for the textures made from them.
 // nil elsewhere (or if it is refused: the caller looks the address up as usual). The GPU only reads it, so it is made over the pages the upload has just protected, not through pool_buf,
@@ -9812,13 +9855,14 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     MTLTextureUsage keep_eff = direct_ro_prev ? (keep & ~(MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) : keep;
     d.usage |= keep_eff & (MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
     int rb_shift = rb_packed_shift(t->d.format);   // the RGB565 family is repacked into Metal's order on the CPU (rb_packed_shift)
+    int rgb3 = rgb3_comp_bytes(t->d.format);       // three-component formats are widened to four components on the CPU (rgb3_expand_rows)
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;   // linear storage no view could take (linear_fit): its rows are copied on the CPU
     // Mip drop (md_pick): the host texture's level l is the game's level l + md; only a tracked upload (stamp) of a texture never drawn into, with every level made by the loops below
     int md_path = (keep_eff & ~own) || (keep_eff & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) ? MDR_DRAWN : !stamp ? MDR_UNTRACKED : -1, md_why;   // linear and repacked formats are md_pick's own
     unsigned md = md_pick(t, md_path, &md_why);
     if (!md) md_tally(t, md_why);
     if (md) { d.width = t->d.width >> md; d.height = t->d.height >> md; d.mipmapLevelCount -= md; }
-    int direct = !md && !linear && !rb_shift && stamp && direct_upload_on() && g_nvn_deswz_gpu && !(t->pool && nvn_sparse_pool(t->pool)) && !(d.usage & MTLTextureUsageRenderTarget) && nvn_deswz_gpu_direct_supported(&t->d);
+    int direct = !md && !linear && !rb_shift && !rgb3 && stamp && direct_upload_on() && g_nvn_deswz_gpu && !(t->pool && nvn_sparse_pool(t->pool)) && !(d.usage & MTLTextureUsageRenderTarget) && nvn_deswz_gpu_direct_supported(&t->d);
     // Partial re-upload: drawn or written on the GPU, or upgraded: the texture it replaces has usage its description does not give (tex_upgrade's render-target, format-view or image use, which
     // copies the content into its new texture in the submission, after the upload batch that would read it; only render-target and format-view use carry over into d, so an image use was missed)
     int gpu_written = (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) || (keep_eff & ~own);   // before the direct path's own usage
@@ -9838,12 +9882,13 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     if (!fits) res_add(mt);   // First upload and non-spare re-upload register residency here (reused spare is already resident)
     int sparse = t->pool && nvn_sparse_pool(t->pool);
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    size_t mbpb = rgb3 ? (size_t)rgb3 * 4u : (size_t)bpb;   // the host texture's bytes per texel (the CPU path's staging)
     unsigned layers = (t->d.target == 4 || t->d.target == 9) ? t->d.depth : t->d.target == 8 ? 6 : t->d.target == 3 ? t->d.height : 1;   // a cube array's depth counts layer-faces (tex_desc)
     // Partial re-upload (part_reupload_on): kept[level * layers + layer] = 1 for a level of a layer not written since `since`; kept_from: the texture it is copied from (nil: it is in mt already)
     unsigned nsub = (unsigned)d.mipmapLevelCount * layers; uint8_t *kept = NULL; id<MTLTexture> kept_from = nil; uint64_t since = 0, since_gen = 0, src_len = t->L.size;
     band_run *runs = NULL; unsigned nruns = 0, runcap = 0, nbanded = 0;   // banded images' written runs, in image order (reup_coalesce_on)
     uint64_t st[GSB_NEAR][2]; int nst = 0;   // the GPU stores into the storage since the content it builds on was read (gsb_log_since)
-    int partial = !md && base && stamp && part_reupload_on() && !linear && !rb_shift && !sparse && !gpu_written && g_nvn_deswz_gpu && t->mem && base->span && nsub && nsub <= 4096
+    int partial = !md && base && stamp && part_reupload_on() && !linear && !rb_shift && !rgb3 && !sparse && !gpu_written && g_nvn_deswz_gpu && t->mem && base->span && nsub && nsub <= 4096
                && d.mipmapLevelCount == t->d.levels && (uint64_t)layers * t->L.layer_size <= t->L.size;
     if (partial) {
         // It builds on the spare it is made into (which holds the storage as read at its own upload) or, for a new texture, copies the rest from the one it replaces. Either only once that texture's
@@ -9887,7 +9932,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     size_t total = 0, total_up = 0, band_kept = 0;   // all levels and layers (the CPU path); those deswizzled on the GPU; the bytes of banded images kept
     for (unsigned l = 0, ri = 0; l < d.mipmapLevelCount; l++) {
         uint32_t w, h, z; tex_lsize(t, l + md, &w, &h, &z);
-        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, one = pitch * ((h + bh - 1) / bh) * z; unsigned nk = 0;
+        size_t pitch = (size_t)((w + bw - 1) / bw) * mbpb, one = pitch * ((h + bh - 1) / bh) * z; unsigned nk = 0;   // mbpb == bpb but for the CPU path's widened formats
         if (kept) for (unsigned y = 0; y < layers; y++) nk += kept[l * layers + y];
         total += one * layers; total_up += one * (layers - nk);
         for (unsigned y = 0; y < layers; y++) if (ri < nruns && runs[ri].img == l * layers + y) {   // a banded image: only its runs
@@ -9899,12 +9944,12 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     // A texture in a large pool (BIG_MIN) or one that holds only textures is read through a buffer of its own, held by the upload batch: a one-time read must not leave that memory wired for good
     id<MTLBuffer> upsrc = nil;
     unsigned upsrc_seq = 0;   // the upload batch that holds upsrc (g_up_seq counts the batches up_begin opens)
-    if (!linear && !rb_shift && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem, src_len, &mo, 1); upsrc_seq = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }   // (up_big_src may begin a new batch)
+    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem, src_len, &mo, 1); upsrc_seq = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }   // (up_big_src may begin a new batch)
     t_tex_upload_lookup = 1;
-    int use_gpu = !linear && !rb_shift && !sparse && g_nvn_deswz_gpu && (upsrc || mtl_addr((uint64_t)t->mem, t->L.size, &mb, &mo));   // a sparse pool's texture is gathered through its page table on the CPU
+    int use_gpu = !linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu && (upsrc || mtl_addr((uint64_t)t->mem, t->L.size, &mb, &mo));   // a sparse pool's texture is gathered through its page table on the CPU
     t_tex_upload_lookup = 0;
     unsigned seq_at_lookup = g_up_seq;   // the batch the lookup noted in the pool (pool_counted): the GPU reads mb there, unless taking the staging below flushes it
-    if (g_nvn_deswz_gpu && !use_gpu && !sparse && !rb_shift && !linear) RED_ONCE(40, "swizzled texture storage is not in a memory pool; falling back to the CPU (ser=%llu %ux%u format %#x, storage %p = pool %p + offset %#llx, pool size %#llx, layout size %#llx)",
+    if (g_nvn_deswz_gpu && !use_gpu && !sparse && !rb_shift && !rgb3 && !linear) RED_ONCE(40, "swizzled texture storage is not in a memory pool; falling back to the CPU (ser=%llu %ux%u format %#x, storage %p = pool %p + offset %#llx, pool size %#llx, layout size %#llx)",
         (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (void *)t->mem, t->pool ? (void *)t->pool->mem : NULL, (unsigned long long)t->off, t->pool ? (unsigned long long)t->pool->size : 0ull, (unsigned long long)t->L.size);
     if (use_gpu) {
         // The GPU reads the memory pool at execution time, which is closer to a real Switch than a snapshot at CPU upload time; the dirty-page stamp is still taken before encoding, and later writes still trigger a re-upload.
@@ -10020,19 +10065,21 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
         uint32_t w, h, z; tex_lsize(t, l + md, &w, &h, &z);
         size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
+        size_t mpitch = (size_t)((w + bw - 1) / bw) * mbpb;   // the staging's rows: pitch but for a widened three-component format
         for (unsigned y = 0; y < layers; y++) {
             if (linear) {   // one 2D level (linear_fit): rows of the storage's stride, the same pitch GetStorageSize counts
                 size_t srow = tex_linear_row(t);
                 if (l || y || z != 1 || srow < pitch || srow * rows > t->L.size) { RED_ONCE(153, "linear texture upload: %ux%u format %#x target %d levels %u is not one 2D level of rows (stride %zu)", t->d.width, t->d.height, t->d.format, t->d.target, t->d.levels, srow); break; }
-                if (srow == pitch) dm_copy_big((uint8_t *)stg.contents + off, src, pitch * rows, DMC_LINEAR);   // rows back to back: one copy
-                else for (size_t r = 0; r < rows; r++) dm_copy_big((uint8_t *)stg.contents + off + r * pitch, src + r * srow, pitch, DMC_LINEAR);
-            } else if (nvn_deswizzle(&t->d, l + md, y, src, (uint8_t *)stg.contents + off, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+                if (srow == pitch && mpitch == pitch) dm_copy_big((uint8_t *)stg.contents + off, src, pitch * rows, DMC_LINEAR);   // rows back to back: one copy
+                else for (size_t r = 0; r < rows; r++) dm_copy_big((uint8_t *)stg.contents + off + r * mpitch, src + r * srow, pitch, DMC_LINEAR);
+            } else if (nvn_deswizzle(&t->d, l + md, y, src, (uint8_t *)stg.contents + off, mpitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+            if (rgb3) rgb3_expand_rows((uint8_t *)stg.contents + off, w, rows, z, mpitch, mpitch * rows, rgb3, rgb3_alpha_bits(t->d.format));
             if (rb_shift) rb_swap_rows((uint8_t *)stg.contents + off, pitch, rows, z, pitch, pitch * rows, rb_shift);
             if (zb && l < 16) { const uint64_t *q = (const uint64_t *)((const uint8_t *)stg.contents + off); size_t nb = pitch * rows * z / 16;
                 for (size_t i = 0; i < nb; i++) g_zb[l] += !(q[2 * i] | q[2 * i + 1]);
                 g_zb_tot[l] += (uint32_t)nb; }
-            up_blit_add(stg, off, pitch, pitch * rows, MTLSizeMake(w, h, z), mt, y, l);
-            off += pitch * rows * z;
+            up_blit_add(stg, off, mpitch, mpitch * rows, MTLSizeMake(w, h, z), mt, y, l);
+            off += mpitch * rows * z;
         }
     }
     free(part);
@@ -10278,7 +10325,7 @@ void mtl_sp_phys_gone(const void *mem, uint64_t size) {
 // its tail one Metal tile, and (packaged ones) at least SP_MIN made whole. gpu: one the GPU writes (tex_mtl_'s GPU texture path, tex_desc(t, 0)), whose tiles get no upload
 static NvSparse *sparse_make(const tex_t *t, int gpu, __strong id<MTLTexture> *made) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_SPARSE_TILES"); on = !e || atoi(e); }
-    if (!on || !t->pool || !nvn_sparse_pool(t->pool) || !t->mem || (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != 4) || t->d.samples > 1 || rb_packed_shift(t->d.format)) return nil;
+    if (!on || !t->pool || !nvn_sparse_pool(t->pool) || !t->mem || (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != 4) || t->d.samples > 1 || rb_packed_shift(t->d.format) || rgb3_comp_bytes(t->d.format)) return nil;
     uint32_t tw, th, td; int n = nvn_tex_sparse_tiles(&t->d, &tw, &th, &td);
     if (n <= 0 || n > 15 || td != 1 || t->d.levels > 16) return nil;
     MTLTextureDescriptor *d = tex_desc(t, !gpu); if (!d) return nil;
@@ -11262,6 +11309,7 @@ static int linear_fit(const tex_t *t, uint32_t *pf, void **mb, uint64_t *mo, siz
                                         (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.flags, (unsigned long long)*mo, *row, (unsigned long)al, n);
         return -1;
     }
+    if (rgb3_comp_bytes(t->d.format)) return -1;   // three-component: no view on the guest's rows can take them (12-byte texels into a widened host format); uploaded widened from its storage
     return 1;
 }
 // Whether a linear texture's storage holds its content, so that one no view can take is uploaded from there and again after each CPU write (tex_mtl_), and read there (mtl_read_texels).
@@ -12039,9 +12087,9 @@ static const uint8_t *srgb_twins(uint32_t f) {
     static uint8_t tw[256][5]; static dispatch_once_t once;
     dispatch_once(&once, ^{
         for (int a = 1; a < 256; a++) { uint32_t pa = 0, pb = 0; uint8_t sw[4]; int n = 0;
-            if (!nvn_fmt_to_mtl(a, &pa, sw) || !pa) continue;
+            if (rgb3_comp_bytes(a) || !nvn_fmt_to_mtl(a, &pa, sw) || !pa) continue;
             for (int b = 1; b < 256 && n < 4; b++) {
-                if (b == a || !nvn_fmt_to_mtl(b, &pb, sw) || !pb || pa == pb) continue;
+                if (b == a || rgb3_comp_bytes(b) || !nvn_fmt_to_mtl(b, &pb, sw) || !pb || pa == pb) continue;
                 for (size_t i = 0; i < sizeof g_pfv_srgb / sizeof *g_pfv_srgb; i++)
                     if ((pa == g_pfv_srgb[i].a && pb == g_pfv_srgb[i].b) || (pa == g_pfv_srgb[i].b && pb == g_pfv_srgb[i].a)) { tw[a][n++] = (uint8_t)b; break; }
             }
@@ -12094,7 +12142,7 @@ static int tbuf_fmt(int f, uint32_t *pf, uint8_t swz[4]) {
         if (g_tbuf_rgb3) MLOG("buffer textures: three-component formats (RGB8 / RGB16 / RGB32) made as Metal's three-component texture buffers (%s; first format %#x)", g_gpu_apple11 ? "Apple11 GPU" : "an Apple10 GPU", f);
         else RED_ONCE(36, "buffer texture format %#x (three-component) not mapped: this GPU lacks Metal's three-component formats (Apple10 GPUs and later); the slot reads 0", f);
     }
-    if (!g_tbuf_rgb3) return nvn_fmt_to_mtl(f, pf, swz);
+    if (!g_tbuf_rgb3) { if (pf) *pf = 0; return 0; }   // never the widened mapping of an ordinary texture (nvn_fmt_to_mtl): its 16-byte elements would not match the 12-byte ones in memory
     if (pf) *pf = m;
     return k;
 }
@@ -23260,7 +23308,7 @@ static int stand_make(int id_) {   // Caller holds g_rmu
 static int stand_make_(int id_) {
     treg_t *r = &g_treg[id_]; const tex_t *t = &r->t;
     r->stand_no = 1;   // looked at: not again while this registration stands
-    if (!t->mem || t->d.samples > 1 || t->d.width > 16384 || t->d.height > 16384 || fmt_depth(t->d.format) || rb_packed_shift(t->d.format)
+    if (!t->mem || t->d.samples > 1 || t->d.width > 16384 || t->d.height > 16384 || fmt_depth(t->d.format) || rb_packed_shift(t->d.format) || rgb3_comp_bytes(t->d.format)
         || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) || (t->pool && nvn_sparse_pool(t->pool))) return 0;
     unsigned s0, ns; MTLTextureType tt; stand_shape sh;
     if (!stand_layers(r, &s0, &ns, &tt) || !stand_shape_of(t, &sh)) return 0;
@@ -31878,6 +31926,62 @@ static int rb_swap_gpu(uint64_t src, size_t row, size_t img, uint64_t dst, size_
     static int once; if (!once++) MLOG("RGB565-family copy between guest memory and a host texture: red and blue exchanged on the GPU (first case %zux%zux%zu texels)", wb / 2, rows, nz);
     return 1;
 }
+// Three-component texels (rgb3_comp_bytes) between the guest's rows and the widened host texture's, on the GPU: pack == 0 expands 3 → 4 (a = one), pack == 1 packs 4 → 3. w x h texels
+// of nz images, src rows srow / images simg apart, dst drow / dimg. Dispatched in the copy encoder, ordered by its barriers with the copy beside it (dispatch_enc, as rb_swap_gpu)
+static int rgb3_conv_gpu(int pack, uint64_t src, size_t srow, size_t simg, uint64_t dst, size_t drow, size_t dimg, uint32_t w, uint32_t h, uint32_t nz, uint32_t comp, uint32_t one) {
+    static id<MTLComputePipelineState> ps[2]; static int failed[2];
+    if (failed[pack]) return 0;
+    if (!ps[pack]) {
+        NSError *e = nil; id<MTLLibrary> lib = host_lib("rgb3_conv", &e);   // dm/gfx/msl/rgb3_conv.metal
+        ps[pack] = lib ? host_cps(lib, pack ? @"rgb3_pack" : @"rgb3_expand", nil, &e) : nil;
+        if (!ps[pack]) { failed[pack] = 1; MLOG("[RED] cannot create the three-component %s: %s", pack ? "packing" : "expansion", e.localizedDescription.UTF8String); return 0; }
+    }
+    id<MTLBuffer> pb; size_t po = arena_alloc(64, &pb);
+    struct { uint64_t s, d, srow, simg, drow, dimg; uint32_t w, h, comp, one; } *p = (void *)((uint8_t *)pb.contents + po);
+    _Static_assert(sizeof *p <= 64, "the rgb3 parameters fit their arena slot");
+    *p = (typeof(*p)){src, dst, (uint64_t)srow, (uint64_t)simg, (uint64_t)drow, (uint64_t)dimg, w, h, comp, one};
+    id<MTL4ComputeCommandEncoder> e = dispatch_enc();
+    enc_c_args(e, pb.gpuAddress + po, 0); enc_c_pso(e, ps[pack]);
+    enc_c_dispatch(e, MTLSizeMake((w + 63u) / 64u, h, nz), MTLSizeMake(64, 1, 1));
+    static int once[2]; if (!once[pack]++) MLOG("three-component texture %s on the GPU (first case %ux%ux%u texels, %u bytes a component)", pack ? "to buffer: packed 4 → 3" : "from buffer: expanded 3 → 4", w, h, nz, comp);
+    return 1;
+}
+// A texture-to-buffer copy of a DEPTH24_STENCIL8 texture, whose host texture is Depth32Float_Stencil8 (two planes: float depth, byte stencil). NVN's texel is (UNORM24 depth << 8) |
+// stencil; a plain blit of the combined texture is not valid in Metal (API validation stops the process; without it the copy took float depth and lost the stencil). So each plane
+// is copied apart into the frame arena (MTLBlitOptionDepthFromDepthStencil / StencilFromDepthStencil) and the pack_d24s8 kernel packs them into the destination's rows (row bytes
+// apart, slices image apart; any byte offset). Metroid Prime 4's Scan Visor reads its targets' stencil tags back this way (upstream NXNative 42fe51ed3, PR #3898)
+static void copy_d24s8_to_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsigned level, unsigned layer, unsigned slices, id<MTLBuffer> dst, size_t offset, size_t row, size_t image) {
+    size_t width = (size_t)r->width, height = (size_t)r->height;
+    if (row < width * 4 || row > UINT32_MAX || image > UINT32_MAX || (slices > 1 && image < (height - 1) * row + width * 4)
+        || layer + (uint64_t)slices > t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6u : 1u)) {
+        RED_ONCE(189, "D24S8 texture-to-buffer copy %zux%zu x%u: row %zu / image %zu or layers %u+ outside the texture; not copied", width, height, slices, row, image, layer); return;
+    }
+    static id<MTLComputePipelineState> ps; static int failed;
+    if (failed) return;
+    if (!ps) {
+        NSError *e = nil; id<MTLLibrary> lib = host_lib("pack_d24s8", &e);   // dm/gfx/msl/pack_d24s8.metal
+        ps = lib ? host_cps(lib, @"pack_d24s8", nil, &e) : nil;
+        if (!ps) { failed = 1; MLOG("[RED] cannot create the D24S8 copy packer: %s (texture-to-buffer copies of D24S8 textures are not made)", e.localizedDescription.UTF8String); return; }
+    }
+    size_t depth_row = (width * 4 + 255) & ~(size_t)255, stencil_row = (width + 255) & ~(size_t)255;
+    size_t depth_image = depth_row * height, stencil_image = stencil_row * height;
+    id<MTLBuffer> depths, stencils, pb;
+    size_t depth_off = arena_alloc(depth_image * slices, &depths), stencil_off = arena_alloc(stencil_image * slices, &stencils), po = arena_alloc(64, &pb);
+    struct { uint64_t depth, stencil, dst; uint32_t width, height, depth_pitch, stencil_pitch, row, image; } *p = (void *)((uint8_t *)pb.contents + po);
+    _Static_assert(sizeof *p <= 64, "the D24S8 packer's parameters fit their arena slot");
+    *p = (typeof(*p)){depths.gpuAddress + depth_off, stencils.gpuAddress + stencil_off, dst.gpuAddress + offset,
+                      (uint32_t)width, (uint32_t)height, (uint32_t)(depth_row / 4), (uint32_t)stencil_row, (uint32_t)row, (uint32_t)image};
+    MTLOrigin origin = MTLOriginMake((NSUInteger)r->xoffset, (NSUInteger)r->yoffset, 0); MTLSize extent = MTLSizeMake(width, height, 1);
+    id<MTL4ComputeCommandEncoder> b = blit();
+    for (unsigned z = 0; z < slices; z++) {
+        enc_b_copy_texture_buffer_opt(b, t, layer + z, level, origin, extent, depths, depth_off + z * depth_image, depth_row, 0, MTLBlitOptionDepthFromDepthStencil);
+        enc_b_copy_texture_buffer_opt(b, t, layer + z, level, origin, extent, stencils, stencil_off + z * stencil_image, stencil_row, 0, MTLBlitOptionStencilFromDepthStencil);
+    }
+    id<MTL4ComputeCommandEncoder> e = dispatch_enc();
+    enc_c_args(e, pb.gpuAddress + po, 0); enc_c_pso(e, ps);
+    enc_c_dispatch(e, MTLSizeMake((width + 63) / 64, height, slices), MTLSizeMake(64, 1, 1));
+    static int once; if (!once++) MLOG("D24S8 texture-to-buffer copy: depth and stencil planes packed into NVN's texels on the GPU (first case %zux%zux%u)", width, height, slices);
+}
 // Metal requires buffer<->texture copy offsets, row strides, and (for multi-slice / 3D copies) image strides to be multiples of the texture's pixel or compressed-block byte size;
 // Apple Silicon hardware silently truncates misaligned offsets/strides and Metal API validation aborts. NVN accepts arbitrary linear byte offsets and strides (A Hat in Time uploads
 // a 256x256 BC1 splash from +2 mod 8, issue #3514). Stage misaligned copies through a 256-byte-aligned frame-arena slot on the GPU so command order is preserved.
@@ -31910,6 +32014,28 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     sbw_note(c->src, img * nz, SBW_GPU);
     if (!fam_is_valid(t)) { mtl_sub_fill(c->src, img * nz, 0); return; }   // cross-size read of a compressed family: zero without decoding another size's blocks or disturbing the live size
     id<MTLBuffer> db = (__bridge id<MTLBuffer>)mb;
+    // D24S8 (both planes, packed as NVN holds them: copy_d24s8_to_buffer). A view's depth / stencil mode picks what a shader samples; a copy takes both
+    if (!c->flags && !is3d && c->r.width > 0 && c->r.height > 0 && nz > 0 && c->r.zoffset >= 0 && c->tex->d.format == NVN_FORMAT_DEPTH24_STENCIL8
+        && (!c->has_view || !c->view.set_format || c->view.format == NVN_FORMAT_DEPTH24_STENCIL8) && t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && t.sampleCount == 1) {
+        copy_d24s8_to_buffer(t, &c->r, level, layer0 + (unsigned)c->r.zoffset, (unsigned)nz, db, mo, row, img);
+        return;
+    }
+    // A widened three-component format (rgb3_comp_bytes): the region's four-component texels into the frame arena, packed 4 → 3 on the GPU into the guest's rows (any offset and strides)
+    int rgb3 = rgb3_comp_bytes(c->tex->d.format);
+    if (rgb3) {
+        if (c->r.width <= 0 || !rows || nz <= 0) return;
+        size_t trow = (size_t)c->r.width * (size_t)rgb3 * 4u, timg = trow * rows;
+        id<MTLBuffer> tb; uint64_t to = arena_alloc(timg * (size_t)nz, &tb);
+        id<MTL4ComputeCommandEncoder> b = blit();
+        if (is3d)
+            enc_b_copy_texture_buffer(b, t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset), MTLSizeMake(c->r.width, c->r.height, nz), tb, to, trow, nz > 1 ? timg : 0);
+        else
+            for (int z = 0; z < nz; z++)
+                enc_b_copy_texture_buffer(b, t, layer0 + c->r.zoffset + z, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, 0), MTLSizeMake(c->r.width, c->r.height, 1), tb, to + (size_t)z * timg, trow, 0);
+        if (!rgb3_conv_gpu(1, tb.gpuAddress + to, trow, timg, db.gpuAddress + mo, row, img, (uint32_t)c->r.width, (uint32_t)rows, (uint32_t)nz, (uint32_t)rgb3, 0))
+            RED_ONCE(188, "three-component texture→buffer copy format %#x: GPU packing failed; the buffer is not written", c->tex->d.format);
+        return;
+    }
     size_t align = copy_buf_align(t, bpb);
     int bad_off = align > 1 && (mo % align != 0);
     int bad_row = align > 1 && (row % align != 0);
@@ -32014,14 +32140,17 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     if (in_storage) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     if (!mt || !tex_level_ok(mt, level, "CPU readback") || !fam_is_valid(mt)) { memset(dst, 0, img * nz); return; }   // a compressed family member whose heap holds another size reads 0
     mtl_finish_gpu_at(WS_READTEX);
-    id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * hb * nz options:MTLResourceStorageModeShared];
+    int rgb3 = rgb3_comp_bytes(t->d.format);   // a widened three-component texture: read back four components, packed to the guest's three (rgb3_pack_rows)
+    size_t mwb = rgb3 ? (size_t)r->width * (size_t)rgb3 * 4u : wb;
+    id<MTLBuffer> buf = [g_dev newBufferWithLength:mwb * hb * nz options:MTLResourceStorageModeShared];
     // On the Metal 4 queue, behind this thread's uploads and submissions (once_new): no wait for the upload batches first, as the classic queue needed
     NvOnce *cb = once_new(1); once_use(cb, mt); once_use(cb, buf); id<MTL4ComputeCommandEncoder> b = once_copy(cb);
     for (int z = 0; z < nz; z++)
         [b copyFromTexture:mt sourceSlice:is3d ? 0 : layer0 + r->zoffset + z sourceLevel:level sourceOrigin:MTLOriginMake(r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0)
-                sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * wb * hb destinationBytesPerRow:wb destinationBytesPerImage:wb * hb];
+                sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * mwb * hb destinationBytesPerRow:mwb destinationBytesPerImage:mwb * hb];
     once_end(cb, b); once_wait(cb);
-    for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
+    if (rgb3) rgb3_pack_rows(dst, row, img, (const uint8_t *)buf.contents, mwb, mwb * hb, (size_t)r->width, hb, (size_t)nz, rgb3);
+    else for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
     int shift = rb_copy_shift(t, mt); if (shift) rb_swap_rows(dst, wb, hb, (size_t)nz, row, img, shift);   // into the guest's order
     }
 }
@@ -32074,7 +32203,21 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     if (is3d && passdump()) { const char *dd = getenv("DM_NVN_CBDUMP"); if (dd) {   // the source bytes of a 3D upload, beside the uniform dumps (F<frame>_c3d_<serial>.bin)
         char p[1024]; snprintf(p, sizeof p, "%s/F%llu_c3d_%llu.bin", dd, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)c->tex->serial);
         FILE *f = fopen(p, "wb"); if (f) { fwrite((const uint8_t *)sb.contents + mo, 1, img * nz, f); fclose(f); } } }
-    size_t align = copy_buf_align(t, bpb);
+    // A three-component format into its widened host texture (rgb3_comp_bytes): expanded 3 → 4 (a = 1) on the GPU into the frame arena, which the blit copies from; any source
+    // offset and strides (the kernel reads bytes). The store into storage still takes the guest's three-component bytes (gsb_store_buf)
+    int rgb3 = rgb3_comp_bytes(c->tex->d.format);
+    uint64_t gsrc = sb.gpuAddress + mo; size_t grow = row, gimg = img;   // the guest's bytes, the storage's order (gsb_store_buf)
+    if (rgb3) {
+        if (c->r.width <= 0 || !rows || nz <= 0) return;
+        size_t drow = (size_t)c->r.width * (size_t)rgb3 * 4u, dimg = drow * rows;
+        id<MTLBuffer> ab; size_t ao = arena_alloc(dimg * (size_t)nz, &ab);
+        if (!rgb3_conv_gpu(0, gsrc, grow, gimg, ab.gpuAddress + ao, drow, dimg, (uint32_t)c->r.width, (uint32_t)rows, (uint32_t)nz, (uint32_t)rgb3, rgb3_alpha_bits(c->tex->d.format))) {
+            RED_ONCE(187, "three-component buffer→texture copy format %#x: GPU expansion failed; copy skipped", c->tex->d.format);
+            return;
+        }
+        sb = ab; mo = ao; row = drow; img = dimg;
+    }
+    size_t align = rgb3 ? 0 : copy_buf_align(t, bpb);   // the expansion's rows are aligned already
     int bad_off = align > 1 && (mo % align != 0);
     int bad_row = align > 1 && (row % align != 0);
     int bad_img = align > 1 && nz > 1 && (img % align != 0);
@@ -32103,7 +32246,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     }
     // Into Metal's order (rb_copy_shift): converted on the GPU into a staging area of the frame arena, which the blit copies from
     int shift = rb_copy_shift(c->tex, t);
-    uint64_t gsrc = sb.gpuAddress + mo; size_t grow = row, gimg = img;   // the guest's bytes, the storage's order (gsb_store_buf)
+    if (!rgb3) { gsrc = sb.gpuAddress + mo; grow = row; gimg = img; }   // after an alignment staging, its copy of the guest's bytes
     if (shift) {
         id<MTLBuffer> ab; size_t ao = arena_alloc(wb * rows * nz, &ab);
         if (rb_swap_gpu(sb.gpuAddress + mo, row, img, ab.gpuAddress + ao, wb, wb * rows, wb, rows, nz, shift)) { sb = ab; mo = ao; row = wb; img = wb * rows; }

@@ -31,3 +31,4 @@ On a fresh save, press A at the title, then + to advance each setup screen. Move
 
 - Misaligned physical mappings into a sparse virtual pool.
 - Reads past a storage buffer's bound address.
+- [`CreateThread` inherits the creator's `FPCR` and `FPSR`](../../../docs/reference/threads.md#createthread-inherits-the-creators-fpcr-and-fpsr) (upstream: resolved the mid-air cube freeze on an `X` drop, issue #3903).
