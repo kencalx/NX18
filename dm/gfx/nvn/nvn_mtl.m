@@ -8531,10 +8531,13 @@ static inline float tex_native_scale(const tex_t *t, int packaged) {
     if (__builtin_expect(s <= 1.0f, 1)) return 1.0f;
     if (packaged || !t || fmt_compressed(t->d.format)) return 1.0f;
     if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE) return 1.0f;
-    if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return 1.0f;
+    if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) return 1.0f;
+    // Allow NVN_TEXTURE_FLAGS_IMAGE on COMPRESSIBLE / DISPLAY render targets (e.g. SMO's main 1600x900 RG11B10F HDR color target sets COMPRESSIBLE | IMAGE);
+    // skipping them leaves color at 1x while depth/G-buffer scale to 1.5x, causing mixed-scale passes that draw into the top-left 1/S corner.
+    if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY))) return 1.0f;
     if (t->pool && nvn_sparse_pool(t->pool)) return 1.0f;
     uint32_t w = t->d.width, h = t->d.height;
-    if (w < 320 || h < 180 || w > 3840 || h > 2160) return 1.0f;
+    if (w < 160 || h < 90 || w > 3840 || h > 2160) return 1.0f;
     if (w == h && (w & (w - 1)) == 0) return 1.0f;   // keep square power-of-two shadow maps and reflection probes at 1x
     return s;
 }
