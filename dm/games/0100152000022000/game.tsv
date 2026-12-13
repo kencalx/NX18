@@ -16,6 +16,8 @@ program_id	0100152000022000
 name	Mario Kart 8 Deluxe
 ipa	MarioKart8Deluxe.ipa
 app_category	public.app-category.racing-games
+# Report Switch 2 (nn::pl::IsRunningOnOunce) by default for Switch 2 update enhancements (DM_SW2_MODE=0 overrides)
+sw2_mode	on
 # the race records SetRenderEnableConditional as a course loads: evaluated at replay, as on the GPU (drawn anyway, the same race route at the same frames looked the same; evaluated is NVN's behaviour)
 render_cond	on
 
