@@ -8535,7 +8535,8 @@ static inline float tex_native_scale(const tex_t *t, int packaged) {
     // Allow NVN_TEXTURE_FLAGS_IMAGE on COMPRESSIBLE / DISPLAY render targets (e.g. SMO's main 1600x900 RG11B10F HDR color target sets COMPRESSIBLE | IMAGE);
     // skipping them leaves color at 1x while depth/G-buffer scale to 1.5x, causing mixed-scale passes that draw into the top-left 1/S corner.
     if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY))) return 1.0f;
-    if (t->pool && nvn_sparse_pool(t->pool)) return 1.0f;
+    // Skip placement-sparse textures (NVN_TEXTURE_FLAGS_SPARSE), NOT whole virtual pools: games like SMO allocate normal RTs inside a virtual pool (nvn_sparse_pool=1) without SPARSE.
+    if (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) return 1.0f;
     uint32_t w = t->d.width, h = t->d.height;
     if (w < 160 || h < 90 || w > 3840 || h > 2160) return 1.0f;
     if (w == h && (w & (w - 1)) == 0) return 1.0f;   // keep square power-of-two shadow maps and reflection probes at 1x
@@ -32721,6 +32722,12 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     // Ounce + native resolution scaling: scale guest copy regions to actual Metal texture dimensions so same-scale copies stay fast blits and cross-scale copies hardware-resample via copy_t2t_draw.
     p_copy_t2t c_sc;
     if (__builtin_expect(g_native_scale > 1.0f, 0) && (s.width != c->src->d.width || s.height != c->src->d.height || d.width != c->dst->d.width || d.height != c->dst->d.height)) {
+        if ((s.width != c->src->d.width) != (d.width != c->dst->d.width)) {
+            static int n_mix;
+            if (n_mix++ < 6) MLOG("Ounce + mixed-scale copy #%d: src ser=%llu %ux%u->%lux%lu (tgt=%d fmt=%#x flags=%#x pkg=%d) -> dst ser=%llu %ux%u->%lux%lu (tgt=%d fmt=%#x flags=%#x pkg=%d)",
+                n_mix, (unsigned long long)c->src->serial, c->src->d.width, c->src->d.height, (unsigned long)s.width, (unsigned long)s.height, c->src->d.target, c->src->d.format, c->src->d.flags, tex_from_storage(c->src),
+                (unsigned long long)c->dst->serial, c->dst->d.width, c->dst->d.height, (unsigned long)d.width, (unsigned long)d.height, c->dst->d.target, c->dst->d.format, c->dst->d.flags, tex_from_storage(c->dst));
+        }
         c_sc = *c;
         double ssx = tex_scale_x(c->src, s), ssy = tex_scale_y(c->src, s);
         double dsx = tex_scale_x(c->dst, d), dsy = tex_scale_y(c->dst, d);
