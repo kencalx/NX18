@@ -8530,7 +8530,13 @@ static inline float tex_native_scale(const tex_t *t, int packaged) {
     float s = nvn_native_scale_val();
     if (__builtin_expect(s <= 1.0f, 1)) return 1.0f;
     if (packaged || !t || fmt_compressed(t->d.format)) return 1.0f;
-    if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE) return 1.0f;
+    // Allow 2D, 2D MSAA, and small-layer-count 2D array / 2D MSAA array render targets (e.g. SMO's 1600x900 RG11B10F HDR target uses TARGET_2D_ARRAY;
+    // keeping large arrays > 8 layers and square power-of-two shadow-cascade arrays at 1x).
+    if (t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY || t->d.target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY) {
+        if (t->d.depth > 8) return 1.0f;
+    } else if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE) {
+        return 1.0f;
+    }
     if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) return 1.0f;
     // Allow NVN_TEXTURE_FLAGS_IMAGE on COMPRESSIBLE / DISPLAY render targets (e.g. SMO's main 1600x900 RG11B10F HDR color target sets COMPRESSIBLE | IMAGE);
     // skipping them leaves color at 1x while depth/G-buffer scale to 1.5x, causing mixed-scale passes that draw into the top-left 1/S corner.
