@@ -26423,20 +26423,20 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             USE(ss, MTLResourceUsageRead);
         } else if (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TEXU) {
             int tid = b->kind == NVN_RB_TEXU ? ubo_tex_id(ubo_bind_handle(nvn_stage, b)) : (int)(tex_slot_h(S.tex[nvn_stage], S.img[nvn_stage], reg) & 0xfffff);
-            if (ns_on && ns_ntex < 72) {
-                float sc = 1.0f;
-                if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.d.width) {
-                    __unsafe_unretained id<MTLTexture> mt = (__bridge id<MTLTexture>)g_treg[tid].view;
-                    if (!mt) mt = tex_made(&g_treg[tid].t);
-                    if (mt && mt.width != g_treg[tid].t.d.width) sc = (float)mt.width / (float)g_treg[tid].t.d.width;
-                }
-                ns_tex_sc[ns_ntex++] = sc;
-            }
             if (bl_live_tex && b->kind == NVN_RB_TEX && bl_conv(b) == 1) {
                 bl_live_ent *e = &g_bl_live.t[nvn_stage][reg];
                 if (__builtin_expect(e->ep == bl_ep && e->h == (uint32_t)tid && e->dtt == b->dtt && e->dpf == b->dpf && e->kind == (uint8_t)b->kind, 1)) {
                     slots[aid] = e->rid;
                     if (e->edge) g_ab_edge = 1;
+                    if (ns_on && ns_ntex < 72) {
+                        float sc = 1.0f;
+                        if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.d.width) {
+                            __unsafe_unretained id<MTLTexture> mt = (__bridge id<MTLTexture>)g_treg[tid].view;
+                            if (!mt) mt = tex_made(&g_treg[tid].t);
+                            if (mt && mt.width != g_treg[tid].t.d.width) sc = (float)mt.width / (float)g_treg[tid].t.d.width;
+                        }
+                        ns_tex_sc[ns_ntex++] = sc;
+                    }
                     g_bl_live.hits++; continue;
                 }
                 __unsafe_unretained id<MTLTexture> t;
@@ -26444,10 +26444,18 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
                 uint64_t rid = tex_resolve(sh, nvn_stage, b, tid, fx, bl, &t);
                 uint8_t edge1 = g_ab_edge; g_ab_edge |= edge0;
                 slots[aid] = rid;
+                if (ns_on && ns_ntex < 72) {
+                    float sc = (t && tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.d.width && t.width != g_treg[tid].t.d.width) ? (float)t.width / (float)g_treg[tid].t.d.width : 1.0f;
+                    ns_tex_sc[ns_ntex++] = sc;
+                }
                 if (!g_ab_nox) *e = (bl_live_ent){rid, bl_ep, (uint32_t)tid, b->dtt, b->dpf, (uint8_t)b->kind, edge1};
                 g_bl_live.misses++; continue;
             }
             __unsafe_unretained id<MTLTexture> t; slots[aid] = tex_resolve(sh, nvn_stage, b, tid, fx, bl, &t);
+            if (ns_on && ns_ntex < 72) {
+                float sc = (t && tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.d.width && t.width != g_treg[tid].t.d.width) ? (float)t.width / (float)g_treg[tid].t.d.width : 1.0f;
+                ns_tex_sc[ns_ntex++] = sc;
+            }
             USE(t, MTLResourceUsageRead);
         } else if (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU) {   // Storage image: NVN image slot r (BindImages) ↔ D3D u_r, or its handle in a uniform buffer (IMGU)
             int tid = b->kind == NVN_RB_IMGU ? ubo_tex_id(ubo_handle(nvn_stage, reg, b->off)) : reg < 32 ? (int)(S.img[nvn_stage][reg] & 0xfffff) : 0;
@@ -29246,16 +29254,18 @@ static inline void fg_rp_note_draw(void) {
     if (!g_rp_fg_depth) return;
     if (g_rp_fg_draws++ == 0) {
         NSUInteger dtw = g_rp_fg_depth.width, dth = g_rp_fg_depth.height;
+        double fgsx = g_pass.sx > 0 ? g_pass.sx : 1.0, fgsy = g_pass.sy > 0 ? g_pass.sy : 1.0;
         long rx0 = 0, ry0 = 0, rx1 = (long)dtw, ry1 = (long)dth;
         if (S.has_vp) {
-            double vx0 = MIN((double)S.vp[0][0], (double)S.vp[0][0] + (double)S.vp[0][2]);
-            double vy0 = MIN((double)S.vp[0][1], (double)S.vp[0][1] + (double)S.vp[0][3]);
-            double vx1 = MAX((double)S.vp[0][0], (double)S.vp[0][0] + (double)S.vp[0][2]);
-            double vy1 = MAX((double)S.vp[0][1], (double)S.vp[0][1] + (double)S.vp[0][3]);
+            double vx0 = MIN((double)S.vp[0][0], (double)S.vp[0][0] + (double)S.vp[0][2]) * fgsx;
+            double vy0 = MIN((double)S.vp[0][1], (double)S.vp[0][1] + (double)S.vp[0][3]) * fgsy;
+            double vx1 = MAX((double)S.vp[0][0], (double)S.vp[0][0] + (double)S.vp[0][2]) * fgsx;
+            double vy1 = MAX((double)S.vp[0][1], (double)S.vp[0][1] + (double)S.vp[0][3]) * fgsy;
             if (vx1 > vx0 && vy1 > vy0) { rx0 = (long)floor(vx0); ry0 = (long)floor(vy0); rx1 = (long)ceil(vx1); ry1 = (long)ceil(vy1); }
         }
         if (R.has_sc) {
-            long sx0 = R.sc.x, sy0 = R.sc.y, sx1 = (long)R.sc.x + R.sc.w, sy1 = (long)R.sc.y + R.sc.h;
+            long sx0 = lround((double)R.sc.x * fgsx), sy0 = lround((double)R.sc.y * fgsy);
+            long sx1 = lround((double)((long)R.sc.x + R.sc.w) * fgsx), sy1 = lround((double)((long)R.sc.y + R.sc.h) * fgsy);
             if (sx0 > rx0) rx0 = sx0;
             if (sy0 > ry0) ry0 = sy0;
             if (sx1 < rx1) rx1 = sx1;
@@ -29976,9 +29986,10 @@ static uint32_t lcv_plan(MTL4RenderPassDescriptor *pd, uint32_t m) {
         if (mip_extent(c.texture.width, c.level) != tw || mip_extent(c.texture.height, c.level) != th) m &= ~(1u << i); }   // larger than the pass: the rest is never drawn
     if (!m) return 0;
     double box[4] = {0, 0, (double)tw, (double)th};
-    if (S.has_vp) { double x = S.vp[0][0], y = S.vp[0][1], w = S.vp[0][2], h = S.vp[0][3]; box[0] = MIN(x, x + w); box[1] = MIN(y, y + h); box[2] = MAX(x, x + w); box[3] = MAX(y, y + h); }
+    double lcv_sx = g_pass.sx > 0 ? g_pass.sx : 1.0, lcv_sy = g_pass.sy > 0 ? g_pass.sy : 1.0;
+    if (S.has_vp) { double x = S.vp[0][0] * lcv_sx, y = S.vp[0][1] * lcv_sy, w = S.vp[0][2] * lcv_sx, h = S.vp[0][3] * lcv_sy; box[0] = MIN(x, x + w); box[1] = MIN(y, y + h); box[2] = MAX(x, x + w); box[3] = MAX(y, y + h); }
     long sx0 = 0, sy0 = 0, sx1 = (long)tw, sy1 = (long)th;
-    if (R.has_sc) { sx0 = R.sc.x < 0 ? 0 : R.sc.x; sy0 = R.sc.y < 0 ? 0 : R.sc.y; sx1 = MIN((long)R.sc.x + R.sc.w, (long)tw); sy1 = MIN((long)R.sc.y + R.sc.h, (long)th); }
+    if (R.has_sc) { sx0 = R.sc.x < 0 ? 0 : lround((double)R.sc.x * lcv_sx); sy0 = R.sc.y < 0 ? 0 : lround((double)R.sc.y * lcv_sy); sx1 = MIN(lround((double)((long)R.sc.x + R.sc.w) * lcv_sx), (long)tw); sy1 = MIN(lround((double)((long)R.sc.y + R.sc.h) * lcv_sy), (long)th); }
     if (!lcv_area(box, sx0, sy0, sx1, sy1, tw, th)) return 0;
     return lcv_check((__bridge NvProg *)g_ldc_pr, g_ldc_dw, g_ldc_di, m, cf, tw, th, pd.depthAttachment.texture != nil, pd.stencilAttachment.texture != nil);
 }
@@ -30867,14 +30878,28 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
                     d.bl[i][4] = (uint32_t)bfac(b.dst_a); d.bl[i][5] = (uint32_t)bop(b.eq_a); } }
             if (!flt) fl |= snorm ? 4 : 2; else if (pf == MTLPixelFormatRG11B10Float || pf == MTLPixelFormatRGB9E5Float) fl |= 8;
             d.bl[i][6] = m; d.bl[i][7] = fl; } }
+    double pcm_sx = 1.0, pcm_sy = 1.0;
+    if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+        NSUInteger gw = 0, gh = 0;
+        for (int i = 0; i < n; i++) if (R.rt.color[i]) {
+            uint32_t lv = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0, w = 0, h = 0;
+            tex_lsize(R.rt.color[i], lv, &w, &h, NULL); gw = gw ? MIN(gw, (NSUInteger)w) : (NSUInteger)w; gh = gh ? MIN(gh, (NSUInteger)h) : (NSUInteger)h;
+        }
+        if (dep_tex && R.rt.depth) {
+            uint32_t lv = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0, w = 0, h = 0;
+            tex_lsize(R.rt.depth, lv, &w, &h, NULL); gw = gw ? MIN(gw, (NSUInteger)w) : (NSUInteger)w; gh = gh ? MIN(gh, (NSUInteger)h) : (NSUInteger)h;
+        }
+        if (gw && tw != gw) pcm_sx = (double)tw / (double)gw;
+        if (gh && th != gh) pcm_sy = (double)th / (double)gh;
+    }
     MTLViewport vp_eff;
-    { MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
+    { MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0] * pcm_sx, S.vp[0][1] * pcm_sy, S.vp[0][2] * pcm_sx, S.vp[0][3] * pcm_sy, S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
       if (vp_origin_ll()) { v.originY += v.height; v.height = -v.height; }
       uint32_t sw; memcpy(&sw, S.vp_sw[0], 4); if (sw == 0x100) { v.originY += v.height; v.height = -v.height; } else if (sw) PCM_NO(9);
       vp_eff = v;
       d.vp[0] = (float)v.originX; d.vp[1] = (float)v.originY; d.vp[2] = (float)v.width; d.vp[3] = (float)v.height; d.dr[0] = (float)v.znear; d.dr[1] = (float)v.zfar; }
     long x0 = 0, y0 = 0, x1 = (long)tw, y1 = (long)th;
-    if (R.has_sc) { x0 = MAX(x0, (long)R.sc.x); y0 = MAX(y0, (long)R.sc.y); x1 = MIN(x1, (long)R.sc.x + R.sc.w); y1 = MIN(y1, (long)R.sc.y + R.sc.h); }
+    if (R.has_sc) { x0 = MAX(x0, lround((double)R.sc.x * pcm_sx)); y0 = MAX(y0, lround((double)R.sc.y * pcm_sy)); x1 = MIN(x1, lround((double)((long)R.sc.x + R.sc.w) * pcm_sx)); y1 = MIN(y1, lround((double)((long)R.sc.y + R.sc.h) * pcm_sy)); }
     if (x1 <= x0 || y1 <= y0) PCM_NO(10);
     d.rect[0] = (uint32_t)x0; d.rect[1] = (uint32_t)y0; d.rect[2] = (uint32_t)x1; d.rect[3] = (uint32_t)y1; d.base[0] = (uint32_t)x0; d.base[1] = (uint32_t)y0;
     d.cull = S.poly.cull == NVN_FACE_FRONT ? 1 : S.poly.cull == NVN_FACE_BACK ? 2 : 0;
@@ -30903,7 +30928,10 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     if (vs->has_pull) pull_bind(nil, &vs->rf, dw, di);
     {   // the blend guard's words for this draw's own targets (bz_bind, through encode_args): no pass is open, so g_pass.cfmt and the last draw's words are another pass's
         g_draw_bz = fs->has_bz ? bz_word(cf) : 0; g_draw_rop = fs->has_bz ? rop_word(cf) : 0; }
-    encode_args(nil, vs, 0, 1); encode_args(nil, fs, 1, 0);
+    { double saved_sx = g_pass.sx, saved_sy = g_pass.sy;
+      g_pass.sx = pcm_sx; g_pass.sy = pcm_sy;
+      encode_args(nil, vs, 0, 1); encode_args(nil, fs, 1, 0);
+      g_pass.sx = saved_sx; g_pass.sy = saved_sy; }
     if (!g_pcm_at) { MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new]; atd.maxBufferBindCount = 31; atd.maxTextureBindCount = 17; atd.initializeBindings = YES; NSError *ate = nil;
         g_pcm_at = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_pcm_at) { MLOG("[RED] pass-as-compute: no argument table: %s", ate.localizedDescription.UTF8String); PCM_NO(12); }
         g_pcm_bvalid = 0; g_pcm_zvalid = 0; g_pcm_cvalid = 0; }
