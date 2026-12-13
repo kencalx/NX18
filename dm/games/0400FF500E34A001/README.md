@@ -26,7 +26,7 @@ has been built.
 | Setting | Where | Why |
 |---|---|---|
 | `romfs_marker dummy.bin` | [`game.tsv`](game.tsv) | the Switch 2 program's own RomFS holds one 5-byte file, `dummy.bin`. The game reads its data from the Switch 1 program's RomFS (index 0) and the upgrade add-on (`0100FF500E34B001`), which the NSP script packs beside it (A Switch 2 Edition NUP). The provisional profile guessed `sound/jp.pck`, a file of the Switch 1 program's RomFS |
-| `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0x240000000`, `sys_resource 0x6000000` | `game.tsv` | the NPDM declares 96 MB of system resource (`sys_resource 0x6000000`), so virtual address memory is on, and `main` never sets a heap. `nninitStartup` reserves a 60 GB address region (returning to `main+0x969a64`), as Xenoblade Chronicles X's does; on Mac the host's [Switch 2 layout](../../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb) supplies the 128 GB alias region. The pool is the Switch 2's 9 GB, and Switch 2 enforces Horizon's physical-pool limit (`mem_map_limit`) by default, stopping the engine's capacity probe at +8.25 GB below the 9 GB pool |
+| `mem_reserve 0x428000000`, `mem_alias 0x400000000`, `mem_stack 0x10000000`, `app_pool 0x240000000`, `sys_resource 0x6000000`, `mem_map_limit on` | `game.tsv`, `patches.py` | the NPDM declares 96 MB of system resource (`sys_resource 0x6000000`), so virtual address memory is on, and `main` never sets a heap. `nninitStartup` reserves a 60 GB address region (returning to `main+0x969a64`), as Xenoblade Chronicles X's does; `patches.py` cuts it to 12 GB and the first arena to 512 MB + 128 KB so it fits inside a 16 GB iPhone alias region. `mem_map_limit on` enforces Horizon's 9 GB physical-pool limit so the engine's startup capacity probe stops below the pool |
 | `pad_layout full` | `game.tsv` | a 3D game, as the Switch 1 profile |
 
 There is no game-specific patch and no rewriter cut. The SDK takes the existing
@@ -78,8 +78,7 @@ dropped, 268 discarded), while the battle showed none dropped. Not looked into.
 
 ## Open
 
-- iPhone: the 60 GB address region does not fit the iPhone's alias region. Xenoblade
-  Chronicles X shrinks the same reservation with build-bound cuts; this build has none.
+- iPhone: `patches.py` now cuts the 60 GB address region to 12 GB and the first arena to 512 MB + 128 KB (as Xenoblade Chronicles X does) with `mem_alias 0x400000000` and `mem_map_limit on`; full iPhone gameplay testing remains open.
 - A `pso_manifest.tsv` has not been recorded.
 - Story past the first battle, saving and reloading.
 - The 6 control sections in `main` the split leaves out.

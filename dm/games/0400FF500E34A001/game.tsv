@@ -29,14 +29,15 @@ zip_store	.bnk:.pcbeb:.pck:.pcsmt:.webm:.wifnt:.wiidcm:.wishp:.wismda:.wismhd:.w
 # ---- Memory ----
 # The NPDM declares 96 MB of system resource, so virtual address memory is on, and main never sets a heap.
 # nninitStartup reserves a 60 GB address region (returning to main+0x969a64), as Xenoblade Chronicles X's does;
-# the Mac's Switch 2 layout supplies the 128 GB alias region, and Switch 2 enforces Horizon's physical-pool limit by default.
-# Through the prologue and its first battle the game mapped up to +8.25 GB of it, stopped by the 9 GB pool: 3.4 GB resident.
-mem_reserve	0x140000000
-mem_alias	0x118000000
+# patches.py cuts the outer reservation to 12 GB and the first arena to 512 MB + 128 KB so it fits inside a 16 GB alias region on iPhone.
+# mem_map_limit on stops the startup capacity probe at the 9 GB app_pool (upstream enables it by default for Switch 2; NX 18's default is off).
+mem_reserve	0x428000000
+mem_alias	0x400000000
 mem_stack	0x10000000
 # The Switch 2's 9 GB pool
 app_pool	0x240000000
 sys_resource	0x6000000
+mem_map_limit	on
 
 # ---- Shader split ----
 shader_groups	/chr/=chr /menu/=menu /eff/=eff /script/=script /bdat/=bdat /cs/=cs /map/=map /monolib/=monolib /sound/=sound /movie/=movie /param/=param /config/=config
