@@ -1,6 +1,6 @@
 # Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition (`0400FF500E34A001`)
 
-Upstream NXNative's profile ([`2b5b41f82`](https://github.com/seedds/nxnative/commit/2b5b41f82)), ported for other players. Not run on NX 18: what follows is upstream's note and upstream's results. Build it only from your legally owned and acquired copy of the registered build.
+Upstream NXNative's profile ([`2b5b41f82`](https://github.com/seedds/nxnative/commit/2b5b41f82)), ported for other players; NX 18 has since run it on the Mac and the iPhone (below). Build it only from your legally owned and acquired copy of the registered build.
 
 Program ID `0400FF500E34A001`, display version 2.0.0 (`v0`), SDK 21.4.4 built for the Switch 2 (`Ounce`),
 Monolith's engine, NVN2 with DLSS. Modules: `main`, `subsdk0` and `subsdk3` (two builds of the SDK's
@@ -11,15 +11,23 @@ movie module), `sdk`; `subsdk1` (`NintendoSDK_DLSS`) and `subsdk2` (the C librar
 
 ## Current status
 
-Mac gameplay tested (2026-11-17, Apple M6, macOS 27.0.1, a Mac app from
+NX 18 (2026-12-13): iPhone tested (A20 Pro, an IPA from `x3-preview` at `0b970aa5e`): it boots, the
+title and the game's 3D scenes draw, about 70 s of play: 58.5 fps at 70 s (p99 33 ms, thermal 0), no
+`[RED]` line, 1.16 GB footprint. It needed the iPhone address-space cuts (`patches.py`) and
+[DLSS evaluated only inside the input range it was given](../../../docs/reference/rendering.md#dlss-evaluated-only-inside-the-input-range-it-was-given).
+DLSS runs with dynamic resolution, 708x400 to 848x480 into the 1397x786 handheld output; the
+708x400 scaler was made twice in the run (NX 18 makes a scaler per content size: a possible hitch
+at a resolution step, open in that entry). The Mac host showed the same title (docked, 1280x720 to
+1920x1080). Story progression, saving and long play on the iPhone remain open.
+
+Upstream's Mac gameplay test (2026-11-17, Apple M6, macOS 27.0.1, a Mac app from
 `scripts/build_ipa_from_nsp.py --platform mac-app`): title screen and menu, New Game, the
 prologue's real-time cutscenes and the Sword Valley battle as Dunban through its tutorials,
 targeting, Monado arts and the first Mechon M63 defeated, with sound. About 12 minutes from
 launch with no `[RED]` line and no crash. The title screen and the battle run at 60 fps
 (frame time p50 16.62 ms); the cutscenes at about 29 fps (p50 35 ms), which looks like the
 game's own cap (not checked). Memory was flat through the battle: 3.4 GB resident, 2.9 GB on
-the GPU. Further story progression, saving and reloading, and the iPhone remain open; no IPA
-has been built.
+the GPU (upstream's host).
 
 ## What it needs
 
