@@ -21,6 +21,15 @@ CUTS = {
         (0x12418dc, 'c9ffbff2', 'c9ffbbf2', 'first arena subtraction: -(512 MB + 128 KB)'),
         (0x12418e8, '2800c0f2', '4800a4f2', 'first arena stored capacity: 512 MB + 128 KB'),
     ],
+    # 3.0.0 (v786432): same two allocator functions shifted by +0xc50, verified by disassembly.
+    '53c172986a67666338092fde550dc058': [
+        (0x128f1dc, 'e001c0d2', '2000c0d2', 'malloc address region: 60 GB to 4 GB'),
+        (0x12424c0, 'e98340b2', 'e9ff9fd2', 'first arena bump size, low part: mov x9,#0xffff'),
+        (0x12424d0, '4900a0f2', '4900a4f2', 'first arena bump size: 512 MB + 128 KB + 64 KB - 1'),
+        (0x1242528, 'e97b5fb2', 'e98361b2', 'first arena subtraction, sign extension'),
+        (0x124252c, 'c9ffbff2', 'c9ffbbf2', 'first arena subtraction: -(512 MB + 128 KB)'),
+        (0x1242538, '2800c0f2', '4800a4f2', 'first arena stored capacity: 512 MB + 128 KB'),
+    ],
 }
 
 # All six cuts exist only to fit an iPhone's 4.375 GB alias region (mem_alias). On the Mac, whose
@@ -28,6 +37,7 @@ CUTS = {
 # game keeps Monolith's 60 GB layout (docs/reference/memory.md, Cuts that only fit an iPhone's alias region).
 ALIAS_CUTS = {
     '82d187fe9ef9be921b8e1b1cddf7bd28': [0x128e58c, 0x1241870, 0x1241880, 0x12418d8, 0x12418dc, 0x12418e8],
+    '53c172986a67666338092fde550dc058': [0x128f1dc, 0x12424c0, 0x12424d0, 0x1242528, 0x124252c, 0x1242538],
 }
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),

@@ -13,8 +13,9 @@ pad_layout	full
 
 # ---- Versions ----
 build	v720896	2.2.1	main=82d187fe9ef9be921b8e1b1cddf7bd28	subsdk0=be1ee79a9968a35a6b63fc8f1036a6d4	sdk=e8cdceb1e77a8465fe20f21928e8d296
-package	v720896
-shader_versions	v720896
+build	v786432	3.0.0	main=53c172986a67666338092fde550dc058	subsdk0=be1ee79a9968a35a6b63fc8f1036a6d4	sdk=e8cdceb1e77a8465fe20f21928e8d296
+package	v786432
+shader_versions	v720896 v786432
 
 # ---- Files ----
 # every module main imports from
