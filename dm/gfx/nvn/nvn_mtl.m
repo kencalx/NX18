@@ -26496,6 +26496,11 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             if (ns_on && ns_nimg < 16) {
                 float sc = (real && t && tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.d.width && t.width != g_treg[tid].t.d.width) ? (float)t.width / (float)g_treg[tid].t.d.width : 1.0f;
                 ns_img_sc[ns_nimg++] = sc;
+                // Ounce + diagnostic: a scaled texture bound as a storage image. A shader's image coordinates and its dispatch are the game's (1x), so it reaches only part of the
+                // scaled texture (Ryujinx keeps such textures at 1x, TextureBindingsManager's blacklist). Quiet while no scaled texture is bound so; at most 8 lines
+                if (sc > 1.01f) { static int n_simg; if (n_simg++ < 8) MLOG("Ounce + scaled image #%d: shader %s stage %d slot %d %s ser=%llu %ux%u->%lux%lu (fmt=%#x flags=%#x tgt=%d)", n_simg, sh->key, nvn_stage, reg,
+                    b->rw || b->atom ? "written" : "read", (unsigned long long)g_treg[tid].t.serial, g_treg[tid].t.d.width, g_treg[tid].t.d.height, (unsigned long)t.width, (unsigned long)t.height,
+                    g_treg[tid].t.d.format, g_treg[tid].t.d.flags, g_treg[tid].t.d.target); }
             }
             USE(t, snap >= 0 ? MTLResourceUsageRead : MTLResourceUsageRead | MTLResourceUsageWrite);
         } else if (b->kind == NVN_RB_TBUF || b->kind == NVN_RB_TBUFU) {   // Typed buffer: the buffer texture (target BUFFER) in texture slot r, or its handle in a uniform buffer (TBUFU)

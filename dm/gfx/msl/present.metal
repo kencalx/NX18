@@ -203,7 +203,9 @@ fragment float4 fs_edr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sam
         if (wy.y > 0.0) col += wy.y * sample_row(t, s, px, wx, py.y);
         if (wy.z > 0.0) col += wy.z * sample_row(t, s, px, wx, py.z);
     }
-    return float4(auto_hdr_p3(col.rgb, c.k.w), col.a);
+    // Opaque: the picture is the whole frame. A game's alpha in its window texture is not coverage (Unreal leaves its 3D scene at alpha 0 and only its UI at 1): the RGBA16Float
+    // EDR drawable took it as transparency, and FINAL FANTASY RESONANCE showed its HUD over black with Auto-HDR on, while the 8-bit SDR drawable ignored it
+    return float4(auto_hdr_p3(col.rgb, c.k.w), 1.0f);
 }
 fragment float4 fs_rcas_edr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
     float2 u = clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw), dx = float2(c.k.y, 0), dy = float2(0, c.k.z);
@@ -217,5 +219,5 @@ fragment float4 fs_rcas_edr(V in [[stage_in]], texture2d<float> t [[texture(0)]]
     float3 lobe3 = max(-hitMin, hitMax);
     float lobe = max(-FSR_RCAS_LIMIT, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0f)) * c.k.x;
     float3 rgb = (lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f);
-    return float4(auto_hdr_p3(rgb, c.k.w), ee.a);
+    return float4(auto_hdr_p3(rgb, c.k.w), 1.0f);   // opaque, as fs_edr
 }
