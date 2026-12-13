@@ -69,6 +69,10 @@ dropped, 268 discarded), while the battle showed none dropped. Not looked into.
 
 ## Found on this game
 
+- [DLSS evaluated only inside the input range it was given](../../../docs/reference/rendering.md#dlss-evaluated-only-inside-the-input-range-it-was-given):
+  NX 18's first run (iPhone, then Mac) showed only the 2D layer: the game renders 1280x720 into its 1920x1080
+  network and skipped DLSS against the one size the host reported. Resolved; the Mac title screen is back.
+
 - [Monolith containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers):
   `DMPA` model packages hold the only copy of 14 shaders the prologue draws with.
 - [An acquired image comes back once the present after it has run](../../../docs/reference/frame-rate.md#an-acquired-image-comes-back-once-the-present-after-it-has-run):
