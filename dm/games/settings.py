@@ -437,7 +437,9 @@ def build(gid, patched, control):
 def console(gid, patched):
     """'switch2' for a game built for the Switch 2, else 'switch1', for the launcher's line under the game's name: the rewritten sdk module's build spec ("spec: Ounce",
     loader.c dm_sdk_ounce, profile_guess.py), else the title ID (Switch 2 titles are 04...)"""
-    sdk = next(iter(sorted(Path(patched).glob('sdk*.bin'))), None)
+    # the rewritten module itself (sdk.patched.bin), not the rewriter's side files beside it: sorted, sdk.gates.bin came first, and every game read as a Switch 1 one
+    d = Path(patched)
+    sdk = next((p for p in (d / 'sdk.patched.bin', d / 'sdk.bin') if p.is_file()), None) or next(iter(sorted(d.glob('sdk*.patched.bin'))), None)
     if sdk is not None and b'spec: Ounce' in sdk.read_bytes(): return 'switch2'
     return 'switch2' if sdk is None and gid.upper().startswith('04') else 'switch1'
 

@@ -503,6 +503,7 @@ class LauncherSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(settings.console('0400486024DEC000', tmp), 'switch2')
             self.assertEqual(settings.console(BOTW, tmp), 'switch1')
+            (Path(tmp) / 'sdk.gates.bin').write_bytes(b'\0' * 64)   # the rewriter's side file, sorted before the module: not read
             (Path(tmp) / 'sdk.patched.bin').write_bytes(b'\0' * 64 + b'nnSdk spec: NX ' + b'\0' * 16)
             self.assertEqual(settings.console('0400486024DEC000', tmp), 'switch1')   # the module wins over the title ID
             (Path(tmp) / 'sdk.patched.bin').write_bytes(b'\0' * 64 + b'nnSdk spec: Ounce ' + b'\0' * 16)
