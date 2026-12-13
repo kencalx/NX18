@@ -34464,9 +34464,12 @@ static void present_pipeline(MTLPixelFormat format) {
         id<MTLLibrary> lib = host_lib("present", &e);
         if (!lib) MDIE("present shader library did not load %s", e.localizedDescription.UTF8String);
         int edr = format == MTLPixelFormatRGBA16Float;
-        g_blit_pso = host_rps(lib, @"vs", edr ? @"fs_edr" : @"fs", 1, &format, nil, 1, &e);
+        int p3 = format == MTLPixelFormatBGR10A2Unorm || format == MTLPixelFormatBGR10_XR;
+        NSString *fs_name = edr ? @"fs_edr" : p3 ? @"fs_p3" : @"fs";
+        NSString *rcas_name = edr ? @"fs_rcas_edr" : p3 ? @"fs_rcas_p3" : @"fs_rcas";
+        g_blit_pso = host_rps(lib, @"vs", fs_name, 1, &format, nil, 1, &e);
         if (!g_blit_pso) MDIE("present pipeline failed %s", e.localizedDescription.UTF8String);
-        e = nil; g_rcas_pso = host_rps(lib, @"vs", edr ? @"fs_rcas_edr" : @"fs_rcas", 1, &format, nil, 1, &e);   // an error when present.metal has no fs_rcas
+        e = nil; g_rcas_pso = host_rps(lib, @"vs", rcas_name, 1, &format, nil, 1, &e);   // an error when present.metal has no fs_rcas
         if (!g_rcas_pso) MLOG("[RED] present: no Sharpening pipeline (%s); the present draws without sharpening", e ? e.localizedDescription.UTF8String : "no error given");
         g_blit_fmt = format;
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.supportArgumentBuffers = YES;
@@ -35672,7 +35675,8 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
         tex = present_raw_src(src);
         smooth = (!native_hdr && aa) ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
         if (smooth) { tex = smooth; r[0] = r[1] = 0; }   // the smoothed crop, at the origin of a texture of the window texture's size
-        MTLPixelFormat fx_pf = (dst.pixelFormat == MTLPixelFormatRGBA16Float) ? MTLPixelFormatBGRA8Unorm : dst.pixelFormat;
+        MTLPixelFormat fx_pf = (dst.pixelFormat == MTLPixelFormatRGBA16Float || dst.pixelFormat == MTLPixelFormatBGR10A2Unorm || dst.pixelFormat == MTLPixelFormatBGR10_XR)
+                                   ? MTLPixelFormatBGRA8Unorm : dst.pixelFormat;
         up = (!native_hdr && fx) ? fx_encode(fx, cb, tex, r, vp, fx_pf, live, smooth != nil) : nil;
         if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
         tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;

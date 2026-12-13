@@ -1913,14 +1913,21 @@ void front_run(void (*guest)(void)) {
         g_layer = [CAMetalLayer layer];
         g_layer.device = MTLCreateSystemDefaultDevice();
         const char *ah = getenv("DM_AUTO_HDR"); BOOL autoHdr = ah && atoi(ah) != 0;
+        const char *s8 = getenv("DM_SDR_8BIT"); BOOL sdr8 = s8 && atoi(s8) != 0;
         if (autoHdr) {
             g_layer.pixelFormat = MTLPixelFormatRGBA16Float;
             g_layer.wantsExtendedDynamicRangeContent = YES;
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
             if (cs) { g_layer.colorspace = cs; CGColorSpaceRelease(cs); }
             LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=1)");
-        } else {
+        } else if (sdr8) {
             g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            LOG("front end: 8-bit sRGB SDR (BGRA8Unorm, DM_SDR_8BIT=1)");
+        } else {
+            g_layer.pixelFormat = MTLPixelFormatBGR10A2Unorm;
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+            if (cs) { g_layer.colorspace = cs; CGColorSpaceRelease(cs); }
+            LOG("front end: 10-bit Display P3 SDR on (BGR10A2Unorm, DisplayP3)");
         }
         g_layer.contentsScale = win.backingScaleFactor;
         { const char *dc = getenv("DM_DRAWABLE_COUNT"); int n = front_drawable_count(g_layer, dc);   // front_drawable.h: unset keeps Metal's 3

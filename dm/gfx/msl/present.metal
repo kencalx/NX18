@@ -126,12 +126,55 @@ static float3 srgb_to_linear(float3 c) {
     float3 hi = pow((c + 0.055f) / 1.055f, 2.4f);
     return select(hi, lo, c <= 0.04045f);
 }
+static float3 linear_to_srgb(float3 c) {
+    c = max(c, 0.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+    return select(hi, lo, c <= 0.0031308f);
+}
 static float3 rec709_to_p3(float3 c) {
     return float3(
         0.8224621f * c.r + 0.1775380f * c.g,
         0.0331941f * c.r + 0.9668058f * c.g,
         0.0170827f * c.r + 0.0723974f * c.g + 0.9105199f * c.b
     );
+}
+// Color-accurate 10-bit SDR Rec.709 -> Display P3-D65 (sRGB transfer curve, P3-D65 primaries): used for BGR10A2Unorm (macOS) and BGR10_XR (iOS) drawables.
+static float3 sdr_to_p3(float3 rgb) {
+    return linear_to_srgb(saturate(rec709_to_p3(srgb_to_linear(rgb))));
+}
+fragment float4 fs_p3(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+    float2 uv = in.uv * c.rect.zw + c.rect.xy;
+    float2 size = float2(t.get_width(), t.get_height());
+    float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;
+    float4 col;
+    if (step.x < 1.001 && step.y < 1.001) {
+        col = t.sample(s, clamp(uv, c.edge.xy, c.edge.zw));
+    } else {
+        float2 inv_size = 1.0 / size, p = uv * size;
+        float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;
+        float3 px, wx, py, wy;
+        minify_axis(step.x, p.x, lo.x, hi.x, inv_size.x, px, wx);
+        minify_axis(step.y, p.y, lo.y, hi.y, inv_size.y, py, wy);
+        col = wy.x * sample_row(t, s, px, wx, py.x);
+        if (wy.y > 0.0) col += wy.y * sample_row(t, s, px, wx, py.y);
+        if (wy.z > 0.0) col += wy.z * sample_row(t, s, px, wx, py.z);
+    }
+    return float4(sdr_to_p3(col.rgb), 1.0f);
+}
+fragment float4 fs_rcas_p3(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
+    float2 u = clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw), dx = float2(c.k.y, 0), dy = float2(0, c.k.z);
+    float4 ee = t.sample(s, u);
+    float3 e = ee.rgb;
+    float3 b = t.sample(s, clamp(u - dy, c.edge.xy, c.edge.zw)).rgb, h = t.sample(s, clamp(u + dy, c.edge.xy, c.edge.zw)).rgb;
+    float3 d = t.sample(s, clamp(u - dx, c.edge.xy, c.edge.zw)).rgb, f = t.sample(s, clamp(u + dx, c.edge.xy, c.edge.zw)).rgb;
+    float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    float3 hitMin = min(mn4, e) / (4.0f * mx4 + 1e-5f);
+    float3 hitMax = (1.0f - max(mx4, e)) / (4.0f * mn4 - 4.0f - 1e-5f);
+    float3 lobe3 = max(-hitMin, hitMax);
+    float lobe = max(-FSR_RCAS_LIMIT, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0f)) * c.k.x;
+    float3 rgb = (lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f);
+    return float4(sdr_to_p3(rgb), 1.0f);
 }
 // Exact CIE 1931 BT.2020 (D65) -> Display P3 (P3-D65) conversion matrix (rows sum to 1.0, D65 invariant).
 static float3 bt2020_to_p3(float3 c) {

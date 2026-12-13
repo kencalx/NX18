@@ -96,14 +96,21 @@ static void front_ios_audio_watch(void);
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
         l.device = MTLCreateSystemDefaultDevice();
         const char *ah = getenv("DM_AUTO_HDR"); BOOL autoHdr = ah && atoi(ah) != 0;
+        const char *s8 = getenv("DM_SDR_8BIT"); BOOL sdr8 = s8 && atoi(s8) != 0;
         if (autoHdr) {
             l.pixelFormat = MTLPixelFormatRGBA16Float;
             l.wantsExtendedDynamicRangeContent = YES;
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
             if (cs) { l.colorspace = cs; CGColorSpaceRelease(cs); }
             LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=1)");
-        } else {
+        } else if (sdr8) {
             l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            LOG("front end: 8-bit sRGB SDR (BGRA8Unorm, DM_SDR_8BIT=1)");
+        } else {
+            l.pixelFormat = MTLPixelFormatBGR10_XR;
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+            if (cs) { l.colorspace = cs; CGColorSpaceRelease(cs); }
+            LOG("front end: 10-bit Display P3 SDR on (BGR10_XR, DisplayP3)");
         }
         l.contentsScale = MAX(self.traitCollection.displayScale, 1); l.opaque = YES;
         // A drawable is only ever the present pass's colour attachment (nvn_mtl.m present_encode_m4; MetalFX writes a texture of its own): screenshots, the window grab and
