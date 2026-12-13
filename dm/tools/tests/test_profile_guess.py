@@ -80,6 +80,27 @@ class HeapSignals(unittest.TestCase):
         self.assertGreaterEqual(heap, 0x86000000)
 
 
+class MemUsed(unittest.TestCase):
+    def test_patch_areas_do_not_inflate_mem_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            # Age of Imprisonment shape: original NSO images sum to 59 MB (<= 64 MB default), while appended rewriter patch areas push patched.bin past 65 MB.
+            for name, key_off, patch_off, sz in (
+                ('main', 0x29a0000, 0x29b0000, 0x2e70000),
+                ('subsdk0', 0x140000, 0x150000, 0x184000),
+                ('sdk', 0xff0000, 0x1000000, 0x1138000),
+            ):
+                (p / f'{name}.fixups.tsv').write_text(f'# PATCH_OFF\t{patch_off:#x}\n# KEY_PAGE_OFF\t{key_off:#x}\n')
+                with (p / f'{name}.patched.bin').open('wb') as f: f.truncate(sz)
+            self.assertIsNone(pg.mem_used(p, ['main', 'subsdk0', 'sdk']))
+            # Real original NSO images exceeding 64 MB still set mem_used (rounded up to 2 MB + 4 MB).
+            (p / 'main.fixups.tsv').write_text('# PATCH_OFF\t0x4210000\n# KEY_PAGE_OFF\t0x4200000\n')
+            self.assertEqual(pg.mem_used(p, ['main', 'subsdk0', 'sdk']), 0x5800000)
+            # Front-patch (FAR) + back-patch (TWO) excludes key page, gap, and BACK_LEN from both image and bss.
+            (p / 'main.fixups.tsv').write_text('# PATCH_OFF\t-0x2000000\n# KEY_PAGE_OFF\t0x10000000\n# IMAGE_SIZE\t0x10100000\n# FILE_IMAGE_LEN\t0x4200000\n# BACK_LEN\t0xf0000\n')
+            self.assertEqual(pg.mem_used(p, ['main']), 0x4600000)
+
+
 class GlslSources(unittest.TestCase):
     def test_language_preamble_is_not_a_shader(self):
         self.assertEqual(pg.glsl_sources(b'#version 450 core\n#define float4 vec4\n\0void main() {}\0'), 0)

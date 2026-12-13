@@ -517,13 +517,16 @@ def engine(F):   # keys that follow from the engine rather than from a general s
 
 def mem_used(patched, modules):
     """mem_used from the rewritten modules (scripts/build_ipa_from_nsp.py, after the rewrite): SetHeapSize checks heap + image against the pool (hle_svc.c), the game asks for pool − used − bss,
-    so used memory must cover the image without its bss. None when the default 64 MB does (Age of Calamity: 66.6 MB of modules → 72 MB)"""
+    so used memory must cover the original NSO images (KEY_PAGE_OFF, excluding host key/state pages and rewriter patch areas) without their bss. None when the default 64 MB does"""
     total = big = 0
     for m in modules:
         hdr = dict(re.findall(r'^# (\w+)\t(\S+)', (Path(patched) / f'{m}.fixups.tsv').read_text(errors='replace'), re.M))
-        if int(hdr.get('PATCH_OFF', '0'), 16) < 0:   # patch area before the base: the image is IMAGE_SIZE, the part beyond the file is bss
-            size = int(hdr['IMAGE_SIZE'], 16); big += size - int(hdr['FILE_IMAGE_LEN'], 16)
-        else: size = ((Path(patched) / f'{m}.patched.bin').stat().st_size + 0x3FFF) & ~0x3FFF
+        key_off = int(hdr['KEY_PAGE_OFF'], 16) if 'KEY_PAGE_OFF' in hdr else 0
+        if int(hdr.get('PATCH_OFF', '0'), 16) < 0:   # patch area before the base: the image is KEY_PAGE_OFF (or IMAGE_SIZE less BACK_LEN), the part beyond the file is bss
+            size = key_off or (int(hdr['IMAGE_SIZE'], 16) - int(hdr.get('BACK_LEN', '0'), 16))
+            big += max(0, size - int(hdr['FILE_IMAGE_LEN'], 16))
+        else:
+            size = key_off or (((Path(patched) / f'{m}.patched.bin').stat().st_size + 0x3FFF) & ~0x3FFF)
         total += size
     need = ((total + 0x1FFFFF) & ~0x1FFFFF) - big
     return need + 4 * MiB if need > 64 * MiB else None

@@ -9,7 +9,7 @@ A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`). K
 | `mem_reserve 0x270000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | Donkey Kong Bananza's 9 GB layout, as Pokopia's; not measured here. The NPDM declares no system resource |
 | `pad_layout full` | `game.tsv` | the camera is on the right stick |
 
-The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers them. The rewriter needs no cut for this build.
+The original module images take 59.0 MB (65.2 MB with the rewriter's patch areas, which do not count against the pool), so the default `mem_used` (64 MB) covers them. The rewriter needs no cut for this build.
 
 ## Files
 
@@ -56,6 +56,7 @@ Run headless: `DM_WINDOW` set to anything, `0` too, opens a window, and a covere
 - [Dedicated c1 constants as slices of a bank](../../../docs/reference/frame-rate.md#dedicated-c1-constants-as-slices-of-a-bank): about 10 fps in the first field.
 - [Barrier moves around warp shuffles](../../../docs/reference/shaders.md#barrier-moves-around-warp-shuffles): two pixel shaders left out of the build.
 - [LDC with the bank in its address register (`.IS`)](../../../docs/reference/shaders.md#ldc-with-the-bank-in-its-address-register-is): two shaders left out of the build.
+- [Rewriter patch areas are not guest module memory](../../../docs/reference/memory.md#rewriter-patch-areas-are-not-guest-module-memory): `SetHeapSize` failed in `nninitStartup` after `x18_rename` loop cloning enlarged the patch areas past 64 MB.
 
 ## Prewarm list
 

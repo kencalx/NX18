@@ -60,6 +60,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Found on:** [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md); [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md); [Metroid Dread](../../dm/games/010093801237C000/README.md); [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) (SDK 8.2.1; one boot). The source names no game for the late failures in a busy scene.
 - **Check:** probe `DM_SVC=1`'s `svc 0x1` request and the `AllocateMemoryBlock` result.
 
+### Rewriter patch areas are not guest module memory
+
+- **Symptom:** `[mem] SetHeapSize 0x23c000000 + modules 0x4200000 > app pool 0x240000000 (used memory reported 0x4000000 + bss 0)` during `nninitStartup`, followed by a crash in `StandardAllocator` (`CRASH sig=10` writing to an uninitialized heap pointer) after rewriter changes enlarge the patch area.
+- **Cause:** `image_bytes` (`dm/host/hle_svc.c`) summed `g_mod[i].size`, which for ordinary modules (`patch_off > 0`) includes the host key/state pages and the appended rewriter patch area (trampolines, gates, and `x18_rename` loop copies), and for `TWO` modules includes the back patch area (`back_len`), whereas front-patch (`patch_off < 0`) modules already excluded their front patch area. When `x18_rename` loop cloning grew the patch areas by about 2.7 MB, Hyrule Warriors: Age of Imprisonment's rewritten total crossed from 62.5 MB to 65.2 MB (66 MB rounded) even though its original Switch NSO images (`key_page_off`) stayed at 59.0 MB (60 MB rounded), below the 64 MB default `mem_used`.
+- **Fix:** `mod_image_bytes` (`dm/host/hle_svc.c`) returns each non-NRO module's original NSO image (`key_page_off` when present, else `patch_off` when positive, else `size - back_len`), and both `image_bytes` and `big_bss_bytes` use it so host rewriter patch areas and key/state pages never count against the guest's `APP_POOL`. `dm/games/profile_guess.py` `mem_used` uses `KEY_PAGE_OFF` to match.
+- **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md#found-on-this-game) (iPhone build `08c99047`: `main` + `subsdk0` + `sdk` = 59.0 MB original images vs 65.2 MB with 6.2 MB of rewriter patch areas).
+- **Check:** `t_svc_memory` checks `image_bytes`, `big_bss_bytes` and `SetHeapSize` with `key_page_off` plus appended/back patch areas; `test_profile_guess.py` (`MemUsed`) checks `mem_used` ignores patch-area growth.
+
 ### Offline NRO copies are not additional guest memory
 
 - **Symptom:** `SetHeapSize OOM: req 0xffffffffe0000000 > cap 0xd0000000`, followed by an abort when allocating the launcher NRO.

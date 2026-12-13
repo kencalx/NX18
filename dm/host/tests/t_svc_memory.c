@@ -743,6 +743,18 @@ int main(int argc, char **argv) {
     assert(info(I_UsedMem) == DM_GAME_MEM_USED + 0xfec0000);
     g_mod[0].back_len = 0;
     assert(image_bytes() == 0x10000000);
+    // Rewriter patch areas and host key/state pages do not count against the guest's application pool (Hyrule Warriors: Age of Imprisonment).
+    g_mod[0] = (module_t){.size = 0x10100000, .key_page_off = 0x10000000, .file_image_len = 0x100000, .patch_off = -0x2000000, .back_off = 0x10010000, .back_len = 0xf0000};
+    g_nmod = 1;
+    assert(image_bytes() == 0x10000000 && big_bss_bytes() == 0xff00000);
+    g_nmod = 2;
+    g_mod[0] = (module_t){.size = 0x240000, .key_page_off = 0x140000, .patch_off = 0x150000};
+    g_mod[1] = (module_t){.size = 0x180000, .key_page_off = 0x0a0000, .patch_off = 0x0b0000};
+    assert(image_bytes() == 0x200000 && !big_bss_bytes());
+    assert(!resize(APP_POOL - DM_GAME_MEM_USED) && !resize(0));
+    g_nmod = 1;
+    g_mod[0] = (module_t){.size = 0x400000, .patch_off = 0x1c0000};
+    assert(image_bytes() == 0x200000);
     g_nmod = 0;
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
     printf("memory SVCs passed (map limit=%d, host page=%d, guest files %d)\n", DM_GAME_MEM_MAP_LIMIT, memory_getpagesize(), g_gf_n);
