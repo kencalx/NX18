@@ -1718,3 +1718,4 @@ How to credit upstream work in a commit:
 | `a29dac502` | `a961e7760` | seedds, with ggarcia0 | `ue_region.py` recognizes Switch 2 `SageVirtualAddressSpaceSize` |
 | `a29dac502` | `b7714b5b9` | seedds | `ue_cvar.py` matches UE 5.5/5.6 cvar constructors (name in `x2`) and enables 60 fps in Professor Layton (`01007E301AA90000`) |
 | `a29dac502` | `ea1391a76` | seedds | Unity 6 NVN single-vblank pacing (`unity_fps.py`, `hle_fpslock.c`) and precise `vsync_sleep_until` fallback timer (`hle_sdk16.c`) |
+| `07425c979` | `a5995bced` (`ubd_conflict_sh` half) | seedds, with hgl754855-ship-it | Non-promoting `mtl_pool_span` and `ubd_sbuf_addr_hit` check deferred inline updates across the remaining pool span of size-0 `NVN_RB_SBUFP` bindings (`t_pool_chunks`) |
