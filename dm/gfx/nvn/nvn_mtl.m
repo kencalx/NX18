@@ -12089,7 +12089,10 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         const tex_t *other = g_image_desc.vals[i];
         if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format) continue;
         family |= other->d.width != t->d.width || other->d.height != t->d.height;
-        uint64_t px = (uint64_t)(other->d.width ? other->d.width : 1) * (other->d.height ? other->d.height : 1); if (px > fam_px) fam_px = px;
+        float ons = tex_native_scale(other, 0);
+        uint64_t ow = other->d.width ? (uint64_t)lround((double)other->d.width * ons) : 1;
+        uint64_t oh = other->d.height ? (uint64_t)lround((double)other->d.height * ons) : 1;
+        uint64_t px = ow * oh; if (px > fam_px) fam_px = px;
     }
     MTLTextureDescriptor *d = [d0 copy]; if (nocomp) d.allowGPUOptimizedContents = NO;
     family_pfv(d); d.usage = fam_usage(t, d, fam_px, nocomp);
@@ -24697,7 +24700,10 @@ static void tu_due(void) {
     uint32_t idle = g_tu_idle, every = g_tu_every;
     if (low || burst || foot_hi) {
         idle = tu_press_wait(g_tu_now, 0);
-        if (foot_over) {
+        // Only clamp idle down for footprint excess when thrash backoff has not escalated (g_tu_shift < 2),
+        // or when headroom is critically below TU_DROP_HEADROOM (1 GB); otherwise clamping overrides
+        // tu_backoff back to 0.6 s and traps DRS games (e.g. SMO at 1.5x) in a 200 ms evict/remake loop.
+        if (foot_over && (g_tu_shift < 2 || g_tu_hr < TU_DROP_HEADROOM)) {
             uint32_t foot_max = (g_tu_hr < TU_LOW_HEADROOM) ? 6u : 12u;
             uint32_t cap_w = MAX(tu_frames_wait(g_tu_now), foot_max);
             if (idle > cap_w) idle = cap_w;
