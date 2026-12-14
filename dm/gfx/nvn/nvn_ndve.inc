@@ -231,7 +231,8 @@ static void ndve_ane_start(const void *w_cpu) {
     if (!wcopy) { atomic_store(&g_nd.ane_state, -1); return; }
     memcpy(wcopy, w_cpu, NDVE_WBYTES);
     if (!g_nd.ane_q) {
-        g_nd.ane_q = dispatch_queue_create("nx18.ndve.ane", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        g_nd.ane_q = dispatch_queue_create("nx18.ndve.ane", attr);
         g_nd.ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:g_nd.ane_q];
     }
     dispatch_async(g_nd.ane_q, ^{ @autoreleasepool {

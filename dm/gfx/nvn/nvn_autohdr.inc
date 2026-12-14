@@ -166,7 +166,10 @@ static void autohdr_ane_init_locked(void) {
     }
     int z = 0;
     if (!atomic_compare_exchange_strong(&g_ah_ane_state, &z, 1)) return;
-    if (!g_ah_ane_q) g_ah_ane_q = dispatch_queue_create("nx18.autohdr.ane", DISPATCH_QUEUE_SERIAL);
+    if (!g_ah_ane_q) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        g_ah_ane_q = dispatch_queue_create("nx18.autohdr.ane", attr);
+    }
     dispatch_async(g_ah_ane_q, ^{ @autoreleasepool {
         uint64_t t0 = now_ns();
         nvn_ane_model_t *m = nvn_ane_load_mlmodelc("autohdr", AUTOHDR_ANE_PKG_HASH, k_autohdr_ane_files, AUTOHDR_ANE_PKG_FILE_COUNT);

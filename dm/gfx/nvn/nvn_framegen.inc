@@ -865,7 +865,10 @@ static void fg_ane_load_async(void) {
     }
     int z = 0;
     if (!atomic_compare_exchange_strong(&g_fg_ane_state, &z, 1)) return;
-    if (!g_fg_ane_q) g_fg_ane_q = dispatch_queue_create("nx18.framegen.ane", DISPATCH_QUEUE_SERIAL);
+    if (!g_fg_ane_q) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        g_fg_ane_q = dispatch_queue_create("nx18.framegen.ane", attr);
+    }
     dispatch_async(g_fg_ane_q, ^{ @autoreleasepool {
         uint64_t t0 = now_ns();
         nvn_ane_model_t *m = nvn_ane_load_mlmodelc("fg_flow", FG_ANE_PKG_HASH, k_fg_ane_files, FG_ANE_PKG_FILE_COUNT);

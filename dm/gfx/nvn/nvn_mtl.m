@@ -6414,11 +6414,32 @@ static int mtl_view_range_ok(id<MTLTexture> b, NSRange lv, NSRange sl, const cha
                                   (unsigned long)lv.location, (unsigned long)lv.length, (unsigned long)b.mipmapLevelCount, (unsigned long)sl.location, (unsigned long)sl.length, (unsigned long)ns);
     return 0;
 }
+// ANE texture restoration (nvn_tex_ane.inc) can replace a 2D sRGB BC1/BC2/BC3 texture with an uncompressed
+// RGBA8Unorm_sRGB backing; map guest BC1-BC3 view formats onto the matching RGBA8 format so Metal view
+// creation never aborts on incompatible compressed/uncompressed pixel formats.
+static MTLPixelFormat mtl_view_pf_compat(MTLPixelFormat src_pf, MTLPixelFormat view_pf) {
+    if (src_pf == MTLPixelFormatRGBA8Unorm_sRGB || src_pf == MTLPixelFormatRGBA8Unorm) {
+        switch (view_pf) {
+            case MTLPixelFormatBC1_RGBA_sRGB:
+            case MTLPixelFormatBC2_RGBA_sRGB:
+            case MTLPixelFormatBC3_RGBA_sRGB: return MTLPixelFormatRGBA8Unorm_sRGB;
+            case MTLPixelFormatBC1_RGBA:
+            case MTLPixelFormatBC2_RGBA:
+            case MTLPixelFormatBC3_RGBA:      return MTLPixelFormatRGBA8Unorm;
+            default: break;
+        }
+    }
+    return view_pf;
+}
 static id<MTLTexture> mtl_view_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, const char *fn) {
-    return mtl_view_range_ok(b, lv, sl, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl] : nil;
+    if (!mtl_view_range_ok(b, lv, sl, fn)) return nil;
+    pf = mtl_view_pf_compat(b.pixelFormat, pf);
+    return [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl];
 }
 static id<MTLTexture> mtl_view_sw_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, MTLTextureSwizzleChannels sw, const char *fn) {
-    return mtl_view_range_ok(b, lv, sl, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl swizzle:sw] : nil;
+    if (!mtl_view_range_ok(b, lv, sl, fn)) return nil;
+    pf = mtl_view_pf_compat(b.pixelFormat, pf);
+    return [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl swizzle:sw];
 }
 #define mtl_view(b, pf, tt, lv, sl) mtl_view_((b), (pf), (tt), (lv), (sl), __func__)
 #define mtl_view_sw(b, pf, tt, lv, sl, sw) mtl_view_sw_((b), (pf), (tt), (lv), (sl), (sw), __func__)
@@ -6435,6 +6456,7 @@ static int mtl_swz_is_ident(MTLTextureSwizzleChannels sw) {
 }
 static int mtl_tvp_rid_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, MTLTextureSwizzleChannels sw, int has_sw, MTLResourceID *out_rid, const char *fn) {
     if (!mtl_view_range_ok(b, lv, sl, fn)) return 0;
+    pf = mtl_view_pf_compat(b.pixelFormat, pf);
     if (b.pixelFormat == pf && b.textureType == tt && lv.location == 0 && lv.length == b.mipmapLevelCount && sl.location == 0 && sl.length == mtl_view_slices(b) && (!has_sw || mtl_swz_is_ident(sw))) {
         os_unfair_lock_lock(&g_tvp_lk);
         g_tvp_hits++;
@@ -15938,6 +15960,7 @@ static id<MTLTexture> pfv_cached_view(const tex_t *tex, id<MTLTexture> base, MTL
     if (!base) return nil;
     id<MTLTexture> root = base; NSUInteger rl = 0, rs = 0;
     while (root.parentTexture) { rl += root.parentRelativeLevel; rs += root.parentRelativeSlice; root = root.parentTexture; }
+    pf = mtl_view_pf_compat(root.pixelFormat, pf);
     NSUInteger nl = base.mipmapLevelCount, ns = mtl_view_slices(base);
     MTLTextureType tt = base.textureType;
     MTLTextureSwizzleChannels bsw = base.swizzle;
@@ -16990,6 +17013,7 @@ static void *tex_by_id_ptr_(int tid) {
         if (!r.has_v) memset(&r.v, 0, sizeof r.v);
         uint32_t pf = view_pf ? view_pf : (uint32_t)base.pixelFormat;
         if (stv) pf = MTLPixelFormatX32_Stencil8;
+        pf = (uint32_t)mtl_view_pf_compat(base.pixelFormat, (MTLPixelFormat)pf);
         if (r.v.set_format && nvn_fmt_bc(rp->t.d.format) && !nvn_fmt_bc(r.v.format)) {   // the raw blocks of a BC texture through an uncompressed view (see rt_view_fmt): Metal has no such view
             RED_ONCE(86, "Metal cannot create the raw-block view of a compressed texture (NVN format %#x → view %#x): treated as an empty slot", rp->t.d.format, r.v.format);
             tl_ts_out = TS_EMPTY; return NULL;
@@ -36341,7 +36365,9 @@ static int aa_mpp_on(void) {
     if (g_aa_test_cap[0] || g_aa_test_cap[1] || g_aa_test_cap[2] || g_aa_test_slm || g_aa_test_stray) return 0;
     const char *e = getenv("DM_POST_AA_MPP");
     if (e && *e) return atoi(e) != 0;
-    return (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
+    // Default off: classic CMAA2 scales with actual edge pixels (~1 ms at 2880x1620), whereas
+    // cmaa2_mpp_aa runs a 3-layer CNN over every non-flat 8x8 tile (~15 ms at 2880x1620 on iPhone).
+    return 0;
 }
 static _Atomic int g_aa_ps_state;   // the pipelines: 0 not asked for, 1 being made (aa_pipelines_start), 2 made, -1 cannot be made
 static pthread_mutex_t g_aa_ps_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_aa_ps_cv = PTHREAD_COND_INITIALIZER;   // a capture waiting for them (aa_pipelines)
