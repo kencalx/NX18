@@ -863,27 +863,26 @@ class NarrowFmulRz(Alu):
             '}\n'
         )
         runner_m = (
-            '#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include <stdio.h>\n'
+            '#include "t_mtl4.h"\n'
             'int main(int ac, char **av) { @autoreleasepool {\n'
-            '  id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;\n'
+            '  id<MTLDevice> d = t4_dev(); NSError *e = nil;\n'
             '  id<MTLLibrary> vl = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e];\n'
             '  id<MTLLibrary> fl = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[2])] error:&e];\n'
             '  MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];\n'
-            '  pd.vertexFunction = [vl newFunctionWithName:@"test_vs"];\n'
-            '  pd.fragmentFunction = [fl newFunctionWithName:@"main0"];\n'
+            '  pd.vertexFunction = t4_fn(vl, @"test_vs");\n'
+            '  pd.fragmentFunction = t4_fn(fl, @"main0");\n'
             '  pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;\n'
-            '  id<MTLRenderPipelineState> pso = [d newRenderPipelineStateWithDescriptor:pd error:&e];\n'
+            '  id<MTLRenderPipelineState> pso = t4_rps(pd, &e);\n'
             '  if (!pso) { fprintf(stderr, "%s\\n", e.description.UTF8String); return 1; }\n'
             '  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:16 height:16 mipmapped:NO];\n'
-            '  td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLResourceStorageModeShared;\n'
+            '  td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;\n'
             '  id<MTLTexture> tex = [d newTextureWithDescriptor:td];\n'
             '  MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];\n'
             '  rpd.colorAttachments[0].texture = tex; rpd.colorAttachments[0].loadAction = MTLLoadActionClear;\n'
             '  rpd.colorAttachments[0].storeAction = MTLStoreActionStore; rpd.colorAttachments[0].clearColor = MTLClearColorMake(-1, -1, -1, -1);\n'
-            '  id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> cb = [q commandBuffer];\n'
-            '  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];\n'
-            '  [enc setRenderPipelineState:pso]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];\n'
-            '  [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];\n'
+            '  T4 *cb = t4_begin(); id<MTL4RenderCommandEncoder> enc = t4_pass(cb, rpd);\n'
+            '  [enc setRenderPipelineState:t4_keep(cb, pso)]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];\n'
+            '  t4_end(cb, enc); if (t4_wait(cb) != MTLCommandBufferStatusCompleted) return 1;\n'
             '  float px[16 * 16 * 4]; [tex getBytes:px bytesPerRow:16 * 16 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];\n'
             '  for (int i = 0; i < 16 * 16; i++) printf("%.6f%c", px[i * 4], i + 1 < 256 ? \' \' : \'\\n\');\n'
             '  return 0;\n} }\n'
@@ -901,7 +900,7 @@ class NarrowFmulRz(Alu):
             (w / 'r.m').write_text(runner_m)
             subprocess.run([*dmsh_chain.mac_metal(), str(w / 'vs.metal'), '-o', str(w / 'vs.air')], check=True, capture_output=True)
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'vs.air'), '-o', str(w / 'vs.metallib')], check=True, capture_output=True)
-            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            subprocess.run(['clang', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
             for name, ops in cases:
                 with self.subTest(case=name):
                     msl = self.ps_msl(*ops)
@@ -909,7 +908,9 @@ class NarrowFmulRz(Alu):
                     (w / f'{name}.metal').write_text(msl)
                     subprocess.run([*dmsh_chain.mac_metal(), str(w / f'{name}.metal'), '-o', str(w / f'{name}.air')], check=True, capture_output=True)
                     subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / f'{name}.air'), '-o', str(w / f'{name}.metallib')], check=True, capture_output=True)
-                    out = subprocess.run([str(w / 'r'), str(w / 'vs.metallib'), str(w / f'{name}.metallib')], check=True, capture_output=True, text=True)
+                    out = subprocess.run([str(w / 'r'), str(w / 'vs.metallib'), str(w / f'{name}.metallib')], capture_output=True, text=True)
+                    if out.returncode == 2: self.skipTest(out.stdout.strip())
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
                     vals = [float(v) for v in out.stdout.split()]
                     self.assertEqual(len(vals), 256)
                     self.assertTrue(all(math.isfinite(v) for v in vals), f'non-finite pixel in {name}')

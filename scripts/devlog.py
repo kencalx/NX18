@@ -209,7 +209,7 @@ FSTEP_CUT, FSTEP_AT = '; further changes only counted below', re.compile(r' at p
 LF_UI = re.compile(r' \((in-game menu open(?:, not in focus)?|not in focus)\)$')
 # The replay's split of a long frame (hle_nvn.c, nvn_lft.h: "; replay split: textures made N, T ms (U in uploads); …; encode-thread waits T ms"): the parts besides the uploads
 LF_SPLIT = re.compile(r'; replay split: (.*?)(?:; hold \d|; [\d.]+ ms of it in the background| \((?:in-game menu open|not in focus)|$)')
-LF_PART = re.compile(r'(textures made|CPU deswizzle|mip-dropped textures made whole|residency adds|residency commits|lock waits) (\d+), ([\d.]+) ms(?: \(([\d.]+) in uploads\))?')
+LF_PART = re.compile(r'(textures made|CPU deswizzle|mip-dropped textures made whole|residency adds|residency commits|lock waits|sub maint|pool walks|sub commit|slot waits|mem scans) (\d+), ([\d.]+) ms(?: \(([\d.]+) in uploads\))?')
 LF_DRAIN = re.compile(r'encode-thread waits ([\d.]+) ms')
 
 

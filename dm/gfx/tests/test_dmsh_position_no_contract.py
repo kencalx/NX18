@@ -289,17 +289,15 @@ class PositionNoContract(unittest.TestCase):
             runner_m = os.path.join(td, 'gpu_test.m')
             runner_bin = os.path.join(td, 'gpu_test')
             Path(runner_m).write_text(r'''
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "t_mtl4.h"
 #include <math.h>
 int main(int argc, char **argv) {
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) { printf("NO_GPU\n"); return 0; }
+        id<MTLDevice> dev = t4_dev();
         NSError *err = nil;
         id<MTLLibrary> libA = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]] error:&err];
         id<MTLLibrary> libB = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[2]]] error:&err];
-        id<MTLLibrary> libFS = [dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 fs_w() { return float4(1.0); }\n" options:nil error:&err];
+        id<MTLLibrary> libFS = t4_lib(@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 fs_w() { return float4(1.0); }\n", nil, &err);
         uint32_t W = 256, H = 256;
         MTLTextureDescriptor *tdD = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
         tdD.storageMode = MTLStorageModePrivate; tdD.usage = MTLTextureUsageRenderTarget;
@@ -311,12 +309,13 @@ int main(int argc, char **argv) {
         vd.attributes[0].format = MTLVertexFormatFloat4; vd.attributes[0].offset = 0; vd.attributes[0].bufferIndex = 1;
         vd.layouts[1].stride = 16;
         MTLRenderPipelineDescriptor *p1 = [MTLRenderPipelineDescriptor new];
-        p1.vertexFunction = [libA newFunctionWithName:@"main0_z"]; p1.vertexDescriptor = vd; p1.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        id<MTLRenderPipelineState> pso1 = [dev newRenderPipelineStateWithDescriptor:p1 error:&err];
+        p1.vertexFunction = t4_fn(libA, @"main0_z"); p1.vertexDescriptor = vd;
+        id<MTLRenderPipelineState> pso1 = t4_rps(p1, &err);
         MTLRenderPipelineDescriptor *p2 = [MTLRenderPipelineDescriptor new];
-        p2.vertexFunction = [libB newFunctionWithName:@"main0_z"]; p2.fragmentFunction = [libFS newFunctionWithName:@"fs_w"];
-        p2.vertexDescriptor = vd; p2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; p2.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:p2 error:&err];
+        p2.vertexFunction = t4_fn(libB, @"main0_z"); p2.fragmentFunction = t4_fn(libFS, @"fs_w");
+        p2.vertexDescriptor = vd; p2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso2 = t4_rps(p2, &err);
+        if (!pso1 || !pso2) { fprintf(stderr, "PSO err: %s\n", err.description.UTF8String); return 1; }
         MTLDepthStencilDescriptor *d1 = [MTLDepthStencilDescriptor new]; d1.depthCompareFunction = MTLCompareFunctionGreaterEqual; d1.depthWriteEnabled = YES;
         MTLDepthStencilDescriptor *d2 = [MTLDepthStencilDescriptor new]; d2.depthCompareFunction = MTLCompareFunctionEqual; d2.depthWriteEnabled = NO;
         MTLDepthStencilDescriptor *dR = [MTLDepthStencilDescriptor new]; dR.depthCompareFunction = MTLCompareFunctionAlways; dR.depthWriteEnabled = NO;
@@ -338,26 +337,25 @@ int main(int argc, char **argv) {
             float q[6][4] = {{x0,y0,z00,1},{x1,y0,z10,1},{x0,y1,z01,1},{x1,y0,z10,1},{x1,y1,z11,1},{x0,y1,z01,1}};
             memcpy(&vp[k*4], q, sizeof(q)); k += 6;
         }
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        id<MTLCommandBuffer> cb = [q commandBuffer];
+        T4 *cb = t4_begin();
         MTLRenderPassDescriptor *rp1 = [MTLRenderPassDescriptor new];
         rp1.depthAttachment.texture = texD; rp1.depthAttachment.loadAction = MTLLoadActionClear; rp1.depthAttachment.clearDepth = 0.0; rp1.depthAttachment.storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rp1];
-        [e1 setRenderPipelineState:pso1]; [e1 setDepthStencilState:s1]; [e1 useResource:bC3 usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
-        [e1 setVertexBuffer:bD offset:0 atIndex:0]; [e1 setVertexBuffer:bV offset:0 atIndex:1]; [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nv]; [e1 endEncoding];
+        id<MTL4RenderCommandEncoder> e1 = t4_pass(cb, rp1);
+        [e1 setRenderPipelineState:t4_keep(cb, pso1)]; [e1 setDepthStencilState:t4_keep(cb, s1)]; t4_use(cb, bC3);
+        t4_buf(cb, e1, T4_VS, bD, 0, 0); t4_buf(cb, e1, T4_VS, bV, 0, 1); [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nv]; t4_end(cb, e1);
         MTLRenderPassDescriptor *rpR = [MTLRenderPassDescriptor new];
         rpR.colorAttachments[0].texture = texR; rpR.colorAttachments[0].loadAction = MTLLoadActionClear; rpR.colorAttachments[0].storeAction = MTLStoreActionStore;
         rpR.depthAttachment.texture = texD; rpR.depthAttachment.loadAction = MTLLoadActionLoad; rpR.depthAttachment.storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> eR = [cb renderCommandEncoderWithDescriptor:rpR];
-        [eR setRenderPipelineState:pso2]; [eR setDepthStencilState:sR]; [eR useResource:bC3 usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
-        [eR setVertexBuffer:bD offset:0 atIndex:0]; [eR setVertexBuffer:bV offset:0 atIndex:1]; [eR drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nv]; [eR endEncoding];
+        id<MTL4RenderCommandEncoder> eR = t4_pass(cb, rpR);
+        [eR setRenderPipelineState:t4_keep(cb, pso2)]; [eR setDepthStencilState:t4_keep(cb, sR)]; t4_use(cb, bC3);
+        t4_buf(cb, eR, T4_VS, bD, 0, 0); t4_buf(cb, eR, T4_VS, bV, 0, 1); [eR drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nv]; t4_end(cb, eR);
         MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor new];
         rp2.colorAttachments[0].texture = texC; rp2.colorAttachments[0].loadAction = MTLLoadActionClear; rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp2.depthAttachment.texture = texD; rp2.depthAttachment.loadAction = MTLLoadActionLoad; rp2.depthAttachment.storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rp2];
-        [e2 setRenderPipelineState:pso2]; [e2 setDepthStencilState:s2]; [e2 useResource:bC3 usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
-        [e2 setVertexBuffer:bD offset:0 atIndex:0]; [e2 setVertexBuffer:bV offset:0 atIndex:1]; [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nv]; [e2 endEncoding];
-        [cb commit]; [cb waitUntilCompleted];
+        id<MTL4RenderCommandEncoder> e2 = t4_pass(cb, rp2);
+        [e2 setRenderPipelineState:t4_keep(cb, pso2)]; [e2 setDepthStencilState:t4_keep(cb, s2)]; t4_use(cb, bC3);
+        t4_buf(cb, e2, T4_VS, bD, 0, 0); t4_buf(cb, e2, T4_VS, bV, 0, 1); [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nv]; t4_end(cb, e2);
+        if (t4_wait(cb) != MTLCommandBufferStatusCompleted) return 1;
         uint8_t *px = (uint8_t *)malloc(W*H*4), *rf = (uint8_t *)malloc(W*H*4);
         [texC getBytes:px bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
         [texR getBytes:rf bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
@@ -368,7 +366,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 ''')
-            subprocess.run(['clang', '-O2', '-fobjc-arc', '-framework', 'Foundation', '-framework', 'Metal', runner_m, '-o', runner_bin], check=True)
+            subprocess.run(['clang', '-O2', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Foundation', '-framework', 'Metal', runner_m, '-o', runner_bin], check=True)
             def run_pair(src_a, src_b, tag):
                 libs = []
                 for nm, sc in (('a', src_a), ('b', src_b)):
@@ -379,7 +377,11 @@ int main(int argc, char **argv) {
                     subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', '-mmacosx-version-min=27.2', '-std=metal4.1', '-fpreserve-invariance', '-fwrapv', mp, '-o', air], check=True)
                     subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', air, '-o', lib], check=True)
                     libs.append(lib)
-                out = subprocess.run([runner_bin, libs[0], libs[1]], capture_output=True, text=True, check=True).stdout.strip()
+                r = subprocess.run([runner_bin, libs[0], libs[1]], capture_output=True, text=True)
+                if r.returncode == 2:
+                    return None
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                out = r.stdout.strip()
                 if out == 'NO_GPU':
                     return None
                 cov, fail = map(int, out.split())

@@ -86,7 +86,7 @@ def romfs_files(romfs):   # (path, size, first 32 bytes) of every RomFS file: fr
             if os.fsencode(n) in ARTIFACTS: continue
             p = Path(d) / n
             with open(p, 'rb', buffering=0) as f: head = _read_exact(f, 32)   # unbuffered: a buffered read of a packed image's file reads a whole buffer for these 32 bytes (upstream 457630720)
-            yield '/' + str(p.relative_to(romfs)), p.stat().st_size, head
+            yield '/' + p.relative_to(romfs).as_posix(), p.stat().st_size, head
 
 
 def npdm(path):   # (system resource size, program ID) from main.npdm; a non-zero system resource means virtual address memory (Engage 16 MB); (0, None) without the file

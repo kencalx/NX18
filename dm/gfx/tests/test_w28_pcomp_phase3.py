@@ -264,12 +264,9 @@ class W28PcompPhase3(unittest.TestCase):
             runner_m = Path(td) / 'gpu_eq_w28.m'
             runner_bin = Path(td) / 'gpu_eq_w28'
             runner_m.write_text(r'''
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "t_mtl4.h"
 #import <simd/simd.h>
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 struct dm_pc_blend { simd_uint4 a; simd_uint4 b; };
 struct dm_pc_draw {
@@ -301,7 +298,7 @@ struct spvPool_host {
 struct fs_args_pool { uint64_t t0_ptr; uint64_t s0; };
 struct fs_args_sid  { uint64_t t0; uint64_t s0; };
 
-static int run_pair_pool(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *pV, const char *pF, const char *pP) {
+static int run_pair_pool(id<MTLDevice> dev, const char *pV, const char *pF, const char *pP) {
     NSError *err = nil;
     id<MTLLibrary> libV = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:pV]] error:&err];
     id<MTLLibrary> libF = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:pF]] error:&err];
@@ -356,16 +353,16 @@ static int run_pair_pool(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *p
     MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
     bool markOff = false;
     [fcv setConstantValue:&markOff type:MTLDataTypeBool atIndex:218];
-    id<MTLFunction> fnF = [libF newFunctionWithName:@"main0" constantValues:fcv error:&err];
-    id<MTLFunction> fnP = [libP newFunctionWithName:@"dm_pc" constantValues:fcv error:&err];
-    if (!fnF || !fnP) { fprintf(stderr, "POOL FN err: %s\n", err.localizedDescription.UTF8String); return 2; }
+    id<MTLFunction> fnF = t4_fn_cv(libF, @"main0", fcv, &err);
+    id<MTLFunction> fnP = t4_fn_cv(libP, @"dm_pc", fcv, &err);
+    if (!fnF || !fnP) { fprintf(stderr, "POOL FN err: %s\n", err.localizedDescription.UTF8String); return 1; }
     MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
-    rpd.vertexFunction = [libV newFunctionWithName:@"main0"];
+    rpd.vertexFunction = t4_fn(libV, @"main0");
     rpd.fragmentFunction = fnF;
     rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
-    id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
-    id<MTLComputePipelineState> cpso = [dev newComputePipelineStateWithFunction:fnP error:&err];
-    if (!rpso || !cpso) { fprintf(stderr, "POOL PSO err: %s\n", err.localizedDescription.UTF8String); return 2; }
+    id<MTLRenderPipelineState> rpso = t4_rps(rpd, &err);
+    id<MTLComputePipelineState> cpso = t4_cps(fnP, &err);
+    if (!rpso || !cpso) { fprintf(stderr, "POOL PSO err: %s\n", err.localizedDescription.UTF8String); return 1; }
 
     struct dm_pc_draw dr = {0};
     dr.vp = simd_make_float4(0.f, 0.f, (float)W, (float)H);
@@ -376,35 +373,35 @@ static int run_pair_pool(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *p
     dr.bl[0].b = simd_make_uint4(0, 0, 15, 0);
     id<MTLBuffer> bDraw = [dev newBufferWithBytes:&dr length:sizeof(dr) options:MTLResourceStorageModeShared];
 
-    id<MTLCommandBuffer> cb = [q commandBuffer];
+    T4 *cb = t4_begin();
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
     rp.colorAttachments[0].texture = texRef;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0.125, 0.25, 0.375, 0.5);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
-    [re setRenderPipelineState:rpso];
-    [re setFragmentBuffer:bArgsRef offset:0 atIndex:0];
-    [re useResource:bPoolRef usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-    [re useResource:bSeenRef usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageFragment];
-    [re useResource:tex0 usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    id<MTL4RenderCommandEncoder> re = t4_pass(cb, rp);
+    [re setRenderPipelineState:t4_keep(cb, rpso)];
+    t4_buf(cb, re, T4_FS, bArgsRef, 0, 0);
+    t4_use(cb, bPoolRef);
+    t4_use(cb, bSeenRef);
+    t4_use(cb, tex0);
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [re endEncoding];
+    t4_end(cb, re);
 
-    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce setComputePipelineState:cpso];
-    [ce setBuffer:bArgsPC offset:0 atIndex:13];
-    [ce setBuffer:bDraw offset:0 atIndex:12];
-    [ce setTexture:texPC atIndex:0];
-    [ce setTexture:texPC atIndex:8];
-    [ce setTexture:texD atIndex:16];
-    [ce useResource:bPoolPC usage:MTLResourceUsageRead];
-    [ce useResource:bSeenPC usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-    [ce useResource:tex0 usage:MTLResourceUsageRead];
+    id<MTL4ComputeCommandEncoder> ce = t4_compute(cb);
+    [ce setComputePipelineState:t4_keep(cb, cpso)];
+    t4_buf(cb, ce, T4_CS, bArgsPC, 0, 13);
+    t4_buf(cb, ce, T4_CS, bDraw, 0, 12);
+    t4_tex(cb, ce, T4_CS, texPC, 0);
+    t4_tex(cb, ce, T4_CS, texPC, 8);
+    t4_tex(cb, ce, T4_CS, texD, 16);
+    t4_use(cb, bPoolPC);
+    t4_use(cb, bSeenPC);
+    t4_use(cb, tex0);
     [ce dispatchThreadgroups:MTLSizeMake(W / 8, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    [ce endEncoding];
+    t4_end(cb, ce);
 
-    [cb commit]; [cb waitUntilCompleted];
+    if (t4_wait(cb) != MTLCommandBufferStatusCompleted) return 1;
     float *refPx = (float *)malloc(W * H * 16), *pcPx = (float *)malloc(W * H * 16);
     [texRef getBytes:refPx bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
     [texPC  getBytes:pcPx  bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
@@ -424,7 +421,7 @@ static int run_pair_pool(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *p
     return (bad == 0 && killed > 0 && kept > 0 && seenRef == 2u && seenPC == 2u) ? 0 : 3;
 }
 
-static int run_pair_sid(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *pV, const char *pF, const char *pP) {
+static int run_pair_sid(id<MTLDevice> dev, const char *pV, const char *pF, const char *pP) {
     NSError *err = nil;
     id<MTLLibrary> libV = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:pV]] error:&err];
     id<MTLLibrary> libF = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:pF]] error:&err];
@@ -460,11 +457,11 @@ static int run_pair_sid(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *pV
     id<MTLTexture> texD = [dev newTextureWithDescriptor:tdD];
 
     MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
-    rpd.vertexFunction = [libV newFunctionWithName:@"main0"];
-    rpd.fragmentFunction = [libF newFunctionWithName:@"main0"];
+    rpd.vertexFunction = t4_fn(libV, @"main0");
+    rpd.fragmentFunction = t4_fn(libF, @"main0");
     rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
-    id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
-    id<MTLComputePipelineState> cpso = [dev newComputePipelineStateWithFunction:[libP newFunctionWithName:@"dm_pc"] error:&err];
+    id<MTLRenderPipelineState> rpso = t4_rps(rpd, &err);
+    id<MTLComputePipelineState> cpso = t4_cps(t4_fn(libP, @"dm_pc"), &err);
     if (!rpso || !cpso) { fprintf(stderr, "SID PSO err: %s\n", err.localizedDescription.UTF8String); return 4; }
 
     struct dm_pc_draw dr = {0};
@@ -476,30 +473,30 @@ static int run_pair_sid(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *pV
     dr.bl[0].b = simd_make_uint4(0, 0, 15, 0);
     id<MTLBuffer> bDraw = [dev newBufferWithBytes:&dr length:sizeof(dr) options:MTLResourceStorageModeShared];
 
-    id<MTLCommandBuffer> cb = [q commandBuffer];
+    T4 *cb = t4_begin();
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
     rp.colorAttachments[0].texture = texRef;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
-    [re setRenderPipelineState:rpso];
-    [re setFragmentBuffer:bArgs offset:0 atIndex:0];
-    [re useResource:tex0 usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    id<MTL4RenderCommandEncoder> re = t4_pass(cb, rp);
+    [re setRenderPipelineState:t4_keep(cb, rpso)];
+    t4_buf(cb, re, T4_FS, bArgs, 0, 0);
+    t4_use(cb, tex0);
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [re endEncoding];
+    t4_end(cb, re);
 
-    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce setComputePipelineState:cpso];
-    [ce setBuffer:bArgs offset:0 atIndex:13];
-    [ce setBuffer:bDraw offset:0 atIndex:12];
-    [ce setTexture:texPC atIndex:0];
-    [ce setTexture:texPC atIndex:8];
-    [ce setTexture:texD atIndex:16];
-    [ce useResource:tex0 usage:MTLResourceUsageRead];
+    id<MTL4ComputeCommandEncoder> ce = t4_compute(cb);
+    [ce setComputePipelineState:t4_keep(cb, cpso)];
+    t4_buf(cb, ce, T4_CS, bArgs, 0, 13);
+    t4_buf(cb, ce, T4_CS, bDraw, 0, 12);
+    t4_tex(cb, ce, T4_CS, texPC, 0);
+    t4_tex(cb, ce, T4_CS, texPC, 8);
+    t4_tex(cb, ce, T4_CS, texD, 16);
+    t4_use(cb, tex0);
     [ce dispatchThreadgroups:MTLSizeMake(W / 8, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    [ce endEncoding];
+    t4_end(cb, ce);
 
-    [cb commit]; [cb waitUntilCompleted];
+    if (t4_wait(cb) != MTLCommandBufferStatusCompleted) return 1;
     float *refPx = (float *)malloc(W * H * 16), *pcPx = (float *)malloc(W * H * 16);
     [texRef getBytes:refPx bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
     [texPC  getBytes:pcPx  bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
@@ -515,24 +512,25 @@ static int run_pair_sid(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *pV
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) { printf("NO_GPU\n"); return 0; }
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        int rc1 = run_pair_pool(dev, q, argv[1], argv[2], argv[3]);
-        int rc2 = run_pair_sid(dev, q, argv[4], argv[5], argv[6]);
+        id<MTLDevice> dev = t4_dev();
+        int rc1 = run_pair_pool(dev, argv[1], argv[2], argv[3]);
+        int rc2 = run_pair_sid(dev, argv[4], argv[5], argv[6]);
         return (rc1 != 0) ? rc1 : rc2;
     }
 }
 ''')
-            subprocess.run(['clang', '-O2', '-fobjc-arc', '-framework', 'Foundation', '-framework', 'Metal', str(runner_m), '-o', str(runner_bin)], check=True)
+            subprocess.run(['clang', '-O2', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Foundation', '-framework', 'Metal', str(runner_m), '-o', str(runner_bin)], check=True)
             r = subprocess.run(
                 [
                     str(runner_bin),
                     libs['discard_pool_mark_vs'], libs['discard_pool_mark_fs'], libs['discard_pool_mark_pc'],
                     libs['sample_id_pos_vs'], libs['sample_id_pos_fs'], libs['sample_id_pos_pc'],
                 ],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True,
             )
+            if r.returncode == 2:
+                self.skipTest(r.stdout.strip())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             out = r.stdout.strip()
             if out != 'NO_GPU':
                 self.assertIn('POOL ', out)

@@ -1745,6 +1745,30 @@ check_t_ixc_mesh: t_ixc_mesh
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ixc_mesh
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ixc_mesh
 
+# Standalone Wave 15..26 CPU/C11 unit tests
+t_w15_residency_and_mtk_args: t_w15_residency_and_mtk_args.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w15_residency_and_mtk_args.c
+t_w18_rt_and_rcas: t_w18_rt_and_rcas.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w18_rt_and_rcas.c
+t_w20_footprint_guard: t_w20_footprint_guard.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w20_footprint_guard.c
+t_w20_streaming_prefault: t_w20_streaming_prefault.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w20_streaming_prefault.c
+t_w22_pcm_and_ubd: t_w22_pcm_and_ubd.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w22_pcm_and_ubd.c
+t_w22_tidle_and_span: t_w22_tidle_and_span.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w22_tidle_and_span.c
+t_w24_footprint_trim: t_w24_footprint_trim.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w24_footprint_trim.c
+t_w24_pcm_maxpx: t_w24_pcm_maxpx.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w24_pcm_maxpx.c
+t_w25_deswizzle_simd: t_w25_deswizzle_simd.c ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../tex/nvn_deswizzle.c ../tex/nvn_deswizzle.h
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w25_deswizzle_simd.c ../nvn/nvn_tex.c ../tex/nvn_deswizzle.c
+t_w25_framegen: t_w25_framegen.c ../nvn/nvn_framegen.h
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w25_framegen.c
+t_w26_lean_gfx: t_w26_lean_gfx.c
+	clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_w26_lean_gfx.c
+
 # Wave 25 Track 1 NVN replay fast paths (pass_fmt_of, stage-1 fb bitmasks, cbsize szgen, g_ubo_res, ubd_pf_hit, vbuf masks, has_dispatch)
 t_w25_replay_fast: t_w25_replay_fast.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_w25_replay_fast.m $(MTL_T_SRC) $(FW)

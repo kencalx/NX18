@@ -465,11 +465,7 @@ class TestHmmaFallbackCodegen(_Half2Base):
 @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal on macOS')
 class TestMetalGpuHalf2ParityAndBench(_Half2Base):
     RUNNER_M = r'''
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "t_mtl4.h"
 #include <mach/mach_time.h>
 
 static double mach_ms(uint64_t dt) {
@@ -480,16 +476,15 @@ static double mach_ms(uint64_t dt) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 5) { fprintf(stderr, "usage: runner metallib io.bin threads iters\n"); return 2; }
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) { fprintf(stderr, "no Metal device\n"); return 2; }
+        if (argc < 5) { fprintf(stderr, "usage: runner metallib io.bin threads iters\n"); return 1; }
+        id<MTLDevice> dev = t4_dev();
         NSError *err = nil;
         NSData *libData = [NSData dataWithContentsOfFile:@(argv[1])];
         id<MTLLibrary> lib = [dev newLibraryWithData:dispatch_data_create(libData.bytes, libData.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&err];
         if (!lib) { fprintf(stderr, "lib: %s\n", err.description.UTF8String); return 1; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+        id<MTLFunction> fn = t4_fn(lib, @"main0");
         if (!fn) { fprintf(stderr, "no main0\n"); return 1; }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLComputePipelineState> pso = t4_cps(fn, &err);
         if (!pso) { fprintf(stderr, "pso: %s\n", err.description.UTF8String); return 1; }
 
         NSData *inData = [NSData dataWithContentsOfFile:@(argv[2])];
@@ -501,7 +496,6 @@ int main(int argc, char **argv) {
         [encArg setArgumentBuffer:argBuf offset:0];
         [encArg setBuffer:storage offset:0 atIndex:0];
 
-        id<MTLCommandQueue> q = [dev newCommandQueue];
         NSUInteger tg = 256;
         if ((NSUInteger)threads < tg) tg = (NSUInteger)threads;
         MTLSize grid = MTLSizeMake((NSUInteger)threads, 1, 1);
@@ -509,30 +503,27 @@ int main(int argc, char **argv) {
 
         // Warmup
         {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-            [ce setComputePipelineState:pso];
-            [ce useResource:storage usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-            [ce setBuffer:argBuf offset:0 atIndex:0];
+            T4 *t = t4_begin();
+            id<MTL4ComputeCommandEncoder> ce = t4_compute(t);
+            [ce setComputePipelineState:t4_keep(t, pso)];
+            t4_use(t, storage);
+            t4_buf(t, ce, T4_CS, argBuf, 0, 0);
             [ce dispatchThreads:grid threadsPerThreadgroup:tgs];
-            [ce endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) { fprintf(stderr, "gpu err: %s\n", cb.error.description.UTF8String); return 1; }
+            t4_end(t, ce);
+            if (t4_wait(t) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "gpu err\n"); return 1; }
         }
 
         if (iters > 1) {
             for (int i = 0; i < iters; i++) {
                 uint64_t t0 = mach_absolute_time();
-                id<MTLCommandBuffer> cb = [q commandBuffer];
-                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-                [ce setComputePipelineState:pso];
-                [ce useResource:storage usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-                [ce setBuffer:argBuf offset:0 atIndex:0];
+                T4 *t = t4_begin();
+                id<MTL4ComputeCommandEncoder> ce = t4_compute(t);
+                [ce setComputePipelineState:t4_keep(t, pso)];
+                t4_use(t, storage);
+                t4_buf(t, ce, T4_CS, argBuf, 0, 0);
                 [ce dispatchThreads:grid threadsPerThreadgroup:tgs];
-                [ce endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
+                t4_end(t, ce);
+                if (t4_wait(t) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "gpu err\n"); return 1; }
                 uint64_t t1 = mach_absolute_time();
                 printf("%.4f\n", mach_ms(t1 - t0));
             }
@@ -550,7 +541,8 @@ int main(int argc, char **argv) {
         cls._w = Path(cls._td.name)
         (cls._w / 'runner.m').write_text(cls.RUNNER_M)
         subprocess.run(
-            ['clang', '-O2', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation',
+            ['clang', '-O2', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent),
+             '-framework', 'Metal', '-framework', 'Foundation',
              str(cls._w / 'runner.m'), '-o', str(cls._w / 'runner')],
             check=True, capture_output=True, text=True,
         )
@@ -572,6 +564,8 @@ int main(int argc, char **argv) {
         subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(air_path), '-o', str(lib_path)], check=True, capture_output=True)
         io_path.write_bytes(struct.pack(f'<{len(words)}I', *words))
         rr = subprocess.run([str(self._w / 'runner'), str(lib_path), str(io_path), str(threads), str(iters)], capture_output=True, text=True)
+        if rr.returncode == 2:
+            self.skipTest(rr.stdout.strip())
         self.assertEqual(rr.returncode, 0, f'runner failed for {name}:\n{rr.stderr}')
         out_bytes = io_path.read_bytes()
         out_words = list(struct.unpack(f'<{len(words)}I', out_bytes))

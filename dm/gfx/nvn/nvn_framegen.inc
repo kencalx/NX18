@@ -497,12 +497,57 @@ static void fg_capture_ndsr(NvShader *cs) {
     uint64_t f = atomic_load(&g_cur_frame);
     if (v[0] > 16384 || v[1] > 16384 || v[2] >= 16384 || v[3] >= 16384 || v[4] > 16384 || v[5] > 16384 || v[6] >= 16384 || v[7] >= 16384 || v[6] < v[2] || v[7] < v[3] || (v[6] == v[2] && v[7] == v[3])) return;   // not the upscale
     if (!fg_cap_wanted()) { fg_cap_idle(); return; }
-    NSUInteger x = v[0], y = v[1], w = (NSUInteger)v[2] + 1, h = (NSUInteger)v[3] + 1;
+    NSUInteger gx = v[0], gy = v[1], gw = (NSUInteger)v[2] + 1, gh = (NSUInteger)v[3] + 1;
+    double isx = 1.0, isy = 1.0;
+    NSUInteger in_gw = 0, in_gh = 0, in_tw = 0, in_th = 0;
+    NSUInteger sx = gx, sy = gy, sw = gw, sh = gh;
+    if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+        int ti = -1, oi = -1;
+        if (up_mfx_1tex_1img(cs, &ti, &oi)) {
+            int tin = (int)(tex_slot_h(S.tex[5], S.img[5], cs->rf.b[ti].reg) & 0xfffff);
+            rmu_lock();
+            if (tin > 0 && tin < g_ntreg && g_treg[tin].ok) {
+                id<MTLTexture> in = tex_by_id(tin);
+                if (in) {
+                    const tex_t *gt = &g_treg[tin].t;
+                    in_gw = gt->d.width; in_gh = gt->d.height;
+                    in_tw = in.width; in_th = in.height;
+                    isx = tex_scale_x(gt, in); isy = tex_scale_y(gt, in);
+                }
+            }
+            os_unfair_lock_unlock(&g_rmu);
+        }
+        if (isx > 1.01 || isy > 1.01) {
+            sx = (NSUInteger)lround((double)gx * isx);
+            sy = (NSUInteger)lround((double)gy * isy);
+            sw = (!gx && gw == in_gw && in_tw) ? in_tw : (NSUInteger)MAX(lround((double)(gx + gw) * isx) - (long)sx, 1L);
+            sh = (!gy && gh == in_gh && in_th) ? in_th : (NSUInteger)MAX(lround((double)(gy + gh) * isy) - (long)sy, 1L);
+        }
+    }
+    NSUInteger x = gx, y = gy, w = gw, h = gh;
     id<MTLTexture> dep = nil, vel = nil; float dclear = -1;
     os_unfair_lock_lock(&g_fg_lk);
     for (int i = g_fg_dc_n - 1; i >= 0; i--) {   // the newest depth of this frame that covers the input rectangle in its shape (not a shadow map, not a half-size buffer)
-        id<MTLTexture> t = g_fg_dc_t[i]; if (g_fg_dc_frame[i] != f) continue;
-        if (!fg_rect_aspect_match(t.width, t.height, x, y, w, h)) continue;
+        id<MTLTexture> t = g_fg_dc_t[i]; if (!t || g_fg_dc_frame[i] != f) continue;
+        if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+            if ((isx > 1.01 || isy > 1.01) &&
+                fg_rect_aspect_match(t.width, t.height, sx, sy, sw, sh) &&
+                (!g_fg_dc_rect[i][2] || llabs((long long)g_fg_dc_rect[i][2] - (long long)sw) <= llabs((long long)g_fg_dc_rect[i][2] - (long long)gw))) {
+                x = sx; y = sy; w = sw; h = sh;
+            } else if (g_fg_dc_rect[i][2] && g_fg_dc_rect[i][3] &&
+                       fabs((double)g_fg_dc_rect[i][2] - (double)gw * (double)g_native_scale) <= 2.0 &&
+                       fabs((double)g_fg_dc_rect[i][3] - (double)gh * (double)g_native_scale) <= 2.0 &&
+                       fg_rect_aspect_match(t.width, t.height, g_fg_dc_rect[i][0], g_fg_dc_rect[i][1], g_fg_dc_rect[i][2], g_fg_dc_rect[i][3])) {
+                x = g_fg_dc_rect[i][0]; y = g_fg_dc_rect[i][1]; w = g_fg_dc_rect[i][2]; h = g_fg_dc_rect[i][3];
+            } else if (fg_rect_aspect_match(t.width, t.height, gx, gy, gw, gh)) {
+                x = gx; y = gy; w = gw; h = gh;
+            } else {
+                continue;
+            }
+        } else {
+            if (!fg_rect_aspect_match(t.width, t.height, gx, gy, gw, gh)) continue;
+            x = gx; y = gy; w = gw; h = gh;
+        }
         dep = t; dclear = g_fg_dc_clear[i];
         // Prefer floating-point velocity targets (RG16F/RG32F) over RG16Snorm at each size tier so trailing RG16Snorm G-buffer/normal passes cannot hijack a float velocity buffer
         for (int want_f = 1; want_f >= 0 && !vel; want_f--) {
@@ -517,12 +562,28 @@ static void fg_capture_ndsr(NvShader *cs) {
                 if (g_fg_vc_frame[j] == f && vt && fg_vc_is_float(vt) == want_f && fg_rect_aspect_match(vt.width, vt.height, x, y, w, h)) vel = vt;
             }
         }
+        if (w != gw || h != gh) {
+            for (int want_f = 1; want_f >= 0 && !vel; want_f--) {
+                for (int j = g_fg_vc_n - 1; j >= 0 && !vel; j--) {
+                    id<MTLTexture> vt = g_fg_vc_t[j];
+                    if (g_fg_vc_frame[j] == f && vt && fg_vc_is_float(vt) == want_f && fg_rect_aspect_match(vt.width, vt.height, gx, gy, gw, gh)) vel = vt;
+                }
+            }
+        }
         break;
     }
     os_unfair_lock_unlock(&g_fg_lk);
     if (dep) {
+        if (vel && (vel.width != dep.width || vel.height != dep.height) && (vel.width != w || vel.height != h) &&
+            (vel.textureType != MTLTextureType2D || !(vel.usage & MTLTextureUsageShaderRead))) {
+            vel = nil;
+        }
         if (vel) {
             float vsx = 1.0f, vsy = 1.0f; fg_vel_scale(&vsx, &vsy);
+            if (w != gw || h != gh) {
+                vsx *= (float)w / (float)gw;
+                vsy *= (float)h / (float)gh;
+            }
             NSUInteger o[2] = {x, y}, zo[2] = {0, 0};
             static int vel_once; if (!vel_once++) MLOG("frame generation: NDSR %s auto-captured velocity buffer %lux%lu format %lu (scale %g, %g)", cs->key, (unsigned long)vel.width, (unsigned long)vel.height, (unsigned long)vel.pixelFormat, vsx, vsy);
             if (vel.width == dep.width && vel.height == dep.height)

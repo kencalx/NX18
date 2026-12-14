@@ -341,8 +341,8 @@ class FrontEnd(unittest.TestCase):   # frames made while the in-game menu (or a 
             return re.sub(r'%(?:\.1f|llu|lu|u|d|s)', lambda m: next(si) if m.group(0) == '%s' else next(ni), f)
         lines = ['[dm] [nvn-mtl] ' + fill(low.group(1), [], ['1900', '2048', '144760', '0.3', '4']),
                  '[dm] front end: iOS memory warning (3091 s after launch): footprint 6611 MiB, 1580 MiB left (critical)',
-                 '[dm] [nvn-mtl] ' + fill(rel.group(1) + rel.group(2), ['a memory warning', '1580 → 2037 MB', 'es'], ['0.3', '237', '457', '45', '3', '12.0', '6611', '6150', '144830', '2']),
-                 '[dm] [nvn-mtl] ' + fill(rel.group(1) + rel.group(2), ['low memory headroom', 'none', ''], ['0.3', '4', '1', '0', '0', '0.0', '340', '339', '1018', '1'])]
+                 '[dm] [nvn-mtl] ' + fill(rel.group(1) + rel.group(2), ['a memory warning', 'freed, not kept for reuse', '1580 → 2037 MB', 'es'], ['0.3', '237', '457', '45', '3', '12.0', '6611', '6150', '144830', '2']),
+                 '[dm] [nvn-mtl] ' + fill(rel.group(1) + rel.group(2), ['low memory headroom', 'freed, not kept for reuse', 'none', ''], ['0.3', '4', '1', '0', '0', '0.0', '340', '339', '1018', '1'])]
         self.assertEqual([e['what'] for e in read(lines)['events']['list']],
                          ['headroom under 2048 MB (1900 MB): render targets drawn over released sooner', 'memory warning, 1580 MiB left',
                           'render targets released at a memory warning: 237, 469 MB (headroom 1580 → 2037 MB)', 'render targets released at low memory headroom: 4, 1 MB'])
@@ -722,7 +722,7 @@ class MipDrop(unittest.TestCase):   # nvn_mtl.m's DM_NVN_MIP_DROP start line and
         self.assertIsNotNone(x)
         assert x
         self.assertEqual(x.groups(), ('1800', '412', '2', '930', '1650', '2900', '3'))
-        vals = iter(['2', '1024', '2', 's'])
+        vals = iter(['2', '1024', '', '2', 's'])
         x = devlog.RX['mipdrop_on'].search('[nvn-mtl] ' + re.sub(r'%(?:llu|u|d|s)', lambda _: next(vals), start.group(1)))
         self.assertIsNotNone(x)
         assert x

@@ -410,12 +410,14 @@ static void pkg_finalize_unhold(void) {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pkg-unhold: texB submission committed");
     NvPkg *pkB = tex_get(tB->serial);
     CHECK(pkB && pkB != pkA && pkB->wp.span != NULL, "pkg-unhold: texB has its own NvPkg and WP lease");
-    id<MTLCommandQueue> q = [g_dev newCommandQueue];
     id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cb = [q commandBuffer];
-    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    NvOnce *cb = once_new(1);
+    once_use(cb, mtB);
+    once_use(cb, rb);
+    id<MTL4ComputeCommandEncoder> bl = once_copy(cb);
     [bl copyFromTexture:mtB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256];
-    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    once_end(cb, bl);
+    CHECK(once_wait(cb), "pkg-unhold: Metal 4 readback completed");
     const uint8_t *px = (const uint8_t *)rb.contents;
     CHECK(px[0] == 0xBB && px[1] == 0xBB && px[2] == 0xBB && px[3] == 0xBB, "pkg-unhold: GPU texture B holds new 0xBB pixels, not stale 0xAA");
     // Shared alias: texC shares pkB via g_pkg_share; finalizing texB keeps pages protected until texC also finalizes

@@ -32,8 +32,8 @@ def sources():
 
 
 def ignored(paths):   # the paths .gitignore ignores, tracked or not
-    r = subprocess.run(['git', 'check-ignore', '--no-index', '--stdin'], cwd=REPO, input='\n'.join(paths) + '\n', capture_output=True, text=True)
-    return set(r.stdout.split())
+    r = subprocess.run(['git', 'check-ignore', '--no-index', '--stdin'], cwd=REPO, input=('\n'.join(paths) + '\n').encode('utf-8'), capture_output=True)
+    return set(r.stdout.decode('utf-8').split())
 
 
 class RunList(unittest.TestCase):
