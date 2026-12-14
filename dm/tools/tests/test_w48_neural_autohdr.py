@@ -410,6 +410,117 @@ static void build_snowfield_scene(uint8_t *buf, NSUInteger w, NSUInteger h) {
     }
 }
 
+static inline float srgb_to_linear_1(float c) {
+    if (c <= 0.0f) return 0.0f;
+    return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+static inline float srgb_u8_to_p3_y(uint8_t r8, uint8_t g8, uint8_t b8) {
+    float r = srgb_to_linear_1((float)r8 / 255.0f);
+    float g = srgb_to_linear_1((float)g8 / 255.0f);
+    float b = srgb_to_linear_1((float)b8 / 255.0f);
+    float pr = 0.80f * (0.8224621f * r + 0.1775380f * g) + 0.20f * r;
+    float pg = 0.80f * (0.0331941f * r + 0.9668058f * g) + 0.20f * g;
+    float pb = 0.80f * (0.0170827f * r + 0.0723974f * g + 0.9105199f * b) + 0.20f * b;
+    return 0.2289746f * pr + 0.6917385f * pg + 0.0792869f * pb;
+}
+
+static void region_boost_stats(const float *out_f32, const uint8_t *src_rgba, NSUInteger w,
+                               NSUInteger x0, NSUInteger y0, NSUInteger x1, NSUInteger y1,
+                               float min_in_y, float *out_mean, float *out_min, float *out_max) {
+    double sum = 0.0;
+    float mn = 1e9f, mx = 0.0f;
+    uint64_t cnt = 0;
+    for (NSUInteger y = y0; y < y1; y++) {
+        for (NSUInteger x = x0; x < x1; x++) {
+            size_t idx = 4 * (y * w + x);
+            float in_y = srgb_u8_to_p3_y(src_rgba[idx + 0], src_rgba[idx + 1], src_rgba[idx + 2]);
+            if (in_y < min_in_y) continue;
+            const float *p = out_f32 + idx;
+            float out_y = 0.2289746f * p[0] + 0.6917385f * p[1] + 0.0792869f * p[2];
+            float b = out_y / in_y;
+            sum += (double)b;
+            if (b < mn) mn = b;
+            if (b > mx) mx = b;
+            cnt++;
+        }
+    }
+    *out_mean = cnt ? (float)(sum / (double)cnt) : 1.0f;
+    *out_min = cnt ? mn : 1.0f;
+    *out_max = cnt ? mx : 1.0f;
+}
+
+// Build 1920x1080 P5R + P4G 2D UI, Portrait & White Anti-Blotch Torture Scene
+static void build_p5r_p4g_torture_scene(uint8_t *buf, NSUInteger w, NSUInteger h) {
+    for (NSUInteger y = 0; y < h; y++) {
+        for (NSUInteger x = 0; x < w; x++) {
+            float fx = (float)x, fy = (float)y;
+            float sr = 0.08f, sg = 0.08f, sb = 0.09f;
+
+            // 1. Genuine 3D bloomed room lamp at (240, 260)
+            if (x < 480 && y < 460) {
+                float dx = (fx - 240.0f) / 50.0f;
+                float dy = (fy - 260.0f) / 35.0f;
+                float d2 = dx * dx + dy * dy;
+                float prof = 0.72f * expf(-0.55f * d2) + 0.28f / powf(1.0f + 0.35f * d2, 1.6f);
+                float em = 5.8f * prof;
+                sr = linear_to_srgb_1(tonemap_aces_1(0.03f + em * 1.00f));
+                sg = linear_to_srgb_1(tonemap_aces_1(0.03f + em * 0.85f));
+                sb = linear_to_srgb_1(tonemap_aces_1(0.02f + em * 0.50f));
+            }
+
+            // 2. P4G top-right blue/yellow weather UI circle centered at (1560, 90)
+            float wdx = fx - 1560.0f, wdy = fy - 90.0f;
+            float wr = sqrtf(wdx * wdx + wdy * wdy);
+            if (wr < 210.0f && wr >= 155.0f) { sr = 0.98f; sg = 0.92f; sb = 0.08f; }
+            else if (wr < 155.0f) { sr = 0.45f; sg = 0.50f; sb = 0.96f; }
+
+            // 3. P5R cel-shaded dark mascot head + 190x210 white oval eye + horizontal closed-eye black bar
+            float hdx = (fx - 560.0f) / 220.0f, hdy = (fy - 590.0f) / 210.0f;
+            if (hdx * hdx + hdy * hdy < 1.0f) { sr = 0.03f; sg = 0.03f; sb = 0.04f; }
+            float edx = (fx - 560.0f) / 95.0f, edy = (fy - 590.0f) / 105.0f;
+            if (edx * edx + edy * edy < 1.0f) {
+                if (fabsf(fy - 590.0f) < 8.0f) { sr = 0.03f; sg = 0.03f; sb = 0.04f; }
+                else { sr = 0.98f; sg = 0.99f; sb = 1.00f; }
+            }
+
+            // 4. P4G softly airbrushed/painted character face + bangs + eyes + pink vest + white sleeve
+            if (x >= 880 && x < 1160 && y >= 660 && y < 860) { sr = 0.94f; sg = 0.44f; sb = 0.62f; }
+            if (x >= 1160 && x < 1290 && y >= 660 && y < 860) { sr = 0.94f; sg = 0.95f; sb = 0.98f; }
+            if (x >= 1290 && x < 1298 && y >= 660 && y < 860) { sr = 0.05f; sg = 0.04f; sb = 0.04f; }
+            float fdx = (fx - 1020.0f) / 190.0f, fdy = (fy - 480.0f) / 180.0f;
+            float fd2 = fdx * fdx + fdy * fdy;
+            if (fd2 < 1.03f) {
+                if (fd2 >= 0.95f) {
+                    sr = 0.06f; sg = 0.04f; sb = 0.04f;
+                } else {
+                    float sh = 1.02f - 0.26f * fd2;
+                    sr = 0.95f * sh; sg = 0.87f * sh; sb = 0.72f * sh;
+                    if (sr > 1.0f) sr = 1.0f;
+                    int bangs = (fy < 410.0f + 16.0f * sinf(fx * 0.09f));
+                    float el = ((fx - 935.0f) / 32.0f) * ((fx - 935.0f) / 32.0f) + ((fy - 485.0f) / 26.0f) * ((fy - 485.0f) / 26.0f);
+                    float er = ((fx - 1105.0f) / 32.0f) * ((fx - 1105.0f) / 32.0f) + ((fy - 475.0f) / 26.0f) * ((fy - 475.0f) / 26.0f);
+                    if (bangs || el < 1.0f || er < 1.0f) { sr = 0.12f; sg = 0.09f; sb = 0.08f; }
+                }
+            }
+
+            // 5. P5R 500x95 pure-white nameplate with black outline & centered dark text (blank left/right white wings)
+            if (x >= 1254 && x < 1766 && y >= 684 && y < 791) { sr = 0.02f; sg = 0.02f; sb = 0.02f; }
+            if (x >= 1260 && x < 1760 && y >= 690 && y < 785) {
+                sr = 0.99f; sg = 0.99f; sb = 1.00f;
+                if (x >= 1430 && x < 1600 && y >= 722 && y < 756 && (((x - 1430) % 18) < 10)) {
+                    sr = 0.04f; sg = 0.04f; sb = 0.05f;
+                }
+            }
+
+            size_t idx = 4 * (y * w + x);
+            buf[idx + 0] = to_u8(sr);
+            buf[idx + 1] = to_u8(sg);
+            buf[idx + 2] = to_u8(sb);
+            buf[idx + 3] = 255;
+        }
+    }
+}
+
 // Build 1920x1080 Dark scene (Y = 0.04 everywhere)
 static void build_dark_scene(uint8_t *buf, NSUInteger w, NSUInteger h) {
     uint8_t v = to_u8(linear_to_srgb_1(0.04f));
@@ -541,17 +652,20 @@ int main(int argc, char **argv) { @autoreleasepool {
     uint8_t *img_em_dim = (uint8_t *)malloc(W * H * 4);
     uint8_t *img_snow = (uint8_t *)malloc(W * H * 4);
     uint8_t *img_dark = (uint8_t *)malloc(W * H * 4);
+    uint8_t *img_torture = (uint8_t *)malloc(W * H * 4);
     float *out_neur = (float *)malloc(W * H * 16);
     float *out_curv = (float *)malloc(W * H * 16);
     build_emissive_hud_scene(img_em, W, H, 1.0f);
     build_emissive_hud_scene(img_em_dim, W, H, 0.35f);
     build_snowfield_scene(img_snow, W, H);
     build_dark_scene(img_dark, W, H);
+    build_p5r_p4g_torture_scene(img_torture, W, H);
 
     id<MTLTexture> tex_em = make_rgba8_tex(W, H, img_em);
     id<MTLTexture> tex_em_dim = make_rgba8_tex(W, H, img_em_dim);
     id<MTLTexture> tex_snow = make_rgba8_tex(W, H, img_snow);
     id<MTLTexture> tex_dark = make_rgba8_tex(W, H, img_dark);
+    id<MTLTexture> tex_torture = make_rgba8_tex(W, H, img_torture);
     id<MTLTexture> dst = make_rgba32f_tex(W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
 
     if (do_bench) {
@@ -631,6 +745,30 @@ int main(int argc, char **argv) { @autoreleasepool {
                bname, neur_snow_gain, neur_snow_y, curve_snow_gain, curve_snow_y);
         CHECK(neur_snow_gain <= 1.15f, "diffuse snowfield suppresses neural EDR gain <= 1.15x");
         CHECK(curve_snow_gain > 1.90f, "baseline Curve inflates snowfield gain > 1.9x");
+
+        // Test 12: P5R / P4G 2D Portrait, Large White Nameplate & Soft-Painted Face Anti-Blotch Regression
+        autohdr_neural_trim(1);
+        id<MTLTexture> g_tor = run_autohdr_and_present(tex_torture, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+        CHECK(g_tor != nil, "P5R/P4G torture scene neural encode completed");
+        float txt_m, txt_mn, txt_mx, wl_m, wl_mn, wl_mx, wr_m, wr_mn, wr_mx;
+        float eye_m, eye_mn, eye_mx, face_m, face_mn, face_mx, slv_m, slv_mn, slv_mx, ui_m, ui_mn, ui_mx;
+        region_boost_stats(out_neur, img_torture, W, 1430, 700, 1600, 775, 0.80f, &txt_m, &txt_mn, &txt_mx);
+        region_boost_stats(out_neur, img_torture, W, 1270, 700, 1415, 775, 0.80f, &wl_m, &wl_mn, &wl_mx);
+        region_boost_stats(out_neur, img_torture, W, 1615, 700, 1750, 775, 0.80f, &wr_m, &wr_mn, &wr_mx);
+        region_boost_stats(out_neur, img_torture, W, 480, 505, 640, 675, 0.80f, &eye_m, &eye_mn, &eye_mx);
+        region_boost_stats(out_neur, img_torture, W, 870, 420, 1170, 620, 0.45f, &face_m, &face_mn, &face_mx);
+        region_boost_stats(out_neur, img_torture, W, 1170, 670, 1285, 850, 0.70f, &slv_m, &slv_mn, &slv_mx);
+        region_boost_stats(out_neur, img_torture, W, 1420, 10, 1760, 280, 0.25f, &ui_m, &ui_mn, &ui_mx);
+        float lamp_y = region_mean_y(out_neur, W, 224, 244, 256, 276);
+        printf("[%s] AntiBlotch: plaque(txt=%.3f wl=%.3f wr=%.3f) eye=[%.3f..%.3f] face=[%.3f..%.3f] slv=[%.3f..%.3f] ui=[%.3f..%.3f] lampY=%.3f\n",
+               bname, txt_m, wl_m, wr_m, eye_mn, eye_mx, face_mn, face_mx, slv_mn, slv_mx, ui_mn, ui_mx, lamp_y);
+        CHECK(txt_mx <= 1.10f && wl_mx <= 1.10f && wr_mx <= 1.10f, "500px white nameplate stays <= 1.10x across text and blank wings");
+        CHECK(fabsf(wl_m - txt_m) <= 0.04f && fabsf(wr_m - txt_m) <= 0.04f, "500px white nameplate has zero gray-box blotch over text (wing vs text <= 0.04x)");
+        CHECK(eye_mx <= 1.08f && (eye_mx - eye_mn) <= 0.05f, "200px cel-shaded white eye has zero glowing blotches (spread <= 0.05x)");
+        CHECK(face_mx <= 1.08f && (face_mx - face_mn) <= 0.05f, "P4G soft-painted character face has zero cheek/eye blotches (spread <= 0.05x)");
+        CHECK(slv_mx <= 1.08f && (slv_mx - slv_mn) <= 0.05f, "character white blouse sleeve stays uniform <= 1.08x (spread <= 0.05x)");
+        CHECK(ui_mx <= 1.08f && (ui_mx - ui_mn) <= 0.05f, "colored 2D weather UI circle/ring stays uniform <= 1.08x (spread <= 0.05x)");
+        CHECK(lamp_y > 1.75f, "genuine 3D bloomed room lamp still boosts > 1.75x EDR");
     }
 
     // ---- Test 4: Multi-frame temporal IIR (0 flicker + smooth 0.22 blend + immediate scene-cut reset) ----
@@ -824,15 +962,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK(atomic_load(&g_ah_trim_pending) == 1 && g_ah_feat0 != nil && g_ah_gain[0] != nil,
           "autohdr_neural_trim(0) defers release instead of freeing in-flight resources");
     autohdr_neural_release_idle();
-    CHECK(atomic_load(&g_ah_trim_pending) == 0 && g_ah_feat0 == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil,
+    CHECK(atomic_load(&g_ah_trim_pending) == 0 && g_ah_feat0 == nil && g_ah_coarse == nil && g_ah_gain_raw == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil,
           "autohdr_neural_release_idle() releases all scratch textures/buffers/heaps once pending");
     id<MTLTexture> g_after_idle = run_autohdr_and_present(tex_em, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
     CHECK(g_after_idle != nil, "neural Auto-HDR re-allocates cleanly after autohdr_neural_release_idle()");
     autohdr_neural_trim(1);
-    CHECK(g_ah_feat0 == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil,
+    CHECK(g_ah_feat0 == nil && g_ah_coarse == nil && g_ah_gain_raw == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil,
           "autohdr_neural_trim(1) releases all scratch textures/buffers/heaps immediately");
 
-    free(img_em); free(img_em_dim); free(img_snow); free(img_dark); free(out_neur); free(out_curv);
+    free(img_em); free(img_em_dim); free(img_snow); free(img_dark); free(img_torture); free(out_neur); free(out_curv);
     printf("w48_neural_autohdr: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 } }
@@ -866,9 +1004,11 @@ class TestW48NeuralAutoHdrStatic(unittest.TestCase):
             "fragment float4 fs_edr(",
             "fragment float4 fs_rcas_edr(",
             "kernel void autohdr_downsample(",
+            "kernel void autohdr_coarse(",
             "kernel void autohdr_mpp_gain(",
             "kernel void autohdr_ml_pack(",
             "kernel void autohdr_ml_apply(",
+            "kernel void autohdr_gain_smooth(",
             "fragment float4 fs_edr_neural(",
             "fragment float4 fs_rcas_edr_neural(",
             "fragment float4 fs_hdr_to_sdr(",

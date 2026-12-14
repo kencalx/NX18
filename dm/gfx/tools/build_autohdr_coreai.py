@@ -36,19 +36,19 @@ def make_model_class():
     import torch.nn as nn
 
     class AutoHdrGainNet(nn.Module):
-        """Compact 7x7-receptive-field Neural Auto-HDR micro-CNN on 240x135 (or 480x270) grid.
+        """Compact multi-scale Neural Auto-HDR micro-CNN on 240x135 (or 480x270) grid.
 
         Input x:  [1, 6, H, W] FP16
-          ch0: Y_lin      mean linear P3 luminance of cell                    [0, 1]
-          ch1: max_c      max linear P3 channel of cell                       [0, 1]
-          ch2: chroma     linear P3 chroma (max_c - min_c)                    [0, 1]
-          ch3: sub_range  within-cell 2x2 sub-sample luma range (HUD edge)    [0, 1]
-          ch4: local_lap  Y_lin - 0.25*(Y_L + Y_R + Y_U + Y_D)               [-1, 1]
+          ch0: Y_lin      16-tap (4x4) mean linear P3 luminance of cell       [0, 1]
+          ch1: Y_max      16-tap (4x4) max linear P3 luminance of cell        [0, 1]
+          ch2: chroma     luma-weighted linear P3 chroma                      [0, 1]
+          ch3: sub_range  16-tap within-cell luma range (Y_max - Y_min)       [0, 1]
+          ch4: em_ctx     60x34 wide (352x352 px) bloom-halo vs 2D/ink score  [-1, 1]
           ch5: scene_key  global frame mean Y_lin (APL / snowfield detector)  [0, 1]
 
         Output y: [1, 2, H, W] FP16
           ch0: gain_logit     sigmoid -> normalized boost magnitude [0, 1]
-          ch1: emissive_logit sigmoid -> emissive vs HUD/diffuse gate [0, 1]
+          ch1: emissive_logit sigmoid -> emissive vs 2D/portrait/diffuse gate [0, 1]
           Effective normalized EDR gain: g_norm = sigmoid(ch0) * sigmoid(ch1)
         """
 
@@ -99,71 +99,96 @@ def _p3_luma(p3):
     return p3[:, 0] * 0.2289746 + p3[:, 1] * 0.6917385 + p3[:, 2] * 0.0792869
 
 
-def _build_features_from_hi(p3_hi):
-    """Exact 2x2 sub-cell feature extraction matching present.metal autohdr_downsample + autohdr_mpp_gain.
+def _build_features_from_hi(p3_sub4):
+    """Exact 4x4 (16-tap) sub-cell + 60x34 coarse multi-scale feature extraction matching
+    present.metal autohdr_downsample + autohdr_coarse + autohdr_mpp_gain.
 
-    p3_hi: [B, 3, 2*H, 2*W] linear P3 expanded image in [0, 1].
+    p3_sub4: [B, 3, 4*H, 4*W] linear P3 expanded image in [0, 1].
     Returns x_in [B, 6, H, W] and Y_lin [B, H, W].
     """
     import torch
     import torch.nn.functional as F
 
-    y_hi = _p3_luma(p3_hi)  # [B, 2H, 2W]
-    # 2x2 sub-cell taps matching the 4 sub-cell taps of autohdr_downsample
-    p00 = p3_hi[:, :, 0::2, 0::2]
-    p10 = p3_hi[:, :, 0::2, 1::2]
-    p01 = p3_hi[:, :, 1::2, 0::2]
-    p11 = p3_hi[:, :, 1::2, 1::2]
-    p3_avg = 0.25 * (p00 + p10 + p01 + p11)
+    B, _, H4, W4 = p3_sub4.shape
+    H, W = H4 // 4, W4 // 4
+    y_sub = _p3_luma(p3_sub4)  # [B, 4H, 4W]
+    c_max_sub = p3_sub4.amax(dim=1)
+    c_min_sub = p3_sub4.amin(dim=1)
+    chr_sub = (c_max_sub - c_min_sub).clamp(0.0, 1.0)
 
-    y00 = y_hi[:, 0::2, 0::2]
-    y10 = y_hi[:, 0::2, 1::2]
-    y01 = y_hi[:, 1::2, 0::2]
-    y11 = y_hi[:, 1::2, 1::2]
-
-    y_lin = 0.25 * (y00 + y10 + y01 + y11)
-    max_c = p3_avg.amax(dim=1)
-    min_c = p3_avg.amin(dim=1)
-    chroma = (max_c - min_c).clamp(0.0, 1.0)
-    y_max = torch.maximum(torch.maximum(y00, y10), torch.maximum(y01, y11))
-    y_min = torch.minimum(torch.minimum(y00, y10), torch.minimum(y01, y11))
+    # 4x4 = 16 taps per cell (matches 16-tap bilinear autohdr_downsample)
+    y_blk = y_sub.reshape(B, H, 4, W, 4).permute(0, 1, 3, 2, 4).reshape(B, H, W, 16)
+    chr_blk = chr_sub.reshape(B, H, 4, W, 4).permute(0, 1, 3, 2, 4).reshape(B, H, W, 16)
+    y_lin = y_blk.mean(dim=-1)
+    y_max = y_blk.amax(dim=-1)
+    y_min = y_blk.amin(dim=-1)
+    w_tap = y_blk + 0.04
+    chroma = ((chr_blk * w_tap).sum(dim=-1) / w_tap.sum(dim=-1).clamp(min=1e-4)).clamp(0.0, 1.0)
     sub_range = (y_max - y_min).clamp(0.0, 1.0)
 
-    # Exact 4-neighbor Laplacian with replicate border padding (matches tg_feat clamp)
-    y_pad = F.pad(y_lin.unsqueeze(1), (1, 1, 1, 1), mode="replicate")[:, 0]
-    y_nb = 0.25 * (y_pad[:, 1:-1, :-2] + y_pad[:, 1:-1, 2:] + y_pad[:, :-2, 1:-1] + y_pad[:, 2:, 1:-1])
-    local_lap = (y_lin - y_nb).clamp(-1.0, 1.0)
+    # Exact 3x3 fine neighborhood with replicate clamping (matches autohdr_coarse fblk[6][6])
+    yp = F.pad(y_lin.unsqueeze(1), (1, 1, 1, 1), mode="replicate")[:, 0]
+    nb_diff = torch.maximum(
+        torch.maximum((y_lin - yp[:, 1:-1, :-2]).abs(), (y_lin - yp[:, 1:-1, 2:]).abs()),
+        torch.maximum((y_lin - yp[:, :-2, 1:-1]).abs(), (y_lin - yp[:, 2:, 1:-1]).abs()),
+    )
+    yp_max = F.max_pool2d(F.pad(y_max.unsqueeze(1), (1, 1, 1, 1), mode="replicate"), 3, stride=1, padding=0)[:, 0]
+    yp_min = -F.max_pool2d(-F.pad(y_min.unsqueeze(1), (1, 1, 1, 1), mode="replicate"), 3, stride=1, padding=0)[:, 0]
+
+    ink_cell = ((yp_max > 0.55) & (yp_min < 0.11) & ((yp_max - yp_min) > 0.45)).float()
+    flat_cell = ((y_max > 0.50) & (sub_range < 0.05) & (nb_diff < 0.04)).float()
+    halo_cell = (
+        (y_lin > 0.14) & (y_lin < 0.88)
+        & (sub_range < 0.34)
+        & ((nb_diff > 0.015) | (sub_range > 0.035))
+        & (nb_diff < 0.26)
+        & (ink_cell < 0.5)
+    ).float()
+    chr_b = chroma * (y_max > 0.45).float()
+
+    # Pool 4x4 -> coarse [ch, cw] (60x34 at 240x135) + 11x11 wide average (352x352 px at 1080p)
+    raw_c = torch.stack((halo_cell, ink_cell, flat_cell, chr_b), dim=1)
+    c4 = F.avg_pool2d(raw_c, kernel_size=4, stride=4, ceil_mode=True)
+    c_wide = F.avg_pool2d(c4, kernel_size=11, stride=1, padding=5, count_include_pad=False)
+    w_halo, w_ink, w_flat, w_chr = c_wide[:, 0], c_wide[:, 1], c_wide[:, 2], c_wide[:, 3]
+    em_ctx_c = (
+        2.4 * w_halo + 0.72 * w_chr - 2.0 * w_ink
+        - 1.15 * w_flat * (1.0 - 1.8 * w_chr).clamp(0.0, 1.0)
+    ).clamp(-1.0, 1.0)
+    ch_c, cw_c = em_ctx_c.shape[1], em_ctx_c.shape[2]
+    em_ctx = F.interpolate(
+        em_ctx_c.unsqueeze(1), size=(ch_c * 4, cw_c * 4), mode="bilinear", align_corners=False
+    )[:, 0, :H, :W]
 
     scene_key = y_lin.mean(dim=(1, 2), keepdim=True).expand_as(y_lin)
-    x_in = torch.stack((y_lin, max_c, chroma, sub_range, local_lap, scene_key), dim=1)
+    x_in = torch.stack((y_lin, y_max, chroma, sub_range, em_ctx, scene_key), dim=1)
     return x_in, y_lin
 
 
 def _synth_batch(batch_size: int, h: int, w: int, device, gen):
-    """Synthesize physically grounded linear HDR -> SDR scenes with:
-      - Category 0 (45%): Normal/low-APL game scenes with emissive lights (sun, fire, VFX sparks,
-                          clipped speculars with smooth bloom) + overlaid crisp Switch HUD/text.
-      - Category 1 (25%): High-APL diffuse bright scenes (snowfields, white walls, overcast sky,
-                          white fades) -> suppressed gain (<= 1.05x).
-      - Category 2 (15%): Sky/horizon + localized sun + dark foreground silhouettes + HUD.
-      - Category 3 (15%): Dark / night / cave scenes with either zero highlights or tiny intense
-                          emissive sparks + crisp white HUD text.
-    Operates at 2x sub-cell resolution [2*h, 2*w] so sub_range matches 4-tap autohdr_downsample.
+    """Synthesize physically grounded linear HDR -> SDR scenes at 4x sub-cell resolution [4*h, 4*w]:
+      - Normal/low-APL 3D scenes with smooth bloomed emissives (sun, fire, VFX sparks, stained-glass lamps)
+        + optional dark foreground occluders, diffuse indoor tables/floors,
+        + cel-shaded (P5R) & softly airbrushed/painted (P4G) character portraits + white sleeves/vests,
+        + large (160..440 px) white/colored 2D UI plaques with centered dark text & blank wings + crisp HUD.
+      - High-APL diffuse bright scenes (snowfields, white walls, overcast sky) -> suppressed gain (<= 1.05x).
+      - Sky/horizon + localized sun + dark foreground silhouettes + HUD.
+      - Dark / night / cave scenes with either zero highlights or tiny intense emissive sparks + HUD.
     """
     import torch
 
-    h2, w2 = h * 2, w * 2
-    yy = torch.arange(h2, device=device, dtype=torch.float32).view(1, h2, 1).expand(batch_size, h2, w2)
-    xx = torch.arange(w2, device=device, dtype=torch.float32).view(1, 1, w2).expand(batch_size, h2, w2)
-    yn = yy / float(h2)
-    xn = xx / float(w2)
+    h4, w4 = h * 4, w * 4
+    yy = torch.arange(h4, device=device, dtype=torch.float32).view(1, h4, 1).expand(batch_size, h4, w4)
+    xx = torch.arange(w4, device=device, dtype=torch.float32).view(1, 1, w4).expand(batch_size, h4, w4)
+    yn = yy / float(h4)
+    xn = xx / float(w4)
 
     # Assign scene category per batch item
     cat_r = torch.rand((batch_size,), device=device, generator=gen)
-    is_snow = (cat_r >= 0.45) & (cat_r < 0.70)
-    is_sky = (cat_r >= 0.70) & (cat_r < 0.85)
-    is_dark = (cat_r >= 0.85)
-    is_norm = (cat_r < 0.45)
+    is_snow = (cat_r >= 0.52) & (cat_r < 0.72)
+    is_sky = (cat_r >= 0.72) & (cat_r < 0.86)
+    is_dark = (cat_r >= 0.86)
+    is_norm = (cat_r < 0.52)
 
     # Multi-frequency smooth textured linear HDR background
     f1x = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 7.0 + 2.0
@@ -175,14 +200,13 @@ def _synth_batch(batch_size: int, h: int, w: int, device, gen):
     tex = 0.5 + 0.30 * torch.sin(xn * f1x + yn * f1y + p1) + 0.20 * torch.cos(xn * f2x - yn * f2y + p2)
     tex = tex.clamp(0.0, 1.0)
 
-    # Random base tint
     tint = torch.rand((batch_size, 3, 1, 1), device=device, generator=gen) * 0.55 + 0.45
-    bg_lvl = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.28 + 0.06
+    bg_lvl = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.24 + 0.05
     bg_lvl = torch.where(is_dark.view(batch_size, 1, 1), bg_lvl * 0.16, bg_lvl)
     hdr = (bg_lvl * (0.45 + 0.90 * tex)).unsqueeze(1) * tint
 
-    # Category 1: High-APL diffuse snowfield / white wall / overcast sky (75-100% of frame bright diffuse)
-    snow_lvl = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.26 + 0.72  # SDR Y ~ 0.72..0.96
+    # High-APL diffuse snowfield / white wall / overcast sky (75-100% of frame bright diffuse)
+    snow_lvl = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.25 + 0.72
     snow_tint = torch.stack(
         (
             torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.08 + 0.92,
@@ -191,17 +215,16 @@ def _synth_batch(batch_size: int, h: int, w: int, device, gen):
         ),
         dim=1,
     )
-    # 75-100% coverage mask (optional dark ground/horizon strip at top or bottom)
     cov_lo = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.22
     snow_region = yn >= cov_lo
     snow_sdr_rgb = (snow_lvl * (0.90 + 0.14 * tex)).clamp(0.65, 0.98).unsqueeze(1) * snow_tint
     snow_hdr_rgb = torch.where(
         snow_region.unsqueeze(1),
-        snow_sdr_rgb,  # handled as direct diffuse SDR below
+        snow_sdr_rgb,
         (0.06 + 0.10 * tex).unsqueeze(1) * tint,
     )
 
-    # Category 2: Bright sky horizon + dark foreground silhouette
+    # Bright sky horizon + dark foreground silhouette
     horizon = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.30 + 0.40
     sil_wave = 0.06 * torch.sin(xn * 11.0 + p1) + 0.04 * torch.cos(xn * 23.0 + p2)
     in_sky = yn < (horizon + sil_wave)
@@ -209,143 +232,193 @@ def _synth_batch(batch_size: int, h: int, w: int, device, gen):
     sky_col = torch.stack((sky_grad * 0.78, sky_grad * 0.88, sky_grad * 1.05), dim=1)
     sil_col = (0.02 + 0.04 * tex).unsqueeze(1) * tint
     sky_hdr = torch.where(in_sky.unsqueeze(1), sky_col, sil_col)
-
     hdr = torch.where(is_sky.view(batch_size, 1, 1, 1), sky_hdr, hdr)
 
-    # Add emissive light sources (sun, fire, VFX sparks, clipped speculars) with smooth optical bloom
-    emissive_energy = torch.zeros((batch_size, h2, w2), device=device, dtype=torch.float32)
-    emissive_hdr = torch.zeros((batch_size, 3, h2, w2), device=device, dtype=torch.float32)
-
-    # Allow 4 emissives in normal/sky/half-of-dark scenes; none in 85% of snow scenes & half of dark scenes
+    # Emissive light sources (sun, fire, VFX sparks, stained-glass lamps) with smooth optical bloom
+    emissive_hdr = torch.zeros((batch_size, 3, h4, w4), device=device, dtype=torch.float32)
     allow_em = is_norm | is_sky | (is_dark & (torch.rand((batch_size,), device=device, generator=gen) < 0.55))
     allow_em = allow_em | (is_snow & (torch.rand((batch_size,), device=device, generator=gen) < 0.15))
 
     for k_idx in range(4):
         active = allow_em & (torch.rand((batch_size,), device=device, generator=gen) < (0.95 if k_idx == 0 else 0.65))
-        cx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (w2 - 16.0) + 8.0
-        cy = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (h2 - 16.0) + 8.0
-        # Keep sky sun in upper half when in_sky
-        cy = torch.where(is_sky.view(batch_size, 1, 1) & (k_idx == 0), cy * 0.45 + 6.0, cy)
-        # Radius in sub-cells (2 sub-cells = 1 gain-grid cell): 2.0..11.0 sub-cells (1..5.5 grid cells)
-        rx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 7.5 + 2.2
+        cx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * max(w4 - 32.0, 8.0) + 16.0
+        cy = torch.rand((batch_size, 1, 1), device=device, generator=gen) * max(h4 - 32.0, 8.0) + 16.0
+        cy = torch.where(is_sky.view(batch_size, 1, 1) & (k_idx == 0), cy * 0.45 + 12.0, cy)
+        rx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 20.0 + 4.5
         ry = rx * (torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.55 + 0.72)
-        # In snow scenes, keep occasional spark tiny
-        rx = torch.where(is_snow.view(batch_size, 1, 1), rx * 0.45 + 1.5, rx)
-        ry = torch.where(is_snow.view(batch_size, 1, 1), ry * 0.45 + 1.5, ry)
+        rx = torch.where(is_snow.view(batch_size, 1, 1), rx * 0.45 + 3.0, rx)
+        ry = torch.where(is_snow.view(batch_size, 1, 1), ry * 0.45 + 3.0, ry)
 
-        # Peak linear HDR intensity (2.5 .. 11.0)
-        peak_i = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 8.5 + 2.5
+        peak_i = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 8.5 + 2.8
         peak_i = torch.where(active.view(batch_size, 1, 1), peak_i, torch.zeros_like(peak_i))
 
-        # Emissive color palette: white-hot sun, warm fire/orange, golden lamp, cyan plasma, magenta/blue VFX
         pal_r = torch.rand((batch_size, 1, 1), device=device, generator=gen)
-        cr = torch.where(pal_r < 0.30, torch.ones_like(pal_r),
-             torch.where(pal_r < 0.65, torch.ones_like(pal_r),
-             torch.where(pal_r < 0.85, torch.full_like(pal_r, 0.35), torch.full_like(pal_r, 0.95))))
+        cr = torch.where(pal_r < 0.65, torch.ones_like(pal_r),
+             torch.where(pal_r < 0.85, torch.full_like(pal_r, 0.35), torch.full_like(pal_r, 0.95)))
         cg = torch.where(pal_r < 0.30, torch.full_like(pal_r, 0.98),
              torch.where(pal_r < 0.65, torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.45 + 0.35,
-             torch.where(pal_r < 0.85, torch.full_like(pal_r, 0.85), torch.full_like(pal_r, 0.30))))
-        cb = torch.where(pal_r < 0.30, torch.full_like(pal_r, 0.92),
+             torch.where(pal_r < 0.85, torch.full_like(pal_r, 0.85), torch.full_like(pal_r, 0.35))))
+        cb = torch.where(pal_r < 0.30, torch.full_like(pal_r, 0.94),
              torch.where(pal_r < 0.65, torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.25 + 0.08,
-             torch.where(pal_r < 0.85, torch.ones_like(pal_r), torch.ones_like(pal_r))))
+             torch.ones_like(pal_r)))
         ecol = torch.stack((cr, cg, cb), dim=1)
 
         d2 = ((xx - cx) / rx).pow(2) + ((yy - cy) / ry).pow(2)
-        # Smooth core + optical bloom tail (Gaussian core + softer Lorentzian halo)
         prof = 0.72 * torch.exp(-0.55 * d2) + 0.28 / (1.0 + 0.35 * d2).pow(1.6)
         contrib = peak_i * prof
-        emissive_energy = emissive_energy + contrib
+        if k_idx == 1:
+            is_sg = (torch.rand((batch_size, 1, 1), device=device, generator=gen) < 0.35)
+            pane = 0.65 + 0.35 * (torch.sin((xx - cx) * 0.22) * torch.cos((yy - cy) * 0.22)).abs()
+            hue_shift = torch.stack(
+                (
+                    0.85 + 0.25 * torch.sin(xx * 0.06 + p1),
+                    0.80 + 0.25 * torch.cos(yy * 0.06 + p2),
+                    0.65 + 0.35 * torch.sin((xx + yy) * 0.05),
+                ),
+                dim=1,
+            ).clamp(0.3, 1.1)
+            contrib = torch.where(is_sg, contrib * pane, contrib)
+            ecol = torch.where(is_sg.unsqueeze(1), ecol * hue_shift, ecol)
         emissive_hdr = emissive_hdr + contrib.unsqueeze(1) * ecol
 
     hdr_total = hdr + emissive_hdr
 
-    # Randomized SDR tone mapper (ACES / Filmic / Reinhard) per batch sample
     tm_pick = torch.rand((batch_size, 1, 1, 1), device=device, generator=gen)
     sdr_aces = _tonemap_aces(hdr_total)
     sdr_film = _tonemap_filmic(hdr_total)
     sdr_rein = _tonemap_reinhard(hdr_total * 1.35)
     sdr_lin = torch.where(tm_pick < 0.50, sdr_aces, torch.where(tm_pick < 0.80, sdr_film, sdr_rein))
 
-    # For snow scenes, substitute direct diffuse snowfield SDR + tiny emissive if any
-    snow_with_em = (snow_hdr_rgb + _tonemap_aces(emissive_hdr) * 0.65).clamp(0.0, 1.0)
+    snow_with_em = (snow_hdr_rgb + _tonemap_aces(emissive_hdr) * 0.55).clamp(0.0, 1.0)
     sdr_lin = torch.where(is_snow.view(batch_size, 1, 1, 1), snow_with_em, sdr_lin)
 
-    # Convert to expanded P3 linear matching present.metal
     p3_hi = _linear_to_p3_expanded(sdr_lin)
     y_sdr_hi = _p3_luma(p3_hi)
     y_em_hi = _p3_luma(_linear_to_p3_expanded(emissive_hdr))
 
-    # Physically grounded normalized EDR target gain g_gt in [0, 1] (maps 1.0x .. 3.0x at headroom=3.0)
-    # True emissive ratio above SDR paper white; suppressed on diffuse snowfield / background
     hdr_ratio = ((y_sdr_hi + y_em_hi * 0.65) / (y_sdr_hi + 0.08)).clamp(1.0, 3.0)
-    em_gate_hi = ((y_em_hi - 0.35) / 1.40).clamp(0.0, 1.0)
-    # Only boost where emissive energy is genuinely present and SDR highlight is visible
-    bright_gate_hi = ((p3_hi.amax(dim=1) - 0.30) / 0.35).clamp(0.0, 1.0)
+    em_gate_hi = ((y_em_hi - 0.45) / 1.45).clamp(0.0, 1.0)
+    bright_gate_hi = ((p3_hi.amax(dim=1) - 0.50) / 0.38).clamp(0.0, 1.0)
     g_gt_hi = ((hdr_ratio - 1.0) / 2.0) * em_gate_hi * bright_gate_hi
-    # Snowfield background stays strictly suppressed (0.0); only strong localized spark can boost slightly
     g_gt_hi = torch.where(
         is_snow.view(batch_size, 1, 1) & (y_em_hi < 1.8),
         torch.zeros_like(g_gt_hi),
         g_gt_hi,
     )
 
-    # Overlay crisp post-tonemap Switch HUD / white text / UI boxes (STRICTLY g_gt = 0.0!)
-    hud_mask_hi = torch.zeros((batch_size, h2, w2), device=device, dtype=torch.bool)
-    # Add 2 crisp white HUD boxes/bars + 2 crisp white text/subtitle strips
+    # Optional dark foreground occluder silhouette (does not suppress bright emissive side)
+    has_occ = is_norm & (torch.rand((batch_size,), device=device, generator=gen) < 0.35)
+    ox = torch.rand((batch_size, 1, 1), device=device, generator=gen) * max(w4 - 60.0, 8.0) + 10.0
+    oy = torch.rand((batch_size, 1, 1), device=device, generator=gen) * max(h4 - 60.0, 8.0) + 10.0
+    in_occ = has_occ.view(batch_size, 1, 1) & (xx >= ox) & (xx < ox + 48.0) & (yy >= oy) & (yy < oy + 56.0)
+    p3_hi = torch.where(in_occ.unsqueeze(1), torch.full_like(p3_hi, 0.035), p3_hi)
+    g_gt_hi = torch.where(in_occ, torch.zeros_like(g_gt_hi), g_gt_hi)
+
+    hud_mask_hi = torch.zeros((batch_size, h4, w4), device=device, dtype=torch.bool)
+
+    # A) Diffuse bright indoor tables / counters / walls in low-key scenes (STRICTLY g_gt = 0.0!)
+    has_tbl = (is_norm | is_dark) & (torch.rand((batch_size,), device=device, generator=gen) < 0.45)
+    tx0 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (w4 * 0.40)
+    ty0 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (h4 * 0.35) + h4 * 0.45
+    tw0 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (w4 * 0.45) + w4 * 0.25
+    th0 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (h4 * 0.25) + h4 * 0.18
+    in_tbl = has_tbl.view(batch_size, 1, 1) & (xx >= tx0) & (xx < tx0 + tw0) & (yy >= ty0) & (yy < ty0 + th0)
+    tbl_col = torch.stack(
+        (
+            torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.14 + 0.82,
+            torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.14 + 0.80,
+            torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.20 + 0.68,
+        ),
+        dim=1,
+    )
+    p3_hi = torch.where(in_tbl.unsqueeze(1), tbl_col, p3_hi)
+    g_gt_hi = torch.where(in_tbl, torch.zeros_like(g_gt_hi), g_gt_hi)
+    hud_mask_hi = hud_mask_hi | in_tbl
+
+    # B) Cel-shaded (P5R Sojiro/Morgana) & softly airbrushed/painted (P4G Nanako) character portraits (STRICTLY g_gt = 0.0!)
+    has_char = (is_norm | is_dark) & (torch.rand((batch_size,), device=device, generator=gen) < 0.72)
+    pcx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (w4 * 0.55) + w4 * 0.20
+    pcy = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (h4 * 0.35) + h4 * 0.42
+    prx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 55.0 + 42.0
+    pry = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 65.0 + 48.0
+    pd2 = ((xx - pcx) / prx).pow(2) + ((yy - pcy) / pry).pow(2)
+    in_char_out = has_char.view(batch_size, 1, 1) & (pd2 <= 1.08)
+    in_char_fill = has_char.view(batch_size, 1, 1) & (pd2 <= 0.96)
+    is_soft_paint = torch.rand((batch_size, 1, 1), device=device, generator=gen) < 0.50
+    c_pick = torch.rand((batch_size, 1, 1), device=device, generator=gen)
+    ch_r = torch.where(c_pick < 0.60, torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.10 + 0.88,
+           torch.where(c_pick < 0.85, torch.full_like(c_pick, 0.96), torch.full_like(c_pick, 0.95)))
+    ch_g = torch.where(c_pick < 0.60, torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.14 + 0.76,
+           torch.where(c_pick < 0.85, torch.full_like(c_pick, 0.96), torch.full_like(c_pick, 0.85)))
+    ch_b = torch.where(c_pick < 0.60, torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.22 + 0.56,
+           torch.where(c_pick < 0.85, torch.full_like(c_pick, 0.98), torch.full_like(c_pick, 0.14)))
+    soft_shade = torch.where(is_soft_paint, 1.03 - 0.28 * pd2.clamp(0.0, 1.0), torch.ones_like(pd2))
+    char_col = (torch.stack((ch_r, ch_g, ch_b), dim=1) * soft_shade.unsqueeze(1)).clamp(0.0, 1.0)
+    hair_cap = in_char_fill & (yy < (pcy - pry * 0.28 + 6.0 * torch.sin(xx * 0.25)))
+    eye_l = (((xx - (pcx - prx * 0.34)) / (prx * 0.16)).pow(2) + ((yy - (pcy - pry * 0.04)) / (pry * 0.13)).pow(2)) < 1.0
+    eye_r = (((xx - (pcx + prx * 0.34)) / (prx * 0.16)).pow(2) + ((yy - (pcy - pry * 0.04)) / (pry * 0.13)).pow(2)) < 1.0
+    mouth = ((yy - (pcy + pry * 0.34)).abs() < 2.0) & ((xx - pcx).abs() < prx * 0.22)
+    dark_feat = hair_cap | eye_l | eye_r | mouth
+    p3_hi = torch.where(in_char_out.unsqueeze(1), torch.full_like(p3_hi, 0.03), p3_hi)
+    p3_hi = torch.where((in_char_fill & (~dark_feat)).unsqueeze(1), char_col, p3_hi)
+    p3_hi = torch.where((in_char_fill & dark_feat).unsqueeze(1), torch.full_like(p3_hi, 0.05), p3_hi)
+    g_gt_hi = torch.where(in_char_out, torch.zeros_like(g_gt_hi), g_gt_hi)
+    hud_mask_hi = hud_mask_hi | in_char_fill
+
+    # C) Small & large post-tonemap 2D HUD boxes, text strips, weather rings, and large white nameplates with blank wings
     for b_idx in range(4):
-        has_hud = torch.rand((batch_size,), device=device, generator=gen) < 0.80
-        # Mix of grid-aligned (even sub-cell coordinates) and misaligned (odd) crisp boxes
-        align_even = torch.rand((batch_size, 1, 1), device=device, generator=gen) < 0.50
-        if b_idx < 2:
-            # Solid crisp white/light-grey HUD box or health/status panel
-            bw = torch.randint(4, 24, (batch_size, 1, 1), device=device, generator=gen).float()
-            bh = torch.randint(3, 14, (batch_size, 1, 1), device=device, generator=gen).float()
+        has_hud = torch.rand((batch_size,), device=device, generator=gen) < 0.85
+        align4 = torch.rand((batch_size, 1, 1), device=device, generator=gen) < 0.50
+        if b_idx == 0:
+            bw = torch.randint(80, max(84, min(220, w4 - 16)), (batch_size, 1, 1), device=device, generator=gen).float()
+            bh = torch.randint(24, max(28, min(64, h4 - 16)), (batch_size, 1, 1), device=device, generator=gen).float()
+        elif b_idx == 1:
+            bw = torch.randint(16, 72, (batch_size, 1, 1), device=device, generator=gen).float()
+            bh = torch.randint(12, 36, (batch_size, 1, 1), device=device, generator=gen).float()
+            bw = torch.where(align4, torch.clamp(torch.floor(bw * 0.25) * 4.0, min=4.0), bw)
+            bh = torch.where(align4, torch.clamp(torch.floor(bh * 0.25) * 4.0, min=4.0), bh)
         else:
-            # Crisp thin HUD text / subtitle / border bar (1..3 sub-cells thick!)
-            bw = torch.randint(10, 44, (batch_size, 1, 1), device=device, generator=gen).float()
-            bh = torch.randint(1, 4, (batch_size, 1, 1), device=device, generator=gen).float()
-        bx = torch.floor(torch.rand((batch_size, 1, 1), device=device, generator=gen) * (w2 - 48.0) + 4.0)
-        by = torch.floor(torch.rand((batch_size, 1, 1), device=device, generator=gen) * (h2 - 20.0) + 3.0)
-        bx = torch.where(align_even, torch.floor(bx * 0.5) * 2.0, bx)
-        by = torch.where(align_even, torch.floor(by * 0.5) * 2.0, by)
-        bw = torch.where(align_even, torch.clamp(torch.floor(bw * 0.5) * 2.0, min=2.0), bw)
-        bh = torch.where(align_even, torch.clamp(torch.floor(bh * 0.5) * 2.0, min=2.0), bh)
+            bw = torch.randint(36, max(40, min(160, w4 - 16)), (batch_size, 1, 1), device=device, generator=gen).float()
+            bh = torch.randint(3, 10, (batch_size, 1, 1), device=device, generator=gen).float()
+        bx = torch.floor(torch.rand((batch_size, 1, 1), device=device, generator=gen) * max(w4 - 80.0, 8.0) + 4.0)
+        by = torch.floor(torch.rand((batch_size, 1, 1), device=device, generator=gen) * max(h4 - 40.0, 8.0) + 4.0)
+        if b_idx == 1:
+            bx = torch.where(align4, torch.floor(bx * 0.25) * 4.0, bx)
+            by = torch.where(align4, torch.floor(by * 0.25) * 4.0, by)
 
         in_box = (xx >= bx) & (xx < bx + bw) & (yy >= by) & (yy < by + bh) & has_hud.view(batch_size, 1, 1)
-        # Optional 1-subcell dark drop-shadow/outline around HUD (very common on Switch UI!)
-        has_outline = (torch.rand((batch_size, 1, 1), device=device, generator=gen) < 0.65)
+        has_outline = torch.rand((batch_size, 1, 1), device=device, generator=gen) < (0.85 if b_idx == 0 else 0.50)
         in_ring = (
-            (xx >= bx - 1.0) & (xx < bx + bw + 1.0) & (yy >= by - 1.0) & (yy < by + bh + 1.0)
+            (xx >= bx - 3.0) & (xx < bx + bw + 3.0) & (yy >= by - 3.0) & (yy < by + bh + 3.0)
             & (~in_box) & has_hud.view(batch_size, 1, 1) & has_outline
         )
-        # For text strips (b_idx >= 2), punch crisp glyph gaps every few pixels
         if b_idx >= 2:
-            glyph = (((xx - bx).long() % 3) != 2)
+            glyph = (((xx - bx).long() % 6) < 4)
             in_box = in_box & glyph
 
-        # White / near-white HUD fill (Y = 0.90 .. 1.00, chroma ~ 0)
-        hud_v = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.10 + 0.90
-        hud_rgb = hud_v.unsqueeze(1).expand(batch_size, 3, h2, w2)
-        dark_ring = torch.full((batch_size, 3, h2, w2), 0.03, device=device)
+        ui_pick = torch.rand((batch_size, 1, 1), device=device, generator=gen)
+        hud_v = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.08 + 0.92
+        ui_r = torch.where(ui_pick < 0.75, hud_v, torch.where(ui_pick < 0.90, torch.full_like(hud_v, 0.98), torch.full_like(hud_v, 0.35)))
+        ui_g = torch.where(ui_pick < 0.75, hud_v, torch.where(ui_pick < 0.90, torch.full_like(hud_v, 0.90), torch.full_like(hud_v, 0.42)))
+        ui_b = torch.where(ui_pick < 0.75, hud_v, torch.where(ui_pick < 0.90, torch.full_like(hud_v, 0.08), torch.full_like(hud_v, 0.98)))
+        hud_rgb = torch.stack((ui_r, ui_g, ui_b), dim=1).expand(batch_size, 3, h4, w4)
+        dark_ring = torch.full((batch_size, 3, h4, w4), 0.025, device=device)
 
         p3_hi = torch.where(in_ring.unsqueeze(1), dark_ring, p3_hi)
         p3_hi = torch.where(in_box.unsqueeze(1), hud_rgb, p3_hi)
+        if b_idx == 0:
+            in_txt = in_box & (xx >= bx + bw * 0.28) & (xx < bx + bw * 0.68) & (yy >= by + bh * 0.30) & (yy < by + bh * 0.70)
+            letters = in_txt & (((xx - bx).long() % 9) < 5)
+            p3_hi = torch.where(letters.unsqueeze(1), torch.full_like(p3_hi, 0.03), p3_hi)
+
         g_gt_hi = torch.where(in_box | in_ring, torch.zeros_like(g_gt_hi), g_gt_hi)
         hud_mask_hi = hud_mask_hi | in_box
 
-    # Downsample features and targets to [H, W] matching present.metal autohdr_downsample
-    x_in, y_lin = _build_features_from_hi(p3_hi)
-    g_gt = 0.25 * (
-        g_gt_hi[:, 0::2, 0::2] + g_gt_hi[:, 0::2, 1::2]
-        + g_gt_hi[:, 1::2, 0::2] + g_gt_hi[:, 1::2, 1::2]
-    )
-    hud_mask = (
-        hud_mask_hi[:, 0::2, 0::2] | hud_mask_hi[:, 0::2, 1::2]
-        | hud_mask_hi[:, 1::2, 0::2] | hud_mask_hi[:, 1::2, 1::2]
-    )
-    # Any cell overlapping HUD is pinned to 0.0 target gain so HUD never blooms
+    x_in, _y_lin = _build_features_from_hi(p3_hi)
+    g_gt = g_gt_hi.reshape(batch_size, h, 4, w, 4).mean(dim=(2, 4))
+    hud_mask = hud_mask_hi.reshape(batch_size, h, 4, w, 4).any(dim=(2, 4))
     g_gt = torch.where(hud_mask, torch.zeros_like(g_gt), g_gt)
-    em_mask = (g_gt > 0.20) & (~hud_mask)
+    em_mask = (g_gt > 0.18) & (~hud_mask)
     snow_mask = is_snow.view(batch_size, 1, 1).expand(batch_size, h, w) & (~em_mask)
 
     return x_in, g_gt.unsqueeze(1), em_mask, hud_mask, snow_mask
@@ -364,7 +437,7 @@ def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_js
 
     AutoHdrGainNet = make_model_class()
     model = AutoHdrGainNet().to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=4.0e-3, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=4.5e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1.5e-4)
 
     for _step in range(1, steps + 1):
@@ -374,20 +447,28 @@ def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_js
         em_prob = torch.sigmoid(torch.clamp(out[:, 1:2], -8.0, 8.0))
         g_pred = g_mag * em_prob
 
-        # Weighted regression + explicit emissive vs HUD/snow BCE supervision
+        # Weighted regression + emissive vs 2D/portrait/snow BCE + within-plateau spatial TV smoothness
         w_map = (
             torch.ones_like(g_pred)
-            + 3.5 * em_mask.unsqueeze(1).float()
-            + 6.0 * hud_mask.unsqueeze(1).float()
-            + 3.0 * snow_mask.unsqueeze(1).float()
+            + 4.5 * em_mask.unsqueeze(1).float()
+            + 7.5 * hud_mask.unsqueeze(1).float()
+            + 3.5 * snow_mask.unsqueeze(1).float()
         )
-        loss_l1 = (w_map * F.smooth_l1_loss(g_pred, g_gt, beta=0.05, reduction="none")).mean()
+        loss_l1 = (w_map * F.smooth_l1_loss(g_pred, g_gt, beta=0.04, reduction="none")).mean()
         loss_mse = (w_map * (g_pred - g_gt).pow(2)).mean()
         em_target = em_mask.unsqueeze(1).float()
         loss_bce = (w_map * F.binary_cross_entropy_with_logits(
             torch.clamp(out[:, 1:2], -8.0, 8.0), em_target, reduction="none"
         )).mean()
-        loss = loss_l1 + 1.5 * loss_mse + 0.35 * loss_bce
+        y_max = x_in[:, 1]
+        chroma = x_in[:, 2]
+        wy_x = torch.exp(-(y_max[:, :, 1:] - y_max[:, :, :-1]).abs() * 18.0 - (chroma[:, :, 1:] - chroma[:, :, :-1]).abs() * 10.0)
+        wy_y = torch.exp(-(y_max[:, 1:, :] - y_max[:, :-1, :]).abs() * 18.0 - (chroma[:, 1:, :] - chroma[:, :-1, :]).abs() * 10.0)
+        loss_tv = (
+            (wy_x * (g_pred[:, 0, :, 1:] - g_pred[:, 0, :, :-1]).pow(2)).mean()
+            + (wy_y * (g_pred[:, 0, 1:, :] - g_pred[:, 0, :-1, :]).pow(2)).mean()
+        )
+        loss = loss_l1 + 1.5 * loss_mse + 0.35 * loss_bce + 2.5 * loss_tv
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
