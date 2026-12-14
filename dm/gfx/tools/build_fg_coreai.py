@@ -766,9 +766,276 @@ def emit_header(
     print(f"Wrote {out_h}: {len(entries)} files, {total_bytes} payload bytes, hash={pkg_hash}, compression={comp_tag}{extra}")
 
 
+def make_ane_flow_class():
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class FgAneFlowNet(nn.Module):
+        """Static [1, 6, 135, 240] -> [1, 3, 135, 240] dilated multi-scale residual optical-flow +
+        disocclusion CNN for dedicated Apple Neural Engine execution.
+
+        Input x: [1, 6, 135, 240] FP16
+          ch0..2: cur_l1  (Y, gx, gy)
+          ch3..5: prev_l1 (Y, gx, gy)
+        Output y: [1, 3, 135, 240] FP16
+          ch0: flow_x / 16.0 (240x135 grid units)
+          ch1: flow_y / 16.0 (240x135 grid units)
+          ch2: disocclusion / confidence logit (sigmoid -> [0, 1])
+        Receptive field: 19x19 on 240x135 (76x76 at 1080p) via d=1,2,4,1 dilated pyramid with zero
+        odd-height downsample mismatches.
+        """
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.c1 = nn.Conv2d(6, 16, kernel_size=3, padding=1, bias=True)
+            self.c2 = nn.Conv2d(16, 24, kernel_size=3, padding=2, dilation=2, bias=True)
+            self.c3 = nn.Conv2d(24, 24, kernel_size=3, padding=4, dilation=4, bias=True)
+            self.c4 = nn.Conv2d(24 + 16, 16, kernel_size=3, padding=1, bias=True)
+            self.c5 = nn.Conv2d(16, 3, kernel_size=1, padding=0, bias=True)
+
+        def forward(self, x):
+            h1 = F.silu(self.c1(x))
+            h2 = F.silu(self.c2(h1))
+            h3 = F.silu(self.c3(h2))
+            h4 = F.silu(self.c4(torch.cat((h3, h1), dim=1)))
+            return self.c5(h4)
+
+    return FgAneFlowNet
+
+
+def _synth_ane_flow_batch(batch_size: int, h: int, w: int, device, gen):
+    """Synthesize (cur, prev) pairs with multi-object motion, cel-shaded interiors, and static HUD
+    at 240x135 scale without needing pre-computed GPU block-matching m1."""
+    import torch
+    import torch.nn.functional as F
+
+    yy = torch.arange(h, device=device, dtype=torch.float32).view(1, h, 1).expand(batch_size, h, w)
+    xx = torch.arange(w, device=device, dtype=torch.float32).view(1, 1, w).expand(batch_size, h, w)
+
+    pan_x = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 14.0 - 7.0
+    pan_y = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 8.0 - 4.0
+    still = (torch.rand((batch_size, 1, 1), device=device, generator=gen) < 0.15)
+    pan_x = torch.where(still, torch.zeros_like(pan_x), pan_x)
+    pan_y = torch.where(still, torch.zeros_like(pan_y), pan_y)
+
+    f1x = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.18 + 0.05
+    f1y = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.18 + 0.05
+    f2x = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.36 + 0.14
+    f2y = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.36 + 0.14
+    p1 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (2.0 * math.pi)
+    p2 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (2.0 * math.pi)
+    base = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.35 + 0.25
+    a1 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.24 + 0.08
+    a2 = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.14 + 0.04
+
+    def bg(ux, uy):
+        return (base + a1 * torch.sin(ux * f1x + uy * f1y + p1) + a2 * torch.cos(ux * f2x - uy * f2y + p2)).clamp(0.05, 0.92)
+
+    cur = bg(xx, yy)
+    prev = bg(xx + pan_x, yy + pan_y)
+    gt_vx = pan_x.expand(batch_size, h, w).clone()
+    gt_vy = pan_y.expand(batch_size, h, w).clone()
+    valid_conf = torch.ones((batch_size, h, w), device=device, dtype=torch.float32)
+
+    for _ in range(2):
+        cx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (w - 24) + 12.0
+        cy = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (h - 24) + 12.0
+        rx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 8.0 + 5.0
+        ry = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 8.0 + 5.0
+        ovx = (pan_x + torch.rand((batch_size, 1, 1), device=device, generator=gen) * 4.0 - 2.0).clamp(-8.0, 8.0)
+        ovy = (pan_y + torch.rand((batch_size, 1, 1), device=device, generator=gen) * 4.0 - 2.0).clamp(-5.0, 5.0)
+        fill = torch.rand((batch_size, 1, 1), device=device, generator=gen) * 0.55 + 0.28
+        in_c = ((xx - cx).abs() <= rx) & ((yy - cy).abs() <= ry)
+        out_c = ((xx - cx).abs() <= rx + 1.5) & ((yy - cy).abs() <= ry + 1.5) & (~in_c)
+        in_p = ((xx - (cx - ovx)).abs() <= rx) & ((yy - (cy - ovy)).abs() <= ry)
+        out_p = ((xx - (cx - ovx)).abs() <= rx + 1.5) & ((yy - (cy - ovy)).abs() <= ry + 1.5) & (~in_p)
+        cur = torch.where(in_c, fill.expand_as(cur), torch.where(out_c, torch.full_like(cur, 0.04), cur))
+        prev = torch.where(in_p, fill.expand_as(prev), torch.where(out_p, torch.full_like(prev, 0.04), prev))
+        om = in_c | out_c
+        gt_vx = torch.where(om, ovx.expand_as(gt_vx), gt_vx)
+        gt_vy = torch.where(om, ovy.expand_as(gt_vy), gt_vy)
+
+    # Static HUD badge (gt_v = 0, valid_conf = 1)
+    hx = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (w - 20) + 8.0
+    hy = torch.rand((batch_size, 1, 1), device=device, generator=gen) * (h - 20) + 8.0
+    hud = ((xx - hx).abs() <= 3.5) & ((yy - hy).abs() <= 2.5)
+    cur = torch.where(hud, torch.full_like(cur, 0.96), cur)
+    prev = torch.where(hud, torch.full_like(prev, 0.96), prev)
+    gt_vx = torch.where(hud, torch.zeros_like(gt_vx), gt_vx)
+    gt_vy = torch.where(hud, torch.zeros_like(gt_vy), gt_vy)
+
+    def grads(im):
+        p = F.pad(im.unsqueeze(1), (1, 1, 1, 1), mode="replicate")[:, 0]
+        return 0.5 * (p[:, 1:-1, 2:] - p[:, 1:-1, :-2]), 0.5 * (p[:, 2:, 1:-1] - p[:, :-2, 1:-1])
+
+    cgx, cgy = grads(cur)
+    pgx, pgy = grads(prev)
+    x_in = torch.stack((cur, cgx, cgy, prev, pgx, pgy), dim=1)
+    gt = torch.stack((gt_vx, gt_vy, valid_conf), dim=1)
+    return x_in, gt, hud
+
+
+def train_ane_flow(out_pt: Path, steps: int, batch_size: int, seed: int) -> None:
+    import torch
+    import torch.nn.functional as F
+
+    torch.manual_seed(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+
+    Net = make_ane_flow_class()
+    model = Net().to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=3.0e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=2e-4)
+
+    for _ in range(steps):
+        x_in, gt, hud = _synth_ane_flow_batch(batch_size, 68, 120, device, gen)
+        out = model(x_in)
+        pred_v = out[:, 0:2] * 16.0
+        gt_v = gt[:, 0:2]
+        w_map = 1.0 + 2.5 * hud.unsqueeze(1).float()
+        loss_v = (w_map * F.smooth_l1_loss(pred_v, gt_v, beta=0.25, reduction="none")).mean()
+        err = (pred_v.detach() - gt_v).pow(2).sum(dim=1, keepdim=True).sqrt()
+        target_conf = torch.exp(-0.5 * err).clamp(0.0, 1.0)
+        loss_c = F.binary_cross_entropy_with_logits(out[:, 2:3], target_conf)
+        loss = loss_v + 0.25 * loss_c
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        opt.step()
+        sched.step()
+
+    val_gen = torch.Generator(device=device)
+    val_gen.manual_seed(seed + 5050)
+    m16 = Net().to(device)
+    m16.load_state_dict(model.state_dict())
+    m16.eval().half()
+    zero_sq = pred_sq = 0.0
+    tot = 0
+    with torch.no_grad():
+        for _ in range(10):
+            x_in, gt, _ = _synth_ane_flow_batch(16, 135, 240, device, val_gen)
+            pred_v = m16(x_in.half())[:, 0:2].float() * 16.0
+            gt_v = gt[:, 0:2]
+            zero_sq += float(gt_v.pow(2).sum().item())
+            pred_sq += float((pred_v - gt_v).pow(2).sum().item())
+            tot += int(gt_v.numel())
+
+    drop = (1.0 - pred_sq / max(zero_sq, 1e-12)) * 100.0
+    out_pt.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({k: v.detach().cpu().half() for k, v in model.state_dict().items()}, out_pt)
+    info = {
+        "model": "FgAneFlowNet",
+        "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
+        "params": sum(p.numel() for p in model.parameters()),
+        "val_zero_mse": round(zero_sq / max(1, tot), 4),
+        "val_pred_mse": round(pred_sq / max(1, tot), 4),
+        "val_mse_reduction_pct": round(drop, 2),
+    }
+    print(json.dumps(info, indent=2))
+    if drop < 55.0:
+        raise SystemExit(f"FgAneFlowNet MSE reduction {drop:.2f}% < 55.0%")
+
+
+def export_ane_mlmodelc(weights_pt: Path, out_mlmodelc: Path) -> None:
+    import shutil
+    import subprocess
+    import tempfile
+    import numpy as np
+    import torch
+    import coremltools as ct
+    import coremltools.optimize.coreml as cto
+
+    Net = make_ane_flow_class()
+    m = Net().eval()
+    sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
+    m.load_state_dict({k: v.float() for k, v in sd.items()})
+    x_ex = torch.randn(1, 6, 135, 240, dtype=torch.float32) * 0.25
+    with torch.no_grad():
+        traced = torch.jit.trace(m, x_ex)
+    ml = ct.convert(
+        traced,
+        convert_to="mlprogram",
+        inputs=[ct.TensorType(name="x", shape=(1, 6, 135, 240), dtype=np.float16)],
+        outputs=[ct.TensorType(name="y", dtype=np.float16)],
+        compute_precision=ct.precision.FLOAT16,
+        minimum_deployment_target=ct.target.iOS18,
+    )
+    cfg = cto.OptimizationConfig(
+        global_config=cto.OpPalettizerConfig(mode="kmeans", nbits=6, weight_threshold=64)
+    )
+    ml_pal = cto.palettize_weights(ml, cfg)
+    with tempfile.TemporaryDirectory(prefix="fg_ane_") as td:
+        pkg = Path(td) / "FgAneFlow.mlpackage"
+        ml_pal.save(str(pkg))
+        comp_out = Path(td) / "compiled"
+        comp_out.mkdir()
+        subprocess.run(["xcrun", "coremlcompiler", "compile", str(pkg), str(comp_out)], check=True)
+        src_c = comp_out / "FgAneFlow.mlmodelc"
+        if out_mlmodelc.exists():
+            shutil.rmtree(out_mlmodelc)
+        out_mlmodelc.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_c, out_mlmodelc)
+    print(f"Exported w6_pal FgAneFlowNet -> {out_mlmodelc}")
+
+
+def append_ane_header(mlmodelc_dir: Path, out_h: Path) -> None:
+    files = sorted(p for p in mlmodelc_dir.rglob("*") if p.is_file())
+    if not files:
+        raise SystemExit(f"No files found inside {mlmodelc_dir}")
+    text = out_h.read_text(encoding="utf-8")
+    marker = "// --- Wave 50 FgAneFlowNet CoreML ANE bundle ---"
+    if marker in text:
+        text = text[: text.index(marker)].rstrip("\r\n") + "\n"
+    text = text.replace("\r\n", "\n")
+
+    hasher = hashlib.sha256()
+    entries = []
+    total_bytes = 0
+    for idx, fpath in enumerate(files):
+        rel = fpath.relative_to(mlmodelc_dir).as_posix()
+        data = fpath.read_bytes()
+        hasher.update(rel.encode("utf-8") + b"\0" + data)
+        total_bytes += len(data)
+        entries.append((idx, rel, data))
+    pkg_hash = hasher.hexdigest()[:16]
+
+    lines = [
+        "",
+        marker,
+        '#include "nvn_ane.h"',
+        f'#define FG_ANE_PKG_HASH "{pkg_hash}"',
+        f"#define FG_ANE_PKG_TOTAL_BYTES {total_bytes}u",
+        '#define FG_ANE_COMPRESSION "w6_pal"',
+        "",
+    ]
+    for idx, rel, data in entries:
+        lines.append(f"// {rel} ({len(data)} bytes)")
+        lines.append(f"static const unsigned char k_fg_ane_file_{idx}[] = {{")
+        for off in range(0, len(data), 16):
+            row = ", ".join(f"0x{b:02x}" for b in data[off : off + 16])
+            lines.append(f"    {row},")
+        lines.append("};")
+        lines.append("")
+    lines.append("static const nvn_ane_file_t k_fg_ane_files[] = {")
+    for idx, rel, data in entries:
+        lines.append(f'    {{"{rel}", k_fg_ane_file_{idx}, {len(data)}u}},')
+    lines.append("};")
+    lines.append(f"#define FG_ANE_PKG_FILE_COUNT {len(entries)}u")
+    lines.append("")
+
+    out_h.write_bytes((text + "\n".join(lines)).encode("utf-8"))
+    print(f"Appended FgAneFlowNet ANE bundle to {out_h}: {len(entries)} files, {total_bytes} B, hash={pkg_hash}")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Core AI + MPP FrameGen optical flow refiner builder")
+    ap = argparse.ArgumentParser(description="Core AI + MPP + ANE FrameGen optical flow builder")
     ap.add_argument("--train-pt", type=Path, help="Train FgCoreAINet and save FP16 state_dict (.pt)")
+    ap.add_argument("--train-ane-pt", type=Path, help="Train FgAneFlowNet (dedicated ANE) and save FP16 state_dict (.pt)")
     ap.add_argument("--steps", type=int, default=1800, help="Training optimizer steps (default: 1800)")
     ap.add_argument("--batch-size", type=int, default=24, help="Training batch size (default: 24)")
     ap.add_argument("--seed", type=int, default=3401, help="Deterministic RNG seed (default: 3401)")
@@ -776,6 +1043,8 @@ def main() -> None:
 
     ap.add_argument("--explore", action="store_true", help="Explore coreai-opt compression frontier vs FP16 baseline")
     ap.add_argument("--export-aimodel", type=Path, help="Export trained weights to Core AI .aimodel")
+    ap.add_argument("--export-ane-mlmodelc", nargs=2, metavar=("WEIGHTS_PT", "OUT_MLMODELC"), help="Export FgAneFlowNet w6_pal CoreML .mlmodelc")
+    ap.add_argument("--append-ane-header", nargs=2, metavar=("MLMODELC_DIR", "OUT_H"), help="Append FgAneFlowNet .mlmodelc bundle to header")
     ap.add_argument("--weights", type=Path, help="Trained weights .pt path for --explore / --export-aimodel / --emit-header")
     ap.add_argument(
         "--quantize",
@@ -793,6 +1062,9 @@ def main() -> None:
     if args.train_pt:
         train_model(args.train_pt, args.steps, args.batch_size, args.seed, args.metrics_json)
         ran = True
+    if args.train_ane_pt:
+        train_ane_flow(args.train_ane_pt, args.steps, args.batch_size, args.seed + 5002)
+        ran = True
     if args.explore:
         if not args.weights:
             raise SystemExit("--explore requires --weights <weights.pt>")
@@ -803,6 +1075,9 @@ def main() -> None:
             raise SystemExit("--export-aimodel requires --weights <weights.pt>")
         export_aimodel(args.weights, args.export_aimodel, args.quantize)
         ran = True
+    if args.export_ane_mlmodelc:
+        export_ane_mlmodelc(Path(args.export_ane_mlmodelc[0]), Path(args.export_ane_mlmodelc[1]))
+        ran = True
     if args.emit_header:
         emit_header(
             Path(args.emit_header[0]),
@@ -811,6 +1086,9 @@ def main() -> None:
             weights_pt=args.weights,
             compression_tag=args.compression_tag,
         )
+        ran = True
+    if args.append_ane_header:
+        append_ane_header(Path(args.append_ane_header[0]), Path(args.append_ane_header[1]))
         ran = True
     if not ran:
         ap.print_help()

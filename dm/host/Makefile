@@ -113,7 +113,7 @@ endif
 PGO_MODE = $(if $(filter gen,$(NX18_PGO)),gen,$(if $(PGO_DEP),use,off))
 # Each mode keeps objects of its own (the training build's are instrumented), and gen/<id>/pgo_mode, rewritten only when the mode changes, relinks the host when it does
 PGO_OBJ = $(if $(filter use,$(PGO_MODE)),,-pgo$(PGO_MODE))
-HOST_FRAMEWORKS = -framework Cocoa -framework WebKit -framework UserNotifications -framework QuartzCore -framework CoreText -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework StateReporting -framework MetricKit
+HOST_FRAMEWORKS = -framework Cocoa -framework WebKit -framework UserNotifications -framework QuartzCore -framework CoreText -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework StateReporting -framework MetricKit -framework CoreML -framework IOSurface
 HOST_SRC = $(SRC) $(GFX)
 # The in-game menu (dm/mac/GameMenuMac.swift: the iPhone's panel over the game window, front_mac.m opens it): one Swift object for every game (no profile header in it), compiled
 # whole-module with the iOS menu's rows and panel and the launcher's model they need, and linked into the host with the system's Swift runtime. The C it calls is in the bridging header

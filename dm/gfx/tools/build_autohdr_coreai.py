@@ -1011,8 +1011,120 @@ def emit_header(
     print(f"Wrote {out_h}: {len(entries)} files, {total_bytes} payload bytes, hash={pkg_hash}, compression={comp_tag}{extra}")
 
 
+def _load_mpp_weights_from_header(header_path: Path):
+    """Extract the exact Wave 49 FP16 AutoHdrGainNet weights from k_autohdr_mpp_weights_fp16 in nvn_autohdr_coreai_pkg.h."""
+    import numpy as np
+    import torch
+
+    text = header_path.read_text(encoding="utf-8")
+    m = re.search(r"k_autohdr_mpp_weights_fp16\[[^\]]*\]\s*=\s*\{([^}]+)\}", text, re.S)
+    if not m:
+        raise SystemExit(f"k_autohdr_mpp_weights_fp16 not found in {header_path}")
+    vals = [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m.group(1))]
+    assert len(vals) == 3234, f"Expected 3234 halfs, got {len(vals)}"
+    arr = np.array(vals, dtype=np.uint16).view(np.float16).astype(np.float32)
+    c1w = torch.from_numpy(arr[0:864].reshape(3, 3, 6, 16)).permute(3, 2, 0, 1).contiguous()
+    c1b = torch.from_numpy(arr[864:880].copy())
+    c2w = torch.from_numpy(arr[880:3184].reshape(3, 3, 16, 16)).permute(3, 2, 0, 1).contiguous()
+    c2b = torch.from_numpy(arr[3184:3200].copy())
+    c3w = torch.from_numpy(arr[3200:3232].reshape(2, 16, 1, 1).copy())
+    c3b = torch.from_numpy(arr[3232:3234].copy())
+    return {"c1.weight": c1w, "c1.bias": c1b, "c2.weight": c2w, "c2.bias": c2b, "c3.weight": c3w, "c3.bias": c3b}
+
+
+def export_ane_mlmodelc_from_header(in_h: Path, out_mlmodelc: Path) -> None:
+    import shutil
+    import subprocess
+    import tempfile
+    import numpy as np
+    import torch
+    import coremltools as ct
+    import coremltools.optimize.coreml as cto
+
+    sd = _load_mpp_weights_from_header(in_h)
+    Net = make_model_class()
+    m = Net().eval()
+    m.load_state_dict(sd)
+    x_ex = torch.rand(1, 6, 135, 240, dtype=torch.float32)
+    with torch.no_grad():
+        traced = torch.jit.trace(m, x_ex)
+    ml = ct.convert(
+        traced,
+        convert_to="mlprogram",
+        inputs=[ct.TensorType(name="x", shape=(1, 6, 135, 240), dtype=np.float16)],
+        outputs=[ct.TensorType(name="y", dtype=np.float16)],
+        compute_precision=ct.precision.FLOAT16,
+        minimum_deployment_target=ct.target.iOS18,
+    )
+    cfg = cto.OptimizationConfig(
+        global_config=cto.OpPalettizerConfig(mode="kmeans", nbits=6, weight_threshold=64)
+    )
+    ml_pal = cto.palettize_weights(ml, cfg)
+    with tempfile.TemporaryDirectory(prefix="autohdr_ane_") as td:
+        pkg = Path(td) / "AutoHdrAne.mlpackage"
+        ml_pal.save(str(pkg))
+        comp_out = Path(td) / "compiled"
+        comp_out.mkdir()
+        subprocess.run(["xcrun", "coremlcompiler", "compile", str(pkg), str(comp_out)], check=True)
+        src_c = comp_out / "AutoHdrAne.mlmodelc"
+        if out_mlmodelc.exists():
+            shutil.rmtree(out_mlmodelc)
+        out_mlmodelc.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_c, out_mlmodelc)
+    print(f"Exported Wave 49 AutoHdrGainNet w6_pal ANE -> {out_mlmodelc}")
+
+
+def append_ane_header(mlmodelc_dir: Path, out_h: Path) -> None:
+    files = sorted(p for p in mlmodelc_dir.rglob("*") if p.is_file())
+    if not files:
+        raise SystemExit(f"No files found inside {mlmodelc_dir}")
+    text = out_h.read_text(encoding="utf-8")
+    marker = "// --- Wave 50 AutoHdrGainNet CoreML ANE bundle ---"
+    if marker in text:
+        text = text[: text.index(marker)].rstrip("\r\n") + "\n"
+    text = text.replace("\r\n", "\n")
+
+    hasher = hashlib.sha256()
+    entries = []
+    total_bytes = 0
+    for idx, fpath in enumerate(files):
+        rel = fpath.relative_to(mlmodelc_dir).as_posix()
+        data = fpath.read_bytes()
+        hasher.update(rel.encode("utf-8") + b"\0" + data)
+        total_bytes += len(data)
+        entries.append((idx, rel, data))
+    pkg_hash = hasher.hexdigest()[:16]
+
+    lines = [
+        "",
+        marker,
+        '#include "nvn_ane.h"',
+        f'#define AUTOHDR_ANE_PKG_HASH "{pkg_hash}"',
+        f"#define AUTOHDR_ANE_PKG_TOTAL_BYTES {total_bytes}u",
+        '#define AUTOHDR_ANE_COMPRESSION "w6_pal"',
+        "",
+    ]
+    for idx, rel, data in entries:
+        lines.append(f"// {rel} ({len(data)} bytes)")
+        lines.append(f"static const unsigned char k_autohdr_ane_file_{idx}[] = {{")
+        for off in range(0, len(data), 16):
+            row = ", ".join(f"0x{b:02x}" for b in data[off : off + 16])
+            lines.append(f"    {row},")
+        lines.append("};")
+        lines.append("")
+    lines.append("static const nvn_ane_file_t k_autohdr_ane_files[] = {")
+    for idx, rel, data in entries:
+        lines.append(f'    {{"{rel}", k_autohdr_ane_file_{idx}, {len(data)}u}},')
+    lines.append("};")
+    lines.append(f"#define AUTOHDR_ANE_PKG_FILE_COUNT {len(entries)}u")
+    lines.append("")
+
+    out_h.write_bytes((text + "\n".join(lines)).encode("utf-8"))
+    print(f"Appended AutoHdrGainNet ANE bundle to {out_h}: {len(entries)} files, {total_bytes} B, hash={pkg_hash}")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Core AI + MPP Neural Auto-HDR gain network builder")
+    ap = argparse.ArgumentParser(description="Core AI + MPP + ANE Neural Auto-HDR gain network builder")
     ap.add_argument("--train-pt", type=Path, help="Train AutoHdrGainNet and save FP16 state_dict (.pt)")
     ap.add_argument("--steps", type=int, default=2500, help="Training optimizer steps (default: 2500)")
     ap.add_argument("--batch-size", type=int, default=24, help="Training batch size (default: 24)")
@@ -1021,6 +1133,8 @@ def main() -> None:
 
     ap.add_argument("--explore", action="store_true", help="Explore coreai-opt compression frontier vs FP16 baseline")
     ap.add_argument("--export-aimodel", type=Path, help="Export trained weights to Core AI .aimodel")
+    ap.add_argument("--export-ane-from-header", nargs=2, metavar=("IN_H", "OUT_MLMODELC"), help="Export Wave 49 AutoHdrGainNet weights from header to w6_pal CoreML .mlmodelc")
+    ap.add_argument("--append-ane-header", nargs=2, metavar=("MLMODELC_DIR", "OUT_H"), help="Append AutoHdrGainNet .mlmodelc bundle to header")
     ap.add_argument("--weights", type=Path, help="Trained weights .pt path for --explore / --export-aimodel / --emit-header")
     ap.add_argument(
         "--quantize",
@@ -1048,9 +1162,15 @@ def main() -> None:
             raise SystemExit("--export-aimodel requires --weights <weights.pt>")
         export_aimodel(args.weights, args.export_aimodel, args.quantize)
         ran = True
+    if args.export_ane_from_header:
+        export_ane_mlmodelc_from_header(Path(args.export_ane_from_header[0]), Path(args.export_ane_from_header[1]))
+        ran = True
     if args.emit_header:
         pkg_dir, out_h = Path(args.emit_header[0]), Path(args.emit_header[1])
         emit_header(pkg_dir, out_h, args.quant_note, args.weights, args.compression_tag)
+        ran = True
+    if args.append_ane_header:
+        append_ane_header(Path(args.append_ane_header[0]), Path(args.append_ane_header[1]))
         ran = True
     if not ran:
         ap.print_help()

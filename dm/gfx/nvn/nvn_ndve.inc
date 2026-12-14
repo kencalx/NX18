@@ -14,6 +14,8 @@
 // dispatches running, logged once; a deviation after some dispatches were skipped turns the host's network off for the rest of the run, and that frame's movie picture is
 // not updated. The intermediate tensors the skipped dispatches would have written stay unwritten: the network reads them only within the frame's sequence
 
+#include "nvn_ane.h"
+
 enum { NDVE_N = 14, NDVE_WBYTES = 0x3c320 };
 static const char k_ndve_keys[NDVE_N][17] = {"49dff010b9832251", "ba079f68ae288dba", "a8b4fb48fee0ccf8", "e2eebd7ba18fe35f", "e6be82d835fbe4d3", "9442573ee4ace011",
     "0a56002cdc7e1fce", "0a56002cdc7e1fce", "d15370a382630d4e", "e6be82d835fbe4d3", "7f7ff0f36b54d90f", "a8b4fb48fee0ccf8", "5a7d69b067a7f011", "4f41ccf24f163e0d"};
@@ -71,6 +73,18 @@ static struct {
     uint64_t m_wgpu, m_net_ser, mfx_frames;
     int seq_mfx, mfx_sides;   // mfx_sides: the last frame's sides that were the game's own textures (1 the picture, 2 the canvas)
     int t_zero;           // the tensors were made on first need (ndve_net_mem) and the next ndve_encode zeroes them first
+    // Wave 50 (DM_NDVE_ANE / DM_NDVE_ENGINE=ane): dedicated Apple Neural Engine execution of nn::ndve's 12-layer U-Net
+    _Atomic int ane_state;   // 0 idle, 1 compiling, 2 ready, -1 failed
+    id<MTLComputePipelineState> ps_ane_pack, ps_ane_unpack;
+    nvn_ane_model_t *ane_model;
+    dispatch_queue_t ane_q;
+    MTLSharedEventListener *ane_listener;
+    id<MTLBuffer> ane_in[2], ane_out[2], ane_flags;
+    id<MTLTexture> ane_ref[2], ane_pic;
+    _Atomic int ane_busy[2];
+    _Atomic int ane_done_slot;
+    int ane_next_slot, seq_ane;
+    uint64_t ane_frames;
 } g_nd;
 // The canvases MetalFX writes: the model's 2560x1440, and 2048x1152, the game's output docked on the iPhone and iPad, where the host answers graphics scale tier 1 (0.8 of it;
 // services.md, "The graphics scale does not follow the operation mode"). Whether the movie's canvas follows the tier is not seen; a scaler for each costs little
@@ -79,23 +93,31 @@ static int ndve_cv_slot(NSUInteger w, NSUInteger h) { for (int s = 0; s < 2; s++
 // DM_NDVE_ENGINE: unset or empty, the platform's default (MetalFX on iOS and iPadOS, the host's network on the Mac); 1 the host's network; 0 the game's dispatches; mfx the
 // network skipped and the picture scaled by MetalFX (metalfx the same); check (ndve_check); ab MetalFX in the DM_AB phases it is on in, the host's network in the others (both
 // in one process, for the GPU and power A/B of the two); another word keeps the default with a red line
-enum { NDVE_GAME, NDVE_NET, NDVE_MFX, NDVE_AB, NDVE_CHECK };
+enum { NDVE_GAME, NDVE_NET, NDVE_MFX, NDVE_AB, NDVE_CHECK, NDVE_ANE };
 #define NDVE_MFX_DEFAULT (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST)
 static int ndve_parse(const char *e, int mfx_default) {
     if (!e || !*e) return mfx_default ? NDVE_MFX : NDVE_NET;
     if (!strcmp(e, "mfx") || !strcmp(e, "metalfx")) return NDVE_MFX;
+    if (!strcmp(e, "ane")) return NDVE_ANE;
     if (!strcmp(e, "check")) return NDVE_CHECK;
     if (!strncmp(e, "ab", 2)) return NDVE_AB;
     char *end = NULL; long v = strtol(e, &end, 10);
     if (end == e || *end) return -1;
     return v ? NDVE_NET : NDVE_GAME;
 }
+static int ndve_ane_on(void) {
+    static int on = -1;
+    if (on >= 0) return on;
+    const char *e = getenv("DM_NDVE_ANE");
+    if (e && *e) return on = (atoi(e) != 0);
+    return on = NDVE_MFX_DEFAULT ? 1 : 0;
+}
 static int g_ndve_ab;   // sw_mode's value for DM_NDVE_ENGINE=ab
 static int ndve_sel(void) {
     static int m = -1;
     if (m >= 0) return m;
     const char *e = getenv("DM_NDVE_ENGINE"); int v = ndve_parse(e, NDVE_MFX_DEFAULT);
-    if (v < 0) { v = ndve_parse(NULL, NDVE_MFX_DEFAULT); MLOG("[RED] DM_NDVE_ENGINE=%s: 0, 1, mfx, ab or check; keeping the default (%s)", e, v == NDVE_MFX ? "mfx" : "1"); }
+    if (v < 0) { v = ndve_parse(NULL, NDVE_MFX_DEFAULT); MLOG("[RED] DM_NDVE_ENGINE=%s: 0, 1, mfx, ane, ab or check; keeping the default (%s)", e, v == NDVE_MFX ? "mfx" : "1"); }
     if (v == NDVE_AB) { g_ndve_ab = sw_mode_of("DM_NDVE_ENGINE", e, 0); MLOG("DM_NDVE_ENGINE=ab: the movie by MetalFX in the phases it is on in, by the host's network in the others"); }
     return m = v;
 }
@@ -152,8 +174,14 @@ static void ndve_build(void) {
             g_nd.ps[k] = host_cps(lib, @(k_ndve_kern[k]), nil, &e);
             if (!g_nd.ps[k]) { MLOG("[RED] NDVE engine: no pipeline for %s (%s); the game's network runs", k_ndve_kern[k], e ? e.localizedDescription.UTF8String : "no error given"); g_nd.state = -1; return; }
         }
+        g_nd.ps_ane_pack = host_cps(lib, @"pack_ane_input", nil, &e);
+        g_nd.ps_ane_unpack = host_cps(lib, @"unpack_ane_out", nil, &e);
         if (ndve_sel() == NDVE_MFX || ndve_sel() == NDVE_AB) ndve_mfx_make(); else g_nd.mfx_state = -1;
-        if (ndve_sel() != NDVE_MFX || g_nd.mfx_state != 2) {   // the network may run: its tensors now (under mfx alone, on first need: ndve_net_mem)
+        atomic_store(&g_nd.ane_done_slot, -1);
+        if (ndve_sel() == NDVE_ANE) {
+            // ANE mode skips the 92 MB GPU U-Net buffers; only allocates the 4 MB resampler luma buffer.
+            g_nd.luma = [g_dev newBufferWithLength:1920 * 1080 * 2 options:MTLResourceStorageModePrivate]; res_add(g_nd.luma);
+        } else if (ndve_sel() != NDVE_MFX || g_nd.mfx_state != 2) {   // the network may run: its tensors now (under mfx alone, on first need: ndve_net_mem)
             // a one-off command buffer of the Metal 4 queue (nvn_mtl.m once_new); order 0: new buffers, it reads nothing and waits for nothing before it
             NvOnce *cb = once_new(0); id<MTL4ComputeCommandEncoder> be = once_copy(cb);
             for (int i = 0; i < NT_N; i++) {   // private, zeroed once: the borders stay zero (the kernels write interiors only)
@@ -188,7 +216,125 @@ static void ndve_build(void) {
 static int ndve_fail(NvShader *cs, const char *why) {
     if (g_nd.pos > 1) { g_nd.off = 1; MLOG("[RED] NDVE engine: %s at %s after %d of the network's dispatches were skipped; the engine is off from now on (this frame's movie picture is not updated)", why, cs->key, g_nd.pos - 1); }
     else { static int once; if (!once++) MLOG("NDVE engine: %s at %s; the game's network runs (logged once)", why, cs->key); }
-    g_nd.pos = 0; g_nd.seq_mfx = 0; g_nd.m_pic = g_nd.m_net = nil; return 0;
+    g_nd.pos = 0; g_nd.seq_mfx = 0; g_nd.seq_ane = 0; g_nd.m_pic = g_nd.m_net = nil; return 0;
+}
+
+// Wave 50: Dedicated ANE 12-layer U-Net runtime compilation & async pipelined execution (0% GPU U-Net compute, 0 MB GPU U-Net buffers)
+static void ndve_ane_start(const void *w_cpu) {
+    if (!w_cpu || !nvn_ane_available || !nvn_ane_compile_ndve || !nvn_ane_eval_f16 || !nvn_ane_available()) {
+        atomic_store(&g_nd.ane_state, -1);
+        return;
+    }
+    int z = 0;
+    if (!atomic_compare_exchange_strong(&g_nd.ane_state, &z, 1)) return;
+    uint8_t *wcopy = (uint8_t *)malloc(NDVE_WBYTES);
+    if (!wcopy) { atomic_store(&g_nd.ane_state, -1); return; }
+    memcpy(wcopy, w_cpu, NDVE_WBYTES);
+    if (!g_nd.ane_q) {
+        g_nd.ane_q = dispatch_queue_create("nx18.ndve.ane", DISPATCH_QUEUE_SERIAL);
+        g_nd.ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:g_nd.ane_q];
+    }
+    dispatch_async(g_nd.ane_q, ^{ @autoreleasepool {
+        uint64_t t0 = now_ns();
+        int hit = 0;
+        nvn_ane_model_t *m = nvn_ane_compile_ndve(wcopy, NDVE_WBYTES, &hit);
+        free(wcopy);
+        if (!m) {
+            atomic_store(&g_nd.ane_state, -1);
+            MLOG("NDVE ANE: compilation failed; keeping current movie path");
+            return;
+        }
+        g_nd.ane_model = m;
+        atomic_store(&g_nd.ane_state, 2);
+        MLOG("NDVE ANE ready: 12-layer movie U-Net loaded on dedicated Apple Neural Engine (%s, %.1f ms; 0%% GPU U-Net load, 92 MB GPU tensors saved)",
+             hit ? "SHA-256 cache hit" : "compiled from runtime weights", (now_ns() - t0) / 1e6);
+    } });
+}
+
+static int ndve_ane_mem(void) {
+    if (g_nd.ane_in[0] && g_nd.ane_out[0] && g_nd.ane_pic && g_nd.ane_flags) return 1;
+    const size_t nbytes = (size_t)16 * 540 * 960 * 2;
+    for (int s = 0; s < 2; s++) {
+        g_nd.ane_in[s] = [g_dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        g_nd.ane_out[s] = [g_dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1920 height:1080 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        g_nd.ane_ref[s] = [g_dev newTextureWithDescriptor:td];
+        if (!g_nd.ane_in[s] || !g_nd.ane_out[s] || !g_nd.ane_ref[s]) return 0;
+        res_add(g_nd.ane_in[s]); res_add(g_nd.ane_out[s]); res_add(g_nd.ane_ref[s]);
+    }
+    MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1920 height:1080 mipmapped:NO];
+    pd.storageMode = MTLStorageModePrivate;
+    pd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    g_nd.ane_pic = [g_dev newTextureWithDescriptor:pd];
+    g_nd.ane_flags = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!g_nd.ane_pic || !g_nd.ane_flags) return 0;
+    uint32_t *fp = (uint32_t *)g_nd.ane_flags.contents;
+    memset(fp, 0, 256);
+    fp[0] = 0u;    // pipelined temporal cut gate
+    fp[32] = 1u;   // exact synchronous gate = 1.0f (used for zero-delta pass-through before first ANE completion)
+    res_add(g_nd.ane_pic); res_add(g_nd.ane_flags); res_commit();
+    return 1;
+}
+
+static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out_even_if_warming) {
+    if (atomic_load(&g_nd.ane_state) != 2 || !g_nd.ane_model || !g_nd.ps_ane_pack || !g_nd.ps_ane_unpack || !ndve_ane_mem()) return 0;
+    const int done = atomic_load(&g_nd.ane_done_slot);
+    const int slot = g_nd.ane_next_slot & 1;
+    const int can_pack = !atomic_load(&g_nd.ane_busy[slot]);
+    id<MTLTexture> target = dst ? dst : g_nd.ane_pic;
+    const int do_unpack = (done >= 0) || want_out_even_if_warming;
+    if (!can_pack && !do_unpack) return 0;
+
+    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
+    id<MTL4ArgumentTable> at = g_nd.at;
+    [ce setArgumentTable:at];
+    if (can_pack) {
+        [ce setComputePipelineState:g_nd.ps_ane_pack];
+        [at setTexture:rgba.gpuResourceID atIndex:0];
+        [at setAddress:g_nd.ane_in[slot].gpuAddress atIndex:1];
+        [at setAddress:g_nd.args.gpuAddress atIndex:4];
+        [ce dispatchThreadgroups:MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        enc_b_copy_texture(ce, rgba, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(1920, 1080, 1), g_nd.ane_ref[slot], 0, 0, MTLOriginMake(0, 0, 0));
+    }
+    if (do_unpack) {
+        if (can_pack) [ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+        sc_forget(target);
+        const int use_slot = done >= 0 ? done : 0;
+        [ce setComputePipelineState:g_nd.ps_ane_unpack];
+        [at setTexture:rgba.gpuResourceID atIndex:0];
+        [at setTexture:(done >= 0 ? g_nd.ane_ref[use_slot] : rgba).gpuResourceID atIndex:1];
+        [at setTexture:target.gpuResourceID atIndex:2];
+        [at setAddress:g_nd.ane_out[use_slot].gpuAddress atIndex:0];
+        [at setAddress:g_nd.ane_flags.gpuAddress + (done >= 0 ? 0u : 128u) atIndex:1];
+        [at setAddress:g_nd.args.gpuAddress atIndex:4];
+        [ce dispatchThreadgroups:MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    }
+    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    enc_c_end(ce);
+    args_dirty_all();
+
+    if (can_pack) {
+        atomic_store(&g_nd.ane_busy[slot], 1);
+        g_nd.ane_next_slot = slot ^ 1;
+        nvn_ane_model_t *model = g_nd.ane_model;
+        id<MTLBuffer> in_b = g_nd.ane_in[slot];
+        id<MTLBuffer> out_b = g_nd.ane_out[slot];
+        [g_ev notifyListener:g_nd.ane_listener atValue:g_fence + 1 block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            const int sh[4] = {1, 16, 540, 960};
+            if (nvn_ane_eval_f16(model, in_b.contents, sh, out_b.contents, sh)) {
+                atomic_store(&g_nd.ane_done_slot, slot);
+            }
+            atomic_store(&g_nd.ane_busy[slot], 0);
+        }];
+    }
+    if (done >= 0 && !g_nd.ane_frames++) {
+        MLOG("NDVE ANE: first movie frame enhanced by dedicated Apple Neural Engine U-Net (0%% GPU U-Net compute)");
+    }
+    return done >= 0 ? 2 : (do_unpack ? 1 : 0);
 }
 // The image (img) or texture (tex) binding of a stage-5 reflection entry, or nil; *id_out (when given) its texture ID
 static id<MTLTexture> ndve_tex_id(NvShader *cs, int kind, int reg, int *id_out) {
@@ -411,18 +557,22 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
     if (g_nd.state == 0) ndve_build();
     if (i == 0) {   // the colour conversion runs; a new frame's sequence may start. Under check, the game's resampled picture of the last frame is there now
         if (chk && g_nd.game_rs && g_nd.state == 2) ndve_compare(g_nd.game_rs, g_nd.shadow_rs, 1);
-        g_nd.game_rs = nil; g_nd.pos = 0; g_nd.seq_mfx = 0; g_nd.m_pic = g_nd.m_net = nil; g_nd.m_net_ser = 0; return 0;
+        g_nd.game_rs = nil; g_nd.pos = 0; g_nd.seq_mfx = 0; g_nd.seq_ane = 0; g_nd.m_pic = g_nd.m_net = nil; g_nd.m_net_ser = 0; return 0;
     }
     if (i == NDVE_N - 1) {   // the resampler: by MetalFX or the engine right after the skipped network, else the game's
         int take = g_nd.pos == 13, mfx = g_nd.seq_mfx;
-        g_nd.pos = 0; g_nd.seq_mfx = 0;
+        g_nd.pos = 0; g_nd.seq_mfx = 0; g_nd.seq_ane = 0;
         if (!take) return 0;
         if (mfx) {   // DM_NDVE_ENGINE=mfx: MetalFX from the picture into the resampler's canvas (ndve_mfx_scale)
             id<MTLTexture> pic = g_nd.m_pic, net = g_nd.m_net, rpic = nil, dith = nil, out = nil; g_nd.m_pic = g_nd.m_net = nil; g_nd.m_net_ser = 0;
             const int32_t *c = (const int32_t *)S.push[1];
             const int bound = ndve_rs_bound(cs, 1, &rpic, &dith, &out), flip = c[19] != 0, rows = !flip || (bound && c[18] == (int32_t)out.height - 1);
             int sides = 0;
-            if (bound && rows && ndve_mfx_scale(pic, out, flip, &sides)) {
+            id<MTLTexture> mfx_src = pic;
+            if (ndve_ane_on() && atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(pic, nil, 0) == 2) {
+                mfx_src = g_nd.ane_pic;
+            }
+            if (bound && rows && ndve_mfx_scale(mfx_src, out, flip, &sides)) {
                 g_nd.mfx_sides = sides;
                 if (!g_nd.mfx_frames++)
                     MLOG("NDVE engine: first movie frame scaled by MetalFX (spatial, perceptual): the colour conversion's %lux%lu RGBA8 picture -> the game's %lux%lu RGBA8 canvas, the network's 12 dispatches "
@@ -444,9 +594,11 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
         return !chk;
     }
     // dispatch i of the sequence: the keys repeat (a8b4, e6be, 0a56 twice), so position decides
-    if (g_nd.pos == 0) {   // a sequence starts: MetalFX or the host's network for all of it (an A/B phase changes only between sequences)
+    if (g_nd.pos == 0) {   // a sequence starts: MetalFX, ANE or the host's network for all of it (an A/B phase changes only between sequences)
         if (i != 1 || g_nd.state != 2) return 0;
-        g_nd.seq_mfx = !chk && ndve_kind() == NDVE_MFX && g_nd.mfx_state == 2;
+        const int kind = ndve_kind();
+        g_nd.seq_mfx = !chk && kind == NDVE_MFX && g_nd.mfx_state == 2;
+        g_nd.seq_ane = !chk && kind == NDVE_ANE;
     }
     else if (ndve_index(cs, g_nd.pos) != g_nd.pos) return ndve_fail(cs, "a dispatch out of the network's order");
     const int p = g_nd.pos ? g_nd.pos : 1;
@@ -456,7 +608,7 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
         g_nd.w0 = w->addr;
     }
     if (w->addr != g_nd.w0 + g_ndve_w[p] || b->addr != g_nd.w0 + g_ndve_b[p] || !w->size || !b->size) return ndve_fail(cs, "weights or biases not where the model's layers put them");
-    if (p < 12) { g_nd.pos = p + 1; g_nd.skipped += !chk && !g_nd.seq_mfx; return !chk; }   // skipped: the host's network's only (its first-frame line)
+    if (p < 12) { g_nd.pos = p + 1; g_nd.skipped += !chk && !g_nd.seq_mfx && !g_nd.seq_ane; return !chk; }   // skipped: the host's network's only (its first-frame line)
     // 5a7d69b0: the whole network now
     int rgba_id = 0, out_id = 0;
     id<MTLTexture> rgba = ndve_tex_id(cs, NVN_RB_TEX, 4, &rgba_id), out = ndve_tex_id(cs, NVN_RB_IMG, 0, &out_id);
@@ -466,7 +618,20 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
         return ndve_fail(cs, "the picture or the image is not the model's 1920x1080 RGBA8 / RGB10A2 pair");
     if (rgba_id != g_nd.pic) return ndve_fail(cs, "the picture added to the network's output is not the one its first layer read");
     if (!mtl_gpu_addr(g_nd.w0, NDVE_WBYTES, &wb, &wo, &wgpu)) return ndve_fail(cs, "the weight table is in no memory pool");
-    if (g_nd.seq_mfx) { g_nd.m_pic = rgba; g_nd.m_net = out; g_nd.m_net_ser = ndve_ser(out_id); g_nd.m_wgpu = wgpu; g_nd.pos = 13; return 1; }   // nothing here: MetalFX at the resampler (or ndve_mfx_settle)
+    id<MTLBuffer> wbuf = (__bridge id<MTLBuffer>)wb;
+    const void *w_cpu = (wbuf && wbuf.storageMode != MTLStorageModePrivate && wbuf.contents && wo + NDVE_WBYTES <= wbuf.length) ? ((const uint8_t *)wbuf.contents + wo) : NULL;
+    if (g_nd.seq_mfx) {
+        if (ndve_ane_on() && atomic_load(&g_nd.ane_state) == 0 && w_cpu) ndve_ane_start(w_cpu);
+        g_nd.m_pic = rgba; g_nd.m_net = out; g_nd.m_net_ser = ndve_ser(out_id); g_nd.m_wgpu = wgpu; g_nd.pos = 13; return 1;
+    }
+    if (g_nd.seq_ane) {
+        if (atomic_load(&g_nd.ane_state) == 0 && w_cpu) ndve_ane_start(w_cpu);
+        if (atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(rgba, out, 1)) {
+            g_nd.pos = 13;
+            return 1;
+        }
+        // While ANE compiles on frame 0 (or if ANE is unavailable), fall through to host GPU network
+    }
     if (chk && !g_nd.shadow) g_nd.shadow = ndve_shadow(out);
     if (!ndve_encode(rgba, chk ? g_nd.shadow : out, wgpu)) return ndve_fail(cs, "the host's network's tensors could not be made");
     if (chk) g_nd.game_out = out;   // compared once the game's 5a7d69b0 has written it, at 4f41ccf2

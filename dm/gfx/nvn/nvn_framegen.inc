@@ -36,6 +36,7 @@
 // and real frames by reason, and gives the generated frames' command buffer GPU time (the interpolation and the present pass) as p50 / p95
 #include "nvn_framegen.h"
 #include "nvn_fg_coreai_pkg.h"
+#include "nvn_ane.h"
 static int fg_on(void) {
     static int v = -1; if (v >= 0) return v;
     const char *e = getenv("DM_FRAMEGEN"); v = e && !strcmp(e, "1");
@@ -837,6 +838,61 @@ static inline void fg_fill_pyr_uv(fg_me_params *mp, uint32_t sw, uint32_t sh, co
 }
 static id<MTLComputePipelineState> g_fg_me_pso_pyr, g_fg_me_pso_coarse, g_fg_me_pso_refine, g_fg_me_pso_solve, g_fg_me_pso_up_m0, g_fg_me_pso_up, g_fg_me_pso_guard;
 static id<MTLComputePipelineState> g_fg_me_pso_ml_pack, g_fg_me_pso_ml_apply, g_fg_me_pso_mpp_flow;
+static id<MTLComputePipelineState> g_fg_me_pso_ane_pack, g_fg_me_pso_ane_unpack;
+static _Atomic int g_fg_ane_state;   // 0 uninit, 1 loading, 2 ready, -1 disabled/failed
+static nvn_ane_model_t *g_fg_ane_model;
+static dispatch_queue_t g_fg_ane_q;
+static id<MTLBuffer> g_fg_ane_in[2], g_fg_ane_out[2];
+static _Atomic int g_fg_ane_busy[2];
+static _Atomic int g_fg_ane_ready_slot = -1;
+static int g_fg_ane_next_slot;
+static _Atomic uint64_t g_fg_ane_gen;
+static _Atomic uint64_t g_fg_ane_hits, g_fg_ane_misses;
+
+static int fg_ane_on(void) {
+    static int v = -1;
+    if (v >= 0) return v;
+    const char *e = getenv("DM_FRAMEGEN_ANE");
+    if (e && *e) { v = (atoi(e) != 0); return v; }
+    v = (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
+    return v;
+}
+
+static void fg_ane_load_async(void) {
+    if (!fg_ane_on() || !nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16 || !nvn_ane_available()) {
+        atomic_store(&g_fg_ane_state, -1);
+        return;
+    }
+    int z = 0;
+    if (!atomic_compare_exchange_strong(&g_fg_ane_state, &z, 1)) return;
+    if (!g_fg_ane_q) g_fg_ane_q = dispatch_queue_create("nx18.framegen.ane", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(g_fg_ane_q, ^{ @autoreleasepool {
+        uint64_t t0 = now_ns();
+        nvn_ane_model_t *m = nvn_ane_load_mlmodelc("fg_flow", FG_ANE_PKG_HASH, k_fg_ane_files, FG_ANE_PKG_FILE_COUNT);
+        if (!m) {
+            atomic_store(&g_fg_ane_state, -1);
+            MLOG("frame generation ANE: FgAneFlowNet failed to load; keeping GPU MPP flow");
+            return;
+        }
+        g_fg_ane_model = m;
+        atomic_store(&g_fg_ane_state, 2);
+        MLOG("frame generation ANE: FgAneFlowNet (w6_pal, [1,6,135,240]->[1,3,135,240]) ready on dedicated ANE (%.1f ms)", (now_ns() - t0) / 1e6);
+    } });
+}
+
+static int fg_ane_ensure_bufs(void) {
+    if (g_fg_ane_in[0] && g_fg_ane_out[0] && g_fg_ane_in[1] && g_fg_ane_out[1]) return 1;
+    const size_t in_b = (size_t)6 * 135 * 240 * 2;
+    const size_t out_b = (size_t)3 * 135 * 240 * 2;
+    for (int s = 0; s < 2; s++) {
+        g_fg_ane_in[s] = [g_dev newBufferWithLength:in_b options:MTLResourceStorageModeShared];
+        g_fg_ane_out[s] = [g_dev newBufferWithLength:out_b options:MTLResourceStorageModeShared];
+        if (!g_fg_ane_in[s] || !g_fg_ane_out[s]) return 0;
+        res_add(g_fg_ane_in[s]); res_add(g_fg_ane_out[s]);
+    }
+    res_commit();
+    return 1;
+}
 static id<MTL4ArgumentTable> g_fg_me_at, g_fg_cut_at;
 static id<MTLSamplerState> g_fg_me_samp;
 enum { FG_CUT_PSO_MAX = 8 };
@@ -1034,8 +1090,11 @@ static int fg_me_init(void) {
     g_fg_me_pso_pyr = psos[0]; g_fg_me_pso_coarse = psos[1];
     g_fg_me_pso_refine = psos[2]; g_fg_me_pso_solve = psos[3];
     g_fg_me_pso_up_m0 = psos[4]; g_fg_me_pso_up = psos[5]; g_fg_me_pso_guard = psos[6];
+    g_fg_me_pso_ane_pack = host_msl_cps(comp, lib, @"fg_ane_pack_l1", nil, &e);
+    g_fg_me_pso_ane_unpack = host_msl_cps_simd(comp, lib, @"fg_ane_unpack_m1", nil, &e);
     g_fg_me_up_256 = psos[4].maxTotalThreadsPerThreadgroup >= 256;
     g_fg_me_at = at; g_fg_cut_at = cut_at; g_fg_me_samp = samp; g_fg_me_samp_rid = samp.gpuResourceID; g_fg_me_init_state = 1;
+    if (g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_on()) fg_ane_load_async();
     MLOG("frame generation: host Metal 4 GPU hierarchical luma+depth motion estimator & active-tile render cut-guard initialized (DM_FRAMEGEN_HOST_MOTION=1)");
     return 1;
 }
@@ -1441,6 +1500,12 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
     g_fg_me_prev_valid = 0; g_fg_me_prev_slot = 0; g_fg_me_m2_valid = 0; g_fg_me_prewarmed = 0; g_fg_me_prev_ticket = 0;
     atomic_store_explicit(&g_fg_cut_reset, 0, memory_order_relaxed);
     atomic_store_explicit(&g_fg_me_prev_still, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fg_ane_gen, 1, memory_order_acq_rel);
+    atomic_store_explicit(&g_fg_ane_ready_slot, -1, memory_order_release);
+    for (int s = 0; s < 2; s++) {
+        if (g_fg_ane_in[s]) { b += (int64_t)g_fg_ane_in[s].allocatedSize; res_remove(g_fg_ane_in[s]); g_fg_ane_in[s] = nil; }
+        if (g_fg_ane_out[s]) { b += (int64_t)g_fg_ane_out[s].allocatedSize; res_remove(g_fg_ane_out[s]); g_fg_ane_out[s] = nil; }
+    }
     for (int i = 0; i < 3; i++) {
         if (g_fg_uv[i]) res_remove(g_fg_uv[i]);
         if (g_fg_me_stat[i]) res_remove(g_fg_me_stat[i]);
@@ -2158,6 +2223,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if (partial) {
         [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:col destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     }
+    int ane_pack_slot = -1, ane_use_slot = -1;
+    uint64_t ane_gen_snap = atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire);
     if (use_host_me) {
         id<MTL4ArgumentTable> at = g_fg_me_at;
         [ce setArgumentTable:at];
@@ -2176,64 +2243,103 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         [ce setComputePipelineState:g_fg_me_pso_pyr];
         [ce dispatchThreadgroups:MTLSizeMake((pw + 15) / 16, (ph + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         if (me_have_prev) {
+            const int ane_avail = fg_ane_on() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
+                                  g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_ensure_bufs();
+            if (ane_avail) {
+                int cand = g_fg_ane_next_slot & 1;
+                if (!atomic_load_explicit(&g_fg_ane_busy[cand], memory_order_acquire)) {
+                    ane_pack_slot = cand;
+                    g_fg_ane_next_slot = cand ^ 1;
+                }
+                int rslot = atomic_load_explicit(&g_fg_ane_ready_slot, memory_order_acquire);
+                if (rslot >= 0 && rslot < 2 &&
+                    !atomic_load_explicit(&g_fg_cut_reset, memory_order_relaxed) &&
+                    !atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed)) {
+                    ane_use_slot = rslot;
+                }
+            }
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Coarse block match on L2 with 10x10 cur + 20x20 motion-anchored prev TG-SRAM + 2-step diamond + parabolic fit (fixed 8x8 threadgroup)
-            [at setTexture:g_fg_me_tag.l2_rid[me_cur_slot] atIndex:0];
-            [at setTexture:g_fg_me_tag.l2_rid[me_prev_slot] atIndex:1];
-            [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
-            [at setTexture:g_fg_me_tag.m2_rid[me_have_prev_m2 ? me_prev_slot : me_cur_slot] atIndex:3];
-            [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
-            [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
-            [ce setComputePipelineState:g_fg_me_pso_coarse];
-            [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[2] + 7) / 8, ((NSUInteger)me_h[2] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            // Refine on L1 with inline scene-cut & still verdict, 10x10 cur + 24x24 motion-anchored prev TG-SRAM, 2-step diamond, parabolic fit, and fused 6-ch Core AI tensor pack (fixed 8x8 threadgroup)
-            [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
-            [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
-            [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
-            [at setTexture:g_fg_me_tag.m1_rid atIndex:3];
-            [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
-            [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
-            [at setAddress:(use_ml ? g_fg_ml_in_buf[ai].gpuAddress : g_fg_me_tag.stat_gpu[ai]) atIndex:2];
-            [ce setComputePipelineState:g_fg_me_pso_refine];
-            [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 7) / 8, ((NSUInteger)me_h[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            MTLResourceID m1_src_rid = g_fg_me_tag.m1_rid;
-            if (use_mpp) {
-                [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            if (ane_pack_slot >= 0) {
                 [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
                 [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
-                [at setTexture:g_fg_me_tag.m1_rid atIndex:2];
-                [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:3];
-                [at setAddress:g_fg_mpp_wbuf_gpu atIndex:0];
-                [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
-                [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
-                [ce setComputePipelineState:g_fg_me_pso_mpp_flow];
-                [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 7) / 8, ((NSUInteger)me_h[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                m1_src_rid = g_fg_me_tag.m1_ml_rid;
-            } else if (use_ml) {
-                [ce barrierAfterStages:(MTLStageBlit | MTLStageDispatch) beforeQueueStages:MTLStageMachineLearning visibilityOptions:MTL4VisibilityOptionDevice];
-                [ce endEncoding];
-                id<MTL4MachineLearningCommandEncoder> mle = [early_cb machineLearningCommandEncoder];
-                [mle setPipelineState:g_fg_ml_pso];
-                [mle setArgumentTable:g_fg_ml_at];
-                [g_fg_ml_at setResource:g_fg_ml_in_ten[ai].gpuResourceID atBufferIndex:0];
-                [g_fg_ml_at setResource:g_fg_ml_out_ten[ai].gpuResourceID atBufferIndex:1];
-                [mle dispatchNetworkWithIntermediatesHeap:g_fg_ml_heap];
-                [mle barrierAfterStages:MTLStageMachineLearning beforeQueueStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-                [mle endEncoding];
-                ce = [early_cb computeCommandEncoder];
-                [ce setArgumentTable:at];
-                [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
-                [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
-                [at setTexture:g_fg_me_tag.m1_rid atIndex:2];
-                [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:3];
                 [at setSamplerState:g_fg_me_samp_rid atIndex:0];
-                [at setAddress:g_fg_ml_out_buf[ai].gpuAddress atIndex:0];
+                [at setAddress:g_fg_ane_in[ane_pack_slot].gpuAddress atIndex:0];
+                [ce setComputePipelineState:g_fg_me_pso_ane_pack];
+                [ce dispatchThreadgroups:MTLSizeMake((240u + 15u) / 16u, (135u + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            }
+            MTLResourceID m1_src_rid = g_fg_me_tag.m1_rid;
+            if (ane_use_slot >= 0) {
+                // Dedicated ANE hit: skip fg_me_coarse + fg_me_refine_l1 + fg_mpp_flow_l1 on GPU!
+                [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
+                [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
+                [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:2];
+                [at setSamplerState:g_fg_me_samp_rid atIndex:0];
+                [at setAddress:g_fg_ane_out[ane_use_slot].gpuAddress atIndex:0];
                 [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
                 [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
-                [ce setComputePipelineState:g_fg_me_pso_ml_apply];
+                [ce setComputePipelineState:g_fg_me_pso_ane_unpack];
                 [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                 m1_src_rid = g_fg_me_tag.m1_ml_rid;
+                atomic_fetch_add_explicit(&g_fg_ane_hits, 1, memory_order_relaxed);
+            } else {
+                if (ane_avail) atomic_fetch_add_explicit(&g_fg_ane_misses, 1, memory_order_relaxed);
+                // Coarse block match on L2 with 10x10 cur + 20x20 motion-anchored prev TG-SRAM + 2-step diamond + parabolic fit (fixed 8x8 threadgroup)
+                [at setTexture:g_fg_me_tag.l2_rid[me_cur_slot] atIndex:0];
+                [at setTexture:g_fg_me_tag.l2_rid[me_prev_slot] atIndex:1];
+                [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
+                [at setTexture:g_fg_me_tag.m2_rid[me_have_prev_m2 ? me_prev_slot : me_cur_slot] atIndex:3];
+                [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
+                [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+                [ce setComputePipelineState:g_fg_me_pso_coarse];
+                [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[2] + 7) / 8, ((NSUInteger)me_h[2] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                // Refine on L1 with inline scene-cut & still verdict, 10x10 cur + 24x24 motion-anchored prev TG-SRAM, 2-step diamond, parabolic fit, and fused 6-ch Core AI tensor pack (fixed 8x8 threadgroup)
+                [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
+                [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
+                [at setTexture:g_fg_me_tag.m2_rid[me_cur_slot] atIndex:2];
+                [at setTexture:g_fg_me_tag.m1_rid atIndex:3];
+                [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:0];
+                [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+                [at setAddress:(use_ml ? g_fg_ml_in_buf[ai].gpuAddress : g_fg_me_tag.stat_gpu[ai]) atIndex:2];
+                [ce setComputePipelineState:g_fg_me_pso_refine];
+                [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 7) / 8, ((NSUInteger)me_h[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                if (use_mpp) {
+                    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                    [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
+                    [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
+                    [at setTexture:g_fg_me_tag.m1_rid atIndex:2];
+                    [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:3];
+                    [at setAddress:g_fg_mpp_wbuf_gpu atIndex:0];
+                    [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+                    [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
+                    [ce setComputePipelineState:g_fg_me_pso_mpp_flow];
+                    [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 7) / 8, ((NSUInteger)me_h[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    m1_src_rid = g_fg_me_tag.m1_ml_rid;
+                } else if (use_ml) {
+                    [ce barrierAfterStages:(MTLStageBlit | MTLStageDispatch) beforeQueueStages:MTLStageMachineLearning visibilityOptions:MTL4VisibilityOptionDevice];
+                    [ce endEncoding];
+                    id<MTL4MachineLearningCommandEncoder> mle = [early_cb machineLearningCommandEncoder];
+                    [mle setPipelineState:g_fg_ml_pso];
+                    [mle setArgumentTable:g_fg_ml_at];
+                    [g_fg_ml_at setResource:g_fg_ml_in_ten[ai].gpuResourceID atBufferIndex:0];
+                    [g_fg_ml_at setResource:g_fg_ml_out_ten[ai].gpuResourceID atBufferIndex:1];
+                    [mle dispatchNetworkWithIntermediatesHeap:g_fg_ml_heap];
+                    [mle barrierAfterStages:MTLStageMachineLearning beforeQueueStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                    [mle endEncoding];
+                    ce = [early_cb computeCommandEncoder];
+                    [ce setArgumentTable:at];
+                    [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:0];
+                    [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
+                    [at setTexture:g_fg_me_tag.m1_rid atIndex:2];
+                    [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:3];
+                    [at setSamplerState:g_fg_me_samp_rid atIndex:0];
+                    [at setAddress:g_fg_ml_out_buf[ai].gpuAddress atIndex:0];
+                    [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+                    [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
+                    [ce setComputePipelineState:g_fg_me_pso_ml_apply];
+                    [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                    m1_src_rid = g_fg_me_tag.m1_ml_rid;
+                }
             }
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             // L0 5-candidate SAD solve + L0 cut-guard alpha map + active-tile indirect compaction (fixed 8x8 threadgroup)
@@ -2325,6 +2431,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTLHeap> keep_ml_heap = use_ml ? g_fg_ml_heap : nil;
     id<MTLBuffer> keep_ml_in_buf = use_ml ? g_fg_ml_in_buf[ai] : nil, keep_ml_out_buf = use_ml ? g_fg_ml_out_buf[ai] : nil;
     id<MTLTensor> keep_ml_in_ten = use_ml ? g_fg_ml_in_ten[ai] : nil, keep_ml_out_ten = use_ml ? g_fg_ml_out_ten[ai] : nil;
+    id<MTLBuffer> keep_ane_in = (use_host_me && ane_pack_slot >= 0) ? g_fg_ane_in[ane_pack_slot] : nil;
+    id<MTLBuffer> keep_ane_out_p = (use_host_me && ane_pack_slot >= 0) ? g_fg_ane_out[ane_pack_slot] : nil;
+    id<MTLBuffer> keep_ane_out_u = (use_host_me && ane_use_slot >= 0) ? g_fg_ane_out[ane_use_slot] : nil;
+    if (keep_ane_in) atomic_store_explicit(&g_fg_ane_busy[ane_pack_slot], 1, memory_order_release);
     id<MTL4FXFrameInterpolator> keep_fi = fi;
     id<MTLTexture> keep_shot0 = shots[0], keep_shot1 = shots[1];
     [early_op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
@@ -2333,15 +2443,39 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         (void)keep_l0c; (void)keep_l1c; (void)keep_l2c; (void)keep_l0p; (void)keep_l1p; (void)keep_l2p; (void)keep_m2c; (void)keep_m2p; (void)keep_m1; (void)keep_m1_ml; (void)keep_m0; (void)keep_cut_l0;
         (void)keep_me_u; (void)keep_me_ind; (void)keep_me_tiles; (void)keep_cut_pso; (void)keep_mpp_wbuf;
         (void)keep_ml_pso; (void)keep_ml_heap; (void)keep_ml_in_buf; (void)keep_ml_out_buf; (void)keep_ml_in_ten; (void)keep_ml_out_ten;
-        (void)keep_shot0; (void)keep_shot1;
+        (void)keep_ane_out_u; (void)keep_shot0; (void)keep_shot1;
         if (keep_me_stat) {
             const fg_me_stat *st = (const fg_me_stat *)keep_me_stat.contents;
             int is_still = st->total_cnt > 0u && st->hi_cnt == 0u && st->nz_cnt == 0u &&
                            (float)st->sum_sad <= (float)st->total_cnt * (0.003f * 256.0f);
             atomic_store_explicit(&g_fg_me_prev_still, is_still, memory_order_relaxed);
-            if (st->cut) {
+            int is_cut = st->cut != 0u || (st->total_cnt > 0u &&
+                         ((float)st->sum_sad / ((float)st->total_cnt * 256.0f)) > 0.18f &&
+                         ((float)st->hi_cnt / (float)st->total_cnt) > 0.55f);
+            if (is_cut) {
                 atomic_store_explicit(&g_fg_cut_reset, 1, memory_order_relaxed);
                 atomic_fetch_add_explicit(&g_fg_me_cuts, 1, memory_order_relaxed);
+            }
+        }
+        if (keep_ane_in && keep_ane_out_p) {
+            if (!f.error && g_fg_ane_q && g_fg_ane_model &&
+                atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == ane_gen_snap) {
+                int pslot = ane_pack_slot;
+                uint64_t gsnap = ane_gen_snap;
+                nvn_ane_model_t *am = g_fg_ane_model;
+                dispatch_async(g_fg_ane_q, ^{ @autoreleasepool {
+                    const int ish[4] = {1, 6, 135, 240};
+                    const int osh[4] = {1, 3, 135, 240};
+                    if (atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == gsnap &&
+                        nvn_ane_eval_f16(am, keep_ane_in.contents, ish, keep_ane_out_p.contents, osh)) {
+                        if (atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == gsnap) {
+                            atomic_store_explicit(&g_fg_ane_ready_slot, pslot, memory_order_release);
+                        }
+                    }
+                    atomic_store_explicit(&g_fg_ane_busy[pslot], 0, memory_order_release);
+                } });
+            } else {
+                atomic_store_explicit(&g_fg_ane_busy[ane_pack_slot], 0, memory_order_release);
             }
         }
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
@@ -2357,6 +2491,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     }];
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
     if (gpu_gone()) {
+        if (keep_ane_in) atomic_store_explicit(&g_fg_ane_busy[ane_pack_slot], 0, memory_order_release);
         gpu_gone_skip();
         pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
         os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0;

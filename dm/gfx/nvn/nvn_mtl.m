@@ -4668,6 +4668,7 @@ static int g_fb_tiled_bar;
 static void treg_sampled_pkg_notes(void);   // below, with the texture ID cache: CPU writes to sampled packaged textures since the last submission
 static void vk_sweep(void);
 static void vc_stat(void);
+static void tex_ane_drain_ready(void);
 void mtl_sub_begin(void) {
     mtl_init(); g_sub_serial++; g_seg = 0; seg_clk_put(g_sclk); g_sclk = NULL; g_fb_tiled_bar = 0;
     if (g_sparse_kept) { g_sparse_kept = 0; nvn_dirty_tick(); }
@@ -4686,6 +4687,7 @@ void mtl_sub_begin(void) {
     up_unwire_sweep(1);   // pools only texture uploads read leave the residency set (DM_NVN_UNWIRE_UP); before g_sub_open and any lookup of this submission
     res_trickle();   // addressed pools ahead of the raw memory table (DM_NVN_RES_TRICKLE_MB)
     pkg_spare_trim();
+    tex_ane_drain_ready();
     fb_trim_idle();
     bcrt_trim_idle();
     vk_sweep();
@@ -12367,6 +12369,8 @@ static __unsafe_unretained id tex_get_for(const tex_t *t) {
     return o;
 }
 
+#include "nvn_tex_ane.inc"
+
 static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial) return nil;
@@ -12517,6 +12521,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
         NvPkgRef *r = pk->sparse ? nil : [NvPkgRef new]; if (r) r->pkg = pk;
         smu_lock(); int put = tex_put_locked(t->serial, pk, t->pool, fs); if (put && r) pkg_share_put_locked(t, fs, r); else if (!put) { pkg_wp_unheld_locked((__bridge void *)pk); obj_drop(pk); } smu_unlock();
         if (!put) put_refused(t->serial);
+        else if (!pk->sparse && !pk->view) tex_ane_maybe_enqueue(t, pk);
         return pk->view ? pk->view : pk->tex;
     }
     int stale = 0;
@@ -36330,6 +36335,14 @@ static double aa_items_frac(void) {
     return atomic_load_explicit(&g_aa_items_frac, memory_order_relaxed);
 }
 static id<MTLComputePipelineState> g_aa_ps[7];   // edges (Extra Sharp off, on), args, process (Extra Sharp off, on), apply (CONVERT off, on); written once, before g_aa_ps_state is 2
+static id<MTLComputePipelineState> g_aa_mpp_ps[4];   // Wave 50 (DM_POST_AA_MPP): cmaa2_mpp_aa specialized for (convert*2 + sharp)
+static id<MTLBuffer> g_aa_mpp_wbuf;                  // Wave 50: 3251 FP16 PostAaMppNet weights (6.5 KB)
+static int aa_mpp_on(void) {
+    if (g_aa_test_cap[0] || g_aa_test_cap[1] || g_aa_test_cap[2] || g_aa_test_slm || g_aa_test_stray) return 0;
+    const char *e = getenv("DM_POST_AA_MPP");
+    if (e && *e) return atoi(e) != 0;
+    return (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
+}
 static _Atomic int g_aa_ps_state;   // the pipelines: 0 not asked for, 1 being made (aa_pipelines_start), 2 made, -1 cannot be made
 static pthread_mutex_t g_aa_ps_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_aa_ps_cv = PTHREAD_COND_INITIALIZER;   // a capture waiting for them (aa_pipelines)
 // The seven pipelines, outside the pipeline archive like the present's own; said once either way. Runs on a background queue (aa_pipelines_start)
@@ -36347,8 +36360,31 @@ static void aa_pipelines_make(void) {
         if (!g_aa_ps[i]) why = P[i].fn;
         else if (g_aa_ps[i].maxTotalThreadsPerThreadgroup < P[i].threads) { why = P[i].fn; e = nil; }   // the threadgroup size the kernel's threadgroup memory is laid out for
     }
+    if (!why) {
+        int mpp_ok = 1;
+        id<MTLComputePipelineState> mps[4] = {nil};
+        for (int i = 0; i < 4; i++) {
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            bool c = (i >> 1) != 0, sh = (i & 1) != 0;
+            [cv setConstantValue:&c type:MTLDataTypeBool atIndex:0];
+            [cv setConstantValue:&sh type:MTLDataTypeBool atIndex:1];
+            mps[i] = host_cps_simd(lib, @"cmaa2_mpp_aa", cv, &e);
+            if (!mps[i] || mps[i].maxTotalThreadsPerThreadgroup < 128) { mpp_ok = 0; break; }
+        }
+        if (mpp_ok) {
+            id<MTLBuffer> wb = [g_dev newBufferWithBytes:k_postaa_mpp_weights_fp16
+                                                  length:sizeof(k_postaa_mpp_weights_fp16)
+                                                 options:MTLResourceStorageModeShared];
+            if (wb) {
+                wb.label = @"present edge smoothing: PostAaMppNet weights";
+                res_add(wb); res_commit();
+                for (int i = 0; i < 4; i++) g_aa_mpp_ps[i] = mps[i];
+                g_aa_mpp_wbuf = wb;
+            }
+        }
+    }
     if (why) MLOG("[RED] present edge smoothing: CMAA2's %s cannot be made (%s); the picture is shown without edge smoothing", why, e ? e.localizedDescription.UTF8String : "too few threads per threadgroup");
-    else MLOG("present edge smoothing: CMAA2's 7 compute pipelines made in %.1f ms, in the background", (now_ns() - t0) / 1e6);
+    else MLOG("present edge smoothing: CMAA2's 7 compute pipelines%s made in %.1f ms, in the background", g_aa_mpp_wbuf ? " + 1-pass MPP neural AA" : "", (now_ns() - t0) / 1e6);
     pthread_mutex_lock(&g_aa_ps_mu);
     atomic_store_explicit(&g_aa_ps_state, why ? -1 : 2, memory_order_release);   // after g_aa_ps: whoever reads 2 sees the pipelines
     pthread_cond_broadcast(&g_aa_ps_cv); pthread_mutex_unlock(&g_aa_ps_mu);
@@ -36412,6 +36448,7 @@ static int aa_make(aa_state *aa, NSUInteger tw, NSUInteger th, MTLPixelFormat tp
     if (!memcmp(key, aa->refused, sizeof key)) return 0;
     if (live && aa->tex) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
     aa_free(aa);
+    const int use_mpp = aa_mpp_on() && g_aa_mpp_ps[0] && g_aa_mpp_wbuf;
     NSUInteger stride = (tw + 1) / 2, qh = (th + 1) / 2;
     int full = atomic_load(&g_aa_items_full) || aa_items_frac() >= 1; uint64_t items = full ? (uint64_t)tw * th : (uint64_t)((double)tw * th * aa_items_frac());
     uint64_t cap[3] = {(uint64_t)tw * th / 2, MAX(items, 1), (uint64_t)stride * qh};
@@ -36422,21 +36459,29 @@ static int aa_make(aa_state *aa, NSUInteger tw, NSUInteger th, MTLPixelFormat tp
     td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
     aa->tex = [g_dev newTextureWithDescriptor:td];
     aa->raw = tpf == upf ? aa->tex : [aa->tex newTextureViewWithPixelFormat:upf];
-    aa->work = [g_dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
-    aa->ctl = [g_dev newBufferWithLength:AA_CTL_WORDS * 4 options:MTLResourceStorageModeShared];
+    if (!use_mpp) {
+        aa->work = [g_dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
+        aa->ctl = [g_dev newBufferWithLength:AA_CTL_WORDS * 4 options:MTLResourceStorageModeShared];
+    }
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 7; ad.maxTextureBindCount = 2; ad.initializeBindings = YES; NSError *e = nil;
     aa->at = [g_dev newArgumentTableWithDescriptor:ad error:&e];
-    if (!aa->tex || !aa->raw || !aa->work || !aa->ctl || !aa->at) {
+    if (!aa->tex || !aa->raw || (!use_mpp && (!aa->work || !aa->ctl)) || !aa->at) {
         memcpy(aa->refused, key, sizeof key); aa_free(aa);
-        MLOG("[RED] present edge smoothing: cannot make CMAA2's texture and buffers for %lux%lu (%.1f MB); this size is shown without it", (unsigned long)tw, (unsigned long)th, (total + tw * th * 4) / 1048576.0);
+        MLOG("[RED] present edge smoothing: cannot make %s texture and buffers for %lux%lu (%.1f MB); this size is shown without it", use_mpp ? "MPP neural AA" : "CMAA2's", (unsigned long)tw, (unsigned long)th, ((use_mpp ? 0 : total) + tw * th * 4) / 1048576.0);
         return 0;
     }
-    memset(aa->ctl.contents, 0, AA_CTL_WORDS * 4);   // the counters start at 0; cmaa2_args clears them after each run
-    aa->tex.label = @"present edge smoothing"; aa->work.label = @"present edge smoothing: CMAA2 lists"; aa->ctl.label = @"present edge smoothing: CMAA2 control";
-    res_add(aa->tex); res_add(aa->work); res_add(aa->ctl); res_commit();
+    if (aa->ctl) memset(aa->ctl.contents, 0, AA_CTL_WORDS * 4);   // the counters start at 0; cmaa2_args clears them after each run
+    aa->tex.label = @"present edge smoothing";
+    res_add(aa->tex);
+    if (aa->work) { aa->work.label = @"present edge smoothing: CMAA2 lists"; res_add(aa->work); }
+    if (aa->ctl) { aa->ctl.label = @"present edge smoothing: CMAA2 control"; res_add(aa->ctl); }
+    res_commit();
     aa->w = tw; aa->h = th; aa->pf = tpf; aa->items_full = full; for (int i = 0; i < 3; i++) aa->cap[i] = (uint32_t)cap[i];
-    if (live) MLOG("present edge smoothing: CMAA2 for window textures of %lux%lu, %.1f MB (%s; blend items for %.0f %% of the pixels)", (unsigned long)tw, (unsigned long)th, (total + aa->tex.allocatedSize) / 1048576.0,
-                   tpf != upf ? "an sRGB swapchain: smoothed in linear light" : "smoothed as the swapchain stores it", 100.0 * cap[1] / ((double)tw * th));
+    if (live) {
+        if (use_mpp) MLOG("present edge smoothing: 1-pass MPP neural AA for window textures of %lux%lu, %.1f MB (0 MB CMAA2 list buffers; %s)", (unsigned long)tw, (unsigned long)th, aa->tex.allocatedSize / 1048576.0, tpf != upf ? "sRGB linear-light" : "UNORM");
+        else MLOG("present edge smoothing: CMAA2 for window textures of %lux%lu, %.1f MB (%s; blend items for %.0f %% of the pixels)", (unsigned long)tw, (unsigned long)th, (total + aa->tex.allocatedSize) / 1048576.0,
+                  tpf != upf ? "an sRGB swapchain: smoothed in linear light" : "smoothed as the swapchain stores it", 100.0 * cap[1] / ((double)tw * th));
+    }
     return 1;
 }
 static int aa_srgb(MTLPixelFormat pf) { return pf == MTLPixelFormatRGBA8Unorm_sRGB || pf == MTLPixelFormatBGRA8Unorm_sRGB; }
@@ -36460,8 +36505,31 @@ static id<MTLTexture> aa_encode(aa_state *aa, id<MTL4CommandBuffer> cb, id<MTLTe
     // An sRGB swapchain: the live present passes the swapchain texture, a capture its UNORM view (present_offscreen_m4), whose parent is the swapchain texture
     int srgb = aa_srgb(src.pixelFormat) || (src.parentTexture && aa_srgb(src.parentTexture.pixelFormat));
     MTLPixelFormat tpf = !srgb ? upf : upf == MTLPixelFormatRGBA8Unorm ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm_sRGB;
-    if ((!aa->tex || aa->w != raw.width || aa->h != raw.height || aa->pf != tpf || (!aa->items_full && atomic_load(&g_aa_items_full))) && !aa_make(aa, raw.width, raw.height, tpf, upf, live)) { aa_outcome(live, DM_AA_FAILED); return nil; }   // a blend items list that ran full: made again at one per pixel
+    const int use_mpp = aa_mpp_on() && g_aa_mpp_ps[0] && g_aa_mpp_wbuf;
+    if ((!aa->tex || aa->w != raw.width || aa->h != raw.height || aa->pf != tpf || (!use_mpp && (!aa->work || (!aa->items_full && atomic_load(&g_aa_items_full))))) && !aa_make(aa, raw.width, raw.height, tpf, upf, live)) { aa_outcome(live, DM_AA_FAILED); return nil; }   // a blend items list that ran full: made again at one per pixel
     NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3], px = MIN((NSUInteger)FX_PAD, aa->w - cw), py = MIN((NSUInteger)FX_PAD, aa->h - ch);
+    int sharp = mode == AA_EDGE_SHARP;
+    if (use_mpp) {
+        uint32_t *k = (uint32_t *)((float *)uvb.contents + AA_UV);   // cmaa2.metal AaMppParams
+        k[0] = (uint32_t)cx; k[1] = (uint32_t)cy; k[2] = (uint32_t)cw; k[3] = (uint32_t)ch;
+        k[4] = (uint32_t)px; k[5] = (uint32_t)py; k[6] = 0u; k[7] = 0u;
+        id<MTLTexture> mpp_src = (srgb && !aa_srgb(src.pixelFormat) && src.parentTexture && aa_srgb(src.parentTexture.pixelFormat)) ? src.parentTexture : src;
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) { aa_outcome(live, DM_AA_FAILED); RED_ONCE(166, "present edge smoothing: no compute encoder; the picture is shown without it"); return nil; }
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:resource_vis()];
+        id<MTL4ArgumentTable> at = aa->at;
+        [ce setArgumentTable:at];
+        [at setTexture:mpp_src.gpuResourceID atIndex:0];
+        [at setTexture:aa->raw.gpuResourceID atIndex:1];
+        [at setAddress:uvb.gpuAddress + AA_UV * sizeof(float) atIndex:0];
+        [at setAddress:g_aa_mpp_wbuf.gpuAddress atIndex:1];
+        [ce setComputePipelineState:g_aa_mpp_ps[srgb * 2 + sharp]];
+        [ce dispatchThreadgroups:MTLSizeMake((cw + 7) / 8, (ch + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce endEncoding];
+        aa_outcome(live, DM_AA_RAN);
+        return aa->raw;
+    }
     uint32_t *k = (uint32_t *)((float *)uvb.contents + AA_UV);   // cmaa2.metal Aa
     k[0] = (uint32_t)cw; k[1] = (uint32_t)ch; k[2] = (uint32_t)(cw + 1) / 2; k[3] = aa->cap[0]; k[4] = aa->cap[1]; k[5] = aa->cap[2]; k[6] = (uint32_t)px; k[7] = (uint32_t)py;
     k[8] = g_aa_test_slm ? g_aa_test_slm : 768; k[9] = g_aa_test_stray;   // cmaa2.metal takes at most its CMAA2_BLEND_ITEM_SLM_SIZE
@@ -36481,7 +36549,6 @@ static id<MTLTexture> aa_encode(aa_state *aa, id<MTL4CommandBuffer> cb, id<MTLTe
     [at setTexture:aa->tex.gpuResourceID atIndex:0]; [at setTexture:aa->raw.gpuResourceID atIndex:1];
     [at setAddress:uvb.gpuAddress + AA_UV * sizeof(float) atIndex:0]; [at setAddress:c atIndex:1];
     [at setAddress:w + aa->off[0] atIndex:2]; [at setAddress:w + aa->off[1] atIndex:3]; [at setAddress:w + aa->off[2] atIndex:4]; [at setAddress:w + aa->off[3] atIndex:5]; [at setAddress:w + aa->off[4] atIndex:6];
-    int sharp = mode == AA_EDGE_SHARP;
     [ce setComputePipelineState:g_aa_ps[sharp]];   // each thread a 2x2 quad, 14x14 of each 16x16 threadgroup's quads its own
     [ce dispatchThreadgroups:MTLSizeMake((cw + 27) / 28, (ch + 27) / 28, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -36703,7 +36770,7 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
         int fxw = !is_hdr_src && fx ? (fxm != UP_METALFX ? DM_FX_OFF : fx_why(vp, r[2], r[3])) : DM_FX_OFF;
         int want_fx = !is_hdr_src && fx && fxw == DM_FX_UPSCALED;
         if (!want_aa && !want_fx) {
-            if (aa) aa_outcome(live, DM_AA_OFF);
+            if (aa) aa_outcome(live, (is_hdr_src && aa_mode(live) != AA_OFF) ? DM_AA_FORMAT : DM_AA_OFF);
             if (fx) atomic_store_explicit(&g_fx_why, fxw, memory_order_relaxed);
             if (present_direct_srgb_rid(src, uvb, &tex_pf, &trid)) {
                 tw = src.width; th = src.height;
@@ -36716,7 +36783,7 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
     }
     if (!direct_live) {
         tex = present_raw_src(src);
-        smooth = (!is_hdr_src && aa) ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
+        smooth = aa ? aa_encode(aa, cb, src, tex, r, uvb, live) : nil;
         if (smooth) { tex = smooth; r[0] = r[1] = 0; }   // the smoothed crop, at the origin of a texture of the window texture's size
         MTLPixelFormat fx_pf = (dst_pf == MTLPixelFormatRGBA16Float) ? MTLPixelFormatRGBA16Float
                              : (dst_pf == MTLPixelFormatBGR10A2Unorm || dst_pf == MTLPixelFormatRGB10A2Unorm || dst_pf == MTLPixelFormatBGR10_XR) ? MTLPixelFormatBGR10A2Unorm

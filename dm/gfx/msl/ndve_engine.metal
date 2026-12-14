@@ -304,3 +304,61 @@ kernel void cmp_img(texture2d<float, access::read> a [[texture(0)]], texture2d<f
     const float m = max(max(d.x, d.y), max(d.z, d.w));
     if (m != 0.0f) { atomic_fetch_add_explicit(&n[0], 1u, memory_order_relaxed); atomic_fetch_max_explicit(&n[1], uint(rint(m * 1023.0f)), memory_order_relaxed); }
 }
+
+// Wave 50 (DM_NDVE_ANE / DM_NDVE_ENGINE=ane): pack 1920x1080 RGBA8 movie frame into NCHW [1, 16, 540, 960] FP16
+// for dedicated Apple Neural Engine execution of nn::ndve's 12-layer U-Net.
+kernel void pack_ane_input(texture2d<float, access::read> img [[texture(0)]],
+                           device half *out [[buffer(1)]],
+                           constant LayerArgs &a [[buffer(4)]],
+                           uint2 g [[thread_position_in_grid]]) {
+    if (g.x >= a.W || g.y >= a.H) return;
+    const ulong plane = (ulong)a.W * (ulong)a.H;
+    const ulong idx = (ulong)g.y * (ulong)a.W + (ulong)g.x;
+    for (uint s = 0u; s < 4u; s++) {
+        const float4 v = img.read(uint2(2u * g.x + (s & 1u), 2u * g.y + (s >> 1u)));
+        const ulong c0 = (ulong)(4u * s);
+        out[(c0 + 0u) * plane + idx] = half(v.x);
+        out[(c0 + 1u) * plane + idx] = half(v.y);
+        out[(c0 + 2u) * plane + idx] = half(v.z);
+        out[(c0 + 3u) * plane + idx] = half(v.w);
+    }
+}
+
+// Wave 50: unpack NCHW [1, 16, 540, 960] FP16 U-Net residual delta (with bias already folded by CoreML c12)
+// using out_16's exact channel mapping (2*s, 2*s+1, 8+2*s, 9+2*s).
+// flags bit 0 = 1: exact synchronous mode (gate = 1.0f); bit 0 = 0: pipelined t-1 temporal coherence cut gate
+// so scene cuts produce zero ghosting.
+kernel void unpack_ane_out(texture2d<float, access::read> rgba_cur [[texture(0)]],
+                           texture2d<float, access::read> rgba_ref [[texture(1)]],
+                           texture2d<float, access::write> dst [[texture(2)]],
+                           device const half *ane_delta [[buffer(0)]],
+                           constant uint &flags [[buffer(1)]],
+                           constant LayerArgs &a [[buffer(4)]],
+                           uint2 g [[thread_position_in_grid]]) {
+    if (g.x >= a.W || g.y >= a.H) return;
+    float4 cur[4];
+    float max_diff = 0.0f;
+    for (uint s = 0u; s < 4u; s++) {
+        const uint2 p = uint2(2u * g.x + (s & 1u), 2u * g.y + (s >> 1u));
+        cur[s] = rgba_cur.read(p);
+        if ((flags & 1u) == 0u) {
+            const float3 diff = abs(cur[s].xyz - rgba_ref.read(p).xyz);
+            max_diff = max(max_diff, max(diff.x, max(diff.y, diff.z)));
+        }
+    }
+    const float gate = (flags & 1u) != 0u ? 1.0f : clamp(1.0f - 8.0f * max_diff, 0.0f, 1.0f);
+    const ulong plane = (ulong)a.W * (ulong)a.H;
+    const ulong idx = (ulong)g.y * (ulong)a.W + (ulong)g.x;
+    for (uint s = 0u; s < 4u; s++) {
+        const uint n0 = 2u * s;
+        const uint n1 = 8u + 2u * s;
+        const float4 d = float4(
+            float(ane_delta[(ulong)n0 * plane + idx]),
+            float(ane_delta[(ulong)(n0 + 1u) * plane + idx]),
+            float(ane_delta[(ulong)n1 * plane + idx]),
+            float(ane_delta[(ulong)(n1 + 1u) * plane + idx])
+        );
+        const uint2 p = uint2(2u * g.x + (s & 1u), 2u * g.y + (s >> 1u));
+        dst.write(cur[s] + d * gate, p);
+    }
+}

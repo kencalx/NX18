@@ -957,17 +957,83 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK(fabsf(px_sc_pw[0] - px_pw[0]) < 1e-3f && fabsf(px_sc_hi[0] - px_hi[0]) < 1e-3f, "fs_hdr_to_sdr scRGB mode matches PQ paper-white & 1000-nit tone curve");
     free(pq_in); free(sc_in); free(sdr_out); free(sdr_rcas_out); free(sdr_sc_out);
 
+    // ---- Test 13 (Wave 50): Async t-1 Dedicated ANE Execution (DM_AUTOHDR_ANE=1) ----
+    {
+        autohdr_neural_trim(1);
+        setenv("DM_AUTO_HDR", "2", 1);
+        setenv("DM_AUTOHDR_MPP", "1", 1);
+        setenv("DM_AUTOHDR_ANE", "1", 1);
+
+        // Reference GPU MPP output on tex_em (frame 0 warms up async ANE load and runs GPU MPP)
+        float *out_ane_ref = (float *)calloc(4u * W * H, sizeof(float));
+        run_autohdr_and_present(tex_em, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_ane_ref, NULL);
+        for (int wait_i = 0; wait_i < 200 && atomic_load(&g_ah_ane_state) == 1; wait_i++) {
+            usleep(5000);
+        }
+        CHECK(atomic_load(&g_ah_ane_state) == 2, "W50-3 AutoHdrGainNet (w6_pal) loaded on dedicated ANE");
+
+        // Feed one frame to populate ANE async ring via autohdr_neural_note_done, wait for ANE worker
+        run_autohdr_and_present(tex_em, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+        for (int wait_i = 0; wait_i < 100 && atomic_load(&g_ah_ane_ready_slot) < 0; wait_i++) {
+            usleep(2000);
+        }
+        CHECK(atomic_load(&g_ah_ane_ready_slot) >= 0, "W50-3 async ANE evaluation completed from autohdr_neural_note_done");
+
+        uint64_t ane_h0 = atomic_load(&g_ah_ane_hits);
+        uint64_t mpp_d0 = atomic_load(&g_ah_mpp_dispatches);
+        id<MTLTexture> g_ane_hit = run_autohdr_and_present(tex_em, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+        CHECK(g_ane_hit != nil, "W50-3 steady-state ANE hit produced valid gain texture");
+        CHECK(atomic_load(&g_ah_ane_hits) > ane_h0, "W50-3 steady-state engaged dedicated ANE (g_ah_ane_hits > 0)");
+        CHECK(atomic_load(&g_ah_mpp_dispatches) == mpp_d0, "W50-3 steady-state ANE hit skipped GPU autohdr_mpp_gain");
+
+        double sq_ane = 0.0;
+        for (size_t i = 0; i < 4u * W * H; i += 4u) {
+            for (int c = 0; c < 3; c++) {
+                double d = (double)out_neur[i + (size_t)c] - (double)out_ane_ref[i + (size_t)c];
+                sq_ane += d * d;
+            }
+        }
+        double mse_ane = sq_ane / (double)(3u * W * H);
+        double psnr_ane = mse_ane > 1e-12 ? 10.0 * log10(9.0 / mse_ane) : 99.0;
+        float ane_em = region_mean_y(out_neur, W, 624, 464, 656, 496);
+        float ane_hud = region_mean_y(out_neur, W, 132, 88, 204, 112);
+
+        // Verify P5R/P4G 2D portrait zero-blotch invariance under steady-state ANE execution (fresh scene cut -> settle -> ANE hit)
+        autohdr_neural_trim(1);
+        run_autohdr_and_present(tex_torture, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+        for (int wait_i = 0; wait_i < 100 && atomic_load(&g_ah_ane_ready_slot) < 0; wait_i++) {
+            usleep(2000);
+        }
+        uint64_t ane_h_p5r0 = atomic_load(&g_ah_ane_hits);
+        run_autohdr_and_present(tex_torture, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+        CHECK(atomic_load(&g_ah_ane_hits) > ane_h_p5r0, "W50-3 P5R/P4G portrait frame ran on dedicated ANE");
+        float a_txt_m, a_txt_mn, a_txt_mx, a_eye_m, a_eye_mn, a_eye_mx, a_face_m, a_face_mn, a_face_mx;
+        region_boost_stats(out_neur, img_torture, W, 1430, 700, 1600, 775, 0.80f, &a_txt_m, &a_txt_mn, &a_txt_mx);
+        region_boost_stats(out_neur, img_torture, W, 480, 505, 640, 675, 0.80f, &a_eye_m, &a_eye_mn, &a_eye_mx);
+        region_boost_stats(out_neur, img_torture, W, 870, 420, 1170, 620, 0.45f, &a_face_m, &a_face_mn, &a_face_mx);
+        float a_lamp_y = region_mean_y(out_neur, W, 224, 244, 256, 276);
+        printf("[W50-3 ANE] psnr=%.2f dB em=%.3fx hud=%.3fx | P5R/P4G ANE: plaque=%.3f eye=%.3f face=%.3f lamp=%.3f | hits=%llu fb=%llu\n",
+               psnr_ane, ane_em, ane_hud, a_txt_mx, a_eye_mx, a_face_mx, a_lamp_y,
+               (unsigned long long)atomic_load(&g_ah_ane_hits), (unsigned long long)atomic_load(&g_ah_ane_fallbacks));
+        CHECK(psnr_ane > 45.0, "W50-3 ANE steady-state PSNR > 45 dB vs GPU MPP");
+        CHECK(ane_em > 1.60f && ane_hud <= 1.15f, "W50-3 ANE boosts emissive > 1.6x while pinning HUD <= 1.15x");
+        CHECK(a_txt_mx <= 1.10f && a_eye_mx <= 1.08f && a_face_mx <= 1.08f && a_lamp_y > 1.75f,
+              "W50-3 ANE preserves P5R/P4G portrait zero-blotch invariance");
+        free(out_ane_ref);
+        setenv("DM_AUTOHDR_ANE", "0", 1);
+    }
+
     // Deferred trim (bg == 0) + release_idle + immediate bg trim check
     autohdr_neural_trim(0);
     CHECK(atomic_load(&g_ah_trim_pending) == 1 && g_ah_feat0 != nil && g_ah_gain[0] != nil,
           "autohdr_neural_trim(0) defers release instead of freeing in-flight resources");
     autohdr_neural_release_idle();
-    CHECK(atomic_load(&g_ah_trim_pending) == 0 && g_ah_feat0 == nil && g_ah_coarse == nil && g_ah_gain_raw == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil,
+    CHECK(atomic_load(&g_ah_trim_pending) == 0 && g_ah_feat0 == nil && g_ah_coarse == nil && g_ah_gain_raw == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil && g_ah_ane_in[0] == nil && g_ah_ane_out[0] == nil,
           "autohdr_neural_release_idle() releases all scratch textures/buffers/heaps once pending");
     id<MTLTexture> g_after_idle = run_autohdr_and_present(tex_em, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
     CHECK(g_after_idle != nil, "neural Auto-HDR re-allocates cleanly after autohdr_neural_release_idle()");
     autohdr_neural_trim(1);
-    CHECK(g_ah_feat0 == nil && g_ah_coarse == nil && g_ah_gain_raw == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil,
+    CHECK(g_ah_feat0 == nil && g_ah_coarse == nil && g_ah_gain_raw == nil && g_ah_gain[0] == nil && g_ah_gain[1] == nil && g_ah_gain_off == nil && g_ah_ml_heap == nil && g_ah_ane_in[0] == nil && g_ah_ane_out[0] == nil,
           "autohdr_neural_trim(1) releases all scratch textures/buffers/heaps immediately");
 
     free(img_em); free(img_em_dim); free(img_snow); free(img_dark); free(img_torture); free(out_neur); free(out_curv);
@@ -1057,7 +1123,7 @@ class TestW48NeuralAutoHdrStatic(unittest.TestCase):
         ):
             self.assertIn(sym, inc, f"Missing W48-2 v2 symbol {sym} in nvn_autohdr.inc")
         dm_vars = set(re.findall(r'"(DM_[A-Z0-9_]+)"', inc))
-        allowed = {"DM_AUTO_HDR", "DM_PRESET", "DM_AUTOHDR_MPP"}
+        allowed = {"DM_AUTO_HDR", "DM_PRESET", "DM_AUTOHDR_MPP", "DM_AUTOHDR_ANE"}
         self.assertTrue(dm_vars.issubset(allowed), f"Disallowed DM_* env vars in nvn_autohdr.inc: {dm_vars - allowed}")
 
 
@@ -1086,8 +1152,11 @@ class TestW48NeuralAutoHdrDarwin(unittest.TestCase):
                 f"-I{NVN_DIR}",
                 "-o", str(exe),
                 str(src_m),
+                str(NVN_DIR / "nvn_ane.m"),
                 "-framework", "Metal",
                 "-framework", "Foundation",
+                "-framework", "CoreML",
+                "-framework", "IOSurface",
             ]
             cc_res = subprocess.run(cc_cmd, capture_output=True, text=True)
             self.assertEqual(cc_res.returncode, 0, f"ObjC harness compile failed:\n{cc_res.stderr}")

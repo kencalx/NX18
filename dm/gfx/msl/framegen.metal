@@ -1662,12 +1662,12 @@ kernel void fg_mpp_flow_l1(
     return;
   }
 
-  // Threadgroup SRAM receptive-field pyramid (~12.3 KB; X width padded to 16 so execution_simdgroups<4>
-  // MPPTensorOpsConvolution2d dest width is a multiple of 8 on Apple Silicon Metal 4.1).
+  // Threadgroup SRAM receptive-field pyramid (~14.3 KB; X width & Y height padded to 16 so execution_simdgroups<4>
+  // MPPTensorOpsConvolution2d dest/source tensors never overread past row 11 on Apple Silicon Metal 4.1).
   threadgroup half tg_luma[16][16];
   threadgroup half2 tg_bm[8][8];
   threadgroup half in_tg[15 * 16 * 6];
-  threadgroup half h1_tg[12 * 16 * 16];
+  threadgroup half h1_tg[16 * 16 * 16];
   threadgroup half h2_tg[8 * 8 * 16];
   threadgroup half tg_c1b[16];
   threadgroup half tg_head_w[67];
@@ -1793,15 +1793,15 @@ kernel void fg_mpp_flow_l1(
   op1.run(t_in, t_w1, t_h1);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Add c1.bias + SiLU and zero out-of-image pixels [tx0-2..tx0+9] x [ty0-2..ty0+9] (and cols 12..15)
-  for (uint idx = li; idx < 12u * 16u * 16u; idx += 128u) {
+  // Add c1.bias + SiLU and zero out-of-image pixels [tx0-2..tx0+9] x [ty0-2..ty0+9], cols 12..15, and guard rows 12..15
+  for (uint idx = li; idx < 16u * 16u * 16u; idx += 128u) {
     uint p_idx = idx >> 4u;
     uint ch = idx & 15u;
     uint ly = p_idx >> 4u;
     uint lx = p_idx & 15u;
     int gx = tx0 - 2 + int(lx);
     int gy = ty0 - 2 + int(ly);
-    if (lx < 12u && gx >= 0 && gx < iw1 && gy >= 0 && gy < ih1) {
+    if (ly < 12u && lx < 12u && gx >= 0 && gx < iw1 && gy >= 0 && gy < ih1) {
       float v = float(h1_tg[idx]) + float(tg_c1b[ch]);
       h1_tg[idx] = half(v / (1.0f + exp(-v)));
     } else {
@@ -1810,14 +1810,16 @@ kernel void fg_mpp_flow_l1(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 4. MPP Layer 2: Conv2d 16->16, 3x3, dilation=2, [12x16x16] -> [8x8x16]
+  // 4. MPP Layer 2: Conv2d 16->16, 3x3, dilation=2, [16x16x16] (12 valid rows + 4 zero guard rows) -> [8x8x16]
+  auto t_h1_pad = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
+      h1_tg, dextents<int, 4>(16, 16, 16, 1));
   auto t_w2 = tensor<device half, dextents<int, 4>, tensor_inline>(
       w_buf + 880u, dextents<int, 4>(16, 16, 3, 3));
   auto t_h2 = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
       h2_tg, dextents<int, 4>(16, 8, 8, 1));
   constexpr auto desc2 = mpp::tensor_ops::convolution2d_descriptor(
       int4(16, 8, 8, 1),
-      int4(16, 16, 12, 1),
+      int4(16, 16, 16, 1),
       int2(3, 3),
       mpp::tensor_ops::convolution2d_activation_layout::nhwc,
       mpp::tensor_ops::convolution2d_weights_layout::hwio,
@@ -1828,7 +1830,7 @@ kernel void fg_mpp_flow_l1(
       mpp::tensor_ops::convolution2d_descriptor::mode::multiply);
   mpp::tensor_ops::convolution2d<desc2, execution_simdgroups<4>> op2;
   op2.set_offsets(int2(2, 2));
-  op2.run(t_h1, t_w2, t_h2);
+  op2.run(t_h1_pad, t_w2, t_h2);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // 5. Fused c2.bias + SiLU + 1x1 c3 + static-HUD/negligible check on lanes 0..63 ONLY (zero duplicate reads/MLP on 64..127),
@@ -1910,4 +1912,130 @@ kernel void fg_mpp_matmul16x16(
   constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 16, 16);
   mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
   op.run(tA, tB, tC);
+}
+
+// Wave 50 (DM_FRAMEGEN_ANE): pack prev_l1 + cur_l1 into static NCHW [1, 6, 135, 240] FP16
+// (prev Y/gx/gy in ch 0..2, cur Y/gx/gy in ch 3..5) for dedicated Apple Neural Engine optical flow.
+kernel void fg_ane_pack_l1(
+    texture2d<half, access::sample> cur_l1 [[texture(0)]],
+    texture2d<half, access::sample> prev_l1 [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    device half *ane_in [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  constexpr uint AW = 240u;
+  constexpr uint AH = 135u;
+  if (gid.x >= AW || gid.y >= AH) return;
+  const float2 du = float2(1.0f / float(AW), 0.0f);
+  const float2 dv = float2(0.0f, 1.0f / float(AH));
+  const float2 uv = (float2(gid) + 0.5f) * float2(du.x, dv.y);
+
+  const float py  = float(prev_l1.sample(samp, uv, level(0.0f)).x);
+  const float pgx = 0.5f * (float(prev_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                            float(prev_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+  const float pgy = 0.5f * (float(prev_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                            float(prev_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+
+  const float cy  = float(cur_l1.sample(samp, uv, level(0.0f)).x);
+  const float cgx = 0.5f * (float(cur_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                            float(cur_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+  const float cgy = 0.5f * (float(cur_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                            float(cur_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+
+  const ulong plane = (ulong)(AW * AH);
+  const ulong idx = (ulong)gid.y * (ulong)AW + (ulong)gid.x;
+  ane_in[0u * plane + idx] = half(cy);
+  ane_in[1u * plane + idx] = half(cgx);
+  ane_in[2u * plane + idx] = half(cgy);
+  ane_in[3u * plane + idx] = half(py);
+  ane_in[4u * plane + idx] = half(pgx);
+  ane_in[5u * plane + idx] = half(pgy);
+}
+
+// Wave 50 (DM_FRAMEGEN_ANE): unpack dedicated ANE [1, 3, 135, 240] FP16 optical flow (vx_norm, vy_norm, conf)
+// into L1 RG16Float motion field + populate FgMeStatMut scene-cut/still counters + HUD guard.
+kernel void fg_ane_unpack_m1(
+    texture2d<half, access::read> cur_l1 [[texture(0)]],
+    texture2d<half, access::sample> prev_l1 [[texture(1)]],
+    texture2d<half, access::write> m1_out [[texture(2)]],
+    sampler samp [[sampler(0)]],
+    device const half *ane_out [[buffer(0)]],
+    constant FgMeParams &p [[buffer(1)]],
+    device FgMeStatMut *stat [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint sl [[thread_index_in_simdgroup]]) {
+  constexpr uint AW = 240u;
+  constexpr uint AH = 135u;
+  constexpr ulong plane = (ulong)(AW * AH);
+  const bool valid = (gid.x < p.w1 && gid.y < p.h1);
+
+  uint my_sad = 0u, my_hi = 0u, my_tot = 0u, my_nz = 0u;
+  if (valid) {
+    const float sx = float(AW) / float(p.w1);
+    const float sy = float(AH) / float(p.h1);
+    const float fx = clamp((float(gid.x) + 0.5f) * sx - 0.5f, 0.0f, float(AW - 1u));
+    const float fy = clamp((float(gid.y) + 0.5f) * sy - 0.5f, 0.0f, float(AH - 1u));
+    const uint x0 = uint(floor(fx)), y0 = uint(floor(fy));
+    const uint x1 = min(x0 + 1u, AW - 1u), y1 = min(y0 + 1u, AH - 1u);
+    const float tx = fx - float(x0), ty = fy - float(y0);
+
+    const ulong i00 = (ulong)y0 * (ulong)AW + (ulong)x0;
+    const ulong i10 = (ulong)y0 * (ulong)AW + (ulong)x1;
+    const ulong i01 = (ulong)y1 * (ulong)AW + (ulong)x0;
+    const ulong i11 = (ulong)y1 * (ulong)AW + (ulong)x1;
+    const float w00 = (1.0f - tx) * (1.0f - ty);
+    const float w10 = tx * (1.0f - ty);
+    const float w01 = (1.0f - tx) * ty;
+    const float w11 = tx * ty;
+
+    const float vx_n = w00 * float(ane_out[i00]) + w10 * float(ane_out[i10]) +
+                       w01 * float(ane_out[i01]) + w11 * float(ane_out[i11]);
+    const float vy_n = w00 * float(ane_out[plane + i00]) + w10 * float(ane_out[plane + i10]) +
+                       w01 * float(ane_out[plane + i01]) + w11 * float(ane_out[plane + i11]);
+    const float cl   = w00 * float(ane_out[2u * plane + i00]) + w10 * float(ane_out[2u * plane + i10]) +
+                       w01 * float(ane_out[2u * plane + i01]) + w11 * float(ane_out[2u * plane + i11]);
+
+    const float conf = 1.0f / (1.0f + exp(-clamp(cl, -8.0f, 8.0f)));
+    // FgAneFlowNet predicts pan (prev = cur(x + pan)) scaled by 1/16; MetalFX backward MV (prev(x + mv) = cur(x)) is -pan.
+    float2 mv = float2(-vx_n * 16.0f * (float(p.w1) / float(AW)),
+                       -vy_n * 16.0f * (float(p.h1) / float(AH))) * conf;
+    if (!isfinite(mv.x) || !isfinite(mv.y)) mv = float2(0.0f);
+    mv = clamp(mv, float2(-12.0f), float2(12.0f));
+
+    // HUD guard & scene-cut/still stat accumulation matching fg_me_coarse
+    half3 r0, r1, r2;
+    fg_load3x3(cur_l1, int2(gid), int(p.w1), int(p.h1), r0, r1, r2);
+    const float cur_y = float(r1.y);
+    const float prev_y0 = float(prev_l1.read(gid).x);
+    const float dc0 = fabs(cur_y - prev_y0);
+    const half rmax = max(max(r0.x, max(r0.y, r0.z)), max(max(r1.x, max(r1.y, r1.z)), max(r2.x, max(r2.y, r2.z))));
+    const half rmin = min(min(r0.x, min(r0.y, r0.z)), min(min(r1.x, min(r1.y, r1.z)), min(r2.x, min(r2.y, r2.z))));
+    const float contrast = float(rmax - rmin);
+    if (dc0 <= 0.006f && contrast >= 0.18f) {
+      mv = float2(0.0f);
+    }
+
+    const float2 inv_sz = float2(1.0f / float(p.w1), 1.0f / float(p.h1));
+    const float err = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid) + mv, inv_sz);
+    const float err0 = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid), inv_sz);
+    if (err0 + 0.002f < err) {
+      mv = float2(0.0f);
+    }
+    const float best_err = min(err, err0);
+    my_sad = uint(clamp(best_err * 256.0f, 0.0f, 255.0f));
+    my_hi = (best_err > 0.18f) ? 1u : 0u;
+    my_tot = 1u;
+    my_nz = (fabs(mv.x) + fabs(mv.y) > 0.125f) ? 1u : 0u;
+
+    m1_out.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
+  }
+  const uint s_sad = simd_sum(my_sad);
+  const uint s_hi  = simd_sum(my_hi);
+  const uint s_tot = simd_sum(my_tot);
+  const uint s_nz  = simd_sum(my_nz);
+  if (sl == 0u && s_tot > 0u) {
+    atomic_fetch_add_explicit(&stat->sum_sad, s_sad, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stat->hi_cnt, s_hi, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stat->total_cnt, s_tot, memory_order_relaxed);
+    if (s_nz > 0u) atomic_fetch_add_explicit(&stat->nz_cnt, s_nz, memory_order_relaxed);
+  }
 }
