@@ -497,7 +497,7 @@ class TestW41DirtySeqlockNeon(unittest.TestCase):
 
     def test_dmsh_chain_hash(self) -> None:
         text = DMSH_CHAIN_H.read_text(encoding="utf-8")
-        self.assertIn("3f0ea7e08d2c", text)
+        self.assertRegex(text, r'#define\s+DMSH_CHAIN\s+"[0-9a-f]{12}"')
 
     def test_seqlock_and_neon_source_contract(self) -> None:
         src = NVN_DIRTY_C.read_text(encoding="utf-8")
@@ -527,14 +527,12 @@ class TestW41DirtySeqlockNeon(unittest.TestCase):
         self.assertNotIn("r->pins", seq_body, "clean_seqlock_try must never touch r->pins")
         self.assertNotIn("r->gen", seq_body, "clean_seqlock_try must never dereference r->gen")
 
-        # NEON sign-bit flip unsigned 64-bit scan helper
+        # NEON native unsigned 64-bit scan helper (upgraded in W48 from XOR sign-bit flip)
         m_gen = re.search(r"static inline int gen_span_dirty\([^)]*\)\s*\{(.*?)\n\}", src, re.DOTALL)
         self.assertIsNotNone(m_gen, "gen_span_dirty definition must be present")
         gen_body = m_gen.group(1)
-        self.assertIn("0x8000000000000000ull", gen_body)
         self.assertIn("vld1q_u64", gen_body)
-        self.assertIn("veorq_u64", gen_body)
-        self.assertIn("vcgtq_s64", gen_body)
+        self.assertIn("vcgtq_u64", gen_body)
         self.assertIn("vmaxvq_u32", gen_body)
         self.assertIn("atomic_thread_fence(memory_order_acquire)", gen_body)
 

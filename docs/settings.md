@@ -4,7 +4,7 @@ The screen before the game starts shows the settings the game supports. A settin
 
 - [Tested defaults](#tested-defaults)
 - [Greyed-out settings](#greyed-out-settings)
-- [Game](#game): [Frame rate](#frame-rate), [High frame rate and Ultrawide](#high-frame-rate-and-ultrawide), [Render scale](#render-scale), [Console mode](#console-mode), [Upscaling](#upscaling), [Sharpening](#sharpening), [Anti-aliasing](#anti-aliasing), [Game's upscaler](#games-upscaler), [Game language](#game-language), [Picture](#picture), [Vitals](#vitals)
+- [Game](#game): [Frame rate](#frame-rate), [High frame rate and Ultrawide](#high-frame-rate-and-ultrawide), [Render scale](#render-scale), [Console mode](#console-mode), [Upscaling](#upscaling), [Sharpening](#sharpening), [Anti-aliasing](#anti-aliasing), [Game's upscaler](#games-upscaler), [Frame generation](#frame-generation), [HDR & Display P3](#hdr--display-p3), [Game language](#game-language), [Picture](#picture), [Vitals](#vitals)
 - [Controls](#controls): [Use for all my games](#use-for-all-my-games), [Button layout](#button-layout), [Swap sticks](#swap-sticks), [Invert camera](#invert-camera), [Stick dead zone](#stick-dead-zone), [Motion controls](#motion-controls), [Motion sensitivity](#motion-sensitivity), [Touch control size](#touch-control-size), [Touch control opacity](#touch-control-opacity), [Touch feedback](#touch-feedback), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
 - [Troubleshooting](#troubleshooting): [Frame buffering](#frame-buffering), [How pipelines are built](#how-pipelines-are-built), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Low Power Mode at 30 fps](#low-power-mode-at-30-fps), [Performance HUD](#performance-hud), [Reset all settings](#reset-all-settings)
 - [Presets, the guide and a controller](#presets-the-guide-and-a-controller): [Skip this screen next time](#skip-this-screen-next-time)
@@ -153,7 +153,7 @@ flowchart LR
 
 ### Game's upscaler
 
-Shown only for games that upscale their own picture with a network of their own before the app sees it: agl's NDSR network, in Donkey Kong Bananza, Super Mario Bros. Wonder, Mario Kart World, Star Fox, Ocarina of Time (Switch 2) and Splatoon Raiders. **MetalFX**, the default on iPhone and iPad, replaces it with Apple's MetalFX spatial scaler: the same input and output sizes, at a fraction of the GPU time, but Apple's scaler's picture rather than the game's. **Game's own**, the default on the Mac, keeps the game's upscaler.
+Shown only for games that upscale their own picture with a network of their own before the app sees it: agl's NDSR network, in Donkey Kong Bananza, Super Mario Bros. Wonder, Mario Kart World, Star Fox, Ocarina of Time (Switch 2) and Splatoon Raiders. **MetalFX**, the default on iPhone, iPad and Mac, replaces it with Apple's MetalFX spatial scaler: the same input and output sizes, at a fraction of the GPU time, but Apple's scaler's picture rather than the game's. **Game's own** stays selectable to run the game's original upscaler shader instead.
 
 ```mermaid
 flowchart LR
@@ -164,8 +164,8 @@ flowchart LR
     M --> O
 ```
 
-- **Why MetalFX on iPhone and iPad:** on an iPhone 18 Pro Max, Donkey Kong Bananza's GPU time a frame went from 13.5-15.5 ms to about 10.7 ms with it, and its drops to 30 fps came less often and ended sooner. Star Fox, Wonder, Mario Kart World and Bananza were checked with it and looked right.
-- **When to change it:** pick Game's own to see the game's own network's picture; on the Mac, pick MetalFX when the game falls short of its frame rate in busy scenes because of GPU time (Donkey Kong Bananza's upscaler is the largest single piece of a heavy frame on an M1: 3.5-5 ms of about 24 in handheld mode).
+- **Why MetalFX by default:** on an iPhone 18 Pro Max, Donkey Kong Bananza's GPU time a frame went from 13.5-15.5 ms to about 10.7 ms with it, and its drops to 30 fps came less often and ended sooner. Star Fox, Wonder, Mario Kart World, Ocarina of Time and Bananza were checked with it, and Wave 48 extended coverage to every NDSR colour variant and unmapped updates (`DM_UPSCALER=metalfx` is now the default across all platforms).
+- **When to change it:** pick **Game's own** (`DM_UPSCALER=game`) to compare or keep the game's own network's picture (Donkey Kong Bananza's upscaler is the largest single piece of a heavy frame on an M1: 3.5-5 ms of about 24 in handheld mode).
 - **Cost:** none in GPU time (it saves 2.5-4 ms a frame in that case); the picture is Apple's scaler's rather than the game's. Frames where the game renders at its output size are not upscaled and keep the game's shader either way. Devices without MetalFX keep the game's upscaler.
 - **Not the same as [Upscaling](#upscaling):** that one scales the finished picture, HUD included, to the screen; this one replaces the game's own step inside the frame. Both can be on.
 
@@ -182,6 +182,16 @@ Switch 2 games, off by default, under **Customize › Other choices** on the Gat
 - **What the in-game menu says.** Under **Frame generation** the menu says what it is doing right now: *On: 60 pictures a second*, or why not: *Waiting: the game is at 60 fps*, *Paused: the phone is warm*, *Paused: Low Power Mode*, *Paused: Battery Saver*, *Off in menus and movies*, *This game gives no motion data yet* (a game whose upscaler gives no depth and movement, or before its first 3D scene), *Waiting: the game isn't steady at 30 fps*, *Waiting: needs a 60 Hz screen* (a Mac's fullscreen on a screen with no 60 Hz mode) or *Not supported on this device*. [Vitals](#vitals) then reads `60 fps, 30 rendered`: the pictures on screen and the game's own. Turned off in the menu, the game's own pictures come back within a second; turned on when the game started with it off, it starts at the next start (*Turns on at the next start*).
 - Donkey Kong Bananza, Mario Kart World and Star Fox present a picture on every refresh to keep the phone's GPU clock up. With the row on, the made-up pictures take the refreshes between the game's own, and whenever it pauses (heat, Battery Saver, menus, a game frame that comes late) the game's last picture is shown again as before, so every refresh still gets a picture.
 - No preset changes it, and **Reset all settings** turns it off. With `DM_FRAMEGEN=1` in `Documents/env.txt` (a test build) the row shows *Set by an env file*.
+
+### HDR & Display P3
+
+NVN games (`DM_AUTO_HDR`). Switches the display layer to 16-bit floating-point Extended Dynamic Range with Display P3 colour (`RGBA16Float`, `ExtendedLinearDisplayP3`, `wantsExtendedDynamicRangeContent`) and negotiates native HDR10 support (`nn::vi::QueryDisplayHdrStatus`, paper white 203 nits) with Switch 2 games when the display has HDR/EDR capability. Choose from three modes:
+
+- **Off** (`0` / `off`, default): 10-bit Display P3 SDR output (`BGR10A2Unorm` on both iOS and macOS; `DM_SDR_8BIT=1` falls back to 8-bit `BGRA8Unorm` sRGB).
+- **Neural** (`2` / `neural`): expands SDR highlights into Apple EDR with Neural Auto HDR running on Apple Silicon GPU Neural Accelerators (A20 Pro inline `MPPTensorOpsConvolution2d` or Core AI fallback), preserving HUD and text at paper white, smoothing gain temporally with scene-cut resets, skipping dark frames early, reusing gain maps on Frame Generation midpoints, and stepping aside automatically when the device is hot.
+- **Curve** (`1` / `curve`): expands SDR highlights into Apple EDR using the lightweight analytic curve in the present pass (`present.metal`), with minimal GPU cost.
+
+Switch 2 games that output native HDR10 or scRGB bypass SDR Auto-HDR in both **Neural** and **Curve** modes and display their native HDR output directly. Screenshots captured while HDR/EDR is active are automatically tonemapped to SDR (`fs_hdr_to_sdr`).
 
 ### Game language
 
@@ -566,7 +576,8 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
 | Sharpening | `DM_PRESENT_SHARPEN` | `0` Off, `1` Low, `2` Medium, `3` High (default: the game's `present_sharpen`, Off without it) |
 | Anti-aliasing | `DM_POST_AA` | `off`, `edge`, `edge-sharp` (default: the game's `post_aa`, Off without it); `ab` with `DM_AB` alternates `off` and `edge` for a measurement |
-| Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` |
+| Game's upscaler | `DM_UPSCALER` | `metalfx` (default), `game`; `ab` with `DM_AB` alternates both |
+| HDR & Display P3 | `DM_AUTO_HDR` | `0` / `off` Off (default), `2` / `neural` Neural, `1` / `curve` Curve |
 | Frame buffering | `DM_PRESENT_SNAP` | `1`, `0` |
 | Pipeline prebuild | `DM_PSO_PREBUILD` | `1`, `0` |
 | Encode thread | `DM_NVN_ENC_THREAD` | `1`, `0` |

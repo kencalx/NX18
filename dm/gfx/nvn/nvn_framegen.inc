@@ -490,8 +490,34 @@ static inline int fg_vc_is_float(id<MTLTexture> t) {
     MTLPixelFormat pf = t.pixelFormat;
     return pf == MTLPixelFormatRG16Float || pf == MTLPixelFormatRG32Float;
 }
+static int fg_find_ndsr_depth_vel(const NVNcopyRegion *ir, id<MTLTexture> __strong *dep_out, id<MTLTexture> __strong *vel_out, int *depth_rev_out) {
+    if (!ir || !dep_out || !vel_out) return 0;
+    *dep_out = nil; *vel_out = nil;
+    if (depth_rev_out) *depth_rev_out = 0;
+    uint64_t f = atomic_load(&g_cur_frame);
+    NSUInteger x = (NSUInteger)ir->xoffset, y = (NSUInteger)ir->yoffset, w = (NSUInteger)ir->width, h = (NSUInteger)ir->height;
+    id<MTLTexture> dep = nil, vel = nil; float dclear = -1.0f;
+    os_unfair_lock_lock(&g_fg_lk);
+    for (int i = g_fg_dc_n - 1; i >= 0; i--) {
+        id<MTLTexture> t = g_fg_dc_t[i];
+        if (!t || g_fg_dc_frame[i] != f) continue;
+        if (x + w > t.width || y + h > t.height) continue;
+        if (!fg_rect_aspect_match(t.width, t.height, x, y, w, h)) continue;
+        for (int j = g_fg_vc_n - 1; j >= 0; j--) {
+            id<MTLTexture> vt = g_fg_vc_t[j];
+            if (g_fg_vc_frame[j] != f || !vt || !fg_vc_is_float(vt)) continue;
+            if (vt.width == t.width && vt.height == t.height) { dep = t; vel = vt; dclear = g_fg_dc_clear[i]; break; }
+        }
+        if (dep && vel) break;
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+    if (!dep || !vel) return 0;
+    *dep_out = dep; *vel_out = vel;
+    if (depth_rev_out) *depth_rev_out = (dclear == 0.0f);
+    return 1;
+}
 static void fg_capture_ndsr(NvShader *cs) {
-    if (!up_mfx_named(cs)) return;
+    if (!up_mfx_named(cs) && cs->up_mfx != 1) return;
     if (fg_has_dlss_capture()) return;   // DLSS already captured this frame's exact depth, motion vectors, scale, and reset flag; do not clobber it with NDSR's heuristic capture
     uint32_t v[8]; memcpy(v, S.push[1], sizeof v);   // the input rectangle (origin, last texel relative to it), then the output's
     uint64_t f = atomic_load(&g_cur_frame);
@@ -1745,9 +1771,14 @@ static void fg_shot_write(int ai, uint64_t seq, __strong id<MTLTexture> t[2]) {
 }
 // Direct-live present of crop-sized g_fg_out without allocating or blitting into a window-sized g_fg_win:
 // uses win_src for aspect fitting (present_fit) and DRS crop tracking (present_crop_note), while sampling full g_fg_out (tw x th).
-static int fg_present_direct_crop_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> win_src, id<MTLTexture> fg_out, id<MTLTexture> dst, const NSUInteger crop_r[4], id<MTLBuffer> uvb) {
+static int fg_present_direct_crop_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> win_src, id<MTLTexture> fg_out, id<MTLTexture> dst, const NSUInteger crop_r[4], id<MTLBuffer> uvb, id<MTLTexture> __strong *out_gain) {
+    if (out_gain) *out_gain = nil;
     if (!cb || !win_src || !fg_out || !dst || !crop_r || !crop_r[2] || !crop_r[3] || !uvb) return 0;
-    present_pipeline(dst.pixelFormat);
+    MTLPixelFormat dst_pf = dst.pixelFormat;
+    int src_hdr = present_src_hdr_kind(fg_out.pixelFormat);
+    int native_hdr = (dst_pf == MTLPixelFormatRGBA16Float) && src_hdr > 0;
+    int hdr_to_sdr = (dst_pf != MTLPixelFormatRGBA16Float) && src_hdr > 0;
+    const present_pso_slot *pp = present_pipeline_for(dst_pf, hdr_to_sdr);
     double dw = dst.width, dh = dst.height;
     MTLViewport vp = present_fit(win_src, dw, dh);
     g_touch_drew = 0;
@@ -1765,7 +1796,8 @@ static int fg_present_direct_crop_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> wi
         id<MTLTexture> tex = present_raw_src(fg_out);
         tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;
     }
-    float sharp = present_sharpen(1, 0, tex_pf);
+    float sharp = present_sharpen(1, 0, tex_pf, pp->rcas_pso != nil);
+    id<MTLTexture> gain = (dst_pf == MTLPixelFormatRGBA16Float && !native_hdr && pp->neural_pso) ? autohdr_neural_reuse_tex() : nil;
     if (!g_fg_pres_rp) {
         g_fg_pres_rp = [MTL4RenderPassDescriptor new];
         g_fg_pres_ca0 = g_fg_pres_rp.colorAttachments[0];
@@ -1784,19 +1816,31 @@ static int fg_present_direct_crop_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> wi
     uv[0] = 0.0f; uv[1] = 0.0f; uv[2] = 1.0f; uv[3] = 1.0f;
     uv[4] = 0.5f / (float)tw; uv[5] = 0.5f / (float)th;
     uv[6] = ((float)tw - 0.5f) / (float)tw; uv[7] = ((float)th - 0.5f) / (float)th;
-    uv[8] = sharp; uv[9] = 1.0f / (float)tw; uv[10] = 1.0f / (float)th; uv[11] = present_edr_param(tex_pf, dst.pixelFormat);
+    uv[8] = sharp; uv[9] = 1.0f / (float)tw; uv[10] = 1.0f / (float)th;
+    uv[11] = hdr_to_sdr ? (src_hdr == 2 ? -1.0f : 1.0f) : present_edr_param(tex_pf, dst_pf);
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }
     MTLResourceID srid = g_blit_samp.gpuResourceID;
     uint64_t uaddr = uvb.gpuAddress;
     if (!g_vbuf_cache || !(g_present_bvalid & 1u) || g_present_trid != trid._impl) { [pat setTexture:trid atIndex:0]; g_present_trid = trid._impl; g_present_bvalid |= 1u; }
     if (!g_vbuf_cache || !(g_present_bvalid & 2u) || g_present_srid != srid._impl) { [pat setSamplerState:srid atIndex:0]; g_present_srid = srid._impl; g_present_bvalid |= 2u; }
     if (!g_vbuf_cache || !(g_present_bvalid & 4u) || g_present_uaddr != uaddr) { [pat setAddress:uaddr atIndex:0]; g_present_uaddr = uaddr; g_present_bvalid |= 4u; }
+    if (gain) {
+        MTLResourceID grid = gain.gpuResourceID;
+        if (!g_vbuf_cache || !(g_present_bvalid & 8u) || g_present_grid != grid._impl) { [pat setTexture:grid atIndex:1]; g_present_grid = grid._impl; g_present_bvalid |= 8u; }
+    }
+    id<MTLRenderPipelineState> pres_pso = gain
+        ? (sharp > 0 && pp->rcas_neural_pso ? pp->rcas_neural_pso : pp->neural_pso)
+        : (sharp > 0 && pp->rcas_pso ? pp->rcas_pso : pp->pso);
     [en setViewport:vp];
-    [en setRenderPipelineState:sharp > 0 ? g_rcas_pso : g_blit_pso];
+    [en setRenderPipelineState:pres_pso];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    if (touch) touch_draw(en, &tf, uvb, dst.pixelFormat, dw, dh);
+    if (touch) touch_draw(en, &tf, uvb, dst_pf, dw, dh);
     m4_end_present(en);
+    if (out_gain) *out_gain = gain;
     return sharp > 0 ? PRESENT_SHARPENED : PRESENT_STANDARD;
+}
+static int fg_present_direct_crop_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> win_src, id<MTLTexture> fg_out, id<MTLTexture> dst, const NSUInteger crop_r[4], id<MTLBuffer> uvb) {
+    return fg_present_direct_crop_m4_ex(cb, win_src, fg_out, dst, crop_r, uvb, NULL);
 }
 // The frame the display link takes on this tick (ticket, its item): when fg_decide says so, encode G and present it on dr. 1: G presented, the real frame is pending for the
 // next tick; 0: present the real frame now, as without frame generation
@@ -2340,21 +2384,27 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTL4CommandBuffer> pres_cb = g_fg_pres_cb[ai];
     [pres_cb beginCommandBufferWithAllocator:g_fg_pres_alloc[ai]];
     id<MTLTexture> pres_src = want_fg_win ? g_fg_win : g_fg_out;
+    id<MTLTexture> ah_gain = nil;
+    uint64_t ah_seq = 0;
+    g_present_reuse_gain = 1;
     int kind = (partial && !want_fg_win)
-        ? fg_present_direct_crop_m4(pres_cb, src, g_fg_out, dr.texture, r, g_fg_uv[ai])
-        : present_encode_m4(pres_cb, pres_src, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present);
+        ? fg_present_direct_crop_m4_ex(pres_cb, src, g_fg_out, dr.texture, r, g_fg_uv[ai], &ah_gain)
+        : present_encode_m4_ex(pres_cb, pres_src, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
+    g_present_reuse_gain = 0;
     [pres_cb endCommandBuffer];
     if (!kind || gpu_gone()) {
+        if (ah_seq) autohdr_neural_note_done(ah_seq);
         if (gpu_gone()) gpu_gone_skip();
         fg_undo(&g_fg_gate);
         return 0;
     }
     MTL4CommitOptions *pres_op = [MTL4CommitOptions new];
-    id<MTLTexture> keep_pres_src = pres_src;
+    id<MTLTexture> keep_pres_src = pres_src, keep_gain = ah_gain;
     id<MTLBuffer> keep_uv = g_fg_uv[ai];
     [pres_op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         fb_in("generated frame");
-        (void)keep_pres_src; (void)keep_uv;
+        (void)keep_pres_src; (void)keep_gain; (void)keep_uv;
+        if (ah_seq) autohdr_neural_note_done(ah_seq);
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);   // Vitals' GPU busy counts the generated frames' work too
         if (f.error) { MLOG("[RED] frame generation: generated frame command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "generated frame"); }
         pthread_mutex_lock(&g_pq_mu); if (seq > g_fg_done[ai]) g_fg_done[ai] = seq; g_pq_inflight--;
@@ -2371,6 +2421,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if ((kind & ~PRESENT_AA) == PRESENT_METALFX) { g_fg_fx_ai = ai; g_fg_fx_seq = seq; }
     pthread_mutex_unlock(&g_pq_mu);
     if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
+        if (ah_seq) autohdr_neural_note_done(ah_seq);
         gpu_gone_skip();
         pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
         fg_undo(&g_fg_gate); return 0;

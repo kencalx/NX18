@@ -1177,6 +1177,50 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
 
     # Step 3: Iterative fixed-point constant propagation + switch edge refinement
     img_len = len(img)
+    all_brs = {i for i, x in enumerate(fn_insl) if x.mnemonic in BRS}
+    cand_brs = {c['k_br'] for c in cands}
+    has_unres_non_cand = bool(all_brs - cand_brs)
+
+    def _local_tab_base(c, all_targets):
+        k_ld = c['k_ld']
+        bs = k_ld
+        while bs > 0:
+            prev = fn_insl[bs - 1]
+            if prev.address + 4 != fn_insl[bs].address:
+                break
+            pk, _ = direct_info[bs - 1]
+            if pk in ('b', 'cond', 'tb') or prev.mnemonic in RETS or prev.mnemonic in BRS or prev.mnemonic in TRAPS:
+                break
+            if fn_insl[bs].address in all_targets:
+                break
+            bs -= 1
+        lo = max(bs, c['guard_lo'])
+        lo_addr = fn_insl[lo].address
+        ld_addr = fn_insl[k_ld].address
+        if any(lo_addr < t <= ld_addr for t in all_targets):
+            return None
+        st = [None] * 31
+        for i in range(lo, k_ld):
+            op = ops[i]
+            if op is None:
+                continue
+            tag = op[0]
+            if tag == 1:
+                st[op[1]] = op[2]
+            elif tag == 2:
+                v = st[op[2]]
+                st[op[1]] = None if v is None else ((v + op[3]) & 0xFFFFFFFFFFFFFFFF)
+            elif tag == 3:
+                st[op[1]] = st[op[2]]
+            elif tag == 4:
+                for r in range(19):
+                    st[r] = None
+                st[30] = None
+            else:
+                for r in op[1]:
+                    st[r] = None
+        return st[c['tab_reg']]
+
     resolved = {}   # k_br -> (tb, targets, cand)
     for _ in range(len(cands) + 3):
         need_split = False
@@ -1248,6 +1292,7 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
                             in_work.add(nb)
 
         all_sw_targets = {t for _, targets, _ in resolved.values() for t in targets}
+        all_targets = direct_targets | all_sw_targets
         new_resolved = {}
         for c in cands:
             k_ld = c['k_ld']
@@ -1256,6 +1301,8 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
                 continue
             tb = in_state[bi][c['tab_reg']]
             if tb is None or tb < 0 or tb + c['elem_sz'] * c['count'] > img_len:
+                continue
+            if has_unres_non_cand and _local_tab_base(c, all_targets) != tb:
                 continue
             if any(c['guard_lo_addr'] < t <= c['br_addr'] for t in all_sw_targets):
                 continue
@@ -1269,6 +1316,13 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
             resolved = new_resolved
             break
         resolved = new_resolved
+
+    while resolved and any(i not in resolved for i in all_brs):
+        all_targets = direct_targets | {t for _, targets, _ in resolved.values() for t in targets}
+        kept = {k_br: v for k_br, v in resolved.items() if _local_tab_base(v[2], all_targets) == v[0]}
+        if len(kept) == len(resolved):
+            break
+        resolved = kept
 
     # Filter to switches completely contained in [region_start, region_end)
     out = {}
@@ -1994,6 +2048,8 @@ def _sp_release_reached(fn_insl, fn_start, fn_end, switches):
                 work.append(v)
     while work:
         u = work.pop()
+        if fn_insl[u].mnemonic in BRS and u not in sw_map:
+            return set(range(n))
         for v in succs[u]:
             if v not in reached:
                 reached.add(v)

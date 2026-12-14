@@ -81,7 +81,11 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
             [g_rep_alloc[ai] reset];
             id<MTL4CommandBuffer> cb = g_rep_cb[ai];
             [cb beginCommandBufferWithAllocator:g_rep_alloc[ai]];
-            int kind = present_encode_m4(cb, src, dr.texture, it.crop, g_rep_uv[ai], &g_fx_present, &g_aa_present);
+            id<MTLTexture> ah_gain = nil;
+            uint64_t ah_seq = 0;
+            g_present_reuse_gain = 1;
+            int kind = present_encode_m4_ex(cb, src, dr.texture, it.crop, g_rep_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
+            g_present_reuse_gain = 0;
             [cb endCommandBuffer];
             uint64_t seq = ++g_rep_n;
             int lost = kind && !atomic_load(&g_present_discard) && gpu_gone();
@@ -94,16 +98,19 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
                 if ((kind & ~PRESENT_AA) == PRESENT_METALFX) { g_rep_fx_ai = ai; g_rep_fx_seq = seq; }
             }
             pthread_mutex_unlock(&g_pq_mu);
+            if (!go && ah_seq) autohdr_neural_note_done(ah_seq);
             if (go) {
                 if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
+                    if (ah_seq) autohdr_neural_note_done(ah_seq);
                     gpu_gone_skip();
                     pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
                 } else {
                     MTL4CommitOptions *o = [MTL4CommitOptions new];
                     uint64_t touch_seq = g_touch_seq; uint32_t touch_drew = g_touch_drew;   // as present_now's: the touch controls drawn from the front end's latest frame
-                    id<MTLTexture> keep_src = src;   // a Metal 4 command buffer retains nothing
+                    id<MTLTexture> keep_src = src, keep_gain = ah_gain;   // a Metal 4 command buffer retains nothing
                     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-                        fb_in("present repeat"); (void)keep_src;
+                        fb_in("present repeat"); (void)keep_src; (void)keep_gain;
+                        if (ah_seq) autohdr_neural_note_done(ah_seq);
                         if (touch_seq > atomic_load_explicit(&g_touch_done, memory_order_relaxed)) atomic_store_explicit(&g_touch_done, touch_seq, memory_order_release);
                         uint32_t want = touch_drew && !f.error ? atomic_load_explicit(&g_touch_ack, memory_order_acquire) : 0;
                         if (want && touch_seq_since(touch_drew, want) && atomic_compare_exchange_strong(&g_touch_ack, &want, 0)) front_touch_drawn(touch_drew);

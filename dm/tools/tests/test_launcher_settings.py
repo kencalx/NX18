@@ -795,6 +795,31 @@ class LauncherSettingsTests(unittest.TestCase):
                 row = {s['env']: s for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']}['DM_RENDER_SCALE']
             self.assertEqual((row['min'], row['max']), (0.5, top))
 
+    def test_game_upscaler_defaults_to_metalfx_on_both_platforms(self):
+        for gid in ('040074A01BF12000', '0400486024DEC000'):
+            for platform in ('ios', 'mac'):
+                with self.subTest(gid=gid, platform=platform):
+                    s = build(gid, 'nvn', platform)['DM_UPSCALER']
+                    self.assertEqual((s['kind'], s['section'], s['label'], s['default']), ('choice', 'Game', "Game's upscaler", 'metalfx'))
+                    self.assertEqual(s['options'], [['game', "Game's own"], ['metalfx', 'MetalFX']])
+                    self.assertEqual(s['preset'], {'battery': 'metalfx', 'quality': 'metalfx', 'performance': 'metalfx'})
+
+    def test_auto_hdr_is_choice_with_off_neural_and_curve(self):
+        for gid in (BOTW, '0400486024DEC000', '040074A01BF12000'):
+            for platform in ('ios', 'mac'):
+                with self.subTest(gid=gid, platform=platform):
+                    s = build(gid, 'nvn', platform)['DM_AUTO_HDR']
+                    self.assertEqual((s['kind'], s['section'], s['label'], s['default']), ('choice', 'Game', 'HDR & Display P3', '0'))
+                    self.assertEqual(s['options'], [['0', 'Off'], ['2', 'Neural'], ['1', 'Curve']])
+                    self.assertIn('HDR10', s['note'])
+                    self.assertIn('Neural', s['note'])
+                    self.assertIn('Curve', s['note'])
+                    self.assertNotIn('preset', s)
+                    self.assertNotIn('level', s)
+        for api, gid in [('vulkan', '0100535012974000'), ('gl', '010014E00DB56000')]:
+            with self.subTest(api=api):
+                self.assertNotIn('DM_AUTO_HDR', build(gid, api))
+
     def test_table_format_is_strict(self):
         good = 'DM_X\ttoggle\t-\t0\talways\tGame\tX\n'
         for bad, why in [('DM_X\ttoggle\t-\t0\talways\tGame\tX\t\tlevel=basic\textra\n', 'columns'),

@@ -10,6 +10,7 @@
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
 #include <stdatomic.h>
+#include <strings.h>
 #include "front.h"
 #include "front_setting.h"   // the present's notes for the in-game menu's rows, shared with the Mac (dm_setting_why)
 #include "pad_map.h"   // the Controls page's Controller rows, live from the in-game menu (dm_setting_live)
@@ -55,7 +56,14 @@ static UIScreen *g_own_screen;   // main thread
 static __weak UIWindowScene *g_own_scene;   // main thread: the app's scene, whose activation state the brightness lines give
 static _Atomic int g_screen_px_w, g_screen_px_h, g_screen_fps;
 static _Atomic double g_brightness = -1;
-void mtl_present_edr_headroom(float h);   // nvn_mtl.m: live display EDR headroom for Auto-HDR & Display P3 (DM_AUTO_HDR=1)
+void mtl_present_edr_headroom(float h);   // nvn_mtl.m: live display EDR headroom for Auto-HDR & Display P3 (DM_AUTO_HDR=1/2)
+static int parse_auto_hdr(const char *v) {
+    if (!v || !*v || !strcasecmp(v, "off")) return 0;
+    if (!strcasecmp(v, "neural")) return 2;
+    if (!strcasecmp(v, "curve")) return 1;
+    int n = atoi(v);
+    return n == 2 ? 2 : (n != 0 ? 1 : 0);
+}
 static void screen_cache(UIScreen *s) {
     if (!s) return;
     g_screen = s;
@@ -95,22 +103,23 @@ static void front_ios_audio_watch(void);
         }];
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
         l.device = MTLCreateSystemDefaultDevice();
-        const char *ah = getenv("DM_AUTO_HDR"); BOOL autoHdr = ah && atoi(ah) != 0;
+        int autoHdr = parse_auto_hdr(getenv("DM_AUTO_HDR"));
         const char *s8 = getenv("DM_SDR_8BIT"); BOOL sdr8 = s8 && atoi(s8) != 0;
         if (autoHdr) {
             l.pixelFormat = MTLPixelFormatRGBA16Float;
             l.wantsExtendedDynamicRangeContent = YES;
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
             if (cs) { l.colorspace = cs; CGColorSpaceRelease(cs); }
-            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=1)");
+            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=%d (%s))",
+                autoHdr, autoHdr == 2 ? "Neural" : "Curve");
         } else if (sdr8) {
             l.pixelFormat = MTLPixelFormatBGRA8Unorm;
             LOG("front end: 8-bit sRGB SDR (BGRA8Unorm, DM_SDR_8BIT=1)");
         } else {
-            l.pixelFormat = MTLPixelFormatBGR10_XR;
+            l.pixelFormat = MTLPixelFormatBGR10A2Unorm;
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
             if (cs) { l.colorspace = cs; CGColorSpaceRelease(cs); }
-            LOG("front end: 10-bit Display P3 SDR on (BGR10_XR, DisplayP3)");
+            LOG("front end: 10-bit Display P3 SDR on (BGR10A2Unorm, DisplayP3)");
         }
         l.contentsScale = MAX(self.traitCollection.displayScale, 1); l.opaque = YES;
         // A drawable is only ever the present pass's colour attachment (nvn_mtl.m present_encode_m4; MetalFX writes a texture of its own): screenshots, the window grab and

@@ -3,6 +3,7 @@
 Usage: nso_syms.py <repo dm/host dir> <gameA ExeFS | -> <gameB ExeFS>   (A = the game the host already supports, B = the new one; - = no reference game, compare with the host hooks only)
 dm/games/profile_guess.py imports it (dynsyms, host_hooks) to guess a provisional profile."""
 import collections, glob, os, re, struct, sys
+from pathlib import Path
 
 def load(path):   # the module's image without bss (its dynamic tables lie in ro and data); nso.Error (a ValueError) on a damaged file
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import nso
@@ -64,7 +65,7 @@ def host_hooks(host, forced=True):
     forced=False leaves out the HLE_FORCE hooks: some wrap the module's own function (glslcCompile), so the module that defines it is still needed"""
     hooks, d = set(), glob.escape(host)   # escaped: brackets in a parent folder are a glob pattern
     for f in glob.glob(os.path.join(d, '*.c')) + glob.glob(os.path.join(d, '../gfx/*.c')) + glob.glob(os.path.join(d, '../gfx/nvn/*.c')):
-        t = open(f, encoding='utf-8', errors='replace').read()
+        t = Path(f).read_text(encoding='utf-8', errors='replace')
         hooks |= set(re.findall(r'\bHLE\(\s*"([^"]+)"', t))
         if forced: hooks |= set(re.findall(r'\bHLE_FORCE(?:_BIG|_ALIAS)?\(\s*"([^"]+)"', t))
         if os.path.basename(f) == 'hle_table.c': hooks |= set(re.findall(r'\bL\((\w+)\)', t))

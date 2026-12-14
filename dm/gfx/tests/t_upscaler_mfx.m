@@ -150,7 +150,7 @@ int main(void) { @autoreleasepool {
     float once[1] = {2.4f}; uint8_t rare[256] = {0}; memcpy(rare, once, 4);
     CHECK(color_of(both, 4, NULL, 0) == UP_COLOR_LINEAR, "an encode and a decode in floats: linear input and output (Bananza)");
     CHECK(color_of(NULL, 0, dec16, 3) == UP_COLOR_SRGB, "only a decode, in half floats: sRGB input, linear output (Splatoon Raiders)");
-    CHECK(color_of(enc, 2, NULL, 0) == UP_COLOR_KEEP, "an encode with no decode: the output stays encoded, the shader runs");
+    CHECK(color_of(enc, 2, NULL, 0) == UP_COLOR_LIN_TO_SRGB, "an encode with no decode: linear input, sRGB-encoded output (Bananza / MKW)");
     CHECK(color_of(NULL, 0, NULL, 0) == UP_COLOR_KEEP, "no curve: the output stays encoded, the shader runs");
     CHECK(color_of(dec, 2, NULL, 0) == UP_COLOR_KEEP, "a shape no pack has shown (a decode in floats, no encode): the shader runs");
     CHECK(color_of(NULL, 0, (const float[4]){0.040435791015625f, 2.3984375f, 0.07745361328125f, enc16[0]}, 4) == UP_COLOR_KEEP, "a half float encode must not read as encoded input: the shader runs");
@@ -171,7 +171,7 @@ int main(void) { @autoreleasepool {
     CHECK(color_of_squares(0x220, 0, 1, 8, 10, 0, ex2, 1, NULL, 0) == UP_COLOR_KEEP && color_of_squares(0x220, 0, 1, 8, 10, 0, lg2, 1, NULL, 0) == UP_COLOR_KEEP,
           "squares beside a power (MUFU.EX2 / LG2): a curve may follow them, the shader runs");
     CHECK(color_of_squares(0x220, 0, 1, 8, 10, 0, NULL, 0, k1292, 1) == UP_COLOR_KEEP, "squares beside a curve's constant alone (12.92 in floats): the shader runs");
-    CHECK(color_of_squares(0x220, 0, 1, 8, 10, 0, ex2, 1, enc, 2) == UP_COLOR_KEEP, "squares, then an encode (Ocarina of Time's 12 encoding variants): the output stays encoded, the shader runs");
+    CHECK(color_of_squares(0x220, 0, 1, 8, 10, 0, ex2, 1, enc, 2) == UP_COLOR_ROOT_TO_SRGB, "squares, then an encode (Ocarina of Time's 12 encoding variants): square-rooted input, sRGB-encoded output");
     CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, sqrt_, 1, NULL, 0) == UP_COLOR_KEEP, "no curve and no square (a pre-pass that square-roots): nothing says its colour, the shader runs");
     // The same display encoding in and out (Star Fox's ddc729bcdb4c8df9, Xenoblade DE's f809de4b7aab2c96): an HMMA network with no curve, no power, square root or reciprocal square root, no self-multiply
     CHECK(color_of_squares(0x220, 0, 0, 0, 10, 0, hmma, 1, NULL, 0) == UP_COLOR_SAME, "an HMMA network with no curve, power, square root or square: the same encoding in and out");
@@ -195,7 +195,7 @@ int main(void) { @autoreleasepool {
       two->rf.nb = 3; two->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 3};
       CHECK(!up_mfx_1tex_1img(two, NULL, NULL), "a shader with two textures (NDVE's resampler 4f41ccf24f163e0d) fails the one-texture, one-image check");
       two->rf.nb = 1; CHECK(!up_mfx_1tex_1img(two, NULL, NULL), "a texture and no image fails it too"); }
-    const char *up = getenv("DM_UPSCALER"); int ab = up && !strncmp(up, "ab", 2), on = up && (!strcmp(up, "metalfx") || (ab && getenv("DM_AB") && atol(getenv("DM_AB")) > 0));
+    const char *up = getenv("DM_UPSCALER"); int ab = up && !strncmp(up, "ab", 2), on = (!up || !*up || !strcmp(up, "metalfx") || (ab && getenv("DM_AB") && atol(getenv("DM_AB")) > 0));
     setenv("DM_NVN_UP_BILINEAR", "0", 1); setenv("DM_NVN_UP_RCAS", "0", 1); atomic_fetch_add(&g_cur_frame, 1);   // MetalFX itself first, whatever the profile's upscaler_bilinear / upscaler_rcas (checked at the end)
     tex_t in = texture(77, 960, 540, NVN_FORMAT_RGBA16F), out = texture(78, 1920, 1080, NVN_FORMAT_RGBA16F), same = texture(79, 960, 540, NVN_FORMAT_RGBA16F);
     out.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; same.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
@@ -215,7 +215,27 @@ int main(void) { @autoreleasepool {
         for (int k = 0; k < 4; k++) { atomic_store(&g_ab_phase, k); ph[k] = sw_on(g_up_mfx_mode); }
         atomic_store(&g_ab_phase, ph0);
         CHECK(on ? !ph[0] && ph[1] && !ph[2] && ph[3] : !ph[0] && !ph[1] && !ph[2] && !ph[3], on ? "ab: the game's network in even phases, MetalFX in odd ones" : "ab off: the game's network in every phase");
-    } else CHECK(g_up_mfx_mode == on, "metalfx: always on; game or unset: off");
+    } else CHECK(g_up_mfx_mode == on, "metalfx or unset: always on; game: off");
+    // Structural HMMA auto-detection (DM_NVN_UP_AUTO, default 1): unmapped compute shader with 1 tex, 1 img, NVN_RB_PUSH, 0 SSBOs, 0 nfirst, 0 atomic64, >=8 HMMA
+    { uint8_t hm8[256] = {0}; uint64_t hl = 0x23c;
+      for (int i = 0; i < 8; i++) memcpy(hm8 + 16 * i, &hl, 8);
+      CHECK(up_mfx_is_hmma_net(hm8, sizeof hm8), "8 HMMA instructions pass up_mfx_is_hmma_net");
+      uint8_t hm7[256] = {0}; for (int i = 0; i < 7; i++) memcpy(hm7 + 16 * i, &hl, 8);
+      CHECK(!up_mfx_is_hmma_net(hm7, sizeof hm7), "7 HMMA instructions fail up_mfx_is_hmma_net");
+      NvShader *aut = upscaler("fedcba9876543210_b");
+      aut->rf.nb = 3; aut->rf.b[2] = (nvn_rbind){.kind = NVN_RB_PUSH, .reg = 0};
+      CHECK(up_mfx_structural_ok(aut), "1 tex + 1 img + NVN_RB_PUSH + 0 SSBO passes up_mfx_structural_ok");
+      aut->rf.nb = 4; aut->rf.b[3] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
+      CHECK(!up_mfx_structural_ok(aut), "binding an SSBO fails up_mfx_structural_ok");
+      aut->rf.nb = 3; aut->rf.nfirst = 1;
+      CHECK(!up_mfx_structural_ok(aut), "nfirst > 0 fails up_mfx_structural_ok");
+      aut->rf.nfirst = 0; aut->rf.b[1].atom = 2;
+      CHECK(!up_mfx_structural_ok(aut), "64-bit atomic fails up_mfx_structural_ok");
+      aut->rf.b[1].atom = 0; aut->up_auto = 1;
+      CHECK(up_mfx_wanted(aut) == on, "structurally auto-detected unmapped NDSR shader is wanted whenever MetalFX is on");
+      setenv("DM_NVN_UP_AUTO", "0", 1); aut->up_mfx = 0;
+      CHECK(!up_mfx_wanted(aut), "DM_NVN_UP_AUTO=0 disables structural auto-detection");
+      unsetenv("DM_NVN_UP_AUTO"); }
     memset(&S, 0, sizeof S); S.tex[5][0] = 701; S.img[5][1] = 702;
     { const uint32_t rects[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], rects, sizeof rects); }   // c[24]: input and output rectangles (origin, inclusive last texel)
     mtl_sub_begin(); int drawn = on && up_mfx_encode(named);
@@ -385,18 +405,55 @@ int main(void) { @autoreleasepool {
           CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the RGBA8Unorm into RGBA16F submission completes");
           CHECK(matches(written, colour, MTLRegionMake2D(0, 0, 1920, 1080), black), "RGBA8Unorm into RGBA16F keeps its encoding (mode 2 does not share mode 1's sRGB view)");
           }
-          // Negative controls: float → float, and input the hardware decodes from sRGB
+          // Float-to-float UP_COLOR_SAME (Splatoon Raiders / Fast Fusion RGBA16F->RGBA16F): runs in HDR mode preserving unclamped HDR values; sRGB-sampled input still stays on the game's shader
           uint64_t kept_same = g_up_mfx_kept;
           { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); }   // whole rectangles, so each call reaches the shape's own checks (=0's run skips the block above)
+          fill(tex_mtl(&in), MTLClearColorMake(hdr[0], hdr[1], hdr[2], hdr[3])); fill(written, MTLClearColorMake(0, 0, 0, 1));
           S.tex[5][0] = 701; S.img[5][1] = 702; mtl_sub_begin();
-          CHECK(!up_mfx_encode(named) && g_up_mfx_kept == kept_same + 1, "UP_COLOR_SAME leaves float into float (RGBA16F into RGBA16F) to the game's shader");
+          CHECK(up_mfx_encode(named) == !same_off && g_up_mfx_kept == kept_same + same_off,
+                same_off ? "DM_NVN_MFX_SAME=0: float-to-float UP_COLOR_SAME stays on the game's shader" : "UP_COLOR_SAME float-to-float (RGBA16F -> RGBA16F) runs through MetalFX in HDR mode");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "float-to-float UP_COLOR_SAME submission completes");
+          if (!same_off) CHECK(matches(written, hdr, MTLRegionMake2D(0, 0, 1920, 1080), black), "float-to-float UP_COLOR_SAME preserves unclamped HDR float values (> 1.0)");
+          fill(tex_mtl(&in), MTLClearColorMake(colour[0], colour[1], colour[2], colour[3]));
+          mtl_sub_begin();
           S.tex[5][0] = 722; S.img[5][1] = 721;
-          CHECK(!up_mfx_encode(named) && g_up_mfx_kept == kept_same + 2, "UP_COLOR_SAME leaves sRGB-sampled input (RGBA8_SRGB into RGBA8Unorm) to the game's shader");
+          CHECK(!up_mfx_encode(named) && g_up_mfx_kept == kept_same + same_off + 1, "UP_COLOR_SAME leaves sRGB-sampled input (RGBA8_SRGB into RGBA8Unorm) to the game's shader");
           S.tex[5][0] = 720; S.img[5][1] = 721;
-          CHECK(up_mfx_encode(named) == !same_off && g_up_mfx_kept == kept_same + 2 + same_off, same_off ? "DM_NVN_MFX_SAME=0: the same-encoding shape stays on the game's shader" : "the switch on (the default): drawn");
+          CHECK(up_mfx_encode(named) == !same_off && g_up_mfx_kept == kept_same + same_off + 1 + same_off, same_off ? "DM_NVN_MFX_SAME=0: the same-encoding shape stays on the game's shader" : "the switch on (the default): drawn");
           CHECK(atomic_load(&g_up_mfx_drawn) == !same_off, same_off ? "DM_NVN_MFX_SAME=0 (or ab's off phases): MetalFX did not draw the last dispatch, so the present may sharpen" : "drawn: the present does not sharpen over MetalFX");
           mtl_wait(mtl_sub_commit(), 5000000000ull);
           S.tex[5][0] = 701; S.img[5][1] = 702; }
+        // UP_COLOR_LIN_TO_SRGB (linear in -> sRGB-encoded out, Bananza / MKW) and UP_COLOR_ROOT_TO_SRGB (sqrt in -> square -> sRGB-encoded out, OOT)
+        { const float enc_lin[4] = {0.7354f, 0.5371f, 0.8808f, 1.0f};   // linear_to_srgb(0.5, 0.25, 0.75)
+          const float enc_root[4] = {0.5371f, 0.2784f, 0.7746f, 1.0f};  // linear_to_srgb(0.25, 0.0625, 0.5625)
+          { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); }
+          named->up_color = UP_COLOR_LIN_TO_SRGB;
+          fill(tex_mtl(&in), MTLClearColorMake(colour[0], colour[1], colour[2], colour[3])); fill(written, MTLClearColorMake(0, 0, 0, 1));
+          S.tex[5][0] = 701; S.img[5][1] = 702; mtl_sub_begin();
+          CHECK(up_mfx_encode(named), "MetalFX takes UP_COLOR_LIN_TO_SRGB");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "UP_COLOR_LIN_TO_SRGB submission completes");
+          CHECK(matches(written, enc_lin, MTLRegionMake2D(0, 0, 1920, 1080), black), "UP_COLOR_LIN_TO_SRGB outputs exact sRGB-encoded values");
+          named->up_color = UP_COLOR_ROOT_TO_SRGB;
+          fill(written, MTLClearColorMake(0, 0, 0, 1)); mtl_sub_begin();
+          CHECK(up_mfx_encode(named), "MetalFX takes UP_COLOR_ROOT_TO_SRGB");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "UP_COLOR_ROOT_TO_SRGB submission completes");
+          CHECK(matches(written, enc_root, MTLRegionMake2D(0, 0, 1920, 1080), black), "UP_COLOR_ROOT_TO_SRGB squares input and outputs exact sRGB-encoded values");
+          // Non-RenderTarget output texture (MTLTextureUsageShaderWrite | ShaderRead, NO RenderTarget): succeeds via copy_ndsr_post
+          MTLTextureDescriptor *ntd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1920 height:1080 mipmapped:NO];
+          ntd.storageMode = MTLStorageModePrivate; ntd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+          id<MTLTexture> nort = [g_dev newTextureWithDescriptor:ntd]; res_add(nort); res_commit();
+          tex_t nort_t = texture(130, 1920, 1080, NVN_FORMAT_RGBA16F); nort_t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+          smu_lock(); hm_put_id(&g_by_serial, &nort_t.serial, nort); nvn_hm_put(&g_tex_live, &nort_t.serial, &nort_t); pthread_mutex_unlock(&g_smu);
+          mtl_reg_image(730, &nort_t, NULL);
+          S.img[5][1] = 730; uint64_t post0 = g_up_mfx_post_cs_n;
+          mtl_sub_begin();
+          CHECK(up_mfx_encode(named), "non-RenderTarget ShaderWrite-only output succeeds via copy_ndsr_post");
+          CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "non-RenderTarget compute post submission completes");
+          CHECK(g_up_mfx_post_cs_n == post0 + 1, "non-RenderTarget output incremented g_up_mfx_post_cs_n");
+          CHECK(matches(nort, enc_root, MTLRegionMake2D(0, 0, 1920, 1080), black), "non-RenderTarget output holds exact squared + sRGB-encoded color");
+          smu_lock(); hm_del_id(&g_by_serial, &nort_t.serial); nvn_hm_del(&g_tex_live, &nort_t.serial); pthread_mutex_unlock(&g_smu);
+          res_remove(nort); res_commit();
+          S.img[5][1] = 702; }
         named->up_color = UP_COLOR_LINEAR;
         NvShader *encoded_out = upscaler(key); encoded_out->up_color = UP_COLOR_KEEP;
         CHECK(!up_mfx_wanted(encoded_out), "a named shader whose output stays encoded is left to its shader");
@@ -429,7 +486,7 @@ int main(void) { @autoreleasepool {
         fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 701; S.img[5][1] = 702; mtl_sub_begin();
         CHECK(up_mfx_encode(named), "sRGB-encoded input with the stretch on");
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the sRGB submission with the stretch on completes");
-        CHECK(g_up_mfx_n == mfx0 + 1 && g_up_bil_n == bil0, "sRGB-encoded input keeps MetalFX, which decodes it");
+        CHECK(g_up_bil_n == bil0 + 1 && g_up_mfx_n == mfx0, "sRGB-encoded input runs single-pass bilinear compute (copy_ndsr_single)");
         CHECK(matches(written, decoded, MTLRegionMake2D(0, 0, 1920, 1080), black), "and comes out decoded to linear");
         named->up_color = UP_COLOR_LINEAR;
         setenv("DM_NVN_UP_BILINEAR", "0", 1); atomic_fetch_add(&g_cur_frame, 1); mfx0 = g_up_mfx_n; bil0 = g_up_bil_n; mtl_sub_begin();
@@ -466,7 +523,7 @@ int main(void) { @autoreleasepool {
         fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 701; S.img[5][1] = 702; mtl_sub_begin();
         CHECK(up_mfx_encode(named), "sRGB-encoded input with single-pass RCAS on");
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "sRGB submission with single-pass RCAS on completes");
-        CHECK(g_up_mfx_n == mfx0 + 1 && g_up_rcas_n == rcas0, "sRGB-encoded input keeps MetalFX even with DM_NVN_UP_RCAS=1");
+        CHECK(g_up_rcas_n == rcas0 + 1 && g_up_mfx_n == mfx0, "sRGB-encoded input runs single-pass RCAS compute (copy_ndsr_single)");
         CHECK(matches(written, decoded, MTLRegionMake2D(0, 0, 1920, 1080), black), "sRGB input comes out decoded to linear");
         named->up_color = UP_COLOR_LINEAR;
         setenv("DM_NVN_UP_RCAS", "0", 1); atomic_fetch_add(&g_cur_frame, 1); mfx0 = g_up_mfx_n; rcas0 = g_up_rcas_n; mtl_sub_begin();
@@ -477,6 +534,39 @@ int main(void) { @autoreleasepool {
         CHECK(up_rcas_on() == DM_GAME_UP_RCAS, "DM_NVN_UP_RCAS unset: the profile's DM_GAME_UP_RCAS decides");
         setenv("DM_NVN_UP_RCAS", "", 1); atomic_fetch_add(&g_cur_frame, 1);
         CHECK(up_rcas_on() == DM_GAME_UP_RCAS, "DM_NVN_UP_RCAS empty: the profile's DM_GAME_UP_RCAS decides");
+        // up_mfx_trim retires cached scalers and scratch textures cleanly
+        { int had = 0; for (int i = 0; i < UP_MFX_SCALERS; i++) if (g_up_mfx[i].sc || g_up_mfx[i].in || g_up_mfx[i].out) had++;
+          uint64_t freed = up_mfx_trim(1, g_fence);
+          int left = 0; for (int i = 0; i < UP_MFX_SCALERS; i++) if (g_up_mfx[i].sc || g_up_mfx[i].in || g_up_mfx[i].out) left++;
+          CHECK(had > 0 && freed > 0 && left == 0, "up_mfx_trim retires all cached MetalFX NDSR scalers and scratch textures");
+          defer_drain(); res_commit(); }
+        // W48-1 v2: multi-slot present_pipeline_for + immortal g_blit_samp + dm_vi_hdr_active gate + frozen ns_img_1x + offscreen pool reuse
+        { const present_pso_slot *p8 = present_pipeline_for(MTLPixelFormatBGRA8Unorm, 0);
+          id<MTLSamplerState> s0 = g_blit_samp;
+          const present_pso_slot *p16 = present_pipeline_for(MTLPixelFormatRGBA16Float, 0);
+          const present_pso_slot *p10 = present_pipeline_for(MTLPixelFormatBGR10A2Unorm, 0);
+          const present_pso_slot *phdr = present_pipeline_for(MTLPixelFormatBGRA8Unorm, 1);
+          CHECK(p8 && p8->pso && p16 && p16->pso && p10 && p10->pso && phdr && phdr->pso, "present_pipeline_for caches BGRA8, RGBA16F, BGR10A2, and hdr_to_sdr slots");
+          CHECK(present_pipeline_for(MTLPixelFormatBGRA8Unorm, 0) == p8 && present_pipeline_for(MTLPixelFormatRGBA16Float, 0) == p16, "present_pipeline_for returns stable cached slots without eviction");
+          CHECK(s0 != nil && g_blit_samp == s0, "g_blit_samp stays immortal across pixel format toggles");
+          CHECK(dm_vi_hdr_active() == 1 && present_src_hdr_kind(MTLPixelFormatRGB10A2Unorm) == 1 && present_src_hdr_kind(MTLPixelFormatRGBA16Float) == 2 && present_src_hdr_kind(MTLPixelFormatRGBA8Unorm) == 0,
+                "present_src_hdr_kind maps HDR10/scRGB/SDR under dm_vi_hdr_active");
+          const char *saved_dm_save = getenv("DM_SAVE");
+          char *saved_copy = saved_dm_save ? strdup(saved_dm_save) : NULL;
+          unsetenv("DM_SAVE");
+          int n_before = atomic_load(&g_ns_img_1x_n);
+          ns_img_1x_add(1337, 753, NVN_FORMAT_RGBA16F, "t_upscaler_mfx", 5);
+          if (saved_copy) { setenv("DM_SAVE", saved_copy, 1); free(saved_copy); }
+          CHECK(atomic_load(&g_ns_img_1x_n) == n_before && !ns_img_1x_has(1337, 753, NVN_FORMAT_RGBA16F) && ns_img_1x_seen_has(1337, 753, NVN_FORMAT_RGBA16F),
+                "ns_img_1x_add keeps startup g_ns_img_1x frozen mid-session and records into g_ns_img_1x_seen");
+          MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+          od.storageMode = MTLStorageModePrivate; od.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+          id<MTLTexture> o1 = [g_dev newTextureWithDescriptor:od];
+          CHECK(present_offscreen_wait(tex_mtl(&in), NULL, o1) != PRESENT_FAILED, "first pooled present_offscreen_wait succeeds");
+          id<MTL4CommandAllocator> pal0 = g_present_off_pool.al;
+          CHECK(pal0 != nil && atomic_load(&g_present_off_busy) == 0, "offscreen pool initialized and released on completion");
+          CHECK(present_offscreen_wait(tex_mtl(&in), NULL, o1) != PRESENT_FAILED && g_present_off_pool.al == pal0 && atomic_load(&g_present_off_busy) == 0,
+                "second sequential present_offscreen_wait reuses pooled allocator cleanly"); }
     }
     printf("t_upscaler_mfx (%s): %d checks, %d failed\n", ab ? (on ? "ab" : "ab without DM_AB") : on ? "metalfx" : "game", checks, failed);
     return failed != 0;

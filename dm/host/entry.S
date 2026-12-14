@@ -503,6 +503,8 @@ Lfast_svc_25:
     ldr w30, [x30, #32]
     eor w30, w1, w30
     cbnz w30, Lfast_gate_slow
+    add w30, w1, #1
+    cbz w30, Lfast_gate_slow
 Lfast_svc_25_ok:
     adrp x30, _dm_gate_fast_thr@PAGE
     add x30, x30, _dm_gate_fast_thr@PAGEOFF
@@ -522,6 +524,8 @@ Lfast_svc_0c:
     ldr w30, [x30, #32]
     eor w30, w1, w30
     cbnz w30, Lfast_gate_slow
+    add w30, w1, #1
+    cbz w30, Lfast_gate_slow
 Lfast_svc_0c_ok:
     adrp x30, _dm_gate_fast_thr@PAGE
     add x30, x30, _dm_gate_fast_thr@PAGEOFF
@@ -541,6 +545,8 @@ Lfast_svc_0e:
     ldr w30, [x30, #32]
     eor w30, w2, w30
     cbnz w30, Lfast_gate_slow
+    add w30, w2, #1
+    cbz w30, Lfast_gate_slow
 Lfast_svc_0e_ok:
     adrp x30, _dm_gate_fast_thr@PAGE
     add x30, x30, _dm_gate_fast_thr@PAGEOFF
@@ -758,7 +764,8 @@ _dm_gate_static:
     ldr x9, [sp, #16]
     stp x9, x29, [x30, #232]
     mov x9, sp
-    str x9, [x30, #792]
+    add x10, x9, #16
+    str x10, [x30, #792]
     str x16, [x30, #800]
     add x10, x30, #816
     cmp x9, x10
@@ -776,8 +783,10 @@ _dm_gate_static:
     ldr x2, [sp, #800]
     bl _gate_dispatch_static
     ldr x9, [sp, #792]
+    ldr x10, [sp, #232]
+    str x10, [x9, #0]
     ldp x10, x11, [sp, #128]
-    stp x10, x11, [x9, #0]
+    stp x10, x11, [x9, #-16]
     ldr x9, [sp, #784]
     msr fpcr, x9
     ldr x9, [sp, #776]
@@ -816,7 +825,7 @@ _dm_gate_static:
     ldr x28, [sp, #224]
     ldr x30, [sp, #240]
     ldr x29, [sp, #792]
-    mov sp, x29
+    sub sp, x29, #16
     ret
 
 // 3) dm_thread_enter(entry, arg, sp): guest thread start. Switch to the guest stack given by the SDK and call entry with x0 = argument;

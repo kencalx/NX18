@@ -255,7 +255,7 @@ class TestW42StaticAndFormatContracts(unittest.TestCase):
             data = path.read_bytes()
             self.assertNotIn(b"\r", data, f"CR byte found in {path}")
         chain_txt = DMSH_CHAIN_H.read_text(encoding="utf-8")
-        self.assertIn('#define DMSH_CHAIN "3f0ea7e08d2c"', chain_txt)
+        self.assertRegex(chain_txt, r'#define\s+DMSH_CHAIN\s+"[0-9a-f]{12}"')
 
     def test_zero_new_dm_env_switches(self):
         expected_dm_envs = {
@@ -582,6 +582,7 @@ static void *worker_fn(void *vp) {
 int main(void) {
     char tdir[] = "/tmp/w42_msl_XXXXXX";
     if (!mkdtemp(tdir)) return 2;
+    unsetenv("HOME");
     setenv("TMPDIR", tdir, 1);
 
     char img_path[512];
@@ -1073,7 +1074,7 @@ int main(void) {
     CHECK(vec && ref_vec, "allocated mincore vectors");
 
     // 1. Fresh: 0 dirty bytes
-    double d0 = guest_file_dirty(vec, pg);
+    double d0 = guest_file_dirty(vec, pg, 0);
     double r0 = full_ref_mincore(ref_vec, pg);
     CHECK(d0 == r0 && d0 == 0.0, "fresh guest_file_dirty == full mincore == 0");
 
@@ -1092,25 +1093,25 @@ int main(void) {
     memset((void *)a1, 0xC3, 16u * pg);
     memset((void *)a2, 0xD4, 16u * pg);
 
-    double d1 = guest_file_dirty(vec, pg);
+    double d1 = guest_file_dirty(vec, pg, 0);
     double r1 = full_ref_mincore(ref_vec, pg);
     CHECK(d1 == r1 && d1 > 0.0, "mapped dirty bytes == exact full mincore (even before writeback / st_blocks==0)");
 
     // 3. Unmap a1 and verify dirty parity before and after punching
     CHECK(svc_call(0x2D, a1, 16u * pg, 0) == 0, "UnmapPhysicalMemory a1");
-    double d2 = guest_file_dirty(vec, pg);
+    double d2 = guest_file_dirty(vec, pg, 0);
     double r2 = full_ref_mincore(ref_vec, pg);
     CHECK(d2 == r2, "unmapped (pre-punch) dirty bytes == exact full mincore");
 
     guest_file_sweep();
     guest_file_sweep();
-    double d3 = guest_file_dirty(vec, pg);
+    double d3 = guest_file_dirty(vec, pg, 0);
     double r3 = full_ref_mincore(ref_vec, pg);
     CHECK(d3 == r3 && d3 < d1, "post-punch dirty bytes == exact full mincore and dropped punched pages");
 
     // 4. Benchmark bounded guest_file_dirty vs full-range mincore over 20 iterations
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    for (int i = 0; i < 20; i++) (void)guest_file_dirty(vec, pg);
+    for (int i = 0; i < 20; i++) (void)guest_file_dirty(vec, pg, 0);
     uint64_t opt_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
 
     uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);

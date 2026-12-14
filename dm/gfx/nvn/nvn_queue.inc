@@ -40,18 +40,31 @@ static nq_job *nq_job_alloc(void) {
 }
 static void nq_job_recycle(nq_job *j) {
     if (!j) return;
+    nvn_hmap kept = {0};
+    if (j->objects.cap > 0 && j->objects.cap <= 256) {
+        nvn_hm_clear(&j->objects, NULL);
+        kept = j->objects;
+    } else {
+        free(j->objects.keys);
+        free(j->objects.vals);
+    }
     memset(j, 0, sizeof *j);
+    j->objects = kept;
     os_unfair_lock_lock(&nq_job_pool_lk);
     if (nq_job_npool < NQ_JOB_POOL_MAX) {
         nq_job_pool[nq_job_npool++] = j;
         j = NULL;
     }
     os_unfair_lock_unlock(&nq_job_pool_lk);
-    free(j);
+    if (j) {
+        free(j->objects.keys);
+        free(j->objects.vals);
+        free(j);
+    }
 }
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
-    free(j->objects.keys); free(j->objects.vals); nq_job_recycle(j);
+    nq_job_recycle(j);
 }
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
 static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payload,uint32_t size) {

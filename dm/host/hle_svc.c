@@ -857,28 +857,46 @@ uint64_t dm_guest_file_trim(void) {
 // wired or dirtied (a mapped page that comes in this way stays clean), and a hole reads as a clean zero page. For a shared buffer over the files about to join the residency set (nvn_mtl.m
 // fwire_advise_run: merged ranges, in batches on a queue of its own with no lock held), so the mlock calls before its commit find the pages in memory or on their way. Any thread,
 // after the guest's memory is made (g_mem_ready); the files stay open for the run. The bytes asked for; 0 while the guest is anonymous or for a range outside the block
-uint64_t dm_guest_file_advise(const void *p, size_t n) {
-    if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire) || !g_gf_n || !n) return 0;
-    uintptr_t b0 = (uintptr_t)g_as, b1 = b0 + g_reserve, a = (uintptr_t)p;
-    uintptr_t end = n > UINTPTR_MAX - a ? UINTPTR_MAX : a + n;
-    uintptr_t lo = a < b0 ? b0 : a, hi = end > b1 ? b1 : end; uint64_t asked = 0;
+static uint64_t guest_file_advise_span(uintptr_t b0, size_t bsz, size_t chunk, const int *fds, int nfds, uintptr_t a, uintptr_t end) {
+    if (!nfds || !bsz || !chunk) return 0;
+    uintptr_t b1 = b0 + bsz;
+    uintptr_t lo = a < b0 ? b0 : a, hi = end > b1 ? b1 : end;
+    uint64_t asked = 0;
     while (lo < hi) {
-        size_t off = lo - b0, k = off / g_gf_chunk, in = off - k * g_gf_chunk, fsz = (int)k == g_gf_n - 1 ? g_reserve - k * g_gf_chunk : g_gf_chunk;
+        size_t off = lo - b0, k = off / chunk, in = off - k * chunk, fsz = (int)k == nfds - 1 ? bsz - k * chunk : chunk;
         size_t len = hi - lo < fsz - in ? hi - lo : fsz - in; if (len > ((size_t)1 << 30)) len = (size_t)1 << 30;   // ra_count is an int
         struct radvisory ra = {(off_t)in, (int)len};
-        if (!fcntl(g_gf_tab[k], F_RDADVISE, &ra)) asked += len;
+        if (!fcntl(fds[k], F_RDADVISE, &ra)) asked += len;
         lo += len;
     }
     return asked;
 }
-// Whether [p, p + n) lies in the guest's files, from the block's layout alone: 1 wholly inside the block with the guest in files, 0 wholly inside it with the guest anonymous, -1
-// not wholly inside it, or before the guest's memory is made (the caller asks the kernel). With the files, every page of the block is MAP_SHARED over them from guest_files_map
+uint64_t dm_guest_file_advise(const void *p, size_t n) {
+    if (!n) return 0;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t end = n > UINTPTR_MAX - a ? UINTPTR_MAX : a + n;
+    uint64_t asked = 0;
+    if (atomic_load_explicit(&g_mem_ready, memory_order_acquire) && g_gf_n)
+        asked += guest_file_advise_span((uintptr_t)g_as, g_reserve, g_gf_chunk, g_gf_tab, g_gf_n, a, end);
+    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_acquire);
+    for (int i = 0; i < nb; i++)
+        asked += guest_file_advise_span((uintptr_t)g_gf_bss[i].base, g_gf_bss[i].size, g_gf_bss[i].chunk, g_gf_bss[i].fds, g_gf_bss[i].nfds, a, end);
+    return asked;
+}
+// Whether [p, p + n) lies in the guest's files, from the block's layout alone: 1 wholly inside a file-backed giant module .bss or the block with the guest in files, 0 wholly inside the block with the guest anonymous, -1
+// not wholly inside any of them, or before the guest's memory is made (the caller asks the kernel). With the files, every page of the block is MAP_SHARED over them from guest_files_map
 // to the end: what the game gives back is only protected and punched (guest_release), MapMemory copies, and nothing maps anonymous memory over them. For the residency's
 // pre-wire (nvn_mtl.m fwire_range, under g_res_mu and often g_mu, for every shared buffer that joins the set): a few loads and no system call, where the kernel's look at a
 // buffer's mapping took 0.1-3.7 ms an add on a 1 GB file (memory.md, "The residency commit froze over the guest's files"). Any thread, as dm_guest_file_advise
 int dm_guest_file_backed(const void *p, size_t n) {
+    uintptr_t a = (uintptr_t)p;
+    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_acquire);
+    for (int i = 0; i < nb; i++) {
+        uintptr_t b0 = (uintptr_t)g_gf_bss[i].base;
+        if (a >= b0 && a - b0 < g_gf_bss[i].size && n <= g_gf_bss[i].size - (a - b0)) return 1;
+    }
     if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire)) return -1;
-    uintptr_t b0 = (uintptr_t)g_as, a = (uintptr_t)p;
+    uintptr_t b0 = (uintptr_t)g_as;
     if (a < b0 || a - b0 >= g_reserve || n > g_reserve - (a - b0)) return -1;
     return g_gf_n != 0;
 }

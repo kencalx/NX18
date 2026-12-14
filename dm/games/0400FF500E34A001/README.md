@@ -37,8 +37,9 @@ the GPU (upstream's host).
 | `mem_reserve 0x428000000`, `mem_alias 0x400000000`, `mem_stack 0x10000000`, `app_pool 0x240000000`, `sys_resource 0x6000000`, `mem_map_limit on` | `game.tsv`, `patches.py` | the NPDM declares 96 MB of system resource (`sys_resource 0x6000000`), so virtual address memory is on, and `main` never sets a heap. `nninitStartup` reserves a 60 GB address region (returning to `main+0x969a64`), as Xenoblade Chronicles X's does; `patches.py` cuts it to 12 GB and the first arena to 512 MB + 128 KB so it fits inside a 16 GB iPhone alias region. `mem_map_limit on` enforces Horizon's 9 GB physical-pool limit so the engine's startup capacity probe stops below the pool |
 | `pad_layout full` | `game.tsv` | a 3D game, as the Switch 1 profile |
 
-There is no game-specific patch and no rewriter cut. The SDK takes the existing
-function-matched `AddressRegionManager` cut (`rewrite_sdk.log`).
+Its 2.0.0 `main` carries six allocator alias cuts in [`patches.py`](patches.py) (`ALIAS_CUTS`,
+shrinking the 60 GB outer region to 12 GB and the first arena to 512 MB + 128 KB for an iPhone's
+alias region). The SDK takes the existing function-matched `AddressRegionManager` cut (`rewrite_sdk.log`).
 
 ## Files
 

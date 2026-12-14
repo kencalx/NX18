@@ -103,7 +103,10 @@ class Registry(unittest.TestCase):
                     self.assertEqual(module, 'sdk')
                 else:
                     self.assertEqual(p.name, 'patches.py')
-                    self.assertIn(module, game.load(p.parent.name).words('modules'))
+                    if (p.parent / 'game.tsv').is_file():
+                        self.assertIn(module, game.load(p.parent.name).words('modules'))
+                    else:
+                        self.assertIn(module, ('main',) + tuple(f'subsdk{i}' for i in range(10)))
                     self.assertNotEqual(module, 'sdk', 'SDK fixes belong in sdk_patches.py, for every game')
                 self.assertTrue(rules)
                 for rule in rules: validate(rule)
@@ -114,7 +117,10 @@ class Registry(unittest.TestCase):
         for p, m in MODS.items():
             for module, rules in getattr(m, 'MATCH_OBS', {}).items():
                 self.assertEqual(p.name, 'patches.py', f'{p}: gates placed by function belong to a game')
-                self.assertIn(module, game.load(p.parent.name).words('modules'), f'{p}: MATCH_OBS of {module!r}, a module the profile lacks (patch_nso.py would never read it)')
+                if (p.parent / 'game.tsv').is_file():
+                    self.assertIn(module, game.load(p.parent.name).words('modules'), f'{p}: MATCH_OBS of {module!r}, a module the profile lacks (patch_nso.py would never read it)')
+                else:
+                    self.assertIn(module, ('main',) + tuple(f'subsdk{i}' for i in range(10)), f'{p}: MATCH_OBS of {module!r}')
                 self.assertTrue(rules)
                 for rule in rules: validate_gates(rule)
 
@@ -134,7 +140,10 @@ class Registry(unittest.TestCase):
         for p, m in MODS.items():
             for module, entries in getattr(m, 'MATCH_SURVEY', {}).items():
                 self.assertEqual(p.name, 'patches.py', f'{p}: surveys belong to a game')
-                self.assertIn(module, game.load(p.parent.name).words('modules'))
+                if (p.parent / 'game.tsv').is_file():
+                    self.assertIn(module, game.load(p.parent.name).words('modules'))
+                else:
+                    self.assertIn(module, ('main',) + tuple(f'subsdk{i}' for i in range(10)))
                 self.assertTrue(getattr(m, 'MATCH_CUTS', {}).get(module), f'{p}: a survey of {module!r} runs only after a MATCH_CUTS rule of it misses')
                 for entry in entries: validate_survey(entry)
 

@@ -87,7 +87,7 @@ _Static_assert(offsetof(dm_fast_thr_t, nsvc_any) == 0 && offsetof(dm_fast_thr_t,
                "dm_fast_thr_t layout must match entry.S");
 typedef struct thr {
     union {
-        dm_fast_thr_t fast;
+        _Alignas(128) dm_fast_thr_t fast;
         struct {
             uint64_t nsvc_any;      // every SVC that entered through the gate (thr_svc_enter / _dm_fast_gate): "no other SVC between" for an event poll (dm_evpoll_note)
             uint64_t nsvc;          // SVC count (for the state dump)
@@ -102,7 +102,8 @@ typedef struct thr {
             uint64_t mask;
         };
     };
-    uint64_t entry, arg, stack_top;
+    _Alignas(128) uint64_t entry;
+    uint64_t arg, stack_top;
     uint32_t init_fpcr, init_fpsr;   // the creator's FPU status at CreateThread (Horizon's KThreadContext::CloneFpuStatus), set in thread_main before dm_thread_enter
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, entered, exited, cancel;   // entered: its pthread has been dispatched and goes on to guest code
@@ -191,8 +192,9 @@ _Static_assert(offsetof(thr_t, fast) == 0 && offsetof(thr_t, nsvc_any) == 0 &&
                offsetof(thr_t, last_lr) == 24 && offsetof(thr_t, handle) == 32 &&
                offsetof(thr_t, prio) == 36 && offsetof(thr_t, fast_core) == 40 &&
                offsetof(thr_t, last_svc) == 44 && offsetof(thr_t, fast_slow) == 48 &&
-               offsetof(thr_t, core) == 52 && offsetof(thr_t, mask) == 56,
-               "thr_t fast-field union must match dm_fast_thr_t");
+               offsetof(thr_t, core) == 52 && offsetof(thr_t, mask) == 56 &&
+               offsetof(thr_t, entry) == 128,
+               "thr_t fast-field union must match dm_fast_thr_t and occupy its own 128-byte line");
 static thr_t *g_all;
 static pthread_key_t g_keythr;
 static __thread thr_t *t_cur_thr;
@@ -608,6 +610,7 @@ static thr_t *thr_alloc(void) {
     void *p = NULL;
     if (posix_memalign(&p, 128, sizeof(thr_t)) != 0 || !p) return NULL;
     memset(p, 0, sizeof(thr_t));
+    ((thr_t *)p)->fast.handle = 0xffffffffu;
     return (thr_t *)p;
 }
 static _Atomic uint64_t g_hspin_ns;
@@ -782,6 +785,7 @@ static void wake(thr_t *t, int64_t res) {
 // A relative timeout is on host time also under the deterministic clock (DM_DETCLOCK): that clock advances only at a present, which this wait may be holding up
 // (Mario Kart World stopped at frame 2 with its workers in SleepThread; upstream PR #2027)
 static int64_t block(thr_t *t, int kind, int64_t ns) {
+    if (ns == 0) { wait_ov_set(t, NULL); return R_TIMEOUT; }
     wbkt_sync_locked();
     t->wkind = kind; t->woke = 0;
     t->next = g_wait;
@@ -790,7 +794,6 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     g_wait = t;
     t->wseq = ++g_wseq;
     wbkt_link_node_locked(t);
-    if (ns == 0) { wait_unlink(t); t->wkind = 0; wait_ov_set(t, NULL); return R_TIMEOUT; }
     hand_leave(t);
     int timed = ns > 0 && ns < BLOCK_MAX_REL_NS;
     struct timespec dl;
@@ -2078,23 +2081,31 @@ static int yield_wfet_on(void) {
 // on matching park_progress() without issuing os_sync_wake_by_address_all syscalls.
 static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
 #if defined(__aarch64__)
-    if (!dm_spin_wfet()) return 0;
+    if (!dm_spin_wfet() || !park_mode()) return 0;
     uint64_t ticks = dm_cnt_ticks(wait_ns);
     if (!ticks) return 0;
     int bg = me ? park_is_bg(me) : 0;
+    int fresh = 1;
     if (me) {
-        if (park_mode()) park_reg(me, 1);
+        fresh = park_reg(me, 1);
         bg = me->pk_reg ? (int)me->pk_bg : bg;
     } else {
         atomic_fetch_add_explicit(&g_pk_reg, 1, memory_order_seq_cst);
         atomic_fetch_add_explicit(&dm_fast_svc_slow, 1u, memory_order_seq_cst);
     }
     _Atomic uint32_t *pword = bg ? &g_pk_bg_word : &g_pk_word;
-    uint64_t dl = dm_cntvctss() + ticks;
     uint32_t snap = atomic_load_explicit(pword, memory_order_acquire);
+    if (me && !fresh && snap != me->pk_v) {
+        me->pk_v = snap;
+        return 1;
+    }
+    uint64_t dl = dm_cntvctss() + ticks;
     for (;;) {
         uint32_t wcur = dm_wfe_once32(pword, snap, dl);
-        if (wcur != snap || dm_cntvctss() >= dl) break;
+        if (wcur != snap || dm_cntvctss() >= dl) {
+            if (me) me->pk_v = wcur;
+            break;
+        }
     }
     if (!me) {
         atomic_fetch_sub_explicit(&g_pk_reg, 1, memory_order_relaxed);
@@ -2107,10 +2118,12 @@ static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
     return 0;
 #endif
 }
-static inline void short_sleep_wfet(thr_t *me, int64_t short_ns) {
-    if (short_ns < SHORT_WFET_MIN_NS || !me || me->ys_n < 2 || !yield_wfet_on()) return;
+static inline int short_sleep_wfet(thr_t *me, int64_t short_ns) {
+    if (short_ns < SHORT_WFET_MIN_NS || !me || me->ys_n < 2 || !yield_wfet_on()) return 0;
     uint64_t wait_ns = (uint64_t)short_ns < SHORT_WFET_CAP_NS ? (uint64_t)short_ns : SHORT_WFET_CAP_NS;
-    if (wfet_wait_progress_ns(me, wait_ns)) atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
+    if (!wfet_wait_progress_ns(me, wait_ns)) return 0;
+    atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
+    return 1;
 }
 static inline int barrier_spin_wfet(thr_t *me) {
     if (!me || !ystorm_mode() || me->ys_n < 3 || !yield_wfet_on()) return 0;
@@ -2157,13 +2170,14 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
         st = ystorm_note(me, y0, moved);
         pk = park_check(me, y0, clkread);   // DM_YIELD_PARK: park instead of a storm sleep, a sched_yield or returning at once
     }
+    int wfet_halted = 0;
     if (clock) { THR_STAT_ADD(me->nclkyield, 1); clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
-    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (!barrier_spin_wfet(me)) { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
-    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) short_sleep_wfet(me, short_ns); }
+    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (barrier_spin_wfet(me)) wfet_halted = 1; else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
+    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
     me->poll_ret = me->ys_ret = now_ns();
-    me->ys_d = THR_STAT_LOAD(me->nbackoff) + THR_STAT_LOAD(me->nstsleep) + THR_STAT_LOAD(me->npark) != sl0 ? 0 : me->poll_ret - y0;   // the yield's host time, for the tight run's CPU time; none of a yield that slept
+    me->ys_d = (wfet_halted || THR_STAT_LOAD(me->nbackoff) + THR_STAT_LOAD(me->nstsleep) + THR_STAT_LOAD(me->npark) != sl0) ? 0 : me->poll_ret - y0;   // the yield's host time, for the tight run's CPU time; none of a yield that slept or halted in WFET
     if (me->ys_d > YS_GAP_NS) me->ys_d = YS_GAP_NS;   // at most 2 µs: a sched_yield returns in about 0.1 µs on its core, so the rest is time off the core (busy cores), not CPU time
     if (clock && sig == me->cw_sig) me->cw_last = me->poll_ret;
     if (me->handle == 0x1001) { main_yield_add(&g_main_yield.ns, me->poll_ret - y0); main_yield_add(&g_main_yield.n, 1); }
@@ -2756,18 +2770,20 @@ static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t
                     uint64_t ticks = dm_cnt_ticks(dl - after);
                     if (ticks) {
                         uint64_t wdl = dm_cntvctss() + ticks;
+                        int wfet_woken = 0;
                         for (;;) {
                             if (wide) {
                                 uint64_t wcur = dm_wfe_once64((_Atomic uint64_t *)(uintptr_t)w, v, wdl);
-                                if (goal ? wcur >= goal : wcur != v) { timer = 0; break; }
+                                if (goal ? wcur >= goal : wcur != v) { wfet_woken = 1; break; }
                                 v = wcur;
                             } else {
                                 uint32_t wcur = dm_wfe_once32((_Atomic uint32_t *)(uintptr_t)w, (uint32_t)v, wdl);
-                                if (goal ? (uint64_t)wcur >= goal : wcur != (uint32_t)v) { timer = 0; break; }
+                                if (goal ? (uint64_t)wcur >= goal : wcur != (uint32_t)v) { wfet_woken = 1; break; }
                                 v = wcur;
                             }
                             if (dm_cntvctss() >= wdl) break;
                         }
+                        if (wfet_woken) { how = EP_WOKEN; break; }
                     }
                 }
 #endif
@@ -3287,6 +3303,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         } else if (i > 0 && i < MAX_H && g_h[i].type == O_THREAD) {
             thr_t *t = g_h[i].obj;
             g_h[i].type = O_FREE; g_h[i].obj = NULL;
+            if (__atomic_load_n(&t->fast.handle, __ATOMIC_RELAXED) == (uint32_t)regs[0])
+                __atomic_store_n(&t->fast.handle, 0xffffffffu, __ATOMIC_RELEASE);
             t->closed = 1;
             if (!t->started) pthread_cond_broadcast(&t->cv);   // a thread that never started ends now (thread_main)
             if (t->exited && !t->refs) thr_free(t);

@@ -59,7 +59,7 @@ STACK = 0x40100000
 
 # (gid, replay_rt, frame_wg, upload_slots, upscaler_rcas, upscaler_bilinear)
 SWITCH2_FLAGSHIPS = (
-    ('0400486024DEC000', 1, 1, 8, 1, 0),  # Ocarina of Time
+    ('0400486024DEC000', 1, 1, 16, 1, 0),  # Ocarina of Time
     ('040015100B514001', 1, 1, 3, 0, 0),  # Super Mario Bros. Wonder S2
     ('0400380020056000', 1, 1, 8, 0, 0),  # Splatoon Raiders
     ('040041E0212AE000', 1, 1, 8, 0, 0),  # Fast Fusion

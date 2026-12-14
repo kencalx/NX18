@@ -184,8 +184,11 @@ uint64_t gate_dispatch_static(uint64_t ret_addr, uint64_t *regs, uint64_t packed
             return 0;
         case G_SVC: {
             void thr_svc_enter(uint64_t *, uint64_t), thr_svc_leave(void);
-            thr_svc_enter(regs, ret_addr);
-            uint64_t r = svc_dispatch(arg, regs, ret_addr);
+            uint64_t orig = ret_addr;
+            for (unsigned i = gate_h(ret_addr); g_gate[i].ret; i = (i + 1) & ((1u << GATE_BITS) - 1))
+                if (g_gate[i].ret == ret_addr) { orig = g_gate[i].orig; break; }
+            thr_svc_enter(regs, orig);
+            uint64_t r = svc_dispatch(arg, regs, orig);
             thr_svc_leave();
             return r;
         }

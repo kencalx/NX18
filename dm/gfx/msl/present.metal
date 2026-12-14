@@ -1,5 +1,9 @@
 // The present: the frame drawn into the drawable, cropped (nvn_mtl.m present_pipeline)
 #include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#if __METAL_VERSION__ >= 400 && __has_include(<MetalPerformancePrimitives/MPPTensorOpsConvolution2d.h>)
+#include <MetalPerformancePrimitives/MPPTensorOpsConvolution2d.h>
+#endif
 using namespace metal;
 struct V { float4 p [[position]]; float2 uv; };
 vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
@@ -266,4 +270,497 @@ fragment float4 fs_rcas_edr(V in [[stage_in]], texture2d<float> t [[texture(0)]]
     float inv_den = 1.0f / fma(4.0f, lobe, 1.0f);
     float3 rgb = fma(lobe, b + d + f + h, e) * inv_den;
     return float4(auto_hdr_p3(rgb, c.k.w), 1.0f);   // opaque, as fs_edr
+}
+
+// ---- Neural Auto-HDR (DM_AUTO_HDR=2 / neural, nvn_autohdr.inc) ----
+// 240x135 (or 480x270) micro-CNN (AutoHdrGainNet: 6->16 3x3 + SiLU -> 16->16 3x3 d=2 + SiLU -> 16->2 1x1)
+// with inline Metal 4.1 MPPTensorOpsConvolution2d (DM_AUTOHDR_MPP=1) and Core AI .mtlpackage fallback (DM_AUTOHDR_MPP=0),
+// scene-cut-aware temporal IIR smoothing, and 4-tap luma-guided bilateral EDR lookup in fs_edr_neural / fs_rcas_edr_neural.
+struct AutoHdrParams {
+    float4 crop;       // (cx/tw, cy/th, cw/tw, ch/th)
+    float4 clamp_uv;   // (min_u, min_v, max_u, max_v)
+    uint gw, gh;       // gain grid dimensions (e.g. 240x135)
+    uint ml_stride;    // 128B-aligned FP16 row stride ((gw + 63) & ~63) for Core AI MTLTensor
+    uint flags;        // bit 0: force_cut, bit 1: has_prev_stat
+};
+struct AutoHdrStatMut {
+    atomic_uint sum_luma_q10;
+    atomic_uint hi_pixels;
+    atomic_uint total_cnt;
+    atomic_uint max_gain_q10;
+    atomic_uint sum_hi_q10;
+    uint cut;
+    uint pad0;
+    uint pad1;
+};
+struct AutoHdrStatRo {
+    uint sum_luma_q10;
+    uint hi_pixels;
+    uint total_cnt;
+    uint max_gain_q10;
+    uint sum_hi_q10;
+    uint cut;
+    uint pad0;
+    uint pad1;
+};
+
+static inline float3 ah_srgb_to_p3_exp(float3 rgb) {
+    float3 lin = srgb_to_linear(rgb);
+    return max(mix(rec709_to_p3(lin), lin, 0.20f), 0.0f);
+}
+static inline float ah_p3_luma(float3 p3) {
+    return dot(p3, float3(0.2289746f, 0.6917385f, 0.0792869f));
+}
+static inline void ah_scene_key_and_cut(
+    uint cur_sum_q10, uint cur_hi, uint cur_tot,
+    device const AutoHdrStatRo *prev_stat, uint flags,
+    thread float &scene_key, thread bool &is_cut) {
+    float cur_cnt = max(float(cur_tot), 1.0f);
+    scene_key = saturate(float(cur_sum_q10) / (cur_cnt * 1024.0f));
+    bool cut = ((flags & 1u) != 0u) || ((flags & 2u) == 0u) || (prev_stat->total_cnt == 0u);
+    if (!cut) {
+        float prev_cnt = max(float(prev_stat->total_cnt), 1.0f);
+        float prev_key = saturate(float(prev_stat->sum_luma_q10) / (prev_cnt * 1024.0f));
+        float cur_hf = float(cur_hi) / cur_cnt;
+        float prev_hf = float(prev_stat->hi_pixels) / prev_cnt;
+        if (abs(scene_key - prev_key) > 0.14f || abs(cur_hf - prev_hf) > 0.18f) cut = true;
+    }
+    is_cut = cut;
+}
+
+kernel void autohdr_downsample(
+    texture2d<float, access::sample> src [[texture(0)]],
+    texture2d<half, access::write> feat0 [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    device AutoHdrStatMut *stat [[buffer(0)]],
+    constant AutoHdrParams &p [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint li [[thread_index_in_threadgroup]],
+    uint si [[simdgroup_index_in_threadgroup]],
+    uint sl [[thread_index_in_simdgroup]],
+    uint nsg [[simdgroups_per_threadgroup]]) {
+    uint luma_q10 = 0u;
+    uint hi_flag = 0u;
+    uint hi_q10 = 0u;
+    uint valid_u = 0u;
+    if (gid.x < p.gw && gid.y < p.gh) {
+        float du = 1.0f / float(p.gw);
+        float dv = 1.0f / float(p.gh);
+        float u0 = float(gid.x) * du;
+        float v0 = float(gid.y) * dv;
+        float2 uv00 = clamp(fma(float2(u0 + 0.25f * du, v0 + 0.25f * dv), p.crop.zw, p.crop.xy), p.clamp_uv.xy, p.clamp_uv.zw);
+        float2 uv10 = clamp(fma(float2(u0 + 0.75f * du, v0 + 0.25f * dv), p.crop.zw, p.crop.xy), p.clamp_uv.xy, p.clamp_uv.zw);
+        float2 uv01 = clamp(fma(float2(u0 + 0.25f * du, v0 + 0.75f * dv), p.crop.zw, p.crop.xy), p.clamp_uv.xy, p.clamp_uv.zw);
+        float2 uv11 = clamp(fma(float2(u0 + 0.75f * du, v0 + 0.75f * dv), p.crop.zw, p.crop.xy), p.clamp_uv.xy, p.clamp_uv.zw);
+        float3 p00 = ah_srgb_to_p3_exp(src.sample(samp, uv00, level(0)).rgb);
+        float3 p10 = ah_srgb_to_p3_exp(src.sample(samp, uv10, level(0)).rgb);
+        float3 p01 = ah_srgb_to_p3_exp(src.sample(samp, uv01, level(0)).rgb);
+        float3 p11 = ah_srgb_to_p3_exp(src.sample(samp, uv11, level(0)).rgb);
+        float y00 = ah_p3_luma(p00);
+        float y10 = ah_p3_luma(p10);
+        float y01 = ah_p3_luma(p01);
+        float y11 = ah_p3_luma(p11);
+        float3 p3_avg = 0.25f * (p00 + p10 + p01 + p11);
+        float y_lin = 0.25f * (y00 + y10 + y01 + y11);
+        float max_c = max(p3_avg.r, max(p3_avg.g, p3_avg.b));
+        float min_c = min(p3_avg.r, min(p3_avg.g, p3_avg.b));
+        float chroma = saturate(max_c - min_c);
+        float y_max = max(max(y00, y10), max(y01, y11));
+        float y_min = min(min(y00, y10), min(y01, y11));
+        float sub_range = saturate(y_max - y_min);
+        feat0.write(half4(half(y_lin), half(max_c), half(chroma), half(sub_range)), gid);
+        luma_q10 = uint(saturate(y_lin) * 1024.0f + 0.5f);
+        hi_flag = (max_c > 0.50f || y_max > 0.50f) ? 1u : 0u;
+        hi_q10 = uint(max(y_lin - 0.50f, 0.0f) * 1024.0f + 0.5f);
+        valid_u = 1u;
+    }
+    uint sg_luma = simd_sum(luma_q10);
+    uint sg_hi = simd_sum(hi_flag);
+    uint sg_hiq = simd_sum(hi_q10);
+    uint sg_val = simd_sum(valid_u);
+    threadgroup uint tg_luma[8];
+    threadgroup uint tg_hi[8];
+    threadgroup uint tg_hiq[8];
+    threadgroup uint tg_val[8];
+    if (sl == 0u && si < 8u) {
+        tg_luma[si] = sg_luma;
+        tg_hi[si] = sg_hi;
+        tg_hiq[si] = sg_hiq;
+        tg_val[si] = sg_val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (li == 0u) {
+        uint s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+        for (uint k = 0u; k < nsg && k < 8u; k++) {
+            s0 += tg_luma[k];
+            s1 += tg_hi[k];
+            s2 += tg_hiq[k];
+            s3 += tg_val[k];
+        }
+        if (s3 > 0u) {
+            atomic_fetch_add_explicit(&stat->sum_luma_q10, s0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&stat->hi_pixels, s1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&stat->sum_hi_q10, s2, memory_order_relaxed);
+            atomic_fetch_add_explicit(&stat->total_cnt, s3, memory_order_relaxed);
+        }
+    }
+}
+
+#if __METAL_VERSION__ >= 400 && __has_include(<MetalPerformancePrimitives/MPPTensorOpsConvolution2d.h>)
+kernel void autohdr_mpp_gain(
+    texture2d<half, access::read> feat0 [[texture(0)]],
+    texture2d<half, access::read> gain_prev [[texture(1)]],
+    texture2d<half, access::write> gain_cur [[texture(2)]],
+    device half *w_buf [[buffer(0)]],
+    constant AutoHdrParams &p [[buffer(1)]],
+    device AutoHdrStatMut *cur_stat [[buffer(2)]],
+    device const AutoHdrStatRo *prev_stat [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint li [[thread_index_in_threadgroup]],
+    uint si [[simdgroup_index_in_threadgroup]],
+    uint sl [[thread_index_in_simdgroup]]) {
+    int iw = int(p.gw), ih = int(p.gh);
+    int tx0 = int(tg.x) * 8, ty0 = int(tg.y) * 8;
+
+    uint cur_sum_q10 = atomic_load_explicit(&cur_stat->sum_luma_q10, memory_order_relaxed);
+    uint cur_hi = atomic_load_explicit(&cur_stat->hi_pixels, memory_order_relaxed);
+    uint cur_tot = atomic_load_explicit(&cur_stat->total_cnt, memory_order_relaxed);
+    float scene_key = 0.0f;
+    bool is_cut = true;
+    ah_scene_key_and_cut(cur_sum_q10, cur_hi, cur_tot, prev_stat, p.flags, scene_key, is_cut);
+    if (li == 0u && tg.x == 0u && tg.y == 0u) {
+        cur_stat->cut = is_cut ? 1u : 0u;
+    }
+
+    // Threadgroup SRAM (~17.8 KB; padded for 8-row MPPTensorOpsConvolution2d tile loads
+    // so execution_simdgroups<4> never overreads past h1_tg / in_tg into adjacent SRAM).
+    threadgroup half4 tg_feat[16][16];
+    threadgroup half in_tg[18 * 16 * 6];
+    threadgroup half h1_tg[16 * 16 * 16];
+    threadgroup half h2_tg[12 * 16 * 16];
+    threadgroup half tg_c1b[16];
+    threadgroup half tg_head_w[50];
+
+    // 1. Load 16x16 feature tile [tx0-4..tx0+11] x [ty0-4..ty0+11] + c1.bias (16) + c2.bias/c3.{weight,bias} (50)
+    for (uint idx = li; idx < 256u; idx += 128u) {
+        uint ly = idx >> 4u;
+        uint lx = idx & 15u;
+        uint sx = uint(clamp(tx0 - 4 + int(lx), 0, iw - 1));
+        uint sy = uint(clamp(ty0 - 4 + int(ly), 0, ih - 1));
+        tg_feat[ly][lx] = feat0.read(uint2(sx, sy));
+    }
+    if (li < 50u) {
+        tg_head_w[li] = w_buf[3184u + li];
+    } else if (li >= 64u && li < 80u) {
+        tg_c1b[li - 64u] = w_buf[864u + (li - 64u)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Pack exact 6-channel NHWC input [14x16x6] with zero-padding outside [0, gw) x [0, gh)
+    half scene_key_h = half(scene_key);
+    for (uint idx = li; idx < 18u * 16u; idx += 128u) {
+        uint ly = idx >> 4u;
+        uint lx = idx & 15u;
+        int gx = tx0 - 3 + int(lx);
+        int gy = ty0 - 3 + int(ly);
+        uint base = idx * 6u;
+        if (lx < 14u && ly < 14u && gx >= 0 && gx < iw && gy >= 0 && gy < ih) {
+            half4 f = tg_feat[ly + 1u][lx + 1u];
+            float y_nb = 0.25f * (float(tg_feat[ly + 1u][lx].x) + float(tg_feat[ly + 1u][lx + 2u].x)
+                                + float(tg_feat[ly][lx + 1u].x) + float(tg_feat[ly + 2u][lx + 1u].x));
+            half lap = half(clamp(float(f.x) - y_nb, -1.0f, 1.0f));
+            in_tg[base + 0u] = f.x;
+            in_tg[base + 1u] = f.y;
+            in_tg[base + 2u] = f.z;
+            in_tg[base + 3u] = f.w;
+            in_tg[base + 4u] = lap;
+            in_tg[base + 5u] = scene_key_h;
+        } else {
+            in_tg[base + 0u] = 0.0h;
+            in_tg[base + 1u] = 0.0h;
+            in_tg[base + 2u] = 0.0h;
+            in_tg[base + 3u] = 0.0h;
+            in_tg[base + 4u] = 0.0h;
+            in_tg[base + 5u] = 0.0h;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. MPP Layer 1: Conv2d 6->16, 3x3, dilation=1, [14x16x6] -> [12x16x16]
+    auto t_in = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
+        in_tg, dextents<int, 4>(6, 16, 14, 1));
+    auto t_w1 = tensor<device half, dextents<int, 4>, tensor_inline>(
+        w_buf, dextents<int, 4>(16, 6, 3, 3));
+    auto t_h1 = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
+        h1_tg, dextents<int, 4>(16, 16, 12, 1));
+    constexpr auto desc1 = mpp::tensor_ops::convolution2d_descriptor(
+        int4(16, 16, 12, 1),
+        int4(6, 16, 14, 1),
+        int2(3, 3),
+        mpp::tensor_ops::convolution2d_activation_layout::nhwc,
+        mpp::tensor_ops::convolution2d_weights_layout::hwio,
+        int2(1, 1),
+        int2(1, 1),
+        1,
+        true,
+        mpp::tensor_ops::convolution2d_descriptor::mode::multiply);
+    mpp::tensor_ops::convolution2d<desc1, execution_simdgroups<4>> op1;
+    op1.set_offsets(int2(1, 1));
+    op1.run(t_in, t_w1, t_h1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Add c1.bias + SiLU and zero out-of-image pixels [tx0-2..tx0+9] x [ty0-2..ty0+9] (and cols 12..15, guard rows 12..15)
+    for (uint idx = li; idx < 16u * 16u * 16u; idx += 128u) {
+        uint p_idx = idx >> 4u;
+        uint ch = idx & 15u;
+        uint ly = p_idx >> 4u;
+        uint lx = p_idx & 15u;
+        int gx = tx0 - 2 + int(lx);
+        int gy = ty0 - 2 + int(ly);
+        if (lx < 12u && ly < 12u && gx >= 0 && gx < iw && gy >= 0 && gy < ih) {
+            float v = float(h1_tg[idx]) + float(tg_c1b[ch]);
+            h1_tg[idx] = half(v / (1.0f + exp(-v)));
+        } else {
+            h1_tg[idx] = 0.0h;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. MPP Layer 2: Conv2d 16->16, 3x3, dilation=2, [12x16x16] -> [8x8x16]
+    auto t_w2 = tensor<device half, dextents<int, 4>, tensor_inline>(
+        w_buf + 880u, dextents<int, 4>(16, 16, 3, 3));
+    auto t_h2 = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
+        h2_tg, dextents<int, 4>(16, 8, 8, 1));
+    constexpr auto desc2 = mpp::tensor_ops::convolution2d_descriptor(
+        int4(16, 8, 8, 1),
+        int4(16, 16, 12, 1),
+        int2(3, 3),
+        mpp::tensor_ops::convolution2d_activation_layout::nhwc,
+        mpp::tensor_ops::convolution2d_weights_layout::hwio,
+        int2(1, 1),
+        int2(2, 2),
+        1,
+        true,
+        mpp::tensor_ops::convolution2d_descriptor::mode::multiply);
+    mpp::tensor_ops::convolution2d<desc2, execution_simdgroups<4>> op2;
+    op2.set_offsets(int2(2, 2));
+    op2.run(t_h1, t_w2, t_h2);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 5. Fused c2.bias + SiLU + c3 (16->2 1x1) + temporal IIR into RG16Float gain_cur
+    uint my_gain_q10 = 1024u;
+    if (li < 64u) {
+        uint lx = li & 7u;
+        uint ly = li >> 3u;
+        int gx = tx0 + int(lx);
+        int gy = ty0 + int(ly);
+        if (gx < iw && gy < ih) {
+            uint h_base = (ly * 8u + lx) * 16u;
+            float acc0 = float(tg_head_w[48u]);
+            float acc1 = float(tg_head_w[49u]);
+            for (uint ch = 0u; ch < 16u; ch++) {
+                float v = float(h2_tg[h_base + ch]) + float(tg_head_w[ch]);
+                float act = v / (1.0f + exp(-v));
+                acc0 = fma(act, float(tg_head_w[16u + ch]), acc0);
+                acc1 = fma(act, float(tg_head_w[32u + ch]), acc1);
+            }
+            float g_mag = 1.0f / (1.0f + exp(-clamp(acc0, -8.0f, 8.0f)));
+            float em_p = 1.0f / (1.0f + exp(-clamp(acc1, -8.0f, 8.0f)));
+            half4 fc = tg_feat[ly + 4u][lx + 4u];
+            float floor_gate = saturate((float(fc.y) - 0.18f) * 4.0f);
+            half g_raw = half(saturate(g_mag * em_p * floor_gate));
+            uint2 gp = uint2(uint(gx), uint(gy));
+            half g_prev = is_cut ? g_raw : gain_prev.read(gp).r;
+            half g_t = is_cut ? g_raw : mix(g_prev, g_raw, 0.22h);
+            gain_cur.write(half4(g_t, fc.x, 0.0h, 0.0h), gp);
+            my_gain_q10 = uint(fma(2.0f, float(g_t), 1.0f) * 1024.0f + 0.5f);
+        }
+    }
+    uint sg_max = simd_max(my_gain_q10);
+    if (sl == 0u && si < 2u) {
+        atomic_fetch_max_explicit(&cur_stat->max_gain_q10, sg_max, memory_order_relaxed);
+    }
+}
+#endif
+
+kernel void autohdr_ml_pack(
+    texture2d<half, access::read> feat0 [[texture(0)]],
+    device half *ml_in [[buffer(0)]],
+    constant AutoHdrParams &p [[buffer(1)]],
+    device const AutoHdrStatRo *cur_stat [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.gw || gid.y >= p.gh) return;
+    int iw = int(p.gw), ih = int(p.gh);
+    int gx = int(gid.x), gy = int(gid.y);
+    half4 f = feat0.read(gid);
+    half y_l = feat0.read(uint2(uint(max(gx - 1, 0)), gid.y)).x;
+    half y_r = feat0.read(uint2(uint(min(gx + 1, iw - 1)), gid.y)).x;
+    half y_u = feat0.read(uint2(gid.x, uint(max(gy - 1, 0)))).x;
+    half y_d = feat0.read(uint2(gid.x, uint(min(gy + 1, ih - 1)))).x;
+    half lap = half(clamp(float(f.x) - 0.25f * (float(y_l) + float(y_r) + float(y_u) + float(y_d)), -1.0f, 1.0f));
+    float cur_cnt = max(float(cur_stat->total_cnt), 1.0f);
+    half scene_key_h = half(saturate(float(cur_stat->sum_luma_q10) / (cur_cnt * 1024.0f)));
+    uint plane = p.ml_stride * p.gh;
+    uint off = gid.y * p.ml_stride + gid.x;
+    ml_in[0u * plane + off] = f.x;
+    ml_in[1u * plane + off] = f.y;
+    ml_in[2u * plane + off] = f.z;
+    ml_in[3u * plane + off] = f.w;
+    ml_in[4u * plane + off] = lap;
+    ml_in[5u * plane + off] = scene_key_h;
+}
+
+kernel void autohdr_ml_apply(
+    texture2d<half, access::read> feat0 [[texture(0)]],
+    texture2d<half, access::read> gain_prev [[texture(1)]],
+    texture2d<half, access::write> gain_cur [[texture(2)]],
+    device const half *ml_out [[buffer(0)]],
+    constant AutoHdrParams &p [[buffer(1)]],
+    device AutoHdrStatMut *cur_stat [[buffer(2)]],
+    device const AutoHdrStatRo *prev_stat [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint sl [[thread_index_in_simdgroup]]) {
+    uint cur_sum_q10 = atomic_load_explicit(&cur_stat->sum_luma_q10, memory_order_relaxed);
+    uint cur_hi = atomic_load_explicit(&cur_stat->hi_pixels, memory_order_relaxed);
+    uint cur_tot = atomic_load_explicit(&cur_stat->total_cnt, memory_order_relaxed);
+    float scene_key = 0.0f;
+    bool is_cut = true;
+    ah_scene_key_and_cut(cur_sum_q10, cur_hi, cur_tot, prev_stat, p.flags, scene_key, is_cut);
+    if (gid.x == 0u && gid.y == 0u) {
+        cur_stat->cut = is_cut ? 1u : 0u;
+    }
+    uint my_gain_q10 = 1024u;
+    if (gid.x < p.gw && gid.y < p.gh) {
+        uint plane = p.ml_stride * p.gh;
+        uint off = gid.y * p.ml_stride + gid.x;
+        float logit0 = float(ml_out[0u * plane + off]);
+        float logit1 = float(ml_out[1u * plane + off]);
+        float g_mag = 1.0f / (1.0f + exp(-clamp(logit0, -8.0f, 8.0f)));
+        float em_p = 1.0f / (1.0f + exp(-clamp(logit1, -8.0f, 8.0f)));
+        half4 fc = feat0.read(gid);
+        float floor_gate = saturate((float(fc.y) - 0.18f) * 4.0f);
+        half g_raw = half(saturate(g_mag * em_p * floor_gate));
+        half g_prev = is_cut ? g_raw : gain_prev.read(gid).r;
+        half g_t = is_cut ? g_raw : mix(g_prev, g_raw, 0.22h);
+        gain_cur.write(half4(g_t, fc.x, 0.0h, 0.0h), gid);
+        my_gain_q10 = uint(fma(2.0f, float(g_t), 1.0f) * 1024.0f + 0.5f);
+    }
+    uint sg_max = simd_max(my_gain_q10);
+    if (sl == 0u) {
+        atomic_fetch_max_explicit(&cur_stat->max_gain_q10, sg_max, memory_order_relaxed);
+    }
+}
+
+static float3 auto_hdr_neural_p3(float3 rgb, float2 screen_uv, float rect_h, float mode_hr, texture2d<half> gain_tex) {
+    if (mode_hr < 0.0f) return auto_hdr_p3(rgb, mode_hr);
+    float3 p3 = ah_srgb_to_p3_exp(rgb);
+    float peak = clamp(mode_hr, 1.0f, 3.5f);
+    float y_cur = ah_p3_luma(p3);
+    float2 g_sz = float2(gain_tex.get_width(), gain_tex.get_height());
+    float2 half_texel = 0.5f / g_sz;
+    float2 g_uv = clamp(float2(screen_uv.x, rect_h < 0.0f ? (1.0f - screen_uv.y) : screen_uv.y),
+                        half_texel, 1.0f - half_texel);
+    constexpr sampler s_clamp(coord::normalized, address::clamp_to_edge, filter::nearest);
+    half4 g_val = gain_tex.gather(s_clamp, g_uv, int2(0), component::x);
+    half4 g_ref = gain_tex.gather(s_clamp, g_uv, int2(0), component::y);
+    // Metal texture2d::gather returns x=(0,1), y=(1,1), z=(1,0), w=(0,0) relative to floor(g_uv * g_sz - 0.5f).
+    half2 f = half2(fract(max(g_uv * g_sz - 0.5f, 0.0f)));
+    half4 ws = half4((1.0h - f.x) * f.y, f.x * f.y, f.x * (1.0h - f.y), (1.0h - f.x) * (1.0h - f.y));
+    half4 wr = exp2(-abs(half(y_cur) - g_ref) * 16.0h);
+    half4 w = ws * wr;
+    half g_norm = saturate(dot(w, g_val) / max(w.x + w.y + w.z + w.w, 1e-4h));
+    float px_max = max(y_cur, max(p3.r, max(p3.g, p3.b)));
+    float px_gate = saturate(fma(px_max, 1.0f / 0.35f, -0.15f / 0.35f));
+    float boost = fma(peak - 1.0f, float(g_norm) * px_gate, 1.0f);
+    return edr_soft_clip(p3 * boost, peak);
+}
+
+fragment float4 fs_edr_neural(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<half> gain_tex [[texture(1)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
+    float2 uv = in.uv * c.rect.zw + c.rect.xy;
+    float2 size = float2(t.get_width(), t.get_height());
+    float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;
+    float4 col;
+    if (step.x < 1.001f && step.y < 1.001f) {
+        col = t.sample(s, clamp(uv, c.edge.xy, c.edge.zw));
+    } else {
+        float2 inv_size = 1.0f / size, p = uv * size;
+        float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;
+        float3 px, wx, py, wy;
+        minify_axis(step.x, p.x, lo.x, hi.x, inv_size.x, px, wx);
+        minify_axis(step.y, p.y, lo.y, hi.y, inv_size.y, py, wy);
+        col = wy.x * sample_row(t, s, px, wx, py.x);
+        if (wy.y > 0.0f) col += wy.y * sample_row(t, s, px, wx, py.y);
+        if (wy.z > 0.0f) col += wy.z * sample_row(t, s, px, wx, py.z);
+    }
+    return float4(auto_hdr_neural_p3(col.rgb, in.uv, c.rect.w, c.k.w, gain_tex), 1.0f);
+}
+
+fragment float4 fs_rcas_edr_neural(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<half> gain_tex [[texture(1)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
+    float2 u = clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw), dx = float2(c.k.y, 0.0f), dy = float2(0.0f, c.k.z);
+    float4 ee = t.sample(s, u);
+    float3 e = ee.rgb;
+    float3 b = t.sample(s, clamp(u - dy, c.edge.xy, c.edge.zw)).rgb, h = t.sample(s, clamp(u + dy, c.edge.xy, c.edge.zw)).rgb;
+    float3 d = t.sample(s, clamp(u - dx, c.edge.xy, c.edge.zw)).rgb, f = t.sample(s, clamp(u + dx, c.edge.xy, c.edge.zw)).rgb;
+    float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    float3 hitMin = min(mn4, e) / (4.0f * mx4 + 1e-5f);
+    float3 hitMax = (1.0f - max(mx4, e)) / (4.0f * mn4 - 4.0f - 1e-5f);
+    float3 lobe3 = max(-hitMin, hitMax);
+    float lobe = max(-FSR_RCAS_LIMIT, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0f)) * c.k.x;
+    float rcas_inv = 1.0f / fma(4.0f, lobe, 1.0f);
+    float3 rgb = fma(lobe, (b + d) + (f + h), e) * rcas_inv;
+    return float4(auto_hdr_neural_p3(rgb, in.uv, c.rect.w, c.k.w, gain_tex), 1.0f);
+}
+
+// Exact CIE 1931 BT.2020 (D65) -> Rec.709 / sRGB (D65) conversion matrix (rows sum to 1.0f, D65 invariant).
+static float3 bt2020_to_rec709(float3 c) {
+    return float3(
+         1.6604910f * c.r - 0.5876411f * c.g - 0.0728499f * c.b,
+        -0.1245505f * c.r + 1.1328999f * c.g - 0.0083494f * c.b,
+        -0.0181508f * c.r - 0.1005789f * c.g + 1.1187297f * c.b
+    );
+}
+
+// Switch 2 native HDR10 (PQ ST.2084 + BT.2020 when mode >= 0.0f) or linear scRGB (mode < 0.0f) -> SDR sRGB.
+static float3 hdr_to_sdr(float3 rgb, float mode) {
+    float3 lin = mode >= 0.0f ? bt2020_to_rec709(pq_to_edr(rgb)) : rgb;
+    lin = saturate(edr_soft_clip(max(lin, 0.0f), 1.0f));
+    float3 lo = lin * 12.92f;
+    float3 hi = fma(1.055f, exp2(log2(max(lin, 1e-6f)) * (1.0f / 2.4f)), -0.055f);
+    return select(hi, lo, lin <= 0.0031308f);
+}
+
+fragment float4 fs_hdr_to_sdr(V i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
+    float2 uv = i.uv * c.rect.zw + c.rect.xy;
+    float2 size = float2(t.get_width(), t.get_height());
+    float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;
+    float4 col;
+    if (step.x < 1.001f && step.y < 1.001f) {
+        col = t.sample(s, clamp(uv, c.edge.xy, c.edge.zw));
+    } else {
+        float2 inv_size = 1.0f / size, p = uv * size;
+        float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;
+        float3 px, wx, py, wy;
+        minify_axis(step.x, p.x, lo.x, hi.x, inv_size.x, px, wx);
+        minify_axis(step.y, p.y, lo.y, hi.y, inv_size.y, py, wy);
+        col = wy.x * sample_row(t, s, px, wx, py.x);
+        if (wy.y > 0.0f) col += wy.y * sample_row(t, s, px, wx, py.y);
+        if (wy.z > 0.0f) col += wy.z * sample_row(t, s, px, wx, py.z);
+    }
+    return float4(hdr_to_sdr(col.rgb, c.k.w), 1.0f);
+}
+
+fragment float4 fs_rcas_hdr_to_sdr(V i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
+    float2 u = clamp(i.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw), dx = float2(c.k.y, 0.0f), dy = float2(0.0f, c.k.z);
+    float4 ee = t.sample(s, u);
+    float3 e = ee.rgb;
+    float3 b = t.sample(s, clamp(u - dy, c.edge.xy, c.edge.zw)).rgb, h = t.sample(s, clamp(u + dy, c.edge.xy, c.edge.zw)).rgb;
+    float3 d = t.sample(s, clamp(u - dx, c.edge.xy, c.edge.zw)).rgb, f = t.sample(s, clamp(u + dx, c.edge.xy, c.edge.zw)).rgb;
+    float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    float3 hitMin = min(mn4, e) / (4.0f * mx4 + 1e-5f);
+    float3 hitMax = (1.0f - max(mx4, e)) / (4.0f * mn4 - 4.0f - 1e-5f);
+    float3 lobe3 = max(-hitMin, hitMax);
+    float lobe = max(-FSR_RCAS_LIMIT, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0f)) * c.k.x;
+    float rcas_inv = 1.0f / fma(4.0f, lobe, 1.0f);
+    float3 rgb = fma(lobe, (b + d) + (f + h), e) * rcas_inv;
+    return float4(hdr_to_sdr(rgb, c.k.w), 1.0f);
 }

@@ -42,6 +42,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | frame step floor 2 → 1 vsync, and its frame step | frame rate | gap | judgement | 1 | [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) | the game's own clock floor and step; MATCH_CUTS and MATCH_FRAME_STEP could carry the cut and the stub, both near the step's function (main+0x2e7750; one function not checked yet) |
 | `build` → `game` | interval controller: the lower bound and the GPU-time path | frame rate | gap | judgement | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | sead::GameFrameworkNx's interval controller in this build; Tears of the Kingdom shares sead but not this code |
 | `build` → `game` | job pool wake-up | race | gap | judgement | 1 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md) | a lost wake-up in the game's own job pool, not a host or SDK difference |
+| `build` → `game` | malloc region 60 GB → 12 GB and its first arena | address space | gap | checked: 2.0.0 main (bb7b2f62): verified by disassembly against iPhone crash log (sdk+0x798ce8 from main+0x9682f0) | 1 | [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](../../dm/games/0400FF500E34A001/README.md) | Monolith's allocator calls nn::os directly, so the SDK's StandardAllocator gate cannot size it; the 12 GB outer region stays above the startup probe's room with mem_map_limit on |
 | `build` → `game` | malloc region 60 GB → 4 GB and its first arena | address space | gap | judgement | 1 | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | Monolith's own allocator; its constants span two functions (a multi-function rule). The cause, an iPhone's address space, is a platform limit |
 | `build` → `game` | PhysX completion task release | race | gap | judgement | 1 | [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) | a lifetime race in the game's own completion task (its release slot serves this one vtable) |
 | `build` → `game` | render intervals, the forced-interval flag and the render-wait timeout | frame rate | gap | judgement | 1 | [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) | the game's own tables, flag and timeout |
@@ -179,7 +180,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 12 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 0 | 1 | 0 | `game` |
 | [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](#xenoblade-chronicles-x-definitive-edition--nintendo-switch-2-edition) | 6 | 0 | 0 | 1 | 0 | `game` |
-| [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](#xenoblade-chronicles-definitive-edition--nintendo-switch-2-edition) | 6 | 0 | 0 | 0 | 0 | `game` |
+| [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](#xenoblade-chronicles-definitive-edition--nintendo-switch-2-edition) | 6 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` |
 
@@ -1188,7 +1189,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](../../dm/games/0400FF500E34A001/README.md), `0400FF500E34A001`, [patches.py](../../dm/games/0400FF500E34A001/patches.py).
 
-- **`game`**, address space, at goal, checked: 2.0.0 main (bb7b2f62): verified by disassembly against iPhone crash log (sdk+0x798ce8 from main+0x9682f0): malloc region 60 GB → 12 GB and its first arena. Monolith's allocator calls nn::os directly, so the SDK's StandardAllocator gate cannot size it; the 12 GB outer region stays above the startup probe's room with mem_map_limit on
+- **`build` → `game`**, address space, gap, checked: 2.0.0 main (bb7b2f62): verified by disassembly against iPhone crash log (sdk+0x798ce8 from main+0x9682f0): malloc region 60 GB → 12 GB and its first arena. Monolith's allocator calls nn::os directly, so the SDK's StandardAllocator gate cannot size it; the 12 GB outer region stays above the startup probe's room with mem_map_limit on
 
 - **2.0.0 `main`** `bb7b2f62…` ([patches.py:19](../../dm/games/0400FF500E34A001/patches.py#L19))
   - cut `+0x9c04a0`: malloc address region: 60 GB to 12 GB (mov x0,#0xf00000000 -> #0x300000000)

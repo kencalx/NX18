@@ -12,6 +12,9 @@
 #include <mach/mach_time.h>
 #include <mach/mach.h>   // vm_region_64: a fault no range claims (page_writable)
 #include <sched.h>
+#if defined(__aarch64__)
+#include <sys/sysctl.h>
+#endif
 #if defined(__SANITIZE_THREAD__)
 #define DM_DIRTY_TSAN 1
 #elif defined(__has_feature)
@@ -130,6 +133,21 @@ static void mp(uintptr_t a, size_t len, int prot) {
 }
 
 static mach_timebase_info_data_t g_tb;   // obtained when the host loads (dirty_init; the fault path only multiplies and divides)
+#if defined(__aarch64__)
+static int g_dirty_has_ecv;
+static uint64_t g_dirty_cntfrq;
+static inline uint64_t dirty_fault_now(void) {
+    uint64_t v;
+    if (__builtin_expect(g_dirty_has_ecv, 1)) {
+        __asm__ volatile("mrs %0, S3_3_C14_C0_6" : "=r"(v) : : "memory");
+    } else {
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) : : "memory");
+    }
+    return v;
+}
+#else
+static inline uint64_t dirty_fault_now(void) { return mach_absolute_time(); }
+#endif
 static inline uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
     if (!denom) return 0;
     return (ticks / denom) * numer + ((ticks % denom) * numer) / denom;
@@ -526,9 +544,9 @@ static int on_fault_(uintptr_t a) {
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
     if (!is_write) return 0;
-    uint64_t t = mach_absolute_time();
+    uint64_t t = dirty_fault_now();
     int ours = on_fault_((uintptr_t)addr);
-    atomic_fetch_add_explicit(&g_fault_ticks, mach_absolute_time() - t, memory_order_relaxed); atomic_fetch_add_explicit(&g_fault_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fault_ticks, dirty_fault_now() - t, memory_order_relaxed); atomic_fetch_add_explicit(&g_fault_calls, 1, memory_order_relaxed);
     return ours;
 }
 // Unprotect pages p..q of a range with one mprotect per run of protected pages (a host write over a whole texture, e.g. WriteTexels, used to make one system call per 16 KB page:
@@ -572,6 +590,15 @@ static void prep_write(void *addr, size_t len) {
 // The fault hook is now registered before DM_PROBE_WATCH's (probe.c), so a watched page inside a tracked pool reaches the dirty hook first
 __attribute__((constructor)) static void dirty_init(void) {
     g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb);
+#if defined(__aarch64__)
+    {
+        int ecv = 0; size_t ecv_sz = sizeof ecv;
+        if (!sysctlbyname("hw.optional.arm.FEAT_ECV", &ecv, &ecv_sz, NULL, 0) && ecv) g_dirty_has_ecv = 1;
+        uint64_t frq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+        g_dirty_cntfrq = frq ? frq : 24000000ull;
+    }
+#endif
     dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write);
 }
 
@@ -1128,13 +1155,10 @@ static inline int gen_span_dirty(const _Atomic uint64_t *gen, uintptr_t p, uintp
             }
         }
         if (n >= 4) {
-            const uint64x2_t sign = vdupq_n_u64(0x8000000000000000ull);
-            const int64x2_t vsstamp = vreinterpretq_s64_u64(veorq_u64(vstamp, sign));
             uint64x2_t a0 = vld1q_u64(gp);
             uint64x2_t a1 = vld1q_u64(gp + 2);
-            uint64x2_t c0 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a0, sign)), vsstamp);
-            uint64x2_t c1 = vcgtq_s64(vreinterpretq_s64_u64(veorq_u64(a1, sign)), vsstamp);
-            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(c0, c1))) != 0, 0)) {
+            uint64x2_t c01 = vorrq_u64(vcgtq_u64(a0, vstamp), vcgtq_u64(a1, vstamp));
+            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(c01)) != 0, 0)) {
                 atomic_thread_fence(memory_order_acquire);
                 return 1;
             }
@@ -1338,7 +1362,15 @@ void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total) {
 }
 void nvn_dirty_fault_stats(uint64_t *calls, uint64_t *ns) {
     if (calls) *calls = atomic_load_explicit(&g_fault_calls, memory_order_relaxed);
-    if (ns) *ns = ticks_to_ns(atomic_load_explicit(&g_fault_ticks, memory_order_relaxed), g_tb.numer, g_tb.denom);
+    if (ns) {
+        uint64_t tk = atomic_load_explicit(&g_fault_ticks, memory_order_relaxed);
+#if defined(__aarch64__)
+        uint64_t f = g_dirty_cntfrq ? g_dirty_cntfrq : 24000000ull;
+        *ns = (tk / f) * 1000000000ull + ((tk % f) * 1000000000ull) / f;
+#else
+        *ns = ticks_to_ns(tk, g_tb.numer, g_tb.denom);
+#endif
+    }
 }
 int nvn_dirty_index_on(void) { return atomic_load(&g_idx_on); }
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps) { if (faults) *faults = atomic_load(&g_faults); if (preps) *preps = atomic_load(&g_preps); }

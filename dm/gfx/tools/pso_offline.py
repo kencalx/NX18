@@ -68,9 +68,10 @@
 # With compute pipelines, they and the bases are separate groups (batches.<arch>/c<index>/ and <index>/) merged the same way, so new pairs leave the compute pipelines compiled, and the
 # reverse. The compute groups are small (COMPUTE_BATCH) and run --jobs at a time: one metal-tt keeps about three cores busy.
 # Usage: pso_offline.py --msl <b-<chain> folder> --out <folder> --work <folder> [--game <id>] [--pairs <shader_pairs.tsv> [--pairs <pso_pairs.tsv>]] [--gpu g18p[,g17p]]
-#          [--depth gl|zero] [--platform ios|macos] [--os-min 27.2] [--script-only] [--batch-size N] [--shader-map <shader_map.tsv>] [--manifest <pso_manifest.tsv>] [--no-compute] [--no-mesh] [--no-layout] [--no-standins] [--jobs N]
+#          [--depth gl|zero] [--platform ios|macos] [--os-min 27.2] [--script-only] [--batch-size N] [--shader-map <shader_map.tsv>] [--manifest <pso_manifest.tsv>] [--no-compute] [--keep-upscaler-compute] [--no-mesh] [--no-layout] [--no-standins] [--jobs N]
 #   --game: the profile (DM_GAMES_DIR as for game.py) whose shader_pairs.tsv and pso_pairs.tsv are the pairs, whose shader_map.tsv and pso_manifest.tsv name the compute shaders and the
 #   task / mesh pipelines and layout bases, and whose depth_mode key the depth mode, unless --pairs / --shader-map / --manifest / --depth say; --no-compute: no compute pipelines;
+#   --keep-upscaler-compute: keep NDSR upscaler compute shaders in the archive (default omits 1-tex-1-img-push NDSR upscale shaders intercepted by MetalFX);
 #   --no-mesh: no task / mesh pipelines; --no-layout: no layout bases (the R rows); --no-standins: no stand-ins (the R rows' pulling bases); --jobs: metal-tt runs at a time for
 #   the compute, task / mesh, layout and stand-in groups;
 #   --gpu: architectures, with or without the applegpu_ prefix (default g19p); --depth: the game's NVN depth mode (gl = near -w, NVN's default; zero = near 0, which the game sets
@@ -93,10 +94,14 @@ import vol_space   # the space metal-tt may write, with what APFS frees on deman
 # device: the host leaves it at its default, which metal-tt can do too, but no other constant was tried there, and one function metal-tt fails fails its whole group
 HOST_CONSTANTS = {'dm_border_off': (abi.BORDER_FC, True)}
 # The pool read marks' constant (dmsh_reflect.py POOL_MARK): undefined in the pipelines that keep the marks, true in their twin without them (script: every base, layout base and task /
-# mesh pipeline whose functions declare it; not the pulling bases, the compute pipelines and the stand-ins, which the host builds with the marks only). KNOWN: the constants the script specializes
+# mesh pipeline whose functions declare it; not the pulling bases, the compute pipelines and the stand-ins, which the host builds with the marks only).
+# The raw-GMEM write log constant (dmsh_rewrite.py gmem_log_fc): undefined on initial/sampled frames, true in the twin without log atomics on steady-state frames (FN_OFF_GMEM_LOG).
+# KNOWN_CONSTANTS: the constants the script specializes
 MARK_CONSTANT = 'dm_pool_mark_off'
 MARK_VALUE = (abi.POOL_MARK_FC, True)
-KNOWN_CONSTANTS = frozenset(HOST_CONSTANTS) | {MARK_CONSTANT}
+GMEM_LOG_CONSTANT = 'dm_gmem_log_off'
+GMEM_LOG_VALUE = (abi.GMEM_LOG_FC, True)
+KNOWN_CONSTANTS = frozenset(HOST_CONSTANTS) | {MARK_CONSTANT, GMEM_LOG_CONSTANT}
 
 BATCH = 1000   # bases per metal-tt run: Odyssey's largest compiler lifetime footprint at this size was 2.065 GiB on an 8 GB M2
 COMPUTE_BATCH = 16   # compute pipelines per metal-tt run, JOBS runs at a time: one metal-tt keeps about 2-3 cores busy: Star Fox's 233 took 268 s in 16 groups against 453 s in one run (M5 Pro, background priority, a loaded Mac)
@@ -345,14 +350,73 @@ def plan(lib_dir, chain, pairs, zero):
     return bases, rest, left
 
 
-def plan_compute(lib_dir, chain, shaders):
+UPSCALER_SOURCE = re.compile(r'#NDSR@0x[0-9a-f]+$', re.I)   # game.py UPSCALER_SOURCE: compute shaders inside an NDSR pack
+_NDSR_EXTRA_TEX_KINDS = frozenset((
+    abi.KIND_TBUF, abi.KIND_TEX_UBO, abi.KIND_TBUF_UBO,
+    abi.KIND_TEX_C2A, abi.KIND_TEX_POOL, abi.KIND_TEX_HTAB,
+))
+_NDSR_SSBO_KINDS = frozenset((
+    abi.KIND_SBUF, abi.KIND_SBUF_UBO, abi.KIND_SBUF_PUSH,
+    abi.KIND_GMEM_MAP, abi.KIND_GMEM_LOG,
+))
+
+
+def upscaler_compute_keys(maps):
+    """Candidate NDSR compute shader keys from shader_map.tsv files, matching game.py's upscaler_keys rule
+    (compute stage inside an NDSR pack: source ending in #NDSR@0x<hex>). Missing files are skipped"""
+    keys = set()
+    for path in maps or ():
+        if not path or not Path(path).is_file(): continue
+        for line in Path(path).read_text(encoding='utf-8').splitlines():
+            c = line.split('\t')
+            if len(c) >= 5 and c[2] == 'compute' and c[3] and UPSCALER_SOURCE.search(c[4]):
+                keys.add(c[3])
+    return keys
+
+
+def _img_is_writable(b):
+    if 'rw' in b: return bool(b['rw'])
+    ty = b.get('msl_type')
+    return isinstance(ty, str) and ('access::write' in ty or 'access::read_write' in ty)
+
+
+def is_ndsr_upscale_reflection(j):
+    """Whether reflection j is an NDSR compute upscale shader intercepted 100% by MetalFX: compute stage with
+    exactly 1 sampled texture, 1 writable image, push constants (bank 24), and no SSBOs. Multi-texture or
+    non-upscale helper pre-pass shaders inside NDSR packs return False so they stay in the archive"""
+    if not isinstance(j, dict) or j.get('stage', 'cs') != 'cs': return False
+    binds = j.get('bindings')
+    if not isinstance(binds, list) or not binds: return False
+    tex = img = writable_img = push = 0
+    for b in binds:
+        if not isinstance(b, dict): return False
+        k = b.get('kind')
+        if k == abi.KIND_TEX: tex += 1
+        elif k in _NDSR_EXTRA_TEX_KINDS: return False
+        elif k == abi.KIND_IMG:
+            img += 1
+            if _img_is_writable(b): writable_img += 1
+        elif k == abi.KIND_IMG_UBO: return False
+        elif k == abi.KIND_DRVCB and b.get('bank') == abi.PUSH_BANK: push += 1
+        elif k in _NDSR_SSBO_KINDS: return False
+    return tex == 1 and img == 1 and writable_img == 1 and push >= 1
+
+
+def plan_compute(lib_dir, chain, shaders, skip_upscalers=()):
     """The compute pipelines the archive holds, [(library, entry)]: each of shaders (<key>_b) with its reflection's entry; and counts of
-    the shaders left out as the host would not find their pipeline (reflection, library, entry point, function constants)"""
-    lib_dir = romfs.Path(lib_dir); pipes, seen = [], set(); left = dict.fromkeys(('reflection', 'library', 'entry', 'constants'), 0)
+    the shaders left out as the host would not find their pipeline (reflection, library, entry point, function constants, and upscaler
+    when skip_upscalers omits NDSR upscale shaders intercepted by MetalFX)"""
+    lib_dir = romfs.Path(lib_dir); pipes, seen, skipped = [], set(), set()
+    skip = set(skip_upscalers)
+    keys = ('reflection', 'library', 'entry', 'constants', 'upscaler') if skip else ('reflection', 'library', 'entry', 'constants')
+    left = dict.fromkeys(keys, 0)
     for pc in shaders:
         try: j = json.loads((lib_dir / f'{pc}.json').read_bytes())
         except (OSError, ValueError): j = None
         if not isinstance(j, dict) or j.get('chain') != chain or j.get('stage', 'cs') != 'cs': left['reflection'] += 1; continue
+        if skip and (pc in skip or (pc.endswith('_b') and pc[:-2] in skip)) and is_ndsr_upscale_reflection(j):
+            if pc not in skipped: skipped.add(pc); left['upscaler'] += 1
+            continue
         entry = j.get('entry') or 'main0'
         try: fs = constants(lib_dir / f'{pc}.metallib')
         except (OSError, ValueError): left['library'] += 1; continue
@@ -928,6 +992,15 @@ def needs_cut(declared, entry):   # declared: constants() of the function's libr
 def cut_name(lib, entry): return f'{lib}@{entry}'
 
 
+def _lib_entry_path(lib_dir, name):
+    """Path to <name>.metallib for romfs.open(): prefer a loose file in lib_dir, else a single-file shader_lib image."""
+    p = os.path.join(lib_dir, f'{name}.metallib')
+    if os.path.isfile(p) or os.path.isfile(lib_dir): return p
+    img = shader_lib.image_of(lib_dir)
+    if os.path.isfile(img): return os.path.join(img, f'{name}.metallib')
+    return p
+
+
 def cut_entries(lib_dir, bases, computes=()):
     """The functions script specializes from a library of their own (needs_cut): {(library, entry)} among the bases' and the other pipelines' (computes: compute pipelines, MeshPipe,
     LayoutBase). The host's own libraries (HOST_LIBS) declare no constants"""
@@ -936,7 +1009,7 @@ def cut_entries(lib_dir, bases, computes=()):
     for lib, entry in want:
         if lib in HOST_MSL or lib in HOST_LIBS: continue
         if lib not in declared:
-            try: declared[lib] = constants(lib_path(lib_dir, lib))
+            try: declared[lib] = constants(_lib_entry_path(lib_dir, lib))
             except (OSError, ValueError): declared[lib] = {}
         if needs_cut(declared[lib], entry): found.add((lib, entry))
     return found
@@ -978,7 +1051,7 @@ def script(lib_dir, bases, computes=()):
             try: declared[lib] = constants(lib_path(lib_dir, lib))
             except (OSError, ValueError): declared[lib] = {}   # plan read every base's libraries; one it could not read is not among them
         return declared[lib].get(entry, ())
-    def fd(lib, entry, pm=False):   # pm: the twin without the pool read marks (MARK_CONSTANT true where the function declares it)
+    def fd(lib, entry, pm=False, gl=False):   # pm: without pool read marks (MARK_CONSTANT); gl: without raw-GMEM write log atomics (GMEM_LOG_CONSTANT)
         cs = decl(lib, entry)
         source = cut_name(lib, entry) if needs_cut(declared[lib], entry) else lib   # see needs_cut: real_libraries writes it
         if source not in libs: libs[source] = {'label': source, 'path': str(Path(lib_path(lib_dir, source)).resolve())}
@@ -986,33 +1059,55 @@ def script(lib_dir, bases, computes=()):
         if label not in fns: fns[label] = {'label': label, 'library': f'lib:{source}', 'name': entry}
         if not cs: return f'fnd:{label}'
         pm = pm and MARK_CONSTANT in cs
-        spec = f'{label}.host_pm' if pm else f'{label}.host'
+        gl = gl and GMEM_LOG_CONSTANT in cs
+        spec = f'{label}.host' + ('_pm' if pm else '') + ('_gl' if gl else '')
         if spec not in specs:
-            values = sorted([HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS] + ([MARK_VALUE] if pm else []))
+            values = sorted([HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS]
+                            + ([MARK_VALUE] if pm else [])
+                            + ([GMEM_LOG_VALUE] if gl else []))
             specs[spec] = {'label': spec, 'function_descriptor': f'fnd:{label}',
                            'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool', 'value': {'data': v}} for i, v in values]}
         return f'fnd:{spec}'
-    def fd_pm(lib, entry): return fd(lib, entry, True)
     def marked(*functions): return any(MARK_CONSTANT in decl(*f) for f in functions)
-    for vl, ve, fl, fe in bases:   # a pulling base (<key>_bp) once: only a hybrid stand-in draws with it, and stand-ins keep the marks; a vertex shader without stage inputs draws with its own
-        for f in (fd, fd_pm) if not vl.endswith('_bp') and marked((vl, ve), (fl, fe)) else (fd,):
+    def glogged(*functions): return any(GMEM_LOG_CONSTANT in decl(*f) for f in functions)
+    def variants(allow_pm, allow_gl, *functions):
+        pms = (False, True) if allow_pm and marked(*functions) else (False,)
+        gls = (False, True) if allow_gl and glogged(*functions) else (False,)
+        return [lambda lib, entry, _pm=pm, _gl=gl: fd(lib, entry, _pm, _gl) for gl in gls for pm in pms]
+    for vl, ve, fl, fe in bases:   # a pulling base (<key>_bp) once: only a hybrid stand-in draws with it, and stand-ins keep marks and gmem log; a vertex shader without stage inputs draws with its own
+        for f in variants(not vl.endswith('_bp'), not vl.endswith('_bp'), (vl, ve), (fl, fe)):
             pipes.append({'vertex_function_descriptor': f(vl, ve), 'fragment_function_descriptor': f(fl, fe),
                           'color_attachments': [dict.fromkeys(COLOUR, 'Unspecialized') for _ in range(8)]})
     for p in layouts:
-        for f in (fd, fd_pm) if not isinstance(p, StandIn) and marked(p.vert, p.frag) else (fd,): pipes.append(layout_descriptor(p, f))
+        for f in variants(not isinstance(p, StandIn), not isinstance(p, StandIn), p.vert, p.frag): pipes.append(layout_descriptor(p, f))
     descriptors = {'render_pipeline_descriptors': pipes}
-    if computes: descriptors['compute_pipeline_descriptors'] = [{'compute_function_descriptor': fd(lib, entry)} for lib, entry in computes]   # none: the script of bases alone, as before
-    if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, f) for p in meshes for f in ((fd, fd_pm) if marked(p.obj, p.mesh, p.frag) else (fd,))]
+    if computes:
+        descriptors['compute_pipeline_descriptors'] = [
+            {'compute_function_descriptor': f(lib, entry)}
+            for lib, entry in computes for f in variants(False, True, (lib, entry))
+        ]   # none: the script of bases alone, as before
+    if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, f) for p in meshes for f in variants(True, True, p.obj, p.mesh, p.frag)]
     functions_ = {'library_function_descriptors': list(fns.values())}
     if specs: functions_['specialized_function_descriptors'] = list(specs.values())   # none: the script as before, so other games' archive keys hold
     return {'libraries': list(libs.values()), 'function_descriptors': functions_, 'pipeline_descriptors': descriptors}
 
 
+def _has_spec_suffix(desc, suffix):
+    return any(isinstance(v, str) and (v.endswith(suffix) or f'{suffix}_' in v) for k, v in desc.items() if k.endswith('_function_descriptor'))
+
+
 def mark_twins(configuration, bases, pipes):
-    """How many of the pipelines script described twice, with and without the pool read marks (MARK_CONSTANT)"""
+    """How many of the pipelines script described with the pool read marks compiled out (MARK_CONSTANT)"""
     d = configuration['pipeline_descriptors']
-    one = len(bases) + sum(1 for p in pipes if isinstance(p, (MeshPipe, LayoutBase)))
-    return len(d.get('render_pipeline_descriptors', ())) + len(d.get('mesh_render_pipeline_descriptors', ())) - one
+    return sum(1 for k in ('render_pipeline_descriptors', 'mesh_render_pipeline_descriptors')
+               for p in d.get(k, ()) if _has_spec_suffix(p, '.host_pm'))
+
+
+def gmem_log_twins(configuration):
+    """How many of the pipelines script described with raw-GMEM write log atomics compiled out (GMEM_LOG_CONSTANT)"""
+    d = configuration['pipeline_descriptors']
+    return sum(1 for k in ('render_pipeline_descriptors', 'compute_pipeline_descriptors', 'mesh_render_pipeline_descriptors')
+               for p in d.get(k, ()) if any(isinstance(v, str) and v.endswith('_gl') for f, v in p.items() if f.endswith('_function_descriptor')))
 
 
 def write_script(path, configuration):
@@ -1141,25 +1236,27 @@ def real_libraries(lib_dir, bases, work, computes=()):
         direct_used.setdefault(lib, set()).add(entry)
     pruned: dict[str, set[str]] = {}
     for name, used_set in direct_used.items():
-        try: all_fns = set(functions(os.path.join(lib_dir, f'{name}.metallib')))
+        try: all_fns = set(functions(_lib_entry_path(lib_dir, name)))
         except (OSError, ValueError): all_fns = set()
         if all_fns and 0 < len(used_set) < len(all_fns) and used_set <= all_fns:
             pruned[name] = used_set
     folder = os.path.isdir(lib_dir)
-    if folder and not cuts and not pruned: return lib_dir
+    img_backed = not folder or os.path.isfile(shader_lib.image_of(lib_dir))
+    if folder and not cuts and not pruned and (not img_backed or all(os.path.isfile(os.path.join(lib_dir, f'{name}.metallib')) for name in direct_used)):
+        return lib_dir
     real = Path(work) / 'libraries'; shutil.rmtree(real, ignore_errors=True); real.mkdir(parents=True)
     for name in sorted(direct_used):
-        src = os.path.join(lib_dir, f'{name}.metallib')
+        src = _lib_entry_path(lib_dir, name)
         if name in pruned:
             with romfs.open(src, 'rb') as f: raw = f.read()
             try: (real / f'{name}.metallib').write_bytes(dmsh_side.cut(raw, pruned[name])[1]); continue
             except ValueError: pass
-        if folder:
+        if folder and os.path.isfile(os.path.join(lib_dir, f'{name}.metallib')):
             try: (real / f'{name}.metallib').symlink_to(Path(lib_dir).resolve() / f'{name}.metallib'); continue
             except OSError: pass
         with romfs.open(src, 'rb') as f, open(real / f'{name}.metallib', 'wb') as o: shutil.copyfileobj(f, o)
     for lib, entry in sorted(cuts):   # a function specialized from a library of its own (needs_cut)
-        with romfs.open(os.path.join(lib_dir, f'{lib}.metallib'), 'rb') as f: raw = f.read()
+        with romfs.open(_lib_entry_path(lib_dir, lib), 'rb') as f: raw = f.read()
         (real / f'{cut_name(lib, entry)}.metallib').write_bytes(dmsh_side.cut(raw, {entry})[1])
     return real
 
@@ -1177,18 +1274,22 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
     (refused.<arch>), and a group refused with the same key raises Refused again without running metal-tt"""
     work.mkdir(parents=True, exist_ok=True)
     configuration = script(lib_dir, bases, computes)
-    js = work / 'bases.mtl4-json'; write_script(js, configuration)
     key = archive_key(configuration, library_digest(lib_dir, bases, computes), arch, platform, osmin, toolchain)
-    del configuration
     dst, kf = work / f'{arch}.mtl4a', work / f'key.{arch}'
-    if dst.is_file() and dst.stat().st_size and kf.is_file() and kf.read_text().strip() == key: return dst, True
+    js = work / 'bases.mtl4-json'
+    if dst.is_file() and dst.stat().st_size and kf.is_file() and kf.read_text().strip() == key:
+        write_script(js, configuration)
+        return dst, True
     kf.unlink(missing_ok=True)
     rf = work / f'refused.{arch}'
-    if keep_refusal and rf.is_file() and rf.read_text().strip() == key: raise Refused(f'metal-tt refused it before with the same inputs (remove {rf} to try again)')
+    if keep_refusal and rf.is_file() and rf.read_text().strip() == key:
+        write_script(js, configuration)
+        raise Refused(f'metal-tt refused it before with the same inputs (remove {rf} to try again)')
     rf.unlink(missing_ok=True)
     part = work / f'{arch}.mtl4a.partial'
     real = real_libraries(lib_dir, bases, work, computes)
-    if str(real) != str(lib_dir): write_script(js, rebind_libraries(script(lib_dir, bases, computes), real))
+    write_script(js, rebind_libraries(configuration, real) if str(real) != str(lib_dir) else configuration)
+    del configuration
     try: compile_archive(js, part, work, arch, platform, osmin, len(bases) + len(computes))
     except Refused:
         if keep_refusal: rf.write_text(key + '\n')
@@ -1325,6 +1426,7 @@ def main(argv=None):
     ap.add_argument('--shader-map', action='append', help='shader_map.tsv: its compute shaders get pipelines (default: the profile\'s)')
     ap.add_argument('--manifest', action='append', help='pso_manifest.tsv: its C rows first, its M rows\' task / mesh pipelines and its R rows\' layout bases (default: the profile\'s)')
     ap.add_argument('--no-compute', action='store_true', help='no compute pipelines')
+    ap.add_argument('--keep-upscaler-compute', action='store_true', help='keep NDSR upscaler compute pipelines in the archive instead of omitting those intercepted by MetalFX')
     ap.add_argument('--no-mesh', action='store_true', help='no task / mesh pipelines (the M rows)')
     ap.add_argument('--no-layout', action='store_true', help='no layout bases (the R rows: pipelines with a vertex layout)')
     ap.add_argument('--no-standins', action='store_true', help='no stand-ins (the pulling bases of the pairs the R rows draw with)')
@@ -1332,9 +1434,10 @@ def main(argv=None):
     ap.add_argument('--base-jobs', type=int, default=base_jobs(), help=f'groups of bases compiled at once (default {base_jobs()} here: a third of the logical CPUs, at most one per 6 GiB of memory over 4 GiB; 1: one after the other)')
     a = ap.parse_args(argv)
     if a.batch_size < 0: ap.error('--batch-size must be zero or positive')
+    g, game_mod = None, None
     if a.game:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'games')); import game
-        g = game.load(a.game)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'games')); import game as game_mod
+        g = game_mod.load(a.game)
         a.pairs = a.pairs or [str(g.table('shader_pairs.tsv')), str(g.table('pso_pairs.tsv'))]
         a.shader_map = a.shader_map or [str(g.table('shader_map.tsv'))]; a.manifest = a.manifest or [str(g.table('pso_manifest.tsv'))]
         a.depth = a.depth or g.get('depth_mode', 'gl')
@@ -1352,7 +1455,12 @@ def main(argv=None):
     pairs = read_pairs_files(a.pairs)   # each file on its own: # cover sections (synthetic padding pairs) are not built
     bases, rest, left = plan(lib_dir, chain, pairs, zero)
     shaders = [] if a.no_compute else read_computes(a.shader_map, a.manifest)
-    computes, cleft = plan_compute(lib_dir, chain, shaders)
+    skip_upscalers = set()
+    if shaders and not a.keep_upscaler_compute:
+        skip_upscalers = upscaler_compute_keys(a.shader_map)
+        if g is not None and game_mod is not None:
+            skip_upscalers |= set(game_mod.upscaler_keys(g))
+    computes, cleft = plan_compute(lib_dir, chain, shaders, skip_upscalers=skip_upscalers)
     mesh_rows = [] if a.no_mesh else read_meshes(a.manifest)
     meshes, mleft = plan_mesh(lib_dir, chain, mesh_rows, zero)
     layout_rows = [] if a.no_layout else read_layouts(a.manifest)
@@ -1369,12 +1477,15 @@ def main(argv=None):
           + ', '.join(f'{k} {v}' for k, v in left.items()) + f' ({time.time() - t0:.1f} s)')
     if shaders: print(f'pso_offline: {len(shaders)} compute shaders: {len(computes)} compute pipelines, left out: '
                       + ', '.join(f'{k} {v}' for k, v in cleft.items()))
+    if cleft.get('upscaler'): print(f'pso_offline: skipped {cleft["upscaler"]} NDSR upscaler compute shader(s) intercepted by MetalFX (--keep-upscaler-compute to retain)')
     if mesh_rows: print(f'pso_offline: {len(mesh_rows)} task / mesh rows: {len(meshes)} task / mesh pipelines, left out: ' + ', '.join(f'{k} {v}' for k, v in mleft.items()))
     if layout_rows: print(f'pso_offline: {len(layout_rows)} render rows: {len(layouts)} layout bases, left out: ' + ', '.join(f'{k} {v}' for k, v in lleft.items()))
     if layout_rows and not a.no_standins: print(f'pso_offline: {len(layout_rows)} render rows: {len(standins)} stand-ins for {len({(s.vert[0], s.frag[0]) for s in standins})} '
                                                  'shader pairs, left out: ' + ', '.join(f'{k} {v}' for k, v in sleft.items()))
     twins = mark_twins(configuration, bases, pipes)
     if twins: print(f'pso_offline: {twins} of these pipelines are in the archive twice, with the pool read marks and without them (the frames without marks: {MARK_CONSTANT})')
+    gtwins = gmem_log_twins(configuration)
+    if gtwins: print(f'pso_offline: {gtwins} of these pipelines also include a steady-state twin without raw-GMEM write log atomics ({GMEM_LOG_CONSTANT})')
     if a.script_only: (out / 'prebuilt.tsv').write_text(st); return 0
     if pairs and not bases and not rest and not layouts and not standins: sys.exit('[RED] pso_offline: no base to build')   # pairs, but the host would leave out every one: wrong or missing libraries
     if not pairs: print('pso_offline: no pairs (only a header)' + (': nothing to build, no archive' if not pipes else ''))   # a profile whose split found no pair (GitHub issue #338)
@@ -1404,7 +1515,7 @@ def main(argv=None):
             skipped = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, pipes, a.jobs, bjobs=a.base_jobs)
         else:
             real = real_libraries(lib_dir, bases, work, pipes)
-            if str(real) != str(lib_dir): write_script(js, rebind_libraries(script(lib_dir, bases, pipes), real))
+            if str(real) != str(lib_dir): write_script(js, rebind_libraries(json.loads(js.read_bytes()), real))
             try: compile_archive(js, part, work, arch, a.platform, osmin, len(bases) + len(pipes))
             finally: clear_real_libraries(work)
         os.replace(part, dst); left_out[arch] = sorted(skipped)

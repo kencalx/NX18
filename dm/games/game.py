@@ -60,7 +60,7 @@ class Game:
 
 
 def extra_dirs():   # profile folders outside the repository (DM_GAMES_DIR), searched after dm/games
-    return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(':') if p]
+    return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if p]
 
 
 def search_dirs():   # dm/games, then DM_GAMES_DIR; DM_GAMES_FIRST=1 the other way round
@@ -381,6 +381,8 @@ def header_one(g):
     sc = re.fullmatch(r'([0-9a-f]{32}):(0x[0-9a-f]+)', stage_copy) if stage_copy else None
     if stage_copy and (not sc or not 0 < int(sc[2], 16) <= 0x7ffffffc or int(sc[2], 16) % 4):
         sys.exit(f'{g.id}: tex_copy_staging takes a main build ID and an aligned return address offset: {stage_copy}')
+    if sc and g.builds() and sc[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+        sys.exit(f'{g.id}: tex_copy_staging names main build {sc[1]}, which no build row of the profile has')
     api = g.get('device_api', '55.15')   # the NVN API major.minor version nvnDeviceGetInteger reports (hle_nvn.c)
     if not re.fullmatch(r'\d+\.\d+', api): sys.exit(f'{g.id}: device_api must be major.minor: {api}')
     # a cap on the display buffer tier the host answers (hle_vi.c buf_max_cap; DM_VI_BUFMAX overrides in either mode): off, or handheld:<p> and / or docked:<p>, p one of 720 1080 1440 2160

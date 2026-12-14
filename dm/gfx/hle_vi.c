@@ -4,6 +4,7 @@
 #include "../host/front.h"
 #include <stdatomic.h>
 #include <stdio.h>
+#include <strings.h>
 
 static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414c};
 static struct { uint32_t magic; void *layer; } g_native = {0x4e49574e, 0};
@@ -238,13 +239,22 @@ HLE_FORCE("_ZN2nn2vi8FinalizeEv", "display service shutdown; the host has no vi 
 // ---------- Switch 2 SDKs: HDR, VRR and extended swap intervals ----------
 // The SDK's versions check the display against its own default display object and forward the layer to vi2, whose layer object the host never made (Donkey Kong Bananza: a call
 // through null from SetLayerNextHdrContentGamutMetadata, main+0x2036f4). HdrOutputFormat 0 = SDR, 1 = HDR10 PQ/BT.2020 (verified from SDK 22 DefaultDisplay::QueryHdrStatus);
-// paper white is the BT.2408 reference, 203 nits (= 1.0 in Apple EDR). When DM_AUTO_HDR=1 (Ounce +), report native HDR10 so Switch 2 games render wide-gamut HDR directly.
+// paper white is the BT.2408 reference, 203 nits (= 1.0 in Apple EDR). When DM_AUTO_HDR is enabled (1/curve or 2/neural, Ounce +), report native HDR10 so Switch 2 games render wide-gamut HDR directly.
 __attribute__((weak)) float mtl_present_edr_headroom_get(void) { return 1.0f; }
-HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: HDR10 when DM_AUTO_HDR=1, else SDR", Result, h_vi_HdrStatus,
+static _Atomic int g_vi_hdr_active;
+int dm_vi_hdr_active(void) { return atomic_load_explicit(&g_vi_hdr_active, memory_order_relaxed); }
+static int parse_auto_hdr(const char *v) {
+    if (!v || !*v || !strcasecmp(v, "off")) return 0;
+    if (!strcasecmp(v, "neural")) return 2;
+    if (!strcasecmp(v, "curve")) return 1;
+    int n = atoi(v);
+    return n == 2 ? 2 : (n != 0 ? 1 : 0);
+}
+HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: HDR10 when DM_AUTO_HDR is enabled (1/curve or 2/neural), else SDR", Result, h_vi_HdrStatus,
           uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
     (void)disp;
-    const char *e = getenv("DM_AUTO_HDR");
-    int hdr = e && atoi(e) != 0;
+    int hdr = parse_auto_hdr(getenv("DM_AUTO_HDR"));
+    atomic_store_explicit(&g_vi_hdr_active, hdr ? 1 : 0, memory_order_relaxed);
     if (hdr) {
         float hr = mtl_present_edr_headroom_get();
         uint16_t nits = hr > 1.2f ? (uint16_t)(hr * 203.0f < 400.0f ? 400.0f : hr * 203.0f > 1000.0f ? 1000.0f : hr * 203.0f) : 1000;
@@ -252,7 +262,8 @@ HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7Di
         if (fmt) *fmt = 1;
         if (peak) *peak = nits;
         static atomic_int once;
-        if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayHdrStatus: native HDR10 on (peak %u nits, paper white 203 nits, DM_AUTO_HDR=1)", (unsigned)nits);
+        if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayHdrStatus: native HDR10 on (peak %u nits, paper white 203 nits, DM_AUTO_HDR=%d (%s))",
+                                            (unsigned)nits, hdr, hdr == 2 ? "Neural" : "Curve");
         return RES_OK;
     }
     if (on) *on = 0; if (fmt) *fmt = 0; if (peak) *peak = 0; return RES_OK;

@@ -113,7 +113,7 @@ typedef struct {
 #ifdef __APPLE__
     pthread_mutex_t msl_slab_mu;
     int msl_slab_mu_init;
-    int msl_slab_fd;                          // open fd ONLY for currently-filling slab (-1 when none; closed on rollover)
+    _Atomic int msl_slab_fd;                  // open fd ONLY for currently-filling slab (-1 when none; closed on rollover)
     uint32_t msl_slab_n;
     size_t msl_slab_cur_off;
     size_t msl_slab_unit;                     // 0 => default 64 MiB; unit tests may set before first load
@@ -136,7 +136,10 @@ typedef struct {
 static void romfs_image_close(romfs_img *m) {
     if (m) {
 #ifdef __APPLE__
-        if (m->msl_slab_fd >= 0) close(m->msl_slab_fd);
+        {
+            int sfd = atomic_exchange_explicit(&m->msl_slab_fd, -1, memory_order_acq_rel);
+            if (sfd >= 0) close(sfd);
+        }
         for (uint32_t s = 0; s < m->msl_slab_n; s++) {
             if (m->msl_slab_maps[s] && m->msl_slab_lens[s]) munmap(m->msl_slab_maps[s], m->msl_slab_lens[s]);
         }
@@ -816,7 +819,7 @@ static romfs_img *romfs_image_open(const char *path) {
     if (!(m = calloc(1, sizeof *m))) goto bad;
     m->fd = fd;
 #ifdef __APPLE__
-    m->msl_slab_fd = -1;
+    atomic_init(&m->msl_slab_fd, -1);
 #endif
     m->version = ver;
     m->data_end = ioff;

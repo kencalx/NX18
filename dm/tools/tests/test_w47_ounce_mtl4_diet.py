@@ -789,7 +789,7 @@ class TestW47OunceMtl4DietStatic(unittest.TestCase):
         self.assertIn("#define NS_COPY_IDLE_NS (5000000000ull)", src)
         self.assertIn("void mtl_ns_copy_stats(uint64_t *made, uint64_t *reused, uint64_t *retired, uint64_t *bytes)", src)
         self.assertIn("ns_copy_trim(NS_COPY_IDLE_NS, g_fence + 1, &n);", src)
-        self.assertIn("ns_copy_tex(t.pixelFormat, gw, gh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);", src)
+        self.assertIn("ns_copy_tex(t.pixelFormat, (NSUInteger)c->r.width, (NSUInteger)c->r.height, MTLTextureUsageRenderTarget);", src)
         self.assertIn("ns_copy_tex(t.pixelFormat, (NSUInteger)c->r.width, (NSUInteger)c->r.height, MTLTextureUsageShaderRead);", src)
 
     def test_up_mfx_and_dlss_ounce_contracts(self):

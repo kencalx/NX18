@@ -43,6 +43,7 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include "ctrl_prompt.h"
 #include <signal.h>
 #include <math.h>
+#include <strings.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 // The power state for the power detail line (hle_nvn.c power_detail, DM_POWER_DETAIL): the internal battery's level and charging state (IOPowerSources; a Mac with no battery
@@ -95,7 +96,14 @@ int front_display_pixels(int *w, int *h) {
 }
 static _Atomic int g_screen_variable_refresh;
 int front_screen_variable_refresh(void) { return g_screen_variable_refresh; }
-void mtl_present_edr_headroom(float h);   // nvn_mtl.m: live display EDR headroom for Auto-HDR & Display P3 (DM_AUTO_HDR=1)
+void mtl_present_edr_headroom(float h);   // nvn_mtl.m: live display EDR headroom for Auto-HDR & Display P3 (DM_AUTO_HDR=1/2)
+static int parse_auto_hdr(const char *v) {
+    if (!v || !*v || !strcasecmp(v, "off")) return 0;
+    if (!strcasecmp(v, "neural")) return 2;
+    if (!strcasecmp(v, "curve")) return 1;
+    int n = atoi(v);
+    return n == 2 ? 2 : (n != 0 ? 1 : 0);
+}
 static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabilities of the current screen and mode, including a mode change without moving the window
     if (!screen) return;
     g_screen_fps = (int)screen.maximumFramesPerSecond;
@@ -1912,14 +1920,15 @@ void front_run(void (*guest)(void)) {
         v.wantsLayer = YES;
         g_layer = [CAMetalLayer layer];
         g_layer.device = MTLCreateSystemDefaultDevice();
-        const char *ah = getenv("DM_AUTO_HDR"); BOOL autoHdr = ah && atoi(ah) != 0;
+        int autoHdr = parse_auto_hdr(getenv("DM_AUTO_HDR"));
         const char *s8 = getenv("DM_SDR_8BIT"); BOOL sdr8 = s8 && atoi(s8) != 0;
         if (autoHdr) {
             g_layer.pixelFormat = MTLPixelFormatRGBA16Float;
             g_layer.wantsExtendedDynamicRangeContent = YES;
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
             if (cs) { g_layer.colorspace = cs; CGColorSpaceRelease(cs); }
-            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=1)");
+            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=%d (%s))",
+                autoHdr, autoHdr == 2 ? "Neural" : "Curve");
         } else if (sdr8) {
             g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
             LOG("front end: 8-bit sRGB SDR (BGRA8Unorm, DM_SDR_8BIT=1)");

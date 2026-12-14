@@ -79,7 +79,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('state=FS_STATE_OFF or SW_STATE_OFF', nso)
         loader = (dm / 'host/loader.c').read_text(encoding='utf-8')
         self.assertIn('else if (m->switch_state_off) install_switch_page(m);', loader)
-        self.assertIn('if (!dm_fps_state) { state_env_apply(ENV_START); return; }', loader, 'written when the game starts, with no frame step')
+        self.assertRegex(loader, r'if \(!dm_fps_state\)\s*\{[^}]*DM_RENDER_SCALE[^}]*state_env_apply\(ENV_START\);\s*return;\s*\}', 'written when the game starts, with no frame step')
         nvn = (dm / 'gfx/nvn/hle_nvn.c').read_text(encoding='utf-8')
         present = nvn[nvn.index('NVN(nvnQueuePresentTexture, void'):]
         present = present[:present.index('\n}\n')]

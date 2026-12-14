@@ -85,7 +85,7 @@ class Present(unittest.TestCase):
         self.assertNotIn('dm_fps_state', line.split('dm_state_env_tick')[0], line)
         loader = (TOOLS.parent / 'host/loader.c').read_text(encoding='utf-8')
         apply = loader[loader.index('void dm_fps_state_apply(void) {'):]
-        self.assertIn('if (!dm_fps_state) { state_env_apply(ENV_START); return; }', apply[:apply.index('\n}\n')], 'a switch page is written when the game starts too')
+        self.assertRegex(apply[:apply.index('\n}\n')], r'if \(!dm_fps_state\)\s*\{[^}]*DM_RENDER_SCALE[^}]*state_env_apply\(ENV_START\);\s*return;\s*\}', 'a switch page is written when the game starts too')
 
 
 if __name__ == '__main__':

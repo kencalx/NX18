@@ -26,17 +26,14 @@ CUTS = {
     ],
 }
 
-# Read-only survey for future builds (patch_nso.py MATCH_SURVEY)
-MATCH_SURVEY = {'main': [
-    {'name': 'Monolith malloc region size (60 GB)', 'all': [(0xd2c001e0, 0xffffffe0, 'mov xN,#0xf00000000')], 'most': 8},
-    {'name': 'Monolith first arena (4 GB + 128 KB)',
-     'all': [(0xf2a00040, 0xffffffe0, 'movk xN,#0x2,lsl#16'), (0xf2c00020, 0xffffffe0, 'movk xN,#0x1,lsl#32')],
-     'show': [(0xb24083e0, 0xffffffe0, 'mov xN,#0x1ffffffff'), (0xb25f7be0, 0xffffffe0, 'mov xN,#0xfffffffe00000000'), (0xf2bfffc0, 0xffffffe0, 'movk xN,#0xfffe,lsl#16'),
-              (0xd2a00040, 0xffffffe0, 'mov xN,#0x20000')], 'most': 8},
-]}
+# The six cuts above only shrink Monolith's 60 GB outer region and first arena for an iPhone's alias region;
+# on a Mac with a larger alias region the loader restores the stock words (docs/reference/memory.md).
+ALIAS_CUTS = {
+    'bb7b2f62784f5faa1282aa5f5c61ef16': [0x9c04a0, 0x9681d0, 0x9681dc, 0x96821c, 0x968224, 0x968234],
+}
 
 BINDING = [
-    {'what': 'malloc region 60 GB → 12 GB and its first arena', 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+    {'what': 'malloc region 60 GB → 12 GB and its first arena', 'now': 'build', 'goal': 'game', 'purpose': 'address space',
      'checked': "2.0.0 main (bb7b2f62): verified by disassembly against iPhone crash log (sdk+0x798ce8 from main+0x9682f0)",
      'why': "Monolith's allocator calls nn::os directly, so the SDK's StandardAllocator gate cannot size it; the 12 GB outer region stays above the startup probe's room with mem_map_limit on"},
 ]

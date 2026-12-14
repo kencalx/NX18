@@ -1284,7 +1284,7 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
         if not shader_only and line.split(T, 1)[0] in ('build', 'package', 'shader_versions'):
             if not put: out += [row, f'package{T}{ver}', f'shader_versions{T}{ver}']; put = True
             continue
-        if not shader_only and line.split(T, 1)[0] in ('pass_alternate_sites', 'pass_lr_skip', 'alloc_retry_lr', 'alloc_wait_lr', 'interval_floor'):
+        if not shader_only and line.split(T, 1)[0] in ('pass_alternate_sites', 'pass_lr_skip', 'alloc_retry_lr', 'alloc_wait_lr', 'interval_floor', 'tex_copy_staging'):
             val = line.partition(T)[2].strip()
             if val != 'off' and (not bid or not val.startswith(f'{bid}:')):
                 out.append(f'# dropped {line.split(T, 1)[0]}: bound to another main build'); continue

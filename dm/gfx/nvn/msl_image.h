@@ -121,15 +121,6 @@ static inline int msl_pslab_pwrite_all(int fd, const void *buf, size_t len, off_
 }
 
 static inline int msl_pslab_cache_dir(char *out, size_t cap) {
-    const char *tmpdir = getenv("TMPDIR");
-    if (tmpdir && tmpdir[0]) {
-        size_t dlen = strlen(tmpdir);
-        while (dlen > 1u && tmpdir[dlen - 1u] == '/') dlen--;
-        if (dlen + 1u > cap) return 0;
-        memcpy(out, tmpdir, dlen);
-        out[dlen] = '\0';
-        return 1;
-    }
     const char *home = getenv("HOME");
     if (home && home[0]) {
         size_t hlen = strlen(home);
@@ -145,6 +136,15 @@ static inline int msl_pslab_cache_dir(char *out, size_t cap) {
                 }
             }
         }
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    if (tmpdir && tmpdir[0]) {
+        size_t dlen = strlen(tmpdir);
+        while (dlen > 1u && tmpdir[dlen - 1u] == '/') dlen--;
+        if (dlen + 1u > cap) return 0;
+        memcpy(out, tmpdir, dlen);
+        out[dlen] = '\0';
+        return 1;
     }
     if (cap < 5u) return 0;
     memcpy(out, "/tmp", 5u);
@@ -284,7 +284,12 @@ __attribute__((unused)) static int msl_pslab_init_locked(romfs_img *m) {
         return -1;
     }
 
-    m->msl_slab_fd = fd;
+    {
+        int expect = -1;
+        if (!atomic_compare_exchange_strong_explicit(&m->msl_slab_fd, &expect, fd, memory_order_release, memory_order_relaxed)) {
+            close(fd);
+        }
+    }
     m->msl_slab_maps[0] = cmap;
     m->msl_slab_lens[0] = total_size;
     m->msl_slab_n = 1;
@@ -303,18 +308,21 @@ __attribute__((unused)) static int msl_pslab_init_locked(romfs_img *m) {
 
 __attribute__((unused)) static void msl_pslab_publish(romfs_img *m) {
     pthread_mutex_lock(&m->msl_slab_mu);
-    if (m->msl_slab_fd >= 0) {
+    int fd = atomic_load_explicit(&m->msl_slab_fd, memory_order_acquire);
+    if (fd >= 0) {
         msl_pslab_hdr hdr = {
             MSL_PSLAB_MAGIC, MSL_PSLAB_VERSION, 1u,
             m->msl_pslab_fp, m->n, (uint64_t)m->msl_pslab_total_size, m->msl_pslab_comp_total
         };
-        if (msl_pslab_pwrite_all(m->msl_slab_fd, &hdr, sizeof hdr, 0) &&
+        if (msl_pslab_pwrite_all(fd, &hdr, sizeof hdr, 0) &&
             m->msl_pslab_tmp_path && m->msl_pslab_final_path &&
             rename(m->msl_pslab_tmp_path, m->msl_pslab_final_path) == 0) {
             m->msl_pslab_published = 1;
         }
-        close(m->msl_slab_fd);
-        m->msl_slab_fd = -1;
+        int cur = fd;
+        if (atomic_compare_exchange_strong_explicit(&m->msl_slab_fd, &cur, -1, memory_order_acq_rel, memory_order_relaxed)) {
+            close(fd);
+        }
     }
     atomic_store_explicit(&m->msl_pslab_state, 1, memory_order_release);
     pthread_mutex_unlock(&m->msl_slab_mu);
@@ -407,7 +415,7 @@ __attribute__((unused)) static int msl_image_map_file(romfs_img *m, const img_en
                             errno = e;
                             return 0;
                         }
-                        int fd = m->msl_slab_fd;
+                        int fd = atomic_load_explicit(&m->msl_slab_fd, memory_order_acquire);
                         if (fd >= 0 && msl_pslab_pwrite_all(fd, tmp, sz, (off_t)off)) {
                             free(tmp);
                             atomic_store_explicit(&m->msl_pslab_entry[idx], 2u, memory_order_release);
@@ -491,7 +499,8 @@ __attribute__((unused)) static int msl_image_map_file(romfs_img *m, const img_en
     size_t need = (sz + 15u) & ~(size_t)15u;
     if (need < sz) goto fallback_malloc;
 
-    if (m->msl_slab_fd < 0 ||
+    int cur_fd = atomic_load_explicit(&m->msl_slab_fd, memory_order_acquire);
+    if (cur_fd < 0 ||
         m->msl_slab_n == 0 ||
         need > m->msl_slab_lens[m->msl_slab_n - 1u] - m->msl_slab_cur_off) {
         if (m->msl_slab_n >= (uint32_t)ROMFS_MSL_MAX_SLABS) goto fallback_malloc;
@@ -543,11 +552,10 @@ __attribute__((unused)) static int msl_image_map_file(romfs_img *m, const img_en
             close(fd);
             goto fallback_malloc;
         }
-        if (m->msl_slab_fd >= 0) {
-            close(m->msl_slab_fd);
-            m->msl_slab_fd = -1;
-        }
-        m->msl_slab_fd = fd;
+        int old_fd = atomic_load_explicit(&m->msl_slab_fd, memory_order_acquire);
+        while (!atomic_compare_exchange_strong_explicit(&m->msl_slab_fd, &old_fd, fd, memory_order_acq_rel, memory_order_acquire)) {}
+        if (old_fd >= 0) close(old_fd);
+        cur_fd = fd;
         m->msl_slab_maps[m->msl_slab_n] = map;
         m->msl_slab_lens[m->msl_slab_n] = slab_len;
         m->msl_slab_n++;
@@ -557,7 +565,7 @@ __attribute__((unused)) static int msl_image_map_file(romfs_img *m, const img_en
     size_t off = m->msl_slab_cur_off;
     size_t written = 0;
     while (written < sz) {
-        ssize_t w = pwrite(m->msl_slab_fd, (const uint8_t *)tmp + written,
+        ssize_t w = pwrite(cur_fd, (const uint8_t *)tmp + written,
                            sz - written, (off_t)(off + written));
         if (w < 0) {
             if (errno == EINTR) continue;
