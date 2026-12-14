@@ -14148,13 +14148,40 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
         g_pass.fmt_id = pass_fmt_of(g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples);
         pass_dims(pd, (NSUInteger)R.rt.n, &g_pass.tw, &g_pass.th);
         {   NSUInteger gw = 0, gh = 0;
+            double first_sx = 0.0, first_sy = 0.0; int mixed_sc = 0;
             for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i] && pd.colorAttachments[i].texture) {
                 uint32_t lv = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0, w = 0, h = 0;
                 tex_lsize(R.rt.color[i], lv, &w, &h, NULL); gw = gw ? MIN(gw, (NSUInteger)w) : (NSUInteger)w; gh = gh ? MIN(gh, (NSUInteger)h) : (NSUInteger)h;
+                if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+                    double asx = tex_scale_x(R.rt.color[i], pd.colorAttachments[i].texture), asy = tex_scale_y(R.rt.color[i], pd.colorAttachments[i].texture);
+                    if (first_sx == 0.0) { first_sx = asx; first_sy = asy; }
+                    else if (fabs(asx - first_sx) > 0.05 || fabs(asy - first_sy) > 0.05) mixed_sc = 1;
+                }
             }
             if (R.rt.depth && (dt || stt)) {
                 uint32_t lv = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0, w = 0, h = 0;
                 tex_lsize(R.rt.depth, lv, &w, &h, NULL); gw = gw ? MIN(gw, (NSUInteger)w) : (NSUInteger)w; gh = gh ? MIN(gh, (NSUInteger)h) : (NSUInteger)h;
+                if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+                    id<MTLTexture> dmt = dt ? dt : stt;
+                    double asx = tex_scale_x(R.rt.depth, dmt), asy = tex_scale_y(R.rt.depth, dmt);
+                    if (first_sx == 0.0) { first_sx = asx; first_sy = asy; }
+                    else if (fabs(asx - first_sx) > 0.05 || fabs(asy - first_sy) > 0.05) mixed_sc = 1;
+                }
+            }
+            if (__builtin_expect(mixed_sc, 0)) {
+                static int n_mp;
+                if (n_mp++ < 8) {
+                    const tex_t *c0 = R.rt.n > 0 ? R.rt.color[0] : NULL;
+                    id<MTLTexture> mt0 = c0 ? pd.colorAttachments[0].texture : nil;
+                    id<MTLTexture> dmt = dt ? dt : stt;
+                    MLOG("Ounce + mixed-scale pass #%d: n=%d c0 ser=%llu %ux%u->%lux%lu (tgt=%d fmt=%#x flags=%#x) dep ser=%llu %ux%u->%lux%lu (tgt=%d fmt=%#x flags=%#x)",
+                         n_mp, R.rt.n,
+                         c0 ? (unsigned long long)c0->serial : 0ull, c0 ? c0->d.width : 0u, c0 ? c0->d.height : 0u, (unsigned long)(mt0 ? mt0.width : 0ul), (unsigned long)(mt0 ? mt0.height : 0ul),
+                         c0 ? c0->d.target : -1, c0 ? c0->d.format : 0u, c0 ? c0->d.flags : 0u,
+                         R.rt.depth ? (unsigned long long)R.rt.depth->serial : 0ull, R.rt.depth ? R.rt.depth->d.width : 0u, R.rt.depth ? R.rt.depth->d.height : 0u,
+                         (unsigned long)(dmt ? dmt.width : 0ul), (unsigned long)(dmt ? dmt.height : 0ul),
+                         R.rt.depth ? R.rt.depth->d.target : -1, R.rt.depth ? R.rt.depth->d.format : 0u, R.rt.depth ? R.rt.depth->d.flags : 0u);
+                }
             }
             g_pass.gw = gw ? gw : g_pass.tw; g_pass.gh = gh ? gh : g_pass.th;
             g_pass.sx = (g_pass.gw && g_pass.tw != g_pass.gw) ? (double)g_pass.tw / (double)g_pass.gw : 1.0;
@@ -32502,6 +32529,40 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
         id<MTLBuffer> ab; size_t ao = arena_alloc(wb * rows * nz, &ab);
         if (rb_swap_gpu(sb.gpuAddress + mo, row, img, ab.gpuAddress + ao, wb, wb * rows, wb, rows, nz, shift)) { sb = ab; mo = ao; row = wb; img = wb * rows; }
         else RED_ONCE(7, "RGB565-family buffer→texture copy left in the guest's order: red and blue exchanged");
+    }
+    // Ounce + native resolution scaling: if CPU data is uploaded via copy_b2t into a scaled 2D texture (e.g. non-square uncompressed UI/font textures),
+    // stage into a 1x temporary texture and resample into the scaled destination rect so pixels fill the scaled texture instead of only its top-left 1/S corner.
+    if (__builtin_expect(g_native_scale > 1.0f, 0) && !is3d && t.sampleCount == 1 && !fmt_compressed(c->tex->d.format) && (t.width != c->tex->d.width || t.height != c->tex->d.height) && c->r.width > 0 && c->r.height > 0 && (t.usage & MTLTextureUsageRenderTarget)) {
+        static int n_b2t_sc;
+        if (n_b2t_sc++ < 8)
+            MLOG("Ounce + copy_b2t on scaled tex #%d: ser=%llu %ux%u->%lux%lu lv%u region %d,%d %dx%d (tgt=%d fmt=%#x flags=%#x)",
+                 n_b2t_sc, (unsigned long long)c->tex->serial, c->tex->d.width, c->tex->d.height, (unsigned long)t.width, (unsigned long)t.height,
+                 level, c->r.xoffset, c->r.yoffset, c->r.width, c->r.height, c->tex->d.target, c->tex->d.format, c->tex->d.flags);
+        double dsx = tex_scale_x(c->tex, t), dsy = tex_scale_y(c->tex, t);
+        NSUInteger tw_l = MAX(t.width >> level, 1ul), th_l = MAX(t.height >> level, 1ul);
+        int dx0 = (int)lround((double)c->r.xoffset * dsx), dy0 = (int)lround((double)c->r.yoffset * dsy);
+        int dx1 = (int)lround((double)(c->r.xoffset + c->r.width) * dsx), dy1 = (int)lround((double)(c->r.yoffset + c->r.height) * dsy);
+        if (dx0 < 0) dx0 = 0; if (dy0 < 0) dy0 = 0;
+        if (dx1 > (int)tw_l) dx1 = (int)tw_l; if (dy1 > (int)th_l) dy1 = (int)th_l;
+        int dw_s = MAX(dx1 - dx0, 1), dh_s = MAX(dy1 - dy0, 1);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:(NSUInteger)c->r.width height:(NSUInteger)c->r.height mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tmp = [g_dev newTextureWithDescriptor:td];
+        if (tmp) {
+            res_add(tmp);
+            int fam_full = !dx0 && !dy0 && (NSUInteger)dw_s == tw_l && (NSUInteger)dh_s == th_l;
+            fam_prepare_write(t, fam_full);
+            NVNcopyRegion sr = {0, 0, 0, c->r.width, c->r.height, 1};
+            NVNcopyRegion dr = {dx0, dy0, 0, dw_s, dh_s, 1};
+            for (int z = 0; z < nz; z++) {
+                id<MTL4ComputeCommandEncoder> b = blit();
+                enc_b_copy_buffer_texture(b, sb, mo + (size_t)z * img, row, 0, MTLSizeMake(c->r.width, c->r.height, 1), tmp, 0, 0, MTLOriginMake(0, 0, 0));
+                copy_t2t_draw(tmp, t, 0, 0, level, layer0 + (unsigned)c->r.zoffset + (unsigned)z, &sr, &dr, !fmt_int_or_ds(t.pixelFormat), 0);
+            }
+            defer_obj_release(tmp);
+            gsb_store_buf(c->tex, level, layer0 + (unsigned)c->r.zoffset, (unsigned)nz, &c->r, gsrc, grow, gimg);
+            return;
+        }
     }
     // Into a compressed family member whose heap holds another size: a whole-level copy takes the heap over, a partial one zeroes the member first
     int fam_full = !c->r.xoffset && !c->r.yoffset && (NSUInteger)c->r.width == MAX(t.width >> level, 1ul) && (NSUInteger)c->r.height == MAX(t.height >> level, 1ul);
