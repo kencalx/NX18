@@ -153,6 +153,9 @@ static void trim(void) {
     logged(out, sizeof out, "memory trim", ^{ mtl_trim(1); });
     printf("%s", out);
     CHECK(held() == 512 && strstr(out, "finalized-texture table entries 488 (down to 512)"), "a pressure warning: down to 512, in the trim's line");
+    logged(out, sizeof out, "memory trim", ^{ mtl_trim(2); });
+    printf("%s", out);
+    CHECK(held() == 0 && strstr(out, "finalized-texture table entries 512 (down to 0)"), "critical memory pressure: drains down to 0, in the trim's line");
     LIST_OK("trim");
     g_next = base + 1000;
 }
@@ -266,6 +269,12 @@ static void low_headroom(void) {
     g_ghost_hr_at = 0; ghost_commit();
     int kept = 1; for (unsigned i = 0; i < 600; i++) kept &= has(base + 2000 + i);
     CHECK(held() == 600 && kept && g_ghost_low - l0 == 1500, "what the submission in flight put stays; the 512 older go");
+    // Severe headroom (< 768 MB -> down to 64; < 512 MB -> down to 0) drains below the 512 floor once completed
+    settle();
+    g_fake_avail = 600ull << 20; g_ghost_hr_at = 0; ghost_commit();
+    CHECK(held() == NGHOST_MIN, "600 MB headroom (< 768 MB): drains down to 64");
+    g_fake_avail = 400ull << 20; g_ghost_hr_at = 0; ghost_commit();
+    CHECK(held() == 0, "400 MB headroom (< 512 MB): drains down to 0");
     g_rh_avail = NULL;
     LIST_OK("low headroom");
     g_next = base + 3000;

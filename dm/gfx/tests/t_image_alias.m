@@ -403,6 +403,74 @@ static void array_1layer_family(void) {
     for (int i=0;i<2;i++) { mtl_tex_release(&arr[i]); mtl_tex_release(&d2[i]); mtl_tex_release(&arr2[i]); }
     mtl_alias_drop_pool(&pool); free(mem);
 }
+// Sequential finalize-before-resize dynamic resolution (as Nintendo EPD's sead/agl does in SMO):
+// each previous resolution's NVNtexture is finalized before the next size is initialized at the same (pool, off, format, target).
+// The second size must promote the slot into a single NvImageHeap sized for the slot's largest observed dimensions, supersede the initial standalone
+// allocation in g_alias, and keep all oscillating resolutions (both step-down and step-up, 2D and 1-layer 2D_ARRAY) sharing one NvImageHeap.
+static void sequential_drs_family(void) {
+    void *mem=NULL; posix_memalign(&mem,16384,32<<20); memset(mem,0,32<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=32<<20};
+    // 1. Step-down (1600x900 -> Finalize -> 1568x882 -> Finalize -> 1440x810 -> Finalize -> 1600x900) on 1-layer 2D_ARRAY
+    {
+        tex_t t0=image(&pool,999000,1600,900); t0.d.target=NVN_TEXTURE_TARGET_2D_ARRAY; t0.d.format=NVN_FORMAT_R11G11B10F; t0.d.depth=1; nvn_tex_layout(&t0.d,&t0.L);
+        mtl_tex_init(&t0);
+        id<MTLTexture> m0=tex_mtl(&t0);
+        CHECK(m0!=nil && !objc_getAssociatedObject(m0,&g_image_heap_owner_key),"sequential DRS: first single size starts outside NvImageHeap");
+        mtl_tex_release(&t0);
+
+        tex_t t1=image(&pool,999001,1568,882); t1.d.target=NVN_TEXTURE_TARGET_2D_ARRAY; t1.d.format=NVN_FORMAT_R11G11B10F; t1.d.depth=1; nvn_tex_layout(&t1.d,&t1.L);
+        mtl_tex_init(&t1);
+        id<MTLTexture> m1=tex_mtl(&t1);
+        NvImageHeap *o1=objc_getAssociatedObject(m1,&g_image_heap_owner_key);
+        CHECK(o1!=nil && m1.heap!=nil,"sequential DRS step-down: second size after finalize forms an NvImageHeap");
+        alias_key ak0=tex_alias_key(&t0);
+        pthread_mutex_lock(&g_smu); int old_left=nvn_hm_get(&g_alias,&ak0)!=NULL; pthread_mutex_unlock(&g_smu);
+        CHECK(!old_left,"sequential DRS step-down: initial standalone entry is superseded out of g_alias");
+        mtl_tex_release(&t1);
+
+        tex_t t2=image(&pool,999002,1440,810); t2.d.target=NVN_TEXTURE_TARGET_2D_ARRAY; t2.d.format=NVN_FORMAT_R11G11B10F; t2.d.depth=1; nvn_tex_layout(&t2.d,&t2.L);
+        mtl_tex_init(&t2);
+        id<MTLTexture> m2=tex_mtl(&t2);
+        CHECK(m2.heap==m1.heap && objc_getAssociatedObject(m2,&g_image_heap_owner_key)==o1,"sequential DRS step-down: third size reuses the same NvImageHeap");
+        mtl_tex_release(&t2);
+
+        tex_t t3=image(&pool,999003,1600,900); t3.d.target=NVN_TEXTURE_TARGET_2D_ARRAY; t3.d.format=NVN_FORMAT_R11G11B10F; t3.d.depth=1; nvn_tex_layout(&t3.d,&t3.L);
+        mtl_tex_init(&t3);
+        id<MTLTexture> m3=tex_mtl(&t3);
+        CHECK(m3!=m0 && m3.heap==m1.heap && objc_getAssociatedObject(m3,&g_image_heap_owner_key)==o1,"sequential DRS step-down: returning to 1600x900 joins the shared NvImageHeap instead of the old standalone texture");
+        mtl_tex_release(&t3);
+        m0=nil; m1=nil; m2=nil; m3=nil; o1=nil;
+    }
+    // 2. Step-up (1280x720 -> Finalize -> 1440x810 -> Finalize -> 1600x900 -> Finalize -> 1280x720) on 2D target
+    {
+        tex_t s0=image(&pool,999010,1280,720); s0.off=16u<<20; s0.mem=pool.mem+s0.off; s0.d.format=NVN_FORMAT_RGBA16F; s0.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&s0.d,&s0.L);
+        mtl_tex_init(&s0); id<MTLTexture> p0=tex_mtl(&s0);
+        CHECK(p0!=nil && !objc_getAssociatedObject(p0,&g_image_heap_owner_key),"sequential DRS step-up: initial 1280x720 starts standalone");
+        mtl_tex_release(&s0);
+
+        tex_t s1=s0; s1.serial=999011; s1.d.width=1440; s1.d.height=810; nvn_tex_layout(&s1.d,&s1.L);
+        mtl_tex_init(&s1); id<MTLTexture> p1=tex_mtl(&s1);
+        NvImageHeap *o1=objc_getAssociatedObject(p1,&g_image_heap_owner_key);
+        CHECK(p1.heap!=nil && o1!=nil,"sequential DRS step-up: 1440x810 promotes to NvImageHeap");
+        mtl_tex_release(&s1);
+
+        tex_t s2=s0; s2.serial=999012; s2.d.width=2048; s2.d.height=1152; nvn_tex_layout(&s2.d,&s2.L);
+        mtl_tex_init(&s2); id<MTLTexture> p2=tex_mtl(&s2);
+        NvImageHeap *o2=objc_getAssociatedObject(p2,&g_image_heap_owner_key);
+        CHECK(o2!=nil && p2.heap!=nil && o2!=o1,"sequential DRS step-up: 2048x1152 grows into a larger NvImageHeap");
+        alias_key aks1=tex_alias_key(&s1);
+        pthread_mutex_lock(&g_smu); int small_left=nvn_hm_get(&g_alias,&aks1)!=NULL; pthread_mutex_unlock(&g_smu);
+        CHECK(!small_left,"sequential DRS step-up: superseded smaller NvImageHeap sibling is retired from g_alias");
+        mtl_tex_release(&s2);
+
+        tex_t s3=s0; s3.serial=999013;
+        mtl_tex_init(&s3); id<MTLTexture> p3=tex_mtl(&s3);
+        CHECK(p3.heap==p2.heap && objc_getAssociatedObject(p3,&g_image_heap_owner_key)==o2,"sequential DRS step-up: returning to 1280x720 joins the full-size NvImageHeap");
+        mtl_tex_release(&s3);
+        p0=nil; p1=nil; p2=nil; p3=nil; o1=nil; o2=nil;
+    }
+    mtl_alias_drop_pool(&pool); free(mem);
+}
 int main(void) { @autoreleasepool {
     mtl_init(); __weak id<MTLHeap> weak_heap; void *mem=NULL;
     posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
@@ -446,6 +514,7 @@ int main(void) { @autoreleasepool {
     family_pcm_usage();
     cross_size_read();
     array_1layer_family();
+    sequential_drs_family();
     CHECK([g_res_objects containsObject:small.heap],"the parent heap is resident for indirect access");
     CHECK([g_res_objects containsObject:small],"the view parent descriptor is resident alongside its heap");
     // Different offsets, formats, CPU-visible and sparse flags cannot join this family.

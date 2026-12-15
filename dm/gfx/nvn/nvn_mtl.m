@@ -1467,7 +1467,8 @@ static void rh_wait_tex_ex(id<MTLHeap> heap, id<MTLTexture> tex, int cold) {
 }
 static void rh_wait_tex(id<MTLHeap> heap, id<MTLTexture> tex) { rh_wait_tex_ex(heap, tex, 0); }
 static void rh_wait(id<MTLHeap> heap) { rh_wait_tex_ex(heap, nil, 0); }
-static char g_image_heap_owner_key, g_rh_owner_key;
+static char g_image_heap_owner_key, g_rh_owner_key, g_tex_upgraded_key;
+static _Atomic uint64_t g_image_heap_seq;
 // drop: 0 hot recycle, 1 drop heap with texture (memory trim or low-headroom pressure pass), 2 cold recycle (DM_NVN_RT_DEAD: kept only under cap and evicted before hot targets)
 @interface NvRecycledHeap : NSObject { @public id<MTLHeap> heap; void *stash_tex[RH_TEX_SLOTS - 1]; rh_dkey stash_dk[RH_TEX_SLOTS - 1]; int drop; uint8_t nstash; } @end
 @implementation NvRecycledHeap
@@ -1488,7 +1489,7 @@ typedef struct { uint64_t serial, wh; } fam_pool_ser;   // a family member's ser
 // A resolution family's heap (image_texture); drop: 1 freed in a pressure pass, 2 cold recycle (alias_dead_locked); hint: the member the last pass found not dead, an address compared only (DM_NVN_RT_DEAD).
 // compressed: its members keep lossless compression (DM_NVN_FAMILY_NOCOMPRESS not 1); valid_wh: the geometry (width << 32 | height) whose compressed blocks the heap holds now, 0 none (fam_set_valid);
 // pool_sers: the members' serials the pool tables have read, under pool_lk, so a size switch notes only those (ser_note); a table by serial (fam_track_pool_serial)
-@interface NvImageHeap : NSObject { @public id<MTLHeap> heap; void *stash_tex[RH_TEX_SLOTS - 1]; rh_dkey stash_dk[RH_TEX_SLOTS - 1]; int drop; uint8_t nstash; void *hint; _Atomic uint64_t valid_wh; uint8_t compressed, lossy; os_unfair_lock pool_lk; fam_pool_ser *pool_sers; uint32_t npool_sers, cappool_sers; } @end
+@interface NvImageHeap : NSObject { @public id<MTLHeap> heap; void *stash_tex[RH_TEX_SLOTS - 1]; rh_dkey stash_dk[RH_TEX_SLOTS - 1]; int drop; uint8_t nstash; void *hint; _Atomic uint64_t valid_wh; uint64_t seq; uint8_t compressed, lossy; os_unfair_lock pool_lk; fam_pool_ser *pool_sers; uint32_t npool_sers, cappool_sers; } @end
 @implementation NvImageHeap
 - (void)dealloc {
     free(pool_sers);
@@ -6805,9 +6806,34 @@ static nvn_hmap g_image_desc = {.klen = 8};   // serial → malloc'ed tex_t, und
 // GPU-written compressible images and render targets, with or without the image flag: Ocarina of Time's dynamic-resolution depth buffer (COMPRESSIBLE alone, a VIRTUAL pool) made
 // 15 live Depth32Float descriptions of 1,882-1,920 pixels at one offset, 14.5 MB each, until they shared a heap. Display, video, linear and sparse images keep their own path
 enum { IMAGE_NOT_SHARED = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET };
+int nvn_sparse_pool(const void *pool);   // hle_nvn.c
+static int image_desc_shape(const nvn_texdesc *d) {
+    return d && (d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(d->flags & IMAGE_NOT_SHARED)
+        && (d->target == NVN_TEXTURE_TARGET_2D || d->target == NVN_TEXTURE_TARGET_2D_ARRAY) && d->depth == 1 && d->levels == 1 && d->samples <= 1 && !d->stride;
+}
 static int image_shape(const tex_t *t) {
-    return t && t->pool && !t->has_layout && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(t->d.flags & IMAGE_NOT_SHARED)
-        && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY) && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
+    return t && t->pool && !t->has_layout && image_desc_shape(&t->d);
+}
+static int image_fam_ok(const tex_t *t) {
+    return image_shape(t) && t->pool->mem && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !nvn_sparse_pool(t->pool);
+}
+// Pool-scoped dynamic-resolution slot history (under g_smu, dropped on pool Finalize in image_desc_drop_pool):
+// engines that finalize the previous resolution's NVNtexture before initializing the next size at the same (pool, off, format, target)
+// (Nintendo EPD's sead/agl in SMO) leave only 1 live entry in g_image_desc. Recording distinct sizes seen per slot lets image_texture
+// promote sequential DRS slots into a single NvImageHeap sized to the slot's maximum observed dimensions.
+typedef struct { uint64_t pool; int64_t off; uint32_t format, target; } fam_slot_key;
+typedef struct {
+    uint32_t first_w, first_h;
+    uint32_t img_flag;       // accumulated (d.flags & NVN_TEXTURE_FLAGS_IMAGE) seen at this slot
+    uint64_t latest_seq;     // NvImageHeap->seq of the active family heap for this slot (0 if none yet)
+    tex_t max_tex;           // largest guest (width * height) image_shape template seen at this slot
+    uint8_t multi;           // 1 once >= 2 distinct (width, height) have been initialized at this slot
+} fam_slot_hist;
+static nvn_hmap g_fam_hist = {.klen = sizeof(fam_slot_key)};   // fam_slot_key -> malloc'ed fam_slot_hist, under g_smu
+static fam_slot_key fam_key_of(const void *pool, int64_t off, uint32_t format, uint32_t target) {
+    fam_slot_key k; memset(&k, 0, sizeof k);
+    k.pool = (uint64_t)(uintptr_t)pool; k.off = off; k.format = format; k.target = target;
+    return k;
 }
 static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
     for (uint32_t i = 0; i < g_image_desc.cap;) {
@@ -6815,6 +6841,14 @@ static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
             uint64_t serial; memcpy(&serial, g_image_desc.keys + (size_t)i * 8, 8);
             free(nvn_hm_del(&g_image_desc, &serial));   // deletion shifts entries: examine this slot again
         } else i++;
+    }
+    uint64_t pk = (uint64_t)(uintptr_t)pool;
+    for (uint32_t i = 0; i < g_fam_hist.cap;) {
+        if (g_fam_hist.vals[i]) {
+            fam_slot_key fk; memcpy(&fk, g_fam_hist.keys + (size_t)i * sizeof fk, sizeof fk);
+            if (fk.pool == pk) { free(nvn_hm_del(&g_fam_hist, &fk)); continue; }
+        }
+        i++;
     }
 }
 // Deferred command descriptors and persistent bindings retain a texture serial
@@ -6859,16 +6893,17 @@ static void alias_put(const alias_key *k, id o) {
     hm_put_id(&g_alias, k, o); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)(g_fence + 1));
     tu_forget(o);
 }
-static int alias_del(const alias_key *k) {
+static int alias_del_at(const alias_key *k, uint64_t fence) {
     void *old = nvn_hm_del(&g_alias, k);
     if (!old) return 0;
     atomic_fetch_add_explicit(&g_alias_gone, 1, memory_order_relaxed);
     alias_index(k, 0); nvn_hm_del(&g_alias_seen, k);
     id o = CFBridgingRelease(old);
     if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)o);
-    defer_obj_release(o);
+    defer_obj_at(o, 0, fence);
     return 1;
 }
+static int alias_del(const alias_key *k) { return alias_del_at(k, g_fence + 1); }
 static void retire_wait(id o) {   // defer_drain: a serial entry still holds what it retires. Caller holds g_smu
     uintptr_t k = (uintptr_t)(__bridge void *)o;
     if (!nvn_hm_get(&g_retire_held, &k)) nvn_hm_put(&g_retire_held, &k, (void *)CFBridgingRetain(o));
@@ -6916,6 +6951,16 @@ static void alias_idle_tick(uint64_t f) {
     if (want < ALIAS_IDLE) want = ALIAS_IDLE;
     if (want > ALIAS_IDLE_MAX) want = ALIAS_IDLE_MAX;
     atomic_store_explicit(&g_alias_idle_subs, want, memory_order_relaxed);
+}
+static uint64_t alias_fences_for_frames(uint64_t frames) {
+    uint64_t ema8 = g_alias_subs_ema8;
+    if (ema8) {
+        uint64_t n = (frames * ema8 + 4) / 8;
+        return n > frames ? n : frames;
+    }
+    const uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed), fn = g_fence;
+    const uint64_t per = f > 60 && fn > f ? (fn + f / 2) / f : 2;
+    return frames * per;
 }
 static uint64_t g_alias_taken, g_alias_looks;   // shared textures evicted when another texture took over their storage (for the memory report); entries takeovers looked at (t_alias_takeover)
 static uint32_t g_alias_diag_logged;
@@ -6998,7 +7043,7 @@ static void serial_del(uint64_t k) { smu_lock(); live_del_locked(k); smu_unlock(
 // No entry a submission in flight used is ever let go below twice the ceiling: its texture would only wait for that fence, and the next resolution would put it again
 enum { NGHOST_MIN = 64, NGHOST_DEF = 512, NGHOST_MAX = 8192 };
 enum { GHOST_IDLE_FRAMES = 600, GHOST_IDLE_SUBS = 16384, GHOST_DRAIN = 32 };   // GHOST_DRAIN: idle entries let go at most per commit (each one a note: under SER_NOTES)
-static const uint64_t GHOST_LOW_HEADROOM = 3ull << 30, GHOST_HEADROOM_EVERY_NS = 250000000ull;
+static const uint64_t GHOST_LOW_HEADROOM = 3ull << 30, GHOST_CRIT_HEADROOM = 768ull << 20, GHOST_ZERO_HEADROOM = 512ull << 20, GHOST_HEADROOM_EVERY_NS = 250000000ull;
 static nvn_hmap g_tex_live = {.klen = 8};   // serial → the texture object it was initialized in (mtl_tex_release), under g_smu
 // The live texture serials of each memory pool, from TextureInitialize to the Finalize that ends the texture (mtl_tex_init, mtl_tex_release; upstream NXNative 13c35e90a): a pool's
 // Finalize ends the entries of exactly the textures made on its storage (pool_finalize_locked). The pool is recorded at initialization, so nothing here reads the game's texture
@@ -7128,13 +7173,33 @@ static void tex_readahead(const tex_t *t) {
 void mtl_tex_init(const tex_t *t) {
     if (!t->serial) return;
     tex_readahead(t);
+    int fam_ok = image_fam_ok(t);
     tex_t *desc = image_shape(t) ? malloc(sizeof *desc) : NULL; if (desc) *desc = *t;
     smu_lock();
     nvn_hm_put(&g_tex_live, &t->serial, t); pool_tex_put(t->serial, t->pool); if (g_pool_ended.n) nvn_hm_del(&g_pool_ended, &t->serial);
     if (desc) free(nvn_hm_put(&g_image_desc, &t->serial, desc));
+    if (fam_ok) {
+        fam_slot_key fk = fam_key_of(t->pool, t->off, t->d.format, t->d.target);
+        fam_slot_hist *fh = nvn_hm_get(&g_fam_hist, &fk);
+        if (!fh) {
+            fh = calloc(1, sizeof *fh);
+            if (fh) {
+                fh->first_w = t->d.width; fh->first_h = t->d.height;
+                fh->img_flag = t->d.flags & NVN_TEXTURE_FLAGS_IMAGE;
+                fh->max_tex = *t;
+                nvn_hm_put(&g_fam_hist, &fk, fh);
+            }
+        } else {
+            if (t->d.width != fh->first_w || t->d.height != fh->first_h) fh->multi = 1;
+            fh->img_flag |= (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);
+            if ((uint64_t)t->d.width * t->d.height > (uint64_t)fh->max_tex.d.width * fh->max_tex.d.height) fh->max_tex = *t;
+            fh->max_tex.d.flags |= fh->img_flag;
+        }
+    }
     pthread_mutex_unlock(&g_smu);
 }
-static void obj_drop(id o) { if (alias_has(o)) defer_obj_unref(o); else defer_obj_release(o); }   // caller holds g_smu
+static void obj_drop_at(id o, uint64_t fence) { defer_obj_at(o, alias_has(o) ? 1 : 0, fence); }   // caller holds g_smu
+static void obj_drop(id o) { obj_drop_at(o, g_fence + 1); }   // caller holds g_smu
 // The ghost table's order of use. Caller holds g_smu
 static void ghost_unlink(ghost_use *u) {
     if (u->prev) u->prev->next = u->next; else g_ghost_lru = u->next;
@@ -7149,22 +7214,24 @@ static void ghost_used(uint64_t k) {   // a lookup or a put of k's ghost entry: 
     if (u != g_ghost_mru) { u->prev = g_ghost_mru; if (g_ghost_mru) g_ghost_mru->next = u; else g_ghost_lru = u; g_ghost_mru = u; }
 }
 static int ghost_in_flight(const ghost_use *u) { return u->sub > atomic_load_explicit(&g_done, memory_order_relaxed); }   // a submission the GPU has not completed used it
-static void ghost_evict(uint64_t k) {   // k's ghost entry goes with its place in the list; its texture after the submission in flight, and its serial resolves anew (a note)
+static void ghost_evict_at(uint64_t k, uint64_t fence) {   // k's ghost entry goes with its place in the list; its texture after fence, and its serial resolves anew (a note)
     ghost_use *u = nvn_hm_del(&g_ghost_use, &k); if (u) { ghost_unlink(u); free(u); }
     id ev = hm_get_id(&g_ghost, &k); if (!ev) return;
-    ghost_held_add((__bridge void *)ev, -1); obj_drop(ev); hm_del_id(&g_ghost, &k); ser_note(k); vc_ghost_note_gone(k);
+    ghost_held_add((__bridge void *)ev, -1); obj_drop_at(ev, fence); hm_del_id(&g_ghost, &k); ser_note(k); vc_ghost_note_gone(k);
 }
+static void ghost_evict(uint64_t k) { ghost_evict_at(k, g_fence + 1); }
 // Entries above keep go, least recently used first, at most budget of them; the walk ends at the first entry a submission in flight used, and with idle_only at the first used in the
 // last GHOST_IDLE_FRAMES frames and GHOST_IDLE_SUBS submissions (every entry after either was used later). Returns the entries let go
-static unsigned ghost_release(unsigned keep, unsigned budget, int idle_only) {
+static unsigned ghost_release_at(unsigned keep, unsigned budget, int idle_only, uint64_t fence) {
     uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed), sub = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1; unsigned n = 0;
     for (ghost_use *u = g_ghost_lru; u && n < budget && g_ghost.n > keep; u = g_ghost_lru) {
         if (ghost_in_flight(u)) break;
         if (idle_only && frame < u->frame + GHOST_IDLE_FRAMES && sub < u->sub + GHOST_IDLE_SUBS) break;
-        ghost_evict(u->serial); n++;
+        ghost_evict_at(u->serial, fence); n++;
     }
     return n;
 }
+static unsigned ghost_release(unsigned keep, unsigned budget, int idle_only) { return ghost_release_at(keep, budget, idle_only, g_fence + 1); }
 static void tex_pin_set(tex_pin *pin,id object) { // g_smu held
     id old=(__bridge id)pin->object; if(old==object) return;
     if(old) {
@@ -7492,11 +7559,11 @@ static tu_dead_stats alias_dead_locked(uint32_t now, uint32_t idle, uint32_t max
 // takes one (alias_del: retired behind the submission in flight, a note that names no texture), its recycled heap waiting for reuse. A walk of the table, under g_smu, at a commit
 // every SI_EVERY submissions. DM_NVN_SHARED_IDLE=0 keeps them all, as before; DM_NVN_SHARED_IDLE_SUBS sets `idle` (65,536 by default, about 40-60 s of play at Ocarina's
 // 25-40 submissions a frame: a texture released and wanted again costs an upload, so the wait is long)
-enum { SI_EVERY = 1024, SI_IDLE_DEF = 65536, SI_IDLE_MIN = 1024, SI_PRESS_IDLE_SUBS = 65536 };
-static const uint64_t SI_PRESS_HEADROOM = 2240ull << 20;
+enum { SI_EVERY = 1024, SI_PRESS_EVERY = 64, SI_IDLE_DEF = 65536, SI_IDLE_MIN = 1024, SI_PRESS_IDLE_SUBS = 65536 };
+static const uint64_t SI_PRESS_HEADROOM = 2240ull << 20, SI_PRESS_LOW_HEADROOM = 1792ull << 20, SI_PRESS_DROP_HEADROOM = 1024ull << 20;
 static int tex_storage_ok(const tex_t *t, int unc); static int gsb_on(void); static int gsb_host_ok(const tex_t *t, id<MTLTexture> mt);
 static uint64_t tidle_foot_cap(void); static uint64_t mem_footprint(void);
-static int g_si_mode = -1, g_si_explicit, g_si_press = -1; static uint64_t g_si_idle;   // the tests set them
+static int g_si_mode = -1, g_si_explicit, g_si_press = -1, g_si_press_explicit; static uint64_t g_si_idle;   // the tests set them
 static uint64_t g_si_n, g_si_bytes, g_si_win_n, g_si_win_bytes, g_si_gpu_n, g_si_gpu_bytes, g_si_walk_ns, g_si_reg_kept;   // g_si_reg_kept: idle entries a texture ID still names, kept (last walk)
 static void rmu_lock(void); static void rmu_unlock(void); static CFMutableSetRef treg_held_set(void);   // released in all / in the window; idle and kept for the GPU's own content (last walk); walks' time
 static int si_mode(void) {
@@ -7513,12 +7580,19 @@ static int si_mode(void) {
 static int si_press_on(void) {
     if (g_si_press < 0) {
         const char *e = getenv("DM_NVN_SHARED_IDLE_PRESSURE");
-        g_si_press = e && *e ? atoi(e) != 0 : TARGET_OS_IPHONE;
+        g_si_press_explicit = e && *e;
+        g_si_press = g_si_press_explicit ? atoi(e) != 0 : TARGET_OS_IPHONE;
         if (TARGET_OS_IPHONE && !g_si_press) MLOG("DM_NVN_SHARED_IDLE_PRESSURE=0: unheld GPU-written shared textures stay under memory pressure");
     }
     (void)si_mode();
     if (g_si_explicit && g_si_mode == 0) return 0;
     return g_si_press;
+}
+static int si_trim_on(void) {
+    (void)si_press_on();
+    if (g_si_explicit && g_si_mode == 0) return 0;
+    if (g_si_press_explicit && !g_si_press) return 0;
+    return 1;
 }
 // Whether entry k's texture o holds nothing its storage does not: 1 its content is the storage's, 0 the GPU's own
 static int si_storage_holds(const alias_key *k, id<MTLTexture> o) {
@@ -7531,7 +7605,8 @@ static int si_storage_holds(const alias_key *k, id<MTLTexture> o) {
 // treg_held: the textures a live texture ID registration still names (its view, type / class views and their parents; treg_held_set), or NULL. Such a texture is in use whatever
 // g_alias_seen says: an ID's cached view and the pool tables built from it name it without a lookup, so a terrain tile Ocarina of Time samples through its texture pool was released
 // once the player had been elsewhere for a minute, and the tables kept naming it (wrong ground, blocks of other textures, until a scene load rebuilt them; docs/reference/memory.md, shared textures released while the game still used them; S2Arm 50f032a62, MIT)
-static uint32_t shared_idle_locked(int mode, uint64_t idle, uint32_t max, CFSetRef treg_held) {
+static uint32_t shared_idle_locked_ex(int mode, uint64_t idle, uint32_t max, int drop, uint64_t fence, CFSetRef treg_held, uint64_t *out_bytes) {
+    if (out_bytes) *out_bytes = 0;
     if (!mode || !g_alias.n) return 0;
     const uint64_t now = g_fence + 1;
     alias_key *ks = NULL; uint32_t n = 0, cap = 0; uint64_t gpu_n = 0, gpu_b = 0, bytes = 0, reg_n = 0;
@@ -7541,22 +7616,31 @@ static uint32_t shared_idle_locked(int mode, uint64_t idle, uint32_t max, CFSetR
         if (!v || entry_holds(v) || tex_object_pinned(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
         const alias_key *k = alias_key_at(i);
         uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
-        if (!seen || now <= seen || now - seen < idle) continue;
+        if (!seen || (idle ? (now <= seen || now - seen < idle) : (now < seen))) continue;
         if (treg_held && CFSetContainsValue(treg_held, v)) { reg_n++; continue; }
         int own = !si_storage_holds(k, (id<MTLTexture>)o);
-        uint64_t b = CFSetContainsValue(sized, v) ? 0 : rh_tex_bytes((id<MTLTexture>)o, 0);
-        if (own && mode < 2) { if (b) { gpu_n++; gpu_b += b; CFSetAddValue(sized, v); } continue; }
+        if (own && mode < 2) {
+            uint64_t b = CFSetContainsValue(sized, v) ? 0 : rh_tex_bytes((id<MTLTexture>)o, 0);
+            if (b) { gpu_n++; gpu_b += b; CFSetAddValue(sized, v); }
+            continue;
+        }
+        uint64_t b = CFSetContainsValue(sized, v) ? 0 : rh_tex_bytes((id<MTLTexture>)o, drop);
         if (b) CFSetAddValue(sized, v);
+        else if (drop) (void)rh_tex_bytes((id<MTLTexture>)o, drop);
         bytes += b;
         if (n == cap) { cap = cap ? cap * 2 : 64; ks = realloc_or_die(ks, cap * sizeof *ks, "the idle shared textures"); }
         ks[n++] = *k;
     }
     CFRelease(sized);
-    for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);   // deletion shifts entries: collected first
+    for (uint32_t j = 0; j < n; j++) alias_del_at(&ks[j], fence);   // deletion shifts entries: collected first
     if (n) ser_note_all();
     free(ks);
     g_si_n += n; g_si_win_n += n; g_si_bytes += bytes; g_si_win_bytes += bytes; g_si_gpu_n = gpu_n; g_si_gpu_bytes = gpu_b; g_si_reg_kept = reg_n;
+    if (out_bytes) *out_bytes = bytes;
     return n;
+}
+static uint32_t shared_idle_locked(int mode, uint64_t idle, uint32_t max, CFSetRef treg_held) {
+    return shared_idle_locked_ex(mode, idle, max, 0, g_fence + 1, treg_held, NULL);
 }
 // Sound eviction for unheld g_alias entries whose storage was later taken over / used by another overlapping texture in the same pool after this entry went idle
 // (catches textures created while an overlapping texture was live and finalized afterwards, or non-COMPRESSIBLE RTs missed by DM_NVN_RT_DEAD). Uses ser_note(0) (no EPR_SHARED rebuild). Caller holds g_smu
@@ -7599,29 +7683,60 @@ static uint32_t shared_overwritten_locked(uint32_t max, CFSetRef treg_held) {
     free(ks);
     return n;
 }
+static void si_press_params(uint64_t avail, uint64_t *idle_out, uint32_t *max_out, int *drop_out) {
+    uint64_t frames = 300; uint32_t max = 128; int drop = 0;
+    if (avail < SI_PRESS_DROP_HEADROOM) { frames = 30; max = 512; drop = 1; }
+    else if (avail < SI_PRESS_LOW_HEADROOM) { frames = 120; max = 256; drop = avail < (1280ull << 20); }
+    uint64_t idle = g_si_idle != SI_IDLE_DEF ? g_si_idle : alias_fences_for_frames(frames);
+    uint64_t floor_idle = alias_idle_now();
+    if (g_si_idle == SI_IDLE_DEF && idle < floor_idle) idle = floor_idle;
+    *idle_out = idle; *max_out = max; *drop_out = drop;
+}
 static void shared_idle_commit(void) {   // mtl_sub_commit, submit thread
-    if ((g_fence + 1) % SI_EVERY) return;
-    int do_si = si_mode() != 0, do_so = so_on(), do_sip = 0;
-    if (!do_si && si_press_on()) {
-        uint64_t avail = g_rh_avail ? g_rh_avail() : 0;
+    if ((g_fence + 1) % SI_PRESS_EVERY) return;
+    int full_tick = ((g_fence + 1) % SI_EVERY) == 0;
+    int do_si = full_tick && si_mode() != 0, do_so = full_tick && so_on(), do_sip = 0;
+    uint64_t avail = 0;
+    if (!si_mode() && si_press_on() && g_rh_avail) {
+        avail = g_rh_avail();
         do_sip = avail && avail < SI_PRESS_HEADROOM;
     }
     if (!do_si && !do_so && !do_sip) return;
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), sip_idle = 0, sip_bytes = 0;
+    uint32_t sip_went = 0, sip_max = 128; int sip_drop = 0;
+    if (do_sip) si_press_params(avail, &sip_idle, &sip_max, &sip_drop);
     rmu_lock(); CFMutableSetRef held = treg_held_set(); smu_lock(); rmu_unlock();   // g_rmu before g_smu, as the idle-texture release takes them
     if (do_si) shared_idle_locked(g_si_mode, g_si_idle, 256, held);
-    else if (do_sip) shared_idle_locked(2, g_si_idle != SI_IDLE_DEF ? g_si_idle : SI_PRESS_IDLE_SUBS, 128, held);
+    else if (do_sip) sip_went = shared_idle_locked_ex(2, sip_idle, sip_max, sip_drop, g_fence + 1, held, &sip_bytes);
     if (do_so) shared_overwritten_locked(64, held);
+    uint64_t tot_n = g_si_n, tot_b = g_si_bytes;
     pthread_mutex_unlock(&g_smu); CFRelease(held);
     g_si_walk_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    if (sip_went) {
+        static uint64_t logged_frame; static int logged;
+        uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+        if (!logged || f >= logged_frame + 300) {
+            logged = 1; logged_frame = f;
+            MLOG("unheld shared textures released at low memory headroom (DM_NVN_SHARED_IDLE_PRESSURE): %u textures, %.1f MB (idle >= %llu submissions, headroom %llu MB), frame %llu (%llu, %.1f MB in all)",
+                 sip_went, sip_bytes / 1048576.0, (unsigned long long)sip_idle, (unsigned long long)(avail >> 20), (unsigned long long)f, (unsigned long long)tot_n, tot_b / 1048576.0);
+        }
+    }
 }
 // Each submission's commit (mtl_sub_commit, submit thread): above ghost_floor, the low-headroom drop or the idle drain (see g_ghost). The headroom is read outside g_smu, at most every
-// GHOST_HEADROOM_EVERY_NS, and only while the table is above its floor; on the Mac none is known (g_rh_avail NULL) and only the drain runs. A table at its floor costs one lock
+// GHOST_HEADROOM_EVERY_NS; below GHOST_CRIT_HEADROOM (768 MB) the floor drops to NGHOST_MIN (64), and below GHOST_ZERO_HEADROOM (512 MB) to 0 so finalized textures do not pin backing memory
+// under severe pressure. On the Mac none is known (g_rh_avail NULL) and only the drain above ghost_floor runs. A table at its floor costs one lock
 static void ghost_commit(void) {
-    smu_lock(); unsigned keep = ghost_floor(), held = g_ghost.n; pthread_mutex_unlock(&g_smu);
-    if (held <= keep) return;
+    smu_lock(); unsigned floor_def = ghost_floor(), held = g_ghost.n; pthread_mutex_unlock(&g_smu);
+    if (!held || (held <= floor_def && !g_rh_avail)) return;
     uint64_t avail = 0;
-    if (g_rh_avail) { uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC); if (!g_ghost_hr_at || now - g_ghost_hr_at >= GHOST_HEADROOM_EVERY_NS) { g_ghost_hr_at = now; avail = g_rh_avail(); } }
+    if (g_rh_avail) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (!g_ghost_hr_at || now - g_ghost_hr_at >= GHOST_HEADROOM_EVERY_NS) { g_ghost_hr_at = now; avail = g_rh_avail(); }
+    }
+    unsigned keep = floor_def;
+    if (avail && avail < GHOST_ZERO_HEADROOM) keep = 0;
+    else if (avail && avail < GHOST_CRIT_HEADROOM && keep > NGHOST_MIN) keep = NGHOST_MIN;
+    if (held <= keep) return;
     int low = avail && avail < GHOST_LOW_HEADROOM;
     smu_lock();
     unsigned n = low ? ghost_release(keep, UINT_MAX, 0) : ghost_release(keep, GHOST_DRAIN, 1);
@@ -8887,6 +9002,8 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
     MLOG("texture %s ser=%llu %lux%lu base format %lu → view format %lu%s (upgrades=%llu)", to_lossless ? "made lossless for MetalFX (DM_NVN_LOSSY)" : add & MTLTextureUsageShaderWrite ? "upgraded to allow image writes" : add & MTLTextureUsageRenderTarget ? "upgraded to allow render-target use" : "upgraded to allow format views",
          t->serial, (unsigned long)base.width, (unsigned long)base.height, (unsigned long)base.pixelFormat, (unsigned long)view_pf,
          objc_getAssociatedObject(base, &g_image_heap_owner_key) ? ", out of its resolution family's shared heap" : "", ++g_pfv_upgrades);
+    if (upgraded) objc_setAssociatedObject(upgraded, &g_tex_upgraded_key, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+    if (upgraded_view) objc_setAssociatedObject(upgraded_view, &g_tex_upgraded_key, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
     { int pk2; uintptr_t post = upd_under(tex_get(t->serial), &pk2); tex_upgrade_diag(t, holder, upd_pre, upd_pkg, asked, add, post); }
     return upgraded_view ? upgraded_view : upgraded;
 }
@@ -12076,7 +12193,7 @@ static MTLTextureUsage fam_usage(const tex_t *t, MTLTextureDescriptor *d, uint64
     return nocomp || fam_px <= (uint64_t)pcm_maxpx() ? u | pcm : u;
 }
 static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
-    if (!image_shape(t) || !t->pool->mem || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || nvn_sparse_pool(t->pool)) return nil;
+    if (!image_fam_ok(t)) return nil;
     // Resolution families keep Metal's lossless compression by default (DM_NVN_FAMILY_NOCOMPRESS=1 makes them uncompressed, as before). With compression a member read after another
     // resolution wrote the shared bytes would decode the other's compressed blocks as garbage: ASTRAL CHAIN's 1600x900 HDR targets (loaded, never cleared) came back from the 1440x810
     // pause menu with 1.1M non-finite pixels, which bloom spread into a strobing pink / white glow. So each family heap tracks the geometry whose blocks it holds (valid_wh, fam_set_valid):
@@ -12085,6 +12202,19 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     int nocomp = fam_nocomp();
     uint64_t fam_px = (uint64_t)d0.width * d0.height; int family = 0;
     smu_lock();
+    fam_slot_key fk = fam_key_of(t->pool, t->off, t->d.format, t->d.target);
+    fam_slot_hist *fh = g_fam_hist.n ? nvn_hm_get(&g_fam_hist, &fk) : NULL;
+    uint32_t fam_img_flag = fh ? fh->img_flag : 0;
+    tex_t ft = *t; ft.d.flags |= fam_img_flag;
+    tex_t ht = {0}; int has_ht = 0;
+    if (fh) {
+        family |= fh->multi || fh->first_w != t->d.width || fh->first_h != t->d.height;
+        ht = fh->max_tex; ht.pool = t->pool; ht.mem = t->pool->mem + t->off; ht.d.flags |= fam_img_flag; has_ht = 1;
+        float hns = tex_native_scale(&ht, 0);
+        uint64_t hw = ht.d.width ? (uint64_t)lround((double)ht.d.width * hns) : 1;
+        uint64_t hh = ht.d.height ? (uint64_t)lround((double)ht.d.height * hns) : 1;
+        uint64_t hpx = hw * hh; if (hpx > fam_px) fam_px = hpx;
+    }
     for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {   // the family's largest size, which decides its usage
         const tex_t *other = g_image_desc.vals[i];
         if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format || other->d.target != t->d.target) continue;
@@ -12094,12 +12224,23 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         uint64_t oh = other->d.height ? (uint64_t)lround((double)other->d.height * ons) : 1;
         uint64_t px = ow * oh; if (px > fam_px) fam_px = px;
     }
+    uint64_t ck[2] = {(uint64_t)(uintptr_t)t->pool, (uint64_t)(t->off >> ALIAS_CELL)}; const alias_cell *cell = nvn_hm_get(&g_alias_cells, ck);   // every entry at this offset lies in its cell (alias_index)
+    for (uint32_t i = 0; cell && i < cell->n; i++) {
+        const alias_key *k = &cell->e[i].k;
+        if (k->off != t->off || k->d.format != t->d.format || k->d.target != t->d.target || !image_desc_shape(&k->d)) continue;
+        if (!nvn_hm_get(&g_alias, k)) continue;
+        family |= k->d.width != t->d.width || k->d.height != t->d.height;
+        tex_t kt = ft; kt.d = k->d; kt.d.flags |= fam_img_flag;
+        float kns = tex_native_scale(&kt, 0);
+        uint64_t kw = kt.d.width ? (uint64_t)lround((double)kt.d.width * kns) : 1;
+        uint64_t kh = kt.d.height ? (uint64_t)lround((double)kt.d.height * kns) : 1;
+        uint64_t px = kw * kh; if (px > fam_px) fam_px = px;
+    }
     MTLTextureDescriptor *d = [d0 copy]; if (nocomp) d.allowGPUOptimizedContents = NO;
-    family_pfv(d); d.usage = fam_usage(t, d, fam_px, nocomp);
+    family_pfv(d); d.usage = fam_usage(&ft, d, fam_px, nocomp);
     MTLSizeAndAlign need = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
     if (!need.size) { pthread_mutex_unlock(&g_smu); return nil; }
     NvImageHeap *owner = nil; MTLTextureDescriptor *largest = d; NSUInteger capacity = need.size;
-    uint64_t ck[2] = {(uint64_t)(uintptr_t)t->pool, (uint64_t)(t->off >> ALIAS_CELL)}; const alias_cell *cell = nvn_hm_get(&g_alias_cells, ck);   // every entry at this offset lies in its cell (alias_index)
     for (uint32_t i = 0; cell && i < cell->n; i++) {
         const alias_key *k = &cell->e[i].k;
         if (k->off != t->off || k->d.format != t->d.format || k->d.target != t->d.target) continue;
@@ -12115,18 +12256,28 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     int lw = -1; uint8_t fam_lossy = 0;
     if (!owner) {
         // First find the largest lossless descriptor, then check whether this compressed family qualifies for lossy compression
+        if (has_ht) {
+            MTLTextureDescriptor *hd = tex_desc(&ht, 0);
+            if (hd) {
+                if (nocomp) hd.allowGPUOptimizedContents = NO;
+                family_pfv(hd); hd.usage = fam_usage(&ht, hd, fam_px, nocomp);
+                MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:hd];
+                if (sz.size > capacity) { capacity = sz.size; largest = hd; }
+            }
+        }
         for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {
             const tex_t *other = g_image_desc.vals[i];
             if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format || other->d.target != t->d.target) continue;
-            MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
+            tex_t ot = *other; ot.d.flags |= fam_img_flag;
+            MTLTextureDescriptor *od = tex_desc(&ot, 0); if (!od) continue;
             if (nocomp) od.allowGPUOptimizedContents = NO;
-            family_pfv(od); od.usage = fam_usage(other, od, fam_px, nocomp);   // sized as it will be made: the format-view and shader-write usages may change what Metal asks of the heap
+            family_pfv(od); od.usage = fam_usage(&ot, od, fam_px, nocomp);   // sized as it will be made: the format-view and shader-write usages may change what Metal asks of the heap
             MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
             if (sz.size > capacity) { capacity = sz.size; largest = od; }
         }
         if (!nocomp && (largest.usage & MTLTextureUsageRenderTarget)) {
-            int allow_img = lossy_img_defer_on() && !lossy_img_seen(t);
-            lw = lossy_why_ex(largest, t->d.flags, 1, t->pool->flags, lossy_mode(), lossy_gpu(), allow_img);
+            int allow_img = lossy_img_defer_on() && !lossy_img_seen(&ft);
+            lw = lossy_why_ex(largest, ft.d.flags, 1, t->pool->flags, lossy_mode(), lossy_gpu(), allow_img);
             if (lw == LOSSY_YES) {
                 fam_lossy = 1;
                 d.compressionType = MTLTextureCompressionTypeLossy;
@@ -12134,11 +12285,20 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
                 capacity = [g_dev heapTextureSizeAndAlignWithDescriptor:d].size;
                 NSUInteger lsz = [g_dev heapTextureSizeAndAlignWithDescriptor:largest].size;
                 if (lsz > capacity) capacity = lsz;
+                if (has_ht) {
+                    MTLTextureDescriptor *hd = tex_desc(&ht, 0);
+                    if (hd) {
+                        family_pfv(hd); hd.usage = fam_usage(&ht, hd, fam_px, 0); hd.compressionType = MTLTextureCompressionTypeLossy;
+                        MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:hd];
+                        if (sz.size > capacity) { capacity = sz.size; largest = hd; }
+                    }
+                }
                 for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {
                     const tex_t *other = g_image_desc.vals[i];
                     if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format || other->d.target != t->d.target) continue;
-                    MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
-                    family_pfv(od); od.usage = fam_usage(other, od, fam_px, 0); od.compressionType = MTLTextureCompressionTypeLossy;
+                    tex_t ot = *other; ot.d.flags |= fam_img_flag;
+                    MTLTextureDescriptor *od = tex_desc(&ot, 0); if (!od) continue;
+                    family_pfv(od); od.usage = fam_usage(&ot, od, fam_px, 0); od.compressionType = MTLTextureCompressionTypeLossy;
                     MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
                     if (sz.size > capacity) { capacity = sz.size; largest = od; }
                 }
@@ -12158,7 +12318,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         void *stash_tex[RH_TEX_SLOTS - 1] = {0}; rh_dkey stash_dk[RH_TEX_SLOTS - 1] = {0}; uint8_t stash_n = 0;
         id<MTLHeap> heap = rh_heap_multi(capacity, d.storageMode, d.cpuCacheMode, d.hazardTrackingMode, &want, &reused, &cached, stash_tex, stash_dk, &stash_n);
         if (!heap) { rh_release_texs(stash_tex, stash_n); return nil; }   // from the recycled heaps (reuses parked resident texture and adopts sibling resolution slots)
-        owner = [NvImageHeap new]; owner->heap = heap; owner->compressed = (uint8_t)!nocomp; owner->lossy = fam_lossy; owner->pool_lk = OS_UNFAIR_LOCK_INIT; atomic_store_explicit(&owner->valid_wh, 0, memory_order_relaxed); atomic_fetch_add(&g_image_heap_n, 1); if (owner->compressed) { atomic_fetch_add(&g_image_heap_comp_n, 1); atomic_fetch_add_explicit(&g_fam_valid_gen, 1, memory_order_release); }
+        owner = [NvImageHeap new]; owner->heap = heap; owner->compressed = (uint8_t)!nocomp; owner->lossy = fam_lossy; owner->seq = atomic_fetch_add_explicit(&g_image_heap_seq, 1, memory_order_relaxed) + 1; owner->pool_lk = OS_UNFAIR_LOCK_INIT; atomic_store_explicit(&owner->valid_wh, 0, memory_order_relaxed); atomic_fetch_add(&g_image_heap_n, 1); if (owner->compressed) { atomic_fetch_add(&g_image_heap_comp_n, 1); atomic_fetch_add_explicit(&g_fam_valid_gen, 1, memory_order_release); }
         if (cached) {
             NvRecycledHeap *rh_old = objc_getAssociatedObject(cached, &g_rh_owner_key);
             if (rh_old) {
@@ -12218,6 +12378,46 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         objc_setAssociatedObject(zero, &g_image_heap_owner_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC); tex_zero_fill(zero);
     }
     return mt;
+}
+// When a resolution-family member joins g_alias, retire any unheld, non-upgraded sibling entries at the same (pool, off, format, target)
+// that belong to a standalone pre-family allocation or an older/smaller NvImageHeap so returning to those sizes places them onto `own`. Caller holds g_smu.
+static void fam_supersede_siblings_locked(const alias_key *nk, NvImageHeap *own) {
+    if (!nk || !own) return;
+    fam_slot_key fk = fam_key_of((const void *)(uintptr_t)nk->pool, nk->off, nk->d.format, nk->d.target);
+    fam_slot_hist *fh = g_fam_hist.n ? nvn_hm_get(&g_fam_hist, &fk) : NULL;
+    if (fh) fh->latest_seq = own->seq;
+    uint64_t ck[2] = {nk->pool, (uint64_t)(nk->off >> ALIAS_CELL)};
+    const alias_cell *cell = nvn_hm_get(&g_alias_cells, ck);
+    if (!cell || !cell->n) return;
+    alias_key ks_buf[16], *ks = ks_buf; uint32_t n = 0, kcap = 16;
+    CFMutableSetRef gone = NULL;
+    for (uint32_t i = 0; i < cell->n; i++) {
+        const alias_key *k = &cell->e[i].k;
+        if (k->off != nk->off || k->d.format != nk->d.format || k->d.target != nk->d.target || !image_desc_shape(&k->d) || !memcmp(k, nk, sizeof *k)) continue;
+        void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
+        id other = (__bridge id)val;
+        if (serial_table_holds(val) || tex_object_pinned(other) || objc_getAssociatedObject(other, &g_tex_upgraded_key)) continue;
+        NvImageHeap *o = objc_getAssociatedObject(other, &g_image_heap_owner_key);
+        if (o == own) continue;
+        if (!gone) gone = CFSetCreateMutable(NULL, 0, NULL);
+        CFSetAddValue(gone, val);
+        if (n == kcap) {
+            kcap *= 2;
+            alias_key *nk_ = realloc_or_die(ks == ks_buf ? NULL : ks, kcap * sizeof *ks, "superseded family siblings");
+            if (ks == ks_buf) memcpy(nk_, ks_buf, n * sizeof *ks);
+            ks = nk_;
+        }
+        ks[n++] = *k;
+    }
+    if (n) {
+        uint64_t *sers = NULL; uint32_t nsers = 0;
+        drop_entries_naming_locked(gone, 0, 1, &sers, &nsers);
+        free(sers);
+        for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
+        ser_note(0);
+    }
+    if (gone) CFRelease(gone);
+    if (ks != ks_buf) free(ks);
 }
 // Clear a compressed resolution-family texture to zero in command order before a partial write or a cross-size copy destination, so every tile holds valid compressed zero blocks for its
 // geometry, which the heap then holds (fam_set_valid)
@@ -12560,7 +12760,26 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
     }
     if (have) { if (!off && t->pool && nvn_sparse_pool(t->pool)) sparse_gpu_look(t, have); if (!g_pool_walk) tu_stamp(have, 0); return have; }   // its mappings are synced on the submit thread (sparse_sync)
     alias_key ak = tex_alias_key(t);
-    smu_lock(); __unsafe_unretained id shared = hm_get_id(&g_alias, &ak); if (shared) nvn_hm_put(&g_alias_seen, &ak, (void *)(uintptr_t)(g_fence + 1)); pthread_mutex_unlock(&g_smu);
+    smu_lock();
+    __unsafe_unretained id shared = hm_get_id(&g_alias, &ak);
+    if (shared && !serial_table_holds((__bridge void *)shared) && !tex_object_pinned(shared) && g_fam_hist.n && image_fam_ok(t) && !objc_getAssociatedObject(shared, &g_tex_upgraded_key)) {
+        fam_slot_key fk = fam_key_of(t->pool, t->off, t->d.format, t->d.target);
+        fam_slot_hist *fh = nvn_hm_get(&g_fam_hist, &fk);
+        if (fh && fh->latest_seq) {
+            NvImageHeap *so = objc_getAssociatedObject(shared, &g_image_heap_owner_key);
+            if (!so || so->seq != fh->latest_seq) {
+                CFMutableSetRef gone = CFSetCreateMutable(NULL, 0, NULL);
+                CFSetAddValue(gone, (__bridge const void *)shared);
+                uint64_t *sers = NULL; uint32_t nsers = 0;
+                drop_entries_naming_locked(gone, 0, 1, &sers, &nsers);
+                free(sers); CFRelease(gone);
+                alias_del(&ak); ser_note(0);
+                shared = nil;
+            }
+        }
+    }
+    if (shared) nvn_hm_put(&g_alias_seen, &ak, (void *)(uintptr_t)(g_fence + 1));
+    smu_unlock();
     if (shared) { tex_put_in(t->serial, shared, t->pool, fs); if (!g_pool_walk) tu_stamp(shared, 0); return shared; }
     // A buffer texture's view is shared by storage as every other texture is: NVN texture objects over the same range with the same description are one view, kept by the sharing
     // table. Made per object, Unreal's transient buffer textures, built again every frame over the same ranges, added a view to the residency set each time: FINAL FANTASY
@@ -12633,9 +12852,14 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
     if (!mt_res) res_add(mt);
     smu_lock();
     int ended = pool_ended(t->serial) || pool_fin_since(t->pool, fs);   // its pool's Finalize came after the magic was read above: this use only
-    if (!ended) { alias_take_over(&ak); alias_put(&ak, mt); }
+    if (!ended) {
+        NvImageHeap *new_own = objc_getAssociatedObject(mt, &g_image_heap_owner_key);
+        if (new_own) fam_supersede_siblings_locked(&ak, new_own);
+        alias_take_over(&ak);
+        alias_put(&ak, mt);
+    }
     else obj_drop(mt);
-    pthread_mutex_unlock(&g_smu);
+    smu_unlock();
     if (ended) return mt;
     if (tu) tu_register_ak(mt, t->serial, tu_ak_hash(&ak, sizeof ak));
     tex_put_in(t->serial, mt, t->pool, fs);   // refused when the Finalize came in between: it took the sharing-table entry, and retired mt with it
@@ -37209,6 +37433,26 @@ static void trim_req_raise(int want) {
     int cur = atomic_load(&g_trim_req);
     while ((cur < want || cur == TRIM_FOOT || cur == TRIM_LOW) && !atomic_compare_exchange_weak(&g_trim_req, &cur, want)) {}
 }
+static unsigned ghost_trim_level(int level, uint64_t fence, unsigned *keep_out) {
+    unsigned fl = ghost_floor();
+    if (level < 1 || level == TRIM_FOOT) { if (keep_out) *keep_out = fl; return 0; }
+    unsigned keep = (level == 2 || level == 3 || level == 4) ? 0u : fl;
+    if (keep_out) *keep_out = keep;
+    smu_lock(); unsigned n = ghost_release_at(keep, UINT_MAX, 0, fence); smu_unlock();
+    return n;
+}
+static uint64_t shared_idle_trim(int level, uint64_t fence, uint32_t *nout) {
+    if (nout) *nout = 0;
+    if (!si_trim_on() || level < 1 || level == TRIM_FOOT || !g_alias.n) return 0;
+    uint64_t idle = (level == 3 || level == 4) ? 0 : level == 2 ? alias_idle_now() : MAX(alias_idle_now(), alias_fences_for_frames(30));
+    uint32_t max = (level == 2 || level == 3 || level == 4) ? UINT32_MAX : 1024;
+    uint64_t bytes = 0;
+    rmu_lock(); CFMutableSetRef held = treg_held_set(); smu_lock(); rmu_unlock();
+    uint32_t n = shared_idle_locked_ex(2, idle, max, 1, fence, held, &bytes);
+    smu_unlock(); CFRelease(held);
+    if (nout) *nout = n;
+    return bytes;
+}
 static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     sc_forget_all();
     uint64_t fp0 = mem_footprint(), t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -37230,7 +37474,10 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     int nnsc = 0; uint64_t bnsc = ns_copy_trim(0, fence, &nnsc);
     if (!foot || (avail_now && avail_now < TU_HEADROOM_OK)) { int npl, nspl = 0; bup += up_pool_release(&npl) + up_src_pool_release(&nspl); nup += npl + nspl; }   // the upload staging pools whole: none of it is in use (up_pool_put / up_src_pool_put), and the res_commit below takes it out of the set
     uint64_t bvk = level == 3 ? vk_trim_all(fence, &nvk) : 0;   // going to the background only: under a pressure warning the game still draws them, and they would be made again at once
-    unsigned ngh = level >= 1 && !foot ? ghost_trim() : 0;   // a finalized-texture table above the default's 512 back down to it (the profile's ghost_table); its textures wait for the fence
+    unsigned gkeep = ghost_floor();
+    unsigned ngh = ghost_trim_level(level, fence, &gkeep);   // warning / low: down to 512; critical / background / full: down to 0 so finalized textures stop pinning g_alias
+    uint32_t nsi = 0;
+    uint64_t bsi = shared_idle_trim(level, fence, &nsi);     // reclaim unheld g_alias textures after ghost_trim_level drops finalized references
     // Under memory pressure a feedback snapshot is kept again only once it has come back again (fb_keep_try); going to the background keeps the shapes. Only when fb_trim ran: with a
     // submission open it releases nothing (no call site does that now), and forgetting the shapes of textures still kept would leave the log naming them as kept again later
     if ((level == 1 || level == 2 || level == TRIM_LOW) && !atomic_load(&g_sub_open)) fb_gone_forget();
@@ -37244,16 +37491,17 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     if (level >= 3 || !autohdr_neural_wanted())
         autohdr_neural_trim(level >= 3);
     if (level >= 3) g_present_bvalid &= ~8u;
+    if (fence <= atomic_load(&g_done)) defer_drain();   // drained/background trims: retire ghost and unheld g_alias textures from residency immediately
     res_commit();   // the heaps leave the residency set now; the rest once their fence has passed (defer_obj_at drains at once a fence the GPU has passed)
-    uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc + bnsc;
+    uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc + bnsc + bsi;
     total += bup_mfx + bndve;
     if (foot) tidle_trim_done(total);
     atomic_fetch_add(&g_trim_n, 1); atomic_fetch_add(&g_trim_bytes, total); g_trim_last_lv = level;
     if (level == 1 || level == 2 || level == TRIM_LOW) atomic_store(&g_trim_press_at, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     const double M = 1048576.0;
-    MLOG("memory trim (%s): %.1f MB in all: render targets drawn over %u (%.1f MB), render-target heaps waiting %d (%.1f MB), upload staging blocks %d (%.1f MB), packaged-texture spares %d (%.1f MB), feedback snapshots %d (%.1f MB), render-target shadows %d (%.1f MB), per-frame arena blocks %d (%.1f MB), kept vertex conversions %d (%.1f MB), "
+    MLOG("memory trim (%s): %.1f MB in all: render targets drawn over %u (%.1f MB), render-target heaps waiting %d (%.1f MB), upload staging blocks %d (%.1f MB), packaged-texture spares %d (%.1f MB), feedback snapshots %d (%.1f MB), render-target shadows %d (%.1f MB), per-frame arena blocks %d (%.1f MB), kept vertex conversions %d (%.1f MB), unheld shared textures %u (%.1f MB), "
          "finalized-texture table entries %u (down to %d), deferred-release queue %lu of %lu entries released; present effects that are off go at the next present; footprint %.0f MB before, %.1f ms",
-         g_trim_why[level >= 0 && level <= TRIM_LOW ? level : 4], total / M, rt.n, brt / M, nrh, brh / M, nup, bup / M, nsp, bsp / M, nfb, bfb / M, nbc, bbc / M, nar, bar / M, nvk, bvk / M, ngh, (int)ghost_floor(), q0 > q1 ? q0 - q1 : 0, q0, fp0 / M, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+         g_trim_why[level >= 0 && level <= TRIM_LOW ? level : 4], total / M, rt.n, brt / M, nrh, brh / M, nup, bup / M, nsp, bsp / M, nfb, bfb / M, nbc, bbc / M, nar, bar / M, nvk, bvk / M, nsi, bsi / M, ngh, (int)gkeep, q0 > q1 ? q0 - q1 : 0, q0, fp0 / M, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
     return total;
 } }
 // The trim at once (dm_gfx_trim): only with no submission open and every submission and present completed (dm_gfx_suspend after mtl_drain; the tests), so for the last fence

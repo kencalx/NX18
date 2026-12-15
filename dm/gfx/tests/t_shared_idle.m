@@ -23,6 +23,8 @@ static id<MTLTexture> mk(MTLPixelFormat pf, int w, MTLTextureUsage usage) {
     d.usage = usage; d.storageMode = MTLStorageModePrivate; return [g_dev newTextureWithDescriptor:d];
 }
 static int has(const alias_key *k) { pthread_mutex_lock(&g_smu); int r = nvn_hm_get(&g_alias, k) != NULL; pthread_mutex_unlock(&g_smu); return r; }
+static uint64_t g_fake_avail;
+static uint64_t fake_avail(void) { return g_fake_avail; }
 static void next_submission(void) { if (!mtl_wait(mtl_sub_commit(), 5000000000ull)) { failed++; fprintf(stderr, "FAIL: a submission did not complete\n"); } mtl_sub_begin(); }
 
 int main(void) { @autoreleasepool {
@@ -99,6 +101,40 @@ int main(void) { @autoreleasepool {
         pthread_mutex_lock(&g_smu); alias_del(&kc); pthread_mutex_unlock(&g_smu);
     }
     pthread_mutex_lock(&g_smu); for (unsigned i = 0; i < sizeof ks / sizeof ks[0]; i++) alias_del(&ks[i]); pthread_mutex_unlock(&g_smu);
+    {   // Frame-scaled DM_NVN_SHARED_IDLE_PRESSURE (2 subs/frame game, low headroom < 1 GB) and critical mtl_trim(2) reclaiming ghost + unheld g_alias entries
+        if (!mode) {
+            uint64_t saved_frame = atomic_load(&g_cur_frame), saved_ema8 = g_alias_subs_ema8;
+            int saved_press = g_si_press, saved_pexp = g_si_press_explicit;
+            g_si_press = 1; g_si_press_explicit = 0; g_alias_subs_ema8 = 16;   // 2 fences/frame (SMO)
+            atomic_store(&g_cur_frame, 500);
+            g_rh_avail = fake_avail; g_fake_avail = 900ull << 20;   // < 1,024 MB: 30 frames = 60 fences idle wait
+            alias_key kp1 = akey(&cpu, 11 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0), kp2 = akey(&gpu, 2 << 16, NVN_FORMAT_RGBA8, 64, 0), kp_live = akey(&cpu, 12 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
+            id<MTLTexture> tp1 = mk(MTLPixelFormatBC1_RGBA, 64, RO), tp2 = mk(MTLPixelFormatRGBA8Unorm, 64, RT), tpl = mk(MTLPixelFormatBC1_RGBA, 64, RO);
+            pthread_mutex_lock(&g_smu); alias_put(&kp1, tp1); alias_put(&kp2, tp2); alias_put(&kp_live, tpl); pthread_mutex_unlock(&g_smu);
+            serial_put(980050, tpl);
+            int subs = 0;
+            for (; subs < 2 * SI_PRESS_EVERY + 64 && (has(&kp1) || has(&kp2)); subs++) {
+                if ((subs & 1) == 0) atomic_fetch_add(&g_cur_frame, 1);
+                next_submission();
+            }
+            CHECK(!has(&kp1) && !has(&kp2) && has(&kp_live) && subs <= 2 * SI_PRESS_EVERY + 64, "low-headroom pressure evicts unheld BC1 and GPU-only textures in a 2-subs/frame game well below 65,536 subs while keeping live serials");
+            serial_del(980050);
+            pthread_mutex_lock(&g_smu); alias_del(&kp1); alias_del(&kp2); alias_del(&kp_live); pthread_mutex_unlock(&g_smu);
+            g_rh_avail = NULL; g_si_press = saved_press; g_si_press_explicit = saved_pexp; g_alias_subs_ema8 = saved_ema8; atomic_store(&g_cur_frame, saved_frame);
+        }
+        // Critical memory trim (level 2): ghost_trim_level drains g_ghost to 0, then shared_idle_trim immediately reclaims its now-unheld g_alias texture
+        alias_key ktr = akey(&gpu, 3 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
+        id<MTLTexture> ttr = mk(MTLPixelFormatBC1_RGBA, 64, RO);
+        uint64_t gser = (1ull << 61) + 777;
+        pthread_mutex_lock(&g_smu); alias_put(&ktr, ttr); nvn_hm_put(&g_alias_seen, &ktr, (void *)(uintptr_t)1); pthread_mutex_unlock(&g_smu);
+        tex_put(gser, ttr);   // finalized serial -> goes into g_ghost, making entry_holds(ttr) == 1
+        for (int i = 0; i < (int)alias_idle_now() + 2; i++) next_submission();
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes before critical trim");
+        mtl_drain();
+        uint64_t trimmed = mtl_trim(2);
+        CHECK(!has(&ktr) && trimmed >= ttr.allocatedSize, "critical mtl_trim(2) drains g_ghost and immediately reclaims the unheld g_alias texture");
+        mtl_sub_begin();
+    }
     next_submission(); defer_drain();
     printf("t_shared_idle (DM_NVN_SHARED_IDLE=%d): %d checks, %d failed\n", mode, checks, failed); return failed != 0;
 } }
