@@ -33,6 +33,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <sys/mman.h>
+#include <CoreVideo/CoreVideo.h>
 #include "vpx/vpx_decoder.h"
 #include "vpx/vp8dx.h"
 #include "hle_movie_yuv.h"
@@ -62,7 +63,6 @@ static const char *const k_cv_name[] = {"VP8", "VP9", "H.264", "AV1"};
 typedef struct {
     uint32_t magic, id; pthread_mutex_t mu; mvpx *vpx; int vpx_ok; void *event; uint64_t submits, pictures;   // vpx: VP8 / VP9 (hle_movie_vp9.c); vpx_ok: the codec's decoder is ready
     int codec; uint16_t w, h; mavc *avc; uint8_t *csd; size_t csd_n;   // H.264: VideoToolbox and the parameter sets Initialize gave
-    uint8_t *nv12; size_t nv12_n;   // H.264: VideoToolbox's picture as NV12, reused for every packet (it only grows; nv12_to_i420 copies out of it, so nothing keeps a pointer to it)
     mav1 *av1;   // AV1: VideoToolbox, or dav1d where the Mac has no AV1 decoder (hle_movie_av1.c; the iOS build has no dav1d)
     movie_vt_control vt;
     struct { cv_pool *pool; uint32_t pidx; int reg, filled; uint32_t gen, filled_gen; uint16_t w, h; int64_t ts; uint8_t eos; } buf[CV_BUFS];
@@ -85,6 +85,57 @@ static _Atomic uint64_t g_cv_reset_ns, g_cv_poolfin_ns;   // the last stop or fl
 
 static cv_dec *cv_of(void *t) { cv_dec *d = t ? *(cv_dec **)t : NULL; return d && d->magic == CV_MAGIC ? d : NULL; }
 static cv_pool *pool_of(const void *t) { cv_pool *p = t ? *(cv_pool *const *)t : NULL; return p && p->magic == CV_MAGIC ? p : NULL; }
+
+// Zero-copy VideoToolbox CVPixelBuffer wrapper stored in vpx_image_t::fb_priv (no pixel lock or copy at decode time; mapped on demand when pixels are read)
+static vpx_image_t *cv_img_from_pb(CVPixelBufferRef pb, vpx_color_space_t cs, vpx_color_range_t range) {
+    if (!pb) return NULL;
+    unsigned w = (unsigned)CVPixelBufferGetWidthOfPlane(pb, 0);
+    unsigned h = (unsigned)CVPixelBufferGetHeightOfPlane(pb, 0);
+    if (!w || !h) { w = (unsigned)CVPixelBufferGetWidth(pb); h = (unsigned)CVPixelBufferGetHeight(pb); }
+    if (!w || !h) return NULL;
+    vpx_image_t *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->fmt = VPX_IMG_FMT_NV12;
+    c->cs = cs;
+    c->range = range;
+    c->w = c->d_w = w;
+    c->h = c->d_h = h;
+    c->bit_depth = 8;
+    c->bps = 12;
+    c->x_chroma_shift = c->y_chroma_shift = 1;
+    c->self_allocd = 1;
+    c->fb_priv = (void *)CVPixelBufferRetain(pb);
+    return c;
+}
+static void cv_img_free(vpx_image_t *im) {
+    if (!im) return;
+    if (im->fb_priv) {
+        CVPixelBufferRelease((CVPixelBufferRef)im->fb_priv);
+        im->fb_priv = NULL;
+        free(im);
+        return;
+    }
+    vpx_img_free(im);
+}
+static int cv_img_map(const vpx_image_t *im, vpx_image_t *view) {
+    if (!im || !view) return 0;
+    *view = *im;
+    if (!im->fb_priv) return 1;
+    CVPixelBufferRef pb = (CVPixelBufferRef)im->fb_priv;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return 0;
+    uint8_t *y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    uint8_t *uv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    if (!y || !uv) { CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); return 0; }
+    view->planes[0] = y;
+    view->planes[1] = uv;
+    view->planes[2] = uv + 1;
+    view->stride[0] = (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    view->stride[1] = view->stride[2] = (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    return 1;
+}
+static void cv_img_unmap(const vpx_image_t *im) {
+    if (im && im->fb_priv) CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)im->fb_priv, kCVPixelBufferLock_ReadOnly);
+}
 
 static vpx_image_t *img_copy(const vpx_image_t *im) {   // an owned I420 copy of a decoded picture, libvpx's I420 or VideoToolbox's NV12 (their buffers are reused by the next decode)
     if (!im || !im->d_w || !im->d_h || !im->planes[0] || !im->planes[1] || (im->fmt != VPX_IMG_FMT_NV12 && !im->planes[2])) return NULL;
@@ -129,14 +180,12 @@ static uint64_t native_size(uint32_t w, uint32_t h) { return ((uint64_t)native_s
 static void pool_native_write(cv_pool *p, uint32_t i, const vpx_image_t *im) {
     uint64_t ns = native_size(p->w, p->h);
     if (!p->native || !p->mem || !ns || i >= p->count || (uint64_t)i + 1 > p->size / ns) return;
+    vpx_image_t view;
+    if (!cv_img_map(im, &view)) return;
     uint8_t *dst = p->mem + (uint64_t)i * ns;
     uint32_t stride = native_stride(p->w);
-    if (stride == (uint32_t)p->w * 4) { md_rgba(im, dst, p->w, p->h); return; }
-    uint8_t *tmp = malloc((size_t)p->w * p->h * 4);
-    if (!tmp) return;
-    md_rgba(im, tmp, p->w, p->h);
-    for (uint32_t y = 0; y < p->h; y++) memcpy(dst + (size_t)y * stride, tmp + (size_t)y * p->w * 4, (size_t)p->w * 4);
-    free(tmp);
+    md_rgba_strided(&view, dst, p->w, p->h, stride);
+    cv_img_unmap(im);
 }
 // Pictures and end of stream into the released buffers, in order (decoder lock held). The event says a packet can come: it rises when one was taken (took) or room came back, not at every release.
 // Mario Tennis Fever's player counts each signal as one packet it may send: raised at every release, its count grew while a seek held back the samples (a skipped cutscene),
@@ -196,12 +245,12 @@ static void drain(cv_dec *d, int took) {
         typeof(d->buf[0]) *b = &d->buf[i];
         if (d->nheld) {
             int skip = pace_skip(d);
-            for (int k = 0; k < skip; k++) vpx_img_free(d->held[k]);
+            for (int k = 0; k < skip; k++) cv_img_free(d->held[k]);
             if (skip) { held_drop(d, skip); d->mv_skip += (uint64_t)skip; }
             vpx_image_t *im = d->held[0]; int64_t ts = d->held_ts[0]; uint8_t eos = d->held_eos[0];
             held_drop(d, 1);
             b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = ts; b->eos = eos;
-            if (b->pool && b->pidx < b->pool->count) { pool_native_write(b->pool, b->pidx, im); if (b->pool->img[b->pidx]) vpx_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = im; } else vpx_img_free(im);
+            if (b->pool && b->pidx < b->pool->count) { pool_native_write(b->pool, b->pidx, im); if (b->pool->img[b->pidx]) cv_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = im; } else cv_img_free(im);
             if (!d->pictures++) LOG("[codec] %s decoder %u: first picture %ux%u into buffer %u", k_cv_name[d->codec], d->id, b->w, b->h, i);
             pace_out(d, ts);
         } else { b->w = b->h = 0; b->ts = 0; b->eos = 1; d->eos_pending = 0; }
@@ -255,7 +304,7 @@ HLE_FORCE("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTy
     for (int k = 0; k < 16; k++) if (g_cv[k]) { pthread_mutex_lock(&g_cv[k]->mu); for (int i = 0; i < CV_BUFS; i++) if (g_cv[k]->buf[i].pool == p) g_cv[k]->buf[i].pool = NULL; pthread_mutex_unlock(&g_cv[k]->mu); }
     if (p->slot) g_cv_pools[p->slot - 1] = NULL;
     pthread_mutex_unlock(&g_cv_mu);
-    for (uint32_t i = 0; i < p->count; i++) if (p->img[i]) vpx_img_free(p->img[i]);
+    for (uint32_t i = 0; i < p->count; i++) if (p->img[i]) cv_img_free(p->img[i]);
     free(p->img); p->magic = 0; free(p); *(cv_pool **)t = NULL;
     atomic_store_explicit(&g_cv_poolfin_ns, now_ns(), memory_order_relaxed);
 }
@@ -325,20 +374,25 @@ HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageRgbaEPKNS0_25VideoDecoderImagePoo
     cv_pool *p = pool_of(t); const vpx_image_t *im = p && i < p->count ? p->img[i] : NULL;
     if (!im) { memset(dst, 0, size); return 0; }
     if (x || y || stride != (uint64_t)w * 4 || size < (uint64_t)w * h * 4) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageRgba: region %u,%u stride %llu: only whole tight pictures are served", x, y, (unsigned long long)stride); return 0; }
-    md_rgba(im, dst, w, h);
+    vpx_image_t view;
+    if (!cv_img_map(im, &view)) { memset(dst, 0, size); return 0; }
+    md_rgba(&view, dst, w, h);
+    cv_img_unmap(im);
     return 0;
 }
-HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoolTypeEjttttPvmmS4_mm", "converts the host's picture (md_nv12)",
+HLE_FORCE("_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoolTypeEjttttPvmmS4_mm", "converts the host's picture (md_nv12_planes)",
           Result, h_cv_nv12, const void *t, uint32_t i, uint16_t x, uint16_t y, uint16_t w, uint16_t h, void *ydst, uint64_t ystride, uint64_t ysize, void *uvdst, uint64_t uvstride, uint64_t uvsize) {
     if (!ydst || !uvdst) return CV_R(2004);
     cv_pool *p = pool_of(t); const vpx_image_t *im = p && i < p->count ? p->img[i] : NULL;
-    if (x || y || ystride != w || uvstride != w || ysize < (uint64_t)w * h || uvsize < (uint64_t)w * h / 2) { static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageNv12: region %u,%u strides %llu / %llu: only whole tight pictures are served", x, y, (unsigned long long)ystride, (unsigned long long)uvstride); return 0; }
+    if (x || y || ystride < w || uvstride < w || (h && ystride > ysize / h) || ((h / 2) && uvstride > uvsize / (h / 2))) {
+        static int once; if (!once++) LOG("[RED] nn::codec::ReadDecoderOutputImageNv12: region %u,%u strides %llu / %llu: invalid dimensions or strides", x, y, (unsigned long long)ystride, (unsigned long long)uvstride);
+        return 0;
+    }
     if (!im) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }
-    if ((uint8_t *)uvdst == (uint8_t *)ydst + (size_t)w * h) { md_nv12(im, ydst, w, h); return 0; }
-    uint8_t *tmp = malloc((size_t)w * h * 3 / 2);
-    if (!tmp) return CV_R(2004);
-    md_nv12(im, tmp, w, h);
-    memcpy(ydst, tmp, (size_t)w * h); memcpy(uvdst, tmp + (size_t)w * h, (size_t)w * h / 2); free(tmp);
+    vpx_image_t view;
+    if (!cv_img_map(im, &view)) { memset(ydst, 16, ysize); memset(uvdst, 128, uvsize); return 0; }
+    md_nv12_planes(&view, ydst, (size_t)ystride, uvdst, (size_t)uvstride, w, h);
+    cv_img_unmap(im);
     return 0;
 }
 
@@ -379,9 +433,8 @@ static Result cv_dec_fin(void *t) {
     pace_log(d, "decoder finalized");
     mvpx_free(d->vpx);
     if (d->avc) mavc_free(d->avc);
-    free(d->nv12);
     if (d->av1) mav1_free(d->av1);
-    for (int i = 0; i < d->nheld; i++) vpx_img_free(d->held[i]);
+    for (int i = 0; i < d->nheld; i++) cv_img_free(d->held[i]);
     free(d->csd); d->magic = 0;
     // The submission-ready event goes with the decoder, as in the SDK. Kept, it stayed in the host's bound-event table, so the next decoder initialised in the same memory found its
     // event "bound" and was not given one: the game had cleared that memory, and nn::os aborted on the uninitialised event (Donkey Kong Bananza, its second movie)
@@ -416,7 +469,7 @@ static Result cv_dec_reset(void *t) {   // Stop / Flush: pictures not yet given 
     cv_dec *d = cv_of(t); if (!d) return 0;
     movie_vt_cancel(&d->vt);   // first, without the lock: a submission waiting for the app to become active holds it (hle_movie_vt.h)
     pthread_mutex_lock(&d->mu);
-    for (int i = 0; i < d->nheld; i++) vpx_img_free(d->held[i]);
+    for (int i = 0; i < d->nheld; i++) cv_img_free(d->held[i]);
     d->nheld = 0; d->eos_pending = 0;
     pace_log(d, "stopped or flushed"); d->ts_n = 0;   // a new stream: its clock and picture rate start again
     atomic_store_explicit(&g_cv_reset_ns, now_ns(), memory_order_relaxed);
@@ -436,38 +489,26 @@ static Result cv_dec_start(void *t) {
 }
 static Result cv_dec_event(void **out, void *t) { cv_dec *d = cv_of(t); *out = d ? d->event : NULL; return d ? 0 : CV_R(2004); }
 static int cv_hold(cv_dec *d, vpx_image_t *c, int64_t ts) {   // a decoded picture waits for a released buffer (decoder lock held); 0 when the host holds no more
-    if (d->nheld >= CV_HOLD) { static int n; if (n++ < 4) LOG("[RED] nn::codec %s: a packet gave more pictures than the host holds: one dropped", k_cv_name[d->codec]); vpx_img_free(c); return 0; }
+    if (d->nheld >= CV_HOLD) { static int n; if (n++ < 4) LOG("[RED] nn::codec %s: a packet gave more pictures than the host holds: one dropped", k_cv_name[d->codec]); cv_img_free(c); return 0; }
     d->held[d->nheld] = c; d->held_ts[d->nheld] = ts; d->held_eos[d->nheld] = 0; d->nheld++;
     if (!d->ts_n || ts < d->ts_last) { d->ts_first = ts; d->ts_n = 0; }   // the stream's first picture, or its times started again
     d->ts_last = ts; d->ts_n++;
     return 1;
 }
-static vpx_image_t *nv12_to_i420(const uint8_t *nv12, unsigned w, unsigned h) {   // VideoToolbox's NV12 as the I420 the pool keeps
-    if (!nv12 || !w || !h) return NULL;
-    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, w, h, 1); if (!c) return NULL;
-    for (unsigned y = 0; y < h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], nv12 + (size_t)y * w, w);
-    const uint8_t *uv = nv12 + (size_t)w * h;
-    unsigned cw = (w + 1) / 2, ch = (h + 1) / 2, uvh = h / 2;
-    for (unsigned y = 0; y < ch; y++) {
-        uint8_t *u = c->planes[1] + (size_t)y * c->stride[1], *v = c->planes[2] + (size_t)y * c->stride[2];
-        if (y >= uvh) { memset(u, 128, cw); memset(v, 128, cw); continue; }
-        const uint8_t *row = uv + (size_t)y * w;
-        for (unsigned x = 0; x < cw; x++) {
-            if (2 * x + 1 < w) { u[x] = row[2 * x]; v[x] = row[2 * x + 1]; }
-            else { u[x] = 128; v[x] = 128; }
-        }
-    }
-    return c;
-}
-static vpx_image_t *av1_to_i420(const mav1_picture *p) {   // the decoder's NV12, rows at its strides, as the I420 the pool keeps
-    if (!p || p->w <= 0 || p->h <= 0 || !p->y || !p->uv) return NULL;
-    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, (unsigned)p->w, (unsigned)p->h, 1); if (!c) return NULL;
-    c->cs = p->matrix == 2 ? VPX_CS_BT_709 : p->matrix == 5 ? VPX_CS_BT_2020 : VPX_CS_BT_601; c->range = p->full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
-    for (int y = 0; y < p->h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], p->y + (size_t)y * p->ystride, (size_t)p->w);
-    for (int y = 0; y < (p->h + 1) / 2; y++) {
-        const uint8_t *uv = p->uv + (size_t)y * p->uvstride; uint8_t *u = c->planes[1] + (size_t)y * c->stride[1], *v = c->planes[2] + (size_t)y * c->stride[2];
-        for (int x = 0; x < (p->w + 1) / 2; x++) { u[x] = uv[2 * x]; v[x] = uv[2 * x + 1]; }
-    }
+static vpx_image_t *cv_av1_to_img(const mav1_picture *p) {   // VideoToolbox: zero-copy CVPixelBufferRef; dav1d: owned NV12 copy without NV12->I420 deinterleaving
+    if (!p || p->w <= 0 || p->h <= 0) return NULL;
+    vpx_color_space_t cs = p->matrix == 2 ? VPX_CS_BT_709 : p->matrix == 5 ? VPX_CS_BT_2020 : VPX_CS_BT_601;
+    vpx_color_range_t range = p->full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
+    if (p->pb) return cv_img_from_pb(p->pb, cs, range);
+    if (!p->y || !p->uv) return NULL;
+    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_NV12, (unsigned)p->w, (unsigned)p->h, 1);
+    if (!c) return NULL;
+    c->cs = cs; c->range = range;
+    for (int y = 0; y < p->h; y++) memcpy(c->planes[0] + (size_t)y * (size_t)c->stride[0], p->y + (size_t)y * p->ystride, (size_t)p->w);
+    size_t uv_row = (size_t)((p->w + 1) / 2) * 2;
+    if (uv_row > p->uvstride) uv_row = p->uvstride;
+    if (uv_row > (size_t)c->stride[1]) uv_row = (size_t)c->stride[1];
+    for (int y = 0; y < (p->h + 1) / 2; y++) memcpy(c->planes[1] + (size_t)y * (size_t)c->stride[1], p->uv + (size_t)y * p->uvstride, uv_row);
     return c;
 }
 // One packet: decoded at once; its pictures wait for released buffers (end of stream marks the last one, or comes as a buffer of its own).
@@ -486,22 +527,26 @@ static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t s
             if (n++ < 4) LOG("[RED] nn::codec H.264: VideoToolbox could not decode a packet (%llu bytes: %02x %02x %02x %02x %02x %02x %02x %02x)", (unsigned long long)size,
                              b[0], size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0, size > 4 ? b[4] : 0, size > 5 ? b[5] : 0, size > 6 ? b[6] : 0, size > 7 ? b[7] : 0);
         }
-        size_t need = (size_t)d->w * d->h * 3 / 2; int64_t pts = 0;   // one whole picture (3 MB at 1080p): kept from the first packet on, not allocated for each
-        if (need > d->nv12_n) { uint8_t *b = realloc(d->nv12, need); if (b) { d->nv12 = b; d->nv12_n = need; } }
-        uint8_t *nv12 = d->nv12_n >= need ? d->nv12 : NULL;
-        while (nv12 && d->nheld < CV_HOLD && mavc_take(d->avc, eos, nv12, d->w, d->h, &pts) == 1) {
+        struct __CVBuffer *pb = NULL; int bt709 = 0, full = 0; int64_t pts = 0;
+        while (d->nheld < CV_HOLD && mavc_take_pb(d->avc, eos, &pb, &bt709, &full, &pts) == 1) {
             int64_t pts_ns = pts > INT64_MAX / 1000 ? INT64_MAX : pts < INT64_MIN / 1000 ? INT64_MIN : pts * 1000;
-            vpx_image_t *c = nv12_to_i420(nv12, d->w, d->h); if (c) got += cv_hold(d, c, pts_ns);
+            vpx_image_t *c = cv_img_from_pb(pb, bt709 ? VPX_CS_BT_709 : VPX_CS_BT_601, full ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE);
+            CVPixelBufferRelease(pb);
+            if (c) got += cv_hold(d, c, pts_ns);
         }
     } else if (d->codec == CV_AV1) {
         if (size) {
             mav1_picture pic;
-            if (mav1_decode(d->av1, data, (size_t)size, &pic) == 1) { vpx_image_t *c = av1_to_i420(&pic); if (c) got += cv_hold(d, c, ts); }
+            if (mav1_decode(d->av1, data, (size_t)size, &pic) == 1) { vpx_image_t *c = cv_av1_to_img(&pic); if (c) got += cv_hold(d, c, ts); }
         }
     } else if (size && d->vpx) {   // VP8 / VP9: one picture a packet at most (a superframe shows one)
         const vpx_image_t *im = NULL; int r = mvpx_decode(d->vpx, data, (size_t)size, &im);
         if (r < 0) { static int n; if (n++ < 4) LOG("[RED] nn::codec %s: %s", k_cv_name[d->codec], mvpx_error(d->vpx)); }
-        if (r > 0) { vpx_image_t *c = img_copy(im); if (c) got += cv_hold(d, c, ts); }
+        if (r > 0) {
+            struct __CVBuffer *pb = mvpx_pixel_buffer(d->vpx);
+            vpx_image_t *c = pb ? cv_img_from_pb(pb, im->cs, im->range) : img_copy(im);
+            if (c) got += cv_hold(d, c, ts);
+        }
     }
     if (eos) { if (got) d->held_eos[d->nheld - 1] = 1; else d->eos_pending = 1; }
     *out = ++d->submits;

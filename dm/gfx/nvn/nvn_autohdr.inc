@@ -186,8 +186,10 @@ static void autohdr_ane_init_locked(void) {
             MLOG("present: neural Auto-HDR ANE model load failed; keeping inline GPU MPP");
             return;
         }
+        os_unfair_lock_lock(&g_ah_lk);
         g_ah_ane_model = m;
         atomic_store_explicit(&g_ah_ane_state, 2, memory_order_release);
+        os_unfair_lock_unlock(&g_ah_lk);
         MLOG("present: neural Auto-HDR AutoHdrGainNet (w6_pal, [1,6,135,240]->[1,2,135,240]) ready on dedicated ANE (%.1f ms)", (now_ns() - t0) / 1e6);
     } });
 }
@@ -577,13 +579,20 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
            !atomic_compare_exchange_weak_explicit(&g_ah_done_seq, &cur, slot_seq,
                                                   memory_order_release, memory_order_relaxed)) {
     }
-    if (atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) != 2) return;
+    int ane_st = atomic_load_explicit(&g_ah_ane_state, memory_order_acquire);
+    if (ane_st != 1 && ane_st != 2 &&
+        !atomic_load_explicit(&g_ah_ane_busy[0], memory_order_acquire) &&
+        !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire)) {
+        return;
+    }
     id<MTLBuffer> in_b = nil, out_b = nil;
     int target_slot = -1;
     uint64_t eval_seq = 0;
     uint64_t gsnap = 0;
     nvn_ane_model_t *am = NULL;
+    dispatch_queue_t eval_q = nil, load_q = nil;
     os_unfair_lock_lock(&g_ah_lk);
+    ane_st = atomic_load_explicit(&g_ah_ane_state, memory_order_acquire);
     for (int s = 0; s < 2; s++) {
         if (g_ah_ane_seq[s] && g_ah_ane_seq[s] <= slot_seq) {
             target_slot = s;
@@ -593,13 +602,15 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
             out_b = g_ah_ane_out[s];
             gsnap = atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire);
             am = g_ah_ane_model;
+            eval_q = g_ah_ane_q;
+            load_q = g_ah_ane_load_q;
             break;
         }
     }
     os_unfair_lock_unlock(&g_ah_lk);
     if (target_slot >= 0) {
-        if (in_b && out_b && am && g_ah_ane_q) {
-            dispatch_async(g_ah_ane_q, ^{ @autoreleasepool {
+        if (ane_st == 2 && in_b && out_b && am && eval_q) {
+            dispatch_async(eval_q, ^{ @autoreleasepool {
                 const int ish[4] = {1, 6, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
                 const int osh[4] = {1, 2, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
                 if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
@@ -610,6 +621,33 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
                     }
                 }
                 atomic_store_explicit(&g_ah_ane_busy[target_slot], 0, memory_order_release);
+            } });
+        } else if (ane_st == 1 && in_b && out_b && load_q && eval_q) {
+            dispatch_async(load_q, ^{ @autoreleasepool {
+                nvn_ane_model_t *am_loaded = NULL;
+                os_unfair_lock_lock(&g_ah_lk);
+                if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
+                    atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) == 2 &&
+                    g_ah_ane_model) {
+                    am_loaded = g_ah_ane_model;
+                }
+                os_unfair_lock_unlock(&g_ah_lk);
+                if (am_loaded) {
+                    dispatch_async(eval_q, ^{ @autoreleasepool {
+                        const int ish[4] = {1, 6, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
+                        const int osh[4] = {1, 2, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
+                        if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
+                            nvn_ane_eval_f16(am_loaded, in_b.contents, ish, out_b.contents, osh)) {
+                            if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap) {
+                                atomic_store_explicit(&g_ah_ane_ready_seq, eval_seq, memory_order_relaxed);
+                                atomic_store_explicit(&g_ah_ane_ready_slot, target_slot, memory_order_release);
+                            }
+                        }
+                        atomic_store_explicit(&g_ah_ane_busy[target_slot], 0, memory_order_release);
+                    } });
+                } else {
+                    atomic_store_explicit(&g_ah_ane_busy[target_slot], 0, memory_order_release);
+                }
             } });
         } else {
             atomic_store_explicit(&g_ah_ane_busy[target_slot], 0, memory_order_release);
@@ -757,9 +795,9 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
             }
         }
     }
-    int ane_active = want_ane && use_mpp &&
-                     atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) == 2 &&
-                     autohdr_ane_ensure_res_locked();
+    int ane_st = atomic_load_explicit(&g_ah_ane_state, memory_order_acquire);
+    int ane_active = want_ane && use_mpp && (ane_st == 2) && autohdr_ane_ensure_res_locked();
+    int ane_warming = want_ane && use_mpp && (ane_st == 1) && g_ah_pso_ml_pack && autohdr_ane_ensure_res_locked();
     int ane_pack_slot = -1;
     int ane_use_slot = -1;
     if (ane_active) {
@@ -777,8 +815,14 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         if (ane_pack_slot >= 0) {
             g_ah_ane_next_slot = ane_pack_slot ^ 1;
         }
+    } else if (ane_warming) {
+        int pref = g_ah_ane_next_slot & 1;
+        if (!atomic_load_explicit(&g_ah_ane_busy[pref], memory_order_acquire)) {
+            ane_pack_slot = pref;
+            g_ah_ane_next_slot = pref ^ 1;
+        }
     }
-    pm->ml_stride = (uint32_t)(ane_active ? AUTOHDR_GRID_W : (g_ah_ml_stride ? g_ah_ml_stride : ((gw + 63ul) & ~63ul)));
+    pm->ml_stride = (uint32_t)((ane_active || ane_warming) ? AUTOHDR_GRID_W : (g_ah_ml_stride ? g_ah_ml_stride : ((gw + 63ul) & ~63ul)));
     pm->flags = (do_cut ? 1u : 0u) | ((live && g_ah_has_prev_stat) ? 2u : 0u);
 
     NSUInteger cur_stat_off = (NSUInteger)slot * AUTOHDR_STAT_STRIDE;
@@ -1055,6 +1099,17 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
         g_ah_ml_pso = nil;
         dropped = 1;
     }
+    nvn_ane_model_t *m_drop = NULL;
+    dispatch_queue_t q_drop = nil;
+    if (drop_ml_pso &&
+        atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) == 2 &&
+        !atomic_load_explicit(&g_ah_ane_busy[0], memory_order_acquire) &&
+        !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire)) {
+        m_drop = g_ah_ane_model;
+        g_ah_ane_model = NULL;
+        q_drop = g_ah_ane_q;
+        atomic_store_explicit(&g_ah_ane_state, 0, memory_order_release);
+    }
     for (int i = 0; i < AUTOHDR_SLOTS; i++) {
         g_ah_slot_seq[i] = 0;
         g_ah_slot_use_seq[i] = 0;
@@ -1069,6 +1124,17 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
     g_ah_force_cut = 1;
     if (dropped) res_commit();
     os_unfair_lock_unlock(&g_ah_lk);
+    if (m_drop && nvn_ane_free) {
+        if (q_drop) {
+            dispatch_async(q_drop, ^{ @autoreleasepool {
+                nvn_ane_free(m_drop);
+                MLOG("present: neural Auto-HDR AutoHdrGainNet unloaded on background trim (will reload from cache on demand)");
+            } });
+        } else {
+            nvn_ane_free(m_drop);
+            MLOG("present: neural Auto-HDR AutoHdrGainNet unloaded on background trim (will reload from cache on demand)");
+        }
+    }
 }
 
 static inline int autohdr_neural_trim_pending(void) {

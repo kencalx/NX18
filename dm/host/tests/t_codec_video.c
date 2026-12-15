@@ -73,8 +73,8 @@ uint64_t now_ns(void) { return 1; }
 static uint64_t test_guest;   // the guest clock (hle_os.c guest_ns: frozen while the app is in the background), which the pacing's movie clock runs on
 uint64_t guest_ns(void) { return test_guest; }
 __thread _Atomic int dm_host_work;   // hle_thread.c
-static struct { void *ev; int bound, set; } g_ev[16];
-static int ev_slot(void *e) { for (int i = 0; i < 16; i++) if (g_ev[i].ev == e) return i; for (int i = 0; i < 16; i++) if (!g_ev[i].ev) { g_ev[i].ev = e; return i; } abort(); }
+static struct { void *ev; int bound, set; } g_ev[32];
+static int ev_slot(void *e) { for (int i = 0; i < 32; i++) if (g_ev[i].ev == e) return i; for (int i = 0; i < 32; i++) if (!g_ev[i].ev) { g_ev[i].ev = e; return i; } abort(); }
 void hle_bind_system_event(void *e, int autoclear) { (void)autoclear; g_ev[ev_slot(e)].bound = 1; }
 void hle_signal_system_event(void *e) { g_ev[ev_slot(e)].set = 1; }
 void hle_clear_system_event(void *e) { g_ev[ev_slot(e)].set = 0; }
@@ -571,6 +571,331 @@ static void av1_without_dav1d(void) {
     puts("AV1 without dav1d: no hardware decoder and a refused stream give one red line and no picture, the end of the stream still comes; DM_AV1_DAV1D=1 is ignored");
 }
 #endif
+// Pure scalar references for bit-exact verification of NEON md_rgba_strided (BT.601 / BT.709 / BT.2020, studio & full range, I420 & NV12) and md_nv12_planes
+static void ref_rgba_strided(const vpx_image_t *im, uint8_t *dst, int w, int h, size_t dst_stride) {
+    if (!im || !dst || w <= 0 || h <= 0 || dst_stride < (size_t)w * 4 ||
+        !im->planes[0] || !im->planes[1] || (im->fmt != VPX_IMG_FMT_NV12 && !im->planes[2])) return;
+    int full = im->range == VPX_CR_FULL_RANGE;
+    int b2020 = im->cs == VPX_CS_BT_2020;
+    int b709 = !b2020 && (im->cs == VPX_CS_BT_709 || (im->cs == VPX_CS_UNKNOWN && h >= 720));
+    double ky = full ? 1.0 : 255.0 / 219.0, kc = full ? 1.0 : 255.0 / 224.0;
+    double rv = b2020 ? 1.4746 : b709 ? 1.5748 : 1.402;
+    double gu = b2020 ? 0.1646 : b709 ? 0.1873 : 0.3441;
+    double gv = b2020 ? 0.5714 : b709 ? 0.4681 : 0.7141;
+    double bu = b2020 ? 1.8814 : b709 ? 1.8556 : 1.772;
+    int Y = (int)(ky * 65536), RV = (int)(rv * kc * 65536), GU = (int)(gu * kc * 65536), GV = (int)(gv * kc * 65536), BU = (int)(bu * kc * 65536), y0 = full ? 0 : 16;
+    int cw = im->d_w < (unsigned)w ? (int)im->d_w : w;
+    int ch = im->d_h < (unsigned)h ? (int)im->d_h : h;
+    if (cw < w || ch < h) {
+        uint32_t blk = 0xff000000u;
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) memcpy(dst + (size_t)y * dst_stride + (size_t)x * 4, &blk, 4);
+    }
+    int nv12 = im->fmt == VPX_IMG_FMT_NV12;
+    const uint8_t *pv_base = nv12 ? im->planes[1] + 1 : im->planes[2];
+    int sv = nv12 ? im->stride[1] : im->stride[2];
+    int cs = nv12 ? 2 : 1;
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *py = im->planes[0] + (ptrdiff_t)y * im->stride[0];
+        const uint8_t *pu = im->planes[1] + (ptrdiff_t)(y >> 1) * im->stride[1];
+        const uint8_t *pv = pv_base + (ptrdiff_t)(y >> 1) * sv;
+        uint8_t *o = dst + (size_t)y * dst_stride;
+        for (int x = 0; x < cw; x++) {
+            int l = (py[x] - y0) * Y, u = pu[(x >> 1) * cs] - 128, v = pv[(x >> 1) * cs] - 128;
+            int r = (l + RV * v + 32768) >> 16, g = (l - GU * u - GV * v + 32768) >> 16, b = (l + BU * u + 32768) >> 16;
+            o[4 * x] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+            o[4 * x + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+            o[4 * x + 2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+            o[4 * x + 3] = 255;
+        }
+    }
+}
+static void ref_nv12_planes(const vpx_image_t *im, uint8_t *ydst, size_t ystride, uint8_t *uvdst, size_t uvstride, int w, int h) {
+    int cw = im->d_w < (unsigned)w ? (int)im->d_w : w, ch = im->d_h < (unsigned)h ? (int)im->d_h : h;
+    int uvh = h / 2;
+    if (cw < w || ch < h) {
+        for (int y = 0; y < h; y++) memset(ydst + (size_t)y * ystride, 16, (size_t)w);
+        for (int y = 0; y < uvh; y++) memset(uvdst + (size_t)y * uvstride, 128, (size_t)w);
+    }
+    for (int y = 0; y < ch; y++) memcpy(ydst + (size_t)y * ystride, im->planes[0] + (ptrdiff_t)y * im->stride[0], (size_t)cw);
+    int cw2 = (cw + 1) / 2, ch2 = (ch + 1) / 2, uvr = ch2 < uvh ? ch2 : uvh;
+    if (im->fmt == VPX_IMG_FMT_NV12) {
+        size_t uvb = (size_t)cw2 * 2;
+        if (uvb > (size_t)w) uvb = (size_t)w;
+        if (im->stride[1] > 0 && uvb > (size_t)im->stride[1]) uvb = (size_t)im->stride[1];
+        for (int y = 0; y < uvr; y++) memcpy(uvdst + (size_t)y * uvstride, im->planes[1] + (ptrdiff_t)y * im->stride[1], uvb);
+        return;
+    }
+    for (int y = 0; y < uvr; y++) {
+        const uint8_t *u = im->planes[1] + (ptrdiff_t)y * im->stride[1], *v = im->planes[2] + (ptrdiff_t)y * im->stride[2];
+        uint8_t *o = uvdst + (size_t)y * uvstride;
+        for (int x = 0; x < cw2 && 2 * x + 1 < w; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
+    }
+}
+static uint8_t test_lcg(uint32_t *st) { *st = *st * 1664525u + 1013904223u; return (uint8_t)(*st >> 24); }
+static void test_neon_color_engine(void) {
+    static const vpx_color_space_t spaces[] = {VPX_CS_BT_601, VPX_CS_BT_709, VPX_CS_BT_2020, VPX_CS_UNKNOWN};
+    static const vpx_color_range_t ranges[] = {VPX_CR_STUDIO_RANGE, VPX_CR_FULL_RANGE};
+    static const vpx_img_fmt_t fmts[] = {VPX_IMG_FMT_I420, VPX_IMG_FMT_NV12};
+    static const int widths[] = {1, 7, 15, 16, 17, 31, 33, 64};
+    static const int heights[] = {1, 6, 10};
+    static const uint8_t corners[] = {0, 1, 15, 16, 127, 128, 235, 240, 254, 255};
+    uint32_t rng = 0x51a11ce1u;
+    int checked = 0;
+    for (size_t si = 0; si < sizeof spaces / sizeof spaces[0]; si++) {
+        for (size_t ri = 0; ri < sizeof ranges / sizeof ranges[0]; ri++) {
+            for (size_t fi = 0; fi < sizeof fmts / sizeof fmts[0]; fi++) {
+                for (size_t wi = 0; wi < sizeof widths / sizeof widths[0]; wi++) {
+                    for (size_t hi = 0; hi < sizeof heights / sizeof heights[0]; hi++) {
+                        int sw = widths[wi], sh = heights[hi];
+                        int cw2 = (sw + 1) / 2, ch2 = (sh + 1) / 2;
+                        int ystr = sw + 7, uvstr = fmts[fi] == VPX_IMG_FMT_NV12 ? cw2 * 2 + 6 : cw2 + 5;
+                        uint8_t *py = malloc((size_t)ystr * (size_t)sh);
+                        uint8_t *pu = malloc((size_t)uvstr * (size_t)ch2);
+                        uint8_t *pv = fmts[fi] == VPX_IMG_FMT_I420 ? malloc((size_t)uvstr * (size_t)ch2) : NULL;
+                        assert(py && pu && (fmts[fi] == VPX_IMG_FMT_NV12 || pv));
+                        for (int y = 0; y < sh; y++) for (int x = 0; x < ystr; x++)
+                            py[(size_t)y * (size_t)ystr + (size_t)x] = (y == 0 && x < (int)sizeof corners) ? corners[x] : test_lcg(&rng);
+                        for (int y = 0; y < ch2; y++) for (int x = 0; x < uvstr; x++) {
+                            pu[(size_t)y * (size_t)uvstr + (size_t)x] = (y == 0 && x < (int)sizeof corners) ? corners[x] : test_lcg(&rng);
+                            if (pv) pv[(size_t)y * (size_t)uvstr + (size_t)x] = (y == 0 && x < (int)sizeof corners) ? corners[(x + 3) % (int)sizeof corners] : test_lcg(&rng);
+                        }
+                        vpx_image_t im = {0};
+                        im.fmt = fmts[fi]; im.cs = spaces[si]; im.range = ranges[ri];
+                        im.w = im.d_w = (unsigned)sw; im.h = im.d_h = (unsigned)sh;
+                        im.planes[0] = py; im.stride[0] = ystr;
+                        im.planes[1] = pu; im.stride[1] = uvstr;
+                        // Explicitly keep planes[2] == NULL for NV12 to verify it is not required
+                        im.planes[2] = pv; im.stride[2] = pv ? uvstr : 0;
+                        // Exact match (tight and padded stride), plus crop and pad destinations
+                        int dws[3] = {sw, sw > 3 ? sw - 3 : 1, sw + 9};
+                        int dhs[3] = {sh, sh > 2 ? sh - 2 : 1, sh + 4};
+                        for (int k = 0; k < 3; k++) {
+                            int dw = dws[k], dh = dhs[k];
+                            for (int pad = 0; pad < 2; pad++) {
+                                size_t dstr = pad ? (((size_t)dw * 4 + 63u) & ~63u) + 16u : (size_t)dw * 4;
+                                uint8_t *got = malloc(dstr * (size_t)dh), *ref = malloc(dstr * (size_t)dh);
+                                assert(got && ref);
+                                memset(got, 0xa5, dstr * (size_t)dh);
+                                memset(ref, 0xa5, dstr * (size_t)dh);
+                                md_rgba_strided(&im, got, dw, dh, dstr);
+                                ref_rgba_strided(&im, ref, dw, dh, dstr);
+                                assert(!memcmp(got, ref, dstr * (size_t)dh));
+                                free(got); free(ref);
+                                checked++;
+                            }
+                            if (si == 0 && ri == 0) {
+                                size_t dys = (size_t)dw + 13, duvs = (size_t)dw + 19;
+                                int duvh = dh / 2;
+                                uint8_t *gy = malloc(dys * (size_t)dh), *ry = malloc(dys * (size_t)dh);
+                                uint8_t *guv = malloc(duvs * (size_t)(duvh ? duvh : 1)), *ruv = malloc(duvs * (size_t)(duvh ? duvh : 1));
+                                assert(gy && ry && guv && ruv);
+                                memset(gy, 0x5a, dys * (size_t)dh); memset(ry, 0x5a, dys * (size_t)dh);
+                                memset(guv, 0x5a, duvs * (size_t)(duvh ? duvh : 1)); memset(ruv, 0x5a, duvs * (size_t)(duvh ? duvh : 1));
+                                md_nv12_planes(&im, gy, dys, guv, duvs, dw, dh);
+                                ref_nv12_planes(&im, ry, dys, ruv, duvs, dw, dh);
+                                assert(!memcmp(gy, ry, dys * (size_t)dh));
+                                assert(!memcmp(guv, ruv, duvs * (size_t)(duvh ? duvh : 1)));
+                                free(gy); free(ry); free(guv); free(ruv);
+                            }
+                        }
+                        free(py); free(pu); free(pv);
+                    }
+                }
+            }
+        }
+    }
+    // Contiguous NV12 single-memcpy fast path check
+    {
+        uint8_t src_y[32 * 16], src_uv[32 * 8], dst_y[32 * 16], dst_uv[32 * 8];
+        for (size_t i = 0; i < sizeof src_y; i++) src_y[i] = (uint8_t)(i * 7 + 3);
+        for (size_t i = 0; i < sizeof src_uv; i++) src_uv[i] = (uint8_t)(i * 11 + 5);
+        vpx_image_t im = {0};
+        im.fmt = VPX_IMG_FMT_NV12; im.w = im.d_w = 32; im.h = im.d_h = 16;
+        im.planes[0] = src_y; im.stride[0] = 32;
+        im.planes[1] = src_uv; im.stride[1] = 32;
+        md_nv12_planes(&im, dst_y, 32, dst_uv, 32, 32, 16);
+        assert(!memcmp(src_y, dst_y, sizeof src_y) && !memcmp(src_uv, dst_uv, sizeof src_uv));
+    }
+    // Verify BT.2020 matrix is distinct from BT.601 and BT.709, and VPX_CS_UNKNOWN switches to BT.709 at h >= 720
+    {
+        uint8_t py[16 * 720], puv[16 * 360], out601[16 * 4], out709[16 * 4], out2020[16 * 4];
+        memset(py, 128, sizeof py);
+        for (size_t i = 0; i < sizeof puv; i += 2) { puv[i] = 40; puv[i + 1] = 220; }
+        vpx_image_t im = {0};
+        im.fmt = VPX_IMG_FMT_NV12; im.range = VPX_CR_STUDIO_RANGE;
+        im.w = im.d_w = 16; im.h = im.d_h = 1;
+        im.planes[0] = py; im.stride[0] = 16; im.planes[1] = puv; im.stride[1] = 16;
+        im.cs = VPX_CS_BT_601; md_rgba(&im, out601, 16, 1);
+        im.cs = VPX_CS_BT_709; md_rgba(&im, out709, 16, 1);
+        im.cs = VPX_CS_BT_2020; md_rgba(&im, out2020, 16, 1);
+        assert(memcmp(out2020, out601, sizeof out2020) != 0 && memcmp(out2020, out709, sizeof out2020) != 0);
+        uint8_t *unk720 = malloc(16 * 720 * 4), *exp709 = malloc(16 * 720 * 4);
+        assert(unk720 && exp709);
+        im.h = im.d_h = 720; im.cs = VPX_CS_UNKNOWN; md_rgba(&im, unk720, 16, 720);
+        im.cs = VPX_CS_BT_709; md_rgba(&im, exp709, 16, 720);
+        assert(!memcmp(unk720, exp709, 16 * 720 * 4));
+        free(unk720); free(exp709);
+    }
+    printf("NEON color engine: %d bit-exact RGBA cases (BT.601/709/2020, studio/full, I420/NV12, crop/pad, strided) + md_nv12_planes passed\n", checked);
+}
+static void test_zerocopy_and_strided_pool(void) {
+    unsetenv("DM_CODEC_PACE");
+    uint64_t sz, al, id; uint32_t idx; cv_sync sy; uint16_t w, h, cw, ch; int64_t ts; bool eos;
+    // 1. H.264 zero-copy fb_priv != NULL, strided separate-plane h_cv_nv12, and CV_PACE skipping of zero-copy frames
+    {
+        _Alignas(16) static uint8_t dh[0x400], ph[0x40], mh[64 * 64 * 4];
+        memset(dh, 0, sizeof dh);
+        cv_pref p64 = h_cv_pref(64, 64, 3, 0);
+        assert(!h_cv_poolsize(&sz, &al, &p64, 1) && !h_cv_pool(ph, mh, sz, &p64, 1, 0));
+        assert(!h_cv_h264init2(dh, 0x10000, 64, 64, 1, 1, 3, NULL, 0));
+        assert(!h_cv_h264reg(dh, 0, ph, 0) && !h_cv_h264acq(&idx, &sy, dh));
+        h_cv_h264rel(dh, 0, sy); assert(!h_cv_h264acq(&idx, &sy, dh));
+        assert(!h_cv_h264submit(&id, dh, h264, sizeof h264, 0, false) && h_gs_trywait(&sy));
+        cv_pool *pp = pool_of(ph);
+        assert(pp && pp->img[0] && pp->img[0]->fb_priv != NULL && pp->img[0]->fmt == VPX_IMG_FMT_NV12);
+        // Separate-plane strided h_cv_nv12 readback (ystride = 128, uvstride = 128) leaves padding untouched
+        static uint8_t tight[64 * 64 * 3 / 2], sy_buf[128 * 64], suv_buf[128 * 32], rgba[64 * 64 * 4];
+        memset(sy_buf, 0x5a, sizeof sy_buf); memset(suv_buf, 0x5a, sizeof suv_buf);
+        assert(!h_cv_nv12(ph, 0, 0, 0, 64, 64, tight, 64, 4096, tight + 4096, 64, 2048));
+        assert(!h_cv_nv12(ph, 0, 0, 0, 64, 64, sy_buf, 128, sizeof sy_buf, suv_buf, 128, sizeof suv_buf));
+        for (int r = 0; r < 64; r++) {
+            assert(!memcmp(sy_buf + (size_t)r * 128, tight + (size_t)r * 64, 64));
+            for (int c = 64; c < 128; c++) assert(sy_buf[(size_t)r * 128 + (size_t)c] == 0x5a);
+        }
+        for (int r = 0; r < 32; r++) {
+            assert(!memcmp(suv_buf + (size_t)r * 128, tight + 4096 + (size_t)r * 64, 64));
+            for (int c = 64; c < 128; c++) assert(suv_buf[(size_t)r * 128 + (size_t)c] == 0x5a);
+        }
+        assert(!h_cv_rgba(ph, 0, 0, 0, 64, 64, rgba, 64 * 4, sizeof rgba));
+        for (int i = 0; i < 64 * 64 * 4; i += 4) assert(rgba[i] >= 245 && rgba[i + 1] <= 10 && rgba[i + 2] <= 10 && rgba[i + 3] == 255);
+        // CV_PACE skipping on held zero-copy H.264 CVPixelBufferRef frames
+        for (int k = 1; k <= 8; k++) assert(!h_cv_h264submit(&id, dh, h264, sizeof h264, PACE_ITV(k), false));
+        assert(cv_of(dh)->nheld == 8 && cv_of(dh)->held[0]->fb_priv != NULL);
+        test_guest += 16666667; h_cv_h264rel(dh, 0, sy); assert(!h_cv_h264acq(&idx, &sy, dh));
+        test_guest += 100000000; h_cv_h264rel(dh, 0, sy); assert(!h_cv_h264acq(&idx, &sy, dh));
+        assert(cv_of(dh)->mv_skip >= 4 && !h_cv_h264props(&w, &h, &cw, &ch, &ts, &eos, dh, 0) && ts >= PACE_ITV(5));
+        assert(!h_cv_h264fin(dh)); h_cv_poolfin(ph);
+    }
+    // 2. VP9 zero-copy fb_priv != NULL when VideoToolbox HW VP9 is available (96x64 stream; 16x16 is below VideoToolbox HW min size), plus CV_PACE skipping
+    if (mvpx_vp9_hardware()) {
+        unsetenv("DM_VP9_LIBVPX");
+        _Alignas(16) static uint8_t d9[0x400], p9[0x40], m9[96 * 64 * 4];
+        memset(d9, 0, sizeof d9);
+        cv_pref p96 = h_cv_pref(96, 64, 3, 0);
+        assert(!h_cv_poolsize(&sz, &al, &p96, 1) && !h_cv_pool(p9, m9, sz, &p96, 1, 0));
+        assert(!h_cv_vp9init2(d9, 0x10000, 96, 64, 1, 1, 3, NULL, 0));
+        assert(!h_cv_vp9reg(d9, 0, p9, 0) && !h_cv_vp9acq(&idx, &sy, d9));
+        h_cv_vp9rel(d9, 0, sy); assert(!h_cv_vp9acq(&idx, &sy, d9));
+        assert(!h_cv_vp9submit(&id, d9, vp9_main, vp9_main_len[0], 0, false) && h_gs_trywait(&sy));
+        assert(pool_of(p9)->img[0] && pool_of(p9)->img[0]->fb_priv != NULL && pool_of(p9)->img[0]->fmt == VPX_IMG_FMT_NV12);
+        for (int k = 1; k <= 8; k++) assert(!h_cv_vp9submit(&id, d9, vp9_main, vp9_main_len[0], PACE_ITV(k), false));
+        assert(cv_of(d9)->nheld == 8 && cv_of(d9)->held[0]->fb_priv != NULL);
+        test_guest += 16666667; h_cv_vp9rel(d9, 0, sy); assert(!h_cv_vp9acq(&idx, &sy, d9));
+        test_guest += 100000000; h_cv_vp9rel(d9, 0, sy); assert(!h_cv_vp9acq(&idx, &sy, d9));
+        assert(cv_of(d9)->mv_skip >= 4);
+        assert(!h_cv_vp9fin(d9)); h_cv_poolfin(p9);
+    }
+    // 3. AV1 zero-copy fb_priv != NULL on VideoToolbox HW (and owned NV12 on dav1d when built with dav1d)
+    if (VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
+        setenv("DM_AV1_DAV1D", "0", 1);
+        _Alignas(16) static uint8_t da[0x400], pa[0x40], ma[64 * 64 * 4];
+        memset(da, 0, sizeof da);
+        cv_pref p64 = h_cv_pref(64, 64, 3, 0);
+        assert(!h_cv_poolsize(&sz, &al, &p64, 1) && !h_cv_pool(pa, ma, sz, &p64, 1, 0));
+        assert(!h_cv_av1tm(da, NULL, 0, 0x10000, 64, 64, 1, 3, 2, 2));
+        assert(!h_cv_av1reg(da, 0, pa, 0) && !h_cv_av1acq(&idx, &sy, da));
+        h_cv_av1rel(da, 0, sy); assert(!h_cv_av1acq(&idx, &sy, da));
+        assert(!h_cv_av1submit(&id, da, av1, sizeof av1, 0, false) && h_gs_trywait(&sy));
+        assert(pool_of(pa)->img[0] && pool_of(pa)->img[0]->fb_priv != NULL && pool_of(pa)->img[0]->fmt == VPX_IMG_FMT_NV12);
+        static uint8_t rgba[64 * 64 * 4];
+        assert(!h_cv_rgba(pa, 0, 0, 0, 64, 64, rgba, 64 * 4, sizeof rgba));
+        for (int i = 0; i < 64 * 64 * 4; i += 4) assert(rgba[i] >= 245 && rgba[i + 1] <= 10 && rgba[i + 2] <= 10 && rgba[i + 3] == 255);
+        for (int k = 1; k <= 8; k++) assert(!h_cv_av1submit(&id, da, av1, sizeof av1, PACE_ITV(k), false));
+        test_guest += 16666667; h_cv_av1rel(da, 0, sy); assert(!h_cv_av1acq(&idx, &sy, da));
+        test_guest += 100000000; h_cv_av1rel(da, 0, sy); assert(!h_cv_av1acq(&idx, &sy, da));
+        assert(cv_of(da)->mv_skip >= 4);
+        assert(!h_cv_av1fin(da)); h_cv_poolfin(pa);
+        unsetenv("DM_AV1_DAV1D");
+    }
+#ifndef DM_NO_DAV1D
+    {
+        setenv("DM_AV1_DAV1D", "1", 1);
+        _Alignas(16) static uint8_t da[0x400], pa[0x40], ma[64 * 64 * 4];
+        memset(da, 0, sizeof da);
+        cv_pref p64 = h_cv_pref(64, 64, 3, 0);
+        assert(!h_cv_poolsize(&sz, &al, &p64, 1) && !h_cv_pool(pa, ma, sz, &p64, 1, 0));
+        assert(!h_cv_av1tm(da, NULL, 0, 0x10000, 64, 64, 1, 3, 2, 2));
+        assert(!h_cv_av1reg(da, 0, pa, 0) && !h_cv_av1acq(&idx, &sy, da));
+        h_cv_av1rel(da, 0, sy); assert(!h_cv_av1acq(&idx, &sy, da));
+        assert(!h_cv_av1submit(&id, da, av1, sizeof av1, 0, false) && h_gs_trywait(&sy));
+        assert(pool_of(pa)->img[0] && pool_of(pa)->img[0]->fb_priv == NULL && pool_of(pa)->img[0]->fmt == VPX_IMG_FMT_NV12);
+        static uint8_t rgba[64 * 64 * 4];
+        assert(!h_cv_rgba(pa, 0, 0, 0, 64, 64, rgba, 64 * 4, sizeof rgba));
+        for (int i = 0; i < 64 * 64 * 4; i += 4) assert(rgba[i] >= 245 && rgba[i + 1] <= 10 && rgba[i + 2] <= 10 && rgba[i + 3] == 255);
+        assert(!h_cv_av1fin(da)); h_cv_poolfin(pa);
+        unsetenv("DM_AV1_DAV1D");
+    }
+#endif
+    // 4. Non-16-aligned strided pool_native_write (w = 18, h = 10, stride = 128) on both I420 and zero-copy CVPixelBufferRef NV12, plus separate-plane h_cv_nv12
+    {
+        cv_pref p18 = h_cv_pref22(18, 10, 2, 2);
+        assert(native_stride(18) == 128);
+        assert(!h_cv_poolsize(&sz, &al, &p18, 1) && al == CV_NATIVE_ALIGN);
+        void *mem = NULL; assert(!posix_memalign(&mem, al, sz));
+        uint8_t pt[0x40] = {0};
+        assert(!h_cv_pool22(pt, mem, sz, &p18, 1));
+        uint32_t ha = h_cv_native(pt, 0), nw = 0, nh = 0, ns = 0; uint8_t *nm = NULL; uint64_t nz = 0;
+        assert(ha && dm_native_image(ha, &nm, &nz, &nw, &nh, &ns) && nw == 18 && nh == 10 && ns == 128);
+        uint8_t exp[10 * 128];
+        // Case A: I420 BT.2020 studio range
+        vpx_image_t *i420 = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, 18, 10, 1);
+        assert(i420);
+        i420->cs = VPX_CS_BT_2020; i420->range = VPX_CR_STUDIO_RANGE;
+        for (int y = 0; y < 10; y++) for (int x = 0; x < 18; x++) i420->planes[0][(size_t)y * (size_t)i420->stride[0] + (size_t)x] = (uint8_t)(20 + y * 15 + x * 3);
+        for (int y = 0; y < 5; y++) for (int x = 0; x < 9; x++) {
+            i420->planes[1][(size_t)y * (size_t)i420->stride[1] + (size_t)x] = (uint8_t)(60 + y * 17 + x * 9);
+            i420->planes[2][(size_t)y * (size_t)i420->stride[2] + (size_t)x] = (uint8_t)(210 - y * 13 - x * 7);
+        }
+        memset(nm, 0xa5, sizeof exp); memset(exp, 0xa5, sizeof exp);
+        pool_native_write(pool_of(pt), 0, i420);
+        ref_rgba_strided(i420, exp, 18, 10, 128);
+        assert(!memcmp(nm, exp, sizeof exp));
+        for (int y = 0; y < 10; y++) for (int c = 18 * 4; c < 128; c++) assert(nm[(size_t)y * 128 + (size_t)c] == 0xa5);
+        vpx_img_free(i420);
+        // Case B: Zero-copy CVPixelBufferRef NV12 (18x10, BT.709 studio range)
+        CVPixelBufferRef pb = NULL;
+        assert(!CVPixelBufferCreate(NULL, 18, 10, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NULL, &pb) && pb);
+        assert(!CVPixelBufferLockBaseAddress(pb, 0));
+        uint8_t *py = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *puv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+        size_t pys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), puvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+        for (int y = 0; y < 10; y++) for (int x = 0; x < 18; x++) py[(size_t)y * pys + (size_t)x] = (uint8_t)(30 + y * 14 + x * 4);
+        for (int y = 0; y < 5; y++) for (int x = 0; x < 9; x++) {
+            puv[(size_t)y * puvs + (size_t)(2 * x)] = (uint8_t)(50 + y * 19 + x * 7);
+            puv[(size_t)y * puvs + (size_t)(2 * x + 1)] = (uint8_t)(200 - y * 11 - x * 5);
+        }
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        vpx_image_t *zc = cv_img_from_pb(pb, VPX_CS_BT_709, VPX_CR_STUDIO_RANGE);
+        CVPixelBufferRelease(pb);
+        assert(zc && zc->fb_priv != NULL);
+        memset(nm, 0xa5, sizeof exp); memset(exp, 0xa5, sizeof exp);
+        pool_native_write(pool_of(pt), 0, zc);
+        vpx_image_t view; assert(cv_img_map(zc, &view));
+        ref_rgba_strided(&view, exp, 18, 10, 128);
+        assert(!memcmp(nm, exp, sizeof exp));
+        for (int y = 0; y < 10; y++) for (int c = 18 * 4; c < 128; c++) assert(nm[(size_t)y * 128 + (size_t)c] == 0xa5);
+        // Separate-plane strided h_cv_nv12 readback directly from zero-copy CVPixelBufferRef
+        pool_of(pt)->img[0] = zc;
+        uint8_t gy[10 * 64], guv[5 * 64], ry[10 * 64], ruv[5 * 64];
+        memset(gy, 0x5a, sizeof gy); memset(guv, 0x5a, sizeof guv);
+        memset(ry, 0x5a, sizeof ry); memset(ruv, 0x5a, sizeof ruv);
+        assert(!h_cv_nv12(pt, 0, 0, 0, 18, 10, gy, 64, sizeof gy, guv, 64, sizeof guv));
+        ref_nv12_planes(&view, ry, 64, ruv, 64, 18, 10);
+        cv_img_unmap(zc);
+        assert(!memcmp(gy, ry, sizeof gy) && !memcmp(guv, ruv, sizeof guv));
+        h_cv_poolfin(pt); free(mem);
+    }
+    puts("Zero-copy VideoToolbox NV12 pipeline, CV_PACE skip, strided pool_native_write (18x10, stride 128), and separate-plane h_cv_nv12: all passed");
+}
 int main(void) {
 #ifdef DM_NO_DAV1D
     av1_without_dav1d();
@@ -874,6 +1199,8 @@ int main(void) {
     }
     vt_restart_avc(); vt_restart_av1();
     puts("VideoToolbox session restart: an invalidated session is dropped, the units before the next key frame skipped, one plain line; off, the red line as before");
+    test_neon_color_engine();
+    test_zerocopy_and_strided_pool();
     printf("t_codec_video: all passed\n");
     return 0;
 }

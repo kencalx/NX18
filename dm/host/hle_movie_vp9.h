@@ -6,6 +6,7 @@
 #include "vpx/vpx_image.h"
 
 typedef struct mvpx mvpx;
+struct __CVBuffer;
 struct movie_vt_control;
 // vp9 0: VP8. w, h: libvpx's size hint (0 = from the stream). control: the owner's VideoToolbox wait, which Stop / Flush / Finalize cancel (hle_movie_vt.h)
 mvpx *mvpx_new(int vp9, unsigned w, unsigned h, struct movie_vt_control *control);
@@ -15,6 +16,7 @@ void mvpx_flush(mvpx *v);   // movie::Decoder's Flush (a seek): the decoders are
 // One packet (a frame or a superframe). 1: a picture in *out, I420 from libvpx or NV12 (VPX_IMG_FMT_NV12, planes[2] = planes[1] + 1) from VideoToolbox, with the stream's colour
 // space and range; valid until the next call. 0: nothing to show (a hidden frame, nothing before the first key frame on VideoToolbox, a cancelled wait). -1: libvpx refused it (mvpx_error)
 int mvpx_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out);
+struct __CVBuffer *mvpx_pixel_buffer(const mvpx *v);   // the locked VideoToolbox CVPixelBuffer of the last picture, or NULL for libvpx / no picture
 const char *mvpx_error(mvpx *v);            // libvpx's message for the last -1
 const char *mvpx_backend(const mvpx *v);    // "VideoToolbox" or "libvpx": what decodes the stream now (what will try first before its first key frame)
 unsigned mvpx_fallbacks(const mvpx *v);     // streams VideoToolbox gave over to libvpx in the middle, since mvpx_new

@@ -74,7 +74,7 @@ static struct {
     int seq_mfx, mfx_sides;   // mfx_sides: the last frame's sides that were the game's own textures (1 the picture, 2 the canvas)
     int t_zero;           // the tensors were made on first need (ndve_net_mem) and the next ndve_encode zeroes them first
     // Wave 50 (DM_NDVE_ANE / DM_NDVE_ENGINE=ane): dedicated Apple Neural Engine execution of nn::ndve's 12-layer U-Net
-    _Atomic int ane_state;   // 0 idle, 1 compiling, 2 ready, -1 failed
+    _Atomic int ane_state;   // 0 idle, 1 compiling, 2 ready, 3 unloading, -1 failed
     id<MTLComputePipelineState> ps_ane_pack, ps_ane_unpack;
     nvn_ane_model_t *ane_model;
     dispatch_queue_t ane_q;
@@ -111,6 +111,38 @@ static int ndve_ane_on(void) {
     const char *e = getenv("DM_NDVE_ANE");
     if (e && *e) return on = (atoi(e) != 0);
     return on = 0;
+}
+static _Atomic uint64_t g_ndve_power_at;
+static _Atomic int g_ndve_th, g_ndve_lp, g_ndve_battery, g_ndve_aside;
+static int ndve_ane_power_step_aside(void) {
+    uint64_t t = now_ns();
+    uint64_t at = atomic_load_explicit(&g_ndve_power_at, memory_order_relaxed);
+    if (!at || t < at || (t - at) >= 1000000000ull) {
+        atomic_store_explicit(&g_ndve_power_at, t, memory_order_relaxed);
+        int th = dm_thermal_now();
+        int lp = dm_low_power_now();
+        if (th < 0) {
+            NSProcessInfo *pi = NSProcessInfo.processInfo;
+            th = (int)pi.thermalState;
+            lp = lp || pi.lowPowerModeEnabled;
+        }
+        atomic_store_explicit(&g_ndve_th, th, memory_order_relaxed);
+        atomic_store_explicit(&g_ndve_lp, lp, memory_order_relaxed);
+        char p[32] = "";
+        int bat = front_env_copy("DM_PRESET", p, sizeof p) && !strcasecmp(p, "battery");
+        atomic_store_explicit(&g_ndve_battery, bat, memory_order_relaxed);
+    }
+    int th = atomic_load_explicit(&g_ndve_th, memory_order_relaxed);
+    int lp = atomic_load_explicit(&g_ndve_lp, memory_order_relaxed);
+    int bat = atomic_load_explicit(&g_ndve_battery, memory_order_relaxed);
+    int rung = nvn_heat_rung();
+    int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0);
+    int prev = atomic_exchange_explicit(&g_ndve_aside, aside, memory_order_relaxed);
+    if (aside != prev) {
+        MLOG("NDVE ANE: %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d)",
+             aside ? "steps aside -> 1-pass MetalFX movie scaling" : "resumed", th, rung, lp, bat);
+    }
+    return aside;
 }
 static int g_ndve_ab;   // sw_mode's value for DM_NDVE_ENGINE=ab
 static int ndve_sel(void) {
@@ -305,6 +337,22 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
     }
     if (g_nd.ane_pic) { bytes += g_nd.ane_pic.allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_pic); else defer_obj_at(g_nd.ane_pic, 0, fence); g_nd.ane_pic = nil; }
     if (g_nd.ane_flags) { bytes += g_nd.ane_flags.allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_flags); else defer_obj_at(g_nd.ane_flags, 0, fence); g_nd.ane_flags = nil; }
+    if ((level == 2 || level >= 3) && g_nd.ane_q &&
+        !atomic_load(&g_nd.ane_busy[0]) && !atomic_load(&g_nd.ane_busy[1])) {
+        int exp = 2;
+        if (atomic_compare_exchange_strong(&g_nd.ane_state, &exp, 3)) {
+            dispatch_async(g_nd.ane_q, ^{ @autoreleasepool {
+                if (!atomic_load(&g_nd.ane_busy[0]) && !atomic_load(&g_nd.ane_busy[1]) && g_nd.ane_model) {
+                    if (nvn_ane_free) nvn_ane_free(g_nd.ane_model);
+                    g_nd.ane_model = NULL;
+                    atomic_store(&g_nd.ane_state, 0);
+                    MLOG("NDVE ANE: movie U-Net unloaded on memory/background trim (will reload from SHA-256 cache on next movie)");
+                } else {
+                    atomic_store(&g_nd.ane_state, g_nd.ane_model ? 2 : 0);
+                }
+            } });
+        }
+    }
     return bytes;
 }
 
@@ -600,7 +648,7 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
             const int bound = ndve_rs_bound(cs, 1, &rpic, &dith, &out), flip = c[19] != 0, rows = !flip || (bound && c[18] == (int32_t)out.height - 1);
             int sides = 0;
             id<MTLTexture> mfx_src = pic;
-            if (ndve_ane_on() && atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(pic, nil, 0) == 2) {
+            if (ndve_ane_on() && !ndve_ane_power_step_aside() && atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(pic, nil, 0) == 2) {
                 mfx_src = g_nd.ane_pic;
             }
             if (bound && rows && ndve_mfx_scale(mfx_src, out, flip, &sides)) {
@@ -652,7 +700,7 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
     id<MTLBuffer> wbuf = (__bridge id<MTLBuffer>)wb;
     const void *w_cpu = (wbuf && wbuf.storageMode != MTLStorageModePrivate && wbuf.contents && wo + NDVE_WBYTES <= wbuf.length) ? ((const uint8_t *)wbuf.contents + wo) : NULL;
     if (g_nd.seq_mfx) {
-        if (ndve_ane_on() && atomic_load(&g_nd.ane_state) == 0 && w_cpu) ndve_ane_start(w_cpu);
+        if (ndve_ane_on() && !ndve_ane_power_step_aside() && atomic_load(&g_nd.ane_state) == 0 && w_cpu) ndve_ane_start(w_cpu);
         g_nd.m_pic = rgba; g_nd.m_net = out; g_nd.m_net_ser = ndve_ser(out_id); g_nd.m_wgpu = wgpu; g_nd.pos = 13; return 1;
     }
     if (g_nd.seq_ane) {

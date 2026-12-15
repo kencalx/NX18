@@ -4,8 +4,9 @@
 #include <stdint.h>
 
 typedef struct mav1 mav1;
+struct __CVBuffer;
 // What one decode gave: an NV12 picture of w x h in the decoder's memory, valid until the next call, its matrix as vpx_color_space_t's values (BT.601 = 1, BT.709 = 2, BT.2020 = 5)
-typedef struct { const uint8_t *y, *uv; size_t ystride, uvstride; int w, h, matrix, full_range; } mav1_picture;
+typedef struct { const uint8_t *y, *uv; size_t ystride, uvstride; int w, h, matrix, full_range; struct __CVBuffer *pb; } mav1_picture;
 
 struct movie_vt_control;
 mav1 *mav1_new(struct movie_vt_control *control);

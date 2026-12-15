@@ -301,6 +301,7 @@ const char *mvpx_error(mvpx *v) { return v->err; }
 const char *mvpx_backend(const mvpx *v) { return v->soft ? "libvpx" : "VideoToolbox"; }
 unsigned mvpx_fallbacks(const mvpx *v) { return v->fallbacks; }
 unsigned mvpx_vt_streams(const mvpx *v) { return v->vt_streams; }
+struct __CVBuffer *mvpx_pixel_buffer(const mvpx *v) { return v ? v->locked : NULL; }
 int mvpx_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) {
     *out = NULL;
     vp9_unlock_picture(v);

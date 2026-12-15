@@ -123,21 +123,21 @@ static void pipeline_memo(void) {
     nvn_hm_clear(&g_pso, rel);
     for (int i = 0; i < K; i++) { memset(&keys[i], 0, sizeof keys[i]); keys[i].vs = (const void *)(uintptr_t)(0x1000 + i); keys[i].cfmt[0] = 80; keys[i].chmask = 0xf; [objs addObject:[NSObject new]]; }
     for (int i = 0; i < K / 2; i++) hm_put_id(&g_pso, &keys[i], objs[i]);
-    uint32_t hint = 0; uint64_t h0 = g_pso_memo_hit;
-    CHECK(pso_tab_get(&g_pso, &keys[7], &hint) == objs[7] && hint, "a lookup notes its slot");
-    CHECK(pso_tab_get(&g_pso, &keys[7], &hint) == objs[7] && g_pso_memo_hit == h0 + 1, "the same key again: from the slot");
-    CHECK(pso_tab_get(&g_pso, &keys[8], &hint) == objs[8], "another key through the same slot: its own pipeline");
-    CHECK(pso_tab_get(&g_pso, &keys[K - 1], &hint) == nil, "a key not in the table: none");
-    hint = 0; pso_tab_get(&g_pso, &keys[9], &hint);
+    nvn_hm_hint4 hint = {{0}}; uint64_t h0 = g_pso_memo_hit;
+    CHECK(pso_tab_get(&g_pso, &keys[7], pso_key_tag(&keys[7]), &hint) == objs[7] && hint.slot[0], "a lookup notes its slot");
+    CHECK(pso_tab_get(&g_pso, &keys[7], pso_key_tag(&keys[7]), &hint) == objs[7] && g_pso_memo_hit == h0 + 1, "the same key again: from the slot");
+    CHECK(pso_tab_get(&g_pso, &keys[8], pso_key_tag(&keys[8]), &hint) == objs[8], "another key through the same slot: its own pipeline");
+    CHECK(pso_tab_get(&g_pso, &keys[K - 1], pso_key_tag(&keys[K - 1]), &hint) == nil, "a key not in the table: none");
+    memset(&hint, 0, sizeof hint); pso_tab_get(&g_pso, &keys[9], pso_key_tag(&keys[9]), &hint);
     for (int i = K / 2; i < K; i++) hm_put_id(&g_pso, &keys[i], objs[i]);   // the table grows (slots move)
-    int bad = 0; for (int i = 0; i < K; i++) { uint32_t h = i == 9 ? hint : 0; bad += pso_tab_get(&g_pso, &keys[i], &h) != objs[i]; if (i == 9) hint = h; }
+    int bad = 0; for (int i = 0; i < K; i++) { nvn_hm_hint4 h = i == 9 ? hint : (nvn_hm_hint4){{0}}; bad += pso_tab_get(&g_pso, &keys[i], pso_key_tag(&keys[i]), &h) != objs[i]; if (i == 9) hint = h; }
     CHECK(!bad, "after the table grew, every key (one with a slot from before) finds its own pipeline");
     nvn_hm_clear(&g_pso, rel);   // as t_pso_warm and t_pso_pending clear it between cases
-    CHECK(pso_tab_get(&g_pso, &keys[9], &hint) == nil, "a cleared table: nothing from the slot (no pipeline it let go)");
+    CHECK(pso_tab_get(&g_pso, &keys[9], pso_key_tag(&keys[9]), &hint) == nil, "a cleared table: nothing from the slot (no pipeline it let go)");
     hm_put_id(&g_pso, &keys[10], objs[10]);
-    uint32_t h10 = hint; CHECK(pso_tab_get(&g_pso, &keys[10], &h10) == objs[10], "put after the clear: found");
-    g_pso_memo = 0; uint32_t z = 0; uint64_t hit = g_pso_memo_hit, miss = g_pso_memo_miss;
-    CHECK(pso_tab_get(&g_pso, &keys[10], &z) == objs[10] && !z && g_pso_memo_hit == hit && g_pso_memo_miss == miss, "DM_NVN_PSO_MEMO=0: a plain lookup, no slot noted, nothing counted");
+    nvn_hm_hint4 h10 = hint; CHECK(pso_tab_get(&g_pso, &keys[10], pso_key_tag(&keys[10]), &h10) == objs[10], "put after the clear: found");
+    g_pso_memo = 0; nvn_hm_hint4 z = {{0}}; uint64_t hit = g_pso_memo_hit, miss = g_pso_memo_miss;
+    CHECK(pso_tab_get(&g_pso, &keys[10], pso_key_tag(&keys[10]), &z) == objs[10] && !z.slot[0] && g_pso_memo_hit == hit && g_pso_memo_miss == miss, "DM_NVN_PSO_MEMO=0: a plain lookup, no slot noted, nothing counted");
     g_pso_memo = 1;
     nvn_hm_clear(&g_pso, rel);
     printf("pipeline memo: sizeof(pso_key) %zu bytes\n", sizeof(pso_key));
@@ -148,13 +148,13 @@ static void pipeline_bench(void) {
     static pso_key keys[K]; NSMutableArray *objs = [NSMutableArray array];
     nvn_hm_clear(&g_pso, rel);
     for (int i = 0; i < K; i++) { memset(&keys[i], 0, sizeof keys[i]); keys[i].vs = (const void *)(uintptr_t)(0x1000 + i); keys[i].fs = (const void *)(uintptr_t)(0x9000 + i % 97); keys[i].cfmt[0] = 80; keys[i].chmask = 0xf; [objs addObject:[NSObject new]]; hm_put_id(&g_pso, &keys[i], objs[i]); }
-    static uint32_t hints[PR]; static int seq[N]; uint64_t rng = 777; for (int i = 0; i < N; i++) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; seq[i] = (int)(rng % PR); }
+    static nvn_hm_hint4 hints[PR]; memset(hints, 0, sizeof hints); static int seq[N]; uint64_t rng = 777; for (int i = 0; i < N; i++) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; seq[i] = (int)(rng % PR); }
     double plain = 1e9, memo = 1e9; uintptr_t sink = 0;
     for (int r = 0; r < 5; r++) {
         pso_key k; uint64_t t0 = bp_now();
         for (int i = 0; i < N; i++) { memcpy(&k, &keys[seq[i] * 7], sizeof k); sink += (uintptr_t)(__bridge void *)hm_get_id(&g_pso, &k); }   // the key as pso_key_fill leaves it: a copy on the stack
         double a = (double)(bp_now() - t0) / N; t0 = bp_now();
-        for (int i = 0; i < N; i++) { memcpy(&k, &keys[seq[i] * 7], sizeof k); sink += (uintptr_t)(__bridge void *)pso_tab_get(&g_pso, &k, &hints[seq[i]]); }
+        for (int i = 0; i < N; i++) { memcpy(&k, &keys[seq[i] * 7], sizeof k); sink += (uintptr_t)(__bridge void *)pso_tab_get(&g_pso, &k, pso_key_tag(&k), &hints[seq[i]]); }
         double b = (double)(bp_now() - t0) / N; if (a < plain) plain = a; if (b < memo) memo = b;
     }
     __asm__ volatile("" :: "r"(sink));

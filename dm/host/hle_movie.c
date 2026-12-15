@@ -340,51 +340,139 @@ vpx_codec_err_t md_vpx_open(vpx_codec_ctx_t *ctx, int vp9, unsigned w, unsigned 
     if (!e && vp9) vpx_codec_control(ctx, VP9D_SET_ROW_MT, 1);
     return e;
 }
-// I420 (libvpx) or NV12 (VideoToolbox, hle_movie_vp9.c) → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
-void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
-    if (!im || !dst || w <= 0 || h <= 0 || !im->planes[0] || !im->planes[1] || (im->fmt != VPX_IMG_FMT_NV12 && !im->planes[2])) return;
-    int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
-    if (cw < 0) cw = 0;
-    if (ch < 0) ch = 0;
-    if (cw < w || ch < h) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }
-    for (int y = 0; y < ch; y++) memcpy(dst + (size_t)y * w, im->planes[0] + (size_t)y * im->stride[0], (size_t)cw);
+// I420 (libvpx) or NV12 (VideoToolbox, hle_movie_vp9.c) → NV12 into separate Y and interleaved UV planes (strides ystride / uvstride); a smaller picture is padded with black, a larger one cropped
+void md_nv12_planes(const vpx_image_t *im, uint8_t *ydst, size_t ystride, uint8_t *uvdst, size_t uvstride, int w, int h) {
+    if (!im || !ydst || !uvdst || w <= 0 || h <= 0 || ystride < (size_t)w || uvstride < (size_t)w ||
+        !im->planes[0] || !im->planes[1] || (im->fmt != VPX_IMG_FMT_NV12 && !im->planes[2])) return;
+    int cw = im->d_w < (unsigned)w ? (int)im->d_w : w;
+    int ch = im->d_h < (unsigned)h ? (int)im->d_h : h;
+    int uvh = h / 2;
+    if (cw < w || ch < h) {
+        for (int y = 0; y < h; y++) memset(ydst + (size_t)y * ystride, 16, (size_t)w);
+        for (int y = 0; y < uvh; y++) memset(uvdst + (size_t)y * uvstride, 128, (size_t)w);
+    }
+    if (cw == w && im->stride[0] == w && ystride == (size_t)w) {
+        if (ch > 0) memcpy(ydst, im->planes[0], (size_t)ch * (size_t)w);
+    } else {
+        for (int y = 0; y < ch; y++) memcpy(ydst + (size_t)y * ystride, im->planes[0] + (ptrdiff_t)y * im->stride[0], (size_t)cw);
+    }
     int cw2 = (cw + 1) / 2, ch2 = (ch + 1) / 2;
+    int uvr = ch2 < uvh ? ch2 : uvh;
     if (im->fmt == VPX_IMG_FMT_NV12) {   // the chroma already interleaved: one byte per luma column
-        size_t uvb = (size_t)cw2 * 2; if (uvb > (size_t)w) uvb = (size_t)w;
-        for (int y = 0; y < ch2 && y < h / 2; y++) memcpy(dst + (size_t)w * h + (size_t)y * w, im->planes[1] + (size_t)y * im->stride[1], uvb);
+        size_t uvb = (size_t)cw2 * 2;
+        if (uvb > (size_t)w) uvb = (size_t)w;
+        if (im->stride[1] > 0 && uvb > (size_t)im->stride[1]) uvb = (size_t)im->stride[1];
+        if (cw == w && uvb == (size_t)w && im->stride[1] == w && uvstride == (size_t)w) {
+            if (uvr > 0) memcpy(uvdst, im->planes[1], (size_t)uvr * (size_t)w);
+        } else {
+            for (int y = 0; y < uvr; y++) memcpy(uvdst + (size_t)y * uvstride, im->planes[1] + (ptrdiff_t)y * im->stride[1], uvb);
+        }
         return;
     }
-    for (int y = 0; y < ch2 && y < h / 2; y++) {
-        const uint8_t *u = im->planes[1] + (size_t)y * im->stride[1], *v = im->planes[2] + (size_t)y * im->stride[2];
-        uint8_t *o = dst + (size_t)w * h + (size_t)y * w;
+    for (int y = 0; y < uvr; y++) {
+        const uint8_t *u = im->planes[1] + (ptrdiff_t)y * im->stride[1], *v = im->planes[2] + (ptrdiff_t)y * im->stride[2];
+        uint8_t *o = uvdst + (size_t)y * uvstride;
         int x = 0;
+#ifdef __aarch64__
         for (; x + 16 <= cw2 && 2 * (x + 16) <= w; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
+#endif
         for (; x < cw2 && 2 * x + 1 < w; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
     }
 }
-// I420 or NV12 → RGBA (native texture mode): by the colour space and range the picture declares (VP9 colour config; when undeclared BT.709 from 720 lines up, else BT.601), 16-bit fixed point; a smaller picture is padded with black, a larger one cropped
-void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
-    if (!im || !dst || w <= 0 || h <= 0 || !im->planes[0] || !im->planes[1] || !im->planes[2]) return;
-    int full = im->range == VPX_CR_FULL_RANGE, b709 = im->cs == VPX_CS_BT_709 || (im->cs == VPX_CS_UNKNOWN && h >= 720);
+// I420 (libvpx) or NV12 (VideoToolbox, hle_movie_vp9.c) → NV12 (stride = width, plane height = height); a smaller picture is padded with black, a larger one cropped
+void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    if (!dst || w <= 0 || h <= 0) return;
+    md_nv12_planes(im, dst, (size_t)w, dst + (size_t)w * (size_t)h, (size_t)w, w, h);
+}
+// I420 or NV12 → RGBA (row stride dst_stride): by the colour space (BT.601 / BT.709 / BT.2020; when undeclared BT.709 from 720 lines up, else BT.601) and range the picture declares,
+// exact 32-bit fixed point (16 fractional bits); NEON 16 pixels/iter on AArch64 with scalar tail, bit-exact with scalar; a smaller picture is padded with opaque black, a larger one cropped
+void md_rgba_strided(const vpx_image_t *im, uint8_t *dst, int w, int h, size_t dst_stride) {
+    if (!im || !dst || w <= 0 || h <= 0 || dst_stride < (size_t)w * 4 ||
+        !im->planes[0] || !im->planes[1] || (im->fmt != VPX_IMG_FMT_NV12 && !im->planes[2])) return;
+    int full = im->range == VPX_CR_FULL_RANGE;
+    int b2020 = im->cs == VPX_CS_BT_2020;
+    int b709 = !b2020 && (im->cs == VPX_CS_BT_709 || (im->cs == VPX_CS_UNKNOWN && h >= 720));
     double ky = full ? 1.0 : 255.0 / 219.0, kc = full ? 1.0 : 255.0 / 224.0;
-    double rv = b709 ? 1.5748 : 1.402, gu = b709 ? 0.1873 : 0.3441, gv = b709 ? 0.4681 : 0.7141, bu = b709 ? 1.8556 : 1.772;
+    double rv = b2020 ? 1.4746 : b709 ? 1.5748 : 1.402;
+    double gu = b2020 ? 0.1646 : b709 ? 0.1873 : 0.3441;
+    double gv = b2020 ? 0.5714 : b709 ? 0.4681 : 0.7141;
+    double bu = b2020 ? 1.8814 : b709 ? 1.8556 : 1.772;
     int Y = (int)(ky * 65536), RV = (int)(rv * kc * 65536), GU = (int)(gu * kc * 65536), GV = (int)(gv * kc * 65536), BU = (int)(bu * kc * 65536), y0 = full ? 0 : 16;
-    int cw = (int)im->d_w < w ? (int)im->d_w : w, ch = (int)im->d_h < h ? (int)im->d_h : h;
-    if (cw < 0) cw = 0;
-    if (ch < 0) ch = 0;
-    if (cw < w || ch < h) { uint32_t blk = 0xff000000u; for (size_t i = 0; i < (size_t)w * h; i++) memcpy(dst + i * 4, &blk, 4); }
+    int cw = im->d_w < (unsigned)w ? (int)im->d_w : w;
+    int ch = im->d_h < (unsigned)h ? (int)im->d_h : h;
+    if (cw < w || ch < h) {
+        uint32_t blk = 0xff000000u;
+        for (int y = 0; y < h; y++) {
+            uint8_t *row = dst + (size_t)y * dst_stride;
+            for (int x = 0; x < w; x++) memcpy(row + (size_t)x * 4, &blk, 4);
+        }
+    }
     #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
-    int cs = im->fmt == VPX_IMG_FMT_NV12 ? 2 : 1;   // bytes from one chroma sample to the next: NV12's U and V interleave (planes[2] = planes[1] + 1)
+    int nv12 = im->fmt == VPX_IMG_FMT_NV12;
+    const uint8_t *pv_base = nv12 ? im->planes[1] + 1 : im->planes[2];
+    int sv = nv12 ? im->stride[1] : im->stride[2];
+    int cs = nv12 ? 2 : 1;
+#ifdef __aarch64__
+    int16x8_t v_y0 = vdupq_n_s16((int16_t)y0), v_128 = vdupq_n_s16(128);
+    int32x4_t v_Y = vdupq_n_s32(Y), v_RV = vdupq_n_s32(RV), v_GU = vdupq_n_s32(GU), v_GV = vdupq_n_s32(GV), v_BU = vdupq_n_s32(BU), v_half = vdupq_n_s32(32768);
+    uint8x16_t v_a = vdupq_n_u8(255);
+#endif
     for (int y = 0; y < ch; y++) {
-        const uint8_t *py = im->planes[0] + (size_t)y * im->stride[0], *pu = im->planes[1] + (size_t)(y >> 1) * im->stride[1], *pv = im->planes[2] + (size_t)(y >> 1) * im->stride[2];
-        uint8_t *o = dst + (size_t)y * w * 4;
-        for (int x = 0; x < cw; x++) {
+        const uint8_t *py = im->planes[0] + (ptrdiff_t)y * im->stride[0];
+        const uint8_t *pu = im->planes[1] + (ptrdiff_t)(y >> 1) * im->stride[1];
+        const uint8_t *pv = pv_base + (ptrdiff_t)(y >> 1) * sv;
+        uint8_t *o = dst + (size_t)y * dst_stride;
+        int x = 0;
+#ifdef __aarch64__
+        for (; x + 16 <= cw; x += 16) {
+            uint8x16_t yv = vld1q_u8(py + x);
+            int16x8_t y_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(yv))), v_y0);
+            int16x8_t y_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(yv))), v_y0);
+            int32x4_t l0 = vmlaq_s32(v_half, vmovl_s16(vget_low_s16(y_lo)), v_Y);
+            int32x4_t l1 = vmlaq_s32(v_half, vmovl_s16(vget_high_s16(y_lo)), v_Y);
+            int32x4_t l2 = vmlaq_s32(v_half, vmovl_s16(vget_low_s16(y_hi)), v_Y);
+            int32x4_t l3 = vmlaq_s32(v_half, vmovl_s16(vget_high_s16(y_hi)), v_Y);
+            uint8x8_t u8, v8;
+            if (nv12) { uint8x8x2_t uv = vld2_u8(pu + x); u8 = uv.val[0]; v8 = uv.val[1]; }
+            else { u8 = vld1_u8(pu + (x >> 1)); v8 = vld1_u8(pv + (x >> 1)); }
+            int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), v_128);
+            int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), v_128);
+            int32x4_t u_lo = vmovl_s16(vget_low_s16(u16)), u_hi = vmovl_s16(vget_high_s16(u16));
+            int32x4_t v_lo = vmovl_s16(vget_low_s16(v16)), v_hi = vmovl_s16(vget_high_s16(v16));
+            int32x4_t cr_lo = vmulq_s32(v_lo, v_RV), cr_hi = vmulq_s32(v_hi, v_RV);
+            int32x4_t cg_lo = vnegq_s32(vmlaq_s32(vmulq_s32(u_lo, v_GU), v_lo, v_GV));
+            int32x4_t cg_hi = vnegq_s32(vmlaq_s32(vmulq_s32(u_hi, v_GU), v_hi, v_GV));
+            int32x4_t cb_lo = vmulq_s32(u_lo, v_BU), cb_hi = vmulq_s32(u_hi, v_BU);
+            uint8x16_t r8 = vcombine_u8(
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l0, vzip1q_s32(cr_lo, cr_lo)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l1, vzip2q_s32(cr_lo, cr_lo)), 16)))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l2, vzip1q_s32(cr_hi, cr_hi)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l3, vzip2q_s32(cr_hi, cr_hi)), 16)))));
+            uint8x16_t g8 = vcombine_u8(
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l0, vzip1q_s32(cg_lo, cg_lo)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l1, vzip2q_s32(cg_lo, cg_lo)), 16)))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l2, vzip1q_s32(cg_hi, cg_hi)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l3, vzip2q_s32(cg_hi, cg_hi)), 16)))));
+            uint8x16_t b8 = vcombine_u8(
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l0, vzip1q_s32(cb_lo, cb_lo)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l1, vzip2q_s32(cb_lo, cb_lo)), 16)))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l2, vzip1q_s32(cb_hi, cb_hi)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l3, vzip2q_s32(cb_hi, cb_hi)), 16)))));
+            uint8x16x4_t out = { { r8, g8, b8, v_a } };
+            vst4q_u8(o + 4 * x, out);
+        }
+#endif
+        for (; x < cw; x++) {
             int l = (py[x] - y0) * Y, u = pu[(x >> 1) * cs] - 128, v = pv[(x >> 1) * cs] - 128;
             int r = (l + RV * v + 32768) >> 16, g = (l - GU * u - GV * v + 32768) >> 16, b = (l + BU * u + 32768) >> 16;
             o[4 * x] = (uint8_t)CL(r); o[4 * x + 1] = (uint8_t)CL(g); o[4 * x + 2] = (uint8_t)CL(b); o[4 * x + 3] = 255;
         }
     }
     #undef CL
+}
+void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    md_rgba_strided(im, dst, w, h, (size_t)w * 4);
 }
 // decode one packet into output slot slot: 1 = a picture came out, 0 = none (hidden frame or error)
 // VP9 goes to VideoToolbox where the device has a hardware VP9 decoder, else (and for a stream VideoToolbox gives over) to libvpx, VP8 to libvpx (hle_movie_vp9.c)

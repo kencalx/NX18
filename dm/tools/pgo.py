@@ -40,7 +40,9 @@ TRAIN = [
     ('t_chain_cut', ['6', '200', '2000', '20', '3'], {'DM_NVN_ENC_THREAD': '1'}),
     ('t_chain_cut', ['12', '96', '1000', '10', '3'], {'DM_NVN_ENC_THREAD': '0'}),
     ('t_replay_fast', [], {}), ('t_replay_trim', [], {}), ('t_args_stats', [], {}), ('t_vbuf', [], {}), ('t_pass_repeat', [], {}), ('t_scan_cache', [], {}),
-    ('t_bindless_slots', [], {}), ('t_htab_update', [], {}), ('t_present_repeat', [], {}), ('t_tex_seq', [], {}), ('t_reorder_chain', [], {}),
+    ('t_bindless_slots', [], {}), ('t_htab_update', [], {}), ('t_present_repeat', [], {}), ('t_tex_seq', [], {}), ('t_notes_seq', [], {}), ('t_reorder_chain', [], {}),
+    ('t_mdx_prescan', [], {}), ('t_ndve_mfx', [], {}), ('t_post_aa', [], {}), ('t_present_alloc', [], {}),
+    ('t_w45_framegen_a20_diet', [], {}), ('t_w46_framegen_l0_upsample_diet', [], {}),
     ('t_nvn', [], {}),   # the NVN layer's guest side (hle_nvn.c: command buffer recording, pools, textures)
 ]
 # The host file each test #includes (its static functions are named after the test's file): nvn_mtl.m unless named here

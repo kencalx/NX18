@@ -617,3 +617,20 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
     CVPixelBufferRelease(pb);
     return 1;
 }
+int mavc_take_pb(mavc *a, int flush, struct __CVBuffer **pb_out, int *bt709_out, int *full_out, int64_t *pts_us) {
+    if (!a || !pb_out || !a->nq || (!flush && !mavc_ready(a))) return 0;
+    CVPixelBufferRef pb = a->q[0].pb;
+    if (pts_us) *pts_us = a->q[0].pts;
+    if (movie_vt_restart()) {
+        if (a->last) CVPixelBufferRelease(a->last);
+        a->last = CVPixelBufferRetain(pb);
+        if (a->q[0].pts > a->still_pts) a->still_pts = a->q[0].pts;
+    }
+    memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
+    int ph = (int)CVPixelBufferGetHeightOfPlane(pb, 0);
+    if (ph <= 0) ph = (int)CVPixelBufferGetHeight(pb);
+    if (bt709_out) *bt709_out = mavc_bt709(a, ph);
+    if (full_out) *full_out = (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : 0;
+    *pb_out = pb;
+    return 1;
+}

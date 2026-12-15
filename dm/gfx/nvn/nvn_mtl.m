@@ -15887,8 +15887,12 @@ static inline uint64_t treg_ep(void) { if (g_ser_gen != g_ser_synced) ser_sync()
 // (view_pkg; not in a sparse pool, whose mappings treg's sparse rules cover) are listed, and at each submission's start, when the guest wrote anything since the last look, those whose
 // pages were written since their upload stamp have their serial noted (ser_note): the next walk patches a new table with the re-uploaded texture, while draws encoded earlier keep the
 // old table and upload (upstream NXNative b256b06dc). An ID resolved at the current write generation (view_dirty) was found clean then and is passed over. Under g_rmu
+typedef struct { const void *wp; uint64_t w; uint64_t dirty; } sampled_pkg_fast_t;
+_Static_assert(sizeof(sampled_pkg_fast_t) == 24, "sampled_pkg_fast_t: compact 24-byte SoA fast-skip entry");
 static int *g_sampled_pkg_ids, *g_sampled_edge_ids;
+static sampled_pkg_fast_t *g_sampled_pkg_fast;
 static size_t g_sampled_pkg_n, g_sampled_pkg_cap, g_sampled_edge_n, g_sampled_edge_cap;
+static uint64_t g_treg_pkg_mut_gen = 1;   // bumped under g_rmu whenever any treg_t entry is registered, unregistered, retired/gone, evicted, dropped, or restamped
 static int treg_sampled_pkg(const treg_t *r) {
     return r->ok && !r->gone && r->view && r->view_pkg && r->t.serial && (!r->t.pool || !nvn_sparse_pool(r->t.pool));
 }
@@ -15909,9 +15913,13 @@ static void treg_sampled_pkg_add(int tid) {   // caller holds g_rmu on the submi
     if (g_sampled_pkg_n == g_sampled_pkg_cap) {
         g_sampled_pkg_cap = g_sampled_pkg_cap ? 2 * g_sampled_pkg_cap : 256;
         g_sampled_pkg_ids = realloc_or_die(g_sampled_pkg_ids, g_sampled_pkg_cap * sizeof *g_sampled_pkg_ids, "sampled pool texture IDs");
+        g_sampled_pkg_fast = realloc_or_die(g_sampled_pkg_fast, g_sampled_pkg_cap * sizeof *g_sampled_pkg_fast, "sampled pool texture fast state");
     }
-    g_sampled_pkg_ids[g_sampled_pkg_n++] = tid;
+    g_sampled_pkg_ids[g_sampled_pkg_n] = tid;
+    g_sampled_pkg_fast[g_sampled_pkg_n] = r->view_pkg == 1 ? (sampled_pkg_fast_t){r->view_wp, r->view_w, r->view_dirty} : (sampled_pkg_fast_t){NULL, 0, 0};
+    g_sampled_pkg_n++;
     r->sampled_pkg = 1;
+    g_treg_pkg_mut_gen++;
 }
 // DM_NVN_NOTES_SEQ (on by default; =0 as before): the look keeps the tracked range's write sequence with the ID, as a binding's look does (view_wp / view_w, DM_NVN_TEX_SEQ), and an
 // ID whose range took no write since a look found its pages clean is passed over without reading its pages again: the same pages, the same stamp (treg_pkg_stamp drops the pair
@@ -15921,11 +15929,13 @@ static void treg_sampled_pkg_add(int tid) {   // caller holds g_rmu on the submi
 static int g_notes_seq = -1;   // a unit test may set it
 static uint64_t g_stat_pkg_note_scans, g_stat_pkg_note_kept, g_stat_pkg_note_noted;   // submit thread: IDs whose pages were read, passed over by their range's sequence, noted
 static void treg_sampled_pkg_notes(void) {   // submit thread, at a submission's start
-    static uint64_t checked;
+    static uint64_t checked, fast_mut_gen;
+    static int fast_seq;
     uint64_t dirty = nvn_dirty_now();
     if (__builtin_expect(g_notes_seq < 0, 0)) { const char *e = getenv("DM_NVN_NOTES_SEQ"); g_notes_seq = !(e && !strcmp(e, "0"));
         if (!g_notes_seq) MLOG("DM_NVN_NOTES_SEQ=0: every packaged texture ID a pool table took has its pages read again at a submission's start after any guest write, as before"); }
     const int seq = g_notes_seq > 0 && g_tex_seq > 0;
+    if (!seq) fast_seq = 0;
     // Edge-polled bindless textures leave partial edge pages writable, so a genuine CPU write to their own edge bytes does not move dirty: poll them here every submission
     if (g_sampled_edge_n) {
         size_t elive = 0;
@@ -15967,23 +15977,42 @@ static void treg_sampled_pkg_notes(void) {   // submit thread, at a submission's
     checked = dirty;
     size_t live = 0;
     rmu_lock();
+    const int use_fast = seq && fast_seq && fast_mut_gen == g_treg_pkg_mut_gen;
     for (size_t i = 0; i < g_sampled_pkg_n; i++) {
         int tid = g_sampled_pkg_ids[i];
+        if (use_fast) {
+            const sampled_pkg_fast_t f = g_sampled_pkg_fast[i];
+            if (f.wp != NULL && f.dirty != dirty && nvn_dirty_seq_same(f.wp, f.w)) {
+                if (live != i) { g_sampled_pkg_ids[live] = tid; g_sampled_pkg_fast[live] = f; }
+                live++; g_stat_pkg_note_kept++; continue;
+            }
+        }
         if (tid >= g_ntreg) continue;
         treg_t *r = &g_treg[tid];
         if (!(r->ok && !r->gone && r->view && r->view_pkg && r->t.serial)) { r->sampled_pkg = 0; continue; }   // treg_sampled_pkg's tests on the entry itself
-        if (r->view_pkg == 2) { g_sampled_pkg_ids[live++] = tid; if (!r->sampled_edge) treg_sampled_edge_add(tid); continue; }   // handled by g_sampled_edge_ids above (unprotected edge pages must not trigger ser_note)
+        if (r->view_pkg == 2) { g_sampled_pkg_ids[live] = tid; g_sampled_pkg_fast[live] = (sampled_pkg_fast_t){NULL, 0, 0}; live++; if (!r->sampled_edge) treg_sampled_edge_add(tid); continue; }   // handled by g_sampled_edge_ids above (unprotected edge pages must not trigger ser_note)
         // the pair first, before the test that reads the pool object (a cache miss an ID): an ID passed over here is not noted, as one taken off the list for its pool is not
-        if (seq && r->view_dirty != dirty && nvn_dirty_seq_same(r->view_wp, r->view_w)) { g_sampled_pkg_ids[live++] = tid; g_stat_pkg_note_kept++; continue; }
+        if (seq && r->view_dirty != dirty && nvn_dirty_seq_same(r->view_wp, r->view_w)) {
+            g_sampled_pkg_ids[live] = tid;
+            g_sampled_pkg_fast[live] = (sampled_pkg_fast_t){r->view_wp, r->view_w, r->view_dirty};
+            live++; g_stat_pkg_note_kept++; continue;
+        }
         if (r->t.pool && nvn_sparse_pool(r->t.pool)) { r->sampled_pkg = 0; continue; }   // treg_sampled_pkg's last test
-        g_sampled_pkg_ids[live++] = tid;
-        if (r->view_dirty == dirty) continue;
-        if (!r->view_span) { g_stat_pkg_note_noted++; ser_note(r->t.serial); continue; }
+        size_t slot = live++;
+        g_sampled_pkg_ids[slot] = tid;
+        if (r->view_dirty == dirty) { g_sampled_pkg_fast[slot] = (sampled_pkg_fast_t){r->view_wp, r->view_w, r->view_dirty}; continue; }
+        if (!r->view_span) { g_sampled_pkg_fast[slot] = (sampled_pkg_fast_t){NULL, 0, 0}; g_stat_pkg_note_noted++; ser_note(r->t.serial); continue; }
         g_stat_pkg_note_scans++;
-        if (seq && !nvn_dirty_since_seq(r->view_span, r->t.mem, r->t.L.size, r->view_stamp, &r->view_wp, &r->view_w)) continue;   // clean: the pair is kept for the next look (and the bindings' fast tests)
+        if (seq && !nvn_dirty_since_seq(r->view_span, r->t.mem, r->t.L.size, r->view_stamp, &r->view_wp, &r->view_w)) {
+            g_sampled_pkg_fast[slot] = (sampled_pkg_fast_t){r->view_wp, r->view_w, r->view_dirty};
+            continue;   // clean: the pair is kept for the next look (and the bindings' fast tests)
+        }
         if (nvn_dirty_since_span(r->view_span, r->t.mem, r->t.L.size, r->view_stamp)) { g_stat_pkg_note_noted++; ser_note(r->t.serial); }
+        g_sampled_pkg_fast[slot] = (sampled_pkg_fast_t){NULL, 0, 0};
     }
     g_sampled_pkg_n = live;
+    fast_mut_gen = g_treg_pkg_mut_gen;
+    fast_seq = seq;
     rmu_unlock();
     static uint64_t looks; if (!(++looks & 0x3fff)) MLOG("packaged texture IDs the pool tables took: %zu listed; in %llu looks at a submission's start after a guest write: %llu had their pages read, %llu were passed over "
         "by their range's write sequence, %llu noted as written (DM_NVN_NOTES_SEQ=0 reads every listed ID's pages at each look)", live, (unsigned long long)looks,
@@ -16067,7 +16096,7 @@ static void treg_drop_im(treg_t *r) {   // the image class views (img_fit) and f
     if (r->ffit) { defer_obj_unref((__bridge id)r->ffit); CFRelease(r->ffit); r->ffit = r->ffit_of = NULL; r->ffit_rid = 0; r->ffit_pf = 0; r->ffit_tt = 0; g_alt_gen++; }
 }
 static void treg_drop_views(treg_t *r) {
-    if (r->view) { defer_obj_unref((__bridge id)r->view); CFRelease(r->view); r->view = NULL; r->view_fam = NULL; r->view_id = r->view_rid = r->view_fam_wh = 0; r->view_pf = 0; r->view_tt = 0; r->view_img_fl = 0; }
+    if (r->view) { defer_obj_unref((__bridge id)r->view); CFRelease(r->view); r->view = NULL; r->view_fam = NULL; r->view_id = r->view_rid = r->view_fam_wh = 0; r->view_pf = 0; r->view_tt = 0; r->view_img_fl = 0; g_treg_pkg_mut_gen++; }
     if (r->alt) { defer_obj_unref((__bridge id)r->alt); CFRelease(r->alt); r->alt = r->alt_of = NULL; r->alt_rid = 0; g_alt_gen++; }
     if (r->alt2) { defer_obj_unref((__bridge id)r->alt2); CFRelease(r->alt2); r->alt2 = r->alt2_of = NULL; r->alt2_rid = 0; g_alt_gen++; }
     if (r->tb2) { defer_obj_unref((__bridge id)r->tb2); CFRelease(r->tb2); r->tb2 = r->tb2_of = NULL; r->tb2_of_rid = r->tb2_rid = r->tb2_gen = 0; r->tb2_pf = 0; r->tb2_dpf = 0; g_alt_gen++; }
@@ -16805,6 +16834,7 @@ static void treg_gone(treg_t *r) {
     int id_ = (int)(r - g_treg);
     if (!r->gone) { reg_bump(id_, 0); fbc_gen_bump(); }   // its pool table entries become the dummy: the tables take the ID again (pool_gpu)
     r->gone = 1;
+    g_treg_pkg_mut_gen++;
     tadv_clear(id_);
     treg_drop_views(r);
     treg_drop_stand(r);
@@ -17019,8 +17049,9 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     // registrations KTGL (Age of Calamity) makes before every bind repeat the ID's texture; the rest cycle textures through its IDs (the view cache below, vc_get)
     treg_t *rr = &g_treg[id_];
     int same = t && rr->ok && rr->has_v == (v != NULL) && !memcmp(&rr->t, t, sizeof *t) && (!v || !memcmp(&rr->v, v, sizeof *v));
-    if (rr->gone) { rr->gone = 0; reg_bump(id_, 0); }   // registered again (pool storage made anew), even with the same data
+    if (rr->gone) { rr->gone = 0; reg_bump(id_, 0); g_treg_pkg_mut_gen++; }   // registered again (pool storage made anew), even with the same data
     if (!same) {
+        g_treg_pkg_mut_gen++;
         // The read mark (pool_seen) is the ID's: shaders read an ID, whatever texture the game puts into it, so the mark stays while the ID holds a texture and the next walk makes the new
         // one under the read budget (POOL_REQ_BYTES). Cleared on every change, it left a streamed replacement to the walk's room (pool_room), which is 0 once pool_budget() is spent:
         // Ocarina of Time allocates 15-18 GB against a 909 MB budget on a 24 GB Mac, and when its streaming replaced the 17 textures of the castle town wall's material set (3-7 MB each,
@@ -17136,7 +17167,7 @@ void mtl_set_tex_pool_n(int n) { g_tpool_n = n; }
 static id<MTLTexture> treg_tex(const treg_t *r) { int was = t_md_sample; t_md_sample = 1; id<MTLTexture> t = r->gone ? tex_made(&r->t) : tex_mtl(&r->t); t_md_sample = was; return t; }
 // The upload stamp of the packaged texture an ID's view was made from (tex_by_id's guest-write shortcut); none for sparse ones (their page table changes too) or another base. Caller holds g_rmu
 static void treg_pkg_stamp(treg_t *rp, id<MTLTexture> base) {
-    rp->view_span = NULL; rp->view_wp = NULL; rp->view_edge_sub = 0; if (!rp->view_pkg) return;
+    rp->view_span = NULL; rp->view_wp = NULL; rp->view_edge_sub = 0; g_treg_pkg_mut_gen++; if (!rp->view_pkg) return;
     id h = tex_get(rp->t.serial); NvPkg *pk = [h isKindOfClass:[NvPkg class]] ? h : nil;
     if (pk && !pk->sparse && pk->span && pk->tex == base) {
         rp->view_span = pk->span; rp->view_stamp = pk->stamp;
@@ -17203,6 +17234,7 @@ static void *tex_by_id_ptr_(int tid) {
     // the game writes (Ocarina of Time: about 2,000 write faults a second, each moving the clock every packaged view's test compared, across 4,700 memory pools)
     if (rp->view && rp->view_ser == sg && rp->view_pkg == 1 && rp->view_span) {
         int w = g_tex_seq > 0 ? nvn_dirty_since_seq(rp->view_span, rp->t.mem, rp->t.L.size, rp->view_stamp, &rp->view_wp, &rp->view_w) : nvn_dirty_since_span(rp->view_span, rp->t.mem, rp->t.L.size, rp->view_stamp);
+        if (rp->sampled_pkg) g_treg_pkg_mut_gen++;
         if (!w) { rp->view_dirty = dg; tl_ts_out = TS_SPAN; return rp->view; }
     }
     id<MTLTexture> v = (__bridge id<MTLTexture>)rp->view;
@@ -17212,6 +17244,7 @@ static void *tex_by_id_ptr_(int tid) {
     // render targets included, down this path. The sparse and SPARSE classes were left out, so a cached ID missed in-place CPU writes to pages already mapped (upstream NXNative 6896c0c50,
     // Fast Fusion). A gone ID's pool was finalized: its pool pointer is not read
     rp->view_pkg = !rp->gone && tex_from_storage(&rp->t);
+    if (rp->sampled_pkg) g_treg_pkg_mut_gen++;
     if (v) {   // The serial table or guest memory has changed: check whether the base texture was re-uploaded and replaced; if so the view is invalidated
         id<MTLTexture> cur = treg_tex(rp);
         // cur is nil when the ID has no texture now (a gone texture not made again, a texture that could not be made): a cached base texture has no parent either, so nil == nil
@@ -17220,6 +17253,7 @@ static void *tex_by_id_ptr_(int tid) {
         if (cur && (cur == v || v.parentTexture == cur)) { rp->view_ser = sg; rp->view_dirty = dg; treg_pkg_stamp(rp, cur); return (__bridge void *)v; }
         void *old_v = rp->view;
         defer_obj_unref(v); CFRelease(rp->view); rp->view = NULL; rp->view_fam = NULL; rp->view_rid = rp->view_fam_wh = 0; rp->view_pf = 0; rp->view_tt = 0; rp->view_img_fl = 0; v = nil; tl_ts_out = TS_REPL;
+        if (rp->sampled_pkg) g_treg_pkg_mut_gen++;
         if (rp->alt && rp->alt_of == old_v) { defer_obj_unref((__bridge id)rp->alt); CFRelease(rp->alt); rp->alt = rp->alt_of = NULL; rp->alt_rid = 0; g_alt_gen++; }
         if (rp->alt2 && rp->alt2_of == old_v) { defer_obj_unref((__bridge id)rp->alt2); CFRelease(rp->alt2); rp->alt2 = rp->alt2_of = NULL; rp->alt2_rid = 0; g_alt_gen++; }
         if (rp->im && rp->im_of == old_v) { defer_obj_unref((__bridge id)rp->im); CFRelease(rp->im); rp->im = rp->im_of = NULL; rp->im_rid = 0; rp->im_pf = 0; rp->im_tt = 0; rp->im_dpf = 0; g_alt_gen++; }
@@ -27231,8 +27265,12 @@ static const uint8_t *g_exec_cur;    // The current draw's own op (set with g_ex
 static const uint8_t *g_ret[16]; static int g_ret_n;   // Call return stack of the replay (at OP_CALL the caller's next op is pushed)
 static const uint64_t *g_rest; static int g_nrest;      // Handles in this submission still to be replayed after the current handle
 static int g_exec_has_dispatch = -1;
+#define NVN_MTL_HAS_MDX_HINT 1
+static int g_exec_may_have_mdx = 1;   // default 1: direct mtl_exec() calls (e.g. unit tests) always run mdx_prescan(); nq_worker passes 0 for direct-only command batches
 void mtl_exec_rest(const uint64_t *h, int n) { g_rest = h; g_nrest = n; }
 void mtl_exec_has_dispatch(int has) { g_exec_has_dispatch = has; }
+void mtl_exec_set_mdx_hint(int may_have_mdx);
+void mtl_exec_set_mdx_hint(int may_have_mdx) { g_exec_may_have_mdx = may_have_mdx; }
 typedef struct { const uint8_t *p, *ret[8]; int ret_n, rest_i, bad; } op_cursor;
 static int op_next(op_cursor *c, const uint8_t **out, op_hdr *oh, const void **oa) {
     for (int guard = 0; guard < 1000000; guard++) {
@@ -30045,6 +30083,7 @@ static int mdx_find(uint64_t ind, uint64_t cnt, uint64_t *out) {   // → 1 when
     const mdx_ent *e = mdx_slot(ind, cnt); if (e->tag != g_mdx_tag) return 0;
     *out = e->out; return 1;
 }
+static inline uint64_t mdx_pg_bit(uint64_t pg) { return 1ull << ((pg * 0x9e3779b97f4a7c15ull) >> 58); }
 static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
     static id<MTLComputePipelineState> ps; static id<MTL4ArgumentTable> at; static int failed;
     if (failed) return;
@@ -30055,10 +30094,15 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
     if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_sub_serial || g_mdx_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_sub_serial; g_mdx_wr = ~0ull; }
     enum { QMAX = MDX_SLOTS / 4 };
     static struct { mdx_ent *e; uint32_t i, words, isz; uint64_t ib; } q[QMAX]; int nq = 0;   // ib / isz: an indexed draw's index buffer and index size (0: none), for the clamp
-    uint64_t lo = ~0ull, hi = 0;   // the hull of the records and counts taken, for the uniform update check (a plain indirect draw's count address is 0: only its record counts)
-    #define MDX_TAKE(IND, CNT, I, W, IB, IT) do { mdx_ent *e_ = mdx_slot((IND), (CNT)); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag}; g_mdx_n++; \
-        q[nq].e = e_; q[nq].i = (uint32_t)(I); q[nq].ib = (IB); q[nq].isz = (IT) == 0 ? 1u : (IT) == 1 ? 2u : 4u; q[nq++].words = (W); \
-        lo = MIN(lo, (CNT) ? MIN((IND), (CNT)) : (IND)); hi = MAX(hi, MAX((IND) + 4 * (W), (CNT) ? (CNT) + 4 : 0)); } } while (0)
+    // Dual hulls + 64-bit 4 KB page bloom filter for OP_UPDATE_UB overlap rejection with zero false negatives
+    uint64_t lo_rec = ~0ull, hi_rec = 0, lo_cnt = ~0ull, hi_cnt = 0, page_bloom = 0;
+    #define MDX_TAKE(IND, CNT, I, W, IB, IT) do { uint64_t ind_ = (IND), cnt_ = (CNT); uint32_t w_ = (W); mdx_ent *e_ = mdx_slot(ind_, cnt_); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){ind_, cnt_, 0, g_mdx_tag}; g_mdx_n++; \
+        q[nq].e = e_; q[nq].i = (uint32_t)(I); q[nq].ib = (IB); q[nq].isz = (IT) == 0 ? 1u : (IT) == 1 ? 2u : 4u; q[nq++].words = w_; \
+        uint64_t rb_ = w_ ? 4ull * (uint64_t)w_ : 8ull; \
+        if (ind_ < lo_rec) lo_rec = ind_; if (ind_ + rb_ > hi_rec) hi_rec = ind_ + rb_; \
+        uint64_t rp0_ = ind_ >> 12, rp1_ = (ind_ + rb_ - 1) >> 12; page_bloom |= mdx_pg_bit(rp0_); if (rp1_ != rp0_) page_bloom |= mdx_pg_bit(rp1_); \
+        if (cnt_) { if (cnt_ < lo_cnt) lo_cnt = cnt_; if (cnt_ + 4 > hi_cnt) hi_cnt = cnt_ + 4; \
+            uint64_t cp0_ = cnt_ >> 12, cp1_ = (cnt_ + 3) >> 12; page_bloom |= mdx_pg_bit(cp0_); if (cp1_ != cp0_) page_bloom |= mdx_pg_bit(cp1_); } } } while (0)
     if (dw && dw->prim == DM_PRIM_MESH_TASKS) MDX_TAKE(dw->ind, dw->ind, DMSH_MESH_GRID, 0, 0, 2); else if (dw) MDX_TAKE(dw->ind, dw->mdi_cnt, dw->mdi_i, 4, 0, 2); else if (di) MDX_TAKE(di->ind, di->mdi_cnt, di->mdi_i, 5, di->ibuf, di->itype);   // words 0: an indirect mesh draw, keyed by its record alone (i: the mesh grid's limit, mdx.metal); neither: mdx_prescan, only the draws after this one
     if (g_mdx_range && (dw || di)) {
         const p_multi_draw *m = g_mdx_range;
@@ -30075,9 +30119,26 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
         const uint8_t *p; op_hdr h; const void *a;
         for (int guard = 0; guard < 200000 && nq < QMAX && op_next(&cur, &p, &h, &a); guard++) {
             if (h.op == OP_DISPATCH || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B) break;
-            if (h.op == OP_UPDATE_UB) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
-                int hit = 0; for (int k = 0; d < hi && lo < d + n && k < nq && !hit; k++) { const mdx_ent *e = q[k].e; hit = (d < e->ind + 4 * q[k].words && e->ind < d + n) || (e->cnt && d < e->cnt + 4 && e->cnt < d + n); }
-                if (hit) { g_mdx_stop = p; break; } continue; }
+            if (h.op == OP_UPDATE_UB) {
+                uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
+                if (!nq || !n) continue;
+                uint64_t de = d + n;
+                if (de >= d && !(d < hi_rec && lo_rec < de) && !(d < hi_cnt && lo_cnt < de)) continue;
+                uint64_t p0 = d >> 12, p1 = (de - 1) >> 12;
+                if (de > d && p1 >= p0 && p1 - p0 < 8) {
+                    uint64_t mask = 0;
+                    for (uint64_t pg = p0; pg <= p1; pg++) mask |= mdx_pg_bit(pg);
+                    if (!(mask & page_bloom)) continue;
+                }
+                int hit = 0;
+                for (int k = 0; k < nq && !hit; k++) {
+                    const mdx_ent *e = q[k].e;
+                    uint64_t rb = q[k].words ? 4ull * (uint64_t)q[k].words : 8ull;
+                    hit = (d < e->ind + rb && e->ind < de) || (e->cnt && d < e->cnt + 4 && e->cnt < de);
+                }
+                if (hit) { g_mdx_stop = p; break; }
+                continue;
+            }
             p_draw dt; p_draw_idx it; const p_draw *d = h.op == OP_DRAW ? draw_rec(a, h.size, &dt) : NULL; const p_draw_idx *x = h.op == OP_DRAW_IDX ? draw_idx_rec(a, h.size, &it) : NULL;
             if (d && d->prim == DM_PRIM_MESH_TASKS && d->ind) MDX_TAKE(d->ind, d->ind, DMSH_MESH_GRID, 0, 0, 2);
             else if (d && mdx_wanted(d, NULL)) MDX_TAKE(d->ind, d->mdi_cnt, d->mdi_i, 4, 0, 2);
@@ -30093,14 +30154,40 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
     int nj = (nq + 63) & ~63;
     id<MTLBuffer> ab; size_t ao = arena_alloc((size_t)nj * sizeof(mjob) + (size_t)nq * 32, &ab);   // the jobs (padded to whole threadgroups), then the copies 32 bytes apart
     mjob *j = (mjob *)((uint8_t *)ab.contents + ao); uint64_t og = ab.gpuAddress + ao + (uint64_t)nj * sizeof(mjob);
-    memset(j, 0, (size_t)nj * sizeof(mjob));
+    if (nj > nq) memset(j + nq, 0, (size_t)(nj - nq) * sizeof(mjob));
     uint64_t st = icl_on() ? icl_st_gpu() : 0;
-    for (int k = 0; k < nq; k++) { mdx_ent *e = q[k].e; void *mb; uint64_t mo, rg, cg = 0, lim = 0, ig, il;
-        if (!mtl_gpu_addr(e->ind, 4 * (q[k].words ? q[k].words : 2), &mb, &mo, &rg) || (e->cnt && !mtl_gpu_addr(e->cnt, 4, &mb, &mo, &cg))) continue;   // cnt 0: a plain indirect draw (always live)
-        if (q[k].words == 5 && q[k].ib && mtl_gpu_addr_len(q[k].ib, 1, &mb, &mo, &ig, &il) && il > mo) lim = (il - mo) / q[k].isz;   // the indices the index buffer's storage holds from it (as draw_emit's length)
+    uint64_t last_ind_pg = 0, last_ind_pg_gpu = 0; int last_ind_ok = 0;
+    uint64_t last_cnt_a = 0, last_cnt_gpu = 0; int last_cnt_ok = 0;
+    uint64_t last_ib_a = 0, last_ib_lim = 0; uint32_t last_ib_isz = 0; int last_ib_ok = 0;
+    for (int k = 0; k < nq; k++) {
+        mdx_ent *e = q[k].e; void *mb; uint64_t mo, rg = 0, cg = 0, lim = 0, ig, il;
+        uint64_t rec_bytes = 4ull * (uint64_t)(q[k].words ? q[k].words : 2);
+        uint64_t ind_pg = e->ind >> 12;
+        int single_pg = (ind_pg == ((e->ind + rec_bytes - 1) >> 12));
+        if (single_pg && last_ind_ok && ind_pg == last_ind_pg) {
+            rg = last_ind_pg_gpu + (e->ind & 0xfffull);
+        } else {
+            if (!mtl_gpu_addr(e->ind, rec_bytes, &mb, &mo, &rg)) { j[k] = (mjob){0}; continue; }
+            if (single_pg) { last_ind_pg = ind_pg; last_ind_pg_gpu = rg - (e->ind & 0xfffull); last_ind_ok = 1; }
+        }
+        if (e->cnt) {
+            if (last_cnt_ok && e->cnt == last_cnt_a) cg = last_cnt_gpu;
+            else {
+                if (!mtl_gpu_addr(e->cnt, 4, &mb, &mo, &cg)) { j[k] = (mjob){0}; continue; }   // cnt 0: a plain indirect draw (always live)
+                last_cnt_a = e->cnt; last_cnt_gpu = cg; last_cnt_ok = 1;
+            }
+        }
+        if (q[k].words == 5 && q[k].ib) {
+            if (last_ib_ok && q[k].ib == last_ib_a && q[k].isz == last_ib_isz) lim = last_ib_lim;
+            else {
+                if (mtl_gpu_addr_len(q[k].ib, 1, &mb, &mo, &ig, &il) && il > mo) lim = (il - mo) / q[k].isz;   // the indices the index buffer's storage holds from it (as draw_emit's length)
+                last_ib_a = q[k].ib; last_ib_isz = q[k].isz; last_ib_lim = lim; last_ib_ok = 1;
+            }
+        }
         uint32_t id_ = g_icl_id++; if (st && q[k].words) g_icl_info[id_ % ICL_INFO] = (icl_info){e->ind, q[k].ib, atomic_load(&g_cur_frame), g_stat_pass + 1};
         if (!e->cnt) g_icl_plain++;
-        e->out = og + 32 * (uint64_t)k; j[k] = (mjob){rg, cg, e->out, q[k].words ? st : 0, q[k].i, q[k].words, id_, 0, lim}; }
+        e->out = og + 32 * (uint64_t)k; j[k] = (mjob){rg, cg, e->out, q[k].words ? st : 0, q[k].i, q[k].words, id_, 0, lim};
+    }
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:at]; [at setAddress:ab.gpuAddress + ao atIndex:0]; [ce setComputePipelineState:ps];
     [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)nj / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     enc_c_end(ce);
@@ -30116,6 +30203,7 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
 // and submission: a scan taken up to its stop leaves nothing for a second one. Only in a game that has drawn such a multi-draw or an indirect mesh draw (g_mdx_runs): in others the scan
 // would walk each submission's draws for nothing. DM_NVN_MDX_PRESCAN=0 turns it off (its cost or gain: ab with DM_AB). Upstream NXNative a4705fe1
 static void mdx_prescan(void) {
+    if (!g_exec_may_have_mdx) return;
     static uint64_t ep = ~0ull, sub; static int mode = -1; if (mode < 0) mode = sw_mode("DM_NVN_MDX_PRESCAN", 1);
     if (!g_mdx_runs || !sw_on(mode) || (ep == g_mdx_epoch && sub == g_sub_serial)) return;
     ep = g_mdx_epoch; sub = g_sub_serial; g_mdx_pre++;
@@ -34508,7 +34596,7 @@ void mtl_exec(const uint8_t *p) {
         if (g_nlc && !lc_keeps(h.op) && !(h.op == OP_END && (g_ret_n || g_nrest))) lc_land();   // see lc_keeps (a sub-list's or coalesced batch's end continues in the same submission)
         if (g_mrun.n && !geo_mesh_keeps(h.op) && !(h.op == OP_END && g_ret_n)) geo_mesh_flush();   // see geo_mesh_keeps
         switch (h.op) {
-            case OP_END: g_exec_cur = NULL;
+            case OP_END: g_exec_cur = NULL; if (!g_ret_n) g_exec_may_have_mdx = 1;
                 return;   // An end-of-pass triggered outside a list (present / CPU readback etc.) must not scan expired command memory: a null start point means store everything
             case OP_BEGIN: break;
             case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }

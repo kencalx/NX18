@@ -839,7 +839,7 @@ static inline void fg_fill_pyr_uv(fg_me_params *mp, uint32_t sw, uint32_t sh, co
 static id<MTLComputePipelineState> g_fg_me_pso_pyr, g_fg_me_pso_coarse, g_fg_me_pso_refine, g_fg_me_pso_solve, g_fg_me_pso_up_m0, g_fg_me_pso_up, g_fg_me_pso_guard;
 static id<MTLComputePipelineState> g_fg_me_pso_ml_pack, g_fg_me_pso_ml_apply, g_fg_me_pso_mpp_flow;
 static id<MTLComputePipelineState> g_fg_me_pso_ane_pack, g_fg_me_pso_ane_unpack;
-static _Atomic int g_fg_ane_state;   // 0 uninit, 1 loading, 2 ready, -1 disabled/failed
+static _Atomic int g_fg_ane_state;   // 0 uninit, 1 loading, 2 ready, 3 unloading, -1 disabled/failed
 static nvn_ane_model_t *g_fg_ane_model;
 static dispatch_queue_t g_fg_ane_q;
 static id<MTLBuffer> g_fg_ane_in[2], g_fg_ane_out[2];
@@ -880,6 +880,27 @@ static void fg_ane_load_async(void) {
         g_fg_ane_model = m;
         atomic_store(&g_fg_ane_state, 2);
         MLOG("frame generation ANE: FgAneFlowNet (w6_pal, [1,6,135,240]->[1,3,135,240]) ready on dedicated ANE (%.1f ms)", (now_ns() - t0) / 1e6);
+    } });
+}
+
+static void fg_ane_trim_model(void) {
+    if (!g_fg_ane_q) return;
+    int expected = 2;
+    if (!atomic_compare_exchange_strong_explicit(&g_fg_ane_state, &expected, 3,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        return;
+    }
+    dispatch_async(g_fg_ane_q, ^{ @autoreleasepool {
+        if (!atomic_load_explicit(&g_fg_ane_busy[0], memory_order_acquire) &&
+            !atomic_load_explicit(&g_fg_ane_busy[1], memory_order_acquire) &&
+            g_fg_ane_model) {
+            if (nvn_ane_free) nvn_ane_free(g_fg_ane_model);
+            g_fg_ane_model = NULL;
+            atomic_store_explicit(&g_fg_ane_state, 0, memory_order_release);
+            MLOG("frame generation ANE: FgAneFlowNet unloaded on background trim (will reload from cache on demand)");
+        } else {
+            atomic_store_explicit(&g_fg_ane_state, g_fg_ane_model ? 2 : 0, memory_order_release);
+        }
     } });
 }
 
@@ -1035,7 +1056,13 @@ static uint64_t g_fg_me_prev_ticket;
 static _Atomic int g_fg_cut_reset, g_fg_me_prev_still;
 static _Atomic uint64_t g_fg_me_runs, g_fg_me_cuts;
 static int fg_me_init(void) {
-    if (g_fg_me_init_state) return g_fg_me_init_state == 1;
+    if (g_fg_me_init_state) {
+        if (g_fg_me_init_state == 1 && g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack &&
+            fg_ane_on() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 0) {
+            fg_ane_load_async();
+        }
+        return g_fg_me_init_state == 1;
+    }
     if (!g_dev) return 0;
     NSError *e = nil;
     id<MTLLibrary> lib = host_msl_lib(g_dev, "framegen", &e);
@@ -1558,6 +1585,7 @@ static void fg_trim(int level, uint64_t fence) {
         busy = fg_gen_in_flight(g_fg_bg_wait_ns);
         b = fg_ring_release(busy ? g_fence + 1 : fence, &n);
         held = fg_link_held(); lb = !held ? 0 : busy ? -1 : fg_link_release();
+        if (!busy) fg_ane_trim_model();
         pthread_mutex_unlock(&g_fg_res_mu);
     } else b = fg_ring_release(fence, &n);
     if (lb < 0) atomic_store(&g_fg_trim_req, gn + 1);   // fg_idle_tick says what it lets go

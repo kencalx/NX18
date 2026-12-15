@@ -756,11 +756,11 @@ class TestW47OunceMtl4DietStatic(unittest.TestCase):
             'render-target heaps waiting %d (%.1f MB), upload staging blocks %d (%.1f MB), '
             'packaged-texture spares %d (%.1f MB), feedback snapshots %d (%.1f MB), '
             'render-target shadows %d (%.1f MB), per-frame arena blocks %d (%.1f MB), '
-            'kept vertex conversions %d (%.1f MB), "',
+            'kept vertex conversions %d (%.1f MB), unheld shared textures %u (%.1f MB), "',
             src,
         )
         self.assertIn("int nnsc = 0; uint64_t bnsc = ns_copy_trim(0, fence, &nnsc);", src)
-        self.assertIn("uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc + bnsc;", src)
+        self.assertIn("uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc + bnsc + bsi;", src)
 
     def test_encode_args_and_sh_lists_contracts(self):
         src = NVN_MTL_M.read_text(encoding="utf-8", errors="replace")

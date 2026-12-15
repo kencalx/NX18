@@ -251,7 +251,8 @@ static void family_pcm_usage(void) {
     CHECK(m[0].heap && m[0].heap==m[1].heap && m[2].heap && m[2].heap==m[3].heap,"each family shares one heap whatever pass-as-compute gives its sizes alone");
     CHECK(!!(m[1].usage&MTLTextureUsageShaderWrite)==(pcm && nc) && !!(m[0].usage&MTLTextureUsageShaderWrite)==(pcm && nc),
           "a family over DM_NVN_PCM_MAXPX: no member is shader-writable (with DM_NVN_FAMILY_NOCOMPRESS=1 every one is, when pass-as-compute is on)");
-    CHECK(!!(m[2].usage&MTLTextureUsageShaderWrite)==pcm && !!(m[3].usage&MTLTextureUsageShaderWrite)==pcm,"a family within DM_NVN_PCM_MAXPX: every member is shader-writable when pass-as-compute is on");
+    int small_sw = pcm && (nc || m[2].compressionType != MTLTextureCompressionTypeLossy);
+    CHECK(!!(m[2].usage&MTLTextureUsageShaderWrite)==small_sw && !!(m[3].usage&MTLTextureUsageShaderWrite)==small_sw,"a family within DM_NVN_PCM_MAXPX: every member is shader-writable when pass-as-compute is on (unless lossy compression is preferred)");
     for (int i=0;i<4;i++) { m[i]=nil; mtl_tex_release(&a[i]); }
     mtl_alias_drop_pool(&pool); free(mem);
 }
