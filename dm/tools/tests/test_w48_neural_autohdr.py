@@ -998,6 +998,48 @@ int main(int argc, char **argv) { @autoreleasepool {
         float ane_em = region_mean_y(out_neur, W, 624, 464, 656, 496);
         float ane_hud = region_mean_y(out_neur, W, 132, 88, 204, 112);
 
+        // Verify post-dark-skip wake-up (g_ah_force_cut = 1 -> st->cut = 1) does NOT latch do_cut/ANE fallback on subsequent bright frames
+        id<MTLTexture> g_d_enter = run_autohdr_and_present(tex_dark, nil, nil, nil, samp, 3.0f, 1, 0, NULL, NULL);
+        CHECK(g_d_enter != nil, "W50-3 dark transition runs pass to measure dark AutoHdrStat");
+        int entered_dark_skip = 0;
+        for (int df = 0; df < 24 && !entered_dark_skip; df++) {
+            if (run_autohdr_and_present(tex_dark, nil, nil, nil, samp, 3.0f, 1, 0, NULL, NULL) == nil) {
+                entered_dark_skip = 1;
+            }
+        }
+        CHECK(entered_dark_skip, "W50-3 dark-scene skip engaged under ANE mode");
+        id<MTLTexture> g_wake_ane = nil;
+        for (int wf = 0; wf < 6 && !g_wake_ane; wf++) {
+            g_wake_ane = run_autohdr_and_present(tex_em, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+        }
+        CHECK(g_wake_ane != nil, "W50-3 ANE mode wakes cleanly from dark-scene skip with g_ah_force_cut");
+        for (int wait_i = 0; wait_i < 100 && atomic_load(&g_ah_ane_ready_seq) < g_ah_seq; wait_i++) {
+            usleep(2000);
+        }
+        CHECK(atomic_load(&g_ah_ane_ready_seq) >= g_ah_seq, "W50-3 post-wake ANE evaluation completed");
+        uint64_t ane_h_wake0 = atomic_load(&g_ah_ane_hits);
+        uint64_t mpp_d_wake0 = atomic_load(&g_ah_mpp_dispatches);
+        for (int sf = 0; sf < 3; sf++) {
+            id<MTLTexture> g_steady = run_autohdr_and_present(tex_em, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+            CHECK(g_steady != nil, "W50-3 post-wake steady frame produced valid gain texture");
+            for (int wait_i = 0; wait_i < 100 && (atomic_load(&g_ah_ane_busy[0]) || atomic_load(&g_ah_ane_busy[1])); wait_i++) {
+                usleep(1000);
+            }
+        }
+        CHECK(atomic_load(&g_ah_ane_hits) == ane_h_wake0 + 3, "W50-3 all 3 post-wake bright frames hit dedicated ANE (no st->cut latch)");
+        CHECK(atomic_load(&g_ah_mpp_dispatches) == mpp_d_wake0, "W50-3 post-wake bright frames skipped inline GPU autohdr_mpp_gain");
+        // Subtle highlight fluctuation (tex_em -> tex_em_dim) must not falsely trip ANE scene-cut fallback
+        uint64_t ane_h_dim0 = atomic_load(&g_ah_ane_hits);
+        uint64_t mpp_d_dim0 = atomic_load(&g_ah_mpp_dispatches);
+        for (int df = 0; df < 2; df++) {
+            run_autohdr_and_present(tex_em_dim, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);
+            for (int wait_i = 0; wait_i < 100 && (atomic_load(&g_ah_ane_busy[0]) || atomic_load(&g_ah_ane_busy[1])); wait_i++) {
+                usleep(1000);
+            }
+        }
+        CHECK(atomic_load(&g_ah_ane_hits) == ane_h_dim0 + 2, "W50-3 moderate highlight change keeps hitting dedicated ANE");
+        CHECK(atomic_load(&g_ah_mpp_dispatches) == mpp_d_dim0, "W50-3 moderate highlight change skips inline GPU autohdr_mpp_gain");
+
         // Verify P5R/P4G 2D portrait zero-blotch invariance under steady-state ANE execution (fresh scene cut -> settle -> ANE hit)
         autohdr_neural_trim(1);
         run_autohdr_and_present(tex_torture, dst, rps_edr_neural, rps_edr, samp, 3.0f, 1, 0, out_neur, NULL);

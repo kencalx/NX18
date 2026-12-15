@@ -1300,6 +1300,106 @@ static void pending_clear_case(NvProg *pr) {
     mtl_tex_release(&source);
     printf("snapshot after a waiting clear: %s\n", before == failed ? "PASS" : "FAIL");
 }
+// Ounce+ 1.5x scaled target (4x4 guest, 6x6 Metal): scr_proof compares against guest 1x viewport (4x4) and fpos_proof compares against guest 1/4 when the shader has support_buffer
+static void ounce_tile_case(const char *dir) {
+    int before = failed; NSString *d = @(dir);
+    g_msl_dir = d;
+    NSData *fj = [NSData dataWithContentsOfFile:[d stringByAppendingPathComponent:@"facts.json"]];
+    NSDictionary *facts = fj ? [NSJSONSerialization JSONObjectWithData:fj options:0 error:nil] : nil;
+    NSData *pj = [NSData dataWithContentsOfFile:[d stringByAppendingPathComponent:@"pos.json"]];
+    NSDictionary *pfacts = pj ? [NSJSONSerialization JSONObjectWithData:pj options:0 error:nil] : nil;
+    id<MTLLibrary> vl = lib_file([d stringByAppendingPathComponent:@"fb_vs.metal"]);
+    id<MTLLibrary> fl = lib_file([d stringByAppendingPathComponent:@"fb_fs.metal"]);
+    id<MTLLibrary> pfl = lib_file([d stringByAppendingPathComponent:@"fb_pos.metal"]);
+    CHECK(facts && pfacts && vl && fl && pfl, "Ounce+ tile fixtures compile");
+    if (!facts || !pfacts || !vl || !fl || !pfl) return;
+
+    // 1. Projective screen-varying proof (scr_proof) with 4x4 guest target backed by 6x6 Metal texture
+    NvProg *pr = [NvProg new]; NvShader *vs = [NvShader new], *fs = [NvShader new]; pr->sh[0] = vs; pr->sh[1] = fs;
+    vs->stage = 0; strcpy(vs->key, "0123456789abcdef_b"); vs->fn = t4_fn(vl, @"main0"); vs->rf.pos_attr = -1;
+    for (NSNumber *k in facts[@"screen"]) vs->rf.scr_locn |= 1u << k.intValue;
+    fs->stage = 1; strcpy(fs->key, "fedcba9876543210_b"); fs->fn = t4_fn(fl, @"main0");
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+    nvn_refl_fc *fmt = nvn_refl_fcw(&fs->rf);
+    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fmt->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fmt->fc_locn[i] = (uint8_t)[c[@"varying_locn"] intValue]; if ([c[@"proj"] intValue]) fs->rf.fc_proj |= 1u << i; }
+    for (NSDictionary *o in facts[@"outputs"]) fs->rf.fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    fs->rf.color_known = 1; fs->rf.color_mask = 1;
+
+    tex_t s_scr = {.magic=MAGIC('T','E','X',0), .serial=99794};
+    s_scr.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    MTLTextureDescriptor *td = tex_desc(&s_scr, 0); td.width = 6; td.height = 6; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t_scr = [g_dev newTextureWithDescriptor:td];
+    CHECK(t_scr != nil, "Ounce+ 6x6 RGBA8 scaled target created");
+    if (!t_scr) return;
+    res_add(t_scr); mtl_tex_init(&s_scr); serial_put(s_scr.serial, t_scr);
+    mtl_reg_tex(663, &s_scr, NULL);
+
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &s_scr; S.tex[1][0] = 663; S.chmask.mask = 0xffffffffu;
+    S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 4; S.vp[0][3] = 4;
+    clear(MTLClearColorMake(1, 0, 0, 1));
+    CHECK(g_pass.tw == 6 && g_pass.th == 6 && g_pass.gw == 4 && g_pass.gh == 4, "Ounce+ pass tracks 6x6 Metal dims and 4x4 guest dims");
+    uint64_t tiles0 = g_fb_tile_draws;
+    fb_prepare(pr);
+    for (uint64_t t0 = bp_now(); bp_now() - t0 < TP_WAIT_NS;) { os_unfair_lock_lock(&g_fb_tp_lock); int done = 1; for (int k = 0; k < g_fb_tp_n; k++) done &= g_fb_tp[k].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
+    if (g_fb_tseq != g_draw_seq) { g_fb_bar++; clear(MTLClearColorMake(1, 0, 0, 1)); fb_prepare(pr); }
+    CHECK(g_enc != nil && g_fb_n == 0 && g_fb_tseq == g_draw_seq && g_fb_tile_draws > tiles0,
+          "Ounce+ 1.5x target passes scr_proof with 4x4 guest viewport (reads tile, pass stays open)");
+    S.vp[0][2] = 2; g_fb_bar++;
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_tseq != g_draw_seq,
+          "Ounce+ 1.5x target still rejects mismatched 2x4 guest viewport");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "Ounce+ scr_proof submission completed");
+    mtl_tex_release(&s_scr);
+
+    // 2. Pixel-position proof (fpos_proof) with 4x4 guest RG8 target backed by 6x6 Metal texture
+    NvProg *ppr = [NvProg new]; NvShader *pfs = [NvShader new]; ppr->sh[0] = vs; ppr->sh[1] = pfs;
+    pfs->stage = 1; strcpy(pfs->key, "fedcba9876543211_b"); pfs->fn = t4_fn(pfl, @"main0");
+    pfs->rf.nb = 2;
+    pfs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+    pfs->rf.b[1] = (nvn_rbind){.kind=NVN_RB_SUPPORT, .reg=0, .aid=1};
+    nvn_refl_fc *pfmt = nvn_refl_fcw(&pfs->rf);
+    for (NSDictionary *c in pfacts[@"calls"]) { int i = pfs->rf.nfc++; NSArray *f = c[@"frag_pos"]; pfmt->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; pfmt->fc_locn[i] = 0xff;
+        if (f.count == 2) { pfs->rf.fc_fpos |= 1u << i; for (int q = 0; q < 2; q++) pfmt->fc_scale[i][q] = (uint32_t)([f[q][0] intValue] << 16 | [f[q][1] intValue] << 2 | [f[q][2] intValue]); } }
+    for (NSDictionary *o in pfacts[@"outputs"]) pfs->rf.fo_color[pfs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    pfs->rf.color_known = 1; pfs->rf.color_mask = 1;
+
+    tex_t s_fpos = {.magic=MAGIC('T','E','X',0), .serial=99793};
+    s_fpos.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RG8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    MTLTextureDescriptor *ptd = tex_desc(&s_fpos, 0); ptd.width = 6; ptd.height = 6; ptd.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t_fpos = [g_dev newTextureWithDescriptor:ptd];
+    CHECK(t_fpos != nil, "Ounce+ 6x6 RG8 scaled target created");
+    if (!t_fpos) return;
+    res_add(t_fpos); mtl_tex_init(&s_fpos); serial_put(s_fpos.serial, t_fpos);
+    mtl_reg_tex(664, &s_fpos, NULL);
+
+    float *mem = NULL; if (posix_memalign((void **)&mem, (size_t)getpagesize(), (size_t)getpagesize())) abort();
+    memset(mem, 0, (size_t)getpagesize());
+    mem[24] = mem[25] = 0.25f;   // 1/4 guest scale
+    mtl_pool_add(mem, (uint64_t)getpagesize());
+
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &s_fpos; S.tex[1][0] = 664; S.chmask.mask = 0xffffffffu;
+    S.ubo[1][0] = (p_bind_buf){.stage=1, .index=0, .addr=(uint64_t)mem, .size=256};
+    S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 4; S.vp[0][3] = 4;
+    clear(MTLClearColorMake(1, 0, 0, 1));
+    uint64_t ftiles0 = g_fb_tile_draws;
+    fb_prepare(ppr);
+    for (uint64_t t0 = bp_now(); bp_now() - t0 < TP_WAIT_NS;) { os_unfair_lock_lock(&g_fb_tp_lock); int done = 1; for (int k = 0; k < g_fb_tp_n; k++) done &= g_fb_tp[k].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
+    if (g_fb_tseq != g_draw_seq) { g_fb_bar++; clear(MTLClearColorMake(1, 0, 0, 1)); fb_prepare(ppr); }
+    CHECK(g_enc != nil && g_fb_n == 0 && g_fb_tseq == g_draw_seq && g_fb_tile_draws > ftiles0,
+          "Ounce+ 1.5x target with support_buffer passes fpos_proof for 1/4 guest scale");
+    // Without support_buffer, 1/4 does not match 6x6 Metal target -> must fall back to snapshot
+    pfs->rf.nb = 1; g_fb_bar++;
+    fb_prepare(ppr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_tseq != g_draw_seq,
+          "Ounce+ 1.5x target without support_buffer rejects 1/4 scale against 6x6 Metal dims");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "Ounce+ fpos_proof submission completed");
+    mtl_tex_release(&s_fpos); mtl_pool_del(mem); mtl_drain(); free(mem);
+    printf("feedback Ounce+ 1.5x tile read: %s\n", before == failed ? "PASS" : "FAIL");
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_NVN_GPU_TS", "segment", 1);
     mtl_init(); NSError *error = nil;
@@ -1356,7 +1456,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (pipeline) slot_case(pr, pipeline, 3, 3);
     image_view_case(pr);
     swizzle_case();
-    if (argc == 2) { tile_case(argv[1]); fpos_case(argv[1]); om_case(argv[1]); ndc_case(argv[1]); tiled_case(argv[1]); }
+    if (argc == 2) { tile_case(argv[1]); fpos_case(argv[1]); ounce_tile_case(argv[1]); om_case(argv[1]); ndc_case(argv[1]); tiled_case(argv[1]); }
     pool_depth_case();
     reuse_tables_case();
     spare_tables_case();

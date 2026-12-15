@@ -128,13 +128,17 @@ static _Atomic uint64_t g_ah_ane_fallbacks;
 static _Atomic int g_ah_ane_state;   // 0 uninit, 1 loading, 2 ready, -1 disabled/failed
 static nvn_ane_model_t *g_ah_ane_model;
 static dispatch_queue_t g_ah_ane_q;
+static dispatch_queue_t g_ah_ane_load_q;
 static id<MTLBuffer> g_ah_ane_in[2];
 static id<MTLBuffer> g_ah_ane_out[2];
 static uint64_t g_ah_ane_seq[2];
 static _Atomic int g_ah_ane_busy[2];
 static _Atomic int g_ah_ane_ready_slot = -1;
+static _Atomic uint64_t g_ah_ane_ready_seq;
 static _Atomic uint64_t g_ah_ane_gen;
 static int g_ah_ane_next_slot;
+static uint64_t g_ah_ane_cut_seq;
+static uint64_t g_ah_ane_last_stat_seq;
 static uint32_t g_ah_ane_prev_luma_q10;
 static uint32_t g_ah_ane_prev_hi_q10;
 static int g_ah_ane_has_luma;
@@ -167,10 +171,14 @@ static void autohdr_ane_init_locked(void) {
     int z = 0;
     if (!atomic_compare_exchange_strong(&g_ah_ane_state, &z, 1)) return;
     if (!g_ah_ane_q) {
-        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
-        g_ah_ane_q = dispatch_queue_create("nx18.autohdr.ane", attr);
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        g_ah_ane_q = dispatch_queue_create("nx18.autohdr.ane.eval", attr);
     }
-    dispatch_async(g_ah_ane_q, ^{ @autoreleasepool {
+    if (!g_ah_ane_load_q) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        g_ah_ane_load_q = dispatch_queue_create("nx18.autohdr.ane.load", attr);
+    }
+    dispatch_async(g_ah_ane_load_q, ^{ @autoreleasepool {
         uint64_t t0 = now_ns();
         nvn_ane_model_t *m = nvn_ane_load_mlmodelc("autohdr", AUTOHDR_ANE_PKG_HASH, k_autohdr_ane_files, AUTOHDR_ANE_PKG_FILE_COUNT);
         if (!m) {
@@ -572,12 +580,14 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
     if (atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) != 2) return;
     id<MTLBuffer> in_b = nil, out_b = nil;
     int target_slot = -1;
+    uint64_t eval_seq = 0;
     uint64_t gsnap = 0;
     nvn_ane_model_t *am = NULL;
     os_unfair_lock_lock(&g_ah_lk);
     for (int s = 0; s < 2; s++) {
         if (g_ah_ane_seq[s] && g_ah_ane_seq[s] <= slot_seq) {
             target_slot = s;
+            eval_seq = g_ah_ane_seq[s];
             g_ah_ane_seq[s] = 0;
             in_b = g_ah_ane_in[s];
             out_b = g_ah_ane_out[s];
@@ -595,6 +605,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
                 if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
                     nvn_ane_eval_f16(am, in_b.contents, ish, out_b.contents, osh)) {
                     if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap) {
+                        atomic_store_explicit(&g_ah_ane_ready_seq, eval_seq, memory_order_relaxed);
                         atomic_store_explicit(&g_ah_ane_ready_slot, target_slot, memory_order_release);
                     }
                 }
@@ -712,7 +723,10 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
     pm->gw = (uint32_t)gw;
     pm->gh = (uint32_t)gh;
     int do_cut = (!live) || g_ah_force_cut || !g_ah_have_valid;
-    int ane_scene_jump = 0;
+    if (live && do_cut) {
+        g_ah_ane_cut_seq = g_ah_seq + 1;
+        g_ah_ane_has_luma = 0;
+    }
     if (want_ane && g_ah_stat_buf) {
         int best_s = -1;
         uint64_t best_q = 0;
@@ -722,7 +736,8 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
                 best_s = s;
             }
         }
-        if (best_s >= 0) {
+        if (best_s >= 0 && best_q > g_ah_ane_last_stat_seq) {
+            g_ah_ane_last_stat_seq = best_q;
             const autohdr_stat_t *st = (const autohdr_stat_t *)((const uint8_t *)g_ah_stat_buf.contents + (size_t)best_s * AUTOHDR_STAT_STRIDE);
             if (st->total_cnt > 0u) {
                 uint32_t mean_q10 = st->sum_luma_q10 / st->total_cnt;
@@ -732,9 +747,8 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
                     if (ldiff < 0) ldiff = -ldiff;
                     int hdiff = (int)hi_q10 - (int)g_ah_ane_prev_hi_q10;
                     if (hdiff < 0) hdiff = -hdiff;
-                    if (ldiff > 140 || hdiff > 35 || st->cut) {
-                        ane_scene_jump = 1;
-                        do_cut = 1;
+                    if ((ldiff > 143 || hdiff > 184) && best_q > g_ah_ane_cut_seq) {
+                        g_ah_ane_cut_seq = best_q;
                     }
                 }
                 g_ah_ane_prev_luma_q10 = mean_q10;
@@ -749,14 +763,19 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
     int ane_pack_slot = -1;
     int ane_use_slot = -1;
     if (ane_active) {
-        int cand = g_ah_ane_next_slot & 1;
-        if (!atomic_load_explicit(&g_ah_ane_busy[cand], memory_order_acquire)) {
-            ane_pack_slot = cand;
-            g_ah_ane_next_slot = cand ^ 1;
-        }
         int rslot = atomic_load_explicit(&g_ah_ane_ready_slot, memory_order_acquire);
-        if (rslot >= 0 && rslot < 2 && !do_cut && !ane_scene_jump) {
+        uint64_t rseq = atomic_load_explicit(&g_ah_ane_ready_seq, memory_order_acquire);
+        if (rslot >= 0 && rslot < 2 && !do_cut && rseq > 0 && rseq >= g_ah_ane_cut_seq) {
             ane_use_slot = rslot;
+        }
+        int pref = (rslot >= 0 && rslot < 2) ? (rslot ^ 1) : (g_ah_ane_next_slot & 1);
+        if (!atomic_load_explicit(&g_ah_ane_busy[pref], memory_order_acquire)) {
+            ane_pack_slot = pref;
+        } else if (!atomic_load_explicit(&g_ah_ane_busy[pref ^ 1], memory_order_acquire)) {
+            ane_pack_slot = pref ^ 1;
+        }
+        if (ane_pack_slot >= 0) {
+            g_ah_ane_next_slot = ane_pack_slot ^ 1;
         }
     }
     pm->ml_stride = (uint32_t)(ane_active ? AUTOHDR_GRID_W : (g_ah_ml_stride ? g_ah_ml_stride : ((gw + 63ul) & ~63ul)));
@@ -1017,11 +1036,14 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
     if (g_ah_ml_heap) { res_remove(g_ah_ml_heap); g_ah_ml_heap = nil; dropped = 1; }
     atomic_fetch_add_explicit(&g_ah_ane_gen, 1, memory_order_acq_rel);
     atomic_store_explicit(&g_ah_ane_ready_slot, -1, memory_order_release);
+    atomic_store_explicit(&g_ah_ane_ready_seq, 0, memory_order_release);
     for (int s = 0; s < 2; s++) {
         g_ah_ane_seq[s] = 0;
         if (g_ah_ane_in[s]) { res_remove(g_ah_ane_in[s]); g_ah_ane_in[s] = nil; dropped = 1; }
         if (g_ah_ane_out[s]) { res_remove(g_ah_ane_out[s]); g_ah_ane_out[s] = nil; dropped = 1; }
     }
+    g_ah_ane_cut_seq = 0;
+    g_ah_ane_last_stat_seq = 0;
     g_ah_ane_has_luma = 0;
     for (int i = 0; i < AUTOHDR_TOTAL_SLOTS; i++) {
         if (g_ah_ml_in_ten[i]) { res_remove(g_ah_ml_in_ten[i]); g_ah_ml_in_ten[i] = nil; dropped = 1; }

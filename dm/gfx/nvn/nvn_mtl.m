@@ -13357,9 +13357,9 @@ static int g_geo_omit_colors, g_enc_geo_nocolor; static uint64_t g_geo_joined;  
 // The render area of the open pass (0: its whole attachments). A draw pass on a very large target that loads what it keeps can stop at the far corner of its scissor: the GPU then does not load and store what lies beyond,
 // which keeps its contents. Splatoon Raiders' 6400x6400 ink map, each stamp's pass scissored to 1952x2940 at (0, 3460): about 0.95 → 0.32 ms a pass. Only the draw path opens such a pass, only from targets of 16 M pixels, and only when
 // the area is at most half of it; a draw whose scissor leaves the area, and anything else that needs the pass (rp_begin), ends it first. DM_NVN_RP_AREA=0 turns it off
-static NSUInteger g_rp_aw, g_rp_ah; static void rt_dims(NSUInteger *tw, NSUInteger *th);
+static NSUInteger g_rp_aw, g_rp_ah; static void rt_dims(NSUInteger *tw, NSUInteger *th); static void rt_dims_scale(NSUInteger *tw, NSUInteger *th, double *sx, double *sy);
 static int rpa_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RP_AREA"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_RP_AREA=0: passes on very large targets cover the whole target"); } return v; }
-static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph);   // the area: the scissors of the draws that can stay in the pass (below, after the command cursor)
+static int rpa_scan(NSUInteger tw, NSUInteger th, double sx, double sy, NSUInteger *pw, NSUInteger *ph);   // the area: the scissors of the draws that can stay in the pass (below, after the command cursor)
 static int g_rp_whole;   // the pass about to open must cover the whole target (rp_begin)
 static int g_rt_merged;         // The current pass has already been continued (at least one same-target SetRenderTargets was merged in)
 static int g_rt_sub;            // the game's targets are a leading part of the open pass's (g_rt_super): the pass goes on with the others attached and unwritten (rt_prefix, DM_NVN_RT_SUBSET)
@@ -14152,9 +14152,9 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     g_rp_aw = g_rp_ah = 0;
     if (rpa_on() && !g_rp_whole && !clear_only && R.has_sc && !g_rp_layered && !R.clear_d && !R.clear_s && !R.clear_sm && !fam_san_d && !fam_san_s) {
         int cl = 0; for (int i = 0; i < 8; i++) cl |= R.clear_c[i] | fam_san_c[i];
-        NSUInteger tw = 0, th = 0; if (!cl) rt_dims(&tw, &th);
+        NSUInteger tw = 0, th = 0; double rsx = 1.0, rsy = 1.0; if (!cl) rt_dims_scale(&tw, &th, &rsx, &rsy);
         if (tw * th >= (1u << 24)) { NSUInteger w = 0, h = 0;
-            if (rpa_scan(tw, th, &w, &h)) { pd.renderTargetWidth = w; pd.renderTargetHeight = h; g_rp_aw = w; g_rp_ah = h; } } }
+            if (rpa_scan(tw, th, rsx, rsy, &w, &h)) { pd.renderTargetWidth = w; pd.renderTargetHeight = h; g_rp_aw = w; g_rp_ah = h; } } }
     if (dm_game_aspect() > 0 && R.rt.n >= 1 && R.rt.color[0]) {   // Ultrawide's camera: which target is the final picture (nvn_aspect.h)
         id<MTLTexture> c = pd.colorAttachments[0].texture; uint64_t ser = R.rt.color[0]->serial; uint32_t span = 0, ww = 0; int win = nvn_aspect_is_win(&g_aspect_wins, ser, &span, &ww);
         nvn_aspect_canvas_pass(&g_aspect_canvas, ser, win, span, ww, c && nvn_aspect_canvas_candidate(c.width, c.height, (unsigned)pd.colorAttachments[0].level,
@@ -14396,7 +14396,9 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
             NSUInteger dtw = dt.width, dth = dt.height;
             long rx0 = 0, ry0 = 0, rx1 = (long)dtw, ry1 = (long)dth;
             if (R.has_sc) {
-                long sx0 = R.sc.x, sy0 = R.sc.y, sx1 = (long)R.sc.x + R.sc.w, sy1 = (long)R.sc.y + R.sc.h;
+                double fgsx = g_pass.sx > 0 ? g_pass.sx : 1.0, fgsy = g_pass.sy > 0 ? g_pass.sy : 1.0;
+                long sx0 = lround((double)R.sc.x * fgsx), sy0 = lround((double)R.sc.y * fgsy);
+                long sx1 = lround((double)((long)R.sc.x + R.sc.w) * fgsx), sy1 = lround((double)((long)R.sc.y + R.sc.h) * fgsy);
                 if (sx0 > rx0) rx0 = sx0;
                 if (sy0 > ry0) ry0 = sy0;
                 if (sx1 < rx1) rx1 = sx1;
@@ -14432,6 +14434,19 @@ static void rt_dims(NSUInteger *tw, NSUInteger *th) {
     }
     if (!t0 && R.rt.depth) { t0 = tex_mtl(R.rt.depth); level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
     *tw = t0 ? mip_extent(t0.width, level) : 16384; *th = t0 ? mip_extent(t0.height, level) : 16384;   // no targets: an attachment-less pass can be up to 16384 (bare_dims)
+}
+static void rt_dims_scale(NSUInteger *tw, NSUInteger *th, double *sx, double *sy) {
+    id<MTLTexture> t0 = nil; const tex_t *rt_tex = NULL; NSUInteger level = 0;
+    for (int i = 0; i < R.rt.n && i < 8 && !t0; i++) if (R.rt.color[i]) {
+        t0 = tex_mtl(R.rt.color[i]); rt_tex = R.rt.color[i]; level = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
+    }
+    if (!t0 && R.rt.depth) { t0 = tex_mtl(R.rt.depth); rt_tex = R.rt.depth; level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
+    *tw = t0 ? mip_extent(t0.width, level) : 16384; *th = t0 ? mip_extent(t0.height, level) : 16384;
+    if (t0 && rt_tex && __builtin_expect(g_native_scale > 1.0f, 0)) {
+        *sx = tex_scale_x(rt_tex, t0); *sy = tex_scale_y(rt_tex, t0);
+    } else {
+        *sx = 1.0; *sy = 1.0;
+    }
 }
 // rt_dims for draw_'s empty-scissor check alone. DM_NVN_SC_ORIGIN (on by default; =0 as before): a scissor that starts at or before the target's origin is empty only by its own
 // extent, as the target is at least one pixel each way, so the target's texture is not looked up for it and the check gets the largest size (16384, as rt_dims gives with no
@@ -16292,7 +16307,7 @@ static void tex_idle_commit(void) {   // mtl_sub_commit, submit thread, before t
             id o = (__bridge id)v; uint64_t z = tidle_bytes(o);
             if (!z && ![o isKindOfClass:[NvPkg class]] && !obj_is_tex(o)) continue;   // not a texture
             NvPkg *pk = [o isKindOfClass:[NvPkg class]] ? (NvPkg *)o : nil; id<MTLTexture> tx = pk ? pk->tex : obj_is_tex(o) ? (id<MTLTexture>)o : nil;
-            int kd = tx && (tx.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) ? TK_TARGET : pk ? TK_STORE : TK_OTHER;
+            int kd = tx && ((tx.usage & MTLTextureUsageRenderTarget) || ((tx.usage & MTLTextureUsageShaderWrite) && !(pk && pk->direct_pkg && !pk->gw_lost && !pk->stored))) ? TK_TARGET : pk ? TK_STORE : TK_OTHER;
             ta.all_n++; ta.all_b += z; ta.kn[kd]++; ta.kb[kd] += z; ta.n[why]++; ta.b[why] += z;
         }
         if (why != TW_OK) continue;
@@ -27487,8 +27502,15 @@ static int rtsub_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_
 // commands that only change draw state, a SetRenderTargets of the same targets (or of their leading ones, DM_NVN_RT_SUBSET) and a deferred uniform update; anything else ends it,
 // as it may end the pass. Reading too far only widens the area (a draw outside it ends the pass first either way), so the rules need not be the replay's exactly.
 // → 1 with the area when it is at most half the target; 0 = the whole target
-static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph) {
-    NSUInteger w = MIN(tw, (NSUInteger)MAX((long)R.sc.x + R.sc.w, 1)), h = MIN(th, (NSUInteger)MAX((long)R.sc.y + R.sc.h, 1));
+static inline NSUInteger rpa_sc_end(long pos, int ext, double s, NSUInteger lim) {
+    long end = pos + ext;
+    if (end <= 1) return 1;
+    long sc_end = s != 1.0 ? lround((double)end * s) : end;
+    if (sc_end < 1) sc_end = 1;
+    return MIN(lim, (NSUInteger)sc_end);
+}
+static int rpa_scan(NSUInteger tw, NSUInteger th, double sx, double sy, NSUInteger *pw, NSUInteger *ph) {
+    NSUInteger w = rpa_sc_end((long)R.sc.x, R.sc.w, sx, tw), h = rpa_sc_end((long)R.sc.y, R.sc.h, sy, th);
     if (w * h * 2 > tw * th) return 0;
     if (g_fsp_pass || !g_exec_next || g_ret_n > 8) { *pw = w; *ph = h; return 1; }
     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
@@ -27500,7 +27522,7 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
         switch (hq.op) {
             case OP_SCISSOR: sc = *(const p_scissor *)aq; break;
             case OP_DRAW: case OP_DRAW_IDX: {
-                NSUInteger dw = MIN(tw, (NSUInteger)MAX((long)sc.x + sc.w, 1)), dh = MIN(th, (NSUInteger)MAX((long)sc.y + sc.h, 1));
+                NSUInteger dw = rpa_sc_end((long)sc.x, sc.w, sx, tw), dh = rpa_sc_end((long)sc.y, sc.h, sy, th);
                 if (dw > w) w = dw;
                 if (dh > h) h = dh;
                 if (w * h * 2 > tw * th) return 0;
@@ -28289,7 +28311,7 @@ static struct { pso_key k; id<MTLRenderPipelineState> ps; int done; } g_fb_tp[FB
 // instructions). DM_NVN_FB_TILE_EARLY=0: those draws take snapshots, as before. NX 18: on by default on the Mac only. On an iPhone the planned tile reads and the re-opened
 // pass (one that differs) have not been measured, while Breath of the Wild and Tears of the Kingdom draw correctly with the snapshots, so it stays off there until a Breath of the
 // Wild battery A/B (DM_NVN_FB_TILE_EARLY=1 on, =0 off, unset the platform's default), as DM_NVN_PASS_SPLIT does
-typedef struct { uint32_t cfmt[8], dfmt, sfmt, samples, tw, th; } fb_pinfo;
+typedef struct { uint32_t cfmt[8], dfmt, sfmt, samples, tw, th, gw, gh; } fb_pinfo;
 static struct { uint64_t key; fb_pinfo pi; uint8_t ok, fails; } g_fb_el[64];
 static uint64_t g_fb_early_seq, g_fb_learn_seq, g_fb_early_key, g_fb_early_n, g_fb_early_miss; static int g_fb_noearly;
 static int fb_early_on(void) {
@@ -28309,7 +28331,7 @@ static uint64_t fb_early_keyof(NvProg *pr) {
 #undef FB_MIX
     return h ? h : 1;
 }
-static void fb_pinfo_now(fb_pinfo *pi) { memset(pi, 0, sizeof *pi); memcpy(pi->cfmt, g_pass.cfmt, sizeof pi->cfmt); pi->dfmt = g_pass.dfmt; pi->sfmt = g_pass.sfmt; pi->samples = g_pass.samples; pi->tw = (uint32_t)g_pass.tw; pi->th = (uint32_t)g_pass.th; }
+static void fb_pinfo_now(fb_pinfo *pi) { memset(pi, 0, sizeof *pi); memcpy(pi->cfmt, g_pass.cfmt, sizeof pi->cfmt); pi->dfmt = g_pass.dfmt; pi->sfmt = g_pass.sfmt; pi->samples = g_pass.samples; pi->tw = (uint32_t)g_pass.tw; pi->th = (uint32_t)g_pass.th; pi->gw = (uint32_t)(g_pass.gw ? g_pass.gw : g_pass.tw); pi->gh = (uint32_t)(g_pass.gh ? g_pass.gh : g_pass.th); }
 // After rp_begin_ex opened the pass of a draw fb_tile_plan met with none open. 0: the draw planned a tile read for a pass that is not this one (the caller goes back to a snapshot)
 static int fb_early_after(void) {
     if (g_fb_learn_seq == g_draw_seq) { g_fb_learn_seq = 0; __typeof__(g_fb_el[0]) *e = &g_fb_el[g_fb_early_key & 63];
@@ -28472,6 +28494,7 @@ static int fb_tile_plan(NvProg *pr, uint32_t wm, uint64_t tile[4], uint16_t rt_a
     }
     if (atest_on() || lop_on() || pi.samples > 1 || S.rast_discard || geo_drawing() || ms_fs_override(fs)) return 0;
     NSUInteger W = pi.tw, H = pi.th;
+    NSUInteger GW = pi.gw ? pi.gw : W, GH = pi.gh ? pi.gh : H;
     int fx[32]; for (int i = 0; i < 32; i++) fx[i] = -1; uint8_t fbmask = 0;
     const uint8_t *tlist; int ntlist = sh_tex_list(fs, &tlist);
     for (int ti = 0; ti < ntlist; ti++) { const nvn_rbind *b = &fs->rf.b[tlist[ti]]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
@@ -28493,8 +28516,8 @@ static int fb_tile_plan(NvProg *pr, uint32_t wm, uint64_t tile[4], uint16_t rt_a
                 || MAX(base.width >> lv, 1ul) != W || MAX(base.height >> lv, 1ul) != H || (fs->rf.fc->fc_mixed[b->reg >> 6] >> (b->reg & 63) & 1)) break;
             int any = 0, ok = 1;
             for (int c = 0; c < fs->rf.nfc; c++) if (fs->rf.fc->fc_reg[c] == b->reg) {
-                int c_ok = fs->rf.fc_fpos >> c & 1 ? fpos_proof(fs, c, W, H) || tiled_ok
-                         : fs->rf.fc_proj >> c & 1 ? scr_proof(pr, fs->rf.fc->fc_locn[c], fs->rf.fc_ndc >> c & 1, W, H) || tiled_ok
+                int c_ok = fs->rf.fc_fpos >> c & 1 ? fpos_proof(fs, c, fs->has_support ? GW : W, fs->has_support ? GH : H) || tiled_ok
+                         : fs->rf.fc_proj >> c & 1 ? scr_proof(pr, fs->rf.fc->fc_locn[c], fs->rf.fc_ndc >> c & 1, GW, GH) || tiled_ok
                          : tiled_ok;   // 'tiled', or a plain interpolated output: only after a tiled barrier
                 if (c_ok) any = 1; else ok = 0; }
             if (!ok || !any) break;
@@ -31516,7 +31539,11 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     pfm(PFM_D_ORDER);
     order_draw(pr, g_sm_pass || g_geo_mesh.on || g_mtk.on);   // a write after an ordering barrier or earlier draws in the pass
     if (g_enc && g_vis_counting && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
-    if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
+    if (g_enc && g_rp_aw) {
+        long sx1 = R.has_sc ? (g_pass.sx != 1.0 ? lround((double)((long)R.sc.x + R.sc.w) * g_pass.sx) : (long)R.sc.x + R.sc.w) : (long)g_rp_aw + 1;
+        long sy1 = R.has_sc ? (g_pass.sy != 1.0 ? lround((double)((long)R.sc.y + R.sc.h) * g_pass.sy) : (long)R.sc.y + R.sc.h) : (long)g_rp_ah + 1;
+        if (!R.has_sc || sx1 > (long)g_rp_aw || sy1 > (long)g_rp_ah) rp_end();   // leaves the pass's render area
+    }
     pfm(PFM_D_FB);
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
     // Ultrawide's camera: a HUD scissor on the final picture is squeezed below, and one that lies off the picture now may not after it: not skipped here
