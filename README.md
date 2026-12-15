@@ -108,7 +108,7 @@ NX 18 makes two builds for iOS. The iPhone build is made for the Apple A20 chip.
 - **Tested** on the iPhone 18 Pro Max.
 - **Should work, not tested yet:** the iPhone 18 Pro, iPhone Duo, iPad mini 8 and iPads with an M3 chip or later.
 - **Switch 2 games:** all were tested on the Mac, and five were also played on the iPhone 18 Pro Max. iPad builds are untested. Each game's note lists the devices it was tested on.
-- **To build:** [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027) 27.2 or 27.3: Xcode 27.2 (build 27B52, Metal Toolchain 27B47, Metal compiler 32023.922.4), which runs on macOS 27.2, or the Xcode 27.3 beta (Metal compiler 32023.925.10), which needs macOS 27.3. The shaders are built with either compiler, and the build check refuses any other one unless you allow it: [Xcode and the Metal compiler](docs/building.md#xcode-and-the-metal-compiler).
+- **To build:** [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027) 27.2 or 27.3 (or later): Xcode 27.2 (build 27B52, Metal Toolchain 27B47, Metal compiler 32023.922.4), which runs on macOS 27.2, or Xcode 27.3 (Metal compiler 32023.928.1 / 32023.925.10 beta), which needs macOS 27.3. Metal compiler 32023.922 and higher is accepted; older compilers are refused unless you allow them: [Xcode and the Metal compiler](docs/building.md#xcode-and-the-metal-compiler).
 
 ## Increased Memory Limit
 

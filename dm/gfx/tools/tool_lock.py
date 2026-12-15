@@ -14,6 +14,23 @@ from dmsh_chain import LOCK, XLATE_DIR, SPIRV_CROSS, xlate_source_sha
 def sha16(p): return hashlib.sha256(open(p, 'rb').read()).hexdigest()[:16]
 
 METAL_KEYS = ('metal_macosx', 'metal_iphoneos')
+MIN_METAL = (32023, 922)   # Metal 32023.922 (Xcode 27.2) and higher (official Xcode 27.3 32023.928+, future updates)
+
+def metal_ver(s):
+    """(major, minor, ...) parsed from 'Apple metal version 32023.928 (...)', or () when absent"""
+    if not s or not s.startswith('Apple metal version '): return ()
+    tok = s[len('Apple metal version '):].split(None, 1)[0]
+    parts = tok.split('.')
+    return tuple(int(p) for p in parts) if len(parts) >= 2 and all(p.isdigit() for p in parts) else ()
+
+def metal_accepted(lock, key, actual):
+    """Accept an exact lock entry for any tool, or a Metal compiler >= the lock's floor (32023.922)"""
+    if actual in accepted(lock, key): return True
+    if key not in METAL_KEYS: return False
+    v = metal_ver(actual)
+    floors = [mv[:2] for entry in accepted(lock, key) if (mv := metal_ver(entry))]
+    floor = min(floors) if floors else MIN_METAL
+    return bool(v and v[:2] >= floor)
 
 def read_lock(path=None):
     """{key: [(fingerprint, Xcode or '')]}: one entry for a tool, one per tested Xcode for the Metal compilers, in the file's order"""
@@ -45,8 +62,11 @@ def tools_now():
     sc = shutil.which(SPIRV_CROSS)
     t['spirv-cross'] = sha16(sc) if sc else 'missing'
     for sdk in ('macosx', 'iphoneos'):
-        t['metal_' + sdk] = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '--version'], capture_output=True, text=True).stdout.splitlines()[0:1] or ['missing']
-        t['metal_' + sdk] = t['metal_' + sdk][0]
+        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '--version'], capture_output=True, text=True)
+        if r.returncode != 0 or not r.stdout:
+            # A prior sandboxed xcrun call can poison $TMPDIR/xcrun_db with a negative cryptexd MetalToolchain entry.
+            r = subprocess.run(['xcrun', '--kill-cache', '-sdk', sdk, 'metal', '--version'], capture_output=True, text=True)
+        t['metal_' + sdk] = (r.stdout.splitlines() or ['missing'])[0]
     return t
 
 NO_RUN = 'does not run'
@@ -63,7 +83,7 @@ def no_run_message(embedded): return f'the translator {embedded}: {os.path.join(
 def check_tools():
     lock = read_lock()
     now = tools_now(); ran = not now['xlate_source'].startswith(NO_RUN)
-    bad = [f'{k}: lock {tested(lock, k)} / actual {v}' for k, v in now.items() if v not in accepted(lock, k) and (ran or k != 'xlate_source')]
+    bad = [f'{k}: lock {tested(lock, k)} / actual {v}' for k, v in now.items() if not metal_accepted(lock, k, v) and (ran or k != 'xlate_source')]
     if not ran: bad.append(no_run_message(now['xlate_source']))
     elif now['xlate_source'] != xlate_source_sha(): bad.append(f'the translator was not built from the in-repo source: embedded source {now["xlate_source"]} / in repo {xlate_source_sha()} (rebuild it: dm/tools/native_tools.sh dmsh_xlate)')
     return bad

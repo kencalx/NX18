@@ -39,7 +39,7 @@ struct SetupPanel: View {
                     HStack(alignment: .top) {
                         Text(f.question).font(.callout)
                         Spacer()
-                        Button("Install") { Task { await setup.fix([f.id], folder: settings.nx18Folder) } }.disabled(setup.running != nil)
+                        Button(f.id == "update" ? "Update" : "Install") { Task { await setup.fix([f.id], folder: settings.nx18Folder) } }.disabled(setup.running != nil)
                     }
                 }
                 if setup.fixes.count > 1 {

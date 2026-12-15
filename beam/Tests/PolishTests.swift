@@ -70,6 +70,7 @@ import Testing
         await s.check(folder: folder)
         #expect(s.checked && !s.items.isEmpty && s.stopped == nil)
         #expect(s.fixes.map(\.id).contains("clone"), "an empty folder: the clone is offered")
+        #expect(!s.items.contains { $0.section == "Metal toolchain" && $0.state == "missing" && $0.text.contains("Metal compiler") }, "Metal 32023.922+ is accepted")
         #expect(!s.ready)
         #expect(!FileManager.default.fileExists(atPath: folder.path), "--check changes nothing")
     }

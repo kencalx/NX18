@@ -42,7 +42,7 @@ enum FriendlyError {
     static func text(_ red: String) -> String {
         let l = red.lowercased()
         if l.contains("metal compiler") && l.contains("tested with") {
-            return "This Mac's Xcode is not the one NX 18's shaders were tested with. Install the Xcode version NX 18 names, then build again. (\(red))"
+            return "This Mac's Xcode is older than NX 18 requires, or your NX 18 folder needs an update in Beam › Settings › NX 18. Install Xcode 27.2 or 27.3 or later, or update NX 18 in Settings, then build again. (\(red))"
         }
         if l.contains("master key") || (l.contains("keys") && (l.contains("cannot open") || l.contains("too old") || l.contains("missing"))) {
             return "Your keys cannot open this game. Dump the keys again from your own console, updated to the game's firmware, and choose them in Settings. (\(red))"

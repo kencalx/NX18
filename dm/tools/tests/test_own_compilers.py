@@ -46,14 +46,20 @@ class Lock(unittest.TestCase):
             self.assertEqual(own_compilers.suggested_xcode(macos), want, macos)
 
     def test_either_compiler_passes_the_check(self):
+        newer = (
+            'Apple metal version 32023.928 (metalfe-32023.928.1)',
+            'Apple metal version 32024.100 (metalfe-32024.100.1)',
+        )
+        older = (OTHER, 'Apple metal version 32023.921 (metalfe-32023.921.1)', 'missing')
         for key in tool_lock.METAL_KEYS:
-            for v in tool_lock.accepted(LOCK, key):
+            for v in (*tool_lock.accepted(LOCK, key), *newer):
                 now = {k: e[0][0] for k, e in LOCK.items()}; now[key] = v
                 with mock.patch.object(tool_lock, 'tools_now', lambda n=now: n), mock.patch.object(tool_lock, 'xlate_source_sha', lambda s=now['xlate_source']: s):
                     self.assertEqual(tool_lock.check_tools(), [], (key, v))
-            now = {k: e[0][0] for k, e in LOCK.items()}; now[key] = OTHER
-            with mock.patch.object(tool_lock, 'tools_now', lambda n=now: n), mock.patch.object(tool_lock, 'xlate_source_sha', lambda s=now['xlate_source']: s):
-                self.assertEqual(tool_lock.check_tools(), [mismatch(key, OTHER)])
+            for v in older:
+                now = {k: e[0][0] for k, e in LOCK.items()}; now[key] = v
+                with mock.patch.object(tool_lock, 'tools_now', lambda n=now: n), mock.patch.object(tool_lock, 'xlate_source_sha', lambda s=now['xlate_source']: s):
+                    self.assertEqual(tool_lock.check_tools(), [mismatch(key, v)], (key, v))
 
     def test_update_lock_keeps_the_other_xcode(self):   # --update-lock records the selected Xcode's compiler and keeps the other one's line
         with tempfile.TemporaryDirectory() as d:
@@ -125,14 +131,19 @@ class CheckTools(unittest.TestCase):
         with mock.patch.dict(os.environ, {'DMSH_TARGETS': 'mac'}): self.assertEqual(self.check([mismatch('metal_macosx', 'missing')])[0], [mismatch('metal_macosx', 'missing')])
 
     def test_check_metal(self):   # --check-metal, as the NSP script runs it: the message when it would stop, '' otherwise
-        tested = [(v, False, False) for v in tool_lock.accepted(LOCK, 'metal_macosx')]   # Xcode 27.3's and 27.2's (the same for iOS)
-        for actual, allow, stops in (*tested, (OTHER, False, True), (OTHER, True, False), ('missing', False, False)):
+        tested = [(v, False, False) for v in (
+            *tool_lock.accepted(LOCK, 'metal_macosx'),
+            'Apple metal version 32023.928 (metalfe-32023.928.1)',
+            'Apple metal version 32024.100 (metalfe-32024.100.1)',
+        )]
+        older = 'Apple metal version 32023.921 (metalfe-32023.921.1)'
+        for actual, allow, stops in (*tested, (OTHER, False, True), (older, False, True), (OTHER, True, False), ('missing', False, False)):
             env = {k: v for k, v in os.environ.items() if k != own_compilers.ALLOW}
             if allow: env[own_compilers.ALLOW] = '1'
             with mock.patch.object(own_compilers, 'metal_version', lambda sdk, a=actual: a), mock.patch.dict(os.environ, env, clear=True):
                 msg = own_compilers.check_metal()
             self.assertEqual(bool(msg), stops, (actual, allow))
-            if stops: self.assertIn(f'metal_macosx {OTHER}', msg); self.assertIn(f'metal_iphoneos {OTHER}', msg)
+            if stops: self.assertIn(f'metal_macosx {actual}', msg); self.assertIn(f'metal_iphoneos {actual}', msg)
 
 
 class NspScript(unittest.TestCase):

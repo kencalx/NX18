@@ -52,7 +52,7 @@ def other_metal():
     out = []
     for sdk in ('macosx', 'iphoneos'):
         now = metal_version(sdk)
-        if now != 'missing' and now not in tool_lock.accepted(lock, 'metal_' + sdk): out.append(('metal_' + sdk, tool_lock.tested(lock, 'metal_' + sdk), now))
+        if now != 'missing' and not tool_lock.metal_accepted(lock, 'metal_' + sdk, now): out.append(('metal_' + sdk, tool_lock.tested(lock, 'metal_' + sdk), now))
     return out
 
 def check_metal():   # --check-metal: the stop message, '' when the build may go on
