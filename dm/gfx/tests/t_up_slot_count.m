@@ -29,6 +29,10 @@ int main(void) { @autoreleasepool {
     CHECK("held to 3", up_slots_pick("1", 8, &why) == 3 && strstr(why, "held"));
     CHECK("not a number: the profile's", up_slots_pick("8x", 5, &why) == 5 && strstr(why, "not a number"));
     CHECK("empty: the profile's", up_slots_pick("", 8, &why) == 8);
+    CHECK("iOS unset defaults to 8", up_slots_pick_ex(NULL, 3, 0, 1, &why) == 8 && !strcmp(why, "the iOS default"));
+    CHECK("iOS explicit profile 3 respected", up_slots_pick_ex(NULL, 3, 1, 1, &why) == 3 && !strcmp(why, "game profile upload_slots"));
+    CHECK("iOS DM_NVN_UP_SLOTS=3 overrides iOS default", up_slots_pick_ex("3", 3, 0, 1, &why) == 3 && !strcmp(why, "DM_NVN_UP_SLOTS"));
+    CHECK("macOS unset stays 3", up_slots_pick_ex(NULL, 3, 0, 0, &why) == 3 && !strcmp(why, "the default"));
     const char *env = getenv("DM_NVN_UP_SLOTS");
     mtl_init();
     unsigned want = up_slots_pick(env, DM_GAME_UPLOAD_SLOTS, &why);

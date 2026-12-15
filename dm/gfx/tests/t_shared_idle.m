@@ -122,6 +122,36 @@ int main(void) { @autoreleasepool {
             pthread_mutex_lock(&g_smu); alias_del(&kp1); alias_del(&kp2); alias_del(&kp_live); pthread_mutex_unlock(&g_smu);
             g_rh_avail = NULL; g_si_press = saved_press; g_si_press_explicit = saved_pexp; g_alias_subs_ema8 = saved_ema8; atomic_store(&g_cur_frame, saved_frame);
         }
+        // Mode 2 (low-headroom pressure / trim) reclaims idle GPU render targets held only by stale g_ghost entries, while sparing recent or treg-held ones
+        {
+            alias_key kgi = akey(&gpu, 4 << 16, NVN_FORMAT_RGBA8, 64, 0), kgr = akey(&gpu, 5 << 16, NVN_FORMAT_RGBA8, 64, 0), kgt = akey(&gpu, 6 << 16, NVN_FORMAT_RGBA8, 64, 0);
+            id<MTLTexture> tgi = mk(MTLPixelFormatRGBA8Unorm, 64, RT), tgr = mk(MTLPixelFormatRGBA8Unorm, 64, RT), tgt = mk(MTLPixelFormatRGBA8Unorm, 64, RT);
+            uint64_t sgi = (1ull << 61) + 901, sgr = (1ull << 61) + 902, sgt = (1ull << 61) + 903;
+            pthread_mutex_lock(&g_smu);
+            alias_put(&kgi, tgi); alias_put(&kgr, tgr); alias_put(&kgt, tgt);
+            nvn_hm_put(&g_alias_seen, &kgi, (void *)(uintptr_t)1);
+            nvn_hm_put(&g_alias_seen, &kgr, (void *)(uintptr_t)(g_fence + 1));
+            nvn_hm_put(&g_alias_seen, &kgt, (void *)(uintptr_t)1);
+            pthread_mutex_unlock(&g_smu);
+            tex_put(sgi, tgi); tex_put(sgr, tgr); tex_put(sgt, tgt);   // finalized serials -> g_ghost
+            treg_t *keep_treg = g_treg; int keep_n = g_ntreg; treg_t regs[2]; memset(regs, 0, sizeof regs);
+            regs[1].ok = 1; regs[1].view = (__bridge void *)tgt; g_treg = regs; g_ntreg = 2;
+            rmu_lock(); CFMutableSetRef held_set = treg_held_set(); rmu_unlock();
+            uint64_t bytes_out = 0;
+            pthread_mutex_lock(&g_smu);
+            uint32_t w_m1 = shared_idle_locked_ex(1, 4, 256, 0, g_fence + 1, held_set, &bytes_out);
+            int m1_kept_ghost = nvn_hm_get(&g_alias, &kgi) != NULL && nvn_hm_get(&g_ghost, &sgi) != NULL;
+            uint32_t w_m2 = shared_idle_locked_ex(2, 4, 256, 0, g_fence + 1, held_set, &bytes_out);
+            int gi_gone = nvn_hm_get(&g_alias, &kgi) == NULL && nvn_hm_get(&g_ghost, &sgi) == NULL && !entry_holds((__bridge void *)tgi);
+            int gr_kept = nvn_hm_get(&g_alias, &kgr) != NULL && nvn_hm_get(&g_ghost, &sgr) != NULL;
+            int gt_kept = nvn_hm_get(&g_alias, &kgt) != NULL && nvn_hm_get(&g_ghost, &sgt) != NULL;
+            pthread_mutex_unlock(&g_smu);
+            CFRelease(held_set);
+            g_treg = keep_treg; g_ntreg = keep_n;
+            CHECK(w_m1 == 0 && m1_kept_ghost, "mode 1 spares g_ghost-held GPU render targets");
+            CHECK(w_m2 == 1 && bytes_out == tgi.allocatedSize && gi_gone && gr_kept && gt_kept, "mode 2 reclaims idle g_ghost-held GPU render target while sparing recent and treg-held ones");
+            pthread_mutex_lock(&g_smu); ghost_evict(sgr); ghost_evict(sgt); alias_del(&kgr); alias_del(&kgt); pthread_mutex_unlock(&g_smu);
+        }
         // Critical memory trim (level 2): ghost_trim_level drains g_ghost to 0, then shared_idle_trim immediately reclaims its now-unheld g_alias texture
         alias_key ktr = akey(&gpu, 3 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
         id<MTLTexture> ttr = mk(MTLPixelFormatBC1_RGBA, 64, RO);

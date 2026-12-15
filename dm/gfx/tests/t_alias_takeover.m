@@ -194,10 +194,11 @@ int main(void) { @autoreleasepool {
         CHECK(td3 && !shared(td1), "d1 is evicted once ALIAS_IDLE submissions pass after its release");
         mtl_tex_release(&d2); mtl_tex_release(&d3);
     }
-    {   // Finalized texture actively resolved through g_ghost refreshes g_alias_seen and is spared by alias_take_over
-        tex_t g1 = tex(91030, NVN_FORMAT_RGBA8, 64), g2 = tex(91031, NVN_FORMAT_R32F, 64);
-        g1.off = g2.off = 3 << 20;
-        mtl_tex_init(&g1); mtl_tex_init(&g2);
+    {   // Finalized texture actively resolved through g_ghost refreshes g_alias_seen and is spared by alias_take_over;
+        // once untouched past ALIAS_IDLE submissions, takeover evicts it from both g_alias and g_ghost so it is not trapped in g_retire_held
+        tex_t g1 = tex(91030, NVN_FORMAT_RGBA8, 64), g2 = tex(91031, NVN_FORMAT_R32F, 64), g3 = tex(91032, NVN_FORMAT_RG16F, 64);
+        g1.off = g2.off = g3.off = 3 << 20;
+        mtl_tex_init(&g1); mtl_tex_init(&g2); mtl_tex_init(&g3);
         id<MTLTexture> tg1 = tex_mtl(&g1);
         mtl_tex_release(&g1);
         // Resolve finalized g1 -> puts g1 into g_ghost
@@ -208,7 +209,36 @@ int main(void) { @autoreleasepool {
         CHECK(tex_mtl(&g1) == tg1, "g1 hits g_ghost and refreshes g_alias_seen");
         id<MTLTexture> tg2 = tex_mtl(&g2);
         CHECK(tg2 && shared(tg1), "actively-used g_ghost texture is spared by alias_take_over");
-        mtl_tex_release(&g2);
+        // Once g1 goes idle past ALIAS_IDLE submissions, a new overlapping texture evicts both g_alias and stale g_ghost entries
+        for (int i = 0; i <= ALIAS_IDLE; i++) next_submission();
+        id<MTLTexture> tg3 = tex_mtl(&g3);
+        pthread_mutex_lock(&g_smu);
+        int g1_ghost = nvn_hm_get(&g_ghost, &g1.serial) != NULL;
+        int tg1_held = entry_holds((__bridge void *)tg1);
+        pthread_mutex_unlock(&g_smu);
+        CHECK(tg3 && !shared(tg1) && !g1_ghost && !tg1_held, "idle overwritten g_ghost texture leaves both g_alias and g_ghost on takeover");
+        mtl_tex_release(&g2); mtl_tex_release(&g3);
+    }
+    {   // shared_overwritten_locked drops stale g_ghost entries on overwritten unheld storage while keeping active ones
+        tex_t o1 = tex(91035, NVN_FORMAT_RGBA8, 64), o2 = tex(91036, NVN_FORMAT_R32F, 64);
+        o1.off = o2.off = 5 << 20;
+        mtl_tex_init(&o1); mtl_tex_init(&o2);
+        id<MTLTexture> to1 = tex_mtl(&o1), to2 = tex_mtl(&o2);
+        CHECK(to1 && to2 && shared(to1) && shared(to2), "overlapping o1 and o2 live together");
+        mtl_tex_release(&o1);
+        CHECK(tex_mtl(&o1) == to1, "finalized o1 enters g_ghost");
+        for (int i = 0; i <= ALIAS_IDLE; i++) next_submission();
+        // Touch o2 more recently than o1, then run shared_overwritten_locked
+        CHECK(tex_mtl(&o2) == to2, "o2 refreshed more recently than o1");
+        pthread_mutex_lock(&g_smu);
+        alias_key ko2 = tex_alias_key(&o2);
+        nvn_hm_put(&g_alias_seen, &ko2, (void *)(uintptr_t)(g_fence + 1));
+        uint32_t ov = shared_overwritten_locked(64, NULL);
+        int o1_ghost = nvn_hm_get(&g_ghost, &o1.serial) != NULL;
+        int to1_held = entry_holds((__bridge void *)to1);
+        pthread_mutex_unlock(&g_smu);
+        CHECK(ov >= 1 && !shared(to1) && !o1_ghost && !to1_held && shared(to2), "shared_overwritten_locked evicts idle overwritten g_ghost texture from both g_alias and g_ghost");
+        mtl_tex_release(&o2);
     }
     {   // Tegra hardware-only depth/zcull hint flags do not split tex_alias_key or duplicate storage
         tex_t z1 = tex(91040, NVN_FORMAT_DEPTH32F, 64), z2 = tex(91041, NVN_FORMAT_DEPTH32F, 64);

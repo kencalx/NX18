@@ -235,14 +235,26 @@ static id<MTL4CommandAllocator> g_alloc4[ALLOC_MAX]; static int g_alloc_n, g_all
 #define UP_SLOTS_MAX 16
 enum { UP_SLOTS_MIN = 3 };
 static id<MTL4CommandAllocator> g_up_alloc4[UP_SLOTS_MAX]; static unsigned g_up_nslots = UP_SLOTS_MIN;
-// The slot count from the profile's value and DM_NVN_UP_SLOTS (env, NULL when unset): a whole number there wins, held to UP_SLOTS_MIN..UP_SLOTS_MAX; unset, empty or not a number,
-// the profile's. *why says which, for the start line
-static unsigned up_slots_pick(const char *env, long profile, const char **why) {
-    long v = profile; *why = profile == UP_SLOTS_MIN ? "the default" : "game profile upload_slots";
+#ifndef DM_GAME_UPSL_EXPLICIT
+#define DM_GAME_UPSL_EXPLICIT 0
+#endif
+enum { UP_SLOTS_IOS_DEF = 8 };
+// The slot count from the profile's value, platform default (8 on iOS when the profile sets no key, 3 on macOS), and DM_NVN_UP_SLOTS (env, NULL when unset):
+// a whole number there wins, held to UP_SLOTS_MIN..UP_SLOTS_MAX; unset, empty or not a number keeps the base count. *why says which, for the start line
+static unsigned up_slots_pick_ex(const char *env, long profile, int explicit_key, int is_ios, const char **why) {
+    long base = explicit_key ? profile : (is_ios ? UP_SLOTS_IOS_DEF : profile);
+    const char *base_why = explicit_key ? "game profile upload_slots" : (is_ios ? "the iOS default" : (profile == UP_SLOTS_MIN ? "the default" : "game profile upload_slots"));
+    long v = base; *why = base_why;
     if (env && *env) { char *end; long e = strtol(env, &end, 10);
         if (end != env && !*end) { v = e; *why = e < UP_SLOTS_MIN || e > UP_SLOTS_MAX ? "DM_NVN_UP_SLOTS, held to 3 to 16" : "DM_NVN_UP_SLOTS"; }
-        else *why = profile == UP_SLOTS_MIN ? "DM_NVN_UP_SLOTS is not a number, so the default" : "DM_NVN_UP_SLOTS is not a number, so game profile upload_slots"; }
+        else *why = explicit_key ? "DM_NVN_UP_SLOTS is not a number, so game profile upload_slots"
+                  : is_ios ? "DM_NVN_UP_SLOTS is not a number, so the iOS default"
+                  : profile == UP_SLOTS_MIN ? "DM_NVN_UP_SLOTS is not a number, so the default"
+                  : "DM_NVN_UP_SLOTS is not a number, so game profile upload_slots"; }
     return (unsigned)(v < UP_SLOTS_MIN ? UP_SLOTS_MIN : v > UP_SLOTS_MAX ? UP_SLOTS_MAX : v);
+}
+static unsigned up_slots_pick(const char *env, long profile, const char **why) {
+    return up_slots_pick_ex(env, profile, profile != UP_SLOTS_MIN, 0, why);
 }
 static id<MTL4CommandAllocator> g_present_alloc4[3];
 static id<MTL4CommandBuffer> g_present_cb[3];
@@ -2982,7 +2994,7 @@ static void mtl_init_once(void) {
         g_present_cb[i] = [g_dev newCommandBuffer];
         if (!g_present_cb[i]) MDIE("failed to create present MTL4CommandBuffer[%d]", i);
     }
-    { const char *why; g_up_nslots = up_slots_pick(getenv("DM_NVN_UP_SLOTS"), DM_GAME_UPLOAD_SLOTS, &why);
+    { const char *why; g_up_nslots = up_slots_pick_ex(getenv("DM_NVN_UP_SLOTS"), DM_GAME_UPLOAD_SLOTS, DM_GAME_UPSL_EXPLICIT, TARGET_OS_IPHONE, &why);
       MLOG("upload batches: %u slots in rotation (%s)", g_up_nslots, why); }
     for (unsigned i = 0; i < g_up_nslots; i++) {
         MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new]; NSError *ae = nil;
@@ -6919,9 +6931,9 @@ static void retire_resume(const void *o) {   // the last serial entry holding a 
 // (Breath of the Wild finalizes its transient render targets before it submits and makes them again the next frame: targets sharing storage would evict each other every frame). On NVN the memory now belongs to the new texture;
 // the old private Metal texture only held a copy nothing can name again. STEINS;GATE RE:BOOT decodes every image it shows into one scratch region of a pool that lives for good and
 // finalizes the texture before the next one: each image added an entry, 468 of them and 1.58 GB of GPU memory 24,000 frames into a new game. The texture is retired (deferred until
-// the submissions that used it complete); one a finalized object still resolves through g_ghost stays resident until the table lets it go (defer_drain, g_retire_held).
-// The change records a note that names no texture (ser_note(0)), as it changes no serial's texture: an entry a live serial holds is not evicted (serial_table_holds), and one a finalized
-// serial holds through g_ghost keeps its texture. A live sRGB / linear twin's serial holds a view of the shared texture, which counts as holding the texture (count_add), so a twin
+// The texture is retired (deferred until the submissions that used it complete); any stale g_ghost entry naming an evicted texture untouched for ALIAS_IDLE submissions goes with it
+// (drop_entries_naming_locked) so retired NvRecycledHeaps return to g_rh instead of accumulating in g_retire_held, while actively-used g_ghost textures stay spared because tex_get_for
+// refreshes g_alias_seen. An entry a live serial holds is never evicted (serial_table_holds), nor is a pinned texture. A live sRGB / linear twin's serial holds a view of the shared texture, which counts as holding the texture (count_add), so a twin
 // keeps its parent as a texture of the parent's own format would; with the view alone counted the parent went, and no note sent the twin's texture IDs to tex_mtl_'s stale-view
 // check (GitHub issue #2125). A retired ID's view goes at the submission's end (treg_finish_submission), and the
 // pool tables take those IDs again at the next one (pool_snap.trans). With no note, every takeover (about 8,400 in six minutes walking through Ocarina of Time's Kokiri Forest) sent
@@ -6965,12 +6977,14 @@ static uint64_t alias_fences_for_frames(uint64_t frames) {
 static uint64_t g_alias_taken, g_alias_looks;   // shared textures evicted when another texture took over their storage (for the memory report); entries takeovers looked at (t_alias_takeover)
 static uint32_t g_alias_diag_logged;
 static int alias_diag_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ALIAS_DIAG"); v = e && atoi(e) > 0; } return v; }
+static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint64_t **serials, uint32_t *nserials);
 static void alias_take_over(const alias_key *nk) {
     nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
     if (!L.size) return;
     const uint64_t idle = alias_idle_now();
     int64_t lo = nk->off, hi = nk->off + (int64_t)L.size;
     uint32_t n = 0, kcap = 16; alias_key ks_buf[16], *ks = ks_buf;
+    CFMutableSetRef gone = NULL;
     int diag = g_alias_diag_logged < 24 && alias_diag_on();
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL; c++) {   // the entries whose storage reaches into this one's cells (alias_index)
         uint64_t ck[2] = {nk->pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
@@ -6985,7 +6999,7 @@ static void alias_take_over(const alias_key *nk) {
             g_alias_looks++;
             void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
             uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
-            if ((seen && g_fence + 1 - seen < idle) || serial_table_holds(val)) continue;
+            if ((seen && g_fence + 1 - seen < idle) || serial_table_holds(val) || tex_object_pinned((__bridge id)val)) continue;
             if (diag && g_alias_diag_logged < 24) {
                 uint64_t age = seen && g_fence + 1 >= seen ? g_fence + 1 - seen : 0;
                 int same_d = !memcmp(&k->d, &nk->d, sizeof k->d), same_o = k->off == nk->off;
@@ -6996,6 +7010,8 @@ static void alias_take_over(const alias_key *nk) {
                      (unsigned long long)age, (unsigned long long)idle, same_d, same_o);
                 if (g_alias_diag_logged >= 24) diag = 0;
             }
+            if (!gone) gone = CFSetCreateMutable(NULL, 0, NULL);
+            CFSetAddValue(gone, val);
             if (n == kcap) {
                 kcap *= 2;
                 alias_key *nk_ = realloc_or_die(ks == ks_buf ? NULL : ks, kcap * sizeof *ks, "the alias takeover keys");
@@ -7004,6 +7020,11 @@ static void alias_take_over(const alias_key *nk) {
             }
             ks[n++] = *k;
         }
+    }
+    if (gone) {
+        uint64_t *sers = NULL; uint32_t nsers = 0;
+        drop_entries_naming_locked(gone, 0, 1, &sers, &nsers);
+        free(sers); CFRelease(gone);
     }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
     if (ks != ks_buf) free(ks);
@@ -7611,9 +7632,11 @@ static uint32_t shared_idle_locked_ex(int mode, uint64_t idle, uint32_t max, int
     const uint64_t now = g_fence + 1;
     alias_key *ks = NULL; uint32_t n = 0, cap = 0; uint64_t gpu_n = 0, gpu_b = 0, bytes = 0, reg_n = 0;
     CFMutableSetRef sized = CFSetCreateMutable(NULL, 0, NULL);
+    CFMutableSetRef gone = NULL;
     for (uint32_t i = 0; i < g_alias.cap && n < max; i++) {
         void *v = g_alias.vals[i]; id o = (__bridge id)v;
-        if (!v || entry_holds(v) || tex_object_pinned(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
+        int held_ser = mode >= 2 ? serial_table_holds(v) : entry_holds(v);
+        if (!v || held_ser || tex_object_pinned(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
         const alias_key *k = alias_key_at(i);
         uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
         if (!seen || (idle ? (now <= seen || now - seen < idle) : (now < seen))) continue;
@@ -7628,10 +7651,19 @@ static uint32_t shared_idle_locked_ex(int mode, uint64_t idle, uint32_t max, int
         if (b) CFSetAddValue(sized, v);
         else if (drop) (void)rh_tex_bytes((id<MTLTexture>)o, drop);
         bytes += b;
+        if (mode >= 2) {
+            if (!gone) gone = CFSetCreateMutable(NULL, 0, NULL);
+            CFSetAddValue(gone, v);
+        }
         if (n == cap) { cap = cap ? cap * 2 : 64; ks = realloc_or_die(ks, cap * sizeof *ks, "the idle shared textures"); }
         ks[n++] = *k;
     }
     CFRelease(sized);
+    if (gone) {
+        uint64_t *sers = NULL; uint32_t nsers = 0;
+        drop_entries_naming_locked(gone, 0, 1, &sers, &nsers);
+        free(sers); CFRelease(gone);
+    }
     for (uint32_t j = 0; j < n; j++) alias_del_at(&ks[j], fence);   // deletion shifts entries: collected first
     if (n) ser_note_all();
     free(ks);
@@ -7650,9 +7682,10 @@ static uint32_t shared_overwritten_locked(uint32_t max, CFSetRef treg_held) {
     if (!so_on() || !g_alias.n) return 0;
     const uint64_t now = g_fence + 1, idle = alias_idle_now();
     alias_key *ks = NULL; uint32_t n = 0, cap = 0; uint64_t bytes = 0;
+    CFMutableSetRef gone = NULL;
     for (uint32_t i = 0; i < g_alias.cap && n < max; i++) {
         void *v = g_alias.vals[i]; id o = (__bridge id)v;
-        if (!v || entry_holds(v) || tex_object_pinned(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
+        if (!v || serial_table_holds(v) || tex_object_pinned(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
         if (treg_held && CFSetContainsValue(treg_held, v)) continue;
         const alias_key *k = alias_key_at(i);
         uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
@@ -7675,8 +7708,15 @@ static uint32_t shared_overwritten_locked(uint32_t max, CFSetRef treg_held) {
         }
         if (!overwritten) continue;
         bytes += rh_tex_bytes((id<MTLTexture>)o, 0);
+        if (!gone) gone = CFSetCreateMutable(NULL, 0, NULL);
+        CFSetAddValue(gone, v);
         if (n == cap) { cap = cap ? cap * 2 : 32; ks = realloc_or_die(ks, cap * sizeof *ks, "the overwritten shared textures"); }
         ks[n++] = *k;
+    }
+    if (gone) {
+        uint64_t *sers = NULL; uint32_t nsers = 0;
+        drop_entries_naming_locked(gone, 0, 1, &sers, &nsers);
+        free(sers); CFRelease(gone);
     }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
     if (n) { ser_note(0); g_so_n += n; g_so_bytes += bytes; }

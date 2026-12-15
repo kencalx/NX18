@@ -371,11 +371,23 @@ int main(void) {
         EXPECT("replay rt: DM_REPLAY_RT=1 over a profile without it", 1, replay_rt_mode("1", 0));
         EXPECT("  DM_REPLAY_RT=0 over a profile with it", 0, replay_rt_mode("0", 1));
         EXPECT("  unset or empty: the profile's", 1, replay_rt_mode(NULL, 1) && replay_rt_mode("", 1) && !replay_rt_mode(NULL, 0) && !replay_rt_mode("", 0));
+        { const char *src = NULL;
+          EXPECT("  iOS default on when profile key unset", 1, replay_rt_pick(NULL, 0, 0, 1, &src) == 1 && !strcmp(src, "the iOS default"));
+          EXPECT("  iOS explicit profile off respected", 1, replay_rt_pick(NULL, 0, 1, 1, &src) == 0 && !strcmp(src, "game profile replay_rt"));
+          EXPECT("  iOS DM_REPLAY_RT=0 overrides iOS default", 1, replay_rt_pick("0", 0, 0, 1, &src) == 0 && !strcmp(src, "DM_REPLAY_RT"));
+          EXPECT("  macOS unset stays off", 1, replay_rt_pick(NULL, 0, 0, 0, &src) == 0);
+        }
         if (!strcmp(DM_GAME_ID, "0400486024DEC000")) EXPECT("  Ocarina of Time's profile sets replay_rt", 1, DM_GAME_REPLAY_RT);
         EXPECT("  this run's switch", 1, nvn_replay_rt());
         EXPECT("frame wg: DM_FRAME_WG=1 over a profile without it", 1, frame_wg_mode("1", 0));
         EXPECT("  DM_FRAME_WG=0 over a profile with it", 0, frame_wg_mode("0", 1));
         EXPECT("  unset or empty: the profile's", 1, frame_wg_mode(NULL, 1) && frame_wg_mode("", 1) && !frame_wg_mode(NULL, 0) && !frame_wg_mode("", 0));
+        { const char *src = NULL;
+          EXPECT("  iOS default on when profile key unset", 1, frame_wg_pick(NULL, 0, 0, 1, &src) == 1 && !strcmp(src, "the iOS default"));
+          EXPECT("  iOS explicit profile off respected", 1, frame_wg_pick(NULL, 0, 1, 1, &src) == 0 && !strcmp(src, "game profile frame_wg"));
+          EXPECT("  iOS DM_FRAME_WG=0 overrides iOS default", 1, frame_wg_pick("0", 0, 0, 1, &src) == 0 && !strcmp(src, "DM_FRAME_WG"));
+          EXPECT("  macOS unset stays off", 1, frame_wg_pick(NULL, 0, 0, 0, &src) == 0);
+        }
         EXPECT("  DM_FRAME_WG=0 in this run: off", 0, frame_wg_on());
         EXPECT("  no tick before a window gave a period", 0, (nvn_rtw_tick(&rtw_test, 5), rtw_test.started));
         atomic_store(&g_rt_frame_ns, 16666667ull);

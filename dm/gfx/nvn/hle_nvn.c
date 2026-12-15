@@ -3207,12 +3207,25 @@ __attribute__((weak)) int dm_frame_wg_join(const char *who) { (void)who; return 
 __attribute__((weak)) void dm_frame_wg_end(void) {}
 __attribute__((weak)) void dm_frame_wg_begin(uint64_t period_ns) { (void)period_ns; }
 __attribute__((weak)) void dm_frame_wg_counts_read(dm_frame_wg_counts *c) { memset(c, 0, sizeof *c); }
+#ifndef DM_GAME_RRT_EXPLICIT
+#define DM_GAME_RRT_EXPLICIT 0
+#endif
+#ifndef DM_GAME_FWG_EXPLICIT
+#define DM_GAME_FWG_EXPLICIT 0
+#endif
 static int frame_wg_mode(const char *e, int dflt) { return e && *e ? *e != '0' : dflt; }   // DM_FRAME_WG: 1 on, 0 off; unset or empty, the profile's
+static int frame_wg_pick(const char *e, int profile, int explicit_key, int is_ios, const char **src) {
+    if (e && *e) { if (src) *src = "DM_FRAME_WG"; return *e != '0'; }
+    if (explicit_key) { if (src) *src = "game profile frame_wg"; return profile != 0; }
+    if (is_ios) { if (src) *src = "the iOS default"; return 1; }
+    if (src) *src = "game profile frame_wg";
+    return profile != 0;
+}
 static int frame_wg_on(void) {
     static _Atomic int v = -1; int c = atomic_load_explicit(&v, memory_order_relaxed); if (c >= 0) return c;
-    const char *e = getenv("DM_FRAME_WG"); int want = frame_wg_mode(e, DM_GAME_FRAME_WG), on = want && rt_on(), was = -1;
+    const char *e = getenv("DM_FRAME_WG"), *src = NULL;
+    int want = frame_wg_pick(e, DM_GAME_FRAME_WG, DM_GAME_FWG_EXPLICIT, TARGET_OS_IPHONE, &src), on = want && rt_on(), was = -1;
     if (atomic_compare_exchange_strong(&v, &was, on) && want) {
-        const char *src = e && *e ? "DM_FRAME_WG" : "game profile frame_wg";
         if (on) LOG("[nvn] frame workgroup (%s): the acquiring thread tells each frame's start and deadline through a work interval; it and the replay threads join it", src);
         else LOG("[nvn] frame workgroup (%s) needs DM_RT on: not armed (DM_RT=0)", src); }
     return atomic_load_explicit(&v, memory_order_relaxed);
@@ -4586,11 +4599,19 @@ static void rt_comp_tick(uint64_t period_ns) {
 // at 3.9-4.3 GHz in the fast ones, while only the thread that acquires the window declared a frame deadline; the replay and encode threads had QoS user-interactive alone
 // (docs/reference/frame-rate.md, The replay threads declared no frame deadline)
 static int replay_rt_mode(const char *e, int dflt) { return e && *e ? *e != '0' : dflt; }   // DM_REPLAY_RT: 1 on, 0 off; unset or empty, the profile's
+static int replay_rt_pick(const char *e, int profile, int explicit_key, int is_ios, const char **src) {
+    if (e && *e) { if (src) *src = "DM_REPLAY_RT"; return *e != '0'; }
+    if (explicit_key) { if (src) *src = "game profile replay_rt"; return profile != 0; }
+    if (is_ios) { if (src) *src = "the iOS default"; return 1; }
+    if (src) *src = "game profile replay_rt";
+    return profile != 0;
+}
 int nvn_replay_rt(void) {
     static _Atomic int v = -1; int c = atomic_load_explicit(&v, memory_order_relaxed); if (c >= 0) return c;
-    const char *e = getenv("DM_REPLAY_RT"); int on = replay_rt_mode(e, DM_GAME_REPLAY_RT), was = -1;
+    const char *e = getenv("DM_REPLAY_RT"), *src = NULL;
+    int on = replay_rt_pick(e, DM_GAME_REPLAY_RT, DM_GAME_RRT_EXPLICIT, TARGET_OS_IPHONE, &src), was = -1;
     if (atomic_compare_exchange_strong(&v, &was, on) && on)
-        LOG("[nvn] replay threads: 'NVN queue replay' and 'dm-encode' declare a time-constraint policy sized to their own CPU time per frame (%s)", e && *e ? "DM_REPLAY_RT" : "game profile replay_rt");
+        LOG("[nvn] replay threads: 'NVN queue replay' and 'dm-encode' declare a time-constraint policy sized to their own CPU time per frame (%s)", src);
     return on;
 }
 double nvn_rtw_size_ms(const double *v, int n, double period_ms) {
