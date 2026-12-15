@@ -3,8 +3,13 @@
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <zlib.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // ---------- Unimplemented imports: named stubs (the statically assembled stub table in entry.S, the k-th = movz x9,#k; b unimpl_entry) ----------
 #define MAX_STUB 4096                 // Matches the .rept count in entry.S
@@ -244,4 +249,312 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
         }
         if (!g->ret) die("unknown gate at %#llx", ret_addr);
     }
+}
+
+// ---------- Native HLE_FORCE memory & stateless decompression hijacks (Wave 53) ----------
+#ifndef HLE_FORCE_DIRECT
+#define HLE_FORCE_DIRECT(mangled, why, ret, cname, ...) HLE_FORCE(mangled, why, ret, cname, __VA_ARGS__)
+#endif
+
+// Weak fallbacks so standalone host tests that link hle.c without dm_copy.c, crash.c, or hle_bigstack.c still link cleanly.
+__attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
+__attribute__((weak)) void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; }
+#if defined(__aarch64__) && defined(__APPLE__)
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".weak_definition _dm_bigstack_enter\n"
+    ".globl _dm_bigstack_enter\n"
+    ".private_extern _dm_bigstack_enter\n"
+    "_dm_bigstack_enter:\n"
+    "    br x16\n"
+);
+#endif
+
+static inline int dm_ranges_overlap(const void *a, const void *b, size_t n) {
+    uintptr_t ua = (uintptr_t)a, ub = (uintptr_t)b;
+    return ua >= ub ? (ua - ub < n) : (ub - ua < n);
+}
+
+HLE_FORCE_DIRECT("memcpy", "native Darwin memcpy / dm_copy_big for large non-overlapping guest copies",
+                 void *, h_force_memcpy, void *dst, const void *src, size_t n) {
+    if (n >= 65536u) {
+        dm_guest_write_prepare(dst, n);
+        if (!dm_ranges_overlap(dst, src, n)) {
+            if (dm_copy_big) { dm_copy_big(dst, src, n, 5); return dst; }
+            return memcpy(dst, src, n);
+        }
+        return memmove(dst, src, n);
+    }
+    return memcpy(dst, src, n);
+}
+
+HLE_FORCE_DIRECT("memmove", "native Darwin memmove / dm_copy_big for large non-overlapping guest moves",
+                 void *, h_force_memmove, void *dst, const void *src, size_t n) {
+    if (n >= 65536u) {
+        dm_guest_write_prepare(dst, n);
+        if (!dm_ranges_overlap(dst, src, n) && dm_copy_big) {
+            dm_copy_big(dst, src, n, 5);
+            return dst;
+        }
+    }
+    return memmove(dst, src, n);
+}
+
+HLE_FORCE_DIRECT("memset", "native Darwin memset with write-protect dirty prepare for large guest fills",
+                 void *, h_force_memset, void *dst, int c, size_t n) {
+    if (n >= 65536u) dm_guest_write_prepare(dst, n);
+    return memset(dst, c, n);
+}
+
+// Host Darwin libz.1.dylib loader (resolved once via dlopen so dm/host/Makefile and standalone tests need no -lz link flag).
+typedef int (*dm_zlib_inflateInit2_fn)(z_streamp, int, const char *, int);
+typedef int (*dm_zlib_inflate_fn)(z_streamp, int);
+typedef int (*dm_zlib_inflateEnd_fn)(z_streamp);
+typedef int (*dm_zlib_uncompress_fn)(Bytef *, uLongf *, const Bytef *, uLong);
+typedef int (*dm_zlib_uncompress2_fn)(Bytef *, uLongf *, const Bytef *, uLong *);
+static struct {
+    dm_zlib_inflateInit2_fn inflateInit2_;
+    dm_zlib_inflate_fn inflate;
+    dm_zlib_inflateEnd_fn inflateEnd;
+    dm_zlib_uncompress_fn uncompress;
+    dm_zlib_uncompress2_fn uncompress2;
+    int ready;
+} g_dm_zlib;
+static pthread_once_t g_dm_zlib_once = PTHREAD_ONCE_INIT;
+
+static void dm_zlib_load(void) {
+    void *h = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return;
+    g_dm_zlib.inflateInit2_ = (dm_zlib_inflateInit2_fn)dlsym(h, "inflateInit2_");
+    g_dm_zlib.inflate = (dm_zlib_inflate_fn)dlsym(h, "inflate");
+    g_dm_zlib.inflateEnd = (dm_zlib_inflateEnd_fn)dlsym(h, "inflateEnd");
+    g_dm_zlib.uncompress = (dm_zlib_uncompress_fn)dlsym(h, "uncompress");
+    g_dm_zlib.uncompress2 = (dm_zlib_uncompress2_fn)dlsym(h, "uncompress2");
+    g_dm_zlib.ready = g_dm_zlib.inflateInit2_ && g_dm_zlib.inflate && g_dm_zlib.inflateEnd &&
+                      g_dm_zlib.uncompress && g_dm_zlib.uncompress2;
+}
+
+static unsigned dm_zlib_decompress_oneshot(void *dst, size_t dstSz, const void *src, size_t srcSz, int wbits) {
+    if ((!dst && dstSz) || (!src && srcSz)) return 0;
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    if (!g_dm_zlib.ready) return 0;
+    if (dst && dstSz) dm_guest_write_prepare(dst, dstSz);
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (g_dm_zlib.inflateInit2_(&zs, wbits, ZLIB_VERSION, (int)sizeof zs) != Z_OK) return 0;
+    const uint8_t *in_p = (const uint8_t *)src;
+    uint8_t *out_p = (uint8_t *)dst;
+    size_t in_rem = srcSz, out_rem = dstSz;
+    int rc = Z_OK;
+    for (;;) {
+        if (zs.avail_in == 0 && in_rem > 0) {
+            uInt chunk = in_rem > (size_t)UINT_MAX ? UINT_MAX : (uInt)in_rem;
+            zs.next_in = (Bytef *)(uintptr_t)in_p;
+            zs.avail_in = chunk;
+            in_p += chunk;
+            in_rem -= chunk;
+        }
+        if (zs.avail_out == 0 && out_rem > 0) {
+            uInt chunk = out_rem > (size_t)UINT_MAX ? UINT_MAX : (uInt)out_rem;
+            zs.next_out = (Bytef *)out_p;
+            zs.avail_out = chunk;
+            out_p += chunk;
+            out_rem -= chunk;
+        }
+        rc = g_dm_zlib.inflate(&zs, (in_rem == 0 && out_rem == 0) ? Z_FINISH : Z_NO_FLUSH);
+        if (rc == Z_STREAM_END) break;
+        if (rc == Z_BUF_ERROR && (in_rem > 0 || out_rem > 0)) continue;
+        if (rc != Z_OK) break;
+    }
+    unsigned ok = (rc == Z_STREAM_END && (size_t)zs.total_out <= dstSz) ? 1u : 0u;
+    g_dm_zlib.inflateEnd(&zs);
+    return ok;
+}
+
+HLE_FORCE_BIG("_ZN2nn4util14DecompressZlibEPvmPKvmS1_m", "native host libz DecompressZlib (windowBits=15) on big host stack",
+              unsigned, h_util_DecompressZlib, void *dst, size_t dstSz, const void *src, size_t srcSz, void *work, size_t workSz) {
+    (void)work; (void)workSz;
+    return dm_zlib_decompress_oneshot(dst, dstSz, src, srcSz, 15);
+}
+
+HLE_FORCE_BIG("_ZN2nn4util14DecompressGzipEPvmPKvmS1_m", "native host libz DecompressGzip (windowBits=31) on big host stack",
+              unsigned, h_util_DecompressGzip, void *dst, size_t dstSz, const void *src, size_t srcSz, void *work, size_t workSz) {
+    (void)work; (void)workSz;
+    return dm_zlib_decompress_oneshot(dst, dstSz, src, srcSz, 31);
+}
+
+HLE_FORCE_BIG("uncompress", "native host libz uncompress on big host stack",
+              int, h_zlib_uncompress, Bytef *dest, uLongf *destLen, const Bytef *source, uLong sourceLen) {
+    if (!destLen) return Z_STREAM_ERROR;
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    if (!g_dm_zlib.ready) return Z_MEM_ERROR;
+    if (dest && *destLen) dm_guest_write_prepare(dest, (size_t)*destLen);
+    return g_dm_zlib.uncompress(dest, destLen, source, sourceLen);
+}
+
+HLE_FORCE_BIG("uncompress2", "native host libz uncompress2 on big host stack",
+              int, h_zlib_uncompress2, Bytef *dest, uLongf *destLen, const Bytef *source, uLong *sourceLen) {
+    if (!destLen || !sourceLen) return Z_STREAM_ERROR;
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    if (!g_dm_zlib.ready) return Z_MEM_ERROR;
+    if (dest && *destLen) dm_guest_write_prepare(dest, (size_t)*destLen);
+    return g_dm_zlib.uncompress2(dest, destLen, source, sourceLen);
+}
+
+// Bounds-checked NEON 16 B wild-copy + overlapping match-copy LZ4 block decoder.
+static int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, int targetOutputSize, int dstCapacity, int partial) {
+    if (compressedSize <= 0 || dstCapacity < 0 || !src || (!dst && dstCapacity > 0)) return -1;
+    if (partial) {
+        if (targetOutputSize < 0) return -1;
+        if (targetOutputSize == 0) return 0;
+        if (targetOutputSize > dstCapacity) targetOutputSize = dstCapacity;
+    } else {
+        targetOutputSize = dstCapacity;
+    }
+    if (dst && dstCapacity > 0) dm_guest_write_prepare(dst, (size_t)dstCapacity);
+
+    const uint8_t *ip = (const uint8_t *)src;
+    const uint8_t *const iend = ip + (size_t)compressedSize;
+    uint8_t *op = (uint8_t *)dst;
+    uint8_t *const obase = op;
+    uint8_t *const oend = op + (size_t)dstCapacity;
+    uint8_t *const otarget = op + (size_t)targetOutputSize;
+
+    for (;;) {
+        if (ip >= iend) return -1;
+        unsigned token = *ip++;
+        size_t lit = token >> 4;
+        if (lit == 15u) {
+            for (;;) {
+                if (ip >= iend) return -1;
+                unsigned s = *ip++;
+                lit += s;
+                if (lit > (size_t)(iend - ip)) return -1;
+                if (s != 255u) break;
+            }
+        }
+        if (lit > (size_t)(iend - ip)) return -1;
+        if (partial && lit >= (size_t)(otarget - op)) {
+            size_t copy = (size_t)(otarget - op);
+            if (copy) memcpy(op, ip, copy);
+            op += copy;
+            return (int)(op - obase);
+        }
+        if (lit > (size_t)(oend - op)) return -1;
+        if (lit) {
+#if defined(__aarch64__)
+            if ((size_t)(otarget - op) - lit >= 16u && (size_t)(iend - ip) - lit >= 16u) {
+                uint8_t *d = op;
+                const uint8_t *s = ip;
+                uint8_t *const dend = op + lit;
+                do {
+                    vst1q_u8(d, vld1q_u8(s));
+                    d += 16u;
+                    s += 16u;
+                } while (d < dend);
+            } else
+#endif
+            {
+                memcpy(op, ip, lit);
+            }
+            ip += lit;
+            op += lit;
+        }
+        if (ip == iend) return (int)(op - obase);
+        if ((size_t)(iend - ip) < 2u) return -1;
+        size_t off = (size_t)ip[0] | ((size_t)ip[1] << 8);
+        ip += 2u;
+        if (off == 0 || off > (size_t)(op - obase)) return -1;
+
+        size_t mlen = (token & 0x0Fu) + 4u;
+        if ((token & 0x0Fu) == 15u) {
+            for (;;) {
+                if (ip >= iend) return -1;
+                unsigned s = *ip++;
+                mlen += s;
+                if (!partial && mlen > (size_t)(oend - op)) return -1;
+                if (mlen > (size_t)INT_MAX) return -1;
+                if (s != 255u) break;
+            }
+        }
+        size_t copy_len = mlen;
+        int stop_after = 0;
+        if (partial && copy_len >= (size_t)(otarget - op)) {
+            copy_len = (size_t)(otarget - op);
+            stop_after = 1;
+        } else if (copy_len > (size_t)(oend - op)) {
+            return -1;
+        }
+
+        const uint8_t *match = op - off;
+        if (off == 1u) {
+            memset(op, match[0], copy_len);
+            op += copy_len;
+        } else if (off >= 16u) {
+#if defined(__aarch64__)
+            if ((size_t)(otarget - op) - copy_len >= 16u) {
+                uint8_t *d = op;
+                const uint8_t *s = match;
+                uint8_t *const dend = op + copy_len;
+                do {
+                    vst1q_u8(d, vld1q_u8(s));
+                    d += 16u;
+                    s += 16u;
+                } while (d < dend);
+                op = dend;
+            } else
+#endif
+            if (copy_len <= off) {
+                memcpy(op, match, copy_len);
+                op += copy_len;
+            } else {
+#if defined(__aarch64__)
+                size_t rem = copy_len;
+                while (rem >= 16u) {
+                    vst1q_u8(op, vld1q_u8(match));
+                    op += 16u;
+                    match += 16u;
+                    rem -= 16u;
+                }
+                while (rem--) *op++ = *match++;
+#else
+                for (size_t k = 0; k < copy_len; k++) op[k] = match[k];
+                op += copy_len;
+#endif
+            }
+        } else {
+            // Overlapping match with 2 <= off < 16: prime a full multiple of `off` >= 16 B, then NEON copy from distance `step`.
+            size_t step = off * ((16u + off - 1u) / off);
+#if defined(__aarch64__)
+            if (copy_len > step && (size_t)(otarget - op) - copy_len >= 16u) {
+                for (size_t k = 0; k < step; k++) op[k] = match[k];
+                uint8_t *d = op + step;
+                const uint8_t *s = op;
+                uint8_t *const dend = op + copy_len;
+                do {
+                    vst1q_u8(d, vld1q_u8(s));
+                    d += 16u;
+                    s += 16u;
+                } while (d < dend);
+                op = dend;
+            } else
+#endif
+            {
+                for (size_t k = 0; k < copy_len; k++) op[k] = match[k];
+                op += copy_len;
+            }
+        }
+        if (stop_after) return (int)(op - obase);
+    }
+}
+
+HLE_FORCE_BIG("LZ4_decompress_safe", "native bounds-checked NEON LZ4 block decoder on big host stack",
+              int, h_lz4_decompress_safe, const char *src, char *dst, int compressedSize, int dstCapacity) {
+    return dm_lz4_decode_block(src, dst, compressedSize, dstCapacity, dstCapacity, 0);
+}
+
+HLE_FORCE_BIG("LZ4_decompress_safe_partial", "native bounds-checked NEON LZ4 partial block decoder on big host stack",
+              int, h_lz4_decompress_safe_partial, const char *src, char *dst, int compressedSize, int targetOutputSize, int dstCapacity) {
+    return dm_lz4_decode_block(src, dst, compressedSize, targetOutputSize, dstCapacity, 1);
 }

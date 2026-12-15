@@ -1190,9 +1190,12 @@ class TestW52NvnTbdrMppDietStatic(unittest.TestCase):
         self.assertIn("g_bl_live_rmu_skips", mtl)
         self.assertIn("pk_ts_idx", mtl)
         self.assertIn("int csd = !t->depth && t->dse", mtl)
-        # Keep DM_POST_AA_MPP default 0 unchanged
+        # DM_POST_AA_MPP default stays 0 on macOS (1 on iPhone once W53-3 lands)
         m_aa = mtl.split("static int aa_mpp_on(void) {", 1)[1].split("}", 1)[0]
-        self.assertIn("return 0;", m_aa)
+        self.assertRegex(
+            m_aa,
+            r"\breturn\s+(?:0|\(?TARGET_OS_IPHONE(?:\s*&&\s*!TARGET_OS_MACCATALYST)?\)?\s*\?\s*1\s*:\s*0);",
+        )
 
         hle = HLE_NVN_C.read_text(encoding="utf-8")
         self.assertIn("ft_hent", hle)

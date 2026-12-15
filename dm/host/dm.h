@@ -344,6 +344,7 @@ void dm_gfx_inactive(int on);   // hle_nvn.c: the iOS scene resigns active (1) o
 void dm_gfx_exiting(void);      // hle_nvn.c: the graceful exit begins (hle_lifecycle.c, first), for the crash guard alone: a start that ends there is no crash of the archive
 extern void (*dm_mem_ready_hook)(void);   // hle_svc.c: called once the guest's address space is reserved (mem_init_once); main.c sets it (the bundled pipeline archive's early open, nvn_mtl.m)
 void dm_gfx_pressure(int level);   // hle_nvn.c: the system's memory pressure (the front ends' dispatch source): 0 back to normal, 1 warning, 2 critical; logged, and idle memory given back (DM_MEMORY_TRIM=0: logged only)
+void dm_thermal_set(int level);       // hle_os.c: publish clamped thermal state 0..3 (Nominal..Critical, respecting DM_HEAT_FORCE) to the 128 B global thermal cache line
 void dm_heat_poke(void);              // hle_nvn.c: the thermal state changed (the front end's notification): the heat ladder samples at the next call (nvn_heat.h)
 void dm_heat_timer_tick(void);        // hle_nvn.c: the front end's 1 s timer: the heat ladder samples while no frames are presented; nothing while the app is away
 uint64_t dm_gfx_trim(int level);   // hle_nvn.c: give back the idle graphics caches and sweep the guest's files now; only with no submission open and the GPU drained (dm_gfx_suspend does it going to the background); the bytes

@@ -9,6 +9,7 @@
 // back without blocking. A run past the computation is what stalled Dark Souls Remastered's render thread for 30-60 ms (docs/reference/frame-rate.md, Time-constraint computation declared
 // below the thread's peaks), hence the peak in the size
 #pragma once
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #ifdef __APPLE__
@@ -17,7 +18,8 @@
 enum { NVN_RTW_WIN = 120 };
 #define NVN_RTW_FLOOR 0.1   // of the period, and at least 1 ms
 #define NVN_RTW_CAP 0.9     // of the period: matches the acquiring thread's 0.9 cap (hle_nvn.c) so heavy replay frames (13.3-15 ms under CLPC floor) do not overrun and spill to E-cores
-#define NVN_RTW_START 0.5   // of the period, until the first window is measured
+#define NVN_RTW_START 0.20  // of the period for replay, until the first 16-frame bootstrap window settles
+#define NVN_RTW_ENCODE_START 0.10 // of the period for dm-encode, until the first 16-frame bootstrap window settles
 #define NVN_RTW_ENCODE_CAP 0.30   // cap dm-encode to 30% of period (5.0 ms at 60 Hz) under 2-P-core aggregate budget
 #define NVN_RT_BUDGET_PCT_2P 145  // default aggregate RT computation budget (% of frame period) on <=2 P-cores
 enum { NVN_RT_SLOT_MAIN = 0, NVN_RT_SLOT_REPLAY = 1, NVN_RT_SLOT_ENCODE = 2 };
@@ -27,6 +29,8 @@ typedef struct nvn_rtw {
     uint64_t frame, cpu, wall;  // the frame, this thread's CPU time (ns), and wall time (ns) at the last tick
     double win[NVN_RTW_WIN]; int n, over_streak;   // CPU ms per frame, this window; consecutive overruns for immediate boost
     double comp_ms, period_ms;  // what is declared (0: nothing yet)
+    double recent_ema_ms;       // lightweight 24-frame rolling EMA (ms) for prompt downward RT release
+    uint8_t settled;            // 0: bootstrap window (16 frames); 1: post-bootstrap steady sizing
     uint64_t over, over_shown;  // frames whose CPU time ran past comp_ms (the thread itself, atomically), and that count at the last thread policy line (rtw_states, under g_rt_mu)
 #ifdef __APPLE__
     mach_port_t port;           // this thread, a send right of our own: the thread policy line reads it (rt_policy_line)
@@ -34,6 +38,8 @@ typedef struct nvn_rtw {
     uint32_t port;
 #endif
 } nvn_rtw;
+typedef nvn_rtw nvn_rtw_t;
+static inline double nvn_rtw_floor_ms(double period_ms) { return fmin(1.25, fmax(0.65, period_ms * 0.04)); }
 int nvn_replay_rt(void);                                     // the profile's replay_rt, DM_REPLAY_RT overriding it; logs once when on
 void nvn_rtw_tick(nvn_rtw *w, uint64_t frame);               // on the thread itself, at each new frame it works on (a frame that goes back is ignored)
 double nvn_rtw_size_ms(const double *v, int n, double period_ms);   // the computation for n per-frame CPU times (ms), sorted or not; floor and cap applied

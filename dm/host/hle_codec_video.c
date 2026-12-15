@@ -41,6 +41,10 @@
 #include "hle_movie_av1.h"   // AV1 on VideoToolbox
 #include "hle_movie_vp9.h"   // VP9 on VideoToolbox or libvpx, VP8 on libvpx
 #include "hle_movie_vt.h"
+#ifdef __APPLE__
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *);
+#endif
 
 #define CV_MAGIC 0x56436d44u        // 'DmCV'
 #define CV_SYNC 0x53436d44u         // 'DmCS': a sync handle the host made (dec id, index, generation)
@@ -66,6 +70,7 @@ typedef struct {
     mav1 *av1;   // AV1: VideoToolbox, or dav1d where the Mac has no AV1 decoder (hle_movie_av1.c; the iOS build has no dav1d)
     movie_vt_control vt;
     struct { cv_pool *pool; uint32_t pidx; int reg, filled; uint32_t gen, filled_gen; uint16_t w, h; int64_t ts; uint8_t eos; } buf[CV_BUFS];
+    cv_pool *last_pool;                       // most recently registered image pool (cleared on pool finalize; drained in cv_dec_reset)
     uint32_t fifo[8], fhead, fcount;          // acquirable indices
     uint32_t pend[CV_BUFS], phead, pcount;    // released, waiting for a picture
     vpx_image_t *held[CV_HOLD]; int64_t held_ts[CV_HOLD]; uint8_t held_eos[CV_HOLD]; int nheld;
@@ -250,7 +255,18 @@ static void drain(cv_dec *d, int took) {
             vpx_image_t *im = d->held[0]; int64_t ts = d->held_ts[0]; uint8_t eos = d->held_eos[0];
             held_drop(d, 1);
             b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = ts; b->eos = eos;
-            if (b->pool && b->pidx < b->pool->count) { pool_native_write(b->pool, b->pidx, im); if (b->pool->img[b->pidx]) cv_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = im; } else cv_img_free(im);
+            if (b->pool && b->pidx < b->pool->count) {
+                if (atomic_load_explicit(&b->pool->native, memory_order_relaxed)) {
+                    pool_native_write(b->pool, b->pidx, im);
+                    if (b->pool->img[b->pidx]) { cv_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = NULL; }
+                    cv_img_free(im);   // native pool already converted into RGBA in pool->mem: release CVPixelBuffer immediately
+                } else {
+                    if (b->pool->img[b->pidx]) cv_img_free(b->pool->img[b->pidx]);
+                    b->pool->img[b->pidx] = im;
+                }
+            } else {
+                cv_img_free(im);
+            }
             if (!d->pictures++) LOG("[codec] %s decoder %u: first picture %ux%u into buffer %u", k_cv_name[d->codec], d->id, b->w, b->h, i);
             pace_out(d, ts);
         } else { b->w = b->h = 0; b->ts = 0; b->eos = 1; d->eos_pending = 0; }
@@ -301,7 +317,7 @@ HLE_FORCE("_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePool
 HLE_FORCE("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", "frees the host pool", void, h_cv_poolfin, void *t) {
     cv_pool *p = pool_of(t); if (!p) return;
     pthread_mutex_lock(&g_cv_mu);   // a decoder still holding a buffer of this pool keeps it, with no pool to write its picture into
-    for (int k = 0; k < 16; k++) if (g_cv[k]) { pthread_mutex_lock(&g_cv[k]->mu); for (int i = 0; i < CV_BUFS; i++) if (g_cv[k]->buf[i].pool == p) g_cv[k]->buf[i].pool = NULL; pthread_mutex_unlock(&g_cv[k]->mu); }
+    for (int k = 0; k < 16; k++) if (g_cv[k]) { pthread_mutex_lock(&g_cv[k]->mu); for (int i = 0; i < CV_BUFS; i++) if (g_cv[k]->buf[i].pool == p) g_cv[k]->buf[i].pool = NULL; if (g_cv[k]->last_pool == p) g_cv[k]->last_pool = NULL; pthread_mutex_unlock(&g_cv[k]->mu); }
     if (p->slot) g_cv_pools[p->slot - 1] = NULL;
     pthread_mutex_unlock(&g_cv_mu);
     for (uint32_t i = 0; i < p->count; i++) if (p->img[i]) cv_img_free(p->img[i]);
@@ -446,7 +462,7 @@ static Result cv_dec_fin(void *t) {
 static Result cv_dec_reg(void *t, uint32_t i, void *pool, uint32_t pidx) {
     cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) { LOG("[RED] nn::codec::Register…DecoderBuffer index %u", i); return CV_R(2004); }
     pthread_mutex_lock(&d->mu);
-    d->buf[i].pool = pool_of(pool); d->buf[i].pidx = pidx; d->buf[i].reg = 1; d->buf[i].filled = 0; d->buf[i].gen = 0; d->buf[i].filled_gen = 0;
+    d->buf[i].pool = pool_of(pool); if (d->buf[i].pool) d->last_pool = d->buf[i].pool; d->buf[i].pidx = pidx; d->buf[i].reg = 1; d->buf[i].filled = 0; d->buf[i].gen = 0; d->buf[i].filled_gen = 0;
     if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at register %u", i);
     pthread_mutex_unlock(&d->mu);
     return 0;
@@ -471,6 +487,15 @@ static Result cv_dec_reset(void *t) {   // Stop / Flush: pictures not yet given 
     pthread_mutex_lock(&d->mu);
     for (int i = 0; i < d->nheld; i++) cv_img_free(d->held[i]);
     d->nheld = 0; d->eos_pending = 0;
+    for (int i = 0; i < CV_BUFS; i++) {
+        cv_pool *p = d->buf[i].pool;
+        if (!p || !p->img) continue;
+        for (uint32_t j = 0; j < p->count; j++) if (p->img[j]) { cv_img_free(p->img[j]); p->img[j] = NULL; }
+    }
+    if (d->last_pool && d->last_pool->img) {
+        cv_pool *p = d->last_pool;
+        for (uint32_t j = 0; j < p->count; j++) if (p->img[j]) { cv_img_free(p->img[j]); p->img[j] = NULL; }
+    }
     pace_log(d, "stopped or flushed"); d->ts_n = 0;   // a new stream: its clock and picture rate start again
     atomic_store_explicit(&g_cv_reset_ns, now_ns(), memory_order_relaxed);
     cv_open(d); movie_vt_continue(&d->vt);
@@ -515,7 +540,7 @@ static vpx_image_t *cv_av1_to_img(const mav1_picture *p) {   // VideoToolbox: ze
 // A refusal (CV_BUSY, nn::codec 3603) is the decoder's defined answer, not a fault: NintendoSDK_movie's detail::SubmitDecoderInputBuffer turns exactly that result into its
 // own retry code 0x7a, which VideoDecoder::DecodeAsync hands back to the player, and aborts on any other failure (Ocarina of Time's subsdk0 +0x10fd20, +0x103840). So it is
 // logged plainly; a picture the host has to drop prints its own [RED] line (cv_hold)
-static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t size, int64_t ts, bool eos) {
+static Result cv_dec_submit_body(uint64_t *out, void *t, const void *data, uint64_t size, int64_t ts, bool eos) {
     cv_dec *d = cv_of(t); if (!d || !out || (size && !data)) return CV_R(2004);
     pthread_mutex_lock(&d->mu);
     if (d->nheld >= CV_HOLD) { static int n; if (n++ < 4) LOG("nn::codec %s: busy (result 3603), a packet refused with %d pictures waiting for a released buffer",k_cv_name[d->codec], d->nheld); if (d->event) hle_clear_system_event(d->event); pthread_mutex_unlock(&d->mu); return CV_BUSY; }
@@ -553,6 +578,16 @@ static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t s
     drain(d, 1);
     pthread_mutex_unlock(&d->mu);
     return 0;
+}
+static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t size, int64_t ts, bool eos) {
+#ifdef __APPLE__
+    void *arp = objc_autoreleasePoolPush();
+    Result r = cv_dec_submit_body(out, t, data, size, ts, eos);
+    objc_autoreleasePoolPop(arp);
+    return r;
+#else
+    return cv_dec_submit_body(out, t, data, size, ts, eos);
+#endif
 }
 static Result cv_dec_acq(uint32_t *idx, cv_sync *sync, void *t) {
     cv_dec *d = cv_of(t); if (!d) return CV_R(2004);

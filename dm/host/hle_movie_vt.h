@@ -11,7 +11,7 @@ void movie_vt_cancel(movie_vt_control *control);
 void movie_vt_continue(movie_vt_control *control);
 int movie_vt_wait(movie_vt_control *control);
 int movie_vt_wait_unavailable(movie_vt_control *control);
-enum { MOVIE_VT_CANCELLED = 1 };
+enum { MOVIE_VT_CANCELLED = 1, MOVIE_VT_HISTORY_MAX = 256 };
 
 typedef struct {
     CMSampleBufferRef *samples;
@@ -25,15 +25,26 @@ static void movie_vt_clear(movie_vt_history *h) {
     for (size_t i = 0; i < h->count; i++) CFRelease(h->samples[i]);
     free(h->samples); h->samples = NULL; h->count = h->capacity = 0; h->key = 0;
 }
-static void movie_vt_remember(movie_vt_history *h, CMSampleBufferRef sample) {
-    if (!h->key) return;
+static void movie_vt_history_push(movie_vt_history *h, CMSampleBufferRef sample) {
+    if (!h->key || !sample) return;
+    if (h->count >= MOVIE_VT_HISTORY_MAX) {
+        // Keep index 0 (initial random-access/parameter packet) and drop/release the oldest non-parameter packet at index 1.
+        size_t drop = h->count > 1 ? 1 : 0;
+        CFRelease(h->samples[drop]);
+        if (drop + 1 < h->count) memmove(h->samples + drop, h->samples + drop + 1, (h->count - drop - 1) * sizeof *h->samples);
+        h->count--;
+    }
     if (h->count == h->capacity) {
         size_t capacity = h->capacity ? h->capacity * 2 : 16;
+        if (capacity > MOVIE_VT_HISTORY_MAX) capacity = MOVIE_VT_HISTORY_MAX;
         CMSampleBufferRef *samples = realloc(h->samples, capacity * sizeof *samples);
         if (!samples) die("movie: compressed VideoToolbox history allocation failed");
         h->samples = samples; h->capacity = capacity;
     }
     h->samples[h->count++] = (CMSampleBufferRef)CFRetain(sample);
+}
+static void movie_vt_remember(movie_vt_history *h, CMSampleBufferRef sample) {
+    movie_vt_history_push(h, sample);
 }
 static OSStatus movie_vt_submit(movie_vt_history *h, VTDecompressionSessionRef session, CMSampleBufferRef sample, void *source) {
     if (h->replaying && !movie_vt_wait(h->control)) return MOVIE_VT_CANCELLED;

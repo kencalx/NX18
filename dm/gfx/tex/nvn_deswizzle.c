@@ -9,6 +9,18 @@
 #include <string.h>
 
 #if defined(__aarch64__)
+// Weak fallbacks so standalone texture unit tests (e.g., dm/gfx/tex/tests/t_tex) link without dm_copy.c / dm_copy_ssve.S;
+// overridden at link time by strong SME2 definitions in dm_copy.c and dm_copy_ssve.S in full host / GFX builds.
+__attribute__((weak)) int dm_sme2_try_enter(void) { return 0; }
+__attribute__((weak)) void dm_sme2_leave(void) {}
+__attribute__((weak)) void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitch,
+                                                   const uint8_t *gob_src, size_t num_gobs_x,
+                                                   size_t gob_stride) {
+    (void)dst_row0; (void)pitch; (void)gob_src; (void)num_gobs_x; (void)gob_stride;
+}
+#endif
+
+#if defined(__aarch64__)
 #include <arm_neon.h>
 typedef uint8x16_t gob_v16;
 static inline gob_v16 gob_load16(const uint8_t *p) { return vld1q_u8(p); }
@@ -244,20 +256,63 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint64_t bh = 1ull << th, bd = 1ull << td;
     uint64_t block = 512ull * bh * bd, gobs_x = (lb64 + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
     uint32_t full_rows = (row_bytes >= 64) ? (rows & ~7u) : 0;
+#if defined(__aarch64__)
+    // Streaming-SVE (FEAT_SME2) Tegra X1 deswizzle for large full-GOB-width textures (>= 64 KiB, 64 B aligned dst & pitch):
+    // acquire the cluster SME2 gate once and stream only 8-row bands whose [start, end) lies strictly inside 4 KiB-aligned
+    // interior pages, so SME2 non-temporal stores never share a 4 KiB page with NEON head/tail bands or bottom rows.
+    int use_sme = 0;
+    if (to_linear && !sw2 && full_rows >= 8u && (row_bytes & 63u) == 0 &&
+        ((uintptr_t)lin & 63u) == 0 && (pitch & 63u) == 0 &&
+        (uint64_t)slices * rows * row_bytes >= 65536ull) {
+        int (*enter_fn)(void) = dm_sme2_try_enter;
+        void (*leave_fn)(void) = dm_sme2_leave;
+        void (*deswz_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) = dm_ssve_deswizzle_gobs;
+        if (enter_fn && leave_fn && deswz_fn && enter_fn()) use_sme = 1;
+    }
+    uint32_t ngobs_row = row_bytes >> 6;
+#endif
     for (uint32_t z = 0; z < slices; z++) {
         uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1)) * bh * 512;
+        uint8_t *slice_lin = lin + (size_t)z * rows * pitch;
         uint32_t y = 0;
+#if defined(__aarch64__)
+        uint32_t sme_y_lo = full_rows, sme_y_hi = 0;
+        if (use_sme) {
+            uintptr_t sbase = (uintptr_t)slice_lin;
+            for (uint32_t yy = 0; yy < full_rows; yy += 8u) {
+                if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_lo = yy; break; }
+            }
+            if (sme_y_lo < full_rows) {
+                for (uint32_t yy = full_rows; yy > sme_y_lo; yy -= 8u) {
+                    if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_hi = yy; break; }
+                }
+            }
+            if (sme_y_hi <= sme_y_lo) { sme_y_lo = full_rows; sme_y_hi = 0; }
+        }
         for (; y < full_rows; y += 8) {
             uint64_t band = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512;
-            uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
+            uint8_t *row = slice_lin + (size_t)y * pitch;
+            if (use_sme && y >= sme_y_lo && y < sme_y_hi)
+                dm_ssve_deswizzle_gobs(row, pitch, bl + zb + band, ngobs_row, (size_t)block);
+            else
+                move_gob_band(bl + zb + band, row, row_bytes, pitch, block, sw2, to_linear);
+        }
+#else
+        for (; y < full_rows; y += 8) {
+            uint64_t band = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512;
+            uint8_t *row = slice_lin + (size_t)y * pitch;
             move_gob_band(bl + zb + band, row, row_bytes, pitch, block, sw2, to_linear);
         }
+#endif
         for (; y < rows; y++) {
             uint64_t p = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512 + gob->y[y & 7];
-            uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
+            uint8_t *row = slice_lin + (size_t)y * pitch;
             move_bl_row(bl + zb + p, row, row_bytes, block, gob->x, to_linear);
         }
     }
+#if defined(__aarch64__)
+    if (use_sme) dm_sme2_leave();
+#endif
     return 0;
 }
 

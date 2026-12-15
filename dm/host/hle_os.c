@@ -3,10 +3,60 @@
 #include <pthread.h>
 #include "hle.h"
 #include <mach/mach_time.h>
+#include <math.h>
 #include <stdatomic.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+
+// Lock-free 128 B cache-line-isolated global thermal level (0=Nominal, 1=Fair, 2=Serious, 3=Critical).
+// Read via weak dm_thermal_level_line_ in dm_spin.h (dm_thermal_fast / dm_spin_scale_thermal).
+typedef union { _Atomic int v; char pad[128]; } dm_thermal_line_t;
+_Static_assert(sizeof(dm_thermal_line_t) == 128, "128B line");
+_Alignas(128) dm_thermal_line_t dm_thermal_level_line_ = {0};
+
+static int thermal_force_eval(const char *s, double t_s) {
+    if (!s || !*s) return -2;
+    if (s[0] >= '0' && s[0] <= '3' && !s[1]) return s[0] - '0';
+    int st[16], n = 0;
+    double from[16];
+    while (*s) {
+        if (n == 16) return -2;
+        char *e = NULL;
+        long v = strtol(s, &e, 10);
+        if (e == s || *e != ':' || v < 0 || v > 3) return -2;
+        s = e + 1;
+        double t = strtod(s, &e);
+        if (e == s || !isfinite(t) || !(t >= 0.0) || (n && t < from[n - 1])) return -2;
+        st[n] = (int)v;
+        from[n] = t;
+        n++;
+        s = e;
+        if (*s == ',') s++;
+        else if (*s) return -2;
+    }
+    int r = -2;
+    for (int i = 0; i < n; i++) if (t_s >= from[i]) r = st[i];
+    return r;
+}
+
+static uint64_t g_thermal_t0_ns;
+static pthread_once_t g_thermal_t0_once = PTHREAD_ONCE_INIT;
+static void thermal_t0_init(void) { g_thermal_t0_ns = now_ns(); }
+
+void dm_thermal_set(int level) {
+    const char *fo = getenv("DM_HEAT_FORCE");
+    if (fo && *fo) {
+        pthread_once(&g_thermal_t0_once, thermal_t0_init);
+        uint64_t now = now_ns();
+        double t_s = now > g_thermal_t0_ns ? (double)(now - g_thermal_t0_ns) / 1e9 : 0.0;
+        int forced = thermal_force_eval(fo, t_s);
+        if (forced >= 0) level = forced;
+    }
+    if (level < 0) level = 0;
+    if (level > 3) level = 3;
+    atomic_store_explicit(&dm_thermal_level_line_.v, level, memory_order_relaxed);
+}
 
 // ---------- Side table ----------
 #define OM_SIZE (1u << 18)

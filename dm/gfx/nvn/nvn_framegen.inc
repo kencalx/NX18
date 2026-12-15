@@ -37,6 +37,22 @@
 #include "nvn_framegen.h"
 #include "nvn_fg_coreai_pkg.h"
 #include "nvn_ane.h"
+#define NX_FG_PRE_HUD_HOOKS 1
+
+#ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
+#define NX_DM_THERMAL_LEVEL_LINE_DECLARED 1
+typedef union { _Atomic int v; char pad[128]; } nx_thermal_level_line_t;
+__attribute__((weak)) nx_thermal_level_line_t dm_thermal_level_line_ __attribute__((aligned(128), used)) = {0};
+#endif
+#ifndef NX_THERMAL_LEVEL_NOW_DEFINED
+#define NX_THERMAL_LEVEL_NOW_DEFINED 1
+static inline int nx_thermal_level_now(void) {
+    int t = atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed);
+    if (t > 0) return t;
+    int d = dm_thermal_now();
+    return d > 0 ? d : 0;
+}
+#endif
 static int fg_on(void) {
     static int v = -1; if (v >= 0) return v;
     const char *e = getenv("DM_FRAMEGEN"); v = e && !strcmp(e, "1");
@@ -153,7 +169,7 @@ static int fg_power_why(void) {
     uint64_t t = now_ns(), at = atomic_load_explicit(&g_fg_preset_at, memory_order_relaxed);
     if (!at || t - at >= 1000000000ull) {
         atomic_store_explicit(&g_fg_preset_at, t, memory_order_relaxed);
-        int th = dm_thermal_now(), lp = dm_low_power_now();
+        int th = nx_thermal_level_now(), lp = dm_low_power_now();
         if (th < 0) { NSProcessInfo *pi = NSProcessInfo.processInfo; th = (int)pi.thermalState; lp = lp || pi.lowPowerModeEnabled; }   // the Mac
         atomic_store_explicit(&g_fg_th, th, memory_order_relaxed);
         atomic_store_explicit(&g_fg_lp, lp, memory_order_relaxed);
@@ -183,15 +199,17 @@ static int fg_power_why(void) {
     int player_off = atomic_load_explicit(&g_fg_player_off, memory_order_relaxed);
     if (player_off) { atomic_store_explicit(&g_fg_power, FG_OFF, memory_order_relaxed); return FG_OFF; }
     int eco = fg_eco_on();
-    uint64_t hot = atomic_load_explicit(eco ? &g_fg_hot_serious_ns : &g_fg_hot_ns, memory_order_relaxed);
-    int hot_calm = hot && (t <= hot || t - hot < g_fg_calm_ns);
     int th = atomic_load_explicit(&g_fg_th, memory_order_relaxed), lp = atomic_load_explicit(&g_fg_lp, memory_order_relaxed);
     int rung = nvn_heat_rung(), battery = atomic_load_explicit(&g_fg_battery, memory_order_relaxed);
-    int why = fg_eco_power_why(0, eco, th, lp, rung, hot_calm, battery);
-    int heat = fg_eco_power_why(0, eco, th, lp, rung, hot_calm, 0) == FG_THERMAL;
+    // Thermal-smart Fair / R1 preference: shift non-Eco FrameGen into Eco/ANE mode on rung == 1 (mild heat) instead of shutting off 120 Hz interpolation.
+    int eff_eco = eco || (rung == 1 && th < 2 && !lp && !battery);
+    uint64_t hot = atomic_load_explicit(eff_eco ? &g_fg_hot_serious_ns : &g_fg_hot_ns, memory_order_relaxed);
+    int hot_calm = hot && (t <= hot || t - hot < g_fg_calm_ns);
+    int why = fg_eco_power_why(0, eff_eco, th, lp, rung, hot_calm, battery);
+    int heat = fg_eco_power_why(0, eff_eco, th, lp, rung, hot_calm, 0) == FG_THERMAL;
     if (atomic_exchange_explicit(&g_fg_heat_said, heat, memory_order_relaxed) != heat) {
-        if (heat) MLOG("frame generation: steps aside for %s", (eco ? rung >= 4 : rung > 0) ? "a rung of the heat ladder" : eco ? "serious or critical heat" : "heat or Low Power Mode");
-        else MLOG("frame generation: back, no rung of the heat ladder and no %s for %g s", eco ? "serious heat" : "heat or Low Power Mode", g_fg_calm_ns / 1e9);
+        if (heat) MLOG("frame generation: steps aside for %s", (eff_eco ? rung >= 4 : rung > 0) ? "a rung of the heat ladder" : eff_eco ? "serious or critical heat" : "heat or Low Power Mode");
+        else MLOG("frame generation: back, no rung of the heat ladder and no %s for %g s", eff_eco ? "serious heat" : "heat or Low Power Mode", g_fg_calm_ns / 1e9);
     }
     atomic_store_explicit(&g_fg_power, why, memory_order_relaxed);
     return why;
@@ -202,6 +220,9 @@ enum { FG_RING = 4, FG_PATH_DLSS = 1, FG_PATH_NDSR = 2, FG_PATH_PRESENT = 3 };
 typedef struct {
     id<MTLTexture> dep, mot;      // the copies the interpolator reads (mot: the zero-motion texture on path (b))
     id<MTLTexture> ring_mot;      // the slot's own motion texture (kept while the slot holds zero motion)
+    id<MTLTexture> scene_col;     // Mode H1 pre-HUD scene colour snapshot S_n (pooled in ring_scene_col)
+    id<MTLTexture> ring_scene_col;
+    uint8_t has_scene_col;        // 1 when scene_col holds a valid pre-HUD snapshot for this capture
     NSUInteger cw, ch, dox, doy, mox, moy, iw, ih;   // content size and its corners in the depth and motion textures; the interpolator's input size
     float mvx, mvy, jx, jy;
     int rev, reset, path, busy, is_zero_mot;   // busy: the display link is encoding a generated frame from this slot (a capture skips it)
@@ -210,6 +231,10 @@ typedef struct {
 } fg_cap;
 static fg_cap g_fg_cap[FG_RING];
 static os_unfair_lock g_fg_lk = OS_UNFAIR_LOCK_INIT;
+static __strong id<MTLTexture> g_fg_prehud_target;   // active ow x oh post-upscale / post-tonemap canvas awaiting pre-HUD snap; under g_fg_lk
+static NSUInteger g_fg_prehud_w, g_fg_prehud_h;
+static uint64_t g_fg_prehud_frame;
+static uint8_t g_fg_prehud_snapped;
 static _Atomic uint64_t g_fg_cap_v, g_fg_cap_used;   // the newest capture (present_enqueue attaches it to the frame's present) and the last one consumed by present_enqueue
 static inline int fg_has_new_capture(void) { return atomic_load(&g_fg_cap_v) != atomic_load(&g_fg_cap_used); }
 static inline int fg_has_dlss_capture(void) {
@@ -325,7 +350,7 @@ static void fg_capture_ex(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUI
     id<MTLTexture> old_dep = nil, old_mot = nil;
     os_unfair_lock_lock(&g_fg_lk);
     int busy = s->busy;
-    if (!busy) { s->v = 0; old_dep = s->dep; old_mot = s->ring_mot; s->dep = nil; s->mot = nil; s->ring_mot = nil; }
+    if (!busy) { s->v = 0; old_dep = s->dep; old_mot = s->ring_mot; s->dep = nil; s->mot = nil; s->ring_mot = nil; s->scene_col = nil; s->has_scene_col = 0; }
     os_unfair_lock_unlock(&g_fg_lk);   // emptied while it is refilled: a frame still pointing at it is stale
     if (busy) { g_fg_cap_skipped++; return; }
     id<MTLTexture> d = fg_ring_tex(old_dep, dep.pixelFormat, dep.width, dep.height, "depth");
@@ -379,6 +404,7 @@ static void fg_capture_ex(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUI
     NSUInteger iw = MIN(d.width, m.width), ih = MIN(d.height, m.height);
     os_unfair_lock_lock(&g_fg_lk);
     s->dep = d; s->mot = m; s->ring_mot = mot ? m : old_mot; s->is_zero_mot = (mot == nil);
+    s->scene_col = nil; s->has_scene_col = 0;
     s->cw = MIN(cw, iw); s->ch = MIN(ch, ih); s->dox = dofs[0]; s->doy = dofs[1]; s->mox = (mot && !resample) ? mofs[0] : 0; s->moy = (mot && !resample) ? mofs[1] : 0;
     s->iw = iw; s->ih = ih; s->mvx = mvx; s->mvy = mvy; s->jx = jx; s->jy = jy; s->rev = rev; s->reset = reset; s->path = path; s->v = v;
     NSUInteger key[6] = {d.pixelFormat, m.pixelFormat, iw, ih, (NSUInteger)path, 0}; memcpy(s->key, key, sizeof key);
@@ -390,6 +416,114 @@ static void fg_capture_ex(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUI
 }
 static void fg_capture(int path, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger cw, NSUInteger ch, const NSUInteger dofs[2], const NSUInteger mofs[2], float mvx, float mvy, float jx, float jy, int rev, int reset) {
     fg_capture_ex(path, dep, mot, cw, ch, dofs, mofs, mvx, mvy, jx, jy, rev, reset, 0, 0);
+}
+// Mode H1 pre-HUD separation hooks (NX_FG_PRE_HUD_HOOKS): track the post-upscale / post-tonemap canvas and snapshot the HUD-free scene S_n into the current capture slot's pooled Private scene_col right before the first alpha-blended / sub-viewport 2D HUD draw.
+static inline int fg_prehud_valid_tex(id<MTLTexture> t) {
+    return t != nil && t.textureType == MTLTextureType2D && t.sampleCount == 1 && !mtl_fmt_depth(t.pixelFormat) && t.width >= 320 && t.height >= 180;
+}
+static void __attribute__((unused)) nx_fg_note_upscale_out_cb(id<MTL4CommandBuffer> cb, id<MTLTexture> out) {
+    if (!fg_on() || !fg_cap_wanted() || !fg_prehud_valid_tex(out)) return;
+    uint64_t f = atomic_load(&g_cur_frame);
+    uint64_t v = atomic_load(&g_fg_cap_v);
+    id<MTLTexture> old_sc = nil;
+    int can_snap = 0;
+    os_unfair_lock_lock(&g_fg_lk);
+    g_fg_prehud_target = out;
+    g_fg_prehud_w = out.width;
+    g_fg_prehud_h = out.height;
+    g_fg_prehud_frame = f;
+    g_fg_prehud_snapped = 0;
+    if (cb && v && v != atomic_load(&g_fg_cap_used)) {
+        fg_cap *s = &g_fg_cap[v % FG_RING];
+        if (s->v == v && !s->busy) {
+            old_sc = s->ring_scene_col;
+            s->ring_scene_col = nil;
+            s->scene_col = nil;
+            s->has_scene_col = 0;
+            can_snap = 1;
+        }
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+    if (!can_snap) return;
+    id<MTLTexture> sc = fg_ring_tex_ex(old_sc, out.pixelFormat, out.width, out.height,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, "scene color");
+    if (!sc) return;
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) { defer_obj_release(sc); return; }
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
+    [ce copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(out.width, out.height, 1)
+              toTexture:sc destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    [ce endEncoding];
+    os_unfair_lock_lock(&g_fg_lk);
+    fg_cap *s = &g_fg_cap[v % FG_RING];
+    if (s->v == v && !s->busy) {
+        s->ring_scene_col = sc;
+        s->scene_col = sc;
+        s->has_scene_col = 1;
+    } else {
+        os_unfair_lock_unlock(&g_fg_lk);
+        defer_obj_release(sc);
+        return;
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+}
+static void __attribute__((unused)) nx_fg_note_upscale_out(id<MTLTexture> out) {
+    nx_fg_note_upscale_out_cb(nil, out);
+}
+static void __attribute__((unused)) nx_fg_note_full_overwrite(id<MTLTexture> target) {
+    if (!fg_on() || !fg_cap_wanted() || !fg_prehud_valid_tex(target)) return;
+    uint64_t f = atomic_load(&g_cur_frame);
+    os_unfair_lock_lock(&g_fg_lk);
+    if ((g_fg_prehud_w == target.width && g_fg_prehud_h == target.height) || (!g_fg_prehud_w && fg_has_new_capture())) {
+        g_fg_prehud_target = target;
+        g_fg_prehud_w = target.width;
+        g_fg_prehud_h = target.height;
+        g_fg_prehud_frame = f;
+        g_fg_prehud_snapped = 0;
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+}
+static void __attribute__((unused)) nx_fg_maybe_snap_pre_hud(id<MTLTexture> target) {
+    if (!fg_on() || !fg_cap_wanted() || !fg_prehud_valid_tex(target)) return;
+    uint64_t v = atomic_load(&g_fg_cap_v);
+    if (!v || v == atomic_load(&g_fg_cap_used)) return;
+    id<MTLTexture> old_sc = nil;
+    int do_snap = 0;
+    os_unfair_lock_lock(&g_fg_lk);
+    if (g_fg_prehud_target == target && !g_fg_prehud_snapped) {
+        fg_cap *s = &g_fg_cap[v % FG_RING];
+        if (s->v == v && !s->busy) {
+            g_fg_prehud_snapped = 1;
+            old_sc = s->ring_scene_col;
+            s->ring_scene_col = nil;
+            s->scene_col = nil;
+            s->has_scene_col = 0;
+            do_snap = 1;
+        }
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
+    if (!do_snap) return;
+    id<MTLTexture> sc = fg_ring_tex_ex(old_sc, target.pixelFormat, target.width, target.height,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, "scene color");
+    if (!sc) return;
+    rp_end();
+    enc_b_copy_texture(blit(), target, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(target.width, target.height, 1),
+                       sc, 0, 0, MTLOriginMake(0, 0, 0));
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    os_unfair_lock_lock(&g_fg_lk);
+    fg_cap *s = &g_fg_cap[v % FG_RING];
+    if (s->v == v && !s->busy) {
+        s->ring_scene_col = sc;
+        s->scene_col = sc;
+        s->has_scene_col = 1;
+    } else {
+        os_unfair_lock_unlock(&g_fg_lk);
+        defer_obj_release(sc);
+        return;
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
 }
 // Path (a): DLSS evaluated through MetalFX's temporal scaler (dlss_eval). Full-res motion (!(flags & MV_LOW_RES)) is resampled to iw x ih and scaled into input pixels
 static void fg_capture_dlss(const p_dlss *a, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh, int reset) {
@@ -601,6 +735,19 @@ static void fg_capture_ndsr(NvShader *cs) {
     }
     os_unfair_lock_unlock(&g_fg_lk);
     if (dep) {
+        id<MTLTexture> ndsr_out = nil;
+        int ti = -1, oi = -1;
+        if (up_mfx_1tex_1img(cs, &ti, &oi) && oi >= 0) {
+            const nvn_rbind *ob = &cs->rf.b[oi];
+            int oid = ob->reg < 32 ? (int)(S.img[5][ob->reg] & 0xfffff) : 0;
+            rmu_lock();
+            if (oid > 0 && oid < g_ntreg && g_treg[oid].ok) {
+                uint64_t rid = 0; int real = 0;
+                ndsr_out = img_binding(oid, ob, &rid, &real);
+                if (!real) ndsr_out = nil;
+            }
+            os_unfair_lock_unlock(&g_rmu);
+        }
         if (vel && (vel.width != dep.width || vel.height != dep.height) && (vel.width != w || vel.height != h) &&
             (vel.textureType != MTLTextureType2D || !(vel.usage & MTLTextureUsageShaderRead))) {
             vel = nil;
@@ -619,11 +766,13 @@ static void fg_capture_ndsr(NvShader *cs) {
                 fg_capture(FG_PATH_NDSR, dep, vel, w, h, o, zo, vsx, vsy, 0, 0, dclear == 0, 0);
             else
                 fg_capture_ex(FG_PATH_NDSR, dep, vel, w, h, o, zo, vsx, vsy, 0, 0, dclear == 0, 0, vel.width, vel.height);
+            if (ndsr_out) nx_fg_note_upscale_out(ndsr_out);
             return;
         }
         if (!fg_motion_zero() && !fg_host_motion_on()) { static int once; if (!once++) MLOG("frame generation: NDSR %s found the scene depth %lux%lu, but no motion (DM_FRAMEGEN_MOTION=zero runs on zero motion); real frames only", cs->key, (unsigned long)dep.width, (unsigned long)dep.height); return; }
         NSUInteger o[2] = {x, y}, zo[2] = {0, 0};
         fg_capture(FG_PATH_NDSR, dep, nil, w, h, o, zo, 1, 1, 0, 0, dclear == 0, 0);
+        if (ndsr_out) nx_fg_note_upscale_out(ndsr_out);
         return;
     }
     static int once; if (!once++) MLOG("frame generation: NDSR %s: no depth attachment of this frame covers its %lux%lu input; real frames only", cs->key, (unsigned long)w, (unsigned long)h);
@@ -697,7 +846,7 @@ static int fg_capture_present(id<MTL4ComputeCommandEncoder> ce, NSUInteger pw, N
     id<MTLTexture> old_dep = nil, old_mot = nil;
     os_unfair_lock_lock(&g_fg_lk);
     int busy = s->busy;
-    if (!busy) { s->v = 0; old_dep = s->dep; old_mot = s->ring_mot; s->dep = nil; s->mot = nil; s->ring_mot = nil; }
+    if (!busy) { s->v = 0; old_dep = s->dep; old_mot = s->ring_mot; s->dep = nil; s->mot = nil; s->ring_mot = nil; s->scene_col = nil; s->has_scene_col = 0; }
     os_unfair_lock_unlock(&g_fg_lk);
     if (busy) { g_fg_cap_skipped++; return 0; }
     id<MTLTexture> d = fg_ring_tex(old_dep, dep.pixelFormat, rw, rh, "depth");
@@ -740,6 +889,7 @@ static int fg_capture_present(id<MTL4ComputeCommandEncoder> ce, NSUInteger pw, N
     NSUInteger iw = MIN(d.width, m.width), ih = MIN(d.height, m.height);
     os_unfair_lock_lock(&g_fg_lk);
     s->dep = d; s->mot = m; s->ring_mot = vel ? m : old_mot; s->is_zero_mot = (vel == nil);
+    s->scene_col = nil; s->has_scene_col = 0;
     s->cw = iw; s->ch = ih; s->dox = 0; s->doy = 0; s->mox = 0; s->moy = 0;
     s->iw = iw; s->ih = ih; s->mvx = vsx; s->mvy = vsy; s->jx = 0; s->jy = 0; s->rev = (dclear == 0.0f); s->reset = 0; s->path = FG_PATH_PRESENT; s->v = v;
     NSUInteger key[6] = {d.pixelFormat, m.pixelFormat, iw, ih, (NSUInteger)FG_PATH_PRESENT, 0}; memcpy(s->key, key, sizeof key);
@@ -755,15 +905,17 @@ static int fg_capture_present(id<MTL4ComputeCommandEncoder> ce, NSUInteger pw, N
 // without one, or a memory trim at a submission's start), or with it stopped (the trim going to the background). A slot the display link is encoding a generated frame from is
 // kept; the rest wait for fence, which no generated frame committed before outlasts on the queue. The next capture makes them again. Returns the bytes, *n the textures
 static uint64_t fg_ring_release(uint64_t fence, int *n) {
-    id<MTLTexture> drop[2 * FG_RING + 1]; int k = 0, zero_busy = 0; uint64_t b = 0;
+    id<MTLTexture> drop[3 * FG_RING + 1]; int k = 0, zero_busy = 0; uint64_t b = 0;
     os_unfair_lock_lock(&g_fg_lk);
     for (int i = 0; i < FG_RING; i++) {
         fg_cap *s = &g_fg_cap[i];
         if (s->busy) { zero_busy |= s->mot && s->mot == g_fg_zero; continue; }
         if (s->dep) drop[k++] = s->dep;
         if (s->ring_mot) drop[k++] = s->ring_mot;
-        s->dep = s->mot = s->ring_mot = nil; s->v = 0; s->is_zero_mot = 0;
+        if (s->ring_scene_col) drop[k++] = s->ring_scene_col;
+        s->dep = s->mot = s->ring_mot = s->scene_col = s->ring_scene_col = nil; s->has_scene_col = 0; s->v = 0; s->is_zero_mot = 0;
     }
+    g_fg_prehud_target = nil; g_fg_prehud_w = g_fg_prehud_h = 0; g_fg_prehud_snapped = 0;
     if (g_fg_zero && !zero_busy) { drop[k++] = g_fg_zero; g_fg_zero = nil; }
     for (int i = 0; i < g_fg_dc_n; i++) { g_fg_dc_t[i] = nil; g_fg_dc_draws[i] = 0; memset(g_fg_dc_rect[i], 0, sizeof g_fg_dc_rect[i]); }   // the game's own depth textures, which a reference here kept alive
     g_fg_dc_n = 0;
@@ -791,11 +943,11 @@ static fg_seq g_fg_seq;   // under g_pq_mu
 // ticket does not follow it (frames the link dropped as old, frames the present thread showed in a rescue, a suspend) has no history: a midpoint across that gap would blend
 // pictures more than one frame apart
 static _Atomic uint64_t g_fg_prev_ticket;
-static NSUInteger g_fg_last_key[8];
-typedef struct { id<MTL4FXFrameInterpolator> fi; NSUInteger key[8]; int state; } fg_interp;   // state 1 being made, 2 made, 3 MetalFX made none
+static NSUInteger g_fg_last_key[9];
+typedef struct { id<MTL4FXFrameInterpolator> fi; NSUInteger key[9]; bool has_ui; int state; } fg_interp;   // state 1 being made, 2 made, 3 MetalFX made none
 static fg_interp g_fg_fi;   // under g_fg_lk
 enum { FG_FI_CACHE = 16 };
-typedef struct { id<MTL4FXFrameInterpolator> fi; NSUInteger key[8]; uint64_t used; } fg_fi_ent;
+typedef struct { id<MTL4FXFrameInterpolator> fi; NSUInteger key[9]; bool has_ui; uint64_t used; } fg_fi_ent;
 // Persistent cache of created MTL4FXFrameInterpolator objects (under g_fg_lk). Releasing an encoded MTL4FXFrameInterpolator frees 0 MB of IOGPU memory on macOS/iOS 27.3 and recreating it leaks ~50-80 MB permanently; retaining and reusing covering instances across DRS oscillations and idle/trim cycles prevents unbounded IOGPU growth and Jetsam kills.
 static fg_fi_ent g_fg_fi_cache[FG_FI_CACHE];
 static uint64_t g_fg_fi_use_seq;
@@ -969,11 +1121,16 @@ static int fg_ane_ensure_bufs(void) {
     if (g_fg_ane_in[0] && g_fg_ane_out[0] && g_fg_ane_in[1] && g_fg_ane_out[1]) return 1;
     const size_t in_b = (size_t)6 * 135 * 240 * 2;
     const size_t out_b = (size_t)3 * 135 * 240 * 2;
+    id<MTLBuffer> in_arr[2] = { g_fg_ane_in[0], g_fg_ane_in[1] };
+    id<MTLBuffer> out_arr[2] = { g_fg_ane_out[0], g_fg_ane_out[1] };
     for (int s = 0; s < 2; s++) {
-        g_fg_ane_in[s] = [g_dev newBufferWithLength:in_b options:MTLResourceStorageModeShared];
-        g_fg_ane_out[s] = [g_dev newBufferWithLength:out_b options:MTLResourceStorageModeShared];
-        if (!g_fg_ane_in[s] || !g_fg_ane_out[s]) return 0;
-        res_add(g_fg_ane_in[s]); res_add(g_fg_ane_out[s]);
+        if (!in_arr[s]) in_arr[s] = [g_dev newBufferWithLength:in_b options:MTLResourceStorageModeShared];
+        if (!out_arr[s]) out_arr[s] = [g_dev newBufferWithLength:out_b options:MTLResourceStorageModeShared];
+        if (!in_arr[s] || !out_arr[s]) return 0;
+    }
+    for (int s = 0; s < 2; s++) {
+        if (!g_fg_ane_in[s]) { g_fg_ane_in[s] = in_arr[s]; res_add(g_fg_ane_in[s]); }
+        if (!g_fg_ane_out[s]) { g_fg_ane_out[s] = out_arr[s]; res_add(g_fg_ane_out[s]); }
     }
     res_commit();
     return 1;
@@ -1614,7 +1771,21 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
         g_fg_me_indirect[i] = nil; g_fg_me_tiles[i] = nil;
         g_fg_ml_in_ten[i] = nil; g_fg_ml_out_ten[i] = nil; g_fg_ml_in_buf[i] = nil; g_fg_ml_out_buf[i] = nil;
     }
-    os_unfair_lock_lock(&g_fg_lk); if (g_fg_fi.state == 2) { g_fg_fi.fi = nil; memset(g_fg_fi.key, 0, sizeof g_fg_fi.key); g_fg_fi.state = 0; } os_unfair_lock_unlock(&g_fg_lk);
+    os_unfair_lock_lock(&g_fg_lk);
+    if (g_fg_fi.state == 2) {
+        if (g_fg_fi.fi) {
+            g_fg_fi.fi.colorTexture = nil; g_fg_fi.fi.prevColorTexture = nil; g_fg_fi.fi.uiTexture = nil;
+            g_fg_fi.fi.depthTexture = nil; g_fg_fi.fi.motionTexture = nil; g_fg_fi.fi.outputTexture = nil;
+        }
+        g_fg_fi.fi = nil; memset(g_fg_fi.key, 0, sizeof g_fg_fi.key); g_fg_fi.has_ui = false; g_fg_fi.state = 0;
+    }
+    for (int i = 0; i < FG_FI_CACHE; i++) {
+        if (g_fg_fi_cache[i].fi) {
+            g_fg_fi_cache[i].fi.colorTexture = nil; g_fg_fi_cache[i].fi.prevColorTexture = nil; g_fg_fi_cache[i].fi.uiTexture = nil;
+            g_fg_fi_cache[i].fi.depthTexture = nil; g_fg_fi_cache[i].fi.motionTexture = nil; g_fg_fi_cache[i].fi.outputTexture = nil;
+        }
+    }
+    os_unfair_lock_unlock(&g_fg_lk);
     memset(g_fg_last_key, 0, sizeof g_fg_last_key); atomic_store(&g_fg_prev_ticket, 0);   // the next one starts with no history (fg_decide resets the new interpolator's)
     res_commit();
     return b;
@@ -1658,17 +1829,17 @@ static void fg_trim(int level, uint64_t fence) {
     else if (n) MLOG("frame generation: memory trim (%s): the capture ring's %d textures released (%.1f MB)%s%s", why, n, b / 1048576.0, busy ? " once a generated frame still on the GPU is done" : "",
                      lb < 0 ? "; the display link's side at its next frame without a generated one" : "");
 }
-// Descriptor-level key match (key[0..6] = colorFmt, outW, outH, depthFmt, motFmt, inW, inH; key[7] = capture path, not a MetalFX descriptor field).
+// Descriptor-level key match (key[0..7] = colorFmt, outW, outH, depthFmt, motFmt, inW, inH, has_ui; key[8] = capture path, not a MetalFX descriptor field).
 // An interpolator created with inW <= outW && inH <= outH covers any smaller DRS input via fi.contentWidth/contentHeight without recreation or history reset.
-static inline int fg_key_same_desc(const NSUInteger a[8], const NSUInteger b[8]) {
-    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4];
+static inline int fg_key_same_desc(const NSUInteger a[9], const NSUInteger b[9]) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[7] == b[7];
 }
-static inline int fg_key_covers(const NSUInteger held[8], const NSUInteger req[8]) {
+static inline int fg_key_covers(const NSUInteger held[9], const NSUInteger req[9]) {
     if (!fg_key_same_desc(held, req)) return 0;
     if (held[5] == req[5] && held[6] == req[6]) return 1;
     return req[5] <= held[5] && req[6] <= held[6] && held[5] <= held[1] && held[6] <= held[2];
 }
-static int fg_fi_cache_find_locked(const NSUInteger req[8]) {
+static int fg_fi_cache_find_locked(const NSUInteger req[9]) {
     int best = -1;
     uint64_t best_area = 0;
     for (int i = 0; i < FG_FI_CACHE; i++) {
@@ -1678,11 +1849,11 @@ static int fg_fi_cache_find_locked(const NSUInteger req[8]) {
     }
     return best;
 }
-static void fg_fi_cache_put_locked(const NSUInteger k[8], id<MTL4FXFrameInterpolator> fi) {
+static void fg_fi_cache_put_locked(const NSUInteger k[9], id<MTL4FXFrameInterpolator> fi) {
     if (!fi) return;
     int slot = -1;
     for (int i = 0; i < FG_FI_CACHE; i++) {
-        if (g_fg_fi_cache[i].fi && !memcmp(g_fg_fi_cache[i].key, k, 7 * sizeof(NSUInteger))) { slot = i; break; }
+        if (g_fg_fi_cache[i].fi && !memcmp(g_fg_fi_cache[i].key, k, 8 * sizeof(NSUInteger))) { slot = i; break; }
         if (!g_fg_fi_cache[i].fi && slot < 0) slot = i;
     }
     if (slot < 0) {
@@ -1694,12 +1865,13 @@ static void fg_fi_cache_put_locked(const NSUInteger k[8], id<MTL4FXFrameInterpol
         if (slot < 0) slot = 0;
     }
     g_fg_fi_cache[slot].fi = fi;
-    memcpy(g_fg_fi_cache[slot].key, k, 7 * sizeof(NSUInteger));
-    g_fg_fi_cache[slot].key[7] = 0;
+    memcpy(g_fg_fi_cache[slot].key, k, 8 * sizeof(NSUInteger));
+    g_fg_fi_cache[slot].key[8] = 0;
+    g_fg_fi_cache[slot].has_ui = (k[7] != 0);
     g_fg_fi_cache[slot].used = ++g_fg_fi_use_seq;
 }
-static void fg_fi_target_key_locked(const NSUInteger req[8], NSUInteger out[8]) {
-    memcpy(out, req, 8 * sizeof(NSUInteger));
+static void fg_fi_target_key_locked(const NSUInteger req[9], NSUInteger out[9]) {
+    memcpy(out, req, 9 * sizeof(NSUInteger));
     if (g_fg_fi.state == 2 && g_fg_fi.fi && fg_key_covers(g_fg_fi.key, req)) {
         out[5] = g_fg_fi.key[5]; out[6] = g_fg_fi.key[6];
         return;
@@ -1713,9 +1885,12 @@ static void fg_fi_target_key_locked(const NSUInteger req[8], NSUInteger out[8]) 
         out[5] = g_fg_fi_cache[ci].key[5]; out[6] = g_fg_fi_cache[ci].key[6];
         return;
     }
-    // Upward DRS staircase cap: exact input size for the first two DRS levels (optimal GPU time for fixed-res and 2-step DRS games);
-    // on a 3rd upward DRS step within outW x outH, allocate at outW x outH so no further DRS step can ever miss.
+    // Upward DRS staircase cap: on iPhone promote immediately (drs_n >= 0) to outW x outH to prevent 100-160 MiB permanent IOGPU leak across DRS steps;
+    // on macOS keep exact input size for the first two DRS levels and promote at drs_n >= 2.
     if (req[5] <= req[1] && req[6] <= req[2]) {
+#if TARGET_OS_IPHONE
+        out[5] = req[1]; out[6] = req[2];
+#else
         int drs_n = 0;
         for (int i = 0; i < FG_FI_CACHE; i++) {
             if (g_fg_fi_cache[i].fi && fg_key_same_desc(g_fg_fi_cache[i].key, req)
@@ -1724,10 +1899,11 @@ static void fg_fi_target_key_locked(const NSUInteger req[8], NSUInteger out[8]) 
             }
         }
         if (drs_n >= 2) { out[5] = req[1]; out[6] = req[2]; }
+#endif
     }
 }
 // The interpolator for key, made on a queue of its own the first time (its pipelines take 0.1-0.5 s): until then the frames are real (FG_MAKING)
-static id<MTL4FXFrameInterpolator> fg_interp_for(const NSUInteger key[8], int *failed) {
+static id<MTL4FXFrameInterpolator> fg_interp_for(const NSUInteger key[9], int *failed) {
     static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("nx18.framegen.make", DISPATCH_QUEUE_SERIAL); });
     os_unfair_lock_lock(&g_fg_lk);
     if (g_fg_fi.state == 2 && g_fg_fi.fi && fg_key_covers(g_fg_fi.key, key)) {
@@ -1736,49 +1912,52 @@ static id<MTL4FXFrameInterpolator> fg_interp_for(const NSUInteger key[8], int *f
         id<MTL4FXFrameInterpolator> fi = g_fg_fi.fi; *failed = 0;
         os_unfair_lock_unlock(&g_fg_lk); return fi;
     }
-    if (g_fg_fi.state == 3 && !memcmp(g_fg_fi.key, key, 7 * sizeof(NSUInteger))) {
+    if (g_fg_fi.state == 3 && !memcmp(g_fg_fi.key, key, 8 * sizeof(NSUInteger))) {
         os_unfair_lock_unlock(&g_fg_lk); *failed = 1; return nil;
     }
     if (g_fg_fi.state == 1) { os_unfair_lock_unlock(&g_fg_lk); *failed = 0; return nil; }   // another key being made: this one after it
     int ci = fg_fi_cache_find_locked(key);
     if (ci >= 0) {
         g_fg_fi_cache[ci].used = ++g_fg_fi_use_seq;
-        memcpy(g_fg_fi.key, g_fg_fi_cache[ci].key, 7 * sizeof(NSUInteger));
-        g_fg_fi.key[7] = key[7];
+        memcpy(g_fg_fi.key, g_fg_fi_cache[ci].key, 8 * sizeof(NSUInteger));
+        g_fg_fi.key[8] = key[8];
+        g_fg_fi.has_ui = g_fg_fi_cache[ci].has_ui;
         g_fg_fi.fi = g_fg_fi_cache[ci].fi;
         g_fg_fi.state = 2;
-        NSUInteger rk[8]; memcpy(rk, g_fg_fi.key, sizeof rk);
+        NSUInteger rk[9]; memcpy(rk, g_fg_fi.key, sizeof rk);
         atomic_fetch_add_explicit(&g_fg_fi_cache_hits, 1, memory_order_relaxed);
         if (rk[5] != key[5] || rk[6] != key[6])
             atomic_fetch_add_explicit(&g_fg_fi_cover_hits, 1, memory_order_relaxed);
         id<MTL4FXFrameInterpolator> fi = g_fg_fi.fi; *failed = 0;
         os_unfair_lock_unlock(&g_fg_lk);
-        MLOG("frame generation: MetalFX frame interpolator %lux%lu → %lux%lu reused from cache (colour format %lu, depth %lu, motion %lu)",
+        MLOG("frame generation: MetalFX frame interpolator %lux%lu → %lux%lu reused from cache (colour format %lu, depth %lu, motion %lu, ui %d)",
              (unsigned long)rk[5], (unsigned long)rk[6], (unsigned long)rk[1], (unsigned long)rk[2],
-             (unsigned long)rk[0], (unsigned long)rk[3], (unsigned long)rk[4]);
+             (unsigned long)rk[0], (unsigned long)rk[3], (unsigned long)rk[4], (int)(rk[7] != 0));
         return fi;
     }
-    NSUInteger build_key[8];
+    NSUInteger build_key[9];
     fg_fi_target_key_locked(key, build_key);
-    memcpy(g_fg_fi.key, build_key, sizeof g_fg_fi.key); g_fg_fi.state = 1; g_fg_fi.fi = nil;
+    memcpy(g_fg_fi.key, build_key, sizeof g_fg_fi.key); g_fg_fi.has_ui = (build_key[7] != 0); g_fg_fi.state = 1; g_fg_fi.fi = nil;
     os_unfair_lock_unlock(&g_fg_lk);
-    struct { NSUInteger v[8]; } kb; memcpy(kb.v, build_key, sizeof kb.v);
+    struct { NSUInteger v[9]; } kb; memcpy(kb.v, build_key, sizeof kb.v);
     dispatch_async(q, ^{ @autoreleasepool {
         const NSUInteger *k = kb.v;
+        bool has_ui = (k[7] != 0);
         uint64_t t0 = now_ns();
         MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
         d.colorTextureFormat = (MTLPixelFormat)k[0]; d.outputTextureFormat = (MTLPixelFormat)k[0]; d.depthTextureFormat = (MTLPixelFormat)k[3]; d.motionTextureFormat = (MTLPixelFormat)k[4];
+        d.uiTextureFormat = has_ui ? (MTLPixelFormat)k[0] : MTLPixelFormatInvalid;
         d.outputWidth = k[1]; d.outputHeight = k[2]; d.inputWidth = k[5]; d.inputHeight = k[6]; d.requiresPrevColorTexture = NO;
         id<MTL4Compiler> comp = mtl_comp4();
         id<MTL4FXFrameInterpolator> fi = comp ? [d newFrameInterpolatorWithDevice:g_dev compiler:comp] : nil;
-        MLOG("%sframe generation: MetalFX frame interpolator %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu%s, %.0f ms", fi ? "" : "[RED] ", (unsigned long)k[5], (unsigned long)k[6],
-             (unsigned long)k[1], (unsigned long)k[2], (unsigned long)k[0], (unsigned long)k[3], (unsigned long)k[4], fi ? "" : ": MetalFX made none; real frames only", (now_ns() - t0) / 1e6);
+        MLOG("%sframe generation: MetalFX frame interpolator %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu, ui %s%s, %.0f ms", fi ? "" : "[RED] ", (unsigned long)k[5], (unsigned long)k[6],
+             (unsigned long)k[1], (unsigned long)k[2], (unsigned long)k[0], (unsigned long)k[3], (unsigned long)k[4], has_ui ? "H1" : "H0", fi ? "" : ": MetalFX made none; real frames only", (now_ns() - t0) / 1e6);
         os_unfair_lock_lock(&g_fg_lk);
         if (fi) {
             fg_fi_cache_put_locked(k, fi);
             atomic_fetch_add_explicit(&g_fg_fi_created, 1, memory_order_relaxed);
         }
-        if (!memcmp(g_fg_fi.key, k, 7 * sizeof(NSUInteger))) { g_fg_fi.fi = fi; g_fg_fi.state = fi ? 2 : 3; }
+        if (!memcmp(g_fg_fi.key, k, 8 * sizeof(NSUInteger))) { g_fg_fi.fi = fi; g_fg_fi.has_ui = has_ui; g_fg_fi.state = fi ? 2 : 3; }
         os_unfair_lock_unlock(&g_fg_lk);
     } });
     *failed = 0; return nil;
@@ -1909,7 +2088,12 @@ static void fg_shot_copy(id<MTL4CommandBuffer> cb, id<MTLTexture> col, __strong 
         if (c && atoi(c + 1) > 0) { snprintf(g_fg_shot.prefix, sizeof g_fg_shot.prefix, "%.*s", (int)(c - e), e); g_fg_shot.left = atoi(c + 1); g_fg_shot.k = 0; MLOG("frame generation: writing the next %d generated frames and their real ones as %s_<k>_G.png / _F.png", g_fg_shot.left, g_fg_shot.prefix); }
     }
     if (g_fg_shot.left <= 0) return;
-    id<MTLTexture> g = fg_shot_tex(g_fg_out), f = fg_shot_tex(col); if (!g || !f) return;
+    id<MTLTexture> g = fg_shot_tex(g_fg_out), f = g ? fg_shot_tex(col) : nil;
+    if (!g || !f) {
+        if (g) { res_remove(g); res_commit(); }
+        if (f) { res_remove(f); res_commit(); }
+        return;
+    }
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
     [ce copyFromTexture:g_fg_out toTexture:g]; [ce copyFromTexture:col toTexture:f];
@@ -1923,11 +2107,11 @@ static void fg_shot_write(int ai, uint64_t seq, __strong id<MTLTexture> t[2]) {
     char pg[600], pf[600]; snprintf(pg, sizeof pg, "%s_%d_G.png", g_fg_shot.prefix, g_fg_shot.k); snprintf(pf, sizeof pf, "%s_%d_F.png", g_fg_shot.prefix, g_fg_shot.k);
     g_fg_shot.k++; g_fg_shot.left--;
     id<MTLTexture> g = t[0], f = t[1]; NSString *sg = @(pg), *sf = @(pf);
-    dispatch_async(q, ^{
+    dispatch_async(q, ^{ @autoreleasepool {
         pthread_mutex_lock(&g_pq_mu); while (g_fg_early_done[ai] < seq && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
         shot(g, sg.UTF8String, 0, NULL); shot(f, sf.UTF8String, 0, NULL);
-        res_remove(g); res_remove(f);
-    });
+        res_remove(g); res_remove(f); res_commit();
+    } });
 }
 // Direct-live present of crop-sized g_fg_out without allocating or blitting into a window-sized g_fg_win:
 // uses win_src for aspect fitting (present_fit) and DRS crop tracking (present_crop_note), while sampling full g_fg_out (tw x th).
@@ -2026,15 +2210,23 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     pthread_mutex_lock(&g_shotq_mu); in.shot = g_nshotq > 0 || g_grab_cb != nil; pthread_mutex_unlock(&g_shotq_mu);
     fg_cap c = {0}; fg_cap *s = it->fg_v ? &g_fg_cap[it->fg_v % FG_RING] : NULL;
     if (s) { os_unfair_lock_lock(&g_fg_lk); if (s->v == it->fg_v) { c = *s; s->busy = 1; } else in.stale = 1; os_unfair_lock_unlock(&g_fg_lk); }
-    NSUInteger r[4] = {0}, key[8] = {0}, eff_key[8] = {0};
+    NSUInteger r[4] = {0}, key[9] = {0}, eff_key[9] = {0};
     const fg_tex_tag_t *src_t = NULL, *dep_t = NULL;
+    id<MTLTexture> scene_col = nil;
+    int use_ui_h1 = 0;
     if (src && c.v) {
         in.depth = c.dep != nil; in.motion = c.mot != nil; in.reset = c.reset;
         if (atomic_exchange_explicit(&g_fg_cut_reset, 0, memory_order_relaxed)) in.reset = 1;
         if (in.reset) fg_ane_note_cut();
         src_t = fg_tex_tag_get(g_fg_src_tag, &g_fg_src_tag_next, src);
         in.crop_full = fg_crop_rect(src_t->w, src_t->h, it->crop, r);   // a valid crop (a partial one is copied out first, below)
-        NSUInteger k[8] = {src_t->pf, r[2], r[3], c.key[0], c.key[1], c.key[2], c.key[3], c.key[4]}; memcpy(key, k, sizeof key);
+        if (c.has_scene_col && c.scene_col &&
+            c.scene_col.width == r[2] && c.scene_col.height == r[3] &&
+            c.scene_col.pixelFormat == src_t->pf) {
+            scene_col = c.scene_col;
+            use_ui_h1 = 1;
+        }
+        NSUInteger k[9] = {src_t->pf, r[2], r[3], c.key[0], c.key[1], c.key[2], c.key[3], (NSUInteger)(use_ui_h1 ? 1 : 0), c.key[4]}; memcpy(key, k, sizeof key);
         os_unfair_lock_lock(&g_fg_lk);
         fg_fi_target_key_locked(key, eff_key);
         os_unfair_lock_unlock(&g_fg_lk);
@@ -2047,7 +2239,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     // An interpolator MetalFX would not make for another key (sizes or formats since changed: the menu's docked/handheld, another render size) is tried for this one: that
     // refusal is what gave the 30 fps cap its 30 Hz link (fg_keeps_60hz), so the link and period are not held against it; a key it refused is not tried again
     int retry = 0;
-    if (src && c.v) { os_unfair_lock_lock(&g_fg_lk); retry = g_fg_fi.state == 3 && memcmp(g_fg_fi.key, eff_key, 7 * sizeof(NSUInteger)) != 0; os_unfair_lock_unlock(&g_fg_lk); }
+    if (src && c.v) { os_unfair_lock_lock(&g_fg_lk); retry = g_fg_fi.state == 3 && memcmp(g_fg_fi.key, eff_key, 8 * sizeof(NSUInteger)) != 0; os_unfair_lock_unlock(&g_fg_lk); }
     fg_in can = in; can.ready = 1; can.history = 1; can.failed = 0;
     if (retry) { can.link_mode = (can.fps60 && !can.fps30) ? 2 : 1; can.rescue = 0; can.period = 2; }
     id<MTL4FXFrameInterpolator> fi = src && c.v && fg_why(&can) == FG_GEN ? fg_interp_for(key, &in.failed) : nil;
@@ -2065,7 +2257,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 fg_me_pyramid_dims(r[2], r[3], me_w, me_h);
                 uint32_t src_w = src_t->w, src_h = src_t->h;
                 MTLResourceID src_rid = (MTLResourceID){src_t->rid};
+                MTLResourceID pyr_rid = use_ui_h1 ? scene_col.gpuResourceID : src_rid;
                 int partial = r[0] || r[1] || r[2] != src_w || r[3] != src_h;
+                int pyr_partial = use_ui_h1 ? 0 : partial;
+                uint32_t pyr_w = use_ui_h1 ? (uint32_t)r[2] : src_w, pyr_h = use_ui_h1 ? (uint32_t)r[3] : src_h;
                 if (g_fg_fi_usage_tag.fi != (__bridge const void *)fi) {
                     g_fg_fi_usage_tag.fi = (__bridge const void *)fi;
                     g_fg_fi_usage_tag.out_u = fi.outputTextureUsage;
@@ -2086,8 +2281,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 if (res_ok) {
                     if (g_fg_res_need && atomic_load_explicit(&g_res_done, memory_order_acquire) < g_fg_res_need)
                         res_commit_to(g_fg_res_need, LOCK_SITE);
-                    if (atomic_load_explicit(&g_res_done, memory_order_acquire) < res_seq_now())
+                    if (atomic_load_explicit(&g_res_done, memory_order_acquire) < res_seq_now()) {
                         res_commit_for(src, LOCK_SITE);
+                        if (use_ui_h1 && scene_col) res_commit_for(scene_col, LOCK_SITE);
+                    }
                     pthread_mutex_lock(&g_pq_mu); while ((g_fg_early_done[ai] < g_fg_early_fence[ai] || g_fg_done[ai] < g_fg_fence[ai]) && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
                     if (!gpu_gone()) {
                         fg_me_params *mp = (fg_me_params *)g_fg_me_tag.u_ptr[ai];
@@ -2101,7 +2298,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                             .ml_in_stride = 0u, .ml_out_stride = 0u,
                             .w1 = (uint32_t)me_w[1], .h1 = (uint32_t)me_h[1],
                         };
-                        fg_fill_pyr_uv(mp, src_w, src_h, r, partial);
+                        fg_fill_pyr_uv(mp, pyr_w, pyr_h, r, pyr_partial);
                         [g_fg_alloc[ai] reset];
                         id<MTL4CommandBuffer> early_cb = g_fg_cb[ai];
                         [early_cb beginCommandBufferWithAllocator:g_fg_alloc[ai]];
@@ -2109,7 +2306,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                         [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:resource_vis()];
                         id<MTL4ArgumentTable> at = g_fg_me_at;
                         [ce setArgumentTable:at];
-                        [at setTexture:src_rid atIndex:0];
+                        [at setTexture:pyr_rid atIndex:0];
                         [at setTexture:g_fg_me_tag.l0_rid[0] atIndex:1];
                         [at setTexture:g_fg_me_tag.l1_rid[0] atIndex:2];
                         [at setTexture:g_fg_me_tag.l2_rid[0] atIndex:3];
@@ -2126,12 +2323,12 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                         [ce endEncoding];
                         [early_cb endCommandBuffer];
                         MTL4CommitOptions *early_op = [MTL4CommitOptions new];
-                        id<MTLTexture> keep_src = src;
+                        id<MTLTexture> keep_src = src, keep_scene_col = use_ui_h1 ? scene_col : nil;
                         id<MTLTexture> keep_l0c = g_fg_me_l0[0], keep_l1c = g_fg_me_l1[0], keep_l2c = g_fg_me_l2[0];
                         id<MTLBuffer> keep_me_u = g_fg_me_u[ai];
                         [early_op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
                             fb_in("generated frame prewarm");
-                            (void)keep_src; (void)keep_l0c; (void)keep_l1c; (void)keep_l2c; (void)keep_me_u;
+                            (void)keep_src; (void)keep_scene_col; (void)keep_l0c; (void)keep_l1c; (void)keep_l2c; (void)keep_me_u;
                             gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
                             if (f.error) { MLOG("[RED] frame generation: pyramid prewarm command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "generated frame prewarm"); }
                             pthread_mutex_lock(&g_pq_mu);
@@ -2265,7 +2462,11 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 atomic_store_explicit(&g_fg_me_prev_still, 0, memory_order_relaxed);
                 fg_ane_note_cut();
             }
-            if (me_have_prev && !fg_eco_on()) {
+            int fg_th = nx_thermal_level_now();
+            if (fg_th < 0) fg_th = atomic_load_explicit(&g_fg_th, memory_order_relaxed);
+            // Thermal-smart Fair (1) ANE preference: suppress ~2 W GPU MPP / ML flow fallback when thermal >= 1 or rung >= 1, keeping < 0.2 W FgAneFlowNet active.
+            int fg_thermal_eco = fg_eco_on() || fg_th >= 1 || nvn_heat_rung() >= 1;
+            if (me_have_prev && !fg_thermal_eco) {
                 int tight_120 = g_link_mode == 2 && g_lk_deadline > 0 && (g_lk_deadline - CACurrentMediaTime()) < 0.002;
                 if (atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed)) {
                     atomic_fetch_add_explicit(&g_fg_ml_still_skips, 1, memory_order_relaxed);
@@ -2277,6 +2478,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                     use_ml = 1;
                 }
             }
+            if (me_have_prev && fg_ane_on() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2) {
+                (void)fg_me_ensure_m1_ml((NSUInteger)me_w[1], (NSUInteger)me_h[1]);
+                (void)fg_ane_ensure_bufs();
+            }
         }
     }
     int use_me_mot = use_host_me && me_have_prev;
@@ -2287,6 +2492,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         res_commit_to(g_fg_res_need, LOCK_SITE);
     if (atomic_load_explicit(&g_res_done, memory_order_acquire) < res_seq_now()) {
         res_commit_for(src, LOCK_SITE);
+        if (use_ui_h1 && scene_col) res_commit_for(scene_col, LOCK_SITE);
         res_commit_for(c.dep, LOCK_SITE);
         if (!use_me_mot && c.mot) res_commit_for(c.mot, LOCK_SITE);
     }
@@ -2309,9 +2515,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             .ml_out_stride = use_ml ? (uint32_t)g_fg_ml_out_stride : 0u,
             .w1 = (uint32_t)me_w[1], .h1 = (uint32_t)me_h[1],
         };
-        fg_fill_pyr_uv(mp, src_w, src_h, r, partial);
+        fg_fill_pyr_uv(mp, use_ui_h1 ? (uint32_t)r[2] : src_w, use_ui_h1 ? (uint32_t)r[3] : src_h, r, use_ui_h1 ? 0 : partial);
     }
     MTLResourceID col_rid = partial ? g_fg_in_tag.rid : src_rid;
+    MTLResourceID pyr_src_rid = use_ui_h1 ? scene_col.gpuResourceID : src_rid;
     [g_fg_alloc[ai] reset];
     [g_fg_pres_alloc[ai] reset];
     id<MTL4CommandBuffer> early_cb = g_fg_cb[ai];
@@ -2327,8 +2534,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if (use_host_me) {
         id<MTL4ArgumentTable> at = g_fg_me_at;
         [ce setArgumentTable:at];
-        // Build 3-level luma pyramid (L0, L1, L2) directly from src sub-crop in parallel with the src->col blit
-        [at setTexture:src_rid atIndex:0];
+        // Build 3-level luma pyramid (L0, L1, L2) from HUD-free scene_col (Mode H1) or src sub-crop (Mode H0)
+        [at setTexture:pyr_src_rid atIndex:0];
         [at setTexture:g_fg_me_tag.l0_rid[me_cur_slot] atIndex:1];
         [at setTexture:g_fg_me_tag.l1_rid[me_cur_slot] atIndex:2];
         [at setTexture:g_fg_me_tag.l2_rid[me_cur_slot] atIndex:3];
@@ -2351,6 +2558,11 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 ane_use_slot = pick.use_slot;
                 ane_pack_slot = pick.pack_slot;
                 ane_pack_seq = pick.pack_seq;
+            }
+            if (ane_use_slot >= 0 && !fg_me_ensure_m1_ml((NSUInteger)me_w[1], (NSUInteger)me_h[1])) ane_use_slot = -1;
+            if (t_res_add_seq > g_fg_res_need) {
+                g_fg_res_need = t_res_add_seq;
+                res_commit_to(g_fg_res_need, LOCK_SITE);
             }
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             if (ane_pack_slot >= 0) {
@@ -2466,7 +2678,12 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     }
     [ce barrierAfterStages:(use_host_me ? (MTLStageBlit | MTLStageDispatch) : MTLStageBlit) beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): MetalFX's encoders take no barrier and their stages are not ours to know
     [ce endEncoding];
-    fi.colorTexture = col; fi.prevColorTexture = nil; fi.depthTexture = c.dep; fi.motionTexture = use_me_mot ? g_fg_me_mot : c.mot; fi.outputTexture = g_fg_out; fi.uiTexture = nil;
+    if (use_ui_h1) {
+        fi.colorTexture = scene_col; fi.uiTexture = col; fi.uiTextureComposited = YES;
+    } else {
+        fi.colorTexture = col; fi.uiTexture = nil; fi.uiTextureComposited = NO;
+    }
+    fi.prevColorTexture = nil; fi.depthTexture = c.dep; fi.motionTexture = use_me_mot ? g_fg_me_mot : c.mot; fi.outputTexture = g_fg_out;
     fi.contentWidth = c.cw; fi.contentHeight = c.ch; fi.depthContentOffsetX = c.dox; fi.depthContentOffsetY = c.doy;
     fi.motionContentOffsetX = use_me_mot ? 0 : c.mox; fi.motionContentOffsetY = use_me_mot ? 0 : c.moy;
     fi.outputOffsetX = 0; fi.outputOffsetY = 0;
@@ -2474,6 +2691,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     fi.deltaTime = (float)it->period; fi.depthReversed = c.rev; fi.shouldResetHistory = o.reset_history;
     fi.nearPlane = 0.1f; fi.farPlane = 1000.0f; fi.fieldOfView = 60.0f; fi.aspectRatio = c.ch ? (float)c.cw / (float)c.ch : 16.0f / 9.0f;   // not known generically (no matrices: "not supplied")
     [fi encodeToCommandBuffer:early_cb];
+    fi.colorTexture = nil; fi.prevColorTexture = nil; fi.uiTexture = nil; fi.depthTexture = nil; fi.motionTexture = nil; fi.outputTexture = nil;
     id<MTLRenderPipelineState> cut_pso = use_me_mot ? fg_cut_pso_for(src_pf) : nil;
     int run_cut_guard = use_me_mot && cut_pso != nil && g_fg_cut_at != nil;
     if (run_cut_guard) {
@@ -2513,10 +2731,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     uint64_t seq = g_fg_n;
     MTL4CommitOptions *early_op = [MTL4CommitOptions new];
     // A Metal 4 command buffer retains nothing: what early_cb reads and writes lives until early_cb completes.
-    id<MTLTexture> keep_dep = c.dep, keep_mot = use_me_mot ? g_fg_me_mot : c.mot, keep_src = src, keep_col = col, keep_out = g_fg_out, keep_win = want_fg_win ? g_fg_win : nil;
+    id<MTLTexture> keep_dep = c.dep, keep_mot = use_me_mot ? g_fg_me_mot : c.mot, keep_src = src, keep_col = col, keep_scene_col = use_ui_h1 ? scene_col : nil, keep_out = g_fg_out, keep_win = want_fg_win ? g_fg_win : nil;
     id<MTLTexture> keep_l0c = use_host_me ? g_fg_me_l0[me_cur_slot] : nil, keep_l1c = use_host_me ? g_fg_me_l1[me_cur_slot] : nil, keep_l2c = use_host_me ? g_fg_me_l2[me_cur_slot] : nil;
     id<MTLTexture> keep_l0p = use_me_mot ? g_fg_me_l0[me_prev_slot] : nil, keep_l1p = use_me_mot ? g_fg_me_l1[me_prev_slot] : nil, keep_l2p = use_me_mot ? g_fg_me_l2[me_prev_slot] : nil;
-    id<MTLTexture> keep_m2c = use_me_mot ? g_fg_me_m2[me_cur_slot] : nil, keep_m2p = (use_me_mot && me_have_prev_m2) ? g_fg_me_m2[me_prev_slot] : nil, keep_m1 = use_me_mot ? g_fg_me_m1 : nil, keep_m1_ml = (use_ml || use_mpp) ? g_fg_me_m1_ml : nil;
+    id<MTLTexture> keep_m2c = use_me_mot ? g_fg_me_m2[me_cur_slot] : nil, keep_m2p = (use_me_mot && me_have_prev_m2) ? g_fg_me_m2[me_prev_slot] : nil, keep_m1 = use_me_mot ? g_fg_me_m1 : nil, keep_m1_ml = (use_ml || use_mpp || ane_use_slot >= 0) ? g_fg_me_m1_ml : nil;
     id<MTLTexture> keep_m0 = use_me_mot ? g_fg_me_m0 : nil, keep_cut_l0 = use_me_mot ? g_fg_me_cut_l0 : nil;
     id<MTLBuffer> keep_me_stat = use_me_mot ? g_fg_me_stat[ai] : nil, keep_me_u = use_host_me ? g_fg_me_u[ai] : nil, keep_mpp_wbuf = use_mpp ? g_fg_mpp_wbuf : nil;
     id<MTLBuffer> keep_me_ind = use_me_mot ? g_fg_me_indirect[ai] : nil, keep_me_tiles = use_me_mot ? g_fg_me_tiles[ai] : nil;
@@ -2533,7 +2751,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTLTexture> keep_shot0 = shots[0], keep_shot1 = shots[1];
     [early_op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         fb_in("generated frame early");
-        (void)keep_dep; (void)keep_mot; (void)keep_src; (void)keep_col; (void)keep_out; (void)keep_win; (void)keep_fi;
+        (void)keep_dep; (void)keep_mot; (void)keep_src; (void)keep_col; (void)keep_scene_col; (void)keep_out; (void)keep_win; (void)keep_fi;
         (void)keep_l0c; (void)keep_l1c; (void)keep_l2c; (void)keep_l0p; (void)keep_l1p; (void)keep_l2p; (void)keep_m2c; (void)keep_m2p; (void)keep_m1; (void)keep_m1_ml; (void)keep_m0; (void)keep_cut_l0;
         (void)keep_me_u; (void)keep_me_ind; (void)keep_me_tiles; (void)keep_cut_pso; (void)keep_mpp_wbuf;
         (void)keep_ml_pso; (void)keep_ml_heap; (void)keep_ml_in_buf; (void)keep_ml_out_buf; (void)keep_ml_in_ten; (void)keep_ml_out_ten;

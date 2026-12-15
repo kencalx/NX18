@@ -853,7 +853,8 @@ static void tex_ane_note_pkg_serials(NvPkg *pk, uint64_t fallback_serial) {
 static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
     if (!tex_ane_on() || tex_ane_power_step_aside() || !t || !t->mem || !pk || !pk->tex || pk->sparse || pk->stored || pk->view || pk->ps) return;
     if (!nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16 || !nvn_ane_available()) return;
-    if (atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire) < 0) return;
+    int ms = atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire);
+    if (ms < 0 || ms == 3) return;
 
     id<MTLTexture> tx = pk->tex;
     if (!tex_ane_eligible_desc(tx.textureType, tx.pixelFormat, tx.width, tx.height,
@@ -1001,6 +1002,56 @@ static void tex_ane_drain_ready(void) {
     }
     if (up_opened) up_flush();
     else if (added) res_commit();
+}
+
+static uint64_t tex_ane_trim_all(int level) {
+    uint64_t freed = 0;
+    tex_ane_done_t drop[TEX_ANE_READY_CAP];
+    int ndrop = 0;
+    os_unfair_lock_lock(&g_tex_ane_lk);
+    ndrop = g_tex_ane_ready_n;
+    for (int i = 0; i < ndrop; i++) {
+        drop[i] = g_tex_ane_ready[i];
+        g_tex_ane_ready[i].wpk = nil;
+        g_tex_ane_ready[i].rgba = NULL;
+    }
+    g_tex_ane_ready_n = 0;
+    os_unfair_lock_unlock(&g_tex_ane_lk);
+    for (int i = 0; i < ndrop; i++) {
+        freed += (uint64_t)drop[i].w * (uint64_t)drop[i].h * 4ull;
+        free(drop[i].rgba);
+    }
+    if (level >= 1) tex_ane_trim_model();
+    if (level >= 2 && atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) > 0) {
+        NSMutableArray<id<MTLTexture>> *evict = [NSMutableArray array];
+        smu_lock();
+        nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
+        for (unsigned j = 0; j < 2; j++) {
+            for (uint32_t i = 0; i < tables[j]->cap; i++) {
+                void *val = tables[j]->vals[i];
+                if (!val) continue;
+                id obj = (__bridge id)val;
+                if (![obj isKindOfClass:[NvPkg class]]) continue;
+                NvPkg *pk = (NvPkg *)obj;
+                id<MTLTexture> tx = pk->tex;
+                if (!tx || pk->stored || pk->sparse || pk->ps) continue;
+                if (!objc_getAssociatedObject(tx, &g_tex_ane_track_key)) continue;
+                if (![evict containsObject:tx]) {
+                    [evict addObject:tx];
+                    freed += tx.allocatedSize;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_smu);
+        if (evict.count) {
+            if (level >= 3) {
+                for (id<MTLTexture> tx in evict) [tx setPurgeableState:MTLPurgeableStateEmpty];
+            }
+            up_lost_add(evict);
+            smu_lock(); ser_bump_bare(EPR_LOST); pthread_mutex_unlock(&g_smu);
+        }
+    }
+    return freed;
 }
 
 static id<MTLTexture> tex_ane_ensure_native(const tex_t *t, id<MTLTexture> mt) {

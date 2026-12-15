@@ -120,6 +120,11 @@ typedef struct nq_queue {
 DM_LINE(pthread_mutex_t, nq_mu, PTHREAD_MUTEX_INITIALIZER);
 #define nq_mu (nq_mu_line_.nq_mu)
 static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
+static int nq_waiters;   // under nq_mu: count of threads sleeping on nq_cv (skips uncontended broadcast syscalls)
+static inline void nq_wake(void) { if(nq_waiters>0) pthread_cond_broadcast(&nq_cv); }
+#ifndef NX_MTL_SUB_DEPTH_DEFINED
+__attribute__((weak)) void mtl_sub_depth_set(int d) { (void)d; }
+#endif
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
@@ -327,7 +332,7 @@ static nq_queue *nq_get(queue_t *q) {
     if(!p) { p=calloc(1,sizeof *p); if(!p) die("queue state allocation failed"); p->serial=q->serial; p->origin=q->origin_ll; p->next=nq_queues; nq_queues=p; }
     return p;
 }
-static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; pthread_cond_broadcast(&nq_cv); }
+static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; nq_wake(); }
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
@@ -337,7 +342,7 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
 void nvn_queue_gpu_progress(void) {
     pthread_mutex_lock(&nq_mu); uint64_t t0=nq_event_writes?now_ns():0;
     if(t0) { nq_event_landed(mtl_completed_fence()); atomic_fetch_add_explicit(&nq_stat_event_ns,now_ns()-t0,memory_order_relaxed); }
-    pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    nq_wake(); pthread_mutex_unlock(&nq_mu);
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
@@ -351,7 +356,7 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
         nq_node *n=q->first->first;
         if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? gpu_fence>=n->event_predecessor : nq_event_pending(word)<=mtl_completed_fence()) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) { n->event=NULL; n->wait_fence=gpu_fence; }
     }
-    pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    nq_wake(); pthread_mutex_unlock(&nq_mu);
     dm_evpoll_publish(word);   // a guest thread's poll of this word sleeping (hle_thread.c, DM_NVN_EVPOLL_WAKE): woken now, not at its timer
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
@@ -716,7 +721,7 @@ static void *nq_worker(void *unused) {
         uint64_t sleep_pub_gen=nq_event_pub_gen;
         for(;;) {
         scan_again:;
-            if(nq_test_held) { idle_polls=0; nparked=0; prev_gpu_backed=0; sleep_pub_gen=nq_event_pub_gen; pthread_cond_wait(&nq_cv,&nq_mu); continue; }
+            if(nq_test_held) { idle_polls=0; nparked=0; prev_gpu_backed=0; sleep_pub_gen=nq_event_pub_gen; nq_waiters++; pthread_cond_wait(&nq_cv,&nq_mu); nq_waiters--; continue; }
             int mapped_event_wait=0, any_raw_known=0, all_gpu_backed=1, saw_new_wait=0;
             struct nq_parked cur_parked[8];
             int cur_nparked=0;
@@ -792,12 +797,19 @@ static void *nq_worker(void *unused) {
                 if(cur_nparked) memcpy(parked,cur_parked,(size_t)cur_nparked*sizeof *parked);
                 nparked=cur_nparked; prev_gpu_backed=all_gpu_backed;
                 long poll_ns;
-                if(nq_evt_on()>0 || any_raw_known) poll_ns=1000000L;
+                if(nq_evt_on()>0) poll_ns=1000000L;
+                else if(any_raw_known) {
+                    if(idle_polls<=8) poll_ns=1000000L;
+                    else { static const long raw_ns[3]={2000000L,5000000L,16000000L}; unsigned ri=idle_polls-9; poll_ns=raw_ns[ri<2?ri:2]; }
+                }
                 else if(all_gpu_backed) { static const long gpu_ns[3]={10000000L,25000000L,50000000L}; poll_ns=gpu_ns[idle_polls<2?idle_polls:2]; }
                 else { static const long idle_ns[8]={1000000L,1000000L,2000000L,4000000L,8000000L,16000000L,32000000L,50000000L}; poll_ns=idle_ns[idle_polls<7?idle_polls:7]; }
                 struct timespec tick={0,poll_ns};
                 sleep_pub_gen=nq_event_pub_gen;
-                if(pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick)==ETIMEDOUT) {
+                nq_waiters++;
+                int tw_rc=pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick);
+                nq_waiters--;
+                if(tw_rc==ETIMEDOUT) {
                     atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed);
                     if(nq_evt_set()) nq_evt_timeout();
                     if(idle_polls<16) idle_polls++;
@@ -807,7 +819,9 @@ static void *nq_worker(void *unused) {
             } else {
                 idle_polls=0; nparked=0; prev_gpu_backed=0;
                 sleep_pub_gen=nq_event_pub_gen;
+                nq_waiters++;
                 pthread_cond_wait(&nq_cv,&nq_mu);
+                nq_waiters--;
             }
         }
         j->first=n->next; if(!j->first) j->last=NULL;
@@ -882,6 +896,11 @@ static void *nq_worker(void *unused) {
                     mtl_exec(batch[bi]->bytes);
                 }
                 g_exec_yield=NULL; mtl_exec_has_dispatch(-1); mtl_exec_set_mdx_hint(1); mtl_exec_rest(NULL,0);   // a waiting submit may take g_sub_mu between its commands (nq_sub_yield)
+                int more_q=0;
+                pthread_mutex_lock(&nq_mu);
+                for(nq_queue *qq=nq_queues;qq && !more_q;qq=qq->next) if(qq->first && qq->first->first) more_q=1;
+                pthread_mutex_unlock(&nq_mu);
+                mtl_sub_depth_set(more_q);
                 fence=mtl_sub_commit(); mtl_sub_cpu_limit(UINT64_MAX);
             } else {
                 nvn_cap_present(&n->texture,n->crop);
@@ -901,7 +920,7 @@ static void *nq_worker(void *unused) {
             if(t0) atomic_fetch_add_explicit(&nq_stat_event_ns,now_ns()-t0,memory_order_relaxed); }
         nq_receipt *done_rcpts=NULL;
         for(int bi=0;bi<nb;bi++) { nq_put_collect(batch[bi]->receipt,&done_rcpts); nq_put_collect(batch[bi]->next_receipt,&done_rcpts); }
-        pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        nq_wake(); pthread_mutex_unlock(&nq_mu);
         nq_batch_release(batch,nb,done_rcpts);
         uint64_t frames=nq_report_due(frame,&reported); if(frames) nq_report(frame,frames);
     }
@@ -1158,7 +1177,7 @@ static int nq_flatten_unlocked_on(void) {
 // submission it begins (mtl_pool_reap), so a finalized pool stays findable until the first submission after its Finalize has been replayed
 static _Atomic uint64_t nq_seq;
 uint64_t nvn_queue_seq(void) { return atomic_load_explicit(&nq_seq,memory_order_acquire); }
-static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=atomic_fetch_add_explicit(&nq_seq,1,memory_order_acq_rel)+1; if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
+static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=atomic_fetch_add_explicit(&nq_seq,1,memory_order_acq_rel)+1; if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_wake(); }
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_alloc(); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
@@ -1170,20 +1189,29 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             pthread_mutex_unlock(&g_sub_mu);
         }
         nq_cost cost=nq_cost_begin();
+        void *fpool=objc_autoreleasePoolPush();
         for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
         copy=nq_cost_end(cost);
+        int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
+        if(__builtin_expect(mtl_tex_advise_pending(),0))
+            for(nq_node *node=j->first;node;node=node->next)
+                if(node->kind==NQ_COMMANDS && node->length) mtl_tex_submit_advise(node->bytes,node->length);
+        objc_autoreleasePoolPop(fpool);
+        atomic_fetch_add_explicit(&nq_stat_submits,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_wall_ns,copy.wall,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_cpu_ns,copy.cpu,memory_order_relaxed);
+        nvn_cap_queue(q->serial,waits);
     } else {
         // Legacy path (DM_NVN_FLATTEN_UNLOCKED=0): holds g_sub_mu during flatten (with mid-node lending via DM_NVN_SUB_YIELD).
         nq_sub_lock(0); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
         for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
-        copy=nq_cost_end(cost); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+        copy=nq_cost_end(cost);
+        int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
+        if(__builtin_expect(mtl_tex_advise_pending(),0))
+            for(nq_node *node=j->first;node;node=node->next)
+                if(node->kind==NQ_COMMANDS && node->length) mtl_tex_submit_advise(node->bytes,node->length);
+        objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+        atomic_fetch_add_explicit(&nq_stat_submits,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_wall_ns,copy.wall,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_cpu_ns,copy.cpu,memory_order_relaxed);
+        nvn_cap_queue(q->serial,waits);
     }
-    atomic_fetch_add_explicit(&nq_stat_submits,1,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_wall_ns,copy.wall,memory_order_relaxed); atomic_fetch_add_explicit(&nq_stat_copy_cpu_ns,copy.cpu,memory_order_relaxed);
-    int waits=0; for(nq_node *node=j->first;node;node=node->next) waits|=node->kind==NQ_EVENT || node->kind==NQ_SYNC;
-    if(__builtin_expect(mtl_tex_advise_pending(),0))
-        for(nq_node *node=j->first;node;node=node->next)
-            if(node->kind==NQ_COMMANDS && node->length) mtl_tex_submit_advise(node->bytes,node->length);
-    nvn_cap_queue(q->serial,waits);
     pthread_mutex_lock(&nq_mu);
     for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
         if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
@@ -1202,7 +1230,7 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
     pthread_mutex_lock(&nq_mu); j->receipt->refs++; uint64_t ticket=(uintptr_t)j->receipt;
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
 }
-void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu); }
+void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; nq_wake(); pthread_mutex_unlock(&nq_mu); }
 void nvn_queue_present_release(uint64_t ticket) {
     if(!ticket) return; pthread_mutex_lock(&nq_mu); nq_put((nq_receipt *)(uintptr_t)ticket); pthread_mutex_unlock(&nq_mu);
 }
@@ -1219,7 +1247,7 @@ void nvn_queue_present_wait(uint64_t ticket) {
     if(!ticket) return; nq_receipt *r=(nq_receipt *)(uintptr_t)ticket;
     pthread_mutex_lock(&nq_mu);
     if(!r->published) { pthread_mutex_unlock(&nq_mu); nvn_acquire_block(); pthread_mutex_lock(&nq_mu); }   // it blocks: inside an acquire, the acquiring guest thread gives its core away (hle_nvn.c; not under this lock)
-    while(!r->published) pthread_cond_wait(&nq_cv,&nq_mu); uint64_t physical=r->present, copy=r->copy; pthread_mutex_unlock(&nq_mu);
+    while(!r->published) { nq_waiters++; pthread_cond_wait(&nq_cv,&nq_mu); nq_waiters--; } uint64_t physical=r->present, copy=r->copy; pthread_mutex_unlock(&nq_mu);
     if(physical) mtl_present_wait_texture(physical,copy);   // the texture's next acquire: a snapshot's copy, else the present itself
 }
 void nvn_queue_fence(queue_t *q,sync_t *s) {
@@ -1238,8 +1266,10 @@ int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
     while(!nq_sync_encoded(s,&fence)) {
         uint64_t elapsed=now_ns()-start; if(timeout!=UINT64_MAX && elapsed>=timeout) { pthread_mutex_unlock(&nq_mu); return 0; }
         if(!blk) { blk=1; pthread_mutex_unlock(&nq_mu); nvn_acquire_block(); pthread_mutex_lock(&nq_mu); continue; }   // it blocks until the replay has encoded the work: inside the game's nvnQueueFinish or nvnSyncWait the guest thread gives its core away (hle_nvn.c; not under this lock)
+        nq_waiters++;
         if(timeout==UINT64_MAX) pthread_cond_wait(&nq_cv,&nq_mu);
         else { uint64_t left=timeout-elapsed; struct timespec ts={(time_t)(left/1000000000ull),(long)(left%1000000000ull)}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&ts); }
+        nq_waiters--;
     }
     pthread_mutex_unlock(&nq_mu); uint64_t elapsed=now_ns()-start;
     return mtl_wait(fence,timeout==UINT64_MAX?timeout:elapsed>=timeout?0:timeout-elapsed);

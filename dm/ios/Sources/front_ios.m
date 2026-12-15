@@ -598,7 +598,14 @@ bool dm_setting_working(const char *env) { return env && g_root.game && !strcmp(
 // Thermal state and screen brightness for the power and present rows every 300 frames (hle_nvn.c; its weak defaults return -1 on the Mac). thermalState: 0 nominal, 1 fair, 2 serious, 3 critical.
 // Brightness (the device's own screen, g_own_screen) is read on the main thread at start (screen_cache) and on each change; every change of the thermal state and of Low Power Mode (which lowers the CPU clock) is logged with the time since launch.
 // Low Power Mode can also lower the screen's maximumFramesPerSecond (ProMotion held at 60 Hz), so the screen's values are cached again on each change
-int dm_thermal_now(void) { return (int)NSProcessInfo.processInfo.thermalState; }
+void dm_fs_memory_pressure(int level) __attribute__((weak));
+__attribute__((weak)) void dm_fs_memory_pressure(int level) { (void)level; }
+
+int dm_thermal_now(void) {
+    int st = (int)NSProcessInfo.processInfo.thermalState;
+    dm_thermal_set(st);
+    return st;
+}
 int dm_low_power_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnabled; }   // the frame step does not probe in it (hle_nvn.c fstep_cpu_slowed)
 double dm_brightness_now(void) { return g_brightness; }
 // Brightness lines, logging only, for the X2.0 heat ladder's first phone runs (front_bright.h). Every UIScreenBrightnessDidChangeNotification gets a line with the device's own screen's new
@@ -717,6 +724,7 @@ int dm_power_source(int *pct, int *state, int *lpm) {
     return (atomic_load(&g_bat_on) ? 1 : 0) | 2;
 }
 static void front_ios_power_watch(void) {
+    dm_thermal_set((int)NSProcessInfo.processInfo.thermalState);
     if (dm_power_detail_on()) {
         UIDevice.currentDevice.batteryMonitoringEnabled = YES; battery_cache(); atomic_store(&g_bat_on, 1);
         for (NSNotificationName nm in @[UIDeviceBatteryLevelDidChangeNotification, UIDeviceBatteryStateDidChangeNotification])
@@ -727,7 +735,7 @@ static void front_ios_power_watch(void) {
         if (@available(iOS 16.0, *)) { UIScreen *sc = g_screen ?: g_own_screen; if (sc && sc.currentEDRHeadroom > 0) mtl_present_edr_headroom((float)sc.currentEDRHeadroom); }
     }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); dm_heat_poke(); }];   // the heat ladder samples at once
+        (void)n; int th = dm_thermal_now(); dm_thermal_set(th); LOG("front end: thermal state → %d (%.0f s after launch)", th, (now_ns() - g_t0_ns) / 1e9); dm_heat_poke(); }];   // the heat ladder samples at once
     // The heat ladder's 1 s timer (hle_nvn.c dm_heat_timer_tick; heat-ladder.md §7.1): it samples while no frames come (loads, the progress screen), and nothing while the app is away
     static dispatch_source_t heat_timer;
     heat_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -738,10 +746,20 @@ static void front_ios_power_watch(void) {
         (void)n; LOG("front end: Low Power Mode → %s (%.0f s after launch)", dm_low_power_now() ? "on" : "off", (now_ns() - g_t0_ns) / 1e9);
         dispatch_async(dispatch_get_main_queue(), ^{ screen_cache(g_screen); }); }];
     LOG("front end: thermal state %d, brightness %.2f, Low Power Mode %s", dm_thermal_now(), g_brightness, dm_low_power_now() ? "on" : "off");
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        dm_gfx_pressure(2);
+        if (dm_fs_memory_pressure) dm_fs_memory_pressure(2);
+    }];
     // The system's memory pressure: dm_gfx_pressure (hle_nvn.c) logs the footprint and the room to the memory limit, so a jetsam can be traced to memory, and gives back idle memory (DM_MEMORY_TRIM=0: logged only)
     static dispatch_source_t mp;
     mp = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_event_handler(mp, ^{ unsigned long d = dispatch_source_get_data(mp); dm_gfx_pressure(d & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : d & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0); });
+    dispatch_source_set_event_handler(mp, ^{
+        unsigned long d = dispatch_source_get_data(mp);
+        int level = d & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : d & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0;
+        dm_gfx_pressure(level);
+        if (level >= 1 && dm_fs_memory_pressure) dm_fs_memory_pressure(level);
+    });
     dispatch_resume(mp);
 }
 

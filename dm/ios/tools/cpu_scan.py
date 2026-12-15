@@ -28,7 +28,12 @@ NEVER_RUN = re.compile(r'_sve2?$')   # dav1d's SVE kernels, which no Apple targe
 # NX 18's own functions that run only after a run-time check of the CPU feature they use: reported, not counted, as dav1d's kernels. dm_ssve_copy (dm_copy_ssve.S, SME2
 # streaming copies): dm_copy.c calls it only when hw.optional.arm.FEAT_SME2 says so (sme2_present) and DM_SSVE_COPY=1 asks for it; an M3 has no SME. Every iPad build
 # stopped on it from 12-01 (GitHub issue #2: 8 instructions, rdsvl, ptrue, ldnt1b, stnt1b, whilelo, ld1b, st1b, incb)
-RUN_GUARDED = {'dm_ssve_copy': 'FEAT_SME2, dm_copy.c sme2_present'}
+RUN_GUARDED = {
+    'dm_ssve_copy': 'FEAT_SME2, dm_copy.c sme2_present',
+    'dm_ssve_zero_sparse': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_has_nonfinite': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_deswizzle_gobs': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+}
 
 
 def objdump(path, flags):

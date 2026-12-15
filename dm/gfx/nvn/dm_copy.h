@@ -1,8 +1,9 @@
 // dm_copy_big: the host's large CPU copies (64 KB and more) through the SME unit in streaming-SVE mode where the CPU has SME2 (the A20, the M4), memcpy elsewhere (M1, M2,
-// M3) and below 64 KB (dm_copy.c). memmove semantics: overlapping ranges are copied by memmove. Switch: DM_SSVE_COPY=1 enables streaming (off by default: memcpy everywhere).
+// M3) and below 64 KB (dm_copy.c). memmove semantics: overlapping ranges are copied by memmove. Switch: DM_SSVE_COPY=1 enables streaming (default on iPhone/iOS, off on macOS).
 // site: which caller, for the big-copy line of the power tick (hle_nvn.c power_line, dm_copy_big_text).
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 enum { DMC_SPARSE,     // a sparse pool's texture gathered from its page table (hle_nvn.c nvn_sparse_copy), runs of consecutive physical pages; a placement
                        // sparse texture's 64 KB tile (nvn_mtl.m)
        DMC_LINEAR,     // a linear texture's rows into the upload staging buffer (nvn_mtl.m pkg_upload_'s CPU path)
@@ -18,3 +19,13 @@ int dm_copy_ssve(void);   // 1 when copies of DMC_MIN or more go through the SME
 int dm_copy_big_text(char *out, size_t n);
 // Tests: -1 as the CPU and DM_SSVE_COPY decide (the default), 0 memcpy only, 1 streaming whenever the CPU can
 void dm_copy_big_force(int mode);
+
+// Cluster-wide SME2 runtime gate (<= 2 concurrent streaming threads per cluster, Apple Silicon CPU Optimization Guide 5.0 Ch. 6):
+int dm_sme2_available(void);
+int dm_sme2_try_enter(void);
+void dm_sme2_leave(void);
+
+// Streaming-SVE (FEAT_SME2, SVL=64 B) bulk kernels (dm_copy_ssve.S); callers must guard with dm_sme2_try_enter() or dm_sme2_available():
+size_t dm_ssve_zero_sparse(void *page_aligned_dst, size_t page_aligned_len);
+int dm_ssve_has_nonfinite(const void *data, size_t byte_len, int elem_bytes);
+void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride);

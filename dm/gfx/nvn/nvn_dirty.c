@@ -336,15 +336,18 @@ static void stamp_page(range_t *r, uintptr_t p) {
 }
 DM_LINE(_Atomic uint64_t, g_sparse_writes);   // writes to pages protected for a placement sparse tile (nvn_dirty_sparse_writes)
 #define g_sparse_writes (g_sparse_writes_line_.g_sparse_writes)
+DM_LINE(_Atomic uint64_t, g_u0_wp_gen);       // bumped when any NVN_WP_U0 page faults or is unprotected before a host write (nvn_dirty_u0_gen)
+#define g_u0_wp_gen (g_u0_wp_gen_line_.g_u0_wp_gen)
 static void sparse_note(range_t *r, uintptr_t p) { _Atomic uint8_t *sp = atomic_load(&r->sparse); if (sp && atomic_exchange(&sp[p], 0)) atomic_fetch_add(&g_sparse_writes, 1); }
 static void unprotect_page(range_t *r, uintptr_t p, uint64_t *rw_seq, int is_fault) {   // The caller has already changed the state from PROT to BUSY
-    uint8_t src = is_fault ? atomic_load_explicit(&r->tag[p], memory_order_relaxed) : 0;
+    uint8_t src = atomic_load_explicit(&r->tag[p], memory_order_relaxed);
     if (!rw_seq || !*rw_seq || atomic_load(&g_mp_begun) != *rw_seq) {
         uint64_t b0 = atomic_load(&g_mp_done), d0 = atomic_load(&g_mp_begun);
         mp(rb(r) + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
         if (rw_seq) *rw_seq = (b0 == d0 && atomic_load(&g_mp_begun) == b0 + 1) ? b0 + 1 : 0;
     }
     stamp_page(r, p); sparse_note(r, p);
+    if (src == NVN_WP_U0) atomic_fetch_add_explicit(&g_u0_wp_gen, 1, memory_order_release);
     if (is_fault) atomic_fetch_add_explicit(&g_fault_by[src < NVN_WP_N ? src : 0], 1, memory_order_relaxed);
     atomic_store(&r->state[p], PG_NONE);
 }
@@ -558,7 +561,12 @@ static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
         if (took) { if (!open) { run = i; open = 1; } continue; }
         if (open) {
             mp(rb(r) + (run << g_shift), (i - run) << g_shift, PROT_READ | PROT_WRITE);
-            for (uintptr_t k = run; k < i; k++) { stamp_page(r, k); sparse_note(r, k); atomic_store(&r->state[k], PG_NONE); }
+            int u0_hit = 0;
+            for (uintptr_t k = run; k < i; k++) {
+                if (atomic_load_explicit(&r->tag[k], memory_order_relaxed) == NVN_WP_U0) u0_hit = 1;
+                stamp_page(r, k); sparse_note(r, k); atomic_store(&r->state[k], PG_NONE);
+            }
+            if (u0_hit) atomic_fetch_add_explicit(&g_u0_wp_gen, 1, memory_order_release);
             if (count) atomic_fetch_add(count, i - run);
             open = 0;
         }
@@ -901,6 +909,8 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
     }
     return 1;
 }
+int nvn_dirty_covers(const void *base, size_t len) { return nvn_dirty_tracked(base, len); }
+uint64_t nvn_dirty_u0_gen(void) { return atomic_load_explicit(&g_u0_wp_gen, memory_order_acquire); }
 // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
 // Set read-only over [lo, hi) within r (caller holds g_slot_mu): mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)

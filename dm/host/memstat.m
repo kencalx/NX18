@@ -187,7 +187,7 @@ int dm_memstat_should_dump(int dump_at, double elapsed_s) { return dump_at >= 0 
 
 static void *memstat_thread(void *p) {
     FILE *f = fopen((const char *)p, "w");
-    if (!f) { LOG("memstat: cannot open %s", (const char *)p); return NULL; }
+    if (!f) { LOG("memstat: cannot open %s", (const char *)p); free(p); return NULL; }
     fprintf(f, "# unit MiB; kernel accounting internal / compressed / graphics ledger / headroom to the limit; class columns = virtual/resident/charged (deduplicated per object); charged total = Σ private charged; unattributed = phys_footprint − charged total\nseconds\tphys_footprint\tavailable\tmetal_alloc\tinternal\tcompressed\tgraphics\theadroom");
     for (int c = 0; c < NC; c++) fprintf(f, "\t%s", k_cls[c]);
     fprintf(f, "\tcharged total\tunattributed\n");
@@ -195,6 +195,7 @@ static void *memstat_thread(void *p) {
     uint64_t t0 = now_ns();
     int dump_at = dm_memstat_dump_at(getenv("DM_MEMSTAT_DUMP")), dumped = 0;
     char dp[1100]; snprintf(dp, sizeof dp, "%s.regions", (const char *)p);
+    free(p);
     for (;;) {
         double el = (now_ns() - t0) / 1e9;
         sample(f, el, dev);
@@ -211,11 +212,20 @@ static void *memstat_thread(void *p) {
 static void memstat_start(void) {
     const char *p = getenv("DM_MEMSTAT");
     if (!p || !*p) return;
-    char *path = strdup(p);
+    char *path = NULL;
 #if TARGET_OS_IPHONE
-    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 16; path = malloc(n); snprintf(path, n, "%s/Documents/%s", getenv("HOME"), p); }   // Relative name → the container's Documents (the container path is not known before launch)
+    if (*p != '/') {
+        const char *home = getenv("HOME");
+        size_t n = strlen(home ? home : "") + strlen(p) + 16;
+        path = malloc(n);
+        if (path) snprintf(path, n, "%s/Documents/%s", home ? home : "", p);   // Relative name → the container's Documents (the container path is not known before launch)
+    }
 #endif
-    pthread_t th; pthread_create(&th, NULL, memstat_thread, path); pthread_detach(th);
+    if (!path) path = strdup(p);
+    if (!path) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, memstat_thread, path) != 0) { free(path); return; }
+    pthread_detach(th);
 }
 
 // ---------- Per-thread CPU: DM_THRCPU=<tsv path>[,interval in seconds (default 10)] (common to Mac / iOS; on iOS a relative name → the container's Documents) ----------
@@ -225,6 +235,7 @@ static void memstat_start(void) {
 #define THR_MAX 512
 static void *thrcpu_thread(void *p) {
     char path[1024]; int iv = 10; { const char *c = strchr((const char *)p, ','); snprintf(path, sizeof path, "%.*s", c ? (int)(c - (const char *)p) : (int)strlen(p), (const char *)p); if (c) iv = atoi(c + 1); }
+    free(p);
     FILE *f = fopen(path, "w"); if (!f) return NULL;
     fprintf(f, "seconds\tthread ID\tthread name\tCPU%%\n"); fflush(f);
     static uint64_t ids[THR_MAX], last[THR_MAX]; int n = 0; uint64_t t0 = now_ns(), tl = t0;
@@ -253,11 +264,20 @@ static void *thrcpu_thread(void *p) {
 static void thrcpu_start(void) {
     const char *p = getenv("DM_THRCPU");
     if (!p || !*p) return;
-    char *spec = strdup(p);
+    char *spec = NULL;
 #if TARGET_OS_IPHONE
-    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 16; spec = malloc(n); snprintf(spec, n, "%s/Documents/%s", getenv("HOME"), p); }
+    if (*p != '/') {
+        const char *home = getenv("HOME");
+        size_t n = strlen(home ? home : "") + strlen(p) + 16;
+        spec = malloc(n);
+        if (spec) snprintf(spec, n, "%s/Documents/%s", home ? home : "", p);
+    }
 #endif
-    pthread_t th; pthread_create(&th, NULL, thrcpu_thread, spec); pthread_detach(th);
+    if (!spec) spec = strdup(p);
+    if (!spec) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, thrcpu_thread, spec) != 0) { free(spec); return; }
+    pthread_detach(th);
 }
 // DM_MEMSTAT and DM_THRCPU, started once by the host's loading (main.c host_preload), not by a constructor: on iOS a constructor runs before the app's main() sets what Documents/env.txt
 // holds (dm/ios/Sources/main.m), so either switch set there did nothing

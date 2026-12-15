@@ -175,6 +175,72 @@ static void romfs_image_close(romfs_img *m) {
         free(m);
     }
 }
+// Free idle decompressed block caches and seekable offset-table caches under their locks (safe concurrently with readers).
+static inline size_t romfs_image_trim(romfs_img *m) {
+    if (!m) return 0;
+    size_t freed = 0;
+    if (m->cache_mu_init) {
+        uint8_t *slab = NULL;
+        pthread_mutex_lock(&m->cache_mu);
+        if (m->cache_slab) {
+            slab = m->cache_slab;
+            m->cache_slab = NULL;
+            freed += (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK;
+            for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+                m->cache_blk_off[w] = UINT64_MAX;
+                m->cache_blk_len[w] = 0;
+                m->cache_lru[w] = 0;
+            }
+        }
+        pthread_mutex_unlock(&m->cache_mu);
+        free(slab);
+    }
+#ifdef DM_ZSTD
+    for (int b = 0; b < ROMFS_ZCACHE_BUCKETS; b++) {
+        if (!m->zcache[b].mu_init) continue;
+        uint8_t *ev[ROMFS_ZCACHE_WAYS];
+        int nev = 0;
+        pthread_mutex_lock(&m->zcache[b].mu);
+        for (int w = 0; w < ROMFS_ZCACHE_WAYS; w++) {
+            romfs_zslot *s = &m->zcache[b].ways[w];
+            if (s->data) {
+                ev[nev++] = s->data;
+                freed += s->cap ? (size_t)s->cap : (size_t)s->len;
+                s->data = NULL;
+                s->len = 0;
+                s->cap = 0;
+                s->ent_off = 0;
+                s->blk_idx = 0;
+                s->is_prefix = 0;
+                s->lru = 0;
+            }
+        }
+        pthread_mutex_unlock(&m->zcache[b].mu);
+        for (int i = 0; i < nev; i++) free(ev[i]);
+    }
+    __atomic_store_n(&m->zcache_used, 0, __ATOMIC_RELAXED);
+    if (m->zblk_mu_init) {
+        uint64_t *ends[ROMFS_ZBLK_META_SLOTS];
+        int nends = 0;
+        pthread_mutex_lock(&m->zblk_mu);
+        for (int i = 0; i < ROMFS_ZBLK_META_SLOTS; i++) {
+            romfs_zblk_meta *s = &m->zblk_cache[i];
+            if (s->ends) {
+                ends[nends++] = s->ends;
+                freed += (size_t)s->nblk * sizeof(uint64_t);
+                s->ends = NULL;
+                s->ent_off = 0;
+                s->bsz = 0;
+                s->nblk = 0;
+                s->lru = 0;
+            }
+        }
+        pthread_mutex_unlock(&m->zblk_mu);
+        for (int i = 0; i < nends; i++) free(ends[i]);
+    }
+#endif
+    return freed;
+}
 static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
     size_t got = 0;
     while (got < size) {

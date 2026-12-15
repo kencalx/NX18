@@ -11,6 +11,9 @@
 // All waits hang on one global lock G, with one condition variable per thread; correctness first, performance to be measured later.
 #include <unistd.h>
 #include "dm.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include <errno.h>
 #include <ctype.h>
 #include <sched.h>
@@ -136,7 +139,7 @@ typedef struct thr {
     uint64_t nyield, nyield_seen, nbackoff, nbackoff_seen;   // Yields (SleepThread 0/-1/-2) and those the back-off turned into short sleeps, with both counts at the last power report (dm_yield_top)
     uint64_t nclkyield, nclkyield_seen;       // Yields of clock waits (thr_yield), and their count at the last power report
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
-    uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
+    uint64_t srun_svc, srun_t0, spin_ret; uint32_t srun_n;   // Current spin wait: nsvc at its passes, when it began, when the last pass returned, pass count
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
     uint64_t nsleep, nsleep_seen;             // Timed SleepThread calls (over 20.1 µs; shorter ones are yields, case 0x0B), and their count at the last power report (dm_wake_stats)
     enum { YRUN_SIGS = 16 };
@@ -656,7 +659,7 @@ int dm_yield_to_core_peers(int all) {
     uint64_t bit = 1ull << (__atomic_load_n(&self->core, __ATOMIC_RELAXED) & 63); int waited = 0;   // read without G, as GetCurrentProcessorNumber does
     if (__atomic_load_n(&self->mask, __ATOMIC_RELAXED) & ~bit) return 0;
     pthread_once(&g_hw_once, hw_init);
-    uint64_t t0 = now_ns(), spin_end = t0 + (uint64_t)g_hw_spin_us * 1000; thr_t *held = NULL, *last_busy = NULL; int spun = 0;
+    uint64_t t0 = now_ns(), spin_end = t0 + dm_spin_scale_thermal((uint64_t)g_hw_spin_us * 1000); thr_t *held = NULL, *last_busy = NULL; int spun = 0;
     uint64_t backstop_ns = HANDOFF_BACKSTOP_NS;
     g_lock();
     for (;;) {
@@ -880,7 +883,8 @@ static int g_qos_ui_cap;
 static int g_lock_qos_sync = 1;
 static int g_barrier_rescue = 1;
 static _Atomic uint64_t g_br_rescues;
-#define BARRIER_RESCUE_NS 1500000ull   // 1.5 ms tight yield stall on a USER_INTERACTIVE thread triggers temporary USER_INITIATED rescue of up to 2 runnable equal-prio UTILITY peers
+#define BARRIER_RESCUE_NS 1500000ull      // 1.5 ms tight yield stall on a USER_INTERACTIVE thread triggers temporary USER_INITIATED rescue of up to 2 runnable equal-prio UTILITY peers
+#define BARRIER_RESCUE_HOT_NS 4000000ull  // widened to 4.0 ms at Serious+ thermal state (dm_thermal_fast() >= 2) to avoid pulling E-core work onto hot P-cores
 // 64-entry direct-mapped producer hint for WaitForAddress (0x34/0x35) and WaitProcessWideKeyAtomic (0x1C/0x1D), protected by G
 enum { PROD_HINT_N = 64 };
 static struct { uint64_t key; thr_t *sig; } g_prod_hint[PROD_HINT_N];
@@ -970,8 +974,9 @@ static void barrier_rescue_drop_target_locked(thr_t *dead) {   // Holding G
     }
 }
 static void barrier_rescue_try(thr_t *me, uint64_t now) {
+    uint64_t rescue_ns = dm_thermal_fast() >= 2 ? BARRIER_RESCUE_HOT_NS : BARRIER_RESCUE_NS;
     if (!g_qos_map || !g_barrier_rescue || !me || atomic_load_explicit(&me->br_n, memory_order_relaxed)
-        || !me->ys_t0 || now <= me->ys_t0 || now - me->ys_t0 < BARRIER_RESCUE_NS) return;
+        || !me->ys_t0 || now <= me->ys_t0 || now - me->ys_t0 < rescue_ns) return;
     if (__atomic_load_n(&me->qos, __ATOMIC_RELAXED) < (uint32_t)QOS_CLASS_USER_INTERACTIVE) return;
     g_lock();
     if (me->qos >= (uint32_t)QOS_CLASS_USER_INTERACTIVE && !atomic_load_explicit(&me->br_n, memory_order_relaxed)) {
@@ -1678,10 +1683,20 @@ static int svc_thread_impl(int num, uint64_t *regs);
 // Read once in svc_thread_main_init (yield_spin_init), before any other guest thread exists, with DM_YIELD_CLOCK, DM_SPIN and DM_SPIN_POLL: read lazily on the yield and spin paths, with
 // no lock, the first yields of threads starting together raced on them (TSan), and backoff_init published its default cap before the environment's cap and start were parsed.
 // The defaults hold if it is never called (the host tests that do not start the main thread)
-static int64_t g_bo_cap = 250000, g_bo_start = 2000000;
+// Tighter A20 Pro iOS spin/park defaults (macOS Nominal defaults preserved for host tests; thermal scaling applies on all platforms).
+#if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && (!defined(TARGET_OS_MACCATALYST) || !TARGET_OS_MACCATALYST)) || defined(NX_TEST_A20_SPIN_DEFAULTS)
+#define NX_DEF_BO_START_NS    250000
+#define NX_DEF_SPIN_POLL_US   60u
+#define NX_DEF_PK_START_NS    15000ull
+#else
+#define NX_DEF_BO_START_NS    2000000
+#define NX_DEF_SPIN_POLL_US   2000u
+#define NX_DEF_PK_START_NS    50000ull
+#endif
+static int64_t g_bo_cap = 250000, g_bo_start = NX_DEF_BO_START_NS;
 static int g_yield_clock = 2;   // DM_YIELD_CLOCK: 0 = clock waits are yields as any other, 1 = they back off from their start but sleep to no predicted end, 2 (the default) = both
 static int g_spin_on = 1;   // DM_SPIN=0: spin waits do not yield or sleep
-static uint64_t g_spin_poll_ns = 2000000;   // DM_SPIN_POLL (µs): how long a spin wait polls before it yields
+static uint64_t g_spin_poll_ns = (uint64_t)NX_DEF_SPIN_POLL_US * 1000ull;   // DM_SPIN_POLL (µs): how long a spin wait polls before it yields (scaled by dm_spin_scale_thermal)
 static int ystorm_mode(void); static int park_mode(void);
 // Nonnegative microseconds, as nanoseconds that cannot overflow (upstream NXNative dbfe1d814): atoll(...) * 1000 took a negative cap (which yield_backoff_cap made a huge one, so a
 // long SleepThread counted as a poll), trailing junk, and overflowed. Whitespace around it is allowed; the caller checks the separator and the end
@@ -1696,20 +1711,20 @@ static int backoff_us(const char *text, const char **end, int64_t *ns) {
     *end = tail; *ns = (int64_t)us * 1000; return 1;
 }
 static void yield_spin_init(void) {
-    const char *e = getenv("DM_YIELD_BACKOFF"); g_bo_cap = 250000; g_bo_start = 2000000; int bo_custom = 0;
-    if (e && *e) {   // <cap>[:<start>] whole, else the whole default 250:2000
-        int64_t cap, start = 2000000; const char *end;
+    const char *e = getenv("DM_YIELD_BACKOFF"); g_bo_cap = 250000; g_bo_start = NX_DEF_BO_START_NS; int bo_custom = 0;
+    if (e && *e) {   // <cap>[:<start>] whole, else the whole default
+        int64_t cap, start = NX_DEF_BO_START_NS; const char *end;
         int valid = backoff_us(e, &end, &cap);
         if (valid && *end == ':') valid = backoff_us(end + 1, &end, &start);
         if (valid && !*end) { g_bo_cap = cap; g_bo_start = start; bo_custom = 1; }
-        else LOG("DM_YIELD_BACKOFF: invalid value; using default 250:2000 microseconds");
+        else LOG("DM_YIELD_BACKOFF: invalid value; using default 250:%d microseconds", (int)(NX_DEF_BO_START_NS / 1000));
     }
     if (!g_bo_cap) LOG("DM_YIELD_BACKOFF=0: no back-off on repeated yields (plain sched_yield spin)");
     else if (bo_custom) LOG("DM_YIELD_BACKOFF: back off after %lld µs of repeated yields, sleeping at most %lld µs at a time", (long long)(g_bo_start / 1000), (long long)(g_bo_cap / 1000));
     e = getenv("DM_YIELD_CLOCK"); g_yield_clock = e && *e ? atoi(e) : 2;
     if (g_yield_clock != 2) LOG("DM_YIELD_CLOCK=%d: yield loops that read the clock %s", g_yield_clock, g_yield_clock ? "back off from their start, with no sleep to a predicted end" : "back off after the start, as other yields");
     e = getenv("DM_SPIN"); const char *p = getenv("DM_SPIN_POLL");
-    g_spin_poll_ns = (p && *p ? strtoull(p, 0, 10) : 2000) * 1000; g_spin_on = !(e && *e && atoi(e) == 0);
+    g_spin_poll_ns = (p && *p ? strtoull(p, 0, 10) : (uint64_t)NX_DEF_SPIN_POLL_US) * 1000; g_spin_on = !(e && *e && atoi(e) == 0);
     if (!g_spin_on) LOG("DM_SPIN=0: spin waits do not yield or sleep");
     else if (p && *p) LOG("DM_SPIN_POLL: spin waits poll for %llu µs, then yield", (unsigned long long)(g_spin_poll_ns / 1000));
     // NX 18's own yield settings, DM_YIELD_STORM and DM_YIELD_PARK, are read here too, before any other thread: their lazy reads (ystorm_mode, park_mode) stay for the host tests that
@@ -1719,7 +1734,8 @@ static void yield_spin_init(void) {
 // The back-off's longest sleep (0: off)
 static uint64_t yield_backoff_cap(void) { return (uint64_t)g_bo_cap; }
 static uint64_t yield_backoff_ns(uint64_t run_ns, int clock) {
-    if (!g_bo_cap || (!clock && run_ns < (uint64_t)g_bo_start)) return 0;
+    uint64_t bo_start = dm_spin_scale_thermal((uint64_t)g_bo_start);
+    if (!g_bo_cap || (!clock && run_ns < bo_start)) return 0;
     uint64_t s = run_ns / 8; if (s < 10000) s = 10000;
     return s < (uint64_t)g_bo_cap ? s : (uint64_t)g_bo_cap;
 }
@@ -1909,12 +1925,12 @@ static void ystorm_sleep(thr_t *me, uint64_t ns) {
 // A poll that keeps its registers parks from the start too, until the yield back-off's start (2 ms), which then sleeps as before; clock waits keep their own sleeps.
 // Needs the tight-run tracking (DM_YIELD_STORM count or sleep, the default count; =0 turns parks off as well). Counted per thread for the power line's top yielders
 // ("parks P, woken W, T ms"). DM_YIELD_PARK unset, empty, 1 or on: from 50 µs into a tight run, up to 50 µs a park; =<cap µs>:<start µs> sets both; 0 / off: the yield path as before
-static _Atomic uint64_t g_pk_start = 50000, g_pk_cap = 50000;
+static _Atomic uint64_t g_pk_start = NX_DEF_PK_START_NS, g_pk_cap = 50000;
 static pthread_mutex_t g_pk_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static void park_init(void) {
     pthread_mutex_lock(&g_pk_init_mu);
     if (atomic_load_explicit(&g_pk_mode, memory_order_acquire) >= 0) { pthread_mutex_unlock(&g_pk_init_mu); return; }
-    const char *e = getenv("DM_YIELD_PARK"); int mode = 1; uint64_t start = 50000, cap = 50000;
+    const char *e = getenv("DM_YIELD_PARK"); int mode = 1; uint64_t start = NX_DEF_PK_START_NS, cap = 50000;
     if (!e || !*e || !strcmp(e, "1") || !strcmp(e, "on")) mode = 1;
     else if (!strcmp(e, "0") || !strcmp(e, "off")) mode = 0;
     else if (strchr(e, ':') && atoll(e) > 0 && strchr(e, ':')[1] >= '0' && strchr(e, ':')[1] <= '9') { mode = 1; cap = (uint64_t)atoll(e) * 1000; start = (uint64_t)atoll(strchr(e, ':') + 1) * 1000; }
@@ -1933,7 +1949,8 @@ static int park_mode(void) {
 static int park_check(thr_t *me, uint64_t y0, int clock) {
     int in_run = park_mode() && !clock && ystorm_mode() && me->ys_n > 1;
     if (!in_run) { if (me->pk_reg) park_reg(me, 0); return 0; }
-    if (y0 - me->ys_t0 < atomic_load_explicit(&g_pk_start, memory_order_relaxed)) return 0;
+    uint64_t pk_start = dm_spin_scale_thermal(atomic_load_explicit(&g_pk_start, memory_order_relaxed));
+    if (y0 - me->ys_t0 < pk_start) return 0;
     if (park_reg(me, 1)) return 0;
     return 1;
 }
@@ -2193,7 +2210,7 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     int wfet_halted = 0;
     if (clock) { THR_STAT_ADD(me->nclkyield, 1); clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
     else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (barrier_spin_wfet(me)) wfet_halted = 1; else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
-    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); }
+    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); else if (!short_ns && me->ys_n >= 4 && !work_stream && dm_spin_scale_thermal(15000) > 0) wfet_halted = barrier_spin_wfet(me); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
     me->poll_ret = me->ys_ret = now_ns();
@@ -2265,10 +2282,25 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
     thr_t *me = thr_self();
     if (!me) return;
     uint64_t now = now_ns();
-    if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) me->srun_t0 = now;   // a new wait
-    me->srun_svc = me->nsvc; THR_STAT_ADD(me->nspin, 1);
+    if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) { me->srun_t0 = now; me->srun_n = 0; }   // a new wait
+    me->srun_svc = me->nsvc; me->srun_n++; THR_STAT_ADD(me->nspin, 1);
     if (site != THR_STAT_LOAD(me->spin_site) || !__atomic_load_n(&me->spin_mod, __ATOMIC_RELAXED)) { const module_t *m = module_of((void *)gate); __atomic_store_n(&me->spin_mod, m ? m->name : "?", __ATOMIC_RELAXED); __atomic_store_n(&me->spin_site, site, __ATOMIC_RELAXED); }
-    if (g_spin_on && now - me->srun_t0 >= g_spin_poll_ns) { THR_STAT_ADD(me->nyield, 1); yield_for(me, now - me->srun_t0, 0); }
+    if (g_spin_on) {
+        uint64_t el = now >= me->srun_t0 ? now - me->srun_t0 : 0;
+        uint64_t poll_ns = dm_spin_scale_thermal(g_spin_poll_ns);
+        if (el >= poll_ns) {
+            THR_STAT_ADD(me->nyield, 1);
+            if (dm_thermal_fast() >= 2 && park_mode()) {
+                if (park_reg(me, 1)) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);
+                park_yield(me);
+                if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);
+            } else {
+                yield_for(me, el, 0);
+            }
+        } else if (me->srun_n >= 4 && el >= 4000) {
+            (void)wfet_wait_progress_ns(me, 2000);
+        }
+    }
     me->spin_ret = now_ns();
 }
 // Short timed waits as polls. A wait with a timeout under 20 µs (a condition variable, WaitSynchronization or WaitForAddress) that times out is a poll, as a SleepThread that short is
@@ -2566,16 +2598,11 @@ static void sleep_precise(uint64_t dl) {
             uint64_t now = now_ns(); if (now + SP_NEAR_NS >= dl) break;
             uint64_t rem = dl - now;
 #if defined(__aarch64__) && !defined(now_ns)
-            if ((i > 0 || one) && rem <= 35000ull && dm_spin_wfet()) {
-                static _Thread_local _Atomic uint64_t t_sp_wfe;
-                uint64_t ticks = dm_cnt_ticks(rem - SP_NEAR_NS / 2);
-                if (ticks) {
-                    uint64_t wdl = dm_cntvctss() + ticks;
-                    for (;;) {
-                        (void)dm_wfe_once64(&t_sp_wfe, 0, wdl);
-                        if (dm_cntvctss() >= wdl) break;
-                    }
-                }
+            uint64_t wfit_cap = dm_spin_scale_thermal(15000ull);
+            uint64_t margin = SP_NEAR_NS - 2000ull;
+            if ((i > 0 || one) && wfit_cap > 0 && rem <= margin + wfit_cap && dm_spin_wfet()) {
+                uint64_t ticks = dm_cnt_ticks(rem - margin);
+                if (ticks) dm_wfit_until(dm_cntvctss() + ticks);
                 break;
             }
 #endif
@@ -2783,7 +2810,8 @@ static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t
                     g_ep_over_ns = ema < 10000u ? 10000u : ema > 250000u ? 250000u : ema;
                 }
 #if defined(__aarch64__)
-                if (after + SP_NEAR_NS < dl && dl - after <= 25000ull && dm_spin_wfet()) {
+                uint64_t ww_tail = dm_spin_scale_thermal(25000ull);
+                if (ww_tail > 0 && after + SP_NEAR_NS < dl && dl - after <= ww_tail && dm_spin_wfet()) {
                     uint64_t c = ep_load(w, wide);
                     if (goal ? c >= goal : c != v) { how = EP_TIMER; break; }
                     v = c;

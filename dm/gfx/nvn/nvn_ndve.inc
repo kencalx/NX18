@@ -16,6 +16,21 @@
 
 #include "nvn_ane.h"
 
+#ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
+#define NX_DM_THERMAL_LEVEL_LINE_DECLARED 1
+typedef union { _Atomic int v; char pad[128]; } nx_thermal_level_line_t;
+__attribute__((weak)) nx_thermal_level_line_t dm_thermal_level_line_ __attribute__((aligned(128), used)) = {0};
+#endif
+#ifndef NX_THERMAL_LEVEL_NOW_DEFINED
+#define NX_THERMAL_LEVEL_NOW_DEFINED 1
+static inline int nx_thermal_level_now(void) {
+    int t = atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed);
+    if (t > 0) return t;
+    int d = dm_thermal_now();
+    return d > 0 ? d : 0;
+}
+#endif
+
 enum { NDVE_N = 14, NDVE_WBYTES = 0x3c320 };
 static const char k_ndve_keys[NDVE_N][17] = {"49dff010b9832251", "ba079f68ae288dba", "a8b4fb48fee0ccf8", "e2eebd7ba18fe35f", "e6be82d835fbe4d3", "9442573ee4ace011",
     "0a56002cdc7e1fce", "0a56002cdc7e1fce", "d15370a382630d4e", "e6be82d835fbe4d3", "7f7ff0f36b54d90f", "a8b4fb48fee0ccf8", "5a7d69b067a7f011", "4f41ccf24f163e0d"};
@@ -85,6 +100,7 @@ static struct {
     _Atomic int ane_done_slot;
     int ane_next_slot, seq_ane;
     uint64_t ane_frames, ane_last_sub;
+    uint64_t gpu_seq, gpu_last_sub;
 } g_nd;
 // The canvases MetalFX writes: the model's 2560x1440, and 2048x1152, the game's output docked on the iPhone and iPad, where the host answers graphics scale tier 1 (0.8 of it;
 // services.md, "The graphics scale does not follow the operation mode"). Whether the movie's canvas follows the tier is not seen; a scaler for each costs little
@@ -110,7 +126,7 @@ static int ndve_ane_on(void) {
     if (on >= 0) return on;
     const char *e = getenv("DM_NDVE_ANE");
     if (e && *e) return on = (atoi(e) != 0);
-    return on = 0;
+    return on = (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
 }
 static _Atomic uint64_t g_ndve_power_at;
 static _Atomic int g_ndve_th, g_ndve_lp, g_ndve_battery, g_ndve_aside;
@@ -119,7 +135,7 @@ static int ndve_ane_power_step_aside(void) {
     uint64_t at = atomic_load_explicit(&g_ndve_power_at, memory_order_relaxed);
     if (!at || t < at || (t - at) >= 1000000000ull) {
         atomic_store_explicit(&g_ndve_power_at, t, memory_order_relaxed);
-        int th = dm_thermal_now();
+        int th = nx_thermal_level_now();
         int lp = dm_low_power_now();
         if (th < 0) {
             NSProcessInfo *pi = NSProcessInfo.processInfo;
@@ -195,6 +211,31 @@ static int ndve_net_mem(void) {
     MLOG("NDVE engine: the host's network's tensors made now that it runs (%.0f MB, %.1f ms)", n / 1e6, (now_ns() - t0) / 1e6);
     return 1;
 }
+static int ndve_ensure_args(void) {
+    if (g_nd.args) return 1;
+    id<MTLBuffer> ab = [g_dev newBufferWithLength:256 * NDVE_NL options:MTLResourceStorageModeShared];
+    if (!ab) return 0;
+    for (int i = 0; i < NDVE_NL; i++) {
+        const ndve_layer *L = &k_ndve_l[i]; const int *T = k_ndve_t[L->in >= 0 ? L->in : NT_X0]; ndve_args a = {960, 540, 0, 0};
+        if (L->k != NK_PACK) {
+            const int down = L->k == NK_D16 || L->k == NK_D32;   // a.W, a.H: the output's size, the input's for the transposed convolutions
+            a.W = (uint32_t)(down ? T[0] / 2 : T[0]); a.H = (uint32_t)(down ? T[1] / 2 : T[1]);
+            a.tiles_x = a.W / 8; a.tiles_y = (a.H + k_ndve_ry[L->k] - 1) / k_ndve_ry[L->k];
+        }
+        memcpy((uint8_t *)ab.contents + 256 * i, &a, sizeof a);
+    }
+    g_nd.args = ab; res_add(g_nd.args); res_commit();
+    return 1;
+}
+static void ndve_build_rollback(void) {
+    int removed = 0;
+    for (int i = 0; i < NT_N; i++) {
+        if (g_nd.t[i]) { res_remove(g_nd.t[i]); g_nd.t[i] = nil; removed = 1; }
+    }
+    if (g_nd.luma) { res_remove(g_nd.luma); g_nd.luma = nil; removed = 1; }
+    if (g_nd.args) { res_remove(g_nd.args); g_nd.args = nil; removed = 1; }
+    if (removed) res_commit();
+}
 // Pipelines and tensors, made once in the background; the game's dispatches run until they are ready
 static void ndve_build(void) {
     int z = 0; if (!atomic_compare_exchange_strong(&g_nd.state, &z, 1)) return;
@@ -212,33 +253,34 @@ static void ndve_build(void) {
         atomic_store(&g_nd.ane_done_slot, -1);
         if (ndve_sel() == NDVE_ANE) {
             // ANE mode skips the 92 MB GPU U-Net buffers; only allocates the 4 MB resampler luma buffer.
-            g_nd.luma = [g_dev newBufferWithLength:1920 * 1080 * 2 options:MTLResourceStorageModePrivate]; res_add(g_nd.luma);
+            g_nd.luma = [g_dev newBufferWithLength:1920 * 1080 * 2 options:MTLResourceStorageModePrivate];
+            if (!g_nd.luma) { MLOG("[RED] NDVE engine: no luma buffer; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
+            res_add(g_nd.luma);
         } else if (ndve_sel() != NDVE_MFX || g_nd.mfx_state != 2) {   // the network may run: its tensors now (under mfx alone, on first need: ndve_net_mem)
             // a one-off command buffer of the Metal 4 queue (nvn_mtl.m once_new); order 0: new buffers, it reads nothing and waits for nothing before it
+            id<MTLBuffer> tmp_t[NT_N] = {nil};
+            int alloc_ok = 1;
+            for (int i = 0; i < NT_N; i++) {
+                tmp_t[i] = [g_dev newBufferWithLength:ndve_tsize(i) options:MTLResourceStorageModePrivate];
+                if (!tmp_t[i]) { alloc_ok = 0; break; }
+            }
+            if (!alloc_ok) { MLOG("[RED] NDVE engine: no tensor buffers; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
             NvOnce *cb = once_new(0); id<MTL4ComputeCommandEncoder> be = once_copy(cb);
             for (int i = 0; i < NT_N; i++) {   // private, zeroed once: the borders stay zero (the kernels write interiors only)
-                g_nd.t[i] = [g_dev newBufferWithLength:ndve_tsize(i) options:MTLResourceStorageModePrivate];
-                once_use(cb, g_nd.t[i]);
-                [be fillBuffer:g_nd.t[i] range:NSMakeRange(0, ndve_tsize(i)) value:0];
+                once_use(cb, tmp_t[i]);
+                [be fillBuffer:tmp_t[i] range:NSMakeRange(0, ndve_tsize(i)) value:0];
             }
             once_end(cb, be);
-            if (!once_wait(cb)) { MLOG("[RED] NDVE engine: zeroing its tensors failed on the GPU; the game's network runs"); g_nd.state = -1; return; }
-            for (int i = 0; i < NT_N; i++) res_add(g_nd.t[i]);
-            g_nd.luma = [g_dev newBufferWithLength:1920 * 1080 * 2 options:MTLResourceStorageModePrivate]; res_add(g_nd.luma);
+            if (!once_wait(cb)) { MLOG("[RED] NDVE engine: zeroing its tensors failed on the GPU; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
+            g_nd.luma = [g_dev newBufferWithLength:1920 * 1080 * 2 options:MTLResourceStorageModePrivate];
+            if (!g_nd.luma) { MLOG("[RED] NDVE engine: no luma buffer; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
+            for (int i = 0; i < NT_N; i++) { g_nd.t[i] = tmp_t[i]; res_add(g_nd.t[i]); }
+            res_add(g_nd.luma);
         }
-        g_nd.args = [g_dev newBufferWithLength:256 * NDVE_NL options:MTLResourceStorageModeShared]; res_add(g_nd.args);
-        for (int i = 0; i < NDVE_NL; i++) {
-            const ndve_layer *L = &k_ndve_l[i]; const int *T = k_ndve_t[L->in >= 0 ? L->in : NT_X0]; ndve_args a = {960, 540, 0, 0};
-            if (L->k != NK_PACK) {
-                const int down = L->k == NK_D16 || L->k == NK_D32;   // a.W, a.H: the output's size, the input's for the transposed convolutions
-                a.W = (uint32_t)(down ? T[0] / 2 : T[0]); a.H = (uint32_t)(down ? T[1] / 2 : T[1]);
-                a.tiles_x = a.W / 8; a.tiles_y = (a.H + k_ndve_ry[L->k] - 1) / k_ndve_ry[L->k];
-            }
-            memcpy((uint8_t *)g_nd.args.contents + 256 * i, &a, sizeof a);
-        }
+        if (!ndve_ensure_args()) { MLOG("[RED] NDVE engine: no args buffer; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 6; ad.maxTextureBindCount = 3; ad.initializeBindings = YES;
         g_nd.at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
-        if (!g_nd.at) { MLOG("[RED] NDVE engine: no argument table; the game's network runs"); g_nd.state = -1; return; }
+        if (!g_nd.at) { MLOG("[RED] NDVE engine: no argument table; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
         g_nd.state = 2;
         if (g_nd.mfx_state == 2) MLOG("NDVE engine ready: nn::ndve's movie network (12 dispatches after the colour conversion) is skipped and MetalFX scales the picture%s (DM_NDVE_ENGINE=1 runs the network as the host's kernels, 0 the game's)",
                                       ndve_sel() == NDVE_AB ? " in the DM_AB phases it is on in, the host's kernels in the others" : "; the network's tensors (92 MB) are made only if it runs after all");
@@ -321,22 +363,48 @@ static int ndve_ane_mem(void) {
 
 static uint64_t ndve_trim(int level, uint64_t fence) {
     if (level <= 0 || atomic_load(&g_sub_open) || g_nd.pos != 0 ||
+        atomic_load(&g_nd.state) == 1 ||
         atomic_load(&g_nd.ane_busy[0]) || atomic_load(&g_nd.ane_busy[1]))
         return 0;
     int force = (level == 2 || level == 3 || level == 4);
-    int movie_idle = !g_nd.ane_last_sub || (g_sub_serial - g_nd.ane_last_sub > 120);
+    uint64_t last_sub = g_nd.ane_last_sub > g_nd.gpu_last_sub ? g_nd.ane_last_sub : g_nd.gpu_last_sub;
+    int movie_idle = !last_sub || (g_sub_serial - last_sub > 120);
     if (!force && !movie_idle) return 0;
     uint64_t bytes = 0;
+    uint64_t done_seq = atomic_load_explicit(&g_done, memory_order_acquire);
+    int gpu_idle = (g_nd.gpu_seq == 0) || (done_seq >= g_nd.gpu_seq);
     int use_cur = fence > g_fence;
+    int removed = 0;
     atomic_store(&g_nd.ane_done_slot, -1);
     g_nd.ane_next_slot = 0;
     for (int s = 0; s < 2; s++) {
-        if (g_nd.ane_in[s]) { bytes += g_nd.ane_in[s].allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_in[s]); else defer_obj_at(g_nd.ane_in[s], 0, fence); g_nd.ane_in[s] = nil; }
-        if (g_nd.ane_out[s]) { bytes += g_nd.ane_out[s].allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_out[s]); else defer_obj_at(g_nd.ane_out[s], 0, fence); g_nd.ane_out[s] = nil; }
-        if (g_nd.ane_ref[s]) { bytes += g_nd.ane_ref[s].allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_ref[s]); else defer_obj_at(g_nd.ane_ref[s], 0, fence); g_nd.ane_ref[s] = nil; }
+        if (g_nd.ane_in[s]) { bytes += g_nd.ane_in[s].allocatedSize; if (gpu_idle) { res_remove(g_nd.ane_in[s]); removed = 1; } else if (use_cur) defer_obj_release(g_nd.ane_in[s]); else defer_obj_at(g_nd.ane_in[s], 0, fence); g_nd.ane_in[s] = nil; }
+        if (g_nd.ane_out[s]) { bytes += g_nd.ane_out[s].allocatedSize; if (gpu_idle) { res_remove(g_nd.ane_out[s]); removed = 1; } else if (use_cur) defer_obj_release(g_nd.ane_out[s]); else defer_obj_at(g_nd.ane_out[s], 0, fence); g_nd.ane_out[s] = nil; }
+        if (g_nd.ane_ref[s]) { bytes += g_nd.ane_ref[s].allocatedSize; if (gpu_idle) { res_remove(g_nd.ane_ref[s]); removed = 1; } else if (use_cur) defer_obj_release(g_nd.ane_ref[s]); else defer_obj_at(g_nd.ane_ref[s], 0, fence); g_nd.ane_ref[s] = nil; }
     }
-    if (g_nd.ane_pic) { bytes += g_nd.ane_pic.allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_pic); else defer_obj_at(g_nd.ane_pic, 0, fence); g_nd.ane_pic = nil; }
-    if (g_nd.ane_flags) { bytes += g_nd.ane_flags.allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_flags); else defer_obj_at(g_nd.ane_flags, 0, fence); g_nd.ane_flags = nil; }
+    if (g_nd.ane_pic) { bytes += g_nd.ane_pic.allocatedSize; if (gpu_idle) { res_remove(g_nd.ane_pic); removed = 1; } else if (use_cur) defer_obj_release(g_nd.ane_pic); else defer_obj_at(g_nd.ane_pic, 0, fence); g_nd.ane_pic = nil; }
+    if (g_nd.ane_flags) { bytes += g_nd.ane_flags.allocatedSize; if (gpu_idle) { res_remove(g_nd.ane_flags); removed = 1; } else if (use_cur) defer_obj_release(g_nd.ane_flags); else defer_obj_at(g_nd.ane_flags, 0, fence); g_nd.ane_flags = nil; }
+    if (gpu_idle) {
+        // Reclaim all ~124.4 MiB of Private NDVE GPU tensors, luma, args, MetalFX scratch textures, and scalers once GPU work has completed (done_seq >= gpu_seq).
+        for (int i = 0; i < NT_N; i++) {
+            if (g_nd.t[i]) { bytes += g_nd.t[i].allocatedSize; res_remove(g_nd.t[i]); g_nd.t[i] = nil; removed = 1; }
+        }
+        if (g_nd.luma) { bytes += g_nd.luma.allocatedSize; res_remove(g_nd.luma); g_nd.luma = nil; removed = 1; }
+        if (g_nd.args) { bytes += g_nd.args.allocatedSize; res_remove(g_nd.args); g_nd.args = nil; removed = 1; }
+        if (g_nd.mfx_in) { bytes += g_nd.mfx_in.allocatedSize; res_remove(g_nd.mfx_in); g_nd.mfx_in = nil; removed = 1; }
+        for (int s = 0; s < 2; s++) {
+            if (g_nd.mfx_out[s]) { bytes += g_nd.mfx_out[s].allocatedSize; res_remove(g_nd.mfx_out[s]); g_nd.mfx_out[s] = nil; removed = 1; }
+            if (g_nd.mfx[s]) {
+                g_nd.mfx[s].colorTexture = nil;
+                g_nd.mfx[s].outputTexture = nil;
+                g_nd.mfx[s] = nil;
+                removed = 1;
+            }
+        }
+        if (atomic_load(&g_nd.mfx_state) == 2) atomic_store(&g_nd.mfx_state, 0);
+        g_nd.gpu_seq = 0;
+    }
+    if (removed) res_commit();
     if ((level == 2 || level >= 3) && g_nd.ane_q &&
         !atomic_load(&g_nd.ane_busy[0]) && !atomic_load(&g_nd.ane_busy[1])) {
         int exp = 2;
@@ -357,7 +425,7 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
 }
 
 static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out_even_if_warming) {
-    if (atomic_load(&g_nd.ane_state) != 2 || !g_nd.ane_model || !g_nd.ps_ane_pack || !g_nd.ps_ane_unpack || !ndve_ane_mem()) return 0;
+    if (atomic_load(&g_nd.ane_state) != 2 || !g_nd.ane_model || !g_nd.ps_ane_pack || !g_nd.ps_ane_unpack || !ndve_ensure_args() || !ndve_ane_mem()) return 0;
     const int done = atomic_load(&g_nd.ane_done_slot);
     const int slot = g_nd.ane_next_slot & 1;
     const int can_pack = !atomic_load(&g_nd.ane_busy[slot]);
@@ -365,6 +433,8 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
     const int do_unpack = (done >= 0) || want_out_even_if_warming;
     if (!can_pack && !do_unpack) return 0;
     g_nd.ane_last_sub = g_sub_serial;
+    g_nd.gpu_last_sub = g_sub_serial;
+    g_nd.gpu_seq = g_fence + 1;
 
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
@@ -433,7 +503,9 @@ static id<MTLTexture> ndve_tex(NvShader *cs, int kind, int reg) { return ndve_te
 // The network: 13 kernels in one compute encoder, ordered by barriers; input = the picture 5a7d69b0 reads, output = the image it writes
 // (1 when encoded; 0 with nothing encoded, when its tensors cannot be made)
 static int ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu) {
-    if (!ndve_net_mem()) return 0;
+    if (!ndve_ensure_args() || !ndve_net_mem()) return 0;
+    g_nd.gpu_last_sub = g_sub_serial;
+    g_nd.gpu_seq = g_fence + 1;
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin();   // waits for the work before it (queue barrier)
     [ce setArgumentTable:g_nd.at];
@@ -486,7 +558,13 @@ static int ndve_rs_bound(NvShader *cs, int any_cv, id<MTLTexture> *pic_, id<MTLT
 // The resampler 4f41ccf2: luma pre-pass, then one SIMD-group an 8x8 output block
 static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
     id<MTLTexture> pic = nil, dith = nil, out = nil;
+    if (!g_nd.luma) {
+        g_nd.luma = [g_dev newBufferWithLength:1920 * 1080 * 2 options:MTLResourceStorageModePrivate];
+        if (g_nd.luma) { res_add(g_nd.luma); res_commit(); }
+    }
     if (!g_nd.luma || !ndve_rs_bound(cs, 0, &pic, &dith, &out)) return 0;
+    g_nd.gpu_last_sub = g_sub_serial;
+    g_nd.gpu_seq = g_fence + 1;
     __strong id<MTLBuffer> cb = nil; size_t co = arena_alloc(256, &cb); memcpy((uint8_t *)cb.contents + co, S.push[1], 96);
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
@@ -582,9 +660,12 @@ static int ndve_mfx_scale(id<MTLTexture> pic, id<MTLTexture> out, int flip, int 
         enc_c_end(ce);
     }
     mfx_order();   // the scaler after the frame's work so far (MetalFX opens encoders of its own, which take no barrier)
+    g_nd.gpu_last_sub = g_sub_serial;
+    g_nd.gpu_seq = g_fence + 1;
     rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the real command buffer, on the encoding thread when it runs
         sc.colorTexture = color; sc.outputTexture = result; sc.inputContentWidth = 1920; sc.inputContentHeight = 1080;
         [sc encodeToCommandBuffer:cb];
+        sc.colorTexture = nil; sc.outputTexture = nil;
     });
     atomic_store_explicit(&g_last_end_relaxed, 0, memory_order_relaxed);   // the next draw pass waits for the scaler whole (enc_r_begin_pass)
     if (!sout) {   // MetalFX's output into the game's canvas: enc_c_begin's queue barrier waits for the scaler's encoders
@@ -676,6 +757,7 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
     if (g_nd.pos == 0) {   // a sequence starts: MetalFX, ANE or the host's network for all of it (an A/B phase changes only between sequences)
         if (i != 1 || g_nd.state != 2) return 0;
         const int kind = ndve_kind();
+        if (!chk && kind == NDVE_MFX && atomic_load(&g_nd.mfx_state) == 0) ndve_mfx_make();
         g_nd.seq_mfx = !chk && kind == NDVE_MFX && g_nd.mfx_state == 2;
         g_nd.seq_ane = !chk && kind == NDVE_ANE;
     }

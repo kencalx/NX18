@@ -1889,13 +1889,26 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 }
 @end
 
+void dm_fs_memory_pressure(int level) __attribute__((weak));
+__attribute__((weak)) void dm_fs_memory_pressure(int level) { (void)level; }
+
 void front_run(void (*guest)(void)) {
     // A game: tell macOS its work is latency-critical, so the system does not trade its frame time for power while the frame rate is capped
     static id activity; activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
+    // Global lock-free thermal level (hle_os.c / dm_spin.h): initialize at startup and keep synced on thermal state changes.
+    dm_thermal_set((int)NSProcessInfo.processInfo.thermalState);
+    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; dm_thermal_set((int)NSProcessInfo.processInfo.thermalState);
+    }];
     // The system's memory pressure (memory_pressure -S -l warn simulates it), with a window or without: dm_gfx_pressure (hle_nvn.c) logs the footprint and the system's free memory and gives back idle memory (DM_MEMORY_TRIM=0: logged only)
     static dispatch_source_t mp;
     mp = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_event_handler(mp, ^{ unsigned long d = dispatch_source_get_data(mp); dm_gfx_pressure(d & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : d & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0); });
+    dispatch_source_set_event_handler(mp, ^{
+        unsigned long d = dispatch_source_get_data(mp);
+        int level = d & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : d & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0;
+        dm_gfx_pressure(level);
+        if (level >= 1 && dm_fs_memory_pressure) dm_fs_memory_pressure(level);
+    });
     dispatch_resume(mp);
     if (!getenv("DM_WINDOW")) {   // no window: the role a focused app has, which a process started from a shell lacks (front_role.h; audio underruns without it)
         kern_return_t kr; int fg = front_foreground_role(getenv("DM_FOREGROUND_ROLE"), &kr);

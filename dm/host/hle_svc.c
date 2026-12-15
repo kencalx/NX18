@@ -331,6 +331,10 @@ static unsigned guest_file_count_every(double avail, double reserve, uint64_t mi
     return avail < 0 || avail - reserve < (double)min_free + 1073741824.0 ? GF_COUNT_NEAR : GF_COUNT_FAR;   // fstatfs failed: as near
 }
 __attribute__((weak)) void mtl_unwire_report(void) {}   // nvn_mtl.m's takes its place; this one for builds without the graphics layer (the host tests)
+#ifdef __APPLE__
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *);
+#endif
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize();
     const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
@@ -339,6 +343,9 @@ static void *guest_file_thread(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
         sleep(1);
+#ifdef __APPLE__
+        void *arp = objc_autoreleasePoolPush();
+#endif
         struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
         if (g_gf_n && sec % 10 == 0) guest_file_sweep();
         int fs_ok = 0;
@@ -370,23 +377,27 @@ static void *guest_file_thread(void *arg) {
             if (!purge_told) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
                                                     avail / G, need / G, g_gf_min_free / G, imp / G, g_gf_min_free / 2.0 / G); }
         }
-        if (sec % 10) continue;
-        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-        if (scan && dirty >= 0 && sec % 30 == 0 && vec) guest_file_scan(vec, pg);
-        for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
-        pthread_mutex_lock(&g_gf_bss_mu);
-        int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
-        for (int b = 0; b < nb; b++) for (int i = 0; i < g_gf_bss[b].nfds; i++) if (!fstat(g_gf_bss[b].fds[i], &st)) held += st.st_blocks * 512.0;
-        pthread_mutex_unlock(&g_gf_bss_mu);
-        int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);
-        LOG("%s[mem] guest file: %.2f GB allocated on disk, %.2f GB dirty in memory (counted %u s ago in %.0f ms, every %u s: %s; %u counts), %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
-            "footprint %.2f GB (internal %.2f, compressed %.2f, peak so far %.2f), file pages mapped (external) %.2f GB; %.1f GB free on its disk (%.1f with what the system can purge)",
-            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty / G, sec - count_at, count_ms, every,
-            every == GF_COUNT_NEAR ? "the disk is near the minimum" : "far from the minimum", counts, atomic_load(&g_gf_punched) / G,
-            ru_ok ? ru.ri_diskio_bytesread / G : -1, ru_ok ? (unsigned long long)ru.ri_pageins : 0ull,
-            ru_ok ? ru.ri_logical_writes / G : -1, vi.phys_footprint / G, vi.internal / G, vi.compressed / G, ru_ok ? ru.ri_lifetime_max_phys_footprint / G : -1, vi.external / G, avail / G, imp / G);
-        mtl_unwire_report();   // beside it: the pools the upload-only unwire took out of the residency set (DM_NVN_UNWIRE_UP), and the resident pools by class
+        if (sec % 10 == 0) {
+            if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
+            if (scan && dirty >= 0 && sec % 30 == 0 && vec) guest_file_scan(vec, pg);
+            for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
+            pthread_mutex_lock(&g_gf_bss_mu);
+            int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+            for (int b = 0; b < nb; b++) for (int i = 0; i < g_gf_bss[b].nfds; i++) if (!fstat(g_gf_bss[b].fds[i], &st)) held += st.st_blocks * 512.0;
+            pthread_mutex_unlock(&g_gf_bss_mu);
+            int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);
+            LOG("%s[mem] guest file: %.2f GB allocated on disk, %.2f GB dirty in memory (counted %u s ago in %.0f ms, every %u s: %s; %u counts), %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
+                "footprint %.2f GB (internal %.2f, compressed %.2f, peak so far %.2f), file pages mapped (external) %.2f GB; %.1f GB free on its disk (%.1f with what the system can purge)",
+                g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty / G, sec - count_at, count_ms, every,
+                every == GF_COUNT_NEAR ? "the disk is near the minimum" : "far from the minimum", counts, atomic_load(&g_gf_punched) / G,
+                ru_ok ? ru.ri_diskio_bytesread / G : -1, ru_ok ? (unsigned long long)ru.ri_pageins : 0ull,
+                ru_ok ? ru.ri_logical_writes / G : -1, vi.phys_footprint / G, vi.internal / G, vi.compressed / G, ru_ok ? ru.ri_lifetime_max_phys_footprint / G : -1, vi.external / G, avail / G, imp / G);
+            mtl_unwire_report();   // beside it: the pools the upload-only unwire took out of the residency set (DM_NVN_UNWIRE_UP), and the resident pools by class
+        }
+#ifdef __APPLE__
+        objc_autoreleasePoolPop(arp);
+#endif
     }
     return NULL;
 }
@@ -808,8 +819,9 @@ static void guest_file_sweep(void) {
     while (w < nw) {
         uint64_t a = g_alias_aged[w];
         if (!a) { g_alias_aged[w] = g_alias_rel[w]; w++; continue; }
-        unsigned b = (unsigned)__builtin_ctzll(a), e = b;
-        while (e < 64 && ((a >> e) & 1)) e++;
+        unsigned b = (unsigned)__builtin_ctzll(a);
+        unsigned run = (a >> b) == ~UINT64_C(0) ? 64u - b : (unsigned)__builtin_ctzll(~(a >> b));
+        unsigned e = b + run;
         uint64_t mask = (e == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << e) - 1)) & (~UINT64_C(0) << b);
         g_alias_aged[w] &= ~mask;
         g_alias_rel[w] &= ~mask;
@@ -1001,18 +1013,38 @@ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
     if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);
     return 0;
 }
+// Weak SME2 sparse-zero hooks (overridden by strong definitions in dm_copy.c / dm_copy_ssve.S when linked; no-op fallbacks keep Mach-O linking cleanly).
+extern int dm_sme2_try_enter(void) __attribute__((weak));
+extern void dm_sme2_leave(void) __attribute__((weak));
+extern void dm_ssve_zero_sparse(void *p, size_t n) __attribute__((weak));
+__attribute__((weak)) int dm_sme2_try_enter(void) { return 0; }
+__attribute__((weak)) void dm_sme2_leave(void) {}
+__attribute__((weak)) void dm_ssve_zero_sparse(void *p, size_t n) { (void)p; (void)n; }
+
 // Zero the 4 KB pages [a, a + n) over the files: one that reads 0 already is left as it is, since reading a hole maps a clean zero page and dirties nothing, where the memset would dirty it and the
 // kernel then write zeros back, as it would for all of a range the game mapped and unmapped without touching it
 static void guest_zero(uint8_t *a, uint64_t n) {
+#if defined(__aarch64__)
+    if (n >= 16384u && (((uintptr_t)a | (uintptr_t)n) & 4095u) == 0 &&
+        dm_sme2_try_enter && dm_sme2_leave && dm_ssve_zero_sparse && dm_sme2_try_enter()) {
+        dm_ssve_zero_sparse(a, (size_t)n);
+        dm_sme2_leave();
+        return;
+    }
+#endif
     for (uint8_t *e = a + n; a < e; a += 4096) {
 #if defined(__aarch64__)
         uint32_t any = 0;
-        for (size_t i = 0; i < 4096; i += 64) {
-            uint64x2_t v0 = vld1q_u64((const uint64_t *)(const void *)(a + i));
-            uint64x2_t v1 = vld1q_u64((const uint64_t *)(const void *)(a + i + 16));
-            uint64x2_t v2 = vld1q_u64((const uint64_t *)(const void *)(a + i + 32));
-            uint64x2_t v3 = vld1q_u64((const uint64_t *)(const void *)(a + i + 48));
-            uint64x2_t acc = vorrq_u64(vorrq_u64(v0, v1), vorrq_u64(v2, v3));
+        for (size_t i = 0; i < 4096; i += 512) {
+            uint64x2_t acc = vdupq_n_u64(0);
+            const uint8_t *p = a + i;
+            for (size_t j = 0; j < 512; j += 64) {
+                uint64x2_t v0 = vld1q_u64((const uint64_t *)(const void *)(p + j));
+                uint64x2_t v1 = vld1q_u64((const uint64_t *)(const void *)(p + j + 16));
+                uint64x2_t v2 = vld1q_u64((const uint64_t *)(const void *)(p + j + 32));
+                uint64x2_t v3 = vld1q_u64((const uint64_t *)(const void *)(p + j + 48));
+                acc = vorrq_u64(acc, vorrq_u64(vorrq_u64(v0, v1), vorrq_u64(v2, v3)));
+            }
             any = vmaxvq_u32(vreinterpretq_u32_u64(acc));
             if (any) break;
         }

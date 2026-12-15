@@ -10,7 +10,7 @@ void nvn_dirty_open(const void *addr, size_t len);                 // Make the c
 void nvn_dirty_close(void);                                        // Protect them again; those whose bytes changed meanwhile count as written
 void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed);    // Cumulative: pages nvn_dirty_open opened, and those of them that changed while open
 int nvn_dirty_tracked(const void *addr, size_t len);
-enum { NVN_WP_OTHER = 0, NVN_WP_PKG_UP = 1, NVN_WP_PKG_EDGE = 2, NVN_WP_FT = 3, NVN_WP_GWS = 4, NVN_WP_SPARSE = 5, NVN_WP_VC = 6, NVN_WP_N = 7 };
+enum { NVN_WP_OTHER = 0, NVN_WP_PKG_UP = 1, NVN_WP_PKG_EDGE = 2, NVN_WP_FT = 3, NVN_WP_GWS = 4, NVN_WP_SPARSE = 5, NVN_WP_VC = 6, NVN_WP_U0 = 7, NVN_WP_N = 8 };
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
 void nvn_dirty_protect_tag(const void *addr, size_t len, int src); // The same, tagging newly-protected pages with caller source src (NVN_WP_*)
 typedef struct { const void *span; uint64_t born; uintptr_t lo, hi; } nvn_dirty_hold; // Refcounted protection lease on a single tracked range (safe across range removal/reuse via born)
@@ -20,6 +20,8 @@ void nvn_dirty_unhold(const nvn_dirty_hold *h);                    // Release on
 void nvn_dirty_unhold_stats(uint64_t *calls, uint64_t *pages);     // Cumulative: nvn_dirty_unhold calls that unprotected pages, and pages unprotected on release
 void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile: a later write to one moves nvn_dirty_sparse_writes
 uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way
+uint64_t nvn_dirty_u0_gen(void);                                     // Monotonic generation bumped when any NVN_WP_U0 page faults or is unprotected before a host write
+int nvn_dirty_covers(const void *base, size_t len);                  // 1 when [base, base+len) is covered by registered guest dirty-tracking ranges
 uint64_t nvn_dirty_now(void);                                      // Current generation: take the content's stamp before nvn_dirty_protect and before reading it
 void nvn_dirty_tick(void);                                         // Move the clock with no write: caches that kept a value of it look again (nvn_mtl.m's deferred re-uploads)
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pages were written after the stamp -> 1

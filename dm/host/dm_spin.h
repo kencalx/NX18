@@ -17,6 +17,20 @@
 #include <sys/sysctl.h>
 #endif
 
+// Lock-free 128 B cache-line-isolated global thermal level (strong definition in hle_os.c; weak fallback here so standalone tests link cleanly on Mach-O).
+// 0 = Nominal, 1 = Fair, 2 = Serious, 3 = Critical.
+#ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
+#define NX_DM_THERMAL_LEVEL_LINE_DECLARED 1
+_Alignas(128) union { _Atomic int v; char pad[128]; } dm_thermal_level_line_ __attribute__((weak));
+#endif
+static inline int dm_thermal_fast(void) {
+    return &dm_thermal_level_line_ ? atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed) : 0;
+}
+static inline uint64_t dm_spin_scale_thermal(uint64_t ns) {
+    int th = dm_thermal_fast();
+    return th <= 0 ? ns : th == 1 ? (ns >> 2) : 0;
+}
+
 static int dm_spin_v = -1;   // per translation unit: -1 not read yet, 0 yield spins, 1 WFET
 #if defined(__aarch64__)
 static int dm_spin_ecv_v = -1;   // per translation unit: -1 not read yet, 0 M1/A14 (isb + cntvct_el0), 1 M2+/A15+ (FEAT_ECV cntvctss_el0)
@@ -99,6 +113,23 @@ static inline uint32_t dm_wfe_once32(_Atomic uint32_t *p, uint32_t old, uint64_t
     return v;
 }
 #endif
+// Pure-timer low-power wait until CNTVCTSS_EL0 >= deadline_ticks (no dummy exclusive-monitor cache line).
+// Uses FEAT_WFxT WFET (.inst 0xd5031000 on x0) rather than WFIT (0xd5031020), because XNU traps WFIT at EL0
+// with SIGILL (SCTLR_EL1.nTWI=0) while permitting WFET (SCTLR_EL1.nTWE=1); falls back to yield without FEAT_WFxT.
+static inline void dm_wfit_until(uint64_t deadline_ticks) {
+#if defined(__aarch64__)
+    if (dm_spin_wfet()) {
+        for (;;) {
+            if (dm_cntvctss() >= deadline_ticks) return;
+            register uint64_t r0 __asm__("x0") = deadline_ticks;
+            __asm__ volatile(".inst 0xd5031000" : : "r"(r0) : "memory");
+        }
+    }
+    while (dm_cntvct() < deadline_ticks) __builtin_arm_yield();
+#else
+    (void)deadline_ticks;
+#endif
+}
 // Wait up to ns for *p to reach at least want (WFET, or the old yield spin with DM_HOST_SPIN=0): 1 if it did. iters: the old spin's count, used only by the yield spin
 static inline int dm_spin_ge64(_Atomic uint64_t *p, uint64_t want, uint64_t ns, int iters) {
     uint64_t v = atomic_load_explicit(p, memory_order_acquire);

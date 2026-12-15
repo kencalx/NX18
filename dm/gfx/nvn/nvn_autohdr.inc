@@ -15,6 +15,9 @@
 // Switches: reads DM_AUTO_HDR, DM_PRESET (existing), DM_AUTOHDR_MPP (default 1; 0 forces Core AI .mtlpackage), and DM_AUTOHDR_ANE (default 1 on iPhone A20 Pro, 0 on Mac).
 
 #include <stdatomic.h>
+#ifndef DM_LINE
+#include "../../host/dm_line.h"
+#endif
 #include "nvn_autohdr_coreai_pkg.h"
 #include "nvn_ane.h"
 
@@ -22,6 +25,21 @@ int dm_thermal_now(void);
 int dm_low_power_now(void);
 int nvn_heat_rung(void);
 int front_env_copy(const char *name, char *out, size_t cap);
+
+#ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
+#define NX_DM_THERMAL_LEVEL_LINE_DECLARED 1
+typedef union { _Atomic int v; char pad[128]; } nx_thermal_level_line_t;
+__attribute__((weak)) nx_thermal_level_line_t dm_thermal_level_line_ __attribute__((aligned(128), used)) = {0};
+#endif
+#ifndef NX_THERMAL_LEVEL_NOW_DEFINED
+#define NX_THERMAL_LEVEL_NOW_DEFINED 1
+static inline int nx_thermal_level_now(void) {
+    int t = atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed);
+    if (t > 0) return t;
+    int d = dm_thermal_now();
+    return d > 0 ? d : 0;
+}
+#endif
 
 enum {
     AUTOHDR_GRID_W = 240,
@@ -105,6 +123,19 @@ static uint64_t g_ah_slot_seq[AUTOHDR_SLOTS];
 static uint64_t g_ah_slot_use_seq[AUTOHDR_SLOTS];
 static _Atomic uint64_t g_ah_done_seq = 0;
 static _Atomic int g_ah_trim_pending = 0;
+DM_LINE(_Atomic uint64_t, g_ah_offscreen_inflight);
+#define g_ah_offscreen_inflight (g_ah_offscreen_inflight_line_.g_ah_offscreen_inflight)
+#define NX_AUTOHDR_OFFSCREEN_GUARD 1
+static const uint64_t AUTOHDR_OFFSCREEN_SEQ_BIT = (1ull << 63);
+static const void *const k_ah_ane_q_key = &k_ah_ane_q_key;
+static inline void autohdr_neural_offscreen_begin(void) {
+    atomic_fetch_add_explicit(&g_ah_offscreen_inflight, 1, memory_order_acq_rel);
+}
+static inline void autohdr_neural_offscreen_end(void) {
+    uint64_t cur = atomic_load_explicit(&g_ah_offscreen_inflight, memory_order_acquire);
+    while (cur > 0 && !atomic_compare_exchange_weak_explicit(&g_ah_offscreen_inflight, &cur, cur - 1,
+                                                             memory_order_acq_rel, memory_order_acquire)) {}
+}
 
 // Thermal / power step-aside cache (polled max once per second)
 static _Atomic uint64_t g_ah_power_at;
@@ -173,6 +204,7 @@ static void autohdr_ane_init_locked(void) {
     if (!g_ah_ane_q) {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         g_ah_ane_q = dispatch_queue_create("nx18.autohdr.ane.eval", attr);
+        dispatch_queue_set_specific(g_ah_ane_q, k_ah_ane_q_key, (void *)k_ah_ane_q_key, NULL);
     }
     if (!g_ah_ane_load_q) {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
@@ -234,7 +266,7 @@ static int autohdr_power_step_aside(void) {
     uint64_t at = atomic_load_explicit(&g_ah_power_at, memory_order_relaxed);
     if (!at || t < at || (t - at) >= 1000000000ull) {
         atomic_store_explicit(&g_ah_power_at, t, memory_order_relaxed);
-        int th = dm_thermal_now();
+        int th = nx_thermal_level_now();
         int lp = dm_low_power_now();
         if (th < 0) {
             NSProcessInfo *pi = NSProcessInfo.processInfo;
@@ -251,7 +283,11 @@ static int autohdr_power_step_aside(void) {
     int lp = atomic_load_explicit(&g_ah_lp, memory_order_relaxed);
     int bat = atomic_load_explicit(&g_ah_battery, memory_order_relaxed);
     int rung = nvn_heat_rung();
-    int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0);
+    // Thermal-smart Fair (1) ANE preference: keep < 0.2 W ANE Auto-HDR active at rung == 1,
+    // stepping aside only at th >= 2 / rung >= 2 (or on GPU MPP/ML mode at rung > 0).
+    int ane_ready = autohdr_ane_preferred() && atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) == 2;
+    int rung_aside = ane_ready ? (rung >= 2) : (rung > 0);
+    int aside = (th >= 2 || rung_aside || lp != 0 || bat != 0);
     int prev = atomic_exchange_explicit(&g_ah_stepped_aside, aside, memory_order_relaxed);
     if (aside != prev) {
         MLOG("present: neural Auto-HDR %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d)",
@@ -574,6 +610,14 @@ static id<MTLTexture> autohdr_neural_reuse_tex(void) {
 
 static void autohdr_neural_note_done(uint64_t slot_seq) {
     if (!slot_seq) return;
+    if (slot_seq & AUTOHDR_OFFSCREEN_SEQ_BIT) {
+        uint64_t prev = atomic_load_explicit(&g_ah_offscreen_inflight, memory_order_acquire);
+        while (prev > 0 &&
+               !atomic_compare_exchange_weak_explicit(&g_ah_offscreen_inflight, &prev, prev - 1,
+                                                      memory_order_acq_rel, memory_order_acquire)) {
+        }
+        return;
+    }
     uint64_t cur = atomic_load_explicit(&g_ah_done_seq, memory_order_relaxed);
     while (cur < slot_seq &&
            !atomic_compare_exchange_weak_explicit(&g_ah_done_seq, &cur, slot_seq,
@@ -1059,6 +1103,8 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         g_ah_force_cut = 0;
         g_ah_live_frames++;
         if (out_slot_seq) *out_slot_seq = seq;
+    } else if (out_slot_seq) {
+        *out_slot_seq = 0;
     }
     g_ah_last_used_ns = now_ns();
     os_unfair_lock_unlock(&g_ah_lk);
@@ -1145,6 +1191,7 @@ static void autohdr_neural_release_idle(void) {
     if (!autohdr_neural_trim_pending()) return;
     os_unfair_lock_lock(&g_ah_lk);
     int idle = atomic_load_explicit(&g_ah_done_seq, memory_order_acquire) >= g_ah_seq &&
+               atomic_load_explicit(&g_ah_offscreen_inflight, memory_order_acquire) == 0 &&
                !atomic_load_explicit(&g_ah_ane_busy[0], memory_order_acquire) &&
                !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire);
     int run = idle && atomic_exchange_explicit(&g_ah_trim_pending, 0, memory_order_acq_rel);
@@ -1160,5 +1207,13 @@ static void autohdr_neural_trim(int bg) {
         return;
     }
     atomic_store_explicit(&g_ah_trim_pending, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ah_ane_gen, 1, memory_order_acq_rel);
+    os_unfair_lock_lock(&g_ah_lk);
+    dispatch_queue_t eq = g_ah_ane_q;
+    os_unfair_lock_unlock(&g_ah_lk);
+    int on_ane_q = dispatch_get_specific(k_ah_ane_q_key) == k_ah_ane_q_key;
+    if (eq && !on_ane_q) {
+        dispatch_sync(eq, ^{});
+    }
     autohdr_neural_release_now(1);
 }

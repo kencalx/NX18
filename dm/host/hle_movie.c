@@ -716,6 +716,10 @@ static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
 }
 static void md_close(mdec_t *d) { if (d->vpx) { d->vp9_vt += mvpx_vt_streams(d->vpx); d->vp9_falls += mvpx_fallbacks(d->vpx); mvpx_free(d->vpx); d->vpx = NULL; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
+#ifdef __APPLE__
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *);
+#endif
 static void *md_worker(void *arg) {
     mdec_t *d = arg;
     pthread_setname_np("dm movie decoder");
@@ -725,6 +729,9 @@ static void *md_worker(void *arg) {
         while (d->job == MDJ_NONE) pthread_cond_wait(&d->wcv, &d->wmu);
         int job = d->job;
         pthread_mutex_unlock(&d->wmu);
+#ifdef __APPLE__
+        void *arp = objc_autoreleasePoolPush();
+#endif
         if (job == MDJ_DECODE || job == MDJ_TAKE) {
             uint64_t t0 = now_ns();
             d->jgot = d->type == MD_TYPE_AVC ? md_avc(d, d->jp, d->jn, d->jslot, job == MDJ_TAKE) : d->type == MD_TYPE_VORBIS ? md_vorbis(d, d->jp, d->jn, d->jslot) :
@@ -732,6 +739,9 @@ static void *md_worker(void *arg) {
             uint64_t dt = now_ns() - t0; d->dec_n++; d->dec_ns += dt; if (dt > d->dec_max) d->dec_max = dt;
         }
         else md_close(d);
+#ifdef __APPLE__
+        objc_autoreleasePoolPop(arp);
+#endif
         dm_host_mutex_lock(&d->wmu);
         d->job = MDJ_NONE; pthread_cond_broadcast(&d->wcv);
         if (job == MDJ_QUIT) break;
@@ -765,7 +775,13 @@ static void *md_pump_thread(void *arg) {
         while (!d->pk_go && !d->pk_quit) pthread_cond_wait(&d->pkc, &d->pkm);
         if (d->pk_quit) break;
         d->pk_go = 0; pthread_mutex_unlock(&d->pkm);
+#ifdef __APPLE__
+        void *arp = objc_autoreleasePoolPush();
+#endif
         md_pump(d);
+#ifdef __APPLE__
+        objc_autoreleasePoolPop(arp);
+#endif
         pthread_mutex_lock(&d->pkm);
     }
     pthread_mutex_unlock(&d->pkm);
@@ -996,8 +1012,16 @@ static void md_reset(mdec_t *d, int close) {
     d->ninfree = md_input_count(d);
     for (int i = 0; i < d->ninfree; i++) { d->infree[i] = i; d->instale[i] = d->inown[i] ? now : 0; d->inown[i] = 0; }
     d->noutq = 0; d->npend = 0; d->avc_drain = 0; d->avc_due = 0; d->in_eos = 0; d->hold_n = 0; d->vb_prev = 0;
-    // a flush keeps each slot's last picture: the same game reads an output it acquired before the flush right after it (a black frame in the loop otherwise)
-    for (int i = 0; i < MD_NOUT; i++) { d->out[i].used = 0; d->out[i].cli = 0; d->out[i].rnd = 0; if (close) d->out[i].pic = 0; }
+    // a flush keeps each slot's last picture: the same game reads an output it acquired before the flush right after it (a black frame in the loop otherwise).
+    // Stop / Reset (close != 0) frees idle decoded output buffers and the native-texture BGRA scratch buffer so inactive decoders do not retain tens of MiB.
+    for (int i = 0; i < MD_NOUT; i++) {
+        d->out[i].used = 0; d->out[i].cli = 0; d->out[i].rnd = 0;
+        if (close) {
+            d->out[i].pic = 0;
+            free(d->out[i].frm); d->out[i].frm = NULL; d->out[i].cap = 0; d->out[i].bytes = 0;
+        }
+    }
+    if (close) { free(d->bgra); d->bgra = NULL; d->bgra_cap = 0; }
     pthread_mutex_unlock(&d->mu);
     movie_vt_continue(&d->vt);
     pthread_mutex_unlock(&d->dmu);

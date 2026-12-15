@@ -3365,10 +3365,12 @@ static int acq_next_on(void) {
     if (on < 0) { const char *e = getenv("DM_NVN_ACQ_NEXT"); on = !e || atoi(e) != 0; if (!on) LOG("DM_NVN_ACQ_NEXT=0: an acquired image's sync is the commits at the acquire (the old acquire fence)"); }
     return on;
 }
+static __thread int t_fwg_joined;    // per-thread guard: dm_frame_wg_join is called at most once per thread
 // The acquire's display waits (pacing): the display link's ticks for the present interval, or the image's slot time on the host's clock, the screen-depth and snapshot-ring waits,
-// the frame workgroup's end and start around them. at: the image's slot time (avail); rtp / rtp_own: the acquire's real-time period (DM_FRAME_WG_PERIOD's, and its own). Returns the
-// time it spent pacing (the frame step's g_fs_wait). Run by the acquire, or for a deferred acquire by the wait that takes it over (acq_defer_settle), with t_acq_in set by the caller
-static uint64_t acq_pace(win_t *o, uint64_t at, uint64_t rtp, uint64_t rtp_own) {
+// the frame workgroup's end before them and optional deferred begin period (*wg_begin_ns) so callers start the workgroup interval after acq_ticket_wait. at: the image's slot time (avail);
+// rtp / rtp_own: the acquire's real-time period (DM_FRAME_WG_PERIOD's, and its own). Returns the time it spent pacing (the frame step's g_fs_wait). Run by the acquire, or for a deferred
+// acquire by the wait that takes it over (acq_defer_settle), with t_acq_in set by the caller
+static uint64_t acq_pace(win_t *o, uint64_t at, uint64_t rtp, uint64_t rtp_own, uint64_t *wg_begin_ns) {
     int det = dm_detclock_enabled();
     uint64_t now = det ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0;
     int wgb = 0; uint64_t period = 0;
@@ -3393,10 +3395,13 @@ static uint64_t acq_pace(win_t *o, uint64_t at, uint64_t rtp, uint64_t rtp_own) 
         if (pace) { if (last && now_ns() < last + step) sleep_until_ns(last + step); last = now_ns(); }
     }
     pace_ns += mtl_snap_acquire_wait();   // ring capacity is waited for at acquire, where the game does not hold its present lock
+    uint64_t wg_ns = 0;
     if (!det && wgb) {
         if (rtp_own > rtp) atomic_fetch_add_explicit(&g_wg_longer, 1, memory_order_relaxed);
-        dm_frame_wg_begin(rtp ? rtp : period ? period : 16666667ull);   // start the new frame interval after all display pacing and ring waits finish
+        wg_ns = rtp ? rtp : period ? period : 16666667ull;
     }
+    if (wg_begin_ns) *wg_begin_ns = wg_ns;
+    else if (wg_ns) dm_frame_wg_begin(wg_ns);   // fallback if caller does not defer begin past acq_ticket_wait
     atomic_fetch_add_explicit(&g_acq_wait_ns, wait, memory_order_relaxed);
     uint64_t woke = wait ? now_ns() : at;
     trow(g_frame, "@late_ms", woke > at ? (woke - at) / 1e6 : 0);   // a display-link tick can wake the acquire before the slot
@@ -3477,11 +3482,14 @@ static int acq_defer_settle(acq_defer_t *aw) {
     pthread_mutex_unlock(&g_acq_mu);
     uint64_t pace_ns = 0;
     if (o) {   // the same waits, in the same order, as an acquire that does not defer (deferral is off under the deterministic clock, so t_acq_in is 1)
+        if (frame_wg_on() && !t_fwg_joined) { t_fwg_joined = 1; char nm[64]; th_name(pthread_self(), nm, sizeof nm); dm_frame_wg_join(nm); }
         t_acq_in = 1;
-        pace_ns = acq_pace(o, at, rtp, rtp_own);
+        uint64_t wg_ns = 0;
+        pace_ns = acq_pace(o, at, rtp, rtp_own, &wg_ns);
         acq_ticket_wait(tk);
         waited |= t_acq_blocked;
         acq_display_leave();
+        if (wg_ns) dm_frame_wg_begin(wg_ns);   // start workgroup interval after swapchain ticket wait finishes
     }
     uint64_t gf = mtl_last_fence(), rel;
     pthread_mutex_lock(&g_acq_mu);
@@ -3571,13 +3579,15 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // floor that gives the loader time, not a display wait) and the present queue's return, and whether either blocks depends on the host's load; marked then, whether a
     // same-core waker is let go at the acquire or held until the acquirer's next guest wait would too, and the screenshot gate's capture with it. Never marked, as before
     t_acq_in = !det;
-    uint64_t pace_ns = acq_pace(o, at, rtp, rtp_own);
+    uint64_t wg_ns = 0;
+    uint64_t pace_ns = acq_pace(o, at, rtp, rtp_own, &wg_ns);
     uint64_t tk = 0, nx = 0;
     pthread_mutex_lock(&g_win_tk_mu);
     if (*idx < 4) { tk = o->ticket[*idx]; nx = o->next_ticket[*idx]; o->ticket[*idx] = 0; o->next_ticket[*idx] = 0; }   // taken over here: a present meanwhile cannot release them
     pthread_mutex_unlock(&g_win_tk_mu);
     acq_ticket_wait(tk); nvn_queue_present_release(tk);
     acq_display_leave();
+    if (wg_ns) dm_frame_wg_begin(wg_ns);   // start workgroup interval after swapchain ticket wait finishes
     // The sync: Horizon hands an image back once the compositor has taken the next present in its place, so the GPU has finished the frame after the image's last one. Games that
     // pace their CPU-written per-frame data by this sync alone (Xenoblade Chronicles 3, Xenoblade DE: constants in two slots that alternate by frame) need that frame done, not
     // whatever the replay had committed at this call (mtl_last_fence() can trail what the game submitted while the queue worker is behind, or over-wait with three images).
@@ -4458,7 +4468,6 @@ static void slow_emit(uint64_t f) {
 // a real-time thread that exceeds its declared computation gets demoted by the system, and the performance controller also sets frequency from the declaration (this declaration is how the system learns the frame deadline and the workload).
 // DM_RT_COMP=<ms> fixes the declaration; default auto = every 120 frames take the larger of 1.25 × the p90 and 1.1 × the peak of this thread's per-frame CPU time and re-declare if it differs from the declared value by > 15% (capped at 0.9 × period).
 // DM_RT=0 leaves the acquire thread on the standard policy (its QoS only), for power A/B: the real-time declaration is how the performance controller learns the frame deadline, and it may hold the clock up for it
-static __thread int t_fwg_joined;    // per-thread guard: dm_frame_wg_join is called at most once per thread
 static _Atomic uint32_t g_rt_decl_us[3];   // currently declared RT computation (us): 0=main, 1=replay, 2=encode
 static _Atomic uint32_t g_rt_want_us[3];   // latest unclamped RT computation demand (us): 0=main, 1=replay, 2=encode
 static int nvn_host_pcores(void) {
@@ -4625,11 +4634,11 @@ static double rt_comp_overrun_ms(double frame_ms, double cur_ms, double period_m
 // Called every frame at acquire: records this thread's CPU time since the last call; in auto mode raises on sustained overrun and re-declares based on p90/p99
 static void rt_comp_tick(uint64_t period_ns) {
     if (rt_comp_fixed_ms() > 0 || !period_ns || !g_rt_comp_ms) return;
-    static pthread_t last_th; static uint64_t last, last_wall; static double win[120]; static int n, over_streak;
+    static pthread_t last_th; static uint64_t last, last_wall; static double win[120], recent_ema_ms; static int n, over_streak;
     pthread_t self = pthread_self();
     uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     uint64_t wnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!last || !pthread_equal(last_th, self)) { last_th = self; last = c; last_wall = wnow; n = 0; over_streak = 0; return; }
+    if (!last || !pthread_equal(last_th, self)) { last_th = self; last = c; last_wall = wnow; n = 0; over_streak = 0; recent_ema_ms = 0.0; return; }
     double frame_ms = c > last ? (double)(c - last) / 1e6 : 0.0;
     double wall_ms = wnow > last_wall ? (double)(wnow - last_wall) / 1e6 : 0.0;
     last = c; last_wall = wnow;
@@ -4653,18 +4662,20 @@ static void rt_comp_tick(uint64_t period_ns) {
         double lim = nvn_rt_clamp_slot_ex(NVN_RT_SLOT_MAIN, period_ns, g_rt_comp_ms, 0);
         if (lim < g_rt_comp_ms - 0.15) set_time_constraint_comp(period_ns, (uint64_t)(g_rt_comp_ms * 1e6));
     }
+    recent_ema_ms = recent_ema_ms > 0.0 ? (recent_ema_ms * (23.0 / 24.0) + frame_ms * (1.0 / 24.0)) : frame_ms;
     win[n++] = frame_ms;
-    // Decay down faster (30 frames) when currently declared high (> 0.5 x period) so a transient heavy burst releases RT reservation promptly.
+    // Decay down faster when currently declared high (> 0.5 x period) or when the 24-frame rolling EMA drops meaningfully below comp_ms.
     int target_n = g_rt_comp_ms > period_ms * 0.5 ? 30 : 120;
+    if (n >= 24 && recent_ema_ms * 1.35 < g_rt_comp_ms) target_n = 24;
     if (n < target_n) return;
     double v[120]; memcpy(v, win, (size_t)n * sizeof *v); qsort(v, (size_t)n, sizeof *v, dcmp);
     int cnt = n; n = 0;
-    // Use p90 x 1.25 and 2nd-highest (p99 on 120 frames, rejecting a single outlier while still covering recurring 2/120 spikes like Dark Souls Remastered's 4.4 ms).
+    // Use p90 x 1.20 and 2nd-highest x 1.08 (p99 on 120 frames, rejecting a single outlier while covering recurring spikes) with 1.0 ms floor.
     double p90 = v[(cnt - 1) * 9 / 10], peak = cnt >= 4 ? v[cnt - 2] : v[cnt - 1];
-    double comp = fmax(p90 * 1.25, peak * 1.1), cap = period_ms * 0.9; if (comp > cap) comp = cap; if (comp < 1) comp = 1;
+    double comp = fmax(p90 * 1.20, peak * 1.08), cap = period_ms * 0.9; if (comp > cap) comp = cap; if (comp < 1.0) comp = 1.0;
     atomic_store_explicit(&g_rt_want_us[NVN_RT_SLOT_MAIN], (uint32_t)(comp * 1000.0), memory_order_relaxed);
     double eff = nvn_rt_clamp_slot_ex(NVN_RT_SLOT_MAIN, period_ns, comp, 0);
-    if (comp > g_rt_comp_ms * 1.15 || comp < g_rt_comp_ms * 0.85 || (eff < comp - 0.05 && eff < g_rt_comp_ms - 0.15))
+    if (comp > g_rt_comp_ms * 1.15 || comp < g_rt_comp_ms * 0.90 || (eff < comp - 0.05 && eff < g_rt_comp_ms - 0.15))
         set_time_constraint_comp(period_ns, (uint64_t)(comp * 1e6));
 }
 // ---------- The replay threads' time-constraint policy (nvn_rt.h; the profile's replay_rt, DM_REPLAY_RT) ----------
@@ -4688,10 +4699,18 @@ int nvn_replay_rt(void) {
     return on;
 }
 double nvn_rtw_size_ms(const double *v, int n, double period_ms) {
-    double lo = fmax(1.0, period_ms * NVN_RTW_FLOOR), hi = period_ms * NVN_RTW_CAP, comp = period_ms * NVN_RTW_START;
+    double floor_ms = fmin(1.25, fmax(0.65, period_ms * 0.04));
+    double hi = period_ms * NVN_RTW_CAP, comp = period_ms * NVN_RTW_START;
     if (n > NVN_RTW_WIN) n = NVN_RTW_WIN;
-    if (v && n > 0) { double s[NVN_RTW_WIN]; memcpy(s, v, (size_t)n * sizeof *s); qsort(s, (size_t)n, sizeof *s, dcmp); comp = fmax(s[(n - 1) * 9 / 10] * 1.25, s[n - 1] * 1.1); }
-    return comp < lo ? lo : comp > hi ? hi : comp;
+    if (v && n > 0) {
+        double s[NVN_RTW_WIN];
+        memcpy(s, v, (size_t)n * sizeof *s);
+        qsort(s, (size_t)n, sizeof *s, dcmp);
+        double p90 = s[(n - 1) * 9 / 10];
+        double peak = s[n >= 16 ? n - 2 : n - 1];
+        comp = fmax(p90 * 1.20, peak * 1.08);
+    }
+    return comp < floor_ms ? floor_ms : comp > hi ? hi : comp;
 }
 static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) {
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
@@ -4730,14 +4749,24 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     if (!period) return;   // no window texture acquired yet
     uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     uint64_t wnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!w->started) { w->started = 1; w->frame = frame; w->cpu = cpu; w->wall = wnow; w->over_streak = 0; rtw_declare(w, period, nvn_rtw_size_ms(NULL, 0, period / 1e6)); return; }
+    int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
+    if (!w->started) {
+        w->started = 1; w->frame = frame; w->cpu = cpu; w->wall = wnow; w->over_streak = 0; w->settled = 0; w->recent_ema_ms = 0.0;
+        double pms = period / 1e6;
+        double init_ms = pms * (slot == NVN_RT_SLOT_ENCODE ? NVN_RTW_ENCODE_START : NVN_RTW_START);
+        double lo = nvn_rtw_floor_ms(pms), hi = pms * (slot == NVN_RT_SLOT_ENCODE ? NVN_RTW_ENCODE_CAP : NVN_RTW_CAP);
+        if (init_ms < lo) init_ms = lo;
+        if (init_ms > hi) init_ms = hi;
+        rtw_declare(w, period, init_ms);
+        return;
+    }
     if (frame <= w->frame) return;   // the replay's frame goes back when jobs of two queues interleave (nq_report_due)
     uint64_t df = frame - w->frame;
     double per = (double)(cpu - w->cpu) / 1e6 / (double)df;
     double wall_ms = wnow > w->wall ? (double)(wnow - w->wall) / 1e6 : 0.0;
     w->frame = frame; w->cpu = cpu; w->wall = wnow;
     double pms = period / 1e6;
-    if (fabs(pms - w->period_ms) > w->period_ms * 0.01) { double c = w->comp_ms, lo = fmax(1.0, pms * NVN_RTW_FLOOR), hi = pms * NVN_RTW_CAP; rtw_declare(w, period, c < lo ? lo : c > hi ? hi : c); }   // the present period changed: the computation kept, within the new bounds
+    if (fabs(pms - w->period_ms) > w->period_ms * 0.01) { double c = w->comp_ms, lo = nvn_rtw_floor_ms(pms), hi = pms * NVN_RTW_CAP; rtw_declare(w, period, c < lo ? lo : c > hi ? hi : c); }   // the present period changed: the computation kept, within the new bounds
     // Ignore single-frame area-load / texture-upload burst stalls so one transition frame does not latch replay RT to 15 ms for 120-239 frames.
     if (df == 1 && wall_ms > pms * 2.5 && per > pms * 0.9) { w->over_streak = 0; return; }
     if (per > w->comp_ms) {
@@ -4749,18 +4778,19 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     } else {
         w->over_streak = 0;
     }
-    int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
     if (slot != NVN_RT_SLOT_ENCODE && nvn_rt_enc_needs_room(period)) {
         double lim = nvn_rt_clamp_slot_ex(slot, period, w->comp_ms, 0);
         if (lim < w->comp_ms - 0.15) rtw_declare(w, period, w->comp_ms);
     }
+    w->recent_ema_ms = w->recent_ema_ms > 0.0 ? (w->recent_ema_ms * (23.0 / 24.0) + per * (1.0 / 24.0)) : per;
     w->win[w->n++] = per;
-    int target_n = w->comp_ms > pms * 0.6 ? 30 : NVN_RTW_WIN;
+    int target_n = !w->settled ? 16 : (w->comp_ms > pms * 0.6 ? 30 : NVN_RTW_WIN);
+    if (w->n >= 24 && w->recent_ema_ms * 1.35 < w->comp_ms) target_n = 24;
     if (w->n < target_n) return;
-    double comp = nvn_rtw_size_ms(w->win, w->n, pms); w->n = 0;
+    double comp = nvn_rtw_size_ms(w->win, w->n, pms); w->n = 0; w->settled = 1;
     atomic_store_explicit(&g_rt_want_us[slot], (uint32_t)(comp * 1000.0), memory_order_relaxed);
     double eff = nvn_rt_clamp_slot_ex(slot, period, comp, 0);
-    if (comp > w->comp_ms * 1.15 || comp < w->comp_ms * 0.85 || (eff < comp - 0.05 && eff < w->comp_ms - 0.15))
+    if (comp > w->comp_ms * 1.15 || comp < w->comp_ms * 0.90 || (eff < comp - 0.05 && eff < w->comp_ms - 0.15))
         rtw_declare(w, period, comp);
 }
 // For the thread policy line (rt_policy_line, DM_FIELD_LOG on): each replay thread's declaration, read on that thread's own port: in effect (policy 2), demoted (still set, run as a
@@ -5298,14 +5328,27 @@ static uint64_t present_period(const win_t *o) {
     atomic_store_explicit(&g_last_win_itv, eff_itv > 0 ? eff_itv : 1, memory_order_relaxed);
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
-// The period the acquire thread declares to the scheduler (set_time_constraint): the present period, except that a hold the frame step raised for late frames keeps the cap's deadline.
-// Declaring the longer hold let the performance controller move the game to the efficiency cores at half the clock (TOTK on an iPhone: 3.4 → 1.5 GHz and 65% → 5% on performance
-// cores within 10 frames of a step to 30), where 60 fps no longer fits and every trial back to it fails. A step the game fixes itself (BotW's VFR override) is declared as it is
+// The period the acquire thread declares to the scheduler (set_time_constraint / dm_frame_wg_begin): the present period, except during active probes back to kmin
+// or the 3-frame pre-probe/pre-fit ramp right before a probe/trial starts. Advertising kmin continuously during steady 30 Hz holds made os_workgroup_interval_start
+// mark every 30 Hz frame late and forced XNU CLPC to hold max P-core boost clocks. A step the game fixes itself (BotW's VFR override) is declared as it is.
 static uint64_t rt_period_ns(const win_t *o, uint64_t period) {
     int c = fps_step_cap();
     if (!period || !c || !fstep_on() || (dm_fps_state && __atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED))) return period;
     int kmin = fstep_hz() / c;
-    return present_itv(o) > kmin ? (uint64_t)kmin * 1000000000ull / (uint64_t)g_hz : period;
+    int itv = present_itv(o);
+    if (itv <= kmin) return period;
+    double pv = (double)nvn_fstep_pv(&g_fs);
+    double hold_need = g_fs.hold > 0.0 ? g_fs.hold : FSTEP_HOLD0 * pv;
+    double probe_wait = fmax(hold_need, g_fs.phold);
+    double phold_max = FSTEP_PHOLD_MAX * pv;
+    double ramp = 3.0 * (double)itv;
+    int pre_probe = nvn_fstep_probe_ok(&g_fs, kmin)
+        ? (g_fs.since > 0.0 && g_fs.since < probe_wait && g_fs.since + ramp >= probe_wait)
+        : (g_fs.since > 0.0 && g_fs.since < phold_max && g_fs.since + ramp >= phold_max);
+    int pre_fit = (g_fs.fit_run + 3 >= FSTEP_RUN) && (g_fs.since + ramp >= hold_need);
+    if (g_fs.probe || pre_probe || pre_fit)
+        return (uint64_t)kmin * 1000000000ull / (uint64_t)g_hz;
+    return period;
 }
 // Whether the CPU runs below its speed for reasons other than heat (nvn_fstep_next's slow, which allows probes): under 30% of the process's CPU time on performance cores in
 // each of the last two windows of 30 presents, on a system with two core types, at thermal state nominal or fair, Low Power Mode off. A game that waits out a long hold is parked

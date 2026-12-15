@@ -14,6 +14,7 @@
 #include "frame_wg.h"
 #include "dm.h"
 #include <AudioToolbox/AudioWorkInterval.h>
+#include <os/lock.h>
 #include <os/workgroup.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
@@ -25,7 +26,10 @@ static mach_timebase_info_data_t g_tb;
 static __thread int t_state, t_err;   // this thread: 0 = no join tried, 1 = a member, -1 = the join failed (t_err)
 static _Atomic uint64_t g_started, g_finished, g_late, g_skipped, g_start_err, g_finish_err;
 static _Atomic int g_last_err;
-static _Atomic int g_open; static _Atomic uint64_t g_deadline;   // an interval is started (and its deadline, in ticks); only the acquiring thread starts and finishes, one acquire at a time
+static _Alignas(128) os_unfair_lock g_wg_lock = OS_UNFAIR_LOCK_INIT;
+static os_workgroup_interval_data_s g_wg_data = OS_WORKGROUP_INTERVAL_DATA_INITIALIZER;
+static _Atomic int g_open; static _Atomic uint64_t g_deadline;   // shared interval state serialized by g_wg_lock (also visible as g_wg_open)
+#define g_wg_open g_open
 
 static void leave_on_exit(void *p) {
     os_workgroup_join_token_t tok = p;
@@ -52,24 +56,46 @@ int dm_frame_wg_join(const char *who) {
     return r;
 }
 void dm_frame_wg_end(void) {
-    if (t_state <= 0 || !atomic_load_explicit(&g_open, memory_order_acquire)) return;   // not a member: counted once a frame, at its begin
+    if (t_state <= 0 || !atomic_load_explicit(&g_wg_open, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_wg_lock);
+    if (!atomic_load_explicit(&g_wg_open, memory_order_relaxed)) {
+        os_unfair_lock_unlock(&g_wg_lock);
+        return;
+    }
     uint64_t now = mach_absolute_time();
-    int r = os_workgroup_interval_finish(g_wg, NULL);
-    if (r) { atomic_fetch_add_explicit(&g_finish_err, 1, memory_order_relaxed); atomic_store_explicit(&g_last_err, r, memory_order_relaxed);
-        if (r == EINVAL) atomic_store_explicit(&g_open, 0, memory_order_release);   // no interval started (os/workgroup_interval.h): the next begin starts one rather than every frame failing here
-        return; }   // EBUSY (another member in a start or finish): still open, the next frame's finish tries again
+    int r = os_workgroup_interval_finish(g_wg, &g_wg_data);
+    if (r) {
+        atomic_fetch_add_explicit(&g_finish_err, 1, memory_order_relaxed);
+        atomic_store_explicit(&g_last_err, r, memory_order_relaxed);
+        if (r == EINVAL) atomic_store_explicit(&g_wg_open, 0, memory_order_release);   // no interval started (os/workgroup_interval.h): the next begin starts one rather than every frame failing here
+        os_unfair_lock_unlock(&g_wg_lock);
+        return;
+    }
     atomic_fetch_add_explicit(&g_finished, 1, memory_order_relaxed);
     if (now > atomic_load_explicit(&g_deadline, memory_order_relaxed)) atomic_fetch_add_explicit(&g_late, 1, memory_order_relaxed);
-    atomic_store_explicit(&g_open, 0, memory_order_release);
+    atomic_store_explicit(&g_wg_open, 0, memory_order_release);
+    os_unfair_lock_unlock(&g_wg_lock);
 }
 void dm_frame_wg_begin(uint64_t period_ns) {
-    if (t_state <= 0) { atomic_fetch_add_explicit(&g_skipped, 1, memory_order_relaxed); return; }   // one skip a frame (its end counts none)
-    if (atomic_load_explicit(&g_open, memory_order_acquire)) return;   // the last finish failed with EBUSY (counted there): a start would be EINVAL
+    if (t_state <= 0) { atomic_fetch_add_explicit(&g_skipped, 1, memory_order_relaxed); return; }   // not a member: one skip a frame (its end counts none)
+    os_unfair_lock_lock(&g_wg_lock);
+    if (atomic_load_explicit(&g_wg_open, memory_order_relaxed)) {
+        os_unfair_lock_unlock(&g_wg_lock);
+        return;   // still open (e.g. a concurrent finish failed with EBUSY): a start would be EINVAL
+    }
     uint64_t s = mach_absolute_time(), d = s + period_ns * g_tb.denom / g_tb.numer;   // ticks, as the interval's clock: nanoseconds would put the deadline about 41 times as far on an iPhone (24 MHz ticks)
-    int r = os_workgroup_interval_start(g_wg, s, d, NULL);
-    if (r) { atomic_fetch_add_explicit(&g_start_err, 1, memory_order_relaxed); atomic_store_explicit(&g_last_err, r, memory_order_relaxed); return; }
+    g_wg_data = (os_workgroup_interval_data_s)OS_WORKGROUP_INTERVAL_DATA_INITIALIZER;
+    int r = os_workgroup_interval_start(g_wg, s, d, &g_wg_data);
+    if (r) {
+        atomic_fetch_add_explicit(&g_start_err, 1, memory_order_relaxed);
+        atomic_store_explicit(&g_last_err, r, memory_order_relaxed);
+        os_unfair_lock_unlock(&g_wg_lock);
+        return;
+    }
     atomic_fetch_add_explicit(&g_started, 1, memory_order_relaxed);
-    atomic_store_explicit(&g_deadline, d, memory_order_relaxed); atomic_store_explicit(&g_open, 1, memory_order_release);
+    atomic_store_explicit(&g_deadline, d, memory_order_relaxed);
+    atomic_store_explicit(&g_wg_open, 1, memory_order_release);
+    os_unfair_lock_unlock(&g_wg_lock);
 }
 void dm_frame_wg_counts_read(dm_frame_wg_counts *c) {
     c->started = atomic_load_explicit(&g_started, memory_order_relaxed); c->finished = atomic_load_explicit(&g_finished, memory_order_relaxed);

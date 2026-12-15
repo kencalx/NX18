@@ -2004,6 +2004,18 @@ HLE_FORCE_DIRECT("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-sr
 HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }
 HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLog, void) { return 0; }
 
+// Memory pressure callback from the Mac/iOS front ends: trim idle RomFS caches on all mounted images when level >= 1.
+void dm_fs_memory_pressure(int level) {
+    if (level < 1) return;
+    int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+    size_t freed = 0;
+    for (int i = 0; i < nmnt && i < MAX_MOUNT; i++) {
+        romfs_img *img = g_mnt[i].img;
+        if (img) freed += romfs_image_trim(img);
+    }
+    if (freed) LOG("fs: memory pressure %d trimmed %zu KB of idle RomFS caches", level, freed >> 10);
+}
+
 #ifdef DM_ZSTD
 // Native host libzstd one-shot decompression take-over (runs on big host stack via HLE_FORCE_BIG).
 // Only stateless ZSTD_decompress is intercepted; ZSTD_decompressDCtx is intentionally NOT intercepted

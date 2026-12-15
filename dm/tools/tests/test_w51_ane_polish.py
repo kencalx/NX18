@@ -426,7 +426,11 @@ class TestW51AnePolishStatic(unittest.TestCase):
         self.assertIn("static int ndve_ane_power_step_aside(void)", nd)
         self.assertIn("!ndve_ane_power_step_aside()", nd)
         self.assertIn("nvn_ane_free(g_nd.ane_model)", nd)
-        self.assertIn("return on = 0;", nd)
+        self.assertRegex(
+            nd,
+            r"return on = (?:0|\(TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST\) \? 1 : 0);",
+            "DM_NDVE_ANE default must stay 0 on macOS (1 on iPhone)",
+        )
         self.assertIn('dispatch_queue_create("nx18.ndve.ane", attr)', nd)
         self.assertIn("QOS_CLASS_UTILITY", nd)
         nd_dm = set(re.findall(r'"(DM_[A-Z0-9_]+)"', nd))
@@ -455,7 +459,11 @@ class TestW51AnePolishStatic(unittest.TestCase):
         mtl = NVN_MTL_M.read_text(encoding="utf-8")
         aa_mpp_body = mtl.split("static int aa_mpp_on(void) {", 1)[1].split("}", 1)[0]
         self.assertIn('getenv("DM_POST_AA_MPP")', aa_mpp_body)
-        self.assertRegex(aa_mpp_body, r"\breturn\s+0;\s*$", "DM_POST_AA_MPP default 0 must be preserved")
+        self.assertRegex(
+            aa_mpp_body,
+            r"(?:\breturn\s+(?:0|\(?TARGET_OS_IPHONE(?:\s*&&\s*!TARGET_OS_MACCATALYST)?\)?\s*\?\s*1\s*:\s*0);|#else\s+return\s+0;\s*#endif)\s*$",
+            "DM_POST_AA_MPP default must stay 0 on macOS (and 0 or 1 on iPhone)",
+        )
 
 
 @unittest.skipUnless(sys.platform == "darwin", "NEON + CoreML ANE hardware tests run on macOS arm64")
