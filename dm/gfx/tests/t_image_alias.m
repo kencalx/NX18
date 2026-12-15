@@ -374,6 +374,35 @@ static void cross_size_read(void) {
     for (int i=0;i<2;i++) mtl_tex_release(&a[i]);
     mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
 }
+// 1-layer NVN_TEXTURE_TARGET_2D_ARRAY (depth == 1, as Nintendo EPD's agl creates dynamic-resolution colour RTs in SMO) shares an NvImageHeap,
+// defers ShaderWrite for lossless compression, stays isolated from 2D targets at the same offset, and keeps multi-layer arrays (depth > 1) out.
+static void array_1layer_family(void) {
+    void *mem=NULL; posix_memalign(&mem,16384,32<<20); memset(mem,0,32<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=32<<20};
+    tex_t arr[2], d2[2], arr2[2];
+    unsigned w[2]={1600,1440}, h[2]={900,810};
+    for (int i=0;i<2;i++) {
+        arr[i]=image(&pool,998000+i,w[i],h[i]); arr[i].d.target=NVN_TEXTURE_TARGET_2D_ARRAY; arr[i].d.format=NVN_FORMAT_R11G11B10F;
+        arr[i].d.depth=1; nvn_tex_layout(&arr[i].d,&arr[i].L); mtl_tex_init(&arr[i]);
+        d2[i]=image(&pool,998010+i,w[i],h[i]); d2[i].d.target=NVN_TEXTURE_TARGET_2D; d2[i].d.format=NVN_FORMAT_R11G11B10F;
+        nvn_tex_layout(&d2[i].d,&d2[i].L); mtl_tex_init(&d2[i]);
+        arr2[i]=image(&pool,998020+i,512u<<i,512); arr2[i].off=16u<<20; arr2[i].mem=pool.mem+arr2[i].off;
+        arr2[i].d.target=NVN_TEXTURE_TARGET_2D_ARRAY; arr2[i].d.format=NVN_FORMAT_R11G11B10F; arr2[i].d.depth=2;
+        nvn_tex_layout(&arr2[i].d,&arr2[i].L); mtl_tex_init(&arr2[i]);
+    }
+    id<MTLTexture> t0=tex_mtl(&arr[0]), t1=tex_mtl(&arr[1]);
+    id<MTLTexture> s0=tex_mtl(&d2[0]), s1=tex_mtl(&d2[1]);
+    id<MTLTexture> m0=tex_mtl(&arr2[0]);
+    CHECK(t0.textureType==MTLTextureType2DArray && t0.arrayLength==1,"1-layer 2D_ARRAY keeps MTLTextureType2DArray");
+    CHECK(t0.heap!=nil && t0.heap==t1.heap,"1-layer 2D_ARRAY resolution family shares one NvImageHeap");
+    CHECK(t0.allowGPUOptimizedContents==!fam_nocomp() && t1.allowGPUOptimizedContents==!fam_nocomp(),"1-layer 2D_ARRAY family keeps GPU lossless compression by default");
+    if (!fam_nocomp()) CHECK(!(t0.usage&MTLTextureUsageShaderWrite) && !(t1.usage&MTLTextureUsageShaderWrite),"1-layer 2D_ARRAY large colour RT defers ShaderWrite for lossless compression");
+    CHECK(s0.heap!=nil && s0.heap==s1.heap && s0.heap!=t0.heap,"2D and 1-layer 2D_ARRAY families at the same offset keep separate heaps");
+    CHECK(!objc_getAssociatedObject(m0,&g_image_heap_owner_key),"multi-layer 2D_ARRAY (depth > 1) stays outside NvImageHeap");
+    t0=nil; t1=nil; s0=nil; s1=nil; m0=nil;
+    for (int i=0;i<2;i++) { mtl_tex_release(&arr[i]); mtl_tex_release(&d2[i]); mtl_tex_release(&arr2[i]); }
+    mtl_alias_drop_pool(&pool); free(mem);
+}
 int main(void) { @autoreleasepool {
     mtl_init(); __weak id<MTLHeap> weak_heap; void *mem=NULL;
     posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
@@ -416,6 +445,7 @@ int main(void) { @autoreleasepool {
     depth_planes(&pool);
     family_pcm_usage();
     cross_size_read();
+    array_1layer_family();
     CHECK([g_res_objects containsObject:small.heap],"the parent heap is resident for indirect access");
     CHECK([g_res_objects containsObject:small],"the view parent descriptor is resident alongside its heap");
     // Different offsets, formats, CPU-visible and sparse flags cannot join this family.

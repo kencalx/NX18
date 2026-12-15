@@ -1049,8 +1049,19 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
     os_unfair_lock_unlock(&g_ah_lk);
 }
 
+static inline int autohdr_neural_trim_pending(void) {
+    return atomic_load_explicit(&g_ah_trim_pending, memory_order_acquire) != 0;
+}
+
 static void autohdr_neural_release_idle(void) {
-    if (atomic_exchange_explicit(&g_ah_trim_pending, 0, memory_order_acq_rel)) {
+    if (!autohdr_neural_trim_pending()) return;
+    os_unfair_lock_lock(&g_ah_lk);
+    int idle = atomic_load_explicit(&g_ah_done_seq, memory_order_acquire) >= g_ah_seq &&
+               !atomic_load_explicit(&g_ah_ane_busy[0], memory_order_acquire) &&
+               !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire);
+    int run = idle && atomic_exchange_explicit(&g_ah_trim_pending, 0, memory_order_acq_rel);
+    os_unfair_lock_unlock(&g_ah_lk);
+    if (run) {
         autohdr_neural_release_now(0);
     }
 }

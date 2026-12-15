@@ -84,7 +84,7 @@ static struct {
     _Atomic int ane_busy[2];
     _Atomic int ane_done_slot;
     int ane_next_slot, seq_ane;
-    uint64_t ane_frames;
+    uint64_t ane_frames, ane_last_sub;
 } g_nd;
 // The canvases MetalFX writes: the model's 2560x1440, and 2048x1152, the game's output docked on the iPhone and iPad, where the host answers graphics scale tier 1 (0.8 of it;
 // services.md, "The graphics scale does not follow the operation mode"). Whether the movie's canvas follows the tier is not seen; a scaler for each costs little
@@ -110,7 +110,7 @@ static int ndve_ane_on(void) {
     if (on >= 0) return on;
     const char *e = getenv("DM_NDVE_ANE");
     if (e && *e) return on = (atoi(e) != 0);
-    return on = NDVE_MFX_DEFAULT ? 1 : 0;
+    return on = 0;
 }
 static int g_ndve_ab;   // sw_mode's value for DM_NDVE_ENGINE=ab
 static int ndve_sel(void) {
@@ -253,7 +253,15 @@ static void ndve_ane_start(const void *w_cpu) {
 }
 
 static int ndve_ane_mem(void) {
-    if (g_nd.ane_in[0] && g_nd.ane_out[0] && g_nd.ane_pic && g_nd.ane_flags) return 1;
+    if (g_nd.ane_in[0] && g_nd.ane_in[1] && g_nd.ane_out[0] && g_nd.ane_out[1] &&
+        g_nd.ane_ref[0] && g_nd.ane_ref[1] && g_nd.ane_pic && g_nd.ane_flags) return 1;
+    for (int s = 0; s < 2; s++) {
+        if (g_nd.ane_in[s]) { res_remove(g_nd.ane_in[s]); g_nd.ane_in[s] = nil; }
+        if (g_nd.ane_out[s]) { res_remove(g_nd.ane_out[s]); g_nd.ane_out[s] = nil; }
+        if (g_nd.ane_ref[s]) { res_remove(g_nd.ane_ref[s]); g_nd.ane_ref[s] = nil; }
+    }
+    if (g_nd.ane_pic) { res_remove(g_nd.ane_pic); g_nd.ane_pic = nil; }
+    if (g_nd.ane_flags) { res_remove(g_nd.ane_flags); g_nd.ane_flags = nil; }
     const size_t nbytes = (size_t)16 * 540 * 960 * 2;
     for (int s = 0; s < 2; s++) {
         g_nd.ane_in[s] = [g_dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
@@ -279,6 +287,27 @@ static int ndve_ane_mem(void) {
     return 1;
 }
 
+static uint64_t ndve_trim(int level, uint64_t fence) {
+    if (level <= 0 || atomic_load(&g_sub_open) || g_nd.pos != 0 ||
+        atomic_load(&g_nd.ane_busy[0]) || atomic_load(&g_nd.ane_busy[1]))
+        return 0;
+    int force = (level == 2 || level == 3 || level == 4);
+    int movie_idle = !g_nd.ane_last_sub || (g_sub_serial - g_nd.ane_last_sub > 120);
+    if (!force && !movie_idle) return 0;
+    uint64_t bytes = 0;
+    int use_cur = fence > g_fence;
+    atomic_store(&g_nd.ane_done_slot, -1);
+    g_nd.ane_next_slot = 0;
+    for (int s = 0; s < 2; s++) {
+        if (g_nd.ane_in[s]) { bytes += g_nd.ane_in[s].allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_in[s]); else defer_obj_at(g_nd.ane_in[s], 0, fence); g_nd.ane_in[s] = nil; }
+        if (g_nd.ane_out[s]) { bytes += g_nd.ane_out[s].allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_out[s]); else defer_obj_at(g_nd.ane_out[s], 0, fence); g_nd.ane_out[s] = nil; }
+        if (g_nd.ane_ref[s]) { bytes += g_nd.ane_ref[s].allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_ref[s]); else defer_obj_at(g_nd.ane_ref[s], 0, fence); g_nd.ane_ref[s] = nil; }
+    }
+    if (g_nd.ane_pic) { bytes += g_nd.ane_pic.allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_pic); else defer_obj_at(g_nd.ane_pic, 0, fence); g_nd.ane_pic = nil; }
+    if (g_nd.ane_flags) { bytes += g_nd.ane_flags.allocatedSize; if (use_cur) defer_obj_release(g_nd.ane_flags); else defer_obj_at(g_nd.ane_flags, 0, fence); g_nd.ane_flags = nil; }
+    return bytes;
+}
+
 static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out_even_if_warming) {
     if (atomic_load(&g_nd.ane_state) != 2 || !g_nd.ane_model || !g_nd.ps_ane_pack || !g_nd.ps_ane_unpack || !ndve_ane_mem()) return 0;
     const int done = atomic_load(&g_nd.ane_done_slot);
@@ -287,6 +316,7 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
     id<MTLTexture> target = dst ? dst : g_nd.ane_pic;
     const int do_unpack = (done >= 0) || want_out_even_if_warming;
     if (!can_pack && !do_unpack) return 0;
+    g_nd.ane_last_sub = g_sub_serial;
 
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin();

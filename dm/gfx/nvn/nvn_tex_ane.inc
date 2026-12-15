@@ -191,31 +191,70 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
 #ifndef TEX_ANE_STANDALONE
 typedef struct {
     __weak NvPkg *wpk;
-    uint64_t stamp, serial;
+    const void *mem;
+    uint64_t lsize, stamp, serial;
     uint32_t w, h;
     uint8_t *rgba;
 } tex_ane_done_t;
 
 enum { TEX_ANE_MAX_INFLIGHT = 4, TEX_ANE_READY_CAP = 8 };
+static const uint64_t TEX_ANE_MAX_BYTES = 128ull << 20;
 static dispatch_queue_t g_tex_ane_q;
 static nvn_ane_model_t *g_tex_ane_model;
 static _Atomic int g_tex_ane_model_state;   // 0 uninit, 1 loading, 2 ready, -1 failed
 static _Atomic int g_tex_ane_inflight;
 static _Atomic uint64_t g_tex_ane_restored;
+static _Atomic uint64_t g_tex_ane_live_bytes;
+static char g_tex_ane_track_key;
 static os_unfair_lock g_tex_ane_lk = OS_UNFAIR_LOCK_INIT;
 static tex_ane_done_t g_tex_ane_ready[TEX_ANE_READY_CAP];
 static int g_tex_ane_ready_n;
+
+@interface NvTexAneTrack : NSObject { @public uint64_t bytes; } @end
+@implementation NvTexAneTrack
+- (void)dealloc {
+    if (bytes) atomic_fetch_sub_explicit(&g_tex_ane_live_bytes, bytes, memory_order_relaxed);
+}
+@end
+
+static int tex_ane_budget_ok(uint64_t add_bytes) {
+    if (atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) + add_bytes > TEX_ANE_MAX_BYTES) return 0;
+    if (g_rh_avail) {
+        uint64_t avail = g_rh_avail();
+        if (avail && avail < (1024ull << 20)) return 0;
+    }
+    return 1;
+}
 
 static int tex_ane_on(void) {
     static int v = -1;
     if (v >= 0) return v;
     const char *e = getenv("DM_TEX_ANE");
     if (e && *e) return v = (atoi(e) != 0);
-    return v = (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
+    return v = 0;
+}
+
+static void tex_ane_note_pkg_serials(NvPkg *pk, uint64_t fallback_serial) {
+    smu_lock();
+    int noted = 0;
+    nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
+    for (unsigned j = 0; j < 2; j++) for (uint32_t i = 0; i < tables[j]->cap; i++) {
+        if (tables[j]->vals[i] != (__bridge void *)pk) continue;
+        uint64_t s; memcpy(&s, tables[j]->keys + (size_t)i * tables[j]->klen, sizeof s);
+        ser_note(s); if (s == fallback_serial) noted = 1;
+    }
+    for (uint32_t i = 0; i < g_tex_pins.cap; i++) if (g_tex_pins.vals[i]) {
+        tex_pin *pin = g_tex_pins.vals[i];
+        if (pin->object != (__bridge void *)pk) continue;
+        uint64_t s; memcpy(&s, g_tex_pins.keys + (size_t)i * g_tex_pins.klen, sizeof s);
+        ser_note(s); if (s == fallback_serial) noted = 1;
+    }
+    if (!noted && fallback_serial) ser_note(fallback_serial);
+    pthread_mutex_unlock(&g_smu);
 }
 
 static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
-    if (!tex_ane_on() || !t || !t->mem || !pk || !pk->tex || pk->sparse || pk->stored || pk->view) return;
+    if (!tex_ane_on() || !t || !t->mem || !pk || !pk->tex || pk->sparse || pk->stored || pk->view || pk->ps) return;
     if (!nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16 || !nvn_ane_available()) return;
     if (atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire) < 0) return;
 
@@ -224,6 +263,7 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
                                tx.mipmapLevelCount, tx.arrayLength, tx.sampleCount, pk->stored != 0)) {
         return;
     }
+    if (!tex_ane_budget_ok((uint64_t)tx.width * tx.height * 4ull)) return;
     int cur = atomic_load_explicit(&g_tex_ane_inflight, memory_order_acquire);
     if (cur >= TEX_ANE_MAX_INFLIGHT) return;
 
@@ -244,6 +284,8 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
     }
     atomic_fetch_add_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel);
     __weak NvPkg *wpk = pk;
+    const void *mem = t->mem;
+    uint64_t lsize = t->L.size;
     uint64_t stamp = pk->stamp;
     uint64_t serial = t->serial;
     dispatch_async(g_tex_ane_q, ^{ @autoreleasepool {
@@ -267,7 +309,7 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
                     os_unfair_lock_lock(&g_tex_ane_lk);
                     if (g_tex_ane_ready_n < TEX_ANE_READY_CAP) {
                         g_tex_ane_ready[g_tex_ane_ready_n++] = (tex_ane_done_t){
-                            .wpk = wpk, .stamp = stamp, .serial = serial, .w = w, .h = h, .rgba = out
+                            .wpk = wpk, .mem = mem, .lsize = lsize, .stamp = stamp, .serial = serial, .w = w, .h = h, .rgba = out
                         };
                         out = NULL;
                     }
@@ -296,28 +338,47 @@ static void tex_ane_drain_ready(void) {
     g_tex_ane_ready_n = 0;
     os_unfair_lock_unlock(&g_tex_ane_lk);
 
-    int added = 0;
+    int added = 0, up_opened = 0;
     for (int i = 0; i < n; i++) {
         NvPkg *pk = batch[i].wpk;
-        if (pk && !pk->stored && !pk->sparse && !pk->view && pk->stamp == batch[i].stamp && pk->tex) {
+        size_t row = (size_t)batch[i].w * 4u;
+        size_t bytes = row * (size_t)batch[i].h;
+        if (pk && !pk->stored && !pk->sparse && !pk->view && !pk->ps && pk->stamp == batch[i].stamp && pk->tex
+            && tex_ane_fmt_kind(pk->tex.pixelFormat)
+            && tex_ane_budget_ok((uint64_t)bytes)
+            && (!batch[i].mem || !gsb_held(batch[i].mem, batch[i].lsize))
+            && (!pk->span || !batch[i].mem || !nvn_dirty_since_span(pk->span, batch[i].mem, batch[i].lsize, batch[i].stamp))) {
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
                                                                                           width:batch[i].w
                                                                                          height:batch[i].h
                                                                                       mipmapped:NO];
-            td.storageMode = MTLStorageModeShared;
+            td.storageMode = MTLStorageModePrivate;
             td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
             id<MTLTexture> nt = [g_dev newTextureWithDescriptor:td];
-            if (nt) {
-                [nt replaceRegion:MTLRegionMake2D(0, 0, batch[i].w, batch[i].h)
-                      mipmapLevel:0
-                        withBytes:batch[i].rgba
-                      bytesPerRow:(NSUInteger)batch[i].w * 4u];
+            id<MTLBuffer> stg = nt ? [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+            if (nt && stg) {
+                memcpy(stg.contents, batch[i].rgba, bytes);
+                up_begin();
+                up_opened = 1;
+                res_add(stg);
+                [g_up_keep addObject:stg];
                 res_add(nt);
+                bg_pkg_note(nt);
+                up_blit_add(stg, 0, row, bytes, MTLSizeMake(batch[i].w, batch[i].h, 1), nt, 0, 0);
+                NvTexAneTrack *tr = [NvTexAneTrack new];
+                tr->bytes = nt.allocatedSize ? nt.allocatedSize : (uint64_t)bytes;
+                atomic_fetch_add_explicit(&g_tex_ane_live_bytes, tr->bytes, memory_order_relaxed);
+                objc_setAssociatedObject(nt, &g_tex_ane_track_key, tr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 added = 1;
                 id<MTLTexture> old = pk->tex;
                 pk->tex = nt;
+                pk->tex_seq = 0; pk->tex_gen = 0; pk->direct_pkg = 0;
+                if (pk->spare && pk->spare.pixelFormat != nt.pixelFormat) {
+                    defer_obj_release(pk->spare);
+                    pk->spare = nil; pk->spare_stamp = 0; pk->spare_seq = 0; pk->spare_gen = 0;
+                }
                 if (old) defer_obj_release(old);
-                ser_note(batch[i].serial);
+                tex_ane_note_pkg_serials(pk, batch[i].serial);
                 uint64_t cnt = atomic_fetch_add_explicit(&g_tex_ane_restored, 1, memory_order_relaxed) + 1;
                 if (cnt == 1) {
                     MLOG("texture ANE: first 2D sRGB DXT sprite/portrait (%ux%u) restored on dedicated ANE", batch[i].w, batch[i].h);
@@ -326,6 +387,22 @@ static void tex_ane_drain_ready(void) {
         }
         free(batch[i].rgba);
     }
-    if (added) res_commit();
+    if (up_opened) up_flush();
+    else if (added) res_commit();
+}
+
+static id<MTLTexture> tex_ane_ensure_native(const tex_t *t, id<MTLTexture> mt) {
+    if (__builtin_expect(!t || !mt || !fmt_compressed(t->d.format) || mtl_fmt_block(mt.pixelFormat), 1)) return mt;
+    id holder = tex_get_for(t);
+    if (![holder isKindOfClass:[NvPkg class]]) return mt;
+    NvPkg *pk = (NvPkg *)holder;
+    uint64_t st = 0;
+    id<MTLTexture> bc = pkg_upload(t, &st, nil, 0, NULL, pk, 0);
+    if (!bc) return mt;
+    id<MTLTexture> old = pk->tex;
+    pk->tex = bc; pk->tex_seq = g_pkg_seq; pk->tex_gen = g_pkg_gen; pk->stamp = pk->seen = st;
+    if (old) defer_obj_release(old);
+    tex_ane_note_pkg_serials(pk, t->serial);
+    return bc;
 }
 #endif

@@ -6807,7 +6807,7 @@ static nvn_hmap g_image_desc = {.klen = 8};   // serial → malloc'ed tex_t, und
 enum { IMAGE_NOT_SHARED = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET };
 static int image_shape(const tex_t *t) {
     return t && t->pool && !t->has_layout && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(t->d.flags & IMAGE_NOT_SHARED)
-        && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
+        && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY) && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
 }
 static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
     for (uint32_t i = 0; i < g_image_desc.cap;) {
@@ -8477,7 +8477,7 @@ static int lossy_defer_img(const tex_t *t, MTLTextureDescriptor *d, uint64_t px)
     int defer = why == LOSSY_YES;
     if (!defer && px >= (uint64_t)lossy_pcm_min_px() && (d.usage & MTLTextureUsageRenderTarget)
         && d.storageMode == MTLStorageModePrivate && d.allowGPUOptimizedContents
-        && d.textureType == MTLTextureType2D && d.sampleCount == 1 && d.mipmapLevelCount == 1 && d.arrayLength == 1 && d.depth == 1 && !d.placementSparsePageSize
+        && (d.textureType == MTLTextureType2D || d.textureType == MTLTextureType2DArray) && d.sampleCount == 1 && d.mipmapLevelCount == 1 && d.arrayLength == 1 && d.depth == 1 && !d.placementSparsePageSize
         && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)
         && !(t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE))
         && t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)
@@ -12087,7 +12087,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     smu_lock();
     for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {   // the family's largest size, which decides its usage
         const tex_t *other = g_image_desc.vals[i];
-        if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format) continue;
+        if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format || other->d.target != t->d.target) continue;
         family |= other->d.width != t->d.width || other->d.height != t->d.height;
         float ons = tex_native_scale(other, 0);
         uint64_t ow = other->d.width ? (uint64_t)lround((double)other->d.width * ons) : 1;
@@ -12102,7 +12102,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     uint64_t ck[2] = {(uint64_t)(uintptr_t)t->pool, (uint64_t)(t->off >> ALIAS_CELL)}; const alias_cell *cell = nvn_hm_get(&g_alias_cells, ck);   // every entry at this offset lies in its cell (alias_index)
     for (uint32_t i = 0; cell && i < cell->n; i++) {
         const alias_key *k = &cell->e[i].k;
-        if (k->off != t->off || k->d.format != t->d.format) continue;
+        if (k->off != t->off || k->d.format != t->d.format || k->d.target != t->d.target) continue;
         id<MTLTexture> other = hm_get_id(&g_alias, k); if (!other) continue;
         NvImageHeap *o = objc_getAssociatedObject(other, &g_image_heap_owner_key);
         // Metal omits ShaderAtomic from usage; tex_desc gives every writable R32 integer image that capability.
@@ -12117,7 +12117,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         // First find the largest lossless descriptor, then check whether this compressed family qualifies for lossy compression
         for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {
             const tex_t *other = g_image_desc.vals[i];
-            if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format) continue;
+            if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format || other->d.target != t->d.target) continue;
             MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
             if (nocomp) od.allowGPUOptimizedContents = NO;
             family_pfv(od); od.usage = fam_usage(other, od, fam_px, nocomp);   // sized as it will be made: the format-view and shader-write usages may change what Metal asks of the heap
@@ -12136,7 +12136,7 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
                 if (lsz > capacity) capacity = lsz;
                 for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {
                     const tex_t *other = g_image_desc.vals[i];
-                    if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format) continue;
+                    if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format || other->d.target != t->d.target) continue;
                     MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
                     family_pfv(od); od.usage = fam_usage(other, od, fam_px, 0); od.compressionType = MTLTextureCompressionTypeLossy;
                     MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
@@ -12501,8 +12501,9 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
             if (!redo && !pk->sparse && !pk->edge_poll && pkg_edges_clean(pk, t)) return pk->view ? pk->view : pk->tex;   // only the pages it shares with other data were written
             // Pool content changed (streamed assets written into the same storage, a movie frame): switch to another texture, as in-flight draws still read the old one. That is the spare
             // when the GPU is done with it (see NvPkg), else a new one; the old one becomes the spare (pkg_upload_ made nt resident)
+            int tex_restored = fmt_compressed(t->d.format) && pk->tex && !mtl_fmt_block(pk->tex.pixelFormat);
             id<MTLTexture> reuse = nil;
-            if (pk->spare) { mu_lock(); uint64_t done = g_done; pthread_mutex_unlock(&g_mu); if (pk->spare_fence <= done && pk->spare.usage == pk->tex.usage) reuse = pk->spare; }
+            if (pk->spare && !tex_restored) { mu_lock(); uint64_t done = g_done; pthread_mutex_unlock(&g_mu); if (pk->spare_fence <= done && pk->spare.usage == pk->tex.usage && pk->spare.pixelFormat == pk->tex.pixelFormat) reuse = pk->spare; }
             if (reuse) { smu_lock(); if (entry_holds((__bridge void *)reuse)) reuse = nil; pthread_mutex_unlock(&g_smu); }   // serials that took it over (cpu_unc_drop) still draw it
             reup_note(pk, t);
             // A partial re-upload into the spare keeps levels and layers as the spare holds them, which lacks what the GPU has stored into the storage since the current texture's upload
@@ -12518,11 +12519,12 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
             }
             t_md_allow = !t_md_sample ? 0 : pk->md_no ? 2 : 1;
             t_pkg_edge_poll = keep_ep;
-            uint64_t st, vg = nvn_sparse_gen(); id<MTLTexture> nt = pkg_upload(t, &st, reuse, pk->tex.usage, pk->sparse || redo || edge_dirty ? NULL : &pb, pk, 0);
+            uint64_t st, vg = nvn_sparse_gen(); id<MTLTexture> nt = pkg_upload(t, &st, reuse, tex_restored ? 0 : pk->tex.usage, pk->sparse || redo || edge_dirty || tex_restored ? NULL : &pb, pk, 0);
             t_pkg_edge_poll = 0;
             t_md_allow = 0;
-            if (nt) { id<MTLTexture> old = pk->tex; pk->tex = nt; md_note(pk, t); pk->stored = 0; pk->spare_stamp = redo ? 0 : pk->stamp; pk->spare_seq = pk->tex_seq; pk->tex_seq = g_pkg_seq; pk->spare_gen = pk->tex_gen; pk->tex_gen = g_pkg_gen;
+            if (nt) { id<MTLTexture> old = pk->tex; pk->tex = nt; md_note(pk, t); pk->stored = 0; pk->spare_stamp = (redo || tex_restored) ? 0 : pk->stamp; pk->spare_seq = pk->tex_seq; pk->tex_seq = g_pkg_seq; pk->spare_gen = pk->tex_gen; pk->tex_gen = g_pkg_gen;
                 if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare);   // still in use, or of another shape: retired as before
+                if (old && old.pixelFormat != nt.pixelFormat) { defer_obj_release(old); old = nil; }
                 if (pk->sparse) sparse_view(pk, t);
                 zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "re-upload");
                 pk->spare = old; pk->spare_fence = g_fence + 1; pk->spare_sub = g_sub_serial; if (old) pkg_spare_note(pk); ser_note(t->serial); pk->stamp = st; pk->pnow = g_pkg_pnow; pk->dnow = pk->dlim = 0; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, t->L.size);
@@ -14733,6 +14735,7 @@ static void shmap_read(void) {
 @end
 static NvShader *shader_new(void) { return [[NvShader alloc] initBare]; }
 static int up_mfx_named(NvShader *cs);
+static int g_up_mfx_mode;
 // One specialization of a shader's readable-tile version: what each sample reads from the tile (fx, -1 none; only the shader's nfc entries), the attachments read (fbmask) and the
 // attachment each colour output goes to (lmap); fn nil when Metal refused it (not asked again)
 typedef struct { int8_t fx[32]; uint8_t fbmask, lmap[8]; } bf_key;
@@ -26732,7 +26735,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
                 if (ns_sup && ns_nimg < 16) ns_img_sc[ns_nimg++] = sc;
                 // Ounce + storage-image blacklist: a shader writing a scaled texture via imageStore uses 1x integer coordinates and dispatch bounds, filling only the top-left 1/S
                 // corner (e.g. UE5 compute passes in FFR). Record that (w, h) to keep all render targets of that size at 1x and persist it to ounce_img_1x.tsv for future runs.
-                if (sc > 1.01f && (b->rw || b->atom) && !up_mfx_named(sh) && sh->up_mfx != 1) {
+                if (sc > 1.01f && (b->rw || b->atom) && !(g_up_mfx_mode >= 2 && sh->up_mfx == 1)) {
                     ns_img_1x_add(g_treg[tid].t.d.width, g_treg[tid].t.d.height, g_treg[tid].t.d.format, sh->key, nvn_stage);
                 }
                 if (sc > 1.01f) { static int n_simg; if (n_simg++ < 8) MLOG("Ounce + scaled image #%d: shader %s stage %d slot %d %s ser=%llu %ux%u->%lux%lu (fmt=%#x flags=%#x tgt=%d)", n_simg, sh->key, nvn_stage, reg,
@@ -32447,7 +32450,7 @@ static int once_copy_t2t_slice(NvOnce *cb, id<MTLTexture> s, id<MTLTexture> d, u
 static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
     g_wr_epoch++; g_mdx_epoch++;
-    id<MTLTexture> t = tex_mtl(c->tex);
+    id<MTLTexture> t = tex_ane_ensure_native(c->tex, tex_mtl(c->tex));
     if (!t) return;
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
     unsigned level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
@@ -32702,7 +32705,7 @@ static size_t mtl_pf_block_bytes(MTLPixelFormat pf) {   // bytes per texel, or p
 }
 static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     if (!c->tex) return;   // no recorded target: nothing to resolve, and the pass dump's line below read its serial (upstream NXNative 6c3f27a1d)
-    id<MTLTexture> t = tex_mtl(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t); if (t && mtl_fmt_depth(t.pixelFormat)) g_fb_dclr++; lz_wrote(t, "a buffer-to-texture copy");
+    id<MTLTexture> t = tex_ane_ensure_native(c->tex, tex_mtl(c->tex)); sparse_gpu_wrote(c->tex); tu_wrote(t); if (t && mtl_fmt_depth(t.pixelFormat)) g_fb_dclr++; lz_wrote(t, "a buffer-to-texture copy");
     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
     unsigned level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
@@ -33182,13 +33185,16 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     if (!c->src || !c->dst) return nil;
     rp_flush();   // Land the pending pure-clear render pass first; the blit() below would end the render pass anyway
     id<MTLTexture> s = tex_mtl(c->src);
+    if (s && (fmt_compressed(c->src->d.format) || fmt_compressed(c->dst->d.format))) s = tex_ane_ensure_native(c->src, s);
     PD("T src=%llu dst=%llu %dx%dx%d→%dx%dx%d flags=%#x", c->src->serial, c->dst->serial, c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth, c->flags);
     if (!s) return nil;
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
     unsigned sz0 = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, dz0 = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
     if (!tex_level_ok(s, sl, "texture copy source")) return nil;
     if (bc_alias_copy(c, s, sl, sz0, dl, dz0)) return nil;   // the destination aliases a compressed texture: the bytes go there, and the alias's own texture is not made (see bc_alias_copy)
-    id<MTLTexture> d = tex_mtl(c->dst); sparse_gpu_wrote(c->dst); tu_wrote(d); if (d && mtl_fmt_depth(d.pixelFormat)) g_fb_dclr++; lz_wrote(d, "a texture copy");
+    id<MTLTexture> d = tex_mtl(c->dst);
+    if (d && (fmt_compressed(c->src->d.format) || fmt_compressed(c->dst->d.format))) d = tex_ane_ensure_native(c->dst, d);
+    sparse_gpu_wrote(c->dst); tu_wrote(d); if (d && mtl_fmt_depth(d.pixelFormat)) g_fb_dclr++; lz_wrote(d, "a texture copy");
     if (!d || !tex_level_ok(d, dl, "texture copy destination")) return nil;
     // Ounce + native resolution scaling: scale guest copy regions to actual Metal texture dimensions so same-scale copies stay fast blits and cross-scale copies hardware-resample via copy_t2t_draw.
     p_copy_t2t c_sc;
@@ -35029,6 +35035,7 @@ static inline id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTL
 }
 static inline void autohdr_neural_note_done(uint64_t slot_seq) { (void)slot_seq; }
 static inline void autohdr_neural_release_idle(void) {}
+static inline int autohdr_neural_trim_pending(void) { return 0; }
 static inline id<MTLTexture> autohdr_neural_reuse_tex(void) { return nil; }
 static inline void autohdr_neural_trim(int bg) { (void)bg; }
 #endif
@@ -37060,11 +37067,13 @@ static void present_fx_idle(int kind, uint64_t ticket, int alloc_i) {
         atomic_fetch_add(&g_present_fx_freed, 1); atomic_fetch_add(&g_present_fx_freed_bytes, z);
         MLOG("present upscaling: MetalFX not run for %llu presents, its scaler and textures released (%.1f MB)%s", (unsigned long long)g_fx_idle, z / 1048576.0, req ? ", for a memory trim" : "");
     }
-    if ((!g_aa_ran || present_ticket_done(g_aa_last_alloc, g_aa_last_ticket)) &&
+    if (autohdr_neural_trim_pending() &&
+        (!g_aa_ran || present_ticket_done(g_aa_last_alloc, g_aa_last_ticket)) &&
         (!g_fx_ran || present_ticket_done(g_fx_last_alloc, g_fx_last_ticket)) &&
         !fg_effect_busy(0) && !fg_effect_busy(1) && !rep_effect_busy(0) && !rep_effect_busy(1)) {
         autohdr_neural_release_idle();
-        g_present_bvalid &= ~8u;
+        if (!autohdr_neural_trim_pending())
+            g_present_bvalid &= ~8u;
     }
 }
 // ---- Memory pressure and the trim ----
@@ -37144,6 +37153,7 @@ void mtl_bg_purge(int bg) { @autoreleasepool {
 } }
 static const char *const g_trim_why[] = {"pressure back to normal", "memory pressure warning", "memory pressure critical", "going to the background", "asked", "footprint cap", "low headroom"};   // 5: TRIM_FOOT, 6: TRIM_LOW
 static void fg_trim(int level, uint64_t fence);   // frame generation (nvn_framegen.inc)
+static uint64_t ndve_trim(int level, uint64_t fence);   // nn::ndve movie ANE scratch (nvn_ndve.inc)
 // A critical trim (mtl_trim_at level 2: iOS's or the Mac's critical pressure, a GPU out-of-memory failure) also has malloc give its free pages back to the system
 // (malloc_zone_pressure_relief over every zone; ported from kid-with-sword-remake dd434b17, cheemu21, MIT), once a critical spell: again only after the pressure went back to
 // normal (mtl_pressure(0)) or RELIEF_SPELL_NS after the last one (an out-of-memory spell has no back-to-normal). It walks every zone, so it runs on a utility queue, not on the
@@ -37203,11 +37213,13 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     if (level == 2) relief_at_critical();   // malloc's free pages, once a critical spell (DM_MEMORY_RELIEF)
     if (!foot) fg_trim(level, fence);   // frame generation's ring, output and interpolator while it is not generating, and all of it going to the background (nvn_framegen.inc; nothing while off)
     uint64_t bup_mfx = !foot ? up_mfx_trim(level, fence) : 0;   // retire cached MetalFX NDSR spatial/temporal scalers and scratch textures
-    autohdr_neural_trim(level >= 3);
+    uint64_t bndve = ndve_trim(level, fence);
+    if (level >= 3 || !autohdr_neural_wanted())
+        autohdr_neural_trim(level >= 3);
     if (level >= 3) g_present_bvalid &= ~8u;
     res_commit();   // the heaps leave the residency set now; the rest once their fence has passed (defer_obj_at drains at once a fence the GPU has passed)
     uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc + bnsc;
-    total += bup_mfx;
+    total += bup_mfx + bndve;
     if (foot) tidle_trim_done(total);
     atomic_fetch_add(&g_trim_n, 1); atomic_fetch_add(&g_trim_bytes, total); g_trim_last_lv = level;
     if (level == 1 || level == 2 || level == TRIM_LOW) atomic_store(&g_trim_press_at, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
