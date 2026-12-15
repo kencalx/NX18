@@ -745,7 +745,7 @@ class TestW47OunceMtl4DietStatic(unittest.TestCase):
             src,
             re.S,
         )
-        self.assertIsNotNone(m_pool)
+        assert m_pool is not None
         self.assertNotIn('getenv("DM_', m_pool.group(1))
         self.assertNotIn("sw_mode(", m_pool.group(1))
 

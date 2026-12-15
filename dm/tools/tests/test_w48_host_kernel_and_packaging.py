@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
@@ -41,16 +42,17 @@ sys.path.insert(0, str(REPO / 'dm' / 'mac'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import x18_rename as xr  # noqa: E402
-from nso_asm import ADDI, ADRP, B, MOVX, NOP, SUBI  # noqa: E402
+from nso_asm import ADDI, ADRP, B, SUBI  # noqa: E402
 from test_nso_match import image, RET  # noqa: E402
 
+uc: Any = None
+arm: Any = None
 try:
     uc = importlib.import_module('unicorn')
     arm = importlib.import_module('unicorn.arm64_const')
     UC_X = [getattr(arm, f'UC_ARM64_REG_X{i}') for i in range(31)]
     HAS_UNICORN = True
 except ImportError:
-    uc = arm = None
     UC_X = []
     HAS_UNICORN = False
 
@@ -120,7 +122,7 @@ class TestStaticGate0EAndPackaging(unittest.TestCase):
     def test_patch_nso_includes_0x0e_in_fast_gate_svcs(self):
         src = PATCH_NSO.read_text(encoding='utf-8')
         m = re.search(r"if kind == 'svc' and arg in \(([^)]+)\):", src)
-        self.assertIsNotNone(m)
+        assert m is not None
         svcs = tuple(int(tok.strip(), 0) for tok in m.group(1).split(','))
         self.assertEqual(svcs, (0x0C, 0x0E, 0x10, 0x1E, 0x25, 0x27, 0x29))
 
@@ -187,7 +189,7 @@ class TestStaticGate0EAndPackaging(unittest.TestCase):
     def test_pack_app_and_build_ipa_include_gates_bin(self):
         pack_src = PACK_APP.read_text(encoding='utf-8')
         m = re.search(r"MODULE_FILES\s*=\s*\(([^)]+)\)", pack_src)
-        self.assertIsNotNone(m)
+        assert m is not None
         self.assertIn("'*.gates.bin'", m.group(1))
 
         ipa_src = BUILD_IPA.read_text(encoding='utf-8')
@@ -305,36 +307,37 @@ class TestHostAndDisplayInvariants(unittest.TestCase):
         self.assertIn('static _Atomic int g_vi_hdr_active;', src)
         self.assertIn('int dm_vi_hdr_active(void) { return atomic_load_explicit(&g_vi_hdr_active, memory_order_relaxed); }', src)
         m = re.search(r'h_vi_HdrStatus\b.*?\n\}', src, re.S)
-        self.assertIsNotNone(m)
+        assert m is not None
         self.assertIn('atomic_store_explicit(&g_vi_hdr_active, hdr ? 1 : 0, memory_order_relaxed);', m.group(0))
 
     def test_entry_s_static_gate_alignment_and_sentinel_guard(self):
         src = ENTRY_S.read_text(encoding='utf-8')
         m_static = re.search(r'^_dm_gate_static:.*?^_dm_thread_enter:', src, re.M | re.S)
-        self.assertIsNotNone(m_static)
+        assert m_static is not None
         body = m_static.group(0)
         self.assertIn('mov x9, sp\n    add x10, x9, #16\n    str x10, [x30, #792]', body)
         self.assertIn('ldr x9, [sp, #792]\n    ldr x10, [sp, #232]\n    str x10, [x9, #0]\n    ldp x10, x11, [sp, #128]\n    stp x10, x11, [x9, #-16]', body)
         self.assertIn('ldr x30, [sp, #240]\n    ldr x29, [sp, #792]\n    sub sp, x29, #16\n    ret', body)
         # Classic _dm_gate must still keep mov sp, x29
         m_classic = re.search(r'^_dm_gate:.*?^_dm_fast_cntfrq_impl:', src, re.M | re.S)
-        self.assertIsNotNone(m_classic)
+        assert m_classic is not None
         self.assertIn('ldr x29, [sp, #792]\n    mov sp, x29\n    ret', m_classic.group(0))
         # Sentinel 0xffffffff guard in Lfast_svc_25 / 0c / 0e
         for lbl, reg in (('Lfast_svc_25', 'w1'), ('Lfast_svc_0c', 'w1'), ('Lfast_svc_0e', 'w2')):
             ml = re.search(rf'^{lbl}:.*?^{lbl}_ok:', src, re.M | re.S)
-            self.assertIsNotNone(ml, lbl)
+            assert ml is not None, lbl
             self.assertIn(f'add w30, {reg}, #1\n    cbz w30, Lfast_gate_slow', ml.group(0))
 
     def test_hle_c_recovers_orig_from_g_gate(self):
         src = HLE_C.read_text(encoding='utf-8')
+        m_lazy = re.search(r'uint64_t dm_gate_orig_for_ret\b.*?\n\}', src, re.S)
+        assert m_lazy is not None
+        self.assertIn('if (g_gate[i].ret == ret_addr) return g_gate[i].orig;', m_lazy.group(0))
         m = re.search(r'uint64_t gate_dispatch_static\b.*?\n\}', src, re.S)
-        self.assertIsNotNone(m)
+        assert m is not None
         body = m.group(0)
-        self.assertIn('uint64_t orig = ret_addr;', body)
-        self.assertIn('if (g_gate[i].ret == ret_addr) { orig = g_gate[i].orig; break; }', body)
-        self.assertIn('thr_svc_enter(regs, orig);', body)
-        self.assertIn('svc_dispatch(arg, regs, orig);', body)
+        self.assertIn('thr_svc_enter(regs, ret_addr);', body)
+        self.assertIn('svc_dispatch(arg, regs, ret_addr);', body)
 
     def test_hle_thread_cache_line_handle_invalidation_and_scheduler_fixes(self):
         src = HLE_THREAD.read_text(encoding='utf-8')
@@ -345,12 +348,12 @@ class TestHostAndDisplayInvariants(unittest.TestCase):
         self.assertIn('__atomic_store_n(&t->fast.handle, 0xffffffffu, __ATOMIC_RELEASE);', src)
         # block() ns == 0 fast short-circuit before wbkt_sync_locked
         m_blk = re.search(r'static int64_t block\(thr_t \*t, int kind, int64_t ns\) \{.*?\n\}', src, re.S)
-        self.assertIsNotNone(m_blk)
+        assert m_blk is not None
         blk = m_blk.group(0)
         self.assertLess(blk.index('if (ns == 0) { wait_ov_set(t, NULL); return R_TIMEOUT; }'), blk.index('wbkt_sync_locked();'))
         # wfet_wait_progress_ns guards !park_mode() and pk_v progress check
         m_wfet = re.search(r'static inline int wfet_wait_progress_ns\(.*?\n\}', src, re.S)
-        self.assertIsNotNone(m_wfet)
+        assert m_wfet is not None
         wfet = m_wfet.group(0)
         self.assertIn('if (!dm_spin_wfet() || !park_mode()) return 0;', wfet)
         self.assertIn('if (me && !fresh && snap != me->pk_v)', wfet)
@@ -358,17 +361,17 @@ class TestHostAndDisplayInvariants(unittest.TestCase):
         self.assertIn('me->ys_d = (wfet_halted || THR_STAT_LOAD(me->nbackoff) + THR_STAT_LOAD(me->nstsleep) + THR_STAT_LOAD(me->npark) != sl0) ? 0 : me->poll_ret - y0;', src)
         # word_wait inner WFET loop breaks cleanly as EP_WOKEN
         m_ww = re.search(r'static int word_wait\(.*?\n\}', src, re.S)
-        self.assertIsNotNone(m_ww)
+        assert m_ww is not None
         self.assertIn('if (wfet_woken) { how = EP_WOKEN; break; }', m_ww.group(0))
 
     def test_hle_svc_guest_file_covers_g_gf_bss(self):
         src = HLE_SVC.read_text(encoding='utf-8')
         m_adv = re.search(r'uint64_t dm_guest_file_advise\(const void \*p, size_t n\) \{.*?\n\}', src, re.S)
-        self.assertIsNotNone(m_adv)
+        assert m_adv is not None
         self.assertIn('g_gf_nbss', m_adv.group(0))
         self.assertIn('g_gf_bss[i]', m_adv.group(0))
         m_bk = re.search(r'int dm_guest_file_backed\(const void \*p, size_t n\) \{.*?\n\}', src, re.S)
-        self.assertIsNotNone(m_bk)
+        assert m_bk is not None
         self.assertIn('g_gf_nbss', m_bk.group(0))
         self.assertIn('g_gf_bss[i]', m_bk.group(0))
 

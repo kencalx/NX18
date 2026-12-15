@@ -965,12 +965,12 @@ _, penc, cenc, tenc = IMG[ehs:ehs + 4]
 o = ehs + 4
 _, s = rd(o, penc); o += s
 nfde, s = rd(o, cenc); o += s
-starts = set()
+_starts = set()
 for _ in range(nfde):
     a, s = rd(o, tenc); o += s
     _, s = rd(o, tenc); o += s
-    starts.add(a)
-starts = sorted(x for x in starts if x < TEXT_END)
+    _starts.add(a)
+starts = sorted(x for x in _starts if x < TEXT_END)
 
 # ---- Linear scan to find all rewrite points (not relying on register read/write reports) ----
 # Data blocks in the text (nso_code.py: Absolum's main starts with 1.7 MB of them) are not code: words there that read as rewrite sites are left alone
@@ -1452,7 +1452,7 @@ def copied_base(insl, k, rb):
         _, w = p.regs_access()
         # A write to wN zeroes the upper half of xN too; it is a clobber, never a copy of the 64-bit base.
         if not any(canon.get(p.reg_name(x), p.reg_name(x)).replace('w', 'x', 1) == r for x in w): continue
-        ops = [canon.get(o, o) for o in p.op_str.split(', ')]
+        ops: list[str] = [canon.get(o, o) for o in str(p.op_str).split(', ')]
         if lo is None and p.mnemonic == 'mov' and len(ops) == 2 and ops[0] == r and re.fullmatch(r'x\d+', ops[1]): r = ops[1]; continue
         if lo is None and p.mnemonic == 'add' and len(ops) == 3 and ops[:2] == [r, r] and re.fullmatch(r'#(0x[0-9a-f]+|\d+)', ops[2]): lo = int(ops[2][1:], 0); continue
         if lo is not None and p.mnemonic == 'adrp' and ops[0] == r: return p.operands[1].imm + lo
@@ -2560,17 +2560,18 @@ def spin_lock(a):
                     return ('cas', bn, l[:3], 0, 3, {bn, rs_n} | ({rt_n} - {None}) | ex_u, {rs_n, 'nzcv'}, (ft, rs_n, exp))
     # LL/SC single-bit test-and-set spin-lock: ld(a)xr rA, [xN]; orr rB, rA, #(1<<bit); st(l)xr wS, rB, [xN]; cbnz wS, a; tbnz rA, #bit, fail_tgt
     # When tbnz branches, bit was already 1, so rB == rA and st(l)xr stored the unchanged word back to [xN].
-    if m0 in ('ldxr', 'ldaxr') and None not in l[:5] and plain(l[0], 1):
-        ra_raw = r(l[0], 0); ra_n = spin_norm(ra_raw)
-        base = l[0].operands[1].mem.base; bn = spin_norm(l[0].reg_name(base))
-        if (ra_n is not None and l[1].mnemonic == 'orr' and len(l[1].operands) == 3 and l[1].operands[2].type == ARM64_OP_IMM
-                and r(l[1], 1) == ra_raw and l[1].operands[2].imm > 0 and (l[1].operands[2].imm & (l[1].operands[2].imm - 1)) == 0):
-            bit = l[1].operands[2].imm.bit_length() - 1
-            rb_raw = r(l[1], 0); rb_n = spin_norm(rb_raw)
-            if (l[2].mnemonic in ('stxr', 'stlxr') and plain(l[2], 2) and l[2].operands[2].mem.base == base and r(l[2], 1) == rb_raw
-                    and spin_norm(r(l[2], 0)) != ra_n and l[3].mnemonic == 'cbnz' and r(l[3], 0) == r(l[2], 0) and l[3].operands[1].imm == a
-                    and l[4].mnemonic == 'tbnz' and spin_norm(r(l[4], 0)) == ra_n and l[4].operands[1].imm == bit):
-                return ('bts', bn, l[:5], 0, 5, {bn}, {ra_n, rb_n, spin_norm(r(l[2], 0))} - {None}, (l[4].operands[2].imm,))
+    l0, l1, l2, l3, l4 = l[:5]
+    if m0 in ('ldxr', 'ldaxr') and l0 is not None and l1 is not None and l2 is not None and l3 is not None and l4 is not None and plain(l0, 1):
+        ra_raw = r(l0, 0); ra_n = spin_norm(ra_raw)
+        base = l0.operands[1].mem.base; bn = spin_norm(l0.reg_name(base))
+        if (ra_n is not None and l1.mnemonic == 'orr' and len(l1.operands) == 3 and l1.operands[2].type == ARM64_OP_IMM
+                and r(l1, 1) == ra_raw and l1.operands[2].imm > 0 and (l1.operands[2].imm & (l1.operands[2].imm - 1)) == 0):
+            bit = l1.operands[2].imm.bit_length() - 1
+            rb_raw = r(l1, 0); rb_n = spin_norm(rb_raw)
+            if (l2.mnemonic in ('stxr', 'stlxr') and plain(l2, 2) and l2.operands[2].mem.base == base and r(l2, 1) == rb_raw
+                    and spin_norm(r(l2, 0)) != ra_n and l3.mnemonic == 'cbnz' and r(l3, 0) == r(l2, 0) and l3.operands[1].imm == a
+                    and l4.mnemonic == 'tbnz' and spin_norm(r(l4, 0)) == ra_n and l4.operands[1].imm == bit):
+                return ('bts', bn, l[:5], 0, 5, {bn}, {ra_n, rb_n, spin_norm(r(l2, 0))} - {None}, (l4.operands[2].imm,))
     return None
 def spin_store(ins):
     """str / strb / strh / stur / sturb / sturh of a w register or zr to [xN{,#imm}] (no writeback, no register offset) → (value register or None for zr, base register), or None"""
@@ -2643,12 +2644,12 @@ def spin_region1(T, bes, ban, stores, head):
         if rmw:
             n = {'kind': 'rmw', 'base': rmw[0], 'k': rmw[1], 'ins': rmw[3], 'uses': {rmw[0]}, 'defs': rmw[2], 'succ': [a + 16]}
         elif lk:
-            if lk[0] in ('cas', 'bts'):
+            if len(lk) == 8 and lk[0] in ('cas', 'bts'):
                 n = {'kind': lk[0], 'base': lk[1], 'k': 0, 'ins': lk[2], 'pre': lk[3], 'uses': lk[5], 'defs': lk[6], 'succ': [lk[7][0]], 'meta': lk[7]}
             else:
                 n = {'kind': lk[0], 'base': lk[1], 'k': {'acq': 1, 'rel': -1, 'tst': 0}[lk[0]], 'ins': lk[2], 'pre': lk[3], 'uses': lk[5], 'defs': lk[6], 'succ': [a + 4 * lk[4]]}
-        elif stores and spin_store(spin_ins(a)):
-            x = spin_ins(a); st = spin_store(x); n = {'kind': 'stc', 'st': st, 'ins': [x], 'uses': {st[1]} | ({st[0]} - {None}), 'defs': set(), 'succ': [a + 4]}
+        elif stores and (st := spin_store(x := spin_ins(a))) is not None:
+            n = {'kind': 'stc', 'st': st, 'ins': [x], 'uses': {st[1]} | ({st[0]} - {None}), 'defs': set(), 'succ': [a + 4]}
         else:
             x = spin_ins(a); k = spin_kind(x)
             if k is None: bad.add(a); continue

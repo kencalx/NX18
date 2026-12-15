@@ -14,14 +14,16 @@ try:
 except ImportError:
     capstone = None
 
+z3: Any = None
 try:
-    import z3
+    import z3 as _z3  # pyright: ignore[reportMissingImports]
+    z3 = _z3
 except ImportError:
-    z3 = None
+    pass
 
 try:
-    from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
-    from unicorn.arm64_const import (
+    from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM  # pyright: ignore[reportMissingImports]
+    from unicorn.arm64_const import (  # pyright: ignore[reportMissingImports]
         UC_CPU_ARM64_MAX,
         UC_ARM64_REG_NZCV,
         UC_ARM64_REG_SP,
@@ -525,7 +527,7 @@ class TestLseUnicornParity(unittest.TestCase):
     )
     EDGE_IMMS = (1, 2, 127, 128, 255, 256, 4094, 4095)
 
-    def _run_code(self, code_bytes: bytes, mem_val: int, init_regs: dict[int, int], nzcv: int, rn_is_sp: bool = False):
+    def _run_code(self, code_bytes: bytes, mem_val: int, init_regs: dict[int | str, int], nzcv: int, rn_is_sp: bool = False):
         CODE = 0x10000
         DATA = 0x20000
         STACK = 0x30000
@@ -551,7 +553,7 @@ class TestLseUnicornParity(unittest.TestCase):
         out_mem = struct.unpack('<Q', mu.mem_read(addr, 8))[0]
         return out_regs, out_nzcv, out_mem
 
-    def _assert_parity(self, name: str, seq: tuple[int, ...], mem_val: int, init_regs: dict[int, int], rn_is_sp: bool = False):
+    def _assert_parity(self, name: str, seq: tuple[int, ...], mem_val: int, init_regs: dict[int | str, int], rn_is_sp: bool = False):
         orig = pack_words(*seq)
         patched = bytearray(orig)
         sites = lse_atomic_sites(patched, [(0, len(patched))])

@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
@@ -31,6 +32,8 @@ import nso_asm  # noqa: E402
 import x18_rename  # noqa: E402
 from test_nso_match import image, RET  # noqa: E402
 
+uc: Any = None
+arm: Any = None
 try:
     uc = importlib.import_module('unicorn')
     arm = importlib.import_module('unicorn.arm64_const')
@@ -38,7 +41,6 @@ try:
     UC_GPRS = UC_X + [arm.UC_ARM64_REG_SP]
     HAS_UNICORN = True
 except ImportError:
-    uc = arm = None
     UC_X = []
     UC_GPRS = []
     HAS_UNICORN = False
@@ -439,7 +441,7 @@ class TestLseCasalPeephole(unittest.TestCase):
         ]
         for kw in bad_reg_cases:
             with self.subTest(kw=kw):
-                img = pack_words(*make_cas5(3, **kw))
+                img = pack_words(*make_cas5(3, rn=kw['rn'], rt=kw['rt'], rm=kw['rm'], rnew=kw['rnew'], ws=kw['ws']))
                 self.assertEqual(lse_atomic_sites(img, [(0, len(img))]), [])
 
         # 4. Wrong branch offsets or condition or byte/halfword size

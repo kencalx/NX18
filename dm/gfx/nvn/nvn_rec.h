@@ -748,7 +748,14 @@ static void rec_exec(const rec_t *r) {
         rx_flush(); rx_set(RX_SIGNAL); [g_q4 signalEvent:rec_id(a[0]) value:a[1]]; rx_set(RX_BLOCK); break;
     case RO_FLUSH: rx_flush(); break;
     case RO_Q_BLOCK: rx_flush(); rx_set(RX_RESLOCK); rca_queue_guard(a[1]); rx_set(RX_Q_BLOCK); ((void (^)(void))rec_id(a[0]))(); rx_set(RX_BLOCK); break;   // rca_queue_guard: a sparse mapping update's heap in the set first, as before a queue commit
-    case RO_RE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])]; g_rx_is_render = g_rx_enc != nil; g_rx_is_compute = 0; if (g_rx_enc) rx_re_imp_ensure(g_rx_enc); break;
+    case RO_RE_BEGIN: {
+        MTL4RenderPassDescriptor *pd = rec_id(a[0]);
+        g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:pd];
+        g_rx_is_render = g_rx_enc != nil; g_rx_is_compute = 0;
+        if (a[1]) rp_desc_put(pd);
+        if (g_rx_enc) rx_re_imp_ensure(g_rx_enc);
+        break;
+    }
     case RO_CE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder]; g_rx_is_render = 0; g_rx_is_compute = g_rx_enc != nil; if (g_rx_enc) rx_ce_imp_ensure(g_rx_enc); break;
     case RO_END:
         if (RX_RE_OK(e)) g_rx_re_imp.end(e, g_rx_re_imp.s_end);
@@ -1154,18 +1161,25 @@ static inline void rec_end_fast(void) { g_rec_enc_cur = nil; rec_t *r = rec_put(
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
 - (void)beginCommandBufferWithAllocator:(id)a { rec_put(RO_CB_BEGIN, 1)->a[0] = rec_obj(a); }
 - (void)endCommandBuffer { rec_put(RO_CB_END, 0); }
-- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin(); return rec_enc_take(); }   // copied: the replay may reuse or change the descriptor afterwards
+- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_t *r = rec_put(RO_RE_BEGIN, 1); r->a[0] = rec_obj([d copy]); r->a[1] = 0; if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin(); return rec_enc_take(); }   // copied: the replay may reuse or change the descriptor afterwards
 - (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return rec_enc_take(); }
 @end
 
-// Render pass begin fast path on the current recorded command buffer (copies d for deferred-encode thread safety, PC8 C-02)
-static inline id rec_begin_rp_owned(id cb, MTL4RenderPassDescriptor *d) {
+// Render pass begin fast path on the current recorded command buffer.
+// When transfer == 1, caller hands ownership of a pooled MTL4RenderPassDescriptor directly to RO_RE_BEGIN (zero [d copy]),
+// and the encode thread returns it via rp_desc_put() immediately after renderCommandEncoderWithDescriptor:.
+static inline id rec_begin_rp_pooled(id cb, MTL4RenderPassDescriptor *d, int transfer) {
     if (__builtin_expect(rec_on() && g_rec_cb_cur && cb == g_rec_cb_cur, 1)) {
-        rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]);
+        rec_t *r = rec_put(RO_RE_BEGIN, 1);
+        r->a[0] = rec_obj(transfer ? d : [d copy]);
+        r->a[1] = (uint64_t)(transfer != 0);
         if (__builtin_expect(g_pr_rp > 0, 0)) pr_rp_begin();
         return rec_enc_take();
     }
     return [(id<MTL4CommandBuffer>)cb renderCommandEncoderWithDescriptor:d];
+}
+static inline id rec_begin_rp_owned(id cb, MTL4RenderPassDescriptor *d) {
+    return rec_begin_rp_pooled(cb, d, 0);
 }
 
 // The replay's entry points

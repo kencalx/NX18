@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: reportMissingImports=false
 from __future__ import annotations
 """Train and export Wave 50 Track 4 neural models:
   1. PostAaMppNet: Single-pass inline Metal 4.1 MPPTensorOpsConvolution2d edge anti-aliasing CNN

@@ -739,7 +739,7 @@ class TestW48NdsrFullNativeStatic(unittest.TestCase):
             src,
             re.S,
         )
-        self.assertIsNotNone(m_block)
+        assert m_block is not None
         found = set(re.findall(r'getenv\("(DM_[^"]+)"\)', m_block.group(1)))
         allowed = {"DM_NVN_UP_AUTO", "DM_NVN_UP_TEMPORAL", "DM_UPSCALER"}
         self.assertTrue(
@@ -886,7 +886,7 @@ class TestW48NdsrFullNativeStatic(unittest.TestCase):
         msl_src = MSL_IMAGE_H.read_text(encoding="utf-8", errors="replace")
         self.assertIn("atomic_compare_exchange_strong_explicit(&m->msl_slab_fd", msl_src)
         m_dir = re.search(r"msl_pslab_cache_dir\([^)]*\)\s*\{(.+?)\n\}", msl_src, re.S)
-        self.assertIsNotNone(m_dir)
+        assert m_dir is not None
         dir_body = m_dir.group(1)
         self.assertLess(dir_body.find('getenv("HOME")'), dir_body.find('getenv("TMPDIR")'))
 

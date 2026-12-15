@@ -33,7 +33,6 @@ Darwin ARM64 compiled C harnesses (runs live on sys.platform == 'darwin', both -
 """
 
 from pathlib import Path
-import os
 import re
 import struct
 import subprocess
@@ -387,7 +386,7 @@ class TestW42StaticAndFormatContracts(unittest.TestCase):
             src,
             flags=re.DOTALL,
         )
-        self.assertIsNotNone(m, "guest_file_dirty not found")
+        assert m is not None, "guest_file_dirty not found"
         self.assertNotIn("st_blocks", m.group(0))
         self.assertIn("g_stack_hw", m.group(0))
         self.assertIn("g_as_slices", m.group(0))

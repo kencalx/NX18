@@ -25,9 +25,11 @@ typedef struct {
 static pthread_key_t g_dm_zstd_key;
 static pthread_once_t g_dm_zstd_once = PTHREAD_ONCE_INIT;
 static int g_dm_zstd_key_ok = 0;
+static __thread dm_zstd_tls *t_zstd_fast;
 
 static void dm_zstd_tls_dtor(void *p) {
     dm_zstd_tls *t = (dm_zstd_tls *)p;
+    if (t_zstd_fast == t) t_zstd_fast = NULL;
     if (!t) return;
     if (t->dctx) ZSTD_freeDCtx(t->dctx);
     free(t->cbuf);
@@ -38,9 +40,11 @@ static void dm_zstd_key_init(void) {
     g_dm_zstd_key_ok = (pthread_key_create(&g_dm_zstd_key, dm_zstd_tls_dtor) == 0);
 }
 static inline dm_zstd_tls *dm_zstd_tls_get(void) {
+    dm_zstd_tls *t = t_zstd_fast;
+    if (__builtin_expect(t != NULL, 1)) return t;
     pthread_once(&g_dm_zstd_once, dm_zstd_key_init);
     if (!g_dm_zstd_key_ok) return NULL;
-    dm_zstd_tls *t = (dm_zstd_tls *)pthread_getspecific(g_dm_zstd_key);
+    t = (dm_zstd_tls *)pthread_getspecific(g_dm_zstd_key);
     if (!t) {
         t = (dm_zstd_tls *)calloc(1, sizeof *t);
         if (t && pthread_setspecific(g_dm_zstd_key, t) != 0) {
@@ -48,6 +52,7 @@ static inline dm_zstd_tls *dm_zstd_tls_get(void) {
             return NULL;
         }
     }
+    t_zstd_fast = t;
     return t;
 }
 static inline ZSTD_DCtx *dm_zstd_dctx(void) {

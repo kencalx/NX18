@@ -1030,7 +1030,7 @@ class TestW47FramegenOunceP3Static(unittest.TestCase):
     def test_fg_capture_ndsr_ounce_scaling_invariants(self):
         src = FRAMEGEN_INC.read_text(encoding="utf-8")
         m = re.search(r"static void fg_capture_ndsr\(NvShader \*cs\)\s*\{(.+?)\n\}", src, re.S)
-        self.assertIsNotNone(m, "fg_capture_ndsr not found in nvn_framegen.inc")
+        assert m is not None, "fg_capture_ndsr not found in nvn_framegen.inc"
         body = m.group(1)
         self.assertIn("NSUInteger gx = v[0], gy = v[1], gw = (NSUInteger)v[2] + 1, gh = (NSUInteger)v[3] + 1;", body)
         self.assertIn("__builtin_expect(g_native_scale > 1.0f, 0)", body)

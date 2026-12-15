@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 import shutil
 import struct
-import subprocess
 import tempfile
 import unittest
 from unittest import mock

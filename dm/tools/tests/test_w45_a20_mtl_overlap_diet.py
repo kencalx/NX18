@@ -29,7 +29,6 @@ from pathlib import Path
 import os
 import random
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -865,7 +864,7 @@ class TestW45A20MtlOverlapDietStatic(unittest.TestCase):
         self.assertIn("k == NVN_RB_SBUFP || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ || k == NVN_RB_TBUF || k == NVN_RB_TBUFU || k == NVN_RB_GMEM", src)
         # Step A mid-pass check must precede Step B lw write recording inside ad_draw
         m = re.search(r"static void ad_draw\(NvProg \*pr\)\s*\{(.+?)\n\}", src, re.S)
-        self.assertIsNotNone(m)
+        assert m is not None
         body = m.group(1)
         pos_step_a = body.find("if (g_enc && g_ad_relaxed && !g_ad_flushed")
         pos_step_b = body.find("if (lw) {")

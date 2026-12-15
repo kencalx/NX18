@@ -160,6 +160,7 @@ def write(files, dst, on_progress=None, share=None, compress=None, level=3):
             if use_v2 and n >= ZSTD_MIN:
                 use_d = comp_dict is not None and name.endswith(b'.metallib')
                 c = comp_dict if use_d else comp_plain
+                assert c is not None and zmod is not None
                 packed = c.compress(data, mode=zmod.ZstdCompressor.FLUSH_FRAME)
                 if len(packed) + 4 <= (n * 9) // 10:
                     stored = struct.pack('<I', len(packed)) + packed

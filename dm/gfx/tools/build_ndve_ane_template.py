@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: reportMissingImports=false
 from __future__ import annotations
 """Generate the zero-weight CoreML MIL .mlpackage template header (dm/gfx/nvn/nvn_ndve_ane_tpl.h)
 for Nintendo's 12-layer nn::ndve movie U-Net (960x540x16 -> 480x270x32 -> 240x135x64).
@@ -21,7 +22,6 @@ Usage on macOS 27.3+:
 
 import argparse
 import hashlib
-import shutil
 import tempfile
 from pathlib import Path
 import numpy as np

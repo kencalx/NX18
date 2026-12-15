@@ -56,18 +56,21 @@ _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
 typedef struct {
     uint64_t ent_off;
     uint32_t blk_idx;
-    uint32_t len;
+    uint32_t len;       // valid decoded byte count (prefix length when is_prefix == 1, else full entry/block length)
     uint32_t cap;
+    uint8_t is_prefix;  // 1 = cached streaming prefix (<= ROMFS_ZPREFIX_MAX), 0 = full entry/block
     uint64_t lru;
     uint8_t *data;
 } romfs_zslot;
 
-typedef struct {
-    pthread_mutex_t mu;
+typedef struct romfs_zbucket {
+    _Alignas(128) pthread_mutex_t mu;
     int mu_init;
     uint64_t tick;
     romfs_zslot ways[ROMFS_ZCACHE_WAYS];
 } romfs_zbucket;
+_Static_assert(_Alignof(romfs_zbucket) == 128 && (sizeof(romfs_zbucket) % 128) == 0,
+               "romfs_zbucket must be 128 B aligned for Apple Silicon Shared LL isolation");
 
 typedef struct {
     uint64_t ent_off;
@@ -318,6 +321,7 @@ static const ZSTD_DDict *romfs_image_ddict(romfs_img *m) {
 }
 
 // Look up (ent_off, blk_idx) in the 8-way lock-striped Zstd block cache. Returns 1 on hit and copies [in_blk .. in_blk+copy) into dst.
+// Prefix entries (is_prefix == 1) only hit when the requested range lies completely within s->len.
 static int romfs_zcache_get(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, size_t in_blk, size_t copy, void *dst) {
     if (!__atomic_load_n(&m->zcache_used, __ATOMIC_RELAXED) || __atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED)) return 0;
     romfs_zbucket *b = &m->zcache[((ent_off >> 4) ^ (uint64_t)blk_idx) & (ROMFS_ZCACHE_BUCKETS - 1)];
@@ -325,7 +329,7 @@ static int romfs_zcache_get(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, si
     for (int w = 0; w < ROMFS_ZCACHE_WAYS; w++) {
         romfs_zslot *s = &b->ways[w];
         if (s->data && s->ent_off == ent_off && s->blk_idx == blk_idx) {
-            if (in_blk + copy > s->len) { pthread_mutex_unlock(&b->mu); return 0; }
+            if (in_blk > s->len || copy > (size_t)(s->len - in_blk)) { pthread_mutex_unlock(&b->mu); return 0; }
             s->lru = ++b->tick;
             memcpy(dst, s->data + in_blk, copy);
             pthread_mutex_unlock(&b->mu);
@@ -336,8 +340,10 @@ static int romfs_zcache_get(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, si
     return 0;
 }
 
-// Install a freshly-decompressed block buffer (takes ownership of *data_io, setting *data_io = NULL on adoption).
-static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, uint8_t **data_io, uint32_t len, uint32_t cap) {
+// Install a freshly-decompressed block or prefix buffer (takes ownership of *data_io, setting *data_io = NULL on adoption).
+// If a prefix entry already exists for (ent_off, blk_idx), a full-frame entry or strictly longer prefix replaces it in-place.
+static void romfs_zcache_put_ex(romfs_img *m, uint64_t ent_off, uint32_t blk_idx,
+                                uint8_t **data_io, uint32_t len, uint32_t cap, uint8_t is_prefix) {
     if (!data_io || !*data_io || __atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED)) return;
     romfs_zbucket *b = &m->zcache[((ent_off >> 4) ^ (uint64_t)blk_idx) & (ROMFS_ZCACHE_BUCKETS - 1)];
     pthread_mutex_lock(&b->mu);
@@ -345,6 +351,19 @@ static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, u
     for (int w = 0; w < ROMFS_ZCACHE_WAYS; w++) {
         romfs_zslot *s = &b->ways[w];
         if (s->data && s->ent_off == ent_off && s->blk_idx == blk_idx) {
+            if ((s->is_prefix && !is_prefix) || (s->is_prefix && is_prefix && len > s->len)) {
+                uint8_t *evicted = s->data;
+                uint32_t evicted_cap = s->cap;
+                s->data = *data_io;
+                s->cap = cap;
+                s->len = len;
+                s->is_prefix = is_prefix;
+                s->lru = ++b->tick;
+                *data_io = NULL;
+                pthread_mutex_unlock(&b->mu);
+                if (evicted) dm_zstd_give_blk(evicted, evicted_cap);
+                return;
+            }
             s->lru = ++b->tick;
             pthread_mutex_unlock(&b->mu);
             return;
@@ -358,6 +377,7 @@ static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, u
     v->data = *data_io;
     v->cap = cap;
     v->len = len;
+    v->is_prefix = is_prefix;
     v->ent_off = ent_off;
     v->blk_idx = blk_idx;
     v->lru = ++b->tick;
@@ -365,6 +385,9 @@ static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, u
     __atomic_store_n(&m->zcache_used, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&b->mu);
     if (evicted) dm_zstd_give_blk(evicted, evicted_cap);
+}
+static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, uint8_t **data_io, uint32_t len, uint32_t cap) {
+    romfs_zcache_put_ex(m, ent_off, blk_idx, data_io, len, cap, 0);
 }
 
 static int romfs_zstd_decode_frame(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, size_t dst_len, const ZSTD_DDict *ddict) {
@@ -476,17 +499,22 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
         return 0;
     }
     size_t target = (size_t)off + want;
+    int do_cache = (file_off >= 4 && !__atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED));
+    size_t req = (do_cache && target < 4096u) ? 4096u : target;
     uint32_t out_cap = 0;
-    uint8_t *out_buf = dm_zstd_take_blk((uint32_t)target, &out_cap);
+    uint8_t *out_buf = dm_zstd_take_blk((uint32_t)req, &out_cap);
     if (!out_buf) {
         if (own_ctx) ZSTD_freeDCtx(ctx);
         else dm_zstd_dctx_reset(ctx);
         errno = ENOMEM;
         return 0;
     }
+    size_t out_lim = do_cache
+        ? (out_cap < (uint32_t)ROMFS_ZPREFIX_MAX ? (size_t)out_cap : (size_t)ROMFS_ZPREFIX_MAX)
+        : target;
     const uint8_t *mp = romfs_image_mapped(m, file_off, stored_len);
     if (mp) {
-        ZSTD_outBuffer out = { out_buf, target, 0 };
+        ZSTD_outBuffer out = { out_buf, out_lim, 0 };
         ZSTD_inBuffer in = { mp, stored_len, 0 };
         int ok = 0, err = 0;
         while (out.pos < target) {
@@ -498,8 +526,22 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
         }
         if (own_ctx) ZSTD_freeDCtx(ctx);
         else dm_zstd_dctx_reset(ctx);
-        if (ok) memcpy(dst, out_buf + off, want);
-        dm_zstd_give_blk(out_buf, out_cap);
+        if (ok) {
+            memcpy(dst, out_buf + off, want);
+            if (do_cache && out.pos > 0 && out.pos <= (size_t)ROMFS_ZPREFIX_MAX) {
+                if (out_cap <= (uint32_t)ROMFS_ZPREFIX_MAX) {
+                    romfs_zcache_put_ex(m, file_off - 4, 0, &out_buf, (uint32_t)out.pos, out_cap, 1);
+                } else {
+                    uint8_t *p = (uint8_t *)malloc(out.pos);
+                    if (p) {
+                        memcpy(p, out_buf, out.pos);
+                        romfs_zcache_put_ex(m, file_off - 4, 0, &p, (uint32_t)out.pos, (uint32_t)out.pos, 1);
+                        free(p);
+                    }
+                }
+            }
+        }
+        if (out_buf) dm_zstd_give_blk(out_buf, out_cap);
         if (!ok) errno = err ? err : EIO;
         return ok;
     }
@@ -513,7 +555,7 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
         errno = ENOMEM;
         return 0;
     }
-    ZSTD_outBuffer out = { out_buf, target, 0 };
+    ZSTD_outBuffer out = { out_buf, out_lim, 0 };
     ZSTD_inBuffer in = { in_buf, 0, 0 };
     uint32_t pos_in = 0;
     int ok = 0, err = 0;
@@ -542,8 +584,22 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
     if (own_ctx) ZSTD_freeDCtx(ctx);
     else dm_zstd_dctx_reset(ctx);
     if (in_owned) free(in_buf);
-    if (ok) memcpy(dst, out_buf + off, want);
-    dm_zstd_give_blk(out_buf, out_cap);
+    if (ok) {
+        memcpy(dst, out_buf + off, want);
+        if (do_cache && out.pos > 0 && out.pos <= (size_t)ROMFS_ZPREFIX_MAX) {
+            if (out_cap <= (uint32_t)ROMFS_ZPREFIX_MAX) {
+                romfs_zcache_put_ex(m, file_off - 4, 0, &out_buf, (uint32_t)out.pos, out_cap, 1);
+            } else {
+                uint8_t *p = (uint8_t *)malloc(out.pos);
+                if (p) {
+                    memcpy(p, out_buf, out.pos);
+                    romfs_zcache_put_ex(m, file_off - 4, 0, &p, (uint32_t)out.pos, (uint32_t)out.pos, 1);
+                    free(p);
+                }
+            }
+        }
+    }
+    if (out_buf) dm_zstd_give_blk(out_buf, out_cap);
     if (!ok) errno = err ? err : EIO;
     return ok;
 }
@@ -657,7 +713,9 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
     return -1;
 #else
     if (comp == IMG_ENT_ZSTD || comp == IMG_ENT_ZSTD_DICT) {
-        if (x->b <= (uint64_t)ROMFS_ZBLK_MAX && romfs_zcache_get(m, x->a, 0, (size_t)off, want, buf)) return (ssize_t)want;
+        if (off <= (uint64_t)ROMFS_ZBLK_MAX && want <= (size_t)ROMFS_ZBLK_MAX - (size_t)off &&
+            romfs_zcache_get(m, x->a, 0, (size_t)off, want, buf))
+            return (ssize_t)want;
         const ZSTD_DDict *dd = (comp == IMG_ENT_ZSTD_DICT) ? romfs_image_ddict(m) : NULL;
         if (comp == IMG_ENT_ZSTD_DICT && !dd) { errno = EIO; return -1; }
         if (off == 0 && want == x->b) {
@@ -816,7 +874,16 @@ static romfs_img *romfs_image_open(const char *path) {
     if (dict_size) {
         if (dict_size > ROMFS_ZDICT_MAX || dict_off < hdr_sz || dict_off > ioff || dict_size > ioff - dict_off) goto bad;
     } else if (dict_off) goto bad;
+#ifndef _WIN32
+    {
+        void *mp_img = NULL;
+        if (posix_memalign(&mp_img, 128, sizeof *m) != 0 || !mp_img) { errno = ENOMEM; goto bad; }
+        m = (romfs_img *)mp_img;
+        memset(m, 0, sizeof *m);
+    }
+#else
     if (!(m = calloc(1, sizeof *m))) goto bad;
+#endif
     m->fd = fd;
 #ifdef __APPLE__
     atomic_init(&m->msl_slab_fd, -1);

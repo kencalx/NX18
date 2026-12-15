@@ -269,18 +269,45 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) { pull_pcm(a, dst, n, 0); }
 static int unit_channels(const aout *a, int route) { return a->sink_pcm || a->ch == 6 ? route : a->ch; }
 // A six-channel output on a stereo unit is downmixed with the audio renderer's default Q15 coefficients (hle_audren.c): Core Audio's own 6 → 2 mapping keeps only
 // the front pair, so the center and the back channels would be silent. The queue takes the guest channels in blocks through a stack buffer (no allocation in the real-time callback)
+// Gather ch channels starting at offset off from each 8-channel sink frame into out.
+// On AArch64, stereo gather (ch == 2, off == 6 or 0) deinterleaves 4 frames per iteration via vld4q_u32.
+_Static_assert(DM_AUDIO_SINK_CHANNELS == 8, "vld4q_u32 stereo gather assumes 8 sink channels");
+static void dm_audio_sink_gather_s16(int16_t *out, const int16_t *scratch, unsigned n, int ch, int off) {
+    unsigned i = 0;
+#if defined(__aarch64__)
+    if (ch == 2 && (off == 6 || off == 0) && (((uintptr_t)scratch & 3u) == 0) && (((uintptr_t)out & 3u) == 0)) {
+        if (off == 6) {
+            for (; i + 4 <= n; i += 4, out += 8) {
+                uint32x4x4_t q = vld4q_u32((const uint32_t *)(const void *)(scratch + i * DM_AUDIO_SINK_CHANNELS));
+                vst1q_u32((uint32_t *)(void *)out, q.val[3]);
+            }
+        } else {
+            for (; i + 4 <= n; i += 4, out += 8) {
+                uint32x4x4_t q = vld4q_u32((const uint32_t *)(const void *)(scratch + i * DM_AUDIO_SINK_CHANNELS));
+                vst1q_u32((uint32_t *)(void *)out, q.val[0]);
+            }
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        const int16_t *src = scratch + i * DM_AUDIO_SINK_CHANNELS + off;
+        for (int j = 0; j < ch; j++) *out++ = src[j];
+    }
+}
+
 static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
     if (a->sink_pcm) {
         enum { BLOCK = 128 };
-        int16_t scratch[BLOCK * DM_AUDIO_SINK_CHANNELS], *out = (int16_t *)dst;
-        uint64_t frames = bytes / (sizeof *out * (unsigned)a->dev_ch);
+        _Alignas(16) int16_t scratch[BLOCK * DM_AUDIO_SINK_CHANNELS];
+        int16_t *out = (int16_t *)dst;
+        int ch = a->dev_ch;
+        int off = (ch == 6) ? 0 : 6;
+        uint64_t frames = bytes / (sizeof *out * (unsigned)ch);
         while (frames) {
             unsigned n = frames < BLOCK ? (unsigned)frames : BLOCK;
             pull(a, (uint8_t *)scratch, (uint64_t)n * sizeof scratch[0] * DM_AUDIO_SINK_CHANNELS);
-            for (unsigned i = 0; i < n; i++) {
-                const int16_t *src = scratch + i * DM_AUDIO_SINK_CHANNELS + (a->dev_ch == 6 ? 0 : 6);
-                for (int j = 0; j < a->dev_ch; j++) *out++ = src[j];
-            }
+            dm_audio_sink_gather_s16(out, scratch, n, ch, off);
+            out += (size_t)n * (unsigned)ch;
             frames -= n;
         }
         return;
@@ -1055,12 +1082,65 @@ HLE_FORCE("_ZN2nn5audio22GetAudioInSampleFormatEPKNS0_7AudioInE", "recording sam
 // (main+0xad1310: a started stream is stopped, then purged and closed). Without these the SDK connected to auddmg:u itself and aborted with 0xa99 (sdk+0x221520)
 enum { OS_NONE = 0, OS_STOPPED = 1, OS_STARTED = 2, OS_FLOAT = 5, OS_PCM16 = 2 };
 typedef struct { int32_t format, channels, rate; } os_format;   // nn::audio::StreamFormat, 12 bytes
-typedef struct { uint8_t key[64]; pthread_mutex_t m; os_format fmt; int cap, queued, nblk, state; } ostream;   // key: the AudioOut's object (au_info writes its first 16 bytes)
-typedef struct { aout_buf b; int frames; int16_t pcm[]; } oblock;
+typedef struct { aout_buf b; int frames; int pool_idx; int16_t pcm[]; } oblock;
+enum {
+    OS_POOL_SLOTS = 32,
+    OS_POOL_MAX_BYTES = 16384,
+    OS_POOL_STRIDE = (int)((sizeof(oblock) + OS_POOL_MAX_BYTES + 15u) & ~15u)
+};
+typedef struct {
+    uint8_t key[64];
+    pthread_mutex_t m;
+    os_format fmt;
+    int cap, queued, nblk, state;
+    uint8_t *pool_slab;       // pre-allocated slab of OS_POOL_SLOTS * OS_POOL_STRIDE bytes (0 heap malloc/free in steady state)
+    uint32_t pool_free_mask;  // bit i = 1 means slab slot i is free (protected by o->m)
+} ostream;   // key: the AudioOut's object (au_info writes its first 16 bytes)
 static ostream *os_of(const void *g) { ostream *o = objmap_get(g); if (!o) die("OutputStream %p was not opened by the host", g); return o; }
+static oblock *os_alloc_block(ostream *o, size_t pcm_bytes) {   // under o->m
+    if (pcm_bytes <= OS_POOL_MAX_BYTES && o->pool_free_mask) {
+        int idx = __builtin_ctz(o->pool_free_mask);
+        o->pool_free_mask &= ~(1u << idx);
+        oblock *k = (oblock *)(void *)(o->pool_slab + (size_t)idx * (size_t)OS_POOL_STRIDE);
+        k->pool_idx = idx;
+        return k;
+    }
+    oblock *k = malloc(sizeof *k + pcm_bytes);
+    if (!k) die("OutputStream block malloc");
+    k->pool_idx = -1;
+    return k;
+}
+static void os_free_block(ostream *o, oblock *k) {   // under o->m
+    if (!k) return;
+    if (k->pool_idx >= 0 && k->pool_idx < OS_POOL_SLOTS) {
+        o->pool_free_mask |= (1u << k->pool_idx);
+    } else {
+        free(k);
+    }
+}
 static void os_reclaim(ostream *o) {   // under o->m: the blocks the output played
     aout *a = ao(o->key);
-    aout_buf *b; while ((b = au_pop_released(a, NULL))) { oblock *k = (oblock *)b; o->queued -= k->frames; o->nblk--; free(k); }
+    aout_buf *b; while ((b = au_pop_released(a, NULL))) { oblock *k = (oblock *)b; o->queued -= k->frames; o->nblk--; os_free_block(o, k); }
+}
+// Convert interleaved float32 samples in [-1, 1] to clamped PCM16 (truncation toward zero, NaN -> 0).
+// On AArch64, FCVTZS (vcvtq_s32_f32) truncates toward zero, maps NaN -> 0, and saturates to int32,
+// and SQXTN (vqmovn_s32) saturates int32 to [-32768, 32767] bit-for-bit identically to the scalar loop.
+static void dm_audio_f32_to_s16(int16_t *dst, const float *in, size_t n) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    float32x4_t scale = vdupq_n_f32(32767.0f);
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t f0 = vmulq_f32(vld1q_f32(in + i), scale);
+        float32x4_t f1 = vmulq_f32(vld1q_f32(in + i + 4), scale);
+        int16x8_t r = vqmovn_high_s32(vqmovn_s32(vcvtq_s32_f32(f0)), vcvtq_s32_f32(f1));
+        vst1q_s16(dst + i, r);
+    }
+#endif
+    for (; i < n; i++) {
+        float v = in[i] * 32767.0f;
+        if (isnan(v)) v = 0.0f;
+        dst[i] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
+    }
 }
 enum { VDEV_NAME = 0x100 };   // nn::audio::AudioDeviceName
 static const char VDEV_OUT[] = "AudioVirtualOutput";   // the host's one virtual output device, a name of the host's
@@ -1103,9 +1183,11 @@ static Result os_open(void *g, void *ev, const int32_t *fmt, int frames, void *l
     if ((ch != 1 && ch != 2 && ch != 6) || frames <= 0) return RES_FAIL;
     ostream *o = calloc(1, sizeof *o); if (!o) die("OutputStream calloc");
     pthread_mutex_init(&o->m, NULL); o->fmt = (os_format){f, ch, RATE}; o->cap = frames; o->state = OS_STOPPED;
+    o->pool_slab = malloc((size_t)OS_POOL_SLOTS * (size_t)OS_POOL_STRIDE);
+    o->pool_free_mask = o->pool_slab ? 0xffffffffu : 0u;
     uint8_t param[8] = {0}; *(int32_t *)param = RATE; *(uint16_t *)(param + 4) = (uint16_t)ch;
     Result r = au_open_at(o->key, ev, "OutputStream", param, lr, AU_OUTPUT_STREAM);
-    if (r) { pthread_mutex_destroy(&o->m); free(o); return r; }
+    if (r) { pthread_mutex_destroy(&o->m); free(o->pool_slab); free(o); return r; }
     objmap_put(g, o);
     return RES_OK;
 }
@@ -1179,7 +1261,7 @@ HLE_FORCE_BIG("_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE", "close
     au_stop_at(o->key, NULL);   // every block the output still held comes back as released
     pthread_mutex_lock(&o->m); os_reclaim(o); pthread_mutex_unlock(&o->m);
     au_close(o->key, dm_bigstack_caller(__builtin_return_address(0)));
-    objmap_del(g); pthread_mutex_destroy(&o->m); free(o);
+    objmap_del(g); pthread_mutex_destroy(&o->m); free(o->pool_slab); free(o);
 }
 HLE_FORCE("_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE", "stream state: 0 not open, 1 stopped, 2 started", int, h_os_State, const void *g) {
     ostream *o = objmap_get(g); return o ? o->state : OS_NONE;
@@ -1197,17 +1279,12 @@ HLE_FORCE("_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi", "frame
     pthread_mutex_lock(&o->m); os_reclaim(o);
     if (o->nblk >= QMAX - 1 || frames > o->cap - o->queued) { pthread_mutex_unlock(&o->m); return 0; }   // the game writes only what the free count allows (main+0xad14f0)
     size_t n = (size_t)frames * o->fmt.channels;
-    oblock *k = malloc(sizeof *k + n * 2); if (!k) die("OutputStream block malloc");
+    oblock *k = os_alloc_block(o, n * 2);
     if (o->fmt.format == OS_FLOAT) {
-        const float *in = data;
-        for (size_t i = 0; i < n; i++) {
-            float v = in[i] * 32767.0f;
-            if (isnan(v)) v = 0.0f;
-            k->pcm[i] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
-        }
+        dm_audio_f32_to_s16(k->pcm, (const float *)data, n);
     } else memcpy(k->pcm, data, n * 2);
     k->b.ptr = k->pcm; k->b.cap = k->b.size = n * 2; k->frames = frames;
-    if (!h_au_Append(o->key, &k->b)) { pthread_mutex_unlock(&o->m); free(k); return 0; }
+    if (!h_au_Append(o->key, &k->b)) { os_free_block(o, k); pthread_mutex_unlock(&o->m); return 0; }
     o->queued += frames; o->nblk++;
     pthread_mutex_unlock(&o->m);
     return frames;

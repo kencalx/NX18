@@ -515,7 +515,7 @@ class TestW41DirtySeqlockNeon(unittest.TestCase):
 
         # Extract clean_seqlock_try body and verify exact epoch/live/wseq/last validation
         m_seq = re.search(r"static inline int clean_seqlock_try\([^)]*\)\s*\{(.*?)\n\}", src, re.DOTALL)
-        self.assertIsNotNone(m_seq, "clean_seqlock_try definition must be present")
+        assert m_seq is not None, "clean_seqlock_try definition must be present"
         seq_body = m_seq.group(1)
         self.assertIn("ep0 & 1u", seq_body)
         self.assertIn("&r->live", seq_body)
@@ -529,7 +529,7 @@ class TestW41DirtySeqlockNeon(unittest.TestCase):
 
         # NEON native unsigned 64-bit scan helper (upgraded in W48 from XOR sign-bit flip)
         m_gen = re.search(r"static inline int gen_span_dirty\([^)]*\)\s*\{(.*?)\n\}", src, re.DOTALL)
-        self.assertIsNotNone(m_gen, "gen_span_dirty definition must be present")
+        assert m_gen is not None, "gen_span_dirty definition must be present"
         gen_body = m_gen.group(1)
         self.assertIn("vld1q_u64", gen_body)
         self.assertIn("vcgtq_u64", gen_body)
@@ -544,7 +544,7 @@ class TestW41DirtySeqlockNeon(unittest.TestCase):
             "nvn_dirty_since_last",
         ):
             m_fn = re.search(rf"{fn_name}\s*\([^)]*\)\s*\{{(.*?)\n\}}", src, re.DOTALL)
-            self.assertIsNotNone(m_fn, f"{fn_name} definition must be present")
+            assert m_fn is not None, f"{fn_name} definition must be present"
             body = m_fn.group(1)
             if fn_name == "range_dirty":
                 self.assertIn("&r->last", body)
@@ -561,7 +561,7 @@ class TestW41DirtySeqlockNeon(unittest.TestCase):
         gen_stores = re.findall(r"atomic_store[^(]*\(\s*&[A-Za-z0-9_>-]*\bgen\[", src)
         self.assertEqual(len(gen_stores), 1, f"Expected exactly 1 runtime atomic_store to gen[], found: {gen_stores}")
         m_stamp = re.search(r"static void stamp_page\([^)]*\)\s*\{(.*?)\n\}", src, re.DOTALL)
-        self.assertIsNotNone(m_stamp)
+        assert m_stamp is not None
         stamp_body = m_stamp.group(1)
         idx_gen = stamp_body.index("r->gen[p]")
         idx_last = stamp_body.index("last_max(r, g)")

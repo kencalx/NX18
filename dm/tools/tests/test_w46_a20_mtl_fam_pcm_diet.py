@@ -752,11 +752,11 @@ class TestW46A20MtlFamPcmDietStatic(unittest.TestCase):
         self.assertNotIn("pcm_scratch_rp", src)
         # attach_kind delegates to attach_kind_raw
         m_ak = re.search(r"static void attach_kind\(MTLRenderPassAttachmentDescriptor \*a[^{]+\{(.+?)\n\}", src, re.S)
-        self.assertIsNotNone(m_ak)
+        assert m_ak is not None
         self.assertIn("attach_kind_raw(&ar, t, v, has_v, att_kind);", m_ak.group(1))
         # pcm_run uses attach_kind_raw and reuses ar0 under Ultrawide
         m_pcm = re.search(r"static int pcm_run\(NvProg \*pr[^{]+\{(.+?)\n\}", src, re.S)
-        self.assertIsNotNone(m_pcm)
+        assert m_pcm is not None
         pcm_body = m_pcm.group(1)
         self.assertIn("attach_kind_raw(&ar0,", pcm_body)
         self.assertIn("if (i == 0 && have_ar0) ar = ar0;", pcm_body)
@@ -770,7 +770,7 @@ class TestW46A20MtlFamPcmDietStatic(unittest.TestCase):
         # 1 definition + 2 call sites (res_trickle & gmem_map_at)
         self.assertGreaterEqual(len(calls), 3, f"Expected definition + 2 callers, got {len(calls)}")
         m_tr = re.search(r"static void res_trickle\(void\)\s*\{(.+?)\n\}", src, re.S)
-        self.assertIsNotNone(m_tr)
+        assert m_tr is not None
         tr_body = m_tr.group(1)
         self.assertIn("NVN_MEMORY_POOL_FLAGS_SHADER_CODE", tr_body)
         self.assertIn("addr_span_in(p->lo, p->hi, &alo, &ahi)", tr_body)

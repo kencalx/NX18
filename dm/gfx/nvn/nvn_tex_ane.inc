@@ -772,6 +772,7 @@ static int tex_ane_budget_ok(uint64_t add_bytes) {
     return 1;
 }
 
+// Default 0 on all platforms (1 opt-in via DM_TEX_ANE=1; see docs/env_switches.tsv).
 static int tex_ane_on(void) {
     static int v = -1;
     if (v >= 0) return v;

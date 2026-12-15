@@ -637,85 +637,149 @@ static inline void aa_mpp_store_pad(texture2d<float, access::write> dst, constan
     }
 }
 
-kernel void cmaa2_mpp_aa(
+static inline half aa_mpp_sqrt_luma(float3 rgb) {
+    half3 sq = sqrt(clamp(half3(rgb), half3(0.0h), half3(1.0h)));
+    return sq.x * 0.299h + sq.y * 0.587h + sq.z * 0.114h;
+}
+
+// CMAA2-grade 1-px adjacent luma step with 4-neighbor local contrast subtraction + orthogonal 2-edge / high-step gate.
+// Smooth linear/curved gradients cancel via (h_max - h_min) and local contrast subtraction, culling ~85-90% of tiles while
+// preserving silhouette diagonals, shallow Z-edges, and high-contrast edges.
+static inline bool aa_mpp_edge_pixel(half lc, half ll, half lr, half lt, half lb) {
+    half el = abs(lc - ll);
+    half er = abs(lc - lr);
+    half et = abs(lc - lt);
+    half eb = abs(lc - lb);
+    half h_min = min(el, er), h_max = max(el, er);
+    half v_min = min(et, eb), v_max = max(et, eb);
+    half loc = 0.25h * (h_min + v_min);
+    half hc = max(0.0h, (h_max - h_min) - loc);
+    half vc = max(0.0h, (v_max - v_min) - loc);
+    return (hc >= 0.045h && vc >= 0.045h) || (max(hc, vc) >= 0.12h);
+}
+
+struct AaMppIndirectArgs {
+    atomic_uint x;
+    uint y;
+    uint z;
+    uint pad;
+};
+
+kernel void cmaa2_mpp_clear_args(device uint *args [[buffer(0)]]) {
+    args[0] = 0u;
+    args[1] = 1u;
+    args[2] = 1u;
+    args[3] = 0u;
+}
+
+// Pass 1 (2-pass compact indirect PostAaMppNet): 16x16 block = four 8x8 tiles (128 threads = 4 simdgroups, 648 B TG SRAM).
+// Each simdgroup (32 lanes, 2 pixels/lane) independently classifies one 8x8 tile with a single simd_any() and 1 TG barrier.
+// Flat/gradient 8x8 tiles write directly to dst and exit; active edge 8x8 tiles compact into tile_ids[] and bump indirect_args.x.
+kernel void cmaa2_mpp_classify(
     texture2d<float, access::read> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
     constant AaMppParams &p [[buffer(0)]],
-    device half *w_buf [[buffer(1)]],
+    device AaMppIndirectArgs *ind_args [[buffer(1)]],
+    device uint *tile_ids [[buffer(2)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint li [[thread_index_in_threadgroup]],
     uint si [[simdgroup_index_in_threadgroup]],
-    uint sl [[thread_index_in_simdgroup]],
-    uint nsg [[simdgroups_per_threadgroup]]) {
+    uint sl [[thread_index_in_simdgroup]]) {
     const int iw = int(p.size.x), ih = int(p.size.y);
-    const int tx0 = int(tg.x) * 8, ty0 = int(tg.y) * 8;
-    if (tx0 >= iw || ty0 >= ih) return;
+    const int bx0 = int(tg.x) * 16, by0 = int(tg.y) * 16;
+    if (bx0 >= iw || by0 >= ih) return;
 
-    // Threadgroup SRAM (~14.8 KB; h1_tg padded to 16 rows x 16 cols so execution_simdgroups<4> never overreads)
-    threadgroup half4 tg_rgb[14][14];
-    threadgroup half tg_luma[14][14];
-    threadgroup half in_tg[12 * 16 * 6];
-    threadgroup half h1_tg[16 * 16 * 16];
-    threadgroup half h2_tg[8 * 8 * 16];
-    threadgroup half tg_c1b[16];
-    threadgroup half tg_head[67];   // 16 c2b + 48 c3w + 3 c3b
-    threadgroup uint tg_edge[8];
+    threadgroup half tg_luma[18][18];   // 648 bytes (< 1 KiB TG SRAM)
 
-    // 1. Load 14x14 halo [tx0-3..tx0+10] x [ty0-3..ty0+10] clamped to crop [p.origin, p.origin + p.size - 1]
-    for (uint idx = li; idx < 14u * 14u; idx += 128u) {
-        uint ly = idx / 14u;
-        uint lx = idx - ly * 14u;
-        int gx = clamp(tx0 - 3 + int(lx), 0, iw - 1);
-        int gy = clamp(ty0 - 3 + int(ly), 0, ih - 1);
-        float4 c = src.read(uint2(p.origin.x + uint(gx), p.origin.y + uint(gy)));
-        tg_rgb[ly][lx] = half4(c);
-        float3 sq = sqrt(clamp(c.xyz, float3(0.0f), float3(1.0f)));
-        tg_luma[ly][lx] = half(sq.x * 0.299f + sq.y * 0.587f + sq.z * 0.114f);
-    }
-    if (li < 67u) {
-        tg_head[li] = w_buf[3184u + li];
-    } else if (li >= 67u && li < 83u) {
-        tg_c1b[li - 67u] = w_buf[864u + (li - 67u)];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Each simdgroup si (0..3) owns one 8x8 sub-tile (sub_x, sub_y); each lane sl (0..31) owns 2 rows (ry0, ry0 + 4)
+    const uint sub_x = si & 1u;
+    const uint sub_y = si >> 1u;
+    const uint lx = (sub_x << 3u) + (sl & 7u);
+    const uint ly0 = (sub_y << 3u) + (sl >> 3u);
+    const uint ly1 = ly0 + 4u;
 
-    // 2. Flat-tile early-out: check 3x3 sqrt-luma range across 8x8 interior on lanes 0..63
-    const uint p_id = li & 63u;
-    const uint tile_lx = p_id & 7u;
-    const uint tile_ly = p_id >> 3u;
-    const int tile_gx = tx0 + int(tile_lx);
-    const int tile_gy = ty0 + int(tile_ly);
-    const bool tile_valid = (tile_gx < iw && tile_gy < ih);
-    bool my_edge = false;
-    if (li < 64u && tile_valid) {
-        uint cy = tile_ly + 3u;
-        uint cx = tile_lx + 3u;
-        half mn = tg_luma[cy][cx], mx = mn;
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                half lv = tg_luma[uint(int(cy) + dy)][uint(int(cx) + dx)];
-                mn = min(mn, lv);
-                mx = max(mx, lv);
-            }
+    const int gx = bx0 + int(lx);
+    const int gy0 = by0 + int(ly0);
+    const int gy1 = by0 + int(ly1);
+    const bool v0 = (gx < iw && gy0 < ih);
+    const bool v1 = (gx < iw && gy1 < ih);
+
+    // Load 2 interior pixels per lane into registers + tg_luma[1..16][1..16]
+    int cgx = clamp(gx, 0, iw - 1);
+    float4 c0 = src.read(uint2(p.origin.x + uint(cgx), p.origin.y + uint(clamp(gy0, 0, ih - 1))));
+    float4 c1 = src.read(uint2(p.origin.x + uint(cgx), p.origin.y + uint(clamp(gy1, 0, ih - 1))));
+    tg_luma[ly0 + 1u][lx + 1u] = aa_mpp_sqrt_luma(c0.xyz);
+    tg_luma[ly1 + 1u][lx + 1u] = aa_mpp_sqrt_luma(c1.xyz);
+
+    // Load 68-pixel 1-px border ring of 18x18 neighborhood (lanes 0..67)
+    if (li < 68u) {
+        uint ry, rx;
+        if (li < 18u) {
+            ry = 0u; rx = li;
+        } else if (li < 36u) {
+            ry = 17u; rx = li - 18u;
+        } else if (li < 52u) {
+            ry = 1u + (li - 36u); rx = 0u;
+        } else {
+            ry = 1u + (li - 52u); rx = 17u;
         }
-        my_edge = (float(mx - mn) >= 0.035f);
+        int bgx = clamp(bx0 - 1 + int(rx), 0, iw - 1);
+        int bgy = clamp(by0 - 1 + int(ry), 0, ih - 1);
+        float4 cb = src.read(uint2(p.origin.x + uint(bgx), p.origin.y + uint(bgy)));
+        tg_luma[ry][rx] = aa_mpp_sqrt_luma(cb.xyz);
     }
-    bool sg_edge = simd_any(my_edge);
-    if (sl == 0u && si < 8u) tg_edge[si] = sg_edge ? 1u : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint any_edge = tg_edge[0];
-    for (uint s = 1u; s < nsg && s < 8u; s++) any_edge |= tg_edge[s];
-    if (any_edge == 0u) {
-        if (li < 64u && tile_valid) {
-            float4 c = float4(tg_rgb[tile_ly + 3u][tile_lx + 3u]);
-            float3 rgb = c.xyz;
+
+    // Single-simdgroup edge test + 1-cycle simd_any() per 8x8 tile (zero second barrier, zero tg_edge SRAM)
+    bool my_edge = false;
+    if (v0) {
+        uint cy = ly0 + 1u, cx = lx + 1u;
+        my_edge = aa_mpp_edge_pixel(
+            tg_luma[cy][cx], tg_luma[cy][cx - 1u], tg_luma[cy][cx + 1u],
+            tg_luma[cy - 1u][cx], tg_luma[cy + 1u][cx]);
+    }
+    if (!my_edge && v1) {
+        uint cy = ly1 + 1u, cx = lx + 1u;
+        my_edge = aa_mpp_edge_pixel(
+            tg_luma[cy][cx], tg_luma[cy][cx - 1u], tg_luma[cy][cx + 1u],
+            tg_luma[cy - 1u][cx], tg_luma[cy + 1u][cx]);
+    }
+    const uint tx = (tg.x << 1u) + sub_x;
+    const uint ty = (tg.y << 1u) + sub_y;
+    if (int(tx * 8u) >= iw || int(ty * 8u) >= ih) return;
+
+    if (!simd_any(my_edge)) {
+        if (v0) {
+            float3 rgb = c0.xyz;
             if (CONVERT) rgb = float3(aa_mpp_lin_to_srgb(rgb.x), aa_mpp_lin_to_srgb(rgb.y), aa_mpp_lin_to_srgb(rgb.z));
-            aa_mpp_store_pad(dst, p, uint2(uint(tile_gx), uint(tile_gy)), float4(rgb, c.w));
+            aa_mpp_store_pad(dst, p, uint2(uint(gx), uint(gy0)), float4(rgb, c0.w));
+        }
+        if (v1) {
+            float3 rgb = c1.xyz;
+            if (CONVERT) rgb = float3(aa_mpp_lin_to_srgb(rgb.x), aa_mpp_lin_to_srgb(rgb.y), aa_mpp_lin_to_srgb(rgb.z));
+            aa_mpp_store_pad(dst, p, uint2(uint(gx), uint(gy1)), float4(rgb, c1.w));
         }
         return;
     }
+    if (sl == 0u) {
+        uint slot = atomic_fetch_add_explicit(&ind_args->x, 1u, memory_order_relaxed);
+        tile_ids[slot] = (tx & 0xFFFFu) | ((ty & 0xFFFFu) << 16u);
+    }
+}
 
-    // 3. Pack 6-channel NHWC input [12x16x6] (valid 12x12 covers [tx0-2..tx0+9] x [ty0-2..ty0+9], cols 12..15 zero)
+static inline void aa_mpp_run_tile(
+    texture2d<float, access::write> dst,
+    constant AaMppParams &p,
+    device half *w_buf,
+    threadgroup half4 tg_rgb[14][14],
+    threadgroup half tg_luma[14][14],
+    threadgroup half *in_tg,
+    threadgroup half *h1_tg,
+    threadgroup half *tg_c1b,
+    threadgroup half *tg_head,
+    int tx0, int ty0, int iw, int ih,
+    uint li) {
+    // 1. Pack 6-channel NHWC input [12x16x6] (valid 12x12 covers [tx0-2..tx0+9] x [ty0-2..ty0+9], cols 12..15 zero)
     for (uint idx = li; idx < 12u * 16u; idx += 128u) {
         uint ly = idx >> 4u;
         uint lx = idx & 15u;
@@ -751,7 +815,7 @@ kernel void cmaa2_mpp_aa(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 4. MPP Layer 1: Conv2d 6->16, 3x3, stride 1, [12x16x6] -> [10x16x16] (valid 10x10)
+    // 2. MPP Layer 1: Conv2d 6->16, 3x3, stride 1, [12x16x6] -> [10x16x16] (valid 10x10)
     auto t_in = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
         in_tg, dextents<int, 4>(6, 16, 12, 1));
     auto t_w1 = tensor<device half, dextents<int, 4>, tensor_inline>(
@@ -774,7 +838,7 @@ kernel void cmaa2_mpp_aa(
     op1.run(t_in, t_w1, t_h1);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Add c1.bias + SiLU on valid 10x10 and zero guard cols 10..15 + guard rows 10..15
+    // Add c1.bias + SiLU (fast::exp) on valid 10x10 and zero guard cols 10..15 + guard rows 10..15
     for (uint idx = li; idx < 16u * 16u * 16u; idx += 128u) {
         uint p_idx = idx >> 4u;
         uint ch = idx & 15u;
@@ -782,14 +846,15 @@ kernel void cmaa2_mpp_aa(
         uint lx = p_idx & 15u;
         if (ly < 10u && lx < 10u) {
             float v = float(h1_tg[idx]) + float(tg_c1b[ch]);
-            h1_tg[idx] = half(v / (1.0f + exp(-v)));
+            h1_tg[idx] = half(v / (1.0f + fast::exp(-v)));
         } else {
             h1_tg[idx] = 0.0h;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 5. MPP Layer 2: Conv2d 16->16, 3x3, stride 1, [16x16x16] (10 valid + 6 zero guard rows) -> [8x8x16]
+    // 3. MPP Layer 2: Conv2d 16->16, 3x3, stride 1, [16x16x16] -> [8x8x16] aliased onto in_tg (-2 KB TG SRAM)
+    threadgroup half *h2_tg = in_tg;
     auto t_h1_pad = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
         h1_tg, dextents<int, 4>(16, 16, 16, 1));
     auto t_w2 = tensor<device half, dextents<int, 4>, tensor_inline>(
@@ -812,20 +877,35 @@ kernel void cmaa2_mpp_aa(
     op2.run(t_h1_pad, t_w2, t_h2);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 6. Fused c2.bias + SiLU + 1x1 c3 residual + conservative 3x3 RGB clamp + CONVERT + FX_PAD on lanes 0..63
-    if (li < 64u && tile_valid) {
-        uint hbase = p_id * 16u;
-        float dr = float(tg_head[64u]);
-        float dg = float(tg_head[65u]);
-        float db = float(tg_head[66u]);
-        for (uint ci = 0u; ci < 16u; ci++) {
-            float h = float(h2_tg[hbase + ci]) + float(tg_head[ci]);
-            float a = h / (1.0f + exp(-h));
+    // 4. Fused c2.bias + SiLU (fast::exp) + 1x1 c3 residual parallelized across all 128 lanes
+    // Adjacent lanes (2*p, 2*p+1) split the 16 channels 8+8 and reduce via simd_shuffle_xor(1) with 0 SRAM/barriers.
+    const uint p_id = li >> 1u;
+    const uint lane_half = li & 1u;
+    const uint tile_lx = p_id & 7u;
+    const uint tile_ly = p_id >> 3u;
+    const int tile_gx = tx0 + int(tile_lx);
+    const int tile_gy = ty0 + int(tile_ly);
+    const bool tile_valid = (tile_gx < iw && tile_gy < ih);
+
+    const uint hbase = p_id * 16u + lane_half * 8u;
+    const uint c_off = lane_half * 8u;
+    float dr = 0.0f, dg = 0.0f, db = 0.0f;
+    if (tile_valid) {
+        for (uint k = 0u; k < 8u; k++) {
+            uint ci = c_off + k;
+            float h = float(h2_tg[hbase + k]) + float(tg_head[ci]);
+            float a = h / (1.0f + fast::exp(-h));
             dr += a * float(tg_head[16u + ci]);
             dg += a * float(tg_head[32u + ci]);
             db += a * float(tg_head[48u + ci]);
         }
-        float3 delta = float3(dr, dg, db);
+    }
+    dr += simd_shuffle_xor(dr, 1u);
+    dg += simd_shuffle_xor(dg, 1u);
+    db += simd_shuffle_xor(db, 1u);
+
+    if (lane_half == 0u && tile_valid) {
+        float3 delta = float3(dr + float(tg_head[64u]), dg + float(tg_head[65u]), db + float(tg_head[66u]));
         if (!isfinite(delta.x) || !isfinite(delta.y) || !isfinite(delta.z)) delta = float3(0.0f);
         if (EXTRA_SHARP) delta *= 0.72f;
 
@@ -844,5 +924,139 @@ kernel void cmaa2_mpp_aa(
         if (CONVERT) rgb = float3(aa_mpp_lin_to_srgb(rgb.x), aa_mpp_lin_to_srgb(rgb.y), aa_mpp_lin_to_srgb(rgb.z));
         aa_mpp_store_pad(dst, p, uint2(uint(tile_gx), uint(tile_gy)), float4(rgb, c0.w));
     }
+}
+
+kernel void cmaa2_mpp_aa(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant AaMppParams &p [[buffer(0)]],
+    device half *w_buf [[buffer(1)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint li [[thread_index_in_threadgroup]],
+    uint si [[simdgroup_index_in_threadgroup]],
+    uint sl [[thread_index_in_simdgroup]],
+    uint nsg [[simdgroups_per_threadgroup]]) {
+    const int iw = int(p.size.x), ih = int(p.size.y);
+    const int tx0 = int(tg.x) * 8, ty0 = int(tg.y) * 8;
+    if (tx0 >= iw || ty0 >= ih) return;
+
+    // Threadgroup SRAM (~12.3 KB; h2_tg aliases in_tg; h1_tg padded to 16 rows x 16 cols so execution_simdgroups<4> never overreads)
+    threadgroup half4 tg_rgb[14][14];
+    threadgroup half tg_luma[14][14];
+    threadgroup half in_tg[12 * 16 * 6];
+    threadgroup half h1_tg[16 * 16 * 16];
+    threadgroup half tg_c1b[16];
+    threadgroup half tg_head[67];   // 16 c2b + 48 c3w + 3 c3b
+    threadgroup uint tg_edge[8];
+
+    // Stage 1: Load 10x10 interior [tx0-1..tx0+8] x [ty0-1..ty0+8] into tg_rgb/tg_luma[2..11][2..11]
+    if (li < 100u) {
+        uint iy = li / 10u;
+        uint ix = li - iy * 10u;
+        int gx = clamp(tx0 - 1 + int(ix), 0, iw - 1);
+        int gy = clamp(ty0 - 1 + int(iy), 0, ih - 1);
+        float4 c = src.read(uint2(p.origin.x + uint(gx), p.origin.y + uint(gy)));
+        tg_rgb[iy + 2u][ix + 2u] = half4(c);
+        tg_luma[iy + 2u][ix + 2u] = aa_mpp_sqrt_luma(c.xyz);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Flat-tile early-out across 8x8 interior on lanes 0..63
+    const uint p_id = li & 63u;
+    const uint tile_lx = p_id & 7u;
+    const uint tile_ly = p_id >> 3u;
+    const int tile_gx = tx0 + int(tile_lx);
+    const int tile_gy = ty0 + int(tile_ly);
+    const bool tile_valid = (tile_gx < iw && tile_gy < ih);
+    bool my_edge = false;
+    if (li < 64u && tile_valid) {
+        uint cy = tile_ly + 3u;
+        uint cx = tile_lx + 3u;
+        my_edge = aa_mpp_edge_pixel(
+            tg_luma[cy][cx], tg_luma[cy][cx - 1u], tg_luma[cy][cx + 1u],
+            tg_luma[cy - 1u][cx], tg_luma[cy + 1u][cx]);
+    }
+    bool sg_edge = simd_any(my_edge);
+    if (sl == 0u && si < 8u) tg_edge[si] = sg_edge ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint any_edge = tg_edge[0];
+    for (uint s = 1u; s < nsg && s < 8u; s++) any_edge |= tg_edge[s];
+    if (any_edge == 0u) {
+        if (li < 64u && tile_valid) {
+            float4 c = float4(tg_rgb[tile_ly + 3u][tile_lx + 3u]);
+            float3 rgb = c.xyz;
+            if (CONVERT) rgb = float3(aa_mpp_lin_to_srgb(rgb.x), aa_mpp_lin_to_srgb(rgb.y), aa_mpp_lin_to_srgb(rgb.z));
+            aa_mpp_store_pad(dst, p, uint2(uint(tile_gx), uint(tile_gy)), float4(rgb, c.w));
+        }
+        return;
+    }
+
+    // Stage 2: Load remaining 96 outer 2-px ring pixels + weights for active edge tiles
+    if (li < 96u) {
+        uint ly, lx;
+        if (li < 28u) {
+            ly = li / 14u; lx = li - ly * 14u;
+        } else if (li < 56u) {
+            uint k = li - 28u; ly = 12u + (k / 14u); lx = k - (k / 14u) * 14u;
+        } else if (li < 76u) {
+            uint k = li - 56u; ly = 2u + (k >> 1u); lx = k & 1u;
+        } else {
+            uint k = li - 76u; ly = 2u + (k >> 1u); lx = 12u + (k & 1u);
+        }
+        int gx = clamp(tx0 - 3 + int(lx), 0, iw - 1);
+        int gy = clamp(ty0 - 3 + int(ly), 0, ih - 1);
+        float4 c = src.read(uint2(p.origin.x + uint(gx), p.origin.y + uint(gy)));
+        tg_rgb[ly][lx] = half4(c);
+        tg_luma[ly][lx] = aa_mpp_sqrt_luma(c.xyz);
+    }
+    if (li < 67u) {
+        tg_head[li] = w_buf[3184u + li];
+    } else if (li < 83u) {
+        tg_c1b[li - 67u] = w_buf[864u + (li - 67u)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    aa_mpp_run_tile(dst, p, w_buf, tg_rgb, tg_luma, in_tg, h1_tg, tg_c1b, tg_head, tx0, ty0, iw, ih, li);
+}
+
+// Pass 2 (2-pass compact indirect PostAaMppNet): indirect 1D dispatch over active tiles only (128 threads/TG, ~12.3 KB TG SRAM).
+kernel void cmaa2_mpp_aa_indirect(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant AaMppParams &p [[buffer(0)]],
+    device half *w_buf [[buffer(1)]],
+    device const uint *tile_ids [[buffer(2)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint li [[thread_index_in_threadgroup]]) {
+    const uint packed = tile_ids[tg_idx];
+    const int iw = int(p.size.x), ih = int(p.size.y);
+    const int tx0 = int(packed & 0xFFFFu) * 8;
+    const int ty0 = int(packed >> 16u) * 8;
+    if (tx0 >= iw || ty0 >= ih) return;
+
+    threadgroup half4 tg_rgb[14][14];
+    threadgroup half tg_luma[14][14];
+    threadgroup half in_tg[12 * 16 * 6];
+    threadgroup half h1_tg[16 * 16 * 16];
+    threadgroup half tg_c1b[16];
+    threadgroup half tg_head[67];
+
+    for (uint idx = li; idx < 14u * 14u; idx += 128u) {
+        uint ly = idx / 14u;
+        uint lx = idx - ly * 14u;
+        int gx = clamp(tx0 - 3 + int(lx), 0, iw - 1);
+        int gy = clamp(ty0 - 3 + int(ly), 0, ih - 1);
+        float4 c = src.read(uint2(p.origin.x + uint(gx), p.origin.y + uint(gy)));
+        tg_rgb[ly][lx] = half4(c);
+        tg_luma[ly][lx] = aa_mpp_sqrt_luma(c.xyz);
+    }
+    if (li < 67u) {
+        tg_head[li] = w_buf[3184u + li];
+    } else if (li < 83u) {
+        tg_c1b[li - 67u] = w_buf[864u + (li - 67u)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    aa_mpp_run_tile(dst, p, w_buf, tg_rgb, tg_luma, in_tg, h1_tg, tg_c1b, tg_head, tx0, ty0, iw, ih, li);
 }
 #endif

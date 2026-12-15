@@ -32,7 +32,6 @@ static fmt_t fmt_of(int f) {
 
 int nvn_fmt_bpb(int f, int *bw, int *bh) { fmt_t t = fmt_of(f); if (bw) *bw = t.bw; if (bh) *bh = t.bh; return t.bpb; }
 
-static uint32_t mip(uint32_t s, unsigned l) { if (l >= 32) return 1; s >>= l; return s ? s : 1; }
 static uint32_t blk(uint32_t s, uint32_t b) { return (uint32_t)(((uint64_t)s + b - 1) / b); }
 static uint64_t mip64(uint64_t s, unsigned l) { if (l >= 64) return 1; s >>= l; return s ? s : 1; }
 static uint64_t blk64(uint64_t s, uint32_t b) { return (s + b - 1) / b; }
@@ -100,9 +99,9 @@ static int sparse_tile_d3(unsigned bpb) { return bpb == 1 || bpb == 2 ? 5 : bpb 
 static unsigned tile_shape_h(const nvn_texdesc *d, unsigned dpl, fmt_t t, unsigned tileH) {
     return dpl == 2 && !d->pkg_layout && sparse_tile_h(t.bpb) >= 0 ? (unsigned)sparse_tile_h(t.bpb) : tileH;
 }
-// Offset of level `level` from the start of its layer, and the GOB columns it is laid out with (*gobs, may be NULL)
+// Offset of level `level` from the start of its layer, plus optional GOB columns (*gobs) and effective per-level block height / depth (*out_th / *out_td)
 static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
-                           unsigned tileH, unsigned tileD, fmt_t t, uint32_t *gobs) {
+                           unsigned tileH, unsigned tileD, fmt_t t, uint32_t *gobs, unsigned *out_th, unsigned *out_td) {
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
     unsigned sh = tile_shape_h(d, dpl, t, tileH);
     unsigned pw = packaged_width_log2(d);
@@ -119,19 +118,26 @@ static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, u
         uint64_t wg = (lwb + 63) / 64, hg = (lh + 7) / 8;
         tiled = tiled && lwb >= (uint64_t)tw * 64 && lh >= (8ull << sh) && ld >= (1ull << tileD);
         if (tiled) wg = (wg + tw - 1) / tw * tw;
-        if (i == level) { if (gobs) *gobs = wg > UINT32_MAX ? UINT32_MAX : (uint32_t)wg; return off; }
+        if (i == level) {
+            if (gobs) *gobs = wg > UINT32_MAX ? UINT32_MAX : (uint32_t)wg;
+            if (out_th) *out_th = th;
+            if (out_td) *out_td = td;
+            return off;
+        }
         uint64_t ht = (hg + (1ull << th) - 1) >> th, dt = (ld + (1ull << td) - 1) >> td;
         uint64_t lvl_sz = (wg * ht * dt) << (9 + th + td);
         if (i >= 34 && !tiled && level > i) {
             off += (uint64_t)(level - i) * lvl_sz;
             if (gobs) *gobs = wg > UINT32_MAX ? UINT32_MAX : (uint32_t)wg;
+            if (out_th) *out_th = th;
+            if (out_td) *out_td = td;
             return off;
         }
         off += lvl_sz;
     }
 }
 static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
-    return level_walk(d, level, dpl, w, h, z, tileH, tileD, t, 0);
+    return level_walk(d, level, dpl, w, h, z, tileH, tileD, t, 0, 0, 0);
 }
 // Bytes of one layer (all levels): a sparse texture's whole 64 KB tiles, a layered texture's layer aligned to its block (to its whole block times the width alignment of a packaged layout with one)
 static uint64_t layer_bytes(const nvn_texdesc *d, unsigned dpl, int layered, uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
@@ -148,6 +154,23 @@ static uint64_t layer_bytes(const nvn_texdesc *d, unsigned dpl, int layered, uin
         if (ls != g << sh) ls = (g + 1) << sh;
     }
     return ls;
+}
+
+static void pick_base_tiles(const nvn_texdesc *d, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
+                            uint32_t sx, uint32_t sy, fmt_t t, unsigned *out_th, unsigned *out_td) {
+    unsigned tileH = 0, tileD = 0;
+    if (d->pkg_layout) {                                              // packaged byte 0: low nibble block height, high nibble block depth
+        unsigned pl = (unsigned)(d->pkg_layout - 1) & 0xff;
+        if (dpl >= 2) tileH = pl & 0xf;
+        if (dpl == 3) tileD = pl >> 4;
+    } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 && blk64((uint64_t)w * sx, t.bw) * t.bpb >= (uint64_t)(128u >> sparse_tile_h(t.bpb)) * 64
+               && blk64((uint64_t)h * sy, t.bh) >= (8ull << sparse_tile_h(t.bpb))) tileH = (unsigned)sparse_tile_h(t.bpb);
+    else if (dpl == 3 && sparse_of(d) && sparse_tile_h3(t.bpb) >= 0 && blk64((uint64_t)w * sx, t.bw) * t.bpb >= (uint64_t)(128u >> (sparse_tile_h3(t.bpb) + sparse_tile_d3(t.bpb))) * 64
+             && blk64((uint64_t)h * sy, t.bh) >= (8ull << sparse_tile_h3(t.bpb)) && z >= 1u << sparse_tile_d3(t.bpb)) { tileH = (unsigned)sparse_tile_h3(t.bpb); tileD = (unsigned)sparse_tile_d3(t.bpb); }
+    else if (dpl == 2) { uint64_t ah = blk64((uint64_t)h * sy, t.bh), gobs = (ah * 3) / 16; tileH = pick_tile(gobs > UINT32_MAX ? UINT32_MAX : (uint32_t)gobs); }
+    else if (dpl == 3) { uint64_t zg = (uint64_t)z + z / 2; tileD = pick_tile(zg > UINT32_MAX ? UINT32_MAX : (uint32_t)zg); }
+    *out_th = tileH;
+    *out_td = tileD;
 }
 
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
@@ -171,16 +194,7 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
         return;
     }
     unsigned tileH = 0, tileD = 0;
-    if (d->pkg_layout) {                                              // packaged byte 0: low nibble block height, high nibble block depth
-        unsigned pl = (unsigned)(d->pkg_layout - 1) & 0xff;
-        if (dpl >= 2) tileH = pl & 0xf;
-        if (dpl == 3) tileD = pl >> 4;
-    } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 && blk64((uint64_t)w * sx, t.bw) * t.bpb >= (uint64_t)(128u >> sparse_tile_h(t.bpb)) * 64
-               && blk64((uint64_t)h * sy, t.bh) >= (8ull << sparse_tile_h(t.bpb))) tileH = (unsigned)sparse_tile_h(t.bpb);
-    else if (dpl == 3 && sparse_of(d) && sparse_tile_h3(t.bpb) >= 0 && blk64((uint64_t)w * sx, t.bw) * t.bpb >= (uint64_t)(128u >> (sparse_tile_h3(t.bpb) + sparse_tile_d3(t.bpb))) * 64
-             && blk64((uint64_t)h * sy, t.bh) >= (8ull << sparse_tile_h3(t.bpb)) && z >= 1u << sparse_tile_d3(t.bpb)) { tileH = (unsigned)sparse_tile_h3(t.bpb); tileD = (unsigned)sparse_tile_d3(t.bpb); }
-    else if (dpl == 2) { uint64_t ah = blk64((uint64_t)h * sy, t.bh), gobs = (ah * 3) / 16; tileH = pick_tile(gobs > UINT32_MAX ? UINT32_MAX : (uint32_t)gobs); }
-    else if (dpl == 3) { uint64_t zg = (uint64_t)z + z / 2; tileD = pick_tile(zg > UINT32_MAX ? UINT32_MAX : (uint32_t)zg); }
+    pick_base_tiles(d, dpl, w, h, z, sx, sy, t, &tileH, &tileD);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
     // MINIMAL_LAYOUT (0x200): the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
     // else it takes 1-GOB blocks (digitalhivehub's driver sweep, nxnative PR #11: no difference left outside SPARSE). A packaged layout and a sparse texture's tiles keep their own.
@@ -196,22 +210,45 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     o->align = sparse_of(d) ? SPARSE_TILE : 512;
 }
 
-uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
+void nvn_tex_level_info(const nvn_texdesc *d, unsigned level, uint64_t *off, uint32_t *gobs, unsigned *tileH, unsigned *tileD) {
+    if (!d) {
+        if (off) *off = 0;
+        if (gobs) *gobs = 0;
+        if (tileH) *tileH = 0;
+        if (tileD) *tileD = 0;
+        return;
+    }
     fmt_t t = fmt_of(d->format);
+    if (!t.bpb || (d->flags & 0x50) || d->target == 10) {
+        if (off) *off = 0;
+        if (gobs) *gobs = 0;
+        if (tileH) *tileH = 0;
+        if (tileD) *tileD = 0;
+        return;
+    }
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
-    if (!t.bpb || (d->flags & 0x50) || d->target == 10) return 0;
-    nvn_texlayout L; nvn_tex_layout(d, &L);
-    return level_offset(d, level, dpl, w, h, z, L.tileH, L.tileD, t);
+    uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
+    unsigned baseH = 0, baseD = 0;
+    pick_base_tiles(d, dpl, w, h, z, sx, sy, t, &baseH, &baseD);
+    if ((d->flags & 0x200) && !d->pkg_layout && !sparse_of(d) && (baseH || baseD)) {
+        uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, baseH, baseD, t);
+        uint64_t one = layer_bytes(d, dpl, layered, w, h, z, 0, 0, t);
+        if (one != ls) { baseH = baseD = 0; }
+    }
+    uint64_t loff = level_walk(d, level, dpl, w, h, z, baseH, baseD, t, gobs, tileH, tileD);
+    if (off) *off = loff;
+}
+
+uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
+    uint64_t o = 0;
+    nvn_tex_level_info(d, level, &o, 0, 0, 0);
+    return o;
 }
 
 uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level) {
-    fmt_t t = fmt_of(d->format);
-    unsigned dpl; int layered; uint32_t w, h, z, g = 0;
-    shape(d, &dpl, &layered, &w, &h, &z);
-    if (!t.bpb || (d->flags & 0x50) || d->target == 10) return 0;
-    nvn_texlayout L; nvn_tex_layout(d, &L);
-    level_walk(d, level, dpl, w, h, z, L.tileH, L.tileD, t, &g);
+    uint32_t g = 0;
+    nvn_tex_level_info(d, level, 0, &g, 0, 0);
     return g;
 }
 
@@ -236,16 +273,7 @@ int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint3
 }
 
 void nvn_tex_level_tiles(const nvn_texdesc *d, unsigned level, unsigned *tileH, unsigned *tileD) {
-    fmt_t t = fmt_of(d->format);
-    unsigned dpl; int layered; uint32_t w, h, z;
-    shape(d, &dpl, &layered, &w, &h, &z);
-    uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
-    nvn_texlayout L; nvn_tex_layout(d, &L);
-    uint64_t lh64 = dpl >= 2 ? blk64(mip64((uint64_t)h * sy, level), t.bh) : 1;
-    uint32_t lh = lh64 > UINT32_MAX ? UINT32_MAX : (uint32_t)lh64;
-    uint32_t ld = dpl >= 3 ? mip(z, level) : 1;
-    *tileH = adj_tile(L.tileH, 8, lh);
-    *tileD = adj_tile(L.tileD, 1, ld);
+    nvn_tex_level_info(d, level, 0, 0, tileH, tileD);
 }
 
 int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_t *h, uint32_t *row) {

@@ -598,23 +598,23 @@ static uint64_t audren_clamp_s16(int16_t *dst, const int32_t *st, uint32_t n_ele
 }
 #endif
 
-static void up_3_2_init(float h[3][RS_T]) {
-    if (!h[0][RS_T / 2 - 1]) {
-        for (int p = 0; p < 3; p++) {
-            double sum = 0, w[RS_T];
-            for (int k = 0; k < RS_T; k++) {
-                double x = p / 3.0 + RS_T / 2 - 1 - k, fc = 0.9, s = x == 0 ? fc : sin(M_PI * fc * x) / (M_PI * x);
-                double t = (x + RS_T / 2) / RS_T, win = 0.42 - 0.5 * cos(2 * M_PI * t) + 0.08 * cos(4 * M_PI * t);
-                w[k] = s * win; sum += w[k];
-            }
-            for (int k = 0; k < RS_T; k++) h[p][k] = (float)(w[k] / sum);
-        }
-    }
-}
-static float g_up_3_2_h[3][RS_T];
+// Precomputed 3-phase 16-tap Blackman-windowed sinc coefficients (fc = 0.9, normalized per phase) as static const float.
+static const float g_up_3_2_h[3][RS_T] = {
+    { 0x1.1a2a8ep-11f, -0x1.b77220p-9f,  0x1.6701b0p-7f,  -0x1.a59c9ap-6f,
+      0x1.862144p-5f,  -0x1.286b56p-4f,  0x1.7a22ccp-4f,   0x1.ccd186p-1f,
+      0x1.7a22ccp-4f,  -0x1.286b56p-4f,  0x1.862144p-5f,  -0x1.a59c9ap-6f,
+      0x1.6701b0p-7f,  -0x1.b77220p-9f,  0x1.1a2a8ep-11f,  0x1.7f3116p-62f },
+    { 0x1.118f56p-12f, -0x1.d558bcp-10f, 0x1.2ae7e2p-8f,  -0x1.9ccbeep-8f,
+      0x1.36c1c4p-56f,  0x1.e60f12p-6f, -0x1.00a908p-3f,   0x1.88d08cp-1f,
+      0x1.c4218cp-2f,  -0x1.47905cp-3f,  0x1.24f95cp-4f,  -0x1.d582cep-6f,
+      0x1.22c55ap-7f,  -0x1.afee78p-10f,-0x1.1779b4p-60f,  0x1.4e05e8p-16f },
+    { 0x1.4e05e8p-16f, -0x1.1779b4p-60f,-0x1.afee78p-10f,  0x1.22c55ap-7f,
+     -0x1.d582cep-6f,   0x1.24f95cp-4f, -0x1.47905cp-3f,   0x1.c4218cp-2f,
+      0x1.88d08cp-1f,  -0x1.00a908p-3f,  0x1.e60f12p-6f,   0x1.36c1c4p-56f,
+     -0x1.9ccbeep-8f,   0x1.2ae7e2p-8f, -0x1.d558bcp-10f,  0x1.118f56p-12f },
+};
 #if defined(DM_TEST_AUDREN_SIMD) || !defined(__aarch64__)
 static uint32_t up_3_2_scalar(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int nch) {
-    up_3_2_init(g_up_3_2_h);
     int32_t *buf = a->up_buf; uint32_t pos = a->up_pos;
     memcpy(buf + (size_t)nch * (RS_T - 1), in, (size_t)n * (size_t)nch * 4);
     uint32_t m = 0;
@@ -634,14 +634,28 @@ static uint32_t up_3_2_scalar(ar_t *a, const int32_t *in, uint32_t n, int32_t *o
 #endif
 static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int nch) {   // nch interleaved channels
 #if defined(__aarch64__)
-    up_3_2_init(g_up_3_2_h);
+    enum { AR_HIST = RS_T - 1 };
     int32_t *buf = a->up_buf; uint32_t pos = a->up_pos;   // pos: the next output's position in thirds of an input sample, from the frame start
-    memcpy(buf + (size_t)nch * (RS_T - 1), in, (size_t)n * (size_t)nch * 4);   // the frame after the last RS_T - 1 samples of the one before (copied first: out may be in)
+    const uint32_t nout_est = pos < 3 * n ? ((3 * n - pos + 1u) / 2u) : 0u;
+    const uintptr_t in_lo = (uintptr_t)in, in_hi = in_lo + (size_t)n * (size_t)nch * 4u;
+    const uintptr_t out_lo = (uintptr_t)out, out_hi = out_lo + (size_t)nout_est * (size_t)nch * 4u;
+    const int overlap = (out_lo < in_hi) && (in_lo < out_hi);
+    // Avoid copying the entire input buffer when out does not alias in: stitch only the AR_HIST boundary
+    // frames after history in a->up_buf and read interior frames directly from in.
+    if (overlap) {
+        memcpy(buf + (size_t)nch * AR_HIST, in, (size_t)n * (size_t)nch * 4u);
+    } else {
+        uint32_t stitch = n < AR_HIST ? n : AR_HIST;
+        if (stitch) memcpy(buf + (size_t)nch * AR_HIST, in, (size_t)stitch * (size_t)nch * 4u);
+    }
     uint32_t m = 0;
     if (nch == DM_AUDIO_SINK_CHANNELS) {
         for (; pos < 3 * n; pos += 2, m++) {
-            const int32_t *x = buf + (size_t)DM_AUDIO_SINK_CHANNELS * (pos / 3);
-            const float *c = g_up_3_2_h[pos % 3];
+            uint32_t idx = pos / 3u;
+            const int32_t *x = (overlap || idx < AR_HIST)
+                ? (buf + (size_t)DM_AUDIO_SINK_CHANNELS * idx)
+                : (in + (size_t)DM_AUDIO_SINK_CHANNELS * (idx - AR_HIST));
+            const float *c = g_up_3_2_h[pos % 3u];
             float32x4_t c0 = vld1q_f32(c + 0), c1 = vld1q_f32(c + 4);
             float32x4_t c2 = vld1q_f32(c + 8), c3 = vld1q_f32(c + 12);
             float32x4_t v0 = vdupq_n_f32(0.f), v1 = vdupq_n_f32(0.f);
@@ -658,9 +672,49 @@ static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int
             vst1q_s32(dst + 0, audren_f32_to_s32_sat(v0));
             vst1q_s32(dst + 4, audren_f32_to_s32_sat(v1));
         }
+    } else if (nch == 2) {
+        // Stereo 16-tap polyphase dot-product: process 2 output frames at once in float32x4_t via vfmaq_f32
+        // in exact k = 0..15 order (0-bit difference vs scalar).
+        for (; pos + 2u < 3 * n; pos += 4u, m += 2u) {
+            uint32_t idx0 = pos / 3u, idx1 = (pos + 2u) / 3u;
+            const int32_t *x0 = (overlap || idx0 < AR_HIST) ? (buf + 2u * (size_t)idx0) : (in + 2u * (size_t)(idx0 - AR_HIST));
+            const int32_t *x1 = (overlap || idx1 < AR_HIST) ? (buf + 2u * (size_t)idx1) : (in + 2u * (size_t)(idx1 - AR_HIST));
+            const float *ca = g_up_3_2_h[pos % 3u], *cb = g_up_3_2_h[(pos + 2u) % 3u];
+            float32x4_t acc = vdupq_n_f32(0.f);
+            for (int k = 0; k < RS_T; k += 4) {
+                float32x4_t va = vld1q_f32(ca + k), vb = vld1q_f32(cb + k);
+                #define AUDREN_ST_TAP(dk, lane) do { \
+                    float32x4_t xk = vcvtq_f32_s32(vcombine_s32(vld1_s32(x0 + 2 * (k + (dk))), vld1_s32(x1 + 2 * (k + (dk))))); \
+                    float32x4_t ck = vcombine_f32(vdup_laneq_f32(va, (lane)), vdup_laneq_f32(vb, (lane))); \
+                    acc = vfmaq_f32(acc, ck, xk); \
+                } while (0)
+                AUDREN_ST_TAP(0, 0); AUDREN_ST_TAP(1, 1); AUDREN_ST_TAP(2, 2); AUDREN_ST_TAP(3, 3);
+                #undef AUDREN_ST_TAP
+            }
+            vst1q_s32(out + 2u * (size_t)m, audren_f32_to_s32_sat(acc));
+        }
+        for (; pos < 3 * n; pos += 2u, m++) {
+            uint32_t idx = pos / 3u;
+            const int32_t *x = (overlap || idx < AR_HIST) ? (buf + 2u * (size_t)idx) : (in + 2u * (size_t)(idx - AR_HIST));
+            const float *c = g_up_3_2_h[pos % 3u];
+            float32x2_t acc = vdup_n_f32(0.f);
+            for (int k = 0; k < RS_T; k += 4) {
+                float32x4_t cv = vld1q_f32(c + k);
+                acc = vfma_laneq_f32(acc, vcvt_f32_s32(vld1_s32(x + 2 * (k + 0))), cv, 0);
+                acc = vfma_laneq_f32(acc, vcvt_f32_s32(vld1_s32(x + 2 * (k + 1))), cv, 1);
+                acc = vfma_laneq_f32(acc, vcvt_f32_s32(vld1_s32(x + 2 * (k + 2))), cv, 2);
+                acc = vfma_laneq_f32(acc, vcvt_f32_s32(vld1_s32(x + 2 * (k + 3))), cv, 3);
+            }
+            int32x4_t r = audren_f32_to_s32_sat(vcombine_f32(acc, acc));
+            vst1_s32(out + 2u * (size_t)m, vget_low_s32(r));
+        }
     } else {
         for (; pos < 3 * n; pos += 2, m++) {
-            const int32_t *x = buf + (size_t)nch * (pos / 3); const float *c = g_up_3_2_h[pos % 3];
+            uint32_t idx = pos / 3u;
+            const int32_t *x = (overlap || idx < AR_HIST)
+                ? (buf + (size_t)nch * idx)
+                : (in + (size_t)nch * (idx - AR_HIST));
+            const float *c = g_up_3_2_h[pos % 3u];
             for (int j = 0; j < nch; j++) {
                 float v = 0.f;
                 for (int k = 0; k < RS_T; k++) v = fmaf(c[k], (float)x[(size_t)nch * k + j], v);
@@ -670,7 +724,11 @@ static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int
         }
     }
     a->up_pos = pos - 3 * n;
-    memmove(buf, buf + (size_t)nch * n, (size_t)(RS_T - 1) * (size_t)nch * 4);
+    if (!overlap && n >= AR_HIST) {
+        memcpy(buf, in + (size_t)nch * (n - AR_HIST), (size_t)AR_HIST * (size_t)nch * 4u);
+    } else {
+        memmove(buf, buf + (size_t)nch * n, (size_t)AR_HIST * (size_t)nch * 4u);
+    }
     return m;
 #else
     return up_3_2_scalar(a, in, n, out, nch);
@@ -702,14 +760,19 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
     }
     if (!layout_done) return 0;
     // A later list can be incomplete too. Validate every command before consuming the
-    // one-time sink scan or returning PCM from a sink that precedes a malformed tail.
-    const uint8_t *c = cl + 0x20;
+    // one-time sink scan or returning PCM from a sink that precedes a malformed tail,
+    // recording the first enabled DeviceSink during this single walk to avoid a second pass.
+    const uint8_t *c = cl + 0x20, *dev_sink = NULL;
+    int dev_sink_sz = 0;
     for (uint32_t i = 0; i < ncmd; i++) {
         if (!cmd_ok(c, cend)) { if (!logged++) LOG("[RED] audren: command %u in the command list is malformed (offset %#zx, list %#zx bytes)", i, (size_t)(c - cl), len); return 0; }
-        c += cmd_size(c);
+        int sz = cmd_size(c);
+        if (!dev_sink && cmd_id(c) == g_sink_id && cmd_on(c)) { dev_sink = c; dev_sink_sz = sz; }
+        c += sz;
     }
     if (!hist_logged && ncmd > 4) {   // first full command list: command ID histogram and the sink ID check
         hist_logged = 1;
+        int prev_sink_id = g_sink_id;
         int hist[64] = {0}, cand = -1, ncand = 0, cand4 = -1, ncand4 = 0, sink_sz = 0x148 + sink_body(); const uint8_t *q = cl + 0x20; char line[512] = {0}; size_t o = 0;
         for (uint32_t i = 0; i < ncmd; i++) {
             int sz = cmd_size(q); hist[cmd_id(q) & 63]++;
@@ -729,41 +792,46 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
         if (!hist[g_sink_id & 63] && ncand == 1) { LOG("audren: no command with ID %#x in the command list; the only 0x148-byte command is ID %#x, taking it as DeviceSink", g_sink_id, cand); g_sink_id = cand; }
         else if (!hist[g_sink_id & 63] && !ncand && ncand4 == 1) { LOG("audren: no command with ID %#x in the command list; the only %#x-byte command is ID %#x, taking it as the SDK %d DeviceSink", g_sink_id, g_sink5 ? 0x138 : 0x130, cand4, g_sink5 ? 5 : 4); g_sink_id = cand4; g_sink4 = 1; }
         else if (!hist[g_sink_id & 63]) LOG("[RED] audren: no DeviceSink (ID %#x) in the command list, %d commands of %#x bytes: the game will have no sound", g_sink_id, ncand, sink_sz);
-    }
-    c = cl + 0x20;
-    for (uint32_t i = 0; i < ncmd; i++) {
-        int size = cmd_size(c);
-        if (cmd_id(c) == g_sink_id && cmd_on(c)) {
-            int need_sz = (g_sink4 ? (g_sink5 ? 0x130 : 0x12a) : 0x140) + sink_body();
-            if (size < need_sz) return 0;
-            const uint8_t *b = c + sink_body();
-            uint32_t nin; uintptr_t up_u; int16_t in[6];
-            memcpy(&nin, b + (g_sink4 ? 0x120 : 0x130), sizeof nin);
-            if (g_sink4 && !g_sink5) { for (uint32_t j = 0; j < 6; j++) { uint8_t u = b[0x124 + j]; in[j] = (int16_t)(u >= 0x80u ? (int)u - 256 : (int)u); } }
-            else memcpy(in, b + (g_sink4 ? 0x124 : 0x134), sizeof in);
-            memcpy(&up_u, b + (g_sink4 ? 0x118 : 0x128), sizeof up_u);
-            const int32_t *up = (const int32_t *)up_u;
-            if (!a->sink_logged++) LOG("audren: DeviceSink inputs %u (%d %d …) rate %u samples per frame %u mix buffer %p upsample buffer %p%s", nin, nin ? in[0] : -1, nin > 1 ? in[1] : -1, rate, samples, (void *)mix, (void *)up,
-                               rate == 32000 ? " (32 kHz: resampled to 48 kHz on the host)" : "");
-            if (!mix || !nin || !samples || samples > (rate == 48000 ? FRAME_MAX : FRAME_MAX * 2 / 3 - 1)) return 0;
-            if (rate != 48000 && rate != 32000) { static int once; if (!once++) LOG("[RED] audren: renderer sample rate %u (the SDK takes 32000 or 48000): no sound", rate); return 0; }
-            // Input buffers: the mix buffers the DeviceSink inputs name, at the renderer's rate (with CPU rendering the SDK makes no upsampler, below)
-            const int32_t *ch[6]; uint32_t k = nin > 6 ? 6 : nin;
-            for (uint32_t j = 0; j < k; j++) {
-                if (in[j] < 0 || (buf_cnt > 0 && in[j] >= buf_cnt)) return 0;
-                ch[j] = mix + (size_t)in[j] * samples;
+        if (g_sink_id != prev_sink_id) {
+            dev_sink = NULL; dev_sink_sz = 0;
+            c = cl + 0x20;
+            for (uint32_t i = 0; i < ncmd; i++) {
+                int sz = cmd_size(c);
+                if (cmd_id(c) == g_sink_id && cmd_on(c)) { dev_sink = c; dev_sink_sz = sz; break; }
+                c += sz;
             }
-            static _Alignas(16) int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];   // capture runs under g_render_mu
-            audren_mix_frame(st, ch, k, samples);
-            uint32_t nout = rate == 48000 ? samples : up_3_2(a, st, samples, st, DM_AUDIO_SINK_CHANNELS);
-            uint64_t loud = audren_clamp_s16(dst, st, nout * DM_AUDIO_SINK_CHANNELS);
-            atomic_fetch_add(&a->frames, 1); if (loud) atomic_fetch_add(&a->nonsilent, 1);
-            uint64_t f = atomic_load(&a->frames); if (f == 200 || f % 12000 == 0) LOG("audren: renderer %d rendered %llu frames, %llu of them not silent", ar_index(a), (unsigned long long)f, (unsigned long long)atomic_load(&a->nonsilent));
-            return (int)nout;
         }
-        c += size;
     }
-    return 0;
+    if (!dev_sink) return 0;
+    {
+        int need_sz = (g_sink4 ? (g_sink5 ? 0x130 : 0x12a) : 0x140) + sink_body();
+        if (dev_sink_sz < need_sz) return 0;
+        const uint8_t *b = dev_sink + sink_body();
+        uint32_t nin; uintptr_t up_u; int16_t in[6];
+        memcpy(&nin, b + (g_sink4 ? 0x120 : 0x130), sizeof nin);
+        if (g_sink4 && !g_sink5) { for (uint32_t j = 0; j < 6; j++) { uint8_t u = b[0x124 + j]; in[j] = (int16_t)(u >= 0x80u ? (int)u - 256 : (int)u); } }
+        else memcpy(in, b + (g_sink4 ? 0x124 : 0x134), sizeof in);
+        memcpy(&up_u, b + (g_sink4 ? 0x118 : 0x128), sizeof up_u);
+        const int32_t *up = (const int32_t *)up_u;
+        if (!a->sink_logged++) LOG("audren: DeviceSink inputs %u (%d %d …) rate %u samples per frame %u mix buffer %p upsample buffer %p%s", nin, nin ? in[0] : -1, nin > 1 ? in[1] : -1, rate, samples, (void *)mix, (void *)up,
+                           rate == 32000 ? " (32 kHz: resampled to 48 kHz on the host)" : "");
+        if (!mix || !nin || !samples || samples > (rate == 48000 ? FRAME_MAX : FRAME_MAX * 2 / 3 - 1)) return 0;
+        if (rate != 48000 && rate != 32000) { static int once; if (!once++) LOG("[RED] audren: renderer sample rate %u (the SDK takes 32000 or 48000): no sound", rate); return 0; }
+        // Input buffers: the mix buffers the DeviceSink inputs name, at the renderer's rate (with CPU rendering the SDK makes no upsampler, below)
+        const int32_t *ch[6]; uint32_t k = nin > 6 ? 6 : nin;
+        for (uint32_t j = 0; j < k; j++) {
+            if (in[j] < 0 || (buf_cnt > 0 && in[j] >= buf_cnt)) return 0;
+            ch[j] = mix + (size_t)in[j] * samples;
+        }
+        static _Alignas(16) int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];      // capture runs under g_render_mu
+        static _Alignas(16) int32_t st_up[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];   // distinct output avoids in-place copy in up_3_2
+        audren_mix_frame(st, ch, k, samples);
+        uint32_t nout = rate == 48000 ? samples : up_3_2(a, st, samples, st_up, DM_AUDIO_SINK_CHANNELS);
+        uint64_t loud = audren_clamp_s16(dst, rate == 48000 ? st : st_up, nout * DM_AUDIO_SINK_CHANNELS);
+        atomic_fetch_add(&a->frames, 1); if (loud) atomic_fetch_add(&a->nonsilent, 1);
+        uint64_t f = atomic_load(&a->frames); if (f == 200 || f % 12000 == 0) LOG("audren: renderer %d rendered %llu frames, %llu of them not silent", ar_index(a), (unsigned long long)f, (unsigned long long)atomic_load(&a->nonsilent));
+        return (int)nout;
+    }
 }
 // Render one frame (generate commands + CPU processing); dst = output (six channels and their stereo fold, *nout samples). The two callers (render thread, catch-up) are serialized by a host lock: they share one command buffer.
 // One lock over all renderers: the header layout is worked out once from whichever list comes first, by trying each layout in turn (capture); a frame takes hundredths of a millisecond (0.02 ms mean)

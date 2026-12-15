@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: reportMissingImports=false
 from __future__ import annotations
 """Train, explore compression, export, and embed the Core AI + MPP optical flow refiner (FgCoreAINet).
 
@@ -33,7 +34,6 @@ from typing import Optional
 
 
 def make_model_class():
-    import torch
     import torch.nn as nn
 
     class FgCoreAINet(nn.Module):
@@ -361,7 +361,7 @@ def _extract_layer_specs(prepared, compressor=None) -> list[_LayerSpec]:
         shapes = {}
         for name, mod in prepared.named_modules():
             w = getattr(mod, "weight", None)
-            if isinstance(w, torch.Tensor):
+            if w is not None and isinstance(w, torch.Tensor):
                 shapes[name] = tuple(w.shape)
         missing = [n for n in weight_fq if n not in shapes]
         if missing:
@@ -393,7 +393,7 @@ def _extract_layer_specs(prepared, compressor=None) -> list[_LayerSpec]:
     specs = []
     for name, mod in prepared.named_modules():
         w = getattr(mod, "weight", None)
-        if not isinstance(w, torch.Tensor):
+        if w is None or not isinstance(w, torch.Tensor):
             continue
         if not P.is_parametrized(mod, "weight"):
             specs.append(_LayerSpec(name=name, weight_shape=tuple(w.shape), n_bits=16))

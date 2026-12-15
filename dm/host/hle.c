@@ -58,9 +58,13 @@ static const hle_ent *hle_find(const char *name) {
     return NULL;
 }
 
+// Forward declaration of 128-byte isolated fast-gate slow bitmask (defined below).
+typedef union { _Atomic uint32_t val; char pad_[128]; } dm_fast_svc_slow_line_t;
+extern dm_fast_svc_slow_line_t dm_fast_svc_slow_slot_ __asm__("_dm_fast_svc_slow");
+
 uint64_t resolve_import(module_t *m, const char *name) {
     const hle_ent *e = hle_find(name);
-    { static int hc_checked; if (!hc_checked) { hc_checked = 1; if (getenv("DM_HLECOUNT")) { extern _Atomic uint32_t dm_fast_svc_slow; atomic_fetch_or_explicit(&dm_fast_svc_slow, 1u << 16, memory_order_release); } } }
+    { static int hc_checked; if (!hc_checked) { hc_checked = 1; if (getenv("DM_HLECOUNT")) atomic_fetch_or_explicit(&dm_fast_svc_slow_slot_.val, 1u << 16, memory_order_release); } }
     if (e) {
         if (g_flag.imports) { Dl_info di; dladdr(e->fn, &di); LOG("import %s -> %s", name, di.dli_sname); }
         void *hlecount_wrap(const char *, const char *, void *); return (uint64_t)hlecount_wrap("HLE", name, e->fn);   // With DM_HLECOUNT it is a counting stub (including the libc passthrough table)
@@ -159,18 +163,27 @@ uint64_t dm_cntfrq_init_fast(void) {
 }
 
 // Global fast-gate leaf SVC slow-path gate (read by entry.S _dm_fast_gate):
-//   bits  0..15: registered parked-yield thread count (g_pk_reg + g_pk_bg_reg, hle_thread.c)
+//   bits  0..15: active parked sleepers in os_sync_wait_on_address (park_yield, hle_thread.c)
 //   bit  16:     DM_HLECOUNT enabled
 //   bit  17:     g_core_preempt != 0 (hle_thread.c)
-// Isolated on its own 128-byte aligned cache line (non-static for entry.S; keeps DM_LINE count unchanged).
-_Alignas(128) _Atomic uint32_t dm_fast_svc_slow;
+// Padded to a full 128-byte Apple Silicon cache line with linker symbol _dm_fast_svc_slow at offset 0.
+_Static_assert(sizeof(dm_fast_svc_slow_line_t) == 128 && offsetof(dm_fast_svc_slow_line_t, val) == 0,
+               "dm_fast_svc_slow must occupy a full 128-byte cache line");
+__attribute__((aligned(128), used)) dm_fast_svc_slow_line_t dm_fast_svc_slow_slot_ __asm__("_dm_fast_svc_slow") = {0};
 // Weak fallbacks for constant GetInfo (0x29) fast table (strong definitions live in hle_svc.c; keeps standalone entry.S+hle.c tests linking cleanly).
 __attribute__((weak)) _Alignas(64) uint64_t dm_fast_info_val[32];
 __attribute__((weak)) _Atomic uint32_t dm_fast_info_mask;
 _Static_assert(offsetof(struct dm_flags, thr) == 0 && offsetof(struct dm_flags, dbg) == 12,
                "g_flag.thr / g_flag.dbg offsets must match entry.S _dm_fast_gate");
 __attribute__((constructor)) static void dm_fast_svc_init(void) {
-    if (getenv("DM_HLECOUNT")) atomic_fetch_or_explicit(&dm_fast_svc_slow, 1u << 16, memory_order_release);
+    if (getenv("DM_HLECOUNT")) atomic_fetch_or_explicit(&dm_fast_svc_slow_slot_.val, 1u << 16, memory_order_release);
+}
+
+// Lazy reverse lookup from gate return address to original SVC offset (called only by ctx_fill() and svcBreak, never on the hot SVC path).
+uint64_t dm_gate_orig_for_ret(uint64_t ret_addr) {
+    for (unsigned i = gate_h(ret_addr); g_gate[i].ret; i = (i + 1) & ((1u << GATE_BITS) - 1))
+        if (g_gate[i].ret == ret_addr) return g_gate[i].orig;
+    return ret_addr;
 }
 
 // Direct static-packed gate dispatch called by entry.S _dm_gate_static: bypasses the 768 KB g_gate hash table lookup while preserving full 800 B context.
@@ -184,11 +197,8 @@ uint64_t gate_dispatch_static(uint64_t ret_addr, uint64_t *regs, uint64_t packed
             return 0;
         case G_SVC: {
             void thr_svc_enter(uint64_t *, uint64_t), thr_svc_leave(void);
-            uint64_t orig = ret_addr;
-            for (unsigned i = gate_h(ret_addr); g_gate[i].ret; i = (i + 1) & ((1u << GATE_BITS) - 1))
-                if (g_gate[i].ret == ret_addr) { orig = g_gate[i].orig; break; }
-            thr_svc_enter(regs, orig);
-            uint64_t r = svc_dispatch(arg, regs, orig);
+            thr_svc_enter(regs, ret_addr);
+            uint64_t r = svc_dispatch(arg, regs, ret_addr);
             thr_svc_leave();
             return r;
         }

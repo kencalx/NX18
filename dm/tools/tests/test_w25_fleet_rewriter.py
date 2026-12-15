@@ -40,7 +40,6 @@ sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(TESTS))
 
 import x18_rename as xr  # noqa: E402
-import x18_rename_find as xrf  # noqa: E402
 from nso_asm import ADDI, ADRP, B, BL, LDP, LDP_POST, LDRX, MOVX, NOP, STP, STP_PRE, STRX, SUBI  # noqa: E402
 from test_w15_multimod_x18_and_crowd import _build_synthetic_nso  # noqa: E402
 
@@ -151,7 +150,7 @@ def img_of(words, at=0x200, table=None, tab_at=0x1000, size=0x2000):
 _PATCH_TREE = ast.parse((TOOLS / 'patch_nso.py').read_text(encoding='utf-8'))
 _SPIN_FUNCS = {'spin_ins', 'spin_norm', 'spin_rw', 'spin_kind', 'spin_rmw', 'spin_lock', 'spin_store', 'spin_quick', 'spin_region', 'spin_region1'}
 _SPIN_CONSTS = {'SPIN_PATHS', 'SPIN_STEPS', 'SPIN_STORES', 'SPIN_LSE', 'SPIN_BAD', 'SPIN_STOP'}
-_SPIN_BODY = [
+_SPIN_BODY: list[ast.stmt] = [
     n for n in _PATCH_TREE.body
     if (isinstance(n, ast.FunctionDef) and n.name in _SPIN_FUNCS)
     or (isinstance(n, ast.ClassDef) and n.name == 'SpinNo')

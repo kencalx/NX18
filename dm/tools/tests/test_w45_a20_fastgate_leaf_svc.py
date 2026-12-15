@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -20,13 +21,14 @@ sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_nso_match import image, RET  # noqa: E402
 
+uc: Any = None
+arm: Any = None
 try:
     uc = importlib.import_module('unicorn')
     arm = importlib.import_module('unicorn.arm64_const')
     UC_X = [getattr(arm, f'UC_ARM64_REG_X{i}') for i in range(31)]
     HAS_UNICORN = True
 except ImportError:
-    uc = arm = None
     UC_X = []
     HAS_UNICORN = False
 
@@ -122,13 +124,13 @@ class TestW45FastGateLeafSvcs(unittest.TestCase):
                 want_x0 = 0x1000 + svc_num
                 want_x1 = 0x20000000 + svc_num
 
-                def on_stub(u, address, size, user_data):
+                def on_stub(u, address, size, user_data, _hits=hits, _want_x0=want_x0, _svc_num=svc_num, _want_x1=want_x1):
                     sp = u.reg_read(arm.UC_ARM64_REG_SP)
                     saved = struct.unpack('<4Q', bytes(u.mem_read(sp, 32)))
-                    hits.append((address, u.reg_read(arm.UC_ARM64_REG_X16), sp, saved))
-                    u.reg_write(arm.UC_ARM64_REG_X0, want_x0)
-                    if svc_num in (0x0C, 0x1E, 0x25, 0x29):
-                        u.reg_write(arm.UC_ARM64_REG_X1, want_x1)
+                    _hits.append((address, u.reg_read(arm.UC_ARM64_REG_X16), sp, saved))
+                    u.reg_write(arm.UC_ARM64_REG_X0, _want_x0)
+                    if _svc_num in (0x0C, 0x1E, 0x25, 0x29):
+                        u.reg_write(arm.UC_ARM64_REG_X1, _want_x1)
 
                 mu.hook_add(uc.UC_HOOK_CODE, on_stub, begin=STB_BASE, end=STB_BASE + 0x9000)
 

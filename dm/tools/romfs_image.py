@@ -185,6 +185,7 @@ def _zstd():
 def _compress_block(args):
     block, level = args
     z = _zstd()
+    assert z is not None
     c = z.ZstdCompressor(level=level)
     packed = c.compress(block, mode=z.ZstdCompressor.FLUSH_FRAME)
     if len(packed) * 100 <= len(block) * 88:   # require >= 12% savings to compress
@@ -237,10 +238,10 @@ def write_zstd(ents, dst, level=3, block_size=ZBLK_SIZE):
                 out.write(struct.pack('<II', block_size, nblk))
                 out.write(b'\0' * (nblk * 8))
                 ends, rel = [], 0
-                def emit_block(is_raw, payload):
+                def emit_block(is_raw, payload, _ends=ends):
                     nonlocal rel
                     out.write(payload); rel += len(payload)
-                    ends.append(rel | (IMG_ZBLK_RAW_BIT if is_raw else 0))
+                    _ends.append(rel | (IMG_ZBLK_RAW_BIT if is_raw else 0))
                 emit_block(first_raw, first_out)
                 batch = []
                 while True:

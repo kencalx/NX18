@@ -291,7 +291,7 @@ class TestW40NvnDirectStackBypass(unittest.TestCase):
             self.src,
             re.DOTALL,
         )
-        self.assertIsNotNone(prof_m, "nvn_prof_install not found")
+        assert prof_m is not None, "nvn_prof_install not found"
         prof_body = prof_m.group(1)
         self.assertIn("nvn_slot[i].fn != (void *)nvn_unimpl_entry", prof_body)
         self.assertIn("nvn_real[i] = nvn_slot[i].fn", prof_body)

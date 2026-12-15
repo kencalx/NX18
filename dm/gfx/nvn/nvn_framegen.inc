@@ -842,12 +842,62 @@ static id<MTLComputePipelineState> g_fg_me_pso_ane_pack, g_fg_me_pso_ane_unpack;
 static _Atomic int g_fg_ane_state;   // 0 uninit, 1 loading, 2 ready, 3 unloading, -1 disabled/failed
 static nvn_ane_model_t *g_fg_ane_model;
 static dispatch_queue_t g_fg_ane_q;
+static dispatch_queue_t g_fg_ane_eval_q;
 static id<MTLBuffer> g_fg_ane_in[2], g_fg_ane_out[2];
 static _Atomic int g_fg_ane_busy[2];
 static _Atomic int g_fg_ane_ready_slot = -1;
 static int g_fg_ane_next_slot;
 static _Atomic uint64_t g_fg_ane_gen;
+static _Atomic uint64_t g_fg_ane_seq, g_fg_ane_cut_seq, g_fg_ane_slot_seq[2], g_fg_ane_used_seq;
+static _Atomic int g_fg_ane_logged_zc;
 static _Atomic uint64_t g_fg_ane_hits, g_fg_ane_misses;
+
+typedef struct {
+    int use_slot;
+    int pack_slot;
+    uint64_t pack_seq;
+} fg_ane_pick_t;
+
+static inline void fg_ane_note_cut(void) {
+    uint64_t s = atomic_fetch_add_explicit(&g_fg_ane_seq, 1, memory_order_acq_rel) + 1;
+    uint64_t prev = atomic_load_explicit(&g_fg_ane_cut_seq, memory_order_acquire);
+    while (s > prev &&
+           !atomic_compare_exchange_weak_explicit(&g_fg_ane_cut_seq, &prev, s,
+                                                  memory_order_release, memory_order_acquire)) {
+    }
+    atomic_store_explicit(&g_fg_ane_ready_slot, -1, memory_order_release);
+}
+
+static fg_ane_pick_t fg_ane_pick_slots(int cut_now, int prev_still) {
+    fg_ane_pick_t out = { .use_slot = -1, .pack_slot = -1, .pack_seq = 0 };
+    uint64_t cur_seq = atomic_fetch_add_explicit(&g_fg_ane_seq, 1, memory_order_acq_rel) + 1;
+    int rslot = atomic_load_explicit(&g_fg_ane_ready_slot, memory_order_acquire);
+    if (rslot >= 0 && rslot < 2 &&
+        !cut_now && !prev_still &&
+        !atomic_load_explicit(&g_fg_ane_busy[rslot], memory_order_acquire)) {
+        uint64_t sseq = atomic_load_explicit(&g_fg_ane_slot_seq[rslot], memory_order_acquire);
+        uint64_t cut_seq = atomic_load_explicit(&g_fg_ane_cut_seq, memory_order_acquire);
+        uint64_t used_seq = atomic_load_explicit(&g_fg_ane_used_seq, memory_order_acquire);
+        if (sseq > cut_seq && sseq > used_seq && cur_seq >= sseq && (cur_seq - sseq) <= 2ull) {
+            out.use_slot = rslot;
+            atomic_store_explicit(&g_fg_ane_used_seq, sseq, memory_order_release);
+        }
+    }
+    int cand = (out.use_slot >= 0) ? (out.use_slot ^ 1) : (g_fg_ane_next_slot & 1);
+    if (cand != out.use_slot && !atomic_load_explicit(&g_fg_ane_busy[cand], memory_order_acquire)) {
+        out.pack_slot = cand;
+        out.pack_seq = cur_seq;
+        g_fg_ane_next_slot = cand ^ 1;
+    } else if (out.use_slot < 0) {
+        int alt = cand ^ 1;
+        if (!atomic_load_explicit(&g_fg_ane_busy[alt], memory_order_acquire)) {
+            out.pack_slot = alt;
+            out.pack_seq = cur_seq;
+            g_fg_ane_next_slot = alt ^ 1;
+        }
+    }
+    return out;
+}
 
 static int fg_ane_on(void) {
     static int v = -1;
@@ -859,7 +909,7 @@ static int fg_ane_on(void) {
 }
 
 static void fg_ane_load_async(void) {
-    if (!fg_ane_on() || !nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16 || !nvn_ane_available()) {
+    if (!fg_ane_on() || !nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16_zero_copy || !nvn_ane_available()) {
         atomic_store(&g_fg_ane_state, -1);
         return;
     }
@@ -868,6 +918,10 @@ static void fg_ane_load_async(void) {
     if (!g_fg_ane_q) {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         g_fg_ane_q = dispatch_queue_create("nx18.framegen.ane", attr);
+    }
+    if (!g_fg_ane_eval_q) {
+        dispatch_queue_attr_t eattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        g_fg_ane_eval_q = dispatch_queue_create("nx18.framegen.ane.eval", eattr);
     }
     dispatch_async(g_fg_ane_q, ^{ @autoreleasepool {
         uint64_t t0 = now_ns();
@@ -884,18 +938,25 @@ static void fg_ane_load_async(void) {
 }
 
 static void fg_ane_trim_model(void) {
+    atomic_fetch_add_explicit(&g_fg_ane_gen, 1, memory_order_acq_rel);
+    fg_ane_note_cut();
+    atomic_store_explicit(&g_fg_ane_slot_seq[0], 0, memory_order_release);
+    atomic_store_explicit(&g_fg_ane_slot_seq[1], 0, memory_order_release);
     if (!g_fg_ane_q) return;
     int expected = 2;
     if (!atomic_compare_exchange_strong_explicit(&g_fg_ane_state, &expected, 3,
                                                  memory_order_acq_rel, memory_order_acquire)) {
         return;
     }
+    dispatch_queue_t eval_q = g_fg_ane_eval_q;
     dispatch_async(g_fg_ane_q, ^{ @autoreleasepool {
+        if (eval_q) dispatch_sync(eval_q, ^{});
         if (!atomic_load_explicit(&g_fg_ane_busy[0], memory_order_acquire) &&
             !atomic_load_explicit(&g_fg_ane_busy[1], memory_order_acquire) &&
             g_fg_ane_model) {
             if (nvn_ane_free) nvn_ane_free(g_fg_ane_model);
             g_fg_ane_model = NULL;
+            atomic_store_explicit(&g_fg_ane_logged_zc, 0, memory_order_relaxed);
             atomic_store_explicit(&g_fg_ane_state, 0, memory_order_release);
             MLOG("frame generation ANE: FgAneFlowNet unloaded on background trim (will reload from cache on demand)");
         } else {
@@ -1531,7 +1592,10 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
     atomic_store_explicit(&g_fg_cut_reset, 0, memory_order_relaxed);
     atomic_store_explicit(&g_fg_me_prev_still, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_fg_ane_gen, 1, memory_order_acq_rel);
-    atomic_store_explicit(&g_fg_ane_ready_slot, -1, memory_order_release);
+    fg_ane_note_cut();
+    atomic_store_explicit(&g_fg_ane_slot_seq[0], 0, memory_order_release);
+    atomic_store_explicit(&g_fg_ane_slot_seq[1], 0, memory_order_release);
+    atomic_store_explicit(&g_fg_ane_used_seq, 0, memory_order_release);
     for (int s = 0; s < 2; s++) {
         if (g_fg_ane_in[s]) { b += (int64_t)g_fg_ane_in[s].allocatedSize; res_remove(g_fg_ane_in[s]); g_fg_ane_in[s] = nil; }
         if (g_fg_ane_out[s]) { b += (int64_t)g_fg_ane_out[s].allocatedSize; res_remove(g_fg_ane_out[s]); g_fg_ane_out[s] = nil; }
@@ -1967,6 +2031,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     if (src && c.v) {
         in.depth = c.dep != nil; in.motion = c.mot != nil; in.reset = c.reset;
         if (atomic_exchange_explicit(&g_fg_cut_reset, 0, memory_order_relaxed)) in.reset = 1;
+        if (in.reset) fg_ane_note_cut();
         src_t = fg_tex_tag_get(g_fg_src_tag, &g_fg_src_tag_next, src);
         in.crop_full = fg_crop_rect(src_t->w, src_t->h, it->crop, r);   // a valid crop (a partial one is copied out first, below)
         NSUInteger k[8] = {src_t->pf, r[2], r[3], c.key[0], c.key[1], c.key[2], c.key[3], c.key[4]}; memcpy(key, k, sizeof key);
@@ -1991,6 +2056,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     fg_now_note(o.why);
     fg_status();
     if (!o.gen) {
+        fg_ane_note_cut();
         g_fg_me_prewarmed = 0;
         if ((o.why == FG_NO_HISTORY || o.why == FG_KEY) && fi != nil && src && c.v && c.is_zero_mot && fg_host_motion_on()) {
             dep_t = c.dep ? fg_tex_tag_get(g_fg_dep_tag, &g_fg_dep_tag_next, c.dep) : NULL;
@@ -2197,6 +2263,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             me_have_prev_m2 = me_have_prev && g_fg_me_m2_valid;
             if (!me_have_prev || (o.reset_history && !me_prewarmed)) {
                 atomic_store_explicit(&g_fg_me_prev_still, 0, memory_order_relaxed);
+                fg_ane_note_cut();
             }
             if (me_have_prev && !fg_eco_on()) {
                 int tight_120 = g_link_mode == 2 && g_lk_deadline > 0 && (g_lk_deadline - CACurrentMediaTime()) < 0.002;
@@ -2255,6 +2322,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:col destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     }
     int ane_pack_slot = -1, ane_use_slot = -1;
+    uint64_t ane_pack_seq = 0;
     uint64_t ane_gen_snap = atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire);
     if (use_host_me) {
         id<MTL4ArgumentTable> at = g_fg_me_at;
@@ -2277,17 +2345,12 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             const int ane_avail = fg_ane_on() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
                                   g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_ensure_bufs();
             if (ane_avail) {
-                int cand = g_fg_ane_next_slot & 1;
-                if (!atomic_load_explicit(&g_fg_ane_busy[cand], memory_order_acquire)) {
-                    ane_pack_slot = cand;
-                    g_fg_ane_next_slot = cand ^ 1;
-                }
-                int rslot = atomic_load_explicit(&g_fg_ane_ready_slot, memory_order_acquire);
-                if (rslot >= 0 && rslot < 2 &&
-                    !atomic_load_explicit(&g_fg_cut_reset, memory_order_relaxed) &&
-                    !atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed)) {
-                    ane_use_slot = rslot;
-                }
+                const int cut_now = in.reset || atomic_load_explicit(&g_fg_cut_reset, memory_order_relaxed);
+                const int prev_still = atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed);
+                fg_ane_pick_t pick = fg_ane_pick_slots(cut_now, prev_still);
+                ane_use_slot = pick.use_slot;
+                ane_pack_slot = pick.pack_slot;
+                ane_pack_seq = pick.pack_seq;
             }
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             if (ane_pack_slot >= 0) {
@@ -2475,6 +2538,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         (void)keep_me_u; (void)keep_me_ind; (void)keep_me_tiles; (void)keep_cut_pso; (void)keep_mpp_wbuf;
         (void)keep_ml_pso; (void)keep_ml_heap; (void)keep_ml_in_buf; (void)keep_ml_out_buf; (void)keep_ml_in_ten; (void)keep_ml_out_ten;
         (void)keep_ane_out_u; (void)keep_shot0; (void)keep_shot1;
+        int is_cut_fb = 0;
         if (keep_me_stat) {
             const fg_me_stat *st = (const fg_me_stat *)keep_me_stat.contents;
             int is_still = st->total_cnt > 0u && st->hi_cnt == 0u && st->nz_cnt == 0u &&
@@ -2484,22 +2548,33 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                          ((float)st->sum_sad / ((float)st->total_cnt * 256.0f)) > 0.18f &&
                          ((float)st->hi_cnt / (float)st->total_cnt) > 0.55f);
             if (is_cut) {
+                is_cut_fb = 1;
                 atomic_store_explicit(&g_fg_cut_reset, 1, memory_order_relaxed);
+                fg_ane_note_cut();
                 atomic_fetch_add_explicit(&g_fg_me_cuts, 1, memory_order_relaxed);
             }
         }
         if (keep_ane_in && keep_ane_out_p) {
-            if (!f.error && g_fg_ane_q && g_fg_ane_model &&
+            if (!f.error && !is_cut_fb && g_fg_ane_eval_q && g_fg_ane_model &&
+                atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
                 atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == ane_gen_snap) {
                 int pslot = ane_pack_slot;
+                uint64_t pseq = ane_pack_seq;
                 uint64_t gsnap = ane_gen_snap;
                 nvn_ane_model_t *am = g_fg_ane_model;
-                dispatch_async(g_fg_ane_q, ^{ @autoreleasepool {
+                dispatch_async(g_fg_ane_eval_q, ^{ @autoreleasepool {
                     const int ish[4] = {1, 6, 135, 240};
                     const int osh[4] = {1, 3, 135, 240};
+                    int was_zc = 0;
                     if (atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == gsnap &&
-                        nvn_ane_eval_f16(am, keep_ane_in.contents, ish, keep_ane_out_p.contents, osh)) {
-                        if (atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == gsnap) {
+                        pseq > atomic_load_explicit(&g_fg_ane_cut_seq, memory_order_acquire) &&
+                        nvn_ane_eval_f16_zero_copy(am, keep_ane_in.contents, ish, keep_ane_out_p.contents, osh, &was_zc)) {
+                        if (!atomic_exchange_explicit(&g_fg_ane_logged_zc, 1, memory_order_relaxed)) {
+                            MLOG("frame generation ANE: first eval completed (zero_copy=%d)", was_zc);
+                        }
+                        if (atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == gsnap &&
+                            pseq > atomic_load_explicit(&g_fg_ane_cut_seq, memory_order_acquire)) {
+                            atomic_store_explicit(&g_fg_ane_slot_seq[pslot], pseq, memory_order_release);
                             atomic_store_explicit(&g_fg_ane_ready_slot, pslot, memory_order_release);
                         }
                     }

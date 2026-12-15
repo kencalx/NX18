@@ -24,6 +24,9 @@
 #include <os/os_sync_wait_on_address.h>   // parked yields (park_yield)
 #include "dm_spin.h"   // WFET for the short spins (hand_spin, thr_free; DM_HOST_SPIN)
 #include "dm_line.h"   // DM_LINE: the hot shared words, each alone on its 128-byte line
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 #define R_TIMEOUT     0xEA01u   // Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
@@ -61,10 +64,11 @@ static void se_unbind(uint32_t wh) {   // caller holds G
 typedef struct event { int signaled; int refs; } event_t;
 // Compact fixed-offset per-thread fast state read/updated directly by entry.S _dm_fast_gate (zero NEON, pure GPR).
 // Embedded via common-initial-sequence union at offset 0 of thr_t so every field is unified with thr_t and sits in one 128-byte line.
-enum { FAST_SLOW_PAUSE = 1u, FAST_SLOW_QOS = 2u, FAST_SLOW_YIELD = 4u, FAST_SLOW_BR = 8u };
+enum { FAST_SLOW_PAUSE = 1u, FAST_SLOW_QOS = 2u, FAST_SLOW_YIELD = 4u, FAST_SLOW_BR = 8u, FAST_SLOW_PARK_SELF = 16u };
 enum { DM_FAST_SVC_SLOW_HLECOUNT = 1u << 16, DM_FAST_SVC_SLOW_PREEMPT = 1u << 17 };
 __attribute__((weak)) _Alignas(128) _Atomic uint32_t dm_fast_svc_slow;
 __attribute__((weak)) void dm_gate_set_fast_thr(void *p) { (void)p; }
+__attribute__((weak)) uint64_t dm_gate_orig_for_ret(uint64_t ret_addr) { return ret_addr; }
 typedef struct {
     uint64_t nsvc_any;      // +0
     uint64_t nsvc;          // +8
@@ -229,6 +233,8 @@ static inline int park_is_bg(const thr_t *t) { return t && __atomic_load_n(&t->p
 // point (the flag a parked loop polls) before the look at g_pk_reg: a thread that registers after it takes its snapshot of the word after registering, then reads the guest's state
 static inline void park_progress(void) {
     if (atomic_load_explicit(&g_pk_mode, memory_order_relaxed) <= 0) return;
+    if (__builtin_expect(atomic_load_explicit(&g_pk_reg, memory_order_acquire) +
+                         atomic_load_explicit(&g_pk_bg_reg, memory_order_acquire) == 0, 1)) return;
     atomic_thread_fence(memory_order_seq_cst);
     thr_t *me = thr_self();
     if (!park_is_bg(me) && atomic_load_explicit(&g_pk_reg, memory_order_relaxed)) {
@@ -253,13 +259,13 @@ static inline int park_reg(thr_t *me, int on) {
         me->pk_bg = bg;
         me->pk_reg = 1;
         atomic_fetch_add(bg ? &g_pk_bg_reg : &g_pk_reg, 1);
-        atomic_fetch_add_explicit(&dm_fast_svc_slow, 1u, memory_order_seq_cst);
+        atomic_fetch_or_explicit(&me->fast.slow, FAST_SLOW_PARK_SELF, memory_order_release);
         return 1;
     }
     if (!me->pk_reg) return 0;
     me->pk_reg = 0;
     atomic_fetch_add(me->pk_bg ? &g_pk_bg_reg : &g_pk_reg, -1);
-    atomic_fetch_sub_explicit(&dm_fast_svc_slow, 1u, memory_order_release);
+    atomic_fetch_and_explicit(&me->fast.slow, ~FAST_SLOW_PARK_SELF, memory_order_release);
     return 1;
 }
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
@@ -1236,21 +1242,23 @@ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
 void thr_svc_enter(uint64_t *regs, uint64_t pc) {
     thr_t *t = thr_self(); if (!t) return;
     t->nsvc_any++;
-    t->svc_pc = pc; t->svc_x18 = (uint64_t)(uintptr_t)pthread_getspecific(g_key18); atomic_store(&t->svc_regs, regs); atomic_fetch_or(&t->svc_state, 1);
+    t->svc_pc = pc; t->svc_x18 = (uint64_t)(uintptr_t)pthread_getspecific(g_key18);
+    atomic_store_explicit(&t->svc_regs, regs, memory_order_release);
+    atomic_fetch_or(&t->svc_state, 1);
     if (atomic_load_explicit(&t->qos_pending, memory_order_relaxed) && atomic_exchange(&t->qos_pending, 0)) {
         g_lock(); qos_apply(t);
         if (!atomic_load_explicit(&t->qos_pending, memory_order_relaxed))
             atomic_fetch_and_explicit(&t->fast.slow, ~FAST_SLOW_QOS, memory_order_release);
         g_unlock();
     }
-    if (atomic_load(&t->pause_req)) { g_lock(); if (t->pause_req && !t->paused) { t->paused = 1; pthread_cond_broadcast(&t->pcv); } g_unlock(); }
+    if (atomic_load_explicit(&t->pause_req, memory_order_acquire)) { g_lock(); if (t->pause_req && !t->paused) { t->paused = 1; pthread_cond_broadcast(&t->pcv); } g_unlock(); }
 }
 void thr_svc_leave(void) {
     thr_t *t = thr_self(); if (!t) return;
-    int in = 1; if (atomic_compare_exchange_strong(&t->svc_state, &in, 0)) { atomic_store(&t->svc_regs, NULL); return; }   // no pause requested: G is not needed (every other thread's SVC takes it)
+    int in = 1; if (atomic_compare_exchange_strong(&t->svc_state, &in, 0)) { atomic_store_explicit(&t->svc_regs, NULL, memory_order_relaxed); return; }   // no pause requested: G is not needed (every other thread's SVC takes it)
     g_lock();
     while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv, NULL); }
-    t->paused = 0; atomic_fetch_and(&t->svc_state, ~1); atomic_store(&t->svc_regs, NULL);
+    t->paused = 0; atomic_fetch_and(&t->svc_state, ~1); atomic_store_explicit(&t->svc_regs, NULL, memory_order_relaxed);
     g_unlock();
 }
 static void pause_install(void) {
@@ -1263,11 +1271,11 @@ typedef struct { uint64_t r[29], fp, lr, sp, pc; uint32_t pstate, pad; __uint128
 _Static_assert(sizeof(hz_ctx_t) == 0x320, "ThreadContext");
 static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
     memset(o, 0, sizeof *o);
-    const uint64_t *r = atomic_load(&t->svc_regs);
+    const uint64_t *r = atomic_load_explicit(&t->svc_regs, memory_order_acquire);
     if (r) {   // gate frame: x0..x30 at +0, q0..q31 at +256, nzcv / fpsr / fpcr at +768 / +776 / +784, the gate block's sp at +792 (the guest's sp before the gate block's push less 16)
         for (int i = 0; i < 29; i++) o->r[i] = r[i];
         o->r[18] = t->svc_x18;   // the gate frame's x18 is the host's (see on_pause_sig)
-        o->fp = r[29]; o->lr = r[30]; o->sp = r[99]; o->pc = t->svc_pc; o->pstate = (uint32_t)r[96];
+        o->fp = r[29]; o->lr = r[30]; o->sp = r[99]; o->pc = dm_gate_orig_for_ret(t->svc_pc); o->pstate = (uint32_t)r[96];
         memcpy(o->v, r + 32, sizeof o->v); o->fpsr = (uint32_t)r[97]; o->fpcr = (uint32_t)r[98];
     } else if (t->ctx_ok) {
         memcpy(o->r, t->ctx_x, sizeof o->r); o->fp = t->ctx_fp; o->lr = t->ctx_lr; o->sp = t->ctx_sp; o->pc = t->ctx_pc; o->pstate = t->ctx_pstate;
@@ -1759,9 +1767,19 @@ static void yield_for(thr_t *me, uint64_t run_ns, int clock) {
 // A wait whose pass reads the system clock (dm_clock_reads moved since the last yield of the run) waits for a time, not for another thread's handoff: a clock wait (clock_wait).
 static inline uint64_t fnv_mix(uint64_t sig, uint64_t v) { return (sig ^ v) * 0x100000001b3ull; }
 static uint64_t yield_sig(const uint64_t *regs) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    uint32_t c0 = 0x84222325u, c1 = 0xcbf29ce4u;
+    c0 = __crc32cd(c0, regs[19]); c1 = __crc32cd(c1, regs[20]);
+    c0 = __crc32cd(c0, regs[21]); c1 = __crc32cd(c1, regs[22]);
+    c0 = __crc32cd(c0, regs[23]); c1 = __crc32cd(c1, regs[24]);
+    c0 = __crc32cd(c0, regs[25]); c1 = __crc32cd(c1, regs[26]);
+    c0 = __crc32cd(c0, regs[27]); c1 = __crc32cd(c1, regs[28]);
+    return ((uint64_t)c1 << 32) | c0;
+#else
     uint64_t sig = 0xcbf29ce484222325ull;
     for (int i = 19; i <= 28; i++) sig = fnv_mix(sig, regs[i]);
     return sig;
+#endif
 }
 // 1 when consecutive moved yields at the same call site (lr) advance a user-space pointer by >64 B alongside
 // at least one other callee-saved state register (e.g. a job queue cursor + distinct heap job object pointer),
@@ -1927,7 +1945,9 @@ static void park_yield(thr_t *me) {
     _Atomic int *ps = me->pk_bg ? &g_pk_bg_sleep : &g_pk_sleep;
     THR_STAT_ADD(me->npark, 1); me->sleeping = 1;
     atomic_fetch_add(ps, 1);
+    atomic_fetch_add_explicit(&dm_fast_svc_slow, 1u, memory_order_seq_cst);
     park_wait(pw, me->pk_v, atomic_load_explicit(&g_pk_cap, memory_order_relaxed));   // returns at once if the word moved since the snapshot; EINTR and a spurious return are a shorter park
+    atomic_fetch_sub_explicit(&dm_fast_svc_slow, 1u, memory_order_release);
     atomic_fetch_sub(ps, 1);
     me->sleeping = 0;
     if (atomic_load_explicit(pw, memory_order_relaxed) != me->pk_v) THR_STAT_ADD(me->npark_woke, 1);
@@ -2918,7 +2938,10 @@ static void lock_owner_red(const char *svc, uint64_t addr, uint32_t word, uint32
 static int svc_thread_impl(int num, uint64_t *regs) {
     { thr_t *me = thr_self(); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; }
       // any thread SVC but a yield (SleepThread up to 20.1 µs, case 0x0B) ends the caller's tight run and is progress for a parked thread (DM_YIELD_PARK)
-      if (num != 0x0B || (int64_t)regs[0] > SP_NEAR_NS + 100) { if (me) { if (me->pk_reg) park_reg(me, 0); if (atomic_load_explicit(&me->br_n, memory_order_relaxed)) barrier_rescue_end(me); me->ys_parked = 0; me->ys_bridged = 0; } park_progress(); } }
+      if (num != 0x0B || (int64_t)regs[0] > SP_NEAR_NS + 100) {
+          if (me) { if (me->pk_reg) park_reg(me, 0); if (atomic_load_explicit(&me->br_n, memory_order_relaxed)) barrier_rescue_end(me); me->ys_parked = 0; me->ys_bridged = 0; }
+          if (num != 0x12 && num != 0x17 && num != 0x1B && num != 0x1D && num != 0x35 && num != 0x37) park_progress();
+      } }
     if (g_flag.thr && num != 0x0B) { thr_t *me = thr_self(); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)

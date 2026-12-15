@@ -30,7 +30,6 @@ Darwin-native compiled ARM64 C harnesses (-O2 and -fsanitize=thread TSan on Appl
 """
 
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys

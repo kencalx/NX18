@@ -1134,10 +1134,10 @@ class TestW48NeuralAutoHdrStatic(unittest.TestCase):
         self.assertIn("k_autohdr_mpp_weights_fp16[AUTOHDR_MPP_WEIGHT_HALFS]", hdr)
         self.assertIn('"manifest.json"', hdr)
         m_cnt = re.search(r"#define AUTOHDR_COREAI_PKG_FILE_COUNT (\d+)u", hdr)
-        self.assertIsNotNone(m_cnt)
+        assert m_cnt is not None
         self.assertGreaterEqual(int(m_cnt.group(1)), 2)
         m_w = re.search(r"k_autohdr_mpp_weights_fp16\[AUTOHDR_MPP_WEIGHT_HALFS\] = \{(.+?)\};", hdr, re.S)
-        self.assertIsNotNone(m_w)
+        assert m_w is not None
         vals = re.findall(r"0x[0-9a-fA-F]{4}", m_w.group(1))
         self.assertEqual(len(vals), 3234)
         nonzero = sum(1 for v in vals if int(v, 16) != 0)

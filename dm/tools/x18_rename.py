@@ -1080,7 +1080,7 @@ def resolve_adr_switches(img, fn_insl, region_start, region_end):
                 if not ok_merge:
                     continue
                 if extra_cnts:
-                    count = max(count, max(extra_cnts))
+                    count = max(count, *extra_cnts)
             found_cand = {
                 'k_br': k_br, 'br_addr': br_addr, 'k_adr': k_adr, 'adr_addr': fn_insl[k_adr].address,
                 'adr_target': adr_t, 'k_ld': k_ld, 'guard_lo': guard_lo, 'guard_lo_addr': g_lo_addr,
@@ -1439,7 +1439,7 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
         if k == 'lit':
             if internal:
                 li = _lit_info(w)
-                if li is None or t <= start or t % 4 != 0 or t + li[2] > end:
+                if li is None or t is None or t <= start or t % 4 != 0 or t + li[2] > end:
                     raise Refuse(f'a literal load from inside it at {x.address:#x}')
                 kind[i], tgt[i] = 'lit_in', t
             else:
@@ -2122,7 +2122,7 @@ def plan_loop(img, lo, hi, *, md=None, inbound_refs=(), other_sites=(), switches
         if k == 'lit':
             if internal:
                 li = _lit_info(w)
-                if li is None or t <= lo or t % 4 != 0 or t + li[2] > hi:
+                if li is None or t is None or t <= lo or t % 4 != 0 or t + li[2] > hi:
                     raise Refuse(f'a literal load from inside it at {x.address:#x}')
                 kind[i], tgt[i] = 'lit_in', t
             else:

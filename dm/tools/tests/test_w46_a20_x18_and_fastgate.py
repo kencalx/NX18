@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+from typing import Any
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -33,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import x18_rename as xr  # noqa: E402
 from nso_asm import ADRP, B, NOP  # noqa: E402
 
+uc: Any = None
+arm: Any = None
 try:
     uc = importlib.import_module("unicorn")
     arm = importlib.import_module("unicorn.arm64_const")
@@ -40,7 +43,6 @@ try:
     UC_Q = [getattr(arm, f"UC_ARM64_REG_Q{i}") for i in range(32)]
     HAS_UNICORN = True
 except ImportError:
-    uc = arm = None
     UC_X = UC_Q = []
     HAS_UNICORN = False
 
@@ -234,7 +236,7 @@ class TestW46StaticInvariants(unittest.TestCase):
         self.assertIn("ldr x2, [x17, #56]", entry_s)
         # Ensure pure GPR inside _dm_fast_gate (between _dm_fast_gate: and Lfast_gate_slow:)
         m = re.search(r"_dm_fast_gate:(.*?)Lfast_gate_slow:", entry_s, re.S)
-        self.assertIsNotNone(m)
+        assert m is not None
         self.assertNotRegex(m.group(1), r"\b[qdv]\d+\b", "NEON register used inside _dm_fast_gate")
 
 
@@ -532,6 +534,7 @@ class TestFarExternalPcrelThunks(unittest.TestCase):
                     pc_i = base + 4 * (xr.STUB_WORDS + idx)
                     bk, bt = xr.branch_info(out[xr.STUB_WORDS + idx], pc_i)
                     self.assertEqual(bk, "b", f"idx={idx} should branch to far thunk")
+                    assert bt is not None
                     self.assertGreaterEqual(bt, base + 4 * (xr.STUB_WORDS + len(insns)))
                 # Verify every word in out (except off-path placeholder) disassembles cleanly
                 for wi, w in enumerate(out):
@@ -603,6 +606,7 @@ class TestFarExternalPcrelThunks(unittest.TestCase):
                     # GPR non-xzr and adr thunks must NEVER touch x16/x17 or stack (stur/ldur)!
                     pc0 = base + 4 * xr.STUB_WORDS
                     _, th = xr.branch_info(out[xr.STUB_WORDS], pc0)
+                    assert th is not None
                     th_idx = (th - base) // 4
                     th_mns = [
                         next(MD.disasm(struct.pack("<I", w), base + 4 * (th_idx + j))).mnemonic

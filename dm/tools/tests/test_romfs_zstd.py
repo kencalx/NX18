@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """End-to-end verification of DMROMFS2 Zstd support across Python (romfs_image.py, romfs.py) and C (romfs_image.h, romfs_identity.h, dm_zstd.h)."""
-import hashlib
-import os
 from pathlib import Path
 import random
 import subprocess
@@ -138,6 +136,7 @@ class RomFSZstdTests(unittest.TestCase):
             (src / 'sub/small.json').write_bytes(small_c)
             # 3. Already-compressed .zs file (must stay RAW, flags == 0)
             z = romfs._zstd()
+            assert z is not None
             zs_data = z.compress(b'already compressed asset' * 1000)
             (src / 'sub/already.zs').write_bytes(zs_data)
             # 4. Incompressible random file (must stay RAW, flags == 0)

@@ -21,7 +21,12 @@ enum { ROMFS_ID_OK, ROMFS_ID_NONE /* no expected identity: not a slim build */, 
 
 static uint64_t romfs_id_mix(uint64_t h, const uint8_t *p, size_t n) {   // n multiple of 8
     for (size_t i = 0; i < n; i += 8) {
-        uint64_t w = 0; for (int k = 7; k >= 0; k--) w = w << 8 | p[i + (size_t)k];
+        uint64_t w;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        w = 0; for (int k = 7; k >= 0; k--) w = w << 8 | p[i + (size_t)k];
+#else
+        memcpy(&w, p + i, 8);
+#endif
         h = (h ^ w) * 0x100000001b3ull;
     }
     return h;

@@ -1914,8 +1914,8 @@ kernel void fg_mpp_matmul16x16(
   op.run(tA, tB, tC);
 }
 
-// Wave 50 (DM_FRAMEGEN_ANE): pack prev_l1 + cur_l1 into static NCHW [1, 6, 135, 240] FP16
-// (prev Y/gx/gy in ch 0..2, cur Y/gx/gy in ch 3..5) for dedicated Apple Neural Engine optical flow.
+// Wave 50 (DM_FRAMEGEN_ANE): pack cur_l1 + prev_l1 into static NCHW [1, 6, 135, 240] FP16
+// (cur Y/gx/gy in ch 0..2, prev Y/gx/gy in ch 3..5) for dedicated Apple Neural Engine optical flow.
 kernel void fg_ane_pack_l1(
     texture2d<half, access::sample> cur_l1 [[texture(0)]],
     texture2d<half, access::sample> prev_l1 [[texture(1)]],

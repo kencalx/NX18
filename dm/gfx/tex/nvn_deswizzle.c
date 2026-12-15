@@ -57,10 +57,6 @@ static inline void gob_deswizzle_sw1_half(const uint8_t *g, uint8_t *r0, size_t 
     gob_store16(r2 + 0, v4); gob_store16(r2 + 16, v6); gob_store16(r2 + 32, u4); gob_store16(r2 + 48, u6);
     gob_store16(r3 + 0, v5); gob_store16(r3 + 16, v7); gob_store16(r3 + 32, u5); gob_store16(r3 + 48, u7);
 }
-static inline void gob_deswizzle_sw1(const uint8_t *g, uint8_t *lin, size_t pitch) {
-    gob_deswizzle_sw1_half(g, lin, pitch);
-    gob_deswizzle_sw1_half(g + 128, lin + 4 * pitch, pitch);
-}
 
 static inline void gob_swizzle_sw1_half(uint8_t *g, const uint8_t *r0, size_t pitch) {
     const uint8_t *r1 = r0 + pitch, *r2 = r1 + pitch, *r3 = r2 + pitch;
@@ -73,10 +69,6 @@ static inline void gob_swizzle_sw1_half(uint8_t *g, const uint8_t *r0, size_t pi
     gob_v16 d0 = gob_load16(r3 + 0), d1 = gob_load16(r3 + 16), d2 = gob_load16(r3 + 32), d3 = gob_load16(r3 + 48);
     gob_store16(g0 + 64, c0); gob_store16(g0 + 80, d0); gob_store16(g0 + 96, c1); gob_store16(g0 + 112, d1);
     gob_store16(g1 + 64, c2); gob_store16(g1 + 80, d2); gob_store16(g1 + 96, c3); gob_store16(g1 + 112, d3);
-}
-static inline void gob_swizzle_sw1(uint8_t *g, const uint8_t *lin, size_t pitch) {
-    gob_swizzle_sw1_half(g, lin, pitch);
-    gob_swizzle_sw1_half(g + 128, lin + 4 * pitch, pitch);
 }
 
 static inline void gob_deswizzle_sw2_half(const uint8_t *g, uint8_t *r0, size_t pitch) {
@@ -95,10 +87,6 @@ static inline void gob_deswizzle_sw2_half(const uint8_t *g, uint8_t *r0, size_t 
     gob_store16(r2 + 0, v2); gob_store16(r2 + 16, v6); gob_store16(r2 + 32, u2); gob_store16(r2 + 48, u6);
     gob_store16(r3 + 0, v3); gob_store16(r3 + 16, v7); gob_store16(r3 + 32, u3); gob_store16(r3 + 48, u7);
 }
-static inline void gob_deswizzle_sw2(const uint8_t *g, uint8_t *lin, size_t pitch) {
-    gob_deswizzle_sw2_half(g, lin, pitch);
-    gob_deswizzle_sw2_half(g + 128, lin + 4 * pitch, pitch);
-}
 
 static inline void gob_swizzle_sw2_half(uint8_t *g, const uint8_t *r0, size_t pitch) {
     const uint8_t *r1 = r0 + pitch, *r2 = r1 + pitch, *r3 = r2 + pitch;
@@ -111,10 +99,6 @@ static inline void gob_swizzle_sw2_half(uint8_t *g, const uint8_t *r0, size_t pi
     gob_store16(g0 + 64, a1); gob_store16(g0 + 80, b1); gob_store16(g0 + 96, c1); gob_store16(g0 + 112, d1);
     gob_store16(g1 + 0,  a2); gob_store16(g1 + 16, b2); gob_store16(g1 + 32, c2); gob_store16(g1 + 48, d2);
     gob_store16(g1 + 64, a3); gob_store16(g1 + 80, b3); gob_store16(g1 + 96, c3); gob_store16(g1 + 112, d3);
-}
-static inline void gob_swizzle_sw2(uint8_t *g, const uint8_t *lin, size_t pitch) {
-    gob_swizzle_sw2_half(g, lin, pitch);
-    gob_swizzle_sw2_half(g + 128, lin + 4 * pitch, pitch);
 }
 
 // One row of bytes, unrolling full 64-byte (4-segment) GOB columns with vector loads/stores; a row whose
@@ -152,34 +136,50 @@ static inline void move_bl_row(uint8_t *bl, uint8_t *lin, uint32_t bytes, uint64
     }
 }
 
-// One 8-row GOB band across width_bytes: full 64-byte GOB columns take the vectorized full-GOB path,
-// and any right-edge partial column (width_bytes & 63) falls back to move_bl_row without touching past width_bytes.
+// One 8-row GOB band across width_bytes: split into two 4-row phases (r0..r3, then r4..r7) so
+// power-of-2 pitches (8192, 16384) keep <= 5 active cache lines per 8-way Apple Silicon L1D set
+// (instead of 9+ active lines thrashing the set). Any right-edge partial column falls back to move_bl_row.
 static inline void move_gob_band(uint8_t *band_bl, uint8_t *band_lin, uint32_t width_bytes, size_t pitch, uint64_t block, int sw2, int to_linear) {
     uint32_t ngobs = width_bytes >> 6, tail_bytes = width_bytes & 63u;
-    size_t boff = 0;
-    uint8_t *lin = band_lin;
     if (to_linear) {
         if (!sw2) {
+            size_t boff = 0; uint8_t *lin = band_lin;
             for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
-                gob_deswizzle_sw1(band_bl + boff, lin, pitch);
+                gob_deswizzle_sw1_half(band_bl + boff, lin, pitch);
+            boff = 0; lin = band_lin + 4 * pitch;
+            for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
+                gob_deswizzle_sw1_half(band_bl + boff + 128, lin, pitch);
         } else {
+            size_t boff = 0; uint8_t *lin = band_lin;
             for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
-                gob_deswizzle_sw2(band_bl + boff, lin, pitch);
+                gob_deswizzle_sw2_half(band_bl + boff, lin, pitch);
+            boff = 0; lin = band_lin + 4 * pitch;
+            for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
+                gob_deswizzle_sw2_half(band_bl + boff + 128, lin, pitch);
         }
     } else {
         if (!sw2) {
+            size_t boff = 0; uint8_t *lin = band_lin;
             for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
-                gob_swizzle_sw1(band_bl + boff, lin, pitch);
+                gob_swizzle_sw1_half(band_bl + boff, lin, pitch);
+            boff = 0; lin = band_lin + 4 * pitch;
+            for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
+                gob_swizzle_sw1_half(band_bl + boff + 128, lin, pitch);
         } else {
+            size_t boff = 0; uint8_t *lin = band_lin;
             for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
-                gob_swizzle_sw2(band_bl + boff, lin, pitch);
+                gob_swizzle_sw2_half(band_bl + boff, lin, pitch);
+            boff = 0; lin = band_lin + 4 * pitch;
+            for (uint32_t gx = 0; gx < ngobs; gx++, boff += (size_t)block, lin += 64)
+                gob_swizzle_sw2_half(band_bl + boff + 128, lin, pitch);
         }
     }
     if (tail_bytes) {
         const gob_segments *gob = &g_segments[sw2];
-        uint8_t *tail_bl = band_bl + boff;
+        uint8_t *tail_bl = band_bl + (size_t)ngobs * (size_t)block;
+        uint8_t *tail_lin = band_lin + (size_t)ngobs * 64;
         for (uint32_t dy = 0; dy < 8; dy++)
-            move_bl_row(tail_bl + gob->y[dy], lin + (size_t)dy * pitch, tail_bytes, block, gob->x, to_linear);
+            move_bl_row(tail_bl + gob->y[dy], tail_lin + (size_t)dy * pitch, tail_bytes, block, gob->x, to_linear);
     }
 }
 
@@ -198,14 +198,19 @@ uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, u
 static uint32_t mip(uint32_t s, unsigned l) { if (l >= 32) return 1; s >>= l; return s ? s : 1; }
 
 // Geometry of this level: width-in-blocks byte count, block row count, slice count, and where this level and layer starts in storage; returns -1 for unsupported textures
-int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
-                       uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base, unsigned *th, unsigned *td, uint32_t *bpb) {
+static int deswizzle_geom_ex(const nvn_texdesc *d, unsigned level, unsigned layer,
+                             uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base,
+                             uint32_t *lvl_gobs, unsigned *th, unsigned *td, uint32_t *bpb) {
     if (!d || level >= 32 || !row_bytes || !rows || !slices || !base || !th || !td || !bpb) return -1;
     if (d->target == 5 || d->target == 6 || d->target == 10 || (d->flags & 0x50) || d->samples > 1) return -1;   // MS / BUFFER / LINEAR / LINEAR_RENDER_TARGET
     int bw, bh; *bpb = (uint32_t)nvn_fmt_bpb(d->format, &bw, &bh);
     if (!*bpb || level >= (d->levels ? d->levels : 1)) return -1;
-    nvn_texlayout L; nvn_tex_layout(d, &L);
-    if (layer >= L.layers) return -1;
+    uint64_t layer_off = 0;
+    if (layer > 0) {
+        nvn_texlayout L; nvn_tex_layout(d, &L);
+        if (layer >= L.layers) return -1;
+        layer_off = (uint64_t)layer * L.layer_size;
+    }
     int one_d = d->target == 0 || d->target == 3;
     uint32_t w = mip(d->width, level), h = one_d ? 1 : mip(d->height, level);
     *slices = d->target == 2 ? mip(d->depth ? d->depth : 1, level) : 1;
@@ -213,17 +218,23 @@ int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
     uint64_t rows64 = ((uint64_t)h + (uint32_t)bh - 1) / (uint32_t)bh;
     if (rb64 > UINT32_MAX || rows64 > UINT32_MAX) return -1;
     *row_bytes = (uint32_t)rb64; *rows = (uint32_t)rows64;
-    *base = (uint64_t)layer * L.layer_size + nvn_tex_level_offset(d, level);
-    nvn_tex_level_tiles(d, level, th, td);
+    uint64_t loff = 0;
+    nvn_tex_level_info(d, level, &loff, lvl_gobs, th, td);
+    *base = layer_off + loff;
     return 0;
+}
+
+int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
+                       uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base, unsigned *th, unsigned *td, uint32_t *bpb) {
+    return deswizzle_geom_ex(d, level, layer, row_bytes, rows, slices, base, NULL, th, td, bpb);
 }
 
 static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *bl, uint64_t bl_at, uint8_t *lin, size_t pitch, int to_linear) {   // bl: the storage from byte bl_at on
     if (!d || !bl || !lin) return -1;
-    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    uint32_t row_bytes, rows, slices, bpb, lvl_gobs = 0; uint64_t base; unsigned th, td;
+    if (deswizzle_geom_ex(d, level, layer, &row_bytes, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb)) return -1;
     if (pitch < row_bytes || base < bl_at || th > 15 || td > 15) return -1;
-    bl += base - bl_at; uint64_t lb64 = (uint64_t)nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (padded in the tiled levels of a sparse texture or a packaged layout with width alignment)
+    bl += base - bl_at; uint64_t lb64 = (uint64_t)lvl_gobs * 64;   // the row as laid out (padded in the tiled levels of a sparse texture or a packaged layout with width alignment)
     if (lb64 < row_bytes) lb64 = row_bytes;
     // Hoist nvn_bl_offset's slice and row terms out of the GOB/segment loops. The block height and depth are powers of two,
     // so their division / remainder become shifts and masks. Full 8-row x 64-byte GOBs take the vectorized full-GOB path,
@@ -261,9 +272,9 @@ int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void
 // nx blocks in dst. A block lies in one 16-byte piece of the storage, so only block sizes of 1, 2, 4, 8 and 16 bytes (-1 for others, and what nvn_deswizzle refuses)
 int nvn_deswizzle_pick(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, uint32_t step, void *dst, uint32_t nx, uint32_t ny) {
     if (!d || !src || !dst || !step) return -1;
-    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || slices != 1 || bpb > 16 || (bpb & (bpb - 1)) || th > 15 || td > 15) return -1;
-    uint64_t lb64 = (uint64_t)nvn_tex_level_gobs(d, level) * 64;   // lb: the row as laid out (move)
+    uint32_t row_bytes, rows, slices, bpb, lvl_gobs = 0; uint64_t base; unsigned th, td;
+    if (deswizzle_geom_ex(d, level, layer, &row_bytes, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb) || slices != 1 || bpb > 16 || (bpb & (bpb - 1)) || th > 15 || td > 15) return -1;
+    uint64_t lb64 = (uint64_t)lvl_gobs * 64;   // lb: the row as laid out (move)
     if (lb64 < row_bytes) lb64 = row_bytes;
     if (lb64 > UINT32_MAX) return -1;
     uint32_t lb = (uint32_t)lb64, bx = row_bytes / bpb;
@@ -311,16 +322,17 @@ int nvn_deswizzle_from(const nvn_texdesc *d, unsigned level, unsigned layer, con
     return move(d, level, layer, (uint8_t *)src, src_at, (uint8_t *)dst, dst_pitch, 1);
 }
 
-// Every addressable byte of a level and layer, as spans of the storage (upstream NXNative 401c7b09c): a dense level with no padding is one span; any other level goes by 16-byte GOB
-// segments and each row's short tail, so the GOB, block, mip and layer padding is never read. 1 when fn returned non-zero (it stops there), 0 when every span returned 0, -1 for geometry
-// nvn_deswizzle refuses. NX 18 takes the GOB order from nvn_gob_switch2, as move does
+// Every addressable byte of a level and layer, as spans of the storage (upstream NXNative 401c7b09c): a dense level with no padding is one span;
+// any other level invokes fn(gob, 512, ctx) directly for every interior full 64 B x 8 row GOB, slicing into 16-byte segments (+ row tail) only
+// on right-edge and bottom boundary GOBs so padding is never read. 1 when fn returned non-zero (it stops there), 0 when every span returned 0,
+// -1 for geometry nvn_deswizzle refuses. NX 18 takes the GOB order from nvn_gob_switch2, as move does
 int nvn_deswizzle_visit(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src,
                         int (*fn)(const uint8_t *p, size_t n, void *ctx), void *ctx) {
     if (!d || !src || !fn) return -1;
-    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || th > 15 || td > 15) return -1;
+    uint32_t row_bytes, rows, slices, bpb, lvl_gobs = 0; uint64_t base; unsigned th, td;
+    if (deswizzle_geom_ex(d, level, layer, &row_bytes, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb) || th > 15 || td > 15) return -1;
     const uint8_t *bl = (const uint8_t *)src + base;
-    uint64_t lb64 = (uint64_t)nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (move)
+    uint64_t lb64 = (uint64_t)lvl_gobs * 64;   // the row as laid out (move)
     if (lb64 < row_bytes) lb64 = row_bytes;
     uint64_t bh = 1ull << th, bd = 1ull << td;
     uint64_t block = 512ull * bh * bd, gobs_x = (lb64 + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
@@ -330,10 +342,29 @@ int nvn_deswizzle_visit(const nvn_texdesc *d, unsigned level, unsigned layer, co
         return total && fn(bl, (size_t)total, ctx) ? 1 : 0;
     }
     const gob_segments *gob = &g_segments[nvn_gob_switch2 != 0];
+    uint32_t full_gobs_x = row_bytes >> 6, tail_bytes = row_bytes & 63u;
+    uint32_t tail_full = tail_bytes >> 4, tail_rem = tail_bytes & 15u;
+    uint32_t full_rows = rows & ~7u;
     uint32_t nfull = row_bytes >> 4, tail = row_bytes & 15u;
     for (uint32_t z = 0; z < slices; z++) {
         uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1u)) * bh * 512;
-        for (uint32_t y = 0; y < rows; y++) {
+        uint32_t y = 0;
+        for (; y < full_rows; y += 8) {
+            uint64_t band = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8ull * bh - 1u)) >> 3) * 512;
+            const uint8_t *band_bl = bl + zb + band;
+            for (uint32_t gx = 0; gx < full_gobs_x; gx++)
+                if (fn(band_bl + (uint64_t)gx * block, 512, ctx)) return 1;
+            if (tail_bytes) {
+                const uint8_t *edge = band_bl + (uint64_t)full_gobs_x * block;
+                for (uint32_t dy = 0; dy < 8; dy++) {
+                    const uint8_t *r = edge + gob->y[dy];
+                    for (uint32_t s = 0; s < tail_full; s++)
+                        if (fn(r + gob->x[s], 16, ctx)) return 1;
+                    if (tail_rem && fn(r + gob->x[tail_full], tail_rem, ctx)) return 1;
+                }
+            }
+        }
+        for (; y < rows; y++) {
             uint64_t p = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8u * bh - 1u)) >> 3) * 512 + gob->y[y & 7u];
             const uint8_t *r = bl + zb + p;
             for (uint32_t j = 0; j < nfull; j++)

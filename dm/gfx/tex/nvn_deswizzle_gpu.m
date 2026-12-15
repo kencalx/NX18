@@ -126,15 +126,49 @@ int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d) {
 }
 int nvn_deswz_gpu_layers_supported(void) { return g_nvn_deswz_layers != nil; }
 int nvn_deswz_gpu_sparse_supported(void) { return g_nvn_deswz_sparse != nil; }
+static inline uint32_t deswz_gpu_mip(uint32_t s, unsigned l) { if (l >= 32) return 1; s >>= l; return s ? s : 1; }
+
+// Single-walk level geometry for GPU deswizzle dispatch: uses one nvn_tex_level_info() walk
+// instead of separate nvn_tex_layout + nvn_tex_level_offset + nvn_tex_level_tiles + nvn_tex_level_gobs calls.
+static int deswz_gpu_geom(const nvn_texdesc *d, unsigned level, unsigned layer, nvn_texlayout *layout_out,
+                          uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base,
+                          uint32_t *lvl_gobs, unsigned *th, unsigned *td, uint32_t *bpb) {
+    if (!d || level >= 32 || !row_bytes || !rows || !slices || !base || !th || !td || !bpb) return -1;
+    if (d->target == 5 || d->target == 6 || d->target == 10 || (d->flags & 0x50) || d->samples > 1) return -1;
+    int bw, bh;
+    *bpb = (uint32_t)nvn_fmt_bpb(d->format, &bw, &bh);
+    if (!*bpb || level >= (d->levels ? d->levels : 1)) return -1;
+    uint64_t layer_off = 0;
+    if (layout_out || layer > 0) {
+        nvn_texlayout L;
+        nvn_tex_layout(d, &L);
+        if (layer >= L.layers) return -1;
+        layer_off = (uint64_t)layer * L.layer_size;
+        if (layout_out) *layout_out = L;
+    }
+    int one_d = d->target == 0 || d->target == 3;
+    uint32_t w = deswz_gpu_mip(d->width, level), h = one_d ? 1 : deswz_gpu_mip(d->height, level);
+    *slices = d->target == 2 ? deswz_gpu_mip(d->depth ? d->depth : 1, level) : 1;
+    uint64_t rb64 = ((uint64_t)w + (uint32_t)bw - 1) / (uint32_t)bw * *bpb;
+    uint64_t rows64 = ((uint64_t)h + (uint32_t)bh - 1) / (uint32_t)bh;
+    if (rb64 > UINT32_MAX || rows64 > UINT32_MAX) return -1;
+    *row_bytes = (uint32_t)rb64;
+    *rows = (uint32_t)rows64;
+    uint64_t loff = 0;
+    nvn_tex_level_info(d, level, &loff, lvl_gobs, th, td);
+    *base = layer_off + loff;
+    return 0;
+}
+
 int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
                                 id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                                 const nvn_texdesc *d, unsigned level, MTLResourceID uint_view_rid,
                                 NSUInteger view_levels, NSUInteger view_layers) {
     if (!nvn_deswz_gpu_direct_supported(d) || !enc || !table || !params || !src || !uint_view_rid._impl ||
         level >= view_levels || params_off + 64 > params.length) return -1;
-    nvn_texlayout layout; nvn_tex_layout(d, &layout);
-    uint32_t row, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, 0, &row, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    nvn_texlayout layout;
+    uint32_t row, rows, slices, bpb, lvl_gobs = 0; uint64_t base; unsigned th, td;
+    if (deswz_gpu_geom(d, level, 0, &layout, &row, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb)) return -1;
     int idx = deswz_direct_bpp_idx(bpb);
     if (idx < 0 || (src_off & (uint64_t)(bpb - 1u)) || layout.size > src.length || src_off > src.length - layout.size) return -1;
     int is3d = d->target == 2;
@@ -153,7 +187,7 @@ int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4Argume
     if (!w || !h) return -1;
     struct { uint64_t src_off, base, layer_stride; uint32_t width, height, layers, level, th, td, blocks_y, gobs_x, gob2; } p = {
         src_off, base, layout.layer_size, w, h, z_count, level, th, td, blocks_y,
-        MAX(nvn_tex_level_gobs(d, level), (row + 63u) / 64u), (uint32_t)nvn_gob_switch2
+        MAX(lvl_gobs, (row + 63u) / 64u), (uint32_t)nvn_gob_switch2
     };
     _Static_assert(sizeof p <= 64, "deswz_direct param struct must fit in 64-byte cell");
     memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
@@ -188,18 +222,19 @@ static int deswz_encode(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable>
                         const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t row0, uint32_t nrows,
                         id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch) {
     if (!g_nvn_deswz_pipeline || !enc || !table || !params || !src || !dst || !d) return -1;
-    uint32_t row_bytes, rows, slices, bpb;
+    uint32_t row_bytes, rows, slices, bpb, lvl_gobs = 0;
     uint64_t base;
     unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || dst_pitch < row_bytes) return -1;
+    if (deswz_gpu_geom(d, level, layer, NULL, &row_bytes, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb) || dst_pitch < row_bytes) return -1;
+    uint32_t gobs_x_layout = MAX(lvl_gobs, (row_bytes + 63u) >> 6);
     if (row0 || nrows != UINT32_MAX) {
         uint32_t band = 8u << th;
         if (slices != 1 || row0 % band || row0 >= rows || !nrows) return -1;
-        base += (uint64_t)(row0 / band) * MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6) * 512u * (1u << th);
+        base += (uint64_t)(row0 / band) * gobs_x_layout * 512u * (1u << th);
         rows = MIN(nrows, rows - row0);
     }
     struct { uint64_t src_off, dst_off, base, pitch; uint32_t row_bytes, rows, slices, th, td, gobs_x, gob2; } p = {
-        src_off, dst_off, base, dst_pitch, row_bytes, rows, slices, th, td, MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6), (uint32_t)nvn_gob_switch2   // GOB columns as laid out (nvn_tex_level_gobs)
+        src_off, dst_off, base, dst_pitch, row_bytes, rows, slices, th, td, gobs_x_layout, (uint32_t)nvn_gob_switch2   // GOB columns as laid out (nvn_tex_level_info)
     };
     if (params_off > params.length || sizeof p > params.length - params_off) return -1;
     if (src_off > src.length || base > src.length - src_off) return -1;
@@ -250,13 +285,13 @@ int nvn_deswz_gpu_encode_layers_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4A
                                      const nvn_texdesc *d, unsigned level, unsigned layer0, unsigned nlayers,
                                      id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch, size_t dst_layer_stride) {
     if (!g_nvn_deswz_layers || !enc || !table || !params || !src || !dst || !d || !nlayers) return -1;
-    nvn_texlayout layout; nvn_tex_layout(d, &layout);
-    if (layer0 >= layout.layers || nlayers > layout.layers - layer0) return -1;
-    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, layer0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    nvn_texlayout layout;
+    uint32_t row_bytes, rows, slices, bpb, lvl_gobs = 0; uint64_t base; unsigned th, td;
+    if (deswz_gpu_geom(d, level, layer0, &layout, &row_bytes, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb)) return -1;
+    if (nlayers > layout.layers - layer0) return -1;
     if (slices != 1 || td != 0 || th > 15 || dst_pitch < row_bytes || dst_pitch > UINT32_MAX) return -1;
     if (nlayers > 1 && rows && dst_layer_stride < (uint64_t)(rows - 1u) * dst_pitch + row_bytes) return -1;
-    uint32_t gobs_x = MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6);
+    uint32_t gobs_x = MAX(lvl_gobs, (row_bytes + 63u) >> 6);
     uint32_t flags = (th & 15u) | ((td & 15u) << 4) | (((uint32_t)(nvn_gob_switch2 != 0)) << 8) | 512u;
     struct {
         uint64_t src_off, dst_off, base, src_layer_stride, dst_layer_stride;
@@ -298,7 +333,7 @@ int nvn_deswz_gpu_tile_desc(const nvn_texdesc *d, unsigned level, uint32_t tx, u
                             nvn_deswz_sparse_tile *out) {
     if (!d || !out) return -1;
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, 0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || td || slices != 1 || th > 7) return -1;
+    if (deswz_gpu_geom(d, level, 0, NULL, &row_bytes, &rows, &slices, &base, NULL, &th, &td, &bpb) || td || slices != 1 || th > 7) return -1;
     uint32_t trb = (128u >> th) * 64u, trows = 8u << th;
     uint64_t x0 = (uint64_t)tx * trb, y0 = (uint64_t)ty * trows;
     if (x0 >= row_bytes || y0 >= rows) return 0;

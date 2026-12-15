@@ -1,6 +1,7 @@
 // Horizon kernel system calls (triggered by the SDK runtime once the SDK is loaded). Only what the P1 boot chain needs is implemented: memory layout + heap + query + debug output + timing.
 // Register convention: inputs w1.. / outputs w0=Result, x1=value (GetInfo / SetHeapSize), consistent with the public Horizon ABI.
 #include "dm.h"
+#include "dm_line.h"
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
@@ -26,6 +27,7 @@
 #endif
 // hle_lifecycle.c's graceful exit; a fixture that includes this file alone still ends the process cleanly on svcExitProcess
 __attribute__((weak)) void dm_host_shutdown(const char *why) { (void)why; _exit(0); }
+__attribute__((weak)) uint64_t dm_gate_orig_for_ret(uint64_t ret_addr) { return ret_addr; }
 #ifndef DM_GAME_APP_CORES
 #define DM_GAME_APP_CORES 0   // the profile's app_cores (game.py), 0 = by the SDK; fixtures with their own profile header lack it
 #endif
@@ -1003,9 +1005,23 @@ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
 // kernel then write zeros back, as it would for all of a range the game mapped and unmapped without touching it
 static void guest_zero(uint8_t *a, uint64_t n) {
     for (uint8_t *e = a + n; a < e; a += 4096) {
+#if defined(__aarch64__)
+        uint32_t any = 0;
+        for (size_t i = 0; i < 4096; i += 64) {
+            uint64x2_t v0 = vld1q_u64((const uint64_t *)(const void *)(a + i));
+            uint64x2_t v1 = vld1q_u64((const uint64_t *)(const void *)(a + i + 16));
+            uint64x2_t v2 = vld1q_u64((const uint64_t *)(const void *)(a + i + 32));
+            uint64x2_t v3 = vld1q_u64((const uint64_t *)(const void *)(a + i + 48));
+            uint64x2_t acc = vorrq_u64(vorrq_u64(v0, v1), vorrq_u64(v2, v3));
+            any = vmaxvq_u32(vreinterpretq_u32_u64(acc));
+            if (any) break;
+        }
+        if (any) memset(a, 0, 4096);
+#else
         uint64_t w[8], any = 0;
         for (size_t i = 0; !any && i < 4096; i += sizeof w) { memcpy(w, a + i, sizeof w); any = w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]; }
         if (any) memset(a, 0, 4096);
+#endif
     }
 }
 static void alias_zero(uint64_t p, uint64_t q) {
@@ -1059,29 +1075,125 @@ static int map_source_busy(uint64_t addr, uint64_t size) { // g_map_lock held; n
 // fresh pages under them) while the pool's zero-copy Metal buffer still held the old ones: the CPU then wrote one copy and the GPU read the other. PR #1616 found that on Monster Jam Steel Titans 2,
 // whose light-grid compute shaders read stale counts from the pool and hung the GPU. hle_nvn.c registers each pool's storage at nvnMemoryPoolInitialize and removes it at nvnMemoryPoolFinalize;
 // a range registered twice (two pools over the same storage) stays shared until both are gone
-typedef struct { uint64_t lo, hi; uint32_t n; } dshare_t;
+typedef struct { uint64_t lo, hi, max_hi; uint32_t n; } dshare_t;
 static dshare_t *g_dshare; static int g_ndshare, g_cdshare;
 static pthread_mutex_t g_dshare_mu = PTHREAD_MUTEX_INITIALIZER;   // a leaf: taken under g_map_lock by the checks, alone by dm_device_share
+// Lock-free 4,096-bit (512 B) coarse filter covering [0, 64 GiB) at 16 MiB/bit so non-shared unmaps reject in O(1) without acquiring g_dshare_mu.
+// Addresses >= 64 GiB fall through directly to the O(log N) sorted prefix-max binary search under g_dshare_mu.
+#define DSHARE_BMAP_SHIFT 24u
+#define DSHARE_BMAP_WORDS 64u
+#define DSHARE_BMAP_LIMIT (UINT64_C(1) << 36)   // 64 GiB = 4,096 * 16 MiB
+DM_LINE_ARR(_Atomic uint64_t, g_dshare_bmap, [DSHARE_BMAP_WORDS]);
+#define g_dshare_bmap (g_dshare_bmap_line_.g_dshare_bmap)
+static inline void dshare_bmap_or_range(uint64_t *dst, uint64_t lo, uint64_t hi) {
+    if (lo >= DSHARE_BMAP_LIMIT || hi <= lo) return;
+    uint64_t cap_hi = hi <= DSHARE_BMAP_LIMIT ? hi : DSHARE_BMAP_LIMIT;
+    unsigned b0 = (unsigned)(lo >> DSHARE_BMAP_SHIFT), b1 = (unsigned)((cap_hi - 1) >> DSHARE_BMAP_SHIFT);
+    unsigned w0 = b0 >> 6, w1 = b1 >> 6;
+    for (unsigned w = w0; w <= w1; w++) {
+        unsigned lb = (w == w0) ? (b0 & 63u) : 0u;
+        unsigned hb = (w == w1) ? (b1 & 63u) : 63u;
+        uint64_t mask = (~UINT64_C(0) >> (63u - (hb - lb))) << lb;
+        dst[w] |= mask;
+    }
+}
+static inline void dshare_bmap_publish_or(uint64_t lo, uint64_t hi) {
+    if (lo >= DSHARE_BMAP_LIMIT || hi <= lo) return;
+    uint64_t cap_hi = hi <= DSHARE_BMAP_LIMIT ? hi : DSHARE_BMAP_LIMIT;
+    unsigned b0 = (unsigned)(lo >> DSHARE_BMAP_SHIFT), b1 = (unsigned)((cap_hi - 1) >> DSHARE_BMAP_SHIFT);
+    unsigned w0 = b0 >> 6, w1 = b1 >> 6;
+    for (unsigned w = w0; w <= w1; w++) {
+        unsigned lb = (w == w0) ? (b0 & 63u) : 0u;
+        unsigned hb = (w == w1) ? (b1 & 63u) : 63u;
+        uint64_t mask = (~UINT64_C(0) >> (63u - (hb - lb))) << lb;
+        atomic_fetch_or_explicit(&g_dshare_bmap[w], mask, memory_order_release);
+    }
+}
+static void dshare_max_hi_fixup(int from) {
+    uint64_t mx = from > 0 ? g_dshare[from - 1].max_hi : 0;
+    for (int i = from; i < g_ndshare; i++) {
+        if (g_dshare[i].hi > mx) mx = g_dshare[i].hi;
+        g_dshare[i].max_hi = mx;
+    }
+}
+static int dshare_lower_bound(uint64_t lo, uint64_t hi) {
+    int l = 0, r = g_ndshare;
+    while (l < r) {
+        int m = l + ((r - l) >> 1);
+        if (g_dshare[m].lo < lo || (g_dshare[m].lo == lo && g_dshare[m].hi < hi)) l = m + 1;
+        else r = m;
+    }
+    return l;
+}
 void dm_device_share(const void *p, uint64_t size, int share) {
     uint64_t lo = (uintptr_t)p, hi = lo + size;
     if (!size || hi < lo) return;
     pthread_mutex_lock(&g_dshare_mu);
-    int i = 0; while (i < g_ndshare && (g_dshare[i].lo != lo || g_dshare[i].hi != hi)) i++;
+    int pos = dshare_lower_bound(lo, hi);
+    int match = pos < g_ndshare && g_dshare[pos].lo == lo && g_dshare[pos].hi == hi;
     if (share) {
-        if (i == g_ndshare) {
+        if (!match) {
             if (g_ndshare == g_cdshare) { g_cdshare = g_cdshare ? 2 * g_cdshare : 64; if (!(g_dshare = realloc(g_dshare, (size_t)g_cdshare * sizeof *g_dshare))) die("device-shared range table"); } // NOLINT(bugprone-suspicious-realloc-usage): die aborts on allocation failure
-            g_dshare[g_ndshare++] = (dshare_t){lo, hi, 0};
+            if (pos < g_ndshare) memmove(&g_dshare[pos + 1], &g_dshare[pos], (size_t)(g_ndshare - pos) * sizeof *g_dshare);
+            g_dshare[pos] = (dshare_t){lo, hi, hi, 0};
+            g_ndshare++;
+            dshare_max_hi_fixup(pos);
         }
-        g_dshare[i].n++;
-    } else if (i < g_ndshare) { if (!--g_dshare[i].n) g_dshare[i] = g_dshare[--g_ndshare]; }
-    else { static int nred; if (nred++ < 8) LOG("[RED] device-shared memory %#llx+%#llx removed but never registered", (unsigned long long)lo, (unsigned long long)size); }
+        g_dshare[pos].n++;
+        dshare_bmap_publish_or(lo, hi);
+    } else if (match) {
+        if (!--g_dshare[pos].n) {
+            if (pos + 1 < g_ndshare) memmove(&g_dshare[pos], &g_dshare[pos + 1], (size_t)(g_ndshare - pos - 1) * sizeof *g_dshare);
+            g_ndshare--;
+            dshare_max_hi_fixup(pos);
+            uint64_t tmp[DSHARE_BMAP_WORDS];
+            memset(tmp, 0, sizeof tmp);
+            for (int i = 0; i < g_ndshare; i++) dshare_bmap_or_range(tmp, g_dshare[i].lo, g_dshare[i].hi);
+            for (unsigned w = 0; w < DSHARE_BMAP_WORDS; w++)
+                atomic_store_explicit(&g_dshare_bmap[w], tmp[w], memory_order_release);
+        }
+    } else {
+        static int nred; if (nred++ < 8) LOG("[RED] device-shared memory %#llx+%#llx removed but never registered", (unsigned long long)lo, (unsigned long long)size);
+    }
     pthread_mutex_unlock(&g_dshare_mu);
 }
 // Whether [addr, addr + size) holds a device-shared page; says which (and what refused it) the first few times
 static int device_shared(uint64_t addr, uint64_t size, const char *what) {
+    if (!size || addr > UINT64_MAX - size) return 0;
+    uint64_t end = addr + size;
+    if (end <= DSHARE_BMAP_LIMIT) {
+        unsigned b0 = (unsigned)(addr >> DSHARE_BMAP_SHIFT), b1 = (unsigned)((end - 1) >> DSHARE_BMAP_SHIFT);
+        unsigned w0 = b0 >> 6, w1 = b1 >> 6;
+        int maybe = 0;
+        for (unsigned w = w0; w <= w1; w++) {
+            unsigned lb = (w == w0) ? (b0 & 63u) : 0u;
+            unsigned hb = (w == w1) ? (b1 & 63u) : 63u;
+            uint64_t mask = (~UINT64_C(0) >> (63u - (hb - lb))) << lb;
+            if (atomic_load_explicit(&g_dshare_bmap[w], memory_order_acquire) & mask) { maybe = 1; break; }
+        }
+        if (!maybe) return 0;
+    }
     uint64_t lo = 0, hi = 0;
     pthread_mutex_lock(&g_dshare_mu);
-    for (int i = 0; i < g_ndshare && !hi; i++) if (addr < g_dshare[i].hi && g_dshare[i].lo < addr + size) { lo = g_dshare[i].lo; hi = g_dshare[i].hi; }
+    // Upper bound on lo < end: all entries at index >= hi_idx have lo >= end (cannot overlap).
+    int l = 0, r = g_ndshare;
+    while (l < r) {
+        int m = l + ((r - l) >> 1);
+        if (g_dshare[m].lo < end) l = m + 1;
+        else r = m;
+    }
+    int hi_idx = l;
+    if (hi_idx > 0 && g_dshare[hi_idx - 1].max_hi > addr) {
+        // Smallest k < hi_idx with max_hi > addr is guaranteed to have g_dshare[k].hi > addr && g_dshare[k].lo < end.
+        l = 0; r = hi_idx;
+        while (l < r) {
+            int m = l + ((r - l) >> 1);
+            if (g_dshare[m].max_hi <= addr) l = m + 1;
+            else r = m;
+        }
+        lo = g_dshare[l].lo;
+        hi = g_dshare[l].hi;
+    }
     pthread_mutex_unlock(&g_dshare_mu);
     static _Atomic int nlog;
     if (hi && atomic_fetch_add(&nlog, 1) < 8) LOG("[mem] %s %#llx+%#llx refused: it holds device-shared memory (an NVN memory pool's storage %#llx..%#llx), ResultInvalidCurrentMemory as on Horizon",
@@ -1655,12 +1767,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         module_t *mm = module_of((void *)regs[30]);
         static int nb;
-        LOG("Break#%d reason=%#llx Result=%#x svc at %s+%#llx", ++nb, regs[0], res, mm ? mm->name : "?", orig_addr);
+        uint64_t break_orig = dm_gate_orig_for_ret(orig_addr);
+        LOG("Break#%d reason=%#llx Result=%#x svc at %s+%#llx", ++nb, regs[0], res, mm ? mm->name : "?", break_orig);
         dm_backtrace(regs[29]);
         if (regs[0] & 0x80000000ull) return 0;   // notification only, can continue
         _exit(42);
     }
-    case 0x1E: guest_clock_read_wait(); regs[0] = 0; regs[1] = guest_ticks(); return 0;   // GetSystemTick
+    case 0x1E: guest_clock_read_wait(); dm_clock_fast_refresh(); regs[0] = 0; regs[1] = guest_ticks(); return 0;   // GetSystemTick
     case 0x27: {  // OutputDebugString(str, len)
         if (g_flag.dbg && regs[0] >= 0x1000 && regs[1]) {
             size_t len = regs[1] > 4096 ? 4096 : (size_t)regs[1];

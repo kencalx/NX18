@@ -65,13 +65,13 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 #define FH_OUT(h) ((uint64_t)(h) << 4)
 #define FH_IN(h) ((uint64_t)(h) >> 4)
 typedef struct {
-    char name[32]; char dir[1024]; char overlay[4096]; char commit[1024];
+    char name[32]; uint8_t nlen; char dir[1024]; char overlay[4096]; char commit[1024];
     char cvar_rel[256];              // canonical "/..." path of the sole cvar overlay file when overlay == g_cvar_root ("" = none)
     romfs_img *img;                  // non-NULL: dir is a RomFS image file
     int ro, immutable;               // immutable: game files, add-on content, system data (a read-only save that fell back from its transaction is not: it is scanned live)
     int aoc;                         // add-on content: Unmount releases the name (mount_aoc)
     int released;                    // an add-on content entry after its Unmount: kept for open handles and a later mount of its image, matched by no name (mnt_is)
-    _Atomic int fast_img;            // 1 once immutable non-AOC image mount fields (name, img, img_gen, cvar_rel) are published for lock-free lookups
+    _Atomic int fast_img;            // 1 once immutable non-AOC image mount fields (name, nlen, img, img_gen, cvar_rel) are published for lock-free lookups
     uint64_t img_gen;                // unique monotonic mount generation (prevents ABA in per-thread TLS path memo if an image is reused in tests)
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
     _Atomic int poison;              // failure state belongs to this backing, not to the process
@@ -80,8 +80,11 @@ typedef struct {
 } mount_t;
 static mount_t g_mnt[MAX_MOUNT];   // commit non-empty = transactional save mount
 static _Atomic int g_nmnt;
+static inline size_t mnt_nlen(const mount_t *m) {
+    return __builtin_expect(m->nlen != 0, 1) ? (size_t)m->nlen : strlen(m->name);
+}
 // Whether entry m is mounted under the n-byte name s; a released entry (aoc_release) is under none
-static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && strlen(m->name) == n && !strncmp(m->name, s, n); }
+static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && mnt_nlen(m) == n && !memcmp(m->name, s, n); }
 static int mnt_named(const mount_t *m, const char *name) { return mnt_is(m, name, strlen(name)); }
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -280,8 +283,8 @@ static int cvar_rel_conflicts(const char *cvar_rel, const char *norm_p) {
     size_t L = strlen(norm_p);
     return strncmp(cvar_rel, norm_p, L) == 0 && cvar_rel[L] == '/';
 }
-// Lock-free per-thread 16-entry direct-mapped path memo for immutable fast_img RomFS mounts (caches both hits and ENOENT/ENOTDIR misses for paths < 112 B).
-enum { IMG_MEMO_SLOTS = 16, IMG_MEMO_MAX = 112 };
+// Lock-free per-thread 64-entry (32 sets x 2 ways, pseudo-LRU) path memo for immutable fast_img RomFS mounts (caches both hits and ENOENT/ENOTDIR misses for paths < 112 B).
+enum { IMG_MEMO_SETS = 32, IMG_MEMO_WAYS = 2, IMG_MEMO_SLOTS = IMG_MEMO_SETS * IMG_MEMO_WAYS, IMG_MEMO_MAX = 112 };
 typedef struct {
     const romfs_img *img;
     uint64_t img_gen;
@@ -291,24 +294,31 @@ typedef struct {
     int16_t err;
     char path[IMG_MEMO_MAX];
 } img_memo_ent_t;
-static __thread img_memo_ent_t t_img_memo[IMG_MEMO_SLOTS];
-static int64_t img_find_memo(const romfs_img *img, uint64_t img_gen, const char *rest) {
-    uint64_t h = 14695981039346656037ull;
-    size_t len = 0;
-    for (; rest[len]; len++) {
-        if (__builtin_expect(len >= IMG_MEMO_MAX, 0)) return img_find(img, rest);
-        h = (h ^ (uint8_t)rest[len]) * 1099511628211ull;
-    }
+static __thread img_memo_ent_t t_img_memo[IMG_MEMO_SETS][IMG_MEMO_WAYS];
+static __thread uint32_t t_img_memo_lru;   // bit s: next victim way (0 or 1) for set s
+static int64_t img_find_memo_hashed(const romfs_img *img, uint64_t img_gen, const char *rest, size_t len, uint64_t h) {
+    if (__builtin_expect(len >= IMG_MEMO_MAX, 0)) return img_find(img, rest);
     uint64_t mix = h ^ (h >> 33);
     mix *= 0xff51afd7ed558ccdull;
-    unsigned slot = (unsigned)(((mix >> 32) ^ ((uint64_t)(uintptr_t)img >> 4)) & (IMG_MEMO_SLOTS - 1));
-    img_memo_ent_t *e = &t_img_memo[slot];
-    if (e->img == img && e->img_gen == img_gen && e->hash == h && e->len == (uint16_t)len &&
-        memcmp(e->path, rest, len) == 0) {
-        if (e->k < 0) errno = (int)e->err;
-        return e->k;
+    unsigned set = (unsigned)(((mix >> 32) ^ ((uint64_t)(uintptr_t)img >> 4)) & (IMG_MEMO_SETS - 1));
+    img_memo_ent_t *ways = t_img_memo[set];
+    for (unsigned w = 0; w < IMG_MEMO_WAYS; w++) {
+        img_memo_ent_t *e = &ways[w];
+        if (e->img == img && e->img_gen == img_gen && e->hash == h && e->len == (uint16_t)len &&
+            memcmp(e->path, rest, len) == 0) {
+            if (w == 0) t_img_memo_lru |= (1u << set);
+            else        t_img_memo_lru &= ~(1u << set);
+            if (e->k < 0) errno = (int)e->err;
+            return e->k;
+        }
     }
     int64_t k = img_find(img, rest);
+    unsigned victim = (t_img_memo_lru >> set) & 1u;
+    if (!ways[0].img) victim = 0;
+    else if (!ways[1].img) victim = 1;
+    if (victim == 0) t_img_memo_lru |= (1u << set);
+    else             t_img_memo_lru &= ~(1u << set);
+    img_memo_ent_t *e = &ways[victim];
     e->img = img;
     e->img_gen = img_gen;
     e->hash = h;
@@ -318,25 +328,72 @@ static int64_t img_find_memo(const romfs_img *img, uint64_t img_gen, const char 
     memcpy(e->path, rest, len);
     return k;
 }
+static int64_t img_find_memo(const romfs_img *img, uint64_t img_gen, const char *rest) {
+    uint64_t h = 14695981039346656037ull;
+    size_t len = 0;
+    for (; rest[len]; len++) {
+        if (__builtin_expect(len >= IMG_MEMO_MAX, 0)) return img_find(img, rest);
+        h = (h ^ (uint8_t)rest[len]) * 1099511628211ull;
+    }
+    return img_find_memo_hashed(img, img_gen, rest, len, h);
+}
 // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
 static int img_path(const char *p, int *mi, int64_t *k) {
-    char fwd[1024]; if (!p || strlen(p) >= sizeof fwd) return 0;
-    p = fwd_slashes(p, fwd, sizeof fwd); const char *c = strchr(p, ':'); if (!c) return 0;
-    size_t ln = (size_t)(c - p);
+    char fwd[1024]; if (!p) return 0;
+    size_t ln = 0;
+    while (p[ln] && p[ln] != ':' && ln < sizeof fwd) ln++;
+    if (ln >= sizeof fwd || p[ln] != ':') return 0;
     // Lock-free fast pass for immutable non-AOC RomFS image mounts published via fast_img.
     int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
     for (int i = 0; i < nmnt; i++) {
         if (!atomic_load_explicit(&g_mnt[i].fast_img, memory_order_acquire)) continue;
-        if (strlen(g_mnt[i].name) != ln || strncmp(g_mnt[i].name, p, ln) != 0) continue;
-        char normed[1024]; const char *rest = c + 1;
-        if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) { *mi = i; *k = -1; return 1; } rest = normed; }
-        if (g_mnt[i].cvar_rel[0]) {
+        if (mnt_nlen(&g_mnt[i]) != ln || memcmp(g_mnt[i].name, p, ln) != 0) continue;
+        // Fused single pass over rest: length check, '\' -> '/' normalization, "." / ".." detection, and FNV-1a hash.
+        const char *src = p + ln + 1;
+        size_t max_rlen = sizeof fwd - 1 - (ln + 1);
+        uint64_t h = 14695981039346656037ull;
+        size_t rlen = 0;
+        int has_dot = 0, has_bslash = 0;
+        unsigned char prev = 0;
+        for (;;) {
+            unsigned char ch = (unsigned char)src[rlen];
+            if (!ch) break;
+            if (__builtin_expect(rlen >= max_rlen, 0)) return 0;
+            if (__builtin_expect(ch == '\\', 0)) {
+                if (!has_bslash) {
+                    if (rlen) memcpy(fwd, src, rlen);
+                    has_bslash = 1;
+                }
+                ch = '/';
+            }
+            if (has_bslash) fwd[rlen] = (char)ch;
+            if (__builtin_expect(ch == '.', 0) && (prev == '/' || rlen == 0)) has_dot = 1;
+            h = (h ^ (uint64_t)ch) * 1099511628211ull;
+            prev = ch;
+            rlen++;
+        }
+        const char *rest;
+        if (has_bslash) { fwd[rlen] = 0; rest = fwd; }
+        else rest = src;
+        char normed[1024];
+        if (__builtin_expect(has_dot, 0)) {
+            if (!norm_rest(rest, normed, sizeof normed)) { *mi = i; *k = -1; return 1; }
+            rest = normed;
+        }
+        if (__builtin_expect(g_mnt[i].cvar_rel[0] != 0, 0)) {
             char canon[1024];
             if (!cvar_norm_rel(rest, canon, sizeof canon)) { *mi = i; *k = -1; return 1; }
             if (cvar_rel_conflicts(g_mnt[i].cvar_rel, canon)) break;   // fall through to PATH_LOCK() overlay handling
         }
-        *mi = i; *k = img_find_memo(g_mnt[i].img, g_mnt[i].img_gen, rest); return 1;
+        *mi = i;
+        *k = __builtin_expect(!has_dot, 1)
+            ? img_find_memo_hashed(g_mnt[i].img, g_mnt[i].img_gen, rest, rlen, h)
+            : img_find_memo(g_mnt[i].img, g_mnt[i].img_gen, rest);
+        return 1;
     }
+    if (strlen(p) >= sizeof fwd) return 0;
+    p = fwd_slashes(p, fwd, sizeof fwd); const char *c = strchr(p, ':'); if (!c) return 0;
+    ln = (size_t)(c - p);
     PATH_LOCK();
     for (int i = 0; i < g_nmnt; i++) {
         if (!mnt_is(&g_mnt[i], p, ln)) continue;
@@ -366,7 +423,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         }
     }
     if (g_nmnt >= MAX_MOUNT) die("mount table full");
-    strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
+    g_mnt[g_nmnt].nlen = (uint8_t)strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
     g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].immutable = ro && !txn && !live_ro; g_mnt[g_nmnt].aoc = 0; g_mnt[g_nmnt].released = 0; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].cvar_rel[0] = 0; g_mnt[g_nmnt].commit[0] = 0;
     atomic_store_explicit(&g_mnt[g_nmnt].fast_img, 0, memory_order_relaxed);
     g_mnt[g_nmnt].txn_root = -1;
@@ -434,7 +491,9 @@ static Result mount_aoc(const char *name, const char *dir) {
             if (g_mnt[i].released && !strcmp(g_mnt[i].dir, dir)) back = i;
         }
         if (back >= 0) {
-            strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name); g_mnt[back].released = 0;
+            size_t nl = strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name);
+            g_mnt[back].nlen = (uint8_t)(nl < sizeof g_mnt[0].name ? nl : sizeof g_mnt[0].name - 1);
+            g_mnt[back].released = 0;
             atomic_store_explicit(&g_mnt[back].fast_img, 0, memory_order_release);
             pthread_mutex_unlock(&g_lock);
             LOG("fs mount %s: → %s (read-only, the entry it had before its unmount)", name, dir);
@@ -943,7 +1002,7 @@ static int host_mounted(const char *name) {
     int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
     for (int i = 0; i < nmnt; i++) {
         if (atomic_load_explicit(&g_mnt[i].fast_img, memory_order_acquire) &&
-            strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, name, ln))
+            mnt_nlen(&g_mnt[i]) == ln && !memcmp(g_mnt[i].name, name, ln))
             return 1;
     }
     PATH_LOCK();
@@ -965,7 +1024,7 @@ HLE_FORCE_DIRECT("_ZN2nn2fs13IsPathMountedEPKc", "fsp-srv; looks up the host mou
     int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
     for (int i = 0; i < nmnt; i++) {
         if (atomic_load_explicit(&g_mnt[i].fast_img, memory_order_acquire) &&
-            strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln))
+            mnt_nlen(&g_mnt[i]) == ln && !memcmp(g_mnt[i].name, path, ln))
             return 1;
     }
     PATH_LOCK();

@@ -4,6 +4,9 @@
 #include "hle.h"
 #include <mach/mach_time.h>
 #include <stdatomic.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 // ---------- Side table ----------
 #define OM_SIZE (1u << 18)
@@ -139,24 +142,43 @@ static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic int g_
 __thread uint64_t dm_clock_reads;
 uint64_t *dm_clock_reads_ptr(void) { return &dm_clock_reads; }
 
-// Cache-line-aligned fast clock state read by entry.S _dm_fast_cntpct_impl (zero-NEON fast path).
-// slow_flag starts at 1 until the first guest counter read lazily queries dm_sdk_ounce() (after modules have loaded) and confirms wall-clock multiply mode is active.
+// 128-byte Apple Silicon cache-line-isolated fast clock state read by entry.S (_dm_fast_cntpct_impl & Lfast_svc_1e).
+// slow_flag starts at 1 until the first guest counter read lazily queries dm_sdk_ounce() (after modules have loaded) and calibrates CNTVCTSS_EL0.
 typedef struct {
-    uint64_t tbc_hi;             // +0:  g_tbc.hi
-    uint64_t tbc_lo;             // +8:  g_tbc.lo
-    uint64_t tbc_lim;            // +16: g_tbc.lim
+    uint64_t tbc_hi;             // +0:  g_tbc.hi (or 1 when CNTVCTSS_EL0 is 1 GHz = 1 ns/tick)
+    uint64_t tbc_lo;             // +8:  g_tbc.lo (or 0 when CNTVCTSS_EL0 is 1 GHz)
+    uint64_t tbc_lim;            // +16: upper bound on calibrated counter value (1 s refresh horizon)
     uint64_t lag;                // +24: g_glag
     _Atomic uint32_t slow_flag;  // +32: 1 = slow path required, 0 = fast path valid
     uint32_t is_ounce;           // +36: dm_sdk_ounce()
     uint32_t init_done;          // +40: 1 once dm_sdk_ounce() has been latched
-    uint32_t pad[5];             // +44..+63
+    uint32_t pad0;               // +44: alignment padding
+    int64_t  cntvct_off;         // +48: signed offset from CNTVCTSS_EL0 to calibrated tick/ns space
+    uint64_t mat_min;            // +56: lower bound on calibrated counter value (sleep/resume/underflow guard)
+    uint64_t pad1[8];            // +64..+127: full 128-byte cache-line isolation
 } dm_clock_fast_t;
-_Static_assert(sizeof(dm_clock_fast_t) == 64 && offsetof(dm_clock_fast_t, tbc_hi) == 0 &&
+_Static_assert(sizeof(dm_clock_fast_t) == 128 && offsetof(dm_clock_fast_t, tbc_hi) == 0 &&
                offsetof(dm_clock_fast_t, tbc_lo) == 8 && offsetof(dm_clock_fast_t, tbc_lim) == 16 &&
                offsetof(dm_clock_fast_t, lag) == 24 && offsetof(dm_clock_fast_t, slow_flag) == 32 &&
-               offsetof(dm_clock_fast_t, is_ounce) == 36,
+               offsetof(dm_clock_fast_t, is_ounce) == 36 && offsetof(dm_clock_fast_t, init_done) == 40 &&
+               offsetof(dm_clock_fast_t, cntvct_off) == 48 && offsetof(dm_clock_fast_t, mat_min) == 56,
                "dm_clock_fast_t layout must match entry.S");
-_Alignas(64) dm_clock_fast_t dm_clock_fast = { .slow_flag = 1 };
+_Alignas(128) dm_clock_fast_t dm_clock_fast = { .slow_flag = 1 };
+
+#if defined(__aarch64__)
+static int clock_fast_has_ecv(void) {
+    static _Atomic int ecv = -1;
+    int v = atomic_load_explicit(&ecv, memory_order_relaxed);
+    if (__builtin_expect(v >= 0, 1)) return v;
+    int on = 0;
+#if defined(__APPLE__)
+    int f = 0; size_t n = sizeof f;
+    if (!sysctlbyname("hw.optional.arm.FEAT_ECV", &f, &n, NULL, 0) && f) on = 1;
+#endif
+    atomic_store_explicit(&ecv, on, memory_order_relaxed);
+    return on;
+}
+#endif
 
 static void clock_fast_sync_locked(int ounce_val) {
     atomic_store_explicit(&dm_clock_fast.slow_flag, 1u, memory_order_release);
@@ -164,15 +186,60 @@ static void clock_fast_sync_locked(int ounce_val) {
         dm_clock_fast.is_ounce = (uint32_t)(ounce_val != 0);
         dm_clock_fast.init_done = 1u;
     }
+    uint64_t lag = atomic_load_explicit(&g_glag, memory_order_relaxed);
     dm_clock_fast.tbc_hi = g_tbc.hi;
     dm_clock_fast.tbc_lo = g_tbc.lo;
     dm_clock_fast.tbc_lim = g_tbc.lim;
-    dm_clock_fast.lag = atomic_load_explicit(&g_glag, memory_order_relaxed);
-    int slow = !dm_clock_fast.init_done || !g_tbc.mul || !g_tbc.numer ||
-               atomic_load_explicit(&g_gfz, memory_order_acquire) ||
-               atomic_load_explicit(&g_gdet_on, memory_order_acquire) ||
-               atomic_load_explicit(&g_gfz_wait, memory_order_acquire);
-    atomic_store_explicit(&dm_clock_fast.slow_flag, slow ? 1u : 0u, memory_order_release);
+    dm_clock_fast.lag = lag;
+    int fast_ok = dm_clock_fast.init_done && g_tbc.mul && g_tbc.numer &&
+                  !atomic_load_explicit(&g_gfz, memory_order_acquire) &&
+                  !atomic_load_explicit(&g_gdet_on, memory_order_acquire) &&
+                  !atomic_load_explicit(&g_gfz_wait, memory_order_acquire);
+#if defined(__aarch64__)
+    if (fast_ok && clock_fast_has_ecv()) {
+        static int cal_valid;
+        uint64_t cntfrq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+        uint64_t mat_hz = g_tbc.numer ? (1000000000ull * (uint64_t)g_tbc.denom) / (uint64_t)g_tbc.numer : 0;
+        uint64_t best_c0 = 0, best_c1 = 0, best_m = 0, best_span = UINT64_MAX;
+        for (int tries = 0; tries < 4; tries++) {
+            uint64_t c0, c1, m;
+            __asm__ volatile("mrs %0, S3_3_C14_C0_6" : "=r"(c0) : : "memory");
+            m = mach_absolute_time();
+            __asm__ volatile("mrs %0, S3_3_C14_C0_6" : "=r"(c1) : : "memory");
+            uint64_t span = c1 >= c0 ? c1 - c0 : UINT64_MAX;
+            if (span < best_span) { best_span = span; best_c0 = c0; best_c1 = c1; best_m = m; }
+            if (span == 0) break;
+        }
+        uint64_t mid = best_c0 + ((best_c1 - best_c0) >> 1);
+        if (cntfrq && cntfrq == mat_hz) {
+            dm_clock_fast.cntvct_off = (int64_t)(best_m - mid);
+            dm_clock_fast.mat_min = best_m;
+            uint64_t lim_1s = best_m <= UINT64_MAX - cntfrq ? best_m + cntfrq : UINT64_MAX;
+            dm_clock_fast.tbc_lim = g_tbc.lim < lim_1s ? g_tbc.lim : lim_1s;
+            cal_valid = 1;
+        } else if (cntfrq == 1000000000ull) {
+            // Apple M4/A20+ on Darwin 27: CNTVCTSS_EL0 ticks at 1 GHz (1 ns/tick) while mach_timebase_info is 24 MHz (125/3).
+            // Set tbc_hi=1, tbc_lo=0 so entry.S computes host_ns directly from CNTVCTSS_EL0 + cntvct_off.
+            uint64_t m_ns = dm_tbconv(&g_tbc, best_m);
+            int64_t new_off = (int64_t)(m_ns - mid);
+            if (!cal_valid || new_off - dm_clock_fast.cntvct_off > 1000 || dm_clock_fast.cntvct_off - new_off > 1000) {
+                dm_clock_fast.cntvct_off = new_off;
+                cal_valid = 1;
+            }
+            dm_clock_fast.tbc_hi = 1;
+            dm_clock_fast.tbc_lo = 0;
+            uint64_t lo_floor = m_ns > 1000ull ? m_ns - 1000ull : 0;
+            dm_clock_fast.mat_min = lo_floor > lag ? lo_floor : lag;
+            dm_clock_fast.tbc_lim = m_ns <= UINT64_MAX - 1000000000ull ? m_ns + 1000000000ull : UINT64_MAX;
+        } else {
+            fast_ok = 0;
+        }
+    } else {
+        fast_ok = 0;
+    }
+#endif
+    atomic_store_explicit(&dm_clock_fast.slow_flag, fast_ok ? 0u : 1u, memory_order_release);
 }
 static void clock_fast_sync(int query_ounce) {
     int ounce_val = query_ounce ? (dm_sdk_ounce() ? 1 : 0) : -1;
