@@ -258,10 +258,52 @@ fi
 v="$(sed -n "s/^XCODE_VERSIONS = (\([^)]*\)).*/\1/p" "$CHECKOUT/dm/gfx/tools/own_compilers.py" 2>/dev/null | head -n 1 | tr -d "'," || true)"
 [ -n "$v" ] && NEED_XCODES="$v"
 NEED_XCODE="$(printf '%s\n' $NEED_XCODES | sort -t. -k1,1n -k2,2n | paste -sd ' ' - | sed 's/ / or /g')"   # for the messages: "27.2 or 27.3"
+MIN_XCODE="$(printf '%s\n' $NEED_XCODES | sort -t. -k1,1n -k2,2n | head -n 1)"
 LOCK_METAL="$(awk -F'\t' '$1=="metal_macosx"{print $2}' "$CHECKOUT/dm/gfx/tools/dmsh_chain.lock" 2>/dev/null || true)"   # one line per tested Xcode
-in_lock() { [ -n "$1" ] && printf '%s\n' "$LOCK_METAL" | grep -qxF -- "$1"; }
+ver_ge() {
+    local a="$1" b="$2" x y
+    while [ -n "$a" ] || [ -n "$b" ]; do
+        x="${a%%.*}"; y="${b%%.*}"
+        case "$a" in *.*) a="${a#*.}" ;; *) a="" ;; esac
+        case "$b" in *.*) b="${b#*.}" ;; *) b="" ;; esac
+        x="${x//[!0-9]/}"; y="${y//[!0-9]/}"
+        x=$((10#${x:-0})); y=$((10#${y:-0}))
+        [ "$x" -gt "$y" ] && return 0
+        [ "$x" -lt "$y" ] && return 1
+    done
+    return 0
+}
+metal_ver_num() {
+    case "$1" in
+        "Apple metal version "[0-9]*)
+            local rest="${1#Apple metal version }"
+            rest="${rest%% *}"
+            case "$rest" in *[!0-9.]*|""|.*|*.) printf '' ;; *.*) printf '%s' "$rest" ;; *) printf '' ;; esac ;;
+        *) printf '' ;;
+    esac
+}
+MIN_METAL="32023.922"
+_best=""
+while IFS= read -r _line; do
+    _mv="$(metal_ver_num "$_line")"
+    [ -n "$_mv" ] || continue
+    if [ -z "$_best" ] || ! ver_ge "$_mv" "$_best"; then _best="$_mv"; fi
+done <<EOF
+$LOCK_METAL
+EOF
+[ -n "$_best" ] && MIN_METAL="$_best"
+in_lock() {
+    [ -n "$1" ] || return 1
+    printf '%s\n' "$LOCK_METAL" | grep -qxF -- "$1" && return 0
+    local mv; mv="$(metal_ver_num "$1")"
+    [ -n "$mv" ] && ver_ge "$mv" "$MIN_METAL"
+}
 xcode_version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2>/dev/null || true; }
-is_need_xcode() { local v n; v="$(xcode_version "$1")"; for n in $NEED_XCODES; do case "$v" in "$n"|"$n".*) return 0 ;; esac; done; return 1; }
+is_need_xcode() {
+    local v n; v="$(xcode_version "$1")"
+    for n in $NEED_XCODES; do case "$v" in "$n"|"$n".*) return 0 ;; esac; done
+    [ -n "$v" ] && [ -n "$MIN_XCODE" ] && ver_ge "$v" "$MIN_XCODE"
+}
 NAMED_APPS=(); for n in $NEED_XCODES; do NAMED_APPS+=("/Applications/Xcode-$n.app"); done
 app_of_devdir() { case "$1" in *.app/Contents/Developer|*.app/Contents/Developer/) local d="${1%/}"; printf '%s\n' "${d%/Contents/Developer}" ;; *) printf '\n' ;; esac; }
 

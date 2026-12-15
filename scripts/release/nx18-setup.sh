@@ -28,7 +28,10 @@ DEFAULT_REF="main"
 NEED_MACOS="27.2"
 NEED_XCODES="27.3 27.2"             # the tested Xcodes, newest first; read again from the checkout's dm/gfx/tools/own_compilers.py (XCODE_VERSIONS) when there is one
 # The Metal compilers the shaders were tested with, one line per Xcode, as dm/gfx/tools/dmsh_chain.lock records them (read from the checkout when there is one).
-FALLBACK_METAL="Apple metal version 32023.925 (metalfe-32023.925.10)
+# Any Metal compiler >= MIN_METAL (32023.922, Xcode 27.2 and higher) is accepted.
+MIN_METAL="32023.922"
+FALLBACK_METAL="Apple metal version 32023.928 (metalfe-32023.928.1)
+Apple metal version 32023.925 (metalfe-32023.925.10)
 Apple metal version 32023.922 (metalfe-32023.922.4)"
 xcodes_text() { printf '%s\n' $NEED_XCODES | sort -t. -k1,1n -k2,2n | paste -sd ' ' - | sed 's/ / or /g'; }   # "27.2 or 27.3"
 NEED_XCODE="$(xcodes_text)"
@@ -160,6 +163,34 @@ ver_ge() {   # ver_ge 27.3.1 27.3: numeric, dot by dot
 }
 same_series() { case "$1" in "$2"|"$2".*) return 0 ;; *) return 1 ;; esac; }   # 27.3.1 is a 27.3
 in_list() { [ -n "$1" ] && printf '%s\n' "$2" | grep -qxF -- "$1"; }   # in_list <line> <lines>
+metal_ver_num() {   # "Apple metal version 32023.928 (...)" -> "32023.928", else ""
+    case "$1" in
+        "Apple metal version "[0-9]*)
+            local rest="${1#Apple metal version }"
+            rest="${rest%% *}"
+            case "$rest" in *[!0-9.]*|""|.*|*.) printf '' ;; *.*) printf '%s' "$rest" ;; *) printf '' ;; esac ;;
+        *) printf '' ;;
+    esac
+}
+min_metal_of() {   # lowest Metal version in a newline-separated lock list, else MIN_METAL (32023.922)
+    local line mv best=""
+    while IFS= read -r line; do
+        mv="$(metal_ver_num "$line")"
+        [ -n "$mv" ] || continue
+        if [ -z "$best" ] || ! ver_ge "$mv" "$best"; then best="$mv"; fi
+    done <<EOF
+$1
+EOF
+    printf '%s' "${best:-$MIN_METAL}"
+}
+metal_ok() {   # metal_ok <actual line> <lock lines> [min_metal]
+    in_list "$1" "$2" && return 0
+    local mv floor="${3:-$MIN_METAL}"
+    mv="$(metal_ver_num "$1")"
+    [ -n "$mv" ] && ver_ge "$mv" "$floor"
+}
+min_xcode() { printf '%s\n' $NEED_XCODES | sort -t. -k1,1n -k2,2n | head -n 1; }
+xcode_mm() { printf '%s' "$1" | awk -F. 'NF>=2{print $1"."$2} NF==1{print $1}'; }
 
 export HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 git_ro() { git -C "$DIR" --no-optional-locks "$@"; }    # read-only git: does not even refresh the index
@@ -188,6 +219,7 @@ fi
 
 # ---- the checkout's requirements, when it is there (read only) ---------------------------------
 LOCK_METAL_MAC="$FALLBACK_METAL"; LOCK_METAL_IOS="$FALLBACK_METAL"; LOCK_FROM="this script's copy of the lock"
+MIN_METAL_MAC="$MIN_METAL"; MIN_METAL_IOS="$MIN_METAL"
 read_requirements() {
     local f="$DIR/dm/gfx/tools/dmsh_chain.lock" g="$DIR/dm/gfx/tools/own_compilers.py" v
     if [ -f "$f" ]; then
@@ -198,6 +230,8 @@ read_requirements() {
     if [ -f "$g" ]; then
         v="$(sed -n "s/^XCODE_VERSIONS = (\([^)]*\)).*/\1/p" "$g" | head -n 1 | tr -d "',")"; [ -n "$v" ] && NEED_XCODES="$v" && NEED_XCODE="$(xcodes_text)"
     fi
+    MIN_METAL_MAC="$(min_metal_of "$LOCK_METAL_MAC")"
+    MIN_METAL_IOS="$(min_metal_of "$LOCK_METAL_IOS")"
     return 0
 }
 read_requirements
@@ -226,15 +260,15 @@ for a in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/Xcod
     add_candidate "$a"
 done
 
-XCODE_APP=""     # a tested Xcode (NEED_XCODES) to build with that runs on this macOS: the first whose Metal compiler is one the lock lists
+XCODE_APP=""     # an Xcode >= min_xcode (27.2) that runs on this macOS: the first whose Metal compiler is >= MIN_METAL_MAC
 XCODE_ANY=""
+MIN_XCODE="$(min_xcode)"
 while IFS= read -r a; do
     [ -n "$a" ] || continue
-    v="$(xcode_version "$a")"; s=""
-    for n in $NEED_XCODES; do same_series "$v" "$n" && s="$n" && break; done
-    [ -n "$s" ] && ver_ge "$MACOS" "$s" || continue   # Xcode 27.3 does not run on macOS 27.2
+    v="$(xcode_version "$a")"; mm="$(xcode_mm "$v")"
+    [ -n "$mm" ] && ver_ge "$v" "$MIN_XCODE" && ver_ge "$MACOS" "$mm" || continue   # Xcode 27.3 does not run on macOS 27.2
     [ -n "$XCODE_ANY" ] || XCODE_ANY="$a"
-    if in_list "$(metal_of "$a/Contents/Developer" macosx)" "$LOCK_METAL_MAC"; then XCODE_APP="$a"; break; fi
+    if metal_ok "$(metal_of "$a/Contents/Developer" macosx)" "$LOCK_METAL_MAC" "$MIN_METAL_MAC"; then XCODE_APP="$a"; break; fi
 done <<EOF
 $CANDIDATES
 EOF
@@ -387,10 +421,19 @@ case "$REPO_STATE" in
             missing "the NX 18 checkout in $DIR"
         fi ;;
     ours)
-        ok "$DIR is a clean clone: $(describe_head)"
         if [ "$CHECK" = 1 ]; then
-            info "(--check does not contact GitHub; run without --check to update to the newest $REF)"
-        elif ask update "Fetch from GitHub and update $DIR to the newest $REF?"; then
+            if git_ro show-ref --verify --quiet "refs/heads/$REF" || git_ro show-ref --verify --quiet "refs/remotes/origin/$REF"; then
+                ok "$DIR is a clean clone: $(describe_head)"
+                info "(--check does not contact GitHub; run without --check to update to the newest $REF)"
+            elif git_ro show-ref --verify --quiet "refs/tags/$REF" && [ "$(git_ro rev-parse HEAD)" = "$(git_ro rev-parse "refs/tags/$REF^{commit}")" ]; then
+                ok "$DIR is a clean clone at $REF: $(describe_head)"
+            else
+                missing "NX 18 $REF in $DIR (currently $(describe_head))"
+                ask update "Fetch from GitHub and update $DIR to $REF?" || true
+            fi
+        else
+            ok "$DIR is a clean clone: $(describe_head)"
+            if ask update "Fetch from GitHub and update $DIR to the newest $REF?"; then
             run git -C "$DIR" fetch --tags origin || stop "git fetch failed: check the network and run this again."
             cur="$(git_ro symbolic-ref -q --short HEAD 2>/dev/null || true)"
             if git_ro show-ref --verify --quiet "refs/remotes/origin/$REF"; then
@@ -432,8 +475,9 @@ case "$REPO_STATE" in
             else
                 stop "'$REF' is neither a branch nor a tag of $REPO_URL."
             fi
-        else
-            info "(not updated)"
+            else
+                info "(not updated)"
+            fi
         fi ;;
 esac
 HAVE_REPO=0
@@ -456,8 +500,10 @@ if [ -n "$DEV" ]; then
         missing "the Metal toolchain: DEVELOPER_DIR=\"$DEV\" xcodebuild -downloadComponent MetalToolchain"
     elif in_list "$m" "$LOCK_METAL_MAC"; then
         ok "Metal compiler for macOS: $m (matches $LOCK_FROM)"
+    elif metal_ok "$m" "$LOCK_METAL_MAC" "$MIN_METAL_MAC"; then
+        ok "Metal compiler for macOS: $m (Metal $MIN_METAL_MAC or newer)"
     else
-        missing "Metal compiler $m: the shaders were tested with $(printf '%s\n' "$LOCK_METAL_MAC" | paste -sd '|' - | sed 's/|/ or /g') ($LOCK_FROM)"
+        missing "Metal compiler $m: needs Metal $MIN_METAL_MAC or newer (tested: $(printf '%s\n' "$LOCK_METAL_MAC" | paste -sd '|' - | sed 's/|/ or /g'), $LOCK_FROM)"
         info "Install the Xcode $NEED_XCODE build named in README.md (Requirements) and its Metal toolchain,"
         info "or build anyway with --allow-other-metal in nx18-build.sh's EXTRA_ARGS (untested shaders can render wrong pictures)."
     fi
@@ -475,8 +521,8 @@ if [ -n "$DEV" ]; then
         fi
     fi
     mi="$(metal_of "$DEV" iphoneos)"
-    if [ -n "$mi" ] && ! in_list "$mi" "$LOCK_METAL_IOS"; then
-        missing "Metal compiler for iOS $mi: the shaders were tested with $(printf '%s\n' "$LOCK_METAL_IOS" | paste -sd '|' - | sed 's/|/ or /g') ($LOCK_FROM)"
+    if [ -n "$mi" ] && ! metal_ok "$mi" "$LOCK_METAL_IOS" "$MIN_METAL_IOS"; then
+        missing "Metal compiler for iOS $mi: needs Metal $MIN_METAL_IOS or newer (tested: $(printf '%s\n' "$LOCK_METAL_IOS" | paste -sd '|' - | sed 's/|/ or /g'), $LOCK_FROM)"
     fi
 else
     missing "the Metal toolchain (install Xcode $NEED_XCODE first)"
