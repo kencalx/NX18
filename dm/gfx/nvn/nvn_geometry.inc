@@ -754,6 +754,74 @@ static id<MTLRenderPipelineState> mtk_pm_pso(pso_key *k, NvShader *ts, NvShader 
             uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u); } }); }
     return twin;
 }
+static nvn_hmap g_mtk_pend = {.klen = sizeof(pso_key)};
+DM_LINE(os_unfair_lock, g_mtk_pend_lock, OS_UNFAIR_LOCK_INIT);
+#define g_mtk_pend_lock (g_mtk_pend_lock_line_.g_mtk_pend_lock)
+static NSObject *g_mtk_pend_building;
+static uint64_t g_mtk_async_kicks, g_mtk_async_hits, g_mtk_async_skips;
+static id<MTLRenderPipelineState> mtk_pend_poll(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
+    os_unfair_lock_lock(&g_mtk_pend_lock);
+    id got = hm_get_id(&g_mtk_pend, k);
+    if (got && got != g_mtk_pend_building) hm_rel(nvn_hm_del(&g_mtk_pend, k));
+    else got = nil;
+    os_unfair_lock_unlock(&g_mtk_pend_lock);
+    if (!got) return nil;
+    hm_put_id(&g_pso_mtk, k, got);
+    if (got == NSNull.null) return nil;
+    g_mtk_async_hits++;
+    pso_key rk = *k; rk.fsfn = NULL; pso_skey sk; char hex[sizeof sk * 2 + 1]; const char *task = ts ? ts->key : "-";
+    pso_skey_from(&rk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+    pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
+    return got;
+}
+static id<MTLRenderPipelineState> mtk_pend_enqueue(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
+    if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
+    id existing = hm_get_id(&g_pso_mtk, k);
+    if (existing) return existing == NSNull.null ? nil : existing;
+    os_unfair_lock_lock(&g_mtk_pend_lock);
+    if (!g_mtk_pend_building) g_mtk_pend_building = [NSObject new];
+    id got = hm_get_id(&g_mtk_pend, k);
+    int kick = 0;
+    if (got && got != g_mtk_pend_building) hm_rel(nvn_hm_del(&g_mtk_pend, k));
+    else if (!got) { hm_put_id(&g_mtk_pend, k, g_mtk_pend_building); kick = 1; }
+    os_unfair_lock_unlock(&g_mtk_pend_lock);
+    if (got && got != g_mtk_pend_building) {
+        hm_put_id(&g_pso_mtk, k, got);
+        if (got == NSNull.null) return nil;
+        g_mtk_async_hits++;
+        pso_key rk = *k; rk.fsfn = NULL; pso_skey sk; char hex[sizeof sk * 2 + 1]; const char *task = ts ? ts->key : "-";
+        pso_skey_from(&rk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+        pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
+        return got;
+    }
+    if (kick) {
+        g_mtk_async_kicks++;
+        uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;
+        dm_gov_note_pso_inflight(inf_add);
+        pso_key kk = *k;
+        dispatch_async(pp_bg_queue(), ^{ @autoreleasepool {
+            NSError *e = nil; int archived = 0; uint64_t t0 = bp_now();
+            id<MTLRenderPipelineState> p = mtk_build(&kk, ts, ms, fs, &e, &archived);
+            uint64_t dt = bp_now() - t0;
+            const char *task = ts ? ts->key : "-";
+            if (!p) MLOG("[RED] async task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",
+                         e ? e.localizedDescription.UTF8String : "invalid depth/stencil formats");
+            else MLOG("task / mesh pipeline (async): task %s mesh %s fragment %s, %.1f ms%s", task, ms->key, fs ? fs->key : "-",
+                      dt / 1e6, archived ? " (from the pipeline archive)" : "");
+            os_unfair_lock_lock(&g_mtk_pend_lock); hm_put_id(&g_mtk_pend, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_mtk_pend_lock);
+            uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u);
+        } });
+    }
+    return nil;
+}
+static void mtk_pend_kick(NvShader *ts, NvShader *ms, NvShader *fs, const uint32_t cf[8], uint32_t df, uint32_t sf, uint32_t samples) {
+    if (!ms || !ms->fn || (!ts && !ms->mesh_obj)) return;
+    pso_key k; pso_key_fill(&k, ms, fs, cf, df, sf, samples, 0);
+    k.border |= border_need(ts, 3);
+    memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
+    mtk_bind_key(&k, ts, ms, fs);
+    (void)mtk_pend_enqueue(&k, ts, ms, fs);
+}
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
@@ -764,6 +832,15 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (g_pm_off && (ms->pmark || (ts && ts->pmark) || (fs && fs->pmark))) { id v = mtk_pm_pso(&k, ts, ms, fs, &raster->mk_hint); if (v) return v; }   // a frame without pool read marks (pm_pso)
     id ps = pso_tab_get(&g_pso_mtk, &k, pso_key_tag(&k), &raster->mk_hint);   // DM_NVN_PSO_MEMO: the pixel program's 4-way slot cache first (one per game program: geo_lean_raster)
     if (ps) return ps == NSNull.null ? nil : ps;
+    ps = mtk_pend_poll(&k, ts, ms, fs);
+    if (ps) return ps;
+    // Live gameplay miss: compile asynchronously on pp_bg_queue() and skip this draw for 1-2 frames instead of hitching the submit thread for 700+ ms.
+    // Keep synchronous compilation on boot/tests (g_present_n < 2), GPU captures, DM_NVN_SHOT, or explicit g_sync_pso.
+    if (g_present_n >= 2 && !mtl_capture_active() && !g_sync_pso && !g_nshotq) {
+        id<MTLRenderPipelineState> ready = mtk_pend_enqueue(&k, ts, ms, fs);
+        if (!ready) g_mtk_async_skips++;
+        return ready;
+    }
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
     uint64_t elapsed = bp_now() - start;

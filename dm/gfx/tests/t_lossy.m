@@ -229,13 +229,16 @@ int main(void) { @autoreleasepool {
         mtl_tex_init(&fi1440); mtl_tex_init(&fi960);
         id<MTLTexture> tfi1440 = made(&fi1440), tfi960 = made(&fi960);
         CHECK(tfi1440 && tfi960 && tfi1440.heap && tfi1440.heap == tfi960.heap && tfi1440.compressionType == MTLTextureCompressionTypeLossy && tfi960.compressionType == MTLTextureCompressionTypeLossy, "DRS IMAGE family: 1440x810 and 960x540 share one 50% lossy placement heap");
-        // Mid-res DRS / half-res RTs (>= 512x384) prefer lossy compression over pcm ShaderWrite, and large lossless RTs (RG11B10F / RGBA8) with IMAGE defer ShaderWrite to keep lossless compression
+        // Mid-res DRS / half-res RTs (>= LOSSY_MIN_PX = 65536 px) prefer lossy compression over pcm ShaderWrite, and large lossless RTs (RG11B10F / RGBA8) with IMAGE defer ShaderWrite to keep lossless compression
         tex_t mid_f16; make_in(&mid_f16, &lp, 99826, NVN_FORMAT_RGBA16F, 640, 360, C | NVN_TEXTURE_FLAGS_IMAGE);
         MTLTextureDescriptor *md = tex_desc(&mid_f16, 0);
         CHECK(md && lossy_prefers_over_pcm_px(&mid_f16, md, 640ull * 360ull), "640x360 RGBA16F IMAGE RT prefers 50% lossy compression over pcm ShaderWrite");
-        tex_t small_f16; make_in(&small_f16, &lp, 99827, NVN_FORMAT_RGBA16F, 256, 256, C);
+        tex_t mid256_f16; make_in(&mid256_f16, &lp, 99827, NVN_FORMAT_RGBA16F, 256, 256, C);
+        MTLTextureDescriptor *sd256 = tex_desc(&mid256_f16, 0);
+        CHECK(sd256 && lossy_prefers_over_pcm_px(&mid256_f16, sd256, 256ull * 256ull), "256x256 RGBA16F RT meets lossy_pcm_min_px (65536) and prefers 50% lossy compression");
+        tex_t small_f16; make_in(&small_f16, &lp, 99829, NVN_FORMAT_RGBA16F, 128, 128, C);
         MTLTextureDescriptor *sd = tex_desc(&small_f16, 0);
-        CHECK(sd && !lossy_prefers_over_pcm_px(&small_f16, sd, 256ull * 256ull), "256x256 RGBA16F RT stays below lossy_pcm_min_px so small pass-as-compute passes keep ShaderWrite");
+        CHECK(sd && !lossy_prefers_over_pcm_px(&small_f16, sd, 128ull * 128ull), "128x128 RGBA16F RT stays below lossy_pcm_min_px so small pass-as-compute passes keep ShaderWrite");
         tex_t hdr_im; make_in(&hdr_im, &lp, 99828, NVN_FORMAT_R11G11B10F, 1280, 720, C | NVN_TEXTURE_FLAGS_IMAGE);
         id<MTLTexture> thdr = made(&hdr_im);
         CHECK(thdr && thdr.compressionType == MTLTextureCompressionTypeLossless && !(thdr.usage & MTLTextureUsageShaderWrite), "1280x720 RG11B10F IMAGE RT defers ShaderWrite to keep lossless GPU compression");

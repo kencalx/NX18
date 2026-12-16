@@ -193,6 +193,17 @@ NVN games (`DM_AUTO_HDR`). Switches the display layer to 16-bit floating-point E
 
 Switch 2 games that output native HDR10 or scRGB bypass SDR Auto-HDR in both **Neural** and **Curve** modes and display their native HDR output directly. Screenshots captured while HDR/EDR is active are automatically tonemapped to SDR (`fs_hdr_to_sdr`).
 
+### Spatial Audio
+
+All games (`DM_SPATIAL_AUDIO`). Reports a discrete 5.1 surround route (`FL, FR, C, LFE, BL, BR`) to the game and spatializes all six channels in real time through Apple's `AUSpatialMixer` (`Personalized Spatial Audio` HRTF on headphones; optional crosstalk-cancelled virtual surround on built-in speakers), while passing 6-channel HDMI or multichannel audio interfaces straight through (`MPEG_5_1_A`). Choose from four modes (also changeable live in the in-game menu):
+
+- **Automatic** (`auto`, default): enables 5.1 Personalized Spatial Audio with head tracking on headphones when the system Spatial Audio toggle is active (on macOS, whenever headphones are connected), and stays zero-cost stereo on built-in speakers.
+- **Fixed** (`fixed`): enables 5.1 Spatial Audio without head tracking on headphones, and crosstalk-cancelled 5.1 virtual surround on built-in speakers.
+- **Head Tracked** (`tracked`): enables 5.1 Spatial Audio with dynamic head tracking on headphones, and crosstalk-cancelled 5.1 virtual surround on built-in speakers.
+- **Off** (`off` / `0`): disables Spatial Audio DSP (`0 µs` overhead) and uses stereo fold on 2-channel devices; 6-channel HDMI / multichannel interfaces still play discrete 5.1.
+
+Bowser steps Spatial Audio aside automatically via a click-free 0.67 ms crossfade to the NEON 6-to-2 stereo fold under serious heat, Low Power Mode, Battery Saver (`DM_PRESET=battery`), or brief audio underruns while keeping the game's 5.1 channel layout intact, and bypasses DSP automatically whenever surround channels are silent.
+
 ### Game language
 
 The game's own languages. The app was packed with one of them; pick another here without repacking. A game packed from a dump, a NUP or an NX may come without its list: every language is offered then, with a note, and a game that lacks the one you pick may show another.
@@ -578,6 +589,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Anti-aliasing | `DM_POST_AA` | `off`, `edge`, `edge-sharp` (default: the game's `post_aa`, Off without it); `ab` with `DM_AB` alternates `off` and `edge` for a measurement |
 | Game's upscaler | `DM_UPSCALER` | `metalfx` (default), `game`; `ab` with `DM_AB` alternates both |
 | HDR & Display P3 | `DM_AUTO_HDR` | `0` / `off` Off (default), `2` / `neural` Neural, `1` / `curve` Curve |
+| Spatial Audio | `DM_SPATIAL_AUDIO` | `auto` Automatic (default), `fixed` Fixed, `tracked` Head Tracked, `off` / `0` Off |
 | Frame buffering | `DM_PRESENT_SNAP` | `1`, `0` |
 | Pipeline prebuild | `DM_PSO_PREBUILD` | `1`, `0` |
 | Encode thread | `DM_NVN_ENC_THREAD` | `1`, `0` |

@@ -1,12 +1,12 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "1fe8b397c403b37c979babacb2d5b7c5a2251e9c4ca9ec9afe73e27a031017e4",
+ "profile_sha256": "f725fa2f9e130db2d957c307945cc1879c5b52bca7f5c96aa96443a7694535f0",
  "trained": "2026-12-16",
- "source_commit": "34f69009504268da4cd85b08802cc7fac30abeb0",
+ "source_commit": "6b385f3d15dbcb66e7dfc170dbefef910f8cf159",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W59 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W59 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W60 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W60 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
@@ -14,5 +14,5 @@
  "synthetic_weight": 10,
  "chain": "11bca9517dae",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 59 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 59 Bowser Phase 6 pre-ramp/buckets/pre-cool/SMO observability, 5-model ANE zero-copy, guest Zstd/LZ4/Zlib HLE & Accelerate/vDSP audio, Metal 4 rec_t fusion & TBDR keep-open/in-tile-clear/barrier diet, and SME2 Switch 2 GOB deswizzle + NV12 video via pgo.py train"
+ "notes": "Wave 60 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 60 Bowser Phase 7 lead-frame ANE pre-stage/causal RLS/gpu_room/CLPC 1.44 GHz/12 GiB footprint/HEAT_RE, host VM mincore dedup & audren Accelerate vDSP/RT quantum scaling, Metal 4 iOS TBDR in-tile feedback/64 KiB COW sparse depth/65536 px lossy/g_gml U0 diet/async mesh PSO/g_pbase cap/pool_walk cap, and SME2 BC1-3 decode & TexAneNet planar FP16 pack/fusion via pgo.py train"
 }

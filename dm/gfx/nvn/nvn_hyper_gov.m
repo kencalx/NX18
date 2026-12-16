@@ -459,11 +459,11 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
         return 0;
     if (atomic_load_explicit(&g_hgov_rt.work.failed, memory_order_relaxed))
         return 0;
-    uint32_t sub_id = atomic_fetch_add_explicit(&g_hgov_rt.prod.latest_submit_id, 1u, memory_order_acq_rel) + 1u;
     int expected = 0;
     if (!atomic_compare_exchange_strong_explicit(
             &g_hgov_rt.prod.busy, &expected, 1, memory_order_acq_rel, memory_order_relaxed))
         return 0;
+    uint32_t sub_id = atomic_fetch_add_explicit(&g_hgov_rt.prod.latest_submit_id, 1u, memory_order_acq_rel) + 1u;
 
     hgov_ensure_queue();
     atomic_store_explicit(&g_hgov_rt.prod.last_queued_id, sub_id, memory_order_release);
@@ -561,24 +561,7 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
     return 1;
 }
 
-int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
-    if (!out_y12) return 0;
-    uint32_t want_id = atomic_load_explicit(&g_hgov_rt.prod.latest_submit_id, memory_order_acquire);
-    uint32_t queued_id = atomic_load_explicit(&g_hgov_rt.prod.last_queued_id, memory_order_acquire);
-    if (want_id == 0u || queued_id != want_id) {
-        return 0;
-    }
-    if (atomic_load_explicit(&g_hgov_rt.work.model_warm, memory_order_acquire) != 0 &&
-        atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
-        atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
-        pthread_mutex_lock(&g_hgov_rt.sync.mu);
-        if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
-            atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
-            struct timespec rel = {0, 750000};
-            (void)pthread_cond_timedwait_relative_np(&g_hgov_rt.sync.cv, &g_hgov_rt.sync.mu, &rel);
-        }
-        pthread_mutex_unlock(&g_hgov_rt.sync.mu);
-    }
+static int hgov_ane_read_ready(uint32_t want_id, float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
     if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id) {
         return 0;
     }
@@ -597,6 +580,37 @@ int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
         }
     }
     return 0;
+}
+
+int nvn_hyper_gov_ane_poll_nowait(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
+    if (!out_y12) return 0;
+    uint32_t want_id = atomic_load_explicit(&g_hgov_rt.prod.latest_submit_id, memory_order_acquire);
+    uint32_t queued_id = atomic_load_explicit(&g_hgov_rt.prod.last_queued_id, memory_order_acquire);
+    if (want_id == 0u || queued_id != want_id) {
+        return 0;
+    }
+    return hgov_ane_read_ready(want_id, out_y12, out_seq);
+}
+
+int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
+    if (!out_y12) return 0;
+    uint32_t want_id = atomic_load_explicit(&g_hgov_rt.prod.latest_submit_id, memory_order_acquire);
+    uint32_t queued_id = atomic_load_explicit(&g_hgov_rt.prod.last_queued_id, memory_order_acquire);
+    if (want_id == 0u || queued_id != want_id) {
+        return 0;
+    }
+    if (atomic_load_explicit(&g_hgov_rt.work.model_warm, memory_order_acquire) != 0 &&
+        atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
+        atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
+        pthread_mutex_lock(&g_hgov_rt.sync.mu);
+        if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
+            atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
+            struct timespec rel = {0, 1500000};
+            (void)pthread_cond_timedwait_relative_np(&g_hgov_rt.sync.cv, &g_hgov_rt.sync.mu, &rel);
+        }
+        pthread_mutex_unlock(&g_hgov_rt.sync.mu);
+    }
+    return hgov_ane_read_ready(want_id, out_y12, out_seq);
 }
 
 uint64_t nvn_hyper_gov_ane_zc_hits(void) {

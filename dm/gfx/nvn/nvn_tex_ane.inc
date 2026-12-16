@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
@@ -14,6 +15,42 @@
 #ifndef NX_DM_GOV_H
 #include "../../host/dm_gov.h"
 #endif
+
+// Weak fallbacks for dm_copy.c SME2/NEON acceleration so standalone harnesses (e.g. TEX_ANE_STANDALONE)
+// link cleanly without dm_copy.c / dm_copy_ssve.S; overridden at link time by strong definitions in dm_copy.c.
+#ifndef NX_DM_COPY_H
+__attribute__((weak)) int dm_fast_decode_bc_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                                                uint32_t w, uint32_t h, int bc_type) {
+    (void)dst_rgba; (void)dst_stride; (void)src_bc; (void)w; (void)h; (void)bc_type;
+    return 0;
+}
+__attribute__((weak)) int dm_fast_rgba8_to_nchw_f16_try(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b,
+                                                        const uint8_t *src_rgba, size_t npixels) {
+    (void)dst_r; (void)dst_g; (void)dst_b; (void)src_rgba; (void)npixels;
+    return 0;
+}
+__attribute__((weak)) int dm_fast_nchw_f16_delta_to_rgba8_try(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                                              const uint16_t *delta_r, const uint16_t *delta_g,
+                                                              const uint16_t *delta_b, size_t npixels,
+                                                              uint32_t dz_max_f16_packed) {
+    (void)dst_rgba; (void)base_rgba; (void)delta_r; (void)delta_g; (void)delta_b;
+    (void)npixels; (void)dz_max_f16_packed;
+    return 0;
+}
+#endif
+#define TEX_ANE_DZ_MAX_F16_PACKED 0x7BFF1C19u
+
+static inline int tex_ane_subtick_yield_wanted(void) {
+#ifdef NX_GOV_AHC_QUALITY_BOOST
+    if (dm_gov_quality_boost()) return 0;
+#endif
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    uint32_t bp = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed);
+    uint32_t pr = atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed);
+    return (bp != 0u) || ((pr & 0x7u) != 0u);
+}
 
 static inline int tex_ane_fmt_kind(MTLPixelFormat pf) {
     if (pf == MTLPixelFormatBC1_RGBA_sRGB) return 1;
@@ -47,6 +84,7 @@ static inline uint8_t tex_ane_div5(uint32_t x) { return (uint8_t)((x * 13108u) >
 static inline uint8_t tex_ane_div7(uint32_t x) { return (uint8_t)((x * 9363u) >> 16u); }
 
 static void tex_ane_decode_bc(int kind, const uint8_t *src, uint32_t w, uint32_t h, uint8_t *rgba_out) {
+    if (dm_fast_decode_bc_try(rgba_out, (size_t)w * 4u, src, w, h, kind)) return;
     const uint32_t bw = w >> 2, bh = h >> 2;
     const uint32_t bpb = (kind == 1) ? 8u : 16u;
     for (uint32_t by = 0; by < bh; by++) {
@@ -306,10 +344,47 @@ static void tex_ane_pack_tile_f16(const uint8_t *in_rgba, uint32_t w, uint32_t h
 #elif defined(__aarch64__)
     const float32x4_t vinv255 = vdupq_n_f32(1.0f / 255.0f);
 #endif
+    if (x0 == 0u && w == TILE && valid_x == TILE && valid_y > 0u &&
+        dm_fast_rgba8_to_nchw_f16_try((uint16_t *)(void *)(in_f16 + 0u * plane),
+                                      (uint16_t *)(void *)(in_f16 + 1u * plane),
+                                      (uint16_t *)(void *)(in_f16 + 2u * plane),
+                                      in_rgba + (size_t)y0 * w * 4u,
+                                      (size_t)valid_y * TILE)) {
+        const uint8_t *sbase = in_rgba + (size_t)y0 * w * 4u;
+        _Float16 *da = in_f16 + 3u * plane;
+        const size_t npix = (size_t)valid_y * TILE;
+        size_t i = 0;
+#ifdef __aarch64__
+        for (; i + 16u <= npix; i += 16u) {
+            uint8x16x4_t px = vld4q_u8(sbase + i * 4u);
+            tex_ane_store_u8x16_to_f16(px.val[3], vinv255, da + i);
+        }
+#endif
+        for (; i < npix; i++) {
+            da[i] = (_Float16)(sbase[i * 4u + 3u] * (1.0f / 255.0f));
+        }
+    } else {
     for (uint32_t ly = 0; ly < valid_y; ly++) {
         const uint8_t *srow = in_rgba + (size_t)(y0 + ly) * w * 4u;
         size_t roff = (size_t)ly * TILE;
         uint32_t lx = 0;
+        if (valid_x >= 64u &&
+            dm_fast_rgba8_to_nchw_f16_try((uint16_t *)(void *)(in_f16 + 0u * plane + roff),
+                                          (uint16_t *)(void *)(in_f16 + 1u * plane + roff),
+                                          (uint16_t *)(void *)(in_f16 + 2u * plane + roff),
+                                          srow + (size_t)x0 * 4u, valid_x)) {
+            const uint8_t *sp = srow + (size_t)x0 * 4u;
+            _Float16 *da = in_f16 + 3u * plane + roff;
+#ifdef __aarch64__
+            for (; lx + 16u <= valid_x; lx += 16u) {
+                uint8x16x4_t px = vld4q_u8(sp + (size_t)lx * 4u);
+                tex_ane_store_u8x16_to_f16(px.val[3], vinv255, da + lx);
+            }
+#endif
+            for (; lx < valid_x; lx++) {
+                da[lx] = (_Float16)(sp[(size_t)lx * 4u + 3u] * (1.0f / 255.0f));
+            }
+        }
 #ifdef __aarch64__
         for (; lx + 16u <= valid_x; lx += 16u) {
             uint8x16x4_t px = vld4q_u8(srow + (size_t)(x0 + lx) * 4u);
@@ -341,6 +416,7 @@ static void tex_ane_pack_tile_f16(const uint8_t *in_rgba, uint32_t w, uint32_t h
                 in_f16[3u * plane + idx] = e3;
             }
         }
+    }
     }
     if (valid_y > 0u && valid_y < TILE) {
         size_t src_roff = (size_t)(valid_y - 1u) * TILE;
@@ -516,11 +592,28 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
         tex_ane_pack_tile_f16(in_rgba, w, h, 0u, 0u, in_f16);
         int ok = nvn_ane_eval_f16(m, in_f16, ish, out_f16, osh) != 0;
         if (ok) {
+            if (w == TILE && (size_t)h * TILE >= 64u &&
+                dm_fast_nchw_f16_delta_to_rgba8_try(out_rgba, in_rgba,
+                                                    (const uint16_t *)(const void *)(out_f16 + 0u * plane),
+                                                    (const uint16_t *)(const void *)(out_f16 + 1u * plane),
+                                                    (const uint16_t *)(const void *)(out_f16 + 2u * plane),
+                                                    (size_t)h * TILE, TEX_ANE_DZ_MAX_F16_PACKED)) {
+                tex_ane_tile_put(m, tile_buf);
+                return ok;
+            }
             for (uint32_t ly = 0; ly < h; ly++) {
                 const uint8_t *in_row = in_rgba + (size_t)ly * w * 4u;
                 uint8_t *out_row = out_rgba + (size_t)ly * w * 4u;
                 size_t roff = (size_t)ly * TILE;
                 uint32_t lx = 0;
+                if (w >= 64u &&
+                    dm_fast_nchw_f16_delta_to_rgba8_try(out_row, in_row,
+                                                        (const uint16_t *)(const void *)(out_f16 + 0u * plane + roff),
+                                                        (const uint16_t *)(const void *)(out_f16 + 1u * plane + roff),
+                                                        (const uint16_t *)(const void *)(out_f16 + 2u * plane + roff),
+                                                        w, TEX_ANE_DZ_MAX_F16_PACKED)) {
+                    continue;
+                }
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
                 for (; lx + 16u <= w; lx += 16u) {
                     uint8x16x4_t base = vld4q_u8(in_row + (size_t)lx * 4u);
@@ -685,6 +778,9 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
             if (tex_ane_power_step_aside()) { ok = 0; break; }
 #endif
             if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX)) { ok = 0; break; }
+            if ((ty > 0u || tx > 0u) && tex_ane_subtick_yield_wanted()) {
+                usleep(1500);
+            }
             uint32_t x0 = (tx + 1u == ntx && w > TILE) ? (w - TILE) : (tx * STEP);
             uint32_t prev_x_end = (tx == 0u) ? 0u : ((tx - 1u) * STEP + TILE);
             uint32_t next_x_start = (tx + 1u == ntx) ? w : ((tx + 2u == ntx && w > TILE) ? (w - TILE) : ((tx + 1u) * STEP));
@@ -825,6 +921,15 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                 if (has_solo) {
                     // Strictly non-overlapping single-tile interior: write directly to out_rgba without touching acc_rgb
                     lx = solo_x0;
+                    if (solo_x1 - solo_x0 >= 64u &&
+                        dm_fast_nchw_f16_delta_to_rgba8_try(out_rgba + (prow + (x0 + solo_x0)) * 4u,
+                                                            in_rgba + (prow + (x0 + solo_x0)) * 4u,
+                                                            (const uint16_t *)(const void *)(out_f16 + 0u * plane + roff + solo_x0),
+                                                            (const uint16_t *)(const void *)(out_f16 + 1u * plane + roff + solo_x0),
+                                                            (const uint16_t *)(const void *)(out_f16 + 2u * plane + roff + solo_x0),
+                                                            solo_x1 - solo_x0, TEX_ANE_DZ_MAX_F16_PACKED)) {
+                        lx = solo_x1;
+                    }
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
                     for (; lx + 16u <= solo_x1; lx += 16u) {
                         size_t tidx = roff + lx;

@@ -60,6 +60,27 @@ int mtl_present_aa_why(void);
 enum { DM_FG_NONE, DM_FG_REPEAT, DM_FG_WORKING, DM_FG_AT_60, DM_FG_NOT_30, DM_FG_HEAT, DM_FG_LOW_POWER, DM_FG_BATTERY, DM_FG_MENUS, DM_FG_NO_MOTION, DM_FG_SCREEN, DM_FG_UNEVEN,
        DM_FG_UNSUPPORTED, DM_FG_STARTING, DM_FG_WORKING_120, DM_FG_SCREEN_120, DM_FG_UNEVEN_120 };
 int mtl_framegen_why(void);
+// Spatial Audio's status for the in-game menu's Spatial Audio row (hle_spatial.c dm_spatial_audio_why, any thread; front_setting.h front_setting_spatial_why has the words).
+// dm_spatial_audio_set updates the live mode from the in-game menu; dm_spatial_ios_route_set publishes the iOS AVAudioSession output port kind (spatial_audio.h DM_SP_PORT_*).
+enum {
+    DM_SP_WHY_NONE,
+    DM_SP_WHY_OFF,
+    DM_SP_WHY_PASSTHROUGH_51,
+    DM_SP_WHY_ACTIVE_PERSONAL_TRACKED,
+    DM_SP_WHY_ACTIVE_PERSONAL_FIXED,
+    DM_SP_WHY_ACTIVE_TRACKED,
+    DM_SP_WHY_ACTIVE_FIXED,
+    DM_SP_WHY_ACTIVE_SPEAKERS,
+    DM_SP_WHY_SPEAKERS_STEREO,
+    DM_SP_WHY_HEADPHONES_OFF,
+    DM_SP_WHY_ROUTE_STEREO,
+    DM_SP_WHY_HEAT,
+    DM_SP_WHY_LOW_POWER,
+    DM_SP_WHY_BATTERY
+};
+void dm_spatial_audio_set(const char *mode);
+int dm_spatial_audio_why(void);
+void dm_spatial_ios_route_set(int port_kind);
 // DM_POWER_DETAIL (hle_nvn.c): whether the power detail line is on (unless =0); front_ios.m turns battery monitoring on only then
 int dm_power_detail_on(void);
 // Progress screen of the first-start prepare step (nvn_mtl.m warm_prepare: "Preparing shaders" while the pipelines of the prewarm lists are built before the game's first frame):

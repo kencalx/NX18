@@ -34,14 +34,18 @@
 #ifndef DM_AUDIO_SINK_CHANNELS
 #define DM_AUDIO_SINK_CHANNELS 8
 #endif
-enum { FRAME_MAX = 1024 };
+enum { FRAME_MAX = 1024, RS_T = 16 };
 typedef struct {
     _Alignas(16) int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)];
+    _Alignas(16) float up_fbuf[(FRAME_MAX + RS_T) * DM_AUDIO_SINK_CHANNELS];
     uint32_t up_pos;
 } ar_t;
 #endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
+#if defined(__APPLE__) && defined(__aarch64__) && defined(DM_ACCELERATE)
+#include <Accelerate/Accelerate.h>
 #endif
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -62,7 +66,7 @@ void dm_pcmout_wait(void *k, int ms);
 
 // P_SIZE: bytes of the game's AudioRendererParameter copied before the two fields are changed. SDK 16's struct is 0x38 bytes; SDK 8's (Link's Awakening) has one more word,
 // its revision at +0x38: copying only 0x38 left the revision uninitialized and the SDK rejected it (CheckValidRevision, Result 0x499). The SDK reads only its own size of the copy
-enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, WORK_PAGE = 0x1000, FRAME_MAX = 1024, NBUF = AUDIO_IO_BLOCKS_MAX };   // NBUF blocks made, audio_io_blocks of them in flight (audio_io.h)
+enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, WORK_PAGE = 0x1000, FRAME_MAX = 1024, RS_T = 16, NBUF = AUDIO_IO_BLOCKS_MAX };   // NBUF blocks made, audio_io_blocks of them in flight (audio_io.h)
 static void *gsym(const char *n) { void *p = guest_sym(n); if (!p) die("audren: missing SDK symbol %s", n); return p; }
 static void cpu_manual(uint8_t *dst, const uint8_t *src) { memcpy(dst, src, P_SIZE); *(int32_t *)(dst + P_DEVICE) = 1; *(int32_t *)(dst + P_MODE) = 1; }
 
@@ -149,9 +153,12 @@ typedef struct {
     os_unfair_lock cu_lk;                    // DM_AUDREN_CQ_FREE: held by the update rendering the busy catch-up frame, so the render thread waiting for it lends it its priority
     os_unfair_lock upd_lk;                   // DM_AUDREN_UPDATER_RT: held by an update while the SDK's Update runs (and holds the update lock); the render thread takes it around its own
     const void *wired; size_t wired_n;       // DM_AUDREN_WIRE: the work buffer's pages wired at the open, unwired at Close
+    const void *sys_wired; size_t sys_wired_n; // DM_AUDREN_WIRE: AudioRenderSystem header page wired on first render when outside work buffer
+    int sys_wire_tried;
     int sink_logged;
     uint64_t r_sum, r_mx, r_cnt;             // per-renderer render timing accumulators (protected by render_mu)
     _Alignas(16) int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)]; uint32_t up_pos;   // up_3_2's last samples and position
+    _Alignas(16) float up_fbuf[(FRAME_MAX + RS_T) * DM_AUDIO_SINK_CHANNELS];   // pre-converted float32 staging (history + input) for up_3_2
     _Alignas(16) int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];      // per-renderer capture scratch (under render_mu)
     _Alignas(16) int32_t st_up[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];   // distinct output avoids in-place copy in up_3_2
     int16_t pcm[NBUF][FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; aout_buf bufs[NBUF];   // the blocks its output plays from (six channels plus their stereo fold): AudioOut queues only the pointer and copies the samples when the sound card asks (issue #1336)
@@ -233,10 +240,16 @@ static int audren_target_inflight(int base_inf, uint32_t *last_au, uint64_t *au_
     return base_inf;
 }
 static uint64_t audren_rt_comp_ns(uint64_t obs_ns) {
+    int pfloor = (dm_gov_shield_flags() != 0u);
+#ifdef NX_GOV_AHC_PCORE_FLOOR
+    if (dm_gov_pcore_floor()) pfloor = 1;
+#endif
     uint64_t comp_ns = obs_ns * 5ull / 2ull + 100000ull;
+    if (pfloor && obs_ns > 250000ull) comp_ns = comp_ns * 3ull / 2ull;
     if (comp_ns < 250000ull) comp_ns = 250000ull;
-    if (comp_ns > 1000000ull) comp_ns = 1000000ull;
-    if (obs_ns <= 200000ull && dm_gov_is_active() &&
+    uint64_t max_comp_ns = pfloor ? 2000000ull : 1000000ull;
+    if (comp_ns > max_comp_ns) comp_ns = max_comp_ns;
+    if (!pfloor && obs_ns <= 200000ull && dm_gov_is_active() &&
         atomic_load_explicit(&dm_gov_ctrl_line_.rt_budget_delta_pct, memory_order_relaxed) <= -10 &&
         comp_ns > 600000ull) {
         comp_ns = 600000ull;
@@ -496,7 +509,10 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
     }
     void *owned = objmap_del(obj), *sev = rev_find(obj);
     orig(obj, state);
-    if (a) { wire_drop(a->wired, a->wired_n); a->wired = NULL; a->wired_n = 0; }   // before the buffer goes back to the game (or is freed below)
+    if (a) {
+        wire_drop(a->wired, a->wired_n); a->wired = NULL; a->wired_n = 0;
+        wire_drop(a->sys_wired, a->sys_wired_n); a->sys_wired = NULL; a->sys_wired_n = 0; a->sys_wire_tried = 0;
+    }   // before the buffer goes back to the game (or is freed below)
     free(owned);
     if (a) {
         pthread_mutex_lock(&g_ar_mu);
@@ -558,7 +574,7 @@ HLE_FORCE("_ZN2nn5audio6server16UpsamplerManager8AllocateEv", "upsampler for a D
 #endif /* !DM_TEST_AUDREN_SIMD */
 
 // Channel order front-left front-right center LFE back-left back-right; 6 -> 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
-enum { RS_T = 16, AUDREN_CF = 32768, AUDREN_CC = 23167, AUDREN_CL = 8224, AUDREN_CB = 23167 };
+enum { AUDREN_CF = 32768, AUDREN_CC = 23167, AUDREN_CL = 8224, AUDREN_CB = 23167 };
 
 #if defined(DM_TEST_AUDREN_SIMD) || !defined(__aarch64__)
 static void audren_mix_frame_scalar(int32_t *st, const int32_t *const ch[6], uint32_t k, uint32_t samples) {
@@ -720,10 +736,95 @@ static uint32_t up_3_2_scalar(ar_t *a, const int32_t *in, uint32_t n, int32_t *o
     return m;
 }
 #endif
+#if defined(__aarch64__)
+static inline void audren_s32_to_f32(float *dst, const int32_t *src, size_t count) {
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    vDSP_vflt32((const int *)src, 1, dst, 1, (vDSP_Length)count);
+#else
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        vst1q_f32(dst + i + 0, vcvtq_f32_s32(vld1q_s32(src + i + 0)));
+        vst1q_f32(dst + i + 4, vcvtq_f32_s32(vld1q_s32(src + i + 4)));
+    }
+    for (; i + 4 <= count; i += 4) {
+        vst1q_f32(dst + i, vcvtq_f32_s32(vld1q_s32(src + i)));
+    }
+    for (; i < count; i++) dst[i] = (float)src[i];
+#endif
+}
+#endif
 static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int nch) {   // nch interleaved channels
 #if defined(__aarch64__)
     enum { AR_HIST = RS_T - 1 };
     int32_t *buf = a->up_buf; uint32_t pos = a->up_pos;   // pos: the next output's position in thirds of an input sample, from the frame start
+    if ((nch == DM_AUDIO_SINK_CHANNELS || nch == 2) && n >= 16u && n <= FRAME_MAX) {
+        // Pre-convert history + input once into contiguous float32 staging (vDSP_vflt32 on Apple Accelerate,
+        // else NEON vcvtq_f32_s32), eliminating 24x redundant int32->float conversions per input sample while
+        // keeping exact k = 0..15 FMA accumulation order (0-bit diff vs up_3_2_scalar) and in-place safety.
+        float *fbuf = a->up_fbuf;
+        audren_s32_to_f32(fbuf, buf, (size_t)AR_HIST * (size_t)nch);
+        audren_s32_to_f32(fbuf + (size_t)AR_HIST * (size_t)nch, in, (size_t)n * (size_t)nch);
+        memcpy(buf, in + (size_t)nch * (n - AR_HIST), (size_t)AR_HIST * (size_t)nch * 4u);
+        uint32_t m = 0;
+        if (nch == DM_AUDIO_SINK_CHANNELS) {
+            for (; pos < 3 * n; pos += 2, m++) {
+                uint32_t idx = pos / 3u;
+                const float *xf = fbuf + (size_t)DM_AUDIO_SINK_CHANNELS * idx;
+                const float *c = g_up_3_2_h[pos % 3u];
+                float32x4_t c0 = vld1q_f32(c + 0), c1 = vld1q_f32(c + 4);
+                float32x4_t c2 = vld1q_f32(c + 8), c3 = vld1q_f32(c + 12);
+                float32x4_t v0 = vdupq_n_f32(0.f), v1 = vdupq_n_f32(0.f);
+                #define AUDREN_TAP_F(k, cv, lane) do { \
+                    v0 = vfmaq_laneq_f32(v0, vld1q_f32(xf + 8 * (k) + 0), (cv), (lane)); \
+                    v1 = vfmaq_laneq_f32(v1, vld1q_f32(xf + 8 * (k) + 4), (cv), (lane)); \
+                } while (0)
+                AUDREN_TAP_F(0,  c0, 0); AUDREN_TAP_F(1,  c0, 1); AUDREN_TAP_F(2,  c0, 2); AUDREN_TAP_F(3,  c0, 3);
+                AUDREN_TAP_F(4,  c1, 0); AUDREN_TAP_F(5,  c1, 1); AUDREN_TAP_F(6,  c1, 2); AUDREN_TAP_F(7,  c1, 3);
+                AUDREN_TAP_F(8,  c2, 0); AUDREN_TAP_F(9,  c2, 1); AUDREN_TAP_F(10, c2, 2); AUDREN_TAP_F(11, c2, 3);
+                AUDREN_TAP_F(12, c3, 0); AUDREN_TAP_F(13, c3, 1); AUDREN_TAP_F(14, c3, 2); AUDREN_TAP_F(15, c3, 3);
+                #undef AUDREN_TAP_F
+                int32_t *dst = out + (size_t)DM_AUDIO_SINK_CHANNELS * m;
+                vst1q_s32(dst + 0, audren_f32_to_s32_sat(v0));
+                vst1q_s32(dst + 4, audren_f32_to_s32_sat(v1));
+            }
+        } else {
+            for (; pos + 2u < 3 * n; pos += 4u, m += 2u) {
+                uint32_t idx0 = pos / 3u, idx1 = (pos + 2u) / 3u;
+                const float *x0 = fbuf + 2u * (size_t)idx0;
+                const float *x1 = fbuf + 2u * (size_t)idx1;
+                const float *ca = g_up_3_2_h[pos % 3u], *cb = g_up_3_2_h[(pos + 2u) % 3u];
+                float32x4_t acc = vdupq_n_f32(0.f);
+                for (int k = 0; k < RS_T; k += 4) {
+                    float32x4_t va = vld1q_f32(ca + k), vb = vld1q_f32(cb + k);
+                    #define AUDREN_ST_TAP_F(dk, lane) do { \
+                        float32x4_t xk = vcombine_f32(vld1_f32(x0 + 2 * (k + (dk))), vld1_f32(x1 + 2 * (k + (dk)))); \
+                        float32x4_t ck = vcombine_f32(vdup_laneq_f32(va, (lane)), vdup_laneq_f32(vb, (lane))); \
+                        acc = vfmaq_f32(acc, ck, xk); \
+                    } while (0)
+                    AUDREN_ST_TAP_F(0, 0); AUDREN_ST_TAP_F(1, 1); AUDREN_ST_TAP_F(2, 2); AUDREN_ST_TAP_F(3, 3);
+                    #undef AUDREN_ST_TAP_F
+                }
+                vst1q_s32(out + 2u * (size_t)m, audren_f32_to_s32_sat(acc));
+            }
+            for (; pos < 3 * n; pos += 2u, m++) {
+                uint32_t idx = pos / 3u;
+                const float *xf = fbuf + 2u * (size_t)idx;
+                const float *c = g_up_3_2_h[pos % 3u];
+                float32x2_t acc = vdup_n_f32(0.f);
+                for (int k = 0; k < RS_T; k += 4) {
+                    float32x4_t cv = vld1q_f32(c + k);
+                    acc = vfma_laneq_f32(acc, vld1_f32(xf + 2 * (k + 0)), cv, 0);
+                    acc = vfma_laneq_f32(acc, vld1_f32(xf + 2 * (k + 1)), cv, 1);
+                    acc = vfma_laneq_f32(acc, vld1_f32(xf + 2 * (k + 2)), cv, 2);
+                    acc = vfma_laneq_f32(acc, vld1_f32(xf + 2 * (k + 3)), cv, 3);
+                }
+                int32x4_t r = audren_f32_to_s32_sat(vcombine_f32(acc, acc));
+                vst1_s32(out + 2u * (size_t)m, vget_low_s32(r));
+            }
+        }
+        a->up_pos = pos - 3 * n;
+        return m;
+    }
     const uint32_t nout_est = pos < 3 * n ? ((3 * n - pos + 1u) / 2u) : 0u;
     const uintptr_t in_lo = (uintptr_t)in, in_hi = in_lo + (size_t)n * (size_t)nch * 4u;
     const uintptr_t out_lo = (uintptr_t)out, out_hi = out_lo + (size_t)nout_est * (size_t)nch * 4u;
@@ -1008,6 +1109,14 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
     int md = gen20 ? *(int32_t *)(sys + 0x4c) : mode(sys), dv = gen20 ? *(int32_t *)(sys + 0x48) : device(sys);
     if (md != 1 || dv != 1) return 0x40299;   // same as the original: manual rendering needs CPU + manual mode
     pthread_mutex_lock(&a->render_mu);
+    if (!a->sys_wired && !a->sys_wire_tried && wire_on()) {
+        a->sys_wire_tried = 1;
+        uintptr_t s_lo = (uintptr_t)sys;
+        uintptr_t w_lo = (uintptr_t)a->wired;
+        int inside_work = (a->wired != NULL && a->wired_n >= 0x1000u &&
+                           s_lo >= w_lo && s_lo - w_lo <= a->wired_n - 0x1000u);
+        if (!inside_work) wire_range(sys, 0x1000, &a->sys_wired, &a->sys_wired_n);
+    }
     uint64_t t0 = now_ns();
     // Command generation must exclude the game thread's RequestUpdate (AudioRenderSystem::Update, which holds the mutex at mu_off): the original system thread (SendCommandToDsp) generates under the same lock. Processing (the CPU DSP) stays outside the lock, as in the original.
     uint8_t *cl; size_t n;

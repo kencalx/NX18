@@ -64,3 +64,25 @@ static inline const char *front_setting_framegen_why(int fg, int want, const cha
 static inline const char *front_setting_motion_why(const char *env, int started_off, int on) {
     return env && !strcmp(env, "DM_MOTION") && started_off && on ? "Turns on at the next start" : NULL;
 }
+// Spatial Audio (DM_SPATIAL_AUDIO, hle_spatial.c dm_spatial_audio_why): live status for both the iOS and Mac in-game menus.
+// Plain words, no switch names, <= 60 chars (settings.py WHY_MAX).
+static inline int front_spatial_audio_env(const char *env) {
+    return env && !strcmp(env, "DM_SPATIAL_AUDIO");
+}
+static inline const char *front_setting_spatial_why(int why, const char *device) {
+    switch (why) {
+    case DM_SP_WHY_PASSTHROUGH_51: return "Direct 5.1 output on this audio device";
+    case DM_SP_WHY_ACTIVE_PERSONAL_TRACKED: return "On: 5.1 Personalized Spatial Audio (head tracked)";
+    case DM_SP_WHY_ACTIVE_PERSONAL_FIXED: return "On: 5.1 Personalized Spatial Audio (fixed)";
+    case DM_SP_WHY_ACTIVE_TRACKED: return "On: 5.1 Spatial Audio (head tracked)";
+    case DM_SP_WHY_ACTIVE_FIXED: return "On: 5.1 Spatial Audio (fixed)";
+    case DM_SP_WHY_ACTIVE_SPEAKERS: return "On: 5.1 virtual surround on speakers";
+    case DM_SP_WHY_SPEAKERS_STEREO: return "Stereo on speakers (pick Fixed for surround)";
+    case DM_SP_WHY_HEADPHONES_OFF: return "Off for these headphones in Control Center";
+    case DM_SP_WHY_ROUTE_STEREO: return "Waiting for headphones or a 5.1 device";
+    case DM_SP_WHY_HEAT: return device && !strcmp(device, "Mac") ? "Paused: the Mac is warm" : device && !strcmp(device, "iPad") ? "Paused: the iPad is warm" : "Paused: the phone is warm";
+    case DM_SP_WHY_LOW_POWER: return "Paused: Low Power Mode";
+    case DM_SP_WHY_BATTERY: return "Paused: Battery Saver";
+    default: return NULL;
+    }
+}

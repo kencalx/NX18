@@ -214,6 +214,11 @@ void dm_audio_suspend(int on) { (void)on; }
 void dm_audio_reset(void) {}
 void dm_movie_active(int active) { (void)active; }   // front_ios.m: a movie decoder iOS ended waits for the app to be active again (hle_movie_vt.h); no movies here
 void dm_audio_route_change(const char *why, int changed) { (void)why; (void)changed; }
+void dm_audio_route_changed(void) {}
+static int g_spatial_why;
+void dm_spatial_audio_set(const char *mode) { (void)mode; }
+int dm_spatial_audio_why(void) { return g_spatial_why; }
+void dm_spatial_ios_route_set(int port_kind) { (void)port_kind; }
 int dm_audio_io_ms(void) { return 0; }   // DM_AUDIO_IO_MS unset (audio_io.h)
 void dm_audio_io_granted(double seconds) { (void)seconds; }
 uint32_t dm_audio_io_frames(void) { return 0; }

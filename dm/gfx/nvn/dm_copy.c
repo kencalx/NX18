@@ -122,6 +122,159 @@ void dm_ssve_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y
         }
     }
 }
+static inline uint8_t dm_bc_div3_(uint32_t x) { return (uint8_t)((x * 21846u) >> 16u); }
+static inline uint8_t dm_bc_div5_(uint32_t x) { return (uint8_t)((x * 13108u) >> 16u); }
+static inline uint8_t dm_bc_div7_(uint32_t x) { return (uint8_t)((x * 9363u) >> 16u); }
+static inline void dm_bc_rgb565_(uint16_t c, uint8_t rgb[3]) {
+    uint32_t r = (c >> 11) & 31u, g = (c >> 5) & 63u, b = c & 31u;
+    rgb[0] = (uint8_t)((r << 3) | (r >> 2));
+    rgb[1] = (uint8_t)((g << 2) | (g >> 4));
+    rgb[2] = (uint8_t)((b << 3) | (b >> 2));
+}
+void dm_ssve_decode_bc_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type) {
+    if (!dst_blocks_rgba64 || !src_bc || !nblocks || bc_type < 1 || bc_type > 3) return;
+    const size_t bpb = (bc_type == 1) ? 8u : 16u;
+    for (size_t b = 0; b < nblocks; b++) {
+        const uint8_t *blk = src_bc + b * bpb;
+        const uint8_t *cblk = (bc_type == 1) ? blk : (blk + 8);
+        uint8_t alpha[16];
+        if (bc_type == 1) {
+            memset(alpha, 255, 16);
+        } else if (bc_type == 2) {
+            for (int i = 0; i < 8; i++) {
+                alpha[i * 2 + 0] = (uint8_t)((blk[i] & 0x0Fu) * 17u);
+                alpha[i * 2 + 1] = (uint8_t)((blk[i] >> 4) * 17u);
+            }
+        } else {
+            uint8_t a0 = blk[0], a1 = blk[1], ap[8];
+            ap[0] = a0; ap[1] = a1;
+            if (a0 > a1) {
+                ap[2] = dm_bc_div7_(6u * a0 + 1u * a1 + 3u);
+                ap[3] = dm_bc_div7_(5u * a0 + 2u * a1 + 3u);
+                ap[4] = dm_bc_div7_(4u * a0 + 3u * a1 + 3u);
+                ap[5] = dm_bc_div7_(3u * a0 + 4u * a1 + 3u);
+                ap[6] = dm_bc_div7_(2u * a0 + 5u * a1 + 3u);
+                ap[7] = dm_bc_div7_(1u * a0 + 6u * a1 + 3u);
+            } else {
+                ap[2] = dm_bc_div5_(4u * a0 + 1u * a1 + 2u);
+                ap[3] = dm_bc_div5_(3u * a0 + 2u * a1 + 2u);
+                ap[4] = dm_bc_div5_(2u * a0 + 3u * a1 + 2u);
+                ap[5] = dm_bc_div5_(1u * a0 + 4u * a1 + 2u);
+                ap[6] = 0u; ap[7] = 255u;
+            }
+            uint64_t abits = 0;
+            for (int i = 0; i < 6; i++) abits |= ((uint64_t)blk[2 + i]) << (i * 8);
+            for (int i = 0; i < 16; i++) alpha[i] = ap[(abits >> (i * 3)) & 7u];
+        }
+        uint16_t c0 = (uint16_t)cblk[0] | ((uint16_t)cblk[1] << 8);
+        uint16_t c1 = (uint16_t)cblk[2] | ((uint16_t)cblk[3] << 8);
+        uint8_t pal[4][4];
+        dm_bc_rgb565_(c0, pal[0]); pal[0][3] = 255;
+        dm_bc_rgb565_(c1, pal[1]); pal[1][3] = 255;
+        if (bc_type != 1 || c0 > c1) {
+            for (int ch = 0; ch < 3; ch++) {
+                pal[2][ch] = dm_bc_div3_(2u * pal[0][ch] + pal[1][ch] + 1u);
+                pal[3][ch] = dm_bc_div3_(pal[0][ch] + 2u * pal[1][ch] + 1u);
+            }
+            pal[2][3] = 255; pal[3][3] = 255;
+        } else {
+            for (int ch = 0; ch < 3; ch++) {
+                pal[2][ch] = (uint8_t)((pal[0][ch] + pal[1][ch]) >> 1);
+                pal[3][ch] = 0;
+            }
+            pal[2][3] = 255; pal[3][3] = 0;
+        }
+        uint32_t bits = (uint32_t)cblk[4] | ((uint32_t)cblk[5] << 8) |
+                        ((uint32_t)cblk[6] << 16) | ((uint32_t)cblk[7] << 24);
+        uint8_t *out = dst_blocks_rgba64 + b * 64u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            uint32_t sel = (bits >> (i * 2u)) & 3u;
+            out[i * 4u + 0u] = pal[sel][0];
+            out[i * 4u + 1u] = pal[sel][1];
+            out[i * 4u + 2u] = pal[sel][2];
+            out[i * 4u + 3u] = (bc_type == 1) ? pal[sel][3] : alpha[i];
+        }
+    }
+}
+static inline float dm_f16_bits_to_f32_(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t f;
+    if (exp == 0u) {
+        if (mant == 0u) { f = sign; }
+        else {
+            exp = 127u - 14u;
+            while ((mant & 0x400u) == 0u) { mant <<= 1; exp--; }
+            mant &= 0x3FFu;
+            f = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float out; memcpy(&out, &f, 4u);
+    return out;
+}
+static inline uint16_t dm_f32_to_f16_bits_(float val) {
+    uint32_t f; memcpy(&f, &val, 4u);
+    uint16_t sign = (uint16_t)((f >> 16) & 0x8000u);
+    int32_t exp = (int32_t)((f >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = f & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return sign;
+        mant |= 0x800000u;
+        uint32_t sh = (uint32_t)(14 - exp);
+        uint32_t half = 1u << (sh - 1u);
+        uint32_t rem = mant & ((1u << sh) - 1u);
+        uint32_t res = mant >> sh;
+        if (rem > half || (rem == half && (res & 1u))) res++;
+        return (uint16_t)(sign | res);
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    uint32_t rem = mant & 0x1FFFu;
+    uint32_t res = mant >> 13;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) {
+        res++;
+        if (res == 0x400u) { res = 0u; exp++; if (exp >= 31) return (uint16_t)(sign | 0x7C00u); }
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | res);
+}
+void dm_ssve_rgba8_to_nchw_f16(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b, const uint8_t *src_rgba, size_t npixels) {
+    if (!dst_r || !dst_g || !dst_b || !src_rgba) return;
+    const float inv255 = dm_f16_bits_to_f32_(0x1C04u);
+    for (size_t i = 0; i < npixels; i++) {
+        dst_r[i] = dm_f32_to_f16_bits_((float)src_rgba[i * 4u + 0u] * inv255);
+        dst_g[i] = dm_f32_to_f16_bits_((float)src_rgba[i * 4u + 1u] * inv255);
+        dst_b[i] = dm_f32_to_f16_bits_((float)src_rgba[i * 4u + 2u] * inv255);
+    }
+}
+void dm_ssve_nchw_f16_delta_to_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                     const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+                                     size_t npixels, uint32_t dz_max_f16_packed) {
+    if (!dst_rgba || !base_rgba || !delta_r || !delta_g || !delta_b) return;
+    uint16_t dz_bits = dz_max_f16_packed ? (uint16_t)(dz_max_f16_packed & 0xFFFFu) : 0x1C19u;
+    uint16_t max_bits = (uint16_t)(dz_max_f16_packed >> 16);
+    if (!max_bits) max_bits = 0x7BFFu;
+    float dz = dm_f16_bits_to_f32_(dz_bits);
+    float maxf = dm_f16_bits_to_f32_(max_bits);
+    const uint16_t *dp[3] = { delta_r, delta_g, delta_b };
+    for (size_t i = 0; i < npixels; i++) {
+        uint8_t a = base_rgba[i * 4u + 3u];
+        for (int c = 0; c < 3; c++) {
+            uint16_t dh = dp[c][i];
+            float d = ((dh & 0x7C00u) == 0x7C00u) ? 0.0f : dm_f16_bits_to_f32_(dh);
+            float ad = d < 0.0f ? -d : d;
+            if (ad < dz || ad > maxf) d = 0.0f;
+            float v = (float)base_rgba[i * 4u + (size_t)c] + d * 255.0f;
+            if (v < 0.0f) v = 0.0f; else if (v > 255.0f) v = 255.0f;
+            int iv = (int)(v + 0.5f);
+            dst_rgba[i * 4u + (size_t)c] = (uint8_t)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+        }
+        dst_rgba[i * 4u + 3u] = a;
+    }
+}
 #endif
 
 // Read-mostly feature/mode switches and host page size isolated onto their own 128 B line (also TSan race-free).
@@ -501,4 +654,279 @@ void dm_fast_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y
     if (dm_fast_nv12_to_rgba_try(dst_rgba, dst_stride, y_plane, y_stride, uv_plane, uv_stride, width, height, c))
         return;
     dm_nv12_to_rgba_rows(dst_rgba, dst_stride, y_plane, y_stride, uv_plane, uv_stride, width, height, c);
+}
+
+// --- Wave 60 Track 4: FEAT_SME2 SSVE + wide-NEON BC1/BC2/BC3 decode & TexAneNet RGBA8 <-> NCHW FP16 ---
+
+static inline uint8_t dm_bc_div3(uint32_t x) { return (uint8_t)((x * 21846u) >> 16u); }
+static inline uint8_t dm_bc_div5(uint32_t x) { return (uint8_t)((x * 13108u) >> 16u); }
+static inline uint8_t dm_bc_div7(uint32_t x) { return (uint8_t)((x * 9363u) >> 16u); }
+
+static inline void dm_bc_rgb565(uint16_t c, uint8_t rgb[3]) {
+    uint32_t r = (c >> 11) & 31u;
+    uint32_t g = (c >> 5) & 63u;
+    uint32_t b = c & 31u;
+    rgb[0] = (uint8_t)((r << 3) | (r >> 2));
+    rgb[1] = (uint8_t)((g << 2) | (g >> 4));
+    rgb[2] = (uint8_t)((b << 3) | (b >> 2));
+}
+
+#if defined(__aarch64__)
+static void dm_pretouch_ro(const void *ptr, size_t nbytes) {
+    if (!ptr || !nbytes) return;
+    size_t pg = host_page_size();
+    const volatile uint8_t *p = (const volatile uint8_t *)ptr;
+    uint8_t sink = 0;
+    for (size_t off = 0; off < nbytes; off += pg) sink ^= p[off];
+    sink ^= p[nbytes - 1u];
+    (void)sink;
+}
+
+static void dm_pretouch_rw(void *ptr, size_t nbytes) {
+    if (!ptr || !nbytes) return;
+    size_t pg = host_page_size();
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t off = 0; off < nbytes; off += pg) {
+        uint8_t v = p[off];
+        p[off] = v;
+    }
+    uint8_t last = p[nbytes - 1u];
+    p[nbytes - 1u] = last;
+}
+#endif
+
+static void dm_neon_decode_bc(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                              uint32_t w, uint32_t h, int bc_type) {
+    const uint32_t bw = (w + 3u) >> 2;
+    const uint32_t bh = (h + 3u) >> 2;
+    const size_t bpb = (bc_type == 1) ? 8u : 16u;
+#if defined(__aarch64__)
+    static const uint32_t k_pal_idx[4] = { 0x03020100u, 0x07060504u, 0x0B0A0908u, 0x0F0E0D0Cu };
+    const uint8x16_t v_amask = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+    const uint8x8_t v_n0f = vdup_n_u8(0x0Fu);
+    const uint8x8_t v_17 = vdup_n_u8(17u);
+#endif
+    for (uint32_t by = 0; by < bh; by++) {
+        const uint32_t y0 = by * 4u;
+        const uint32_t rem_y = (h - y0 < 4u) ? (h - y0) : 4u;
+        for (uint32_t bx = 0; bx < bw; bx++) {
+            const uint32_t x0 = bx * 4u;
+            const uint32_t rem_x = (w - x0 < 4u) ? (w - x0) : 4u;
+            const uint8_t *blk = src_bc + ((size_t)by * bw + bx) * bpb;
+            const uint8_t *cblk = (bc_type == 1) ? blk : (blk + 8);
+
+            uint8_t alpha[16];
+            if (bc_type == 2) {
+#if defined(__aarch64__)
+                uint8x8_t ab = vld1_u8(blk);
+                uint8x8_t lo = vmul_u8(vand_u8(ab, v_n0f), v_17);
+                uint8x8_t hi = vmul_u8(vshr_n_u8(ab, 4), v_17);
+                uint8x8x2_t zp = vzip_u8(lo, hi);
+                vst1_u8(alpha, zp.val[0]);
+                vst1_u8(alpha + 8, zp.val[1]);
+#else
+                for (int i = 0; i < 8; i++) {
+                    alpha[i * 2 + 0] = (uint8_t)((blk[i] & 0x0Fu) * 17u);
+                    alpha[i * 2 + 1] = (uint8_t)((blk[i] >> 4) * 17u);
+                }
+#endif
+            } else if (bc_type == 3) {
+                uint8_t a0 = blk[0], a1 = blk[1];
+                uint8_t ap[16];
+                memset(ap, 0, sizeof(ap));
+                ap[0] = a0; ap[1] = a1;
+                if (a0 > a1) {
+                    ap[2] = dm_bc_div7(6u * a0 + 1u * a1 + 3u);
+                    ap[3] = dm_bc_div7(5u * a0 + 2u * a1 + 3u);
+                    ap[4] = dm_bc_div7(4u * a0 + 3u * a1 + 3u);
+                    ap[5] = dm_bc_div7(3u * a0 + 4u * a1 + 3u);
+                    ap[6] = dm_bc_div7(2u * a0 + 5u * a1 + 3u);
+                    ap[7] = dm_bc_div7(1u * a0 + 6u * a1 + 3u);
+                } else {
+                    ap[2] = dm_bc_div5(4u * a0 + 1u * a1 + 2u);
+                    ap[3] = dm_bc_div5(3u * a0 + 2u * a1 + 2u);
+                    ap[4] = dm_bc_div5(2u * a0 + 3u * a1 + 2u);
+                    ap[5] = dm_bc_div5(1u * a0 + 4u * a1 + 2u);
+                    ap[6] = 0u; ap[7] = 255u;
+                }
+                uint64_t abits = 0;
+                for (int i = 0; i < 6; i++) abits |= ((uint64_t)blk[2 + i]) << (i * 8);
+#if defined(__aarch64__)
+                uint8_t aidx[16];
+                for (int i = 0; i < 16; i++) aidx[i] = (uint8_t)((abits >> (i * 3)) & 7u);
+                uint8x16_t vap = vld1q_u8(ap);
+                uint8x16_t va = vqtbl1q_u8(vap, vld1q_u8(aidx));
+                vst1q_u8(alpha, va);
+#else
+                for (int i = 0; i < 16; i++) alpha[i] = ap[(abits >> (i * 3)) & 7u];
+#endif
+            }
+
+            uint16_t c0 = (uint16_t)cblk[0] | ((uint16_t)cblk[1] << 8);
+            uint16_t c1 = (uint16_t)cblk[2] | ((uint16_t)cblk[3] << 8);
+            uint8_t pal[4][4];
+            dm_bc_rgb565(c0, pal[0]); pal[0][3] = 255;
+            dm_bc_rgb565(c1, pal[1]); pal[1][3] = 255;
+            if (bc_type != 1 || c0 > c1) {
+                for (int ch = 0; ch < 3; ch++) {
+                    pal[2][ch] = dm_bc_div3(2u * pal[0][ch] + pal[1][ch] + 1u);
+                    pal[3][ch] = dm_bc_div3(pal[0][ch] + 2u * pal[1][ch] + 1u);
+                }
+                pal[2][3] = 255; pal[3][3] = 255;
+            } else {
+                for (int ch = 0; ch < 3; ch++) {
+                    pal[2][ch] = (uint8_t)((pal[0][ch] + pal[1][ch]) >> 1);
+                    pal[3][ch] = 0;
+                }
+                pal[2][3] = 255; pal[3][3] = 0;
+            }
+            uint32_t bits = (uint32_t)cblk[4] | ((uint32_t)cblk[5] << 8) |
+                            ((uint32_t)cblk[6] << 16) | ((uint32_t)cblk[7] << 24);
+#if defined(__aarch64__)
+            if (rem_x == 4u && rem_y == 4u) {
+                uint8x16_t vpal = vld1q_u8(&pal[0][0]);
+                for (uint32_t ty = 0; ty < 4u; ty++) {
+                    uint32_t rb = (bits >> (ty * 8u)) & 0xFFu;
+                    uint32_t idx4[4] = {
+                        k_pal_idx[(rb >> 0) & 3u],
+                        k_pal_idx[(rb >> 2) & 3u],
+                        k_pal_idx[(rb >> 4) & 3u],
+                        k_pal_idx[(rb >> 6) & 3u]
+                    };
+                    uint8x16_t row_px = vqtbl1q_u8(vpal, vreinterpretq_u8_u32(vld1q_u32(idx4)));
+                    if (bc_type != 1) {
+                        uint32_t a4[4] = {
+                            (uint32_t)alpha[ty * 4u + 0u] << 24,
+                            (uint32_t)alpha[ty * 4u + 1u] << 24,
+                            (uint32_t)alpha[ty * 4u + 2u] << 24,
+                            (uint32_t)alpha[ty * 4u + 3u] << 24
+                        };
+                        row_px = vbslq_u8(v_amask, vreinterpretq_u8_u32(vld1q_u32(a4)), row_px);
+                    }
+                    vst1q_u8(dst_rgba + (size_t)(y0 + ty) * dst_stride + (size_t)x0 * 4u, row_px);
+                }
+                continue;
+            }
+#endif
+            for (uint32_t ty = 0; ty < rem_y; ty++) {
+                uint8_t *row = dst_rgba + (size_t)(y0 + ty) * dst_stride + (size_t)x0 * 4u;
+                for (uint32_t tx = 0; tx < rem_x; tx++) {
+                    uint32_t idx = ty * 4u + tx;
+                    uint32_t sel = (bits >> (idx * 2u)) & 3u;
+                    row[tx * 4u + 0u] = pal[sel][0];
+                    row[tx * 4u + 1u] = pal[sel][1];
+                    row[tx * 4u + 2u] = pal[sel][2];
+                    row[tx * 4u + 3u] = (bc_type == 1) ? pal[sel][3] : alpha[idx];
+                }
+            }
+        }
+    }
+}
+
+void dm_fast_decode_bc(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                       uint32_t w, uint32_t h, int bc_type) {
+    if (!dst_rgba || !src_bc || !w || !h || bc_type < 1 || bc_type > 3) return;
+    if (dst_stride < (size_t)w * 4u) return;
+#if defined(__aarch64__)
+    const uint32_t bw = (w + 3u) >> 2;
+    const uint32_t bh = (h + 3u) >> 2;
+    const size_t nblocks = (size_t)bw * (size_t)bh;
+    const size_t bpb = (bc_type == 1) ? 8u : 16u;
+    if (nblocks >= 64u && dm_sme2_try_enter()) {
+        enum { BATCH_BLOCKS = 1024 }; // 64 KiB (4 x 16 KiB pages), 16 KiB-aligned off-stack for 4 KiB core<->SME isolation
+        const size_t alloc_blocks = nblocks < BATCH_BLOCKS ? nblocks : BATCH_BLOCKS;
+        const size_t alloc_bytes = ((alloc_blocks * 64u) + 16383u) & ~(size_t)16383u;
+        void *raw = NULL;
+        if (posix_memalign(&raw, 16384u, alloc_bytes) == 0 && raw) {
+            uint8_t *blk_buf = (uint8_t *)raw;
+            dm_pretouch_rw(blk_buf, alloc_bytes);
+            size_t blk_idx = 0;
+            while (blk_idx < nblocks) {
+                size_t batch = nblocks - blk_idx;
+                if (batch > BATCH_BLOCKS) batch = BATCH_BLOCKS;
+                const uint8_t *src_batch = src_bc + blk_idx * bpb;
+                dm_pretouch_ro(src_batch, batch * bpb);
+                dm_ssve_decode_bc_blocks(blk_buf, src_batch, batch, bc_type);
+                for (size_t i = 0; i < batch; i++) {
+                    size_t gidx = blk_idx + i;
+                    uint32_t by = (uint32_t)(gidx / bw);
+                    uint32_t bx = (uint32_t)(gidx - (size_t)by * bw);
+                    uint32_t y0 = by * 4u;
+                    uint32_t x0 = bx * 4u;
+                    const uint8_t *bsrc = blk_buf + i * 64u;
+                    uint8_t *bdst = dst_rgba + (size_t)y0 * dst_stride + (size_t)x0 * 4u;
+                    if (x0 + 4u <= w && y0 + 4u <= h) {
+                        vst1q_u8(bdst + 0u * dst_stride, vld1q_u8(bsrc + 0u));
+                        vst1q_u8(bdst + 1u * dst_stride, vld1q_u8(bsrc + 16u));
+                        vst1q_u8(bdst + 2u * dst_stride, vld1q_u8(bsrc + 32u));
+                        vst1q_u8(bdst + 3u * dst_stride, vld1q_u8(bsrc + 48u));
+                    } else {
+                        uint32_t rem_y = (h - y0 < 4u) ? (h - y0) : 4u;
+                        uint32_t rem_x = (w - x0 < 4u) ? (w - x0) : 4u;
+                        for (uint32_t ty = 0; ty < rem_y; ty++) {
+                            memcpy(bdst + (size_t)ty * dst_stride, bsrc + (size_t)ty * 16u, (size_t)rem_x * 4u);
+                        }
+                    }
+                }
+                blk_idx += batch;
+            }
+            free(raw);
+            dm_sme2_leave();
+            return;
+        }
+        dm_sme2_leave();
+    }
+#endif
+    dm_neon_decode_bc(dst_rgba, dst_stride, src_bc, w, h, bc_type);
+}
+
+int dm_fast_decode_bc_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                          uint32_t w, uint32_t h, int bc_type) {
+    if (!dst_rgba || !src_bc || !w || !h || bc_type < 1 || bc_type > 3 || dst_stride < (size_t)w * 4u) return 0;
+    dm_fast_decode_bc(dst_rgba, dst_stride, src_bc, w, h, bc_type);
+    return 1;
+}
+
+int dm_fast_rgba8_to_nchw_f16_try(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b,
+                                  const uint8_t *src_rgba, size_t npixels) {
+#if defined(__aarch64__)
+    if (!dst_r || !dst_g || !dst_b || !src_rgba || npixels < 64u || npixels > SIZE_MAX / 4u) return 0;
+    if (!dm_sme2_try_enter()) return 0;
+    size_t f16_bytes = npixels * 2u;
+    dm_pretouch_ro(src_rgba, npixels * 4u);
+    dm_pretouch_rw(dst_r, f16_bytes);
+    dm_pretouch_rw(dst_g, f16_bytes);
+    dm_pretouch_rw(dst_b, f16_bytes);
+    dm_ssve_rgba8_to_nchw_f16(dst_r, dst_g, dst_b, src_rgba, npixels);
+    dm_sme2_leave();
+    return 1;
+#else
+    (void)dst_r; (void)dst_g; (void)dst_b; (void)src_rgba; (void)npixels;
+    return 0;
+#endif
+}
+
+int dm_fast_nchw_f16_delta_to_rgba8_try(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                        const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+                                        size_t npixels, uint32_t dz_max_f16_packed) {
+#if defined(__aarch64__)
+    if (!dst_rgba || !base_rgba || !delta_r || !delta_g || !delta_b || npixels < 64u || npixels > SIZE_MAX / 4u) return 0;
+    size_t rgba_bytes = npixels * 4u;
+    int safe_vec = (dst_rgba == base_rgba) || (dst_rgba + rgba_bytes <= base_rgba) || (base_rgba + rgba_bytes <= dst_rgba);
+    if (!safe_vec) return 0;
+    if (!dm_sme2_try_enter()) return 0;
+    size_t f16_bytes = npixels * 2u;
+    dm_pretouch_ro(base_rgba, rgba_bytes);
+    dm_pretouch_ro(delta_r, f16_bytes);
+    dm_pretouch_ro(delta_g, f16_bytes);
+    dm_pretouch_ro(delta_b, f16_bytes);
+    dm_pretouch_rw(dst_rgba, rgba_bytes);
+    dm_ssve_nchw_f16_delta_to_rgba8(dst_rgba, base_rgba, delta_r, delta_g, delta_b, npixels, dz_max_f16_packed);
+    dm_sme2_leave();
+    return 1;
+#else
+    (void)dst_rgba; (void)base_rgba; (void)delta_r; (void)delta_g; (void)delta_b;
+    (void)npixels; (void)dz_max_f16_packed;
+    return 0;
+#endif
 }

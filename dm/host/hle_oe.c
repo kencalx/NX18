@@ -4,6 +4,7 @@
 #include "hle.h"
 #include "front.h"
 #include "save_sync.h"
+#include "dm_gov.h"
 
 // The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
 #include <stdatomic.h>
@@ -91,6 +92,7 @@ static void focus_sync(int applets) {   // applets: +1 an applet opens, -1 one c
     int w = atomic_load(&g_focus), s = w == 1 && g_applets ? 2 : w, changed = atomic_exchange(&g_seen, s) != s;
     pthread_mutex_unlock(&g_seen_lock);
     if (!changed) return;   // pushed outside the lock: 15 only says "query the state again", so pushes from two threads need no order
+    dm_gov_note_focus_transition();
     LOG("oe focus state → %d%s", s, applets > 0 ? " (library applet open)" : applets < 0 ? " (library applet closed)" : "");
     if (focus_notifies()) mq_push(MSG_FOCUS);
 }
@@ -104,6 +106,7 @@ void dm_focus_set(int st) {
     if (st == 1) atomic_store(&g_focus_in_ns, now_ns());
     int was = atomic_exchange(&g_focus, st);
     if (was == st) return;
+    dm_gov_note_focus_transition();
     // The cloud save goes now, past the sender's gap (save_sync.c; nothing to do with no Commit unsent), whenever the game leaves focus: on the iPhone the resign active
     // comes first and is all there is before a swipe in the app switcher kills the app (no trip to the background, no atexit); on the Mac the window that loses its focus
     // (the player may go on on the other device) or is minimized. The background (3) asks again: a Commit made between the two goes too, and its flush waits for the send

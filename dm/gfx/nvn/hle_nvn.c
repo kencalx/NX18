@@ -3108,6 +3108,7 @@ void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
 // The guest's files (hle_svc.c, DM_GUEST_FILE): the pages the game gave back punched out now instead of at the next 10 s sweep; the bytes. A binary without the SVC layer (the graphics unit tests) has this weak one
 __attribute__((weak)) uint64_t dm_guest_file_trim(void) { return 0; }
 __attribute__((weak)) void dm_gov_tick_250ms(const dm_gov_sample_t *s) { (void)s; }
+__attribute__((weak)) void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) { (void)s_preview; }
 __attribute__((weak)) void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp) {
     (void)now_ns; (void)avail_mb; (void)footprint_mb; (void)th; (void)lp;
 }
@@ -5110,7 +5111,7 @@ static int dm_fps_40_on(void) {
     }
     return v;
 }
-__attribute__((weak)) int dm_heat_can(int rung) { return nvn_heat_can_lever(rung) || (rung == HEAT_R3 && fps40_ok()); }   // a game's resolution (R1, R2), effects (RE) and 40 fps (R3) levers: none for RE yet
+__attribute__((weak)) int dm_heat_can(int rung) { return nvn_heat_can_lever(rung) || (rung == HEAT_RE) || (rung == HEAT_R3 && fps40_ok()); }   // a game's resolution (R1, R2), effects (RE) and 40 fps (R3) levers
 __attribute__((weak)) int front_heat_dim_ok(void) { return 0; }   // the front end can dim the screen (hot-dim, step 3)
 __attribute__((weak)) void front_heat_dim(int level) { (void)level; }   // and dims it to level 0-2 (it applies it on the main thread); no-op on the Mac
 uint64_t mtl_gpu_probe_last(double *ratio);   // nvn_mtl.m
@@ -5126,6 +5127,11 @@ void dm_heat_poke(void) { atomic_store(&g_heat_poke, 1); }   // front_ios.m: the
 // calm. Hot-dim is not a rung either. A relaxed load: fg_power_why asks it at every frame the display link takes and at every link_sync, so it takes no lock
 static _Atomic int g_heat_rung;
 int nvn_heat_rung(void) { return atomic_load_explicit(&g_heat_rung, memory_order_relaxed); }
+static _Atomic int g_heat_fx_off;
+int dm_heat_fx_off(void) {
+    return atomic_load_explicit(&g_heat_fx_off, memory_order_relaxed) ||
+           (dm_thermal_fast() >= 2 && (dm_gov_rail_flags() & NX_GOV_RAIL_SUPPRESS_GPU_ML) != 0u);
+}
 static const char *const heat_rung_name[HEAT_NR] = {"resolution 85%", "resolution 70%", "effects off", "40 fps", "30 fps"};
 static void heat_log_rung(const nvn_heat *h, const nvn_heat_ev *e, uint64_t now, double share, int gb) {
     double ratio = 0; (void)mtl_gpu_probe_last(&ratio);
@@ -5205,6 +5211,7 @@ static int heat_sample(void) {
             nvn_heat_sample(h, &in);
             atomic_store_explicit(&g_heat_rung, h->depth, memory_order_relaxed);   // the rungs on, for frame generation (nvn_heat_rung)
             atomic_store_explicit(&g_heat_40, nvn_heat_on(h, HEAT_R3), memory_order_relaxed);   // the 40 fps rung, for the frame step's cap (fps_step_cap)
+            atomic_store_explicit(&g_heat_fx_off, nvn_heat_fx_off(h), memory_order_relaxed);   // the effects-off rung (HEAT_RE), for dm_heat_fx_off()
             // A rung or cap change (resolution, effects, 40, 30, Low Power Mode's 30): "60 not holding" starts again on the frames at it, so frames late at 70% or 40 are
             // frames drawn there (D15 (a), D1), and each state-1 step's evidence is its own. nvn_heat_frame resets it at the frame step's other cap changes (a movie, the target)
             for (int i = 0; i < h->nev; i++) if (h->ev[i].rung <= HEAT_R4 || h->ev[i].rung == HEAT_NR + 3) { nvn_heat_win_reset(&g_heat_win); break; }
@@ -5765,11 +5772,14 @@ static uint64_t g_gov_last_pub_ns;
 static uint64_t g_gov_pub_b0, g_gov_pub_f0;
 static nvn_pd g_gov_pub_p0;
 static int g_gov_pub_ok0;
+static int g_gov_pretick_done;
+static double g_gov_pclk_peak;
 static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
                                const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
                                double fps, double tgt, double drs_sc) {
     if (!dm_gov_tick_250ms) return;
     g_gov_last_pub_ns = now;
+    g_gov_pretick_done = 0;
     static int tid_sent;
     if (!tid_sent) {
         tid_sent = 1;
@@ -5777,16 +5787,15 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
         if (dm_gov_set_title_id) dm_gov_set_title_id((uint64_t)DM_GAME_PROGRAM_ID);
 #endif
     }
-    static double pclk_peak;
-    if (pclk > pclk_peak) pclk_peak = pclk;
-    if (pclk_max > pclk_peak) pclk_peak = pclk_max;
+    if (pclk > g_gov_pclk_peak) g_gov_pclk_peak = pclk;
+    if (pclk_max > g_gov_pclk_peak) g_gov_pclk_peak = pclk_max;
     dm_gov_sample_t samp;
     memset(&samp, 0, sizeof samp);
     samp.now_ns = now;
     samp.gpu_busy = (float)busy;
     samp.gpu_dvfs_ratio = (float)ratio;
     samp.pclk_ghz = (float)pclk;
-    samp.pclk_max_ghz = (float)pclk_peak;
+    samp.pclk_max_ghz = (float)g_gov_pclk_peak;
     if (pd_ok && p0 && p1 && dt_ns > 0) {
         uint64_t cpu_d = nvn_pd_d(p0->cpu_ns, p1->cpu_ns);
         uint64_t run_d = nvn_pd_d(p0->run_ns, p1->run_ns);
@@ -5843,7 +5852,7 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
 }
 static void gov_early_pre_ramp_tick(uint64_t frame) {
     if (!&dm_gov_telem_line_ || !dm_gov_tick_250ms) return;
-    if (__builtin_expect(atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) == 0u, 1)) return;
+    if (__builtin_expect((atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u) == 0u, 1)) return;
     static uint64_t last_early_ns;
     uint64_t t = now_ns();
     if (g_gov_last_pub_ns && t >= g_gov_last_pub_ns && (t - g_gov_last_pub_ns) < 62500000ull) return;
@@ -5868,6 +5877,59 @@ static void gov_early_pre_ramp_tick(uint64_t frame) {
     double ratio = gov_gpu_probe_ratio();
     gov_sample_publish(t, busy, ratio, pclk, g_drs.clk_max, &g_gov_pub_p0, &p, ok && g_gov_pub_ok0, dt_ns, fps, tgt, gov_current_scale(0, 0, 0));
     g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
+}
+static void gov_pretick_maybe(uint64_t frame) {
+    if (!dm_gov_pretick_250ms || g_gov_pretick_done || !g_gov_last_pub_ns) return;
+    if (dm_gov_is_cold_sleeping()) return;
+    uint64_t now = now_ns();
+    if (now < g_gov_last_pub_ns) return;
+    uint64_t dt_ns = now - g_gov_last_pub_ns;
+    if (dt_ns < 218000000ull || dt_ns > NVN_DRS_GAP_NS) return;
+    uint64_t b = mtl_gpu_busy_ns();
+    double busy = (b >= g_gov_pub_b0 && dt_ns > 0) ? (double)(b - g_gov_pub_b0) / (double)dt_ns : 0.0;
+    nvn_pd p;
+    int ok = nvn_pd_read(&p);
+    double pclk = 0.0;
+    if (ok && g_gov_pub_ok0) {
+        uint64_t pc = nvn_pd_d(g_gov_pub_p0.pcycles, p.pcycles);
+        uint64_t pn = nvn_pd_d(g_gov_pub_p0.pcpu_ns, p.pcpu_ns);
+        if (pn > 1000000) pclk = (double)pc / (double)pn;
+    }
+    dm_gov_sample_t pre_s;
+    memset(&pre_s, 0, sizeof pre_s);
+    pre_s.now_ns = now;
+    pre_s.gpu_busy = (float)busy;
+    pre_s.gpu_dvfs_ratio = (float)gov_gpu_probe_ratio();
+    pre_s.pclk_ghz = (float)pclk;
+    double pk = g_gov_pclk_peak;
+    if (g_drs.clk_max > pk) pk = g_drs.clk_max;
+    if (pclk > pk) pk = pclk;
+    pre_s.pclk_max_ghz = (float)pk;
+    if (ok && g_gov_pub_ok0 && dt_ns > 0) {
+        uint64_t cpu_d = nvn_pd_d(g_gov_pub_p0.cpu_ns, p.cpu_ns);
+        uint64_t run_d = nvn_pd_d(g_gov_pub_p0.run_ns, p.run_ns);
+        uint64_t energy_d = nvn_pd_d(g_gov_pub_p0.energy_nj, p.energy_nj);
+        pre_s.cpu_starve = (run_d > cpu_d) ? (float)((double)(run_d - cpu_d) / (double)dt_ns) : 0.0f;
+        pre_s.soc_watts = (float)((double)energy_d / (double)dt_ns);
+    }
+    pre_s.fps = (frame >= g_gov_pub_f0 && dt_ns > 0)
+                ? (float)((double)(frame - g_gov_pub_f0) * 1e9 / (double)dt_ns) : (float)drs_target_fps();
+    pre_s.target_fps = (float)drs_target_fps();
+    pre_s.drs_scale = (float)gov_current_scale(0, 0, 0);
+    if (&dm_gov_telem_line_) {
+        pre_s.present_margin_ms = (float)atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) / 1000.0f;
+        pre_s.avail_mb = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
+        pre_s.footprint_mb = atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed);
+        pre_s.fg_120_active = atomic_load_explicit(&dm_gov_telem_line_.fg_120_active, memory_order_relaxed) ? 1u : 0u;
+        pre_s.wg_late_pm = atomic_load_explicit(&dm_gov_telem_line_.wg_late_pm, memory_order_relaxed);
+    }
+    int th = dm_thermal_fast();
+    pre_s.thermal_level = (uint8_t)(th < 0 ? 0 : th > 3 ? 3 : th);
+    pre_s.low_power = dm_low_power_now() ? 1u : 0u;
+    int pc = nvn_host_pcores();
+    pre_s.pcores = (uint8_t)(pc < 0 ? 0 : pc > 255 ? 255 : pc);
+    dm_gov_pretick_250ms(&pre_s);
+    g_gov_pretick_done = 1;
 }
 static void drs_gpu_tick(uint64_t frame) {
     const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
@@ -6144,6 +6206,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     dr_tick();
     gov_early_pre_ramp_tick(o->presents);
     drs_gpu_tick(o->presents);   // GPU headroom under the game's dynamic resolution (DM_DRS_GPU_TARGET)
+    gov_pretick_maybe(o->presents);
     if (dm_fps_state) { static int was; int th = 0; if (c != was) {
         const char *why = c == 30 && was > 30 ? (movie_30() ? " (movie playing)" : (th = thermal_capped()) & CAP_HEAT ? " (thermal state serious)" : th ? " (Low Power Mode)" : nvn_fstep_target(dm_fps_state) > 30 ? " (40 fps not shown here: the line above)" : "")
                         : c == 40 ? (nvn_fstep_target(dm_fps_state) <= 40 ? " (DM_FPS_TARGET 40: 3 ticks of 1/120 s a frame)" : atomic_load(&g_heat_40) ? " (heat ladder: 40 fps)" : " (DM_FPS_40)") : "";

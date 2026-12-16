@@ -25,6 +25,7 @@
 #include "ui_font.h"   // NX 18's UI font for the hint, the counter, the progress screen and the program handoff
 #include "touch_draw.h"   // front_touch_draw_failed
 #include "audio_io.h"   // DM_AUDIO_IO_MS
+#include "spatial_audio.h"   // DM_SP_PORT_*
 #import "CloudSaves.h"
 
 void dm_gamepad_active(void);
@@ -548,6 +549,7 @@ bool dm_setting_live(const char *env, const char *value) {
     // else waits for the next start, as its status line says (dm_setting_why)
     if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }
     if (!strcmp(env, "DM_FRAMEGEN_MODE")) { if (value) LOG("front end: frame generation mode %s (in-game menu)", value); return true; }
+    if (front_spatial_audio_env(env)) { if (value) { dm_spatial_audio_set(value); LOG("front end: spatial audio %s (in-game menu)", value); } return true; }
     return false;
 }
 // A live setting whose value the front end holds while the game runs, so the in-game menu shows its row disabled, with dm_setting_why's reason as its subtitle (GameMenu.swift),
@@ -576,6 +578,9 @@ const char *dm_setting_why(const char *env) {
     if (!strcmp(env, "DM_FRAMEGEN")) {   // its status from the host's last second of frames (nvn_framegen.inc mtl_framegen_why), or that the pick waits for the next start
         char v[4]; int want = front_env_copy("DM_FRAMEGEN", v, sizeof v) && !strcmp(v, "1");
         return front_setting_framegen_why(mtl_framegen_why(), want, UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? "iPad" : "phone");
+    }
+    if (front_spatial_audio_env(env)) {
+        return front_setting_spatial_why(dm_spatial_audio_why(), UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? "iPad" : "phone");
     }
     return front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 1);   // Upscaling, Sharpening, Anti-aliasing (front_setting.h, shared with the Mac)
 }
@@ -1009,6 +1014,28 @@ static int g_session_off;   // the last activation failed (another app or a call
 // (AVAudioSession.supportedOutputChannelLayouts is empty for HDMI), and many USB-C HDMI adapters and TVs advertise 6-8 channels in EDID while only playing 2-ch LPCM.
 // Set DM_AUDIO_CHANNELS=6 (or 0 / auto) for 5.1 on routes with maximumOutputNumberOfChannels >= 6. Asked at activation and on each route change (front_ios_audio_watch),
 // including an explicit 2-channel request when an HDMI route opens at 6 channels on its own (GitHub issue #3826)
+static void front_ios_spatial_route(AVAudioSession *s) {
+    NSInteger outCh = s.outputNumberOfChannels;
+    int kind = DM_SP_PORT_UNKNOWN;
+    if (outCh >= 6) {
+        kind = DM_SP_PORT_MULTICHANNEL;
+    } else {
+        AVAudioSessionPortDescription *p = s.currentRoute.outputs.firstObject;
+        if (p) {
+            AVAudioSessionPort pt = p.portType;
+            if ([pt isEqualToString:AVAudioSessionPortBuiltInSpeaker]) {
+                kind = DM_SP_PORT_SPEAKERS;
+            } else if ([pt isEqualToString:AVAudioSessionPortHeadphones] ||
+                       [pt isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+                       [pt isEqualToString:AVAudioSessionPortBluetoothLE] ||
+                       [pt isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+                       [pt isEqualToString:AVAudioSessionPortUSBAudio]) {
+                kind = p.isSpatialAudioEnabled ? DM_SP_PORT_HEADPHONES_SYS_SPATIAL : DM_SP_PORT_HEADPHONES;
+            }
+        }
+    }
+    dm_spatial_ios_route_set(kind);
+}
 static void front_ios_audio_channels(AVAudioSession *s) {
     NSError *e = nil;
     NSInteger most = s.maximumOutputNumberOfChannels;
@@ -1020,12 +1047,14 @@ static void front_ios_audio_channels(AVAudioSession *s) {
         LOG("audio session: output channels capped to 2 (%s)", plan.from_env ? "DM_AUDIO_CHANNELS" : "iOS default; set DM_AUDIO_CHANNELS=6 for 5.1");
     if (plan.set_preferred && ![s setPreferredOutputNumberOfChannels:plan.want error:&e])
         LOG("[RED] audio session: %ld output channels could not be set: %s", (long)plan.want, e.localizedDescription.UTF8String);
+    front_ios_spatial_route(s);
     LOG("audio session: route %s, output channels %ld (route maximum %ld)", s.currentRoute.outputs.firstObject.portType.UTF8String ?: "(none)", (long)s.outputNumberOfChannels, (long)most);
 }
 void front_ios_audio_session(void) {
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
     if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
     [s setPreferredSampleRate:48000 error:nil];
+    [s setSupportsMultichannelContent:YES error:nil];
     int ms = dm_audio_io_ms(); BOOL set = ms != 0; if (!set) ms = AUDIO_IO_MS_DEFAULT;   // DM_AUDIO_IO_MS (audio_io.h): another duration for a power A/B
     if (![s setPreferredIOBufferDuration:ms / 1000.0 error:&e]) LOG("[RED] audio session I/O buffer duration could not be set: %s", e.localizedDescription.UTF8String);
     g_session_off = ![s setActive:YES error:&e];
@@ -1095,6 +1124,12 @@ static void front_ios_audio_watch(void) {
         snprintf(d, sizeof d, "%s: %s -> %s, %.0f Hz, I/O buffer %.2f ms", r, ports(was, NO).UTF8String, ports(now, NO).UTF8String, s.sampleRate, s.IOBufferDuration * 1000);
         dm_audio_io_granted(s.IOBufferDuration);   // a route can grant another buffer (DM_AUDIO_IO_MS only)
         dm_audio_route_change(d, !was || ![ports(was, YES) isEqualToString:ports(now, YES)]);
+    }];
+    [nc addObserverForName:AVAudioSessionSpatialPlaybackCapabilitiesChangedNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        AVAudioSession *s = AVAudioSession.sharedInstance;
+        front_ios_spatial_route(s);
+        dm_audio_route_changed();
     }];
 }
 

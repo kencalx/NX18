@@ -60,13 +60,13 @@ class MacGameMenu(unittest.TestCase):
     def test_live_rows_are_mac_rows(self):
         live = body(self.front, 'bool dm_setting_live(const char *env, const char *value) {')
         envs = re.findall(r'!strcmp\(env, "(DM_\w+)"\)', live)
-        self.assertEqual(sorted(envs), sorted(['DM_OPMODE', 'DM_PRESENT_UPSCALE', 'DM_PRESENT_SHARPEN', 'DM_POST_AA', 'DM_RUMBLE', 'DM_FULLSCREEN', 'DM_FRAMEGEN', 'DM_FRAMEGEN_MODE']))   # Frame generation: nvn_framegen.inc reads it once a second
+        self.assertEqual(sorted(envs), sorted(['DM_OPMODE', 'DM_PRESENT_UPSCALE', 'DM_PRESENT_SHARPEN', 'DM_POST_AA', 'DM_RUMBLE', 'DM_FULLSCREEN', 'DM_FRAMEGEN', 'DM_FRAMEGEN_MODE', 'DM_SPATIAL_AUDIO']))   # Frame generation: nvn_framegen.inc reads it once a second
         rows = mac_rows()
         for e in envs:
             self.assertIn(e, rows, f'{e}: the Mac has a settings row for it')
             self.assertIn(rows[e][1], ('choice', 'toggle'), f'{e}: the menu shows choices and switches only')
         self.assertIn('toggleFullScreen', live)
-        for setter in ('mtl_present_upscale_set', 'mtl_present_sharpen_set', 'mtl_present_aa_set', 'dm_haptics_set_enabled', 'dm_set_opmode'): self.assertIn(setter, live)
+        for setter in ('mtl_present_upscale_set', 'mtl_present_sharpen_set', 'mtl_present_aa_set', 'dm_haptics_set_enabled', 'dm_set_opmode', 'dm_spatial_audio_set'): self.assertIn(setter, live)
 
     def test_env_lock_is_the_strong_front_env_copy(self):
         lock = body(self.front, 'int front_env_copy(const char *name, char *out, size_t cap) {')

@@ -665,7 +665,9 @@ static void test_pool_seen_neon_and_bench(void) {
 
     /* 3b: Live pool_seen_scan() across boundary word counts (1, 15, 16, 17, 31, 32, 33, 1025) */
     id<MTLBuffer> saved_seen = g_seen_buf;
+    treg_t *saved_treg = g_treg;
     int saved_ntreg = g_ntreg;
+    g_treg = (treg_t *)calloc(32832u, sizeof *g_treg);
     g_seen_buf = [g_dev newBufferWithLength:POOL_SEEN_WORDS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     uint32_t *w = (uint32_t *)g_seen_buf.contents;
 
@@ -720,6 +722,8 @@ static void test_pool_seen_neon_and_bench(void) {
     CHECK("3bench NEON16+O(1) pool_seen_scan faster than scalar 2-loop", neon_ns < scalar_ns);
 
     g_seen_buf = saved_seen;
+    free(g_treg);
+    g_treg = saved_treg;
     g_ntreg = saved_ntreg;
     memset(g_seen_done, 0, sizeof g_seen_done);
     memset(g_seen_todo, 0, sizeof g_seen_todo);

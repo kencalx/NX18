@@ -156,7 +156,8 @@ D16, D32, S8, D32S8, X32S8 = 250, 252, 253, 260, 261   # nvn_pso_ds.h
 # The host's empty fragment (nvn_mtl.m nop_fragment): its library's name here (no game library has it: theirs are <key>_b / <key>_bp) and its function. HOST_LIBS: the host libraries
 # a build compiled (host_libraries), by name; every other library is <name>.metallib in the game's library folder
 NOP_LIB, NOP_ENTRY = 'host_nop_frag', 'dm_nop'
-HOST_MSL = {NOP_LIB: 'nop_frag.metal'}
+MESH_NOP_LIB, MESH_NOP_ENTRY = 'host_mesh_nop', 'dm_mesh_nop'
+HOST_MSL = {NOP_LIB: 'nop_frag.metal', MESH_NOP_LIB: 'mesh_nop.metal'}
 HOST_MSL_STD = '-std=metal4.1'   # host_msl.py's STD: the host compiles its own shaders as MSL 4.1
 HOST_LIBS = {}
 DM = Path(__file__).resolve().parents[2]
@@ -552,8 +553,9 @@ def mesh_fragment(k, fj, funcs):
     return fn, tuple(colours)
 
 
-def plan_mesh(lib_dir, chain, rows, zero):
-    """The native task / mesh pipelines the archive holds, [MeshPipe], from the M rows (read_meshes) as the host's prewarm builds them (mtk_build), and counts of the rows left out"""
+def plan_mesh(lib_dir, chain, rows, zero, allow_mesh_nop=False):
+    """The native task / mesh pipelines the archive holds, [MeshPipe], from the M rows (read_meshes) as the host's prewarm builds them (mtk_build), and counts of the rows left out.
+    When allow_mesh_nop is True, depth-only M rows with no pixel shader use the host's empty mesh fragment (dm/gfx/msl/mesh_nop.metal: dm_mesh_nop), matching mtk_nop_fragment()."""
     lib_dir = romfs.Path(lib_dir); js, fns = {}, {}
     def refl(key):
         if key not in js:
@@ -562,6 +564,7 @@ def plan_mesh(lib_dir, chain, rows, zero):
             if not isinstance(js[key], dict) or js[key].get('chain') != chain: js[key] = None
         return js[key]
     def fn(lib):
+        if lib == MESH_NOP_LIB: return {MESH_NOP_ENTRY: ()}
         if lib not in fns:
             try: fns[lib] = constants(lib_dir / f'{lib}.metallib')
             except (OSError, ValueError): fns[lib] = None
@@ -575,24 +578,28 @@ def plan_mesh(lib_dir, chain, rows, zero):
         k = parse_mesh_key(text)
         if not k: left['key'] += 1; continue
         if k['atest'] or k['logic']: left['side library'] += 1; continue
-        if not k['fs']: left['no pixel shader'] += 1; continue
-        mj, fj, tj = refl(k['vs']), refl(k['fs']), refl(task) if task else None
+        depth_only = not k['fs']
+        if depth_only and not allow_mesh_nop: left['no pixel shader'] += 1; continue
+        mj = refl(k['vs'])
+        fj = {'chain': chain, 'entry': MESH_NOP_ENTRY, 'raster': {'colors': []}} if depth_only else refl(k['fs'])
+        tj = refl(task) if task else None
         if not mj or not fj or (task and not tj): left['reflection'] += 1; continue
         ms, ts = mj.get('mesh_stage'), tj.get('mesh_stage') if tj else None
         if not isinstance(ms, dict) or ms.get('kind') == 'ts' or (task and (not isinstance(ts, dict) or ts.get('kind') != 'ts')) or bool(task) != bool(ms.get('task')):   # as warm_task takes a row
             left['stages'] += 1; continue
         ments = [k['vs'], mj['entry_z'] if zero and mj.get('entry_z') else mj.get('entry')]
         obj = [task, (tj or {}).get('entry')] if task else [k['vs'], mj.get('entry_object')]
-        mf, of, ff = fn(k['vs']), fn(obj[0]), fn(k['fs'])
+        flib = MESH_NOP_LIB if depth_only else k['fs']
+        mf, of, ff = fn(k['vs']), fn(obj[0]), fn(flib)
         if mf is None or of is None or ff is None: left['library'] += 1; continue
         if ments[1] not in mf or obj[1] not in of: left['entry'] += 1; continue
         plain = bool(k['border'])
         if other(mf[ments[1]], plain) or other(of[obj[1]], plain or not task): left['constants'] += 1; continue
-        if fj.get('entry') in ff and other(ff[fj['entry']], plain): left['constants'] += 1; continue   # shader_load specializes every entry point of such a shader
+        if not depth_only and fj.get('entry') in ff and other(ff[fj['entry']], plain): left['constants'] += 1; continue   # shader_load specializes every entry point of such a shader
         frag = mesh_fragment(k, fj, {e: other(cs, plain) for e, cs in ff.items()})
         if isinstance(frag, str): left[frag] += 1; continue
         u16 = lambda d, x: int(d.get(x) or 0) & 0xffff   # NvShader keeps the threads and payload as uint16_t
-        p = MeshPipe(tuple(obj), tuple(ments), (k['fs'], frag[0]), u16(ts, 'threads') if task else 1, u16(ms, 'threads'), (u16(ts, 'payload') + 15) & ~15 if task else 16,
+        p = MeshPipe(tuple(obj), tuple(ments), (flib, frag[0]), u16(ts, 'threads') if task else 1, u16(ms, 'threads'), (u16(ts, 'payload') + 15) & ~15 if task else 16,
                      k['samples'] or 1, bool(k['a2c']), frag[1])
         if p not in seen: seen.add(p); pipes.append(p)
     return pipes, left
@@ -1462,7 +1469,7 @@ def main(argv=None):
             skip_upscalers |= set(game_mod.upscaler_keys(g))
     computes, cleft = plan_compute(lib_dir, chain, shaders, skip_upscalers=skip_upscalers)
     mesh_rows = [] if a.no_mesh else read_meshes(a.manifest)
-    meshes, mleft = plan_mesh(lib_dir, chain, mesh_rows, zero)
+    meshes, mleft = plan_mesh(lib_dir, chain, mesh_rows, zero, allow_mesh_nop=True)
     layout_rows = [] if a.no_layout else read_layouts(a.manifest)
     layouts, lleft = plan_layout(lib_dir, chain, layout_rows, zero, bases)
     standins, sleft = plan_standins(lib_dir, chain, [] if a.no_standins else layout_rows, zero, bases)

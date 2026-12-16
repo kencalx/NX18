@@ -5,6 +5,9 @@
 #include "hle.h"
 #include "audio_io.h"   // DM_AUDIO_IO_MS
 #include "dm_gov.h"
+#include "dm_line.h"
+#define DM_SPATIAL_WEAK 1
+#include "spatial_audio.h"
 #include <math.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -65,6 +68,8 @@ typedef struct {
     _Atomic uint64_t cb_t;             // now_ns() at the last device callback, stored before cb_n moves (release), so a watchdog that sees the count move sees this time too
     uint64_t wd_n, wd_t;               // watchdog: callback count last seen and when it last moved (under g_aos_lock); after a healthy tick, the time of the last callback itself (wd_pass)
     int stalled, retry_ms; uint64_t retry_at;   // the device stopped calling back (or would not start): the silent sink stands in and the watchdog retries the AudioUnit at retry_at, backing off
+    dm_spatial_ctx *spatial;           // AUSpatialMixer context for 5.1->2ch spatialization when hardware is stereo and DM_SPATIAL_AUDIO is active
+    _Atomic uint64_t under_last_ns;    // now_ns() of the most recent underrun, for Bowser's 2 s spatial DSP shield
 } aout;
 
 // Registry of open outputs: suspended / resumed all at once by the front-end lifecycle (going to background).
@@ -271,7 +276,7 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     while (n) {
         uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_acquire);
         if (qh == qt || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) {
-            if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); dm_gov_note_audio_underrun(); }
+            if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); atomic_store_explicit(&a->under_last_ns, now_ns(), memory_order_relaxed); dm_gov_note_audio_underrun(); }
             memset(dst, 0, n); break; }
         aout_buf *b = a->q[qh & (QMAX - 1)];
         uint64_t bsz = (b && b->ptr) ? b->size : 0;
@@ -346,6 +351,13 @@ static void dm_audio_sink_gather_s16(int16_t *out, const int16_t *scratch, unsig
 }
 
 static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
+    int (*sp_render)(dm_spatial_ctx *, int16_t *, const int16_t *, int, unsigned, int) = dm_spatial_render_s16;
+    int under_recent = 0;
+    if (a->spatial && sp_render) {
+        uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
+        uint64_t ct = atomic_load_explicit(&a->cb_t, memory_order_relaxed);
+        if (ul && ct >= ul && ct - ul < 2000000000ull) under_recent = 1;
+    }
     if (a->sink_pcm) {
         enum { BLOCK = 128 };
         _Alignas(16) int16_t scratch[BLOCK * DM_AUDIO_SINK_CHANNELS];
@@ -356,7 +368,8 @@ static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
         while (frames) {
             unsigned n = frames < BLOCK ? (unsigned)frames : BLOCK;
             pull(a, (uint8_t *)scratch, (uint64_t)n * sizeof scratch[0] * DM_AUDIO_SINK_CHANNELS);
-            dm_audio_sink_gather_s16(out, scratch, n, ch, off);
+            if (ch == 2 && a->spatial && sp_render) sp_render(a->spatial, out, scratch, DM_AUDIO_SINK_CHANNELS, n, under_recent);
+            else dm_audio_sink_gather_s16(out, scratch, n, ch, off);
             out += (size_t)n * (unsigned)ch;
             frames -= n;
         }
@@ -375,7 +388,8 @@ static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
     while (frames) {
         uint64_t n = frames < BLOCK ? frames : BLOCK;
         pull_pcm(a, (uint8_t *)scratch, n * 6 * sizeof *scratch, a->allow_early_release && n == frames);
-        dm_audio_downmix_6to2_s16(out, scratch, n);
+        if (a->spatial && sp_render) sp_render(a->spatial, out, scratch, 6, (unsigned)n, under_recent);
+        else dm_audio_downmix_6to2_s16(out, scratch, n);
         out += 2 * n;
         frames -= n;
     }
@@ -523,6 +537,14 @@ static int device_out_channels(AudioDeviceID d, char *name, size_t namesz) {
 // The route cache is updated by opens, resume and device listeners, including when no AudioUnit is open.
 // HLE entries already run on the host stack; a separate thread just to read Core Audio is unnecessary.
 static _Atomic int g_route;
+DM_LINE(_Atomic int, g_hw_route, 0);
+#define g_hw_route (g_hw_route_line_.g_hw_route)
+DM_LINE(_Atomic int, g_port_kind, DM_SP_PORT_UNKNOWN);
+#define g_port_kind (g_port_kind_line_.g_port_kind)
+static int dm_audio_hw_channels(void) {
+    int r = atomic_load_explicit(&g_hw_route, memory_order_relaxed);
+    return r ? r : 2;
+}
 static pthread_mutex_t g_route_mu = PTHREAD_MUTEX_INITIALIZER;
 static void route_notify(void *unused) { (void)unused; dm_audio_device_changed(); }
 #if !TARGET_OS_IPHONE
@@ -539,8 +561,13 @@ static void route_listen(void) {
 int dm_audio_output_channels(void) {
     pthread_mutex_lock(&g_route_mu);
     int device_changed = 0;
+    int (*want6_fn)(int) = dm_spatial_want_6ch;
 #if TARGET_OS_IPHONE
-    int ch = dm_ios_output_channels() >= 6 ? 6 : 2;
+    int hw_ch = dm_ios_output_channels() >= 6 ? 6 : 2;
+    int (*ios_port_fn)(void) = dm_spatial_ios_port_now;
+    int port = hw_ch == 6 ? DM_SP_PORT_MULTICHANNEL : (ios_port_fn ? ios_port_fn() : DM_SP_PORT_UNKNOWN);
+    int want_sp = (hw_ch == 2 && want6_fn) ? want6_fn(port) : 0;
+    int ch = (hw_ch == 6 || want_sp) ? 6 : 2;
 #else
     static pthread_once_t listener = PTHREAD_ONCE_INIT; pthread_once(&listener, route_listen);
     AudioDeviceID device = out_device();
@@ -554,11 +581,17 @@ int dm_audio_output_channels(void) {
         device_changed = g_route_device != 0; g_route_device = device;
     }
     char name[256]; int n = device_out_channels(device, name, sizeof name);
-    int ch = n >= 6 ? 6 : 2;
+    int hw_ch = n >= 6 ? 6 : 2;
+    int (*mac_port_fn)(uint32_t, int) = dm_spatial_mac_port_kind;
+    int port = hw_ch == 6 ? DM_SP_PORT_MULTICHANNEL : (mac_port_fn ? mac_port_fn((uint32_t)device, n) : DM_SP_PORT_UNKNOWN);
+    int want_sp = (hw_ch == 2 && want6_fn) ? want6_fn(port) : 0;
+    int ch = (hw_ch == 6 || want_sp) ? 6 : 2;
 #endif
+    atomic_store_explicit(&g_hw_route, hw_ch, memory_order_relaxed);
+    atomic_store_explicit(&g_port_kind, port, memory_order_relaxed);
     int old = atomic_exchange(&g_route, ch);
 #if !TARGET_OS_IPHONE
-    if (ch != old || device_changed) LOG("audio output route: \"%s\" has %d channels, the host plays %s", name, n, ch == 6 ? "six (5.1)" : "stereo");
+    if (ch != old || device_changed) LOG("audio output route: \"%s\" has %d channels, the host plays %s", name, n, ch == 6 ? (want_sp ? "six (5.1 Spatial Audio)" : "six (5.1)") : "stereo");
 #endif
     // Signaling a kernel event takes the guest scheduler lock. Do it off the AudioUnit/registry locks,
     // after the cache is published, so a woken game reads the new count without a lock-order cycle.
@@ -612,12 +645,16 @@ static OSStatus au_create(aout *a, int route) {   // route: dm_audio_output_chan
     }
     if (!st) st = AudioUnitSetProperty(a->au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
     if (!st) st = AudioUnitInitialize(a->au);
+    if (!st) {
+        void (*sp_sync)(dm_spatial_ctx **, int, int, double) = dm_spatial_sync;
+        if (sp_sync) sp_sync(&a->spatial, atomic_load_explicit(&g_port_kind, memory_order_relaxed), a->sink_pcm || a->ch == 6, RATE);
+    }
     if (st) { au_dispose(a->au); a->au = NULL; }
     return st;
 }
 // OpenAudioOut runs on the game's thread, and creating the AudioUnit takes about 24 KB of stack (measured on the Mac: component lookup, instance, Initialize), more than some game threads have
 // left (Super Mario 3D World's save thread has 8 KB in all; Pokémon: Let's Go overflowed here at startup, PR #36). So it runs on a host thread, once per AudioOut (it predates the big-stack entry, which Start / Stop / Close use)
-static void *au_create_th(void *a) { return (void *)(intptr_t)au_create(a, dm_audio_output_channels()); }
+static void *au_create_th(void *a) { (void)dm_audio_output_channels(); return (void *)(intptr_t)au_create(a, dm_audio_hw_channels()); }
 static void au_open(aout *a) {
     pthread_t t; void *r = NULL;
     if (pthread_create(&t, NULL, au_create_th, a) || dm_host_thread_join(t, &r)) die("AudioUnit setup: cannot start its thread");
@@ -659,6 +696,8 @@ static void au_retry(aout *a, uint64_t now) {
     a->retry_at = now + (uint64_t)a->retry_ms * 1000000;
 }
 static void au_replace(aout *a, int route) {
+    void (*sp_disp)(dm_spatial_ctx **) = dm_spatial_dispose;
+    if (sp_disp) sp_disp(&a->spatial);
     au_dispose(a->au);
     OSStatus st = au_create(a, route);
     if (st) LOG("[RED] audio #%d: no AudioUnit after the media services reset or the route change (status %d): this output is silent until the next route change", a->id, (int)st);
@@ -666,6 +705,8 @@ static void au_replace(aout *a, int route) {
     a->reset_pending = 0;
 }
 static void aout_free(aout *a) {
+    void (*sp_disp)(dm_spatial_ctx **) = dm_spatial_dispose;
+    if (sp_disp) sp_disp(&a->spatial);
     if (a->au) au_dispose(a->au);
     if (a->notify_sem) dispatch_release(a->notify_sem);
     if (a->rel_sem) dispatch_release(a->rel_sem);
@@ -688,7 +729,7 @@ static void au_stop_device(void *p) {
         return;
     }
     a->start_phase = AU_IDLE;
-    if (a->reset_pending) au_replace(a, dm_audio_output_channels());
+    if (a->reset_pending) { (void)dm_audio_output_channels(); au_replace(a, dm_audio_hw_channels()); }
     if (a->backend == BK_NULL && !a->retry_at) au_request_start(a);
     pthread_mutex_unlock(&g_aos_lock);
 }
@@ -718,7 +759,7 @@ static void au_start_device(void *p) {
             return;
         }
         a->start_phase = AU_IDLE;
-        if (a->reset_pending) au_replace(a, dm_audio_output_channels());
+        if (a->reset_pending) { (void)dm_audio_output_channels(); au_replace(a, dm_audio_hw_channels()); }
         if (a->backend == BK_NULL && !a->retry_at) au_request_start(a);   // started again meanwhile (Stop then Start, a suspend and resume): no wait for the watchdog's next pass
     } else if (st) {
         if (a->route_t) { a->route_t = 0; null_start(a); }   // a route restart had no silent sink running: it paces the game while the retries run
@@ -866,6 +907,7 @@ static void *au_watchdog(void *p) {
         tick = wd_pass(t, gap, tick) ? healthy_ms : WD_TICK_MS;
         pthread_mutex_unlock(&g_aos_lock);
         stats_drain();
+        { void (*sp_poll)(void) = dm_spatial_power_poll; if (sp_poll) sp_poll(); }
     }
     return NULL;
 }
@@ -1416,7 +1458,7 @@ void dm_audio_suspend(int on) {
     pthread_mutex_lock(&g_aos_lock);
     if (g_suspended != on) {
         g_suspended = on;
-        if (!on) route_sync(dm_audio_output_channels());   // the route may have changed while suspended; first, so the outputs restart at the route's count (a replaced unit is started there; the loop below then finds it starting)
+        if (!on) { (void)dm_audio_output_channels(); route_sync(dm_audio_hw_channels()); }   // the route may have changed while suspended; first, so the outputs restart at the route's count (a replaced unit is started there; the loop below then finds it starting)
         for (int i = 0; i < AOMAX; i++) {
             aout *a = g_aos[i];
             if (!a || !a->au) continue;
@@ -1448,7 +1490,8 @@ static void au_remake(aout *a, int route, const char *why) {
 // The media services were reset (iOS): every AudioUnit is invalid. Create each output's unit again and restart the ones that were playing; the front end has set the audio session up again first
 void dm_audio_reset(void) {
     pthread_mutex_lock(&g_aos_lock);
-    int route = dm_audio_output_channels();
+    (void)dm_audio_output_channels();
+    int route = dm_audio_hw_channels();
     for (int i = 0; i < AOMAX; i++) {
         aout *a = g_aos[i];
         if (a && a->au) au_reopen(a, route);
@@ -1465,19 +1508,29 @@ void dm_audio_reset(void) {
 // GetActiveAudioDeviceChannelCountForOutput says so, and host DeviceSink blocks already contain both representations (hle_audren.c)
 static void route_sync(int route) {
     if (g_suspended) return;
+    void (*sp_sync)(dm_spatial_ctx **, int, int, double) = dm_spatial_sync;
+    int port = atomic_load_explicit(&g_port_kind, memory_order_relaxed);
     for (int i = 0; i < AOMAX; i++) {
         aout *a = g_aos[i]; if (!a || a->reset_pending) continue;
         if (!a->au) { if (a->unit_lost) au_remake(a, route, "the route change"); continue; }
         int want = unit_channels(a, route);
-        if (want == a->dev_ch) continue;
+        if (want == a->dev_ch) {
+            if (sp_sync && (a->sink_pcm || a->ch == 6)) {
+                int was_held = atomic_load_explicit(&a->hold_device, memory_order_seq_cst);
+                hold_quiesce(a);
+                sp_sync(&a->spatial, port, 1, RATE);
+                if (!was_held) atomic_store_explicit(&a->hold_device, 0, memory_order_seq_cst);
+            }
+            continue;
+        }
         LOG("audio #%d: the output route takes %d channels now: the AudioUnit is replaced (%d → %d channels%s)", a->id, route, a->dev_ch, want, want == 2 && (a->sink_pcm || a->ch == 6) ? ", stereo fold by the host" : "");
         au_reopen(a, route);
     }
 }
 void dm_audio_route_changed(void) {
     pthread_mutex_lock(&g_aos_lock);
-    int route = dm_audio_output_channels();   // a Core Audio / audio session read (it logs a change), as au_create makes under the lock too
-    route_sync(route);
+    (void)dm_audio_output_channels();   // a Core Audio / audio session read (it logs a change), as au_create makes under the lock too
+    route_sync(dm_audio_hw_channels());
     pthread_mutex_unlock(&g_aos_lock);
 }
 
@@ -1529,7 +1582,7 @@ enum { ROUTE_PROBE_MS = 50 };
 static void route_work(void *p) {
     route_msg *m = p; int on = route_enabled(), restarted = 0, followed = 0, id = -1, susp; uint32_t old = 0; aout *probe = NULL; uint64_t n0 = 0;
     pthread_mutex_lock(&g_aos_lock);
-    if (!m->au) route_sync(dm_audio_output_channels());   // iOS: first a unit at the new route's channel count for an output whose count changes (upstream's route_sync; it starts that unit)
+    if (!m->au) { (void)dm_audio_output_channels(); route_sync(dm_audio_hw_channels()); }   // iOS: first a unit at the new route's channel count for an output whose count changes (upstream's route_sync; it starts that unit)
     uint64_t t = now_ns(); susp = g_suspended;
     for (int i = 0; i < AOMAX; i++) {
         aout *a = g_aos[i]; if (!a || !a->au || (m->au && a->au != m->au)) continue;

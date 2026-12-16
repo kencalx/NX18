@@ -2,6 +2,7 @@
 // M3) and below 64 KB (dm_copy.c). memmove semantics: overlapping ranges are copied by memmove. Switch: DM_SSVE_COPY=1 enables streaming (default on iPhone/iOS, off on macOS).
 // site: which caller, for the big-copy line of the power tick (hle_nvn.c power_line, dm_copy_big_text).
 #pragma once
+#define NX_DM_COPY_H 1
 #include <stddef.h>
 #include <stdint.h>
 enum { DMC_SPARSE,     // a sparse pool's texture gathered from its page table (hle_nvn.c nvn_sparse_copy), runs of consecutive physical pages; a placement
@@ -41,3 +42,19 @@ int dm_fast_nv12_to_rgba_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t
 void dm_fast_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
                           const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
                           const int32_t coeffs[6]);
+
+// Wave 60 Track 4: FEAT_SME2 SSVE + wide-NEON BC1/BC2/BC3 block texture decode and TexAneNet RGBA8 <-> Planar NCHW FP16 pack/fusion:
+#define DM_TEX_ANE_PACK_DZ_MAX(dz_u16, max_u16) (((uint32_t)(uint16_t)(max_u16) << 16) | (uint32_t)(uint16_t)(dz_u16))
+#define DM_TEX_ANE_DZ_MAX_F16 0x7BFF1C19u   // lo16=0x1C19 ((_Float16)0.004f), hi16=0x7BFF ((_Float16)65504.0f)
+
+void dm_ssve_decode_bc_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type);
+void dm_fast_decode_bc(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h, int bc_type);
+int dm_fast_decode_bc_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h, int bc_type);
+void dm_ssve_rgba8_to_nchw_f16(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b, const uint8_t *src_rgba, size_t npixels);
+int dm_fast_rgba8_to_nchw_f16_try(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b, const uint8_t *src_rgba, size_t npixels);
+void dm_ssve_nchw_f16_delta_to_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                     const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+                                     size_t npixels, uint32_t dz_max_f16_packed);
+int dm_fast_nchw_f16_delta_to_rgba8_try(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                        const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+                                        size_t npixels, uint32_t dz_max_f16_packed);

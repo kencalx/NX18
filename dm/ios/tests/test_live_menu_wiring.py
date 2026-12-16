@@ -85,6 +85,28 @@ class LiveMenu(unittest.TestCase):
         row = settings_rows()['DM_FRAMEGEN']
         self.assertEqual((row[1], row[3], row[5]), ('toggle', '0', 'Game'))
 
+    def test_spatial_audio_is_a_live_row_with_the_hosts_status(self):
+        self.assertIn('front_spatial_audio_env(env)', self.live)
+        self.assertIn('dm_spatial_audio_set(value)', self.live)
+        front_h = read('dm/host/front.h')
+        stubs = read('dm/ios/tests/duo/Sources/DuoRuntimeStubs.m')
+        spatial = read('dm/host/hle_spatial.c')
+        for decl in ('void dm_spatial_audio_set(const char *mode)', 'int dm_spatial_audio_why(void)', 'void dm_spatial_ios_route_set(int port_kind)'):
+            with self.subTest(decl=decl):
+                self.assertIn(decl + ';', front_h)
+                self.assertIn(decl + ' {', spatial)
+                self.assertIn(decl + ' {', stubs)
+        self.assertIn('void dm_audio_route_changed(void) {', stubs)
+        for front in (self.front, read('dm/host/front_mac.m')):
+            why = body(front, 'const char *dm_setting_why(const char *env) {')
+            self.assertIn('front_setting_spatial_why(dm_spatial_audio_why(),', why)
+        words = body(read('dm/host/front_setting.h'), 'static inline const char *front_setting_spatial_why(int why, const char *device) {')
+        self.assertNotIn('DM_', words.replace('DM_SP_WHY_', ''), 'plain words: no switch names for the player')
+        for line in re.findall(r'return "([^"]+)"', words):
+            self.assertLessEqual(len(line), 60, line)
+        row = settings_rows()['DM_SPATIAL_AUDIO']
+        self.assertEqual((row[1], row[3], row[5]), ('choice', 'auto', 'Game'))
+
     def test_the_harness_has_the_host_calls_front_ios_makes(self):   # the Duo harness links front_ios.m and DmGamepad.m alone (dm/ios/tests/duo/project.yml)
         stubs = read('dm/ios/tests/duo/Sources/DuoRuntimeStubs.m')
         for decl, home in (('void mtl_present_upscale_set(const char *mode)', self.nvn), ('void mtl_present_sharpen_set(const char *level)', self.nvn),

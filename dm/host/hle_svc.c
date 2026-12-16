@@ -118,6 +118,7 @@ static void as_slices_mark(uintptr_t lo, uintptr_t hi) {
         atomic_fetch_or_explicit(&g_as_slices[s >> 6], UINT64_C(1) << (s & 63u), memory_order_release);
     }
 }
+static void as_slices_try_clear(uintptr_t lo, uintptr_t hi, size_t heap_cur, size_t pg);
 // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
 _Alignas(128) uintptr_t dm_guest_as_base = 0;
 size_t dm_guest_as_size = 0;
@@ -169,22 +170,28 @@ static uint64_t g_gf_min_free;     // DM_GUEST_FILE_MIN_FREE in bytes: the free 
 static int g_gf_punch = 1;         // DM_GUEST_FILE_PUNCH=0: what the game gives back keeps its disk blocks (only PROT_NONE), as before
 static _Atomic uint64_t g_gf_punched;   // bytes given back as holes (guest_file_punch)
 static _Atomic uint64_t g_gf_punch_calls, g_gf_sweep_yields;
+DM_LINE(_Atomic uint32_t, g_gf_trim_seq);   // bumped by explicit dm_guest_file_trim[_urgent] to force an exact dirty recount
+#define g_gf_trim_seq (g_gf_trim_seq_line_.g_gf_trim_seq)
+static int g_gf_last_punch_ok = 1;          // protected by g_map_lock: 1 if the latest guest_file_punch succeeded on every chunk
 
 // Give the files' blocks under [lo, hi) (whole host pages, inside the block) back to the disk with F_PUNCHHOLE. Over a mapped range it also drops the pages, written out or still dirty, and they read 0
 // again (measured on the Mac: a 64 MB shared mapping, half written out: blocks 32 MB → 16 MB after punching a written and a dirty quarter, both read 0, and a later msync writes nothing for them). A
 // wired page (mlock, as under a Metal no-copy buffer the GPU still holds) keeps its bytes and is written back later, so the caller still zeroes the range when it is opened again (guest_zero, which
 // leaves a page that reads 0 untouched). Without it a range the game unmaps keeps its blocks until the end, and a range mapped elsewhere takes new ones: on the iPad the files held 6.6 GB with
 // 2.5 GB of the alias region mapped, mapped up to +3.8 GB
-static void guest_file_punch(uintptr_t lo, uintptr_t hi) {
+static int guest_file_punch(uintptr_t lo, uintptr_t hi) {
+    int ok = 1;
     while (lo < hi) {
         size_t off = lo - (uintptr_t)g_as, k = off / g_gf_chunk, in = off - k * g_gf_chunk, fsz = (int)k == g_gf_n - 1 ? g_reserve - k * g_gf_chunk : g_gf_chunk;
         size_t len = hi - lo < fsz - in ? hi - lo : fsz - in;
         fpunchhole_t ph = {0}; ph.fp_offset = (off_t)in; ph.fp_length = (off_t)len;
         atomic_fetch_add_explicit(&g_gf_punch_calls, 1, memory_order_relaxed);
         if (!fcntl(g_gf_tab[k], F_PUNCHHOLE, &ph)) atomic_fetch_add(&g_gf_punched, len);
-        else { static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 4) LOG("[RED] [mem] guest file: F_PUNCHHOLE file %zu +%#zx+%#zx failed (errno %d): the range keeps its disk blocks", k, in, len, errno); }
+        else { ok = 0; static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 4) LOG("[RED] [mem] guest file: F_PUNCHHOLE file %zu +%#zx+%#zx failed (errno %d): the range keeps its disk blocks", k, in, len, errno); }
         lo += len;
     }
+    g_gf_last_punch_ok = ok;
+    return ok;
 }
 // What the dirty pages of the files may still take on disk: the bytes of the block's resident pages that are modified (mincore), each counted whole, though one written out before and
 // dirtied again takes no new block (SEEK_DATA cannot tell them apart: once a file has dirty mapped pages, APFS reports all of it as data). On the Mac the kernel writes nothing back unless
@@ -222,9 +229,36 @@ static size_t count_mincore_modified(const char *buf, size_t n) {
     return total;
 }
 
+typedef struct { size_t lo, hi; } gf_span_t;
+
+// Sort and coalesce overlapping physical file-backing page spans [lo, hi) so pages shared/aliased
+// across g_heap, g_stack, and g_alias are scanned by mincore() at most once.
+static size_t guest_file_dedup_spans(gf_span_t *spans, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        gf_span_t cur = spans[i];
+        size_t j = i;
+        while (j > 0 && (spans[j - 1].lo > cur.lo || (spans[j - 1].lo == cur.lo && spans[j - 1].hi > cur.hi))) {
+            spans[j] = spans[j - 1];
+            j--;
+        }
+        spans[j] = cur;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (spans[i].hi <= spans[i].lo) continue;
+        if (out > 0 && spans[i].lo <= spans[out - 1].hi) {
+            if (spans[i].hi > spans[out - 1].hi) spans[out - 1].hi = spans[i].hi;
+        } else {
+            spans[out++] = spans[i];
+        }
+    }
+    return out;
+}
+
 static double guest_file_dirty(char *vec, size_t pg, int want_vec) {
     size_t all = 0;
     char svec[4096];
+    uint64_t visited_chunks[64] = {0};   // 4,096 full chunk_pg blocks (~256 GiB at 16 KiB pg) deduplicated per scan
     int fill_vec = want_vec && vec != NULL;
     if (g_gf_n && (!want_vec || vec)) {
         size_t np = g_reserve / pg;
@@ -235,21 +269,36 @@ static double guest_file_dirty(char *vec, size_t pg, int want_vec) {
         if (stack_hw > g_stack_cap) stack_hw = g_stack_cap;
         if (alias_hw > g_alias_cap) alias_hw = g_alias_cap;
         struct { uint8_t *a; size_t n; } r[3] = {{g_heap, heap_seen}, {g_stack, stack_hw}, {g_alias, alias_hw}};
+        gf_span_t spans[3];
+        size_t nspans = 0;
+        for (int i = 0; i < 3; i++) {
+            if (!r[i].a || !r[i].n) continue;
+            size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg;
+            if (hi > np) hi = np;
+            if (hi > lo) spans[nspans++] = (gf_span_t){lo, hi};
+        }
+        nspans = guest_file_dedup_spans(spans, nspans);
         if (fill_vec) memset(vec, 0, np);
         size_t spg = (size_t)(GF_SLICE_BYTES / pg);
         size_t chunk_pg = spg ? spg : sizeof svec;
         if (chunk_pg > sizeof svec) chunk_pg = sizeof svec;
-        for (int i = 0; i < 3; i++) {
-            size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg;
-            if (hi > np) hi = np;
-            if (hi <= lo) continue;
+        for (size_t i = 0; i < nspans; i++) {
+            size_t lo = spans[i].lo, hi = spans[i].hi;
             if (!g_as_slices || !spg) {
                 for (size_t pos = lo; pos < hi; ) {
                     size_t step = hi - pos;
-                    if (step > chunk_pg) step = chunk_pg;
+                    size_t rem_blk = chunk_pg - (pos % chunk_pg);
+                    if (step > rem_blk) step = rem_blk;
+                    size_t blk = pos / chunk_pg;
+                    int full_blk = (step == chunk_pg) && ((pos % chunk_pg) == 0) && (blk < sizeof visited_chunks * 8u);
+                    if (full_blk && (visited_chunks[blk >> 6] & (UINT64_C(1) << (blk & 63u)))) {
+                        pos += step;
+                        continue;
+                    }
                     char *dst = fill_vec ? vec + pos : svec;
                     if (mincore(g_as + pos * pg, step * pg, dst)) return -1;
                     all += count_mincore_modified(dst, step);
+                    if (full_blk) visited_chunks[blk >> 6] |= (UINT64_C(1) << (blk & 63u));
                     pos += step;
                 }
                 continue;
@@ -271,10 +320,18 @@ static double guest_file_dirty(char *vec, size_t pg, int want_vec) {
                 if (run_hi > hi) run_hi = hi;
                 for (size_t pos = run_lo; pos < run_hi; ) {
                     size_t step = run_hi - pos;
-                    if (step > chunk_pg) step = chunk_pg;
+                    size_t rem_blk = chunk_pg - (pos % chunk_pg);
+                    if (step > rem_blk) step = rem_blk;
+                    size_t blk = pos / chunk_pg;
+                    int full_blk = (step == chunk_pg) && ((pos % chunk_pg) == 0) && (blk < sizeof visited_chunks * 8u);
+                    if (full_blk && (visited_chunks[blk >> 6] & (UINT64_C(1) << (blk & 63u)))) {
+                        pos += step;
+                        continue;
+                    }
                     char *dst = fill_vec ? vec + pos : svec;
                     if (mincore(g_as + pos * pg, step * pg, dst)) return -1;
                     all += count_mincore_modified(dst, step);
+                    if (full_blk) visited_chunks[blk >> 6] |= (UINT64_C(1) << (blk & 63u));
                     pos += step;
                 }
             }
@@ -367,10 +424,28 @@ static double guest_file_free_important(void) {
 // less the whole block (dirty pages are file pages of the block, so they never take more), is within a gigabyte of the minimum (GF_COUNT_NEAR; the [RED] line's margin), and at once
 // when the disk first comes that near. Farther from it no count can stop the game or turn the line red, and the count runs every GF_COUNT_FAR for the log alone (the round's logs had
 // 360 GB free). DM_GUEST_FILE_SCAN counts afresh before each scan
-enum { GF_COUNT_NEAR = 10, GF_COUNT_FAR = 60 };
+enum { GF_COUNT_NEAR = 10, GF_COUNT_FAR = 60, GF_COUNT_AMPLE = 300 };
 static unsigned guest_file_count_every(double avail, double reserve, uint64_t min_free) {
     if (!min_free) return GF_COUNT_FAR;   // DM_GUEST_FILE_MIN_FREE=0: nothing to stop
     return avail < 0 || avail - reserve < (double)min_free + 1073741824.0 ? GF_COUNT_NEAR : GF_COUNT_FAR;   // fstatfs failed: as near
+}
+static int guest_file_disk_ample(double avail, double reserve, uint64_t min_free) {
+    return avail >= 0.0 && avail > reserve + (double)min_free + (double)(16ull << 30);
+}
+static unsigned guest_file_count_interval(double avail, double reserve, uint64_t min_free,
+                                          int scan, int has_cached, double last_count_avail,
+                                          int trim_pending) {
+    unsigned base = guest_file_count_every(avail, reserve, min_free);
+    if (base != GF_COUNT_FAR || scan || !has_cached || trim_pending) return base;
+    if (!guest_file_disk_ample(avail, reserve, min_free)) return base;
+    if (last_count_avail >= 0.0 && avail + (double)(512ull << 20) < last_count_avail) return base;
+    return GF_COUNT_AMPLE;
+}
+static double guest_file_cached_dirty(double last_dirty, uint64_t punched_at_count, uint64_t punched_now) {
+    if (last_dirty < 0.0) return last_dirty;
+    uint64_t delta = punched_now >= punched_at_count ? (punched_now - punched_at_count) : 0ull;
+    double est = last_dirty - (double)delta;
+    return est > 0.0 ? est : 0.0;
 }
 __attribute__((weak)) void mtl_unwire_report(void) {}   // nvn_mtl.m's takes its place; this one for builds without the graphics layer (the host tests)
 #ifdef __APPLE__
@@ -384,7 +459,10 @@ static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize();
     const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
     char *vec = (g_gf_n && scan) ? malloc(g_reserve / pg + 1) : NULL;
-    double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0, count_at = 0, every = GF_COUNT_NEAR, counts = 0;
+    double imp = -1, dirty = -1, g_gf_last_dirty = -1, last_count_avail = -1, count_ms = 0;
+    uint64_t last_count_punched = 0;
+    uint32_t last_trim_seq = atomic_load_explicit(&g_gf_trim_seq, memory_order_acquire);
+    unsigned imp_at = 0, count_at = 0, every = GF_COUNT_NEAR, counts = 0;
     unsigned sweep_due = 10, sweep_defer = 0, dirty_defer = 0;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
@@ -402,8 +480,14 @@ static void *guest_file_thread(void *arg) {
             pthread_mutex_unlock(&g_gf_bss_mu);
         }
         double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
-        unsigned was = every; every = guest_file_count_every(avail, (double)g_reserve, g_gf_min_free);
-        int disk_tight = g_gf_min_free && (!fs_ok || every == GF_COUNT_NEAR);
+        uint32_t cur_trim_seq = atomic_load_explicit(&g_gf_trim_seq, memory_order_acquire);
+        int trim_pending = (cur_trim_seq != last_trim_seq);
+        unsigned base_every = guest_file_count_every(avail, (double)g_reserve, g_gf_min_free);
+        unsigned was = every;
+        every = guest_file_count_interval(avail, (double)g_reserve, g_gf_min_free, scan,
+                                          count_at > 0 && g_gf_last_dirty >= 0.0, last_count_avail, trim_pending);
+        int disk_tight = g_gf_min_free && (!fs_ok || base_every == GF_COUNT_NEAR);
+        int avail_dropped = (count_at > 0 && last_count_avail >= 0.0 && avail >= 0.0 && avail + (double)(512ull << 20) < last_count_avail);
         if (g_gf_n && sec >= sweep_due) {
             if (guest_file_should_defer(disk_tight, sweep_defer)) {
                 sweep_defer++;
@@ -413,17 +497,24 @@ static void *guest_file_thread(void *arg) {
                 sweep_due = sec + 10;
             }
         }
-        // From the first second; then every `every` seconds, at once when the disk comes near the minimum (a burst of new dirty pages between two counts is what the margin's other
-        // half is for), and before each DM_GUEST_FILE_SCAN scan, which reads the pages this count marks
-        if (!count_at || sec - count_at >= every || every < was || (scan && sec % 30 == 0)) {
+        // From the first second; then every `every` seconds (stretched to GF_COUNT_AMPLE = 300 s when disk is amply free
+        // and steady), immediately on low-disk drop (>= 512 MiB), explicit dm_guest_file_trim, or DM_GUEST_FILE_SCAN.
+        if (!count_at || sec - count_at >= every || every < was || trim_pending || avail_dropped || (scan && sec % 30 == 0)) {
             int want_vec = scan && sec % 30 == 0;
-            if (count_at && !want_vec && guest_file_should_defer(disk_tight, dirty_defer)) {
+            if (count_at && !want_vec && !trim_pending && guest_file_should_defer(disk_tight, dirty_defer)) {
                 dirty_defer++;
             } else {
                 clock_gettime(CLOCK_MONOTONIC, &t0);
-                dirty = (!want_vec || !g_gf_n || vec) ? guest_file_dirty(vec, pg, want_vec) : -1; count_at = sec; counts++; dirty_defer = 0;
+                dirty = (!want_vec || !g_gf_n || vec) ? guest_file_dirty(vec, pg, want_vec) : -1;
+                count_at = sec; counts++; dirty_defer = 0;
+                g_gf_last_dirty = dirty;
+                last_count_avail = avail;
+                last_count_punched = atomic_load_explicit(&g_gf_punched, memory_order_acquire);
+                last_trim_seq = cur_trim_seq;
                 clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
             }
+        } else if (g_gf_last_dirty >= 0.0) {
+            dirty = guest_file_cached_dirty(g_gf_last_dirty, last_count_punched, atomic_load_explicit(&g_gf_punched, memory_order_acquire));
         }
         double need = dirty > 0 ? dirty : 0, held = 0, room = avail - need;
         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
@@ -909,7 +1000,8 @@ static void guest_file_sweep(void) {
         }
         size_t lo_off = p0 * pg, hi_off = p1 * pg;
         if (hi_off > g_alias_cap) hi_off = g_alias_cap;
-        if (hi_off > lo_off) guest_file_punch((uintptr_t)g_alias + lo_off, (uintptr_t)g_alias + hi_off);
+        if (hi_off > lo_off && guest_file_punch((uintptr_t)g_alias + lo_off, (uintptr_t)g_alias + hi_off))
+            as_slices_try_clear((uintptr_t)g_alias + lo_off, (uintptr_t)g_alias + hi_off, atomic_load_explicit(&g_heap_cur, memory_order_relaxed), pg);
         if (w < nw) {
             pthread_mutex_unlock(&g_map_lock);
             atomic_fetch_add_explicit(&g_gf_sweep_yields, 1, memory_order_relaxed);
@@ -928,6 +1020,7 @@ uint64_t dm_guest_file_trim(void) {
     if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire) || !g_gf_n) return 0;
     uint64_t b0 = atomic_load(&g_gf_punched);
     guest_file_sweep();
+    atomic_fetch_add_explicit(&g_gf_trim_seq, 1u, memory_order_release);
     return atomic_load(&g_gf_punched) - b0;
 }
 // Urgent trim for critical memory pressure (Wave 57): when urgent != 0, run a second sweep pass
@@ -939,6 +1032,7 @@ uint64_t dm_guest_file_trim_urgent(int urgent) {
     uint64_t r = dm_guest_file_trim();
     if (urgent != 0) {
         guest_file_sweep();
+        atomic_fetch_add_explicit(&g_gf_trim_seq, 1u, memory_order_release);
         r = atomic_load(&g_gf_punched) - b0;
     }
     return r;
@@ -1077,6 +1171,70 @@ static inline uint64_t svc_bitmap_find_free(const uint64_t *bm, uint64_t lo, uin
         b += n;
     }
     return hi;
+}
+static inline int svc_atomic_bitmap_test_any(const _Atomic uint64_t *bm, uint64_t lo, uint64_t hi) {
+    for (uint64_t b = lo; b < hi; ) {
+        unsigned sh = (unsigned)(b & 63u);
+        unsigned n = (unsigned)(hi - b < 64u - sh ? hi - b : 64u - sh);
+        uint64_t m = alias_mask(n) << sh;
+        if (atomic_load_explicit(&bm[b >> 6], memory_order_relaxed) & m) return 1;
+        b += n;
+    }
+    return 0;
+}
+// Return 1 if 64 MiB slice s of [g_as, g_as + g_reserve) still contains any live or unpunched pages.
+// Caller MUST hold g_map_lock.
+static int as_slice_has_live(size_t s, size_t heap_cur, size_t pg) {
+    uintptr_t b0 = (uintptr_t)g_as;
+    uintptr_t s_lo = b0 + ((uintptr_t)s << GF_SLICE_SHIFT);
+    uintptr_t s_hi = s_lo + GF_SLICE_BYTES;
+    if (s_hi > b0 + g_reserve || s_hi < s_lo) s_hi = b0 + g_reserve;
+    if (heap_cur > 0) {
+        uintptr_t h_lo = (uintptr_t)g_heap, h_hi = h_lo + heap_cur;
+        if (s_lo < h_hi && h_lo < s_hi) return 1;
+    }
+    if (g_stack_cap > 0) {
+        uintptr_t st_lo = (uintptr_t)g_stack, st_hi = st_lo + g_stack_cap;
+        if (s_lo < st_hi && st_lo < s_hi && map_find((uint64_t)s_lo, (uint64_t)(s_hi - s_lo))) return 1;
+    }
+    if (g_alias_cap > 0) {
+        uintptr_t a_lo = (uintptr_t)g_alias, a_hi = a_lo + g_alias_cap;
+        uintptr_t o_lo = s_lo > a_lo ? s_lo : a_lo;
+        uintptr_t o_hi = s_hi < a_hi ? s_hi : a_hi;
+        if (o_lo < o_hi) {
+            uint64_t rel_lo = (uint64_t)(o_lo - a_lo);
+            uint64_t rel_hi = (uint64_t)(o_hi - a_lo);
+            uint64_t gp0 = rel_lo >> 12, gp1 = (rel_hi + 0xFFFull) >> 12, gp_max = g_alias_cap >> 12;
+            if (gp1 > gp_max) gp1 = gp_max;
+            if (g_alias_bits && gp0 < gp1 && svc_atomic_bitmap_test_any(g_alias_bits, gp0, gp1)) return 1;
+            if (g_gf_n && g_alias_rel && g_alias_aged) {
+                uint64_t hp0 = rel_lo / pg, hp1 = (rel_hi + pg - 1u) / pg, hp_max = g_alias_cap / pg;
+                if (hp1 > hp_max) hp1 = hp_max;
+                if (hp0 < hp1 && (svc_bitmap_test_any(g_alias_rel, hp0, hp1) || svc_bitmap_test_any(g_alias_aged, hp0, hp1))) return 1;
+            }
+        }
+    }
+    return 0;
+}
+// Clear 64 MiB slice bits in g_as_slices for any slice overlapped by [lo, hi) that is now completely
+// unmapped and punched so guest_file_dirty() skips it in O(1) without calling mincore(). Caller holds g_map_lock.
+static void as_slices_try_clear(uintptr_t lo, uintptr_t hi, size_t heap_cur, size_t pg) {
+    if (!g_as_slices || hi <= lo) return;
+    if (g_gf_n && !g_gf_punch) return;   // unpunched file pages remain dirty in memory
+    uintptr_t b0 = (uintptr_t)g_as, b1 = b0 + g_reserve;
+    if (lo < b0) lo = b0;
+    if (hi > b1) hi = b1;
+    if (hi <= lo) return;
+    size_t s0 = (size_t)((lo - b0) >> GF_SLICE_SHIFT);
+    size_t s1 = (size_t)(((hi - 1u) - b0) >> GF_SLICE_SHIFT);
+    if (s1 >= g_as_nslices) s1 = g_as_nslices - 1u;
+    for (size_t s = s0; s <= s1; s++) {
+        uint64_t bit = UINT64_C(1) << (s & 63u);
+        if (!(atomic_load_explicit(&g_as_slices[s >> 6], memory_order_relaxed) & bit)) continue;
+        if (!as_slice_has_live(s, heap_cur, pg)) {
+            atomic_fetch_and_explicit(&g_as_slices[s >> 6], ~bit, memory_order_release);
+        }
+    }
 }
 static uint64_t alias_run_end(uint64_t p, uint64_t end, int mapped) {
     for (uint64_t first = p + 1; first < end;) {
@@ -1687,9 +1845,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (DM_GAME_MEM_MAP_LIMIT && (charged > APP_POOL || size > APP_POOL - charged)) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
-        int rc = 0;
+        int rc = 0, rel_ok = 0;
         if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
-        else if (size < g_heap_cur) (void)guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + g_heap_cur, 0);
+        else if (size < g_heap_cur) rel_ok = guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + g_heap_cur, 0);
         if (rc) die("SetHeapSize mprotect failed: req=%#zx errno=%d", size, errno);
         if (size > g_heap_cur) as_slices_mark((uintptr_t)g_heap + g_heap_cur, (uintptr_t)g_heap + size);
         // With the guest in files a heap given back kept its old bytes (guest_release): one that grows back over them reads 0 there, as the fresh mapping reads without the files
@@ -1699,6 +1857,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
         else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
         atomic_store_explicit(&g_heap_cur, size, memory_order_release);
+        if (size < previous && (g_gf_n ? (g_gf_punch && g_gf_last_punch_ok) : rel_ok))
+            as_slices_try_clear((uintptr_t)g_heap + size, (uintptr_t)g_heap + previous, size, pg);
         pthread_mutex_unlock(&g_map_lock);
         regs[0] = 0; regs[1] = (uint64_t)g_heap; return 0;
     }
@@ -1750,7 +1910,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t rel_hi = (dst + size + pg - 1u) & ~(pg - 1u);
         if (rel_hi > rel_lo && map_find(rel_lo, pg)) rel_lo += pg;
         if (rel_hi > rel_lo && map_find(rel_hi - pg, pg)) rel_hi -= pg;
-        if (rel_hi > rel_lo) (void)guest_release((uintptr_t)rel_lo, (uintptr_t)rel_hi, 0);
+        if (rel_hi > rel_lo) {
+            int rel_ok = guest_release((uintptr_t)rel_lo, (uintptr_t)rel_hi, 0);
+            if (g_gf_n ? (g_gf_punch && g_gf_last_punch_ok) : rel_ok)
+                as_slices_try_clear((uintptr_t)rel_lo, (uintptr_t)rel_hi, atomic_load_explicit(&g_heap_cur, memory_order_relaxed), (size_t)pg);
+        }
         pthread_mutex_unlock(&g_map_lock);
         regs[0] = 0; return 0;
     }
@@ -1893,6 +2057,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if ((lo - mlo) / 4096 != (uint64_t)alias_unmapped(mlo - (uintptr_t)g_alias, lo - mlo)) mlo += pg;
             if ((mhi - hi) / 4096 != (uint64_t)alias_unmapped(hi - (uintptr_t)g_alias, mhi - hi)) mhi -= pg;
         }
+        int rel_ok = 0;
         if (changed && mhi > mlo) {
             if (commit) {
                 if (mprotect((void *)mlo, mhi - mlo, PROT_READ | PROT_WRITE))
@@ -1904,7 +2069,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                     svc_bitmap_mark(g_alias_rel, h0, h1, 0);
                     svc_bitmap_mark(g_alias_aged, h0, h1, 0);
                 }
-            } else if (guest_release(mlo, mhi, 1)) {   // fresh zero pages: alias_initialize has nothing to clear when they are mapped again
+            } else if ((rel_ok = guest_release(mlo, mhi, 1)) != 0) {   // fresh zero pages: alias_initialize has nothing to clear when they are mapped again
                 svc_bitmap_mark(g_alias_exposed, (mlo - (uintptr_t)g_alias) / pg, (mhi - 1 - (uintptr_t)g_alias) / pg + 1, 0);
             }
         }
@@ -1917,6 +2082,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // Total actually mapped in the alias region (one line per 256 MB crossed, up or down): how much physical memory the game uses and whether it keeps growing. Counted with a page bitmap, only pages whose state really changed --
         // the SDK maps pages that are already mapped and unmaps ranges larger than what it mapped (Engage unmaps 0x1000000 and then 0x103f000 at the same address), so counting requested sizes went negative
         { int64_t d = alias_pages(off, size, commit) * 4096, before = atomic_fetch_add(&g_alias_mapped, d), after = before + d;
+          if (!commit && changed && mhi > mlo && !g_gf_n && rel_ok)
+              as_slices_try_clear(mlo, mhi, atomic_load_explicit(&g_heap_cur, memory_order_relaxed), (size_t)pg);
           pthread_mutex_unlock(&g_map_lock);
           if (before >> 28 != after >> 28) {
               int emit = dm_diag_on();

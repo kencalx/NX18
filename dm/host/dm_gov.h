@@ -52,6 +52,16 @@ enum {
     NX_GOV_ANE_ADMIT_ALL      = 0x0Fu,
 };
 
+// Upper-bit flags packed into dm_gov_ctrl_line_.ah_cadence (low byte 0xFFu is AutoHDR cadence 1/2/4; Wave 60).
+enum {
+    NX_GOV_AHC_DIV_MASK      = 0xFFu,
+    NX_GOV_AHC_QUALITY_BOOST = 1u << 8,
+    NX_GOV_AHC_PCORE_FLOOR   = 1u << 9,
+};
+#define NX_GOV_AHC_DIV_MASK      NX_GOV_AHC_DIV_MASK
+#define NX_GOV_AHC_QUALITY_BOOST NX_GOV_AHC_QUALITY_BOOST
+#define NX_GOV_AHC_PCORE_FLOOR   NX_GOV_AHC_PCORE_FLOOR
+
 // Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
 enum {
     NX_GOV_CHANNELS = 16,
@@ -92,7 +102,7 @@ typedef union dm_gov_ctrl_line {
         _Atomic uint32_t ane_admit_mask;      // NX_GOV_ANE_CLIENT_* admission bitmask (0 treated as ADMIT_ALL)
         _Atomic uint32_t heartbeats;          // Monotonic count of 0-FPS loading-screen watchdog ticks
         _Atomic uint32_t pre_ramps;           // Monotonic count of predictive pre-ramp activations (Wave 59)
-        _Atomic uint32_t ah_cadence;          // Dynamic AutoHdrGainNet cadence divisor (0/1=1/1, 2=1/2, 4=1/4)
+        _Atomic uint32_t ah_cadence;          // Dynamic AutoHdrGainNet cadence divisor (low byte: 0/1=1/1, 2=1/2, 4=1/4; bits 8-9: Phase 7 flags)
         _Atomic uint32_t scene_bucket;        // Active RLS scene topology context bucket (0..3)
         _Atomic int32_t  therm_pressure_q10;  // Leaky excess-watt + clock-droop thermal pressure [0..1024]
     };
@@ -128,7 +138,7 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t movie_active;        // 1 while dm_movie_playing() is active
         _Atomic uint32_t os_mp_hold;          // 1 while sticky OS memory pressure hold is active (Wave 58)
         _Atomic uint32_t stream_win_kb;       // Sub-tick cumulative streaming bytes (KiB; RomFS/Oodle/Zstd + upload/4)
-        _Atomic uint32_t pre_ramp_pulse;      // Sub-tick pre-ramp latch (bit 0: stream>=2048 KiB, bit 1: topology jump, bit 2: uncached PSO burst)
+        _Atomic uint32_t pre_ramp_pulse;      // Sub-tick pre-ramp latch (bit 0: stream>=2048 KiB, bit 1: topology jump, bit 2: uncached PSO burst, bit 3: focus transition)
         _Atomic uint32_t topo_passes;         // Latest frame render-pass count
         _Atomic uint32_t topo_draws;          // Latest frame draw-call count
         _Atomic uint32_t topo_args_enc;       // Latest frame argument-block encodes
@@ -178,6 +188,7 @@ typedef struct dm_gov_sample {
 // Weak cross-TU hooks (safe no-ops when unlinked in standalone C/gfx unit tests).
 #ifdef NX_DM_GOV_STRONG
 void dm_gov_tick_250ms(const dm_gov_sample_t *s);
+void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview);
 void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp);
 void dm_gov_note_lifecycle_pause(int paused);
 void dm_gov_set_title_id(uint64_t title_id);
@@ -185,6 +196,7 @@ void dm_gov_reset_state(void);
 void dm_gov_flush_cache(int sync);
 #else
 void dm_gov_tick_250ms(const dm_gov_sample_t *s) __attribute__((weak));
+void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) __attribute__((weak));
 void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp) __attribute__((weak));
 void dm_gov_note_lifecycle_pause(int paused) __attribute__((weak));
 void dm_gov_set_title_id(uint64_t title_id) __attribute__((weak));
@@ -193,6 +205,7 @@ void dm_gov_flush_cache(int sync) __attribute__((weak));
 #endif
 int  nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW]) __attribute__((weak));
 int  nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) __attribute__((weak));
+int  nvn_hyper_gov_ane_poll_nowait(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) __attribute__((weak));
 int  nvn_hyper_gov_cpu_eval_f16(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW], float out_y12[NX_GOV_OUT_DIM]) __attribute__((weak));
 uint32_t nvn_hyper_gov_pkg_hash32(void) __attribute__((weak));
 void nvn_hyper_gov_trim(int level) __attribute__((weak));
@@ -310,6 +323,13 @@ static inline void dm_gov_note_scene_topology(uint32_t passes, uint32_t draws, u
         atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 2u, memory_order_relaxed);
         atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
     }
+}
+
+static inline void dm_gov_note_focus_transition(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 1u << 3, memory_order_relaxed);
 }
 
 static inline void dm_gov_note_audio_underrun(void) {
@@ -440,7 +460,7 @@ static inline int dm_gov_burst_boost_active_(int th) {
         if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u ||
             atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u) return 0;
         pulse = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed);
-        pre_ramp = atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed);
+        pre_ramp = atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u;
     }
     if (cold_wake) return (pulse != 0u || pre_ramp != 0u);
     return ((sf & (NX_GOV_SHIELD_BURST_BOOST | NX_GOV_SHIELD_PRE_RAMP)) != 0u) || pulse != 0u || pre_ramp != 0u;
@@ -531,6 +551,7 @@ static inline int dm_gov_shield_defer_sweeps(void) {
     if (&dm_gov_telem_line_)
 #endif
     {
+        if (atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed) >= 4096u) return 0;
         if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u ||
             atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u) return 0;
     }
@@ -562,10 +583,20 @@ static inline uint32_t dm_gov_autohdr_cadence(void) {
     if (!&dm_gov_ctrl_line_) return 1u;
 #endif
     if (atomic_load_explicit(&dm_gov_ctrl_line_.evals, memory_order_relaxed) == 0u) return 1u;
-    uint32_t c = atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed);
+    uint32_t c = atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_DIV_MASK;
     if (c >= 4u) return 4u;
     if (c >= 2u) return 2u;
     return 1u;
+}
+
+static inline int dm_gov_quality_boost(void) {
+    if (!dm_gov_is_active()) return 0;
+    return (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_QUALITY_BOOST) != 0u;
+}
+
+static inline int dm_gov_pcore_floor(void) {
+    if (!dm_gov_is_active()) return 0;
+    return (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_PCORE_FLOOR) != 0u;
 }
 
 static inline uint32_t dm_gov_pre_ramps(void) {
@@ -594,6 +625,22 @@ static inline int dm_gov_is_cold_sleeping(void) {
     if (!&dm_gov_ctrl_line_) return 0;
 #endif
     return atomic_load_explicit(&dm_gov_ctrl_line_.cold_sleep, memory_order_relaxed) != 0u;
+}
+
+enum {
+    NX_GOV_SPATIAL_FULL      = 0,
+    NX_GOV_SPATIAL_LIGHT     = 1,
+    NX_GOV_SPATIAL_BYPASS_2C = 2
+};
+
+static inline int dm_gov_spatial_audio_tier(int th, int low_power, int underrun_active) {
+    if (th >= 2 || low_power > 0 || underrun_active > 0) return NX_GOV_SPATIAL_BYPASS_2C;
+    if (!dm_gov_is_active()) return NX_GOV_SPATIAL_FULL;
+    if (dm_gov_is_precooling() || dm_gov_pcore_floor() || dm_gov_therm_pressure_q10() >= 640 ||
+        (dm_gov_shield_flags() & NX_GOV_SHIELD_COMPILE_STORM) != 0u) {
+        return NX_GOV_SPATIAL_LIGHT;
+    }
+    return NX_GOV_SPATIAL_FULL;
 }
 
 #ifdef __cplusplus

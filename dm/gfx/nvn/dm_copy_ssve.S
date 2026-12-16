@@ -309,6 +309,646 @@ _dm_ssve_has_nonfinite:
 90: mov w0, #0
     ret
 
+// void dm_ssve_decode_bc_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type)
+// Bit-exact (0-LSB diff vs tex_ane_decode_bc) FEAT_SME2 SSVE (SVL=64 B) BC1/BC2/BC3 block texture decoder.
+// Decodes 16 4x4 blocks per iteration (16 .s lanes, 1024 B output/iter) using ld2w (BC1) / ld4w (BC2/BC3),
+// exact RGB565 bit-replication, fixed-point div3/div5/div7 interpolation, 4-stage 16x16 .s transpose, and
+// 16 full 64 B stores (handling any 1..15 block tail inside SSVE). Saves d8-d15; ZA stays off (smstart sm).
+.macro BC_COLOR_CH c0r, c1r, sh
+    add z0.s, \c0r\().s, \c1r\().s
+    add z4.s, z0.s, \c0r\().s
+    add z4.s, z4.s, #1
+    mul z4.s, p0/m, z4.s, z17.s
+    lsr z4.s, z4.s, #16
+    lsr z5.s, z0.s, #1
+    sel z4.s, p3, z4.s, z5.s
+    add z5.s, z0.s, \c1r\().s
+    add z5.s, z5.s, #1
+    mul z5.s, p0/m, z5.s, z17.s
+    lsr z5.s, z5.s, #16
+    .if \sh
+        lsl z4.s, z4.s, #\sh
+        lsl z5.s, z5.s, #\sh
+    .endif
+    orr z14.d, z14.d, z4.d
+    orr z15.d, z15.d, z5.d
+.endm
+
+.macro BC_COLOR_PX dst
+    movprfx z4, z1
+    and z4.s, z4.s, #1
+    cmpne p4.s, p0/z, z4.s, #0
+    movprfx z4, z1
+    and z4.s, z4.s, #2
+    cmpne p5.s, p0/z, z4.s, #0
+    sel z4.s, p4, z13.s, z12.s
+    sel z5.s, p4, z15.s, z14.s
+    sel \dst\().s, p5, z5.s, z4.s
+    lsr z1.s, z1.s, #2
+.endm
+
+.macro BC2_ALPHA_PX dst, areg
+    movprfx z4, \areg
+    and z4.s, z4.s, #15
+    lsl z5.s, z4.s, #4
+    orr z4.d, z4.d, z5.d
+    lsl z4.s, z4.s, #24
+    orr \dst\().d, \dst\().d, z4.d
+    lsr \areg\().s, \areg\().s, #4
+.endm
+
+.macro BC3_AP_DUAL dst_reg, sh, w0_7, w1_7, w0_5, w1_5, is_init
+    movprfx z6, z4
+    mul z6.s, z6.s, #\w0_7
+    movprfx z7, z5
+    mul z7.s, z7.s, #\w1_7
+    add z6.s, z6.s, z7.s
+    add z6.s, z6.s, #3
+    mul z6.s, p0/m, z6.s, z12.s
+    lsr z6.s, z6.s, #16
+    movprfx z8, z4
+    mul z8.s, z8.s, #\w0_5
+    movprfx z9, z5
+    mul z9.s, z9.s, #\w1_5
+    add z8.s, z8.s, z9.s
+    add z8.s, z8.s, #2
+    mul z8.s, p0/m, z8.s, z13.s
+    lsr z8.s, z8.s, #16
+    sel z6.s, p3, z6.s, z8.s
+    .if \sh
+        lsl z6.s, z6.s, #\sh
+    .endif
+    .if \is_init
+        mov \dst_reg\().d, z6.d
+    .else
+        orr \dst_reg\().d, \dst_reg\().d, z6.d
+    .endif
+.endm
+
+.macro BC3_ALPHA_PX dst, abreg, do_shift
+    movprfx z6, \abreg
+    and z6.s, z6.s, #4
+    cmpne p4.s, p0/z, z6.s, #0
+    sel z7.s, p4, z11.s, z10.s
+    movprfx z6, \abreg
+    and z6.s, z6.s, #3
+    lsl z6.s, z6.s, #3
+    lsr z7.s, p0/m, z7.s, z6.s
+    lsl z7.s, z7.s, #24
+    orr \dst\().d, \dst\().d, z7.d
+    .if \do_shift
+        lsr \abreg\().s, \abreg\().s, #3
+    .endif
+.endm
+
+.macro BC_TRANSPOSE_4GRP r0, r1, r2, r3, bidx
+    tbl z0.d, {\r0\().d, \r1\().d}, z12.d
+    tbl z1.d, {\r2\().d, \r3\().d}, z12.d
+    tbl z2.d, {\r0\().d, \r1\().d}, z13.d
+    tbl z3.d, {\r2\().d, \r3\().d}, z13.d
+    tbl z4.d, {z0.d, z1.d}, z14.d
+    tbl z5.d, {z0.d, z1.d}, z15.d
+    tbl z6.d, {z2.d, z3.d}, z14.d
+    tbl z7.d, {z2.d, z3.d}, z15.d
+    st1b {z4.b}, p1, [x0, #\bidx, mul vl]
+    st1b {z5.b}, p1, [x0, #(\bidx + 4), mul vl]
+    st1b {z6.b}, p1, [x8, #\bidx, mul vl]
+    st1b {z7.b}, p1, [x8, #(\bidx + 4), mul vl]
+.endm
+
+.macro BC_COND_ST reg, base, idx_vl, blk_idx
+    cmp x6, #\blk_idx
+    b.ls 90f
+    st1b {\reg\().b}, p1, [\base, #\idx_vl, mul vl]
+90:
+.endm
+
+.macro BC_TRANSPOSE_4GRP_TAIL r0, r1, r2, r3, bidx
+    tbl z0.d, {\r0\().d, \r1\().d}, z12.d
+    tbl z1.d, {\r2\().d, \r3\().d}, z12.d
+    tbl z2.d, {\r0\().d, \r1\().d}, z13.d
+    tbl z3.d, {\r2\().d, \r3\().d}, z13.d
+    tbl z4.d, {z0.d, z1.d}, z14.d
+    tbl z5.d, {z0.d, z1.d}, z15.d
+    tbl z6.d, {z2.d, z3.d}, z14.d
+    tbl z7.d, {z2.d, z3.d}, z15.d
+    BC_COND_ST z4, x0, \bidx, \bidx
+    BC_COND_ST z5, x0, (\bidx + 4), (\bidx + 4)
+    BC_COND_ST z6, x8, \bidx, (\bidx + 8)
+    BC_COND_ST z7, x8, (\bidx + 4), (\bidx + 12)
+.endm
+
+    .globl _dm_ssve_decode_bc_blocks
+    .p2align 4
+_dm_ssve_decode_bc_blocks:
+    cbz x2, Lbc_ret
+    cmp w3, #1
+    b.lt Lbc_ret
+    cmp w3, #3
+    b.gt Lbc_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov x7, #2048                // max 2048 blocks (128 KiB output) per smstart/smstop chunk
+    mov w9, #21846               // div3 fixed-point multiplier
+    mov w10, #9363               // div7 fixed-point multiplier
+    mov w11, #13108              // div5 fixed-point multiplier
+    movz w12, #0xff00, lsl #16
+    cmp w3, #1
+    csel w12, w12, wzr, eq       // BC1 opaque alpha mask (0xFF000000), 0 for BC2/BC3
+    mov x13, #128
+    mov x14, #256
+    csel x13, x13, x14, eq       // src stride per 16 blocks: 128 B (BC1) or 256 B (BC2/BC3)
+Lbc_chunk:
+    cmp x2, x7
+    csel x4, x2, x7, lo          // x4 = blocks in this chunk
+    sub x2, x2, x4
+    smstart sm
+    ptrue p0.s
+    ptrue p1.b
+Lbc_batch:
+    mov x5, #16
+    cmp x4, x5
+    csel x6, x4, x5, lo          // x6 = 1..16 blocks in this batch
+    whilelo p2.s, xzr, x6
+    cmp w3, #1
+    b.ne Lbc_load23
+    ld2w {z0.s, z1.s}, p2/z, [x1]
+    b Lbc_color
+Lbc_load23:
+    ld4w {z2.s, z3.s, z4.s, z5.s}, p2/z, [x1]
+    mov z0.d, z4.d
+    mov z1.d, z5.d
+Lbc_color:
+    // z0.s = (c1 << 16) | c0, z1.s = 32-bit pixel selector bits
+    movprfx z4, z0
+    and z4.s, z4.s, #0xffff      // c0
+    lsr z5.s, z0.s, #16          // c1
+    cmp w3, #1
+    b.ne Lbc_force4
+    cmphi p3.s, p0/z, z4.s, z5.s // BC1: p3 = (c0 > c1)
+    b Lbc_unpack
+Lbc_force4:
+    ptrue p3.s                   // BC2/BC3: always 4-color mode
+Lbc_unpack:
+    // RGB565 unpack c0 -> z6(R0), z7(G0), z8(B0)
+    lsr z6.s, z4.s, #11
+    lsr z0.s, z6.s, #2
+    lsl z6.s, z6.s, #3
+    orr z6.d, z6.d, z0.d
+    lsr z7.s, z4.s, #5
+    and z7.s, z7.s, #63
+    lsr z0.s, z7.s, #4
+    lsl z7.s, z7.s, #2
+    orr z7.d, z7.d, z0.d
+    movprfx z8, z4
+    and z8.s, z8.s, #31
+    lsr z0.s, z8.s, #2
+    lsl z8.s, z8.s, #3
+    orr z8.d, z8.d, z0.d
+    // RGB565 unpack c1 -> z9(R1), z10(G1), z11(B1)
+    lsr z9.s, z5.s, #11
+    lsr z0.s, z9.s, #2
+    lsl z9.s, z9.s, #3
+    orr z9.d, z9.d, z0.d
+    lsr z10.s, z5.s, #5
+    and z10.s, z10.s, #63
+    lsr z0.s, z10.s, #4
+    lsl z10.s, z10.s, #2
+    orr z10.d, z10.d, z0.d
+    movprfx z11, z5
+    and z11.s, z11.s, #31
+    lsr z0.s, z11.s, #2
+    lsl z11.s, z11.s, #3
+    orr z11.d, z11.d, z0.d
+    // Pack P0 (z12), P1 (z13), P2 (z14), P3 (z15)
+    dup z16.s, w12
+    dup z17.s, w9
+    orr z12.d, z6.d, z16.d
+    lsl z0.s, z7.s, #8
+    orr z12.d, z12.d, z0.d
+    lsl z0.s, z8.s, #16
+    orr z12.d, z12.d, z0.d
+    orr z13.d, z9.d, z16.d
+    lsl z0.s, z10.s, #8
+    orr z13.d, z13.d, z0.d
+    lsl z0.s, z11.s, #16
+    orr z13.d, z13.d, z0.d
+    mov z14.d, z16.d
+    mov z15.d, z16.d
+    BC_COLOR_CH z6, z9, 0
+    BC_COLOR_CH z7, z10, 8
+    BC_COLOR_CH z8, z11, 16
+    mov z0.d, #0
+    sel z15.s, p3, z15.s, z0.s   // BC1 c0 <= c1: pal[3] = (0,0,0,0)
+    // Expand 16 color pixels across all 16 blocks into z16..z31
+    BC_COLOR_PX z16
+    BC_COLOR_PX z17
+    BC_COLOR_PX z18
+    BC_COLOR_PX z19
+    BC_COLOR_PX z20
+    BC_COLOR_PX z21
+    BC_COLOR_PX z22
+    BC_COLOR_PX z23
+    BC_COLOR_PX z24
+    BC_COLOR_PX z25
+    BC_COLOR_PX z26
+    BC_COLOR_PX z27
+    BC_COLOR_PX z28
+    BC_COLOR_PX z29
+    BC_COLOR_PX z30
+    BC_COLOR_PX z31
+    cmp w3, #1
+    b.eq Lbc_transpose
+    cmp w3, #2
+    b.ne Lbc_alpha3
+    // BC2 4-bit explicit alpha (a4 * 17 = (a4 << 4) | a4)
+    BC2_ALPHA_PX z16, z2
+    BC2_ALPHA_PX z17, z2
+    BC2_ALPHA_PX z18, z2
+    BC2_ALPHA_PX z19, z2
+    BC2_ALPHA_PX z20, z2
+    BC2_ALPHA_PX z21, z2
+    BC2_ALPHA_PX z22, z2
+    BC2_ALPHA_PX z23, z2
+    BC2_ALPHA_PX z24, z3
+    BC2_ALPHA_PX z25, z3
+    BC2_ALPHA_PX z26, z3
+    BC2_ALPHA_PX z27, z3
+    BC2_ALPHA_PX z28, z3
+    BC2_ALPHA_PX z29, z3
+    BC2_ALPHA_PX z30, z3
+    BC2_ALPHA_PX z31, z3
+    b Lbc_transpose
+Lbc_alpha3:
+    // BC3 8-bit interpolated alpha: a0 = z2[7:0], a1 = z2[15:8], 48-bit abits = (z3 << 16) | (z2 >> 16)
+    movprfx z4, z2
+    and z4.s, z4.s, #0xff        // a0
+    lsr z5.s, z2.s, #8
+    and z5.s, z5.s, #0xff        // a1
+    cmphi p3.s, p0/z, z4.s, z5.s // p3 = (a0 > a1)
+    dup z12.s, w10               // 9363 (div7)
+    dup z13.s, w11               // 13108 (div5)
+    lsl z0.s, z5.s, #8
+    orr z10.d, z4.d, z0.d        // z10 = A0 | (A1 << 8)
+    BC3_AP_DUAL z10, 16, 6, 1, 4, 1, 0
+    BC3_AP_DUAL z10, 24, 5, 2, 3, 2, 0
+    BC3_AP_DUAL z11,  0, 4, 3, 2, 3, 1
+    BC3_AP_DUAL z11,  8, 3, 4, 1, 4, 0
+    // A6: div7(2*a0 + 5*a1 + 3) if p3 else 0
+    movprfx z6, z4
+    mul z6.s, z6.s, #2
+    movprfx z7, z5
+    mul z7.s, z7.s, #5
+    add z6.s, z6.s, z7.s
+    add z6.s, z6.s, #3
+    mul z6.s, p0/m, z6.s, z12.s
+    lsr z6.s, z6.s, #16
+    mov z8.d, #0
+    sel z6.s, p3, z6.s, z8.s
+    lsl z6.s, z6.s, #16
+    orr z11.d, z11.d, z6.d
+    // A7: div7(a0 + 6*a1 + 3) if p3 else 255
+    movprfx z7, z5
+    mul z7.s, z7.s, #6
+    add z6.s, z4.s, z7.s
+    add z6.s, z6.s, #3
+    mul z6.s, p0/m, z6.s, z12.s
+    lsr z6.s, z6.s, #16
+    mov z8.s, #255
+    sel z6.s, p3, z6.s, z8.s
+    lsl z6.s, z6.s, #24
+    orr z11.d, z11.d, z6.d
+    // Apply 16 3-bit alpha selectors from 48-bit abits
+    lsr z8.s, z2.s, #16          // abits[15:0]
+    BC3_ALPHA_PX z16, z8, 1
+    BC3_ALPHA_PX z17, z8, 1
+    BC3_ALPHA_PX z18, z8, 1
+    BC3_ALPHA_PX z19, z8, 1
+    BC3_ALPHA_PX z20, z8, 1
+    lsr z8.s, z2.s, #31
+    lsl z9.s, z3.s, #1
+    orr z8.d, z8.d, z9.d         // abits[46:15]
+    BC3_ALPHA_PX z21, z8, 1
+    BC3_ALPHA_PX z22, z8, 1
+    BC3_ALPHA_PX z23, z8, 1
+    BC3_ALPHA_PX z24, z8, 1
+    BC3_ALPHA_PX z25, z8, 1
+    BC3_ALPHA_PX z26, z8, 1
+    BC3_ALPHA_PX z27, z8, 1
+    BC3_ALPHA_PX z28, z8, 1
+    BC3_ALPHA_PX z29, z8, 1
+    BC3_ALPHA_PX z30, z8, 1
+    lsr z8.s, z3.s, #29          // abits[47:45]
+    BC3_ALPHA_PX z31, z8, 0
+Lbc_transpose:
+    // 4-stage 16x16 .s transpose: z16..z31 (pixel-major) -> 16 contiguous 64 B blocks
+    // Stage 1: trn1/trn2 .s -> z0..z15
+    trn1 z0.s,  z16.s, z17.s
+    trn2 z1.s,  z16.s, z17.s
+    trn1 z2.s,  z18.s, z19.s
+    trn2 z3.s,  z18.s, z19.s
+    trn1 z4.s,  z20.s, z21.s
+    trn2 z5.s,  z20.s, z21.s
+    trn1 z6.s,  z22.s, z23.s
+    trn2 z7.s,  z22.s, z23.s
+    trn1 z8.s,  z24.s, z25.s
+    trn2 z9.s,  z24.s, z25.s
+    trn1 z10.s, z26.s, z27.s
+    trn2 z11.s, z26.s, z27.s
+    trn1 z12.s, z28.s, z29.s
+    trn2 z13.s, z28.s, z29.s
+    trn1 z14.s, z30.s, z31.s
+    trn2 z15.s, z30.s, z31.s
+    // Stage 2: trn1/trn2 .d -> z16..z31 ordered as consecutive TBL pairs per group b=0..3
+    trn1 z16.d, z0.d,  z2.d
+    trn2 z24.d, z0.d,  z2.d
+    trn1 z20.d, z1.d,  z3.d
+    trn2 z28.d, z1.d,  z3.d
+    trn1 z17.d, z4.d,  z6.d
+    trn2 z25.d, z4.d,  z6.d
+    trn1 z21.d, z5.d,  z7.d
+    trn2 z29.d, z5.d,  z7.d
+    trn1 z18.d, z8.d,  z10.d
+    trn2 z26.d, z8.d,  z10.d
+    trn1 z22.d, z9.d,  z11.d
+    trn2 z30.d, z9.d,  z11.d
+    trn1 z19.d, z12.d, z14.d
+    trn2 z27.d, z12.d, z14.d
+    trn1 z23.d, z13.d, z15.d
+    trn2 z31.d, z13.d, z15.d
+    // Build .d TBL index vectors in z12..z15 purely in registers:
+    //   z12 = {0,1,8,9,2,3,10,11}, z13 = {4,5,12,13,6,7,14,15}
+    //   z14 = {0,1,2,3,8,9,10,11}, z15 = {4,5,6,7,12,13,14,15}
+    index z11.d, #0, #1
+    mov z14.d, z11.d
+    and z14.d, z14.d, #4
+    lsr z12.d, z14.d, #1
+    add z14.d, z14.d, z11.d
+    mov z15.d, z14.d
+    add z15.d, z15.d, #4
+    mov z10.d, z11.d
+    and z10.d, z10.d, #1
+    orr z12.d, z12.d, z10.d
+    mov z10.d, z11.d
+    and z10.d, z10.d, #2
+    lsl z10.d, z10.d, #2
+    orr z12.d, z12.d, z10.d
+    mov z13.d, z12.d
+    add z13.d, z13.d, #4
+    add x8, x0, #512
+    cmp x6, #16
+    b.ne Lbc_tail_store
+    BC_TRANSPOSE_4GRP z16, z17, z18, z19, 0
+    BC_TRANSPOSE_4GRP z20, z21, z22, z23, 1
+    BC_TRANSPOSE_4GRP z24, z25, z26, z27, 2
+    BC_TRANSPOSE_4GRP z28, z29, z30, z31, 3
+    add x0, x0, #1024
+    add x1, x1, x13
+    subs x4, x4, #16
+    b.ne Lbc_batch
+    b Lbc_chunk_done
+Lbc_tail_store:
+    BC_TRANSPOSE_4GRP_TAIL z16, z17, z18, z19, 0
+    BC_TRANSPOSE_4GRP_TAIL z20, z21, z22, z23, 1
+    BC_TRANSPOSE_4GRP_TAIL z24, z25, z26, z27, 2
+    BC_TRANSPOSE_4GRP_TAIL z28, z29, z30, z31, 3
+Lbc_chunk_done:
+    smstop sm
+    cbnz x2, Lbc_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lbc_ret:
+    ret
+.purgem BC_COLOR_CH
+.purgem BC_COLOR_PX
+.purgem BC2_ALPHA_PX
+.purgem BC3_AP_DUAL
+.purgem BC3_ALPHA_PX
+.purgem BC_TRANSPOSE_4GRP
+.purgem BC_COND_ST
+.purgem BC_TRANSPOSE_4GRP_TAIL
+
+// void dm_ssve_rgba8_to_nchw_f16(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b, const uint8_t *src_rgba, size_t npixels)
+// Converts interleaved RGBA8 to planar NCHW FP16 (u8 * (1/255)) at 64 pixels/iter (SVL=64 B) via ld4b + ucvtf + fmul + st1h.
+// Handles arbitrary npixels (including < 64 tail via whilelo inside SSVE). Saves d8-d15; ZA stays off (smstart sm).
+    .globl _dm_ssve_rgba8_to_nchw_f16
+    .p2align 4
+_dm_ssve_rgba8_to_nchw_f16:
+    cbz x4, Lpk_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov x7, #0x10000             // 65536 pixels (256 KiB RGBA in) per smstart/smstop chunk
+    mov w8, #0x1c04              // (_Float16)(1.0f / 255.0f)
+Lpk_chunk:
+    cmp x4, x7
+    csel x5, x4, x7, lo          // x5 = pixels in this chunk
+    sub x4, x4, x5
+    smstart sm
+    ptrue p0.b
+    ptrue p1.h
+    ptrue pn9.h
+    dup z31.h, w8
+    cmp x5, #64
+    b.lo Lpk_tail
+Lpk_loop:
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p0/z, [x3]
+    uunpklo z4.h, z0.b
+    uunpkhi z5.h, z0.b
+    ucvtf z4.h, p1/m, z4.h
+    ucvtf z5.h, p1/m, z5.h
+    fmul z4.h, p1/m, z4.h, z31.h
+    fmul z5.h, p1/m, z5.h, z31.h
+    st1h {z4.h, z5.h}, pn9, [x0]
+    uunpklo z6.h, z1.b
+    uunpkhi z7.h, z1.b
+    ucvtf z6.h, p1/m, z6.h
+    ucvtf z7.h, p1/m, z7.h
+    fmul z6.h, p1/m, z6.h, z31.h
+    fmul z7.h, p1/m, z7.h, z31.h
+    st1h {z6.h, z7.h}, pn9, [x1]
+    uunpklo z8.h, z2.b
+    uunpkhi z9.h, z2.b
+    ucvtf z8.h, p1/m, z8.h
+    ucvtf z9.h, p1/m, z9.h
+    fmul z8.h, p1/m, z8.h, z31.h
+    fmul z9.h, p1/m, z9.h, z31.h
+    st1h {z8.h, z9.h}, pn9, [x2]
+    add x0, x0, #128
+    add x1, x1, #128
+    add x2, x2, #128
+    add x3, x3, #256
+    sub x5, x5, #64
+    cmp x5, #64
+    b.hs Lpk_loop
+Lpk_tail:
+    cbz x5, Lpk_chunk_done
+    whilelo p2.b, xzr, x5
+    whilelo p3.h, xzr, x5
+    mov x6, #32
+    whilelo p4.h, x6, x5
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p2/z, [x3]
+    uunpklo z4.h, z0.b
+    uunpkhi z5.h, z0.b
+    ucvtf z4.h, p1/m, z4.h
+    ucvtf z5.h, p1/m, z5.h
+    fmul z4.h, p1/m, z4.h, z31.h
+    fmul z5.h, p1/m, z5.h, z31.h
+    st1h {z4.h}, p3, [x0]
+    st1h {z5.h}, p4, [x0, #1, mul vl]
+    uunpklo z6.h, z1.b
+    uunpkhi z7.h, z1.b
+    ucvtf z6.h, p1/m, z6.h
+    ucvtf z7.h, p1/m, z7.h
+    fmul z6.h, p1/m, z6.h, z31.h
+    fmul z7.h, p1/m, z7.h, z31.h
+    st1h {z6.h}, p3, [x1]
+    st1h {z7.h}, p4, [x1, #1, mul vl]
+    uunpklo z8.h, z2.b
+    uunpkhi z9.h, z2.b
+    ucvtf z8.h, p1/m, z8.h
+    ucvtf z9.h, p1/m, z9.h
+    fmul z8.h, p1/m, z8.h, z31.h
+    fmul z9.h, p1/m, z9.h, z31.h
+    st1h {z8.h}, p3, [x2]
+    st1h {z9.h}, p4, [x2, #1, mul vl]
+    add x0, x0, x5, lsl #1
+    add x1, x1, x5, lsl #1
+    add x2, x2, x5, lsl #1
+    add x3, x3, x5, lsl #2
+Lpk_chunk_done:
+    smstop sm
+    cbnz x4, Lpk_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lpk_ret:
+    ret
+
+// void dm_ssve_nchw_f16_delta_to_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba,
+//                                      const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+//                                      size_t npixels, uint32_t dz_max_f16_packed)
+// Fuses planar NCHW FP16 residual deltas onto base RGBA8 at 64 pixels/iter (SVL=64 B) via ld4b + FP16 clean
+// (|d| >= dz && |d| <= max_f16, rejecting NaN/Inf) + FMA(base + d * 255) + clamp [0,255] + round-to-even + st4b,
+// preserving source alpha A bit-exact. Handles arbitrary npixels and in-place dst == base. Saves d8-d15; ZA off.
+.macro DF_APPLY_CHAN ch_reg, d0_reg, d1_reg
+    fabs z10.h, p1/m, \d0_reg\().h
+    fcmge p2.h, p1/z, z10.h, z30.h
+    fcmle p2.h, p2/z, z10.h, z31.h
+    sel \d0_reg\().h, p2, \d0_reg\().h, z28.h
+    fabs z11.h, p1/m, \d1_reg\().h
+    fcmge p2.h, p1/z, z11.h, z30.h
+    fcmle p2.h, p2/z, z11.h, z31.h
+    sel \d1_reg\().h, p2, \d1_reg\().h, z28.h
+    uunpklo z10.h, \ch_reg\().b
+    uunpkhi z11.h, \ch_reg\().b
+    ucvtf z10.h, p1/m, z10.h
+    ucvtf z11.h, p1/m, z11.h
+    fmla z10.h, p1/m, \d0_reg\().h, z29.h
+    fmla z11.h, p1/m, \d1_reg\().h, z29.h
+    fmaxnm z10.h, p1/m, z10.h, z28.h
+    fmaxnm z11.h, p1/m, z11.h, z28.h
+    fminnm z10.h, p1/m, z10.h, z29.h
+    fminnm z11.h, p1/m, z11.h, z29.h
+    frintn z10.h, p1/m, z10.h
+    frintn z11.h, p1/m, z11.h
+    fcvtzu z10.h, p1/m, z10.h
+    fcvtzu z11.h, p1/m, z11.h
+    uzp1 \ch_reg\().b, z10.b, z11.b
+.endm
+
+    .globl _dm_ssve_nchw_f16_delta_to_rgba8
+    .p2align 4
+_dm_ssve_nchw_f16_delta_to_rgba8:
+    cbz x5, Ldf_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov w10, #0x1c19             // default dz_f16 = 0.004h
+    mov w11, #0x7bff             // default max_f16 = 65504.0h
+    cbz w6, Ldf_use_def
+    and w8, w6, #0xffff
+    lsr w9, w6, #16
+    cmp w9, #0
+    csel w9, w11, w9, eq
+    b Ldf_consts_ok
+Ldf_use_def:
+    mov w8, w10
+    mov w9, w11
+Ldf_consts_ok:
+    mov w11, #0x5bf8             // 255.0h
+    mov x7, #0x10000             // 65536 pixels (256 KiB RGBA out) per smstart/smstop chunk
+Ldf_chunk:
+    cmp x5, x7
+    csel x12, x5, x7, lo         // x12 = pixels in this chunk
+    sub x5, x5, x12
+    smstart sm
+    ptrue p0.b
+    ptrue p1.h
+    ptrue pn9.h
+    mov z28.d, #0                // 0.0h
+    dup z29.h, w11               // 255.0h
+    dup z30.h, w8                // dz_f16
+    dup z31.h, w9                // max_f16
+    cmp x12, #64
+    b.lo Ldf_tail
+Ldf_loop:
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p0/z, [x1]
+    ld1h {z4.h, z5.h}, pn9/z, [x2]
+    DF_APPLY_CHAN z0, z4, z5
+    ld1h {z6.h, z7.h}, pn9/z, [x3]
+    DF_APPLY_CHAN z1, z6, z7
+    ld1h {z8.h, z9.h}, pn9/z, [x4]
+    DF_APPLY_CHAN z2, z8, z9
+    st4b {z0.b, z1.b, z2.b, z3.b}, p0, [x0]
+    add x0, x0, #256
+    add x1, x1, #256
+    add x2, x2, #128
+    add x3, x3, #128
+    add x4, x4, #128
+    sub x12, x12, #64
+    cmp x12, #64
+    b.hs Ldf_loop
+Ldf_tail:
+    cbz x12, Ldf_chunk_done
+    whilelo p5.b, xzr, x12
+    whilelo p3.h, xzr, x12
+    mov x13, #32
+    whilelo p4.h, x13, x12
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p5/z, [x1]
+    ld1h {z4.h}, p3/z, [x2]
+    ld1h {z5.h}, p4/z, [x2, #1, mul vl]
+    DF_APPLY_CHAN z0, z4, z5
+    ld1h {z6.h}, p3/z, [x3]
+    ld1h {z7.h}, p4/z, [x3, #1, mul vl]
+    DF_APPLY_CHAN z1, z6, z7
+    ld1h {z8.h}, p3/z, [x4]
+    ld1h {z9.h}, p4/z, [x4, #1, mul vl]
+    DF_APPLY_CHAN z2, z8, z9
+    st4b {z0.b, z1.b, z2.b, z3.b}, p5, [x0]
+    add x0, x0, x12, lsl #2
+    add x1, x1, x12, lsl #2
+    add x2, x2, x12, lsl #1
+    add x3, x3, x12, lsl #1
+    add x4, x4, x12, lsl #1
+Ldf_chunk_done:
+    smstop sm
+    cbnz x5, Ldf_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Ldf_ret:
+    ret
+.purgem DF_APPLY_CHAN
+
 // void dm_ssve_deswizzle_gobs_sw2(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride)
 // Deswizzles num_gobs_x horizontal Switch 2 (NVN2) 512 B GOBs (64 B x 8 rows, spaced by gob_stride) into 8 linear rows
 // at dst_row0 + r*pitch (r = 0..7):

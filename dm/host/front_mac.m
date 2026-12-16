@@ -906,6 +906,7 @@ bool dm_setting_live(const char *env, const char *value) {
     if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }   // the Controller rows: the host's map replaced at once (pad_map.h)
     if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }   // as on the iPhone (front_ios.m): nvn_framegen.inc reads it once a second
     if (!strcmp(env, "DM_FRAMEGEN_MODE")) { if (value) LOG("front end: frame generation mode %s (in-game menu)", value); return true; }
+    if (!strcmp(env, "DM_SPATIAL_AUDIO")) { if (value) { dm_spatial_audio_set(value); LOG("front end: spatial audio %s (in-game menu)", value); } return true; }
     if (!strcmp(env, "DM_FULLSCREEN")) {
         if (value) {
             int want = strcmp(value, "0") != 0, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
@@ -925,6 +926,7 @@ const char *dm_setting_why(const char *env) {
     if (!g_win) return NULL;
     if (env && !strcmp(env, "DM_FRAMEGEN")) { char v[4]; int want = front_env_copy("DM_FRAMEGEN", v, sizeof v) && !strcmp(v, "1"); return front_setting_framegen_why(mtl_framegen_why(), want, "Mac"); }   // the row's status (front_setting.h)
     if (env && !strcmp(env, "DM_MOTION")) return front_setting_motion_why(env, dm_pad_map_motion_started_off(), !(dm_pad_map().flags & PAD_MAP_MOTION_OFF));
+    if (front_spatial_audio_env(env)) return front_setting_spatial_why(dm_spatial_audio_why(), "Mac");
     return front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 0);
 }
 // MetalFX upscaled at the last present: the menu leaves out the launcher's hint for the row

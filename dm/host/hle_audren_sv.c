@@ -30,6 +30,7 @@
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size);
 void dm_guest_thread_join(void *tt);
 void *dm_pcmout_open(int ch);
+__attribute__((weak)) void *dm_pcmout_open_sink(void) { return NULL; }
 void dm_pcmout_close(void *k);
 void dm_pcmout_start(void *k);
 int dm_pcmout_append(void *k, void *b);
@@ -79,8 +80,10 @@ typedef struct {
     _Atomic uint64_t frames, loud;
     unsigned red;                            // one-time red lines (bits)
     double up_pos; float up_last[2];         // the output's resampling to 48 kHz
+    float up_last_sink[8];                   // 8-channel sink resampling state (FL, FR, C, LFE, BL, BR, L_fold, R_fold)
     int16_t frame[FRAME_MAX * 2];
-    int16_t pcm[NBUF][FRAME_MAX * 3 * 2]; aout_buf bufs[NBUF];
+    int16_t frame_sink[FRAME_MAX * 8];
+    int16_t pcm[NBUF][FRAME_MAX * 3 * 8]; aout_buf bufs[NBUF];
 } sv_rnd;
 
 static int16_t rd16s(const uint8_t *p) { int16_t v; memcpy(&v, p, 2); return v; }
@@ -552,11 +555,9 @@ static void sv_effects(sv_rnd *r, int m, uint32_t id) {
 // One frame: voices into their mixes, sub mixes deepest first, the final mix through the device sink. dst: stereo, r->samples frames. A sink's parameter: +0 type (1 device,
 // 2 circular buffer), +1 in use, +4 node ID, the device's from +0x20 (SinkManager::UpdateSinkInParameter, sdk+0x15d6e0): its name, +0x120 input count, +0x124 six input buffers,
 // +0x12b down-mix parameters set, +0x12c the four (front, centre, LFE, back)
-static void sv_render(sv_rnd *r, int16_t *dst) {
-#pragma STDC FP_CONTRACT OFF
+static int sv_render_mixes(sv_rnd *r) {
     int S = r->samples;
-    memset(dst, 0, sizeof(int16_t) * 2 * (size_t)S);
-    if (!r->mb || r->nmix <= 0) return;
+    if (!r->mb || r->nmix <= 0) return -1;
     memset(r->mb, 0, sizeof(float) * (size_t)r->nmix * MIXBUF * (size_t)S);
     for (int i = 0; i < r->nvoice; i++) sv_voice_render(r, &r->voice[i]);
     int depth[64] = {0}, maxd = 0, fin = -1;
@@ -587,8 +588,23 @@ static void sv_render(sv_rnd *r, int16_t *dst) {
                 sv_mix_add(o, src, g, S);
             }
         }
-    if (fin < 0) return;
+    if (fin < 0) return -1;
     sv_effects(r, fin, 0);
+    return fin;
+}
+
+static inline int16_t sv_clamp_s16(float v) {
+    if (isnan(v)) v = 0.f;
+    float c = v > 32767.f ? 32767.f : v < -32768.f ? -32768.f : v;
+    return (int16_t)lrintf(c);
+}
+
+static void sv_render(sv_rnd *r, int16_t *dst) {
+#pragma STDC FP_CONTRACT OFF
+    int S = r->samples;
+    memset(dst, 0, sizeof(int16_t) * 2 * (size_t)S);
+    int fin = sv_render_mixes(r);
+    if (fin < 0) return;
     float fv = rdf(r->mix + (size_t)fin * MIX_IN); int fb = (int)rd32(r->mix + (size_t)fin * MIX_IN + 8);
     if (fb < 0) fb = 0;
     if (fb > MIXBUF) fb = MIXBUF;
@@ -654,6 +670,43 @@ static void sv_render(sv_rnd *r, int16_t *dst) {
             dst[2 * s + 1] = (int16_t)lrintf(rc);
         }
         break;   // the first device sink is the console's output
+    }
+}
+
+// 8-channel DeviceSink render: writes discrete [FL, FR, C, LFE, BL, BR] plus the pre-clamped stereo fold [L_fold, R_fold]
+// matching hle_audren.c (DM_AUDIO_SINK_CHANNELS == 8), enabling discrete 5.1 passthrough and Spatial Audio for SDK 1 audren:u games.
+static void sv_render_sink(sv_rnd *r, int16_t *dst8) {
+#pragma STDC FP_CONTRACT OFF
+    int S = r->samples;
+    memset(dst8, 0, sizeof(int16_t) * 8 * (size_t)S);
+    int fin = sv_render_mixes(r);
+    if (fin < 0) return;
+    float fv = rdf(r->mix + (size_t)fin * MIX_IN); int fb = (int)rd32(r->mix + (size_t)fin * MIX_IN + 8);
+    if (fb < 0) fb = 0;
+    if (fb > MIXBUF) fb = MIXBUF;
+    for (int k = 0; k < r->nsink; k++) {
+        const uint8_t *sk = r->sink + (size_t)k * SINK_IN;
+        if (!sk[1]) continue;
+        if (sk[0] != 1) { sv_red(r, 13, "a circular buffer sink is not filled", sk[0]); continue; }
+        int n = (int)rd32(sk + 0x120);
+        if (n < 1 || n > 6) continue;
+        const float *chp[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+        for (int c = 0; c < n; c++) chp[c] = sk[0x124 + c] < fb ? mb_of(r, fin, sk[0x124 + c]) : NULL;
+        float co[4] = {1.f, 0.707f, 0.251f, 0.707f};
+        if (sk[0x12b]) for (int c = 0; c < 4; c++) co[c] = rdf(sk + 0x12c + 4 * c);
+        for (int s = 0; s < S; s++) {
+            float ch[6] = {0};
+            for (int c = 0; c < n; c++) if (chp[c]) ch[c] = chp[c][s] * fv;
+            float L, R;
+            if (n == 1) { ch[1] = ch[0]; L = R = ch[0]; }
+            else if (n < 6) { L = ch[0]; R = ch[1]; }
+            else { L = ch[0] * co[0] + ch[2] * co[1] + ch[3] * co[2] + ch[4] * co[3]; R = ch[1] * co[0] + ch[2] * co[1] + ch[3] * co[2] + ch[5] * co[3]; }
+            int16_t *o = dst8 + (size_t)s * 8u;
+            for (int c = 0; c < 6; c++) o[c] = sv_clamp_s16(ch[c]);
+            o[6] = sv_clamp_s16(L);
+            o[7] = sv_clamp_s16(R);
+        }
+        break;
     }
 }
 
@@ -749,6 +802,28 @@ static void sv_to_48k(sv_rnd *r, int16_t *dst) {   // a renderer below 48 kHz (3
     r->up_pos = next_pos < 1e-12 ? 0.0 : next_pos;
     r->up_last[0] = r->frame[2 * (r->samples - 1)]; r->up_last[1] = r->frame[2 * (r->samples - 1) + 1];
 }
+static void sv_to_48k_sink(sv_rnd *r, int16_t *dst8) {
+    int n = sv_out_frames(r);
+    if (r->samples <= 0 || n <= 0) return;
+    if (r->rate == OUT_RATE) { memcpy(dst8, r->frame_sink, sizeof(int16_t) * 8 * (size_t)n); return; }
+    double base_pos = r->up_pos;
+    for (int k = 0; k < n; k++) {
+        double pos = base_pos + (double)k * r->rate / OUT_RATE;
+        int i = (int)pos;
+        if (i < 0) i = 0;
+        float f = (float)(pos - i);
+        int i0 = i > 0 ? (i - 1 < r->samples ? i - 1 : r->samples - 1) : 0;
+        int i1 = i < r->samples ? i : r->samples - 1;
+        for (int c = 0; c < 8; c++) {
+            float a = i == 0 ? r->up_last_sink[c] : r->frame_sink[8 * i0 + c];
+            float b = r->frame_sink[8 * i1 + c];
+            dst8[8 * k + c] = sv_clamp_s16(a + (b - a) * f);
+        }
+    }
+    double next_pos = base_pos + (double)n * r->rate / OUT_RATE - r->samples;
+    r->up_pos = next_pos < 1e-12 ? 0.0 : next_pos;
+    for (int c = 0; c < 8; c++) r->up_last_sink[c] = r->frame_sink[8 * (r->samples - 1) + c];
+}
 static int sv_frame_loud(const int16_t *frame, int n) {
     int k = 0;
     uint16_t loud = 0;
@@ -766,11 +841,13 @@ static int sv_target_inflight(void) {
 }
 static void sv_render_main(void *arg) {
     sv_rnd *r = arg;
-    void *out = dm_pcmout_open(2);
+    void *out = dm_pcmout_open_sink();
+    int use_sink = (out != NULL);
+    if (!out) out = dm_pcmout_open(2);
     aout_buf *free_list[NBUF]; int nfree = NBUF, n = sv_out_frames(r);
     for (int i = 0; i < NBUF; i++) { r->bufs[i] = (aout_buf){.ptr = r->pcm[i], .cap = sizeof r->pcm[i], .size = 0}; free_list[i] = &r->bufs[i]; }
     dm_pcmout_start(out);
-    LOG("audren:u: render thread started (%d Hz, %d samples per frame, paced by the output)", r->rate, r->samples);
+    LOG("audren:u: render thread started (%d Hz, %d samples per frame, %s, paced by the output)", r->rate, r->samples, use_sink ? "5.1+stereo sink" : "stereo");
     while (atomic_load(&r->open)) {
         int inflight = sv_target_inflight();
         while (NBUF - nfree >= inflight) {
@@ -783,13 +860,24 @@ static void sv_render_main(void *arg) {
         aout_buf *b = free_list[--nfree];
         pthread_mutex_lock(&r->mu);
         int started = r->started;
-        if (started) sv_render(r, r->frame); else memset(r->frame, 0, sizeof(int16_t) * 2 * (size_t)r->samples);
+        if (use_sink) {
+            if (started) sv_render_sink(r, r->frame_sink); else memset(r->frame_sink, 0, sizeof(int16_t) * 8 * (size_t)r->samples);
+        } else {
+            if (started) sv_render(r, r->frame); else memset(r->frame, 0, sizeof(int16_t) * 2 * (size_t)r->samples);
+        }
         pthread_mutex_unlock(&r->mu);
-        sv_to_48k(r, (int16_t *)b->ptr);
-        int loud = sv_frame_loud(r->frame, 2 * r->samples);
+        int loud;
+        if (use_sink) {
+            sv_to_48k_sink(r, (int16_t *)b->ptr);
+            loud = sv_frame_loud(r->frame_sink, 8 * r->samples);
+            b->size = (uint64_t)n * 16;
+        } else {
+            sv_to_48k(r, (int16_t *)b->ptr);
+            loud = sv_frame_loud(r->frame, 2 * r->samples);
+            b->size = (uint64_t)n * 4;
+        }
         uint64_t f = atomic_fetch_add(&r->frames, 1) + 1; if (loud) atomic_fetch_add(&r->loud, 1);
         if (f == 200 || f == 2000 || f % 12000 == 0) LOG("audren:u: %llu frames rendered, %llu of them not silent", (unsigned long long)f, (unsigned long long)atomic_load(&r->loud));
-        b->size = (uint64_t)n * 4;
         if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
         if (started) hle_signal_event_handle(r->ev_w);
     }
