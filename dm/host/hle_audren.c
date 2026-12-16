@@ -57,6 +57,8 @@ int dm_pcmout_append(void *k, void *b);
 void *dm_pcmout_released(void *k);
 void dm_pcmout_wait(void *k, int ms);
 #include "audio_io.h"   // DM_AUDIO_IO_MS: the blocks in flight
+#include "dm_gov.h"
+#include "dm_spin.h"
 
 // P_SIZE: bytes of the game's AudioRendererParameter copied before the two fields are changed. SDK 16's struct is 0x38 bytes; SDK 8's (Link's Awakening) has one more word,
 // its revision at +0x38: copying only 0x38 left the revision uninitialized and the SDK rejected it (CheckValidRevision, Result 0x499). The SDK reads only its own size of the copy
@@ -213,6 +215,34 @@ static void render_rt_end(void) {
     kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_STANDARD_POLICY, NULL, THREAD_STANDARD_POLICY_COUNT);
     if (kr != KERN_SUCCESS) LOG("[RED] audren: cannot restore render thread default policy (%d)", (int)kr);
 }
+static int audren_target_inflight(int base_inf, uint32_t *last_au, uint64_t *au_boost_until, uint64_t now) {
+    uint32_t cur_au = *last_au;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_telem_line_)
+#endif
+    {
+        cur_au = atomic_load_explicit(&dm_gov_telem_line_.audio_underruns, memory_order_relaxed);
+    }
+    if (cur_au != *last_au) {
+        *au_boost_until = now + 2000000000ull;
+        *last_au = cur_au;
+    }
+    if (dm_gov_shield_flags() != 0u || dm_thermal_fast() >= 2 || (*au_boost_until && now < *au_boost_until)) {
+        return base_inf + 2 <= NBUF ? base_inf + 2 : NBUF;
+    }
+    return base_inf;
+}
+static uint64_t audren_rt_comp_ns(uint64_t obs_ns) {
+    uint64_t comp_ns = obs_ns * 5ull / 2ull + 100000ull;
+    if (comp_ns < 250000ull) comp_ns = 250000ull;
+    if (comp_ns > 1000000ull) comp_ns = 1000000ull;
+    if (obs_ns <= 200000ull && dm_gov_is_active() &&
+        atomic_load_explicit(&dm_gov_ctrl_line_.rt_budget_delta_pct, memory_order_relaxed) <= -10 &&
+        comp_ns > 600000ull) {
+        comp_ns = 600000ull;
+    }
+    return comp_ns;
+}
 // The three load-time switches (Ocarina of Time's area loads: 88 ms of the output zero-padded behind one 102 ms render, NX18-X2.0 oot-load-hitch-2026-11-30.md section 3). Each is on
 // unless set to 0; read once (a test resets them to -1)
 static _Atomic int g_cq_free = -1, g_upd_rt = -1, g_wire = -1;   // the open reads all three before its render thread starts; atomic all the same (the render thread and the updates read them)
@@ -268,8 +298,37 @@ static void render_main(void *arg) {
     uint64_t next_exec = 0;
     int prefill = inflight;
     int rt = render_rt();
+    uint32_t last_au = 0;
+    uint64_t au_boost_until = 0;
+    uint64_t last_comp_ns = 1000000ull;
+    uint64_t next_rt_tune = 200;
     while (atomic_load(&a->open)) {
-        inflight = audio_io_blocks(dm_audio_io_frames());
+        int base_inf = audio_io_blocks(dm_audio_io_frames());
+        inflight = audren_target_inflight(base_inf, &last_au, &au_boost_until, now_ns());
+        uint64_t r_now = atomic_load_explicit(&a->renders, memory_order_relaxed);
+        if (rt && r_now >= next_rt_tune) {
+            pthread_mutex_lock(&a->render_mu);
+            uint64_t obs_ns = a->r_mx;
+            pthread_mutex_unlock(&a->render_mu);
+            next_rt_tune = r_now + 400;
+            if (obs_ns > 0) {
+                uint64_t comp_ns = audren_rt_comp_ns(obs_ns);
+                uint64_t diff = comp_ns > last_comp_ns ? comp_ns - last_comp_ns : last_comp_ns - comp_ns;
+                if (diff >= 100000ull) {
+                    mach_timebase_info_data_t tb;
+                    if (mach_timebase_info(&tb) == KERN_SUCCESS) {
+                        thread_time_constraint_policy_data_t p = {
+                            .period = (uint32_t)(5000000ull * tb.denom / tb.numer),
+                            .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
+                            .constraint = (uint32_t)(5000000ull * tb.denom / tb.numer),
+                            .preemptible = TRUE
+                        };
+                        if (thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS)
+                            last_comp_ns = comp_ns;
+                    }
+                }
+            }
+        }
         while (NBUF - nfree >= inflight) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
             aout_buf *b = dm_pcmout_released(out);
             if (b) { free_list[nfree++] = b; continue; }

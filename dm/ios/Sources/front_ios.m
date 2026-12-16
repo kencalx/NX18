@@ -16,6 +16,7 @@
 #include "pad_map.h"   // the Controls page's Controller rows, live from the in-game menu (dm_setting_live)
 #include "hle.h"
 #include "dm.h"
+#include "dm_gov.h"
 #include "front_drawable.h"   // DM_DRAWABLE_COUNT
 #include "state_report.h"   // the screen state for the system's performance traces
 #include "front_bright.h"   // the brightness lines and DM_BRIGHT_PROBE
@@ -748,6 +749,7 @@ static void front_ios_power_watch(void) {
     LOG("front end: thermal state %d, brightness %.2f, Low Power Mode %s", dm_thermal_now(), g_brightness, dm_low_power_now() ? "on" : "off");
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n;
+        dm_gov_note_os_memory_pressure(2);
         dm_gfx_pressure(2);
         if (dm_fs_memory_pressure) dm_fs_memory_pressure(2);
     }];
@@ -757,6 +759,7 @@ static void front_ios_power_watch(void) {
     dispatch_source_set_event_handler(mp, ^{
         unsigned long d = dispatch_source_get_data(mp);
         int level = d & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : d & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0;
+        dm_gov_note_os_memory_pressure(level);
         dm_gfx_pressure(level);
         if (level >= 1 && dm_fs_memory_pressure) dm_fs_memory_pressure(level);
     });

@@ -16,6 +16,8 @@
 // first device sink to stereo. Delay, reverb and biquad effects pass the dry signal (a red line names them); splitters are not followed (a red line). A guest thread renders one frame per
 // 5 ms output block, as hle_audren.c's render thread does, and signals the renderer's event after each frame while it is started.
 #include "hle.h"
+#include "dm_gov.h"
+#include "dm_spin.h"
 #include <math.h>
 #include <stdatomic.h>
 #if defined(__aarch64__)
@@ -33,7 +35,7 @@ void dm_pcmout_wait(void *k, int ms);
 size_t dm_audren_work_size(const uint8_t *p, uint32_t revision);   // hle_audren.c: the service's work buffer budget
 
 enum { HDR = 0x40, BEH_IN = 0x10, BEH_OUT = 0xb0, MP_IN = 0x20, MP_OUT = 0x10, CR_IN = 0x70, V_IN = 0x170, V_OUT = 0x10, FX_IN = 0xc0, FX_OUT = 0x10, MIX_IN = 0x930,
-       SINK_IN = 0x140, SINK_OUT = 0x20, PERF_IO = 0x10, PARAM = 0x34, MIXBUF = 24, FRAME_MAX = 1024, OUT_RATE = 48000, NBUF = 4 };
+       SINK_IN = 0x140, SINK_OUT = 0x20, PERF_IO = 0x10, PARAM = 0x34, MIXBUF = 24, FRAME_MAX = 1024, OUT_RATE = 48000, NBUF = 6 };
 enum { UNUSED_MIX = 0x7fffffff };
 // Voice parameter (the client's VoiceInfo from +0x40): +0x08 new, +0x09 in use, +0x0a play state (0 started, 1 stopped, 2 paused), +0x0b sample format (1 PCM8, 2 PCM16, 6 ADPCM),
 // +0x0c sample rate, +0x18 channel count, +0x1c pitch, +0x20 volume, +0x24 two biquad filters (+0 enabled), +0x48 ADPCM coefficients (16 s16), +0x58 mix ID, +0x5c splitter ID,
@@ -533,6 +535,9 @@ static int sv_frame_loud(const int16_t *frame, int n) {
     for (; k < n; k++) loud |= (uint16_t)frame[k];
     return loud != 0;
 }
+static int sv_target_inflight(void) {
+    return (dm_gov_shield_flags() != 0u || dm_thermal_fast() >= 2) ? NBUF : 4;
+}
 static void sv_render_main(void *arg) {
     sv_rnd *r = arg;
     void *out = dm_pcmout_open(2);
@@ -541,13 +546,14 @@ static void sv_render_main(void *arg) {
     dm_pcmout_start(out);
     LOG("audren:u: render thread started (%d Hz, %d samples per frame, paced by the output)", r->rate, r->samples);
     while (atomic_load(&r->open)) {
-        while (!nfree) {
+        int inflight = sv_target_inflight();
+        while (NBUF - nfree >= inflight) {
             aout_buf *b = dm_pcmout_released(out);
-            if (b) { free_list[nfree++] = b; break; }
+            if (b) { free_list[nfree++] = b; continue; }
             dm_pcmout_wait(out, 10);
             if (!atomic_load(&r->open)) break;
         }
-        if (!nfree) break;
+        if (NBUF - nfree >= inflight) break;
         aout_buf *b = free_list[--nfree];
         pthread_mutex_lock(&r->mu);
         int started = r->started;

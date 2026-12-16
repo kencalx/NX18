@@ -1660,7 +1660,7 @@ __attribute__((noinline)) static void fs_read_log_meter(uint64_t h, int64_t off,
 HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request(); h = FH_IN(h);
     if (!out) return RES_FAIL;
     if (!h || (sz && !buf)) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
-    size_t got = 0; int reprep = 0, fd = -1; int64_t base = 0;
+    size_t got = 0; int reprep = 0, fd = -1, noted_zstd = 0; int64_t base = 0;
     romfs_img *im = NULL;
     const img_ent *ent = NULL;
     if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
@@ -1682,6 +1682,7 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
             }
             if (zr < 0) return err_res("pread", "fd");
             got = (size_t)zr;
+            noted_zstd = 1;
         }
         goto read_done;
     }
@@ -1715,6 +1716,8 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         got += r;
     }
 read_done:
+    if (__builtin_expect(!noted_zstd && got >= (512u << 10) && (im || (h < sizeof g_ftxn && atomic_load_explicit(&g_ftxn[h], memory_order_relaxed) == 0)), 0))
+        dm_gov_note_zstd_read((uint64_t)got);
     *out = got;
     if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire) && g_fslog) fs_read_log_fslog(h, off, buf, got);
     if (g_flag.fs) fs_read_log_meter(h, off, got);

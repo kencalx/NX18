@@ -252,6 +252,12 @@ static inline int fg_has_dlss_capture(void) {
 static uint64_t g_fg_cap_skipped;
 enum { FG_IDLE_FRAMES = 300 };   // frames without a generated frame (the display link's) or without a capture (the submit thread's) before what they use goes: 10 s at 30 fps
 static uint64_t g_fg_idle_frames = FG_IDLE_FRAMES;   // t_framegen_dlss lowers it
+static inline uint64_t fg_idle_frames_limit(void) {
+    uint64_t lim = g_fg_idle_frames;
+    uint32_t av = dm_gov_avail_mb();
+    if (av > 0u && av < 2200u && lim > 60ull) lim = 60ull;
+    return lim;
+}
 static _Atomic int g_fg_fps30 = 1;   // link_sync: the 30 fps cap is in force, and not in variable-refresh fullscreen's 30 Hz fallback (1 until it says: the tests call no link_sync)
 static _Atomic int g_fg_captured;    // a capture was made this run: the game's upscaler gives generation its depth and motion (fg_keeps_60hz)
 // Whether an upscale is captured: not while generation steps aside for power, away from the 30 fps cap or in its variable-refresh fallback to the 30 Hz link (link_sync), or
@@ -933,9 +939,10 @@ static void fg_cap_idle(void) {
     uint64_t f = atomic_load(&g_cur_frame);
     if (f == g_fg_cap_idle_frame) return;   // one count a frame (a network may run more than once)
     g_fg_cap_idle_frame = f;
-    if (++g_fg_cap_idle_n != g_fg_idle_frames) return;
+    uint64_t lim = fg_idle_frames_limit();
+    if (++g_fg_cap_idle_n < lim) return;
     int n = 0; uint64_t b = fg_ring_release(g_fence + 1, &n);
-    if (n) MLOG("frame generation: no capture for %llu frames (%s): the capture ring's %d textures released (%.1f MB)", (unsigned long long)g_fg_idle_frames,
+    if (n) MLOG("frame generation: no capture for %llu frames (%s): the capture ring's %d textures released (%.1f MB)", (unsigned long long)g_fg_cap_idle_n,
                 atomic_load(&g_fg_power) == FG_THERMAL ? "heat or Low Power Mode" : atomic_load(&g_fg_power) == FG_BATTERY ? "Battery Saver" : atomic_load(&g_fg_power) == FG_OFF ? "turned off in game" : !fg_supported() ? "no MetalFX frame interpolator" : "no 30 fps cap on the 60 Hz link", n, b / 1048576.0);
 }
 
@@ -1817,7 +1824,7 @@ static void fg_idle_tick(void) {
     uint64_t n = atomic_fetch_add(&g_fg_idle, 1) + 1, r = atomic_load(&g_fg_trim_req);
     int req = r && r == atomic_load(&g_fg_gen_n) + 1;
     if (r && !req) atomic_compare_exchange_strong(&g_fg_trim_req, &r, 0);   // made before a generated frame: lapsed (a newer one the trim stores meanwhile stays)
-    if (n < g_fg_idle_frames && !req) return;
+    if (n < fg_idle_frames_limit() && !req) return;
     if (!fg_link_held()) { if (req) atomic_compare_exchange_strong(&g_fg_trim_req, &r, 0); return; }
     int64_t b = fg_link_release(); if (b < 0) return;   // a generated frame still on the GPU: at the next frame
     atomic_store(&g_fg_trim_req, 0);
@@ -2498,6 +2505,10 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             if ((dm_gov_rail_flags() & NX_GOV_RAIL_SUPPRESS_GPU_ML) != 0u) fg_thermal_eco = 1;
             if (me_have_prev && !fg_thermal_eco) {
                 int tight_120 = g_link_mode == 2 && g_lk_deadline > 0 && (g_lk_deadline - CACurrentMediaTime()) < 0.002;
+                if (!tight_120 && g_link_mode == 2 && dm_gov_is_active()) {
+                    int32_t m_us = dm_gov_present_margin_us();
+                    if (m_us != 0 && m_us < 1500) tight_120 = 1;
+                }
                 if (atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed)) {
                     atomic_fetch_add_explicit(&g_fg_ml_still_skips, 1, memory_order_relaxed);
                 } else if (tight_120) {
@@ -2508,7 +2519,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                     use_ml = 1;
                 }
             }
-            if (me_have_prev && fg_ane_active_wanted() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2) {
+            if (me_have_prev && fg_ane_active_wanted() && dm_gov_ane_admit(NX_GOV_ANE_CLIENT_FG) && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2) {
                 (void)fg_me_ensure_m1_ml((NSUInteger)me_w[1], (NSUInteger)me_h[1]);
                 (void)fg_ane_ensure_bufs();
             }
@@ -2579,7 +2590,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         [ce setComputePipelineState:g_fg_me_pso_pyr];
         [ce dispatchThreadgroups:MTLSizeMake((pw + 15) / 16, (ph + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         if (me_have_prev) {
-            const int ane_avail = fg_ane_active_wanted() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
+            const int ane_avail = fg_ane_active_wanted() && dm_gov_ane_admit(NX_GOV_ANE_CLIENT_FG) &&
+                                  atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
                                   g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_ensure_bufs();
             if (ane_avail) {
                 const int cut_now = in.reset || atomic_load_explicit(&g_fg_cut_reset, memory_order_relaxed);
@@ -2808,6 +2820,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         }
         if (keep_ane_in && keep_ane_out_p) {
             if (!f.error && !is_cut_fb && g_fg_ane_eval_q && g_fg_ane_model &&
+                dm_gov_ane_admit(NX_GOV_ANE_CLIENT_FG) &&
                 atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
                 atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == ane_gen_snap) {
                 int pslot = ane_pack_slot;

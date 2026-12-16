@@ -2,6 +2,9 @@
 // Register convention: inputs w1.. / outputs w0=Result, x1=value (GetInfo / SetHeapSize), consistent with the public Horizon ABI.
 #include "dm.h"
 #include "dm_line.h"
+#define dm_guest_file_trim_urgent dm_guest_file_trim_urgent_weak_decl_
+#include "dm_gov.h"
+#undef dm_guest_file_trim_urgent
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
@@ -337,11 +340,15 @@ __attribute__((weak)) void mtl_unwire_report(void) {}   // nvn_mtl.m's takes its
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *);
 #endif
+static inline int guest_file_should_defer(int disk_tight, unsigned defer_secs) {
+    return !disk_tight && defer_secs < 2u && dm_gov_shield_defer_sweeps();
+}
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize();
     const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
     char *vec = (g_gf_n && scan) ? malloc(g_reserve / pg + 1) : NULL;
     double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0, count_at = 0, every = GF_COUNT_NEAR, counts = 0;
+    unsigned sweep_due = 10, sweep_defer = 0, dirty_defer = 0;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
         sleep(1);
@@ -349,7 +356,6 @@ static void *guest_file_thread(void *arg) {
         void *arp = objc_autoreleasePoolPush();
 #endif
         struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
-        if (g_gf_n && sec % 10 == 0) guest_file_sweep();
         int fs_ok = 0;
         if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
         else {
@@ -360,13 +366,27 @@ static void *guest_file_thread(void *arg) {
         }
         double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
         unsigned was = every; every = guest_file_count_every(avail, (double)g_reserve, g_gf_min_free);
+        int disk_tight = g_gf_min_free && (!fs_ok || every == GF_COUNT_NEAR);
+        if (g_gf_n && sec >= sweep_due) {
+            if (guest_file_should_defer(disk_tight, sweep_defer)) {
+                sweep_defer++;
+            } else {
+                guest_file_sweep();
+                sweep_defer = 0;
+                sweep_due = sec + 10;
+            }
+        }
         // From the first second; then every `every` seconds, at once when the disk comes near the minimum (a burst of new dirty pages between two counts is what the margin's other
         // half is for), and before each DM_GUEST_FILE_SCAN scan, which reads the pages this count marks
         if (!count_at || sec - count_at >= every || every < was || (scan && sec % 30 == 0)) {
             int want_vec = scan && sec % 30 == 0;
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            dirty = (!want_vec || !g_gf_n || vec) ? guest_file_dirty(vec, pg, want_vec) : -1; count_at = sec; counts++;
-            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+            if (count_at && !want_vec && guest_file_should_defer(disk_tight, dirty_defer)) {
+                dirty_defer++;
+            } else {
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                dirty = (!want_vec || !g_gf_n || vec) ? guest_file_dirty(vec, pg, want_vec) : -1; count_at = sec; counts++; dirty_defer = 0;
+                clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+            }
         }
         double need = dirty > 0 ? dirty : 0, held = 0, room = avail - need;
         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
@@ -870,6 +890,19 @@ uint64_t dm_guest_file_trim(void) {
     uint64_t b0 = atomic_load(&g_gf_punched);
     guest_file_sweep();
     return atomic_load(&g_gf_punched) - b0;
+}
+// Urgent trim for critical memory pressure (Wave 57): when urgent != 0, run a second sweep pass
+// so newly released g_alias_rel pages are immediately aged and punched in one urgent call.
+uint64_t dm_guest_file_trim_urgent(int urgent);
+uint64_t dm_guest_file_trim_urgent(int urgent) {
+    if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire) || !g_gf_n) return 0;
+    uint64_t b0 = atomic_load(&g_gf_punched);
+    uint64_t r = dm_guest_file_trim();
+    if (urgent != 0) {
+        guest_file_sweep();
+        r = atomic_load(&g_gf_punched) - b0;
+    }
+    return r;
 }
 // The files' pages under [p, p + n) asked for ahead (F_RDADVISE): the kernel reads what is not in memory into the file cache and returns before the reads complete. Nothing is mapped,
 // wired or dirtied (a mapped page that comes in this way stays clean), and a hole reads as a clean zero page. For a shared buffer over the files about to join the residency set (nvn_mtl.m

@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #define DM_LOG_IMPL   // dm_log is defined here, not by dm.h's weak definition
 #include "dm.h"
+#include "dm_gov.h"
 
 int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
 extern uintptr_t dm_guest_as_base __attribute__((weak));
@@ -33,8 +34,10 @@ __attribute__((weak)) size_t dm_guest_as_size = 0;
 static pthread_key_t g_bs_key;
 static pthread_once_t g_bs_once = PTHREAD_ONCE_INIT;
 static _Thread_local uintptr_t t_bs_top;
+static _Thread_local uint32_t t_bs_trim_ep;
 static void bs_free(void *top) {
     t_bs_top = 0;
+    t_bs_trim_ep = 0;
     if (top) munmap((uint8_t *)top - BS_SIZE - BS_GUARD, BS_SIZE + BS_GUARD);
 }
 static void bs_init(void) { if (pthread_key_create(&g_bs_key, bs_free)) die("big stack pthread_key_create"); }
@@ -50,7 +53,21 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
     } else {
         if (!dm_guest_as_contains(sp)) return 0;
     }
-    if (cached) return cached;
+    if (cached) {
+#ifndef NX_DM_GOV_STRONG
+        if (&dm_gov_ctrl_line_)
+#endif
+        {
+            uint32_t ep = atomic_load_explicit(&dm_gov_ctrl_line_.trim_epoch, memory_order_relaxed);
+            if (__builtin_expect(ep != t_bs_trim_ep, 0)) {
+                t_bs_trim_ep = ep;
+                if (atomic_load_explicit(&dm_gov_ctrl_line_.trim_tier, memory_order_relaxed) >= 2u) {
+                    (void)madvise((void *)(cached - BS_SIZE), BS_SIZE - 65536u, MADV_FREE_REUSABLE);
+                }
+            }
+        }
+        return cached;
+    }
     pthread_once(&g_bs_once, bs_init);
     uint8_t *top = pthread_getspecific(g_bs_key);
     if (!top) {
@@ -61,6 +78,12 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
         pthread_setspecific(g_bs_key, top);
     }
     t_bs_top = (uintptr_t)top;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_ctrl_line_)
+#endif
+    {
+        t_bs_trim_ep = atomic_load_explicit(&dm_gov_ctrl_line_.trim_epoch, memory_order_relaxed);
+    }
     return (uintptr_t)top;
 }
 

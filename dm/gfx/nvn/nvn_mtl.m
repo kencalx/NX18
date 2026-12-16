@@ -4880,6 +4880,12 @@ static void vk_sweep(void);
 static void vc_stat(void);
 static void tex_ane_drain_ready(void);
 static void pr_memo_reset(void);
+static int tu_low_or_burst(void);
+static inline int gov_mem_tight_now(void) {
+    if (!dm_gov_is_active()) return 0;
+    uint32_t av = dm_gov_avail_mb();
+    return (av > 0u && av < 2200u && dm_gov_fp_slope_mb() >= 20) || dm_gov_rec_free_cap(64) <= 32;
+}
 void mtl_sub_begin(void) {
     mtl_init(); g_sub_serial++; g_seg = 0; seg_clk_put(g_sclk); g_sclk = NULL; g_fb_tiled_bar = 0; pr_memo_reset();
     if (g_sparse_kept) { g_sparse_kept = 0; nvn_dirty_tick(); }
@@ -4895,7 +4901,8 @@ void mtl_sub_begin(void) {
     pm_tick();   // after tu_tick, which reads the headroom (g_tu_low)
     glog_tick();   // steady-state DMSH_GMEM_LOG_FC compile-out (59/60 frames once gmem_log is stable)
     up_trim();
-    up_unwire_sweep(1);   // pools only texture uploads read leave the residency set (DM_NVN_UNWIRE_UP); before g_sub_open and any lookup of this submission
+    if (atomic_load_explicit(&g_mp_cur, memory_order_relaxed) || tu_low_or_burst() || gov_mem_tight_now() || !dm_gov_shield_defer_sweeps())
+        up_unwire_sweep(1);   // pools only texture uploads read leave the residency set (DM_NVN_UNWIRE_UP); before g_sub_open and any lookup of this submission
     res_trickle();   // addressed pools ahead of the raw memory table (DM_NVN_RES_TRICKLE_MB)
     pkg_spare_trim();
     tex_ane_drain_ready();
@@ -9619,7 +9626,12 @@ static uint64_t up_pool_cap(void) {
         if (e && *e) MLOG("upload staging pool: %lld MB (DM_NVN_STAGE_POOL_MB%s)", mb, mb ? "" : "=0: temporary staging blocks are freed after each batch, as before");
         g_up_pool_cap = (int64_t)mb << 20;
     }
-    return (uint64_t)g_up_pool_cap;
+    uint64_t cap = (uint64_t)g_up_pool_cap;
+    if (cap > UP_BLOCK_SIZE && gov_mem_tight_now()) {
+        cap >>= 1;
+        if (cap < UP_BLOCK_SIZE) cap = UP_BLOCK_SIZE;
+    }
+    return cap;
 }
 static int up_pool_low(uint64_t extra) { uint64_t a = g_rh_avail ? g_rh_avail() : 0; return a && a < extra + UP_POOL_MARGIN; }   // the headroom is under extra + 1 GB
 static int up_pool_put(id<MTLBuffer> b) {   // the batch's feedback handler (the GPU is done with b): 1 kept, still resident; 0 the caller retires it
@@ -9946,16 +9958,20 @@ static void up_unwire_sweep(int idle_rule) {
     int on = g_unw_mode && sw_on(g_unw_mode);
     if (!on && !g_unw_measure) return;
     uint64_t now = unw_now(), t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (idle_rule && !g_unw_stress) { if (g_unw_last_at && now - g_unw_last_at < UNW_EVERY_NS) return; }
+    if (idle_rule && !g_unw_stress) {
+        if (!atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && !gov_mem_tight_now() && dm_gov_shield_defer_sweeps()) return;
+        if (g_unw_last_at && now - g_unw_last_at < UNW_EVERY_NS) return;
+    }
     g_unw_last_at = now;
     if (g_unw_stress) idle_rule = 0;
+    uint64_t unw_idle_ns = gov_mem_tight_now() ? 1000000000ull : (uint64_t)UNW_IDLE_NS;
     unsigned w = up_back_floor();
     int n = 0; uint64_t bytes = 0;
     mu_lock();
     for (int i = 0; i < g_npool && (!on || (n < UNW_MAX_POOLS && bytes < UNW_MAX_BYTES)); i++) {   // =m counts them all
         pool_ent *p = &g_pools[i];
         if (!p->res || !p->n_tex_reads || p->n_other || p->sticky || p->reach == REACH_WHOLE) continue;
-        if (p->up_seq > w || now < p->ev_hold || (idle_rule && now - p->up_ns < UNW_IDLE_NS)) continue;
+        if (p->up_seq > w || now < p->ev_hold || (idle_rule && now - p->up_ns < unw_idle_ns)) continue;
         if (g_nbig && big_of(p->lo) >= 0) continue;
         if (addr_meets(p->lo, p->hi) && (g_gmem_buf != nil || idle_rule)) continue;   // addressed: keep while idle or once a raw table exists; pressure sweeps (idle_rule==0) may unwire U2 before any raw table is built
         if (gsb_held((const void *)p->lo, p->hi - p->lo)) continue;
@@ -17455,6 +17471,7 @@ static void tex_idle_commit(void) {   // mtl_sub_commit, submit thread, before t
     int backoff = !want && want_f && g_tidle_foot_last && ns - g_tidle_foot_last < g_tidle_foot_every;   // backing off (tidle_foot_backoff)
     int for_press = !want && (!want_f || backoff) && by_press && (!g_tidle_press_at || ns - g_tidle_press_at >= TIDLE_PRESS_NS);
     if (backoff && !for_press) return;
+    if (!want && !for_press && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && dm_gov_shield_defer_sweeps()) return;
     uint32_t ds = g_tidle_ds;
     if (for_press) { g_tidle_press_at = ns; want_f = 0; want = UINT64_MAX; if (ds < TIDLE_PRESS_DS) ds = TIDLE_PRESS_DS; }
     if (now <= ds || (!want && !want_f)) return;
@@ -23907,11 +23924,12 @@ static int compact_ready(void) {
     return late != 1 && late != 2 && !atomic_load(&g_pre_running) && !atomic_load(&g_psg.watching);
 }
 static const char *compact_hold(void) {   // why the captures wait now, or NULL
-    static const char *why[] = {NULL, "the device is warm or hot (thermal state fair, serious or critical)", "Low Power Mode is on", "the app is in the background"};
+    static const char *why[] = {NULL, "the device is warm or hot (thermal state fair, serious or critical)", "Low Power Mode is on", "the app is in the background", "Bowser governor is precooling or shielding a compile/traversal burst"};
     if (g_cpass_hold_test >= 0) return why[g_cpass_hold_test & 3];
     os_unfair_lock_lock(&g_mark_lock); int bg = g_mark_bg; os_unfair_lock_unlock(&g_mark_lock);
     if (bg) return why[3];
     if (nx_thermal_fast() >= 1) return why[1];
+    if (dm_gov_is_precooling() || (dm_gov_shield_flags() & (NX_GOV_SHIELD_BURST_BOOST | NX_GOV_SHIELD_COMPILE_STORM)) != 0u) return why[4];
     NSProcessInfo *pi = NSProcessInfo.processInfo;
     return pi.thermalState >= NSProcessInfoThermalStateFair ? why[1] : pi.lowPowerModeEnabled ? why[2] : NULL;
 }
@@ -25022,7 +25040,15 @@ enum { POOL_SPARES = 16, POOL_SPARES_MAX = 64 };
 typedef struct { __strong id<MTLBuffer> buf; uint64_t fence, build, lpos; int k; void *cpu; size_t len; } pool_spare;   // k: the table (g_psnap) of build whose state at log position lpos it holds; -1 none
 static pool_spare g_pool_spare[POOL_SPARES_MAX]; static int g_npool_spare; static uint64_t g_pool_made, g_pool_reused, g_pool_dropped; static size_t g_pool_spare_bytes;
 static int g_pool_spares = -1;   // how many are kept: POOL_SPARES, or POOL_SPARES_MAX with replay_spares (a unit test may set it directly)
-static int pool_spares(void) { if (g_pool_spares < 0) g_pool_spares = nvn_replay_spares() ? POOL_SPARES_MAX : POOL_SPARES; return g_pool_spares; }
+static int pool_spares(void) {
+    if (g_pool_spares < 0) g_pool_spares = nvn_replay_spares() ? POOL_SPARES_MAX : POOL_SPARES;
+    int cap = g_pool_spares;
+    if (cap > 1 && gov_mem_tight_now()) {
+        cap >>= 1;
+        if (cap < 1) cap = 1;
+    }
+    return cap;
+}
 // Patches: into a spare of their own table, the entries that took, copied whole because the table had no spare of its own, none finished or the log had moved past them; the time they took
 static uint64_t g_stat_pool_replayed, g_stat_pool_replay_n, g_stat_pool_copied[3], g_stat_pool_take_ns;
 static int spare_live(const pool_spare *s) { return s->k >= 0 && g_plog[s->k].build == s->build; }
@@ -25998,7 +26024,16 @@ static void pm_tick(void) {   // the submit thread, at each submission's start
 // A background build of a variant may start: at most PM_KICKS a submission, and PM_INFLIGHT not built yet in all. They share the background queues (pp_bg_queue) with the draws' own
 // builds (pso_pend_demand) and the predictions, and a game's first frames without marks ask for some hundred a frame (Ocarina of Time: about 25 submissions); unbounded, those
 // would wait behind them. A draw refused here keeps the twin and asks again at a later draw
-static int pm_kick_ok(void) { if (g_pm_kicks >= PM_KICKS || atomic_load_explicit(&g_pm_inflight, memory_order_relaxed) >= PM_INFLIGHT) return 0; g_pm_kicks++; g_pm_kick_n++; return 1; }
+static int pm_kick_ok(void) {
+    uint32_t max_kicks = PM_KICKS, max_inflight = PM_INFLIGHT;
+    if ((dm_gov_shield_flags() & NX_GOV_SHIELD_COMPILE_STORM) != 0u || dm_gov_is_precooling()) {
+        max_kicks = 2u;
+        max_inflight = 2u;
+    }
+    if (g_pm_kicks >= max_kicks || atomic_load_explicit(&g_pm_inflight, memory_order_relaxed) >= max_inflight) return 0;
+    g_pm_kicks++; g_pm_kick_n++;
+    return 1;
+}
 // Steady-state DMSH_GMEM_LOG_FC (219) frame policy: compile out gmem_log atomic write marks on 59/60 frames once g_gml_stable >= 32
 // and gmem_gen_now() has not changed since the last sampled frame. Sampled frames (every 60th, or after pool-table change) run with marks live.
 enum { GML_LOG_OFF_STABLE = 32, GML_LOG_SAMPLE_EVERY = 60 };
@@ -36822,6 +36857,7 @@ static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
                  kind == 2 ? "scRGB float" : "HDR10 PQ/BT.2020", (unsigned long)src_pf, (double)hr);
         return kind == 2 ? -(100.0f + hr) : -hr;
     }
+    hr = dm_gov_edr_headroom_cap(hr, 0);
     return hr;
 }
 #if __has_include("nvn_autohdr.inc")
@@ -37646,6 +37682,30 @@ static uint64_t up_mfx_trim(int level, uint64_t fence) {
         if (g_up_tmfx.out) { bytes += g_up_tmfx.out.allocatedSize; if (use_cur) defer_obj_release(g_up_tmfx.out); else defer_obj_at(g_up_tmfx.out, 0, fence); }
         if (g_up_tmfx.sc) { if (use_cur) defer_obj_release(g_up_tmfx.sc); else defer_obj_at(g_up_tmfx.sc, 0, fence); }
         g_up_tmfx = (up_mfx_temp_scaler){0};
+    }
+    return bytes;
+}
+// Bowser Tier 1 (TRIM_FOOT): keep the single most-recently-used spatial scaler slot alive and retire all other populated slots behind fence.
+static uint64_t up_mfx_trim_lru(uint64_t fence) {
+    if (atomic_load(&g_sub_open)) return 0;
+    int best = -1;
+    for (int i = 0; i < UP_MFX_SCALERS; i++) {
+        const up_mfx_scaler *e = &g_up_mfx[i];
+        if (!e->sc && !e->in && !e->out && !e->read && !e->refused) continue;
+        if (best < 0 || e->used > g_up_mfx[best].used) best = i;
+    }
+    if (best < 0) return 0;
+    uint64_t bytes = 0;
+    int use_cur = fence > g_fence;
+    for (int i = 0; i < UP_MFX_SCALERS; i++) {
+        if (i == best) continue;
+        up_mfx_scaler *e = &g_up_mfx[i];
+        if (!e->sc && !e->in && !e->out && !e->read && !e->refused) continue;
+        if (e->read && e->read != e->out) { if (use_cur) defer_obj_unref(e->read); else defer_obj_at(e->read, 1, fence); }
+        if (e->in) { bytes += e->in.allocatedSize; if (use_cur) defer_obj_release(e->in); else defer_obj_at(e->in, 0, fence); }
+        if (e->out) { bytes += e->out.allocatedSize; if (use_cur) defer_obj_release(e->out); else defer_obj_at(e->out, 0, fence); }
+        if (e->sc) { if (use_cur) defer_obj_release(e->sc); else defer_obj_at(e->sc, 0, fence); }
+        *e = (up_mfx_scaler){0};
     }
     return bytes;
 }
@@ -39108,6 +39168,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     uint64_t btane = tex_ane_trim_all(level);
     (void)dlss_trim(level >= 3);
     uint64_t bup_mfx = !foot ? up_mfx_trim(level, fence) : 0;   // retire cached MetalFX NDSR spatial/temporal scalers and scratch textures
+    if (foot) bup_mfx = up_mfx_trim_lru(fence);   // Bowser Tier 1 (TRIM_FOOT): keep MRU-1 spatial scaler, retire stale slots behind fence
     uint64_t bndve = ndve_trim(level, fence);
     if (level >= 3 || (level >= 2 && !autohdr_neural_wanted()) || !autohdr_neural_wanted())
         autohdr_neural_trim(level >= 3);
@@ -39370,6 +39431,14 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
         pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; if (ticket > g_present_alloc_done[alloc_i]) g_present_alloc_done[alloc_i] = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done);
         present_gpu_note(f.GPUEndTime - f.GPUStartTime, kind); pthread_mutex_unlock(&g_pq_mu);
         if (fg_on()) fg_paced(target_ts, f.GPUEndTime, 0);   // frame generation's pacing of every picture (nvn_framegen.inc)
+        else if (target_ts > 0 && f.GPUEndTime > 0) {
+            double margin_us_d = (target_ts - f.GPUEndTime) * 1e6;
+            if (isfinite(margin_us_d)) {
+                if (margin_us_d > 64000.0) margin_us_d = 64000.0;
+                else if (margin_us_d < -64000.0) margin_us_d = -64000.0;
+                dm_gov_note_present_margin_us((int32_t)llround(margin_us_d), 0u);
+            }
+        }
         present_crop_line();
         fb_out();
     }];

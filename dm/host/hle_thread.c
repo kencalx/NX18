@@ -668,6 +668,17 @@ static thr_t *thr_alloc(void) {
     return (thr_t *)p;
 }
 static _Atomic uint64_t g_hspin_ns;
+static _Thread_local uint32_t t_spin_waste_ns;
+static inline void thr_note_spin_waste(uint64_t dt_ns) {
+    if (!dt_ns) return;
+    uint64_t acc = (uint64_t)t_spin_waste_ns + (dt_ns > 100000000ull ? 100000000ull : dt_ns);
+    if (acc >= 65536ull) {
+        dm_gov_note_spin_waste_us((uint32_t)(acc / 1000ull));
+        t_spin_waste_ns = 0;
+    } else {
+        t_spin_waste_ns = (uint32_t)acc;
+    }
+}
 static void hand_spin(thr_t *busy, uint64_t end) {
     uint64_t gen = atomic_load_explicit(&busy->hand_gen, memory_order_acquire), t0 = now_ns();
     busy->refs++;   // pinned: thr_free waits for the last reference (thr_put)
@@ -696,7 +707,10 @@ static void hand_spin(thr_t *busy, uint64_t end) {
             for (int i = 0; i < 16; i++) __asm__ volatile("yield");
         }
     }
-    atomic_fetch_add_explicit(&g_hspin_ns, now_ns() - t0, memory_order_relaxed);
+    uint64_t dt = now_ns() - t0;
+    atomic_fetch_add_explicit(&g_hspin_ns, dt, memory_order_relaxed);
+    if (atomic_load_explicit(&busy->hand_gen, memory_order_acquire) == gen)
+        thr_note_spin_waste(dt);
     g_lock();
 }
 int dm_yield_to_core_peers(int all) {
@@ -1025,6 +1039,7 @@ static void wait_ov_set(thr_t *t, thr_t *owner) {   // Holding G
 }
 static void prod_hint_boost(thr_t *t, uint64_t key, int64_t wait_ns) {   // Holding G
     if (!g_qos_map || !g_lock_qos_sync || wait_ns == 0 || t->qos < (uint32_t)QOS_CLASS_USER_INTERACTIVE) return;
+    if (dm_thermal_fast() >= 2 || dm_gov_is_precooling()) return;
     unsigned i = prod_hint_slot(key);
     thr_t *sig = g_prod_hint[i].key == key ? g_prod_hint[i].sig : NULL;
     if (sig && sig != t && !sig->exited && sig->pt && sig->qos < (uint32_t)QOS_CLASS_USER_INITIATED && thr_runnable(sig))
@@ -2021,17 +2036,20 @@ static void ystorm_sleep(thr_t *me, uint64_t ns) {
 // Needs the tight-run tracking (DM_YIELD_STORM count or sleep, the default count; =0 turns parks off as well). Counted per thread for the power line's top yielders
 // ("parks P, woken W, T ms"). DM_YIELD_PARK unset, empty, 1 or on: from 50 µs into a tight run, up to 50 µs a park; =<cap µs>:<start µs> sets both; 0 / off: the yield path as before
 static _Atomic uint64_t g_pk_start = NX_DEF_PK_START_NS, g_pk_cap = 50000;
+DM_LINE(_Atomic int, g_pk_cap_custom);
+#define g_pk_cap_custom (g_pk_cap_custom_line_.g_pk_cap_custom)
 static pthread_mutex_t g_pk_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static void park_init(void) {
     pthread_mutex_lock(&g_pk_init_mu);
     if (atomic_load_explicit(&g_pk_mode, memory_order_acquire) >= 0) { pthread_mutex_unlock(&g_pk_init_mu); return; }
-    const char *e = getenv("DM_YIELD_PARK"); int mode = 1; uint64_t start = NX_DEF_PK_START_NS, cap = 50000;
+    const char *e = getenv("DM_YIELD_PARK"); int mode = 1, cap_custom = 0; uint64_t start = NX_DEF_PK_START_NS, cap = 50000;
     if (!e || !*e || !strcmp(e, "1") || !strcmp(e, "on")) mode = 1;
     else if (!strcmp(e, "0") || !strcmp(e, "off")) mode = 0;
-    else if (strchr(e, ':') && atoll(e) > 0 && strchr(e, ':')[1] >= '0' && strchr(e, ':')[1] <= '9') { mode = 1; cap = (uint64_t)atoll(e) * 1000; start = (uint64_t)atoll(strchr(e, ':') + 1) * 1000; }
+    else if (strchr(e, ':') && atoll(e) > 0 && strchr(e, ':')[1] >= '0' && strchr(e, ':')[1] <= '9') { mode = 1; cap = (uint64_t)atoll(e) * 1000; start = (uint64_t)atoll(strchr(e, ':') + 1) * 1000; cap_custom = 1; }
     else LOG("[RED] DM_YIELD_PARK=%s: not 0, 1, on, off or <cap µs>:<start µs>; on, as the default", e);
     if (mode) LOG("DM_YIELD_PARK: from %llu µs into a tight run of yields, each yield parks until another guest thread makes progress, at most %llu µs", (unsigned long long)(start / 1000), (unsigned long long)(cap / 1000));
     atomic_store_explicit(&g_pk_start, start, memory_order_relaxed); atomic_store_explicit(&g_pk_cap, cap, memory_order_relaxed);
+    atomic_store_explicit(&g_pk_cap_custom, cap_custom, memory_order_relaxed);
     atomic_store_explicit(&g_pk_mode, mode, memory_order_release);
     pthread_mutex_unlock(&g_pk_init_mu);
 }
@@ -2051,6 +2069,17 @@ static int park_check(thr_t *me, uint64_t y0, int clock) {
     return 1;
 }
 static int park_wait(_Atomic uint32_t *w, uint32_t v, uint64_t ns) { return os_sync_wait_on_address_with_timeout((void *)w, v, sizeof *w, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, ns); }
+static inline uint64_t park_cap_ns_for(const thr_t *me) {
+    uint64_t cap_ns = atomic_load_explicit(&g_pk_cap, memory_order_relaxed);
+    if (me && me->pk_bg && dm_gov_is_active() && !atomic_load_explicit(&g_pk_cap_custom, memory_order_relaxed)) {
+        int32_t q8 = atomic_load_explicit(&dm_gov_ctrl_line_.spin_q8, memory_order_relaxed);
+        if (q8 < 0) q8 = 0;
+        if (q8 > 256) q8 = 256;
+        uint64_t cap_us = 50ull + ((uint64_t)(256 - q8) * 100ull) / 256ull;
+        cap_ns = cap_us * 1000ull;
+    }
+    return cap_ns;
+}
 static void park_yield(thr_t *me) {
     uint64_t t0 = now_ns();
     barrier_rescue_try(me, t0);
@@ -2059,7 +2088,7 @@ static void park_yield(thr_t *me) {
     THR_STAT_ADD(me->npark, 1); me->sleeping = 1;
     atomic_fetch_add(ps, 1);
     atomic_fetch_add_explicit(&dm_fast_svc_slow, 1u, memory_order_seq_cst);
-    park_wait(pw, me->pk_v, atomic_load_explicit(&g_pk_cap, memory_order_relaxed));   // returns at once if the word moved since the snapshot; EINTR and a spurious return are a shorter park
+    park_wait(pw, me->pk_v, park_cap_ns_for(me));   // returns at once if the word moved since the snapshot; EINTR and a spurious return are a shorter park
     atomic_fetch_sub_explicit(&dm_fast_svc_slow, 1u, memory_order_release);
     atomic_fetch_sub(ps, 1);
     me->sleeping = 0;
@@ -2233,10 +2262,16 @@ static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
         return 1;
     }
     uint64_t dl = dm_cntvctss() + ticks;
+    int timed_out = 0;
     for (;;) {
         uint32_t wcur = dm_wfe_once32(pword, snap, dl);
-        if (wcur != snap || dm_cntvctss() >= dl) {
+        if (wcur != snap) {
             if (me) me->pk_v = wcur;
+            break;
+        }
+        if (dm_cntvctss() >= dl) {
+            if (me) me->pk_v = wcur;
+            timed_out = 1;
             break;
         }
     }
@@ -2244,6 +2279,7 @@ static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
         atomic_fetch_sub_explicit(&g_pk_reg, 1, memory_order_relaxed);
         atomic_fetch_sub_explicit(&dm_fast_svc_slow, 1u, memory_order_release);
     }
+    if (timed_out) thr_note_spin_waste(wait_ns);
     return 1;
 #else
     (void)me;
@@ -2253,14 +2289,18 @@ static inline int wfet_wait_progress_ns(thr_t *me, uint64_t wait_ns) {
 }
 static inline int short_sleep_wfet(thr_t *me, int64_t short_ns) {
     if (short_ns < SHORT_WFET_MIN_NS || !me || me->ys_n < 2 || !yield_wfet_on()) return 0;
-    uint64_t wait_ns = (uint64_t)short_ns < SHORT_WFET_CAP_NS ? (uint64_t)short_ns : SHORT_WFET_CAP_NS;
+    uint64_t cap_ns = dm_spin_scale_thermal(SHORT_WFET_CAP_NS);
+    if (!cap_ns) return 0;
+    uint64_t wait_ns = (uint64_t)short_ns < cap_ns ? (uint64_t)short_ns : cap_ns;
     if (!wfet_wait_progress_ns(me, wait_ns)) return 0;
     atomic_fetch_add_explicit(&g_short_wfet_n, 1, memory_order_relaxed);
     return 1;
 }
 static inline int barrier_spin_wfet(thr_t *me) {
     if (!me || !ystorm_mode() || me->ys_n < 3 || !yield_wfet_on()) return 0;
-    if (!wfet_wait_progress_ns(me, BARRIER_WFET_NS)) return 0;
+    uint64_t wait_ns = dm_spin_scale_thermal(BARRIER_WFET_NS);
+    if (!wait_ns) return 0;
+    if (!wfet_wait_progress_ns(me, wait_ns)) return 0;
     atomic_fetch_add_explicit(&g_barrier_wfet_n, 1, memory_order_relaxed);
     return 1;
 }
@@ -2686,7 +2726,10 @@ static void sleep_precise(uint64_t dl) {
         uint64_t now = now_ns();
         if (now + SP_NEAR_NS < dl) sp_step(dl - now);
     } else {
-        if (sp_mode() && sp_on()) {
+        int mode = sp_mode();
+        int use_one = (mode && sp_on()) ||
+                      (mode == 0 && !hi_qos && dm_gov_is_active() && (dm_thermal_fast() >= 1 || dm_gov_is_precooling()));
+        if (use_one) {
             if (t_sp_loop) t_sp_loop--;
             else { uint64_t now = now_ns(); if (now + SP_NEAR_NS < dl && (one = sp_one(dl, now))) atomic_fetch_add_explicit(&g_sp_one_calls, 1, memory_order_relaxed); }
         }

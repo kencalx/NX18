@@ -1,12 +1,12 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "adfd7831336b303a0a8ccba7d860a7d2d88e6595565bb3f559943a83acdcc54c",
+ "profile_sha256": "207b6917e1b31b19a3d2ef6315812cd4176f591e97ffe9e49623ca533f0b0dd9",
  "trained": "2026-12-16",
- "source_commit": "42fabe8a18fa0aa9eb684118d6b809cc9cad6472",
+ "source_commit": "aec503191ebc54504e5129ffdbd3ac4e89c931c1",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W56 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W56 host, t_nvn exit 0 + t_chain_cut bp_now fix); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W57 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W57 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
@@ -14,5 +14,5 @@
  "synthetic_weight": 10,
  "chain": "11bca9517dae",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 56 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 56 Bowser Phase 3 Hitch Shield, HIPC lock-free seen_cmd, host scheduler/uemalloc/dm_copy, NVN PGO top-hotspot diet, Post-AA MPP fix, NDVE ghost fix, and present/framegen shaders via pgo.py train"
+ "notes": "Wave 57 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 57 Bowser Phase 4 zero-staleness ANE, 0-FPS loading watchdog, 5-client ANE arbiter, DRS/kick coordination, host audren/uemalloc/scheduler/guestfile diet, NVN present-margin/sweeps/PSO/MetalFX-LRU, and rec/queue/framegen/NDVE/tex_ane integrations via pgo.py train"
 }

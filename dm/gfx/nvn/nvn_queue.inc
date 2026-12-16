@@ -70,6 +70,7 @@ static nq_job *nq_job_alloc(void) {
     return j;
 }
 static inline int nq_gov_slope_shed_needed(void) {
+    if (dm_gov_rec_free_cap(64) <= 16) return 1;
     uint32_t avail_mb = dm_gov_avail_mb();
     int32_t fp_slope_mb = dm_gov_fp_slope_mb();
     return avail_mb > 0u && avail_mb < 2400u && fp_slope_mb >= 20;
@@ -744,6 +745,24 @@ static void nq_report(uint64_t frame,uint64_t frames) {
 }
 // The replay's time-constraint policy (nvn_rt.h; profile key replay_rt, DM_REPLAY_RT): ticked once a frame before the node's work, outside its cost scope
 static uint64_t nq_oldest(void) { uint64_t o=UINT64_MAX; for(nq_queue *q=nq_queues;q;q=q->next) if(q->first && q->first->seq<o) o=q->first->seq; return o; }   // under nq_mu
+static inline long nq_event_poll_ns(int evt_trace, int any_raw_known, int all_gpu_backed, unsigned idle_polls) {
+    if (evt_trace > 0) return 1000000L;
+    if (any_raw_known) {
+        unsigned raw_fast = dm_gov_is_precooling() ? 3u : 9u;
+        if (idle_polls < raw_fast) return 1000000L;
+        static const long raw_ns[3] = {2000000L,5000000L,16000000L};
+        unsigned ri = idle_polls - raw_fast;
+        return raw_ns[ri < 2 ? ri : 2];
+    }
+    if (all_gpu_backed) {
+        static const long gpu_ns[3] = {10000000L,25000000L,50000000L};
+        return gpu_ns[idle_polls < 2 ? idle_polls : 2];
+    }
+    static const long idle_ns[8] = {1000000L,1000000L,2000000L,4000000L,8000000L,16000000L,32000000L,50000000L};
+    long poll_ns = idle_ns[idle_polls < 7 ? idle_polls : 7];
+    if ((dm_gov_shield_flags() & NX_GOV_SHIELD_BURST_BOOST) != 0u && poll_ns > 4000000L) poll_ns = 4000000L;
+    return poll_ns;
+}
 static nvn_rtw nq_rtw={.name="NVN queue replay"};
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
@@ -834,14 +853,7 @@ static void *nq_worker(void *unused) {
                 }
                 if(cur_nparked) memcpy(parked,cur_parked,(size_t)cur_nparked*sizeof *parked);
                 nparked=cur_nparked; prev_gpu_backed=all_gpu_backed;
-                long poll_ns;
-                if(nq_evt_on()>0) poll_ns=1000000L;
-                else if(any_raw_known) {
-                    if(idle_polls<=8) poll_ns=1000000L;
-                    else { static const long raw_ns[3]={2000000L,5000000L,16000000L}; unsigned ri=idle_polls-9; poll_ns=raw_ns[ri<2?ri:2]; }
-                }
-                else if(all_gpu_backed) { static const long gpu_ns[3]={10000000L,25000000L,50000000L}; poll_ns=gpu_ns[idle_polls<2?idle_polls:2]; }
-                else { static const long idle_ns[8]={1000000L,1000000L,2000000L,4000000L,8000000L,16000000L,32000000L,50000000L}; poll_ns=idle_ns[idle_polls<7?idle_polls:7]; }
+                long poll_ns=nq_event_poll_ns(nq_evt_on(),any_raw_known,all_gpu_backed,idle_polls);
                 struct timespec tick={0,poll_ns};
                 sleep_pub_gen=nq_event_pub_gen;
                 nq_waiters++;

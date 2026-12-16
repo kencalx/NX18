@@ -44,6 +44,7 @@ typedef struct { void *d; const void *s; size_t n; } ubc_op;
 // DM_NVN_WAITS=1 counts the waits by length and the copy thread's polls in the [waits] line (ubc_stats)
 enum { UBC_N = 8192, UBC_SPIN = 4096, UBC_SPIN_NS = 4000,   // UBC_SPIN_NS: "4 µs" in ubc_stats' text
        UBC_POLL = 2000, UBC_POLL_NS = 2000 };   // a waiter's spin before it sleeps (the copies it waits for are usually a few KB); the copy thread's poll after a burst
+static inline uint64_t ubc_spin_ns(void) { return dm_gov_spin_scale_ns(UBC_SPIN_NS, dm_thermal_fast()); }
 static ubc_op g_ubc[UBC_N];
 DM_LINE(_Atomic uint64_t, g_ubc_head);   // ops queued (monotonic; the copy thread sleeps on it)
 #define g_ubc_head (g_ubc_head_line_.g_ubc_head)
@@ -104,7 +105,8 @@ static void ubc_wait_at(uint64_t seq, const char *site) {
     if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) return;
     uint64_t w0 = ws_t0(); wait_mark m = {0, 1}; int slept = 0;
     // the copies are queued, so the copy thread is awake or woken by their push: a short spin first (dm_spin.h), then sleep
-    if (!dm_spin_ge64(&g_ubc_done, seq, UBC_SPIN_NS, UBC_SPIN)) for (;;) {
+    uint64_t spin_ns = ubc_spin_ns();
+    if (!spin_ns || !dm_spin_ge64(&g_ubc_done, seq, spin_ns, UBC_SPIN)) for (;;) {
         if (!slept) { slept = 1; wait_mark_set(&m); }
         atomic_fetch_add(&g_ubc_waiting, 1);   // counted first, then the word (as the copy thread's store and count load): it sees this waiter or this sees its store
         uint64_t d = atomic_load(&g_ubc_done), left = m.told ? 0 : wait_mark_left(&m);
@@ -217,6 +219,7 @@ DM_LINE(pthread_mutex_t, g_note_mu, PTHREAD_MUTEX_INITIALIZER);
 #define g_note_mu (g_note_mu_line_.g_note_mu)
 static pthread_cond_t g_note_cv = PTHREAD_COND_INITIALIZER;
 enum { REC_NOTE_SPIN = 4096, REC_NOTE_SPIN_NS = 4000, REC_NOTE_SLICE_NS = 50000000ull };
+static inline uint64_t rec_note_spin_ns(void) { return dm_gov_spin_scale_ns(REC_NOTE_SPIN_NS, dm_thermal_fast()); }
 DM_LINE(_Atomic uint32_t, g_note_waiting);                      // waiters asleep or entering os_sync_wait_on_address on a RO_NOTE word
 #define g_note_waiting (g_note_waiting_line_.g_note_waiting)
 static inline void rec_note_publish(_Atomic uint64_t *p, uint64_t v) {
@@ -248,7 +251,8 @@ static void rx_now(char *out, size_t size) {
 static void rec_note_wait_at(_Atomic uint64_t *p, uint64_t v, const char *site) {
     if (atomic_load_explicit(p, memory_order_acquire) >= v) return;
     wn_in(WN_NOTE, v);
-    if (dm_spin_ge64(p, v, REC_NOTE_SPIN_NS, REC_NOTE_SPIN)) {
+    uint64_t spin_ns = rec_note_spin_ns();
+    if (spin_ns && dm_spin_ge64(p, v, spin_ns, REC_NOTE_SPIN)) {
         (void)atomic_load_explicit(p, memory_order_acquire);
     } else {
         wait_mark m; wait_mark_set(&m);   // the 10 s line, once; the wait is as long as before
@@ -280,8 +284,9 @@ static int rec_note_wait_until(_Atomic uint64_t *p, uint64_t v, double deadline)
     wn_in(WN_NOTE, v);
     double rem = deadline - CACurrentMediaTime();
     if (rem > 0) {
-        uint64_t spin_ns = rem * 1e9 < (double)REC_NOTE_SPIN_NS ? (uint64_t)(rem * 1e9) : (uint64_t)REC_NOTE_SPIN_NS;
-        if (!dm_spin_ge64(p, v, spin_ns, REC_NOTE_SPIN)) {
+        uint64_t cap_ns = rec_note_spin_ns();
+        uint64_t spin_ns = rem * 1e9 < (double)cap_ns ? (uint64_t)(rem * 1e9) : cap_ns;
+        if (!spin_ns || !dm_spin_ge64(p, v, spin_ns, REC_NOTE_SPIN)) {
             atomic_fetch_add_explicit(&g_note_waiting, 1, memory_order_seq_cst);
             for (;;) {
                 uint64_t cur = atomic_load_explicit(p, memory_order_seq_cst);
@@ -378,6 +383,21 @@ typedef struct rx_batch {
 DM_LINE(os_unfair_lock, g_rx_batch_lk, OS_UNFAIR_LOCK_INIT);
 #define g_rx_batch_lk (g_rx_batch_lk_line_.g_rx_batch_lk)
 enum { RX_BATCH_POOL_MAX = 16 };
+static inline int rx_batch_pool_cap(void) {
+    int cap = dm_gov_rec_free_cap(64);
+    if (cap <= 16) return 4;
+    if (cap <= 32) return 8;
+    return RX_BATCH_POOL_MAX;
+}
+static inline uint64_t rx_hold_window_ns(void) {
+    uint64_t hold_ns = 500000ull;
+    if ((dm_gov_shield_flags() & NX_GOV_SHIELD_BURST_BOOST) != 0u || (dm_gov_is_active() && dm_gov_present_margin_us() < 0)) {
+        hold_ns = 120000ull;
+    } else if (dm_gov_is_precooling() && dm_gov_present_margin_us() > 4000) {
+        hold_ns = 650000ull;
+    }
+    return hold_ns;
+}
 static rx_batch *g_rx_batch_free;
 static int g_rx_batch_nfree;
 static inline rx_batch *rx_batch_take(void) {
@@ -393,8 +413,9 @@ static inline void rx_batch_put(rx_batch *b) {
     for (int i = 0; i < b->cnt; i++) if (b->fbs[i]) { CFRelease(b->fbs[i]); b->fbs[i] = NULL; }
     for (int i = 0; i < b->n; i++) if (b->heaps[i]) { CFRelease(b->heaps[i]); b->heaps[i] = NULL; }
     b->n = 0; b->cnt = 0;
+    const int cap = rx_batch_pool_cap();
     os_unfair_lock_lock(&g_rx_batch_lk);
-    if (g_rx_batch_nfree < RX_BATCH_POOL_MAX) { b->next = g_rx_batch_free; g_rx_batch_free = b; g_rx_batch_nfree++; b = NULL; }
+    if (g_rx_batch_nfree < cap) { b->next = g_rx_batch_free; g_rx_batch_free = b; g_rx_batch_nfree++; b = NULL; }
     os_unfair_lock_unlock(&g_rx_batch_lk);
     free(b);
 }
@@ -967,7 +988,8 @@ static void *rec_thread(void *arg) {
                 if (g_rx_npend) {   // held commits and nothing more to encode: sleep once until submit depth hits 0 (signaled by rec_sub_depth_set) or 500 us expires, instead of 4 staircase wakes
                     if (!atomic_load(&g_rx_drain) && rx_busy() &&
                         (atomic_load_explicit(&g_rec_sub_depth, memory_order_acquire) > 0 || atomic_load_explicit(&g_rx_busy_hold, memory_order_relaxed) > 0)) {
-                        struct timespec ts = {0, 500000};
+                        uint64_t hold_ns = rx_hold_window_ns();
+                        struct timespec ts = {0, (long)hold_ns};
                         g_rb_sleeping = 1;
                         pthread_cond_timedwait_relative_np(&g_rb_work, &g_rb_mu, &ts);
                         g_rb_sleeping = 0;

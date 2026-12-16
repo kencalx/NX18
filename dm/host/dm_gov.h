@@ -30,6 +30,27 @@ enum {
     NX_GOV_SHIELD_COMPILE_STORM  = 1u << 2, // Active PSO/library compilation storm detected
 };
 
+// Workload phase classification published into dm_gov_ctrl_line_.phase (Wave 57).
+enum {
+    NX_GOV_PHASE_PASSTHROUGH     = 0u,
+    NX_GOV_PHASE_COLD_UI         = 1u,
+    NX_GOV_PHASE_STEADY_3D       = 2u,
+    NX_GOV_PHASE_TRAVERSAL_BURST = 3u,
+    NX_GOV_PHASE_LOADING_0FPS    = 4u,
+    NX_GOV_PHASE_FMV_VIDEO       = 5u,
+    NX_GOV_PHASE_THERMAL_PRECOOL = 6u,
+};
+
+// 5-client ANE admission bitmask published into dm_gov_ctrl_line_.ane_admit_mask (Wave 57).
+// Bowser (#1) is always admitted; bits 0..3 arbitrate FrameGen (#2) > AutoHDR (#3) > NDVE (#4) > tex_ane (#5).
+enum {
+    NX_GOV_ANE_CLIENT_FG      = 1u << 0,
+    NX_GOV_ANE_CLIENT_AUTOHDR = 1u << 1,
+    NX_GOV_ANE_CLIENT_NDVE    = 1u << 2,
+    NX_GOV_ANE_CLIENT_TEX     = 1u << 3,
+    NX_GOV_ANE_ADMIT_ALL      = 0x0Fu,
+};
+
 // Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
 enum {
     NX_GOV_CHANNELS = 16,
@@ -65,6 +86,10 @@ typedef union dm_gov_ctrl_line {
         _Atomic uint32_t trims_fired;         // Count of proactive Tier 1/2 memory trims fired
         _Atomic uint32_t shield_flags;        // NX_GOV_SHIELD_* bitmask (0 under thermal>=2 / LPM / low RAM / demotion)
         _Atomic uint32_t shields_fired;       // Monotonic count of traversal/compile hitch shield activations
+        _Atomic uint32_t phase;               // NX_GOV_PHASE_* workload phase classifier (Wave 57)
+        _Atomic uint32_t edr_cap_q8;          // 0 = uncapped; else Q8 synthetic SDR->EDR headroom cap (e.g. 512=2.0x)
+        _Atomic uint32_t ane_admit_mask;      // NX_GOV_ANE_CLIENT_* admission bitmask (0 treated as ADMIT_ALL)
+        _Atomic uint32_t heartbeats;          // Monotonic count of 0-FPS loading-screen watchdog ticks
     };
     char pad[128];
 } dm_gov_ctrl_line_t;
@@ -93,6 +118,9 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t zstd_kb;             // Monotonic Zstd decompressed KiB
         _Atomic uint32_t hitch_max_gap_100us; // Max inter-present gap (0.1 ms) since last 250 ms tick
         _Atomic uint32_t burst_pulse;         // Sub-tick burst latch set on uncached PSO compile or >= 256 KiB Zstd read
+        _Atomic uint32_t ndve_ane_inflight;   // 1 while NDVE ANE movie enhancement inference is in flight (Wave 57)
+        _Atomic uint32_t os_mem_pressure;     // Latest OS memory pressure level (0=normal, 1=warn, 2=critical/UIKit)
+        _Atomic uint32_t movie_active;        // 1 while dm_movie_playing() is active
     };
     char pad[128];
 } dm_gov_telem_line_t;
@@ -138,11 +166,13 @@ typedef struct dm_gov_sample {
 // Weak cross-TU hooks (safe no-ops when unlinked in standalone C/gfx unit tests).
 #ifdef NX_DM_GOV_STRONG
 void dm_gov_tick_250ms(const dm_gov_sample_t *s);
+void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp);
 void dm_gov_set_title_id(uint64_t title_id);
 void dm_gov_reset_state(void);
 void dm_gov_flush_cache(int sync);
 #else
 void dm_gov_tick_250ms(const dm_gov_sample_t *s) __attribute__((weak));
+void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp) __attribute__((weak));
 void dm_gov_set_title_id(uint64_t title_id) __attribute__((weak));
 void dm_gov_reset_state(void) __attribute__((weak));
 void dm_gov_flush_cache(int sync) __attribute__((weak));
@@ -153,6 +183,8 @@ int  nvn_hyper_gov_cpu_eval_f16(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_
 uint32_t nvn_hyper_gov_pkg_hash32(void) __attribute__((weak));
 void nvn_hyper_gov_trim(int level) __attribute__((weak));
 void mtl_gov_request_trim(int tier) __attribute__((weak));
+void dm_uemalloc_trim(int level) __attribute__((weak));
+uint64_t dm_guest_file_trim_urgent(int urgent) __attribute__((weak));
 
 // --- Lock-free telemetry publishers ---
 
@@ -192,6 +224,45 @@ static inline void dm_gov_note_tex_ane(uint32_t inflight) {
     if (!&dm_gov_telem_line_) return;
 #endif
     atomic_store_explicit(&dm_gov_telem_line_.tex_ane_inflight, inflight, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_ndve_ane(uint32_t inflight) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_store_explicit(&dm_gov_telem_line_.ndve_ane_inflight, inflight ? 1u : 0u, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_movie_active(uint32_t playing) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_store_explicit(&dm_gov_telem_line_.movie_active, playing ? 1u : 0u, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_spin_waste_us(uint32_t us) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    if (us) atomic_fetch_add_explicit(&dm_gov_telem_line_.spin_waste_us, us, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_os_memory_pressure(int level) {
+    uint32_t lv = (level <= 0) ? 0u : (level >= 2 ? 2u : 1u);
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_telem_line_)
+#endif
+    {
+        atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, lv, memory_order_relaxed);
+    }
+    if (lv >= 1u) {
+#ifndef NX_DM_GOV_STRONG
+        if (&dm_gov_ctrl_line_)
+#endif
+        {
+            atomic_fetch_and_explicit(&dm_gov_ctrl_line_.shield_flags, ~NX_GOV_SHIELD_DEFER_SWEEPS, memory_order_relaxed);
+        }
+    }
 }
 
 static inline void dm_gov_note_audio_underrun(void) {
@@ -263,6 +334,13 @@ static inline int32_t dm_gov_fp_slope_mb(void) {
     return atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed);
 }
 
+static inline int32_t dm_gov_present_margin_us(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    return atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
+}
+
 // --- Deterministic Safety-Shielded Inline Actuator Readers ---
 // Every reader preserves exact Wave 53 behavior whenever dm_gov_ctrl_line_.active == 0.
 
@@ -296,6 +374,7 @@ static inline int dm_gov_burst_boost_active_(int th) {
         uint32_t av = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
         if (av > 0u && av < 1800u) return 0;
         if (atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed) >= 64) return 0;
+        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u) return 0;
         pulse = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) != 0u;
     }
     return ((sf & NX_GOV_SHIELD_BURST_BOOST) != 0u) || pulse;
@@ -371,7 +450,33 @@ static inline int dm_gov_shield_defer_sweeps(void) {
     uint32_t av = dm_gov_avail_mb();
     if (av > 0u && av < 1800u) return 0;
     if (dm_gov_fp_slope_mb() >= 64) return 0;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_telem_line_)
+#endif
+    {
+        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u) return 0;
+    }
     return (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_DEFER_SWEEPS) != 0u;
+}
+
+static inline uint32_t dm_gov_phase_now(void) {
+    return dm_gov_is_active() ? atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed) : NX_GOV_PHASE_PASSTHROUGH;
+}
+
+static inline int dm_gov_ane_admit(uint32_t client_bit) {
+    if (!dm_gov_is_active()) return 1;
+    uint32_t m = atomic_load_explicit(&dm_gov_ctrl_line_.ane_admit_mask, memory_order_relaxed);
+    if (m == 0u) return 1;
+    return (m & client_bit) != 0u;
+}
+
+static inline float dm_gov_edr_headroom_cap(float raw_hr, int src_hdr_kind) {
+    if (src_hdr_kind > 0 || raw_hr <= 1.0f || !dm_gov_is_active()) return raw_hr;
+    uint32_t cap_q8 = atomic_load_explicit(&dm_gov_ctrl_line_.edr_cap_q8, memory_order_relaxed);
+    if (cap_q8 == 0u) return raw_hr;
+    float cap = (float)cap_q8 / 256.0f;
+    if (cap < 1.0f) cap = 1.0f;
+    return raw_hr > cap ? cap : raw_hr;
 }
 
 #ifdef __cplusplus

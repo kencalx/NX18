@@ -11,6 +11,7 @@
 // Job file: "DMOJ", u32 count, then per record u32 compressed length, u32 raw length and the compressed bytes. Output: "DMOR", u32 count, then per record u32 decoded length
 // (0 = failed) and the decoded bytes.
 #include "hle.h"
+#include "dm_gov.h"
 #include <unistd.h>
 
 // OodleLZ_Decompress is found in main by the name its profiler scope passes: the one function whose code takes the address of the NUL-terminated string "OodleLZ_Decompress" (adrp + add),
@@ -296,9 +297,12 @@ static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scr
     if (!c || !r || cl < 0 || rl < 0) return -1;
     const uint8_t *header = c;
     if (legacy_lzna && (!g_dec.oodle || cl < 2 || (header[0] & 0x0f) != 0x0c || (header[1] & 0x7f) != 5)) return -1;
-    if (g_dec.lz5) return cl > INT32_MAX || rl > INT32_MAX ? -1 : g_dec.lz5(c, r, (int32_t)cl, (int32_t)rl);
-    if (!g_dec.oodle) return lzd_run(c, cl, r, rl, scratch, scratch_n);
-    return g_dec.oodle(c, cl, r, rl, !legacy_lzna, 0, 0, NULL, 0, NULL, NULL, scratch, scratch_n, 3);   // ZIP CRC is checked by its reader
+    int64_t got;
+    if (g_dec.lz5) got = cl > INT32_MAX || rl > INT32_MAX ? -1 : g_dec.lz5(c, r, (int32_t)cl, (int32_t)rl);
+    else if (!g_dec.oodle) got = lzd_run(c, cl, r, rl, scratch, scratch_n);
+    else got = g_dec.oodle(c, cl, r, rl, !legacy_lzna, 0, 0, NULL, 0, NULL, NULL, scratch, scratch_n, 3);   // ZIP CRC is checked by its reader
+    if (got >= (256 << 10)) dm_gov_note_zstd_read((uint64_t)got);
+    return got;
 }
 
 static uint32_t rd32(FILE *f) { uint32_t v = 0; if (fread(&v, 4, 1, f) != 1) die("DM_OODLE_JOB: the job file ends early"); return v; }

@@ -16,6 +16,7 @@
 // grace do not hold 60 is ended at once (nvn_fctl.h has the rules; a rescue's or kick's probe and a light scene's are left as they were). Lines `the probe waits` and `the probe is
 // ended early`; the summary line adds `DM_FPS_CTL_PROBE: probes ended early N, waits the gate held M`
 #include "hle.h"
+#include "dm_gov.h"
 #include "../gfx/nvn/nvn_fctl.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -214,7 +215,12 @@ static void fctl_gate(uint64_t *r, int param) {
     }
     if (host) {
         const double tpv = (double)guest_tick_hz() / 60;   // system ticks a vsync
-        const int th = dm_thermal_now(), may = th <= 1 && !dm_low_power_now();   // timed probes: the frame step's gates (thermal nominal or fair, Low Power Mode off)
+        const int th = dm_thermal_now();
+        int may = th <= 1 && !dm_low_power_now();   // timed probes: the frame step's gates (thermal nominal or fair, Low Power Mode off)
+        if (may && itv > imin && !g_fc.probe &&
+            (dm_gov_is_precooling() || (dm_gov_shield_flags() & NX_GOV_SHIELD_COMPILE_STORM) != 0u)) {
+            may = 0;
+        }
         int rescue = 0;
         if (atomic_exchange_explicit(&g_fc_rescue, 0, memory_order_relaxed) && may && imin == 1 && itv > 1 && !g_fc.probe && g_fc.itv == itv) {   // a clock rescue: its hold-off spent
             if (g_fc.since < g_fc.hold) g_fc.since = g_fc.hold;

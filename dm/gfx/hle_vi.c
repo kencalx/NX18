@@ -2,6 +2,7 @@
 // Host: returns host static objects; when hooking up Metal, the native window corresponds to the front end's CAMetalLayer (front_metal_layer()).
 #include "../host/hle.h"
 #include "../host/front.h"
+#include "../host/dm_gov.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <strings.h>
@@ -199,6 +200,14 @@ static int vi_bufmax_parse(const char *e) {   // the tier 0-3, -1 no cap (0, off
     for (int i = 0; i < 4; i++) { char b[8]; snprintf(b, sizeof b, "%d", k_buf_max_res[i][1]); if (!strcmp(e, b)) return i; }
     return -3;
 }
+_Alignas(128) static union {
+    struct {
+        _Atomic uint64_t bad_since_ns;
+        _Atomic uint64_t good_since_ns;
+        _Atomic int      stepped;
+    };
+    char pad[128];
+} g_vi_gov_tier;
 static uint32_t buf_max_cap(uint32_t r) {
     static _Atomic uint64_t next_ns; static _Atomic int env = -2, logged = -9;
     uint64_t t = now_ns();
@@ -217,6 +226,50 @@ static uint32_t buf_max_cap(uint32_t r) {
         if (was != key && (cap >= 0 || v == -1 || was >= 0))
             LOG("vi: display buffer tier %s (%s, %s)", cap >= 0 ? (const char *[]){"at most 1280x720", "at most 1920x1080", "at most 2560x1440", "at most 3840x2160"}[cap] : "not capped",
                 docked ? "docked" : "handheld", v != -2 ? "DM_VI_BUFMAX" : "the profile's vi_bufmax");
+    }
+    if (v == -2 && cap < 0 && r >= 1u) {
+        uint32_t avail = dm_gov_avail_mb();
+        int emerg = dm_gov_is_active() &&
+                    dm_gov_phase_now() == NX_GOV_PHASE_THERMAL_PRECOOL &&
+                    atomic_load_explicit(&dm_gov_ctrl_line_.drs_target_delta_pm, memory_order_relaxed) <= -120 &&
+                    avail > 0u && avail < 1350u;
+        int stepped = atomic_load_explicit(&g_vi_gov_tier.stepped, memory_order_relaxed);
+        if (!stepped) {
+            if (emerg) {
+                uint64_t since = atomic_load_explicit(&g_vi_gov_tier.bad_since_ns, memory_order_relaxed);
+                if (!since) {
+                    atomic_store_explicit(&g_vi_gov_tier.bad_since_ns, t ? t : 1ull, memory_order_relaxed);
+                } else if (t >= since && t - since >= 15000000000ull) {
+                    atomic_store_explicit(&g_vi_gov_tier.stepped, 1, memory_order_relaxed);
+                    atomic_store_explicit(&g_vi_gov_tier.good_since_ns, 0ull, memory_order_relaxed);
+                    stepped = 1;
+                    LOG("vi: Bowser emergency survival tier step-down %dx%d -> %dx%d (avail=%u MiB)",
+                        k_buf_max_res[r][0], k_buf_max_res[r][1],
+                        k_buf_max_res[r - 1u][0], k_buf_max_res[r - 1u][1],
+                        (unsigned)avail);
+                }
+            } else {
+                atomic_store_explicit(&g_vi_gov_tier.bad_since_ns, 0ull, memory_order_relaxed);
+            }
+        } else {
+            int recovered = !dm_gov_is_precooling() || (avail >= 1900u);
+            if (recovered) {
+                uint64_t since = atomic_load_explicit(&g_vi_gov_tier.good_since_ns, memory_order_relaxed);
+                if (!since) {
+                    atomic_store_explicit(&g_vi_gov_tier.good_since_ns, t ? t : 1ull, memory_order_relaxed);
+                } else if (t >= since && t - since >= 30000000000ull) {
+                    atomic_store_explicit(&g_vi_gov_tier.stepped, 0, memory_order_relaxed);
+                    atomic_store_explicit(&g_vi_gov_tier.bad_since_ns, 0ull, memory_order_relaxed);
+                    atomic_store_explicit(&g_vi_gov_tier.good_since_ns, 0ull, memory_order_relaxed);
+                    stepped = 0;
+                    LOG("vi: Bowser emergency survival tier restored -> %dx%d (avail=%u MiB)",
+                        k_buf_max_res[r][0], k_buf_max_res[r][1], (unsigned)avail);
+                }
+            } else {
+                atomic_store_explicit(&g_vi_gov_tier.good_since_ns, 0ull, memory_order_relaxed);
+            }
+        }
+        if (stepped) return r - 1u;
     }
     return cap >= 0 && (uint32_t)cap < r ? (uint32_t)cap : r;
 }

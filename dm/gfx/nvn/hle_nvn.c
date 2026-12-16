@@ -38,6 +38,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <unistd.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -3082,11 +3085,15 @@ void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
 // The guest's files (hle_svc.c, DM_GUEST_FILE): the pages the game gave back punched out now instead of at the next 10 s sweep; the bytes. A binary without the SVC layer (the graphics unit tests) has this weak one
 __attribute__((weak)) uint64_t dm_guest_file_trim(void) { return 0; }
 __attribute__((weak)) void dm_gov_tick_250ms(const dm_gov_sample_t *s) { (void)s; }
+__attribute__((weak)) void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp) {
+    (void)now_ns; (void)avail_mb; (void)footprint_mb; (void)th; (void)lp;
+}
 __attribute__((weak)) void dm_gov_set_title_id(uint64_t title_id) { (void)title_id; }
 __attribute__((weak)) void dm_gov_flush_cache(int sync) { (void)sync; }
 __attribute__((weak)) void nvn_hyper_gov_trim(int level) { (void)level; }
 // Memory pressure (front_ios.m, front_mac.m: a dispatch source on the system's memory pressure): mtl_pressure logs it and asks the next submission to trim the graphics caches (nvn_mtl.m mtl_trim_at); the guest's files are swept here, on the caller's queue
 void dm_gfx_pressure(int level) {
+    dm_gov_note_os_memory_pressure(level);
     if (!mtl_pressure(level)) return;
     uint64_t b = dm_guest_file_trim(); if (b) LOG("[mem] guest file: %.1f MB given back as holes for the memory pressure", b / 1048576.0);
 }
@@ -4029,7 +4036,7 @@ static void clock_kick_tick(uint64_t frame) {
     // on Battery Saver was measured against 60 and kicked 7 times in 4 minutes at a steady 30.0 fps, each a 250 ms freeze for nothing (owner's iPhone run, 13c62f60c, 2026-12-01)
     int top = dm_fctl_top_fps() > 0 ? dm_fctl_top_fps() : 60; const double fps = df / dt;
     { const int fc = atomic_load_explicit(&g_fs_cap, memory_order_relaxed); if (fc > 0 && fc < top) top = fc; }
-    const int held = dm_movie_playing() || heat_state() >= 3 || dm_fctl_hold30() || dm_low_power_now();   // heat_state only reads the ladder (thermal_capped samples it)
+    const int held = dm_movie_playing() || heat_state() >= 3 || dm_fctl_hold30() || dm_low_power_now() || dm_gov_shield_flags() != 0u || dm_gov_is_precooling();   // heat_state only reads the ladder (thermal_capped samples it)
     if (fps >= 0.9 * top) { if (now - last_good >= 60) wait = 10; if (!last_good) last_good = now; below = 0; streak = 0; return; }
     last_good = last_good ? last_good : now;
     const int stuck = !held && top >= 60 && pr[0] >= 2.3 && pr[1] >= 2.3 && share >= 0.45;
@@ -4082,7 +4089,7 @@ static void clock_rescue_tick(uint64_t frame) {
         const double share = busy0 && busy > busy0 ? (busy - busy0) / 1e9 / dt : 0; busy0 = busy;
         ratio = share >= 0.45 ? (pr[0] < pr[1] ? pr[0] : pr[1]) : 0; }
     const int capped = thermal_capped();   // the heat ladder's sample first, so the state below is this second's
-    nvn_rescue_in in = { .now = (t - g_t0_ns) / 1e9, .fps = df / dt, .target = tgt, .ratio = ratio, .held = nvn_rescue_held(dm_movie_playing(), capped, fixed, heat_state()) || dm_fctl_hold30() };
+    nvn_rescue_in in = { .now = (t - g_t0_ns) / 1e9, .fps = df / dt, .target = tgt, .ratio = ratio, .held = nvn_rescue_held(dm_movie_playing(), capped, fixed, heat_state()) || dm_fctl_hold30() || dm_gov_is_precooling() || dm_gov_shield_flags() != 0u };
     const int step = nvn_rescue_step(&r, &in);
     if (step == RESCUE_NONE) return;
     double f = nvn_rescue_factor(&r);
@@ -4201,10 +4208,14 @@ static void bowser_log_tick(uint64_t t) {
     uint32_t wq  = atomic_load_explicit(&dm_gov_ctrl_line_.online_norm_q10, memory_order_relaxed);
     uint32_t shf = atomic_load_explicit(&dm_gov_ctrl_line_.shields_fired, memory_order_relaxed);
     uint32_t sh  = atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed);
-    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x)",
+    uint32_t ph  = atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed);
+    uint32_t hb  = atomic_load_explicit(&dm_gov_ctrl_line_.heartbeats, memory_order_relaxed);
+    uint32_t adm = atomic_load_explicit(&dm_gov_ctrl_line_.ane_admit_mask, memory_order_relaxed);
+    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x) ph=%u hb=%u adm=0x%x",
         (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
         (int)spn, (int)drs, (int)rt, (unsigned)rls, (unsigned)trm, (unsigned)rbk,
-        (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)shf, (unsigned)sh);
+        (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)shf, (unsigned)sh,
+        (unsigned)ph, (unsigned)hb, (unsigned)adm);
 }
 static int drs_gpu_wanted(void);
 static int clock_kick_wanted(void) {
@@ -4784,6 +4795,16 @@ static void rt_comp_tick(uint64_t period_ns) {
         double lim = nvn_rt_clamp_slot_ex(NVN_RT_SLOT_MAIN, period_ns, g_rt_comp_ms, 0);
         if (lim < g_rt_comp_ms - 0.15) set_time_constraint_comp(period_ns, (uint64_t)(g_rt_comp_ms * 1e6));
     }
+    {
+        static int last_gov_pct;
+        int cur_gov_pct = dm_gov_rt_budget_pct(145, nvn_host_pcores(), 0, dm_thermal_fast());
+        if (!last_gov_pct) {
+            last_gov_pct = cur_gov_pct;
+        } else if (abs(cur_gov_pct - last_gov_pct) >= 5 && pthread_equal(g_rt_th, self)) {
+            last_gov_pct = cur_gov_pct;
+            set_time_constraint_comp(period_ns, (uint64_t)(g_rt_comp_ms * 1e6));
+        }
+    }
     recent_ema_ms = recent_ema_ms > 0.0 ? (recent_ema_ms * (23.0 / 24.0) + frame_ms * (1.0 / 24.0)) : frame_ms;
     win[n++] = frame_ms;
     // Decay down faster when currently declared high (> 0.5 x period) or when the 24-frame rolling EMA drops meaningfully below comp_ms.
@@ -4903,6 +4924,16 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     if (slot != NVN_RT_SLOT_ENCODE && nvn_rt_enc_needs_room(period)) {
         double lim = nvn_rt_clamp_slot_ex(slot, period, w->comp_ms, 0);
         if (lim < w->comp_ms - 0.15) rtw_declare(w, period, w->comp_ms);
+    }
+    {
+        static _Thread_local int t_last_gov_pct;
+        int cur_gov_pct = dm_gov_rt_budget_pct(145, nvn_host_pcores(), 0, dm_thermal_fast());
+        if (!t_last_gov_pct) {
+            t_last_gov_pct = cur_gov_pct;
+        } else if (abs(cur_gov_pct - t_last_gov_pct) >= 5 && w->comp_ms > 0.0) {
+            t_last_gov_pct = cur_gov_pct;
+            rtw_declare(w, period, w->comp_ms);
+        }
     }
     w->recent_ema_ms = w->recent_ema_ms > 0.0 ? (w->recent_ema_ms * (23.0 / 24.0) + per * (1.0 / 24.0)) : per;
     w->win[w->n++] = per;
@@ -5181,11 +5212,38 @@ static int thermal_capped(void) { return heat_sample(); }   // the heat ladder's
 // The thermal state the heat ladder last sampled (DM_HEAT_FORCE's when forced; -1 with DM_THERMAL_CAP=0, the Mac's none, or before its first sample): the GPU clock rescue
 // holds off at 2 or worse (nvn_rescue_held)
 static int heat_state(void) { pthread_mutex_lock(&g_heat_mu); int th = g_heat.heat_on ? g_heat.th : -1; pthread_mutex_unlock(&g_heat_mu); return th; }
+_Alignas(128) static struct {
+    _Atomic uint64_t last_present_ns;
+    char pad[120];
+} g_gov_hb_line_;
+_Static_assert(sizeof(g_gov_hb_line_) == 128, "g_gov_hb_line_ must be 128 B");
 void dm_heat_timer_tick(void) {   // front_ios.m's 1 s main-thread timer: samples while no frames are presented; nothing while the app is away (the sample after it counts the stay)
     // not before the game's first present (the Gate is still setting the env.txt keys the ladder reads once), and then with the paced value stored before it (nvn_heat_tick)
     if (!atomic_load_explicit(&g_heat_present, memory_order_acquire)) return;
     pthread_mutex_lock(&g_susp_mu); int away = g_away_since != 0; pthread_mutex_unlock(&g_susp_mu);
-    if (!away) (void)heat_sample();
+    if (!away) {
+        (void)heat_sample();
+        if (dm_gov_heartbeat_nopresent) {
+            uint64_t t = now_ns();
+            uint64_t lp_ns = atomic_load_explicit(&g_gov_hb_line_.last_present_ns, memory_order_relaxed);
+            if (lp_ns && t > lp_ns && t - lp_ns >= 500000000ull) {
+                uint32_t avail_mb =
+#if TARGET_OS_IPHONE
+                    (uint32_t)(os_proc_available_memory() >> 20);
+#else
+                    dm_gov_avail_mb();
+#endif
+                uint32_t fp_mb = 0u;
+                task_vm_info_data_t vi;
+                mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
+                if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS) {
+                    fp_mb = (uint32_t)(vi.phys_footprint >> 20);
+                }
+                dm_gov_note_memory_mb(avail_mb, fp_mb);
+                dm_gov_heartbeat_nopresent(t, avail_mb, fp_mb, dm_thermal_fast(), dm_low_power_now());
+            }
+        }
+    }
 }
 // The frame step's part (fstep_tick, once per frame): the frame that just ended for "60 not holding", and whether 60 would fit again. kmin: the cap's fastest hold; when it
 // changes (a movie, the target, a heat or Low Power Mode hold) the frames before it ran at another cap, so the window starts again, without the frame that just ended.
@@ -5711,6 +5769,7 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     samp.low_power = dm_low_power_now() ? 1u : 0u;
     int pc = nvn_host_pcores();
     samp.pcores = (uint8_t)(pc < 0 ? 0 : pc > 255 ? 255 : pc);
+    dm_gov_note_movie_active(dm_movie_playing() ? 1u : 0u);
     dm_gov_tick_250ms(&samp);
 }
 static void drs_gpu_tick(uint64_t frame) {
@@ -5743,6 +5802,7 @@ static void drs_gpu_tick(uint64_t frame) {
         gov_sample_publish(t, busy, ratio, pclk, pclk > g_drs.clk_max ? pclk : g_drs.clk_max, &p0, &p, ok && ok0, t - t0, fps, tgt, gov_current_scale(stub, level, nl));
         g_gov_last_drs_ns = t;
         g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
+        if (!g_drs_target_pinned && dm_gov_is_precooling()) g_drs.gpu_room = 0;
         char why[160];
         if (nvn_drs_gpu_window(&g_drs, t, busy, pclk, level, nl, why, sizeof why)) {
             if (stub) {
@@ -6152,6 +6212,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     {
         static uint64_t prev_present_ns;
         uint64_t pnow = now_ns();
+        atomic_store_explicit(&g_gov_hb_line_.last_present_ns, pnow, memory_order_relaxed);
         if (prev_present_ns && pnow > prev_present_ns) {
             uint64_t gap_100us = (pnow - prev_present_ns) / 100000ull;
             if (gap_100us > 60000ull) gap_100us = 60000ull;

@@ -163,8 +163,13 @@ static int ndve_ane_power_step_aside(void) {
     int lp = atomic_load_explicit(&g_ndve_lp, memory_order_relaxed);
     int bat = atomic_load_explicit(&g_ndve_battery, memory_order_relaxed);
     int rung = nvn_heat_rung();
-    int gov_aside = (dm_gov_rail_flags() & NX_GOV_RAIL_NDVE_STEP_ASIDE) != 0u;
-    int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0 || gov_aside);
+    uint32_t rflags = dm_gov_rail_flags();
+    int gov_aside = (rflags & NX_GOV_RAIL_NDVE_STEP_ASIDE) != 0u;
+    int rung_allow_ane = (rung == 1 && th < 2 && !gov_aside &&
+                          (rflags & NX_GOV_RAIL_PREFER_ANE) != 0u &&
+                          dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE));
+    int rung_aside = rung_allow_ane ? 0 : (rung > 0);
+    int aside = (th >= 2 || rung_aside || lp != 0 || bat != 0 || gov_aside);
     int prev = atomic_exchange_explicit(&g_ndve_aside, aside, memory_order_relaxed);
     if (aside != prev) {
         MLOG("NDVE ANE: %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d, gov=%d)",
@@ -377,6 +382,14 @@ static int ndve_ane_mem(void) {
     return 1;
 }
 
+static inline uint64_t ndve_trim_idle_subs(int level) {
+    if (level == 1) {
+        uint32_t av = dm_gov_avail_mb();
+        if (av > 0u && av < 2200u) return 30ull;
+    }
+    return 120ull;
+}
+
 static uint64_t ndve_trim(int level, uint64_t fence) {
     if (level <= 0 || atomic_load(&g_sub_open) || g_nd.pos != 0 ||
         atomic_load(&g_nd.state) == 1 ||
@@ -384,7 +397,7 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
         return 0;
     int force = (level == 2 || level == 3 || level == 4);
     uint64_t last_sub = g_nd.ane_last_sub > g_nd.gpu_last_sub ? g_nd.ane_last_sub : g_nd.gpu_last_sub;
-    int movie_idle = !last_sub || (g_sub_serial - last_sub > 120);
+    int movie_idle = !last_sub || (g_sub_serial - last_sub > ndve_trim_idle_subs(level));
     if (!force && !movie_idle) return 0;
     uint64_t bytes = 0;
     uint64_t done_seq = atomic_load_explicit(&g_done, memory_order_acquire);
@@ -442,6 +455,7 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
 
 static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out_even_if_warming) {
     if (atomic_load(&g_nd.ane_state) != 2 || !g_nd.ane_model || !g_nd.ps_ane_pack || !g_nd.ps_ane_unpack || !ndve_ensure_args() || !ndve_ane_mem()) return 0;
+    if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE)) return 0;
     const int done = atomic_load_explicit(&g_nd.ane_done_slot, memory_order_acquire);
     const int slot = (done >= 0) ? (done ^ 1) : (g_nd.ane_next_slot & 1);
     const int can_pack = (slot != done) && !atomic_load_explicit(&g_nd.ane_busy[slot], memory_order_acquire);
@@ -488,9 +502,13 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
         id<MTLBuffer> out_b = g_nd.ane_out[slot];
         [g_ev notifyListener:g_nd.ane_listener atValue:g_fence + 1 block:^(id<MTLSharedEvent> ev, uint64_t val) {
             (void)ev; (void)val;
-            const int sh[4] = {1, 16, 540, 960};
-            if (nvn_ane_eval_f16(model, in_b.contents, sh, out_b.contents, sh)) {
-                atomic_store(&g_nd.ane_done_slot, slot);
+            if (dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE)) {
+                const int sh[4] = {1, 16, 540, 960};
+                dm_gov_note_ndve_ane(1u);
+                if (nvn_ane_eval_f16(model, in_b.contents, sh, out_b.contents, sh)) {
+                    atomic_store(&g_nd.ane_done_slot, slot);
+                }
+                dm_gov_note_ndve_ane(0u);
             }
             atomic_store(&g_nd.ane_busy[slot], 0);
         }];

@@ -8,10 +8,13 @@
 #import <UIKit/UIKit.h>
 #endif
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
@@ -392,16 +395,24 @@ typedef struct hgov_ane_rt {
         _Atomic int      busy;
         _Atomic uint32_t gen;
         _Atomic uint32_t submit_idx;
+        _Atomic uint32_t latest_submit_id;
     } prod;
     // Cache line 1: Worker-written model/output state
     struct {
         _Alignas(128) nvn_ane_model_t *model;
         _Atomic int      failed;
+        _Atomic int      model_warm;
+        _Atomic uint32_t done_submit_id;
         _Atomic uint32_t out_seqlock; // even = stable, odd = writer active
         _Atomic uint32_t out_seq;
         _Atomic uint64_t eval_count;
         float            out_y12[NX_GOV_OUT_DIM];
     } work;
+    // Cache line 2: Same-tick bounded-wait completion condvar
+    _Alignas(128) struct {
+        pthread_mutex_t mu;
+        pthread_cond_t  cv;
+    } sync;
     // 64 B-aligned & padded double-buffered ANE DMA staging (512 B in, 64 B out per slot)
     _Alignas(128) uint16_t in_stage[2][256];
     _Alignas(64)  uint16_t out_stage[2][32];
@@ -416,6 +427,8 @@ static const char *const k_hgov_q_key = "nx18.hypergov.ane";
 static void hgov_ensure_queue(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        pthread_mutex_init(&g_hgov_rt.sync.mu, NULL);
+        pthread_cond_init(&g_hgov_rt.sync.cv, NULL);
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         g_hgov_rt.prod.q = dispatch_queue_create("nx18.hypergov.ane", attr);
@@ -445,6 +458,7 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
         return 0;
 
     hgov_ensure_queue();
+    uint32_t sub_id = atomic_fetch_add_explicit(&g_hgov_rt.prod.latest_submit_id, 1u, memory_order_acq_rel) + 1u;
     uint32_t slot = atomic_fetch_add_explicit(&g_hgov_rt.prod.submit_idx, 1u, memory_order_relaxed) & 1u;
     memcpy(g_hgov_rt.in_stage[slot], in_bc1s_f16, sizeof(g_hgov_rt.in_stage[slot]));
     uint32_t my_gen = atomic_load_explicit(&g_hgov_rt.prod.gen, memory_order_acquire);
@@ -452,6 +466,9 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
     dispatch_async(g_hgov_rt.prod.q, ^{ @autoreleasepool {
         if (atomic_load_explicit(&g_hgov_rt.prod.gen, memory_order_acquire) != my_gen) {
             atomic_store_explicit(&g_hgov_rt.prod.busy, 0, memory_order_release);
+            pthread_mutex_lock(&g_hgov_rt.sync.mu);
+            pthread_cond_broadcast(&g_hgov_rt.sync.cv);
+            pthread_mutex_unlock(&g_hgov_rt.sync.mu);
             return;
         }
         if (!g_hgov_rt.work.model) {
@@ -463,9 +480,13 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
             if (!g_hgov_rt.work.model) {
                 atomic_store_explicit(&g_hgov_rt.work.failed, 1, memory_order_release);
                 atomic_store_explicit(&g_hgov_rt.prod.busy, 0, memory_order_release);
+                pthread_mutex_lock(&g_hgov_rt.sync.mu);
+                pthread_cond_broadcast(&g_hgov_rt.sync.cv);
+                pthread_mutex_unlock(&g_hgov_rt.sync.mu);
                 return;
             }
         }
+        atomic_store_explicit(&g_hgov_rt.work.model_warm, 1, memory_order_release);
         const int in_shape[4] = {1, NX_GOV_CHANNELS, 1, NX_GOV_WINDOW};
         const int out_shape[4] = {1, NX_GOV_OUT_DIM, 1, 1};
         uint16_t *in_buf = g_hgov_rt.in_stage[slot];
@@ -490,15 +511,36 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
             memcpy(g_hgov_rt.work.out_y12, tmp, sizeof(tmp));
             atomic_store_explicit(&g_hgov_rt.work.out_seqlock, s + 2u, memory_order_release);
             atomic_fetch_add_explicit(&g_hgov_rt.work.out_seq, 1u, memory_order_release);
+            atomic_store_explicit(&g_hgov_rt.work.done_submit_id, sub_id, memory_order_release);
             atomic_fetch_add_explicit(&g_hgov_rt.work.eval_count, 1u, memory_order_relaxed);
         }
         atomic_store_explicit(&g_hgov_rt.prod.busy, 0, memory_order_release);
+        pthread_mutex_lock(&g_hgov_rt.sync.mu);
+        pthread_cond_broadcast(&g_hgov_rt.sync.cv);
+        pthread_mutex_unlock(&g_hgov_rt.sync.mu);
     } });
     return 1;
 }
 
 int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
     if (!out_y12) return 0;
+    uint32_t want_id = atomic_load_explicit(&g_hgov_rt.prod.latest_submit_id, memory_order_acquire);
+    if (want_id > 0u &&
+        atomic_load_explicit(&g_hgov_rt.work.model_warm, memory_order_acquire) != 0 &&
+        atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
+        atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
+        pthread_mutex_lock(&g_hgov_rt.sync.mu);
+        if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
+            atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
+            struct timespec rel = {0, 750000};
+            (void)pthread_cond_timedwait_relative_np(&g_hgov_rt.sync.cv, &g_hgov_rt.sync.mu, &rel);
+        }
+        pthread_mutex_unlock(&g_hgov_rt.sync.mu);
+    }
+    if (want_id > 0u &&
+        atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id) {
+        return 0;
+    }
     uint32_t seq = atomic_load_explicit(&g_hgov_rt.work.out_seq, memory_order_acquire);
     if (seq == 0u) return 0;
     for (int tries = 0; tries < 4; tries++) {
@@ -525,6 +567,7 @@ void nvn_hyper_gov_trim(int level) {
             nvn_ane_free(g_hgov_rt.work.model);
             g_hgov_rt.work.model = NULL;
         }
+        atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
         atomic_store_explicit(&g_hgov_rt.work.failed, 0, memory_order_release);
     } };
     if (dispatch_get_specific(k_hgov_q_key) == k_hgov_q_key) {

@@ -795,7 +795,11 @@ static int g_tex_ane_ready_n;
 
 static int tex_ane_budget_ok(uint64_t add_bytes) {
     if ((dm_gov_rail_flags() & NX_GOV_RAIL_PAUSE_TEX_ANE) != 0u) return 0;
-    if (atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) + add_bytes > TEX_ANE_MAX_BYTES) return 0;
+    if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX)) return 0;
+    uint32_t gov_av = dm_gov_avail_mb();
+    if (gov_av > 0u && gov_av < 1850u) return 0;
+    uint64_t cap = (gov_av > 0u && gov_av < 2400u) ? (48ull << 20) : TEX_ANE_MAX_BYTES;
+    if (atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) + add_bytes > cap) return 0;
     if (g_rh_avail) {
         uint64_t avail = g_rh_avail();
         if (avail && avail < (1024ull << 20)) return 0;
@@ -834,7 +838,8 @@ static int tex_ane_power_step_aside(void) {
     int lp = atomic_load_explicit(&g_tex_ane_lp, memory_order_relaxed);
     int bat = atomic_load_explicit(&g_tex_ane_battery, memory_order_relaxed);
     int rung = nvn_heat_rung();
-    int gov_pause = (dm_gov_rail_flags() & NX_GOV_RAIL_PAUSE_TEX_ANE) != 0u;
+    int gov_pause = ((dm_gov_rail_flags() & NX_GOV_RAIL_PAUSE_TEX_ANE) != 0u) ||
+                    !dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX);
     int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0 || gov_pause);
     int prev = atomic_exchange_explicit(&g_tex_ane_aside, aside, memory_order_relaxed);
     if (aside != prev) {
@@ -970,6 +975,15 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
     } });
 }
 
+static inline int tex_ane_drain_limit(void) {
+    if (dm_gov_shield_defer_sweeps()) return 2;
+    if (dm_gov_is_active()) {
+        int32_t m_us = dm_gov_present_margin_us();
+        if (m_us != 0 && m_us < 2000) return 2;
+    }
+    return TEX_ANE_READY_CAP;
+}
+
 static void tex_ane_drain_ready(void) {
     if (atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= 2 &&
         atomic_load_explicit(&g_tex_ane_inflight, memory_order_acquire) == 0 &&
@@ -978,15 +992,23 @@ static void tex_ane_drain_ready(void) {
     }
     if (!g_tex_ane_ready_n) return;
     tex_ane_done_t batch[TEX_ANE_READY_CAP];
+    int max_drain = tex_ane_drain_limit();
     int n = 0;
     os_unfair_lock_lock(&g_tex_ane_lk);
     n = g_tex_ane_ready_n;
+    if (n > max_drain) n = max_drain;
     for (int i = 0; i < n; i++) {
         batch[i] = g_tex_ane_ready[i];
+    }
+    int rem = g_tex_ane_ready_n - n;
+    for (int i = 0; i < rem; i++) {
+        g_tex_ane_ready[i] = g_tex_ane_ready[i + n];
+    }
+    for (int i = rem; i < g_tex_ane_ready_n; i++) {
         g_tex_ane_ready[i].wpk = nil;
         g_tex_ane_ready[i].rgba = NULL;
     }
-    g_tex_ane_ready_n = 0;
+    g_tex_ane_ready_n = rem;
     os_unfair_lock_unlock(&g_tex_ane_lk);
 
     int added = 0, up_opened = 0;

@@ -737,9 +737,11 @@ static id<MTLRenderPipelineState> mtk_pm_pso(pso_key *k, NvShader *ts, NvShader 
         pso_skey_from(&rk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex); pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);   // prewarmed next time
         return got;
     }
-    if (kick) { atomic_fetch_add(&g_pm_inflight, 1);   // pm_kick_ok
+    if (kick) { uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;   // pm_kick_ok
+        dm_gov_note_pso_inflight(inf_add);
         dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { pso_key kk = k1; NSError *e = nil; id<MTLRenderPipelineState> p = mtk_build(&kk, ts, ms, fs, &e, NULL);
-            os_unfair_lock_lock(&g_pm_mtk_lock); hm_put_id(&g_pm_mtk, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pm_mtk_lock); atomic_fetch_sub(&g_pm_inflight, 1); } }); }
+            os_unfair_lock_lock(&g_pm_mtk_lock); hm_put_id(&g_pm_mtk, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pm_mtk_lock);
+            uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u); } }); }
     return twin;
 }
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
@@ -756,6 +758,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
     uint64_t elapsed = bp_now() - start;
     g_bp_pso_n++; g_bp_pso_ns += elapsed;
+    dm_gov_note_pso_compile((uint32_t)atomic_load_explicit(&g_pm_inflight, memory_order_relaxed));
     const char *task = ts ? ts->key : "-";
     if (!ps) {
         MLOG("[RED] task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",
