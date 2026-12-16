@@ -355,6 +355,8 @@ DM_LINE(_Atomic uint64_t, g_res_add_seq, 1);   // one past the latest add's seq 
 DM_LINE(_Atomic uint64_t, g_res_done, 1);
 #define g_res_done (g_res_done_line_.g_res_done)
 static __thread uint64_t t_res_seq, t_res_add_seq;   // one past the calling thread's latest change / latest add
+DM_LINE(_Atomic uint64_t, g_res_committed_bytes, 0);   // last committed g_res.allocatedSize (updated under g_res_commit_mu after [g_res commit])
+#define g_res_committed_bytes (g_res_committed_bytes_line_.g_res_committed_bytes)
 static size_t g_res_pend_adds; static uint64_t g_res_pend_rm_bytes;   // pending adds and pending removal bytes in g_res_q; under g_res_mu
 DM_LINE(pthread_mutex_t, g_res_drain_mu, PTHREAD_MUTEX_INITIALIZER);    // serializes residency-set committers (drain/unwire/CFRelease) outside g_res_commit_mu so dm-encode [g_q4 commit:] never blocks on munlock/dealloc
 #define g_res_drain_mu (g_res_drain_mu_line_.g_res_drain_mu)
@@ -1400,9 +1402,24 @@ static const uint64_t RH_IDLE_NS = 3000000000ull;
 // 256 MB with 2 GB or more, falling in a straight line to 32 MB at 1 GB and below. A churning game near the limit then keeps less of the memory it may not reuse, while normal play
 // above 2 GB headroom keeps the full 256 MB hot-recycle pool. DM_NVN_RT_RECYCLE_CAP=<MB> sets a fixed cap on either (=256: the flat cap both had before). A headroom of 0 (no limit known: the Simulator) keeps 256 MB
 enum { RH_CAP_MAX = 256u << 20, RH_CAP_MIN = 32u << 20 }; static const uint64_t RH_CAP_EVERY_NS = 250000000ull;
+static inline int gpu_ws_low(uint64_t extra, uint64_t margin) {
+    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    if (!ws) return 0;
+    uint64_t rb = atomic_load_explicit(&g_res_committed_bytes, memory_order_relaxed);
+    return rb >= ws || ws - rb < extra + margin;
+}
 #if TARGET_OS_IPHONE
-static uint64_t rh_avail_os(void) { return (uint64_t)os_proc_available_memory(); }
-static uint64_t (*g_rh_avail)(void) = rh_avail_os;   // the headroom to the memory limit: os_proc_available_memory on iOS, none on the Mac (a test gives one)
+static uint64_t rh_avail_os(void) {
+    uint64_t os_av = (uint64_t)os_proc_available_memory();
+    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    if (ws) {
+        uint64_t rb = atomic_load_explicit(&g_res_committed_bytes, memory_order_relaxed);
+        uint64_t gpu_av = ws > rb ? (ws - rb) : 1ull;   // 1 byte floor: callers treat 0 as "unknown/unlimited"
+        if (!os_av || gpu_av < os_av) return gpu_av;
+    }
+    return os_av;
+}
+static uint64_t (*g_rh_avail)(void) = rh_avail_os;   // the headroom to the memory limit: min(os_proc_available_memory, Metal working-set headroom) on iOS, none on the Mac (a test gives one)
 #else
 static uint64_t (*g_rh_avail)(void);
 #endif
@@ -2285,6 +2302,7 @@ static int res_commit_take(uint64_t want, const char *site) {
         res_apply_ops(q, n);
         if (g_res_commit_before) g_res_commit_before();
         [g_res commit];
+        atomic_store_explicit(&g_res_committed_bytes, g_res ? (uint64_t)g_res.allocatedSize : 0ull, memory_order_relaxed);
         res_kcommit_out(0, mk);
         dt = slow_now() - t0;
         int role = t_rca_role ? t_rca_role : on_sub_thread() ? 0 : -1;
@@ -2365,6 +2383,7 @@ static void res_commit_all(const char *site) {
         res_apply_ops(q, n);
         if (g_res_commit_before) g_res_commit_before();
         [g_res commit];
+        atomic_store_explicit(&g_res_committed_bytes, g_res ? (uint64_t)g_res.allocatedSize : 0ull, memory_order_relaxed);
         res_kcommit_out(0, mk);
         dt = slow_now() - t0;
         int role = t_rca_role ? t_rca_role : on_sub_thread() ? 0 : -1;
@@ -2451,6 +2470,7 @@ static void res_drop_all(void) { @autoreleasepool {
     res_mu_unlock();
     uint64_t b = g_res.allocatedSize; NSUInteger k = g_res.allocationCount;
     [g_res removeAllAllocations]; [g_res commit];
+    atomic_store_explicit(&g_res_committed_bytes, g_res ? (uint64_t)g_res.allocatedSize : 0ull, memory_order_relaxed);
     res_commit_unlock();
     if (fwd) file_unwire(fwd, nfwd);
     free(fw); @autoreleasepool { for (size_t i = 0; i < n; i++) CFRelease(q[i].o); } free(q);
@@ -3858,16 +3878,25 @@ static int big_chunk_gmem(big_pool *b, uintptr_t c_lo, uintptr_t pg) {
     uintptr_t k = (c_lo - b->a) >> 24;
     int i = b->chunk[k] - 1;
     uintptr_t end = MIN(b->b, c_lo + BIG_S + pg);
-    if (i >= 0 && g_pools[i].end >= end) return i;
+    uintptr_t want = MIN(b->hi, end);
+    if (i >= 0 && (g_pools[i].end >= b->hi || g_pools[i].end >= want)) return i;
     int n = big_new(b, c_lo, MIN(b->b, c_lo + BIG_S), end, end >= b->b ? REACH_END : REACH_SHORT);
     if (n < 0) return -1;
     if (i >= 0) {
         if (g_pools[i].gbuf) {
-            if (g_pools[i].gbuf_res) { [b->old addObject:g_pools[i].gbuf]; g_pool_res_n--; }
-            [g_keep removeObject:g_pools[i].gbuf];
+            id<MTLBuffer> old_gb = g_pools[i].gbuf;
+            [g_keep removeObject:old_gb];
+            if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+            [g_dead_pools addObject:old_gb];
+            if (g_pools[i].gbuf_res) g_pool_res_n--;
+            pool_gone_release_one(old_gb);
         }
-        if (g_pools[i].res) { [b->old addObject:g_pools[i].buf]; g_pool_res_n--; }
-        [g_keep removeObject:g_pools[i].buf]; g_pools[n].res = 0;
+        if (g_pools[i].buf) {
+            id<MTLBuffer> old_b = g_pools[i].buf;
+            if (g_pools[i].res) { [b->old addObject:old_b]; g_pool_res_n--; }
+            [g_keep removeObject:old_b];
+        }
+        g_pools[n].res = 0;
         if (g_pools[i].lo != g_pools[n].lo) g_pidx_ok = 0;
         pidx_removing(n); g_pools[i] = g_pools[n]; g_npool--; n = i;
     }
@@ -3886,11 +3915,19 @@ static int big_lookup(big_pool *b, uint64_t addr, uint64_t len) {
     int n = big_new(b, lo, lo + BIG_S, end, end >= b->b ? REACH_END : REACH_SHORT); if (n < 0) return -1;
     if (i >= 0) {   // lengthened: what is encoded with the shorter chunk keeps it, resident, until the pool goes
         if (g_pools[i].gbuf) {
-            if (g_pools[i].gbuf_res) { [b->old addObject:g_pools[i].gbuf]; g_pool_res_n--; }
-            [g_keep removeObject:g_pools[i].gbuf];
+            id<MTLBuffer> old_gb = g_pools[i].gbuf;
+            [g_keep removeObject:old_gb];
+            if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+            [g_dead_pools addObject:old_gb];
+            if (g_pools[i].gbuf_res) g_pool_res_n--;
+            pool_gone_release_one(old_gb);
         }
-        if (g_pools[i].res) { [b->old addObject:g_pools[i].buf]; g_pool_res_n--; }
-        [g_keep removeObject:g_pools[i].buf]; g_pools[n].res = 0;
+        if (g_pools[i].buf) {
+            id<MTLBuffer> old_b = g_pools[i].buf;
+            if (g_pools[i].res) { [b->old addObject:old_b]; g_pool_res_n--; }
+            [g_keep removeObject:old_b];
+        }
+        g_pools[n].res = 0;
         if (g_pools[i].lo != g_pools[n].lo) g_pidx_ok = 0;   // the same stride starts at the same place; were it not, i's index entry would be out of order
         pidx_removing(n); g_pools[i] = g_pools[n]; g_npool--; n = i;
     }
@@ -4826,11 +4863,13 @@ static int pool_try_gmem_span_locked(int idx, uintptr_t alo, uintptr_t ahi, uint
         id<MTLBuffer> gb = pool_buf_made_(p->key, (uint64_t)(ab - aa), aa, ab, 0);
         if (gb) {
             if (p->gbuf) {
+                id<MTLBuffer> old_gb = p->gbuf;
                 if (!*span_gone_io) *span_gone_io = [NSMutableArray array];
-                [g_keep removeObject:p->gbuf]; [*span_gone_io addObject:p->gbuf];
+                [g_keep removeObject:old_gb]; [*span_gone_io addObject:old_gb];
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
-                [g_dead_pools addObject:p->gbuf];
+                [g_dead_pools addObject:old_gb];
                 if (p->gbuf_res) { p->gbuf_res = 0; g_pool_res_n--; }
+                p->gbuf = nil; p->gbuf_a = p->gbuf_b = 0;
             }
             [g_keep addObject:gb]; p->gbuf = gb; p->gbuf_a = aa; p->gbuf_b = ab;
         }
@@ -4863,10 +4902,11 @@ static void res_trickle(void) {
             pool_res_mark(k, UNW_RE_RAW); res_add_noheap(p->gbuf); p->gbuf_res = 1; g_pool_res_n++; atomic_fetch_add(&g_pool_res_open, 1); added++; used += len;
         } else {
             if (p->gbuf) {
+                id<MTLBuffer> old_gb = p->gbuf;
                 if (!span_gone) span_gone = [NSMutableArray array];
-                [g_keep removeObject:p->gbuf]; [span_gone addObject:p->gbuf];
+                [g_keep removeObject:old_gb]; [span_gone addObject:old_gb];
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
-                [g_dead_pools addObject:p->gbuf];
+                [g_dead_pools addObject:old_gb];
                 if (p->gbuf_res) { p->gbuf_res = 0; g_pool_res_n--; }
                 p->gbuf = nil; p->gbuf_a = p->gbuf_b = 0;
             }
@@ -9718,7 +9758,7 @@ static uint64_t up_pool_cap(void) {
     }
     return cap;
 }
-static int up_pool_low(uint64_t extra) { uint64_t a = g_rh_avail ? g_rh_avail() : 0; return a && a < extra + UP_POOL_MARGIN; }   // the headroom is under extra + 1 GB
+static int up_pool_low(uint64_t extra) { uint64_t a = g_rh_avail ? g_rh_avail() : 0; return (a && a < extra + UP_POOL_MARGIN) || gpu_ws_low(extra, UP_POOL_MARGIN); }   // headroom or GPU working set under extra + 1 GB
 static int up_pool_put(id<MTLBuffer> b) {   // the batch's feedback handler (the GPU is done with b): 1 kept, still resident; 0 the caller retires it
     if (!up_pool_cap() || !mtl_is_buf((id)b) || b.length != UP_BLOCK_SIZE || b.storageMode != MTLStorageModePrivate) return 0;
     int low = up_pool_low(b.length);
@@ -11848,7 +11888,7 @@ static void lz_seen_forget(const lz_desc_key *k) {
     int i = lz_seen_find(k); if (i >= 0) { memmove(g_lz_seen + i, g_lz_seen + i + 1, (g_lz_nseen - (unsigned)i - 1) * sizeof *g_lz_seen); g_lz_nseen--; }
     os_unfair_lock_unlock(&g_lza_lk);
 }
-static int lz_headroom_low(uint64_t extra) { uint64_t a = g_rh_avail ? g_rh_avail() : 0; return a && a < extra + (1ull << 30); }   // the headroom (iOS) under extra + 1 GB
+static int lz_headroom_low(uint64_t extra) { uint64_t a = g_rh_avail ? g_rh_avail() : 0; return (a && a < extra + (1ull << 30)) || gpu_ws_low(extra, 1ull << 30); }   // CPU headroom or GPU working set under extra + 1 GB
 static dispatch_queue_t lz_ahead_q(void) {
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.lz-ahead", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
@@ -12008,6 +12048,12 @@ static id<MTLTexture> lz_whole(const tex_t *t, id<MTLTexture> in, const char *wh
         lz_map_all(z, root, why); return nil;
     }
     MTLTextureDescriptor *d = t && in == root ? tex_desc(t, 0) : nil;
+    if (z->bytes >= (64ull << 20) && lz_headroom_low(z->bytes)) {
+        int n_up = 0, n_ups = 0;
+        up_pool_release(&n_up);
+        up_src_pool_release(&n_ups);
+        if (n_up || n_ups) res_commit_soon(0, 0);
+    }
     id<MTLTexture> mt = nil; int ahead = 0, waited = 0, rr = 0; uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (d && d.textureType == MTLTextureType2D && d.pixelFormat == root.pixelFormat && d.width == root.width && d.height == root.height && d.mipmapLevelCount == 1 && (d.usage & MTLTextureUsageRenderTarget)) {
         // DM_NVN_LZ_AHEAD: the texture made ahead, when it is the one made here (the same description; the worker's descriptor was tex_desc's at lz_make)
@@ -26509,9 +26555,11 @@ static int gmem_split_on(void) { static int v = -1; if (v < 0) { const char *e =
 static int gmem_keep_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_GMEM_KEEP"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_GMEM_KEEP=0: the raw pool table is built again at every change of the pool set, as before"); } return v; }
 void mtl_gmem_builds(uint64_t *builds, uint64_t *kept) { *builds = g_gmem_builds; *kept = g_gmem_kept; }
 uint64_t mtl_gmem_reused(void) { return g_gmem_reused; }
+static id<MTLBuffer> zero_bank(void);
 static id<MTLBuffer> gmem_map_at(int current);
 static id<MTLBuffer> gmem_map(void) { return gmem_map_at(0); }   // a draw's: the commit makes its word current (gmem_commit_patch)
 static id<MTLBuffer> gmem_map_at(int current) {
+    if (__builtin_expect(gpu_gone(), 0)) return g_gmem_buf ? g_gmem_buf : zero_bank();
     uint64_t gen = gmem_gen_now();
     if (g_gmem_buf && g_gmem_gen == gen) { if (g_gmem_slot >= 0) g_gmem_ring[g_gmem_slot].fence = g_fence + 1; return g_gmem_buf; }   // this submission holds it (mtl_sub_commit's fence)
     if (!current && g_gmem_buf && g_gmem_sub == g_sub_serial && gmem_drop_now() <= g_gmem_gen && gmem_keep_on()) { g_gmem_kept++; if (g_gmem_slot >= 0) g_gmem_ring[g_gmem_slot].fence = g_fence + 1; return g_gmem_buf; }
@@ -26623,10 +26671,11 @@ static id<MTLBuffer> gmem_map_at(int current) {
             lo = MAX((uint64_t)MAX(p->lo, p->gbuf_a), end); hi = (uint64_t)MIN(p->hi, p->gbuf_b); delta = p->gbuf.gpuAddress - p->gbuf_a;
         } else {
             if (p->gbuf) {
+                id<MTLBuffer> old_gb = p->gbuf;
                 if (!span_gone) span_gone = [NSMutableArray array];
-                [g_keep removeObject:p->gbuf]; [span_gone addObject:p->gbuf];
+                [g_keep removeObject:old_gb]; [span_gone addObject:old_gb];
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
-                [g_dead_pools addObject:p->gbuf];
+                [g_dead_pools addObject:old_gb];
                 if (p->gbuf_res) { p->gbuf_res = 0; g_pool_res_n--; }
                 p->gbuf = nil; p->gbuf_a = p->gbuf_b = 0;
             }
@@ -26738,9 +26787,10 @@ static inline int gptr_memo_on(void) {
     if (__builtin_expect(g_gptr_memo_on < 0, 0)) { const char *e = getenv("DM_NVN_GPTR_MEMO"); g_gptr_memo_on = !(e && !strcmp(e, "0")); if (!g_gptr_memo_on) MLOG("DM_NVN_GPTR_MEMO=0: every raw pointer a shader's storage word holds is looked up in the pool table at each binding, as before"); }
     return g_gptr_memo_on;
 }
-static void gmem_discover_ptr(uint64_t ptr) {
+static void gmem_discover_ptr_ex(uint64_t ptr, int heuristic) {
     g_gptr_reads++;
     if (ptr < 0x10000ull) return;
+    if (heuristic && (ptr & 3ull)) return;   // heuristic UBO qword scan: natural 4-byte alignment rejects 75% of packed float/int false positives
     // Fast lock-free reject for non-pointer float/int qwords outside all registered pool ranges (monotonic bounding box: never false-negatives)
     if (ptr < atomic_load_explicit(&g_pool_min_lo, memory_order_relaxed) || ptr >= atomic_load_explicit(&g_pool_max_hi, memory_order_relaxed)) return;
     // DM_NVN_GPTR_MEMO (on by default; =0 as before): the last logical ranges found, with the pool generation they were found at. A pointer into one of them while that
@@ -26754,8 +26804,32 @@ static void gmem_discover_ptr(uint64_t ptr) {
     uintptr_t lo = 0, hi = 0;
     pthread_mutex_lock(&g_mu);
     int b = big_of(ptr), p = b < 0 ? pool_held(ptr, 1) : -1;
-    if (b >= 0) { lo = g_big[b].lo; hi = g_big[b].hi; }
-    else if (p >= 0) { lo = g_pools[p].lo; hi = g_pools[p].hi; }
+    if (b >= 0) {
+        int skip = 0;
+        if (g_big[b].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) {
+            int any_other = 0;
+            for (int c = 0; c < g_npool && !any_other; c++) if (g_pools[c].key == g_big[b].mem && g_pools[c].n_other) any_other = 1;
+            if (!any_other) skip = 1;
+        }
+        if (!skip && heuristic && (g_big[b].pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !addr_meets(g_big[b].lo, g_big[b].hi)) {
+            int any_other = 0;
+            for (int c = 0; c < g_npool && !any_other; c++) if (g_pools[c].key == g_big[b].mem && g_pools[c].n_other) any_other = 1;
+            if (!any_other) skip = 1;
+        }
+        if (!skip) {
+            if (heuristic) {
+                uintptr_t c_lo = (((uintptr_t)ptr - g_big[b].a) & ~(uintptr_t)(BIG_S - 1)) + g_big[b].a;
+                lo = MAX(g_big[b].lo, c_lo);
+                hi = MIN(g_big[b].hi, c_lo + 2 * (uintptr_t)BIG_S);
+            } else {
+                lo = g_big[b].lo; hi = g_big[b].hi;
+            }
+        }
+    } else if (p >= 0) {
+        if (!((g_pools[p].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !g_pools[p].n_other)) {
+            lo = g_pools[p].lo; hi = g_pools[p].hi;
+        }
+    }
     int fresh = hi > lo && !addr_meets(lo, hi);
     const uint64_t fgen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed);   // under g_mu: the generation this pool or run was found at
     pthread_mutex_unlock(&g_mu);
@@ -26764,6 +26838,7 @@ static void gmem_discover_ptr(uint64_t ptr) {
     // kept only when nothing moved the generation from the lookup to after the range was addressed (its own addition moves it: the next read looks once more, then keeps)
     if (hi > lo && ptr >= lo && ptr < hi && atomic_load_explicit(&g_pool_gen, memory_order_acquire) == fgen) { memo[memo_at & 3] = (__typeof__(memo[0])){fgen, lo, hi}; memo_at++; }
 }
+static inline void gmem_discover_ptr(uint64_t ptr) { gmem_discover_ptr_ex(ptr, 0); }
 static void gmem_discover(NvShader *sh, int stage) {
     g_gptr_bindings++;
     for (int q = 0; q < sh->rf.ngptr; q++) {
@@ -26783,13 +26858,13 @@ static void gmem_discover(NvShader *sh, int stage) {
             if (!has_pend) {
                 for (uint64_t o = 0; o < lim; o += 8) {
                     uint64_t ptr; memcpy(&ptr, base + o, 8);
-                    if (ptr >= plo && ptr < phi) gmem_discover_ptr(ptr);
+                    if (ptr >= plo && ptr < phi) gmem_discover_ptr_ex(ptr, 1);
                 }
             } else {
                 for (uint64_t o = 0; o < lim; o += 8) {
                     uint64_t at = u->addr + o, ptr = 0; int kind;
                     if (!pend_read(at, 8, &ptr, &kind)) memcpy(&ptr, base + o, 8);
-                    if (ptr >= plo && ptr < phi) gmem_discover_ptr(ptr);
+                    if (ptr >= plo && ptr < phi) gmem_discover_ptr_ex(ptr, 1);
                 }
             }
             continue;
@@ -36429,8 +36504,8 @@ void mtl_exec(const uint8_t *p) {
                     // here, so the continuation is begun with the buffer and its samples are counted (they used not to be: RED "occlusion query counting began in a pass without a visibility buffer")
                     if (g_enc && !g_enc_has_vis) { PD("M %llu occlusion query counting starts: render pass split here", g_stat_pass); rp_end(); } }
                 break; }
-            case OP_CLEAR_BUF: { const p_clear_buf *cb = a; mtl_sub_fill(cb->addr, cb->size, cb->value); break; }
-            case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
+            case OP_CLEAR_BUF: { if (__builtin_expect(gpu_gone(), 0)) break; const p_clear_buf *cb = a; mtl_sub_fill(cb->addr, cb->size, cb->value); break; }
+            case OP_COPY_B2B: { if (__builtin_expect(gpu_gone(), 0)) break; uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
                 PD("Y copy_b2b cmd=%p src=%#llx dst=%#llx bytes=%llu", p, (unsigned long long)s_, (unsigned long long)d, (unsigned long long)n); mtl_sub_copy(s_, d, n); break; }
             case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
                 if (p == g_mdx_stop) { g_mdx_epoch++; g_mdx_stop = NULL; }   // it writes a record or count that masked copies were made of (mdx_run)
@@ -36462,6 +36537,7 @@ void mtl_exec(const uint8_t *p) {
                 g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; g_rt_gen++; break;
             }
             case OP_CLEAR_COLOR: {
+                if (__builtin_expect(gpu_gone(), 0)) break;
                 const p_clear_color *c = a;
                 if (g_rc_skip) { PD("c %llu color clear skipped by conditional rendering slot%d", g_stat_pass, c->index); break; }
                 g_fb_tiled_bar = 0;
@@ -36494,6 +36570,7 @@ void mtl_exec(const uint8_t *p) {
                 break;
             }
             case OP_CLEAR_DS: {
+                if (__builtin_expect(gpu_gone(), 0)) break;
                 const p_clear_ds *c = a;
                 if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
                 g_fb_dclr++; g_fb_tiled_bar = 0;   // a depth snapshot taken before it is not reused by a reading draw (fb_dsnap_live)
@@ -36542,14 +36619,15 @@ void mtl_exec(const uint8_t *p) {
                 break;
             }
             case OP_MULTI_DRAW:
+                if (__builtin_expect(gpu_gone(), 0)) break;
                 // A lookahead from outside the range stops at its boundary, including scans for inline writes to the arguments.
                 g_mdx_epoch++; g_mdx_stop = NULL;
                 if (!g_rc_skip) draw_multi(a);
                 g_mdx_epoch++;
                 break;
-            case OP_DRAW: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
+            case OP_DRAW: { if (__builtin_expect(gpu_gone(), 0) || g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
                 p_draw t; g_exec_cur = p; g_exec_next = p + h.size; draw(draw_rec(a, h.size, &t), NULL); g_exec_next = NULL; break; }   // Lookahead start point
-            case OP_DRAW_IDX: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
+            case OP_DRAW_IDX: { if (__builtin_expect(gpu_gone(), 0) || g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
                 p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; draw(NULL, draw_idx_rec(a, h.size, &t)); g_exec_next = NULL; break; }
             // Do not mark dirty if the state did not change (the game often re-sends the same program / state block / vertex format before each draw; the dirty flag only decides whether to re-fetch the pipeline / depth-stencil object, and equal values mean the same object)
             case OP_BIND_PROGRAM: { const p_bind_program *b = a; state_op(h.op,a);
@@ -36576,19 +36654,20 @@ void mtl_exec(const uint8_t *p) {
                 state_op(h.op, a); tf_state_gpu(b); break; }
             case OP_PRIM_RESTART: state_op(h.op, a); break;
             case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
-            case OP_COPY_B2T: g_fb_tiled_bar = 0; copy_b2t(a, h.size); break;
-            case OP_COPY_T2B: g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
-            case OP_COPY_T2T: g_fb_tiled_bar = 0; copy_t2t(a); break;
-            case OP_DRAW_TEX: g_fb_tiled_bar = 0; draw_tex(a); break;
+            case OP_COPY_B2T: if (__builtin_expect(gpu_gone(), 0)) break; g_fb_tiled_bar = 0; copy_b2t(a, h.size); break;
+            case OP_COPY_T2B: if (__builtin_expect(gpu_gone(), 0)) break; g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
+            case OP_COPY_T2T: if (__builtin_expect(gpu_gone(), 0)) break; g_fb_tiled_bar = 0; copy_t2t(a); break;
+            case OP_DRAW_TEX: if (__builtin_expect(gpu_gone(), 0)) break; g_fb_tiled_bar = 0; draw_tex(a); break;
             case OP_CLEAR_TEX: {   // defer whole single-slice GPU-only clears into g_lc, else batch or run standalone
+                if (__builtin_expect(gpu_gone(), 0)) break;
                 g_fb_tiled_bar = 0;
                 if (lc_on() && clear_tex_defer(a)) break;
                 if (g_nlc) lc_land();
                 const uint8_t *next = clear_tex_batch(p);
                 if (next != p) { p = next; if (g_rg_redirect) { p = g_rg_redirect; g_rg_redirect = NULL; } continue; }
                 clear_tex(a); break; }
-            case OP_DLSS: g_fb_tiled_bar = 0; dlss_eval(a); break;
-            case OP_DISPATCH: g_fb_tiled_bar = 0; if (g_csh_n && csh_take(p)) { PD("H %llu dispatch already run ahead of the pass", g_stat_pass); break; }
+            case OP_DLSS: if (__builtin_expect(gpu_gone(), 0)) break; g_fb_tiled_bar = 0; dlss_eval(a); break;
+            case OP_DISPATCH: if (__builtin_expect(gpu_gone(), 0)) break; g_fb_tiled_bar = 0; if (g_csh_n && csh_take(p)) { PD("H %llu dispatch already run ahead of the pass", g_stat_pass); break; }
                 dispatch(a); break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4);   // ordered at the next draw pass (barrier_game); inside a pass with shader writes, the pass ends first (swrite_note); in one without, before its next write (prog_swrites)
                 int order = g_enc && (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT));

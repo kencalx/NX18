@@ -104,14 +104,15 @@ int main(void) { @autoreleasepool {
     mtl_pool_addressed((void *)0x1000, 0x1000); mtl_pool_addressed((void *)0x3000, 0x1000); mtl_pool_addressed((void *)0x2000, 0x1000); CHECK("touching ranges merge", g_naddr == 1 && g_addr[0].lo == 0x1000 && g_addr[0].hi == 0x4000);
     mtl_pool_addressed((void *)0x2000, 0x100); CHECK("a covered range adds nothing", g_naddr == 1);
     mtl_pool_addressed((void *)0x8000, 0x1000); CHECK("a separate range", g_naddr == 2 && addr_meets(0x8800, 0x8900) && !addr_meets(0x5000, 0x6000) && addr_meets(0x3fff, 0x5000) && !addr_meets(0x4000, 0x5000));
-    // A sub-range address inside the 1 GB pool wires only its 16 MiB chunk in the raw table (not big_full); addressing the whole pool promotes it to big_full
+    // A sub-range address inside the 1 GB pool wires only its 16 MiB chunk in the raw table (not big_full); addressing the whole pool keeps it chunked (big_chunk_gmem, no duplicate 1 GB buffer), while an unknown-length lookup promotes to big_full
     mtl_pool_addressed((void *)(uintptr_t)(base + 900 * MB), 4096);
     mtl_sub_begin(); CHECK("pool table made again", gmem_map_gpu() != 0); finish();
     CHECK("a sub-range address keeps the pool in chunks (no big_full)", g_big[0].full == 0 && look(base + 900 * MB, 4096).length <= 3u * BIG_S);
     mtl_pool_addressed((void *)(uintptr_t)base, GB);
-    mtl_sub_begin(); CHECK("pool table made whole", gmem_map_gpu() != 0); finish();
-    CHECK("the whole pool has an entry", g_big[0].full > 0 && g_pools[g_big[0].full - 1].end == base + GB);
-    CHECK("lookups take it", look(base + 900 * MB, 4096).length == GB);
+    mtl_sub_begin(); CHECK("pool table made chunked whole", gmem_map_gpu() != 0); finish();
+    CHECK("whole-pool raw addressing stays chunked without big_full duplication", g_big[0].full == 0);
+    CHECK("unknown-length lookup promotes to big_full", look(base + 900 * MB, 0).length == GB && g_big[0].full > 0 && g_pools[g_big[0].full - 1].end == base + GB);
+    CHECK("subsequent lookups take big_full", look(base + 900 * MB, 4096).length == GB);
     // The lookup hint of a 2 MiB chunk: tagged with the chunk, names the entry holding all of it, and a chunk only partly inside has none of its own
     {
         const uint8_t *map = (const uint8_t *)gmem_map().contents;
@@ -289,7 +290,8 @@ int main(void) { @autoreleasepool {
         nvn_dirty_protect(wp + 600 * MB, 4096);
         mtl_pool_addressed(wp, GB);
         mtl_sub_begin(); CHECK("pool table over the protected pool", gmem_map_gpu() != 0); finish();
-        CHECK("the whole-pool buffer over a protected page takes GPU writes", look(wb + 700 * MB, 4096).length == GB && gpu_fill_ok(wb + 700 * MB, 4096, 0x7c));
+        CHECK("a chunked raw-table buffer over a protected page takes GPU writes", gpu_fill_ok(wb + 600 * MB, 4096, 0x7a));
+        CHECK("the whole-pool buffer over a protected page takes GPU writes", look(wb + 700 * MB, 0).length == GB && gpu_fill_ok(wb + 700 * MB, 4096, 0x7c));
         // Pools are 4 KB aligned and buffers whole host pages: a pool made after its neighbour's texture protected the page they share
         uint8_t *two = mmap(NULL, 4 * MB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (two == MAP_FAILED) abort();
         size_t pg = (size_t)getpagesize(), half = pg + 4096;
@@ -350,6 +352,64 @@ int main(void) { @autoreleasepool {
         g_nubd = 0; memset(g_ubd_pf, 0, sizeof g_ubd_pf); S.ssbo[5][0] = (p_bind_buf){0};
         mtl_pool_del(sp); mtl_drain();
         munmap(sp, BIG_MIN);
+    }
+    // OOT regression A: 4 KiB-aligned big_pool (b->hi < b->b on 16 KiB host pages) must not re-create tail chunks or leak into b->old across repeated gmem_map_at rebuilds.
+    {
+        size_t map_sz = (size_t)BIG_MIN + 0x4000u;
+        uint64_t pool_sz = (uint64_t)BIG_MIN + 0x1000u;
+        uint8_t *tp = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (tp == MAP_FAILED) abort();
+        uint64_t tb = (uint64_t)(uintptr_t)tp;
+        mtl_pool_add(tp, pool_sz);
+        mtl_pool_addressed(tp, pool_sz);
+        mtl_sub_begin();
+        CHECK("4 KiB tail big_pool: initial gmem_map_at succeeds", gmem_map_at(1) != nil);
+        pthread_mutex_lock(&g_mu);
+        int bi = big_of(tb);
+        int np_after1 = g_npool;
+        NSUInteger old_after1 = bi >= 0 ? g_big[bi].old.count : 999;
+        pthread_mutex_unlock(&g_mu);
+        for (int r = 0; r < 6; r++) {
+            gmem_pgen_bump(1);
+            CHECK("4 KiB tail big_pool: rebuild succeeds", gmem_map_at(1) != nil);
+        }
+        pthread_mutex_lock(&g_mu);
+        bi = big_of(tb);
+        CHECK("4 KiB tail big_pool: no duplicate chunks or b->old leak across rebuilds",
+              bi >= 0 && old_after1 == 0 && g_big[bi].old.count == 0 && g_npool == np_after1);
+        pthread_mutex_unlock(&g_mu);
+        finish();
+        mtl_pool_del(tp); mtl_drain();
+        munmap(tp, map_sz);
+    }
+    // OOT regression B: pool_ent.gbuf retirement (gmem_map_at / pool_try_gmem_span_locked) must hold a strong local before [g_keep removeObject:] so dropping g_res cannot trigger an ARC UAF.
+    {
+        size_t sz = 2 * MB;
+        uint8_t *gp = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (gp == MAP_FAILED) abort();
+        uint64_t gb = (uint64_t)(uintptr_t)gp;
+        mtl_pool_add(gp, sz);
+        mtl_pool_addressed(gp + 64 * 1024, 32 * 1024);
+        mtl_sub_begin();
+        CHECK("gbuf span UAF test: initial span build succeeds", gmem_map_at(1) != nil);
+        pthread_mutex_lock(&g_mu);
+        int pi = pool_peek(gb + 64 * 1024);
+        int had_gbuf = pi >= 0 && g_pools[pi].gbuf != nil;
+        if (had_gbuf) {
+            id<MTLBuffer> drop_res = g_pools[pi].gbuf;
+            if (g_pools[pi].gbuf_res) { res_remove(drop_res); g_pools[pi].gbuf_res = 0; g_pool_res_n--; }
+        }
+        pthread_mutex_unlock(&g_mu);
+        res_commit();   // g_keep now holds the sole strong reference to p->gbuf (same state as right after res_drop_all)
+        CHECK("gbuf span UAF test: sub-range buffer created", had_gbuf);
+        mtl_pool_addressed(gp, sz);   // expand to full pool so gmem_map_at retires p->gbuf into span_gone
+        gmem_pgen_bump(1);
+        CHECK("gbuf span UAF test: full-pool rebuild retires gbuf without UAF", gmem_map_at(1) != nil);
+        pthread_mutex_lock(&g_mu);
+        pi = pool_peek(gb);
+        CHECK("gbuf span UAF test: p->gbuf cleared after retirement", pi >= 0 && g_pools[pi].gbuf == nil);
+        pthread_mutex_unlock(&g_mu);
+        finish();
+        mtl_pool_del(gp); mtl_drain();
+        munmap(gp, sz);
     }
     printf("t_pool_chunks: %d checks, %d failed\n", checks, failed); return failed != 0;
 }}
