@@ -82,8 +82,8 @@ void *guest_sym(const char *name) {
     return NULL;
 }
 static void destroy_event(test_event *ev) {
-    uint64_t r[32] = {ev->wh}; assert(ev->wh && svc_thread(0x16, r) && !r[0]);
-    r[0] = ev->rh; assert(svc_thread(0x16, r) && !r[0]);
+    uint64_t r[32] = {ev->rh}; assert(ev->rh && svc_thread(0x16, r) && !r[0]);
+    r[0] = ev->wh; assert(ev->wh && svc_thread(0x16, r) && !r[0]);
     ev->wh = ev->rh = 0;
 }
 static int signalled(test_event *ev) {

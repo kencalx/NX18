@@ -95,7 +95,7 @@ static float adpcm_next(sv_voice *v, const uint8_t *buf, uint64_t size) {   // t
     int pred = hdr >> 4 & 7, nib = sub & 1 ? b & 15 : b >> 4, scale = hdr & 15;
     if (scale > 12) scale = 12;
     if (nib >= 8) nib -= 16;
-    int64_t s = (((int64_t)nib << scale) * 2048 + 1024 + (int64_t)co[pred * 2] * v->h1 + (int64_t)co[pred * 2 + 1] * v->h2) >> 11;
+    int64_t s = ((int64_t)nib * (2048LL << scale) + 1024 + (int64_t)co[pred * 2] * v->h1 + (int64_t)co[pred * 2 + 1] * v->h2) >> 11;
     s = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
     v->h2 = v->h1; v->h1 = (int16_t)s;
     return (float)s;
