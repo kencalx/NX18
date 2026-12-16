@@ -20,7 +20,10 @@ Pipeline:
 
 import argparse
 import hashlib
+import importlib.util
+import json
 import math
+import re
 import shutil
 import struct
 import subprocess
@@ -31,6 +34,7 @@ IN_CH = 16
 HID_CH = 32
 WIN_LEN = 16
 OUT_CH = 12
+DEFAULT_PKG_H = Path(__file__).resolve().parents[1] / "nvn" / "nvn_hyper_gov_pkg.h"
 
 
 def make_model_class():
@@ -499,8 +503,323 @@ def emit_header(weights_pt: Path, mlmodelc_dir: Path, out_h: Path) -> None:
     )
 
 
+def _canonical_regimes() -> list[tuple[str, list[list[float]]]]:
+    """Build 4 deterministic [16][16] canonical A20 Pro telemetry regimes for golden replay."""
+    specs: list[tuple[str, list[list[float]]]] = []
+    names = ("cool_steady", "pre_droop_thermal", "cool_cpu_burst", "mem_leak_120hz")
+    for r, name in enumerate(names):
+        grid = [[0.0] * WIN_LEN for _ in range(IN_CH)]
+        for t in range(WIN_LEN):
+            frac = float(t) / float(WIN_LEN - 1)
+            ch = [
+                0.40, 0.02, 0.95, 0.02, 0.25, 0.00, 0.833, 0.78,
+                0.00, 0.00, 0.00, 0.05, 0.50, 0.00, 0.95, 0.00,
+            ]
+            if r == 1:
+                ch[0] = 0.75 + 0.12 * frac
+                ch[1] = 0.10 + 0.25 * frac
+                ch[2] = 0.92 - 0.26 * frac
+                ch[4] = 0.62 + 0.22 * frac
+                ch[5] = 0.33 if frac > 0.7 else 0.0
+                ch[7] = 0.52 - 0.12 * frac
+            elif r == 2:
+                ch[0] = 0.45
+                ch[2] = 0.94
+                ch[3] = 0.28
+                ch[6] = 0.78
+                ch[7] = 0.42
+                ch[8] = 0.75
+                ch[10] = 0.30
+            elif r == 3:
+                ch[0] = 0.90
+                ch[7] = 0.28
+                ch[11] = 0.65 + 0.20 * frac
+                ch[12] = 0.85
+                ch[13] = 0.55
+                ch[15] = 0.50
+            for c in range(IN_CH):
+                grid[c][t] = round(max(0.0, min(1.0, ch[c])), 6)
+        specs.append((name, grid))
+    return specs
+
+
+def _u16_to_f32(bits: int) -> float:
+    raw = struct.pack("<H", bits & 0xFFFF)
+    v = struct.unpack("<e", raw)[0]
+    return float(v) if math.isfinite(v) else 0.0
+
+
+def _load_pkg_header_weights(pkg_h: Path) -> tuple[dict[str, list[float]], str, int]:
+    txt = pkg_h.read_text(encoding="utf-8")
+    mh = re.search(r'#define\s+HYPER_GOV_ANE_PKG_HASH\s+"([0-9a-fA-F]+)"', txt)
+    m32 = re.search(r"#define\s+HYPER_GOV_ANE_PKG_HASH32\s+0x([0-9a-fA-F]+)u", txt)
+    pkg_hash = mh.group(1) if mh else "unknown"
+    pkg_hash32 = int(m32.group(1), 16) if m32 else 0
+    weights: dict[str, list[float]] = {}
+    for name in (
+        "c1_w", "c1_b", "c2_w", "c2_b", "c3_w", "c3_b",
+        "cpool_w", "cpool_b", "cmix_w", "cmix_b", "chead_w", "chead_b",
+    ):
+        m = re.search(rf"k_hyper_gov_{name}\[\d+\]\s*=\s*\{{([^}}]+)\}};", txt, re.S)
+        if not m:
+            raise SystemExit(f"Missing weight array k_hyper_gov_{name} in {pkg_h}")
+        hex_vals = re.findall(r"0x([0-9a-fA-F]+)u", m.group(1))
+        weights[name] = [_u16_to_f32(int(h, 16)) for h in hex_vals]
+    return weights, pkg_hash, pkg_hash32
+
+
+def _py_silu(x: float) -> float:
+    if x > 20.0:
+        return x
+    if x < -20.0:
+        return 0.0
+    return x / (1.0 + math.exp(-x))
+
+
+def _py_eval_grid(weights: dict[str, list[float]], x0: list[list[float]]) -> list[float]:
+    c1_w, c1_b = weights["c1_w"], weights["c1_b"]
+    h1 = [[0.0] * WIN_LEN for _ in range(HID_CH)]
+    for o in range(HID_CH):
+        b = c1_b[o]
+        for t in range(WIN_LEN):
+            acc = b
+            for c in range(IN_CH):
+                wb = (o * IN_CH + c) * 3
+                if t > 0:
+                    acc += x0[c][t - 1] * c1_w[wb]
+                acc += x0[c][t] * c1_w[wb + 1]
+                if t + 1 < WIN_LEN:
+                    acc += x0[c][t + 1] * c1_w[wb + 2]
+            h1[o][t] = _py_silu(acc)
+
+    c2_w, c2_b = weights["c2_w"], weights["c2_b"]
+    h2 = [[0.0] * WIN_LEN for _ in range(HID_CH)]
+    for o in range(HID_CH):
+        b = c2_b[o]
+        for t in range(WIN_LEN):
+            acc = b
+            for c in range(HID_CH):
+                wb = (o * HID_CH + c) * 3
+                if t >= 2:
+                    acc += h1[c][t - 2] * c2_w[wb]
+                acc += h1[c][t] * c2_w[wb + 1]
+                if t + 2 < WIN_LEN:
+                    acc += h1[c][t + 2] * c2_w[wb + 2]
+            h2[o][t] = _py_silu(acc)
+
+    c3_w, c3_b = weights["c3_w"], weights["c3_b"]
+    h3 = [[0.0] * WIN_LEN for _ in range(HID_CH)]
+    for o in range(HID_CH):
+        b = c3_b[o]
+        for t in range(WIN_LEN):
+            acc = b
+            for c in range(HID_CH):
+                wb = (o * HID_CH + c) * 3
+                if t >= 4:
+                    acc += h2[c][t - 4] * c3_w[wb]
+                acc += h2[c][t] * c3_w[wb + 1]
+                if t + 4 < WIN_LEN:
+                    acc += h2[c][t + 4] * c3_w[wb + 2]
+            h3[o][t] = _py_silu(acc)
+
+    cp_w, cp_b = weights["cpool_w"], weights["cpool_b"]
+    hp = [
+        _py_silu(cp_b[o] + sum(h3[o][t] * cp_w[o * WIN_LEN + t] for t in range(WIN_LEN)))
+        for o in range(HID_CH)
+    ]
+    cm_w, cm_b = weights["cmix_w"], weights["cmix_b"]
+    hm = [
+        _py_silu(cm_b[o] + sum(hp[c] * cm_w[o * HID_CH + c] for c in range(HID_CH)))
+        for o in range(HID_CH)
+    ]
+    ch_w, ch_b = weights["chead_w"], weights["chead_b"]
+    out: list[float] = []
+    for o in range(OUT_CH):
+        acc = ch_b[o] + sum(hm[c] * ch_w[o * HID_CH + c] for c in range(HID_CH))
+        out.append(round(max(-1.0, min(1.0, math.tanh(acc))), 6))
+    return out
+
+
+def export_debugger_bundle(
+    out_dir: Path,
+    weights_pt: Path | None,
+    mlmodelc_dir: Path | None,
+) -> None:
+    """Export deterministic golden replay I/O JSON + manifest for Core AI Debugger.app."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    regimes = _canonical_regimes()
+    pkg_hash = "unknown"
+    pkg_hash32 = 0
+    weight_source = "embedded_pkg_h"
+
+    cases: list[dict[str, object]] = []
+    if weights_pt is not None and importlib.util.find_spec("torch") is not None:
+        import torch
+
+        Net = make_model_class()
+        model = Net().eval()
+        sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
+        model.load_state_dict({k: v.float() for k, v in sd.items()})
+        model = model.eval().half()
+        weight_source = weights_pt.name
+        with torch.no_grad():
+            for name, grid in regimes:
+                x_t = torch.tensor(grid, dtype=torch.float16).view(1, IN_CH, 1, WIN_LEN)
+                y_t = model(x_t).float().view(OUT_CH).tolist()
+                cases.append(
+                    {
+                        "name": name,
+                        "input_bc1s": [[[[v for v in row]] for row in grid]],
+                        "expected_y12": [round(float(v), 6) for v in y_t],
+                    }
+                )
+    else:
+        weights, pkg_hash, pkg_hash32 = _load_pkg_header_weights(DEFAULT_PKG_H)
+        for name, grid in regimes:
+            y_out = _py_eval_grid(weights, grid)
+            cases.append(
+                {
+                    "name": name,
+                    "input_bc1s": [[[[v for v in row]] for row in grid]],
+                    "expected_y12": y_out,
+                }
+            )
+
+    if DEFAULT_PKG_H.exists() and pkg_hash == "unknown":
+        _, pkg_hash, pkg_hash32 = _load_pkg_header_weights(DEFAULT_PKG_H)
+
+    aimodel_exported = False
+    aimodel_rel = "HyperGovAneNet.aimodel"
+    if (
+        weights_pt is not None
+        and importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("coreai_torch") is not None
+    ):
+        export_aimodel(weights_pt, out_dir / aimodel_rel)
+        aimodel_exported = True
+
+    mlmodelc_exported = False
+    mlmodelc_rel = "HyperGovAneNet.mlmodelc"
+    if mlmodelc_dir is not None and mlmodelc_dir.exists():
+        dst_ml = out_dir / mlmodelc_rel
+        if dst_ml.exists():
+            shutil.rmtree(dst_ml)
+        shutil.copytree(mlmodelc_dir, dst_ml)
+        mlmodelc_exported = True
+
+    golden_path = out_dir / "golden_replay.json"
+    golden_payload = {
+        "schema_version": 1,
+        "model": "HyperGovAneNet",
+        "layout": "BC1S",
+        "input_name": "x",
+        "output_name": "y",
+        "input_shape": [1, IN_CH, 1, WIN_LEN],
+        "output_shape": [1, OUT_CH, 1, 1],
+        "dtype": "float16",
+        "weight_source": weight_source,
+        "cases": cases,
+    }
+    golden_path.write_bytes((json.dumps(golden_payload, indent=2) + "\n").encode("utf-8"))
+
+    manifest_path = out_dir / "manifest.json"
+    manifest_payload = {
+        "schema_version": 1,
+        "model": "HyperGovAneNet",
+        "target_tool": "Core AI Debugger.app",
+        "preferred_compute": "neural-engine",
+        "pkg_hash": pkg_hash,
+        "pkg_hash32": f"0x{pkg_hash32:08x}",
+        "input": {"name": "x", "shape": [1, IN_CH, 1, WIN_LEN], "dtype": "float16", "layout": "BC1S"},
+        "output": {"name": "y", "shape": [1, OUT_CH, 1, 1], "dtype": "float16", "backing_bytes": 64},
+        "artifacts": {
+            "golden_replay": golden_path.name,
+            "aimodel": aimodel_rel if aimodel_exported else None,
+            "mlmodelc": mlmodelc_rel if mlmodelc_exported else None,
+        },
+    }
+    manifest_path.write_bytes((json.dumps(manifest_payload, indent=2) + "\n").encode("utf-8"))
+    print(
+        f"Exported Core AI Debugger bundle -> {out_dir} "
+        f"(cases={len(cases)}, aimodel={aimodel_exported}, mlmodelc={mlmodelc_exported})"
+    )
+
+
+def explore_palettize(weights_pt: Path | None, seed: int) -> None:
+    """Evaluate coreai-opt 6-bit and 8-bit weight palettization accuracy vs size."""
+    if importlib.util.find_spec("coreai_opt") is None:
+        print("[palettize] coreai_opt is not installed in this environment; skipping Core AI palettization exploration.")
+        return
+    if importlib.util.find_spec("torch") is None:
+        print("[palettize] torch is not installed in this environment; skipping Core AI palettization exploration.")
+        return
+
+    import torch
+    import coreai_opt
+
+    Net = make_model_class()
+    base_model = Net().eval()
+    if weights_pt is not None and weights_pt.exists():
+        sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
+        base_model.load_state_dict({k: v.float() for k, v in sd.items()})
+    else:
+        weights, _, _ = _load_pkg_header_weights(DEFAULT_PKG_H)
+        sd_map = {
+            "c1.weight": (weights["c1_w"], (HID_CH, IN_CH, 1, 3)),
+            "c1.bias": (weights["c1_b"], (HID_CH,)),
+            "c2.weight": (weights["c2_w"], (HID_CH, HID_CH, 1, 3)),
+            "c2.bias": (weights["c2_b"], (HID_CH,)),
+            "c3.weight": (weights["c3_w"], (HID_CH, HID_CH, 1, 3)),
+            "c3.bias": (weights["c3_b"], (HID_CH,)),
+            "cpool.weight": (weights["cpool_w"], (HID_CH, 1, 1, WIN_LEN)),
+            "cpool.bias": (weights["cpool_b"], (HID_CH,)),
+            "cmix.weight": (weights["cmix_w"], (HID_CH, HID_CH, 1, 1)),
+            "cmix.bias": (weights["cmix_b"], (HID_CH,)),
+            "chead.weight": (weights["chead_w"], (OUT_CH, HID_CH, 1, 1)),
+            "chead.bias": (weights["chead_b"], (OUT_CH,)),
+        }
+        base_model.load_state_dict(
+            {k: torch.tensor(vals, dtype=torch.float32).view(shape) for k, (vals, shape) in sd_map.items()}
+        )
+
+    val_gen = torch.Generator(device="cpu")
+    val_gen.manual_seed(seed + 5500)
+    xv, _ = _synth_batch(128, torch.device("cpu"), val_gen)
+    with torch.no_grad():
+        ref_y = base_model(xv)
+    fp16_bytes = sum(p.numel() * 2 for p in base_model.parameters())
+    print(f"[palettize] baseline fp16_weights={fp16_bytes} B ({len(list(base_model.parameters()))} tensors)")
+
+    for nbits in (8, 6):
+        m_copy = Net().eval()
+        m_copy.load_state_dict(base_model.state_dict())
+        try:
+            opt_cfg = coreai_opt.OptimizationConfig(
+                global_config=coreai_opt.PalettizerConfig(nbits=nbits, mode="kmeans")
+            )
+            compressed = coreai_opt.palettize_weights(m_copy, opt_cfg)
+            with torch.no_grad():
+                pred_y = compressed(xv)
+            diff = (pred_y - ref_y).abs()
+            mse = float(diff.pow(2).mean().item())
+            psnr = 99.0 if mse <= 1e-12 else 10.0 * math.log10(4.0 / mse)
+            est_bytes = sum(
+                (p.numel() * nbits + 7) // 8 + (1 << nbits) * 2
+                if p.ndim >= 2
+                else p.numel() * 2
+                for p in base_model.parameters()
+            )
+            print(
+                f"[palettize] {nbits}-bit: est_bytes={est_bytes} B "
+                f"({100.0 * est_bytes / fp16_bytes:.1f}% of fp16) "
+                f"psnr={psnr:.2f} dB max_abs={float(diff.max().item()):.5f}"
+            )
+        except Exception as exc:
+            print(f"[palettize] {nbits}-bit failed ({type(exc).__name__}: {exc})")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Wave 54 HyperGovAneNet Core AI + ANE model builder")
+    ap = argparse.ArgumentParser(description="Wave 54/55 HyperGovAneNet Core AI + ANE model builder")
     ap.add_argument("--train-pt", type=Path, help="Train HyperGovAneNet and save FP16 weights (.pt)")
     ap.add_argument("--steps", type=int, default=2200, help="Optimizer steps (default: 2200)")
     ap.add_argument("--batch-size", type=int, default=128, help="Batch size (default: 128)")
@@ -508,7 +827,10 @@ def main() -> None:
     ap.add_argument("--weights", type=Path, help="Trained FP16 weights (.pt) for export")
     ap.add_argument("--export-aimodel", type=Path, help="Export static FP16 Core AI .aimodel (Core AI Debugger)")
     ap.add_argument("--export-ane-mlmodelc", type=Path, help="Export CoreML ANE FP16 .mlmodelc directory")
-    ap.add_argument("--emit-header", type=Path, help="Emit dm/gfx/nvn/nvn_hyper_gov_pkg.h")
+    ap.add_argument("--emit-header", type=Path, help="Emit embedded C header (requires --write-pkg to overwrite nvn_hyper_gov_pkg.h)")
+    ap.add_argument("--write-pkg", action="store_true", help="Allow overwriting dm/gfx/nvn/nvn_hyper_gov_pkg.h")
+    ap.add_argument("--export-debugger-bundle", type=Path, help="Export golden replay JSON + manifest for Core AI Debugger.app")
+    ap.add_argument("--explore-palettize", action="store_true", help="Evaluate coreai-opt 6-bit/8-bit palettization accuracy vs size")
     args = ap.parse_args()
 
     w_pt = args.weights
@@ -527,7 +849,13 @@ def main() -> None:
     if args.emit_header is not None:
         if w_pt is None or args.export_ane_mlmodelc is None:
             raise SystemExit("--emit-header requires --weights (or --train-pt) and --export-ane-mlmodelc")
+        if args.emit_header.name == "nvn_hyper_gov_pkg.h" and not args.write_pkg:
+            raise SystemExit("Refusing to overwrite nvn_hyper_gov_pkg.h without --write-pkg")
         emit_header(w_pt, args.export_ane_mlmodelc, args.emit_header)
+    if args.export_debugger_bundle is not None:
+        export_debugger_bundle(args.export_debugger_bundle, w_pt, args.export_ane_mlmodelc)
+    if args.explore_palettize:
+        explore_palettize(w_pt, args.seed)
 
 
 if __name__ == "__main__":

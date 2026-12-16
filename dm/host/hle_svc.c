@@ -969,6 +969,38 @@ void svc_mem_held(uint64_t *heap, uint64_t *alias, uint64_t *pool) { *heap = ato
 
 // Word-at-a-time boundaries of the bitmap run containing p (guest page index).
 static uint64_t alias_mask(unsigned n) { return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1; }
+// 64-bit word-wise bitmap operations over half-open bit range [lo, hi) with exact partial-word masking.
+static inline void svc_bitmap_mark(uint64_t *bm, uint64_t lo, uint64_t hi, int set) {
+    for (uint64_t b = lo; b < hi; ) {
+        unsigned sh = (unsigned)(b & 63u);
+        unsigned n = (unsigned)(hi - b < 64u - sh ? hi - b : 64u - sh);
+        uint64_t m = alias_mask(n) << sh;
+        if (set) bm[b >> 6] |= m;
+        else bm[b >> 6] &= ~m;
+        b += n;
+    }
+}
+static inline int svc_bitmap_test_any(const uint64_t *bm, uint64_t lo, uint64_t hi) {
+    for (uint64_t b = lo; b < hi; ) {
+        unsigned sh = (unsigned)(b & 63u);
+        unsigned n = (unsigned)(hi - b < 64u - sh ? hi - b : 64u - sh);
+        uint64_t m = alias_mask(n) << sh;
+        if (bm[b >> 6] & m) return 1;
+        b += n;
+    }
+    return 0;
+}
+static inline uint64_t svc_bitmap_find_free(const uint64_t *bm, uint64_t lo, uint64_t hi) {
+    for (uint64_t b = lo; b < hi; ) {
+        unsigned sh = (unsigned)(b & 63u);
+        unsigned n = (unsigned)(hi - b < 64u - sh ? hi - b : 64u - sh);
+        uint64_t m = alias_mask(n) << sh;
+        uint64_t free_bits = (~bm[b >> 6]) & m;
+        if (free_bits) return (b & ~UINT64_C(63)) + (uint64_t)__builtin_ctzll(free_bits);
+        b += n;
+    }
+    return hi;
+}
 static uint64_t alias_run_end(uint64_t p, uint64_t end, int mapped) {
     for (uint64_t first = p + 1; first < end;) {
         unsigned shift = first & 63, n = (unsigned)(end - first < 64 - shift ? end - first : 64 - shift);
@@ -1005,7 +1037,7 @@ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
     if (g_gf_n) {
         if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);
         if (g_gf_punch && !alias) guest_file_punch(lo, hi);
-        else if (g_gf_punch) { size_t pg = (size_t)getpagesize(); for (uint64_t h = (lo - (uintptr_t)g_alias) / pg, e = (hi - (uintptr_t)g_alias) / pg; h < e; h++) g_alias_rel[h >> 6] |= UINT64_C(1) << (h & 63); }
+        else if (g_gf_punch) { size_t pg = (size_t)getpagesize(); svc_bitmap_mark(g_alias_rel, (lo - (uintptr_t)g_alias) / pg, (hi - (uintptr_t)g_alias) / pg, 1); }
         return 0;
     }
     if (mmap((void *)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED) return 1;
@@ -1083,8 +1115,7 @@ static void alias_initialize(uint64_t off, size_t size) {
         }
         p = next;
     }
-    for (uint64_t h = off / pg, last = (off + size - 1) / pg; h <= last; ++h)
-        g_alias_exposed[h >> 6] |= UINT64_C(1) << (h & 63);
+    svc_bitmap_mark(g_alias_exposed, off / pg, (off + size - 1) / pg + 1, 1);
 }
 
 static int memory_contains(uint64_t base, uint64_t capacity, uint64_t addr, uint64_t size) {
@@ -1298,7 +1329,12 @@ static void *alias_windows_thread(void *arg) {
         pthread_mutex_lock(&g_map_lock);
         for (uint64_t w = a0 & ~(win - 1); w < a1 && o < sizeof line - 64; w += win) {
             uint64_t n = 0, p0 = (w > a0 ? w - a0 : 0) >> 12, p1 = ((w + win < a1 ? w + win : a1) - a0) >> 12;
-            for (uint64_t p = p0; p < p1; p++) n += atomic_load(&g_alias_bits[p >> 6]) >> (p & 63) & 1;
+            for (uint64_t p = p0; p < p1; ) {
+                unsigned sh = (unsigned)(p & 63u);
+                unsigned k = (unsigned)(p1 - p < 64u - sh ? p1 - p : 64u - sh);
+                n += (uint64_t)__builtin_popcountll(atomic_load(&g_alias_bits[p >> 6]) & (alias_mask(k) << sh));
+                p += k;
+            }
             if (n) { int nw = snprintf(line + o, sizeof line - o, " +%#llx:%.1f", (unsigned long long)(w - (a0 & ~(win - 1))), n * 4096 / 1048576.0);
                      if (nw > 0) o += (size_t)nw < sizeof line - o ? (size_t)nw : sizeof line - 1 - o;
                      tot += n; }
@@ -1638,6 +1674,28 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t base, size, state, perm;
         uint32_t attr = 0;
         int k;
+        // Lock-free fast path for immutable non-NRO NSO code/rodata [0, da): never inside g_as, never a stack mapping or borrowed source.
+        if (!(g_as && a >= g_as && a < g_as + g_reserve)) {
+            module_t *mm = module_of(a);
+            if (mm && !mm->nro && a >= mm->base) {
+                uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
+                uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end;
+                if (ro > mm->size) ro = mm->size;
+                uint64_t da = mm->data_off ? mm->data_off : ro;
+                if (da < ro) da = ro;
+                if (da > mm->size) da = mm->size;
+                if (off < da) {
+                    if (off < ro) { base = mb; size = ro; state = 3/*Code*/; perm = 5; }
+                    else          { base = mb + ro; size = da - ro; state = 3/*Code*/; perm = 1; }
+                    if (mi) {
+                        struct { uint64_t base, size; uint32_t state, attr, perm, ipc, device, reserved; }
+                            out = {base, size, (uint32_t)state, 0, (uint32_t)perm, 0, 0, 0};
+                        memcpy((void *)(uintptr_t)mi, &out, sizeof out);
+                    }
+                    regs[0] = 0; regs[1] = 0; return 0;
+                }
+            }
+        }
         pthread_mutex_lock(&g_map_lock);   // the registry branches read g_map; the other branches are cheap, so the lock simply spans the whole chain
         uint64_t ab = (uintptr_t)g_alias, ae = ab + g_alias_cap, rb = 0, rn = 0;
         int mapped = 0, in_alias = addr >= ab && addr < ae;
@@ -1754,11 +1812,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                     die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
                 as_slices_mark(mlo, mhi);
                 dm_guest_write_prepare((void *)mlo, mhi - mlo);
-                if (g_gf_n) for (uint64_t h = (mlo - (uintptr_t)g_alias) / pg, e = (mhi - (uintptr_t)g_alias) / pg; h < e; h++) {   // in use again: not to be punched
-                    uint64_t m = ~(UINT64_C(1) << (h & 63)); g_alias_rel[h >> 6] &= m; g_alias_aged[h >> 6] &= m; }
+                if (g_gf_n) {   // in use again: not to be punched
+                    uint64_t h0 = (mlo - (uintptr_t)g_alias) / pg, h1 = (mhi - (uintptr_t)g_alias) / pg;
+                    svc_bitmap_mark(g_alias_rel, h0, h1, 0);
+                    svc_bitmap_mark(g_alias_aged, h0, h1, 0);
+                }
             } else if (guest_release(mlo, mhi, 1)) {   // fresh zero pages: alias_initialize has nothing to clear when they are mapped again
-                for (uint64_t h = (mlo - (uintptr_t)g_alias) / pg, last = (mhi - 1 - (uintptr_t)g_alias) / pg; h <= last; ++h)
-                    g_alias_exposed[h >> 6] &= ~(UINT64_C(1) << (h & 63));
+                svc_bitmap_mark(g_alias_exposed, (mlo - (uintptr_t)g_alias) / pg, (mhi - 1 - (uintptr_t)g_alias) / pg + 1, 0);
             }
         }
         if (commit && changed) alias_initialize(off, size);

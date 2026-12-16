@@ -4,6 +4,7 @@
 // The contents of AudioOut / AudioOutParameter are read and written only through the interfaces below; the host defines its own internal layout and only writes the front part of the structs (AudioOut: the SDK's own fields, au_info). AudioOutBuffer is the exception: it is the SDK's own struct (aout_buf, hle.h), filled and read by the SDK's own descriptor functions
 #include "hle.h"
 #include "audio_io.h"   // DM_AUDIO_IO_MS
+#include "dm_gov.h"
 #include <math.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -77,7 +78,56 @@ static pthread_mutex_t g_aos_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wd_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_wd_fast, g_wd_slow, g_wd_stale;   // passes by tick, and passes after a healthy tick whose last callback was over 50 ms old (a suspicion, wd_pass)
 static int g_suspended;
-static aout *ao(const void *g) { aout *a = objmap_get(g); if (!a) die("AudioOut %p was not created by the host", g); return a; }
+enum { AO_CACHE_N = 16, AO_CACHE_MASK = 15 };
+static struct { _Atomic(const void *) k; _Atomic(aout *) a; } g_ao_cache[AO_CACHE_N];
+typedef union { _Atomic uint32_t seq; char pad[128]; } ao_cache_seq_line_t;
+_Static_assert(sizeof(ao_cache_seq_line_t) == 128, "ao_cache_seq_line_t 128B");
+_Alignas(128) static ao_cache_seq_line_t g_ao_cache_seq_line_ __attribute__((aligned(128), used)) = {0};
+static inline unsigned ao_cache_slot(const void *g) {
+    uintptr_t x = (uintptr_t)g;
+    return (unsigned)(((x >> 4) ^ (x >> 11)) & AO_CACHE_MASK);
+}
+static void ao_cache_set_locked(const void *g, aout *a) {
+    unsigned idx = ao_cache_slot(g);
+    uint32_t s = atomic_load_explicit(&g_ao_cache_seq_line_.seq, memory_order_relaxed);
+    atomic_store_explicit(&g_ao_cache_seq_line_.seq, s + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&g_ao_cache[idx].k, g, memory_order_relaxed);
+    atomic_store_explicit(&g_ao_cache[idx].a, a, memory_order_relaxed);
+    atomic_store_explicit(&g_ao_cache_seq_line_.seq, s + 2u, memory_order_release);
+}
+static void ao_cache_del_locked(const void *g) {
+    unsigned idx = ao_cache_slot(g);
+    if (atomic_load_explicit(&g_ao_cache[idx].k, memory_order_relaxed) != g) return;
+    uint32_t s = atomic_load_explicit(&g_ao_cache_seq_line_.seq, memory_order_relaxed);
+    atomic_store_explicit(&g_ao_cache_seq_line_.seq, s + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&g_ao_cache[idx].k, NULL, memory_order_relaxed);
+    atomic_store_explicit(&g_ao_cache[idx].a, NULL, memory_order_relaxed);
+    atomic_store_explicit(&g_ao_cache_seq_line_.seq, s + 2u, memory_order_release);
+}
+static void audio_mutex_init_pi(pthread_mutex_t *mu) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) == 0) {
+        (void)pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+        if (pthread_mutex_init(mu, &attr) == 0) { pthread_mutexattr_destroy(&attr); return; }
+        pthread_mutexattr_destroy(&attr);
+    }
+    pthread_mutex_init(mu, NULL);
+}
+static aout *ao(const void *g) {
+    unsigned idx = ao_cache_slot(g);
+    uint32_t s1 = atomic_load_explicit(&g_ao_cache_seq_line_.seq, memory_order_acquire);
+    if ((s1 & 1u) == 0u) {
+        const void *ck = atomic_load_explicit(&g_ao_cache[idx].k, memory_order_relaxed);
+        aout *ca = (ck == g) ? atomic_load_explicit(&g_ao_cache[idx].a, memory_order_relaxed) : NULL;
+        atomic_thread_fence(memory_order_acquire);
+        if (ca && atomic_load_explicit(&g_ao_cache_seq_line_.seq, memory_order_relaxed) == s1) return ca;
+    }
+    aout *a = objmap_get(g);
+    if (!a) die("AudioOut %p was not created by the host", g);
+    return a;
+}
 // the call site as "module+offset"; "host" when the host itself calls (in-process audio renderer)
 static const char *site(void *lr, char *buf, size_t n) {
     module_t *m = lr ? module_of(lr) : NULL;
@@ -221,7 +271,7 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     while (n) {
         uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_acquire);
         if (qh == qt || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) {
-            if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); }
+            if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); dm_gov_note_audio_underrun(); }
             memset(dst, 0, n); break; }
         aout_buf *b = a->q[qh & (QMAX - 1)];
         uint64_t bsz = (b && b->ptr) ? b->size : 0;
@@ -845,7 +895,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     aout *a = calloc(1, sizeof *a);
     if (!a) return RES_FAIL;
     const char *mute = getenv("DM_AUDIO_MUTE"); a->mute = mute && atoi(mute);
-    pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch; a->dev_ch = ch;
+    audio_mutex_init_pi(&a->m); a->event = ev; a->ch = ch; a->dev_ch = ch;
     a->sink_pcm = source == AU_DEVICE_SINK;
     a->allow_early_release = source == AU_GUEST_AUDIO_OUT;
     atomic_init(&a->state, STATE_STOPPED); atomic_init(&a->vol, 0x3f800000u);
@@ -880,6 +930,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     int slot = -1; for (int i = 0; i < AOMAX; i++) if (!g_aos[i]) { slot = i; break; }
     if (slot < 0) die("more than %d AudioOuts open at once", AOMAX);
     g_aos[slot] = a;
+    ao_cache_set_locked(g, a);
     if (a->au) route_check_queue();   // a route change while the unit was made found no output to replace (queued: making a unit takes more stack than a game thread may have)
     pthread_mutex_unlock(&g_aos_lock);
     if (use_au) { static pthread_once_t wd = PTHREAD_ONCE_INIT; pthread_once(&wd, au_watchdog_start); }
@@ -963,6 +1014,9 @@ HLE_FORCE("_ZN2nn5audio20FlushAudioOutBuffersEPNS0_8AudioOutE", "flush queued au
 static void au_close(void *g, void *lr) {
     au_note(ao(g), "Close", lr);
     au_stop_at(g, NULL);
+    pthread_mutex_lock(&g_aos_lock);
+    ao_cache_del_locked(g);
+    pthread_mutex_unlock(&g_aos_lock);
     aout *a = objmap_del(g);
     if (a->notify_sem) {
         atomic_store_explicit(&a->notify_run, 0, memory_order_release);
@@ -1182,7 +1236,7 @@ static Result os_open(void *g, void *ev, const int32_t *fmt, int frames, void *l
     if (rate && rate != RATE) { LOG("[RED] OutputStream sample rate %d: not supported (48 kHz only), the open fails", rate); return RES_FAIL; }
     if ((ch != 1 && ch != 2 && ch != 6) || frames <= 0) return RES_FAIL;
     ostream *o = calloc(1, sizeof *o); if (!o) die("OutputStream calloc");
-    pthread_mutex_init(&o->m, NULL); o->fmt = (os_format){f, ch, RATE}; o->cap = frames; o->state = OS_STOPPED;
+    audio_mutex_init_pi(&o->m); o->fmt = (os_format){f, ch, RATE}; o->cap = frames; o->state = OS_STOPPED;
     o->pool_slab = malloc((size_t)OS_POOL_SLOTS * (size_t)OS_POOL_STRIDE);
     o->pool_free_mask = o->pool_slab ? 0xffffffffu : 0u;
     uint8_t param[8] = {0}; *(int32_t *)param = RATE; *(uint16_t *)(param + 4) = (uint16_t)ch;

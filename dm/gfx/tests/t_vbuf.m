@@ -93,7 +93,7 @@ int main(void) { @autoreleasepool {
     enc_r_end(en);
     en = encoder(ps); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 5); enc_r_end(en); finish();
     mtl_sub_begin(); en = encoder(ps);
-    S.vbuf[0].address = (uint64_t)(mem + 3); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 6); enc_r_end(en); finish();
+    S.vbuf[0].address = (uint64_t)(mem + 3); g_vbuf_state_gen++; bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 6); enc_r_end(en); finish();
     // The same guest address can acquire a new Metal GPU address. Hold the old buffer to prevent address recycling.
     id<MTLBuffer> old = (__bridge id<MTLBuffer>)mb;
     mtl_pool_del(mem); mtl_pool_add(mem, size);
@@ -103,7 +103,7 @@ int main(void) { @autoreleasepool {
     bind_vbufs(en, NULL, NULL, NULL); EXPECT("pool replacement resolves all streams", 3, g_vbuf_resolve - resolves);
     EXPECT("replacement address bound", newgpu, g_vt_addr[VB_SLOT(0)]);
     capture(en, out, 7); enc_r_end(en); finish();
-    mtl_sub_begin(); S.vbuf[0].address = (uint64_t)(ub + 2); S.vbuf[0].size = 6;
+    mtl_sub_begin(); S.vbuf[0].address = (uint64_t)(ub + 2); S.vbuf[0].size = 6; g_vbuf_state_gen++;
     uint64_t copies = g_vbuf_copies, copy_bytes = g_vbuf_copy_bytes; en = encoder(ps);
     bind_vbufs(en, NULL, NULL, NULL); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 8); enc_r_end(en);
     EXPECT("unchanged unaligned binding reuses one copy", 1, g_vbuf_copies - copies);
@@ -125,7 +125,7 @@ int main(void) { @autoreleasepool {
     // Every nonzero residue, a short odd-sized range, and a source write between two uses of the same binding.
     for (unsigned residue = 1; residue < 4; residue++) {
         uint32_t value = 0x76543210u + residue; memcpy(producer + residue, &value, 4);
-        S.vbuf[0].address = (uint64_t)(ub + residue); S.vbuf[0].size = 5;
+        S.vbuf[0].address = (uint64_t)(ub + residue); S.vbuf[0].size = 5; g_vbuf_state_gen++;
         mtl_sub_begin(); mtl_sub_copy((uint64_t)producer, (uint64_t)ub, 8);
         en = encoder(ps); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 12 + residue); enc_r_end(en); finish();
         EXPECT("byte-aligned GPU copy readback", value, ((const uint32_t *)out.contents)[(12 + residue) * 4]);
@@ -144,11 +144,11 @@ int main(void) { @autoreleasepool {
     EXPECT("producer submission completed", 1, mtl_wait(prior, 5000000000ull));
     EXPECT("unaligned stream reads preceding submission", changed, ((const uint32_t *)out.contents)[18 * 4]);
     // A real vertex shader writes the source; storage writes are tracked separately from copy/update/fill ranges.
-    S.vbuf[0].address = (uint64_t)(mem + 3); S.vbuf[0].size = 4;
+    S.vbuf[0].address = (uint64_t)(mem + 3); S.vbuf[0].size = 4; g_vbuf_state_gen++;
     uint64_t ubgpu; mtl_gpu_addr((uint64_t)ub, 16, &mb, &off, &ubgpu);
     mtl_sub_begin(); en = encoder(ps); bind_vbufs(en, NULL, NULL, NULL); enc_r_vbuf(en, TF_SLOT, ubgpu); enc_r_draw(en, MTLPrimitiveTypePoint, 0, 1); enc_r_end(en);
     sbw_note((uint64_t)ub, 16, SBW_GPU);
-    S.vbuf[0].address = (uint64_t)(ub + 2); S.vbuf[0].size = 6;
+    S.vbuf[0].address = (uint64_t)(ub + 2); S.vbuf[0].size = 6; g_vbuf_state_gen++;
     en = encoder(ps); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 19); enc_r_end(en); finish();
     EXPECT("unaligned stream reads shader write", 22u << 16, ((const uint32_t *)out.contents)[19 * 4]);
     mtl_sub_begin(); en = encoder(ps); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 20); enc_r_end(en); copies = g_vbuf_copies;
@@ -156,7 +156,7 @@ int main(void) { @autoreleasepool {
     en = encoder(ps); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 21); enc_r_end(en); finish();
     EXPECT("unrelated uniform update reuses vertex copy", copies, g_vbuf_copies);
     EXPECT("reused unaligned stream readback", 22u << 16, ((const uint32_t *)out.contents)[21 * 4]);
-    S.vbuf[0].address = (uint64_t)(mem + 3); S.vbuf[0].size = 4;
+    S.vbuf[0].address = (uint64_t)(mem + 3); S.vbuf[0].size = 4; g_vbuf_state_gen++;
     const uint32_t *pixels = out.contents;
     for (int row = 0; row < 8; row++) {
         EXPECT("stream 0 readback", row == 2 || row >= 6 ? 99 : 11, pixels[row * 4]);
@@ -169,7 +169,7 @@ int main(void) { @autoreleasepool {
     uint32_t *tri = mem + 128; for (int i = 0; i < 9; i++) tri[i] = 0x1000u + (uint32_t)i;
     nvn_refl rf; memset(&rf, 0, sizeof rf); rf.nv = 1; rf.v[0].nvn = 0;
     S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x22, .offset = 0, .stream = 0}; S.stream[0].stride = 12; S.stream[0].divisor = 0;
-    S.vbuf[0].address = (uint64_t)tri; S.vbuf[0].size = 12;
+    S.vbuf[0].address = (uint64_t)tri; S.vbuf[0].size = 12; pso_vert_dirty(); g_vbuf_state_gen++;
     p_draw dw = {.prim = 4, .first = 0, .count = 3, .instances = 1};
     uint64_t absent_last = 99;
     EXPECT("stream 16 has no known vertex range", 0, vstream_last(16, &dw, NULL, &absent_last));
@@ -191,20 +191,20 @@ int main(void) { @autoreleasepool {
     en = encoder_prepared(tail); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 23); enc_r_end(en); finish();
     EXPECT("in-range stream bound as it is", 0, g_vbuf_copies - copies);
     EXPECT("in-range stream reads the pool", 0x1003u, ((const uint32_t *)out.contents)[23 * 4 + 1]);
-    S.stream[0].divisor = 1; p_draw inst = {.prim = 4, .first = 0, .count = 1, .instances = 2, .base_instance = 1};
+    S.stream[0].divisor = 1; pso_vert_dirty(); p_draw inst = {.prim = 4, .first = 0, .count = 1, .instances = 2, .base_instance = 1};
     vbuf_prepare(&rf, &inst, NULL); EXPECT("per-instance stream: base instance + last instance", 36, g_vbuf_need[0]);
     p_draw_idx ix = {.prim = 4, .itype = 1, .count = 3, .instances = 2, .base_instance = 0, .ibuf = (uint64_t)mem};
     vbuf_prepare(&rf, NULL, &ix); EXPECT("indexed draw: per-instance stream bounded", 24, g_vbuf_need[0]);
-    S.stream[0].divisor = 0; vbuf_prepare(&rf, NULL, &ix); EXPECT("indexed draw: per-vertex stream not scanned", 0, g_vbuf_need[0]);
+    S.stream[0].divisor = 0; pso_vert_dirty(); vbuf_prepare(&rf, NULL, &ix); EXPECT("indexed draw: per-vertex stream not scanned", 0, g_vbuf_need[0]);
     dw.count = 3; dw.ind = (uint64_t)mem; vbuf_prepare(&rf, &dw, NULL); EXPECT("indirect draw: not known on the CPU", 0, g_vbuf_need[0]);
-    S.stream[0].stride = 0; dw.ind = 0; S.vbuf[0].size = 8; vbuf_prepare(&rf, &dw, NULL); EXPECT("stride 0: one element", 12, g_vbuf_need[0]);
+    S.stream[0].stride = 0; dw.ind = 0; S.vbuf[0].size = 8; pso_vert_dirty(); g_vbuf_state_gen++; vbuf_prepare(&rf, &dw, NULL); EXPECT("stride 0: one element", 12, g_vbuf_need[0]);
     // A stream bound with size 0 at an unaligned address: no bytes to align, so no copy and no red line while nothing reads it; a draw that reads it gets zeros
-    S.nattr = 0; S.vbuf[0] = (NVNbufferRange){1, 0}; unsigned reds = g_red_once[120];
+    S.nattr = 0; S.vbuf[0] = (NVNbufferRange){1, 0}; pso_vert_dirty(); g_vbuf_state_gen++; unsigned reds = g_red_once[120];
     mtl_sub_begin(); copies = g_vbuf_copies; vbuf_prepare(NULL, NULL, NULL);
     en = encoder_prepared(tail); bind_vbufs(en, NULL, NULL, NULL); enc_r_end(en); finish();
     EXPECT("an unread empty stream is not copied", 0, g_vbuf_copies - copies);
     EXPECT("an unread empty stream logs no red line", reds, g_red_once[120]);
-    S.nattr = 1; S.stream[0].stride = 12; S.vbuf[0] = (NVNbufferRange){(uint64_t)tri + 1, 0}; dw.count = 3;
+    S.nattr = 1; S.stream[0].stride = 12; S.vbuf[0] = (NVNbufferRange){(uint64_t)tri + 1, 0}; pso_vert_dirty(); g_vbuf_state_gen++; dw.count = 3;
     mtl_sub_begin(); copies = g_vbuf_copies; vbuf_prepare(&rf, &dw, NULL);
     EXPECT("a draw reads past an empty stream", 36, g_vbuf_need[0]);
     en = encoder_prepared(tail); bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 24); enc_r_end(en); finish();
@@ -215,11 +215,11 @@ int main(void) { @autoreleasepool {
     uint32_t *pool_tail = (uint32_t *)((uint8_t *)mem + size - 16);
     *pool_tail = 0x5a17c0deu;
     S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x0a, .stream = 0}; S.stream[0].stride = 4;
-    S.vbuf[0] = (NVNbufferRange){(uint64_t)pool_tail, 4};
+    S.vbuf[0] = (NVNbufferRange){(uint64_t)pool_tail, 4}; pso_vert_dirty(); g_vbuf_state_gen++;
     p_draw short_draw = {.first = 0, .count = 1, .instances = 1};
     mtl_sub_begin(); vbuf_prepare(&rf, &short_draw, NULL); en = encoder_prepared(ps);
     EXPECT("cache a fully mapped short binding", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &short_draw, NULL));
-    S.vbuf[0].size = 32;
+    S.vbuf[0].size = 32; g_vbuf_state_gen++;
     p_draw_idx indexed = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .base_vertex = 1, .ibuf = (uint64_t)(ub + 16)};
     uint16_t indices[] = {0, 2, 1};
     memcpy((void *)indexed.ibuf, indices, sizeof indices);
@@ -253,19 +253,19 @@ int main(void) { @autoreleasepool {
     enc_r_end(en); finish();
     EXPECT("mapped prefix reads its vertex", *pool_tail, ((const uint32_t *)out.contents)[25 * 4]);
     S.vbuf[0] = (NVNbufferRange){(uint64_t)tri, 8};
-    S.nattr = 0; S.stream[0].stride = 0; vbuf_prepare(NULL, NULL, NULL);
+    S.nattr = 0; S.stream[0].stride = 0; pso_vert_dirty(); g_vbuf_state_gen++; vbuf_prepare(NULL, NULL, NULL);
     // A stream at an address in no memory pool: reported when the vertex shader reads it (the draw is skipped), not when only a stale stream holds it; the other streams the
     // shader reads are still bound
     {
         static uint32_t outside[16];   // never added as a pool
         S.nattr = 2; S.attr[0] = (va_st){.fmt = 1, .offset = 0, .stream = 5}; S.vbuf[5] = (NVNbufferRange){(uint64_t)outside, sizeof outside};
-        S.attr[1] = (va_st){.fmt = 0x0a, .offset = 0, .stream = 0}; rf.nv = 2; rf.v[1].nvn = 1;   // a second input, from stream 0
+        S.attr[1] = (va_st){.fmt = 0x0a, .offset = 0, .stream = 0}; rf.nv = 2; rf.v[1].nvn = 1; pso_vert_dirty(); g_vbuf_state_gen++;   // a second input, from stream 0
         mtl_sub_begin(); en = encoder_prepared(tail);
         g_vt_valid &= ~(1u << VB_SLOT(0));
         EXPECT("a read stream in no pool is reported", 5, bind_vbufs(en, &rf, NULL, NULL));
         EXPECT("the other streams the shader reads are still bound", 1, (g_vt_valid >> VB_SLOT(0) & 1) && g_vt_addr[VB_SLOT(0)] != 0);
         rf.nv = 1; S.nattr = 1;
-        S.attr[0].stream = 0;
+        S.attr[0].stream = 0; pso_vert_dirty();
         EXPECT("an unread stream in no pool is not", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, NULL));
         EXPECT("without the shader's inputs nothing is reported", (uint64_t)-1, (uint64_t)bind_vbufs(en, NULL, NULL, NULL));
         // DM_NVN_DRAW_SKIP_LR (ds_note): off by default no line; on, one line with the pools around the address, at most DS_LINES
@@ -278,7 +278,7 @@ int main(void) { @autoreleasepool {
           EXPECT("the pools around it named", 1, strstr(pn, " pools") && (strstr(pn, "nearest below") || strstr(pn, ", above "))); }
         unsetenv("DM_NVN_DRAW_SKIP_LR"); g_ds_on = -1;
         enc_r_end(en); finish();
-        S.vbuf[5] = (NVNbufferRange){0, 0}; S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0;
+        S.vbuf[5] = (NVNbufferRange){0, 0}; S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0; pso_vert_dirty(); g_vbuf_state_gen++;
     }
     // Only the streams the vertex shader's inputs read are looked up, bound (bind_vbufs) and laid out (pull_layout_fill): a stream an earlier mesh left bound costs a draw
     // nothing and leaves its table slot alone (Donkey Kong Bananza kept 14 of 16 bound). With no shader given every bound stream is still bound and laid out
@@ -287,7 +287,7 @@ int main(void) { @autoreleasepool {
         uint32_t *read = mem + 256, *stale = mem + 512;   // both in the pool, 4-byte aligned
         S.nattr = 2; S.attr[0] = (va_st){.fmt = 0x0a, .offset = 0, .stream = 0}; S.attr[1] = (va_st){.fmt = 0x0a, .offset = 0, .stream = 3};   // attribute 1 is no input of the shader
         S.stream[0].stride = 4; S.stream[3].stride = 4;
-        S.vbuf[0] = (NVNbufferRange){(uint64_t)read, 16}; S.vbuf[3] = (NVNbufferRange){(uint64_t)stale, 16};
+        S.vbuf[0] = (NVNbufferRange){(uint64_t)read, 16}; S.vbuf[3] = (NVNbufferRange){(uint64_t)stale, 16}; pso_vert_dirty(); g_vbuf_state_gen++;
         p_draw one = {.prim = 4, .first = 0, .count = 3, .instances = 1};
         uint64_t read_gpu = 0, stale_gpu = 0, o_; void *b_; mtl_gpu_addr((uint64_t)read, 16, &b_, &o_, &read_gpu); mtl_gpu_addr((uint64_t)stale, 16, &b_, &o_, &stale_gpu);
         mtl_sub_begin(); vbuf_prepare(&rf, &one, NULL); en = encoder_prepared(tail);
@@ -311,7 +311,7 @@ int main(void) { @autoreleasepool {
         pull_layout_fill(&L2, NULL, &one, NULL);
         EXPECT("with no shader given the layout holds every bound stream", 1, L2.s[0].base == read_gpu && L2.s[3].base == stale_gpu && L2.attr[1] != 0);
         enc_r_end(en); finish();
-        memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; S.stream[3].stride = 0; vbuf_prepare(NULL, NULL, NULL);
+        memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; S.stream[3].stride = 0; pso_vert_dirty(); g_vbuf_state_gen++; vbuf_prepare(NULL, NULL, NULL);
     }
     // The fragment table's address cache (g_ft_addr): an unchanged address is not written again, a changed one and one written back after a change are, the table keeps a
     // skipped address across encoders, and a helper pass's reset (g_ft_valid = 0, clr_tri) writes it again

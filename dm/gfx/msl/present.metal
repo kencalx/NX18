@@ -131,7 +131,7 @@ static float3 srgb_to_linear(float3 c) {
     float3 hi = powr(fma(c, 1.0f / 1.055f, 0.055f / 1.055f), 2.4f);
     return select(hi, lo, c <= 0.04045f);
 }
-static float3 linear_to_srgb(float3 c) {
+static inline __attribute__((unused)) float3 linear_to_srgb(float3 c) {
     c = max(c, 0.0f);
     float3 lo = c * 12.92f;
     float3 hi = fma(1.055f, powr(max(c, 0.0031308f), 1.0f / 2.4f), -0.055f);
@@ -145,8 +145,38 @@ static float3 rec709_to_p3(float3 c) {
     );
 }
 // Color-accurate 10-bit SDR Rec.709 -> Display P3-D65 (sRGB transfer curve, P3-D65 primaries): used for BGR10A2Unorm (macOS) and BGR10_XR (iOS) drawables.
+// Wave 55 SFU diet: pure ALU FMA minimax polynomials (EOTF deg-8 on [0.04045, 1], OETF deg-6 in x^0.25 on [0.0031308^0.25, 1],
+// max end-to-end error < 3.2e-6 / < 0.004 10-bit LSB, exact f(0)=0 & f(1)=1, monotonic) + neutral grey fast-bypass (matrix rows sum to 1).
+static inline float3 srgb_to_linear_poly(float3 c) {
+    c = max(c, 0.0f);
+    float3 lo = c * (1.0f / 12.92f);
+    float3 hi = fma(c, -1.371082962e-01f, 6.139857173e-01f);
+    hi = fma(hi, c, -1.185835481e+00f);
+    hi = fma(hi, c, 1.331715584e+00f);
+    hi = fma(hi, c, -1.049339771e+00f);
+    hi = fma(hi, c, 9.115486145e-01f);
+    hi = fma(hi, c, 4.784298241e-01f);
+    hi = fma(hi, c, 3.575980663e-02f);
+    hi = fma(hi, c, 8.439725498e-04f);
+    return select(hi, lo, c <= 0.04045f);
+}
+static inline float3 linear_to_srgb_poly(float3 c) {
+    c = max(c, 0.0f);
+    float3 lo = c * 12.92f;
+    float3 v = sqrt(sqrt(max(c, 0.0031308f)));
+    float3 hi = fma(v, 6.820656359e-02f, -3.184160292e-01f);
+    hi = fma(hi, v, 6.571883559e-01f);
+    hi = fma(hi, v, -8.529574871e-01f);
+    hi = fma(hi, v, 1.365921021e+00f);
+    hi = fma(hi, v, 1.396041363e-01f);
+    hi = fma(hi, v, -5.954660848e-02f);
+    return select(hi, lo, c <= 0.0031308f);
+}
 static float3 sdr_to_p3(float3 rgb) {
-    return linear_to_srgb(saturate(rec709_to_p3(srgb_to_linear(rgb))));
+    float cmax = max(rgb.r, max(rgb.g, rgb.b));
+    float cmin = min(rgb.r, min(rgb.g, rgb.b));
+    if (cmax <= 0.0f || (cmax - cmin) < 1.0e-4f) return saturate(rgb);
+    return saturate(linear_to_srgb_poly(saturate(rec709_to_p3(srgb_to_linear_poly(rgb)))));
 }
 fragment float4 fs_p3(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
     float2 uv = in.uv * c.rect.zw + c.rect.xy;
@@ -412,9 +442,90 @@ kernel void autohdr_downsample(
     }
 }
 
+// Wave 55 pre-pass: compute the 60x34 coarse 4x4 cell features (halo_c, ink_c, flat_c, chr_b) ONCE
+// using an 18x18 threadgroup-cached feat0 tile (2.6 KB SRAM), eliminating redundant 6x6 halo reads
+// across all 12 overlapping threadgroups of autohdr_coarse (~4x-7x total feat0 read cut, 36x read cut in autohdr_coarse).
+kernel void autohdr_coarse_box(
+    texture2d<half, access::read> feat0 [[texture(0)]],
+    texture2d<half, access::write> box_tex [[texture(1)]],
+    constant AutoHdrParams &p [[buffer(0)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint li [[thread_index_in_threadgroup]]) {
+    int iw = int(p.gw), ih = int(p.gh);
+    int cw = int((p.gw + 3u) >> 2u), ch = int((p.gh + 3u) >> 2u);
+    int fx0 = int(tg.x) * 16, fy0 = int(tg.y) * 16;
+
+    threadgroup half4 tg_f[18][18];
+    for (uint idx = li; idx < 324u; idx += 256u) {
+        uint ly = idx / 18u;
+        uint lx = idx - ly * 18u;
+        uint sx = uint(clamp(fx0 - 1 + int(lx), 0, iw - 1));
+        uint sy = uint(clamp(fy0 - 1 + int(ly), 0, ih - 1));
+        tg_f[ly][lx] = feat0.read(uint2(sx, sy));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int fx = fx0 + int(tid.x);
+    int fy = fy0 + int(tid.y);
+    half4 feat_c = half4(0.0h);
+    if (fx < iw && fy < ih) {
+        uint ry = tid.y + 1u;
+        uint rx = tid.x + 1u;
+        half4 fc = tg_f[ry][rx];
+        float yc = float(fc.x);
+        float y_max = float(fc.y);
+        float chr = float(fc.z);
+        float sub_rng = saturate(y_max - float(fc.w));
+        float nb_diff = max(
+            max(abs(yc - float(tg_f[ry][rx - 1u].x)), abs(yc - float(tg_f[ry][rx + 1u].x))),
+            max(abs(yc - float(tg_f[ry - 1u][rx].x)), abs(yc - float(tg_f[ry + 1u][rx].x))));
+        float yp_max = 0.0f;
+        float yp_min = 1.0f;
+        for (uint ky = 0u; ky < 3u; ky++) {
+            for (uint kx = 0u; kx < 3u; kx++) {
+                half4 fn = tg_f[tid.y + ky][tid.x + kx];
+                yp_max = max(yp_max, float(fn.y));
+                yp_min = min(yp_min, float(fn.w));
+            }
+        }
+        float ink_c = (yp_max > 0.55f && yp_min < 0.11f && (yp_max - yp_min) > 0.45f) ? 1.0f : 0.0f;
+        float flat_c = (y_max > 0.50f && sub_rng < 0.05f && nb_diff < 0.04f) ? 1.0f : 0.0f;
+        float halo_c = (yc > 0.14f && yc < 0.88f && sub_rng < 0.34f
+                        && (nb_diff > 0.015f || sub_rng > 0.035f) && nb_diff < 0.26f
+                        && ink_c < 0.5f) ? 1.0f : 0.0f;
+        float chr_b = (y_max > 0.45f) ? chr : 0.0f;
+        feat_c = half4(half(halo_c), half(ink_c), half(flat_c), half(chr_b));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_f[tid.y][tid.x] = feat_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid.x < 4u && tid.y < 4u) {
+        int cx = int(tg.x * 4u + tid.x);
+        int cy = int(tg.y * 4u + tid.y);
+        if (cx < cw && cy < ch) {
+            float4 acc = float4(0.0f);
+            float cnt = 0.0f;
+            uint by0 = tid.y * 4u;
+            uint bx0 = tid.x * 4u;
+            for (uint dy = 0u; dy < 4u; dy++) {
+                if (cy * 4 + int(dy) >= ih) continue;
+                for (uint dx = 0u; dx < 4u; dx++) {
+                    if (cx * 4 + int(dx) >= iw) continue;
+                    acc += float4(tg_f[by0 + dy][bx0 + dx]);
+                    cnt += 1.0f;
+                }
+            }
+            box_tex.write(half4(acc / max(cnt, 1.0f)), uint2(uint(cx), uint(cy)));
+        }
+    }
+}
+
 kernel void autohdr_coarse(
     texture2d<half, access::read> feat0 [[texture(0)]],
     texture2d<half, access::write> coarse [[texture(1)]],
+    texture2d<half, access::read> box_tex [[texture(4)]],
     constant AutoHdrParams &p [[buffer(0)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]],
@@ -423,63 +534,78 @@ kernel void autohdr_coarse(
     int cw = int((p.gw + 3u) >> 2u), ch = int((p.gh + 3u) >> 2u);
     int cx0 = int(tg.x) * 16, cy0 = int(tg.y) * 16;
 
-    // 26x26 coarse tile (16x16 output + +-5 coarse halo = 11x11 coarse window = 352x352 px at 1080p; 10.8 KB SRAM)
-    threadgroup float4 tg_c[26][26];
+    // 26x26 coarse tile (16x16 output + +-5 coarse halo = 11x11 coarse window = 352x352 px at 1080p; 5.4 KB half4 SRAM vs 10.8 KB float4)
+    threadgroup half4 tg_c[26][26];
+    bool use_box = (box_tex.get_width() >= uint(cw) && box_tex.get_height() >= uint(ch));
 
-    for (uint idx = li; idx < 676u; idx += 256u) {
-        uint ly = idx / 26u;
-        uint lx = idx - ly * 26u;
-        int cx = cx0 - 5 + int(lx);
-        int cy = cy0 - 5 + int(ly);
-        if (cx >= 0 && cx < cw && cy >= 0 && cy < ch) {
-            half4 fblk[6][6];
-            int bx0 = cx * 4 - 1;
-            int by0 = cy * 4 - 1;
-            for (int ry = 0; ry < 6; ry++) {
-                uint sy = uint(clamp(by0 + ry, 0, ih - 1));
-                for (int rx = 0; rx < 6; rx++) {
-                    uint sx = uint(clamp(bx0 + rx, 0, iw - 1));
-                    fblk[ry][rx] = feat0.read(uint2(sx, sy));
-                }
+    if (use_box) {
+        for (uint idx = li; idx < 676u; idx += 256u) {
+            uint ly = idx / 26u;
+            uint lx = idx - ly * 26u;
+            int cx = cx0 - 5 + int(lx);
+            int cy = cy0 - 5 + int(ly);
+            if (cx >= 0 && cx < cw && cy >= 0 && cy < ch) {
+                tg_c[ly][lx] = box_tex.read(uint2(uint(cx), uint(cy)));
+            } else {
+                tg_c[ly][lx] = half4(0.0h);
             }
-            float4 acc = float4(0.0f);
-            float cnt = 0.0f;
-            for (int dy = 0; dy < 4; dy++) {
-                int fy = cy * 4 + dy;
-                if (fy >= ih) continue;
-                for (int dx = 0; dx < 4; dx++) {
-                    int fx = cx * 4 + dx;
-                    if (fx >= iw) continue;
-                    half4 fc = fblk[dy + 1][dx + 1];
-                    float yc = float(fc.x);
-                    float y_max = float(fc.y);
-                    float chr = float(fc.z);
-                    float sub_rng = saturate(y_max - float(fc.w));
-                    float nb_diff = max(
-                        max(abs(yc - float(fblk[dy + 1][dx].x)), abs(yc - float(fblk[dy + 1][dx + 2].x))),
-                        max(abs(yc - float(fblk[dy][dx + 1].x)), abs(yc - float(fblk[dy + 2][dx + 1].x))));
-                    float yp_max = 0.0f;
-                    float yp_min = 1.0f;
-                    for (int ky = 0; ky < 3; ky++) {
-                        for (int kx = 0; kx < 3; kx++) {
-                            half4 fn = fblk[dy + ky][dx + kx];
-                            yp_max = max(yp_max, float(fn.y));
-                            yp_min = min(yp_min, float(fn.w));
-                        }
+        }
+    } else {
+        for (uint idx = li; idx < 676u; idx += 256u) {
+            uint ly = idx / 26u;
+            uint lx = idx - ly * 26u;
+            int cx = cx0 - 5 + int(lx);
+            int cy = cy0 - 5 + int(ly);
+            if (cx >= 0 && cx < cw && cy >= 0 && cy < ch) {
+                half4 fblk[6][6];
+                int bx0 = cx * 4 - 1;
+                int by0 = cy * 4 - 1;
+                for (int ry = 0; ry < 6; ry++) {
+                    uint sy = uint(clamp(by0 + ry, 0, ih - 1));
+                    for (int rx = 0; rx < 6; rx++) {
+                        uint sx = uint(clamp(bx0 + rx, 0, iw - 1));
+                        fblk[ry][rx] = feat0.read(uint2(sx, sy));
                     }
-                    float ink_c = (yp_max > 0.55f && yp_min < 0.11f && (yp_max - yp_min) > 0.45f) ? 1.0f : 0.0f;
-                    float flat_c = (y_max > 0.50f && sub_rng < 0.05f && nb_diff < 0.04f) ? 1.0f : 0.0f;
-                    float halo_c = (yc > 0.14f && yc < 0.88f && sub_rng < 0.34f
-                                    && (nb_diff > 0.015f || sub_rng > 0.035f) && nb_diff < 0.26f
-                                    && ink_c < 0.5f) ? 1.0f : 0.0f;
-                    float chr_b = (y_max > 0.45f) ? chr : 0.0f;
-                    acc += float4(halo_c, ink_c, flat_c, chr_b);
-                    cnt += 1.0f;
                 }
+                float4 acc = float4(0.0f);
+                float cnt = 0.0f;
+                for (int dy = 0; dy < 4; dy++) {
+                    int fy = cy * 4 + dy;
+                    if (fy >= ih) continue;
+                    for (int dx = 0; dx < 4; dx++) {
+                        int fx = cx * 4 + dx;
+                        if (fx >= iw) continue;
+                        half4 fc = fblk[dy + 1][dx + 1];
+                        float yc = float(fc.x);
+                        float y_max = float(fc.y);
+                        float chr = float(fc.z);
+                        float sub_rng = saturate(y_max - float(fc.w));
+                        float nb_diff = max(
+                            max(abs(yc - float(fblk[dy + 1][dx].x)), abs(yc - float(fblk[dy + 1][dx + 2].x))),
+                            max(abs(yc - float(fblk[dy][dx + 1].x)), abs(yc - float(fblk[dy + 2][dx + 1].x))));
+                        float yp_max = 0.0f;
+                        float yp_min = 1.0f;
+                        for (int ky = 0; ky < 3; ky++) {
+                            for (int kx = 0; kx < 3; kx++) {
+                                half4 fn = fblk[dy + ky][dx + kx];
+                                yp_max = max(yp_max, float(fn.y));
+                                yp_min = min(yp_min, float(fn.w));
+                            }
+                        }
+                        float ink_c = (yp_max > 0.55f && yp_min < 0.11f && (yp_max - yp_min) > 0.45f) ? 1.0f : 0.0f;
+                        float flat_c = (y_max > 0.50f && sub_rng < 0.05f && nb_diff < 0.04f) ? 1.0f : 0.0f;
+                        float halo_c = (yc > 0.14f && yc < 0.88f && sub_rng < 0.34f
+                                        && (nb_diff > 0.015f || sub_rng > 0.035f) && nb_diff < 0.26f
+                                        && ink_c < 0.5f) ? 1.0f : 0.0f;
+                        float chr_b = (y_max > 0.45f) ? chr : 0.0f;
+                        acc += float4(halo_c, ink_c, flat_c, chr_b);
+                        cnt += 1.0f;
+                    }
+                }
+                tg_c[ly][lx] = half4(acc / max(cnt, 1.0f));
+            } else {
+                tg_c[ly][lx] = half4(0.0h);
             }
-            tg_c[ly][lx] = acc / max(cnt, 1.0f);
-        } else {
-            tg_c[ly][lx] = float4(0.0f);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -497,7 +623,7 @@ kernel void autohdr_coarse(
                 int nx = ox + kx;
                 if (nx < 0 || nx >= cw) continue;
                 uint tx = uint(int(tid.x) + 5 + kx);
-                sum += tg_c[ty][tx];
+                sum += float4(tg_c[ty][tx]);
                 wcnt += 1.0f;
             }
         }
@@ -769,13 +895,14 @@ kernel void autohdr_gain_smooth(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass A (5x5 d=1 in SRAM for [2..29] x [2..29])
+    // Pass A (5x5 d=1 in SRAM for [2..29] x [2..29]) with native FP16 exp2 range weights
+    // 11 * log2(e) = 15.867h, 12 * log2(e) = 17.3125h
     for (uint idx = li; idx < 784u; idx += 256u) {
         uint ly = 2u + idx / 28u;
         uint lx = 2u + (idx - (ly - 2u) * 28u);
         half4 sc = tg_s[ly][lx];
-        float yc = float(sc.y);
-        float cc = float(sc.z);
+        half yc = sc.y;
+        half cc = sc.z;
         float num = 0.0f;
         float den = 0.0f;
         for (int ky = -2; ky <= 2; ky++) {
@@ -783,8 +910,8 @@ kernel void autohdr_gain_smooth(
             for (int kx = -2; kx <= 2; kx++) {
                 half4 sn = tg_s[ny][uint(int(lx) + kx)];
                 float gn = float(sn.x);
-                float w_sim = exp(-(abs(float(sn.y) - yc) * 11.0f + abs(float(sn.z) - cc) * 12.0f));
-                float w = w_sim * fma(3.0f, saturate(1.0f - gn), 1.0f);
+                half w_sim = exp2(half(-fma(abs(sn.y - yc), 15.867h, abs(sn.z - cc) * 17.3125h)));
+                float w = float(w_sim) * fma(3.0f, saturate(1.0f - gn), 1.0f);
                 num = fma(w, gn, num);
                 den += w;
             }
@@ -801,8 +928,8 @@ kernel void autohdr_gain_smooth(
         uint lx = tid.x + 8u;
         uint ly = tid.y + 8u;
         half4 sc = tg_s[ly][lx];
-        float yc = float(sc.y);
-        float cc = float(sc.z);
+        half yc = sc.y;
+        half cc = sc.z;
         float num = 0.0f;
         float den = 0.0f;
         for (int ky = -2; ky <= 2; ky++) {
@@ -811,8 +938,8 @@ kernel void autohdr_gain_smooth(
                 uint nx = uint(int(lx) + kx * 3);
                 half4 sn = tg_s[ny][nx];
                 float gn = float(tg_g1[ny][nx]);
-                float w_sim = exp(-(abs(float(sn.y) - yc) * 11.0f + abs(float(sn.z) - cc) * 12.0f));
-                float w = w_sim * fma(3.0f, saturate(1.0f - gn), 1.0f);
+                half w_sim = exp2(half(-fma(abs(sn.y - yc), 15.867h, abs(sn.z - cc) * 17.3125h)));
+                float w = float(w_sim) * fma(3.0f, saturate(1.0f - gn), 1.0f);
                 num = fma(w, gn, num);
                 den += w;
             }

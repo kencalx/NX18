@@ -1,12 +1,12 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "8c6e3ea0c78319c6a3bc37cab11a9536e4716e605af7cbd31e6e476eb7e3de95",
- "trained": "2026-12-15",
- "source_commit": "48efd636cdd1e24d7ea429c628c9439842c6c3c0",
+ "profile_sha256": "6894a35dc321592a50ddaef49c6994851d18dccc2bb87d544b3af79110c635a6",
+ "trained": "2026-12-16",
+ "source_commit": "59c20c3985b7334201bea3f7ccacd76b5282a3f2",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W54 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W54 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W55 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W55 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
@@ -14,5 +14,5 @@
  "synthetic_weight": 10,
  "chain": "11bca9517dae",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 54 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 54 ANE Hyper-Governor host/NVN paths via pgo.py train"
+ "notes": "Wave 55 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 55 Bowser Phase 2, zero-copy RomFS, RT audio, NVN residency memo & present.metal paths via pgo.py train"
 }

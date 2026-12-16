@@ -54,6 +54,7 @@ typedef struct {
     sv_voice *voice; int nvoice;
     uint8_t *cr, *fx, *mix, *sink; int ncr, nfx, nmix, nsink;
     float *mb;                               // nmix × 24 × samples
+    _Alignas(16) float vbuf[6][FRAME_MAX];   // voice render scratch (used under r->mu)
     int started; uint32_t time_limit;
     uint32_t ev_r, ev_w;
     _Atomic int open; void *thread;
@@ -147,6 +148,18 @@ static int mix_index(sv_rnd *r, uint32_t id) {
     for (int i = 0; i < r->nmix; i++) if (rd32(r->mix + (size_t)i * MIX_IN + 0x10) == id) return i;
     return -1;
 }
+static inline void sv_voice_mix_add(float *o, const float *src, float g, int S) {
+    int s = 0;
+#if defined(__aarch64__)
+    for (; s + 8 <= S; s += 8) {
+        vst1q_f32(o + s, vfmaq_n_f32(vld1q_f32(o + s), vld1q_f32(src + s), g));
+        vst1q_f32(o + s + 4, vfmaq_n_f32(vld1q_f32(o + s + 4), vld1q_f32(src + s + 4), g));
+    }
+    for (; s + 4 <= S; s += 4)
+        vst1q_f32(o + s, vfmaq_n_f32(vld1q_f32(o + s), vld1q_f32(src + s), g));
+#endif
+    for (; s < S; s++) o[s] += src[s] * g;
+}
 static void sv_voice_render(sv_rnd *r, sv_voice *v) {
     if (!v->inuse || v->state != 0) return;
     int fmt = v->p[0xb], nch = (int)rd32(v->p + 0x18);
@@ -157,20 +170,45 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
     int m = mix_index(r, rd32(v->p + 0x58));
     if (m < 0) return;
     int dn = (int)rd32(r->mix + (size_t)m * MIX_IN + 8); if (dn < 0) dn = 0; if (dn > MIXBUF) dn = MIXBUF;
-    float vol = rdf(v->p + 0x20), pitch = rdf(v->p + 0x1c), g[6][MIXBUF];
+    float vol = rdf(v->p + 0x20), pitch = rdf(v->p + 0x1c);
+    struct { uint8_t c, j; float g; } sends[6 * MIXBUF];
+    uint8_t ch_used[6] = {0};
+    int nsends = 0;
     for (int c = 0; c < nch; c++) {
         uint32_t id = rd32(v->p + 0x140 + 4 * c);
         const uint8_t *cr = (r->cr && r->ncr > 0 && id < (uint32_t)r->ncr) ? r->cr + (size_t)id * CR_IN : NULL;
-        for (int j = 0; j < dn; j++) g[c][j] = cr && cr[0x64] ? rdf(cr + 4 + 4 * j) * vol : 0;
+        if (!cr || !cr[0x64]) continue;
+        for (int j = 0; j < dn; j++) {
+            float gj = rdf(cr + 4 + 4 * j) * vol;
+            if (gj != 0.0f) {
+                sends[nsends].c = (uint8_t)c;
+                sends[nsends].j = (uint8_t)j;
+                sends[nsends].g = gj;
+                nsends++;
+                ch_used[c] = 1;
+            }
+        }
     }
     double step = (double)rd32(v->p + 0xc) * pitch / r->rate;
     if (!(step > 0)) return;
     if (step > 16) step = 16;
     if (!v->have && !sv_begin(r, v)) return;
-    for (int s = 0; s < r->samples; s++) {
-        for (int c = 0; c < nch; c++) for (int j = 0; j < dn; j++) if (g[c][j] != 0) mb_of(r, m, j)[s] += v->cur[c] * g[c][j];
-        for (v->frac += step; v->frac >= 1; v->frac -= 1) if (!sv_step(r, v)) return;
+    int S = r->samples;
+    if (nsends == 0) {
+        for (int s = 0; s < S; s++) {
+            for (v->frac += step; v->frac >= 1; v->frac -= 1) if (!sv_step(r, v)) return;
+        }
+        return;
     }
+    int count = 0;
+    for (int s = 0; s < S; s++) {
+        for (int c = 0; c < nch; c++) if (ch_used[c]) r->vbuf[c][s] = v->cur[c];
+        count = s + 1;
+        for (v->frac += step; v->frac >= 1; v->frac -= 1) if (!sv_step(r, v)) goto mix_voice;
+    }
+mix_voice:
+    for (int k = 0; k < nsends; k++)
+        sv_voice_mix_add(mb_of(r, m, sends[k].j), r->vbuf[sends[k].c], sends[k].g, count);
 }
 
 // ---------- effects, mixes, sink ----------
@@ -571,7 +609,16 @@ static Result sf_audren(sf_req *q) {
     }
     sv_rnd *r = calloc(1, sizeof *r);
     if (!r) return RES_FAIL;
-    pthread_mutex_init(&r->mu, NULL);
+    {
+        pthread_mutexattr_t attr;
+        if (pthread_mutexattr_init(&attr) == 0) {
+            (void)pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+            if (pthread_mutex_init(&r->mu, &attr) != 0) pthread_mutex_init(&r->mu, NULL);
+            pthread_mutexattr_destroy(&attr);
+        } else {
+            pthread_mutex_init(&r->mu, NULL);
+        }
+    }
     memcpy(r->param, q->in, PARAM);
     r->rate = rate; r->samples = samples; r->nmixbuf = (int)rd32(q->in + 8); r->time_limit = 100;
     r->ev_r = hle_new_event(&r->ev_w);

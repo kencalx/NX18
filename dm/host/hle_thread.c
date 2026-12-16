@@ -179,6 +179,10 @@ typedef struct thr {
     _Alignas(128) union { _Atomic uint64_t hand_gen; char hand_gen_pad_[128]; };
     int hwait, hcv_init; pthread_cond_t hcv;
     uint64_t nho, nho_seen, nheld, nheld_seen, leave_ns; int ho_svc;
+    enum { HPEERS_MAX = 8 };
+    struct thr *hpeers[HPEERS_MAX];   // O(1) peer hint list for same-core handoff (protected by G; falls back to g_all on overflow)
+    uint64_t hpeers_epoch;
+    uint8_t nhpeers, hpeers_ovf;
     // Pausing (SetThreadActivity, used by IL2CPP's garbage collector to stop the world): pause_req = requested, paused = stopped for the current request;
     // act_busy / act_waiters serialize SetThreadActivity and GetThreadContext3 on this thread (Horizon's KThread::m_activity_pause_lock) while a pause wait releases G;
     // when stopped inside an SVC the context comes from the gate frame svc_regs (registered on SVC entry),
@@ -334,8 +338,18 @@ enum { WDEF = 8 };
 static __thread struct thr *t_wdef[WDEF]; static __thread int t_nwdef;
 DM_LINE(int, g_wake_unlocked, 1);
 #define g_wake_unlocked (g_wake_unlocked_line_.g_wake_unlocked)
+static pthread_once_t g_mu_once = PTHREAD_ONCE_INIT;
+static void g_mu_init(void) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) == 0) {
+        (void)pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+        (void)pthread_mutex_init(&G, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+}
 static inline void wake_signal(struct thr *t) { pthread_cond_signal(&t->cv); atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_release); }
 static inline void g_lock(void) {
+    pthread_once(&g_mu_once, g_mu_init);
     pthread_mutex_lock(&G);
     if (t_nwdef) die("thread lock: %d wakes still queued from an earlier hold (G let go without g_unlock)", t_nwdef);
 }
@@ -417,9 +431,24 @@ static inline void wbkt_sync_locked(void) {
     wbkt_rebuild_locked();
 }
 
+static uint16_t g_hfree_stk[MAX_H];
+static int g_hfree_top = 0;
+static int g_hfree_hw = 1;
 static uint32_t h_new(int type, void *obj) {     // Caller holds G
-    for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
-    die("handle table full");
+    int i;
+    if (g_hfree_top > 0) {
+        i = g_hfree_stk[--g_hfree_top];
+    } else if (g_hfree_hw < MAX_H) {
+        i = g_hfree_hw++;
+    } else {
+        die("handle table full");
+    }
+    g_h[i].type = type; g_h[i].obj = obj;
+    return 0x1000u + (uint32_t)i;
+}
+static inline void h_free_slot(unsigned i) {     // Caller holds G
+    g_h[i].type = O_FREE; g_h[i].obj = NULL;
+    if (g_hfree_top < MAX_H) g_hfree_stk[g_hfree_top++] = (uint16_t)i;
 }
 static void *h_peek(uint32_t h, int type) {      // Lookup only, no report
     if (h == H_CUR_THREAD && type == O_THREAD) return thr_self();
@@ -665,8 +694,23 @@ int dm_yield_to_core_peers(int all) {
     g_lock();
     for (;;) {
         thr_t *busy = NULL;
-        for (thr_t *t = g_all; t && !busy; t = t->all)
-            if (t != self && t->started && !t->exited && !t->host_owned && t->mask == bit && t->prio < self->prio && thr_runnable(t) && (all || thr_in_handoff(t, self))) busy = t;
+        if (!all) {
+            uint64_t ep = atomic_load_explicit(&self->hand_epoch, memory_order_relaxed);
+            if (self->hpeers_epoch == ep) {
+                if (!self->hpeers_ovf) {
+                    for (int i = 0; i < self->nhpeers && !busy; i++) {
+                        thr_t *t = self->hpeers[i];
+                        if (t != self && t->started && !t->exited && !t->host_owned && t->mask == bit && t->prio < self->prio && thr_runnable(t) && thr_in_handoff(t, self)) busy = t;
+                    }
+                } else {
+                    for (thr_t *t = g_all; t && !busy; t = t->all)
+                        if (t != self && t->started && !t->exited && !t->host_owned && t->mask == bit && t->prio < self->prio && thr_runnable(t) && thr_in_handoff(t, self)) busy = t;
+                }
+            }
+        } else {
+            for (thr_t *t = g_all; t && !busy; t = t->all)
+                if (t != self && t->started && !t->exited && !t->host_owned && t->mask == bit && t->prio < self->prio && thr_runnable(t)) busy = t;
+        }
         if (!busy) { wait_ov_set(self, NULL); if (spun) atomic_fetch_add_explicit(&g_hspin_ok, 1, memory_order_relaxed); break; }
         if (!waited) { busy->nheld++; held = busy; held->refs++; }   // held stays pinned for the histogram below
         if (busy != last_busy) { last_busy = busy; backstop_ns = HANDOFF_BACKSTOP_NS; }
@@ -761,14 +805,27 @@ static thr_t *pick_more(int kind, uint64_t a, int *more) {
 // neither operation promises that an equal-priority or other-core peer has run.
 // t joins the waker's current handoff and those the waker is part of: Metroid Dread's main thread (priority 44) waits for its movie dispatcher (30),
 // and for the worker (30) the dispatcher wakes in turn, though the dispatcher's wake of an equal-priority thread is no handoff of its own
+static inline void hpeers_add(thr_t *waker, thr_t *peer, uint64_t epoch) {   // Holding G
+    if (waker->hpeers_epoch != epoch) {
+        waker->hpeers_epoch = epoch;
+        waker->nhpeers = 0;
+        waker->hpeers_ovf = 0;
+    }
+    if (waker->hpeers_ovf) return;
+    for (int i = 0; i < waker->nhpeers; i++) if (waker->hpeers[i] == peer) return;
+    if (waker->nhpeers < HPEERS_MAX) waker->hpeers[waker->nhpeers++] = peer;
+    else waker->hpeers_ovf = 1;
+}
 static void note_runnable(thr_t *t) {
     thr_t *self = thr_self();
     int nh = 0;
     if (!self || self == t || t->host_owned) { __atomic_store_n(&t->nhand, 0, __ATOMIC_RELAXED); return; }
-    t->hand[nh].by = self; t->hand[nh++].epoch = self->hand_epoch;
+    uint64_t sep = atomic_load_explicit(&self->hand_epoch, memory_order_relaxed);
+    t->hand[nh].by = self; t->hand[nh++].epoch = sep;
     for (int i = 0; i < self->nhand && nh < 4; i++)
-        if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[nh++] = self->hand[i];   // only handoffs still in progress
+        if (self->hand[i].by != t && atomic_load_explicit(&self->hand[i].by->hand_epoch, memory_order_relaxed) == self->hand[i].epoch) t->hand[nh++] = self->hand[i];   // only handoffs still in progress
     __atomic_store_n(&t->nhand, nh, __ATOMIC_RELAXED);
+    for (int i = 0; i < nh; i++) hpeers_add(t->hand[i].by, t, t->hand[i].epoch);
     if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) {
         self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
         atomic_fetch_or_explicit(&self->fast.slow, FAST_SLOW_YIELD, memory_order_release);
@@ -1170,6 +1227,7 @@ static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads cha
     for (thr_t *u = g_all; u; u = u->all)   // no handoff entry may point at the freed object (note_runnable reads the waker's epoch)
     {
         for (int i = 0; i < u->nhand; ) if (u->hand[i].by == t) { u->hand[i] = u->hand[u->nhand - 1]; __atomic_store_n(&u->nhand, u->nhand - 1, __ATOMIC_RELAXED); } else i++;   // u may be running: dm_thread_service_request reads it without G
+        for (int i = 0; i < u->nhpeers; ) if (u->hpeers[i] == t) u->hpeers[i] = u->hpeers[--u->nhpeers]; else i++;
         if (u->start_by == t) u->start_by = NULL;
         if (u->wait_ov_owner == t) wait_ov_set(u, NULL);
     }
@@ -3148,6 +3206,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x1A: {  // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag)
         thr_t *t = cur(); uint64_t addr = regs[1]; uint32_t owner = (uint32_t)regs[0];
         if (!addr || (addr & 3)) { regs[0] = R_BAD_ADDR; return 1; }
+        if (ld32(addr) != (owner | WAITERS_BIT)) { regs[0] = 0; return 1; }
         g_lock();
         int64_t r = 0; int no_owner = 0;
         if (ld32(addr) == (owner | WAITERS_BIT)) {
@@ -3235,6 +3294,12 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         thr_t *t = cur(); uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2];
         if (type < 0 || type > 3) { regs[0] = R_BAD_ENUM; return 1; }
         if (!addr || (addr & (type == 3 ? 7ull : 3ull))) { regs[0] = R_BAD_ADDR; return 1; }
+        {
+            int pre_ok = type == 3 ? (ld64(addr) == regs[2])
+                       : type == 2 ? ((int32_t)ld32(addr) == val)
+                       : ((int32_t)ld32(addr) < val);
+            if (!pre_ok) { regs[0] = (uint64_t)R_BAD_STATE; return 1; }
+        }
         g_lock();
         int64_t r; uint32_t v = type == 3 ? 0 : ld32(addr);
         int ok = type == 3 ? ld64(addr) == regs[2] : type == 2 ? (int32_t)v == val : (int32_t)v < val;
@@ -3351,10 +3416,10 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (i > 0 && i < MAX_H && (g_h[i].type == O_EVENT_R || g_h[i].type == O_EVENT_W)) {
             if (g_h[i].type == O_EVENT_W) se_unbind((uint32_t)regs[0]);
             event_t *e = g_h[i].obj; if (--e->refs == 0) free(e);
-            g_h[i].type = O_FREE; g_h[i].obj = NULL;
+            h_free_slot(i);
         } else if (i > 0 && i < MAX_H && g_h[i].type == O_THREAD) {
             thr_t *t = g_h[i].obj;
-            g_h[i].type = O_FREE; g_h[i].obj = NULL;
+            h_free_slot(i);
             if (__atomic_load_n(&t->fast.handle, __ATOMIC_RELAXED) == (uint32_t)regs[0])
                 __atomic_store_n(&t->fast.handle, 0xffffffffu, __ATOMIC_RELEASE);
             t->closed = 1;

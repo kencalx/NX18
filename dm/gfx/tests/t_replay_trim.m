@@ -75,14 +75,14 @@ int main(void) { @autoreleasepool {
     // DM_NVN_CBSIZE_REUSE: the same words in the same submission give the stage's last table; other words, a new one; a new submission, a new one (its arena); off, a new one each time
     {   mtl_pool_add((void *)(uintptr_t)A, a_size);
         mtl_sub_begin(); state_reset();
-        S.ubo[1][0] = (p_bind_buf){.stage = 1, .index = 0, .addr = A, .size = 0x100};
+        S.ubo[1][0] = (p_bind_buf){.stage = 1, .index = 0, .addr = A, .size = 0x100}; g_args_ub_szgen[1]++;
         __unsafe_unretained id<MTLBuffer> u0 = nil, u1 = nil; uint64_t r0 = g_stat_cbs_reuse;
         uint64_t g0 = cbsize_table(1, &u0), g1 = cbsize_table(1, &u1);
         CHECK("the same words in the same submission: the same table", g0 && g0 == g1 && u0 == u1 && g_stat_cbs_reuse == r0 + 1);
         CHECK("its words are slot 0's bound size", g_cbsc[1].d[0] == 0x100 && g_cbsc[1].d[1] == 0);
-        S.ubo[1][0].size = 0x200; uint64_t g2 = cbsize_table(1, &u1);
+        S.ubo[1][0].size = 0x200; g_args_ub_szgen[1]++; uint64_t g2 = cbsize_table(1, &u1);
         CHECK("other words: a new table with them", g2 != g0 && g_cbsc[1].d[0] == 0x200 && g_cbsc[1].gpu == g2);
-        S.ubo[1][3] = (p_bind_buf){.stage = 1, .index = 3, .addr = A + 0x1000, .size = 0x40}; uint64_t g3 = cbsize_table(1, &u1);
+        S.ubo[1][3] = (p_bind_buf){.stage = 1, .index = 3, .addr = A + 0x1000, .size = 0x40}; g_args_ub_szgen[1]++; uint64_t g3 = cbsize_table(1, &u1);
         CHECK("another slot bound: a new table", g3 != g2 && g_cbsc[1].d[3] == 0x100);
         mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_sub_begin();
         uint64_t g4 = cbsize_table(1, &u1); int in_cur = 0; for (NvArena *a in g_sub_arenas) in_cur |= g4 >= a->gpu && g4 < a->gpu + a->len;
@@ -110,6 +110,7 @@ int main(void) { @autoreleasepool {
         {   double cb[2] = {1e9, 1e9}; enum { M = 50000 };
             for (int round = 0; round < 5; round++) for (int k = 0; k < 2; k++) { g_cbsize_reuse = !k; mtl_sub_begin(); state_reset();
                 for (int r = 0; r < 4; r++) S.ubo[1][r] = (p_bind_buf){.stage = 1, .index = (int32_t)r, .addr = A + 0x1000 * (uint64_t)r, .size = 0x100};
+                g_args_ub_szgen[1]++;
                 __unsafe_unretained id<MTLBuffer> u = nil; uint64_t t0 = bp_now();
                 for (int i = 0; i < M; i++) cbsize_table(1, &u);
                 double ns = (double)(bp_now() - t0) / M; if (ns < cb[k]) cb[k] = ns; mtl_wait(mtl_sub_commit(), 5000000000ull); }

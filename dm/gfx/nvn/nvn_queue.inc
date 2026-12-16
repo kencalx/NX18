@@ -1,6 +1,7 @@
 #include "nvn_capture.h"
 #include "nvn_hmap.h"
 #include "../../host/dm_line.h"
+#include "../../host/dm_gov.h"
 #include <os/lock.h>
 
 void *objc_autoreleasePoolPush(void);
@@ -68,8 +69,32 @@ static nq_job *nq_job_alloc(void) {
     if (!j) die("queue job allocation failed");
     return j;
 }
+static inline int nq_gov_slope_shed_needed(void) {
+    uint32_t avail_mb = dm_gov_avail_mb();
+    int32_t fp_slope_mb = dm_gov_fp_slope_mb();
+    return avail_mb > 0u && avail_mb < 2400u && fp_slope_mb >= 20;
+}
+static void nq_job_pool_shed_slack(void) {
+    nq_job *drop[NQ_JOB_POOL_MAX];
+    unsigned ndrop = 0;
+    os_unfair_lock_lock(&nq_job_pool_lk);
+    while (nq_job_npool) drop[ndrop++] = nq_job_pool[--nq_job_npool];
+    os_unfair_lock_unlock(&nq_job_pool_lk);
+    for (unsigned i = 0; i < ndrop; i++) {
+        free(drop[i]->objects.keys);
+        free(drop[i]->objects.vals);
+        free(drop[i]);
+    }
+}
 static void nq_job_recycle(nq_job *j) {
     if (!j) return;
+    if (nq_gov_slope_shed_needed()) {
+        free(j->objects.keys);
+        free(j->objects.vals);
+        free(j);
+        nq_job_pool_shed_slack();
+        return;
+    }
     nvn_hmap kept = {0};
     if (j->objects.cap > 0 && j->objects.cap <= 256) {
         nvn_hm_clear(&j->objects, NULL);
@@ -586,7 +611,19 @@ static void nq_spare_take_hint(nq_node *n,size_t hint) {
     }
 }
 static void nq_spare_take(nq_node *n) { nq_spare_take_hint(n,0); }
+static void nq_spare_shed_slack(void) {
+    uint8_t *drop[NQ_SPARES_MAX];
+    int ndrop = 0;
+    os_unfair_lock_lock(&nq_spare_mu);
+    while (nq_nspare > 0) drop[ndrop++] = nq_spare[--nq_nspare].bytes;
+    nq_spare_bytes = 0;
+    if (ndrop) nq_spare_stat();
+    os_unfair_lock_unlock(&nq_spare_mu);
+    for (int i = 0; i < ndrop; i++) free(drop[i]);
+    nq_job_pool_shed_slack();
+}
 static void nq_spare_give(nq_node *n) {
+    if (nq_gov_slope_shed_needed()) { nq_spare_shed_slack(); return; }
     if(!n->bytes || n->capacity>NQ_SPARE_MAX) return;
     int cap=nq_spare_n();
     os_unfair_lock_lock(&nq_spare_mu);
@@ -595,6 +632,7 @@ static void nq_spare_give(nq_node *n) {
     os_unfair_lock_unlock(&nq_spare_mu);
 }
 static void nq_spare_give_batch(nq_node **batch,int nb) {
+    if (nq_gov_slope_shed_needed()) { nq_spare_shed_slack(); return; }
     int any=0;
     for(int bi=0;bi<nb;bi++) if(batch[bi]->bytes && batch[bi]->capacity<=NQ_SPARE_MAX) { any=1; break; }
     if(!any) return;

@@ -83,6 +83,7 @@ static int g_ah_base_state;    // 0: uninit, 1: ready, 2: failed
 static int g_ah_mpp_state;     // 0: uninit, 1: ready, 2: unavailable
 static int g_ah_ml_state;      // 0: uninit, 1: ready, 2: unavailable
 static id<MTLComputePipelineState> g_ah_pso_down;
+static id<MTLComputePipelineState> g_ah_pso_box;
 static id<MTLComputePipelineState> g_ah_pso_coarse;
 static id<MTLComputePipelineState> g_ah_pso_smooth;
 static id<MTLComputePipelineState> g_ah_pso_mpp;
@@ -97,6 +98,7 @@ static id<MTL4MachineLearningPipelineState> g_ah_ml_pso;
 
 // Resident scratch textures / ring / buffers (released by autohdr_neural_trim / autohdr_neural_release_idle)
 static id<MTLTexture> g_ah_feat0;             // 240x135 RGBA16Float (~253 KB)
+static id<MTLTexture> g_ah_box;               // 60x34 RGBA16Float (~16 KB precomputed 4x4 coarse box features)
 static id<MTLTexture> g_ah_coarse;            // 60x34 RGBA16Float (~16 KB wide optical-bloom vs 2D-UI/portrait context)
 static id<MTLTexture> g_ah_gain_raw;          // 240x135 RG16Float (~126 KB raw CNN output before plateau coherence)
 static id<MTLTexture> g_ah_gain[2];           // 2-slot 240x135 RG16Float ring (~253 KB total)
@@ -307,7 +309,8 @@ static int autohdr_base_init_locked(void) {
     id<MTLLibrary> lib = host_lib("present", &e);
     id<MTL4Compiler> comp = lib ? mtl_comp4() : nil;
     id<MTLComputePipelineState> p_down = comp ? host_msl_cps_simd(comp, lib, @"autohdr_downsample", nil, &e) : nil;
-    id<MTLComputePipelineState> p_coarse = p_down ? host_msl_cps_simd(comp, lib, @"autohdr_coarse", nil, &e) : nil;
+    id<MTLComputePipelineState> p_box = p_down ? host_msl_cps_simd(comp, lib, @"autohdr_coarse_box", nil, &e) : nil;
+    id<MTLComputePipelineState> p_coarse = p_box ? host_msl_cps_simd(comp, lib, @"autohdr_coarse", nil, &e) : nil;
     id<MTLComputePipelineState> p_smooth = p_coarse ? host_msl_cps_simd(comp, lib, @"autohdr_gain_smooth", nil, &e) : nil;
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
@@ -315,7 +318,7 @@ static int autohdr_base_init_locked(void) {
     sd.supportArgumentBuffers = YES;
     id<MTLSamplerState> samp = p_smooth ? [g_dev newSamplerStateWithDescriptor:sd] : nil;
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
-    ad.maxTextureBindCount = 4;
+    ad.maxTextureBindCount = 5;
     ad.maxSamplerStateBindCount = 1;
     ad.maxBufferBindCount = 4;
     ad.initializeBindings = YES;
@@ -325,8 +328,9 @@ static int autohdr_base_init_locked(void) {
         ats[i] = [g_dev newArgumentTableWithDescriptor:ad error:&e];
         if (!ats[i]) ats_ok = 0;
     }
-    if (!p_down || !p_coarse || !p_smooth || !samp || !ats_ok ||
+    if (!p_down || !p_box || !p_coarse || !p_smooth || !samp || !ats_ok ||
         p_down.maxTotalThreadsPerThreadgroup < 256 ||
+        p_box.maxTotalThreadsPerThreadgroup < 256 ||
         p_coarse.maxTotalThreadsPerThreadgroup < 256 ||
         p_smooth.maxTotalThreadsPerThreadgroup < 256) {
         g_ah_base_state = 2;
@@ -334,6 +338,7 @@ static int autohdr_base_init_locked(void) {
         return 0;
     }
     g_ah_pso_down = p_down;
+    g_ah_pso_box = p_box;
     g_ah_pso_coarse = p_coarse;
     g_ah_pso_smooth = p_smooth;
     g_ah_samp = samp;
@@ -482,6 +487,19 @@ static int autohdr_ensure_res_locked(int live, int use_ml, int slot) {
         if (!g_ah_feat0) return 0;
         g_ah_feat0.label = @"autohdr feat0";
         res_add(g_ah_feat0);
+        added = 1;
+    }
+    if (!g_ah_box) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                      width:AUTOHDR_COARSE_W
+                                                                                     height:AUTOHDR_COARSE_H
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModePrivate;
+        g_ah_box = [g_dev newTextureWithDescriptor:td];
+        if (!g_ah_box) return 0;
+        g_ah_box.label = @"autohdr coarse box";
+        res_add(g_ah_box);
         added = 1;
     }
     if (!g_ah_coarse) {
@@ -944,12 +962,25 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
     id<MTLTexture> gain_cur = live ? g_ah_gain[next_ring] : g_ah_gain_off;
     NSUInteger cw = AUTOHDR_COARSE_W, ch = AUTOHDR_COARSE_H;
 
+    // Wave 55 pre-pass: precompute 60x34 4x4 coarse box features once into g_ah_box (18x18 TG-cached feat0),
+    // then run autohdr_coarse 11x11 wide average from g_ah_box (36x fewer reads/TG, half4 tg_c 50% SRAM diet).
+    [ce barrierAfterEncoderStages:MTLStageDispatch
+              beforeEncoderStages:MTLStageDispatch
+                visibilityOptions:MTL4VisibilityOptionDevice];
+    [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
+    [at setTexture:g_ah_box.gpuResourceID atIndex:1];
+    [at setAddress:param_gpu atIndex:0];
+    [ce setComputePipelineState:g_ah_pso_box];
+    [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
+       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
     // Wide-field multi-scale optical-bloom vs 2D-UI/portrait context (60x34, 12 threadgroups)
     [ce barrierAfterEncoderStages:MTLStageDispatch
               beforeEncoderStages:MTLStageDispatch
                 visibilityOptions:MTL4VisibilityOptionDevice];
     [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
     [at setTexture:g_ah_coarse.gpuResourceID atIndex:1];
+    [at setTexture:g_ah_box.gpuResourceID atIndex:4];
     [at setAddress:param_gpu atIndex:0];
     [ce setComputePipelineState:g_ah_pso_coarse];
     [ce dispatchThreadgroups:MTLSizeMake((cw + 15ul) / 16ul, (ch + 15ul) / 16ul, 1)
@@ -1123,6 +1154,7 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
     os_unfair_lock_lock(&g_ah_lk);
     int dropped = 0;
     if (g_ah_feat0) { res_remove(g_ah_feat0); g_ah_feat0 = nil; dropped = 1; }
+    if (g_ah_box) { res_remove(g_ah_box); g_ah_box = nil; dropped = 1; }
     if (g_ah_coarse) { res_remove(g_ah_coarse); g_ah_coarse = nil; dropped = 1; }
     if (g_ah_gain_raw) { res_remove(g_ah_gain_raw); g_ah_gain_raw = nil; dropped = 1; }
     for (int i = 0; i < 2; i++) {

@@ -16,7 +16,7 @@
 #   Registered observation gates (OBS of the patch files, restricted by build ID; MATCH_OBS of the selected game's patches.py places them by function on other builds): one instruction at the entry is replaced with "enter the host observation callback → execute the original instruction → jump back", so diagnostics modify zero code at runtime; listed in <name>.obs.tsv
 # The key page only stores "actual key number × 8" at the end of the data segment, and patch code fetches thread slots indirectly through the key page: the loader may use any key number.
 # Output: <name>.patched.bin (key page and patch area appended after the image at PATCH_OFF; when that would start beyond 112 MB the patch area sits before the base, see FAR; a text longer than a B reaches adds a second one after the image, see TWO), <name>.fixups.tsv (layout and key page index header), <name>.gates.tsv, <name>.sites.tsv, <name>.cuts.tsv, <name>.obs.tsv, <name>.changed.tsv (the text words whose instructions no longer run as the file has them)
-import struct, re, sys, os, glob, shlex, types, importlib.util, multiprocessing, signal, hashlib
+import struct, re, sys, os, glob, shlex, types, importlib.util, multiprocessing, signal, hashlib, bisect
 from itertools import combinations
 import capstone
 if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_ARCH_ARM64, ARM64_OP_*), which Capstone 6 renamed: see "Capstone API version" in docs/reference/rewriter.md
@@ -482,6 +482,41 @@ def insn_readonly_x18(w):
     # 6. CBZ / CBNZ / TBZ / TBNZ on x18 / w18
     if (w & 0x7E000000) == 0x34000000 or (w & 0x7E000000) == 0x36000000:
         return rd == 18
+    # 7. Register-offset load/store: [Rn, Rm{, extend {#amount}}] (bits [21]=1, [11:10]=10 => no writeback)
+    if (w & 0x3F200C00) == 0x38200800:
+        option = (w >> 13) & 7
+        if option not in (2, 3, 6, 7):                       # only UXTW/LSL/SXTW/SXTX are allocated
+            return False
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if opc == 0:                                         # STRB/STRH/STR W/STR X: never writes any GPR
+            return rn == 18 or rm == 18 or rd == 18
+        if size >= 2 and opc == 3:                           # unallocated
+            return False
+        if size == 3 and opc == 2:                           # PRFM (register): never writes any GPR
+            return rn == 18 or rm == 18
+        return (rn == 18 or rm == 18) and rd != 18           # LDRB/LDRH/LDR W/X/LDRSB/LDRSH/LDRSW
+    if (w & 0x3F200C00) == 0x3C200800:                       # SIMD/FP register-offset LDR/STR: never writes GPR
+        option = (w >> 13) & 7
+        if option not in (2, 3, 6, 7):
+            return False
+        size = (w >> 30) & 3
+        opc = (w >> 22) & 3
+        if size != 0 and opc >= 2:
+            return False
+        return rn == 18 or rm == 18
+    # 8. Shifted-register ADD/SUB/ADDS/SUBS (incl. CMP/CMN) and logical AND/ORR/EOR/ANDS/BIC/ORN/EON/BICS (incl. TST/MOV)
+    if (w & 0x1F200000) == 0x0B000000:
+        shift = (w >> 22) & 3
+        imm6 = (w >> 10) & 63
+        if shift == 3 or ((w >> 31) == 0 and imm6 >= 32):    # reserved shift or out-of-range 32-bit shift
+            return False
+        return (rn == 18 or rm == 18) and rd != 18
+    if (w & 0x1F000000) == 0x0A000000:
+        imm6 = (w >> 10) & 63
+        if (w >> 31) == 0 and imm6 >= 32:                    # out-of-range 32-bit shift
+            return False
+        return (rn == 18 or rm == 18) and rd != 18
     return False
 
 def site_plain(ins):
@@ -1259,7 +1294,10 @@ for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):
     if o in x18: kinds[o] = ('x18', None)
 
 # Take the instruction table per function, find the windows and jump tables
-import bisect
+def _sorted_range_has(arr, lo, hi):
+    i = bisect.bisect_left(arr, lo)
+    return i < len(arr) and arr[i] < hi
+
 def func_of(a):
     """The function holding a: from the FDE start at or before it to the next one. Code before the first FDE is one function as well, from the end of the data block before it (or the text's
     start) to the first FDE: FINAL FANTASY RESONANCE 1.0.1 main (Unreal Engine 5.6.1) has no unwind entry before main+0x6a75d4, and each of its sites there used to be a function of one
@@ -2008,8 +2046,9 @@ for w in windows:
 new_mid = {x.address for w in windows if w[0].address in newly_accepted for x in w[1:]}
 # jump_guarded_tail saw the direct branches of its own function (or piece) and the tables resolved before it; tables resolved later and branches from anywhere else are checked here
 past_guard = {a for head, end in guarded_tails for a in range(head + 4, end + 4, 4)}
+_past_guard_sorted = sorted(past_guard)
 for at, tgt in tabjumps.items(): assert not past_guard.intersection(tgt), f'jump table past a guard {at:x}'
-for at, (b, width) in jumps.items(): assert not any(b <= a < b + 4 * width for a in past_guard), f'jump table past a guard {at:x}'
+for at, (b, width) in jumps.items(): assert not _sorted_range_has(_past_guard_sorted, b, b + 4 * width), f'jump table past a guard {at:x}'
 cfg_ranges = sorted(guarded_cfg); cfg_starts = [fa for fa, _ in cfg_ranges]; cfg_entries = {r: set() for r in cfg_ranges}
 if new_mid or past_guard or cfg_ranges:
     for start, end in CODE_RANGES:
@@ -2116,8 +2155,21 @@ if X18_ALL_RANGES:
         i0_ = bisect.bisect_right(_x18_ref_tgts, lo_)
         i1_ = bisect.bisect_left(_x18_ref_tgts, hi_)
         return [p for p in x18_refs[i0_:i1_] if not (lo_ <= p[0] < hi_)]
+    _x18_jump_spans = sorted((b_, b_ + 4 * w_, at_) for at_, (b_, w_) in jumps.items())
+    _x18_jump_lo = [x_[0] for x_ in _x18_jump_spans]
+    _x18_jump_hi_max = []
+    _hi_run = 0
+    for _, hi_, _ in _x18_jump_spans:
+        if hi_ > _hi_run: _hi_run = hi_
+        _x18_jump_hi_max.append(_hi_run)
     def _ext_jumps_overlap(lo_, hi_):
-        return any(not (lo_ <= at_ < hi_) and b_ < hi_ and b_ + 4 * w_ > lo_ + 4 for at_, (b_, w_) in jumps.items())
+        i_ = bisect.bisect_left(_x18_jump_lo, hi_) - 1
+        while i_ >= 0 and _x18_jump_hi_max[i_] > lo_ + 4:
+            _, jhi_, at_ = _x18_jump_spans[i_]
+            if jhi_ > lo_ + 4 and not (lo_ <= at_ < hi_):
+                return True
+            i_ -= 1
+        return False
 
 for row in X18_ROWS:
     s_, e_, digest_, what_ = row
@@ -2187,13 +2239,25 @@ for a in sorted(kinds):
         else: struct.pack_into('<I', IMG, a, 0xD2A00080 | arg); stat(k); continue
     put_branch(a, st)
 
+_win_spans_raw = sorted((wseg[0].address, wseg[-1].address + 4) for wseg in windows)
+_win_spans = []
+for _wlo, _whi in _win_spans_raw:
+    if _win_spans and _wlo <= _win_spans[-1][1]:
+        if _whi > _win_spans[-1][1]: _win_spans[-1] = (_win_spans[-1][0], _whi)
+    else:
+        _win_spans.append((_wlo, _whi))
+_win_starts = [lo for lo, _ in _win_spans]
+def _in_windows(off):
+    i = bisect.bisect_right(_win_starts, off) - 1
+    return i >= 0 and off < _win_spans[i][1]
+
 obs = list(PATCHES['OBS'].get(BUILD_ID, OBS_MATCH))   # a build's own OBS, else the gates its function matched (MATCH_OBS)
 for off, oid, ow, why in obs:
     w = struct.unpack_from('<I', IMG, off)[0]
     assert f'{w:08x}' == ow, f'observation gate original instruction mismatch {off:#x}: {w:08x}'
     # Any instruction site_obs can relocate: the gate frame saves x0–x28 and the flags and restores them (dm/host/entry.S), so the code around it sees its registers as they were
     # unless the callback writes one
-    assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'observation gate conflicts with a rewrite site {off:#x}'
+    assert off < TEXT_END and off not in kinds and not _in_windows(off), f'observation gate conflicts with a rewrite site {off:#x}'
     use_area(off); put_branch(off, site_obs(off, oid, w)); stat('obs')
 
 # ---- Address regions (every module that defines the SDK's VammManager: sdk) ----
@@ -2214,7 +2278,7 @@ def region_gates():
              (got, OBS_REGION_GOT | reg << 8, f'VammManager::AllocateAddressRegion: the new region\'s address in x{reg}, stored through the out pointer'),
              (free[0], OBS_REGION_FREE, 'VammManager::FreeAddressRegion entry: the address in x1')]
     for off, _, _ in sites:
-        if off >= TEXT_END or off in kinds or any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]):
+        if off >= TEXT_END or off in kinds or _in_windows(off):
             return [], f'no observation gate possible at {off:#x}'
     return [(off, oid, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why) for off, oid, why in sites], None
 region_obs, why_not = region_gates()
@@ -2229,23 +2293,23 @@ def stdalloc_gates():
     for name in ('_ZN2nn3mem17StandardAllocator10InitializeEPvm', '_ZN2nn3mem17StandardAllocator10InitializeEPvmb'):
         if name not in sym: continue
         off = sym[name][0]
-        if off >= TEXT_END or off in kinds or any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]):
+        if off >= TEXT_END or off in kinds or _in_windows(off):
             print(f'{NAME}: no StandardAllocator gate at {off:#x}: a rewrite site'); continue
         out.append((off, OBS_STDALLOC_INIT, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', f'StandardAllocator::Initialize(void *, size_t{", bool" if name.endswith("b") else ""}) entry: the size in x2, capped when the address in x1 is null'))
     return out
 region_obs += stdalloc_gates()
 # Unreal's FMallocBinned3 (above): the gate on each cut constructor call, a nop now; x0 is the object (the gate number's upper bits name the register, 0)
 for _c in UE_CALLS or ():
-    assert _c not in kinds and not any(lo <= _c < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'FMallocBinned3 gate conflicts with a rewrite site {_c:#x}'
+    assert _c not in kinds and not _in_windows(_c), f'FMallocBinned3 gate conflicts with a rewrite site {_c:#x}'
     region_obs.append((_c, OBS_UE_MALLOC, f'{NOP:08x}', 'FMallocBinned3 constructor call (cut): the object in x0; the host puts its allocator\'s vtable in (hle_uemalloc.c)'))
 # Unreal's engine region (above): the gate on the store of its size, which the callback changes in that register and x1, the size the call asks for
 if UE_REGION is not None:
     assert UE_REGION_REG is not None, 'engine region gate has no size register'
-    assert UE_REGION not in kinds and not any(lo <= UE_REGION < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'engine region gate conflicts with a rewrite site {UE_REGION:#x}'
+    assert UE_REGION not in kinds and not _in_windows(UE_REGION), f'engine region gate conflicts with a rewrite site {UE_REGION:#x}'
     region_obs.append((UE_REGION, OBS_UE_REGION | UE_REGION_REG << 8, f'{struct.unpack_from("<I", IMG, UE_REGION)[0]:08x}',
                        f'Unreal\'s engine region: its size in x{UE_REGION_REG}, stored before nninitStartup reserves it; the host gives what the alias region has room for (hle_svc.c)'))
     if UE_REGION_X1 is not None:   # the request's size set again after the store (TRIANGLE STRATEGY): mov x1, xS, so it takes what the gate gave S
-        assert UE_REGION_X1 not in kinds and not any(lo <= UE_REGION_X1 < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'engine region size conflicts with a rewrite site {UE_REGION_X1:#x}'
+        assert UE_REGION_X1 not in kinds and not _in_windows(UE_REGION_X1), f'engine region size conflicts with a rewrite site {UE_REGION_X1:#x}'
         struct.pack_into('<I', IMG, UE_REGION_X1, 0xAA0003E1 | UE_REGION_REG << 16)
 # Snowdrop's three-pool allocator (above): two gates replace mov x0,#12 GB and mov w5,#0x10000 without replaying them; the host keeps 12 GB when alias_room() holds it, else writes the compact layout
 if SD_SITES is not None:
@@ -2255,7 +2319,7 @@ if SD_SITES is not None:
         ('pages', OBS_SNOWDROP_PAGES, 'Snowdrop three-pool allocator: large-allocator max 64 KB page count in w5 (hle_svc.c)'),
     ):
         off = SD_SITES[key]
-        assert off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Snowdrop pool gate conflicts with a rewrite site {off:#x}'
+        assert off not in kinds and not _in_windows(off), f'Snowdrop pool gate conflicts with a rewrite site {off:#x}'
         region_obs.append((off, oid, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
@@ -2264,7 +2328,7 @@ for off, oid, ow, why in region_obs:
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
 for off, slot_idx, label in UE_TLS_CALLS:
-    assert off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'FMallocBinned3 TLS {label} conflicts with a rewrite site {off:#x}'
+    assert off not in kinds and not _in_windows(off), f'FMallocBinned3 TLS {label} conflicts with a rewrite site {off:#x}'
     use_area(off); _s = here()
     emit(LDRX(16, 0, 0)); emit(LDRX(16, 16, slot_idx)); emit(BR(16))
     put_branch(off, _s)
@@ -2337,7 +2401,7 @@ def stub_site(off, orig, what):
         ob = bytes.fromhex(orig)
         assert IMG[off:off + len(ob)] == ob, f'{what} original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
     for o in range(off, off + len(ob), 4):
-        assert o not in kinds and not any(seg[0].address <= o < seg[-1].address + 4 for seg in windows), f'{what} site is a rewrite site {o:#x}'
+        assert o not in kinds and not _in_windows(o), f'{what} site is a rewrite site {o:#x}'
 def stub_put(off, words, why, kind):
     old = bytes(IMG[off:off + 4 * len(words)])
     for i, w in enumerate(words): struct.pack_into('<I', IMG, off + 4 * i, w)
@@ -2836,10 +2900,18 @@ def _x18_room_ok(est_words_, site_addr_):
         return (PATCH_BASE + len(patch) + need_) - site_addr_ < 0x7E00000
     return True
 
+_spin_pts = sorted((a, idx) for idx, g in enumerate(spin_regions) for a in g['R'])
+_spin_addrs = [p[0] for p in _spin_pts]
+def _spin_in_range(s_, e_):
+    i0 = bisect.bisect_left(_spin_addrs, s_)
+    i1 = bisect.bisect_left(_spin_addrs, e_)
+    if i0 >= i1: return []
+    return [spin_regions[idx]['T'] for idx in sorted({p[1] for p in _spin_pts[i0:i1]})]
+
 for row, p_, before_ in x18_ren:
     s_, e_ = row[0], row[1]
     changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] in ('x18', 'tpidr_r', 'tpidrro_r') and o not in done)]
-    spin_ = [g['T'] for g in spin_regions if any(s_ <= a < e_ for a in g['R'])]
+    spin_ = _spin_in_range(s_, e_)
     page_ = FS_STATE_OFF or SW_STATE_OFF
     use_area(s_); base_ = here()
     first_ = x18_rename.relocate_entry(struct.unpack_from('<I', IMG, s_)[0], s_, base_ + 4 * (x18_rename.STUB_WORDS - 2))
@@ -2866,7 +2938,7 @@ _auto_capped = False
 for row, p_, before_ in sorted(x18_auto_ren, key=lambda it: (-it[1]['sites'], it[0][0])):
     s_, e_ = row[0], row[1]
     changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] in ('x18', 'tpidr_r', 'tpidrro_r') and o not in done)]
-    spin_ = [g['T'] for g in spin_regions if any(s_ <= a < e_ for a in g['R'])]
+    spin_ = _spin_in_range(s_, e_)
     page_ = FS_STATE_OFF or SW_STATE_OFF
     if changed_ or spin_ or page_ != X18_PAGE: continue
     use_area(s_); base_ = here()
@@ -2889,7 +2961,7 @@ for row, p_, before_ in sorted(x18_auto_ren, key=lambda it: (-it[1]['sites'], it
 for lp_, before_, _fn_s in sorted(x18_loop_ren, key=lambda it: (-it[0]['sites'], it[0]['start'])):
     s_, e_ = lp_['start'], lp_['end']
     changed_ = [o for o in range(s_, e_, 4) if IMG[o:o + 4] != before_[o - s_:o - s_ + 4] and not (kinds.get(o, ('',))[0] in ('x18', 'tpidr_r', 'tpidrro_r') and o not in done)]
-    spin_ = [g['T'] for g in spin_regions if any(s_ <= a < e_ for a in g['R'])]
+    spin_ = _spin_in_range(s_, e_)
     page_ = FS_STATE_OFF or SW_STATE_OFF
     if changed_ or spin_ or page_ != X18_PAGE: continue
     use_area(s_); base_ = here()

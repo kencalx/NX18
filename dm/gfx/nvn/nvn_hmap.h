@@ -66,10 +66,37 @@ static inline uint64_t nvn_hm_hash(const void *k, uint32_t len) {
 static inline int nvn_hm_eq(const void *a, const void *b, uint32_t len) {
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
 #if defined(__aarch64__)
-    for (; len >= 32; pa += 32, pb += 32, len -= 32) {
-        uint8x16_t d0 = veorq_u8(vld1q_u8(pa), vld1q_u8(pb));
+    for (; len >= 128; pa += 128, pb += 128, len -= 128) {
+        uint8x16_t d0 = veorq_u8(vld1q_u8(pa),       vld1q_u8(pb));
+        uint8x16_t d1 = veorq_u8(vld1q_u8(pa + 16),  vld1q_u8(pb + 16));
+        uint8x16_t d2 = veorq_u8(vld1q_u8(pa + 32),  vld1q_u8(pb + 32));
+        uint8x16_t d3 = veorq_u8(vld1q_u8(pa + 48),  vld1q_u8(pb + 48));
+        uint8x16_t d4 = veorq_u8(vld1q_u8(pa + 64),  vld1q_u8(pb + 64));
+        uint8x16_t d5 = veorq_u8(vld1q_u8(pa + 80),  vld1q_u8(pb + 80));
+        uint8x16_t d6 = veorq_u8(vld1q_u8(pa + 96),  vld1q_u8(pb + 96));
+        uint8x16_t d7 = veorq_u8(vld1q_u8(pa + 112), vld1q_u8(pb + 112));
+        uint8x16_t m0 = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+        uint8x16_t m1 = vorrq_u8(vorrq_u8(d4, d5), vorrq_u8(d6, d7));
+        if (vmaxvq_u8(vorrq_u8(m0, m1))) return 0;
+    }
+    if (len >= 64) {
+        uint8x16_t d0 = veorq_u8(vld1q_u8(pa),      vld1q_u8(pb));
+        uint8x16_t d1 = veorq_u8(vld1q_u8(pa + 16), vld1q_u8(pb + 16));
+        uint8x16_t d2 = veorq_u8(vld1q_u8(pa + 32), vld1q_u8(pb + 32));
+        uint8x16_t d3 = veorq_u8(vld1q_u8(pa + 48), vld1q_u8(pb + 48));
+        if (vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))))) return 0;
+        pa += 64; pb += 64; len -= 64;
+    }
+    if (len >= 32) {
+        uint8x16_t d0 = veorq_u8(vld1q_u8(pa),      vld1q_u8(pb));
         uint8x16_t d1 = veorq_u8(vld1q_u8(pa + 16), vld1q_u8(pb + 16));
         if (vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(d0, d1)))) return 0;
+        pa += 32; pb += 32; len -= 32;
+    }
+    if (len >= 16) {
+        uint8x16_t d0 = veorq_u8(vld1q_u8(pa), vld1q_u8(pb));
+        if (vmaxvq_u32(vreinterpretq_u32_u8(d0))) return 0;
+        pa += 16; pb += 16; len -= 16;
     }
 #endif
     for (; len >= 8; pa += 8, pb += 8, len -= 8) {

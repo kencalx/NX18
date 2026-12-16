@@ -892,6 +892,20 @@ static inline void rp_desc_put(MTL4RenderPassDescriptor *pd) {
 static id<MTL4CounterHeap> g_ts_heap;   // tentative: defined with the segment timestamps below
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 static NSHashTable *g_res_objects;
+// 4096-entry direct-mapped residency hit-memo (guarded by g_res_mu): skips NSHashTable weak lookup,
+// @autoreleasepool, heap checks, and [r allocatedSize] on repeat res_add_at_ hits within an epoch.
+enum { RES_MEMO_N = 4096, RES_MEMO_MASK = RES_MEMO_N - 1 };
+static struct { uintptr_t ptr; uint32_t epoch; uint32_t heap_done; } g_res_memo[RES_MEMO_N];
+static uint32_t g_res_memo_epoch = 1;
+static inline uint32_t res_memo_slot(uintptr_t p) {
+    return (uint32_t)(((p >> 4) ^ (p >> 16)) & RES_MEMO_MASK);
+}
+static inline void res_memo_invalidate(void) {   // Caller holds g_res_mu
+    if (++g_res_memo_epoch == 0) {
+        memset(g_res_memo, 0, sizeof g_res_memo);
+        g_res_memo_epoch = 1;
+    }
+}
 static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n;   // g_image_heap_comp_n: the family heaps whose members keep compression (NXNative cde54c161); g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN)
 DM_LINE(_Atomic uint64_t, g_fam_valid_gen, 1);   // bumped on compressed family valid_wh switches and compressed family heap alloc/dealloc (bl_live_sync)
 #define g_fam_valid_gen (g_fam_valid_gen_line_.g_fam_valid_gen)
@@ -1223,7 +1237,7 @@ static void res_add_at(id<MTLAllocation> allocation, int line, int check_heap) {
             if (k < 16) {
                 const char *kind = [(id)allocation respondsToSelector:@selector(pixelFormat)] ? "tex" : [(id)allocation respondsToSelector:@selector(maxAvailableSizeWithAlignment:)] ? "heap" : "buf";
                 MLOG("slow res_add: %.1f ms at line %d (%s, %llu KB, heap=%d): heap_rec %.2f (h_lock %.2f, h_fwire %.2f), meta %.2f, lock %.2f, lookup %.2f, fwire %.2f, put %.2f, unlock %.2f, pool %.2f ms (#%d)",
-                     dt / 1e6, line, kind, (unsigned long long)(prof.rsz >> 10), prof.has_heap,
+                     dt / 1e6, line, kind, (unsigned long long)((prof.rsz ? prof.rsz : allocation.allocatedSize) >> 10), prof.has_heap,
                      prof.heap_ns / 1e6, prof.h_lock_ns / 1e6, prof.h_fw_ns / 1e6, prof.meta_ns / 1e6, prof.lock_ns / 1e6, prof.look_ns / 1e6,
                      prof.fw_ns / 1e6, prof.put_ns / 1e6, prof.unlk_ns / 1e6, prof.pool_ns / 1e6, k + 1);
             }
@@ -1231,9 +1245,20 @@ static void res_add_at(id<MTLAllocation> allocation, int line, int check_heap) {
     }
 }
 static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *prof, int check_heap) {
+    if (!allocation) return;
+    const uintptr_t rptr = (uintptr_t)(__bridge void *)allocation;
+    const uint32_t slot = res_memo_slot(rptr);
+    if (__builtin_expect(!prof, 1)) {
+        res_mu_lock();
+        if (g_res_memo[slot].ptr == rptr && g_res_memo[slot].epoch == g_res_memo_epoch
+            && (!check_heap || g_res_memo[slot].heap_done)) {
+            res_mu_unlock();
+            return;
+        }
+        res_mu_unlock();
+    }
     uint64_t t_end = 0;
     @autoreleasepool {
-    if (!allocation) return;
     // A placed texture's heap covers its storage, but sampling through its views (a fragment copy, copy_t2t_draw) also needs the parent texture itself in the set: shader validation
     // reports "Texture is not resident" and reads zeros without it (upstream bbacc45c4, PR #1696). Both are registered; the texture retires through the usual paths (defer_drain's
     // res_remove, the heap owners and recycled heaps for the heap), not a second heap queue.
@@ -1251,8 +1276,7 @@ static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *pr
     }
     uint64_t t1 = prof ? slow_now() : 0;
     id<MTLAllocation> r = allocation;
-    uint64_t rsz = r.allocatedSize;
-    if (prof) { prof->heap_ns = t1 - t0; prof->rsz = rsz; }
+    if (prof) prof->heap_ns = t1 - t0;
     fwire_t w = {0}; int adv = 0, need_k = 0, is_fw = 0;
     uint64_t t2 = prof ? slow_now() : 0;
     if (prof) prof->meta_ns = t2 - t1;
@@ -1260,7 +1284,12 @@ static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *pr
     uint64_t t3 = prof ? slow_now() : 0;
     if (prof) prof->lock_ns += t3 - t2;
     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
-    if ([g_res_objects containsObject:r]) {
+    const int memo_hit = g_res_memo[slot].ptr == rptr && g_res_memo[slot].epoch == g_res_memo_epoch;
+    if (memo_hit || [g_res_objects containsObject:r]) {
+        uint32_t hd = memo_hit ? (g_res_memo[slot].heap_done | (uint32_t)(check_heap != 0)) : (uint32_t)(check_heap != 0);
+        g_res_memo[slot].ptr = rptr;
+        g_res_memo[slot].epoch = g_res_memo_epoch;
+        g_res_memo[slot].heap_done = hd;
         uint64_t t4 = prof ? slow_now() : 0;
         if (prof) prof->look_ns += t4 - t3;
         res_mu_unlock();
@@ -1280,7 +1309,12 @@ static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *pr
         res_mu_lock();
         uint64_t tl = prof ? slow_now() : 0;
         if (prof) prof->lock_ns += tl - tk;
-        if ([g_res_objects containsObject:r]) {
+        const int memo_hit2 = g_res_memo[slot].ptr == rptr && g_res_memo[slot].epoch == g_res_memo_epoch;
+        if (memo_hit2 || [g_res_objects containsObject:r]) {
+            uint32_t hd = memo_hit2 ? (g_res_memo[slot].heap_done | (uint32_t)(check_heap != 0)) : (uint32_t)(check_heap != 0);
+            g_res_memo[slot].ptr = rptr;
+            g_res_memo[slot].epoch = g_res_memo_epoch;
+            g_res_memo[slot].heap_done = hd;
             uint64_t t4b = prof ? slow_now() : 0;
             if (prof) prof->look_ns += t4b - tl;
             res_mu_unlock();
@@ -1298,9 +1332,14 @@ static void res_add_at_(id<MTLAllocation> allocation, int line, res_add_prof *pr
     }
     uint64_t t5 = prof ? slow_now() : 0;
     if (prof && !need_k) prof->fw_ns += t5 - t4;
+    uint64_t rsz = r.allocatedSize;
+    if (prof) prof->rsz = rsz;
     { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += rsz; }
     res_q_put(r, 1);
     [g_res_objects addObject:r];
+    g_res_memo[slot].ptr = rptr;
+    g_res_memo[slot].epoch = g_res_memo_epoch;
+    g_res_memo[slot].heap_done = (uint32_t)(check_heap != 0);
     uint64_t t6 = prof ? slow_now() : 0;
     if (prof) prof->put_ns = t6 - t5;
     res_mu_unlock();
@@ -1316,6 +1355,7 @@ static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     if (![g_res_objects containsObject:r]) { res_mu_unlock(); return; }
     res_q_put(r, 0);
     [g_res_objects removeObject:r];
+    res_memo_invalidate();
     g_rs_rm++;
     res_mu_unlock();
 } }
@@ -2183,6 +2223,21 @@ static void res_pw_wait_say(uint64_t dt, uint64_t want, uint64_t lo, const char 
 static uint64_t g_res_inflight_to;   // highest seq popped from g_res_q and committing under g_res_drain_mu (guarded by g_res_mu)
 static const res_op *g_res_inflight_q;   // popped batch currently in [g_res commit], cleared under g_res_mu once [g_res commit] returns (guarded by g_res_mu)
 static size_t g_res_inflight_qn;
+static void res_apply_ops(const res_op *q, size_t n) {
+    __unsafe_unretained id<MTLAllocation> batch[64];
+    size_t i = 0;
+    while (i < n) {
+        int add = q[i].add;
+        NSUInteger bn = 0;
+        while (i < n && q[i].add == add && bn < 64) {
+            if (q[i].o) batch[bn++] = (__bridge id<MTLAllocation>)q[i].o;
+            i++;
+        }
+        if (!bn) continue;
+        if (add) [g_res addAllocations:batch count:bn];
+        else [g_res removeAllocations:batch count:bn];
+    }
+}
 static int res_commit_take(uint64_t want, const char *site) {
     lft_lock(&g_res_drain_mu);
     if (atomic_load_explicit(&g_res_done, memory_order_acquire) >= want) { pthread_mutex_unlock(&g_res_drain_mu); return 1; }
@@ -2202,14 +2257,14 @@ static int res_commit_take(uint64_t want, const char *site) {
     }
     fwire_t *fw = fw_take(g_fwired, &g_nfwired, nfw);
     int oom = atomic_load(&g_gpu_lost) == GL_OOM;
-    if (oom) [g_res_objects removeAllObjects];   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
+    if (oom) { [g_res_objects removeAllObjects]; res_memo_invalidate(); }   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
     if (n && !oom) { if (want > g_res_inflight_to) g_res_inflight_to = want; g_res_inflight_q = q; g_res_inflight_qn = n; }
     res_mu_unlock();
     uint64_t dt = 0;
     if (n && !oom) {
         uint64_t t0 = slow_now(), wired = 0; for (size_t i = 0; i < nfw; i++) wired += fw[i].n;
         uint64_t mk = res_kcommit_in(0, n, wired, 0);   // for the freeze detector and the suspend (mtl_res_commit_stuck): a commit that does not come back from the kernel
-        for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
+        res_apply_ops(q, n);
         if (g_res_commit_before) g_res_commit_before();
         [g_res commit];
         res_kcommit_out(0, mk);
@@ -2272,7 +2327,7 @@ static void res_commit_all(const char *site) {
     fwire_t *fwd = g_fwired; size_t nfwd = g_nfwired; g_fwired = NULL; g_nfwired = g_cfwired = 0;
     if (nfw) { g_pw_busy = 1; g_pw_lo = 0; }   // its wiring is the one under way (one at a time)
     int oom = atomic_load(&g_gpu_lost) == GL_OOM;
-    if (oom) [g_res_objects removeAllObjects];   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
+    if (oom) { [g_res_objects removeAllObjects]; res_memo_invalidate(); }   // the GPU's memory ran out (res_drop_all): nothing joins the set again, the changes are dropped
     if (n && !oom) { if (want > g_res_inflight_to) g_res_inflight_to = want; g_res_inflight_q = q; g_res_inflight_qn = n; }
     res_mu_unlock();
     if (oom) {
@@ -2289,7 +2344,7 @@ static void res_commit_all(const char *site) {
             atomic_store_explicit(&g_rk[0].wired, wired, memory_order_relaxed); atomic_store_explicit(&g_rk[0].ph, 0, memory_order_relaxed);
             res_mu_lock(); g_pw_busy = 0; pthread_cond_broadcast(&g_pw_cv); res_mu_unlock();
         }
-        for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
+        res_apply_ops(q, n);
         if (g_res_commit_before) g_res_commit_before();
         [g_res commit];
         res_kcommit_out(0, mk);
@@ -2373,6 +2428,7 @@ static void res_drop_all(void) { @autoreleasepool {
     fwire_t *fw = g_fwire; g_fwire = NULL; g_nfwire = g_cfwire = 0;
     fwire_t *fwd = g_fwired; size_t nfwd = g_nfwired; g_fwired = NULL; g_nfwired = g_cfwired = 0;
     [g_res_objects removeAllObjects];
+    res_memo_invalidate();
     atomic_store_explicit(&g_res_done, atomic_load_explicit(&g_res_seq, memory_order_relaxed), memory_order_release);   // the queued changes are dropped
     res_mu_unlock();
     uint64_t b = g_res.allocatedSize; NSUInteger k = g_res.allocationCount;
@@ -13814,6 +13870,10 @@ static uint64_t g_pso_hfix, g_pso_hvert;   // Lazy 128-bit non-program pipeline 
 static uint8_t g_pso_hfix_dirty = 1, g_pso_hvert_dirty = 1;
 static uint64_t g_vlayout_gen = 1;
 static uint64_t g_vbuf_state_gen = 1;
+static inline void vlayout_aba_bump(void) {
+    __atomic_fetch_add(&g_vlayout_gen, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_vbuf_state_gen, 1, __ATOMIC_RELAXED);
+}
 static inline void pso_fix_dirty(void) { g_pso_dirty = 1; g_pso_hfix_dirty = 1; }
 static inline void pso_vert_dirty(void) { g_pso_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; }
 static inline void pso_state_dirty(void) { g_pso_dirty = 1; g_pso_hfix_dirty = 1; g_pso_hvert_dirty = 1; g_vlayout_gen++; }
@@ -15727,9 +15787,9 @@ static void shmap_read(void) {
 // One made by hand with new / init (the unit tests, which write rf.b and the readable-tile tables in place) gets room for NVN_REFL_MAXB bindings and tables of its own, the fixed block every
 // shader embedded before
 @implementation NvShader
-- (instancetype)initBare { if ((self = [super init])) nvn_refl_init(&rf); return self; }
+- (instancetype)initBare { if ((self = [super init])) { nvn_refl_init(&rf); vlayout_aba_bump(); } return self; }
 - (instancetype)init { if ((self = [self initBare]) && !nvn_refl_reserve(&rf, NVN_REFL_MAXB, 1)) MDIE("shader reflection block: allocation failed"); return self; }
-- (void)dealloc { nvn_refl_free(&rf); free(geo_slot); free(ab_tpl); }
+- (void)dealloc { vlayout_aba_bump(); nvn_refl_free(&rf); free(geo_slot); free(ab_tpl); }
 @end
 static NvShader *shader_new(void) { return [[NvShader alloc] initBare]; }
 static int up_mfx_named(NvShader *cs);
@@ -15745,7 +15805,9 @@ typedef struct { int8_t fx[32]; uint8_t fbmask, lmap[8]; } bf_key;
 enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved (ported from NXNative e59c910ad)
 typedef struct { uint64_t pass_b, hfix, hvert; void *ps; } pso_fast_ent;   // per-program 8-entry fast PSO cache (keyed by interned pass format+border and lazy 128-bit state hash)
 @interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *geo_raster, *geo_lean_raster; int8_t c_sw, c_iw, c_img; uint8_t c_ad, stages, pso_fast_at; nvn_hm_hint4 pm_hint, mk_hint; pso_fast_ent pso_fast[8]; id<MTLComputePipelineState> pcm_ps; uint32_t pcm_gen; int8_t pcm_st; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known; c_ad: bit 7 valid, bits 0..2 lw, bit 3 lbl (ad_draw)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel); pcm_ps/pcm_gen/pcm_st: pass-as-compute pipeline memo (1 ready, -1 none, 0 uncached/building)
-@implementation NvProg @end
+@implementation NvProg
+- (void)dealloc { vlayout_aba_bump(); }
+@end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
 @interface WarmItem : NSObject { @public int kind, record; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end   // record: a prefetched library, written to the prewarm lists when claimed (shader_get's lines)
 @implementation WarmItem @end
@@ -16338,7 +16400,7 @@ static NvShader *shader_acquire(NSString *pc, int stage, int pull) {
 // pipelines and caches may still name it by its address
 static int shader_depth_stale(const NvShader *o) { return o && o->depth_moded && o->load_z != (uint8_t)atomic_load_explicit(&g_depth_zero, memory_order_relaxed); }
 static NSMutableArray *g_sh_stale;
-static void shader_keep_stale(NvShader *o) { if (!g_sh_stale) g_sh_stale = [NSMutableArray array]; [g_sh_stale addObject:o]; }
+static void shader_keep_stale(NvShader *o) { if (!g_sh_stale) g_sh_stale = [NSMutableArray array]; [g_sh_stale addObject:o]; vlayout_aba_bump(); }
 static NvShader *shader_get(NSString *pc, int stage) {
     if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
     NvShader *o = g_shcache[pc];
@@ -18670,6 +18732,7 @@ static uint64_t g_args_ub_szgen[6] = {1, 1, 1, 1, 1, 1};   // bumped per stage w
 static inline void ubo_szgen_bump_all(void) { for (int i = 0; i < 6; i++) g_args_ub_szgen[i]++; }
 static inline void args_dirty_w(int st, uint8_t w) {   // a hard change no partial patch takes
     args_hard(st, w); g_args_pk[st].floor = g_args_seq; g_args_pk[st].n = 0;
+    if (w == AW_RESTORE || w == AW_QUEUE || w == AW_OTHER) g_args_ub_szgen[st]++;
     if (w == AW_IMG || w == AW_RESTORE || w == AW_QUEUE || w == AW_UPGRADE || w == AW_OTHER) { g_bl_tgen[st]++; g_fb_tgen[st]++; if (st == 1) { g_fb_tex_all = g_fb_tgen[1]; fb_s1_reset(); } }
 }
 static void args_dirty_pk_ex(int st, uint8_t w, uint16_t k, uint64_t tm, uint64_t sm, uint32_t im) {   // a texture, sampler, image, storage or push binding of the stage changed
@@ -18787,8 +18850,9 @@ static inline uint64_t vbuf_misalign_now(void) {
 }
 static inline uint32_t vstream_inst_or_zero_now(void) {
     uint32_t iz = 0;
-    int ns = S.nstream < 16 ? S.nstream : 16;
-    for (int s = 0; s < ns; s++) iz |= S.stream[s].divisor | (uint32_t)(S.stream[s].stride == 0);
+    for (int s = 0; s < 16; s++) {
+        if (S.vbuf[s].address || s < S.nstream) iz |= S.stream[s].divisor | (uint32_t)(S.stream[s].stride == 0);
+    }
     return iz;
 }
 static void vbuf_need(const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di) {   // fills g_vbuf_need for the inputs the vertex shader reads
@@ -19266,6 +19330,7 @@ void mtl_prog_forget(const prog_t *p) {   // caller holds the submission lock
     int active = prog_unbind(&S, p) > 0, inactive = 0;
     if (active) S.prog = bind_stages(NULL, 0);   // a composite of p's stage and another program's: taken again from the stages left (a saved queue's is at its activation, prog_resolve)
     if (S.prog != prog || S.cprog != cprog) { g_pso_dirty = 1; args_dirty_all_w(AW_QUEUE); }
+    vlayout_aba_bump();
     for (queue_state *q = g_queue_states; q; q = q->next) if (q != g_active_queue && prog_unbind(&q->s, p)) inactive++;
     if (active || inactive) { static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("finalized program %p dropped from queue bindings (active queue %d, inactive queues %d; %u times so far)", (const void *)p, active, inactive, n); }
 }

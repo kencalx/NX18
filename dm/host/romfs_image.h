@@ -36,8 +36,12 @@ enum {
     ROMFS_ZBLK_META_MAX_NBLK = 262144,
     ROMFS_ZPREFIX_MAX = 65536,
     ROMFS_ZDICT_MAX = 4 * 1024 * 1024,
-    ROMFS_MSL_MAX_SLABS = 512
+    ROMFS_MSL_MAX_SLABS = 512,
+    ROMFS_IDX_MMAP_MIN = 16384
 };
+
+#define ROMFS_HEAD_MEMO_MASK 0x03u
+#define ROMFS_MEMO_REPORTED  0x10u
 
 typedef struct { uint64_t a, b; uint32_t name; uint16_t nlen; uint8_t type, flags; } __attribute__((packed)) img_ent;   // directory: a = first child, b = children; file: a = offset, b = size
 _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
@@ -84,6 +88,7 @@ typedef struct {
 typedef struct {
     int fd;
     uint8_t version;                          // 1 = DMROMFS1, 2 = DMROMFS2
+    uint8_t e_mapped;                         // 1 = m->e & m->names point zero-copy into PROT_READ m->map
     uint64_t n, damaged;
     img_ent *e;
     const char *names;
@@ -171,9 +176,60 @@ static void romfs_image_close(romfs_img *m) {
         if (m->cache_mu_init) pthread_mutex_destroy(&m->cache_mu);
         free(m->cache_slab);
         close(m->fd);
-        free(m->e);
+        if (!m->e_mapped) free(m->e);
         free(m);
     }
+}
+
+// Runtime entry-flag and head-memo helpers: when m->e_mapped == 1, m->e lies on PROT_READ pages and MUST NEVER be written.
+// Runtime flag bits (HEAD_READ=0x04, BAD_HEAD=0x08, REPORTED->0x10, PLAIN_HEAD=0x80) live atomically in m->head_memo[k],
+// disjoint from the 2-bit memo state (0=unchecked, 1=plain/valid, 2=bad_head) in bits 0..1.
+static inline uint8_t romfs_head_memo_get(const romfs_img *im, uint64_t k) {
+    if (!im || !im->head_memo || k >= im->n) return 0;
+    return (uint8_t)(atomic_load_explicit(&im->head_memo[k], memory_order_acquire) & ROMFS_HEAD_MEMO_MASK);
+}
+static inline void romfs_head_memo_set(romfs_img *im, uint64_t k, uint8_t state) {
+    if (!im || !im->head_memo || k >= im->n) return;
+    uint8_t nv = (uint8_t)(state & ROMFS_HEAD_MEMO_MASK);
+    if (!im->e_mapped) {
+        atomic_store_explicit(&im->head_memo[k], nv, memory_order_relaxed);
+        return;
+    }
+    uint8_t cur = atomic_load_explicit(&im->head_memo[k], memory_order_relaxed);
+    for (;;) {
+        uint8_t next = (uint8_t)((cur & ~ROMFS_HEAD_MEMO_MASK) | nv);
+        if (cur == next || atomic_compare_exchange_weak_explicit(&im->head_memo[k], &cur, next, memory_order_acq_rel, memory_order_relaxed)) break;
+    }
+}
+static inline uint8_t romfs_memo_to_ent_flags_(uint8_t m) {
+    uint8_t f = (uint8_t)(m & (IMG_ENT_HEAD_READ | IMG_ENT_BAD_HEAD | IMG_ENT_PLAIN_HEAD));
+    if (m & ROMFS_MEMO_REPORTED) f |= IMG_ENT_REPORTED;
+    return f;
+}
+static inline uint8_t romfs_ent_to_memo_flags_(uint8_t bits) {
+    uint8_t m = (uint8_t)(bits & (IMG_ENT_HEAD_READ | IMG_ENT_BAD_HEAD | IMG_ENT_PLAIN_HEAD));
+    if (bits & IMG_ENT_REPORTED) m |= ROMFS_MEMO_REPORTED;
+    return m;
+}
+static inline uint8_t romfs_entry_flags_load(const romfs_img *im, uint64_t k) {
+    if (!im || !im->e || k >= im->n) return 0;
+    if (!im->e_mapped) return __atomic_load_n(&im->e[k].flags, __ATOMIC_RELAXED);
+    uint8_t fl = im->e[k].flags;
+    if (im->head_memo) fl |= romfs_memo_to_ent_flags_(atomic_load_explicit(&im->head_memo[k], memory_order_acquire));
+    return fl;
+}
+static inline uint8_t romfs_entry_flags_fetch_or(romfs_img *im, uint64_t k, uint8_t bits) {
+    if (!im || !im->e || k >= im->n) return 0;
+    if (!im->e_mapped) return __atomic_fetch_or(&im->e[k].flags, bits, __ATOMIC_RELAXED);
+    uint8_t base = im->e[k].flags;
+    if (!im->head_memo) return base;
+    uint8_t mb = romfs_ent_to_memo_flags_(bits);
+    uint8_t prev = mb ? atomic_fetch_or_explicit(&im->head_memo[k], mb, memory_order_acq_rel)
+                      : atomic_load_explicit(&im->head_memo[k], memory_order_acquire);
+    return (uint8_t)(base | romfs_memo_to_ent_flags_(prev));
+}
+static inline uint8_t romfs_entry_flags_or_fetch(romfs_img *im, uint64_t k, uint8_t bits) {
+    return (uint8_t)(romfs_entry_flags_fetch_or(im, k, bits) | bits);
 }
 // Free idle decompressed block caches and seekable offset-table caches under their locks (safe concurrently with readers).
 static inline size_t romfs_image_trim(romfs_img *m) {
@@ -975,7 +1031,22 @@ static romfs_img *romfs_image_open(const char *path) {
         m->zcache[b].mu_init = 1;
     }
 #endif
-    if (!(m->e = malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
+#ifndef _WIN32
+    if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
+        void *mp = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        if (mp != MAP_FAILED) {
+            m->map = (const uint8_t *)mp;
+            m->map_len = (size_t)st.st_size;
+        }
+    }
+#endif
+    if (m->map && isz >= (uint64_t)ROMFS_IDX_MMAP_MIN && ioff <= (uint64_t)m->map_len && isz <= (uint64_t)m->map_len - ioff && (((uintptr_t)(m->map + ioff)) & 7u) == 0) {
+        m->e = (img_ent *)(uintptr_t)(m->map + ioff);
+        m->e_mapped = 1;
+    } else {
+        if (!(m->e = (img_ent *)malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
+        m->e_mapped = 0;
+    }
     m->n = n; m->names = (const char *)m->e + n * sizeof(img_ent);
     uint64_t pool = isz - n * sizeof(img_ent), next_child = 1;
     errno = EINVAL;
@@ -1050,15 +1121,7 @@ static romfs_img *romfs_image_open(const char *path) {
         m->fingerprint = fp ? fp : UINT64_C(1);
     }
     m->head_memo = (_Atomic uint8_t *)calloc((size_t)n, sizeof(_Atomic uint8_t));
-#ifndef _WIN32
-    if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
-        void *mp = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-        if (mp != MAP_FAILED) {
-            m->map = (const uint8_t *)mp;
-            m->map_len = (size_t)st.st_size;
-        }
-    }
-#endif
+    if (m->e_mapped && !m->head_memo) { errno = ENOMEM; goto bad; }
     return m;
 bad: {
     int e = errno ? errno : EINVAL;

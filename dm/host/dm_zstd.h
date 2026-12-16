@@ -4,6 +4,7 @@
 #pragma once
 #ifdef DM_ZSTD
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -11,8 +12,25 @@
 
 enum {
     DM_ZSTD_SCRATCH_MAX = 1024u * 1024u + 65536u,
-    DM_ZSTD_SPARE_BLK_MAX = 1024u * 1024u
+    DM_ZSTD_SPARE_BLK_MAX = 1024u * 1024u,
+    DM_ZSTD_SHRINK_THRESH = 512u * 1024u,
+    DM_ZSTD_SHRINK_STREAK = 64u
 };
+
+// Cache-line isolated trim generation counter shared weakly across TUs (zero false sharing, zero symbol conflicts).
+typedef union dm_zstd_trim_line {
+    _Atomic uint32_t gen;
+    char pad[128];
+} dm_zstd_trim_line_t;
+_Static_assert(sizeof(dm_zstd_trim_line_t) == 128, "dm_zstd_trim_line_t must fill a 128 B cache line");
+_Alignas(128) dm_zstd_trim_line_t dm_zstd_trim_line_ __attribute__((weak, aligned(128), used)) = {0};
+
+static inline uint32_t dm_zstd_trim_gen_load(void) {
+    return atomic_load_explicit(&dm_zstd_trim_line_.gen, memory_order_acquire);
+}
+static inline uint32_t dm_zstd_bump_trim_gen(void) {
+    return atomic_fetch_add_explicit(&dm_zstd_trim_line_.gen, 1u, memory_order_acq_rel) + 1u;
+}
 
 typedef struct {
     ZSTD_DCtx *dctx;
@@ -20,6 +38,9 @@ typedef struct {
     size_t cbuf_cap;
     uint8_t *spare_blk;
     uint32_t spare_cap;
+    uint32_t trim_gen;
+    uint32_t small_streak;
+    uint32_t blk_small_streak;
 } dm_zstd_tls;
 
 static pthread_key_t g_dm_zstd_key;
@@ -39,18 +60,41 @@ static void dm_zstd_tls_dtor(void *p) {
 static void dm_zstd_key_init(void) {
     g_dm_zstd_key_ok = (pthread_key_create(&g_dm_zstd_key, dm_zstd_tls_dtor) == 0);
 }
-static inline dm_zstd_tls *dm_zstd_tls_get(void) {
+static inline void dm_zstd_tls_release_bufs_(dm_zstd_tls *t, uint32_t gen) {
+    if (!t) return;
+    if (t->dctx) { ZSTD_freeDCtx(t->dctx); t->dctx = NULL; }
+    free(t->cbuf); t->cbuf = NULL; t->cbuf_cap = 0;
+    free(t->spare_blk); t->spare_blk = NULL; t->spare_cap = 0;
+    t->small_streak = 0;
+    t->blk_small_streak = 0;
+    t->trim_gen = gen;
+}
+static inline void dm_zstd_tls_trim_self(void) {
     dm_zstd_tls *t = t_zstd_fast;
-    if (__builtin_expect(t != NULL, 1)) return t;
+    if (!t && g_dm_zstd_key_ok) t = (dm_zstd_tls *)pthread_getspecific(g_dm_zstd_key);
+    if (t) dm_zstd_tls_release_bufs_(t, dm_zstd_trim_gen_load());
+}
+static inline dm_zstd_tls *dm_zstd_tls_get(void) {
+    uint32_t gen = dm_zstd_trim_gen_load();
+    dm_zstd_tls *t = t_zstd_fast;
+    if (__builtin_expect(t != NULL, 1)) {
+        if (__builtin_expect(t->trim_gen != gen, 0)) dm_zstd_tls_release_bufs_(t, gen);
+        return t;
+    }
     pthread_once(&g_dm_zstd_once, dm_zstd_key_init);
     if (!g_dm_zstd_key_ok) return NULL;
     t = (dm_zstd_tls *)pthread_getspecific(g_dm_zstd_key);
     if (!t) {
         t = (dm_zstd_tls *)calloc(1, sizeof *t);
-        if (t && pthread_setspecific(g_dm_zstd_key, t) != 0) {
-            free(t);
-            return NULL;
+        if (t) {
+            t->trim_gen = gen;
+            if (pthread_setspecific(g_dm_zstd_key, t) != 0) {
+                free(t);
+                return NULL;
+            }
         }
+    } else if (t->trim_gen != gen) {
+        dm_zstd_tls_release_bufs_(t, gen);
     }
     t_zstd_fast = t;
     return t;
@@ -66,6 +110,20 @@ static inline uint8_t *dm_zstd_scratch(size_t need, int *owned_out) {
     if (req <= (size_t)DM_ZSTD_SCRATCH_MAX) {
         dm_zstd_tls *t = dm_zstd_tls_get();
         if (t) {
+            if (t->cbuf && t->cbuf_cap > (size_t)DM_ZSTD_SHRINK_THRESH) {
+                if (req <= (size_t)DM_ZSTD_SHRINK_THRESH) {
+                    if (++t->small_streak >= (uint32_t)DM_ZSTD_SHRINK_STREAK) {
+                        free(t->cbuf);
+                        t->cbuf = NULL;
+                        t->cbuf_cap = 0;
+                        t->small_streak = 0;
+                    }
+                } else {
+                    t->small_streak = 0;
+                }
+            } else {
+                t->small_streak = 0;
+            }
             if (t->cbuf_cap < req) {
                 uint8_t *nb = (uint8_t *)realloc(t->cbuf, req);
                 if (!nb) {
@@ -74,6 +132,7 @@ static inline uint8_t *dm_zstd_scratch(size_t need, int *owned_out) {
                 }
                 t->cbuf = nb;
                 t->cbuf_cap = req;
+                t->small_streak = 0;
             }
             if (owned_out) *owned_out = 0;
             return t->cbuf;
@@ -85,12 +144,28 @@ static inline uint8_t *dm_zstd_scratch(size_t need, int *owned_out) {
 static inline uint8_t *dm_zstd_take_blk(uint32_t need, uint32_t *cap_out) {
     uint32_t req = need ? need : 1;
     dm_zstd_tls *t = dm_zstd_tls_get();
-    if (t && t->spare_blk && t->spare_cap >= req) {
-        uint8_t *p = t->spare_blk;
-        if (cap_out) *cap_out = t->spare_cap;
-        t->spare_blk = NULL;
-        t->spare_cap = 0;
-        return p;
+    if (t && t->spare_blk) {
+        if (t->spare_cap > (uint32_t)DM_ZSTD_SHRINK_THRESH) {
+            if (req <= (uint32_t)DM_ZSTD_SHRINK_THRESH) {
+                if (++t->blk_small_streak >= (uint32_t)DM_ZSTD_SHRINK_STREAK) {
+                    free(t->spare_blk);
+                    t->spare_blk = NULL;
+                    t->spare_cap = 0;
+                    t->blk_small_streak = 0;
+                }
+            } else {
+                t->blk_small_streak = 0;
+            }
+        } else {
+            t->blk_small_streak = 0;
+        }
+        if (t->spare_blk && t->spare_cap >= req) {
+            uint8_t *p = t->spare_blk;
+            if (cap_out) *cap_out = t->spare_cap;
+            t->spare_blk = NULL;
+            t->spare_cap = 0;
+            return p;
+        }
     }
     uint8_t *p = (uint8_t *)malloc(req);
     if (cap_out) *cap_out = p ? req : 0;
@@ -103,6 +178,7 @@ static inline void dm_zstd_give_blk(uint8_t *p, uint32_t cap) {
         free(t->spare_blk);
         t->spare_blk = p;
         t->spare_cap = cap;
+        if (cap > (uint32_t)DM_ZSTD_SHRINK_THRESH) t->blk_small_streak = 0;
         return;
     }
     free(p);

@@ -172,6 +172,7 @@ RX = {k: re.compile(v) for k, v in {
     'vp9_vt': r'^\[movie\] VP9 in VideoToolbox: hardware decoder (yes|no) after VTRegisterSupplementalVideoDecoderIfAvailable \((yes|no) before\); (\w+) (\S*) \(([^()]*)\), ([^.]*)\.',
     'aac_order': r"^\[movie\] AAC: (\d+) channels in AudioToolbox's order (.+?) \(layout tag \S+\), (handed out in|already|kept)(?:.*? order (.+?) \(DM_AAC_LAYOUT\)|.*? is (.+)|.*)$",
     'vt_rebuild': r'^\[movie\] (H\.264|AV1): VideoToolbox session made again after (-?\d+) \((\w+)\): (\d+) packets since the last',
+    'bowser': r'^\[bowser\] evals=(\d+)\(ane=(\d+) cpu=(\d+) sleep=(\d+)\) spin=(-?\d+)/256 drs=([+-]?\d+)pm rt=([+-]?\d+)% rails=0x([0-9a-fA-F]+) trims=(\d+) rb=(\d+) r=([+-]?[\d.]+) w=([\d.]+)',
 }.items()}
 MARKS = {'timing': 1, 'onscreen': 1, 'power': 1, 'longframe': 1, 'vkframe': 1, 'glframe': 1, 'glpso': 1}   # lines that carry a frame number (its group): the "now" of the lines after them
 # (not the display link's line: its count is of presents, not frames; its windows take the frame the log was at)
@@ -682,6 +683,34 @@ def read(text: str, top: int = 5) -> Rec:
                      'aac': [{'channels': int(m.group(1)), 'audiotoolbox': m.group(2), 'console': m.group(4) or m.group(5) or m.group(2),
                               'set': {'handed out in': 'reordered', 'already': 'already', 'kept': 'kept (DM_AAC_LAYOUT=0)'}[m.group(3)]} for _, m, _ in aac],
                      'vt_rebuilds': len(vt), 'vt_refed': sum(int(m.group(4)) for _, m, _ in vt)} if vp or aac or vt else None
+    # Bowser Hyper-Governor 5 s telemetry lines (hle_nvn.c bowser_log_tick)
+    bw = [m for _, m, _ in g['bowser'] if m is not None]
+    if bw:
+        b_ev = b_ane = b_cpu = b_slp = b_trm = b_rb = 0
+        p_ev = p_ane = p_cpu = p_slp = p_trm = p_rb = 0
+        b_rew: list[float] = []; b_w: list[float] = []; b_rails: list[int] = []; b_rails_or = 0
+        for m in bw:
+            ev, ane, cpu, slp = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            trm, rb = int(m.group(9)), int(m.group(10))
+            if ev < p_ev:
+                b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
+            p_ev, p_ane, p_cpu, p_slp, p_trm, p_rb = ev, ane, cpu, slp, trm, rb
+            rmask = int(m.group(8), 16)
+            b_rails.append(rmask); b_rails_or |= rmask
+            b_rew.append(float(m.group(11))); b_w.append(float(m.group(12)))
+        b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
+        out['bowser'] = {
+            'samples': len(bw), 'evals': b_ev, 'ane_evals': b_ane, 'cpu_evals': b_cpu, 'sleep_evals': b_slp,
+            'ane_pct': round(100.0 * b_ane / b_ev, 1) if b_ev else 0.0,
+            'cpu_pct': round(100.0 * b_cpu / b_ev, 1) if b_ev else 0.0,
+            'sleep_pct': round(100.0 * b_slp / b_ev, 1) if b_ev else 0.0,
+            'trims': b_trm, 'rollbacks': b_rb,
+            'reward_mean': round(sum(b_rew) / len(b_rew), 3),
+            'w_norm_last': round(b_w[-1], 3), 'w_norm_max': round(max(b_w), 3),
+            'rails_union': f'0x{b_rails_or:x}', 'rails_seen': sorted({f'0x{r:x}' for r in b_rails if r}),
+        }
+    else:
+        out['bowser'] = None
     out['red'] = {'lines': sum(red.values()), 'kinds': dict(red.most_common())}
     out['crash'] = crash
     return out
@@ -900,6 +929,12 @@ def render(s: Rec, top: int) -> list[str]:
             *(f"AAC {a['channels']} channels: AudioToolbox's order {a['audiotoolbox']}, " + (f"handed out as {a['console']}" if a['set'] == 'reordered' else
               'the console\'s already' if a['set'] == 'already' else f"kept (DM_AAC_LAYOUT=0), the console's {a['console']}") for a in mv['aac']),
             f"VideoToolbox sessions made again: {mv['vt_rebuilds']} ({mv['vt_refed']} packets decoded again)" if mv['vt_rebuilds'] else '')
+    bw = s.get('bowser')
+    if bw:
+        rails_txt = ', '.join(bw['rails_seen']) if bw['rails_seen'] else 'none (0x0)'
+        row('bowser',
+            f"{bw['evals']} evals: ANE {bw['ane_evals']} ({bw['ane_pct']:g}%), CPU {bw['cpu_evals']} ({bw['cpu_pct']:g}%), sleep {bw['sleep_evals']} ({bw['sleep_pct']:g}%)",
+            f"trims {bw['trims']}, rollbacks {bw['rollbacks']}, mean reward {bw['reward_mean']:+.2f}, online norm last {bw['w_norm_last']:.3f} (max {bw['w_norm_max']:.3f}); active rails {bw['rails_union']} ({rails_txt})")
     rd = s['red']
     row('RED', f"{nof(rd['lines'], 'line')} of {nof(len(rd['kinds']), 'kind')}" + (':' if rd['kinds'] else ''), *(f'{n}× {k}' for k, n in list(rd['kinds'].items())[:top]))
     if s['crash']: row('crash', s['crash'])
@@ -952,7 +987,11 @@ METRICS = (('commit', 'build.commit', 0), ('shader chain', 'build.chain', 0), ('
            ('background / back', 'events.background', 0), ('focus changes', 'events.focus_changes', 0),
            ('audio underruns', 'audio.underruns', -1), ('audio I/O buffer, most (ms)', 'audio_output.io_buffer_ms_max', -1),
            ('audio output latency, most (ms)', 'audio_output.output_latency_ms_max', -1), ('save commits', 'saves.commits', 0),
-           ('VideoToolbox sessions made again', 'movies.vt_rebuilds', 0), ('[RED] lines', 'red.lines', -1), ('[RED] kinds', 'red.kinds', -1))
+           ('VideoToolbox sessions made again', 'movies.vt_rebuilds', 0),
+           ('bowser evals', 'bowser.evals', 0), ('bowser ANE (%)', 'bowser.ane_pct', 1),
+           ('bowser trims', 'bowser.trims', 0), ('bowser rollbacks', 'bowser.rollbacks', -1),
+           ('bowser mean reward', 'bowser.reward_mean', 1),
+           ('[RED] lines', 'red.lines', -1), ('[RED] kinds', 'red.kinds', -1))
 
 
 def dig(s: Any, path: str) -> Any:

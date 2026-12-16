@@ -4,6 +4,7 @@
 // EXIT_DRAIN_MS), wait for the archive's write within DM_QUIT_ARCH_MS of the start, the same time a quit gives it, then the continuation (then: execve of the next program) or _exit(0).
 // The default action also exits in about 0.08 s (exit code 143); the value of this function is that order, exit code 0, the pipelines the run compiled kept, and the next program.
 #include "hle.h"
+#include "dm_gov.h"
 #include "pgo.h"
 #include "save_sync.h"
 #include "start_line.h"
@@ -20,6 +21,7 @@ enum { EXIT_DRAIN_MS = 1500, EXIT_LATE_MS = 500 };
 static _Atomic int g_exit_taken;   // the one path that ends the process: the exit itself, or the deadline if the exit is stuck
 static void exit_end(void (*then)(void *), void *arg) {
     if (atomic_exchange(&g_exit_taken, 1)) for (;;) pause();   // the other path is ending the process (then may be execve under way: one runs it)
+    if (dm_gov_flush_cache) dm_gov_flush_cache(1);
     if (then) then(arg);   // returns only if it failed (prog_exec logs why)
     _exit(0);
 }
@@ -39,11 +41,12 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
     save_sync_soon("the game is ending");           // the cloud save's send starts now, past the sender's gap, beside the drain and the archive's write (save_sync.c)
     dm_gfx_quit_begin();                            // no more prewarm compiles; what the pipeline archive holds starts writing now, beside the drain
     dispatch_semaphore_t drained = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ dm_gfx_suspend(1); dispatch_semaphore_signal(drained); });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ if (dm_gov_flush_cache) dm_gov_flush_cache(0); dm_gfx_suspend(1); dispatch_semaphore_signal(drained); });
     if (dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms_left(t0, EXIT_DRAIN_MS) * NSEC_PER_MSEC)))
         LOG("[RED] graceful exit: graphics not suspended in %.1f seconds (a draw under way, most often one compiling its pipeline): the pipeline archive is written all the same", EXIT_DRAIN_MS / 1e3);
     dm_gfx_quit(ms_left(t0, DM_QUIT_ARCH_MS));      // what the archive has not written yet, within the time a quit gives it
     if (!save_sync_flush(ms_left(t0, DM_QUIT_ARCH_MS))) LOG("graceful exit: the save did not reach the cloud in time; it goes at the next start");   // the same time; nothing to wait for with nothing new
+    if (dm_gov_flush_cache) dm_gov_flush_cache(1);
     LOG("graceful exit done (%.3f s)", (now_ns() - t0) / 1e9);
     exit_end(then, arg);
 }

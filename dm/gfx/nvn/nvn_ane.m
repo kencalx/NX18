@@ -66,11 +66,20 @@ enum { NVN_ANE_SLOT_CACHE = 4 };
 typedef struct {
     const void *in_ptr;
     void *out_ptr;
+    size_t out_backing_bytes;
+    int can_zc;
     int in_shape[4];
     int out_shape[4];
     __strong MLDictionaryFeatureProvider *feat;
     __strong MLPredictionOptions *opts;
 } nvn_ane_cached_io_t;
+
+int nvn_ane_eval_f16_aligned(nvn_ane_model_t *m,
+                             const void *in_f16,
+                             const int in_shape[4],
+                             void *out_f16,
+                             const int out_shape[4],
+                             size_t out_backing_bytes);
 
 struct nvn_ane_model {
     os_unfair_lock lk;
@@ -400,17 +409,23 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
 #endif
 }
 
-int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
-                               const void *in_f16,
-                               const int in_shape[4],
-                               void *out_f16,
-                               const int out_shape[4],
-                               int *out_was_zc) {
+static int ane_eval_f16_impl(nvn_ane_model_t *m,
+                             const void *in_f16,
+                             const int in_shape[4],
+                             void *out_f16,
+                             const int out_shape[4],
+                             size_t out_backing_bytes,
+                             int *out_was_zc) {
     if (out_was_zc) *out_was_zc = 0;
     if (!m || !m->model || !in_f16 || !out_f16 || !in_shape || !out_shape) return 0;
     for (int i = 0; i < 4; i++) {
         if (in_shape[i] <= 0 || out_shape[i] <= 0) return 0;
     }
+    const size_t out_bytes = (size_t)out_shape[0] * (size_t)out_shape[1] *
+                             (size_t)out_shape[2] * (size_t)out_shape[3] * 2u;
+    const int can_zc = (((uintptr_t)out_f16 & 63u) == 0u) &&
+                       (out_backing_bytes >= 64u) &&
+                       (out_backing_bytes >= out_bytes);
 
     @autoreleasepool {
         os_unfair_lock_lock(&m->lk);
@@ -420,6 +435,7 @@ int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
         for (int i = 0; i < NVN_ANE_SLOT_CACHE; i++) {
             nvn_ane_cached_io_t *c = &m->cache[i];
             if (c->feat && c->in_ptr == in_f16 && c->out_ptr == out_f16 &&
+                c->can_zc == can_zc &&
                 !memcmp(c->in_shape, in_shape, sizeof c->in_shape) &&
                 !memcmp(c->out_shape, out_shape, sizeof c->out_shape)) {
                 feat = c->feat;
@@ -435,12 +451,6 @@ int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
                 @((NSInteger)in_shape[2] * in_shape[3]),
                 @(in_shape[3]), @1
             ];
-            NSArray<NSNumber *> *osh = @[@(out_shape[0]), @(out_shape[1]), @(out_shape[2]), @(out_shape[3])];
-            NSArray<NSNumber *> *ost = @[
-                @((NSInteger)out_shape[1] * out_shape[2] * out_shape[3]),
-                @((NSInteger)out_shape[2] * out_shape[3]),
-                @(out_shape[3]), @1
-            ];
             NSError *e = nil;
             MLMultiArray *in_arr = [(MLMultiArray *)[(id<NvnAneAllocMeta>)g_cls_MLMultiArray alloc] initWithDataPointer:(void *)in_f16
                                                                        shape:ish
@@ -448,26 +458,38 @@ int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
                                                                      strides:ist
                                                                  deallocator:nil
                                                                        error:&e];
-            MLMultiArray *out_arr = [(MLMultiArray *)[(id<NvnAneAllocMeta>)g_cls_MLMultiArray alloc] initWithDataPointer:out_f16
-                                                                        shape:osh
-                                                                     dataType:MLMultiArrayDataTypeFloat16
-                                                                      strides:ost
-                                                                  deallocator:nil
-                                                                        error:&e];
-            if (!in_arr || !out_arr) {
+            if (!in_arr) {
                 os_unfair_lock_unlock(&m->lk);
                 return 0;
             }
             feat = [(MLDictionaryFeatureProvider *)[(id<NvnAneAllocMeta>)g_cls_MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": in_arr} error:&e];
             opts = [(MLPredictionOptions *)[(id<NvnAneAllocMeta>)g_cls_MLPredictionOptions alloc] init];
-            opts.outputBackings = @{@"y": out_arr};
-            if (!feat) {
+            if (!feat || !opts) {
                 os_unfair_lock_unlock(&m->lk);
                 return 0;
+            }
+            if (can_zc) {
+                NSArray<NSNumber *> *osh = @[@(out_shape[0]), @(out_shape[1]), @(out_shape[2]), @(out_shape[3])];
+                NSArray<NSNumber *> *ost = @[
+                    @((NSInteger)out_shape[1] * out_shape[2] * out_shape[3]),
+                    @((NSInteger)out_shape[2] * out_shape[3]),
+                    @(out_shape[3]), @1
+                ];
+                MLMultiArray *out_arr = [(MLMultiArray *)[(id<NvnAneAllocMeta>)g_cls_MLMultiArray alloc] initWithDataPointer:out_f16
+                                                                            shape:osh
+                                                                         dataType:MLMultiArrayDataTypeFloat16
+                                                                          strides:ost
+                                                                      deallocator:nil
+                                                                            error:&e];
+                if (out_arr) {
+                    opts.outputBackings = @{@"y": out_arr};
+                }
             }
             nvn_ane_cached_io_t *slot = &m->cache[m->cache_next++ % NVN_ANE_SLOT_CACHE];
             slot->in_ptr = in_f16;
             slot->out_ptr = out_f16;
+            slot->out_backing_bytes = out_backing_bytes;
+            slot->can_zc = can_zc;
             memcpy(slot->in_shape, in_shape, sizeof slot->in_shape);
             memcpy(slot->out_shape, out_shape, sizeof slot->out_shape);
             slot->feat = feat;
@@ -564,12 +586,40 @@ int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
     }
 }
 
+int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
+                               const void *in_f16,
+                               const int in_shape[4],
+                               void *out_f16,
+                               const int out_shape[4],
+                               int *out_was_zc) {
+    if (!out_shape || out_shape[0] <= 0 || out_shape[1] <= 0 || out_shape[2] <= 0 || out_shape[3] <= 0) {
+        if (out_was_zc) *out_was_zc = 0;
+        return 0;
+    }
+    const size_t out_bytes = (size_t)out_shape[0] * (size_t)out_shape[1] *
+                             (size_t)out_shape[2] * (size_t)out_shape[3] * 2u;
+    return ane_eval_f16_impl(m, in_f16, in_shape, out_f16, out_shape, out_bytes, out_was_zc);
+}
+
+int nvn_ane_eval_f16_aligned(nvn_ane_model_t *m,
+                             const void *in_f16,
+                             const int in_shape[4],
+                             void *out_f16,
+                             const int out_shape[4],
+                             size_t out_backing_bytes) {
+    return ane_eval_f16_impl(m, in_f16, in_shape, out_f16, out_shape, out_backing_bytes, NULL);
+}
+
 int nvn_ane_eval_f16(nvn_ane_model_t *m,
                      const void *in_f16,
                      const int in_shape[4],
                      void *out_f16,
                      const int out_shape[4]) {
-    return nvn_ane_eval_f16_zero_copy(m, in_f16, in_shape, out_f16, out_shape, NULL);
+    if (!out_shape || out_shape[0] <= 0 || out_shape[1] <= 0 || out_shape[2] <= 0 || out_shape[3] <= 0)
+        return 0;
+    const size_t out_bytes = (size_t)out_shape[0] * (size_t)out_shape[1] *
+                             (size_t)out_shape[2] * (size_t)out_shape[3] * 2u;
+    return nvn_ane_eval_f16_aligned(m, in_f16, in_shape, out_f16, out_shape, out_bytes);
 }
 
 void nvn_ane_free(nvn_ane_model_t *m) {

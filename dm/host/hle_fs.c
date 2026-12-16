@@ -20,6 +20,9 @@
 #include "game_cvar.h"
 #include "save_sync.h"
 
+// Weak fallback for host unit tests compiled without dm_copy.c; the real host links dm/gfx/nvn/dm_copy.c (DMC_OTHER = 5).
+__attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
+
 // Path-based take-overs in this file run on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury).
 // Pure handle-only / no-op hooks with tiny (< 256 B) stack frames use HLE_FORCE_DIRECT to avoid dm_bigstack_enter overhead.
 #ifndef HLE_FORCE_DIRECT
@@ -1069,6 +1072,21 @@ HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host
 // sizes: DM_CONTROL_NACP, else control.nacp beside DM_ROMFS (the NSP script's extraction folder <version>/{RomFS,control.nacp}). The packed apps carry no control.nacp, so there
 // the host falls back to 256 MB data and 16 MB journal (not equal: Little Busters! Converted Edition computes usable space as size - journal, which was 0 MB when both were 256 MB).
 // 0: len bytes read at off; -1: no file; -2: too short. path_out: the file it looked for, for the log
+// Cached 0x4000 B control.nacp buffer: avoids repeated open/pread/close on GetApplicationControlProperty and save-size queries.
+typedef union { pthread_mutex_t mu; char pad[128]; } nacp_mu_line_t;
+_Alignas(128) static nacp_mu_line_t g_nacp_mu_line_ __attribute__((aligned(128), used)) = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static struct {
+    int valid;
+    char path[1100];
+    uint8_t buf[0x4000];
+    size_t len;
+    dev_t dev;
+    ino_t ino;
+    off_t fsize;
+    long mtime_s, mtime_ns;
+    long ctime_s, ctime_ns;
+} g_nacp_cache;
+
 static int control_nacp_read(off_t off, void *out, size_t len, char *path_out, size_t path_cap) {
     char p[1100], b[1024]; const char *e = getenv("DM_CONTROL_NACP");
     if (e && *e) snprintf(p, sizeof p, "%s", e);
@@ -1079,6 +1097,53 @@ static int control_nacp_read(off_t off, void *out, size_t len, char *path_out, s
         strlcat(p, "control.nacp", sizeof p);
     }
     if (path_out && path_cap) strlcpy(path_out, p, path_cap);
+    if (off < 0) return -2;
+    if ((uint64_t)off <= sizeof g_nacp_cache.buf && len <= sizeof g_nacp_cache.buf - (uint64_t)off) {
+        pthread_mutex_lock(&g_nacp_mu_line_.mu);
+        int hit = g_nacp_cache.valid && strcmp(g_nacp_cache.path, p) == 0;
+        if (hit && g_t0_ns == 0) {
+            struct stat st;
+            if (stat(p, &st) != 0) {
+                g_nacp_cache.valid = 0;
+                pthread_mutex_unlock(&g_nacp_mu_line_.mu);
+                return -1;
+            }
+            if (st.st_dev != g_nacp_cache.dev || st.st_ino != g_nacp_cache.ino || st.st_size != g_nacp_cache.fsize ||
+                st.st_mtimespec.tv_sec != g_nacp_cache.mtime_s || st.st_mtimespec.tv_nsec != g_nacp_cache.mtime_ns ||
+                st.st_ctimespec.tv_sec != g_nacp_cache.ctime_s || st.st_ctimespec.tv_nsec != g_nacp_cache.ctime_ns) {
+                hit = 0;
+            }
+        }
+        if (!hit) {
+            int fd = open(p, O_RDONLY);
+            if (fd < 0) {
+                pthread_mutex_unlock(&g_nacp_mu_line_.mu);
+                return -1;
+            }
+            struct stat st;
+            int st_ok = (fstat(fd, &st) == 0);
+            size_t got = 0;
+            while (got < sizeof g_nacp_cache.buf) {
+                ssize_t r = pread(fd, g_nacp_cache.buf + got, sizeof g_nacp_cache.buf - got, (off_t)got);
+                if (r < 0) { if (errno == EINTR) continue; break; }
+                if (r == 0) break;
+                got += (size_t)r;
+            }
+            close(fd);
+            strlcpy(g_nacp_cache.path, p, sizeof g_nacp_cache.path);
+            g_nacp_cache.len = got;
+            if (st_ok) {
+                g_nacp_cache.dev = st.st_dev; g_nacp_cache.ino = st.st_ino; g_nacp_cache.fsize = st.st_size;
+                g_nacp_cache.mtime_s = st.st_mtimespec.tv_sec; g_nacp_cache.mtime_ns = st.st_mtimespec.tv_nsec;
+                g_nacp_cache.ctime_s = st.st_ctimespec.tv_sec; g_nacp_cache.ctime_ns = st.st_ctimespec.tv_nsec;
+            }
+            g_nacp_cache.valid = 1;
+        }
+        int res = ((uint64_t)off <= g_nacp_cache.len && len <= g_nacp_cache.len - (uint64_t)off) ? 0 : -2;
+        if (res == 0 && len > 0) memcpy(out, g_nacp_cache.buf + off, len);
+        pthread_mutex_unlock(&g_nacp_mu_line_.mu);
+        return res;
+    }
     int fd = open(p, O_RDONLY); ssize_t r = fd < 0 ? -1 : pread(fd, out, len, off);
     if (fd >= 0) close(fd);
     return r == (ssize_t)len ? 0 : fd < 0 ? -1 : -2;
@@ -1485,34 +1550,34 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
         if (k < 0) return err_res("open", path);
         if (!g_mnt[mi].img->e[k].type) return RES_PATH_NOT_FOUND;
         if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
-        romfs_img *im = g_mnt[mi].img; img_ent *ent = &im->e[k];   // a damaged file is named once, at its first open, and its opens are counted (img_damaged_open)
-        uint8_t fl = __atomic_load_n(&ent->flags, __ATOMIC_RELAXED); uint32_t head = 0;
+        romfs_img *im = g_mnt[mi].img; const img_ent *ent = &im->e[k];   // a damaged file is named once, at its first open, and its opens are counted (img_damaged_open)
+        uint8_t fl = romfs_entry_flags_load(im, (uint64_t)k); uint32_t head = 0;
         if (!(fl & (IMG_ENT_HEAD_READ | IMG_ENT_PLAIN_HEAD))) {
-            uint8_t memo = im->head_memo ? atomic_load_explicit(&im->head_memo[k], memory_order_relaxed) : 0;
+            uint8_t memo = im->head_memo ? romfs_head_memo_get(im, (uint64_t)k) : 0;
             if (memo == 0) {
                 const char *nm = im->names + ent->name;
                 if (!ent->b || ent->nlen < 3 || strncasecmp(nm + ent->nlen - 3, ".zs", 3)) {
-                    if (im->head_memo) atomic_store_explicit(&im->head_memo[k], 1, memory_order_relaxed);
+                    romfs_head_memo_set(im, (uint64_t)k, 1);
                 } else {
                     int c = img_head_check(im, ent, &head);
                     if (c) {
-                        fl = __atomic_or_fetch(&ent->flags, IMG_ENT_HEAD_READ | (c == 2 ? IMG_ENT_BAD_HEAD : 0), __ATOMIC_RELAXED);
-                        if (c == 1 && im->head_memo) atomic_store_explicit(&im->head_memo[k], 1, memory_order_relaxed);
+                        fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, (uint8_t)(IMG_ENT_HEAD_READ | (c == 2 ? IMG_ENT_BAD_HEAD : 0)));
+                        if (c == 1) romfs_head_memo_set(im, (uint64_t)k, 1);
                     }
                 }
             } else if (memo == 1) {
-                fl = __atomic_or_fetch(&ent->flags, IMG_ENT_PLAIN_HEAD, __ATOMIC_RELAXED);
+                fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
             } else if (memo == 2) {
                 fl |= IMG_ENT_BAD_HEAD;
             }
         }
         if (fl & (IMG_ENT_DAMAGED | IMG_ENT_BAD_HEAD)) {
-            if (!(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED)) {
+            if (!(romfs_entry_flags_fetch_or(im, (uint64_t)k, IMG_ENT_REPORTED) & IMG_ENT_REPORTED)) {
                 if (fl & IMG_ENT_DAMAGED) LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
                 else LOG("[RED] fs %s does not start as a zstd stream (first bytes %08x, %llu bytes): the game files are damaged (a NUP, an NX or a dump packed with --allow-damaged) and the game "
                          "cannot decompress it; a loader that asks for it again keeps a thread busy. Pack again from a good copy of the game", path, head, (unsigned long long)ent->b);
             }
-            if ((fl & IMG_ENT_BAD_HEAD) && im->head_memo) atomic_store_explicit(&im->head_memo[k], 2, memory_order_relaxed);
+            if (fl & IMG_ENT_BAD_HEAD) romfs_head_memo_set(im, (uint64_t)k, 2);
             uint64_t n = img_damaged_open(im, (uint64_t)k);
             // Only a bad head shows a file the game cannot read, so only its count names a retry. A file that failed only the NCA's hash check may be one the game
             // streams and reopens by design (audio, a movie, a pack) and reads with no trouble: its first open was named in red, and its count states the number alone.
@@ -1620,7 +1685,8 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
     if (im && sz > 0) {
         const uint8_t *mp = romfs_image_mapped(im, (uint64_t)base + (uint64_t)off, sz);
         if (mp) {
-            memcpy(buf, mp, sz);
+            if (sz >= (64u << 10)) dm_copy_big(buf, mp, sz, 5);
+            else memcpy(buf, mp, sz);
             got = sz;
             goto read_done;
         }
@@ -2007,6 +2073,10 @@ HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log 
 // Memory pressure callback from the Mac/iOS front ends: trim idle RomFS caches on all mounted images when level >= 1.
 void dm_fs_memory_pressure(int level) {
     if (level < 1) return;
+#ifdef DM_ZSTD
+    dm_zstd_bump_trim_gen();
+    dm_zstd_tls_trim_self();
+#endif
     int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
     size_t freed = 0;
     for (int i = 0; i < nmnt && i < MAX_MOUNT; i++) {

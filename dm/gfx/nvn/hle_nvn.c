@@ -145,11 +145,49 @@ static void nvn_init_slots(void) {
     g_nsem = hit;
 }
 
+enum { NVN_LOOKUP_SLOTS = (NVN_NFUNC < 512) ? 1024u : 2048u };
+_Static_assert(NVN_NFUNC < NVN_LOOKUP_SLOTS && NVN_NFUNC <= 65535u, "nvn lookup hash table must hold NVN_NFUNC");
+typedef struct { uint32_t hash; uint16_t idx; uint16_t used; } nvn_hash_slot_t;
+static nvn_hash_slot_t g_nvn_ht[NVN_LOOKUP_SLOTS];
+static pthread_once_t g_nvn_ht_once = PTHREAD_ONCE_INIT;
+
+static inline uint32_t nvn_fnv1a(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint32_t)*p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void nvn_lookup_ht_init(void) {
+    for (unsigned i = 0; i < NVN_NFUNC; i++) {
+        uint32_t h = nvn_fnv1a(nvn_names[i]);
+        uint32_t slot = h & (NVN_LOOKUP_SLOTS - 1u);
+        while (g_nvn_ht[slot].used) slot = (slot + 1u) & (NVN_LOOKUP_SLOTS - 1u);
+        g_nvn_ht[slot].hash = h;
+        g_nvn_ht[slot].idx = (uint16_t)i;
+        g_nvn_ht[slot].used = 1u;
+    }
+}
+
 static void *nvn_lookup(const char *name) {
     nvn_init_slots();
-    for (unsigned i = 0; i < NVN_NFUNC; i++)
-        if (!strcmp(nvn_names[i], name)) return nvn_counting() ? nvn_thunk[i] : nvn_thunk_fast[i];
-    LOG("[RED] NVN address lookup of an unknown name: %s", name ? name : "(null)");
+    if (!name) {
+        LOG("[RED] NVN address lookup of an unknown name: (null)");
+        return NULL;
+    }
+    pthread_once(&g_nvn_ht_once, nvn_lookup_ht_init);
+    uint32_t h = nvn_fnv1a(name);
+    uint32_t slot = h & (NVN_LOOKUP_SLOTS - 1u);
+    while (g_nvn_ht[slot].used) {
+        if (g_nvn_ht[slot].hash == h && !strcmp(nvn_names[g_nvn_ht[slot].idx], name)) {
+            unsigned i = g_nvn_ht[slot].idx;
+            return nvn_counting() ? nvn_thunk[i] : nvn_thunk_fast[i];
+        }
+        slot = (slot + 1u) & (NVN_LOOKUP_SLOTS - 1u);
+    }
+    LOG("[RED] NVN address lookup of an unknown name: %s", name);
     return NULL;
 }
 
@@ -2997,6 +3035,7 @@ void dm_gfx_suspend(int on) {
     }
     pthread_mutex_lock(&g_susp_mu); g_susp_stuck = 0; pthread_mutex_unlock(&g_susp_mu);
     if (!hle_diag_on()) { uint64_t f = dm_nvn_frame_count(); if (f > 0) lean_summary(f, 1); }
+    if (dm_gov_flush_cache) dm_gov_flush_cache(0);
     mtl_arch_save(0, 0); LOG("[nvn] graphics suspended: in-flight GPU work drained"); if (mtl_bg_trim_on()) dm_gfx_trim(3);
     mtl_bg_purge(1);   // after the trim: what can be made again is marked purgeable, the GPU drained and the gate closed (nvn_mtl.m, DM_NVN_BG_PURGE)
     // The pipeline archive starts writing what it holds: a process in the background may be ended without a word (iOS), and a prewarm's captures wait for a full period. Then, with the gate closed and nothing in flight, the idle caches go
@@ -3007,6 +3046,7 @@ void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
 __attribute__((weak)) uint64_t dm_guest_file_trim(void) { return 0; }
 __attribute__((weak)) void dm_gov_tick_250ms(const dm_gov_sample_t *s) { (void)s; }
 __attribute__((weak)) void dm_gov_set_title_id(uint64_t title_id) { (void)title_id; }
+__attribute__((weak)) void dm_gov_flush_cache(int sync) { (void)sync; }
 __attribute__((weak)) void nvn_hyper_gov_trim(int level) { (void)level; }
 // Memory pressure (front_ios.m, front_mac.m: a dispatch source on the system's memory pressure): mtl_pressure logs it and asks the next submission to trim the graphics caches (nvn_mtl.m mtl_trim_at); the guest's files are swept here, on the caller's queue
 void dm_gfx_pressure(int level) {
@@ -4091,9 +4131,41 @@ static void vitals_tick(void) {
         int cause = target > 30.5f ? thermal_capped() : 0;
         v.capped = (int8_t)nvn_vitals_capped(target, movie_30(), cause, g_vit_hold, fstep_hz(), 0);
         v.cause = (int8_t)(v.capped ? cause : 0);
+        if (&dm_gov_ctrl_line_) {
+            uint32_t ev = atomic_load_explicit(&dm_gov_ctrl_line_.evals, memory_order_relaxed);
+            if (ev == 0u) v.gov_state = 0;
+            else if (atomic_load_explicit(&dm_gov_ctrl_line_.cold_sleep, memory_order_relaxed)) v.gov_state = 1;
+            else if (atomic_load_explicit(&dm_gov_ctrl_line_.ane_used, memory_order_relaxed)) v.gov_state = 3;
+            else v.gov_state = 2;
+            v.gov_rails = (uint8_t)dm_gov_rail_flags();
+        }
         nvn_vitals_publish(&g_vit_pub, &v);
     }
     t0 = t; e0 = e; cpu0 = cpu; p0 = p; g0 = g; fg0 = fg; ok0 = ok; g_vit_frames = 0; g_vit_gap_us10 = 0;
+}
+static void bowser_log_tick(uint64_t t) {
+    if (!&dm_gov_ctrl_line_) return;
+    if (!hle_diag_on() && !dm_power_detail_on()) return;
+    static uint64_t bt0;
+    if (bt0 && t >= bt0 && t - bt0 < 5000000000ull) return;
+    uint32_t ev = atomic_load_explicit(&dm_gov_ctrl_line_.evals, memory_order_relaxed);
+    if (ev == 0u) return;
+    bt0 = t;
+    uint32_t ane = atomic_load_explicit(&dm_gov_ctrl_line_.ane_evals, memory_order_relaxed);
+    uint32_t cpu = atomic_load_explicit(&dm_gov_ctrl_line_.cpu_evals, memory_order_relaxed);
+    uint32_t slp = atomic_load_explicit(&dm_gov_ctrl_line_.cold_evals, memory_order_relaxed);
+    int32_t  spn = atomic_load_explicit(&dm_gov_ctrl_line_.spin_q8, memory_order_relaxed);
+    int32_t  drs = atomic_load_explicit(&dm_gov_ctrl_line_.drs_target_delta_pm, memory_order_relaxed);
+    int32_t  rt  = atomic_load_explicit(&dm_gov_ctrl_line_.rt_budget_delta_pct, memory_order_relaxed);
+    uint32_t rls = atomic_load_explicit(&dm_gov_ctrl_line_.rail_flags, memory_order_relaxed);
+    uint32_t trm = atomic_load_explicit(&dm_gov_ctrl_line_.trims_fired, memory_order_relaxed);
+    uint32_t rbk = atomic_load_explicit(&dm_gov_ctrl_line_.rollbacks, memory_order_relaxed);
+    int32_t  rq  = atomic_load_explicit(&dm_gov_ctrl_line_.reward_q10, memory_order_relaxed);
+    uint32_t wq  = atomic_load_explicit(&dm_gov_ctrl_line_.online_norm_q10, memory_order_relaxed);
+    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f",
+        (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
+        (int)spn, (int)drs, (int)rt, (unsigned)rls, (unsigned)trm, (unsigned)rbk,
+        (double)rq / 1024.0, (double)wq / 1024.0);
 }
 static int drs_gpu_wanted(void);
 static int clock_kick_wanted(void) {
@@ -4125,6 +4197,7 @@ static int gpu_probe_wanted(void) {
 static void power_tick(uint64_t frame) {
     vitals_tick();   // its own window and gate (Vitals or the in-game menu), whatever the power detail
     uint64_t t = now_ns();
+    bowser_log_tick(t);
     { static uint64_t pt0;
       if (!pt0 || t - pt0 >= 1000000000ull) { pt0 = t; if (gpu_probe_wanted()) mtl_gpu_probe_tick(); } }   // decoupled from DM_POWER_DETAIL: feeds active consumers or diagnostics once per second
     if (!dm_power_detail_on()) return;

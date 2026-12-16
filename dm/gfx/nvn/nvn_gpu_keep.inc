@@ -115,6 +115,8 @@ static const char *gk_allowed(uint64_t now, int pressure) {   // NULL when the k
     if (hold & GK_HOLD_KICK) return "a GPU clock kick holds the game";
     if (hold & GK_HOLD_COOL) return "the GPU clock cool-down is under way";
     const char *host = dm_gfx_keep_held(); if (host) return host;
+    if (dm_gov_is_precooling()) return "the thermal governor is pre-cooling";
+    if (dm_gov_rail_flags() & NX_GOV_RAIL_SUPPRESS_GPU_ML) return "the governor suppressed auxiliary GPU load";
     uint64_t p = atomic_load_explicit(&g_gk_present_ns, memory_order_relaxed);   // a present may stamp a time after now was read
     if (p < now && now - p > GK_PRESENT_NS) return "nothing is presented";
     if (pressure >= kOSThermalPressureLevelHeavy) return GK_WHY_HEAVY;   // macOS is slowing the Mac for heat: spinning would add to it
@@ -257,7 +259,7 @@ static void *gpu_keep_main(void *arg) {
         if (!spin) continue;
         if (gk_inflight() > 0) { usleep(500); continue; }   // the game's work keeps the GPU busy itself
         pthread_mutex_lock(&g_gk_mu);   // looked at under the lock mtl_gpu_keep_suspend's drain takes: a suspend that found no spin busy sees none start after it
-        int abort_spin = atomic_load(&g_gk_stop) || atomic_load(&g_gk_susp) || atomic_load(&g_gk_hold) || atomic_load(&g_present_discard) || atomic_load(&g_gpu_lost) || g_gk.cap_raised || (!nvn_gpu_keep_longer(&g_gk) && g_gk.state != GPU_KEEP_SUSTAIN);   // at the shortest hold only a sustain spins
+        int abort_spin = atomic_load(&g_gk_stop) || atomic_load(&g_gk_susp) || atomic_load(&g_gk_hold) || atomic_load(&g_present_discard) || atomic_load(&g_gpu_lost) || g_gk.cap_raised || dm_gov_is_precooling() || (dm_gov_rail_flags() & NX_GOV_RAIL_SUPPRESS_GPU_ML) || (!nvn_gpu_keep_longer(&g_gk) && g_gk.state != GPU_KEEP_SUSTAIN);   // at the shortest hold only a sustain spins
         if (!abort_spin) g_gk_busy = 1;
         pthread_mutex_unlock(&g_gk_mu);
         if (abort_spin) { next = 0; continue; }

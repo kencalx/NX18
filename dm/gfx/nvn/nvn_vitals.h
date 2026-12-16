@@ -24,6 +24,8 @@ typedef struct {
     int8_t cause;          // why, when capped: bit 0 heat, bit 1 Low Power Mode; 0: 60 did not hold
     int32_t gen10;         // generated pictures on screen (frame generation, DM_FRAMEGEN), × 10, from their own presented handlers; fps10 stays the frames the game rendered
     int32_t shown10;       // every picture on screen while frame generation shows frames, × 10 (nvn_vitals_shown10); 0 while it shows none
+    int8_t gov_state;      // 0: off/unlinked, 1: Bowser cold-sleep idle, 2: Bowser active (CPU mirror), 3: Bowser active (ANE)
+    uint8_t gov_rails;     // active NX_GOV_RAIL_* bitmask
 } nvn_vitals;
 
 // The device's side, which the front end reads (main thread): Apple's thermal state, the battery and the time
@@ -157,7 +159,12 @@ static inline size_t nvn_vitals_left2(char *out, size_t n, const nvn_vitals *v, 
 static inline size_t nvn_vitals_right2(char *out, size_t n, const nvn_vitals *v, int fresh) {
     if (n) out[0] = 0;
     if (!fresh || v->pshare_pm < 0) return 0;
-    char b[32]; snprintf(b, sizeof b, "P-cores %d%%", (v->pshare_pm + 5) / 10);
+    const char *gov = v->gov_state == 1 ? " · Bowser idle"
+                    : v->gov_state == 2 ? " · Bowser"
+                    : v->gov_state == 3 ? " · Bowser ANE"
+                    : "";
+    char b[64];
+    snprintf(b, sizeof b, "P-cores %d%%%s", (v->pshare_pm + 5) / 10, gov);
     return nvn_vitals_cat(out, n, 0, b);
 }
 

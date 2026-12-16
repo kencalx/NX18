@@ -59,34 +59,106 @@ void dm_thermal_set(int level) {
 }
 
 // ---------- Side table ----------
+// Lock-free even/odd seqlock readers + PTHREAD_PRIO_INHERIT writer mutex on isolated 128 B cache lines.
+// Fixed-size table (OM_SIZE) guarantees lock-free readers never dereference freed memory.
 #define OM_SIZE (1u << 18)
-static struct { const void *k; void *v; } g_om[OM_SIZE];
-static pthread_mutex_t g_om_lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned om_h(const void *k) { uint64_t x = (uint64_t)k; x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ull; return (unsigned)(x >> 40) & (OM_SIZE - 1); }
-void *objmap_get(const void *k) {
-    pthread_mutex_lock(&g_om_lock);
-    void *r = NULL;
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1)) {
-        if (g_om[i].k == k) { r = g_om[i].v; break; }
-        if (!g_om[i].k) break;
+static struct { _Atomic(const void *) k; _Atomic(void *) v; } g_om[OM_SIZE];
+typedef union { pthread_mutex_t mu; char pad[128]; } om_mu_line_t;
+_Static_assert(sizeof(om_mu_line_t) == 128, "om_mu_line_t 128B");
+_Alignas(128) static om_mu_line_t g_om_mu_line_ __attribute__((aligned(128), used)) = { .mu = PTHREAD_MUTEX_INITIALIZER };
+typedef union { _Atomic uint32_t seq; char pad[128]; } om_seq_line_t;
+_Static_assert(sizeof(om_seq_line_t) == 128, "om_seq_line_t 128B");
+_Alignas(128) static om_seq_line_t g_om_seq_line_ __attribute__((aligned(128), used)) = {0};
+static pthread_once_t g_om_mu_once = PTHREAD_ONCE_INIT;
+static void om_mu_init(void) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) == 0) {
+        (void)pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+        (void)pthread_mutex_init(&g_om_mu_line_.mu, &attr);
+        pthread_mutexattr_destroy(&attr);
     }
-    pthread_mutex_unlock(&g_om_lock);
+}
+static inline void om_lock(void) {
+    pthread_once(&g_om_mu_once, om_mu_init);
+    pthread_mutex_lock(&g_om_mu_line_.mu);
+}
+static inline void om_unlock(void) {
+    pthread_mutex_unlock(&g_om_mu_line_.mu);
+}
+static unsigned om_h(const void *k) { uint64_t x = (uint64_t)(uintptr_t)k; x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ull; return (unsigned)(x >> 40) & (OM_SIZE - 1); }
+void *objmap_get(const void *k) {
+    if (!k || k == (const void *)1) return NULL;
+    unsigned h = om_h(k);
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t s1 = atomic_load_explicit(&g_om_seq_line_.seq, memory_order_acquire);
+        if (s1 & 1u) break;
+        void *r = NULL;
+        for (unsigned step = 0, i = h; step < OM_SIZE; step++, i = (i + 1u) & (OM_SIZE - 1u)) {
+            const void *ck = atomic_load_explicit(&g_om[i].k, memory_order_relaxed);
+            if (ck == k) { r = atomic_load_explicit(&g_om[i].v, memory_order_relaxed); break; }
+            if (!ck) break;
+        }
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t s2 = atomic_load_explicit(&g_om_seq_line_.seq, memory_order_relaxed);
+        if (s1 == s2) return r;
+    }
+    om_lock();
+    void *r = NULL;
+    for (unsigned step = 0, i = h; step < OM_SIZE; step++, i = (i + 1u) & (OM_SIZE - 1u)) {
+        const void *ck = atomic_load_explicit(&g_om[i].k, memory_order_relaxed);
+        if (ck == k) { r = atomic_load_explicit(&g_om[i].v, memory_order_relaxed); break; }
+        if (!ck) break;
+    }
+    om_unlock();
     return r;
 }
 void objmap_put(const void *k, void *v) {
-    pthread_mutex_lock(&g_om_lock);
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1))
-        if (g_om[i].k == k || !g_om[i].k || g_om[i].k == (void *)1) { g_om[i].k = k; g_om[i].v = v; break; }
-    pthread_mutex_unlock(&g_om_lock);
+    if (!k || k == (const void *)1) return;
+    om_lock();
+    intptr_t first_tomb = -1;
+    unsigned dst = 0;
+    int found = 0;
+    for (unsigned step = 0, i = om_h(k); step < OM_SIZE; step++, i = (i + 1u) & (OM_SIZE - 1u)) {
+        const void *ck = atomic_load_explicit(&g_om[i].k, memory_order_relaxed);
+        if (ck == k) { dst = i; found = 1; break; }
+        if (ck == (const void *)1) {
+            if (first_tomb < 0) first_tomb = (intptr_t)i;
+        } else if (!ck) {
+            dst = first_tomb >= 0 ? (unsigned)first_tomb : i;
+            found = 1;
+            break;
+        }
+    }
+    if (!found && first_tomb >= 0) { dst = (unsigned)first_tomb; found = 1; }
+    if (found) {
+        uint32_t s = atomic_load_explicit(&g_om_seq_line_.seq, memory_order_relaxed);
+        atomic_store_explicit(&g_om_seq_line_.seq, s + 1u, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&g_om[dst].k, k, memory_order_relaxed);
+        atomic_store_explicit(&g_om[dst].v, v, memory_order_relaxed);
+        atomic_store_explicit(&g_om_seq_line_.seq, s + 2u, memory_order_release);
+    }
+    om_unlock();
 }
 void *objmap_del(const void *k) {
-    pthread_mutex_lock(&g_om_lock);
+    if (!k || k == (const void *)1) return NULL;
+    om_lock();
     void *r = NULL;
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1)) {
-        if (g_om[i].k == k) { r = g_om[i].v; g_om[i].k = (void *)1; g_om[i].v = NULL; break; }
-        if (!g_om[i].k) break;
+    for (unsigned step = 0, i = om_h(k); step < OM_SIZE; step++, i = (i + 1u) & (OM_SIZE - 1u)) {
+        const void *ck = atomic_load_explicit(&g_om[i].k, memory_order_relaxed);
+        if (ck == k) {
+            r = atomic_load_explicit(&g_om[i].v, memory_order_relaxed);
+            uint32_t s = atomic_load_explicit(&g_om_seq_line_.seq, memory_order_relaxed);
+            atomic_store_explicit(&g_om_seq_line_.seq, s + 1u, memory_order_relaxed);
+            atomic_thread_fence(memory_order_release);
+            atomic_store_explicit(&g_om[i].k, (const void *)1, memory_order_relaxed);
+            atomic_store_explicit(&g_om[i].v, NULL, memory_order_relaxed);
+            atomic_store_explicit(&g_om_seq_line_.seq, s + 2u, memory_order_release);
+            break;
+        }
+        if (!ck) break;
     }
-    pthread_mutex_unlock(&g_om_lock);
+    om_unlock();
     return r;
 }
 // Ticks to ns by a multiply that gives the divide's result bit for bit (dm_tbconv.h; DM_NOW_MUL=0: the divide on every read, as before). The table is filled at load (or by the

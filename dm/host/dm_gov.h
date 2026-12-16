@@ -51,6 +51,10 @@ typedef union dm_gov_ctrl_line {
         _Atomic uint32_t evals;               // Total governor evaluation ticks
         _Atomic int32_t  reward_q10;          // Latest delayed self-supervised reward (Q10)
         _Atomic uint32_t online_norm_q10;     // L2 norm of online RLS residual matrix W_online (Q10)
+        _Atomic uint32_t cold_evals;          // Count of 0 Hz cold-sleep passthrough ticks
+        _Atomic uint32_t ane_evals;           // Count of CoreML ANE inference ticks
+        _Atomic uint32_t cpu_evals;           // Count of NEON/C FP16 mirror inference ticks
+        _Atomic uint32_t trims_fired;         // Count of proactive Tier 1/2 memory trims fired
     };
     char pad[128];
 } dm_gov_ctrl_line_t;
@@ -70,6 +74,8 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t acq_demotions;       // Monotonic XNU RT POLICY_RR demotion counter
         _Atomic uint32_t wg_late_pm;          // Latest frame workgroup late rate (permille 0..1000)
         _Atomic uint32_t spin_waste_us;       // Sampled guest handoff/spin wait time per window (us)
+        _Atomic uint32_t audio_underruns;     // Monotonic audio ring underrun / silence-fill counter
+        _Atomic int32_t  fp_slope_mb;         // 250 ms phys_footprint slope (MiB/tick; >0 growing)
     };
     char pad[128];
 } dm_gov_telem_line_t;
@@ -117,10 +123,12 @@ typedef struct dm_gov_sample {
 void dm_gov_tick_250ms(const dm_gov_sample_t *s);
 void dm_gov_set_title_id(uint64_t title_id);
 void dm_gov_reset_state(void);
+void dm_gov_flush_cache(int sync);
 #else
 void dm_gov_tick_250ms(const dm_gov_sample_t *s) __attribute__((weak));
 void dm_gov_set_title_id(uint64_t title_id) __attribute__((weak));
 void dm_gov_reset_state(void) __attribute__((weak));
+void dm_gov_flush_cache(int sync) __attribute__((weak));
 #endif
 int  nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW]) __attribute__((weak));
 int  nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) __attribute__((weak));
@@ -167,6 +175,27 @@ static inline void dm_gov_note_tex_ane(uint32_t inflight) {
     if (!&dm_gov_telem_line_) return;
 #endif
     atomic_store_explicit(&dm_gov_telem_line_.tex_ane_inflight, inflight, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_audio_underrun(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_fetch_add_explicit(&dm_gov_telem_line_.audio_underruns, 1u, memory_order_relaxed);
+}
+
+static inline uint32_t dm_gov_avail_mb(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0u;
+#endif
+    return atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
+}
+
+static inline int32_t dm_gov_fp_slope_mb(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    return atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed);
 }
 
 // --- Deterministic Safety-Shielded Inline Actuator Readers ---
@@ -239,6 +268,11 @@ static inline int dm_gov_drs_target_pm(int base_pm, int env_pinned) {
 
 static inline uint32_t dm_gov_rail_flags(void) {
     return dm_gov_is_active() ? atomic_load_explicit(&dm_gov_ctrl_line_.rail_flags, memory_order_relaxed) : 0u;
+}
+
+static inline int dm_gov_is_precooling(void) {
+    if (!dm_gov_is_active()) return 0;
+    return atomic_load_explicit(&dm_gov_ctrl_line_.drs_target_delta_pm, memory_order_relaxed) <= -25;
 }
 
 #ifdef __cplusplus

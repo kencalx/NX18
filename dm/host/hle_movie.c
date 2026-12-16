@@ -1021,7 +1021,7 @@ static void md_reset(mdec_t *d, int close) {
             free(d->out[i].frm); d->out[i].frm = NULL; d->out[i].cap = 0; d->out[i].bytes = 0;
         }
     }
-    if (close) { free(d->bgra); d->bgra = NULL; d->bgra_cap = 0; }
+    if (close) { free(d->bgra); d->bgra = NULL; d->bgra_cap = 0; free(d->hold); d->hold = NULL; d->hold_cap = 0; }
     pthread_mutex_unlock(&d->mu);
     movie_vt_continue(&d->vt);
     pthread_mutex_unlock(&d->dmu);
@@ -1220,6 +1220,25 @@ static int md_rendered(mdec_t *d, int i) {
     if (d->out[i].cli) d->out[i].rnd = 1;
     return n;
 }
+// RGBA8 <-> BGRA8 R/B channel swap: 16 pixels/iter NEON vld4q_u8/vst4q_u8 with scalar tail.
+static void md_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t nbytes) {
+    size_t k = 0;
+#if defined(__aarch64__)
+    for (; k + 64u <= nbytes; k += 64u) {
+        uint8x16x4_t px = vld4q_u8(src + k);
+        uint8x16_t tmp = px.val[0];
+        px.val[0] = px.val[2];
+        px.val[2] = tmp;
+        vst4q_u8(dst + k, px);
+    }
+#endif
+    for (; k + 4u <= nbytes; k += 4u) {
+        dst[k] = src[k + 2];
+        dst[k + 1] = src[k + 1];
+        dst[k + 2] = src[k];
+        dst[k + 3] = src[k + 3];
+    }
+}
 static int md_out_tex(mdec_t *d, int i, void *buf) {
     // SDK 4's Buffer has no sync object (Dark Souls Remastered's subsdk0 exports no GetNvnSync): the game reads the texture once GetOutputBuffer returns, which the CPU write already satisfies
     static int sync_looked; if (!sync_looked) { G.nvn_sync = guest_sym("_ZNK5movie6Buffer10GetNvnSyncEv"); sync_looked = 1; }
@@ -1237,7 +1256,7 @@ static int md_out_tex(mdec_t *d, int i, void *buf) {
         if (bgr) {   // into a copy: the slot's picture stays RGBA for another GetOutputBuffer of the same slot
             size_t n = (size_t)d->w * h * 4;
             if (d->bgra_cap < n) { uint8_t *nb = malloc(n); if (!nb) return 0x100b; free(d->bgra); d->bgra = nb; d->bgra_cap = n; }
-            for (size_t k = 0; k < n; k += 4) { d->bgra[k] = src[k + 2]; d->bgra[k + 1] = src[k + 1]; d->bgra[k + 2] = src[k]; d->bgra[k + 3] = src[k + 3]; }
+            md_swizzle_rb_u8(d->bgra, src, n);
             src = d->bgra;
         }
         nvn_host_write_texture(tex, src, w, h, (size_t)d->w * 4, NULL, NULL);
