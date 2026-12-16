@@ -259,6 +259,16 @@ static void geo_ix_put(const geo_ix_key *key,const void *raw,size_t raw_n,uint32
     memcpy(e->data,raw,raw_n);memcpy(e->data+raw_n,map,words*4);memcpy(e->data+raw_n+words*4,unique,n_unique*4);
     nvn_hm_put(&g_geo_ix,key,e);geo_ix_front(e);g_geo_ix_bytes+=bytes;
 }
+static uint64_t geo_ix_trim(int level) {
+    if (level < 1 || !g_geo_ix_last) return 0;
+    size_t cap = (trim_is_hard(level) || level == TRIM_LOW) ? 0u : (8u << 20);
+    uint64_t freed = 0;
+    while (g_geo_ix_last && g_geo_ix_bytes > cap) {
+        freed += g_geo_ix_last->bytes;
+        geo_ix_drop(g_geo_ix_last);
+    }
+    return freed;
+}
 static int geo_color_omit_(void);
 static int geo_color_omit(void) {
     if (g_geo_full_colors < 0) { const char *e = getenv("DM_NVN_GEOMETRY_COLOR"); g_geo_full_colors = e && !strcmp(e, "full"); }

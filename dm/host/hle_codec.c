@@ -11,8 +11,16 @@
 // Party's sdk+0x22ff10). Found on Just Dance 2022 (SDK 11.4.0, PR #2746) and Rayman Legends (SDK 1.3.1, PR #1540). The option argument of the hardware constructor has no software
 // counterpart and is left in w1; C2 and D2 bind to C1 and D1 (no virtual bases: the same code), so a stripped software C2 or D2 does not matter
 #include "hle.h"
+#include "dm_line.h"
 #include <limits.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+#ifndef DM_GUEST_AS_CONTAINS_DEFINED
+#define DM_GUEST_AS_CONTAINS_DEFINED 1
+__attribute__((weak)) int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
+#endif
 
 #define OPUS_WHY "hwopus service; the SDK software OpusDecoder's member of the same signature"
 HLE_FORCE_ALIAS("_ZN2nn5codec19HardwareOpusDecoderC1Ei", "_ZN2nn5codec11OpusDecoderC1Ev", OPUS_WHY);
@@ -55,7 +63,37 @@ HLE_FORCE_ALIAS("_ZN2nn5codec30HardwareOpusMultiStreamDecoder10SetContextEPKvm",
 // Each call goes to the sdk's software C interface instead. The software decoder state lives in a host block kept per game decoder object (objmap), so the size of the
 // game's HardwareOpusDecoderType does not matter; the game's work buffer is sized by GetOpusDecoderWorkBufferSize and handed to the software decoder as is.
 #define SOFT_OPUS_STATE 0x200   // bytes for the software OpusDecoderType (larger than the SDK's)
-static void *opus_fn(const char *name) { void *f = guest_sym(name); if (!f) die("sdk lacks %s", name); return f; }
+enum { OPUS_SYM_CACHE_N = 32 };
+static struct {
+    _Atomic(const char *) name;
+    _Atomic(void *) fn;
+} g_opus_sym_cache[OPUS_SYM_CACHE_N];
+DM_LINE(pthread_mutex_t, g_opus_sym_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_opus_sym_mu (g_opus_sym_mu_line_.g_opus_sym_mu)
+static void *opus_sym_cached(const char *name) {
+    for (int i = 0; i < OPUS_SYM_CACHE_N; i++) {
+        const char *k = atomic_load_explicit(&g_opus_sym_cache[i].name, memory_order_acquire);
+        if (!k) break;
+        if (k == name || !strcmp(k, name)) {
+            void *v = atomic_load_explicit(&g_opus_sym_cache[i].fn, memory_order_relaxed);
+            return v == (void *)(uintptr_t)1 ? NULL : v;
+        }
+    }
+    void *f = guest_sym(name);
+    pthread_mutex_lock(&g_opus_sym_mu);
+    for (int i = 0; i < OPUS_SYM_CACHE_N; i++) {
+        const char *k = atomic_load_explicit(&g_opus_sym_cache[i].name, memory_order_relaxed);
+        if (!k) {
+            atomic_store_explicit(&g_opus_sym_cache[i].fn, f ? f : (void *)(uintptr_t)1, memory_order_relaxed);
+            atomic_store_explicit(&g_opus_sym_cache[i].name, name, memory_order_release);
+            break;
+        }
+        if (k == name || !strcmp(k, name)) break;
+    }
+    pthread_mutex_unlock(&g_opus_sym_mu);
+    return f;
+}
+static void *opus_fn(const char *name) { void *f = opus_sym_cached(name); if (!f) die("sdk lacks %s", name); return f; }
 // A decoder of a manager (SDK 21's form, below) is kept in objmap under gd + 1, the older interface's software state under gd: one key for both made the manager's calls read a software state as an opus_dec
 // whenever its +0x10 (the work buffer's size in Kirby Air Riders, SDK 20) was not 0, and FinalizeHardwareOpusDecoder crashed on a null decoder list
 #define OPUS_MGR_KEY(gd) ((const char *)(gd) + 1)
@@ -67,11 +105,17 @@ static void *opus_mgr_dec_soft(const void *gd);
 // initialized software OpusDecoderType in guest memory already, with nothing in objmap. Recognize it by the OpusDecoder / OpusMultiStreamDecoder vtable pointer at hw - 8.
 static int opus_class_member(const void *hw, const char *vtbl_sym) {
     if (!hw || (uintptr_t)hw < 0x1000) return 0;
-    void *vtbl = guest_sym(vtbl_sym);
+    void *vtbl = opus_sym_cached(vtbl_sym);
     if (!vtbl) return 0;
-    uint64_t got = 0; vm_size_t n = 0;
-    if (vm_read_overwrite(mach_task_self(), (vm_address_t)((uintptr_t)hw - 8), sizeof got, (vm_address_t)&got, &n) != KERN_SUCCESS || n != sizeof got)
-        return 0;
+    uintptr_t addr = (uintptr_t)hw - 8u;
+    uint64_t got = 0;
+    if (((uintptr_t)hw & 0xfffu) >= 8u && dm_guest_as_contains(addr)) {
+        memcpy(&got, (const void *)addr, sizeof got);
+    } else {
+        vm_size_t n = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof got, (vm_address_t)&got, &n) != KERN_SUCCESS || n != sizeof got)
+            return 0;
+    }
     return (const void *)(uintptr_t)got == (const char *)vtbl + 0x10;
 }
 static void *opus_soft_for(const void *hw, const char *vtbl_sym, int check_mgr) {
@@ -189,15 +233,95 @@ HLE_FORCE("_ZN2nn5codec47GetHardwareOpusMultiStreamDecoderProcessingTimeEPKNS0_3
 // (main+0xad2828), so that holds the host state. Without these the SDK opened hwopus itself and aborted with 0xe15 (sdk+0x323180, under GetHardwareOpusDecoderManagerWorkBufferSize)
 #define OPUS_MAX_PACKET 0x1800                 // header + packet: a 20 ms frame of at most 6 streams' bytes is far below it
 #define OPUS_MAX_PCM (960 * 2 * 2 * 3)         // a frame of up to 60 ms, stereo, 16-bit
-typedef struct opus_req { struct opus_req *next; size_t n; int samples; uint8_t data[]; } opus_req;   // a waiting packet, then (decoded) its PCM
+#define OPUS_REQ_DATA_CAP (OPUS_MAX_PCM > OPUS_MAX_PACKET ? OPUS_MAX_PCM : OPUS_MAX_PACKET)
+typedef struct opus_req { struct opus_req *next; size_t n; int samples; uint8_t pooled; uint8_t data[]; } opus_req;   // a waiting packet, then (decoded) its PCM
+#define OPUS_REQ_STRIDE ((sizeof(opus_req) + OPUS_REQ_DATA_CAP + 15u) & ~15u)
 typedef struct opus_mgr opus_mgr;
-typedef struct { opus_mgr *m; void *soft; void *work; int ch; opus_req *wait, *wait_tail, *done, *done_tail; int nwait, ndone; } opus_dec;
-struct opus_mgr { pthread_mutex_t lock; void *event; int io_total, io_used, dec_total, ndec, cap; opus_dec **dec; };
+typedef struct {
+    opus_mgr *m; void *soft; void *work; int ch;
+    opus_req *wait, *wait_tail, *done, *done_tail;
+    int nwait, ndone, busy;
+    uint32_t reset_gen;
+} opus_dec;
+struct opus_mgr {
+    pthread_mutex_t lock;
+    pthread_cond_t cv;
+    void *event;
+    int io_total, io_used, dec_total, ndec, cap;
+    opus_dec **dec;
+    uint8_t *req_slab;
+    opus_req *free_reqs;
+    int refs, closing;
+};
+// Cache-line isolated global mutex protecting opus_mgr lifetime (refs/closing) and d->m links against concurrent HwOpusMgrFini.
+// Lock order: g_opus_mgr_mu -> m->lock.
+DM_LINE(pthread_mutex_t, g_opus_mgr_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_opus_mgr_mu (g_opus_mgr_mu_line_.g_opus_mgr_mu)
+
 static opus_mgr *opus_mgr_load(const void *gm) { uintptr_t raw = 0; if (gm) memcpy(&raw, gm, sizeof raw); return (opus_mgr *)raw; }
-static opus_mgr *opus_mgr_of(const void *gm) { opus_mgr *m = opus_mgr_load(gm); if (!m) die("Opus decoder manager %p was not initialized by the host", gm); return m; }
+static opus_mgr *opus_mgr_retain_gm(const void *gm) {
+    pthread_mutex_lock(&g_opus_mgr_mu);
+    opus_mgr *m = opus_mgr_load(gm);
+    if (m && !m->closing) m->refs++;
+    else m = NULL;
+    pthread_mutex_unlock(&g_opus_mgr_mu);
+    return m;
+}
+static opus_mgr *opus_mgr_retain_gm_or_die(const void *gm) {
+    opus_mgr *m = opus_mgr_retain_gm(gm);
+    if (!m) die("Opus decoder manager %p was not initialized by the host", gm);
+    return m;
+}
+static opus_mgr *opus_mgr_retain_dec(opus_dec *d) {
+    pthread_mutex_lock(&g_opus_mgr_mu);
+    opus_mgr *m = d ? d->m : NULL;
+    if (m && !m->closing) m->refs++;
+    else m = NULL;
+    pthread_mutex_unlock(&g_opus_mgr_mu);
+    return m;
+}
+static void opus_mgr_destroy(opus_mgr *m) {
+    if (!m) return;
+    pthread_cond_destroy(&m->cv);
+    pthread_mutex_destroy(&m->lock);
+    free(m->dec);
+    free(m->req_slab);
+    free(m);
+}
+static void opus_mgr_release(opus_mgr *m) {
+    if (!m) return;
+    pthread_mutex_lock(&g_opus_mgr_mu);
+    int destroy = (--m->refs == 0 && m->closing);
+    pthread_mutex_unlock(&g_opus_mgr_mu);
+    if (destroy) opus_mgr_destroy(m);
+}
 static opus_dec *opus_dec_of(const void *gd) { opus_dec *d = gd ? objmap_get(OPUS_MGR_KEY(gd)) : NULL; if (!d) die("Opus decoder %p was not initialized by the host", gd); return d; }
 static void *opus_mgr_dec_soft(const void *gd) { opus_dec *d = gd ? objmap_get(OPUS_MGR_KEY(gd)) : NULL; return d ? d->soft : NULL; }
-static void opus_free_list(opus_req *r) { while (r) { opus_req *n = r->next; free(r); r = n; } }
+static opus_req *opus_req_alloc_locked(opus_mgr *m) {
+    if (m && m->free_reqs) {
+        opus_req *r = m->free_reqs;
+        m->free_reqs = r->next;
+        r->next = NULL;
+        r->pooled = 1;
+        return r;
+    }
+    opus_req *r = malloc(sizeof *r + OPUS_REQ_DATA_CAP);
+    if (!r) die("Opus request malloc");
+    r->next = NULL;
+    r->pooled = 0;
+    return r;
+}
+static void opus_req_free_locked(opus_mgr *m, opus_req *r) {
+    if (!r) return;
+    if (r->pooled) {
+        if (m) { r->next = m->free_reqs; m->free_reqs = r; }
+    } else {
+        free(r);
+    }
+}
+static void opus_free_list_locked(opus_mgr *m, opus_req *r) {
+    while (r) { opus_req *n = r->next; opus_req_free_locked(m, r); r = n; }
+}
 
 HLE_FORCE("_ZN2nn5codec43GetHardwareOpusDecoderManagerWorkBufferSizeEiiNS_8TimeSpanEii", "hwopus service; the host keeps the manager's state, the work buffer is not used",
           size_t, h_codec_HwOpusMgrWorkSize, int rate, int ch, int64_t frame, int decoders, int io) {
@@ -209,73 +333,127 @@ HLE_FORCE("_ZN2nn5codec36InitializeHardwareOpusDecoderManagerEPNS0_30HardwareOpu
     (void)rate; (void)ch; (void)frame; (void)buf; (void)size;
     if (!gm || decoders < 0 || io < 0) return 0x3a6f;
     opus_mgr *m = calloc(1, sizeof *m); if (!m) die("Opus manager calloc");
-    pthread_mutex_init(&m->lock, NULL); m->event = event; m->io_total = io; m->dec_total = decoders > 0 ? decoders : 1;
+    pthread_mutex_init(&m->lock, NULL);
+    pthread_cond_init(&m->cv, NULL);
+    m->event = event; m->io_total = io; m->dec_total = decoders > 0 ? decoders : 1;
     m->cap = m->dec_total > 64 ? 64 : m->dec_total;
-    if (!(m->dec = calloc((size_t)m->cap, sizeof *m->dec))) { pthread_mutex_destroy(&m->lock); free(m); return 0x3a6f; }
+    m->refs = 1; m->closing = 0;
+    if (!(m->dec = calloc((size_t)m->cap, sizeof *m->dec))) { pthread_cond_destroy(&m->cv); pthread_mutex_destroy(&m->lock); free(m); return 0x3a6f; }
+    int pool_n = io > 256 ? 256 : io;
+    if (pool_n > 0) {
+        m->req_slab = malloc((size_t)pool_n * OPUS_REQ_STRIDE);
+        if (m->req_slab) {
+            for (int i = pool_n - 1; i >= 0; i--) {
+                opus_req *r = (opus_req *)(void *)(m->req_slab + (size_t)i * OPUS_REQ_STRIDE);
+                r->pooled = 1;
+                r->next = m->free_reqs;
+                m->free_reqs = r;
+            }
+        }
+    }
     hle_bind_system_event(event, 1);   // the SDK creates it; the game destroys it after FinalizeHardwareOpusDecoderManager (main+0xad27c4)
     uintptr_t raw = (uintptr_t)m;
+    pthread_mutex_lock(&g_opus_mgr_mu);
     memcpy(gm, &raw, sizeof raw);
+    pthread_mutex_unlock(&g_opus_mgr_mu);
     return 0;
+}
+static void opus_dec_clear_locked(opus_mgr *m, opus_dec *d) {   // under m->lock (or after detach)
+    if (m) m->io_used -= d->nwait + d->ndone;
+    opus_free_list_locked(m, d->wait);
+    opus_free_list_locked(m, d->done);
+    d->wait = d->wait_tail = d->done = d->done_tail = NULL;
+    d->nwait = d->ndone = 0;
+    d->reset_gen++;
 }
 HLE_FORCE("_ZN2nn5codec34FinalizeHardwareOpusDecoderManagerEPNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", void, h_codec_HwOpusMgrFini, void *gm) {
     if (!gm) return;
-    opus_mgr *m = opus_mgr_load(gm); if (!m) return;
+    pthread_mutex_lock(&g_opus_mgr_mu);
+    opus_mgr *m = opus_mgr_load(gm);
+    if (!m || m->closing) { pthread_mutex_unlock(&g_opus_mgr_mu); return; }
     uintptr_t zero = 0; memcpy(gm, &zero, sizeof zero);
+    m->closing = 1;
+    pthread_mutex_unlock(&g_opus_mgr_mu);
+
     pthread_mutex_lock(&m->lock);
-    for (int i = 0; i < m->ndec; i++) if (m->dec[i]) m->dec[i]->m = NULL;
-    opus_dec **dec = m->dec; m->dec = NULL; m->ndec = 0;
+    for (;;) {
+        int any_busy = 0;
+        for (int i = 0; i < m->ndec; i++) if (m->dec[i] && m->dec[i]->busy) { any_busy = 1; break; }
+        if (!any_busy) break;
+        pthread_cond_wait(&m->cv, &m->lock);
+    }
     pthread_mutex_unlock(&m->lock);
-    pthread_mutex_destroy(&m->lock); free(dec); free(m);
+
+    pthread_mutex_lock(&g_opus_mgr_mu);
+    pthread_mutex_lock(&m->lock);
+    for (int i = 0; i < m->ndec; i++) {
+        opus_dec *d = m->dec[i];
+        if (d) {
+            opus_dec_clear_locked(m, d);
+            d->m = NULL;
+        }
+    }
+    m->ndec = 0;
+    pthread_cond_broadcast(&m->cv);
+    pthread_mutex_unlock(&m->lock);
+    int destroy = (--m->refs == 0);
+    pthread_mutex_unlock(&g_opus_mgr_mu);
+    if (destroy) opus_mgr_destroy(m);
 }
 HLE_FORCE("_ZN2nn5codec47GetHardwareOpusDecoderManagerTotalIoBufferCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrTotalIo, const void *gm) {
-    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->io_total; pthread_mutex_unlock(&m->lock); return n;
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm); pthread_mutex_lock(&m->lock); int n = m->io_total; pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return n;
 }
 HLE_FORCE("_ZN2nn5codec46GetHardwareOpusDecoderManagerFreeIoBufferCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrFreeIo, const void *gm) {
-    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->io_total - m->io_used; pthread_mutex_unlock(&m->lock); return n;
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm); pthread_mutex_lock(&m->lock); int n = m->io_total - m->io_used; pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return n;
 }
 HLE_FORCE("_ZN2nn5codec47GetHardwareOpusDecoderManagerUsingIoBufferCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrUsingIo, const void *gm) {
-    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->io_used; pthread_mutex_unlock(&m->lock); return n;
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm); pthread_mutex_lock(&m->lock); int n = m->io_used; pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return n;
 }
 HLE_FORCE("_ZN2nn5codec54GetHardwareOpusDecoderManagerTotalDecoderResourceCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrTotalDec, const void *gm) {
-    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->dec_total; pthread_mutex_unlock(&m->lock); return n;
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm); pthread_mutex_lock(&m->lock); int n = m->dec_total; pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return n;
 }
 HLE_FORCE("_ZN2nn5codec53GetHardwareOpusDecoderManagerFreeDecoderResourceCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrFreeDec, const void *gm) {
-    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->dec_total > m->ndec ? m->dec_total - m->ndec : 0; pthread_mutex_unlock(&m->lock); return n;
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm); pthread_mutex_lock(&m->lock); int n = m->dec_total > m->ndec ? m->dec_total - m->ndec : 0; pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return n;
 }
 HLE_FORCE("_ZN2nn5codec54GetHardwareOpusDecoderManagerUsingDecoderResourceCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrUsingDec, const void *gm) {
-    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->ndec; pthread_mutex_unlock(&m->lock); return n;
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm); pthread_mutex_lock(&m->lock); int n = m->ndec; pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return n;
 }
 HLE_FORCE("_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEiiNS_8TimeSpanEPNS0_30HardwareOpusDecoderManagerTypeE",
           "hwopus service; replaced by the software OpusDecoder (manager form)", int, h_codec_HwOpusMgrDecInit, void *gd, int rate, int ch, int64_t frame, void *gm) {
     (void)frame;
     if (!gd || !gm || (ch != 1 && ch != 2)) return 0x3a6f;
-    opus_mgr *m = opus_mgr_of(gm);
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm);
     size_t (*wsize)(int, int) = opus_fn("_ZN2nn5codec28GetOpusDecoderWorkBufferSizeEii");
     int (*init)(void *, int, int, void *, size_t) = opus_fn("_ZN2nn5codec21InitializeOpusDecoderEPNS0_15OpusDecoderTypeEiiPvm");
     size_t ws = wsize(rate, ch);
-    if (!ws) return 0x3a6f;
+    if (!ws) { opus_mgr_release(m); return 0x3a6f; }
     opus_dec *d = calloc(1, sizeof *d); if (!d) die("Opus decoder calloc");
-    if (!(d->soft = calloc(1, SOFT_OPUS_STATE)) || !(d->work = calloc(1, ws))) { free(d->work); free(d->soft); free(d); return 0x3a6f; }
+    if (!(d->soft = calloc(1, SOFT_OPUS_STATE)) || !(d->work = calloc(1, ws))) { free(d->work); free(d->soft); free(d); opus_mgr_release(m); return 0x3a6f; }
     int r = init(d->soft, rate, ch, d->work, ws);
-    if (r) { free(d->work); free(d->soft); free(d); return r; }
-    d->m = m; d->ch = ch;
+    if (r) { free(d->work); free(d->soft); free(d); opus_mgr_release(m); return r; }
+    d->ch = ch;
+    pthread_mutex_lock(&g_opus_mgr_mu);
+    if (m->closing) {
+        pthread_mutex_unlock(&g_opus_mgr_mu);
+        free(d->work); free(d->soft); free(d);
+        opus_mgr_release(m);
+        return 0x3a6f;
+    }
     pthread_mutex_lock(&m->lock);
     if (m->ndec == m->cap) {
-        if (m->cap > INT_MAX / 2) { pthread_mutex_unlock(&m->lock); free(d->work); free(d->soft); free(d); return 0x3a6f; }
+        if (m->cap > INT_MAX / 2) { pthread_mutex_unlock(&m->lock); pthread_mutex_unlock(&g_opus_mgr_mu); free(d->work); free(d->soft); free(d); opus_mgr_release(m); return 0x3a6f; }
         int ncap = m->cap ? m->cap * 2 : 4;
         opus_dec **dec = realloc(m->dec, (size_t)ncap * sizeof *m->dec);
-        if (!dec) { pthread_mutex_unlock(&m->lock); free(d->work); free(d->soft); free(d); return 0x3a6f; }
+        if (!dec) { pthread_mutex_unlock(&m->lock); pthread_mutex_unlock(&g_opus_mgr_mu); free(d->work); free(d->soft); free(d); opus_mgr_release(m); return 0x3a6f; }
         m->cap = ncap; m->dec = dec;
     }
+    d->m = m;
     m->dec[m->ndec++] = d;
     pthread_mutex_unlock(&m->lock);
+    pthread_mutex_unlock(&g_opus_mgr_mu);
     objmap_put(OPUS_MGR_KEY(gd), d);
+    opus_mgr_release(m);
     return 0;
-}
-static void opus_dec_clear(opus_dec *d) {   // under the manager's lock: every request of the decoder dropped, its I/O buffers back to the pool
-    if (d->m) d->m->io_used -= d->nwait + d->ndone;
-    opus_free_list(d->wait); opus_free_list(d->done);
-    d->wait = d->wait_tail = d->done = d->done_tail = NULL; d->nwait = d->ndone = 0;
 }
 // FinalizeHardwareOpusDecoder and ResetHardwareOpusDecoder are the hooks above (the older C interface): both find this decoder through objmap first
 static int opus_mgr_dec_fini(void *gd) {
@@ -283,12 +461,28 @@ static int opus_mgr_dec_fini(void *gd) {
     opus_dec *d = objmap_get(OPUS_MGR_KEY(gd)); if (!d) return 0;
     objmap_del(OPUS_MGR_KEY(gd));
     void (*fini)(void *) = opus_fn("_ZN2nn5codec19FinalizeOpusDecoderEPNS0_15OpusDecoderTypeE");
-    opus_mgr *m = d->m;
+    opus_mgr *m = opus_mgr_retain_dec(d);
     if (m) {
-        pthread_mutex_lock(&m->lock); opus_dec_clear(d);
-        for (int i = 0; i < m->ndec; i++) if (m->dec[i] == d) { m->dec[i] = m->dec[--m->ndec]; break; }
+        pthread_mutex_lock(&g_opus_mgr_mu);
+        pthread_mutex_lock(&m->lock);
+        while (d->busy) {
+            pthread_mutex_unlock(&g_opus_mgr_mu);
+            pthread_cond_wait(&m->cv, &m->lock);
+            pthread_mutex_unlock(&m->lock);
+            pthread_mutex_lock(&g_opus_mgr_mu);
+            pthread_mutex_lock(&m->lock);
+        }
+        if (d->m == m) {
+            opus_dec_clear_locked(m, d);
+            for (int i = 0; i < m->ndec; i++) if (m->dec[i] == d) { m->dec[i] = m->dec[--m->ndec]; break; }
+            d->m = NULL;
+        }
         pthread_mutex_unlock(&m->lock);
-    } else opus_dec_clear(d);
+        pthread_mutex_unlock(&g_opus_mgr_mu);
+        opus_mgr_release(m);
+    } else {
+        opus_dec_clear_locked(NULL, d);
+    }
     fini(d->soft); free(d->soft); free(d->work); free(d);
     return 1;
 }
@@ -296,75 +490,153 @@ static int opus_mgr_dec_reset(void *gd) {
     if (!gd) return 0;
     opus_dec *d = objmap_get(OPUS_MGR_KEY(gd)); if (!d) return 0;
     void (*reset)(void *) = opus_fn("_ZN2nn5codec16ResetOpusDecoderEPNS0_15OpusDecoderTypeE");
-    if (d->m) pthread_mutex_lock(&d->m->lock);
-    opus_dec_clear(d); reset(d->soft);
-    if (d->m) pthread_mutex_unlock(&d->m->lock);
+    opus_mgr *m = opus_mgr_retain_dec(d);
+    if (m) {
+        pthread_mutex_lock(&m->lock);
+        while (d->busy) pthread_cond_wait(&m->cv, &m->lock);
+        opus_dec_clear_locked(m, d);
+        reset(d->soft);
+        pthread_mutex_unlock(&m->lock);
+        opus_mgr_release(m);
+    } else {
+        opus_dec_clear_locked(NULL, d);
+        reset(d->soft);
+    }
     return 1;
 }
 HLE_FORCE("_ZN2nn5codec36EnqueueOpusDataToHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEPmPKvm", "hwopus service; queued for ExecuteHardwareOpusDecoderDecoding", int, h_codec_HwOpusEnqueue,
           void *gd, size_t *consumed, const void *in, size_t in_size) {
     if (consumed) *consumed = 0;
     if (!gd || !in) return 0x3a6f;
-    opus_dec *d = opus_dec_of(gd); opus_mgr *m = d->m;
+    opus_dec *d = opus_dec_of(gd);
+    opus_mgr *m = opus_mgr_retain_dec(d);
     if (!m) return 0x3a6f;   // the manager was finalized
-    if (in_size < 8 || in_size > OPUS_MAX_PACKET) { LOG("[RED] codec: Opus packet of %zu bytes enqueued", in_size); return 0x3a6f; }
-    opus_req *r = malloc(sizeof *r + (in_size > OPUS_MAX_PCM ? in_size : OPUS_MAX_PCM)); if (!r) die("Opus request malloc");
-    r->next = NULL; r->n = in_size; r->samples = 0; memcpy(r->data, in, in_size);
+    if (in_size < 8 || in_size > OPUS_MAX_PACKET) {
+        opus_mgr_release(m);
+        LOG("[RED] codec: Opus packet of %zu bytes enqueued", in_size);
+        return 0x3a6f;
+    }
     pthread_mutex_lock(&m->lock);
-    if (m->io_used >= m->io_total) { pthread_mutex_unlock(&m->lock); free(r); return 0x3a6f; }   // no free I/O buffer: the game checks the count first (main+0xad2ec4)
+    if (m->closing || m->io_used >= m->io_total) {
+        pthread_mutex_unlock(&m->lock);
+        opus_mgr_release(m);
+        return 0x3a6f;   // no free I/O buffer: the game checks the count first (main+0xad2ec4)
+    }
+    opus_req *r = opus_req_alloc_locked(m);
+    r->next = NULL; r->n = in_size; r->samples = 0; memcpy(r->data, in, in_size);
     m->io_used++; d->nwait++;
     if (d->wait_tail) d->wait_tail->next = r; else d->wait = r;
     d->wait_tail = r;
     pthread_mutex_unlock(&m->lock);
+    opus_mgr_release(m);
     if (consumed) *consumed = in_size;
     return 0;
 }
 HLE_FORCE("_ZN2nn5codec34ExecuteHardwareOpusDecoderDecodingEPNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; the software OpusDecoder decodes the waiting packets here",
           int, h_codec_HwOpusExecute, void *gm) {
-    opus_mgr *m = opus_mgr_of(gm);
+    opus_mgr *m = opus_mgr_retain_gm_or_die(gm);
     int (*dec)(void *, size_t *, int *, int16_t *, size_t, const void *, size_t) = opus_fn("_ZN2nn5codec21DecodeOpusInterleavedEPNS0_15OpusDecoderTypeEPmPiPsmPKvm");
     int any = 0;
-    pthread_mutex_lock(&m->lock);
-    for (int i = 0; i < m->ndec; i++) {
-        opus_dec *d = m->dec[i];
-        while (d->wait) {
-            opus_req *r = d->wait; d->wait = r->next; if (!d->wait) d->wait_tail = NULL; d->nwait--;
-            uint8_t pkt[OPUS_MAX_PACKET]; size_t n = r->n, used = 0; int samples = 0; memcpy(pkt, r->data, n);
-            int res = dec(d->soft, &used, &samples, (int16_t *)r->data, OPUS_MAX_PCM, pkt, n);
-            int max_samples = d->ch > 0 ? (int)(OPUS_MAX_PCM / ((size_t)d->ch * 2)) : 0;
+    void *ev = m->event;
+    for (;;) {
+        opus_dec *d = NULL;
+        opus_req *batch = NULL;
+        int ch = 0;
+        uint32_t gen = 0;
+        void *soft = NULL;
+        pthread_mutex_lock(&m->lock);
+        for (int i = 0; i < m->ndec; i++) {
+            opus_dec *cand = m->dec[i];
+            if (cand && cand->wait && !cand->busy) {
+                d = cand;
+                batch = d->wait;
+                d->wait = d->wait_tail = NULL;
+                d->nwait = 0;
+                d->busy = 1;
+                ch = d->ch;
+                gen = d->reset_gen;
+                soft = d->soft;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&m->lock);
+        if (!d) break;
+
+        // Decode popped batch outside m->lock so concurrent Enqueue/Dequeue/FreeIo calls never stall on libopus.
+        opus_req *done_head = NULL, *done_tail = NULL;
+        int count = 0;
+        for (opus_req *r = batch; r; ) {
+            opus_req *next = r->next;
+            r->next = NULL;
+            uint8_t pkt[OPUS_MAX_PACKET];
+            size_t n = r->n, used = 0;
+            int samples = 0;
+            memcpy(pkt, r->data, n);
+            int res = dec(soft, &used, &samples, (int16_t *)r->data, OPUS_MAX_PCM, pkt, n);
+            int max_samples = ch > 0 ? (int)(OPUS_MAX_PCM / ((size_t)ch * 2)) : 0;
             if (res || samples <= 0 || samples > max_samples) {   // a frame the decoder refuses still completes, as silence of a 20 ms frame, so the game's stream stays in step
                 static int nred; if (nred++ < 4) LOG("[RED] codec: software Opus decode of a %zu-byte packet failed (%#x), silence instead", n, res);
                 samples = 960 <= max_samples ? 960 : max_samples;
-                if (samples > 0) memset(r->data, 0, (size_t)samples * (size_t)d->ch * 2);
+                if (samples > 0) memset(r->data, 0, (size_t)samples * (size_t)ch * 2);
             }
-            r->samples = samples; r->n = (size_t)samples * (size_t)d->ch * 2; r->next = NULL;
-            if (d->done_tail) d->done_tail->next = r; else d->done = r;
-            d->done_tail = r; d->ndone++; any = 1;
+            r->samples = samples;
+            r->n = (size_t)samples * (size_t)ch * 2;
+            if (done_tail) done_tail->next = r; else done_head = r;
+            done_tail = r;
+            count++;
+            r = next;
         }
+
+        pthread_mutex_lock(&m->lock);
+        if (!m->closing && d->reset_gen == gen) {
+            if (d->done_tail) d->done_tail->next = done_head; else d->done = done_head;
+            if (done_tail) d->done_tail = done_tail;
+            d->ndone += count;
+            any = 1;
+        } else {
+            m->io_used -= count;
+            opus_free_list_locked(m, done_head);
+        }
+        d->busy = 0;
+        pthread_cond_broadcast(&m->cv);
+        pthread_mutex_unlock(&m->lock);
     }
-    pthread_mutex_unlock(&m->lock);
-    if (any) hle_signal_system_event_binding(hle_system_event_binding(m->event));
+    if (any) hle_signal_system_event_binding(hle_system_event_binding(ev));
+    opus_mgr_release(m);
     return 0;
 }
 HLE_FORCE("_ZN2nn5codec48DequeuePcmInterleavedDataFromHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEPiPsm", "hwopus service; frames the software OpusDecoder decoded",
           int, h_codec_HwOpusDequeue, void *gd, int *samples, int16_t *out, size_t out_size) {
     if (samples) *samples = 0;
     if (!gd || !out) return 0x3a6f;
-    opus_dec *d = opus_dec_of(gd); opus_mgr *m = d->m;
+    opus_dec *d = opus_dec_of(gd);
+    opus_mgr *m = opus_mgr_retain_dec(d);
     if (!m) return 0x3a6f;
     pthread_mutex_lock(&m->lock);
     opus_req *r = d->done;
-    if (!r) { pthread_mutex_unlock(&m->lock); return 0x3a6f; }   // nothing completed: the game dequeues only as many as the completed count (main+0xad31ac)
-    if (r->n > out_size) { pthread_mutex_unlock(&m->lock); LOG("[RED] codec: a %zu-byte Opus frame for a %zu-byte buffer", r->n, out_size); return 0x3a6f; }
+    if (!r) { pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return 0x3a6f; }   // nothing completed: the game dequeues only as many as the completed count (main+0xad31ac)
+    if (r->n > out_size) { pthread_mutex_unlock(&m->lock); opus_mgr_release(m); LOG("[RED] codec: a %zu-byte Opus frame for a %zu-byte buffer", r->n, out_size); return 0x3a6f; }
     d->done = r->next; if (!d->done) d->done_tail = NULL; d->ndone--; m->io_used--;
     pthread_mutex_unlock(&m->lock);
     memcpy(out, r->data, r->n); if (samples) *samples = r->samples;
-    free(r);
+    if (r->pooled) {
+        pthread_mutex_lock(&m->lock);
+        opus_req_free_locked(m, r);
+        pthread_mutex_unlock(&m->lock);
+    } else {
+        free(r);
+    }
+    opus_mgr_release(m);
     return 0;
 }
 static int opus_count(const void *gd, int which) {
-    opus_dec *d = opus_dec_of(gd); if (!d->m) return 0;
-    pthread_mutex_lock(&d->m->lock); int n = which == 0 ? d->nwait : which == 2 ? d->ndone : 0; pthread_mutex_unlock(&d->m->lock);
+    opus_dec *d = opus_dec_of(gd);
+    opus_mgr *m = opus_mgr_retain_dec(d);
+    if (!m) return 0;
+    pthread_mutex_lock(&m->lock);
+    int n = which == 0 ? d->nwait : which == 2 ? d->ndone : 0;
+    pthread_mutex_unlock(&m->lock);
+    opus_mgr_release(m);
     return n;
 }
 HLE_FORCE("_ZN2nn5codec47GetHardwareOpusDecoderWaitingDecodeRequestCountEPKNS0_23HardwareOpusDecoderTypeE", "hwopus service; packets not yet decoded", int, h_codec_HwOpusWaiting, const void *gd) {

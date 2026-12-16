@@ -72,7 +72,30 @@ enum { FAST_SLOW_PAUSE = 1u, FAST_SLOW_QOS = 2u, FAST_SLOW_YIELD = 4u, FAST_SLOW
 enum { DM_FAST_SVC_SLOW_HLECOUNT = 1u << 16, DM_FAST_SVC_SLOW_PREEMPT = 1u << 17 };
 __attribute__((weak)) _Alignas(128) _Atomic uint32_t dm_fast_svc_slow;
 __attribute__((weak)) void dm_gate_set_fast_thr(void *p) { (void)p; }
+#ifndef DM_GATE_ORIG_FOR_RET_WEAK_DEFINED
+#define DM_GATE_ORIG_FOR_RET_WEAK_DEFINED 1
 __attribute__((weak)) uint64_t dm_gate_orig_for_ret(uint64_t ret_addr) { return ret_addr; }
+#endif
+#ifndef DM_SF_CLOSE_SESSION_DEFINED
+#define DM_SF_CLOSE_SESSION_DEFINED 1
+extern void sf_close_session(uint32_t h) __attribute__((weak));
+__attribute__((weak)) void sf_close_session(uint32_t h) { (void)h; }
+#endif
+#define DM_HLE_CLOSE_HANDLE_DEFINED 1
+void hle_close_handle(uint32_t h);
+DM_LINE(pthread_mutex_t, g_se_bind_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_se_bind_mu (g_se_bind_mu_line_.g_se_bind_mu)
+typedef union {
+    struct {
+        pthread_mutex_t mu;
+        pthread_cond_t cv;
+    } v;
+    char pad[128];
+} dm_enter_sync_line_t;
+_Static_assert(sizeof(dm_enter_sync_line_t) == 128, "dm_enter_sync_line_t must fill a 128 B cache line");
+_Alignas(128) static dm_enter_sync_line_t g_enter_sync_line_ __attribute__((aligned(128), used)) = {
+    .v = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER }
+};
 typedef struct {
     uint64_t nsvc_any;      // +0
     uint64_t nsvc;          // +8
@@ -524,14 +547,20 @@ static void hand_leave(thr_t *t) {
 #define SERVICE_CONNECT_WAIT_NS 50000000
 void dm_thread_service_connect(void) {
     uint64_t end = now_ns() + SERVICE_CONNECT_WAIT_NS;
+    pthread_mutex_lock(&g_enter_sync_line_.v.mu);
     for (;;) {
         int waiting = 0;
         g_lock();
         for (thr_t *t = g_all; t; t = t->all) if (t->started && !t->entered && !t->exited && !t->host_owned) waiting = 1;
         g_unlock();
-        if (!waiting || now_ns() >= end) break;
-        usleep(50);
+        if (!waiting) break;
+        uint64_t now = now_ns();
+        if (now >= end) break;
+        uint64_t rem = end - now;
+        struct timespec rel = { (time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull) };
+        pthread_cond_timedwait_relative_np(&g_enter_sync_line_.v.cv, &g_enter_sync_line_.v.mu, &rel);
     }
+    pthread_mutex_unlock(&g_enter_sync_line_.v.mu);
     usleep(200);
 }
 #define SERVICE_START_WAIT_NS 5000000
@@ -1232,6 +1261,9 @@ static void *thread_main(void *p) {
     // Without this the pthread and its 1 MB stack waited for ever, and the object kept a slot of the thread limit (thr_limit_used counts it as not exited)
     g_lock(); while (!t->started && !t->closed) g_cond_wait(&t->cv, NULL);
     int run = t->started; if (run) t->entered = 1; g_unlock();
+    pthread_mutex_lock(&g_enter_sync_line_.v.mu);
+    pthread_cond_broadcast(&g_enter_sync_line_.v.cv);
+    pthread_mutex_unlock(&g_enter_sync_line_.v.mu);
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
 #if defined(__aarch64__)
@@ -3505,26 +3537,34 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         regs[0] = t ? 0 : R_BAD_HANDLE; return 1;
     }
     case 0x16: {  // CloseHandle(w0): recycle the slot; synchronization waits retain their original objects
-        g_lock();
-        unsigned i = (uint32_t)regs[0] - 0x1000;
-        if (i > 0 && i < MAX_H && (g_h[i].type == O_EVENT_R || g_h[i].type == O_EVENT_W)) {
-            if (g_h[i].type == O_EVENT_W) se_unbind((uint32_t)regs[0]);
-            event_t *e = g_h[i].obj; if (--e->refs == 0) free(e);
-            h_free_slot(i);
-        } else if (i > 0 && i < MAX_H && g_h[i].type == O_THREAD) {
-            thr_t *t = g_h[i].obj;
-            h_free_slot(i);
-            if (__atomic_load_n(&t->fast.handle, __ATOMIC_RELAXED) == (uint32_t)regs[0])
-                __atomic_store_n(&t->fast.handle, 0xffffffffu, __ATOMIC_RELEASE);
-            t->closed = 1;
-            if (!t->started) pthread_cond_broadcast(&t->cv);   // a thread that never started ends now (thread_main)
-            if (t->exited && !t->refs) thr_free(t);
-        }
-        g_unlock();
+        hle_close_handle((uint32_t)regs[0]);
         regs[0] = 0; return 1;
     }
     }
     return 0;
+}
+
+void hle_close_handle(uint32_t h) {
+    if (h >= 0xd0000u && h < 0xd0040u) {
+        if (sf_close_session) sf_close_session(h);
+        return;
+    }
+    g_lock();
+    unsigned i = h - 0x1000u;
+    if (i > 0 && i < MAX_H && (g_h[i].type == O_EVENT_R || g_h[i].type == O_EVENT_W)) {
+        if (g_h[i].type == O_EVENT_W) se_unbind(h);
+        event_t *e = g_h[i].obj; if (--e->refs == 0) free(e);
+        h_free_slot(i);
+    } else if (i > 0 && i < MAX_H && g_h[i].type == O_THREAD) {
+        thr_t *t = g_h[i].obj;
+        h_free_slot(i);
+        if (__atomic_load_n(&t->fast.handle, __ATOMIC_RELAXED) == h)
+            __atomic_store_n(&t->fast.handle, 0xffffffffu, __ATOMIC_RELEASE);
+        t->closed = 1;
+        if (!t->started) pthread_cond_broadcast(&t->cv);   // a thread that never started ends now (thread_main)
+        if (t->exited && !t->refs) thr_free(t);
+    }
+    g_unlock();
 }
 
 // ---------- SystemEvent of the service layer ----------
@@ -3536,20 +3576,39 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     if (wh) return;
     if (!thr_self()) die("hle_bind_system_event must be called on a guest thread");
     static pthread_mutex_t se_sym_mu = PTHREAD_MUTEX_INITIALIZER;
-    static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *);
+    static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *); static uint32_t (*getr)(const void *);
     pthread_mutex_lock(&se_sym_mu);
     if (!create) { create = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
-                   getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
+                   getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
+                   getr = guest_sym("_ZN2nn2os30GetReadableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
     uint32_t (*create_fn)(void *, int, int) = create;
     uint32_t (*getw_fn)(const void *) = getw;
+    uint32_t (*getr_fn)(const void *) = getr;
     pthread_mutex_unlock(&se_sym_mu);
+    pthread_mutex_lock(&g_se_bind_mu);
+    pthread_mutex_lock(&g_se_lock); wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
+    if (wh) { pthread_mutex_unlock(&g_se_bind_mu); return; }
     uint32_t r = create_fn(ev, autoclear, 1);
-    if (r) die("CreateSystemEvent failed %#x", r);
+    if (r) { pthread_mutex_unlock(&g_se_bind_mu); die("CreateSystemEvent failed %#x", r); }
     wh = getw_fn(ev);
+    uint32_t rh = getr_fn ? getr_fn(ev) : 0;
     pthread_mutex_lock(&g_se_lock);
-    if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
+    uint32_t existing = se_find(ev);
+    if (existing) {
+        pthread_mutex_unlock(&g_se_lock);
+        pthread_mutex_unlock(&g_se_bind_mu);
+        if (wh && wh != existing) hle_close_handle(wh);
+        if (rh) hle_close_handle(rh);
+        return;
+    }
+    if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) {
+        pthread_mutex_unlock(&g_se_lock);
+        pthread_mutex_unlock(&g_se_bind_mu);
+        die("SystemEvent binding table full");
+    }
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;
     pthread_mutex_unlock(&g_se_lock);
+    pthread_mutex_unlock(&g_se_bind_mu);
 }
 uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the same kernel event, as a service's handle copied to its client: each end closes on its own (refs); 0 if h is no read end
     g_lock();

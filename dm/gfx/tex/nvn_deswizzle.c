@@ -8,6 +8,11 @@
 #include "nvn_deswizzle.h"
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #if defined(__aarch64__)
 // Weak fallbacks so standalone texture unit tests (e.g., dm/gfx/tex/tests/t_tex) link without dm_copy.c / dm_copy_ssve.S;
 // overridden at link time by strong SME2 definitions in dm_copy.c and dm_copy_ssve.S in full host / GFX builds.
@@ -17,6 +22,38 @@ __attribute__((weak)) void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitc
                                                    const uint8_t *gob_src, size_t num_gobs_x,
                                                    size_t gob_stride) {
     (void)dst_row0; (void)pitch; (void)gob_src; (void)num_gobs_x; (void)gob_stride;
+}
+
+static int deswz_dst_resident(const void *dst, size_t n) {
+#if defined(__APPLE__)
+    if (!dst || !n) return 0;
+    int p = getpagesize();
+    size_t pg = p > 0 ? (size_t)p : 16384u;
+    uintptr_t lo = (uintptr_t)dst & ~(pg - 1u);
+    uintptr_t end = (uintptr_t)dst + n;
+    if (end < (uintptr_t)dst) return 0;
+    uintptr_t hi = (end + pg - 1u) & ~(pg - 1u);
+    if (hi <= lo) return 0;
+    size_t npages = (size_t)((hi - lo) / pg);
+    if (npages <= 64u) {
+        char vec64[64];
+        if (mincore((const void *)lo, hi - lo, vec64) != 0) return 0;
+        for (size_t i = 0; i < npages; i++) {
+            if (!(vec64[i] & MINCORE_INCORE)) return 0;
+        }
+        return 1;
+    }
+    char pv = 0;
+    uintptr_t last_pg = hi - pg;
+    uintptr_t mid_pg = lo + (npages >> 1) * pg;
+    if (mincore((const void *)lo, pg, &pv) != 0 || !(pv & MINCORE_INCORE)) return 0;
+    if (last_pg > lo && (mincore((const void *)last_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) return 0;
+    if (mid_pg > lo && mid_pg < last_pg && (mincore((const void *)mid_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) return 0;
+    return 1;
+#else
+    (void)dst; (void)n;
+    return 1;
+#endif
 }
 #endif
 
@@ -258,12 +295,14 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint32_t full_rows = (row_bytes >= 64) ? (rows & ~7u) : 0;
 #if defined(__aarch64__)
     // Streaming-SVE (FEAT_SME2) Tegra X1 deswizzle for large full-GOB-width textures (>= 64 KiB, 64 B aligned dst & pitch):
-    // acquire the cluster SME2 gate once and stream only 8-row bands whose [start, end) lies strictly inside 4 KiB-aligned
-    // interior pages, so SME2 non-temporal stores never share a 4 KiB page with NEON head/tail bands or bottom rows.
+    // verify destination pages are resident via mincore() before acquiring the cluster SME2 gate so un-faulted buffers stay on NEON
+    // instead of trapping page faults while PSTATE.SM=1, and stream only 8-row bands whose [start, end) lies strictly inside 4 KiB-aligned interior pages.
     int use_sme = 0;
+    size_t dst_span = (size_t)slices * (size_t)rows * pitch;
     if (to_linear && !sw2 && full_rows >= 8u && (row_bytes & 63u) == 0 &&
         ((uintptr_t)lin & 63u) == 0 && (pitch & 63u) == 0 &&
-        (uint64_t)slices * rows * row_bytes >= 65536ull) {
+        (uint64_t)slices * rows * row_bytes >= 65536ull &&
+        deswz_dst_resident(lin, dst_span)) {
         int (*enter_fn)(void) = dm_sme2_try_enter;
         void (*leave_fn)(void) = dm_sme2_leave;
         void (*deswz_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) = dm_ssve_deswizzle_gobs;

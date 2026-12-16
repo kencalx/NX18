@@ -463,7 +463,7 @@ static void __attribute__((unused)) nx_fg_note_upscale_out_cb(id<MTL4CommandBuff
     [ce copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
              sourceSize:MTLSizeMake(out.width, out.height, 1)
               toTexture:sc destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
     [ce endEncoding];
     os_unfair_lock_lock(&g_fg_lk);
     fg_cap *s = &g_fg_cap[v % FG_RING];
@@ -1000,7 +1000,8 @@ static inline void fg_fill_pyr_uv(fg_me_params *mp, uint32_t sw, uint32_t sh, co
 }
 static id<MTLComputePipelineState> g_fg_me_pso_pyr, g_fg_me_pso_coarse, g_fg_me_pso_refine, g_fg_me_pso_solve, g_fg_me_pso_up_m0, g_fg_me_pso_up, g_fg_me_pso_guard;
 static id<MTLComputePipelineState> g_fg_me_pso_ml_pack, g_fg_me_pso_ml_apply, g_fg_me_pso_mpp_flow;
-static id<MTLComputePipelineState> g_fg_me_pso_ane_pack, g_fg_me_pso_ane_unpack;
+static id<MTLComputePipelineState> g_fg_me_pso_ane_pack, g_fg_me_pso_ane_pack_strided, g_fg_me_pso_ane_unpack;
+enum { FG_ANE_W = 240, FG_ANE_H = 135, FG_ANE_STRIDE = 256 };
 static _Atomic int g_fg_ane_state;   // 0 uninit, 1 loading, 2 ready, 3 unloading, -1 disabled/failed
 static nvn_ane_model_t *g_fg_ane_model;
 static dispatch_queue_t g_fg_ane_q;
@@ -1087,7 +1088,7 @@ static int fg_ane_active_wanted(void) {
 
 static void fg_ane_load_async(void) {
     if (!fg_ane_active_wanted()) return;
-    if (!nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16_zero_copy || !nvn_ane_available()) {
+    if (!nvn_ane_available || !nvn_ane_load_mlmodelc || (!nvn_ane_eval_f16_strided && !nvn_ane_eval_f16_zero_copy) || !nvn_ane_available()) {
         atomic_store(&g_fg_ane_state, -1);
         return;
     }
@@ -1145,8 +1146,8 @@ static void fg_ane_trim_model(void) {
 
 static int fg_ane_ensure_bufs(void) {
     if (g_fg_ane_in[0] && g_fg_ane_out[0] && g_fg_ane_in[1] && g_fg_ane_out[1]) return 1;
-    const size_t in_b = (size_t)6 * 135 * 240 * 2;
-    const size_t out_bytes = (size_t)3 * 135 * 240 * 2;
+    const size_t in_b = (size_t)6 * FG_ANE_H * FG_ANE_STRIDE * 2u;
+    const size_t out_bytes = (size_t)3 * FG_ANE_H * FG_ANE_STRIDE * 2u;
     const NSUInteger out_b = ((NSUInteger)out_bytes + 63u) & ~(NSUInteger)63u;
     id<MTLBuffer> in_arr[2] = { g_fg_ane_in[0], g_fg_ane_in[1] };
     id<MTLBuffer> out_arr[2] = { g_fg_ane_out[0], g_fg_ane_out[1] };
@@ -1366,6 +1367,7 @@ static int fg_me_init(void) {
     g_fg_me_pso_refine = psos[2]; g_fg_me_pso_solve = psos[3];
     g_fg_me_pso_up_m0 = psos[4]; g_fg_me_pso_up = psos[5]; g_fg_me_pso_guard = psos[6];
     g_fg_me_pso_ane_pack = host_msl_cps(comp, lib, @"fg_ane_pack_l1", nil, &e);
+    g_fg_me_pso_ane_pack_strided = host_msl_cps(comp, lib, @"fg_ane_pack_l1_strided", nil, &e);
     g_fg_me_pso_ane_unpack = host_msl_cps_simd(comp, lib, @"fg_ane_unpack_m1", nil, &e);
     g_fg_me_up_256 = psos[4].maxTotalThreadsPerThreadgroup >= 256;
     g_fg_me_at = at; g_fg_cut_at = cut_at; g_fg_me_samp = samp; g_fg_me_samp_rid = samp.gpuResourceID; g_fg_me_init_state = 1;
@@ -1697,10 +1699,24 @@ static double g_fg_gpu[600]; static int g_fg_gpu_n;   // under g_pq_mu
 // The last generated frame whose present pass ran the live present's MetalFX scaler or edge smoothing (g_fx_present, g_aa_present; under g_pq_mu): present_fx_idle releases
 // neither while that frame is still on the GPU, as it waits for the last real present that ran them
 static int g_fg_fx_ai, g_fg_aa_ai; static uint64_t g_fg_fx_seq, g_fg_aa_seq;
-static int fg_effect_busy(int aa) {   // aa: edge smoothing, else MetalFX
+static _Atomic uint64_t g_fg_idle;   // frames the display link took in a row without a generated frame
+// A memory trim's request that the display link's side let go at its next frame without a generated frame: the generated frames counted when it was made (g_fg_gen_n), + 1; 0:
+// none. A generated frame takes it back (fg_present_gen), and one made from a g_fg_idle read before a generated frame lapses (fg_idle_tick): generation runs again, all of it in use
+static _Atomic uint64_t g_fg_trim_req, g_fg_gen_n;
+static int fg_effect_busy(int aa) {   // aa: edge smoothing, else MetalFX or active FrameGen generation
     if (!fg_on()) return 0;
     pthread_mutex_lock(&g_pq_mu);
-    int b = aa ? g_fg_aa_seq && g_fg_done[g_fg_aa_ai] < g_fg_aa_seq : g_fg_fx_seq && g_fg_done[g_fg_fx_ai] < g_fg_fx_seq;
+    int b;
+    if (aa) {
+        b = g_fg_aa_seq && g_fg_done[g_fg_aa_ai] < g_fg_aa_seq;
+    } else {
+        b = (g_fg_fx_seq && g_fg_done[g_fg_fx_ai] < g_fg_fx_seq) ||
+            (atomic_load_explicit(&g_fg_idle, memory_order_relaxed) == 0 &&
+             atomic_load_explicit(&g_fg_gen_n, memory_order_relaxed) > 0);
+        for (int i = 0; !b && i < 3; i++) {
+            if (g_fg_early_done[i] < g_fg_early_fence[i] || g_fg_done[i] < g_fg_fence[i]) b = 1;
+        }
+    }
     pthread_mutex_unlock(&g_pq_mu);
     return b;
 }
@@ -1711,6 +1727,7 @@ static int fg_effect_busy(int aa) {   // aa: edge smoothing, else MetalFX
 static int fg_keeps_60hz(void) {
     if (!fg_supported()) return 0;
     if (fg_power_why() || !atomic_load_explicit(&g_fg_captured, memory_order_relaxed)) return 0;
+    if (dm_movie_playing() && dm_gov_phase_now() == NX_GOV_PHASE_FMV_VIDEO) return 0;
     os_unfair_lock_lock(&g_fg_lk); int failed = g_fg_fi.state == 3; os_unfair_lock_unlock(&g_fg_lk);
     return !failed;
 }
@@ -1721,10 +1738,6 @@ static int fg_keeps_120hz(void) {
 // (fg_trim): G's output, the crop copy and the window-sized texture, its command allocators, command buffers and uv buffers, and the interpolator (one MetalFX did not make, or
 // one being made, stays). g_fg_res_mu, which fg_present_gen holds, guards them: a trim going to the background takes it, as the link calls back nothing there
 static pthread_mutex_t g_fg_res_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic uint64_t g_fg_idle;   // frames the display link took in a row without a generated frame
-// A memory trim's request that the display link's side let go at its next frame without a generated frame: the generated frames counted when it was made (g_fg_gen_n), + 1; 0:
-// none. A generated frame takes it back (fg_present_gen), and one made from a g_fg_idle read before a generated frame lapses (fg_idle_tick): generation runs again, all of it in use
-static _Atomic uint64_t g_fg_trim_req, g_fg_gen_n;
 static int fg_link_held(void) {
     if (g_fg_out || g_fg_out_raw || g_fg_in || g_fg_win || g_fg_pres_rp
         || g_fg_alloc[0] || g_fg_alloc[1] || g_fg_alloc[2]
@@ -1780,11 +1793,37 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
     atomic_store_explicit(&g_fg_ane_slot_seq[0], 0, memory_order_release);
     atomic_store_explicit(&g_fg_ane_slot_seq[1], 0, memory_order_release);
     atomic_store_explicit(&g_fg_ane_used_seq, 0, memory_order_release);
+    id<MTLBuffer> hold_in[2] = {nil, nil}, hold_out[2] = {nil, nil};
+    id<MTLBuffer> ret_in[2] = {nil, nil}, ret_out[2] = {nil, nil};
+    int need_ane_clear = 0;
     for (int s = 0; s < 2; s++) {
         if (!atomic_load_explicit(&g_fg_ane_busy[s], memory_order_acquire)) {
-            if (g_fg_ane_in[s]) { b += (int64_t)g_fg_ane_in[s].allocatedSize; res_remove(g_fg_ane_in[s]); g_fg_ane_in[s] = nil; }
-            if (g_fg_ane_out[s]) { b += (int64_t)g_fg_ane_out[s].allocatedSize; res_remove(g_fg_ane_out[s]); g_fg_ane_out[s] = nil; }
+            if (g_fg_ane_in[s]) { b += (int64_t)g_fg_ane_in[s].allocatedSize; hold_in[s] = g_fg_ane_in[s]; res_remove(g_fg_ane_in[s]); g_fg_ane_in[s] = nil; need_ane_clear = 1; }
+            if (g_fg_ane_out[s]) { b += (int64_t)g_fg_ane_out[s].allocatedSize; hold_out[s] = g_fg_ane_out[s]; res_remove(g_fg_ane_out[s]); g_fg_ane_out[s] = nil; need_ane_clear = 1; }
+        } else if (g_fg_ane_in[s] || g_fg_ane_out[s]) {
+            if (g_fg_ane_in[s]) { b += (int64_t)g_fg_ane_in[s].allocatedSize; ret_in[s] = g_fg_ane_in[s]; g_fg_ane_in[s] = nil; }
+            if (g_fg_ane_out[s]) { b += (int64_t)g_fg_ane_out[s].allocatedSize; ret_out[s] = g_fg_ane_out[s]; g_fg_ane_out[s] = nil; }
+            need_ane_clear = 1;
         }
+    }
+    if (need_ane_clear) {
+        dispatch_queue_t eq = g_fg_ane_eval_q;
+        id<MTLBuffer> h0i = hold_in[0], h0o = hold_out[0], h1i = hold_in[1], h1o = hold_out[1];
+        id<MTLBuffer> r0i = ret_in[0], r0o = ret_out[0], r1i = ret_in[1], r1o = ret_out[1];
+        void (^ane_cleanup)(void) = ^{ @autoreleasepool {
+            if (g_fg_ane_model && nvn_ane_clear_cache) {
+                nvn_ane_clear_cache(g_fg_ane_model);
+            }
+            (void)h0i; (void)h0o; (void)h1i; (void)h1o;
+            int rem = 0;
+            if (r0i) { res_remove(r0i); rem = 1; }
+            if (r0o) { res_remove(r0o); rem = 1; }
+            if (r1i) { res_remove(r1i); rem = 1; }
+            if (r1o) { res_remove(r1o); rem = 1; }
+            if (rem) res_commit();
+        } };
+        if (eq) dispatch_async(eq, ane_cleanup);
+        else ane_cleanup();
     }
     for (int i = 0; i < 3; i++) {
         if (g_fg_uv[i]) res_remove(g_fg_uv[i]);
@@ -1840,11 +1879,12 @@ static void fg_idle_tick(void) {
 // display link's side at its next frame without a generated one
 static uint64_t g_fg_bg_wait_ns = 50000000ull;
 static void fg_trim(int level, uint64_t fence) {
-    if (!fg_on()) return;
+    if (!fg_on() || level <= 0) return;
+    int drained = (level == 3);
     uint64_t gn = atomic_load(&g_fg_gen_n);   // before g_fg_idle, which a generated frame zeroes before it counts itself: a request made from a stale g_fg_idle lapses
-    if (level != 3 && !atomic_load(&g_fg_idle)) return;   // generating: all of it is in use
+    if (!drained && !atomic_load(&g_fg_idle)) return;   // generating: all of it is in use
     int n = 0, held = 0, busy = 0; uint64_t b; int64_t lb = -1;
-    if (level == 3) {
+    if (drained) {
         pthread_mutex_lock(&g_fg_res_mu);
         busy = fg_gen_in_flight(g_fg_bg_wait_ns);
         b = fg_ring_release(busy ? g_fence + 1 : fence, &n);
@@ -1853,7 +1893,7 @@ static void fg_trim(int level, uint64_t fence) {
         pthread_mutex_unlock(&g_fg_res_mu);
     } else b = fg_ring_release(fence, &n);
     if (lb < 0) atomic_store(&g_fg_trim_req, gn + 1);   // fg_idle_tick says what it lets go
-    const char *why = level == 3 ? "going to the background" : "while it is not generating";
+    const char *why = drained ? "going to the background" : "while it is not generating";
     if (held && lb >= 0) MLOG("frame generation: memory trim (%s): the capture ring's %d textures (%.1f MB), its output and window textures (%.1f MB), command allocators and interpolator released", why, n, b / 1048576.0, lb / 1048576.0);
     else if (n) MLOG("frame generation: memory trim (%s): the capture ring's %d textures released (%.1f MB)%s%s", why, n, b / 1048576.0, busy ? " once a generated frame still on the GPU is done" : "",
                      lb < 0 ? "; the display link's side at its next frame without a generated one" : "");
@@ -2539,6 +2579,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     }
     pthread_mutex_lock(&g_pq_mu); while ((g_fg_early_done[ai] < g_fg_early_fence[ai] || g_fg_done[ai] < g_fg_fence[ai]) && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
     if (gpu_gone()) { gpu_gone_skip(); os_unfair_lock_lock(&g_fg_lk); s->busy = 0; os_unfair_lock_unlock(&g_fg_lk); fg_undo(&g_fg_gate); return 0; }
+    const int use_ane_strided = (g_fg_me_pso_ane_pack_strided != nil && nvn_ane_eval_f16_strided != NULL);
     if (use_host_me) {
         memset(g_fg_me_tag.stat_ptr[ai], 0, sizeof(fg_me_stat));
         *(fg_me_indirect *)g_fg_me_tag.ind_ptr[ai] = (fg_me_indirect){
@@ -2557,6 +2598,12 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             .w1 = (uint32_t)me_w[1], .h1 = (uint32_t)me_h[1],
         };
         fg_fill_pyr_uv(mp, use_ui_h1 ? (uint32_t)r[2] : src_w, use_ui_h1 ? (uint32_t)r[3] : src_h, r, use_ui_h1 ? 0 : partial);
+        // Dedicated 128 B-aligned ANE params slice inside g_fg_me_u[ai] (256 B total) with 256-stride (512 B/row)
+        // so fg_me_refine_l1 at offset 0 keeps ml_in_stride == 0 when !use_ml while ANE pack/unpack use 256.
+        fg_me_params *mp_ane = (fg_me_params *)((uint8_t *)g_fg_me_tag.u_ptr[ai] + 128u);
+        *mp_ane = *mp;
+        mp_ane->ml_in_stride = use_ane_strided ? FG_ANE_STRIDE : 0u;
+        mp_ane->ml_out_stride = use_ane_strided ? FG_ANE_STRIDE : 0u;
     }
     MTLResourceID col_rid = partial ? g_fg_in_tag.rid : src_rid;
     MTLResourceID pyr_src_rid = use_ui_h1 ? scene_col.gpuResourceID : src_rid;
@@ -2612,8 +2659,13 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 [at setTexture:g_fg_me_tag.l1_rid[me_prev_slot] atIndex:1];
                 [at setSamplerState:g_fg_me_samp_rid atIndex:0];
                 [at setAddress:g_fg_ane_in[ane_pack_slot].gpuAddress atIndex:0];
-                [ce setComputePipelineState:g_fg_me_pso_ane_pack];
-                [ce dispatchThreadgroups:MTLSizeMake((240u + 15u) / 16u, (135u + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                if (use_ane_strided) {
+                    [at setAddress:g_fg_me_tag.u_gpu[ai] + 128u atIndex:1];
+                    [ce setComputePipelineState:g_fg_me_pso_ane_pack_strided];
+                } else {
+                    [ce setComputePipelineState:g_fg_me_pso_ane_pack];
+                }
+                [ce dispatchThreadgroups:MTLSizeMake((FG_ANE_W + 15u) / 16u, (FG_ANE_H + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             }
             MTLResourceID m1_src_rid = g_fg_me_tag.m1_rid;
             if (ane_use_slot >= 0) {
@@ -2623,7 +2675,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 [at setTexture:g_fg_me_tag.m1_ml_rid atIndex:2];
                 [at setSamplerState:g_fg_me_samp_rid atIndex:0];
                 [at setAddress:g_fg_ane_out[ane_use_slot].gpuAddress atIndex:0];
-                [at setAddress:g_fg_me_tag.u_gpu[ai] atIndex:1];
+                [at setAddress:g_fg_me_tag.u_gpu[ai] + 128u atIndex:1];
                 [at setAddress:g_fg_me_tag.stat_gpu[ai] atIndex:2];
                 [ce setComputePipelineState:g_fg_me_pso_ane_unpack];
                 [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -2828,12 +2880,24 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 uint64_t gsnap = ane_gen_snap;
                 nvn_ane_model_t *am = g_fg_ane_model;
                 dispatch_async(g_fg_ane_eval_q, ^{ @autoreleasepool {
-                    const int ish[4] = {1, 6, 135, 240};
-                    const int osh[4] = {1, 3, 135, 240};
+                    const uint32_t ish_u[4] = {1u, 6u, FG_ANE_H, FG_ANE_W};
+                    const uint32_t osh_u[4] = {1u, 3u, FG_ANE_H, FG_ANE_W};
+                    const int ish[4] = {1, 6, FG_ANE_H, FG_ANE_W};
+                    const int osh[4] = {1, 3, FG_ANE_H, FG_ANE_W};
                     int was_zc = 0;
+                    int eval_ok = 0;
                     if (atomic_load_explicit(&g_fg_ane_gen, memory_order_acquire) == gsnap &&
-                        pseq > atomic_load_explicit(&g_fg_ane_cut_seq, memory_order_acquire) &&
-                        nvn_ane_eval_f16_zero_copy(am, keep_ane_in.contents, ish, keep_ane_out_p.contents, osh, &was_zc)) {
+                        pseq > atomic_load_explicit(&g_fg_ane_cut_seq, memory_order_acquire)) {
+                        if (use_ane_strided && nvn_ane_eval_f16_strided) {
+                            eval_ok = nvn_ane_eval_f16_strided(am, keep_ane_in.contents, ish_u, FG_ANE_STRIDE,
+                                                               keep_ane_out_p.contents, osh_u, FG_ANE_STRIDE,
+                                                               keep_ane_out_p.length, &was_zc);
+                        } else if (nvn_ane_eval_f16_zero_copy) {
+                            eval_ok = nvn_ane_eval_f16_zero_copy(am, keep_ane_in.contents, ish,
+                                                                 keep_ane_out_p.contents, osh, &was_zc);
+                        }
+                    }
+                    if (eval_ok) {
                         if (!atomic_exchange_explicit(&g_fg_ane_logged_zc, 1, memory_order_relaxed)) {
                             MLOG("frame generation ANE: first eval completed (zero_copy=%d)", was_zc);
                         }

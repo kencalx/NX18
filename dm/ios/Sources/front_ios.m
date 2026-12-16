@@ -1131,14 +1131,14 @@ static void archive_background(void) {
 void front_ios_focus_event(int ev) {
     if (!g_layer) return;
     switch (ev) {
-        case 0: dm_movie_active(0); probe_restore("resign active"); dm_gamepad_reset(); dm_focus_set(2); dm_gfx_inactive(1); break;   // a swipe in the app switcher kills the app with no trip to the background: dm_gfx_inactive, and dm_focus_set starts the cloud save's send
+        case 0: if (dm_gov_note_lifecycle_pause) dm_gov_note_lifecycle_pause(1); dm_movie_active(0); probe_restore("resign active"); dm_gamepad_reset(); dm_focus_set(2); dm_gfx_inactive(1); break;   // a swipe in the app switcher kills the app with no trip to the background: dm_gfx_inactive, and dm_focus_set starts the cloud save's send
         case 1: dm_state_background(1); dm_vitals_foreground(0); probe_restore("background"); UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); dm_play_record_event(0); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); archive_background(); save_sync_background(); break;
         case 2: dm_state_background(0); dm_vitals_foreground(1); dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
         case 3:   // Becoming active again also ends an interruption whose resumption recommendation never came (not every one sends it), and retries a session that would not activate on the way back
             UIApplication.sharedApplication.idleTimerDisabled = YES;
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
             if (g_session_off) front_ios_audio_session();
-            front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_gfx_inactive(0); probe_arm(); dm_play_record_event(1); dm_movie_active(1); break;   // dm_movie_active: a movie decoder iOS ended waits for this to start again (hle_movie_vt.h)
+            front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_gfx_inactive(0); if (dm_gov_note_lifecycle_pause) dm_gov_note_lifecycle_pause(0); probe_arm(); dm_play_record_event(1); dm_movie_active(1); break;   // dm_movie_active: a movie decoder iOS ended waits for this to start again (hle_movie_vt.h)
     }
 }
 

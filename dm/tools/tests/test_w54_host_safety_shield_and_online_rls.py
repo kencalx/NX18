@@ -535,20 +535,28 @@ int main(void) {
         assert(atomic_load(&g_mtl_trim_last) == 1);
         assert(atomic_load(&dm_gov_ctrl_line_.rec_free_cap) == 32);
 
-        // 1 s later: cooldown suppresses new trim.
+        // 1 s later at same tier 1: cooldown suppresses new trim.
         s.now_ns = (t += 1000000000ull);
-        s.avail_mb = 1700u; // tier 2
+        s.avail_mb = 2100u; // still tier 1
         dm_gov_tick_250ms(&s);
         assert(atomic_load(&g_mtl_trim_calls) == 1);
-        assert(atomic_load(&dm_gov_ctrl_line_.rec_free_cap) == 16);
+        assert(atomic_load(&dm_gov_ctrl_line_.rec_free_cap) == 32);
 
-        // 5.5 s later: tier 2 fires + async QOS_CLASS_UTILITY FS trim.
-        s.now_ns = (t += 5500000000ull);
+        // Escalating tier 1 -> tier 2 bypasses cooldown (0 ms escalation, W58-1) + async QOS_CLASS_UTILITY FS trim.
+        s.now_ns = (t += 250000000ull);
+        s.avail_mb = 1700u; // tier 2
         dm_gov_tick_250ms(&s);
         assert(atomic_load(&g_mtl_trim_calls) == 2);
         assert(atomic_load(&g_mtl_trim_last) == 2);
+        assert(atomic_load(&dm_gov_ctrl_line_.rec_free_cap) == 16);
         assert(wait_for_atomic_ge(&g_fs_trim_calls, 1, 500));
         assert(wait_for_atomic_ge(&g_guest_file_trim_calls, 1, 500));
+
+        // 5.5 s later: tier 2 cooldown expires and fires again.
+        s.now_ns = (t += 5500000000ull);
+        dm_gov_tick_250ms(&s);
+        assert(atomic_load(&g_mtl_trim_calls) == 3);
+        assert(atomic_load(&g_mtl_trim_last) == 2);
     }
 
     // 5. Online RLS adaptation, instant rollback + 16-tick pause, and < 256 B CRC-checked persistence.

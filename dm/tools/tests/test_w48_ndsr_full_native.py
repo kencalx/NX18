@@ -786,7 +786,7 @@ class TestW48NdsrFullNativeStatic(unittest.TestCase):
             "static inline void autohdr_neural_note_done(uint64_t slot_seq)",
             "static inline void autohdr_neural_release_idle(void)",
             "autohdr_neural_reuse_tex",
-            "autohdr_neural_trim(level >= 3);",
+            "autohdr_neural_trim(trim_is_drained_bg(level));",
             "gain = autohdr_neural_encode(cb, trid, tw, th, r, live, g_present_reuse_gain, &ah_seq);",
             "autohdr_neural_release_idle();",
             "g_present_bvalid &= ~8u;",

@@ -623,6 +623,24 @@ static void nq_spare_shed_slack(void) {
     for (int i = 0; i < ndrop; i++) free(drop[i]);
     nq_job_pool_shed_slack();
 }
+static void nq_spare_trim(int level) {
+    if (level <= 0) return;
+    if (level == 2 || level == 3 || level == 4) {
+        nq_spare_shed_slack();
+        nq_node *nodes = NULL;
+        nq_receipt *rcpts = NULL;
+        os_unfair_lock_lock(&nq_pool_mu);
+        nodes = nq_node_pool; nq_node_pool = NULL; nq_node_npool = 0;
+        rcpts = nq_receipt_pool; nq_receipt_pool = NULL; nq_receipt_npool = 0;
+        os_unfair_lock_unlock(&nq_pool_mu);
+        while (nodes) { nq_node *next = nodes->next; free(nodes); nodes = next; }
+        while (rcpts) { nq_receipt *next = rcpts->spare_next; free(rcpts); rcpts = next; }
+        return;
+    }
+    if (level == 1 || level == 5 || level == 6) {
+        nq_spare_shed_slack();
+    }
+}
 static void nq_spare_give(nq_node *n) {
     if (nq_gov_slope_shed_needed()) { nq_spare_shed_slack(); return; }
     if(!n->bytes || n->capacity>NQ_SPARE_MAX) return;

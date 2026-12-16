@@ -125,7 +125,7 @@ fragment float4 fs_rcas(V in [[stage_in]], texture2d<float> t [[texture(0)]], sa
 
 // Auto-HDR (EDR) & Display P3 output (Ounce + mode, DM_AUTO_HDR=1): linearize perceptual sRGB, map Rec.709 -> Display P3
 // with a subtle wide-gamut expansion (white point invariant), and smoothly lift bright highlights above 0.65 linear up to min(headroom, 3.0).
-static float3 srgb_to_linear(float3 c) {
+static inline __attribute__((unused)) float3 srgb_to_linear(float3 c) {
     c = max(c, 0.0f);
     float3 lo = c * (1.0f / 12.92f);
     float3 hi = powr(fma(c, 1.0f / 1.055f, 0.055f / 1.055f), 2.4f);
@@ -158,6 +158,21 @@ static inline float3 srgb_to_linear_poly(float3 c) {
     hi = fma(hi, c, 4.784298241e-01f);
     hi = fma(hi, c, 3.575980663e-02f);
     hi = fma(hi, c, 8.439725498e-04f);
+    return select(hi, lo, c <= 0.04045f);
+}
+// High-precision FP32 Chebyshev deg-8 sRGB EOTF (max_err <= 1.03e-6 on [0.04045, 1], exact f(1)=1, <= 5.7e-7 on [0.5, 1])
+// for auto_hdr_p3 where EDR boost amplifies upper-range EOTF error by up to 5.6x (zero SFU instructions).
+static inline float3 srgb_to_linear_poly_hi(float3 c) {
+    c = max(c, 0.0f);
+    float3 lo = c * (1.0f / 12.92f);
+    float3 hi = fma(c, -6.161169708e-02f, 3.117845356e-01f);
+    hi = fma(hi, c, -6.912336349e-01f);
+    hi = fma(hi, c, 9.053104520e-01f);
+    hi = fma(hi, c, -8.413276076e-01f);
+    hi = fma(hi, c, 8.541345000e-01f);
+    hi = fma(hi, c, 4.869156778e-01f);
+    hi = fma(hi, c, 3.516958281e-02f);
+    hi = fma(hi, c, 8.581652655e-04f);
     return select(hi, lo, c <= 0.04045f);
 }
 static inline float3 linear_to_srgb_poly(float3 c) {
@@ -257,7 +272,7 @@ static float3 auto_hdr_p3(float3 rgb, float mode_hr) {
         float3 p3 = bt2020_to_p3(pq_to_edr(rgb));
         return edr_soft_clip(p3, -mode_hr);
     }
-    float3 lin = srgb_to_linear(rgb);
+    float3 lin = srgb_to_linear_poly_hi(rgb);
     float3 p3 = max(mix(rec709_to_p3(lin), lin, 0.20f), 0.0f);
     float peak = clamp(mode_hr, 1.0f, 3.0f);
     float Y = dot(p3, float3(0.2289746f, 0.6917385f, 0.0792869f));

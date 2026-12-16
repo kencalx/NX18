@@ -42,6 +42,10 @@ static inline void tex_ane_rgb565(uint16_t c, uint8_t rgb[3]) {
     rgb[2] = (uint8_t)((b << 3) | (b >> 2));
 }
 
+static inline uint8_t tex_ane_div3(uint32_t x) { return (uint8_t)((x * 21846u) >> 16u); }
+static inline uint8_t tex_ane_div5(uint32_t x) { return (uint8_t)((x * 13108u) >> 16u); }
+static inline uint8_t tex_ane_div7(uint32_t x) { return (uint8_t)((x * 9363u) >> 16u); }
+
 static void tex_ane_decode_bc(int kind, const uint8_t *src, uint32_t w, uint32_t h, uint8_t *rgba_out) {
     const uint32_t bw = w >> 2, bh = h >> 2;
     const uint32_t bpb = (kind == 1) ? 8u : 16u;
@@ -63,17 +67,17 @@ static void tex_ane_decode_bc(int kind, const uint8_t *src, uint32_t w, uint32_t
                 uint8_t ap[8];
                 ap[0] = a0; ap[1] = a1;
                 if (a0 > a1) {
-                    ap[2] = (uint8_t)((6u * a0 + 1u * a1 + 3u) / 7u);
-                    ap[3] = (uint8_t)((5u * a0 + 2u * a1 + 3u) / 7u);
-                    ap[4] = (uint8_t)((4u * a0 + 3u * a1 + 3u) / 7u);
-                    ap[5] = (uint8_t)((3u * a0 + 4u * a1 + 3u) / 7u);
-                    ap[6] = (uint8_t)((2u * a0 + 5u * a1 + 3u) / 7u);
-                    ap[7] = (uint8_t)((1u * a0 + 6u * a1 + 3u) / 7u);
+                    ap[2] = tex_ane_div7(6u * a0 + 1u * a1 + 3u);
+                    ap[3] = tex_ane_div7(5u * a0 + 2u * a1 + 3u);
+                    ap[4] = tex_ane_div7(4u * a0 + 3u * a1 + 3u);
+                    ap[5] = tex_ane_div7(3u * a0 + 4u * a1 + 3u);
+                    ap[6] = tex_ane_div7(2u * a0 + 5u * a1 + 3u);
+                    ap[7] = tex_ane_div7(1u * a0 + 6u * a1 + 3u);
                 } else {
-                    ap[2] = (uint8_t)((4u * a0 + 1u * a1 + 2u) / 5u);
-                    ap[3] = (uint8_t)((3u * a0 + 2u * a1 + 2u) / 5u);
-                    ap[4] = (uint8_t)((2u * a0 + 3u * a1 + 2u) / 5u);
-                    ap[5] = (uint8_t)((1u * a0 + 4u * a1 + 2u) / 5u);
+                    ap[2] = tex_ane_div5(4u * a0 + 1u * a1 + 2u);
+                    ap[3] = tex_ane_div5(3u * a0 + 2u * a1 + 2u);
+                    ap[4] = tex_ane_div5(2u * a0 + 3u * a1 + 2u);
+                    ap[5] = tex_ane_div5(1u * a0 + 4u * a1 + 2u);
                     ap[6] = 0u; ap[7] = 255u;
                 }
                 uint64_t abits = 0;
@@ -88,8 +92,8 @@ static void tex_ane_decode_bc(int kind, const uint8_t *src, uint32_t w, uint32_t
             tex_ane_rgb565(c1, pal[1]); pal[1][3] = 255;
             if (kind != 1 || c0 > c1) {
                 for (int ch = 0; ch < 3; ch++) {
-                    pal[2][ch] = (uint8_t)((2u * pal[0][ch] + pal[1][ch] + 1u) / 3u);
-                    pal[3][ch] = (uint8_t)((pal[0][ch] + 2u * pal[1][ch] + 1u) / 3u);
+                    pal[2][ch] = tex_ane_div3(2u * pal[0][ch] + pal[1][ch] + 1u);
+                    pal[3][ch] = tex_ane_div3(pal[0][ch] + 2u * pal[1][ch] + 1u);
                 }
                 pal[2][3] = 255; pal[3][3] = 255;
             } else {
@@ -116,7 +120,70 @@ static void tex_ane_decode_bc(int kind, const uint8_t *src, uint32_t w, uint32_t
     }
 }
 
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+static inline void tex_ane_store_u8x16_to_f16(uint8x16_t v, float16x8_t scale, _Float16 *dst) {
+    float16_t *fd = (float16_t *)(void *)dst;
+    float16x8_t h0 = vmulq_f16(vcvtq_f16_u16(vmovl_u8(vget_low_u8(v))), scale);
+    float16x8_t h1 = vmulq_f16(vcvtq_f16_u16(vmovl_u8(vget_high_u8(v))), scale);
+    vst1q_f16(fd, h0);
+    vst1q_f16(fd + 8, h1);
+}
+
+static inline float16x8_t tex_ane_clean_delta_f16x8(float16x8_t d, float16x8_t vdz, float16x8_t vmaxf16) {
+    float16x8_t ad = vabsq_f16(d);
+    uint16x8_t ok = vandq_u16(vcgeq_f16(ad, vdz), vcleq_f16(ad, vmaxf16));
+    return vreinterpretq_f16_u16(vandq_u16(ok, vreinterpretq_u16_f16(d)));
+}
+
+static inline uint8x16_t tex_ane_f16x8x2_to_u8x16(float16x8_t f0, float16x8_t f1) {
+    uint16x8_t u0 = vcvtnq_u16_f16(f0);
+    uint16x8_t u1 = vcvtnq_u16_f16(f1);
+    return vcombine_u8(vqmovn_u16(u0), vqmovn_u16(u1));
+}
+
+static inline uint8x16_t tex_ane_apply_chan_u8x16_f16(uint8x16_t base_u8, const _Float16 *delta_src,
+                                                      float16x8_t v255, float16x8_t vzero,
+                                                      float16x8_t vdz, float16x8_t vmaxf16) {
+    const float16_t *fs = (const float16_t *)(const void *)delta_src;
+    float16x8_t d0 = tex_ane_clean_delta_f16x8(vld1q_f16(fs), vdz, vmaxf16);
+    float16x8_t d1 = tex_ane_clean_delta_f16x8(vld1q_f16(fs + 8), vdz, vmaxf16);
+    float16x8_t b0 = vcvtq_f16_u16(vmovl_u8(vget_low_u8(base_u8)));
+    float16x8_t b1 = vcvtq_f16_u16(vmovl_u8(vget_high_u8(base_u8)));
+    float16x8_t f0 = vminq_f16(vmaxq_f16(vfmaq_f16(b0, d0, v255), vzero), v255);
+    float16x8_t f1 = vminq_f16(vmaxq_f16(vfmaq_f16(b1, d1, v255), vzero), v255);
+    return tex_ane_f16x8x2_to_u8x16(f0, f1);
+}
+
+static inline void tex_ane_accum_chan_f16x16_w_f16(uint8x16_t base_u8, const _Float16 *delta_src,
+                                                   _Float16 *acc_dst, int first_visit,
+                                                   float16x8_t w0, float16x8_t w1,
+                                                   float16x8_t vinv255, float16x8_t vzero, float16x8_t vone,
+                                                   float16x8_t vdz, float16x8_t vmaxf16) {
+    const float16_t *fs = (const float16_t *)(const void *)delta_src;
+    float16_t *ad = (float16_t *)(void *)acc_dst;
+    float16x8_t d0 = tex_ane_clean_delta_f16x8(vld1q_f16(fs), vdz, vmaxf16);
+    float16x8_t d1 = tex_ane_clean_delta_f16x8(vld1q_f16(fs + 8), vdz, vmaxf16);
+    float16x8_t b0 = vcvtq_f16_u16(vmovl_u8(vget_low_u8(base_u8)));
+    float16x8_t b1 = vcvtq_f16_u16(vmovl_u8(vget_high_u8(base_u8)));
+    float16x8_t v0 = vminq_f16(vmaxq_f16(vfmaq_f16(d0, b0, vinv255), vzero), vone);
+    float16x8_t v1 = vminq_f16(vmaxq_f16(vfmaq_f16(d1, b1, vinv255), vzero), vone);
+    if (first_visit) {
+        vst1q_f16(ad,     vmulq_f16(v0, w0));
+        vst1q_f16(ad + 8, vmulq_f16(v1, w1));
+    } else {
+        vst1q_f16(ad,     vfmaq_f16(vld1q_f16(ad),     v0, w0));
+        vst1q_f16(ad + 8, vfmaq_f16(vld1q_f16(ad + 8), v1, w1));
+    }
+}
+
+static inline void tex_ane_accum_chan_f16x16_f16(uint8x16_t base_u8, const _Float16 *delta_src,
+                                                 _Float16 *acc_dst, int first_visit, float16x8_t vwy,
+                                                 float16x8_t vinv255, float16x8_t vzero, float16x8_t vone,
+                                                 float16x8_t vdz, float16x8_t vmaxf16) {
+    tex_ane_accum_chan_f16x16_w_f16(base_u8, delta_src, acc_dst, first_visit, vwy, vwy,
+                                    vinv255, vzero, vone, vdz, vmaxf16);
+}
+#elif defined(__aarch64__)
 static inline void tex_ane_store_u8x16_to_f16(uint8x16_t v, float32x4_t scale, _Float16 *dst) {
     uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
     uint16x8_t hi16 = vmovl_u8(vget_high_u8(v));
@@ -219,27 +286,6 @@ static inline void tex_ane_accum_chan_f16x16_w(uint8x16_t base_u8, const _Float1
     vst1q_f16(ad + 8, vcombine_f16(o2, o3));
 }
 
-static inline void tex_ane_accum_w_f16x16( _Float16 *acc_w_dst, int first_visit,
-                                          float32x4_t w0, float32x4_t w1, float32x4_t w2, float32x4_t w3) {
-    float16_t *aw = (float16_t *)(void *)acc_w_dst;
-    float16x4_t n0, n1, n2, n3;
-    if (first_visit) {
-        n0 = vcvt_f16_f32(w0);
-        n1 = vcvt_f16_f32(w1);
-        n2 = vcvt_f16_f32(w2);
-        n3 = vcvt_f16_f32(w3);
-    } else {
-        float16x8_t wh0 = vld1q_f16(aw);
-        float16x8_t wh1 = vld1q_f16(aw + 8);
-        n0 = vcvt_f16_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(wh0)), w0));
-        n1 = vcvt_f16_f32(vaddq_f32(vcvt_f32_f16(vget_high_f16(wh0)), w1));
-        n2 = vcvt_f16_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(wh1)), w2));
-        n3 = vcvt_f16_f32(vaddq_f32(vcvt_f32_f16(vget_high_f16(wh1)), w3));
-    }
-    vst1q_f16(aw, vcombine_f16(n0, n1));
-    vst1q_f16(aw + 8, vcombine_f16(n2, n3));
-}
-
 static inline void tex_ane_accum_chan_f16x16(uint8x16_t base_u8, const _Float16 *delta_src,
                                              _Float16 *acc_dst, int first_visit, float32x4_t vwy,
                                              float32x4_t vinv255, float32x4_t vzero, float32x4_t vone,
@@ -255,7 +301,9 @@ static void tex_ane_pack_tile_f16(const uint8_t *in_rgba, uint32_t w, uint32_t h
     const size_t plane = (size_t)TILE * TILE;
     const uint32_t valid_x = (x0 < w) ? ((w - x0 < TILE) ? (w - x0) : TILE) : 0u;
     const uint32_t valid_y = (y0 < h) ? ((h - y0 < TILE) ? (h - y0) : TILE) : 0u;
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    const float16x8_t vinv255 = vdupq_n_f16((float16_t)(1.0f / 255.0f));
+#elif defined(__aarch64__)
     const float32x4_t vinv255 = vdupq_n_f32(1.0f / 255.0f);
 #endif
     for (uint32_t ly = 0; ly < valid_y; ly++) {
@@ -307,10 +355,12 @@ static void tex_ane_pack_tile_f16(const uint8_t *in_rgba, uint32_t w, uint32_t h
     }
 }
 
-// Persistent 64 B-aligned FP16 tile scratch buffer (4 input + 3 output planes of 256x256):
-// borrowed lock-free via atomic_exchange so steady-state tex_ane avoids per-texture malloc/free
-// and hits nvn_ane.m's zero-copy MLMultiArray slot cache on identical 64 B-aligned addresses.
+// Persistent 64 B-aligned FP16 tile + multi-tile acc_rgb scratch buffers:
+// borrowed lock-free via atomic_exchange so steady-state tex_ane avoids per-texture malloc/free,
+// breaks L1D set conflicts with +64 _Float16 (+128 B) plane stride padding, and hits nvn_ane.m's
+// zero-copy MLMultiArray slot cache on identical 64 B-aligned addresses.
 _Alignas(128) static union { _Atomic(void *) ptr; char pad[128]; } g_tex_ane_tile_scratch;
+_Alignas(128) static union { _Atomic(void *) ptr; char pad[128]; } g_tex_ane_acc_scratch;
 
 static inline _Float16 *tex_ane_tile_take(size_t bytes) {
     void *p = atomic_exchange_explicit(&g_tex_ane_tile_scratch.ptr, NULL, memory_order_acq_rel);
@@ -329,24 +379,124 @@ static inline void tex_ane_tile_put(_Float16 *buf) {
     }
 }
 
+static inline _Float16 *tex_ane_acc_take(size_t bytes) {
+    void *raw = atomic_exchange_explicit(&g_tex_ane_acc_scratch.ptr, NULL, memory_order_acq_rel);
+    if (raw && ((const size_t *)raw)[0] >= bytes) {
+        return (_Float16 *)(void *)((uint8_t *)raw + 64u);
+    }
+    free(raw);
+    raw = NULL;
+    if (posix_memalign(&raw, 64u, 64u + bytes) != 0 || !raw) return NULL;
+    ((size_t *)raw)[0] = bytes;
+    return (_Float16 *)(void *)((uint8_t *)raw + 64u);
+}
+
+static inline void tex_ane_acc_put(_Float16 *buf) {
+    if (!buf) return;
+    void *raw = (void *)((uint8_t *)(void *)buf - 64u);
+    void *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&g_tex_ane_acc_scratch.ptr, &expected, raw,
+                                                 memory_order_release, memory_order_relaxed)) {
+        free(raw);
+    }
+}
+
 static inline void tex_ane_tile_free(void) {
     void *p = atomic_exchange_explicit(&g_tex_ane_tile_scratch.ptr, NULL, memory_order_acq_rel);
     free(p);
+    void *a = atomic_exchange_explicit(&g_tex_ane_acc_scratch.ptr, NULL, memory_order_acq_rel);
+    free(a);
 }
+
+static inline void tex_ane_norm_span(const _Float16 *acc_rgb, size_t acc_plane,
+                                     const uint8_t *in_rgba, uint8_t *out_rgba,
+                                     size_t prow, uint32_t x0, uint32_t x1,
+                                     float row_sc, const float *inv_wx
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                                     , const _Float16 *inv_wx_h,
+                                     float16x8_t vzero_h, float16x8_t v255_h
+#elif defined(__aarch64__)
+                                     , float32x4_t vzero_f, float32x4_t v255_f
+#endif
+                                     ) {
+    uint32_t x = x0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    const float16x8_t vrow_sc = vdupq_n_f16((float16_t)row_sc);
+    const float16_t *iwx = (const float16_t *)(const void *)inv_wx_h;
+    for (; x + 16u <= x1; x += 16u) {
+        size_t idx = prow + x;
+        float16x8_t sc0 = vmulq_f16(vld1q_f16(iwx + x), vrow_sc);
+        float16x8_t sc1 = vmulq_f16(vld1q_f16(iwx + x + 8u), vrow_sc);
+        uint8x16x4_t dst;
+        for (size_t c = 0; c < 3u; c++) {
+            const float16_t *ac = (const float16_t *)(const void *)(acc_rgb + c * acc_plane + idx);
+            float16x8_t f0 = vminq_f16(vmaxq_f16(vmulq_f16(vld1q_f16(ac), sc0), vzero_h), v255_h);
+            float16x8_t f1 = vminq_f16(vmaxq_f16(vmulq_f16(vld1q_f16(ac + 8), sc1), vzero_h), v255_h);
+            dst.val[c] = tex_ane_f16x8x2_to_u8x16(f0, f1);
+        }
+        uint8x16x4_t base = vld4q_u8(in_rgba + idx * 4u);
+        dst.val[3] = base.val[3];
+        vst4q_u8(out_rgba + idx * 4u, dst);
+    }
+#elif defined(__aarch64__)
+    const float32x4_t vrow_sc = vdupq_n_f32(row_sc);
+    for (; x + 16u <= x1; x += 16u) {
+        size_t idx = prow + x;
+        float32x4_t sc0 = vmulq_f32(vld1q_f32(inv_wx + x + 0u), vrow_sc);
+        float32x4_t sc1 = vmulq_f32(vld1q_f32(inv_wx + x + 4u), vrow_sc);
+        float32x4_t sc2 = vmulq_f32(vld1q_f32(inv_wx + x + 8u), vrow_sc);
+        float32x4_t sc3 = vmulq_f32(vld1q_f32(inv_wx + x + 12u), vrow_sc);
+        uint8x16x4_t dst;
+        for (size_t c = 0; c < 3u; c++) {
+            const float16_t *ac = (const float16_t *)(const void *)(acc_rgb + c * acc_plane + idx);
+            float16x8_t ch0 = vld1q_f16(ac);
+            float16x8_t ch1 = vld1q_f16(ac + 8);
+            float32x4_t f0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ch0)), sc0), vzero_f), v255_f);
+            float32x4_t f1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ch0)), sc1), vzero_f), v255_f);
+            float32x4_t f2 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ch1)), sc2), vzero_f), v255_f);
+            float32x4_t f3 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ch1)), sc3), vzero_f), v255_f);
+            dst.val[c] = tex_ane_f32x4x4_to_u8x16(f0, f1, f2, f3);
+        }
+        uint8x16x4_t base = vld4q_u8(in_rgba + idx * 4u);
+        dst.val[3] = base.val[3];
+        vst4q_u8(out_rgba + idx * 4u, dst);
+    }
+#endif
+    for (; x < x1; x++) {
+        size_t idx = prow + x;
+        float sc = row_sc * inv_wx[x];
+        for (int c = 0; c < 3; c++) {
+            int v = (int)lrintf((float)acc_rgb[(size_t)c * acc_plane + idx] * sc);
+            out_rgba[idx * 4u + (size_t)c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        }
+        out_rgba[idx * 4u + 3u] = in_rgba[idx * 4u + 3u];
+    }
+}
+
+#ifndef TEX_ANE_STANDALONE
+static int tex_ane_power_step_aside( void );
+#endif
 
 static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint32_t w, uint32_t h, uint8_t *out_rgba) {
     if (!m || !in_rgba || !out_rgba || !w || !h || !nvn_ane_eval_f16) return 0;
     enum { TILE = 256, OV = 16, STEP = TILE - OV };
     const size_t plane = (size_t)TILE * TILE;
-    _Float16 *tile_buf = tex_ane_tile_take(plane * 7u * sizeof(_Float16));
+    _Float16 *tile_buf = tex_ane_tile_take((plane * 7u + 64u) * sizeof(_Float16));
     if (!tile_buf) return 0;
     _Float16 *in_f16 = tile_buf;
-    _Float16 *out_f16 = tile_buf + plane * 4u;
+    _Float16 *out_f16 = tile_buf + plane * 4u + 64u;
 
     const int ish[4] = {1, 4, TILE, TILE};
     const int osh[4] = {1, 3, TILE, TILE};
 
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    const float16x8_t vinv255 = vdupq_n_f16((float16_t)(1.0f / 255.0f));
+    const float16x8_t v255 = vdupq_n_f16((float16_t)255.0f);
+    const float16x8_t vzero = vdupq_n_f16((float16_t)0.0f);
+    const float16x8_t vone = vdupq_n_f16((float16_t)1.0f);
+    const float16x8_t vdz = vdupq_n_f16((float16_t)0.004f);
+    const float16x8_t vmaxf16 = vdupq_n_f16((float16_t)65504.0f);
+#elif defined(__aarch64__)
     const float32x4_t vinv255 = vdupq_n_f32(1.0f / 255.0f);
     const float32x4_t v255 = vdupq_n_f32(255.0f);
     const float32x4_t vzero = vdupq_n_f32(0.0f);
@@ -355,7 +505,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
     const float32x4_t vmaxf16 = vdupq_n_f32(65504.0f);
 #endif
 
-    // Single-tile fast path (w <= 256 && h <= 256): zero acc_rgb / acc_w allocation
+    // Single-tile fast path (w <= 256 && h <= 256): zero acc_rgb allocation
     if (w <= TILE && h <= TILE) {
         tex_ane_pack_tile_f16(in_rgba, w, h, 0u, 0u, in_f16);
         int ok = nvn_ane_eval_f16(m, in_f16, ish, out_f16, osh) != 0;
@@ -365,7 +515,17 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                 uint8_t *out_row = out_rgba + (size_t)ly * w * 4u;
                 size_t roff = (size_t)ly * TILE;
                 uint32_t lx = 0;
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                for (; lx + 16u <= w; lx += 16u) {
+                    uint8x16x4_t base = vld4q_u8(in_row + (size_t)lx * 4u);
+                    uint8x16x4_t dst;
+                    dst.val[0] = tex_ane_apply_chan_u8x16_f16(base.val[0], out_f16 + 0u * plane + roff + lx, v255, vzero, vdz, vmaxf16);
+                    dst.val[1] = tex_ane_apply_chan_u8x16_f16(base.val[1], out_f16 + 1u * plane + roff + lx, v255, vzero, vdz, vmaxf16);
+                    dst.val[2] = tex_ane_apply_chan_u8x16_f16(base.val[2], out_f16 + 2u * plane + roff + lx, v255, vzero, vdz, vmaxf16);
+                    dst.val[3] = base.val[3];
+                    vst4q_u8(out_row + (size_t)lx * 4u, dst);
+                }
+#elif defined(__aarch64__)
                 for (; lx + 16u <= w; lx += 16u) {
                     uint8x16x4_t base = vld4q_u8(in_row + (size_t)lx * 4u);
                     uint8x16x4_t dst;
@@ -397,16 +557,100 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
         return ok;
     }
 
-    // Multi-tile path (w > 256 || h > 256): planar _Float16 accumulators (half the transient heap; acc_rgb demand-paged via malloc) + NEON
+    // Multi-tile path (w > 256 || h > 256): persistent +128 B-padded planar _Float16 acc_rgb +
+    // exact separable weight reciprocals inv_wx[W] * inv_wy[H] (zero acc_w, zero FDIV) + FEAT_FP16.
     const size_t npix = (size_t)w * h;
-    _Float16 *acc_rgb = (_Float16 *)malloc(npix * 3u * sizeof(_Float16));
-    _Float16 *acc_w = (_Float16 *)calloc(npix, sizeof(_Float16));
-    if (!acc_rgb || !acc_w) {
-        tex_ane_tile_put(tile_buf); free(acc_rgb); free(acc_w);
+    const size_t acc_plane = ((npix + 63u) & ~(size_t)63u) + 64u;
+    _Float16 *acc_rgb = tex_ane_acc_take(acc_plane * 3u * sizeof(_Float16));
+    if (!acc_rgb) {
+        tex_ane_tile_put(tile_buf);
         return 0;
     }
 
-#ifdef __aarch64__
+    float inv_wx_stk[1024], inv_wy_stk[1024];
+    uint8_t x_cnt_stk[1024], y_cnt_stk[1024];
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    _Float16 inv_wx_h_stk[1024];
+    _Float16 *inv_wx_h = (w <= 1024u) ? inv_wx_h_stk : (_Float16 *)malloc((size_t)w * sizeof(_Float16));
+#endif
+    float *inv_wx = (w <= 1024u) ? inv_wx_stk : (float *)malloc((size_t)w * sizeof(float));
+    float *inv_wy = (h <= 1024u) ? inv_wy_stk : (float *)malloc((size_t)h * sizeof(float));
+    uint8_t *x_cnt = (w <= 1024u) ? x_cnt_stk : (uint8_t *)malloc((size_t)w);
+    uint8_t *y_cnt = (h <= 1024u) ? y_cnt_stk : (uint8_t *)malloc((size_t)h);
+    if (!inv_wx || !inv_wy || !x_cnt || !y_cnt
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        || !inv_wx_h
+#endif
+    ) {
+        if (inv_wx != inv_wx_stk) free(inv_wx);
+        if (inv_wy != inv_wy_stk) free(inv_wy);
+        if (x_cnt != x_cnt_stk) free(x_cnt);
+        if (y_cnt != y_cnt_stk) free(y_cnt);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        if (inv_wx_h != inv_wx_h_stk) free(inv_wx_h);
+#endif
+        tex_ane_acc_put(acc_rgb);
+        tex_ane_tile_put(tile_buf);
+        return 0;
+    }
+
+    const uint32_t nty = (h <= TILE) ? 1u : ((h - OV + STEP - 1u) / STEP);
+    const uint32_t ntx = (w <= TILE) ? 1u : ((w - OV + STEP - 1u) / STEP);
+    memset(inv_wx, 0, (size_t)w * sizeof(float));
+    memset(inv_wy, 0, (size_t)h * sizeof(float));
+    memset(x_cnt, 0, (size_t)w);
+    memset(y_cnt, 0, (size_t)h);
+    for (uint32_t tx = 0; tx < ntx; tx++) {
+        uint32_t x0 = (tx + 1u == ntx && w > TILE) ? (w - TILE) : (tx * STEP);
+        uint32_t vx = (w - x0 < TILE) ? (w - x0) : TILE;
+        for (uint32_t lx = 0; lx < vx; lx++) {
+            float wx = 1.0f;
+            if (tx > 0u && lx < OV) wx = (float)(lx + 1u) / (float)(OV + 1u);
+            else if (tx + 1u < ntx && lx >= TILE - OV) wx = (float)(TILE - lx) / (float)(OV + 1u);
+            inv_wx[x0 + lx] += wx;
+            x_cnt[x0 + lx]++;
+        }
+    }
+    for (uint32_t ty = 0; ty < nty; ty++) {
+        uint32_t y0 = (ty + 1u == nty && h > TILE) ? (h - TILE) : (ty * STEP);
+        uint32_t vy = (h - y0 < TILE) ? (h - y0) : TILE;
+        for (uint32_t ly = 0; ly < vy; ly++) {
+            float wy = 1.0f;
+            if (ty > 0u && ly < OV) wy = (float)(ly + 1u) / (float)(OV + 1u);
+            else if (ty + 1u < nty && ly >= TILE - OV) wy = (float)(TILE - ly) / (float)(OV + 1u);
+            inv_wy[y0 + ly] += wy;
+            y_cnt[y0 + ly]++;
+        }
+    }
+    for (uint32_t x = 0; x < w; x++) {
+        float iw = (inv_wx[x] > 1e-6f) ? (1.0f / inv_wx[x]) : 1.0f;
+        inv_wx[x] = iw;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        inv_wx_h[x] = (_Float16)iw;
+#endif
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        inv_wy[y] = (inv_wy[y] > 1e-6f) ? (1.0f / inv_wy[y]) : 1.0f;
+    }
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    static const _Float16 k_ramp_l_h[16] = {
+        (_Float16)(1.0f/17.0f),  (_Float16)(2.0f/17.0f),  (_Float16)(3.0f/17.0f),  (_Float16)(4.0f/17.0f),
+        (_Float16)(5.0f/17.0f),  (_Float16)(6.0f/17.0f),  (_Float16)(7.0f/17.0f),  (_Float16)(8.0f/17.0f),
+        (_Float16)(9.0f/17.0f),  (_Float16)(10.0f/17.0f), (_Float16)(11.0f/17.0f), (_Float16)(12.0f/17.0f),
+        (_Float16)(13.0f/17.0f), (_Float16)(14.0f/17.0f), (_Float16)(15.0f/17.0f), (_Float16)(16.0f/17.0f)
+    };
+    static const _Float16 k_ramp_r_h[16] = {
+        (_Float16)(16.0f/17.0f), (_Float16)(15.0f/17.0f), (_Float16)(14.0f/17.0f), (_Float16)(13.0f/17.0f),
+        (_Float16)(12.0f/17.0f), (_Float16)(11.0f/17.0f), (_Float16)(10.0f/17.0f), (_Float16)(9.0f/17.0f),
+        (_Float16)(8.0f/17.0f),  (_Float16)(7.0f/17.0f),  (_Float16)(6.0f/17.0f),  (_Float16)(5.0f/17.0f),
+        (_Float16)(4.0f/17.0f),  (_Float16)(3.0f/17.0f),  (_Float16)(2.0f/17.0f),  (_Float16)(1.0f/17.0f)
+    };
+    const float16x8_t rl0 = vld1q_f16((const float16_t *)(const void *)(k_ramp_l_h + 0));
+    const float16x8_t rl1 = vld1q_f16((const float16_t *)(const void *)(k_ramp_l_h + 8));
+    const float16x8_t rr0 = vld1q_f16((const float16_t *)(const void *)(k_ramp_r_h + 0));
+    const float16x8_t rr1 = vld1q_f16((const float16_t *)(const void *)(k_ramp_r_h + 8));
+#elif defined(__aarch64__)
     static const float k_ramp_l[16] = {
         1.0f/17.0f, 2.0f/17.0f, 3.0f/17.0f, 4.0f/17.0f,
         5.0f/17.0f, 6.0f/17.0f, 7.0f/17.0f, 8.0f/17.0f,
@@ -426,13 +670,15 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
 #endif
 
     int ok = 1;
-    uint32_t nty = (h <= TILE) ? 1u : ((h - OV + STEP - 1u) / STEP);
-    uint32_t ntx = (w <= TILE) ? 1u : ((w - OV + STEP - 1u) / STEP);
     for (uint32_t ty = 0; ok && ty < nty; ty++) {
         uint32_t y0 = (ty + 1u == nty && h > TILE) ? (h - TILE) : (ty * STEP);
         uint32_t prev_y_end = (ty == 0u) ? 0u : ((ty - 1u) * STEP + TILE);
         uint32_t next_y_start = (ty + 1u == nty) ? h : ((ty + 2u == nty && h > TILE) ? (h - TILE) : ((ty + 1u) * STEP));
         for (uint32_t tx = 0; ok && tx < ntx; tx++) {
+#ifndef TEX_ANE_STANDALONE
+            if (tex_ane_power_step_aside()) { ok = 0; break; }
+#endif
+            if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX)) { ok = 0; break; }
             uint32_t x0 = (tx + 1u == ntx && w > TILE) ? (w - TILE) : (tx * STEP);
             uint32_t prev_x_end = (tx == 0u) ? 0u : ((tx - 1u) * STEP + TILE);
             uint32_t next_x_start = (tx + 1u == ntx) ? w : ((tx + 2u == ntx && w > TILE) ? (w - TILE) : ((tx + 1u) * STEP));
@@ -457,22 +703,32 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                 else if (ty + 1u < nty && ly >= TILE - OV) wy = (float)(TILE - ly) / (float)(OV + 1u);
                 size_t roff = (size_t)ly * TILE;
                 size_t prow = (size_t)gy * w;
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                const float16x8_t vwy = vdupq_n_f16((float16_t)wy);
+#elif defined(__aarch64__)
                 const float32x4_t vwy = vdupq_n_f32(wy);
 #endif
-                // Left overlap ramp [0, x_start) (always overlaps prev tile in X since tx > 0)
+                // Left overlap ramp [0, x_start)
                 if (x_start == OV) {
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                    size_t tidx = roff;
+                    size_t pidx = prow + x0;
+                    uint8x16x4_t base = vld4q_u8(in_rgba + pidx * 4u);
+                    float16x8_t w0 = vmulq_f16(rl0, vwy), w1 = vmulq_f16(rl1, vwy);
+                    int fv = (new_row && x0 >= prev_x_end);
+                    tex_ane_accum_chan_f16x16_w_f16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, fv, w0, w1, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16_w_f16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, fv, w0, w1, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16_w_f16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, fv, w0, w1, vinv255, vzero, vone, vdz, vmaxf16);
+#elif defined(__aarch64__)
                     size_t tidx = roff;
                     size_t pidx = prow + x0;
                     uint8x16x4_t base = vld4q_u8(in_rgba + pidx * 4u);
                     float32x4_t w0 = vmulq_f32(rl0, vwy), w1 = vmulq_f32(rl1, vwy);
                     float32x4_t w2 = vmulq_f32(rl2, vwy), w3 = vmulq_f32(rl3, vwy);
                     int fv = (new_row && x0 >= prev_x_end);
-                    tex_ane_accum_chan_f16x16_w(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * npix + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
-                    tex_ane_accum_chan_f16x16_w(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * npix + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
-                    tex_ane_accum_chan_f16x16_w(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * npix + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
-                    tex_ane_accum_w_f16x16(acc_w + pidx, fv, w0, w1, w2, w3);
+                    tex_ane_accum_chan_f16x16_w(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16_w(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16_w(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
 #else
                     for (uint32_t lx = 0; lx < x_start; lx++) {
                         float wt = ((float)(lx + 1u) / (float)(OV + 1u)) * wy;
@@ -486,9 +742,8 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                             if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                             float v = base + d;
                             if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                            acc_rgb[(size_t)c * npix + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * npix + pidx]) + v * wt);
+                            acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * acc_plane + pidx]) + v * wt);
                         }
-                        acc_w[pidx] = (_Float16)((fv ? 0.0f : (float)acc_w[pidx]) + wt);
                     }
 #endif
                 } else {
@@ -504,9 +759,8 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                             if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                             float v = base + d;
                             if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                            acc_rgb[(size_t)c * npix + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * npix + pidx]) + v * wt);
+                            acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * acc_plane + pidx]) + v * wt);
                         }
-                        acc_w[pidx] = (_Float16)((fv ? 0.0f : (float)acc_w[pidx]) + wt);
                     }
                 }
 
@@ -528,9 +782,8 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                                 if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                                 float v = base + d;
                                 if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                                acc_rgb[(size_t)c * npix + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * npix + pidx]) + v * wy);
+                                acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * acc_plane + pidx]) + v * wy);
                             }
-                            acc_w[pidx] = (_Float16)((fv ? 0.0f : (float)acc_w[pidx]) + wy);
                         }
                         continue;
                     }
@@ -538,10 +791,15 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                     size_t tidx = roff + lx;
                     size_t pidx = prow + gx;
                     uint8x16x4_t base = vld4q_u8(in_rgba + pidx * 4u);
-                    tex_ane_accum_chan_f16x16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * npix + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
-                    tex_ane_accum_chan_f16x16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * npix + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
-                    tex_ane_accum_chan_f16x16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * npix + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
-                    tex_ane_accum_w_f16x16(acc_w + pidx, fv, vwy, vwy, vwy, vwy);
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                    tex_ane_accum_chan_f16x16_f16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16_f16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16_f16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+#else
+                    tex_ane_accum_chan_f16x16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                    tex_ane_accum_chan_f16x16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, fv, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+#endif
                 }
 #endif
                 for (; lx < mid_acc_end; lx++) {
@@ -555,14 +813,25 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                         if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                         float v = base + d;
                         if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                        acc_rgb[(size_t)c * npix + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * npix + pidx]) + v * wy);
+                        acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * acc_plane + pidx]) + v * wy);
                     }
-                    acc_w[pidx] = (_Float16)((fv ? 0.0f : (float)acc_w[pidx]) + wy);
                 }
                 if (has_solo) {
-                    // Strictly non-overlapping single-tile interior: write directly to out_rgba without touching acc_rgb/acc_w
+                    // Strictly non-overlapping single-tile interior: write directly to out_rgba without touching acc_rgb
                     lx = solo_x0;
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                    for (; lx + 16u <= solo_x1; lx += 16u) {
+                        size_t tidx = roff + lx;
+                        size_t pidx = prow + (x0 + lx);
+                        uint8x16x4_t base = vld4q_u8(in_rgba + pidx * 4u);
+                        uint8x16x4_t dst;
+                        dst.val[0] = tex_ane_apply_chan_u8x16_f16(base.val[0], out_f16 + 0u * plane + tidx, v255, vzero, vdz, vmaxf16);
+                        dst.val[1] = tex_ane_apply_chan_u8x16_f16(base.val[1], out_f16 + 1u * plane + tidx, v255, vzero, vdz, vmaxf16);
+                        dst.val[2] = tex_ane_apply_chan_u8x16_f16(base.val[2], out_f16 + 2u * plane + tidx, v255, vzero, vdz, vmaxf16);
+                        dst.val[3] = base.val[3];
+                        vst4q_u8(out_rgba + pidx * 4u, dst);
+                    }
+#elif defined(__aarch64__)
                     for (; lx + 16u <= solo_x1; lx += 16u) {
                         size_t tidx = roff + lx;
                         size_t pidx = prow + (x0 + lx);
@@ -591,17 +860,22 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                         }
                         dst[3] = px[3];
                     }
-                    // Remaining interior tail [solo_x1, x_end) overlapped with next tile in X (guaranteed first visit since new_row && >= solo_x0 >= prev_x_end)
+                    // Remaining interior tail [solo_x1, x_end) overlapped with next tile in X (guaranteed first visit)
                     lx = solo_x1;
 #ifdef __aarch64__
                     for (; lx + 16u <= x_end; lx += 16u) {
                         size_t tidx = roff + lx;
                         size_t pidx = prow + (x0 + lx);
                         uint8x16x4_t base = vld4q_u8(in_rgba + pidx * 4u);
-                        tex_ane_accum_chan_f16x16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * npix + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
-                        tex_ane_accum_chan_f16x16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * npix + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
-                        tex_ane_accum_chan_f16x16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * npix + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
-                        tex_ane_accum_w_f16x16(acc_w + pidx, 1, vwy, vwy, vwy, vwy);
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                        tex_ane_accum_chan_f16x16_f16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16_f16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16_f16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+#else
+                        tex_ane_accum_chan_f16x16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, 1, vwy, vinv255, vzero, vone, vdz, vmaxf16);
+#endif
                     }
 #endif
                     for (; lx < x_end; lx++) {
@@ -614,9 +888,8 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                             if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                             float v = base + d;
                             if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                            acc_rgb[(size_t)c * npix + pidx] = (_Float16)(v * wy);
+                            acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)(v * wy);
                         }
-                        acc_w[pidx] = (_Float16)wy;
                     }
                 }
                 // Right overlap ramp [x_end, valid_x)
@@ -636,21 +909,26 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                                 if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                                 float v = base + d;
                                 if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                                acc_rgb[(size_t)c * npix + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * npix + pidx]) + v * wt);
+                                acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * acc_plane + pidx]) + v * wt);
                             }
-                            acc_w[pidx] = (_Float16)((fv ? 0.0f : (float)acc_w[pidx]) + wt);
                         }
                     } else {
                         int fv = (new_row && gx >= prev_x_end);
                         size_t tidx = roff + x_end;
                         size_t pidx = prow + gx;
                         uint8x16x4_t base = vld4q_u8(in_rgba + pidx * 4u);
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                        float16x8_t w0 = vmulq_f16(rr0, vwy), w1 = vmulq_f16(rr1, vwy);
+                        tex_ane_accum_chan_f16x16_w_f16(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, fv, w0, w1, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16_w_f16(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, fv, w0, w1, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16_w_f16(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, fv, w0, w1, vinv255, vzero, vone, vdz, vmaxf16);
+#else
                         float32x4_t w0 = vmulq_f32(rr0, vwy), w1 = vmulq_f32(rr1, vwy);
                         float32x4_t w2 = vmulq_f32(rr2, vwy), w3 = vmulq_f32(rr3, vwy);
-                        tex_ane_accum_chan_f16x16_w(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * npix + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
-                        tex_ane_accum_chan_f16x16_w(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * npix + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
-                        tex_ane_accum_chan_f16x16_w(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * npix + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
-                        tex_ane_accum_w_f16x16(acc_w + pidx, fv, w0, w1, w2, w3);
+                        tex_ane_accum_chan_f16x16_w(base.val[0], out_f16 + 0u * plane + tidx, acc_rgb + 0u * acc_plane + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16_w(base.val[1], out_f16 + 1u * plane + tidx, acc_rgb + 1u * acc_plane + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
+                        tex_ane_accum_chan_f16x16_w(base.val[2], out_f16 + 2u * plane + tidx, acc_rgb + 2u * acc_plane + pidx, fv, w0, w1, w2, w3, vinv255, vzero, vone, vdz, vmaxf16);
+#endif
                     }
 #else
                     for (lx = x_end; lx < valid_x; lx++) {
@@ -665,9 +943,8 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                             if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                             float v = base + d;
                             if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                            acc_rgb[(size_t)c * npix + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * npix + pidx]) + v * wt);
+                            acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * acc_plane + pidx]) + v * wt);
                         }
-                        acc_w[pidx] = (_Float16)((fv ? 0.0f : (float)acc_w[pidx]) + wt);
                     }
 #endif
                 } else {
@@ -683,9 +960,8 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                             if (!isfinite(d) || fabsf(d) < 0.004f) d = 0.0f;
                             float v = base + d;
                             if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
-                            acc_rgb[(size_t)c * npix + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * npix + pidx]) + v * wt);
+                            acc_rgb[(size_t)c * acc_plane + pidx] = (_Float16)((fv ? 0.0f : (float)acc_rgb[(size_t)c * acc_plane + pidx]) + v * wt);
                         }
-                        acc_w[pidx] = (_Float16)((fv ? 0.0f : (float)acc_w[pidx]) + wt);
                     }
                 }
             }
@@ -693,66 +969,71 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
     }
 
     if (ok) {
-        size_t i = 0;
-#ifdef __aarch64__
-        const float32x4_t veps = vdupq_n_f32(1e-6f);
-        for (; i + 16u <= npix; i += 16u) {
-            const float16_t *aw = (const float16_t *)(const void *)(acc_w + i);
-            float16x8_t wh0 = vld1q_f16(aw);
-            float16x8_t wh1 = vld1q_f16(aw + 8);
-            uint16x8_t u0 = vreinterpretq_u16_f16(wh0);
-            uint16x8_t u1 = vreinterpretq_u16_f16(wh1);
-            if (vmaxvq_u16(vorrq_u16(u0, u1)) == 0u) continue;   // all 16 pixels already written directly on single-tile fast path
-            if (vminvq_u16(vminq_u16(u0, u1)) == 0u) {
-                for (size_t j = i; j < i + 16u; j++) {
-                    float wf = (float)acc_w[j];
-                    if (wf <= 1e-6f) continue;
-                    float iw = 1.0f / wf;
-                    for (int c = 0; c < 3; c++) {
-                        int v = (int)lrintf((float)acc_rgb[(size_t)c * npix + j] * iw * 255.0f);
-                        out_rgba[j * 4u + (size_t)c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
-                    }
-                    out_rgba[j * 4u + 3u] = in_rgba[j * 4u + 3u];
-                }
-                continue;
+        // Precompute compact X overlap spans (x_cnt[x] > 1) so solo Y rows skip all solo X interiors in O(1).
+        uint32_t ov_x0[16], ov_x1[16];
+        uint32_t n_ov = 0;
+        int ov_overflow = 0;
+        for (uint32_t x = 0; x < w; ) {
+            while (x < w && x_cnt[x] <= 1u) x++;
+            if (x >= w) break;
+            uint32_t s0 = x;
+            while (x < w && x_cnt[x] > 1u) x++;
+            if (n_ov < 16u) {
+                ov_x0[n_ov] = s0;
+                ov_x1[n_ov] = x;
+                n_ov++;
+            } else {
+                ov_overflow = 1;
             }
-            float32x4_t wf0 = vcvt_f32_f16(vget_low_f16(wh0));
-            float32x4_t wf1 = vcvt_f32_f16(vget_high_f16(wh0));
-            float32x4_t wf2 = vcvt_f32_f16(vget_low_f16(wh1));
-            float32x4_t wf3 = vcvt_f32_f16(vget_high_f16(wh1));
-            float32x4_t sc0 = vdivq_f32(v255, vbslq_f32(vcgtq_f32(wf0, veps), wf0, vone));
-            float32x4_t sc1 = vdivq_f32(v255, vbslq_f32(vcgtq_f32(wf1, veps), wf1, vone));
-            float32x4_t sc2 = vdivq_f32(v255, vbslq_f32(vcgtq_f32(wf2, veps), wf2, vone));
-            float32x4_t sc3 = vdivq_f32(v255, vbslq_f32(vcgtq_f32(wf3, veps), wf3, vone));
-
-            uint8x16x4_t dst;
-            for (size_t c = 0; c < 3u; c++) {
-                const float16_t *ac = (const float16_t *)(const void *)(acc_rgb + c * npix + i);
-                float16x8_t ch0 = vld1q_f16(ac);
-                float16x8_t ch1 = vld1q_f16(ac + 8);
-                float32x4_t f0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ch0)), sc0), vzero), v255);
-                float32x4_t f1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ch0)), sc1), vzero), v255);
-                float32x4_t f2 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ch1)), sc2), vzero), v255);
-                float32x4_t f3 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ch1)), sc3), vzero), v255);
-                dst.val[c] = tex_ane_f32x4x4_to_u8x16(f0, f1, f2, f3);
-            }
-            uint8x16x4_t base = vld4q_u8(in_rgba + i * 4u);
-            dst.val[3] = base.val[3];
-            vst4q_u8(out_rgba + i * 4u, dst);
         }
+        for (uint32_t gy = 0; gy < h; gy++) {
+            const size_t prow = (size_t)gy * w;
+            const float row_sc = 255.0f * inv_wy[gy];
+            if (y_cnt[gy] > 1u) {
+                tex_ane_norm_span(acc_rgb, acc_plane, in_rgba, out_rgba, prow, 0u, w, row_sc, inv_wx
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                                  , inv_wx_h, vzero, v255
+#elif defined(__aarch64__)
+                                  , vzero, v255
 #endif
-        for (; i < npix; i++) {
-            float wf = (float)acc_w[i];
-            if (wf <= 1e-6f) continue;
-            float iw = 1.0f / wf;
-            for (int c = 0; c < 3; c++) {
-                int v = (int)lrintf((float)acc_rgb[(size_t)c * npix + i] * iw * 255.0f);
-                out_rgba[i * 4u + (size_t)c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                                  );
+            } else if (!ov_overflow) {
+                for (uint32_t k = 0; k < n_ov; k++) {
+                    tex_ane_norm_span(acc_rgb, acc_plane, in_rgba, out_rgba, prow, ov_x0[k], ov_x1[k], row_sc, inv_wx
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                                      , inv_wx_h, vzero, v255
+#elif defined(__aarch64__)
+                                      , vzero, v255
+#endif
+                                      );
+                }
+            } else {
+                for (uint32_t x = 0; x < w; ) {
+                    while (x < w && x_cnt[x] <= 1u) x++;
+                    if (x >= w) break;
+                    uint32_t s0 = x;
+                    while (x < w && x_cnt[x] > 1u) x++;
+                    tex_ane_norm_span(acc_rgb, acc_plane, in_rgba, out_rgba, prow, s0, x, row_sc, inv_wx
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                                      , inv_wx_h, vzero, v255
+#elif defined(__aarch64__)
+                                      , vzero, v255
+#endif
+                                      );
+                }
             }
-            out_rgba[i * 4u + 3u] = in_rgba[i * 4u + 3u];
         }
     }
-    tex_ane_tile_put(tile_buf); free(acc_rgb); free(acc_w);
+
+    if (inv_wx != inv_wx_stk) free(inv_wx);
+    if (inv_wy != inv_wy_stk) free(inv_wy);
+    if (x_cnt != x_cnt_stk) free(x_cnt);
+    if (y_cnt != y_cnt_stk) free(y_cnt);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    if (inv_wx_h != inv_wx_h_stk) free(inv_wx_h);
+#endif
+    tex_ane_acc_put(acc_rgb);
+    tex_ane_tile_put(tile_buf);
     return ok;
 }
 
@@ -939,35 +1220,38 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
     uint64_t stamp = pk->stamp;
     uint64_t serial = t->serial;
     dispatch_async(g_tex_ane_q, ^{ @autoreleasepool {
-        if (atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire) == 0) {
-            nvn_ane_model_t *m = nvn_ane_load_mlmodelc("tex_restore", TEX_ANE_PKG_HASH, k_tex_ane_files, TEX_ANE_PKG_FILE_COUNT);
-            if (m) {
-                g_tex_ane_model = m;
-                atomic_store_explicit(&g_tex_ane_model_state, 2, memory_order_release);
-                MLOG("texture ANE: TexAneRestoreNet (w6_pal, 256x256 DXT de-blocking) ready on dedicated ANE");
-            } else {
-                atomic_store_explicit(&g_tex_ane_model_state, -1, memory_order_release);
-            }
-        }
-        NvPkg *sp = wpk;
-        if (sp && atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire) == 2 && g_tex_ane_model) {
-            uint8_t *dec = (uint8_t *)malloc((size_t)w * h * 4u);
-            uint8_t *out = (uint8_t *)malloc((size_t)w * h * 4u);
-            if (dec && out) {
-                tex_ane_decode_bc(kind, bc_copy, w, h, dec);
-                if (tex_ane_restore_rgba(g_tex_ane_model, dec, w, h, out)) {
-                    os_unfair_lock_lock(&g_tex_ane_lk);
-                    if (g_tex_ane_ready_n < TEX_ANE_READY_CAP) {
-                        g_tex_ane_ready[g_tex_ane_ready_n++] = (tex_ane_done_t){
-                            .wpk = wpk, .mem = mem, .lsize = lsize, .stamp = stamp, .serial = serial, .w = w, .h = h, .rgba = out
-                        };
-                        out = NULL;
-                    }
-                    os_unfair_lock_unlock(&g_tex_ane_lk);
+        if (!tex_ane_power_step_aside() && dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX)) {
+            if (atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire) == 0) {
+                nvn_ane_model_t *m = nvn_ane_load_mlmodelc("tex_restore", TEX_ANE_PKG_HASH, k_tex_ane_files, TEX_ANE_PKG_FILE_COUNT);
+                if (m) {
+                    g_tex_ane_model = m;
+                    atomic_store_explicit(&g_tex_ane_model_state, 2, memory_order_release);
+                    MLOG("texture ANE: TexAneRestoreNet (w6_pal, 256x256 DXT de-blocking) ready on dedicated ANE");
+                } else {
+                    atomic_store_explicit(&g_tex_ane_model_state, -1, memory_order_release);
                 }
             }
-            free(dec);
-            free(out);
+            NvPkg *sp = wpk;
+            if (sp && !tex_ane_power_step_aside() && dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX) &&
+                atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire) == 2 && g_tex_ane_model) {
+                uint8_t *dec = (uint8_t *)malloc((size_t)w * h * 4u);
+                uint8_t *out = (uint8_t *)malloc((size_t)w * h * 4u);
+                if (dec && out) {
+                    tex_ane_decode_bc(kind, bc_copy, w, h, dec);
+                    if (tex_ane_restore_rgba(g_tex_ane_model, dec, w, h, out)) {
+                        os_unfair_lock_lock(&g_tex_ane_lk);
+                        if (g_tex_ane_ready_n < TEX_ANE_READY_CAP) {
+                            g_tex_ane_ready[g_tex_ane_ready_n++] = (tex_ane_done_t){
+                                .wpk = wpk, .mem = mem, .lsize = lsize, .stamp = stamp, .serial = serial, .w = w, .h = h, .rgba = out
+                            };
+                            out = NULL;
+                        }
+                        os_unfair_lock_unlock(&g_tex_ane_lk);
+                    }
+                }
+                free(dec);
+                free(out);
+            }
         }
         free(bc_copy);
         int inf_sub = atomic_fetch_sub_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel) - 1;
@@ -1086,8 +1370,11 @@ static uint64_t tex_ane_trim_all(int level) {
         freed += (uint64_t)drop[i].w * (uint64_t)drop[i].h * 4ull;
         free(drop[i].rgba);
     }
-    if (level >= 1) tex_ane_trim_model();
-    if (level >= 2 && atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) > 0) {
+    int drained = (level == 3);
+    int unload_model = (level == 1 || level == 2 || level == 3 || level == 4 || level == 6);
+    int evict_live = (level == 2 || level == 3 || level == 4 || level == 6);
+    if (unload_model) tex_ane_trim_model();
+    if (evict_live && atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) > 0) {
         NSMutableArray<id<MTLTexture>> *evict = [NSMutableArray array];
         smu_lock();
         nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
@@ -1109,7 +1396,7 @@ static uint64_t tex_ane_trim_all(int level) {
         }
         pthread_mutex_unlock(&g_smu);
         if (evict.count) {
-            if (level >= 3) {
+            if (drained) {
                 for (id<MTLTexture> tx in evict) [tx setPurgeableState:MTLPurgeableStateEmpty];
             }
             up_lost_add(evict);

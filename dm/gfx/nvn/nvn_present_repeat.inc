@@ -54,11 +54,13 @@ static void rep_status(void) {
     MLOG("present repeat: %llu ticks showed the last frame again; passed over %llu (the next frame waiting with a ring of %d), %llu (its allocator still on the GPU), %llu (no frame, a newer ticket taken, presents discarded)",
          (unsigned long long)g_rep_shown, (unsigned long long)g_rep_ring, g_snap_n, (unsigned long long)g_rep_alloc_busy, (unsigned long long)g_rep_other);
 }
+int dm_movie_fps(void);   // hle_movie.c (weak 0 in hle_nvn.c; <= 30 is a 30 fps movie)
 // The display link's tick that takes no frame (empty, or held for the present interval), called under g_pq_mu, which it unlocks: shows the last frame again on dr. Returns 1 when
 // it presented
 static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
     (void)target_ts;
     pq_item it = g_rep_it; uint64_t tk = g_rep_ticket; int k = -1;
+    if (dm_movie_playing() && dm_movie_fps() <= 30) { g_rep_other++; pthread_mutex_unlock(&g_pq_mu); return 0; }
     if (tk && tk == g_pq_read && it.snap_v && !g_fg_seq.has && !atomic_load(&g_present_discard) && !atomic_load(&g_gpu_lost))
         for (int i = 0; i < g_snap_n; i++) if (g_snap[i].serial == it.t.serial && atomic_load(&g_snap[i].ev) == it.snap_v && atomic_load(&g_snap[i].ticket) == tk) k = i;
     if (k < 0) { g_rep_other++; pthread_mutex_unlock(&g_pq_mu); return 0; }
@@ -84,7 +86,9 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
             id<MTLTexture> ah_gain = nil;
             uint64_t ah_seq = 0;
             g_present_reuse_gain = 1;
+            g_present_cur_ticket = tk;
             int kind = present_encode_m4_ex(cb, src, dr.texture, it.crop, g_rep_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
+            g_present_cur_ticket = 0;
             g_present_reuse_gain = 0;
             [cb endCommandBuffer];
             uint64_t seq = ++g_rep_n;

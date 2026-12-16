@@ -17,7 +17,7 @@
 struct mav1 {
     uint8_t seq[512]; size_t nseq;
     CMVideoFormatDescriptionRef fd; VTDecompressionSessionRef vs;
-    CVPixelBufferRef got, locked;
+    CVPixelBufferRef got, pending, locked;
     int soft;                     // dav1d decodes: no hardware decoder, DM_AV1_DAV1D=1, or a stream VideoToolbox refused (until mav1_reset). DM_NO_DAV1D: no decoder for the stream
 #ifndef DM_NO_DAV1D
     Dav1dContext *dav1d; Dav1dPicture pic; int has_pic;
@@ -48,6 +48,7 @@ const char *mav1_backend(const mav1 *a) { return a->soft ? "no decoder: no AV1 h
 #endif
 static void unlock_picture(mav1 *a) {
     if (a->locked) { CVPixelBufferUnlockBaseAddress(a->locked, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(a->locked); a->locked = NULL; }
+    if (a->pending) { CVPixelBufferRelease(a->pending); a->pending = NULL; }
 #ifndef DM_NO_DAV1D
     if (a->has_pic) { dav1d_picture_unref(&a->pic); a->has_pic = 0; }
 #endif
@@ -294,25 +295,36 @@ static int no_decoder(mav1 *a, const uint8_t *data, size_t n) {
 }
 #endif
 
-// A VideoToolbox picture, locked until the next decode, as the interface gives it
-static int vt_picture(mav1 *a, CVPixelBufferRef pb, mav1_picture *out) {
-    a->locked = pb;
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+// A VideoToolbox picture; when lock_now == 0, defer CVPixelBufferLockBaseAddress until pixel read (cv_img_map),
+// skipping IOSurface kernel lock on pace_skip frames.
+static int vt_picture_ex(mav1 *a, CVPixelBufferRef pb, mav1_picture *out, int lock_now) {
     int w = (int)CVPixelBufferGetWidthOfPlane(pb, 0), h = (int)CVPixelBufferGetHeightOfPlane(pb, 0);
-    if (!y || !uv || w <= 0 || h <= 0) { unlock_picture(a); return 0; }
+    if (w <= 0 || h <= 0) { CVPixelBufferRelease(pb); return 0; }
     CFStringRef m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
     int full_range = (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : 0;
-    *out = (mav1_picture){y, uv, CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                          w, h,
-                          !m || CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 2 : CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) ? 5 : 1, full_range, pb};
+    int matrix = !m || CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 2 : CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) ? 5 : 1;
     if (m) CFRelease(m);
+    if (!lock_now) {
+        a->pending = pb;
+        *out = (mav1_picture){NULL, NULL, 0, 0, w, h, matrix, full_range, pb};
+        return 1;
+    }
+    a->locked = pb;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        a->locked = NULL;
+        CVPixelBufferRelease(pb);
+        return 0;
+    }
+    const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    if (!y || !uv) { unlock_picture(a); return 0; }
+    *out = (mav1_picture){y, uv, CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                          w, h, matrix, full_range, pb};
     return 1;
 }
 // While waiting for a key frame after a restart: the last picture again, for this unit's time, so the movie's pictures keep their times and the player's clock runs through the
 // gap at real speed (a still picture) instead of jumping to the key frame and running ahead of the game's sound for the rest of the movie. None before the first picture
-static int av1_still(mav1 *a, mav1_picture *out) { return a->last ? vt_picture(a, CVPixelBufferRetain(a->last), out) : 0; }
-int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
+static int av1_still_ex(mav1 *a, mav1_picture *out, int lock_now) { return a->last ? vt_picture_ex(a, CVPixelBufferRetain(a->last), out, lock_now) : 0; }
+static int mav1_decode_ex(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out, int lock_now) {
     unlock_picture(a);
     if (!data || !n) return 0;
 #ifndef DM_NO_DAV1D
@@ -323,7 +335,7 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
     size_t seqn = 0; const uint8_t *seq = find_seq(data, n, &seqn);
     int restarting = a->restart;
     if (a->restart) {   // iOS invalidated the session and no replay could rebuild it: the temporal units before the next key frame refer to pictures that went with it, so none is decoded (no garbage: the last picture again)
-        if (!av1_key(data, n)) return av1_still(a, out);
+        if (!av1_key(data, n)) return av1_still_ex(a, out, lock_now);
         a->restart = 0;
     }
     if (seq && (seqn != a->nseq || memcmp(seq, a->seq, seqn))) movie_vt_clear(&a->history);   // another stream: its units cannot rebuild this one's references
@@ -332,7 +344,7 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
         if (o == -2) return 0;   // Stop / Flush / Finalize cancelled a wait for the app to become active
         if (o < 0) {   // no new session for this key frame: the units after it still wait for the next one, on VideoToolbox (not dav1d for the rest of the movie)
             static int log; if (log++ < 8) LOG("[movie] AV1: VideoToolbox's decoder is not available yet (the app still inactive), restarting at the next key frame");
-            av1_close(a); a->restart = 1; return av1_still(a, out);
+            av1_close(a); a->restart = 1; return av1_still_ex(a, out, lock_now);
         }
         if (!o) {   // a stream VideoToolbox does not take: dav1d from this temporal unit on (it holds the sequence header); without dav1d, no decoder for it
 #ifndef DM_NO_DAV1D
@@ -378,7 +390,7 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
             av1_close(a); a->restart = !now; restarting = 1;
             if (++a->restarts <= 8) LOG("[movie] AV1: VideoToolbox's session was invalidated (the app was in the background), restarting %s (restart %d)", now ? "at this key frame" : "at the next key frame", a->restarts);
             if (now) continue;
-            return av1_still(a, out);
+            return av1_still_ex(a, out, lock_now);
         }
         if (st) { if (!a->red++) LOG("[RED] movie: AV1 decode submission failed (%d, first case)", (int)st); return -1; }
         break;
@@ -386,5 +398,11 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
     if (!a->got) return 0;
     CVPixelBufferRef pb = a->got; a->got = NULL;
     if (movie_vt_restart()) { if (a->last) CVPixelBufferRelease(a->last); a->last = CVPixelBufferRetain(pb); }
-    return vt_picture(a, pb, out);
+    return vt_picture_ex(a, pb, out, lock_now);
+}
+int mav1_decode_deferred(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
+    return mav1_decode_ex(a, data, n, out, 0);
+}
+int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
+    return mav1_decode_ex(a, data, n, out, 1);
 }

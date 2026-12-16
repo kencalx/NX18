@@ -134,8 +134,16 @@ typedef struct {
     _Atomic uint32_t slow_flag;
     uint32_t is_ounce;
     uint32_t init_done;
-    uint32_t pad[5];
+    uint32_t pad0;
+    int64_t  cntvct_off;
+    uint64_t mat_min;
+    uint64_t pad1[8];
 } dm_clock_fast_view_t;
+_Static_assert(sizeof(dm_clock_fast_view_t) == 128 &&
+               offsetof(dm_clock_fast_view_t, slow_flag) == 32 &&
+               offsetof(dm_clock_fast_view_t, cntvct_off) == 48 &&
+               offsetof(dm_clock_fast_view_t, mat_min) == 56,
+               "dm_clock_fast_view_t must match hle_os.c dm_clock_fast_t");
 extern dm_clock_fast_view_t dm_clock_fast;
 
 static _Atomic int g_checks;
@@ -577,13 +585,17 @@ static void test_fast_gate_leaf_svcs(uint64_t kgate) {
         verify_torture("svc_0x29", &b, &a, (1u << 0) | (1u << 1));
 
         // SVC 0x1E: GetSystemTick (zero-NEON fast path, x0=0, x1=ticks, dm_clock_reads++)
+        uint64_t cntfrq_hz = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq_hz));
+        const uint64_t qslop = (cntfrq_hz == 1000000000ull) ? 2ull : 0ull;
         seed_torture(&b, nzcv); a = b;
         slow0 = atomic_load(&g_slow_svc_hits); any0 = me->nsvc_any; nsvc0 = me->nsvc; clk0 = dm_clock_reads;
         uint64_t t_lo = guest_ticks();
         w45_run_fast_gate(&a, fast_stub, 0x1Eu);
         uint64_t t_hi = guest_ticks();
+        uint64_t t_lo_ok = t_lo > qslop ? t_lo - qslop : 0;
         CHECK(atomic_load(&g_slow_svc_hits) == slow0, "0x1E must stay on fast path (nz=%u)", nz);
-        CHECK(a.x[0] == 0 && a.x[1] >= t_lo && a.x[1] <= t_hi, "0x1E ticks bracket mismatch");
+        CHECK(a.x[0] == 0 && a.x[1] >= t_lo_ok && a.x[1] <= t_hi + qslop, "0x1E ticks bracket mismatch");
         CHECK(dm_clock_reads == clk0 + 1, "0x1E dm_clock_reads incremented by 1");
         CHECK(me->nsvc_any == any0 + 1 && me->nsvc == nsvc0 + 1 && me->last_svc == 0x1E && me->last_lr == a.call_ret_addr,
               "0x1E accounting parity");
@@ -640,10 +652,14 @@ static void test_fast_gate_leaf_svcs(uint64_t kgate) {
         svc_torture_t b, a;
         seed_torture(&b, 0x30000000ull); a = b;
         uint64_t slow0 = atomic_load(&g_slow_svc_hits);
+        uint64_t cntfrq_hz2 = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq_hz2));
+        const uint64_t qslop2 = (cntfrq_hz2 == 1000000000ull) ? 2ull : 0ull;
         uint64_t lo = guest_ticks();
         w45_run_fast_gate(&a, fast_stub, 0x1Eu);
         uint64_t hi = guest_ticks();
-        CHECK(atomic_load(&g_slow_svc_hits) == slow0 && a.x[0] == 0 && a.x[1] >= lo && a.x[1] <= hi, "0x1E Switch 2 fast path");
+        uint64_t lo_ok = lo > qslop2 ? lo - qslop2 : 0;
+        CHECK(atomic_load(&g_slow_svc_hits) == slow0 && a.x[0] == 0 && a.x[1] >= lo_ok && a.x[1] <= hi + qslop2, "0x1E Switch 2 fast path");
 
         // Freeze -> slow_flag=1 -> 0x1E MUST fall back to slow path and return frozen tick
         guest_clock_freeze(1);
@@ -721,15 +737,16 @@ static void test_fast_gate_leaf_svcs(uint64_t kgate) {
         atomic_fetch_and_explicit(&me->fast.slow, ~FAST_SLOW_PAUSE, memory_order_release);
         CHECK(atomic_load(&g_slow_svc_hits) == slow0 + 1, "FAST_SLOW_PAUSE forced slow path");
 
-        // DM_YIELD_PARK (g_pk_reg > 0 via park_reg): forces dm_fast_svc_slow > 0 -> slow path runs park_progress() and unregisters!
+        // DM_YIELD_PARK (g_pk_reg > 0 via park_reg): sets per-thread FAST_SLOW_PARK_SELF -> slow path runs park_progress() and unregisters!
         park_reg(me, 1);
-        CHECK(atomic_load(&g_pk_reg) > 0 && atomic_load(&dm_fast_svc_slow) > 0, "park_reg raised g_pk_reg & dm_fast_svc_slow");
+        CHECK(atomic_load(&g_pk_reg) > 0 && (atomic_load(&me->fast.slow) & FAST_SLOW_PARK_SELF) != 0,
+              "park_reg raised g_pk_reg & FAST_SLOW_PARK_SELF");
         seed_torture(&b, 0x60000000ull); a = b;
         slow0 = atomic_load(&g_slow_svc_hits);
         w45_run_fast_gate(&a, fast_stub, 0x10u);
         CHECK(atomic_load(&g_slow_svc_hits) == slow0 + 1, "park_reg forced 0x10 onto slow path for park_progress()");
-        CHECK(me->pk_reg == 0 && atomic_load(&g_pk_reg) == 0 && atomic_load(&dm_fast_svc_slow) == 0,
-              "slow path unregistered park_reg & restored dm_fast_svc_slow == 0");
+        CHECK(me->pk_reg == 0 && atomic_load(&g_pk_reg) == 0 && (atomic_load(&me->fast.slow) & FAST_SLOW_PARK_SELF) == 0,
+              "slow path unregistered park_reg & cleared FAST_SLOW_PARK_SELF");
 
         // Invalid handle on 0x0C and 0x25 -> falls back, returns R_BAD_HANDLE (0xE401), x1 = 0
         seed_torture(&b, 0x80000000ull); b.x[1] = 0x1999u; a = b;

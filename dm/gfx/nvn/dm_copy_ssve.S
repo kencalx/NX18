@@ -311,7 +311,7 @@ _dm_ssve_has_nonfinite:
 
 // void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride)
 // Deswizzles num_gobs_x horizontal Tegra X1 512 B GOBs (64 B x 8 rows, spaced by gob_stride) into 8 linear rows
-// at dst_row0 + r*pitch (r = 0..7) via 2 strided 4-vector loads + 8 2-register TBL shuffles + 8 64 B non-temporal stores.
+// at dst_row0 + r*pitch (r = 0..7) via 2 strided 4-vector loads + 8 2-register TBL shuffles + 8 64 B normal stores (st1b, avoiding half-line NT RMWs on 128 B Shared LL cache lines).
 // Preconditions: SVL == 64 B (Apple Silicon SME), dst_row0 and pitch 64 B-aligned, dst pages disjoint from core dirty lines.
     .globl _dm_ssve_deswizzle_gobs
     .p2align 4
@@ -355,14 +355,14 @@ _dm_ssve_deswizzle_gobs:
     tbl z21.d, {z8.d, z9.d}, z31.d
     tbl z22.d, {z12.d, z13.d}, z30.d
     tbl z23.d, {z12.d, z13.d}, z31.d
-    stnt1b {z16.b}, p0, [x0, x12]
-    stnt1b {z17.b}, p0, [x5, x12]
-    stnt1b {z18.b}, p0, [x6, x12]
-    stnt1b {z19.b}, p0, [x7, x12]
-    stnt1b {z20.b}, p0, [x8, x12]
-    stnt1b {z21.b}, p0, [x9, x12]
-    stnt1b {z22.b}, p0, [x10, x12]
-    stnt1b {z23.b}, p0, [x11, x12]
+    st1b {z16.b}, p0, [x0, x12]
+    st1b {z17.b}, p0, [x5, x12]
+    st1b {z18.b}, p0, [x6, x12]
+    st1b {z19.b}, p0, [x7, x12]
+    st1b {z20.b}, p0, [x8, x12]
+    st1b {z21.b}, p0, [x9, x12]
+    st1b {z22.b}, p0, [x10, x12]
+    st1b {z23.b}, p0, [x11, x12]
     add x12, x12, #64
     add x2, x2, x4
     subs x14, x14, #1

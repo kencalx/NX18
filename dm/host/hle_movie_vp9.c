@@ -32,7 +32,7 @@ struct mvpx {
     vpx_codec_ctx_t vpx; int vpx_on; char err[256];
     int soft;                               // libvpx decodes this stream (VP8, no hardware decoder, DM_VP9_LIBVPX, or VideoToolbox gave the stream over)
     int said;                               // this stream's decoder line was logged
-    CMVideoFormatDescriptionRef fd; VTDecompressionSessionRef vs; CVPixelBufferRef got, locked;
+    CMVideoFormatDescriptionRef fd; VTDecompressionSessionRef vs; CVPixelBufferRef got, locked; int pb_locked;
     int fw, fh, fprof, ffull, fcs;          // the key frame the format description was made from
     OSStatus vt_err;                        // why the last session was not made
     vpx_image_t view;                       // the VideoToolbox picture as NV12
@@ -168,7 +168,11 @@ static int vp9_soft_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_
 
 // ---- VideoToolbox ----
 static void vp9_unlock_picture(mvpx *v) {
-    if (v->locked) { CVPixelBufferUnlockBaseAddress(v->locked, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(v->locked); v->locked = NULL; }
+    if (v->locked) {
+        if (v->pb_locked) { CVPixelBufferUnlockBaseAddress(v->locked, kCVPixelBufferLock_ReadOnly); v->pb_locked = 0; }
+        CVPixelBufferRelease(v->locked);
+        v->locked = NULL;
+    }
 }
 static void vp9_vt_close_session(mvpx *v) {
     if (v->vs) { VTDecompressionSessionWaitForAsynchronousFrames(v->vs); VTDecompressionSessionInvalidate(v->vs); CFRelease(v->vs); v->vs = NULL; }
@@ -210,17 +214,29 @@ static int vp9_vt_session(mvpx *v) {
     if (st) { v->vs = NULL; v->vt_err = st; return 0; }
     return 1;
 }
-static int vp9_vt_wrap(mvpx *v, CVPixelBufferRef pb, const vpx_image_t **out) {
-    v->locked = pb;
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+static int vp9_vt_wrap_ex(mvpx *v, CVPixelBufferRef pb, const vpx_image_t **out, int lock_now) {
     vpx_image_t *im = &v->view; memset(im, 0, sizeof *im);
     im->fmt = VPX_IMG_FMT_NV12; im->bit_depth = 8; im->bps = 12; im->x_chroma_shift = im->y_chroma_shift = 1;
     im->w = im->d_w = (unsigned)CVPixelBufferGetWidthOfPlane(pb, 0); im->h = im->d_h = (unsigned)CVPixelBufferGetHeightOfPlane(pb, 0);
+    if (!im->w || !im->h) { CVPixelBufferRelease(pb); return 0; }
+    im->cs = (vpx_color_space_t)v->fcs; im->range = v->ffull ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
+    v->locked = pb;
+    v->pb_locked = 0;
+    if (!lock_now) {
+        // Defer CVPixelBufferLockBaseAddress until pixel read (md_vpx / cv_img_map), skipping IOSurface lock on pace_skip frames.
+        *out = im;
+        return 1;
+    }
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        v->locked = NULL;
+        CVPixelBufferRelease(pb);
+        return 0;
+    }
+    v->pb_locked = 1;
     im->planes[0] = CVPixelBufferGetBaseAddressOfPlane(pb, 0); im->planes[1] = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-    if (!im->planes[0] || !im->planes[1] || !im->w || !im->h) { vp9_unlock_picture(v); return 0; }
+    if (!im->planes[0] || !im->planes[1]) { vp9_unlock_picture(v); return 0; }
     im->planes[2] = im->planes[1] + 1;
     im->stride[0] = (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 0); im->stride[1] = im->stride[2] = (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-    im->cs = (vpx_color_space_t)v->fcs; im->range = v->ffull ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
     *out = im;
     return 1;
 }
@@ -239,7 +255,7 @@ static int vp9_fallback(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t *
     v->said = 1;
     return vp9_soft_decode(v, p, n, out);
 }
-static int vp9_vt_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) {
+static int vp9_vt_decode_ex(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out, int lock_now) {
     vp9_hdr k; int key = vp9_key(p, n, &k);
     if (key && (!v->fd || k.w != v->fw || k.h != v->fh || k.profile != v->fprof || k.full != v->ffull || k.cs != v->fcs)) {
         // the stream's first key frame, or one of another size or colour config, which the session made for the last one refuses: a new description and session
@@ -282,7 +298,7 @@ static int vp9_vt_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t 
     if (!v->got) return 0;
     CVPixelBufferRef pb = v->got; v->got = NULL;
     if (!v->vt_pics++) v->vt_streams++;
-    if (!vp9_vt_wrap(v, pb, out)) return 0;
+    if (!vp9_vt_wrap_ex(v, pb, out, lock_now)) return 0;
     return 1;
 }
 
@@ -302,15 +318,32 @@ const char *mvpx_backend(const mvpx *v) { return v->soft ? "libvpx" : "VideoTool
 unsigned mvpx_fallbacks(const mvpx *v) { return v->fallbacks; }
 unsigned mvpx_vt_streams(const mvpx *v) { return v->vt_streams; }
 struct __CVBuffer *mvpx_pixel_buffer(const mvpx *v) { return v ? v->locked : NULL; }
-int mvpx_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) {
+int mvpx_lock_picture(mvpx *v, const vpx_image_t **out) {
+    if (!v) return 0;
+    if (v->locked) {
+        if (v->pb_locked) { if (out) *out = &v->view; return 1; }
+        CVPixelBufferRef pb = v->locked;
+        v->locked = NULL;
+        const vpx_image_t *tmp = NULL;
+        return vp9_vt_wrap_ex(v, pb, out ? out : &tmp, 1);
+    }
+    return 1;
+}
+static int mvpx_decode_ex(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out, int lock_now) {
     *out = NULL;
     vp9_unlock_picture(v);
     if (!p || !n) return 0;
-    if (!v->soft) return vp9_vt_decode(v, p, n, out);
+    if (!v->soft) return vp9_vt_decode_ex(v, p, n, out, lock_now);
     if (!v->said) {
         v->said = 1;
         if (!v->vp9) vp9_say(&g_vp9_lines, MVPX_LINES, "libvpx %s: VP8 decoder", vpx_codec_version_str());
         else vp9_say(&g_vp9_lines, MVPX_LINES, "libvpx %s: VP9 decoder (%s)", vpx_codec_version_str(), vp9_forced_libvpx() ? "DM_VP9_LIBVPX=1" : "no hardware VP9 decoder in VideoToolbox");
     }
     return vp9_soft_decode(v, p, n, out);
+}
+int mvpx_decode_deferred(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) {
+    return mvpx_decode_ex(v, p, n, out, 0);
+}
+int mvpx_decode(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) {
+    return mvpx_decode_ex(v, p, n, out, 1);
 }

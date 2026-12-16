@@ -852,7 +852,10 @@ static int wd_pass(uint64_t t, uint64_t gap, int slept_ms) {
     return calling && quiet;
 }
 static void *au_watchdog(void *p) {
-    (void)p; uint64_t last = now_ns(); int healthy_ms = wd_healthy_ms(), tick = WD_TICK_MS;
+    (void)p;
+    dm_host_helper_qos(QOS_CLASS_UTILITY);
+    pthread_setname_np("dm audio watchdog");
+    uint64_t last = now_ns(); int healthy_ms = wd_healthy_ms(), tick = WD_TICK_MS;
     LOG("audio watchdog: a %d ms tick, %d ms while every playing output's device calls back (DM_AUDIO_WD_MS)", WD_TICK_MS, healthy_ms);
     for (;;) {
         pthread_mutex_lock(&g_aos_lock);
@@ -1146,7 +1149,8 @@ typedef struct {
     uint8_t key[64];
     pthread_mutex_t m;
     os_format fmt;
-    int cap, queued, nblk, state;
+    int cap, queued, nblk;
+    _Atomic int state;
     uint8_t *pool_slab;       // pre-allocated slab of OS_POOL_SLOTS * OS_POOL_STRIDE bytes (0 heap malloc/free in steady state)
     uint32_t pool_free_mask;  // bit i = 1 means slab slot i is free (protected by o->m)
 } ostream;   // key: the AudioOut's object (au_info writes its first 16 bytes)
@@ -1236,7 +1240,7 @@ static Result os_open(void *g, void *ev, const int32_t *fmt, int frames, void *l
     if (rate && rate != RATE) { LOG("[RED] OutputStream sample rate %d: not supported (48 kHz only), the open fails", rate); return RES_FAIL; }
     if ((ch != 1 && ch != 2 && ch != 6) || frames <= 0) return RES_FAIL;
     ostream *o = calloc(1, sizeof *o); if (!o) die("OutputStream calloc");
-    audio_mutex_init_pi(&o->m); o->fmt = (os_format){f, ch, RATE}; o->cap = frames; o->state = OS_STOPPED;
+    audio_mutex_init_pi(&o->m); o->fmt = (os_format){f, ch, RATE}; o->cap = frames; atomic_init(&o->state, OS_STOPPED);
     o->pool_slab = malloc((size_t)OS_POOL_SLOTS * (size_t)OS_POOL_STRIDE);
     o->pool_free_mask = o->pool_slab ? 0xffffffffu : 0u;
     uint8_t param[8] = {0}; *(int32_t *)param = RATE; *(uint16_t *)(param + 4) = (uint16_t)ch;
@@ -1283,8 +1287,7 @@ static void os_signal_if_room(ostream *o) {
 }
 static Result os_start_one(void *g, void *lr) {
     ostream *o = os_of(g);
-    int was = o->state;
-    o->state = OS_STARTED;
+    int was = atomic_exchange_explicit(&o->state, OS_STARTED, memory_order_acq_rel);
     Result r = au_start_at(o->key, lr);
     if (!r && was != OS_STARTED) os_signal_if_room(o);
     return r;
@@ -1302,12 +1305,22 @@ HLE_FORCE_BIG("_ZN2nn5audio18StartOutputStreamsEPKPNS0_16OutputStreamTypeEi", "s
     return RES_OK;
 }
 HLE_FORCE_BIG("_ZN2nn5audio16StopOutputStreamEPNS0_16OutputStreamTypeE", "stop the stream's output", void, h_os_Stop, void *g) {
-    ostream *o = os_of(g); au_stop_at(o->key, dm_bigstack_caller(__builtin_return_address(0))); o->state = OS_STOPPED;
+    ostream *o = os_of(g); au_stop_at(o->key, dm_bigstack_caller(__builtin_return_address(0))); atomic_store_explicit(&o->state, OS_STOPPED, memory_order_release);
 }
 HLE_FORCE("_ZN2nn5audio17PurgeOutputStreamEPNS0_16OutputStreamTypeE", "drop the frames not yet played", void, h_os_Purge, void *g) {
     ostream *o = os_of(g);
+    aout *a = ao(o->key);
     pthread_mutex_lock(&o->m); os_reclaim(o); pthread_mutex_unlock(&o->m);   // the released queue holds every block from here on, room for the pending ones too
-    pthread_mutex_lock(&g_aos_lock); au_release_pending(ao(o->key)); pthread_mutex_unlock(&g_aos_lock);
+    pthread_mutex_lock(&g_aos_lock);
+    int started = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED;
+    if (started || a->backend == BK_AU) au_halt(a);
+    if (a->backend == BK_NULL) null_stop(a);
+    au_release_pending(a);
+    if (started) {
+        null_start(a);
+        au_request_start(a);
+    }
+    pthread_mutex_unlock(&g_aos_lock);
     pthread_mutex_lock(&o->m); os_reclaim(o); pthread_mutex_unlock(&o->m);
 }
 HLE_FORCE_BIG("_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE", "close the stream's output", void, h_os_Close, void *g) {
@@ -1318,7 +1331,7 @@ HLE_FORCE_BIG("_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE", "close
     objmap_del(g); pthread_mutex_destroy(&o->m); free(o->pool_slab); free(o);
 }
 HLE_FORCE("_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE", "stream state: 0 not open, 1 stopped, 2 started", int, h_os_State, const void *g) {
-    ostream *o = objmap_get(g); return o ? o->state : OS_NONE;
+    ostream *o = objmap_get(g); return o ? atomic_load_explicit(&o->state, memory_order_acquire) : OS_NONE;
 }
 HLE_FORCE("_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE", "frames the stream can take: the capacity less the frames queued", int, h_os_Free, const void *g) {
     ostream *o = os_of(g);

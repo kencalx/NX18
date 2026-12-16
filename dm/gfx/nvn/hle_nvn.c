@@ -3019,9 +3019,30 @@ static void susp_retry_start(void) {   // a resume that could not drain: owed fr
     pthread_t th; int err = pthread_create(&th, &at, susp_retry_main, NULL); pthread_attr_destroy(&at);
     if (err) { pthread_mutex_lock(&g_susp_mu); g_susp_retry = 0; pthread_mutex_unlock(&g_susp_mu); LOG("[RED] resume: the retry's thread could not start (%d): graphics stay suspended until the next suspend and resume", err); }
 }
+_Alignas(128) static struct {
+    _Atomic uint64_t last_present_ns;
+    _Atomic uint32_t ui_paused;     // bit 0: inactive (resign active); bit 1: suspended (background)
+    _Atomic uint32_t resume_reset;  // 1 after pause/resume so first post-resume present skips stale hitch gap
+    char pad[112];
+} g_gov_hb_line_;
+_Static_assert(sizeof(g_gov_hb_line_) == 128, "g_gov_hb_line_ must be 128 B");
+static void gov_lifecycle_set(uint32_t bit, int on) {
+    if (on) {
+        uint32_t prev = atomic_fetch_or_explicit(&g_gov_hb_line_.ui_paused, bit, memory_order_acq_rel);
+        atomic_store_explicit(&g_gov_hb_line_.resume_reset, 1u, memory_order_release);
+        if (prev == 0u && dm_gov_note_lifecycle_pause) dm_gov_note_lifecycle_pause(1);
+    } else {
+        uint32_t prev = atomic_fetch_and_explicit(&g_gov_hb_line_.ui_paused, ~bit, memory_order_acq_rel);
+        if ((prev & ~bit) == 0u) {
+            atomic_store_explicit(&g_gov_hb_line_.last_present_ns, now_ns(), memory_order_relaxed);
+            atomic_store_explicit(&g_gov_hb_line_.resume_reset, 1u, memory_order_release);
+            if (prev != 0u && dm_gov_note_lifecycle_pause) dm_gov_note_lifecycle_pause(0);
+        }
+    }
+}
 // The scene resigns active (on 1: the app switcher, a system sheet; a swipe there kills the app without a trip to the background) or becomes active (0): only the bundled
 // pipeline archive's crash guard takes it (a start that ends meanwhile is no crash of the archive); the game goes on as before
-void dm_gfx_inactive(int on) { mtl_pso_guard_away(2, on); }
+void dm_gfx_inactive(int on) { mtl_pso_guard_away(2, on); gov_lifecycle_set(1u, on); }
 // The host's graceful exit begins (hle_lifecycle.c, its first step, before the waits that come before dm_gfx_suspend and before its 1.5 s fallback can end it): only the crash
 // guard takes it, so a start that ends there is no crash of the archive
 void dm_gfx_exiting(void) { mtl_pso_guard_away(4, 1); }
@@ -3029,6 +3050,7 @@ static void lean_summary(uint64_t frame, int force);
 void dm_gfx_suspend(int on) {
     mtl_pso_guard_away(1, on);   // first, before any wait (the graphics calls, the drain and its 3 s limit, a resume's retry): a start that ends while the app is in the background
                                  // (swiped away, jetsam) or while a stuck drain holds it is no crash of the bundled pipeline archive
+    if (on) gov_lifecycle_set(2u, 1);
     mtl_gpu_keep_suspend(on);   // the Mac's GPU clock keeper: stands down and its spin on the GPU finishes before the drain below (no-op on iOS). After a resume whose drain is still owed
                                 // it may run again, but nothing is presented then, which stands it down too
     uint64_t t0 = susp_now();
@@ -3057,6 +3079,7 @@ void dm_gfx_suspend(int on) {
             pthread_mutex_lock(&g_susp_mu); g_susp_stuck = 0; g_susp_want = 0; g_susp = 0; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu);
             LOG("[nvn] the drain that did not finish going to the background has finished since (%.0f ms now)", (susp_now() - t0) / 1e6);
         }
+        gov_lifecycle_set(2u, 0);
         mtl_arch_resume(); LOG("[nvn] graphics resumed");
         return;
     }
@@ -3088,18 +3111,22 @@ __attribute__((weak)) void dm_gov_tick_250ms(const dm_gov_sample_t *s) { (void)s
 __attribute__((weak)) void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp) {
     (void)now_ns; (void)avail_mb; (void)footprint_mb; (void)th; (void)lp;
 }
+__attribute__((weak)) void dm_gov_note_lifecycle_pause(int paused) { (void)paused; }
 __attribute__((weak)) void dm_gov_set_title_id(uint64_t title_id) { (void)title_id; }
 __attribute__((weak)) void dm_gov_flush_cache(int sync) { (void)sync; }
 __attribute__((weak)) void nvn_hyper_gov_trim(int level) { (void)level; }
+static void nq_spare_trim(int level);
 // Memory pressure (front_ios.m, front_mac.m: a dispatch source on the system's memory pressure): mtl_pressure logs it and asks the next submission to trim the graphics caches (nvn_mtl.m mtl_trim_at); the guest's files are swept here, on the caller's queue
 void dm_gfx_pressure(int level) {
     dm_gov_note_os_memory_pressure(level);
     if (!mtl_pressure(level)) return;
+    nq_spare_trim(level);
     uint64_t b = dm_guest_file_trim(); if (b) LOG("[mem] guest file: %.1f MB given back as holes for the memory pressure", b / 1048576.0);
 }
 // The trim at once: the graphics caches (mtl_trim) and the guest's files. Only with no submission open and the GPU drained, as after dm_gfx_suspend(1)'s drain
 uint64_t dm_gfx_trim(int level) {
     if (nvn_hyper_gov_trim) nvn_hyper_gov_trim(level);
+    nq_spare_trim(level);
     uint64_t b = mtl_trim(level), g = dm_guest_file_trim();
     if (g) LOG("[mem] guest file: %.1f MB given back as holes for the memory trim", g / 1048576.0);
     return b + g;
@@ -5212,18 +5239,14 @@ static int thermal_capped(void) { return heat_sample(); }   // the heat ladder's
 // The thermal state the heat ladder last sampled (DM_HEAT_FORCE's when forced; -1 with DM_THERMAL_CAP=0, the Mac's none, or before its first sample): the GPU clock rescue
 // holds off at 2 or worse (nvn_rescue_held)
 static int heat_state(void) { pthread_mutex_lock(&g_heat_mu); int th = g_heat.heat_on ? g_heat.th : -1; pthread_mutex_unlock(&g_heat_mu); return th; }
-_Alignas(128) static struct {
-    _Atomic uint64_t last_present_ns;
-    char pad[120];
-} g_gov_hb_line_;
-_Static_assert(sizeof(g_gov_hb_line_) == 128, "g_gov_hb_line_ must be 128 B");
 void dm_heat_timer_tick(void) {   // front_ios.m's 1 s main-thread timer: samples while no frames are presented; nothing while the app is away (the sample after it counts the stay)
     // not before the game's first present (the Gate is still setting the env.txt keys the ladder reads once), and then with the paced value stored before it (nvn_heat_tick)
     if (!atomic_load_explicit(&g_heat_present, memory_order_acquire)) return;
     pthread_mutex_lock(&g_susp_mu); int away = g_away_since != 0; pthread_mutex_unlock(&g_susp_mu);
     if (!away) {
         (void)heat_sample();
-        if (dm_gov_heartbeat_nopresent) {
+        if (dm_gov_heartbeat_nopresent &&
+            atomic_load_explicit(&g_gov_hb_line_.ui_paused, memory_order_acquire) == 0u) {
             uint64_t t = now_ns();
             uint64_t lp_ns = atomic_load_explicit(&g_gov_hb_line_.last_present_ns, memory_order_relaxed);
             if (lp_ns && t > lp_ns && t - lp_ns >= 500000000ull) {
@@ -5240,6 +5263,7 @@ void dm_heat_timer_tick(void) {   // front_ios.m's 1 s main-thread timer: sample
                     fp_mb = (uint32_t)(vi.phys_footprint >> 20);
                 }
                 dm_gov_note_memory_mb(avail_mb, fp_mb);
+                dm_gov_note_movie_active(dm_movie_playing() ? 1u : 0u);
                 dm_gov_heartbeat_nopresent(t, avail_mb, fp_mb, dm_thermal_fast(), dm_low_power_now());
             }
         }
@@ -5674,10 +5698,21 @@ static int drs_gpu_wanted(void) {
 }
 static double drs_target_fps(void) {
     float page = 0; int fixed = 0;
-    if (dm_fps_state) { memcpy(&page, dm_fps_state, sizeof page); fixed = (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED); }
-    if (atomic_load_explicit(&g_fs_cap, memory_order_relaxed) == 40 && page > 40) page = 40;   // the frame step's 40 fps cap, as the clock rescue reads it
+    const int fc = atomic_load_explicit(&g_fs_cap, memory_order_relaxed);
+    const int hc = atomic_load_explicit(&g_high_cap, memory_order_relaxed);
+    if (dm_fps_state) {
+        memcpy(&page, dm_fps_state, sizeof page);
+        fixed = (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED);
+        if (fc > 0 && page > (float)fc) page = (float)fc;
+        if (hc > 0 && page > (float)hc) page = (float)hc;
+    }
     if (dm_fctl_hold30()) return 30;
-    return nvn_rescue_target(dm_fps_state ? &page : NULL, fixed, dm_fps_state ? 0 : dm_fctl_top_fps());
+    double tgt = nvn_rescue_target(dm_fps_state ? &page : NULL, fixed, dm_fps_state ? 0 : dm_fctl_top_fps());
+    if (!dm_fps_state && tgt > 0) {
+        if (fc > 0 && tgt > (double)fc) tgt = (double)fc;
+        if (hc > 0 && tgt > (double)hc) tgt = (double)hc;
+    }
+    return tgt;
 }
 static uint64_t g_gov_last_drs_ns;
 static double gov_gpu_probe_ratio(void) {
@@ -6213,7 +6248,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         static uint64_t prev_present_ns;
         uint64_t pnow = now_ns();
         atomic_store_explicit(&g_gov_hb_line_.last_present_ns, pnow, memory_order_relaxed);
-        if (prev_present_ns && pnow > prev_present_ns) {
+        uint32_t paused_now = atomic_load_explicit(&g_gov_hb_line_.ui_paused, memory_order_acquire);
+        uint32_t resumed = atomic_exchange_explicit(&g_gov_hb_line_.resume_reset, paused_now ? 1u : 0u, memory_order_acq_rel);
+        if (bg_ms <= 0.0 && !paused_now && !resumed && prev_present_ns && pnow > prev_present_ns) {
             uint64_t gap_100us = (pnow - prev_present_ns) / 100000ull;
             if (gap_100us > 60000ull) gap_100us = 60000ull;
             dm_gov_note_present_gap_100us((uint32_t)gap_100us);

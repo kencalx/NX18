@@ -349,6 +349,10 @@ static void ndve_ane_start(const void *w_cpu) {
 static int ndve_ane_mem(void) {
     if (g_nd.ane_in[0] && g_nd.ane_in[1] && g_nd.ane_out[0] && g_nd.ane_out[1] &&
         g_nd.ane_ref[0] && g_nd.ane_ref[1] && g_nd.ane_pic && g_nd.ane_flags) return 1;
+    if ((g_nd.ane_in[0] || g_nd.ane_in[1] || g_nd.ane_out[0] || g_nd.ane_out[1]) &&
+        atomic_load(&g_nd.ane_state) == 2 && g_nd.ane_model && nvn_ane_clear_cache) {
+        nvn_ane_clear_cache(g_nd.ane_model);
+    }
     for (int s = 0; s < 2; s++) {
         if (g_nd.ane_in[s]) { res_remove(g_nd.ane_in[s]); g_nd.ane_in[s] = nil; }
         if (g_nd.ane_out[s]) { res_remove(g_nd.ane_out[s]); g_nd.ane_out[s] = nil; }
@@ -406,6 +410,10 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
     int removed = 0;
     atomic_store(&g_nd.ane_done_slot, -1);
     g_nd.ane_next_slot = 0;
+    if ((g_nd.ane_in[0] || g_nd.ane_in[1] || g_nd.ane_out[0] || g_nd.ane_out[1]) &&
+        atomic_load(&g_nd.ane_state) == 2 && g_nd.ane_model && nvn_ane_clear_cache) {
+        nvn_ane_clear_cache(g_nd.ane_model);
+    }
     for (int s = 0; s < 2; s++) {
         if (g_nd.ane_in[s]) { bytes += g_nd.ane_in[s].allocatedSize; if (gpu_idle) { res_remove(g_nd.ane_in[s]); removed = 1; } else if (use_cur) defer_obj_release(g_nd.ane_in[s]); else defer_obj_at(g_nd.ane_in[s], 0, fence); g_nd.ane_in[s] = nil; }
         if (g_nd.ane_out[s]) { bytes += g_nd.ane_out[s].allocatedSize; if (gpu_idle) { res_remove(g_nd.ane_out[s]); removed = 1; } else if (use_cur) defer_obj_release(g_nd.ane_out[s]); else defer_obj_at(g_nd.ane_out[s], 0, fence); g_nd.ane_out[s] = nil; }
@@ -434,7 +442,7 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
         g_nd.gpu_seq = 0;
     }
     if (removed) res_commit();
-    if ((level == 2 || level >= 3) && g_nd.ane_q &&
+    if ((level == 2 || level == 3 || level == 4) && g_nd.ane_q &&
         !atomic_load(&g_nd.ane_busy[0]) && !atomic_load(&g_nd.ane_busy[1])) {
         int exp = 2;
         if (atomic_compare_exchange_strong(&g_nd.ane_state, &exp, 3)) {

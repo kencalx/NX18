@@ -837,7 +837,7 @@ int main(void) {
     pthread_mutex_destroy(&m->cache_mu);
     free(m);
 
-    // 2. movie_vt_history_push caps at MOVIE_VT_HISTORY_MAX (256), preserving samples[0] and releasing evicted samples
+    // 2. movie_vt_history_push caps at MOVIE_VT_HISTORY_MAX (256), clearing on overflow (W58-2) so no orphaned P/B frames remain
     movie_vt_history h = {0};
     h.key = 1;
     CMSampleBufferRef refs[320];
@@ -849,11 +849,8 @@ int main(void) {
         CFRelease(bb);
         movie_vt_history_push(&h, refs[i]);
     }
-    assert(h.count == MOVIE_VT_HISTORY_MAX);
-    assert(h.samples[0] == refs[0]);          // initial key/param packet preserved
-    assert(h.samples[1] == refs[65]);         // oldest 64 non-parameter packets (refs[1..64]) evicted
-    assert(h.samples[255] == refs[319]);
-    for (int i = 1; i <= 64; i++) assert(CFGetRetainCount(refs[i]) == 1);
+    assert(h.count == 0 && h.samples == NULL && h.key == 0);   // cleared at 256 (refs[0..255] released, key reset until next IDR)
+    for (int i = 0; i < 320; i++) assert(CFGetRetainCount(refs[i]) == 1);
     movie_vt_clear(&h);
     assert(h.count == 0 && h.samples == NULL);
     for (int i = 0; i < 320; i++) {

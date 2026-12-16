@@ -623,7 +623,15 @@ struct AaMppParams {
 
 static inline float aa_mpp_lin_to_srgb(float x) {
     float c = clamp(x, 0.0f, 1.0f);
-    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * exp2(log2(max(c, 1e-7f)) * (1.0f / 2.4f)) - 0.055f);
+    float lo = c * 12.92f;
+    float v = sqrt(sqrt(max(c, 0.0031308f)));
+    float hi = fma(v, 6.820656359e-02f, -3.184160292e-01f);
+    hi = fma(hi, v, 6.571883559e-01f);
+    hi = fma(hi, v, -8.529574871e-01f);
+    hi = fma(hi, v, 1.365921021e+00f);
+    hi = fma(hi, v, 1.396041363e-01f);
+    hi = fma(hi, v, -5.954660848e-02f);
+    return (c <= 0.0031308f) ? lo : saturate(hi);
 }
 
 static inline void aa_mpp_store_pad(texture2d<float, access::write> dst, constant AaMppParams &p, uint2 gp, float4 o) {

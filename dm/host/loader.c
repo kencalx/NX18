@@ -102,7 +102,7 @@ static void parse_dynamic(module_t *m) {
         if (noff >= str_lim || (!tail_nul && !memchr(m->strtab + noff, '\0', (size_t)(str_lim - noff))))
             die("%s: symbol %u name offset %u past .dynstr", m->name, i, noff);
     }
-    build_symhash(m);
+    if (!m->nro) build_symhash(m);
 }
 
 static void *module_sym_linear(module_t *m, const char *name) {
@@ -153,6 +153,7 @@ void *guest_sym(const char *name) {
     return p;
 }
 // For modules with the patch area before the base (patch_off < 0) addresses in the patch area count too, as for modules whose patch area follows the image (crash reports, the GC pause's "in guest code" test)
+#define DM_MODULE_OF_DEFINED 1
 module_t *module_of(const void *p) {
     for (int i = 0; i < g_nmod; i++) {
         const uint8_t *b = g_mod[i].base;
@@ -1191,9 +1192,26 @@ static void nro_reset_data(module_t *m) {
     m->loads++; m->loaded = 1;
 }
 
+static void nro_reclaim_unloaded(module_t *m) {
+    if (m->symh) {
+        free(m->symh);
+        m->symh = NULL;
+        m->symh_mask = 0;
+    }
+    if (m->base && m->key_page_off > m->data_off) {
+        uint64_t lo = (m->data_off + 0x3fffull) & ~0x3fffull;
+        uint64_t hi = m->key_page_off & ~0x3fffull;
+        if (hi > lo && hi <= m->size) {
+            (void)madvise(m->base + lo, (size_t)(hi - lo), MADV_FREE_REUSABLE);
+        }
+    }
+}
+
 void nro_load(module_t *m) {
     pthread_rwlock_wrlock(&g_modules_mu);
-    nro_reset_data(m); g_loaded[g_nloaded++] = m;
+    nro_reset_data(m);
+    if (!m->symh && m->symtab && m->nsym) build_symhash(m);
+    g_loaded[g_nloaded++] = m;
     if (m->switch_state_off) install_switch_page(m);
     relocate(m);
     unsigned n = 0;
@@ -1206,7 +1224,9 @@ void nro_load(module_t *m) {
 // undefined weak symbols 0; Super Mario 64's EmuSystemJITPlugin.nro has only those and relative relocations) and never takes part in the game's symbol lookups
 void nro_load_alone(module_t *m) {
     pthread_rwlock_wrlock(&g_modules_mu);
-    nro_reset_data(m); m->alone = 1;
+    nro_reset_data(m);
+    if (!m->symh && m->symtab && m->nsym) build_symhash(m);
+    m->alone = 1;
     if (m->switch_state_off) install_switch_page(m);
     relocs_t rl = relocs_of(m);
     unsigned nrel = rl.relr ? relr_apply(m, rl.relr, rl.relrsz, (uint64_t)m->base) : 0, nsym = 0;
@@ -1236,6 +1256,7 @@ void nro_unload_alone(module_t *m) {
     if (!svc_nro_deactivate(m)) die("NRO %s: cannot unload while a mapped stack borrows its data", m->name);
     aux_env_remove(m);
     m->alone = 0;
+    nro_reclaim_unloaded(m);
     pthread_rwlock_unlock(&g_modules_mu);
     LOG("NRO %s unloaded (it was loaded alone)", m->name);
 }
@@ -1247,6 +1268,7 @@ void nro_unload(module_t *m) {
     for (int i = 0; i < g_nloaded; i++) if (g_loaded[i] == m) { memmove(g_loaded + i, g_loaded + i + 1, (size_t)(--g_nloaded - i) * sizeof *g_loaded); break; }
     unsigned n = 0;
     for (int i = 0; i < g_nmod; i++) if (g_mod[i].loaded && !g_mod[i].alone) n += rebind(&g_mod[i], m, 0);
+    nro_reclaim_unloaded(m);
     pthread_rwlock_unlock(&g_modules_mu);
     LOG("NRO %s unloaded: %u imports that pointed into it bound again", m->name, n);
 }

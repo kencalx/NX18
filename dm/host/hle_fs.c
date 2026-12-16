@@ -22,7 +22,10 @@
 #include "dm_gov.h"
 
 // Weak fallback for host unit tests compiled without dm_copy.c; the real host links dm/gfx/nvn/dm_copy.c (DMC_OTHER = 5).
+#ifndef DM_COPY_BIG_WEAK_DEFINED
+#define DM_COPY_BIG_WEAK_DEFINED 1
 __attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
+#endif
 
 // Path-based take-overs in this file run on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury).
 // Pure handle-only / no-op hooks with tiny (< 256 B) stack frames use HLE_FORCE_DIRECT to avoid dm_bigstack_enter overhead.
@@ -2076,13 +2079,22 @@ HLE_FORCE_DIRECT("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-sr
 HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }
 HLE_FORCE_DIRECT("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLog, void) { return 0; }
 
+#ifndef DM_MOVIE_MEMORY_PRESSURE_DEFINED
+#define DM_MOVIE_MEMORY_PRESSURE_DEFINED 1
+extern void dm_movie_memory_pressure(int level) __attribute__((weak));
+__attribute__((weak)) void dm_movie_memory_pressure(int level) { (void)level; }
+#endif
+
 // Memory pressure callback from the Mac/iOS front ends: trim idle RomFS caches on all mounted images when level >= 1.
 void dm_fs_memory_pressure(int level) {
     if (level < 1) return;
 #ifdef DM_ZSTD
     dm_zstd_bump_trim_gen();
+    size_t zfreed = dm_zstd_tls_trim_all();
     dm_zstd_tls_trim_self();
+    (void)zfreed;
 #endif
+    dm_movie_memory_pressure(level);
     int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
     size_t freed = 0;
     for (int i = 0; i < nmnt && i < MAX_MOUNT; i++) {

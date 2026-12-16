@@ -48,6 +48,7 @@ __attribute__((weak)) uint32_t nvn_hyper_gov_pkg_hash32(void) { return 0u; }
 __attribute__((weak)) void nvn_hyper_gov_trim(int level) { (void)level; }
 __attribute__((weak)) void mtl_gov_request_trim(int tier) { (void)tier; }
 __attribute__((weak)) void dm_uemalloc_trim(int level) { (void)level; }
+__attribute__((weak)) void dm_movie_memory_pressure(int level) { (void)level; }
 __attribute__((weak)) uint64_t dm_guest_file_trim_urgent(int urgent) {
     (void)urgent;
     return dm_guest_file_trim ? dm_guest_file_trim() : 0u;
@@ -179,6 +180,12 @@ static struct gov_state {
     uint32_t shield_active_prev;
     uint32_t shields_fired;
     uint32_t heartbeats;
+
+    // Phase 5 timing, escalation, sticky OS pressure, and lifecycle pause state (Wave 58).
+    uint64_t prev_tick_ns;
+    uint32_t last_trim_tier;
+    uint32_t os_mp_hold_ticks;
+    uint32_t lifecycle_paused;
 } g_gov
 #if defined(__APPLE__)
     = { .lock = OS_UNFAIR_LOCK_INIT };
@@ -616,6 +623,10 @@ void dm_gov_reset_state(void) {
     g_gov.shield_active_prev = 0u;
     g_gov.shields_fired = 0u;
     g_gov.heartbeats = 0u;
+    g_gov.prev_tick_ns = 0u;
+    g_gov.last_trim_tier = 0u;
+    g_gov.os_mp_hold_ticks = 0u;
+    g_gov.lifecycle_paused = 0u;
 
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.spin_q8, 0, memory_order_relaxed);
@@ -669,7 +680,19 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_telem_line_.ndve_ane_inflight, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.movie_active, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, 0u, memory_order_relaxed);
     gov_unlock();
+}
+
+void dm_gov_note_lifecycle_pause(int paused) {
+    gov_lock();
+    g_gov.lifecycle_paused = paused ? 1u : 0u;
+    g_gov.prev_footprint_mb = 0u;
+    g_gov.prev_tick_ns = 0u;
+    atomic_store_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 0u, memory_order_relaxed);
+    gov_unlock();
+    if (paused) dm_gov_flush_cache(0);
 }
 
 void dm_gov_flush_cache(int sync) {
@@ -780,10 +803,18 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t underrun_delta = (cur_au >= g_gov.prev_audio_underruns) ? (cur_au - g_gov.prev_audio_underruns) : cur_au;
     g_gov.prev_audio_underruns = cur_au;
 
-    int32_t fp_slope_mb = (g_gov.prev_footprint_mb > 0u && s->footprint_mb > 0u)
-                              ? ((int32_t)s->footprint_mb - (int32_t)g_gov.prev_footprint_mb)
-                              : 0;
-    float delta_fp_mb = (float)fp_slope_mb;
+    // Normalize footprint slope and streaming rate deltas by actual elapsed tick interval (250 ms = 1.0 tick).
+    float dt_ticks = 1.0f;
+    if (g_gov.prev_tick_ns > 0u && s->now_ns > g_gov.prev_tick_ns) {
+        dt_ticks = gov_clampf((float)(s->now_ns - g_gov.prev_tick_ns) / 250000000.0f, 0.25f, 8.0f);
+    }
+    if (s->now_ns > 0u) g_gov.prev_tick_ns = s->now_ns;
+
+    int32_t raw_fp_slope_mb = (g_gov.prev_footprint_mb > 0u && s->footprint_mb > 0u)
+                                  ? ((int32_t)s->footprint_mb - (int32_t)g_gov.prev_footprint_mb)
+                                  : 0;
+    float delta_fp_mb = (float)raw_fp_slope_mb / dt_ticks;
+    int32_t fp_slope_mb = (int32_t)lroundf(delta_fp_mb);
     if (s->footprint_mb > 0u) g_gov.prev_footprint_mb = s->footprint_mb;
     atomic_store_explicit(&dm_gov_telem_line_.fp_slope_mb, fp_slope_mb, memory_order_relaxed);
     if (s->avail_mb > 0u) {
@@ -809,6 +840,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t zstd_kb_delta = (cur_zkb >= g_gov.prev_zstd_kb) ? (cur_zkb - g_gov.prev_zstd_kb) : cur_zkb;
     g_gov.prev_zstd_kb = cur_zkb;
 
+    uint32_t upload_kb_rate = (dt_ticks > 1.5f) ? (uint32_t)lroundf((float)upload_kb_delta / dt_ticks) : upload_kb_delta;
+    uint32_t zstd_kb_rate   = (dt_ticks > 1.5f) ? (uint32_t)lroundf((float)zstd_kb_delta / dt_ticks) : zstd_kb_delta;
+
     uint32_t hitch_gap_100us = atomic_exchange_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 0u, memory_order_relaxed);
 
@@ -819,6 +853,22 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t os_mp = atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed);
     uint32_t movie_on = atomic_load_explicit(&dm_gov_telem_line_.movie_active, memory_order_relaxed);
 
+    // Sticky OS memory pressure hold (5 s = 20 ticks; cleared early on DISPATCH_MEMORYPRESSURE_NORMAL).
+    if (os_mp >= 1u) {
+        g_gov.os_mp_hold_ticks = 20u;
+        atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, 1u, memory_order_relaxed);
+    } else if (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) == 0u) {
+        g_gov.os_mp_hold_ticks = 0u;
+    } else if (g_gov.os_mp_hold_ticks > 0u) {
+        g_gov.os_mp_hold_ticks--;
+        if (g_gov.os_mp_hold_ticks == 0u) {
+            atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, 0u, memory_order_relaxed);
+        }
+    } else {
+        atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, 0u, memory_order_relaxed);
+    }
+    int os_mp_eff = (os_mp >= 1u) || (g_gov.os_mp_hold_ticks > 0u);
+
     uint32_t period_100us = (target_fps > 1.0f) ? (uint32_t)(10000.0f / target_fps) : 167u;
 
     // Hard Safety Supremacy Gate for Traversal / Compile-Storm Hitch Shield.
@@ -827,11 +877,11 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                       !(s->avail_mb > 0u && s->avail_mb < 1800u) &&
                       (fp_slope_mb < 64) &&
                       (s->acq_dem_delta == 0u) &&
-                      (os_mp == 0u);
+                      (!os_mp_eff);
     int compile_storm = (pso_delta >= 2u) || (pso_inflight > 0u);
     int burst_trigger = compile_storm ||
-                        (upload_kb_delta >= 8192u) ||
-                        (zstd_kb_delta >= 2048u) ||
+                        (upload_kb_rate >= 8192u) ||
+                        (zstd_kb_rate >= 2048u) ||
                         (period_100us > 0u && hitch_gap_100us >= (uint32_t)(1.35f * (float)period_100us));
 
     uint32_t shield_flags = 0u;
@@ -885,7 +935,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     } else {
         ch[13] = gov_clampf(0.25f * (float)(ah_ane + ndve_ane + (tex_ane > 0u ? 1u : 0u)) +
                             0.25f * fminf(1.0f, (float)pso_delta / 4.0f) +
-                            0.25f * fminf(1.0f, (float)zstd_kb_delta / 4096.0f) +
+                            0.25f * fminf(1.0f, (float)zstd_kb_rate / 4096.0f) +
                             0.25f * fminf(1.0f, (float)spin_waste_us / 25000.0f), 0.0f, 1.0f);
     }
     ch[14] = gov_clampf((drs_scale - 0.5f) / 0.5f, 0.0f, 1.0f);
@@ -911,10 +961,11 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         }
     }
 
-    // Zero-Hz Cold-Bypass State Machine (blocked while Hitch Shield burst_hold, OS memory pressure, or active loading).
+    // Zero-Hz Cold-Bypass State Machine (blocked while Hitch Shield burst_hold, OS memory pressure, FMV, or active loading).
     int is_cold = (th == 0) &&
                   (lp == 0) &&
-                  (os_mp == 0u) &&
+                  (!os_mp_eff) &&
+                  (movie_on == 0u) &&
                   (!t_gov_in_heartbeat || (th == 0 && lp == 0 && (s->avail_mb == 0u || s->avail_mb >= 2450u) &&
                                            zstd_kb_delta == 0u && pso_delta == 0u && upload_kb_delta == 0u)) &&
                   (gpu_busy < 0.55f) &&
@@ -1051,13 +1102,18 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.audio_relief_ticks = NX_GOV_AUDIO_RELIEF_TICKS;
     }
 
-    if (!g_gov.reward_ema_init) {
-        g_gov.reward_ema = reward;
-        g_gov.reward_ema_init = 1u;
-    } else {
-        g_gov.reward_ema = 0.90f * g_gov.reward_ema + 0.10f * reward;
+    // Isolate online RLS state from synthetic 0-FPS heartbeats and pre-rendered FMV cutscenes.
+    int rls_isolate = (t_gov_in_heartbeat != 0) || (movie_on != 0u);
+    float r_adv = 0.0f;
+    if (!rls_isolate) {
+        if (!g_gov.reward_ema_init) {
+            g_gov.reward_ema = reward;
+            g_gov.reward_ema_init = 1u;
+        } else {
+            g_gov.reward_ema = 0.90f * g_gov.reward_ema + 0.10f * reward;
+        }
+        r_adv = gov_clampf(reward - g_gov.reward_ema, -2.0f, 2.0f);
     }
-    float r_adv = gov_clampf(reward - g_gov.reward_ema, -2.0f, 2.0f);
 
     // Instant Rollback Shield for online diagonal-RLS head.
     float online_norm = gov_w_norm(g_gov.W_online);
@@ -1066,7 +1122,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                     (underrun_delta > 0u) ||
                     (target_fps > 1.0f && fps < 0.94f * target_fps);
     int rolled_back = 0;
-    if (bad_event && online_norm > 0.0f) {
+    if (!rls_isolate && bad_event && online_norm > 0.0f) {
         memset(g_gov.W_online, 0, sizeof g_gov.W_online);
         gov_reset_pdiag();
         memset(g_gov.elig_valid, 0, sizeof g_gov.elig_valid);
@@ -1079,7 +1135,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
 
     // Online Per-Title Diagonal-Covariance RLS Update (500 ms delayed eligibility).
     uint32_t eslot = g_gov.elig_pos & (NX_GOV_ELIG_DEPTH - 1u);
-    if (!rolled_back) {
+    if (!rls_isolate && !rolled_back) {
         if (g_gov.online_pause_ticks > 0u) {
             g_gov.online_pause_ticks--;
         } else if (g_gov.elig_valid[eslot]) {
@@ -1167,8 +1223,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         du[i] = gov_clampf(acc, -0.25f, 0.25f);
     }
 
-    // Record current (z, du) into 2-tick delayed eligibility slot unless paused.
-    if (!rolled_back && g_gov.online_pause_ticks == 0u) {
+    // Record current (z, du) into 2-tick delayed eligibility slot unless isolated or paused.
+    if (!rls_isolate && !rolled_back && g_gov.online_pause_ticks == 0u) {
         memcpy(g_gov.elig_z[eslot], z, sizeof z);
         memcpy(g_gov.elig_du[eslot], du, sizeof du);
         g_gov.elig_valid[eslot] = 1u;
@@ -1198,6 +1254,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
 
     // Deterministic Safety Shield + Asymmetric Slew-Rate Clamps.
     int survival = (th >= 3) || (lp != 0) || (s->avail_mb > 0u && s->avail_mb < 1228u);
+    int fmv_eco  = (movie_on != 0u) && !survival && (th < 2);
 
     if (!g_gov.slew_init) {
         g_gov.drs_delta_pm = 0;
@@ -1208,17 +1265,20 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.slew_init = 1;
     }
 
-    int drs_cool_ok = (th == 0) &&
+    int drs_cool_ok = (!t_gov_in_heartbeat) &&
+                      (th == 0) &&
                       (lp == 0) &&
                       (s->acq_dem_delta == 0u) &&
                       (present_margin_ms >= 1.5f) &&
                       (target_fps <= 0.1f || fps >= 0.98f * target_fps) &&
                       (pclk_max_ghz <= 0.1f || pclk_ghz >= 0.80f * pclk_max_ghz) &&
                       (gpu_dvfs_ratio < 1.35f);
-    if (drs_cool_ok) {
-        if (g_gov.drs_up_cool_ticks < 10000u) g_gov.drs_up_cool_ticks++;
-    } else {
-        g_gov.drs_up_cool_ticks = 0u;
+    if (!t_gov_in_heartbeat) {
+        if (drs_cool_ok) {
+            if (g_gov.drs_up_cool_ticks < 10000u) g_gov.drs_up_cool_ticks++;
+        } else {
+            g_gov.drs_up_cool_ticks = 0u;
+        }
     }
 
     // 1. drs_delta_pm in [-130..+70]: fast step-down <= 45/tick; 4 cool ticks before step-up <= 20/tick.
@@ -1253,6 +1313,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int burst_boost = ((shield_flags & NX_GOV_SHIELD_BURST_BOOST) != 0u) && shield_safe;
     if (burst_boost && rt_boost_ok && tgt_rt < 15) tgt_rt = 15;
     if (!rt_boost_ok && tgt_rt > 0) tgt_rt = 0;
+    if (fmv_eco && fps_ok > 0.5f && s->rt_over_delta == 0u && underrun_delta == 0u && tgt_rt > -12) {
+        tgt_rt = -12;
+    }
 
     int32_t rt_out = g_gov.rt_delta_pct;
     if (survival) {
@@ -1279,7 +1342,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     rt_out = gov_clampi(rt_out, -25, 20);
     g_gov.rt_delta_pct = rt_out;
 
-    // 3. spin_q8 in [0..256]: capped <= 64 at th==1, 0 at th>=2 or low_power; tapers down as u[2] rises.
+    // 3. spin_q8 in [0..256]: capped <= 64 at th==1, 0 at th>=2 or low_power; FMV eco caps tgt<=48 & out<=64.
     float t2 = gov_clampf((u[2] + 1.0f) * 0.5f, 0.0f, 1.0f);
     int32_t tgt_spin = gov_clampi((int32_t)lroundf(256.0f * (1.0f - t2)), 0, 256);
     int32_t spin_out = g_gov.spin_q8;
@@ -1287,6 +1350,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         spin_out = 0;
     } else {
         if (th == 1 && tgt_spin > 64) tgt_spin = 64;
+        if (fmv_eco && tgt_spin > 48) tgt_spin = 48;
         if (tgt_spin < spin_out) {
             int32_t drop = spin_out - tgt_spin;
             if (drop > 64) drop = 64;
@@ -1297,14 +1361,15 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             spin_out += rise;
         }
         if (th == 1 && spin_out > 64) spin_out = 64;
+        if (fmv_eco && spin_out > 64) spin_out = 64;
     }
     spin_out = gov_clampi(spin_out, 0, 256);
     g_gov.spin_q8 = spin_out;
 
-    // 4. poll_ns in [0..3000]: 0 at th>=1 or low_power; tapers smoothly by u[2].
+    // 4. poll_ns in [0..3000]: 0 at th>=1, low_power, or FMV eco; tapers smoothly by u[2].
     int32_t tgt_poll = gov_clampi((int32_t)lroundf(3000.0f * (1.0f - t2)), 0, 3000);
     int32_t poll_out = g_gov.poll_ns;
-    if (th >= 1 || lp || survival || s->acq_dem_delta > 0u) {
+    if (th >= 1 || lp || survival || s->acq_dem_delta > 0u || fmv_eco) {
         poll_out = 0;
     } else if (tgt_poll < poll_out) {
         int32_t drop = poll_out - tgt_poll;
@@ -1336,12 +1401,15 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     rescue_out = gov_clampi(rescue_out, NX_GOV_RESCUE_MIN_NS, NX_GOV_RESCUE_SURVIVAL_NS);
     g_gov.rescue_ns = rescue_out;
 
-    // 6. rec_free_cap: 16 when avail_mb < 1900, 32 when < 2300 (or survival), else 64.
+    // 6. rec_free_cap: 16 when avail_mb < 1900, 32 when < 2300 (or survival), <= 24 during FMV eco, else 64.
     int32_t rec_cap = 64;
     if (s->avail_mb > 0u && s->avail_mb < 1900u) {
         rec_cap = 16;
     } else if ((s->avail_mb > 0u && s->avail_mb < 2300u) || survival) {
         rec_cap = 32;
+    }
+    if (fmv_eco && rec_cap > 24) {
+        rec_cap = 24;
     }
 
     // 7. rail_flags bitmask.
@@ -1369,12 +1437,16 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                  NX_GOV_RAIL_PAUSE_TEX_ANE;
     }
 
-    // 7b. 5-client ANE admission arbiter, synthetic EDR headroom cap, and workload phase classifier (Wave 57).
+    // 7b. 5-client ANE admission arbiter, synthetic EDR headroom cap, and workload phase classifier (Wave 57/58).
     uint32_t admit = NX_GOV_ANE_ADMIT_ALL;
     if ((rails & NX_GOV_RAIL_PAUSE_TEX_ANE) ||
         (s->fg_120_active && (present_margin_ms < 2.0f || s->fg_ane_miss_delta > 0u)) ||
-        os_mp >= 1u) {
+        os_mp_eff ||
+        fmv_eco) {
         admit &= ~NX_GOV_ANE_CLIENT_TEX;
+    }
+    if (fmv_eco && !s->fg_120_active) {
+        admit &= ~NX_GOV_ANE_CLIENT_FG;
     }
     if ((rails & NX_GOV_RAIL_NDVE_STEP_ASIDE) ||
         (s->fg_120_active && s->fg_ane_miss_delta > 1u && !movie_on) ||
@@ -1393,39 +1465,51 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     } else if (th == 1) {
         edr_cap = (drs_out <= -25) ? 640u : 896u;
     }
+    if (fmv_eco && (edr_cap == 0u || edr_cap > 448u)) {
+        edr_cap = 448u;
+    }
 
     uint32_t phase;
     if (t_gov_in_heartbeat) {
         phase = (survival || th >= 2) ? NX_GOV_PHASE_THERMAL_PRECOOL : NX_GOV_PHASE_LOADING_0FPS;
-    } else if (survival || th >= 1 || drs_out <= -25) {
+    } else if (survival || th >= 2) {
         phase = NX_GOV_PHASE_THERMAL_PRECOOL;
     } else if (movie_on) {
         phase = NX_GOV_PHASE_FMV_VIDEO;
+    } else if (th >= 1 || drs_out <= -25) {
+        phase = NX_GOV_PHASE_THERMAL_PRECOOL;
     } else if (shield_flags != 0u) {
         phase = NX_GOV_PHASE_TRAVERSAL_BURST;
     } else {
         phase = NX_GOV_PHASE_STEADY_3D;
     }
 
-    // 8. Proactive non-blocking memory trim (>= 5 s cooldown), including predictive slope guard and OS pressure.
+    // 8. Proactive non-blocking memory trim (>= 5 s cooldown), with 0 ms Tier 1->2 escalation, predictive slope guard, and OS pressure.
     uint32_t trim_tier_pub = 0u;
+    uint64_t now_eff = (s->now_ns > 0u) ? s->now_ns : ((uint64_t)g_gov.evals * UINT64_C(250000000));
     int pred_trim = (s->avail_mb > 0u && s->avail_mb < 2500u && fp_slope_mb >= 24);
     if ((s->avail_mb > 0u && s->avail_mb < 2250u) || pred_trim || os_mp >= 1u) {
         uint32_t want_tier = (os_mp >= 2u || (s->avail_mb > 0u && s->avail_mb < 1830u)) ? 2u : 1u;
         trim_tier_pub = want_tier;
-        uint64_t now_eff = (s->now_ns > 0u) ? s->now_ns : ((uint64_t)g_gov.evals * UINT64_C(250000000));
-        int cooldown_ok = (g_gov.trim_epoch == 0u) ||
+        int cooldown_elapsed = (g_gov.trim_epoch == 0u) ||
+                               (now_eff >= g_gov.last_trim_ns && (now_eff - g_gov.last_trim_ns) >= NX_GOV_TRIM_COOLDOWN_NS);
+        int cooldown_ok = cooldown_elapsed ||
                           (os_mp >= 2u) ||
-                          (now_eff >= g_gov.last_trim_ns && (now_eff - g_gov.last_trim_ns) >= NX_GOV_TRIM_COOLDOWN_NS);
+                          (want_tier > g_gov.last_trim_tier);
         if (cooldown_ok) {
             g_gov.last_trim_ns = now_eff;
+            g_gov.last_trim_tier = want_tier;
             g_gov.trim_epoch++;
             g_gov.trims_fired++;
             fire_trim_tier = want_tier;
-            if (os_mp >= 1u) {
-                atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, 0u, memory_order_relaxed);
-            }
         }
+        if (os_mp >= 1u) {
+            atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, 0u, memory_order_relaxed);
+        }
+    } else if (g_gov.last_trim_tier > 0u &&
+               now_eff >= g_gov.last_trim_ns &&
+               (now_eff - g_gov.last_trim_ns) >= NX_GOV_TRIM_COOLDOWN_NS) {
+        g_gov.last_trim_tier = 0u;
     }
 
     // Atomic lock-free publication into 128 B dm_gov_ctrl_line_ (bump seq last with release).
@@ -1469,6 +1553,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         if (mtl_gov_request_trim) mtl_gov_request_trim((int)fire_trim_tier);
         if (nvn_hyper_gov_trim) nvn_hyper_gov_trim((int)fire_trim_tier);
         if (dm_uemalloc_trim) dm_uemalloc_trim((int)fire_trim_tier);
+        if (dm_movie_memory_pressure) dm_movie_memory_pressure((int)fire_trim_tier);
         if (fire_trim_tier >= 2u) {
 #if defined(__APPLE__)
             dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, gov_async_fs_trim);
@@ -1495,7 +1580,7 @@ void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t foo
     samp.target_fps = 0.0f;
     samp.pclk_ghz = 1.0f;
     samp.pclk_max_ghz = 1.0f;
-    samp.present_margin_ms = 2.0f;
+    samp.present_margin_ms = 3.5f;
     samp.drs_scale = 1.0f;
     samp.gpu_dvfs_ratio = 1.0f;
 

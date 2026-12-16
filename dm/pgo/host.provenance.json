@@ -1,12 +1,12 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "207b6917e1b31b19a3d2ef6315812cd4176f591e97ffe9e49623ca533f0b0dd9",
+ "profile_sha256": "e427b2839d75594470aef36b611e95ea1436d0617a9c684c043a5ce7e2362d6c",
  "trained": "2026-12-16",
- "source_commit": "aec503191ebc54504e5129ffdbd3ac4e89c931c1",
+ "source_commit": "1e91ebb067897abd9d9ceb65aa27e85080e41abd",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W57 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W57 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W58 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W58 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
@@ -14,5 +14,5 @@
  "synthetic_weight": 10,
  "chain": "11bca9517dae",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 57 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 57 Bowser Phase 4 zero-staleness ANE, 0-FPS loading watchdog, 5-client ANE arbiter, DRS/kick coordination, host audren/uemalloc/scheduler/guestfile diet, NVN present-margin/sweeps/PSO/MetalFX-LRU, and rec/queue/framegen/NDVE/tex_ane integrations via pgo.py train"
+ "notes": "Wave 58 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 58 Bowser Phase 5 FMV low-power & lifecycle hardening, host race/memory/media diet, Metal 4 trim/Memoryless/repeat/barrier fixes, and 256-stride zero-copy ANE + tex_ane FEAT_FP16 + zero-SFU host MSL via pgo.py train"
 }

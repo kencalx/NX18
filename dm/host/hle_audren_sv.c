@@ -33,6 +33,11 @@ int dm_pcmout_append(void *k, void *b);
 void *dm_pcmout_released(void *k);
 void dm_pcmout_wait(void *k, int ms);
 size_t dm_audren_work_size(const uint8_t *p, uint32_t revision);   // hle_audren.c: the service's work buffer budget
+#ifndef DM_HLE_CLOSE_HANDLE_DEFINED
+#define DM_HLE_CLOSE_HANDLE_DEFINED 1
+extern void hle_close_handle(uint32_t h) __attribute__((weak));
+__attribute__((weak)) void hle_close_handle(uint32_t h) { (void)h; }
+#endif
 
 enum { HDR = 0x40, BEH_IN = 0x10, BEH_OUT = 0xb0, MP_IN = 0x20, MP_OUT = 0x10, CR_IN = 0x70, V_IN = 0x170, V_OUT = 0x10, FX_IN = 0xc0, FX_OUT = 0x10, MIX_IN = 0x930,
        SINK_IN = 0x140, SINK_OUT = 0x20, PERF_IO = 0x10, PARAM = 0x34, MIXBUF = 24, FRAME_MAX = 1024, OUT_RATE = 48000, NBUF = 6 };
@@ -575,6 +580,8 @@ static void sv_close(void *ctx) {
     sv_rnd *r = ctx;
     atomic_store(&r->open, 0);
     if (r->thread) dm_guest_thread_join(r->thread);
+    if (r->ev_r) { hle_close_handle(r->ev_r); r->ev_r = 0; }
+    if (r->ev_w) { hle_close_handle(r->ev_w); r->ev_w = 0; }
     LOG("audren:u: renderer closed after %llu frames", (unsigned long long)atomic_load(&r->frames));
     free(r->voice); free(r->cr); free(r->fx); free(r->mix); free(r->sink); free(r->mb);
     pthread_mutex_destroy(&r->mu); free(r);

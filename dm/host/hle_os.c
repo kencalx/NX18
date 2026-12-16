@@ -345,7 +345,11 @@ static void clock_fast_sync_locked(int ounce_val) {
             // Set tbc_hi=1, tbc_lo=0 so entry.S computes host_ns directly from CNTVCTSS_EL0 + cntvct_off.
             uint64_t m_ns = dm_tbconv(&g_tbc, best_m);
             int64_t new_off = (int64_t)(m_ns - mid);
-            if (!cal_valid || new_off - dm_clock_fast.cntvct_off > 1000 || dm_clock_fast.cntvct_off - new_off > 1000) {
+            int64_t old_off = dm_clock_fast.cntvct_off;
+            uint64_t abs_d = (new_off >= old_off)
+                                 ? ((uint64_t)new_off - (uint64_t)old_off)
+                                 : ((uint64_t)old_off - (uint64_t)new_off);
+            if (!cal_valid || abs_d > 1000ull) {
                 dm_clock_fast.cntvct_off = new_off;
                 cal_valid = 1;
             }

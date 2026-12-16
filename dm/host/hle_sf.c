@@ -18,9 +18,17 @@
 #define SF_H0 0xd0000u   // session handles: outside the kernel handle table (0x1000 + slot, 4096 slots, hle_thread.c)
 #define SF_MAX 64
 // A session: its service's answer (sf_req, hle.h; NULL: success with zeroed output, as for olsc:u), its own state, and what to do with that state when the session closes
+#define DM_SF_CLOSE_SESSION_DEFINED 1
+#ifndef DM_HLE_CLOSE_HANDLE_DEFINED
+#define DM_HLE_CLOSE_HANDLE_DEFINED 1
+extern void hle_close_handle(uint32_t h) __attribute__((weak));
+__attribute__((weak)) void hle_close_handle(uint32_t h) { (void)h; }
+#endif
 static struct {
     char name[16];
     _Atomic int used;
+    _Atomic int closing;
+    int in_flight;
     _Atomic uint8_t domain;
     _Atomic uint64_t seen_cmd[4];   // 256-bit lock-free command bitmap: [0..1] obj == 0 (cmd 0..127), [2..3] obj != 0 (cmd 0..127)
     _Atomic uint32_t seen_hi[4];    // 4-slot lock-free CAS cache for cmd >= 128
@@ -50,13 +58,18 @@ static inline void sf_seen_clear(int i) {
 }
 static int sf_slot(uint32_t h) {
     unsigned i = h - SF_H0;
-    return i < SF_MAX && atomic_load_explicit(&g_sf[i].used, memory_order_acquire) ? (int)i : -1;
+    return i < SF_MAX &&
+           atomic_load_explicit(&g_sf[i].used, memory_order_acquire) &&
+           !atomic_load_explicit(&g_sf[i].closing, memory_order_acquire)
+               ? (int)i : -1;
 }
 static uint32_t sf_new(const char *name, int domain, sf_answer answer, void *ctx, void (*close)(void *)) {
     pthread_mutex_lock(&g_sf_mu);
     unsigned i = 0; while (i < SF_MAX && atomic_load_explicit(&g_sf[i].used, memory_order_relaxed)) i++;
     if (i == SF_MAX) die("sf: more than %d host service sessions", SF_MAX);
     strlcpy(g_sf[i].name, name, sizeof g_sf[i].name);
+    g_sf[i].in_flight = 0;
+    atomic_store_explicit(&g_sf[i].closing, 0, memory_order_relaxed);
     atomic_store_explicit(&g_sf[i].domain, (uint8_t)(domain != 0), memory_order_relaxed);
     sf_seen_clear((int)i);
     g_sf[i].answer = answer;
@@ -111,17 +124,53 @@ HLE_FORCE("_ZN2nn2sf4hipc20ConnectToHipcServiceEPNS_3svc6HandleEPKc", "connect t
     LOG("[RED] sf: the game connects to service %.8s itself, which the host does not serve", name);
     return 0xe15u;   // sm ResultNotRegistered
 }
-HLE_FORCE("_ZN2nn2sf4hipc24CloseClientSessionHandleENS_3svc6HandleE", "close a session (kernel handle) → the host session", void, h_sf_Close, uint32_t h) {
-    int i = sf_slot(h);
-    if (i < 0) { LOG("[RED] sf: CloseClientSessionHandle on %#x, not a host session", h); return; }
+void sf_close_session(uint32_t h) {
+    unsigned i = h - SF_H0;
+    void (*close_fn)(void *) = NULL;
+    void *ctx = NULL;
     pthread_mutex_lock(&g_sf_mu);
-    void (*close)(void *) = g_sf[i].close; void *ctx = g_sf[i].ctx;
-    atomic_store_explicit(&g_sf[i].used, 0, memory_order_release);
-    atomic_store_explicit(&g_sf[i].domain, 0, memory_order_relaxed);
-    sf_seen_clear(i);
-    g_sf[i].close = NULL; g_sf[i].ctx = NULL;
+    if (i >= SF_MAX ||
+        !atomic_load_explicit(&g_sf[i].used, memory_order_relaxed) ||
+        atomic_load_explicit(&g_sf[i].closing, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_sf_mu);
+        LOG("[RED] sf: CloseClientSessionHandle on %#x, not a host session", h);
+        return;
+    }
+    atomic_store_explicit(&g_sf[i].closing, 1, memory_order_release);
+    if (g_sf[i].in_flight == 0) {
+        close_fn = g_sf[i].close;
+        ctx = g_sf[i].ctx;
+        g_sf[i].close = NULL;
+        g_sf[i].ctx = NULL;
+        g_sf[i].answer = NULL;
+        atomic_store_explicit(&g_sf[i].domain, 0, memory_order_relaxed);
+        sf_seen_clear((int)i);
+        atomic_store_explicit(&g_sf[i].closing, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_sf[i].used, 0, memory_order_release);
+    }
     pthread_mutex_unlock(&g_sf_mu);
-    if (close) close(ctx);   // the session's own state ends with it (an audio renderer stops rendering)
+    if (close_fn) close_fn(ctx);   // the session's own state ends with it (an audio renderer stops rendering)
+}
+static void sf_release_in_flight(int i) {
+    void (*close_fn)(void *) = NULL;
+    void *ctx = NULL;
+    pthread_mutex_lock(&g_sf_mu);
+    if (--g_sf[i].in_flight == 0 && atomic_load_explicit(&g_sf[i].closing, memory_order_relaxed)) {
+        close_fn = g_sf[i].close;
+        ctx = g_sf[i].ctx;
+        g_sf[i].close = NULL;
+        g_sf[i].ctx = NULL;
+        g_sf[i].answer = NULL;
+        atomic_store_explicit(&g_sf[i].domain, 0, memory_order_relaxed);
+        sf_seen_clear(i);
+        atomic_store_explicit(&g_sf[i].closing, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_sf[i].used, 0, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_sf_mu);
+    if (close_fn) close_fn(ctx);
+}
+HLE_FORCE("_ZN2nn2sf4hipc24CloseClientSessionHandleENS_3svc6HandleE", "close a session (kernel handle) → the host session", void, h_sf_Close, uint32_t h) {
+    sf_close_session(h);
 }
 // Control requests: the pointer buffer is the server's receive buffer for X descriptors (none: the host reads them in place), the domain conversion makes the session's object 1, a duplicate
 // is a new session to the same object
@@ -138,7 +187,9 @@ HLE_FORCE("_ZN2nn2sf4hipc6client22ConvertSessionToDomainEPNS0_4cmif18CmifDomainO
 HLE_FORCE("_ZN2nn2sf4hipc6client16DuplicateSessionEPNS_3svc6HandleES4_", "control request: clone a session → a new host session to the same service", Result, h_sf_Dup, uint32_t *out, uint32_t h) {
     unsigned idx = h - SF_H0;
     pthread_mutex_lock(&g_sf_mu);
-    if (idx >= SF_MAX || !atomic_load_explicit(&g_sf[idx].used, memory_order_relaxed)) {
+    if (idx >= SF_MAX ||
+        !atomic_load_explicit(&g_sf[idx].used, memory_order_relaxed) ||
+        atomic_load_explicit(&g_sf[idx].closing, memory_order_relaxed)) {
         pthread_mutex_unlock(&g_sf_mu);
         LOG("[RED] sf: DuplicateSession on %#x, not a host session", h);
         return RES_FAIL;
@@ -160,34 +211,54 @@ HLE_FORCE("_ZN2nn2sf4hipc6client18DuplicateSessionExEPNS_3svc6HandleES4_j", "con
 // copied and moved handles) and the descriptors, then the data words, whose CMIF part starts 16-byte aligned to the buffer. X descriptors are 2 words {index:6, address 36..41:6, address
 // 32..35:4, size:16; address low}, A / B / W 3 words {size low; address low; mode:2, address 36..57:22, size 32..35:4, address 32..35:4}
 static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) { return lo | (uint64_t)mid4 << 32 | (uint64_t)hi << 36; }
+static int sf_acquire_in_flight(uint32_t h, char sname[16], uint8_t *is_dom, sf_answer *answer, void **sctx) {
+    unsigned idx = h - SF_H0;
+    if (idx >= SF_MAX) return -1;
+    pthread_mutex_lock(&g_sf_mu);
+    if (!atomic_load_explicit(&g_sf[idx].used, memory_order_relaxed) ||
+        atomic_load_explicit(&g_sf[idx].closing, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_sf_mu);
+        return -1;
+    }
+    memcpy(sname, g_sf[idx].name, 16);
+    sname[15] = '\0';
+    *is_dom = atomic_load_explicit(&g_sf[idx].domain, memory_order_acquire);
+    *answer = g_sf[idx].answer;
+    *sctx = g_sf[idx].ctx;
+    g_sf[idx].in_flight++;
+    pthread_mutex_unlock(&g_sf_mu);
+    return (int)idx;
+}
 HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request on a session (svcSendSyncRequest) → answered by the host for its sessions", Result, h_sf_Send,
           uint32_t h, uint32_t *m, uint64_t size) {
-    int i = sf_slot(h);
-    if (i < 0 || !m || size < 0x40) { LOG("[RED] sf: SendSyncRequest on %#x (%llu bytes), not a host session", h, (unsigned long long)size); return 0xe401u; }   // kernel ResultInvalidHandle
     char sname[16];
-    memcpy(sname, g_sf[i].name, sizeof sname);
-    sname[sizeof sname - 1] = '\0';
-    uint8_t is_dom = atomic_load_explicit(&g_sf[i].domain, memory_order_acquire);
-    sf_answer answer = g_sf[i].answer;
-    void *sctx = g_sf[i].ctx;
+    uint8_t is_dom = 0;
+    sf_answer answer = NULL;
+    void *sctx = NULL;
+    int i = (m && size >= 0x40) ? sf_acquire_in_flight(h, sname, &is_dom, &answer, &sctx) : -1;
+    if (i < 0) {
+        LOG("[RED] sf: SendSyncRequest on %#x (%llu bytes), not a host session", h, (unsigned long long)size);
+        return 0xe401u;   // kernel ResultInvalidHandle
+    }
+    Result ret = RES_OK;
     uint8_t *base = (uint8_t *)m;
     unsigned type = m[0] & 0xffff, nx = m[0] >> 16 & 15, na = m[0] >> 20 & 15, nb = m[0] >> 24 & 15, nw = m[0] >> 28 & 15, ndw = m[1] & 0x3ff;
     sf_req q; memset(&q, 0, sizeof q);
     size_t max_w = (size < 0x1000 ? (size_t)size : 0x1000u) / 4, used_w = 2;
     uint32_t *p = m + 2;
     if (m[1] >> 31) {   // special header: process ID, copied and moved handles
-        if (used_w + 1 > max_w) { LOG("[RED] sf: %s: special header truncated", sname); return 0xe401u; }
+        if (used_w + 1 > max_w) { LOG("[RED] sf: %s: special header truncated", sname); ret = 0xe401u; goto out; }
         uint32_t sh = *p++; used_w++;
         unsigned ncopy = sh >> 1 & 15, nmove = sh >> 5 & 15;
         size_t sp_w = (size_t)((sh & 1) ? 2u : 0u) + ncopy + nmove;
-        if (used_w + sp_w > max_w) { LOG("[RED] sf: %s: special header (%zu words) exceeds %llu bytes", sname, used_w + sp_w, (unsigned long long)size); return 0xe401u; }
+        if (used_w + sp_w > max_w) { LOG("[RED] sf: %s: special header (%zu words) exceeds %llu bytes", sname, used_w + sp_w, (unsigned long long)size); ret = 0xe401u; goto out; }
         used_w += sp_w;
         if (sh & 1) p += 2;
         for (unsigned k = 0; k < ncopy; k++, p++) if (q.ncopy < 4) q.copy[q.ncopy++] = *p;
         for (unsigned k = 0; k < nmove; k++, p++) if (q.nmove < 4) q.move[q.nmove++] = *p;
     }
     size_t desc_w = (size_t)nx * 2 + (size_t)(na + nb + nw) * 3;
-    if (used_w + desc_w > max_w) { LOG("[RED] sf: %s: descriptors (%zu words) exceed %llu bytes", sname, used_w + desc_w, (unsigned long long)size); return 0xe401u; }
+    if (used_w + desc_w > max_w) { LOG("[RED] sf: %s: descriptors (%zu words) exceed %llu bytes", sname, used_w + desc_w, (unsigned long long)size); ret = 0xe401u; goto out; }
     for (unsigned k = 0; k < nx; k++, p += 2)
         if (q.nx < 4) { q.x[q.nx].p = (uint8_t *)(uintptr_t)sf_desc_addr(p[1], p[0] >> 12 & 15, p[0] >> 6 & 63); q.x[q.nx++].size = p[0] >> 16; }
     for (unsigned k = 0; k < na + nb + nw; k++, p += 3) {
@@ -198,7 +269,7 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
     size_t data = (size_t)((uint8_t *)p - base), cm = (data + 15) & ~(size_t)15;
     int dom = is_dom && (type == 4 || type == 6);
     size_t hin = cm + (dom ? 16 : 0);
-    if (hin + 16 > size || data + (uint64_t)ndw * 4 > size) { LOG("[RED] sf: %s: request of %u data words does not fit %llu bytes", sname, ndw, (unsigned long long)size); return 0xe401u; }
+    if (hin + 16 > size || data + (uint64_t)ndw * 4 > size) { LOG("[RED] sf: %s: request of %u data words does not fit %llu bytes", sname, ndw, (unsigned long long)size); ret = 0xe401u; goto out; }
     unsigned dtype = 1; uint32_t obj = 0;
     if (dom) { dtype = base[cm]; memcpy(&obj, base + cm + 4, 4); }
     uint32_t magic = *(uint32_t *)(base + hin), ver = *(uint32_t *)(base + hin + 4), cmd = *(uint32_t *)(base + hin + 8);
@@ -210,17 +281,17 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
         __atomic_store_n(&trace, tr, __ATOMIC_RELAXED);
     }
     if (tr) { char hx[3 * 0x80 + 1] = ""; for (unsigned k = 0; k < 0x80 && k < size; k++) snprintf(hx + 3 * k, 4, "%02x ", base[k]); LOG("sf: %s request: %s", sname, hx); }
-    if (type == 2) return 0xf601u;   // HIPC Close: the session ends, and the kernel answers the closed-session result (SDK 21's client sends one for a session it is done with: Star Fox's camera session)
-    if (type != 4 && type != 6) { LOG("[RED] sf: %s: HIPC message type %u not served", sname, type); return 0xe401u; }
-    if (dtype == 2) { memset(base, 0, 16); return RES_OK; }   // a domain object closed: nothing to answer
-    if (magic != 0x49434653) { LOG("[RED] sf: %s: request without SFCI (%#x)", sname, magic); return 0xe401u; }
+    if (type == 2) { ret = 0xf601u; goto out; }   // HIPC Close: the session ends, and the kernel answers the closed-session result (SDK 21's client sends one for a session it is done with: Star Fox's camera session)
+    if (type != 4 && type != 6) { LOG("[RED] sf: %s: HIPC message type %u not served", sname, type); ret = 0xe401u; goto out; }
+    if (dtype == 2) { memset(base, 0, 16); ret = RES_OK; goto out; }   // a domain object closed: nothing to answer
+    if (magic != 0x49434653) { LOG("[RED] sf: %s: request without SFCI (%#x)", sname, magic); ret = 0xe401u; goto out; }
     size_t end_in = data + ndw * 4;
     q.cmd = cmd & 0xffff; q.object = obj; q.in = base + hin + 16; q.in_len = end_in > hin + 16 ? end_in - hin - 16 : 0; q.ctx = sctx;
     int first = 0;
     if (cmd < 128u) {
-        unsigned idx = (obj == 0 ? 0u : 128u) + (cmd & 127u);
-        unsigned w = idx >> 6;
-        uint64_t bit = 1ull << (idx & 63u);
+        unsigned bidx = (obj == 0 ? 0u : 128u) + (cmd & 127u);
+        unsigned w = bidx >> 6;
+        uint64_t bit = 1ull << (bidx & 63u);
         if ((atomic_load_explicit(&g_sf[i].seen_cmd[w], memory_order_relaxed) & bit) == 0) {
             uint64_t prev = atomic_fetch_or_explicit(&g_sf[i].seen_cmd[w], bit, memory_order_relaxed);
             first = (prev & bit) == 0;
@@ -241,7 +312,19 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
         }
     }
     Result res = answer ? answer(&q) : RES_OK;
-    if (q.out_move && dom) { LOG("[RED] sf: %s: command %u returns an object in a domain, which the host does not serve", sname, q.cmd); q.out_move = 0; res = 0xe401u; }
+    if (q.out_move && dom) {
+        LOG("[RED] sf: %s: command %u returns an object in a domain, which the host does not serve", sname, q.cmd);
+        sf_close_session(q.out_move);
+        q.out_move = 0;
+        if (q.out_copy) {
+            hle_close_handle(q.out_copy);
+            q.out_copy = 0;
+        }
+        res = 0xe401u;
+    } else if (res != RES_OK) {
+        if (q.out_move) { sf_close_session(q.out_move); q.out_move = 0; }
+        if (q.out_copy) { hle_close_handle(q.out_copy); q.out_copy = 0; }
+    }
     if (first || tr) LOG("sf: %s object %u command %u (%u data words in): %s%s%s", sname, obj, cmd, ndw, res ? "fails" : answer ? "success" : "success, zeroed output",
                          q.out_copy ? ", a copied handle" : "", q.out_move ? ", a moved session" : "");
     // The response: no descriptors. The special header (its handle counts) and the handles come right after the HIPC header, when there are any; the CMIF part starts at the next
@@ -254,5 +337,7 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
     size_t out = ((dw + 15) & ~(size_t)15) + (dom ? 16 : 0);
     uint32_t *o = (uint32_t *)(base + out); o[0] = 0x4f434653; o[1] = ver; o[2] = res; o[3] = 0;   // "SFCO"; a domain's out-object count before it stays 0
     if (!res && q.out_len) memcpy(base + out + 16, q.out, q.out_len <= sizeof q.out && out + 16 + q.out_len <= end ? q.out_len : 0);
-    return RES_OK;
+out:
+    sf_release_in_flight(i);
+    return ret;
 }

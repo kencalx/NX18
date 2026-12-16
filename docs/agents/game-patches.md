@@ -371,7 +371,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0xc5ab8c`: queue pop: ldr x8, [x19] → dmb ishld (after the tail load; w8 = head)
   - cut `+0xc5ab94`: queue pop: ldr w9, [x19, #0x1c] (the head again) → and x9, x8, #0xffff
   - cut `+0xc5ab98`: queue pop: and x9, x9, #0xffff → ldr x8, [x19] (the ring; then ldr x8, [x8, x9, lsl #3]: the item)
-  - host [hle_uemalloc.c:51](../../dm/host/hle_uemalloc.c#L51): Unreal's allocator on a host malloc zone
+  - host [hle_uemalloc.c:52](../../dm/host/hle_uemalloc.c#L52): Unreal's allocator on a host malloc zone
 
 ### Bayonetta Origins: Cereza and the Lost Demon
 
@@ -997,7 +997,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
   - render scale stub (the launcher offers DM_RENDER_SCALE)
   - launcher capabilities: CAMERA_ASPECT
-  - host [loader.c:716](../../dm/host/loader.c#L716): build check
+  - host [loader.c:717](../../dm/host/loader.c#L717): build check
 
 ### The Legend of Zelda: Link's Awakening
 
@@ -1106,7 +1106,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `host`**, rendering, kept: only the builds whose camera stubs were checked publish the ratio, checked: t_aspect (loader): key, build gate, Ultrawide and screen conditions, acknowledgement, bounds: Ultrawide's camera: the builds whose camera stubs read and acknowledge the host's ratio (loader.c). The fixups table's CAMERA_ASPECT could say it alone; the build check keeps an older rewrite or another build from being handed a ratio
 
 - **1.4.3 `main`** `277178b7…` ([patches.py:438](../../dm/games/0100F2C0115B6000/patches.py#L438))
-  - host [loader.c:716](../../dm/host/loader.c#L716): build check
+  - host [loader.c:717](../../dm/host/loader.c#L717): build check
 - **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`)
 
 ### Tomodachi Life: Living the Dream

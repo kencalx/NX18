@@ -67,6 +67,8 @@ typedef struct {
     const void *in_ptr;
     void *out_ptr;
     size_t out_backing_bytes;
+    uint32_t in_row_stride;
+    uint32_t out_row_stride;
     int can_zc;
     int in_shape[4];
     int out_shape[4];
@@ -408,8 +410,10 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
 static int ane_eval_f16_impl(nvn_ane_model_t *m,
                              const void *in_f16,
                              const int in_shape[4],
+                             uint32_t in_row_stride,
                              void *out_f16,
                              const int out_shape[4],
+                             uint32_t out_row_stride,
                              size_t out_backing_bytes,
                              int *out_was_zc) {
     if (out_was_zc) *out_was_zc = 0;
@@ -417,11 +421,16 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
     for (int i = 0; i < 4; i++) {
         if (in_shape[i] <= 0 || out_shape[i] <= 0) return 0;
     }
+    const uint32_t in_rs = in_row_stride ? in_row_stride : (uint32_t)in_shape[3];
+    const uint32_t out_rs = out_row_stride ? out_row_stride : (uint32_t)out_shape[3];
+    if (in_rs < (uint32_t)in_shape[3] || out_rs < (uint32_t)out_shape[3]) return 0;
     const size_t out_bytes = (size_t)out_shape[0] * (size_t)out_shape[1] *
-                             (size_t)out_shape[2] * (size_t)out_shape[3] * 2u;
+                             (size_t)out_shape[2] * (size_t)out_rs * 2u;
+    const int out_row_aligned = (((size_t)out_rs * 2u) % 64u) == 0u;
     const int can_zc = (((uintptr_t)out_f16 & 63u) == 0u) &&
                        (out_backing_bytes >= 64u) &&
-                       (out_backing_bytes >= out_bytes);
+                       (out_backing_bytes >= out_bytes) &&
+                       ((out_rs == (uint32_t)out_shape[3]) || out_row_aligned);
 
     @autoreleasepool {
         os_unfair_lock_lock(&m->lk);
@@ -431,6 +440,7 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
         for (int i = 0; i < NVN_ANE_SLOT_CACHE; i++) {
             nvn_ane_cached_io_t *c = &m->cache[i];
             if (c->feat && c->in_ptr == in_f16 && c->out_ptr == out_f16 &&
+                c->in_row_stride == in_rs && c->out_row_stride == out_rs &&
                 c->can_zc == can_zc &&
                 !memcmp(c->in_shape, in_shape, sizeof c->in_shape) &&
                 !memcmp(c->out_shape, out_shape, sizeof c->out_shape)) {
@@ -443,9 +453,9 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
         if (!feat) {
             NSArray<NSNumber *> *ish = @[@(in_shape[0]), @(in_shape[1]), @(in_shape[2]), @(in_shape[3])];
             NSArray<NSNumber *> *ist = @[
-                @((NSInteger)in_shape[1] * in_shape[2] * in_shape[3]),
-                @((NSInteger)in_shape[2] * in_shape[3]),
-                @(in_shape[3]), @1
+                @((NSInteger)in_shape[1] * in_shape[2] * (NSInteger)in_rs),
+                @((NSInteger)in_shape[2] * (NSInteger)in_rs),
+                @((NSInteger)in_rs), @1
             ];
             NSError *e = nil;
             MLMultiArray *in_arr = [(MLMultiArray *)[(id<NvnAneAllocMeta>)g_cls_MLMultiArray alloc] initWithDataPointer:(void *)in_f16
@@ -496,9 +506,9 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             if (backing_ptr) {
                 NSArray<NSNumber *> *osh = @[@(out_shape[0]), @(out_shape[1]), @(out_shape[2]), @(out_shape[3])];
                 NSArray<NSNumber *> *ost = @[
-                    @((NSInteger)out_shape[1] * out_shape[2] * out_shape[3]),
-                    @((NSInteger)out_shape[2] * out_shape[3]),
-                    @(out_shape[3]), @1
+                    @((NSInteger)out_shape[1] * out_shape[2] * (NSInteger)out_rs),
+                    @((NSInteger)out_shape[2] * (NSInteger)out_rs),
+                    @((NSInteger)out_rs), @1
                 ];
                 out_arr = [(MLMultiArray *)[(id<NvnAneAllocMeta>)g_cls_MLMultiArray alloc] initWithDataPointer:backing_ptr
                                                                             shape:osh
@@ -513,6 +523,8 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             slot->in_ptr = in_f16;
             slot->out_ptr = out_f16;
             slot->out_backing_bytes = out_backing_bytes;
+            slot->in_row_stride = in_rs;
+            slot->out_row_stride = out_rs;
             slot->can_zc = can_zc;
             memcpy(slot->in_shape, in_shape, sizeof slot->in_shape);
             memcpy(slot->out_shape, out_shape, sizeof slot->out_shape);
@@ -533,6 +545,51 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             if (res && cached) {
                 cached->opts = plain;
                 cached->out_arr = nil;
+            }
+        }
+        if (!res && in_rs != (uint32_t)in_shape[3]) {
+            // Defensive fallback if CoreML rejects strided input MLMultiArray: pack rows contiguously and retry.
+            const size_t in_packed_bytes = (size_t)in_shape[0] * (size_t)in_shape[1] *
+                                           (size_t)in_shape[2] * (size_t)in_shape[3] * 2u;
+            void *in_tmp = NULL;
+            if (posix_memalign(&in_tmp, 64u, in_packed_bytes < 64u ? 64u : in_packed_bytes) == 0 && in_tmp) {
+                const uint16_t *isrc = (const uint16_t *)in_f16;
+                uint16_t *idst = (uint16_t *)in_tmp;
+                const size_t n_rows = (size_t)in_shape[0] * (size_t)in_shape[1] * (size_t)in_shape[2];
+                const size_t w_el = (size_t)in_shape[3];
+                for (size_t r = 0; r < n_rows; r++) {
+                    memcpy(idst + r * w_el, isrc + r * (size_t)in_rs, w_el * 2u);
+                }
+                NSArray<NSNumber *> *ish = @[@(in_shape[0]), @(in_shape[1]), @(in_shape[2]), @(in_shape[3])];
+                NSArray<NSNumber *> *ist_p = @[
+                    @((NSInteger)in_shape[1] * in_shape[2] * in_shape[3]),
+                    @((NSInteger)in_shape[2] * in_shape[3]),
+                    @(in_shape[3]), @1
+                ];
+                e = nil;
+                MLMultiArray *in_p = [(MLMultiArray *)[(id<NvnAneAllocMeta>)g_cls_MLMultiArray alloc] initWithDataPointer:in_tmp
+                                                                       shape:ish
+                                                                    dataType:MLMultiArrayDataTypeFloat16
+                                                                     strides:ist_p
+                                                                 deallocator:nil
+                                                                       error:&e];
+                MLDictionaryFeatureProvider *feat_p = in_p
+                    ? [(MLDictionaryFeatureProvider *)[(id<NvnAneAllocMeta>)g_cls_MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": in_p} error:&e]
+                    : nil;
+                if (feat_p) {
+                    e = nil;
+                    res = [m->model predictionFromFeatures:feat_p options:opts error:&e];
+                    if (!res && opts && opts.outputBackings.count > 0) {
+                        MLPredictionOptions *plain = [(MLPredictionOptions *)[(id<NvnAneAllocMeta>)g_cls_MLPredictionOptions alloc] init];
+                        e = nil;
+                        res = [m->model predictionFromFeatures:feat_p options:plain error:&e];
+                        if (res && cached) {
+                            cached->opts = plain;
+                            cached->out_arr = nil;
+                        }
+                    }
+                }
+                free(in_tmp);
             }
         }
         if (!res) {
@@ -562,14 +619,15 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             const NSInteger n1 = (NSInteger)out_shape[1];
             const NSInteger n2 = (NSInteger)out_shape[2];
             const NSInteger n3 = (NSInteger)out_shape[3];
+            const NSInteger dst_rs = (NSInteger)out_rs;
             const NSInteger p3 = 1;
-            const NSInteger p2 = n3;
+            const NSInteger p2 = dst_rs;
             const NSInteger p1 = n2 * p2;
             const NSInteger p0 = n1 * p1;
-            const NSInteger s0 = (yst.count >= 4) ? yst[0].integerValue : p0;
-            const NSInteger s1 = (yst.count >= 4) ? yst[1].integerValue : p1;
-            const NSInteger s2 = (yst.count >= 4) ? yst[2].integerValue : p2;
-            const NSInteger s3 = (yst.count >= 4) ? yst[3].integerValue : p3;
+            const NSInteger s0 = (yst.count >= 4) ? yst[0].integerValue : (n1 * n2 * n3);
+            const NSInteger s1 = (yst.count >= 4) ? yst[1].integerValue : (n2 * n3);
+            const NSInteger s2 = (yst.count >= 4) ? yst[2].integerValue : n3;
+            const NSInteger s3 = (yst.count >= 4) ? yst[3].integerValue : 1;
             const int packed = (s0 == p0 && s1 == p1 && s2 == p2 && s3 == p3);
             const size_t nbytes = (size_t)p0 * 2u;
             [y getBytesWithHandler:^(const void *bytes, NSInteger size) {
@@ -596,7 +654,7 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
                                 for (NSInteger c = 0; c < n1; c++) {
                                     for (NSInteger h = 0; h < n2; h++) {
                                         const uint16_t *sr = src + (size_t)b * (size_t)s0 + (size_t)c * (size_t)s1 + (size_t)h * (size_t)s2;
-                                        uint16_t *dr = dst + ((size_t)b * (size_t)n1 + (size_t)c) * (size_t)n2 * (size_t)n3 + (size_t)h * (size_t)n3;
+                                        uint16_t *dr = dst + ((size_t)b * (size_t)n1 + (size_t)c) * (size_t)n2 * (size_t)dst_rs + (size_t)h * (size_t)dst_rs;
                                         memmove(dr, sr, row_bytes);
                                     }
                                 }
@@ -605,7 +663,7 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
                             for (NSInteger b = 0; b < n0; b++) {
                                 for (NSInteger c = 0; c < n1; c++) {
                                     for (NSInteger h = 0; h < n2; h++) {
-                                        uint16_t *dr = dst + ((size_t)b * (size_t)n1 + (size_t)c) * (size_t)n2 * (size_t)n3 + (size_t)h * (size_t)n3;
+                                        uint16_t *dr = dst + ((size_t)b * (size_t)n1 + (size_t)c) * (size_t)n2 * (size_t)dst_rs + (size_t)h * (size_t)dst_rs;
                                         const size_t base = (size_t)b * (size_t)s0 + (size_t)c * (size_t)s1 + (size_t)h * (size_t)s2;
                                         for (NSInteger w = 0; w < n3; w++) {
                                             dr[w] = src[base + (size_t)w * (size_t)s3];
@@ -626,19 +684,44 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
     }
 }
 
+int nvn_ane_eval_f16_strided(nvn_ane_model_t *m,
+                             const void *in_f16,
+                             const uint32_t in_shape[4],
+                             uint32_t in_row_stride,
+                             void *out_f16,
+                             const uint32_t out_shape[4],
+                             uint32_t out_row_stride,
+                             size_t out_backing_bytes,
+                             int *out_zero_copy) {
+    if (out_zero_copy) *out_zero_copy = 0;
+    if (!in_shape || !out_shape) return 0;
+    int ish[4], osh[4];
+    for (int i = 0; i < 4; i++) {
+        if (in_shape[i] == 0u || in_shape[i] > (uint32_t)INT32_MAX ||
+            out_shape[i] == 0u || out_shape[i] > (uint32_t)INT32_MAX) {
+            return 0;
+        }
+        ish[i] = (int)in_shape[i];
+        osh[i] = (int)out_shape[i];
+    }
+    return ane_eval_f16_impl(m, in_f16, ish, in_row_stride, out_f16, osh, out_row_stride, out_backing_bytes, out_zero_copy);
+}
+
 int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
                                const void *in_f16,
                                const int in_shape[4],
                                void *out_f16,
                                const int out_shape[4],
                                int *out_was_zc) {
-    if (!out_shape || out_shape[0] <= 0 || out_shape[1] <= 0 || out_shape[2] <= 0 || out_shape[3] <= 0) {
+    if (!in_shape || !out_shape || in_shape[3] <= 0 ||
+        out_shape[0] <= 0 || out_shape[1] <= 0 || out_shape[2] <= 0 || out_shape[3] <= 0) {
         if (out_was_zc) *out_was_zc = 0;
         return 0;
     }
     const size_t out_bytes = (size_t)out_shape[0] * (size_t)out_shape[1] *
                              (size_t)out_shape[2] * (size_t)out_shape[3] * 2u;
-    return ane_eval_f16_impl(m, in_f16, in_shape, out_f16, out_shape, out_bytes, out_was_zc);
+    return ane_eval_f16_impl(m, in_f16, in_shape, (uint32_t)in_shape[3],
+                             out_f16, out_shape, (uint32_t)out_shape[3], out_bytes, out_was_zc);
 }
 
 int nvn_ane_eval_f16_aligned(nvn_ane_model_t *m,
@@ -647,7 +730,9 @@ int nvn_ane_eval_f16_aligned(nvn_ane_model_t *m,
                              void *out_f16,
                              const int out_shape[4],
                              size_t out_backing_bytes) {
-    return ane_eval_f16_impl(m, in_f16, in_shape, out_f16, out_shape, out_backing_bytes, NULL);
+    if (!in_shape || !out_shape || in_shape[3] <= 0 || out_shape[3] <= 0) return 0;
+    return ane_eval_f16_impl(m, in_f16, in_shape, (uint32_t)in_shape[3],
+                             out_f16, out_shape, (uint32_t)out_shape[3], out_backing_bytes, NULL);
 }
 
 int nvn_ane_eval_f16(nvn_ane_model_t *m,
@@ -655,11 +740,37 @@ int nvn_ane_eval_f16(nvn_ane_model_t *m,
                      const int in_shape[4],
                      void *out_f16,
                      const int out_shape[4]) {
-    if (!out_shape || out_shape[0] <= 0 || out_shape[1] <= 0 || out_shape[2] <= 0 || out_shape[3] <= 0)
+    if (!in_shape || !out_shape || in_shape[3] <= 0 ||
+        out_shape[0] <= 0 || out_shape[1] <= 0 || out_shape[2] <= 0 || out_shape[3] <= 0)
         return 0;
     const size_t out_bytes = (size_t)out_shape[0] * (size_t)out_shape[1] *
                              (size_t)out_shape[2] * (size_t)out_shape[3] * 2u;
     return nvn_ane_eval_f16_aligned(m, in_f16, in_shape, out_f16, out_shape, out_bytes);
+}
+
+void nvn_ane_clear_cache(nvn_ane_model_t *m) {
+    if (!m) return;
+    @autoreleasepool {
+        os_unfair_lock_lock(&m->lk);
+        for (int i = 0; i < NVN_ANE_SLOT_CACHE; i++) {
+            m->cache[i].in_ptr = NULL;
+            m->cache[i].out_ptr = NULL;
+            m->cache[i].out_backing_bytes = 0;
+            m->cache[i].in_row_stride = 0;
+            m->cache[i].out_row_stride = 0;
+            m->cache[i].can_zc = 0;
+            memset(m->cache[i].in_shape, 0, sizeof m->cache[i].in_shape);
+            memset(m->cache[i].out_shape, 0, sizeof m->cache[i].out_shape);
+            m->cache[i].feat = nil;
+            m->cache[i].opts = nil;
+            m->cache[i].out_arr = nil;
+            free(m->cache[i].zc_bounce);
+            m->cache[i].zc_bounce = NULL;
+            m->cache[i].zc_bounce_bytes = 0;
+        }
+        m->cache_next = 0;
+        os_unfair_lock_unlock(&m->lk);
+    }
 }
 
 void nvn_ane_free(nvn_ane_model_t *m) {

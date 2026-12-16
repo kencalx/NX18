@@ -257,7 +257,10 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
 #endif
 
 // Weak fallbacks so standalone host tests that link hle.c without dm_copy.c, crash.c, or hle_bigstack.c still link cleanly.
+#ifndef DM_COPY_BIG_WEAK_DEFINED
+#define DM_COPY_BIG_WEAK_DEFINED 1
 __attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
+#endif
 __attribute__((weak)) void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; }
 #if defined(__aarch64__) && defined(__APPLE__)
 __asm__(

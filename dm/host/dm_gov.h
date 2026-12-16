@@ -121,6 +121,7 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t ndve_ane_inflight;   // 1 while NDVE ANE movie enhancement inference is in flight (Wave 57)
         _Atomic uint32_t os_mem_pressure;     // Latest OS memory pressure level (0=normal, 1=warn, 2=critical/UIKit)
         _Atomic uint32_t movie_active;        // 1 while dm_movie_playing() is active
+        _Atomic uint32_t os_mp_hold;          // 1 while sticky OS memory pressure hold is active (Wave 58)
     };
     char pad[128];
 } dm_gov_telem_line_t;
@@ -167,12 +168,14 @@ typedef struct dm_gov_sample {
 #ifdef NX_DM_GOV_STRONG
 void dm_gov_tick_250ms(const dm_gov_sample_t *s);
 void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp);
+void dm_gov_note_lifecycle_pause(int paused);
 void dm_gov_set_title_id(uint64_t title_id);
 void dm_gov_reset_state(void);
 void dm_gov_flush_cache(int sync);
 #else
 void dm_gov_tick_250ms(const dm_gov_sample_t *s) __attribute__((weak));
 void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp) __attribute__((weak));
+void dm_gov_note_lifecycle_pause(int paused) __attribute__((weak));
 void dm_gov_set_title_id(uint64_t title_id) __attribute__((weak));
 void dm_gov_reset_state(void) __attribute__((weak));
 void dm_gov_flush_cache(int sync) __attribute__((weak));
@@ -184,6 +187,7 @@ uint32_t nvn_hyper_gov_pkg_hash32(void) __attribute__((weak));
 void nvn_hyper_gov_trim(int level) __attribute__((weak));
 void mtl_gov_request_trim(int tier) __attribute__((weak));
 void dm_uemalloc_trim(int level) __attribute__((weak));
+void dm_movie_memory_pressure(int level) __attribute__((weak));
 uint64_t dm_guest_file_trim_urgent(int urgent) __attribute__((weak));
 
 // --- Lock-free telemetry publishers ---
@@ -254,6 +258,7 @@ static inline void dm_gov_note_os_memory_pressure(int level) {
 #endif
     {
         atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, lv, memory_order_relaxed);
+        atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, lv >= 1u ? 1u : 0u, memory_order_relaxed);
     }
     if (lv >= 1u) {
 #ifndef NX_DM_GOV_STRONG
@@ -374,7 +379,8 @@ static inline int dm_gov_burst_boost_active_(int th) {
         uint32_t av = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
         if (av > 0u && av < 1800u) return 0;
         if (atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed) >= 64) return 0;
-        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u) return 0;
+        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u ||
+            atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u) return 0;
         pulse = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) != 0u;
     }
     return ((sf & NX_GOV_SHIELD_BURST_BOOST) != 0u) || pulse;
@@ -454,7 +460,8 @@ static inline int dm_gov_shield_defer_sweeps(void) {
     if (&dm_gov_telem_line_)
 #endif
     {
-        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u) return 0;
+        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u ||
+            atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u) return 0;
     }
     return (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_DEFER_SWEEPS) != 0u;
 }

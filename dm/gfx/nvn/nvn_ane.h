@@ -48,6 +48,18 @@ int nvn_ane_eval_f16_aligned(nvn_ane_model_t *m,
                              const int out_shape[4],
                              size_t out_backing_bytes) __attribute__((weak));
 
+int nvn_ane_eval_f16_strided(nvn_ane_model_t *m,
+                             const void *in_f16,
+                             const uint32_t in_shape[4],
+                             uint32_t in_row_stride,
+                             void *out_f16,
+                             const uint32_t out_shape[4],
+                             uint32_t out_row_stride,
+                             size_t out_backing_bytes,
+                             int *out_zero_copy) __attribute__((weak));
+
+void nvn_ane_clear_cache(nvn_ane_model_t *m) __attribute__((weak));
+
 void nvn_ane_free(nvn_ane_model_t *m) __attribute__((weak));
 
 #ifdef __cplusplus

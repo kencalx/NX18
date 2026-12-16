@@ -28,6 +28,7 @@
 #include "hle.h"
 #include <malloc/malloc.h>
 #include <mach/mach.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -52,8 +53,14 @@ static const struct { const char *build, *what; int layout; uint64_t obj, vtable
 };
 enum { NSLOT = 32 };
 
-static malloc_zone_t *g_zone;
-static _Atomic int64_t g_used, g_peak;   // bytes in use (usable sizes) and their high-water mark, for the [mem] line (one per 256 MB of new peak)
+typedef union { malloc_zone_t *g_zone; char pad[128]; } ue_zone_line_t;
+_Static_assert(sizeof(ue_zone_line_t) == 128, "ue_zone_line_t must fill a 128 B cache line");
+_Alignas(128) static ue_zone_line_t g_zone_line_ __attribute__((aligned(128), used));
+#define g_zone (g_zone_line_.g_zone)
+DM_LINE(_Atomic int64_t, g_used);   // bytes in use (usable sizes)
+#define g_used (g_used_line_.g_used)
+DM_LINE(_Atomic int64_t, g_peak);   // high-water mark, for the [mem] line (one per 256 MB of new peak)
+#define g_peak (g_peak_line_.g_peak)
 static void used(int64_t d) {
     int64_t prev = atomic_fetch_add(&g_used, d);
     int64_t after = (int64_t)((uint64_t)prev + (uint64_t)d), peak = atomic_load(&g_peak);
@@ -82,7 +89,28 @@ static const struct { uint16_t off, mask; } k_freed_ring[FREED_CLASSES] = {
     { 1064,   7 },   // <= 16 KiB (128 KiB)
     { 1072,   7 },   // <= 32 KiB (256 KiB)
 };
-typedef struct { int64_t d; uint32_t trim_gen; uint32_t next[FREED_CLASSES]; struct { void *p; size_t n; } late[FREED_SLOTS]; } ue_tls_t;
+typedef struct ue_tls_s {
+    _Atomic int64_t d;
+    _Atomic uint32_t trim_gen;
+    uint32_t next[FREED_CLASSES];
+    struct { void *p; size_t n; } late[FREED_SLOTS];
+    os_unfair_lock lock;
+    malloc_zone_t *zone;
+    int registered;
+    struct ue_tls_s *prev;
+    struct ue_tls_s *next_tls;
+} ue_tls_t;
+typedef union {
+    struct {
+        os_unfair_lock mu;
+        ue_tls_t *head;
+    } v;
+    char pad[128];
+} ue_tls_reg_line_t;
+_Static_assert(sizeof(ue_tls_reg_line_t) == 128, "ue_tls_reg_line_t must fill a 128 B cache line");
+_Alignas(128) static ue_tls_reg_line_t g_ue_tls_reg_line_ __attribute__((aligned(128), used)) = {
+    .v = { .mu = OS_UNFAIR_LOCK_INIT, .head = NULL }
+};
 static unsigned freed_class(size_t n) {
     if (n <= 16) return 0;
     return (unsigned)(sizeof(unsigned) * 8 - 4 - (size_t)__builtin_clz((unsigned)(n - 1)));
@@ -96,8 +124,36 @@ DM_LINE(_Atomic uint64_t, g_ue_trim_ns);
 static pthread_key_t g_ue_key;
 static _Thread_local ue_tls_t *t_ue_tls;
 static size_t sz(const void *p) { return g_fast ? g_zone->size(g_zone, p) : malloc_size(p); }
+static void ue_tls_reg_add(ue_tls_t *s) {
+    os_unfair_lock_lock(&g_ue_tls_reg_line_.v.mu);
+    s->prev = NULL;
+    s->next_tls = g_ue_tls_reg_line_.v.head;
+    if (g_ue_tls_reg_line_.v.head) g_ue_tls_reg_line_.v.head->prev = s;
+    g_ue_tls_reg_line_.v.head = s;
+    s->registered = 1;
+    os_unfair_lock_unlock(&g_ue_tls_reg_line_.v.mu);
+}
+static void ue_tls_reg_del(ue_tls_t *s) {
+    os_unfair_lock_lock(&g_ue_tls_reg_line_.v.mu);
+    if (s->registered) {
+        if (s->prev) s->prev->next_tls = s->next_tls;
+        else g_ue_tls_reg_line_.v.head = s->next_tls;
+        if (s->next_tls) s->next_tls->prev = s->prev;
+        s->prev = s->next_tls = NULL;
+        s->registered = 0;
+    }
+    os_unfair_lock_unlock(&g_ue_tls_reg_line_.v.mu);
+}
 static void ue_tls_trim_large(ue_tls_t *s, uint32_t gen) {
-    s->trim_gen = gen;
+    os_unfair_lock_lock(&s->lock);
+    malloc_zone_t *z = g_zone;
+    if (!z || s->zone != z) {
+        atomic_store_explicit(&s->trim_gen, gen, memory_order_release);
+        os_unfair_lock_unlock(&s->lock);
+        return;
+    }
+    atomic_store_explicit(&s->trim_gen, gen, memory_order_release);
+    int64_t freed_bytes = 0;
     // SMT V safety: ONLY drain large quarantined classes c = 6..11 (>= 1 KiB, slots 1008..1079); NEVER touch small classes c = 0..5 (<= 512 B, slots 0..1007).
     for (int i = k_freed_ring[6].off; i < FREED_SLOTS; i++) {
         void *p = s->late[i].p;
@@ -105,15 +161,29 @@ static void ue_tls_trim_large(ue_tls_t *s, uint32_t gen) {
             size_t n = s->late[i].n;
             s->late[i].p = NULL;
             s->late[i].n = 0;
-            s->d -= (int64_t)n;
-            malloc_zone_free(g_zone, p);
+            freed_bytes += (int64_t)n;
+            malloc_zone_free(z, p);
         }
     }
-    if (s->d) { used(s->d); s->d = 0; }
+    os_unfair_lock_unlock(&s->lock);
+    int64_t pending = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel) - freed_bytes;
+    if (pending) used(pending);
 }
 static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and the pending count to the shared one
-    for (int i = 0; i < FREED_SLOTS; i++) if (s->late[i].p) { s->d -= (int64_t)s->late[i].n; malloc_zone_free(g_zone, s->late[i].p); s->late[i].p = NULL; }
-    if (s->d) { used(s->d); s->d = 0; }
+    if (!s) return;
+    if (t_ue_tls == NULL) ue_tls_reg_del(s);
+    os_unfair_lock_lock(&s->lock);
+    malloc_zone_t *z = g_zone;
+    int64_t freed_bytes = 0;
+    for (int i = 0; i < FREED_SLOTS; i++) if (s->late[i].p) {
+        freed_bytes += (int64_t)s->late[i].n;
+        if (z && s->zone == z) malloc_zone_free(z, s->late[i].p);
+        s->late[i].p = NULL;
+        s->late[i].n = 0;
+    }
+    os_unfair_lock_unlock(&s->lock);
+    int64_t pending = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel) - freed_bytes;
+    if (pending) used(pending);
 }
 static void ue_tls_exit(void *p) { t_ue_tls = NULL; ue_tls_give_back(p); free(p); }
 static ue_tls_t *ue_tls(void) {
@@ -121,20 +191,34 @@ static ue_tls_t *ue_tls(void) {
     ue_tls_t *s = pthread_getspecific(g_ue_key);
     if (__builtin_expect(!s, 0)) {
         s = calloc(1, sizeof *s); if (!s) die("Unreal heap: no memory for a thread's state");
-        s->trim_gen = atomic_load_explicit(&g_ue_trim_gen, memory_order_relaxed);
+        s->lock = OS_UNFAIR_LOCK_INIT;
+        s->zone = g_zone;
+        atomic_init(&s->d, 0);
+        atomic_init(&s->trim_gen, atomic_load_explicit(&g_ue_trim_gen, memory_order_relaxed));
 #ifndef DM_TEST_UE_NO_EXIT_FLUSH
-        pthread_setspecific(g_ue_key, s);
+        if (pthread_setspecific(g_ue_key, s) == 0) ue_tls_reg_add(s);
 #endif
     }
     t_ue_tls = s;
     return s;
 }
 static inline void used_fast(int64_t d) {
-    ue_tls_t *s = ue_tls(); s->d += d;
-    if (s->d >= USED_BATCH || s->d <= -USED_BATCH) { used(s->d); s->d = 0; }
+    ue_tls_t *s = ue_tls();
+    int64_t cur = atomic_fetch_add_explicit(&s->d, d, memory_order_relaxed) + d;
+    if (cur >= USED_BATCH || cur <= -USED_BATCH) {
+        int64_t batch = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel);
+        if (batch) used(batch);
+    }
 }
 static void count(int64_t d) { if (g_fast) used_fast(d); else used(d); }
-static int64_t used_now(void) { if (g_fast) { ue_tls_t *s = ue_tls(); if (s->d) { used(s->d); s->d = 0; } } return atomic_load(&g_used); }   // with this thread's pending change
+static int64_t used_now(void) {
+    if (g_fast) {
+        ue_tls_t *s = ue_tls();
+        int64_t batch = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel);
+        if (batch) used(batch);
+    }
+    return atomic_load(&g_used);
+}   // with this thread's pending change
 // The zone is made (fill) or a test set it: the switch, and the key of the per-thread state
 static void zone_ready(void) {
     const char *e = getenv("DM_UE_HEAP_FAST");
@@ -156,8 +240,9 @@ static void *alloc(size_t n, uint32_t a) {
     if (!g_zone) return NULL;
     if (g_fast) {
         ue_tls_t *s = ue_tls();
+        if (__builtin_expect(s->zone != g_zone, 0)) { os_unfair_lock_lock(&s->lock); s->zone = g_zone; os_unfair_lock_unlock(&s->lock); }
         uint32_t tg = atomic_load_explicit(&g_ue_trim_gen, memory_order_relaxed);
-        if (__builtin_expect(s->trim_gen != tg, 0)) ue_tls_trim_large(s, tg);
+        if (__builtin_expect(atomic_load_explicit(&s->trim_gen, memory_order_relaxed) != tg, 0)) ue_tls_trim_large(s, tg);
     }
     size_t alignment = align_of(n, a);
     void *p = alignment == 16 ? malloc_zone_malloc(g_zone, n ? n : 1) : malloc_zone_memalign(g_zone, alignment, n ? n : 1);
@@ -177,13 +262,22 @@ static _Atomic unsigned g_late_i;
 static void release_n(void *p, size_t n) {   // n: p's size (sz)
     if (g_fast) {
         ue_tls_t *s = ue_tls();
+        if (__builtin_expect(s->zone != g_zone, 0)) { os_unfair_lock_lock(&s->lock); s->zone = g_zone; os_unfair_lock_unlock(&s->lock); }
         uint32_t tg = atomic_load_explicit(&g_ue_trim_gen, memory_order_relaxed);
-        if (__builtin_expect(s->trim_gen != tg, 0)) ue_tls_trim_large(s, tg);
+        if (__builtin_expect(atomic_load_explicit(&s->trim_gen, memory_order_relaxed) != tg, 0)) ue_tls_trim_large(s, tg);
         if (n <= LATE_MAX) {
             unsigned c = freed_class(n);
             unsigned i = k_freed_ring[c].off + (s->next[c]++ & k_freed_ring[c].mask);
-            void *q = s->late[i].p; size_t qn = s->late[i].n;
-            s->late[i].p = p; s->late[i].n = n;
+            void *q; size_t qn;
+            if (c >= 6u) {
+                os_unfair_lock_lock(&s->lock);
+                q = s->late[i].p; qn = s->late[i].n;
+                s->late[i].p = p; s->late[i].n = n;
+                os_unfair_lock_unlock(&s->lock);
+            } else {
+                q = s->late[i].p; qn = s->late[i].n;
+                s->late[i].p = p; s->late[i].n = n;
+            }
             if (!q) return;
             p = q; n = qn;
         }
@@ -203,7 +297,14 @@ void dm_uemalloc_trim(int level) {
     if (!g_zone || level <= 0) return;
     uint32_t gen = atomic_fetch_add_explicit(&g_ue_trim_gen, 1u, memory_order_relaxed) + 1u;
     if (g_fast) {
-        if (t_ue_tls) ue_tls_trim_large(t_ue_tls, gen);
+        // Immediately drain large quarantined classes c = 6..11 (>= 1 KiB) across all registered live threads matching g_zone
+        // BEFORE malloc_zone_pressure_relief, while leaving small classes c = 0..5 (<= 512 B) strictly untouched (SMT V safety).
+        os_unfair_lock_lock(&g_ue_tls_reg_line_.v.mu);
+        for (ue_tls_t *s = g_ue_tls_reg_line_.v.head; s; s = s->next_tls) {
+            if (s->zone == g_zone) ue_tls_trim_large(s, gen);
+        }
+        os_unfair_lock_unlock(&g_ue_tls_reg_line_.v.mu);
+        if (t_ue_tls && !t_ue_tls->registered && t_ue_tls->zone == g_zone) ue_tls_trim_large(t_ue_tls, gen);
     } else {
         for (int i = 0; i < LATE_N; i++) {
             void *p = atomic_exchange_explicit(&g_late[i], NULL, memory_order_acq_rel);

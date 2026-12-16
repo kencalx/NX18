@@ -1983,6 +1983,76 @@ kernel void fg_ane_pack_l1(
   ane_in[5u * plane + idx] = half(pgy);
 }
 
+// Wave 58 (W58-4): 64 B-aligned strided ANE input packer (ml_in_stride = 256 -> 512 B/row for true zero-copy ANE DMA).
+kernel void fg_ane_pack_l1_strided(
+    texture2d<half, access::sample> cur_l1 [[texture(0)]],
+    texture2d<half, access::sample> prev_l1 [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    device half *ane_in [[buffer(0)]],
+    constant FgMeParams &p [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 nt [[threads_per_threadgroup]],
+    uint li [[thread_index_in_threadgroup]]) {
+  constexpr uint AW = 240u;
+  constexpr uint AH = 135u;
+  const uint rs = (p.ml_in_stride >= AW) ? p.ml_in_stride : AW;
+  const float2 inv_a = float2(1.0f / float(AW), 1.0f / float(AH));
+  threadgroup half tg_c[18][18], tg_p[18][18];
+
+  float cy = 0.0f, cgx = 0.0f, cgy = 0.0f;
+  float py = 0.0f, pgx = 0.0f, pgy = 0.0f;
+  if (nt.x == 16u && nt.y == 16u) {
+    const int bx = int(tgp.x * 16u) - 1;
+    const int by = int(tgp.y * 16u) - 1;
+    for (uint idx = li; idx < 18u * 18u; idx += 256u) {
+      const uint ly = idx / 18u;
+      const uint lx = idx - ly * 18u;
+      const float2 suv = clamp((float2(float(bx + int(lx)), float(by + int(ly))) + 0.5f) * inv_a,
+                               float2(0.0f), float2(1.0f));
+      tg_c[ly][lx] = cur_l1.sample(samp, suv, level(0.0f)).x;
+      tg_p[ly][lx] = prev_l1.sample(samp, suv, level(0.0f)).x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= AW || gid.y >= AH) return;
+    const uint tx = lid.x + 1u;
+    const uint ty = lid.y + 1u;
+    cy  = float(tg_c[ty][tx]);
+    cgx = 0.5f * (float(tg_c[ty][tx + 1u]) - float(tg_c[ty][tx - 1u]));
+    cgy = 0.5f * (float(tg_c[ty + 1u][tx]) - float(tg_c[ty - 1u][tx]));
+    py  = float(tg_p[ty][tx]);
+    pgx = 0.5f * (float(tg_p[ty][tx + 1u]) - float(tg_p[ty][tx - 1u]));
+    pgy = 0.5f * (float(tg_p[ty + 1u][tx]) - float(tg_p[ty - 1u][tx]));
+  } else {
+    if (gid.x >= AW || gid.y >= AH) return;
+    const float2 du = float2(inv_a.x, 0.0f);
+    const float2 dv = float2(0.0f, inv_a.y);
+    const float2 uv = (float2(gid) + 0.5f) * inv_a;
+
+    py  = float(prev_l1.sample(samp, uv, level(0.0f)).x);
+    pgx = 0.5f * (float(prev_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(prev_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+    pgy = 0.5f * (float(prev_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(prev_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+
+    cy  = float(cur_l1.sample(samp, uv, level(0.0f)).x);
+    cgx = 0.5f * (float(cur_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(cur_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+    cgy = 0.5f * (float(cur_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(cur_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+  }
+
+  const ulong plane = (ulong)rs * (ulong)AH;
+  const ulong idx = (ulong)gid.y * (ulong)rs + (ulong)gid.x;
+  ane_in[0u * plane + idx] = half(cy);
+  ane_in[1u * plane + idx] = half(cgx);
+  ane_in[2u * plane + idx] = half(cgy);
+  ane_in[3u * plane + idx] = half(py);
+  ane_in[4u * plane + idx] = half(pgx);
+  ane_in[5u * plane + idx] = half(pgy);
+}
+
 // Wave 50 (DM_FRAMEGEN_ANE): unpack dedicated ANE [1, 3, 135, 240] FP16 optical flow (vx_norm, vy_norm, conf)
 // into L1 RG16Float motion field + populate FgMeStatMut scene-cut/still counters + HUD guard.
 kernel void fg_ane_unpack_m1(
@@ -2003,7 +2073,8 @@ kernel void fg_ane_unpack_m1(
     uint nsg [[simdgroups_per_threadgroup]]) {
   constexpr uint AW = 240u;
   constexpr uint AH = 135u;
-  constexpr ulong plane = (ulong)(AW * AH);
+  const uint out_rs = (p.ml_out_stride >= AW) ? p.ml_out_stride : AW;
+  const ulong plane = (ulong)out_rs * (ulong)AH;
   const bool valid = (gid.x < p.w1 && gid.y < p.h1);
   const bool use_tg = (nt.x == 16u && nt.y == 16u);
 
@@ -2034,10 +2105,10 @@ kernel void fg_ane_unpack_m1(
     const uint x1 = min(x0 + 1u, AW - 1u), y1 = min(y0 + 1u, AH - 1u);
     const float tx = fx - float(x0), ty = fy - float(y0);
 
-    const ulong i00 = (ulong)y0 * (ulong)AW + (ulong)x0;
-    const ulong i10 = (ulong)y0 * (ulong)AW + (ulong)x1;
-    const ulong i01 = (ulong)y1 * (ulong)AW + (ulong)x0;
-    const ulong i11 = (ulong)y1 * (ulong)AW + (ulong)x1;
+    const ulong i00 = (ulong)y0 * (ulong)out_rs + (ulong)x0;
+    const ulong i10 = (ulong)y0 * (ulong)out_rs + (ulong)x1;
+    const ulong i01 = (ulong)y1 * (ulong)out_rs + (ulong)x0;
+    const ulong i11 = (ulong)y1 * (ulong)out_rs + (ulong)x1;
     const float w00 = (1.0f - tx) * (1.0f - ty);
     const float w10 = tx * (1.0f - ty);
     const float w01 = (1.0f - tx) * ty;

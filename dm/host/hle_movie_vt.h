@@ -28,11 +28,10 @@ static void movie_vt_clear(movie_vt_history *h) {
 static void movie_vt_history_push(movie_vt_history *h, CMSampleBufferRef sample) {
     if (!h->key || !sample) return;
     if (h->count >= MOVIE_VT_HISTORY_MAX) {
-        // Keep index 0 (initial random-access/parameter packet) and drop/release the oldest non-parameter packet at index 1.
-        size_t drop = h->count > 1 ? 1 : 0;
-        CFRelease(h->samples[drop]);
-        if (drop + 1 < h->count) memmove(h->samples + drop, h->samples + drop + 1, (h->count - drop - 1) * sizeof *h->samples);
-        h->count--;
+        // A GOP longer than MOVIE_VT_HISTORY_MAX cannot be reconstructed safely by dropping
+        // intermediate P-frames (which corrupts subsequent reference frames on replay).
+        movie_vt_clear(h);
+        return;
     }
     if (h->count == h->capacity) {
         size_t capacity = h->capacity ? h->capacity * 2 : 16;

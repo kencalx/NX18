@@ -30,7 +30,14 @@
 #endif
 // hle_lifecycle.c's graceful exit; a fixture that includes this file alone still ends the process cleanly on svcExitProcess
 __attribute__((weak)) void dm_host_shutdown(const char *why) { (void)why; _exit(0); }
+#ifndef DM_GATE_ORIG_FOR_RET_WEAK_DEFINED
+#define DM_GATE_ORIG_FOR_RET_WEAK_DEFINED 1
 __attribute__((weak)) uint64_t dm_gate_orig_for_ret(uint64_t ret_addr) { return ret_addr; }
+#endif
+#ifndef DM_COPY_BIG_WEAK_DEFINED
+#define DM_COPY_BIG_WEAK_DEFINED 1
+__attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
+#endif
 #ifndef DM_GAME_APP_CORES
 #define DM_GAME_APP_CORES 0   // the profile's app_cores (game.py), 0 = by the SDK; fixtures with their own profile header lack it
 #endif
@@ -43,27 +50,56 @@ __attribute__((weak)) uint64_t dm_gate_orig_for_ret(uint64_t ret_addr) { return 
 // (read on a real device: 6 GB succeeds, 7 GB fails), so it cannot be made any wider --
 // with an 8 GB reservation, builds from developer accounts that cannot sign that entitlement (free accounts) would exit at this step.
 #define RESERVE DM_GAME_MEM_RESERVE   // SMBW: the heap needs only 1.47 GB, so the block stays at 5 GB (the total proven on a real device; a single 6 GB block can be reserved, but Metal etc. still need address space)
-static uint8_t *g_as;              // ASLR region base = the whole block
-static size_t g_reserve;           // its size: RESERVE less the profile's alias region plus the one in use (mem_init_once)
-static uint8_t *g_heap; static _Atomic size_t g_heap_cur; static size_t g_heap_cap;
-static _Atomic size_t g_heap_seen; // the largest heap opened so far: with the guest in files, SetHeapSize zeroes a heap that grows back below it
+// Immutable region bases & capacities isolated on one 128 B read-only cache line away from mutated atomics.
+typedef union {
+    struct {
+        uint8_t *g_as;
+        size_t g_reserve;
+        uint8_t *g_heap;
+        size_t g_heap_cap;
+        uint8_t *g_alias;
+        size_t g_alias_cap;
+        uint8_t *g_stack;
+        size_t g_stack_cap;
+        size_t g_big_bss_bytes;
+        int g_big_bss_cached;
+    } v;
+    char pad[128];
+} svc_as_ro_line_t;
+_Static_assert(sizeof(svc_as_ro_line_t) == 128, "svc_as_ro_line_t must fill one 128 B cache line");
+_Alignas(128) static svc_as_ro_line_t g_as_ro_line_ __attribute__((aligned(128), used));
+#define g_as             (g_as_ro_line_.v.g_as)
+#define g_reserve        (g_as_ro_line_.v.g_reserve)
+#define g_heap           (g_as_ro_line_.v.g_heap)
+#define g_heap_cap       (g_as_ro_line_.v.g_heap_cap)
+#define g_alias          (g_as_ro_line_.v.g_alias)
+#define g_alias_cap      (g_as_ro_line_.v.g_alias_cap)
+#define g_stack          (g_as_ro_line_.v.g_stack)
+#define g_stack_cap      (g_as_ro_line_.v.g_stack_cap)
+#define g_big_bss_bytes  (g_as_ro_line_.v.g_big_bss_bytes)
+#define g_big_bss_cached (g_as_ro_line_.v.g_big_bss_cached)
+
+DM_LINE(_Atomic size_t, g_heap_cur);
+#define g_heap_cur (g_heap_cur_line_.g_heap_cur)
+DM_LINE(_Atomic size_t, g_heap_seen);   // the largest heap opened so far: with the guest in files, SetHeapSize zeroes a heap that grows back below it
+#define g_heap_seen (g_heap_seen_line_.g_heap_seen)
 // The address range lies entirely within the currently opened (readable and writable) part of the guest heap: such reads need no kernel trap to check, memcpy directly (used where guest memory is read every tick, such as diag.c tk_rd)
-int dm_guest_heap_readable(uint64_t a, size_t n) { uint64_t b = (uint64_t)(uintptr_t)g_heap; size_t cur = g_heap_cur; return g_heap && a >= b && n <= cur && a - b <= cur - n; }
+#define DM_GUEST_HEAP_READABLE_DEFINED 1
+int dm_guest_heap_readable(uint64_t a, size_t n) { uint64_t b = (uint64_t)(uintptr_t)g_heap; size_t cur = atomic_load_explicit(&g_heap_cur, memory_order_acquire); return g_heap && a >= b && n <= cur && a - b <= cur - n; }
 // The opened heap span for callers that address guest memory by region (hle_cheats.c region 1, like dmnt's heap extents): the
 // reservation's base (guest address) and the length the game has actually opened with SetHeapSize right now, which grows and
 // shrinks with it; both 0 until the game's first SetHeapSize. There is no lock: the caller uses the pair only to bounds-check and
 // restarts the check on each access, so a concurrent resize can at worst give it an answer about the span a moment ago
 void dm_guest_heap_range(uint64_t *base, size_t *open_len) {
     if (base) *base = (uint64_t)(uintptr_t)g_heap;
-    if (open_len) *open_len = g_heap ? atomic_load(&g_heap_cur) : 0;
+    if (open_len) *open_len = g_heap ? atomic_load_explicit(&g_heap_cur, memory_order_acquire) : 0;
 }
-static uint8_t *g_alias; static size_t g_alias_cap;
 static _Atomic uint64_t *g_alias_bits;   // alias region page bitmap (alias_pages)
 static uint64_t *g_alias_exposed;   // one bit per host page ever opened; protected by g_map_lock
 static uint64_t *g_alias_rel, *g_alias_aged;   // guest files: host pages of the alias region given back and not punched yet, and those of them already given back at the last sweep (g_map_lock)
-static uint8_t *g_stack; static size_t g_stack_cap;
 static _Atomic uint64_t g_stack_hw;  // how far into the stack region MapMemory has mapped (its end's offset)
 static _Atomic uint64_t g_alias_hw;  // how far into the alias region the game has mapped (its end's offset)
+static size_t big_bss_bytes(void);
 #define GF_SLICE_SHIFT 26u           // 64 MiB slices for bounded guest_file_dirty mincore skipping
 #define GF_SLICE_BYTES (UINT64_C(1) << GF_SLICE_SHIFT)
 static _Atomic uint64_t *g_as_slices; // atomic bitmap: 1 bit per 64 MiB slice of [g_as, g_as + g_reserve) ever mapped writable
@@ -85,6 +121,7 @@ static void as_slices_mark(uintptr_t lo, uintptr_t hi) {
 // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
 _Alignas(128) uintptr_t dm_guest_as_base = 0;
 size_t dm_guest_as_size = 0;
+#define DM_GUEST_AS_CONTAINS_DEFINED 1
 int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve; }
 
 // A size switch: bytes (decimal or 0x hex), or whole K / M / G (DM_GUEST_FILE_CHUNK=1G); 0 when unset. At least min, in whole units of align
@@ -692,6 +729,8 @@ static void mem_init_once(void) {
     if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
     g_as_nslices = (size_t)((g_reserve + GF_SLICE_BYTES - 1u) >> GF_SLICE_SHIFT);
     if (!(g_as_slices = calloc((g_as_nslices + 63u) / 64u + 1u, sizeof *g_as_slices))) die("AS slice bitmap calloc");
+    g_big_bss_bytes = big_bss_bytes();
+    g_big_bss_cached = g_nmod > 0;
     fast_info_populate();
     dm_clock_fast_refresh();
     atomic_store_explicit(&g_mem_ready, 1, memory_order_release);
@@ -1000,7 +1039,8 @@ static int64_t alias_unmapped(uint64_t off, uint64_t n) {
     }
     return c;
 }
-static _Atomic int64_t g_alias_mapped;   // bytes mapped in the alias region (page bitmap)
+DM_LINE(_Atomic int64_t, g_alias_mapped);   // bytes mapped in the alias region (page bitmap)
+#define g_alias_mapped (g_alias_mapped_line_.g_alias_mapped)
 // What the game holds now, for the allocator retries' red line (hle_thread.c alloc_retry_note): the heap it opened, the pages mapped in its alias region, and the application pool
 void svc_mem_held(uint64_t *heap, uint64_t *alias, uint64_t *pool) { *heap = atomic_load(&g_heap_cur); int64_t a = atomic_load(&g_alias_mapped); *alias = a > 0 ? (uint64_t)a : 0; *pool = APP_POOL; }
 
@@ -1658,7 +1698,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (size > seen) atomic_store_explicit(&g_heap_seen, size, memory_order_release);
         if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
         else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
-        g_heap_cur = size;
+        atomic_store_explicit(&g_heap_cur, size, memory_order_release);
         pthread_mutex_unlock(&g_map_lock);
         regs[0] = 0; regs[1] = (uint64_t)g_heap; return 0;
     }
@@ -1686,13 +1726,14 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
           uint64_t sold = atomic_load_explicit(&g_stack_hw, memory_order_relaxed);
           while (send > sold && !atomic_compare_exchange_weak_explicit(&g_stack_hw, &sold, send, memory_order_release, memory_order_relaxed)) {} }
         dm_guest_write_prepare((void *)lo, hi - lo);
-        memcpy((void *)dst, (void *)src, size);   // move semantics: the source region is not accessed while mapped (Horizon makes it inaccessible)
+        if (size >= 65536u) dm_copy_big((void *)dst, (const void *)src, (size_t)size, 5);
+        else memcpy((void *)dst, (const void *)src, (size_t)size);   // move semantics: the source region is not accessed while mapped (Horizon makes it inaccessible)
         map_add(dst, size, src, 0x0B /*MappedMemory*/);
         pthread_mutex_unlock(&g_map_lock);
         if (g_flag.svc) LOG("MapMemory %#llx <- %#llx +%#llx", dst, src, size);
         regs[0] = 0; return 0;
     }
-    case 0x05: {  // UnmapMemory(dst, src, size): contents are moved back to the source region; a 16K page may be shared with an adjacent mapping, permissions are not revoked
+    case 0x05: {  // UnmapMemory(dst, src, size): contents are moved back to the source region; unreferenced 16 KiB host pages in [dst, dst + size) are released
         uint64_t dst = regs[0], src = regs[1], size = regs[2];
         uint32_t result = map_arguments(dst, src, size);
         if (result) { regs[0] = result; return 0; }
@@ -1701,8 +1742,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (!k || g_map[k - 1].base != dst || g_map[k - 1].size != size || g_map[k - 1].src != src) {
             pthread_mutex_unlock(&g_map_lock); LOG("UnmapMemory does not match a mapping %#llx+%#llx", dst, size); regs[0] = 0xD401; return 0; }
         dm_guest_write_prepare((void *)src, size);
-        memcpy((void *)src, (void *)dst, size);
+        if (size >= 65536u) dm_copy_big((void *)src, (const void *)dst, (size_t)size, 5);
+        else memcpy((void *)src, (const void *)dst, (size_t)size);
         map_del(k - 1);
+        uint64_t pg = (uint64_t)getpagesize();
+        uint64_t rel_lo = dst & ~(pg - 1u);
+        uint64_t rel_hi = (dst + size + pg - 1u) & ~(pg - 1u);
+        if (rel_hi > rel_lo && map_find(rel_lo, pg)) rel_lo += pg;
+        if (rel_hi > rel_lo && map_find(rel_hi - pg, pg)) rel_hi -= pg;
+        if (rel_hi > rel_lo) (void)guest_release((uintptr_t)rel_lo, (uintptr_t)rel_hi, 0);
         pthread_mutex_unlock(&g_map_lock);
         regs[0] = 0; return 0;
     }
@@ -1927,11 +1975,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_AslrAddr:  v = (uint64_t)g_as;    break;   case I_AslrSize:  v = g_reserve;   break;
         case I_StackAddr: v = (uint64_t)g_stack; break;   case I_StackSize: v = g_stack_cap; break;
         case I_TotalMem: case I_TotalNonSys: v = APP_POOL; break;
-        case I_UsedMem:  case I_UsedNonSys:  pthread_mutex_lock(&g_map_lock);
-                                             v = g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes();   // profile mem_used, 64 MB unless the game needs more (see mem_used in dm/games/README.md)
-                                             // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
-                                             if (DM_GAME_MEM_MAP_LIMIT) { int64_t am = atomic_load(&g_alias_mapped); if (am > 0) v += (uint64_t)am; }
-                                             pthread_mutex_unlock(&g_map_lock); break;
+        case I_UsedMem:  case I_UsedNonSys: {
+            size_t bss = g_big_bss_cached ? g_big_bss_bytes : (g_nmod ? big_bss_bytes() : 0);
+            v = atomic_load_explicit(&g_heap_cur, memory_order_acquire) + DM_GAME_MEM_USED + bss;
+            // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
+            if (DM_GAME_MEM_MAP_LIMIT) { int64_t am = atomic_load_explicit(&g_alias_mapped, memory_order_acquire); if (am > 0) v += (uint64_t)am; }
+            break;
+        }
         // the system resource the NPDM declares (profile sys_resource; 32 MB without the key). The SDK's IsVirtualAddressMemoryEnabled is "total != 0": Big Brain Academy's nninitStartup
         // asks StandardAllocator for 60 GB of virtual address memory when it is, and sets a heap only when it is not (its NPDM declares none)
         case I_SysResTotal: v = DM_GAME_SYS_RESOURCE; break; case I_SysResUsed: v = DM_GAME_SYS_RESOURCE ? 0x400000 : 0; break;

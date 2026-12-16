@@ -88,8 +88,16 @@ typedef struct {
     _Atomic uint32_t slow_flag;
     uint32_t is_ounce;
     uint32_t init_done;
-    uint32_t pad[5];
+    uint32_t pad0;
+    int64_t  cntvct_off;
+    uint64_t mat_min;
+    uint64_t pad1[8];
 } dm_clock_fast_view_t;
+_Static_assert(sizeof(dm_clock_fast_view_t) == 128 &&
+               offsetof(dm_clock_fast_view_t, slow_flag) == 32 &&
+               offsetof(dm_clock_fast_view_t, cntvct_off) == 48 &&
+               offsetof(dm_clock_fast_view_t, mat_min) == 56,
+               "dm_clock_fast_view_t must match hle_os.c dm_clock_fast_t");
 extern dm_clock_fast_view_t dm_clock_fast;
 
 static int g_checks, g_fails;
@@ -707,13 +715,20 @@ int main(int argc, char **argv) {
         verify_torture("cntpct_cold", &before, &after, 0);
 
         // Switch 1 fast path: 2000 monotonic reads bracketed by guest_ticks()
+        // On Darwin 27 (CNTVCTSS_EL0 at 1 GHz vs mach_absolute_time at 24 MHz = 41.67 ns step),
+        // cross-clock bracket checks allow up to 2 guest ticks of quantization slop while
+        // preserving strict monotonicity across every fast read.
+        uint64_t cntfrq_hz = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq_hz));
+        const uint64_t qslop = (cntfrq_hz == 1000000000ull) ? 2ull : 0ull;
         uint64_t prev = after.ret_val;
         for (int i = 0; i < 2000; i++) {
             uint64_t lo = guest_ticks();
             after = before;
             run_fast_timer_torture(&after, dm_fast_cntpct, kgate);
             uint64_t hi = guest_ticks();
-            if (after.ret_val < lo || after.ret_val > hi || after.ret_val < prev) {
+            uint64_t lo_ok = lo > qslop ? lo - qslop : 0;
+            if (after.ret_val < lo_ok || after.ret_val > hi + qslop || after.ret_val < prev) {
                 CHECK(0, "cntpct sw1 fast bracket fail iter=%d: got=%llu [%llu..%llu] prev=%llu",
                       i, (unsigned long long)after.ret_val, (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)prev);
                 break;
@@ -734,7 +749,8 @@ int main(int argc, char **argv) {
             after = before;
             run_fast_timer_torture(&after, dm_fast_cntpct, kgate);
             uint64_t hi = guest_ticks();
-            if (after.ret_val < lo || after.ret_val > hi || after.ret_val < prev) {
+            uint64_t lo_ok = lo > qslop ? lo - qslop : 0;
+            if (after.ret_val < lo_ok || after.ret_val > hi + qslop || after.ret_val < prev) {
                 CHECK(0, "cntpct sw2 fast bracket fail iter=%d", i);
                 break;
             }
