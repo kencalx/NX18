@@ -46,6 +46,7 @@
 #include "host_msl.h"
 #include "nvn_dirty.h"
 #include "../../host/dm_line.h"   // DM_LINE: the hot shared words, each alone on its 128-byte line
+#include "../../host/dm_gov.h"    // Hyper-Governor memory telemetry & proactive trim hook
 #include "dm_copy.h"   // dm_copy_big: large CPU copies through the SME unit (linear texture rows, pool tables, unaligned vertex streams, capture regions)
 #include "nvn_depth_clear.h"
 #include "nvn_dbnd.h"   // depth bounds (OP_DEPTH_BOUNDS)
@@ -17292,6 +17293,11 @@ static void tex_idle_commit(void) {   // mtl_sub_commit, submit thread, before t
     g_tidle_at = ns;
     uint64_t lo = by_head ? tidle_low() : 0, av = by_head ? g_rh_avail() : 0; uint32_t now = g_tu_now;
     uint64_t want = by_head && av && av < lo ? 2 * lo - av : 0, fcap = by_foot ? tidle_foot_cap() : 0, foot = by_foot ? g_tidle_foot() : 0, want_f = 0;
+    if (av || foot) {
+        uint32_t av_mb = av ? (uint32_t)(av >> 20) : (&dm_gov_telem_line_ ? atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed) : 0u);
+        uint32_t fp_mb = foot ? (uint32_t)(foot >> 20) : (&dm_gov_telem_line_ ? atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed) : 0u);
+        dm_gov_note_memory_mb(av_mb, fp_mb);
+    }
     if (foot > fcap) want_f = foot - (fcap - fcap / 8);
     else { g_tidle_foot_every = TIDLE_EVERY_NS; g_tidle_trim_every = TIDLE_TRIM_NS; }   // under the cap: the back-off ends
     int backoff = !want && want_f && g_tidle_foot_last && ns - g_tidle_foot_last < g_tidle_foot_every;   // backing off (tidle_foot_backoff)
@@ -25578,6 +25584,7 @@ static int tu_burst_next(int on, uint64_t rise, uint64_t avail, uint64_t quiet_n
 static void tu_burst_read(uint64_t t) {
     if (!tu_burst_mode()) { g_tu_burst = 0; return; }
     uint64_t fp = g_tu_foot ? g_tu_foot() : 0, lo = fp;
+    if (g_tu_hr || fp) dm_gov_note_memory_mb((uint32_t)(g_tu_hr >> 20), (uint32_t)(fp >> 20));
     if (!fp) return;
     uint64_t rise = tu_burst_rise(t, fp, &lo);
     if (g_tu_burst && rise >= TU_BURST_QUIET) g_tu_bs.quiet_t = 0; else if (g_tu_burst && !g_tu_bs.quiet_t) g_tu_bs.quiet_t = t;
@@ -38864,6 +38871,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     tu_dead_stats rt = level == 1 || level == 2 ? tu_press_warning() : (tu_dead_stats){0}; uint64_t brt = rt.bytes + rt.fam_bytes;
     int foot = level == TRIM_FOOT;   // the footprint cap's (tidle_trim_ask): the caches kept for reuse alone, not the upload staging blocks, the finalized-texture table or frame generation
     uint64_t avail_now = g_rh_avail ? g_rh_avail() : 0;
+    dm_gov_note_memory_mb((uint32_t)(avail_now >> 20), (uint32_t)(fp0 >> 20));
     uint64_t brh;
     if (foot && (!avail_now || avail_now >= TU_LOW_HEADROOM)) brh = rh_trim_keep(128ull << 20, 32ull << 20, 2000000000ull, &nrh);
     else if (level == 1 || level == 2 || level == TRIM_LOW || foot) brh = rh_trim_keep(32ull << 20, 16ull << 20, 250000000ull, &nrh);
@@ -38893,6 +38901,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     uint64_t bndve = ndve_trim(level, fence);
     if (level >= 3 || (level >= 2 && !autohdr_neural_wanted()) || !autohdr_neural_wanted())
         autohdr_neural_trim(level >= 3);
+    if (level >= 2 && nvn_hyper_gov_trim) nvn_hyper_gov_trim(level);
     if (level >= 3) g_present_bvalid &= ~8u;
     if (fence <= atomic_load(&g_done)) defer_drain();   // drained/background trims: retire ghost and unheld g_alias textures from residency immediately
     res_commit();   // the heaps leave the residency set now; the rest once their fence has passed (defer_obj_at drains at once a fence the GPU has passed)
@@ -38919,6 +38928,7 @@ int mtl_pressure(int level) {
     uint64_t fp = mem_footprint(); const double M = 1048576.0;
 #if TARGET_OS_IPHONE
     uint64_t left = (uint64_t)os_proc_available_memory();
+    dm_gov_note_memory_mb((uint32_t)(left >> 20), (uint32_t)(fp >> 20));
     if (level) LOG("front end: iOS memory warning (%llu s after launch): footprint %llu MiB, %llu MiB left (%s)", (unsigned long long)((now_ns() - g_t0_ns) / 1000000000ull),
                    (unsigned long long)(fp >> 20), (unsigned long long)(left >> 20), level >= 2 ? "critical" : "warning");   // scripts/devlog.py reads this line (mem_warning)
     MLOG("%s: footprint %.0f MB, %.0f MB to the memory limit (os_proc_available_memory)", g_trim_why[level >= 0 && level <= 2 ? level : 2], fp / M, left / M);
@@ -38926,6 +38936,8 @@ int mtl_pressure(int level) {
     // The Mac has no per-process limit: the system's free and purgeable pages, and the kernel's memorystatus level (the percentage of memory available)
     vm_statistics64_data_t vs; mach_msg_type_number_t vn = HOST_VM_INFO64_COUNT; int lvl = -1; size_t ln = sizeof lvl; vm_size_t pg = 0; host_page_size(mach_host_self(), &pg);
     int vok = host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &vn) == KERN_SUCCESS; sysctlbyname("kern.memorystatus_level", &lvl, &ln, NULL, 0);
+    uint64_t left = g_rh_avail ? g_rh_avail() : 0;
+    dm_gov_note_memory_mb((uint32_t)(left >> 20), (uint32_t)(fp >> 20));
     MLOG("%s: footprint %.0f MB; system free %.0f MB, purgeable %.0f MB, file-backed %.0f MB, memorystatus level %d%%", g_trim_why[level >= 0 && level <= 2 ? level : 2], fp / M,
          vok ? (double)vs.free_count * pg / M : -1, vok ? (double)vs.purgeable_count * pg / M : -1, vok ? (double)vs.external_page_count * pg / M : -1, lvl);
 #endif
@@ -38942,6 +38954,23 @@ int mtl_pressure(int level) {
     }
     trim_req_raise(want);   // a warning or critical; level 3 (going to the background) is dm_gfx_suspend's own, after its drain
     return 1;
+}
+static const uint64_t GOV_TRIM_GAP_NS = 5000000000ull;
+DM_LINE(_Atomic uint64_t, g_gov_trim_last);
+#define g_gov_trim_last (g_gov_trim_last_line_.g_gov_trim_last)
+void mtl_gov_request_trim(int tier) {
+    if (tier <= 0 || !mem_trim_on()) return;
+    int want = tier >= 2 ? TRIM_LOW : TRIM_FOOT;
+    int cur = atomic_load_explicit(&g_trim_req, memory_order_relaxed);
+    if (cur == 1 || cur == 2 || cur == TRIM_LOW || cur == want) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t last = atomic_load_explicit(&g_gov_trim_last, memory_order_relaxed);
+    if ((last && now >= last && now - last < GOV_TRIM_GAP_NS) ||
+        !atomic_compare_exchange_strong(&g_gov_trim_last, &last, now))
+        return;
+    cur = atomic_load_explicit(&g_trim_req, memory_order_acquire);
+    if (cur == 1 || cur == 2 || cur == TRIM_LOW || cur == want) return;
+    trim_req_raise(tier >= 2 ? TRIM_LOW : TRIM_FOOT);
 }
 // A GPU out-of-memory command buffer failure (res_top_once, any thread; ported from kid-with-sword-remake dd434b17, cheemu21, MIT): a critical trim at the next submission's start
 // (g_trim_req 2, mtl_trim_at level 2), as at iOS's critical memory pressure, before the failures can add up to the 32 that end the game. Ocarina of Time reached 8.3 GB GPU allocated

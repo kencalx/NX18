@@ -15,6 +15,9 @@
 // not updated. The intermediate tensors the skipped dispatches would have written stay unwritten: the network reads them only within the frame's sequence
 
 #include "nvn_ane.h"
+#ifndef NX_DM_GOV_H
+#include "../../host/dm_gov.h"
+#endif
 
 #ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
 #define NX_DM_THERMAL_LEVEL_LINE_DECLARED 1
@@ -121,12 +124,20 @@ static int ndve_parse(const char *e, int mfx_default) {
     if (end == e || *end) return -1;
     return v ? NDVE_NET : NDVE_GAME;
 }
+static int g_ndve_ane_explicit_off;
 static int ndve_ane_on(void) {
     static int on = -1;
     if (on >= 0) return on;
     const char *e = getenv("DM_NDVE_ANE");
-    if (e && *e) return on = (atoi(e) != 0);
+    if (e && *e) {
+        g_ndve_ane_explicit_off = (atoi(e) == 0);
+        return on = (atoi(e) != 0);
+    }
+    g_ndve_ane_explicit_off = 0;
     return on = (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
+}
+static int ndve_ane_wanted(void) {
+    return ndve_ane_on() || (!g_ndve_ane_explicit_off && (dm_gov_rail_flags() & NX_GOV_RAIL_PREFER_ANE) != 0u);
 }
 static _Atomic uint64_t g_ndve_power_at;
 static _Atomic int g_ndve_th, g_ndve_lp, g_ndve_battery, g_ndve_aside;
@@ -152,19 +163,23 @@ static int ndve_ane_power_step_aside(void) {
     int lp = atomic_load_explicit(&g_ndve_lp, memory_order_relaxed);
     int bat = atomic_load_explicit(&g_ndve_battery, memory_order_relaxed);
     int rung = nvn_heat_rung();
-    int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0);
+    int gov_aside = (dm_gov_rail_flags() & NX_GOV_RAIL_NDVE_STEP_ASIDE) != 0u;
+    int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0 || gov_aside);
     int prev = atomic_exchange_explicit(&g_ndve_aside, aside, memory_order_relaxed);
     if (aside != prev) {
-        MLOG("NDVE ANE: %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d)",
-             aside ? "steps aside -> 1-pass MetalFX movie scaling" : "resumed", th, rung, lp, bat);
+        MLOG("NDVE ANE: %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d, gov=%d)",
+             aside ? "steps aside -> 1-pass MetalFX movie scaling" : "resumed", th, rung, lp, bat, gov_aside);
     }
     return aside;
 }
 static int g_ndve_ab;   // sw_mode's value for DM_NDVE_ENGINE=ab
+static int g_ndve_engine_pinned;
 static int ndve_sel(void) {
     static int m = -1;
     if (m >= 0) return m;
-    const char *e = getenv("DM_NDVE_ENGINE"); int v = ndve_parse(e, NDVE_MFX_DEFAULT);
+    const char *e = getenv("DM_NDVE_ENGINE");
+    g_ndve_engine_pinned = (e && *e) ? 1 : 0;
+    int v = ndve_parse(e, NDVE_MFX_DEFAULT);
     if (v < 0) { v = ndve_parse(NULL, NDVE_MFX_DEFAULT); MLOG("[RED] DM_NDVE_ENGINE=%s: 0, 1, mfx, ane, ab or check; keeping the default (%s)", e, v == NDVE_MFX ? "mfx" : "1"); }
     if (v == NDVE_AB) { g_ndve_ab = sw_mode_of("DM_NDVE_ENGINE", e, 0); MLOG("DM_NDVE_ENGINE=ab: the movie by MetalFX in the phases it is on in, by the host's network in the others"); }
     return m = v;
@@ -729,7 +744,7 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
             const int bound = ndve_rs_bound(cs, 1, &rpic, &dith, &out), flip = c[19] != 0, rows = !flip || (bound && c[18] == (int32_t)out.height - 1);
             int sides = 0;
             id<MTLTexture> mfx_src = pic;
-            if (ndve_ane_on() && !ndve_ane_power_step_aside() && atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(pic, nil, 0) == 2) {
+            if (ndve_ane_wanted() && !ndve_ane_power_step_aside() && atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(pic, nil, 0) == 2) {
                 mfx_src = g_nd.ane_pic;
             }
             if (bound && rows && ndve_mfx_scale(mfx_src, out, flip, &sides)) {
@@ -757,9 +772,11 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
     if (g_nd.pos == 0) {   // a sequence starts: MetalFX, ANE or the host's network for all of it (an A/B phase changes only between sequences)
         if (i != 1 || g_nd.state != 2) return 0;
         const int kind = ndve_kind();
-        if (!chk && kind == NDVE_MFX && atomic_load(&g_nd.mfx_state) == 0) ndve_mfx_make();
-        g_nd.seq_mfx = !chk && kind == NDVE_MFX && g_nd.mfx_state == 2;
-        g_nd.seq_ane = !chk && kind == NDVE_ANE;
+        const int gov_mfx_aside = !chk && !g_ndve_engine_pinned && kind == NDVE_NET && ((dm_gov_rail_flags() & NX_GOV_RAIL_NDVE_STEP_ASIDE) != 0u);
+        if (!chk && ((kind == NDVE_MFX && atomic_load(&g_nd.mfx_state) == 0) || (gov_mfx_aside && atomic_load(&g_nd.mfx_state) <= 0))) ndve_mfx_make();
+        g_nd.seq_mfx = !chk && (kind == NDVE_MFX || gov_mfx_aside) && g_nd.mfx_state == 2;
+        const int gov_ane_net = !chk && !g_ndve_engine_pinned && kind == NDVE_NET && !g_nd.seq_mfx && ndve_ane_wanted() && !ndve_ane_power_step_aside();
+        g_nd.seq_ane = !chk && (kind == NDVE_ANE || gov_ane_net);
     }
     else if (ndve_index(cs, g_nd.pos) != g_nd.pos) return ndve_fail(cs, "a dispatch out of the network's order");
     const int p = g_nd.pos ? g_nd.pos : 1;
@@ -782,7 +799,7 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
     id<MTLBuffer> wbuf = (__bridge id<MTLBuffer>)wb;
     const void *w_cpu = (wbuf && wbuf.storageMode != MTLStorageModePrivate && wbuf.contents && wo + NDVE_WBYTES <= wbuf.length) ? ((const uint8_t *)wbuf.contents + wo) : NULL;
     if (g_nd.seq_mfx) {
-        if (ndve_ane_on() && !ndve_ane_power_step_aside() && atomic_load(&g_nd.ane_state) == 0 && w_cpu) ndve_ane_start(w_cpu);
+        if (ndve_ane_wanted() && !ndve_ane_power_step_aside() && atomic_load(&g_nd.ane_state) == 0 && w_cpu) ndve_ane_start(w_cpu);
         g_nd.m_pic = rgba; g_nd.m_net = out; g_nd.m_net_ser = ndve_ser(out_id); g_nd.m_wgpu = wgpu; g_nd.pos = 13; return 1;
     }
     if (g_nd.seq_ane) {

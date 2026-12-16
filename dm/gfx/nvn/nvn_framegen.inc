@@ -37,6 +37,9 @@
 #include "nvn_framegen.h"
 #include "nvn_fg_coreai_pkg.h"
 #include "nvn_ane.h"
+#ifndef NX_DM_GOV_H
+#include "../../host/dm_gov.h"
+#endif
 #define NX_FG_PRE_HUD_HOOKS 1
 
 #ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
@@ -1051,17 +1054,33 @@ static fg_ane_pick_t fg_ane_pick_slots(int cut_now, int prev_still) {
     return out;
 }
 
+static int g_fg_ane_explicit_off;
 static int fg_ane_on(void) {
     static int v = -1;
     if (v >= 0) return v;
     const char *e = getenv("DM_FRAMEGEN_ANE");
-    if (e && *e) { v = (atoi(e) != 0); return v; }
+    if (e && *e) {
+        v = (atoi(e) != 0);
+        g_fg_ane_explicit_off = (v == 0);
+        return v;
+    }
+    g_fg_ane_explicit_off = 0;
     v = (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
     return v;
 }
 
+static int fg_ane_explicit_off(void) {
+    (void)fg_ane_on();
+    return g_fg_ane_explicit_off;
+}
+
+static int fg_ane_active_wanted(void) {
+    return fg_ane_on() || (!fg_ane_explicit_off() && (dm_gov_rail_flags() & NX_GOV_RAIL_PREFER_ANE) != 0u);
+}
+
 static void fg_ane_load_async(void) {
-    if (!fg_ane_on() || !nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16_zero_copy || !nvn_ane_available()) {
+    if (!fg_ane_active_wanted()) return;
+    if (!nvn_ane_available || !nvn_ane_load_mlmodelc || !nvn_ane_eval_f16_zero_copy || !nvn_ane_available()) {
         atomic_store(&g_fg_ane_state, -1);
         return;
     }
@@ -1276,7 +1295,7 @@ static _Atomic uint64_t g_fg_me_runs, g_fg_me_cuts;
 static int fg_me_init(void) {
     if (g_fg_me_init_state) {
         if (g_fg_me_init_state == 1 && g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack &&
-            fg_ane_on() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 0) {
+            fg_ane_active_wanted() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 0) {
             fg_ane_load_async();
         }
         return g_fg_me_init_state == 1;
@@ -1342,7 +1361,7 @@ static int fg_me_init(void) {
     g_fg_me_pso_ane_unpack = host_msl_cps_simd(comp, lib, @"fg_ane_unpack_m1", nil, &e);
     g_fg_me_up_256 = psos[4].maxTotalThreadsPerThreadgroup >= 256;
     g_fg_me_at = at; g_fg_cut_at = cut_at; g_fg_me_samp = samp; g_fg_me_samp_rid = samp.gpuResourceID; g_fg_me_init_state = 1;
-    if (g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_on()) fg_ane_load_async();
+    if (g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_active_wanted()) fg_ane_load_async();
     MLOG("frame generation: host Metal 4 GPU hierarchical luma+depth motion estimator & active-tile render cut-guard initialized (DM_FRAMEGEN_HOST_MOTION=1)");
     return 1;
 }
@@ -2000,6 +2019,13 @@ static struct { double target, end; int gen; } g_fg_paced[FG_SHOWN];
 static uint64_t g_fg_paced_n;
 static void fg_paced(double target, double end, int gen) {
     if (target <= 0 || end <= 0) return;
+    double mg_us = (target - end) * 1e6;
+    if (isfinite(mg_us)) {
+        if (mg_us > 100000.0) mg_us = 100000.0;
+        else if (mg_us < -100000.0) mg_us = -100000.0;
+        uint32_t fg120 = (g_link_mode == 2 && (gen || atomic_load_explicit(&g_fg_idle, memory_order_relaxed) == 0)) ? 1u : 0u;
+        dm_gov_note_present_margin_us((int32_t)llround(mg_us), fg120);
+    }
     os_unfair_lock_lock(&g_fg_shown_lk);
     g_fg_paced[g_fg_paced_n % FG_SHOWN].target = target; g_fg_paced[g_fg_paced_n % FG_SHOWN].end = end; g_fg_paced[g_fg_paced_n % FG_SHOWN].gen = gen; g_fg_paced_n++;
     os_unfair_lock_unlock(&g_fg_shown_lk);
@@ -2466,6 +2492,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             if (fg_th < 0) fg_th = atomic_load_explicit(&g_fg_th, memory_order_relaxed);
             // Thermal-smart Fair (1) ANE preference: suppress ~2 W GPU MPP / ML flow fallback when thermal >= 1 or rung >= 1, keeping < 0.2 W FgAneFlowNet active.
             int fg_thermal_eco = fg_eco_on() || fg_th >= 1 || nvn_heat_rung() >= 1;
+            if ((dm_gov_rail_flags() & NX_GOV_RAIL_SUPPRESS_GPU_ML) != 0u) fg_thermal_eco = 1;
             if (me_have_prev && !fg_thermal_eco) {
                 int tight_120 = g_link_mode == 2 && g_lk_deadline > 0 && (g_lk_deadline - CACurrentMediaTime()) < 0.002;
                 if (atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed)) {
@@ -2478,7 +2505,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                     use_ml = 1;
                 }
             }
-            if (me_have_prev && fg_ane_on() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2) {
+            if (me_have_prev && fg_ane_active_wanted() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2) {
                 (void)fg_me_ensure_m1_ml((NSUInteger)me_w[1], (NSUInteger)me_h[1]);
                 (void)fg_ane_ensure_bufs();
             }
@@ -2549,7 +2576,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         [ce setComputePipelineState:g_fg_me_pso_pyr];
         [ce dispatchThreadgroups:MTLSizeMake((pw + 15) / 16, (ph + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         if (me_have_prev) {
-            const int ane_avail = fg_ane_on() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
+            const int ane_avail = fg_ane_active_wanted() && atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
                                   g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_ensure_bufs();
             if (ane_avail) {
                 const int cut_now = in.reset || atomic_load_explicit(&g_fg_cut_reset, memory_order_relaxed);
@@ -2586,9 +2613,13 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 [ce setComputePipelineState:g_fg_me_pso_ane_unpack];
                 [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)me_w[1] + 15) / 16, ((NSUInteger)me_h[1] + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                 m1_src_rid = g_fg_me_tag.m1_ml_rid;
-                atomic_fetch_add_explicit(&g_fg_ane_hits, 1, memory_order_relaxed);
+                uint64_t hits = atomic_fetch_add_explicit(&g_fg_ane_hits, 1, memory_order_relaxed) + 1;
+                dm_gov_note_fg_ane((uint32_t)hits, (uint32_t)atomic_load_explicit(&g_fg_ane_misses, memory_order_relaxed));
             } else {
-                if (ane_avail) atomic_fetch_add_explicit(&g_fg_ane_misses, 1, memory_order_relaxed);
+                if (ane_avail) {
+                    uint64_t misses = atomic_fetch_add_explicit(&g_fg_ane_misses, 1, memory_order_relaxed) + 1;
+                    dm_gov_note_fg_ane((uint32_t)atomic_load_explicit(&g_fg_ane_hits, memory_order_relaxed), (uint32_t)misses);
+                }
                 // Coarse block match on L2 with 10x10 cur + 20x20 motion-anchored prev TG-SRAM + 2-step diamond + parabolic fit (fixed 8x8 threadgroup)
                 [at setTexture:g_fg_me_tag.l2_rid[me_cur_slot] atIndex:0];
                 [at setTexture:g_fg_me_tag.l2_rid[me_prev_slot] atIndex:1];

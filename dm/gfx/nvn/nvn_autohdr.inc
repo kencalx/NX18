@@ -18,6 +18,9 @@
 #ifndef DM_LINE
 #include "../../host/dm_line.h"
 #endif
+#ifndef NX_DM_GOV_H
+#include "../../host/dm_gov.h"
+#endif
 #include "nvn_autohdr_coreai_pkg.h"
 #include "nvn_ane.h"
 
@@ -177,7 +180,7 @@ static int g_ah_ane_has_luma;
 static int autohdr_ane_preferred(void) {
     char e[16] = "";
     if (front_env_copy("DM_AUTOHDR_ANE", e, sizeof e) && *e) return atoi(e) != 0;
-    return (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : 0;
+    return (TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST) ? 1 : ((dm_gov_rail_flags() & NX_GOV_RAIL_PREFER_ANE) != 0u ? 1 : 0);
 }
 
 static void autohdr_ane_init_locked(void) {
@@ -287,11 +290,12 @@ static int autohdr_power_step_aside(void) {
     // stepping aside only at th >= 2 / rung >= 2 (or on GPU MPP/ML mode at rung > 0).
     int ane_ready = autohdr_ane_preferred() && atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) == 2;
     int rung_aside = ane_ready ? (rung >= 2) : (rung > 0);
-    int aside = (th >= 2 || rung_aside || lp != 0 || bat != 0);
+    int gov_aside = (dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) != 0u;
+    int aside = (th >= 2 || rung_aside || lp != 0 || bat != 0 || gov_aside);
     int prev = atomic_exchange_explicit(&g_ah_stepped_aside, aside, memory_order_relaxed);
     if (aside != prev) {
-        MLOG("present: neural Auto-HDR %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d)",
-             aside ? "steps aside -> fs_edr fallback" : "resumed", th, rung, lp, bat);
+        MLOG("present: neural Auto-HDR %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d, gov=%d)",
+             aside ? "steps aside -> fs_edr fallback" : "resumed", th, rung, lp, bat, gov_aside);
     }
     return aside;
 }
@@ -657,6 +661,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
             dispatch_async(eval_q, ^{ @autoreleasepool {
                 const int ish[4] = {1, 6, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
                 const int osh[4] = {1, 2, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
+                dm_gov_note_ah_ane(1u);
                 if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
                     nvn_ane_eval_f16(am, in_b.contents, ish, out_b.contents, osh)) {
                     if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap) {
@@ -664,6 +669,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
                         atomic_store_explicit(&g_ah_ane_ready_slot, target_slot, memory_order_release);
                     }
                 }
+                dm_gov_note_ah_ane(0u);
                 atomic_store_explicit(&g_ah_ane_busy[target_slot], 0, memory_order_release);
             } });
         } else if (ane_st == 1 && in_b && out_b && load_q && eval_q) {
@@ -680,6 +686,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
                     dispatch_async(eval_q, ^{ @autoreleasepool {
                         const int ish[4] = {1, 6, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
                         const int osh[4] = {1, 2, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
+                        dm_gov_note_ah_ane(1u);
                         if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
                             nvn_ane_eval_f16(am_loaded, in_b.contents, ish, out_b.contents, osh)) {
                             if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap) {
@@ -687,6 +694,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
                                 atomic_store_explicit(&g_ah_ane_ready_slot, target_slot, memory_order_release);
                             }
                         }
+                        dm_gov_note_ah_ane(0u);
                         atomic_store_explicit(&g_ah_ane_busy[target_slot], 0, memory_order_release);
                     } });
                 } else {

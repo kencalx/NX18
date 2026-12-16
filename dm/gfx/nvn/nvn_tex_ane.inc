@@ -11,6 +11,9 @@
 #endif
 #include "nvn_ane.h"
 #include "nvn_postaa_tex_pkg.h"
+#ifndef NX_DM_GOV_H
+#include "../../host/dm_gov.h"
+#endif
 
 static inline int tex_ane_fmt_kind(MTLPixelFormat pf) {
     if (pf == MTLPixelFormatBC1_RGBA_sRGB) return 1;
@@ -764,6 +767,7 @@ static int g_tex_ane_ready_n;
 @end
 
 static int tex_ane_budget_ok(uint64_t add_bytes) {
+    if ((dm_gov_rail_flags() & NX_GOV_RAIL_PAUSE_TEX_ANE) != 0u) return 0;
     if (atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) + add_bytes > TEX_ANE_MAX_BYTES) return 0;
     if (g_rh_avail) {
         uint64_t avail = g_rh_avail();
@@ -803,11 +807,12 @@ static int tex_ane_power_step_aside(void) {
     int lp = atomic_load_explicit(&g_tex_ane_lp, memory_order_relaxed);
     int bat = atomic_load_explicit(&g_tex_ane_battery, memory_order_relaxed);
     int rung = nvn_heat_rung();
-    int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0);
+    int gov_pause = (dm_gov_rail_flags() & NX_GOV_RAIL_PAUSE_TEX_ANE) != 0u;
+    int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0 || gov_pause);
     int prev = atomic_exchange_explicit(&g_tex_ane_aside, aside, memory_order_relaxed);
     if (aside != prev) {
-        MLOG("texture ANE: %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d)",
-             aside ? "steps aside under thermal/battery pressure" : "resumed", th, rung, lp, bat);
+        MLOG("texture ANE: %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d, gov_pause=%d)",
+             aside ? "steps aside under thermal/battery/governor pressure" : "resumed", th, rung, lp, bat, gov_pause);
     }
     return aside;
 }
@@ -890,7 +895,8 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
         }];
 #endif
     });
-    atomic_fetch_add_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel);
+    int inf_add = atomic_fetch_add_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel) + 1;
+    dm_gov_note_tex_ane((uint32_t)(inf_add > 0 ? inf_add : 0));
     __weak NvPkg *wpk = pk;
     const void *mem = t->mem;
     uint64_t lsize = t->L.size;
@@ -928,7 +934,8 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
             free(out);
         }
         free(bc_copy);
-        atomic_fetch_sub_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel);
+        int inf_sub = atomic_fetch_sub_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel) - 1;
+        dm_gov_note_tex_ane((uint32_t)(inf_sub > 0 ? inf_sub : 0));
     } });
 }
 

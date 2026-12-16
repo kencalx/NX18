@@ -106,3 +106,4 @@ static inline int nvn_rt_enc_starved(double period_ms, double decl_enc_ms, doubl
     double need = want_enc_ms < enc_cap ? want_enc_ms : enc_cap;
     return need > decl_enc_ms + 0.20;
 }
+static inline uint64_t nvn_rtw_over_count(const nvn_rtw *w) { return w ? __atomic_load_n(&w->over, __ATOMIC_RELAXED) : 0; }

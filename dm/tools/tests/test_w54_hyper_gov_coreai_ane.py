@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# pyright: reportMissingImports=false
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+BUILDER = ROOT / "dm/gfx/tools/build_hyper_gov_coreai.py"
+PKG_H = ROOT / "dm/gfx/nvn/nvn_hyper_gov_pkg.h"
+GOV_M = ROOT / "dm/gfx/nvn/nvn_hyper_gov.m"
+ANE_M = ROOT / "dm/gfx/nvn/nvn_ane.m"
+HOST_DIR = ROOT / "dm/host"
+NVN_DIR = ROOT / "dm/gfx/nvn"
+THIS_TEST = Path(__file__).resolve()
+
+HARNESS_M = r"""
+#import <Foundation/Foundation.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "dm_gov.h"
+
+static uint16_t f32_to_f16(float f) {
+    _Float16 h = (_Float16)f;
+    uint16_t bits = 0;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+static uint64_t now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static int g_pass = 0, g_fail = 0;
+#define CHK(cond, fmt, ...) do { \
+    if (cond) { g_pass++; } \
+    else { g_fail++; fprintf(stderr, "FAIL line %d: " fmt "\n", __LINE__, ##__VA_ARGS__); } \
+} while (0)
+
+int main(void) {
+    @autoreleasepool {
+        CHK(nvn_hyper_gov_pkg_hash32() != 0u, "pkg hash nonzero");
+
+        // 1. Build 4 synthetic regime inputs: cool, pre-droop thermal, CPU burst, memory leak
+        uint16_t regimes[4][NX_GOV_CHANNELS * NX_GOV_WINDOW];
+        memset(regimes, 0, sizeof(regimes));
+        for (int r = 0; r < 4; r++) {
+            for (int t = 0; t < 16; t++) {
+                float frac = (float)t / 15.0f;
+                float ch[16] = {
+                    0.40f, 0.02f, 0.95f, 0.02f, 0.25f, 0.00f, 0.833f, 0.78f,
+                    0.00f, 0.00f, 0.00f, 0.05f, 0.50f, 0.00f, 0.95f, 0.00f
+                };
+                if (r == 1) { // pre-droop thermal ramp
+                    ch[0] = 0.75f + 0.12f * frac;
+                    ch[1] = 0.10f + 0.25f * frac;
+                    ch[2] = 0.92f - 0.26f * frac;
+                    ch[4] = 0.62f + 0.22f * frac;
+                    ch[5] = frac > 0.7f ? 0.33f : 0.0f;
+                    ch[7] = 0.52f - 0.12f * frac;
+                } else if (r == 2) { // cool CPU-bound burst
+                    ch[0] = 0.45f;
+                    ch[2] = 0.94f;
+                    ch[3] = 0.28f;
+                    ch[6] = 0.78f;
+                    ch[7] = 0.42f;
+                    ch[8] = 0.75f;
+                    ch[10] = 0.30f;
+                } else if (r == 3) { // memory leak + 120Hz GPU saturation
+                    ch[0] = 0.90f;
+                    ch[7] = 0.28f;
+                    ch[11] = 0.65f + 0.20f * frac;
+                    ch[12] = 0.85f;
+                    ch[13] = 0.55f;
+                    ch[15] = 0.50f;
+                }
+                for (int c = 0; c < 16; c++) {
+                    regimes[r][c * 16 + t] = f32_to_f16(ch[c]);
+                }
+            }
+        }
+
+        // 2. C FP16 mirror sanity & latency
+        float c_out[4][12];
+        uint64_t ct0 = now_ns();
+        for (int it = 0; it < 200; it++) {
+            int ok = nvn_hyper_gov_cpu_eval_f16(regimes[it & 3], c_out[it & 3]);
+            CHK(ok == 1, "cpu eval ok");
+        }
+        double c_us = (double)(now_ns() - ct0) / (200.0 * 1000.0);
+        for (int r = 0; r < 4; r++) {
+            for (int i = 0; i < 12; i++) {
+                CHK(isfinite(c_out[r][i]) && c_out[r][i] >= -1.0f && c_out[r][i] <= 1.0f,
+                    "c_out finite bounded r=%d i=%d v=%f", r, i, c_out[r][i]);
+            }
+        }
+        // Directional physics checks on trained weights
+        CHK(c_out[1][8] < -0.10f, "pre-droop thermal proposes DRS cut (got %.3f)", c_out[1][8]);
+        CHK(c_out[2][9] > 0.05f, "cool CPU burst proposes RT boost (got %.3f)", c_out[2][9]);
+        CHK(c_out[3][11] > 0.20f, "mem/GPU pressure proposes ANE offload+trim (got %.3f)", c_out[3][11]);
+
+        // 3. Extreme outlier / NaN / zero-input safety sweep
+        uint16_t bad_in[NX_GOV_CHANNELS * NX_GOV_WINDOW];
+        for (int i = 0; i < NX_GOV_CHANNELS * NX_GOV_WINDOW; i++) {
+            bad_in[i] = (i % 3 == 0) ? 0x7e00u : (i % 3 == 1 ? 0x7c00u : 0x0000u);
+        }
+        float bad_out[12];
+        CHK(nvn_hyper_gov_cpu_eval_f16(bad_in, bad_out) == 1, "bad_in eval ok");
+        for (int i = 0; i < 12; i++) {
+            CHK(isfinite(bad_out[i]) && bad_out[i] >= -1.0f && bad_out[i] <= 1.0f,
+                "bad_out bounded i=%d v=%f", i, bad_out[i]);
+        }
+
+        // 4. Dedicated CoreML ANE async submit, poll, PSNR parity vs C mirror, and trim/reload cycle
+        double sum_sq = 0.0;
+        int n_cmp = 0;
+        uint32_t last_seq = 0;
+        double ane_ms_acc = 0.0;
+        int ane_runs = 0;
+        for (int r = 0; r < 4; r++) {
+            uint64_t t0 = now_ns();
+            int sub = nvn_hyper_gov_ane_submit(regimes[r]);
+            CHK(sub == 1, "ane submit r=%d", r);
+            float a_out[12] = {0};
+            uint32_t seq = 0;
+            int got = 0;
+            for (int w = 0; w < 2000; w++) {
+                if (nvn_hyper_gov_ane_poll(a_out, &seq) && seq > last_seq) {
+                    got = 1;
+                    last_seq = seq;
+                    break;
+                }
+                struct timespec ts = {0, 1000000};
+                nanosleep(&ts, NULL);
+            }
+            double dt_ms = (double)(now_ns() - t0) / 1e6;
+            CHK(got == 1, "ane poll completed r=%d", r);
+            if (got) {
+                if (r > 0) { ane_ms_acc += dt_ms; ane_runs++; }
+                for (int i = 0; i < 12; i++) {
+                    CHK(isfinite(a_out[i]) && a_out[i] >= -1.0f && a_out[i] <= 1.0f,
+                        "ane out bounded r=%d i=%d v=%f", r, i, a_out[i]);
+                    double d = (double)a_out[i] - (double)c_out[r][i];
+                    sum_sq += d * d;
+                    n_cmp++;
+                }
+            }
+        }
+        double mse = n_cmp > 0 ? sum_sq / (double)n_cmp : 1.0;
+        double psnr = mse <= 1e-12 ? 99.0 : 10.0 * log10(4.0 / mse);
+        double avg_ane_ms = ane_runs > 0 ? ane_ms_acc / (double)ane_runs : 999.0;
+        CHK(psnr >= 50.0, "ANE vs C FP16 PSNR >= 50 dB (got %.2f dB)", psnr);
+
+        // 5. Background unload (level=3) + fast reload cycle
+        nvn_hyper_gov_trim(3);
+        uint64_t rt0 = now_ns();
+        CHK(nvn_hyper_gov_ane_submit(regimes[1]) == 1, "reload submit after trim(3)");
+        float r_out[12] = {0};
+        uint32_t r_seq = 0;
+        int rgot = 0;
+        for (int w = 0; w < 2000; w++) {
+            if (nvn_hyper_gov_ane_poll(r_out, &r_seq) && r_seq > last_seq) { rgot = 1; break; }
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+        double reload_ms = (double)(now_ns() - rt0) / 1e6;
+        CHK(rgot == 1, "reload poll ok after trim(3)");
+        nvn_hyper_gov_trim(3);
+
+        printf("W54-2 ANE HyperGovAneNet: c_mirror=%.2f us | ane_async_avg=%.2f ms | reload=%.2f ms | psnr=%.2f dB | u_pred=[%.2f,%.2f,%.2f] (%d passed, %d failed)\n",
+               c_us, avg_ane_ms, reload_ms, psnr, c_out[1][8], c_out[2][9], c_out[3][11], g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+}
+"""
+
+
+class TestW54HyperGovCoreAiAneStatic(unittest.TestCase):
+    def test_pure_lf_and_zero_dm_switches(self) -> None:
+        for p in (BUILDER, PKG_H, GOV_M, THIS_TEST):
+            self.assertTrue(p.exists(), f"missing {p}")
+            data = p.read_bytes()
+            self.assertEqual(data.count(b"\r"), 0, f"CR found in {p}")
+        for p in (BUILDER, PKG_H, GOV_M):
+            txt = p.read_text(encoding="utf-8")
+            dm_hits = re.findall(r'["\'](DM_[A-Z0-9_]*[A-Z0-9])=?["\']', txt)
+            self.assertEqual(dm_hits, [], f"Unexpected DM_* switches in {p}: {dm_hits}")
+
+    def test_pkg_header_and_runtime_contracts(self) -> None:
+        hdr = PKG_H.read_text(encoding="utf-8")
+        self.assertIn("HYPER_GOV_ANE_PKG_HASH", hdr)
+        self.assertIn("HYPER_GOV_ANE_PKG_HASH32", hdr)
+        self.assertIn("k_hyper_gov_ane_files[]", hdr)
+        self.assertIn("k_hyper_gov_c1_w[", hdr)
+        self.assertIn("k_hyper_gov_chead_w[", hdr)
+
+        src = GOV_M.read_text(encoding="utf-8")
+        self.assertIn('dispatch_queue_create("nx18.hypergov.ane", attr)', src)
+        self.assertIn("QOS_CLASS_UTILITY", src)
+        self.assertIn("nvn_ane_load_mlmodelc(", src)
+        self.assertIn("nvn_ane_eval_f16(", src)
+        self.assertIn("nvn_ane_free(", src)
+        self.assertIn("UIApplicationDidEnterBackgroundNotification", src)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "CoreML ANE hardware tests run on macOS arm64")
+class TestW54HyperGovCoreAiAneDarwin(unittest.TestCase):
+    def test_ane_eval_parity_and_reload_cycle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w54_ane_gov_") as td:
+            tdir = Path(td)
+            src = tdir / "harness.m"
+            exe = tdir / "harness"
+            src.write_text(HARNESS_M, encoding="utf-8")
+            cc = subprocess.run(
+                [
+                    "clang", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                    f"-I{HOST_DIR}", f"-I{NVN_DIR}",
+                    str(src), str(GOV_M), str(ANE_M),
+                    "-framework", "Foundation", "-framework", "CoreML",
+                    "-o", str(exe),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cc.returncode, 0, f"compile failed:\n{cc.stderr}")
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            if run.stdout:
+                sys.stdout.write("\n[W54-2 ANE]\n" + run.stdout)
+                sys.stdout.flush()
+            self.assertEqual(run.returncode, 0, f"harness failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}")
+            self.assertIn("0 failed", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

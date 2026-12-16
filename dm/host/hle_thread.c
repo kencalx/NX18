@@ -26,6 +26,7 @@
 #include <stdatomic.h>
 #include <os/os_sync_wait_on_address.h>   // parked yields (park_yield)
 #include "dm_spin.h"   // WFET for the short spins (hand_spin, thr_free; DM_HOST_SPIN)
+#include "dm_gov.h"    // Safety-shielded ANE Hyper-Governor actuator readers (Wave 54)
 #include "dm_line.h"   // DM_LINE: the hot shared words, each alone on its 128-byte line
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
@@ -974,7 +975,7 @@ static void barrier_rescue_drop_target_locked(thr_t *dead) {   // Holding G
     }
 }
 static void barrier_rescue_try(thr_t *me, uint64_t now) {
-    uint64_t rescue_ns = dm_thermal_fast() >= 2 ? BARRIER_RESCUE_HOT_NS : BARRIER_RESCUE_NS;
+    uint64_t rescue_ns = dm_gov_rescue_ns(dm_thermal_fast(), BARRIER_RESCUE_NS, BARRIER_RESCUE_HOT_NS);
     if (!g_qos_map || !g_barrier_rescue || !me || atomic_load_explicit(&me->br_n, memory_order_relaxed)
         || !me->ys_t0 || now <= me->ys_t0 || now - me->ys_t0 < rescue_ns) return;
     if (__atomic_load_n(&me->qos, __ATOMIC_RELAXED) < (uint32_t)QOS_CLASS_USER_INTERACTIVE) return;

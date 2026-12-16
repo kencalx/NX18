@@ -25,6 +25,7 @@
 // instructions a draw against 32-48k
 #include "../../host/dm_spin.h"   // the short waits' WFET (DM_HOST_SPIN)
 #include "../../host/dm_line.h"   // DM_LINE (the queue words, g_cur_frame)
+#include "../../host/dm_gov.h"    // Hyper-Governor poll & record free-list cap readers
 #ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
 #define NX_DM_THERMAL_LEVEL_LINE_DECLARED 1
 __attribute__((weak, aligned(128), used)) union { _Atomic int v; char pad[128]; } dm_thermal_level_line_ = {0};
@@ -32,8 +33,8 @@ __attribute__((weak, aligned(128), used)) union { _Atomic int v; char pad[128]; 
 static inline int nx_thermal_fast(void) {
     return atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed);
 }
-static inline uint64_t ubc_poll_ns(void) { return nx_thermal_fast() >= 1 ? 0 : 2000; }
-static inline uint64_t rec_poll_ns(void) { return nx_thermal_fast() >= 1 ? 0 : 2000; }
+static inline uint64_t ubc_poll_ns(void) { return dm_gov_poll_ns(nx_thermal_fast(), 2000); }
+static inline uint64_t rec_poll_ns(void) { return dm_gov_poll_ns(nx_thermal_fast(), 2000); }
 typedef struct { void *d; const void *s; size_t n; } ubc_op;
 // The short waits on either side spin on WFET (DM_HOST_SPIN, dm_spin.h): the core stops until the watched word's line is written, at the yield spin's wake latency and about a
 // half of its energy (M4 Max, t_host_spin: wake p50 42-83 ns; 32 against 57 µJ per 5 µs wait). They are bounded in time now, not in passes: UBC_SPIN yields took 1.7 µs on an
@@ -944,7 +945,7 @@ static void *rec_thread(void *arg) {
         last_partial = (b->n < g_rec_blk);
         pthread_mutex_lock(&g_rb_mu);
         b->n = 0;
-        if (g_rb_nfree < REC_FREE_CAP) { b->next = g_rb_free; g_rb_free = b; g_rb_nfree++; }
+        if (g_rb_nfree < dm_gov_rec_free_cap(REC_FREE_CAP)) { b->next = g_rb_free; g_rb_free = b; g_rb_nfree++; }
         else free(b);
         b = g_rb_head;
         if (b) {

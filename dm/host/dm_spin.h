@@ -16,6 +16,7 @@
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+#include "dm_gov.h"
 
 // Lock-free 128 B cache-line-isolated global thermal level (strong definition in hle_os.c; weak fallback here so standalone tests link cleanly on Mach-O).
 // 0 = Nominal, 1 = Fair, 2 = Serious, 3 = Critical.
@@ -27,8 +28,7 @@ static inline int dm_thermal_fast(void) {
     return &dm_thermal_level_line_ ? atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed) : 0;
 }
 static inline uint64_t dm_spin_scale_thermal(uint64_t ns) {
-    int th = dm_thermal_fast();
-    return th <= 0 ? ns : th == 1 ? (ns >> 2) : 0;
+    return dm_gov_spin_scale_ns(ns, dm_thermal_fast());
 }
 
 static int dm_spin_v = -1;   // per translation unit: -1 not read yet, 0 yield spins, 1 WFET

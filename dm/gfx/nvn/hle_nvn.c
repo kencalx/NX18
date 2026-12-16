@@ -30,6 +30,8 @@
 #include "nvn_shkey.h"
 #include "dm_copy.h"   // dm_copy_big: sparse gathers, and the big-copy line of the power tick
 #include "../../host/dm_line.h"   // DM_LINE: isolate contended queue/submit locks on 128-byte lines
+#include "../../host/dm_spin.h"   // dm_thermal_fast() lock-free thermal level
+#include "../../host/dm_gov.h"    // Hyper-Governor 250 ms telemetry, RT budget & DRS target readers
 #include <os/lock.h>   // the render pass call site table (site_id)
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -3003,6 +3005,9 @@ void dm_gfx_suspend(int on) {
 void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
 // The guest's files (hle_svc.c, DM_GUEST_FILE): the pages the game gave back punched out now instead of at the next 10 s sweep; the bytes. A binary without the SVC layer (the graphics unit tests) has this weak one
 __attribute__((weak)) uint64_t dm_guest_file_trim(void) { return 0; }
+__attribute__((weak)) void dm_gov_tick_250ms(const dm_gov_sample_t *s) { (void)s; }
+__attribute__((weak)) void dm_gov_set_title_id(uint64_t title_id) { (void)title_id; }
+__attribute__((weak)) void nvn_hyper_gov_trim(int level) { (void)level; }
 // Memory pressure (front_ios.m, front_mac.m: a dispatch source on the system's memory pressure): mtl_pressure logs it and asks the next submission to trim the graphics caches (nvn_mtl.m mtl_trim_at); the guest's files are swept here, on the caller's queue
 void dm_gfx_pressure(int level) {
     if (!mtl_pressure(level)) return;
@@ -3010,6 +3015,7 @@ void dm_gfx_pressure(int level) {
 }
 // The trim at once: the graphics caches (mtl_trim) and the guest's files. Only with no submission open and the GPU drained, as after dm_gfx_suspend(1)'s drain
 uint64_t dm_gfx_trim(int level) {
+    if (nvn_hyper_gov_trim) nvn_hyper_gov_trim(level);
     uint64_t b = mtl_trim(level), g = dm_guest_file_trim();
     if (g) LOG("[mem] guest file: %.1f MB given back as holes for the memory trim", g / 1048576.0);
     return b + g;
@@ -4513,11 +4519,14 @@ static int nvn_host_pcores(void) {
     atomic_store_explicit(&cached, c, memory_order_relaxed);
     return c;
 }
+DM_LINE(_Atomic int, g_rt_budget_pinned);
+#define g_rt_budget_pinned (g_rt_budget_pinned_line_.g_rt_budget_pinned)
 static int nvn_rt_budget_pct(int pcores) {
     static _Atomic int cached = -1;
     int c = atomic_load_explicit(&cached, memory_order_relaxed);
     if (c >= 0) return c;
     const char *e = getenv("DM_RT_BUDGET_PCT");
+    atomic_store_explicit(&g_rt_budget_pinned, (e && *e) ? 1 : 0, memory_order_relaxed);
     int v = nvn_rt_budget_pct_parse(e, pcores);
     int was = -1;
     if (atomic_compare_exchange_strong(&cached, &was, v) && v > 0)
@@ -4539,7 +4548,8 @@ static double nvn_rt_clamp_slot_ex(int slot, uint64_t period_ns, double want_ms,
     if (record_want && slot >= 0 && slot <= 2 && want_ms > 0.0)
         atomic_store_explicit(&g_rt_want_us[slot], (uint32_t)(want_ms * 1000.0), memory_order_relaxed);
     int pcores = nvn_host_pcores();
-    int pct = nvn_rt_budget_pct(pcores);
+    int base_pct = nvn_rt_budget_pct(pcores);
+    int pct = dm_gov_rt_budget_pct(base_pct, pcores, atomic_load_explicit(&g_rt_budget_pinned, memory_order_relaxed), dm_thermal_fast());
     if (pct <= 0 || !period_ns) return want_ms;
     double active[3];
     nvn_rt_load_active(slot, active);
@@ -5441,10 +5451,12 @@ static void dr_line(uint64_t frame) {
 // floor, nothing moves). Only where the game's own dynamic resolution runs (state +0x40 1, DM_DYNAMIC_RESOLUTION=1: Balanced and Battery Saver; Quality holds full size before the
 // floor is read). Each change is a line with its reason; the dynamic-resolution line carries the window's summary
 static nvn_drs_gpu g_drs; static int g_drs_on = -1;
+static int g_drs_target_pinned = 0; static int g_drs_base_target_pm = 750;
 static int drs_gpu_on(void) {
     if (g_drs_on < 0) {
         const char *e = getenv("DM_DRS_GPU_TARGET"); int t = nvn_drs_gpu_parse(e);
         if (t < 0) { LOG("[RED] DM_DRS_GPU_TARGET=%s: not 0, off or 50-95; 75", e); t = 75; }
+        g_drs_target_pinned = (e && *e) ? 1 : 0; g_drs_base_target_pm = t * 10;
         nvn_drs_gpu_init(&g_drs, t); g_drs_on = t > 0;
         if (t) LOG("[nvn] dynamic resolution GPU headroom: a floor under the game's level while the GPU is busy over %d%% (2 windows of 250 ms) or the performance cores sit at their floor clock with the GPU busy 50%% or more (1 s); one level back up after 2 s under %d%%%s",
                    t, t - NVN_DRS_BAND_PM / 10, e && *e ? " (DM_DRS_GPU_TARGET)" : "");
@@ -5497,6 +5509,98 @@ static double drs_target_fps(void) {
     if (dm_fctl_hold30()) return 30;
     return nvn_rescue_target(dm_fps_state ? &page : NULL, fixed, dm_fps_state ? 0 : dm_fctl_top_fps());
 }
+static uint64_t g_gov_last_drs_ns;
+static double gov_gpu_probe_ratio(void) {
+    double r1 = 0;
+    const uint64_t pn = mtl_gpu_probe_last(&r1);
+    static uint64_t pn0;
+    static double pr[2];
+    if (pn && pn != pn0) { pn0 = pn; pr[0] = pr[1]; pr[1] = r1; }
+    return pr[0] > 0 && pr[1] > 0 ? (pr[0] < pr[1] ? pr[0] : pr[1]) : 0;
+}
+static double gov_current_scale(int stub, int level, int nl) {
+    double v = nvn_render_scale_now(NULL);
+    if (v >= 0.5 && v <= 1.0) return v;
+    if (stub && nl > 1 && level > 0) {
+        double s = 1.0 - 0.5 * (double)level / (double)(nl - 1);
+        return s < 0.5 ? 0.5 : (s > 1.0 ? 1.0 : s);
+    }
+    return drs_scale_f(g_drs.floor);
+}
+static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
+                               const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
+                               double fps, double tgt, double drs_sc) {
+    if (!dm_gov_tick_250ms) return;
+    static int tid_sent;
+    if (!tid_sent) {
+        tid_sent = 1;
+#ifdef DM_GAME_PROGRAM_ID
+        if (dm_gov_set_title_id) dm_gov_set_title_id((uint64_t)DM_GAME_PROGRAM_ID);
+#endif
+    }
+    static double pclk_peak;
+    if (pclk > pclk_peak) pclk_peak = pclk;
+    if (pclk_max > pclk_peak) pclk_peak = pclk_max;
+    dm_gov_sample_t samp;
+    memset(&samp, 0, sizeof samp);
+    samp.now_ns = now;
+    samp.gpu_busy = (float)busy;
+    samp.gpu_dvfs_ratio = (float)ratio;
+    samp.pclk_ghz = (float)pclk;
+    samp.pclk_max_ghz = (float)pclk_peak;
+    if (pd_ok && p0 && p1 && dt_ns > 0) {
+        uint64_t cpu_d = nvn_pd_d(p0->cpu_ns, p1->cpu_ns);
+        uint64_t run_d = nvn_pd_d(p0->run_ns, p1->run_ns);
+        uint64_t energy_d = nvn_pd_d(p0->energy_nj, p1->energy_nj);
+        samp.cpu_starve = (run_d > cpu_d) ? (float)((double)(run_d - cpu_d) / (double)dt_ns) : 0.0f;
+        samp.soc_watts = (float)((double)energy_d / (double)dt_ns);   // nJ / ns == W
+    }
+    samp.fps = (float)fps;
+    samp.target_fps = (float)tgt;
+    samp.drs_scale = (float)drs_sc;
+    static uint32_t prev_fg_miss;
+    if (&dm_gov_telem_line_) {
+        samp.present_margin_ms = (float)atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) / 1000.0f;
+        samp.avail_mb = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
+        samp.footprint_mb = atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed);
+        samp.fg_120_active = atomic_load_explicit(&dm_gov_telem_line_.fg_120_active, memory_order_relaxed) ? 1u : 0u;
+        uint32_t fg_miss = atomic_load_explicit(&dm_gov_telem_line_.fg_ane_misses, memory_order_relaxed);
+        samp.fg_ane_miss_delta = fg_miss >= prev_fg_miss ? fg_miss - prev_fg_miss : 0u;
+        prev_fg_miss = fg_miss;
+    }
+    static uint64_t prev_rto, prev_dem, prev_wg_fin, prev_wg_late;
+    uint64_t rto = atomic_load_explicit(&g_rt_over, memory_order_relaxed);
+    pthread_mutex_lock(&g_rt_mu);
+    for (int i = 0; i < g_nrtw; i++) rto += nvn_rtw_over_count(g_rtw[i]);
+    pthread_mutex_unlock(&g_rt_mu);
+    uint64_t rto_d = rto >= prev_rto ? rto - prev_rto : 0;
+    prev_rto = rto;
+    samp.rt_over_delta = rto_d > UINT32_MAX ? UINT32_MAX : (uint32_t)rto_d;
+    uint64_t dem = atomic_load_explicit(&g_acq_dem, memory_order_relaxed);
+    uint64_t dem_d = dem >= prev_dem ? dem - prev_dem : 0;
+    prev_dem = dem;
+    samp.acq_dem_delta = dem_d > UINT32_MAX ? UINT32_MAX : (uint32_t)dem_d;
+    dm_frame_wg_counts wg;
+    dm_frame_wg_counts_read(&wg);
+    uint64_t wg_fin_d = wg.finished >= prev_wg_fin ? wg.finished - prev_wg_fin : 0;
+    uint64_t wg_late_d = wg.late >= prev_wg_late ? wg.late - prev_wg_late : 0;
+    prev_wg_fin = wg.finished;
+    prev_wg_late = wg.late;
+    uint32_t wg_pm = wg_fin_d ? (uint32_t)((wg_late_d * 1000ull) / wg_fin_d) : 0u;
+    if (wg_pm > 1000u) wg_pm = 1000u;
+    samp.wg_late_pm = wg_pm;
+    if (&dm_gov_telem_line_) {
+        atomic_store_explicit(&dm_gov_telem_line_.rt_overruns, (uint32_t)rto, memory_order_relaxed);
+        atomic_store_explicit(&dm_gov_telem_line_.acq_demotions, (uint32_t)dem, memory_order_relaxed);
+        atomic_store_explicit(&dm_gov_telem_line_.wg_late_pm, wg_pm, memory_order_relaxed);
+    }
+    int th = dm_thermal_fast();
+    samp.thermal_level = (uint8_t)(th < 0 ? 0 : th > 3 ? 3 : th);
+    samp.low_power = dm_low_power_now() ? 1u : 0u;
+    int pc = nvn_host_pcores();
+    samp.pcores = (uint8_t)(pc < 0 ? 0 : pc > 255 ? 255 : pc);
+    dm_gov_tick_250ms(&samp);
+}
 static void drs_gpu_tick(uint64_t frame) {
     const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
     if (!stub && !DM_GAME_DRS_GPU_SCALE) return;
@@ -5521,11 +5625,12 @@ static void drs_gpu_tick(uint64_t frame) {
         double busy = (double)(b - b0) / (double)(t - t0), pclk = 0, fps = (double)(frame - f0) * 1e9 / (double)(t - t0), tgt = drs_target_fps();
         if (ok && ok0) { uint64_t pc = nvn_pd_d(p0.pcycles, p.pcycles), pn = nvn_pd_d(p0.pcpu_ns, p.pcpu_ns); if (pn > 1000000) pclk = (double)pc / (double)pn; }   // at least 1 ms on the performance cores
         // Clock room (nvn_drs_gpu.h): the fastest of the GPU probe's last two readings against the session's fastest; a single reading can catch a load spike
-        { double r1 = 0; const uint64_t pn = mtl_gpu_probe_last(&r1); static uint64_t pn0; static double pr[2];
-          if (pn && pn != pn0) { pn0 = pn; pr[0] = pr[1]; pr[1] = r1; }
-          const double ratio = pr[0] > 0 && pr[1] > 0 ? (pr[0] < pr[1] ? pr[0] : pr[1]) : 0;
-          busy = nvn_drs_gpu_load(&g_drs, busy, fps, tgt, ratio); }   // the load (frames late for 3 s: GPU time per frame over the target's) and gpu_room
+        const double ratio = gov_gpu_probe_ratio();
+        busy = nvn_drs_gpu_load(&g_drs, busy, fps, tgt, ratio);   // the load (frames late for 3 s: GPU time per frame over the target's) and gpu_room
         int level = stub ? (int)dr_u32(0x204) : g_drs.floor, nl = stub ? (int)dr_u32(0x294) : DRS_SCALE_LEVELS, was = g_drs.floor;
+        gov_sample_publish(t, busy, ratio, pclk, pclk > g_drs.clk_max ? pclk : g_drs.clk_max, &p0, &p, ok && ok0, t - t0, fps, tgt, gov_current_scale(stub, level, nl));
+        g_gov_last_drs_ns = t;
+        g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
         char why[160];
         if (nvn_drs_gpu_window(&g_drs, t, busy, pclk, level, nl, why, sizeof why)) {
             if (stub) {
@@ -5557,6 +5662,39 @@ void nvn_heat_tick(uint64_t presents) {
     atomic_store_explicit(&g_heat_paced, paced, memory_order_relaxed);
     atomic_store_explicit(&g_heat_present, presents, memory_order_release);
     (void)heat_sample();
+    if (dm_gov_tick_250ms) {
+        static uint64_t fb_t0, fb_b0, fb_f0;
+        static nvn_pd fb_p0;
+        static int fb_ok0, fb_active;
+        uint64_t t = now_ns();
+        if (g_gov_last_drs_ns && t >= g_gov_last_drs_ns && t - g_gov_last_drs_ns < 300000000ull) {
+            fb_t0 = 0;
+            fb_active = 0;
+        } else {
+            uint64_t min_dt = fb_active ? NVN_DRS_WIN_NS : 300000000ull;
+            if (!fb_t0 || (t >= fb_t0 && t - fb_t0 >= min_dt)) {
+                uint64_t b = mtl_gpu_busy_ns();
+                nvn_pd p;
+                int ok = nvn_pd_read(&p);
+                if (fb_t0 && t > fb_t0 && t - fb_t0 <= NVN_DRS_GAP_NS && b >= fb_b0 && presents >= fb_f0) {
+                    uint64_t dt_ns = t - fb_t0;
+                    double busy = (double)(b - fb_b0) / (double)dt_ns;
+                    double pclk = 0;
+                    if (ok && fb_ok0) {
+                        uint64_t pc = nvn_pd_d(fb_p0.pcycles, p.pcycles);
+                        uint64_t pn = nvn_pd_d(fb_p0.pcpu_ns, p.pcpu_ns);
+                        if (pn > 1000000) pclk = (double)pc / (double)pn;
+                    }
+                    double fps = (double)(presents - fb_f0) * 1e9 / (double)dt_ns;
+                    double tgt = drs_target_fps();
+                    double ratio = gov_gpu_probe_ratio();
+                    gov_sample_publish(t, busy, ratio, pclk, g_drs.clk_max, &fb_p0, &p, ok && fb_ok0, dt_ns, fps, tgt, gov_current_scale(0, 0, 0));
+                    fb_active = 1;
+                }
+                fb_t0 = t; fb_b0 = b; fb_p0 = p; fb_ok0 = ok; fb_f0 = presents;
+            }
+        }
+    }
 }
 // Once per present, before this frame's period is taken: the time since the previous frame's start (shown) and the frame's cost decide this frame's hold and the next frame's step.
 // Cost = max(CPU: the time between the frames' starts without the pacing wait, GPU: the latest finished frame's GPU time), in vsyncs
