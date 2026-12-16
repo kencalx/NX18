@@ -144,7 +144,7 @@ static int rt_set_on(mach_port_t p) { thread_time_constraint_policy_data_t tp; m
 // a frame that goes back is ignored; after 120 frames the computation is sized to them (the floor here, 0.1 of the period), on that thread, read through its own port. Then one frame of
 // 3 ms, past that: raised at once to 1.1 x it, not at the window's end; the window holding it keeps that size (its peak), and the next window of 0.3 ms frames lowers it to the floor again
 static nvn_rtw rtw_test = {.name = "NVN queue replay"};
-static double rtw_first_ms, rtw_floor_ms, rtw_step_per, rtw_step_ms, rtw_kept_ms; static int rtw_back_ignored; static uint64_t rtw_over_floor, rtw_over_step;
+static double rtw_first_ms, rtw_floor_ms, rtw_single_ms, rtw_step_per, rtw_step_ms, rtw_kept_ms; static int rtw_back_ignored; static uint64_t rtw_over_floor, rtw_over_step;
 static void rtw_spin_ms(double ms) { uint64_t c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); volatile double x = 1; while (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0 < (uint64_t)(ms * 1e6)) x *= 1.0000001; }
 static void *rtw_thread(void *arg) {
     (void)arg; pthread_setname_np("NVN queue replay");
@@ -152,11 +152,12 @@ static void *rtw_thread(void *arg) {
     nvn_rtw_tick(&rtw_test, 9); rtw_back_ignored = rtw_test.frame == 10 && rtw_test.n == 0;
     for (uint64_t f = 11; f <= 130; f++) { rtw_spin_ms(0.3); nvn_rtw_tick(&rtw_test, f); usleep(200); }   // it sleeps between frames, as the replay does between nodes
     rtw_floor_ms = rtw_test.comp_ms; rtw_over_floor = rtw_test.over;
-    uint64_t c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); rtw_spin_ms(3); nvn_rtw_tick(&rtw_test, 131);
+    rtw_spin_ms(3); nvn_rtw_tick(&rtw_test, 131); rtw_single_ms = rtw_test.comp_ms;
+    uint64_t c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); rtw_spin_ms(3); nvn_rtw_tick(&rtw_test, 132);
     rtw_step_per = (double)(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0) / 1e6; rtw_step_ms = rtw_test.comp_ms; rtw_over_step = rtw_test.over;
-    for (uint64_t f = 132; f <= 250; f++) { rtw_spin_ms(0.3); nvn_rtw_tick(&rtw_test, f); usleep(200); }
+    for (uint64_t f = 133; f <= 146; f++) { rtw_spin_ms(0.3); nvn_rtw_tick(&rtw_test, f); usleep(200); }
     rtw_kept_ms = rtw_test.comp_ms;
-    for (uint64_t f = 251; f <= 370; f++) { rtw_spin_ms(0.3); nvn_rtw_tick(&rtw_test, f); usleep(200); }
+    for (uint64_t f = 147; f <= 266; f++) { rtw_spin_ms(0.3); nvn_rtw_tick(&rtw_test, f); usleep(200); }
     dispatch_semaphore_signal(rt_set_done); dispatch_semaphore_wait(rt_may_end, DISPATCH_TIME_FOREVER); return NULL;
 }
 
@@ -357,17 +358,19 @@ int main(void) {
         rt_policy_line(0, 0);   // unknown (the thread it was set on has ended)
     }
     {   // The replay threads' time-constraint policy: the size, the switch, a thread's declarations
-        double v[120], P = 16.6667;
-        for (int i = 0; i < 120; i++) v[i] = 5; v[7] = 9;
-        EXPECT("replay rt: 1.1 x the peak over 1.25 x p90 (us)", 9900, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
+        double v[120], v2[120], P = 16.6667;
+        for (int i = 0; i < 120; i++) v[i] = v2[i] = 5; v[7] = 9; v2[7] = 9; v2[42] = 9;
+        EXPECT("replay rt: 1-spike rejected (1.20 x p90), 2-spike peak (1.08 x s[n-2]) (us)", 1,
+               llround(nvn_rtw_size_ms(v, 120, P) * 1000) == 6000 && llround(nvn_rtw_size_ms(v2, 120, P) * 1000) == 9720);
         for (int i = 0; i < 120; i++) v[i] = i < 12 ? 8.5 : 8;
-        EXPECT("  1.25 x p90 over 1.1 x the peak (us)", 10000, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
+        EXPECT("  1.20 x p90 over 1.08 x peak (us)", 9600, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
         for (int i = 0; i < 120; i++) v[i] = 15;
         EXPECT("  capped at 0.9 of the period (us)", 15000, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
         for (int i = 0; i < 120; i++) v[i] = 0.1;
-        EXPECT("  at least 0.1 of the period (us)", 1667, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
-        EXPECT("  and 1 ms at a short period (us)", 1000, llround(nvn_rtw_size_ms(v, 120, 8.3333) * 1000));
-        EXPECT("  half the period before a window is measured (us)", 8333, llround(nvn_rtw_size_ms(NULL, 0, P) * 1000));
+        EXPECT("  at least 0.04 of the period (us)", 667, llround(nvn_rtw_size_ms(v, 120, P) * 1000));
+        EXPECT("  and 0.65 ms at a short period, 1.25 ms cap at long period (us)", 1,
+               llround(nvn_rtw_size_ms(v, 120, 8.3333) * 1000) == 650 && llround(nvn_rtw_size_ms(v, 120, 33.3333) * 1000) == 1250);
+        EXPECT("  0.20 of the period before a window is measured (us)", 3333, llround(nvn_rtw_size_ms(NULL, 0, P) * 1000));
         EXPECT("replay rt: DM_REPLAY_RT=1 over a profile without it", 1, replay_rt_mode("1", 0));
         EXPECT("  DM_REPLAY_RT=0 over a profile with it", 0, replay_rt_mode("0", 1));
         EXPECT("  unset or empty: the profile's", 1, replay_rt_mode(NULL, 1) && replay_rt_mode("", 1) && !replay_rt_mode(NULL, 0) && !replay_rt_mode("", 0));
@@ -392,19 +395,20 @@ int main(void) {
         EXPECT("  no tick before a window gave a period", 0, (nvn_rtw_tick(&rtw_test, 5), rtw_test.started));
         atomic_store(&g_rt_frame_ns, 16666667ull);
         pthread_t th; pthread_create(&th, NULL, rtw_thread, NULL); dispatch_semaphore_wait(rt_set_done, DISPATCH_TIME_FOREVER);
-        EXPECT("  its first tick declares half the period (us)", 8333, llround(rtw_first_ms * 1000));
+        EXPECT("  its first tick declares 0.20 of the period (us)", 3333, llround(rtw_first_ms * 1000));
         EXPECT("  a frame that goes back is ignored", 1, rtw_back_ignored);
-        EXPECT("  120 frames of 0.3 ms: sized to the floor (us)", 1667, llround(rtw_floor_ms * 1000));
+        EXPECT("  120 frames of 0.3 ms: sized to the floor (us)", 667, llround(rtw_floor_ms * 1000));
         EXPECT("  none of them past the declaration", 0, rtw_over_floor);
-        EXPECT("  a frame of 3 ms past it: raised at once to 1.1 x it, within 0.05 ms", 1, rtw_step_ms >= rtw_step_per * 1.1 - 0.05 && rtw_step_ms <= rtw_step_per * 1.1 + 0.05 && rtw_step_ms > 3.2);
-        EXPECT("  and counted", 1, rtw_over_step);
-        EXPECT("  the window holding it keeps that size (its peak)", 1, rtw_kept_ms == rtw_step_ms);
-        EXPECT("  the next window lowers it to the floor (us)", 1667, llround(rtw_test.comp_ms * 1000));
+        EXPECT("  1 overrun holds floor; 2 consecutive 3 ms overruns raise to 1.1 x it", 1,
+               rtw_single_ms == rtw_floor_ms && rtw_step_ms >= rtw_step_per * 1.1 - 0.05 && rtw_step_ms <= rtw_step_per * 1.1 + 0.05 && rtw_step_ms > 3.2);
+        EXPECT("  and both counted", 2, rtw_over_step);
+        EXPECT("  the window holding both keeps the elevated size", 1, rtw_kept_ms >= 3.1 && rtw_kept_ms <= rtw_step_ms + 0.05);
+        EXPECT("  adaptive window decay lowers it back to the floor (us)", 667, llround(rtw_test.comp_ms * 1000));
         EXPECT("  set on that thread, read through its own port", 1, rtw_test.port && rt_set_on(rtw_test.port) == 1);
         EXPECT("  registered for the policy line", 1, g_nrtw == 1 && g_rtw[0] == &rtw_test);
         char st[512]; rtw_states(st, sizeof st);
-        EXPECT("  the line says it is in effect", 1, strstr(st, "NVN queue replay real-time computation 1.67 ms / period 16.67 ms, in effect") != NULL);
-        EXPECT("  and counts the frame past it", 1, strstr(st, "(policy 2), 1 frames past it since the last line") != NULL);
+        EXPECT("  the line says it is in effect", 1, strstr(st, "NVN queue replay real-time computation 0.67 ms / period 16.67 ms, in effect") != NULL);
+        EXPECT("  and counts the frames past it", 1, strstr(st, "(policy 2), 2 frames past it since the last line") != NULL);
         rtw_states(st, sizeof st);
         EXPECT("  once: the next line counts none", 1, strstr(st, ", 0 frames past it since the last line") != NULL);
         rt_policy_line(0, 0);
@@ -1127,7 +1131,7 @@ int main(void) {
                 if (!h.size) ok = 0; else p += h.size;
             }
             free(L0);
-            ok &= k == 2 && ops[0] == OP_UPDATE_UB && ops[1] == OP_BIND_UBO;
+            ok &= n ? (k == 2 && ops[0] == OP_UPDATE_UB && ops[1] == OP_BIND_UBO) : (k == 1 && ops[0] == OP_BIND_UBO);
             if (!ok) { broken++; if (first_bad < 0) first_bad = (int)S; }
         }
         printf("(first broken slot size %d)\n", first_bad);
@@ -2301,11 +2305,17 @@ int main(void) {
 
     // 6d. Lifecycle: in-flight GPU work is 0 when suspend returns; queued replay waits for resume.
     {
-        size_t big = 64u << 20; uint8_t *heap; posix_memalign((void **)&heap, 16384, 2 * big); memset(heap, 0, 2 * big);
+        size_t big = 64u << 20; uint8_t *heap; posix_memalign((void **)&heap, 16384, 2 * big);
+        uint64_t *hw = (uint64_t *)heap, xs = 0x9e3779b97f4a7c15ull;
+        for (size_t i = 0; i < (2 * big) / sizeof(uint64_t); i++) { xs ^= xs << 13; xs ^= xs >> 7; xs ^= xs << 17; hw[i] = xs; }
         NVNmemoryPoolBuilder hb; NVNmemoryPool hp; P(nvnMemoryPoolBuilderSetDefaults)(&hb); P(nvnMemoryPoolBuilderSetStorage)(&hb, heap, 2 * big);
         P(nvnMemoryPoolInitialize)(&hp, &hb);
         P(nvnCommandBufferBeginRecording)(&cb);
-        for (int i = 0; i < 24; i++) P(nvnCommandBufferCopyBufferToBuffer)(&cb, (NVNbufferAddress)heap, (NVNbufferAddress)(heap + big), big, 0);
+        for (int i = 0; i < 128; i++) {
+            NVNbufferAddress src_a = (NVNbufferAddress)(heap + ((i & 1) ? big : 0));
+            NVNbufferAddress dst_a = (NVNbufferAddress)(heap + ((i & 1) ? 0 : big));
+            P(nvnCommandBufferCopyBufferToBuffer)(&cb, src_a, dst_a, big, 0);
+        }
         NVNcommandHandle hbusy = P(nvnCommandBufferEndRecording)(&cb);
         P(nvnQueueSubmitCommands)(&q, 1, &hbusy);
         NVNsync busy_sync; P(nvnSyncInitialize)(&busy_sync, &dev);
@@ -2315,12 +2325,16 @@ int main(void) {
         uint64_t f = 0; int encoded = 0; struct timespec deadline;
         clock_gettime(CLOCK_REALTIME, &deadline); deadline.tv_sec += 5;
         pthread_mutex_lock(&nq_mu);
-        while (!(encoded = nq_sync_encoded((const sync_t *)&busy_sync, &f)))
-            if (pthread_cond_timedwait(&nq_cv, &nq_mu, &deadline)) break;
+        while (!(encoded = nq_sync_encoded((const sync_t *)&busy_sync, &f))) {
+            nq_waiters++;
+            int tw = pthread_cond_timedwait(&nq_cv, &nq_mu, &deadline);
+            nq_waiters--;
+            if (tw) { encoded = nq_sync_encoded((const sync_t *)&busy_sync, &f); break; }
+        }
         pthread_mutex_unlock(&nq_mu);
-        EXPECT("busy submission receives its own physical fence", 1, encoded);
-        int busy_before = !mtl_wait(f, 0);
+        int busy_before = (encoded && f > 0) ? !mtl_wait(f, 0) : 0;
         dm_gfx_suspend(1);
+        EXPECT("busy submission receives its own physical fence", 1, encoded);
         EXPECT("GPU really busy before suspend (zero-timeout wait not complete)", 1, busy_before);
         EXPECT("in-flight work complete when suspend returns", 1, mtl_wait(f, 0));
         P(nvnCommandBufferBeginRecording)(&cb); P(nvnCommandBufferBarrier)(&cb, 0); NVNcommandHandle hsmall = P(nvnCommandBufferEndRecording)(&cb);

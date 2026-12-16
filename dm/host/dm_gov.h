@@ -22,6 +22,14 @@ enum {
     NX_GOV_RAIL_PAUSE_TEX_ANE       = 1u << 4, // Pause upload-time tex_ane while 120 Hz FrameGen ANE is contended or low RAM
 };
 
+// Traversal / shader-compile Hitch Shield bitmask published into dm_gov_ctrl_line_.shield_flags (Wave 56).
+// Kept separate from rail_flags (0x00..0x1F) so hard W54 rail bitmask invariants stay untouched.
+enum {
+    NX_GOV_SHIELD_BURST_BOOST    = 1u << 0, // Pre-stage RT budget & tighter rescue during compile/streaming bursts
+    NX_GOV_SHIELD_DEFER_SWEEPS   = 1u << 1, // Defer non-urgent idle ghost/shared/RT_DEAD sweeps during active bursts
+    NX_GOV_SHIELD_COMPILE_STORM  = 1u << 2, // Active PSO/library compilation storm detected
+};
+
 // Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
 enum {
     NX_GOV_CHANNELS = 16,
@@ -55,6 +63,8 @@ typedef union dm_gov_ctrl_line {
         _Atomic uint32_t ane_evals;           // Count of CoreML ANE inference ticks
         _Atomic uint32_t cpu_evals;           // Count of NEON/C FP16 mirror inference ticks
         _Atomic uint32_t trims_fired;         // Count of proactive Tier 1/2 memory trims fired
+        _Atomic uint32_t shield_flags;        // NX_GOV_SHIELD_* bitmask (0 under thermal>=2 / LPM / low RAM / demotion)
+        _Atomic uint32_t shields_fired;       // Monotonic count of traversal/compile hitch shield activations
     };
     char pad[128];
 } dm_gov_ctrl_line_t;
@@ -76,6 +86,13 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t spin_waste_us;       // Sampled guest handoff/spin wait time per window (us)
         _Atomic uint32_t audio_underruns;     // Monotonic audio ring underrun / silence-fill counter
         _Atomic int32_t  fp_slope_mb;         // 250 ms phys_footprint slope (MiB/tick; >0 growing)
+        _Atomic uint32_t pso_compiles;        // Monotonic PSO + MTLLibrary creation counter
+        _Atomic uint32_t pso_inflight;        // Live background PSO compile queue count
+        _Atomic uint32_t upload_kb;           // Monotonic texture/staging upload KiB
+        _Atomic uint32_t zstd_reads;          // Monotonic RomFS Zstd/streaming decompress calls
+        _Atomic uint32_t zstd_kb;             // Monotonic Zstd decompressed KiB
+        _Atomic uint32_t hitch_max_gap_100us; // Max inter-present gap (0.1 ms) since last 250 ms tick
+        _Atomic uint32_t burst_pulse;         // Sub-tick burst latch set on uncached PSO compile or >= 256 KiB Zstd read
     };
     char pad[128];
 } dm_gov_telem_line_t;
@@ -184,6 +201,54 @@ static inline void dm_gov_note_audio_underrun(void) {
     atomic_fetch_add_explicit(&dm_gov_telem_line_.audio_underruns, 1u, memory_order_relaxed);
 }
 
+static inline void dm_gov_note_pso_compile(uint32_t inflight) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_compiles, 1u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, inflight, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_pso_inflight(uint32_t inflight) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, inflight, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_upload_bytes(uint64_t bytes) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    uint32_t kb = (uint32_t)((bytes + 1023ull) >> 10);
+    if (kb) atomic_fetch_add_explicit(&dm_gov_telem_line_.upload_kb, kb, memory_order_relaxed);
+    if (bytes >= (2ull << 20)) atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_zstd_read(uint64_t bytes) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_fetch_add_explicit(&dm_gov_telem_line_.zstd_reads, 1u, memory_order_relaxed);
+    uint32_t kb = (uint32_t)((bytes + 1023ull) >> 10);
+    if (kb) atomic_fetch_add_explicit(&dm_gov_telem_line_.zstd_kb, kb, memory_order_relaxed);
+    if (bytes >= (256ull << 10)) atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+}
+
+static inline void dm_gov_note_present_gap_100us(uint32_t gap_100us) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, memory_order_relaxed);
+    while (gap_100us > cur) {
+        if (atomic_compare_exchange_weak_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, &cur, gap_100us,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 static inline uint32_t dm_gov_avail_mb(void) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return 0u;
@@ -218,12 +283,33 @@ static inline uint64_t dm_gov_spin_scale_ns(uint64_t ns, int th) {
     return (ns * (uint64_t)(uint32_t)q8) >> 8;
 }
 
+static inline int dm_gov_burst_boost_active_(int th) {
+    if (th != 0 || !dm_gov_is_active()) return 0;
+    if (atomic_load_explicit(&dm_gov_ctrl_line_.rescue_ns, memory_order_relaxed) >= 2500000) return 0;
+    if (atomic_load_explicit(&dm_gov_ctrl_line_.rt_budget_delta_pct, memory_order_relaxed) <= -15) return 0;
+    uint32_t sf = atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed);
+    int pulse = 0;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_telem_line_)
+#endif
+    {
+        uint32_t av = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
+        if (av > 0u && av < 1800u) return 0;
+        if (atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed) >= 64) return 0;
+        pulse = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) != 0u;
+    }
+    return ((sf & NX_GOV_SHIELD_BURST_BOOST) != 0u) || pulse;
+}
+
 static inline uint64_t dm_gov_rescue_ns(int th, uint64_t nominal_ns, uint64_t hot_ns) {
     if (th >= 2) return hot_ns;
     if (!dm_gov_is_active()) return nominal_ns;
     int32_t r = atomic_load_explicit(&dm_gov_ctrl_line_.rescue_ns, memory_order_relaxed);
     if (r < 900000 || r > 4500000) return nominal_ns;
     if (th == 1 && (uint64_t)r < nominal_ns) return nominal_ns;
+    if (th == 0 && dm_gov_burst_boost_active_(0) && nominal_ns >= 1050000ull && (uint64_t)r > 1050000ull) {
+        r = 1050000;
+    }
     return (uint64_t)r;
 }
 
@@ -248,6 +334,7 @@ static inline int dm_gov_rt_budget_pct(int base_pct, int pcores, int env_pinned,
     int32_t d = atomic_load_explicit(&dm_gov_ctrl_line_.rt_budget_delta_pct, memory_order_relaxed);
     if (d < -25) d = -25;
     if (d > 20) d = 20;
+    if (th == 0 && dm_gov_burst_boost_active_(0) && d < 15) d = 15;
     int pct = base_pct + (int)d;
     int hi = (th >= 2) ? 130 : (th == 1 ? 145 : 165);
     if (pct < 120) pct = 120;
@@ -273,6 +360,18 @@ static inline uint32_t dm_gov_rail_flags(void) {
 static inline int dm_gov_is_precooling(void) {
     if (!dm_gov_is_active()) return 0;
     return atomic_load_explicit(&dm_gov_ctrl_line_.drs_target_delta_pm, memory_order_relaxed) <= -25;
+}
+
+static inline uint32_t dm_gov_shield_flags(void) {
+    return dm_gov_is_active() ? atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) : 0u;
+}
+
+static inline int dm_gov_shield_defer_sweeps(void) {
+    if (!dm_gov_is_active()) return 0;
+    uint32_t av = dm_gov_avail_mb();
+    if (av > 0u && av < 1800u) return 0;
+    if (dm_gov_fp_slope_mb() >= 64) return 0;
+    return (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_DEFER_SWEEPS) != 0u;
 }
 
 #ifdef __cplusplus

@@ -23,6 +23,10 @@
 #include "dm.h"
 
 int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
+extern uintptr_t dm_guest_as_base __attribute__((weak));
+extern size_t dm_guest_as_size __attribute__((weak));
+__attribute__((weak)) uintptr_t dm_guest_as_base = 0;
+__attribute__((weak)) size_t dm_guest_as_size = 0;
 
 #define BS_SIZE (512u << 10)
 #define BS_GUARD 16384u
@@ -40,7 +44,12 @@ uintptr_t dm_bigstack_top(uintptr_t sp);
 uintptr_t dm_bigstack_top(uintptr_t sp) {
     uintptr_t cached = t_bs_top;
     if (cached && sp - (cached - BS_SIZE) <= BS_SIZE) return 0;
-    if (!dm_guest_as_contains(sp)) return 0;
+    size_t as_size = __atomic_load_n(&dm_guest_as_size, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(as_size != 0, 1)) {
+        if ((sp - dm_guest_as_base) >= as_size) return 0;
+    } else {
+        if (!dm_guest_as_contains(sp)) return 0;
+    }
     if (cached) return cached;
     pthread_once(&g_bs_once, bs_init);
     uint8_t *top = pthread_getspecific(g_bs_key);

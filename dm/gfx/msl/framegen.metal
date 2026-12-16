@@ -1803,7 +1803,7 @@ kernel void fg_mpp_flow_l1(
     int gy = ty0 - 2 + int(ly);
     if (ly < 12u && lx < 12u && gx >= 0 && gx < iw1 && gy >= 0 && gy < ih1) {
       float v = float(h1_tg[idx]) + float(tg_c1b[ch]);
-      h1_tg[idx] = half(v / (1.0f + exp(-v)));
+      h1_tg[idx] = half(v / (1.0f + fast::exp(-v)));
     } else {
       h1_tg[idx] = 0.0h;
     }
@@ -1860,7 +1860,7 @@ kernel void fg_mpp_flow_l1(
         float raw_conf = float(tg_head_w[66u]);
         for (uint ci = 0u; ci < 16u; ci++) {
           float h = float(h2_tg[hbase + ci]) + float(tg_head_w[ci]);
-          float a = h / (1.0f + exp(-h));
+          float a = h / (1.0f + fast::exp(-h));
           dvx      += a * float(tg_head_w[16u + ci]);
           dvy      += a * float(tg_head_w[32u + ci]);
           raw_conf += a * float(tg_head_w[48u + ci]);
@@ -1868,7 +1868,7 @@ kernel void fg_mpp_flow_l1(
         if (!isfinite(dvx) || !isfinite(dvy) || !isfinite(raw_conf)) {
           m1_out.write(half4(bm_reg.x, bm_reg.y, 0.0h, 0.0h), tile_gp);
         } else {
-          float conf = 1.0f / (1.0f + exp(-clamp(raw_conf, -8.0f, 8.0f)));
+          float conf = 1.0f / (1.0f + fast::exp(-clamp(raw_conf, -8.0f, 8.0f)));
           float2 dv = clamp(float2(dvx, dvy), float2(-1.5f), float2(1.5f)) * conf;
           if (fabs(dv.x) + fabs(dv.y) < 0.03f) {
             m1_out.write(half4(bm_reg.x, bm_reg.y, 0.0h, 0.0h), tile_gp);
@@ -1921,25 +1921,57 @@ kernel void fg_ane_pack_l1(
     texture2d<half, access::sample> prev_l1 [[texture(1)]],
     sampler samp [[sampler(0)]],
     device half *ane_in [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
+    uint2 gid [[thread_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 nt [[threads_per_threadgroup]],
+    uint li [[thread_index_in_threadgroup]]) {
   constexpr uint AW = 240u;
   constexpr uint AH = 135u;
-  if (gid.x >= AW || gid.y >= AH) return;
-  const float2 du = float2(1.0f / float(AW), 0.0f);
-  const float2 dv = float2(0.0f, 1.0f / float(AH));
-  const float2 uv = (float2(gid) + 0.5f) * float2(du.x, dv.y);
+  const float2 inv_a = float2(1.0f / float(AW), 1.0f / float(AH));
+  threadgroup half tg_c[18][18], tg_p[18][18];
 
-  const float py  = float(prev_l1.sample(samp, uv, level(0.0f)).x);
-  const float pgx = 0.5f * (float(prev_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
-                            float(prev_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
-  const float pgy = 0.5f * (float(prev_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
-                            float(prev_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+  float cy = 0.0f, cgx = 0.0f, cgy = 0.0f;
+  float py = 0.0f, pgx = 0.0f, pgy = 0.0f;
+  if (nt.x == 16u && nt.y == 16u) {
+    const int bx = int(tgp.x * 16u) - 1;
+    const int by = int(tgp.y * 16u) - 1;
+    for (uint idx = li; idx < 18u * 18u; idx += 256u) {
+      const uint ly = idx / 18u;
+      const uint lx = idx - ly * 18u;
+      const float2 suv = clamp((float2(float(bx + int(lx)), float(by + int(ly))) + 0.5f) * inv_a,
+                               float2(0.0f), float2(1.0f));
+      tg_c[ly][lx] = cur_l1.sample(samp, suv, level(0.0f)).x;
+      tg_p[ly][lx] = prev_l1.sample(samp, suv, level(0.0f)).x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= AW || gid.y >= AH) return;
+    const uint tx = lid.x + 1u;
+    const uint ty = lid.y + 1u;
+    cy  = float(tg_c[ty][tx]);
+    cgx = 0.5f * (float(tg_c[ty][tx + 1u]) - float(tg_c[ty][tx - 1u]));
+    cgy = 0.5f * (float(tg_c[ty + 1u][tx]) - float(tg_c[ty - 1u][tx]));
+    py  = float(tg_p[ty][tx]);
+    pgx = 0.5f * (float(tg_p[ty][tx + 1u]) - float(tg_p[ty][tx - 1u]));
+    pgy = 0.5f * (float(tg_p[ty + 1u][tx]) - float(tg_p[ty - 1u][tx]));
+  } else {
+    if (gid.x >= AW || gid.y >= AH) return;
+    const float2 du = float2(inv_a.x, 0.0f);
+    const float2 dv = float2(0.0f, inv_a.y);
+    const float2 uv = (float2(gid) + 0.5f) * inv_a;
 
-  const float cy  = float(cur_l1.sample(samp, uv, level(0.0f)).x);
-  const float cgx = 0.5f * (float(cur_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
-                            float(cur_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
-  const float cgy = 0.5f * (float(cur_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
-                            float(cur_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+    py  = float(prev_l1.sample(samp, uv, level(0.0f)).x);
+    pgx = 0.5f * (float(prev_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(prev_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+    pgy = 0.5f * (float(prev_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(prev_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+
+    cy  = float(cur_l1.sample(samp, uv, level(0.0f)).x);
+    cgx = 0.5f * (float(cur_l1.sample(samp, clamp(uv + du, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(cur_l1.sample(samp, clamp(uv - du, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+    cgy = 0.5f * (float(cur_l1.sample(samp, clamp(uv + dv, float2(0.0f), float2(1.0f)), level(0.0f)).x) -
+                  float(cur_l1.sample(samp, clamp(uv - dv, float2(0.0f), float2(1.0f)), level(0.0f)).x));
+  }
 
   const ulong plane = (ulong)(AW * AH);
   const ulong idx = (ulong)gid.y * (ulong)AW + (ulong)gid.x;
@@ -1962,11 +1994,35 @@ kernel void fg_ane_unpack_m1(
     constant FgMeParams &p [[buffer(1)]],
     device FgMeStatMut *stat [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]],
-    uint sl [[thread_index_in_simdgroup]]) {
+    uint sl [[thread_index_in_simdgroup]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint2 nt [[threads_per_threadgroup]],
+    uint li [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]]) {
   constexpr uint AW = 240u;
   constexpr uint AH = 135u;
   constexpr ulong plane = (ulong)(AW * AH);
   const bool valid = (gid.x < p.w1 && gid.y < p.h1);
+  const bool use_tg = (nt.x == 16u && nt.y == 16u);
+
+  threadgroup half tg_cur[18][18];
+  threadgroup uint sh[8][4];
+  if (use_tg) {
+    const int iw1 = int(p.w1);
+    const int ih1 = int(p.h1);
+    const int bx = int(tgp.x * 16u) - 1;
+    const int by = int(tgp.y * 16u) - 1;
+    for (uint idx = li; idx < 18u * 18u; idx += 256u) {
+      const uint ly = idx / 18u;
+      const uint lx = idx - ly * 18u;
+      const uint sx = uint(clamp(bx + int(lx), 0, iw1 - 1));
+      const uint sy = uint(clamp(by + int(ly), 0, ih1 - 1));
+      tg_cur[ly][lx] = cur_l1.read(uint2(sx, sy)).x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
   uint my_sad = 0u, my_hi = 0u, my_tot = 0u, my_nz = 0u;
   if (valid) {
@@ -1994,7 +2050,7 @@ kernel void fg_ane_unpack_m1(
     const float cl   = w00 * float(ane_out[2u * plane + i00]) + w10 * float(ane_out[2u * plane + i10]) +
                        w01 * float(ane_out[2u * plane + i01]) + w11 * float(ane_out[2u * plane + i11]);
 
-    const float conf = 1.0f / (1.0f + exp(-clamp(cl, -8.0f, 8.0f)));
+    const float conf = 1.0f / (1.0f + fast::exp(-clamp(cl, -8.0f, 8.0f)));
     // FgAneFlowNet predicts pan (prev = cur(x + pan)) scaled by 1/16; MetalFX backward MV (prev(x + mv) = cur(x)) is -pan.
     float2 mv = float2(-vx_n * 16.0f * (float(p.w1) / float(AW)),
                        -vy_n * 16.0f * (float(p.h1) / float(AH))) * conf;
@@ -2003,7 +2059,15 @@ kernel void fg_ane_unpack_m1(
 
     // HUD guard & scene-cut/still stat accumulation matching fg_me_coarse
     half3 r0, r1, r2;
-    fg_load3x3(cur_l1, int2(gid), int(p.w1), int(p.h1), r0, r1, r2);
+    if (use_tg) {
+      const uint lx = lid.x;
+      const uint ly = lid.y;
+      r0 = half3(tg_cur[ly     ][lx], tg_cur[ly     ][lx + 1u], tg_cur[ly     ][lx + 2u]);
+      r1 = half3(tg_cur[ly + 1u][lx], tg_cur[ly + 1u][lx + 1u], tg_cur[ly + 1u][lx + 2u]);
+      r2 = half3(tg_cur[ly + 2u][lx], tg_cur[ly + 2u][lx + 1u], tg_cur[ly + 2u][lx + 2u]);
+    } else {
+      fg_load3x3(cur_l1, int2(gid), int(p.w1), int(p.h1), r0, r1, r2);
+    }
     const float cur_y = float(r1.y);
     const float prev_y0 = float(prev_l1.read(gid).x);
     const float dc0 = fabs(cur_y - prev_y0);
@@ -2015,8 +2079,10 @@ kernel void fg_ane_unpack_m1(
     }
 
     const float2 inv_sz = float2(1.0f / float(p.w1), 1.0f / float(p.h1));
-    const float err = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid) + mv, inv_sz);
     const float err0 = fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid), inv_sz);
+    const float err = (mv.x == 0.0f && mv.y == 0.0f)
+        ? err0
+        : fg_sad3x3_sample(r0, r1, r2, prev_l1, samp, float2(gid) + mv, inv_sz);
     if (err0 + 0.002f < err) {
       mv = float2(0.0f);
     }
@@ -2032,7 +2098,30 @@ kernel void fg_ane_unpack_m1(
   const uint s_hi  = simd_sum(my_hi);
   const uint s_tot = simd_sum(my_tot);
   const uint s_nz  = simd_sum(my_nz);
-  if (sl == 0u && s_tot > 0u) {
+  if (nsg <= 8u) {
+    if (sl == 0u) {
+      sh[sg][0] = s_sad;
+      sh[sg][1] = s_hi;
+      sh[sg][2] = s_tot;
+      sh[sg][3] = s_nz;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (li == 0u) {
+      uint t_sad = 0u, t_hi = 0u, t_tot = 0u, t_nz = 0u;
+      for (uint g = 0u; g < nsg; g++) {
+        t_sad += sh[g][0];
+        t_hi  += sh[g][1];
+        t_tot += sh[g][2];
+        t_nz  += sh[g][3];
+      }
+      if (t_tot > 0u) {
+        atomic_fetch_add_explicit(&stat->sum_sad, t_sad, memory_order_relaxed);
+        atomic_fetch_add_explicit(&stat->hi_cnt, t_hi, memory_order_relaxed);
+        atomic_fetch_add_explicit(&stat->total_cnt, t_tot, memory_order_relaxed);
+        if (t_nz > 0u) atomic_fetch_add_explicit(&stat->nz_cnt, t_nz, memory_order_relaxed);
+      }
+    }
+  } else if (sl == 0u && s_tot > 0u) {
     atomic_fetch_add_explicit(&stat->sum_sad, s_sad, memory_order_relaxed);
     atomic_fetch_add_explicit(&stat->hi_cnt, s_hi, memory_order_relaxed);
     atomic_fetch_add_explicit(&stat->total_cnt, s_tot, memory_order_relaxed);

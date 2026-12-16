@@ -159,6 +159,7 @@ static _Atomic uint64_t g_ah_power_skips;
 static _Atomic uint64_t g_ah_cpu_stat_clears;
 static _Atomic uint64_t g_ah_ane_hits;
 static _Atomic uint64_t g_ah_ane_fallbacks;
+static _Atomic uint64_t g_ah_ane_zc_hits;
 
 // Wave 50 (DM_AUTOHDR_ANE): async t-1 dedicated Apple Neural Engine execution state
 static _Atomic int g_ah_ane_state;   // 0 uninit, 1 loading, 2 ready, -1 disabled/failed
@@ -234,7 +235,8 @@ static void autohdr_ane_init_locked(void) {
 static int autohdr_ane_ensure_res_locked(void) {
     if (g_ah_ane_in[0] && g_ah_ane_out[0] && g_ah_ane_in[1] && g_ah_ane_out[1]) return 1;
     const size_t in_b = (size_t)6 * AUTOHDR_GRID_W * AUTOHDR_GRID_H * 2;
-    const size_t out_b = (size_t)2 * AUTOHDR_GRID_W * AUTOHDR_GRID_H * 2;
+    const size_t out_len = (size_t)2 * AUTOHDR_GRID_W * AUTOHDR_GRID_H * 2;
+    const NSUInteger out_b = ((NSUInteger)out_len + 63u) & ~(NSUInteger)63u;
     for (int s = 0; s < 2; s++) {
         if (!g_ah_ane_in[s]) {
             g_ah_ane_in[s] = [g_dev newBufferWithLength:in_b options:MTLResourceStorageModeShared];
@@ -630,6 +632,18 @@ static id<MTLTexture> autohdr_neural_reuse_tex(void) {
     return tex;
 }
 
+static int autohdr_ane_eval_slot(nvn_ane_model_t *m, const void *in_f16, const int ish[4],
+                                 void *out_f16, const int osh[4]) {
+    int was_zc = 0;
+    int ok = nvn_ane_eval_f16_zero_copy
+        ? nvn_ane_eval_f16_zero_copy(m, in_f16, ish, out_f16, osh, &was_zc)
+        : (nvn_ane_eval_f16 ? nvn_ane_eval_f16(m, in_f16, ish, out_f16, osh) : 0);
+    if (ok && was_zc) {
+        atomic_fetch_add_explicit(&g_ah_ane_zc_hits, 1, memory_order_relaxed);
+    }
+    return ok;
+}
+
 static void autohdr_neural_note_done(uint64_t slot_seq) {
     if (!slot_seq) return;
     if (slot_seq & AUTOHDR_OFFSCREEN_SEQ_BIT) {
@@ -681,7 +695,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
                 const int osh[4] = {1, 2, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
                 dm_gov_note_ah_ane(1u);
                 if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
-                    nvn_ane_eval_f16(am, in_b.contents, ish, out_b.contents, osh)) {
+                    autohdr_ane_eval_slot(am, in_b.contents, ish, out_b.contents, osh)) {
                     if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap) {
                         atomic_store_explicit(&g_ah_ane_ready_seq, eval_seq, memory_order_relaxed);
                         atomic_store_explicit(&g_ah_ane_ready_slot, target_slot, memory_order_release);
@@ -706,7 +720,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
                         const int osh[4] = {1, 2, AUTOHDR_GRID_H, AUTOHDR_GRID_W};
                         dm_gov_note_ah_ane(1u);
                         if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap &&
-                            nvn_ane_eval_f16(am_loaded, in_b.contents, ish, out_b.contents, osh)) {
+                            autohdr_ane_eval_slot(am_loaded, in_b.contents, ish, out_b.contents, osh)) {
                             if (atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire) == gsnap) {
                                 atomic_store_explicit(&g_ah_ane_ready_seq, eval_seq, memory_order_relaxed);
                                 atomic_store_explicit(&g_ah_ane_ready_slot, target_slot, memory_order_release);

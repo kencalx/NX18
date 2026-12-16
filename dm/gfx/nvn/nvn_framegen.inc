@@ -1139,7 +1139,8 @@ static void fg_ane_trim_model(void) {
 static int fg_ane_ensure_bufs(void) {
     if (g_fg_ane_in[0] && g_fg_ane_out[0] && g_fg_ane_in[1] && g_fg_ane_out[1]) return 1;
     const size_t in_b = (size_t)6 * 135 * 240 * 2;
-    const size_t out_b = (size_t)3 * 135 * 240 * 2;
+    const size_t out_bytes = (size_t)3 * 135 * 240 * 2;
+    const NSUInteger out_b = ((NSUInteger)out_bytes + 63u) & ~(NSUInteger)63u;
     id<MTLBuffer> in_arr[2] = { g_fg_ane_in[0], g_fg_ane_in[1] };
     id<MTLBuffer> out_arr[2] = { g_fg_ane_out[0], g_fg_ane_out[1] };
     for (int s = 0; s < 2; s++) {
@@ -1773,8 +1774,10 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
     atomic_store_explicit(&g_fg_ane_slot_seq[1], 0, memory_order_release);
     atomic_store_explicit(&g_fg_ane_used_seq, 0, memory_order_release);
     for (int s = 0; s < 2; s++) {
-        if (g_fg_ane_in[s]) { b += (int64_t)g_fg_ane_in[s].allocatedSize; res_remove(g_fg_ane_in[s]); g_fg_ane_in[s] = nil; }
-        if (g_fg_ane_out[s]) { b += (int64_t)g_fg_ane_out[s].allocatedSize; res_remove(g_fg_ane_out[s]); g_fg_ane_out[s] = nil; }
+        if (!atomic_load_explicit(&g_fg_ane_busy[s], memory_order_acquire)) {
+            if (g_fg_ane_in[s]) { b += (int64_t)g_fg_ane_in[s].allocatedSize; res_remove(g_fg_ane_in[s]); g_fg_ane_in[s] = nil; }
+            if (g_fg_ane_out[s]) { b += (int64_t)g_fg_ane_out[s].allocatedSize; res_remove(g_fg_ane_out[s]); g_fg_ane_out[s] = nil; }
+        }
     }
     for (int i = 0; i < 3; i++) {
         if (g_fg_uv[i]) res_remove(g_fg_uv[i]);
@@ -2746,7 +2749,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [g_fg_cut_at setTexture:col_rid atIndex:1];
             [g_fg_cut_at setSamplerState:g_fg_me_samp_rid atIndex:0];
             [re drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:g_fg_me_tag.ind_gpu[ai]];
-            [re barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+            [re barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
             [re endEncoding];
         }
     }
@@ -2754,7 +2757,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         ce = [early_cb computeCommandEncoder];
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
         [ce copyFromTexture:g_fg_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:g_fg_win destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(r[0], r[1], 0)];
-        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
         [ce endEncoding];
     }
     id<MTLTexture> shots[2]; fg_shot_copy(early_cb, col, shots);

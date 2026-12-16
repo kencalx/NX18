@@ -19,13 +19,6 @@
 #include "../../host/dm_gov.h"
 #include "nvn_hyper_gov_pkg.h"
 
-extern int nvn_ane_eval_f16_aligned(nvn_ane_model_t *m,
-                                    const void *in_f16,
-                                    const int in_shape[4],
-                                    void *out_f16,
-                                    const int out_shape[4],
-                                    size_t out_backing_bytes) __attribute__((weak));
-
 static inline float hgov_f16_to_f32(uint16_t bits) {
 #if defined(__FLT16_MANT_DIG__)
     _Float16 h;

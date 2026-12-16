@@ -18,6 +18,7 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
+#include <mach/mach_time.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -26,7 +27,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
-#include <time.h>
 #include <unistd.h>
 
 // dm.h's log line without the game profile it includes: the host's dm_log replaces this weak one at link time, as dm.h's does
@@ -90,7 +90,7 @@ DM_LINE(atomic_int, g_busy);
 #define g_busy (g_busy_line_.g_busy)
 typedef struct {
     _Alignas(128) _Atomic uint64_t calls;
-    _Atomic uint64_t bytes, ns, streamed;
+    _Atomic uint64_t bytes, ticks, streamed;
 } dm_copy_stat_t;
 _Static_assert(sizeof(dm_copy_stat_t) == 128 && _Alignof(dm_copy_stat_t) == 128,
                "each dm_copy site stat occupies its own 128-byte Shared LL cache line");
@@ -169,21 +169,36 @@ static int ssve_chunks(uint8_t *d, const uint8_t *s, size_t n) {
     if (mid < 16384u) return 0;
 
     // Zero-store residency check via mincore() over host-page-aligned [lo, hi):
-    // Fast O(1) 3-page probe (first, middle, last host page) avoids paying ~350 ns/page of kernel mincore() walk
-    // on already-resident staging buffers; if any probed page is !MINCORE_INCORE, auto mode (force < 0) falls back
-    // immediately to memcpy (zero fresh-page regression), while forced test/bench mode (force == 1) scans in 1024-page
-    // (16 MiB) windows and faults only the missing !MINCORE_INCORE pages before streaming the 4 KiB-aligned interior.
+    // For <= 64 host pages (<= 1 MiB on 16 KiB pages), a single mincore() syscall checks every page (including interior holes);
+    // for > 64 host pages, an O(1) 3-page probe (first, middle, last) avoids walking thousands of pages on already-resident staging buffers.
+    // If any checked page is !MINCORE_INCORE, auto mode (force < 0) falls back immediately to memcpy (zero fresh-page regression),
+    // while forced test/bench mode (force == 1) scans in 1024-page (16 MiB) windows and faults only the missing pages before streaming.
     size_t pg = host_page_size();
     uintptr_t lo = (uintptr_t)d & ~(pg - 1u);
     uintptr_t hi = ((uintptr_t)d + n + pg - 1u) & ~(pg - 1u);
+    size_t npages = (size_t)((hi - lo) / pg);
     int forced = atomic_load_explicit(&g_cfg.force, memory_order_relaxed) == 1;
     int all_incore = 1;
-    char pv = 0;
-    uintptr_t last_pg = hi - pg;
-    uintptr_t mid_pg = lo + (((hi - lo) / pg) >> 1) * pg;
-    if (mincore((const void *)lo, pg, &pv) != 0 || !(pv & MINCORE_INCORE)) all_incore = 0;
-    else if (last_pg > lo && (mincore((const void *)last_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) all_incore = 0;
-    else if (mid_pg > lo && mid_pg < last_pg && (mincore((const void *)mid_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) all_incore = 0;
+    if (npages <= 64u) {
+        char vec64[64];
+        if (mincore((const void *)lo, hi - lo, vec64) != 0) {
+            all_incore = 0;
+        } else {
+            for (size_t i = 0; i < npages; i++) {
+                if (!(vec64[i] & MINCORE_INCORE)) {
+                    all_incore = 0;
+                    break;
+                }
+            }
+        }
+    } else {
+        char pv = 0;
+        uintptr_t last_pg = hi - pg;
+        uintptr_t mid_pg = lo + (npages >> 1) * pg;
+        if (mincore((const void *)lo, pg, &pv) != 0 || !(pv & MINCORE_INCORE)) all_incore = 0;
+        else if (last_pg > lo && (mincore((const void *)last_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) all_incore = 0;
+        else if (mid_pg > lo && mid_pg < last_pg && (mincore((const void *)mid_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) all_incore = 0;
+    }
     if (!all_incore) {
         if (!forced) return 0;
         char vec[1024];
@@ -238,28 +253,31 @@ void dm_copy_big(void *dst, const void *src, size_t n, int site) {
     uint8_t *d = dst; const uint8_t *s = src;
     if (d < s + n && s < d + n) { memmove(dst, src, n); return; }   // overlapping: memmove's semantics, never streamed
     if ((unsigned)site >= DMC_N) site = DMC_OTHER;
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int streamed = 0;
+    uint64_t t0 = mach_absolute_time(); int streamed = 0;
     if (dm_copy_ssve() && dm_sme2_try_enter()) {
         streamed = ssve_chunks(d, s, n);
         dm_sme2_leave();
     }
     if (!streamed) memcpy(d, s, n);
-    uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t1 = mach_absolute_time();
     atomic_fetch_add_explicit(&g_st[site].calls, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_st[site].bytes, n, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_st[site].ns, t1 - t0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_st[site].ticks, t1 - t0, memory_order_relaxed);
     if (streamed) atomic_fetch_add_explicit(&g_st[site].streamed, n, memory_order_relaxed);
 }
 
 int dm_copy_big_text(char *out, size_t n) {
     static const char *const name[DMC_N] = {"sparse gathers", "linear texture rows", "pool tables", "unaligned vertex streams", "capture regions", "other"};
     static uint64_t last[DMC_N][4];   // the power tick's thread only
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    double tick_to_ms = tb.denom ? (double)tb.numer / ((double)tb.denom * 1e6) : 0.0;
     size_t o = 0; int any = 0; if (n) out[0] = 0;
     for (int i = 0; i < DMC_N; i++) {
         uint64_t c = atomic_load_explicit(&g_st[i].calls, memory_order_relaxed), b = atomic_load_explicit(&g_st[i].bytes, memory_order_relaxed),
-                 t = atomic_load_explicit(&g_st[i].ns, memory_order_relaxed), sb = atomic_load_explicit(&g_st[i].streamed, memory_order_relaxed);
+                 t = atomic_load_explicit(&g_st[i].ticks, memory_order_relaxed), sb = atomic_load_explicit(&g_st[i].streamed, memory_order_relaxed);
         if (c == last[i][0]) continue;
         if (o < n) o += (size_t)snprintf(out + o, n - o, "%s%s %llu, %.1f MB in %.2f ms (%.1f MB streamed)", any ? "; " : "", name[i], (unsigned long long)(c - last[i][0]),
-                                         (b - last[i][1]) / 1048576.0, (t - last[i][2]) / 1e6, (sb - last[i][3]) / 1048576.0);
+                                         (b - last[i][1]) / 1048576.0, (double)(t - last[i][2]) * tick_to_ms, (sb - last[i][3]) / 1048576.0);
         last[i][0] = c; last[i][1] = b; last[i][2] = t; last[i][3] = sb; any = 1;
     }
     if (any && o < n) snprintf(out + o, n - o, "; streaming SVE %s", dm_copy_ssve() ? "on" : "off");

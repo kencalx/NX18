@@ -147,27 +147,54 @@ static void nvn_init_slots(void) {
 
 enum { NVN_LOOKUP_SLOTS = (NVN_NFUNC < 512) ? 1024u : 2048u };
 _Static_assert(NVN_NFUNC < NVN_LOOKUP_SLOTS && NVN_NFUNC <= 65535u, "nvn lookup hash table must hold NVN_NFUNC");
-typedef struct { uint32_t hash; uint16_t idx; uint16_t used; } nvn_hash_slot_t;
+typedef struct { uint32_t hash; uint16_t idx; uint16_t len; } nvn_hash_slot_t;
 static nvn_hash_slot_t g_nvn_ht[NVN_LOOKUP_SLOTS];
 static pthread_once_t g_nvn_ht_once = PTHREAD_ONCE_INIT;
 
-static inline uint32_t nvn_fnv1a(const char *s) {
-    uint32_t h = 2166136261u;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        h ^= (uint32_t)*p;
-        h *= 16777619u;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_arm_crc32cd) && __has_builtin(__builtin_arm_crc32cb)
+#define NVN_HAS_CRC32C_BUILTIN 1
+#endif
+#endif
+#endif
+
+static inline uint32_t nvn_fnv1a(const char *s, size_t n) {
+    const uint8_t *p = (const uint8_t *)s;
+#ifdef NVN_HAS_CRC32C_BUILTIN
+    uint32_t h = 2166136261u ^ (uint32_t)n;
+    while (n >= 8u) {
+        uint64_t w;
+        memcpy(&w, p, sizeof w);
+        h = __builtin_arm_crc32cd(h, w);
+        p += 8;
+        n -= 8;
     }
+    while (n--) h = __builtin_arm_crc32cb(h, *p++);
     return h;
+#else
+    uint64_t h = 14695981039346656037ull ^ (uint64_t)n;
+    while (n >= 8u) {
+        uint64_t w;
+        memcpy(&w, p, sizeof w);
+        h = (h ^ w) * 1099511628211ull;
+        p += 8;
+        n -= 8;
+    }
+    while (n--) h = (h ^ (uint64_t)*p++) * 1099511628211ull;
+    return (uint32_t)(h ^ (h >> 32));
+#endif
 }
 
 static void nvn_lookup_ht_init(void) {
     for (unsigned i = 0; i < NVN_NFUNC; i++) {
-        uint32_t h = nvn_fnv1a(nvn_names[i]);
+        size_t len = strlen(nvn_names[i]);
+        uint32_t h = nvn_fnv1a(nvn_names[i], len);
         uint32_t slot = h & (NVN_LOOKUP_SLOTS - 1u);
-        while (g_nvn_ht[slot].used) slot = (slot + 1u) & (NVN_LOOKUP_SLOTS - 1u);
+        while (g_nvn_ht[slot].len) slot = (slot + 1u) & (NVN_LOOKUP_SLOTS - 1u);
         g_nvn_ht[slot].hash = h;
         g_nvn_ht[slot].idx = (uint16_t)i;
-        g_nvn_ht[slot].used = 1u;
+        g_nvn_ht[slot].len = (uint16_t)len;
     }
 }
 
@@ -177,11 +204,18 @@ static void *nvn_lookup(const char *name) {
         LOG("[RED] NVN address lookup of an unknown name: (null)");
         return NULL;
     }
+    size_t len = strlen(name);
+    if (len == 0u || len > 65535u) {
+        LOG("[RED] NVN address lookup of an unknown name: %s", name);
+        return NULL;
+    }
     pthread_once(&g_nvn_ht_once, nvn_lookup_ht_init);
-    uint32_t h = nvn_fnv1a(name);
+    uint32_t h = nvn_fnv1a(name, len);
     uint32_t slot = h & (NVN_LOOKUP_SLOTS - 1u);
-    while (g_nvn_ht[slot].used) {
-        if (g_nvn_ht[slot].hash == h && !strcmp(nvn_names[g_nvn_ht[slot].idx], name)) {
+    while (g_nvn_ht[slot].len) {
+        if (g_nvn_ht[slot].len == (uint16_t)len &&
+            g_nvn_ht[slot].hash == h &&
+            !memcmp(nvn_names[g_nvn_ht[slot].idx], name, len)) {
             unsigned i = g_nvn_ht[slot].idx;
             return nvn_counting() ? nvn_thunk[i] : nvn_thunk_fast[i];
         }
@@ -1837,14 +1871,17 @@ static int ctl_next(ctl_iter *it, uint64_t *out) {
     for (int links = 0; !it->done && links < 1024; links++) {
         if (!it->e) { it->done = 1; return 0; }
         uint64_t v; memcpy(&v, it->e, 8);
-        if (ctl_kind(v) == CTL_LINK) {
+        unsigned k = ctl_kind(v);
+        if (__builtin_expect(k == CTL_CHUNK, 1)) {
+            if (__builtin_expect(ctl_len(v) && !ctl_addr(v), 0)) { LOG("[RED] NVN command list: chunk with null address at %p", (const void *)it->e); it->done = 1; return 0; }
+            it->e += 8; it->done = !!(v & CTL_LAST); *out = v & ~CTL_LAST; return 1;
+        }
+        if (k == CTL_LINK) {
             const uint8_t *nxt = ctl_addr(v);
             if (!nxt || ((uintptr_t)nxt & 7)) { LOG("[RED] NVN command list: invalid link target %p at %p", (const void *)nxt, (const void *)it->e); it->done = 1; return 0; }
             it->e = nxt; continue;
         }
-        if (ctl_kind(v) != CTL_CHUNK) { LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)it->e); it->done = 1; return 0; }
-        if (ctl_len(v) && !ctl_addr(v)) { LOG("[RED] NVN command list: chunk with null address at %p", (const void *)it->e); it->done = 1; return 0; }
-        it->e += 8; it->done = !!(v & CTL_LAST); *out = v & ~CTL_LAST; return 1;
+        LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)it->e); it->done = 1; return 0;
     }
     if (!it->done) { LOG("[RED] NVN command list: more than 1024 links in a row at %p", (const void *)it->e); it->done = 1; }
     return 0;
@@ -4162,10 +4199,12 @@ static void bowser_log_tick(uint64_t t) {
     uint32_t rbk = atomic_load_explicit(&dm_gov_ctrl_line_.rollbacks, memory_order_relaxed);
     int32_t  rq  = atomic_load_explicit(&dm_gov_ctrl_line_.reward_q10, memory_order_relaxed);
     uint32_t wq  = atomic_load_explicit(&dm_gov_ctrl_line_.online_norm_q10, memory_order_relaxed);
-    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f",
+    uint32_t shf = atomic_load_explicit(&dm_gov_ctrl_line_.shields_fired, memory_order_relaxed);
+    uint32_t sh  = atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed);
+    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x)",
         (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
         (int)spn, (int)drs, (int)rt, (unsigned)rls, (unsigned)trm, (unsigned)rbk,
-        (double)rq / 1024.0, (double)wq / 1024.0);
+        (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)shf, (unsigned)sh);
 }
 static int drs_gpu_wanted(void);
 static int clock_kick_wanted(void) {
@@ -6110,6 +6149,16 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
               // Visibility: during the time a long frame "comes out late", what stays on screen is the previous frame; if the previous frame was a loading screen (or this frame itself is one), all the player sees is the loading screen staying a bit longer, with no motion interrupted
               dm_longframe_note(b); } }
         if (frame_rec() && gsp) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
+    {
+        static uint64_t prev_present_ns;
+        uint64_t pnow = now_ns();
+        if (prev_present_ns && pnow > prev_present_ns) {
+            uint64_t gap_100us = (pnow - prev_present_ns) / 100000ull;
+            if (gap_100us > 60000ull) gap_100us = 60000ull;
+            dm_gov_note_present_gap_100us((uint32_t)gap_100us);
+        }
+        prev_present_ns = pnow;
+    }
     power_tick(f);
     clock_rescue_tick(f);
     clock_kick_tick(f);

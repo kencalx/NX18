@@ -86,22 +86,23 @@ static unsigned freed_class(size_t n) {
 DM_LINE(int, g_fast);   // set by zone_ready before guest code runs
 #define g_fast (g_fast_line_.g_fast)
 static pthread_key_t g_ue_key;
+static _Thread_local ue_tls_t *t_ue_tls;
 static size_t sz(const void *p) { return g_fast ? g_zone->size(g_zone, p) : malloc_size(p); }
 static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and the pending count to the shared one
     for (int i = 0; i < FREED_SLOTS; i++) if (s->late[i].p) { s->d -= (int64_t)s->late[i].n; malloc_zone_free(g_zone, s->late[i].p); s->late[i].p = NULL; }
     if (s->d) { used(s->d); s->d = 0; }
 }
-static void ue_tls_exit(void *p) { ue_tls_give_back(p); free(p); }
+static void ue_tls_exit(void *p) { t_ue_tls = NULL; ue_tls_give_back(p); free(p); }
 static ue_tls_t *ue_tls(void) {
+    if (__builtin_expect(t_ue_tls != NULL, 1)) return t_ue_tls;
     ue_tls_t *s = pthread_getspecific(g_ue_key);
     if (__builtin_expect(!s, 0)) {
         s = calloc(1, sizeof *s); if (!s) die("Unreal heap: no memory for a thread's state");
 #ifndef DM_TEST_UE_NO_EXIT_FLUSH
         pthread_setspecific(g_ue_key, s);
-#else   // negative control for t_ue_heap_fast only: no exit hook (the state is still found through a thread-local pointer)
-        static __thread ue_tls_t *t_s; if (t_s) { free(s); return t_s; } t_s = s;
 #endif
     }
+    t_ue_tls = s;
     return s;
 }
 static inline void used_fast(int64_t d) {

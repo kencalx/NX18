@@ -19,6 +19,7 @@ Pipeline:
 """
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -640,43 +641,121 @@ def _py_eval_grid(weights: dict[str, list[float]], x0: list[list[float]]) -> lis
     return out
 
 
+def _write_npy_f16(path: Path, shape: tuple[int, ...], flat_values: list[float]) -> None:
+    """Write a standard NumPy v1.0 float16 (.npy) file with zero external dependencies."""
+    header_dict = (
+        f"{{'descr': '<f2', 'fortran_order': False, 'shape': {shape!r}, }}"
+    ).encode("ascii")
+    preamble_len = 10  # 6-byte magic + 2-byte version + 2-byte header_len
+    pad_len = (64 - ((preamble_len + len(header_dict) + 1) % 64)) % 64
+    header = header_dict + (b" " * pad_len) + b"\n"
+    raw = bytearray()
+    raw.extend(b"\x93NUMPY\x01\x00")
+    raw.extend(struct.pack("<H", len(header)))
+    raw.extend(header)
+    for v in flat_values:
+        fv = max(-65504.0, min(65504.0, float(v))) if math.isfinite(v) else 0.0
+        raw.extend(struct.pack("<e", fv))
+    path.write_bytes(bytes(raw))
+
+
+def _load_torch_model_f32(weights_pt: Path | None):
+    import torch
+
+    Net = make_model_class()
+    model = Net().eval()
+    if weights_pt is not None and weights_pt.exists():
+        sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
+        model.load_state_dict({k: v.float() for k, v in sd.items()})
+        return model, weights_pt.name
+
+    weights, _, _ = _load_pkg_header_weights(DEFAULT_PKG_H)
+    sd_map = {
+        "c1.weight": (weights["c1_w"], (HID_CH, IN_CH, 1, 3)),
+        "c1.bias": (weights["c1_b"], (HID_CH,)),
+        "c2.weight": (weights["c2_w"], (HID_CH, HID_CH, 1, 3)),
+        "c2.bias": (weights["c2_b"], (HID_CH,)),
+        "c3.weight": (weights["c3_w"], (HID_CH, HID_CH, 1, 3)),
+        "c3.bias": (weights["c3_b"], (HID_CH,)),
+        "cpool.weight": (weights["cpool_w"], (HID_CH, 1, 1, WIN_LEN)),
+        "cpool.bias": (weights["cpool_b"], (HID_CH,)),
+        "cmix.weight": (weights["cmix_w"], (HID_CH, HID_CH, 1, 1)),
+        "cmix.bias": (weights["cmix_b"], (HID_CH,)),
+        "chead.weight": (weights["chead_w"], (OUT_CH, HID_CH, 1, 1)),
+        "chead.bias": (weights["chead_b"], (OUT_CH,)),
+    }
+    model.load_state_dict(
+        {k: torch.tensor(vals, dtype=torch.float32).view(shape) for k, (vals, shape) in sd_map.items()}
+    )
+    return model, "embedded_pkg_h"
+
+
+def _export_torch_model_to_aimodel(model, out_aimodel: Path) -> None:
+    import torch
+    import coreai_torch
+
+    if out_aimodel.suffix != ".aimodel":
+        raise SystemExit(f".aimodel path must end in .aimodel, got {out_aimodel}")
+    m_fp16 = copy.deepcopy(model).eval().half()
+    ex = torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float16)
+    ep = torch.export.export(m_fp16, (ex,)).run_decompositions(coreai_torch.get_decomp_table())
+    prog = (
+        coreai_torch.TorchConverter()
+        .add_exported_program(ep, input_names=["x"], output_names=["y"], entrypoint_name="main")
+        .to_coreai()
+    )
+    if out_aimodel.exists():
+        shutil.rmtree(out_aimodel)
+    out_aimodel.parent.mkdir(parents=True, exist_ok=True)
+    prog.save_asset(out_aimodel)
+
+
 def export_debugger_bundle(
     out_dir: Path,
     weights_pt: Path | None,
     mlmodelc_dir: Path | None,
 ) -> None:
-    """Export deterministic golden replay I/O JSON + manifest for Core AI Debugger.app."""
+    """Export deterministic golden replay I/O JSON/.npy, .aimodel packages & manifests for Core AI Debugger.app."""
     out_dir.mkdir(parents=True, exist_ok=True)
     regimes = _canonical_regimes()
     pkg_hash = "unknown"
     pkg_hash32 = 0
     weight_source = "embedded_pkg_h"
+    has_torch = importlib.util.find_spec("torch") is not None
+    has_coreai_torch = importlib.util.find_spec("coreai_torch") is not None
+    has_coreai_opt = importlib.util.find_spec("coreai_opt") is not None
 
     cases: list[dict[str, object]] = []
-    if weights_pt is not None and importlib.util.find_spec("torch") is not None:
+    flat_inputs: list[float] = []
+    flat_outputs: list[float] = []
+    base_model_f32 = None
+    if has_torch:
         import torch
 
-        Net = make_model_class()
-        model = Net().eval()
-        sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
-        model.load_state_dict({k: v.float() for k, v in sd.items()})
-        model = model.eval().half()
-        weight_source = weights_pt.name
+        base_model_f32, weight_source = _load_torch_model_f32(weights_pt)
+        model_fp16 = copy.deepcopy(base_model_f32).eval().half()
         with torch.no_grad():
             for name, grid in regimes:
                 x_t = torch.tensor(grid, dtype=torch.float16).view(1, IN_CH, 1, WIN_LEN)
-                y_t = model(x_t).float().view(OUT_CH).tolist()
+                y_t = model_fp16(x_t).float().view(OUT_CH).tolist()
+                y_round = [round(float(v), 6) for v in y_t]
+                for row in grid:
+                    flat_inputs.extend(row)
+                flat_outputs.extend(y_round)
                 cases.append(
                     {
                         "name": name,
                         "input_bc1s": [[[[v for v in row]] for row in grid]],
-                        "expected_y12": [round(float(v), 6) for v in y_t],
+                        "expected_y12": y_round,
                     }
                 )
     else:
         weights, pkg_hash, pkg_hash32 = _load_pkg_header_weights(DEFAULT_PKG_H)
         for name, grid in regimes:
             y_out = _py_eval_grid(weights, grid)
+            for row in grid:
+                flat_inputs.extend(row)
+            flat_outputs.extend(y_out)
             cases.append(
                 {
                     "name": name,
@@ -688,15 +767,42 @@ def export_debugger_bundle(
     if DEFAULT_PKG_H.exists() and pkg_hash == "unknown":
         _, pkg_hash, pkg_hash32 = _load_pkg_header_weights(DEFAULT_PKG_H)
 
-    aimodel_exported = False
-    aimodel_rel = "HyperGovAneNet.aimodel"
-    if (
-        weights_pt is not None
-        and importlib.util.find_spec("torch") is not None
-        and importlib.util.find_spec("coreai_torch") is not None
-    ):
-        export_aimodel(weights_pt, out_dir / aimodel_rel)
-        aimodel_exported = True
+    inputs_npy = out_dir / "golden_inputs.npy"
+    outputs_npy = out_dir / "golden_outputs.npy"
+    _write_npy_f16(inputs_npy, (len(cases), IN_CH, 1, WIN_LEN), flat_inputs)
+    _write_npy_f16(outputs_npy, (len(cases), OUT_CH, 1, 1), flat_outputs)
+
+    aimodel_fp16_rel = "HyperGovAneNet_fp16.aimodel"
+    aimodel_w8_rel = "HyperGovAneNet_w8.aimodel"
+    aimodel_w6_rel = "HyperGovAneNet_w6.aimodel"
+    exported_aimodels: dict[str, str | None] = {
+        "fp16": None,
+        "w8": None,
+        "w6": None,
+    }
+    if base_model_f32 is not None and has_coreai_torch:
+        try:
+            _export_torch_model_to_aimodel(base_model_f32, out_dir / aimodel_fp16_rel)
+            exported_aimodels["fp16"] = aimodel_fp16_rel
+        except Exception as exc:
+            print(f"[debugger-bundle] fp16 .aimodel export skipped ({type(exc).__name__}: {exc})")
+        if has_coreai_opt:
+            import torch
+            from coreai_opt.palettization import KMeansPalettizer, KMeansPalettizerConfig
+
+            example_inputs = (torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float32),)
+            for tag, rel_name, cfg in (
+                ("w8", aimodel_w8_rel, KMeansPalettizerConfig.presets.w8()),
+                ("w6", aimodel_w6_rel, KMeansPalettizerConfig.presets.w6()),
+            ):
+                try:
+                    pal = KMeansPalettizer(copy.deepcopy(base_model_f32), cfg)
+                    prepared = pal.prepare(example_inputs)
+                    export_mod = pal.finalize() if hasattr(pal, "finalize") else prepared
+                    _export_torch_model_to_aimodel(export_mod, out_dir / rel_name)
+                    exported_aimodels[tag] = rel_name
+                except Exception as exc:
+                    print(f"[debugger-bundle] {tag} .aimodel export skipped ({type(exc).__name__}: {exc})")
 
     mlmodelc_exported = False
     mlmodelc_rel = "HyperGovAneNet.mlmodelc"
@@ -722,11 +828,10 @@ def export_debugger_bundle(
     }
     golden_path.write_bytes((json.dumps(golden_payload, indent=2) + "\n").encode("utf-8"))
 
-    manifest_path = out_dir / "manifest.json"
     manifest_payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "model": "HyperGovAneNet",
-        "target_tool": "Core AI Debugger.app",
+        "target_tool": "/Applications/Core AI Debugger.app",
         "preferred_compute": "neural-engine",
         "pkg_hash": pkg_hash,
         "pkg_hash32": f"0x{pkg_hash32:08x}",
@@ -734,19 +839,28 @@ def export_debugger_bundle(
         "output": {"name": "y", "shape": [1, OUT_CH, 1, 1], "dtype": "float16", "backing_bytes": 64},
         "artifacts": {
             "golden_replay": golden_path.name,
-            "aimodel": aimodel_rel if aimodel_exported else None,
+            "golden_inputs_npy": inputs_npy.name,
+            "golden_outputs_npy": outputs_npy.name,
+            "aimodel": exported_aimodels["fp16"],
+            "aimodel_fp16": exported_aimodels["fp16"],
+            "aimodel_w8": exported_aimodels["w8"],
+            "aimodel_w6": exported_aimodels["w6"],
             "mlmodelc": mlmodelc_rel if mlmodelc_exported else None,
         },
     }
-    manifest_path.write_bytes((json.dumps(manifest_payload, indent=2) + "\n").encode("utf-8"))
+    manifest_bytes = (json.dumps(manifest_payload, indent=2) + "\n").encode("utf-8")
+    (out_dir / "manifest.json").write_bytes(manifest_bytes)
+    (out_dir / "debugger_manifest.json").write_bytes(manifest_bytes)
     print(
         f"Exported Core AI Debugger bundle -> {out_dir} "
-        f"(cases={len(cases)}, aimodel={aimodel_exported}, mlmodelc={mlmodelc_exported})"
+        f"(cases={len(cases)}, aimodel_fp16={exported_aimodels['fp16'] is not None}, "
+        f"aimodel_w8={exported_aimodels['w8'] is not None}, "
+        f"aimodel_w6={exported_aimodels['w6'] is not None}, mlmodelc={mlmodelc_exported})"
     )
 
 
 def explore_palettize(weights_pt: Path | None, seed: int) -> None:
-    """Evaluate coreai-opt 6-bit and 8-bit weight palettization accuracy vs size."""
+    """Evaluate coreai-opt KMeansPalettizer 8-bit and 6-bit weight palettization accuracy vs size."""
     if importlib.util.find_spec("coreai_opt") is None:
         print("[palettize] coreai_opt is not installed in this environment; skipping Core AI palettization exploration.")
         return
@@ -755,33 +869,9 @@ def explore_palettize(weights_pt: Path | None, seed: int) -> None:
         return
 
     import torch
-    import coreai_opt
+    from coreai_opt.palettization import KMeansPalettizer, KMeansPalettizerConfig
 
-    Net = make_model_class()
-    base_model = Net().eval()
-    if weights_pt is not None and weights_pt.exists():
-        sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
-        base_model.load_state_dict({k: v.float() for k, v in sd.items()})
-    else:
-        weights, _, _ = _load_pkg_header_weights(DEFAULT_PKG_H)
-        sd_map = {
-            "c1.weight": (weights["c1_w"], (HID_CH, IN_CH, 1, 3)),
-            "c1.bias": (weights["c1_b"], (HID_CH,)),
-            "c2.weight": (weights["c2_w"], (HID_CH, HID_CH, 1, 3)),
-            "c2.bias": (weights["c2_b"], (HID_CH,)),
-            "c3.weight": (weights["c3_w"], (HID_CH, HID_CH, 1, 3)),
-            "c3.bias": (weights["c3_b"], (HID_CH,)),
-            "cpool.weight": (weights["cpool_w"], (HID_CH, 1, 1, WIN_LEN)),
-            "cpool.bias": (weights["cpool_b"], (HID_CH,)),
-            "cmix.weight": (weights["cmix_w"], (HID_CH, HID_CH, 1, 1)),
-            "cmix.bias": (weights["cmix_b"], (HID_CH,)),
-            "chead.weight": (weights["chead_w"], (OUT_CH, HID_CH, 1, 1)),
-            "chead.bias": (weights["chead_b"], (OUT_CH,)),
-        }
-        base_model.load_state_dict(
-            {k: torch.tensor(vals, dtype=torch.float32).view(shape) for k, (vals, shape) in sd_map.items()}
-        )
-
+    base_model, _ = _load_torch_model_f32(weights_pt)
     val_gen = torch.Generator(device="cpu")
     val_gen.manual_seed(seed + 5500)
     xv, _ = _synth_batch(128, torch.device("cpu"), val_gen)
@@ -790,14 +880,15 @@ def explore_palettize(weights_pt: Path | None, seed: int) -> None:
     fp16_bytes = sum(p.numel() * 2 for p in base_model.parameters())
     print(f"[palettize] baseline fp16_weights={fp16_bytes} B ({len(list(base_model.parameters()))} tensors)")
 
-    for nbits in (8, 6):
-        m_copy = Net().eval()
-        m_copy.load_state_dict(base_model.state_dict())
+    example_inputs = (torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float32),)
+    presets = (
+        (8, "w8", KMeansPalettizerConfig.presets.w8()),
+        (6, "w6", KMeansPalettizerConfig.presets.w6()),
+    )
+    for nbits, preset_name, cfg in presets:
         try:
-            opt_cfg = coreai_opt.OptimizationConfig(
-                global_config=coreai_opt.PalettizerConfig(nbits=nbits, mode="kmeans")
-            )
-            compressed = coreai_opt.palettize_weights(m_copy, opt_cfg)
+            compressed = KMeansPalettizer(copy.deepcopy(base_model), cfg).prepare(example_inputs)
+            compressed.eval()
             with torch.no_grad():
                 pred_y = compressed(xv)
             diff = (pred_y - ref_y).abs()
@@ -810,12 +901,12 @@ def explore_palettize(weights_pt: Path | None, seed: int) -> None:
                 for p in base_model.parameters()
             )
             print(
-                f"[palettize] {nbits}-bit: est_bytes={est_bytes} B "
+                f"[palettize] {nbits}-bit ({preset_name}): est_bytes={est_bytes} B "
                 f"({100.0 * est_bytes / fp16_bytes:.1f}% of fp16) "
                 f"psnr={psnr:.2f} dB max_abs={float(diff.max().item()):.5f}"
             )
         except Exception as exc:
-            print(f"[palettize] {nbits}-bit failed ({type(exc).__name__}: {exc})")
+            print(f"[palettize] {nbits}-bit ({preset_name}) failed ({type(exc).__name__}: {exc})")
 
 
 def main() -> None:

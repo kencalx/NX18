@@ -163,6 +163,16 @@ static struct gov_state {
     uint32_t cpu_evals;
     uint32_t trims_fired;
     uint32_t pub_seq;
+
+    // Traversal / shader-compile Hitch Shield state (Wave 56).
+    uint32_t prev_pso_compiles;
+    uint32_t prev_upload_kb;
+    uint32_t prev_zstd_reads;
+    uint32_t prev_zstd_kb;
+    uint32_t burst_hold;
+    uint32_t defer_streak;
+    uint32_t shield_active_prev;
+    uint32_t shields_fired;
 } g_gov
 #if defined(__APPLE__)
     = { .lock = OS_UNFAIR_LOCK_INIT };
@@ -520,6 +530,33 @@ static void gov_analytical_eval(const float ch[NX_GOV_CHANNELS],
     out_y12[11] = gov_clampf(u3, -1.0f, 1.0f);
 }
 
+static float gov_compute_reward(float fps_ok,
+                                float fps_shortfall,
+                                float acq_dem_pen,
+                                float soc_watts_norm,
+                                float pclk_preserved,
+                                float late_margin_pen,
+                                uint32_t underrun_delta,
+                                uint32_t hitch_gap_100us,
+                                uint32_t period_100us) {
+    float reward = 0.5f * fps_ok
+                 - 2.5f * fps_shortfall
+                 - 3.0f * acq_dem_pen
+                 - 0.6f * soc_watts_norm
+                 + 0.4f * pclk_preserved
+                 - 0.8f * late_margin_pen;
+    if (underrun_delta > 0u) {
+        reward -= 2.0f * (float)underrun_delta;
+    }
+    if (hitch_gap_100us > 0u && period_100us > 0u) {
+        float ratio = (float)hitch_gap_100us / (float)period_100us;
+        if (ratio > 1.35f) {
+            reward -= 0.35f * fminf(2.0f, ratio - 1.35f);
+        }
+    }
+    return reward;
+}
+
 void dm_gov_reset_state(void) {
     gov_lock();
     uint32_t next_gen = g_gov.title_gen + 1u;
@@ -561,6 +598,14 @@ void dm_gov_reset_state(void) {
     g_gov.cpu_evals = 0u;
     g_gov.trims_fired = 0u;
     g_gov.pub_seq = 0u;
+    g_gov.prev_pso_compiles = 0u;
+    g_gov.prev_upload_kb = 0u;
+    g_gov.prev_zstd_reads = 0u;
+    g_gov.prev_zstd_kb = 0u;
+    g_gov.burst_hold = 0u;
+    g_gov.defer_streak = 0u;
+    g_gov.shield_active_prev = 0u;
+    g_gov.shields_fired = 0u;
 
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.spin_q8, 0, memory_order_relaxed);
@@ -582,6 +627,8 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_ctrl_line_.ane_evals, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.cpu_evals, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.trims_fired, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.shield_flags, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.shields_fired, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.seq, 0u, memory_order_release);
 
     atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, 0, memory_order_relaxed);
@@ -598,6 +645,13 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_telem_line_.spin_waste_us, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.audio_underruns, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.fp_slope_mb, 0, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.pso_compiles, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.upload_kb, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.zstd_reads, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.zstd_kb, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 0u, memory_order_relaxed);
     gov_unlock();
 }
 
@@ -715,6 +769,75 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     float delta_fp_mb = (float)fp_slope_mb;
     if (s->footprint_mb > 0u) g_gov.prev_footprint_mb = s->footprint_mb;
     atomic_store_explicit(&dm_gov_telem_line_.fp_slope_mb, fp_slope_mb, memory_order_relaxed);
+    if (s->avail_mb > 0u) {
+        atomic_store_explicit(&dm_gov_telem_line_.avail_mb, s->avail_mb, memory_order_relaxed);
+    }
+
+    // Wave 56 Traversal / Compile-Storm Hitch Shield telemetry deltas.
+    uint32_t cur_pso = atomic_load_explicit(&dm_gov_telem_line_.pso_compiles, memory_order_relaxed);
+    uint32_t pso_delta = (cur_pso >= g_gov.prev_pso_compiles) ? (cur_pso - g_gov.prev_pso_compiles) : cur_pso;
+    g_gov.prev_pso_compiles = cur_pso;
+    uint32_t pso_inflight = atomic_load_explicit(&dm_gov_telem_line_.pso_inflight, memory_order_relaxed);
+
+    uint32_t cur_up_kb = atomic_load_explicit(&dm_gov_telem_line_.upload_kb, memory_order_relaxed);
+    uint32_t upload_kb_delta = (cur_up_kb >= g_gov.prev_upload_kb) ? (cur_up_kb - g_gov.prev_upload_kb) : cur_up_kb;
+    g_gov.prev_upload_kb = cur_up_kb;
+
+    uint32_t cur_zr = atomic_load_explicit(&dm_gov_telem_line_.zstd_reads, memory_order_relaxed);
+    uint32_t zstd_reads_delta = (cur_zr >= g_gov.prev_zstd_reads) ? (cur_zr - g_gov.prev_zstd_reads) : cur_zr;
+    (void)zstd_reads_delta;
+    g_gov.prev_zstd_reads = cur_zr;
+
+    uint32_t cur_zkb = atomic_load_explicit(&dm_gov_telem_line_.zstd_kb, memory_order_relaxed);
+    uint32_t zstd_kb_delta = (cur_zkb >= g_gov.prev_zstd_kb) ? (cur_zkb - g_gov.prev_zstd_kb) : cur_zkb;
+    g_gov.prev_zstd_kb = cur_zkb;
+
+    uint32_t hitch_gap_100us = atomic_exchange_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 0u, memory_order_relaxed);
+
+    uint32_t period_100us = (target_fps > 1.0f) ? (uint32_t)(10000.0f / target_fps) : 167u;
+
+    // Hard Safety Supremacy Gate for Traversal / Compile-Storm Hitch Shield.
+    int shield_safe = (th < 2) &&
+                      (lp == 0) &&
+                      !(s->avail_mb > 0u && s->avail_mb < 1800u) &&
+                      (fp_slope_mb < 64) &&
+                      (s->acq_dem_delta == 0u);
+    int compile_storm = (pso_delta >= 2u) || (pso_inflight > 0u);
+    int burst_trigger = compile_storm ||
+                        (upload_kb_delta >= 8192u) ||
+                        (zstd_kb_delta >= 2048u) ||
+                        (period_100us > 0u && hitch_gap_100us >= (uint32_t)(1.35f * (float)period_100us));
+
+    uint32_t shield_flags = 0u;
+    if (!shield_safe) {
+        g_gov.burst_hold = 0u;
+        g_gov.defer_streak = 0u;
+        g_gov.shield_active_prev = 0u;
+    } else {
+        if (burst_trigger) {
+            g_gov.burst_hold = 2u;
+        } else if (g_gov.burst_hold > 0u) {
+            g_gov.burst_hold--;
+        }
+        if (g_gov.burst_hold > 0u) {
+            if (!g_gov.shield_active_prev) {
+                g_gov.shields_fired++;
+                g_gov.shield_active_prev = 1u;
+            }
+            shield_flags |= NX_GOV_SHIELD_BURST_BOOST;
+            if (compile_storm) shield_flags |= NX_GOV_SHIELD_COMPILE_STORM;
+            if (g_gov.defer_streak < 4u) {
+                shield_flags |= NX_GOV_SHIELD_DEFER_SWEEPS;
+                g_gov.defer_streak++;
+            } else {
+                g_gov.defer_streak = 0u;
+            }
+        } else {
+            g_gov.shield_active_prev = 0u;
+            g_gov.defer_streak = 0u;
+        }
+    }
 
     // Build 16 normalized channels matching build_hyper_gov_coreai.py channel order.
     float pclk_denom = (pclk_max_ghz > 2.0f) ? pclk_max_ghz : 2.0f;
@@ -750,7 +873,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         }
     }
 
-    // Zero-Hz Cold-Bypass State Machine.
+    // Zero-Hz Cold-Bypass State Machine (blocked while Hitch Shield burst_hold is active).
     int is_cold = (th == 0) &&
                   (lp == 0) &&
                   (gpu_busy < 0.55f) &&
@@ -760,6 +883,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                   (s->acq_dem_delta == 0u) &&
                   (s->rt_over_delta == 0u) &&
                   (underrun_delta == 0u) &&
+                  (g_gov.burst_hold == 0u) &&
                   (present_margin_ms >= 3.0f);
 
     if (is_cold) {
@@ -783,6 +907,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             atomic_store_explicit(&dm_gov_ctrl_line_.cold_sleep, 1u, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.ane_used, 0u, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.rail_flags, 0u, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_ctrl_line_.shield_flags, 0u, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_ctrl_line_.shields_fired, g_gov.shields_fired, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.trim_tier, 0u, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.evals, g_gov.evals, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.cold_evals, g_gov.cold_evals, memory_order_relaxed);
@@ -873,14 +999,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     float pclk_preserved = (pclk_max_ghz > 0.1f) ? gov_clampf(pclk_ghz / pclk_max_ghz, 0.0f, 1.0f) : 1.0f;
     float late_margin_pen = (present_margin_ms < 0.0f) ? gov_clampf(-present_margin_ms / 4.0f, 0.0f, 1.5f) : 0.0f;
 
-    float reward = 0.5f * fps_ok
-                 - 2.5f * fps_shortfall
-                 - 3.0f * acq_dem_pen
-                 - 0.6f * soc_watts_norm
-                 + 0.4f * pclk_preserved
-                 - 0.8f * late_margin_pen;
+    float reward = gov_compute_reward(fps_ok, fps_shortfall, acq_dem_pen, soc_watts_norm,
+                                      pclk_preserved, late_margin_pen, underrun_delta,
+                                      hitch_gap_100us, period_100us);
     if (underrun_delta > 0u) {
-        reward -= 2.0f * (float)underrun_delta;
         g_gov.audio_relief_ticks = NX_GOV_AUDIO_RELIEF_TICKS;
     }
 
@@ -930,9 +1052,11 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                 target_du[0] = gov_clampf(0.12f * reward, 0.0f, 0.20f);
             }
 
+            int hitch_rls = (hitch_gap_100us > 0u && period_100us > 0u &&
+                             (float)hitch_gap_100us > 1.35f * (float)period_100us);
             if (acq_dem_pen > 0.5f || pclk_preserved < 0.75f) {
                 target_du[1] = -0.20f;
-            } else if (s->rt_over_delta > 0u && th == 0 && !lp && pclk_preserved >= 0.82f) {
+            } else if ((s->rt_over_delta > 0u || hitch_rls) && th == 0 && !lp && pclk_preserved >= 0.82f) {
                 target_du[1] = 0.14f;
             } else {
                 target_du[1] = gov_clampf(0.06f * r_adv, -0.10f, 0.10f);
@@ -1077,6 +1201,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int32_t tgt_rt = (u[1] >= 0.0f) ? (int32_t)lroundf(u[1] * 20.0f) : (int32_t)lroundf(u[1] * 25.0f);
     tgt_rt = gov_clampi(tgt_rt, -25, 20);
     int rt_boost_ok = (th == 0) && (lp == 0) && (pclk_ratio >= 0.82f) && (s->acq_dem_delta == 0u);
+    int burst_boost = ((shield_flags & NX_GOV_SHIELD_BURST_BOOST) != 0u) && shield_safe;
+    if (burst_boost && rt_boost_ok && tgt_rt < 15) tgt_rt = 15;
     if (!rt_boost_ok && tgt_rt > 0) tgt_rt = 0;
 
     int32_t rt_out = g_gov.rt_delta_pct;
@@ -1088,11 +1214,13 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         rt_out = (tgt_rt < rt_out) ? tgt_rt : floor_rt;
     } else if (tgt_rt < rt_out) {
         int32_t drop = rt_out - tgt_rt;
-        if (drop > 10) drop = 10;
+        int32_t max_drop = (g_gov.rt_delta_pct > 0 && tgt_rt >= 0) ? 5 : 10;
+        if (drop > max_drop) drop = max_drop;
         rt_out -= drop;
     } else if (tgt_rt > rt_out) {
         int32_t rise = tgt_rt - rt_out;
-        if (rise > 5) rise = 5;
+        int32_t max_rise = (burst_boost && rt_boost_ok) ? 15 : 5;
+        if (rise > max_rise) rise = max_rise;
         rt_out += rise;
     }
     if (g_gov.audio_relief_ticks > 0u) {
@@ -1153,6 +1281,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         rescue_out = NX_GOV_RESCUE_TIGHT_NS + (int32_t)lroundf(200000.0f * gov_clampf(0.5f - 0.5f * u[1], 0.0f, 1.0f));
     } else if (s->acq_dem_delta > 0u) {
         rescue_out = 2500000;
+    } else if (burst_boost && rescue_out > 1050000) {
+        rescue_out = 1050000;
     }
     rescue_out = gov_clampi(rescue_out, NX_GOV_RESCUE_MIN_NS, NX_GOV_RESCUE_SURVIVAL_NS);
     g_gov.rescue_ns = rescue_out;
@@ -1179,7 +1309,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     if (th >= 2 || (s->avail_mb > 0u && s->avail_mb < 1638u) || lp) {
         rails |= NX_GOV_RAIL_NDVE_STEP_ASIDE;
     }
-    if (s->fg_ane_miss_delta > 1u || (s->avail_mb > 0u && s->avail_mb < 1843u) || th >= 2 || lp) {
+    if (s->fg_ane_miss_delta > 1u || (s->avail_mb > 0u && s->avail_mb < 1843u) || th >= 2 || lp || burst_boost) {
         rails |= NX_GOV_RAIL_PAUSE_TEX_ANE;
     }
     if (survival) {
@@ -1231,6 +1361,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     atomic_store_explicit(&dm_gov_ctrl_line_.ane_evals, g_gov.ane_evals, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.cpu_evals, g_gov.cpu_evals, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.trims_fired, g_gov.trims_fired, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.shield_flags, shield_flags, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.shields_fired, g_gov.shields_fired, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 1u, memory_order_release);
     atomic_store_explicit(&dm_gov_ctrl_line_.seq, g_gov.pub_seq, memory_order_release);
 

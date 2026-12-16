@@ -1139,8 +1139,10 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
     nq_node *cur=j->last; if(cur && (cur->kind!=NQ_COMMANDS || cur->closed)) cur=NULL;
     for(const uint8_t *e=list;;e+=8) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
-        if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
-        if(k!=CTL_CHUNK) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
+        if(!__builtin_expect(k==CTL_CHUNK,1)) {
+            if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
+            die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
+        }
         const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v); op_hdr h;
         if(!bulk) { while(nvn_piece_record(list,v,p,pe,&h)) { nq_record(j,p,h); p+=h.size; } cur=NULL; }
         else for(int have=nvn_piece_record(list,v,p,pe,&h);have;) {

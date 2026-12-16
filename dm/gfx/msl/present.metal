@@ -337,7 +337,7 @@ struct AutoHdrStatRo {
 };
 
 static inline float3 ah_srgb_to_p3_exp(float3 rgb) {
-    float3 lin = srgb_to_linear(rgb);
+    float3 lin = srgb_to_linear_poly(rgb);
     return max(mix(rec709_to_p3(lin), lin, 0.20f), 0.0f);
 }
 static inline float ah_p3_luma(float3 p3) {
@@ -745,7 +745,7 @@ kernel void autohdr_mpp_gain(
         int gy = ty0 - 2 + int(ly);
         if (lx < 12u && ly < 12u && gx >= 0 && gx < iw && gy >= 0 && gy < ih) {
             float v = float(h1_tg[idx]) + float(tg_c1b[ch]);
-            h1_tg[idx] = half(v / (1.0f + exp(-v)));
+            h1_tg[idx] = half(v / (1.0f + fast::exp(-v)));
         } else {
             h1_tg[idx] = 0.0h;
         }
@@ -773,32 +773,42 @@ kernel void autohdr_mpp_gain(
     op2.run(t_h1, t_w2, t_h2);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 5. Fused c2.bias + SiLU + c3 (16->2 1x1) into RG16Float gain_raw (g_raw, y_max)
-    if (li < 64u) {
-        uint lx = li & 7u;
-        uint ly = li >> 3u;
-        int gx = tx0 + int(lx);
-        int gy = ty0 + int(ly);
-        if (gx < iw && gy < ih) {
-            uint h_base = (ly * 8u + lx) * 16u;
-            float acc0 = float(tg_head_w[48u]);
-            float acc1 = float(tg_head_w[49u]);
-            for (uint ch = 0u; ch < 16u; ch++) {
-                float v = float(h2_tg[h_base + ch]) + float(tg_head_w[ch]);
-                float act = v / (1.0f + exp(-v));
-                acc0 = fma(act, float(tg_head_w[16u + ch]), acc0);
-                acc1 = fma(act, float(tg_head_w[32u + ch]), acc1);
-            }
-            float g_mag = 1.0f / (1.0f + exp(-clamp(acc0, -8.0f, 8.0f)));
-            float em_p = 1.0f / (1.0f + exp(-clamp(acc1, -8.0f, 8.0f)));
-            half4 fc = tg_feat[ly + 4u][lx + 4u];
-            float y_peak = max(float(fc.y), fma(0.75f, float(fc.z), float(fc.x)));
-            float floor_gate = saturate((y_peak - 0.35f) * 3.0f);
-            uint in_base = ((ly + 3u) * 16u + (lx + 3u)) * 6u;
-            float ctx_gate = saturate(fma(float(in_tg[in_base + 4u]), 5.0f, 1.25f));
-            half g_raw = half(saturate(g_mag * em_p * floor_gate * ctx_gate));
-            gain_raw.write(half4(g_raw, fc.y, 0.0h, 0.0h), uint2(uint(gx), uint(gy)));
+    // 5. Fused c2.bias + SiLU (fast::exp) + c3 (16->2 1x1) parallelized across all 128 lanes
+    // Adjacent lanes (2*pix, 2*pix+1) split the 16 channels 8+8 and reduce via simd_shuffle_xor(1u).
+    const uint pix = li >> 1u;
+    const uint lane_half = li & 1u;
+    const uint lx = pix & 7u;
+    const uint ly = pix >> 3u;
+    const int gx = tx0 + int(lx);
+    const int gy = ty0 + int(ly);
+    const bool in_bounds = (gx < iw && gy < ih);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (in_bounds) {
+        const uint c_off = lane_half * 8u;
+        const uint h_base = pix * 16u + c_off;
+        for (uint k = 0u; k < 8u; k++) {
+            uint ch = c_off + k;
+            float v = float(h2_tg[h_base + k]) + float(tg_head_w[ch]);
+            float act = v / (1.0f + fast::exp(-v));
+            acc0 = fma(act, float(tg_head_w[16u + ch]), acc0);
+            acc1 = fma(act, float(tg_head_w[32u + ch]), acc1);
         }
+    }
+    acc0 += simd_shuffle_xor(acc0, 1u);
+    acc1 += simd_shuffle_xor(acc1, 1u);
+    if (lane_half == 0u && in_bounds) {
+        acc0 += float(tg_head_w[48u]);
+        acc1 += float(tg_head_w[49u]);
+        float g_mag = 1.0f / (1.0f + fast::exp(-clamp(acc0, -8.0f, 8.0f)));
+        float em_p = 1.0f / (1.0f + fast::exp(-clamp(acc1, -8.0f, 8.0f)));
+        half4 fc = tg_feat[ly + 4u][lx + 4u];
+        float y_peak = max(float(fc.y), fma(0.75f, float(fc.z), float(fc.x)));
+        float floor_gate = saturate((y_peak - 0.35f) * 3.0f);
+        uint in_base = ((ly + 3u) * 16u + (lx + 3u)) * 6u;
+        float ctx_gate = saturate(fma(float(in_tg[in_base + 4u]), 5.0f, 1.25f));
+        half g_raw = half(saturate(g_mag * em_p * floor_gate * ctx_gate));
+        gain_raw.write(half4(g_raw, fc.y, 0.0h, 0.0h), uint2(uint(gx), uint(gy)));
     }
 }
 #endif
@@ -962,6 +972,11 @@ static float3 auto_hdr_neural_p3(float3 rgb, float2 screen_uv, float rect_h, flo
     float3 p3 = ah_srgb_to_p3_exp(rgb);
     float peak = clamp(mode_hr, 1.0f, 3.5f);
     float y_cur = ah_p3_luma(p3);
+    float max_c = max(p3.r, max(p3.g, p3.b));
+    float y_eff = max(y_cur, 0.72f * max_c);
+    float t_sh = saturate(fma(y_eff, 1.0f / 0.44f, -0.52f / 0.44f));
+    if (t_sh <= 0.0f) return p3;
+    if (peak <= 1.0f) return edr_soft_clip(p3, 1.0f);
     float2 g_sz = float2(gain_tex.get_width(), gain_tex.get_height());
     float2 half_texel = 0.5f / g_sz;
     float2 g_uv = clamp(float2(screen_uv.x, rect_h < 0.0f ? (1.0f - screen_uv.y) : screen_uv.y),
@@ -975,9 +990,6 @@ static float3 auto_hdr_neural_p3(float3 rgb, float2 screen_uv, float rect_h, flo
     half4 wr = exp2(-abs(half(y_cur) - g_ref) * 16.0h);
     half4 w = ws * wr;
     half g_norm = saturate(dot(w, g_val) / max(w.x + w.y + w.z + w.w, 1e-4h));
-    float max_c = max(p3.r, max(p3.g, p3.b));
-    float y_eff = max(y_cur, 0.72f * max_c);
-    float t_sh = saturate(fma(y_eff, 1.0f / 0.44f, -0.52f / 0.44f));
     float px_gate = t_sh * t_sh;
     float boost = fma(peak - 1.0f, float(g_norm) * px_gate, 1.0f);
     return edr_soft_clip(p3 * boost, peak);

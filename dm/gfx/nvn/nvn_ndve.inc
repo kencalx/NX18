@@ -360,6 +360,7 @@ static int ndve_ane_mem(void) {
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         g_nd.ane_ref[s] = [g_dev newTextureWithDescriptor:td];
         if (!g_nd.ane_in[s] || !g_nd.ane_out[s] || !g_nd.ane_ref[s]) return 0;
+        memset(g_nd.ane_out[s].contents, 0, nbytes);
         res_add(g_nd.ane_in[s]); res_add(g_nd.ane_out[s]); res_add(g_nd.ane_ref[s]);
     }
     MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1920 height:1080 mipmapped:NO];
@@ -441,9 +442,9 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
 
 static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out_even_if_warming) {
     if (atomic_load(&g_nd.ane_state) != 2 || !g_nd.ane_model || !g_nd.ps_ane_pack || !g_nd.ps_ane_unpack || !ndve_ensure_args() || !ndve_ane_mem()) return 0;
-    const int done = atomic_load(&g_nd.ane_done_slot);
-    const int slot = g_nd.ane_next_slot & 1;
-    const int can_pack = !atomic_load(&g_nd.ane_busy[slot]);
+    const int done = atomic_load_explicit(&g_nd.ane_done_slot, memory_order_acquire);
+    const int slot = (done >= 0) ? (done ^ 1) : (g_nd.ane_next_slot & 1);
+    const int can_pack = (slot != done) && !atomic_load_explicit(&g_nd.ane_busy[slot], memory_order_acquire);
     id<MTLTexture> target = dst ? dst : g_nd.ane_pic;
     const int do_unpack = (done >= 0) || want_out_even_if_warming;
     if (!can_pack && !do_unpack) return 0;
@@ -464,7 +465,7 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
         enc_b_copy_texture(ce, rgba, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(1920, 1080, 1), g_nd.ane_ref[slot], 0, 0, MTLOriginMake(0, 0, 0));
     }
     if (do_unpack) {
-        if (can_pack) [ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+        if (can_pack && target == rgba) [ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
         sc_forget(target);
         const int use_slot = done >= 0 ? done : 0;
         [ce setComputePipelineState:g_nd.ps_ane_unpack];
@@ -476,7 +477,6 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
         [at setAddress:g_nd.args.gpuAddress atIndex:4];
         [ce dispatchThreadgroups:MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     }
-    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
     enc_c_end(ce);
     args_dirty_all();
 
@@ -526,13 +526,13 @@ static int ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu) {
     [ce setArgumentTable:g_nd.at];
     if (g_nd.t_zero) {   // tensors made on first need: zeroed once, their borders stay zero
         for (int i = 0; i < NT_N; i++) [ce fillBuffer:g_nd.t[i] range:NSMakeRange(0, ndve_tsize(i)) value:0];
-        [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+        [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         g_nd.t_zero = 0;
     }
     id<MTL4ArgumentTable> at = g_nd.at;
     for (int i = 0; i < NDVE_NL; i++) {
         const ndve_layer *L = &k_ndve_l[i];
-        if (i) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+        if (i) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         [ce setComputePipelineState:g_nd.ps[L->k]];
         [at setAddress:g_nd.args.gpuAddress + 256 * i atIndex:4];
         const ndve_args *a = (const ndve_args *)((uint8_t *)g_nd.args.contents + 256 * i);
@@ -550,7 +550,6 @@ static int ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu) {
         uint32_t groups = staged ? (a->W + 31) / 32 * a->tiles_y : (a->tiles_x * a->tiles_y + 3) / 4;
         [ce dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
-    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // what follows (4f41ccf2) waits for the image; kept wide (12-01 barrier audit), its readers may be any stage
     enc_c_end(ce);
     args_dirty_all();
     return 1;
@@ -586,13 +585,12 @@ static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_LUMA]]; [at setTexture:pic.gpuResourceID atIndex:0]; [at setAddress:g_nd.luma.gpuAddress atIndex:1];
     [ce dispatchThreadgroups:MTLSizeMake(60, 135, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [ce setComputePipelineState:g_nd.ps[NK_RS]];
     [at setAddress:g_nd.luma.gpuAddress atIndex:0]; [at setAddress:g_nd.wrs atIndex:2]; [at setAddress:cb.gpuAddress + co atIndex:3];
     if (into) g_nd.game_rs = out;
     [at setTexture:pic.gpuResourceID atIndex:0]; [at setTexture:dith.gpuResourceID atIndex:1]; [at setTexture:(into ? into : out).gpuResourceID atIndex:2];
     [ce dispatchThreadgroups:MTLSizeMake(80, 180, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
     enc_c_end(ce);
     args_dirty_all();
     return 1;
@@ -611,7 +609,6 @@ static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1]; [at setAddress:g_nd.cnt.gpuAddress + 8 * slot atIndex:1];
     [ce dispatchThreadgroups:MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
     enc_c_end(ce);
     args_dirty_all();
     uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
@@ -674,7 +671,7 @@ static int ndve_mfx_scale(id<MTLTexture> pic, id<MTLTexture> out, int flip, int 
         [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
         enc_c_end(ce);
     }
-    mfx_order();   // the scaler after the frame's work so far (MetalFX opens encoders of its own, which take no barrier)
+    if (sin) mfx_order();   // direct input: order MetalFX after the frame's earlier work (MetalFX opens encoders of its own, which take no barrier)
     g_nd.gpu_last_sub = g_sub_serial;
     g_nd.gpu_seq = g_fence + 1;
     rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the real command buffer, on the encoding thread when it runs
@@ -686,7 +683,6 @@ static int ndve_mfx_scale(id<MTLTexture> pic, id<MTLTexture> out, int flip, int 
     if (!sout) {   // MetalFX's output into the game's canvas: enc_c_begin's queue barrier waits for the scaler's encoders
         id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
         enc_b_copy_texture(ce, result, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(ow, oh, 1), out, 0, 0, MTLOriginMake(0, 0, 0));
-        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // kept wide (12-01 barrier audit): enc_c_end's end barrier repeats it with the device flush only, this one carries resource_vis's alias flush
         enc_c_end(ce);
     }
     args_dirty_all();

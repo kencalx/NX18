@@ -374,8 +374,9 @@ static inline int g_cond_wait_rel(pthread_cond_t *cv, const struct timespec *rel
 static struct { int type; void *obj; } g_h[MAX_H];
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
-enum { WBKT_N = 64, WBKT_MASK = 63 };
-static thr_t *g_wbkt[WBKT_N];
+enum { WBKT_N = 256, WBKT_MASK = 255 };
+_Alignas(128) static thr_t *g_wbkt[WBKT_N];
+static uint64_t g_wbkt_bmap[4];
 static thr_t *g_wsync;
 static uint64_t g_wbkt_gen = 1;
 static uint32_t g_wbkt_cnt;
@@ -385,12 +386,20 @@ static inline unsigned wbkt_slot(int kind, uint64_t a) {
 }
 static void wbkt_clear_locked(void) {
     memset(g_wbkt, 0, sizeof g_wbkt);
+    memset(g_wbkt_bmap, 0, sizeof g_wbkt_bmap);
     g_wsync = NULL;
     g_wbkt_cnt = 0;
     if (++g_wbkt_gen == 0) g_wbkt_gen = 1;
 }
 static inline void wbkt_link_node_locked(thr_t *t) {
-    thr_t **head = t->wkind == 4 ? &g_wsync : &g_wbkt[wbkt_slot(t->wkind, t->wkind == 2 ? t->wkey : t->waddr)];
+    thr_t **head;
+    if (t->wkind == 4) {
+        head = &g_wsync;
+    } else {
+        unsigned slot = wbkt_slot(t->wkind, t->wkind == 2 ? t->wkey : t->waddr);
+        head = &g_wbkt[slot];
+        g_wbkt_bmap[slot >> 6] |= 1ull << (slot & 63u);
+    }
     t->bnext = *head;
     if (*head) (*head)->bprev = &t->bnext;
     t->bprev = head;
@@ -400,8 +409,14 @@ static inline void wbkt_link_node_locked(thr_t *t) {
 }
 static inline void wbkt_unlink_node_locked(thr_t *t) {
     if (t->wbkt_gen == g_wbkt_gen && t->bprev) {
-        *t->bprev = t->bnext;
-        if (t->bnext) t->bnext->bprev = t->bprev;
+        thr_t **bp = t->bprev;
+        thr_t *bn = t->bnext;
+        *bp = bn;
+        if (bn) bn->bprev = bp;
+        else if ((uintptr_t)bp >= (uintptr_t)g_wbkt && (uintptr_t)bp < (uintptr_t)(g_wbkt + WBKT_N)) {
+            unsigned slot = (unsigned)(bp - g_wbkt);
+            g_wbkt_bmap[slot >> 6] &= ~(1ull << (slot & 63u));
+        }
         t->bnext = NULL;
         t->bprev = NULL;
         t->wbkt_gen = 0;
@@ -788,17 +803,29 @@ DM_LINE(int, g_wait_trim, 1);
 #define g_wait_trim (g_wait_trim_line_.g_wait_trim)
 static thr_t *pick_more(int kind, uint64_t a, int *more) {
     wbkt_sync_locked();
+    unsigned slot = wbkt_slot(kind, a);
+    if (!(g_wbkt_bmap[slot >> 6] & (1ull << (slot & 63)))) {
+        if (more) *more = 0;
+        return NULL;
+    }
+    thr_t *head = g_wbkt[slot];
+    if (__builtin_expect(head && !head->bnext, 1)) {
+        if (more) *more = 0;
+        return (head->wkind == kind && (kind == 2 ? head->wkey : head->waddr) == a) ? head : NULL;
+    }
     thr_t *b = NULL; int m = 0;
-    for (thr_t *t = g_wbkt[wbkt_slot(kind, a)]; t; t = t->bnext) {
+    for (thr_t *t = head; t; t = t->bnext) {
         if (t->wkind != kind || (kind == 2 ? t->wkey : t->waddr) != a) continue;
         m++;
         if (!b || t->prio < b->prio || (t->prio == b->prio && t->wseq < b->wseq)) b = t;
     }
+    if (more) {
 #ifndef DM_TEST_WAIT_TRIM_BAD
-    *more = m > 1;
+        *more = m > 1;
 #else   // negative control for t_wait_trim only: a count off by one
-    *more = m > 2;
+        *more = m > 2;
 #endif
+    }
     return b;
 }
 // Holding G. Starting a thread makes it runnable just as waking a waiter does;
@@ -1756,7 +1783,7 @@ static int64_t g_bo_cap = 250000, g_bo_start = NX_DEF_BO_START_NS;
 static int g_yield_clock = 2;   // DM_YIELD_CLOCK: 0 = clock waits are yields as any other, 1 = they back off from their start but sleep to no predicted end, 2 (the default) = both
 static int g_spin_on = 1;   // DM_SPIN=0: spin waits do not yield or sleep
 static uint64_t g_spin_poll_ns = (uint64_t)NX_DEF_SPIN_POLL_US * 1000ull;   // DM_SPIN_POLL (µs): how long a spin wait polls before it yields (scaled by dm_spin_scale_thermal)
-static int ystorm_mode(void); static int park_mode(void);
+static inline int ystorm_mode(void); static inline int park_mode(void);
 // Nonnegative microseconds, as nanoseconds that cannot overflow (upstream NXNative dbfe1d814): atoll(...) * 1000 took a negative cap (which yield_backoff_cap made a huge one, so a
 // long SleepThread counted as a poll), trailing junk, and overflowed. Whitespace around it is allowed; the caller checks the separator and the end
 static int backoff_us(const char *text, const char **end, int64_t *ns) {
@@ -1791,7 +1818,7 @@ static void yield_spin_init(void) {
     ystorm_mode(); park_mode();
 }
 // The back-off's longest sleep (0: off)
-static uint64_t yield_backoff_cap(void) { return (uint64_t)g_bo_cap; }
+static inline uint64_t yield_backoff_cap(void) { return (uint64_t)g_bo_cap; }
 static uint64_t yield_backoff_ns(uint64_t run_ns, int clock) {
     uint64_t bo_start = dm_spin_scale_thermal((uint64_t)g_bo_start);
     if (!g_bo_cap || (!clock && run_ns < bo_start)) return 0;
@@ -1840,7 +1867,15 @@ static void yield_for(thr_t *me, uint64_t run_ns, int clock) {
 // A loop that waits at two yields comes back to the registers of the yield before last: Hades' NetworkPollThread (main+0x27aaa0) yields between its passes (w23 = 0) and once
 // in each pass's wait for the nifm request (w23 = 2,000, its retry count), and spun a host core as one that moved on at every yield.
 // A wait whose pass reads the system clock (dm_clock_reads moved since the last yield of the run) waits for a time, not for another thread's handoff: a clock wait (clock_wait).
-static inline uint64_t fnv_mix(uint64_t sig, uint64_t v) { return (sig ^ v) * 0x100000001b3ull; }
+static inline uint64_t fnv_mix(uint64_t sig, uint64_t v) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    uint32_t lo = __crc32cd((uint32_t)sig, v);
+    uint32_t hi = __crc32cd((uint32_t)(sig >> 32), v ^ 0x9e3779b97f4a7c15ull);
+    return ((uint64_t)hi << 32) | lo;
+#else
+    return (sig ^ v) * 0x100000001b3ull;
+#endif
+}
 static uint64_t yield_sig(const uint64_t *regs) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
     uint32_t c0 = 0x84222325u, c1 = 0xcbf29ce4u;
@@ -1916,10 +1951,11 @@ static void ystorm_init(void) {
     atomic_store_explicit(&g_ys_mode, mode, memory_order_release);
     pthread_mutex_unlock(&g_ys_init_mu);
 }
-static int ystorm_mode(void) {
+static inline int ystorm_mode(void) {
     int m = atomic_load_explicit(&g_ys_mode, memory_order_acquire);
-    if (m < 0) { ystorm_init(); m = atomic_load_explicit(&g_ys_mode, memory_order_acquire); }
-    return m;
+    if (__builtin_expect(m >= 0, 1)) return m;
+    ystorm_init();
+    return atomic_load_explicit(&g_ys_mode, memory_order_acquire);
 }
 // The calling thread acquires the window texture (hle_nvn.c nvnWindowAcquireTexture, at every acquire): its storms keep spinning
 void dm_thread_acquire_mark(void) {
@@ -1999,10 +2035,11 @@ static void park_init(void) {
     atomic_store_explicit(&g_pk_mode, mode, memory_order_release);
     pthread_mutex_unlock(&g_pk_init_mu);
 }
-static int park_mode(void) {
+static inline int park_mode(void) {
     int m = atomic_load_explicit(&g_pk_mode, memory_order_acquire);
-    if (m < 0) { park_init(); m = atomic_load_explicit(&g_pk_mode, memory_order_acquire); }
-    return m;
+    if (__builtin_expect(m >= 0, 1)) return m;
+    park_init();
+    return atomic_load_explicit(&g_pk_mode, memory_order_acquire);
 }
 // Whether the yield starting at y0 parks: a tight run (ystorm_note continued it) past the park start, not a clock wait; the first such yield only registers the thread
 static int park_check(thr_t *me, uint64_t y0, int clock) {
@@ -3319,11 +3356,19 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (!addr || (addr & 3)) { regs[0] = R_BAD_ADDR; return 1; }
         g_lock();
         int nw = 0;
+        thr_t *first_w = NULL;
         if (g_wait_trim) {
             if (type == 2) {
                 wbkt_sync_locked();
-                for (thr_t *w = g_wbkt[wbkt_slot(3, addr)]; w; w = w->bnext)
-                    if (w->wkind == 3 && w->waddr == addr) nw++;
+                unsigned slot = wbkt_slot(3, addr);
+                if (g_wbkt_bmap[slot >> 6] & (1ull << (slot & 63))) {
+                    for (thr_t *w = g_wbkt[slot]; w; w = w->bnext) {
+                        if (w->wkind != 3 || w->waddr != addr) continue;
+                        nw++;
+                        if (!first_w || w->prio < first_w->prio || (w->prio == first_w->prio && w->wseq < first_w->wseq))
+                            first_w = w;
+                    }
+                }
             }
         } else {
             for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
@@ -3341,7 +3386,13 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (!cas32(addr, &e, nv)) r = R_BAD_STATE;
         }
         if (!r && g_wait_trim) { int n = 0, more = 1;   // type 2 with no waiter picks nothing; the last pick says when none is left
-            if (type != 2 || nw) for (thr_t *w; more && (cnt <= 0 || n < cnt) && (w = pick_more(3, addr, &more)); n++) wake(w, 0);
+            if (type == 2 && (nw == 1 || (nw > 0 && cnt == 1))) {
+                more = (nw > 1);
+                wake(first_w, 0);
+                n = 1;
+            } else if (type != 2 || nw) {
+                for (thr_t *w; more && (cnt <= 0 || n < cnt) && (w = pick_more(3, addr, &more)); n++) wake(w, 0);
+            }
             if (n > 0) prod_hint_record(addr, thr_self()); }
         else if (!r) { int n = 0;
             for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(3, addr)); n++) wake(w, 0);

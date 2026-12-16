@@ -41,6 +41,13 @@ int nvn_ane_eval_f16_zero_copy(nvn_ane_model_t *m,
                                const int out_shape[4],
                                int *out_was_zc) __attribute__((weak));
 
+int nvn_ane_eval_f16_aligned(nvn_ane_model_t *m,
+                             const void *in_f16,
+                             const int in_shape[4],
+                             void *out_f16,
+                             const int out_shape[4],
+                             size_t out_backing_bytes) __attribute__((weak));
+
 void nvn_ane_free(nvn_ane_model_t *m) __attribute__((weak));
 
 #ifdef __cplusplus

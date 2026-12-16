@@ -307,11 +307,38 @@ static void tex_ane_pack_tile_f16(const uint8_t *in_rgba, uint32_t w, uint32_t h
     }
 }
 
+// Persistent 64 B-aligned FP16 tile scratch buffer (4 input + 3 output planes of 256x256):
+// borrowed lock-free via atomic_exchange so steady-state tex_ane avoids per-texture malloc/free
+// and hits nvn_ane.m's zero-copy MLMultiArray slot cache on identical 64 B-aligned addresses.
+_Alignas(128) static union { _Atomic(void *) ptr; char pad[128]; } g_tex_ane_tile_scratch;
+
+static inline _Float16 *tex_ane_tile_take(size_t bytes) {
+    void *p = atomic_exchange_explicit(&g_tex_ane_tile_scratch.ptr, NULL, memory_order_acq_rel);
+    if (!p) {
+        if (posix_memalign(&p, 64u, bytes) != 0) p = NULL;
+    }
+    return (_Float16 *)p;
+}
+
+static inline void tex_ane_tile_put(_Float16 *buf) {
+    if (!buf) return;
+    void *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&g_tex_ane_tile_scratch.ptr, &expected, (void *)buf,
+                                                 memory_order_release, memory_order_relaxed)) {
+        free(buf);
+    }
+}
+
+static inline void tex_ane_tile_free(void) {
+    void *p = atomic_exchange_explicit(&g_tex_ane_tile_scratch.ptr, NULL, memory_order_acq_rel);
+    free(p);
+}
+
 static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint32_t w, uint32_t h, uint8_t *out_rgba) {
     if (!m || !in_rgba || !out_rgba || !w || !h || !nvn_ane_eval_f16) return 0;
     enum { TILE = 256, OV = 16, STEP = TILE - OV };
     const size_t plane = (size_t)TILE * TILE;
-    _Float16 *tile_buf = (_Float16 *)malloc(plane * 7u * sizeof(_Float16));
+    _Float16 *tile_buf = tex_ane_tile_take(plane * 7u * sizeof(_Float16));
     if (!tile_buf) return 0;
     _Float16 *in_f16 = tile_buf;
     _Float16 *out_f16 = tile_buf + plane * 4u;
@@ -366,7 +393,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                 }
             }
         }
-        free(tile_buf);
+        tex_ane_tile_put(tile_buf);
         return ok;
     }
 
@@ -375,7 +402,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
     _Float16 *acc_rgb = (_Float16 *)malloc(npix * 3u * sizeof(_Float16));
     _Float16 *acc_w = (_Float16 *)calloc(npix, sizeof(_Float16));
     if (!acc_rgb || !acc_w) {
-        free(tile_buf); free(acc_rgb); free(acc_w);
+        tex_ane_tile_put(tile_buf); free(acc_rgb); free(acc_w);
         return 0;
     }
 
@@ -725,7 +752,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
             out_rgba[i * 4u + 3u] = in_rgba[i * 4u + 3u];
         }
     }
-    free(tile_buf); free(acc_rgb); free(acc_w);
+    tex_ane_tile_put(tile_buf); free(acc_rgb); free(acc_w);
     return ok;
 }
 
@@ -818,7 +845,10 @@ static int tex_ane_power_step_aside(void) {
 }
 
 static void tex_ane_trim_model(void) {
-    if (!g_tex_ane_q) return;
+    if (!g_tex_ane_q) {
+        tex_ane_tile_free();
+        return;
+    }
     int expected = 2;
     if (!atomic_compare_exchange_strong_explicit(&g_tex_ane_model_state, &expected, 3,
                                                  memory_order_acq_rel, memory_order_acquire)) {
@@ -828,6 +858,7 @@ static void tex_ane_trim_model(void) {
         if (atomic_load_explicit(&g_tex_ane_inflight, memory_order_acquire) == 0 && g_tex_ane_model) {
             if (nvn_ane_free) nvn_ane_free(g_tex_ane_model);
             g_tex_ane_model = NULL;
+            tex_ane_tile_free();
             atomic_store_explicit(&g_tex_ane_model_state, 0, memory_order_release);
             MLOG("texture ANE: TexAneRestoreNet unloaded on background/pressure trim (will reload from cache on demand)");
         } else {
@@ -975,33 +1006,38 @@ static void tex_ane_drain_ready(void) {
             td.storageMode = MTLStorageModePrivate;
             td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
             id<MTLTexture> nt = [g_dev newTextureWithDescriptor:td];
-            id<MTLBuffer> stg = nt ? [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
-            if (nt && stg) {
-                memcpy(stg.contents, batch[i].rgba, bytes);
+            if (nt) {
                 up_begin();
                 up_opened = 1;
-                res_add(stg);
-                [g_up_keep addObject:stg];
-                res_add(nt);
-                bg_pkg_note(nt);
-                up_blit_add(stg, 0, row, bytes, MTLSizeMake(batch[i].w, batch[i].h, 1), nt, 0, 0);
-                NvTexAneTrack *tr = [NvTexAneTrack new];
-                tr->bytes = nt.allocatedSize ? nt.allocatedSize : (uint64_t)bytes;
-                atomic_fetch_add_explicit(&g_tex_ane_live_bytes, tr->bytes, memory_order_relaxed);
-                objc_setAssociatedObject(nt, &g_tex_ane_track_key, tr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                added = 1;
-                id<MTLTexture> old = pk->tex;
-                pk->tex = nt;
-                pk->tex_seq = 0; pk->tex_gen = 0; pk->direct_pkg = 0;
-                if (pk->spare && pk->spare.pixelFormat != nt.pixelFormat) {
-                    defer_obj_release(pk->spare);
-                    pk->spare = nil; pk->spare_stamp = 0; pk->spare_seq = 0; pk->spare_gen = 0;
+                size_t stg_off = 0;
+                id<MTLBuffer> stg = up_shared_alloc(bytes, &stg_off);
+                if (!stg) {
+                    stg = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                    if (stg) { res_add(stg); [g_up_keep addObject:stg]; }
                 }
-                if (old) defer_obj_release(old);
-                tex_ane_note_pkg_serials(pk, batch[i].serial);
-                uint64_t cnt = atomic_fetch_add_explicit(&g_tex_ane_restored, 1, memory_order_relaxed) + 1;
-                if (cnt == 1) {
-                    MLOG("texture ANE: first 2D sRGB DXT sprite/portrait (%ux%u) restored on dedicated ANE", batch[i].w, batch[i].h);
+                if (stg) {
+                    memcpy((uint8_t *)stg.contents + stg_off, batch[i].rgba, bytes);
+                    res_add(nt);
+                    bg_pkg_note(nt);
+                    up_blit_add(stg, stg_off, row, bytes, MTLSizeMake(batch[i].w, batch[i].h, 1), nt, 0, 0);
+                    NvTexAneTrack *tr = [NvTexAneTrack new];
+                    tr->bytes = nt.allocatedSize ? nt.allocatedSize : (uint64_t)bytes;
+                    atomic_fetch_add_explicit(&g_tex_ane_live_bytes, tr->bytes, memory_order_relaxed);
+                    objc_setAssociatedObject(nt, &g_tex_ane_track_key, tr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    added = 1;
+                    id<MTLTexture> old = pk->tex;
+                    pk->tex = nt;
+                    pk->tex_seq = 0; pk->tex_gen = 0; pk->direct_pkg = 0;
+                    if (pk->spare && pk->spare.pixelFormat != nt.pixelFormat) {
+                        defer_obj_release(pk->spare);
+                        pk->spare = nil; pk->spare_stamp = 0; pk->spare_seq = 0; pk->spare_gen = 0;
+                    }
+                    if (old) defer_obj_release(old);
+                    tex_ane_note_pkg_serials(pk, batch[i].serial);
+                    uint64_t cnt = atomic_fetch_add_explicit(&g_tex_ane_restored, 1, memory_order_relaxed) + 1;
+                    if (cnt == 1) {
+                        MLOG("texture ANE: first 2D sRGB DXT sprite/portrait (%ux%u) restored on dedicated ANE", batch[i].w, batch[i].h);
+                    }
                 }
             }
         }

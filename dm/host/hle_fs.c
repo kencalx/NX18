@@ -19,6 +19,7 @@
 #include "romfs_image.h"
 #include "game_cvar.h"
 #include "save_sync.h"
+#include "dm_gov.h"
 
 // Weak fallback for host unit tests compiled without dm_copy.c; the real host links dm/gfx/nvn/dm_copy.c (DMC_OTHER = 5).
 __attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
@@ -1616,7 +1617,9 @@ __attribute__((noinline)) static ssize_t fs_read_img_cached(romfs_img *im, void 
     return romfs_image_pread_cached(im, buf, sz, off);
 }
 __attribute__((noinline)) static ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
-    return romfs_image_read_ent(im, x, buf, sz, off);
+    ssize_t r = romfs_image_read_ent(im, x, buf, sz, off);
+    if (r > 0) dm_gov_note_zstd_read((uint64_t)r);
+    return r;
 }
 __attribute__((noinline)) static void fs_read_log_reprep(void *buf, size_t sz, size_t got) {
     static _Atomic int once;
@@ -2094,7 +2097,9 @@ HLE_FORCE("ZSTD_decompress", "native host libzstd one-shot decompress", size_t, 
           void *dst, size_t dstCapacity, const void *src, size_t srcSize) {
     if (dst && dstCapacity) dm_guest_write_prepare(dst, dstCapacity);
     ZSTD_DCtx *ctx = dm_zstd_dctx();
-    return ctx ? ZSTD_decompressDCtx(ctx, dst, dstCapacity, src, srcSize)
-               : ZSTD_decompress(dst, dstCapacity, src, srcSize);
+    size_t r = ctx ? ZSTD_decompressDCtx(ctx, dst, dstCapacity, src, srcSize)
+                   : ZSTD_decompress(dst, dstCapacity, src, srcSize);
+    if (!ZSTD_isError(r) && r > 0) dm_gov_note_zstd_read((uint64_t)r);
+    return r;
 }
 #endif

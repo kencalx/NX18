@@ -28,7 +28,7 @@ static tex_t texture(void) {
 }
 static prog_t pg[2];
 static volatile uint64_t g_spin_ns;
-static void spin_hook(void) { uint64_t t0=bp_now(); while(bp_now()-t0<g_spin_ns) __builtin_arm_yield(); }
+static void spin_hook(void) { uint64_t t0=clock_gettime_nsec_np(CLOCK_UPTIME_RAW); while(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-t0<g_spin_ns) __builtin_arm_yield(); }
 static void frame_chain(chain *c, const tex_t *t, int passes, int draws) {
     c->n=0;
     // blended, so the GPU's hidden surface removal does not drop the covered draws' fragments (the last draw's alpha 1 leaves its own colour)

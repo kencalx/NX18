@@ -80,6 +80,8 @@ static void as_slices_mark(uintptr_t lo, uintptr_t hi) {
     }
 }
 // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
+_Alignas(128) uintptr_t dm_guest_as_base = 0;
+size_t dm_guest_as_size = 0;
 int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve; }
 
 // A size switch: bytes (decimal or 0x hex), or whole K / M / G (DM_GUEST_FILE_CHUNK=1G); 0 when unset. At least min, in whole units of align
@@ -659,6 +661,8 @@ static void mem_init_once(void) {
     size_t alias_offset = stack_offset + stack;
     g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) die("reserve guest AS");
+    dm_guest_as_base = (uintptr_t)g_as;
+    __atomic_store_n(&dm_guest_as_size, g_reserve, __ATOMIC_RELEASE);
     guest_file_init();
     g_heap  = g_as + 0x10000000; g_heap_cap = heap_cap;
     g_stack = g_heap + g_heap_cap; g_stack_cap = stack;
@@ -1581,9 +1585,11 @@ static void *regions_thread(void *arg) {
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchronization kind
 
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+#if !defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
-    mem_init();
+#endif
     if (svc_thread(num, regs)) return regs[0];
+    if (__builtin_expect(!atomic_load_explicit(&g_mem_ready, memory_order_acquire), 0)) mem_init();
     switch (num) {
     case 0x01: {  // SetHeapSize(out_addr*, size)  → x1 = heap base
         size_t size = regs[1], pg = (size_t)getpagesize();
