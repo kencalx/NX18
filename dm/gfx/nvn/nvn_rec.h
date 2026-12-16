@@ -152,10 +152,10 @@ enum {
     RO_CB_NEW, RO_CB_BEGIN, RO_CB_END, RO_COMMIT, RO_COMMIT_REAL, RO_COMMIT_UPLOAD_FB, RO_SIGNAL, RO_CB_BLOCK, RO_Q_BLOCK,
     RO_RE_BEGIN, RO_CE_BEGIN, RO_END,
     RO_BAR_QUEUE, RO_BAR_AFTER_STAGES, RO_BAR_ENCODER,
-    RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
-    RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_EXEC_ICB, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S, RO_R_RESOLVE_C,
+    RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_VP_SC, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
+    RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_ADDR, RO_R_DRAW_IDX_PSO, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_EXEC_ICB, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S, RO_R_RESOLVE_C,
     RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL,
-    RO_T_ADDR, RO_T_ADDR_BATCH, RO_T_TEX, RO_T_TEX_BATCH, RO_T_SAMP, RO_T_SAMP_BATCH,
+    RO_T_ADDR, RO_T_ADDR2, RO_T_ADDR_BATCH, RO_T_TEX, RO_T_TEX_BATCH, RO_T_SAMP, RO_T_SAMP_BATCH,
     RO_LABEL, RO_R_TS, RO_C_TS,   // diagnostics: DM_NVN_ENC_LABEL, DM_NVN_GPUPROF
     RO_NOTE,   // a[0] an _Atomic uint64_t, a[1] a value: the encode thread has made every call before this one (rec_note_wait)
     RO_FLUSH,   // the held submissions go to the queue here (rec_flush_held: a present of the game's own texture)
@@ -210,6 +210,7 @@ DM_LINE(_Atomic uint64_t, g_rb_wakes);                          // the encode th
 uint64_t mtl_rec_wakes(void) { return atomic_load_explicit(&g_rb_wakes, memory_order_relaxed); }
 
 static inline uint64_t rec_obj(id o) { return o ? (uint64_t)(uintptr_t)CFBridgingRetain(o) : 0; }
+static inline uint64_t rec_ptr(__unsafe_unretained id o) { return (uint64_t)(uintptr_t)(__bridge void *)o; }
 static inline id rec_id(uint64_t v) { return (__bridge id)(void *)(uintptr_t)v; }
 static inline uint64_t rec_f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float rec_fv(uint64_t v) { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return f; }
@@ -644,8 +645,8 @@ static void pr_note(const rec_t *r) {
 // Guarded by e != nil, encoder-kind flags, and object_getClass(e) == cls so nil-encoder unit tests (t_rec_align.m) and mock encoders fall back safely.
 static struct {
     Class cls; int ok;
-    SEL s_end, s_barQ, s_barA, s_barE, s_tbl, s_pso, s_dss, s_vp, s_sc, s_cull, s_wind, s_fill, s_bias, s_clip, s_dbnd, s_sref, s_blend, s_vis;
-    SEL s_draw, s_drawI, s_drawInd, s_drawIdx, s_drawIdxInd, s_storeC, s_storeD, s_storeS;
+    SEL s_end, s_barQ, s_barA, s_barE, s_tbl, s_pso, s_dss, s_vp, s_sc, s_cull, s_wind, s_fill, s_bias, s_clip, s_dbnd, s_sref, s_blend, s_vis, s_amp, s_cmap;
+    SEL s_draw, s_drawI, s_drawInd, s_drawIdx, s_drawIdxInd, s_mesh, s_meshInd, s_storeC, s_storeD, s_storeS;
     void (*end)(id, SEL);
     void (*barQ)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
     void (*barA)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
@@ -664,11 +665,15 @@ static struct {
     void (*sref)(id, SEL, uint32_t, uint32_t);
     void (*blend)(id, SEL, float, float, float, float);
     void (*vis)(id, SEL, MTLVisibilityResultMode, NSUInteger);
+    void (*amp)(id, SEL, NSUInteger, const MTLVertexAmplificationViewMapping *);
+    void (*cmap)(id, SEL, MTLLogicalToPhysicalColorAttachmentMap *);
     void (*draw)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger);
     void (*drawI)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger);
     void (*drawInd)(id, SEL, MTLPrimitiveType, uint64_t);
     void (*drawIdx)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, uint64_t, NSUInteger, NSUInteger, NSInteger, NSUInteger);
     void (*drawIdxInd)(id, SEL, MTLPrimitiveType, MTLIndexType, uint64_t, NSUInteger, uint64_t);
+    void (*mesh)(id, SEL, MTLSize, MTLSize, MTLSize);
+    void (*meshInd)(id, SEL, MTLGPUAddress, MTLSize, MTLSize);
     void (*storeC)(id, SEL, MTLStoreAction, NSUInteger);
     void (*storeD)(id, SEL, MTLStoreAction);
     void (*storeS)(id, SEL, MTLStoreAction);
@@ -697,11 +702,15 @@ static inline void rx_re_imp_ensure(id e) {
     g_rx_re_imp.s_sref = @selector(setStencilFrontReferenceValue:backReferenceValue:);
     g_rx_re_imp.s_blend = @selector(setBlendColorRed:green:blue:alpha:);
     g_rx_re_imp.s_vis = @selector(setVisibilityResultMode:offset:);
+    g_rx_re_imp.s_amp = @selector(setVertexAmplificationCount:viewMappings:);
+    g_rx_re_imp.s_cmap = @selector(setColorAttachmentMap:);
     g_rx_re_imp.s_draw = @selector(drawPrimitives:vertexStart:vertexCount:);
     g_rx_re_imp.s_drawI = @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:);
     g_rx_re_imp.s_drawInd = @selector(drawPrimitives:indirectBuffer:);
     g_rx_re_imp.s_drawIdx = @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:);
     g_rx_re_imp.s_drawIdxInd = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:);
+    g_rx_re_imp.s_mesh = @selector(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
+    g_rx_re_imp.s_meshInd = @selector(drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
     g_rx_re_imp.s_storeC = @selector(setColorStoreAction:atIndex:);
     g_rx_re_imp.s_storeD = @selector(setDepthStoreAction:);
     g_rx_re_imp.s_storeS = @selector(setStencilStoreAction:);
@@ -714,6 +723,10 @@ static inline void rx_re_imp_ensure(id e) {
         && RX_IMP(drawIdx, s_drawIdx) && RX_IMP(drawIdxInd, s_drawIdxInd);
     RX_IMP(barE, s_barE);
     RX_IMP(dbnd, s_dbnd);
+    RX_IMP(amp, s_amp);
+    RX_IMP(cmap, s_cmap);
+    RX_IMP(mesh, s_mesh);
+    RX_IMP(meshInd, s_meshInd);
     RX_IMP(storeC, s_storeC);
     RX_IMP(storeD, s_storeD);
     RX_IMP(storeS, s_storeS);
@@ -883,6 +896,10 @@ static void rec_exec(const rec_t *r) {
     case RO_R_DSS: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.dss(e, g_rx_re_imp.s_dss, rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
     case RO_R_VIEWPORT: { MTLViewport v; memcpy(&v, a, sizeof v); if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.vp(e, g_rx_re_imp.s_vp, v); else [(id<MTL4RenderCommandEncoder>)e setViewport:v]; break; }
     case RO_R_SCISSOR: { MTLScissorRect s; memcpy(&s, a, sizeof s); if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.sc(e, g_rx_re_imp.s_sc, s); else [(id<MTL4RenderCommandEncoder>)e setScissorRect:s]; break; }
+    case RO_R_VP_SC: { MTLViewport v; MTLScissorRect s; memcpy(&v, a, sizeof v); memcpy(&s, a + 6, sizeof s);
+        if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) { g_rx_re_imp.vp(e, g_rx_re_imp.s_vp, v); g_rx_re_imp.sc(e, g_rx_re_imp.s_sc, s); }
+        else { [(id<MTL4RenderCommandEncoder>)e setViewport:v]; [(id<MTL4RenderCommandEncoder>)e setScissorRect:s]; }
+        break; }
     case RO_R_CULL: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.cull(e, g_rx_re_imp.s_cull, a[0]); else [(id<MTL4RenderCommandEncoder>)e setCullMode:a[0]]; break;
     case RO_R_WINDING: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.wind(e, g_rx_re_imp.s_wind, a[0]); else [(id<MTL4RenderCommandEncoder>)e setFrontFacingWinding:a[0]]; break;
     case RO_R_FILL: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.fill(e, g_rx_re_imp.s_fill, a[0]); else [(id<MTL4RenderCommandEncoder>)e setTriangleFillMode:a[0]]; break;
@@ -892,15 +909,37 @@ static void rec_exec(const rec_t *r) {
     case RO_R_SREF: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.sref(e, g_rx_re_imp.s_sref, (uint32_t)a[0], (uint32_t)a[1]); else [(id<MTL4RenderCommandEncoder>)e setStencilFrontReferenceValue:(uint32_t)a[0] backReferenceValue:(uint32_t)a[1]]; break;   // front, back
     case RO_R_BLEND: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.blend(e, g_rx_re_imp.s_blend, rec_fv(a[0]), rec_fv(a[1]), rec_fv(a[2]), rec_fv(a[3])); else [(id<MTL4RenderCommandEncoder>)e setBlendColorRed:rec_fv(a[0]) green:rec_fv(a[1]) blue:rec_fv(a[2]) alpha:rec_fv(a[3])]; break;
     case RO_R_VIS: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.vis(e, g_rx_re_imp.s_vis, a[0], a[1]); else [(id<MTL4RenderCommandEncoder>)e setVisibilityResultMode:a[0] offset:a[1]]; break;
-    case RO_R_AMP: { MTLVertexAmplificationViewMapping m = {(uint32_t)a[1], (uint32_t)a[2]}; [(id<MTL4RenderCommandEncoder>)e setVertexAmplificationCount:a[0] viewMappings:a[0] ? &m : NULL]; break; }   // count 0 or 1 (slice-merged passes)
-    case RO_R_CMAP: [(id<MTL4RenderCommandEncoder>)e setColorAttachmentMap:(__bridge MTLLogicalToPhysicalColorAttachmentMap *)(void *)(uintptr_t)a[0]]; break;   // one of nvn_mtl.m's g_fsp_map, kept for the process (face-split draws)
+    case RO_R_AMP: { MTLVertexAmplificationViewMapping m = {(uint32_t)a[1], (uint32_t)a[2]};
+        if (__builtin_expect(e != nil && g_rx_re_imp.amp && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.amp(e, g_rx_re_imp.s_amp, a[0], a[0] ? &m : NULL);
+        else [(id<MTL4RenderCommandEncoder>)e setVertexAmplificationCount:a[0] viewMappings:a[0] ? &m : NULL]; break; }   // count 0 or 1 (slice-merged passes)
+    case RO_R_CMAP: { MTLLogicalToPhysicalColorAttachmentMap *cm = (__bridge MTLLogicalToPhysicalColorAttachmentMap *)(void *)(uintptr_t)a[0];
+        if (__builtin_expect(e != nil && g_rx_re_imp.cmap && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.cmap(e, g_rx_re_imp.s_cmap, cm);
+        else [(id<MTL4RenderCommandEncoder>)e setColorAttachmentMap:cm]; break; }   // one of nvn_mtl.m's g_fsp_map, kept for the process (face-split draws)
     case RO_R_DRAW: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.draw(e, g_rx_re_imp.s_draw, a[0], a[1], a[2]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
     case RO_R_DRAW_INST: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawI(e, g_rx_re_imp.s_drawI, a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
     case RO_R_DRAW_IND: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawInd(e, g_rx_re_imp.s_drawInd, a[0], a[1]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
     case RO_R_DRAW_IDX: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[0], a[1], a[2], a[3], a[4], a[5], (NSInteger)a[6], a[7]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
+    case RO_R_DRAW_IDX_ADDR: { id t = rec_id(a[0]);
+        if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[1], a[2]); else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]]; }
+        if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[3], a[4], a[5], a[6], a[7], a[8], (NSInteger)a[9], a[10]);
+        else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[3] indexCount:a[4] indexType:a[5] indexBuffer:a[6] indexBufferLength:a[7] instanceCount:a[8] baseVertex:(NSInteger)a[9] baseInstance:a[10]];
+        break; }
+    case RO_R_DRAW_IDX_PSO:
+        if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) {
+            g_rx_re_imp.pso(e, g_rx_re_imp.s_pso, rec_id(a[0]));
+            g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[1], a[2], a[3], a[4], a[5], a[6], (NSInteger)a[7], a[8]);
+        } else {
+            [(id<MTL4RenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])];
+            [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[1] indexCount:a[2] indexType:a[3] indexBuffer:a[4] indexBufferLength:a[5] instanceCount:a[6] baseVertex:(NSInteger)a[7] baseInstance:a[8]];
+        }
+        break;
     case RO_R_DRAW_IDX_IND: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawIdxInd(e, g_rx_re_imp.s_drawIdxInd, a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
-    case RO_R_MESH: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:MTLSizeMake(a[0], 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;
-    case RO_R_MESH_IND: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;   // PR #1312's indirect task / mesh draws: the encode thread (iOS) aborted on the selector
+    case RO_R_MESH: { MTLSize g_ = MTLSizeMake(a[0], 1, 1), o_ = MTLSizeMake(a[2] ? a[2] : 1, 1, 1), m_ = MTLSizeMake(a[1], 1, 1);
+        if (__builtin_expect(e != nil && g_rx_re_imp.mesh && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.mesh(e, g_rx_re_imp.s_mesh, g_, o_, m_);
+        else [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:g_ threadsPerObjectThreadgroup:o_ threadsPerMeshThreadgroup:m_]; break; }
+    case RO_R_MESH_IND: { MTLSize o_ = MTLSizeMake(a[2] ? a[2] : 1, 1, 1), m_ = MTLSizeMake(a[1], 1, 1);
+        if (__builtin_expect(e != nil && g_rx_re_imp.meshInd && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.meshInd(e, g_rx_re_imp.s_meshInd, a[0], o_, m_);
+        else [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:o_ threadsPerMeshThreadgroup:m_]; break; }   // PR #1312's indirect task / mesh draws: the encode thread (iOS) aborted on the selector
     case RO_R_EXEC_ICB: [(id<MTL4RenderCommandEncoder>)e executeCommandsInBuffer:rec_id(a[0]) indirectBuffer:a[1]]; break;
     case RO_R_STORE_C: if (__builtin_expect(e != nil && g_rx_re_imp.storeC && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeC(e, g_rx_re_imp.s_storeC, (MTLStoreAction)a[0], (NSUInteger)a[1]); else [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:(MTLStoreAction)a[0] atIndex:(NSUInteger)a[1]]; break;
     case RO_R_STORE_D: if (__builtin_expect(e != nil && g_rx_re_imp.storeD && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeD(e, g_rx_re_imp.s_storeD, (MTLStoreAction)a[0]); else [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:(MTLStoreAction)a[0]]; break;
@@ -938,6 +977,10 @@ static void rec_exec(const rec_t *r) {
         break;
     case RO_C_FILL: if (RX_CE_OK(e)) g_rx_ce_imp.fill(e, g_rx_ce_imp.s_fill, rec_id(a[0]), NSMakeRange(a[1], a[2]), (uint8_t)a[3]); else [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
     case RO_T_ADDR: { id t = rec_id(a[0]); if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[1], a[2]); else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]]; } break; }
+    case RO_T_ADDR2: { id t0 = rec_id(a[0]), t1 = rec_id(a[3]);
+        if (__builtin_expect(t0 != nil, 1)) { rx_at_imp_ensure(t0); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t0, g_rx_at_imp.s_addr, a[1], a[2]); else [(id<MTL4ArgumentTable>)t0 setAddress:a[1] atIndex:a[2]]; }
+        if (__builtin_expect(t1 != nil, 1)) { rx_at_imp_ensure(t1); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t1, g_rx_at_imp.s_addr, a[4], a[5]); else [(id<MTL4ArgumentTable>)t1 setAddress:a[4] atIndex:a[5]]; }
+        break; }
     case RO_T_ADDR_BATCH: { id t = rec_id(a[0]); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
         if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t);
             if (__builtin_expect(g_rx_at_imp.ok, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[2 + k], (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)); }
@@ -955,7 +998,7 @@ static void rec_exec(const rec_t *r) {
             if (__builtin_expect(g_rx_at_imp.ok, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
             else { for (unsigned k = 0; k < cnt; k++) [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[2 + k]} atIndex:(NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)]; } }
         break; }
-    case RO_LABEL: [(id<MTL4CommandEncoder>)e setLabel:rec_id(a[0])]; break;
+    case RO_LABEL: if (e) [(id<MTL4CommandEncoder>)e setLabel:rec_id(a[0])]; break;
     case RO_R_TS: [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:a[1] afterStage:a[2] intoHeap:rec_id(a[0]) atIndex:a[3]];
         if (g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[3]; g_rx_want_stamp = 0; }   // the submission's begin stamp: where the held one before it ends
         break;
@@ -1162,16 +1205,23 @@ static __attribute__((noreturn)) void rec_missing(id o, SEL s) { MDIE("deferred 
 @interface DmRecTable : NSObject { @public id real; } @end
 static inline void rec_table_op(uint32_t op, id t, uint64_t v, NSUInteger i) {
     uint64_t tp = (uint64_t)(uintptr_t)(__bridge void *)((DmRecTable *)t)->real;
-    if (op == RO_T_ADDR && i < 32 && __builtin_expect(g_pr_rp <= 0 && g_pr <= 0, 1) && g_rb_cur && g_rb_cur->n > 0) {
+    if (op == RO_T_ADDR && __builtin_expect(!g_pr_rp && g_pr <= 0, 1) && g_rb_cur && g_rb_cur->n > 0) {
         rec_t *prev = &g_rb_cur->r[g_rb_cur->n - 1];
-        if (prev->op == RO_T_ADDR && prev->a[0] == tp && prev->a[2] < 32) {
-            uint64_t v0 = prev->a[1], i0 = prev->a[2];
-            prev->op = RO_T_ADDR_BATCH;
-            prev->a[1] = 2ull | (i0 << 4) | ((uint64_t)i << 9);
-            prev->a[2] = v0; prev->a[3] = v;
-            return;
+        if (prev->op == RO_T_ADDR && prev->nobj == 0) {
+            if (prev->a[0] == tp && i < 32 && prev->a[2] < 32) {
+                uint64_t v0 = prev->a[1], i0 = prev->a[2];
+                prev->op = RO_T_ADDR_BATCH;
+                prev->a[1] = 2ull | (i0 << 4) | ((uint64_t)i << 9);
+                prev->a[2] = v0; prev->a[3] = v;
+                return;
+            }
+            if (prev->a[0] != tp) {
+                prev->op = RO_T_ADDR2;
+                prev->a[3] = tp; prev->a[4] = v; prev->a[5] = i;
+                return;
+            }
         }
-        if (prev->op == RO_T_ADDR_BATCH && prev->a[0] == tp) {
+        if (prev->op == RO_T_ADDR_BATCH && prev->a[0] == tp && i < 32) {
             unsigned cnt = (unsigned)(prev->a[1] & 0xf);
             if (cnt < 12) {
                 prev->a[1] = (prev->a[1] & ~0xfull) | (uint64_t)(cnt + 1) | ((uint64_t)i << (4 + 5 * cnt));
@@ -1179,7 +1229,7 @@ static inline void rec_table_op(uint32_t op, id t, uint64_t v, NSUInteger i) {
                 return;
             }
         }
-    } else if ((op == RO_T_TEX || op == RO_T_SAMP) && i < 128 && __builtin_expect(g_pr_rp <= 0 && g_pr <= 0, 1) && g_rb_cur && g_rb_cur->n > 0) {
+    } else if ((op == RO_T_TEX || op == RO_T_SAMP) && i < 128 && __builtin_expect(!g_pr_rp && g_pr <= 0, 1) && g_rb_cur && g_rb_cur->n > 0) {
         uint32_t bop = (op == RO_T_TEX) ? RO_T_TEX_BATCH : RO_T_SAMP_BATCH;
         rec_t *prev = &g_rb_cur->r[g_rb_cur->n - 1];
         if (prev->op == op && prev->a[0] == tp && prev->a[2] < 128) {
@@ -1232,7 +1282,13 @@ static inline void rec_end_fast(void) { g_rec_enc_cur = nil; g_rb_re_idx = -1; r
 - (void)setRenderPipelineState:(id)p { rec_t *r = rec_put(RO_R_PSO, 1); r->a[0] = rec_obj(p); }
 - (void)setDepthStencilState:(id)s { rec_t *r = rec_put(RO_R_DSS, 1); r->a[0] = rec_obj(s); }
 - (void)setViewport:(MTLViewport)v { rec_t *r = rec_put(RO_R_VIEWPORT, 0); memcpy(r->a, &v, sizeof v); }
-- (void)setScissorRect:(MTLScissorRect)s { rec_t *r = rec_put(RO_R_SCISSOR, 0); memcpy(r->a, &s, sizeof s); }
+- (void)setScissorRect:(MTLScissorRect)s {
+    if (__builtin_expect(!g_pr_rp && g_pr <= 0, 1) && g_rb_cur && g_rb_cur->n > 0) {
+        rec_t *prev = &g_rb_cur->r[g_rb_cur->n - 1];
+        if (prev->op == RO_R_VIEWPORT && prev->nobj == 0) { prev->op = RO_R_VP_SC; memcpy(&prev->a[6], &s, sizeof s); return; }
+    }
+    rec_t *r = rec_put(RO_R_SCISSOR, 0); memcpy(r->a, &s, sizeof s);
+}
 - (void)setCullMode:(MTLCullMode)m { rec_put(RO_R_CULL, 0)->a[0] = m; }
 - (void)setFrontFacingWinding:(MTLWinding)w { rec_put(RO_R_WINDING, 0)->a[0] = w; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)m { rec_put(RO_R_FILL, 0)->a[0] = m; }
@@ -1250,6 +1306,19 @@ static inline void rec_end_fast(void) { g_rec_enc_cur = nil; g_rb_re_idx = -1; r
     rec_t *r = rec_put(RO_R_DRAW_INST, 0); r->a[0] = p; r->a[1] = v; r->a[2] = n; r->a[3] = i; r->a[4] = b; }
 - (void)drawPrimitives:(MTLPrimitiveType)p indirectBuffer:(uint64_t)g { rec_t *r = rec_put(RO_R_DRAW_IND, 0); r->a[0] = p; r->a[1] = g; if (__builtin_expect(g_pr_rp > 0, 0)) r->a[13] = pr_addr_id(g); }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len instanceCount:(NSUInteger)i baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
+    if (__builtin_expect(!g_pr_rp && g_pr <= 0, 1) && g_rb_cur && g_rb_cur->n > 0) {
+        rec_t *prev = &g_rb_cur->r[g_rb_cur->n - 1];
+        if (prev->op == RO_T_ADDR && prev->nobj == 0) {
+            prev->op = RO_R_DRAW_IDX_ADDR;
+            prev->a[3] = p; prev->a[4] = n; prev->a[5] = t; prev->a[6] = g; prev->a[7] = len; prev->a[8] = i; prev->a[9] = (uint64_t)bv; prev->a[10] = bi;
+            return;
+        }
+        if (prev->op == RO_R_PSO && prev->nobj == 0) {
+            prev->op = RO_R_DRAW_IDX_PSO;
+            prev->a[1] = p; prev->a[2] = n; prev->a[3] = t; prev->a[4] = g; prev->a[5] = len; prev->a[6] = i; prev->a[7] = (uint64_t)bv; prev->a[8] = bi;
+            return;
+        }
+    }
     rec_t *r = rec_put(RO_R_DRAW_IDX, 0); r->a[0] = p; r->a[1] = n; r->a[2] = t; r->a[3] = g; r->a[4] = len; r->a[5] = i; r->a[6] = (uint64_t)bv; r->a[7] = bi; if (__builtin_expect(g_pr_rp > 0, 0)) r->a[13] = pr_addr_id(g); }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len indirectBuffer:(uint64_t)ind {
     rec_t *r = rec_put(RO_R_DRAW_IDX_IND, 0); r->a[0] = p; r->a[1] = t; r->a[2] = g; r->a[3] = len; r->a[4] = ind; if (__builtin_expect(g_pr_rp > 0, 0)) { r->a[13] = pr_addr_id(g); r->a[14] = pr_addr_id(ind); } }

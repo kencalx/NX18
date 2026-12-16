@@ -393,7 +393,7 @@ $(B)/t_sf: t_sf.c ../hle_sf.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 # audren:u for SDK 1 (hle_audren_sv.c, upstream eb2e27f8f)
 run: $(B)/t_audren_sv
 $(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_audren_sv.c
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -DDM_ACCELERATE=1 -I.. $(GINC) -o $@ t_audren_sv.c -framework Accelerate
 $(B)/t_shared_font: t_shared_font.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_shared_font.c
 # nn::vi::ListFrameHistory: the SDK's FrameInfo, newest first, from the present queue's progress
@@ -830,13 +830,13 @@ $(B)/t_w39_fs_lockfree_and_zstd_prefix_tsan: t_w39_fs_lockfree_and_zstd_prefix.c
 w39-fs-lockfree-zstd-tsan: $(B)/t_w39_fs_lockfree_and_zstd_prefix_tsan
 	TMPDIR="$(abspath $(B))" $(B)/t_w39_fs_lockfree_and_zstd_prefix_tsan
 $(B)/t_w40_thread_wait_bigstack_audren_sv: t_w40_thread_wait_bigstack_audren_sv.c t_condvar_stub.c ../hle_thread.c ../hle_bigstack.c ../hle_audren_sv.c ../dm_line.h ../dm_spin.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w40_thread_wait_bigstack_audren_sv.c t_condvar_stub.c ../hle_bigstack.c -lpthread -lm
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -DDM_ACCELERATE=1 -I.. $(GINC) -o $@ t_w40_thread_wait_bigstack_audren_sv.c t_condvar_stub.c ../hle_bigstack.c -lpthread -lm -framework Accelerate
 .PHONY: w40-thread-wait-bigstack-audren
 w40-thread-wait-bigstack-audren: $(B)/t_w40_thread_wait_bigstack_audren_sv
 	$(B)/t_w40_thread_wait_bigstack_audren_sv
 run: w40-thread-wait-bigstack-audren
 $(B)/t_w40_thread_wait_bigstack_audren_sv_tsan: t_w40_thread_wait_bigstack_audren_sv.c t_condvar_stub.c ../hle_thread.c ../hle_bigstack.c ../hle_audren_sv.c ../dm_line.h ../dm_spin.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w40_thread_wait_bigstack_audren_sv.c t_condvar_stub.c ../hle_bigstack.c -lpthread -lm
+	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -DDM_ACCELERATE=1 -I.. $(GINC) -o $@ t_w40_thread_wait_bigstack_audren_sv.c t_condvar_stub.c ../hle_bigstack.c -lpthread -lm -framework Accelerate
 .PHONY: w40-thread-wait-bigstack-audren-tsan
 w40-thread-wait-bigstack-audren-tsan: $(B)/t_w40_thread_wait_bigstack_audren_sv_tsan
 	$(B)/t_w40_thread_wait_bigstack_audren_sv_tsan

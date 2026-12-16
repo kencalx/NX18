@@ -23,6 +23,11 @@ __attribute__((weak)) void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitc
                                                    size_t gob_stride) {
     (void)dst_row0; (void)pitch; (void)gob_src; (void)num_gobs_x; (void)gob_stride;
 }
+__attribute__((weak)) void dm_ssve_deswizzle_gobs_sw2(uint8_t *dst_row0, size_t pitch,
+                                                       const uint8_t *gob_src, size_t num_gobs_x,
+                                                       size_t gob_stride) {
+    (void)dst_row0; (void)pitch; (void)gob_src; (void)num_gobs_x; (void)gob_stride;
+}
 
 static int deswz_dst_resident(const void *dst, size_t n) {
 #if defined(__APPLE__)
@@ -294,18 +299,19 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint64_t block = 512ull * bh * bd, gobs_x = (lb64 + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
     uint32_t full_rows = (row_bytes >= 64) ? (rows & ~7u) : 0;
 #if defined(__aarch64__)
-    // Streaming-SVE (FEAT_SME2) Tegra X1 deswizzle for large full-GOB-width textures (>= 64 KiB, 64 B aligned dst & pitch):
+    // Streaming-SVE (FEAT_SME2) Tegra X1 & Switch 2 (NVN2) deswizzle for large full-GOB-width textures (>= 64 KiB, 64 B aligned dst & pitch):
     // verify destination pages are resident via mincore() before acquiring the cluster SME2 gate so un-faulted buffers stay on NEON
     // instead of trapping page faults while PSTATE.SM=1, and stream only 8-row bands whose [start, end) lies strictly inside 4 KiB-aligned interior pages.
     int use_sme = 0;
     size_t dst_span = (size_t)slices * (size_t)rows * pitch;
-    if (to_linear && !sw2 && full_rows >= 8u && (row_bytes & 63u) == 0 &&
+    void (*deswz_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) =
+        sw2 ? dm_ssve_deswizzle_gobs_sw2 : dm_ssve_deswizzle_gobs;
+    if (to_linear && full_rows >= 8u && (row_bytes & 63u) == 0 &&
         ((uintptr_t)lin & 63u) == 0 && (pitch & 63u) == 0 &&
         (uint64_t)slices * rows * row_bytes >= 65536ull &&
         deswz_dst_resident(lin, dst_span)) {
         int (*enter_fn)(void) = dm_sme2_try_enter;
         void (*leave_fn)(void) = dm_sme2_leave;
-        void (*deswz_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) = dm_ssve_deswizzle_gobs;
         if (enter_fn && leave_fn && deswz_fn && enter_fn()) use_sme = 1;
     }
     uint32_t ngobs_row = row_bytes >> 6;
@@ -332,7 +338,7 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
             uint64_t band = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512;
             uint8_t *row = slice_lin + (size_t)y * pitch;
             if (use_sme && y >= sme_y_lo && y < sme_y_hi)
-                dm_ssve_deswizzle_gobs(row, pitch, bl + zb + band, ngobs_row, (size_t)block);
+                deswz_fn(row, pitch, bl + zb + band, ngobs_row, (size_t)block);
             else
                 move_gob_band(bl + zb + band, row, row_bytes, pitch, block, sw2, to_linear);
         }
@@ -402,8 +408,43 @@ int nvn_deswizzle_tile(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32
     const gob_segments *gob = &g_segments[sw2];
     uint64_t block = 512ull << th;
     uint32_t y = 0, full_rows = (w >= 64) ? (h & ~7u) : 0;
+#if defined(__aarch64__)
+    int use_sme = 0;
+    uint32_t sme_y_lo = full_rows, sme_y_hi = 0;
+    void (*deswz_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) =
+        sw2 ? dm_ssve_deswizzle_gobs_sw2 : dm_ssve_deswizzle_gobs;
+    if (full_rows >= 8u && (w & 63u) == 0 &&
+        ((uintptr_t)dst & 63u) == 0 && (pitch & 63u) == 0 &&
+        (uint64_t)w * full_rows >= 8192ull &&
+        deswz_dst_resident(dst, (size_t)h * pitch)) {
+        int (*enter_fn)(void) = dm_sme2_try_enter;
+        void (*leave_fn)(void) = dm_sme2_leave;
+        if (enter_fn && leave_fn && deswz_fn && enter_fn()) {
+            use_sme = 1;
+            uintptr_t sbase = (uintptr_t)dst;
+            for (uint32_t yy = 0; yy < full_rows; yy += 8u) {
+                if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_lo = yy; break; }
+            }
+            if (sme_y_lo < full_rows) {
+                for (uint32_t yy = full_rows; yy > sme_y_lo; yy -= 8u) {
+                    if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_hi = yy; break; }
+                }
+            }
+            if (sme_y_hi <= sme_y_lo) { sme_y_lo = full_rows; sme_y_hi = 0; }
+        }
+    }
+    uint32_t ngobs_w = w >> 6;
+    for (; y < full_rows; y += 8) {
+        if (use_sme && y >= sme_y_lo && y < sme_y_hi)
+            deswz_fn((uint8_t *)dst + (size_t)y * pitch, pitch, (const uint8_t *)tile + (size_t)(y >> 3) * 512, ngobs_w, (size_t)block);
+        else
+            move_gob_band((uint8_t *)tile + (size_t)(y >> 3) * 512, (uint8_t *)dst + (size_t)y * pitch, w, pitch, block, sw2, 1);
+    }
+    if (use_sme) dm_sme2_leave();
+#else
     for (; y < full_rows; y += 8)
         move_gob_band((uint8_t *)tile + (size_t)(y >> 3) * 512, (uint8_t *)dst + (size_t)y * pitch, w, pitch, block, sw2, 1);
+#endif
     for (; y < h; y++) {
         uint64_t offset = (uint64_t)(y >> 3) * 512 + gob->y[y & 7];
         move_bl_row((uint8_t *)tile + offset, (uint8_t *)dst + (size_t)y * pitch, w, block, gob->x, 1);

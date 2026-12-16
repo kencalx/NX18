@@ -28,6 +28,9 @@
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // dm.h's log line without the game profile it includes: the host's dm_log replaces this weak one at link time, as dm.h's does
 __attribute__((format(printf, 1, 2))) void dm_log(const char *fmt, ...);
@@ -75,6 +78,47 @@ void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_
             uint8_t *dst = dst_row0 + r * pitch;
             const uint8_t *src = gob_src + yoff[r];
             for (size_t c = 0; c < 4u; c++) memcpy(dst + c * 16u, src + xoff[c], 16u);
+        }
+    }
+}
+void dm_ssve_deswizzle_gobs_sw2(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride) {
+    static const uint16_t xoff[4] = {0, 64, 256, 320};
+    static const uint16_t yoff[8] = {0, 16, 32, 48, 128, 144, 160, 176};
+    for (size_t gx = 0; gx < num_gobs_x; gx++, dst_row0 += 64u, gob_src += gob_stride) {
+        for (size_t r = 0; r < 8u; r++) {
+            uint8_t *dst = dst_row0 + r * pitch;
+            const uint8_t *src = gob_src + yoff[r];
+            for (size_t c = 0; c < 4u; c++) memcpy(dst + c * 16u, src + xoff[c], 16u);
+        }
+    }
+}
+void dm_ssve_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t npixels) {
+    for (size_t i = 0; i < npixels; i++) {
+        size_t k = i * 4u;
+        uint8_t r = src[k], g = src[k + 1], b = src[k + 2], a = src[k + 3];
+        dst[k] = b; dst[k + 1] = g; dst[k + 2] = r; dst[k + 3] = a;
+    }
+}
+void dm_ssve_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                          const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                          const int32_t coeffs[6]) {
+    if (!dst_rgba || !y_plane || !uv_plane || !coeffs) return;
+    uint32_t w64 = width & ~63u, h2 = height & ~1u;
+    int Y = coeffs[0], RV = coeffs[1], GU = coeffs[2], GV = coeffs[3], BU = coeffs[4], y0 = coeffs[5];
+    for (uint32_t y = 0; y < h2; y++) {
+        const uint8_t *py = y_plane + (size_t)y * y_stride;
+        const uint8_t *puv = uv_plane + (size_t)(y >> 1) * uv_stride;
+        uint8_t *o = dst_rgba + (size_t)y * dst_stride;
+        for (uint32_t x = 0; x < w64; x++) {
+            int l = ((int)py[x] - y0) * Y;
+            int u = (int)puv[(x & ~1u)] - 128, v = (int)puv[(x & ~1u) + 1u] - 128;
+            int r = (l + RV * v + 32768) >> 16;
+            int g = (l - GU * u - GV * v + 32768) >> 16;
+            int b = (l + BU * u + 32768) >> 16;
+            o[4u * x] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+            o[4u * x + 1u] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+            o[4u * x + 2u] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+            o[4u * x + 3u] = 255;
         }
     }
 }
@@ -282,4 +326,179 @@ int dm_copy_big_text(char *out, size_t n) {
     }
     if (any && o < n) snprintf(out + o, n - o, "; streaming SVE %s", dm_copy_ssve() ? "on" : "off");
     return any;
+}
+
+#if defined(__aarch64__)
+static int dm_dst_resident(const void *dst, size_t n) {
+#if defined(__APPLE__)
+    if (!dst || !n) return 0;
+    size_t pg = host_page_size();
+    uintptr_t lo = (uintptr_t)dst & ~(pg - 1u);
+    uintptr_t end = (uintptr_t)dst + n;
+    if (end < (uintptr_t)dst) return 0;
+    uintptr_t hi = (end + pg - 1u) & ~(pg - 1u);
+    if (hi <= lo) return 0;
+    size_t npages = (size_t)((hi - lo) / pg);
+    if (npages <= 64u) {
+        char vec64[64];
+        if (mincore((const void *)lo, hi - lo, vec64) != 0) return 0;
+        for (size_t i = 0; i < npages; i++) {
+            if (!(vec64[i] & MINCORE_INCORE)) return 0;
+        }
+        return 1;
+    }
+    char pv = 0;
+    uintptr_t last_pg = hi - pg;
+    uintptr_t mid_pg = lo + (npages >> 1) * pg;
+    if (mincore((const void *)lo, pg, &pv) != 0 || !(pv & MINCORE_INCORE)) return 0;
+    if (last_pg > lo && (mincore((const void *)last_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) return 0;
+    if (mid_pg > lo && mid_pg < last_pg && (mincore((const void *)mid_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) return 0;
+    return 1;
+#else
+    (void)dst; (void)n;
+    return 1;
+#endif
+}
+#endif
+
+void dm_fast_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t npixels) {
+    if (!dst || !src || !npixels || npixels > SIZE_MAX / 4u) return;
+    size_t nbytes = npixels * 4u;
+    int safe_vec = (dst == src) || (dst + nbytes <= src) || (src + nbytes <= dst);
+#if defined(__aarch64__)
+    if (safe_vec && npixels >= 4096u && dm_dst_resident(dst, nbytes) && dm_sme2_try_enter()) {
+        dm_ssve_swizzle_rb_u8(dst, src, npixels);
+        dm_sme2_leave();
+        return;
+    }
+#endif
+    if (!safe_vec && dst > src && dst < src + nbytes) {
+        for (size_t i = npixels; i > 0; i--) {
+            size_t k = (i - 1u) * 4u;
+            uint8_t r = src[k], g = src[k + 1], b = src[k + 2], a = src[k + 3];
+            dst[k] = b; dst[k + 1] = g; dst[k + 2] = r; dst[k + 3] = a;
+        }
+        return;
+    }
+    size_t k = 0;
+#if defined(__aarch64__)
+    if (safe_vec) {
+        for (; k + 64u <= nbytes; k += 64u) {
+            uint8x16x4_t px = vld4q_u8(src + k);
+            uint8x16_t tmp = px.val[0];
+            px.val[0] = px.val[2];
+            px.val[2] = tmp;
+            vst4q_u8(dst + k, px);
+        }
+    }
+#endif
+    for (; k + 4u <= nbytes; k += 4u) {
+        uint8_t r = src[k], g = src[k + 1], b = src[k + 2], a = src[k + 3];
+        dst[k] = b; dst[k + 1] = g; dst[k + 2] = r; dst[k + 3] = a;
+    }
+}
+
+static void dm_nv12_to_rgba_rows(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                                 const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                                 const int32_t coeffs[6]) {
+    int Y = coeffs[0], RV = coeffs[1], GU = coeffs[2], GV = coeffs[3], BU = coeffs[4], y0 = coeffs[5];
+#if defined(__aarch64__)
+    int16x8_t v_y0 = vdupq_n_s16((int16_t)y0), v_128 = vdupq_n_s16(128);
+    int32x4_t v_Y = vdupq_n_s32(Y), v_RV = vdupq_n_s32(RV), v_GU = vdupq_n_s32(GU), v_GV = vdupq_n_s32(GV);
+    int32x4_t v_BU = vdupq_n_s32(BU), v_half = vdupq_n_s32(32768);
+    uint8x16_t v_a = vdupq_n_u8(255);
+#endif
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *py = y_plane + (size_t)y * y_stride;
+        const uint8_t *puv = uv_plane + (size_t)(y >> 1) * uv_stride;
+        uint8_t *o = dst_rgba + (size_t)y * dst_stride;
+        uint32_t x = 0;
+#if defined(__aarch64__)
+        for (; x + 16u <= width; x += 16u) {
+            uint8x16_t yv = vld1q_u8(py + x);
+            int16x8_t y_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(yv))), v_y0);
+            int16x8_t y_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(yv))), v_y0);
+            int32x4_t l0 = vmlaq_s32(v_half, vmovl_s16(vget_low_s16(y_lo)), v_Y);
+            int32x4_t l1 = vmlaq_s32(v_half, vmovl_s16(vget_high_s16(y_lo)), v_Y);
+            int32x4_t l2 = vmlaq_s32(v_half, vmovl_s16(vget_low_s16(y_hi)), v_Y);
+            int32x4_t l3 = vmlaq_s32(v_half, vmovl_s16(vget_high_s16(y_hi)), v_Y);
+            uint8x8x2_t uv = vld2_u8(puv + x);
+            int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv.val[0])), v_128);
+            int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv.val[1])), v_128);
+            int32x4_t u_lo = vmovl_s16(vget_low_s16(u16)), u_hi = vmovl_s16(vget_high_s16(u16));
+            int32x4_t v_lo = vmovl_s16(vget_low_s16(v16)), v_hi = vmovl_s16(vget_high_s16(v16));
+            int32x4_t cr_lo = vmulq_s32(v_lo, v_RV), cr_hi = vmulq_s32(v_hi, v_RV);
+            int32x4_t cg_lo = vnegq_s32(vmlaq_s32(vmulq_s32(u_lo, v_GU), v_lo, v_GV));
+            int32x4_t cg_hi = vnegq_s32(vmlaq_s32(vmulq_s32(u_hi, v_GU), v_hi, v_GV));
+            int32x4_t cb_lo = vmulq_s32(u_lo, v_BU), cb_hi = vmulq_s32(u_hi, v_BU);
+            uint8x16_t r8 = vcombine_u8(
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l0, vzip1q_s32(cr_lo, cr_lo)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l1, vzip2q_s32(cr_lo, cr_lo)), 16)))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l2, vzip1q_s32(cr_hi, cr_hi)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l3, vzip2q_s32(cr_hi, cr_hi)), 16)))));
+            uint8x16_t g8 = vcombine_u8(
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l0, vzip1q_s32(cg_lo, cg_lo)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l1, vzip2q_s32(cg_lo, cg_lo)), 16)))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l2, vzip1q_s32(cg_hi, cg_hi)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l3, vzip2q_s32(cg_hi, cg_hi)), 16)))));
+            uint8x16_t b8 = vcombine_u8(
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l0, vzip1q_s32(cb_lo, cb_lo)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l1, vzip2q_s32(cb_lo, cb_lo)), 16)))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(l2, vzip1q_s32(cb_hi, cb_hi)), 16)),
+                                        vqmovun_s32(vshrq_n_s32(vaddq_s32(l3, vzip2q_s32(cb_hi, cb_hi)), 16)))));
+            uint8x16x4_t out = { { r8, g8, b8, v_a } };
+            vst4q_u8(o + (size_t)x * 4u, out);
+        }
+#endif
+        for (; x < width; x++) {
+            int l = ((int)py[x] - y0) * Y;
+            int u = (int)puv[x & ~1u] - 128, v = (int)puv[(x & ~1u) + 1u] - 128;
+            int r = (l + RV * v + 32768) >> 16;
+            int g = (l - GU * u - GV * v + 32768) >> 16;
+            int b = (l + BU * u + 32768) >> 16;
+            o[(size_t)x * 4u] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+            o[(size_t)x * 4u + 1u] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+            o[(size_t)x * 4u + 2u] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+            o[(size_t)x * 4u + 3u] = 255;
+        }
+    }
+}
+
+int dm_fast_nv12_to_rgba_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                             const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                             const int32_t coeffs[6]) {
+#if defined(__aarch64__)
+    if (!dst_rgba || !y_plane || !uv_plane || !coeffs || width < 64u || height < 2u) return 0;
+    if ((uint64_t)width * (uint64_t)height < 4096ull) return 0;
+    if (dst_stride < (size_t)width * 4u || y_stride < (size_t)width || uv_stride < (size_t)((width + 1u) & ~1u)) return 0;
+    if (!dm_dst_resident(dst_rgba, (size_t)height * dst_stride)) return 0;
+    if (!dm_sme2_try_enter()) return 0;
+    uint32_t w64 = width & ~63u, h2 = height & ~1u;
+    dm_ssve_nv12_to_rgba(dst_rgba, dst_stride, y_plane, y_stride, uv_plane, uv_stride, w64, h2, coeffs);
+    dm_sme2_leave();
+    if (w64 < width) {
+        dm_nv12_to_rgba_rows(dst_rgba + (size_t)w64 * 4u, dst_stride, y_plane + w64, y_stride,
+                             uv_plane + w64, uv_stride, width - w64, h2, coeffs);
+    }
+    if (h2 < height) {
+        dm_nv12_to_rgba_rows(dst_rgba + (size_t)h2 * dst_stride, dst_stride, y_plane + (size_t)h2 * y_stride, y_stride,
+                             uv_plane + (size_t)(h2 >> 1) * uv_stride, uv_stride, width, height - h2, coeffs);
+    }
+    return 1;
+#else
+    (void)dst_rgba; (void)dst_stride; (void)y_plane; (void)y_stride;
+    (void)uv_plane; (void)uv_stride; (void)width; (void)height; (void)coeffs;
+    return 0;
+#endif
+}
+
+void dm_fast_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                          const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                          const int32_t coeffs[6]) {
+    if (!dst_rgba || !y_plane || !uv_plane || !width || !height) return;
+    static const int32_t k_bt601_studio[6] = { 76309, 104597, 25674, 53278, 132201, 16 };
+    const int32_t *c = coeffs ? coeffs : k_bt601_studio;
+    if (dm_fast_nv12_to_rgba_try(dst_rgba, dst_stride, y_plane, y_stride, uv_plane, uv_stride, width, height, c))
+        return;
+    dm_nv12_to_rgba_rows(dst_rgba, dst_stride, y_plane, y_stride, uv_plane, uv_stride, width, height, c);
 }

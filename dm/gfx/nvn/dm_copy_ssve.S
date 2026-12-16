@@ -309,6 +309,316 @@ _dm_ssve_has_nonfinite:
 90: mov w0, #0
     ret
 
+// void dm_ssve_deswizzle_gobs_sw2(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride)
+// Deswizzles num_gobs_x horizontal Switch 2 (NVN2) 512 B GOBs (64 B x 8 rows, spaced by gob_stride) into 8 linear rows
+// at dst_row0 + r*pitch (r = 0..7):
+//   gob_off_sw2(x, y) = (x%64/32)*256 + (y%8/4)*128 + (x%32/16)*64 + (y%4/2)*32 + (y%2)*16 + x%16
+// Loads all 8 64 B chunks via two contiguous 4-vector loads, runs a two-stage 2-register .d TBL transpose, and writes
+// 8 normal 64 B stores (st1b, keeping L2 warm and avoiding half-line NT RMWs on 128 B Shared LL cache lines).
+    .globl _dm_ssve_deswizzle_gobs_sw2
+    .p2align 4
+_dm_ssve_deswizzle_gobs_sw2:
+    cbz x3, 9f
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    add x5, x0, x1               // r1
+    add x6, x5, x1               // r2
+    add x7, x6, x1               // r3
+    add x8, x7, x1               // r4
+    add x9, x8, x1               // r5
+    add x10, x9, x1              // r6
+    add x11, x10, x1             // r7
+    mov x12, #0                  // byte offset along each linear row (0, 64, 128, ...)
+    mov x13, #512                // max 512 GOBs (256 KiB) per smstart/smstop chunk
+1:  cmp x3, x13
+    csel x14, x3, x13, lo        // x14 = GOBs in this chunk
+    sub x3, x3, x14
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+    // Build .d TBL index vectors purely in registers (zero stack/memory access):
+    //   z28.d = {0, 1, 8, 9,  2, 3, 10, 11}  (combine 16 B halves for rows r0/r1, r4/r5)
+    //   z29.d = {4, 5, 12, 13, 6, 7, 14, 15} (combine 16 B halves for rows r2/r3, r6/r7)
+    //   z30.d = {0, 1, 2, 3,  8, 9, 10, 11}  (join left+right 32 B halves for even rows)
+    //   z31.d = {4, 5, 6, 7, 12, 13, 14, 15} (join left+right 32 B halves for odd rows)
+    index z27.d, #0, #1
+    mov z30.d, z27.d
+    and z30.d, z30.d, #4
+    lsr z28.d, z30.d, #1
+    add z30.d, z30.d, z27.d
+    mov z31.d, z30.d
+    add z31.d, z31.d, #4
+    mov z26.d, z27.d
+    and z26.d, z26.d, #1
+    orr z28.d, z28.d, z26.d
+    mov z26.d, z27.d
+    and z26.d, z26.d, #2
+    lsl z26.d, z26.d, #2
+    orr z28.d, z28.d, z26.d
+    mov z29.d, z28.d
+    add z29.d, z29.d, #4
+2:  ld1b {z0.b-z3.b}, pn8/z, [x2]
+    ld1b {z4.b-z7.b}, pn8/z, [x2, #4, mul vl]
+    tbl z8.d,  {z0.d, z1.d}, z28.d
+    tbl z9.d,  {z4.d, z5.d}, z28.d
+    tbl z10.d, {z0.d, z1.d}, z29.d
+    tbl z11.d, {z4.d, z5.d}, z29.d
+    tbl z12.d, {z2.d, z3.d}, z28.d
+    tbl z13.d, {z6.d, z7.d}, z28.d
+    tbl z14.d, {z2.d, z3.d}, z29.d
+    tbl z15.d, {z6.d, z7.d}, z29.d
+    tbl z16.d, {z8.d,  z9.d},  z30.d
+    tbl z17.d, {z8.d,  z9.d},  z31.d
+    tbl z18.d, {z10.d, z11.d}, z30.d
+    tbl z19.d, {z10.d, z11.d}, z31.d
+    tbl z20.d, {z12.d, z13.d}, z30.d
+    tbl z21.d, {z12.d, z13.d}, z31.d
+    tbl z22.d, {z14.d, z15.d}, z30.d
+    tbl z23.d, {z14.d, z15.d}, z31.d
+    st1b {z16.b}, p0, [x0, x12]
+    st1b {z17.b}, p0, [x5, x12]
+    st1b {z18.b}, p0, [x6, x12]
+    st1b {z19.b}, p0, [x7, x12]
+    st1b {z20.b}, p0, [x8, x12]
+    st1b {z21.b}, p0, [x9, x12]
+    st1b {z22.b}, p0, [x10, x12]
+    st1b {z23.b}, p0, [x11, x12]
+    add x12, x12, #64
+    add x2, x2, x4
+    subs x14, x14, #1
+    b.ne 2b
+    smstop sm
+    cbnz x3, 1b
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+9:  ret
+
+// void dm_ssve_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t npixels)
+// RGBA8 <-> BGRA8 R/B channel swap at 512 B/iter (8 x 64 B = 128 pixels/iter) via SVE single-vector TBL.
+// Handles both out-of-place and in-place (dst == src), arbitrary alignment, and arbitrary pixel counts (tail
+// handled with whilelo p1.b inside SSVE so core NEON never touches the same 4 KiB page as SME).
+    .globl _dm_ssve_swizzle_rb_u8
+    .p2align 4
+_dm_ssve_swizzle_rb_u8:
+    cbz x2, 9f
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    lsl x2, x2, #2               // total bytes = npixels * 4
+    mov x7, #0x40000             // 256 KiB outer chunk per smstart sm / smstop sm block
+    movz w9, #0x0102
+    movk w9, #0x0300, lsl #16    // little-endian bytes [2, 1, 0, 3]
+    movz w10, #0x0404
+    movk w10, #0x0404, lsl #16   // +4 per 32-bit pixel lane
+1:  cmp x2, x7
+    csel x3, x2, x7, lo          // x3 = bytes in this chunk (multiple of 4)
+    sub x2, x2, x3
+    smstart sm
+    rdsvl x4, #4                 // 256 B (4 * VL)
+    rdsvl x5, #8                 // 512 B (8 * VL)
+    ptrue pn8.b
+    index z31.s, w9, w10         // [2,1,0,3, 6,5,4,7, ..., 62,61,60,63]
+    cmp x3, x5
+    b.lo 4f
+2:  ld1b {z0.b-z3.b}, pn8/z, [x1]
+    ld1b {z4.b-z7.b}, pn8/z, [x1, x4]
+    tbl z0.b, {z0.b}, z31.b
+    tbl z1.b, {z1.b}, z31.b
+    tbl z2.b, {z2.b}, z31.b
+    tbl z3.b, {z3.b}, z31.b
+    tbl z4.b, {z4.b}, z31.b
+    tbl z5.b, {z5.b}, z31.b
+    tbl z6.b, {z6.b}, z31.b
+    tbl z7.b, {z7.b}, z31.b
+    st1b {z0.b-z3.b}, pn8, [x0]
+    st1b {z4.b-z7.b}, pn8, [x0, x4]
+    add x1, x1, x5
+    add x0, x0, x5
+    sub x3, x3, x5
+    cmp x3, x5
+    b.hs 2b
+4:  mov x6, #0                   // < 512 B tail (64 B steps + predicated final < 64 B) inside SSVE
+5:  whilelo p1.b, x6, x3
+    b.none 6f
+    ld1b {z0.b}, p1/z, [x1, x6]
+    tbl z0.b, {z0.b}, z31.b
+    st1b {z0.b}, p1, [x0, x6]
+    incb x6
+    b 5b
+6:  add x0, x0, x3
+    add x1, x1, x3
+    smstop sm
+    cbnz x2, 1b
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+9:  ret
+
+// void dm_ssve_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+//                           const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+//                           const int32_t coeffs[6])
+// Bit-exact (0-LSB diff vs md_rgba_strided) 2-row-fused NV12 -> RGBA8 conversion across BT.601/BT.709/BT.2020
+// studio/full matrices: coeffs = { Y, RV, GU, GV, BU, y0 }. Processes (width & ~63) x (height & ~1) in 64x2 tiles
+// (computing chroma once per 2 rows and emitting two 256 B 4-vector st1b stores per tile, 512 B output/iter).
+.macro NV12_QUARTER unpk, zipop, y0_reg, y1_reg, cr_src, cg_src, cb_src, out0, out1
+    \zipop z4.s, \cr_src\().s, \cr_src\().s
+    \zipop z5.s, \cg_src\().s, \cg_src\().s
+    \zipop z6.s, \cb_src\().s, \cb_src\().s
+    // Row 0 (16 pixels -> packed RGBA8 in out0)
+    \unpk z7.s, \y0_reg\().h
+    mul z7.s, p0/m, z7.s, z24.s
+    add \out0\().s, z7.s, z4.s
+    asr \out0\().s, \out0\().s, #16
+    smax \out0\().s, \out0\().s, #0
+    umin \out0\().s, \out0\().s, #255
+    orr \out0\().d, \out0\().d, z31.d
+    add z8.s, z7.s, z5.s
+    asr z8.s, z8.s, #16
+    smax z8.s, z8.s, #0
+    umin z8.s, z8.s, #255
+    lsl z8.s, z8.s, #8
+    orr \out0\().d, \out0\().d, z8.d
+    add z15.s, z7.s, z6.s
+    asr z15.s, z15.s, #16
+    smax z15.s, z15.s, #0
+    umin z15.s, z15.s, #255
+    lsl z15.s, z15.s, #16
+    orr \out0\().d, \out0\().d, z15.d
+    // Row 1 (16 pixels -> packed RGBA8 in out1, reusing zipped chroma z4..z6)
+    \unpk z7.s, \y1_reg\().h
+    mul z7.s, p0/m, z7.s, z24.s
+    add \out1\().s, z7.s, z4.s
+    asr \out1\().s, \out1\().s, #16
+    smax \out1\().s, \out1\().s, #0
+    umin \out1\().s, \out1\().s, #255
+    orr \out1\().d, \out1\().d, z31.d
+    add z8.s, z7.s, z5.s
+    asr z8.s, z8.s, #16
+    smax z8.s, z8.s, #0
+    umin z8.s, z8.s, #255
+    lsl z8.s, z8.s, #8
+    orr \out1\().d, \out1\().d, z8.d
+    add z15.s, z7.s, z6.s
+    asr z15.s, z15.s, #16
+    smax z15.s, z15.s, #0
+    umin z15.s, z15.s, #255
+    lsl z15.s, z15.s, #16
+    orr \out1\().d, \out1\().d, z15.d
+.endm
+
+    .globl _dm_ssve_nv12_to_rgba
+    .p2align 4
+_dm_ssve_nv12_to_rgba:
+    ldr x8, [sp]                 // 9th arg: const int32_t coeffs[6]
+    cbz x8, 9f
+    and w6, w6, #-64             // floor width to multiple of 64 (zero-extends x6)
+    and w7, w7, #-2              // floor height to multiple of 2 (zero-extends x7)
+    cbz x6, 9f
+    cbz x7, 9f
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov x17, #32                 // 32 rows (16 row-pairs) per smstart/smstop chunk (~245 KiB at 1080p)
+1:  cmp x7, x17
+    csel x9, x7, x17, lo
+    sub x7, x7, x9
+    smstart sm
+    ptrue p0.s
+    ptrue p1.b
+    ptrue pn8.b
+    ldr w16, [x8, #0]
+    dup z24.s, w16               // Y
+    ldr w16, [x8, #4]
+    dup z25.s, w16               // RV
+    ldr w16, [x8, #8]
+    dup z26.s, w16               // GU
+    ldr w16, [x8, #12]
+    dup z27.s, w16               // GV
+    ldr w16, [x8, #16]
+    dup z28.s, w16               // BU
+    mov w16, #32768
+    dup z29.s, w16               // rounding bias (+32768)
+    ldr w16, [x8, #20]
+    dup z30.h, w16               // y0 (0 or 16)
+    movz w16, #0xff00, lsl #16
+    dup z31.s, w16               // opaque alpha 0xff000000
+2:  mov x10, x0                  // cur_dst0
+    add x11, x0, x1              // cur_dst1
+    mov x12, x2                  // cur_y0
+    add x13, x2, x3              // cur_y1
+    mov x14, x4                  // cur_uv
+    mov x15, x6                  // cols_rem
+3:  ld1b {z0.b}, p1/z, [x12]     // 64 Y samples for row 0
+    ld1b {z1.b}, p1/z, [x13]     // 64 Y samples for row 1
+    ld1b {z2.b}, p1/z, [x14]     // 32 interleaved (U, V) pairs for both rows
+    uzp1 z3.b, z2.b, z2.b        // U[0..31] in low 32 bytes
+    uzp2 z4.b, z2.b, z2.b        // V[0..31] in low 32 bytes
+    uunpklo z3.h, z3.b
+    sub z3.h, z3.h, #128
+    sunpklo z5.s, z3.h           // u_lo (pairs 0..15)
+    sunpkhi z6.s, z3.h           // u_hi (pairs 16..31)
+    uunpklo z4.h, z4.b
+    sub z4.h, z4.h, #128
+    sunpklo z7.s, z4.h           // v_lo (pairs 0..15)
+    sunpkhi z8.s, z4.h           // v_hi (pairs 16..31)
+    // Chroma terms with +32768 folded once for both rows:
+    mov z9.d, z29.d
+    mla z9.s, p0/m, z7.s, z25.s  // cr_lo = 32768 + RV * v_lo
+    mov z10.d, z29.d
+    mla z10.s, p0/m, z8.s, z25.s // cr_hi = 32768 + RV * v_hi
+    mov z11.d, z29.d
+    mls z11.s, p0/m, z5.s, z26.s
+    mls z11.s, p0/m, z7.s, z27.s // cg_lo = 32768 - GU * u_lo - GV * v_lo
+    mov z12.d, z29.d
+    mls z12.s, p0/m, z6.s, z26.s
+    mls z12.s, p0/m, z8.s, z27.s // cg_hi = 32768 - GU * u_hi - GV * v_hi
+    mov z13.d, z29.d
+    mla z13.s, p0/m, z5.s, z28.s // cb_lo = 32768 + BU * u_lo
+    mov z14.d, z29.d
+    mla z14.s, p0/m, z6.s, z28.s // cb_hi = 32768 + BU * u_hi
+    // Unpack row 0 and row 1 luma to s16 (subtracting y0):
+    uunpkhi z2.h, z0.b           // row0[32..63]
+    uunpklo z0.h, z0.b           // row0[0..31]
+    uunpkhi z3.h, z1.b           // row1[32..63]
+    uunpklo z1.h, z1.b           // row1[0..31]
+    sub z0.h, z0.h, z30.h
+    sub z2.h, z2.h, z30.h
+    sub z1.h, z1.h, z30.h
+    sub z3.h, z3.h, z30.h
+    NV12_QUARTER sunpklo, zip1, z0, z1, z9,  z11, z13, z16, z20
+    NV12_QUARTER sunpkhi, zip2, z0, z1, z9,  z11, z13, z17, z21
+    NV12_QUARTER sunpklo, zip1, z2, z3, z10, z12, z14, z18, z22
+    NV12_QUARTER sunpkhi, zip2, z2, z3, z10, z12, z14, z19, z23
+    st1b {z16.b-z19.b}, pn8, [x10]
+    st1b {z20.b-z23.b}, pn8, [x11]
+    add x10, x10, #256
+    add x11, x11, #256
+    add x12, x12, #64
+    add x13, x13, #64
+    add x14, x14, #64
+    subs x15, x15, #64
+    b.ne 3b
+    add x0, x0, x1, lsl #1
+    add x2, x2, x3, lsl #1
+    add x4, x4, x5
+    subs x9, x9, #2
+    b.ne 2b
+    smstop sm
+    cbnz x7, 1b
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+9:  ret
+.purgem NV12_QUARTER
+
 // void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride)
 // Deswizzles num_gobs_x horizontal Tegra X1 512 B GOBs (64 B x 8 rows, spaced by gob_stride) into 8 linear rows
 // at dst_row0 + r*pitch (r = 0..7) via 2 strided 4-vector loads + 8 2-register TBL shuffles + 8 64 B normal stores (st1b, avoiding half-line NT RMWs on 128 B Shared LL cache lines).

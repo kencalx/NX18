@@ -330,11 +330,17 @@ static void test_ad_overlap_and_bench(void) {
     CHECK("1d FS reading SSBO (bit 0x20) DOES mid-pass flush (why=2)",
           !barrier_game() || (g_ad_flushed == 1 && g_ad_mid_bl == mid_bl0 + 1));
 
-    /* Reset relaxed pass with g_ad_all=1, g_ad_buf_only=1; test FS bindless (lbl=1) */
+    /* Reset relaxed pass with g_ad_all=1, g_ad_buf_only=1; test FS bindless (lbl=1):
+     * W59-3 elides the flush when g_buf_tex_n==0 (no buffer-backed/sparse textures created),
+     * and DOES mid-pass flush (why=2) once ad_note_buf_tex(btex) registers a buffer-backed texture. */
     ad_clear(); g_ad_all = 1; g_ad_buf_only = 1; g_ad_relaxed = 1; g_ad_flushed = 0; g_stat_pass++;
     mid_bl0 = g_ad_mid_bl;
     ad_draw(pr_fs_bindless);
-    CHECK("1d FS bindless (lbl=1) DOES mid-pass flush (why=2)",
+    CHECK("1d FS bindless (lbl=1) elides flush under g_ad_buf_only when g_buf_tex_n==0",
+          !barrier_game() || (g_ad_flushed == 0 && g_ad_mid_bl == mid_bl0));
+    ad_note_buf_tex(btex);
+    ad_draw(pr_fs_bindless);
+    CHECK("1d FS bindless (lbl=1) DOES mid-pass flush (why=2) when g_buf_tex_n>0",
           !barrier_game() || (g_ad_flushed == 1 && g_ad_mid_bl == mid_bl0 + 1));
 
     /* 1e: Bound NVN_RB_IMG exact tracking vs bindless NVN_RB_IMGU */
@@ -346,12 +352,12 @@ static void test_ad_overlap_and_bench(void) {
     CHECK("1e ad_pass(disjoint htex1) == 0 after bound NVN_RB_IMG write to htex0", ad_pass(rp_h1) == 0);
     CHECK("1e ad_pass(aliasing htex0_alias) == 1 after bound NVN_RB_IMG write to htex0", ad_pass(rp_h0a) == 1);
 
-    /* Unbound NVN_RB_IMG (tid=0) must conservatively set g_ad_all=1, g_ad_buf_only=0 */
+    /* Unbound NVN_RB_IMG (tid=0) binds dummy_img write sink (W59-3: does not poison g_ad_all) */
     ad_clear();
     S.img[1][0] = 0;
     ad_draw(pr_img_w);
-    CHECK("1e unbound NVN_RB_IMG conservatively sets g_ad_all=1, g_ad_buf_only=0",
-          !barrier_game() || (g_ad_all == 1 && g_ad_buf_only == 0));
+    CHECK("1e unbound NVN_RB_IMG (tid=0) skips dummy_img sink without setting g_ad_all",
+          !barrier_game() || (g_ad_all == 0 && g_ad_n == 0));
 
     /* Bindless NVN_RB_IMGU must set bit 0x10 and g_ad_all=1, g_ad_buf_only=0 */
     ad_clear();
@@ -418,6 +424,7 @@ static void test_ad_overlap_and_bench(void) {
     CHECK("1bench new mid-pass flushes < old", new_mid_flushes < old_mid_flushes);
 
     /* Release temporary g_treg retained views */
+    atomic_store_explicit(&g_buf_tex_n, 0, memory_order_relaxed);
     rmu_lock();
     for (int i = 1; i <= 4; i++) {
         if (g_treg[i].view) { CFRelease(g_treg[i].view); g_treg[i].view = NULL; }

@@ -103,6 +103,7 @@ static struct {
     _Atomic int ane_done_slot;
     int ane_next_slot, seq_ane;
     uint64_t ane_frames, ane_last_sub;
+    _Atomic uint64_t ane_zc_hits;
     uint64_t gpu_seq, gpu_last_sub;
 } g_nd;
 // The canvases MetalFX writes: the model's 2560x1440, and 2048x1152, the game's output docked on the iPhone and iPad, where the host answers graphics scale tier 1 (0.8 of it;
@@ -360,7 +361,7 @@ static int ndve_ane_mem(void) {
     }
     if (g_nd.ane_pic) { res_remove(g_nd.ane_pic); g_nd.ane_pic = nil; }
     if (g_nd.ane_flags) { res_remove(g_nd.ane_flags); g_nd.ane_flags = nil; }
-    const size_t nbytes = (size_t)16 * 540 * 960 * 2;
+    const size_t nbytes = ((size_t)16 * 540 * 960 * 2u + 16383u) & ~(size_t)16383u;
     for (int s = 0; s < 2; s++) {
         g_nd.ane_in[s] = [g_dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
         g_nd.ane_out[s] = [g_dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
@@ -511,9 +512,19 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
         [g_ev notifyListener:g_nd.ane_listener atValue:g_fence + 1 block:^(id<MTLSharedEvent> ev, uint64_t val) {
             (void)ev; (void)val;
             if (dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE)) {
-                const int sh[4] = {1, 16, 540, 960};
                 dm_gov_note_ndve_ane(1u);
-                if (nvn_ane_eval_f16(model, in_b.contents, sh, out_b.contents, sh)) {
+                int ok = 0;
+                int was_zc = 0;
+                if (nvn_ane_eval_f16_strided) {
+                    const uint32_t shu[4] = {1u, 16u, 540u, 960u};
+                    ok = nvn_ane_eval_f16_strided(model, in_b.contents, shu, 960u,
+                                                  out_b.contents, shu, 960u, out_b.length, &was_zc);
+                } else if (nvn_ane_eval_f16) {
+                    const int sh[4] = {1, 16, 540, 960};
+                    ok = nvn_ane_eval_f16(model, in_b.contents, sh, out_b.contents, sh);
+                }
+                if (ok) {
+                    if (was_zc) atomic_fetch_add_explicit(&g_nd.ane_zc_hits, 1u, memory_order_relaxed);
                     atomic_store(&g_nd.ane_done_slot, slot);
                 }
                 dm_gov_note_ndve_ane(0u);

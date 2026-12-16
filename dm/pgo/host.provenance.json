@@ -1,12 +1,12 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "e427b2839d75594470aef36b611e95ea1436d0617a9c684c043a5ce7e2362d6c",
+ "profile_sha256": "1fe8b397c403b37c979babacb2d5b7c5a2251e9c4ca9ec9afe73e27a031017e4",
  "trained": "2026-12-16",
- "source_commit": "1e91ebb067897abd9d9ceb65aa27e85080e41abd",
+ "source_commit": "34f69009504268da4cd85b08802cc7fac30abeb0",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W58 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W58 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W59 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W59 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
@@ -14,5 +14,5 @@
  "synthetic_weight": 10,
  "chain": "11bca9517dae",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 58 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 58 Bowser Phase 5 FMV low-power & lifecycle hardening, host race/memory/media diet, Metal 4 trim/Memoryless/repeat/barrier fixes, and 256-stride zero-copy ANE + tex_ane FEAT_FP16 + zero-SFU host MSL via pgo.py train"
+ "notes": "Wave 59 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 59 Bowser Phase 6 pre-ramp/buckets/pre-cool/SMO observability, 5-model ANE zero-copy, guest Zstd/LZ4/Zlib HLE & Accelerate/vDSP audio, Metal 4 rec_t fusion & TBDR keep-open/in-tile-clear/barrier diet, and SME2 Switch 2 GOB deswizzle + NV12 video via pgo.py train"
 }

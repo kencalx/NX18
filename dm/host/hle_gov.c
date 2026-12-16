@@ -186,6 +186,27 @@ static struct gov_state {
     uint32_t last_trim_tier;
     uint32_t os_mp_hold_ticks;
     uint32_t lifecycle_paused;
+
+    // Phase 6: Predictive Pre-Ramp, Scene Topology RLS Buckets, and Thermal Pre-Cooling (Wave 59).
+    uint32_t pre_ramps;
+    uint32_t pre_ramp_active_prev;
+    uint32_t pre_ramp_cooldown;
+
+    float    W_ctx[4][NX_GOV_ACTIONS][NX_GOV_PHI_DIM];
+    uint32_t active_bucket;
+    uint32_t bucket_cand;
+    uint32_t bucket_dwell;
+    uint32_t elig_bucket[NX_GOV_ELIG_DEPTH];
+
+    float    q_excess_j;
+    float    dvfs_fast;
+    float    dvfs_slow;
+    float    pclk_fast;
+    float    pclk_slow;
+    uint32_t ema_init;
+    uint32_t precool_active;
+    uint32_t precool_hi_streak;
+    uint32_t precool_lo_streak;
 } g_gov
 #if defined(__APPLE__)
     = { .lock = OS_UNFAIR_LOCK_INIT };
@@ -280,6 +301,18 @@ static float gov_w_norm(const float W[NX_GOV_ACTIONS][NX_GOV_PHI_DIM]) {
     for (int i = 0; i < NX_GOV_ACTIONS; i++) {
         for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
             float v = W[i][j];
+            s += v * v;
+        }
+    }
+    return sqrtf(s);
+}
+
+static float gov_w_pair_norm(const float Wa[NX_GOV_ACTIONS][NX_GOV_PHI_DIM],
+                             const float Wb[NX_GOV_ACTIONS][NX_GOV_PHI_DIM]) {
+    float s = 0.0f;
+    for (int i = 0; i < NX_GOV_ACTIONS; i++) {
+        for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
+            float v = Wa[i][j] + Wb[i][j];
             s += v * v;
         }
     }
@@ -627,6 +660,23 @@ void dm_gov_reset_state(void) {
     g_gov.last_trim_tier = 0u;
     g_gov.os_mp_hold_ticks = 0u;
     g_gov.lifecycle_paused = 0u;
+    g_gov.pre_ramps = 0u;
+    g_gov.pre_ramp_active_prev = 0u;
+    g_gov.pre_ramp_cooldown = 0u;
+    memset(g_gov.W_ctx, 0, sizeof g_gov.W_ctx);
+    g_gov.active_bucket = 0u;
+    g_gov.bucket_cand = 0u;
+    g_gov.bucket_dwell = 0u;
+    memset(g_gov.elig_bucket, 0, sizeof g_gov.elig_bucket);
+    g_gov.q_excess_j = 0.0f;
+    g_gov.dvfs_fast = 1.0f;
+    g_gov.dvfs_slow = 1.0f;
+    g_gov.pclk_fast = 1.0f;
+    g_gov.pclk_slow = 1.0f;
+    g_gov.ema_init = 0u;
+    g_gov.precool_active = 0u;
+    g_gov.precool_hi_streak = 0u;
+    g_gov.precool_lo_streak = 0u;
 
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.spin_q8, 0, memory_order_relaxed);
@@ -654,6 +704,10 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_ctrl_line_.edr_cap_q8, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.ane_admit_mask, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.heartbeats, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.pre_ramps, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, 0, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.seq, 0u, memory_order_release);
 
     atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, 0, memory_order_relaxed);
@@ -681,6 +735,12 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.movie_active, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.stream_win_kb, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.topo_passes, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.topo_draws, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.topo_args_enc, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, 0u, memory_order_relaxed);
     gov_unlock();
 }
 
@@ -691,6 +751,8 @@ void dm_gov_note_lifecycle_pause(int paused) {
     g_gov.prev_tick_ns = 0u;
     atomic_store_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.stream_win_kb, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 0u, memory_order_relaxed);
     gov_unlock();
     if (paused) dm_gov_flush_cache(0);
 }
@@ -746,12 +808,18 @@ void dm_gov_set_title_id(uint64_t title_id) {
     g_gov.title_gen++;
     uint32_t gen = g_gov.title_gen;
     memset(g_gov.W_online, 0, sizeof g_gov.W_online);
+    memset(g_gov.W_ctx, 0, sizeof g_gov.W_ctx);
+    g_gov.active_bucket = 0u;
+    g_gov.bucket_cand = 0u;
+    g_gov.bucket_dwell = 0u;
     gov_reset_pdiag();
     memset(g_gov.elig_valid, 0, sizeof g_gov.elig_valid);
+    memset(g_gov.elig_bucket, 0, sizeof g_gov.elig_bucket);
     g_gov.w_dirty = 0u;
     g_gov.ticks_since_save = 0u;
     g_gov.online_pause_ticks = 0u;
     atomic_store_explicit(&dm_gov_ctrl_line_.online_norm_q10, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, 0u, memory_order_relaxed);
 
     if (title_id != 0u) {
         load_req = (gov_async_io_t *)calloc(1, sizeof *load_req);
@@ -840,8 +908,16 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t zstd_kb_delta = (cur_zkb >= g_gov.prev_zstd_kb) ? (cur_zkb - g_gov.prev_zstd_kb) : cur_zkb;
     g_gov.prev_zstd_kb = cur_zkb;
 
-    uint32_t upload_kb_rate = (dt_ticks > 1.5f) ? (uint32_t)lroundf((float)upload_kb_delta / dt_ticks) : upload_kb_delta;
-    uint32_t zstd_kb_rate   = (dt_ticks > 1.5f) ? (uint32_t)lroundf((float)zstd_kb_delta / dt_ticks) : zstd_kb_delta;
+    uint32_t stream_win_kb = atomic_exchange_explicit(&dm_gov_telem_line_.stream_win_kb, 0u, memory_order_relaxed);
+    uint32_t pre_ramp_bits = atomic_exchange_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 0u, memory_order_relaxed);
+    uint32_t topo_passes   = atomic_load_explicit(&dm_gov_telem_line_.topo_passes, memory_order_relaxed);
+    uint32_t topo_draws    = atomic_load_explicit(&dm_gov_telem_line_.topo_draws, memory_order_relaxed);
+    uint32_t topo_args_enc = atomic_load_explicit(&dm_gov_telem_line_.topo_args_enc, memory_order_relaxed);
+
+    int norm_rate = (dt_ticks > 1.5f || dt_ticks < 0.85f);
+    uint32_t upload_kb_rate = norm_rate ? (uint32_t)lroundf((float)upload_kb_delta / dt_ticks) : upload_kb_delta;
+    uint32_t zstd_kb_rate   = norm_rate ? (uint32_t)lroundf((float)zstd_kb_delta / dt_ticks) : zstd_kb_delta;
+    uint32_t stream_kb_rate = norm_rate ? (uint32_t)lroundf((float)stream_win_kb / dt_ticks) : stream_win_kb;
 
     uint32_t hitch_gap_100us = atomic_exchange_explicit(&dm_gov_telem_line_.hitch_max_gap_100us, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 0u, memory_order_relaxed);
@@ -871,7 +947,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
 
     uint32_t period_100us = (target_fps > 1.0f) ? (uint32_t)(10000.0f / target_fps) : 167u;
 
-    // Hard Safety Supremacy Gate for Traversal / Compile-Storm Hitch Shield.
+    // Hard Safety Supremacy Gate for Traversal / Compile-Storm Hitch Shield + Predictive Pre-Ramp (Wave 59).
     int shield_safe = (th < 2) &&
                       (lp == 0) &&
                       !(s->avail_mb > 0u && s->avail_mb < 1800u) &&
@@ -879,7 +955,12 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                       (s->acq_dem_delta == 0u) &&
                       (!os_mp_eff);
     int compile_storm = (pso_delta >= 2u) || (pso_inflight > 0u);
+    int pre_ramp_trig = shield_safe &&
+                        (((pre_ramp_bits & 2u) != 0u && dt_ticks <= 1.5f) ||
+                         stream_kb_rate >= 2048u ||
+                         ((pre_ramp_bits & 1u) != 0u && stream_kb_rate >= 2048u));
     int burst_trigger = compile_storm ||
+                        pre_ramp_trig ||
                         (upload_kb_rate >= 8192u) ||
                         (zstd_kb_rate >= 2048u) ||
                         (period_100us > 0u && hitch_gap_100us >= (uint32_t)(1.35f * (float)period_100us));
@@ -889,6 +970,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.burst_hold = 0u;
         g_gov.defer_streak = 0u;
         g_gov.shield_active_prev = 0u;
+        g_gov.pre_ramp_active_prev = 0u;
+        if (g_gov.pre_ramp_cooldown > 0u) g_gov.pre_ramp_cooldown--;
     } else {
         if (burst_trigger) {
             g_gov.burst_hold = 2u;
@@ -912,7 +995,21 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             g_gov.shield_active_prev = 0u;
             g_gov.defer_streak = 0u;
         }
+        if (pre_ramp_trig) {
+            shield_flags |= NX_GOV_SHIELD_PRE_RAMP;
+            if (!g_gov.pre_ramp_active_prev) {
+                g_gov.pre_ramps++;
+                g_gov.pre_ramp_active_prev = 1u;
+            }
+            g_gov.pre_ramp_cooldown = 3u;
+        } else {
+            g_gov.pre_ramp_active_prev = 0u;
+            if (g_gov.pre_ramp_cooldown > 0u) g_gov.pre_ramp_cooldown--;
+        }
     }
+    atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_inhibit,
+                          (!shield_safe || g_gov.pre_ramp_cooldown > 0u) ? 1u : 0u,
+                          memory_order_relaxed);
 
     // Build 16 normalized channels matching build_hyper_gov_coreai.py channel order.
     float pclk_denom = (pclk_max_ghz > 2.0f) ? pclk_max_ghz : 2.0f;
@@ -975,6 +1072,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                   (s->acq_dem_delta == 0u) &&
                   (s->rt_over_delta == 0u) &&
                   (underrun_delta == 0u) &&
+                  (pre_ramp_bits == 0u) &&
                   (g_gov.burst_hold == 0u) &&
                   (present_margin_ms >= 3.0f);
 
@@ -984,6 +1082,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             g_gov.in_cold_sleep = 1u;
             g_gov.cold_evals++;
             g_gov.pub_seq++;
+            g_gov.q_excess_j *= expf(-(dt_ticks * 0.25f) / 20.0f);
+            g_gov.precool_active = 0u;
+            g_gov.precool_hi_streak = 0u;
+            g_gov.precool_lo_streak = 0u;
             if (g_gov.w_dirty && g_gov.title_id != 0u) {
                 save_req = (gov_async_io_t *)calloc(1, sizeof *save_req);
                 if (save_req) {
@@ -1008,6 +1110,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             atomic_store_explicit(&dm_gov_ctrl_line_.edr_cap_q8, 0u, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.ane_admit_mask, NX_GOV_ANE_ADMIT_ALL, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.heartbeats, g_gov.heartbeats, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_ctrl_line_.pre_ramps, g_gov.pre_ramps, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, 4u, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, 0u, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, 0, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_release);
             atomic_store_explicit(&dm_gov_ctrl_line_.seq, g_gov.pub_seq, memory_order_release);
             gov_unlock();
@@ -1115,17 +1221,56 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         r_adv = gov_clampf(reward - g_gov.reward_ema, -2.0f, 2.0f);
     }
 
-    // Instant Rollback Shield for online diagonal-RLS head.
-    float online_norm = gov_w_norm(g_gov.W_online);
+    // Per-Scene Topology RLS Context Bucket classification with 2-tick dwell hysteresis (Wave 59).
+    uint32_t raw_bucket = 0u;
+    if (topo_passes == 0u && topo_draws == 0u) {
+        raw_bucket = 0u;
+    } else if (topo_passes >= 28u || topo_draws >= 1200u || topo_args_enc >= 500u) {
+        raw_bucket = 2u;
+    } else if (gpu_busy >= 0.82f) {
+        raw_bucket = 3u;
+    } else if (topo_passes < 12u && topo_draws < 250u && gpu_busy < 0.45f) {
+        raw_bucket = 0u;
+    } else {
+        raw_bucket = 1u;
+    }
+    if (raw_bucket == g_gov.active_bucket) {
+        g_gov.bucket_cand = raw_bucket;
+        g_gov.bucket_dwell = 0u;
+    } else if ((pre_ramp_bits & 2u) != 0u) {
+        g_gov.active_bucket = raw_bucket;
+        g_gov.bucket_cand = raw_bucket;
+        g_gov.bucket_dwell = 0u;
+    } else {
+        if (raw_bucket == g_gov.bucket_cand) {
+            g_gov.bucket_dwell++;
+        } else {
+            g_gov.bucket_cand = raw_bucket;
+            g_gov.bucket_dwell = 1u;
+        }
+        if (g_gov.bucket_dwell >= 2u) {
+            g_gov.active_bucket = raw_bucket;
+            g_gov.bucket_dwell = 0u;
+        }
+    }
+    uint32_t cur_bucket = g_gov.active_bucket;
+
+    // Instant Rollback Shield for online diagonal-RLS head (shared W_online + scene context W_ctx[b]).
+    float online_norm = (cur_bucket > 0u)
+                            ? gov_w_pair_norm(g_gov.W_online, g_gov.W_ctx[cur_bucket])
+                            : gov_w_norm(g_gov.W_online);
+    float base_norm = gov_w_norm(g_gov.W_online);
     int bad_event = (s->acq_dem_delta > 0u) ||
                     (s->rt_over_delta >= 2u) ||
                     (underrun_delta > 0u) ||
                     (target_fps > 1.0f && fps < 0.94f * target_fps);
     int rolled_back = 0;
-    if (!rls_isolate && bad_event && online_norm > 0.0f) {
+    if (!rls_isolate && bad_event && (online_norm > 0.0f || base_norm > 0.0f)) {
         memset(g_gov.W_online, 0, sizeof g_gov.W_online);
+        memset(g_gov.W_ctx, 0, sizeof g_gov.W_ctx);
         gov_reset_pdiag();
         memset(g_gov.elig_valid, 0, sizeof g_gov.elig_valid);
+        memset(g_gov.elig_bucket, 0, sizeof g_gov.elig_bucket);
         g_gov.rollbacks++;
         g_gov.online_pause_ticks = NX_GOV_ONLINE_PAUSE_TICKS;
         g_gov.w_dirty = 1u;
@@ -1138,7 +1283,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     if (!rls_isolate && !rolled_back) {
         if (g_gov.online_pause_ticks > 0u) {
             g_gov.online_pause_ticks--;
-        } else if (g_gov.elig_valid[eslot]) {
+        } else if (g_gov.elig_valid[eslot] && g_gov.elig_bucket[eslot] == cur_bucket) {
             float phi[NX_GOV_PHI_DIM];
             for (int j = 0; j < NX_GOV_LATENT; j++) phi[j] = g_gov.elig_z[eslot][j];
             phi[NX_GOV_LATENT] = 1.0f;
@@ -1180,7 +1325,6 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             }
 
             const float lambda = 0.995f;
-            const float lr = 0.025f;
             float denom = lambda;
             for (int m = 0; m < NX_GOV_PHI_DIM; m++) {
                 denom += g_gov.P_diag[m] * phi[m] * phi[m];
@@ -1189,45 +1333,81 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
                 k_gain[j] = (g_gov.P_diag[j] * phi[j]) / denom;
             }
-            for (int i = 0; i < NX_GOV_ACTIONS; i++) {
-                float prev_du = g_gov.elig_du[eslot][i];
-                float err = gov_clampf(target_du[i] - prev_du + 0.15f * r_adv * prev_du, -0.5f, 0.5f);
-                for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
-                    float w = g_gov.W_online[i][j] * lambda + lr * err * k_gain[j];
-                    g_gov.W_online[i][j] = gov_clampf(w, -0.35f, 0.35f);
+            if (cur_bucket == 0u) {
+                const float lr = 0.025f;
+                for (int i = 0; i < NX_GOV_ACTIONS; i++) {
+                    float prev_du = g_gov.elig_du[eslot][i];
+                    float err = gov_clampf(target_du[i] - prev_du + 0.15f * r_adv * prev_du, -0.5f, 0.5f);
+                    for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
+                        float w = g_gov.W_online[i][j] * lambda + lr * err * k_gain[j];
+                        g_gov.W_online[i][j] = gov_clampf(w, -0.35f, 0.35f);
+                    }
+                }
+            } else {
+                const float lr_base = 0.008f;
+                const float lr_ctx  = 0.020f;
+                for (int i = 0; i < NX_GOV_ACTIONS; i++) {
+                    float prev_du = g_gov.elig_du[eslot][i];
+                    float err = gov_clampf(target_du[i] - prev_du + 0.15f * r_adv * prev_du, -0.5f, 0.5f);
+                    for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
+                        float wb = g_gov.W_online[i][j] * lambda + lr_base * err * k_gain[j];
+                        float wc = g_gov.W_ctx[cur_bucket][i][j] * lambda + lr_ctx * err * k_gain[j];
+                        g_gov.W_online[i][j] = gov_clampf(wb, -0.35f, 0.35f);
+                        g_gov.W_ctx[cur_bucket][i][j] = gov_clampf(wc, -0.35f, 0.35f);
+                    }
                 }
             }
             for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
                 float p_next = (g_gov.P_diag[j] - k_gain[j] * phi[j] * g_gov.P_diag[j]) / lambda;
                 g_gov.P_diag[j] = gov_clampf(p_next, 0.05f, 4.0f);
             }
-            online_norm = gov_w_norm(g_gov.W_online);
-            if (online_norm > 0.45f) {
-                float scale = 0.45f / online_norm;
-                for (int i = 0; i < NX_GOV_ACTIONS; i++) {
-                    for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
-                        g_gov.W_online[i][j] *= scale;
+            if (cur_bucket == 0u) {
+                online_norm = gov_w_norm(g_gov.W_online);
+                if (online_norm > 0.45f) {
+                    float scale = 0.45f / online_norm;
+                    for (int i = 0; i < NX_GOV_ACTIONS; i++) {
+                        for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
+                            g_gov.W_online[i][j] *= scale;
+                        }
                     }
+                    online_norm = 0.45f;
                 }
-                online_norm = 0.45f;
+            } else {
+                online_norm = gov_w_pair_norm(g_gov.W_online, g_gov.W_ctx[cur_bucket]);
+                if (online_norm > 0.45f) {
+                    float scale = 0.45f / online_norm;
+                    for (int i = 0; i < NX_GOV_ACTIONS; i++) {
+                        for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
+                            g_gov.W_online[i][j] *= scale;
+                            g_gov.W_ctx[cur_bucket][i][j] *= scale;
+                        }
+                    }
+                    online_norm = 0.45f;
+                }
             }
             g_gov.w_dirty = 1u;
         }
     }
 
-    // Evaluate bounded online residual du[0..3] for current latent z[0..7].
+    // Evaluate bounded online residual du[0..3] for current latent z[0..7] using W_online (+ W_ctx[b] when b > 0).
     float du[NX_GOV_ACTIONS];
     for (int i = 0; i < NX_GOV_ACTIONS; i++) {
-        float acc = g_gov.W_online[i][NX_GOV_LATENT];
-        for (int j = 0; j < NX_GOV_LATENT; j++) acc += g_gov.W_online[i][j] * z[j];
+        float acc = g_gov.W_online[i][NX_GOV_LATENT] +
+                    (cur_bucket > 0u ? g_gov.W_ctx[cur_bucket][i][NX_GOV_LATENT] : 0.0f);
+        for (int j = 0; j < NX_GOV_LATENT; j++) {
+            float wij = g_gov.W_online[i][j] +
+                        (cur_bucket > 0u ? g_gov.W_ctx[cur_bucket][i][j] : 0.0f);
+            acc += wij * z[j];
+        }
         du[i] = gov_clampf(acc, -0.25f, 0.25f);
     }
 
-    // Record current (z, du) into 2-tick delayed eligibility slot unless isolated or paused.
+    // Record current (z, du, bucket) into 2-tick delayed eligibility slot unless isolated or paused.
     if (!rls_isolate && !rolled_back && g_gov.online_pause_ticks == 0u) {
         memcpy(g_gov.elig_z[eslot], z, sizeof z);
         memcpy(g_gov.elig_du[eslot], du, sizeof du);
         g_gov.elig_valid[eslot] = 1u;
+        g_gov.elig_bucket[eslot] = cur_bucket;
         g_gov.elig_pos = (g_gov.elig_pos + 1u) & (NX_GOV_ELIG_DEPTH - 1u);
     }
 
@@ -1256,6 +1436,68 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int survival = (th >= 3) || (lp != 0) || (s->avail_mb > 0u && s->avail_mb < 1228u);
     int fmv_eco  = (movie_on != 0u) && !survival && (th < 2);
 
+    // Leaky Excess-Watt Joule-Integral + CLPC Clock-Droop Smooth Pre-Cooling (Wave 59).
+    float w_sustain = (s->pcores > 0u && s->pcores <= 2u) ? 4.4f : 14.0f;
+    float dt_s = dt_ticks * 0.25f;
+    float decay = expf(-dt_s / 20.0f);
+    if (soc_watts > 0.01f) {
+        g_gov.q_excess_j = gov_clampf(g_gov.q_excess_j * decay + (soc_watts - w_sustain) * dt_s, 0.0f, 48.0f);
+    } else {
+        g_gov.q_excess_j *= decay;
+    }
+    float dvfs_eff = (gpu_dvfs_ratio >= 0.5f) ? gpu_dvfs_ratio : 1.0f;
+    if (!g_gov.ema_init) {
+        g_gov.dvfs_fast = dvfs_eff;
+        g_gov.dvfs_slow = dvfs_eff;
+        g_gov.pclk_fast = pclk_ratio;
+        g_gov.pclk_slow = pclk_ratio;
+        g_gov.ema_init = 1u;
+    } else {
+        if (gpu_dvfs_ratio >= 0.5f) {
+            g_gov.dvfs_fast = 0.60f * g_gov.dvfs_fast + 0.40f * dvfs_eff;
+            g_gov.dvfs_slow = 0.92f * g_gov.dvfs_slow + 0.08f * dvfs_eff;
+        }
+        if (pclk_max_ghz > 0.1f) {
+            g_gov.pclk_fast = 0.60f * g_gov.pclk_fast + 0.40f * pclk_ratio;
+            g_gov.pclk_slow = 0.92f * g_gov.pclk_slow + 0.08f * pclk_ratio;
+        }
+    }
+    float j_term = gov_clampf((g_gov.q_excess_j - 10.0f) / 22.0f, 0.0f, 1.0f);
+    float d_term = (soc_watts > w_sustain)
+        ? gov_clampf(2.2f * fmaxf(0.0f, g_gov.dvfs_fast - g_gov.dvfs_slow - 0.08f) +
+                     2.8f * fmaxf(0.0f, g_gov.pclk_slow - g_gov.pclk_fast - 0.05f), 0.0f, 1.0f)
+        : 0.0f;
+    float therm_pressure = gov_clampf(fmaxf(j_term, 0.75f * j_term + 0.55f * d_term), 0.0f, 1.0f);
+    if (th == 0 && !survival && !t_gov_in_heartbeat && !fmv_eco) {
+        if (!g_gov.precool_active) {
+            if (therm_pressure >= 0.55f) {
+                g_gov.precool_hi_streak++;
+                if (g_gov.precool_hi_streak >= 2u) {
+                    g_gov.precool_active = 1u;
+                    g_gov.precool_hi_streak = 0u;
+                    g_gov.precool_lo_streak = 0u;
+                }
+            } else {
+                g_gov.precool_hi_streak = 0u;
+            }
+        } else {
+            if (therm_pressure <= 0.25f) {
+                g_gov.precool_lo_streak++;
+                if (g_gov.precool_lo_streak >= 4u) {
+                    g_gov.precool_active = 0u;
+                    g_gov.precool_hi_streak = 0u;
+                    g_gov.precool_lo_streak = 0u;
+                }
+            } else {
+                g_gov.precool_lo_streak = 0u;
+            }
+        }
+    } else if (th != 0 || survival) {
+        g_gov.precool_active = 0u;
+        g_gov.precool_hi_streak = 0u;
+        g_gov.precool_lo_streak = 0u;
+    }
+
     if (!g_gov.slew_init) {
         g_gov.drs_delta_pm = 0;
         g_gov.rt_delta_pct = 0;
@@ -1268,6 +1510,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int drs_cool_ok = (!t_gov_in_heartbeat) &&
                       (th == 0) &&
                       (lp == 0) &&
+                      (!g_gov.precool_active) &&
                       (s->acq_dem_delta == 0u) &&
                       (present_margin_ms >= 1.5f) &&
                       (target_fps <= 0.1f || fps >= 0.98f * target_fps) &&
@@ -1281,20 +1524,32 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         }
     }
 
-    // 1. drs_delta_pm in [-130..+70]: fast step-down <= 45/tick; 4 cool ticks before step-up <= 20/tick.
+    // 1. drs_delta_pm in [-130..+70]: fast step-down <= 45/tick (smooth <= 15/tick under th==0 precool); 4 cool ticks before step-up <= 20/tick.
     int32_t tgt_drs = (u[0] >= 0.0f) ? (int32_t)lroundf(u[0] * 70.0f) : (int32_t)lroundf(u[0] * 130.0f);
     tgt_drs = gov_clampi(tgt_drs, -130, 70);
+    if ((shield_flags & NX_GOV_SHIELD_PRE_RAMP) != 0u && gpu_busy > 0.68f) {
+        tgt_drs = gov_clampi(tgt_drs - 15, -130, 70);
+    }
+    int precool_drove_drs = 0;
     if (th >= 2) {
         if (tgt_drs > -60) tgt_drs = -60;
     } else if (th == 1 || gpu_dvfs_ratio >= 1.5f || present_margin_ms < 0.0f) {
         if (tgt_drs > 0) tgt_drs = 0;
+    } else if (g_gov.precool_active && !survival) {
+        g_gov.drs_up_cool_ticks = 0u;
+        int32_t precool_cap = -(int32_t)lroundf(36.0f * therm_pressure);
+        if (tgt_drs > precool_cap) {
+            tgt_drs = precool_cap;
+            precool_drove_drs = 1;
+        }
     }
     int32_t drs_out = g_gov.drs_delta_pm;
     if (survival) {
         drs_out = -130;
     } else if (tgt_drs < drs_out) {
         int32_t drop = drs_out - tgt_drs;
-        if (drop > 45) drop = 45;
+        int32_t max_drop = (precool_drove_drs && th == 0 && gpu_dvfs_ratio < 1.5f && present_margin_ms >= 0.0f) ? 15 : 45;
+        if (drop > max_drop) drop = max_drop;
         drs_out -= drop;
     } else if (tgt_drs > drs_out) {
         if (g_gov.drs_up_cool_ticks >= NX_GOV_DRS_UP_COOL_REQ) {
@@ -1412,9 +1667,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         rec_cap = 24;
     }
 
-    // 7. rail_flags bitmask.
+    // 7. rail_flags bitmask (strictly 5 bits 0x01..0x10).
     uint32_t rails = 0u;
-    if (gpu_busy > 0.72f || th >= 1 || u[3] > 0.25f) {
+    if (gpu_busy > 0.72f || th >= 1 || u[3] > 0.25f || g_gov.precool_active) {
         rails |= NX_GOV_RAIL_PREFER_ANE;
     }
     if (gpu_busy > 0.82f || (s->fg_120_active && present_margin_ms < 2.2f) || th >= 1) {
@@ -1426,7 +1681,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     if (th >= 2 || (s->avail_mb > 0u && s->avail_mb < 1638u) || lp) {
         rails |= NX_GOV_RAIL_NDVE_STEP_ASIDE;
     }
-    if (s->fg_ane_miss_delta > 1u || (s->avail_mb > 0u && s->avail_mb < 1843u) || th >= 2 || lp || burst_boost) {
+    if (s->fg_ane_miss_delta > 1u || (s->avail_mb > 0u && s->avail_mb < 1843u) || th >= 2 || lp || burst_boost ||
+        (shield_flags & NX_GOV_SHIELD_PRE_RAMP) != 0u) {
         rails |= NX_GOV_RAIL_PAUSE_TEX_ANE;
     }
     if (survival) {
@@ -1476,7 +1732,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         phase = NX_GOV_PHASE_THERMAL_PRECOOL;
     } else if (movie_on) {
         phase = NX_GOV_PHASE_FMV_VIDEO;
-    } else if (th >= 1 || drs_out <= -25) {
+    } else if (th >= 1 || drs_out <= -25 || g_gov.precool_active) {
         phase = NX_GOV_PHASE_THERMAL_PRECOOL;
     } else if (shield_flags != 0u) {
         phase = NX_GOV_PHASE_TRAVERSAL_BURST;
@@ -1515,6 +1771,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     // Atomic lock-free publication into 128 B dm_gov_ctrl_line_ (bump seq last with release).
     int32_t reward_q10 = (int32_t)lroundf(gov_clampf(reward, -16.0f, 16.0f) * 1024.0f);
     uint32_t norm_q10 = (uint32_t)lroundf(gov_clampf(online_norm * 1024.0f, 0.0f, 65535.0f));
+    uint32_t ah_cadence = (th >= 1 || g_gov.precool_active || fmv_eco || survival ||
+                           s->fg_120_active || shield_flags != 0u ||
+                           gpu_busy > 0.60f || soc_watts > 4.0f) ? 4u : 2u;
+    int32_t therm_p_q10 = (int32_t)lroundf(gov_clampf(therm_pressure * 1024.0f, 0.0f, 1024.0f));
     g_gov.pub_seq++;
 
     atomic_store_explicit(&dm_gov_ctrl_line_.spin_q8, spin_out, memory_order_relaxed);
@@ -1542,6 +1802,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     atomic_store_explicit(&dm_gov_ctrl_line_.edr_cap_q8, edr_cap, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.ane_admit_mask, admit, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.heartbeats, g_gov.heartbeats, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.pre_ramps, g_gov.pre_ramps, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, ah_cadence, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, cur_bucket, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, therm_p_q10, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 1u, memory_order_release);
     atomic_store_explicit(&dm_gov_ctrl_line_.seq, g_gov.pub_seq, memory_order_release);
 

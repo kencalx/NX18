@@ -21,6 +21,16 @@
 #define DM_COPY_BIG_WEAK_DEFINED 1
 __attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
 #endif
+#ifndef DM_FAST_NV12_TO_RGBA_WEAK_DEFINED
+#define DM_FAST_NV12_TO_RGBA_WEAK_DEFINED 1
+__attribute__((weak)) int dm_fast_nv12_to_rgba_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                                                   const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                                                   const int32_t coeffs[6]) {
+    (void)dst_rgba; (void)dst_stride; (void)y_plane; (void)y_stride;
+    (void)uv_plane; (void)uv_stride; (void)width; (void)height; (void)coeffs;
+    return 0;
+}
+#endif
 #ifndef DM_GUEST_AS_CONTAINS_DEFINED
 #define DM_GUEST_AS_CONTAINS_DEFINED 1
 __attribute__((weak)) int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
@@ -538,8 +548,14 @@ void md_rgba_strided(const vpx_image_t *im, uint8_t *dst, int w, int h, size_t d
             for (int x = 0; x < w; x++) memcpy(row + (size_t)x * 4, &blk, 4);
         }
     }
-    #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
     int nv12 = im->fmt == VPX_IMG_FMT_NV12;
+    if (nv12 && cw >= 64 && ch >= 2 && (size_t)cw * (size_t)ch >= 4096u && im->stride[0] > 0 && im->stride[1] > 0) {
+        const int32_t coeffs[6] = { Y, RV, GU, GV, BU, y0 };
+        if (dm_fast_nv12_to_rgba_try(dst, dst_stride, im->planes[0], (size_t)im->stride[0],
+                                     im->planes[1], (size_t)im->stride[1], (uint32_t)cw, (uint32_t)ch, coeffs))
+            return;
+    }
+    #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
     const uint8_t *pv_base = nv12 ? im->planes[1] + 1 : im->planes[2];
     int sv = nv12 ? im->stride[1] : im->stride[2];
     int cs = nv12 ? 2 : 1;
@@ -1422,6 +1438,12 @@ static void md_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t nbytes) {
         dst[k + 3] = src[k + 3];
     }
 }
+#ifndef DM_FAST_SWIZZLE_RB_U8_WEAK_DEFINED
+#define DM_FAST_SWIZZLE_RB_U8_WEAK_DEFINED 1
+__attribute__((weak)) void dm_fast_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t npixels) {
+    md_swizzle_rb_u8(dst, src, npixels * 4u);
+}
+#endif
 static int md_out_tex(mdec_t *d, int i, void *buf) {
     // SDK 4's Buffer has no sync object (Dark Souls Remastered's subsdk0 exports no GetNvnSync): the game reads the texture once GetOutputBuffer returns, which the CPU write already satisfies
     static int sync_looked; if (!sync_looked) { G.nvn_sync = guest_sym("_ZNK5movie6Buffer10GetNvnSyncEv"); sync_looked = 1; }
@@ -1439,7 +1461,7 @@ static int md_out_tex(mdec_t *d, int i, void *buf) {
         if (bgr) {   // into a copy: the slot's picture stays RGBA for another GetOutputBuffer of the same slot
             size_t n = (size_t)d->w * h * 4;
             if (d->bgra_cap < n) { uint8_t *nb = malloc(n); if (!nb) return 0x100b; free(d->bgra); d->bgra = nb; d->bgra_cap = n; }
-            md_swizzle_rb_u8(d->bgra, src, n);
+            dm_fast_swizzle_rb_u8(d->bgra, src, (size_t)d->w * (size_t)h);
             src = d->bgra;
         }
         nvn_host_write_texture(tex, src, w, h, (size_t)d->w * 4, NULL, NULL);

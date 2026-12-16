@@ -33,6 +33,9 @@ RUN_GUARDED = {
     'dm_ssve_zero_sparse': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_has_nonfinite': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_deswizzle_gobs': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_deswizzle_gobs_sw2': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_swizzle_rb_u8': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_nv12_to_rgba': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
 }
 
 

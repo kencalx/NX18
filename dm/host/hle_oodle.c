@@ -302,6 +302,7 @@ static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scr
     else if (!g_dec.oodle) got = lzd_run(c, cl, r, rl, scratch, scratch_n);
     else got = g_dec.oodle(c, cl, r, rl, !legacy_lzna, 0, 0, NULL, 0, NULL, NULL, scratch, scratch_n, 3);   // ZIP CRC is checked by its reader
     if (got >= (256 << 10)) dm_gov_note_zstd_read((uint64_t)got);
+    else if (got >= (32 << 10)) dm_gov_note_streaming_bytes((uint64_t)got);
     return got;
 }
 

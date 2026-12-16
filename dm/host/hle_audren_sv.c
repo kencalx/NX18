@@ -20,6 +20,9 @@
 #include "dm_spin.h"
 #include <math.h>
 #include <stdatomic.h>
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+#include <Accelerate/Accelerate.h>
+#endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -53,6 +56,14 @@ typedef struct {
     int32_t pos; double frac;
     int16_t h1, h2;
     float cur[6];
+    uint8_t bq_raw[24];
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    vDSP_biquad_Setup bq_setup;
+    int bq_nsec;
+    float bq_delay[6][6];
+#else
+    float bq_state[6][2][4];
+#endif
 } sv_voice;
 typedef struct {
     pthread_mutex_t mu;
@@ -72,6 +83,7 @@ typedef struct {
     int16_t pcm[NBUF][FRAME_MAX * 3 * 2]; aout_buf bufs[NBUF];
 } sv_rnd;
 
+static int16_t rd16s(const uint8_t *p) { int16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static float rdf(const uint8_t *p) { float v; memcpy(&v, p, 4); return v; }
@@ -156,6 +168,10 @@ static int mix_index(sv_rnd *r, uint32_t id) {
     return -1;
 }
 static inline void sv_voice_mix_add(float *o, const float *src, float g, int S) {
+    if (S <= 0) return;
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    vDSP_vsma(src, 1, &g, o, 1, o, 1, (vDSP_Length)S);
+#else
     int s = 0;
 #if defined(__aarch64__)
     for (; s + 8 <= S; s += 8) {
@@ -166,6 +182,136 @@ static inline void sv_voice_mix_add(float *o, const float *src, float g, int S) 
         vst1q_f32(o + s, vfmaq_n_f32(vld1q_f32(o + s), vld1q_f32(src + s), g));
 #endif
     for (; s < S; s++) o[s] += src[s] * g;
+#endif
+}
+static inline void sv_voice_mix_add_ramp(float *o, const float *src, float g0, float g1, int S) {
+    if (S <= 0) return;
+    if (g1 == g0) { sv_voice_mix_add(o, src, g0, S); return; }
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    float ramp[FRAME_MAX];
+    float step = (g1 - g0) / (float)S;
+    int off = 0;
+    while (off < S) {
+        int chunk = S - off;
+        if (chunk > FRAME_MAX) chunk = FRAME_MAX;
+        float start = g0 + step * (float)off;
+        vDSP_vramp(&start, &step, ramp, 1, (vDSP_Length)chunk);
+        vDSP_vma(src + off, 1, ramp, 1, o + off, 1, o + off, 1, (vDSP_Length)chunk);
+        off += chunk;
+    }
+#else
+    float step = (g1 - g0) / (float)S;
+    for (int s = 0; s < S; s++) o[s] += src[s] * (g0 + step * (float)s);
+#endif
+}
+static void sv_voice_bq_reset_state(sv_voice *v) {
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    memset(v->bq_delay, 0, sizeof v->bq_delay);
+#else
+    memset(v->bq_state, 0, sizeof v->bq_state);
+#endif
+}
+static void sv_voice_bq_destroy(sv_voice *v) {
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    if (v->bq_setup) { vDSP_biquad_DestroySetup(v->bq_setup); v->bq_setup = NULL; }
+    v->bq_nsec = 0;
+#endif
+    sv_voice_bq_reset_state(v);
+    memset(v->bq_raw, 0, sizeof v->bq_raw);
+}
+static inline int sv_biquad_stage_active(const uint8_t *bp) {
+    if (!bp[0]) return 0;
+    int16_t b0 = rd16s(bp + 2), b1 = rd16s(bp + 4), b2 = rd16s(bp + 6);
+    int16_t a1 = rd16s(bp + 8), a2 = rd16s(bp + 10);
+    if (b0 == 16384 && b1 == 0 && b2 == 0 && a1 == 0 && a2 == 0) return 0;
+    return 1;
+}
+// Switch REV2+ per-voice 2-stage biquad IIR filter (V_IN + 0x24 / + 0x30):
+//   BiquadFilterParameter (12 B): +0x00 enable (u8), +0x02 b0, +0x04 b1, +0x06 b2, +0x08 a1, +0x0a a2 (s16 Q14)
+//   y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] + a1*y[n-1] + a2*y[n-2]
+//   (vDSP_biquad uses -a1*y[n-1] - a2*y[n-2], so a1 and a2 are negated when creating vDSP_biquad_Setup).
+static void sv_voice_apply_biquad(sv_voice *v, float vbuf[6][FRAME_MAX], int nch, const uint8_t ch_used[6], int count) {
+    if (count <= 0) return;
+    const uint8_t *bp0 = v->p + 0x24, *bp1 = v->p + 0x30;
+    int act0 = sv_biquad_stage_active(bp0), act1 = sv_biquad_stage_active(bp1);
+    if (!act0 && !act1) {
+        if (v->bq_raw[0] || v->bq_raw[12]) {
+            sv_voice_bq_reset_state(v);
+            memcpy(v->bq_raw, bp0, 24);
+        }
+        return;
+    }
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    if (!v->bq_setup || memcmp(v->bq_raw, bp0, 24) != 0) {
+        int m = 0;
+        double co[10];
+        int prev_act0 = sv_biquad_stage_active(v->bq_raw);
+        int prev_act1 = sv_biquad_stage_active(v->bq_raw + 12);
+        for (int st = 0; st < 2; st++) {
+            if (!(st == 0 ? act0 : act1)) continue;
+            const uint8_t *bp = st == 0 ? bp0 : bp1;
+            co[5 * m + 0] = (double)rd16s(bp + 2) * (1.0 / 16384.0);
+            co[5 * m + 1] = (double)rd16s(bp + 4) * (1.0 / 16384.0);
+            co[5 * m + 2] = (double)rd16s(bp + 6) * (1.0 / 16384.0);
+            co[5 * m + 3] = -(double)rd16s(bp + 8) * (1.0 / 16384.0);
+            co[5 * m + 4] = -(double)rd16s(bp + 10) * (1.0 / 16384.0);
+            m++;
+        }
+        if (v->bq_nsec != m || (!prev_act0 && act0) || (!prev_act1 && act1)) sv_voice_bq_reset_state(v);
+        if (v->bq_setup) vDSP_biquad_DestroySetup(v->bq_setup);
+        v->bq_setup = vDSP_biquad_CreateSetup(co, (vDSP_Length)m);
+        v->bq_nsec = m;
+        memcpy(v->bq_raw, bp0, 24);
+    }
+    if (v->bq_setup) {
+        int dlen = 2 * v->bq_nsec + 2;
+        for (int c = 0; c < nch; c++) {
+            if (!ch_used[c]) continue;
+            vDSP_biquad(v->bq_setup, v->bq_delay[c], vbuf[c], 1, vbuf[c], 1, (vDSP_Length)count);
+            int bad = 0;
+            for (int d = 0; d < dlen; d++) if (!isfinite(v->bq_delay[c][d])) { bad = 1; break; }
+            if (bad) {
+                memset(v->bq_delay[c], 0, sizeof v->bq_delay[c]);
+                for (int s = 0; s < count; s++) if (!isfinite(vbuf[c][s])) vbuf[c][s] = 0.0f;
+            }
+        }
+    }
+#else
+    for (int st = 0; st < 2; st++) {
+        int act = st == 0 ? act0 : act1;
+        int prev_act = sv_biquad_stage_active(v->bq_raw + st * 12);
+        if (!act) {
+            if (prev_act) for (int c = 0; c < 6; c++) memset(v->bq_state[c][st], 0, sizeof v->bq_state[c][st]);
+            continue;
+        }
+        if (!prev_act) for (int c = 0; c < 6; c++) memset(v->bq_state[c][st], 0, sizeof v->bq_state[c][st]);
+        const uint8_t *bp = st == 0 ? bp0 : bp1;
+        float b0 = (float)rd16s(bp + 2) * (1.0f / 16384.0f);
+        float b1 = (float)rd16s(bp + 4) * (1.0f / 16384.0f);
+        float b2 = (float)rd16s(bp + 6) * (1.0f / 16384.0f);
+        float a1 = (float)rd16s(bp + 8) * (1.0f / 16384.0f);
+        float a2 = (float)rd16s(bp + 10) * (1.0f / 16384.0f);
+        for (int c = 0; c < nch; c++) {
+            if (!ch_used[c]) continue;
+            float *stp = v->bq_state[c][st];
+            float x1 = stp[0], x2 = stp[1], y1 = stp[2], y2 = stp[3];
+            float *buf = vbuf[c];
+            for (int s = 0; s < count; s++) {
+                float x = buf[s];
+                float y = b0 * x + b1 * x1 + b2 * x2 + a1 * y1 + a2 * y2;
+                x2 = x1; x1 = x; y2 = y1; y1 = y;
+                buf[s] = y;
+            }
+            if (!isfinite(x1) || !isfinite(x2) || !isfinite(y1) || !isfinite(y2)) {
+                stp[0] = stp[1] = stp[2] = stp[3] = 0.0f;
+                for (int s = 0; s < count; s++) if (!isfinite(buf[s])) buf[s] = 0.0f;
+            } else {
+                stp[0] = x1; stp[1] = x2; stp[2] = y1; stp[3] = y2;
+            }
+        }
+    }
+    memcpy(v->bq_raw, bp0, 24);
+#endif
 }
 static void sv_voice_render(sv_rnd *r, sv_voice *v) {
     if (!v->inuse || v->state != 0) return;
@@ -173,7 +319,6 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
     if (fmt != 1 && fmt != 2 && fmt != 6) { sv_red(r, 0, "a voice sample format other than PCM8, PCM16 and ADPCM is silent", fmt); return; }
     if (nch < 1 || nch > 6 || (fmt == 6 && nch != 1)) { sv_red(r, 1, "a voice channel count the renderer does not take is silent", nch); return; }
     if (rd32(v->p + 0x5c) != 0xffffffffu) sv_red(r, 2, "a voice sends to a splitter, which the host does not follow", (int)rd32(v->p + 0x5c));
-    if (v->p[0x24] || v->p[0x30]) sv_red(r, 3, "a voice biquad filter is not applied", v->p[0x24] + v->p[0x30]);
     int m = mix_index(r, rd32(v->p + 0x58));
     if (m < 0) return;
     int dn = (int)rd32(r->mix + (size_t)m * MIX_IN + 8); if (dn < 0) dn = 0; if (dn > MIXBUF) dn = MIXBUF;
@@ -208,12 +353,69 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
         return;
     }
     int count = 0;
-    for (int s = 0; s < S; s++) {
-        for (int c = 0; c < nch; c++) if (ch_used[c]) r->vbuf[c][s] = v->cur[c];
-        count = s + 1;
-        for (v->frac += step; v->frac >= 1; v->frac -= 1) if (!sv_step(r, v)) goto mix_voice;
+    if ((fmt == 1 || fmt == 2) && step == 1.0 && v->frac == 0.0) {
+        int s = 0;
+        while (s < S) {
+            const uint8_t *wb = wb_of(v, v->idx);
+            const uint8_t *buf = (const uint8_t *)(uintptr_t)rd64(wb);
+            uint64_t size = rd64(wb + 8);
+            int32_t en = (int32_t)rd32(wb + 0x14);
+            uint64_t bytes = fmt == 1 ? 1u : 2u;
+            uint64_t frame_bytes = (uint64_t)nch * bytes;
+            uint64_t max_frames = (buf && frame_bytes) ? (size / frame_bytes) : 0u;
+            int run = 0;
+            if (v->pos >= 0 && v->pos < en && (uint64_t)v->pos < max_frames && (fmt == 1 || (((uintptr_t)buf) & 1u) == 0u)) {
+                int rem_f = S - s;
+                int32_t rem_wb = en - v->pos;
+                uint64_t rem_buf = max_frames - (uint64_t)v->pos;
+                run = rem_f;
+                if ((uint64_t)rem_wb < (uint64_t)run) run = (int)rem_wb;
+                if (rem_buf < (uint64_t)run) run = (int)rem_buf;
+            }
+            if (run > 0) {
+                size_t base_elem = (size_t)v->pos * (size_t)nch;
+                for (int c = 0; c < nch; c++) {
+                    if (!ch_used[c]) continue;
+                    float *dst = r->vbuf[c] + s;
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+                    if (fmt == 2) {
+                        vDSP_vflt16((const void *)((const int16_t *)buf + base_elem + (size_t)c), (vDSP_Stride)nch, dst, 1, (vDSP_Length)run);
+                    } else {
+                        const float sc = 256.0f;
+                        vDSP_vflt8((const void *)(buf + base_elem + (size_t)c), (vDSP_Stride)nch, dst, 1, (vDSP_Length)run);
+                        vDSP_vsmul(dst, 1, &sc, dst, 1, (vDSP_Length)run);
+                    }
+#else
+                    if (fmt == 2) {
+                        const int16_t *p16 = (const int16_t *)buf + base_elem + (size_t)c;
+                        for (int i = 0; i < run; i++) dst[i] = (float)p16[(size_t)i * (size_t)nch];
+                    } else {
+                        const int8_t *p8 = (const int8_t *)buf + base_elem + (size_t)c;
+                        for (int i = 0; i < run; i++) dst[i] = (float)p8[(size_t)i * (size_t)nch] * 256.0f;
+                    }
+#endif
+                }
+                s += run;
+                count = s;
+                v->pos += run - 1;
+                v->played += (uint64_t)(run - 1);
+                if (!sv_step(r, v)) goto mix_voice;
+            } else {
+                for (int c = 0; c < nch; c++) if (ch_used[c]) r->vbuf[c][s] = v->cur[c];
+                s++;
+                count = s;
+                if (!sv_step(r, v)) goto mix_voice;
+            }
+        }
+    } else {
+        for (int s = 0; s < S; s++) {
+            for (int c = 0; c < nch; c++) if (ch_used[c]) r->vbuf[c][s] = v->cur[c];
+            count = s + 1;
+            for (v->frac += step; v->frac >= 1; v->frac -= 1) if (!sv_step(r, v)) goto mix_voice;
+        }
     }
 mix_voice:
+    if (count > 0) sv_voice_apply_biquad(v, r->vbuf, nch, ch_used, count);
     for (int k = 0; k < nsends; k++)
         sv_voice_mix_add(mb_of(r, m, sends[k].j), r->vbuf[sends[k].c], sends[k].g, count);
 }
@@ -221,6 +423,19 @@ mix_voice:
 // ---------- effects, mixes, sink ----------
 static inline void sv_mix_add(float *o, const float *src, float g, int S) {
 #pragma STDC FP_CONTRACT OFF
+    if (S <= 0) return;
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+    // 0-ULP strict non-FMA and in-place (o == src) safe: separate vDSP_vsmul -> vDSP_vadd (no fused multiply-add).
+    float tmp[FRAME_MAX];
+    int off = 0;
+    while (off < S) {
+        int chunk = S - off;
+        if (chunk > FRAME_MAX) chunk = FRAME_MAX;
+        vDSP_vsmul(src + off, 1, &g, tmp, 1, (vDSP_Length)chunk);
+        vDSP_vadd(o + off, 1, tmp, 1, o + off, 1, (vDSP_Length)chunk);
+        off += chunk;
+    }
+#else
     int s = 0;
 #if defined(__aarch64__)
     const float32x4_t vg = vdupq_n_f32(g);
@@ -234,6 +449,7 @@ static inline void sv_mix_add(float *o, const float *src, float g, int S) {
         vst1q_f32(o + s, vaddq_f32(vld1q_f32(o + s), vmulq_f32(vld1q_f32(src + s), vg)));
 #endif
     for (; s < S; s++) o[s] += src[s] * g;
+#endif
 }
 // The DSP side of an Aux buffer: its own read and write offsets at +0x40 / +0x44 of the info (the game's at +0 / +4: nn::audio::ReadAuxBuffer, sdk+0x1595bc), samples as int32
 static void aux_write(uint8_t *info, int32_t *ring, uint32_t cap, const float *src, int n, uint32_t at, uint32_t advance) {
@@ -276,12 +492,16 @@ static void aux_read(uint8_t *info, const int32_t *ring, uint32_t cap, float *ds
         uint32_t avail = cap - rpos;
         int span = (uint32_t)rem < avail ? rem : (int)avail;
         const int32_t *src = ring + rpos;
+#if defined(__APPLE__) && defined(DM_ACCELERATE)
+        vDSP_vflt32((const void *)src, 1, dst, 1, (vDSP_Length)span);
+#else
         int i = 0;
 #if defined(__aarch64__)
         for (; i + 4 <= span; i += 4)
             vst1q_f32(dst + i, vcvtq_f32_s32(vld1q_s32(src + i)));
 #endif
         for (; i < span; i++) dst[i] = (float)src[i];
+#endif
         dst += span;
         rem -= span;
         rpos += (uint32_t)span;
@@ -475,8 +695,8 @@ static Result sv_update(sv_rnd *r, const uint8_t *in, size_t in_len, uint8_t *ou
     if (sk) memcpy(r->sink, sks, sk);
     for (int i = 0; i < nvo; i++) {
         const uint8_t *p = vos + (size_t)i * V_IN; sv_voice *v = &r->voice[i];
-        if (!p[9]) { v->inuse = 0; continue; }
-        if (p[8] || !v->inuse) { memset(v, 0, sizeof *v); v->state = 1; }   // a new voice starts from its first wave buffer slot, nothing played
+        if (!p[9]) { if (v->inuse) sv_voice_bq_destroy(v); v->inuse = 0; continue; }
+        if (p[8] || !v->inuse) { sv_voice_bq_destroy(v); memset(v, 0, sizeof *v); v->state = 1; }   // a new voice starts from its first wave buffer slot, nothing played
         v->inuse = 1;
         memcpy(v->p, p, V_IN);
         for (int k = 0; k < 4; k++) if (!wb_of(v, k)[0x1a]) { v->valid[k] = 1; if (k == v->idx) v->have = 0; }   // appended since the last update
@@ -485,10 +705,11 @@ static Result sv_update(sv_rnd *r, const uint8_t *in, size_t in_len, uint8_t *ou
         if (st == 1 && v->state != 1) {   // stopped: every queued wave buffer is consumed, the played count starts over
             for (int k = 0; k < 4 && v->valid[v->idx]; k++) sv_consume(v);   // in ring order from the one playing: the next slot is where the client appends next
             v->played = 0; v->have = 0; v->h1 = v->h2 = 0;
+            sv_voice_bq_reset_state(v);
         }
         v->state = st;
     }
-    for (int i = nvo; i < r->nvoice; i++) r->voice[i].inuse = 0;
+    for (int i = nvo; i < r->nvoice; i++) { if (r->voice[i].inuse) sv_voice_bq_destroy(&r->voice[i]); r->voice[i].inuse = 0; }
     // The answer, in the client's order: memory pools (a requested attach is attached, a requested detach detached), voices, effects (3 enabled, 4 disabled), sinks, performance, behaviour
     memset(out, 0, need);
     wr32(out, rd32(in)); wr32(out + 4, BEH_OUT); wr32(out + 8, (uint32_t)nmp * MP_OUT); wr32(out + 0xc, (uint32_t)nvo * V_OUT); wr32(out + 0x14, (uint32_t)nfx * FX_OUT);
@@ -583,6 +804,7 @@ static void sv_close(void *ctx) {
     if (r->ev_r) { hle_close_handle(r->ev_r); r->ev_r = 0; }
     if (r->ev_w) { hle_close_handle(r->ev_w); r->ev_w = 0; }
     LOG("audren:u: renderer closed after %llu frames", (unsigned long long)atomic_load(&r->frames));
+    if (r->voice) { for (int i = 0; i < r->nvoice; i++) sv_voice_bq_destroy(&r->voice[i]); }
     free(r->voice); free(r->cr); free(r->fx); free(r->mix); free(r->sink); free(r->mb);
     pthread_mutex_destroy(&r->mu); free(r);
 }

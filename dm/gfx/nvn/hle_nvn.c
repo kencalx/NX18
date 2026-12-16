@@ -4238,11 +4238,16 @@ static void bowser_log_tick(uint64_t t) {
     uint32_t ph  = atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed);
     uint32_t hb  = atomic_load_explicit(&dm_gov_ctrl_line_.heartbeats, memory_order_relaxed);
     uint32_t adm = atomic_load_explicit(&dm_gov_ctrl_line_.ane_admit_mask, memory_order_relaxed);
-    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x) ph=%u hb=%u adm=0x%x",
+    uint32_t pr  = atomic_load_explicit(&dm_gov_ctrl_line_.pre_ramps, memory_order_relaxed);
+    uint32_t ahc = dm_gov_autohdr_cadence();
+    uint32_t bkt = atomic_load_explicit(&dm_gov_ctrl_line_.scene_bucket, memory_order_relaxed);
+    int32_t  tp  = atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed);
+    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x) ph=%u hb=%u adm=0x%x pr=%u ahc=%u bkt=%u tp=%d",
         (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
         (int)spn, (int)drs, (int)rt, (unsigned)rls, (unsigned)trm, (unsigned)rbk,
         (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)shf, (unsigned)sh,
-        (unsigned)ph, (unsigned)hb, (unsigned)adm);
+        (unsigned)ph, (unsigned)hb, (unsigned)adm,
+        (unsigned)pr, (unsigned)ahc, (unsigned)bkt, (int)tp);
 }
 static int drs_gpu_wanted(void);
 static int clock_kick_wanted(void) {
@@ -4269,14 +4274,17 @@ static int gpu_probe_wanted(void) {
         else env = (strcmp(e, "0") != 0 && strcmp(e, "off") != 0) ? 1 : 0;
     }
     if (env >= 0) return env;
-    return hle_diag_on() || dm_power_detail_on() || clock_kick_wanted() || clock_rescue_wanted() || drs_gpu_wanted();
+    if (hle_diag_on() || dm_power_detail_on() || clock_kick_wanted() || clock_rescue_wanted() || drs_gpu_wanted()) return 1;
+    return dm_gov_tick_250ms ? 2 : 0;
 }
 static void power_tick(uint64_t frame) {
     vitals_tick();   // its own window and gate (Vitals or the in-game menu), whatever the power detail
     uint64_t t = now_ns();
     bowser_log_tick(t);
     { static uint64_t pt0;
-      if (!pt0 || t - pt0 >= 1000000000ull) { pt0 = t; if (gpu_probe_wanted()) mtl_gpu_probe_tick(); } }   // decoupled from DM_POWER_DETAIL: feeds active consumers or diagnostics once per second
+      int pw = gpu_probe_wanted();
+      uint64_t iv = (pw == 2 && dm_gov_is_cold_sleeping()) ? 4000000000ull : 1000000000ull;
+      if (pw && (!pt0 || t < pt0 || t - pt0 >= iv)) { pt0 = t; mtl_gpu_probe_tick(); } }   // decoupled from DM_POWER_DETAIL: feeds active consumers/Bowser at 1 Hz (4 s while cold-sleeping)
     if (!dm_power_detail_on()) return;
     static uint64_t t0, f0, c0, d0; static nvn_pd p0; static int ok0;
     uint64_t chk = atomic_load_explicit(&g_acq_chk, memory_order_relaxed), dem = atomic_load_explicit(&g_acq_dem, memory_order_relaxed);
@@ -4582,6 +4590,27 @@ static void lean_summary(uint64_t frame, int force) {
     double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : -1;
     LOG("[nvn] summary at %.0f s, frame %llu: %.1f fps, p99 %.2f ms, dropped %u; footprint %.0f MiB; thermal %d",
         elapsed, (unsigned long long)frame, fps, p99_out, drop_out, fp, dm_thermal_now());
+    if (&dm_gov_ctrl_line_) {
+        uint32_t ev = atomic_load_explicit(&dm_gov_ctrl_line_.evals, memory_order_relaxed);
+        if (ev > 0u) {
+            uint32_t ane = atomic_load_explicit(&dm_gov_ctrl_line_.ane_evals, memory_order_relaxed);
+            uint32_t cpu = atomic_load_explicit(&dm_gov_ctrl_line_.cpu_evals, memory_order_relaxed);
+            uint32_t slp = atomic_load_explicit(&dm_gov_ctrl_line_.cold_evals, memory_order_relaxed);
+            uint32_t ph  = atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed);
+            uint32_t pr  = atomic_load_explicit(&dm_gov_ctrl_line_.pre_ramps, memory_order_relaxed);
+            uint32_t sh  = atomic_load_explicit(&dm_gov_ctrl_line_.shields_fired, memory_order_relaxed);
+            uint32_t trm = atomic_load_explicit(&dm_gov_ctrl_line_.trims_fired, memory_order_relaxed);
+            uint32_t rbk = atomic_load_explicit(&dm_gov_ctrl_line_.rollbacks, memory_order_relaxed);
+            uint32_t ahc = dm_gov_autohdr_cadence();
+            int32_t  rq  = atomic_load_explicit(&dm_gov_ctrl_line_.reward_q10, memory_order_relaxed);
+            uint32_t wq  = atomic_load_explicit(&dm_gov_ctrl_line_.online_norm_q10, memory_order_relaxed);
+            uint32_t adm = atomic_load_explicit(&dm_gov_ctrl_line_.ane_admit_mask, memory_order_relaxed);
+            LOG("[bowser] summary at %.0f s: evals=%u(ane=%u cpu=%u sleep=%u) ph=%u pr=%u sh=%u trims=%u rb=%u ahc=1/%u r=%+.2f w=%.3f adm=0x%x",
+                elapsed, (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
+                (unsigned)ph, (unsigned)pr, (unsigned)sh, (unsigned)trm, (unsigned)rbk,
+                (unsigned)ahc, (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)adm);
+        }
+    }
 }
 // DM_SLOWFRAME=1 (test switch, read over the log port on a real device): per-frame timings are first stored in a ring of the last 16 frames; dropped frames are judged 8 frames late (GPU / on-screen present times are back by then),
 // and only for dropped frames is one line "[slowframe]\t<frame number>\t@<name>=<value>..." written to the log, plus one denominator line every 300 frames. No per-frame file is written: the log tee fsyncs every line, and writing line by line would disturb the readings
@@ -5732,10 +5761,15 @@ static double gov_current_scale(int stub, int level, int nl) {
     }
     return drs_scale_f(g_drs.floor);
 }
+static uint64_t g_gov_last_pub_ns;
+static uint64_t g_gov_pub_b0, g_gov_pub_f0;
+static nvn_pd g_gov_pub_p0;
+static int g_gov_pub_ok0;
 static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
                                const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
                                double fps, double tgt, double drs_sc) {
     if (!dm_gov_tick_250ms) return;
+    g_gov_last_pub_ns = now;
     static int tid_sent;
     if (!tid_sent) {
         tid_sent = 1;
@@ -5807,6 +5841,34 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     dm_gov_note_movie_active(dm_movie_playing() ? 1u : 0u);
     dm_gov_tick_250ms(&samp);
 }
+static void gov_early_pre_ramp_tick(uint64_t frame) {
+    if (!&dm_gov_telem_line_ || !dm_gov_tick_250ms) return;
+    if (__builtin_expect(atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) == 0u, 1)) return;
+    static uint64_t last_early_ns;
+    uint64_t t = now_ns();
+    if (g_gov_last_pub_ns && t >= g_gov_last_pub_ns && (t - g_gov_last_pub_ns) < 62500000ull) return;
+    if (last_early_ns && t >= last_early_ns && (t - last_early_ns) < 500000000ull) return;
+    last_early_ns = t;
+    uint64_t dt_ns = (g_gov_last_pub_ns && t > g_gov_last_pub_ns && (t - g_gov_last_pub_ns) <= NVN_DRS_GAP_NS)
+                     ? (t - g_gov_last_pub_ns) : 250000000ull;
+    uint64_t b = mtl_gpu_busy_ns();
+    double busy = (g_gov_last_pub_ns && b >= g_gov_pub_b0 && dt_ns > 0)
+                  ? (double)(b - g_gov_pub_b0) / (double)dt_ns : 0.0;
+    nvn_pd p;
+    int ok = nvn_pd_read(&p);
+    double pclk = 0.0;
+    if (ok && g_gov_pub_ok0) {
+        uint64_t pc = nvn_pd_d(g_gov_pub_p0.pcycles, p.pcycles);
+        uint64_t pn = nvn_pd_d(g_gov_pub_p0.pcpu_ns, p.pcpu_ns);
+        if (pn > 1000000) pclk = (double)pc / (double)pn;
+    }
+    double fps = (g_gov_last_pub_ns && frame >= g_gov_pub_f0 && dt_ns > 0)
+                 ? (double)(frame - g_gov_pub_f0) * 1e9 / (double)dt_ns : drs_target_fps();
+    double tgt = drs_target_fps();
+    double ratio = gov_gpu_probe_ratio();
+    gov_sample_publish(t, busy, ratio, pclk, g_drs.clk_max, &g_gov_pub_p0, &p, ok && g_gov_pub_ok0, dt_ns, fps, tgt, gov_current_scale(0, 0, 0));
+    g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
+}
 static void drs_gpu_tick(uint64_t frame) {
     const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
     if (!stub && !DM_GAME_DRS_GPU_SCALE) return;
@@ -5836,6 +5898,7 @@ static void drs_gpu_tick(uint64_t frame) {
         int level = stub ? (int)dr_u32(0x204) : g_drs.floor, nl = stub ? (int)dr_u32(0x294) : DRS_SCALE_LEVELS, was = g_drs.floor;
         gov_sample_publish(t, busy, ratio, pclk, pclk > g_drs.clk_max ? pclk : g_drs.clk_max, &p0, &p, ok && ok0, t - t0, fps, tgt, gov_current_scale(stub, level, nl));
         g_gov_last_drs_ns = t;
+        g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
         g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
         if (!g_drs_target_pinned && dm_gov_is_precooling()) g_drs.gpu_room = 0;
         char why[160];
@@ -5896,6 +5959,7 @@ void nvn_heat_tick(uint64_t presents) {
                     double tgt = drs_target_fps();
                     double ratio = gov_gpu_probe_ratio();
                     gov_sample_publish(t, busy, ratio, pclk, g_drs.clk_max, &fb_p0, &p, ok && fb_ok0, dt_ns, fps, tgt, gov_current_scale(0, 0, 0));
+                    g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = presents;
                     fb_active = 1;
                 }
                 fb_t0 = t; fb_b0 = b; fb_p0 = p; fb_ok0 = ok; fb_f0 = presents;
@@ -6078,6 +6142,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     dm_state_env_tick(o->presents);   // a preset's switch the stubs read (a game switch: loader.c ENV rows of a state or switch page, state_env_apply) applies while the game runs
     int c = fps_step_cap();
     dr_tick();
+    gov_early_pre_ramp_tick(o->presents);
     drs_gpu_tick(o->presents);   // GPU headroom under the game's dynamic resolution (DM_DRS_GPU_TARGET)
     if (dm_fps_state) { static int was; int th = 0; if (c != was) {
         const char *why = c == 30 && was > 30 ? (movie_30() ? " (movie playing)" : (th = thermal_capped()) & CAP_HEAT ? " (thermal state serious)" : th ? " (Low Power Mode)" : nvn_fstep_target(dm_fps_state) > 30 ? " (40 fps not shown here: the line above)" : "")
@@ -6177,7 +6242,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
         pl = l; pst = st; pf = fu; pudc = udc;
         static uint64_t pae, par, pap; uint64_t ae_, ar_, ap_; mtl_args_stats(&ae_, &ar_, &ap_);
-        trow(f, "@args_enc", (double)(ae_ - pae)); trow(f, "@args_reuse", (double)(ar_ - par)); trow(f, "@args_patch", (double)(ap_ - pap)); pae = ae_; par = ar_; pap = ap_;
+        uint64_t f_args_enc = ae_ >= pae ? ae_ - pae : 0;
+        trow(f, "@args_enc", (double)f_args_enc); trow(f, "@args_reuse", (double)(ar_ - par)); trow(f, "@args_patch", (double)(ap_ - pap)); pae = ae_; par = ar_; pap = ap_;
         static uint64_t pax; uint64_t ax_ = mtl_args_xpass_stat(); trow(f, "@args_xpass", (double)(ax_ - pax)); pax = ax_;   // of reuse and patch, those across passes or programs
         static uint64_t puc, pus; uint64_t uc_, us_; mtl_use_stats(&uc_, &us_);
         trow(f, "@use_call", (double)(uc_ - puc)); trow(f, "@use_skip", (double)(us_ - pus)); puc = uc_; pus = us_;
@@ -6190,6 +6256,31 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         // Accounting: number of synchronous creations on the submit thread this frame + a timestamp on the same clock as UIMSG (offline, frames are split into front end / loading / in-run by the loading screen intervals)
         static uint64_t plib, ppso; uint64_t lib_, pso_; mtl_create_stats(&lib_, &pso_);
         trow(f, "@lib_new", (double)(lib_ - plib)); trow(f, "@pso_new", (double)(pso_ - ppso));
+        {
+            static float ema_ps, ema_dr, ema_ae;
+            static uint32_t ema_warm;
+            uint32_t fp = (ps >= prev_pass) ? (uint32_t)(ps - prev_pass) : 0u;
+            uint32_t fd = (dr >= prev_draw) ? (uint32_t)(dr - prev_draw) : 0u;
+            uint32_t fa = (uint32_t)f_args_enc;
+            uint32_t fn_pso = (pso_ >= ppso) ? (uint32_t)(pso_ - ppso) : 0u;
+            int shift_trig = 0;
+            if (ema_warm >= 8u) {
+                int ps_jump = (fp >= 10u && (float)fp >= ema_ps * 1.60f + 4.0f);
+                int dr_jump = (fd >= 250u && (float)fd >= ema_dr * 1.75f + 120.0f);
+                int ae_jump = (fa >= 200u && (float)fa >= ema_ae * 1.85f + 100.0f);
+                int pso_burst = (fn_pso >= 2u);
+                if (ps_jump || dr_jump || ae_jump || pso_burst) shift_trig = 1;
+            }
+            if (ema_warm == 0u) {
+                ema_ps = (float)fp; ema_dr = (float)fd; ema_ae = (float)fa;
+            } else {
+                ema_ps = 0.875f * ema_ps + 0.125f * (float)fp;
+                ema_dr = 0.875f * ema_dr + 0.125f * (float)fd;
+                ema_ae = 0.875f * ema_ae + 0.125f * (float)fa;
+            }
+            if (ema_warm < 16u) ema_warm++;
+            dm_gov_note_scene_topology(fp, fd, fa, shift_trig);
+        }
         {   // long-frame log: this frame's items are first recorded into the ring; whether to print is decided 8 frames later, once the GPU time has arrived (see below)
             static uint64_t plns, ppns, pup, prup, pub, phy; uint64_t lns, pns, up, rup, ub, hy, hm_, hn_; mtl_create_ns(&lns, &pns); mtl_pkg_stats(&up, &rup); ub = mtl_upload_bytes(); mtl_hybrid_stats(&hy, &hm_, &hn_);
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);

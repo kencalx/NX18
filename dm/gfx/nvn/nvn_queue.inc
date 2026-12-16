@@ -22,7 +22,28 @@ typedef struct nq_node {
     tex_t texture; double period; int crop[4];
     uint8_t has_dispatch;   // 1 if this NQ_COMMANDS node contains at least one OP_DISPATCH (skips csh_dispatch_ahead scan on dispatch-free batches)
     uint8_t has_ind_draw;   // 1 if this NQ_COMMANDS node contains an indirect draw or OP_MULTI_DRAW (skips mdx_prescan on direct-only batches)
+    uint8_t op_flags;       // NQ_F_HAS_CLEAR | NQ_F_HAS_COPY_OR_TEX_MOD (populated during unlocked nq_flatten)
 } nq_node;
+enum { NQ_F_HAS_CLEAR = 1u, NQ_F_HAS_COPY_OR_TEX_MOD = 2u };
+static inline uint8_t nq_op_flags(uint32_t op) {
+    switch (op) {
+        case OP_CLEAR_COLOR:
+        case OP_CLEAR_DS:
+            return NQ_F_HAS_CLEAR;
+        case OP_CLEAR_TEX:
+            return NQ_F_HAS_CLEAR | NQ_F_HAS_COPY_OR_TEX_MOD;
+        case OP_COPY_B2T:
+        case OP_COPY_T2B:
+        case OP_COPY_T2T:
+        case OP_COPY_B2B:
+        case OP_CLEAR_BUF:
+        case OP_DRAW_TEX:
+        case OP_DLSS:
+            return NQ_F_HAS_COPY_OR_TEX_MOD;
+        default:
+            return 0;
+    }
+}
 #ifndef NVN_MTL_HAS_MDX_HINT
 void mtl_exec_set_mdx_hint(int may_have_mdx);
 __attribute__((weak)) void mtl_exec_set_mdx_hint(int may_have_mdx) { (void)may_have_mdx; }
@@ -122,6 +143,7 @@ static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     nq_job_recycle(j);
 }
+static __thread uint64_t nq_pf_seen[256];
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
 static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payload,uint32_t size) {
     (void)payload;(void)size; nq_job *j=ctx; if(!*field || (kind!=CAP_K_PROG && kind!=CAP_K_TEX)) return 1;
@@ -131,7 +153,14 @@ static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payloa
     if(!o) {
         size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=malloc(sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
         o->kind=(unsigned)kind; o->next=j->owned; j->owned=o;
-        if(kind==CAP_K_PROG) mtl_prog_snapshot((prog_t *)o->data,(const prog_t *)(uintptr_t)src);
+        if(kind==CAP_K_PROG) {
+            prog_t *pg=(prog_t *)o->data;
+            mtl_prog_snapshot(pg,(const prog_t *)(uintptr_t)src);
+            if(pg->nstage > 0 && pg->serial && nq_pf_seen[pg->serial & 255u] != pg->serial) {
+                nq_pf_seen[pg->serial & 255u] = pg->serial;
+                mtl_prog_prefetch(pg);
+            }
+        }
         else { memcpy(o->data,(const void *)(uintptr_t)src,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
         nvn_hm_put(&j->objects,key,o);
     }
@@ -1113,6 +1142,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
         size_t offset=n->length; nq_bytes(n,p,h.size); if(!n->bytes) die("queue commands: a record of %u bytes",h.size);
         if(h.op==OP_DISPATCH) n->has_dispatch=1;
         if(!n->has_ind_draw && nq_op_has_ind_draw(p,h)) n->has_ind_draw=1;
+        n->op_flags |= nq_op_flags(h.op);
         if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
         if(h.op==OP_SIGNAL_EVENT) { nq_signal_add(n,a); if(!nq_signals_in_node()) { nq_end(j); nq_append(j,NQ_FENCE)->receipt=nq_new(); } }   // see nq_signals_in_node
     }
@@ -1177,16 +1207,18 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         if(!bulk) { while(nvn_piece_record(list,v,p,pe,&h)) { nq_record(j,p,h); p+=h.size; } cur=NULL; }
         else for(int have=nvn_piece_record(list,v,p,pe,&h);have;) {
             if(nq_bulk_copy_ok(h.op,p,h.size)) {   // a run of plain (and validated bulk-safe) records: one copy
-                const uint8_t *run=p; uint64_t rc=0; uint8_t has_disp=0, has_ind=0;
+                const uint8_t *run=p; uint64_t rc=0; uint8_t has_disp=0, has_ind=0, oflags=0;
                 do {
                     if(h.op==OP_DISPATCH) has_disp=1;
                     else if(!has_ind && nq_op_has_ind_draw(p,h)) has_ind=1;
+                    oflags |= nq_op_flags(h.op);
                     p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h);
                 } while(have && nq_bulk_copy_ok(h.op,p,h.size));
                 if(!cur) { size_t rem=(size_t)(pe-run); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }
                 nq_bytes(cur,run,(size_t)(p-run));
                 if(has_disp) cur->has_dispatch=1;
                 if(has_ind) cur->has_ind_draw=1;
+                if(oflags) cur->op_flags |= oflags;
                 bulk_runs++; bulk_recs+=rc;
             } else if(rec_compact(h.op)) {   // a run of compact records: expanded in place (rec_expand writes what it wrote to the stack before)
                 if(!cur) { size_t rem=(size_t)(pe-p); cur=nq_open_commands_hint(j,sig_node ? rem+rem/2 : 0); }

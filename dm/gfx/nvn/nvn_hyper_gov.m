@@ -22,6 +22,8 @@
 #include "../../host/dm_gov.h"
 #include "nvn_hyper_gov_pkg.h"
 
+__attribute__((weak, format(printf, 1, 2))) void dm_log(const char *fmt, ...) { (void)fmt; }
+
 static inline float hgov_f16_to_f32(uint16_t bits) {
 #if defined(__FLT16_MANT_DIG__)
     _Float16 h;
@@ -403,10 +405,12 @@ typedef struct hgov_ane_rt {
         _Alignas(128) nvn_ane_model_t *model;
         _Atomic int      failed;
         _Atomic int      model_warm;
+        _Atomic int      logged_ready;
         _Atomic uint32_t done_submit_id;
         _Atomic uint32_t out_seqlock; // even = stable, odd = writer active
         _Atomic uint32_t out_seq;
         _Atomic uint64_t eval_count;
+        _Atomic uint64_t zc_hits;
         float            out_y12[NX_GOV_OUT_DIM];
     } work;
     // Cache line 2: Same-tick bounded-wait completion condvar
@@ -414,13 +418,15 @@ typedef struct hgov_ane_rt {
         pthread_mutex_t mu;
         pthread_cond_t  cv;
     } sync;
-    // 64 B-aligned & padded double-buffered ANE DMA staging (512 B in, 64 B out per slot)
-    _Alignas(128) uint16_t in_stage[2][256];
-    _Alignas(64)  uint16_t out_stage[2][32];
+    // 128 B-aligned double-buffered 32-FP16 (64 B) strided ANE DMA staging (Wave 59)
+    // Upgraded from packed uint16_t in_stage[2][256]; / uint16_t out_stage[2][32];
+    // to 16 * 32 halfs = 1024 B in, 12 * 32 halfs = 768 B out per slot for 100% zero-copy ANE DMA.
+    _Alignas(128) uint16_t in_stage[2][512];
+    _Alignas(128) uint16_t out_stage[2][384];
 } hgov_ane_rt_t;
 
-_Static_assert(sizeof(((hgov_ane_rt_t *)0)->in_stage[0]) == 512, "in_stage slot must be 512 B");
-_Static_assert(sizeof(((hgov_ane_rt_t *)0)->out_stage[0]) == 64, "out_stage slot must be 64 B");
+_Static_assert(sizeof(((hgov_ane_rt_t *)0)->in_stage[0]) == 1024, "in_stage slot must be 1024 B");
+_Static_assert(sizeof(((hgov_ane_rt_t *)0)->out_stage[0]) == 768, "out_stage slot must be 768 B");
 
 static _Alignas(128) hgov_ane_rt_t g_hgov_rt;
 static const char *const k_hgov_q_key = "nx18.hypergov.ane";
@@ -449,7 +455,7 @@ static void hgov_ensure_queue(void) {
 int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW]) {
     if (!in_bc1s_f16) return 0;
     if (!nvn_ane_available || !nvn_ane_load_mlmodelc ||
-        (!nvn_ane_eval_f16_aligned && !nvn_ane_eval_f16) || !nvn_ane_available())
+        (!nvn_ane_eval_f16_strided && !nvn_ane_eval_f16_aligned && !nvn_ane_eval_f16) || !nvn_ane_available())
         return 0;
     if (atomic_load_explicit(&g_hgov_rt.work.failed, memory_order_relaxed))
         return 0;
@@ -462,7 +468,11 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
     hgov_ensure_queue();
     atomic_store_explicit(&g_hgov_rt.prod.last_queued_id, sub_id, memory_order_release);
     uint32_t slot = atomic_fetch_add_explicit(&g_hgov_rt.prod.submit_idx, 1u, memory_order_relaxed) & 1u;
-    memcpy(g_hgov_rt.in_stage[slot], in_bc1s_f16, sizeof(g_hgov_rt.in_stage[slot]));
+    uint16_t *dst_stage = g_hgov_rt.in_stage[slot];
+    for (int c = 0; c < NX_GOV_CHANNELS; c++) {
+        memcpy(dst_stage + c * 32, in_bc1s_f16 + c * NX_GOV_WINDOW, NX_GOV_WINDOW * sizeof(uint16_t));
+        memset(dst_stage + c * 32 + NX_GOV_WINDOW, 0, (32 - NX_GOV_WINDOW) * sizeof(uint16_t));
+    }
     uint32_t my_gen = atomic_load_explicit(&g_hgov_rt.prod.gen, memory_order_acquire);
 
     dispatch_async(g_hgov_rt.prod.q, ^{ @autoreleasepool {
@@ -474,6 +484,7 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
             return;
         }
         if (!g_hgov_rt.work.model) {
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             g_hgov_rt.work.model = nvn_ane_load_mlmodelc(
                 "hyper_gov",
                 HYPER_GOV_ANE_PKG_HASH,
@@ -487,24 +498,46 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
                 pthread_mutex_unlock(&g_hgov_rt.sync.mu);
                 return;
             }
+            if (!atomic_exchange_explicit(&g_hgov_rt.work.logged_ready, 1, memory_order_relaxed)) {
+                double ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
+                if (dm_log) dm_log("[dm] [nvn-mtl] bowser: HyperGovAneNet ready on dedicated ANE (%.1f ms)", ms);
+            }
         }
         atomic_store_explicit(&g_hgov_rt.work.model_warm, 1, memory_order_release);
-        const int in_shape[4] = {1, NX_GOV_CHANNELS, 1, NX_GOV_WINDOW};
-        const int out_shape[4] = {1, NX_GOV_OUT_DIM, 1, 1};
         uint16_t *in_buf = g_hgov_rt.in_stage[slot];
         uint16_t *out_buf = g_hgov_rt.out_stage[slot];
         int ok = 0;
-        if (nvn_ane_eval_f16_aligned) {
-            ok = nvn_ane_eval_f16_aligned(g_hgov_rt.work.model, in_buf, in_shape,
-                                          out_buf, out_shape, sizeof(g_hgov_rt.out_stage[0]));
-        } else if (nvn_ane_eval_f16) {
-            ok = nvn_ane_eval_f16(g_hgov_rt.work.model, in_buf, in_shape, out_buf, out_shape);
+        int was_zc = 0;
+        int strided_used = 0;
+        _Alignas(64) uint16_t out_pack[32] = {0};
+        if (nvn_ane_eval_f16_strided) {
+            const uint32_t in_shape[4] = {1u, (uint32_t)NX_GOV_CHANNELS, 1u, (uint32_t)NX_GOV_WINDOW};
+            const uint32_t out_shape[4] = {1u, (uint32_t)NX_GOV_OUT_DIM, 1u, 1u};
+            ok = nvn_ane_eval_f16_strided(g_hgov_rt.work.model, in_buf, in_shape, 32u,
+                                          out_buf, out_shape, 32u, sizeof(g_hgov_rt.out_stage[0]), &was_zc);
+            strided_used = 1;
+        } else {
+            const int in_shape[4] = {1, NX_GOV_CHANNELS, 1, NX_GOV_WINDOW};
+            const int out_shape[4] = {1, NX_GOV_OUT_DIM, 1, 1};
+            _Alignas(64) uint16_t in_pack[256];
+            for (int c = 0; c < NX_GOV_CHANNELS; c++) {
+                memcpy(in_pack + c * NX_GOV_WINDOW, in_buf + c * 32, NX_GOV_WINDOW * sizeof(uint16_t));
+            }
+            if (nvn_ane_eval_f16_aligned) {
+                ok = nvn_ane_eval_f16_aligned(g_hgov_rt.work.model, in_pack, in_shape,
+                                              out_pack, out_shape, sizeof(out_pack));
+            } else if (nvn_ane_eval_f16) {
+                ok = nvn_ane_eval_f16(g_hgov_rt.work.model, in_pack, in_shape, out_pack, out_shape);
+            }
         }
         int ok_pub = 0;
+        if (ok && was_zc) {
+            atomic_fetch_add_explicit(&g_hgov_rt.work.zc_hits, 1u, memory_order_relaxed);
+        }
         if (ok && atomic_load_explicit(&g_hgov_rt.prod.gen, memory_order_acquire) == my_gen) {
             float tmp[NX_GOV_OUT_DIM];
             for (int i = 0; i < NX_GOV_OUT_DIM; i++) {
-                float v = hgov_f16_to_f32(out_buf[i]);
+                float v = hgov_f16_to_f32(strided_used ? out_buf[i * 32] : out_pack[i]);
                 if (v < -1.0f) v = -1.0f;
                 if (v > 1.0f) v = 1.0f;
                 tmp[i] = v;
@@ -566,18 +599,26 @@ int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
     return 0;
 }
 
+uint64_t nvn_hyper_gov_ane_zc_hits(void) {
+    return atomic_load_explicit(&g_hgov_rt.work.zc_hits, memory_order_relaxed);
+}
+
 void nvn_hyper_gov_trim(int level) {
     if (level < 2 || level > 4) return;
     atomic_fetch_add_explicit(&g_hgov_rt.prod.gen, 1u, memory_order_acq_rel);
     atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
     if (!g_hgov_rt.prod.q) return;
     void (^drop_block)(void) = ^{ @autoreleasepool {
-        if (g_hgov_rt.work.model && nvn_ane_free) {
-            nvn_ane_free(g_hgov_rt.work.model);
+        nvn_ane_model_t *was_model = g_hgov_rt.work.model;
+        if (was_model && nvn_ane_free) {
+            nvn_ane_free(was_model);
             g_hgov_rt.work.model = NULL;
         }
         atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
         atomic_store_explicit(&g_hgov_rt.work.failed, 0, memory_order_release);
+        if (level == 3 && was_model != NULL) {
+            if (dm_log) dm_log("[dm] [nvn-mtl] bowser: HyperGovAneNet unloaded on background trim (will reload from cache on demand)");
+        }
     } };
     if (dispatch_get_specific(k_hgov_q_key) == k_hgov_q_key) {
         drop_block();

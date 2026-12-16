@@ -1719,8 +1719,10 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         got += r;
     }
 read_done:
-    if (__builtin_expect(!noted_zstd && got >= (512u << 10) && (im || (h < sizeof g_ftxn && atomic_load_explicit(&g_ftxn[h], memory_order_relaxed) == 0)), 0))
-        dm_gov_note_zstd_read((uint64_t)got);
+    if (__builtin_expect(!noted_zstd && got >= (64u << 10) && (im || (h < sizeof g_ftxn && atomic_load_explicit(&g_ftxn[h], memory_order_relaxed) == 0)), 0)) {
+        if (got >= (512u << 10)) dm_gov_note_zstd_read((uint64_t)got);
+        else dm_gov_note_streaming_bytes((uint64_t)got);
+    }
     *out = got;
     if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire) && g_fslog) fs_read_log_fslog(h, off, buf, got);
     if (g_flag.fs) fs_read_log_meter(h, off, got);

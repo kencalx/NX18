@@ -29,3 +29,15 @@ void dm_sme2_leave(void);
 size_t dm_ssve_zero_sparse(void *page_aligned_dst, size_t page_aligned_len);
 int dm_ssve_has_nonfinite(const void *data, size_t byte_len, int elem_bytes);
 void dm_ssve_deswizzle_gobs(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride);
+void dm_ssve_deswizzle_gobs_sw2(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src, size_t num_gobs_x, size_t gob_stride);
+void dm_ssve_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t npixels);
+void dm_fast_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t npixels);
+void dm_ssve_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                          const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                          const int32_t coeffs[6]);
+int dm_fast_nv12_to_rgba_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                             const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                             const int32_t coeffs[6]);
+void dm_fast_nv12_to_rgba(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *y_plane, size_t y_stride,
+                          const uint8_t *uv_plane, size_t uv_stride, uint32_t width, uint32_t height,
+                          const int32_t coeffs[6]);

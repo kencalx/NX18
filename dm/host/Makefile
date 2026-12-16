@@ -92,7 +92,7 @@ FORCE:
 # the same flags (as clang's one-step compile and link gives each of its jobs the whole line) and its dSYM made from the objects, as clang does after its own link. Each object
 # lists the headers its source read (-MMD; -MP: a removed header is no error), so an edit rebuilds the objects that include it and the link; the Makefile (CFLAGS, these lines)
 # rebuilds them all. The generated headers come first (order-only: the dependency files name them for the sources that read them). The NSP script builds gen/<id>/dmhost and takes it
-HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) -DDM_ZSTD=1 -I$(ZSTD) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
+HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) -DDM_ZSTD=1 -DDM_ACCELERATE=1 -I$(ZSTD) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
 # Profile-guided optimization of the host's C / ObjC (docs/development.md, PGO): the committed profile dm/pgo/host.profdata (dm/tools/pgo.py trains and merges it), the one
 # build option NX18_PGO (environment or make variable): unset or 1 = use the profile when it is there and this toolchain reads it; 0 = off; gen = the training build, instrumented
 # (-fprofile-instr-generate; pgo.c writes the counts). Only the host's own objects take it, not libvpx or dav1d. A stale profile only warns (-Wprofile-instr-out-of-date: the functions
@@ -113,7 +113,7 @@ endif
 PGO_MODE = $(if $(filter gen,$(NX18_PGO)),gen,$(if $(PGO_DEP),use,off))
 # Each mode keeps objects of its own (the training build's are instrumented), and gen/<id>/pgo_mode, rewritten only when the mode changes, relinks the host when it does
 PGO_OBJ = $(if $(filter use,$(PGO_MODE)),,-pgo$(PGO_MODE))
-HOST_FRAMEWORKS = -framework Cocoa -framework WebKit -framework UserNotifications -framework QuartzCore -framework CoreText -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework StateReporting -framework MetricKit -framework CoreML -framework IOSurface
+HOST_FRAMEWORKS = -framework Cocoa -framework WebKit -framework UserNotifications -framework QuartzCore -framework CoreText -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework Accelerate -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework StateReporting -framework MetricKit -framework CoreML -framework IOSurface
 HOST_SRC = $(SRC) $(GFX)
 # The in-game menu (dm/mac/GameMenuMac.swift: the iPhone's panel over the game window, front_mac.m opens it): one Swift object for every game (no profile header in it), compiled
 # whole-module with the iOS menu's rows and panel and the launcher's model they need, and linked into the host with the system's Swift runtime. The C it calls is in the bridging header

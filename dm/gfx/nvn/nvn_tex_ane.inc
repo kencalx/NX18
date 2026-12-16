@@ -365,16 +365,22 @@ _Alignas(128) static union { _Atomic(void *) ptr; char pad[128]; } g_tex_ane_acc
 static inline _Float16 *tex_ane_tile_take(size_t bytes) {
     void *p = atomic_exchange_explicit(&g_tex_ane_tile_scratch.ptr, NULL, memory_order_acq_rel);
     if (!p) {
-        if (posix_memalign(&p, 64u, bytes) != 0) p = NULL;
+        size_t aligned_bytes = (bytes + 16383u) & ~(size_t)16383u;
+        if (posix_memalign(&p, 16384u, aligned_bytes) != 0) p = NULL;
     }
     return (_Float16 *)p;
 }
 
-static inline void tex_ane_tile_put(_Float16 *buf) {
+#ifdef TEX_ANE_STANDALONE
+__attribute__((weak)) void nvn_ane_clear_cache(nvn_ane_model_t *m) { (void)m; }
+#endif
+
+static inline void tex_ane_tile_put(nvn_ane_model_t *m, _Float16 *buf) {
     if (!buf) return;
     void *expected = NULL;
     if (!atomic_compare_exchange_strong_explicit(&g_tex_ane_tile_scratch.ptr, &expected, (void *)buf,
                                                  memory_order_release, memory_order_relaxed)) {
+        if (m && nvn_ane_clear_cache) nvn_ane_clear_cache(m);
         free(buf);
     }
 }
@@ -481,10 +487,10 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
     if (!m || !in_rgba || !out_rgba || !w || !h || !nvn_ane_eval_f16) return 0;
     enum { TILE = 256, OV = 16, STEP = TILE - OV };
     const size_t plane = (size_t)TILE * TILE;
-    _Float16 *tile_buf = tex_ane_tile_take((plane * 7u + 64u) * sizeof(_Float16));
+    _Float16 *tile_buf = tex_ane_tile_take((plane * 7u * sizeof(_Float16) + 16383u) & ~(size_t)16383u);
     if (!tile_buf) return 0;
     _Float16 *in_f16 = tile_buf;
-    _Float16 *out_f16 = tile_buf + plane * 4u + 64u;
+    _Float16 *out_f16 = tile_buf + plane * 4u;
 
     const int ish[4] = {1, 4, TILE, TILE};
     const int osh[4] = {1, 3, TILE, TILE};
@@ -553,7 +559,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                 }
             }
         }
-        tex_ane_tile_put(tile_buf);
+        tex_ane_tile_put(m, tile_buf);
         return ok;
     }
 
@@ -563,7 +569,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
     const size_t acc_plane = ((npix + 63u) & ~(size_t)63u) + 64u;
     _Float16 *acc_rgb = tex_ane_acc_take(acc_plane * 3u * sizeof(_Float16));
     if (!acc_rgb) {
-        tex_ane_tile_put(tile_buf);
+        tex_ane_tile_put(m, tile_buf);
         return 0;
     }
 
@@ -590,7 +596,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
         if (inv_wx_h != inv_wx_h_stk) free(inv_wx_h);
 #endif
         tex_ane_acc_put(acc_rgb);
-        tex_ane_tile_put(tile_buf);
+        tex_ane_tile_put(m, tile_buf);
         return 0;
     }
 
@@ -1033,7 +1039,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
     if (inv_wx_h != inv_wx_h_stk) free(inv_wx_h);
 #endif
     tex_ane_acc_put(acc_rgb);
-    tex_ane_tile_put(tile_buf);
+    tex_ane_tile_put(m, tile_buf);
     return ok;
 }
 
@@ -1076,6 +1082,7 @@ static int g_tex_ane_ready_n;
 
 static int tex_ane_budget_ok(uint64_t add_bytes) {
     if ((dm_gov_rail_flags() & NX_GOV_RAIL_PAUSE_TEX_ANE) != 0u) return 0;
+    if ((dm_gov_shield_flags() & NX_GOV_SHIELD_PRE_RAMP) != 0u) return 0;
     if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX)) return 0;
     uint32_t gov_av = dm_gov_avail_mb();
     if (gov_av > 0u && gov_av < 1850u) return 0;
@@ -1260,6 +1267,7 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
 }
 
 static inline int tex_ane_drain_limit(void) {
+    if ((dm_gov_shield_flags() & NX_GOV_SHIELD_PRE_RAMP) != 0u) return 1;
     if (dm_gov_shield_defer_sweeps()) return 2;
     if (dm_gov_is_active()) {
         int32_t m_us = dm_gov_present_margin_us();

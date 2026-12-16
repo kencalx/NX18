@@ -60,6 +60,11 @@ int nvn_ane_eval_f16_strided(nvn_ane_model_t *m,
 
 void nvn_ane_clear_cache(nvn_ane_model_t *m) __attribute__((weak));
 
+void nvn_ane_get_stats(const nvn_ane_model_t *m,
+                       uint64_t *evals,
+                       uint64_t *in_zc,
+                       uint64_t *out_zc) __attribute__((weak));
+
 void nvn_ane_free(nvn_ane_model_t *m) __attribute__((weak));
 
 #ifdef __cplusplus

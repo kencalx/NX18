@@ -162,6 +162,18 @@ static _Atomic uint64_t g_ah_cpu_stat_clears;
 static _Atomic uint64_t g_ah_ane_hits;
 static _Atomic uint64_t g_ah_ane_fallbacks;
 static _Atomic uint64_t g_ah_ane_zc_hits;
+static _Alignas(128) union { _Atomic uint64_t v; char pad[128]; } g_ah_cadence_skips_line_;
+#define g_ah_cadence_skips (g_ah_cadence_skips_line_.v)
+
+// Wave 59 dynamic steady-scene cadence state (guarded by g_ah_lk)
+static uint32_t g_ah_steady_streak;
+static uint32_t g_ah_cadence_phase;
+static uint64_t g_ah_cad_last_stat_seq;
+static uint32_t g_ah_cad_prev_luma_q10;
+static uint32_t g_ah_cad_prev_hi_q10;
+static uint32_t g_ah_cad_prev_sum_hi_q10;
+static int      g_ah_cad_has_stat;
+static NSUInteger g_ah_cad_prev_r[4];
 
 // Wave 50 (DM_AUTOHDR_ANE): async t-1 dedicated Apple Neural Engine execution state
 static _Atomic int g_ah_ane_state;   // 0 uninit, 1 loading, 2 ready, -1 disabled/failed
@@ -769,6 +781,9 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         os_unfair_lock_lock(&g_ah_lk);
         g_ah_have_valid = 0;
         g_ah_force_cut = 1;
+        g_ah_steady_streak = 0u;
+        g_ah_cadence_phase = 0u;
+        g_ah_cad_has_stat = 0;
         os_unfair_lock_unlock(&g_ah_lk);
         return nil;
     }
@@ -868,6 +883,58 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         g_ah_ane_cut_seq = g_ah_seq + 1;
         g_ah_ane_has_luma = 0;
     }
+    int crop_changed = live && (g_ah_cad_prev_r[0] != r[0] || g_ah_cad_prev_r[1] != r[1] ||
+                                g_ah_cad_prev_r[2] != r[2] || g_ah_cad_prev_r[3] != r[3]);
+    if (live) {
+        for (int i = 0; i < 4; i++) g_ah_cad_prev_r[i] = r[i];
+    }
+    int cad_woke = 0;
+    if (!live || do_cut || crop_changed) {
+        g_ah_steady_streak = 0u;
+        g_ah_cadence_phase = 0u;
+        g_ah_cad_has_stat = 0;
+    } else if (g_ah_stat_buf) {
+        int best_s = -1;
+        uint64_t best_q = 0;
+        for (int s = 0; s < AUTOHDR_SLOTS; s++) {
+            if (g_ah_slot_seq[s] > 0 && g_ah_slot_seq[s] <= done_seq && g_ah_slot_seq[s] > best_q) {
+                best_q = g_ah_slot_seq[s];
+                best_s = s;
+            }
+        }
+        if (best_s >= 0 && best_q > g_ah_cad_last_stat_seq) {
+            g_ah_cad_last_stat_seq = best_q;
+            const autohdr_stat_t *st = (const autohdr_stat_t *)((const uint8_t *)g_ah_stat_buf.contents + (size_t)best_s * AUTOHDR_STAT_STRIDE);
+            if (st->total_cnt > 0u) {
+                uint32_t mean_q10 = st->sum_luma_q10 / st->total_cnt;
+                uint32_t hi_q10 = (uint32_t)(((uint64_t)st->hi_pixels * 1024ull) / st->total_cnt);
+                uint32_t sum_hi_q10 = st->sum_hi_q10 / st->total_cnt;
+                if (st->cut != 0u) {
+                    g_ah_steady_streak = 0u;
+                    g_ah_cadence_phase = 0u;
+                    cad_woke = 1;
+                } else if (g_ah_cad_has_stat) {
+                    int ldiff = (int)mean_q10 - (int)g_ah_cad_prev_luma_q10;
+                    if (ldiff < 0) ldiff = -ldiff;
+                    int hdiff = (int)hi_q10 - (int)g_ah_cad_prev_hi_q10;
+                    if (hdiff < 0) hdiff = -hdiff;
+                    int shdiff = (int)sum_hi_q10 - (int)g_ah_cad_prev_sum_hi_q10;
+                    if (shdiff < 0) shdiff = -shdiff;
+                    if (ldiff > 10 || hdiff > 14 || shdiff > 16) {
+                        g_ah_steady_streak = 0u;
+                        g_ah_cadence_phase = 0u;
+                        cad_woke = 1;
+                    } else if (g_ah_steady_streak < 1000u) {
+                        g_ah_steady_streak++;
+                    }
+                }
+                g_ah_cad_prev_luma_q10 = mean_q10;
+                g_ah_cad_prev_hi_q10 = hi_q10;
+                g_ah_cad_prev_sum_hi_q10 = sum_hi_q10;
+                g_ah_cad_has_stat = 1;
+            }
+        }
+    }
     if (want_ane && g_ah_stat_buf) {
         int best_s = -1;
         uint64_t best_q = 0;
@@ -925,6 +992,20 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
             g_ah_ane_next_slot = pref ^ 1;
         }
     }
+    uint32_t ah_cad = live ? dm_gov_autohdr_cadence() : 1u;
+    int mpp_cad_skip = 0;
+    if (live && ah_cad >= 2u && !do_cut && !probe_only && !cad_woke &&
+        g_ah_have_valid && g_ah_steady_streak >= 4u) {
+        g_ah_cadence_phase++;
+        if ((g_ah_cadence_phase % ah_cad) != 0u) {
+            if (ane_active && ane_use_slot >= 0) {
+                ane_pack_slot = -1;
+                atomic_fetch_add_explicit(&g_ah_cadence_skips, 1, memory_order_relaxed);
+            } else if (use_mpp && !ane_active && !ane_warming) {
+                mpp_cad_skip = 1;
+            }
+        }
+    }
     pm->ml_stride = (uint32_t)((ane_active || ane_warming)
         ? (nvn_ane_eval_f16_strided ? AH_ANE_STRIDE : AUTOHDR_GRID_W)
         : (g_ah_ml_stride ? g_ah_ml_stride : ((gw + 63ul) & ~63ul)));
@@ -973,7 +1054,7 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
     [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 
-    if (probe_only) {
+    if (probe_only || mpp_cad_skip) {
         [ce barrierAfterStages:MTLStageDispatch
              beforeQueueStages:MTLStageAll
              visibilityOptions:MTL4VisibilityOptionDevice];
@@ -986,9 +1067,15 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         g_ah_has_prev_stat = 1;
         g_ah_last_used_ns = now_ns();
         if (out_slot_seq) *out_slot_seq = seq;
-        atomic_fetch_add_explicit(&g_ah_probe_dispatches, 1, memory_order_relaxed);
+        if (probe_only) {
+            atomic_fetch_add_explicit(&g_ah_probe_dispatches, 1, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_ah_lk);
+            return nil;
+        }
+        atomic_fetch_add_explicit(&g_ah_cadence_skips, 1, memory_order_relaxed);
+        id<MTLTexture> keep = g_ah_gain[g_ah_cur_ring];
         os_unfair_lock_unlock(&g_ah_lk);
-        return nil;
+        return keep;
     }
 
     int prev_ring = g_ah_cur_ring;
@@ -1214,6 +1301,11 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
     g_ah_ane_cut_seq = 0;
     g_ah_ane_last_stat_seq = 0;
     g_ah_ane_has_luma = 0;
+    g_ah_steady_streak = 0u;
+    g_ah_cadence_phase = 0u;
+    g_ah_cad_last_stat_seq = 0u;
+    g_ah_cad_has_stat = 0;
+    memset(g_ah_cad_prev_r, 0, sizeof g_ah_cad_prev_r);
     for (int i = 0; i < AUTOHDR_TOTAL_SLOTS; i++) {
         if (g_ah_ml_in_ten[i]) { res_remove(g_ah_ml_in_ten[i]); g_ah_ml_in_ten[i] = nil; dropped = 1; }
         if (g_ah_ml_out_ten[i]) { res_remove(g_ah_ml_out_ten[i]); g_ah_ml_out_ten[i] = nil; dropped = 1; }
