@@ -20,6 +20,9 @@
 #ifndef _WIN32
 #include <sys/mman.h>
 #endif
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #ifdef DM_ZSTD
 #include "dm_zstd.h"
 #endif
@@ -39,6 +42,7 @@ enum {
     ROMFS_MSL_MAX_SLABS = 512,
     ROMFS_IDX_MMAP_MIN = 16384
 };
+#define ROMFS_DATA_MMAP_MAX_IOS (UINT64_C(256) << 20)
 
 #define ROMFS_HEAD_MEMO_MASK 0x03u
 #define ROMFS_MEMO_REPORTED  0x10u
@@ -96,6 +100,8 @@ typedef struct {
     uint64_t dict_off, dict_size;             // DMROMFS2 optional Zstd dictionary range (0, 0 when absent)
     const uint8_t *map;                       // read-only PROT_READ MAP_SHARED image mapping (NULL => pread + cache_mu fallback)
     size_t map_len;                           // length of map in bytes
+    const uint8_t *idx_map;                   // PROT_READ MAP_SHARED tail mapping for index+names when whole-file map is skipped
+    size_t idx_map_len;                       // length of idx_map in bytes
     uint64_t fingerprint;                     // deterministic 64-bit content fingerprint (header + st_size + index table)
     _Atomic uint8_t *head_memo;               // per-entry img_head_check memo (0=unchecked, 1=plain/valid, 2=bad_head)
     pthread_mutex_t cache_mu;                 // protects the 4 x 64 KiB small-read block cache
@@ -135,6 +141,7 @@ typedef struct {
     _Atomic uint64_t msl_pslab_comp_done;     // number of compressed entries written & published
     uint64_t msl_pslab_fp;                    // chain-stamped 64-bit slab fingerprint
     size_t msl_pslab_total_size;              // page-aligned total persistent slab byte size
+    size_t msl_pslab_max;                     // 0 => platform default (512 MiB on iOS, unlimited on macOS); tests may override
     int msl_pslab_published;                  // 1 once atomically renamed to final persistent path
     char *msl_pslab_tmp_path;                 // temporary file path while building (unlinked on incomplete close)
     char *msl_pslab_final_path;               // final persistent slab path
@@ -170,6 +177,7 @@ static void romfs_image_close(romfs_img *m) {
         if (m->ddict_mu_init) pthread_mutex_destroy(&m->ddict_mu);
 #endif
 #ifndef _WIN32
+        if (m->idx_map && m->idx_map_len) munmap((void *)m->idx_map, m->idx_map_len);
         if (m->map && m->map_len) munmap((void *)m->map, m->map_len);
 #endif
         free(m->head_memo);
@@ -978,8 +986,18 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
 #endif
 }
 
+static inline uint64_t romfs_default_data_mmap_max(void) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    return ROMFS_DATA_MMAP_MAX_IOS;
+#else
+    return UINT64_MAX;
+#endif
+}
+
 // NULL for an incomplete or invalid image (errno EINVAL), an I/O error, or allocation failure. The caller owns the descriptor and index on success.
-static romfs_img *romfs_image_open(const char *path) {
+// Whole-file data mmap is capped at max_data_mmap (256 MiB on iOS to preserve the 64 GiB extended-VA ceiling for guest AS + Metal + PSO archives);
+// larger images keep the read-only index+names table zero-copy via a page-aligned tail mmap (idx_map) and read data via pread + block/Zstd caches.
+static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mmap) {
     int fd = open(path, O_RDONLY); struct stat st; uint8_t h[48]; romfs_img *m = NULL; uint64_t ioff, isz, n, dict_off = 0, dict_size = 0;
     if (fd < 0) return NULL;
     if (fstat(fd, &st) || st.st_size < 32 || !romfs_image_read(fd, h, 32, 0)) goto bad;
@@ -1032,7 +1050,7 @@ static romfs_img *romfs_image_open(const char *path) {
     }
 #endif
 #ifndef _WIN32
-    if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
+    if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX && (uint64_t)st.st_size <= max_data_mmap) {
         void *mp = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
         if (mp != MAP_FAILED) {
             m->map = (const uint8_t *)mp;
@@ -1044,8 +1062,27 @@ static romfs_img *romfs_image_open(const char *path) {
         m->e = (img_ent *)(uintptr_t)(m->map + ioff);
         m->e_mapped = 1;
     } else {
-        if (!(m->e = (img_ent *)malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
-        m->e_mapped = 0;
+#ifndef _WIN32
+        if (!m->map && isz >= (uint64_t)ROMFS_IDX_MMAP_MIN && (ioff & 7u) == 0) {
+            long pg_s = sysconf(_SC_PAGESIZE);
+            uint64_t pg = pg_s > 0 ? (uint64_t)pg_s : 16384u;
+            uint64_t map_off = ioff & ~(pg - 1u);
+            uint64_t map_sz = (uint64_t)st.st_size - map_off;
+            if (map_sz > 0 && map_sz <= (uint64_t)SIZE_MAX) {
+                void *imp = mmap(NULL, (size_t)map_sz, PROT_READ, MAP_SHARED, fd, (off_t)map_off);
+                if (imp != MAP_FAILED) {
+                    m->idx_map = (const uint8_t *)imp;
+                    m->idx_map_len = (size_t)map_sz;
+                    m->e = (img_ent *)(uintptr_t)(m->idx_map + (ioff - map_off));
+                    m->e_mapped = 1;
+                }
+            }
+        }
+#endif
+        if (!m->e) {
+            if (!(m->e = (img_ent *)malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
+            m->e_mapped = 0;
+        }
     }
     m->n = n; m->names = (const char *)m->e + n * sizeof(img_ent);
     uint64_t pool = isz - n * sizeof(img_ent), next_child = 1;
@@ -1128,4 +1165,8 @@ bad: {
     if (m) romfs_image_close(m); else close(fd);
     errno = e; return NULL;
     }
+}
+
+static romfs_img *romfs_image_open(const char *path) {
+    return romfs_image_open_capped(path, romfs_default_data_mmap_max());
 }

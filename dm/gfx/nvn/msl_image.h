@@ -8,7 +8,9 @@
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <dirent.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/mount.h>
 #include <sys/statvfs.h>
@@ -22,6 +24,7 @@
 #define MSL_PSLAB_VERSION   1u
 #define MSL_PSLAB_HDR_SIZE  4096u
 #define MSL_PSLAB_MIN_FREE  (UINT64_C(512) << 20)
+#define MSL_PSLAB_MAX_IOS   (UINT64_C(512) << 20)
 
 typedef struct {
     uint64_t magic;
@@ -151,6 +154,43 @@ static inline int msl_pslab_cache_dir(char *out, size_t cap) {
     return 1;
 }
 
+// Reclaim orphaned cold-build .tmp.<pid>.<seq> files left by crashed processes and any .bin slab above max_bin_bytes.
+static inline void msl_pslab_sweep_stale_dir(const char *dir, size_t max_bin_bytes) {
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    long self_pid = (long)getpid();
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        if (strncmp(name, "dm_msl_slab_", 12) != 0) continue;
+        size_t nlen = strlen(name);
+        const char *tmp = strstr(name, ".tmp.");
+        int remove_file = 0;
+        if (tmp) {
+            char *endp = NULL;
+            long pid = strtol(tmp + 5, &endp, 10);
+            if (endp && endp != tmp + 5 && (*endp == '.' || *endp == '\0') &&
+                pid > 0 && pid != self_pid && kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+                remove_file = 1;
+            }
+        } else if (max_bin_bytes > 0 && nlen > 4u && strcmp(name + nlen - 4u, ".bin") == 0) {
+            char full[1280];
+            int nw = snprintf(full, sizeof full, "%s/%s", dir, name);
+            struct stat st;
+            if (nw > 0 && (size_t)nw < sizeof full && stat(full, &st) == 0 &&
+                S_ISREG(st.st_mode) && (uint64_t)st.st_size > (uint64_t)max_bin_bytes) {
+                remove_file = 1;
+            }
+        }
+        if (remove_file) {
+            char full[1280];
+            int nw = snprintf(full, sizeof full, "%s/%s", dir, name);
+            if (nw > 0 && (size_t)nw < sizeof full) (void)unlink(full);
+        }
+    }
+    closedir(dp);
+}
+
 // Initialize or attach the persistent chain-stamped deterministic-offset shader slab (caller holds m->msl_slab_mu).
 // Returns 1 on warm full hit (mmap PROT_READ MAP_SHARED, 0 pwrite/Zstd), 2 on cold build ready, or -1 to fall back.
 __attribute__((unused)) static int msl_pslab_init_locked(romfs_img *m) {
@@ -177,8 +217,15 @@ __attribute__((unused)) static int msl_pslab_init_locked(romfs_img *m) {
     size_t total_size = (size_t)((cur + (uint64_t)(pg - 1u)) & ~(uint64_t)(pg - 1u));
     if ((uint64_t)total_size > ((UINT64_C(1) << 48) - 1u)) { free(offs); return -1; }
 
+    size_t pslab_cap = m->msl_pslab_max;
+#if TARGET_OS_IPHONE
+    if (!pslab_cap) pslab_cap = (size_t)MSL_PSLAB_MAX_IOS;
+#endif
+
     char dir[1024];
     if (!msl_pslab_cache_dir(dir, sizeof dir)) { free(offs); return -1; }
+    msl_pslab_sweep_stale_dir(dir, pslab_cap);
+    if (pslab_cap && total_size > pslab_cap) { free(offs); return -1; }
 
     uint64_t fp = msl_pslab_fingerprint(m);
     char final_path[1200];
@@ -504,8 +551,12 @@ __attribute__((unused)) static int msl_image_map_file(romfs_img *m, const img_en
         m->msl_slab_n == 0 ||
         need > m->msl_slab_lens[m->msl_slab_n - 1u] - m->msl_slab_cur_off) {
         if (m->msl_slab_n >= (uint32_t)ROMFS_MSL_MAX_SLABS) goto fallback_malloc;
+        char tmpdir_buf[1024];
         const char *tmpdir = getenv("TMPDIR");
-        if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+        if (!tmpdir || !tmpdir[0]) {
+            if (msl_pslab_cache_dir(tmpdir_buf, sizeof tmpdir_buf)) tmpdir = tmpdir_buf;
+            else tmpdir = "/tmp";
+        }
         struct statfs sfs;
         if (statfs(tmpdir, &sfs) != 0) goto fallback_malloc;
         if ((uint64_t)sfs.f_bavail * (uint64_t)sfs.f_bsize < (UINT64_C(512) << 20)) goto fallback_malloc;
