@@ -1170,7 +1170,7 @@ static inline int mtl_is_2p_ios(void) {
 enum { PW_JOBS_DEF = 4, PW_JOBS_MAX = 8 };
 static int g_pw_jobs = -1;   // read once (a test may set it)
 static int pw_jobs(void) {
-    if (g_pw_jobs < 0) { const char *e = getenv("DM_NVN_PREWIRE_JOBS"); int def = mtl_is_2p_ios() ? 2 : PW_JOBS_DEF; int j = e && *e ? atoi(e) : def; g_pw_jobs = j < 1 ? 1 : j > PW_JOBS_MAX ? PW_JOBS_MAX : j;
+    if (g_pw_jobs < 0) { const char *e = getenv("DM_NVN_PREWIRE_JOBS"); int j = e && *e ? atoi(e) : PW_JOBS_DEF; g_pw_jobs = j < 1 ? 1 : j > PW_JOBS_MAX ? PW_JOBS_MAX : j;
         if (e && *e) MLOG("DM_NVN_PREWIRE_JOBS=%d: a residency page-in makes up to %d mlock calls at once%s", g_pw_jobs, g_pw_jobs, g_pw_jobs == 1 ? " (one after another, as before)" : ""); }
     return g_pw_jobs;
 }
@@ -1180,7 +1180,7 @@ static dispatch_queue_t fwire_q(void) {
     static dispatch_once_t once; static dispatch_queue_t q, q_ios_2p;
     dispatch_once(&once, ^{
         q = dispatch_queue_create("dm.nvn.file-wire", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
-        q_ios_2p = dispatch_queue_create("dm.nvn.file-wire.ios2p", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, -8));
+        q_ios_2p = dispatch_queue_create("dm.nvn.file-wire.ios2p", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, -2));
     });
     return (mtl_is_2p_ios() && __atomic_load_n(&g_present_n, __ATOMIC_RELAXED) >= 1 && t_rca_role == 1 && !atomic_load_explicit(&g_rca_guard_waiters, memory_order_relaxed)) ? q_ios_2p : q;
 }
@@ -21872,7 +21872,7 @@ static nvn_hmap g_pbase_miss = {.klen = sizeof(pbase_key)};
 @implementation PbaseBuild @end
 static nvn_hmap g_pbase_pending = {.klen = sizeof(pbase_key)};
 static os_unfair_lock g_pbase_lock = OS_UNFAIR_LOCK_INIT;
-enum { PBASE_CAP = 1024 };
+enum { PBASE_CAP = 32768 };
 static uint64_t g_pbase_drains, g_pbase_evicted;   // protected by g_pbase_lock
 static uint32_t pbase_drain_all(void) {
     os_unfair_lock_lock(&g_pbase_lock);
@@ -24792,7 +24792,7 @@ static void warm_task_(WarmTask *t) {
             if (vs && vs->stage == 4 && vs->mesh_kind == 2 && vs->fn &&
                 (!t->fkey.length || (fs && fs->stage == 1 && fs->fn)) &&
                 (t->tkey ? (ts && ts->stage == 3 && ts->mesh_kind == 1 && ts->fn && !vs->mesh_notask) : vs->mesh_notask)) {
-                int pm = vs->pmark || (ts && ts->pmark) || (fs && fs->pmark), pmv = pm && pm_twins_on() && !g_arch_bundle;   // with bundled archive, specialize unarchived pool-mark twins lazily to avoid AGX compiled-variants pressure
+                int pm = vs->pmark || (ts && ts->pmark) || (fs && fs->pmark), pmv = pm && pm_twins_on();
                 if (!pmv) sk.k.pool_mark_off = 0;
                 for (int v = 0; v <= pmv; v++) {
                     if (v) sk.k.pool_mark_off = !sk.k.pool_mark_off;
@@ -24827,7 +24827,7 @@ static void warm_task_(WarmTask *t) {
             g_warm_done++;
             // A row of shaders with pool read marks: the pipeline with them and the one without (pso_key.pool_mark_off), whichever the row names, as the frames take both (pm_tick); one
             // of them only when the row's shaders have no marks, or with DM_NVN_POOL_MARK_SKIP=0 the one with them. Each once in the task (a list may name both)
-            int pmv = (vs->pmark || (fs && fs->pmark)) && pm_twins_on() && !g_arch_bundle; if (!(vs->pmark || (fs && fs->pmark)) || !pm_twins_on()) k.pool_mark_off = 0;
+            int pmv = (vs->pmark || (fs && fs->pmark)) && pm_twins_on(); if (!(vs->pmark || (fs && fs->pmark)) || !pm_twins_on()) k.pool_mark_off = 0;
             for (int v = 0; v <= pmv; v++) {
                 if (v) k.pool_mark_off = !k.pool_mark_off;
                 NSData *kd = [NSData dataWithBytes:&k length:sizeof k];
@@ -25118,7 +25118,7 @@ static void warm_finish(void) {
     arch_flush();   // what the prewarm compiled, written now the timer's flushes no longer wait for it
     compact_schedule();   // the compaction's captures of what the prewarm noted, after the first frame
     @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
-    pbase_drain_all();   // release warm-up base PSOs (specialized PSOs stay immortal in g_pso / g_pso_hy) to stay under AGX compiled-variants footprint limit
+    if (atomic_load_explicit(&g_tu_low_flag, memory_order_relaxed)) pbase_drain_all();   // keep warm-up base PSOs hot for in-play specialization unless headroom is already low; mtl_trim_at drains under pressure
 }
 // The process is ending (dm_gfx_quit_begin, atexit): the prewarm and the pairs' prebuild take nothing more, so the archive's write does not share the compiler with them and no
 // capture joins a period after the exit handed it over; what they had not built is built at the next start. The compiles under way finish (the period's write waits for them)
@@ -27143,7 +27143,9 @@ static void image_prepare_(NvProg *pr, unsigned stages) {
             rmu_lock();
             if (tid >= g_ntreg || !g_treg[tid].ok || g_treg[tid].gone) { os_unfair_lock_unlock(&g_rmu); continue; }
             // The actual image binding is image intent too: some engines write a descriptor with RegisterTexture and use its handle in an image slot.
-            tex_t image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; lossy_img_note(&image); if (image.serial) { ml_disqualify(image.serial, &image, "image_prepare"); lsy_prof_disq(image.serial); } mtl_tex_gpu_written(&image);
+            // Preserve creation-time d.flags (orig) for lossy_img_note / tex_upgrade so upgrade_learn records the exact img_flag that tex_desc / tex_mtl_ queries at creation.
+            const tex_t orig = g_treg[tid].t;
+            tex_t image = orig; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; lossy_img_note(&orig); if (image.serial) { ml_disqualify(image.serial, &image, "image_prepare"); lsy_prof_disq(image.serial); } mtl_tex_gpu_written(&image);
             id<MTLTexture> base = tex_mtl(&image); sparse_gpu_wrote(&image); tu_wrote(base); if (base && mtl_fmt_depth(base.pixelFormat)) g_fb_dclr++; lz_wrote(base, "an image binding"); while (base.parentTexture) base = base.parentTexture; img_written_note(base);   // the clear record leaves it out from now on (sc_eligible)
             int reinterpret = b->atom && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
             int upgrade = base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret);
@@ -27154,14 +27156,15 @@ static void image_prepare_(NvProg *pr, unsigned stages) {
             rmu_lock();
             // A guest registration can change while the pass ends; resolve its current snapshot again under the descriptor lock.
             if (tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) {
-                image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; lossy_img_note(&image);
+                const tex_t orig2 = g_treg[tid].t;
+                image = orig2; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; lossy_img_note(&orig2);
                 base = tex_mtl(&image); while (base.parentTexture) base = base.parentTexture;
                 reinterpret = b->atom && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
                 if (base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret)) {
                     if (tex_lossy(base)) atomic_fetch_add_explicit(&g_lossy_img_upgraded, 1, memory_order_relaxed);
-                    else if (!(base.usage & MTLTextureUsageShaderWrite) && (g_treg[tid].t.d.flags & NVN_TEXTURE_FLAGS_IMAGE)) atomic_fetch_add_explicit(&g_lossless_img_upgraded, 1, memory_order_relaxed);
-                    if (reinterpret) tex_upgrade(&image, base, img_usage(&image, base.pixelFormat) | MTLTextureUsageShaderAtomic, b->dpf == NVN_DPF_UINT ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint);
-                    else tex_upgrade(&image, base, img_usage(&image, base.pixelFormat), base.pixelFormat);
+                    else if (!(base.usage & MTLTextureUsageShaderWrite) && (orig2.d.flags & NVN_TEXTURE_FLAGS_IMAGE)) atomic_fetch_add_explicit(&g_lossless_img_upgraded, 1, memory_order_relaxed);
+                    if (reinterpret) tex_upgrade(&orig2, base, img_usage(&image, base.pixelFormat) | MTLTextureUsageShaderAtomic, b->dpf == NVN_DPF_UINT ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint);
+                    else tex_upgrade(&orig2, base, img_usage(&image, base.pixelFormat), base.pixelFormat);
                     args_dirty_all_w(AW_UPGRADE);
                     img_written_note(tex_mtl(&image));   // the texture the upgrade made
                 }
@@ -27454,7 +27457,7 @@ static id<MTLBuffer> gmem_map_at(int current) {
         int pool_rw_safe = !g_gmem_rw_seen || (gml_log_stable_ready() && !gml_overlaps(p->lo, p->hi) && !p->gmem_rw_touched);
         if (pool_rw_safe && !p->n_other && !p->n_tex_reads) {
             if (p->pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) { g_u0_cna_skipped++; continue; }
-            if (p->blen && nvn_dirty_covers((const void *)p->base, (size_t)p->blen)) {
+            if (!g_gmem_rw_seen && g_u0_rewired < 8 && g_npool <= 512 && p->blen && nvn_dirty_covers((const void *)p->base, (size_t)p->blen)) {
                 uintptr_t slo = MAX(p->base, alo & ~(pg - 1));
                 uintptr_t shi = MIN(p->base + (uintptr_t)p->blen, (ahi + pg - 1) & ~(pg - 1));
                 size_t npg = shi > slo ? (size_t)((shi - slo) / pg) : 0;
@@ -29298,7 +29301,8 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             int u0_sync = 0;
             if (b->kind == NVN_RB_GMEM && b->rw && !g_gmem_rw_seen) {
                 g_gmem_rw_seen = 1;
-                if (!gml_log_stable_ready()) gmem_u0_release_all_holds();
+                gmem_u0_release_all_holds();
+                g_u0_wp_gen_seen = nvn_dirty_u0_gen();
                 gmem_pgen_bump(0);
                 u0_sync = 1;
             }
@@ -29306,10 +29310,14 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             if (u0g != g_u0_wp_gen_seen) {
                 g_u0_wp_gen_seen = u0g;
                 g_u0_rewired++;
+                if (g_u0_rewired >= 8 || g_npool > 512) {
+                    gmem_u0_release_all_holds();
+                    g_u0_wp_gen_seen = nvn_dirty_u0_gen();
+                }
                 gmem_pgen_bump(0);
                 u0_sync = 1;
             }
-            if (!raw_map || u0_sync) { raw_map = u0_sync ? gmem_map_at(1) : gmem_map(); if (u0_sync) res_commit(); }   // newly written U0 pages wire & commit synchronously before [g_q4 commit:]
+            if (!raw_map || u0_sync) { raw_map = u0_sync ? gmem_map_at(1) : gmem_map(); if (u0_sync) res_commit_soon(1, 0); }   // newly written U0 pages wire & commit via async worker / encode guard before [g_q4 commit:]
             slots[aid] = b->kind == NVN_RB_GMEM ? raw_map.gpuAddress : gml_take(raw_map);
             if (b->kind == NVN_RB_GMEM) gmem_aid = aid; else gml_taken = (g_gml_last != nil);
             if (bl && b->kind == NVN_RB_GMEM) PD("B %llu st%d gmem %s", g_stat_pass, nvn_stage, b->rw ? "rw" : "ro");

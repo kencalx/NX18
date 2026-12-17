@@ -232,7 +232,7 @@ static void test_pbase_cap_and_drain(void) {
     uint32_t drained = pbase_drain_all();
     CHECK("pbase: pbase_drain_all cleared all entries", drained == 16 && g_pbase.n == 0);
     CHECK("pbase: drain stats updated", g_pbase_drains == drains0 + 1 && g_pbase_evicted == ev0 + 16);
-    CHECK("pbase: cap constant is 1024", PBASE_CAP == 1024);
+    CHECK("pbase: cap constant is 32768", PBASE_CAP == 32768);
 }
 
 static void test_lossy_and_pcm_untouched_depth(void) {
@@ -443,7 +443,7 @@ class TestW60Metal4TbdrPsoAndResidencyStatic(unittest.TestCase):
         self.assertIn("dm_gov_note_pso_compile(", mtk_fn)
 
         # g_pbase cap & drain; NEVER evict g_pso or g_pso_hy
-        self.assertIn("enum { PBASE_CAP = 1024 };", mtl)
+        self.assertIn("enum { PBASE_CAP = 32768 };", mtl)
         drain_fn = _extract_fn(mtl, "static uint32_t pbase_drain_all(void)")
         self.assertIn("os_unfair_lock_lock(&g_pbase_lock);", drain_fn)
         self.assertIn("nvn_hm_clear(&g_pbase, hm_rel);", drain_fn)
@@ -452,13 +452,15 @@ class TestW60Metal4TbdrPsoAndResidencyStatic(unittest.TestCase):
 
         warm_fin = _extract_fn(mtl, "static void warm_finish(void)")
         self.assertIn("pbase_drain_all();", warm_fin)
+        self.assertIn("g_tu_low_flag", warm_fin)
         trim_fn = _extract_fn(mtl, "static uint64_t mtl_trim_at(int level, uint64_t fence)")
         self.assertIn("pbase_drain_all();", trim_fn)
         self.assertNotIn("pso_tab_clear(&g_pso)", trim_fn)
         self.assertNotIn("pso_tab_clear(&g_pso_hy)", trim_fn)
 
         warm_task = _extract_fn(mtl, "static void warm_task_(WarmTask *t)")
-        self.assertIn("pm_twins_on() && !g_arch_bundle", warm_task)
+        self.assertIn("pm_twins_on()", warm_task)
+        self.assertNotIn("!g_arch_bundle", warm_task)
 
         # pool_walk optimizations
         fin_fn = _extract_fn(mtl, "static uint32_t pool_finalize_locked(")

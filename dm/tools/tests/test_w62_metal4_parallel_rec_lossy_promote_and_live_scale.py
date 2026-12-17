@@ -159,7 +159,7 @@ class TestW62StaticInvariants(unittest.TestCase):
     def test_task5_oot_p5r_live_gameplay_fixes(self) -> None:
         mtl = NVN_MTL_M.read_text(encoding="utf-8")
         fw_fn = _extract_fn(mtl, "static dispatch_queue_t fwire_q(void)")
-        self.assertIn("QOS_CLASS_USER_INITIATED, -8", fw_fn)
+        self.assertIn("QOS_CLASS_USER_INITIATED, -2", fw_fn)
         self.assertNotIn("QOS_CLASS_UTILITY", fw_fn)
         self.assertIn("mtl_is_2p_ios() && __atomic_load_n(&g_present_n", fw_fn)
         self.assertIn("t_rca_role == 1 && !atomic_load_explicit(&g_rca_guard_waiters, memory_order_relaxed)", fw_fn)

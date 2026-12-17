@@ -284,7 +284,8 @@ class TestW61Task4BarriersQosCadenceBlendPcmDeswzNeonAndLiveMenu(unittest.TestCa
         geo = NVN_GEOMETRY_INC.read_text(encoding="utf-8")
 
         self.assertIn("static inline int mtl_is_2p_ios(void) {", mtl)
-        self.assertIn("mtl_is_2p_ios() ? 2 : PW_JOBS_DEF", _extract_fn_body(mtl, "static int pw_jobs(void) {"))
+        self.assertIn("PW_JOBS_DEF", _extract_fn_body(mtl, "static int pw_jobs(void) {"))
+        self.assertNotIn("? 2 :", _extract_fn_body(mtl, "static int pw_jobs(void) {"))
         self.assertIn("mtl_is_2p_ios() && __atomic_load_n(&g_present_n", _extract_fn_body(mtl, "static dispatch_queue_t fwire_q(void) {"))
 
         lza = _extract_fn_body(mtl, "static void lz_ahead_start(")
